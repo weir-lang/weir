@@ -41,7 +41,8 @@ pub fn unused(cx: &mut Cx, r: &Reached) with Alloc, Panic {
         let names = named(cx, r);
         imports(cx, r, &names, &mut out);
         items(cx, &names, &mut out);
-        maps(cx, r, &mut out)
+        maps(cx, r, &mut out);
+        cx.named = names
     };
     cx.faults.append(&mut out);
     uses::settle(cx)
@@ -351,7 +352,7 @@ fn whole_lines(cx: &Cx, at: Place) -> Place with Panic {
 fn item_at(cx: &Cx, o: Order) -> Option<hir::Item> with Panic {
     // The prelude's stand in no file.
     if o.file == PRELUDE.file { return None };
-    rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items).get(usize::from(o.item)).copied()
+    rows(&cx.hir.items, cx.hir.files[o.file].items).get(usize::from(o.item)).copied()
 }
 
 // What item `i` is to the reach from the roots.
@@ -393,12 +394,10 @@ fn standing(cx: &Cx, i: Item, o: Order) -> Standing with Panic {
         },
         Item::Const(c) => {
             let c = cx.prog.const_of(c);
-            let row = cx.hir.consts[usize::from(c.from)];
+            let row = cx.hir.consts[c.from];
             if row.name == WILD || is_lifted(cx.names.text(row.name)) { return Root(false) };
-            if !c.public {
-                if let hir::Item::Impl(_) = of {
-                    return Private("const", cx.spelled_at(o.file, row.name, row.at))
-                }
+            if !c.public && let hir::Item::Impl(_) = of {
+                return Private("const", cx.spelled_at(o.file, row.name, row.at))
             };
             (c.public, "const")
         },
@@ -406,13 +405,13 @@ fn standing(cx: &Cx, i: Item, o: Order) -> Standing with Panic {
             (cx.prog.data(d).public, if of is hir::Item::Enum(_) { "enum" } else { "struct" })
         },
         Item::Effect(_) => match of {
-            hir::Item::Effect(e) => (cx.hir.effects[usize::from(e)].public, "effect"),
-            hir::Item::Trait(t) => (cx.hir.traits[usize::from(t)].public, "trait"),
+            hir::Item::Effect(e) => (cx.hir.effects[e].public, "effect"),
+            hir::Item::Trait(t) => (cx.hir.traits[t].public, "trait"),
             _ => return Root(false),
         },
         Item::Handler(h) => match cx.prog.handler(h).from {
             HandlerText::Handler(t) => {
-                let t = cx.hir.handlers[usize::from(t)];
+                let t = cx.hir.handlers[t];
                 if t.foreign.is_some() { return Root(t.public) };
                 (t.public, "handler")
             },
@@ -485,7 +484,7 @@ fn fields(cx: &Cx, r: &Reached, out: &mut Buf<Diagnostic>) with Alloc, Panic {
         let HandlerText::Handler(t) = of.from else { continue };
         // One whose clauses are at fault may be written by what was not lowered.
         if !judged(cx, r, of.order) || !r.spans.contains_key(&i) { continue };
-        let fields = cx.hir.handlers[usize::from(t)].fields;
+        let fields = cx.hir.handlers[t].fields;
         if !rows(&cx.hir.params, fields).iter().any(|p| p.mutable) { continue };
         let Some(written) = writes(cx, r, h) else { continue };
         for p in rows(&cx.hir.params, fields) {
@@ -497,7 +496,7 @@ fn fields(cx: &Cx, r: &Reached, out: &mut Buf<Diagnostic>) with Alloc, Panic {
 }
 
 fn unwritten(cx: &Cx, name: Place) -> Diagnostic with Alloc, Panic {
-    let before = cx.hir.sources.at(name.file).text[..usize::from(name.lo)].trim_end();
+    let before = cx.hir.sources.at(name.file).text[..name.lo].trim_end();
     let lo = u32::try_from(before.len() - 3).expect("a file fits 32 bits");
     let d = warned(
         Rule::UnusedMut,

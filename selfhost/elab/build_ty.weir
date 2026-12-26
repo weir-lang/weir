@@ -19,6 +19,11 @@ use surface::tree::{Id, Kind, Tree};
 use surface::word::{Word};
 use table::{Span, put, rows};
 
+// The name that identifier `text` writes, raw or not.
+pub fn plain(cx: &mut Cx, text: &[u8]) -> Name with Alloc, Panic {
+    cx.names.of(if text.starts_with(b"r#") { &text[2..] } else { text })
+}
+
 // A tree and the text it was read from, file `file` of the program.
 pub struct At: copy {
     pub tree: &Tree,
@@ -52,8 +57,7 @@ impl At {
     }
     // The identifier at token `t`; `r#name` is `name`.
     pub fn name(&self, cx: &mut Cx, t: Id) -> Name with Alloc, Panic {
-        let text = self.tree.text(self.src, t);
-        cx.names.of(if text.starts_with(b"r#") { &text[2..] } else { text })
+        plain(cx, self.tree.text(self.src, t))
     }
 
     // The identifiers among the tokens of `i`, in order.
@@ -63,6 +67,19 @@ impl At {
             if let Some(Tok::Ident(_)) = self.tree.tok(t) { out.push(self.name(cx, t)) }
         };
         out
+    }
+
+    // `idents`, in the table of the paths' names.
+    pub fn listed(&self, cx: &mut Cx, i: Id) -> Span<Name> with Alloc, Panic {
+        let at = cx.hir.names.len();
+        for t in self.tree.tokens(i) {
+            if let Some(Tok::Ident(_)) = self.tree.tok(t) {
+                let n = self.name(cx, t);
+                cx.hir.names.push(n)
+            }
+        };
+        let len = (cx.hir.names.len() - at).wrap::<u32>();
+        Span { at: u32::try_from(at).expect("a table has fewer than 2^32 rows"), len }
     }
 
     // The first of them.
@@ -81,15 +98,16 @@ impl At {
 
     // Whether keyword `w` is among the tokens of `i`.
     pub fn has(&self, i: Id, w: Word) -> Bool with Panic {
+        if !self.tree.may_say(i, w) { return false };
         for t in self.tree.tokens(i) {
-            if let Some(Tok::Kw(x)) = self.tree.tok(t) { if x == w { return true } }
+            if let Some(Tok::Kw(x)) = self.tree.tok(t) && x == w { return true }
         };
         false
     }
 
     pub fn symbol(&self, i: Id, s: Sym) -> Bool with Panic {
         for t in self.tree.tokens(i) {
-            if let Some(Tok::Sym(x)) = self.tree.tok(t) { if x == s { return true } }
+            if let Some(Tok::Sym(x)) = self.tree.tok(t) && x == s { return true }
         };
         false
     }
@@ -153,12 +171,12 @@ impl At {
 
 // The path at node `i`, a `QualName` or a path expression.
 pub fn path(cx: &mut Cx, a: &At, i: Id) -> Path with Alloc, Panic {
-    let segs = a.idents(cx, i);
-    cx.hir.path(&segs, a.first_at(i).lo)
+    Path { segs: a.listed(cx, i), at: a.first_at(i).lo }
 }
 
 // The paths among the children of `i`.
 pub fn paths_in(cx: &mut Cx, a: &At, i: Id) -> Span<Path> with Alloc, Panic {
+    if !a.tree.may_have(i, Kind::QualName) { return Span::none() };
     let out: Buf<Path> = Buf::new();
     for c in a.tree.nodes(i) { if a.tree.is(c, Kind::QualName) { out.push(path(cx, a, c)) } };
     put(&mut cx.hir.paths, &out)
@@ -239,9 +257,9 @@ pub fn mutability(a: &At, i: Id) -> Mutability with Panic {
 
 // The type a name starts, `w` its word.
 fn named(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Refusing {
-    let segs = a.idents(cx, i);
+    let segs = a.listed(cx, i);
     match w {
-        Word::SelfType if segs.len() == 1 => return Type::SelfTy,
+        Word::SelfType if segs.len == 1 => return Type::SelfTy,
         Word::Simd | Word::Mask => return lanes(cx, a, i, w),
         // One without a kind is a type of the file's own.
         Word::ContType | Word::Queue | Word::Slots => if let Some(l) = a.tree.child(
@@ -249,7 +267,8 @@ fn named(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Refusing {
             Kind::TArgs,
         ) {
             if let Some(k) = a.control(l) {
-                return Type::Suspended(segs[0], ty(cx, a, a.part(l, Kind::Ty)), k)
+                let first = rows(&cx.hir.names, segs)[0];
+                return Type::Suspended(first, ty(cx, a, a.part(l, Kind::Ty)), k)
             }
         },
         // `Box<dyn Fn(…)> in r` is one type.
@@ -258,7 +277,7 @@ fn named(cx: &mut Cx, a: &At, i: Id, w: Word) -> Type with Refusing {
     };
     let args = targs(cx, a, i) ?? Span::none();
     let at = region(cx, a, i);
-    Type::Path(cx.hir.path(&segs, a.first_at(i).lo), args, at)
+    Type::Path(Path { segs, at: a.first_at(i).lo }, args, at)
 }
 
 // `Simd<T, N>` or `Mask<T, N>`, whose `<…>` is a child of `i`.
@@ -295,8 +314,7 @@ fn length(cx: &mut Cx, a: &At, i: Id) -> ExprId with Refusing {
     };
     for c in a.tree.nodes(i) {
         if a.tree.is(c, Kind::Ty) { continue };
-        let e = expr(cx, a, c);
-        return lift_len(cx, e)
+        return lift_len(cx, expr(cx, a, c))
     };
     Panic.panic("the type has a length")
 }
@@ -322,7 +340,7 @@ fn arrow(cx: &mut Cx, a: &At, i: Id) -> (Span<TypeId>, Option<TypeId>) with Refu
     let params = tys(cx, a, i);
     if !a.symbol(i, Sym::Arrow) { return (params, None) };
     let n = params.len - 1;
-    let ret = rows(&cx.hir.type_lists, params)[usize::from(n)];
+    let ret = rows(&cx.hir.type_lists, params)[n];
     (Span { at: params.at, len: n }, Some(ret))
 }
 
@@ -337,16 +355,14 @@ fn fn_type(cx: &mut Cx, a: &At, i: Id) -> FnType with Refusing {
 // The `for<r, …>` of a `fn` type or a closure.
 pub fn regions(cx: &mut Cx, a: &At, i: Id) -> Span<Name> with Alloc, Panic {
     let Some(l) = a.tree.child(i, Kind::FnRParams) else { return Span::none() };
-    let ns = a.idents(cx, l);
-    put(&mut cx.hir.names, &ns)
+    a.listed(cx, l)
 }
 
 fn origins(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Origin>> with Alloc, Panic {
     let l = a.tree.child(i, Kind::OriginList)?;
     let out: Buf<Origin> = Buf::new();
     for o in a.tree.nodes(l) {
-        let segs = a.idents(cx, o);
-        let path = put(&mut cx.hir.names, &segs);
+        let path = a.listed(cx, o);
         let ends: Buf<Term> = Buf::new();
         for c in a.tree.nodes(o) { ends.push(bound_term(cx, a, c)) };
         let range = match ends.len() {
@@ -366,9 +382,8 @@ fn origins(cx: &mut Cx, a: &At, i: Id) -> Option<Span<Origin>> with Alloc, Panic
 
 // An end of an origin's range: a place, an integer, or a place and an integer.
 fn bound_term(cx: &mut Cx, a: &At, i: Id) -> Term with Alloc, Panic {
-    let segs = a.idents(cx, i);
     let to = Term::zero(a.tree.lo(i));
-    to.place = put(&mut cx.hir.names, &segs);
+    to.place = a.listed(cx, i);
     let negative = a.tree.child(i, Kind::FactSign).is_some() || a.symbol(i, Sym::Minus);
     add(&mut to, negative, a.int(i) ?? 0);
     to
@@ -500,8 +515,8 @@ pub fn row(cx: &mut Cx, a: &At, i: Id) -> Span<Atom> with Refusing {
     let Some(r) = a.tree.child(i, Kind::Row) else { return Span::none() };
     let out: Buf<Atom> = Buf::new();
     for c in a.tree.nodes(r) {
-        let binder = a.idents(cx, c);
-        let name = if binder.is_empty() { None } else { Some(binder[0]) };
+        let binder = a.listed(cx, c);
+        let name = rows(&cx.hir.names, binder).first().copied();
         let effect = path(cx, a, a.part(c, Kind::QualName));
         let args = targs(cx, a, c) ?? Span::none();
         let at = region(cx, a, c);

@@ -6,6 +6,7 @@
 // name, and `add` keeps only what the text spells there: `x.len()` made for `for x in …` is no use
 // of `x`. A trial's uses go with it (`Cx::tried`).
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
 use std::set::{HashSet};
@@ -90,6 +91,9 @@ pub struct Uses {
     // The closure traits, by file, that its bounds `Fn(A) -> B` stand for.
     pub closures: HashSet<(u32, Name)>,
 }
+
+impl Clone for Doubt = DeriveClone;
+impl Clone for Uses = DeriveClone;
 
 // What one body used (`Uses::took`).
 pub struct Took {
@@ -281,7 +285,7 @@ pub fn closure_param(cx: &mut Cx, ps: Span<(PatId, Option<TypeId>)>, i: usize) w
     let Pat::Bind(n) = cx.hir.pat_of(p) else { return };
     let several = 0;
     for q in rows(&cx.hir.binders, ps) {
-        if let Pat::Bind(m) = cx.hir.pat_of(q.0) { if m == n { several += 1 } }
+        if let Pat::Bind(m) = cx.hir.pat_of(q.0) && m == n { several += 1 }
     };
     listed(cx, cx.hir.pat_place(p), 1 < several)
 }
@@ -339,7 +343,7 @@ fn shape(cx: &mut Cx, p: PatId) with Alloc, Panic {
                 let at = cx.hir.pat_place(q);
                 let own = if let Pat::Bind(n) = cx.hir.pat_of(q) { n == f } else { false };
                 if !own || !spells(cx, f, at) { continue };
-                let before = &cx.hir.sources.at(at.file).text[..usize::from(at.lo)];
+                let before = &cx.hir.sources.at(at.file).text[..at.lo];
                 if !before.trim_end().ends_with(b":") {
                     cx.uses.short.insert(key(at));
                 }
@@ -432,8 +436,8 @@ pub fn place(cx: &mut Cx, e: ExprId) with Alloc, Panic {
 
 // The name at `at` was read as a value, and is assigned whole.
 pub fn assigned(cx: &mut Cx, at: Place) {
-    if let Some(u) = cx.uses.rows.last_mut() {
-        if u.at == at && u.of is Target::Local(_) { u.how = How::Write }
+    if let Some(u) = cx.uses.rows.last_mut() && u.at == at && u.of is Target::Local(_) {
+        u.how = How::Write
     }
 }
 
@@ -543,7 +547,7 @@ pub fn fields(cx: &mut Cx, d: DataId, i: u32, fs: Span<(Name, PatId)>) with Allo
     for k in 0..fs.count() {
         let (f, p) = rows(&cx.hir.fields, fs)[k];
         let at = cx.hir.pat_place(p);
-        let before = cx.hir.sources.at(at.file).text[..usize::from(at.lo)].trim_end();
+        let before = cx.hir.sources.at(at.file).text[..at.lo].trim_end();
         if let Some(b) = before.strip_suffix(b":") {
             let hi = u32::try_from(b.trim_end().len()).expect("a file fits 32 bits");
             let len = u32::try_from(cx.names.text(f).len()).expect("a file fits 32 bits");
@@ -659,16 +663,16 @@ fn rank(t: Target) -> u32 {
 fn parts(cx: &mut Cx, of: hir::Item, i: Item) with Alloc, Panic {
     match (of, i) {
         (hir::Item::Struct(s), Item::Data(d)) => {
-            let fs = cx.hir.structs[usize::from(s)].fields;
+            let fs = cx.hir.structs[s].fields;
             for k in 0..fs.count() {
                 let f = rows(&cx.hir.params, fs)[k];
                 add(cx, f.name, cx.named_at(f.name, f.at), Field(d, 0, f.name), How::Declares)
             }
         },
         (hir::Item::Enum(e), Item::Data(d)) => {
-            let vs = cx.hir.enums[usize::from(e)].variants;
+            let vs = cx.hir.enums[e].variants;
             for k in 0..vs.len {
-                let v = rows(&cx.hir.variants, vs)[usize::from(k)];
+                let v = rows(&cx.hir.variants, vs)[k];
                 let to = Target::Item(Item::Variant(d, k));
                 add(cx, v.name, cx.named_at(v.name, v.at), to, How::Declares);
                 for j in 0..v.named.count() {
@@ -678,14 +682,14 @@ fn parts(cx: &mut Cx, of: hir::Item, i: Item) with Alloc, Panic {
             }
         },
         (hir::Item::Effect(e), Item::Effect(to)) => {
-            let os = cx.hir.effects[usize::from(e)].ops;
+            let os = cx.hir.effects[e].ops;
             for k in 0..os.count() {
                 let o = rows(&cx.hir.ops, os)[k];
                 add(cx, o.name, cx.named_at(o.name, o.at), Op(to, o.name), How::Declares)
             }
         },
         (hir::Item::Trait(t), Item::Effect(to)) => {
-            let ms = cx.hir.traits[usize::from(t)].methods;
+            let ms = cx.hir.traits[t].methods;
             for k in 0..ms.count() {
                 let m = rows(&cx.hir.fns, ms)[k];
                 add(cx, m.name, cx.named_at(m.name, m.at), Op(to, m.name), How::Declares)

@@ -57,8 +57,7 @@ pub fn name(cx: &mut Cx, n: Name, want: Option<TyId>) -> NodeId with Refusing {
     if let Some(l) = cx.local(n) {
         if let Ty::Owner(_, _) = cx.form_of(l.ty) { cx.here.moved.push(l.core) };
         uses::local(cx, n, cx.hir.site);
-        let v = cx.mk(Node::Var(l.core), l.ty);
-        return cx.expect(want, v)
+        return cx.expect(want, cx.mk(Node::Var(l.core), l.ty))
     };
     // A handler's state is no value: only its fields are read (`state`).
     if n == SELF_PARAM { return cx.mk(Node::Var(SELF), UNIT) };
@@ -67,7 +66,7 @@ pub fn name(cx: &mut Cx, n: Name, want: Option<TyId>) -> NodeId with Refusing {
         cx.whole(i);
         uses::item(cx, n, cx.hir.site, i)
     };
-    if let Some(w) = want { if let Some(v) = shadowed(cx, n, found, w) { return v } };
+    if let Some(w) = want && let Some(v) = shadowed(cx, n, found, w) { return v };
     match found {
         Some(Item::Variant(d, i)) => return make::variant(cx, d, i, None, None, want),
         Some(Item::Const(c)) => return constant(cx, c, want),
@@ -92,8 +91,7 @@ pub fn name(cx: &mut Cx, n: Name, want: Option<TyId>) -> NodeId with Refusing {
             return cx.nothing()
         },
     };
-    let f = function(cx, n, count);
-    expr(cx, f, want)
+    expr(cx, function(cx, n, count), want)
 }
 
 // Tells that `n`, the expression being lowered, is no value in scope.
@@ -165,7 +163,7 @@ fn expected(cx: &mut Cx, of: Option<Name>, n: Name, want: Option<TyId>) -> Optio
     let form = cx.form_of(want?);
     while let Ty::Borrow(_, t, _) = form { form = cx.form_of(t) };
     let Ty::Named(d, _, _) = form else { return None };
-    if let Some(e) = of { if cx.prog.data(d).name != e { return None } };
+    if let Some(e) = of && cx.prog.data(d).name != e { return None };
     let i = cx.prog.variant_named(d, n)?;
     if of.is_none() { uses::item(cx, n, cx.hir.site, Item::Variant(d, i)) };
     Some(make::variant(cx, d, i, None, None, want))
@@ -232,14 +230,10 @@ pub fn path(cx: &mut Cx, p: Path, want: Option<TyId>) -> NodeId with Refusing {
             _ => None,
         }
     };
-    if let Some(Head::Builtin(of)) = of {
-        if let Some(b) = op::bound(cx, of, n, want) { return b }
-    };
-    if let Some(h) = of {
-        if let Some(c) = cx.prog.assoc_const(h, n) {
-            cx.whole(Item::Const(c));
-            return constant(cx, c, want)
-        }
+    if let Some(Head::Builtin(of)) = of && let Some(b) = op::bound(cx, of, n, want) { return b };
+    if let Some(h) = of && let Some(c) = cx.prog.assoc_const(h, n) {
+        cx.whole(Item::Const(c));
+        return constant(cx, c, want)
     };
     if rows(&cx.hir.names, p.segs).len() == 2 {
         let e = rows(&cx.hir.names, p.segs)[0];
@@ -280,8 +274,7 @@ pub fn constant(cx: &mut Cx, c: ConstId, want: Option<TyId>) -> NodeId with Refu
         let n = make::variant(cx, d, i, None, None, Some(ty));
         return cx.expect(want, n)
     };
-    let n = cx.mk(Node::Const(c), ty);
-    cx.expect(want, n)
+    cx.expect(want, cx.mk(Node::Const(c), ty))
 }
 
 // The variant that holds nothing that `const` `c` is written as, where its type is not frozen
@@ -289,7 +282,7 @@ pub fn constant(cx: &mut Cx, c: ConstId, want: Option<TyId>) -> NodeId with Refu
 fn empty_variant(cx: &mut Cx, c: ConstId) -> Option<(DataId, u32)> with Alloc, Panic {
     let of = cx.prog.const_of(c);
     let Ty::Named(d, _, _) = cx.types.get(of.ty) else { return None };
-    let v = match cx.hir.get(cx.hir.consts[usize::from(of.from)].init?) {
+    let v = match cx.hir.get(cx.hir.consts[of.from].init?) {
         Expr::Name(v) => v,
         Expr::Path(p) => cx.hir.last(p).0,
         _ => return None,
@@ -330,8 +323,7 @@ fn deref(cx: &mut Cx, x: ExprId, u: Use, want: Option<TyId>) -> NodeId with Refu
     let n = if let Ty::Gen(_, t) = cx.form(n) {
         trapping(cx, Op::Gen(Generational::Get), &[n], t)
     } else {
-        let n = cx.hoist(n);
-        one_deref(cx, n)
+        one_deref(cx, cx.hoist(n))
     };
     cx.expect(want, n)
 }
@@ -417,15 +409,51 @@ pub fn base(cx: &mut Cx, b: ExprId, u: Use) -> NodeId with Refusing {
 }
 
 // `n.f`, `n` written `b`, through every borrow, as Core W projects.
-fn project(cx: &mut Cx, n: NodeId, b: ExprId, f: Name) -> NodeId with Refusing {
+fn project(cx: &mut Cx, n: NodeId, b: ExprId, f: Name) -> NodeId with Alloc, Panic {
+    match field_type(cx, cx.ty(n), b, f) {
+        FieldType::Known(t) => cx.mk(Node::Field(n, f), t),
+        FieldType::Open => {
+            let t = cx.infer.fresh(&mut cx.types);
+            let made = cx.mk(Node::Field(n, f), t);
+            cx.here.late.push((made, b));
+            made
+        },
+        FieldType::Lacking => cx.nothing(),
+    }
+}
+
+// Gives each field read of a type not known then the type it has in the one the rest of the body
+// says, in the order read: one may be a field of another.
+pub fn settle_fields(cx: &mut Cx) with Alloc, Panic {
+    for (n, b) in replace(&mut cx.here.late, Buf::new()).into_iter() {
+        let Node::Field(of, f) = cx.core.get(n) else { continue };
+        let t = match field_type(cx, cx.ty(of), b, f) {
+            FieldType::Known(t) => t,
+            FieldType::Open => continue,
+            FieldType::Lacking => WRONG,
+        };
+        cx.unify(t, cx.ty(n));
+    }
+}
+
+enum FieldType: forget copy {
+    Known(TyId),
+    // Of a type that nothing said yet fixes.
+    Open,
+    // No field, which is told.
+    Lacking,
+}
+
+// The type of field `f` of `b`, a value of type `t`, or of what it borrows.
+fn field_type(cx: &mut Cx, t: TyId, b: ExprId, f: Name) -> FieldType with Alloc, Panic {
     let at = naming::stepped(cx, b, f);
-    let t = cx.infer.shallow(&cx.types, cx.ty(n));
+    let t = cx.infer.shallow(&cx.types, t);
     while let Some(u) = target(cx, t) { t = cx.infer.shallow(&cx.types, u) };
     // A view's one field.
-    if let Ty::Slice(_) = cx.types.get(t) { return cx.mk(Node::Field(n, f), USIZE) };
+    if let Ty::Slice(_) = cx.types.get(t) { return FieldType::Known(USIZE) };
     let found = match cx.types.get(t) {
-        Ty::Wrong => return cx.nothing(),
-        Ty::Var(_) if cx.infer.lit(&cx.types, t).is_none() => cx.later("a field of this type"),
+        Ty::Wrong => return FieldType::Lacking,
+        Ty::Var(_) if cx.infer.lit(&cx.types, t).is_none() => return FieldType::Open,
         Ty::Named(d, home, args) => cx.prog.field_named(d, f).map(|f| (d, home, args, f.param.ty)),
         _ => None,
     };
@@ -440,12 +468,11 @@ fn project(cx: &mut Cx, n: NodeId, b: ExprId, f: Name) -> NodeId with Refusing {
         };
         let whole = Place { lo: cx.hir.place(b).lo, ..at };
         naming::lacks(cx, f, whole, Sought::Field, &text);
-        return cx.nothing()
+        return FieldType::Lacking
     };
     naming::field_visible(cx, d, f, at);
     uses::field(cx, d, f, at);
-    let ty = member(cx, d, home, args, of);
-    cx.mk(Node::Field(n, f), ty)
+    FieldType::Known(member(cx, d, home, args, of))
 }
 
 // Type `t` written in the declaration of `d`, at the instance `args` and home `home`.
@@ -470,7 +497,8 @@ pub fn bind_types(cx: &Cx, b: &mut Binds, ps: Span<elab::prog::TParam>, args: Li
     let k = 0;
     for p in rows(&cx.prog.tparams, ps) {
         if let elab::prog::Sort::Type = p.sort {
-            b.types.push((p.name, cx.types.tys(args)[k]));
+            // One not given is a fault of the type's (W-TypeArity).
+            b.types.push((p.name, cx.types.tys(args).get(k).copied() ?? WRONG));
             k += 1
         }
     }
@@ -531,8 +559,7 @@ fn apart(cx: &mut Cx, places: Span<ExprId>, v: ExprId) -> NodeId with Refusing {
     let taken = hir::Stmt::LetPat(cx.hir.pat(Pat::Tuple(parts), whole), None, v, None);
     stmts.insert(0, taken);
     let b = hir::Block { stmts: put(&mut cx.hir.stmts, &stmts), tail: None };
-    let b = cx.hir.expr(Expr::Block(b), whole);
-    expr(cx, b, None)
+    expr(cx, cx.hir.expr(Expr::Block(b), whole), None)
 }
 
 // `p = v`, `p op= v`: the latter is `p = p op v`.

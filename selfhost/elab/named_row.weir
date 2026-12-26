@@ -7,7 +7,7 @@ use diag::{Diagnostic, Edit, Fix, FixClass, Note};
 use elab::cx::{Cx};
 use elab::fault::{Rule};
 use elab::hir::{Atom, FileId};
-use elab::lose::{Halted, Lose, OneItem};
+use elab::lose::{Lose, OneItem, Taken, told};
 use elab::name::{HEAP};
 use elab::naming;
 use elab::prog::{Item, NamedRow, RowPart, RowUse};
@@ -32,12 +32,13 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
     for r in cx.prog.named_rows.ids() {
         at(cx, Item::Row(r));
         let own: Buf<Step> = Buf::new();
-        let ok = with OneItem {
-            with Halted;
+        let why = with OneItem(None) {
+            with Taken;
             let row = *cx.prog.named_rows.at(r);
             read(cx, row, &mut own);
-            true
+            None
         };
+        let ok = told(&why);
         done(cx, Item::Row(r), ok);
         steps.push(own)
     };
@@ -48,7 +49,7 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
 
 // Adds to `out` what the atoms of `r` name.
 fn read(cx: &mut Cx, r: NamedRow, out: &mut Buf<Step>) with Refusing {
-    let atoms = cx.hir.named_rows[usize::from(r.from)].atoms;
+    let atoms = cx.hir.named_rows[r.from].atoms;
     for i in 0..atoms.count() {
         let a = rows(&cx.hir.atoms, atoms)[i];
         let of = cx.resolve(a.effect);
@@ -127,7 +128,7 @@ fn whole(cx: &mut Cx, r: RowId, steps: &Buf<Buf<Step>>, state: &mut Buf<State>) 
             Own(p) => parts.push(p),
             Through(to, at) => {
                 whole(cx, to, steps, state);
-                if state[usize::from(to.0)] is Begun {
+                if state[to.0] is Begun {
                     let n = show::name(cx, cx.prog.named_rows.at(r).name);
                     cx.fault(Rule::Name, at, f"row `{n}` is declared through itself");
                     continue

@@ -65,9 +65,7 @@ pub fn emit(cx: &mut Cx, e: &mut Emit, t: TreeId) -> NodeId with Refusing {
 fn tree(cx: &mut Cx, e: &mut Emit, t: TreeId) -> NodeId with Refusing {
     let of = e.m.tree(t);
     let at = e.place(cx, t);
-    if let Some(o) = tested(of) {
-        if is_owned_box(cx, e, o, at, e.lent(o)) { return cx.nothing() }
-    };
+    if let Some(o) = tested(of) && is_owned_box(cx, e, o, at, e.lent(o)) { return cx.nothing() };
     // What tests stands where the first pattern it is a test of does.
     let was = (cx.core.site, cx.hir.site);
     if tested(of).is_some() && e.arms.len != 0 {
@@ -143,7 +141,7 @@ fn stand(cx: &mut Cx, e: &Emit, t: TreeId) -> (Option<ExprId>, Place) with Alloc
         if next.is_empty() { return was };
         t = next[0]
     };
-    let p = rows(&cx.hir.arms, e.arms)[usize::from(arm)].pattern;
+    let p = rows(&cx.hir.arms, e.arms)[arm].pattern;
     if cx.hir.pat_of(p) is hir::Pat::Wild | hir::Pat::Bind(_) { return was };
     stand_at(cx, cx.hir.pat_place(p))
 }
@@ -356,8 +354,7 @@ pub fn lent_local(cx: &mut Cx, x: Name, m: Mutability, t: TyId) -> NodeId with A
 
 // What a test at `o` reads: the value there, or what it holds when it is a box.
 pub fn opened(cx: &mut Cx, e: &Emit, o: OccId) -> NodeId with Alloc, Panic {
-    let n = value(cx, e, o);
-    unboxed(cx, n)
+    unboxed(cx, value(cx, e, o))
 }
 
 pub fn unboxed(cx: &mut Cx, n: NodeId) -> NodeId with Alloc, Panic {
@@ -437,10 +434,7 @@ pub fn holds(cx: &mut Cx, e: &Emit, i: IntTest, c: IntCase) -> NodeId with Refus
         Some(compared(cx, e, i, ast::BinOp::Le, c.hi, c.suffix))
     };
     match (lo, hi) {
-        (Some(l), Some(h)) => {
-            let no = cx.mk(Node::Bool(false), BOOL);
-            choose(cx, l, h, no)
-        },
+        (Some(l), Some(h)) => { choose(cx, l, h, cx.mk(Node::Bool(false), BOOL)) },
         (Some(one), None) | (None, Some(one)) => one,
         (None, None) => cx.mk(Node::Bool(true), BOOL),
     }
@@ -497,8 +491,7 @@ pub fn instance(cx: &mut Cx, t: TyId, d: DataId) -> Option<(Option<Region>, List
             } else {
                 None
             };
-            let of = cx.types.of(Ty::Named(d, home, targs));
-            cx.unify(t, of);
+            cx.unify(t, cx.types.of(Ty::Named(d, home, targs)));
             (home, targs)
         },
         _ => return None,
@@ -646,7 +639,7 @@ fn case(
     let names: Buf<Name> = Buf::new();
     let parts: Buf<OccId> = Buf::new();
     for &t in types, k in 0u32.. {
-        let slot = rows(&e.m.slots, a.slots)[usize::from(k)];
+        let slot = rows(&e.m.slots, a.slots)[k];
         // Read where it is, the value is never built again.
         if slot is Slot::Rebuild && whole.in_place { slot = Slot::Wild };
         let held = if let Some(m) = lend { cx.types.borrow(m, t) } else { t };
@@ -720,7 +713,7 @@ fn strukt(
             names.push(name);
             Held::of(t, Some(name))
         } else {
-            let name = rows(&cx.prog.fields, cx.prog.fields_of(d))[usize::from(k)].param.name;
+            let name = rows(&cx.prog.fields, cx.prog.fields_of(d))[k].param.name;
             Held::field(t, name, lent)
         };
         e.set(p, Some(h));
@@ -765,8 +758,7 @@ fn moves_part(cx: &mut Cx, e: &mut Emit, o: OccId, types: &[TyId], t: TreeId) ->
 {
     for &ty in types, k in 0u32.. {
         if is_copy(cx, ty) { continue };
-        let p = e.m.part(o, Step::At(k));
-        if moves(cx, e, p, ty, t) { return true }
+        if moves(cx, e, e.m.part(o, Step::At(k)), ty, t) { return true }
     };
     false
 }
@@ -779,12 +771,10 @@ fn moves(cx: &mut Cx, e: &mut Emit, o: OccId, ty: TyId, t: TreeId) -> Bool with 
         },
         Tree::Switch(p, _, cases) => if p == o && reads_some(&e.m, cases) { return true },
         Tree::Struct(p, d, then) => {
-            if p == o && may_open(cx, d) {
-                if let Ty::Named(x, home, targs) = cx.form_of(ty) {
-                    if x == d {
-                        let types = part_types(cx, d, None, home, targs);
-                        if moves_part(cx, e, o, &types, then) { return true }
-                    }
+            if p == o && may_open(cx, d) && let Ty::Named(x, home, targs) = cx.form_of(ty) {
+                if x == d {
+                    let types = part_types(cx, d, None, home, targs);
+                    if moves_part(cx, e, o, &types, then) { return true }
                 }
             }
         },

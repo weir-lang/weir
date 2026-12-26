@@ -13,7 +13,7 @@ use elab::cx::{Cx};
 use elab::emit_item::{fn_caps, item, limit, maybe, text, ty, tys};
 use elab::hir;
 use elab::hir::{ExprId, Extent, FileId, Path};
-use elab::lose::{Halted, Lose, OneItem};
+use elab::lose::{Lose, OneItem, Taken, told};
 use elab::name::{Name};
 use elab::naming;
 use elab::parts;
@@ -163,7 +163,7 @@ pub fn ordered(cx: &Cx, r: &Reached) -> Buf<Item> with Alloc, Panic {
     for &i in &r.items {
         if cx.prog.is_lost(i) || !implied && is_implied(cx, i) { continue };
         let Some(order) = order_of(cx, i) else { continue };
-        placed.push(Placed { rank: ranks[usize::from(order.file)], order, item: i })
+        placed.push(Placed { rank: ranks[order.file], order, item: i })
     };
     sort_by(&mut placed[..], |a, b| {
         let (p, q) = (a.order, b.order);
@@ -210,16 +210,17 @@ pub fn emit_each(
         let cx = &*cx;
         let copy = if judged { cx.prog.copies.get(&i) } else { None };
         let from = places.upto(places.count());
-        let ok = with OneItem {
-            with Halted;
+        let why = with OneItem(None) {
+            with Taken;
             with Numbered(&mut *places, of, Place { file: 0, lo: 0, hi: 0 });
             if let Some(c) = copy {
                 with Moved(c.at) { out.push(item(cx, i, s)) }
             } else {
                 out.push(item(cx, i, s))
             };
-            true
+            None
         };
+        let ok = told(&why);
         if let Some(c) = copy {
             places.copied(from, c.note.clone(), origin(cx, c.of) ?? c.at, c.std)
         };
@@ -290,7 +291,7 @@ fn ranks(cx: &Cx) -> Buf<u32> with Alloc, Panic {
     let files = cx.scopes.ordered(&cx.names, false);
     let out: Buf<u32> = Buf::new();
     out.resize(files.len(), 0);
-    for &f in &files, k in 0u32.. { out[usize::from(f)] = k };
+    for &f in &files, k in 0u32.. { out[f] = k };
     out
 }
 

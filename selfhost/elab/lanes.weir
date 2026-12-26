@@ -8,8 +8,11 @@ use elab::core::{Node, NodeId};
 use elab::cx::{Cx};
 use elab::fault::{Rule};
 use elab::hir;
-use elab::hir::{ExprId};
+use elab::hir::{Expr, ExprId};
+use elab::name::{Name, SIMD};
+use elab::naming;
 use elab::op::{lane, lane_ty};
+use elab::show;
 use elab::show::{shown};
 use elab::types::{BOOL, Len, Ty, TyId, U64, UNIT, USIZE, WRONG};
 use elab::view::{Shape, lent, view_of};
@@ -17,9 +20,13 @@ use refuse::{Refusing};
 use table::{put, rows};
 use token::{IntTy};
 
-// `Simd::name(…)`. Over a byte view `load` and `store` are the word built-ins', of its bytes in
-// order.
-pub fn path(cx: &mut Cx, name: &[u8], c: hir::Call, want: Option<TyId>) -> NodeId with Refusing {
+// `of::m(…)`, `of` being `Simd` or `Mask`. Over a byte view `load` and `store` are the word
+// built-ins', of its bytes in order.
+pub fn path(cx: &mut Cx, of: Name, m: Name, c: hir::Call, want: Option<TyId>) -> NodeId with
+    Refusing,
+{
+    let name: Buf<u8> = Buf::from_slice(cx.names.text(m));
+    let name = if of == SIMD { name.as_bytes() } else { b"" };
     let args: Buf<ExprId> = Buf::from_slice(rows(&cx.hir.expr_lists, c.args));
     let stores = name == b"store";
     let op = match name {
@@ -44,7 +51,17 @@ pub fn path(cx: &mut Cx, name: &[u8], c: hir::Call, want: Option<TyId>) -> NodeI
         },
         b"load" => Op::Lanes(Lanes::Load),
         b"store" => Op::Lanes(Lanes::Store),
-        _ => cx.later("this path of a vector"),
+        _ => {
+            let at = cx.hir.place(c.callee);
+            if let Expr::Path(p) = cx.hir.get(c.callee) { at = naming::last(cx, p) };
+            let (of, m) = (show::name(cx, of), show::name(cx, m));
+            cx.fault(
+                Rule::Name,
+                at,
+                f"`{of}::{m}` is no vector built-in: `Simd::splat`, `Simd::load`, `Simd::store`, `Simd::from_array`, `Simd::from` and `Simd::try_from` are; the others are methods",
+            );
+            return cx.nothing()
+        },
     };
     let args = put(&mut cx.hir.expr_lists, &args);
     call(cx, op, c.targs, c.caps, args, want)
@@ -202,15 +219,13 @@ pub fn operands(cx: &mut Cx, m: &mut Made, o: Lanes, es: &[ExprId], want: Option
             let Some((n, l)) = vector(cx, t) else { return WRONG };
             let l = lane(cx, l);
             let a = cx.types.of(Ty::Array(n, l));
-            if let Some(w) = want {
-                if cx.form_of(w) is Ty::Array(_, _) && !cx.unify(w, a) {
-                    let (a, w) = (shown(cx, a), shown(cx, w));
-                    cx.wrong(
-                        Rule::Type,
-                        f"`to_array` makes a `{a}` from this vector, but its type here is `{w}`",
-                    );
-                    return WRONG
-                }
+            if let Some(w) = want && cx.form_of(w) is Ty::Array(_, _) && !cx.unify(w, a) {
+                let (a, w) = (shown(cx, a), shown(cx, w));
+                cx.wrong(
+                    Rule::Type,
+                    f"`to_array` makes a `{a}` from this vector, but its type here is `{w}`",
+                );
+                return WRONG
             };
             a
         },
@@ -223,8 +238,7 @@ pub fn operands(cx: &mut Cx, m: &mut Made, o: Lanes, es: &[ExprId], want: Option
         WithLane => {
             let t = m.arg(cx, es[0], None);
             m.arg(cx, es[1], Some(USIZE));
-            let l = lane_ty(cx, t);
-            m.arg(cx, es[2], l);
+            m.arg(cx, es[2], lane_ty(cx, t));
             t
         },
         Reverse => m.arg(cx, es[0], None),

@@ -110,7 +110,8 @@ fn payload(cx: &mut Cx, d: DataId, i: u32, m: Made, args: Span<ExprId>) -> Span<
     let takes = cx.types.tys(fields).len();
     if args.count() != takes {
         let v = show::variant(cx, d, i);
-        cx.miscounted(f"variant `{v}`", takes, args.count())
+        // As the checker says it, which counts no singular.
+        cx.told_below("W-Arity", f"variant `{v}` takes {takes} arguments, {args.count()} given")
     };
     for k in 0..args.count() {
         let e = cx.hir.nth(args, k);
@@ -267,8 +268,7 @@ fn named_variant(
     };
     let args = cx.list(&args);
     let call = Call { callee: Callee::Variant(d, i), targs: m.targs, caps: Span::none(), args };
-    let v = cx.mk(Node::Call(call), m.ty);
-    after(cx, from, v)
+    after(cx, from, cx.mk(Node::Call(call), m.ty))
 }
 
 // Why a value of variant `i` of `d` is not written with the braces `init`.
@@ -429,8 +429,7 @@ pub fn range(
     want: Option<TyId>,
 ) -> NodeId with Refusing {
     let name = if inclusive { "range_inclusive__std__iter" } else { "range__std__iter" };
-    let e = std_call(cx, name, &[lo, hi]);
-    expr(cx, e, want)
+    expr(cx, std_call(cx, name, &[lo, hi]), want)
 }
 
 // The `Alloc` an allocation takes and the region it serves; `waits`: the region is one the
@@ -496,8 +495,8 @@ pub fn allocate(cx: &mut Cx, s: Serving, form: Node, ty: TyId) -> NodeId with Al
     while 0 < i {
         i -= 1;
         let c = cx.here.caps[i];
-        if c.effect == alloc && cx.is_live(&c) {
-            if let Some(r) = c.region { cx.here.serving.push((r, c.cap)) }
+        if c.effect == alloc && cx.is_live(&c) && let Some(r) = c.region {
+            cx.here.serving.push((r, c.cap))
         }
     };
     let row = u32::try_from(cx.here.pending.len()).expect("a body has fewer than 2^32 boxes");
@@ -509,7 +508,7 @@ pub fn allocate(cx: &mut Cx, s: Serving, form: Node, ty: TyId) -> NodeId with Al
 // What an allocation that waited is, its region settled; that nothing serves it is told at the
 // expression being read.
 pub fn allocated(cx: &mut Cx, row: u32) -> Node with Alloc, Panic {
-    let p = cx.here.pending[usize::from(row)];
+    let p = cx.here.pending[row];
     let region = cx.infer.settled_region(p.region);
     for i in p.from..p.to {
         let (r, cap) = cx.here.serving[i];
@@ -599,7 +598,6 @@ fn boxed(cx: &mut Cx, s: Serving, form: Node, held: TyId, want: Option<TyId>) ->
     Alloc,
     Panic,
 {
-    let ty = cx.types.of(Ty::Boxed(s.region, held));
-    let n = allocate(cx, s, form, ty);
+    let n = allocate(cx, s, form, cx.types.of(Ty::Boxed(s.region, held)));
     cx.expect(want, n)
 }

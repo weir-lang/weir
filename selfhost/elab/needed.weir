@@ -1,0 +1,288 @@
+// What of std a program reaches by the names it writes, which is all of it that is built: a function or
+// an inherent method that nothing says the name of is `Item::LeftOut`, or no member. `weir pack` writes
+// which names each says, so to find them reads no text (`FILE`).
+//
+// Names decide, not what they resolve to: one said anywhere keeps every function of that name, so what is
+// looked up among those kept is looked up among all. Where something is wrong with the program, all of
+// std is read again for what is said of it (tool/program.weir).
+//
+// The file is words of 32 bits, the lowest byte first: how many names and how many modules; of each name
+// where its text ends; of each module where the text of its path ends, then where in what follows are the
+// names its other items say and how many, and its functions and how many; a function's name, where the
+// names it says are and how many. Then the texts, the names' in their order.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{Ord};
+use std::id::{BitSet};
+use std::map::{HashMap};
+use std::wire::{put_u32_le};
+use elab::build_ty::{At};
+use elab::lazy::{is_inherent, said};
+use surface::tree::{Id, Kind};
+use surface::word::{Word};
+
+pub const FILE: Str = "std/names";
+
+// What lowering looks for by a name it writes itself. The first row must be here: `for` asks whether a
+// type has a method of that name and takes another form where it has not, so one left out would change
+// the program and be told by nothing. The others are refused where they are not there, and std is then
+// read again: they are here for what that costs.
+const ASKED: [Str; 26] = [
+    "iter",
+    "iter_mut",
+    "len",
+    "get",
+    "get_mut",
+    "next",
+    "cmp_slices",
+    "debugged",
+    "eq_slices",
+    "float_fmt",
+    "formatted",
+    "formatted_then",
+    "get_ref",
+    "index",
+    "index_mut",
+    "index_ref",
+    "int_fmt",
+    "padded",
+    "range",
+    "range_inclusive",
+    "range_mut",
+    "replace_at",
+    "slice",
+    "slice_mut",
+    "swap",
+    "chunks_exact",
+];
+
+// The functions of a module that may be left out, in the order they are built in.
+pub fn functions(a: &At) -> Buf<Id> with Alloc, Panic {
+    let out: Buf<Id> = Buf::new();
+    for i in a.tree.nodes(a.tree.root()) {
+        match a.tree.kind(i) {
+            Some(Kind::Fn) if may_go(a, i) => out.push(i),
+            Some(Kind::Impl) if is_inherent(a, i) => {
+                for c in a.tree.nodes(i) {
+                    if a.tree.is(c, Kind::ImplMethod) && may_go(a, c) { out.push(c) }
+                }
+            },
+            _ => (),
+        }
+    };
+    out
+}
+
+// Whether function or method `i` is one that native code or the compiler asks for by no name.
+pub fn may_go(a: &At, i: Id) -> Bool with Panic {
+    for c in a.tree.nodes(i) {
+        if a.tree.is(c, Kind::ItemAttr) && a.tree.attr(c) == Some(Word::Builtin) { return false }
+    };
+    !a.has(i, Word::Export)
+}
+
+fn name_of(a: &At, i: Id) -> &[u8] with Panic {
+    let at = a.first_at(i);
+    &a.src[at.lo..at.hi]
+}
+
+// The text of `FILE` for the modules `of`, each by its path in std.
+pub fn written(of: &Buf<(Buf<u8>, At)>) -> Buf<u8> with Alloc, Panic {
+    let texts: Buf<Buf<u8>> = Buf::new();
+    for (_, a) in of { for &i in &functions(a) { texts.push(Buf::from_slice(name_of(a, i))) } };
+    texts.sort_by(|a, b| a.cmp(b) is Less);
+    texts.dedup();
+    let numbers: HashMap<Buf<u8>, u32> = HashMap::new();
+    for t in &texts, k in 0u32.. {
+        numbers.insert(t.clone(), k);
+    };
+    // The names said, the functions, and of each module what it has of both.
+    let (words, fns, rows): (Buf<u32>, Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new(), Buf::new());
+    let list = |a: &At, of: &[Id], but: &[Id]| {
+        let met: BitSet<u32> = BitSet::new();
+        for &i in of {
+            said(a, i, but, |t| {
+                if let Some(&k) = numbers.get_view(t) {
+                    met.insert(k);
+                }
+            })
+        };
+        // The form of a function that checks an index is asked for by the name of the one that does not,
+        // which is called in its place where the other is not there (elab::view).
+        let checked: Buf<u32> = Buf::new();
+        for k in met.iter() {
+            let name = texts[usize::from(k)].clone();
+            name.extend_from_str("_checked");
+            if let Some(&c) = numbers.get(&name) { checked.push(c) }
+        };
+        for &c in &checked {
+            met.insert(c);
+        };
+        let at = words.len().wrap::<u32>();
+        for k in met.iter() { words.push(k) };
+        (at, words.len().wrap::<u32>() -% at)
+    };
+    for (_, a) in of {
+        let own = functions(a);
+        let others: Buf<Id> = Buf::new();
+        for i in a.tree.nodes(a.tree.root()) {
+            if !a.tree.is(i, Kind::Use) && !own.contains(&i) { others.push(i) }
+        };
+        let (at, n) = list(a, &others, &own);
+        rows.push(at);
+        rows.push(n);
+        rows.push(fns.len().wrap::<u32>());
+        rows.push(own.len().wrap::<u32>());
+        for &i in &own {
+            fns.push(*numbers.get_view(name_of(a, i)).expect("its name was numbered"));
+            let (at, n) = list(a, &[i], &[]);
+            fns.push(at);
+            fns.push(n)
+        }
+    };
+    let out: Buf<u8> = Buf::new();
+    put_u32_le(&mut out, texts.len().wrap::<u32>());
+    put_u32_le(&mut out, of.len().wrap::<u32>());
+    let end = 0u32;
+    for t in &texts {
+        end += t.len().wrap::<u32>();
+        put_u32_le(&mut out, end)
+    };
+    // Past the head and the modules' rows, the functions; past those, the names said.
+    let first = 2 + texts.len().wrap::<u32>() + 5 * of.len().wrap::<u32>();
+    let past = first + fns.len().wrap::<u32>();
+    for (path, _) in of, k in 0usize.. {
+        end += path.len().wrap::<u32>();
+        put_u32_le(&mut out, end);
+        put_u32_le(&mut out, past + rows[4 * k]);
+        put_u32_le(&mut out, rows[4 * k + 1]);
+        put_u32_le(&mut out, first + rows[4 * k + 2]);
+        put_u32_le(&mut out, rows[4 * k + 3])
+    };
+    for &w in &fns, k in 0usize.. { put_u32_le(&mut out, if k % 3 == 1 { past + w } else { w }) };
+    for &w in &words { put_u32_le(&mut out, w) };
+    for t in &texts { out.extend_from_slice(t) };
+    for (path, _) in of { out.extend_from_slice(path) };
+    out
+}
+
+// Finds what is reached.
+pub struct Needed {
+    file: Buf<u8>,
+    // Where the texts start.
+    texts: usize,
+    names: u32,
+    modules: u32,
+    met: BitSet<u32>,
+    todo: Buf<u32>,
+    // Of each name the function last read that has it, and of each function the one before; counted from 1.
+    last: Buf<u32>,
+    fns: Buf<(u32, u32)>,
+}
+
+impl Clone for Needed = DeriveClone;
+
+impl Needed {
+    pub fn new(file: Buf<u8>) -> Needed with Alloc, Panic {
+        let (names, modules) = (load_le::<u32>(&file, 0), load_le::<u32>(&file, 4));
+        let n = Needed {
+            file,
+            texts: 0,
+            names,
+            modules,
+            met: BitSet::new(),
+            todo: Buf::new(),
+            last: Buf::new(),
+            fns: Buf::new(),
+        };
+        let all = if modules == 0 { n.end(names) } else { n.word(2 + names + 5 * (modules - 1)) };
+        n.texts = n.file.len() - usize::from(all);
+        n.last.resize(usize::from(names), 0);
+        n
+    }
+
+    fn word(&self, k: u32) -> u32 with Panic {
+        load_le::<u32>(&self.file, 4 * usize::from(k))
+    }
+
+    // Where the texts of the first `k` names end.
+    fn end(&self, k: u32) -> u32 with Panic {
+        if k == 0 { 0 } else { self.word(1 + k) }
+    }
+
+    fn text(&self, from: u32, to: u32) -> &[u8] with Panic {
+        &self.file[self.texts + usize::from(from)..self.texts + usize::from(to)]
+    }
+
+    // What is reached whatever the program says: the names lowering has, `known`, and those it asks for.
+    pub fn asked(&mut self, known: &[Str]) with Alloc, Panic {
+        for k in known {
+            let k = k.as_bytes();
+            self.says(if let Some((_, last)) = k.rsplit_once_str(b"__") { last } else { k })
+        };
+        for a in &ASKED { self.says(a.as_bytes()) }
+    }
+
+    // The program says `name`.
+    pub fn says(&mut self, name: &[u8]) with Alloc, Panic {
+        let (lo, hi) = (0u32, self.names);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.text(self.end(mid), self.end(mid + 1)).cmp(&name) {
+                Less => lo = mid + 1,
+                Greater => hi = mid,
+                Equal => return self.meet(mid),
+            }
+        }
+    }
+
+    fn meet(&mut self, k: u32) with Alloc {
+        if self.met.insert(k) { self.todo.push(k) }
+    }
+
+    fn meets(&mut self, at: u32, n: u32) with Alloc, Panic {
+        for k in at..at + n { self.meet(self.word(k)) }
+    }
+
+    // The program loads the module at `path` in std: its functions' names, in the order of `functions`.
+    // `None` where the file has it not.
+    pub fn loads(&mut self, path: &[u8]) -> Option<Buf<u32>> with Alloc, Panic {
+        let from = self.end(self.names);
+        for m in 0..self.modules {
+            let row = 2 + self.names + 5 * m;
+            let to = self.word(row);
+            if self.text(from, to) != path {
+                from = to;
+                continue
+            };
+            self.meets(self.word(row + 1), self.word(row + 2));
+            let (at, n) = (self.word(row + 3), self.word(row + 4));
+            let out: Buf<u32> = Buf::new();
+            for k in 0..n {
+                let f = at + 3 * k;
+                let name = self.word(f);
+                self.fns.push((f, self.last[usize::from(name)]));
+                self.last[usize::from(name)] = self.fns.len().wrap::<u32>();
+                out.push(name)
+            };
+            return Some(out)
+        };
+        None
+    }
+
+    // Has every function that is reached say its names in turn.
+    pub fn settle(&mut self) with Alloc, Panic {
+        while let Some(k) = self.todo.pop() {
+            let f = self.last[usize::from(k)];
+            while f != 0 {
+                let (row, before) = self.fns[usize::from(f) - 1];
+                self.meets(self.word(row + 1), self.word(row + 2));
+                f = before
+            }
+        }
+    }
+
+    pub fn keeps(&self, name: u32) -> Bool {
+        self.met.contains(name)
+    }
+}

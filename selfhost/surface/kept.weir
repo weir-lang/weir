@@ -1,0 +1,176 @@
+// The tree of a file as bytes, which `weir pack` puts beside each file of std (tool/packed.weir): the
+// loader takes it for the file's `parse::outline`, some fifty times sooner than it would read the text. It
+// has no white space and no comment but documentation, which elaboration passes over.
+//
+// How many rows and how many identifiers left unread, a word of 32 bits each; then the rows, a word of
+// 64 bits each, from the lowest bit: its form's place in `forms`, 10 bits; the way from the start of the
+// row before to its own, 18 bits and a sign; its length, 19 bits; how many rows it holds, 16 bits, but
+// for the first, which holds all. Then the identifiers, 32 bits each: the way from the end of the one
+// before, 22 bits, and its length. The lowest byte of a word is first.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::wire::{put_u32_le, put_u64_le};
+use surface::parse::{outline};
+use surface::token::{DocKind, Piece, Sym, Syntax, Tok};
+use surface::tree::{Form, Kind, Row, Tree, mark_of};
+use surface::word::{Word};
+use token::{FloatTy, IntTy};
+
+// Every form that a row can have.
+fn forms() -> Buf<Form> with Alloc {
+    let out: Buf<Form> = Buf::with_capacity(512);
+    comptime for v in variants::<Kind>() { out.push(Form::Node([v] {})) };
+    for t in [
+        Tok::Space,
+        Tok::LineComment,
+        Tok::BlockComment,
+        Tok::Doc(DocKind::Outer),
+        Tok::Doc(DocKind::Inner),
+        Tok::Char,
+        Tok::Str,
+        Tok::ByteStr,
+        Tok::FmtSpec,
+        Tok::Label,
+        Tok::Hole,
+        Tok::Error,
+        Tok::Eof,
+        Tok::Int(None),
+        Tok::Float(None),
+    ] { out.push(Form::Leaf(t)) };
+    comptime for v in variants::<IntTy>() { out.push(Form::Leaf(Tok::Int(Some([v] {})))) };
+    comptime for v in variants::<FloatTy>() { out.push(Form::Leaf(Tok::Float(Some([v] {})))) };
+    comptime for v in variants::<Piece>() { out.push(Form::Leaf(Tok::Interp([v] {}))) };
+    comptime for v in variants::<Sym>() { out.push(Form::Leaf(Tok::Sym([v] {}))) };
+    comptime for v in variants::<Word>() { out.push(Form::Leaf(Tok::Ident([v] {}))) };
+    comptime for v in variants::<Word>() { out.push(Form::Leaf(Tok::Kw([v] {}))) };
+    out
+}
+
+fn is_passed_over(f: Form) -> Bool {
+    f is Form::Leaf(Tok::Space | Tok::LineComment | Tok::BlockComment)
+}
+
+const FORM: u32 = 10;
+const WAY: u32 = 19;
+const LEN: u32 = 19;
+const SIZE: u32 = 16;
+
+fn fits(n: u32, bits: u32) -> Bool {
+    n >> (bits & 31) == 0
+}
+
+// The bytes `of` gives back `t` from; `None` where something of it is too large for its place there.
+pub fn bytes(t: &Tree) -> Option<Buf<u8>> with Alloc, Panic {
+    let forms = forms();
+    let rows = t.rows();
+    // How many of the rows before each are kept.
+    let kept: Buf<u32> = Buf::with_capacity(rows.len() + 1);
+    let n = 0u32;
+    for r in rows {
+        kept.push(n);
+        if !is_passed_over(r.form) { n += 1 }
+    };
+    kept.push(n);
+    let out: Buf<u8> = Buf::new();
+    put_u32_le(&mut out, n);
+    put_u32_le(&mut out, u32::try_from(t.words().len())?);
+    let at = 0u32;
+    for r in rows, i in 0usize.. {
+        if is_passed_over(r.form) { continue };
+        let form = u32::try_from(forms.iter().position(|f| *f == r.form)?)?;
+        let way = if r.lo < at { (at - r.lo) << 1 | 1 } else { (r.lo - at) << 1 };
+        let len = r.hi - r.lo;
+        let size = if i == 0 { 0 } else { kept[i + usize::from(r.size)] - kept[i] };
+        if !(fits(form, FORM) && fits(way, WAY) && fits(len, LEN) && fits(size, SIZE)) {
+            return None
+        };
+        let word = u64::from(form) | u64::from(way) << 10 | u64::from(len) << 29 | u64::from(
+            size,
+        ) << 48;
+        put_u64_le(&mut out, word);
+        at = r.lo
+    };
+    let end = 0u32;
+    for &(lo, hi) in t.words() {
+        let (way, len) = (lo - end, hi - lo);
+        if !(fits(way, 22) && fits(len, 10)) { return None };
+        put_u32_le(&mut out, way | len << 22);
+        end = hi
+    };
+    Some(out)
+}
+
+// The tree that `bytes` wrote.
+pub fn of(b: &[u8]) -> Tree with Alloc, Panic {
+    let forms = forms();
+    let marks: Buf<u64> = Buf::with_capacity(forms.len());
+    for f in &forms { marks.push(mark_of(*f)) };
+    let n = usize::from(load_le::<u32>(b, 0));
+    let (whole, words) = (&b[8..8 + 8 * n], &b[8 + 8 * n..]);
+    let rows: Buf<Row> = Buf::with_capacity(n);
+    let held: Buf<u64> = Buf::new();
+    held.resize(n, 0);
+    // The nodes around the row, each with where its subtree ends.
+    let around: Buf<(usize, usize)> = Buf::new();
+    let (of, end) = (0usize, n);
+    let lo = 0u32;
+    for w in whole.chunks_exact(8), i in 0usize.. {
+        let w = load_le::<u64>(w, 0);
+        let form = (w & 0x3FF).wrap::<usize>();
+        let way = (w >> 10).wrap::<u32>() & 0x7_FFFF;
+        lo = if way & 1 == 0 { lo +% (way >> 1) } else { lo -% (way >> 1) };
+        let len = (w >> 29).wrap::<u32>() & 0x7_FFFF;
+        let size = if i == 0 { n.wrap::<u32>() } else { (w >> 48).wrap::<u32>() };
+        rows.push(Row { form: forms[form], lo, hi: lo +% len, size });
+        while end <= i {
+            let (o, e) = around.pop().expect("the first row holds all");
+            of = o;
+            end = e
+        };
+        held[of] = held[of] | marks[form];
+        if 1 < size {
+            around.push((of, end));
+            of = i;
+            end = i + usize::from(size)
+        }
+    };
+    let unread: Buf<(u32, u32)> = Buf::with_capacity(words.len() / 4);
+    let end = 0u32;
+    for w in words.chunks_exact(4) {
+        let w = load_le::<u32>(w, 0);
+        let lo = end +% (w & 0x3F_FFFF);
+        end = lo +% (w >> 22);
+        unread.push((lo, end))
+    };
+    Tree::made(rows, held, unread)
+}
+
+handler Sound for Syntax with Panic {
+    fn error(_lo, _hi, _msg, _mend) {
+        Panic.panic("it parses")
+    }
+}
+
+#[test]
+fn a_tree_kept_is_the_outline_without_its_space() with Alloc, Free, Panic {
+    with Sound;
+    let src = b"//! Of it.\nuse a::b;\n\n// Not read.\npub fn f(x: u8, y: Int) -> Bool {\n    x < 3u8 && y != 0\n}\n\n/// A \xC3\xA9.\npub struct P(pub f32);\n";
+    let t = outline(src);
+    let b = bytes(&t).expect("it is small");
+    let back = of(&b);
+    let left = 0usize;
+    for r in t.rows() { if is_passed_over(r.form) { left += 1 } };
+    assert(0 < left, "white space was read");
+    assert_eq(back.rows().len(), t.rows().len() - left);
+    let of_t = t.rows().iter().filter(|r| !is_passed_over(r.form));
+    for (a, b) in of_t.zip(back.rows().iter()) {
+        assert(a.form == b.form && a.lo == b.lo && a.hi == b.hi, "a row is as it was")
+    };
+    // `x` and `y`.
+    assert_eq(back.unread(back.root()).len(), 2);
+    assert(back.unread(back.root()) == t.unread(t.root()), "so are the words");
+    assert_eq(usize::from(back.rows()[0].size), back.rows().len());
+    let f = back.child(back.root(), Kind::Fn).expect("the function is there");
+    assert(back.child(f, Kind::Unread).is_some(), "with its body");
+    assert(back.child(f, Kind::Where).is_none(), "and no more")
+}

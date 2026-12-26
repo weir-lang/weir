@@ -4,12 +4,15 @@
 // file reaches it, a method of a trait whose `impl`s it gates, or its module another way.
 use std::buf::{Buf};
 use std::bytes::{find_byte};
+use std::clone::{Clone, DeriveClone};
 use std::id::{BitSet};
-use elab::build_ty::{At};
+use elab::build::{Sound};
+use elab::build_ty::{At, plain};
 use elab::cx::{Cx};
 use elab::hir::{Const, FileId, Fn, Imported, Item, Path};
 use elab::name::{Name, STD};
-use surface::token::{Sym, Tok};
+use surface::lex::{Lexed, lex};
+use surface::token::{Sym, Tok, Token};
 use surface::tree::{Id, Kind};
 use table::{Span, put, rows};
 use word::{first_word};
@@ -134,6 +137,13 @@ pub struct Line: forget copy {
     reach: Option<Span<Name>>,
 }
 
+// How many rows the lists of a `Demand` had.
+pub struct Mark: copy {
+    pairs: usize,
+    paths: usize,
+    names: usize,
+}
+
 pub struct Demand {
     // What the files outside std write: their identifiers, those after a `.`, the pairs `a::b`,
     // whether there is an `f"…"` and one with a `{x:?}`, and the paths of three segments or more.
@@ -148,6 +158,8 @@ pub struct Demand {
     names: Buf<Name>,
     pub waiting: Buf<Line>,
 }
+
+impl Clone for Demand = DeriveClone;
 
 impl Demand {
     pub fn new() -> Demand with Alloc {
@@ -164,46 +176,87 @@ impl Demand {
         }
     }
 
-    // Reads what a file outside std writes.
-    pub fn read(&mut self, cx: &mut Cx, a: &At) with Alloc, Panic {
+    // Reads what a file outside std writes, `outlined` where its tree lacks the bodies.
+    pub fn read(&mut self, cx: &mut Cx, a: &At, outlined: Bool) with Alloc, Panic {
         let path: Buf<Name> = Buf::new();
         let last = Tok::Eof;
+        if outlined {
+            let Lexed { toks, solid, .. } = with Sound { lex(a.src) };
+            for &i in &solid {
+                let Token { tok, lo, hi } = toks[usize::from(i)];
+                let text = &a.src[usize::from(lo)..usize::from(hi)];
+                self.token(cx, tok, text, &mut path, &mut last)
+            };
+            return
+        };
         for t in a.tree.leaves(a.tree.root()) {
             let tok = a.tree.tok(t).expect("a leaf is a token");
-            if tok.is_trivia() { continue };
-            match tok {
-                Tok::Ident(_) => {
-                    let n = a.name(cx, t);
-                    self.words.insert(n);
-                    if last.is_sym(Sym::Dot) {
-                        self.after_dot.insert(n);
-                    };
-                    if last.is_sym(Sym::ColonColon) && !path.is_empty() {
-                        self.pairs.push((path[path.len() - 1], n))
-                    } else {
-                        self.path(&mut path)
-                    };
-                    path.push(n)
-                },
-                Tok::Sym(Sym::ColonColon) if last.is_ident() => (),
-                _ => self.path(&mut path),
-            };
-            match tok {
-                Tok::Interp(_) => self.formats = true,
-                Tok::FmtSpec => {
-                    let text = a.tree.text(a.src, t);
-                    if text[text.len() - 1] == b'?' { self.shows = true }
-                },
-                _ => (),
-            };
-            last = tok
+            if !tok.is_trivia() { self.token(cx, tok, a.tree.text(a.src, t), &mut path, &mut last) }
+        }
+    }
+
+    // Reads `tok`, written `text`, after `last`; `path`: what is written of the path it may go on.
+    fn token(
+        &mut self,
+        cx: &mut Cx,
+        tok: Tok,
+        text: &[u8],
+        path: &mut Buf<Name>,
+        last: &mut Tok,
+    ) with Alloc, Panic {
+        match tok {
+            Tok::Ident(_) => {
+                let n = plain(cx, text);
+                self.words.insert(n);
+                if last.is_sym(Sym::Dot) {
+                    self.after_dot.insert(n);
+                };
+                if last.is_sym(Sym::ColonColon) && !path.is_empty() {
+                    self.pairs.push((path[path.len() - 1], n))
+                } else {
+                    self.path(path)
+                };
+                path.push(n)
+            },
+            Tok::Sym(Sym::ColonColon) if last.is_ident() => (),
+            _ => self.path(path),
         };
+        match tok {
+            Tok::Interp(_) => self.formats = true,
+            Tok::FmtSpec => { if text[text.len() - 1] == b'?' { self.shows = true } },
+            _ => (),
+        };
+        *last = tok
+    }
+
+    // How many of the lists there are, for `cut`.
+    pub fn mark(&self) -> Mark {
+        Mark { pairs: self.pairs.len(), paths: self.paths.len(), names: self.names.len() }
+    }
+
+    // Forgets what the lists had added since `m`; the sets of names keep it.
+    pub fn cut(&mut self, m: Mark) with Free {
+        self.pairs.truncate(m.pairs);
+        self.paths.truncate(m.paths);
+        self.names.truncate(m.names)
+    }
+
+    // Whether a path read since `m` is of three segments or more and none before it is the same.
+    pub fn names_path(&self, m: Mark) -> Bool with Panic {
+        self.paths[m.paths..].iter().any(
+            |&p| !self.paths[..m.paths].iter().any(|&q| self.segs(q) == self.segs(p)),
+        )
     }
 
     // Ends the path being read.
     fn path(&mut self, path: &mut Buf<Name>) with Alloc, Panic {
         if 2 < path.len() { self.paths.push(put(&mut self.names, path)) };
         path.clear()
+    }
+
+    // The identifiers that the program's own files write.
+    pub fn said(&self) -> &BitSet<Name> {
+        &self.words
     }
 
     // The segments of a path read.
@@ -245,8 +298,8 @@ impl Demand {
     // Reads std file `f`, the module `module`: its lazy lines, and what may reach them.
     pub fn read_std(&mut self, cx: &mut Cx, a: &At, f: FileId, module: &[u8]) with Alloc, Panic {
         let first = self.waiting.len();
-        for i in 0..cx.hir.files[usize::from(f.0)].uses.count() {
-            let u = rows(&cx.hir.uses, cx.hir.files[usize::from(f.0)].uses)[i];
+        for i in 0..cx.hir.files[f.0].uses.count() {
+            let u = rows(&cx.hir.uses, cx.hir.files[f.0].uses)[i];
             let Some(key) = lazy(cx, module, u.path) else { continue };
             let binds: Buf<Name> = Buf::new();
             match u.what {
@@ -326,7 +379,7 @@ impl Demand {
     pub fn leave_out(&self, cx: &mut Cx) with Alloc, Panic {
         for l in &self.waiting {
             let reach = rows(&self.names, l.reach.expect("a line left was read"));
-            let items = cx.hir.files[usize::from(l.file.0)].items;
+            let items = cx.hir.files[l.file.0].items;
             for i in usize::from(items.at)..usize::from(items.at + items.len) {
                 if !keeps(cx, *l, reach, cx.hir.items[i]) { cx.hir.items[i] = Item::LeftOut }
             }
@@ -337,8 +390,8 @@ impl Demand {
 // Whether file `l.file` keeps item `i`; an inherent `impl` kept loses its members among `reach`.
 fn keeps(cx: &mut Cx, l: Line, reach: &[Name], i: Item) -> Bool with Alloc, Panic {
     let m = match i {
-        Item::Fn(f) => return !reach.contains(&cx.hir.fns[usize::from(f.0)].name),
-        Item::Const(c) => return !reach.contains(&cx.hir.consts[usize::from(c)].name),
+        Item::Fn(f) => return !reach.contains(&cx.hir.fns[f.0].name),
+        Item::Const(c) => return !reach.contains(&cx.hir.consts[c].name),
         Item::Impl(m) => usize::from(m),
         _ => return true,
     };
@@ -365,7 +418,7 @@ fn is_gated(cx: &Cx, l: Line, p: Path) -> Bool with Panic {
     let name = match segs {
         [n] => {
             let declared = None;
-            for u in rows(&cx.hir.uses, cx.hir.files[usize::from(l.file.0)].uses) {
+            for u in rows(&cx.hir.uses, cx.hir.files[l.file.0].uses) {
                 let Imported::Items(ns) = u.what else { continue };
                 if rows(&cx.hir.names, u.path.segs)[1] != l.module { continue };
                 for x in rows(&cx.hir.imports, ns) { if x.bound == *n { declared = Some(x.name) } }
@@ -387,7 +440,7 @@ fn lazy(cx: &Cx, module: &[u8], p: Path) -> Option<Name> with Panic {
     if *std == STD && listed { Some(*key) } else { None }
 }
 
-fn is_inherent(a: &At, i: Id) -> Bool with Panic {
+pub fn is_inherent(a: &At, i: Id) -> Bool with Panic {
     for c in a.tree.nodes(i) {
         match a.tree.kind(c) {
             Some(Kind::ImplTrait | Kind::ImplName | Kind::ImplAlias) => return false,
@@ -401,13 +454,26 @@ fn is_member(a: &At, i: Id) -> Bool with Panic {
     a.tree.is(i, Kind::ImplMethod) || a.tree.is(i, Kind::Const)
 }
 
+// Tells the text of every identifier under `i` but of those under `but`.
+pub fn said(a: &At, i: Id, but: &[Id], tell: fn(&[u8])) with Panic {
+    for t in a.tree.leaves(i) {
+        if !(a.tree.tok(t) is Some(Tok::Ident(_))) { continue };
+        if but.iter().any(|b| b.0 <= t.0 && t.0 < a.tree.end(*b).0) { continue };
+        tell(a.tree.text(a.src, t))
+    };
+    for &(lo, hi) in a.tree.unread(i) {
+        if but.iter().any(|b| a.tree.lo(*b) <= lo && lo < a.tree.hi(*b)) { continue };
+        tell(&a.src[lo..hi])
+    }
+}
+
 // Adds every identifier under `i` to `out`.
 fn idents(cx: &mut Cx, a: &At, i: Id, out: &mut Buf<Name>) with Alloc, Panic {
     for t in a.tree.leaves(i) {
         if let Some(Tok::Ident(_)) = a.tree.tok(t) { out.push(a.name(cx, t)) }
     };
     for &(lo, hi) in a.tree.unread(i) {
-        let text = &a.src[usize::from(lo)..usize::from(hi)];
+        let text = &a.src[lo..hi];
         out.push(cx.names.of(text.strip_prefix(b"r#") ?? text))
     }
 }

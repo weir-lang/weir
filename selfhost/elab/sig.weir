@@ -20,7 +20,7 @@ use elab::hir::{FileId, FnRow, Linked, TypeId};
 use elab::limits;
 use elab::named_row;
 use elab::load::{uses};
-use elab::lose::{Halted, Lose, OneItem};
+use elab::lose::{Lose, OneItem, Taken, told};
 use elab::name::{FOREIGN, Fresh, GROUP, MAIN, MEM, Name, NONE, PTR, SELF_PARAM_TY, WILD};
 use elab::name::{UNIT as UNIT_NAME};
 use elab::name::{tuple_core};
@@ -71,11 +71,12 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
     for &h in &heads {
         let Item::Effect(e) = h.of else { continue };
         at(cx, h.of);
-        let ok = with OneItem {
-            with Halted;
+        let why = with OneItem(None) {
+            with Taken;
             traits::header(cx, e, h.text);
-            true
+            None
         };
+        let ok = told(&why);
         done(cx, h.of, ok)
     };
     for l in cx.prog.limits.ids() {
@@ -83,22 +84,23 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
         if r.order.file == PRELUDE.file { continue };
         let id = Item::Limit(l);
         at(cx, id);
-        let ok = with OneItem {
-            with Halted;
+        let why = with OneItem(None) {
+            with Taken;
             cx.prog.limits.at_mut(l).expr = limit(cx, cx.hir.limits[usize::from(r.from)].terms);
-            true
+            None
         };
+        let ok = told(&why);
         done(cx, id, ok)
     };
     let fields: Buf<Fields> = Buf::new();
     for &(of, item) in &datas {
         let (tparams, types) = match item {
             hir::Item::Struct(s) => {
-                let s = cx.hir.structs[usize::from(s)];
+                let s = cx.hir.structs[s];
                 (s.tparams, field_types(cx, s.fields))
             },
             hir::Item::Enum(e) => {
-                let e = cx.hir.enums[usize::from(e)];
+                let e = cx.hir.enums[e];
                 (e.tparams, payload_types(cx, e.variants))
             },
             _ => (Span::none(), Span::none()),
@@ -113,11 +115,12 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
         for &(d, item) in &datas {
             if cx.prog.is_lost(Item::Data(d)) { continue };
             at(cx, Item::Data(d));
-            let ok = with OneItem {
-                with Halted;
+            let why = with OneItem(None) {
+                with Taken;
                 data(cx, d, item);
-                true
+                None
             };
+            let ok = told(&why);
             done(cx, Item::Data(d), ok);
             if !ok { again = true }
         }
@@ -126,11 +129,12 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
     for &h in &heads {
         let Item::Handler(x) = h.of else { continue };
         at(cx, h.of);
-        let ok = with OneItem {
-            with Halted;
+        let why = with OneItem(None) {
+            with Taken;
             traits::handler(cx, x, h.text);
-            true
+            None
         };
+        let ok = told(&why);
         done(cx, h.of, ok)
     };
     // Methods are named after their type, so once the types are known; an `impl` that names
@@ -140,19 +144,20 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
     for aliased in [false, true] {
         for &(f, i, item) in &all {
             let hir::Item::Impl(m) = item else { continue };
-            let h = cx.hir.impls[usize::from(m)];
+            let h = cx.hir.impls[m];
             if h.alias.is_some() != aliased { continue };
             cx.turn(NONE, f);
             let (handlers, methods) = (cx.prog.handlers.len(), fns.len());
-            let ok = with OneItem {
-                with Halted;
+            let why = with OneItem(None) {
+                with Taken;
                 if h.of.is_some() {
                     traits::implement(cx, f, i, m, &mut impls, &mut fns)
                 } else {
                     implementation(cx, f, i, h, &mut fns)
                 };
-                true
+                None
             };
+            let ok = told(&why);
             if cx.failed() {
                 // An impl of a trait is its handler; an inherent one its methods.
                 for x in cx.prog.handlers.ids() {
@@ -173,11 +178,12 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
     if whole { clones(cx) };
     for &f in &fns {
         at(cx, Item::Fn(f.id));
-        let ok = with OneItem {
-            with Halted;
+        let why = with OneItem(None) {
+            with Taken;
             signature(cx, f);
-            true
+            None
         };
+        let ok = told(&why);
         done(cx, Item::Fn(f.id), ok)
     };
     for c in cx.prog.consts.ids() {
@@ -186,11 +192,12 @@ pub fn declare(cx: &mut Cx) with Refusing, Lose {
         at(cx, id);
         // A lifted operand of a fact has its value's type, which lowering finds.
         let Some(t) = cx.hir.consts[usize::from(r.from)].ty else { continue };
-        let ok = with OneItem {
-            with Halted;
+        let why = with OneItem(None) {
+            with Taken;
             cx.prog.consts.at_mut(c).ty = ty(cx, t, in_signature(Span::none()));
-            true
+            None
         };
+        let ok = told(&why);
         done(cx, id, ok)
     }
 }
@@ -204,11 +211,12 @@ fn effects(cx: &mut Cx, heads: &Buf<Named>, fns: &mut Buf<Signed>) with Refusing
             let of = cx.prog.effect(e);
             if of.of_trait.is_some() != traits_ || cx.prog.is_lost(h.of) { continue };
             at(cx, h.of);
-            let ok = with OneItem {
-                with Halted;
+            let why = with OneItem(None) {
+                with Taken;
                 traits::effect(cx, e, h, fns);
-                true
+                None
             };
+            let ok = told(&why);
             done(cx, h.of, ok)
         }
     }
@@ -251,9 +259,7 @@ fn lost(cx: &mut Cx, i: Item) with Alloc, Panic, Lose {
 fn all_items(cx: &Cx) -> Buf<(FileId, u32, hir::Item)> with Alloc, Panic {
     let out: Buf<(FileId, u32, hir::Item)> = Buf::new();
     for f in &cx.hir.files, k in 0u32.. {
-        for i in 0..f.items.len {
-            out.push((FileId(k), i, cx.hir.items[usize::from(f.items.at + i)]))
-        }
+        for i in 0..f.items.len { out.push((FileId(k), i, cx.hir.items[f.items.at + i])) }
     };
     out
 }
@@ -269,15 +275,13 @@ fn names_one(cx: &mut Cx, met: &mut HashSet<Key>, f: FileId, item: hir::Item) ->
     cx.turn(NONE, f);
     let at = naming::declared_at(cx, f, item);
     if n == WILD {
-        if let hir::Item::Const(c) = item {
-            if cx.hir.consts[usize::from(c)].public {
-                let text = "no other module can name a `const _`: it cannot be `pub`";
-                cx.fault(Rule::Name, at, text)
-            }
+        if let hir::Item::Const(c) = item && cx.hir.consts[c].public {
+            let text = "no other module can name a `const _`: it cannot be `pub`";
+            cx.fault(Rule::Name, at, text)
         };
         return true
     };
-    if let hir::Item::Enum(e) = item { variant_names(cx, cx.hir.enums[usize::from(e)]) };
+    if let hir::Item::Enum(e) = item { variant_names(cx, cx.hir.enums[e]) };
     let shown = naming::item_name(cx, n);
     let what = kind(item);
     let first = met.insert(Key { file: f.0, name: n });
@@ -379,12 +383,12 @@ fn name_item(
         hir::Item::Lost | hir::Item::LeftOut => (),
         // A named one is a handler other `impl`s name.
         hir::Item::Impl(m) => {
-            let m = cx.hir.impls[usize::from(m)];
+            let m = cx.hir.impls[m];
             if m.name.is_some() && m.of.is_some() { heads.push(traits::name(cx, f, i, item)) }
         },
         hir::Item::Handler(h) => {
             if let Some(id) = template::function(cx, f, order(f, i, 0), h) {
-                cx.scopes.declare(f, cx.hir.handlers[usize::from(h)].name, Item::Fn(id));
+                cx.scopes.declare(f, cx.hir.handlers[h].name, Item::Fn(id));
                 fns.push(Signed { id, provides: None });
                 return
             };
@@ -392,21 +396,21 @@ fn name_item(
         },
         hir::Item::Effect(_) | hir::Item::Trait(_) => heads.push(traits::name(cx, f, i, item)),
         hir::Item::Limit(l) => {
-            let name = cx.hir.limits[usize::from(l)].name;
+            let name = cx.hir.limits[l].name;
             let core = mangle(cx, f, name);
             let expr = BoundExpr(List(0));
             let id = cx.prog.add_limit(Limit { core, order: order(f, i, 0), from: l, expr });
             cx.scopes.declare(f, name, Item::Limit(id))
         },
         hir::Item::Row(r) => {
-            let name = cx.hir.named_rows[usize::from(r)].name;
+            let name = cx.hir.named_rows[r].name;
             let core = mangle(cx, f, name);
             let (order, parts) = (order(f, i, 0), Span::none());
             let id = cx.prog.add_row(NamedRow { core, name, order, from: r, parts });
             cx.scopes.declare(f, name, Item::Row(id))
         },
         hir::Item::Extern(x) => {
-            let x = cx.hir.externs[usize::from(x)];
+            let x = cx.hir.externs[x];
             let text = [x.sig];
             let r = FnRow(put(&mut cx.hir.fns, &text).at);
             let core = mangle(cx, f, x.sig.name);
@@ -437,16 +441,16 @@ pub fn mangle(cx: &mut Cx, f: FileId, name: Name) -> Name with Alloc, Panic {
 fn declared(cx: &Cx, i: hir::Item) -> Option<Name> with Panic {
     Some(match i {
         hir::Item::Fn(r) => cx.hir.fn_row(r).name,
-        hir::Item::Struct(s) => cx.hir.structs[usize::from(s)].name,
-        hir::Item::Enum(e) => cx.hir.enums[usize::from(e)].name,
-        hir::Item::Effect(e) => cx.hir.effects[usize::from(e)].name,
-        hir::Item::Trait(t) => cx.hir.traits[usize::from(t)].name,
-        hir::Item::Handler(h) => cx.hir.handlers[usize::from(h)].name,
-        hir::Item::Const(c) => cx.hir.consts[usize::from(c)].name,
-        hir::Item::Limit(l) => cx.hir.limits[usize::from(l)].name,
-        hir::Item::Row(r) => cx.hir.named_rows[usize::from(r)].name,
-        hir::Item::Extern(x) => cx.hir.externs[usize::from(x)].sig.name,
-        hir::Item::Impl(m) => return cx.hir.impls[usize::from(m)].name,
+        hir::Item::Struct(s) => cx.hir.structs[s].name,
+        hir::Item::Enum(e) => cx.hir.enums[e].name,
+        hir::Item::Effect(e) => cx.hir.effects[e].name,
+        hir::Item::Trait(t) => cx.hir.traits[t].name,
+        hir::Item::Handler(h) => cx.hir.handlers[h].name,
+        hir::Item::Const(c) => cx.hir.consts[c].name,
+        hir::Item::Limit(l) => cx.hir.limits[l].name,
+        hir::Item::Row(r) => cx.hir.named_rows[r].name,
+        hir::Item::Extern(x) => cx.hir.externs[x].sig.name,
+        hir::Item::Impl(m) => return cx.hir.impls[m].name,
         hir::Item::Builtin(_) | hir::Item::Lost | hir::Item::LeftOut => return None,
     })
 }
@@ -459,9 +463,7 @@ fn shared_names(cx: &Cx, all: &Buf<(FileId, u32, hir::Item)>) -> HashSet<Key> wi
         let names: Buf<Name> = Buf::new();
         if let Some(n) = declared(cx, i) { names.push(n) };
         if let hir::Item::Enum(e) = i {
-            for v in rows(&cx.hir.variants, cx.hir.enums[usize::from(e)].variants) {
-                names.push(v.name)
-            }
+            for v in rows(&cx.hir.variants, cx.hir.enums[e].variants) { names.push(v.name) }
         };
         for &name in &names {
             let k = Key { file: f.0, name };
@@ -488,11 +490,11 @@ fn data_name(cx: &mut Cx, f: FileId, i: u32, item: hir::Item, shared: &HashSet<K
 {
     let (name, public) = match item {
         hir::Item::Struct(s) => {
-            let s = cx.hir.structs[usize::from(s)];
+            let s = cx.hir.structs[s];
             (s.name, s.public)
         },
         hir::Item::Enum(e) => {
-            let e = cx.hir.enums[usize::from(e)];
+            let e = cx.hir.enums[e];
             (e.name, e.public)
         },
         _ => Panic.panic("a struct or an enum"),
@@ -521,7 +523,7 @@ fn data_name(cx: &mut Cx, f: FileId, i: u32, item: hir::Item, shared: &HashSet<K
     });
     cx.scopes.declare(f, name, Item::Data(d));
     if let hir::Item::Enum(e) = item {
-        let vs = cx.hir.enums[usize::from(e)].variants;
+        let vs = cx.hir.enums[e].variants;
         let out: Buf<Variant> = Buf::new();
         for k in 0..vs.count() {
             let v = rows(&cx.hir.variants, vs)[k];
@@ -589,7 +591,7 @@ pub fn add_method(cx: &mut Cx, f: FileId, at: Order, core: Name, r: FnRow, this:
 
 // `const _` is `check__k`, `k` its item's place in the file.
 fn const_name(cx: &mut Cx, f: FileId, i: u32, c: u32) with Alloc, Panic {
-    let h = cx.hir.consts[usize::from(c)];
+    let h = cx.hir.consts[c];
     let check = h.name == WILD;
     let name = if check {
         let t = String::from_fmt(f"check__{i}");
@@ -637,16 +639,16 @@ fn kinds(cx: &mut Cx, d: DataId, a: hir::Attrs) with Panic {
 
 fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Refusing {
     match item {
-        hir::Item::Struct(s) => strukt(cx, d, cx.hir.structs[usize::from(s)]),
+        hir::Item::Struct(s) => strukt(cx, d, cx.hir.structs[s]),
         hir::Item::Enum(e) => {
-            let h = cx.hir.enums[usize::from(e)];
+            let h = cx.hir.enums[e];
             kinds(cx, d, h.attrs);
             let b = Binders::new(Site::Type);
             let tps = tparams(cx, h.tparams, Span::none(), in_field(h.tparams), &mut b);
             let vs = cx.prog.variants_of(d);
             let converts: Buf<u32> = Buf::new();
             for k in 0..h.variants.len {
-                let v = rows(&cx.hir.variants, h.variants)[usize::from(k)];
+                let v = rows(&cx.hir.variants, h.variants)[k];
                 let named = field_rows(cx, v.named, h.tparams);
                 let fields = if named.len == 0 {
                     tys(cx, v.positional, in_field(h.tparams))
@@ -655,7 +657,7 @@ fn data(cx: &mut Cx, d: DataId, item: hir::Item) with Refusing {
                     for f in rows(&cx.prog.fields, named) { ts.push(f.param.ty) };
                     cx.types.list(&ts)
                 };
-                let to = &mut cx.prog.variants[usize::from(vs.at + k)];
+                let to = &mut cx.prog.variants[vs.at + k];
                 to.fields = fields;
                 to.named = named;
                 if v.converts && is_conversion(cx, h, vs, k, &converts) { converts.push(k) }
@@ -678,9 +680,9 @@ fn is_conversion(
     k: u32,
     earlier: &Buf<u32>,
 ) -> Bool with Alloc, Panic {
-    let v = rows(&cx.hir.variants, e.variants)[usize::from(k)];
+    let v = rows(&cx.hir.variants, e.variants)[k];
     let (en, vn) = (show::name(cx, e.name), show::name(cx, v.name));
-    let fields = cx.prog.variants[usize::from(vs.at + k)].fields;
+    let fields = cx.prog.variants[vs.at + k].fields;
     let at = naming::from_last(cx, b"from", cx.named_at(v.name, v.at));
     at.hi = v.whole.hi;
     let n = cx.types.tys(fields).len();
@@ -695,7 +697,7 @@ fn is_conversion(
         return false
     };
     for &j in earlier {
-        let of = cx.prog.variants[usize::from(vs.at + j)];
+        let of = cx.prog.variants[vs.at + j];
         if !cx.infer.matches(&cx.types, fields, of.fields) { continue };
         let other = show::name(cx, of.name);
         let text = f"`{en}::{other}` already converts this error type; one conversion variant per source type, so `?` has one variant to wrap by (write `.map_err(…)` where another is wanted)";
@@ -860,7 +862,7 @@ fn implementation(cx: &mut Cx, f: FileId, i: u32, h: hir::Impl, fns: &mut Buf<Si
     };
     for k in 0..h.consts.len {
         let from = h.consts.at + k;
-        let c = cx.hir.consts[usize::from(from)];
+        let c = cx.hir.consts[from];
         let core = cx.names.joined(of, c.name);
         if cx.prog.assoc_const(head, c.name).is_some() {
             let at = cx.named_at(c.name, c.at);
@@ -905,7 +907,7 @@ fn signature(cx: &mut Cx, s: Signed) with Refusing {
         read.unwritten = Region::Heap
     };
     let generic = traits::row_params(cx, read.tparams);
-    if let Some(e) = s.provides { if has_row(cx, e) { generic.insert(0, (SELF_PARAM_TY, e)) } };
+    if let Some(e) = s.provides && has_row(cx, e) { generic.insert(0, (SELF_PARAM_TY, e)) };
     enter_fn(cx, s.id, &generic);
     // What a generated capability's name must avoid.
     let b = Binders::new(Site::Function);
@@ -924,7 +926,7 @@ fn signature(cx: &mut Cx, s: Signed) with Refusing {
     if let (Some(r), Some(t)) = (h.recv, f.self_ty) { out.push(traits::receiver(cx, r, t)) };
     let blank = false;
     for k in 0..h.params.len {
-        let p = rows(&cx.hir.params, h.params)[usize::from(k)];
+        let p = rows(&cx.hir.params, h.params)[k];
         let of = ty(cx, p.ty.expect("a parameter has a type"), read);
         naming::binder(cx, p.name, cx.named_at(p.name, p.at));
         // A `_` after the first is a parameter of its own.
@@ -1045,7 +1047,7 @@ fn linkage(cx: &mut Cx, f: Fn, l: Linkage) -> Linkage with Refusing {
                 cx.fault(Rule::Name, naming::whole(cx, p), text);
                 continue
             };
-            let name = show::name(cx, cx.hir.externs[usize::from(x)].sig.name);
+            let name = show::name(cx, cx.hir.externs[x].sig.name);
             let text = String::from_fmt(
                 f"extern `{name}` names unknown effect `{naming::written(cx, p)}`",
             );
@@ -1055,7 +1057,7 @@ fn linkage(cx: &mut Cx, f: Fn, l: Linkage) -> Linkage with Refusing {
     let l = l;
     if row.is_some() || l.link.is_some() { l.row = Some(cx.types.atoms.id(&out)) };
     if let Some(Linked::Through(n)) = l.link {
-        let ps = cx.hir.externs[usize::from(x)].sig.params;
+        let ps = cx.hir.externs[x].sig.params;
         let to = rows(&cx.hir.params, ps).iter().find(|p| p.name == n).copied();
         if let Some(p) = to { l.link = Some(Linked::Through(param_name(cx, p))) }
     };
@@ -1064,5 +1066,5 @@ fn linkage(cx: &mut Cx, f: Fn, l: Linkage) -> Linkage with Refusing {
 
 // The text of the item at `o`.
 pub fn item_at(cx: &Cx, o: Order) -> hir::Item with Panic {
-    rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items)[usize::from(o.item)]
+    rows(&cx.hir.items, cx.hir.files[o.file].items)[o.item]
 }

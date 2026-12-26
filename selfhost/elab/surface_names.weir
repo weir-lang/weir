@@ -5,7 +5,9 @@ use elab::cx::{Cx};
 use elab::hir;
 use elab::hir::{FileId};
 use elab::name::{Name, NONE};
-use elab::prog::{Item, Order, PRELUDE, Shape};
+use elab::prog::{Handler, HandlerText, Item, Order, PRELUDE, Shape};
+use elab::show;
+use elab::types::{Ty};
 use table::{rows};
 
 pub effect Paths {
@@ -21,7 +23,10 @@ pub effect Paths {
 
 // Tells the paths of the program's items: a method's and an associated `const`'s are read off its
 // type's.
-pub fn paths(cx: &Cx) with Alloc, Panic, Paths {
+pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
+    // Types are named from no file.
+    cx.here.file = FileId(PRELUDE.file);
+    let cx = &*cx;
     // The prelude's are called by their names alone, which is what the Core W calls them.
     for d in cx.prog.datas.iter() {
         if d.order.file == PRELUDE.file { continue };
@@ -38,7 +43,11 @@ pub fn paths(cx: &Cx) with Alloc, Panic, Paths {
         if is_public(cx, e.order) { exposed(cx.names.text(e.core)) }
     };
     for h in cx.prog.handlers.iter() {
-        suffixed(cx, h.core, h.file);
+        if let Some(n) = implemented(cx, h) {
+            name(cx.names.text(h.core), &n)
+        } else {
+            suffixed(cx, h.core, h.file)
+        };
         if is_public(cx, h.order) { exposed(cx.names.text(h.core)) }
     };
     for l in cx.prog.limits.iter() { if is_public(cx, l.order) { exposed(cx.names.text(l.core)) } };
@@ -56,19 +65,35 @@ pub fn paths(cx: &Cx) with Alloc, Panic, Paths {
     }
 }
 
+// `impl Tr for T`, of the handler of an `impl` that the program gives no name.
+fn implemented(cx: &Cx, h: &Handler) -> Option<Buf<u8>> with Alloc, Panic {
+    let HandlerText::Impl(m) = h.from else { return None };
+    if cx.hir.impls[usize::from(m)].name.is_some() { return None };
+    let t = cx.types.tys(h.args).first().copied()?;
+    if let Ty::Named(d, _, _) = cx.types.get(t) {
+        if cx.names.text(cx.prog.data(d).core).starts_with(b"Clo__") { return None }
+    };
+    let of = cx.prog.effect(h.effect);
+    let out: Buf<u8> = Buf::from_slice(b"impl ");
+    out.extend_from_slice(cx.names.text(of.name));
+    out.extend_from_str(" for ");
+    out.extend_from_slice(show::shown(cx, t).as_bytes());
+    Some(out)
+}
+
 // Whether the item of the text at `o` is `pub`; a named `impl` is.
 fn is_public(cx: &Cx, o: Order) -> Bool with Panic {
     if o.file == PRELUDE.file { return false };
-    let its = rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items);
+    let its = rows(&cx.hir.items, cx.hir.files[o.file].items);
     match its.get(usize::from(o.item)).copied() ?? return false {
-        hir::Item::Struct(i) => cx.hir.structs[usize::from(i)].public,
-        hir::Item::Enum(i) => cx.hir.enums[usize::from(i)].public,
-        hir::Item::Effect(i) => cx.hir.effects[usize::from(i)].public,
-        hir::Item::Trait(i) => cx.hir.traits[usize::from(i)].public,
-        hir::Item::Handler(i) => cx.hir.handlers[usize::from(i)].public,
-        hir::Item::Limit(i) => cx.hir.limits[usize::from(i)].public,
-        hir::Item::Row(i) => cx.hir.named_rows[usize::from(i)].public,
-        hir::Item::Impl(i) => cx.hir.impls[usize::from(i)].name.is_some(),
+        hir::Item::Struct(i) => cx.hir.structs[i].public,
+        hir::Item::Enum(i) => cx.hir.enums[i].public,
+        hir::Item::Effect(i) => cx.hir.effects[i].public,
+        hir::Item::Trait(i) => cx.hir.traits[i].public,
+        hir::Item::Handler(i) => cx.hir.handlers[i].public,
+        hir::Item::Limit(i) => cx.hir.limits[i].public,
+        hir::Item::Row(i) => cx.hir.named_rows[i].public,
+        hir::Item::Impl(i) => cx.hir.impls[i].name.is_some(),
         _ => false,
     }
 }

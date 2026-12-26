@@ -3,11 +3,12 @@
 use std::buf::{Buf};
 use std::string::{String};
 use ast::{BoundAttr, BoundOptIn, GROUND};
+use diag::{Diagnostic};
 use elab::cover::{shape};
 use elab::cx::{Cx};
 use elab::fault::{Rule};
 use elab::hir;
-use elab::hir::{Limiting, Pat, PatId, Path};
+use elab::hir::{Extent, Limiting, Pat, PatId, Path};
 use elab::name::{Name, RESULT_PLACE, SELF};
 use elab::naming;
 use elab::pattern::{Match, Pat as Arm, ResolvedId};
@@ -155,7 +156,7 @@ pub fn facts(cx: &mut Cx, fs: Span<hir::Fact>, r: Reading, ret: TyId) -> Span<Fa
     for i in 0..fs.count() {
         let f = rows(&cx.hir.facts, fs)[i];
         let g = None;
-        if let Some(p) = f.guard { g = Some(guard(cx, p, r, ret) ?? continue) };
+        if let Some(p) = f.guard { g = Some(guard(cx, p, f.whole, r, ret) ?? continue) };
         let (Some(lhs), Some(rhs)) = (term(cx, f.lhs, r, &g), term(cx, f.rhs, r, &g)) else {
             continue
         };
@@ -166,7 +167,9 @@ pub fn facts(cx: &mut Cx, fs: Span<hir::Fact>, r: Reading, ret: TyId) -> Span<Fa
 }
 
 // Guard `p` of a fact on a result of type `ret`; `None` where it is no guard of it, which is told.
-fn guard(cx: &mut Cx, p: PatId, scope: Reading, ret: TyId) -> Option<Payload> with Refusing {
+fn guard(cx: &mut Cx, p: PatId, whole: Extent, scope: Reading, ret: TyId) -> Option<Payload> with
+    Refusing,
+{
     let here = cx.hir.pat_place(p);
     // The fields given, by name where the pattern names them.
     let given: Buf<(Option<Name>, PatId)> = Buf::new();
@@ -186,11 +189,23 @@ fn guard(cx: &mut Cx, p: PatId, scope: Reading, ret: TyId) -> Option<Payload> wi
         },
     };
     let (last, _) = cx.hir.last(v);
-    let Ty::Named(d, _, _) = cx.types.get(ret) else {
-        if ret == WRONG { return None };
-        cx.later("a guard on this result")
+    if ret == WRONG { return None };
+    let found = if let Ty::Named(d, _, _) = cx.types.get(ret) {
+        cx.prog.variant_named(d, last).map(|k| (d, k))
+    } else {
+        None
     };
-    let Some(k) = cx.prog.variant_named(d, last) else { cx.later_of("the variant", last) };
+    let Some((d, k)) = found else {
+        let (v, of, t) = (show::name(cx, last), show::name(cx, cx.here.unit), show::shown(cx, ret));
+        cx.report(
+            Diagnostic::error(
+                "W-Type",
+                whole.of(cx.here.file),
+                f"`{v}` in `ensures` is no variant of `{t}` holding one payload: `{of}` returns `{t}`",
+            ),
+        );
+        return None
+    };
     let of = cx.prog.variant(d, k);
     let named = of.named.count();
     let shown = show::name(cx, last);
@@ -330,16 +345,14 @@ fn const_named(cx: &mut Cx, p: Path, r: Reading, g: &Option<Payload>) -> Option<
     };
     let c = naming::const_of(cx, p)?;
     // One that is written nowhere, what an expression became.
-    let of = cx.hir.consts[usize::from(cx.prog.const_of(c).from)];
-    if of.ty.is_none() {
-        if let Some(e) = of.init {
-            let told = cx.faults.len();
-            naming::unreachable(cx, e, &binds);
-            if told < cx.faults.len() { cx.prog.lose(Item::Const(c)) };
-            for k in told..cx.faults.len() {
-                let at = cx.faults[k].at;
-                for &n in &binds { uses::misread(cx, n, at, r.params, g.as_ref().map(|g| g.text)) }
-            }
+    let of = cx.hir.consts[cx.prog.const_of(c).from];
+    if of.ty.is_none() && let Some(e) = of.init {
+        let told = cx.faults.len();
+        naming::unreachable(cx, e, &binds);
+        if told < cx.faults.len() { cx.prog.lose(Item::Const(c)) };
+        for k in told..cx.faults.len() {
+            let at = cx.faults[k].at;
+            for &n in &binds { uses::misread(cx, n, at, r.params, g.as_ref().map(|g| g.text)) }
         }
     };
     Some(c)

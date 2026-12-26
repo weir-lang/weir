@@ -194,7 +194,7 @@ fn differs(cx: &Cx, a: &[Name], b: &[Name]) -> Option<Name> with Panic {
     for (these, those) in [(a, b), (b, a)] {
         for &n in these {
             if those.contains(&n) { continue };
-            if let Some(l) = least { if !(cx.names.text(n) < cx.names.text(l)) { continue } };
+            if let Some(l) = least && !(cx.names.text(n) < cx.names.text(l)) { continue };
             least = Some(n)
         }
     };
@@ -220,7 +220,7 @@ pub fn is_open(t: Ty) -> Bool {
 fn one(cx: &mut Cx, m: &mut Match, p: PatId, a: At) -> ResolvedId with Refusing {
     let at = cx.hir.pat_place(p);
     let a = a;
-    if let Some(t) = a.on { if cx.form_of(t) is Ty::Borrow(_, _, _) { a.lent = true } };
+    if let Some(t) = a.on && cx.form_of(t) is Ty::Borrow(_, _, _) { a.lent = true };
     let of = match cx.hir.pat_of(p) {
         hir::Pat::Wild => return ANY,
         hir::Pat::Unit => return unit(cx, m, at, a),
@@ -386,25 +386,21 @@ fn named(
 ) -> ResolvedId with Refusing {
     let at = cx.hir.pat_place(p);
     let first = by_type(cx, q, a);
-    if ps.is_none() {
-        if let Some(c) = konst(cx, q) {
-            uses::path(cx, q, Resolved::Item(Item::Const(c)));
-            let Some((d, _)) = first else { return constant(cx, m, p, c, a) };
-            let (n, e) = (written(cx, q), named_as(cx, cx.prog.data(d).name));
-            return told(
-                cx,
-                m,
-                Rule::Name,
-                at,
-                f"`{n}` is both a `const` in scope and a variant of `{e}`, the type matched: write the variant `{e}::{n}`, or test the `const` in a guard, `x if x == {n}`",
-            )
-        }
+    if ps.is_none() && let Some(c) = konst(cx, q) {
+        uses::path(cx, q, Resolved::Item(Item::Const(c)));
+        let Some((d, _)) = first else { return constant(cx, m, p, c, a) };
+        let (n, e) = (written(cx, q), named_as(cx, cx.prog.data(d).name));
+        return told(
+            cx,
+            m,
+            Rule::Name,
+            at,
+            f"`{n}` is both a `const` in scope and a variant of `{e}`, the type matched: write the variant `{e}::{n}`, or test the `const` in a guard, `x if x == {n}`",
+        )
     };
     let Some((d, i)) = first.or(variant(cx, q, a)) else {
-        if let Some(ps) = ps {
-            if let Some(d) = strukt(cx, q) {
-                if is_positional(cx, d) { return tuple_struct(cx, m, p, q, d, ps, a) }
-            }
+        if let Some(ps) = ps && let Some(d) = strukt(cx, q) {
+            if is_positional(cx, d) { return tuple_struct(cx, m, p, q, d, ps, a) }
         };
         m.wrong = true;
         if !no_variant(cx, q) {
@@ -551,8 +547,7 @@ fn tuple_struct(
         if !field_visible(cx, d, f, at) { m.wrong = true }
     };
     if !a.lent { naming::taken_apart(cx, d, cx.hir.pat_place(p)) };
-    let ps = positions(cx, m, d, ps, a);
-    m.add_pat(Pat::Struct(d, ps), p)
+    m.add_pat(Pat::Struct(d, positions(cx, m, d, ps, a)), p)
 }
 
 // The patterns of a tuple's or a tuple struct's fields, one for each.
@@ -604,16 +599,14 @@ fn braces(
         if !a.lent { naming::taken_apart(cx, d, at) };
         uses::fields(cx, d, 0, given);
         let b = Braces { of: q, what: "struct", given, rest };
-        let ps = braced(cx, m, at, b, d, cx.prog.fields_of(d), a);
-        return m.add_pat(Pat::Struct(d, ps), p)
+        return m.add_pat(Pat::Struct(d, braced(cx, m, at, b, d, cx.prog.fields_of(d), a)), p)
     };
     cx.whole(Item::Data(d));
     let v = cx.prog.variant(d, i);
     if v.named.len != 0 {
         uses::fields(cx, d, i, given);
         let b = Braces { of: q, what: "variant", given, rest };
-        let ps = braced(cx, m, at, b, d, v.named, a);
-        return m.add_pat(Pat::Variant(d, i, ps), p)
+        return m.add_pat(Pat::Variant(d, i, braced(cx, m, at, b, d, v.named, a)), p)
     };
     for k in 0..given.count() {
         let (_, p) = rows(&cx.hir.fields, given)[k];
@@ -806,19 +799,17 @@ fn array(cx: &mut Cx, m: &mut Match, from: PatId, ps: &[PatId], a: At) -> Resolv
         }
     };
     if form is Some(Ty::Array(_, _)) {
-        if let Some(Ty::Array(Len::Lit(n), _)) = form {
-            if rest.is_some() {
-                let given = front.len() + back.len();
-                let n = usize::try_from(n).expect("an array is short");
-                if n < given {
-                    let text = f"a pattern of at least {given} elements where an array of {n} is matched";
-                    return told(cx, m, Rule::Type, place, text)
-                };
-                if over_array(cx, m, &segments, rest) { return ANY };
-                for _ in given..n { front.push(ANY) };
-                front.append(&mut back);
-                rest = None
-            }
+        if let Some(Ty::Array(Len::Lit(n), _)) = form && rest.is_some() {
+            let given = front.len() + back.len();
+            let n = usize::try_from(n).expect("an array is short");
+            if n < given {
+                let text = f"a pattern of at least {given} elements where an array of {n} is matched";
+                return told(cx, m, Rule::Type, place, text)
+            };
+            if over_array(cx, m, &segments, rest) { return ANY };
+            for _ in given..n { front.push(ANY) };
+            front.append(&mut back);
+            rest = None
         };
         if rest.is_none() && over_array(cx, m, &segments, rest) { return ANY }
     };

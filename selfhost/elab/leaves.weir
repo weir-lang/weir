@@ -53,17 +53,15 @@ fn lazy_field(cx: &mut Cx, e: &Emit, o: OccId) -> Option<NodeId> with Alloc, Pan
 fn stays(cx: &mut Cx, e: &Emit, o: OccId, f: Name, at: Place) -> NodeId with Alloc, Panic {
     let f = show::name(cx, f);
     let of = e.get(e.m.occ(o).of).ty;
-    if let Ty::Named(d, _, _) = cx.form_of(of) {
-        if !may_open(cx, d) {
-            let row = cx.prog.data(d);
-            let (s, home) = (show::name(cx, row.name), naming::module(cx, row.file));
-            let how = naming::consumers(cx, d);
-            return cx.wrong_at(
-                Rule::Match,
-                at,
-                f"binding field `{f}` by value would take `{s}` apart, which runs no drop glue for it, and only module `{home}`, declaring it, may: match on a borrow (`match &e`) to bind it, or {how}",
-            )
-        }
+    if let Ty::Named(d, _, _) = cx.form_of(of) && !may_open(cx, d) {
+        let row = cx.prog.data(d);
+        let (s, home) = (show::name(cx, row.name), naming::module(cx, row.file));
+        let how = naming::consumers(cx, d);
+        return cx.wrong_at(
+            Rule::Match,
+            at,
+            f"binding field `{f}` by value would take `{s}` apart, which runs no drop glue for it, and only module `{home}`, declaring it, may: match on a borrow (`match &e`) to bind it, or {how}",
+        )
     };
     cx.wrong_at(
         Rule::Match,
@@ -87,10 +85,9 @@ fn materialize(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Refusi
     if let Some(m) = lent {
         if let Some(x) = h.local { return lent_local(cx, x, m, h.ty) };
         // The scrutinee itself.
-        let n = place::place(cx, e.on, Use::Read, None);
-        return place::one_borrow(cx, m, n)
+        return place::one_borrow(cx, m, place::place(cx, e.on, Use::Read, None))
     };
-    if let Some(r) = h.rebuilt { if !h.in_place { return rebuild(cx, e, r, at) } };
+    if let Some(r) = h.rebuilt && !h.in_place { return rebuild(cx, e, r, at) };
     cx.mk(Node::Var(h.local.expect("a value not tested is in a local")), h.ty)
 }
 
@@ -207,14 +204,14 @@ fn leaves(cx: &Cx, n: NodeId) -> Bool with Panic {
 fn block_leaves(cx: &Cx, b: BlockId) -> Bool with Panic {
     let b = cx.core.block_of(b);
     for s in rows(&cx.core.stmts, b.stmts) {
-        if let Stmt::Expr(n) = *s { if leaves(cx, n) { return true } }
+        if let Stmt::Expr(n) = *s && leaves(cx, n) { return true }
     };
     if let Some(n) = b.tail { leaves(cx, n) } else { false }
 }
 
 // An arm reached: its names bound, then its body.
 pub fn leaf(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) -> NodeId with Refusing {
-    let at = cx.hir.pat_place(rows(&cx.hir.arms, e.arms)[usize::from(arm)].pattern);
+    let at = cx.hir.pat_place(rows(&cx.hir.arms, e.arms)[arm].pattern);
     let site = cx.stands_at(at);
     cx.here.moved.truncate(e.moved);
     let depth = cx.open();
@@ -243,16 +240,14 @@ pub fn leaf(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) -> NodeId with
         let b = rows(&e.m.binds, bs)[k];
         let ty = bind(cx, e, b);
         uses::binder(cx, binder_at(cx, b.by));
-        if let Some(t) = e.names.insert(ArmName { arm, name: b.by.name }, ty) {
-            if !cx.unify(t, ty) {
-                let x = show::name(cx, b.by.name);
-                let (here, there) = (shown(cx, ty), shown(cx, t));
-                let text = f"`{x}` is `{here}` here and `{there}` in another alternative";
-                cx.fault(Rule::Type, binder_at(cx, b.by), text)
-            }
+        if let Some(t) = e.names.insert(ArmName { arm, name: b.by.name }, ty) && !cx.unify(t, ty) {
+            let x = show::name(cx, b.by.name);
+            let (here, there) = (shown(cx, ty), shown(cx, t));
+            let text = f"`{x}` is `{here}` here and `{there}` in another alternative";
+            cx.fault(Rule::Type, binder_at(cx, b.by), text)
         }
     };
-    let a = rows(&cx.hir.arms, e.arms)[usize::from(arm)];
+    let a = rows(&cx.hir.arms, e.arms)[arm];
     let n = lower::arm(cx, a.body, e.want);
     if e.form is Form::LetElse && arm + 1 == e.arms.len && !leaves(cx, n) {
         cx.fault(
@@ -298,7 +293,7 @@ fn bind(cx: &mut Cx, e: &mut Emit, b: Bound) -> TyId with Refusing {
 // something: what `_` leaves would be dropped where nothing says so.
 fn keep_glue(cx: &mut Cx, e: &mut Emit, arm: u32, bs: Span<Bound>) with Refusing {
     if e.apart.is_empty() { return };
-    let at = cx.hir.pat_place(rows(&cx.hir.arms, e.arms)[usize::from(arm)].pattern);
+    let at = cx.hir.pat_place(rows(&cx.hir.arms, e.arms)[arm].pattern);
     let whole: Buf<OccId> = Buf::new();
     for i in 0..e.apart.len() {
         let o = e.apart[i];
@@ -343,8 +338,7 @@ fn seen_by_guard(cx: &mut Cx, e: &Emit, o: OccId, at: Place) -> NodeId with Refu
     if let Some((_, x)) = h.lazy { return expr(cx, x, None) };
     match e.lent(o) {
         None if h.field.is_some() || h.local.is_some() => {
-            let n = value(cx, e, o);
-            place::one_borrow(cx, Mutability::Shared, n)
+            place::one_borrow(cx, Mutability::Shared, value(cx, e, o))
         },
         None | Some(Mutability::Shared) => materialize(cx, e, o, at),
         Some(Mutability::Mut) => {
@@ -371,7 +365,7 @@ pub fn guard(
     tests: Span<(OccId, ResolvedId)>,
     rest: TreeId,
 ) -> NodeId with Refusing {
-    let a = rows(&cx.hir.arms, e.arms)[usize::from(arm)];
+    let a = rows(&cx.hir.arms, e.arms)[arm];
     let test = a.guard.expect("a guarded arm has a guard");
     let site = cx.stands_at(cx.hir.pat_place(a.pattern));
     // The rows after it are nested in it.
@@ -447,10 +441,7 @@ pub fn guard(
             cx.core.blank(a, b)
         }
     };
-    if tests.len != 0 {
-        let t = all(cx, e, tests);
-        c = both(cx, t, c)
-    };
+    if tests.len != 0 { c = both(cx, all(cx, e, tests), c) };
     cx.close(views);
     // What the guard moved stays moved on both sides.
     let moved = e.moved;

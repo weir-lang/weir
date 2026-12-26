@@ -7,8 +7,8 @@ use std::id::{BitSet};
 use ast::{Item, Program};
 use many::{Many};
 use elab::cx::{Cx};
-use elab::emit::{emit_items};
-use elab::heads::{Entry, Heads, Stands, hollow, published};
+use elab::emit::{emit_items, order_of};
+use elab::heads::{Entry, Heads, Stands, closes, hollow, published};
 use elab::hir::{FileId, Use};
 use elab::load::{Source};
 use elab::lose::{Lose};
@@ -21,9 +21,6 @@ use elab::scope::{joined};
 use place::{Place, Places};
 use refuse::{Refuse, Refusing};
 use table::{rows};
-
-// The file a program is loaded from is its first.
-const ENTRY: FileId = FileId(0);
 
 pub struct Judged {
     // Its `places` number `heads`' items too.
@@ -54,7 +51,17 @@ pub fn whole(cx: &mut Cx, path: &[u8]) -> Option<Judged> with
     Lose,
     Source,
 {
-    let Left { reached, headers, .. } = judged(cx, path, Bodies::Every)?;
+    Some(all_of(cx, judged(cx, path, &Bodies::Every)?))
+}
+
+// `whole`, of what `left` answers of `Bodies::Every`.
+pub fn all_of(cx: &mut Cx, l: Left) -> Judged with
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+{
+    let Left { reached, headers, .. } = l;
     let whole = true;
     let places = Places::new();
     let items = with Seen(&mut whole) { emit_items(cx, &reached, &mut places, true) };
@@ -64,7 +71,7 @@ pub fn whole(cx: &mut Cx, path: &[u8]) -> Option<Judged> with
     for &n in &headers {
         let _ = heads.takes(&mut prog, cx.names.text(n));
     };
-    Some(Judged { prog, heads, whole })
+    Judged { prog, heads, whole }
 }
 
 // The module at `path`; `None` as of `whole`.
@@ -77,8 +84,34 @@ pub fn alone(cx: &mut Cx, path: &[u8]) -> Option<Judged> with
     Lose,
     Source,
 {
-    let Left { reached, headers, .. } = judged(cx, path, Bodies::Of(ENTRY))?;
-    let (own, rest) = reached.split(cx, ENTRY);
+    Some(entry_of(cx, judged(cx, path, &Bodies::Entry)?))
+}
+
+// The module at `path` and those at `edited` that it reaches, of a program the rest of which was
+// accepted.
+pub fn among(cx: &mut Cx, path: &[u8], edited: Buf<Buf<u8>>) -> Option<Judged> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    Some(entry_of(cx, judged(cx, path, &Bodies::Edited(edited))?))
+}
+
+// `alone` or `among`, of what `left` answers of the files whose bodies are lowered.
+pub fn entry_of(cx: &mut Cx, l: Left) -> Judged with
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let Left { reached, headers, .. } = l;
+    let only = reached.only.clone();
+    let (own, rest) = reached.split(cx, |f| only.as_ref().is_none_or(|o| o.contains(f)));
     let entries = published(cx, &rest);
     for &n in &headers { entries.push(Entry::bare(cx.names.text(n), Stands::Published)) };
     for &i in &rest.items { hollow(cx, i) };
@@ -90,7 +123,37 @@ pub fn alone(cx: &mut Cx, path: &[u8]) -> Option<Judged> with
     };
     let others = Program { uses: Buf::new(), items: others, places: Places::new() };
     let prog = Program { uses: Buf::new(), items, places };
-    Some(Judged { prog, heads: Heads { prog: others, entries, absent: absent(cx) }, whole })
+    Judged { prog, heads: Heads { entries, absent: absent(cx), ..Heads::of(others) }, whole }
+}
+
+// `whole`, but that std stands by its declarations and its `.iface`s as other modules do in `alone`; and
+// std's items with their bodies, for what runs the program: none where a rule of the surface is broken.
+pub fn over_std(cx: &mut Cx, path: &[u8]) -> Option<(Judged, Buf<Item>)> with
+    Many,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic,
+    Refuse,
+    Lose,
+    Source,
+{
+    let Left { reached, headers, .. } = judged(cx, path, &Bodies::Every)?;
+    let runs = !cx.broken();
+    let (own, rest) = reached.split(cx, |f| !cx.scopes.module(FileId(f)).std);
+    let whole = true;
+    let places = Places::new();
+    let (items, bodies) = with Seen(&mut whole) {
+        let items = emit_items(cx, &own, &mut places, true);
+        (items, if runs { emit_items(cx, &rest, &mut places, true) } else { Buf::new() })
+    };
+    for &i in &rest.items { closes(cx, i) };
+    let entries = published(cx, &rest);
+    for &n in &headers { entries.push(Entry::bare(cx.names.text(n), Stands::Published)) };
+    for &i in &rest.items { hollow(cx, i) };
+    let others = with Seen(&mut whole) { emit_items(cx, &rest, &mut places, true) };
+    let others = Program { uses: Buf::new(), items: others, places: Places::new() };
+    let heads = Heads { entries, absent: absent(cx), ..Heads::of(others) };
+    Some((Judged { prog: Program { uses: Buf::new(), items, places }, heads, whole }, bodies))
 }
 
 // The `const`s called `names` of the program that `cx` elaborated and all they reach, bodies and all,
@@ -109,6 +172,11 @@ pub fn evaluable(cx: &mut Cx, names: &[Buf<u8>], places: &mut Places) -> Option<
     let whole = true;
     let items = with Seen(&mut whole) {
         let r = reach_from(cx, &roots);
+        for &i in &r.items {
+            if let Some(o) = order_of(cx, i) {
+                cx.run.insert(o.file);
+            }
+        };
         emit_items(cx, &r, places, false)
     };
     cx.faults.truncate(told);
@@ -116,7 +184,7 @@ pub fn evaluable(cx: &mut Cx, names: &[Buf<u8>], places: &mut Places) -> Option<
 }
 
 // The file of the module that `u` names.
-fn module_of(cx: &mut Cx, u: Use) -> Option<FileId> with Alloc, Panic {
+pub fn module_of(cx: &mut Cx, u: Use) -> Option<FileId> with Alloc, Panic {
     let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, u.path.segs));
     let path = joined(&mut cx.names, &segs);
     if let Some(f) = cx.scopes.module_at(path) { return Some(f) };

@@ -5,7 +5,7 @@
 // parser's calls, which know a node's kind only at its end.
 use std::buf::{Buf};
 use std::clone::{Clone, CopyClone};
-use std::cmp::{DeriveEq, Eq};
+use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
 use std::debug::{Debug, DeriveDebug};
 use std::iter::{Iterator};
 use std::slice::{partition_point};
@@ -246,6 +246,8 @@ pub enum Kind: forget copy {
 
 impl Eq for Kind = DeriveEq;
 
+impl Ordinal for Kind = DeriveOrdinal;
+
 impl Debug for Kind = DeriveDebug;
 
 impl Kind {
@@ -274,6 +276,8 @@ pub enum Form: forget copy {
     Leaf(Tok),
 }
 
+impl Eq for Form = DeriveEq;
+
 // A node or a token of a tree: its row.
 pub struct Id(pub u32): copy;
 
@@ -281,12 +285,12 @@ impl Eq for Id = DeriveEq;
 
 // `lo..hi` are its bytes in the source; a node's start at its first token that is not trivia,
 // though a member's doc comment is among its children.
-struct Row: forget copy {
-    form: Form,
-    lo: u32,
-    hi: u32,
+pub struct Row: forget copy {
+    pub form: Form,
+    pub lo: u32,
+    pub hi: u32,
     // How many rows its subtree is, itself included.
-    size: u32,
+    pub size: u32,
 }
 
 impl Clone for Row = CopyClone;
@@ -295,6 +299,8 @@ const _: Unit = assert(size_of::<Row>() == 16, "a row is not 16 bytes");
 
 pub struct Tree {
     rows: Buf<Row>,
+    // Of each row, the marks (`mark_of`) of its children: most of what is asked of a node is not there.
+    held: Buf<u64>,
     // Where the text it was read from starts in its file, whose offsets the rows hold.
     base: u32,
     // The identifiers of the blocks left unread, in the text's order.
@@ -307,7 +313,30 @@ pub struct Held: copy {
     pub by: Kind,
 }
 
+// What tells a child of form `f` among others: a bit that 1 kind in 32 has, or 1 keyword in 32.
+#[inline]
+pub fn mark_of(f: Form) -> u64 {
+    match f {
+        Node(k) => 1 << (k.ordinal().wrap::<u32>() & 31),
+        Leaf(Kw(w)) => (1 << (w.ordinal().wrap::<u32>() & 31)) << 32,
+        Leaf(_) => 0,
+    }
+}
+
 impl Tree {
+    // The tree of a whole file that has these rows, their children's marks and identifiers left unread.
+    pub fn made(rows: Buf<Row>, held: Buf<u64>, words: Buf<(u32, u32)>) -> Tree {
+        Tree { rows, held, base: 0, words }
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows[..]
+    }
+
+    pub fn words(&self) -> &[(u32, u32)] {
+        &self.words[..]
+    }
+
     // The `File` node.
     pub fn root(&self) -> Id {
         Id(0)
@@ -398,8 +427,21 @@ impl Tree {
         Leaves { rows: &self.rows[..], at: i.0, end: self.end(i).0 }
     }
 
+    // `false` where no child of `i` is a node of kind `k`.
+    #[inline]
+    pub fn may_have(&self, i: Id, k: Kind) -> Bool with Panic {
+        self.held[usize::from(i.0)] & mark_of(Node(k)) != 0
+    }
+
+    // `false` where no child of `i` is the keyword `w`.
+    #[inline]
+    pub fn may_say(&self, i: Id, w: Word) -> Bool with Panic {
+        self.held[usize::from(i.0)] & mark_of(Leaf(Kw(w))) != 0
+    }
+
     // The first child node of kind `k`.
     pub fn child(&self, i: Id, k: Kind) -> Option<Id> with Panic {
+        if !self.may_have(i, k) { return None };
         for c in self.nodes(i) { if self.is(c, k) { return Some(c) } };
         None
     }
@@ -432,8 +474,8 @@ impl Tree {
         let k = t.0;
         while i.0 < k {
             k -= 1;
-            if let Node(by) = self.form(Id(k)) {
-                if t.0 < self.end(Id(k)).0 { return Held { tok: t, by } }
+            if let Node(by) = self.form(Id(k)) && t.0 < self.end(Id(k)).0 {
+                return Held { tok: t, by }
             }
         };
         Panic.panic("a token under a node has a holder")
@@ -452,7 +494,7 @@ impl Tree {
     }
 
     fn row(&self, i: Id) -> Row with Panic {
-        self.rows[usize::from(i.0)]
+        self.rows[i.0]
     }
 }
 
@@ -654,8 +696,8 @@ impl Builder {
 
     // Reads the identifier read last as a keyword.
     pub fn last_is_kw(&mut self) {
-        if let Some(r) = self.rows.last_mut() {
-            if let Leaf(t) = r.form { r.form = Leaf(Kw(t.word())) }
+        if let Some(r) = self.rows.last_mut() && let Leaf(t) = r.form {
+            r.form = Leaf(Kw(t.word()))
         }
     }
 
@@ -664,9 +706,11 @@ impl Builder {
         let Builder { rows: post, open: _open, words } = self;
         let n = post.len();
         let pre: Buf<Row> = Buf::with_capacity(n);
+        let held: Buf<u64> = Buf::with_capacity(n);
         let around: Buf<Around> = Buf::new();
-        around.push(Around { first: 0, end: n });
+        around.push(Around { row: 0, first: 0, end: n });
         pre.resize(n, post[n - 1]);
+        held.resize(n, 0);
         // From the last row back, a node comes before its children and they come last to first,
         // each ending where the one after it starts.
         for i in (0..n).iter().rev() {
@@ -679,9 +723,11 @@ impl Builder {
             let at = around[top].end - size;
             around[top].end = at;
             pre[at] = r;
-            if 1 < size { around.push(Around { first: i + 1 - size, end: at + size }) }
+            let of = around[top].row;
+            held[of] = held[of] | mark_of(r.form);
+            if 1 < size { around.push(Around { row: at, first: i + 1 - size, end: at + size }) }
         };
-        Tree { rows: pre, base, words }
+        Tree { rows: pre, held, base, words }
     }
 }
 
@@ -690,9 +736,10 @@ fn node_row(m: Mark, kind: Kind, hi: u32, n: u32) -> Row with Panic {
     Row { form: Node(kind), lo: m.lo, hi: hi.max(m.lo), size: n + 1 }
 }
 
-// A node around the rows `Builder::finish` is placing: the first row of its subtree in postorder,
-// and where in preorder its next child, from the last, ends.
+// A node around the rows `Builder::finish` is placing: its row in preorder, the first row of its
+// subtree in postorder, and where in preorder its next child, from the last, ends.
 struct Around: forget copy {
+    row: usize,
     first: usize,
     end: usize,
 }

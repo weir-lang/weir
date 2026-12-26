@@ -79,8 +79,7 @@ fn after(cx: &mut Cx, s: Stmt, b: Block) -> Block with Alloc, Panic {
 fn lowered(cx: &mut Cx, stmts: &[Stmt], tail: Expr) -> NodeId with Refusing {
     let t = row(cx, tail);
     let b = block(cx, stmts, Some(t));
-    let b = row(cx, Expr::Block(b));
-    expr(cx, b, None)
+    expr(cx, row(cx, Expr::Block(b)), None)
 }
 
 // What a loop over `e` reads: the place of a borrow and its mutability, else `e`; a range borrowed
@@ -169,13 +168,11 @@ pub fn each(
         },
     };
     let e = Each { label, var, at: cx.hir.pat_place(pattern), source: over, body };
-    if let Expr::Method(m) = cx.hir.get(e.source) {
-        if m.name == CHUNKS_EXACT && m.targs.is_none() {
-            if m.args.len != 1 {
-                return cx.wrong(Rule::Type, f"`chunks_exact` takes the chunk length, a `usize`")
-            };
-            return chunked(cx, e, m.recv, cx.hir.nth(m.args, 0))
-        }
+    if let Expr::Method(m) = cx.hir.get(e.source) && m.name == CHUNKS_EXACT && m.targs.is_none() {
+        if m.args.len != 1 {
+            return cx.wrong(Rule::Type, f"`chunks_exact` takes the chunk length, a `usize`")
+        };
+        return chunked(cx, e, m.recv, cx.hir.nth(m.args, 0))
     };
     if let Some(h) = state_range(cx, e.source) {
         e.source = h.range;
@@ -408,8 +405,7 @@ fn chunked(cx: &mut Cx, e: Each, recv: ExprId, n: ExprId) -> NodeId with Refusin
             } else {
                 "chunks_exact__std__slice"
             };
-            let it = std_call(cx, f, &[on, n]);
-            return pull(cx, e, it)
+            return pull(cx, e, std_call(cx, f, &[on, n]))
         },
     };
     let (cs, ci, lo) = (cx.names.of(b"__cs"), cx.names.of(b"__ci"), cx.names.of(b"__lo"));
@@ -418,8 +414,7 @@ fn chunked(cx: &mut Cx, e: Each, recv: ExprId, n: ExprId) -> NodeId with Refusin
     let chunk = row(cx, Expr::Index(whole, Index::Range(Some(from), Some(next))));
     let chunk = row(cx, Expr::Borrow(Mutability::Shared, chunk));
     cx.hir.name_let(chunk, e.at);
-    let to = row(cx, Expr::Binary(BinOp::Add, next, width));
-    let bump = row(cx, Expr::Assign(None, next, to));
+    let bump = row(cx, Expr::Assign(None, next, row(cx, Expr::Binary(BinOp::Add, next, width))));
     let x = name(cx, e.var);
     let len = method(cx, x, "len", &[x; 0]);
     let fits = row(cx, Expr::Binary(BinOp::Le, width, len));
@@ -506,7 +501,7 @@ pub fn lockstep(
     // again it is that local, so their lengths are one.
     let states: Buf<(ExprId, ExprId)> = Buf::new();
     for k in 0..inputs.len {
-        let s = rows(&cx.hir.inputs, inputs)[usize::from(k)];
+        let s = rows(&cx.hir.inputs, inputs)[k];
         let local = cx.names.fresh_part(Fresh::Zip, n, k);
         let at = name(cx, i);
         let item = if let Source::From(lo) = s.source {
@@ -525,7 +520,7 @@ pub fn lockstep(
                 Source::From(_) => return cx.nothing(),
             };
             let written = from;
-            if let Some(h) = ranges[usize::from(k)] {
+            if let Some(h) = ranges[k] {
                 lets.push(h.bind);
                 from = h.range
             };
@@ -682,13 +677,11 @@ fn numbered(
     // The loop evaluates its source after `lets`, so one written before a start that runs code is
     // held there, a borrow as the borrow.
     let runs = false;
-    for s in &rows(&cx.hir.inputs, inputs)[usize::from(at)..] {
-        if let Source::From(lo) = s.source {
-            if !(cx.hir.get(lo) is Expr::Int(_, _)) { runs = true }
-        }
+    for s in &rows(&cx.hir.inputs, inputs)[at..] {
+        if let Source::From(lo) = s.source && !(cx.hir.get(lo) is Expr::Int(_, _)) { runs = true }
     };
     for k in 0..inputs.len {
-        let s = rows(&cx.hir.inputs, inputs)[usize::from(k)];
+        let s = rows(&cx.hir.inputs, inputs)[k];
         let local = cx.names.fresh_part(Fresh::Zip, b, k);
         let item = cx.names.fresh_part(Fresh::Item, b, k);
         match s.source {
@@ -721,8 +714,7 @@ fn numbered(
                 pulled = Some((Pulled::Range { lo, hi, inclusive }, item))
             },
         };
-        let x = name(cx, item);
-        opened.push(open_item(cx, s.pattern, x))
+        opened.push(open_item(cx, s.pattern, name(cx, item)))
     };
     let (source, item) = pulled.expect("one source that is no counter");
     let one = row(cx, Expr::Int(1, None));
@@ -783,10 +775,7 @@ fn counter(
     let text = String::from_fmt(f"lockstep `for` counter past the range of `{to}`");
     let past = halt_of(cx, c, text.as_bytes(), lo);
     let Some(start) = from else { return Some(narrowed(cx, to, at, past)) };
-    if !signed {
-        let at = narrowed(cx, to, at, past);
-        return Some(add(cx, from, at))
-    };
+    if !signed { return Some(add(cx, from, narrowed(cx, to, at, past))) };
     let at = narrowed(cx, "Int", at, past);
     let start = convert(cx, "Int", "from", start);
     let sum = add(cx, Some(start), at);

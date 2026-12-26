@@ -136,10 +136,7 @@ fn elem_at(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
 
 // Whether an element of `base` would move by being read; `None` where `base` has none.
 pub fn moves_elem(cx: &mut Cx, base: ExprId) -> Option<Bool> with Refusing {
-    look(cx, base, |cx: &mut Cx, t| {
-        let u = elem_at(cx, t)?;
-        Some(moves(cx, u))
-    })
+    look(cx, base, |cx: &mut Cx, t| { Some(moves(cx, elem_at(cx, t)?)) })
 }
 
 // Whether reading a place of type `t` by value moves it, or is not known not to.
@@ -160,8 +157,7 @@ fn look<R: owned + drops {Alloc}>(
 ) -> R with Refusing {
     cx.tried(|cx: &mut Cx| {
         let t = if ranged(cx, e).is_some() {
-            let b = borrowed(cx, Mutability::Shared, e);
-            let n = expr(cx, b, None);
+            let n = expr(cx, borrowed(cx, Mutability::Shared, e), None);
             place::target(cx, cx.ty(n)) ?? cx.ty(n)
         } else {
             // An element is looked at where it is: it need not be `copy`.
@@ -490,8 +486,7 @@ fn array_arg(cx: &mut Cx, base: ExprId, v: View, m: Mutability) -> (ExprId, Opti
     Panic,
 {
     if is_place(cx, base) { return (lent(cx, base, v, m), None) };
-    let k = cx.numbered();
-    let n = cx.names.fresh(Fresh::Array, k);
+    let n = cx.names.fresh(Fresh::Array, cx.numbered());
     let init = handed(cx, base, v, m);
     (row(cx, Expr::Name(n)), Some(bind(n, init)))
 }
@@ -505,11 +500,9 @@ fn after(cx: &mut Cx, first: Option<Stmt>, e: ExprId) -> ExprId with Alloc, Pani
 // `copy` element of a `Buf` that is only read, and bytes. `e` is `x[…]`: the borrow an exclusive
 // use binds is what a compound assignment's read takes.
 pub fn elem(cx: &mut Cx, e: ExprId, x: ExprId, u: Use) -> Option<NodeId> with Refusing {
-    if let Some((of, n)) = cx.here.elem {
-        if of == e {
-            let v = cx.mk(cx.core.get(n), cx.ty(n));
-            return Some(one_deref(cx, v))
-        }
+    if let Some((of, n)) = cx.here.elem && of == e {
+        let v = cx.mk(cx.core.get(n), cx.ty(n));
+        return Some(one_deref(cx, v))
     };
     let v = view_of(cx, x);
     let in_place = match v.shape {
@@ -519,10 +512,9 @@ pub fn elem(cx: &mut Cx, e: ExprId, x: ExprId, u: Use) -> Option<NodeId> with Re
     };
     if !in_place { return None };
     let m = if exclusive(u) { Mutability::Mut } else { Mutability::Shared };
-    let b = borrowed(cx, m, e);
-    let n = expr(cx, b, None);
+    let n = expr(cx, borrowed(cx, m, e), None);
     let n = cx.hoist(n);
-    if exclusive(u) { if let Node::Var(_) = cx.core.get(n) { cx.here.elem = Some((e, n)) } };
+    if exclusive(u) && let Node::Var(_) = cx.core.get(n) { cx.here.elem = Some((e, n)) };
     Some(one_deref(cx, n))
 }
 
@@ -579,13 +571,11 @@ fn unsize(cx: &mut Cx, m: Mutability, x: ExprId, want: Option<TyId>) -> Option<N
         let n = place::one_borrow(cx, m, n);
         let a = row(cx, Expr::Lowered(n.0));
         let o = if m == Mutability::Mut { Array::ViewMut } else { Array::View };
-        let a = op_call(cx, Op::Array(o), &[a]);
-        return Some(expr(cx, a, want))
+        return Some(expr(cx, op_call(cx, Op::Array(o), &[a]), want))
     };
     let v = view_of(cx, x);
     if v.borrow.is_some() || !v.is_array() { return None };
-    let a = sliced(cx, x, v, m);
-    Some(expr(cx, a, want))
+    Some(expr(cx, sliced(cx, x, v, m), want))
 }
 
 // Whether a range without an end may read its base twice: a path of names, fields, `*`s and
@@ -630,8 +620,7 @@ fn index(cx: &mut Cx, m: Mutability, x: ExprId, i: Index, want: Option<TyId>) ->
             // A second reading of an element under `&mut` would end the first one's borrow.
             let twice = read_again(cx, x) && (m == Mutability::Shared || is_place(cx, x));
             if hi.is_none() && !v.is_array() && !twice {
-                let b = handed(cx, x, v, m);
-                let n = expr(cx, b, None);
+                let n = expr(cx, handed(cx, x, v, m), None);
                 if !(cx.core.get(n) is Node::Var(_)) { n = cx.temporary(n) };
                 let d = cx.open();
                 let x = as_written(cx, n).expect("a local is a path");
@@ -682,7 +671,7 @@ fn index(cx: &mut Cx, m: Mutability, x: ExprId, i: Index, want: Option<TyId>) ->
         },
     };
     let n = expr(cx, e, want);
-    if let Index::Range(_, None) = i { if !v.is_array() { cx.core.mark_again(n) } };
+    if let Index::Range(_, None) = i && !v.is_array() { cx.core.mark_again(n) };
     n
 }
 
@@ -996,8 +985,7 @@ pub fn repeat(cx: &mut Cx, x: ExprId, n: ExprId, want: Option<TyId>) -> NodeId w
         Expr::Name(_) | Expr::Path(_) | Expr::Const(_) => n,
         _ => return no_length(cx, n),
     };
-    let e = op_call(cx, Op::Array(Array::Repeat), &[x, n]);
-    expr(cx, e, want)
+    expr(cx, op_call(cx, Op::Array(Array::Repeat), &[x, n]), want)
 }
 
 fn no_length(cx: &mut Cx, n: ExprId) -> NodeId with Alloc, Panic {
@@ -1037,8 +1025,7 @@ pub fn array(cx: &mut Cx, es: Span<ExprId>, want: Option<TyId>) -> NodeId with R
     };
     let ns = cx.list(&out);
     let ty = cx.types.of(Ty::Array(Len::Lit(u64::from(es.len)), t));
-    let n = cx.mk(Node::Array(ns), ty);
-    cx.expect(want, n)
+    cx.expect(want, cx.mk(Node::Array(ns), ty))
 }
 
 // The operands of array built-in `o`, which no program names: the form an index, a repeat or a
@@ -1109,10 +1096,7 @@ pub fn method(cx: &mut Cx, m: hir::Method, want: Option<TyId>) -> Option<NodeId>
         | b"as_mut_slice"
         | b"copy_from_slice" {
         let above = view_of(cx, x).above;
-        if 0 < above {
-            let m = under(cx, m, above)?;
-            return method(cx, m, want)
-        }
+        if 0 < above { return method(cx, under(cx, m, above)?, want) }
     };
     let e = match name.as_bytes() {
         b"copy_from_slice" => {
@@ -1146,6 +1130,10 @@ pub fn method(cx: &mut Cx, m: hir::Method, want: Option<TyId>) -> Option<NodeId>
         },
         b"len" => {
             let v = view_of(cx, x);
+            if given && (v.is_view() || v.is_array()) {
+                let what = if m.targs.is_some() { "no type arguments" } else { "0 argument(s)" };
+                return Some(cx.wrong(Rule::Type, f"`len` takes {what}"))
+            };
             if let Some(n) = length(cx, v) {
                 if !is_quiet_place(cx, x) { return Some(measured(cx, x, v, n, want)) };
                 uses::place(cx, x);
@@ -1305,10 +1293,9 @@ fn routed(cx: &mut Cx, m: hir::Method, name: &[u8]) -> Option<ExprId> with Refus
         let Ty::Slice(t) = cx.types.get(s) else { continue };
         let v = view_of(cx, ranged(cx, x) ?? x);
         if 0 < v.above && ranged(cx, x).is_none() {
-            let m = under(cx, m, v.above)?;
-            return routed(cx, m, name)
+            return routed(cx, under(cx, m, v.above)?, name)
         };
-        if let Route::Bytes = r { if t != U8 || !v.bytes { continue } };
+        if let Route::Bytes = r && (t != U8 || !v.bytes) { continue };
         let s = if ranged(cx, x).is_some() {
             if !v.is_view() && !v.is_array() { continue };
             borrowed(cx, to, x)

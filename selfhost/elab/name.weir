@@ -3,11 +3,12 @@
 // four bytes from the reader to the printer.
 use std::buf::{Buf};
 use std::clone::{Clone};
-use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
-use std::id::{DeriveId, Id, ListInterner};
+use std::cmp::{DeriveEq, DeriveHash, Eq, Hash, Hasher};
+use std::id::{DeriveId, Id};
 use std::map::{HashMap};
 use std::string::{String};
-use table::{relisted};
+use table::{number};
+
 use builtin;
 use builtin::{Op};
 
@@ -165,6 +166,11 @@ const KNOWN: [Str; 110] = [
 ];
 
 const CALLER_OF: Str = "__k_";
+
+// The names that lowering may ask for though no text says them.
+pub fn known_names() -> &[Str] {
+    &KNOWN
+}
 
 // The name of `text`, one of `KNOWN`: any other stops the build.
 const fn known(text: Str) -> Name with Panic {
@@ -407,8 +413,79 @@ impl Fresh {
     }
 }
 
+// The texts, one after another, each found by its hash eight bytes a step. The checker asks for one at every
+// name of a program that it reads, some thirty times each.
+struct Texts {
+    all: Buf<u8>,
+    // Where each starts, and its hash; one more says where the last ends.
+    rows: Buf<(u32, u32)>,
+    // The texts by their hashes, a power of two of slots of which at most half are taken: 0 is none, as the
+    // empty text is not looked for.
+    slots: Buf<u32>,
+}
+
+impl Texts {
+    fn new() -> Texts with Alloc {
+        let t = Texts { all: Buf::new(), rows: Buf::new(), slots: Buf::new() };
+        t.rows.push((0, 0));
+        t.rows.push((0, 0));
+        t.slots.resize(1024, 0);
+        t
+    }
+
+    fn copied(&self) -> Texts with Alloc {
+        Texts {
+            all: Buf::from_slice(&self.all),
+            rows: Buf::from_slice(&self.rows),
+            slots: Buf::from_slice(&self.slots),
+        }
+    }
+
+    // How many there are, the empty one among them.
+    fn len(&self) -> usize {
+        self.rows.len() -| 1
+    }
+
+    fn at(&self, n: u32) -> &[u8] with Panic {
+        let i = usize::from(n);
+        &self.all[usize::from(self.rows[i].0)..usize::from(self.rows[i + 1].0)]
+    }
+
+    fn id(&mut self, text: &[u8]) -> u32 with Alloc, Panic {
+        if text.is_empty() { return 0 };
+        let h = Hasher::new();
+        h.write_bytes(text);
+        let hash = (h.finish() >> 32).wrap::<u32>();
+        let last = self.slots.len() - 1;
+        let i = usize::from(hash) & last;
+        while self.slots[i] != 0 {
+            let k = self.slots[i];
+            if self.rows[usize::from(k)].1 == hash && self.at(k) == text { return k };
+            i = i + 1 & last
+        };
+        let k = number(self.len());
+        self.slots[i] = k;
+        self.all.extend_from_slice(text);
+        self.rows[usize::from(k)].1 = hash;
+        self.rows.push((number(self.all.len()), 0));
+        if self.slots.len() < self.rows.len() * 2 { self.grows() };
+        k
+    }
+
+    fn grows(&mut self) with Alloc, Panic {
+        let n = self.slots.len() * 2;
+        self.slots.clear();
+        self.slots.resize(n, 0);
+        for k in 1..self.len() {
+            let i = usize::from(self.rows[k].1) & n - 1;
+            while self.slots[i] != 0 { i = i + 1 & n - 1 };
+            self.slots[i] = number(k)
+        }
+    }
+}
+
 pub struct Names {
-    texts: ListInterner<Name, u8>,
+    texts: Texts,
     made: HashMap<Name, (Fresh, u32)>,
     // The built-in each name is, by its number; none after the last built-in's.
     ops: Buf<Option<Op>>,
@@ -416,7 +493,7 @@ pub struct Names {
 
 impl Names {
     pub fn new() -> Names with Alloc, Panic {
-        let n = Names { texts: ListInterner::new(), made: HashMap::new(), ops: Buf::new() };
+        let n = Names { texts: Texts::new(), made: HashMap::new(), ops: Buf::new() };
         for s in &KNOWN {
             n.of(s.as_bytes());
         };
@@ -429,8 +506,8 @@ impl Names {
     }
 
     // The same names at the same numbers.
-    pub fn copied(&self) -> Names with Alloc, Panic {
-        Names { texts: relisted(&self.texts), made: self.made.clone(), ops: self.ops.clone() }
+    pub fn copied(&self) -> Names with Alloc {
+        Names { texts: self.texts.copied(), made: self.made.clone(), ops: self.ops.clone() }
     }
 
     // What the names from number `from` on were made for, by their texts.
@@ -458,7 +535,7 @@ impl Names {
     }
 
     pub fn of(&mut self, text: &[u8]) -> Name with Alloc, Panic {
-        self.texts.id(text)
+        Name(self.texts.id(text))
     }
 
     // How many there are.
@@ -467,7 +544,7 @@ impl Names {
     }
 
     pub fn text(&self, n: Name) -> &[u8] with Panic {
-        self.texts.at(n)
+        self.texts.at(n.0)
     }
 
     // `a__b`: item `a` of module `b`, method `b` of type `a`.

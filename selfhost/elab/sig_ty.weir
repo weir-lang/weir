@@ -15,7 +15,7 @@ use elab::hir;
 use elab::hir::{Atom, Expr, ExprId, Path, TBound, Type, TypeId};
 use elab::limits;
 use elab::limits::{Slot};
-use elab::lose::{Halted, Lose, OneItem};
+use elab::lose::{Lose, OneItem, Taken, told};
 use elab::name::{ARC, ARENA, ATOMIC, BOX, CONT, FNS, GEN, GROUP, HEAP, HOME, MEM, MUTEX, Name, POOL};
 use elab::name::{PTR, QUEUE, RC, REF, SELF, SELF_PARAM, SELF_TY, TRACKED, WILD, tuple_core};
 use elab::naming;
@@ -231,11 +231,9 @@ fn region(cx: &Cx, n: Name) -> Region {
     if n == WILD { return Region::Ambient };
     if n == HEAP { return Region::Heap };
     if n == HOME { return Region::Home };
-    if cx.local(n).is_none() {
-        if let Some(c) = cx.cap_written(n) {
-            if let Cap::Name(core) = c.cap {
-                if c.region == Some(Region::Named(core)) { return Region::Named(core) }
-            }
+    if cx.local(n).is_none() && let Some(c) = cx.cap_written(n) {
+        if let Cap::Name(core) = c.cap {
+            if c.region == Some(Region::Named(core)) { return Region::Named(core) }
         }
     };
     Region::Named(n)
@@ -518,7 +516,7 @@ fn named(
                 _ => return cx.types.of(Ty::Group),
             }
         };
-        if args.len == 1 { if let Some(t) = pointer(cx, last, args, slot, r) { return t } }
+        if args.len == 1 && let Some(t) = pointer(cx, last, args, slot, r) { return t }
     } else if !alone && args.len == 0 && at.is_none() && p.segs.len == 2 {
         let owner = rows(&cx.hir.names, p.segs)[0];
         if owner == SELF_TY || is_param(cx, owner, r) { return projection(cx, p, r) }
@@ -563,8 +561,12 @@ fn unknown(cx: &mut Cx, p: Path, at: Place, applied: Bool) with Alloc, Panic {
         )
     };
     let at = naming::whole(cx, p);
-    if cx.scopes.item(&cx.names, cx.here.file, n).is_none() {
-        naming::ambiguous(cx, n, at);
+    match cx.scopes.item(&cx.names, cx.here.file, n) {
+        None => {
+            naming::ambiguous(cx, n, at);
+        },
+        Some(Item::Row(_)) => return naming::unknown(cx, p, "type", &String::new()),
+        _ => (),
     };
     naming::lacks(cx, n, at, Sought::Type, f"unknown type `{show::name(cx, n)}`")
 }
@@ -727,14 +729,15 @@ pub fn homes(cx: &mut Cx, ds: &Buf<Fields>) with Refusing, Lose {
         for &d in ds {
             if cx.prog.data(d.of).homed || cx.prog.is_lost(Item::Data(d.of)) { continue };
             cx.turn(cx.prog.data(d.of).core, d.file);
-            let ok = with OneItem {
-                with Halted;
+            let why = with OneItem(None) {
+                with Taken;
                 if any_home(cx, d) {
                     cx.prog.datas.at_mut(d.of).homed = true;
                     again = true
                 };
-                true
+                None
             };
+            let ok = told(&why);
             done(cx, Item::Data(d.of), ok)
         }
     }
@@ -789,10 +792,7 @@ const UNLOADED: Str = "; the closure traits are `std::fun`'s: load it (`use std:
 pub fn bounding(cx: &mut Cx, b: TBound) -> Option<EffectId> with Refusing {
     match b {
         TBound::Trait(p, _, _) => trait_of(cx, p),
-        TBound::Fn(ps, _) => {
-            let n = closure_name(cx, ps.len);
-            closure_trait(cx, n)
-        },
+        TBound::Fn(ps, _) => { closure_trait(cx, closure_name(cx, ps.len)) },
         _ => None,
     }
 }
@@ -1009,7 +1009,7 @@ fn is_associated(cx: &Cx, p: Path) -> Bool with Panic {
     let [head, row] = rows(&cx.hir.names, p.segs) else { return false };
     if !(cx.names.text(*head)[0] in b'A'..=b'Z') { return false };
     for (_, e) in cx.prog.effects.enumerate() {
-        if let Some(t) = e.of_trait { if t.row == Some(*row) { return true } }
+        if let Some(t) = e.of_trait && t.row == Some(*row) { return true }
     };
     false
 }
@@ -1027,8 +1027,11 @@ fn unbound_row(cx: &mut Cx, a: Atom) with Alloc, Panic {
 
 // The stand-in of row `T::E` or `Self::E` in the item being read (elab::rowtab).
 fn stand_in(cx: &Cx, p: Path) -> Option<EffectId> with Panic {
-    if p.segs.len != 2 { return None };
-    cx.rowful.atom(rows(&cx.hir.names, p.segs)[0])
+    let [head, row] = rows(&cx.hir.names, p.segs) else { return None };
+    let e = cx.rowful.atom(*head)?;
+    // One of another name is no row, though the parameter has one.
+    let of = cx.rowful.atoms.iter().find(|a| a.param == *head)?.of;
+    if cx.prog.effect(of).of_trait.is_some_and(|t| t.row == Some(*row)) { Some(e) } else { None }
 }
 
 // Atom `a`, the associated row `e` stands for: one capability however many atoms name it, whose
@@ -1043,8 +1046,7 @@ fn associated(cx: &mut Cx, a: Atom, e: EffectId, b: &mut Binders) with Refusing 
     } else {
         let head = rows(&cx.hir.names, a.effect.segs)[0];
         let t = String::from_fmt(f"__row_{cx.names.text(head)}");
-        let n = cx.names.of(t.as_bytes());
-        b.choose(cx, n)
+        b.choose(cx, cx.names.of(t.as_bytes()))
     };
     if a.bound.kinds.len != 0 || a.bound.row.is_some() || a.bound.inside.len != 0 {
         let of = naming::written(cx, a.effect);
@@ -1314,11 +1316,9 @@ fn bounds(
                 let traits: Buf<EffectId> = Buf::new();
                 for i in 0..ps.count() {
                     let p = rows(&cx.hir.paths, ps)[i];
-                    if let Some(e) = effect(cx, p) {
-                        if cx.prog.effect(e).of_trait.is_some() {
-                            traits.push(e);
-                            continue
-                        }
+                    if let Some(e) = effect(cx, p) && cx.prog.effect(e).of_trait.is_some() {
+                        traits.push(e);
+                        continue
                     };
                     naming::unknown(cx, p, "trait", &String::from_str(" in `reflect`"))
                 };

@@ -2,14 +2,57 @@
 // something, and whether it may be destroyed at all.
 use std::buf::{Buf};
 use std::cmp::{max};
+use std::id::{IdMap};
 use std::map::{HashMap};
 use ast::{Destr, RegionClass};
 use elab::cx::{Cx};
 use elab::name::{Name};
 use elab::place::{member};
 use elab::prog::{Shape, TParam};
-use elab::types::{DataId, Region, Ty, TyId};
-use table::{rows};
+use elab::types::{DataId, PARAMS, Region, Ty, TyId};
+use table::{List, rows};
+
+// What is found of types once, for all items.
+pub struct Held {
+    // The types of what each holds (`held`).
+    of: IdMap<TyId, List<TyId>>,
+    // Of those that name no type parameter.
+    kinds: IdMap<TyId, Kinds>,
+    // What the walk of a type under way has met.
+    pub seen: Seen,
+}
+
+impl Held {
+    pub fn new() -> Held with Alloc {
+        Held { of: IdMap::new(), kinds: IdMap::new(), seen: Seen::new() }
+    }
+}
+
+// A set of numbers that is cleared at once.
+pub struct Seen {
+    // The set each number was put in last, and the number of this one.
+    of: Buf<u32>,
+    this: u32,
+}
+
+impl Seen {
+    fn new() -> Seen with Alloc {
+        Seen { of: Buf::new(), this: 1 }
+    }
+
+    pub fn clear(&mut self) {
+        self.this = self.this +% 1
+    }
+
+    // Whether `n` was not in it.
+    pub fn insert(&mut self, n: u32) -> Bool with Alloc, Panic {
+        let k = usize::from(n);
+        if self.of.len() <= k { self.of.resize(max(k + 1, self.of.len() * 2), 0) };
+        let is = self.of[k] != self.this;
+        self.of[k] = self.this;
+        is
+    }
+}
 
 // Each type's answers, for one item: a type parameter's are its bounds'.
 pub struct Owned {
@@ -28,13 +71,15 @@ impl Owned {
     }
 
     fn of(&mut self, cx: &mut Cx, t: TyId) -> Kinds with Alloc, Panic {
-        if let Some(&k) = self.known.get(&t) { return k };
-        let seen: Buf<TyId> = Buf::new();
-        let owns = owns(cx, t, &mut seen);
-        seen.clear();
-        let linear = destr(cx, t, &mut seen) == Destr::Linear;
+        let own = cx.types.has(t, PARAMS);
+        if !own && let Some(&k) = cx.held.kinds.get(t) { return k };
+        if own && let Some(&k) = self.known.get(&t) { return k };
+        cx.held.seen.clear();
+        let owns = owns(cx, t);
+        cx.held.seen.clear();
+        let linear = destr(cx, t) == Destr::Linear;
         let k = Kinds { owns, linear };
-        self.known.insert(t, k);
+        if own { self.known.insert(t, k) } else { cx.held.kinds.insert(t, k) };
         k
     }
 
@@ -56,7 +101,8 @@ impl Owned {
     // Whether one can hold a borrow.
     pub fn lends(&mut self, cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
         if let Some(&k) = self.lending.get(&t) { return k };
-        let k = lends(cx, t, &mut Buf::new());
+        cx.held.seen.clear();
+        let k = lends(cx, t);
         self.lending.insert(t, k);
         k
     }
@@ -70,7 +116,15 @@ pub fn param(cx: &Cx, n: Name) -> Option<TParam> with Panic {
 
 // The types of what data `d` holds at the instance `t`, `home` still the instance's own; none of
 // one so deep that what it holds nests without end.
-pub fn held(cx: &mut Cx, d: DataId, t: TyId) -> Buf<TyId> with Alloc, Panic {
+pub fn held(cx: &mut Cx, d: DataId, t: TyId) -> List<TyId> with Alloc, Panic {
+    if let Some(&l) = cx.held.of.get(t) { return l };
+    let of = found(cx, d, t);
+    let l = cx.types.list(&of);
+    cx.held.of.insert(t, l);
+    l
+}
+
+fn found(cx: &mut Cx, d: DataId, t: TyId) -> Buf<TyId> with Alloc, Panic {
     let Ty::Named(_, _, args) = cx.types.get(t) else { Panic.panic("a struct's type") };
     let out: Buf<TyId> = Buf::new();
     if cx.types.is_deep(t) { return out };
@@ -95,21 +149,24 @@ pub fn held(cx: &mut Cx, d: DataId, t: TyId) -> Buf<TyId> with Alloc, Panic {
 }
 
 // Whether destroying a value of type `t` does anything, storage given back included.
-fn owns(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+fn owns(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     match cx.types.get(t) {
         Ty::Param(n) => match param(cx, n) {
             Some(p) => !p.copy,
             None => true,
         },
         Ty::Named(d, _, _) => {
-            if seen.contains(&t) { return false };
-            seen.push(t);
+            if !cx.held.seen.insert(t.0) { return false };
             let r = cx.prog.data(d);
             if r.drop.is_some() || r.destr == Destr::Linear { return true };
-            for &f in &held(cx, d, t) { if owns(cx, f, seen) { return true } };
+            let fs = held(cx, d, t);
+            for i in 0..cx.types.tys(fs).len() {
+                let f = cx.types.tys(fs)[i];
+                if owns(cx, f) { return true }
+            };
             false
         },
-        Ty::Mutex(u) | Ty::Array(_, u) => owns(cx, u, seen),
+        Ty::Mutex(u) | Ty::Array(_, u) => owns(cx, u),
         Ty::Boxed(_, _) | Ty::Rc(_, _, _) | Ty::Dyn(_, _, _, _) | Ty::Mem(_) | Ty::Fd => true,
         Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue | Ty::Slots(_, _) | Ty::NewSlots => true,
         Ty::Owner(RegionClass::Tracked, _) | Ty::Owner(RegionClass::Pool, _) => true,
@@ -118,25 +175,28 @@ fn owns(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
 }
 
 // Whether destroying a value of type `t` does more than give a box back (core.md R-NeedsDrop).
-pub fn runs(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+pub fn runs(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     match cx.types.get(t) {
-        Ty::Param(_) => destr(cx, t, seen) != Destr::Forget,
+        Ty::Param(_) => destr(cx, t) != Destr::Forget,
         Ty::Named(d, _, _) => {
-            if seen.contains(&t) { return false };
-            seen.push(t);
+            if !cx.held.seen.insert(t.0) { return false };
             let r = cx.prog.data(d);
             if r.drop.is_some() || r.destr == Destr::Linear { return true };
-            for &f in &held(cx, d, t) { if runs(cx, f, seen) { return true } };
+            let fs = held(cx, d, t);
+            for i in 0..cx.types.tys(fs).len() {
+                let f = cx.types.tys(fs)[i];
+                if runs(cx, f) { return true }
+            };
             false
         },
-        Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => runs(cx, u, seen),
+        Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => runs(cx, u),
         Ty::Dyn(_, _, _, _) => false,
-        _ => owns(cx, t, seen),
+        _ => owns(cx, t),
     }
 }
 
 // A closure's and a region's owner's are of what they were made with.
-fn lends(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     match cx.types.get(t) {
         Ty::Param(n) => match param(cx, n) {
             Some(p) => !p.owned,
@@ -144,19 +204,22 @@ fn lends(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
         },
         Ty::Dyn(_, _, holds, _) => holds,
         Ty::Borrow(_, _, _) | Ty::Fn(_) | Ty::Slots(_, _) | Ty::NewSlots | Ty::Owner(_, _) => true,
-        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) => lends(cx, u, seen),
-        Ty::Slice(u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Array(_, u) => lends(cx, u, seen),
+        Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) => lends(cx, u),
+        Ty::Slice(u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Array(_, u) => lends(cx, u),
         Ty::Named(d, _, _) => {
-            if seen.contains(&t) { return false };
-            seen.push(t);
-            for &f in &held(cx, d, t) { if lends(cx, f, seen) { return true } };
+            if !cx.held.seen.insert(t.0) { return false };
+            let fs = held(cx, d, t);
+            for i in 0..cx.types.tys(fs).len() {
+                let f = cx.types.tys(fs)[i];
+                if lends(cx, f) { return true }
+            };
             false
         },
         _ => false,
     }
 }
 
-fn destr(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Destr with Alloc, Panic {
+fn destr(cx: &mut Cx, t: TyId) -> Destr with Alloc, Panic {
     match cx.types.get(t) {
         Ty::Param(n) => match param(cx, n) {
             Some(p) if p.copy => Destr::Forget,
@@ -164,8 +227,7 @@ fn destr(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Destr with Alloc, Panic 
             None => Destr::Destruct,
         },
         Ty::Named(d, _, args) => {
-            if seen.contains(&t) { return Destr::Forget };
-            seen.push(t);
+            if !cx.held.seen.insert(t.0) { return Destr::Forget };
             let r = cx.prog.data(d);
             let own = r.destr;
             if cx.types.tys(args).is_empty() { return own };
@@ -174,23 +236,25 @@ fn destr(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Destr with Alloc, Panic 
                 // Glue is judged with each parameter at most `destruct`.
                 for k in 0..cx.types.tys(args).len() {
                     let a = cx.types.tys(args)[k];
-                    if destr(cx, a, seen) == Destr::Linear { return Destr::Linear }
+                    if destr(cx, a) == Destr::Linear { return Destr::Linear }
                 }
             };
-            for &f in &held(cx, d, t) {
+            let fs = held(cx, d, t);
+            for i in 0..cx.types.tys(fs).len() {
+                let f = cx.types.tys(fs)[i];
                 let f = match cx.types.get(f) {
                     Ty::Ptr(Region::Home, u) => u,
                     _ => f,
                 };
-                let k = destr(cx, f, seen);
+                let k = destr(cx, f);
                 // The glue ends a field that is linear whatever the arguments are.
                 if glue && k == Destr::Linear { continue };
                 own = max(own, k)
             };
             own
         },
-        Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => destr(cx, u, seen),
-        Ty::Rc(_, _, u) => max(destr(cx, u, seen), Destr::Destruct),
+        Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u) => destr(cx, u),
+        Ty::Rc(_, _, u) => max(destr(cx, u), Destr::Destruct),
         Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue => Destr::Linear,
         Ty::Slots(_, _) | Ty::NewSlots | Ty::Fd | Ty::Group | Ty::Mem(_) => Destr::Linear,
         Ty::Owner(RegionClass::Tracked, _) | Ty::Owner(RegionClass::Pool, _) => Destr::Destruct,

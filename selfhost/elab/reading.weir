@@ -19,7 +19,8 @@ use elab::naming::{is_of_block, item_name};
 use elab::prog::{HandlerText, Item, PRELUDE};
 use elab::remedy::{REQUIRES};
 use elab::show;
-use elab::types::{ConstId, DataId, Ty};
+use elab::show::{is_closure};
+use elab::types::{ConstId, Ty};
 use parse::{Diag, Parser, tokens};
 use parse_ty::{ty};
 use place::{Place, Places};
@@ -111,15 +112,13 @@ pub fn read(cx: &mut Cx, prog: &Program, ds: &mut Buf<Diagnostic>) with Alloc, P
     for d in ds {
         let at = d.at;
         cx.here.file = FileId(at.file);
-        if d.code == "R-EntryFact" {
-            if let Some((first, later)) = lockstep(cx, at) {
-                d.at = cx.hir.place(later);
-                d.fixes.retain(|f| f.title.as_bytes().starts_with(REQUIRES.as_bytes()));
-                let by = d.fixes.first().map(|f| f.title.clone());
-                d.text = unequal(cx, first, later, &by);
-                d.notes.clear();
-                continue
-            }
+        if d.code == "R-EntryFact" && let Some((first, later)) = lockstep(cx, at) {
+            d.at = cx.hir.place(later);
+            d.fixes.retain(|f| f.title.as_bytes().starts_with(REQUIRES.as_bytes()));
+            let by = d.fixes.first().map(|f| f.title.clone());
+            d.text = unequal(cx, first, later, &by);
+            d.notes.clear();
+            continue
         };
         if let Some(t) = counted(cx, d) { d.text = t };
         reads(cx, prog, &mut made, at, &mut d.text);
@@ -145,7 +144,7 @@ pub fn read(cx: &mut Cx, prog: &Program, ds: &mut Buf<Diagnostic>) with Alloc, P
 fn left(cx: &Cx, prog: &Program, n: &Note) -> Option<String> with Alloc, Panic {
     let name = n.text.as_bytes().strip_prefix(b"the scope of `")?.strip_suffix(b"` ends here")?;
     let text = &cx.hir.sources.at(n.at.file).text;
-    if !text[..usize::from(n.at.hi)].ends_with(b"?") { return None };
+    if !text[..n.at.hi].ends_with(b"?") { return None };
     let none = false;
     {
         with Leaves(&prog.places, n.at, &mut none);
@@ -159,8 +158,8 @@ fn left(cx: &Cx, prog: &Program, n: &Note) -> Option<String> with Alloc, Panic {
 // Notes whether the `?` at `at` returns `None`.
 handler Leaves(places: &Places, at: Place, mut none: &mut Bool) for Visit with Panic {
     fallible fn part(p, line, _depth) {
-        if let Part::Expr(Expr::Return(Some(v))) = p {
-            if self.places.get(line) == Some(self.at) { *self.none |= is_none(v) }
+        if let Part::Expr(Expr::Return(Some(v))) = p && self.places.get(line) == Some(self.at) {
+            *self.none |= is_none(v)
         }
     }
 }
@@ -431,7 +430,7 @@ pub fn named(cx: &mut Cx, word: &[u8]) -> String with Alloc, Panic {
             if let Some(i) = cx.prog.item(e) { return item(cx, i) }
         }
     };
-    if let Some(o) = cx.names.op(n) { if let Some(s) = operator(o) { return String::from_str(s) } };
+    if let Some(o) = cx.names.op(n) && let Some(s) = operator(o) { return String::from_str(s) };
     // The capability that a canonical handler's code takes, by its effect.
     if let Some(e) = word.strip_prefix(b"__cr_") {
         let e = cx.names.of(e);
@@ -466,15 +465,15 @@ fn item(cx: &Cx, i: Item) -> String with Alloc, Panic {
             if let Some(s) = installed(cx, h) { return s };
             let h = cx.prog.handler(h);
             let named = match h.from {
-                HandlerText::Impl(m) => cx.hir.impls[usize::from(m)].name.is_some(),
+                HandlerText::Impl(m) => cx.hir.impls[m].name.is_some(),
                 HandlerText::Handler(_) => true,
                 HandlerText::None => cx.types.tys(h.args).is_empty(),
             };
             if named { return show::item(cx, i) };
             let of = show::item(cx, Item::Effect(h.effect));
             let this = cx.types.tys(h.args)[0];
-            if let Ty::Named(d, _, _) = cx.types.get(this) {
-                if is_closure(cx, d) { return String::from_fmt(f"impl {of} for {{closure}}") }
+            if let Ty::Named(d, _, _) = cx.types.get(this) && is_closure(cx, d) {
+                return String::from_fmt(f"impl {of} for {{closure}}")
             };
             String::from_fmt(f"impl {of} for {show::shown(cx, this)}")
         },
@@ -486,14 +485,17 @@ fn item(cx: &Cx, i: Item) -> String with Alloc, Panic {
 fn installed(cx: &Cx, h: HandlerId) -> Option<String> with Alloc, Panic {
     let of = *cx.prog.installs.iter().find(|i| i.handler == h)?;
     let t = cx.prog.templates.iter().find(|t| t.each == of.each)?;
-    let name = show::name(cx, cx.hir.handlers[usize::from(t.text)].name);
+    let name = show::name(cx, cx.hir.handlers[t.text].name);
     Some(String::from_fmt(f"{name}::<{show::effect(cx, of.effect, of.args)}>"))
 }
 
 // `const` `c`: one that an expression became by that expression, one of a block as it is written.
 fn constant(cx: &Cx, c: ConstId) -> String with Alloc, Panic {
-    let of = cx.hir.consts[usize::from(cx.prog.const_of(c).from)];
+    let of = cx.hir.consts[cx.prog.const_of(c).from];
     let text = cx.names.text(of.name);
+    if cx.names.text(cx.prog.const_of(c).core).starts_with(b"check__") {
+        return String::from_str("_")
+    };
     if let Some(e) = of.init {
         for made in [&b"fact__"[..], b"len__", b"default__"] {
             if !text.starts_with(made) { continue };
@@ -501,11 +503,6 @@ fn constant(cx: &Cx, c: ConstId) -> String with Alloc, Panic {
         }
     };
     if is_of_block(text) { item_name(cx, of.name) } else { show::item(cx, Item::Const(c)) }
-}
-
-// Whether `d` is the struct of a closure literal's captures.
-fn is_closure(cx: &Cx, d: DataId) -> Bool with Panic {
-    cx.names.text(cx.prog.data(d).core).starts_with(b"Clo__")
 }
 
 // The operator that is `o`, of which facts prove that it does not halt.
@@ -525,7 +522,7 @@ fn operator(o: Op) -> Option<Str> {
 // program writes around `p`; else it is the source's own value, `&v[1..]`.
 fn is_iterated(cx: &Cx, p: Place) -> Bool with Panic {
     let text = &cx.hir.sources.at(p.file).text;
-    let before = text[..usize::from(p.lo)].trim_end();
+    let before = text[..p.lo].trim_end();
     cx.hir.sources.slice(p).starts_with(b"for ")
         || before.ends_with(b"&")
         || before.ends_with(b"&mut")
@@ -593,7 +590,7 @@ const SHOWN: usize = 40;
 
 // The text at `at` on one line; none where that is long.
 fn short(cx: &Cx, at: Place) -> Option<String> with Alloc, Panic {
-    let text = &cx.hir.sources.at(at.file).text[usize::from(at.lo)..usize::from(at.hi)];
+    let text = &cx.hir.sources.at(at.file).text[at.lo..at.hi];
     let out: Buf<u8> = Buf::new();
     for w in text.split(b' ') {
         for w in w.split(b'\n') {

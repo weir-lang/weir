@@ -55,7 +55,7 @@ pub fn find(cx: &mut Cx, e: EffectId, args: List<TyId>, region: Region) -> Optio
     for i in (0..cx.here.caps.len()).iter().rev() {
         let c = cx.here.caps[i];
         if !cx.prog.includes(c.effect, e) { continue };
-        if let Some(o) = c.owner { if cx.here.moved.contains(&o) { continue } };
+        if let Some(o) = c.owner && cx.here.moved.contains(&o) { continue };
         if regional && cx.infer.region(c.region ?? Region::Ambient) != region { continue };
         if cx.infer.matches(&cx.types, args, c.args) { return Some(c) }
     };
@@ -64,8 +64,7 @@ pub fn find(cx: &mut Cx, e: EffectId, args: List<TyId>, region: Region) -> Optio
 
 // The `Panic` in scope, if one is.
 pub fn panic_cap(cx: &mut Cx) -> Option<Cap> with Alloc, Panic {
-    let e = cx.prelude_effect(PANIC);
-    Some(find(cx, e, NO_TYS, Region::Ambient)?.cap)
+    Some(find(cx, cx.prelude_effect(PANIC), NO_TYS, Region::Ambient)?.cap)
 }
 
 // `find`, for a use that needs one: with none in scope that is a fault, and what is answered stands
@@ -508,7 +507,7 @@ fn unit_name(cx: &Cx, l: &Lack) -> String with Alloc, Panic {
             return String::from_fmt(f" in `{show::name(cx, cx.hir.fn_row(r).name)}`")
         },
         Some(Item::Handler(h)) => if let HandlerText::Handler(i) = cx.prog.handler(h).from {
-            let name = cx.hir.handlers[usize::from(i)].name;
+            let name = cx.hir.handlers[i].name;
             return String::from_fmt(f" in handler `{show::name(cx, name)}`")
         },
         _ => (),
@@ -657,11 +656,9 @@ fn searched(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: Option<u32>) -> B
         let got = cx.types.subst_all(c.args, &b);
         if cx.infer.matches(&cx.types, want, got) {
             determine(cx, c.tparams, &b);
-            if let Some(d) = depth {
-                if !bounds_hold(cx, c.tparams, &b, d) {
-                    cx.infer.undo(s);
-                    continue
-                }
+            if let Some(d) = depth && !bounds_hold(cx, c.tparams, &b, d) {
+                cx.infer.undo(s);
+                continue
             };
             cx.infer.keep(s);
             return true
@@ -703,8 +700,7 @@ fn may_match(cx: &Cx, t: TyId, of: TyId) -> Bool with Panic {
 
 // Whether trait `e` has an impl whose target is of the form of `t`, whatever its arguments are.
 pub fn may_serve(cx: &mut Cx, e: EffectId, t: TyId) -> Bool with Alloc, Panic {
-    let t = cx.infer.shallow(&cx.types, t);
-    let of = head(cx, t);
+    let of = head(cx, cx.infer.shallow(&cx.types, t));
     let next = cx.prog.canons_of(e);
     while let Some(id) = next {
         let c = cx.prog.canon(id);
@@ -945,8 +941,7 @@ pub fn of_trait(
     // The row serves the region the value is in (docs/core.md R-Canon clause 8).
     let at = home(cx, this) ?? cx.ambient();
     let row: Buf<EffectId> = if tr.row.is_some() {
-        let r = row_at(cx, e, this)?;
-        supplies(cx, e, r)
+        supplies(cx, e, row_at(cx, e, this)?)
     } else {
         Buf::from_slice(cx.types.effects.at(tr.effects))
     };

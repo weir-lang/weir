@@ -73,8 +73,7 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Refusing {
                 (None, Some(Ty::Float(f))) => cx.types.of(Ty::Float(f)),
                 (None, _) => cx.infer.literal(&mut cx.types, Lit::Float),
             };
-            let n = cx.mk(Node::Float(digits, suffix), ty);
-            cx.expect(want, n)
+            cx.expect(want, cx.mk(Node::Float(digits, suffix), ty))
         },
         Expr::Interp(ps) => interp::text(cx, ps, want),
         Expr::Name(n) => closure::passed(cx, n, want) ?? place::name(cx, n, want),
@@ -91,11 +90,9 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Refusing {
         Expr::New(n) => make::new(cx, n, want),
         Expr::Field(_, _) => place::place(cx, e, Use::Read, want),
         Expr::Unary(hir::UnOp::Deref, x) => {
-            if let (Expr::ByteStr(s), Some(w)) = (cx.hir.get(x), want) {
-                if is_byte_array(cx, w) {
-                    let array = byte_array(cx, s);
-                    return expr(cx, array, want)
-                }
+            if let (Expr::ByteStr(s), Some(w)) = (cx.hir.get(x), want) && is_byte_array(cx, w) {
+                let array = byte_array(cx, s);
+                return expr(cx, array, want)
             };
             place::place(cx, e, Use::Read, want)
         },
@@ -158,10 +155,7 @@ fn form(cx: &mut Cx, e: ExprId, want: Option<TyId>) -> NodeId with Refusing {
         Expr::Return(v) => control::return_(cx, v),
         Expr::Break(l, v) => control::break_(cx, l, v),
         Expr::Continue(l) => control::continue_(cx, l),
-        Expr::Uninit => {
-            let t = cx.wanted(want);
-            cx.mk(Node::Uninit, t)
-        },
+        Expr::Uninit => { cx.mk(Node::Uninit, cx.wanted(want)) },
         Expr::Hole(x) => {
             let t = cx.wanted(want);
             let n = cx.mk(Node::Hole(x), t);
@@ -203,8 +197,7 @@ fn int(cx: &mut Cx, n: u64, suffix: Option<IntTy>, byte: Bool, want: Option<TyId
         (None, Some(Ty::Int)) => elab::types::INT,
         (None, _) => cx.infer.literal(&mut cx.types, if byte { Lit::Byte } else { Lit::Int }),
     };
-    let n = cx.mk(Node::Int(n, suffix), ty);
-    cx.expect(want, n)
+    cx.expect(want, cx.mk(Node::Int(n, suffix), ty))
 }
 
 // `e` with temporaries of its own: an arm's body, a loop's test, a branch that is no block.
@@ -330,11 +323,9 @@ pub fn let_(cx: &mut Cx, name: Name, ty: Option<hir::TypeId>, init: ExprId) with
     let at = cx.hir.let_of(init);
     if let Some(l) = at { naming::binder(cx, name, l.name) };
     let core = cx.bind(name, of);
-    if let Expr::Closure(c) = cx.hir.get(init) {
-        if c.moves.len == 0 && cx.faults.len() == told {
-            let c = cx.named_closure(init);
-            cx.here.locals.last_mut().expect("the local bound").closure = Some(c)
-        }
+    if let Expr::Closure(c) = cx.hir.get(init) && c.moves.len == 0 && cx.faults.len() == told {
+        let c = cx.named_closure(init);
+        cx.here.locals.last_mut().expect("the local bound").closure = Some(c)
     };
     if let Some(l) = at { uses::binder(cx, l.name) };
     // Where the `let` is goes by its value's row (`Hir::let_of`), not by one lowering made for it.

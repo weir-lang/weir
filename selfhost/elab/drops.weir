@@ -18,7 +18,7 @@ use elab::fault::{Rule};
 use elab::guards::{close_site, open_call, open_site, place_all, point, unconsumed, write};
 use elab::leave;
 use elab::leave::{To};
-use elab::lose::{Halted, Lose, OneItem};
+use elab::lose::{Lose, OneItem, Taken, told};
 use elab::name::{Fresh, Name, SELF, WILD};
 use elab::order::{order};
 use elab::place::{leaves_owner, member};
@@ -71,11 +71,12 @@ pub fn ends(cx: &mut Cx, items: &[Item]) with Refusing, Lose {
         cx.turn(unit, cx.here.file);
         cx.opens(i);
         cx.hir.site = item_place(cx, i);
-        let ok = with OneItem {
-            with Halted;
+        let why = with OneItem(None) {
+            with Taken;
             item(cx, i, unit);
-            true
+            None
         };
+        let ok = told(&why);
         if cx.failed() {
             poison::note(cx, i, i is Item::Fn(_))
         } else if !ok {
@@ -167,7 +168,7 @@ fn state(cx: &mut Cx, h: Handler) -> Option<BlockId> with Alloc, Panic {
     for &k in &ends {
         // Each is destroyed where it is declared.
         if let HandlerText::Handler(i) = h.from {
-            let own = cx.hir.handlers[usize::from(i)].fields;
+            let own = cx.hir.handlers[i].fields;
             let whole = rows(&cx.hir.params, own)[k].whole;
             cx.stands_at(Place { file: h.file.0, lo: whole.lo, hi: whole.hi });
         };
@@ -176,8 +177,7 @@ fn state(cx: &mut Cx, h: Handler) -> Option<BlockId> with Alloc, Panic {
         destroys(cx, &p, &one, &mut out)
     };
     cx.core.site = None;
-    let ss = put(&mut cx.core.stmts, &out);
-    Some(cx.core.block(ss, None))
+    Some(cx.core.block(put(&mut cx.core.stmts, &out), None))
 }
 
 fn field_slot(q: Param, implicit: Bool) -> Slot {
@@ -236,8 +236,8 @@ fn insert(cx: &mut Cx, b: BlockId, s: Scope) with Refusing {
 // What the clause `b`, which answers its op, holds its answer in, past the guard (elab::clauses).
 fn answer(cx: &Cx, b: BlockId) -> Option<NodeId> with Panic {
     let [Stmt::Let(_, _, n)] = rows(&cx.core.stmts, cx.core.block_of(b).stmts) else { return None };
-    if let Node::OnAbort(x, Guard::Block(g)) = cx.core.get(*n) {
-        if ends_caller(cx, g) { return Some(x) }
+    if let Node::OnAbort(x, Guard::Block(g)) = cx.core.get(*n) && ends_caller(cx, g) {
+        return Some(x)
     };
     Some(*n)
 }
@@ -398,14 +398,12 @@ fn consumed(p: &Ends, i: usize) -> Bool with Panic {
 
 fn block(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace) with Refusing {
     let l = p.open();
-    if let Some((at, params)) = p.answering {
-        if at.0 == b.0 {
-            p.answering = None;
-            for i in 0..params.count() {
-                let q = rows(&cx.prog.params, params)[i];
-                let i = p.declare(cx, q.name, q.ty);
-                f.set(p.slots[i], true)
-            }
+    if let Some((at, params)) = p.answering && at.0 == b.0 {
+        p.answering = None;
+        for i in 0..params.count() {
+            let q = rows(&cx.prog.params, params)[i];
+            let i = p.declare(cx, q.name, q.ty);
+            f.set(p.slots[i], true)
         }
     };
     block_here(cx, p, b, f, t);
@@ -480,8 +478,7 @@ fn block_here(cx: &mut Cx, p: &mut Ends, b: BlockId, f: &mut Flow, t: &mut Trace
         };
         cx.core.site = around
     };
-    let ss = put(&mut cx.core.stmts, &out);
-    cx.core.set_block(b, ss, tail)
+    cx.core.set_block(b, put(&mut cx.core.stmts, &out), tail)
 }
 
 // The tail that names a temporary of the scope's end, which a later end reuses.
@@ -501,17 +498,14 @@ fn append(cx: &mut Cx, p: &mut Ends, b: BlockId, ends: &Buf<usize>) with Alloc, 
     let tail = was.tail;
     if tail.is_some_and(|n| is_never(cx, n)) { return };
     let around = cx.stands_at(end);
-    if let Some(n) = tail {
-        if !p.tails.contains(&n) {
-            if let Some(e) = cx.core.site { cx.core.place_let(n, e) };
-            let (x, _) = bind(cx, p, n, &mut out);
-            tail = Some(held(cx, p, x, cx.ty(n)))
-        }
+    if let Some(n) = tail && !p.tails.contains(&n) {
+        if let Some(e) = cx.core.site { cx.core.place_let(n, e) };
+        let (x, _) = bind(cx, p, n, &mut out);
+        tail = Some(held(cx, p, x, cx.ty(n)))
     };
     destroys(cx, p, ends, &mut out);
     cx.core.site = around;
-    let ss = put(&mut cx.core.stmts, &out);
-    cx.core.set_block(b, ss, tail)
+    cx.core.set_block(b, put(&mut cx.core.stmts, &out), tail)
 }
 
 // `n`, a statement or a tail of the innermost block, or what is left of `of`, one, which a guard may
@@ -599,20 +593,16 @@ fn unset(f: &Flow, i: usize) -> Option<usize> with Panic {
 
 // What an assignment to `to` initialises on this path; `None` where it overwrites.
 fn first(cx: &Cx, p: &Ends, to: NodeId, f: &Flow) -> Option<First> with Panic {
-    if let Node::Field(b, x) = cx.core.get(to) {
-        if is_state(cx, b) {
-            let i = p.field(x)?;
-            return if f.has(p.slots[i]) { None } else { Some(First::Slot(i)) }
-        }
+    if let Node::Field(b, x) = cx.core.get(to) && is_state(cx, b) {
+        let i = p.field(x)?;
+        return if f.has(p.slots[i]) { None } else { Some(First::Slot(i)) }
     };
     if f.unset.is_empty() { return None };
     let Some(x) = root(cx, to, true) else { return None };
     let i = p.slot(x)?;
     let k = unset(f, i)?;
-    if let Node::Field(b, x) = cx.core.get(to) {
-        if storage(cx, p, i, b) {
-            return if f.unset[k].fields.contains(&x) { None } else { Some(First::Field(i, x)) }
-        }
+    if let Node::Field(b, x) = cx.core.get(to) && storage(cx, p, i, b) {
+        return if f.unset[k].fields.contains(&x) { None } else { Some(First::Field(i, x)) }
     };
     Some(if storage(cx, p, i, to) { First::Slot(i) } else { First::None })
 }
@@ -730,10 +720,7 @@ fn taken(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) with
 }
 
 fn values(cx: &mut Cx, p: &mut Ends, ns: Span<NodeId>, f: &mut Flow, t: &mut Trace) with Refusing {
-    for k in 0..ns.count() {
-        let n = cx.core.nth(ns, k);
-        value(cx, p, n, f, t)
-    }
+    for k in 0..ns.count() { value(cx, p, cx.core.nth(ns, k), f, t) }
 }
 
 // The operands of `n`, in order, then `n` as what may abort to `targets`.
@@ -930,21 +917,19 @@ fn walked(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) wit
         Node::ReflectField(b, _) => {
             if !cx.core.is_place(b) { return value(cx, p, b, f, t) };
             if leaves_owner(cx, cx.ty(n)) { return };
-            if let Some(r) = root(cx, b, false) { if r != SELF { p.move_named(cx, r, f, t) } }
+            if let Some(r) = root(cx, b, false) && r != SELF { p.move_named(cx, r, f, t) }
         },
         Node::Borrow(_, x) | Node::Deref(x, _) => named(cx, p, x, f, t),
         Node::Assign(to, v) => {
             passed(cx, p, to);
             taken(cx, p, v, f, t);
-            if let Some(x) = root(cx, to, false) {
-                if let Some(i) = p.slot(x) { leave::given(cx, p, i, v) }
+            if let Some(x) = root(cx, to, false) && let Some(i) = p.slot(x) {
+                leave::given(cx, p, i, v)
             };
             if let Some(w) = first(cx, p, to, f) { return initialised(cx, p, w, f, t) };
-            if let Node::Var(x) = cx.core.get(to) {
-                if let Some(i) = p.slot(x) {
-                    if !f.has(p.slots[i]) { t.changed.push(i) };
-                    return f.set(p.slots[i], true)
-                }
+            if let Node::Var(x) = cx.core.get(to) && let Some(i) = p.slot(x) {
+                if !f.has(p.slots[i]) { t.changed.push(i) };
+                return f.set(p.slots[i], true)
             };
             named(cx, p, to, f, t)
         },
@@ -978,7 +963,7 @@ fn walked(cx: &mut Cx, p: &mut Ends, n: NodeId, f: &mut Flow, t: &mut Trace) wit
             for &a in &ops { value(cx, p, a, f, t) };
             point(cx, p, t, f, &targets, &s);
             f.settle(moves);
-            if let Callee::Fn(g) = c.callee { if !f.unset.is_empty() { outs(cx, p, c, g, f, t) } };
+            if let Callee::Fn(g) = c.callee && !f.unset.is_empty() { outs(cx, p, c, g, f, t) };
             close_site(p, t, s, n, n, f)
         },
         Node::Perform(c, o, args) => {
@@ -1391,8 +1376,7 @@ fn body(
         let out: Buf<Stmt> = Buf::new();
         statement(cx, p, n, f, t, &mut out);
         if !out.is_empty() {
-            let ss = put(&mut cx.core.stmts, &out);
-            let b = cx.core.block(ss, Some(n));
+            let b = cx.core.block(put(&mut cx.core.stmts, &out), Some(n));
             n = cx.core.mk(Node::Block(b), UNIT)
         };
         let ends: Buf<usize> = Buf::new();
@@ -1547,8 +1531,7 @@ fn spelled(cx: &mut Cx, p: &mut Ends, x: Name, n: NodeId) -> Option<Guard> with 
     if let Err(e) = consume(cx, p, i, &sigs, &mut out) {
         unconsumed(cx, p, i, e, cx.node_place(n), "where this may abort")
     };
-    let ss = put(&mut cx.core.stmts, &out);
-    Some(Guard::Block(cx.core.block(ss, None)))
+    Some(Guard::Block(cx.core.block(put(&mut cx.core.stmts, &out), None)))
 }
 
 // `g[…](x);`: slot `i` given to its type's consumer, whose capabilities are the innermost of
@@ -1656,8 +1639,7 @@ fn closure(cx: &mut Cx, p: &mut Ends, k: Closure, f: &mut Flow, t: &mut Trace) w
                     one.push(i);
                     let out: Buf<Stmt> = Buf::new();
                     destroys(cx, p, &one, &mut out);
-                    let ss = put(&mut cx.core.stmts, &out);
-                    Some(Guard::Block(cx.core.block(ss, None)))
+                    Some(Guard::Block(cx.core.block(put(&mut cx.core.stmts, &out), None)))
                 } else {
                     None
                 };

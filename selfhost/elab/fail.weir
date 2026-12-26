@@ -179,20 +179,17 @@ pub fn coalesce(cx: &mut Cx, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeId
     let from = cx.here.stmts.len();
     let w = payload(cx, want);
     let hint = placed(cx, a, want);
-    if let Some(h) = hint { if argument(cx, h, OPTION, 0).is_none() { hint = None } };
+    if let Some(h) = hint && argument(cx, h, OPTION, 0).is_none() { hint = None };
     let on = operand(cx, a, hint);
     let ty = if let Some(p) = argument(cx, cx.ty(on), OPTION, 0) {
         cx.unify(w, p);
         p
     } else {
-        let o = of(cx, OPTION, &[w]);
-        if cx.unify(o, cx.ty(on)) { w } else { not_option(cx, a, cx.ty(on)) }
+        if cx.unify(of(cx, OPTION, &[w]), cx.ty(on)) { w } else { not_option(cx, a, cx.ty(on)) }
     };
     let other = lower::arm(cx, b, ty);
-    if !cx.unify(ty, cx.ty(other)) {
-        if let Some(p) = argument(cx, cx.ty(other), OPTION, 0) {
-            if cx.unify(ty, p) { return first_of(cx, a, b, ty) }
-        }
+    if !cx.unify(ty, cx.ty(other)) && let Some(p) = argument(cx, cx.ty(other), OPTION, 0) {
+        if cx.unify(ty, p) { return first_of(cx, a, b, ty) }
     };
     let n = split(cx, on, OPTION, SOME, NONE_VARIANT, None, other, ty);
     cx.expect(want, n);
@@ -228,7 +225,7 @@ fn not_option(cx: &mut Cx, a: ExprId, t: TyId) -> TyId with Alloc, Panic {
 // Whether what is written at `at` stands in parentheses.
 fn is_grouped(cx: &Cx, at: Place) -> Bool with Panic {
     let text = &cx.hir.sources.at(at.file).text;
-    trim_start(&text[usize::from(at.hi)..]).starts_with(b")")
+    trim_start(&text[at.hi..]).starts_with(b")")
 }
 
 // Tells of `a ?? b`, both `Option`s of a `t`: `a.or(b)` is meant.
@@ -242,7 +239,7 @@ fn first_of(cx: &mut Cx, a: ExprId, b: ExprId, t: TyId) -> NodeId with Alloc, Pa
         f"`a ?? d` is `a`'s payload or `d`, so `d` has type `{t}`, and this is an `Option<{t}>`: the first of two `Option`s that holds a value is `a.or(b)`, both evaluated, or `a.or_else(|| b)`",
     );
     let text = &cx.hir.sources.at(whole.file).text;
-    let between = &text[usize::from(l.hi)..usize::from(r.lo)];
+    let between = &text[l.hi..r.lo];
     let Some(k) = between.find(b"??") else {
         cx.report(d);
         return cx.nothing()
@@ -355,8 +352,7 @@ pub fn try_(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Refusing 
         };
         let ok = payload(cx, want);
         let error = cx.asked_ty();
-        let r = of(cx, RESULT, &[ok, error]);
-        cx.unify(r, cx.ty(on));
+        cx.unify(of(cx, RESULT, &[ok, error]), cx.ty(on));
         let e = cx.names.of(b"__e");
         let leave = leave(cx, e, error);
         split(cx, on, RESULT, OK, ERR, Some(e), leave, ok)

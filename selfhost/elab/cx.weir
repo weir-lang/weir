@@ -9,6 +9,7 @@
 // bound ahead of it once the body is whole, where the program could tell (elab::order).
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
+use std::id::{IdMap};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{Display, String};
@@ -23,8 +24,10 @@ use elab::fault::{Rule, spelled};
 use elab::hir::{Atom, Expr, ExprId, FileId, Hir, Path, TParam as TextParam, TypeId};
 use elab::infer::{Infer};
 use elab::lent::{Carries};
+use elab::load::{Loading};
 use elab::name::{CALLER, CT, FOREIGN, Fresh, HEAP, HOME, Innermost, Name, Names, NONE, WILD};
 use elab::naming::{Missing, reached};
+use elab::owned::{Held};
 use elab::prog;
 use elab::prog::{Canon, CanonId, Item, Kin, Order, PRELUDE, Prog, TParam};
 use elab::rowtab;
@@ -265,6 +268,8 @@ pub struct Here {
     pub pending: Buf<Pending>,
     // The holes, whose types are what the context says by the end of the body.
     pub holes: Buf<NodeId>,
+    // Each field read of a type not known yet, and what it is a field of (elab::place).
+    pub late: Buf<(NodeId, ExprId)>,
     // Each `?` on an `Option` in a closure of no type yet, and its result (elab::fail).
     pub tries: Buf<(Place, TyId)>,
     // Each `Alloc` in scope where an allocation waits, innermost first, and its region.
@@ -316,6 +321,7 @@ impl Here {
             seen: HashMap::new(),
             pending: Buf::new(),
             holes: Buf::new(),
+            late: Buf::new(),
             tries: Buf::new(),
             serving: Buf::new(),
         }
@@ -346,7 +352,8 @@ pub struct Cx {
     pub within: HashMap<HandlerId, Item>,
     pub rowful: RowTab,
     // Of each type asked about that names no type parameter (`elab::lent`).
-    pub carries: HashMap<TyId, Carries>,
+    pub carries: IdMap<TyId, Carries>,
+    pub held: Held,
     // The first function of each row of `hir.fns` that lowering calls for a form (`elab::call`).
     pub called: HashMap<u32, FnId>,
     // Of each `const` that a pattern names, or one of those does (`elab::worth`).
@@ -356,8 +363,29 @@ pub struct Cx {
     // What the search for an impl under way may still spend (elab::cap).
     pub search: Option<usize>,
     pub here: Here,
+    // The directory that the paths of files start from, as messages write it: nothing, or `/`.
+    pub under: Str,
+    // Whether the entry's code alone is judged: that of the other files is read as std's is, a body
+    // when it is lowered.
+    pub lone: Bool,
+    // Whether of std only what the program reaches by a name need be built (elab::needed), and whether
+    // something of it was not.
+    pub brief: Bool,
+    pub left: Bool,
+    // Of the file being built, which of its functions that may be left out are, and how many were met.
+    pub spared: Option<(Buf<Bool>, usize)>,
+    // The files that code run at compile time is of.
+    pub run: HashSet<u32>,
     // The program's items and their places, where many threads emitted them (elab::apart).
     pub made: Option<(Buf<ast::Item>, Places)>,
+    // Whether a `use` is at fault, after which nothing is judged by Core W's rules: what the file
+    // meant by the names it binds is not known.
+    pub astray: Bool,
+    // What each item of the files whose bodies are lowered names, of a program that breaks no rule
+    // (elab::unused).
+    pub named: HashMap<Item, Buf<Item>>,
+    // What was read before the program is, which `load` goes on from.
+    pub begun: Option<Loading>,
 }
 
 // Everything a trial writes, as it was.
@@ -373,6 +401,7 @@ struct Trial: forget copy {
     moved: usize,
     callbacks: usize,
     holes: usize,
+    late: usize,
     closings: usize,
     begun: usize,
     pre: usize,
@@ -397,13 +426,23 @@ impl Cx {
             cores: HashMap::new(),
             within: HashMap::new(),
             rowful: RowTab::new(),
-            carries: HashMap::new(),
+            carries: IdMap::new(),
+            held: Held::new(),
             called: HashMap::new(),
             worth: HashMap::new(),
             arrays: HashSet::new(),
             search: None,
             here: Here::new(),
+            under: "",
+            lone: false,
+            brief: false,
+            left: false,
+            spared: None,
+            run: HashSet::new(),
             made: None,
+            astray: false,
+            named: HashMap::new(),
+            begun: None,
         }
     }
 
@@ -428,13 +467,33 @@ impl Cx {
             within: self.within.clone(),
             rowful: self.rowful.clone(),
             carries: self.carries.clone(),
+            held: Held::new(),
             called: self.called.clone(),
             worth: self.worth.clone(),
             arrays: HashSet::new(),
             search: None,
             here: Here::new(),
+            under: self.under,
+            lone: self.lone,
+            brief: self.brief,
+            left: self.left,
+            spared: None,
+            run: HashSet::new(),
             made: None,
+            astray: false,
+            named: HashMap::new(),
+            begun: self.begun.clone(),
         }
+    }
+
+    // The same again, of a program whose items are declared and of which no body was lowered yet.
+    pub fn copied(&self) -> Cx with Alloc, Panic {
+        let out = self.twin();
+        out.faults = self.faults.clone();
+        out.unsound = self.unsound.clone();
+        out.missing = self.missing.clone();
+        out.uses = self.uses.clone();
+        out
     }
 
     // Starts the item `unit` of file `f`, forgetting the last one.
@@ -475,9 +534,7 @@ impl Cx {
     // The rows of the bodies that the program writes: not those copied for a row.
     pub fn lowered(&self) -> Buf<&Core> with Alloc {
         let out: Buf<&Core> = Buf::new();
-        if let Some(i) = self.open {
-            if !self.prog.copies.contains_key(&i) { out.push(&self.core) }
-        };
+        if let Some(i) = self.open && !self.prog.copies.contains_key(&i) { out.push(&self.core) };
         for (i, c) in &self.cores { if !self.prog.copies.contains_key(i) { out.push(c) } };
         out
     }
@@ -488,17 +545,10 @@ impl Cx {
         Panic,
     {
         self.prog.append(of);
-        for &e in &of.effects {
-            let e = self.prog.add_effect(e);
-            self.rowful.closure(e)
-        };
-        for &d in &of.datas {
-            let at = self.prog.add_data(d);
-            self.prog.set_shape(at, d.shape)
-        };
+        for &e in &of.effects { self.rowful.closure(self.prog.add_effect(e)) };
+        for &d in &of.datas { self.prog.set_shape(self.prog.add_data(d), d.shape) };
         for &h in &of.handlers {
-            let h = self.prog.add_handler(h);
-            self.within.insert(h, i);
+            self.within.insert(self.prog.add_handler(h), i);
         };
         for &c in &of.canons {
             self.add_canon(c);
@@ -852,8 +902,7 @@ impl Cx {
         was
     }
 
-    pub fn see(&mut self, was: (Buf<Local>, Innermost)) with Free {
-        let (locals, named) = was;
+    pub fn see(&mut self, (locals, named): (Buf<Local>, Innermost)) with Free {
         self.here.locals = locals;
         self.here.named = named
     }
@@ -977,7 +1026,7 @@ impl Cx {
     pub fn cap_written(&self, n: Name) -> Option<Bound> {
         for &c in self.here.caps.iter().rev() {
             if c.name != Some(n) { continue };
-            if let Some(o) = c.owner { if self.here.moved.contains(&o) { continue } };
+            if let Some(o) = c.owner && self.here.moved.contains(&o) { continue };
             return Some(c)
         };
         None
@@ -1101,14 +1150,12 @@ impl Cx {
         if self.core.is_place(n) { return n };
         // Of a field of a temporary the whole temporary is bound: binding the projection would
         // drop the rest of it there. A `const` has nothing to drop.
-        if let Node::Field(b, f) = self.core.get(n) {
-            if !self.is_const_path(n) {
-                let b = self.hoist(b);
-                let around = self.beside(n);
-                let to = self.mk(Node::Field(b, f), self.ty(n));
-                self.core.site = around;
-                return to
-            }
+        if let Node::Field(b, f) = self.core.get(n) && !self.is_const_path(n) {
+            let b = self.hoist(b);
+            let around = self.beside(n);
+            let to = self.mk(Node::Field(b, f), self.ty(n));
+            self.core.site = around;
+            return to
         };
         self.temporary(n)
     }
@@ -1126,8 +1173,7 @@ impl Cx {
 
     // The next `__bN`.
     pub fn borrow_name(&mut self) -> Name with Alloc, Panic {
-        let k = self.numbered();
-        self.names.fresh(Fresh::Borrow, k)
+        self.names.fresh(Fresh::Borrow, self.numbered())
     }
 
     // Whether `n` is a `const` or a field path of one.
@@ -1155,7 +1201,7 @@ impl Cx {
     // scope is given as, which it would hide.
     pub fn cap_name(&mut self, name: Name) -> Name with Alloc, Panic {
         for c in &self.here.caps {
-            if let Cap::Name(n) = c.cap { if n == name { return self.handler_name() } }
+            if let Cap::Name(n) = c.cap && n == name { return self.handler_name() }
         };
         name
     }
@@ -1175,8 +1221,7 @@ impl Cx {
 
     // The next name of kind `f`, numbered with the temporaries.
     pub fn temp_name(&mut self, f: Fresh) -> Name with Alloc, Panic {
-        let n = self.numbered();
-        self.names.fresh(f, n)
+        self.names.fresh(f, self.numbered())
     }
 
     pub fn handler_name(&mut self) -> Name with Alloc, Panic {
@@ -1212,6 +1257,7 @@ impl Cx {
             moved: self.here.moved.len(),
             callbacks: self.here.callbacks.len(),
             holes: self.here.holes.len(),
+            late: self.here.late.len(),
             closings: self.here.closings.len(),
             begun: self.here.begun.len(),
             pre: self.here.pre.len(),
@@ -1235,6 +1281,7 @@ impl Cx {
         self.here.moved.truncate(t.moved);
         self.here.callbacks.truncate(t.callbacks);
         self.here.holes.truncate(t.holes);
+        self.here.late.truncate(t.late);
         while t.closings < self.here.closings.len() {
             if let Some(c) = self.here.closings.pop() {
                 self.rowful.retract(c.handler, c.data);

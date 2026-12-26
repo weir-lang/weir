@@ -9,6 +9,7 @@ use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::map::{HashMap};
+use std::set::{HashSet};
 use std::slice::{sort_by};
 use elab::builtin::{is_hidable, is_type};
 use elab::hir::{FileId, Hir, Path};
@@ -71,6 +72,9 @@ pub struct Scopes {
     // Whether the committed interface of another package's module marks a function `const fn`, by the
     // name it has in Core.
     marks: HashMap<Name, Bool>,
+    // The names under which a file imports what another module keeps to itself, told there and at each
+    // use.
+    kept: HashSet<Key>,
 }
 
 impl Clone for Scopes = DeriveClone;
@@ -96,7 +100,17 @@ impl Scopes {
             aliases: HashMap::new(),
             roots: HashMap::new(),
             marks: HashMap::new(),
+            kept: HashSet::new(),
         }
+    }
+
+    // File `f` imports, as `bound`, what its module keeps to itself.
+    pub fn keep(&mut self, f: FileId, bound: Name) with Alloc {
+        self.kept.insert(Key { file: f.0, name: bound });
+    }
+
+    pub fn is_kept(&self, f: FileId, name: Name) -> Bool {
+        !self.kept.is_empty() && self.kept.contains(&Key { file: f.0, name })
     }
 
     // The committed interface `text` of another package's module says of its functions which a
@@ -131,6 +145,13 @@ impl Scopes {
         FileId(i)
     }
 
+    // `m` as file `k`, after those there are, or in the place that waits for it (elab::load `begin`).
+    pub fn place(&mut self, k: usize, m: Module) -> FileId with Alloc, Panic {
+        if k == self.modules.len() { return self.add_module(m) };
+        self.modules[k] = m;
+        FileId(k.wrap::<u32>())
+    }
+
     // Path `path` names the module of file `f`.
     pub fn name_module(&mut self, path: Name, f: FileId) with Alloc {
         self.by_path.insert(path, f.0);
@@ -138,7 +159,7 @@ impl Scopes {
 
     // File `f` is of a module loaded without a `use`.
     pub fn imply(&mut self, f: FileId) with Panic {
-        self.modules[usize::from(f.0)].implied = true
+        self.modules[f.0].implied = true
     }
 
     // Each item a file imports by name, and each module, by the name it is given there.
@@ -170,7 +191,7 @@ impl Scopes {
     }
 
     pub fn module(&self, f: FileId) -> Module with Panic {
-        self.modules[usize::from(f.0)]
+        self.modules[f.0]
     }
 
     pub fn package_of(&self, f: FileId) -> Option<Name> with Panic {
@@ -259,8 +280,8 @@ impl Scopes {
             for (d, row) in prog.datas.enumerate() {
                 if row.file == f && prog.variant_named(d, name).is_some() { out.push(d) }
             };
-            if let Some(&Found::One(d, _)) = self.variants.get(&k) {
-                if !out.contains(&d) { out.push(d) }
+            if let Some(&Found::One(d, _)) = self.variants.get(&k) && !out.contains(&d) {
+                out.push(d)
             };
             return out
         };
@@ -288,7 +309,7 @@ impl Scopes {
             if let Item::Data(d) = i {
                 let vs = prog.variants_of(d);
                 for i in 0..vs.len {
-                    let v = prog.variants[usize::from(vs.at + i)];
+                    let v = prog.variants[vs.at + i];
                     add(&mut self.enum_variants, Key { file: f.0, name: v.name }, d, i)
                 }
             }
@@ -416,10 +437,8 @@ impl Scopes {
             let m = self.named_module(names, f, &segs[..n - 2])?;
             *self.declared.get(&Key { file: m.0, name: head })?
         };
-        if let Item::Data(d) = of {
-            if let Some(i) = prog.variant_named(d, last) {
-                return Some(Resolved::Item(Item::Variant(d, i)))
-            }
+        if let Item::Data(d) = of && let Some(i) = prog.variant_named(d, last) {
+            return Some(Resolved::Item(Item::Variant(d, i)))
         };
         Some(Resolved::Member(of, last))
     }

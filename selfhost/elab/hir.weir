@@ -1203,6 +1203,12 @@ impl Hir {
         }
     }
 
+    // Has the file added last be the `k`th, whose place may wait for it (elab::load `begin`).
+    pub fn settles(&mut self, k: usize) with Panic {
+        if k + 1 == self.files.len() { return };
+        if let Some(f) = self.files.pop() { self.files[k] = f }
+    }
+
     pub fn returns(&mut self, w: Written) with Free {
         let Written { sources, exprs } = w;
         self.sources = sources;
@@ -1216,6 +1222,19 @@ impl Hir {
             Expr::Field(b, _) => self.is_path(b),
             _ => false,
         }
+    }
+
+    // Each `match` and `if let`, by the file and the start of its first pattern, where its tests stand.
+    pub fn matches(&self) -> HashMap<(u32, u32), ExprId> with Alloc, Panic {
+        let out: HashMap<(u32, u32), ExprId> = HashMap::new();
+        for (e, row) in self.exprs.enumerate() {
+            let Expr::Match(m) = row else { continue };
+            if !(m.form is Form::IfLet | Form::Match) { continue };
+            let a = rows(&self.arms, m.arms).first() ?? continue;
+            let at = self.pat_place(a.pattern);
+            out.insert((at.file, at.lo), e);
+        };
+        out
     }
 
     pub fn place(&self, e: ExprId) -> Place with Panic {
@@ -1240,18 +1259,15 @@ impl Hir {
         self.let_of(e).map(|l| l.name)
     }
 
-    // The type a `let` writes of which `p` is a part, else the type that `p` starts, its arguments with
-    // it.
+    // The whole type as written of which `p` is a part.
     pub fn type_of_part(&self, p: Place) -> Option<Place> with Panic {
-        for l in &self.lets {
-            let at = self.ty_place(l.ty ?? continue);
-            if at.file == p.file && at.lo <= p.lo && p.hi <= at.hi { return Some(at) }
-        };
+        let whole: Option<Place> = None;
         for i in self.types.ids() {
             let at = self.ty_place(i);
-            if at.file == p.file && at.lo == p.lo && p.hi <= at.hi { return Some(at) }
+            let inner = whole ?? p;
+            if at.file == p.file && at.lo <= inner.lo && inner.hi <= at.hi { whole = Some(at) }
         };
-        None
+        whole
     }
 
     // Where the `let` whose value is `e` is.
@@ -1338,7 +1354,7 @@ impl Hir {
     }
 
     pub fn fn_row(&self, f: FnRow) -> Fn with Panic {
-        self.fns[usize::from(f.0)]
+        self.fns[f.0]
     }
 
     // The `i`th expression of a list.

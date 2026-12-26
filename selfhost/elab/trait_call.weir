@@ -62,8 +62,7 @@ pub fn method_at(cx: &Cx, m: hir::Method) -> Place with Panic {
     let after = cx.hir.place(m.recv).hi;
     let text = &cx.hir.sources.at(site.file).text;
     // The receiver may be in parentheses.
-    let named = after < site.hi
-        && text[usize::from(after)..usize::from(site.hi)].trim() is [b'.' | b')', ..];
+    let named = after < site.hi && text[after..site.hi].trim() is [b'.' | b')', ..];
     if named { cx.spelled(m.name, Place { lo: after, ..site }) } else { site }
 }
 
@@ -219,7 +218,7 @@ fn op(cx: &mut Cx, c: Bound, o: Op, args: Span<ExprId>, want: Option<TyId>) -> N
     };
     if given.len() != o.params.count() {
         let of = show::name(cx, o.name);
-        cx.miscounted(f"op `{of}`", o.params.count(), given.len())
+        cx.miscounted(f"`{of}`", o.params.count(), given.len())
     };
     let args = cx.list(&given);
     cx.mk(Node::Perform(name, o.name, args), ret)
@@ -239,13 +238,20 @@ fn with_lock(cx: &mut Cx, cap: Name, o: Op, args: Span<ExprId>, want: Option<TyI
     };
     let a = expr(cx, cx.hir.nth(args, 0), Some(m));
     cx.unify(m, cx.ty(a));
-    if let Ty::Named(d, Some(_), _) = cx.form_of(elem) {
-        if owns_home(cx, d) { cx.later("a lock's payload with a home of its own") }
+    // A payload that holds its home's owner has the mutex's own region for its home, which the
+    // callback binds (R-Home clause 15).
+    let (regions, held) = match cx.form_of(elem) {
+        Ty::Named(d, Some(_), targs) if owns_home(cx, d) => {
+            let r = cx.names.of(b"r");
+            let of = cx.types.of(Ty::Named(d, Some(Region::Named(r)), targs));
+            (cx.types.names.id(&[r]), of)
+        },
+        _ => (List(0), elem),
     };
-    let x = cx.types.borrow(ast::Mutability::Mut, elem);
+    let x = cx.types.borrow(ast::Mutability::Mut, held);
     let params = cx.types.list(&[x]);
     let f = cx.types.fn_ty(FnTy {
-        regions: List(0),
+        regions,
         caps: List(0),
         params,
         ret,
@@ -431,8 +437,8 @@ pub fn through(
         );
         return misused(cx, m.args)
     };
-    if !t.met && t.provided.is_some() {
-        if let Some(applies) = bridges(cx, t.of, t.this) { return bridged(cx, t, m, applies) }
+    if !t.met && t.provided.is_some() && let Some(applies) = bridges(cx, t.of, t.this) {
+        return bridged(cx, t, m, applies)
     };
     let n = call::receiver(cx, n, t.above, r);
     if let Some(f) = t.provided {
@@ -449,8 +455,7 @@ fn bridges(cx: &mut Cx, e: EffectId, this: TyId) -> Option<Bool> with Alloc, Pan
     let iterator = cx.names.of(b"Iterator__std__iter");
     let Some(Item::Effect(iterator)) = cx.prog.item(iterator) else { return None };
     let (base, _) = call::peeled(cx, this);
-    let h = head(cx, base)?;
-    let f = cx.prog.method(h, ITER)?;
+    let f = cx.prog.method(head(cx, base)?, ITER)?;
     let sig = cx.prog.fn_of(f);
     if !sig.recv || !(sig.public || sig.file == cx.here.file) || sig.params.len != 1 {
         return None
@@ -627,7 +632,7 @@ fn nearest(cx: &mut Cx, t: TyId, m: hir::Method) -> Option<String> with Alloc, P
         let word = cx.names.text(m.name);
         if !cx.names.text(n).split(b'_').any(|w| w == word) { continue };
         if head(cx, this) != Some(h) || cx.prog.method(h, n) != Some(f) { continue };
-        if let Some(best) = found { if cx.names.text(best) < cx.names.text(n) { continue } };
+        if let Some(best) = found && cx.names.text(best) < cx.names.text(n) { continue };
         found = Some(n)
     };
     Some(show::name(cx, found?))
@@ -672,8 +677,7 @@ fn given(
     cx.unify(cx.types.tys(targs)[0], this);
     if row.of_trait.expect("a trait").assoc.count() + 1 == n {
         let all: Buf<TyId> = Buf::from_slice(&cx.types.tys(targs)[..n]);
-        let all = cx.types.list(&all);
-        cap::canonical(cx, e, all, None);
+        cap::canonical(cx, e, cx.types.list(&all), None);
     };
     call::apply(cx, f, targs, recv, args, None, want)
 }
@@ -726,7 +730,7 @@ fn owner(cx: &mut Cx, p: Path) -> TyId with Refusing {
 fn is_generic(cx: &Cx, name: Name) -> Bool with Panic {
     for (_, e) in cx.prog.effects.enumerate() {
         let Some(tr) = e.of_trait else { continue };
-        let ms = cx.hir.traits[usize::from(tr.text)].methods;
+        let ms = cx.hir.traits[tr.text].methods;
         for m in rows(&cx.hir.fns, ms) { if m.name == name && m.tparams.len != 0 { return true } }
     };
     false
@@ -752,12 +756,10 @@ pub fn associated(cx: &mut Cx, p: Path, c: hir::Call, want: Option<TyId>) -> Nod
     };
     let this = owner(cx, p);
     if let Ty::Wrong = cx.types.get(this) { return misused(cx, c.args) };
-    if let Some(h) = head(cx, this) {
-        if let Some(f) = cx.prog.method(h, name) {
-            cx.whole(Item::Fn(f));
-            naming::method_visible(cx, f, name, naming::last(cx, p));
-            return call::named_fn(cx, f, c, want)
-        }
+    if let Some(h) = head(cx, this) && let Some(f) = cx.prog.method(h, name) {
+        cx.whole(Item::Fn(f));
+        naming::method_visible(cx, f, name, naming::last(cx, p));
+        return call::named_fn(cx, f, c, want)
     };
     // Where a type's regions are parameters no trait's method is named through it.
     let by_region = if let Ty::Named(d, _, _) = cx.types.get(this) {
@@ -789,7 +791,7 @@ fn generic_method(cx: &Cx, p: Path, name: Name) -> Option<Name> with Panic {
     if p.segs.len != 2 || !is_param(cx, p) { return None };
     for e in &cx.prog.effects {
         let Some(t) = e.of_trait else { continue };
-        let ms = cx.hir.traits[usize::from(t.text)].methods;
+        let ms = cx.hir.traits[t.text].methods;
         let has = rows(&cx.hir.fns, ms).iter().any(|m| m.name == name && m.tparams.len != 0);
         if has { return Some(e.name) }
     };

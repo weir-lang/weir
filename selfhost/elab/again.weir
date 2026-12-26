@@ -1,0 +1,159 @@
+// A module elaborated again after an edit of what its functions do: what its files declare is as it
+// was, and that is most of the work, so a copy of the elaborator as it stood once they were declared
+// goes on with the bodies alone. A later text of the file keeps the bytes of the one that was read,
+// each new body after the end of them, so that every place found before still holds; where each byte
+// is in the text its user has, `Sources::moved` says.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use diag::{Diagnostic};
+use elab::build_ty::{At};
+use elab::cx::{Cx};
+use elab::hir::{FileId, FnRow, Item, Stmt, Text};
+use elab::load::{Parsed, Reading, Source, asks_more, parsed};
+use elab::program::{Stands};
+use place::{Moved, Place};
+use surface::declared::{Body, Declared};
+use table::{Span, rows};
+
+// The file a program is loaded from is its first.
+const ENTRY: FileId = FileId(0);
+
+pub struct Standing {
+    cx: Cx,
+    of: Stands,
+    // The text of the file that `cx` read, and what it declares.
+    src: Buf<u8>,
+    declared: Declared,
+    // The function of each body.
+    rows: Buf<FnRow>,
+}
+
+// What becomes of a later text of the file.
+pub enum Resumed {
+    // It does not parse, which is all that is said of it.
+    Unread(Buf<Diagnostic>),
+    // To go on with (`elab::program::left`); whether a declaration breaks a rule.
+    On(Cx, Bool),
+    // It declares something else: all is to be read again.
+    Anew,
+}
+
+impl Standing {
+    // Of `cx`, which `elab::program::declared` left `of`.
+    pub fn new(cx: &Cx, of: Stands) -> Standing with Alloc, Panic {
+        let src: Buf<u8> = Buf::from_slice(&cx.hir.sources.at(ENTRY.0).text);
+        let declared = Declared::of(&parsed(&src, ENTRY.0, Whole).tree);
+        // The functions of the file by where the name of each is.
+        let named: HashMap<u32, FnRow> = HashMap::new();
+        for &i in rows(&cx.hir.items, cx.hir.files[usize::from(ENTRY.0)].items) {
+            match i {
+                Item::Fn(f) => {
+                    named.insert(cx.hir.fn_row(f).at, f);
+                },
+                Item::Impl(m) => {
+                    let ms = cx.hir.impls[usize::from(m)].methods;
+                    for k in 0..ms.len {
+                        let f = FnRow(ms.at + k);
+                        named.insert(cx.hir.fn_row(f).at, f);
+                    }
+                },
+                _ => (),
+            }
+        };
+        let rows: Buf<FnRow> = Buf::new();
+        for b in &declared.bodies { if let Some(&f) = named.get(&b.name) { rows.push(f) } };
+        Standing { cx: cx.copied(), of, src, declared, rows }
+    }
+
+    // Goes on with the text `now`.
+    pub fn resumed(&mut self, now: &[u8]) -> Resumed with Alloc, Panic, Source {
+        let Parsed { tree, faults, .. } = parsed(now, ENTRY.0, Whole);
+        if !faults.is_empty() { return Unread(faults) };
+        let to = Declared::of(&tree);
+        // One not found is no function's of the file, which `#[builtin]` may be.
+        if self.rows.len() != self.declared.bodies.len() { return Anew };
+        if !self.declared.is_same(&self.src, &to, now) { return Anew };
+        let a = At { tree: &tree, src: now, file: ENTRY.0 };
+        let std = self.cx.scopes.module(ENTRY).in_std();
+        if !std && asks_more(&mut self.cx, &mut self.of.demand, &a) { return Anew };
+        let changed: Buf<usize> = Buf::new();
+        for i in 0..to.bodies.len() {
+            let (x, y) = (self.declared.bodies[i], to.bodies[i]);
+            if cut(&self.src, x) == cut(now, y) { continue };
+            // A `const` of a body is an item of the file, and a name with `__` is refused.
+            if x.declares || y.declares || cut(now, y).find(b"__").is_some() { return Anew };
+            changed.push(i)
+        };
+        let cx = self.cx.copied();
+        let more: Buf<u8> = Buf::new();
+        let runs = runs(&self.declared, &to, &changed);
+        for &i in &changed {
+            more.push(b'\n');
+            let b = to.bodies[i];
+            let lo = (self.src.len() + more.len()).wrap::<u32>();
+            runs.push((lo, b.lo));
+            more.extend_from_slice(cut(now, b));
+            let at = Place { file: ENTRY.0, lo, hi: lo + (b.hi - b.lo) };
+            opens(&mut cx, self.rows[i], at, b.opened)
+        };
+        cx.hir.sources.grows(ENTRY.0, &more, Moved::to(Buf::from_slice(now), runs));
+        On(cx, self.of.broken)
+    }
+}
+
+// Has what is found in another file of `cx` be where it is in the text `now` that the file has since: one
+// that declares the same.
+pub fn follows(cx: &mut Cx, file: u32, now: &[u8]) with Alloc, Panic {
+    let was: Buf<u8> = Buf::from_slice(&cx.hir.sources.at(file).text);
+    let (x, y) = (Declared::of(&parsed(&was, file, Whole).tree), Declared::of(
+        &parsed(now, file, Whole).tree,
+    ));
+    if !x.is_same(&was, &y, now) { return };
+    let changed: Buf<usize> = Buf::new();
+    for a in &x.bodies, b in &y.bodies, i in 0.. {
+        if cut(&was, *a) != cut(now, *b) { changed.push(i) }
+    };
+    let runs = runs(&x, &y, &changed);
+    cx.hir.sources.grows(file, b"", Moved::to(Buf::from_slice(now), runs))
+}
+
+// Where the bytes of a text that declares `was` are in one that declares `to`, the same, but for the
+// bodies `changed`.
+fn runs(was: &Declared, to: &Declared, changed: &[usize]) -> Buf<(u32, u32)> with Alloc, Panic {
+    let runs: Buf<(u32, u32)> = Buf::new();
+    runs.push((0, 0));
+    let (next, left) = (0usize, changed);
+    for i in 0..was.tokens.len() + 1 {
+        while next < to.bodies.len() && to.bodies[next].before == i {
+            let (x, y) = (was.bodies[next], to.bodies[next]);
+            runs.push((x.lo, y.lo));
+            if let [c, rest @ ..] = left && *c == next {
+                left = rest;
+                // What is after its first byte is no place of the text there is.
+                runs.push((x.lo + 1, y.hi - 1));
+                runs.push((x.hi - 1, y.hi - 1))
+            };
+            next += 1
+        };
+        if i < to.tokens.len() { runs.push((was.tokens[i].0, to.tokens[i].0)) }
+    };
+    runs
+}
+
+fn cut(src: &[u8], b: Body) -> &{src} [u8] with Panic {
+    &src[usize::from(b.lo)..usize::from(b.hi)]
+}
+
+// Has the body of function `f`, `opened` of whose parameters a pattern takes apart, be the text at
+// `at`.
+fn opens(cx: &mut Cx, f: FnRow, at: Place, opened: u32) with Panic {
+    let was = cx.hir.fn_row(f).body;
+    let lets: Span<Stmt> = match was {
+        // Its first statements are what takes them apart.
+        Some(Text::Read(b) | Text::Given(_, _, b)) => Span { at: b.stmts.at, len: opened },
+        Some(Text::Unread(_, lets)) => lets,
+        // What a trait gives is no text of the function.
+        Some(Text::Given(_, _, _)) | None => Span::none(),
+    };
+    cx.hir.fns[usize::from(f.0)].body = Some(Text::Unread(at, lets))
+}

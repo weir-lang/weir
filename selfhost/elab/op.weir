@@ -50,8 +50,7 @@ pub fn unary(cx: &mut Cx, o: UnOp, x: ExprId, want: Option<TyId>) -> NodeId with
                 if cx.infer.lit(&cx.types, ty).is_none() {
                     if !(cx.form_of(ty) is Ty::Int | Ty::Fixed(_)) { return cx.nothing() };
                     if !holds_negative(cx, k, ty) { return cx.nothing() };
-                    let c = negative(cx, k, ty);
-                    return cx.mk(c, ty)
+                    return cx.mk(negative(cx, k, ty), ty)
                 };
                 // Its type is still open, so the row has the `Panic` a subtraction would take.
                 let panic = if cx.here.wrapping { None } else { panic_cap(cx) };
@@ -136,12 +135,8 @@ pub fn negative(cx: &mut Cx, k: u64, ty: TyId) -> Node with Alloc, Panic {
     let max = largest(i);
     if k == 0 { return Node::Int(0, i) };
     let zero = cx.mk(Node::Int(0, i), ty);
-    if k <= max {
-        let k = cx.mk(Node::Int(k, i), ty);
-        return proved_sub(cx, zero, k)
-    };
-    let max = cx.mk(Node::Int(max, i), ty);
-    let least = proved_sub(cx, zero, max);
+    if k <= max { return proved_sub(cx, zero, cx.mk(Node::Int(k, i), ty)) };
+    let least = proved_sub(cx, zero, cx.mk(Node::Int(max, i), ty));
     let least = cx.mk(least, ty);
     let one = cx.mk(Node::Int(1, i), ty);
     proved_sub(cx, least, one)
@@ -193,10 +188,7 @@ pub fn bound(cx: &mut Cx, of: Name, name: Name, want: Option<TyId>) -> Option<No
     } else if name == MIN {
         match i {
             Some(IntTy::Isize) => narrowest(cx, ty),
-            _ if signed => {
-                let c = negative(cx, largest(i) + 1, ty);
-                cx.mk(c, ty)
-            },
+            _ if signed => { cx.mk(negative(cx, largest(i) + 1, ty), ty) },
             _ => cx.mk(Node::Int(0, i), ty),
         }
     } else {
@@ -250,8 +242,7 @@ pub fn binary(cx: &mut Cx, o: BinOp, a: ExprId, b: ExprId, want: Option<TyId>) -
             let some = cx.block_from(cx.here.stmts.len(), Some(r));
             let none = cx.bool_block(!and);
             let (t, f) = if and { (some, none) } else { (none, some) };
-            let n = cx.mk(Node::If(l, t, f), BOOL);
-            cx.expect(want, n)
+            cx.expect(want, cx.mk(Node::If(l, t, f), BOOL))
         },
         BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
             compare(cx, o, a, b, want)
@@ -346,8 +337,7 @@ fn bits(cx: &mut Cx, o: Bits, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeI
     let fits = |cx: &Cx, n: NodeId| cx.form(n) is Ty::Bool | Ty::Never;
     if cx.form(l) is Ty::Bool || cx.form(r) is Ty::Bool {
         if fits(cx, l) && fits(cx, r) {
-            let r = kept(cx, o, r);
-            let n = bool_bits(cx, o, l, r);
+            let n = bool_bits(cx, o, l, kept(cx, o, r));
             return cx.mk(n, BOOL)
         };
         if cx.form(l) is Ty::Wrong || cx.form(r) is Ty::Wrong { return cx.nothing() };
@@ -358,8 +348,7 @@ fn bits(cx: &mut Cx, o: Bits, a: ExprId, b: ExprId, want: Option<TyId>) -> NodeI
         )
     };
     if cx.form_of(ty) is Ty::Var(_) && cx.infer.lit(&cx.types, ty).is_none() {
-        let r = kept(cx, o, r);
-        return cx.mk(Node::Waits(Waiting::Bits(o, l, r)), ty)
+        return cx.mk(Node::Waits(Waiting::Bits(o, l, kept(cx, o, r))), ty)
     };
     cx.op(Op::Bits(o), &[l, r], ty)
 }
@@ -512,7 +501,7 @@ pub fn shared(cx: &mut Cx, es: &[ExprId], want: Option<TyId>) -> (Buf<NodeId>, T
 
 // `l op r` on `ty`, or a node that waits for its type.
 fn arith(cx: &mut Cx, o: ArithOp, l: NodeId, r: NodeId, ty: TyId) -> NodeId with Refusing {
-    if is_float(cx, ty) { if let Some(f) = float(o) { return cx.op(Op::Float(f), &[l, r], ty) } };
+    if is_float(cx, ty) && let Some(f) = float(o) { return cx.op(Op::Float(f), &[l, r], ty) };
     let cap = if cx.here.wrapping { None } else { panic_cap(cx) };
     if cx.infer.lit(&cx.types, ty).is_some() {
         let wraps = cx.here.wrapping;
@@ -594,8 +583,7 @@ pub fn arith_form(
     wraps: Bool,
     ty: TyId,
 ) -> NodeId with Refusing {
-    let n = arith_node(cx, o, l, r, cap, wraps);
-    cx.mk(n, ty)
+    cx.mk(arith_node(cx, o, l, r, cap, wraps), ty)
 }
 
 pub fn arith_node(
@@ -754,7 +742,7 @@ fn reads_through(cx: &mut Cx, e: ExprId, t: TyId, depth: usize, text: Str) -> No
     // The middle operand of `0 <= x < 10` is one mistake in two comparisons.
     for d in &cx.faults {
         for f in &d.fixes {
-            if let Some(e) = f.edits.first() { if e.at == first { return cx.nothing() } }
+            if let Some(e) = f.edits.first() && e.at == first { return cx.nothing() }
         }
     };
     let ty = shown(cx, t);

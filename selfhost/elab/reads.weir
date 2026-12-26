@@ -1,0 +1,131 @@
+// What the modules of a checked program read of each other: the modules each uses, and the items each
+// item names. It says which modules an edit of another may matter to (tool::edited).
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use elab::alone::{module_of};
+use elab::cx::{Cx};
+use elab::emit::{name_of, order_of};
+use elab::hir::{FileId};
+use elab::name::{WILD};
+use elab::prog::{HandlerText, Item, Order};
+
+pub struct Module {
+    // The file's place in `Hir::sources`.
+    pub file: u32,
+    // The files of the program that it uses.
+    pub uses: Buf<u32>,
+    // The items of std that its items name.
+    pub outer: Buf<Buf<u8>>,
+}
+
+// How far the code of an item is read by the checks of other modules than its own.
+pub enum Seen: forget copy {
+    // By its entry alone, or it has none.
+    Published,
+    // Its code itself: a handler's clauses.
+    Read,
+    // A `const`'s value, which every module has.
+    Run,
+    // Nothing of it: a `const _`, which is run all the same.
+    Tested,
+    // As far as what names it in its own module: a private function.
+    Within,
+}
+
+pub struct Named {
+    // Its Core W name, which no other item has.
+    pub name: Buf<u8>,
+    pub file: u32,
+    pub function: Bool,
+    pub seen: Seen,
+    // The items it names, by their places among all.
+    pub names: Buf<u32>,
+}
+
+pub struct Reads {
+    pub modules: Buf<Module>,
+    pub items: Buf<Named>,
+}
+
+// Those of the files whose bodies `cx` lowered, std's aside; the items of others that theirs name are
+// there with no names of their own.
+pub fn reads(cx: &mut Cx) -> Reads with Alloc, Panic {
+    let out = Reads { modules: Buf::new(), items: Buf::new() };
+    let judged: BitSet<u32> = BitSet::new();
+    let known: HashMap<Item, Option<u32>> = HashMap::new();
+    let outer: HashSet<(u32, Item)> = HashSet::new();
+    for (&i, names) in cx.named.iter() {
+        let own = row(cx, cx.holder(i), &mut known, &mut out.items) ?? continue;
+        judged.insert(out.items[usize::from(own)].file);
+        for &j in names {
+            let to = row(cx, j, &mut known, &mut out.items) ?? {
+                outer.insert((out.items[usize::from(own)].file, j));
+                continue
+            };
+            let all = &mut out.items[usize::from(own)].names;
+            if to != own && !all.contains(&to) { all.push(to) }
+        }
+    };
+    let at: HashMap<u32, usize> = HashMap::new();
+    for file in &judged {
+        at.insert(file, out.modules.len());
+        out.modules.push(Module { file, uses: Buf::new(), outer: Buf::new() })
+    };
+    for &(file, i) in &outer {
+        let Some(&m) = at.get(&file) else { continue };
+        out.modules[m].outer.push(cx.names.text(name_of(cx, i)).to_buf())
+    };
+    for k in 0..cx.hir.uses.len() {
+        let u = cx.hir.uses[k];
+        let Some(&m) = at.get(&u.place.file) else { continue };
+        let to = module_of(cx, u) ?? continue;
+        let all = &mut out.modules[m].uses;
+        if !cx.scopes.module(to).std && !all.contains(&to.0) { all.push(to.0) }
+    };
+    out
+}
+
+// The place of `i` among `items`; none of an item of std, or of one with no name of its own.
+fn row(
+    cx: &Cx,
+    i: Item,
+    known: &mut HashMap<Item, Option<u32>>,
+    items: &mut Buf<Named>,
+) -> Option<u32> with Alloc, Panic {
+    if let Some(&r) = known.get(&i) { return r };
+    let r = match order_of(cx, i) {
+        Some(Order { file, .. }) if !cx.scopes.module(FileId(file)).std
+            && !(i is Item::Canon(_)) => {
+            let n = u32::try_from(items.len()).expect("a program has fewer than 2^32 items");
+            let name = cx.names.text(name_of(cx, i)).to_buf();
+            items.push(Named {
+                name,
+                file,
+                function: i is Item::Fn(_),
+                seen: seen(cx, i),
+                names: Buf::new(),
+            });
+            Some(n)
+        },
+        _ => None,
+    };
+    known.insert(i, r);
+    r
+}
+
+fn seen(cx: &Cx, i: Item) -> Seen with Panic {
+    match i {
+        Item::Handler(h) if cx.prog.handler(h).from is HandlerText::Handler(_) => Read,
+        Item::Const(c) => {
+            if cx.hir.consts[usize::from(cx.prog.const_of(c).from)].name == WILD {
+                Tested
+            } else {
+                Run
+            }
+        },
+        Item::Fn(f) if !cx.prog.fn_of(f).public => Within,
+        _ => Published,
+    }
+}

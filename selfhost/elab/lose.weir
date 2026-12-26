@@ -1,6 +1,7 @@
 // A refusal ends the item it is met in, not the run: each pass over the items installs `OneItem`
 // around one of them, then loses the one refused, and whoever runs the elaborator decides whether
 // a program with a lost item is worth anything (selfhost/weirc.weir).
+use std::string::{render};
 use refuse::{Refuse};
 
 pub effect Lose {
@@ -26,12 +27,54 @@ pub handler Halted for Panic -> Bool with Refuse {
     }
 }
 
-// Answers `false` for an item refused.
-pub handler OneItem for Refuse -> Bool with Refuse {
+const ROOM: usize = 512;
+
+// The start of a text, as much as there is room for.
+struct Start: forget copy {
+    bytes: [u8; ROOM],
+    len: usize,
+}
+
+impl Start {
+    fn of(b: &[u8]) -> Start {
+        let s = Start { bytes: [0; ROOM], len: 0 };
+        s.len = render(f"{b}", &mut s.bytes, 0);
+        s
+    }
+
+    fn text(&self) -> &[u8] {
+        &self.bytes[..self.len.min(ROOM)]
+    }
+}
+
+// What an item is refused for, and the unit that was met in.
+pub struct Why: forget copy {
+    what: Start,
+    unit: Start,
+}
+
+// Answers why an item is refused. It hands nothing on, so the work under it is compiled once, and not
+// anew for each handler that a run of the elaborator is under.
+pub handler OneItem(mut why: Option<Why>) for Refuse -> Option<Why> {
     fn outside(what, unit) {
-        Refuse.outside(what, unit)
+        self.why = Some(Why { what: Start::of(what), unit: Start::of(unit) })
     }
+    // One given up says nothing, its fault being told, and is refused all the same.
     fn stop() {
-        false
+        Some(self.why ?? Why { what: Start::of(b""), unit: Start::of(b"") })
     }
+}
+
+// The same where the work halts.
+pub handler Taken for Panic -> Option<Why> {
+    fn panic(m) {
+        Some(Why { what: Start::of(m.as_bytes()), unit: Start::of(b"") })
+    }
+}
+
+// Says why an item is refused, where it is; whether it is not.
+pub fn told(why: &Option<Why>) -> Bool with Refuse {
+    let Some(w) = why else { return true };
+    if w.what.len != 0 { Refuse.outside(w.what.text(), w.unit.text()) };
+    false
 }

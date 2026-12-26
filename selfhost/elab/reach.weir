@@ -2,6 +2,8 @@
 // item of the program's own files, and of std's those that an item elaborated names, whose bodies
 // are lowered as they are reached. What an item names is read off its rows, before its drops.
 use std::buf::{Buf};
+use std::clone::{Clone};
+use std::id::{BitSet};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
@@ -20,10 +22,11 @@ use elab::fault::{Rule};
 use elab::closure::{bound_twice};
 use elab::hir;
 use elab::hir::{FileId};
-use elab::lose::{Halted, Lose, OneItem};
+use elab::lose::{Lose, OneItem, Taken, told};
 use elab::lower;
 use elab::bodies::{functions};
 use elab::numbers::{Renumber, To};
+use elab::place::{settle_fields};
 use elab::poison::{note};
 use elab::name::{Name};
 use elab::naming::{lifted};
@@ -41,10 +44,47 @@ use table::{List, Span, rows};
 
 // Whose bodies are lowered: a function, a `drop` or an impl of another file stands by what it
 // declares (elab::heads).
-pub enum Bodies: forget copy {
+pub enum Bodies {
     Every,
-    Of(FileId),
-    None,
+    // Of the entry alone.
+    Entry,
+    // Of the entry, and of the other files at these paths that the program loads; the rest have no
+    // mistake.
+    Edited(Buf<Buf<u8>>),
+}
+
+impl Bodies {
+    // The files at `path`, the entry, and of these, where the others have no mistake.
+    pub fn edited(&self, path: &[u8]) -> Option<HashSet<Buf<u8>>> with Alloc {
+        let Bodies::Edited(paths) = self else { return None };
+        let out: HashSet<Buf<u8>> = HashSet::new();
+        out.insert(path.to_buf());
+        for p in paths {
+            out.insert(p.clone());
+        };
+        Some(out)
+    }
+
+    // The files they are of; `None`: every one.
+    fn files(&self, cx: &Cx) -> Option<BitSet<u32>> with Alloc, Panic {
+        let out: BitSet<u32> = BitSet::new();
+        out.insert(0);
+        let paths = match self {
+            Bodies::Every => return None,
+            Bodies::Entry => return Some(out),
+            Bodies::Edited(ps) => ps,
+        };
+        let named: HashSet<Buf<u8>> = HashSet::new();
+        for p in paths {
+            named.insert(p.clone());
+        };
+        for f in 0..cx.hir.sources.count().wrap::<u32>() {
+            if named.contains_view(cx.hir.sources.at(f).name.as_bytes()) {
+                out.insert(f);
+            }
+        };
+        Some(out)
+    }
 }
 
 pub struct Reached {
@@ -58,7 +98,8 @@ pub struct Reached {
     named: HashSet<Item>,
     // The handlers that a foreign effect's root installs.
     roots: Buf<HandlerId>,
-    bodies: Bodies,
+    // The files whose bodies are lowered, where not all are.
+    pub only: Option<BitSet<u32>>,
     // The item being read, and each `const` a pattern of an item names, which no row of it does.
     now: Option<Item>,
     pub matched: Buf<(Item, ConstId)>,
@@ -67,7 +108,7 @@ pub struct Reached {
 }
 
 impl Reached {
-    fn new(bodies: Bodies) -> Reached with Alloc {
+    fn new(only: Option<BitSet<u32>>) -> Reached with Alloc {
         Reached {
             seen: HashSet::new(),
             items: Buf::new(),
@@ -75,7 +116,7 @@ impl Reached {
             outside: false,
             named: HashSet::new(),
             roots: Buf::new(),
-            bodies,
+            only,
             now: None,
             matched: Buf::new(),
             untyped: Buf::new(),
@@ -92,31 +133,27 @@ impl Reached {
 
     // Whether every body it names was lowered.
     pub fn is_every(&self) -> Bool {
-        self.bodies is Bodies::Every
+        self.only.is_none()
     }
 
     // Whether what is in `file` stands by what it declares.
     pub fn stands(&self, file: FileId) -> Bool {
-        match self.bodies {
-            Bodies::Every => false,
-            Bodies::Of(f) => f.0 != file.0,
-            Bodies::None => true,
-        }
+        self.only.as_ref().is_some_and(|o| !o.contains(file.0))
     }
 
-    // The items of `file`, and the others: a function copied for a row that `file` asks, or an impl
-    // made for a type of its, is another file's where its body was left out, and so is a function
-    // whose body a fault left out (elab::poison).
-    pub fn split(self, cx: &Cx, file: FileId) -> (Reached, Reached) with Alloc, Panic {
-        let Reached { items, named, bodies, .. } = self;
-        let of = |items: Buf<Item>, named: HashSet<Item>| Reached {
+    // The items of the files that are `ours`, and the others: a function copied for a row that such a
+    // file asks, or an impl made for a type of its, is another's where its body was left out, and so is
+    // a function whose body a fault left out (elab::poison).
+    pub fn split(self, cx: &Cx, ours: fn(u32) -> Bool) -> (Reached, Reached) with Alloc, Panic {
+        let Reached { items, named, only, .. } = self;
+        let of = |items: Buf<Item>, named: HashSet<Item>, only: Option<BitSet<u32>>| Reached {
             seen: HashSet::new(),
             items,
             spans: HashMap::new(),
             outside: false,
             named,
             roots: Buf::new(),
-            bodies,
+            only,
             now: None,
             matched: Buf::new(),
             untyped: Buf::new(),
@@ -124,17 +161,20 @@ impl Reached {
         let (own, rest): (Buf<Item>, Buf<Item>) = (Buf::new(), Buf::new());
         for &i in &items {
             let bare = match i {
-                Item::Fn(f) => cx.prog.fn_of(f).body.is_none() || cx.prog.is_absent(i),
+                Item::Fn(f) => {
+                    let sig = cx.prog.fn_of(f);
+                    sig.body.is_none() && sig.linkage.is_none() || cx.prog.is_absent(i)
+                },
                 Item::Handler(h) => {
                     let cs = rows(&cx.prog.clauses, cx.prog.handler(h).clauses);
                     cs.iter().any(|c| c.body.is_none())
                 },
                 _ => false,
             };
-            let here = order_of(cx, i).is_some_and(|o| o.file == file.0);
+            let here = order_of(cx, i).is_some_and(|o| ours(o.file));
             if here && !bare { own.push(i) } else { rest.push(i) }
         };
-        (of(own, HashSet::new()), of(rest, named))
+        (of(own, HashSet::new(), only.clone()), of(rest, named, only))
     }
 
     pub fn has(&self, i: Item) -> Bool {
@@ -164,8 +204,8 @@ pub fn is_implied(cx: &Cx, i: Item) -> Bool with Panic {
     }
 }
 
-// Lowers the program's items and all they reach; of `Bodies::Of` a file, that file's.
-pub fn reach(cx: &mut Cx, bodies: Bodies) -> Reached with
+// Lowers the program's items and all they reach; of some files, those files'.
+pub fn reach(cx: &mut Cx, bodies: &Bodies) -> Reached with
     Many,
     Lock portable,
     Alloc {alloc: tail} portable,
@@ -173,7 +213,7 @@ pub fn reach(cx: &mut Cx, bodies: Bodies) -> Reached with
     Refuse,
     Lose,
 {
-    let r = Reached::new(bodies);
+    let r = Reached::new(bodies.files(cx));
     let p = &cx.prog;
     let own = |cx: &Cx, r: &Reached, o: Order| own(cx, o) && !r.stands(FileId(o.file));
     // Handlers first: a `with` reads the answer its handler's clauses give, which one of std's
@@ -207,7 +247,7 @@ pub fn reach(cx: &mut Cx, bodies: Bodies) -> Reached with
 
 // Lowers `i` alone, to be put with the others: whether it was not refused, and what it names.
 pub fn alone(cx: &mut Cx, i: Item) -> (Bool, Reached) with Refusing, Lose {
-    let r = Reached::new(Bodies::Every);
+    let r = Reached::new(None);
     r.outside = !is_implied(cx, i);
     r.now = Some(i);
     let kept = item(cx, &mut r, i);
@@ -216,7 +256,7 @@ pub fn alone(cx: &mut Cx, i: Item) -> (Bool, Reached) with Refusing, Lose {
 
 // Lowers `roots` and all they reach.
 pub fn reach_from(cx: &mut Cx, roots: &[Item]) -> Reached with Refusing, Lose {
-    let r = Reached::new(Bodies::Every);
+    let r = Reached::new(None);
     r.outside = true;
     for &i in roots { add(&mut r, i) };
     serves_foreign(cx, &mut r);
@@ -227,7 +267,7 @@ pub fn reach_from(cx: &mut Cx, roots: &[Item]) -> Reached with Refusing, Lose {
 // Adds `roots` and what their declarations reach; of code, only `const`s and the clauses of a
 // written handler are lowered.
 pub fn reach_heads(cx: &mut Cx, roots: &[Item]) -> Reached with Refusing, Lose {
-    let r = Reached::new(Bodies::None);
+    let r = Reached::new(Some(BitSet::new()));
     r.outside = true;
     for &i in roots { add(&mut r, i) };
     serves_foreign(cx, &mut r);
@@ -271,7 +311,7 @@ pub fn step(cx: &mut Cx, r: &mut Reached, k: usize) with Refusing, Lose {
 
 // What the declaration of item `i` names, not its bodies.
 pub fn declaration(cx: &Cx, i: Item) -> Buf<Item> with Alloc, Panic {
-    let r = Reached::new(Bodies::None);
+    let r = Reached::new(Some(BitSet::new()));
     match i {
         Item::Fn(f) => {
             signature(cx, &mut r, f);
@@ -291,7 +331,7 @@ pub fn declaration(cx: &Cx, i: Item) -> Buf<Item> with Alloc, Panic {
 
 // What the rows of `core` from `from` to `to` name.
 pub fn names_between(cx: &Cx, core: &Core, from: Mark, to: Mark) -> Buf<Item> with Alloc, Panic {
-    let r = Reached::new(Bodies::None);
+    let r = Reached::new(Some(BitSet::new()));
     body(cx, &mut r, core, from, to);
     let Reached { items, .. } = r;
     items
@@ -350,7 +390,7 @@ fn serving(cx: &Cx, r: &mut Reached, e: EffectId) with Alloc, Panic {
     let next = cx.prog.canons_of(e);
     while let Some(c) = next {
         next = cx.prog.canon(c).next;
-        if let Some(d) = copied(cx, c) { if !r.seen.contains(&Item::Data(d)) { continue } };
+        if let Some(d) = copied(cx, c) && !r.seen.contains(&Item::Data(d)) { continue };
         bring(r, Item::Canon(c))
     };
     for k in 0..r.roots.len() {
@@ -390,8 +430,8 @@ fn item(cx: &mut Cx, r: &mut Reached, i: Item) -> Bool with Refusing, Lose {
     cx.opens(i);
     cx.hir.site = item_place(cx, i);
     let from = cx.core.mark();
-    let ok = with OneItem {
-        with Halted;
+    let why = with OneItem(None) {
+        with Taken;
         match i {
             Item::Fn(f) => function(cx, r, f, from),
             Item::Const(c) => constant(cx, r, c, from),
@@ -402,7 +442,10 @@ fn item(cx: &mut Cx, r: &mut Reached, i: Item) -> Bool with Refusing, Lose {
                         bring(r, Item::Canon(c))
                     }
                 };
-                if row.drop.is_some() && !r.stands(file) { clauses::glue(cx, r, d) };
+                // Nothing is published of glue, which another module's values run too.
+                if row.drop.is_some() && !r.only.as_ref().is_some_and(|o| o.is_empty()) {
+                    clauses::glue(cx, r, d)
+                };
                 data(cx, r, d)
             },
             Item::Handler(h) => {
@@ -413,8 +456,9 @@ fn item(cx: &mut Cx, r: &mut Reached, i: Item) -> Bool with Refusing, Lose {
             },
             _ => (),
         };
-        true
+        None
     };
+    let ok = told(&why);
     fold(cx);
     let spoiled = if i is Item::Fn(_) { cx.spoiled() } else { cx.failed() };
     if spoiled {
@@ -471,7 +515,7 @@ fn signature(cx: &Cx, r: &mut Reached, f: FnId) with Alloc, Panic {
     if let Some(l) = sig.limit { limit(cx, r, l) };
     facts(cx, r, sig.requires);
     facts(cx, r, sig.ensures);
-    if let Some(l) = sig.linkage { if let Some(row) = l.row { atoms(cx, r, row) } }
+    if let Some(l) = sig.linkage && let Some(row) = l.row { atoms(cx, r, row) }
 }
 
 fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Refusing {
@@ -486,7 +530,9 @@ fn function(cx: &mut Cx, r: &mut Reached, f: FnId, from: Mark) with Refusing {
     cx.here.types = sig.types;
     signature(cx, r, f);
     // Nothing is published of a private one, which a handler's clause of its file may call.
-    let private = r.bodies is Bodies::Of(_) && !sig.public && !cx.scopes.module(sig.file).std;
+    let private = r.only.as_ref().is_some_and(|o| !o.is_empty())
+        && !sig.public
+        && !cx.scopes.module(sig.file).std;
     if r.stands(sig.file) && !private { return params(cx, r, sig.params) };
     for i in 0..cx.types.caps.at(sig.caps).len() {
         let c = cx.types.caps.at(sig.caps)[i];
@@ -530,7 +576,9 @@ pub fn apart(cx: &mut Cx, ps: Span<hir::Param>, b: hir::Block) with Alloc, Panic
 // Ends the lowering of the body whose rows are those since `from`: its types settled, then what it
 // names reached.
 pub fn finish(cx: &mut Cx, r: &mut Reached, from: Mark) with Refusing {
+    // A field of a type not known where it is read fixes no other type, so that is asked first.
     cx.told_unfixed();
+    settle_fields(cx);
     settle(cx, from);
     // What a faulty body names is not reached by it.
     if cx.spoiled() { return };
@@ -547,7 +595,7 @@ fn constant(cx: &mut Cx, r: &mut Reached, c: ConstId, from: Mark) with Refusing 
     names(cx, r, row.ty);
     cx.here.ret = row.ty;
     bind_comptime(cx);
-    let of = cx.hir.consts[usize::from(row.from)];
+    let of = cx.hir.consts[row.from];
     let b = elab::hir::Block { stmts: Span::none(), tail: of.init };
     // One lifted from a fact writes no type: it is its value's.
     let t = if of.ty.is_some() { row.ty } else { cx.fresh_ty() };

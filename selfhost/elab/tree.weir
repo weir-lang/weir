@@ -259,7 +259,7 @@ fn judged(
         if attempt(cx, w, Mode::Reach, REACH, &bare, reached).is_none() { return Err(Judged) }
     };
     for r in &mut *reached { *r = false };
-    for &arm in &w.taken { reached[usize::from(arm)] = true };
+    for &arm in &w.taken { reached[arm] = true };
     if let Some(way) = w.missing.take() { return Err(Missing(way)) };
     // An arm no value reaches would still cut the values the others test.
     if reached.contains(&false) {
@@ -474,7 +474,7 @@ impl Work {
 
     // Whether `r` takes every value and no guard can refuse it.
     fn takes_all(&self, r: Row) -> Bool with Panic {
-        !self.guarded[usize::from(r.arm)] && self.all_any(r)
+        !self.guarded[r.arm] && self.all_any(r)
     }
 
     // `rs` up to the first that takes every value: no value is tried against more.
@@ -557,8 +557,8 @@ impl Work {
 
     // `r` with column `c`, at `at`, replaced by `by`; a name there binds it.
     fn replace(&mut self, r: Row, c: usize, by: Fill, at: OccId) -> Row with Alloc, Panic {
-        if self.mode != Reach {
-            if let Pat::Bind(b) = self.cell(r, c) { r.links = self.bind(r.links, b, at) }
+        if self.mode != Reach && let Pat::Bind(b) = self.cell(r, c) {
+            r.links = self.bind(r.links, b, at)
         };
         self.spliced(r, c, 1, by)
     }
@@ -569,8 +569,7 @@ impl Work {
         for i in 0..rs.count() {
             let r = self.row(rs, i);
             if !self.any(self.id(r, c)) { continue };
-            let r = self.replace(r, c, Fill::wild(0), at);
-            self.rows.push(r)
+            self.rows.push(self.replace(r, c, Fill::wild(0), at))
         };
         since(&self.rows, from)
     }
@@ -588,7 +587,7 @@ impl Work {
         let (a, b) = (x.links, y.links);
         while a != b {
             let (Some(i), Some(j)) = (a, b) else { return false };
-            let (i, j) = (self.links[usize::from(i)], self.links[usize::from(j)]);
+            let (i, j) = (self.links[i], self.links[j]);
             if i.bound.by.name != j.bound.by.name || i.bound.at != j.bound.at { return false };
             a = i.before;
             b = j.before
@@ -601,11 +600,11 @@ impl Work {
         let from = end(&self.m.binds);
         let at = r.links;
         while let Some(i) = at {
-            let l = self.links[usize::from(i)];
+            let l = self.links[i];
             self.m.binds.push(l.bound);
             at = l.before
         };
-        reverse(&mut self.m.binds[usize::from(from.at)..]);
+        reverse(&mut self.m.binds[from.at..]);
         for c in 0..occs.count() {
             if let Pat::Bind(by) = self.cell(r, c) {
                 let at = self.occ(occs, c);
@@ -620,8 +619,7 @@ impl Work {
         let from = end(&self.occs);
         for i in 0..occs.count() {
             if i == c { continue };
-            let o = self.occ(occs, i);
-            self.occs.push(o)
+            self.occs.push(self.occ(occs, i))
         };
         since(&self.occs, from)
     }
@@ -765,7 +763,7 @@ fn unlike(w: &mut Work, rs: Span<Row>) -> Span<Row> with Alloc, Panic {
         w.sums.push(sum);
         w.ends.push(u32::try_from(w.spots.len()).expect("few tests"));
         w.rows.push(r);
-        if w.spots.len() == start && !w.guarded[usize::from(r.arm)] { break }
+        if w.spots.len() == start && !w.guarded[r.arm] { break }
     };
     since(&w.rows, from)
 }
@@ -773,7 +771,7 @@ fn unlike(w: &mut Work, rs: Span<Row>) -> Span<Row> with Alloc, Panic {
 // Whether `r`, of sum `sum`, is like one of `kept` with no guard.
 fn is_again(w: &Work, kept: Span<Row>, r: Row, sum: u64) -> Bool with Panic {
     for &k in rows(&w.rows, kept), &s in &w.sums {
-        if s != sum || w.guarded[usize::from(k.arm)] { continue };
+        if s != sum || w.guarded[k.arm] { continue };
         if equal(&w.m, k.cells, r.cells) { return true }
     };
     false
@@ -784,7 +782,7 @@ fn is_again(w: &Work, kept: Span<Row>, r: Row, sum: u64) -> Bool with Panic {
 fn matrix(w: &mut Work, n: usize, rs: Span<Row>) -> u32 with Alloc, Panic {
     w.ranks.clear();
     w.ranks.resize(n, 0);
-    for s in &w.spots { w.ranks[usize::from(s.at)] = 1 };
+    for s in &w.spots { w.ranks[s.at] = 1 };
     let rank = 0u32;
     for r in &mut w.ranks {
         rank += *r;
@@ -793,9 +791,9 @@ fn matrix(w: &mut Work, n: usize, rs: Span<Row>) -> u32 with Alloc, Panic {
     w.key.clear();
     let from = 0u32;
     for &r in rows(&w.rows, rs), &to in &w.ends {
-        w.key.push((to - from) * 2 + if w.guarded[usize::from(r.arm)] { 1 } else { 0 });
-        for &s in &w.spots[usize::from(from)..usize::from(to)] {
-            w.key.push(w.ranks[usize::from(s.at)]);
+        w.key.push((to - from) * 2 + if w.guarded[r.arm] { 1 } else { 0 });
+        for &s in &w.spots[from..to] {
+            w.key.push(w.ranks[s.at]);
             w.key.push(s.of.0)
         };
         from = to
@@ -891,9 +889,7 @@ fn agree(cx: &Cx, w: &mut Work, ps: &[ResolvedId]) with Alloc, Panic {
         Pat::Struct(_, qs) => for k in 0..qs.count() { agree_part(cx, w, &each, k) },
         Pat::Variant(d, _, _) => for i in 0..cx.prog.variants_of(d).len {
             let own: Buf<ResolvedId> = Buf::new();
-            for &p in &each {
-                if let Pat::Variant(_, j, _) = w.m.pat(p) { if i == j { own.push(p) } }
-            };
+            for &p in &each { if let Pat::Variant(_, j, _) = w.m.pat(p) && i == j { own.push(p) } };
             if own.is_empty() { continue };
             for k in 0..cx.types.tys(cx.prog.variant(d, i).fields).len() {
                 agree_part(cx, w, &own, k)
@@ -943,7 +939,7 @@ fn chain(cx: &Cx, w: &mut Work, occs: Span<OccId>, rs: Span<Row>) -> TreeId with
         };
         let tests = since(&w.m.tests, from);
         let bound = w.bound(r, occs);
-        t = if w.guarded[usize::from(r.arm)] {
+        t = if w.guarded[r.arm] {
             w.tree(Tree::Guard(r.arm, bound, tests, t), ANY)
         } else {
             let then = w.tree(Tree::Leaf(r.arm, bound), ANY);
@@ -1047,7 +1043,7 @@ fn leaf(cx: &Cx, w: &mut Work, occs: Span<OccId>, rs: Span<Row>) -> TreeId with
     let r = w.row(rs, 0);
     w.taken.push(r.from);
     let bound = if w.mode == Reach { Span::none() } else { w.bound(r, occs) };
-    if !w.guarded[usize::from(r.arm)] { return w.tree(Tree::Leaf(r.arm, bound), ANY) };
+    if !w.guarded[r.arm] { return w.tree(Tree::Leaf(r.arm, bound), ANY) };
     let rest = split(cx, w, occs, Span { at: rs.at + 1, len: rs.len - 1 });
     w.tree(Tree::Guard(r.arm, bound, Span::none(), rest), ANY)
 }
@@ -1065,8 +1061,7 @@ fn parts(w: &mut Work, occs: Span<OccId>, rs: Span<Row>, c: usize, n: u32) -> (
             Pat::Struct(_, ps) | Pat::Array(ps) => Fill::of(ps),
             _ => Fill::wild(n),
         };
-        let r = w.replace(r, c, by, at);
-        w.rows.push(r)
+        w.rows.push(w.replace(r, c, by, at))
     };
     let rs = since(&w.rows, from);
     (w.deeper(occs, c, n, 0), rs)
@@ -1088,7 +1083,7 @@ fn slots(w: &mut Work, rs: Span<Row>, c: usize, n: u32, at: OccId) -> Bool with 
             let p = w.id(r, i);
             if p == ANY { continue };
             read = true;
-            if let Pat::Bind(b) = w.m.pat(p) { if name.is_none() { name = Some(b.name) } }
+            if let Pat::Bind(b) = w.m.pat(p) && name.is_none() { name = Some(b.name) }
         };
         let s = if read {
             match name {
@@ -1109,7 +1104,7 @@ fn slots(w: &mut Work, rs: Span<Row>, c: usize, n: u32, at: OccId) -> Bool with 
 fn rebuilds(w: &Work, r: Row, at: OccId) -> Bool with Panic {
     let l = r.links;
     while let Some(i) = l {
-        let k = w.links[usize::from(i)];
+        let k = w.links[i];
         if w.m.within(k.bound.at, at) { return true };
         l = k.before
     };
@@ -1208,8 +1203,7 @@ fn switch(
                 } else {
                     Fill::wild(n)
                 };
-                let r = w.replace(r, c, by, at);
-                w.rows.push(r)
+                w.rows.push(w.replace(r, c, by, at))
             };
             matrix = since(&w.rows, from);
             let same = slots(w, matrix, c, n, at);
@@ -1299,9 +1293,8 @@ fn holding(w: &mut Work, rs: Span<Row>, to: Span<Row>, c: usize, b: Bool) -> Spa
 {
     let from = end(&w.rows);
     for i in 0..rs.count() {
-        if let Pat::Bool(a) = w.cell(w.row(rs, i), c) { if a != b { continue } };
-        let r = w.row(to, i);
-        w.rows.push(r)
+        if let Pat::Bool(a) = w.cell(w.row(rs, i), c) && a != b { continue };
+        w.rows.push(w.row(to, i))
     };
     since(&w.rows, from)
 }
@@ -1426,11 +1419,10 @@ fn ints(
         let rows_from = end(&w.rows);
         for &(_, i) in &takes[from..next] {
             let r = w.row(rs, i);
-            if first.is_none() {
-                if let Pat::Ints { suffix, .. } = w.cell(r, c) { first = Some((i, suffix)) }
+            if first.is_none() && let Pat::Ints { suffix, .. } = w.cell(r, c) {
+                first = Some((i, suffix))
             };
-            let r = w.replace(r, c, Fill::wild(0), at);
-            w.rows.push(r)
+            w.rows.push(w.replace(r, c, Fill::wild(0), at))
         };
         let srs = since(&w.rows, rows_from);
         let Some((first, suffix)) = first else {
@@ -1601,16 +1593,14 @@ fn class(
     for &s in cells, i in 0usize.. {
         let r = w.row(rs, i);
         let Some(s) = s else {
-            let r = w.replace(r, c, Fill::wild(front + back), at);
-            w.rows.push(r);
+            w.rows.push(w.replace(r, c, Fill::wild(front + back), at));
             continue
         };
         let by = elements(s, l) ?? continue;
         let row = w.replace(r, c, by, at);
         for i in 0..s.parts.count() {
             let (b, step) = rows(&w.m.parts, s.parts)[i];
-            let o = w.m.part(at, step);
-            row.links = w.bind(row.links, b, o)
+            row.links = w.bind(row.links, b, w.m.part(at, step))
         };
         if let Some(Some(b)) = s.rest {
             let o = w.m.part(at, Step::Rest(s.prefix.len, s.suffix.len));

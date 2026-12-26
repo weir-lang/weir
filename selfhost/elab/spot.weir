@@ -94,11 +94,11 @@ pub fn spot(cx: &Cx, i: Item, o: Order) -> Option<Spot> with Panic {
         },
         Item::Const(c) => {
             let c = cx.prog.const_of(c);
-            let r = cx.hir.consts[usize::from(c.from)];
+            let r = cx.hir.consts[c.from];
             Some(Spot { ret: r.ty, ..blank(c.file.0, r.whole, named(cx, r.name, r.at)) })
         },
         Item::Limit(l) => {
-            let r = cx.hir.limits[usize::from(cx.prog.limits.at(l).from)];
+            let r = cx.hir.limits[cx.prog.limits.at(l).from];
             Some(blank(o.file, r.whole, named(cx, r.name, r.at)))
         },
         Item::Handler(h) => match cx.prog.handler(h).from {
@@ -110,7 +110,7 @@ pub fn spot(cx: &Cx, i: Item, o: Order) -> Option<Spot> with Panic {
             Some(t) => Some(trait_(cx, cx.prog.effect(e).file.0, t.text)),
             None => built(cx, o),
         },
-        Item::Canon(c) if cx.hir.files[usize::from(o.file)].items.len <= o.item => {
+        Item::Canon(c) if cx.hir.files[o.file].items.len <= o.item => {
             // That a type is `copy` gives, where the type's name is, or a copy's, where its handler is.
             match cx.prog.handler(cx.prog.canon(c).handler).from {
                 HandlerText::Impl(k) if COPY < o.item => Some(impl_(cx, k)),
@@ -125,10 +125,10 @@ pub fn spot(cx: &Cx, i: Item, o: Order) -> Option<Spot> with Panic {
 
 // The item of a file's text that `o` counts.
 fn built(cx: &Cx, o: Order) -> Option<Spot> with Panic {
-    let items = rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items);
+    let items = rows(&cx.hir.items, cx.hir.files[o.file].items);
     Some(match *items.get(usize::from(o.item))? {
         hir::Item::Struct(k) => {
-            let r = cx.hir.structs[usize::from(k)];
+            let r = cx.hir.structs[k];
             Spot {
                 params: r.fields,
                 tparams: r.tparams,
@@ -138,7 +138,7 @@ fn built(cx: &Cx, o: Order) -> Option<Spot> with Panic {
             }
         },
         hir::Item::Enum(k) => {
-            let r = cx.hir.enums[usize::from(k)];
+            let r = cx.hir.enums[k];
             Spot {
                 tparams: r.tparams,
                 variants: r.variants,
@@ -147,7 +147,7 @@ fn built(cx: &Cx, o: Order) -> Option<Spot> with Panic {
             }
         },
         hir::Item::Effect(k) => {
-            let r = cx.hir.effects[usize::from(k)];
+            let r = cx.hir.effects[k];
             Spot {
                 tparams: r.tparams,
                 ops: r.ops,
@@ -180,7 +180,7 @@ fn function(cx: &Cx, file: u32, r: FnRow) -> Spot with Panic {
 }
 
 fn handler(cx: &Cx, file: u32, k: u32) -> Spot with Panic {
-    let r = cx.hir.handlers[usize::from(k)];
+    let r = cx.hir.handlers[k];
     Spot {
         params: r.fields,
         tparams: r.tparams,
@@ -192,7 +192,7 @@ fn handler(cx: &Cx, file: u32, k: u32) -> Spot with Panic {
 }
 
 fn impl_(cx: &Cx, k: u32) -> Spot with Panic {
-    let r = cx.hir.impls[usize::from(k)];
+    let r = cx.hir.impls[k];
     let whole = Extent { lo: r.at, hi: r.end };
     Spot {
         tparams: r.tparams,
@@ -204,7 +204,7 @@ fn impl_(cx: &Cx, k: u32) -> Spot with Panic {
 }
 
 fn trait_(cx: &Cx, file: u32, k: u32) -> Spot with Panic {
-    let r = cx.hir.traits[usize::from(k)];
+    let r = cx.hir.traits[k];
     let name = named(cx, r.name, r.at);
     Spot { tparams: r.tparams, methods: r.methods, consts: r.consts, ..blank(file, r.whole, name) }
 }
@@ -327,10 +327,8 @@ impl Spot {
     // Capability `c` of its row: the atom it is, or the bound that asks for it.
     pub fn cap(self, cx: &Cx, c: CapParam) -> Place with Panic, Placing {
         if let Some(a) = self.atom(cx, c) { return self.at(Extent { lo: a.at, hi: a.end }) };
-        if let Some(&t) = cx.types.tys(c.args).first() {
-            if let Ty::Param(n) = cx.types.get(t) {
-                if let Some(p) = self.trait_bound(cx, n, c.effect) { return p }
-            }
+        if let Some(&t) = cx.types.tys(c.args).first() && let Ty::Param(n) = cx.types.get(t) {
+            if let Some(p) = self.trait_bound(cx, n, c.effect) { return p }
         };
         self.at(self.name)
     }
@@ -403,7 +401,7 @@ impl Spot {
     // The effects that an effect includes.
     pub fn parents(self, cx: &Cx) -> Buf<Place> with Alloc, Panic, Placing {
         let From::Effect(k) = self.from else { return Buf::new() };
-        self.paths(cx, cx.hir.effects[usize::from(k)].parents)
+        self.paths(cx, cx.hir.effects[k].parents)
     }
 
     fn paths(self, cx: &Cx, ps: Span<hir::Path>) -> Buf<Place> with Alloc, Panic, Placing {
@@ -426,7 +424,7 @@ impl Spot {
     pub fn targs(self, cx: &Cx) -> Buf<Place> with Alloc, Panic {
         let out: Buf<Place> = Buf::new();
         let From::Impl(k) = self.from else { return out };
-        if cx.hir.impls[usize::from(k)].alias.is_some() { return out };
+        if cx.hir.impls[k].alias.is_some() { return out };
         for p in rows(&cx.hir.tparams, self.tparams) { out.push(self.at(p.whole)) };
         out
     }
@@ -436,11 +434,11 @@ impl Spot {
         let out: Buf<Place> = Buf::new();
         match self.from {
             From::Handler(k) => {
-                let args = cx.hir.handlers[usize::from(k)].args;
+                let args = cx.hir.handlers[k].args;
                 for &t in rows(&cx.hir.type_lists, args) { out.push(cx.hir.ty_place(t)) }
             },
             From::Impl(k) => {
-                let r = cx.hir.impls[usize::from(k)];
+                let r = cx.hir.impls[k];
                 out.push(cx.hir.ty_place(r.ty));
                 if let Some((_, args)) = r.of {
                     for &t in rows(&cx.hir.type_lists, args) { out.push(cx.hir.ty_place(t)) }
@@ -455,7 +453,7 @@ impl Spot {
     // The trait an `impl` is of, and the named one it is where it names one.
     pub fn canon(self, cx: &Cx) -> (Place, Place) with Panic, Placing {
         let From::Impl(k) = self.from else { return (self.place(), self.place()) };
-        let r = cx.hir.impls[usize::from(k)];
+        let r = cx.hir.impls[k];
         let (of, to) = (r.of.map(|(p, _)| self.path(cx, p)), r.alias.map(|p| self.path(cx, p)));
         (of ?? self.place(), to ?? self.place())
     }

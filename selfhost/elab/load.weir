@@ -4,25 +4,32 @@
 //
 // Where files come from is the entry's to say (`Source`): this module names paths alone.
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::id::{BitSet};
 use std::map::{HashMap};
+use std::set::{HashSet};
 use std::string::{String};
 use std::utf8::{valid_up_to};
-use diag::{Diagnostic, Edit, Fix, FixClass};
-use elab::build::{file};
+use diag::{Diagnostic, Edit, Fix, FixClass, Severity};
+use elab::build::{file, items, lines};
 use elab::build_ty::{At};
 use elab::cx::{Cx};
 use elab::fault::{Rule};
+use elab::given::{given};
 use elab::hir;
 use elab::hir::{FileId, Imported, Path};
 use elab::lazy::{Demand, NAMED};
 use elab::lose::{Lose};
-use elab::name::{Name, NONE, STD};
+use elab::name::{Name, NONE, STD, known_names};
 use elab::naming::{collides, importable, own_place};
+use elab::needed;
+use elab::needed::{Needed};
 use elab::scope::{Module, joined};
 use elab::uses::{import};
 use many::{Many, each_or};
 use place::{Place};
 use refuse::{Refuse, Refusing, refuse_name};
+use surface::kept;
 use surface::own_type::{misformed};
 use surface::parse::{outline, parse};
 use surface::token::{Syntax, Tok};
@@ -71,7 +78,7 @@ handler Unread(faults: &mut Buf<Diagnostic>, file: u32) for Syntax with Alloc {
 
 // Where a package's files are, the name its modules' paths start with, and the packages its
 // manifest's `dep` lines name.
-struct Package {
+pub struct Package {
     // Its directory, ending in `/` or empty.
     dir: Name,
     name: Name,
@@ -81,23 +88,46 @@ struct Package {
 }
 
 // A module asked for: its path, and its text until it is read.
-struct Wanted {
+pub struct Wanted {
     path: Name,
     // Its path in its package.
     stem: Name,
     package: usize,
     src: Buf<u8>,
-    // Its tree, where it was read ahead (`parses`).
+    // Its tree, where it was read ahead (`parses`), is kept beside the file (`outlined`) or waits to be
+    // built (`build_reached`).
     parsed: Option<Parsed>,
+    // Whether it is known to have no mistake.
+    sound: Bool,
 }
 
-struct Parsed {
-    tree: Tree,
+pub struct Parsed {
+    pub tree: Tree,
     // What the surface reader finds wrong in it.
-    faults: Buf<Diagnostic>,
+    pub faults: Buf<Diagnostic>,
+    // Whether the bodies are left unread in a file that is not std's.
+    pub outlined: Bool,
 }
 
-struct Loading {
+// How a file is read: all of it; that of std, which has no mistake, with each body left until it is
+// lowered; the same of another, where its heads have none.
+pub enum Reading: forget copy {
+    Whole,
+    Std,
+    Heads,
+}
+
+impl Clone for Package = DeriveClone;
+
+// Of a module that is read, whose text is with the program's.
+impl Clone for Wanted {
+    fn clone(&self) -> Wanted with Alloc {
+        let (path, stem, package) = (self.path, self.stem, self.package);
+        Wanted { path, stem, package, src: Buf::new(), parsed: None, sound: self.sound }
+    }
+}
+
+pub struct Loading {
     packages: Buf<Package>,
     // In the order asked for, which is the order of the files.
     wanted: Buf<Wanted>,
@@ -111,6 +141,59 @@ struct Loading {
     // Why the module last asked for is not there, but that it has no file.
     why: Option<String>,
     demand: Demand,
+    // The file being read, and each file with one that it names, by their places in `wanted`.
+    reader: Option<u32>,
+    names: Buf<(u32, u32)>,
+    // Whether std's files may have their trees beside them: until the first that has none.
+    kept: Bool,
+    // Where of std only what is reached is built: how that is found, and std's files read so far, by
+    // their places in `wanted`, which are built once all are.
+    needed: Option<Needed>,
+    later: Buf<u32>,
+    // Of a program that but for these files has no mistake, those.
+    edited: Option<HashSet<Buf<u8>>>,
+}
+
+impl Clone for Loading = DeriveClone;
+
+impl Loading {
+    // Nothing asked for, std's package known.
+    fn new(cx: &mut Cx) -> Loading with Alloc, Panic {
+        let l = Loading {
+            packages: Buf::new(),
+            wanted: Buf::new(),
+            named: HashMap::new(),
+            implied: Buf::new(),
+            bare: Buf::new(),
+            why: None,
+            demand: Demand::new(),
+            reader: None,
+            names: Buf::new(),
+            kept: true,
+            needed: None,
+            later: Buf::new(),
+            edited: None,
+        };
+        l.packages.push(Package {
+            dir: cx.names.of(b"std/"),
+            name: STD,
+            deps: Buf::new(),
+            unsafes: Buf::new(),
+        });
+        l
+    }
+
+    // The files that the entry names, itself or through another.
+    fn used(&self) -> BitSet<u32> with Alloc {
+        let out: BitSet<u32> = BitSet::new();
+        let left: Buf<u32> = Buf::new();
+        left.push(0);
+        while let Some(f) = left.pop() {
+            if !out.insert(f) { continue };
+            for &(by, of) in &self.names { if by == f { left.push(of) } }
+        };
+        out
+    }
 }
 
 // The places in `Loading::packages` of std and of the entry's package.
@@ -194,8 +277,48 @@ pub const MODULES: [Str; 70] = [
     "wire",
 ];
 
-// Reads the program whose entry is the file at `path`.
-pub fn load(cx: &mut Cx, path: &[u8]) with
+// Has the new context `cx` hold the prelude and the modules of std that every program loads, and its
+// `modules`, so that a copy of it (`Cx::twin`) reads a program that uses those without reading them
+// again. The entry has the first place, which waits for it.
+pub fn begin(cx: &mut Cx, modules: &[Str]) with Alloc portable, Panic, Refuse, Lose, Source {
+    given(cx);
+    let l = Loading::new(cx);
+    cx.scopes.add_module(Module {
+        path: NONE,
+        package: NONE,
+        std: false,
+        implied: false,
+        denied: NONE,
+    });
+    cx.hir.files.push(hir::File { uses: Span::none(), items: Span::none() });
+    cx.hir.sources.add(String::new(), Buf::new(), false);
+    l.wanted.push(Wanted {
+        path: NONE,
+        stem: NONE,
+        package: OWN,
+        src: Buf::new(),
+        parsed: None,
+        sound: false,
+    });
+    imply(cx, &mut l, false);
+    for m in modules {
+        want(cx, &mut l, STD_AT, m.as_bytes());
+    };
+    let next = 1usize;
+    loop {
+        while next < l.wanted.len() {
+            read_file(cx, &mut l, next, false);
+            next += 1
+        };
+        if !follow_lines(cx, &mut l) { break }
+    };
+    l.implied.clear();
+    cx.begun = Some(l)
+}
+
+// Reads the program whose entry is the file at `path`; what it asks of std by the names it writes.
+// `edited`, where it is given: the files that may have a mistake.
+pub fn load(cx: &mut Cx, path: &[u8], edited: Option<HashSet<Buf<u8>>>) -> Demand with
     Many,
     Lock portable,
     Alloc portable,
@@ -204,21 +327,10 @@ pub fn load(cx: &mut Cx, path: &[u8]) with
     Lose,
     Source,
 {
-    let l = Loading {
-        packages: Buf::new(),
-        wanted: Buf::new(),
-        named: HashMap::new(),
-        implied: Buf::new(),
-        bare: Buf::new(),
-        why: None,
-        demand: Demand::new(),
-    };
-    l.packages.push(Package {
-        dir: cx.names.of(b"std/"),
-        name: STD,
-        deps: Buf::new(),
-        unsafes: Buf::new(),
-    });
+    let l = cx.begun.take() ?? Loading::new(cx);
+    // How many places there are from `begin`.
+    let begun = l.wanted.len();
+    l.edited = edited;
     if package_of(cx, &mut l, path).is_none() {
         // A file in none is beside its own modules, whose paths no package's name starts.
         let end = path.iter().rposition(|c| *c == b'/');
@@ -227,6 +339,20 @@ pub fn load(cx: &mut Cx, path: &[u8]) with
     };
     // An entry of std itself sees all of it.
     let in_std = l.packages[OWN].name == STD;
+    if in_std { l.kept = false };
+    if in_std && begun != 0 {
+        let on = cx.uses.on;
+        *cx = Cx::new();
+        cx.uses.on = on;
+        given(cx);
+        let Loading { edited, .. } = l;
+        return load(cx, path, edited)
+    };
+    // What `begin` read is built whole.
+    if cx.brief && !in_std && begun == 0 {
+        let file: Buf<u8> = Buf::new();
+        if read(needed::FILE.as_bytes(), &mut file) { l.needed = Some(Needed::new(file)) }
+    };
     let from = cx.names.text(l.packages[OWN].dir).len();
     let Some(stem) = path[from..].strip_suffix(b".weir") else {
         refuse_name("a program that is no `.weir` file,", path, b"")
@@ -241,45 +367,98 @@ pub fn load(cx: &mut Cx, path: &[u8]) with
         cx.fault(Rule::Module, Place { file: 0, lo: 0, hi: 0 }, &text)
     };
     if !want(cx, &mut l, OWN, &stem) { refuse_name("a program with no file,", path, b"") };
+    if begun != 0 {
+        // It has the place that waited.
+        let _ = l.wanted.swap_remove(0);
+        for (_, k) in l.named.iter_mut() { if usize::from(*k) == begun { *k = 0 } }
+    };
     let next = 0usize;
-    // How many modules the program names, once they are read.
-    let named: Option<usize> = None;
+    let implied = false;
     loop {
         while next < l.wanted.len() {
             // Those that the modules read so far use, once it is their turn.
-            if l.wanted[next].parsed.is_none() && next + 1 < l.wanted.len() && 1 < width() {
-                parses(&mut l, next, in_std)
-            };
+            let unread = l.wanted[next..].iter().filter(|w| w.parsed.is_none()).count();
+            let ahead = l.wanted[next].parsed.is_none() && 1 < unread && 1 < width();
+            if ahead && (next != 0 || begun == 0) { parses(cx, &mut l, next, in_std) };
             read_file(cx, &mut l, next, in_std);
-            next += 1
+            next = if next == 0 { begun.max(1) } else { next + 1 }
         };
-        if named.is_none() {
-            named = Some(l.wanted.len());
+        // What the program does not name is loaded once all it names is.
+        if !implied {
+            implied = true;
             imply(cx, &mut l, in_std);
             continue
         };
         if !follow_lines(cx, &mut l) { break }
     };
+    build_reached(cx, &mut l);
     for (path, k) in &l.named { cx.scopes.name_module(*path, FileId(*k)) };
+    let used = l.used();
     for w in &l.wanted, k in 0u32.. {
-        if k != 0 && ((named ?? 0) <= usize::from(k) || l.implied.contains(&w.path)) {
+        if k != 0 && (!used.contains(k) || l.implied.contains(&w.path)) {
             cx.scopes.imply(FileId(k))
         }
     };
-    l.demand.leave_out(cx)
+    l.demand.leave_out(cx);
+    let Loading { demand, .. } = l;
+    demand
 }
 
-// The tree of `src`, file `file`: of a file of `std`, but for the bodies, each read when it is lowered
-// (elab::build::text).
-fn parsed(src: &[u8], file: u32, std: Bool) -> Parsed with Alloc, Panic {
+// Builds the files of std read so far, but for the functions that the program reaches by no name.
+fn build_reached(cx: &mut Cx, l: &mut Loading) with Refusing, Lose {
+    let Some(n) = l.needed.take() else { return };
+    n.asked(known_names());
+    for w in l.demand.said().iter() { n.says(cx.names.text(w)) };
+    let of: Buf<Option<Buf<u32>>> = Buf::new();
+    for &k in &l.later { of.push(n.loads(cx.names.text(l.wanted[k].stem))) };
+    n.settle();
+    for (&k, names) in l.later.iter().zip(of.iter()) {
+        let Some(Parsed { tree, .. }) = l.wanted[k].parsed.take() else { continue };
+        cx.turn(l.wanted[k].path, FileId(k));
+        cx.spared = names.as_ref().map(|names| (names.iter().map(|k| !n.keeps(*k)).collect(), 0));
+        let src = cx.hir.sources.take(k);
+        let items = items(cx, &At { tree: &tree, src: &src, file: k });
+        cx.hir.sources.give(k, src);
+        cx.hir.files[k].items = items
+    };
+    cx.spared = None
+}
+
+// The tree of `src`, file `file`: `how` it is read says whether the bodies are, or each when it is
+// lowered (elab::build::text).
+pub fn parsed(src: &[u8], file: u32, how: Reading) -> Parsed with Alloc, Panic {
     let faults: Buf<Diagnostic> = Buf::new();
-    let tree = with Unread(&mut faults, file) { if std { outline(src) } else { parse(src) } };
-    if !std && faults.is_empty() { with Unread(&mut faults, file) { misformed(&tree, src) } };
-    Parsed { tree, faults }
+    let sound = how is Std;
+    if sound || how is Heads && src.find(b"__").is_none() {
+        let tree = with Unread(&mut faults, file) { outline(src) };
+        if sound || faults.is_empty() { return Parsed { tree, faults, outlined: !sound } };
+        faults.clear()
+    };
+    let tree = with Unread(&mut faults, file) { parse(src) };
+    if faults.is_empty() { with Unread(&mut faults, file) { misformed(&tree, src) } };
+    Parsed { tree, faults, outlined: false }
+}
+
+// How the `k`th module, of std or not, is read.
+fn reading(cx: &Cx, l: &Loading, std: Bool, k: usize) -> Reading with Panic {
+    if std { Std } else if cx.lone && k != 0 || l.wanted[k].sound { Heads } else { Whole }
+}
+
+// The tree beside the file of std at `path`, where a `weir` of one file has it (surface/kept.weir).
+fn outlined(l: &mut Loading, path: &[u8]) -> Option<Parsed> with Alloc, Panic, Source {
+    if !l.kept { return None };
+    let (at, bytes): (Buf<u8>, Buf<u8>) = (Buf::from_slice(path), Buf::new());
+    at.extend_from_str(".tree");
+    if !read(&at, &mut bytes) {
+        l.kept = false;
+        return None
+    };
+    if bytes.is_empty() { return None };
+    Some(Parsed { tree: kept::of(&bytes), faults: Buf::new(), outlined: false })
 }
 
 // Parses the modules wanted from the `next`th on, several at once: a file is parsed for itself alone.
-fn parses(l: &mut Loading, next: usize, in_std: Bool) with
+fn parses(cx: &Cx, l: &mut Loading, next: usize, in_std: Bool) with
     Many,
     Lock portable,
     Alloc portable,
@@ -294,7 +473,7 @@ fn parses(l: &mut Loading, next: usize, in_std: Bool) with
                 parsed(
                     &w.src,
                     (next + i).wrap::<u32>(),
-                    l.packages[w.package].name == STD && !in_std,
+                    reading(cx, l, l.packages[w.package].name == STD && !in_std, next + i),
                 ),
             )
         })
@@ -319,7 +498,7 @@ fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with Refusing
     let std = of == STD && !in_std;
     let free = of == NONE || of == STD || l.packages[package].unsafes.contains(&stem);
     let denied = if free { NONE } else { stem };
-    let f = cx.scopes.add_module(Module { path, package: of, std, implied: false, denied });
+    let f = cx.scopes.place(k, Module { path, package: of, std, implied: false, denied });
     for d in &l.packages[package].deps { cx.scopes.add_root(f, d.0, l.packages[d.1].name) };
     if package != OWN && of != STD && of != NONE {
         let at: Buf<u8> = Buf::from_slice(cx.names.text(l.packages[package].dir));
@@ -331,21 +510,31 @@ fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with Refusing
     cx.here.unit = path;
     cx.here.file = f;
     let found = cx.faults.len();
-    let Parsed { tree, faults } = l.wanted[k].parsed.take() ?? parsed(&src, f.0, std);
+    let how = reading(cx, l, std, k);
+    let Parsed { tree, faults, outlined } = l.wanted[k].parsed.take() ?? parsed(&src, f.0, how);
     cx.faults.append(&mut faults);
     if cx.faults.len() != found {
         // Nothing of it is read: what follows a mistake may be text that is no code.
         cx.hir.files.push(hir::File { uses: Span::none(), items: Span::none() });
+        cx.hir.settles(k);
         keep(cx, l, package, stem, src);
         return
     };
     let a = At { tree: &tree, src: &src, file: f.0 };
-    if !std && of != STD && !names_free(cx, &a) {
+    if !outlined && of != STD && !names_free(cx, &a) {
         cx.hir.files.push(hir::File { uses: Span::none(), items: Span::none() });
+        cx.hir.settles(k);
         keep(cx, l, package, stem, src);
         return
     };
-    file(cx, &a);
+    let later = std && l.needed.is_some();
+    if later {
+        let uses = lines(cx, &a);
+        cx.hir.files.push(hir::File { uses, items: Span::none() })
+    } else {
+        file(cx, &a)
+    };
+    cx.hir.settles(k);
     let uses = cx.hir.files[k].uses;
     // Each path as it is written.
     let written: Buf<Path> = Buf::new();
@@ -354,8 +543,9 @@ fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with Refusing
         cx.hir.uses[i].path = rooted(cx, l, package, cx.hir.uses[i].path)
     };
     let (first, paths) = (l.demand.waiting.len(), l.demand.paths.len());
+    l.reader = Some(f.0);
     if of != STD {
-        l.demand.read(cx, &a)
+        l.demand.read(cx, &a, outlined)
     } else if !in_std {
         let module: Buf<u8> = Buf::from_slice(cx.names.text(stem));
         l.demand.read_std(cx, &a, f, &module)
@@ -366,11 +556,12 @@ fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with Refusing
         let waits = of == STD
             && segs.len() == 2
             && l.demand.waiting[first..].iter().any(|w| w.module == segs[1]);
-        if waits || want_path(cx, l, package, &segs) { continue };
+        let to = reached(cx, l, package, written[i]);
+        if waits || want_path(cx, l, to, &segs) { continue };
         // Of `use a::b;`, the module `a`, whose item `b` is.
         let above = &segs[..segs.len() - 1];
         let one = u.what is Imported::Module(_);
-        if one && want_path(cx, l, package, above) { continue };
+        if one && want_path(cx, l, to, above) { continue };
         // Of `use a::b;`, `b` is an item where no file is `a::b`.
         let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, written[i].segs));
         if one && 1 < segs.len() {
@@ -385,12 +576,18 @@ fn read_file(cx: &mut Cx, l: &mut Loading, k: usize, in_std: Bool) with Refusing
         let segs: Buf<Name> = Buf::from_slice(l.demand.segs(l.demand.paths[i]));
         if segs[0] != STD && !l.packages[package].deps.iter().any(|d| d.0 == segs[0]) { continue };
         let p = cx.hir.path(&segs, 0);
+        let to = reached(cx, l, package, p);
         let p = rooted(cx, l, package, p);
         let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
         let n = segs.len() - 1;
-        while 1 < n && !want_path(cx, l, package, &segs[..n]) { n -= 1 }
+        while 1 < n && !want_path(cx, l, to, &segs[..n]) { n -= 1 }
     };
-    keep(cx, l, package, stem, src)
+    l.reader = None;
+    keep(cx, l, package, stem, src);
+    if later {
+        l.wanted[k].parsed = Some(Parsed { tree, faults: Buf::new(), outlined: false });
+        l.later.push(f.0)
+    }
 }
 
 // Tells of each identifier of a file that a name elaboration makes could be; `true` where there is
@@ -412,6 +609,11 @@ fn names_free(cx: &mut Cx, a: &At) -> Bool with Alloc, Panic {
     free
 }
 
+// The directory of package `k`, as a message names it.
+fn shown_dir(cx: &Cx, l: &Loading, k: usize) -> String with Alloc, Panic {
+    String::from_fmt(f"{cx.under}{cx.names.text(l.packages[k].dir)}")
+}
+
 // Why `use` path `segs` of a file of package `from`, as written, loads nothing.
 fn missing(cx: &mut Cx, l: &mut Loading, from: usize, segs: &[Name]) -> String with
     Alloc,
@@ -431,7 +633,7 @@ fn missing(cx: &mut Cx, l: &mut Loading, from: usize, segs: &[Name]) -> String w
     };
     let first = String::from_utf8_lossy(cx.names.text(segs[0]));
     let of = String::from_utf8_lossy(cx.names.text(l.packages[from].name));
-    let dir = String::from_utf8_lossy(cx.names.text(l.packages[from].dir));
+    let dir = shown_dir(cx, l, from);
     let dep = l.packages[from].deps.iter().find(|d| d.0 == segs[0]).map(|d| d.1);
     if let Some(d) = dep {
         if segs.len() == 1 {
@@ -440,7 +642,7 @@ fn missing(cx: &mut Cx, l: &mut Loading, from: usize, segs: &[Name]) -> String w
             )
         };
         let rest = String::from_utf8_lossy(&stem.as_bytes()[first.byte_len() + 1..]);
-        let dir = String::from_utf8_lossy(cx.names.text(l.packages[d].dir));
+        let dir = shown_dir(cx, l, d);
         return String::from_fmt(f"cannot load module `{key}` ({dir}{rest}.weir)")
     };
     if segs[0] == STD {
@@ -449,12 +651,10 @@ fn missing(cx: &mut Cx, l: &mut Loading, from: usize, segs: &[Name]) -> String w
         );
         return String::from_fmt(f"cannot load module `{key}` (<std>/{rest}.weir)")
     };
-    if !of.is_empty() {
-        if let Some((name, at)) = sibling(cx, l, from, segs[0]) {
-            return String::from_fmt(
-                f"`{key}` names no file of package `{of}`, and `{first}` is no dependency of it; package `{name}` is at `{at}`: add `dep {first} path {at}` to `{of}`'s weir.pkg",
-            )
-        };
+    if !of.is_empty() && let Some((name, at)) = sibling(cx, l, from, segs[0]) {
+        return String::from_fmt(
+            f"`{key}` names no file of package `{of}`, and `{first}` is no dependency of it; package `{name}` is at `{at}`: add `dep {first} path {at}` to `{of}`'s weir.pkg",
+        )
     };
     String::from_fmt(f"cannot load module `{key}` ({dir}{stem}.weir)")
 }
@@ -493,7 +693,7 @@ fn is_module_path(stem: &[u8]) -> Bool {
 fn no_module_path(cx: &Cx, l: &Loading, k: usize, stem: &[u8]) -> String with Alloc, Panic {
     let of = String::from_utf8_lossy(cx.names.text(l.packages[k].name));
     let at = String::from_utf8_lossy(stem);
-    let dir = String::from_utf8_lossy(cx.names.text(l.packages[k].dir));
+    let dir = shown_dir(cx, l, k);
     String::from_fmt(
         f"`{dir}{at}.weir` is at `{at}` in package `{of}`, which is not a module path: each directory and the file stem must be an identifier without `__`",
     )
@@ -509,7 +709,7 @@ fn keep(cx: &mut Cx, l: &Loading, k: usize, stem: Name, src: Buf<u8>) with Alloc
     };
     name.push_utf8_lossy(cx.names.text(stem));
     name.push_str(".weir");
-    cx.hir.sources.add(name, src, std);
+    cx.hir.sources.place(cx.here.file.0, name, src, std)
 }
 
 // `use` path `p` of a file of package `from`, from the root of the package it is in, whose name
@@ -528,17 +728,21 @@ fn rooted(cx: &mut Cx, l: &Loading, from: usize, p: Path) -> Path with Alloc, Pa
     cx.hir.path(&segs, p.at)
 }
 
-// Asks for the module `segs`, a path from the root of a package that one of `from` reaches; `true`
-// when there is one.
-fn want_path(cx: &mut Cx, l: &mut Loading, from: usize, segs: &[Name]) -> Bool with
+// The package that `p`, as a file of package `from` writes it, is a path in: two of one name are told
+// apart by what its manifest calls each.
+fn reached(cx: &Cx, l: &Loading, from: usize, p: Path) -> usize with Panic {
+    let first = rows(&cx.hir.names, p.segs)[0];
+    for d in &l.packages[from].deps { if d.0 == first { return d.1 } };
+    if first == STD { STD_AT } else { from }
+}
+
+// Asks for the module `segs`, a path from the root of package `k`; `true` when there is one.
+fn want_path(cx: &mut Cx, l: &mut Loading, k: usize, segs: &[Name]) -> Bool with
     Alloc,
     Panic,
     Source,
 {
     if segs.is_empty() { return false };
-    let k = from;
-    if segs[0] == STD { k = STD_AT };
-    for d in &l.packages[from].deps { if l.packages[d.1].name == segs[0] { k = d.1 } };
     let rest = if l.packages[k].name == NONE { segs } else { &segs[1..] };
     if rest.is_empty() { return false };
     let stem: Buf<u8> = Buf::new();
@@ -557,7 +761,10 @@ fn want(cx: &mut Cx, l: &mut Loading, k: usize, stem: &[u8]) -> Bool with Alloc,
     at.extend_from_slice(stem);
     let end = at.len();
     at.extend_from_str(".weir");
-    if let Some(&i) = l.named.get(&written) { return is_same(cx, l, usize::from(i), written, &at) };
+    if let Some(&i) = l.named.get(&written) {
+        if let Some(by) = l.reader { l.names.push((by, i)) };
+        return is_same(cx, l, usize::from(i), written, &at)
+    };
     let src: Buf<u8> = Buf::new();
     if !read(&at, &mut src) { return false };
     // A package reaches another's files through its `dep` line alone.
@@ -570,13 +777,11 @@ fn want(cx: &mut Cx, l: &mut Loading, k: usize, stem: &[u8]) -> Bool with Alloc,
     };
     // One named from outside every package is in the package it is a file of.
     let (path, stem) = (written, cx.names.of(stem));
-    if l.packages[k].name == NONE {
-        if let Some(p) = package_of(cx, l, &at) {
-            let under = &at[cx.names.text(l.packages[p].dir).len()..end];
-            k = p;
-            path = module_path(cx, l, p, under);
-            stem = cx.names.of(under)
-        }
+    if l.packages[k].name == NONE && let Some(p) = package_of(cx, l, &at) {
+        let under = &at[cx.names.text(l.packages[p].dir).len()..end];
+        k = p;
+        path = module_path(cx, l, p, under);
+        stem = cx.names.of(under)
     };
     let i = l.named.get(&path).copied();
     if let Some(i) = i {
@@ -585,11 +790,15 @@ fn want(cx: &mut Cx, l: &mut Loading, k: usize, stem: &[u8]) -> Bool with Alloc,
     };
     if i.is_none() {
         i = Some(u32::try_from(l.wanted.len()).expect("few files"));
-        l.wanted.push(Wanted { path, stem, package: k, src, parsed: None })
+        let parsed = if k == STD_AT { outlined(l, &at) } else { None };
+        let sound = l.edited.as_ref().is_some_and(|e| !e.contains_view(at.as_slice()));
+        l.wanted.push(Wanted { path, stem, package: k, src, parsed, sound })
     };
+    let i = i.expect("its place");
     for n in [written, path] {
-        l.named.insert(n, i.expect("its place"));
+        l.named.insert(n, i);
     };
+    if let Some(by) = l.reader { l.names.push((by, i)) };
     true
 }
 
@@ -602,9 +811,7 @@ fn is_same(cx: &mut Cx, l: &mut Loading, i: usize, path: Name, at: &[u8]) -> Boo
     // An entry of std's own package is the file its other modules name, by another directory.
     if l.packages[w.package].name == STD { return true };
     let is_std = w.package == STD_AT;
-    let first = String::from_utf8_lossy(
-        if is_std { b"<std>/" } else { cx.names.text(l.packages[w.package].dir) },
-    );
+    let first = if is_std { String::from_str("<std>/") } else { shown_dir(cx, l, w.package) };
     first.push_utf8_lossy(cx.names.text(w.stem));
     first.push_str(".weir");
     let of = cx.names.text(l.packages[w.package].dir);
@@ -620,7 +827,7 @@ fn is_same(cx: &mut Cx, l: &mut Loading, i: usize, path: Name, at: &[u8]) -> Boo
         text.push_utf8_lossy(&whole[k..k + n]);
         k += n + 2
     };
-    let second = String::from_utf8_lossy(at);
+    let second = String::from_fmt(f"{cx.under}{at}");
     l.why = Some(String::from_fmt(f"`{first}` and `{second}` are both module `{text}`"));
     false
 }
@@ -631,9 +838,8 @@ fn foreign(cx: &Cx, l: &Loading, k: usize, of: usize, at: &[u8]) -> String with 
     let to = cx.names.text(l.packages[of].dir);
     let to = to.strip_prefix(own) ?? to;
     let to = String::from_utf8_lossy(to.strip_suffix(b"/") ?? to);
-    let (file, name) = (String::from_utf8_lossy(at), String::from_utf8_lossy(
-        cx.names.text(l.packages[of].name),
-    ));
+    let name = String::from_utf8_lossy(cx.names.text(l.packages[of].name));
+    let file = String::from_fmt(f"{cx.under}{at}");
     let own = String::from_utf8_lossy(cx.names.text(l.packages[k].name));
     String::from_fmt(
         f"`{file}` is in package `{name}`, which package `{own}` reaches only as a dependency: add `dep {name} path {to}` to its weir.pkg",
@@ -654,18 +860,46 @@ fn imply(cx: &mut Cx, l: &mut Loading, in_std: Bool) with Alloc, Panic, Source {
     // `bytes` comes after the rest, which an entry of std prints in this order.
     let bytes = false;
     for m in &NAMED {
-        let at: Buf<u8> = Buf::from_slice(b"std/");
-        at.extend_from_str(*m);
-        at.extend_from_str(".iface");
-        let iface: Buf<u8> = Buf::new();
-        read(&at, &mut iface);
-        let named = in_std || l.demand.names_one(cx, *m, &iface);
+        let named = in_std || l.demand.names_one(cx, *m, &interface(*m));
         if *m == "bytes" { bytes = named } else { want_implied(cx, l, *m, named) }
     };
     for m in &ALWAYS { want_implied(cx, l, *m, true) };
     want_implied(cx, l, "string", in_std || l.demand.formats);
     want_implied(cx, l, "bytes", bytes);
     if l.demand.shows { want_implied(cx, l, "debug", true) }
+}
+
+// The text of what std's module `m` publishes.
+fn interface(m: Str) -> Buf<u8> with Alloc, Source {
+    let at: Buf<u8> = Buf::from_slice(b"std/");
+    at.extend_from_str(m);
+    at.extend_from_str(".iface");
+    let iface: Buf<u8> = Buf::new();
+    read(&at, &mut iface);
+    iface
+}
+
+// Whether the text that `a` is of, a later one of a file of the program that `load` answered `demand`
+// for, asks of std for more than was loaded.
+pub fn asks_more(cx: &mut Cx, demand: &mut Demand, a: &At) -> Bool with Alloc, Panic, Source {
+    let before = demand.mark();
+    demand.read(cx, a, false);
+    let more = {
+        let has = |cx: &mut Cx, m: Str| {
+            let path = cx.names.joined(STD, cx.names.of(m.as_bytes()));
+            cx.scopes.module_at(path).is_some()
+        };
+        let more = demand.names_path(before)
+            || demand.formats && !has(cx, "string")
+            || demand.shows && !has(cx, "debug");
+        for m in &NAMED {
+            if !more && !has(cx, *m) { more = demand.names_one(cx, *m, &interface(*m)) }
+        };
+        for i in 0..demand.waiting.len() { more = more || demand.reaches(cx, i) };
+        more
+    };
+    demand.cut(before);
+    more
 }
 
 // Asks for std's `module` when it is `needed`; one a `use` asked for is implied all the same.
@@ -797,6 +1031,7 @@ struct Bound {
 
 // Resolves every `use` line, once each file's items are declared (elab::sig).
 pub fn uses(cx: &mut Cx) with Alloc, Panic {
+    let before = cx.faults.len();
     for f in 0..cx.hir.files.len() {
         let id = FileId(u32::try_from(f).expect("a program has fewer than 2^32 files"));
         cx.turn(NONE, id);
@@ -860,7 +1095,8 @@ pub fn uses(cx: &mut Cx) with Alloc, Panic {
                 },
             }
         }
-    }
+    };
+    cx.astray = cx.faults[before..].iter().any(|d| d.severity == Severity::Error)
 }
 
 // The last place in `line` past the start of `from` that spells `n`.
@@ -884,8 +1120,10 @@ fn takes(
     of: (Name, Place),
     into: (Name, Place),
 ) -> Bool with Alloc, Panic {
+    let had = cx.faults.len();
     if !importable(cx, m, of.0, of.1) { return false };
     let (bound, to) = into;
+    if had < cx.faults.len() { cx.scopes.keep(f, bound) };
     if let Some(i) = cx.scopes.declared_in(f, bound) {
         // Which of the two the program means by the name is not known.
         cx.prog.blame(i);

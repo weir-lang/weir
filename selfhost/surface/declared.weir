@@ -1,0 +1,227 @@
+// What a file declares, apart from what the bodies of its functions do: its tokens but for those of
+// the bodies, blanks and comments in neither. Where two texts of a file declare the same, what was
+// found of the declarations of one holds of the other, each place moved.
+use std::buf::{Buf};
+use std::cmp::{Hasher};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert_eq};
+use surface::parse::{parse};
+use surface::token::{Ident, Kw, Syntax};
+use surface::tree::{Id, Kind, Tree};
+use surface::word::{Word};
+
+// The body of a function or of a method.
+pub struct Body: copy {
+    // Its bytes, the braces among them.
+    pub lo: u32,
+    pub hi: u32,
+    // Where the name of its function starts.
+    pub name: u32,
+    // How many tokens are declared before it.
+    pub before: usize,
+    // How many of the function's parameters a pattern takes apart.
+    pub opened: u32,
+    // Whether it declares a `const`, which is an item of the file.
+    pub declares: Bool,
+}
+
+pub struct Declared {
+    // The bytes of each token outside the bodies.
+    pub tokens: Buf<(u32, u32)>,
+    pub bodies: Buf<Body>,
+}
+
+impl Declared {
+    // Of the file that `tree` is of.
+    pub fn of(tree: &Tree) -> Declared with Alloc, Panic {
+        let d = Declared { tokens: Buf::new(), bodies: Buf::new() };
+        // The functions whose bodies are ahead, the next last.
+        let ahead: Buf<Id> = Buf::new();
+        for i in tree.nodes(tree.root()) {
+            if tree.is(i, Kind::Impl) {
+                for m in tree.nodes(i) { if tree.is(m, Kind::ImplMethod) { ahead.push(m) } }
+            } else if tree.is(i, Kind::Fn) {
+                ahead.push(i)
+            }
+        };
+        ahead.reverse();
+        // The end of the body the tokens are in.
+        let past = 0u32;
+        for t in tree.leaves(tree.root()) {
+            if t.0 < past || tree.tok(t).is_some_and(|t| t.is_trivia()) { continue };
+            while let Some(&f) = ahead.last() {
+                // One that `builtin` declares has none.
+                let Some(b) = tree.child(f, Kind::Block) else {
+                    ahead.pop();
+                    continue
+                };
+                if t.0 < b.0 { break };
+                ahead.pop();
+                past = tree.end(b).0;
+                d.bodies.push(body(tree, f, b, d.tokens.len()))
+            };
+            if past <= t.0 { d.tokens.push((tree.lo(t), tree.hi(t))) }
+        };
+        d
+    }
+
+    // Whether `self`, of the text `a`, declares what `other`, of the text `b`, does.
+    pub fn is_same(&self, a: &[u8], other: &Declared, b: &[u8]) -> Bool with Panic {
+        if self.tokens.len() != other.tokens.len() || self.bodies.len() != other.bodies.len() {
+            return false
+        };
+        for x in &self.bodies, y in &other.bodies { if x.before != y.before { return false } };
+        for &x in &self.tokens, &y in &other.tokens { if cut(a, x) != cut(b, y) { return false } };
+        true
+    }
+}
+
+// A number that says what other modules read of the file that `tree` is of: every token of it but
+// those of the bodies of the functions that they know by an entry of theirs, the `pub` ones and the
+// methods of a trait's `impl`, and of those that nothing else they read names. One that a handler's
+// clause or a `const` calls is read with them.
+pub fn outward(tree: &Tree, src: &[u8]) -> u64 with Alloc, Panic {
+    let left: Buf<Left> = Buf::new();
+    for i in tree.nodes(tree.root()) {
+        if !tree.is(i, Kind::Impl) {
+            leaves_body(tree, i, false, &mut left);
+            continue
+        };
+        let of_trait = tree.child(i, Kind::ImplTrait).is_some();
+        for c in tree.nodes(i) { leaves_body(tree, c, of_trait, &mut left) }
+    };
+    let named: HashSet<&[u8]> = HashSet::new();
+    let of = |t: Id| (tree.lo(t), tree.hi(t));
+    let next = 0usize;
+    for t in tree.leaves(tree.root()) {
+        while next < left.len() && left[next].to <= t.0 { next += 1 };
+        // The name that a function has where it is declared is no use of it.
+        if next < left.len() && (left[next].body.0 <= t.0 || left[next].name == Some(of(t))) {
+            continue
+        };
+        if tree.tok(t) is Some(Ident(_)) {
+            named.insert(cut(src, of(t)));
+        }
+    };
+    let grows = true;
+    while grows {
+        grows = false;
+        for f in &mut left {
+            let Some(name) = f.name else { continue };
+            if f.read || !named.contains(&cut(src, name)) { continue };
+            f.read = true;
+            grows = true;
+            for t in tree.leaves(f.body) {
+                if tree.tok(t) is Some(Ident(_)) {
+                    named.insert(cut(src, of(t)));
+                }
+            }
+        }
+    };
+    let h = Hasher::new();
+    next = 0;
+    for t in tree.leaves(tree.root()) {
+        while next < left.len() && left[next].to <= t.0 { next += 1 };
+        if next < left.len() && left[next].body.0 <= t.0 && !left[next].read { continue };
+        if tree.tok(t).is_some_and(|t| t.is_trivia()) { continue };
+        h.write_bytes(cut(src, of(t)));
+        h.write_u64(1)
+    };
+    h.finish()
+}
+
+// The body of a function, which others do not read unless they read what names it.
+struct Left {
+    body: Id,
+    // What follows it.
+    to: u32,
+    // The bytes of the function's name; of one that they know by its entry, `None`.
+    name: Option<(u32, u32)>,
+    read: Bool,
+}
+
+// Adds the body of `n` to `to`, where it is a function, one that others know if it is `pub` or `known`.
+fn leaves_body(tree: &Tree, n: Id, known: Bool, to: &mut Buf<Left>) with Alloc, Panic {
+    if !(tree.kind(n) is Some(Fn | ImplMethod)) { return };
+    let body = tree.child(n, Kind::Block) ?? return;
+    let known = known || tree.tokens(n).any(|t| tree.tok(t) is Some(Kw(Word::Pub)));
+    let name = if known { None } else { tree.tokens(n).find(|&t| tree.tok(t) is Some(Ident(_))) };
+    to.push(Left {
+        body,
+        to: tree.end(body).0,
+        name: name.map(|t| (tree.lo(t), tree.hi(t))),
+        read: false,
+    })
+}
+
+fn cut(src: &[u8], (lo, hi): (u32, u32)) -> &{src} [u8] with Panic {
+    &src[usize::from(lo)..usize::from(hi)]
+}
+
+// The block `b` of the function `f`, before which `n` tokens are declared.
+fn body(tree: &Tree, f: Id, b: Id, n: usize) -> Body with Panic {
+    let name = tree.tokens(f).find(|&t| tree.tok(t) is Some(Ident(_)));
+    let opened = tree.nodes(f).filter(
+        |&c| tree.is(c, Kind::Param) && tree.child(c, Kind::Pattern).is_some(),
+    ).count();
+    Body {
+        lo: tree.lo(b),
+        hi: tree.hi(b),
+        name: name.map_or(0, |t| tree.lo(t)),
+        before: n,
+        opened: opened.wrap::<u32>(),
+        declares: tree.leaves(b).any(|t| tree.tok(t) is Some(Kw(Word::Const))),
+    }
+}
+
+handler Sound for Syntax with Panic {
+    fallible fn error(_lo, _hi, _msg, _mend) {
+        Panic.panic("the text has no error")
+    }
+}
+
+#[test]
+fn an_edit_of_a_body_declares_the_same() with Alloc, Panic {
+    with Sound;
+    let was = b"use a::{b};\n// One.\npub fn f((x, y): P) -> Int { x }\nimpl T {\n    fn g(&self) { const C: Int = 1; }\n}\n";
+    let of = |src: &[u8]| Declared::of(&parse(src));
+    let d = of(was);
+    assert_eq(d.bodies.len(), 2);
+    let b = d.bodies[0];
+    assert_eq(cut(was, (b.lo, b.hi)), b"{ x }");
+    assert_eq((b.opened, b.declares, d.bodies[1].declares), (1, false, true));
+    let same = |now: &[u8]| d.is_same(was, &of(now), now);
+    assert_eq(
+        same(
+            b"use a::{b};\npub fn f((x, y): P) -> Int { let z = x; { z } }\n\nimpl T { fn g(&self) {} }\n",
+        ),
+        true,
+    );
+    assert_eq(
+        same(b"use a::{b};\npub fn f((x, y): P) -> u8 { x }\nimpl T { fn g(&self) {} }\n"),
+        false,
+    );
+    assert_eq(same(b"use a::{b};\npub fn f((x, y): P) -> Int { x }\nimpl T {}\n"), false)
+}
+
+#[test]
+fn what_others_read_is_not_a_known_body() with Alloc, Panic {
+    with Sound;
+    let of = |src: &[u8]| outward(&parse(src), src);
+    let was = of(b"pub fn f() { 1 }\nfn g() { 2 }\nimpl T for S { fn h(&self) { 3 } }\n");
+    let now = of(b"pub fn f() { 9 } // a note\nfn g() { 2 }\nimpl T for S { fn h(&self) { 8 } }\n");
+    assert_eq(was, now);
+    let own = of(b"pub fn f() { 1 }\nfn g() { 7 }\nimpl T for S { fn h(&self) { 3 } }\n");
+    assert_eq(was, own);
+    // One that a clause calls, or what that calls, is.
+    let clause = |a: Str, b: Str| of(
+        String::from_fmt(
+            f"handler H for E {{ fn e() {{ g() }} }}\nfn g() {{ k() +% {a} }}\nfn k() {{ {b} }}\n",
+        ).as_bytes(),
+    );
+    assert_eq(clause("1", "2") == clause("3", "2"), false);
+    assert_eq(clause("1", "2") == clause("1", "3"), false);
+    let head = of(b"pub fn f(x: Int) { 1 }\nfn g() { 2 }\nimpl T for S { fn h(&self) { 3 } }\n");
+    assert_eq(was == head, false)
+}

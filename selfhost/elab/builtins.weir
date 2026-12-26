@@ -119,7 +119,7 @@ impl Made {
         for i in (0..cx.here.caps.len()).iter().rev() {
             let c = cx.here.caps[i];
             if !effects.contains(&c.effect) { continue };
-            if let Some(o) = c.owner { if cx.here.moved.contains(&o) { continue } };
+            if let Some(o) = c.owner && cx.here.moved.contains(&o) { continue };
             served.push(c.cap)
         };
         let (site, name) = (cx.hir.site, o.name());
@@ -161,13 +161,11 @@ pub fn bare(cx: &mut Cx, n: Name, c: hir::Call, want: Option<TyId>) -> NodeId wi
         let n = cx.mk(Node::Reflect(Query::TypeName(t)), STR);
         return cx.expect(want, n)
     };
-    if n == elab::name::SELF_TY {
-        if let Some(d) = place::own(cx) { return make::positional(cx, d, c.targs, c.args, want) }
+    if n == elab::name::SELF_TY && let Some(d) = place::own(cx) {
+        return make::positional(cx, d, c.targs, c.args, want)
     };
-    if let Some(o) = cx.names.op(n) {
-        if o.in_prelude() && !is_op_first(cx, n, c) {
-            return call(cx, o, c.targs, c.caps, c.args, want)
-        }
+    if let Some(o) = cx.names.op(n) && o.in_prelude() && !is_op_first(cx, n, c) {
+        return call(cx, o, c.targs, c.caps, c.args, want)
     };
     if let Some(n) = bare_op(cx, n, c, want) { return n };
     let text = cx.names.text(n);
@@ -223,8 +221,7 @@ fn traced(cx: &mut Cx, x: ExprId, want: Option<TyId>) -> NodeId with Refusing {
     if !(cx.form(n) is Ty::Borrow(_, _, _)) {
         cx.unify(STR, cx.ty(n));
     };
-    let n = cx.mk(Node::Event(n), UNIT);
-    cx.expect(want, n)
+    cx.expect(want, cx.mk(Node::Event(n), UNIT))
 }
 
 // `T::m(…)`, `T` the built-in type written `of`, where `m` is a built-in over it; `None`: a
@@ -243,7 +240,7 @@ pub fn of_type(
         b"from" if to.is_some() => {
             let ts: Buf<TyId> = Buf::new();
             // An unsuffixed literal is the `u8` a `char` is made from.
-            if char {
+            if char && c.args.len != 0 {
                 if let Expr::Int(_, None) = cx.hir.get(cx.hir.nth(c.args, 0)) { ts.push(U8) }
             };
             ts.push(to?);
@@ -270,13 +267,13 @@ pub fn of_type(
             let e = cx.hir.nth(c.args, 0);
             let cap = c.caps.map(|cs| rows(&cx.hir.caps, cs)[0]);
             if let Expr::Closure(_) = cx.hir.get(e) {
-                if let Some(Ty::Dyn(_, _, _, _)) = wanted_form(cx, want) {
-                    if cap.is_none() { return Some(expr(cx, e, want)) }
+                if let Some(Ty::Dyn(_, _, _, _)) = wanted_form(cx, want) && cap.is_none() {
+                    return Some(expr(cx, e, want))
                 }
             };
             return Some(make::box_new(cx, cap, e, want))
         },
-        _ if of == SIMD || of == MASK => { return Some(lanes::path(cx, name.as_bytes(), c, want)) },
+        _ if of == SIMD || of == MASK => { return Some(lanes::path(cx, of, m, c, want)) },
         _ => return None,
     };
     let targs = if targs.is_empty() { None } else { Some(targs) };
@@ -318,7 +315,7 @@ pub fn made(
     args: Span<ExprId>,
     want: Option<TyId>,
 ) -> NodeId with Refusing {
-    if o is Op::Replace && targs.is_none() && caps.is_none() {
+    if o is Op::Replace && targs.is_none() && caps.is_none() && args.len == 2 {
         if let Some(e) = view::replaced(cx, cx.hir.nth(args, 0), cx.hir.nth(args, 1)) {
             return expr(cx, e, want)
         }
@@ -335,8 +332,17 @@ pub fn made(
     let es: Buf<ExprId> = Buf::from_slice(rows(&cx.hir.expr_lists, args));
     let takes = sig(o);
     let least = takes.params.len();
-    let fits = es.len() in least..=least + takes.optional;
-    if !fits { cx.miscounted(f"`{o.name()}`", least, es.len()) };
+    let most = least + takes.optional;
+    let fits = es.len() in least..=most;
+    if o is Op::Convert(_) && es.is_empty() {
+        // Nothing says what is converted.
+        cx.fault(Rule::Type, cx.hir.site, &"type cannot be inferred; annotate")
+    } else if least == most && !fits {
+        // As the checker says it (check::builtin).
+        cx.told_below("W-Arity", f"`{o.name()}` takes {least} arguments")
+    } else if !fits {
+        cx.told_below("W-Arity", f"`{o.name()}` takes {least} or {most} arguments")
+    };
     // What a device op answers is known whatever it is given.
     let ret = if fits || o is Op::Device(_) {
         operands(cx, &mut m, o, &es, want)
@@ -560,10 +566,8 @@ fn operands(cx: &mut Cx, m: &mut Made, o: Op, es: &[ExprId], want: Option<TyId>)
         Op::Unwrap | Op::Expect => {
             m.panics(cx);
             let t = if let Some(t) = m.first() { t } else { cx.fresh_ty() };
-            if m.written.is_none() {
-                if let Some(w) = want {
-                    cx.unify(t, w);
-                }
+            if m.written.is_none() && let Some(w) = want {
+                cx.unify(t, w);
             };
             let of = option(cx, t);
             m.arg(cx, es[0], Some(of));
@@ -745,10 +749,8 @@ fn word(cx: &mut Cx, m: &mut Made, w: Word, es: &[ExprId], want: Option<TyId>) -
 {
     let stores = w is Word::StoreLe | Word::StoreBe;
     let t = if let Some(t) = m.first() { t } else { cx.asked_ty() };
-    if !stores {
-        if let Some(w) = want {
-            cx.unify(t, w);
-        }
+    if !stores && let Some(w) = want {
+        cx.unify(t, w);
     };
     if w is Word::StrLoadLe | Word::StrLoadBe {
         m.arg(cx, es[0], Some(STR));
@@ -884,8 +886,8 @@ fn method_of(cx: &Cx, t: TyId, m: &[u8]) -> Option<(Method, Pass)> with Panic {
     };
     let whole = lit is Some(Lit::Int | Lit::Byte)
         || of is Ty::Fixed(_) | Ty::Simd(_, ast::Lane::Int(_));
-    if let Some((op, int)) = on_integer(m) {
-        if whole || int && of is Ty::Int { return Some((Method::Op(op), value)) }
+    if let Some((op, int)) = on_integer(m) && (whole || int && of is Ty::Int) {
+        return Some((Method::Op(op), value))
     };
     match of {
         Ty::Simd(_, _) => if let Some(op) = lanes::method(m, false) {
@@ -896,8 +898,8 @@ fn method_of(cx: &Cx, t: TyId, m: &[u8]) -> Option<(Method, Pass)> with Panic {
         },
         _ => (),
     };
-    if is_float(cx, base) {
-        if let Some(f) = on_float(m) { return Some((Method::Op(Op::Float(f)), value)) }
+    if is_float(cx, base) && let Some(f) = on_float(m) {
+        return Some((Method::Op(Op::Float(f)), value))
     };
     let shared = Pass::As(hir::Recv::Borrow(Mutability::Shared));
     let exclusive = Pass::As(hir::Recv::Borrow(Mutability::Mut));
@@ -1007,10 +1009,8 @@ pub fn method(cx: &mut Cx, t: TyId, m: hir::Method, recv: NodeId, want: Option<T
     let take = |cx: &mut Cx, n: NodeId| cx.hir.made(Expr::Lowered(n.0));
     if let Method::Buf = of {
         if m.name == LEN {
-            let n = cx.hoist(recv);
-            let x = take(cx, n);
-            let e = cx.hir.made(Expr::Field(x, LEN));
-            return expr(cx, e, want)
+            let x = take(cx, cx.hoist(recv));
+            return expr(cx, cx.hir.made(Expr::Field(x, LEN)), want)
         };
         args.push(take(cx, recv));
         args.extend_from_slice(rows(&cx.hir.expr_lists, m.args));
@@ -1025,8 +1025,7 @@ pub fn method(cx: &mut Cx, t: TyId, m: hir::Method, recv: NodeId, want: Option<T
             (_, false) => "Buf__std__buf__swap_remove",
             (_, true) => "Buf__std__buf__swap_remove_checked",
         };
-        let e = view::std_call(cx, name, &args);
-        return expr(cx, e, want)
+        return expr(cx, view::std_call(cx, name, &args), want)
     };
     args.push(take(cx, recv));
     args.extend_from_slice(rows(&cx.hir.expr_lists, m.args));

@@ -3,6 +3,7 @@
 // the tree it was lowered to, once inference has settled it: what is not sure is not told.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
 use ast::{Evaluable, MatchMode, Mutability};
 use builtin::{Arith, Op};
 use diag::{Diagnostic, FixClass};
@@ -24,16 +25,22 @@ use table::{Span, rows};
 
 // Tells of each in the functions of `r`, whose bodies are settled and hold no drops yet.
 pub fn maps(cx: &mut Cx, r: &Reached, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+    let at: Option<HashMap<(u32, u32), ExprId>> = None;
     for &i in &r.items {
         let (Item::Fn(f), Some(o)) = (i, order_of(cx, i)) else { continue };
         if o.file == PRELUDE.file || cx.scopes.module(FileId(o.file)).std { continue };
         if r.stands(FileId(o.file)) { continue };
-        function(cx, f, out)
+        function(cx, f, &mut at, out)
     }
 }
 
 // A closure that a `const`'s value or a contract reads would hide from them what it does.
-fn function(cx: &mut Cx, f: FnId, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+fn function(
+    cx: &mut Cx,
+    f: FnId,
+    at: &mut Option<HashMap<(u32, u32), ExprId>>,
+    out: &mut Buf<Diagnostic>,
+) with Alloc, Panic {
     let i = Item::Fn(f);
     let f = cx.prog.fn_of(f);
     let (Some(b), Evaluable::Implied) = (f.body, f.evaluable) else { return };
@@ -41,34 +48,45 @@ fn function(cx: &mut Cx, f: FnId, out: &mut Buf<Diagnostic>) with Alloc, Panic {
     cx.turn(f.core, f.file);
     cx.opens(i);
     cx.here.tparams = f.tparams;
-    below(cx, Part::Block(b), out)
+    below(cx, Part::Block(b), at, out)
 }
 
 // Looks under `p`, but where a closure is not what the code around it is.
-fn below(cx: &mut Cx, p: Part, out: &mut Buf<Diagnostic>) with Alloc, Panic {
+fn below(
+    cx: &mut Cx,
+    p: Part,
+    at: &mut Option<HashMap<(u32, u32), ExprId>>,
+    out: &mut Buf<Diagnostic>,
+) with Alloc, Panic {
     if let Part::Node(n) = p {
         match cx.core.get(n) {
             Node::Unsafe(_) | Node::Within(_, _) | Node::Closure(_) => return,
             Node::FieldLoop(_, _, _) | Node::ReflectLit(_, _, _) | Node::VariantMatch(_) => return,
             Node::Match(MatchMode::Value, on, arms) => {
-                if let Some(d) = judge(cx, n, on, arms) { out.push(d) }
+                if let Some(d) = judge(cx, n, on, arms, at) { out.push(d) }
             },
             _ => (),
         }
     };
-    let at = under(p);
-    while let Some(q) = at.next(&cx.core) { below(cx, q, out) }
+    let parts = under(p);
+    while let Some(q) = parts.next(&cx.core) { below(cx, q, at, out) }
 }
 
-// The warning of the `match` at node `n`, if a `map` stands for it.
-fn judge(cx: &mut Cx, n: NodeId, on: NodeId, arms: Span<elab::core::Arm>) -> Option<Diagnostic> with
-    Alloc,
-    Panic,
-{
-    let e = cx.core.site_of(n)?;
+// The warning of the `match` at node `n`, if a `map` stands for it; `at`: where each is written, once
+// one may be.
+fn judge(
+    cx: &mut Cx,
+    n: NodeId,
+    on: NodeId,
+    arms: Span<elab::core::Arm>,
+    at: &mut Option<HashMap<(u32, u32), ExprId>>,
+) -> Option<Diagnostic> with Alloc, Panic {
+    let (from, to) = (payload(cx, on)?, payload(cx, n)?);
+    let site = cx.hir.place(cx.core.site_of(n)?);
+    if at.is_none() { *at = Some(cx.hir.matches()) };
+    let e = at.as_ref()?.get(&(site.file, site.lo)).copied()?;
     let Expr::Match(m) = cx.hir.get(e) else { return None };
     let w = written(cx, e, m)?;
-    let (from, to) = (payload(cx, on)?, payload(cx, n)?);
     if may_borrow(cx, to) || names_region(cx, to) || w.wild && !is_copy(cx, from) { return None };
     let writes = maps_to(cx, arms, from)?;
     // Its place is up to what is matched.
@@ -222,7 +240,7 @@ fn as_map(cx: &Cx, w: Written) -> Option<Buf<u8>> with Alloc, Panic {
     let value = call.strip_prefix(b"Some(")?.strip_suffix(b")")?.trim();
     let value = value.strip_suffix(b",") ?? value;
     // What an `else` is followed by is a block or an `if`.
-    let before = &cx.hir.sources.at(w.whole.file).text[..usize::from(w.whole.lo)];
+    let before = &cx.hir.sources.at(w.whole.file).text[..w.whole.lo];
     let nested = before.trim_end().ends_with(b"else");
     let out: Buf<u8> = Buf::new();
     if nested { out.extend_from_str("{ ") };
@@ -283,7 +301,7 @@ fn maps_to(cx: &mut Cx, arms: Span<elab::core::Arm>, from: TyId) -> Option<Bool>
     for m in &met {
         let t = m.ty;
         if writes {
-            if m.written { if let Ty::Borrow(_, u, _) = cx.types.get(t) { t = u } };
+            if m.written && let Ty::Borrow(_, u, _) = cx.types.get(t) { t = u };
             if may_borrow(cx, t) { return None }
         } else if !is_copy(cx, t) {
             return None
@@ -304,7 +322,11 @@ fn holds(cx: &mut Cx, t: TyId, seen: &mut Buf<TyId>) -> Bool with Alloc, Panic {
         Ty::Named(d, _, _) => {
             if seen.contains(&t) { return false };
             seen.push(t);
-            for &u in &held(cx, d, t) { if holds(cx, u, seen) { return true } };
+            let us = held(cx, d, t);
+            for i in 0..cx.types.tys(us).len() {
+                let u = cx.types.tys(us)[i];
+                if holds(cx, u, seen) { return true }
+            };
             false
         },
         Ty::Boxed(_, u) | Ty::RRef(_, u) | Ty::Ptr(_, u) | Ty::Gen(_, u) | Ty::Rc(_, _, u) => {
@@ -327,7 +349,7 @@ fn names_region(cx: &Cx, t: TyId) -> Bool with Panic {
     let other = |r: Region| !(r is Region::Heap | Region::Ambient);
     match cx.types.get(t) {
         Ty::Named(_, r, ts) => {
-            if let Some(r) = r { if other(r) { return true } };
+            if let Some(r) = r && other(r) { return true };
             for &u in cx.types.tys(ts) { if names_region(cx, u) { return true } };
             false
         },
@@ -439,9 +461,7 @@ fn uses(cx: &Cx, p: Part, at: At, bound: &mut Buf<Name>, out: &mut Buf<Met>) wit
     match form {
         Node::Var(x) => met(cx, n, x, at == At::Write, moves, bound, out),
         Node::Field(b, _) | Node::Deref(b, _) => {
-            if moves {
-                if let Some((x, r)) = root(cx, b) { met(cx, r, x, false, true, bound, out) }
-            };
+            if moves && let Some((x, r)) = root(cx, b) { met(cx, r, x, false, true, bound, out) };
             uses(cx, Part::Node(b), if at == At::Value { At::Read } else { at }, bound, out)
         },
         Node::Borrow(m, b) => uses(cx, Part::Node(b), through(m), bound, out),

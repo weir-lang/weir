@@ -13,7 +13,7 @@ use diag::{Diagnostic, Edit, Fix, FixClass};
 use elab::cap::{inserted, row_atom, Need};
 use elab::cx::{Cx};
 use elab::hir;
-use elab::hir::{Extent, FnRow};
+use elab::hir::{Extent, FnRow, Text};
 use elab::name::{ALLOC, PANIC};
 use elab::named_row;
 use elab::prog::{HandlerText, Item, Sort};
@@ -311,12 +311,20 @@ fn panicking(cx: &mut Cx, at: Place) -> Option<Fix> with Alloc, Panic {
 
 // The function of the program's own whose text has `at`.
 fn function(cx: &Cx, at: Place) -> Option<FnRow> with Panic {
-    let holds = |f: FnRow| has(cx.hir.fn_row(f).whole, at);
-    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(at.file)].items) {
+    let holds = |f: FnRow| {
+        let f = cx.hir.fn_row(f);
+        has(f.whole, at)
+            || match f.body {
+                // One read after the rest of its file is past the end of it (elab::again).
+                Some(Text::Unread(p, _)) => p.lo <= at.lo && at.lo < p.hi,
+                _ => false,
+            }
+    };
+    for &i in rows(&cx.hir.items, cx.hir.files[at.file].items) {
         match i {
             hir::Item::Fn(f) if holds(f) => return Some(f),
             hir::Item::Impl(m) => {
-                let m = cx.hir.impls[usize::from(m)];
+                let m = cx.hir.impls[m];
                 // The row of a trait's method is the trait's to give.
                 if m.of.is_some() { continue };
                 for k in 0..m.methods.len {
@@ -336,9 +344,9 @@ fn has(e: Extent, at: Place) -> Bool {
 
 // An `Alloc` for the handler that a clause with `at` in it is of.
 fn backed(cx: &mut Cx, at: Place) -> Option<Fix> with Alloc, Panic {
-    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(at.file)].items) {
+    for &i in rows(&cx.hir.items, cx.hir.files[at.file].items) {
         let hir::Item::Handler(h) = i else { continue };
-        let h = cx.hir.handlers[usize::from(h)];
+        let h = cx.hir.handlers[h];
         if !rows(&cx.hir.clauses, h.clauses).iter().any(|c| has(c.whole, at)) { continue };
         let alloc = cx.prelude_effect(ALLOC);
         let given = rows(&cx.hir.atoms, h.row).iter().any(
@@ -434,7 +442,7 @@ fn shared(cx: &mut Cx, name: &String, serves: &Option<String>) -> Option<Fix> wi
     let Some(Item::Handler(h)) = cx.prog.item(n) else { return None };
     let h = cx.prog.handler(h);
     let HandlerText::Handler(row) = h.from else { return None };
-    let written = cx.hir.handlers[usize::from(row)];
+    let written = cx.hir.handlers[row];
     let file = h.order.file;
     let text = &cx.hir.sources.at(file).text;
     let (at, listed) = attributes(text, usize::from(written.at))?;

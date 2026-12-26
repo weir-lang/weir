@@ -70,7 +70,7 @@ fn installs(cx: &mut Cx, c: hir::Closure) -> Bool with Refusing {
     if !(cx.resolve(a.effect) is Some(Resolved::Item(Item::Handler(_)))) { return false };
     let (at, body) = (naming::whole(cx, a.effect), cx.hir.place(c.body));
     let text = &cx.hir.sources.at(at.file).text;
-    let word = text[..usize::from(at.lo)].rfind(b"with") ?? usize::from(at.lo);
+    let word = text[..at.lo].rfind(b"with") ?? usize::from(at.lo);
     let start = u32::try_from(word).expect("a file fits 32 bits");
     let edits: Buf<Edit> = Buf::new();
     edits.push(Edit { at: Place { lo: start, hi: start, ..at }, text: String::from_str("{ ") });
@@ -223,7 +223,7 @@ pub fn called(cx: &mut Cx, n: Name, c: NamedClosure, i: usize, ty: TyId) -> Node
     for k in from..cx.core.mark().nodes { capture::caps_of(cx, NodeId(k), &mut used) };
     let here: Buf<Bound> = Buf::new();
     for b in &cx.here.caps {
-        if let core::Cap::Name(x) = b.cap { if used.contains(&x) { here.push(*b) } }
+        if let core::Cap::Name(x) = b.cap && used.contains(&x) { here.push(*b) }
     };
     here.sort_by(|a: &Bound, b: &Bound| {
         let (a, b) = (cx.prog.effect(a.effect).core, cx.prog.effect(b.effect).core);
@@ -315,25 +315,23 @@ fn elided(cx: &mut Cx, regions: List<Name>, t: TyId) -> Option<Name> with Alloc,
 
 // The region parameters written, else the expected type's.
 fn regions(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> List<Name> with Alloc, Panic {
-    if c.regions.len == 0 { if let Some(f) = f { return f.regions } };
+    if c.regions.len == 0 && let Some(f) = f { return f.regions };
     let ns: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, c.regions));
     cx.types.names.id(&ns)
 }
 
 // The capabilities a closure's body has: its row's, else its expected type's.
 fn given(cx: &mut Cx, c: hir::Closure, f: Option<FnTy>) -> Buf<CapParam> with Refusing {
-    if let Some(atoms) = c.row {
-        if atoms.len != 0 {
-            let b = Binders::new(Site::Closure);
-            b.taken.extend_from_slice(rows(&cx.hir.names, c.regions));
-            for &(p, _) in rows(&cx.hir.binders, c.params) { b.taken.push(binder(cx, p)) };
-            let read = in_signature(cx.here.text);
-            read.outer = cx.here.outer;
-            read.self_ty = cx.here.self_ty;
-            read.types = cx.here.types;
-            row(cx, atoms, read, &mut b);
-            return Buf::from_slice(&b.caps[..])
-        }
+    if let Some(atoms) = c.row && atoms.len != 0 {
+        let b = Binders::new(Site::Closure);
+        b.taken.extend_from_slice(rows(&cx.hir.names, c.regions));
+        for &(p, _) in rows(&cx.hir.binders, c.params) { b.taken.push(binder(cx, p)) };
+        let read = in_signature(cx.here.text);
+        read.outer = cx.here.outer;
+        read.self_ty = cx.here.self_ty;
+        read.types = cx.here.types;
+        row(cx, atoms, read, &mut b);
+        return Buf::from_slice(&b.caps[..])
     };
     let Some(f) = f else { return Buf::new() };
     Buf::from_slice(cx.types.caps.at(f.caps))
@@ -388,7 +386,7 @@ pub fn core_of(cx: &Cx, n: Name) -> Name {
 // Whether Core W local `x` is a region owner.
 pub fn owns(cx: &Cx, x: Name) -> Bool with Panic {
     for l in &cx.here.locals {
-        if l.core == x { if let Ty::Owner(_, _) = cx.form_of(l.ty) { return true } }
+        if l.core == x && let Ty::Owner(_, _) = cx.form_of(l.ty) { return true }
     };
     false
 }

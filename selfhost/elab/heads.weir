@@ -14,11 +14,13 @@ use elab::cx::{Cx};
 use elab::drops::{all};
 use elab::emit::{emit};
 use elab::given::{given};
+use fill::{fill_homes};
+use front;
 use elab::hir::{FileId};
 use elab::load::{Source, load};
 use elab::lose::{Lose};
 use elab::name::{Name};
-use elab::prog::{Item};
+use elab::prog::{HandlerText, Item};
 use elab::reach::{Reached, reach_from, reach_heads};
 use elab::rows::{instantiate};
 use elab::share::{share};
@@ -36,9 +38,29 @@ pub struct Heads {
     // The `impl`s left out for a fault, whose want is no fault of its own: the trait, and the struct or
     // the enum each is for, where it is for one.
     pub absent: Buf<(String, Option<String>)>,
+    // The prelude's trees, each written type given its home, where a check or a run read them before.
+    pub given: Option<ast::Program>,
+    // Of modules of a program that was judged whole, what that found of the clauses of the others.
+    pub unending: Option<Unending>,
+}
+
+// The traits and the handlers a clause of which need not end: each trait with a canonical handler of
+// that sort in a module that is not judged, and each such handler.
+pub struct Unending {
+    pub effects: Buf<Buf<u8>>,
+    pub handlers: Buf<Buf<u8>>,
 }
 
 impl Heads {
+    // The prelude's trees, to be put back where they were.
+    pub fn prelude(&mut self) -> ast::Program with Alloc, Panic {
+        self.given.take() ?? {
+            let p = front::given();
+            fill_homes(&mut p);
+            p
+        }
+    }
+
     // What a file with no `use` line reaches.
     pub fn none() -> Heads with Alloc {
         Heads::of(ast::Program { uses: Buf::new(), items: Buf::new(), places: Places::new() })
@@ -46,7 +68,7 @@ impl Heads {
 
     // Those of `prog`, of which nothing is published.
     pub fn of(prog: ast::Program) -> Heads with Alloc {
-        Heads { prog, entries: Buf::new(), absent: Buf::new() }
+        Heads { prog, entries: Buf::new(), absent: Buf::new(), given: None, unending: None }
     }
 
     // Whether each function stands by an entry of its own signature, where it is held to one.
@@ -180,7 +202,7 @@ fn named(cx: &mut Cx, uses: &Buf<Use>) -> Buf<Item> with
 {
     let text = imports(uses);
     given(cx);
-    with Imports(&text) { load(cx, IMPORTS) };
+    with Imports(&text) { load(cx, IMPORTS, None) };
     declare(cx);
     let roots: Buf<Item> = Buf::new();
     for u in uses {
@@ -226,8 +248,26 @@ pub fn hollow(cx: &mut Cx, i: Item) with Alloc, Panic {
         },
         Item::Handler(h) => {
             let cs = cx.prog.handler(h).clauses;
+            for c in &mut cx.prog.clauses[cs.at..cs.at + cs.len] { c.body = c.body.or(Some(none)) }
+        },
+        _ => (),
+    }
+}
+
+// Leaves out the bodies of `i` that Core W's checker reads none of where it is std's.
+pub fn closes(cx: &mut Cx, i: Item) with Panic {
+    match i {
+        Item::Fn(f) => {
+            let f = cx.prog.fns.at_mut(f);
+            if f.linkage.is_none() { f.body = None }
+        },
+        Item::Data(d) => if let Some(g) = &mut cx.prog.datas.at_mut(d).drop { g.body = None },
+        Item::Handler(h) => {
+            let h = cx.prog.handler(h);
+            if !(h.from is HandlerText::Impl(_)) { return };
+            let cs = h.clauses;
             for c in &mut cx.prog.clauses[usize::from(cs.at)..usize::from(cs.at + cs.len)] {
-                c.body = c.body.or(Some(none))
+                c.body = None
             }
         },
         _ => (),

@@ -23,6 +23,7 @@ pub struct Typed: forget copy {
 pub fn types_of(cx: &Cx, file: u32) -> Buf<Typed> with Alloc, Panic {
     // By the expression.
     let of: HashMap<ExprId, TyId> = HashMap::new();
+    let closures = closures(cx);
     for core in &cx.lowered() {
         for i in 0..core.count() {
             let n = NodeId(i);
@@ -32,11 +33,19 @@ pub fn types_of(cx: &Cx, file: u32) -> Buf<Typed> with Alloc, Panic {
             // What names a place is made first, then what borrows or reads it where a type expects
             // that; of any other form the node of its value is the last made for it. Before the
             // field of a clause's `self` comes that `self`, a node of type `Unit`. A closure a `let`
-            // names is made again at each `Fn` bound it is passed for, and an index is the integer
-            // written.
+            // names is made again at each `Fn` bound it is passed for, before each of its own type
+            // come the locals it captures, and an index is the integer written.
             let form = cx.hir.get(e);
             if form is Expr::AsIndex(_) { continue };
-            let first = is_place(form) || form is Expr::Closure(_);
+            let closure = form is Expr::Closure(_);
+            if closure
+                && closures.contains_key(&t)
+                && !of.get(&e).is_some_and(|t| closures.contains_key(t))
+            {
+                of.insert(e, t);
+                continue
+            };
+            let first = is_place(form) || closure;
             if first && of.get(&e).is_some_and(|t| *t != UNIT) { continue };
             of.insert(e, t);
         }
@@ -54,10 +63,8 @@ fn is_place(e: Expr) -> Bool {
     e is Expr::Name(_) | Expr::Path(_) | Expr::Field(_, _) | Expr::Index(_, _)
 }
 
-// The bytes of each closure of `types`, the types of its file, that has a struct of its own, and its
-// row as the file being read would write it, `with A, B<T>`; none where that is empty.
-pub fn closure_rows(cx: &Cx, types: &Buf<Typed>) -> Buf<(u32, u32, String)> with Alloc, Panic {
-    // The handler that lowering made for each closure's type.
+// The handler that lowering made for the type of each closure given where an `Fn` bound is.
+fn closures(cx: &Cx) -> HashMap<TyId, HandlerId> with Alloc, Panic {
     let of: HashMap<TyId, HandlerId> = HashMap::new();
     for (_, c) in cx.prog.canons.enumerate() {
         if !(cx.prog.handler(c.handler).from is HandlerText::None) { continue };
@@ -65,6 +72,13 @@ pub fn closure_rows(cx: &Cx, types: &Buf<Typed>) -> Buf<(u32, u32, String)> with
             of.insert(t, c.handler);
         }
     };
+    of
+}
+
+// The bytes of each closure of `types`, the types of its file, that has a struct of its own, and its
+// row as the file being read would write it, `with A, B<T>`; none where that is empty.
+pub fn closure_rows(cx: &Cx, types: &Buf<Typed>) -> Buf<(u32, u32, String)> with Alloc, Panic {
+    let of = closures(cx);
     let out: Buf<(u32, u32, String)> = Buf::new();
     for t in types {
         let h = of.get(&t.ty).copied() ?? continue;

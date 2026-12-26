@@ -5,11 +5,11 @@
 // Which one is read off std's text only once such a name is met, when the rest is lowered: it is told
 // at once, so its item is at fault, and kept here (`Missing`) until `settle` ends what it says.
 use std::buf::{Buf};
-use std::bytes::{is_ascii_digit, is_ascii_uppercase, is_ascii_whitespace};
+use std::bytes::{eq_ignore_ascii_case, is_ascii_digit, is_ascii_uppercase, is_ascii_whitespace};
 use std::cmp::{DeriveEq, Eq, Order};
-use std::string::{Display, String};
+use std::string::{Display, String, joined};
 use ast::{Destr};
-use diag::{Diagnostic, Severity};
+use diag::{Diagnostic, FixClass, Severity};
 use elab::builtin::{is_type};
 use elab::core::{FnId};
 use elab::cx::{Cx};
@@ -92,7 +92,7 @@ pub fn segment_in(cx: &Cx, f: FileId, p: Path, i: usize) -> Place with Panic {
     for &s in &rows(&cx.hir.names, p.segs)[..i + 1] {
         let word = cx.names.text(s);
         if text.len() < usize::from(at.hi) { return at };
-        let rest = &text[usize::from(at.hi)..];
+        let rest = &text[at.hi..];
         let gap = rest.iter().position(|c| *c != b':' && !is_ascii_whitespace(*c)) ?? 0;
         at.lo = at.hi;
         if !rest[gap..].starts_with(word) { continue };
@@ -123,7 +123,7 @@ pub fn applied(cx: &Cx, p: Path, args: Span<TypeId>) -> Place with Panic {
 // to.
 pub fn from_last(cx: &Cx, word: &[u8], at: Place) -> Place with Panic {
     let text = &cx.hir.sources.at(at.file).text;
-    let i = text[..usize::from(at.lo)].rfind(word) ?? return at;
+    let i = text[..at.lo].rfind(word) ?? return at;
     Place { lo: u32::try_from(i).expect("a file fits 32 bits"), ..at }
 }
 
@@ -208,7 +208,7 @@ pub fn is_public(cx: &Cx, i: Item) -> Bool with Panic {
     match i {
         // An effect-generic handler's name is that of a function of its own.
         Item::Fn(f) => match cx.prog.templates.iter().find(|t| t.each == f) {
-            Some(t) => cx.hir.handlers[usize::from(t.text)].public,
+            Some(t) => cx.hir.handlers[t.text].public,
             None => cx.prog.fn_of(f).public,
         },
         Item::Data(d) | Item::Variant(d, _) => cx.prog.data(d).public,
@@ -218,7 +218,7 @@ pub fn is_public(cx: &Cx, i: Item) -> Bool with Panic {
         Item::Row(r) => declared_public(cx, cx.prog.named_rows.at(r).order),
         // A named `impl` is visible wherever its trait is.
         Item::Handler(h) => match cx.prog.handler(h).from {
-            HandlerText::Handler(h) => cx.hir.handlers[usize::from(h)].public,
+            HandlerText::Handler(h) => cx.hir.handlers[h].public,
             HandlerText::Impl(_) | HandlerText::None => true,
         },
         Item::Canon(_) | Item::Builtin(_) => true,
@@ -228,10 +228,10 @@ pub fn is_public(cx: &Cx, i: Item) -> Bool with Panic {
 fn declared_public(cx: &Cx, o: elab::prog::Order) -> Bool with Panic {
     if o.file == elab::prog::PRELUDE.file { return true };
     match declaration(cx, o) {
-        hir::Item::Effect(e) => cx.hir.effects[usize::from(e)].public,
-        hir::Item::Trait(t) => cx.hir.traits[usize::from(t)].public,
-        hir::Item::Limit(l) => cx.hir.limits[usize::from(l)].public,
-        hir::Item::Row(r) => cx.hir.named_rows[usize::from(r)].public,
+        hir::Item::Effect(e) => cx.hir.effects[e].public,
+        hir::Item::Trait(t) => cx.hir.traits[t].public,
+        hir::Item::Limit(l) => cx.hir.limits[l].public,
+        hir::Item::Row(r) => cx.hir.named_rows[r].public,
         _ => true,
     }
 }
@@ -249,44 +249,44 @@ pub fn declared_at(cx: &Cx, f: FileId, item: hir::Item) -> Place with Panic {
     let (n, at) = match item {
         hir::Item::Fn(r) => (cx.hir.fn_row(r).name, cx.hir.fn_row(r).at),
         hir::Item::Struct(s) => {
-            let s = cx.hir.structs[usize::from(s)];
+            let s = cx.hir.structs[s];
             (s.name, s.at)
         },
         hir::Item::Enum(e) => {
-            let e = cx.hir.enums[usize::from(e)];
+            let e = cx.hir.enums[e];
             (e.name, e.at)
         },
         hir::Item::Effect(e) => {
-            let e = cx.hir.effects[usize::from(e)];
+            let e = cx.hir.effects[e];
             (e.name, e.at)
         },
         hir::Item::Trait(t) => {
-            let t = cx.hir.traits[usize::from(t)];
+            let t = cx.hir.traits[t];
             (t.name, t.at)
         },
         hir::Item::Handler(h) => {
-            let h = cx.hir.handlers[usize::from(h)];
+            let h = cx.hir.handlers[h];
             (h.name, h.at)
         },
         hir::Item::Const(c) => {
-            let c = cx.hir.consts[usize::from(c)];
+            let c = cx.hir.consts[c];
             let n = unlifted(cx, c.name);
             return Place { file: f.0, lo: c.at, hi: c.at + if is_lifted(n) { 0 } else { width(n) } }
         },
         hir::Item::Limit(l) => {
-            let l = cx.hir.limits[usize::from(l)];
+            let l = cx.hir.limits[l];
             (l.name, l.at)
         },
         hir::Item::Row(r) => {
-            let r = cx.hir.named_rows[usize::from(r)];
+            let r = cx.hir.named_rows[r];
             (r.name, r.at)
         },
         hir::Item::Extern(x) => {
-            let x = cx.hir.externs[usize::from(x)].sig;
+            let x = cx.hir.externs[x].sig;
             (x.name, x.at)
         },
         hir::Item::Impl(m) => {
-            let m = cx.hir.impls[usize::from(m)];
+            let m = cx.hir.impls[m];
             let at = Place { file: f.0, lo: m.at, hi: m.at };
             return if let Some(n) = m.name { cx.spelled(n, at) } else { at }
         },
@@ -348,7 +348,7 @@ pub fn hides_const(cx: &mut Cx, n: Name, at: Place) with Alloc, Panic {
 
 // The text of the item at `o`.
 fn declaration(cx: &Cx, o: elab::prog::Order) -> hir::Item with Panic {
-    rows(&cx.hir.items, cx.hir.files[usize::from(o.file)].items)[usize::from(o.item)]
+    rows(&cx.hir.items, cx.hir.files[o.file].items)[o.item]
 }
 
 // Tells that `n`, an item of file `f` written at `at`, is private, if it is.
@@ -361,6 +361,11 @@ pub fn visible(cx: &mut Cx, i: Item, f: FileId, n: Name, at: Place) with Alloc, 
 // there is not private.
 pub fn reached(cx: &mut Cx, p: Path, r: Resolved) with Alloc, Panic {
     let n = p.segs.count();
+    let first = rows(&cx.hir.names, p.segs)[0];
+    if cx.scopes.is_kept(cx.here.file, first) {
+        let at = segment(cx, p, 0);
+        return cx.fault(Rule::Name, at, f"`{show::name(cx, first)}` is private")
+    };
     if n == 1 || cx.scopes.module(cx.here.file).std { return };
     rooted(cx, p);
     let segs: Buf<Name> = Buf::from_slice(rows(&cx.hir.names, p.segs));
@@ -494,9 +499,9 @@ fn answers(cx: &Cx, t: hir::TypeId, d: DataId) -> Bool with Panic {
 fn members(cx: &Cx, d: DataId) -> Buf<hir::Fn> with Alloc, Panic {
     let out: Buf<hir::Fn> = Buf::new();
     let of = cx.prog.data(d);
-    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(of.file.0)].items) {
+    for &i in rows(&cx.hir.items, cx.hir.files[of.file.0].items) {
         let hir::Item::Impl(m) = i else { continue };
-        let m = cx.hir.impls[usize::from(m)];
+        let m = cx.hir.impls[m];
         if m.of.is_some() { continue };
         let hir::Type::Path(p, _, _) = cx.hir.ty_of(m.ty) else { continue };
         if cx.hir.last(p).0 == of.name { out.extend_from_slice(rows(&cx.hir.fns, m.methods)) }
@@ -678,7 +683,7 @@ pub fn lacks<T: Display>(cx: &mut Cx, n: Name, at: Place, what: Sought, text: &T
 
 // That the file imports item `n` by another name.
 fn alias(cx: &Cx, n: Name) -> Option<String> with Alloc, Panic {
-    for u in rows(&cx.hir.uses, cx.hir.files[usize::from(cx.here.file.0)].uses) {
+    for u in rows(&cx.hir.uses, cx.hir.files[cx.here.file.0].uses) {
         let Imported::Items(xs) = u.what else { continue };
         for x in rows(&cx.hir.imports, xs) {
             if x.name == n && x.bound != n {
@@ -740,6 +745,34 @@ pub fn path_hint(cx: &Cx, p: Path) -> String with Alloc, Panic {
         [e, v] => variant_hint(cx, Some(*e), *v),
         _ => String::new(),
     }
+}
+
+// Tells, after `text`, that `n`, called at `at`, is effect or struct `i`, which hides a variant of the one
+// enum in scope that has one of its name; `false` where there is no such enum.
+pub fn hidden_variant(cx: &mut Cx, n: Name, i: Item, at: Place, text: &String) -> Bool with
+    Alloc,
+    Panic,
+{
+    let what = match i {
+        Item::Effect(_) => "effect",
+        Item::Data(d) if cx.prog.data(d).shape is Shape::Struct(_) => "struct",
+        _ => return false,
+    };
+    let ds = cx.scopes.variants_named(&cx.prog, cx.here.file, n);
+    let [d] = &ds[..] else { return false };
+    let d = *d;
+    let (e, v) = (show::name(cx, cx.prog.data(d).name), show::name(cx, n));
+    let whole = String::from_fmt(f"{e}::{v}");
+    let text = f"{*text}: {what} `{v}` hides the variant of `{e}` written `{whole}`";
+    cx.report(
+        Diagnostic::error(Rule::Name.name(), at, text).fix(
+            f"write `{whole}`",
+            FixClass::Suggestion,
+            at,
+            &whole,
+        ),
+    );
+    true
 }
 
 // Tells of the bare `n`, written at `at`, that several enums in scope have a variant of the name;
@@ -1063,7 +1096,22 @@ pub fn importable(cx: &mut Cx, m: FileId, x: Name, at: Place) -> Bool with Alloc
         let whole = of.as_bytes();
         let stem = whole.iter().rposition(|c| *c == b':').map(|i| i + 1) ?? 0;
         let stem = String::from_utf8_lossy(&whole[stem..]);
-        String::from_fmt(f"module `{stem}` has no item `{show::name(cx, x)}`")
+        let text = String::from_fmt(f"module `{stem}` has no item `{show::name(cx, x)}`");
+        let of: Buf<String> = Buf::new();
+        for &i in rows(&cx.hir.items, cx.hir.files[usize::from(m.0)].items) {
+            let hir::Item::Effect(k) = i else { continue };
+            let e = cx.hir.effects[usize::from(k)];
+            if rows(&cx.hir.ops, e.ops).iter().any(|o| o.name == x) {
+                of.push(show::name(cx, e.name))
+            }
+        };
+        if !of.is_empty() {
+            let x = show::name(cx, x);
+            text.push_fmt(
+                f": `{x}` is an op of its effect `{joined(&of, "` and of `")}`: import the effect, and call `{x}(…)` where the row has it",
+            )
+        };
+        text
     };
     cx.fault(Rule::Name, at, &text);
     false
@@ -1078,7 +1126,7 @@ pub fn collides(cx: &mut Cx, n: Name, at: Place, how: Str, other: Place) with Al
 
 // Where the item that file `f` declares as `n` is named.
 pub fn own_place(cx: &Cx, f: FileId, n: Name) -> Option<Place> with Panic {
-    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(f.0)].items) {
+    for &i in rows(&cx.hir.items, cx.hir.files[f.0].items) {
         let at = declared_at(cx, f, i);
         if at.lo < at.hi && cx.hir.sources.slice(at) == cx.names.text(n) { return Some(at) }
     };
@@ -1147,6 +1195,16 @@ fn meant(n: &[u8]) -> Option<Str> {
     })
 }
 
+// The struct or enum that `n` names but for the case of its letters.
+fn of_other_case(cx: &Cx, n: Name) -> Option<String> with Alloc, Panic {
+    let text = cx.names.text(n);
+    for d in cx.prog.datas.iter() {
+        let t = cx.names.text(d.name);
+        if t != text && eq_ignore_ascii_case(text, t) { return Some(String::from_utf8_lossy(t)) }
+    };
+    None
+}
+
 // Ends what is said of the names that nothing has, once everything is lowered, `declared`: whether a
 // declaration is at fault.
 pub fn settle(cx: &mut Cx, declared: Bool) with Alloc, Panic, Source {
@@ -1159,6 +1217,7 @@ pub fn settle(cx: &mut Cx, declared: Bool) with Alloc, Panic, Source {
     let fields: Buf<usize> = Buf::new();
     let clashes: Buf<usize> = Buf::new();
     for &m in &all, h in &homes {
+        let near = if m.what == Sought::Type { of_other_case(cx, m.name) } else { None };
         let d = &mut cx.faults[m.fault];
         let known = h.any.is_some();
         if known || m.closed { d.text.push_str(m.tail) };
@@ -1193,6 +1252,8 @@ pub fn settle(cx: &mut Cx, declared: Bool) with Alloc, Panic, Source {
                         " Weir's growable array is `std::buf::Buf` (`use std::buf::{Buf};`)",
                     )
                 }
+            } else if let Some(t) = near {
+                d.text.push_fmt(f"; did you mean `{t}`?")
             }
         };
         if !single { continue };
@@ -1229,12 +1290,15 @@ pub fn settle(cx: &mut Cx, declared: Bool) with Alloc, Panic, Source {
     }
 }
 
-// Which item of its file `p` is in, by where the name of each is: none before the first.
+// Which item of its file `p` is in, by where the name of each is: none before the first. A body read
+// again is past the others until its place is told (`Sources::moved`).
 fn item_at(cx: &Cx, p: Place) -> Option<usize> with Panic {
+    let texts = &cx.hir.sources;
+    let at = texts.moved(p).lo;
     let out: Option<usize> = None;
-    for &i in rows(&cx.hir.items, cx.hir.files[usize::from(p.file)].items), k in 0.. {
+    for &i in rows(&cx.hir.items, cx.hir.files[p.file].items), k in 0.. {
         if i is hir::Item::Builtin(_) | hir::Item::Lost | hir::Item::LeftOut { continue };
-        if declared_at(cx, FileId(p.file), i).lo <= p.lo { out = Some(k) }
+        if texts.moved(declared_at(cx, FileId(p.file), i)).lo <= at { out = Some(k) }
     };
     out
 }
