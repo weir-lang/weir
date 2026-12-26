@@ -11,12 +11,16 @@ use ast::{Expr, Mutability};
 use builtin::{Op};
 use check::cx::{CapId, Cx, LocalId};
 use check::decl::{Item};
+use check::excl;
 use check::expr::{bare};
 use check::fact::{Term};
+use check::hands;
+use check::path;
+use check::path::{SELF};
 use check::types::{Ty, TyId};
-use check::value::{Place, Step, place, root};
+use check::value::{Place, Step, place, root, type_at};
 use elab::name::{Name};
-use table::{List};
+use table::{List, rows};
 
 // Storage reached from a local, through a borrow where `deref`.
 pub struct Spot: forget copy {
@@ -75,6 +79,42 @@ fn spot(cx: &mut Cx, p: &Place) -> Spot with Alloc, Panic {
     Spot { root: p.root, steps, deref: p.deref, handle: p.handle }
 }
 
+// The storage of a field of `self`, which no local is, in one, or behind a borrow it holds: none past a
+// box or a handle.
+fn own(cx: &mut Cx, e: &Expr) -> Option<Spot> with Alloc, Panic {
+    let p = path::of(cx, e)?;
+    let steps: Buf<Step> = Buf::new();
+    if p.root != SELF {
+        // What ends `self` has each field in a local.
+        steps.push(Step::Field(excl::own_field(cx, p.root)?))
+    };
+    let deref = false;
+    for s in rows(&cx.here.trace.steps, p.steps) {
+        match *s {
+            path::Step::Field(f) => steps.push(Step::Field(f)),
+            path::Step::Star | path::Step::Frozen => deref = true,
+            path::Step::Handle(_) => return None,
+        }
+    };
+    // Its glue ends the whole of `self`.
+    if steps.is_empty() { return None };
+    Some(Spot { root: SELF, steps: cx.here.terms.steps.id(&steps), deref, handle: false })
+}
+
+// The place `p`, if a field of `self` or in one, was assigned what holds the borrows `to`.
+pub fn puts(cx: &mut Cx, p: &Expr, to: &[Aim]) with Alloc, Panic {
+    if to.is_empty() || own(cx, p).is_none() { return };
+    for &aim in to { join(&mut cx.here.flow.truths.aims, Held { by: SELF, aim }) }
+}
+
+// An `&mut` of the place `p` was taken: of a field of `self`, whoever has it may store a borrow there.
+pub fn opens(cx: &mut Cx, p: &Expr) with Alloc, Panic {
+    if own(cx, p).is_none() { return };
+    if let Some(t) = type_at(cx, p) && !cx.borrows(t) { return };
+    let aim = anywhere(cx);
+    join(&mut cx.here.flow.truths.aims, Held { by: SELF, aim })
+}
+
 fn add(out: &mut Buf<Aim>, a: Aim) with Alloc {
     if !out.contains(&a) { out.push(a) }
 }
@@ -117,13 +157,20 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
     let past = layers(cx, p.ty);
     for _ in past..n {
         let next: Buf<Aim> = Buf::new();
-        for a in &out {
-            if a.to.root == ANYWHERE { add(&mut next, *a) };
-            for &b in &held(cx, a.to.root) { add(&mut next, b) }
-        };
+        for a in &out { leads(cx, *a, &mut next) };
         out = next
     };
     out
+}
+
+// What the borrows in the storage at `a` point to: of a field of `self`, nothing says.
+fn leads(cx: &mut Cx, a: Aim, out: &mut Buf<Aim>) with Alloc, Panic {
+    if a.to.root == ANYWHERE { add(out, a) };
+    if a.to.root == SELF {
+        let any = anywhere(cx);
+        add(out, any)
+    };
+    for &b in &held(cx, a.to.root) { add(out, b) }
 }
 
 fn further(cx: &mut Cx, s: Spot, steps: &[Step]) -> Spot with Alloc, Panic {
@@ -182,9 +229,17 @@ pub fn breaks(cx: &mut Cx, i: usize) with Alloc {
 fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
     match bare(e) {
         Expr::Borrow(m, p) => {
-            // Of a value made there, or behind what that holds.
-            let Some(at) = place(cx, p) else { return gather(cx, root(p), out) };
             let exclusive = *m is Mutability::Mut;
+            let Some(at) = place(cx, p) else {
+                if let Some(to) = own(cx, p) {
+                    add(out, Aim { to, exclusive, element: false });
+                    // A borrow that the code stored in `self` leads there by its other names too.
+                    if to.deref { for a in &held(cx, SELF) { add(out, *a) } };
+                    return
+                };
+                // Of a value made there, or behind what that holds.
+                return gather(cx, root(p), out)
+            };
             let to = spot(cx, &at);
             add(out, Aim { to, exclusive, element: false });
             for a in &behind(cx, &at) {
@@ -203,10 +258,7 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
                 add(out, Aim { to, exclusive: m is Mutability::Mut, element: false })
             };
             if at.deref {
-                for a in &behind(cx, &at) {
-                    if a.to.root == ANYWHERE { add(out, *a) };
-                    for &b in &held(cx, a.to.root) { add(out, b) }
-                }
+                for a in &behind(cx, &at) { leads(cx, *a, out) }
             } else {
                 for &a in &held(cx, at.root) { add(out, a) }
             }
@@ -260,7 +312,16 @@ pub fn gives(cx: &mut Cx, l: LocalId, to: &[Aim]) with Alloc, Panic {
     cx.here.flow.truths.aims.retain(|h| h.by != l);
     let t = cx.local_of(l).ty;
     if to.is_empty() || !cx.borrows(t) { return };
-    for &aim in to { join(&mut cx.here.flow.truths.aims, Held { by: l, aim }) }
+    let writes = may_write(cx, t);
+    for &a in to {
+        let aim = Aim { exclusive: a.exclusive && writes, ..a };
+        join(&mut cx.here.flow.truths.aims, Held { by: l, aim })
+    }
+}
+
+// Whether code may write by a value of type `t` what the borrows it was made of point to.
+fn may_write(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    cx.has_mut(t) || hands::may_write(cx, t)
 }
 
 fn join(hs: &mut Buf<Held>, h: Held) with Alloc {
@@ -282,7 +343,13 @@ pub fn gains(cx: &mut Cx, p: &Place, to: &[Aim]) with Alloc, Panic {
     } else {
         holders.push(p.root)
     };
-    for &by in &holders { for &aim in to { join(&mut cx.here.flow.truths.aims, Held { by, aim }) } }
+    let writes = may_write(cx, p.ty);
+    for &by in &holders {
+        for &a in to {
+            let aim = Aim { exclusive: a.exclusive && writes, ..a };
+            join(&mut cx.here.flow.truths.aims, Held { by, aim })
+        }
+    }
 }
 
 // Local `l` is new: nothing holds a borrow of it, and it holds none.
@@ -340,6 +407,16 @@ pub fn pierces(cx: &mut Cx, p: &Place) with Alloc, Panic {
         holders.push(p.root)
     };
     for &l in &holders { for a in &held(cx, l) { if a.writes() { strikes(cx, a.to, None) } } }
+}
+
+// Code was handed the value of `e`, which holds `&mut`s, and may have written by each.
+pub fn hands(cx: &mut Cx, e: &Expr) with Alloc, Panic {
+    for a in &within(cx, e) {
+        if a.writes() {
+            strikes(cx, a.to, None);
+            if !(a.to.root is SELF | ANYWHERE) { wields(cx, a.to.root, None) }
+        }
+    }
 }
 
 // Code wrote through what local `l` holds, at field `f`.
