@@ -1,5 +1,5 @@
 // How A64 holds the addresses left open in its code, by the numbers its ABI gives them.
-use machine::object::{Format, Meaning, Wire, aligned};
+use machine::object::{Format, Meaning, Turn, Wire, aligned};
 
 pub const FORMAT: Format = Format {
     name: "AArch64",
@@ -7,6 +7,9 @@ pub const FORMAT: Format = Format {
     address: 257,
     low: 258,
     import: 1025,
+    moved: 1027,
+    copied: 1024,
+    own: 1030,
     loader: "/lib/ld-linux-aarch64.so.1",
     // Of 64 KiB, which some kernels have.
     page: 0x1_0000,
@@ -30,14 +33,26 @@ pub const OWN_LOW: u32 = 551;
 
 const R_PREL64: u32 = 260;
 const R_PREL32: u32 = 261;
+const R_ADR: u32 = 274;
 const R_LDST8: u32 = 278;
+const R_BRANCH19: u32 = 280;
 const R_JUMP: u32 = 282;
 const R_LDST16: u32 = 284;
 const R_LDST32: u32 = 285;
 const R_LDST64: u32 = 286;
 const R_LDST128: u32 = 299;
+const R_PLT32: u32 = 314;
 const R_OWN_WORD_PAGE: u32 = 541;
 const R_OWN_WORD_LOW: u32 = 542;
+const R_OWN_MOV_HIGH: u32 = 545;
+const R_OWN_MOV_LOW: u32 = 548;
+const R_OWN_LOW_CHECKED: u32 = 550;
+const R_TLSDESC_PAGE: u32 = 562;
+const R_TLSDESC_LOAD: u32 = 563;
+const R_TLSDESC_ADD: u32 = 564;
+const R_TLSDESC_CALL: u32 = 569;
+
+const NOP: u32 = 0xD503_201F;
 
 // What an access of the place of a symbol in its page counts in, by its relocation's number.
 fn counts_in(kind: u32) -> Option<u32> {
@@ -55,11 +70,14 @@ pub handler Wired for Wire with Panic portable {
     fn meaning(kind) {
         Some(match kind {
             0 | 256 => Nothing,
-            CALL | R_JUMP | R_PREL32 | R_PREL64 => Near,
-            258 | PAGE | ADD_LOW | R_LDST8 | R_LDST16 | R_LDST32 | R_LDST64 | R_LDST128 => Whole,
+            CALL | R_JUMP | R_PLT32 | R_BRANCH19 => Near,
+            PAGE | ADD_LOW | R_LDST8 | R_LDST16 | R_LDST32 | R_LDST64 | R_LDST128 => Whole,
+            R_ADR | R_PREL32 | R_PREL64 => Whole,
+            258 => Meaning::Low,
             SLOT_PAGE | SLOT_LOW => Word,
             R_OWN_WORD_PAGE | R_OWN_WORD_LOW => OwnWord,
-            OWN_HIGH | OWN_LOW => Own,
+            OWN_HIGH | OWN_LOW | R_OWN_LOW_CHECKED | R_OWN_MOV_HIGH | R_OWN_MOV_LOW => Own,
+            R_TLSDESC_PAGE | R_TLSDESC_LOAD | R_TLSDESC_ADD | R_TLSDESC_CALL => Asks,
             _ => return None,
         })
     }
@@ -70,7 +88,7 @@ pub handler Wired for Wire with Panic portable {
                 store_le(out, at, u32::try_from(to) ?? return false);
                 return true
             },
-            R_PREL32 => {
+            R_PREL32 | R_PLT32 => {
                 store_le(out, at, i32::try_from(d) ?? return false);
                 return true
             },
@@ -92,11 +110,22 @@ pub handler Wired for Wire with Panic portable {
                 let n = pages.wrap::<u32>();
                 was & 0x9F00_001F | (n & 3) << 29 | (n >> 2 & 0x7FFFF) << 5
             },
+            R_BRANCH19 => {
+                if d & 3 != 0 || !(-0x10_0000 <= d < 0x10_0000) { return false };
+                was & 0xFF00_001F | ((d >> 2).wrap::<u32>() & 0x7FFFF) << 5
+            },
+            R_ADR => {
+                if !(-0x10_0000 <= d < 0x10_0000) { return false };
+                let n = d.wrap::<u32>();
+                was & 0x9F00_001F | (n & 3) << 29 | (n >> 2 & 0x7FFFF) << 5
+            },
             OWN_HIGH => {
                 if !(0 <= to < 0x100_0000) { return false };
                 was & 0xFFC0_03FF | (to >> 12).wrap::<u32>() << 10
             },
-            OWN_LOW => was & 0xFFC0_03FF | (to & 0xFFF).wrap::<u32>() << 10,
+            OWN_LOW | R_OWN_LOW_CHECKED => { was & 0xFFC0_03FF | (to & 0xFFF).wrap::<u32>() << 10 },
+            R_OWN_MOV_HIGH => was & 0xFFE0_001F | ((to >> 16).wrap::<u32>() & 0xFFFF) << 5,
+            R_OWN_MOV_LOW => was & 0xFFE0_001F | (to.wrap::<u32>() & 0xFFFF) << 5,
             _ => {
                 let by = counts_in(kind) ?? return false;
                 let low = (to & 0xFFF).wrap::<u32>();
@@ -121,6 +150,20 @@ pub handler Wired for Wire with Panic portable {
             },
             _ => kind,
         }
+    }
+    // Of `adrp x0; ldr x1, [x0]; add x0, x0; blr x1`, each with a relocation: the first two become
+    // `movz x0, high; movk x0, low`, or `adrp x0, word; ldr x0, [x0, word]`.
+    fn answer(kind, out, at, theirs) {
+        let (code, kind) = match (kind, theirs) {
+            (R_TLSDESC_PAGE, false) => (0xD2A0_0000, R_OWN_MOV_HIGH),
+            (R_TLSDESC_LOAD, false) => (0xF280_0000, R_OWN_MOV_LOW),
+            (R_TLSDESC_PAGE, true) => (0x9000_0000, R_OWN_WORD_PAGE),
+            (R_TLSDESC_LOAD, true) => (0xF940_0000, R_OWN_WORD_LOW),
+            (R_TLSDESC_ADD | R_TLSDESC_CALL, _) => (NOP, 0u32),
+            _ => return None,
+        };
+        store_le(out, at, code);
+        Some(Turn { kind, at })
     }
     fn step(out, at, place, word) {
         // `adrp x16, word; ldr x17, [x16, word]; br x17`

@@ -4,7 +4,7 @@
 //
 // A piece of fewer than 16 bytes is in the low part of a register. What is above it is junk, which an
 // operation may work on too, since none faults. What A64 does not do to lanes is done to each by itself.
-use native::mir::{Bin, Cast, Rep, Reg, Test, Trap, Un, Val, bytes};
+use native::mir::{Lane, Bin, Cast, Rep, Reg, Test, Trap, Un, Val, bytes};
 use arm64::float;
 use arm64::hold::{Cx, Place, bits, copy_vec, imm, load_from, load_vec, now, ones};
 use arm64::hold::{store_to, store_vec, vec_bit, wide};
@@ -22,14 +22,16 @@ enum Shape: forget copy {
 
 fn shape(r: Rep) -> (u32, Shape) with Panic {
     match r {
-        Rep::Lanes(n, w) => (n, Ints(lane(w))),
-        Rep::Reals(n, w) => (n, Floats(if w == 32 { Single } else { Double })),
-        Rep::Truths(n, _) => (n, Shape::Mask),
+        Rep::Vector(Lane::Int, n, w) => (u32::from(n), Ints(lane(w))),
+        Rep::Vector(Lane::Real, n, w) => (u32::from(n), Floats(
+            if w == 32 { Single } else { Double },
+        )),
+        Rep::Vector(Lane::Truth, n, _) => (u32::from(n), Shape::Mask),
         _ => Panic.panic("only a vector has lanes"),
     }
 }
 
-fn lane(bits: u32) -> Width {
+fn lane(bits: u8) -> Width {
     match bits {
         8 => B,
         16 => H,
@@ -52,7 +54,7 @@ impl Shape {
 
 // How many bytes of the frame a vector takes.
 pub fn size(r: Rep) -> u32 {
-    if let Rep::Truths(n, _) = r { n } else { bytes(r).wrap::<u32>() }
+    if let Rep::Vector(Lane::Truth, n, _) = r { u32::from(n) } else { bytes(r).wrap::<u32>() }
 }
 
 // The next bytes of `left` one access has.
@@ -137,7 +139,7 @@ fn write(cx: Cx, d: Reg, at: u32, n: u32, from: Vec) with Asm, Panic {
         if at == 0 {
             copy_vec(x, from)
         } else {
-            ins(MoveLane(lane(n *% 8), x, (at / n.max(1)).wrap::<u8>(), from, 0))
+            ins(MoveLane(lane((n *% 8).wrap::<u8>()), x, (at / n.max(1)).wrap::<u8>(), from, 0))
         }
     };
     match cx.placed(Val::Reg(d)) {
@@ -260,9 +262,9 @@ fn put_real(cx: Cx, d: Reg, k: u32, f: Real, from: Vec) with Asm, Panic {
 // Reads the vector `d` from memory, and writes one there.
 pub fn load(cx: Cx, d: Reg, r: Rep, from: Place) with Asm, Panic {
     match r {
-        Rep::Truths(n, bits) if bits != 8 => {
+        Rep::Vector(Lane::Truth, n, bits) if bits != 8 => {
             let w = lane(bits);
-            pieces(n, w.bytes(), |at, k| {
+            pieces(u32::from(n), w.bytes(), |at, k| {
                 load_vec(k *% w.bytes(), Vec(0), from.plus(far(at *% w.bytes())));
                 narrowed(Vec(0), w);
                 write(cx, d, at, k, Vec(0))
@@ -277,9 +279,9 @@ pub fn load(cx: Cx, d: Reg, r: Rep, from: Place) with Asm, Panic {
 
 pub fn store(cx: Cx, r: Rep, v: Val, to: Place) with Asm, Panic {
     match r {
-        Rep::Truths(n, bits) if bits != 8 => {
+        Rep::Vector(Lane::Truth, n, bits) if bits != 8 => {
             let w = lane(bits);
-            pieces(n, w.bytes(), |at, k| {
+            pieces(u32::from(n), w.bytes(), |at, k| {
                 let x = read(cx, v, at, k, Vec(0));
                 copy_vec(Vec(0), x);
                 widened(Vec(0), w);
@@ -464,7 +466,7 @@ pub fn trap(cx: Cx, d: Reg, past: Reg, o: Trap, r: Rep, a: Val, b: Val) with Asm
         }
     };
     let (sum, over) = (Vec(5), Vec(6));
-    pieces(n, w.bytes(), |at, k| {
+    pieces(u32::from(n), w.bytes(), |at, k| {
         let x = read(cx, a, at *% w.bytes(), k *% w.bytes(), Vec(0));
         let y = read(cx, b, at *% w.bytes(), k *% w.bytes(), Vec(1));
         match o {
@@ -518,7 +520,7 @@ pub fn compare(cx: Cx, d: Reg, o: Test, r: Rep, a: Val, b: Val) with Asm, Panic 
         FLt => (VFGt, true, false),
         FLe => (VFGe, true, false),
     };
-    pieces(n, w.bytes(), |at, k| {
+    pieces(u32::from(n), w.bytes(), |at, k| {
         let x = read(cx, a, at *% w.bytes(), k *% w.bytes(), Vec(0));
         let y = read(cx, b, at *% w.bytes(), k *% w.bytes(), Vec(1));
         let (x, y) = if turned { (y, x) } else { (x, y) };
@@ -535,7 +537,7 @@ pub fn compare(cx: Cx, d: Reg, o: Test, r: Rep, a: Val, b: Val) with Asm, Panic 
 pub fn select(cx: Cx, d: Reg, r: Rep, c: Val, a: Val, b: Val) with Asm, Panic {
     let (n, s) = shape(r);
     let w = s.width();
-    pieces(n, w.bytes(), |at, k| {
+    pieces(u32::from(n), w.bytes(), |at, k| {
         let m = read(cx, c, at, k, Vec(5));
         copy_vec(Vec(5), m);
         widened(Vec(5), w);
@@ -549,7 +551,7 @@ pub fn select(cx: Cx, d: Reg, r: Rep, c: Val, a: Val, b: Val) with Asm, Panic {
 pub fn mul_add(cx: Cx, d: Reg, r: Rep, a: Val, b: Val, c: Val) with Asm, Panic {
     let (n, s) = shape(r);
     let w = s.width();
-    pieces(n, w.bytes(), |at, k| {
+    pieces(u32::from(n), w.bytes(), |at, k| {
         let (at, k) = (at *% w.bytes(), k *% w.bytes());
         let z = read(cx, c, at, k, Vec(5));
         copy_vec(Vec(5), z);
@@ -572,7 +574,15 @@ fn joined(cx: Cx, a: Val, n: u32, o: Lanes3) with Asm, Panic {
             if at == 0 {
                 copy_vec(Vec(0), x)
             } else {
-                ins(MoveLane(lane(k *% 8), Vec(0), (at / k.max(1)).wrap::<u8>(), x, 0))
+                ins(
+                    MoveLane(
+                        lane((k *% 8).wrap::<u8>()),
+                        Vec(0),
+                        (at / k.max(1)).wrap::<u8>(),
+                        x,
+                        0,
+                    ),
+                )
             }
         })
     };
@@ -826,7 +836,7 @@ fn splat(cx: Cx, d: Reg, n: u32, s: Shape, a: Val) with Asm, Panic {
         return write(cx, d, 0, 16, to)
     };
     from(Vec(0));
-    pieces(n, w.bytes(), |at, k| write(cx, d, at *% w.bytes(), k *% w.bytes(), Vec(0)))
+    pieces(u32::from(n), w.bytes(), |at, k| write(cx, d, at *% w.bytes(), k *% w.bytes(), Vec(0)))
 }
 
 // ── Casts ──
