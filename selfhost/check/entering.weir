@@ -1071,9 +1071,12 @@ fn gives(cx: &mut Cx, o: decl::Op) -> Bool with Alloc, Panic {
 
 // Whether an op of what instance `i` is given may lend.
 fn hands_on(cx: &mut Cx, i: InstId) -> Bool with Alloc, Panic {
+    let canonical = cx.here.trace.insts[i.0].from is Source::Canonical;
     for &j in &reached(cx, i) {
-        if j == i { continue };
-        let of = cx.here.trace.insts[j.0].of ?? return true;
+        let at = cx.here.trace.insts[j.0];
+        // An owner's `alloc` and `free` lend a trait's clause nothing.
+        if j == i || canonical && at.owner.is_some() { continue };
+        let of = at.of ?? return true;
         for o in &ops(cx, of) { if gives(cx, *o) { return true } }
     };
     false
@@ -1090,7 +1093,8 @@ pub fn lenders(cx: &mut Cx, i: InstId, o: decl::Op, t: TyId, stores: Bool) -> Bu
     let of = at.of ?? return out;
     if !cx.borrows(t) { return out };
     match at.from {
-        Installed(_) => {
+        // A canonical handler has no state of its own.
+        Installed(_) | Canonical => {
             if !stores && loan::lends_state(cx, at.from, of, o, t) { out.push(i) };
             if (stores || o.state.is_none()) && hands_on(cx, i) {
                 for &j in &reached(cx, i) { if j != i { out.push(j) } }
@@ -1102,7 +1106,7 @@ pub fn lenders(cx: &mut Cx, i: InstId, o: decl::Op, t: TyId, stores: Bool) -> Bu
             let lends = if stores { any } else { o.state.unwrap_or(any) };
             if lends { out.push(i) }
         },
-        Canonical | Own => (),
+        Own => (),
     };
     out
 }
