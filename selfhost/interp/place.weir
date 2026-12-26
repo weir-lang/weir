@@ -443,6 +443,26 @@ pub fn lend(m: &mut Machine, how: Mutability, p: PlaceId) -> Value with
     borrowed(m, f, how)
 }
 
+// A borrow of `n`, a view's `len`, which has no storage: all of one number share some.
+fn counted(m: &mut Machine, n: u32, how: Mutability) -> Value with
+    Alloc,
+    Panic,
+    Throw<Stopped>,
+    Watch,
+{
+    let known: Option<ObjId> = m.lens.get(&n).copied();
+    let o = known ?? {
+        let o = m.mem.make(Is::Static, &[Value::count(u64::from(n))]);
+        let row = m.mem.obj_mut(o);
+        row.lent = true;
+        row.leaked = true;
+        begun(m, o);
+        m.lens.insert(n, o);
+        o
+    };
+    Value::Ref(o.at(0), m.ways.plain(how is Mut))
+}
+
 // Borrows what `f` found.
 pub fn borrowed(m: &mut Machine, f: Found, how: Mutability) -> Value with
     Alloc,
@@ -467,7 +487,7 @@ pub fn borrowed(m: &mut Machine, f: Found, how: Mutability) -> Value with
         // The compiler settles every local that is borrowed whole.
         Reg(_) => ill("a register is borrowed"),
         Inside(_) => ill("`self` is borrowed whole"),
-        Len(_) => ill("a view's `len` is borrowed"),
+        Len(n) => counted(m, n, how),
     }
 }
 

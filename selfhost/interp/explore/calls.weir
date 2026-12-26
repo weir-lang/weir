@@ -2,7 +2,7 @@
 // code is left out, so that the innermost of the program's stands at its call of it; and code that a
 // clause serves is under the clause, wherever its frames wait.
 use std::buf::{Buf};
-use std::bytes::{contains};
+use std::bytes::{contains, is_ascii_uppercase};
 use std::clone::{Clone, DeriveClone};
 use std::string::{String, append_fmt};
 use elab::name::{Name};
@@ -68,6 +68,22 @@ pub fn text(c: &Code, name: Name) -> String with Alloc, Panic {
     String::from_utf8_lossy(c.names.text(name))
 }
 
+// Function `name` by its module, as a program writes it: `bank::serve` of `serve__bank`, and
+// `std::buf::Buf::push` of the method `Buf__std__buf__push`.
+fn path(c: &Code, name: Name) -> String with Alloc, Panic {
+    let n = c.names.text(name);
+    let (first, module) = n.split_once_str(b"__") ?? return text(c, name);
+    if first.is_empty() { return text(c, name) };
+    // A type is written with a capital, a function and a module without.
+    let method = if is_ascii_uppercase(first[0]) { module.rsplit_once_str(b"__") } else { None };
+    let (module, last) = method ?? (module, b"");
+    let out = String::new();
+    for m in module.split_str(b"__") { out.push_fmt(f"{String::from_utf8_lossy(m)}::") };
+    out.push_fmt(f"{String::from_utf8_lossy(first)}");
+    if !last.is_empty() { out.push_fmt(f"::{String::from_utf8_lossy(last)}") };
+    out
+}
+
 // Whether `i` answers what a program draws of `std::rand`.
 pub fn is_draw(m: &Machine, i: InstId) -> Bool with Panic {
     m.code.names.text(m.code.effect(m.inst(i).effect)) == b"Draw__std__rand"
@@ -122,7 +138,7 @@ fn walk(
                     // Under all of it is what supplies `main`'s capabilities, nobody's code.
                     if f.below.is_some() { out.calls.push(Call { name: None, at: here }) }
                 } else if !is_std(c, p.name) {
-                    out.calls.push(Call { name: Some(text(c, p.name)), at: here })
+                    out.calls.push(Call { name: Some(path(c, p.name)), at: here })
                 };
                 at = None
             },
