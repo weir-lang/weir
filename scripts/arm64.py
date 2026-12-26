@@ -35,7 +35,8 @@ def report(text):
 
 
 def asked(oracle, words, path, seconds):
-    env = {**os.environ, "WEIR_DEVICE": "sim"}
+    # The CPU features a program asks for are x86-64's: aarch64 has none of them.
+    env = {**os.environ, "WEIR_DEVICE": "sim", "WEIR_CPU": "none"}
     try:
         r = subprocess.run([oracle, *words, path], capture_output=True, env=env, timeout=seconds)
     except subprocess.TimeoutExpired:
