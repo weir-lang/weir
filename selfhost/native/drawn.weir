@@ -9,6 +9,7 @@
 use std::buf::{Buf};
 use std::cmp::{min};
 use std::rand::{Random, below, chance, choose, coin, index, next_u64};
+use native::cpu::{Feature, NONE};
 use native::mir::{Bin, Build, Case, Cast, Code, FunId, Global, Inst, Label, Mir, Rep, Rmw, Rt};
 use native::mir::{ANSWER, ASKED, Delim, HEADER, RESUME, SHIELDED, Slot, Test, Trap, Un, Val};
 use native::mir::{ask_of, begin, bin, bytes, cast, first, lane, load, mul_add, offset, pair, past};
@@ -74,7 +75,7 @@ struct Draw {
 
 const WORDS: [Rep; 5] = [I1, I8, I16, I32, I64];
 const SCALARS: [Rep; 9] = [I1, I8, I16, I32, I64, I64, F32, F64, Rep::Ptr];
-const VECTORS: [Rep; 8] = [
+const VECTORS: [Rep; 14] = [
     Lanes(16, 8),
     Lanes(8, 16),
     Lanes(4, 32),
@@ -83,6 +84,12 @@ const VECTORS: [Rep; 8] = [
     Lanes(8, 8),
     Reals(4, 32),
     Reals(2, 64),
+    Lanes(64, 8),
+    Lanes(8, 32),
+    Lanes(4, 16),
+    Lanes(2, 32),
+    Reals(8, 32),
+    Reals(2, 32),
 ];
 
 // The fields of a record: how many bytes it has, and each one's place and how it is held.
@@ -634,7 +641,7 @@ impl Draw {
             },
             Lanes(n, w) => {
                 let a = self.value(r);
-                match below(9) {
+                match below(14) {
                     0..=2 => {
                         let b = self.value(r);
                         let o = of(
@@ -683,16 +690,76 @@ impl Draw {
                     6 => {
                         let t = self.value(truth(r));
                         self.keep(t, truth(r));
-                        match below(3) {
+                        match below(5) {
                             0 => self.keep(un(Un::AnyLane, truth(r), t), I1),
                             1 => self.keep(un(Un::AllLanes, truth(r), t), I1),
+                            2 => {
+                                let u = self.value(truth(r));
+                                let o = of(&[Bin::And, Bin::Or, Bin::Xor]);
+                                self.keep(bin(o, truth(r), t, u), truth(r))
+                            },
+                            3 => self.keep(un(of(&[Un::Not, Un::Reverse]), truth(r), t), truth(r)),
                             _ => self.keep(un(Un::LaneBits, truth(r), t), I64),
                         };
+                    },
+                    8 => {
+                        let k = un(Un::Splat, r, Val::Bits(below(64) & u64::from(w - 1)));
+                        let o = of(
+                            &[Bin::Shl, Bin::ShrS, Bin::ShrU, Bin::RotateLeft, Bin::RotateRight],
+                        );
+                        self.keep(bin(o, r, a, k), r);
+                    },
+                    9 => {
+                        let b = self.value(r);
+                        self.keep(bin(of(&[Bin::MulHighS, Bin::MulHighU]), r, a, b), r);
+                    },
+                    10 => {
+                        let b = self.value(r);
+                        let (d, past) = (reg(), reg());
+                        let o = of(
+                            &[
+                                Trap::AddS,
+                                Trap::AddU,
+                                Trap::SubS,
+                                Trap::SubU,
+                                Trap::MulS,
+                                Trap::MulU,
+                            ],
+                        );
+                        put(Inst::Trap(d, past, o, r, a, b));
+                        self.keep(Val::Reg(d), r);
+                        self.keep(Val::Reg(past), truth(r));
+                    },
+                    11 => {
+                        let v = of(&[8u32, 16, 32, 64]);
+                        if v == w || 512 < n * v { return };
+                        let to = Lanes(n, v);
+                        let o = if v < w { Cast::Trunc } else { of(&[Cast::ExtS, Cast::ExtU]) };
+                        let x = cast(o, r, to, a);
+                        self.keep(un(of(&[Un::ReduceAdd, Un::ReduceXor]), to, x), lane(to));
+                    },
+                    12 => if coin() {
+                        self.keep(cast(Cast::Trunc, r, truth(r), a), truth(r));
+                    } else {
+                        let t = self.value(truth(r));
+                        self.keep(cast(of(&[Cast::ExtS, Cast::ExtU]), truth(r), r, t), r);
+                    },
+                    13 => {
+                        if 512 < n * 32 { return };
+                        let to = Reals(n, if n * 64 <= 512 && coin() { 64 } else { 32 });
+                        let x = cast(of(&[Cast::SToF, Cast::UToF]), r, to, a);
+                        let back = cast(of(&[Cast::FToS, Cast::FToU]), to, r, x);
+                        self.keep(back, r);
+                        self.keep(un(Un::ReduceFMax, to, x), lane(to));
                     },
                     7 => match w {
                         8 if coin() => {
                             let row = self.value(Lanes(16, 8));
                             self.keep(bin(Bin::Lookup16, r, a, row), r);
+                            if 16 < n {
+                                let rows = self.value(r);
+                                self.keep(bin(Bin::LookupWide, r, a, rows), r);
+                            }
                         },
                         8 | 16 => {
                             let b = self.value(r);
@@ -1100,6 +1167,157 @@ pub fn knot(count: usize, crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc:
     (m, FunId(0))
 }
 
+// A program with loops that ask of two numbers, which grow by 1 each turn, whether each is below its
+// end: from where, and how far, is what it is called with, near the ends of what they can
+// be too. A turn writes to a row of memory and adds up; which question ends the loop is said.
+pub fn asking() -> (Mir, FunId) with Random, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"asked", &[I64, I64, I64, I64, I64], None);
+    {
+        with Build(&mut m);
+        let row = Val::Slot(slot(64, 8));
+        for _ in 0..4 {
+            let r = if coin() { I64 } else { I32 };
+            let (size, align) = (bytes(r), bytes(r));
+            let signed = coin();
+            let given = |n: u32| if r is I64 {
+                Val::Param(n)
+            } else {
+                cast(Cast::Trunc, I64, I32, Val::Param(n))
+            };
+            let (i, n) = (Val::Slot(slot(size, align)), Val::Slot(slot(size, align)));
+            let sum = Val::Slot(slot(8, 8));
+            put(Fill(row, Val::Bits(0), Val::Bits(64)));
+            put(Inst::Store(r, given(0), i, align));
+            put(Inst::Store(r, given(1), n, align));
+            put(Inst::Store(I64, Val::Bits(0), sum, 8));
+            let (a, b) = (given(2), given(3));
+            let (head, body, full, over, out) = (label(), label(), label(), label(), label());
+            put(Inst::Jump(head));
+            put(Inst::Label(head));
+            let x = load(r, n, align);
+            // Either way round.
+            if coin() {
+                put(Inst::Branch(test(if signed { LtS } else { LtU }, r, x, a), body, full))
+            } else {
+                put(Inst::Branch(test(if signed { LeS } else { LeU }, r, a, x), full, body))
+            };
+            put(Inst::Label(body));
+            // Within the row, whatever `x` is.
+            let wide = if r is I64 { x } else { cast(Cast::ExtU, I32, I64, x) };
+            let at = within(row, bin(Bin::And, I64, wide, Val::Bits(7)), 8);
+            if coin() {
+                put(Inst::Store(I64, Val::Param(4), at, 8))
+            } else {
+                put(Inst::Store(I64, wide, at, 8))
+            };
+            let more = bin(Bin::Add, I64, load(I64, sum, 8), wide);
+            put(Inst::Store(I64, more, sum, 8));
+            put(Inst::Store(r, bin(Bin::Add, r, x, Val::Bits(1)), n, align));
+            let next = bin(Bin::Add, r, load(r, i, align), Val::Bits(1));
+            put(Inst::Store(r, next, i, align));
+            put(Inst::Branch(test(if coin() { LtS } else { LtU }, r, next, b), head, over));
+            put(Inst::Label(full));
+            runtime(Rt::OutUint, &[Val::Bits(1)], None);
+            put(Inst::Jump(out));
+            put(Inst::Label(over));
+            runtime(Rt::OutUint, &[Val::Bits(2)], None);
+            put(Inst::Jump(out));
+            put(Inst::Label(out));
+            runtime(Rt::OutUint, &[load(I64, sum, 8)], None);
+            for v in [i, n] {
+                let v = load(r, v, align);
+                let v = if r is I64 { v } else { cast(Cast::ExtU, I32, I64, v) };
+                runtime(Rt::OutUint, &[v], None)
+            };
+            for k in 0u64..8 { runtime(Rt::OutUint, &[load(I64, past(row, 8 * k), 8)], None) }
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        for _ in 0..5 {
+            // Few turns by one question at least, for a loop that goes round all numbers never ends.
+            let base = |k: u64| [0u64, 1 << 31, 1 << 32, 1 << 63][k.wrap::<usize>() % 4] -% below(
+                5,
+            );
+            let args: Buf<Val> = Buf::new();
+            let (i, n) = (base(below(4)), base(below(4)));
+            args.push(Val::Bits(i));
+            args.push(Val::Bits(n));
+            args.push(Val::Bits(n +% below(24) -% 3));
+            args.push(Val::Bits(i +% below(24) -% 3));
+            args.push(Val::Bits(next_u64()));
+            call(FunId(0), &args, reg(), None)
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    (m, FunId(1))
+}
+
+// A program that asks of numbers whether each is from one constant to another, by two questions in
+// all the ways there are to ask them, of all widths.
+pub fn ranged() -> (Mir, FunId) with Random, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    let about: Buf<u64> = Buf::new();
+    m.start(b"asked", &[I64], None);
+    {
+        with Build(&mut m);
+        for _ in 0..12 {
+            let r = *choose(&[Rep::I8, Rep::I16, I32, I64]).expect("a width");
+            let x = if r is I64 { Val::Param(0) } else { cast(Cast::Trunc, I64, r, Val::Param(0)) };
+            let top = 1 << (bytes(r) * 8 - 1);
+            // Near where the numbers end, with a sign or without, or anywhere.
+            let one = *choose(&[0u64, top, next_u64()]).expect("a number") +% below(9) -% 4;
+            let two = if coin() { one +% below(12) -% 2 } else { next_u64() };
+            about.push(one);
+            about.push(two);
+            let signed = coin();
+            let (yes, no, on, over) = (label(), label(), label(), label());
+            for (k, n, next) in [(true, one, on), (false, two, yes)] {
+                // At least `one`, then at most `two`, or past it and short of it.
+                let equal = coin();
+                let turned = coin();
+                let n = Val::Bits(n);
+                let (a, b) = if k != turned { (n, x) } else { (x, n) };
+                let o = match (signed, equal) {
+                    (true, true) => LeS,
+                    (true, false) => LtS,
+                    (false, true) => LeU,
+                    (false, false) => LtU,
+                };
+                let c = test(o, r, a, b);
+                put(if turned { Inst::Branch(c, no, next) } else { Inst::Branch(c, next, no) });
+                if k { put(Inst::Label(on)) }
+            };
+            put(Inst::Label(yes));
+            runtime(Rt::OutUint, &[Val::Bits(1)], None);
+            put(Inst::Jump(over));
+            put(Inst::Label(no));
+            runtime(Rt::OutUint, &[Val::Bits(0)], None);
+            put(Inst::Jump(over));
+            put(Inst::Label(over))
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        for &n in &about {
+            for by in [0u64, 1, 0 -% 1, 2, 0 -% 2] {
+                call(FunId(0), &[Val::Bits(n +% by)], reg(), None)
+            }
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    (m, FunId(1))
+}
+
 // A program that says of numbers at the ends of what they can be, and beside what each of some
 // constants divides, whether it divides them, or, where `whole`, how often and what is left.
 pub fn divided(whole: Bool) -> (Mir, FunId) with Alloc {alloc: tail}, Panic {
@@ -1186,6 +1404,7 @@ pub fn program(kinds: Kinds) -> (Mir, FunId) with Random, Alloc {alloc: tail}, P
         let ret = if ret is Some(View) { Some(I32) } else { ret };
         let unwinds = !last && chance(0.4);
         m.start(b"f", &params, ret);
+        if kinds.lanes { m.compiled_with(of(&[NONE, Feature::Sse42.set(), Feature::Avx2.set()])) };
         {
             with Build(&mut m);
             let spots: Buf<Spot> = Buf::new();

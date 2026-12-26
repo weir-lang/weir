@@ -107,8 +107,9 @@ impl Vars {
         self.spans[usize::from(s.0)]
     }
 
-    pub fn make(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
-        self.sort(m, f);
+    // A variable of a vector's type is one where `fills` says that a register holds it whole.
+    pub fn make(&mut self, m: &Mir, f: Fun, fills: fn(Rep) -> Bool) with Alloc, Panic {
+        self.sort(m, f, fills);
         self.places.clear();
         self.slots.clear();
         self.spans.clear();
@@ -124,15 +125,17 @@ impl Vars {
     }
 
     // Tells the variables from memory.
-    fn sort(&mut self, m: &Mir, f: Fun) with Alloc, Panic {
+    fn sort(&mut self, m: &Mir, f: Fun, fills: fn(Rep) -> Bool) with Alloc, Panic {
         self.sorts.clear();
         self.sorts.resize(f.slots.len, Unseen);
         let slots = f.slots.of(&m.slots);
         for &i in f.code.of(&m.code) {
             match i {
-                Load(_, r, Val::Slot(s), _) => self.whole(s, r, slots[usize::from(s.0)].size),
+                Load(_, r, Val::Slot(s), _) => {
+                    self.whole(s, r, slots[usize::from(s.0)].size, fills)
+                },
                 Store(r, v, Val::Slot(s), _) => {
-                    self.whole(s, r, slots[usize::from(s.0)].size);
+                    self.whole(s, r, slots[usize::from(s.0)].size, fills);
                     if let Val::Slot(t) = v { self.sorts[usize::from(t.0)] = Memory }
                 },
                 _ if is_note(i) => (),
@@ -148,10 +151,10 @@ impl Vars {
     }
 
     // Slot `s`, of `size` bytes, is accessed as `r`.
-    fn whole(&mut self, s: Slot, r: Rep, size: u64) with Panic {
+    fn whole(&mut self, s: Slot, r: Rep, size: u64, fills: fn(Rep) -> Bool) with Panic {
         let k = usize::from(s.0);
         self.sorts[k] = match self.sorts[k] {
-            Unseen if bytes(r) == size && !is_vector(r) => Whole(r),
+            Unseen if bytes(r) == size && (!is_vector(r) || fills(r)) => Whole(r),
             Whole(q) if q == r => Whole(r),
             _ => Memory,
         }

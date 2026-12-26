@@ -20,7 +20,7 @@ use std::id::{BitSet, IdMap};
 use native::mir::{Cast, Fun, Inst, Label, Mir, Reg, Rep, Slot, Val, bytes, each_def, each_use, written};
 use native::mir::{Un, param};
 use machine::live::{Vars, each_target, is_note};
-use machine::regs::{Home, Registers, Selects, Spot, answers_apart, is_vector};
+use machine::regs::{Count, Home, Registers, Selects, Spot, Taken, answers_apart, is_vector};
 use machine::window::{Windows};
 
 // What a value stands for where it is made of another alone.
@@ -45,8 +45,12 @@ struct Life: forget copy {
     // That of its writes alone.
     writes: u32 = 0,
     alias: Alias = Own,
-    // Of a vector, whether something makes it or reads it in memory.
+    // Of a vector, whether something makes it or reads it in memory; whether its lanes are alike,
+    // and its 8 bytes that repeat or the address it stays at for good, where those are known.
     framed: Bool = false,
+    alike: Bool = false,
+    fixed: Option<u64> = None,
+    stays: Option<Val> = None,
     // Whether its last use is by the branch right after it.
     branched: Bool = false,
     // The variable it was loaded from.
@@ -92,6 +96,8 @@ pub struct Save: forget copy {
     to: u32,
     pub home: Home<u8, u8>,
     pub at: u32,
+    // How many bytes of it, where it is a vector's.
+    pub room: u32,
 }
 
 impl Save {
@@ -106,6 +112,11 @@ const PAIRED: usize = 0x7FFF_FFFF;
 
 pub struct Plan {
     pub regs: Registers,
+    // The first register of floats that a value may be in: more are left to selection where an
+    // operation takes them, or a call their place for its arguments. And the bytes of the widest
+    // vector a register has.
+    first: u8,
+    pub widest: u64,
     // By a parameter's place, by a slot's past them, then by a register's.
     homes: Buf<Home<u8, u8>>,
     params: usize,
@@ -156,6 +167,11 @@ pub struct Plan {
     // The loads whose memory nothing has written to since: into what, from where, as what. And the
     // values one instruction can read from there itself, with where that is.
     loaded: Buf<(Reg, Val, Rep)>,
+    // The comparisons of vectors of the block being read, and those that a choice is one with.
+    tests: Buf<(Reg, Inst)>,
+    // Vectors of bytes below 16.
+    small: BitSet<Reg>,
+    joined: Buf<(Reg, Inst)>,
     folds: Buf<(usize, Val)>,
     // Whether the instruction being read has its vectors in registers.
     able: Bool,
@@ -219,6 +235,8 @@ impl Plan {
     pub fn new(regs: Registers, traced: Bool) -> Plan with Alloc {
         Plan {
             regs,
+            first: 0,
+            widest: 0,
             traced,
             anchored: true,
             low: 0,
@@ -248,6 +266,9 @@ impl Plan {
             common: BitSet::new(),
             jumps: Buf::new(),
             loaded: Buf::new(),
+            tests: Buf::new(),
+            small: BitSet::new(),
+            joined: Buf::new(),
             folds: Buf::new(),
             able: false,
             valued: BitSet::new(),
@@ -303,6 +324,24 @@ impl Plan {
     // Where slot `s` starts on the frame.
     pub fn slot(&self, s: Slot) -> u32 with Panic {
         self.slots[usize::from(s.0)]
+    }
+
+    // By how much `v`, a vector, shifts the lanes of another.
+    pub fn count(&self, v: Val) -> Count with Panic {
+        let Val::Reg(r) = v else { return Varies };
+        let life = &self.lives[self.named + usize::from(r.0)];
+        if let Some(n) = life.fixed { return Fixed(n) };
+        if life.alike { Alike } else { Varies }
+    }
+
+    // Whether the vector `v` repeats 8 bytes that are each below 16.
+    fn is_nibbles(&self, v: Val) -> Bool with Panic {
+        if let Fixed(n) = self.count(v) { n & 0xF0F0_F0F0_F0F0_F0F0 == 0 } else { false }
+    }
+
+    // Leaves the first `n` registers of floats to selection.
+    fn leave(&mut self, n: usize) {
+        self.first = max(self.first, n.wrap::<u8>())
     }
 
     // Whether slot `s` is a variable, whose home `home` says and which has no address.
@@ -401,7 +440,7 @@ impl Plan {
         self.labels = 0;
         self.params = f.params.len;
         self.named = self.params + f.slots.len;
-        self.vars.make(m, f);
+        self.vars.make(m, f, |r| fills(r));
         self.flow(m, f);
         self.settle(m, f);
         self.anchored = self.traced || 16 < self.align;
@@ -592,6 +631,10 @@ impl Plan {
         self.bare = true;
         let (count, words) = (0u32, 0u32);
         let code = f.code.of(&m.code);
+        let floats = f.params.of(&m.reps).iter().filter(|r| **r is Rep::F32 | Rep::F64).count();
+        self.first = self.regs.floats.0;
+        self.widest = 0;
+        self.leave(floats);
         for &i in code, at in 1u32.. {
             if let Inst::Label(l) = i {
                 self.bound.insert(l, at);
@@ -610,11 +653,16 @@ impl Plan {
                 self.bare = false;
                 // After one that does not return nothing asks for what it lost.
                 if !is_last(code, usize::from(at)) { count += 1 };
-                words = max(words, stacked(self.regs, m, i))
+                let taken = taken(self.regs, m, i);
+                words = max(words, taken.words);
+                self.leave(taken.floats)
             };
+            self.leave(usize::from(takes(i)));
+            each_def(m, i, |_, r| if fills(r) { self.widest = max(self.widest, bytes(r)) });
             match i {
-                Load(_, r, _, _) if !is_vector(r) => (),
-                Store(r, v, _, _) if !is_vector(r) => self.value(v),
+                // A vector that no register holds is copied piece by piece, from its address.
+                Load(_, r, _, _) if !is_vector(r) || works(i, Varies) is AtOnce => (),
+                Store(r, v, _, _) if !is_vector(r) || works(i, Varies) is AtOnce => self.value(v),
                 Copy(_, _, _) if !calls(i) => (),
                 Fill(_, b, _) if !calls(i) => self.value(b),
                 Inst::Offset(_, _, Val::Bits(_), _) | Within(_, _, Val::Bits(_), _) => (),
@@ -747,13 +795,17 @@ impl Plan {
             let v = self.params + k;
             let life = self.lives[w.value];
             if w.store {
-                self.moves[n].early &= life.to <= double(self.until_store(m, f, w));
+                // A constant has no life of its own.
+                self.moves[n].early &= life.fixed is None
+                    && life.stays is None
+                    && life.to <= double(self.until_store(m, f, w));
                 self.touched[k] = u32::try_from(n + 1).expect("a function's moves");
                 continue
             };
             self.lives[v].uses += 1;
             if life.alias is Own && 0 < life.uses && life.to <= double(self.until_store(m, f, w)) {
                 self.lives[w.value].alias = Same(Val::Slot(w.slot));
+                self.lives[v].framed |= life.framed;
                 self.lives[v].weight += life.weight;
                 self.lives[v].to = max(self.lives[v].to, life.to)
             }
@@ -771,6 +823,7 @@ impl Plan {
             self.touched[k] = max(self.touched[k], life.to / 2);
             let v = self.params + k;
             self.lives[w.value].alias = Same(Val::Slot(w.slot));
+            self.lives[v].framed |= life.framed;
             self.lives[v].weight += life.weight;
             self.lives[v].uses += life.uses;
             self.lives[v].from = min(self.lives[v].from, life.from);
@@ -798,11 +851,14 @@ impl Plan {
             let n = self.order[k].1;
             let life = self.lives[n];
             if !(life.alias is Own) || life.uses == 0 || life.branched { continue };
+            // A constant is made nowhere.
+            if life.fixed is Some(_) || life.stays is Some(_) { continue };
             let v = self.own(life.first ?? continue) ?? continue;
             if v < self.params || self.named <= v || self.lives[v].rep != life.rep { continue };
             if !self.is_spare(m, f, n, v) { continue };
             self.lives[n].alias = Same(Val::Slot(Slot((v - self.params).wrap::<u32>())));
             let var = &mut self.lives[v];
+            var.framed |= life.framed;
             var.weight += life.weight;
             var.uses += life.uses;
             var.to = max(var.to, life.to)
@@ -918,6 +974,9 @@ impl Plan {
     fn read(&mut self, m: &Mir, f: Fun) with Selects, Alloc, Panic {
         self.open.clear();
         self.loaded.clear();
+        self.tests.clear();
+        self.small.clear();
+        self.joined.clear();
         self.folds.clear();
         self.common.clear();
         self.rare = false;
@@ -956,6 +1015,7 @@ impl Plan {
             if !self.rare { self.goes(m, i, alike) };
             if let Inst::Label(l) = i {
                 start = at;
+                self.tests.clear();
                 if let Some((x, y, from)) = on.take() {
                     if l == x {
                         // The block of `x` is all there may be before that of `y`.
@@ -968,14 +1028,23 @@ impl Plan {
             } else if let Branch(_, x, y) = i {
                 on = Some((x, y, start))
             };
-            self.able = in_registers(i);
+            let by = if let Inst::Bin(_, _, _, _, b) = i { self.count(b) } else { Varies };
+            let how = works(i, by);
+            self.able = !(how is Framed);
             let able = self.able;
-            // A vector's lanes are written while others are still to be read.
+            // A vector's lanes on the frame are written while others are still to be read.
             let whole = false;
-            each_def(m, i, |_, r| { whole |= is_vector(r) });
+            each_def(m, i, |_, r| { whole |= is_vector(r) && !(how is AtOnce) });
             let when = double(at) + (if whole { 1 } else { 0 });
             self.fold(i, when);
-            each_use(m, f, i, |v, _| self.used(v, when));
+            if let Inst::Bin(d, And, r, a, b) = i {
+                if is_vector(r) && (self.is_nibbles(a) || self.is_nibbles(b)) {
+                    self.small.insert(d);
+                }
+            };
+            let joined = self.at_once(i);
+            each_use(m, f, i, |v, _| if joined != Some(v) { self.used(v, when) });
+            if let Inst::Test(d, _, r, _, _) = i { if is_vector(r) { self.tests.push((d, i)) } };
             self.wishes(m, f, i);
             if let (Branch(v, _, _), Some(n)) = (i, last) {
                 if self.name(v) == Some(n) { self.lives[n].branched = true }
@@ -1026,6 +1095,10 @@ impl Plan {
                     self.touched[usize::from(slot.0)] = at
                 }
             };
+            let stays = match i {
+                Load(_, r, p, _) if stays(r) => constant_at(m, p),
+                _ => None,
+            };
             let called = match i {
                 Inst::Call(Some(d), _, g, _) => Some((d, *m.funs.at(g))),
                 _ => None,
@@ -1057,6 +1130,9 @@ impl Plan {
                     source,
                     first,
                     came,
+                    alike: i is Inst::Un(_, Splat, _, _),
+                    fixed: repeats(i),
+                    stays,
                 };
                 self.lives[n] = Life { framed: !able, ..life };
                 self.order.push((from, n));
@@ -1073,7 +1149,7 @@ impl Plan {
                 false
             };
             if let (Load(d, r, p, _), false) = (i, variable) {
-                if !is_vector(r) && !(r is Rep::View) { self.loaded.push((d, p, r)) }
+                if (!is_vector(r) || able) && !(r is Rep::View) { self.loaded.push((d, p, r)) }
             } else if !variable && !is_still(i) {
                 self.loaded.clear()
             }
@@ -1158,6 +1234,30 @@ impl Plan {
                 self.common.insert(l.0);
             }
         })
+    }
+
+    // Whether each byte of the vector `v` is known to be below 16.
+    pub fn is_small(&self, v: Val) -> Bool {
+        if let Val::Reg(r) = v { self.small.contains(r) } else { false }
+    }
+
+    // The comparison `v`, where a choice by it was read as one with it.
+    pub fn joined(&self, v: Val) -> Option<Inst> {
+        for &(d, i) in &self.joined { if v == Val::Reg(d) { return Some(i) } };
+        None
+    }
+
+    // What the choice `i` is by, where it is done as one with the comparison that makes it, which
+    // this does not read then.
+    fn at_once(&mut self, i: Inst) -> Option<Val> with Selects, Alloc {
+        let Inst::Select(_, _, c, _, _) = i else { return None };
+        for &(d, test) in &self.tests {
+            if c == Val::Reg(d) && joins(i, test) {
+                self.joined.push((d, test));
+                return Some(c)
+            }
+        };
+        None
     }
 
     // Has `i`, which reads at `when`, read one of its operands from the memory it was loaded from,
@@ -1289,12 +1389,17 @@ impl Plan {
         let life = self.lives[n];
         if life.told { return self.framed(Life { to: u32::MAX, ..life }, 0) };
         let regs = self.regs;
-        let (first, end) = regs.floats;
-        let near = if let InReal(x) = given { x } else { first };
+        let end = regs.floats.1;
+        let near = if let InReal(x) = given { x } else { self.first };
         let given = if let InGpr(g) = given { Some(g) } else { None };
         // A call writes a vector it answers whether that is read or not.
         if life.uses == 0 && !is_vector(life.rep) { return Nowhere };
         if life.branched && life.uses == 1 { return Flags };
+        let whole = fills(life.rep) && !life.framed;
+        if whole {
+            if let Some(b) = life.fixed { return Repeated(b) };
+            if let Some(p) = life.stays { return InMemory(p) }
+        };
         let crossed = self.crossed(life);
         // What it costs to have it written before each call and read back after, and whether that is
         // less than to have it on the frame all along.
@@ -1307,10 +1412,10 @@ impl Plan {
         // read more than it is written, which is done there and on the frame.
         let shared = !crossed || around || writes < reads;
         let real = life.rep is Rep::F32 | Rep::F64;
-        if shared && (real || fills(life.rep) && !life.framed) {
-            for x in first - 1..end {
+        if shared && (real || whole) {
+            for x in self.first - 1..end {
                 // That one first.
-                let x = if x < first { near } else { x };
+                let x = if x < self.first { near } else { x };
                 let k = usize::from(x);
                 if self.float_until[k] < life.from {
                     self.float_until[k] = life.to;
@@ -1320,7 +1425,7 @@ impl Plan {
             };
             let least = life;
             let worst: Option<u8> = None;
-            for x in first..end {
+            for x in self.first..end {
                 let other = self.lives[self.float_holder[usize::from(x)]];
                 if other.is_less(least) {
                     least = other;
@@ -1329,7 +1434,7 @@ impl Plan {
             };
             if let Some(x) = worst {
                 let k = usize::from(x);
-                self.evict(self.float_holder[k], 1);
+                self.evict(self.float_holder[k], self.room(self.float_holder[k]));
                 self.float_until[k] = life.to;
                 self.float_holder[k] = n;
                 return self.lodged(n, InReal(x), crossed, around)
@@ -1361,9 +1466,10 @@ impl Plan {
                 };
                 self.framed(life, 1)
             },
-            Rep::Lanes(_, _) | Rep::Reals(_, _) => self.framed(life, class(bytes(life.rep))),
-            // A byte for each lane, whatever its width.
-            Rep::Truths(k, _) => self.framed(life, class(u64::from(k))),
+            // One that a register holds is written there whole.
+            Rep::Lanes(_, _) | Rep::Reals(_, _) | Rep::Truths(_, _) => {
+                self.framed(life, class(max(bytes(life.rep), 16)))
+            },
             _ => {
                 // The register it goes to is as good as the one it comes from, but where another
                 // value is to have it, and that is not known.
@@ -1420,10 +1526,16 @@ impl Plan {
     ) -> Home<u8, u8> with Alloc, Panic {
         let life = self.lives[n];
         if !(crossed && around) { return self.also(life, home, crossed) };
-        if let OnFrame(at) = self.framed(life, if home is InGpr(_) { 0 } else { 1 }) {
-            self.saves.push(Save { value: n, from: life.from, to: life.to, home, at })
+        if let OnFrame(at) = self.framed(life, if home is InGpr(_) { 0 } else { self.room(n) }) {
+            let room = max(bytes(life.rep), 16).wrap::<u32>();
+            self.saves.push(Save { value: n, from: life.from, to: life.to, home, at, room })
         };
         home
+    }
+
+    // The rank of a place for value `n`, a view or what a register of floats holds.
+    fn room(&self, n: usize) -> usize with Panic {
+        class(max(bytes(self.lives[n].rep), 16))
     }
 
     // How often a call is made during `life`.
@@ -1465,11 +1577,13 @@ impl Plan {
         if !crossed { return home };
         let vector = is_vector(life.rep);
         let wide = life.rep is Rep::View || vector;
-        let OnFrame(at) = self.framed(life, if wide { 1 } else { 0 }) else { return home };
+        let room = if vector { max(bytes(life.rep), 16) } else { 8 };
+        let rank = if wide { class(max(room, 16)) } else { 0 };
+        let OnFrame(at) = self.framed(life, rank) else { return home };
         match home {
             InGpr(g) => AlsoGpr(g, at),
             InTwo(a, b) => AlsoTwo(a, b, at),
-            InReal(x) => AlsoReal(x, at, vector),
+            InReal(x) => AlsoReal(x, at, room.wrap::<u32>()),
             _ => home,
         }
     }
@@ -1536,8 +1650,8 @@ fn up(n: u32, align: u32) -> u32 with Panic {
     (n + (align - 1)) & !(align - 1)
 }
 
-// The 8 bytes of stack the call `i` passes arguments in.
-fn stacked(regs: Registers, m: &Mir, i: Inst) -> u32 with Panic {
+// What the call `i` passes arguments in.
+fn taken(regs: Registers, m: &Mir, i: Inst) -> Taken with Panic {
     let taken = regs.taken();
     match i {
         Inst::Call(_, _, g, _) => {
@@ -1554,11 +1668,17 @@ fn stacked(regs: Registers, m: &Mir, i: Inst) -> u32 with Panic {
             // As many as if none were a float.
             for _ in 0..args.len {
                 taken.next(Rep::I64);
-            }
+            };
+            let letters = match i {
+                Inst::Foreign(_, g, _) => m.texts.at(m.imports.at(g).params).as_bytes(),
+                Inst::Runtime(_, g, _) => g.sig().params,
+                _ => b"",
+            };
+            for c in letters { if *c is b'f' | b'd' { taken.floats += 1 } }
         },
         _ => (),
     };
-    taken.words
+    taken
 }
 
 // What the value `i` writes is made of, where that is another alone.
@@ -1587,6 +1707,12 @@ fn made_of(i: Inst) -> Alias {
         },
         _ => Own,
     }
+}
+
+// The address `p` where nothing ever writes there.
+fn constant_at(m: &Mir, p: Val) -> Option<Val> with Panic {
+    let Val::Global(g) = p else { return None };
+    if m.globals.at(g).value.is_some() { Some(p) } else { None }
 }
 
 fn is_constant(v: Val) -> Bool {

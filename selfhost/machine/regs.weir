@@ -34,8 +34,8 @@ pub struct Registers: forget copy {
     pub kept: List,
     // The one of `kept` that says where the frame is, in a function that has one say so.
     pub frame: u8,
-    // The first of the floats' that a value may stay in, and the one past the last: no call keeps
-    // one.
+    // The first of the floats' that a value may stay in at least cost, and the one past the last: no
+    // call keeps one.
     pub floats: (u8, u8),
     // Where arguments go, in order: C's, and those of the program's own functions; and how many
     // floats.
@@ -52,17 +52,43 @@ pub struct Registers: forget copy {
     pub pushed: u32,
 }
 
-// What the scan asks of selection, each of one instruction.
+// By how much a vector's lanes are shifted, if by a vector.
+pub enum Count: forget copy {
+    Varies,
+    // By the same, all of them, that is not known, or is.
+    Alike,
+    Fixed(u64),
+}
+
+// How an instruction works on its vectors: on the frame alone; or on whatever registers hold, a part
+// of what it makes written while others are still to be read, or all at the end.
+pub enum Works: forget copy {
+    Framed,
+    ByParts,
+    AtOnce,
+}
+
+// What the scan asks of selection, each of one instruction, of the function being written.
 pub effect Selects {
     // Whether its code calls a function, which keeps only some registers.
     fn calls(i: Inst) -> Bool;
-    // Whether it reads and makes its vectors in registers; all else is done to them in memory.
-    fn in_registers(i: Inst) -> Bool;
-    // Whether a vector of `r` fills one register, and so may stay in it.
+    // How it does with its vectors, `by` where it shifts them.
+    fn works(i: Inst, by: Count) -> Works;
+    // How many of the first registers of floats it takes for its own: a value may stay in none of
+    // them in the whole function.
+    fn takes(i: Inst) -> u8;
+    // Whether one register holds a vector of `r`, which may so stay in it.
     fn fills(r: Rep) -> Bool;
+    // The 8 bytes that the vector it makes is of, again and again, where whatever reads that has
+    // them without a register.
+    fn repeats(i: Inst) -> Option<u64>;
+    // Whether a vector of `r` in memory that never changes is read there by whatever reads it.
+    fn stays(r: Rep) -> Bool;
     // The operands it can read from memory, the one it does so at least cost first, and what they
     // must have been loaded as.
     fn folds(i: Inst) -> ([Option<Val>; 2], Rep);
+    // Whether the choice `i` is done at once with the comparison `by` it is by.
+    fn joins(i: Inst, by: Inst) -> Bool;
 }
 
 // Where a value is held, its registers called by `G` and those of the floats by `X`.
@@ -76,10 +102,10 @@ pub enum Home<G, X>: forget copy {
     // Bytes into the frame.
     OnFrame(u32),
     // Always on the frame, and in the register too from where it is made or read back up to the
-    // next call. The last says of a float's whether it is a vector.
+    // next call. The last says how many bytes of a float's or a vector's.
     AlsoGpr(G, u32),
     AlsoTwo(G, G, u32),
-    AlsoReal(X, u32, Bool),
+    AlsoReal(X, u32, u32),
     // This many bytes past the address, whose own home is another.
     Past(Val, i32),
     // An address and this many times an index past it, of the same kind.
@@ -88,8 +114,10 @@ pub enum Home<G, X>: forget copy {
     Apart(Val, Val),
     // The flags the instruction before its one use, a branch, leaves.
     Flags,
-    // Still in the memory at this address, where its one use reads it.
+    // Still in the memory at this address, where its one use reads it; or a vector of a constant.
     InMemory(Val),
+    // A vector whose every 8 bytes are these.
+    Repeated(u64),
 }
 
 impl<G: copy, X: copy> Home<G, X> {
@@ -105,12 +133,13 @@ impl<G: copy, X: copy> Home<G, X> {
             OnFrame(at) => OnFrame(at),
             AlsoGpr(g, at) => AlsoGpr(f(g), at),
             AlsoTwo(a, b, at) => AlsoTwo(f(a), f(b), at),
-            AlsoReal(x, at, vector) => AlsoReal(k(x), at, vector),
+            AlsoReal(x, at, room) => AlsoReal(k(x), at, room),
             Past(v, n) => Past(v, n),
             Indexed(p, n, scale) => Indexed(p, n, scale),
             Apart(p, n) => Apart(p, n),
             Flags => Flags,
             InMemory(p) => InMemory(p),
+            Repeated(n) => Repeated(n),
         }
     }
 }
@@ -174,7 +203,7 @@ pub struct Taken: forget copy {
     args: List,
     most: usize,
     ints: usize = 0,
-    floats: usize = 0,
+    pub floats: usize = 0,
     // The 8 bytes of stack.
     pub words: u32 = 0,
 }
