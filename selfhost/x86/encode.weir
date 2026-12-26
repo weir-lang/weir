@@ -8,10 +8,13 @@ use std::buf::{Buf};
 use std::cmp::{Ordinal};
 use std::wire::{put_u16_le, put_u32_le, put_u64_le};
 use machine::object::{Mark, Sym};
-use x86::ins::{Ins, Addr, Alu, FloatOp, Gpr, One, Packed, Real, Rm, Shift, Width, Xm};
+use x86::ins::{Ins, Addr, Alu, FloatOp, Gpr, One, Packed, Real, Rm, Shift, Vex, Width, Xm};
+use x86::ins::{Xmm};
 
 pub enum Target: forget copy {
     Place(Mark),
+    // 32 bytes that are these 8 four times.
+    Twice(u64),
     // A symbol and the bytes past it.
     Symbol(Sym, i32),
     Called(Sym),
@@ -41,8 +44,14 @@ struct Op: forget copy {
     lock: Bool = false,
     // Whether on 8 bytes.
     wide: Bool = false,
-    // Whether of the opcodes after 0x0F.
+    // Whether of the opcodes after 0x0F, or after that and 0x38.
     far: Bool = false,
+    farther: Bool = false,
+    // The same with 0x3A for 0x38.
+    third: Bool = false,
+    // Of AVX's form: the register it is made of, by its number, and whether on 32 bytes.
+    of: Option<u8> = None,
+    long: Bool = false,
     code: u8,
     // Whether what stands beside its register is a byte, and whether the register is: 4 to 7 are
     // then `spl` to `dil` under a REX prefix alone.
@@ -101,12 +110,17 @@ fn form(out: &mut Buf<u8>, o: Op, reg: u8, rm: Beside, past: u8) -> Option<Hole>
         Beside::Mem(Addr::Index { base, index, .. }) => (index.number(), base.number()),
         Beside::Mem(Named(_, _)) | Beside::Mem(Got(_)) => (0, 0),
     };
-    if o.prefix != 0 { out.push(o.prefix) };
-    if o.lock { out.push(0xF0) };
     let rex = (if o.wide { 8u8 } else { 0 }) | reg >> 3 << 2 | index >> 3 << 1 | base >> 3;
-    let odd = o.of_byte && reg in 4..8 || o.byte && rm is Reg(4..=7);
-    if rex != 0 || odd { out.push(0x40 | rex) };
-    if o.far { out.push(0x0F) };
+    if let Some(a) = o.of {
+        vex(out, o, rex, a)
+    } else {
+        if o.prefix != 0 { out.push(o.prefix) };
+        if o.lock { out.push(0xF0) };
+        let odd = o.of_byte && reg in 4..8 || o.byte && rm is Reg(4..=7);
+        if rex != 0 || odd { out.push(0x40 | rex) };
+        if o.far { out.push(0x0F) };
+        if o.farther { out.push(0x38) }
+    };
     out.push(o.code);
     let mid = (reg & 7) << 3;
     match rm {
@@ -142,6 +156,27 @@ fn form(out: &mut Buf<u8>, o: Op, reg: u8, rm: Beside, past: u8) -> Option<Hole>
             out.push(mid | 5);
             Some(hole(out, past, Target::Slot(s)))
         },
+    }
+}
+
+// The two or three bytes that stand for `o`'s prefixes and `rex` in AVX's form.
+fn vex(out: &mut Buf<u8>, o: Op, rex: u8, a: u8) with Alloc {
+    let prefix: u8 = match o.prefix {
+        OPERAND => 1,
+        0xF3 => 2,
+        0xF2 => 3,
+        _ => 0,
+    };
+    // The registers' high bits are turned over.
+    let last = (!a & 15) << 3 | (if o.long { 4u8 } else { 0 }) | prefix;
+    if rex & 0b1011 == 0 && !o.farther && !o.third {
+        out.push(0xC5);
+        out.push((!rex & 4) << 5 | last)
+    } else {
+        let map: u8 = if o.third { 3 } else if o.farther { 2 } else { 1 };
+        out.push(0xC4);
+        out.push((!rex & 7) << 5 | map);
+        out.push((rex & 8) << 4 | last)
     }
 }
 
@@ -245,6 +280,29 @@ fn float_code(o: FloatOp) -> u8 {
     }
 }
 
+// The prefix and the opcode of `o`.
+fn packed_op(o: Packed) -> Op {
+    match o {
+        PEq(Q) => Op { farther: true, ..far(OPERAND, 0x29) },
+        PGt(Q) => Op { farther: true, ..far(OPERAND, 0x37) },
+        PShuffle => Op { farther: true, ..far(OPERAND, 0x00) },
+        PMaddSat => Op { farther: true, ..far(OPERAND, 0x04) },
+        PMulLowD => Op { farther: true, ..far(OPERAND, 0x40) },
+        PReal(o, r) => far(both(r), float_code(o)),
+        PFromInts => far(0, 0x5B),
+        PFromIntsWide => far(0xF3, 0xE6),
+        PToInts => far(0xF3, 0x5B),
+        PWiden => far(0, 0x5A),
+        PNarrow => far(OPERAND, 0x5A),
+        _ => far(OPERAND, packed_code(o)),
+    }
+}
+
+// The prefix of an instruction on whole registers of floats.
+fn both(r: Real) -> u8 {
+    if r == Double { OPERAND } else { 0 }
+}
+
 fn packed_code(o: Packed) -> u8 {
     match o {
         PAdd(B) => 0xFC,
@@ -273,6 +331,33 @@ fn packed_code(o: Packed) -> u8 {
         UnpackLow(W) => 0x61,
         UnpackLow(D) => 0x62,
         UnpackLow(Q) => 0x6C,
+        UnpackHigh(B) => 0x68,
+        UnpackHigh(W) => 0x69,
+        UnpackHigh(D) => 0x6A,
+        UnpackHigh(Q) => 0x6D,
+        PMinSW => 0xEA,
+        PMaxSW => 0xEE,
+        PAddSat(true, B) => 0xEC,
+        PAddSat(true, _) => 0xED,
+        PAddSat(false, B) => 0xDC,
+        PAddSat(false, _) => 0xDD,
+        PSubSat(true, B) => 0xE8,
+        PSubSat(true, _) => 0xE9,
+        PSubSat(false, B) => 0xD8,
+        PSubSat(false, _) => 0xD9,
+        PMulHigh(true) => 0xE5,
+        PMulHigh(false) => 0xE4,
+        PMulEven => 0xF4,
+        PackS(W) => 0x63,
+        PackS(_) => 0x6B,
+        PackU => 0x67,
+        PSumB => 0xF6,
+        PShl(w) => 0xF0 | w.rank().wrap::<u8>(),
+        PShrU(w) => 0xD0 | w.rank().wrap::<u8>(),
+        PShrS(w) => 0xE0 | w.rank().wrap::<u8>(),
+        // `packed_op` has them.
+        PShuffle | PMaddSat | PMulLowD | PReal(_, _) => 0,
+        PFromInts | PFromIntsWide | PToInts | PWiden | PNarrow => 0,
     }
 }
 
@@ -280,8 +365,33 @@ fn far(prefix: u8, code: u8) -> Op {
     Op { prefix, far: true, code }
 }
 
-// Appends the bytes of `i`; where in them a distance is missing.
-pub fn encode(out: &mut Buf<u8>, i: Ins) -> Option<Hole> with Alloc {
+// `i` as AVX has it, if it has another form there.
+pub fn in_avx(i: Ins) -> Ins {
+    match i {
+        FMov(_, to, X(from)) => Avx(false, to, to, Vex::Copy(X(from))),
+        Whole(to, m) => Avx(false, to, to, Vex::Copy(F(m))),
+        WholeTo(m, from) => AvxTo(false, m, from),
+        Ins::Packed(o, to, from) => Avx(false, to, to, Do(o, from)),
+        ByteSigns(to, from) => AvxSigns(false, None, to, from),
+        RealSigns(r, to, from) => AvxSigns(false, Some(r), to, from),
+        Ins::Pick(to, from, k) => Avx(false, to, from, Vex::Pick(k)),
+        Ins::PickHalf(high, to, from, k) => Avx(false, to, from, Vex::PickHalf(high, k)),
+        Ins::ShiftLanes(o, w, to, k) => Avx(false, to, to, Vex::ShiftLanes(o, w, k)),
+        Ins::ShiftWhole(up, to, k) => Avx(false, to, to, Vex::ShiftWhole(up, k)),
+        CompareReals(o, r, to, from) => Avx(false, to, to, Compare(o, r, from)),
+        WholeOf(to, n) => Avx(false, to, to, Repeat(n)),
+        PackedOf(o, to, n) => Avx(false, to, to, DoOf(o, n)),
+        _ => i,
+    }
+}
+
+// Appends the bytes of `i`; where in them a distance is missing. Where the function has AVX, `modern`,
+// no instruction on floats is in the older form: those wait for the part of a register past 16 bytes
+// that they keep.
+pub fn encode(out: &mut Buf<u8>, modern: Bool, i: Ins) -> Option<Hole> with Alloc {
+    let i = if modern { in_avx(i) } else { i };
+    let alone = |o: Op| if modern { Op { of: Some(0), ..o } } else { o };
+    let own = |o: Op, a: Xmm| if modern { Op { of: Some(a.0), ..o } } else { o };
     match i {
         // Between registers the first is the operand that could be memory.
         Ins::Alu(o, w, to, R(from)) => {
@@ -473,45 +583,208 @@ pub fn encode(out: &mut Buf<u8>, i: Ins) -> Option<Hole> with Alloc {
         },
         Ins::Prefetch(m) => digit(out, far(0, 0x18), 1, Beside::Mem(m), 0),
         FMov(_, to, X(from)) => form(out, far(0, 0x28), to.0, Reg(from.0), 0),
-        FMov(r, to, from) => form(out, far(scalar(r), 0x10), to.0, beside_x(from), 0),
-        FMovTo(r, to, from) => form(out, far(scalar(r), 0x11), from.0, Beside::Mem(to), 0),
+        FMov(r, to, from) => form(out, alone(far(scalar(r), 0x10)), to.0, beside_x(from), 0),
+        FMovTo(r, to, from) => {
+            form(out, alone(far(scalar(r), 0x11)), from.0, Beside::Mem(to), 0)
+        },
         FromBits(w, to, from) => {
             let o = Op { wide: w == Q, ..far(OPERAND, 0x6E) };
-            form(out, o, to.0, Reg(from.number()), 0)
+            form(out, alone(o), to.0, Reg(from.number()), 0)
         },
         ToBits(w, to, from) => {
             let o = Op { wide: w == Q, ..far(OPERAND, 0x7E) };
-            form(out, o, from.0, Reg(to.number()), 0)
+            form(out, alone(o), from.0, Reg(to.number()), 0)
         },
         Float(o, r, to, from) => {
-            form(out, far(scalar(r), float_code(o)), to.0, beside_x(from), 0)
+            // The rest of a root's register is as another's was: its operand's, so as to wait for none.
+            let rest = if let (SqrtF, X(from)) = (o, from) { from } else { to };
+            form(out, own(far(scalar(r), float_code(o)), rest), to.0, beside_x(from), 0)
         },
-        FCmp(r, a, b) => {
-            form(out, far(if r == Double { OPERAND } else { 0 }, 0x2E), a.0, beside_x(b), 0)
-        },
+        FCmp(r, a, b) => { form(out, alone(far(both(r), 0x2E)), a.0, beside_x(b), 0) },
         FromInt(r, w, to, from) => {
             let o = Op { wide: w == Q, ..far(scalar(r), 0x2A) };
-            form(out, o, to.0, beside(from), 0)
+            form(out, own(o, to), to.0, beside(from), 0)
         },
         ToInt(r, w, to, from) => {
             let o = Op { wide: w == Q, ..far(scalar(r), 0x2C) };
-            form(out, o, to.number(), beside_x(from), 0)
+            form(out, alone(o), to.number(), beside_x(from), 0)
         },
-        Resize(r, to, from) => form(out, far(scalar(r), 0x5A), to.0, beside_x(from), 0),
+        Resize(r, to, from) => {
+            let rest = if let X(from) = from { from } else { to };
+            form(out, own(far(scalar(r), 0x5A), rest), to.0, beside_x(from), 0)
+        },
         Whole(to, m) => form(out, far(0, 0x10), to.0, Beside::Mem(m), 0),
         WholeTo(m, from) => form(out, far(0, 0x11), from.0, Beside::Mem(m), 0),
-        Half(to, m) => form(out, far(0xF3, 0x7E), to.0, Beside::Mem(m), 0),
-        HalfTo(m, from) => form(out, far(OPERAND, 0xD6), from.0, Beside::Mem(m), 0),
-        Ins::Packed(o, to, from) => {
-            form(out, far(OPERAND, packed_code(o)), to.0, beside_x(from), 0)
-        },
+        Half(to, m) => form(out, alone(far(0xF3, 0x7E)), to.0, Beside::Mem(m), 0),
+        HalfTo(m, from) => form(out, alone(far(OPERAND, 0xD6)), from.0, Beside::Mem(m), 0),
+        Ins::Packed(o, to, from) => form(out, packed_op(o), to.0, beside_x(from), 0),
         ByteSigns(to, from) => form(out, far(OPERAND, 0xD7), to.number(), Reg(from.0), 0),
+        RealSigns(r, to, from) => form(out, far(both(r), 0x50), to.number(), Reg(from.0), 0),
         Pick(to, from, k) => {
             let h = form(out, far(OPERAND, 0x70), to.0, Reg(from.0), 1);
             out.push(k);
             h
         },
+        PickHalf(high, to, from, k) => {
+            let h = form(out, far(if high { 0xF3 } else { 0xF2 }, 0x70), to.0, Reg(from.0), 1);
+            out.push(k);
+            h
+        },
+        ShiftLanes(o, w, to, k) => {
+            let d: u8 = match o {
+                Shr => 2,
+                Sar => 4,
+                _ => 6,
+            };
+            form(out, far(OPERAND, 0x70 | w.rank().wrap::<u8>()), d, Reg(to.0), 1);
+            out.push(k);
+            None
+        },
+        ShiftWhole(up, to, k) => {
+            form(out, far(OPERAND, 0x73), if up { 7 } else { 3 }, Reg(to.0), 1);
+            out.push(k);
+            None
+        },
+        CompareReals(o, r, to, from) => {
+            let h = form(out, far(both(r), 0xC2), to.0, beside_x(from), 1);
+            out.push(o.ordinal().wrap::<u8>());
+            h
+        },
+        Avx(long, to, a, i) => avx(out, long, to, a, i),
+        AvxTo(long, m, from) => {
+            let o = Op { of: Some(0), long, ..far(0, 0x11) };
+            form(out, o, from.0, Beside::Mem(m), 0)
+        },
+        AvxSigns(long, r, to, from) => {
+            let o = match r {
+                None => far(OPERAND, 0xD7),
+                Some(r) => far(both(r), 0x50),
+            };
+            form(out, Op { of: Some(0), long, ..o }, to.number(), Reg(from.0), 0)
+        },
+        ZeroUpper => {
+            for b in [0xC5, 0xF8, 0x77] { out.push(b) };
+            None
+        },
+        WholeOf(to, n) => twice(out, far(0, 0x10), to.0, n),
+        PackedOf(o, to, n) => twice(out, packed_op(o), to.0, n),
     }
+}
+
+// The bytes of `i`, which makes `to` of `a`.
+fn avx(out: &mut Buf<u8>, long: Bool, to: Xmm, a: Xmm, i: Vex) -> Option<Hole> with Alloc {
+    let own = |o: Op| Op { of: Some(a.0), long, ..o };
+    let alone = |o: Op| Op { of: Some(0), long, ..o };
+    let packed = |p: Packed| if p.is_lone() { alone(packed_op(p)) } else { own(packed_op(p)) };
+    let longer = |code: u8| Op { farther: true, ..far(OPERAND, code) };
+    let from = Reg(a.0);
+    match i {
+        // One of the last eight registers costs a byte beside the one written, and none as the other.
+        Do(p, X(b)) if 8 <= b.0 && a.0 < 8 && p.commutes() && !packed_op(p).farther => {
+            form(out, Op { of: Some(b.0), long, ..packed_op(p) }, to.0, from, 0)
+        },
+        Vex::Copy(X(b)) if 8 <= b.0 && to.0 < 8 => {
+            form(out, alone(far(0, 0x11)), b.0, Reg(to.0), 0)
+        },
+        Do(p, b) => form(out, packed(p), to.0, beside_x(b), 0),
+        DoOf(p, n) => twice(out, packed(p), to.0, n),
+        Vex::Copy(b) => form(out, alone(far(0, 0x10)), to.0, beside_x(b), 0),
+        Repeat(n) => twice(out, alone(far(0, 0x10)), to.0, n),
+        Spread(w) => {
+            let code: u8 = match w {
+                B => 0x78,
+                W => 0x79,
+                D => 0x58,
+                Q => 0x59,
+            };
+            form(out, alone(longer(code)), to.0, from, 0)
+        },
+        High => {
+            let o = Op { third: true, long: true, of: Some(0), ..far(OPERAND, 0x39) };
+            form(out, o, a.0, Reg(to.0), 1);
+            out.push(1);
+            None
+        },
+        Quarters(k) => {
+            let o = Op { third: true, wide: true, long: true, of: Some(0), ..far(OPERAND, 0x00) };
+            form(out, o, to.0, from, 1);
+            out.push(k);
+            None
+        },
+        Extend(s, v, w) => {
+            // By the narrower, then by how much wider.
+            let step = (w.rank() -% v.rank() -% 1).wrap::<u8>();
+            let first: u8 = match v {
+                B => 0,
+                W => 3,
+                _ => 5,
+            };
+            form(
+                out,
+                alone(longer((if s { 0x20u8 } else { 0x30 }) +% first +% step)),
+                to.0,
+                from,
+                0,
+            )
+        },
+        Vex::Pick(k) => picked(out, alone(far(OPERAND, 0x70)), to, from, k),
+        Vex::PickHalf(high, k) => {
+            picked(out, alone(far(if high { 0xF3 } else { 0xF2 }, 0x70)), to, from, k)
+        },
+        // Where these write is said as what others are made of is.
+        Vex::ShiftLanes(_, w, k) => {
+            let code = 0x70 | w.rank().wrap::<u8>();
+            let o = Op { of: Some(to.0), long, ..far(OPERAND, code) };
+            picked(out, o, Xmm(lanes_digit(i)), from, k)
+        },
+        Vex::ShiftWhole(_, k) => {
+            let o = Op { of: Some(to.0), long, ..far(OPERAND, 0x73) };
+            picked(out, o, Xmm(lanes_digit(i)), from, k)
+        },
+        Compare(o, r, X(b)) if 8 <= b.0 && a.0 < 8 && !(o is Under | UpTo) => {
+            let same = Op { of: Some(b.0), long, ..far(both(r), 0xC2) };
+            picked(out, same, to, from, o.ordinal().wrap::<u8>())
+        },
+        Compare(o, r, b) => {
+            let h = form(out, own(far(both(r), 0xC2)), to.0, beside_x(b), 1);
+            out.push(o.ordinal().wrap::<u8>());
+            h
+        },
+        Vex::MulAdd(r, b) => {
+            form(out, own(Op { wide: r == Double, ..longer(0xA8) }), to.0, beside_x(b), 0)
+        },
+        Blend(m, b) => {
+            let o = Op { third: true, ..far(OPERAND, 0x4C) };
+            let h = form(out, own(o), to.0, beside_x(b), 1);
+            out.push(m.0 << 4);
+            h
+        },
+        Vex::Both(m) => form(out, alone(longer(0x5A)), to.0, Beside::Mem(m), 0),
+    }
+}
+
+fn lanes_digit(i: Vex) -> u8 {
+    match i {
+        Vex::ShiftLanes(Shr, _, _) => 2,
+        Vex::ShiftLanes(Sar, _, _) => 4,
+        Vex::ShiftLanes(_, _, _) => 6,
+        Vex::ShiftWhole(true, _) => 7,
+        _ => 3,
+    }
+}
+
+// `o` of registers and the constant `k`.
+fn picked(out: &mut Buf<u8>, o: Op, to: Xmm, from: Beside, k: u8) -> Option<Hole> with Alloc {
+    form(out, o, to.0, from, 1);
+    out.push(k);
+    None
+}
+
+// `o` of the register `reg` and the bytes that are `n` again and again.
+fn twice(out: &mut Buf<u8>, o: Op, reg: u8, n: u64) -> Option<Hole> with Alloc {
+    // As from a symbol's address, whose number does not matter.
+    let h = form(out, o, reg, Beside::Mem(Named(Sym(0), 0)), 0)?;
+    Some(Hole { to: Twice(n), ..h })
 }
 
 fn sized_far(w: Width, code: u8) -> Op {

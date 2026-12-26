@@ -94,6 +94,11 @@ enum Called: copy {
     Theirs(&[u8]),
 }
 
+// Leaves nothing past the first 16 bytes of a register, which code without AVX waits for.
+fn narrow(cx: Cx) with Asm {
+    if 16 < cx.plan.widest { ins(ZeroUpper) }
+}
+
 // Puts each argument where the callee reads it, and `at`, the callee's address, in `Rax`.
 fn pass(cx: Cx, called: Called, args: Run, at: Option<Val>) with Alloc, Asm, Panic {
     let all = arguments(cx, called, args);
@@ -205,6 +210,7 @@ pub fn ours(cx: Cx, value: Option<Reg>, u: Reg, g: FunId, args: Run) with Alloc,
         let v = value.expect("a vector answered has a register");
         ins(Lea(Rdi, cx.spot(Val::Reg(v))))
     };
+    narrow(cx);
     ins(Ins::Call(cx.names.fun(g)));
     // The word's home may be where the value came.
     if let (Some(v), Some(r), false) = (value, ret, apart) {
@@ -231,6 +237,7 @@ fn answered(cx: Cx, value: Option<Reg>, ret: Option<Rep>) with Asm, Panic {
 pub fn runtime(cx: Cx, value: Option<Reg>, g: Rt, args: Run) with Alloc, Asm, Panic {
     let s = g.sig();
     pass(cx, Theirs(s.params), args, None);
+    narrow(cx);
     ins(Ins::Call(cx.runtime(g)));
     answered(cx, value, s.ret)
 }
@@ -241,12 +248,14 @@ pub fn foreign(cx: Cx, value: Option<Reg>, g: Import, args: Run) with Alloc, Asm
     match cx.imports[usize::from(g.0)] {
         Outer::Calls(to) => {
             pass(cx, Theirs(letters), args, None);
+            narrow(cx);
             ins(Ins::Call(to));
             answered(cx, value, c.ret)
         },
         Pointer => {
             let rest = Run { at: args.at + 1, len: args.len - 1 };
             pass(cx, Theirs(&letters[1..]), rest, Some(cx.m.args[args.at]));
+            narrow(cx);
             ins(CallTo(R(Rax)));
             answered(cx, value, c.ret)
         },
@@ -277,6 +286,7 @@ pub fn c(cx: Cx, name: Str, given: &[(Val, Rep)]) with Asm, Panic {
         // `memset` reads its byte as an `int`.
         if r is Rep::I8 { extend(B, false, regs[i], R(regs[i])) }
     }
+    narrow(cx);
     ins(Ins::Call(outside("", name)))
 }
 
@@ -290,6 +300,7 @@ pub fn step(cx: Cx, u: Reg, g: Val, k: Val, how: Val) with Asm, Panic {
     run(moves);
     if !in_register(cx, k) { cx.load(k, Q, Rdi) };
     if !in_register(cx, how) { cx.load(how, B, Rsi) };
+    narrow(cx);
     ins(CallTo(R(Rax)));
     cx.write(u, Rax)
 }
@@ -473,5 +484,6 @@ pub fn leave(cx: Cx, u: Val, v: Option<Val>) with Asm, Panic {
         for &g in KEPT.iter().rev() { if keeps(cx, g) { ins(Pop(g)) } };
         ins(Pop(Rbp))
     };
+    narrow(cx);
     ins(Ret)
 }

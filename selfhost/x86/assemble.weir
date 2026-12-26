@@ -5,6 +5,7 @@
 use std::buf::{Buf};
 use std::id::{BitSet};
 use std::slice::{copy_within};
+use std::wire::{put_u64_le};
 use machine::object::{Code, Kind, Mark, Reloc, Sym, aligned, moved};
 use machine::walk::{Held, NOTHING};
 use x86::encode::{Hole, encode};
@@ -14,6 +15,8 @@ use x86::wire::{CALL, NEAR, OWN, WORD};
 pub struct Writer {
     pub code: Code,
     held: Held,
+    // Whether the function may use AVX's instructions.
+    avx: Bool,
     // Of the function being written, the distances to be filled in.
     holes: Buf<Hole>,
     // The entries of its tables: where, the table's start, the mark. And where each table starts,
@@ -40,6 +43,7 @@ impl Writer {
         Writer {
             code,
             held: NOTHING,
+            avx: false,
             holes: Buf::new(),
             rows: Buf::new(),
             tables: Buf::new(),
@@ -48,12 +52,14 @@ impl Writer {
         }
     }
 
-    // Starts the code of `s`, whose first `marks` marks its writer numbers.
-    pub fn begin(&mut self, s: Sym, marks: u32) with Alloc {
+    // Starts the code of `s`, whose first `marks` marks its writer numbers; `avx` where it may use
+    // AVX's instructions.
+    pub fn begin(&mut self, s: Sym, marks: u32, avx: Bool) with Alloc {
         self.holes.clear();
         self.rows.clear();
         self.tables.clear();
         self.held = NOTHING;
+        self.avx = avx;
         self.code.begin(s, marks)
     }
 
@@ -62,6 +68,15 @@ impl Writer {
         self.shorten();
         self.move_down(self.code.start());
         self.code.end();
+        // Its constants of 32 bytes stand past it, each once.
+        let own: Buf<(u64, usize)> = Buf::new();
+        for &h in &self.holes {
+            let Twice(n) = h.to else { continue };
+            if own.iter().any(|c| c.0 == n) { continue };
+            self.code.text.resize(aligned(self.code.text.len(), 16), 0xCC);
+            own.push((n, self.code.text.len()));
+            for _ in 0..4 { put_u64_le(&mut self.code.text, n) }
+        };
         for k in 0..self.holes.len() {
             let h = self.holes[k];
             if self.short.contains(h.at) { continue };
@@ -73,6 +88,11 @@ impl Writer {
                 Place(m) => {
                     let d = to_i64(self.moved(self.code.bound(m))) - from;
                     put_distance(&mut self.code.text, h.at, d);
+                    continue
+                },
+                Twice(n) => {
+                    let at = own.iter().find(|c| c.0 == n).expect("a constant's place").1;
+                    put_distance(&mut self.code.text, h.at, to_i64(at) - from);
                     continue
                 },
                 Symbol(s, d) => (NEAR, s, back + i64::from(d)),
@@ -201,7 +221,7 @@ fn jump(text: &[u8], at: usize) -> Option<usize> with Panic {
 // Appends to the function begun.
 pub handler Assemble(mut to: &mut Writer) for Asm with Alloc, Panic {
     fn ins(i) {
-        if let Some(h) = encode(&mut self.to.code.text, i) { self.to.holes.push(h) }
+        if let Some(h) = encode(&mut self.to.code.text, self.to.avx, i) { self.to.holes.push(h) }
     }
     fn held() {
         self.to.held

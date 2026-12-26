@@ -6,14 +6,14 @@
 // register a call may lose once one was made; memory below the stack's end is nobody's; a function
 // is to give back the registers it has to keep, and to call with the stack aligned.
 use std::buf::{Buf};
-use std::cmp::{Eq};
+use std::cmp::{max, min};
 use native::mir::{Bin, Mir, Rep, Test, Un};
 use native::model::{Answer, World, binary, cast, fused, ones, real, signed, test, unary, word};
 use native::mir::{Cast as To};
 use machine::object::{Mark, Sym};
 use machine::walk::{Held, NOTHING};
 use x86::abi::{REGISTERS};
-use x86::ins::{Addr, Alu, Asm, Cond, FloatOp, Gpr, Ins, One, Packed, Real, Rm, Shift};
+use x86::ins::{Addr, Alu, Asm, Cond, FloatOp, Gpr, Ins, One, Order, Packed, Real, Rm, Shift, Vex};
 use x86::ins::{Width, Xm, Xmm};
 
 // The code of a program, each mark the number of the instruction it is bound to.
@@ -130,6 +130,8 @@ struct Caller: copy {
 struct Cpu {
     regs: [u64; 16],
     reals: [[u64; 2]; 16],
+    // What AVX has above those.
+    tops: [[u64; 2]; 16],
     zero: Bool,
     sign: Bool,
     carry: Bool,
@@ -380,7 +382,8 @@ impl Cpu {
         }
         for k in 0..16 {
             let (a, b) = (self.spoiled(), self.spoiled());
-            self.reals[k] = [a, b]
+            self.reals[k] = [a, b];
+            self.tops[k] = [b, a]
         }
         self.unsaid();
         self.carry = self.zero;
@@ -471,6 +474,7 @@ pub fn run(m: &Mir, l: &Listing, w: &mut World, f: usize) -> Answer with Alloc, 
     let c = Cpu {
         regs: [JUNK; 16],
         reals: [[JUNK; 2]; 16],
+        tops: [[JUNK; 2]; 16],
         zero: true,
         sign: false,
         carry: true,
@@ -526,7 +530,8 @@ pub fn run(m: &Mir, l: &Listing, w: &mut World, f: usize) -> Answer with Alloc, 
                 }
                 for k in 1..16 {
                     let (a, b) = (c.spoiled(), c.spoiled());
-                    c.reals[k] = [a, b]
+                    c.reals[k] = [a, b];
+                    c.tops[k] = [b, a]
                 }
                 c.unsaid()
             },
@@ -848,33 +853,342 @@ fn reals(c: &mut Cpu, w: &mut World, a: Access, i: Ins) with Panic, Throw<Str> {
             c.put(w, x, 8, c.reals[n(from)][0])
         },
         Ins::Packed(o, to, from) => {
-            let y = a.all(c, w, from);
+            let y = match from {
+                F(m) if o.reads() == 8 => [c.held(w, a.of(c, w, m), 8), 0],
+                _ => a.all(c, w, from),
+            };
             c.reals[n(to)] = packed(o, c.reals[n(to)], y)
         },
+        WholeOf(to, k) => c.reals[n(to)] = [k, k],
+        PackedOf(o, to, k) => c.reals[n(to)] = packed(o, c.reals[n(to)], [k, k]),
+        RealSigns(r, to, from) => {
+            let (v, k) = (0u64, r.bytes() * 8);
+            for j in 0..128 / k { v |= (lane(c.reals[n(from)], j, k) >> (k - 1)) << u64::from(j) };
+            c.regs[at(to)] = v
+        },
+        Ins::PickHalf(high, to, from, which) => {
+            c.reals[n(to)] = picked_half(high, c.reals[n(from)], which)
+        },
+        Ins::ShiftLanes(o, k, to, by) => {
+            c.reals[n(to)] = shifted(o, k, c.reals[n(to)], u64::from(by))
+        },
+        Ins::ShiftWhole(up, to, by) => c.reals[n(to)] = slid(up, c.reals[n(to)], by),
+        CompareReals(o, r, to, from) => {
+            c.reals[n(to)] = ordered(o, r, c.reals[n(to)], a.all(c, w, from))
+        },
+        Avx(long, to, x, i) => avx(c, w, a, long, n(to), n(x), i),
+        AvxTo(long, m, from) => {
+            let at = a.of(c, w, m);
+            let all = [c.reals[n(from)], c.tops[n(from)]];
+            for k in 0..if long { 4usize } else { 2 } {
+                c.put(w, at + 8 * u64::from(k), 8, all[k / 2][k % 2])
+            }
+        },
+        AvxSigns(long, r, to, from) => {
+            let k = if let Some(r) = r { r.bytes() * 8 } else { 8 };
+            let (v, each) = (0u64, 128 / k);
+            for j in 0..if long { 2 * each } else { each } {
+                let half = if j < each { c.reals[n(from)] } else { c.tops[n(from)] };
+                v |= (lane(half, j % each, k) >> (k - 1)) << u64::from(j)
+            };
+            c.regs[at(to)] = v
+        },
+        ZeroUpper => c.tops = [[0; 2]; 16],
         ByteSigns(to, from) => {
             let v = 0u64;
             for k in 0u32..16 { v |= (lane(c.reals[n(from)], k, 8) >> 7) << u64::from(k) };
             c.regs[at(to)] = v
         },
-        Pick(to, from, which) => {
-            let v = [0u64; 2];
-            for k in 0u32..4 {
-                let j = u32::from(which >> (2 * k).wrap::<u8>() & 3);
-                v = with_lane(v, k, 32, lane(c.reals[n(from)], j, 32))
-            };
-            c.reals[n(to)] = v
-        },
+        Ins::Pick(to, from, which) => c.reals[n(to)] = picked(c.reals[n(from)], which),
         _ => throw("an instruction no function of a program has"),
     }
 }
 
-fn packed(o: Packed, x: [u64; 2], y: [u64; 2]) -> [u64; 2] with Panic {
+// Each 4 bytes of `x` picked by 2 bits of `which`.
+fn picked(x: [u64; 2], which: u8) -> [u64; 2] with Panic {
+    let v = [0u64; 2];
+    for k in 0u32..4 {
+        let j = u32::from(which >> (2 * k).wrap::<u8>() & 3);
+        v = with_lane(v, k, 32, lane(x, j, 32))
+    };
+    v
+}
+
+// The same of each 2 bytes of one half.
+fn picked_half(high: Bool, x: [u64; 2], which: u8) -> [u64; 2] with Panic {
+    let (v, first) = (x, if high { 4u32 } else { 0 });
+    for k in 0u32..4 {
+        let j = u32::from(which >> (2 * k).wrap::<u8>() & 3);
+        v = with_lane(v, first + k, 16, lane(x, first + j, 16))
+    };
+    v
+}
+
+// All of `x` moved by bytes.
+fn slid(up: Bool, x: [u64; 2], by: u8) -> [u64; 2] with Panic {
+    let (v, by) = ([0u64; 2], u32::from(by));
+    for k in 0u32..16 {
+        let from = if up { k -% by } else { k + by };
+        if from < 16 { v = with_lane(v, k, 8, lane(x, from, 8)) }
+    };
+    v
+}
+
+// All ones in each lane of an `r` where `x o y`.
+fn ordered(o: Order, r: Real, x: [u64; 2], y: [u64; 2]) -> [u64; 2] with Panic {
+    let (v, k) = ([0u64; 2], r.bytes() * 8);
+    for j in 0..128 / k {
+        let (p, q) = (lane(x, j, k), lane(y, j, k));
+        let holds = match o {
+            Order::Same => test(Test::FEq, rep(r), p, q),
+            Under => test(Test::FLt, rep(r), p, q),
+            UpTo => test(Test::FLe, rep(r), p, q),
+            Order::Apart => real(p, rep(r)).is_nan() || real(q, rep(r)).is_nan(),
+            Differs => test(Test::FNe, rep(r), p, q),
+        };
+        v = with_lane(v, j, k, if holds { u64::MAX } else { 0 })
+    };
+    v
+}
+
+// A register's two halves, the low one first.
+struct Halves(pub [u64; 2], pub [u64; 2]): forget copy;
+
+// The register or the `n` bytes of memory `x` is.
+fn all_of(c: &Cpu, w: &World, a: Access, x: Xm, n: u32) -> Halves with Panic, Throw<Str> {
+    match x {
+        X(x) => Halves(c.reals[usize::from(x.0)], c.tops[usize::from(x.0)]),
+        F(m) => {
+            let at = a.of(c, w, m);
+            let v = [0u64; 4];
+            for k in 0..n / 8 { v[usize::from(k)] = c.held(w, at + u64::from(k) * 8, 8) };
+            Halves([v[0], v[1]], [v[2], v[3]])
+        },
+    }
+}
+
+fn avx(c: &mut Cpu, w: &World, a: Access, long: Bool, to: usize, of: usize, i: Vex) with
+    Panic,
+    Throw<Str>,
+{
+    let (x, y) = (c.reals[of], c.tops[of]);
+    let room = if long { 32u32 } else { 16 };
+    let Halves(low, high) = match i {
+        Do(p, b) => {
+            let wide = p is PFromIntsWide | PWiden;
+            let room = if wide {
+                room / 2
+            } else if p is PShl(_) | PShrU(_) | PShrS(_) {
+                16
+            } else {
+                room
+            };
+            let Halves(d, e) = all_of(c, w, a, b, room);
+            twofold(p, Halves(x, y), Halves(d, e))
+        },
+        DoOf(p, n) => twofold(p, Halves(x, y), Halves([n, n], [n, n])),
+        Vex::Copy(b) => all_of(c, w, a, b, room),
+        Repeat(n) => Halves([n, n], [n, n]),
+        Spread(k) => {
+            let v = [0u64; 2];
+            for j in 0..128 / bits(k) { v = with_lane(v, j, bits(k), x[0]) };
+            Halves(v, v)
+        },
+        High => Halves(y, [0; 2]),
+        Quarters(k) => {
+            let (all, v) = ([x[0], x[1], y[0], y[1]], [0u64; 4]);
+            for j in 0usize..4 { v[j] = all[usize::from(k >> (2 * j).wrap::<u8>() & 3)] };
+            Halves([v[0], v[1]], [v[2], v[3]])
+        },
+        Extend(s, v, k) => {
+            let (r, each) = ([[0u64; 2]; 2], 128 / bits(k));
+            for j in 0..2 * each {
+                let n = lane(x, j, bits(v));
+                let n = if s { signed(n, bits(v)).wrap::<u64>() } else { n };
+                let h = usize::from(j / each);
+                r[h] = with_lane(r[h], j % each, bits(k), n)
+            };
+            Halves(r[0], r[1])
+        },
+        Vex::Pick(k) => Halves(picked(x, k), picked(y, k)),
+        Vex::PickHalf(h, k) => Halves(picked_half(h, x, k), picked_half(h, y, k)),
+        Vex::ShiftLanes(o, k, by) => Halves(
+            shifted(o, k, x, u64::from(by)),
+            shifted(o, k, y, u64::from(by)),
+        ),
+        Vex::ShiftWhole(up, by) => Halves(slid(up, x, by), slid(up, y, by)),
+        Compare(o, r, b) => {
+            let Halves(d, e) = all_of(c, w, a, b, room);
+            Halves(ordered(o, r, x, d), ordered(o, r, y, e))
+        },
+        Vex::MulAdd(r, b) => {
+            let Halves(d, e) = all_of(c, w, a, b, room);
+            let one = |x: [u64; 2], y: [u64; 2], z: [u64; 2]| {
+                let (v, k) = ([0u64; 2], r.bytes() * 8);
+                for j in 0..128 / k {
+                    v = with_lane(
+                        v,
+                        j,
+                        k,
+                        fused(rep(r), lane(x, j, k), lane(y, j, k), lane(z, j, k)),
+                    )
+                };
+                v
+            };
+            Halves(one(x, c.reals[to], d), one(y, c.tops[to], e))
+        },
+        Blend(m, b) => {
+            let Halves(d, e) = all_of(c, w, a, b, room);
+            let k = usize::from(m.0);
+            let one = |m: [u64; 2], x: [u64; 2], y: [u64; 2]| {
+                for j in 0u32..16 {
+                    if lane(m, j, 8) >= 0x80 { x = with_lane(x, j, 8, lane(y, j, 8)) }
+                };
+                x
+            };
+            Halves(one(c.reals[k], x, d), one(c.tops[k], y, e))
+        },
+        Vex::Both(m) => {
+            let Halves(d, _) = all_of(c, w, a, F(m), 16);
+            Halves(d, d)
+        },
+    };
+    c.reals[to] = low;
+    c.tops[to] = if long { high } else { [0; 2] }
+}
+
+// `p` of each half, but of those whose lanes change their width.
+fn twofold(p: Packed, x: Halves, b: Halves) -> Halves with Panic, Throw<Str> {
+    match p {
+        PFromIntsWide | PWiden => Halves(packed(p, x.0, b.0), packed(p, x.0, [b.0[1], 0])),
+        PNarrow => {
+            let (d, e) = (packed(p, x.0, b.0), packed(p, x.0, b.1));
+            Halves([d[0], e[0]], [0; 2])
+        },
+        // One amount for all.
+        PShl(_) | PShrU(_) | PShrS(_) => Halves(packed(p, x.0, b.0), packed(p, x.1, b.0)),
+        _ => Halves(packed(p, x.0, b.0), packed(p, x.1, b.1)),
+    }
+}
+
+// Each lane of `k` of `x` shifted by `by`: past its width nothing of it is left but its sign.
+fn shifted(o: Shift, k: Width, x: [u64; 2], by: u64) -> [u64; 2] with Panic {
+    let (v, w) = ([0u64; 2], bits(k));
+    for j in 0..128 / w {
+        let y = lane(x, j, w);
+        let r = match o {
+            Sar => (signed(y, w) >> min(by, 63).wrap::<i64>()).wrap::<u64>(),
+            _ if u64::from(w) <= by => 0,
+            Shr => y >> by,
+            _ => y << by,
+        };
+        v = with_lane(v, j, w, r)
+    }
+    v
+}
+
+// The lanes of 2 or 4 bytes of `x` and then of `y`, each half as wide, by way of `f`.
+fn narrowed<F: Fn(i64) -> i64>(x: [u64; 2], y: [u64; 2], w: u32, f: F) -> [u64; 2] with
+    F::E,
+    Panic,
+{
+    let (v, n) = ([0u64; 2], 128 / w);
+    for k in 0..2 * n {
+        let from = signed(if k < n { lane(x, k, w) } else { lane(y, k - n, w) }, w);
+        v = with_lane(v, k, w / 2, f(from).wrap::<u64>())
+    }
+    v
+}
+
+// What of the second operand alone, or of lanes that are not those of the answer, `o` makes.
+fn turned(o: Packed, x: [u64; 2], y: [u64; 2]) -> Option<[u64; 2]> with Panic, Throw<Str> {
+    let v = [0u64; 2];
+    match o {
+        PackS(k) => {
+            let top = if k == W { 0x7Fi64 } else { 0x7FFF };
+            v = narrowed(x, y, bits(k), |n| min(max(n, -top - 1), top))
+        },
+        PackU => v = narrowed(x, y, 16, |n| min(max(n, 0), 0xFF)),
+        PSumB => for k in 0u32..16 {
+            let (a, b) = (lane(x, k, 8), lane(y, k, 8));
+            v[usize::from(k / 8)] += if a < b { b - a } else { a - b }
+        },
+        PShl(k) | PShrU(k) | PShrS(k) => {
+            let how = match o {
+                PShl(_) => Shift::Shl,
+                PShrU(_) => Shr,
+                _ => Sar,
+            };
+            v = shifted(how, k, x, y[0])
+        },
+        PShuffle => for k in 0u32..16 {
+            let j = lane(y, k, 8);
+            let b = if j < 0x80 { lane(x, (j & 15).wrap::<u32>(), 8) } else { 0 };
+            v = with_lane(v, k, 8, b)
+        },
+        PMaddSat => for k in 0u32..8 {
+            let sum = 0i64;
+            for j in 2 * k..2 * k + 2 {
+                sum += lane(x, j, 8).wrap::<i64>() * signed(lane(y, j, 8), 8)
+            };
+            v = with_lane(v, k, 16, min(max(sum, -0x8000), 0x7FFF).wrap::<u64>())
+        },
+        PMulEven => for k in 0u32..2 {
+            v[usize::from(k)] = lane(x, 2 * k, 32) * lane(y, 2 * k, 32)
+        },
+        PFromInts => for k in 0u32..4 {
+            v = with_lane(v, k, 32, cast(To::SToF, Rep::I32, Rep::F32, lane(y, k, 32)))
+        },
+        PFromIntsWide => for k in 0u32..2 {
+            v[usize::from(k)] = cast(To::SToF, Rep::I32, Rep::F64, lane(y, k, 32))
+        },
+        PToInts => for k in 0u32..4 {
+            let f = real(lane(y, k, 32), Rep::F32).trunc();
+            let n = if -2147483648.0 <= f && f < 2147483648.0 {
+                f.sat::<i64>().wrap::<u64>()
+            } else {
+                1 << 31
+            };
+            v = with_lane(v, k, 32, n)
+        },
+        PWiden => for k in 0u32..2 {
+            v[usize::from(k)] = cast(To::FExt, Rep::F32, Rep::F64, lane(y, k, 32))
+        },
+        PNarrow => for k in 0u32..2 {
+            v = with_lane(v, k, 32, cast(To::FTrunc, Rep::F64, Rep::F32, y[usize::from(k)]))
+        },
+        PReal(p, r) => {
+            let (q, k) = (rep(r), r.bytes() * 8);
+            for j in 0..128 / k {
+                let (a, b) = (lane(x, j, k), lane(y, j, k));
+                let n = match p {
+                    AddF => binary(Bin::FAdd, q, a, b),
+                    SubF => binary(Bin::FSub, q, a, b),
+                    MulF => binary(Bin::FMul, q, a, b),
+                    DivF => binary(Bin::FDiv, q, a, b),
+                    SqrtF => unary(Un::FSqrt, q, b),
+                    // The second but where the first is truly past it.
+                    MinF => if test(Test::FLt, q, a, b) { a } else { b },
+                    MaxF => if test(Test::FLt, q, b, a) { a } else { b },
+                };
+                v = with_lane(v, j, k, n)
+            }
+        },
+        _ => return None,
+    };
+    Some(v)
+}
+
+fn packed(o: Packed, x: [u64; 2], y: [u64; 2]) -> [u64; 2] with Panic, Throw<Str> {
+    if let Some(v) = turned(o, x, y) { return v };
     let v = [0u64; 2];
     let w = match o {
-        PAdd(w) | PSub(w) | PEq(w) | PGt(w) | UnpackLow(w) => bits(w),
+        PAdd(w) | PSub(w) | PEq(w) | PGt(w) | UnpackLow(w) | UnpackHigh(w) => bits(w),
+        PAddSat(_, w) | PSubSat(_, w) => bits(w),
         PMinUB | PMaxUB => 8,
-        PMulLowW | PMaddW => 16,
-        PAnd | PAndNot | POr | PXor => 64,
+        PMulLowW | PMaddW | PMinSW | PMaxSW | PMulHigh(_) => 16,
+        PMulLowD => 32,
+        _ => 64,
     };
     if o is PMaddW {
         for k in 0u32..4 {
@@ -886,13 +1200,15 @@ fn packed(o: Packed, x: [u64; 2], y: [u64; 2]) -> [u64; 2] with Panic {
         }
         return v
     };
-    if o is UnpackLow(_) {
+    if o is UnpackLow(_) | UnpackHigh(_) {
+        let first = if o is UnpackLow(_) { 0 } else { 64 / w };
         for k in 0..64 / w {
-            v = with_lane(v, 2 * k, w, lane(x, k, w));
-            v = with_lane(v, 2 * k + 1, w, lane(y, k, w))
+            v = with_lane(v, 2 * k, w, lane(x, first + k, w));
+            v = with_lane(v, 2 * k + 1, w, lane(y, first + k, w))
         }
         return v
     };
+    let r = if w == 8 { Rep::I8 } else { Rep::I16 };
     for k in 0..128 / w {
         let (a, b) = (lane(x, k, w), lane(y, k, w));
         let r = match o {
@@ -906,6 +1222,11 @@ fn packed(o: Packed, x: [u64; 2], y: [u64; 2]) -> [u64; 2] with Panic {
             PXor => a ^ b,
             PMinUB => if a < b { a } else { b },
             PMaxUB => if a < b { b } else { a },
+            PMinSW => if signed(a, w) < signed(b, w) { a } else { b },
+            PMaxSW => if signed(a, w) < signed(b, w) { b } else { a },
+            PAddSat(s, _) => binary(if s { Bin::SatAddS } else { Bin::SatAddU }, r, a, b),
+            PSubSat(s, _) => binary(if s { Bin::SatSubS } else { Bin::SatSubU }, r, a, b),
+            PMulHigh(s) => binary(if s { Bin::MulHighS } else { Bin::MulHighU }, r, a, b),
             _ => a *% b,
         };
         v = with_lane(v, k, w, r)

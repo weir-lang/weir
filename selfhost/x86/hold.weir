@@ -4,6 +4,7 @@
 // `Rax`, `Rcx`, `Rdx`, `R11` and the first eight floats hold no value from one instruction to the
 // next: each instruction uses them as it likes. What is above a value's own bits in its register
 // or its 8 bytes of frame says nothing.
+use native::cpu::{Feature};
 use native::mir::{Fun, Mir, Reg, Rep, Rt, Val};
 use machine::object::{Mark, Sym};
 use machine::place::{Plan};
@@ -12,7 +13,7 @@ use machine::regs::{Home};
 use machine::walk;
 use machine::walk::{Held};
 use x86::abi::{home};
-use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, Real, Rm, Shift, Width, Xm, Xmm};
+use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, Real, Rm, Shift, Vex, Width, Xm, Xmm};
 
 // The function being written.
 pub struct Cx: copy {
@@ -221,14 +222,39 @@ impl Cx {
                 now(bit(g));
                 InGpr(g)
             },
-            AlsoReal(x, at, vector) => {
-                let m = self.frame(at);
-                ins(if vector { Ins::Whole(x, m) } else { FMov(Double, x, F(m)) });
+            AlsoReal(x, at, room) => {
+                self.read_all(x, self.frame(at), room);
                 now(float_bit(x));
                 InReal(x)
             },
             _ => home,
         }
+    }
+
+    // Copies the `n` bytes a register of floats holds of a value between it and memory: 8 where they
+    // are fewer than 16.
+    pub fn read_all(self, x: Xmm, m: Addr, n: u32) with Asm {
+        ins(
+            if n < 16 {
+                FMov(Double, x, F(m))
+            } else if self.f.features.has(Feature::Avx2) {
+                Avx(n == 32, x, x, Vex::Copy(F(m)))
+            } else {
+                Ins::Whole(x, m)
+            },
+        )
+    }
+
+    pub fn write_all(self, m: Addr, x: Xmm, n: u32) with Asm {
+        ins(
+            if n < 16 {
+                FMovTo(Double, m, x)
+            } else if self.f.features.has(Feature::Avx2) {
+                AvxTo(n == 32, m, x)
+            } else {
+                WholeTo(m, x)
+            },
+        )
     }
 
     // `at` bytes into the frame.
@@ -497,6 +523,12 @@ impl Cx {
         }
     }
 
+    // The 8 bytes that `v`, a vector, repeats, where it is a constant.
+    pub fn repeated(self, v: Val) -> Option<u64> with Panic {
+        if !self.homed(v) { return None };
+        if let Repeated(n) = self.placed(v) { Some(n) } else { None }
+    }
+
     // The register of the floats' that is `v`'s, whether it is there now or not.
     pub fn in_xmm(self, v: Val) -> Option<Xmm> with Panic {
         if !self.homed(v) { return None };
@@ -647,13 +679,13 @@ impl Cx {
         }
     }
 
-    // Copies the float `v` to `to`, by way of `Rax` where it is a constant.
+    // Copies the float `v` to `to`.
     pub fn load_real(self, v: Val, r: Real, to: Xmm) with Asm, Panic {
         match v {
             Val::Real(0) => ins(Ins::Packed(PXor, to, X(to))),
             Val::Real(n) => {
-                imm(Rax, real_bits(n, r));
-                ins(FromBits(if r == Single { D } else { Q }, to, Rax))
+                let bits = real_bits(n, r);
+                ins(WholeOf(to, if r == Single { bits << 32 | bits } else { bits }))
             },
             Val::Undef => (),
             _ => {

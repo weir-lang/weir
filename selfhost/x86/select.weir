@@ -2,7 +2,7 @@
 // here; the rest is in the module that has its name.
 use std::buf::{Buf};
 use std::cmp::{max, min};
-use native::mir::{Bin, Case, Cast, Inst, Label, Reg, Rep, Test, Val, written};
+use native::mir::{Bin, Case, Cast, Inst, Label, Reg, Rep, Test, Un, Val, written};
 use machine::object::{Mark};
 use machine::place::{Save};
 use machine::regs::{Home, is_vector};
@@ -10,7 +10,7 @@ use machine::walk::{Held, Writes, walk};
 use x86::abi::{home};
 use x86::cell;
 use x86::float;
-use x86::hold::{Cx, Truth, bits, copy, imm, jump_if, masked, real, registers, small, wide, width};
+use x86::hold::{Cx, Truth, bits, copy, imm, jump_if, masked, ones, real, registers, small, wide, width};
 use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, One, Rm, Shift, Width, Xm, Xmm};
 use x86::lanes;
 use x86::pass;
@@ -19,7 +19,7 @@ use x86::scalar;
 
 // Writes the function `cx` is of; its marks up to the count of its labels are those.
 pub fn function(cx: Cx) with Alloc {alloc: tail}, Asm, Panic {
-    with Scan;
+    with Scan(cx.f.features);
     with Select(cx, None, None);
     walk(cx.m, cx.f, cx.plan)
 }
@@ -89,7 +89,7 @@ fn save(cx: Cx, s: Save) with Asm {
             ins(MovTo(Q, at, a));
             ins(MovTo(Q, at.plus(8), b))
         },
-        InReal(x) => ins(WholeTo(at, x)),
+        InReal(x) => cx.write_all(at, x, s.room),
         _ => (),
     }
 }
@@ -103,7 +103,7 @@ fn restore(cx: Cx, s: Save) with Asm {
             ins(Mov(Q, a, M(at)));
             ins(Mov(Q, b, M(at.plus(8))))
         },
-        InReal(x) => ins(Whole(x, at)),
+        InReal(x) => cx.read_all(x, at, s.room),
         _ => (),
     }
 }
@@ -309,9 +309,9 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
     match i {
         Inst::Label(l) => bind(Mark(l.0)),
         Load(d, r, Val::Slot(s), _) if cx.plan.is_variable(s) => {
-            cx.assign(Val::Reg(d), r, Val::Slot(s))
+            assign(cx, Val::Reg(d), r, Val::Slot(s))
         },
-        Store(r, v, Val::Slot(s), _) if cx.plan.is_variable(s) => { cx.assign(Val::Slot(s), r, v) },
+        Store(r, v, Val::Slot(s), _) if cx.plan.is_variable(s) => assign(cx, Val::Slot(s), r, v),
         Load(d, r, p, _) => load(cx, d, r, p),
         Store(r, v, p, _) => store(cx, r, v, p),
         Copy(to, from, n) => match n {
@@ -362,6 +362,18 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
                 cx.load(a, B, Rax);
                 ins(AluImm(Alu::Xor, D, R(Rax), 1));
                 cx.write(d, Rax)
+            },
+            I32 | I64 if o is Un::Not | SwapBytes | TrailingZeros => {
+                let (w, to) = (width(r), cx.target(d, Val::Undef));
+                if o is TrailingZeros {
+                    ins(LowBit(w, to, cx.either(a, w, to)));
+                    imm(Rcx, u64::from(bits(w)));
+                    ins(MovIf(Cond::Equal, D, to, R(Rcx)))
+                } else {
+                    cx.load(a, w, to);
+                    ins(if o is Un::Not { Ins::One(One::Not, w, R(to)) } else { Ins::Swap(w, to) })
+                };
+                cx.write(d, to)
             },
             _ => {
                 cx.load(a, width(r), Rax);
@@ -416,6 +428,11 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
         Inst::Unreachable => ins(Ins::Trap),
         _ => Panic.panic("`native::step` splits what suspends"),
     }
+}
+
+// Copies `v`, held as `r`, to where the value or the variable `to` is.
+fn assign(cx: Cx, to: Val, r: Rep, v: Val) with Asm, Panic {
+    if is_vector(r) { lanes::assign(cx, to, r, v) } else { cx.assign(to, r, v) }
 }
 
 fn load(cx: Cx, d: Reg, r: Rep, p: Val) with Asm, Panic {
@@ -522,7 +539,12 @@ fn apart(cx: Cx, alu: Alu, w: Width, a: Val, b: Val, to: Gpr) -> Option<Addr> wi
     let InGpr(base) = cx.home(a) else { return None };
     if base == to { return None };
     if let Some(k) = small(b, w) {
-        return Some(At { base, disp: if alu is Alu::Sub { 0 -% k } else { k } })
+        // The lowest has no opposite that an address may add.
+        return if alu is Alu::Add {
+            Some(At { base, disp: k })
+        } else {
+            0.checked_sub(k).map(|k| At { base, disp: k })
+        }
     };
     let (Alu::Add, Val::Reg(_) | Val::Param(_)) = (alu, b) else { return None };
     let InGpr(index) = cx.home(b) else { return None };
@@ -620,6 +642,19 @@ fn binary(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
             if let Some(g) = scalar::divided(w, o is Bin::DivS | RemS, o is RemS | RemU, n) {
                 return cx.write(d, g)
             }
+        },
+        // Bit `k` of the product with all ones is whether an odd number are set up to there.
+        (CarrylessMul, Val::Bits(n)) if masked(n, w) == ones(bits(w)) => {
+            let to = cx.target(d, b);
+            cx.load(a, w, to);
+            let by = 1u32;
+            while by < bits(w) {
+                ins(Mov(Q, Rcx, R(to)));
+                ins(ShiftImm(Shift::Shl, Q, R(Rcx), by.wrap::<u8>()));
+                ins(Ins::Alu(Alu::Xor, Q, to, R(Rcx)));
+                by *= 2
+            };
+            return cx.write(d, to)
         },
         _ => (),
     };

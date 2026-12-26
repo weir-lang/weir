@@ -9,7 +9,7 @@ use std::test::{assert, assert_eq_ref};
 use many::{Alone};
 use native::drawn::{Kinds, divided, knot, program};
 use native::mir::{Bin, Build, FunId, Inst, Mir, Rep, Rt, Test, Val, bin, load, past, select, test};
-use native::mir::{within};
+use native::mir::{Cast, cast, within};
 use native::model::{World, run};
 use opt::program::{shortened};
 use machine::place::{Plan};
@@ -30,7 +30,7 @@ fn listed(m: &Mir) -> Listing with Alloc {alloc: tail}, Panic {
     let plan = Plan::new(REGISTERS, m.code.len() % 4 == 0);
     for f in m.funs.iter() {
         {
-            with Scan;
+            with Scan(f.features);
             plan.make(m, *f)
         };
         l.begin(plan.labels);
@@ -69,6 +69,7 @@ fn held(m: Mir, f: FunId) -> Bool with Lock portable, Alloc {alloc: tail} portab
     same(&m, f, &w);
     {
         with Alone;
+        m.signed = true;
         shortened(&mut m, Some(f))
     };
     same(&m, f, &w);
@@ -159,6 +160,37 @@ fn what_a_constant_divides_is_asked_right() with Lock, Alloc {alloc: tail}, Pani
         let (m, f) = divided(whole);
         assert(held(m, f), "it ends")
     }
+}
+
+#[test]
+fn a_sum_leaves_what_it_is_of_and_is_right_at_the_ends_of_a_constant() with
+    Lock,
+    Alloc {alloc: tail},
+    Panic,
+{
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let s = Val::Slot(slot(8, 8));
+        put(Inst::Store(I64, Val::Bits(0x1234_5678_9ABC_DEF0), s, 8));
+        let low = 0 -% (1u64 << 31);
+        for k in [low, low +% 1, low -% 1, (1 << 31) - 1, 1 << 31, 1, 0 -% 1u64] {
+            for o in [Bin::Add, Bin::Sub] {
+                for r in [I64, I32] {
+                    let x = load(r, s, 8);
+                    let sum = bin(o, r, x, Val::Bits(k));
+                    for v in [sum, x] {
+                        let v = if r is I64 { v } else { cast(Cast::ExtU, I32, I64, v) };
+                        runtime(Rt::OutUint, &[v], None)
+                    }
+                }
+            }
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    assert(held(m, FunId(0)), "it ends")
 }
 
 #[test]

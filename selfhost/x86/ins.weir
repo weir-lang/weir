@@ -208,11 +208,12 @@ pub enum FloatOp: forget copy {
     SqrtF,
 }
 
-// Of integers in the lanes of a whole register, or of its bits.
+// Of the lanes of a whole register, or of its bits. Those SSE2 lacks are for a function compiled
+// with `Sse42` alone, which stands for all up to it.
 pub enum Packed: forget copy {
     PAdd(Width),
     PSub(Width),
-    // Not of 8 bytes.
+    // Of 8 bytes, SSE4.
     PEq(Width),
     PGt(Width),
     PAnd,
@@ -224,8 +225,43 @@ pub enum Packed: forget copy {
     PMaxUB,
     PMulLowW,
     PMaddW,
-    // The low halves' lanes in turn.
+    // The low halves' lanes in turn, and the high ones'.
     UnpackLow(Width),
+    UnpackHigh(Width),
+    PMinSW,
+    PMaxSW,
+    // Of 1 or 2 bytes, signed or not: the sum or the difference, or the end past which it is.
+    PAddSat(Bool, Width),
+    PSubSat(Bool, Width),
+    // The high half of the product of two of 2 bytes, signed or not.
+    PMulHigh(Bool),
+    // The whole product of the lanes of 4 bytes at even places.
+    PMulEven,
+    // The lanes of 2 or 4 bytes of both, the first's low, as signed ones half as wide or the end
+    // past which they are; and those of 2 bytes as unsigned ones.
+    PackS(Width),
+    PackU,
+    // The distances between the bytes, summed in each half.
+    PSumB,
+    // Each lane by the low 8 bytes of the second, all zero where that is as wide as they are; the
+    // last not of 8 bytes.
+    PShl(Width),
+    PShrU(Width),
+    PShrS(Width),
+    // SSE4's: the first's bytes picked by the low 4 bits of the second's, 0 where its sign is set;
+    // unsigned bytes by signed ones, two by two; the low half of the product of two of 4 bytes.
+    PShuffle,
+    PMaddSat,
+    PMulLowD,
+    // `SqrtF` is of the second alone.
+    PReal(FloatOp, Real),
+    // Of the second alone: lanes of 4 bytes as `f32`, the low two as `f64`, `f32` toward zero as
+    // lanes of 4 bytes, the low two `f32` as `f64`, two `f64` as `f32` with zeros above.
+    PFromInts,
+    PFromIntsWide,
+    PToInts,
+    PWiden,
+    PNarrow,
 }
 
 pub enum Ins: forget copy {
@@ -307,11 +343,69 @@ pub enum Ins: forget copy {
     Half(Xmm, Addr),
     HalfTo(Addr, Xmm),
     Packed(Packed, Xmm, Xm),
-    // The sign of each byte.
+    // The sign of each byte, and of each float.
     ByteSigns(Gpr, Xmm),
-    // Each 4 bytes picked by 2 bits.
+    RealSigns(Real, Gpr, Xmm),
+    // Each 4 bytes picked by 2 bits; and each 2 of the low half, or of the high one, the other as it
+    // is.
     Pick(Xmm, Xmm, u8),
+    PickHalf(Bool, Xmm, Xmm, u8),
+    // Each lane by a constant, not of 1 byte, a signed one not of 8; and all 16 bytes by bytes, up
+    // or down.
+    ShiftLanes(Shift, Width, Xmm, u8),
+    ShiftWhole(Bool, Xmm, u8),
+    // All ones where each lane is as `Order` says, else zero.
+    CompareReals(Order, Real, Xmm, Xm),
+    // 16 bytes of the function's own, the constant's 8 twice, aligned.
+    WholeOf(Xmm, u64),
+    PackedOf(Packed, Xmm, u64),
+    // AVX's forms, for a function compiled with `Avx2`: the first register made of the second, which
+    // keeps its value; on 16 bytes with zeros above, or, where the first says so, on 32, each half
+    // apart where the operation is of a whole register.
+    Avx(Bool, Xmm, Xmm, Vex),
+    AvxTo(Bool, Addr, Xmm),
+    AvxSigns(Bool, Option<Real>, Gpr, Xmm),
+    // Zeros above the first 16 bytes of every register, which code without AVX may wait for.
+    ZeroUpper,
 }
+
+pub enum Vex: forget copy {
+    // By an operand beside it, or by the constant's 8 bytes four times; one of the second alone does
+    // not read the first.
+    Do(Packed, Xm),
+    DoOf(Packed, u64),
+    // These read their own operand alone.
+    Copy(Xm),
+    Repeat(u64),
+    // The first lane everywhere, and the higher 16 bytes; whole quarters picked by 2 bits; the first
+    // lanes each as one of the second width, signed or not.
+    Spread(Width),
+    High,
+    Quarters(u8),
+    Extend(Bool, Width, Width),
+    Pick(u8),
+    PickHalf(Bool, u8),
+    ShiftLanes(Shift, Width, u8),
+    ShiftWhole(Bool, u8),
+    Compare(Order, Real, Xm),
+    // The first register times the second and more, rounded once.
+    MulAdd(Real, Xm),
+    // Each byte the operand's where the first's sign is set, else the second register's; and the 16
+    // bytes of memory in both halves.
+    Blend(Xmm, Xm),
+    Both(Addr),
+}
+
+// How two floats are compared, in the order of their numbers: the last two where either is a NaN.
+pub enum Order: forget copy {
+    Same,
+    Under,
+    UpTo,
+    Apart,
+    Differs,
+}
+
+impl Ordinal for Order = DeriveOrdinal;
 
 // Writes the function being compiled.
 pub effect Asm {
@@ -582,6 +676,13 @@ impl Real {
             Double => "sd",
         }
     }
+
+    fn letter(self) -> Str {
+        match self {
+            Single => "s",
+            Double => "d",
+        }
+    }
 }
 
 fn letter(w: Width) -> Str {
@@ -612,7 +713,150 @@ impl Display for Packed {
             UnpackLow(W) => put_str("punpcklwd"),
             UnpackLow(D) => put_str("punpckldq"),
             UnpackLow(Q) => put_str("punpcklqdq"),
+            UnpackHigh(B) => put_str("punpckhbw"),
+            UnpackHigh(W) => put_str("punpckhwd"),
+            UnpackHigh(D) => put_str("punpckhdq"),
+            UnpackHigh(Q) => put_str("punpckhqdq"),
+            PMinSW => put_str("pminsw"),
+            PMaxSW => put_str("pmaxsw"),
+            PAddSat(s, w) => f"padd{if s { "" } else { "u" }}s{letter(w)}".fmt(),
+            PSubSat(s, w) => f"psub{if s { "" } else { "u" }}s{letter(w)}".fmt(),
+            PMulHigh(s) => put_str(if s { "pmulhw" } else { "pmulhuw" }),
+            PMulEven => put_str("pmuludq"),
+            PackS(W) => put_str("packsswb"),
+            PackS(_) => put_str("packssdw"),
+            PackU => put_str("packuswb"),
+            PSumB => put_str("psadbw"),
+            PShl(w) => f"psll{letter(w)}".fmt(),
+            PShrU(w) => f"psrl{letter(w)}".fmt(),
+            PShrS(w) => f"psra{letter(w)}".fmt(),
+            PShuffle => put_str("pshufb"),
+            PMaddSat => put_str("pmaddubsw"),
+            PMulLowD => put_str("pmulld"),
+            PReal(o, r) => f"{o}p{r.letter()}".fmt(),
+            PFromInts => put_str("cvtdq2ps"),
+            PFromIntsWide => put_str("cvtdq2pd"),
+            PToInts => put_str("cvttps2dq"),
+            PWiden => put_str("cvtps2pd"),
+            PNarrow => put_str("cvtpd2ps"),
         }
+    }
+}
+
+impl Packed {
+    // How many bytes of memory it reads.
+    pub fn reads(self) -> u32 {
+        if self is PFromIntsWide | PWiden { 8 } else { 16 }
+    }
+}
+
+impl Display for FloatOp {
+    fn fmt(&self) with Fmt {
+        put_str(match *self {
+            AddF => "add",
+            MulF => "mul",
+            SubF => "sub",
+            DivF => "div",
+            MinF => "min",
+            MaxF => "max",
+            SqrtF => "sqrt",
+        })
+    }
+}
+
+// A register by its name at 16 bytes or at 32.
+struct Long(Bool, Xmm): copy;
+
+impl Display for Long {
+    fn fmt(&self) with Fmt {
+        if self.0 { f"ymm{self.1.0}".fmt() } else { self.1.fmt() }
+    }
+}
+
+struct LongOr(Bool, u32, Xm): copy;
+
+impl Display for LongOr {
+    fn fmt(&self) with Fmt {
+        match self.2 {
+            X(x) => Long(self.0, x).fmt(),
+            F(m) if self.1 == 32 => f"ymmword ptr {m}".fmt(),
+            F(m) => Sized(self.1, m).fmt(),
+        }
+    }
+}
+
+impl Packed {
+    // Whether it is of its second operand alone.
+    pub fn is_lone(self) -> Bool {
+        self is PReal(SqrtF, _) | PFromInts | PFromIntsWide | PToInts | PWiden | PNarrow
+    }
+
+    // Whether its operands may be either way round.
+    pub fn commutes(self) -> Bool {
+        self is PAdd(_)
+            | PEq(_)
+            | PAnd
+            | POr
+            | PXor
+            | PMinUB
+            | PMaxUB
+            | PMinSW
+            | PMaxSW
+            | PMulLowW
+            | PMulLowD
+            | PMulEven
+            | PMulHigh(_)
+            | PMaddW
+            | PSumB
+            | PAddSat(_, _)
+            | PReal(AddF | MulF, _)
+    }
+}
+
+fn vex_text(long: Bool, to: Xmm, a: Xmm, i: Vex) with Fmt {
+    let (x, y) = (Long(long, to), Long(long, a));
+    let room = if long { 32u32 } else { 16 };
+    match i {
+        // Of 8 bytes at each lane, the narrower side has half of what the wider has.
+        Do(PFromIntsWide | PWiden, b) => {
+            let name = if i is Do(PWiden, _) { "vcvtps2pd" } else { "vcvtdq2pd" };
+            f"{name} {x}, {LongOr(false, room / 2, b)}".fmt()
+        },
+        Do(PNarrow, b) => f"vcvtpd2ps {to}, {LongOr(long, room, b)}".fmt(),
+        Do(p, b) if p.is_lone() => f"v{p} {x}, {LongOr(long, room, b)}".fmt(),
+        // The amount is 16 bytes, whatever is shifted.
+        Do(p @ (PShl(_) | PShrU(_) | PShrS(_)), b) => {
+            f"v{p} {x}, {y}, {LongOr(false, 16, b)}".fmt()
+        },
+        Do(p, b) => f"v{p} {x}, {y}, {LongOr(long, room, b)}".fmt(),
+        DoOf(p, n) => f"v{p} {x}, {y}, [{n:#x}]".fmt(),
+        Vex::Copy(b) => f"vmovups {x}, {LongOr(long, room, b)}".fmt(),
+        Repeat(n) => f"vmovups {x}, [{n:#x}]".fmt(),
+        Spread(w) => f"vpbroadcast{letter(w)} {x}, {a}".fmt(),
+        High => f"vextracti128 {to}, {Long(true, a)}, 1".fmt(),
+        Quarters(k) => f"vpermq {x}, {y}, {k}".fmt(),
+        Extend(s, v, w) => {
+            f"vpmov{if s { "s" } else { "z" }}x{letter(v)}{letter(w)} {x}, {a}".fmt()
+        },
+        Vex::Pick(k) => f"vpshufd {x}, {y}, {k}".fmt(),
+        Vex::PickHalf(high, k) => { f"vpshuf{if high { "h" } else { "l" }}w {x}, {y}, {k}".fmt() },
+        Vex::ShiftLanes(o, w, k) => f"v{shift_name(o)}{letter(w)} {x}, {y}, {k}".fmt(),
+        Vex::ShiftWhole(up, k) => { f"vps{if up { "l" } else { "r" }}ldq {x}, {y}, {k}".fmt() },
+        Compare(o, r, b) => {
+            f"vcmpp{r.letter()} {x}, {y}, {LongOr(long, room, b)}, {o.ordinal()}".fmt()
+        },
+        Vex::MulAdd(r, b) => { f"vfmadd213p{r.letter()} {x}, {y}, {LongOr(long, room, b)}".fmt() },
+        Blend(m, b) => { f"vpblendvb {x}, {y}, {LongOr(long, room, b)}, {Long(long, m)}".fmt() },
+        Vex::Both(m) => f"vbroadcasti128 {x}, {Sized(16, m)}".fmt(),
+    }
+}
+
+// The names of the shifts of lanes.
+fn shift_name(o: Shift) -> Str {
+    match o {
+        Shr => "psrl",
+        Sar => "psra",
+        _ => "psll",
     }
 }
 
@@ -677,18 +921,7 @@ impl Display for Ins {
             FMovTo(r, to, from) => f"mov{r.suffix()} {Sized(r.bytes(), to)}, {from}".fmt(),
             FromBits(w, to, from) => f"mov{letter(w)} {to}, {Part(w, from)}".fmt(),
             ToBits(w, to, from) => f"mov{letter(w)} {Part(w, to)}, {from}".fmt(),
-            Float(o, r, to, from) => {
-                let name = match o {
-                    AddF => "add",
-                    MulF => "mul",
-                    SubF => "sub",
-                    DivF => "div",
-                    MinF => "min",
-                    MaxF => "max",
-                    SqrtF => "sqrt",
-                };
-                f"{name}{r.suffix()} {to}, {EitherX(r.bytes(), from)}".fmt()
-            },
+            Float(o, r, to, from) => { f"{o}{r.suffix()} {to}, {EitherX(r.bytes(), from)}".fmt() },
             FCmp(r, a, b) => f"ucomi{r.suffix()} {a}, {EitherX(r.bytes(), b)}".fmt(),
             FromInt(r, w, to, from) => f"cvtsi2{r.suffix()} {to}, {Either(w, from)}".fmt(),
             ToInt(r, w, to, from) => f"cvtt{r.suffix()}2si {Part(w, to)}, {EitherX(r.bytes(), from)}".fmt(),
@@ -698,9 +931,32 @@ impl Display for Ins {
             WholeTo(m, from) => f"movups {Sized(16, m)}, {from}".fmt(),
             Half(to, m) => f"movq {to}, {Sized(8, m)}".fmt(),
             HalfTo(m, from) => f"movq {Sized(8, m)}, {from}".fmt(),
-            Ins::Packed(o, to, from) => f"{o} {to}, {EitherX(16, from)}".fmt(),
+            Ins::Packed(o, to, from) => f"{o} {to}, {EitherX(o.reads(), from)}".fmt(),
             ByteSigns(to, from) => f"pmovmskb {Part(D, to)}, {from}".fmt(),
+            RealSigns(r, to, from) => f"movmskp{r.letter()} {Part(D, to)}, {from}".fmt(),
             Pick(to, from, k) => f"pshufd {to}, {from}, {k}".fmt(),
+            PickHalf(high, to, from, k) => {
+                f"pshuf{if high { "h" } else { "l" }}w {to}, {from}, {k}".fmt()
+            },
+            ShiftLanes(o, w, to, k) => f"{shift_name(o)}{letter(w)} {to}, {k}".fmt(),
+            ShiftWhole(up, to, k) => f"ps{if up { "l" } else { "r" }}ldq {to}, {k}".fmt(),
+            CompareReals(o, r, to, from) => {
+                f"cmpp{r.letter()} {to}, {EitherX(16, from)}, {o.ordinal()}".fmt()
+            },
+            Avx(long, to, a, i) => vex_text(long, to, a, i),
+            AvxTo(true, m, from) => f"vmovups ymmword ptr {m}, {Long(true, from)}".fmt(),
+            AvxTo(_, m, from) => f"vmovups {Sized(16, m)}, {from}".fmt(),
+            AvxSigns(long, r, to, from) => {
+                let name = match r {
+                    None => "vpmovmskb",
+                    Some(Single) => "vmovmskps",
+                    Some(Double) => "vmovmskpd",
+                };
+                f"{name} {Part(D, to)}, {Long(long, from)}".fmt()
+            },
+            ZeroUpper => put_str("vzeroupper"),
+            WholeOf(to, n) => f"movups {to}, xmmword ptr [{n:#x}]".fmt(),
+            PackedOf(o, to, n) => f"{o} {to}, xmmword ptr [{n:#x}]".fmt(),
         }
     }
 }

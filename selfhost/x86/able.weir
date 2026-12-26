@@ -1,0 +1,185 @@
+// Which operations on vectors are done in registers: those on no more than one of them holds, 16
+// bytes or with AVX2 32, that the function's CPU has a few instructions for. All else is done lane
+// by lane in memory (`x86::lanes`).
+use native::cpu::{Feature, Features};
+use native::mir::{Bin, Cast, Inst, Rep, Test, Un, Val, bytes};
+use machine::regs::{Count, is_vector};
+use x86::hold::{real_bits};
+use x86::ins::{Packed, Real, Width};
+
+// Whether one register holds an `r`, a vector, for a function of the features `f`.
+pub fn is_whole(r: Rep, f: Features) -> Bool {
+    is_vector(r) && bytes(r) <= if f.has(Feature::Avx2) { 32 } else { 16 }
+}
+
+// How wide the lanes of a vector are.
+pub fn lane(r: Rep) -> Width {
+    match r {
+        Rep::Lanes(_, 8) | Rep::Truths(_, 8) | Rep::Reals(_, 8) => B,
+        Rep::Lanes(_, 16) | Rep::Truths(_, 16) => W,
+        Rep::Lanes(_, 32) | Rep::Truths(_, 32) | Rep::Reals(_, 32) => D,
+        _ => Q,
+    }
+}
+
+// 8 bytes of lanes of `w` that are each `n`.
+pub fn every(w: Width, n: u64) -> u64 {
+    match w {
+        B => (n & 0xFF) *% 0x0101_0101_0101_0101,
+        W => (n & 0xFFFF) *% 0x0001_0001_0001_0001,
+        D => (n & 0xFFFF_FFFF) *% 0x0000_0001_0000_0001,
+        Q => n,
+    }
+}
+
+// The 8 bytes that the vector `i` makes repeats, where it is a constant's.
+pub fn repeated(i: Inst) -> Option<u64> {
+    let Inst::Un(_, Splat, r, v) = i else { return None };
+    match v {
+        Val::Bits(n) if r is Rep::Truths(_, _) => Some(if n & 1 == 1 { u64::MAX } else { 0 }),
+        Val::Bits(n) => Some(every(lane(r), n)),
+        Val::Real(n) => Some(every(lane(r), real_bits(n, real_of(lane(r))))),
+        _ => None,
+    }
+}
+
+// The float as wide as `w`.
+pub fn real_of(w: Width) -> Real {
+    if w == D { Single } else { Double }
+}
+
+// Whether `i` is done in registers by a function of the features `f`; `by` where it shifts.
+pub fn in_registers(i: Inst, f: Features, by: Count) -> Bool {
+    let whole = |r: Rep| is_whole(r, f);
+    match i {
+        Load(_, r, _, _) | Store(r, _, _, _) => whole(r),
+        Inst::Bin(_, o, r, _, _) => whole(r) && has_binary(o, r, f, by),
+        Inst::Un(_, o, r, _) => whole(r)
+            && !(o is Un::CountOnes
+                | Un::LeadingZeros
+                | Un::TrailingZeros
+                | Un::SwapBytes
+                | Un::FFloor
+                | Un::FCeil
+                | Un::FTrunc
+                | Un::FRound),
+        Inst::Test(_, _, r, _, _) | Inst::Select(_, r, _, _, _) => whole(r),
+        Inst::Trap(_, _, AddS | AddU | SubS | SubU, r, _, _) => whole(r),
+        // What stands for AVX2 has the instruction, which came with it.
+        MulAdd(_, r, _, _, _) => whole(r) && f.has(Feature::Avx2),
+        Inst::Cast(_, o, from, to, _) => whole(from) && whole(to) && converts(o, from, to),
+        _ => false,
+    }
+}
+
+// How many of the first registers of floats an operation has for its own, and how many one that
+// is long does.
+pub const OWN: u8 = 4;
+pub const MANY: u8 = 8;
+
+// Whether what is done for `i` takes more than `OWN` registers of floats, by a function of the
+// features `f`.
+pub fn is_long(i: Inst, f: Features) -> Bool {
+    match i {
+        Inst::Bin(_, o, r, _, _) if is_vector(r) => {
+            !in_registers(i, f, Alike)
+                || o is FMin | FMax
+                || o is Bin::Mul | FitMulS | FitMulU && lane(r) == B
+        },
+        Inst::Un(_, o, r, _) if is_vector(r) => {
+            !in_registers(i, f, Alike)
+                || o is ReduceFMin | ReduceFMax
+                || o is ReduceMinS | ReduceMinU | ReduceMaxS | ReduceMaxU && lane(r) == Q
+        },
+        Inst::Trap(_, _, _, r, _, _) => is_vector(r),
+        Inst::Test(_, _, r, _, _) | Inst::Select(_, r, _, _, _) | MulAdd(_, r, _, _, _) => {
+            is_vector(r) && !in_registers(i, f, Alike)
+        },
+        Inst::Cast(_, _, r, s, _) => {
+            (is_vector(r) || is_vector(s)) && !in_registers(i, f, Alike)
+        },
+        _ => false,
+    }
+}
+
+fn has_binary(o: Bin, r: Rep, f: Features, by: Count) -> Bool {
+    let w = lane(r);
+    match (r, o) {
+        (Rep::Reals(_, _), _) => !(o is Bin::FRem),
+        (Rep::Truths(_, _), _) => o is Bin::And | Bin::Or | Bin::Xor,
+        (_, Bin::Add | FitAddS | FitAddU | Bin::Sub | FitSubS | FitSubU) => true,
+        (_, Bin::Mul | FitMulS | FitMulU | Bin::And | Bin::Or | Bin::Xor | Madd) => true,
+        (_, SatAddS | SatAddU | SatSubS | SatSubU) => w is B | W,
+        (_, MulHighS | MulHighU) => w == W,
+        (_, Shl | ShrU) => by is Fixed(_) || by is Alike && w != B,
+        (_, ShrS) => by is Fixed(_) || by is Alike && w is W | D,
+        (_, RotateLeft | RotateRight) => by is Fixed(_),
+        (_, Lookup16 | LookupWide | MaddSat) => f.has(Feature::Sse42),
+        _ => false,
+    }
+}
+
+fn converts(o: Cast, from: Rep, to: Rep) -> Bool {
+    if o is Same { return true };
+    let (v, w) = (lane(from), lane(to));
+    match (from, to) {
+        (Rep::Lanes(_, _), Rep::Lanes(_, _)) | (Rep::Reals(_, _), Rep::Reals(_, _)) => true,
+        (Rep::Lanes(_, _), Rep::Truths(_, _)) | (Rep::Truths(_, _), Rep::Lanes(_, _)) => v == w,
+        (Rep::Lanes(_, _), Rep::Reals(_, _)) => v is B | W || v == D && o is SToF,
+        (Rep::Reals(_, _), Rep::Lanes(_, _)) => v == D && w == D && o is FToS,
+        _ => false,
+    }
+}
+
+// The operands of `i`, on vectors in registers, that it can read from memory instead, the one it does
+// so at least cost first, and what they are read as.
+pub fn folds(i: Inst, f: Features) -> Option<([Option<Val>; 2], Rep)> {
+    let (r, a, b, turns) = match i {
+        Inst::Bin(_, o, r, a, b) if is_vector(r) => (r, a, b, packed(o, r)?.commutes()),
+        Inst::Test(_, Test::Eq, r, a, b) if is_vector(r) => (r, a, b, true),
+        _ => return None,
+    };
+    if !in_registers(i, f, Varies) || bytes(r) < 16 { return None };
+    Some(([Some(b), if turns { Some(a) } else { None }], r))
+}
+
+// The one instruction that the choice `i` by the comparison `by` is, if it is one: of the lesser or
+// of the greater of the two compared.
+pub fn lesser(i: Inst, by: Inst) -> Option<Packed> {
+    let (Inst::Select(_, r, _, a, b), Inst::Test(_, o, q, x, y)) = (i, by) else { return None };
+    if !is_vector(r) || r != q { return None };
+    let least = if (a, b) == (x, y) {
+        true
+    } else if (a, b) == (y, x) {
+        false
+    } else {
+        return None
+    };
+    match (o, lane(r)) {
+        (LtU | LeU, B) => Some(if least { PMinUB } else { PMaxUB }),
+        (LtS | LeS, W) => Some(if least { PMinSW } else { PMaxSW }),
+        _ => None,
+    }
+}
+
+// The one instruction that does `o` to the lanes of an `r`, if there is one.
+pub fn packed(o: Bin, r: Rep) -> Option<Packed> {
+    let w = lane(r);
+    Some(match o {
+        Bin::And => PAnd,
+        Bin::Or => POr,
+        Bin::Xor => PXor,
+        FAdd => PReal(AddF, real_of(w)),
+        FSub => PReal(SubF, real_of(w)),
+        FMul => PReal(MulF, real_of(w)),
+        FDiv => PReal(DivF, real_of(w)),
+        Bin::Add | FitAddS | FitAddU => PAdd(w),
+        Bin::Sub | FitSubS | FitSubU => PSub(w),
+        Bin::Mul | FitMulS | FitMulU if w == W => PMulLowW,
+        SatAddS | SatAddU if w is B | W => PAddSat(o is SatAddS, w),
+        SatSubS | SatSubU if w is B | W => PSubSat(o is SatSubS, w),
+        MulHighS | MulHighU if w == W => PMulHigh(o is MulHighS),
+        Madd => PMaddW,
+        _ => return None,
+    })
+}
