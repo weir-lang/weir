@@ -95,7 +95,7 @@ pub fn value(cx: Cx, i: Inst) with Assembling {
 
 fn load(cx: Cx, r: Rep, p: Val, align: u32) with Assembling {
     // A variable, which a later store writes before the value is used.
-    if let Val::Slot(s) = p { if cx.plan.variable(s).is_some() { return cx.push(p, r) } };
+    if let Val::Slot(s) = p && cx.plan.variable(s).is_some() { return cx.push(p, r) };
     if is_vector(r) { return lanes::load(cx, r, p, align) };
     if r is Rep::View {
         let (base, at) = cx.reached(p);
@@ -214,16 +214,14 @@ fn pieces<F: Fn(u32, Access)>(n: u32, f: F) with F::E {
 }
 
 fn copy(cx: Cx, to: Val, from: Val, n: Val) with Assembling {
-    if let Val::Bits(k) = n {
-        if k <= IN_PLACE {
-            let ((a, at), (b, past)) = (cx.reached(to), cx.reached(from));
-            return pieces(k.wrap::<u32>(), |i, w| {
-                cx.put(a, Rep::Ptr);
-                cx.put(b, Rep::Ptr);
-                ins(Ins::Load(w, past + i, 1));
-                ins(Ins::Store(w, at + i, 1))
-            })
-        }
+    if let Val::Bits(k) = n && k <= IN_PLACE {
+        let ((a, at), (b, past)) = (cx.reached(to), cx.reached(from));
+        return pieces(k.wrap::<u32>(), |i, w| {
+            cx.put(a, Rep::Ptr);
+            cx.put(b, Rep::Ptr);
+            ins(Ins::Load(w, past + i, 1));
+            ins(Ins::Store(w, at + i, 1))
+        })
     };
     moved(cx, to, from, n)
 }
@@ -242,20 +240,18 @@ fn length(cx: Cx, n: Val) with Assembling {
 }
 
 fn fill(cx: Cx, to: Val, b: Val, n: Val) with Assembling {
-    if let (Val::Bits(k), Val::Bits(x)) = (n, b) {
-        if k <= IN_PLACE {
-            let (a, at) = cx.reached(to);
-            let all = (x & 0xFF) *% 0x0101_0101_0101_0101;
-            return pieces(k.wrap::<u32>(), |i, w| {
-                cx.put(a, Rep::Ptr);
-                match w {
-                    Access::Vector => ins(Const128(all, all)),
-                    Word64 => ins(Ins::Const64(all.wrap::<i64>())),
-                    _ => const32(all.wrap::<u32>()),
-                };
-                ins(Ins::Store(w, at + i, 1))
-            })
-        }
+    if let (Val::Bits(k), Val::Bits(x)) = (n, b) && k <= IN_PLACE {
+        let (a, at) = cx.reached(to);
+        let all = (x & 0xFF) *% 0x0101_0101_0101_0101;
+        return pieces(k.wrap::<u32>(), |i, w| {
+            cx.put(a, Rep::Ptr);
+            match w {
+                Access::Vector => ins(Const128(all, all)),
+                Word64 => ins(Ins::Const64(all.wrap::<i64>())),
+                _ => const32(all.wrap::<u32>()),
+            };
+            ins(Ins::Store(w, at + i, 1))
+        })
     };
     cx.push(to, Rep::Ptr);
     cx.push(b, Rep::I8);
@@ -362,7 +358,7 @@ fn runtime(cx: Cx, d: Option<Reg>, g: Rt, args: Run) with Assembling {
     let given = args.of(&cx.m.args);
     // The branches of a `par` run in turns.
     let own: Buf<Val> = Buf::from_slice(given);
-    if g is Par { if let Some(last) = own.last_mut() { *last = Val::Bits(0) } };
+    if g is Par && let Some(last) = own.last_mut() { *last = Val::Bits(0) };
     let f = outside(g.prefix(cx.m.library), s.name);
     passed(cx, f, &own, &letters(s.params));
     ins(Ins::Call(f.number));

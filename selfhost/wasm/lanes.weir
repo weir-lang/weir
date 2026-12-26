@@ -78,7 +78,7 @@ fn parts(cx: Cx, v: Val, r: Rep, again: Bool) -> Parts with Assembling {
     for k in (0..n).iter().rev() {
         let t = spare(V128);
         ins(Set(t));
-        p.at[usize::from(k)] = t
+        p.at[k] = t
     }
     p
 }
@@ -95,7 +95,7 @@ fn narrowed(cx: Cx, v: Val, r: Rep) -> Option<Parts> with Assembling {
         converted(cx, ExtS, own, r, x, c);
         let t = spare(V128);
         ins(Set(t));
-        p.at[usize::from(c)] = t
+        p.at[c] = t
     }
     Some(p)
 }
@@ -104,14 +104,14 @@ impl Parts {
     fn put(self, cx: Cx, c: u32) with Assembling {
         match self.whole {
             Some((v, r)) => cx.push(v, r),
-            None => get(self.at[usize::from(c)]),
+            None => get(self.at[c]),
         }
     }
 
     // Lane `k` of all, as an operand.
     fn lane(self, r: Rep, k: u32) -> Opd with Panic {
         let n = each(r);
-        Opd::Lane(self.at[usize::from(k / n)], take_out(r), (k % n).wrap::<u8>())
+        Opd::Lane(self.at[k / n], take_out(r), (k % n).wrap::<u8>())
     }
 }
 
@@ -174,15 +174,13 @@ fn shift(cx: Cx, o: Bin, r: Rep, by: Val) with Assembling {
 
 pub fn binary(cx: Cx, o: Bin, r: Rep, a: Val, b: Val) with Assembling {
     let n = count(r);
-    if o is Bin::Shl | Bin::ShrS | Bin::ShrU {
-        if let Some(by) = amount(cx, b) {
-            let x = parts(cx, a, r, false);
-            for c in 0..n {
-                x.put(cx, c);
-                shift(cx, o, r, by)
-            }
-            return
+    if o is Bin::Shl | Bin::ShrS | Bin::ShrU && let Some(by) = amount(cx, b) {
+        let x = parts(cx, a, r, false);
+        for c in 0..n {
+            x.put(cx, c);
+            shift(cx, o, r, by)
         }
+        return
     };
     if o is Lookup16 | LookupWide {
         let x = parts(cx, a, r, false);
@@ -240,7 +238,7 @@ fn pair(cx: Cx, o: Bin, r: Rep, x: Parts, y: Parts, c: u32) with Assembling {
                 get(low);
                 get(high);
                 let which = [0u8; 16];
-                for k in 0u8..16 { which[usize::from(k)] = k / 2 * 4 + odd + k % 2 };
+                for k in 0u8..16 { which[k] = k / 2 * 4 + odd + k % 2 };
                 ins(Shuffle(which))
             };
             vec(0x8F)
@@ -352,10 +350,7 @@ pub fn unary(cx: Cx, o: Un, r: Rep, a: Val) with Assembling {
     let parts_ = count(r);
     match o {
         Splat => return splat(cx, r, a),
-        LaneBits => {
-            let x = parts(cx, a, r, false);
-            return lane_bits(cx, r, x)
-        },
+        LaneBits => { return lane_bits(cx, r, parts(cx, a, r, false)) },
         AnyLane | AllLanes => {
             let any = o is AnyLane;
             let x = parts(cx, a, r, false);
@@ -402,9 +397,7 @@ pub fn unary(cx: Cx, o: Un, r: Rep, a: Val) with Assembling {
             let wide = w / 8;
             let which = [0u8; 16];
             for k in 0..e {
-                for j in 0..wide {
-                    which[usize::from(k * wide + j)] = ((e - 1 - k) * wide + j).wrap::<u8>()
-                }
+                for j in 0..wide { which[k * wide + j] = ((e - 1 - k) * wide + j).wrap::<u8>() }
             };
             ins(Shuffle(which));
             continue
@@ -467,11 +460,11 @@ fn reduce(cx: Cx, by: Bin, o: Un, r: Rep, a: Val) with Assembling {
     while 1 < n {
         n /= 2;
         for c in 0..n {
-            let (one, two) = (x.at[usize::from(c)], x.at[usize::from(c + n)]);
+            let (one, two) = (x.at[c], x.at[c + n]);
             two_halves(cx, by, o, r, one, two);
             let t = spare(V128);
             ins(Set(t));
-            x.at[usize::from(c)] = t
+            x.at[c] = t
         }
     };
     let last = x.at[0];
@@ -481,7 +474,7 @@ fn reduce(cx: Cx, by: Bin, o: Un, r: Rep, a: Val) with Assembling {
         get(last);
         get(last);
         let which = [0u8; 16];
-        for k in 0..left { which[usize::from(k)] = (left + k).wrap::<u8>() };
+        for k in 0..left { which[k] = (left + k).wrap::<u8>() };
         ins(Shuffle(which));
         let t = spare(V128);
         ins(Set(t));
@@ -523,7 +516,7 @@ pub fn trap(cx: Cx, o: Trap, r: Rep, a: Val, b: Val) with Assembling {
     let past = [0u32; 32];
     for c in 0..n {
         let over = spare(V128);
-        past[usize::from(c)] = over;
+        past[c] = over;
         if o is MulS | MulU {
             // Of each lane, the scalar's two results.
             let (to, all) = (spare(held_type(r)), spare(V128));
@@ -550,7 +543,7 @@ pub fn trap(cx: Cx, o: Trap, r: Rep, a: Val, b: Val) with Assembling {
             get(all);
             continue
         };
-        let (p, q) = (first(x.at[usize::from(c)]), first(y.at[usize::from(c)]));
+        let (p, q) = (first(x.at[c]), first(y.at[c]));
         let made = spare(V128);
         let plain = if o is AddS | AddU { Bin::Add } else { Bin::Sub };
         pair(cx, plain, r, p, q, 0);
@@ -583,7 +576,7 @@ pub fn trap(cx: Cx, o: Trap, r: Rep, a: Val, b: Val) with Assembling {
         ins(Set(over));
         get(made)
     };
-    for c in 0..n { get(past[usize::from(c)]) }
+    for c in 0..n { get(past[c]) }
 }
 
 fn held_type(r: Rep) -> Ty with Panic {
@@ -627,9 +620,7 @@ fn converted(cx: Cx, o: Cast, from: Rep, to: Rep, x: Parts, c: u32) with Assembl
             x.put(cx, min(c * 2 + 1, last));
             let wide = v / 8;
             let which = [0u8; 16];
-            for k in 0..16 {
-                which[usize::from(k)] = (k / (wide / 2) * wide + k % (wide / 2)).wrap::<u8>()
-            };
+            for k in 0..16 { which[k] = (k / (wide / 2) * wide + k % (wide / 2)).wrap::<u8>() };
             return ins(Shuffle(which))
         },
         (Rep::Vector(Lane::Int, _, 32), Rep::Vector(Lane::Real, _, 32)) => {
