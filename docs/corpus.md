@@ -2874,6 +2874,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-arena-under-allocator** ✅ A user allocator in scope binds only its own region; an outer arena stays a region in scope under it
 
+**R-bound-supply-block-given-back** ❌ R-BoundSupply, R-Bound: a clause, and a block, that destroy a box, a count or a boxed closure run the `free` of the capability its block goes back to, which a limit holds as an op performed
+
 **A-box-stored-is-pointer** ✅ R-DropRow: a box stored in an `Rc` cell, a pool node or a tracked arena is a pointer: its holder's `alloc` gets a pointer's layout, and its release frees the box through the `Free` at the destroy site (trace `alloc, 16, alloc, 24, free, free, alloc, 16, alloc, 8, alloc, other, free, free, free, alloc, 16, alloc, other, free, free`)
 
 **R-call-not-callable** ❌ W-Type
@@ -3015,6 +3017,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-region-ref-op-arg-wrapper** ❌ R-RegionRef, W-Name
 
 **R-reinit-copy-forget** ❌ R-Loan Assigning a forgotten copy local does not start a new generation
+
+**R-residual-capability-of-functions-that-call-each-other** ❌ R-Residual: two functions that hand their `Alloc` to each other declare it and perform nothing on it, and a block is charged with it where it calls one
 
 **R-residual-site-not-diverge** ❌ R-Residual
 
@@ -3820,6 +3824,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-entry-fact-forwarded-mut** ✅ R-EntryFact: an `&mut` parameter passed on as a call argument has the callee's footprint
 
+**R-entry-fact-write-by-a-mut-given-back** ❌ R-EntryFact: a call that answers with the `&mut` of a buffer it was handed may give that back, so no fact read through the borrow it was made of holds from there on
+
 **A-enum-drops-bound-payload** ✅ R-DropRow: a generic enum's `T: drops {Lg}` names an effect, which admits `T` in a payload `WithLg<T>` whose struct bound is `drops {Lg}` (value `()`, trace `lg`)
 
 **A-exec-drop-parked-halts** ✅ A `finally` that drops its table while a task is still parked there halts
@@ -3827,6 +3833,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-fact-builtin-arity** ❌ W-Arity: a one-argument `add` is W-Arity, and the `let` binding it takes no fact from it
 
 **A-fact-element-write-keeps-field** ✅ R-EntryFact: a write into element storage keeps a fact on a field read through another borrow
+
+**A-fact-of-a-loop-over-a-states-field** ✅ a borrow of a field of `self`, or behind an `&mut` that one holds, points there: what else the clause writes ends no fact read through it
 
 **A-forget-mutex-box** ✅ `forget` of a `Mutex` leaks what its contents own, so the end-of-run heap sweep does not count the box inside it
 
@@ -11381,6 +11389,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-loan-inst-shared-field** ✅ value 6: R-loan-inst-field-perform's neighbour, an instance whose field is `&Int`
 
+**R-loan-lent-through-a-trait-clause** ❌ R-Loan: a trait's clause answers with what a capability of its row lends, so the answer holds what that one's fields borrow after the canonical installation is over
+
 **A-loan-local-closure-handed-load-copy** ✅ value 0: R-loan-local-closure-handed-store-copy with `load_le` reading through a reborrow `q = &*(*hh).r` of the payload's `&mut` in the closure (hole 7379)
 
 **R-loan-local-closure-handed-store-copy** ❌ W-Type, R-Loan: a closure handed to `run0` copies the `&mut` in the payload of a handle made in `main`, `x = &b`, and `store_le` writes through the copy; `main` reads through `x` after (hole 7379)
@@ -16104,6 +16114,8 @@ End-to-end Core W v2 programs combining sums and `match` (WP2), fixed-width inte
 ### X. Frame allocation (core.md R-FrameAlloc; decisions 352-353)
 
 Every continuation frame whose number is not static comes from a named `Alloc` capability: a task's from its table's backing allocator (`slots[c]()`), a frame of a suspending call cycle from the callee's `Alloc` parameter, a clause frame kept across a non-tail `resume` from the handler's `Δ_inst`. The interpreter keeps frames as data, so only the table cases have a monitor.
+
+**R-bound-supply-frames-of-nested-clauses** ❌ R-BoundSupply: a clause that goes on after its `resume` takes its frame from the handler's first `Alloc`, which a limit that holds a perform on it excludes
 
 #### X.1 Task tables
 
