@@ -3,28 +3,45 @@
 // A jump is written with a distance of four bytes, and once the function is whole each whose
 // distance one byte holds is made short, what follows it moved down.
 use std::buf::{Buf};
-use std::id::{BitSet};
+use std::id::{IdMap};
 use std::slice::{copy_within};
 use std::wire::{put_u64_le};
-use machine::object::{Code, Kind, Mark, Reloc, Sym, aligned, moved};
+use machine::object::{Code, Kind, Mark, Reloc, Sym, aligned};
 use machine::walk::{Held, NOTHING};
+use table::{Span, put, rows};
 use x86::encode::{Hole, encode};
 use x86::ins::{Asm};
 use x86::wire::{CALL, NEAR, OWN, WORD};
+
+// What a function's code may be moved by: a jump written with four bytes that one may do for, or the
+// bytes before a table.
+enum Step: forget copy {
+    // Where it goes, how many bytes it is of, and whether its short form does.
+    Jump { to: Mark, len: usize, short: Bool },
+    // Where the bytes before the table begin, and its entries in `Writer::rows`.
+    Table { from: usize, rows: Span<Mark> },
+}
+
+// One of these, what follows it from `end` on, and by how much that moves down.
+struct Turn: forget copy {
+    step: Step,
+    end: usize,
+    by: usize = 0,
+}
 
 pub struct Writer {
     pub code: Code,
     held: Held,
     // Whether the function may use AVX's instructions.
     avx: Bool,
-    // Of the function being written, the distances to be filled in.
+    // Of the function being written, the distances to be filled in but its jumps', in their order.
     holes: Buf<Hole>,
-    // The entries of its tables: where, the table's start, the mark. And where each table starts,
-    // after where the bytes begin that bring it there.
-    rows: Buf<(usize, usize, Mark)>,
-    tables: Buf<(usize, usize)>,
-    // Its jumps that need two bytes alone, and by how much what follows moves from each place on.
-    short: BitSet<usize>,
+    // The entries of its tables.
+    rows: Buf<Mark>,
+    // Its jumps and tables in their order, and how many of them are before each mark.
+    turns: Buf<Turn>,
+    before: IdMap<Mark, u32>,
+    // By how much what follows moves from each place on, where it moves.
     moves: Buf<(usize, i64)>,
 }
 
@@ -46,8 +63,8 @@ impl Writer {
             avx: false,
             holes: Buf::new(),
             rows: Buf::new(),
-            tables: Buf::new(),
-            short: BitSet::new(),
+            turns: Buf::new(),
+            before: IdMap::new(),
             moves: Buf::new(),
         }
     }
@@ -57,7 +74,8 @@ impl Writer {
     pub fn begin(&mut self, s: Sym, marks: u32, avx: Bool) with Alloc {
         self.holes.clear();
         self.rows.clear();
-        self.tables.clear();
+        self.turns.clear();
+        self.before.clear();
         self.held = NOTHING;
         self.avx = avx;
         self.code.begin(s, marks)
@@ -65,34 +83,153 @@ impl Writer {
 
     // Ends the code of the function last begun: its jumps are resolved, its addresses recorded.
     pub fn end(&mut self) with Alloc, Panic {
-        self.shorten();
-        self.move_down(self.code.start());
-        self.code.end();
-        // Its constants of 32 bytes stand past it, each once.
+        if self.shorten() { self.move_down(self.code.start()) };
+        self.jumps();
+        self.fill()
+    }
+
+    // Binds `m` to `at`, past the jumps and tables written so far.
+    fn bind(&mut self, m: Mark, at: usize) with Alloc {
+        self.before.insert(m, self.turns.len().wrap::<u32>());
+        self.code.bind(m, at)
+    }
+
+    // Where `m` is, once the jumps are short.
+    fn bound(&self, m: Mark) -> usize with Panic {
+        let n = usize::from(*self.before.get(m).expect("a jump to a place never bound"));
+        let by = if n == 0 { 0 } else { self.turns[n - 1].by };
+        self.code.bound(m) - by
+    }
+
+    // Finds the jumps whose distance one byte holds, and whether there is any. Each that does brings
+    // others nearer, so it looks again, a few times: what is left long is right too.
+    fn shorten(&mut self) -> Bool with Panic {
+        let any = false;
+        for _ in 0..3 {
+            let more = false;
+            for k in 0..self.turns.len() {
+                let t = self.turns[k];
+                let Step::Jump { to, len, short: false } = t.step else { continue };
+                let d = to_i64(self.bound(to)) - to_i64(t.end - t.by);
+                // Less than there is, since the bytes before a table may be more than they were.
+                if -120 <= d <= 120 {
+                    self.turns[k].step = Step::Jump { to, len, short: true };
+                    more = true
+                }
+            };
+            if !more { break };
+            any = true;
+            self.plan()
+        };
+        any
+    }
+
+    // Finds by how much what follows each jump and each table's start moves.
+    fn plan(&mut self) with Panic {
+        let by = 0usize;
+        for t in &mut self.turns {
+            match t.step {
+                Step::Jump { len, short: true, .. } => by += len - 2,
+                Step::Jump { .. } => (),
+                Step::Table { from, .. } => by = t.end - aligned(from - by, 4),
+            };
+            t.by = by
+        }
+    }
+
+    // Moves the code of the function from `start` on down to where it is with the short jumps, whose
+    // distances are yet to be written.
+    fn move_down(&mut self, start: usize) with Alloc, Panic {
+        self.moves.clear();
+        let (to, from) = (start, start);
+        for &Turn { step, end, by } in &self.turns {
+            match step {
+                Step::Jump { short: false, .. } => continue,
+                Step::Jump { len, .. } => {
+                    let first = end - len;
+                    let long = self.code.text[end - 5];
+                    copy_within(&mut self.code.text[..], from, first, to);
+                    to += first - from;
+                    // `jmp` to a byte's distance, or `jcc` by the same condition.
+                    self.code.text[to] = if len == 5 { 0xEB } else { 0x70 | long & 15 };
+                    to += 2
+                },
+                Step::Table { from: last, .. } => {
+                    // The bytes before a table are zeros, however many.
+                    copy_within(&mut self.code.text[..], from, last, to);
+                    to += last - from;
+                    while to < end - by {
+                        self.code.text[to] = 0;
+                        to += 1
+                    }
+                },
+            };
+            self.moves.push((end, -to_i64(by)));
+            from = end
+        };
+        let end = self.code.text.len();
+        copy_within(&mut self.code.text[..], from, end, to);
+        self.code.text.truncate(to + (end - from));
+        self.code.moved(&self.moves)
+    }
+
+    // Writes the distances of the jumps and of the tables' entries.
+    fn jumps(&mut self) with Panic {
+        for k in 0..self.turns.len() {
+            let Turn { step, end, by } = self.turns[k];
+            let next = end - by;
+            match step {
+                Step::Jump { to, short, .. } => {
+                    let d = to_i64(self.bound(to)) - to_i64(next);
+                    if short {
+                        self.code.text[next - 1] = i8::try_from(d).expect(
+                            "a near place",
+                        ).wrap::<u8>()
+                    } else {
+                        put_distance(&mut self.code.text, next - 4, d)
+                    }
+                },
+                Step::Table { rows: of, .. } => for n in 0..of.count() {
+                    let d = to_i64(self.bound(rows(&self.rows, of)[n])) - to_i64(next);
+                    put_distance(&mut self.code.text, next + 4 * n, d)
+                },
+            }
+        }
+    }
+
+    // Fills in the other distances, those the linker knows left to it.
+    fn fill(&mut self) with Alloc, Panic {
+        // The constants of 32 bytes stand past the code, each once, and are of the function's size.
         let own: Buf<(u64, usize)> = Buf::new();
         for &h in &self.holes {
             let Twice(n) = h.to else { continue };
             if own.iter().any(|c| c.0 == n) { continue };
             self.code.text.resize(aligned(self.code.text.len(), 16), 0xCC);
+            self.code.steady();
             own.push((n, self.code.text.len()));
             for _ in 0..4 { put_u64_le(&mut self.code.text, n) }
         };
+        self.code.end();
+        let (by, next) = (0usize, 0usize);
         for k in 0..self.holes.len() {
             let h = self.holes[k];
-            if self.short.contains(h.at) { continue };
-            let h = Hole { at: self.moved(h.at), ..h };
-            let from = to_i64(h.at + 4 + usize::from(h.past));
+            while next < self.turns.len() && self.turns[next].end <= h.at {
+                by = self.turns[next].by;
+                next += 1
+            };
+            let at = h.at - by;
+            let from = to_i64(at + 4 + usize::from(h.past));
             // The linker measures from the four bytes themselves.
             let back = -4 - i64::from(h.past);
             let (kind, to, addend) = match h.to {
                 Place(m) => {
-                    let d = to_i64(self.moved(self.code.bound(m))) - from;
-                    put_distance(&mut self.code.text, h.at, d);
+                    let d = to_i64(self.bound(m)) - from;
+                    put_distance(&mut self.code.text, at, d);
                     continue
                 },
                 Twice(n) => {
-                    let at = own.iter().find(|c| c.0 == n).expect("a constant's place").1;
-                    put_distance(&mut self.code.text, h.at, to_i64(at) - from);
+                    let place = own.iter().find(|c| c.0 == n).expect("a constant's place").1;
+                    put_distance(&mut self.code.text, at, to_i64(place) - from);
                     continue
                 },
                 Symbol(s, d) => (NEAR, s, back + i64::from(d)),
@@ -100,128 +237,26 @@ impl Writer {
                 Target::Slot(s) => (WORD, s, back),
                 Target::Thread(s) => (OWN, s, 0),
             };
-            self.code.relocs.push(Reloc {
-                section: Text,
-                at: h.at,
-                kind: Kind::Coded(kind),
-                to,
-                addend,
-            })
+            self.code.relocs.push(Reloc { section: Text, at, kind: Kind::Coded(kind), to, addend })
         }
-        for k in 0..self.rows.len() {
-            let (at, start, m) = self.rows[k];
-            let d = to_i64(self.moved(self.code.bound(m))) - to_i64(self.moved(start));
-            let at = self.moved(at);
-            put_distance(&mut self.code.text, at, d)
-        }
-    }
-
-    // Finds the jumps whose distance one byte holds. Each that does brings others nearer, so it
-    // looks again, a few times: what is left long is right too.
-    fn shorten(&mut self) with Alloc, Panic {
-        self.short.clear();
-        self.moves.clear();
-        for _ in 0..3 {
-            let more = false;
-            for &h in &self.holes {
-                let Place(m) = h.to else { continue };
-                if self.short.contains(h.at) || jump(&self.code.text, h.at) is None { continue };
-                let to = to_i64(self.moved(self.code.bound(m)));
-                let d = to - to_i64(self.moved(h.at + 4));
-                // Less than there is, since the bytes before a table may be more than they were.
-                if -120 <= d && d <= 120 {
-                    self.short.insert(h.at);
-                    more = true
-                }
-            };
-            if !more { break };
-            self.plan()
-        }
-    }
-
-    // Finds by how much what follows each short jump and each table's start moves.
-    fn plan(&mut self) with Alloc, Panic {
-        self.moves.clear();
-        let (by, table) = (0usize, 0usize);
-        for &h in &self.holes {
-            if !self.short.contains(h.at) { continue };
-            while table < self.tables.len() && self.tables[table].1 <= h.at {
-                by = self.pad(table, by);
-                table += 1
-            };
-            by += h.at + 4 - (jump(&self.code.text, h.at) ?? 0) - 2;
-            self.moves.push((h.at + 4, -to_i64(by)))
-        }
-        while table < self.tables.len() {
-            by = self.pad(table, by);
-            table += 1
-        }
-    }
-
-    // By how much table `k` moves, what is before its bytes moving by `by`.
-    fn pad(&mut self, k: usize, by: usize) -> usize with Alloc, Panic {
-        let (from, start) = self.tables[k];
-        let by = start - aligned(from - by, 4);
-        self.moves.push((start, -to_i64(by)));
-        by
-    }
-
-    // Where what was written at `at` is, once the jumps are short.
-    fn moved(&self, at: usize) -> usize with Panic {
-        moved(&self.moves, at)
-    }
-
-    // Writes the short jumps of the function from `start` on, and moves the rest of it down.
-    fn move_down(&mut self, start: usize) with Alloc, Panic {
-        if self.moves.is_empty() { return };
-        let (to, from, table) = (start, start, 0usize);
-        for k in 0..self.moves.len() {
-            let end = self.moves[k].0;
-            if table < self.tables.len() && self.tables[table].1 == end {
-                // The bytes before a table are zeros, however many.
-                let last = self.tables[table].0;
-                copy_within(&mut self.code.text[..], from, last, to);
-                to += last - from;
-                while to < self.moved(end) {
-                    self.code.text[to] = 0;
-                    to += 1
-                };
-                table += 1
-            } else {
-                let first = jump(&self.code.text, end - 4).expect("a jump");
-                let long = self.code.text[end - 5];
-                copy_within(&mut self.code.text[..], from, first, to);
-                to += first - from;
-                // `jmp` to a byte's distance, or `jcc` by the same condition.
-                self.code.text[to] = if first + 5 == end { 0xEB } else { 0x70 | long & 15 };
-                to += 2
-            };
-            from = end
-        };
-        let end = self.code.text.len();
-        copy_within(&mut self.code.text[..], from, end, to);
-        self.code.text.truncate(to + (end - from));
-        for &h in &self.holes {
-            let Place(m) = h.to else { continue };
-            if !self.short.contains(h.at) { continue };
-            let next = self.moved(h.at + 4);
-            let d = to_i64(self.moved(self.code.bound(m))) - to_i64(next);
-            self.code.text[next - 1] = i8::try_from(d).expect("a near place").wrap::<u8>()
-        };
-        self.code.moved(&self.moves)
     }
 }
 
-// Where the jump starts whose distance, of 4 bytes, is at `at`; none where it is another's.
+// The length of the jump whose distance, of 4 bytes, is at `at`; none where it is another's.
 fn jump(text: &[u8], at: usize) -> Option<usize> with Panic {
-    if text[at - 1] == 0xE9 { return Some(at - 1) };
-    if text[at - 2] == 0x0F && text[at - 1] & 0xF0 == 0x80 { Some(at - 2) } else { None }
+    if text[at - 1] == 0xE9 { return Some(5) };
+    if text[at - 2] == 0x0F && text[at - 1] & 0xF0 == 0x80 { Some(6) } else { None }
 }
 
 // Appends to the function begun.
 pub handler Assemble(mut to: &mut Writer) for Asm with Alloc, Panic {
     fn ins(i) {
-        if let Some(h) = encode(&mut self.to.code.text, self.to.avx, i) { self.to.holes.push(h) }
+        let w = &mut *self.to;
+        let h = encode(&mut w.code.text, w.avx, i) ?? return;
+        if let Place(to) = h.to && let Some(len) = jump(&w.code.text, h.at) {
+            return w.turns.push(Turn { step: Step::Jump { to, len, short: false }, end: h.at + 4 })
+        };
+        w.holes.push(h)
     }
     fn held() {
         self.to.held
@@ -234,7 +269,7 @@ pub handler Assemble(mut to: &mut Writer) for Asm with Alloc, Panic {
     }
     fn bind(m) {
         let at = self.to.code.text.len();
-        self.to.code.bind(m, at)
+        self.to.bind(m, at)
     }
     fn from(place) {
         self.to.code.from(place)
@@ -245,10 +280,10 @@ pub handler Assemble(mut to: &mut Writer) for Asm with Alloc, Panic {
     fn table(at, to) {
         let from = self.to.code.text.len();
         let start = aligned(from, 4);
-        for &m in to, k in 0usize.. { self.to.rows.push((start + 4 * k, start, m)) };
+        let rows = put(&mut self.to.rows, to);
         self.to.code.text.resize(start + 4 * to.len(), 0);
-        self.to.tables.push((from, start));
-        self.to.code.bind(at, start)
+        self.to.turns.push(Turn { step: Step::Table { from, rows }, end: start });
+        self.to.bind(at, start)
     }
     fn outside(prefix, name) {
         self.to.code.outside(prefix, name)

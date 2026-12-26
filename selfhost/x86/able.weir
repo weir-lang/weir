@@ -2,7 +2,7 @@
 // bytes or with AVX2 32, that the function's CPU has a few instructions for. All else is done lane
 // by lane in memory (`x86::lanes`).
 use native::cpu::{Feature, Features};
-use native::mir::{Bin, Cast, Inst, Rep, Test, Un, Val, bytes};
+use native::mir::{Lane, Bin, Cast, Inst, Rep, Test, Un, Val, bytes};
 use machine::regs::{Count, is_vector};
 use x86::hold::{real_bits};
 use x86::ins::{Packed, Real, Width};
@@ -15,9 +15,9 @@ pub fn is_whole(r: Rep, f: Features) -> Bool {
 // How wide the lanes of a vector are.
 pub fn lane(r: Rep) -> Width {
     match r {
-        Rep::Lanes(_, 8) | Rep::Truths(_, 8) | Rep::Reals(_, 8) => B,
-        Rep::Lanes(_, 16) | Rep::Truths(_, 16) => W,
-        Rep::Lanes(_, 32) | Rep::Truths(_, 32) | Rep::Reals(_, 32) => D,
+        Rep::Vector(_, _, 8) => B,
+        Rep::Vector(Lane::Int, _, 16) | Rep::Vector(Lane::Truth, _, 16) => W,
+        Rep::Vector(_, _, 32) => D,
         _ => Q,
     }
 }
@@ -36,7 +36,9 @@ pub fn every(w: Width, n: u64) -> u64 {
 pub fn repeated(i: Inst) -> Option<u64> {
     let Inst::Un(_, Splat, r, v) = i else { return None };
     match v {
-        Val::Bits(n) if r is Rep::Truths(_, _) => Some(if n & 1 == 1 { u64::MAX } else { 0 }),
+        Val::Bits(n) if r is Rep::Vector(Lane::Truth, _, _) => Some(
+            if n & 1 == 1 { u64::MAX } else { 0 },
+        ),
         Val::Bits(n) => Some(every(lane(r), n)),
         Val::Real(n) => Some(every(lane(r), real_bits(n, real_of(lane(r))))),
         _ => None,
@@ -105,8 +107,8 @@ pub fn is_long(i: Inst, f: Features) -> Bool {
 fn has_binary(o: Bin, r: Rep, f: Features, by: Count) -> Bool {
     let w = lane(r);
     match (r, o) {
-        (Rep::Reals(_, _), _) => !(o is Bin::FRem),
-        (Rep::Truths(_, _), _) => o is Bin::And | Bin::Or | Bin::Xor,
+        (Rep::Vector(Lane::Real, _, _), _) => !(o is Bin::FRem),
+        (Rep::Vector(Lane::Truth, _, _), _) => o is Bin::And | Bin::Or | Bin::Xor,
         (_, Bin::Add | FitAddS | FitAddU | Bin::Sub | FitSubS | FitSubU) => true,
         (_, Bin::Mul | FitMulS | FitMulU | Bin::And | Bin::Or | Bin::Xor | Madd) => true,
         (_, SatAddS | SatAddU | SatSubS | SatSubU) => w is B | W,
@@ -123,10 +125,15 @@ fn converts(o: Cast, from: Rep, to: Rep) -> Bool {
     if o is Same { return true };
     let (v, w) = (lane(from), lane(to));
     match (from, to) {
-        (Rep::Lanes(_, _), Rep::Lanes(_, _)) | (Rep::Reals(_, _), Rep::Reals(_, _)) => true,
-        (Rep::Lanes(_, _), Rep::Truths(_, _)) | (Rep::Truths(_, _), Rep::Lanes(_, _)) => v == w,
-        (Rep::Lanes(_, _), Rep::Reals(_, _)) => v is B | W || v == D && o is SToF,
-        (Rep::Reals(_, _), Rep::Lanes(_, _)) => v == D && w == D && o is FToS,
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Int, _, _))
+        | (Rep::Vector(Lane::Real, _, _), Rep::Vector(Lane::Real, _, _)) => true,
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Truth, _, _))
+        | (Rep::Vector(Lane::Truth, _, _), Rep::Vector(Lane::Int, _, _)) => v == w,
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Real, _, _)) => v is B | W
+            || v == D && o is SToF,
+        (Rep::Vector(Lane::Real, _, _), Rep::Vector(Lane::Int, _, _)) => v == D
+            && w == D
+            && o is FToS,
         _ => false,
     }
 }

@@ -1,5 +1,5 @@
 // How x86-64 holds the addresses left open in its code, by the numbers its ABI gives them.
-use machine::object::{Format, Meaning, Wire, aligned};
+use machine::object::{Format, Meaning, Turn, Wire, aligned};
 
 pub const FORMAT: Format = Format {
     name: "x86-64",
@@ -7,6 +7,9 @@ pub const FORMAT: Format = Format {
     address: 1,
     low: 10,
     import: 6,
+    moved: 8,
+    copied: 5,
+    own: 18,
     loader: "/lib64/ld-linux-x86-64.so.2",
     page: 4096,
     // `int3`.
@@ -27,30 +30,59 @@ pub const OWN: u32 = 23;
 const R_GOTPCREL: u32 = 9;
 const R_32: u32 = 10;
 const R_32S: u32 = 11;
+const R_TLSGD: u32 = 19;
+const R_TLSLD: u32 = 20;
+const R_DTPOFF32: u32 = 21;
 const R_GOTTPOFF: u32 = 22;
+const R_PC64: u32 = 24;
+const R_SIZE32: u32 = 32;
+const R_SIZE64: u32 = 33;
+const R_TLSDESC: u32 = 34;
+const R_TLSDESC_CALL: u32 = 35;
 const R_GOTPCRELX: u32 = 41;
 
-// Whether the four bytes at `at` are of a `mov` from a word that may be made a `lea`.
+// Whether the four bytes at `at` are of a `mov` from a word that may be made a `lea`, or of a call
+// through one that may be a call.
 fn is_relaxed(kind: u32, b: &[u8], at: usize) -> Bool {
-    kind is R_GOTPCRELX | WORD && 2 <= at && b.get(at - 2).copied() is Some(0x8B)
+    if !(kind is R_GOTPCRELX | WORD) || at < 2 { return false };
+    match (b.get(at - 2).copied(), b.get(at - 1).copied()) {
+        (Some(0x8B), _) => true,
+        (Some(0xFF), Some(0x15)) => kind == R_GOTPCRELX,
+        _ => false,
+    }
+}
+
+fn write(out: &mut [u8], at: usize, b: &[u8]) with Panic {
+    (&mut out[at..at + b.len()]).copy_from_slice(b)
 }
 
 pub handler Wired for Wire with Panic portable {
     fn meaning(kind) {
         Some(match kind {
             0 => Nothing,
-            NEAR | CALL => Near,
-            R_32 | R_32S => Whole,
+            CALL => Near,
+            NEAR | R_PC64 => Whole,
+            R_32 | R_32S => Meaning::Low,
             R_GOTPCREL | R_GOTPCRELX | WORD => Word,
             R_GOTTPOFF => OwnWord,
-            OWN => Own,
+            // Of a file's own, once `R_TLSLD` is answered.
+            OWN | R_DTPOFF32 => Own,
+            R_SIZE32 | R_SIZE64 => Meaning::Size,
+            R_TLSGD | R_TLSDESC | R_TLSDESC_CALL => Asks,
+            R_TLSLD => AsksAll,
             _ => return None,
         })
     }
     fn put(kind, out, at, to, place) {
-        let v = if kind is R_32 | R_32S | OWN { to } else { to -% place };
-        let v = i32::try_from(v) ?? return false;
-        store_le(out, at, v);
+        match kind {
+            R_32 | R_SIZE32 => store_le(out, at, u32::try_from(to) ?? return false),
+            R_PC64 => store_le(out, at, to -% place),
+            R_SIZE64 => store_le(out, at, to),
+            _ => {
+                let v = if kind is R_32S | OWN | R_DTPOFF32 { to } else { to -% place };
+                store_le(out, at, i32::try_from(v) ?? return false)
+            },
+        };
         true
     }
     fn relaxes(kind, b, at) {
@@ -58,8 +90,50 @@ pub handler Wired for Wire with Panic portable {
     }
     fn relax(kind, out, at) {
         if !is_relaxed(kind, out, at) { return kind };
-        if let Some(b) = out.get_mut(at -% 2) { *b = 0x8D };
+        if out[at - 2] == 0xFF {
+            // A prefix that says nothing here fills the byte that `call` leaves.
+            write(out, at - 2, b"\x67\xE8");
+            return CALL
+        };
+        out[at - 2] = 0x8D;
         NEAR
+    }
+    // What the ABI has a compiler write for each, and what it lets a linker write there.
+    fn answer(kind, out, at, theirs) {
+        Some(match kind {
+            R_TLSGD => {
+                // `mov rax, fs:0`, then `add rax, [rip + word]` or `lea rax, [rax + far]`.
+                write(out, at - 4, b"\x64\x48\x8B\x04\x25\0\0\0\0\x48");
+                write(out, at + 6, if theirs { b"\x03\x05" } else { b"\x8D\x80" });
+                if theirs {
+                    Turn { kind: R_GOTTPOFF, at: at + 8, skips: true }
+                } else {
+                    Turn { kind: OWN, at: at + 8, more: 4, skips: true }
+                }
+            },
+            R_TLSLD => {
+                // The same `mov`, with as many prefixes as fill the place of the call.
+                let long = if out[at + 4] == 0xE8 { 3 } else { 4 };
+                for k in 0..long { out[at - 3 + k] = 0x66 };
+                write(out, at - 3 + long, b"\x64\x48\x8B\x04\x25\0\0\0\0");
+                Turn { kind: 0, at, skips: true }
+            },
+            // Of `lea r, [rip + ..]`, `mov r, [rip + word]` or `mov r, far`.
+            R_TLSDESC if theirs => {
+                out[at - 2] = 0x8B;
+                Turn { kind: R_GOTTPOFF, at }
+            },
+            R_TLSDESC => {
+                let (prefix, r) = (out[at - 3], out[at - 1] >> 3 & 7);
+                write(out, at - 3, &[0x48 | prefix >> 2 & 1, 0xC7, 0xC0 | r]);
+                Turn { kind: OWN, at, more: 4 }
+            },
+            R_TLSDESC_CALL => {
+                write(out, at, b"\x66\x90");
+                Turn { kind: 0, at }
+            },
+            _ => return None,
+        })
     }
     fn step(out, at, place, word) {
         // `jmp [rip + word]`

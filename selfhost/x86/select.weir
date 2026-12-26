@@ -2,7 +2,8 @@
 // here; the rest is in the module that has its name.
 use std::buf::{Buf};
 use std::cmp::{max, min};
-use native::mir::{Bin, Case, Cast, Inst, Label, Reg, Rep, Test, Un, Val, written};
+use native::cpu::{Feature, Features};
+use native::mir::{Bin, Case, Cast, Inst, Label, Reg, Rep, Test, Un, Val, traded, written};
 use machine::object::{Mark};
 use machine::place::{Save};
 use machine::regs::{Home, is_vector};
@@ -11,7 +12,7 @@ use x86::abi::{home};
 use x86::cell;
 use x86::float;
 use x86::hold::{Cx, Truth, bits, copy, imm, jump_if, masked, ones, real, registers, small, wide, width};
-use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, One, Rm, Shift, Width, Xm, Xmm};
+use x86::ins::{Addr, Alu, Asm, Cond, Counted, Gpr, Ins, One, Rm, Shift, Width, Xm, Xmm};
 use x86::lanes;
 use x86::pass;
 use x86::scan::{IN_PLACE, Scan};
@@ -363,7 +364,8 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
                 ins(AluImm(Alu::Xor, D, R(Rax), 1));
                 cx.write(d, Rax)
             },
-            I32 | I64 if o is Un::Not | SwapBytes | TrailingZeros => {
+            I32 | I64 if o is Un::Not | SwapBytes
+                || o is TrailingZeros && counted(o, cx.f.features) is None => {
                 let (w, to) = (width(r), cx.target(d, Val::Undef));
                 if o is TrailingZeros {
                     ins(LowBit(w, to, cx.either(a, w, to)));
@@ -375,10 +377,13 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
                 };
                 cx.write(d, to)
             },
-            _ => {
-                cx.load(a, width(r), Rax);
-                scalar::unary(o, width(r));
-                cx.write(d, Rax)
+            _ => match counted(o, cx.f.features) {
+                Some(c) => count(cx, d, c, width(r), a),
+                None => {
+                    cx.load(a, width(r), Rax);
+                    scalar::unary(o, width(r));
+                    cx.write(d, Rax)
+                },
             },
         },
         Inst::Test(d, o, r, a, b) => lanes::compare(cx, d, o, r, a, b),
@@ -403,7 +408,8 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
         LoadAtomic(d, r, p, _) => load(cx, d, r, p),
         StoreAtomic(r, v, p, o) => cell::store(cx, r, v, p, o),
         Exchange(d, how, r, p, v, _) => cell::exchange(cx, d, how, r, p, v),
-        Inst::Trade { was, ok, rep, cell: p, old, next, .. } => {
+        Inst::Trade { was, ok, rep, of, .. } => {
+            let [p, old, next] = traded(of.of(&cx.m.args));
             cell::trade(cx, was, ok, rep, p, old, next)
         },
         Inst::Fence(o, alone) => if !alone && o is SeqCst { ins(Ins::Fence) },
@@ -616,6 +622,17 @@ fn binary(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
             if n != 0 { ins(ShiftImm(s, v, R(to), n.wrap::<u8>())) };
             return cx.write(d, to)
         },
+        (Bin::Shl | ShrS | ShrU, _) if w is D | Q && cx.f.features.has(Feature::Bmi2) => {
+            let to = cx.target(d, Val::Undef);
+            let by = cx.read(b, w, Rcx);
+            let s = match o {
+                Bin::Shl => Shift::Shl,
+                ShrS => Sar,
+                _ => Shr,
+            };
+            ins(ShiftBy(s, w, to, cx.either(a, w, Rax), by));
+            return cx.write(d, to)
+        },
         (SatAddU | SatSubU, _) if w is D | Q => {
             let to = cx.target(d, b);
             cx.load(a, w, to);
@@ -662,6 +679,30 @@ fn binary(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
     cx.load(b, w, Rcx);
     scalar::binary(o, w);
     cx.write(d, Rax)
+}
+
+// The one instruction that is `o` where the CPU has the features `f`.
+fn counted(o: Un, f: Features) -> Option<Counted> {
+    match o {
+        CountOnes if f.has(Feature::Sse42) => Some(Counted::Ones),
+        LeadingZeros if f.has(Feature::Bmi2) => Some(Counted::Leading),
+        TrailingZeros if f.has(Feature::Bmi2) => Some(Counted::Trailing),
+        _ => None,
+    }
+}
+
+fn count(cx: Cx, d: Reg, c: Counted, w: Width, a: Val) with Asm, Panic {
+    let to = cx.target(d, Val::Undef);
+    if w is D | Q {
+        ins(Count(c, w, to, cx.either(a, w, to)));
+        return cx.write(d, to)
+    };
+    cx.extend(a, w, false, to);
+    // A bit past the narrower one's, where the count is to stop.
+    if c is Counted::Trailing { ins(AluImm(Alu::Or, D, R(to), ones(bits(w)).wrap::<i32>() +% 1)) };
+    ins(Count(c, D, to, R(to)));
+    if c is Counted::Leading { ins(AluImm(Alu::Sub, D, R(to), 32 -% bits(w).wrap::<i32>())) };
+    cx.write(d, to)
 }
 
 fn reals(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
@@ -722,8 +763,18 @@ fn select(cx: Cx, d: Reg, r: Rep, c: Val, a: Val, b: Val, flags: Option<Truth>) 
                 _ => Rdx,
             };
             cx.load(b, w, to);
-            let x = cx.either(a, w, Rcx);
-            ins(MovIf(holds(cx, c, flags), wide(w), to, x));
+            if let Val::Bits(n) = a
+                && flags is Some(Is(Below))
+                && w is D | Q
+                && masked(n, w) == ones(bits(w))
+            {
+                // The carry less itself is all ones, or none.
+                ins(Ins::Alu(Sbb, wide(w), Rcx, R(Rcx)));
+                ins(Ins::Alu(Alu::Or, wide(w), to, R(Rcx)))
+            } else {
+                let x = cx.either(a, w, Rcx);
+                ins(MovIf(holds(cx, c, flags), wide(w), to, x))
+            };
             cx.write(d, to)
         },
     }

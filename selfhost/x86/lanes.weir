@@ -10,7 +10,7 @@
 // it: `SSE2`'s instructions write over what they read, `AVX`'s do not and hold 32 bytes.
 use native::cpu::{Feature};
 use machine::regs::{Count, Home};
-use native::mir::{Bin, Cast, Inst, Rep, Reg, Test, Trap, Un, Val, bytes};
+use native::mir::{Bin, Cast, Inst, Lane, Rep, Reg, Test, Trap, Un, Val, bytes, vector};
 use x86::able::{every, in_registers, lane, lesser, packed, real_of};
 use x86::float;
 use x86::hold::{Cx, Truth, bits, extend, float_bit, imm, now, ones, set};
@@ -28,9 +28,9 @@ enum Shape: forget copy {
 fn shape(r: Rep) -> (u32, Shape) with Panic {
     let w = lane(r);
     match r {
-        Rep::Lanes(n, _) => (n, Ints(w)),
-        Rep::Reals(n, _) => (n, Floats(real_of(w))),
-        Rep::Truths(n, _) => (n, Shape::Mask(w)),
+        Rep::Vector(Lane::Int, n, _) => (u32::from(n), Ints(w)),
+        Rep::Vector(Lane::Real, n, _) => (u32::from(n), Floats(real_of(w))),
+        Rep::Vector(Lane::Truth, n, _) => (u32::from(n), Shape::Mask(w)),
         _ => Panic.panic("only a vector has lanes"),
     }
 }
@@ -726,7 +726,7 @@ pub fn binary(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
     if !able(cx, Inst::Bin(d, o, r, a, b)) { return binary_apart(cx, d, o, r, a, b) };
     let to = target(cx, d);
     let f = form(cx, r);
-    let made = if o is Madd | MaddSat { Rep::Lanes(1, size(r) *% 8) } else { r };
+    let made = if o is Madd | MaddSat { vector(Lane::Int, 1, size(r) *% 8) } else { r };
     match o {
         Shl | ShrU | ShrS | RotateLeft | RotateRight => {
             shift(cx, o, r, to, read(cx, r, a, Xmm(0)), b)
@@ -770,7 +770,7 @@ pub fn binary(cx: Cx, d: Reg, o: Bin, r: Rep, a: Val, b: Val) with Asm, Panic {
 fn table(cx: Cx, r: Rep, o: Bin, b: Val) -> Xmm with Asm, Panic {
     if o is LookupWide || size(r) == 16 { return read(cx, r, b, Xmm(0)) };
     let f = form(cx, r);
-    let row = Rep::Lanes(16, 8);
+    let row = Rep::Vector(Lane::Int, 16, 8);
     match second(cx, row, b, Xmm(0)) {
         By::There(m) => f.vex(Xmm(0), Xmm(0), Vex::Both(m)),
         In(x) => f.vex(Xmm(0), x, Quarters(0x44)),
@@ -1087,26 +1087,26 @@ pub fn convert(cx: Cx, d: Reg, o: Cast, from: Rep, to: Rep, a: Val) with Asm, Pa
     let (f, g) = (form(cx, from), form(cx, to));
     copied(cx, from, a, x);
     match (from, to) {
-        (Rep::Lanes(_, _), Rep::Lanes(_, _)) => if o is Cast::Trunc {
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Int, _, _)) => if o is Cast::Trunc {
             f.narrowed(x, v, w)
         } else {
             g.widened(x, v, w, o is ExtS)
         },
         // A lane's truth is its lowest bit: brought to the top, it says whether the lane is below 0.
-        (Rep::Lanes(_, _), Rep::Truths(_, _)) => {
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Truth, _, _)) => {
             f.by_bits(Shift::Shl, if w == B { W } else { w }, x, x, u64::from(bits(w) -% 1));
             f.zero(Xmm(1));
             f.greater(w, x, Xmm(1), x)
         },
-        (Rep::Truths(_, _), Rep::Lanes(_, _)) => if o is ExtU {
+        (Rep::Vector(Lane::Truth, _, _), Rep::Vector(Lane::Int, _, _)) => if o is ExtU {
             f.zero(Xmm(1));
             f.op(PSub(w), x, Xmm(1), In(x))
         },
-        (Rep::Lanes(n, _), Rep::Reals(_, _)) => {
+        (Rep::Vector(Lane::Int, n, _), Rep::Vector(Lane::Real, _, _)) => {
             f.of(4 < n).widened(x, v, D, o is SToF);
             g.lone(if w == D { PFromInts } else { PFromIntsWide }, x, x)
         },
-        (Rep::Reals(_, _), Rep::Lanes(_, _)) => {
+        (Rep::Vector(Lane::Real, _, _), Rep::Vector(Lane::Int, _, _)) => {
             // 2 to the 31st and what is past it come out as the least there is, one below the most.
             let (nan, past, is) = (Xmm(1), Xmm(2), Xmm(3));
             f.ordered(Order::Apart, Single, nan, x, x);

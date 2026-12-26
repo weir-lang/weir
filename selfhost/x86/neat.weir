@@ -1,0 +1,116 @@
+// Shorter instructions that do the same, taken as each is written: `test` for a comparison with 0, and a
+// register cleared by itself, which changes the flags `mov` leaves. That waits for the next to read them
+// or to write them all.
+use machine::object::{Mark};
+use x86::ins::{Alu, Asm, Ins, One, Rm, Shift, Width};
+
+const ROOM: usize = 6;
+
+// The last few instructions, the first of them a register's constant that is still to be written one
+// way or the other.
+pub struct Waiting {
+    held: [Ins; ROOM],
+    len: usize,
+    // Whether what is shorter and no faster is taken too.
+    small: Bool,
+}
+
+impl Waiting {
+    pub fn new(small: Bool) -> Waiting {
+        Waiting { held: [Ins::Trap; ROOM], len: 0, small }
+    }
+
+    // Whether `i` waits, and what it is where nothing reads the flags.
+    fn cleared(&self, i: Ins) -> Option<Ins> {
+        match i {
+            MovImm(to, 0) => Some(Ins::Alu(Alu::Xor, D, to, R(to))),
+            MovImm(to, n) if self.small && n == u64::MAX => Some(AluImm(Alu::Or, Q, R(to), -1)),
+            _ => None,
+        }
+    }
+
+    // Writes what waits; `free` where nothing reads the flags it finds.
+    pub fn release(&mut self, free: Bool) with Asm {
+        for &i in self.held.as_slice().iter().take(self.len) {
+            Asm.ins(if free { self.cleared(i) ?? i } else { i })
+        };
+        self.len = 0
+    }
+}
+
+enum Flags: forget copy {
+    // Reads some.
+    Reads,
+    // Writes them all or leaves nothing to say of them, or goes where none is read.
+    Ends,
+    Leaves,
+}
+
+fn flags(i: Ins) -> Flags {
+    match i {
+        Set(_, _) | MovIf(_, _, _, _) | JumpIf(_, _) => Reads,
+        Ins::Alu(o, _, _, _) | AluTo(o, _, _, _) | AluImm(o, _, _, _) => {
+            if o is Adc | Sbb { Reads } else { Ends }
+        },
+        Ins::One(o, _, _) => if o is One::Not { Leaves } else { Ends },
+        ShiftImm(o, _, _, k) => if k == 0 || o is Rol | Ror { Leaves } else { Ends },
+        Ins::Test(_, _, _) | Ins::Mul(_, _, _) | MulImm(_, _, _, _) => Ends,
+        LowBit(_, _, _) | HighBit(_, _, _) | Count(_, _, _, _) | FCmp(_, _, _) => Ends,
+        TradeTo(_, _, _) | AddTo(_, _, _) => Ends,
+        Ins::Jump(_) | JumpTo(_) | Ins::Call(_) | CallTo(_) | Ret | Ins::Trap | Syscall => Ends,
+        _ => Leaves,
+    }
+}
+
+pub handler Neat(mut to: &mut Waiting) for Asm with Asm, Panic {
+    fn ins(i) {
+        let i = match i {
+            AluImm(Cmp, w, R(g), 0) => Ins::Test(w, g, g),
+            _ => i,
+        };
+        if self.to.len != 0 {
+            match flags(i) {
+                Reads => self.to.release(false),
+                Ends => self.to.release(true),
+                Leaves if self.to.len < ROOM => {
+                    self.to.held[self.to.len] = i;
+                    self.to.len += 1;
+                    return
+                },
+                Leaves => self.to.release(false),
+            }
+        };
+        if self.to.cleared(i) is None { return Asm.ins(i) };
+        self.to.held[0] = i;
+        self.to.len = 1
+    }
+    fn held() {
+        Asm.held()
+    }
+    fn hold(h) {
+        Asm.hold(h)
+    }
+    fn mark() {
+        Asm.mark()
+    }
+    // No code asks at a mark what was found before it.
+    fn bind(m) {
+        self.to.release(true);
+        Asm.bind(m)
+    }
+    fn from(place) {
+        self.to.release(false);
+        Asm.from(place)
+    }
+    fn here() {
+        self.to.release(false);
+        Asm.here()
+    }
+    fn table(at, to) {
+        self.to.release(true);
+        Asm.table(at, to)
+    }
+    fn outside(prefix, name) {
+        Asm.outside(prefix, name)
+    }
+}

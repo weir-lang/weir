@@ -13,7 +13,7 @@ use native::mir::{Cast as To};
 use machine::object::{Mark, Sym};
 use machine::walk::{Held, NOTHING};
 use x86::abi::{REGISTERS};
-use x86::ins::{Addr, Alu, Asm, Cond, FloatOp, Gpr, Ins, One, Order, Packed, Real, Rm, Shift, Vex};
+use x86::ins::{Addr, Alu, Asm, Cond, Counted, FloatOp, Gpr, Ins, One, Order, Packed, Real, Rm, Shift, Vex};
 use x86::ins::{Width, Xm, Xmm};
 
 // The code of a program, each mark the number of the instruction it is bound to.
@@ -396,6 +396,13 @@ impl Cpu {
         let (x, y, z) = (self.reals[0][0], self.reals[1][0], self.reals[2][0]);
         let (d, s) = (Rep::F64, Rep::F32);
         let (x4, y4, z4) = (x & ones(32), y & ones(32), z & ones(32));
+        if let Some(rest) = name.strip_prefix(b"weir_rt_") {
+            let (d, e, f) = (self.regs[at(Rcx)], self.regs[at(R8)], self.regs[at(R9)]);
+            let answer = w.told(rest, &[a, b, c, d, e, f]);
+            self.lost();
+            if let Some(v) = answer { self.regs[at(Rax)] = v };
+            return
+        };
         let answer = match name {
             b"memcpy" | b"memmove" => {
                 w.copy(a, b, c);
@@ -417,14 +424,6 @@ impl Cpu {
             b"roundf" => Some(unary(Un::FRound, s, x4)),
             b"fma" => Some(fused(d, x, y, z)),
             b"fmaf" => Some(fused(s, x4, y4, z4)),
-            b"weir_rt_out_int" => {
-                w.told("out_int", &[a]);
-                None
-            },
-            b"weir_rt_out_uint" => {
-                w.told("out_uint", &[a]);
-                None
-            },
             _ => throw("a function no test draws"),
         };
         self.lost();
@@ -695,6 +694,26 @@ fn one(c: &mut Cpu, w: &mut World, a: Access, i: Ins) with Panic, Throw<Str> {
                 63 - v.leading_zeros()
             };
             c.set(to, n, r)
+        },
+        Count(o, n, to, from) => {
+            let v = a.read(c, w, from, n) & ones(bits(n));
+            c.unsaid();
+            let r = match o {
+                Counted::Ones => v.count_ones(),
+                Counted::Leading => v.leading_zeros() - (64 - u64::from(bits(n))),
+                Counted::Trailing => min(v.trailing_zeros(), u64::from(bits(n))),
+            };
+            c.zero = if o is Counted::Ones { v == 0 } else { r == 0 };
+            c.set(to, n, r)
+        },
+        ShiftBy(o, n, to, from, by) => {
+            let v = a.read(c, w, from, n) & ones(bits(n));
+            let k = c.get(by, n) & u64::from(bits(n) - 1);
+            c.set(to, n, match o {
+                Shift::Shl => v << k,
+                Sar => (signed(v, bits(n)) >> k.wrap::<i64>()).wrap::<u64>(),
+                _ => v >> k,
+            })
         },
         Ins::Swap(n, x) => {
             let v = c.regs[at(x)].swap_bytes();

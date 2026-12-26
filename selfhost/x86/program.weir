@@ -9,6 +9,7 @@ use x86::abi::{REGISTERS};
 use x86::assemble::{Assemble, Writer};
 use x86::hold::{Cx};
 use x86::ins::{Addr, Asm, Gpr};
+use x86::neat::{Neat, Waiting};
 use x86::kernel::{at_exit, cloned, cpuid, entry, exported, restore, saved, started, syscall, wait};
 use x86::scan::{Scan};
 use x86::select::{function};
@@ -29,6 +30,8 @@ pub handler X86 for Machine with Alloc {alloc: tail} portable, Panic portable {
     }
     fn code(w, of, own) {
         let c = Writer::new(Code::new(FORMAT, own));
+        if w.m.small { c.code.tighten() };
+        let late = Waiting::new(w.m.small);
         let plan = Plan::new(REGISTERS, w.traced);
         for n in of {
             let n = FunId(n.wrap::<u32>());
@@ -41,7 +44,8 @@ pub handler X86 for Machine with Alloc {alloc: tail} portable, Panic portable {
             let cx = Cx { m: w.m, f, plan: &plan, names: w.names, imports: w.imports };
             {
                 with Assemble(&mut c);
-                function(cx)
+                { with Neat(&mut late) { function(cx) } };
+                late.release(true)
             };
             c.end();
             locals(&mut c.code, w.m, f, &plan, |at| {
