@@ -1898,7 +1898,8 @@ impl<'p> Checker<'p> {
             ctx.widen_iteration_elements(&mut back, n0);
             let mut eff = body.eff;
             let field = matches!(shape, LoopShape::Field);
-            let (next, grew) = self.head_join(ctx, (&drawn, &head), &back, (n0, &outer_caps, field), span);
+            let (next, grew) =
+                self.head_join(ctx, (&drawn, &head), &back, (n0, &outer_caps, field), span);
             let grew = grew || HeadState::loans(ctx, n0) != loans_in || carried_grew;
             let stable = !grew;
             // A read the pass found copying an `&mut` whose loan node `loan_nodes` did not make
@@ -2026,10 +2027,11 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// A pass's back edge `back` joined into loop head `head`, whose facts are drawn from those of
-    /// `drawn` (`Facts::widen_from`), over the locals declared before the loop (the first `n0`; the body's are rolled back with each pass and their ids
-    /// reused), and whether the head grew. It names every field of `Flow`, so a component added
-    /// there needs its head join here (decision 688's class: a head missing a component).
+    /// A pass's back edge `back` joined into loop head `head`, whose facts are drawn from
+    /// `drawn` (`Facts::widen_from`), over the locals declared before the loop (the first `n0`;
+    /// the body's are rolled back with each pass and their ids reused), and whether the head
+    /// grew. It names every field of `Flow`, so a component added there needs its head join here
+    /// (decision 688's class: a head missing a component).
     fn head_join(
         &mut self,
         ctx: &Ctx,
@@ -2104,7 +2106,7 @@ impl<'p> Checker<'p> {
             .filter(|&(_, o)| o != Owner::Foreign)
             .collect();
         grew |= next.owners != head.owners;
-        // The head's facts are those of its first the back edge keeps: ever fewer, so this ends.
+        // Of the facts it is drawn from, the head keeps ever fewer, so this ends.
         next.facts = factstate::Facts::widen_from(drawn, &head.facts, facts);
         (next.facts).retain_locals(&ctx.fields.borrow(), |id| id < n0);
         grew |= next.facts != head.facts;
