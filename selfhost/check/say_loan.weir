@@ -37,6 +37,8 @@ pub enum Who: forget copy {
     Left(LocalId),
     // The same where the capability lends.
     Kept(InstId),
+    // Operand `.0` of the call at `.1` of a value, which is the first.
+    Handed(u32, u32),
     // Code handed over as a task.
     Task,
     // What a closure that is handed on has of the code around it.
@@ -60,6 +62,7 @@ pub fn who(cx: &Cx, w: Who) -> String with Alloc, Panic {
             f"what {shape::unit(cx)} stores where capability `{instance(cx, i)}` lends",
         ),
         Arg(i) => String::from_fmt(f"argument {i +| 1}"),
+        Handed(i, at) => by_value(at, text(f"argument {i +| 1}"), counted(at, i)),
         Receiver(at) => {
             String::from_fmt(f"the receiver `{operand(Part::Bare, Operand { of: at, nth: 0 })}`")
         },
@@ -79,12 +82,30 @@ pub fn operand_of(cx: &Cx, at: usize, i: usize) -> Who with Panic {
     let rs = &cx.here.trace.rows;
     for k in at..rs.len() {
         let Calls(c) = rs[k].act else { continue };
-        if i == 0 && rs[k].line == rs[at].line && receives(cx, cx.here.trace.calls[c].what) {
-            return Who::Receiver(rs[at].line)
-        };
+        let what = cx.here.trace.calls[c].what;
+        if rs[k].line != rs[at].line { break };
+        if i == 0 && receives(cx, what) { return Who::Receiver(rs[at].line) };
+        if is_value(cx, what) { return Who::Handed(u32::try_from(i) ?? 0, rs[at].line) };
         break
     };
     Who::Arg(u32::try_from(i) ?? 0)
+}
+
+// Whether what is called is the op of a closure's trait, `f.call(x)`, which a surface program writes
+// `f(x)` too.
+fn is_value(cx: &Cx, c: Callee) -> Bool with Panic {
+    if let Op(_, n) = c { cx.names.text(n) == b"call" } else { false }
+}
+
+// Operand `i`, the value called being the first, as the author of the call `f(…)` at `at` counts them.
+fn counted(at: u32, i: u32) -> String with Alloc {
+    if i == 0 { text(f"`{quote(Part::Name, at)}`") } else { text(f"argument {i}") }
+}
+
+// `call`, or `named` where a surface program writes `f(…)` at `at`.
+fn by_value(at: u32, call: String, named: String) -> String with Alloc {
+    let at = Site { at, lends: false };
+    text(&ByForm { at, call, method: None, closure: None, other: None, named: Some(named) })
 }
 
 // Instance `i` as the program names its capability.
@@ -676,7 +697,15 @@ fn call(cx: &Cx, u: &Lending, l: &Loan, c: Called, at: u32) -> String with Alloc
             } else {
                 text(f"writes through argument {i +| 1}")
             };
-            text(f"the call of `{quote(Part::Callee, at)}`, which {does}")
+            let call = text(f"the call of `{quote(Part::Callee, at)}`, which {does}");
+            if is_value(cx, c.what) {
+                let named = text(
+                    f"the call of `{quote(Part::Name, at)}`, which writes through {counted(at, i)}",
+                );
+                by_value(at, call, named)
+            } else {
+                call
+            }
         }
     };
     for &v in vs, i in 1u32.. {
