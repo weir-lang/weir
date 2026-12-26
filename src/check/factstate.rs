@@ -1522,7 +1522,7 @@ impl Facts {
 
     /// The loop head's facts after a back edge `back`: those of `head` that `back` still
     /// entails, but none of a term with more than `RELATED_CAP` bounds either way (`widen_terms`).
-    /// Bounds only weaken, so a loop reaches its fixpoint.
+    /// Bounds only weaken; that a loop's passes end is `widen_from`'s.
     pub(super) fn widen(head: &Facts, back: &Facts) -> Facts {
         // Contradictory facts differ in what they list, so keep the head's: else no fixpoint.
         if head.infeasible {
@@ -1545,6 +1545,20 @@ impl Facts {
             out
         };
         out.settled(unstable)
+    }
+
+    /// `widen(head, back)` in a loop entered with `entry`, `head` the closure of some of
+    /// `entry`'s facts: again the closure of some of them, those `head` and `back` both entail.
+    /// A bound `widen` drops leaves the weaker one its neighbours still give, a constant `entry`
+    /// never held; kept as a fact of its own once those neighbours go, it weakens again at every
+    /// pass, and the head goes on down for good. Drawn from `entry`'s facts, of which each pass
+    /// that changes the head drops one, the head reaches its fixpoint.
+    pub(super) fn widen_from(entry: &Facts, head: &Facts, back: &Facts) -> Facts {
+        let kept = Facts::widen(head, back);
+        if head.infeasible || back.infeasible || kept.terms == head.terms || head == entry {
+            return kept;
+        }
+        Facts::widen(entry, &Facts::join(head, back))
     }
 
     /// The facts as comparisons, for `--explain` and diagnostics.
