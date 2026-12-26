@@ -20,7 +20,7 @@ use check::owner;
 use check::place::{copied_out, is_place, lent, operand, panics, place};
 use check::prove;
 use check::raw;
-use check::report::{Report, Rule, Told, told};
+use check::report::{Checking, Report, Rule, Told, told};
 use check::literal::{giver};
 use check::show;
 use check::show::{Whom};
@@ -40,12 +40,7 @@ use table::{List};
 use token::{FloatTy, IntTy};
 
 // A call of built-in `o`.
-pub fn call(cx: &mut Cx, o: Op, c: &Call, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn call(cx: &mut Cx, o: Op, c: &Call, want: Option<TyId>) -> TyId with Checking, Refuse {
     let s = sig(o);
     let least = s.params.len();
     let fits = least <= c.args.len() <= least + s.optional;
@@ -135,12 +130,7 @@ pub fn call(cx: &mut Cx, o: Op, c: &Call, want: Option<TyId>) -> TyId with
     t
 }
 
-fn judged(cx: &mut Cx, o: Op, s: Sig, c: &Call, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn judged(cx: &mut Cx, o: Op, s: Sig, c: &Call, want: Option<TyId>) -> TyId with Checking, Refuse {
     match o {
         Convert(k) => convert(cx, k, c),
         Array(a) => array(cx, a, c, want),
@@ -184,12 +174,7 @@ fn judged(cx: &mut Cx, o: Op, s: Sig, c: &Call, want: Option<TyId>) -> TyId with
 }
 
 // A built-in its signature says all of.
-pub fn plain(cx: &mut Cx, s: Sig, c: &Call, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn plain(cx: &mut Cx, s: Sig, c: &Call, want: Option<TyId>) -> TyId with Checking, Refuse {
     if !supplied(cx, s.caps, c) { return ERROR };
     typed(cx, s, c, want).ret
 }
@@ -203,12 +188,7 @@ pub struct Typed: forget copy {
 }
 
 // The operands of `c` against the signature `s`, and what it answers.
-pub fn typed(cx: &mut Cx, s: Sig, c: &Call, want: Option<TyId>) -> Typed with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn typed(cx: &mut Cx, s: Sig, c: &Call, want: Option<TyId>) -> Typed with Checking, Refuse {
     let t = type_arg(cx, s, c);
     // An operand whose type `T` is not known yet is expected at the call's own.
     let wanted = wanted(cx, s, want);
@@ -260,7 +240,9 @@ pub fn typed(cx: &mut Cx, s: Sig, c: &Call, want: Option<TyId>) -> Typed with
     if s.t is Class::Handle { note_read(cx, t) };
     let ret = term(cx, s.ret, t) ?? ERROR;
     let ret = if refused || got.contains(&ERROR) && !is_closed(s.ret) { ERROR } else { ret };
-    Typed { got: cx.types.list(&got), t, ret }
+    let got = cx.types.list(&got);
+    cx.here.operands = Some(got);
+    Typed { got, t, ret }
 }
 
 fn is_closed(p: Term) -> Bool {
@@ -268,7 +250,7 @@ fn is_closed(p: Term) -> Bool {
 }
 
 // The type argument that is `T`, where `s` takes one: reported where `T` may not be it.
-fn type_arg(cx: &mut Cx, s: Sig, c: &Call) -> Option<TyId> with Alloc, Panic, Report {
+fn type_arg(cx: &mut Cx, s: Sig, c: &Call) -> Option<TyId> with Checking {
     if c.targs.len() != 1 { return if s.targs is Targs::Exactly(1) { Some(ERROR) } else { None } };
     let t = targ(cx, c, 0);
     if t == ERROR || is_one(cx, s, t) { return Some(t) };
@@ -418,7 +400,7 @@ fn target(cx: &Cx, t: TyId) -> TyId with Panic {
 }
 
 // Reports at `line` an operand of type `got` that is not what `p` asks where `T` is `t`.
-fn compare(cx: &mut Cx, p: Term, t: TyId, got: TyId, line: u32) with Alloc, Panic, Report {
+fn compare(cx: &mut Cx, p: Term, t: TyId, got: TyId, line: u32) with Checking {
     let want = match p {
         Amount | Amounts => match (cx.ty(got), cx.ty(t)) {
             (Ty::Fixed(i), Ty::Fixed(_) | Ty::Int) if !signed(i) => return,
@@ -460,13 +442,13 @@ pub fn option(cx: &mut Cx, t: TyId) -> TyId with Alloc, Panic {
 }
 
 // `e`, an operand that is to be of type `want`.
-pub fn operand_as(cx: &mut Cx, e: &Expr, want: TyId) with Alloc, Panic, Report, Refuse {
+pub fn operand_as(cx: &mut Cx, e: &Expr, want: TyId) with Checking, Refuse {
     let t = operand(cx, e, Some(want));
     expect_at(cx, line_of(cx, e), want, t)
 }
 
 // Whether the capabilities of `c` are what `s` takes, so far as its operands are to be judged.
-pub fn supplied(cx: &mut Cx, takes: Takes, c: &Call) -> Bool with Alloc, Panic, Report {
+pub fn supplied(cx: &mut Cx, takes: Takes, c: &Call) -> Bool with Checking {
     match takes {
         None | Any | Alloc => return true,
         Panic | MayPanic | Checked => {
@@ -534,11 +516,7 @@ pub fn served(cx: &Cx, g: Given) -> Region {
 }
 
 // The region `c`, given to `what`, allocates in; reported where it is no `Alloc`.
-pub fn allocator<T: Display>(cx: &mut Cx, c: &CapArg, what: &T) -> Option<Region> with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn allocator<T: Display>(cx: &mut Cx, c: &CapArg, what: &T) -> Option<Region> with Checking {
     let g = given(cx, c)?;
     if effect_of(cx, g) != name::ALLOC {
         tells(
@@ -552,7 +530,7 @@ pub fn allocator<T: Display>(cx: &mut Cx, c: &CapArg, what: &T) -> Option<Region
 }
 
 // `allocator` of the one capability of the call `c`.
-pub fn backing(cx: &mut Cx, c: &Call) -> Option<Region> with Alloc, Panic, Report {
+pub fn backing(cx: &mut Cx, c: &Call) -> Option<Region> with Checking {
     if c.caps.len() != 1 {
         tells(
             Rule::Arity,
@@ -619,7 +597,7 @@ fn converts(k: Convert, s: Num, d: Num) -> Bool {
 }
 
 // `from<S, D>(x)` and its like.
-fn convert(cx: &mut Cx, k: Convert, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn convert(cx: &mut Cx, k: Convert, c: &Call) -> TyId with Checking, Refuse {
     let x = &c.args[0];
     if c.targs.len() != 2 {
         operand(cx, x, None);
@@ -676,7 +654,7 @@ fn convert(cx: &mut Cx, k: Convert, c: &Call) -> TyId with Alloc, Panic, Report,
 }
 
 // The number type or `char` `t` is, or its lanes are; reported where it is none, of the call `c`.
-fn converted(cx: &Cx, t: TyId, c: &Call) -> Option<Num> with Alloc, Panic, Report {
+fn converted(cx: &Cx, t: TyId, c: &Call) -> Option<Num> with Checking {
     Some(match cx.ty(t) {
         Ty::Int => Num::Int(IntTy::I64),
         Ty::Fixed(i) | Ty::Simd(_, Lane::Int(i)) => Num::Int(i),
@@ -698,7 +676,7 @@ fn converted(cx: &Cx, t: TyId, c: &Call) -> Option<Num> with Alloc, Panic, Repor
 
 // `replace(p, v)` and `swap(a, b)`: each place operand is `&mut q`, or a place that holds an `&mut`
 // (W-Type clause 22).
-fn exchange(cx: &mut Cx, o: Op, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn exchange(cx: &mut Cx, o: Op, c: &Call) -> TyId with Checking, Refuse {
     let (a, b) = (&c.args[0], &c.args[1]);
     let Some(t) = pointed(cx, a, o) else { return ERROR };
     if o is Op::Replace {
@@ -732,7 +710,7 @@ fn is_of_view(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
 }
 
 // What the operand `e` points to and `o` writes; reported where it is no `&mut` of a place.
-fn pointed(cx: &mut Cx, e: &Expr, o: Op) -> Option<TyId> with Alloc, Panic, Report, Refuse {
+fn pointed(cx: &mut Cx, e: &Expr, o: Op) -> Option<TyId> with Checking, Refuse {
     if (bare(e) is Expr::Borrow(Mutability::Mut, _) || is_place(e)) && !is_of_view(cx, e) {
         let t = operand(cx, e, None);
         match cx.ty(t) {
@@ -754,7 +732,7 @@ fn pointed(cx: &mut Cx, e: &Expr, o: Op) -> Option<TyId> with Alloc, Panic, Repo
 }
 
 // `unbox[…](b)`.
-fn unbox(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn unbox(cx: &mut Cx, c: &Call) -> TyId with Checking, Refuse {
     let b = &c.args[0];
     let t = operand(cx, b, None);
     match cx.ty(t) {
@@ -776,7 +754,7 @@ fn unbox(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
 }
 
 // `prefetch(p)`: a borrow of a sized place, or a raw pointer.
-fn prefetch(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn prefetch(cx: &mut Cx, c: &Call) -> TyId with Checking, Refuse {
     let p = &c.args[0];
     let t = operand(cx, p, None);
     let fits = match cx.ty(t) {
@@ -800,7 +778,7 @@ fn prefetch(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
 const ORDERINGS: [Ordering; 5] = [Relaxed, Acquire, Release, AcqRel, SeqCst];
 
 // The `Ordering` an operand is, known as the program is compiled: a variant by its name.
-fn ordering(cx: &mut Cx, e: &Expr) -> Option<Ordering> with Alloc, Panic, Report, Refuse {
+fn ordering(cx: &mut Cx, e: &Expr) -> Option<Ordering> with Checking, Refuse {
     let ord = prelude(cx, name::ORDERING, &[]);
     let t = expr(cx, e, Some(ord));
     expect_at(cx, line_of(cx, e), ord, t);
@@ -842,7 +820,7 @@ fn misordered(at: u32, n: &String, o: Ordering, allowed: Str) with Alloc, Report
 }
 
 // Reports the orderings `es` of `k`, called `n`, that it does not admit (R-AtomicOrd clause 3).
-fn admitted(cx: &mut Cx, k: Cell, n: &String, es: &[Expr]) with Alloc, Panic, Report, Refuse {
+fn admitted(cx: &mut Cx, k: Cell, n: &String, es: &[Expr]) with Checking, Refuse {
     let first = ordering(cx, &es[0]);
     let at = line_of(cx, &es[0]);
     match (k, first) {
@@ -884,14 +862,14 @@ fn admitted(cx: &mut Cx, k: Cell, n: &String, es: &[Expr]) with Alloc, Panic, Re
 }
 
 // The element type an atomic cell or a mutex is given in `<…>`.
-fn element(cx: &mut Cx, c: &Call) -> Option<TyId> with Alloc, Panic, Report {
+fn element(cx: &mut Cx, c: &Call) -> Option<TyId> with Checking {
     if c.targs.is_empty() { return None };
     Some(targ(cx, c, 0))
 }
 
 // Whether an atomic cell may hold a `t` (R-AtomicOrd clause 1); reported at `line` where not, of
 // built-in `n`.
-fn is_atomic(cx: &Cx, t: TyId, n: &String, line: u32) -> Bool with Alloc, Panic, Report {
+fn is_atomic(cx: &Cx, t: TyId, n: &String, line: u32) -> Bool with Checking {
     let fits = cx.ty(t) is Ty::Int | Ty::Fixed(_) | Ty::Bool | Ty::Ptr(_, _) | Ty::Error;
     if !fits {
         tells(
@@ -905,12 +883,7 @@ fn is_atomic(cx: &Cx, t: TyId, n: &String, line: u32) -> Bool with Alloc, Panic,
     fits
 }
 
-fn cell(cx: &mut Cx, k: Cell, c: &Call, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn cell(cx: &mut Cx, k: Cell, c: &Call, want: Option<TyId>) -> TyId with Checking, Refuse {
     let named = element(cx, c);
     let n = &c.callee;
     if let Some(t) = named {
@@ -1014,7 +987,7 @@ fn held_in_cell(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
 
 // `mutex(v)`. A payload that owns its home is in the mutex's own region from here (R-Home clause
 // 15).
-fn mutex(cx: &mut Cx, c: &Call, want: Option<TyId>) -> TyId with Alloc, Panic, Report, Refuse {
+fn mutex(cx: &mut Cx, c: &Call, want: Option<TyId>) -> TyId with Checking, Refuse {
     let v = &c.args[0];
     let named = element(cx, c);
     let wanted = if let Ty::Mutex(t) = cx.wanted(want) { Some(t) } else { None };
@@ -1044,12 +1017,7 @@ fn own_home(cx: &Cx, t: TyId) -> Option<Region> with Panic {
 }
 
 // The built-ins of an inline array (R-Array).
-fn array(cx: &mut Cx, a: Array, c: &Call, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn array(cx: &mut Cx, a: Array, c: &Call, want: Option<TyId>) -> TyId with Checking, Refuse {
     let writes = a is Replace | Mut | ViewMut;
     match a {
         Empty => {
@@ -1080,7 +1048,7 @@ fn mutability(writes: Bool) -> Mutability {
     if writes { Mutability::Mut } else { Mutability::Shared }
 }
 
-fn array_of(cx: &mut Cx, n: Len, t: TyId) -> TyId with Alloc, Panic, Report {
+fn array_of(cx: &mut Cx, n: Len, t: TyId) -> TyId with Checking {
     let a = cx.types.of(Ty::Array(n, t));
     if formed(cx, a) { a } else { ERROR }
 }
@@ -1095,7 +1063,7 @@ fn arrayed(cx: &Cx, t: TyId, writes: Bool) -> Option<(Len, TyId)> with Panic {
 
 // `array_get(a, i)`, `array_ref(a, i)`, `array_mut(a, i)`, `array_replace(a, i, x)`: `a` lends a
 // place, or is one that holds such a borrow.
-fn element_of(cx: &mut Cx, k: Array, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn element_of(cx: &mut Cx, k: Array, c: &Call) -> TyId with Checking, Refuse {
     let writes = k is Replace | Mut;
     supplied(cx, Takes::MayPanic, c);
     let a = &c.args[0];
@@ -1176,12 +1144,7 @@ pub fn length(cx: &mut Cx, e: &Expr) -> Length with Alloc, Panic {
 }
 
 // `array_repeat(x, n)`, `n` a literal or a `const`.
-fn repeated(cx: &mut Cx, x: &Expr, n: &Expr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn repeated(cx: &mut Cx, x: &Expr, n: &Expr, want: Option<TyId>) -> TyId with Checking, Refuse {
     let elem = if let Ty::Array(_, t) = cx.wanted(want) { Some(t) } else { None };
     let t = operand(cx, x, elem);
     operand_as(cx, n, USIZE);

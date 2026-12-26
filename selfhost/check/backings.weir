@@ -18,10 +18,17 @@ use check::cx::{Cx, LocalId};
 use check::decl::{FnId, Param};
 use check::gain::{keeps_in};
 use check::handled::{is_unlent};
+use check::meets;
+use check::meets::{Hold, Meet, Whose};
 use check::moves::{by_of, place_of};
+use check::nature::{Nature};
 use check::nodes::{Along, Followed, Node, Nodes};
 use check::origin::{Act, Callee, InstId, NONE, ValId};
+use check::report::{Rule};
 use check::row::{By, Follow, cap_at, supplies_of};
+use check::say_bound::{because};
+use check::say_loan::{clashes};
+use check::supply::{Need, What};
 use check::types::{EffectId, ParamId, Ty, TyId, UNIT};
 use elab::name::{Name};
 use table::{Span, put, rows};
@@ -79,6 +86,7 @@ struct Ran: forget copy {
     under: Span<u32>,
     // The code it is in that is handed on.
     within: Span<Through>,
+    line: u32,
 }
 
 // What an argument is: the parameters it reaches, a row of `Backs::params`, and its type.
@@ -407,7 +415,8 @@ fn called(cx: &mut Cx, act: usize, k: u32, s: &Nodes, b: &mut Backs) with Alloc,
             let codes = put(&mut b.codes, &codes);
             let under = put(&mut b.params, &under);
             let within = put(&mut b.through, &within);
-            b.ran.push(Ran { of: u, to: g, args, caps, codes, under, within })
+            let line = cx.here.trace.rows[act].line;
+            b.ran.push(Ran { of: u, to: g, args, caps, codes, under, within, line })
         },
         Callee::Op(i, op) => {
             // One of any type's holds what it is given.
@@ -553,6 +562,58 @@ fn params_in(cx: &mut Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
                 left.push(f.ret)
             },
             _ => (),
+        }
+    };
+    out
+}
+
+// What each clause and `finally` needs of the capabilities it gives a function that holds one's receiver
+// where the backing runs of an owner that a perform handed the clause: whoever performed saw no such
+// record, so the receiver may be held by none but itself (docs/core.md R-Loan clause 13).
+pub fn handed(cx: &mut Cx, f: &Follow, b: &Backs) -> Buf<(usize, Need)> with Alloc, Panic {
+    let loans: Buf<Buf<(u32, u32)>> = Buf::new();
+    for u in &b.units { loans.push(u.loans.clone()) };
+    // Those that a function without a body here is published to hold.
+    let given: HashMap<FnId, Buf<(u32, u32)>> = HashMap::new();
+    let held = |loans: &Buf<Buf<(u32, u32)>>, g: FnId| -> Buf<(u32, u32)> with Alloc, Panic {
+        match f.unit_of(g) {
+            Some(u) => loans[u].clone(),
+            None => given.get_or_insert_with(g, || {
+                let Back { loans, .. } = done(cx, f, b, g);
+                loans
+            }).clone(),
+        }
+    };
+    // The capability and the parameters of the unit that hold `(c, p)` of what `r` calls.
+    let of = |cx: &mut Cx, r: Ran, c: u32, p: u32| -> Option<(u32, Buf<u32>)> with Alloc, Panic {
+        let c = (*rows(&b.caps, r.caps).get(usize::from(c))?)?;
+        if !b.brings(cx, r, p) { return None };
+        let on = b.reached(r, p);
+        on.retain(|q| *q < CLOSURE);
+        Some((c, on))
+    };
+    let more = true;
+    while more {
+        more = false;
+        for &r in &b.ran {
+            if !(f.units[r.of].is is check::row::Unit_::Fn(_)) { continue };
+            for &(c, p) in &held(&loans, r.to) {
+                let (c, on) = of(cx, r, c, p) ?? continue;
+                for &q in &on { more |= pairs(&mut loans[r.of], (c, q)) }
+            }
+        }
+    };
+    let out: Buf<(usize, Need)> = Buf::new();
+    for &r in &b.ran {
+        if !(f.units[r.of].is is check::row::Unit_::Clause(_, _) | Finally(_)) { continue };
+        for &(k, p) in &held(&loans, r.to) {
+            let (c, on) = of(cx, r, k, p) ?? continue;
+            if on.is_empty() { continue };
+            let n = Need { of: c, is: What::Is(Nature::Shared) };
+            if out.contains(&(r.of, n)) { continue };
+            out.push((r.of, n));
+            let m = Meet { of: k, by: meets::By::Backing(p), excl: false, how: Hold::Reach };
+            because(cx, r.of, n, Rule::Loan, r.line, &clashes(cx, Whose::Fn(r.to), m, false, false))
         }
     };
     out

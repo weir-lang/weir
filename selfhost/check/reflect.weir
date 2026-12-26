@@ -12,7 +12,7 @@ use check::flow;
 use check::origin;
 use check::place;
 use check::prove;
-use check::report::{Report, Rule, Told, told};
+use check::report::{Checking, Report, Rule, Told, told};
 use check::same::{alike};
 use check::say_canon;
 use check::say_canon::{Hidden};
@@ -55,7 +55,7 @@ enum Form: forget copy {
 }
 
 // What `f` ranges over, `None` for a domain nothing may, which is reported at `at`.
-fn range(cx: &mut Cx, d: &LoopDomain, f: Form, at: u32) -> Option<Range> with Alloc, Panic, Report {
+fn range(cx: &mut Cx, d: &LoopDomain, f: Form, at: u32) -> Option<Range> with Checking {
     let line = replace(&mut cx.at, at);
     let r = match d {
         LoopDomain::Variants(t) => {
@@ -100,7 +100,7 @@ fn unbound<T: Display>(at: u32, form: &T, v: &String) with Alloc, Report {
 }
 
 // Whether `f` may read the variants of `t`, or with `whole` the fields; reported where it may not.
-fn is_reflected(cx: &mut Cx, t: TyId, whole: Bool, f: Form) -> Bool with Alloc, Panic, Report {
+fn is_reflected(cx: &mut Cx, t: TyId, whole: Bool, f: Form) -> Bool with Checking {
     if t == ERROR { return false };
     let Some(why) = hidden(cx, t, whole) else { return true };
     let rule = match why {
@@ -176,7 +176,7 @@ fn field_type(cx: &mut Cx, n: Name, of: TyId) -> ParamId with Alloc, Panic {
 }
 
 // `comptime for b in … { … }`.
-pub fn field_loop(cx: &mut Cx, l: &FieldLoopExpr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn field_loop(cx: &mut Cx, l: &FieldLoopExpr) -> TyId with Checking, Refuse {
     let Some(r) = range(cx, &l.domain, Form::Loop, either(l.domain_line, cx.at)) else {
         return ERROR
     };
@@ -187,7 +187,7 @@ pub fn field_loop(cx: &mut Cx, l: &FieldLoopExpr) -> TyId with Alloc, Panic, Rep
 }
 
 // `b.name`, `b.index`, `type_name<T>()`.
-pub fn query(cx: &mut Cx, q: &ReflectQuery) -> TyId with Alloc, Panic, Report {
+pub fn query(cx: &mut Cx, q: &ReflectQuery) -> TyId with Checking {
     // Only a name in scope as a binder is read as a query (parse_expr.weir).
     match q {
         ReflectQuery::Name(_) => STR,
@@ -200,12 +200,7 @@ pub fn query(cx: &mut Cx, q: &ReflectQuery) -> TyId with Alloc, Panic, Report {
 }
 
 // `match &x { [v](p) => …, _ => … }`.
-pub fn view(cx: &mut Cx, m: &VariantMatch, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn view(cx: &mut Cx, m: &VariantMatch, want: Option<TyId>) -> TyId with Checking, Refuse {
     let v = variant(cx, &m.variant);
     if v.is_none() {
         tells(
@@ -235,12 +230,7 @@ pub fn view(cx: &mut Cx, m: &VariantMatch, want: Option<TyId>) -> TyId with
 }
 
 // `comptime match &x { [v](p) => … }`.
-pub fn whole(cx: &mut Cx, m: &VariantMatch, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn whole(cx: &mut Cx, m: &VariantMatch, want: Option<TyId>) -> TyId with Checking, Refuse {
     let of = lent(cx, m);
     if !is_reflected(cx, of, false, Form::Match) { return ERROR };
     let open = cx.open();
@@ -250,7 +240,7 @@ pub fn whole(cx: &mut Cx, m: &VariantMatch, want: Option<TyId>) -> TyId with
     t
 }
 
-fn lent(cx: &mut Cx, m: &VariantMatch) -> TyId with Alloc, Panic, Report, Refuse {
+fn lent(cx: &mut Cx, m: &VariantMatch) -> TyId with Checking, Refuse {
     let at = replace(&mut cx.at, line_of(cx, &m.scrutinee));
     if m.mutability is Mutability::Mut { shared::writes(cx, &m.scrutinee) };
     let of = place::lent(cx, m.mutability, &m.scrutinee);
@@ -262,9 +252,7 @@ fn lent(cx: &mut Cx, m: &VariantMatch) -> TyId with Alloc, Panic, Report, Refuse
 
 // The type of `m`'s first arm, its binder a borrow of the scrutinee, a value of type `of`.
 fn viewed(cx: &mut Cx, m: &VariantMatch, of: TyId, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let open = cx.open();
@@ -297,7 +285,7 @@ fn viewed(cx: &mut Cx, m: &VariantMatch, of: TyId, want: Option<TyId>) -> TyId w
 }
 
 // `T { [f]: e }`, `[v] { [f]: e }`.
-pub fn build(cx: &mut Cx, l: &ReflectLitExpr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn build(cx: &mut Cx, l: &ReflectLitExpr) -> TyId with Checking, Refuse {
     let Some(r) = range(cx, &l.domain, Form::Lit, cx.at) else { return ERROR };
     let start = flow::fork(cx);
     let outside = cx.scope();
@@ -324,7 +312,7 @@ pub fn build(cx: &mut Cx, l: &ReflectLitExpr) -> TyId with Alloc, Panic, Report,
 }
 
 // `[v] {}`: only a type whose declaration gives no variant a payload has one (W-FieldLoop clause 5).
-pub fn fieldless(cx: &mut Cx, name: &String) -> TyId with Alloc, Panic, Report {
+pub fn fieldless(cx: &mut Cx, name: &String) -> TyId with Checking {
     let Some((_, t)) = variant(cx, name) else {
         unbound(cx.at, f"`[{name}] {{ … }}`", name);
         return ERROR

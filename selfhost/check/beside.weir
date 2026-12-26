@@ -22,19 +22,22 @@ use check::decl::{FnId, Handler, HandlerId, count};
 use check::holds::{lies, pointees};
 use check::kind::{MOST, parts};
 use check::moves::{Taken, by_of, owns, place_of, taking};
+use check::nature::{Nature};
 use check::nodes::{Along, Followed, Node, Nodes, Origin, lands};
 use check::origin;
 use check::origin::{Act, Callee, InstId, NONE, ValId};
 use check::par::{race};
 use check::path::{Place, SELF, Step};
-use check::report::{Report, Rule, Told};
+use check::report::{Checking, Rule, Told};
 use check::row::{By, Did, Follow, UnitRow, Unit_};
+use check::say_bound::{because};
 use check::say_canon;
 use check::say_task;
 use check::say_task::{Doing, Taker};
 use check::show;
 use check::puts::{said};
-use check::spawn::{crosses};
+use check::spawn::{crosses, undecided};
+use check::supply::{Need, What};
 use check::types::{DataId, Inst, ParamId, Region, Ty, TyId};
 use check::unnamed;
 use check::unnamed::{Storage};
@@ -223,7 +226,7 @@ struct Turned {
 }
 
 // Judges the unit the code is in, whose nodes are `n`, and learns what it does to its callers.
-pub fn beside(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Besides) with Alloc, Panic, Report {
+pub fn beside(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Besides) with Checking {
     // What the code does, and all that what it names reaches.
     let (does, uses): (Buf<Access>, Buf<Access>) = (Buf::new(), Buf::new());
     let turned: Buf<Turned> = Buf::new();
@@ -240,7 +243,7 @@ pub fn beside(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Besides) with Alloc
         tells(Rule::Spawn, line, || say_task::clash(cx, a.by))
     };
     does.retain(|a| !a.clash);
-    branches(cx, &does);
+    branches(cx, f, &does);
     lent_past(cx, f, &mut does);
     lent_past(cx, f, &mut uses);
     let bodies = cx.here.trace.ranges();
@@ -251,12 +254,13 @@ pub fn beside(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Besides) with Alloc
     instances(cx, b, n, &mut tasks);
     if tasks.is_empty() { return };
     turns(cx, &tasks, &turned, &mut does);
+    stays(cx, f, &tasks, &does);
     races(cx, &tasks, &does, &uses, &told)
 }
 
 // Reports each call or perform in a branch of a `par` that writes region storage, or what lies behind a
 // type parameter, which something the branches share reaches (R-Par clause 5).
-fn branches(cx: &mut Cx, does: &Buf<Access>) with Alloc, Panic, Report {
+fn branches(cx: &mut Cx, f: &Follow, does: &Buf<Access>) with Checking {
     if cx.here.trace.pars.is_empty() { return };
     let told: Buf<u32> = Buf::new();
     for &a in does {
@@ -271,37 +275,52 @@ fn branches(cx: &mut Cx, does: &Buf<Access>) with Alloc, Panic, Report {
             (_, Region(r)) => Storage::Of(r),
             _ => continue,
         };
-        let shared: Option<usize> = None;
+        // How many locals the outermost around it shares, and its rows.
+        let shared: Option<(usize, usize, usize)> = None;
         for p in &cx.here.trace.pars {
-            if p.from <= a.row && a.row < p.to && shared.is_none_or(|m| p.shared < m) {
-                shared = Some(p.shared)
+            if p.from <= a.row && a.row < p.to && shared.is_none_or(|m| p.shared < m.0) {
+                shared = Some((p.shared, p.from, p.to))
             }
         };
+        let (n, from, to) = shared ?? continue;
         let held: Buf<TyId> = Buf::new();
-        for l in &cx.locals[..shared ?? continue] { held.push(l.ty) };
+        for l in &cx.locals[..n] { held.push(l.ty) };
         if let Self_::State(h, _) = cx.here.self_ {
             for p in rows(&cx.prog.params, cx.prog.handler(h).fields) { held.push(p.ty) }
         };
-        if held.iter().any(|t| unnamed::named(cx, *t).contains(&w)) {
+        let given = lent_in(cx, f, from, to);
+        if given.contains(&w) || held.iter().any(|t| unnamed::named(cx, *t).contains(&w)) {
             told.push(r.line);
             tells(Rule::Par, r.line, || race())
         }
     }
 }
 
+// What storage no name of the code leads to a capability that it was given and uses at row `k` may hand out.
+fn lent_at(cx: &mut Cx, f: &Follow, k: usize) -> Buf<Storage> with Alloc, Panic {
+    let Act::Cap(i) = cx.here.trace.rows[k].act else { return Buf::new() };
+    let Source::Param(p) = cx.here.trace.insts[usize::from(i.0)].from else { return Buf::new() };
+    let c = rows(&cx.prog.caps, f.caps_of(cx, cx.here.row)).get(usize::from(p)).copied();
+    let t = c.and_then(|c| c.ty) ?? return Buf::new();
+    unnamed::hands(cx, t)
+}
+
+// The same of the rows from `from` to `to`.
+fn lent_in(cx: &mut Cx, f: &Follow, from: usize, to: usize) -> Buf<Storage> with Alloc, Panic {
+    let out: Buf<Storage> = Buf::new();
+    for k in from..to { out.extend_from_slice(&lent_at(cx, f, k)) };
+    out
+}
+
 // A capability that the unit was given reaches the storage behind a type parameter where its ops may hand
 // out values that do (clause 25): adds, of each use of it, a read there.
 fn lent_past(cx: &mut Cx, f: &Follow, does: &mut Buf<Access>) with Alloc, Panic {
     let n = does.len();
-    let caps = Buf::from_slice(rows(&cx.prog.caps, f.caps_of(cx, cx.here.row)));
     for k in 0..cx.here.trace.rows.len() {
-        let r = cx.here.trace.rows[k];
-        let Act::Cap(i) = r.act else { continue };
-        let Source::Param(p) = cx.here.trace.insts[usize::from(i.0)].from else { continue };
-        let Some(&c) = caps[..].get(usize::from(p)) else { continue };
-        for &w in &unnamed::hands(cx, c.ty ?? continue) {
+        let line = cx.here.trace.rows[k].line;
+        for &w in &lent_at(cx, f, k) {
             let Storage::Past(t) = w else { continue };
-            does.push(Access { row: k, at: r.line, ..behind_type(t, false, Doing::None) })
+            does.push(Access { row: k, at: line, ..behind_type(t, false, Doing::None) })
         }
     };
     if n < does.len() { does.sort_by(|a, b| a.row < b.row) }
@@ -363,7 +382,7 @@ fn is_pending(
 
 // Judges that the clauses of each canonical handler write no storage that no parameter of their op names:
 // a perform is told of those alone (R-Canon clause 3, R-Spawn clause 22).
-pub fn canonical(cx: &mut Cx, f: &Follow, b: &Besides) with Alloc, Panic, Report {
+pub fn canonical(cx: &mut Cx, f: &Follow, b: &Besides) with Checking {
     for i in 0..cx.prog.canons.len() {
         let d = cx.prog.canons[i];
         if d.site.given { continue };
@@ -1948,7 +1967,7 @@ fn access(node: Node, first: Option<Name>, write: Bool, by: Doing) -> Access {
 fn puts(w: Storage) -> Access {
     match w {
         Storage::Of(r) => stores(r),
-        Past(t) => behind_type(t, true, Doing::None),
+        Past(t) => behind_type(t, true, Doing::Behind(t)),
     }
 }
 
@@ -2004,6 +2023,27 @@ fn lent(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
     None
 }
 
+// A parameter that runs a task which writes what it captured is to start it on no other thread (clause 18).
+fn stays(cx: &mut Cx, f: &Follow, tasks: &Buf<Task>, does: &Buf<Access>) with Alloc, Panic {
+    for x in tasks {
+        if x.crosses || x.body.0 == x.body.1 || !x.does.iter().any(|a| is_own(*a)) { continue };
+        let Act::Calls(c) = cx.here.trace.rows[x.row].act else { continue };
+        let Callee::Op(on, op) = cx.here.trace.calls[usize::from(c)].what else { continue };
+        let u = cx.here.row;
+        let line = cx.here.trace.rows[x.row].line;
+        for &of in &undecided(cx, f, u, by_of(cx, on), op) {
+            let n = Need { of, is: What::Is(Nature::Local) };
+            if cx.asked.contains(&(u, n)) { continue };
+            cx.asked.push((u, n));
+            let t = match writes_by(cx, x, does) {
+                Some(l) => say_task::exclusive(cx, u, l),
+                None => say_task::writes(cx, u, &own(cx, x, does)),
+            };
+            because(cx, u, n, Rule::Spawn, line, &t)
+        }
+    }
+}
+
 // Whether a task writes what it captured, but through a borrow that it alone has: it is wrong by
 // itself, whatever runs beside it (clause 14).
 fn is_own(a: Access) -> Bool {
@@ -2017,7 +2057,7 @@ fn races(
     does: &Buf<Access>,
     uses: &Buf<Access>,
     clashed: &Buf<u32>,
-) with Alloc, Panic, Report {
+) with Checking {
     let t = &cx.here.trace;
     let told = Buf::from_slice(clashed);
     // What was said, by how the code does it, whether it writes, and where.
@@ -2114,7 +2154,11 @@ fn races(
                         if is_inside(cx, a.node, inside(cx, x)) { continue };
                         used(cx, tasks, Access { at: x.made, ..a }, on, &mut said);
                         // What one bound to a name uses was told of where it was made.
-                        if !x.named { used(cx, tasks, a, on, &mut said) }
+                        if x.named { continue };
+                        // It may write it there, by the `&mut` that it uses.
+                        let by = x.does.iter().find(|d| d.write && d.at == a.at && d.by == a.by);
+                        if by.is_some() { a.write = true };
+                        used(cx, tasks, a, on, &mut said)
                     }
                 };
                 for &a in &uses[m..to] { if !apart(a.node) { used(cx, tasks, a, on, &mut said) } }
@@ -2127,9 +2171,7 @@ fn races(
 
 // Reports a write among `does`, of the call that leaves task `on`, of region storage which that reaches.
 fn writes_beside(cx: &Cx, on: &Task, does: &[Access], said: &mut Buf<(Doing, Bool, u32)>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     for &a in does {
         if !a.write || !(a.node is Node::Region(_)) || !on.does.iter().any(|b| b.node == a.node) {
@@ -2144,19 +2186,17 @@ fn writes_beside(cx: &Cx, on: &Task, does: &[Access], said: &mut Buf<(Doing, Boo
 
 // Reports that `a` uses what task `on` writes, if it does, each once.
 fn used(cx: &Cx, tasks: &Buf<Task>, a: Access, on: &Task, said: &mut Buf<(Doing, Bool, u32)>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     // What it holds an `&mut` of it may write.
     if is_passed(a) || !on.does.iter().any(|b| (b.write || b.exclusive) && is_met(cx, a, *b, on)) {
         return
     };
     if a.copied && tasks.iter().any(|t| t.body.0 <= a.row && a.row < t.body.1) { return };
-    let by = (a.by, false, a.at);
+    let by = (a.by, a.write, a.at);
     if said.contains(&by) { return };
     said.push(by);
-    tells(Rule::Spawn, a.at, || held(say_task::race(cx, a.by, false), on.made))
+    tells(Rule::Spawn, a.at, || held(say_task::race(cx, a.by, a.write), on.made))
 }
 
 fn held(t: Told, made: u32) -> Told with Alloc {

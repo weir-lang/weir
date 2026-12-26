@@ -21,7 +21,7 @@ use check::par;
 use check::pool::{note_use};
 use check::reentry;
 use check::puts::{Put, note};
-use check::report::{Report, Rule, told};
+use check::report::{Checking, Rule, told};
 use check::say_escape;
 use check::row;
 use check::same::{alike, filled};
@@ -47,7 +47,7 @@ pub struct Given: forget copy {
 impl Renumber for Given = DeriveRenumber;
 
 // The capability `c` names, reported where it names none; `None` too where its effect is not known.
-pub fn given(cx: &mut Cx, c: &CapArg) -> Option<Given> with Alloc, Panic, Report {
+pub fn given(cx: &mut Cx, c: &CapArg) -> Option<Given> with Checking {
     let was = replace(&mut cx.at, place_of(cx, c));
     let g = found(cx, c);
     cx.at = was;
@@ -60,7 +60,7 @@ pub fn place_of(cx: &Cx, c: &CapArg) -> u32 {
     if *at == NOWHERE { cx.at } else { *at }
 }
 
-fn found(cx: &mut Cx, c: &CapArg) -> Option<Given> with Alloc, Panic, Report {
+fn found(cx: &mut Cx, c: &CapArg) -> Option<Given> with Checking {
     match c {
         CapArg::Name(n, _) => named(cx, n),
         CapArg::Region(r, which, _) => {
@@ -109,7 +109,7 @@ fn found(cx: &mut Cx, c: &CapArg) -> Option<Given> with Alloc, Panic, Report {
 
 // Whether the owner `c` names, if it names one, has its region still; reported where it has not
 // (R-Owner clause 2).
-pub fn has(cx: &mut Cx, c: &CapArg) -> Bool with Alloc, Panic, Report {
+pub fn has(cx: &mut Cx, c: &CapArg) -> Bool with Checking {
     let CapArg::Region(r, _, _) = c else { return true };
     let r = cx.names.of(r.as_bytes());
     let Some(Bound::Local(l)) = cx.lookup(r) else { return true };
@@ -120,14 +120,14 @@ pub fn has(cx: &mut Cx, c: &CapArg) -> Bool with Alloc, Panic, Report {
 }
 
 // The same of the owner `l`.
-pub fn keeps(cx: &Cx, l: LocalId) -> Bool with Alloc, Panic, Report {
+pub fn keeps(cx: &Cx, l: LocalId) -> Bool with Checking {
     if cx.here.dead || !cx.here.flow.is_gone(l) { return true };
     tells(Rule::Owner, cx.at, || say_escape::ownerless(cx, l));
     false
 }
 
 // The capabilities `cs` are used once every operand is made, one of which may have ended an owner.
-pub fn reused(cx: &mut Cx, cs: &Buf<CapArg>) with Alloc, Panic, Report {
+pub fn reused(cx: &mut Cx, cs: &Buf<CapArg>) with Checking {
     let was = cx.at;
     for c in cs {
         cx.at = place_of(cx, c);
@@ -137,7 +137,7 @@ pub fn reused(cx: &mut Cx, cs: &Buf<CapArg>) with Alloc, Panic, Report {
 }
 
 // The capability called `n`, as `given` finds it.
-pub fn named(cx: &mut Cx, n: &String) -> Option<Given> with Alloc, Panic, Report {
+pub fn named(cx: &mut Cx, n: &String) -> Option<Given> with Checking {
     let n = cx.names.of(n.as_bytes());
     match cx.lookup(n) {
         Some(Bound::Cap(c)) => {
@@ -162,7 +162,7 @@ pub fn named(cx: &mut Cx, n: &String) -> Option<Given> with Alloc, Panic, Report
 }
 
 // The capabilities of a whole list; `None` where one of them is not known.
-pub fn given_all(cx: &mut Cx, cs: &Buf<CapArg>) -> Option<Buf<Given>> with Alloc, Panic, Report {
+pub fn given_all(cx: &mut Cx, cs: &Buf<CapArg>) -> Option<Buf<Given>> with Checking {
     let out: Buf<Given> = Buf::new();
     for c in cs { out.push(given(cx, c)?) };
     Some(out)
@@ -263,7 +263,7 @@ pub fn signature(
     targs: List<TyId>,
     served: Region,
     what: Whom,
-) -> Use with Alloc, Panic, Report {
+) -> Use with Checking {
     declared(cx, Whose::Declared, ps, targs, served, what)
 }
 
@@ -274,7 +274,7 @@ pub fn installed(
     targs: List<TyId>,
     served: Region,
     what: Whom,
-) -> Use with Alloc, Panic, Report {
+) -> Use with Checking {
     declared(cx, Whose::Installed, ps, targs, served, what)
 }
 
@@ -285,7 +285,7 @@ fn declared(
     targs: List<TyId>,
     served: Region,
     what: Whom,
-) -> Use with Alloc, Panic, Report {
+) -> Use with Checking {
     let fit = instantiable_in(cx, ps, targs, served, what);
     let known = if fit { Known::All } else { Known::Nothing };
     if known is Known::All {
@@ -408,7 +408,7 @@ impl Use {
     }
 
     // `by` gives region `to` for `r`: reported where another was given before (R-Home clause 4).
-    fn fix(&mut self, cx: &Cx, r: Region, to: Region, by: By) with Alloc, Panic, Report {
+    fn fix(&mut self, cx: &Cx, r: Region, to: Region, by: By) with Checking {
         let Some(i) = self.slots.iter().position(|s| s.of == r) else { return };
         let s = self.slots[i];
         if to == UNKNOWN {
@@ -475,11 +475,7 @@ impl Use {
     // Takes the capabilities `got` for the parameters `ps`: as many, each of its parameter's effect
     // at the same arguments up to regions (W-Arity, W-Cap clause 3), and fixes the regions they
     // serve and name.
-    pub fn caps(&mut self, cx: &mut Cx, ps: &[Option<CapTy>], got: &[Given]) with
-        Alloc,
-        Panic,
-        Report,
-    {
+    pub fn caps(&mut self, cx: &mut Cx, ps: &[Option<CapTy>], got: &[Given]) with Checking {
         if self.known is Known::Nothing { return };
         let matched = self.matched(cx, ps, got);
         if !matched && !(self.whose is Whose::Written) {
@@ -499,11 +495,7 @@ impl Use {
         }
     }
 
-    fn matched(&self, cx: &mut Cx, ps: &[Option<CapTy>], got: &[Given]) -> Bool with
-        Alloc,
-        Panic,
-        Report,
-    {
+    fn matched(&self, cx: &mut Cx, ps: &[Option<CapTy>], got: &[Given]) -> Bool with Checking {
         if ps.len() != got.len() {
             tells(
                 Rule::Arity,
@@ -526,7 +518,7 @@ impl Use {
     }
 
     // Reports `g`, given for `p`, the parameter at `i`.
-    fn mistaken(&self, cx: &mut Cx, i: usize, p: CapTy, g: Given) with Alloc, Panic, Report {
+    fn mistaken(&self, cx: &mut Cx, i: usize, p: CapTy, g: Given) with Checking {
         let wanted = EffectAt { effect: p.effect, args: cx.types.all_at(p.args, &self.inst) };
         let cx = &*cx;
         tells(
@@ -553,7 +545,7 @@ impl Use {
 
     // A capability serving `to`, for a parameter serving `r`: a region the use does not fix is
     // served by itself alone (R-Home clause 5).
-    fn serve(&mut self, cx: &Cx, r: Region, to: Region, by: By) with Alloc, Panic, Report {
+    fn serve(&mut self, cx: &Cx, r: Region, to: Region, by: By) with Checking {
         // A parameter's `home` is that of what its `drops` use destroys (W-Type clause 2).
         let home = self.inst.region(r) is Region::Home;
         if self.slots.iter().any(|s| s.of == r) {
@@ -592,7 +584,7 @@ impl Use {
         ps: &[TyId],
         es: &Buf<Expr>,
         to: &[Handed],
-    ) -> Buf<TyId> with Alloc, Panic, Report, Refuse {
+    ) -> Buf<TyId> with Checking, Refuse {
         if ps.len() != es.len() {
             tells(Rule::Arity, cx.at, || {
                 let s = if ps.len() == 1 { "" } else { "s" };
@@ -642,7 +634,7 @@ impl Use {
 
     // Ends what the use fixes: a `_` nothing fixed is its ambient region, whatever its result is
     // wanted at, and each capability is then of its parameter's instance exactly (W-Cap clause 4).
-    fn settle(&mut self, cx: &mut Cx) with Alloc, Panic, Report {
+    fn settle(&mut self, cx: &mut Cx) with Checking {
         for i in 0..self.slots.len() {
             if self.slots[i].of == Region::Ambient && !self.slots[i].fixed {
                 self.put(Region::Ambient, cx.here.ambient);
@@ -663,7 +655,7 @@ impl Use {
     }
 
     // Fixes what type `p` of the signature names by what type `got` has there.
-    fn pair(&mut self, cx: &mut Cx, p: TyId, got: TyId, by: By) with Alloc, Panic, Report {
+    fn pair(&mut self, cx: &mut Cx, p: TyId, got: TyId, by: By) with Checking {
         let met = Met { regions: Buf::new(), params: Buf::new() };
         meet(&cx.types, p, got, false, &mut met);
         for &(r, to) in &met.regions { self.fix(cx, r, to, by) };

@@ -16,7 +16,7 @@ use check::origin;
 use check::origin::{NONE, ValId, is_local};
 use check::prove;
 use check::repoint;
-use check::report::{Report, Rule, told};
+use check::report::{Checking, Report, Rule, told};
 use check::say_dyn;
 use check::show;
 use check::row;
@@ -29,7 +29,7 @@ use place::{NOWHERE, either};
 use refuse::{Refuse};
 
 // A closure literal, handed `to`: it moves locals only into a task (R-Held clause 4).
-pub fn closure(cx: &mut Cx, c: &Closure, to: Handed) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn closure(cx: &mut Cx, c: &Closure, to: Handed) -> TyId with Checking, Refuse {
     if !(to is Handed::Task) { mismoved(c) };
     let sig = judged(cx, c, true);
     cx.types.of(Ty::Fn(sig))
@@ -48,12 +48,7 @@ fn mismoved(c: &Closure) with Alloc, Report {
 }
 
 // `dyn[c] [mut] [&] |…| -> T { … }`.
-pub fn boxed(cx: &mut Cx, d: &DynExpr, _want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn boxed(cx: &mut Cx, d: &DynExpr, _want: Option<TyId>) -> TyId with Checking, Refuse {
     // The parser boxes only closure literals.
     let Expr::Closure(c) = bare(&d.closure) else { return ERROR };
     let Some(g) = given(cx, &d.cap) else { return ERROR };
@@ -71,12 +66,13 @@ pub fn boxed(cx: &mut Cx, d: &DynExpr, _want: Option<TyId>) -> TyId with
     let code = cx.row.next().1;
     mismoved(c);
     let sig = judged(cx, c, false);
+    let behind = prove::made_behind(cx);
     cx.dyns.push(Boxed_ { unit: cx.row.unit(), code, line: cx.at, sig });
     let Some(b) = replace(&mut cx.here.boxing, outer) else { return ERROR };
     let ret = cx.types.fn_of(sig).ret;
     let at = cx.at;
     for &r in &b.reaches { tells(Rule::Dyn, at, || say_dyn::reaches(cx, r)) };
-    if b.writes && !(d.mutability is Mutability::Mut) {
+    if (b.writes || behind) && !(d.mutability is Mutability::Mut) {
         tells(Rule::Dyn, at, || say_dyn::writes())
     };
     if cx.borrows(ret) { tells(Rule::Dyn, at, || say_dyn::answers(cx, ret)) };
@@ -100,7 +96,7 @@ pub fn boxed(cx: &mut Cx, d: &DynExpr, _want: Option<TyId>) -> TyId with
 }
 
 // The signature `c` writes, its body judged against it.
-fn judged(cx: &mut Cx, c: &Closure, portable: Bool) -> FnTyId with Alloc, Panic, Report, Refuse {
+fn judged(cx: &mut Cx, c: &Closure, portable: Bool) -> FnTyId with Checking, Refuse {
     let line = cx.at;
     let caps: Buf<Option<CapTy>> = Buf::new();
     cx.binds(&c.rparams);
@@ -140,12 +136,7 @@ fn judged(cx: &mut Cx, c: &Closure, portable: Bool) -> FnTyId with Alloc, Panic,
 
 // Judges the body of `c`, whose binders are each a region of its own there. `caps` are its
 // capabilities as `sig` has them, `None` for one whose effect is unknown.
-fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with Checking, Refuse {
     let line = cx.at;
     // What the closure around holds by reference is not its to give (W-Move clause 3).
     let kept: Buf<Name> = Buf::new();
@@ -168,8 +159,7 @@ fn body(cx: &mut Cx, c: &Closure, sig: FnTyId, caps: &Buf<Option<CapTy>>) with
     // It runs any number of times, and moves nothing of the code it is written in.
     let (path, late) = (flow::fork(cx), cx.here.late.len());
     let made = prove::makes(cx);
-    let to = cx.here.naming.take();
-    repoint::opens(cx, c, to);
+    repoint::opens(cx, c);
     cx.here.dead = false;
     let outer = cx.row.enters(line);
     // It runs where it is called, which an `unsafe` block around it says nothing of (R-UnsafeScope).
@@ -263,7 +253,7 @@ fn moved(
     kept: &Buf<Name>,
     owed: &mut Buf<LocalId>,
     ended: &mut Buf<LocalId>,
-) with Alloc, Panic, Report, Refuse {
+) with Checking, Refuse {
     let n = cx.names.of(m.name.as_bytes());
     let Some(Bound::Local(l)) = cx.lookup(n) else {
         tells(Rule::Name, cx.at, || told(f"`{m.name}` in a `move(…)` list names no local"));
@@ -295,12 +285,7 @@ fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 
 // Judges `g`, the guard of an `on_abort`, which runs where the path is cut and so ends none itself:
 // what it does to the code around it. `whole`: where that expression is; `of`: what it guards.
-pub fn guard(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Guarded with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn guard(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Guarded with Checking, Refuse {
     let (before, inner) = (cx.here.flow.clone(), cx.locals.len());
     let outer = replace(&mut cx.here.named, Some(Buf::new()));
     let at = if let Guard::Block(b) = g { b.line } else { NOWHERE };
@@ -319,12 +304,7 @@ pub fn guard(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Guarded with
 }
 
 // Judges the code of `g` on the path an abort takes: what is held past it, if that is reached.
-fn runs(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Option<Flow> with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn runs(cx: &mut Cx, g: &Guard, whole: u32, of: u32) -> Option<Flow> with Checking, Refuse {
     match g {
         Guard::Block(b) => {
             let (around, late) = (flow::fork(cx), cx.here.late.len());
@@ -420,7 +400,7 @@ fn tail(cx: &mut Cx, b: &Block) -> Code with Alloc, Panic {
 // Reports `e`, of type `t`, where it is handed on or kept as a `fn` value whose code nothing names;
 // `kept` in the field or variant so named, where a callback's is not known either (W-FnValue clauses 2
 // and 3).
-pub fn passed(cx: &mut Cx, e: &Expr, t: TyId, kept: Option<Name>) with Alloc, Panic, Report {
+pub fn passed(cx: &mut Cx, e: &Expr, t: TyId, kept: Option<Name>) with Checking {
     if !(cx.ty(t) is Ty::Fn(_)) { return };
     let code = code_of(cx, e);
     if !(code is Code::None || kept.is_some() && !(code is Code::Literal)) { return };

@@ -10,7 +10,8 @@ use builtin::{Op};
 use check::cx::{Cx, LocalId, Source};
 use check::excl;
 use check::excl::{Lending, Loan, meets};
-use check::meets::{Meet, OWN, Whose};
+use check::meets;
+use check::meets::{Hold, Meet, OWN, Whose};
 use check::origin::{Act, Callee, Called, InstId, NONE, ValId, is_local};
 use check::path::{SELF};
 use check::quote::{AT_CALL, ByForm, Operand, Part, Quoted, Site, lent, operand, quote, quote_at};
@@ -790,17 +791,23 @@ pub fn hands_closure() -> Told with Alloc {
     )
 }
 
-// A closure is handed on, whose holder may make an owner over an instance the closure holds a loan of.
-pub fn held_by_holder() -> Told with Alloc {
+// A closure is handed on by row `at`, and holds what `m` has of a capability around it where what its holder
+// supplies runs.
+pub fn held_by_holder(cx: &Cx, m: Meet, at: u32, unseen: Bool) -> Told with Alloc, Panic {
+    let under = if m.by is meets::By::Beside(_) {
+        "enters one of its own capability parameters"
+    } else {
+        "runs the backing of an owner it is handed"
+    };
     told(
-        "this closure holds a loan of the state of a capability it captures where the backing of an owner it is handed runs, and its holder is given that capability, or one that enters it: the owner it hands the closure may be over it",
+        f"this closure holds {hold(m.how)} a capability it captures where it {under}, and what {holder(cx, at)} supplies there may be made over what it was given, which {enters(unseen)}",
     )
 }
 
-// A closure is handed on that holds a borrow of what its holder calls it with, where that may be entered.
-pub fn holds_own() -> Told with Alloc {
+// The same of what its holder calls it with, where that may be entered.
+pub fn holds_own(cx: &Cx, m: Meet, at: u32, unseen: Bool) -> Told with Alloc, Panic {
     told(
-        "this closure holds a loan of the state of one of its capability parameters where it may enter another instance, and its holder may call it with that instance, or with one made over it",
+        f"this closure holds {hold(m.how)} one of its capability parameters where it {enters(unseen)}, and {holder(cx, at)} may call it with that instance, or one made over it, there",
     )
 }
 
@@ -864,26 +871,85 @@ pub fn holds(cx: &Cx, i: InstId, op: name::Name, k: usize) -> Told with Alloc, P
     )
 }
 
-// The code of `w`, called here, borrows the state of an instance it is given where it may enter that, as
-// it notes in `m`; `backing`: by an owner's backing that runs there.
-pub fn clashes(cx: &Cx, w: Whose, m: Meet, backing: Bool) -> Told with Alloc, Panic {
+// What is held of a capability.
+fn hold(how: Hold) -> Str {
+    match how {
+        Receiver => "the receiver of",
+        Reach => "a loan of the state of",
+        Lent | Given => "a borrow of the state of",
+    }
+}
+
+// What code run there may do to the instance; `unseen`: by a callback that the perform handed the clause.
+pub fn enters(unseen: Bool) -> Str {
+    if !unseen { return "may enter that instance" };
+    "may run a callback argument of this clause, which may enter that instance where the perform handing it cannot check it"
+}
+
+// What is handed a closure by the call in row `at`.
+fn holder(cx: &Cx, at: u32) -> String with Alloc, Panic {
+    let Calls(k) = cx.here.trace.rows[usize::from(at)].act else { return text(f"its holder") };
+    match cx.here.trace.calls[usize::from(k)].what {
+        Fn(f) => text(f"`{show::text(cx, cx.prog.fun(f).name)}`"),
+        Callee::Op(i, o) => text(f"`{instance(cx, i)}.{show::text(cx, o)}`"),
+        _ => text(f"its holder"),
+    }
+}
+
+// Closure `b`, called by name here, holds what `m` has of a capability where it runs that; `backing` as in
+// `clashes`.
+pub fn closure_clashes(
+    cx: &Cx,
+    b: usize,
+    m: Meet,
+    at: u32,
+    backing: Bool,
+    unseen: Bool,
+) -> Told with Alloc, Panic {
+    let given = |i: u32, first: Bool| -> String {
+        let own = cx.here.trace.inner.iter().find(|x| x.0.0 == i && x.1 == b);
+        let Some(x) = own else { return text(f"captured capability `{instance(cx, InstId(i))}`") };
+        let who = if first { "the capability supplied for its" } else { "the one supplied for" };
+        text(f"{who} parameter {x.2 +| 1}")
+    };
+    let line = cx.here.trace.rows[usize::from(at)].line;
+    let held = text(f"`{quote(Part::Callee, line)}` holds {hold(m.how)} {given(m.of, true)}");
+    match m.by {
+        Beside(i) => told(f"{held}, where it may enter {given(i, false)}: {one_is(backing)}"),
+        Called(k) => {
+            let g = show::local(cx, LocalId(k));
+            told(f"{held} across a call of `{g}`, and the closure supplied for it {enters(unseen)}")
+        },
+        _ => told(
+            f"{held} where the backing of an owner an argument brings runs, which {enters(unseen)}",
+        ),
+    }
+}
+
+// How entering one capability enters another.
+fn one_is(backing: Bool) -> Str {
+    if backing {
+        "entering the latter runs a backing that enters the former"
+    } else {
+        "one is the other, or among the capabilities the other was given"
+    }
+}
+
+// The code of `w`, called here, holds what `m` has of an instance it is given where it may enter that;
+// `backing`: by an owner's backing that runs there.
+pub fn clashes(cx: &Cx, w: Whose, m: Meet, backing: Bool, unseen: Bool) -> Told with Alloc, Panic {
     let who = match w {
         Fn(f) => text(f"`{show::text(cx, cx.prog.fun(f).name)}`"),
         Handler(h) => text(f"a clause or `finally` of `{show::text(cx, cx.prog.handler(h).name)}`"),
         Glue(d) => text(f"`{show::text(cx, cx.prog.data(d).name)}`"),
     };
     let held = text(
-        f"{who} holds a borrow of the state of the capability supplied for its parameter {m.of +| 1}",
+        f"{who} holds {hold(m.how)} the capability supplied for its parameter {m.of +| 1}",
     );
     match m.by {
-        Cap(j) => {
-            let why = if backing {
-                "entering the latter runs a backing that enters the former"
-            } else {
-                "one is the other, or among the capabilities the other was given"
-            };
-            told(f"{held}, where it may enter the one supplied for parameter {j +| 1}: {why}")
-        },
+        Cap(j) => told(
+            f"{held}, where it may enter the one supplied for parameter {j +| 1}: {one_is(backing)}",
+        ),
         Callback(j) => {
             let name = if let Fn(f) = w {
                 rows(&cx.prog.params, cx.prog.fun(f).params).get(usize::from(j)).map(|p| p.name)
@@ -891,9 +957,7 @@ pub fn clashes(cx: &Cx, w: Whose, m: Meet, backing: Bool) -> Told with Alloc, Pa
                 None
             };
             let g = show::text(cx, name ?? name::NONE);
-            told(
-                f"{held} across a call of `{g}`, and the closure supplied for it may enter that instance",
-            )
+            told(f"{held} across a call of `{g}`, and the closure supplied for it {enters(unseen)}")
         },
         Beside(_) | Taken(_) | Called(_) | Given(_, _) => told(
             f"{held}, where another of its capabilities may enter that instance",

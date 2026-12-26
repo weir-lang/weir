@@ -15,12 +15,14 @@ use std::string::{String};
 use ast::{Kind};
 use check::cx::{Awaited, CapId, Cx, Local, LocalId};
 use check::decl::{HandlerId};
+use check::envelope::{called};
 use check::flow;
 use check::flow::{At, Flow};
 use check::kind::{Owns};
 use check::numbers::{Renumber, To};
 use check::origin;
-use check::report::{Report, Rule, Spot, Told};
+use check::prove;
+use check::report::{Checking, Rule, Spot, Told};
 use check::row;
 use check::row::{Aborts, By, Did, Follow, supplies_of};
 use check::say_cap::{binds};
@@ -53,6 +55,8 @@ enum Needs: forget copy {
     Meets(Acts, usize, usize),
     // The same, to the `with` of `.1`.
     To(Acts, CapId),
+    // None of these past that: the code they are guarded by then runs nowhere, and is judged where it is.
+    Idle(Acts, usize),
 }
 
 // An abort at `of` to the `with` of `to` leaves `local` ended, or not yet set, where the path past the
@@ -79,7 +83,7 @@ impl Renumber for Needs {
     fn renumber(&mut self, to: To) with Panic {
         match self {
             Needs::None => (),
-            Needs::Past(of, _) | Needs::To(of, _) => of.renumber(to),
+            Needs::Past(of, _) | Needs::To(of, _) | Needs::Idle(of, _) => of.renumber(to),
             Needs::Meets(of, _, with_) => {
                 of.renumber(to);
                 *with_ += to.at.acts
@@ -151,26 +155,19 @@ pub struct Guarded {
     fills: Buf<(LocalId, At)>,
     // Whether it ends the path, as a call that never returns does.
     halts: Bool,
-    met: Option<Met>,
+    // What is known once it ran, where it goes on.
+    pub after: Option<Truths>,
+    // Whether what it does asks for facts, or changes them, and where the aborts it runs at start.
+    pub proves: Bool,
+    met: Buf<Met>,
 }
 
-// What takes an abort.
-pub enum Taker: forget copy {
-    // The code, to the `with` of this.
-    Code(CapId),
-    // A callback parameter, which may.
-    Callback(LocalId),
-    // Calls that may.
-    Calls,
-}
-
-impl Eq for Taker = DeriveEq;
-
-// What is known where aborts meet a guard: on every path of those the code takes, or, where there is
-// none, of those that `by` may take.
+// An abort that a guard runs at, and what is known where it does.
 pub struct Met {
+    of: Option<Acts>,
     pub known: Truths,
-    pub by: Taker,
+    // The callback parameter that takes it.
+    pub by: Option<LocalId>,
 }
 
 impl Guarded {
@@ -191,7 +188,9 @@ impl Guarded {
             finds: false,
             fills: Buf::new(),
             halts: after.is_none(),
-            met: None,
+            after: None,
+            proves: false,
+            met: Buf::new(),
         };
         let f = after ?? return g;
         for &l in &g.named { if f.known(l) is At::Gone { g.ends.push(l) } };
@@ -199,6 +198,7 @@ impl Guarded {
             let is = f.known(l);
             if !(is is At::Gone) && is != before.known(l) { g.fills.push((l, is)) }
         };
+        g.after = Some(f.into_truths());
         g
     }
 }
@@ -277,17 +277,21 @@ pub fn is_guarded(cx: &Cx) -> Bool {
     cx.here.body.frames.last().is_some_and(|f| f.is is Is::Guard(_))
 }
 
+// Whether a guard or a `with` of its body is around the code.
+pub fn is_framed(cx: &Cx) -> Bool {
+    !cx.here.body.frames.is_empty()
+}
+
 // How many `with`s of this body are around the code.
 pub fn withs(cx: &Cx) -> usize {
     cx.here.body.frames.iter().filter(|f| f.is is Is::With(_, _, _)).count()
 }
 
-// Leaves a guarded expression: what its guard ends must be there still (W-GuardMoved). What is known
-// where the guard runs, if an abort was met; and what was gone before the expression, where each abort
-// found it there again.
-pub fn unguards(cx: &mut Cx) -> (Option<Met>, Buf<LocalId>) with Alloc, Panic {
+// Leaves a guarded expression: what its guard ends must be there still (W-GuardMoved). The aborts it runs
+// at; and what was gone before the expression, where each abort found it there again.
+pub fn unguards(cx: &mut Cx) -> (Buf<Met>, Buf<LocalId>) with Alloc, Panic {
     let Some(Frame { is: Is::Guard(g), .. }) = cx.here.body.frames.pop() else {
-        return (None, Buf::new())
+        return (Buf::new(), Buf::new())
     };
     cx.here.trace.guards -= 1;
     for &l in &g.ends {
@@ -300,33 +304,61 @@ pub fn unguards(cx: &mut Cx) -> (Option<Met>, Buf<LocalId>) with Alloc, Panic {
     (met, if finds && !misses { lost } else { Buf::new() })
 }
 
-// `by` takes an abort here: the innermost guard around runs on what is known here (R-OnAbort clause
-// 7). One further out runs after it, on what it leaves, which is not followed.
-pub fn aborts(cx: &mut Cx, by: Taker) with Alloc, Panic {
-    if cx.here.dead || cx.here.body.cleans is Some(_) { return };
-    if let Taker::Callback(l) = by { if cx.here.calm.contains(&l) { return } };
-    let to = if let Taker::Code(c) = by { Some(c) } else { None };
-    let frames = replace(&mut cx.here.body.frames, Buf::new());
-    let i = frames.len();
+// Whether rule `r` asks for facts, which a guard has where each abort finds it (R-OnAbort clause 7).
+pub fn is_proof(r: Rule) -> Bool {
+    r is Rule::EntryFact | Rule::OverflowFact | Rule::EnsureFact
+}
+
+// The guard just left ran at abort `m`, whose path goes on with what it leaves known: the `with`s it
+// crosses end there, and the next guard that asks for facts has it.
+pub fn passes(cx: &mut Cx, m: Met) with Alloc, Panic {
+    let i = cx.here.body.frames.len();
     while 0 < i {
         i -= 1;
-        match &mut frames[i].is {
-            Is::With(c, ends, _) => if ends.is_some() || to == Some(*c) { break },
+        // One that asks for none ends values.
+        let ends = if let Is::Guard(g) = &cx.here.body.frames[i].is { !g.proves } else { false };
+        if ends {
+            prove::hides(cx, &mut m.known);
+            continue
+        };
+        match &mut cx.here.body.frames[i].is {
+            Is::With(_, _, exits) => {
+                let k = exits.iter().rposition(|e| m.of == Some(e.of)) ?? continue;
+                exits[k].at.truths = m.known.clone()
+            },
             Is::Guard(g) => {
-                let here = &cx.here.flow.truths;
-                match &mut g.met {
-                    Some(m) if (m.by is Taker::Code(_)) == to.is_some() => {
-                        m.known.meet(here);
-                        if m.by != by && to.is_none() { m.by = Taker::Calls }
+                match g.met.iter().rposition(|h| h.of == m.of) {
+                    Some(k) => {
+                        let Met { known, .. } = m;
+                        g.met[k].known = known
                     },
-                    Some(m) if m.by is Taker::Code(_) => (),
-                    _ => g.met = Some(Met { known: here.clone(), by }),
+                    None => g.met.push(m),
                 };
-                break
+                return
             },
         }
+    }
+}
+
+// What the guard just left does not prove at abort `m`.
+pub fn unproved(cx: &mut Cx, m: &Met, found: &[Late]) with Alloc, Panic {
+    let n = cx.caps.len();
+    for &late in found { keep(cx, needs(m.of, n), late) }
+}
+
+// The same where the guard is, if no abort of the acts from `from` on runs it.
+pub fn idles(cx: &mut Cx, from: usize, late: Late) with Alloc, Panic {
+    let of = Acts { unit: cx.row.unit(), from, to: cx.row.next_act() };
+    keep(cx, Needs::Idle(of, cx.caps.len()), late)
+}
+
+// The facts that guards judged since `m` do not prove, wherever they run.
+pub fn unproved_since(cx: &Cx, m: usize) -> Buf<Late> with Alloc, Panic {
+    let out: Buf<Late> = Buf::new();
+    for e in &cx.here.edged[m..] {
+        if is_proof(e.late.rule) && !(e.needs is Needs::Idle(_, _)) { out.push(e.late) }
     };
-    cx.here.body.frames = frames
+    out
 }
 
 // A path followed out of the code: where it is, and what it broke so far.
@@ -514,6 +546,11 @@ fn follow(cx: &mut Cx, of: Option<Acts>, sets: &[LocalId]) with Alloc, Panic {
     let (scope, pending) = (cx.scope(), cx.here.body.pending.len());
     // How many capabilities are around what the path has left.
     let around = cx.caps.len();
+    // Whether a guard that asks for facts was met: what is known past it is told once it is judged
+    // (`passes`).
+    let met = false;
+    // The `with`s that the path has left, where the edges are asked for.
+    let left: Buf<u32> = Buf::new();
     let i = frames.len();
     while past < i {
         i -= 1;
@@ -523,9 +560,30 @@ fn follow(cx: &mut Cx, of: Option<Acts>, sets: &[LocalId]) with Alloc, Panic {
         pending = f.pending;
         if let (Some(v), false) = (&mut cx.visited, p.over) {
             v.insert((cx.at, f.at));
+            // A clause that cancels what it was given and then aborts does so from its `with`, the
+            // body's cleanup run.
+            if f.is is Is::With(_, _, _) { left.push(f.at) };
+            for &w in &left {
+                v.insert((w, f.at));
+            }
         };
         match &mut f.is {
-            Is::Guard(g) => runs(cx, &mut p, g),
+            Is::Guard(g) => {
+                if g.proves && !met && !p.over {
+                    let by = if let Some(Did::Callback(l)) = of.map(|a| cx.row.act(a.from).did) {
+                        Some(l)
+                    } else {
+                        None
+                    };
+                    // One that takes no abort runs none.
+                    if !by.is_some_and(|l| cx.here.calm.contains(&l)) {
+                        g.met.push(Met { of, known: p.at.truths.clone(), by });
+                        met = true
+                    }
+                };
+                if !g.proves { prove::hides(cx, &mut p.at.truths) };
+                runs(cx, &mut p, g)
+            },
             Is::With(c, ends, exits) => {
                 around = usize::from(c.0);
                 let Some(a) = of else { continue };
@@ -622,6 +680,12 @@ pub fn exits(cx: &mut Cx, sure: &[usize]) with Alloc, Panic {
         return
     };
     if exits.is_empty() { return };
+    // Its clauses and its `finally` wrote on those paths too, before what is around it has them.
+    for e in &mut exits {
+        if prove::exits_from(cx, to, &mut e.at.truths) {
+            passes(cx, Met { of: Some(e.of), known: e.at.truths.clone(), by: None })
+        }
+    };
     let ls = cx.locals_in(0, scope);
     for &(_, l) in &cx.here.fields { ls.push(l) };
     let j = Join {
@@ -765,7 +829,7 @@ pub fn broken(cx: &Cx) -> Buf<Broken> with Alloc {
         let (a, meets) = match e.needs {
             None => continue,
             // It goes no further than that `with`, whose own code takes it.
-            To(_, _) => continue,
+            To(_, _) | Idle(_, _) => continue,
             Past(a, _) => (a, None),
             Meets(a, _, i) => (a, Some(i)),
         };
@@ -780,8 +844,10 @@ pub fn blamed(cx: &Cx, f: &Follow) -> Buf<(usize, u32, Name, usize)> with Alloc,
     let out: Buf<(usize, u32, Name, usize)> = Buf::new();
     let last: Option<(usize, usize)> = None;
     for e in &cx.edged, k in 0.. {
+        // What a guard does not prove is its own to say, whatever a bound rules out.
+        if is_proof(e.late.rule) { continue };
         let (of, by) = match e.needs {
-            None | To(_, _) => continue,
+            None | To(_, _) | Idle(_, _) => continue,
             Past(of, _) => {
                 // The faults of one act are kept together.
                 if let Some((from, at)) = last {
@@ -816,7 +882,7 @@ pub fn fault(cx: &Cx, f: &Follow, i: usize) -> (Late, Told) with Alloc, Panic {
     let by = match e.needs {
         Past(of, _) => doer(cx, f, of.from, NOWHERE),
         Meets(_, _, i) => doer(cx, f, i, e.late.at),
-        None | To(_, _) => Doer::None,
+        None | To(_, _) | Idle(_, _) => Doer::None,
     };
     (e.late, e.late.words(cx, locals(cx, e.unit), by))
 }
@@ -825,6 +891,7 @@ pub fn fault(cx: &Cx, f: &Follow, i: usize) -> (Late, Told) with Alloc, Panic {
 pub fn faults_at(cx: &Cx, at: usize) -> Buf<usize> with Alloc, Panic {
     let out: Buf<usize> = Buf::new();
     for e in &cx.edged, i in 0usize.. {
+        if is_proof(e.late.rule) { continue };
         if let Past(of, _) = e.needs { if of.from <= at && at < of.to { out.push(i) } }
     };
     out
@@ -864,11 +931,30 @@ pub fn cut(cx: &Cx, f: &Follow, i: usize) -> Option<(usize, usize)> with Panic {
 }
 
 // Reports what each abort breaks, for those that some act takes.
-pub fn aborted(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
+pub fn aborted(cx: &mut Cx, f: &Follow) with Checking {
     // The faults of one act are kept together.
     let last: Option<(usize, Aborts, Option<u32>)> = None;
+    // The facts said to lack, each once for however many aborts.
+    let lacks: Buf<(Rule, u32)> = Buf::new();
     for i in 0..cx.edged.len() {
         let e = cx.edged[i];
+        if is_proof(e.late.rule) {
+            let at = (e.late.rule, e.late.at);
+            if lacks.contains(&at) { continue };
+            let is = match e.needs {
+                Past(of, n) => leaves_by(cx, f, of, n),
+                // An abort of a callback runs it where that is called.
+                Idle(of, n) => {
+                    called(f, of.unit, of.from, of.to).is_empty() && !leaves_by(cx, f, of, n)
+                },
+                _ => true,
+            };
+            if is {
+                lacks.push(at);
+                e.late.told(cx, locals(cx, e.unit), Doer::None)
+            };
+            continue
+        };
         let (of, n) = match e.needs {
             Needs::None => {
                 e.late.told(cx, locals(cx, e.unit), Doer::Abort);
@@ -880,7 +966,7 @@ pub fn aborted(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
                 };
                 continue
             },
-            Past(of, n) | Meets(of, n, _) => (of, n),
+            Past(of, n) | Meets(of, n, _) | Idle(of, n) => (of, n),
         };
         let known = if let Some((from, _, _)) = &last { *from == of.from } else { false };
         if !known {
@@ -916,6 +1002,12 @@ pub fn aborted(cx: &mut Cx, f: &Follow) with Alloc, Panic, Report {
     for j in &cx.joins { joined(cx, f, j) }
 }
 
+// Whether an abort of the acts `of` may go past the `with`s of all but the first `n` capabilities.
+fn leaves_by(cx: &Cx, f: &Follow, of: Acts, n: usize) -> Bool with Alloc, Panic {
+    let a = f.aborts_of(cx, of.unit, of.from, of.to);
+    a.may_leave() || a.to.iter().any(|c| usize::from(c.0) < n)
+}
+
 // What takes the abort of act `i`; of a `with`, that at `across` leaves it.
 fn doer(cx: &Cx, f: &Follow, i: usize, across: u32) -> Doer with Panic {
     match f.act(i).did {
@@ -935,7 +1027,7 @@ fn locals(cx: &Cx, u: usize) -> &[Local] with Panic {
 
 // Joins the paths of `j` that some act takes, each where it aborts, and that of the value at the
 // `with`: what one leaves owed that another ended is reported where the second comes in.
-fn joined(cx: &Cx, f: &Follow, j: &Join) with Alloc, Panic, Report {
+fn joined(cx: &Cx, f: &Follow, j: &Join) with Checking {
     let at: Option<Buf<At>> = None;
     for c in &j.aborts {
         if !f.aborts_of(cx, c.of.unit, c.of.from, c.of.to).to.contains(&j.to) { continue };
@@ -944,11 +1036,7 @@ fn joined(cx: &Cx, f: &Follow, j: &Join) with Alloc, Panic, Report {
     if let Some(v) = &j.value { meets(cx, &mut at, v, j, j.line) }
 }
 
-fn meets(cx: &Cx, at: &mut Option<Buf<At>>, next: &Buf<At>, j: &Join, line: u32) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn meets(cx: &Cx, at: &mut Option<Buf<At>>, next: &Buf<At>, j: &Join, line: u32) with Checking {
     let Some(on) = at else {
         *at = Some(next.clone());
         return

@@ -8,7 +8,7 @@ use check::decl::{EffectAt, HandlerId, Item};
 use check::nature::{Nature};
 use check::expr::{bare};
 use check::portable;
-use check::report::{Report, Rule, Told, told};
+use check::report::{Checking, Rule, Told, told};
 use check::say_bound::{asks};
 use check::supply::{Need, What};
 use check::show;
@@ -42,7 +42,7 @@ pub fn race() -> Told with Alloc {
 }
 
 // Judges where a `par` on capability `th`, named at `line`, is written (clauses 1 to 3).
-pub fn placed(cx: &mut Cx, th: Name, line: u32) with Alloc, Panic, Report {
+pub fn placed(cx: &mut Cx, th: Name, line: u32) with Checking {
     if cx.here.clause.is_none() || cx.here.depth != 0 {
         tells(
             Rule::Par,
@@ -67,7 +67,7 @@ pub fn placed(cx: &mut Cx, th: Name, line: u32) with Alloc, Panic, Report {
 
 // Judges the handler `h` of a `par`, whose branches run its code: `cross`, with a state that several
 // threads may share.
-fn runs_beside(cx: &mut Cx, h: HandlerId) with Alloc, Panic, Report {
+fn runs_beside(cx: &mut Cx, h: HandlerId) with Checking {
     let r = cx.prog.handler(h);
     for i in 0..r.caps.count() {
         let c = rows(&cx.prog.caps, r.caps)[i];
@@ -137,7 +137,7 @@ fn runs_beside(cx: &mut Cx, h: HandlerId) with Alloc, Panic, Report {
 }
 
 // Reports why the branches of a `par` of `h` may not share its state.
-fn shares(cx: &Cx, h: HandlerId, why: String) with Alloc, Panic, Report {
+fn shares(cx: &Cx, h: HandlerId, why: String) with Checking {
     tells(Rule::Par, cx.at, || state(cx, h, &why))
 }
 
@@ -192,7 +192,7 @@ pub fn is_shared(cx: &Cx, l: LocalId) -> Bool {
 }
 
 // A branch names local `l`: one from outside goes to every branch's thread (clause 4).
-pub fn names(cx: &mut Cx, l: LocalId) with Alloc, Panic, Report {
+pub fn names(cx: &mut Cx, l: LocalId) with Checking {
     let Some(b) = cx.here.beside else { return };
     if !is_shared(cx, l) { return };
     let r = cx.local_of(l);
@@ -215,7 +215,7 @@ pub fn names(cx: &mut Cx, l: LocalId) with Alloc, Panic, Report {
 }
 
 // A branch names capability `c`, whose token then goes to every branch's thread.
-pub fn performs(cx: &mut Cx, c: CapId) with Alloc, Panic, Report {
+pub fn performs(cx: &mut Cx, c: CapId) with Checking {
     let Some(b) = cx.here.beside else { return };
     if b.caps <= usize::from(c.0) { return };
     let Source::Installed(h) = cx.cap_of(c).from else { return };
@@ -244,7 +244,7 @@ pub fn performs(cx: &mut Cx, c: CapId) with Alloc, Panic, Report {
 }
 
 // A branch resumes or cancels a continuation, which another thread may have captured (clause 7).
-pub fn resumes(cx: &Cx) with Alloc, Panic, Report {
+pub fn resumes(cx: &Cx) with Checking {
     let Some(b) = cx.here.beside else { return };
     let Self_::State(h, _) = cx.here.self_ else { return };
     if !(cx.prog.handler(h).policy is Policy::Strict) {
@@ -260,14 +260,14 @@ pub fn resumes(cx: &Cx) with Alloc, Panic, Report {
 
 // A branch writes the place `p`, which starts at local `root`: nothing another branch reaches
 // (clause 5).
-pub fn writes(cx: &mut Cx, p: &Expr, root: Option<LocalId>) with Alloc, Panic, Report {
+pub fn writes(cx: &mut Cx, p: &Expr, root: Option<LocalId>) with Checking {
     if cx.here.beside.is_none() { return };
     let shared = if let Some(l) = root { is_shared(cx, l) } else { false };
     if shared || is_state(cx, p) { tells(Rule::Par, cx.at, || race()) }
 }
 
 // A branch fills or empties what `e` is or lends: an owner's storage, or a handle's node.
-pub fn fills(cx: &mut Cx, e: &Expr) with Alloc, Panic, Report {
+pub fn fills(cx: &mut Cx, e: &Expr) with Checking {
     let p = if let Expr::Borrow(_, p) = bare(e) { &**p } else { e };
     let root = root(cx, p);
     writes(cx, p, root)
@@ -287,7 +287,7 @@ fn root(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic {
 }
 
 // A branch calls local `l`: a callback from outside may write anything its captures reach.
-pub fn calls(cx: &Cx, l: LocalId) with Alloc, Panic, Report {
+pub fn calls(cx: &Cx, l: LocalId) with Checking {
     if !is_shared(cx, l) || !(cx.local_of(l).code is Code::Callback) { return };
     if let Ty::Fn(f) = cx.ty(cx.local_of(l).ty) {
         if !cx.types.fn_of(f).portable { tells(Rule::Par, cx.at, || race()) }

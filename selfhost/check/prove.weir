@@ -15,11 +15,13 @@ use check::entry::{ELEMENTS};
 use check::fact::{Atom, Range, Term, Value};
 use check::flow;
 use check::hands;
+use check::into::{holds_code};
+use check::kind::{Owns};
 use check::lead;
 use check::report::{Rule};
 use check::say_fact;
 use check::say_fact::{Ask, Asked, Failed, Lack, Proves};
-use check::types::{Inst, Len, STR, Ty, TyId, USIZE};
+use check::types::{ERROR, Inst, Len, ParamId, STR, Ty, TyId, USIZE};
 use check::unnamed;
 use check::unowned;
 use elab::name;
@@ -27,7 +29,7 @@ use elab::name::{Name};
 use check::terms;
 use check::aim::{Aim};
 use check::value;
-use check::value::{Paid, Place, Wrote, answered, lent, promised, reaches, wrote};
+use check::value::{Paid, Part, Place, Wrote, answers_at, lent, promised, reaches, wrote};
 use check::value::{Bounds, Read, Truths, assume, atom, constant, floor, ghost, given};
 use check::value::{below, extent_of, length, local, number, place, range, ranged, read};
 use check::value::{early, kept_early};
@@ -35,10 +37,9 @@ use check::value::{settled, sum, tail, tested, type_of, writes, written};
 use elab::wide::{Wide, ZERO};
 use table::{List, Span, put, rows};
 
-// Whether what the path's facts do not say is a fault: more may be true than is known here.
+// Whether some run takes the path: of one that none does all is true.
 fn is_judged(cx: &Cx) -> Bool {
-    let t = &cx.here.flow.truths;
-    t.is_sure() && t.facts.is_reached()
+    cx.here.flow.truths.facts.is_reached()
 }
 
 fn unproved(cx: &mut Cx, rule: Rule, words: String) with Alloc, Panic {
@@ -58,7 +59,7 @@ fn side(cx: &mut Cx, a: &Asked, t: &[u8], but: Option<(usize, &Read)>) -> Read w
     let name = &t[..end];
     let c = Wide::of(false, t[more..].parse_u64().ok() ?? 0);
     let v = match a.param(name) {
-        None => Read::Exactly(number(name.parse_u64().ok() ?? return Read::Unknown)),
+        None => Read::Exactly(number(name.parse_u64().ok() ?? return Read::Within(Bounds::none()))),
         Some((i, rest)) if rest.is_empty() => match but {
             Some((k, v)) if k == i => v.copied(),
             _ => operand(cx, a.args, i),
@@ -100,7 +101,7 @@ fn given_but(
     if let (Some((i, v)), true) = (but, t.path.len == 1) {
         let x = rows(&cx.prog.names, t.path)[0];
         if rows(&cx.prog.params, ps)[i].name == x {
-            return v.copied().plus(constant(cx, t) ?? return Read::Unknown)
+            return v.copied().plus(constant(cx, t) ?? return Read::Within(Bounds::none()))
         }
     };
     given(cx, ps, a.args, t, a.from)
@@ -131,15 +132,13 @@ pub fn entered(cx: &mut Cx, facts: Span<Fact>) with Alloc, Panic {
         let f = rows(&cx.prog.facts, facts)[i];
         if let (Exactly(a), Exactly(b)) = (own(cx, f.lhs), own(cx, f.rhs)) {
             assume(cx, atom(f.op, a, b))
-        } else {
-            cx.here.flow.truths.doubt()
         }
     }
 }
 
 // Side `t` of a fact, its path read from a name in scope.
 fn own(cx: &mut Cx, t: FactTerm) -> Read with Alloc, Panic {
-    let c = constant(cx, t) ?? return Read::Unknown;
+    let c = constant(cx, t) ?? return Read::Within(Bounds::none());
     if t.path.len == 0 { return Read::Exactly(Value::Const(c)) };
     let x = rows(&cx.prog.names, t.path)[0];
     let Some(Bound::Local(l)) = cx.lookup(x) else { return Read::Unknown };
@@ -196,6 +195,8 @@ pub fn cleans(cx: &mut Cx, l: LocalId, x: &String) with Alloc, Panic {
 enum Due: forget copy {
     // The value a term of the parameters had at entry; none where it is not read.
     Entry(Option<Value>),
+    // A term whose own fault is told.
+    Told,
     // A term of what is returned, or of its variant's payload; `long`: the length of a view or a `Str`.
     Of { of: FactTerm, long: Bool },
 }
@@ -254,7 +255,7 @@ fn due(cx: &mut Cx, t: FactTerm, subject: Name, held: TyId, to: &[(Name, Name)])
         let path = Buf::from_slice(rows(&cx.prog.names, t.path));
         if path[0] == subject {
             // One that reads no integer is the signature's fault.
-            let long = terms::answer(cx, held, &path) ?? return Due::Entry(None);
+            let long = terms::answer(cx, held, &path) ?? return Due::Told;
             return Due::Of { of: t, long }
         };
         if let Some(n) = to.iter().find(|n| n.0 == path[0]) {
@@ -262,7 +263,11 @@ fn due(cx: &mut Cx, t: FactTerm, subject: Name, held: TyId, to: &[(Name, Name)])
             t.path = put(&mut cx.prog.names, &path)
         }
     };
-    let Exactly(v) = own(cx, t) else { return Due::Entry(None) };
+    let v = match own(cx, t) {
+        Exactly(v) => v,
+        Within(_) => return Due::Entry(None),
+        Unknown => return Due::Told,
+    };
     if v is Value::Const(_) { return Due::Entry(Some(v)) };
     let g = Value::of(ghost(cx, USIZE));
     assume(cx, Atom::Eq(g, v));
@@ -270,12 +275,12 @@ fn due(cx: &mut Cx, t: FactTerm, subject: Name, held: TyId, to: &[(Name, Name)])
 }
 
 // What a return holds of a variant.
-enum Payload: forget copy {
+enum Payload {
     // What the call that builds it is given.
     Given,
     Nothing,
-    // Of a call that ensures something of it, or of code that may.
-    Unknown,
+    // What a call ensures of its parts.
+    Paid(Buf<Paid>),
     // Nothing says.
     Unread,
 }
@@ -286,9 +291,15 @@ pub fn owes(cx: &mut Cx, e: &Expr) with Alloc, Panic {
     let at = replace(&mut cx.at, line_of(cx, e));
     for i in 0..cx.here.body.owed.len() {
         let o = cx.here.body.owed[i];
+        let paid: Buf<Paid> = Buf::new();
         let of = if let Some(v) = o.variant {
             match held(cx, e, v) {
                 Payload::Given => first(e),
+                Payload::Paid(ps) => {
+                    for &p in &ps { redeems(cx, p) };
+                    paid = ps;
+                    e
+                },
                 Payload::Unread => {
                     if is_judged(cx) {
                         let words = say_fact::unpaid(cx, o.fact, e);
@@ -296,12 +307,12 @@ pub fn owes(cx: &mut Cx, e: &Expr) with Alloc, Panic {
                     };
                     continue
                 },
-                Payload::Nothing | Payload::Unknown => continue,
+                Payload::Nothing => continue,
             }
         } else {
             e
         };
-        let (l, r) = (met(cx, o.lhs, of), met(cx, o.rhs, of));
+        let (l, r) = (met(cx, o.lhs, of, &paid), met(cx, o.rhs, of, &paid));
         if let Some(by) = unmet(cx, l, o.op, r) {
             let words = say_fact::promised(cx, o.fact, of, by);
             unproved(cx, Rule::EnsureFact, words)
@@ -330,26 +341,48 @@ fn held(cx: &mut Cx, e: &Expr, v: Name) -> Payload with Alloc, Panic {
                     Payload::Nothing
                 }
             };
-            Payload::Unknown
+            promised_of(cx, e, v)
         },
+        Expr::Perform(_) => promised_of(cx, e, v),
         Expr::VariantLit(_) => Payload::Nothing,
         Expr::Var(x) => {
             let x = cx.names.of(x.as_bytes());
             let Some(Bound::Local(l)) = cx.lookup(x) else { return Payload::Nothing };
-            if cx.here.flow.truths.is_vague(l) { Payload::Unknown } else { Payload::Unread }
+            kept_of(cx.here.flow.truths.paid(l, v))
         },
-        _ => Payload::Unknown,
+        _ => Payload::Unread,
     }
 }
 
+// What the call `e` ensures of the payload of variant `v` that it answers.
+fn promised_of(cx: &mut Cx, e: &Expr, v: Name) -> Payload with Alloc, Panic {
+    let ps = pays(cx, e);
+    ps.retain(|p| p.variant == v);
+    kept_of(ps)
+}
+
+fn kept_of(ps: Buf<Paid>) -> Payload with Free {
+    if ps.is_empty() { Payload::Unread } else { Payload::Paid(ps) }
+}
+
 // Side `d` of what is owed at a return of `e`.
-fn met(cx: &mut Cx, d: Due, e: &Expr) -> Read with Alloc, Panic {
+fn met(cx: &mut Cx, d: Due, e: &Expr, paid: &[Paid]) -> Read with Alloc, Panic {
     let (t, long) = match d {
         Due::Entry(Some(v)) => return Read::Exactly(v),
-        Due::Entry(None) => return Read::Unknown,
+        Due::Entry(None) => return Read::Within(Bounds::none()),
+        Due::Told => return Read::Unknown,
         Due::Of { of, long } => (of, long),
     };
-    let c = constant(cx, t) ?? return Read::Unknown;
+    let c = constant(cx, t) ?? return Read::Within(Bounds::none());
+    if paid.len != 0 {
+        let path = &rows(&cx.prog.names, t.path)[1..];
+        let p = paid.iter().find(|p| rows(&cx.prog.names, p.path) == path);
+        return if let Some(p) = p {
+            Read::Exactly(p.is.plus(c))
+        } else {
+            Read::Within(Bounds::none())
+        }
+    };
     reached(cx, e, t.path, 1, long).plus(c)
 }
 
@@ -371,7 +404,12 @@ fn reached(cx: &mut Cx, e: &Expr, path: Span<Name>, k: usize, long: Bool) -> Rea
         };
         return Read::Unknown
     };
-    if let Some(p) = place(cx, e) { below(cx, &p, path, k) } else { Read::Unknown }
+    if let Some(p) = place(cx, e) { return below(cx, &p, path, k) };
+    if bare(e) is Expr::Call(_) | Expr::Perform(_) {
+        let path = Buf::from_slice(&rows(&cx.prog.names, path)[k..]);
+        if let Some(v) = answers_at(cx, e, &path) { return Read::Exactly(v) }
+    };
+    Read::Within(Bounds::none())
 }
 
 // The facts that a built-in's proved form needs of its operands, and their names.
@@ -687,8 +725,8 @@ pub enum Taken {
     Long(Read),
     // An answer whose payload, of each of these variants, is known.
     Pays(Buf<Paid>),
-    // One of whose parts more may be known.
-    Vague,
+    // One of which these parts are.
+    Parts(Buf<Part>),
     Plain,
 }
 
@@ -700,8 +738,6 @@ pub fn carry(cx: &mut Cx, b: &Block, t: TyId, whole: Bool) with Alloc, Panic {
         Some(e) if whole && !cx.here.dead => {
             if promised(cx, e).is_some() || bare(e) is Expr::With(_) | Expr::WithCanon(_) {
                 taken(cx, e, t)
-            } else if carries(cx, e) {
-                Taken::Vague
             } else {
                 unread(cx, t)
             }
@@ -740,25 +776,32 @@ pub fn taken(cx: &mut Cx, e: &Expr, t: TyId) -> Taken with Alloc, Panic {
         if let Some(v) = kept_early(cx, e) { return Taken::Integer(v) };
         return picked(cx, e) ?? Taken::Integer(read(cx, e))
     };
+    // Of a view too: what it points to may be another from then on.
+    if let Expr::Borrow(Mutability::Mut, p) = bare(e) { lends(cx, p) };
     let u = cx.types.stripped(t);
     if u == STR || cx.ty(u) is Ty::Slice(_) { return Taken::Long(length(cx, e)) };
-    if let Expr::Borrow(Mutability::Mut, p) = bare(e) { lends(cx, p) };
-    if let Some(ps) = pays(cx, e) { return Taken::Pays(ps) };
-    if carries(cx, e) { Taken::Vague } else { Taken::Plain }
+    let ps = pays(cx, e);
+    if !ps.is_empty() { return Taken::Pays(ps) };
+    let Some((p, args)) = promised(cx, e) else { return Taken::Plain };
+    Taken::Parts(value::parts(cx, p, args) ?? return Taken::Plain)
 }
 
-// The payloads of the answer of the call `e`, by variant, where that ensures something of each alone.
-fn pays(cx: &mut Cx, e: &Expr) -> Option<Buf<Paid>> with Alloc, Panic {
-    let (p, args) = promised(cx, e)?;
+// The parts of the payloads of the answer of the call `e`, by variant.
+fn pays(cx: &mut Cx, e: &Expr) -> Buf<Paid> with Alloc, Panic {
     let out: Buf<Paid> = Buf::new();
+    let (p, args) = promised(cx, e) ?? return out;
     for i in 0..p.facts.count() {
-        let v = rows(&cx.prog.facts, p.facts)[i].guard?.variant;
-        if out.iter().any(|x| x.variant == v) { continue };
-        let t = terms::payload(cx, p.ret, v)?;
-        if range(cx, t).is_none() && !terms::is_long(cx, t) { return None };
-        out.push(value::pays(cx, p.held(t), args, v)?)
+        let g = rows(&cx.prog.facts, p.facts)[i].guard ?? continue;
+        if out.iter().any(|x| x.variant == g.variant) { continue };
+        let t = terms::payload(cx, p.ret, g.variant) ?? continue;
+        value::pays(cx, p.held(t), args, g.variant, &mut out)
     };
-    Some(out)
+    out
+}
+
+// What `p` was promised to be holds from here on.
+fn redeems(cx: &mut Cx, p: Paid) with Alloc, Panic {
+    for i in 0..p.holds.count() { assume(cx, rows(&cx.here.terms.later, p.holds)[i]) }
 }
 
 // `if c { t } else { u }` leaves what each branch giving its value would (clause 19).
@@ -768,7 +811,7 @@ fn picked(cx: &mut Cx, e: &Expr) -> Option<Taken> with Alloc, Panic {
         Expr::Block(b) => return picked(cx, tail(b)?),
         _ => return None,
     };
-    let of = tested(cx, &i.cond).holds?;
+    let of = tested(cx, &i.cond)?;
     let (a, b) = (tail(&i.then)?, tail(&i.otherwise)?);
     if writes(cx, a) || writes(cx, b) { return None };
     let v = read(cx, a);
@@ -781,18 +824,17 @@ pub fn binds(cx: &mut Cx, l: LocalId, v: Taken) with Alloc, Panic {
     let r = range(cx, cx.local_of(l).ty);
     cx.here.flow.truths.unpays(l);
     match (v, r) {
-        (Integer(v), Some(r)) => settles(cx, l, x, v, r),
+        (Integer(v), Some(r)) => settles(cx, x, v, r),
         (Picked((yes, no), v, w), Some(r)) => {
             let base = cx.here.flow.truths.clone();
             assume(cx, yes);
-            settles(cx, l, x, v, r);
+            settles(cx, x, v, r);
             let one = replace(&mut cx.here.flow.truths, base);
             assume(cx, no);
-            settles(cx, l, x, w, r);
+            settles(cx, x, w, r);
             cx.here.flow.truths.meet(&one)
         },
         (Long(n), _) => {
-            cx.here.flow.truths.sharpen(l);
             let Exactly(at) = extent_of(cx, l) else { return };
             match n {
                 Exactly(n) => {
@@ -806,22 +848,22 @@ pub fn binds(cx: &mut Cx, l: LocalId, v: Taken) with Alloc, Panic {
                     assume(cx, Atom::Eq(at, n))
                 },
                 Within(b) => for &v in &b.above { assume(cx, Atom::Le(v, at)) },
-                Unknown => cx.here.flow.truths.blur(l),
+                Unknown => (),
             }
         },
-        (Plain, _) => cx.here.flow.truths.sharpen(l),
-        (Pays(ps), _) => {
-            cx.here.flow.truths.sharpen(l);
-            cx.here.flow.truths.pays(l, &ps)
+        (Pays(ps), _) => cx.here.flow.truths.pays(l, &ps),
+        // Each is a field from here on, as any that a test told of.
+        (Parts(ps), _) => for p in &ps {
+            let of = local(cx, l);
+            if let Exactly(x) = below(cx, &of, p.path, 0) { assume(cx, Atom::Eq(x, p.is)) }
         },
-        _ => cx.here.flow.truths.blur(l),
+        _ => (),
     }
 }
 
-// Term `x`, of local `l`, is `v`, of a type of range `r`.
-fn settles(cx: &mut Cx, l: LocalId, x: Term, v: Read, r: Range) with Alloc, Panic {
+// Term `x` is `v`, of a type of range `r`.
+fn settles(cx: &mut Cx, x: Term, v: Read, r: Range) with Alloc, Panic {
     let ts = &mut cx.here.flow.truths;
-    if x is Local(_) { ts.sharpen(l) };
     match v {
         Exactly(v) => ts.facts.assign(x, Some(v), r),
         Within(b) => {
@@ -829,10 +871,7 @@ fn settles(cx: &mut Cx, l: LocalId, x: Term, v: Read, r: Range) with Alloc, Pani
             for &w in &b.above { if !names(w, x) { assume(cx, Atom::Le(w, Value::of(x))) } };
             for &w in &b.below { if !names(w, x) { assume(cx, Atom::Le(Value::of(x), w)) } }
         },
-        Unknown => {
-            ts.facts.assign(x, None, r);
-            ts.blur(l)
-        },
+        Unknown => ts.facts.assign(x, None, r),
     }
 }
 
@@ -840,20 +879,11 @@ fn names(v: Value, x: Term) -> Bool {
     if let Of(t, _) = v { t == x } else { false }
 }
 
-// Whether what `e` ensures may speak of its fields or of a payload.
-fn carries(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
-    match bare(e) {
-        Expr::Call(_) | Expr::Perform(_) => promised(cx, e).is_some(),
-        Expr::Match(_, _, _) | Expr::With(_) | Expr::WithCanon(_) => true,
-        _ => false,
-    }
-}
-
 // The place `p` was assigned `v`.
 pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
     let Some(at) = place(cx, p) else { return };
     let l = at.root;
-    let w = wrote(cx, &at);
+    let w = wrote(&at);
     cx.here.terms.wrote.push(w);
     let to = aim::aims(cx, v);
     if bare(p) is Expr::Var(_) {
@@ -891,7 +921,6 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
         written(cx, &at, None);
         aim::lands(cx, &at, None);
         if w is Wrote::Behind(_) { reaches(cx, w, None) };
-        if carries(cx, v) { cx.here.flow.truths.blur(l) };
         return
     };
     let same = if let Exactly(v) = &got { names(*v, x) } else { false };
@@ -904,7 +933,7 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
     };
     if w is Wrote::Behind(_) { reaches(cx, w, but) };
     let Some(r) = range(cx, at.ty) else { return };
-    settles(cx, l, x, got, r)
+    settles(cx, x, got, r)
 }
 
 // An `&mut` of the place `p` is kept: from here on no fact names its local, nor for now a field read
@@ -912,12 +941,14 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
 pub fn lends(cx: &mut Cx, p: &Expr) with Alloc, Panic {
     let Some(at) = place(cx, p) else { return };
     cx.here.flow.truths.unpays(at.root);
+    // A closure around it writes it where it runs.
+    let w = wrote(&at);
+    cx.here.terms.wrote.push(w);
     if at.deref {
         // A view's length is no storage behind it.
         if !(cx.ty(cx.types.stripped(cx.local_of(at.root).ty)) is Ty::Slice(_)) {
             forgets(cx, at.root)
         };
-        let w = wrote(cx, &at);
         if w is Wrote::Behind(_) { reaches(cx, w, None) }
     } else {
         unsettles(cx, at.root)
@@ -965,6 +996,36 @@ pub fn exits(cx: &mut Cx, c: CapId) with Alloc, Panic {
     } else {
         hidden(cx)
     }
+}
+
+// The same where the path was left knowing `t`: whether that is less now.
+pub fn exits_from(cx: &mut Cx, c: CapId, t: &mut Truths) -> Bool with Alloc, Panic {
+    let was = if reads(cx, t) { t.clone() } else { return false };
+    let wrote = cx.here.terms.wrote.len();
+    swap(&mut cx.here.flow.truths, t);
+    exits(cx, c);
+    swap(&mut cx.here.flow.truths, t);
+    // The path of its value notes what it wrote.
+    cx.here.terms.wrote.truncate(wrote);
+    *t != was
+}
+
+// Drop glue ran where a path knew `t` (`hidden`).
+pub fn hides(cx: &mut Cx, t: &mut Truths) with Alloc, Panic {
+    if !reads(cx, t) { return };
+    let wrote = cx.here.terms.wrote.len();
+    swap(&mut cx.here.flow.truths, t);
+    hidden(cx);
+    swap(&mut cx.here.flow.truths, t);
+    cx.here.terms.wrote.truncate(wrote)
+}
+
+// Whether `t` says a thing of what is in storage that a borrow or a handle leads to, as code that is not
+// seen may change.
+fn reads(cx: &Cx, t: &Truths) -> Bool with Alloc, Panic {
+    t.facts.named().iter().any(
+        |x| if let Term::Field(i) = *x { cx.here.terms.paths[usize::from(i)].deref } else { false },
+    )
 }
 
 // Whether a clause of the instance `c`, or of one it was given, `depth` of them on, writes behind a
@@ -1025,18 +1086,37 @@ fn writes_behind(cx: &mut Cx, c: CapId, depth: u32) -> Bool with Alloc, Panic {
         || rows(&cx.prog.caps, h.caps).iter().any(|c| {
             c.ty.is_some_and(|t| cx.types.tys(t.args).iter().any(|u| cx.types.has_params(*u)))
         });
-    if !served { return false };
+    // So may code that a field holds, which a clause calls.
+    for i in 0..h.fields.count() {
+        if served { break };
+        let t = rows(&cx.prog.params, h.fields)[i].ty;
+        served = holds_code(cx, t)
+    };
     for i in 0..h.fields.count().min(cx.types.tys(ts).len()) {
         if !cx.types.has_params(rows(&cx.prog.params, h.fields)[i].ty) { continue };
         let t = cx.types.tys(ts)[i];
+        // One that is not served may end its value, whose glue is code.
+        if !served && !cx.owns(t).any(Owns::RUNS) { continue };
         if !unnamed::writable(cx, &[t]).is_empty() { return true }
     };
     false
 }
 
-// Code ran that was given callbacks for its parameters of types `ps`, at `i`: what it hands one of a type
-// that may be a handle is written behind (clause 8).
-pub fn passes(cx: &mut Cx, ps: &[TyId], i: &Inst) with Alloc, Panic {
+// `f` ran, given callbacks for its parameters of types `ps`, at `i`: what it hands one, a capability or a
+// trait's handler of a type that may be a handle is written behind (clauses 7 and 8).
+pub fn passes(cx: &mut Cx, f: Fn, ps: &[TyId], i: &Inst) with Alloc, Panic {
+    let to: Buf<TyId> = Buf::new();
+    for c in rows(&cx.prog.caps, f.caps) {
+        if let Some(e) = c.ty { to.extend_from_slice(cx.types.tys(e.args)) }
+    };
+    for p in rows(&cx.prog.tparams, f.tparams), k in f.tparams.at.. {
+        if p.canon.len == 0 && p.reflect.is_none() { continue };
+        if let Some(t) = i.types.iter().find(|t| t.0 == ParamId(k)) { to.push(t.1) }
+    };
+    for &t in &to {
+        let t = cx.types.at(t, i);
+        if !unnamed::writable(cx, &[t]).is_empty() { return unseen(cx) }
+    };
     for &t in ps {
         let Ty::Fn(f) = cx.ty(t) else { continue };
         for k in 0..cx.types.tys(cx.types.fn_of(f).params).len() {
@@ -1089,7 +1169,7 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
 // `&mut p` was taken: a closure or a `par` around it lends `p` where it is made (clause 11).
 pub fn touches(cx: &mut Cx, p: &Expr) with Alloc, Panic {
     let Some(at) = place(cx, p) else { return };
-    let w = wrote(cx, &at);
+    let w = wrote(&at);
     cx.here.terms.wrote.push(w)
 }
 
@@ -1111,6 +1191,12 @@ pub fn codes(cx: &mut Cx, l: LocalId, e: &Expr) with Alloc, Panic {
         cx.here.terms.made
     };
     cx.here.terms.closures.push((l, ws))
+}
+
+// Whether the closure just made writes behind a handle, by what it is handed.
+pub fn made_behind(cx: &Cx) -> Bool with Panic {
+    let ws = rows(&cx.here.terms.closed, cx.here.terms.made);
+    ws.iter().any(|w| w is Wrote::Behind(_))
 }
 
 // What the closure that local `l` is writes; none where that is not known.
@@ -1266,7 +1352,7 @@ fn ran_on(cx: &mut Cx, p: &Place) with Alloc, Panic {
     written(cx, p, None);
     aim::lands(cx, p, None);
     aim::pierces(cx, p);
-    let w = wrote(cx, p);
+    let w = wrote(p);
     cx.here.terms.wrote.push(w);
     if w is Wrote::Behind(_) { reaches(cx, w, None) }
 }
@@ -1297,12 +1383,6 @@ fn keeps(cx: &mut Cx, f: Fn) -> Bool with Alloc, Panic {
     false
 }
 
-// What is known past a test that is not read.
-pub fn blurred(cx: &mut Cx) -> Truths with Alloc {
-    cx.here.flow.truths.doubt();
-    cx.here.flow.truths.clone()
-}
-
 // Leaves what is known at a loop's head as it is where its turns end too; whether that is less.
 pub fn weakens(cx: &mut Cx, back: &Truths) -> Bool with Alloc, Panic {
     cx.here.flow.truths.widen(back)
@@ -1312,16 +1392,14 @@ pub fn weakens(cx: &mut Cx, back: &Truths) -> Bool with Alloc, Panic {
 // known where it does not is answered (clause 4).
 pub fn parts(cx: &mut Cx, c: &Expr) -> Truths with Alloc, Panic {
     match bare(c) {
-        Expr::If(_) | Expr::Block(_) => blurred(cx),
         Expr::Bool(b) => {
             let end = Truths::ended();
             if *b { end } else { replace(&mut cx.here.flow.truths, end) }
         },
         c => {
             let t = tested(cx, c);
-            if !t.sure { cx.here.flow.truths.doubt() };
             let no = cx.here.flow.truths.clone();
-            if let Some((yes, not)) = t.holds {
+            if let Some((yes, not)) = t {
                 assume(cx, yes);
                 no.facts.assume(not)
             };
@@ -1330,93 +1408,93 @@ pub fn parts(cx: &mut Cx, c: &Expr) -> Truths with Alloc, Panic {
     }
 }
 
-// A value as it was read, whatever changes after.
-pub struct Fixed: forget copy {
-    term: Term,
-    known: Bool,
-}
-
-// The bounds of a counted loop.
+// The bounds of a counted loop, as they were read, whatever changes after.
 pub struct Counter: forget copy {
-    pub from: Fixed,
-    pub to: Fixed,
+    pub from: Term,
+    pub to: Term,
 }
 
 // The value `e`, of type `t`, just evaluated.
-pub fn fixes(cx: &mut Cx, e: &Expr, t: TyId) -> Fixed with Alloc, Panic {
+pub fn fixes(cx: &mut Cx, e: &Expr, t: TyId) -> Term with Alloc, Panic {
     let v = read(cx, e);
     let g = ghost(cx, t);
-    if let Exactly(v) = &v { assume(cx, Atom::Eq(Value::of(g), *v)) };
-    Fixed { term: g, known: !(&v is Unknown) }
+    if let Exactly(v) = v { assume(cx, Atom::Eq(Value::of(g), v)) };
+    g
 }
 
-pub fn zero(cx: &mut Cx, t: TyId) -> Fixed with Alloc, Panic {
+pub fn zero(cx: &mut Cx, t: TyId) -> Term with Alloc, Panic {
     let g = ghost(cx, t);
     assume(cx, Atom::Eq(Value::of(g), number(0)));
-    Fixed { term: g, known: true }
+    g
 }
 
 // Binder `x` is within the bounds on every turn.
 pub fn turns(cx: &mut Cx, c: Counter, x: LocalId, inclusive: Bool) with Alloc, Panic {
     let r = range(cx, cx.local_of(x).ty);
     if let Some(r) = r { cx.here.flow.truths.facts.range(Term::Local(x.0), r) };
-    let (lo, hi, x) = (Value::of(c.from.term), Value::of(c.to.term), Value::of(Term::Local(x.0)));
-    if !(c.from.known && c.to.known) { cx.here.flow.truths.doubt() };
+    let (lo, hi, x) = (Value::of(c.from), Value::of(c.to), Value::of(Term::Local(x.0)));
     assume(cx, Atom::Le(lo, x));
     assume(cx, if inclusive { Atom::Le(x, hi) } else { Atom::Lt(x, hi) })
 }
 
 // No turn ran.
 pub fn idles(cx: &mut Cx, c: Counter, inclusive: Bool) with Alloc, Panic {
-    let (lo, hi) = (Value::of(c.from.term), Value::of(c.to.term));
-    if !(c.from.known && c.to.known) { cx.here.flow.truths.doubt() };
+    let (lo, hi) = (Value::of(c.from), Value::of(c.to));
     assume(cx, if inclusive { Atom::Lt(hi, lo) } else { Atom::Le(hi, lo) })
 }
 
-// The payload `p`, bound, `long` a view or a `Str`: what it was promised to be holds from here on.
-fn paid(cx: &mut Cx, p: Paid, long: Bool) -> Taken with Alloc, Panic {
-    for i in 0..p.holds.count() { assume(cx, rows(&cx.here.terms.later, p.holds)[i]) };
-    if long { Taken::Long(Exactly(p.is)) } else { Taken::Integer(Exactly(p.is)) }
+// The payload that `ps` are of, bound, of type `t`: what it was promised to be holds from here on.
+fn paid(cx: &mut Cx, ps: &[Paid], t: TyId) -> Taken with Alloc, Panic {
+    for &p in ps { redeems(cx, p) };
+    let (whole, long) = (range(cx, t).is_some(), terms::is_long(cx, t));
+    if whole || long {
+        let depth = if long { 1u32 } else { 0u32 };
+        let Some(p) = ps.iter().find(|p| p.path.len == depth) else { return Taken::Plain };
+        return if long { Taken::Long(Exactly(p.is)) } else { Taken::Integer(Exactly(p.is)) }
+    };
+    let out: Buf<Part> = Buf::new();
+    for p in ps { out.push(Part { path: p.path, is: p.is }) };
+    Taken::Parts(out)
+}
+
+// The payload of the `v` that `on` answered, which a `match` that goes on by it alone is.
+pub fn unwraps(cx: &mut Cx, on: &Expr, v: Name) -> Taken with Alloc, Panic {
+    let ret = if let Some((p, _)) = promised(cx, on) {
+        p.ret
+    } else if let Expr::Var(x) = bare(on) {
+        let x = cx.names.of(x.as_bytes());
+        let Some(Bound::Local(l)) = cx.lookup(x) else { return Taken::Plain };
+        cx.local_of(l).ty
+    } else {
+        return Taken::Plain
+    };
+    let t = terms::payload(cx, ret, v) ?? return Taken::Plain;
+    payload(cx, on, v, t)
 }
 
 // The payload, of type `t`, of the `v` that `on` answered (R-EnsureFact clause 5).
 pub fn payload(cx: &mut Cx, on: &Expr, v: Name, t: TyId) -> Taken with Alloc, Panic {
-    let (whole, long) = (range(cx, t).is_some(), terms::is_long(cx, t));
-    if let Some(i) = carried(cx, on) {
+    let ps = if let Some(i) = carried(cx, on) {
         // The other arms take theirs from it too.
-        let p = match &cx.here.terms.carried[i].1 {
-            Pays(ps) => ps.iter().find(|p| p.variant == v).copied(),
-            Vague => return Taken::Vague,
-            _ => None,
-        };
-        return if let Some(p) = p { paid(cx, p, long) } else { Taken::Plain }
+        if let Pays(ps) = &cx.here.terms.carried[i].1 { ps.clone() } else { return Taken::Plain }
+    } else if let Expr::Var(x) = bare(on) {
+        let x = cx.names.of(x.as_bytes());
+        let Some(Bound::Local(o)) = cx.lookup(x) else { return Taken::Plain };
+        cx.here.flow.truths.paid(o, v)
+    } else {
+        pays(cx, on)
     };
-    if whole || long {
-        if let Some((p, args)) = promised(cx, on) {
-            let n = answered(cx, p.held(t), args, Some(v));
-            return if whole { Taken::Integer(n) } else { Taken::Long(n) }
-        }
-    };
-    let vague = match bare(on) {
-        Expr::Var(x) => {
-            let x = cx.names.of(x.as_bytes());
-            if let Some(Bound::Local(o)) = cx.lookup(x) {
-                if let (Some(p), true) = (cx.here.flow.truths.paid(o, v), whole || long) {
-                    return paid(cx, p, long)
-                };
-                cx.here.flow.truths.is_vague(o)
-            } else {
-                false
-            }
-        },
-        _ => carries(cx, on),
-    };
-    if vague { Taken::Vague } else { Taken::Plain }
+    ps.retain(|p| p.variant == v);
+    paid(cx, &ps, t)
 }
 
 // Judges the facts a built-in's proved form needs (R-EntryFact), `t` what it answers.
 pub fn indexed(cx: &mut Cx, o: Op, args: &[Expr], t: TyId) with Alloc, Panic {
     if cx.here.dead { return };
+    let of = |i: usize| -> TyId {
+        let got = cx.here.operands ?? return ERROR;
+        cx.types.tys(got).get(i).copied() ?? ERROR
+    };
     match o {
         Op::Array(Get | Ref | Mut | Replace) => {
             within(cx, args, Need { params: &["a", "i"], facts: &["i < a.len"] })
@@ -1440,29 +1518,20 @@ pub fn indexed(cx: &mut Cx, o: Op, args: &[Expr], t: TyId) with Alloc, Panic {
             if let Some(n) = size(cx, t) { spans(cx, args, n, (of, "at")) }
         },
         Op::Word(StoreLe | StoreBe) => {
-            let t = terms::said(cx, &args[2]) ?? return;
-            if let Some(n) = size(cx, t) { spans(cx, args, n, ("b", "at")) }
+            if let Some(n) = size(cx, of(2)) { spans(cx, args, n, ("b", "at")) }
         },
         Op::Lanes(Load) => if let Ty::Simd(Len::Lit(n), _) = cx.ty(t) {
             spans(cx, args, n, ("s", "i"))
         },
         Op::Lanes(Store) => {
-            let t = terms::said(cx, last(&args[2])) ?? return;
-            if let Ty::Simd(Len::Lit(n), _) = cx.ty(t) { spans(cx, args, n, ("s", "i")) }
+            if let Ty::Simd(Len::Lit(n), _) = cx.ty(of(2)) { spans(cx, args, n, ("s", "i")) }
         },
         Op::Lanes(Lane) => {
-            let t = terms::said(cx, &args[0]) ?? return;
-            if let Ty::Simd(Len::Lit(n), _) = cx.ty(t) { lane_of(cx, args, n) }
+            if let Ty::Simd(Len::Lit(n), _) = cx.ty(of(0)) { lane_of(cx, args, n) }
         },
         Op::Lanes(WithLane) => if let Ty::Simd(Len::Lit(n), _) = cx.ty(t) { lane_of(cx, args, n) },
         _ => (),
     }
-}
-
-// The value of the block `e` is, or `e`.
-fn last(e: &Expr) -> &Expr {
-    if let Expr::Block(b) = bare(e) { if let Some(t) = &b.tail { return last(t) } };
-    e
 }
 
 // Judges that the second of `args` is an index of the first, as `n` says.
@@ -1491,7 +1560,7 @@ fn one(s: String) -> Buf<String> with Alloc {
     out
 }
 
-// The bytes of an integer or a vector of them; none where the target decides.
+// The bytes of an integer or a vector of them, a pointer's as the widest target has it.
 fn size(cx: &mut Cx, t: TyId) -> Option<u64> with Alloc, Panic {
     let n = match cx.ty(t) {
         Ty::Simd(Len::Lit(n), Lane::Float(F32)) => return Some(n * 4),
@@ -1501,5 +1570,5 @@ fn size(cx: &mut Cx, t: TyId) -> Option<u64> with Alloc, Panic {
         _ => return None,
     };
     let t = lane(cx, t);
-    if cx.ty(t) is Ty::Fixed(Isize | Usize) { None } else { Some(n * bits(cx, t) / 8) }
+    if cx.ty(t) is Ty::Fixed(Isize | Usize) { Some(n * 8) } else { Some(n * bits(cx, t) / 8) }
 }

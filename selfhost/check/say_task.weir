@@ -139,6 +139,12 @@ pub fn writes(cx: &Cx, u: usize, ls: &[LocalId]) -> Told with Alloc, Panic {
         if !all.contains(&s) { all.push(s) }
     };
     all.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    // Storage that a clause it runs reaches by its state is no local's.
+    if all.is_empty() {
+        return told(
+            "the child may start on another thread, and it writes storage that the parent and its siblings share: a data race",
+        )
+    };
     told(
         f"the child may start on another thread, and it writes captured {joined(&all, ", ")}, which the parent and its siblings share: a data race",
     ).late()
@@ -155,6 +161,8 @@ pub enum Doing: forget copy {
     // It writes storage of a region, or allocates there.
     Stores(Region),
     Fills(Region),
+    // It writes what the values of a type parameter lead to.
+    Behind(TyId),
     // Glue writes through what the value it ends borrows.
     Ends,
     // It hands `.0`, which writes storage `.1` of its signature, that of `.2` as something else.
@@ -186,6 +194,9 @@ pub fn race(cx: &Cx, by: Doing, writes: Bool) -> Told with Alloc, Panic {
         ),
         Fills(r) => told(
             f"this writes the allocator of region `{show::region(cx, r)}`, which {child} reaches through a handle it captures",
+        ),
+        Behind(t) => told(
+            f"this writes the storage behind `{show::ty(cx, t)}`'s values, which {child} reaches through a handle it captures",
         ),
         Ends => told(
             f"this runs drop glue that writes, through the `&mut`s the destroyed value holds, what {child} captures",

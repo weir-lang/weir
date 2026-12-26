@@ -18,7 +18,7 @@ use check::edge::{broken};
 use check::nature::{Nature, says};
 use check::origin;
 use check::origin::{InstId, number};
-use check::report::{Report, Rule, Told, told};
+use check::report::{Checking, Rule, Told, told};
 use check::say_bound::{because};
 use check::show;
 use check::row::{Act, BODY, By, CodeId, Did, Follow, Given_, Unit_, aborts, cap_at, installs_as, root_aborts};
@@ -183,7 +183,7 @@ pub struct Envelope: forget copy {
 }
 
 // Judges every unit; what the closures given need of the capabilities their units were given.
-pub fn envelopes(cx: &mut Cx, f: &Follow) -> Buf<(usize, Need)> with Alloc, Panic, Report {
+pub fn envelopes(cx: &mut Cx, f: &Follow) -> Buf<(usize, Need)> with Checking {
     let all = Envelopes { by: HashMap::new(), unless: Buf::new() };
     let points: Buf<Point> = Buf::new();
     for u in 0..f.units.len() { points_of(cx, f, u, &mut points) };
@@ -415,7 +415,7 @@ fn faults(cx: &Cx, f: &Follow, out: &mut Buf<Point>, unless: &mut Buf<Unless>) w
 
 // Judges what `g`, unit `u`, declares of its callbacks: no more than its calls of them admit, and,
 // where it is `pub`, all that they exclude (clauses 2 and 3).
-fn helper(cx: &Cx, u: usize, g: FnId, all: &Envelopes) with Alloc, Panic, Report {
+fn helper(cx: &Cx, u: usize, g: FnId, all: &Envelopes) with Checking {
     let g = cx.prog.fun(g);
     if g.foreign.is_some() { return };
     for &p in rows(&cx.prog.params, g.params), at in 0u32.. {
@@ -433,7 +433,7 @@ fn helper(cx: &Cx, u: usize, g: FnId, all: &Envelopes) with Alloc, Panic, Report
 
 // Judges that clause unit `u` admits, where it runs what its op was given, every edge the op's caller
 // may let that take (clause 11).
-fn clause(cx: &Cx, f: &Follow, u: usize, all: &Envelopes) with Alloc, Panic, Report {
+fn clause(cx: &Cx, f: &Follow, u: usize, all: &Envelopes) with Checking {
     let Unit_::Clause(h, k) = f.units[u].is else { return };
     let h = cx.prog.handler(h);
     let line = rows(&cx.prog.clauses, h.clauses)[usize::from(k)].line;
@@ -508,7 +508,7 @@ fn holds(
     by: Edges,
     to: For,
     asked: &mut Buf<(usize, Need)>,
-) with Alloc, Panic, Report {
+) with Checking {
     let (u, c, line) = code;
     let needs: Buf<Need> = Buf::new();
     let is = taken(cx, f, u, c, &mut needs);
@@ -564,7 +564,7 @@ fn given(
     a: (usize, Act),
     all: &Envelopes,
     asked: &mut Buf<(usize, Need)>,
-) with Alloc, Panic, Report {
+) with Checking {
     let (at, a) = a;
     match a.did {
         Did::Hands(g, i, Given_::Literal(c)) => {
@@ -609,9 +609,12 @@ fn given(
         Did::Meets(Given_::Literal(c), l, s) => {
             let line = if s is Site::GivenTo(_, _, _) { f.call_at(at) } else { a.line };
             let by = edges(l);
-            // A suspension there is told of the receiver (`awake`), but of one that a bound may make `shared`.
+            // A suspension there is told of the receiver (`awake`), but of one that a bound may make `shared`,
+            // and of a task, which no clause runs.
             if let GivenTo(_, b, op) = s {
-                by.s = by.s || !(b is By::Param(_)) && is_exclusive(cx, f, u, b, op)
+                if !by.s && !(b is By::Param(_)) && !is_task(f, u, c) {
+                    by.s = is_exclusive(cx, f, u, b, op)
+                }
             };
             holds(cx, f, (u, c, line), by, For::Type(s), asked)
         },
@@ -642,6 +645,11 @@ fn is_shared(cx: &Cx, f: &Follow, u: usize, b: By) -> Bool with Alloc, Panic {
     })
 }
 
+// Whether closure `c` of unit `u` is a `held` argument, which runs as a task.
+fn is_task(f: &Follow, u: usize, c: CodeId) -> Bool with Panic {
+    f.written(u).iter().any(|a| if let Did::Task(d, _, _, _) = a.did { d.0 == c.0 } else { false })
+}
+
 // Whether the clause of `b` for `op`, as unit `u` knows it, holds an exclusive receiver while it runs what it
 // is handed. One that may halt admits no edge at all, which R-Conform says.
 fn is_exclusive(cx: &Cx, f: &Follow, u: usize, b: By, op: Name) -> Bool with Panic {
@@ -669,7 +677,7 @@ fn awake(
     on: (By, Name),
     code: (CodeId, u32),
     asked: &mut Buf<(usize, Need)>,
-) with Alloc, Panic, Report {
+) with Checking {
     let (b, op) = on;
     let (c, line) = code;
     if !is_exclusive(cx, f, u, b, op) || !taken(cx, f, u, c, &mut Buf::new()).s { return };
@@ -683,7 +691,7 @@ fn awake(
 
 // Judges what ops whose clauses hold their caller are lent (clauses 13 and 14): each unit's, by what
 // its callers supply.
-fn lent(cx: &Cx, f: &Follow) with Alloc, Panic, Report {
+fn lent(cx: &Cx, f: &Follow) with Checking {
     let by: Buf<Buf<Lent>> = Buf::new();
     for _ in &f.units { by.push(Buf::new()) };
     let more = true;
@@ -784,7 +792,12 @@ fn edges_to(cx: &Cx, f: &Follow, u: usize, g: Given_) -> Buf<To> with Alloc, Pan
     for &a in &run {
         for &(b, op) in &f.entered(cx, u, a) {
             if let By::Installed(_, c, _) = b { if installs_as(&run, c) { continue } };
-            out.push(To::Cap(b, op))
+            out.push(To::Cap(b, op));
+            // Its clause takes an edge by what the installation gives it (R-Canon clause 4).
+            for &(b, op) in &f.passed_on(cx, u, b, op) {
+                if let By::Installed(_, c, _) = b { if installs_as(&run, c) { continue } };
+                if !out.contains(&To::Cap(b, op)) { out.push(To::Cap(b, op)) }
+            }
         };
         for &(b, op) in &f.waited(cx, u, a) {
             if let By::Installed(_, c, _) = b { if installs_as(&run, c) { continue } };

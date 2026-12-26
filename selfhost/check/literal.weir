@@ -17,8 +17,9 @@ use check::fix::{has};
 use check::invariant;
 use check::formed::{formed};
 use check::owner::{unbranded};
+use check::prove;
 use check::raw::{is_raw};
-use check::report::{Report, Rule, told};
+use check::report::{Checking, Report, Rule, told};
 use check::row;
 use check::same::{admits, alike, opened};
 use check::show;
@@ -33,11 +34,7 @@ use table::{List};
 use token::{FloatTy, IntTy};
 
 // An integer literal of value `n`.
-pub fn int(cx: &mut Cx, n: u64, suffix: Option<IntTy>, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn int(cx: &mut Cx, n: u64, suffix: Option<IntTy>, want: Option<TyId>) -> TyId with Checking {
     let wanted = if let Some(w) = want { cx.ty(w) } else { Ty::Int };
     let of = match (suffix, wanted) {
         (Some(i), _) | (None, Ty::Fixed(i)) => Ty::Fixed(i),
@@ -117,9 +114,7 @@ pub fn constant(cx: &mut Cx, name: &String) -> TyId with Alloc, Panic {
 
 // `e`, which `new`, `rc` or `alloc_ref` places in `region`: a literal's home (R-Home clause 9).
 pub fn placed(cx: &mut Cx, e: &Expr, region: Option<Region>, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     if region.is_none() { return expr(cx, e, want) };
@@ -185,12 +180,7 @@ impl Home {
 
     // The payload `x`, declared of type `t` as `what`, in this home: the first that has a region fixes
     // it.
-    fn holds(&mut self, cx: &mut Cx, x: &Expr, what: Awaited, t: TyId) with
-        Alloc,
-        Panic,
-        Report,
-        Refuse,
-    {
+    fn holds(&mut self, cx: &mut Cx, x: &Expr, what: Awaited, t: TyId) with Checking, Refuse {
         let n = match what {
             Field(n, _) | Argument(_, Whom::Variant(n)) => n,
             _ => name::NONE,
@@ -218,7 +208,7 @@ impl Home {
 
     // The owner `x` moved into the field declared of type `t`, whose region is the home from here
     // (R-Home clause 15).
-    fn owned(&mut self, cx: &mut Cx, x: &Expr, f: Param) with Alloc, Panic, Report, Refuse {
+    fn owned(&mut self, cx: &mut Cx, x: &Expr, f: Param) with Checking, Refuse {
         let want = cx.types.at(f.ty, &self.inst);
         let got = expr(cx, x, Some(want));
         let of = cx.prog.data(self.of).name;
@@ -251,11 +241,7 @@ impl Home {
 
     // Whether region `r`, of the payload `x` of type `t` in the field or variant `n`, is the home;
     // reported where it is another.
-    fn settles(&mut self, cx: &Cx, x: &Expr, r: Region, n: Name, t: TyId) -> Bool with
-        Alloc,
-        Panic,
-        Report,
-    {
+    fn settles(&mut self, cx: &Cx, x: &Expr, r: Region, n: Name, t: TyId) -> Bool with Checking {
         if self.fixed && self.inst.home != r {
             let home = self.inst.home;
             tells(
@@ -273,7 +259,7 @@ impl Home {
     }
 
     // The literal's type, where `targs` are what it takes, written from the place `first` on.
-    fn finish(self, cx: &mut Cx, targs: List<TyId>, first: u32) -> TyId with Alloc, Panic, Report {
+    fn finish(self, cx: &mut Cx, targs: List<TyId>, first: u32) -> TyId with Checking {
         let d = cx.prog.data(self.of);
         cx.targs = first;
         let fit = instantiable(cx, d.tparams, targs, Whom::Item(d.name));
@@ -304,7 +290,7 @@ pub fn structure(
     s: &StructLitExpr,
     region: Option<Region>,
     want: Option<TyId>,
-) -> TyId with Alloc, Panic, Report, Refuse {
+) -> TyId with Checking, Refuse {
     let n = cx.names.of(s.name.as_bytes());
     fields(cx, n, (&s.targs, s.targs_line), &s.fields, region, want)
 }
@@ -318,7 +304,7 @@ fn fields(
     given: &Buf<ast::FieldInit>,
     region: Option<Region>,
     want: Option<TyId>,
-) -> TyId with Alloc, Panic, Report, Refuse {
+) -> TyId with Checking, Refuse {
     let own = n;
     let d = match cx.item(n) {
         Some(Item::Data(d)) if cx.prog.data(d).shape is check::decl::Shape::Struct(_) => d,
@@ -396,7 +382,7 @@ pub fn variant(
     bare: Bool,
     region: Option<Region>,
     want: Option<TyId>,
-) -> TyId with Alloc, Panic, Report, Refuse {
+) -> TyId with Checking, Refuse {
     let Variant { name: called, fields: held, .. } = cx.prog.variant(d, v);
     let n = cx.types.tys(held).len();
     let (targs, first) = targs;
@@ -424,16 +410,12 @@ pub fn variant(
         }
     };
     cx.here.body.pending.truncate(pending);
+    for x in args { prove::stores(cx, x) };
     home.finish(cx, targs, first)
 }
 
 // `[e, …]`: its elements are of the type its place expects, else of the first's that has a value.
-pub fn array(cx: &mut Cx, es: &Buf<Expr>, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn array(cx: &mut Cx, es: &Buf<Expr>, want: Option<TyId>) -> TyId with Checking, Refuse {
     if es.is_empty() {
         return faulty(
             Rule::Type,
@@ -467,6 +449,7 @@ pub fn array(cx: &mut Cx, es: &Buf<Expr>, want: Option<TyId>) -> TyId with
             },
             None => if got != NEVER { elem = Some(unbranded(cx, got)) },
         };
+        prove::stores(cx, e);
         met |= got != NEVER
     };
     cx.here.body.pending.truncate(pending);
@@ -475,12 +458,7 @@ pub fn array(cx: &mut Cx, es: &Buf<Expr>, want: Option<TyId>) -> TyId with
 }
 
 // `new[c] …`.
-pub fn new_(cx: &mut Cx, n: &NewExpr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn new_(cx: &mut Cx, n: &NewExpr, want: Option<TyId>) -> TyId with Checking, Refuse {
     let Some(r) = allocator(cx, &n.cap, &"new") else { return ERROR };
     let name = cx.names.of(n.name.as_bytes());
     let t = match &n.init {
@@ -523,9 +501,7 @@ pub fn giver(cx: &mut Cx, c: &CapArg) -> Name with Alloc, Panic {
 
 // A comparison, or wrapping arithmetic.
 pub fn binary(cx: &mut Cx, o: BinOp, a: &Expr, b: &Expr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let wraps = o is WrapAdd | WrapSub | WrapMul;

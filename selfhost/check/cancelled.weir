@@ -7,6 +7,7 @@
 // `with` holds its callers to it (R-Envelope clause 5).
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
+use std::id::{BitSet};
 use std::string::{String};
 use ast::{Block, Expr, HandlerDecl, Kind, Program, Stmt};
 use ast;
@@ -15,16 +16,18 @@ use check::decl::{FnId, Handler, HandlerId, Item};
 use check::entry::{cap};
 use check::expr::{bare};
 use check::parts::{Part, Visit, walk};
-use check::report::{Report, Rule, Told, told};
+use check::report::{Checking, Rule, Told, told};
 use check::say_envelope;
 use check::say_frame;
-use check::row::{Act, By, CodeId, Did, Follow, Given_, Reach, cap_at, supplies_of, suspends};
+use check::row::{Act, By, CodeId, Did, Follow, Given_, Passed, Reach, Taker, cap_at, supplies_of};
+use check::row::{suspends};
 use check::show;
+use check::summary::{wiped_by};
 use check::types::{ERROR, NEVER, Ty, TyId, UNIT};
 use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE, either};
-use table::{rows};
+use table::{Span, rows};
 
 // How a handler's code drives the continuations it holds.
 struct Drives: forget copy {
@@ -49,7 +52,8 @@ fn valueless(cx: &Cx, h: Handler, t: TyId, held: Str, at: u32) -> Told with Allo
 }
 
 // Judges each `with` once every unit is known.
-pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Alloc, Panic, Report {
+pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
+    cx.quiet.clear();
     let drives: Buf<Drives> = Buf::new();
     drives.resize(cx.prog.handlers.len(), IDLE);
     let any = false;
@@ -111,6 +115,7 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Alloc, Panic, Report
     };
     if strict.is_empty() { return };
     let quiet = quiet(cx, f, &strict);
+    for q in &quiet { cx.quiet.push((q.unit, q.callback, q.cap)) };
     for u in 0..f.units.len() {
         for &a in f.acts(u) {
             let Did::Hands(g, i, Given_::Literal(c)) = a.did else { continue };
@@ -357,6 +362,8 @@ pub fn cleanups(cx: &Cx, f: &Follow, wipes: Option<&Buf<Bool>>) -> Buf<Buf<Reach
 pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> with Alloc, Panic {
     let out: Buf<Buf<u32>> = Buf::new();
     for _ in 0..f.units.len() { out.push(Buf::new()) };
+    // The capabilities of their own that closures may wait in so.
+    let own: BitSet<u32> = BitSet::new();
     let more = true;
     while more {
         more = false;
@@ -392,18 +399,56 @@ pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> wi
                         on.push(supplies_of(cx, caps).get(usize::from(i)).copied() ?? continue)
                     }
                 };
+                if let Did::Passes(Taker::Fn(g, caps), i, Passed::Literal(c)) = a.did {
+                    passed(cx, f, u, (g, caps, i), c, &own, &mut on)
+                };
                 for &b in &on {
                     for &d in &f.reached(cx, u, b) {
-                        let By::Param(i) = d else { continue };
-                        if out[u].contains(&i) { continue };
-                        out[u].push(i);
-                        more = true
+                        match d {
+                            By::Param(i) => if !out[u].contains(&i) {
+                                out[u].push(i);
+                                more = true
+                            },
+                            By::Closure(k) => more |= own.insert(k),
+                            _ => (),
+                        }
                     }
                 }
             }
         }
     };
     out
+}
+
+// Adds what closure `c` of unit `u`, given to `to.0` as its argument `to.2`, waits in as cleanup of what that
+// calls it with, of `to.1`; `own` are those of their own that closures do.
+fn passed(
+    cx: &Cx,
+    f: &Follow,
+    u: usize,
+    to: (FnId, Span<By>, u32),
+    c: CodeId,
+    own: &BitSet<u32>,
+    on: &mut Buf<By>,
+) with Alloc, Panic {
+    let (g, caps, i) = to;
+    let w = wiped_by(cx, f, g, i, &mut Buf::new());
+    for k in own {
+        if f.owner(cx, k).0 != c.0 { continue };
+        for &(j, x) in &w.on {
+            if j == f.place(cx, k) {
+                on.push(supplies_of(cx, caps).get(usize::from(x)).copied() ?? continue)
+            }
+        }
+    };
+    if !w.called { return };
+    // Run as cleanup, it does so in all it waits in.
+    for &a in f.acts_of(u, c) {
+        for &(b, op) in &f.entered(cx, u, a) {
+            let k = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? continue;
+            if k is Kind::Linear | Kind::Once { on.push(b) }
+        }
+    }
 }
 
 // Those that the entry of `g` says.

@@ -12,7 +12,7 @@ use std::id::{BitSet};
 use ast::{Closure, Expr, Mutability, Recv};
 use builtin::{Array, Count, Op, Sys};
 use check::cx::{Bound, CapId, Cx, LocalId, Source};
-use check::decl::{ALL, EffectAt, Fn, FnId, Held, Item, Lends, Param};
+use check::decl::{ALL, CapParam, EffectAt, Fn, FnId, Held, Item, Lends, Param};
 use check::deferred;
 use check::footprint::{Write};
 use check::envelope;
@@ -29,6 +29,7 @@ use check::reading;
 use check::show;
 use check::stray::{Literal};
 use check::row::{Follow, Unit_};
+use check::moves::{freed};
 use check::types::{EffectId, ERROR, Inst, Region, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
@@ -88,6 +89,8 @@ pub enum Act: forget copy {
     Installs(InstId, Span<ValId>),
     // Its code may run, handed the values.
     Enters(InstId, Span<ValId>),
+    // A `destroy` in a closure, which does not name it, gives storage back to it.
+    Frees(InstId),
     // `.0` holds what the instance's fields do, an `&mut` only if `.2`.
     Lent(ValId, InstId, Bool),
     // The instance's `finally` runs.
@@ -1084,6 +1087,12 @@ impl Trace {
         self.code(v).or(self.unlocked.iter().find(|l| l.0 == v).map(|l| l.1))
     }
 
+    // Whether one of `vs` is a callback whose body a lock ran where it is written.
+    pub fn is_unlocked(&self, vs: Span<ValId>) -> Bool with Panic {
+        if self.unlocked.is_empty() { return false };
+        rows(&self.lists, vs).iter().any(|v| self.unlocked.iter().any(|l| l.0 == *v))
+    }
+
     // Where the literal of closure `b` is written.
     pub fn literal_of(&self, b: usize) -> Option<u32> {
         self.vals.iter().find(|v| v.code == Some(b)).map(|v| v.line)
@@ -1140,6 +1149,12 @@ impl Trace {
     // The row that the literal of closure `b` is made after.
     pub fn made_at(&self, b: usize) -> usize with Panic {
         self.bodies[b].row
+    }
+
+    // The rows of the body of closure `b`, from the first to past the last.
+    pub fn ran_by(&self, b: usize) -> (usize, usize) with Panic {
+        let c = self.bodies[b].code;
+        (self.nodes[usize::from(c.lo.0)].lo, self.nodes[usize::from(c.hi.0)].hi)
     }
 
     // The parameters of closure `b`, the last first.
@@ -1535,6 +1550,26 @@ fn of_glue(cx: &mut Cx, t: TyId, named: &[InstId]) -> Buf<InstId> with Alloc, Pa
         out.push(given ?? return all)
     };
     for i in named { if !out.contains(i) { out.push(*i) } };
+    out
+}
+
+// The capabilities in scope that ending a value of type `t` gives its storage back to, where it names none:
+// the innermost of each region it lies in.
+fn givers(cx: &mut Cx, t: TyId) -> Buf<CapId> with Alloc, Panic {
+    let out: Buf<CapId> = Buf::new();
+    let around: Buf<CapId> = Buf::new();
+    for &r in &freed(cx, t, true) {
+        if around.is_empty() { cx.caps_in(&mut around) };
+        for &c in &around {
+            let at = cx.cap_of(c);
+            let n = cx.prog.effect((at.of ?? continue).effect).name;
+            if n != name::ALLOC && n != name::FREE { continue };
+            // An allocator with no region of its own serves the unit's.
+            if at.region != Some(r) && !(r is Region::Ambient && at.region.is_none()) { continue };
+            if !out.contains(&c) { out.push(c) };
+            break
+        }
+    };
     out
 }
 
@@ -2170,6 +2205,7 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
                 named.push(l)
             },
             Cap(k) => if !used.contains(&k) { used.push(k) },
+            Frees(k) => if is_own && !entered.contains(&k) { entered.push(k) },
             Stores(p, _, _) | Writes(p) => {
                 let outside = !is_local(p.root) || cx.local_of(p.root).depth <= cx.here.depth;
                 if outside {
@@ -2704,7 +2740,14 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                 i -= 1;
                 let Act::Gone(l, v) = cx.here.trace.rows[i].act else { continue };
                 if v == NONE {
-                    let given = of_glue(cx, cx.local_of(l).ty, &caps);
+                    let t = cx.local_of(l).ty;
+                    if caps.is_empty() && cx.here.depth != 0 {
+                        for &c in &givers(cx, t) {
+                            let i = instance_of_cap(cx, c);
+                            acts(cx, Act::Frees(i), line)
+                        }
+                    };
+                    let given = of_glue(cx, t, &caps);
                     let caps = put(&mut cx.here.trace.deps, &given);
                     cx.here.trace.rows[i].act = Act::Ends(l, caps)
                 };
@@ -2810,7 +2853,14 @@ fn calls(
     from: Mark,
     line: u32,
 ) with Alloc, Panic {
-    let caps = put(&mut cx.here.trace.deps, caps);
+    let (args, caps) = match what {
+        Callee::Fn(f) => {
+            let of = cx.prog.fun(f);
+            (counted(cx, args, of.params.count()), known(cx, caps, of.caps))
+        },
+        _ => (args, Buf::from_slice(caps)),
+    };
+    let caps = put(&mut cx.here.trace.deps, &caps);
     let k = number(cx.here.trace.calls.len());
     let from = number(from.rows);
     if what is Callee::Fn(_) {
@@ -2820,6 +2870,36 @@ fn calls(
     cx.here.trace.calls.push(Called { what, args, caps, out, from });
     ranges::lent(cx, k);
     acts(cx, Act::Calls(k), line)
+}
+
+// `args`, one for each of `n` parameters: a call that gives another number was refused (W-Arity), and no
+// later pass is to pair them again.
+fn counted(cx: &mut Cx, args: Span<ValId>, n: usize) -> Span<ValId> with Alloc, Panic {
+    if args.count() == n { return args };
+    let all: Buf<ValId> = Buf::from_slice(rows(&cx.here.trace.lists, args));
+    all.resize(n, NONE);
+    put(&mut cx.here.trace.lists, &all)
+}
+
+// `caps`, one for each of `ps`, in the same way: an instance of nothing known where none was given.
+fn known(cx: &mut Cx, caps: &[InstId], ps: Span<CapParam>) -> Buf<InstId> with Alloc, Panic {
+    let all: Buf<InstId> = Buf::from_slice(&caps[..caps.len().min(ps.count())]);
+    while all.len() < ps.count() {
+        let i = Instance {
+            shared: true,
+            given: Span::none(),
+            from: Source::Canonical,
+            of: None,
+            owner: None,
+            allocates: false,
+            serves: None,
+            finally: false,
+            cap: None,
+            at: cx.at,
+        };
+        all.push(instances(cx, i))
+    };
+    all
 }
 
 // `v` is the result of an op of `c`, handed `kids`: it borrows what the instance's fields do and,

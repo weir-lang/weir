@@ -26,7 +26,7 @@ use check::quote::{Part, quote};
 use check::reflect;
 use check::row;
 use check::row::{Did};
-use check::report::{Report, Rule, Spot, Told, told};
+use check::report::{Checking, Report, Rule, Spot, Told, told};
 use check::say_escape;
 use check::same::{admits};
 use check::shared;
@@ -50,15 +50,13 @@ pub enum Handed: forget copy {
 }
 
 // The type of `e`, whose place expects `want`.
-pub fn expr(cx: &mut Cx, e: &Expr, want: Option<TyId>) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn expr(cx: &mut Cx, e: &Expr, want: Option<TyId>) -> TyId with Checking, Refuse {
     expr_to(cx, e, want, Handed::Plain)
 }
 
 // The same, where the place takes `to` too.
 pub fn expr_to(cx: &mut Cx, e: &Expr, want: Option<TyId>, to: Handed) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let from = origin::mark(cx);
@@ -125,7 +123,7 @@ pub fn line_of(cx: &Cx, e: &Expr) -> u32 {
 }
 
 // Reports at `line` a value of type `got` where `want` is expected and it may not stand.
-pub fn expect_at(cx: &mut Cx, line: u32, want: TyId, got: TyId) with Alloc, Panic, Report {
+pub fn expect_at(cx: &mut Cx, line: u32, want: TyId, got: TyId) with Checking {
     if !admits(&cx.types, want, got) {
         cx.meets(want, got, line);
         let shared = if let Ty::Borrow(Mutability::Mut, t) = cx.ty(got) {
@@ -170,12 +168,7 @@ pub fn bare(e: &Expr) -> &Expr {
     }
 }
 
-fn form(cx: &mut Cx, e: &Expr, want: Option<TyId>, to: Handed) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn form(cx: &mut Cx, e: &Expr, want: Option<TyId>, to: Handed) -> TyId with Checking, Refuse {
     match e {
         Expr::At(l, e) => {
             let at = replace(&mut cx.at, *l);
@@ -286,15 +279,13 @@ fn is_exit(e: &Expr) -> Bool {
 }
 
 // The type of `b`: its tail's, or `!` where its end is not reached.
-pub fn block(cx: &mut Cx, b: &Block, want: Option<TyId>) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn block(cx: &mut Cx, b: &Block, want: Option<TyId>) -> TyId with Checking, Refuse {
     block_to(cx, b, want, Handed::Plain)
 }
 
 // The same, where the place of its value takes `to` too.
 pub fn block_to(cx: &mut Cx, b: &Block, want: Option<TyId>, to: Handed) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let last = replace(&mut cx.here.body.tail, false);
@@ -344,6 +335,8 @@ pub fn block_to(cx: &mut Cx, b: &Block, want: Option<TyId>, to: Handed) -> TyId 
     let t = if let Some(e) = &b.tail {
         believes("tail", line_of(cx, e), || state(cx));
         let t = expr_to(cx, e, want, to);
+        // Whoever takes the value does not see what it borrows.
+        prove::stores(cx, e);
         kept(cx, from, t, line_of(cx, e), ("this block", b.end))
     } else {
         UNIT
@@ -364,11 +357,7 @@ pub fn block_to(cx: &mut Cx, b: &Block, want: Option<TyId>, to: Handed) -> TyId 
 // `t`, the type of a value that leaves the scope of what is declared since `from` were in scope:
 // one that names the region of an owner that ends there is reported at `line` (R-Escape). `scope`: what
 // ends it, and where.
-pub fn kept(cx: &mut Cx, from: usize, t: TyId, line: u32, scope: (Str, u32)) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn kept(cx: &mut Cx, from: usize, t: TyId, line: u32, scope: (Str, u32)) -> TyId with Checking {
     if cx.here.dead || !cx.types.has_regions(t) { return t };
     let rs: Buf<Region> = Buf::new();
     cx.types.regions(t, &mut rs);
@@ -403,7 +392,7 @@ fn is_owner(cx: &Cx, t: TyId) -> Bool with Panic {
 }
 
 // `block`, and that its value may stand where `want` is expected, reported at its tail or its end.
-pub fn block_as(cx: &mut Cx, b: &Block, want: TyId) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn block_as(cx: &mut Cx, b: &Block, want: TyId) -> TyId with Checking, Refuse {
     let t = block(cx, b, unless_group(cx, want));
     // What the parser made a block of is its value alone.
     let at = if b.line == NOWHERE {
@@ -419,7 +408,7 @@ fn unset() -> Told with Alloc {
     told(f"`uninit` is written only as the initialiser of a `let` with a type")
 }
 
-fn bound(cx: &mut Cx, l: &ast::LetStmt) with Alloc, Panic, Report, Refuse {
+fn bound(cx: &mut Cx, l: &ast::LetStmt) with Checking, Refuse {
     let name = cx.names.of(l.name.as_bytes());
     let line = cx.at;
     cx.at = either(l.ty_line, line);
@@ -434,7 +423,6 @@ fn bound(cx: &mut Cx, l: &ast::LetStmt) with Alloc, Panic, Report, Refuse {
         return
     };
     let at = cx.row.next();
-    if bare(&l.init) is Expr::Closure(_) { cx.here.naming = Some(name) };
     let got = expr(cx, &l.init, if let Some(t) = want { unless_group(cx, t) } else { None });
     let t = match want {
         Some(want) => {

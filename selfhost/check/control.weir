@@ -30,7 +30,7 @@ use check::raw::{is_raw};
 use check::row;
 use check::row::{Did};
 use check::quote;
-use check::report::{Quiet, Report, Rule, told};
+use check::report::{Checking, Quiet, Rule, told};
 use check::same::{join};
 use check::shared;
 use check::show;
@@ -40,7 +40,7 @@ use check::why::{Why};
 use elab::name;
 use elab::name::{Name};
 use place::{either, nth};
-use refuse::{Refuse};
+use refuse::{Refusal, Refusals, Refuse};
 
 // What a value of type `t` is where the code has come to: none where the path ended.
 pub fn reached(cx: &Cx, t: TyId) -> TyId {
@@ -49,11 +49,7 @@ pub fn reached(cx: &Cx, t: TyId) -> TyId {
 
 // The type of a value that is a `t` on one path and a `u` on another, reported at `line` where
 // there is none; `what`: the paths, as `` `if` branches ``.
-pub fn joined(cx: &mut Cx, what: Str, t: TyId, u: TyId, line: u32) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn joined(cx: &mut Cx, what: Str, t: TyId, u: TyId, line: u32) -> TyId with Checking {
     join(&mut cx.types, t, u) ?? {
         cx.meets(t, u, line);
         tells(Rule::Type, line, || {
@@ -71,12 +67,7 @@ pub fn joined(cx: &mut Cx, what: Str, t: TyId, u: TyId, line: u32) -> TyId with
 const BRANCHES: Str = "`if` branches";
 
 // `if c { … } else { … }`.
-pub fn if_(cx: &mut Cx, i: &IfExpr, want: Option<TyId>, to: Handed) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn if_(cx: &mut Cx, i: &IfExpr, want: Option<TyId>, to: Handed) -> TyId with Checking, Refuse {
     let last = replace(&mut cx.here.body.tail, false);
     let leads = lead::opens(cx, i);
     let (c, not) = condition(cx, &i.cond);
@@ -100,7 +91,7 @@ pub fn if_(cx: &mut Cx, i: &IfExpr, want: Option<TyId>, to: Handed) -> TyId with
 
 // The type of the condition `e`, and what is known where it does not hold; the code goes on where it
 // does. An `if` in its place parts the path as its own branches do (R-OverflowFact clause 4).
-fn condition(cx: &mut Cx, e: &Expr) -> (TyId, Truths) with Alloc, Panic, Report, Refuse {
+fn condition(cx: &mut Cx, e: &Expr) -> (TyId, Truths) with Checking, Refuse {
     match e {
         Expr::At(l, e) => {
             let at = replace(&mut cx.at, *l);
@@ -134,12 +125,12 @@ fn condition(cx: &mut Cx, e: &Expr) -> (TyId, Truths) with Alloc, Panic, Report,
     }
 }
 
-fn chosen(cx: &mut Cx, b: &Block) -> (TyId, Truths) with Alloc, Panic, Report, Refuse {
+fn chosen(cx: &mut Cx, b: &Block) -> (TyId, Truths) with Checking, Refuse {
     if b.stmts.is_empty() { if let Some(e) = &b.tail { return condition(cx, e) } };
     let t = block(cx, b, None);
     // A literal after other code is still one; what else a tail tests is of that code's names.
     if let Some(e) = &b.tail { if bare(e) is Expr::Bool(_) { return (t, prove::parts(cx, e)) } };
-    (t, prove::blurred(cx))
+    (t, cx.here.flow.truths.clone())
 }
 
 // What the patterns of a `match` name.
@@ -159,7 +150,7 @@ pub fn match_(
     on: &Expr,
     arms: &Buf<MatchArm>,
     want: Option<TyId>,
-) -> TyId with Alloc, Panic, Report, Refuse {
+) -> TyId with Checking, Refuse {
     let made = origin::mark(cx);
     let carried = carry::mark(cx);
     let last = replace(&mut cx.here.body.tail, false);
@@ -208,7 +199,7 @@ pub fn match_(
     reached(cx, t)
 }
 
-fn subject(cx: &Cx, m: MatchMode, of: TyId, line: u32) -> Subject with Alloc, Panic, Report {
+fn subject(cx: &Cx, m: MatchMode, of: TyId, line: u32) -> Subject with Checking {
     match cx.ty(of) {
         Ty::Named(d, _, _) if !cx.prog.is_lost(d) => match (cx.prog.data(d).shape, m) {
             (Shape::Enum(_), _) => return Subject::Variants(d),
@@ -235,7 +226,7 @@ fn subject(cx: &Cx, m: MatchMode, of: TyId, line: u32) -> Subject with Alloc, Pa
 }
 
 // Judges that `arms` name each variant once, or the struct once (W-Match clauses 1 and 3).
-fn covered(cx: &mut Cx, s: Subject, arms: &Buf<MatchArm>) with Alloc, Panic, Report {
+fn covered(cx: &mut Cx, s: Subject, arms: &Buf<MatchArm>) with Checking {
     let met: Buf<Name> = Buf::new();
     for a in arms {
         for p in &a.pats {
@@ -290,7 +281,7 @@ fn arm(
     part: Option<descend::Part>,
     a: &MatchArm,
     want: Option<TyId>,
-) -> TyId with Alloc, Panic, Report, Refuse {
+) -> TyId with Checking, Refuse {
     let (matched, brought, whose) = matched;
     let open = cx.open();
     let from = cx.scope();
@@ -355,6 +346,7 @@ fn arm(
     origin::over(cx, matched);
     let made = origin::mark(cx);
     let t = expr(cx, &a.body, want);
+    prove::stores(cx, &a.body);
     cx.here.body.end = around;
     origin::leaves(cx, from, origin::installed(cx), origin::top(cx, made), end);
     let t = kept(cx, from, t, end, ("this `match` arm", end));
@@ -381,11 +373,7 @@ fn field_name(cx: &Cx, s: Subject, n: Name, i: usize) -> Option<Name> with Panic
 }
 
 // What pattern `n` binds in a value of type `of`, in `out`; whether it names anything there.
-fn payload(cx: &mut Cx, of: TyId, s: Subject, n: Name, out: &mut Buf<TyId>) -> Bool with
-    Alloc,
-    Panic,
-    Report,
-{
+fn payload(cx: &mut Cx, of: TyId, s: Subject, n: Name, out: &mut Buf<TyId>) -> Bool with Checking {
     match (s, cx.ty(of)) {
         (Subject::Fields(d), Ty::Named(_, home, args)) => {
             if cx.prog.data(d).name == n {
@@ -437,12 +425,7 @@ fn payload(cx: &mut Cx, of: TyId, s: Subject, n: Name, out: &mut Buf<TyId>) -> B
 }
 
 // `loop { … }`.
-pub fn loop_(cx: &mut Cx, l: &LoopExpr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn loop_(cx: &mut Cx, l: &LoopExpr, want: Option<TyId>) -> TyId with Checking, Refuse {
     if comes_round(l) { cx.row.note(Did::Loop, cx.at) };
     settles(cx, &l.label, want, None, &l.body);
     // One that nothing leaves ends the path where it starts.
@@ -451,12 +434,6 @@ pub fn loop_(cx: &mut Cx, l: &LoopExpr, want: Option<TyId>) -> TyId with
     let left = cx.here.body.loops.pop().and_then(|l| l.left) ?? NEVER;
     if left != NEVER { origin::goes_on(cx, row) };
     left
-}
-
-// Drops what a walk leaves unjudged: it is walked again.
-pub handler Unheard for Refuse -> Unit {
-    fn outside(_what, _unit) {}
-    raise fn stop() {}
 }
 
 // The most walks that find what is known at a loop's head: past it more is taken for known than is,
@@ -494,11 +471,14 @@ fn trial(
     b: &Block,
 ) -> Option<Truths> with Alloc, Panic {
     let known: Option<Truths> = None;
+    // What it leaves unjudged is dropped: it is walked again.
+    let refused: Buf<Refusal> = Buf::new();
     {
         with Quiet;
-        with Unheard;
+        with Refusals(&mut refused);
         let (_, back) = turns(cx, l, want, each, b);
-        known = back
+        known = back;
+        true
     };
     known
 }
@@ -508,7 +488,7 @@ fn trial(
 fn turns(cx: &mut Cx, l: &Option<String>, want: Option<TyId>, each: Option<Each>, b: &Block) -> (
     Option<Flow>,
     Option<Truths>,
-) with Alloc, Panic, Report, Refuse {
+) with Checking, Refuse {
     let i = enter(cx, l, want, b.end);
     let open = cx.open();
     if let Some(e) = each {
@@ -534,7 +514,7 @@ fn enter(cx: &mut Cx, l: &Option<String>, want: Option<TyId>, end: u32) -> usize
 }
 
 // One turn of the `i`th loop, which drops what its body `b` makes.
-fn turn(cx: &mut Cx, i: usize, b: &Block) with Alloc, Panic, Report, Refuse {
+fn turn(cx: &mut Cx, i: usize, b: &Block) with Checking, Refuse {
     let t = block(cx, b, None);
     let line = if let Some(e) = &b.tail { line_of(cx, e) } else { b.end };
     flow::dropped(cx, t, line, Why::Dropped(t));
@@ -552,9 +532,7 @@ pub struct Each: forget copy {
 // Judges `b`, the body of a loop that ends by itself and may run no turn, so the path to it goes
 // on past it (W-For clause 3). `each`: what every turn binds.
 pub fn bounded(cx: &mut Cx, l: &Option<String>, each: Option<Each>, b: &Block) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let before = cx.here.flow.truths.clone();
@@ -571,7 +549,7 @@ pub fn bounded(cx: &mut Cx, l: &Option<String>, each: Option<Each>, b: &Block) w
 }
 
 // `for x in lo..hi { … }`.
-pub fn for_(cx: &mut Cx, f: &ForExpr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn for_(cx: &mut Cx, f: &ForExpr) -> TyId with Checking, Refuse {
     // An untyped literal takes the other bound's type (W-For clause 1).
     let ((lo, from), (hi, to)) = if is_untyped(&f.lo) && !is_untyped(&f.hi) {
         let hi = expr(cx, &f.hi, None);
@@ -613,7 +591,7 @@ fn integer(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
 }
 
 // `par[c] i in 0..n { … }`.
-pub fn par(cx: &mut Cx, p: &ParExpr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn par(cx: &mut Cx, p: &ParExpr) -> TyId with Checking, Refuse {
     let th = cx.names.of(p.cap.as_bytes());
     par::placed(cx, th, p.cap_line);
     let on = if let Some(Bound::Cap(c)) = cx.lookup(th) { Some(c) } else { None };
@@ -674,7 +652,7 @@ fn is_several(e: &Expr) -> Bool {
 }
 
 // `return e`.
-pub fn return_(cx: &mut Cx, v: &Option<Box<Expr>>) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn return_(cx: &mut Cx, v: &Option<Box<Expr>>) -> TyId with Checking, Refuse {
     let want = cx.here.body.ret;
     cx.here.body.tail = !cx.here.body.owed.is_empty();
     let (t, line) = carried(cx, v, Some(want));
@@ -714,9 +692,7 @@ pub fn return_(cx: &mut Cx, v: &Option<Box<Expr>>) -> TyId with Alloc, Panic, Re
 
 // The type of what an exit carries, and the line it is at.
 fn carried(cx: &mut Cx, v: &Option<Box<Expr>>, want: Option<TyId>) -> (TyId, u32) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let Some(e) = v else { return (UNIT, cx.at) };
@@ -726,9 +702,7 @@ fn carried(cx: &mut Cx, v: &Option<Box<Expr>>, want: Option<TyId>) -> (TyId, u32
 
 // `break 'l e`.
 pub fn break_(cx: &mut Cx, l: &Option<String>, v: &Option<Box<Expr>>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let Some(i) = target(cx, "break", l) else {
@@ -754,7 +728,7 @@ pub fn break_(cx: &mut Cx, l: &Option<String>, v: &Option<Box<Expr>>) -> TyId wi
 }
 
 // `continue 'l`.
-pub fn continue_(cx: &mut Cx, l: &Option<String>) -> TyId with Alloc, Panic, Report {
+pub fn continue_(cx: &mut Cx, l: &Option<String>) -> TyId with Checking {
     if let Some(i) = target(cx, "continue", l) {
         if held::exits(cx, Some(i)) {
             cx.row.note(Did::Exits(cx.here.body.loops[i].from), cx.at);
@@ -766,7 +740,7 @@ pub fn continue_(cx: &mut Cx, l: &Option<String>) -> TyId with Alloc, Panic, Rep
 
 // The place among the loops around of the one that `exit`, labelled `l`, leaves or goes on with:
 // none, and none out of a `par` branch, both reported (W-Exit clause 2, R-Par clause 9).
-fn target(cx: &mut Cx, exit: Str, l: &Option<String>) -> Option<usize> with Alloc, Panic, Report {
+fn target(cx: &mut Cx, exit: Str, l: &Option<String>) -> Option<usize> with Checking {
     let label = if let Some(l) = l { Some(cx.names.of(l.as_bytes())) } else { None };
     let i = cx.here.body.loops.len();
     while 0 < i {

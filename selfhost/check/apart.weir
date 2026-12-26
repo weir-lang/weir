@@ -17,7 +17,7 @@ use check::gets::{Gets};
 use check::installs::{Installs};
 use check::numbers::{Shifts, To, Way};
 use check::puts::{Puts};
-use check::report::{Hears, Heard, Report, again};
+use check::report::{Checking, Heard, Hears, Report, again};
 use check::row::{Rows};
 use check::say_bound::{Asking};
 use check::say_fact::{Proof, numbered};
@@ -29,7 +29,7 @@ use check::unused::{Ending};
 use elab::name;
 use elab::name::{Name};
 use many::{Many, apart, cut, each_or, taken};
-use refuse::{Refuse};
+use refuse::{Refusal, Refusals, Refuse};
 use table::{Shift, number};
 
 // What a run of items weighs at least, a program of one run being typed by the checker that asks: a
@@ -99,20 +99,10 @@ struct Piece {
     asked: Buf<(usize, Need)>,
     // What it reported, what it refused, and whether that ended it.
     heard: Buf<Heard>,
-    refused: Buf<(Buf<u8>, Buf<u8>)>,
+    refused: Buf<Refusal>,
     stopped: Bool,
     // The items at fault.
     of: Buf<usize>,
-}
-
-// What a run refuses, for the checker that asks to refuse in its turn. Answers whether that ended it.
-handler Refused(to: &mut Buf<(Buf<u8>, Buf<u8>)>) for Refuse -> Bool with Alloc {
-    fn outside(what, unit) {
-        self.to.push((Buf::from_slice(what), Buf::from_slice(unit)))
-    }
-    fn stop() {
-        true
-    }
 }
 
 impl Crew {
@@ -129,16 +119,10 @@ impl Crew {
         Report,
         Refuse,
     {
-        let runs = if width() < 2 || hears() {
-            Buf::new()
-        } else {
-            cut(works.len(), LEAST, |i| weight(&works[i]))
-        };
-        if runs.len() < 2 {
-            let of: Buf<usize> = Buf::new();
-            for w in works, i in 0.. { if is_faulty(cx, w) { of.push(i) } };
-            return of
-        };
+        // Told apart first: a program that has one thread is made without the rest.
+        if width() < 2 || hears() { return in_turn(cx, works) };
+        let runs = cut(works.len(), LEAST, |i| weight(&works[i]));
+        if runs.len() < 2 { return in_turn(cx, works) };
         if self.all.is_empty() {
             let cx = &*cx;
             self.all = each_or(width(), |_| Worker::new(cx))
@@ -206,6 +190,12 @@ impl Crew {
     }
 }
 
+fn in_turn(cx: &mut Cx, works: &[Work]) -> Buf<usize> with Checking, Refuse {
+    let of: Buf<usize> = Buf::new();
+    for w in works, i in 0.. { if is_faulty(cx, w) { of.push(i) } };
+    of
+}
+
 // Counts into `at` the rows of each table that units alone add to and that their rows name.
 fn counts(
     at: &mut Shifts,
@@ -257,13 +247,14 @@ impl Worker {
             ended: cx.ended.len(),
         };
         let heard: Buf<Heard> = Buf::new();
-        let refused: Buf<(Buf<u8>, Buf<u8>)> = Buf::new();
+        // What it refuses, for the checker that asks to refuse in its turn.
+        let refused: Buf<Refusal> = Buf::new();
         let of: Buf<usize> = Buf::new();
-        let stopped = {
+        let whole = {
             with Hears(&mut heard, 0);
-            with Refused(&mut refused) {
+            with Refusals(&mut refused) {
                 for i in run { if is_faulty(cx, &works[i]) { of.push(i) } };
-                false
+                true
             }
         };
         cx.row.settle();
@@ -311,7 +302,7 @@ impl Worker {
             asked: replace(&mut cx.asked, Buf::new()),
             heard,
             refused,
-            stopped,
+            stopped: !whole,
             of,
         }
     }
@@ -381,7 +372,7 @@ impl Piece {
     }
 
     // Adds its rows, renumbered, to `cx`, and tells what it reported and refused.
-    fn ends(self, cx: &mut Cx, of: &mut Buf<usize>) with Alloc, Panic, Report, Refuse {
+    fn ends(self, cx: &mut Cx, of: &mut Buf<usize>) with Checking, Refuse {
         cx.row.append(replace(&mut self.row, Rows::new()));
         cx.kept.append(&mut self.kept);
         cx.past.append(&mut self.past);
@@ -408,7 +399,7 @@ impl Piece {
         cx.asked.append(&mut self.asked);
         of.append(&mut self.of);
         again(replace(&mut self.heard, Buf::new()));
-        for (what, unit) in &self.refused { outside(what, unit) };
+        for r in &self.refused { outside(&r.what, &r.unit) };
         if self.stopped { stop() }
     }
 }

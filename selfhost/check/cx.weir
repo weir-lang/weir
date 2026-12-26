@@ -32,7 +32,7 @@ use check::par::{Beside};
 use check::cycles::{Edge};
 use check::evaluated::{Evaluated};
 use check::decl::{EffectAt, FnId, HandlerId, Item, Op, Prog, TParam, count};
-use check::report::{Found, Report, Rule, Told};
+use check::report::{Checking, Found, Report, Rule, Told};
 use check::recall::{Recall};
 use check::row::{CodeId, Noted, Rows, Unit_};
 use check::same::{admits};
@@ -395,14 +395,15 @@ pub struct Here {
     pub terms: Terms,
     // The `if`s around the code whose first test gives no fact (check::lead).
     pub leads: Buf<Lead>,
-    // What the unit does with its names, and the name that the closure judged next is bound to.
+    // What the unit does with its names.
     pub scan: Scan,
-    pub naming: Option<Name>,
     // Callback parameters that take no abort: a guard around a call of one would not hold there
     // (R-Envelope clause 9).
     pub calm: Buf<LocalId>,
     // How many loops around are walked to find what is known at their heads (check::control).
     pub tries: u32,
+    // The types of the operands of the built-in judged last.
+    pub operands: Option<List<TyId>>,
     // The fields of `self` that code which ends it moves out one by one, each a local no name
     // reaches (W-Move clause 1).
     pub fields: Buf<(Name, LocalId)>,
@@ -623,6 +624,9 @@ pub struct Cx {
     pub evaluated: Evaluated,
     // The items that the program's `use` lines bring in, by their Core W names, and what it calls each.
     pub imports: Buf<(Name, Name)>,
+    // Whether the program is written in Core W: what is told of a surface program has Core W's names,
+    // which are read again as its author's (elab::reading).
+    pub is_core: Bool,
     // The `impl`s left out for a fault: `Heads::absent`.
     pub absent: Buf<(Name, Option<Name>)>,
     pub locals: Buf<Local>,
@@ -636,6 +640,8 @@ pub struct Cx {
     // The type parameters whose values the code of their declarations destroys, and the uses of
     // those declarations.
     pub ended: HashSet<ParamId>,
+    // Those whose values it destroys by whatever capability, once every body is judged.
+    pub spent: HashSet<ParamId>,
     pub used: Buf<Used>,
     // The types whose values raw code destroys, by the capabilities it names.
     pub razed: Buf<TyId>,
@@ -659,6 +665,9 @@ pub struct Cx {
     pub gets: Gets,
     pub puts: Puts,
     pub envelopes: Buf<Envelope>,
+    // Of a unit's callback parameter `.1`, that it may not suspend as cleanup on what it is given as its
+    // own capability `.2` (check::cancelled).
+    pub quiet: Buf<(usize, u32, u32)>,
     // What code puts in raw storage (check::slots).
     pub slots: Filled,
     // By handler (check::install).
@@ -806,6 +815,7 @@ impl Cx {
             reads: (Buf::new(), Buf::new()),
             evaluated: Evaluated::new(),
             imports: self.imports.clone(),
+            is_core: self.is_core,
             absent: self.absent.clone(),
             locals: Buf::new(),
             caps: Buf::new(),
@@ -814,6 +824,7 @@ impl Cx {
             pending: None,
             judged: HashMap::new(),
             ended: self.ended.clone(),
+            spent: self.spent.clone(),
             razed: self.razed.clone(),
             publishes: self.publishes,
             goes: HashSet::new(),
@@ -824,6 +835,7 @@ impl Cx {
             gets: Gets::new(),
             puts: Puts::new(),
             envelopes: Buf::new(),
+            quiet: Buf::new(),
             slots: Filled::new(),
             answers: self.answers.clone(),
             edged: Buf::new(),
@@ -888,6 +900,7 @@ impl Cx {
             reads: (Buf::new(), Buf::new()),
             evaluated: Evaluated::new(),
             imports: Buf::new(),
+            is_core: false,
             absent: Buf::new(),
             locals: Buf::new(),
             caps: Buf::new(),
@@ -896,6 +909,7 @@ impl Cx {
             pending: Some(Buf::new()),
             judged: HashMap::new(),
             ended: HashSet::new(),
+            spent: HashSet::new(),
             razed: Buf::new(),
             publishes: false,
             goes: HashSet::new(),
@@ -909,6 +923,7 @@ impl Cx {
             gets: Gets::new(),
             puts: Puts::new(),
             envelopes: Buf::new(),
+            quiet: Buf::new(),
             slots: Filled::new(),
             answers: Buf::new(),
             edged: Buf::new(),
@@ -1392,9 +1407,9 @@ fn nowhere(unit: Name) -> Here with Alloc {
         terms: Terms::new(),
         leads: Buf::new(),
         scan: Scan::new(),
-        naming: None,
         calm: Buf::new(),
         tries: 0,
+        operands: None,
         fields: Buf::new(),
         boxing: None,
         taken: Buf::new(),
@@ -1433,7 +1448,7 @@ pub fn faulty(rule: Rule, at: u32, say: fn() -> Told within edges {A}) -> TyId w
 }
 
 // Whether a value of type `got` may stand where `want` is expected; reported where it may not.
-pub fn expect(cx: &mut Cx, want: TyId, got: TyId) with Alloc, Panic, Report {
+pub fn expect(cx: &mut Cx, want: TyId, got: TyId) with Checking {
     if !admits(&cx.types, want, got) {
         cx.meets(want, got, cx.at);
         tells(Rule::Type, cx.at, || show::expected(cx, want, got))

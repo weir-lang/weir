@@ -11,7 +11,7 @@ use check::cx::{Cx, Place, faulty};
 use check::decl::{Data, EffectAt, Item, Shape, Site, count};
 use check::bound::{instantiable};
 use check::formed::{formed};
-use check::report::{Report, Rule, told};
+use check::report::{Checking, Rule, told};
 use check::show;
 use check::show::{Whom};
 use check::types::{Bound, BoundId, CapTy, DataId, EffectId, ERROR, FnTy, FnTyId, Inside, Len};
@@ -64,7 +64,7 @@ const TYPES: [Str; 37] = [
 ];
 
 // The type `t` is where it stands; `ERROR` for one with a name nothing declares.
-pub fn written(cx: &mut Cx, t: &ast::Ty) -> TyId with Alloc, Panic, Report {
+pub fn written(cx: &mut Cx, t: &ast::Ty) -> TyId with Checking {
     let out = match t {
         ast::Ty::Unit => Ty::Unit,
         ast::Ty::Int => Ty::Int,
@@ -201,7 +201,7 @@ fn lost(cx: &mut Cx, n: Name) -> Option<DataId> with Alloc, Panic {
 
 // Reports `n`, which names no type, with the one it may stand for: Rust's name for one Weir spells
 // otherwise, or one that differs by case alone.
-fn unknown(cx: &Cx, n: Name) -> TyId with Alloc, Panic, Report {
+fn unknown(cx: &Cx, n: Name) -> TyId with Checking {
     // What a surface program has there was told of as it was elaborated.
     if cx.names.text(n).is_empty() { return ERROR };
     faulty(Rule::Name, cx.at, || {
@@ -226,12 +226,12 @@ fn unknown(cx: &Cx, n: Name) -> TyId with Alloc, Panic, Report {
     })
 }
 
-pub fn written_all(cx: &mut Cx, ts: &Buf<ast::Ty>) -> List<TyId> with Alloc, Panic, Report {
+pub fn written_all(cx: &mut Cx, ts: &Buf<ast::Ty>) -> List<TyId> with Checking {
     written_at(cx, ts, NOWHERE)
 }
 
 // Type argument `i` of `c`, read at its own place.
-pub fn targ(cx: &mut Cx, c: &ast::Call, i: usize) -> TyId with Alloc, Panic, Report {
+pub fn targ(cx: &mut Cx, c: &ast::Call, i: usize) -> TyId with Checking {
     let line = cx.at;
     cx.at = either(nth(c.targs_line, i), line);
     let t = written(cx, &c.targs[i]);
@@ -240,11 +240,7 @@ pub fn targ(cx: &mut Cx, c: &ast::Call, i: usize) -> TyId with Alloc, Panic, Rep
 }
 
 // `written_all` of types that have places of their own, the first's `first` (`place::nth`).
-pub fn written_at(cx: &mut Cx, ts: &Buf<ast::Ty>, first: u32) -> List<TyId> with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn written_at(cx: &mut Cx, ts: &Buf<ast::Ty>, first: u32) -> List<TyId> with Checking {
     if ts.is_empty() { return NO_TYS };
     let line = cx.at;
     // What one of them takes itself has none.
@@ -268,11 +264,7 @@ fn is_owned(cx: &mut Cx, t: &ast::Ty) -> Bool with Alloc, Panic {
 }
 
 // Struct or enum `d` at `args`, in `home` when it has one: `ERROR` where they are not what it takes.
-fn named(cx: &mut Cx, d: DataId, home: Option<Region>, args: List<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-{
+fn named(cx: &mut Cx, d: DataId, home: Option<Region>, args: List<TyId>) -> TyId with Checking {
     let ps = cx.prog.data(d).tparams;
     let what = Whom::Item(cx.prog.data(d).name);
     if !instantiable(cx, ps, args, what) { return ERROR };
@@ -281,7 +273,7 @@ fn named(cx: &mut Cx, d: DataId, home: Option<Region>, args: List<TyId>) -> TyId
 }
 
 // The region a type names by `r`.
-pub fn region(cx: &mut Cx, r: &String) -> Region with Alloc, Panic, Report {
+pub fn region(cx: &mut Cx, r: &String) -> Region with Checking {
     let n = cx.names.of(r.as_bytes());
     if let Some(r) = bound_region(cx, n) { return r };
     if cx.is_faulty(n) { return Region::Lost(name::NONE) };
@@ -325,7 +317,7 @@ pub fn bound_region(cx: &Cx, n: Name) -> Option<Region> with Panic {
 }
 
 // The number of elements or lanes `n` is.
-fn length(cx: &mut Cx, n: &ast::Len) -> Len with Alloc, Panic, Report {
+fn length(cx: &mut Cx, n: &ast::Len) -> Len with Checking {
     match n {
         ast::Len::Lit(n) => Len::Lit(*n),
         ast::Len::Const(c) => {
@@ -348,7 +340,7 @@ fn length(cx: &mut Cx, n: &ast::Len) -> Len with Alloc, Panic, Report {
 }
 
 // The signature a `fn` or `dyn` type writes.
-fn signature(cx: &mut Cx, f: &ast::FnTy) -> FnTyId with Alloc, Panic, Report {
+fn signature(cx: &mut Cx, f: &ast::FnTy) -> FnTyId with Checking {
     cx.binds(&f.rparams);
     let caps = granted(cx, &f.caps);
     let params = written_all(cx, &f.params);
@@ -371,7 +363,7 @@ pub fn called(cx: &mut Cx, rs: &Buf<String>, cs: &Buf<ast::CapParam>) -> List<Na
 }
 
 // The capabilities a closure takes. One whose effect nothing declares is reported and left out.
-pub fn caps(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> List<CapTy> with Alloc, Panic, Report {
+pub fn caps(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> List<CapTy> with Checking {
     // A capability list may name `home`: the value's its `drops` use ends (W-Name clause 2).
     let place = replace(&mut cx.here.place, Place::Glue);
     let l = granted(cx, cs);
@@ -379,18 +371,14 @@ pub fn caps(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> List<CapTy> with Alloc, Pan
     l
 }
 
-fn granted(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> List<CapTy> with Alloc, Panic, Report {
+fn granted(cx: &mut Cx, cs: &Buf<ast::CapParam>) -> List<CapTy> with Checking {
     let out: Buf<CapTy> = Buf::new();
     for c in cs { if let Some(t) = cap(cx, c, cs) { out.push(t) } };
     cx.types.caps.id(&out)
 }
 
 // Capability parameter `c` of the list `cs`.
-pub fn cap(cx: &mut Cx, c: &ast::CapParam, cs: &Buf<ast::CapParam>) -> Option<CapTy> with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn cap(cx: &mut Cx, c: &ast::CapParam, cs: &Buf<ast::CapParam>) -> Option<CapTy> with Checking {
     let n = cx.names.of(c.effect.as_bytes());
     let region = if let Some(r) = &c.region { Some(region(cx, r)) } else { None };
     let args = written_all(cx, &c.effect_args);
@@ -409,11 +397,7 @@ pub fn cap(cx: &mut Cx, c: &ast::CapParam, cs: &Buf<ast::CapParam>) -> Option<Ca
 }
 
 // Effect `e` at `args`, those left out at their defaults, which may name the ones before them.
-pub fn effect_at(cx: &mut Cx, e: EffectId, args: List<TyId>) -> Option<EffectAt> with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn effect_at(cx: &mut Cx, e: EffectId, args: List<TyId>) -> Option<EffectAt> with Checking {
     let ps = cx.prog.effect(e).tparams;
     let args = cx.prog.filled(&mut cx.types, e, args);
     if !instantiable(cx, ps, args, Whom::Effect(cx.prog.effect(e).name)) { return None };

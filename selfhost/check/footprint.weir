@@ -4,6 +4,7 @@ use std::buf::{Buf};
 use std::set::{HashSet};
 use std::string::{String};
 use ast::{Block, Expr, MatchMode, Mutability};
+use builtin::{Array, Lanes, Op, View};
 use check::cx::{Cx};
 use check::decl::{Item, Param};
 use check::entry::{ELEMENTS};
@@ -23,6 +24,16 @@ pub struct Write: forget copy {
     pub shape: Bool = false,
     // Of elements, the parameter that says which one, as std publishes.
     pub at: Option<u32> = None,
+}
+
+// How an argument may lend what its local leads to.
+enum Lent: forget copy {
+    No,
+    // It is the local, which may be an `&mut`, or hold a value read there.
+    Name,
+    // An `&mut` of the local, and one of a place it leads to.
+    Itself,
+    Behind,
 }
 
 // A function's `&mut` parameter, or a field of it, handed on as argument `at` of a call of `to`.
@@ -56,7 +67,7 @@ handler Assigned(
     past: &mut Buf<Name>,
     // Those handed on, or a field of each, to the function of that name as that argument; whether by
     // an `&mut`.
-    handed: &mut Buf<(Name, Option<Name>, Name, u32, Bool)>,
+    handed: &mut Buf<(Name, Option<Name>, Name, u32, Lent)>,
     // Those lent to code that is not known.
     lent: &mut Buf<(Name, Option<Name>)>,
 ) for Visit with Alloc, Panic {
@@ -128,7 +139,12 @@ handler Assigned(
                 let x = self.cx.names.of(x.as_bytes());
                 let f = f.map(|f| self.cx.names.of(f.as_bytes()));
                 let to = self.cx.names.of(c.callee.as_bytes());
-                let lent = bare(a) is Expr::Borrow(Mutability::Mut, _) | Expr::Var(_);
+                let lent = match bare(a) {
+                    Expr::Borrow(Mutability::Mut, p) if bare(p) is Expr::Var(_) => Lent::Itself,
+                    Expr::Borrow(Mutability::Mut, _) => Lent::Behind,
+                    Expr::Var(_) => Lent::Name,
+                    _ => Lent::No,
+                };
                 self.handed.push((x, f, to, i, lent))
             },
             Part::Expr(Expr::For(f)) => {
@@ -239,14 +255,13 @@ struct Names {
 }
 
 impl Names {
-    // The parameters that `x` may be, or be a borrow of some of, and whether it is that. A name bound to
-    // borrows of several may be of each.
+    // The parameters that `x` may be, or be a borrow of some of, and whether it may be that. A name bound
+    // to borrows of several may be of each, and one that a parameter has too may be that.
     fn params(&self, x: Name) -> Buf<(u32, Bool)> with Alloc, Panic {
         let out: Buf<(u32, Bool)> = Buf::new();
-        if !self.bound.contains(&x) {
-            if let Some(i) = self.number(x) { out.push((i, false)) };
-            return out
-        };
+        let again = self.bound.contains(&x);
+        if let Some(i) = self.number(x) { out.push((i, again)) };
+        if !again { return out };
         let left: Buf<Name> = Buf::new();
         let met: HashSet<Name> = HashSet::new();
         left.push(x);
@@ -279,7 +294,7 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
     let (met, bound): (Buf<(Name, Option<Name>)>, Buf<Name>) = (Buf::new(), Buf::new());
     let alias: Buf<Alias> = Buf::new();
     let past: Buf<Name> = Buf::new();
-    let handed: Buf<(Name, Option<Name>, Name, u32, Bool)> = Buf::new();
+    let handed: Buf<(Name, Option<Name>, Name, u32, Lent)> = Buf::new();
     let lent: Buf<(Name, Option<Name>)> = Buf::new();
     {
         with Assigned(cx, &mut met, &mut bound, &mut alias, &mut past, &mut handed, &mut lent);
@@ -297,14 +312,20 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
             if runs {
                 out.push(Write { param, field, whole: false })
             } else {
-                // What a name bound below holds may be a value read there, no `&mut`.
-                cx.hands.push(Hand { by, param, field, part, lent: lent && !part, to, at })
+                let lent = match lent {
+                    Lent::No => false,
+                    Lent::Behind => true,
+                    // Of a name bound below, that name's own storage.
+                    Lent::Itself => !part,
+                    Lent::Name => !part || takes_mut(cx, to, at),
+                };
+                cx.hands.push(Hand { by, param, field, part, lent, to, at })
             }
         }
     };
     for &(x, field) in &lent {
         for &(param, part) in &names.params(x) {
-            if !part { out.push(Write { param, field, whole: false }) }
+            out.push(Write { param, field: if part { None } else { field }, whole: false })
         }
     };
     for &x in &past {
@@ -317,6 +338,21 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
     };
     for i in 0..out.len() { out[i] = seen(cx, ps, out[i]) };
     put(&mut cx.prog.writes, &out)
+}
+
+// Whether `to`, a built-in or a closure, may take an `&mut` as its argument `at`, which it writes through.
+fn takes_mut(cx: &Cx, to: Name, at: u32) -> Bool {
+    let Some(o) = cx.names.op(to) else { return cx.item(to).is_none() };
+    match o {
+        Op::Swap => true,
+        // Those that take none.
+        Op::Arith(_) | Op::Bits(_) | Op::Convert(_) | Op::Float(_) | Op::Reduce(_) => false,
+        Op::Array(Get | Ref | Array::View | Empty | Repeat) => false,
+        Op::View(Len | At | View::Get | View::Slice | StrLen | StrByte | StrBytes) => false,
+        Op::Word(LoadLe | LoadBe | StrLoadLe | StrLoadBe) => false,
+        Op::Lanes(l) => l is Lanes::Store && at == 0,
+        _ => at == 0,
+    }
 }
 
 // `w`, a write through one of `ps`: one through a view is of the elements, for its length is its own.

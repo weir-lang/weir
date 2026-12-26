@@ -12,7 +12,7 @@ use check::kind::{parts};
 use check::owner;
 use check::place::{operand};
 use check::prints::{note_raw};
-use check::report::{Report, Rule, told};
+use check::report::{Checking, Rule, told};
 use check::show;
 use check::sig::{Sig};
 use check::slots::{note_store};
@@ -45,9 +45,7 @@ pub fn holds_raw(cx: &Cx, t: TyId) -> Bool with Panic {
 }
 
 pub fn call(cx: &mut Cx, r: Raw, s: Sig, c: &Call, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     if is_unsafe(r) && !cx.here.unsafe_ {
@@ -175,7 +173,7 @@ fn pointer_region(cx: &Cx, want: Option<TyId>) -> Region with Panic {
 }
 
 // `alloc_raw<T>[c](n)`, `alloc_raw<T>[c](n, align)`.
-fn alloc_raw(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn alloc_raw(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Checking, Refuse {
     let t = typed(cx, s, c, None).t;
     exposes(cx, t, either(c.targs_line, cx.at));
     if c.args.len() == 2 { aligned(cx, &c.callee, &c.args[1], t) };
@@ -184,13 +182,13 @@ fn alloc_raw(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, R
 }
 
 // Reports the pointer operand of `c` where what it points to is not plain data.
-fn exposed(cx: &mut Cx, c: &Call, t: Typed) with Alloc, Panic, Report {
+fn exposed(cx: &mut Cx, c: &Call, t: Typed) with Checking {
     let Ty::Ptr(_, u) = cx.ty(t.t) else { return };
     exposes(cx, u, line_of(cx, &c.args[0]))
 }
 
 // Reports at `at` raw storage of `t` that is not plain data (R-UnsafeOpaque).
-fn exposes(cx: &mut Cx, t: TyId, at: u32) with Alloc, Panic, Report {
+fn exposes(cx: &mut Cx, t: TyId, at: u32) with Checking {
     let Some(what) = opaque(cx, t) else { return };
     tells(
         Rule::UnsafeOpaque,
@@ -233,7 +231,7 @@ pub const PAGE: u64 = 4096;
 
 // The alignment `e` that `f` gives a block of `t`s: a power of two known as the program is compiled,
 // no less than `t`'s own (W-Align clause 5).
-fn aligned(cx: &mut Cx, f: &String, e: &Expr, t: TyId) with Alloc, Panic, Report {
+fn aligned(cx: &mut Cx, f: &String, e: &Expr, t: TyId) with Checking {
     if t == ERROR { return };
     let least = if cx.is_open() { 1 } else { align(cx, t, 0) };
     let fits = match length(cx, e) {
@@ -293,7 +291,7 @@ enum Does: forget copy {
 }
 
 // Reports the capabilities of `c` where they are not the one that serves the region of `p`.
-fn serving(cx: &mut Cx, c: &Call, p: TyId, does: Does) with Alloc, Panic, Report {
+fn serving(cx: &mut Cx, c: &Call, p: TyId, does: Does) with Checking {
     let Ty::Ptr(r, _) = cx.ty(p) else { return };
     let role = if does is Frees { "Free" } else { "Alloc" };
     if c.caps.len() != 1 {
@@ -319,12 +317,7 @@ fn serving(cx: &mut Cx, c: &Call, p: TyId, does: Does) with Alloc, Panic, Report
 }
 
 // The address of what the operand lends or is.
-fn address(cx: &mut Cx, r: Raw, c: &Call, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn address(cx: &mut Cx, r: Raw, c: &Call, want: Option<TyId>) -> TyId with Checking, Refuse {
     let t = operand(cx, &c.args[0], None);
     if t == ERROR { return ERROR };
     let of = cx.ty(t);

@@ -29,7 +29,7 @@ use check::quote;
 use check::quote::{quote};
 use check::raw::{is_raw};
 use check::puts::{note_crossed};
-use check::report::{Quiet, Report, Rule, Told, told};
+use check::report::{Checking, Quiet, Report, Rule, Told, told};
 use check::row;
 use check::say_escape;
 use check::same::{alike};
@@ -112,7 +112,7 @@ const LOST: Spot = Spot {
 };
 
 // A local, or a variant with no payload.
-pub fn var(cx: &mut Cx, x: &String, want: Option<TyId>) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn var(cx: &mut Cx, x: &String, want: Option<TyId>) -> TyId with Checking, Refuse {
     let n = cx.names.of(x.as_bytes());
     // Used only through its fields (clause 14).
     if n == name::SELF && cx.lookup(n).is_none() {
@@ -173,7 +173,7 @@ fn of_root(cx: &Cx) -> Bool with Panic {
 
 // Local `l` is named: the block a `resize` clause is lent, outside `unsafe`, only where it forwards
 // it (R-UnsafeScope clause 3).
-fn unlent(cx: &Cx, l: LocalId) with Alloc, Panic, Report {
+fn unlent(cx: &Cx, l: LocalId) with Checking {
     let Some(clause) = cx.here.clause else { return };
     if clause.lent != Some(l) || cx.here.unsafe_ { return };
     tells(Rule::UnsafeScope, cx.at, || {
@@ -185,7 +185,7 @@ fn unlent(cx: &Cx, l: LocalId) with Alloc, Panic, Report {
 }
 
 // A read of the place `e`: a field, a `*`, or `x.[f]`.
-pub fn read(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn read(cx: &mut Cx, e: &Expr) -> TyId with Checking, Refuse {
     let s = walk(cx, e);
     reads(cx, s, e);
     if cx.is_copy(s.ty) || s.ty == NEVER || cx.types.has_error(s.ty) {
@@ -218,7 +218,7 @@ pub fn read(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
 }
 
 // Reports a move out of the place `e`, at `s`, which keeps what it holds.
-fn stays(cx: &mut Cx, e: &Expr, s: Spot) with Alloc, Panic, Report {
+fn stays(cx: &mut Cx, e: &Expr, s: Spot) with Checking {
     let Expr::Field(b, f) = bare(e) else {
         return tells(
             Rule::Move,
@@ -280,7 +280,7 @@ const NODE_MOVE: Str = "a `Gen` node's non-`copy` contents stay in it: read a `c
 
 // The type of the place `e`, which must hold a value though none is read of it. An owner that moved
 // took its region along, which is R-Escape's.
-pub fn place(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn place(cx: &mut Cx, e: &Expr) -> TyId with Checking, Refuse {
     let s = walk(cx, e);
     if !(cx.ty(cx.types.stripped(s.ty)) is Ty::Owner(_, _, _)) { reaches(cx, s) };
     s.ty
@@ -288,9 +288,7 @@ pub fn place(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
 
 // `&p`, `&mut p`.
 pub fn borrow(cx: &mut Cx, m: Mutability, p: &Expr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let t = if is_static(cx, p) { static_(cx, m, p, want) } else { lent(cx, m, p) };
@@ -298,7 +296,7 @@ pub fn borrow(cx: &mut Cx, m: Mutability, p: &Expr, want: Option<TyId>) -> TyId 
 }
 
 // The type of the place `p`, which `&p` or `&mut p`, or a `match` on one, lends to code that may keep it.
-pub fn lent(cx: &mut Cx, m: Mutability, p: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn lent(cx: &mut Cx, m: Mutability, p: &Expr) -> TyId with Checking, Refuse {
     if m is Mutability::Mut { may_write(cx, p) };
     let t = lent_to(cx, m, p, To::Code);
     if m is Mutability::Mut { prove::touches(cx, p) };
@@ -306,7 +304,7 @@ pub fn lent(cx: &mut Cx, m: Mutability, p: &Expr) -> TyId with Alloc, Panic, Rep
 }
 
 // Whoever is lent the place `p` may write it.
-fn may_write(cx: &mut Cx, p: &Expr) with Alloc, Panic, Report {
+fn may_write(cx: &mut Cx, p: &Expr) with Checking {
     shared::writes(cx, p);
     if cx.here.boxing is None { return };
     let l = path::of(cx, p).map(|p| p.root) ?? return;
@@ -318,12 +316,7 @@ fn may_write(cx: &mut Cx, p: &Expr) with Alloc, Panic, Report {
 
 // Operand `e` of a built-in. One that writes an `&mut` operand and hands none back may be given
 // storage a handle reaches; where its result may hold one, `lent` judges the operand too.
-pub fn operand(cx: &mut Cx, e: &Expr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn operand(cx: &mut Cx, e: &Expr, want: Option<TyId>) -> TyId with Checking, Refuse {
     if let Expr::Borrow(m, p) = bare(e) {
         if !is_static(cx, p) {
             let at = replace(&mut cx.at, line_of(cx, e));
@@ -337,7 +330,7 @@ pub fn operand(cx: &mut Cx, e: &Expr, want: Option<TyId>) -> TyId with
 }
 
 // Argument `e` of an `&out` parameter: `&mut x` of a local, which the call sets (R-Init clause 5).
-pub fn set_by_call(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Alloc, Panic, Report {
+pub fn set_by_call(cx: &mut Cx, e: &Expr) -> Option<LocalId> with Checking {
     let l = if let Expr::Borrow(Mutability::Mut, p) = bare(e) { local(cx, p) } else { None };
     match l {
         Some(l) => flow::set_by_call(cx, l),
@@ -367,7 +360,7 @@ pub fn consumed(cx: &mut Cx, e: &Expr) with Alloc, Panic {
 }
 
 // The queue `e` that `push` or `pop` writes in place.
-pub fn queue(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn queue(cx: &mut Cx, e: &Expr) -> TyId with Checking, Refuse {
     let s = walk(cx, e);
     shared::writes(cx, e);
     reaches(cx, s);
@@ -386,7 +379,7 @@ pub fn queue(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
 }
 
 // Judges the copy of an element of type `t` out of the array that `a` borrows (clause 15).
-pub fn copied_out(cx: &mut Cx, a: &Expr, t: TyId) with Alloc, Panic, Report, Refuse {
+pub fn copied_out(cx: &mut Cx, a: &Expr, t: TyId) with Checking, Refuse {
     let made = Spot { way: Way::Temporary, ..LOST };
     let s = {
         // What is wrong with the operand is reported where it is typed.
@@ -405,12 +398,12 @@ pub fn copied_out(cx: &mut Cx, a: &Expr, t: TyId) with Alloc, Panic, Report, Ref
 }
 
 // Judges the copy of a node of type `t` out of its pool.
-pub fn node_copied(cx: &mut Cx, t: TyId) with Alloc, Panic, Report {
+pub fn node_copied(cx: &mut Cx, t: TyId) with Checking {
     copied(cx, Spot { way: Way::Handle, ..LOST }, t)
 }
 
 // `p = v`.
-pub fn assign(cx: &mut Cx, p: &Expr, v: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn assign(cx: &mut Cx, p: &Expr, v: &Expr) -> TyId with Checking, Refuse {
     if !is_place(p) {
         // A `const` is read where it lies.
         if let Expr::Const(n) = bare(p) {
@@ -488,7 +481,8 @@ pub fn assign(cx: &mut Cx, p: &Expr, v: &Expr) -> TyId with Alloc, Panic, Report
     if cx.owns(got).any(Owns::RESUMED) { capture::stores(cx, p, line) };
     if to.bounded.is_some() { invariant::stored(cx, p, v, fresh) };
     if let (Expr::Var(_), Some(l)) = (bare(p), to.root) { slots::holds(cx, l, v) };
-    prove::assigns(cx, p, v);
+    // One that is refused writes nothing.
+    if !(to.way is Way::Frozen) { prove::assigns(cx, p, v) };
     UNIT
 }
 
@@ -515,7 +509,7 @@ fn is_kept(cx: &mut Cx, p: &Expr) -> Bool with Alloc, Panic {
 
 // Judges a store of a borrow at `p`: none is put in an `Rc`, nor in a region whose owner this code does
 // not have (R-Store clauses 2 and 3).
-fn confined(cx: &mut Cx, p: &Expr) with Alloc, Panic, Report {
+fn confined(cx: &mut Cx, p: &Expr) with Checking {
     let h = path::handle(cx, p) ?? return;
     let kept = match cx.ty(h) {
         Ty::Rc(_, _, _) => false,
@@ -556,7 +550,7 @@ fn misplaced(cx: &Cx, p: &Expr, to: Spot, got: TyId) -> Told with Alloc, Panic {
 }
 
 // Reports a write, outside `unsafe`, of the place at `s`, part of what guards a raw pointer.
-fn guards(cx: &Cx, s: Spot) with Alloc, Panic, Report {
+fn guards(cx: &Cx, s: Spot) with Checking {
     tells(
         Rule::UnsafeScope,
         cx.at,
@@ -725,7 +719,7 @@ pub fn is_place(e: &Expr) -> Bool {
     }
 }
 
-fn walk(cx: &mut Cx, e: &Expr) -> Spot with Alloc, Panic, Report, Refuse {
+fn walk(cx: &mut Cx, e: &Expr) -> Spot with Checking, Refuse {
     match e {
         Expr::At(l, e) => {
             let at = replace(&mut cx.at, *l);
@@ -790,7 +784,7 @@ fn lost(rule: Rule, at: u32, say: fn() -> Told within edges {A}) -> Spot with Re
 }
 
 // `self`, whole: drop glue's value; a handler's state is used only through its fields (clause 14).
-fn itself(cx: &mut Cx) -> Spot with Alloc, Panic, Report {
+fn itself(cx: &mut Cx) -> Spot with Checking {
     match cx.here.self_ {
         None => lost(Rule::Name, cx.at, || told(f"`self` is not in scope")),
         State(_, _) => lost(Rule::Type, cx.at, || told(f"`self` is used only through its fields")),
@@ -802,7 +796,7 @@ fn itself(cx: &mut Cx) -> Spot with Alloc, Panic, Report {
 }
 
 // Field `f` of the state of `h`.
-fn state(cx: &Cx, h: HandlerId, shared: Shared, f: Name) -> Spot with Alloc, Panic, Report {
+fn state(cx: &Cx, h: HandlerId, shared: Shared, f: Name) -> Spot with Checking {
     for p in rows(&cx.prog.params, cx.prog.handler(h).fields) {
         if p.name == f {
             let way = if shared is Shared::Yes { Way::State } else { Way::Own };
@@ -813,7 +807,7 @@ fn state(cx: &Cx, h: HandlerId, shared: Shared, f: Name) -> Spot with Alloc, Pan
 }
 
 // Field `f` of what `s` holds, through every pointer but a `Gen` on the way.
-fn field(cx: &mut Cx, s: Spot, f: Name) -> Spot with Alloc, Panic, Report {
+fn field(cx: &mut Cx, s: Spot, f: Name) -> Spot with Checking {
     let s = s;
     // What of a temporary the field is read out of, which drops with it (W-ExplicitDrop clause 4).
     let first = s.ty;
@@ -860,13 +854,13 @@ fn field(cx: &mut Cx, s: Spot, f: Name) -> Spot with Alloc, Panic, Report {
     }
 }
 
-fn fieldless(cx: &Cx, t: TyId) -> Spot with Alloc, Panic, Report {
+fn fieldless(cx: &Cx, t: TyId) -> Spot with Checking {
     lost(Rule::Type, cx.at, || told(f"`{show::ty(cx, t)}` has no fields"))
 }
 
 // Judges what a read of field `f` out of a temporary of type `of`, a `d` at `args` itself or in a box,
 // drops: the other fields, its glue, and the box (W-ExplicitDrop clause 4, R-Linear clause 2).
-fn projects(cx: &mut Cx, d: DataId, args: List<TyId>, f: Name, of: TyId) with Alloc, Panic, Report {
+fn projects(cx: &mut Cx, d: DataId, args: List<TyId>, f: Name, of: TyId) with Checking {
     let row = cx.prog.data(d);
     let i = cx.prog.inst(&cx.types, row.tparams, args);
     let linear = row.destr is Destr::Linear;
@@ -908,7 +902,7 @@ fn member(
     home: Option<Region>,
     args: List<TyId>,
     f: Name,
-) -> Spot with Alloc, Panic, Report {
+) -> Spot with Checking {
     let declared = cx.prog.fields(d).iter().find(|p| p.name == f);
     let Some(ty) = declared.map(|p| p.ty) else {
         return lost(
@@ -931,7 +925,7 @@ fn member(
 }
 
 // The field the binder `f` stands for, of what the place `b` at `s` holds (W-FieldLoop clause 4).
-fn reflected(cx: &mut Cx, b: &Expr, s: Spot, f: Name) -> Spot with Alloc, Panic, Report {
+fn reflected(cx: &mut Cx, b: &Expr, s: Spot, f: Name) -> Spot with Checking {
     if s.ty == ERROR || s.ty == NEVER { return s };
     let Some((_, over)) = cx.binder(f) else {
         return lost(Rule::FieldLoop, cx.at, || told(f"`{show::text(cx, f)}` names no field"))
@@ -988,7 +982,7 @@ fn is_view(cx: &mut Cx, b: &Expr, v: BinderId) -> Bool with Alloc, Panic {
 }
 
 // What `*[caps]` of the value at `s` is.
-fn pointed(cx: &mut Cx, s: Spot, caps: &Buf<CapArg>) -> Spot with Alloc, Panic, Report {
+fn pointed(cx: &mut Cx, s: Spot, caps: &Buf<CapArg>) -> Spot with Checking {
     if s.way is Way::Temporary {
         tells(Rule::Type, cx.at, || told(f"only places can be dereferenced"))
     };
@@ -1020,7 +1014,7 @@ fn pointed(cx: &mut Cx, s: Spot, caps: &Buf<CapArg>) -> Spot with Alloc, Panic, 
 }
 
 // The capability a node's check panics through: a `Panic`.
-pub fn panics(cx: &mut Cx, c: &CapArg) with Alloc, Panic, Report {
+pub fn panics(cx: &mut Cx, c: &CapArg) with Checking {
     let (x, got) = match c {
         CapArg::Name(x, _) => {
             let n = cx.names.of(x.as_bytes());
@@ -1091,7 +1085,7 @@ fn frozen(cx: &Cx, s: Spot) -> Told with Alloc, Panic {
 
 // Judges a copy of type `t` out of the storage at `s`: it may not carry off an `&mut` that other
 // copies of the path share (clause 15).
-fn copied(cx: &mut Cx, s: Spot, t: TyId) with Alloc, Panic, Report {
+fn copied(cx: &mut Cx, s: Spot, t: TyId) with Checking {
     if s.way is Way::Own | Way::Temporary { return };
     if cx.is_copy(t) && cx.has_exclusive(t) {
         tells(Rule::Type, cx.at, || {
@@ -1109,7 +1103,7 @@ fn copied(cx: &mut Cx, s: Spot, t: TyId) with Alloc, Panic, Report {
     }
 }
 
-fn lent_to(cx: &mut Cx, m: Mutability, p: &Expr, to: To) -> TyId with Alloc, Panic, Report, Refuse {
+fn lent_to(cx: &mut Cx, m: Mutability, p: &Expr, to: To) -> TyId with Checking, Refuse {
     if m is Mutability::Mut { descend::writes(cx, p) };
     if bare(p) is Expr::Var(_) && in_state(cx, p) { return itself(cx).ty };
     let mark = cx.gets.mark();
@@ -1222,12 +1216,7 @@ fn unlendable(cx: &mut Cx, s: Spot, to: To) -> [Option<Unlent>; 2] with Alloc, P
 
 // The type of the constant `e`, whose one copy `&e` borrows: a frozen one, and never `&mut` (W-Const
 // clause 7). An empty array holds nothing to write or drop.
-fn static_(cx: &mut Cx, m: Mutability, e: &Expr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn static_(cx: &mut Cx, m: Mutability, e: &Expr, want: Option<TyId>) -> TyId with Checking, Refuse {
     let want = if let Some(w) = want { cx.types.pointee(w) } else { None };
     // A part of the static is lent, not read.
     let t = if bare(e) is Expr::Field(_, _) { place(cx, e) } else { expr(cx, e, want) };

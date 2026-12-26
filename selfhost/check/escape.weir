@@ -25,7 +25,7 @@ use check::origin;
 use check::origin::{Act, Called, Callee, InstId, NONE, Row, Unwound, ValId};
 use check::path::{SELF, is_inline};
 use check::reentry;
-use check::report::{Report, Rule, Told, told};
+use check::report::{Checking, Rule, Told, told};
 use check::say_bound::{because};
 use check::served;
 use check::say_escape;
@@ -48,7 +48,7 @@ handler Judged(
     all: &Follow,
     told: &mut Buf<Region>,
     needs: &mut Buf<(usize, Need)>,
-) for Along with Alloc, Panic, Report {
+) for Along with Checking {
     fallible fn at(cx, act, s) {
         let line = cx.here.trace.rows[act].line;
         reentry::judge(cx, self.all, s, act);
@@ -103,7 +103,7 @@ fn blames(
     sure: Bool,
     why: (Rule, u32, &Told),
     needs: &mut Buf<(usize, Need)>,
-) with Alloc, Panic, Report {
+) with Checking {
     let (rule, line, t) = why;
     let (by, run) = by;
     if sure || by.is_out() { return tells(rule, line, || told(&t.text)) };
@@ -120,9 +120,7 @@ fn blames(
 
 // Judges the unit, `all` saying what each does; what it needs of its parameters is added to `needs`.
 pub fn judge(cx: &mut Cx, all: &Follow, f: &Followed, needs: &mut Buf<(usize, Need)>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     branch::leaves(cx, all);
     let h = hands(cx);
@@ -217,9 +215,7 @@ fn hands(cx: &Cx) -> Option<Hands> {
 }
 
 fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Region>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let Row { act, line, guarded } = cx.here.trace.rows[at];
     for i in 0..cx.here.trace.submits.len() {
@@ -488,14 +484,14 @@ fn is_glues(cx: &Cx, at: usize, i: InstId) -> Bool with Panic {
     for r in &t.rows[at + 1..] {
         match r.act {
             Ends(_, is) => return rows(&t.deps, is).contains(&i),
-            Cap(_) | Enters(_, _) | Does(_, _) => (),
+            Cap(_) | Act::Frees(_) | Enters(_, _) | Does(_, _) => (),
             _ => break,
         }
     };
     for r in t.rows[..at].iter().rev() {
         match r.act {
             Ends(_, is) => return rows(&t.deps, is).contains(&i),
-            Cap(_) | Enters(_, _) | Does(_, _) => (),
+            Cap(_) | Act::Frees(_) | Enters(_, _) | Does(_, _) => (),
             _ => break,
         }
     };
@@ -530,7 +526,7 @@ fn runs_after(cx: &Cx, i: InstId, crossed: Bool) -> Bool with Panic {
 }
 
 // The path ends for good at row `on.0`, on line `on.1`: tasks that other threads run go on (clause 12).
-fn runs_on(cx: &mut Cx, s: &Nodes, on: (usize, u32), over: &Buf<Region>) with Alloc, Panic, Report {
+fn runs_on(cx: &mut Cx, s: &Nodes, on: (usize, u32), over: &Buf<Region>) with Checking {
     let met: Buf<InstId> = Buf::new();
     for &(by, _) in s.all() {
         let Tasks(i) = by else { continue };
@@ -546,7 +542,7 @@ fn runs_on(cx: &mut Cx, s: &Nodes, on: (usize, u32), over: &Buf<Region>) with Al
 }
 
 // Judges the result `v` of a clause, whose type may name the region of an owner that ends with the clause.
-fn names_own(cx: &mut Cx, v: ValId) with Alloc, Panic, Report {
+fn names_own(cx: &mut Cx, v: ValId) with Checking {
     let (t, line) = cx.here.trace.val(v);
     if cx.ty(t) is Ty::Owner(_, _, _) { return };
     let rs: Buf<Region> = Buf::new();
@@ -561,11 +557,7 @@ fn names_own(cx: &mut Cx, v: ValId) with Alloc, Panic, Report {
 
 // Judges what names, past the `with`s that end by row `at`, the region of an owner that a field of theirs
 // held: `v`, which leaves them, and the locals used after (clause 10).
-fn names_ended(cx: &mut Cx, s: &Nodes, ended: &Buf<LocalId>, v: ValId, at: usize) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn names_ended(cx: &mut Cx, s: &Nodes, ended: &Buf<LocalId>, v: ValId, at: usize) with Checking {
     for &e in ended {
         let State(i) = node_of(e) else { continue };
         let line = cx.here.trace.insts[usize::from(i.0)].at;
@@ -631,11 +623,7 @@ fn unlocked(cx: &Cx, s: &Nodes, l: LocalId) -> Buf<(Rule, Left)> with Alloc, Pan
 
 // Judges what the result `v` of the unit borrows, where its signature says of what it may (clause 12,
 // R-HandOut clause 5).
-fn declared(cx: &mut Cx, s: &Nodes, v: ValId, h: Option<Hands>, w: Leaving) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn declared(cx: &mut Cx, s: &Nodes, v: ValId, h: Option<Hands>, w: Leaving) with Checking {
     if v == NONE { return };
     let (l, ps, state) = match (h, cx.here.self_) {
         (None, Self_::None) => {
@@ -723,7 +711,7 @@ fn clause_line(cx: &Cx) -> Option<u32> with Panic {
 }
 
 // The continuation that `finally` resumes with `v` may be of any op that suspended (R-HandOut clause 5).
-fn resumed(cx: &mut Cx, s: &Nodes, v: ValId) with Alloc, Panic, Report {
+fn resumed(cx: &mut Cx, s: &Nodes, v: ValId) with Checking {
     let Self_::State(h, _) = cx.here.self_ else { return };
     if v == NONE || !s.reach(cx, Node::Val(v)).iter().any(|o| o.node is Node::Own) { return };
     let e = cx.prog.handler(h).effect ?? return;
@@ -745,7 +733,7 @@ fn is_only_op(cx: &Cx) -> Bool with Panic {
 // Judges the result `v` of a clause of trait op `o`, which declares no origins: where the op's type shows
 // no borrow, what a type parameter of it stands for borrows neither the storage that the clause is
 // lent nor the state (R-HandOut clause 7).
-fn unlent(cx: &mut Cx, s: &Nodes, v: ValId, o: Op) with Alloc, Panic, Report {
+fn unlent(cx: &mut Cx, s: &Nodes, v: ValId, o: Op) with Checking {
     let Self_::State(h, _) = cx.here.self_ else { return };
     let e = cx.prog.handler(h).effect ?? return;
     let line = clause_line(cx) ?? return;
@@ -782,7 +770,7 @@ fn op_of(cx: &Cx) -> Option<Op> with Panic {
 
 // Judges what drop glue leaves of `self`: its fields end in order, and one that owns the region
 // `home` ends those after it that lie there (clause 7).
-fn rests(cx: &mut Cx, s: &Nodes, ls: Span<LocalId>, line: u32) with Alloc, Panic, Report {
+fn rests(cx: &mut Cx, s: &Nodes, ls: Span<LocalId>, line: u32) with Checking {
     let Self_::Dropped(t) = cx.here.self_ else { return };
     let Ty::Named(d, _, _) = cx.ty(t) else { return };
     let ts: Buf<(Name, TyId, u32)> = Buf::new();
@@ -796,7 +784,7 @@ fn rests(cx: &mut Cx, s: &Nodes, ls: Span<LocalId>, line: u32) with Alloc, Panic
 }
 
 // Judges the fields of a struct without drop glue, each with its line, that end in order.
-pub fn undropped(cx: &mut Cx, d: DataId) with Alloc, Panic, Report {
+pub fn undropped(cx: &mut Cx, d: DataId) with Checking {
     let ts: Buf<(Name, TyId, u32)> = Buf::new();
     let owners = cx.prog.fields(d).iter().filter(|f| cx.ty(f.ty) is Ty::Owner(_, _, _));
     // Another's is R-Home's.
@@ -807,9 +795,7 @@ pub fn undropped(cx: &mut Cx, d: DataId) with Alloc, Panic, Report {
 
 // Judges the end of the fields `fs` of `d` in their order; `over`: what owned `home`, where it is gone.
 fn ends_in_order(cx: &mut Cx, d: DataId, fs: &Buf<(Name, TyId, u32)>, over: Option<String>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let over = over;
     for &(f, t, line) in fs {
@@ -826,7 +812,7 @@ fn ends_in_order(cx: &mut Cx, d: DataId, fs: &Buf<(Name, TyId, u32)>, over: Opti
 
 // Judges the bytes that `c` makes storage of the allocator's region: they are to be the state's own,
 // or what a field borrows (R-UnsafeScope clause 10).
-fn lent_bytes(cx: &Cx, s: &Nodes, c: Called) with Alloc, Panic, Report {
+fn lent_bytes(cx: &Cx, s: &Nodes, c: Called) with Checking {
     let Self_::State(h, _) = cx.here.self_ else { return };
     // Another's clause is refused for it whole.
     let e = cx.prog.handler(h).effect ?? return;
@@ -870,11 +856,7 @@ fn is_named_apart(cx: &Cx, v: ValId) -> Bool with Alloc, Panic {
 // Judges what storage gains: what outlives the unit may not hold what does not (R-Store clauses 3, 6
 // and 14), nor a value that a tracked region releases a borrow of that region (R-RegionRef clause 3).
 // `called`: whether code called here stores it.
-fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) with Checking {
     let of: Buf<Origin> = Buf::new();
     for &o in &g.of { if g.takes(cx, o) { of.push(o) } };
     if of.is_empty() { return };
@@ -956,11 +938,7 @@ fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) wi
 
 // Judges what a clause stores where its parameter `l` leads: of what another lends, only one declared
 // `keep` may be (R-HandOut clause 4).
-fn unkept(cx: &mut Cx, s: &Nodes, l: LocalId, line: u32, of: &Buf<Origin>) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn unkept(cx: &mut Cx, s: &Nodes, l: LocalId, line: u32, of: &Buf<Origin>) with Checking {
     // Through a shared borrow nothing is stored but in a mutex, and that is no fault of the op's.
     let t = cx.local_of(l).ty;
     if cx.local_of(l).depth != 0 || !cx.has_mut(t) && positions(cx, t).list.is_empty() { return };
@@ -989,9 +967,7 @@ fn unkept(cx: &mut Cx, s: &Nodes, l: LocalId, line: u32, of: &Buf<Origin>) with
 }
 
 fn in_region(cx: &mut Cx, s: &Nodes, g: &Gain, r: Region, of: &Buf<Origin>, called: Bool) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     // A cell's payload is confined to no owner (clause 2).
     if let Some(h) = g.handle {
@@ -1047,11 +1023,7 @@ fn in_region(cx: &mut Cx, s: &Nodes, g: &Gain, r: Region, of: &Buf<Origin>, call
 
 // Judges a task handed to a capability parameter, whose `with` ends after the unit does: nothing of
 // the unit's own is in it (R-Held clause 10).
-fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) with Checking {
     // A closure's own capability is its caller's, who sees what the closure captures.
     let inner = cx.here.trace.insts[usize::from(i.0)].from is Source::Closure;
     let found = s.reached(cx, of, ERROR);
@@ -1078,7 +1050,7 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
 // Judges the values that a task handed to a capability parameter by call `c`, row `at`, takes along:
 // the code may not see the end of a region that nothing here holds, nor of what a type parameter's
 // value lies in (R-Held clause 10).
-fn unheld(cx: &mut Cx, s: &Nodes, c: Called, at: usize) with Alloc, Panic, Report {
+fn unheld(cx: &mut Cx, s: &Nodes, c: Called, at: usize) with Checking {
     let Callee::Op(i, op) = c.what else { return };
     let of = cx.here.trace.insts[usize::from(i.0)];
     let e = of.of ?? return;
@@ -1135,9 +1107,7 @@ fn is_held(cx: &Cx, at: usize, i: usize) -> Bool with Panic {
 // Judges a use of `by`, as `how` tells of it, by row `on.0`, at line `on.1`: all it reaches must still
 // be there (clause 9).
 fn used(cx: &mut Cx, s: &Nodes, by: Node, on: (usize, u32), how: Use, told: &Buf<Region>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     if let Some((how, o, anew)) = lost(cx, s, by, on, how, told) {
         let rows = &cx.here.trace.rows;
@@ -1396,11 +1366,7 @@ fn fled(cx: &mut Cx, s: &Nodes, u: Unwound, line: u32) -> Buf<(Rule, u32, Told)>
 }
 
 // Judges an abort at `line` that may leave code, where one does (clause 10).
-fn unwound(cx: &mut Cx, s: &Nodes, u: Unwound, on: (usize, u32), over: &Buf<Region>) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn unwound(cx: &mut Cx, s: &Nodes, u: Unwound, on: (usize, u32), over: &Buf<Region>) with Checking {
     if !u.takes { return };
     let ls = Buf::from_slice(rows(&cx.here.trace.ended, u.ends));
     let on = (on.0, if u.at == 0 { on.1 } else { u.at });
@@ -1426,11 +1392,7 @@ fn tell(cx: &Cx, x: Left, all: &[Left], at: Option<usize>, end: u32) -> Told wit
 }
 
 // Reports `found`, where act `at`, or an abort where that is `None`, ends a scope at `end`.
-fn lefts(cx: &mut Cx, found: &Buf<(Rule, Left)>, at: Option<usize>, end: u32) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn lefts(cx: &mut Cx, found: &Buf<(Rule, Left)>, at: Option<usize>, end: u32) with Checking {
     if found.is_empty() { return };
     let all: Buf<Left> = Buf::new();
     for f in found { all.push(f.1) };
@@ -1606,7 +1568,7 @@ struct Way: forget copy {
 
 // Judges `v`, a borrow that device op `op` holds once the clause is over: it points into what the
 // perform site keeps alone (R-Device clause 3).
-fn submitted(cx: &mut Cx, s: &Nodes, v: ValId, op: Name) with Alloc, Panic, Report {
+fn submitted(cx: &mut Cx, s: &Nodes, v: ValId, op: Name) with Checking {
     let ends = s.reach(cx, Node::Val(v)).iter().any(|o| o.node is Local(_) | Own | Fields);
     if ends {
         tells(
@@ -1620,7 +1582,7 @@ fn submitted(cx: &mut Cx, s: &Nodes, v: ValId, op: Name) with Alloc, Panic, Repo
 }
 
 // Judges `v`, which leaves handler code by `w`.
-fn handed(cx: &mut Cx, s: &Nodes, v: ValId, w: Way) with Alloc, Panic, Report {
+fn handed(cx: &mut Cx, s: &Nodes, v: ValId, w: Way) with Checking {
     if v == NONE { return };
     let (t, line) = cx.here.trace.val(v);
     let found = s.reach(cx, Node::Val(v));

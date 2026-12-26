@@ -30,13 +30,14 @@ use check::origin;
 use check::origin::{Callee, Called, InstId, NONE, ValId, installed_at};
 use check::path;
 use check::path::{SELF, is_inline};
-use check::report::{Report, Rule};
+use check::report::{Checking, Rule};
 use check::say_loan;
 use check::say_loan::{Who};
 use check::shape;
 use check::stray;
 use check::types::{Ty, TyId, UNIT};
 use check::web::{Dep, End, Held, How, LIVE, What, inst, made, slot};
+use elab::name;
 use elab::name::{Name};
 use table::{Span, rows};
 
@@ -67,14 +68,14 @@ pub enum Foot {
 }
 
 // What a call runs is told of it at `e.line`.
-pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Alloc, Panic, Report {
+pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     let c = cx.here.trace.calls[i];
     let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
     if c.what is Callee::Lock {
         if let Some(&i) = rows(&cx.here.trace.deps, c.caps).first() {
             for &v in &vs {
                 if v != NONE && cx.ty(cx.here.trace.val(v).0) is Ty::Fn(_) {
-                    runs_code(cx, r, i, v, true, e)
+                    runs_code(cx, r, i, name::WITH_LOCK, v, true, e)
                 }
             }
         }
@@ -286,9 +287,7 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Alloc, Panic, Repo
 
 // Op `op` of `i`, which does not come back, is handed `args`: its clause runs as any other's does.
 pub fn raises(cx: &mut Cx, r: &mut Run, i: InstId, op: Name, args: Span<ValId>, e: End) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let c = Called { what: Callee::Op(i, op), args, caps: Span::none(), out: NONE, from: e.row };
     let vs = Buf::from_slice(rows(&cx.here.trace.lists, args));
@@ -370,7 +369,7 @@ fn turned(r: &Run, hs: &Buf<Held>, row: u32) -> Option<Dep> with Panic {
 
 // The closures among the operands run, and what holds an `&mut` is written through: an operand that reaches a
 // shape there by a local, or in what it leads to itself, has lost it.
-fn turns(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, e: End) with Alloc, Panic, Report {
+fn turns(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, e: End) with Checking {
     let some = false;
     for a in args {
         if let Some(b) = a.code {
@@ -416,7 +415,7 @@ fn leads_on(cx: &Cx, r: &Run, args: &Buf<Arg>, i: usize) -> Bool with Alloc, Pan
 }
 
 // The operands are used, each at its own line: all they hold must be there.
-pub fn uses(cx: &Cx, r: &mut Run, vs: &Buf<ValId>, line: u32) with Alloc, Panic, Report {
+pub fn uses(cx: &Cx, r: &mut Run, vs: &Buf<ValId>, line: u32) with Checking {
     for &v in vs, i in 0usize.. {
         if v == NONE { continue };
         let hs = r.of(v);
@@ -581,7 +580,7 @@ fn operands(cx: &mut Cx, r: &mut Run, vs: &Buf<ValId>) -> Buf<Arg> with Alloc, P
 
 // Judges the values handed on together (clause 25): what code given one may write is no other's to
 // reach, and ends the loans of it that none of them holds.
-fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Alloc, Panic, Report {
+fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Checking {
     for i in 0..args.len() {
         let a = &args[i];
         if a.v == NONE || cx.ty(a.ty) is Ty::Borrow(_, _) { continue };
@@ -637,9 +636,7 @@ fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Al
 // Reports the code on `line` where, of the operands and the instances it is handed, one may write what
 // is another's to reach.
 fn meets(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, caps: &Buf<InstId>, line: u32) -> Bool with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let insts: Buf<Arg> = Buf::new();
     let some = false;
@@ -753,11 +750,7 @@ fn lost_parts(cx: &mut Cx, r: &mut Run, v: ValId, code: Option<usize>) -> BitSet
 
 // Closure `b`, called as `l`, is handed `args`: what it writes is none of theirs to reach, nor the other
 // way.
-fn beside(cx: &mut Cx, r: &mut Run, l: LocalId, b: usize, args: &Buf<Arg>, e: End) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn beside(cx: &mut Cx, r: &mut Run, l: LocalId, b: usize, args: &Buf<Arg>, e: End) with Checking {
     let d = r.dep(slot(l));
     let of = r.u.live(d);
     let ty = cx.local_of(l).ty;
@@ -1583,11 +1576,7 @@ fn param_lends(cx: &Cx, i: InstId, op: Name) -> Option<Lends> with Panic {
 }
 
 // Instance `i` is made of the fields `vs`, each `&mut` among them taken now (clause 16).
-pub fn installs(cx: &mut Cx, r: &mut Run, i: InstId, vs: Span<ValId>, e: End) with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn installs(cx: &mut Cx, r: &mut Run, i: InstId, vs: Span<ValId>, e: End) with Checking {
     let vs = Buf::from_slice(rows(&cx.here.trace.lists, vs));
     let caps = Buf::from_slice(
         rows(&cx.here.trace.deps, cx.here.trace.insts[usize::from(i.0)].given),
@@ -1671,21 +1660,21 @@ fn tasks(cx: &mut Cx, r: &mut Run, i: InstId, op: Name, vs: &Buf<ValId>, from: u
 }
 
 // The `finally` of instance `i` runs, and by then its tasks did.
-pub fn finishes(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Alloc, Panic, Report {
+pub fn finishes(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Checking {
     let en = Entry::of(&[i]);
     en.of = Some((i, FINALLY));
     ends_with(cx, r, i, en, e)
 }
 
 // The body of the `with` of instance `i` ended: what a clause has after its `resume` runs.
-pub fn lingers(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Alloc, Panic, Report {
+pub fn lingers(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Checking {
     let Installed(h) = cx.here.trace.insts[usize::from(i.0)].from else { return };
     if cx.lingers.contains(&h) { ends_with(cx, r, i, Entry::of(&[i]), e) }
 }
 
 // Code of instance `i`, `en`, runs where its `with` ends, and by then its tasks did. What its fields
 // borrow and what it enters is told where the `with` is. Its own state no borrow outlives.
-fn ends_with(cx: &mut Cx, r: &mut Run, i: InstId, en: Entry, e: End) with Alloc, Panic, Report {
+fn ends_with(cx: &mut Cx, r: &mut Run, i: InstId, en: Entry, e: End) with Checking {
     let d = r.dep(inst(i));
     let hs = r.u.of(d);
     let line = installed_at(cx, i) ?? e.line;
@@ -1701,7 +1690,7 @@ fn ends_with(cx: &mut Cx, r: &mut Run, i: InstId, en: Entry, e: End) with Alloc,
 }
 
 // `v`, what the `with` of instance `i` is, may be what a clause of it answered (check::cx `answered`).
-pub fn settles(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, e: End) with Alloc, Panic, Report {
+pub fn settles(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, e: End) with Checking {
     let at = cx.here.trace.insts[usize::from(i.0)];
     drawn::answers(cx, r, i, v, e);
     let Installed(h) = at.from else { return r.moved(cx, v) };
@@ -1731,11 +1720,7 @@ pub fn settles(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, e: End) with Alloc
 
 // `l` is destroyed, its glue given `caps`: glue that sees a borrow uses it, and may write through it
 // (clauses 26 and 27).
-pub fn destroys(cx: &mut Cx, r: &mut Run, l: LocalId, caps: Span<InstId>, e: End) with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn destroys(cx: &mut Cx, r: &mut Run, l: LocalId, caps: Span<InstId>, e: End) with Checking {
     let t = cx.local_of(l).ty;
     let d = r.dep(slot(l));
     if into::glue_sees(cx, t) {

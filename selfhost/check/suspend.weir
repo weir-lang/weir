@@ -11,7 +11,7 @@ use check::expr::{bare, expect_at, line_of};
 use check::held;
 use check::origin;
 use check::place::{consumed, operand, place, queue};
-use check::report::{Quiet, Report, Rule, Told, told};
+use check::report::{Checking, Quiet, Report, Rule, Told, told};
 use check::decl;
 use check::row;
 use check::show;
@@ -20,7 +20,7 @@ use check::types::{ERROR, NO_TYS, Ty, TyId, UNIT};
 use refuse::{Refuse};
 use table::{rows};
 
-pub fn tasks(cx: &mut Cx, t: Tasks, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn tasks(cx: &mut Cx, t: Tasks, s: Sig, c: &Call) -> TyId with Checking, Refuse {
     match t {
         Queue | Migrate => plain(cx, s, c, None),
         Slots => {
@@ -64,7 +64,7 @@ pub fn tasks(cx: &mut Cx, t: Tasks, s: Sig, c: &Call) -> TyId with Alloc, Panic,
 }
 
 // The continuation a queue of type `q` holds: reported where `q`, the operand of `f`, is none.
-fn queued(cx: &mut Cx, f: &String, q: TyId) -> Option<TyId> with Alloc, Panic, Report {
+fn queued(cx: &mut Cx, f: &String, q: TyId) -> Option<TyId> with Checking {
     let of = match cx.ty(q) {
         Ty::Borrow(ast::Mutability::Mut, u) => cx.ty(u),
         of => of,
@@ -79,7 +79,7 @@ fn queued(cx: &mut Cx, f: &String, q: TyId) -> Option<TyId> with Alloc, Panic, R
     }
 }
 
-fn push(cx: &mut Cx, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn push(cx: &mut Cx, c: &Call) -> TyId with Checking, Refuse {
     let q = queue(cx, &c.args[0]);
     let held = queued(cx, &c.callee, q);
     let k = &c.args[1];
@@ -141,7 +141,7 @@ fn is_own_cont(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
 
 // Whether `e` is the clause's own continuation, of an op whose answer declares what it borrows: the
 // elements of a queue or a table do not, and it goes in none.
-fn declares(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic, Report {
+fn declares(cx: &mut Cx, e: &Expr) -> Bool with Checking {
     if !is_own_cont(cx, e) { return false };
     let Some(InClause { cont: Some(l), declares: Some(o), .. }) = cx.here.clause else {
         return false
@@ -169,7 +169,7 @@ fn declared(cx: &Cx, l: LocalId, o: decl::Op) -> Told with Alloc, Panic {
 }
 
 // A built-in on a handler's table.
-pub fn slot(cx: &mut Cx, k: Slot, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn slot(cx: &mut Cx, k: Slot, s: Sig, c: &Call) -> TyId with Checking, Refuse {
     if k is Submit { return submit(cx, s, c) };
     if !is_state(cx, &c.args[0]) {
         tells(
@@ -248,7 +248,7 @@ fn ends(cx: &Cx) -> Bool {
 }
 
 // `slot_submit[rx](self.s, w, k, op_*(…))`, in a suspending clause of a `cross` handler.
-fn submit(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn submit(cx: &mut Cx, s: Sig, c: &Call) -> TyId with Checking, Refuse {
     let (Self_::State(h, _), Some(clause)) = (cx.here.self_, cx.here.clause) else {
         return misplaced(cx)
     };
@@ -370,7 +370,7 @@ fn misplaced(cx: &Cx) -> TyId with Alloc, Report {
 }
 
 // The device op an operand writes (R-Device clause 9), which names no capability and no type.
-fn device(cx: &mut Cx, e: &Expr) -> Option<(Op, &{e} Call)> with Alloc, Panic, Report {
+fn device(cx: &mut Cx, e: &Expr) -> Option<(Op, &{e} Call)> with Checking {
     let Expr::Call(c) = bare(e) else { return None };
     let n = cx.names.of(c.callee.as_bytes());
     let o = cx.names.op(n)?;
@@ -386,7 +386,7 @@ fn device(cx: &mut Cx, e: &Expr) -> Option<(Op, &{e} Call)> with Alloc, Panic, R
 }
 
 // Judges the operands of device op `o`, written at `e`; whether it has as many as it takes.
-fn run(cx: &mut Cx, e: &Expr, o: Op, c: &Call) -> Bool with Alloc, Panic, Report, Refuse {
+fn run(cx: &mut Cx, e: &Expr, o: Op, c: &Call) -> Bool with Checking, Refuse {
     let s = sig(o);
     if c.args.len() != s.params.len() {
         // A path names a file only beneath a directory.
@@ -417,7 +417,7 @@ fn takes_path(o: Op) -> Bool {
 }
 
 // `sys_run[s](op)`, `sys_try[s](op)`, `sys_run_in[s](self.t, op)`; the others are plain.
-pub fn sys(cx: &mut Cx, k: Sys, s: Sig, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn sys(cx: &mut Cx, k: Sys, s: Sig, c: &Call) -> TyId with Checking, Refuse {
     let e = match k {
         // It is written as `slot_submit`'s operand.
         ParkTimeout => return faulty(
@@ -498,7 +498,7 @@ fn runs(k: Sys, o: Op) -> Bool {
 }
 
 // `task(f)`: what `f` answers is the `with`'s value.
-fn task(cx: &mut Cx, group: Option<&Expr>, f: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+fn task(cx: &mut Cx, group: Option<&Expr>, f: &Expr) -> TyId with Checking, Refuse {
     let made = cx.types.of(Ty::Cont(UNIT, Kind::Once));
     let l = match held::task(cx, group, f) {
         By(l) => l,

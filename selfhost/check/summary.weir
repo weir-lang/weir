@@ -586,9 +586,8 @@ fn enters_own(cx: &Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, Pani
 }
 
 // Adds the capability parameters of unit `on.0` that its callback parameter `on.1` is run with, here or
-// by a function it is passed on to; whether one that it is given may suspend it.
-pub fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) -> Bool with Alloc, Panic {
-    let suspends = false;
+// by a function it is passed on to.
+fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) with Alloc, Panic {
     let left: Buf<(usize, u32)> = Buf::new();
     left.push(on);
     // What each has of the first's parameters, by its own.
@@ -603,7 +602,6 @@ pub fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) -> Bool
             match a.did {
                 // A unit's parameters are its first locals.
                 Did::Supplies(Some(l), caps, _) if l.0 == g => for &b in supplies_of(cx, caps) {
-                    suspends |= f.waits(cx, u, b);
                     let By::Param(c) = b else { continue };
                     if let Some(c) = given[k][usize::from(c)] { to.push(c) }
                 },
@@ -621,8 +619,133 @@ pub fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) -> Bool
             }
         };
         k += 1
+    }
+}
+
+// What a function runs of a callback it is given where an abort unwinds it (R-Envelope clause 5).
+pub struct Wiped {
+    // The callback's own capability `.0` may suspend on the function's parameter `.1`.
+    pub on: Buf<(u32, u32)>,
+    // Whether the function calls it as cleanup.
+    pub called: Bool,
+}
+
+// The same of callback parameter `at` of unit `u`; `met` are those asked after already.
+pub fn wiped(cx: &Cx, f: &Follow, u: usize, at: u32, met: &mut Buf<(usize, u32)>) -> Wiped with
+    Alloc,
+    Panic,
+{
+    let out = Wiped { on: Buf::new(), called: false };
+    if met.contains(&(u, at)) { return out };
+    met.push((u, at));
+    for a in f.written(u) {
+        match a.did {
+            // A unit's parameters are its first locals.
+            Did::Callback(l) if l.0 == at => out.called |= a.cleans,
+            Did::Supplies(Some(l), caps, _) if l.0 == at => {
+                let waits: Buf<By> = Buf::new();
+                for &b in supplies_of(cx, caps) {
+                    if f.waits(cx, u, b) { waits.extend_from_slice(&f.reached(cx, u, b)) }
+                };
+                for &b in supplies_of(cx, caps), own in 0u32.. {
+                    for d in &f.reached(cx, u, b) {
+                        if waits.contains(d) { may_be(cx, f, u, own, *d, met, &mut out.on) }
+                    }
+                }
+            },
+            Did::Passes(Taker::Fn(h, caps), i, Passed::Param(j)) if j == at => {
+                let w = wiped_by(cx, f, h, i, met);
+                out.called |= w.called;
+                for &(own, k) in &w.on { given_as(cx, f, u, own, (caps, k), met, &mut out.on) }
+            },
+            // One that calls it, run as cleanup.
+            Did::Passes(Taker::Fn(h, _), i, Passed::Literal(c)) => {
+                let runs = f.acts_of(u, c).any(
+                    |x| if let Did::Callback(l) = x.did { l.0 == at } else { false },
+                );
+                if runs && !out.called {
+                    let w = wiped_by(cx, f, h, i, met);
+                    out.called = w.called
+                }
+            },
+            _ => (),
+        }
     };
-    suspends
+    met.pop();
+    out.on.sort();
+    out.on.dedup();
+    out
+}
+
+// Adds that the callback's capability `own` may suspend on what is given as the `at.1`th of `at.0`.
+fn given_as(
+    cx: &Cx,
+    f: &Follow,
+    u: usize,
+    own: u32,
+    at: (Span<By>, u32),
+    met: &mut Buf<(usize, u32)>,
+    out: &mut Buf<(u32, u32)>,
+) with Alloc, Panic {
+    let b = supplies_of(cx, at.0).get(usize::from(at.1)).copied() ?? return;
+    for d in &f.reached(cx, u, b) { may_be(cx, f, u, own, *d, met, out) }
+}
+
+// The same of `b`, a capability that unit `u` has: a closure's own is what the function it is passed to
+// calls it with.
+fn may_be(
+    cx: &Cx,
+    f: &Follow,
+    u: usize,
+    own: u32,
+    b: By,
+    met: &mut Buf<(usize, u32)>,
+    out: &mut Buf<(u32, u32)>,
+) with Alloc, Panic {
+    match b {
+        By::Param(k) => out.push((own, k)),
+        By::Closure(k) => {
+            let c = f.owner(cx, k);
+            let mine = f.place(cx, k);
+            for a in f.written(u) {
+                let Did::Passes(Taker::Fn(h, caps), i, Passed::Literal(d)) = a.did else {
+                    continue
+                };
+                if d.0 != c.0 { continue };
+                for &(j, x) in &wiped_by(cx, f, h, i, met).on {
+                    if j == mine { given_as(cx, f, u, own, (caps, x), met, out) }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+// The same of parameter `at` of `g`, as its callers see it.
+pub fn wiped_by(cx: &Cx, f: &Follow, g: FnId, at: u32, met: &mut Buf<(usize, u32)>) -> Wiped with
+    Alloc,
+    Panic,
+{
+    if let Some(u) = f.unit_of(g) { return wiped(cx, f, u, at, met) };
+    let out = Wiped { on: Buf::new(), called: false };
+    let row = cx.prog.fun(g);
+    let p = rows(&cx.prog.params, row.params).get(usize::from(at)).copied() ?? return out;
+    for l in cx.prog.lines(g).lines() {
+        let l = l.strip_prefix(b"callback ") ?? continue;
+        let l = l.strip_prefix(cx.names.text(p.name)) ?? continue;
+        if !l.starts_with(b": ") { continue };
+        for part in l.split_str(b"; ") {
+            out.called |= part is b"called as cleanup";
+            let on = part.strip_prefix(b"its cleanup may suspend on ") ?? continue;
+            for x in on.split_str(b", ") {
+                let (c, own) = x.split_once_str(b" as ") ?? continue;
+                let k = cap(cx, row.caps, c) ?? continue;
+                let j = rows(&cx.prog.names, p.takes).iter().position(|n| cx.names.text(*n) == own);
+                if let Some(j) = j { out.on.push((count(j), k)) }
+            }
+        }
+    };
+    out
 }
 
 // The capability parameters of `g` that its body hands the callback given as its `at`th argument.
@@ -635,7 +758,7 @@ fn handed_to(cx: &Cx, all: &Follow, g: FnId, at: u32) -> Buf<u32> with Alloc, Pa
             };
             if p == at && !out.contains(&i) { out.push(i) }
         };
-        let _ = lent_to(cx, all, (u, at), &mut out);
+        lent_to(cx, all, (u, at), &mut out);
         return out
     };
     let f = cx.prog.fun(g);

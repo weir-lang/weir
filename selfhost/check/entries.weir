@@ -639,7 +639,6 @@ fn names(cx: &Cx, head: Str, ns: &Buf<Name>, out: &mut Buf<u8>) with Alloc, Pani
 fn callbacks(cx: &mut Cx, g: FnId, d: &FnDecl, u: usize, by: &Told, out: &mut Buf<u8>) with
     Alloc,
     Panic,
-    Entries,
 {
     let row = cx.prog.fun(g);
     let ps = Buf::from_slice(rows(&cx.prog.params, row.params));
@@ -655,12 +654,6 @@ fn callbacks(cx: &mut Cx, g: FnId, d: &FnDecl, u: usize, by: &Told, out: &mut Bu
         };
         let name = ps[usize::from(e.at)].name;
         append_fmt(out, f"callback {param_name(cx, name)}: envelope edges {{{edges}}}");
-        if summary::lent_to(cx, by.f, (u, e.at), &mut Buf::new()) {
-            lacking(
-                "what the cleanup of a callback suspends on",
-                &Buf::from_slice(cx.names.text(row.name)),
-            )
-        };
         given(cx, g, d, e.at, out);
         let (pinned, always): (Buf<u32>, Bool) = (Buf::new(), false);
         let held: Buf<u32> = Buf::new();
@@ -734,11 +727,36 @@ fn callbacks(cx: &mut Cx, g: FnId, d: &FnDecl, u: usize, by: &Told, out: &mut Bu
                 String::from_fmt(f"{n}.{cx.names.text(c.op)} moves its callback argument's abort"),
             )
         };
-        if whys.is_empty() {
-            out.push(b'\n');
-            continue
+        if !whys.is_empty() {
+            because("; its aborts carried across a move", &mut whys, out);
+            // More of it follows.
+            out.pop();
         };
-        because("; its aborts carried across a move", &mut whys, out)
+        cleanup(cx, g, d, (u, e.at), by, out);
+        out.push(b'\n')
+    }
+}
+
+// What the callback parameter `at.1` of `g`, unit `at.0`, does where an abort unwinds it.
+fn cleanup(cx: &Cx, g: FnId, d: &FnDecl, at: (usize, u32), by: &Told, out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+{
+    let (u, p) = at;
+    let row = cx.prog.fun(g);
+    let ast::Ty::Fn(f) = &d.params[usize::from(p)].ty else { return };
+    let w = summary::wiped(cx, by.f, u, p, &mut Buf::new());
+    for &(own, k) in &w.on, i in 0.. {
+        let head = if i == 0 { "; its cleanup may suspend on " } else { ", " };
+        append_fmt(out, f"{head}{cap_name(cx, row.caps, k)} as {f.caps[usize::from(own)].name}")
+    };
+    if w.called { out.extend_from_str("; called as cleanup") };
+    let quiet: Buf<u32> = Buf::new();
+    for &(v, q, own) in &cx.quiet { if v == u && q == p { quiet.push(own) } };
+    quiet.sort();
+    for &own in &quiet, i in 0.. {
+        let head = if i == 0 { "; its cleanup may not suspend on " } else { ", " };
+        append_fmt(out, f"{head}{f.caps[usize::from(own)].name}")
     }
 }
 
@@ -761,7 +779,7 @@ fn given(cx: &Cx, g: FnId, d: &FnDecl, p: u32, out: &mut Buf<u8>) with Alloc, Pa
 }
 
 // What the code of `b` does.
-fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic, Entries {
+fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
     if by.f.diverges_at(b.u) { out.extend_from_str("may diverge\n") };
     ambient(cx, by, &[b.u], out);
     let sum = &by.s.units[b.u];
@@ -816,7 +834,8 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic, 
     let ps = if let Some((g, _)) = b.of { cx.prog.fun(g).params } else { Span::none() };
     let read: Buf<Region> = Buf::new();
     for &(unit, r) in by.reads {
-        if unit != b.name || read.contains(&r) { continue };
+        // What C has is of no region of the program's.
+        if unit != b.name || read.contains(&r) || r is Region::Foreign { continue };
         if handled::is_outer(cx, b.tparams, ps, r) { read.push(r) }
     };
     if !read.is_empty() {

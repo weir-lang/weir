@@ -164,8 +164,9 @@ pub enum Runs: forget copy {
     Fn(FnId, Span<By>),
     // Op `.1` of `.0`, whose instance's fields hold `.2`.
     Op(By, Name, Span<(Hold, Whose)>),
-    // The unit's callback parameter.
-    Callback(u32),
+    // The unit's callback parameter, given these.
+    Callback(u32, Span<By>),
+    // A boxed closure, or one of the unit's called by its name.
     Boxed(Span<By>),
     // Glue, by the act that ends the value.
     Glue(usize),
@@ -353,7 +354,8 @@ impl Moves {
                 let s = put(&mut self.by, rows(&from.by, s));
                 Runs::Finally(h, s, put(&mut self.holds, rows(&from.holds, t)))
             },
-            Runs::Callback(_) | Runs::Glue(_) | Runs::Resume | Runs::Cancel => r,
+            Runs::Callback(g, s) => Runs::Callback(g, put(&mut self.by, rows(&from.by, s))),
+            Runs::Glue(_) | Runs::Resume | Runs::Cancel => r,
         }
     }
 
@@ -907,7 +909,7 @@ fn wanted(cx: &mut Cx, f: &Follow) -> (Buf<Want>, Buf<(usize, CapId)>, Buf<(usiz
                         for (_, caps) in f.supplied(cx, f.act(a)) {
                             for &b in caps { if let Some(c) = cap_of(cx, b) { uses.push((i, c)) } }
                         };
-                        for r in &freed(cx, t) {
+                        for r in &freed(cx, t, false) {
                             for &b in &cx.row.serving(cx, served) {
                                 let c = cap_of(cx, b) ?? continue;
                                 if cx.cap_of(c).region != Some(*r) { continue };
@@ -946,8 +948,9 @@ fn wanted(cx: &mut Cx, f: &Follow) -> (Buf<Want>, Buf<(usize, CapId)>, Buf<(usiz
     (out, uses, frees)
 }
 
-// The regions whose storage ending a value of type `t` gives back, but for what its glue does.
-fn freed(cx: &mut Cx, t: TyId) -> Buf<Region> with Alloc, Panic {
+// The regions whose storage ending a value of type `t` gives back: what its glue does, by the region of
+// what has it, where `glue`.
+pub fn freed(cx: &mut Cx, t: TyId, glue: Bool) -> Buf<Region> with Alloc, Panic {
     let out: Buf<Region> = Buf::new();
     let left: Buf<TyId> = Buf::new();
     let seen: Buf<TyId> = Buf::new();
@@ -963,9 +966,10 @@ fn freed(cx: &mut Cx, t: TyId) -> Buf<Region> with Alloc, Panic {
             Ty::Mem(r) | Ty::Dyn(r, _, _, _) => if !out.contains(&r) { out.push(r) },
             Ty::Array(_, u) | Ty::Mutex(u) => left.push(u),
             Ty::Named(d, home, args) => {
-                let held: Buf<TyId> = Buf::new();
-                parts(&cx.prog, &mut cx.types, d, home, args, &mut held);
-                left.extend_from_slice(&held)
+                if let (true, Some(r)) = (glue && cx.prog.data(d).drop.is_some(), home) {
+                    if !out.contains(&r) { out.push(r) }
+                };
+                parts(&cx.prog, &mut cx.types, d, home, args, &mut left)
             },
             _ => (),
         }
@@ -992,7 +996,7 @@ fn finishing(cx: &Cx, i: usize, h: HandlerId) -> (usize, Option<InstId>) with Pa
     (i, None)
 }
 
-fn cap_of(cx: &Cx, b: By) -> Option<CapId> with Panic {
+pub fn cap_of(cx: &Cx, b: By) -> Option<CapId> with Panic {
     match b {
         Installed(_, c, _) => Some(c),
         _ => {
@@ -1035,12 +1039,20 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                     let of = fielded(cx, s, i);
                     Runs::Op(by_of(cx, i), op, put(&mut m.holds, &of))
                 },
-                Unseen(l) => if let Some(p) = callback(cx, s, l) {
-                    Runs::Callback(p)
-                } else {
+                Unseen(l) => {
+                    let caps = put(&mut m.by, &listed(cx, c.caps));
+                    if let Some(p) = callback(cx, s, l) {
+                        Runs::Callback(p, caps)
+                    } else {
+                        Runs::Boxed(caps)
+                    }
+                },
+                Closure(b) => {
+                    lends(cx, s, c, usize::from(b), known, m);
+                    // What it does by the capabilities it is given is this call's (R-Call clause 3).
+                    if c.caps.len == 0 { return };
                     Runs::Boxed(put(&mut m.by, &listed(cx, c.caps)))
                 },
-                Closure(b) => return lends(cx, s, c, usize::from(b), known, m),
                 Built(_) | Lock => return,
             };
             let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
@@ -1081,7 +1093,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                 };
                 // A callback says what it is given by its type, but for a borrow of an element, which
                 // a call answers.
-                let whole = !(runs is Runs::Callback(_))
+                let whole = !(runs is Runs::Callback(_, _))
                     || v != NONE
                         && cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _)
                         && cx.here.trace.calls.iter().any(|c| c.out == v);
@@ -1230,7 +1242,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
         if there && over != Some(n.cap) { nests.push(n) }
     };
     let used = match runs {
-        Runs::Fn(_, caps) | Boxed(caps) | Finally(_, caps, _) => {
+        Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps) | Finally(_, caps, _) => {
             Buf::from_slice(rows(&m.by, caps))
         },
         Runs::Op(b, _, _) => {
@@ -2175,9 +2187,22 @@ fn holder(cx: &mut Cx, s: &Nodes, n: Node, out: &mut Holding) with Alloc, Panic 
 }
 
 fn storages(cx: &mut Cx, s: &Nodes, n: Node, out: &mut Holding) with Alloc, Panic {
+    if is_locks(cx, n) { return };
     let from = shut(cx, n);
     if from != n { storage(cx, from, out) };
     for &o in &s.reach_open(cx, from) { if o.ended.is_none() { storage(cx, o.node, out) } }
+}
+
+// Whether `n` is what a lock lends its callback, or a borrow by that: the mutex is the lock's to hold.
+fn is_locks(cx: &Cx, n: Node) -> Bool with Panic {
+    let t = &cx.here.trace;
+    if t.locked.is_empty() { return false };
+    let l = match n {
+        Node::Local(l) => l,
+        Node::Val(v) if v != NONE => (origin::lent_place(t, v) ?? return false).root,
+        _ => return false,
+    };
+    t.locked.iter().any(|x| x.0 == l)
 }
 
 // The local of `Here::shut` that `n` is a borrow of; else `n`.

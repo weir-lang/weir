@@ -8,7 +8,6 @@ use check::cx::{Bound, CapId, Code, Cx, InClause, LocalId, Source, faulty};
 use check::droprow::{destroyed, pooled};
 use check::decl::{Fn, FnId, Item};
 use check::edge;
-use check::edge::{Taker};
 use check::expr::{bare, expr, line_of};
 use check::fix::{callback, given_all, is_unplaced, named, performed, reused, serving, signature, taken};
 use check::flow;
@@ -33,7 +32,7 @@ use check::ranges;
 use check::recall;
 use check::row;
 use check::say_escape;
-use check::report::{Report, Rule, told};
+use check::report::{Checking, Rule, told};
 use check::same::{Variance, admits_at};
 use check::show;
 use check::show::{Whom};
@@ -48,7 +47,7 @@ use refuse::{Refuse};
 use table::{rows};
 
 // A call whose callee is no built-in: a function, a local, or a variant.
-pub fn call(cx: &mut Cx, c: &Call, want: Option<TyId>) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn call(cx: &mut Cx, c: &Call, want: Option<TyId>) -> TyId with Checking, Refuse {
     let n = cx.names.of(c.callee.as_bytes());
     let here = cx.lookup(n);
     if let Some(Bound::Local(l)) = here { return value(cx, c, l) };
@@ -64,12 +63,7 @@ pub fn call(cx: &mut Cx, c: &Call, want: Option<TyId>) -> TyId with Alloc, Panic
     }
 }
 
-fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with Checking, Refuse {
     let f = cx.prog.fun(id);
     if has_authority(f) && !linking(cx) {
         tells(
@@ -119,9 +113,8 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with
     ranges::lends(cx, f.params, lends, &c.args);
     ranges::picks(cx, f, &c.args);
     prove::runs(cx, f, &c.args, &ts);
-    prove::passes(cx, &ps, u.at());
+    prove::passes(cx, f, &ps, u.at());
     prove::enters(cx, &c.caps);
-    if !c.caps.is_empty() { edge::aborts(cx, Taker::Calls) };
     note_call(cx, f.name, &ps, u.at());
     puts::note_call(cx, f.name, &ps, u.at());
     note_passed(cx, f, &ps, u.at());
@@ -184,7 +177,7 @@ fn linking(cx: &Cx) -> Bool with Panic {
 
 // Judges the owners lent from no binder's region to functions that allocate in them, which names the
 // region besides (R-Home clause 6). What one's callees allocate there is not judged.
-pub fn unplaced(cx: &Cx) with Alloc, Panic, Report {
+pub fn unplaced(cx: &Cx) with Checking {
     for &(f, r, line) in &cx.unplaced {
         if cx.fills.contains(&(f, r)) {
             tells(Rule::Name, line, || owner::unplaced(&quote(Part::Whole, line)))
@@ -209,7 +202,7 @@ fn beyond(cx: &Cx, f: Fn, i: usize) -> Bool with Alloc, Panic {
 }
 
 // A call of local `l`: a closure, a callback, or a boxed closure, itself or behind a borrow.
-fn value(cx: &mut Cx, c: &Call, l: LocalId) -> TyId with Alloc, Panic, Report, Refuse {
+fn value(cx: &mut Cx, c: &Call, l: LocalId) -> TyId with Checking, Refuse {
     held::named(cx, l);
     par::names(cx, l);
     par::calls(cx, l);
@@ -267,7 +260,7 @@ fn value(cx: &mut Cx, c: &Call, l: LocalId) -> TyId with Alloc, Panic, Report, R
     prove::reruns(cx, l);
     let is_callback = cx.local_of(l).code is Code::Callback;
     prove::calls(cx, &c.args, &ts);
-    edge::aborts(cx, if is_callback { Taker::Callback(l) } else { Taker::Calls });
+    prove::enters(cx, &c.caps);
     if is_callback || !(cx.ty(t) is Ty::Fn(_)) {
         // What a callback does with a handle is its caller's to say, who writes it.
         if !is_callback { note_handed(cx, &ts) };
@@ -308,12 +301,7 @@ fn called(cx: &Cx, t: TyId) -> Option<FnTyId> with Panic {
 }
 
 // `c.op(…)`.
-pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with Checking, Refuse {
     let Some(g) = named(cx, &p.cap) else { return ERROR };
     let n = cx.names.of(p.op.as_bytes());
     if n == name::WITH_LOCK && cx.effect_named(name::LOCK) == Some(g.of.effect) {
@@ -349,10 +337,7 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
     let at = cx.row.mark();
     let ts = u.args(cx, &ps, &p.args, &to);
     value::early(cx, value::of_op(cx, o), &p.args);
-    if let Some(c) = on {
-        prove::performs(cx, c);
-        edge::aborts(cx, if o.kind is Kind::Raise { Taker::Code(c) } else { Taker::Calls })
-    };
+    if let Some(c) = on { prove::performs(cx, c) };
     prove::calls(cx, &p.args, &ts);
     note_handed(cx, &ts);
     note_unseen(cx, &ts);
@@ -389,7 +374,7 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with
 }
 
 // `l.with_lock(&m, f)`: `m` a `Mutex[T]`, `f` a `fn(&mut T) -> U`, whose signature no op writes.
-fn locked(cx: &mut Cx, l: &String, es: &Buf<Expr>) -> TyId with Alloc, Panic, Report, Refuse {
+fn locked(cx: &mut Cx, l: &String, es: &Buf<Expr>) -> TyId with Checking, Refuse {
     if es.len() != 2 {
         return faulty(
             Rule::Arity,
@@ -471,7 +456,7 @@ fn payload(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
 
 // `discard x`: of a `linear` value, which gives up with it nothing that must be destroyed or resumed
 // (R-Linear clauses 4 and 5).
-pub fn consumed(cx: &mut Cx, x: &String) -> TyId with Alloc, Panic, Report {
+pub fn consumed(cx: &mut Cx, x: &String) -> TyId with Checking {
     let Some(t) = ended(cx, x) else { return UNIT };
     let lost = loses(cx, t);
     let raw = cx.here.unsafe_ && holds_raw(cx, t);
@@ -512,7 +497,7 @@ pub fn consumed(cx: &mut Cx, x: &String) -> TyId with Alloc, Panic, Report {
 }
 
 // The type of the local `x`, whose value ends here; `None` where it holds none this code may end.
-fn ended(cx: &mut Cx, x: &String) -> Option<TyId> with Alloc, Panic, Report {
+fn ended(cx: &mut Cx, x: &String) -> Option<TyId> with Checking {
     let n = cx.names.of(x.as_bytes());
     let Some(Bound::Local(l)) = cx.lookup(n) else {
         tells(Rule::Name, cx.at, || told(f"`{x}` is not a value in scope"));
@@ -539,7 +524,7 @@ fn loses(cx: &mut Cx, t: TyId) -> Owns with Alloc, Panic {
 }
 
 // `forget x`, which a capability may be too: of a value that needs no destruction (R-Forget).
-pub fn forgotten(cx: &mut Cx, x: &String) -> TyId with Alloc, Panic, Report {
+pub fn forgotten(cx: &mut Cx, x: &String) -> TyId with Checking {
     let n = cx.names.of(x.as_bytes());
     if cx.lookup(n) is Some(Bound::Cap(_)) { return UNIT };
     let Some(t) = ended(cx, x) else { return UNIT };
@@ -556,7 +541,7 @@ pub fn forgotten(cx: &mut Cx, x: &String) -> TyId with Alloc, Panic, Report {
 }
 
 // `destroy[c, …] x`.
-pub fn destroy(cx: &mut Cx, d: &DestroyExpr) -> TyId with Alloc, Panic, Report {
+pub fn destroy(cx: &mut Cx, d: &DestroyExpr) -> TyId with Checking {
     let x = cx.names.of(d.var.as_bytes());
     let Some(Bound::Local(l)) = cx.lookup(x) else {
         tells(Rule::Name, cx.at, || told(f"`{d.var}` is not a value in scope"));
@@ -588,7 +573,7 @@ pub fn destroy(cx: &mut Cx, d: &DestroyExpr) -> TyId with Alloc, Panic, Report {
 }
 
 // `event(e)`: a `Str` or a view of bytes.
-pub fn traced(cx: &mut Cx, e: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn traced(cx: &mut Cx, e: &Expr) -> TyId with Checking, Refuse {
     let t = expr(cx, e, None);
     let bytes = if let Some((_, e)) = cx.types.viewed(t) { e == U8 } else { false };
     let text = bytes || t == STR || t == NEVER;

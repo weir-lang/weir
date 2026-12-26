@@ -6,7 +6,7 @@ use check::cx::{Cx};
 use check::decl::{Param, count};
 use check::known::{is_atom};
 use check::lanes::{is_vector};
-use check::report::{Report, Rule, Told, told};
+use check::report::{Checking, Rule, Told, told};
 use check::show;
 use check::types::{BOOL, Bound, CapTy, FnTyId, INT, Inside, Len, RowAtom, Ty, TyId};
 use elab::name;
@@ -22,7 +22,7 @@ const WIDEST: u64 = 64;
 
 // Whether `t`, whose parts are formed, is a type; reported where it is not. One that is, but holds
 // what no type may, is reported and stays one.
-pub fn formed(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic, Report {
+pub fn formed(cx: &mut Cx, t: TyId) -> Bool with Checking {
     if cx.whole { settled(cx, t) };
     stored(cx, t);
     let ok = match cx.ty(t) {
@@ -54,7 +54,7 @@ fn unformed(cx: &Cx, t: TyId) -> Told with Alloc, Panic {
 
 // What a type may hold in itself: no owner by its brand (clause 2), no `Group` (R-Held clause 11),
 // and an atomic only what the CPU loads whole.
-fn stored(cx: &Cx, t: TyId) with Alloc, Panic, Report {
+fn stored(cx: &Cx, t: TyId) with Checking {
     let whole = cx.ty(t);
     if whole is Ty::Borrow(_, _) { return };
     if let Ty::Atomic(u) = whole {
@@ -100,7 +100,7 @@ fn stored(cx: &Cx, t: TyId) with Alloc, Panic, Report {
 
 // Judges of `t`, whose parts are judged, what only every declaration tells: whether a type it names
 // has a home, is a `Layout` or is moved, and what its capabilities serve.
-fn settled(cx: &mut Cx, t: TyId) with Alloc, Panic, Report {
+fn settled(cx: &mut Cx, t: TyId) with Checking {
     let held: Buf<TyId> = Buf::new();
     match cx.ty(t) {
         Ty::Named(d, home, _) => {
@@ -154,7 +154,7 @@ pub fn stores_layout<T: Display>(what: &T) -> Told with Alloc {
 
 // Judges declared type `t` at every depth, once every declaration is read: `formed` judged the rest
 // as it was.
-pub fn settle(cx: &mut Cx, t: TyId) with Alloc, Panic, Report {
+pub fn settle(cx: &mut Cx, t: TyId) with Checking {
     let held: Buf<TyId> = Buf::new();
     cx.types.inside(t, &mut held);
     for &u in &held { settle(cx, u) };
@@ -177,7 +177,7 @@ pub enum Declared: forget copy {
     Elsewhere,
 }
 
-fn fn_caps(cx: &Cx, f: FnTyId) with Alloc, Panic, Report {
+fn fn_caps(cx: &Cx, f: FnTyId) with Checking {
     let cs = cx.types.fn_of(f).caps;
     for i in 0..cx.types.caps.at(cs).len() {
         let c = cx.types.caps.at(cs)[i];
@@ -187,11 +187,7 @@ fn fn_caps(cx: &Cx, f: FnTyId) with Alloc, Panic, Report {
 
 // Judges capability `c`, `called` so, the one at `at` of a list declared `by`: that its effect serves
 // a region if one is written, and its bound.
-pub fn cap_formed(cx: &Cx, c: CapTy, called: Name, at: u32, by: Declared) with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn cap_formed(cx: &Cx, c: CapTy, called: Name, at: u32, by: Declared) with Checking {
     if c.region.is_some() && !cx.prog.effect(c.effect).regional {
         tells(
             Rule::Type,
@@ -296,7 +292,7 @@ pub fn cap_formed(cx: &Cx, c: CapTy, called: Name, at: u32, by: Declared) with
     }
 }
 
-fn unknown_atom(cx: &Cx, n: Name) with Alloc, Panic, Report {
+fn unknown_atom(cx: &Cx, n: Name) with Checking {
     tells(Rule::Name, cx.at, || told(f"bound row names unknown effect `{show::text(cx, n)}`"));
 }
 

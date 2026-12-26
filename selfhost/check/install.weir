@@ -5,6 +5,7 @@
 // A handler's code is judged once, its answer type abstract unless a clause fixes it, which
 // `answers` finds before any unit is judged: a `with` may be written above its handler.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::string::{String};
 use ast::{ActivateExpr, CapArg, Expr, Guard, HandlerDecl, Kind, OnAbortExpr, Program, Recv};
 use ast::{Stmt, WithCanon, WithExpr};
@@ -19,9 +20,8 @@ use check::capture;
 use check::capture::{Whose};
 use check::droprow::{pooled};
 use check::fix::{Given, Use, given_all, installed, keeps, reused, serving, signature, taken};
-use check::control::{Unheard};
 use check::edge;
-use check::edge::{Guarded, Met, Taker};
+use check::edge::{Guarded, Met, is_proof};
 use check::flow;
 use check::flow::{Flow};
 use check::gets;
@@ -36,7 +36,7 @@ use check::par;
 use check::prove;
 use check::recall;
 use check::reentry;
-use check::report::{Quiet, Report, Rule, Told, told};
+use check::report::{Checking, Quiet, Rule, Told, told};
 use check::say_conform;
 use check::say_escape;
 use check::say_escape::{Leaving};
@@ -50,22 +50,18 @@ use check::show;
 use check::show::{Whom};
 use check::types::{CapTy, EffectId, ERROR, GROUP, NEVER, NO_BOUND, NO_TYS, Region, Ty, TyId};
 use check::types::{UNIT};
+use check::value::{Truths};
 use check::unit::{begin, cap_params, is_read};
 use check::why::{Entry, Late, Why};
 use check::written::{effect_at, written_at};
 use elab::name;
 use elab::name::{Name};
-use refuse::{Refuse};
+use refuse::{Refusal, Refusals, Refuse, Refusing};
 use place::{NOWHERE, either};
 use table::{List, Span, rows};
 
 // `with c = H<…>[…](…) { … }`.
-pub fn with_(cx: &mut Cx, w: &WithExpr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn with_(cx: &mut Cx, w: &WithExpr, want: Option<TyId>) -> TyId with Checking, Refuse {
     let made = origin::mark(cx);
     let n = cx.names.of(w.handler.as_bytes());
     let Some(Item::Handler(id)) = cx.item(n) else {
@@ -253,7 +249,7 @@ fn under(
     b: &ast::Block,
     answer: Answer,
     want: Option<TyId>,
-) -> TyId with Alloc, Panic, Report, Refuse {
+) -> TyId with Checking, Refuse {
     let (open, at) = (cx.open(), cx.at);
     let c = cx.cap(c);
     let inst = if let Some(shared) = shared {
@@ -274,7 +270,15 @@ fn under(
     if fixed.is_some() && answers_once(cx, c) {
         for &(on, act) in &cx.here.raised[before..] { if on == c { sure.push(act) } }
     };
-    cx.here.raised.truncate(before);
+    // One that goes further ends the path of that `with` too.
+    let i = before;
+    while i < cx.here.raised.len() {
+        if cx.here.raised[i].0 == c {
+            cx.here.raised.remove(i);
+        } else {
+            i += 1
+        }
+    };
     let end = replace(&mut cx.at, at);
     prove::carry(cx, b, got, answers_all(cx, c));
     // Its clauses ran, and its `finally` does, which write through what it holds.
@@ -328,12 +332,7 @@ fn allocator(cx: &Cx, e: EffectId) -> Bool with Panic {
 
 // `with c = canon E<…>[…] { … }`: a `with` of the trait bound's handler, which takes one capability
 // for each effect of the trait's row and answers with its body's type.
-pub fn canonical(cx: &mut Cx, w: &WithCanon, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn canonical(cx: &mut Cx, w: &WithCanon, want: Option<TyId>) -> TyId with Checking, Refuse {
     let n = cx.names.of(w.effect.as_bytes());
     // Its capabilities are given before it is one (R-NoReentry).
     let own = cx.names.of(w.cap.as_bytes());
@@ -375,7 +374,7 @@ pub fn canonical(cx: &mut Cx, w: &WithCanon, want: Option<TyId>) -> TyId with
 
 // The capabilities the canonical handlers of `e` take: one of each effect its ops' rows name, in the
 // order written, at the effect's defaults.
-fn row_caps(cx: &mut Cx, e: EffectId) -> Buf<Option<CapTy>> with Alloc, Panic, Report {
+fn row_caps(cx: &mut Cx, e: EffectId) -> Buf<Option<CapTy>> with Checking {
     let out: Buf<Option<CapTy>> = Buf::new();
     for &effect in &row_of(cx, e) {
         // One with a parameter that has no default is R-Canon's, at the trait.
@@ -390,12 +389,7 @@ fn row_caps(cx: &mut Cx, e: EffectId) -> Buf<Option<CapTy>> with Alloc, Panic, R
 }
 
 // `with r { … }`.
-pub fn activate(cx: &mut Cx, a: &ActivateExpr, _want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn activate(cx: &mut Cx, a: &ActivateExpr, _want: Option<TyId>) -> TyId with Checking, Refuse {
     let n = cx.names.of(a.region.as_bytes());
     // An owned struct binds its home and is no owner (W-Name clause 3).
     let owner: Option<TyId> = None;
@@ -419,11 +413,7 @@ pub fn activate(cx: &mut Cx, a: &ActivateExpr, _want: Option<TyId>) -> TyId with
 
 // The continuation `k` names, resumed if `with_`, or cancelled: what it is resumed with, and its
 // kind. `None` where it is none, which is reported.
-fn continuation(cx: &mut Cx, k: &String, with_: Bool) -> Option<(TyId, Kind)> with
-    Alloc,
-    Panic,
-    Report,
-{
+fn continuation(cx: &mut Cx, k: &String, with_: Bool) -> Option<(TyId, Kind)> with Checking {
     let n = cx.names.of(k.as_bytes());
     let Some(Bound::Local(l)) = cx.lookup(n) else {
         tells(Rule::Name, cx.at, || told(f"`{k}` is not a value in scope"));
@@ -449,7 +439,7 @@ fn continuation(cx: &mut Cx, k: &String, with_: Bool) -> Option<(TyId, Kind)> wi
 }
 
 // `resume k(v)`.
-pub fn resume_(cx: &mut Cx, k: &String, v: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn resume_(cx: &mut Cx, k: &String, v: &Expr) -> TyId with Checking, Refuse {
     let t = expr(cx, v, None);
     par::resumes(cx);
     reentry::enters(cx, Entry::Resumed);
@@ -463,7 +453,7 @@ pub fn resume_(cx: &mut Cx, k: &String, v: &Expr) -> TyId with Alloc, Panic, Rep
 }
 
 // `cancel k`.
-pub fn cancel_(cx: &mut Cx, k: &String) -> TyId with Alloc, Panic, Report {
+pub fn cancel_(cx: &mut Cx, k: &String) -> TyId with Checking {
     par::resumes(cx);
     reentry::enters(cx, Entry::Cancelled);
     prove::hidden(cx);
@@ -485,7 +475,7 @@ pub fn cancel_(cx: &mut Cx, k: &String) -> TyId with Alloc, Panic, Report {
 }
 
 // `abort(v)`.
-pub fn abort_(cx: &mut Cx, v: &Expr) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn abort_(cx: &mut Cx, v: &Expr) -> TyId with Checking, Refuse {
     let clause = cx.here.clause;
     if !clause.is_some_and(|c| c.kind is Kind::Fallible) {
         tells(Rule::Abort, cx.at, || told("`abort` is used only in `fallible` clauses"))
@@ -524,12 +514,7 @@ fn ends_here(cx: &mut Cx, t: TyId) -> Option<LocalId> with Alloc, Panic {
 }
 
 // `e on_abort g`.
-pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
-    Refuse,
-{
+pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with Checking, Refuse {
     let from = cx.here.late.len();
     // It runs where the expression aborts, so what it proves is judged there.
     let before = if proves(&o.guard) && !cx.here.dead { Some(cx.here.flow.clone()) } else { None };
@@ -557,6 +542,7 @@ pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with
         let (t, _) = tried(cx, there, &o.guard);
         if let Some(t) = t { for &l in &t.ends { if g.lost.contains(&l) { g.ends_lost.push(l) } } }
     };
+    g.proves = before.is_some();
     edge::guards(cx, g);
     let act = cx.row.next_act();
     let t = expr(cx, &o.body, want);
@@ -580,30 +566,22 @@ pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with
         }
     };
     // A guard that breaks a rule wherever it runs does where the callback aborts.
-    if from < to { if let Some(Met { by: Taker::Callback(l), .. }) = &met { edge::tries(cx, *l) } };
-    if let (Some(m), Some(before)) = (met, before) {
-        let Met { known, by } = m;
-        let sure = by is Taker::Code(_);
-        before.truths = known;
-        let at = replace(&mut cx.at, either(o.guard_line, cx.at));
-        let found = unproved(cx, before, &o.guard);
-        cx.at = at;
+    if from < to { for m in &met { if let Some(l) = m.by { edge::tries(cx, l) } } };
+    if let Some(before) = before {
+        // Which of them are taken is known once every unit is judged, so where it runs is too.
+        let there: Buf<Late> = Buf::new();
         let i = to;
-        while from < i {
+        while from < i && !met.is_empty() {
             i -= 1;
-            let f = cx.here.late[i];
-            // Where a call may abort, or not, what both say.
-            if is_proof(f.rule) && (sure || !found.contains(&f)) {
-                cx.here.late.remove(i);
-            }
+            let l = cx.here.late[i];
+            if !is_proof(l.rule) { continue };
+            cx.here.late.remove(i);
+            edge::idles(cx, act, l);
+            there.push(l)
         };
-        if sure { cx.here.late.extend_from_slice(&found) };
-        if let Taker::Callback(l) = by {
-            if !found.is_empty() && cx.local_of(l).depth == 0 {
-                cx.here.calm.push(l);
-                edge::tries(cx, l)
-            }
-        }
+        let at = replace(&mut cx.at, either(o.guard_line, cx.at));
+        runs_at(cx, before, &o.guard, met, &there);
+        cx.at = at
     };
     origin::keeps(cx, made, v);
     t
@@ -619,34 +597,80 @@ fn proves(g: &Guard) -> Bool with Panic {
     if let Some(e) = &b.tail { !(bare(e) is Expr::Destroy(_) | Expr::Discard(_)) } else { false }
 }
 
-fn is_proof(r: Rule) -> Bool {
-    r is Rule::EntryFact | Rule::OverflowFact | Rule::EnsureFact
+// Judges what guard `g`, reached with `before`, proves at each of the aborts `met`, and what is known past
+// it there; where it is written it does not prove `there`.
+fn runs_at(cx: &mut Cx, before: Flow, g: &Guard, met: Buf<Met>, there: &[Late]) with Alloc, Panic {
+    let Some(first) = met.first() else { return };
+    // What it proves of what they all know it proves of each.
+    let all = first.known.clone();
+    for m in &met[1..] { all.meet(&m.known) };
+    let (after, found) = unproved(cx, before.clone().knowing(all.clone()), g);
+    // Nothing around it asks what each knows past it.
+    if found.is_empty() && !edge::is_framed(cx) { return };
+    let same = found.is_empty() && after.is_some_and(|t| t == all);
+    for m in met.into_iter() {
+        let m = m;
+        // What it leaves of what one knows beyond that is not known.
+        if same && m.known == all {
+            edge::passes(cx, m);
+            continue
+        };
+        let known = replace(&mut m.known, Truths::new());
+        let (after, found) = unproved(cx, before.clone().knowing(known), g);
+        match m.by {
+            Some(l) => for &f in &found {
+                // What it proves nowhere is its own fault, else the callback's envelope has no abort.
+                if there.iter().any(|t| t.rule == f.rule && t.at == f.at) {
+                    if !cx.here.late.contains(&f) { cx.here.late.push(f) }
+                } else {
+                    if cx.local_of(l).depth == 0 { cx.here.calm.push(l) };
+                    edge::tries(cx, l)
+                }
+            },
+            None => edge::unproved(cx, &m, &found),
+        };
+        m.known = after ?? continue;
+        edge::passes(cx, m)
+    }
 }
 
-// What guard `g` leaves unproved where it runs on the path `at`.
-fn unproved(cx: &mut Cx, at: Flow, g: &Guard) -> Buf<Late> with Alloc, Panic {
-    let (_, out) = tried(cx, at, g);
+// What guard `g` leaves known where it runs on the path `at`, if it goes on, and unproved.
+fn unproved(cx: &mut Cx, at: Flow, g: &Guard) -> (Option<Truths>, Buf<Late>) with Alloc, Panic {
+    let (does, out) = tried(cx, at, g);
     let some: Buf<Late> = Buf::new();
     for &f in &out { if is_proof(f.rule) && !some.contains(&f) { some.push(f) } };
-    some
+    let Some(Guarded { after, .. }) = does else { return (None, some) };
+    (after, some)
 }
 
 // Guard `g` as it runs on the path `at`, of which nothing is kept, and what is wrong there.
 fn tried(cx: &mut Cx, at: Flow, g: &Guard) -> (Option<Guarded>, Buf<Late>) with Alloc, Panic {
     let (m, late, recalls) = (cx.mark(), cx.here.late.len(), cx.here.recalls.len());
+    let (edged, locals) = (cx.here.edged.len(), cx.locals.len());
     let (made, insts) = (origin::mark(cx), cx.here.trace.insts.len());
     cx.here.flow = at;
     cx.here.dead = false;
     cx.here.tries += 1;
     let does: Option<Guarded> = None;
+    let refused: Buf<Refusal> = Buf::new();
     {
         with Quiet;
-        with Unheard;
-        does = Some(guard(cx, g, cx.at, cx.at))
+        with Refusals(&mut refused);
+        does = Some(guard(cx, g, cx.at, cx.at));
+        true
     };
     cx.here.tries -= 1;
     cx.here.recalls.truncate(recalls);
+    if locals < cx.locals.len() {
+        // Its own locals end with the walk, and their numbers are the next ones'.
+        let kept: BitSet<u32> = BitSet::new();
+        for l in 0..count(locals) {
+            kept.insert(l);
+        };
+        if let Some(Guarded { after: Some(t), .. }) = &mut does { t.leaves(&cx.here.terms, &kept) }
+    };
     let out = Buf::from_slice(&cx.here.late[late..]);
+    out.extend_from_slice(&edge::unproved_since(cx, edged));
     // The capabilities of the handlers it installed end with the walk, and so do they.
     origin::undoes(cx, made);
     cx.here.trace.insts.truncate(insts);
@@ -656,7 +680,7 @@ fn tried(cx: &mut Cx, at: Flow, g: &Guard) -> (Option<Guarded>, Buf<Late>) with 
 
 // Finds the answer types that a clause fixes, by judging the clauses that may with it abstract. One
 // whose value is another's `with` waits for that handler's.
-pub fn answers(cx: &mut Cx, ps: &[&Program]) with Alloc, Panic, Refuse {
+pub fn answers(cx: &mut Cx, ps: &[&Program]) with Refusing {
     // The prelude's `raise` and `terminal` clauses fix none, and its schedulers resume.
     cx.answers.resize(cx.prog.handlers.len(), Answer::Open);
     let left: Buf<(HandlerId, &HandlerDecl)> = Buf::new();
@@ -682,6 +706,8 @@ pub fn answers(cx: &mut Cx, ps: &[&Program]) with Alloc, Panic, Refuse {
         }
     };
     cx.row.clear();
+    cx.asked.clear();
+    cx.askings.clear();
     cx.edged.clear();
     cx.joins.clear();
     cx.dyns.clear();
@@ -696,7 +722,7 @@ fn declared(cx: &mut Cx, d: &HandlerDecl) -> Option<HandlerId> with Alloc, Panic
 }
 
 // The first clause's, in the order written, then `finally`'s (R-Clause clause 7).
-fn answer(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) -> Answer with Alloc, Panic, Report, Refuse {
+fn answer(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) -> Answer with Checking, Refuse {
     let r = cx.types.of(Ty::Answer);
     let known = true;
     for c in &d.clauses, i in 0.. {
@@ -725,7 +751,7 @@ fn concrete(cx: &Cx, t: TyId) -> Bool with Panic {
 }
 
 // Judges the clauses and the `finally` of handler `id`.
-pub fn handler(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) with Alloc, Panic, Report, Refuse {
+pub fn handler(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) with Checking, Refuse {
     let with_ty = match cx.answers[usize::from(id.0)] {
         Open => cx.types.of(Ty::Answer),
         Fixed(t, _) => t,
@@ -757,7 +783,7 @@ fn itself(h: &String, c: &String) -> Told with Alloc {
 }
 
 // Whether each op has a clause, of its kind or a stricter one (R-Conform clauses 1 and 8).
-fn conforms(cx: &Cx, id: HandlerId) with Alloc, Panic, Report {
+fn conforms(cx: &Cx, id: HandlerId) with Checking {
     let h = cx.prog.handler(id);
     let Some(of) = h.effect else { return };
     for e in Buf::from_slice(rows(&cx.prog.effect_ids, cx.prog.effect(of.effect).includes)).iter() {
@@ -798,7 +824,7 @@ pub fn within(of: Kind, k: Kind) -> Bool {
 }
 
 // Starts a clause or the `finally` of handler `id`, written at `line`.
-fn starts(cx: &mut Cx, id: HandlerId, line: u32) with Alloc, Panic, Report {
+fn starts(cx: &mut Cx, id: HandlerId, line: u32) with Checking {
     let h = cx.prog.handler(id);
     begin(cx, h.name, line, h.tparams);
     cap_params(cx, h.caps)
@@ -823,15 +849,17 @@ fn instance(cx: &mut Cx, h: Handler, e: EffectId) -> (Region, Option<Region>) wi
 
 // The type of clause `i` of handler `id`, whose `with`s have type `with_ty`.
 fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let h = cx.prog.handler(id);
     let row = rows(&cx.prog.clauses, h.clauses)[i];
     let Some(at) = h.effect else { return ERROR };
-    let Some(op) = cx.prog.op(at.effect, row.op) else { return ERROR };
+    let Some(op) = cx.prog.op(at.effect, row.op) else {
+        // A handler's units are told apart by the places of its clauses.
+        cx.row.begin(Unit_::Clause(id, count(i)));
+        return ERROR
+    };
     starts(cx, id, row.line);
     cx.here.part = part(cx, h.name, c.op.as_bytes());
     cx.row.begin(Unit_::Clause(id, count(i)));
@@ -951,9 +979,7 @@ fn names_from(cx: &Cx, t: TyId, first: usize) -> Bool with Alloc, Panic {
 }
 
 fn finally_(cx: &mut Cx, id: HandlerId, d: &HandlerDecl, b: &ast::Block, with_ty: TyId) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     let h = cx.prog.handler(id);
@@ -980,7 +1006,7 @@ fn finally_(cx: &mut Cx, id: HandlerId, d: &HandlerDecl, b: &ast::Block, with_ty
 
 // Judges that `h`, which has no `finally`, holds nothing that must be ended (W-ExplicitDrop clause 5):
 // the first `linear` field, and the first other that is owed.
-fn unended(cx: &mut Cx, h: Handler) with Alloc, Panic, Report {
+fn unended(cx: &mut Cx, h: Handler) with Checking {
     let met: Buf<Rule> = Buf::new();
     for i in 0..h.fields.count() {
         let p = rows(&cx.prog.params, h.fields)[i];

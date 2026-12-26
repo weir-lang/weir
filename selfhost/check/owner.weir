@@ -18,7 +18,7 @@ use check::par;
 use check::place::{is_place, local, node_copied, operand, place};
 use check::puts::{Put, note, note_crossed};
 use check::quote::{Part, quote};
-use check::report::{Report, Rule, Told, told};
+use check::report::{Checking, Rule, Told, told};
 use check::say_bound::{asks};
 use check::show;
 use check::show::{Whom};
@@ -34,7 +34,7 @@ use std::string::{Display, String, joined};
 use table::{List, rows};
 
 // An owner's own built-in, and those of a counted cell.
-pub fn call(cx: &mut Cx, o: Op, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn call(cx: &mut Cx, o: Op, c: &Call) -> TyId with Checking, Refuse {
     match o {
         Arena => made(cx, RegionClass::Arena, c),
         Tracked => made(cx, RegionClass::Tracked, c),
@@ -46,7 +46,7 @@ pub fn call(cx: &mut Cx, o: Op, c: &Call) -> TyId with Alloc, Panic, Report, Ref
 }
 
 // Whether the owner that `e` names has its region still, reported where it has not.
-fn lasts(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic, Report {
+fn lasts(cx: &mut Cx, e: &Expr) -> Bool with Checking {
     let l = local(cx, e) ?? return true;
     let was = replace(&mut cx.at, line_of(cx, e));
     // Its use is R-Owner's mistake, and no matter of what borrows it.
@@ -57,7 +57,7 @@ fn lasts(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic, Report {
     kept
 }
 
-fn made(cx: &mut Cx, class: RegionClass, c: &Call) -> TyId with Alloc, Panic, Report {
+fn made(cx: &mut Cx, class: RegionClass, c: &Call) -> TyId with Checking {
     if backing(cx, c).is_some() {
         let (CapArg::Name(_, at) | CapArg::Region(_, _, at)) = &c.caps[0];
         if let Some(k) = untailed(cx, &c.caps[0]) {
@@ -116,7 +116,7 @@ fn no_pool(cx: &Cx, r: Region) -> Told with Alloc, Panic {
 }
 
 // `rc[c](v)`, `arc[c](v)`.
-fn counted(cx: &mut Cx, k: Count, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn counted(cx: &mut Cx, k: Count, c: &Call) -> TyId with Checking, Refuse {
     let Some(r) = backing(cx, c) else { return ERROR };
     let mark = cx.gets.mark();
     let t = placed(cx, &c.args[0], Some(r), None);
@@ -147,7 +147,7 @@ fn counted(cx: &mut Cx, k: Count, c: &Call) -> TyId with Alloc, Panic, Report, R
 }
 
 // `rc_clone(&c)`, `arc_clone(&c)`.
-fn cloned(cx: &mut Cx, k: Count, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+fn cloned(cx: &mut Cx, k: Count, c: &Call) -> TyId with Checking, Refuse {
     let t = operand(cx, &c.args[0], None);
     if t == ERROR { return ERROR };
     if let Ty::Borrow(_, u) = cx.ty(t) {
@@ -188,7 +188,7 @@ pub fn unplaced<T: Display>(e: &T) -> Told with Alloc {
 }
 
 // The owner that `e`, the operand of `f`, is or lends; reported where it is none, or names no region.
-fn owner(cx: &mut Cx, f: &String, e: &Expr) -> Option<Owner> with Alloc, Panic, Report, Refuse {
+fn owner(cx: &mut Cx, f: &String, e: &Expr) -> Option<Owner> with Checking, Refuse {
     if !is_place(e) {
         tells(Rule::Type, cx.at, || told(f"`{f}` takes a region owner"));
         return None
@@ -235,11 +235,7 @@ pub fn owner_of(cx: &Cx, r: Region) -> Option<(LocalId, RegionClass)> with Panic
 
 // A value of type `t` is stored in region `r`, whose release destroys it: its type is in the
 // owner's list, or joins it.
-fn released(cx: &mut Cx, r: Region, declared: Option<List<TyId>>, t: TyId) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn released(cx: &mut Cx, r: Region, declared: Option<List<TyId>>, t: TyId) with Checking {
     if !cx.must_destroy(t) || cx.types.has_error(t) { return };
     let t = unbranded(cx, t);
     let t = cx.types.moved(t, r, Region::Home);
@@ -271,7 +267,7 @@ fn released(cx: &mut Cx, r: Region, declared: Option<List<TyId>>, t: TyId) with
 }
 
 // `alloc_ref(r, v)`, `leak_ref(r, v)`.
-pub fn alloc_ref(cx: &mut Cx, leaks: Bool, c: &Call) -> TyId with Alloc, Panic, Report, Refuse {
+pub fn alloc_ref(cx: &mut Cx, leaks: Bool, c: &Call) -> TyId with Checking, Refuse {
     par::fills(cx, &c.args[0]);
     let Some(o) = owner(cx, &c.callee, &c.args[0]) else { return ERROR };
     let mark = cx.gets.mark();
@@ -319,7 +315,7 @@ pub fn alloc_ref(cx: &mut Cx, leaks: Bool, c: &Call) -> TyId with Alloc, Panic, 
 }
 
 // Of a pool's built-in `c` given `o`, which is no pool.
-fn unpooled(cx: &Cx, c: &Call, o: Owner) with Alloc, Panic, Report {
+fn unpooled(cx: &Cx, c: &Call, o: Owner) with Checking {
     tells(
         Rule::GenCheck,
         cx.at,
@@ -331,9 +327,7 @@ fn unpooled(cx: &Cx, c: &Call, o: Owner) with Alloc, Panic, Report {
 
 // The built-ins of a pool's nodes.
 pub fn generational(cx: &mut Cx, g: Generational, s: Sig, c: &Call, want: Option<TyId>) -> TyId with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
     Refuse,
 {
     if g is New | Set | Free { par::fills(cx, &c.args[0]) };

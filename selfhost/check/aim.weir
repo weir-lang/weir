@@ -23,6 +23,8 @@ pub struct Spot: forget copy {
     pub root: LocalId,
     steps: List<Step>,
     deref: Bool,
+    // Whether that goes through a handle.
+    handle: Bool,
 }
 
 impl Eq for Spot = DeriveEq;
@@ -60,7 +62,8 @@ pub struct Kept: forget copy {
 }
 
 fn spot(cx: &mut Cx, p: &Place) -> Spot with Alloc, Panic {
-    Spot { root: p.root, steps: cx.here.terms.steps.id(&p.steps), deref: p.deref }
+    let steps = cx.here.terms.steps.id(&p.steps);
+    Spot { root: p.root, steps, deref: p.deref, handle: p.handle }
 }
 
 fn add(out: &mut Buf<Aim>, a: Aim) with Alloc {
@@ -100,7 +103,7 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
         return out
     };
     let steps = cx.here.terms.steps.id(&[]);
-    let to = Spot { root: p.root, steps, deref: false };
+    let to = Spot { root: p.root, steps, deref: false, handle: false };
     out.push(Aim { to, exclusive: true, element: false });
     let past = layers(cx, p.ty);
     for _ in past..n {
@@ -270,7 +273,7 @@ pub fn pierces(cx: &mut Cx, p: &Place) with Alloc, Panic {
 // Code wrote through what local `l` holds, at field `f`.
 pub fn wields(cx: &mut Cx, l: LocalId, f: Option<Name>) with Alloc, Panic {
     let steps = cx.here.terms.steps.id(&[]);
-    strikes(cx, Spot { root: l, steps, deref: false }, f);
+    strikes(cx, Spot { root: l, steps, deref: false, handle: false }, f);
     for a in &held(cx, l) { if a.writes() { strikes(cx, a.to, f) } }
 }
 
@@ -327,7 +330,9 @@ pub fn is_shared(cx: &Cx, l: LocalId, depth: u32) -> Bool with Alloc, Panic {
         // A guard is read past the scope of what it guards, whose own locals are no handles by then.
         if cx.locals.len() <= usize::from(a.to.root.0) { continue };
         let of = cx.types.stripped(cx.local_of(a.to.root).ty);
-        if a.to.deref && cx.ty(of) is Ty::Ref(_, _) | Ty::Rc(_, _, _) { return true };
+        if a.to.handle || a.to.deref && cx.ty(of) is Ty::Ref(_, _) | Ty::Rc(_, _, _) {
+            return true
+        };
         if is_shared(cx, a.to.root, depth + 1) { return true }
     };
     false

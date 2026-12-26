@@ -4,42 +4,20 @@
 use std::buf::{Buf};
 use std::string::{String, joined};
 use ast;
-use ast::{Ensure, Expr, FactTerm, Kind, OpDecl, OriginPath, Require};
-use builtin::{Op};
-use check::cx::{Bound, Cx};
+use ast::{Ensure, FactTerm, Kind, OpDecl, OriginPath, Require};
+use check::cx::{Cx};
 use check::decl::{Op as Op_, Param, Shape, Variant};
-use check::expr::{bare};
-use check::report::{Quiet, Report, Rule, Told, told};
+use check::report::{Checking, Rule, Told, told};
 use check::show;
 use check::types::{DataId, ERROR, INT, Region, STR, Ty, TyId, USIZE};
-use check::written::{written};
 use elab::name;
 use elab::name::{Name};
 use place::{either};
 use print_ty::{In, kind_name};
 use table::{List, Span, rows};
 
-// The type of `e`, just judged, where `e` says it.
-pub fn said(cx: &mut Cx, e: &Expr) -> Option<TyId> with Alloc, Panic {
-    match bare(e) {
-        Expr::Var(x) => {
-            let x = cx.names.of(x.as_bytes());
-            let Some(Bound::Local(l)) = cx.lookup(x) else { return None };
-            Some(cx.local_of(l).ty)
-        },
-        Expr::IntLit(_, Some(i)) => Some(cx.types.of(Ty::Fixed(*i))),
-        Expr::Call(c) => {
-            let n = cx.names.of(c.callee.as_bytes());
-            if !(cx.names.op(n) is Some(Op::Lanes(Splat))) || c.targs.len() != 1 { return None };
-            with Quiet;
-            Some(written(cx, &c.targs[0]))
-        },
-        _ => None,
-    }
-}
-
 // Judges the facts the function `f` needs of its parameters `ps`, written at `cx.at`.
-pub fn entry(cx: &mut Cx, f: Name, ps: Span<Param>, rs: &Buf<Require>) with Alloc, Panic, Report {
+pub fn entry(cx: &mut Cx, f: Name, ps: Span<Param>, rs: &Buf<Require>) with Checking {
     let line = cx.at;
     for r in rs {
         cx.at = either(r.line, line);
@@ -60,7 +38,7 @@ pub struct Promised {
 }
 
 // Judges the facts `es` of the result of `of`.
-pub fn result(cx: &mut Cx, of: &Promised, es: &Buf<Ensure>) with Alloc, Panic, Report {
+pub fn result(cx: &mut Cx, of: &Promised, es: &Buf<Ensure>) with Checking {
     if es.is_empty() { return };
     if let Some(p) = param(cx, of.params, name::RESULT_PLACE) {
         tells(
@@ -81,7 +59,7 @@ pub fn result(cx: &mut Cx, of: &Promised, es: &Buf<Ensure>) with Alloc, Panic, R
 }
 
 // The facts of an op's: one whose clause does not return its result takes none.
-pub fn op_result(cx: &mut Cx, o: Op_, d: &OpDecl) with Alloc, Panic, Report {
+pub fn op_result(cx: &mut Cx, o: Op_, d: &OpDecl) with Checking {
     let Some(first) = d.ensures.first() else { return };
     if o.kind is Kind::Tail | Kind::Fallible {
         let of = Promised { name: o.name, params: o.params, ret: o.ret, written: &d.ret };
@@ -97,7 +75,7 @@ pub fn op_result(cx: &mut Cx, o: Op_, d: &OpDecl) with Alloc, Panic, Report {
     )
 }
 
-fn of_result(cx: &mut Cx, of: &Promised, e: &Ensure) with Alloc, Panic, Report {
+fn of_result(cx: &mut Cx, of: &Promised, e: &Ensure) with Checking {
     let (root, t) = match &e.guard {
         None => (name::RESULT_PLACE, of.ret),
         Some(g) => {
@@ -206,9 +184,7 @@ fn integral(cx: &mut Cx, t: TyId) -> Option<Name> with Alloc, Panic {
 
 // Judges `path`, which starts at one of the parameters `ps` of `f`: it reads an integer.
 fn param_term(cx: &mut Cx, f: Name, ps: Span<Param>, path: &Buf<String>, clause: Str) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let x = cx.names.of(path[0].as_bytes());
     let Some(p) = param(cx, ps, x) else {
@@ -311,6 +287,14 @@ pub fn answer(cx: &mut Cx, t: TyId, path: &[Name]) -> Option<Bool> with Alloc, P
     if is_int(cx, t) { Some(false) } else { None }
 }
 
+// The type of the integer that `path`, from its name 1 on, reads in a value of type `t`.
+pub fn answered(cx: &mut Cx, t: TyId, path: &[Name]) -> Option<TyId> with Alloc, Panic {
+    if answer(cx, t, path)? { return Some(USIZE) };
+    let t = t;
+    for &f in &path[1..] { t = field_type(cx, t, f)? };
+    Some(t)
+}
+
 // Whether a value of type `t` has its length in it: a view, or a `Str`.
 pub fn is_long(cx: &Cx, t: TyId) -> Bool with Panic {
     t == STR || cx.types.viewed(t).is_some()
@@ -348,7 +332,7 @@ pub fn field_type(cx: &mut Cx, t: TyId, f: Name) -> Option<TyId> with Alloc, Pan
 }
 
 // Judges the invariant of struct `d`: comparisons of its own integer fields.
-pub fn invariant(cx: &mut Cx, d: DataId, rs: &Buf<Require>) with Alloc, Panic, Report {
+pub fn invariant(cx: &mut Cx, d: DataId, rs: &Buf<Require>) with Checking {
     let line = cx.at;
     for r in rs {
         cx.at = either(r.line, line);
@@ -357,7 +341,7 @@ pub fn invariant(cx: &mut Cx, d: DataId, rs: &Buf<Require>) with Alloc, Panic, R
     cx.at = line
 }
 
-fn own_term(cx: &mut Cx, d: DataId, t: &FactTerm) with Alloc, Panic, Report {
+fn own_term(cx: &mut Cx, d: DataId, t: &FactTerm) with Checking {
     let f = cx.names.of(t.path[0].as_bytes());
     let found: Option<TyId> = None;
     for p in cx.prog.fields(d) { if p.name == f { found = Some(p.ty) } };
@@ -395,7 +379,7 @@ fn named(cx: &Cx, d: DataId) -> String with Alloc, Panic {
 
 // Judges the origins the result `t` of what takes `ps` declares: on one borrow, each a parameter's
 // or a field of one's; `op`: `self` too, the handler's instance (R-HandOut clause 6).
-pub fn origins(cx: &mut Cx, ps: Span<Param>, t: &ast::Ty, op: Bool) with Alloc, Panic, Report {
+pub fn origins(cx: &mut Cx, ps: Span<Param>, t: &ast::Ty, op: Bool) with Checking {
     if 1 < declaring(t) {
         tells(
             Rule::Type,
@@ -433,7 +417,7 @@ fn declared(t: &ast::Ty) -> Option<&Buf<OriginPath>> {
     }
 }
 
-fn origin(cx: &mut Cx, ps: Span<Param>, o: &OriginPath, op: Bool) with Alloc, Panic, Report {
+fn origin(cx: &mut Cx, ps: Span<Param>, o: &OriginPath, op: Bool) with Checking {
     let Some(x) = o.path.first() else { return };
     let x = cx.names.of(x.as_bytes());
     if op && x == name::SELF {

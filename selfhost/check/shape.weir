@@ -18,7 +18,7 @@ use check::lent::{Run};
 use check::loan;
 use check::origin::{Act, Callee, Called, NONE, ValId, is_local, lent_place};
 use check::path::{Place, SELF, Step, is_inline};
-use check::report::{Report, Rule, told};
+use check::report::{Checking, Report, Rule, told};
 use check::row::{Unit_};
 use check::same::{Arg, args_of};
 use check::say_escape;
@@ -97,9 +97,7 @@ pub fn lent(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, t: TyId) with Alloc, P
 
 // `l`, a binder, borrows a payload in the storages `of` of the scrutinee `v` (clauses 2 and 3).
 pub fn binds(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, of: &BitSet<Dep>, line: u32) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let to = r.dep(slot(l));
     marks(cx, r, to, of);
@@ -202,13 +200,15 @@ fn lends_none(cx: &mut Cx, f: FnId, vs: &Buf<ValId>) -> Buf<ParamId> with Alloc,
         let (xs, ys): (Buf<Arg>, Buf<Arg>) = (Buf::new(), Buf::new());
         args_of(&cx.types, p, &mut xs);
         args_of(&cx.types, t, &mut ys);
+        // An operand of another type was refused (W-Type).
+        if xs.len() != ys.len() { continue };
         for x in &xs, y in &ys { left.push((x.ty, y.ty)) }
     };
     out
 }
 
 // The callee takes what its arguments lend for the only way there (clause 8).
-pub fn handed(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, Panic, Report {
+pub fn handed(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Checking {
     if c.what is Callee::Built(_) { return };
     for i in 0..vs.len() {
         if vs[i] == NONE { continue };
@@ -684,7 +684,7 @@ pub fn lost(r: &mut Run, l: LocalId, s: Dep, e: End) with Alloc, Panic {
 }
 
 // What `w` uses points into a shape of `d` that a write may have changed.
-pub fn changed(cx: &Cx, r: &Run, w: Who, d: Dep, line: u32) with Alloc, Panic, Report {
+pub fn changed(cx: &Cx, r: &Run, w: Who, d: Dep, line: u32) with Checking {
     // What a value is made of is judged where that is named.
     let given = w is Who::Arg(_) | Who::Receiver(_);
     if given && !(cx.here.trace.rows[usize::from(r.row)].act is Act::Calls(_)) { return };
@@ -713,7 +713,7 @@ pub enum Leaving: forget copy {
 }
 
 // Value `v` leaves the code: it may point into no shape but one that who receives it ties (clause 6).
-pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Alloc, Panic, Report {
+pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
     if v == NONE { return };
     let (t, line) = cx.here.trace.val(v);
     if !cx.borrows(t) { return };
@@ -821,7 +821,7 @@ fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool wit
 
 // The unit is left: what lies behind its parameters and its fields outlives it, and points into no shape
 // (clause 6, R-Store clause 4).
-pub fn stays(cx: &mut Cx, r: &mut Run) with Alloc, Panic, Report {
+pub fn stays(cx: &mut Cx, r: &mut Run) with Checking {
     for k in 0..r.u.stands.len() {
         let s = r.u.stands[k];
         if s.of == SELF || !cx.has_mut(s.by) { continue };
@@ -910,11 +910,7 @@ fn holder(cx: &Cx, r: &Run, d: Dep) -> String with Alloc, Panic {
 }
 
 // Tells of `what`, a value of type `t` or stored behind one, which borrows as `m` says.
-fn tells_of(cx: &mut Cx, r: &Run, m: What, line: u32, what: &String, t: TyId) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn tells_of(cx: &mut Cx, r: &Run, m: What, line: u32, what: &String, t: TyId) with Checking {
     if let Shape(s) = m {
         let o = unowned::only(cx, t);
         into_payload(cx, r, Dep(s), line, what, o)
@@ -932,9 +928,7 @@ fn shared(line: u32, what: &String) with Alloc, Report {
 }
 
 fn into_payload(cx: &Cx, r: &Run, d: Dep, line: u32, what: &String, only: Option<Only>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let of = holder(cx, r, d);
     tells(Rule::ShapeStable, line, || {

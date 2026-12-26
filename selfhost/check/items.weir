@@ -17,7 +17,7 @@ use check::known::{is_atom, is_ground};
 use check::limits::{admits_of, charges, declares, limits, supplies};
 use check::raw::{PAGE};
 use check::reach::{named_by, reach};
-use check::report::{Report, Rule, told};
+use check::report::{Checking, Report, Rule, told};
 use check::root;
 use check::show;
 use check::show::{Whom};
@@ -31,11 +31,7 @@ use place::{NOWHERE, either, nth};
 use table::{Span, rows};
 
 // Judges every declaration of `prog`; the prelude's and `std`'s stand.
-pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with Checking {
     let next = first(&cx.prog);
     limits(cx, &[given, std, prog]);
     for i in &prog.items {
@@ -147,11 +143,7 @@ pub fn rooted(prog: &Program) with Alloc, Report {
 
 // Judges that `n`, the `what` that `by` declares at `line`, is not among `seen`, the names its list
 // declares before it.
-fn once(cx: &Cx, seen: &mut Buf<Name>, n: Name, line: u32, by: Whom, what: Str) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn once(cx: &Cx, seen: &mut Buf<Name>, n: Name, line: u32, by: Whom, what: Str) with Checking {
     if seen.contains(&n) {
         naming(true);
         tells(
@@ -175,7 +167,7 @@ enum Of: forget copy {
 }
 
 // Judges the type parameters `ps` of `by`.
-fn tparams(cx: &mut Cx, ps: Span<TParam>, of: Of, by: Whom) with Alloc, Panic, Report {
+fn tparams(cx: &mut Cx, ps: Span<TParam>, of: Of, by: Whom) with Checking {
     let seen: Buf<Name> = Buf::new();
     for i in 0..ps.count() {
         let p = rows(&cx.prog.tparams, ps)[i];
@@ -248,7 +240,7 @@ fn tparams(cx: &mut Cx, ps: Span<TParam>, of: Of, by: Whom) with Alloc, Panic, R
 }
 
 // Judges that each `canon(E<…>)` of `p` gives `E` the arguments it takes, `p` first.
-fn canon_bounds(cx: &Cx, p: TParam) with Alloc, Panic, Report {
+fn canon_bounds(cx: &Cx, p: TParam) with Checking {
     for b in rows(&cx.prog.canon_bounds, p.canon) {
         let given = 1 + cx.types.tys(b.args).len();
         let (taken, required) = (0usize, 0usize);
@@ -269,7 +261,7 @@ fn canon_bounds(cx: &Cx, p: TParam) with Alloc, Panic, Report {
 }
 
 // Judges the parameters `ps` of `by`, whose names join `seen`.
-fn params(cx: &mut Cx, ps: Span<Param>, by: Whom, seen: &mut Buf<Name>) with Alloc, Panic, Report {
+fn params(cx: &mut Cx, ps: Span<Param>, by: Whom, seen: &mut Buf<Name>) with Checking {
     for i in 0..ps.count() {
         let p = rows(&cx.prog.params, ps)[i];
         cx.at = p.line;
@@ -281,9 +273,7 @@ fn params(cx: &mut Cx, ps: Span<Param>, by: Whom, seen: &mut Buf<Name>) with All
 
 // Judges the capabilities `cs` of `by`, declared as `how` says, whose names join `seen`.
 fn caps(cx: &mut Cx, cs: Span<CapParam>, how: Declared, by: Whom, seen: &mut Buf<Name>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     for i in 0..cs.len {
         let c = rows(&cx.prog.caps, cs)[usize::from(i)];
@@ -304,17 +294,13 @@ fn caps(cx: &mut Cx, cs: Span<CapParam>, how: Declared, by: Whom, seen: &mut Buf
 }
 
 // The region parameters among `ps`, those of `by`, which bind among the values.
-fn region_params(cx: &Cx, ps: Span<TParam>, by: Whom, seen: &mut Buf<Name>) with
-    Alloc,
-    Panic,
-    Report,
-{
+fn region_params(cx: &Cx, ps: Span<TParam>, by: Whom, seen: &mut Buf<Name>) with Checking {
     for p in rows(&cx.prog.tparams, ps) {
         if p.sort is Sort::Region(_) { once(cx, seen, p.name, p.line, by, "parameter") }
     }
 }
 
-fn effect(cx: &mut Cx, id: EffectId, d: &ast::EffectDecl) with Alloc, Panic, Report {
+fn effect(cx: &mut Cx, id: EffectId, d: &ast::EffectDecl) with Checking {
     let e = cx.prog.effect(id);
     // A row's atom is an effect or a ground one.
     if is_ground(cx, e.name) {
@@ -342,7 +328,7 @@ fn effect(cx: &mut Cx, id: EffectId, d: &ast::EffectDecl) with Alloc, Panic, Rep
 
 // Judges the parents and the ops of `e`: each once. Each parent brings the ops an earlier one did not,
 // reported where it is written (clause 7).
-fn brings(cx: &Cx, e: Effect, d: &ast::EffectDecl) with Alloc, Panic, Report {
+fn brings(cx: &Cx, e: Effect, d: &ast::EffectDecl) with Checking {
     let parents: Buf<Name> = Buf::new();
     let (ops, brought): (Buf<Name>, Buf<EffectId>) = (Buf::new(), Buf::new());
     for &p in rows(&cx.prog.effect_ids, e.parents), i in 0.. {
@@ -380,7 +366,7 @@ fn brings(cx: &Cx, e: Effect, d: &ast::EffectDecl) with Alloc, Panic, Report {
 
 // Judges that `p`, held by the group `g`, is a callback, and `g` a `&Group` of the same op `of`
 // (R-Held clause 11).
-fn grouped(cx: &Cx, ps: Span<Param>, p: Param, g: Name, of: Name) with Alloc, Panic, Report {
+fn grouped(cx: &Cx, ps: Span<Param>, p: Param, g: Name, of: Name) with Checking {
     let known = false;
     for q in rows(&cx.prog.params, ps) {
         let Ty::Borrow(Mutability::Shared, t) = cx.ty(q.ty) else { continue };
@@ -409,7 +395,7 @@ fn aligned(d: Data, at: u32) with Alloc, Report {
 
 // Judges that a value of `t` may be kept as part `n` of `of`: neither a `Group`, which the `with`
 // that joins its tasks outlives (R-Held clause 11), nor a `Layout` (W-Type clause 16).
-fn kept(cx: &Cx, t: TyId, n: Name, of: Name, variant: Bool) with Alloc, Panic, Report {
+fn kept(cx: &Cx, t: TyId, n: Name, of: Name, variant: Bool) with Checking {
     if cx.ty(t) is Ty::Group {
         ungrouped(cx.at, if variant { "an enum variant's field" } else { "a struct field" })
     };
@@ -434,7 +420,7 @@ fn ungrouped(at: u32, what: Str) with Alloc, Report {
     )
 }
 
-fn structure(cx: &mut Cx, id: DataId, d: &ast::StructDecl) with Alloc, Panic, Report {
+fn structure(cx: &mut Cx, id: DataId, d: &ast::StructDecl) with Checking {
     let s = cx.prog.data(id);
     tparams(cx, s.tparams, Of::Data("a struct"), Whom::Item(s.name));
     let seen: Buf<Name> = Buf::new();
@@ -517,7 +503,7 @@ fn owns_home(cx: &Cx, t: TyId) -> Bool with Panic {
 
 // R-Kinds clauses 1, 2 and 5: a `copy` type ends as it is and holds copies, a bare type parameter
 // aside, which each instance judges.
-fn copied(cx: &mut Cx, id: DataId, d: Data) with Alloc, Panic, Report {
+fn copied(cx: &mut Cx, id: DataId, d: Data) with Checking {
     if !d.copy { return };
     if !(d.destr is Destr::Forget) || d.drop.is_some() {
         tells(
@@ -545,7 +531,7 @@ fn copied(cx: &mut Cx, id: DataId, d: Data) with Alloc, Panic, Report {
     }
 }
 
-fn enumeration(cx: &mut Cx, id: DataId, d: &ast::EnumDecl) with Alloc, Panic, Report {
+fn enumeration(cx: &mut Cx, id: DataId, d: &ast::EnumDecl) with Checking {
     let e = cx.prog.data(id);
     tparams(cx, e.tparams, Of::Data("an enum"), Whom::Item(e.name));
     for v in &d.variants, k in 0u32.. {
@@ -580,7 +566,7 @@ fn enumeration(cx: &mut Cx, id: DataId, d: &ast::EnumDecl) with Alloc, Panic, Re
     copied(cx, id, e)
 }
 
-fn function(cx: &mut Cx, id: FnId, d: &ast::FnDecl) with Alloc, Panic, Report {
+fn function(cx: &mut Cx, id: FnId, d: &ast::FnDecl) with Checking {
     let f = cx.prog.fun(id);
     let by = Whom::Item(f.name);
     tparams(cx, f.tparams, Of::Code(f.caps), by);
@@ -613,7 +599,7 @@ fn function(cx: &mut Cx, id: FnId, d: &ast::FnDecl) with Alloc, Panic, Report {
     }
 }
 
-fn handler(cx: &mut Cx, id: HandlerId, d: &ast::HandlerDecl) with Alloc, Panic, Report {
+fn handler(cx: &mut Cx, id: HandlerId, d: &ast::HandlerDecl) with Checking {
     let h = cx.prog.handler(id);
     // `region c` names an allocator's capability, whose region it serves (R-Home clause 3).
     if let Some(r) = h.serves {
@@ -711,7 +697,7 @@ fn holds_nothing(cx: &mut Cx, b: &ast::Block) -> Bool with Alloc, Panic {
     cx.item(n) is Some(Item::Variant(_, _))
 }
 
-fn constant(cx: &mut Cx, id: ConstId, d: &ast::ConstDecl) with Alloc, Panic, Report {
+fn constant(cx: &mut Cx, id: ConstId, d: &ast::ConstDecl) with Checking {
     let c = cx.prog.constant(id);
     cx.at = either(d.ty_line, d.line);
     settle(cx, c.ty);

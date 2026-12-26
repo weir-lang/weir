@@ -13,9 +13,9 @@ use check::cx::{CapId, Cx};
 use check::decl::{Admits, FnId, HandlerId, count};
 use check::known::{root};
 use check::limit::{admits};
-use check::pool::{is_ended};
+use check::pool::{is_spent};
 use check::limits::{TERMINATES, admits_all, is_whole, is_within, numbered, row_of};
-use check::report::{Report, Rule, Told};
+use check::report::{Checking, Rule, Told};
 use check::say_conform;
 use check::say_supply;
 use check::say_bound::{Asking, Because, because};
@@ -66,12 +66,12 @@ pub enum Held: forget copy {
 
 impl Late {
     // Reports it, of unit `u`.
-    pub fn tell(self, cx: &mut Cx, f: &Follow, u: usize) with Alloc, Panic, Report {
+    pub fn tell(self, cx: &mut Cx, f: &Follow, u: usize) with Checking {
         tell(cx, f, u, self.of, self.miss, self.line)
     }
 }
 
-fn tell(cx: &mut Cx, f: &Follow, u: usize, of: Held, m: Miss, line: u32) with Alloc, Panic, Report {
+fn tell(cx: &mut Cx, f: &Follow, u: usize, of: Held, m: Miss, line: u32) with Checking {
     cx.at = line;
     let r = if of is Held::To(_, _) { Rule::BoundSupply } else { Rule::Conform };
     tells(r, line, || {
@@ -369,7 +369,7 @@ fn finds(cx: &mut Cx, f: &Follow, u: usize, x: &Extent, out: &mut Asked) -> Buf<
         // Glue of a type parameter's values is of the code that says what type it is.
         let t = match a.did {
             Did::Ends(t, _) => Some(t),
-            Did::Gives(p, t) if is_ended(cx, p) => Some(t),
+            Did::Gives(p, t) if is_spent(cx, p) => Some(t),
             _ => None,
         };
         if let Some(t) = t {
@@ -406,11 +406,7 @@ fn limit_at(cx: &Cx, p: ParamId) -> Option<(FnId, Admits)> with Panic {
 
 // Judges what unit `u` supplies to code that a limit holds; what it needs of its own parameters, and
 // what is wrong unless they are asked as much for another reason.
-pub fn extents(cx: &mut Cx, f: &Follow, u: usize) -> (Buf<Need>, Buf<Late>) with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn extents(cx: &mut Cx, f: &Follow, u: usize) -> (Buf<Need>, Buf<Late>) with Checking {
     let out = Asked::new();
     at_root(cx, f, u);
     let (from, _) = f.places(u);
@@ -445,7 +441,7 @@ pub fn extents(cx: &mut Cx, f: &Follow, u: usize) -> (Buf<Need>, Buf<Late>) with
                 let s = Site::Into(x, c.is_some());
                 settled(cx, f, u, &bad, Held::To(s, l), a.line, &mut out)
             },
-            Did::Gives(p, t) if is_ended(cx, p) => if let Some((g, l)) = limit_at(cx, p) {
+            Did::Gives(p, t) if is_spent(cx, p) => if let Some((g, l)) = limit_at(cx, p) {
                 let of = Held::To(Site::Called(g), l);
                 if !does_within(cx, f, a, l) { tell(cx, f, u, of, Miss::Glue(p, t, true), a.line) };
                 if destroys(cx, t) && !is_held(cx, f, u, l) {
@@ -473,7 +469,7 @@ fn settled(
     of: Held,
     line: u32,
     out: &mut Asked,
-) with Alloc, Panic, Report {
+) with Checking {
     for &m in bad { tell(cx, f, u, of, m, line) };
     for &(need, m) in &out.by {
         cx.askings.push(Asking { unit: u, need, by: Because::Held(of, m, line) })
@@ -489,9 +485,7 @@ fn settled(
 }
 
 fn judged(cx: &mut Cx, f: &Follow, u: usize, x: &Extent, line: u32, of: Held, out: &mut Asked) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let bad = finds(cx, f, u, x, out);
     settled(cx, f, u, &bad, of, line, out)
@@ -506,7 +500,7 @@ fn closure(
     l: Admits,
     line: u32,
     out: &mut Asked,
-) with Alloc, Panic, Report {
+) with Checking {
     let x = Extent { acts: f.acts_of(u, c).copied().collect(), limit: l, alone: true };
     let bad = finds(cx, f, u, &x, out);
     if !is_whole(l) && !admits(cx, l, Atom::Ground(GroundAtom::Diverge)) && !f.is_root(cx, u) {
@@ -549,7 +543,7 @@ fn owners(acts: Buf<Act>) -> Buf<Act> with Free {
 }
 
 // The root's capabilities a limited `main` or test is given (clause 1).
-fn at_root(cx: &mut Cx, f: &Follow, u: usize) with Alloc, Panic, Report {
+fn at_root(cx: &mut Cx, f: &Follow, u: usize) with Checking {
     if !f.is_root(cx, u) { return };
     let Some(l) = limit_of(cx, f, u) else { return };
     let Unit_::Fn(g) = f.units[u].is else { return };
@@ -669,7 +663,7 @@ fn into(
 
 // The owners a `terminal` clause uses: what stands behind one is to end, and behind one it was handed
 // it does not see (R-Conform clause 6).
-fn terminal(cx: &mut Cx, f: &Follow, u: usize, out: &mut Asked) with Alloc, Panic, Report {
+fn terminal(cx: &mut Cx, f: &Follow, u: usize, out: &mut Asked) with Checking {
     let Unit_::Clause(h, k) = f.units[u].is else { return };
     let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[usize::from(k)];
     if !(c.kind is Kind::Terminal) { return };

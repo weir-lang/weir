@@ -13,7 +13,7 @@ use check::decl::{Item, count};
 use check::entered::{Need, entered, installed as installs, instantiated, opened, tparams_of};
 use check::parts::{Naming, names_of};
 use std::string::{String};
-use check::report::{Quiet, Report, Rule, told};
+use check::report::{Checking, Rule, Told, told};
 use check::show;
 use check::types::{ERROR, INT, Ty, TyId, USIZE};
 use elab::name;
@@ -36,7 +36,7 @@ enum As: forget copy {
     Const,
 }
 
-pub fn reach(cx: &mut Cx, p: &Program) with Alloc, Panic, Report {
+pub fn reach(cx: &mut Cx, p: &Program) with Checking {
     let uses: Buf<Use> = Buf::new();
     let of: Buf<Span<Use>> = Buf::new();
     // What the instances that each item asks for lead to.
@@ -121,7 +121,7 @@ handler Listed(
     // Whether each `const` a length or a fact names is of a type for it.
     mut fits: &mut Bool,
     mut line: u32,
-) for Naming with Alloc, Panic, Report {
+) for Naming with Checking {
     fallible fn at(line) {
         self.line = line
     }
@@ -193,7 +193,7 @@ handler Listed(
 }
 
 // W-Const clause 3.
-fn no_length(cx: &Cx, line: u32, n: &String, t: TyId) with Alloc, Panic, Report {
+fn no_length(cx: &Cx, line: u32, n: &String, t: TyId) with Checking {
     tells(
         Rule::Const,
         line,
@@ -203,7 +203,7 @@ fn no_length(cx: &Cx, line: u32, n: &String, t: TyId) with Alloc, Panic, Report 
     )
 }
 
-fn no_integer(cx: &Cx, line: u32, n: &String, t: TyId) with Alloc, Panic, Report {
+fn no_integer(cx: &Cx, line: u32, n: &String, t: TyId) with Checking {
     tells(
         Rule::Const,
         line,
@@ -214,9 +214,7 @@ fn no_integer(cx: &Cx, line: u32, n: &String, t: TyId) with Alloc, Panic, Report
 // Reports each `const` and limit that leads back to itself; what reaches such a `const`, or one of
 // `left`, which have no value either, is silent.
 fn valueless(cx: &mut Cx, p: &Program, names: &[Name], edges: &[Edge], left: Buf<u32>) with
-    Alloc,
-    Panic,
-    Report,
+    Checking,
 {
     let of = components(p.items.len(), edges);
     let cyclic: Buf<Bool> = Buf::new();
@@ -325,8 +323,9 @@ fn reads(edges: &[Edge], k: usize, first: usize) -> Bool with Alloc, Panic {
 }
 
 // Judges what runs at compile time, wherever its code leads (R-Comptime clauses 8 and 9): a function
-// of std is a `const fn`, and a `const fn` runs no `extern` but by a `canon` declaration. The `const`s
-// that break it, which have no value.
+// of another package is a `const fn`, and a `const fn` runs no `extern` but by a `canon` declaration.
+// The `const`s that break it, which have no value. The roots are those of the program's own package:
+// another's are judged with it.
 fn run(
     cx: &Cx,
     p: &Program,
@@ -334,35 +333,45 @@ fn run(
     of: &[Span<Use>],
     through: &[Buf<u32>],
     first: &HashMap<Name, u32>,
-) -> Buf<u32> with Alloc, Panic, Report {
+) -> Buf<u32> with Checking {
     let (fns, consts): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
     for i in &p.items, k in 0u32.. {
-        if p.places.is_library(i.line()) { continue };
+        if p.places.is_outside(i.line()) { continue };
         match i {
-            ast::Item::Fn(d) if d.evaluable is Evaluable::Declared => fns.push(k),
+            ast::Item::Fn(d) if d.evaluable.is_written() => fns.push(k),
             ast::Item::Const(_) => consts.push(k),
             _ => (),
         }
     };
-    let known: Buf<(Name, u32)> = Buf::new();
+    let known: Buf<Crossing> = Buf::new();
     let _ = crossings(cx, p, uses, of, through, first, &fns, true, &mut known);
-    if !crossings(cx, p, uses, of, through, first, &consts, false, &mut known) {
-        return Buf::new()
-    };
+    let bad = crossings(cx, p, uses, of, through, first, &consts, false, &mut known);
+    known.sort_by_key(|x| p.places.get(x.at).map_or((0, 0), |a| (a.file, a.lo)));
+    for x in &known { tells(Rule::Comptime, x.at, || crosses(cx, p, x)) };
+    if !bad { return Buf::new() };
     // Which of them do, one at a time: what is reported once is one's that reaches it.
     let broken: Buf<u32> = Buf::new();
     for &k in &consts {
-        let bad = with Quiet {
-            crossings(cx, p, uses, of, through, first, &[k], false, &mut Buf::new())
-        };
-        if bad { broken.push(k) }
+        if crossings(cx, p, uses, of, through, first, &[k], false, &mut Buf::new()) {
+            broken.push(k)
+        }
     };
     broken
 }
 
+// What runs at compile time and may not: the name, where it is written, and the item it names, if the
+// program has that; the item that writes it, and the root that reaches that one.
+struct Crossing: forget copy {
+    name: Name,
+    at: u32,
+    to: Option<u32>,
+    by: u32,
+    root: u32,
+}
+
 // Judges what the items `roots` run at compile time that may not: a function of another package that is
-// not marked for it and, where they are `const fn`s, an `extern`. Each is told once, `known` holding
-// those that were, and with the root that reaches it, where another item names it. Whether there is any.
+// not marked for it and, where they are `const fn`s, an `extern`. Each goes to `known` once, with the
+// first root that reaches it. Whether there is any.
 fn crossings(
     cx: &Cx,
     p: &Program,
@@ -372,8 +381,8 @@ fn crossings(
     first: &HashMap<Name, u32>,
     roots: &[u32],
     marked: Bool,
-    known: &mut Buf<(Name, u32)>,
-) -> Bool with Alloc, Panic, Report {
+    known: &mut Buf<Crossing>,
+) -> Bool with Alloc, Panic {
     // The items met, each with its root, and those left to read.
     let met: HashMap<u32, u32> = HashMap::new();
     let left: Buf<u32> = Buf::from_slice(roots);
@@ -393,12 +402,12 @@ fn crossings(
         };
         let root = met.get(&k).copied() ?? k;
         for &to in &through[usize::from(k)] {
-            if !p.places.is_library(p.items[usize::from(to)].line()) { later.push((to, root)) }
+            if !p.places.is_outside(p.items[usize::from(to)].line()) { later.push((to, root)) }
         };
         for u in rows(uses, of[usize::from(k)]) {
             if u.as_ is As::Value { continue };
             let to = first.get(&u.name).copied();
-            let inside = to.is_some_and(|to| !p.places.is_library(p.items[usize::from(to)].line()));
+            let inside = to.is_some_and(|to| !p.places.is_outside(p.items[usize::from(to)].line()));
             if let (Some(to), true) = (to, inside) {
                 if !met.contains_key(&to) {
                     met.insert(to, root);
@@ -409,47 +418,48 @@ fn crossings(
             let bad = if foreign { marked && !by_canon } else { !inside && is_kept(cx, p, u.name) };
             if !bad { continue };
             any = true;
-            if known.contains(&(u.name, u.line)) { continue };
-            known.push((u.name, u.line));
-            tells(Rule::Comptime, u.line, || {
-                let f = show::text(cx, u.name);
-                let t = told(
-                    &if foreign {
-                        String::from_fmt(
-                            f"extern `{f}` runs here, which a `const fn` may not: no `extern` runs at compile time",
-                        )
-                    } else if is_provided(cx, u.name) {
-                        String::from_fmt(
-                            f"`{f}`, a provided method of a trait of package `std`, runs at compile time here, but no trait method is `const fn`: implement it in this package's impl, which a `const` may run",
-                        )
-                    } else {
-                        String::from_fmt(
-                            f"`{f}` of package `std` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`",
-                        )
-                    },
-                );
-                let at = if let Some(to) = to {
-                    p.places.origin(p.items[usize::from(to)].line())
-                } else {
-                    NOWHERE
-                };
-                if at != NOWHERE { t = t.note(at, f"`{f}` is declared here") };
-                if root == k || is_within(p, k, root) { return t };
-                match &p.items[usize::from(root)] {
-                    ast::Item::Const(d) => t.note(
-                        d.line,
-                        f"`const` `{d.name}` runs it at compile time",
-                    ),
-                    ast::Item::Fn(d) => t.note(
-                        d.line,
-                        f"`const fn` `{d.name}` runs it at compile time",
-                    ),
-                    _ => t,
-                }
-            })
+            if known.iter().any(|x| x.name == u.name && x.at == u.line) { continue };
+            known.push(Crossing { name: u.name, at: u.line, to, by: k, root })
         }
     };
     any
+}
+
+fn crosses(cx: &Cx, p: &Program, x: &Crossing) -> Told with Alloc, Panic {
+    let f = show::text(cx, x.name);
+    let line = if let Some(to) = x.to { p.items[usize::from(to)].line() } else { NOWHERE };
+    let of = p.places.foreign_at(line);
+    let package = String::from_utf8_lossy(
+        if let Some(of) = of { of.package.as_bytes() } else { b"std" },
+    );
+    let foreign = x.to.is_some_and(|to| &p.items[usize::from(to)] is ast::Item::Extern(_));
+    let text = if foreign {
+        String::from_fmt(
+            f"extern `{f}` runs here, which a `const fn` may not: no `extern` runs at compile time",
+        )
+    } else if is_provided(cx, x.name) {
+        String::from_fmt(
+            f"`{f}`, a provided method of a trait of package `{package}`, runs at compile time here, but no trait method is `const fn`: implement it in this package's impl, which a `const` may run",
+        )
+    } else {
+        String::from_fmt(
+            f"`{f}` of package `{package}` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`",
+        )
+    };
+    if let (Some(of), true) = (of, is_unblessed(cx, x.name)) {
+        text.push_fmt(
+            f"; its source marks it, but its committed entry does not: bless `{of.iface}` again",
+        )
+    };
+    let t = told(&text);
+    let at = p.places.origin(line);
+    if at != NOWHERE { t = t.note(at, f"`{f}` is declared here") };
+    if x.root == x.by || is_within(p, x.by, x.root) { return t };
+    match &p.items[usize::from(x.root)] {
+        ast::Item::Const(d) => t.note(d.line, f"`const` `{d.name}` runs it at compile time"),
+        ast::Item::Fn(d) => t.note(d.line, f"`const fn` `{d.name}` runs it at compile time"),
+        _ => t,
+    }
 }
 
 // Whether item `k` is written inside item `root`, as a closure's `impl` is.
@@ -461,15 +471,21 @@ fn is_within(p: &Program, k: u32, root: u32) -> Bool with Panic {
     }
 }
 
-// Whether `n` is a function of std that no other package runs at compile time: one of `p` by its file,
-// one that stands by its declaration by what std publishes of it.
+// Whether the source marks function `n` for other packages, but not its committed interface.
+fn is_unblessed(cx: &Cx, n: Name) -> Bool with Panic {
+    let Some(Item::Fn(f)) = cx.item(n) else { return false };
+    cx.prog.fun(f).evaluable is Evaluable::Unblessed
+}
+
+// Whether `n` is another package's function that this one may not run at compile time: one of `p` by
+// its file, one that stands by its declaration by what std publishes of it.
 fn is_kept(cx: &Cx, p: &Program, n: Name) -> Bool with Panic {
     let Some(Item::Fn(f)) = cx.item(n) else { return false };
     let of = cx.prog.fun(f);
-    if of.evaluable is Evaluable::Declared || of.copies_const { return false };
+    if of.evaluable.is_marked() || of.copies_const { return false };
     // What a module of this package publishes stands so too, where the module that uses it is judged
     // alone.
-    cx.prog.published(f).is_some() && is_std(cx, n) || p.places.is_library(of.site.line)
+    cx.prog.published(f).is_some() && is_std(cx, n) || p.places.is_outside(of.site.line)
 }
 
 // Whether `n` is std's, by its module, which a method of a type that the language has names none of.

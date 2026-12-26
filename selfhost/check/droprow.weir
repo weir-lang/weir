@@ -14,7 +14,7 @@ use check::installs::{By, keep_glue, note_hand, note_pool};
 use check::kind::{MOST, parts_of};
 use check::owner::{owner_of};
 use check::pool::{owned_by};
-use check::report::{Report, Rule};
+use check::report::{Checking, Rule};
 use check::row;
 use check::row::{By as Whose, aborts, source};
 use check::same::{alike};
@@ -65,7 +65,7 @@ pub struct From {
 }
 
 // Judges `destroy[c, …] x`, `x` being `l`.
-pub fn destroyed(cx: &mut Cx, d: &DestroyExpr, l: LocalId) with Alloc, Panic, Report {
+pub fn destroyed(cx: &mut Cx, d: &DestroyExpr, l: LocalId) with Checking {
     let caps = if let Some(cs) = &d.caps { given_all(cx, cs) } else { Some(Buf::new()) };
     let Some(caps) = caps else { return };
     let t = cx.local_of(l).ty;
@@ -73,7 +73,7 @@ pub fn destroyed(cx: &mut Cx, d: &DestroyExpr, l: LocalId) with Alloc, Panic, Re
 }
 
 // Judges the end of a value of type `t`, which `by` says, here, given `caps` and what is in scope.
-fn ended(cx: &mut Cx, caps: Buf<Given>, t: TyId, by: Stock) with Alloc, Panic, Report {
+fn ended(cx: &mut Cx, caps: Buf<Given>, t: TyId, by: Stock) with Checking {
     // A linear one is consumed by name (R-Linear).
     if cx.types.has_error(t) || cx.is_linear(t) { return };
     let written = caps.len();
@@ -91,7 +91,7 @@ fn ended(cx: &mut Cx, caps: Buf<Given>, t: TyId, by: Stock) with Alloc, Panic, R
 }
 
 // Judges the block that `unbox[c, …]` of a box of type `t` gives back.
-pub fn unboxed(cx: &mut Cx, cs: &Buf<CapArg>, t: TyId) with Alloc, Panic, Report {
+pub fn unboxed(cx: &mut Cx, cs: &Buf<CapArg>, t: TyId) with Checking {
     let caps = given_all(cx, cs) ?? return;
     let Ty::Boxed(r, _) = cx.ty(t) else { return };
     let ids: Buf<CapId> = Buf::new();
@@ -121,11 +121,7 @@ pub fn unboxed(cx: &mut Cx, cs: &Buf<CapArg>, t: TyId) with Alloc, Panic, Report
 
 // Judges the end that an abort of op `op` of `c` gives a value of type `t` made for it, there for
 // `what`, where `c` is a `with`'s here (R-Edge clause 2). A parameter's bound may rule it out.
-pub fn aborted(cx: &mut Cx, c: &CapArg, op: Name, t: TyId, what: Awaited) with
-    Alloc,
-    Panic,
-    Report,
-{
+pub fn aborted(cx: &mut Cx, c: &CapArg, op: Name, t: TyId, what: Awaited) with Checking {
     let CapArg::Name(n, _) = c else { return };
     let n = cx.names.of(n.as_bytes());
     let Some(Bound::Cap(c)) = cx.lookup(n) else { return };
@@ -137,7 +133,7 @@ pub fn aborted(cx: &mut Cx, c: &CapArg, op: Name, t: TyId, what: Awaited) with
 // Whether a value of `t` that waits, as `what`, for what the first op of `c` gives may not end where
 // that aborts: it is `linear`, or its glue takes a capability that is not there. One of a handler made
 // here whose clause aborts is reported; one of a parameter is for its bound to rule out.
-pub fn strands(cx: &mut Cx, c: &CapArg, t: TyId, what: Awaited) -> Bool with Alloc, Panic, Report {
+pub fn strands(cx: &mut Cx, c: &CapArg, t: TyId, what: Awaited) -> Bool with Checking {
     if cx.types.has_error(t) { return false };
     let from = source(cx, c);
     if !(from is Whose::Param(_) | Whose::Installed(_, _, _)) { return false };
@@ -174,7 +170,7 @@ pub fn pooled(
     targs: List<TyId>,
     cs: Span<CapParam>,
     got: &[Given],
-) with Alloc, Panic, Report {
+) with Checking {
     let of: Buf<ParamId> = Buf::new();
     cx.prog.types_of(ps, &mut of);
     for &p in &of, i in 0.. {
@@ -235,7 +231,7 @@ fn frees(cx: &Cx, g: Given, r: Region) -> Bool with Panic {
 // Judges that no capability a type parameter's `drops` bound does not name comes, of those there, the
 // first `written` of them given by the `destroy`, before one it names that it could serve in the place
 // of (clause 14).
-fn unshadowed(cx: &mut Cx, r: &Row, from: &From, written: usize) with Alloc, Panic, Report {
+fn unshadowed(cx: &mut Cx, r: &Row, from: &From, written: usize) with Checking {
     let bound: Buf<(ParamId, Name, CapId)> = Buf::new();
     for &p in &r.params {
         let ns = cx.prog.tparam(p).drops ?? continue;
@@ -274,7 +270,7 @@ fn shares(cx: &Cx, a: EffectId, b: EffectId) -> Bool with Panic {
 }
 
 // Judges that `from` supplies what `r` runs and frees, and that each glue's `_` is one region.
-pub fn supplied(cx: &mut Cx, r: &Row, from: &From) with Alloc, Panic, Report {
+pub fn supplied(cx: &mut Cx, r: &Row, from: &From) with Checking {
     for &q in &r.frees {
         // Storage in a region an owner holds is the owner's to free.
         if from.owned.contains(&q) || owner_of(cx, q).is_some() { continue };
@@ -291,7 +287,7 @@ fn given_back(cx: &mut Cx, g: Given, from: &From) with Alloc, Panic {
     if let (Supply::Site, Some(c)) = (from.how, g.cap) { row::frees(cx, c) }
 }
 
-fn run(cx: &mut Cx, g: Glue, from: &From) with Alloc, Panic, Report {
+fn run(cx: &mut Cx, g: Glue, from: &From) with Checking {
     let takes = taken(cx, cx.prog.data(g.of).drop ?? return);
     let i = cx.prog.inst(&cx.types, cx.prog.data(g.of).tparams, g.args);
     i.home = g.home ?? Region::Home;

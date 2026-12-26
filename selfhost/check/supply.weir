@@ -7,10 +7,12 @@
 // and where a capability's `with` stands.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
 use ast::{BoundAttr, GroundAtom, Kind};
 use check::conform::{allocates, halts_well};
 use check::cx::{CapId, Cx};
 use check::decl::{AdmitsId, CapParam, Const, HandlerId, Op, count};
+use check::types::{DataId, Ty};
 use check::droprow::{ended_in};
 use check::edge::{blamed};
 use check::ending::{ending};
@@ -20,7 +22,7 @@ use check::install::{within};
 use check::limits::{bit, is_within, numbered, row_of};
 use check::nature::{Nature, is_so, matters, says, unmoved};
 use check::numbers::{DeriveRenumber, Renumber};
-use check::report::{Report, Rule};
+use check::report::{Checking, Rule};
 use check::rerun::{Rerun};
 use check::row::{Act, By, CodeId, Did, Follow, Given_, Unit_, aborts, cap_at, kind_of, root_aborts};
 use check::row::{supplied_at, supplies_of};
@@ -71,7 +73,7 @@ pub fn supplies(
     f: &Follow,
     asked_: &Buf<(usize, Need)>,
     places: &Places,
-) -> Buf<Buf<Need>> with Alloc, Panic, Report {
+) -> Buf<Buf<Need>> with Checking {
     let needs: Buf<Buf<Need>> = Buf::new();
     let late: Buf<Buf<Late>> = Buf::new();
     let vouched = vouched(cx, f, places);
@@ -316,7 +318,11 @@ fn said_by(cx: &Cx, t: CapTy, of: u32) -> Buf<Need> with Alloc, Panic {
             Shared => What::Is(Nature::Shared),
             Forget => What::Is(Nature::Forget),
             Any => What::Is(Nature::Stays),
-            Local => What::Is(Nature::Local),
+            // Dispatch that hands no task on places nothing.
+            Local => {
+                if !matters(cx, t.effect, Nature::Local) { continue };
+                What::Is(Nature::Local)
+            },
             Quiet => What::Is(Nature::Quiet),
             Portable => What::Is(Nature::Portable),
             Unpinned => What::Is(Nature::Unpinned),
@@ -349,13 +355,34 @@ fn vouched(cx: &Cx, f: &Follow, places: &Places) -> Buf<Bool> with Alloc, Panic 
     for u in 0..f.units.len() { files.push(file_of(cx, f, u, places)) };
     let out: Buf<Bool> = Buf::new();
     out.resize(f.units.len(), false);
+    // What a generic callee runs by a bound of its own is the type argument's: a closure's code among them.
+    let served: HashMap<DataId, Buf<(EffectId, HandlerId)>> = HashMap::new();
+    for c in &cx.prog.canons {
+        let Some(&t) = cx.types.tys(c.of.args).first() else { continue };
+        let Ty::Named(d, _, _) = cx.ty(t) else { continue };
+        served.get_or_insert_with(d, || Buf::new()).push((c.of.effect, c.handler))
+    };
+    for u in 0..f.units.len() {
+        out[u] = files[u].is_some() && f.written(u).iter().any(|a| a.did is Did::Vouches)
+    };
     let rerun = Rerun::new(cx, f);
     while rerun.round() {
         for u in 0..f.units.len() {
             if !rerun.takes(u) || out[u] || files[u].is_none() { continue };
             for &a in f.written(u) {
                 let found = match a.did {
-                    Did::Vouches => true,
+                    Did::Gives(p, t) => {
+                        let Ty::Named(d, _, _) = cx.ty(t) else { continue };
+                        let bounds = rows(&cx.prog.canon_bounds, cx.prog.tparam(p).canon);
+                        let hs = served.get(&d) ?? continue;
+                        hs.iter().any(|h| {
+                            let s = f.units_of(h.1);
+                            bounds.iter().any(|b| b.effect == h.0)
+                                && (usize::from(s.at)..usize::from(s.at + s.len)).iter().any(
+                                    |v| out[v] && files[v] == files[u],
+                                )
+                        })
+                    },
                     Did::Call(g, _) if cx.prog.fun(g).public => false,
                     _ => f.supplied(cx, a).any(
                         |s| out[s.0] && files[s.0].is_some() && files[s.0] == files[u],
@@ -546,7 +573,7 @@ fn is(cx: &mut Cx, f: &Follow, u: usize, b: By, n: What) -> Bool with Alloc, Pan
 
 // Judges what the root supplies: to a `const`, which has no more than the storage it is made in and
 // a way to halt, and to a handler it installs for a foreign effect (W-Root).
-fn rooted(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Alloc, Panic, Report {
+fn rooted(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Checking {
     match f.units[u].is {
         Other => for &a in f.acts(u) {
             for &b in &f.named(cx, a) {
@@ -840,7 +867,7 @@ fn declares(cx: &mut Cx, f: &Follow, u: usize, n: Need) -> Bool with Alloc, Pani
 }
 
 // A `pub` function's bound is what it declares: what else its code needs is reported there (clause 5).
-fn undeclared(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Alloc, Panic, Report {
+fn undeclared(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Checking {
     let Unit_::Fn(g) = f.units[u].is else { return };
     let g = cx.prog.fun(g);
     if !g.public { return };
