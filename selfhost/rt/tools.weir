@@ -1,9 +1,9 @@
 // What of C's library no part of the runtime calls and Weir's own tools do: files by any path, a
 // directory's entries, new names, and other programs. Each keeps C's promise, as libc.weir's do.
-use std::raw::{fn_addr, ptr_addr};
+use std::raw::{fn_addr, ptr_addr, slice_ptr};
 use rt::libc::{told, wide};
 use rt::linux;
-use rt::linux::{CHDIR, CLOSE, DIRECTORY, EXECVE, GETAFFINITY, GETDENTS64, GETPID, GETRANDOM, SIGPROCMASK, UNAME, WAIT4, call, open};
+use rt::linux::{CHDIR, CLOSE, DIRECTORY, EXECVE, GETAFFINITY, GETDENTS64, GETPID, GETRANDOM, KILL, PIPE2, SIGACTION, SIGPROCMASK, UNAME, WAIT4, call, open};
 use rt::process::{PAGE, c_clone, map, unmap, exit_at_once};
 use rt::sys::{At, Heap, bytes, bytes_mut, copy};
 use std::num::{};
@@ -225,18 +225,32 @@ export "C" fn waitpid(process: i32, status: usize, how: i32) -> i32 {
     told(call(WAIT4, wide(process), status, wide(how), 0, 0, 0)).wrap()
 }
 
-// What a new program does before it runs, the caller's own 80 bytes: the first and the last to do.
-struct Actions: forget {
-    first: At<Opened>,
-    last: At<Opened>,
+export "C" fn kill(process: i32, signal: i32) -> i32 {
+    told(call(KILL, wide(process), wide(signal), 0, 0, 0, 0)).wrap()
 }
 
-// A file opened as `fd`. Its path follows.
-struct Opened: forget {
-    next: At<Opened>,
-    fd: i32,
-    flags: i32,
-    mode: u32,
+export "C" fn pipe2(to: usize, flags: i32) -> i32 {
+    told(call(PIPE2, to, wide(flags), 0, 0, 0, 0)).wrap()
+}
+
+// What a new program does before it runs, the caller's own 80 bytes: the first and the last to do.
+struct Actions: forget {
+    first: At<Action>,
+    last: At<Action>,
+}
+
+struct Action: forget {
+    next: At<Action>,
+    what: Does,
+}
+
+enum Does: forget copy {
+    // The file whose path follows is opened as `fd`.
+    Opens { fd: i32, flags: i32, mode: u32 },
+    // `to` is what `fd` is.
+    Doubles { fd: i32, to: i32 },
+    // It works in the directory whose path follows.
+    Enters,
 }
 
 export "C" fn posix_spawn_file_actions_init(actions: usize) -> i32 {
@@ -251,10 +265,22 @@ export "C" fn posix_spawn_file_actions_addopen(
     flags: i32,
     mode: u32,
 ) -> i32 with Heap {
-    let n = length(path) +% 1;
-    let o: At<Opened> = At(Heap.malloc(size_of::<Opened>() +% n));
+    does(actions, Does::Opens { fd, flags, mode }, path, length(path) +% 1)
+}
+
+export "C" fn posix_spawn_file_actions_adddup2(actions: usize, fd: i32, to: i32) -> i32 with Heap {
+    does(actions, Does::Doubles { fd, to }, 0, 0)
+}
+
+export "C" fn posix_spawn_file_actions_addchdir_np(actions: usize, path: usize) -> i32 with Heap {
+    does(actions, Does::Enters, path, length(path) +% 1)
+}
+
+// Adds `what` to `actions`, the `n` bytes at `path` after it.
+fn does(actions: usize, what: Does, path: usize, n: usize) -> i32 with Heap {
+    let o: At<Action> = At(Heap.malloc(size_of::<Action>() +% n));
     if o.is_none() { return (0 -% ENOMEM).wrap() };
-    *o.get() = Opened { next: At(0), fd, flags, mode };
+    *o.get() = Action { next: At(0), what };
     copy(path, o.nth(1).0, n);
     let a = At::<Actions>(actions).get();
     if a.first.is_none() { a.first = o } else { a.last.get().next = o };
@@ -272,11 +298,41 @@ export "C" fn posix_spawn_file_actions_destroy(actions: usize) -> i32 with Heap 
     0
 }
 
+// Of what C's attributes say, the signals whose handlers the new program does not have, nor ignores
+// them: the caller's own 336 bytes.
+struct Attributes: forget {
+    flags: i16,
+    defaults: u64,
+}
+
+const SETSIGDEF: i16 = 4;
+
+export "C" fn posix_spawnattr_init(attributes: usize) -> i32 {
+    *At::<Attributes>(attributes).get() = Attributes { flags: 0, defaults: 0 };
+    0
+}
+
+export "C" fn posix_spawnattr_destroy(_attributes: usize) -> i32 {
+    0
+}
+
+export "C" fn posix_spawnattr_setflags(attributes: usize, flags: i16) -> i32 {
+    At::<Attributes>(attributes).get().flags = flags;
+    0
+}
+
+export "C" fn posix_spawnattr_setsigdefault(attributes: usize, signals: usize) -> i32 {
+    At::<Attributes>(attributes).get().defaults = *At::<u64>(signals).get();
+    0
+}
+
 // What the new process reads as it runs in its parent's memory, the parent waiting: at the start of a
 // mapping whose end is its stack. Room for a path follows.
 struct Spawn: forget {
     file: usize,
     actions: At<Actions>,
+    // The signals to be as they are where nobody said, one bit each.
+    defaults: u64,
     args: usize,
     env: usize,
     // Where programs are looked for, or 0.
@@ -339,15 +395,31 @@ fn run_from_dirs(s: &Spawn, path: usize) -> i64 {
 }
 
 // Does the `Actions`; false where one fails.
-fn opened(s: &mut Spawn) -> Bool {
+fn prepared(s: &mut Spawn) -> Bool {
+    let rest = s.defaults;
+    // What `sigaction` reads: no handler, no flags, none held back.
+    let none = [0u64; 4];
+    while rest != 0 {
+        let n = u64::from(rest.trailing_zeros()) +% 1;
+        let _ = call(SIGACTION, n.wrap(), ptr_addr(slice_ptr(&none[..])), 0, 8, 0, 0);
+        rest &= rest -% 1
+    };
     let o = if s.actions.is_none() { At(0) } else { s.actions.get().first };
     while !o.is_none() {
         let a = o.get();
-        let r = open(o.nth(1).0, a.flags.wrap::<u32>().wrap(), a.mode);
-        if 0 <= r && r != i64::from(a.fd) {
-            let fd = r;
-            r = linux::duplicate(fd.wrap(), wide(a.fd));
-            close(fd)
+        let path = o.nth(1).0;
+        let r = match a.what {
+            Opens { fd, flags, mode } => {
+                let r = open(path, flags.wrap::<u32>().wrap(), mode);
+                if 0 <= r && r != i64::from(fd) {
+                    let at = r;
+                    r = linux::duplicate(at.wrap(), wide(fd));
+                    close(at)
+                };
+                r
+            },
+            Doubles { fd, to } => linux::duplicate(wide(fd), wide(to)),
+            Enters => call(CHDIR, path, 0, 0, 0, 0, 0),
         };
         if r < 0 {
             s.failed = r;
@@ -361,7 +433,7 @@ fn opened(s: &mut Spawn) -> Bool {
 // What the new process does, on its own stack.
 export "C" fn weir_rt_spawned(at: usize) {
     let s = At::<Spawn>(at).get();
-    if opened(s) {
+    if prepared(s) {
         hold_back(at +% HELD, 0);
         let named = bytes(s.file, length(s.file)).contains(&b'/');
         s.failed = if named || s.dirs == 0 {
@@ -377,7 +449,7 @@ export "C" fn posix_spawnp(
     process: usize,
     file: usize,
     actions: usize,
-    _attributes: usize,
+    attributes: usize,
     args: usize,
     env: usize,
 ) -> i32 {
@@ -386,6 +458,10 @@ export "C" fn posix_spawnp(
     let s = At::<Spawn>(at).get();
     s.file = file;
     s.actions = At(actions);
+    if attributes != 0 {
+        let a = At::<Attributes>(attributes).get();
+        if a.flags & SETSIGDEF != 0 { s.defaults = a.defaults }
+    };
     s.args = args;
     s.env = env;
     s.dirs = variable("PATH");

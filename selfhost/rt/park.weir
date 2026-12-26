@@ -11,7 +11,7 @@ use std::num::{};
 use std::option::{};
 use rt::flight::{cancel_op, wake_all, wake_park};
 use rt::futex::{Futex};
-use rt::host::{Host};
+use rt::host::{Working};
 use rt::label::{label_in, label_out};
 use rt::shard::{free_slot, my_shard, ready};
 use rt::slots::{EMPTY, FREE, Frame, GROUP, INFLIGHT, NOTIFIED, PARKED, Slot, Table, Tag, Ticket, alloc};
@@ -141,7 +141,7 @@ const STALE_PARK: Str = "park with a stale waker";
 
 // Parks `k` under `w`, with its task's word where the program has groups.
 #[inline(always)]
-fn park(t: usize, w: Ticket, k: At<Frame>, word: Option<i64>) with Alloc, Futex, Heap, Host {
+fn park(t: usize, w: Ticket, k: At<Frame>, word: Option<i64>) with Working {
     let of = table(t);
     let Some(at) = named(of, w) else { stale(STALE_PARK) };
     let s = at.get();
@@ -165,25 +165,22 @@ fn park(t: usize, w: Ticket, k: At<Frame>, word: Option<i64>) with Alloc, Futex,
 
 // In a program with no group; or a `finally`'s, which parks what it took from the table after a
 // cancel, and must not have that readied again.
-export "C" fn weir_rt_slot_park(t: usize, w: &Ticket, k: usize) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_park(t: usize, w: &Ticket, k: usize) with Working {
     park(t, *w, At(k), None)
 }
 
 export "C" fn weir_rt_slot_park_group(t: usize, w: &Ticket, k: usize, body: usize, at: i64) with
-    Alloc,
-    Futex,
-    Heap,
-    Host,
+    Working,
 {
     park(t, *w, At(k), Some(word_of(k, body, at)))
 }
 
-export "C" fn weir_rt_slot_wake(t: usize, w: &Ticket) -> Bool with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_wake(t: usize, w: &Ticket) -> Bool with Working {
     wake(table(t), *w)
 }
 
 // Whether the wake let a continuation go. One that comes before the park is kept for it.
-pub fn wake(of: At<Table>, w: Ticket) -> Bool with Alloc, Futex, Heap, Host {
+pub fn wake(of: At<Table>, w: Ticket) -> Bool with Working {
     let Some(at) = named(of, w) else { return false };
     let s = at.get();
     loop {
@@ -203,7 +200,7 @@ pub fn wake(of: At<Table>, w: Ticket) -> Bool with Alloc, Futex, Heap, Host {
 }
 
 // Asks for the cancel of the op that `w` names, if it is one that may be.
-pub fn cancel_named(of: At<Table>, w: Ticket) with Alloc, Futex, Heap, Host {
+pub fn cancel_named(of: At<Table>, w: Ticket) with Working {
     enter();
     if let Some(at) = named(of, w) {
         if at.get().seen().is(Tag::of(w.gen, INFLIGHT)) {
@@ -214,7 +211,7 @@ pub fn cancel_named(of: At<Table>, w: Ticket) with Alloc, Futex, Heap, Host {
     leave()
 }
 
-export "C" fn weir_rt_slot_cancel(t: usize, w: &Ticket) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_cancel(t: usize, w: &Ticket) with Working {
     cancel_named(table(t), *w)
 }
 

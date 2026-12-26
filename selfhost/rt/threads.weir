@@ -10,7 +10,7 @@ use rt::block::{take_turn};
 use rt::flags::{at_once, in_par, is_real, number};
 use rt::flight::{wake_all};
 use rt::futex::{Futex};
-use rt::host::{Host, WORKERS};
+use rt::host::{Host, WORKERS, Working};
 use rt::shard::{release_shards};
 use rt::slots::{Comm, JOIN, Serial, fresh_number, mine, own_progress, shared};
 use rt::sys::{ALIGNED, At, Heap, halt, out_of_memory, too_large, zero};
@@ -50,7 +50,7 @@ fn run_whole(b: &mut Branch) with Host {
 }
 
 // A thread that the system started, for branch `b`.
-export "C" fn weir_rt_branch(b: usize) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_branch(b: usize) with Working {
     let b: At<Branch> = At(b);
     let b = b.get();
     let me = mine();
@@ -152,7 +152,7 @@ export "C" fn weir_rt_par(
     size: i64,
     align: i64,
     threadable: Bool,
-) -> usize with Alloc, Futex, Heap, Host {
+) -> usize with Working {
     if i64::from(WORKERS) < n { too_many() };
     if n <= 0 { return 0 };
     let align: usize = if align < 1 { 1 } else { align.wrap() };
@@ -178,12 +178,7 @@ export "C" fn weir_rt_par(
     u
 }
 
-fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize with
-    Alloc,
-    Futex,
-    Heap,
-    Host,
-{
+fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize with Working {
     let width: usize = n.wrap();
     let ended: At<i64> = At(block(1, 8));
     *ended.get() = 0;
@@ -261,12 +256,7 @@ fn one_by_one(n: i64, f: usize, env: usize) -> usize with Host {
 }
 
 // Each is started, in order; then those not ended are stepped, round after round.
-fn in_steps(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize with
-    Alloc,
-    Futex,
-    Heap,
-    Host,
-{
+fn in_steps(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize with Working {
     let own = *number();
     let u = 0usize;
     // Of each, its thread's number, or -1 once it ended.
@@ -297,7 +287,7 @@ fn in_steps(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize
 
 // Every branch waits, and no table changed: on the real device for a completion, on whichever
 // worker, which only an op in flight can bring.
-fn await_device() with Alloc, Futex, Heap, Host {
+fn await_device() with Working {
     if !is_real() || shared().keys.load(Relaxed) == 0 { deadlock() };
     enter();
     if on_worker() != 0 { pump_locked() } else { wait_change() };

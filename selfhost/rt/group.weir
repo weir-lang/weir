@@ -7,7 +7,7 @@ use std::num::{};
 use std::slice::{sort_by_key};
 use rt::flight::{cancel_op, wake_all};
 use rt::futex::{Futex};
-use rt::host::{Host};
+use rt::host::{Working};
 use rt::label::{label_in, label_of};
 use rt::park::{group_of, make, oldest_parked, plain, unpark, wake, word_of};
 use rt::shard::{free_slot, my_shard, ready};
@@ -35,7 +35,7 @@ export "C" fn weir_rt_group_enter(t: usize, g: &Ticket) -> i64 {
 
 // A task of the group that `word` names ended. The last lets the join go; the code after it happens
 // after every task's writes, since each end releases what it wrote and the last acquires them.
-export "C" fn weir_rt_group_leave(t: usize, word: i64) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_group_leave(t: usize, word: i64) with Working {
     let t = table(t);
     let at = group_of(t, word);
     let n = members(at);
@@ -63,10 +63,7 @@ export "C" fn weir_rt_group_leave(t: usize, word: i64) with Alloc, Futex, Heap, 
 // word of the joiner's own task, by which a cancel of that one's group reaches this. Under the
 // runtime's lock, as a cancel's walk is.
 export "C" fn weir_rt_slot_group_join(t: usize, g: &Ticket, k: usize, body: usize, byte: i64) with
-    Alloc,
-    Futex,
-    Heap,
-    Host,
+    Working,
 {
     let t = table(t);
     let at = open(t, *g);
@@ -166,7 +163,7 @@ export "C" fn weir_rt_slot_take_joined_parked(t: usize) -> usize with Alloc, Fut
 // Every op in flight that may be is asked to cancel, and every blocking call; and each that comes
 // after, until the table is dropped. The flag is first, then what a call with no worker polls, then
 // the waits.
-export "C" fn weir_rt_slot_cancel_all(t: usize) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_cancel_all(t: usize) with Working {
     let t = table(t);
     enter();
     t.get().cancelled.store(1, SeqCst);
@@ -182,7 +179,7 @@ export "C" fn weir_rt_slot_cancel_all(t: usize) with Alloc, Futex, Heap, Host {
 }
 
 // Wakes the slots of `ws`, the oldest first, as the interpreter goes through its table.
-fn wake_each(t: At<Table>, ws: Buf<Ticket>) with Alloc, Futex, Heap, Host {
+fn wake_each(t: At<Table>, ws: Buf<Ticket>) with Working {
     let ws = ws;
     sort_by_key(&mut ws[..], |w| w.gen);
     for &w in &ws {
@@ -192,7 +189,7 @@ fn wake_each(t: At<Table>, ws: Buf<Ticket>) with Alloc, Futex, Heap, Host {
 
 // Ends the tasks labelled `label`: the parked ones are readied, for who resumes them to cancel, and
 // the ops of the others asked to cancel.
-export "C" fn weir_rt_slot_kill(t: usize, label: i64) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_kill(t: usize, label: i64) with Working {
     let t = table(t);
     enter();
     t.get().killed.push(label);
@@ -214,7 +211,7 @@ export "C" fn weir_rt_slot_kill(t: usize, label: i64) with Alloc, Futex, Heap, H
 }
 
 // Cancels group `g`, and each group whose join a task of one cancelled here waits in.
-export "C" fn weir_rt_slot_group_cancel(t: usize, g: &Ticket) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_group_cancel(t: usize, g: &Ticket) with Working {
     let t = table(t);
     open(t, *g).get().cancel.store(1, Release);
     enter();
@@ -226,7 +223,7 @@ export "C" fn weir_rt_slot_group_cancel(t: usize, g: &Ticket) with Alloc, Futex,
 // and the walk counted, both of which end here. A group joins only once its task left its scope, so
 // the groups are a forest by who waits in whose join, and each is met once: one is added only as its
 // flag is set. What a slot says is read between two reads of its tag, and no frame is read.
-fn cancel_from(t: At<Table>, first: i64) with Alloc, Futex, Heap, Host {
+fn cancel_from(t: At<Table>, first: i64) with Working {
     let parked: Buf<Ticket> = Buf::new();
     let todo = Buf::from_slice(&[first]);
     while let Some(word) = todo.pop() {

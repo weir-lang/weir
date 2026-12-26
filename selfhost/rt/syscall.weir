@@ -10,11 +10,11 @@ use std::num::{};
 use rt::block::{block_on, deadlock, give_turn, pump_locked, regain_turn};
 use rt::flight::{fire_timer, is_cancelled, run_blocking, wake_all};
 use rt::futex::{Futex};
-use rt::host::{ECANCELED, GETRANDOM, Host, NOW, REALTIME, TIMEOUT};
+use rt::host::{ECANCELED, GETRANDOM, Host, NOW, REALTIME, TIMEOUT, Working};
 use rt::slots::{Answer, DEVICE, Pending, RUN_IN, Ran, RunIn, SLEEP, Sleep, Table};
 use rt::slots::{mine, own_asked, own_completion, own_ran, own_run_in, own_sleep, own_val};
 use rt::slots::{table};
-use rt::sys::{At, Heap, halt};
+use rt::sys::{At, halt};
 use rt::wait::{enter, leave, unlocked};
 use rt::worker::{ask, crossing, did_run, lock_worker, new_key, sit, submit_as, unlock_worker, will_run};
 
@@ -53,7 +53,7 @@ fn cancel_wins(t: At<Table>) -> Bool with Host {
 
 // Waits for its turn where `p` is a sleep. Whether it slept out, and no cancel of `t`, if any, was
 // first.
-fn slept(p: &Pending, t: At<Table>) -> Bool with Alloc, Futex, Heap, Host {
+fn slept(p: &Pending, t: At<Table>) -> Bool with Working {
     if p.op != TIMEOUT || p.x <= 0 { return true };
     let until = sim_deadline(p.x);
     let due = true;
@@ -84,7 +84,7 @@ export "C" fn weir_rt_sys_run(
     x: i64,
     y: i64,
     out: usize,
-) with Alloc, Futex, Heap, Host {
+) with Working {
     // Three that never wait. A clock's answer is the number alone.
     if op == NOW || op == REALTIME {
         let to: At<i64> = At(out);
@@ -124,7 +124,7 @@ fn random(to: usize, len: i64) with Futex, Host {
     leave()
 }
 
-fn run_real(p: &mut Pending) -> Answer with Alloc, Futex, Heap, Host {
+fn run_real(p: &mut Pending) -> Answer with Working {
     will_run(p);
     let (ok, val) = if mine().seat == 0 && mine().depth == 0 { call(p) } else { run_seated(p) };
     if ok { did_run(p, val) };
@@ -132,7 +132,7 @@ fn run_real(p: &mut Pending) -> Answer with Alloc, Futex, Heap, Host {
 }
 
 // The call itself, on a thread with no worker and no lock.
-fn call(p: &Pending) -> (Bool, i64) with Alloc, Futex, Heap, Host {
+fn call(p: &Pending) -> (Bool, i64) with Working {
     let op = crossing(p);
     let val = own_val();
     flush();
@@ -142,7 +142,7 @@ fn call(p: &Pending) -> (Bool, i64) with Alloc, Futex, Heap, Host {
 
 // Has `f` wait in the kernel with this thread's turn, if it takes turns, given to another. Without
 // the runtime's lock.
-fn around_kernel<T>(f: fn() -> T with Host) -> T with Alloc, Futex, Heap, Host {
+fn around_kernel<T>(f: fn() -> T with Host) -> T with Working {
     if mine().serial.is_none() { return f() };
     enter();
     give_turn();
@@ -156,7 +156,7 @@ fn around_kernel<T>(f: fn() -> T with Host) -> T with Alloc, Futex, Heap, Host {
 
 // On this thread's worker. A thread in the kernel reaps its own completions alone, so its worker
 // runs the op, and it pumps meanwhile. One that can have no worker makes the call after all.
-fn run_seated(p: &Pending) -> (Bool, i64) with Alloc, Futex, Heap, Host {
+fn run_seated(p: &Pending) -> (Bool, i64) with Working {
     enter();
     give_turn();
     let r = if sit() == 0 {
@@ -172,7 +172,7 @@ fn run_seated(p: &Pending) -> (Bool, i64) with Alloc, Futex, Heap, Host {
 }
 
 // Submits `p` on this thread's worker: its key, and where its result comes.
-fn submit_here(p: &Pending) -> (usize, At<Ran>) with Alloc, Futex, Heap, Host {
+fn submit_here(p: &Pending) -> (usize, At<Ran>) with Working {
     let ran = own_ran();
     *ran.get() = Ran { tag: 0, val: 0, done: false };
     let key = new_key(At(0), 0, ran);
@@ -228,7 +228,7 @@ export "C" fn weir_rt_sys_run_in(
     x: i64,
     y: i64,
     out: usize,
-) -> Bool with Alloc, Futex, Heap, Host {
+) -> Bool with Working {
     let t = table(t);
     let p = asked(Pending { op, a, b, len, b2, len2, x, y, seen: 0 });
     t.get().blocking.fetch_add(1, SeqCst);
@@ -238,7 +238,7 @@ export "C" fn weir_rt_sys_run_in(
     r.is_some()
 }
 
-fn simulated_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Alloc, Futex, Heap, Host {
+fn simulated_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Working {
     enter();
     let runs = !is_cancelled(t);
     if runs && !sim_enabled(p.0) {
@@ -251,13 +251,13 @@ fn simulated_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Alloc, F
     r
 }
 
-fn wait_run(w: RunIn) with Alloc, Futex, Heap, Host {
+fn wait_run(w: RunIn) with Working {
     let at = own_run_in();
     *at.get() = w;
     block_on(RUN_IN, at.0, 0)
 }
 
-fn real_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Alloc, Futex, Heap, Host {
+fn real_until(p: At<Pending>, t: At<Table>) -> Option<Answer> with Working {
     will_run(p.get());
     // What `slot_cancel_all` signals is made before the cancel is read, and it cancels before it
     // reads that, so one of the two sees the other.
@@ -299,12 +299,7 @@ fn signal_of(t: At<Table>) -> i32 with Host {
     }
 }
 
-fn until_seated(p: At<Pending>, t: At<Table>, by: i32) -> Option<(Bool, i64)> with
-    Alloc,
-    Futex,
-    Heap,
-    Host,
-{
+fn until_seated(p: At<Pending>, t: At<Table>, by: i32) -> Option<(Bool, i64)> with Working {
     enter();
     let r = if sit() == 0 {
         let (key, ran) = submit_here(p.get());

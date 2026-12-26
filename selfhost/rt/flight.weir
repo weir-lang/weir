@@ -8,7 +8,7 @@ use std::iter::{Iterator};
 use std::num::{};
 use rt::flags::{at_once, in_par, is_real};
 use rt::futex::{Futex};
-use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, Host, LISTEN, PARK_TIMEOUT, POLL, READ_AT};
+use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, Host, LISTEN, PARK_TIMEOUT, POLL, READ_AT, Working};
 use rt::host::{RECV, SEND, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT, is_timer};
 use rt::op::{is_file};
 use rt::label::{label_of};
@@ -16,7 +16,7 @@ use rt::shard::{notify, ready};
 use rt::slots::{BATCH, Completion, DEVICE, DONE, Finished, Frame, INFLIGHT, JOIN, LOCK, NEXT, Pending};
 use rt::slots::{REAP, RUN_IN, RunIn, SLEEP, Sleep, Slot, Table, Tag, Waiter, done_at};
 use rt::slots::{mine, my_waiter, own_cqes, own_finished, own_val, pend_at, shared, slot};
-use rt::sys::{At, Heap};
+use rt::sys::{At};
 use rt::wait::{all_waiters, enter, leave, may_look, tell_change, unlocked, wake_waiter};
 use rt::worker::{ask_owner, crossing, did_run, lock_worker, pass_cancels, take_key, unlock_worker};
 
@@ -48,7 +48,7 @@ fn finish(t: At<Table>, i: usize, ok: Bool, val: i64) -> At<Frame> with Alloc, F
 
 // Readies `k`, whose op slot `i` holds done, and only then counts the op out of flight: until it is
 // queued the table is not quiet and the count has it, so no thread leaves its loop past it.
-fn land(t: At<Table>, i: usize, k: At<Frame>) with Alloc, Futex, Heap, Host {
+fn land(t: At<Table>, i: usize, k: At<Frame>) with Working {
     ready(t, k, (i +% 1).wrap());
     t.get().inflight.fetch_sub(1, SeqCst);
     t.get().reaped.fetch_add(1, SeqCst);
@@ -56,7 +56,7 @@ fn land(t: At<Table>, i: usize, k: At<Frame>) with Alloc, Futex, Heap, Host {
 
 // Applies the first `n` of this thread's completions. With the runtime's lock held (`locked`) any
 // wakes who waits; without it, only where one may wait for these.
-pub fn apply(n: usize, locked: Bool) with Alloc, Futex, Heap, Host {
+pub fn apply(n: usize, locked: Bool) with Working {
     pass_cancels();
     if n == 0 { return };
     pause();
@@ -94,7 +94,7 @@ pub fn apply(n: usize, locked: Bool) with Alloc, Futex, Heap, Host {
 
 // Completions of this thread's worker, up to `until`, applied. With no lock held but the
 // runtime's, which is left meanwhile.
-pub fn pump(until: i64, locked: Bool) with Alloc, Futex, Heap, Host {
+pub fn pump(until: i64, locked: Bool) with Working {
     let worker = mine().seat -% 1;
     let to = own_cqes().0;
     let n = if locked {
@@ -329,7 +329,7 @@ fn take_first(t: At<Table>) -> Option<usize> with Host {
 }
 
 // Completes the first op listed that completes now. Whether there was one.
-pub fn reap_listed(t: At<Table>) -> Bool with Alloc, Futex, Heap, Host {
+pub fn reap_listed(t: At<Table>) -> Bool with Working {
     let Some(i) = take_first(t) else { return false };
     if is_simulated(slot(t, i).get()) {
         complete(t, i, How::Device)
@@ -361,7 +361,7 @@ pub fn is_faultable(op: i64) -> Bool {
 }
 
 // Completes op `i`, off the list. Under the runtime's lock.
-pub fn complete(t: At<Table>, i: usize, how: How) with Alloc, Futex, Heap, Host {
+pub fn complete(t: At<Table>, i: usize, how: How) with Working {
     let at = slot(t, i);
     let s = at.get();
     let op = s.pend.op;
@@ -420,7 +420,7 @@ fn run_simulated(t: At<Table>, at: At<Slot>, how: How) with Host {
 // Where no thread can run, the device completes the listed timer that is due before `wake`, a
 // sleep's deadline, or the earliest where `wake` is negative. But not the program's own. Of equals
 // the oldest table's is first, and in it the first submitted. Whether there was one.
-pub fn fire_timer(wake: i64) -> Bool with Alloc, Futex, Heap, Host {
+pub fn fire_timer(wake: i64) -> Bool with Working {
     let best: Option<(At<Table>, Option<usize>, usize)> = None;
     let best_due = if wake < 0 { i64::MAX } else { wake };
     for t in shared().tables.iter() {
@@ -449,7 +449,7 @@ pub fn fire_timer(wake: i64) -> Bool with Alloc, Futex, Heap, Host {
 
 // ── Loose timers, and what else reached no worker ──
 
-fn land_loose(t: At<Table>, i: usize) with Alloc, Futex, Heap, Host {
+fn land_loose(t: At<Table>, i: usize) with Working {
     let s = slot(t, i).get();
     shared().loose.fetch_sub(1, SeqCst);
     // As a worker's timer answers.
@@ -461,12 +461,12 @@ fn land_loose(t: At<Table>, i: usize) with Alloc, Futex, Heap, Host {
 // Applies every loose timer that completes now, in every table. Whether any did; the caller then
 // wakes who waits. Under the runtime's lock.
 #[inline]
-pub fn apply_loose() -> Bool with Alloc, Futex, Heap, Host {
+pub fn apply_loose() -> Bool with Working {
     is_real() && shared().loose.load(SeqCst) != 0 && apply_all_loose()
 }
 
 #[inline(never)]
-fn apply_all_loose() -> Bool with Alloc, Futex, Heap, Host {
+fn apply_all_loose() -> Bool with Working {
     let any = false;
     for t in shared().tables.iter() {
         let t = *t;
@@ -510,7 +510,7 @@ pub fn next_loose() -> i64 {
 // worker runs at once, or as a call that blocks, runs here so. A timer is listed, with its deadline
 // in `pend.y`: a task that this thread is to run may wake or cancel it. Any other waits on a
 // descriptor, perhaps for this thread's own tasks, and fails with `e`. Under the runtime's lock.
-pub fn submit_loose(t: At<Table>, i: usize, e: i64) with Alloc, Futex, Heap, Host {
+pub fn submit_loose(t: At<Table>, i: usize, e: i64) with Working {
     let s = slot(t, i).get();
     if is_timer(s.pend.op) {
         let now = clock();
@@ -547,7 +547,7 @@ pub fn run_blocking(p: &Pending) -> (Bool, i64) with Alloc, Futex, Host {
 // it stays in flight while the runtime's lock is held; another's owner is asked. One on a worker may
 // complete and its slot be used again meanwhile, so what was read before the tag was read again
 // counts only where the tag still is as it was. Under the runtime's lock.
-pub fn cancel_op(at: At<Slot>, gen: i64) with Alloc, Futex, Heap, Host {
+pub fn cancel_op(at: At<Slot>, gen: i64) with Working {
     let s = at.get();
     let was = Tag::of(gen, INFLIGHT);
     if is_simulated(s) && s.seen().is(was) {
@@ -576,7 +576,7 @@ pub fn cancel_op(at: At<Slot>, gen: i64) with Alloc, Futex, Heap, Host {
 // A wake of slot `at`, seen in flight at `gen`, which a timed park alone takes: it is to complete
 // `true`, whatever its timer or a cancel says, and its timer goes. Under the lock its completion is
 // applied under, so of a wake and a completion the first wins. Whether this one did.
-pub fn wake_park(at: At<Slot>, gen: i64) -> Bool with Alloc, Futex, Heap, Host {
+pub fn wake_park(at: At<Slot>, gen: i64) -> Bool with Working {
     let s = at.get();
     let worker = s.worker.load(Acquire);
     if worker < 0 { enter() } else { lock_worker(worker +% 1) };

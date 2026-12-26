@@ -15,7 +15,7 @@ use rt::flight::{How, complete, each_loopback, is_all_simulated, is_cancelled, i
 use rt::flight::{reap_listed, submit_loose, take_loopback, wake_reapers};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::group::{};
-use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, is_timer};
+use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, Working, is_timer};
 use rt::label::{is_killed, label_in, label_of, label_out};
 use rt::park::{cancel_named, group_of, plain, was_cancelled};
 use rt::shard::{free_slot, my_shard, naps, next, notify, notify_quiet, quiet, ready, shards};
@@ -103,7 +103,7 @@ export "C" fn weir_rt_slot_drop(at: usize) with Alloc, Backed, Futex, Heap, Host
 
 // Readies a new task. It goes to a thread that sleeps, where one does: this thread's own queue it
 // would take back before the sleeper could steal it.
-export "C" fn weir_rt_slot_push_ready(t: usize, k: usize) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_push_ready(t: usize, k: usize) with Working {
     let t = table(t);
     let k: At<Frame> = At(k);
     label_in(t, k);
@@ -120,7 +120,7 @@ const TAKEN: i64 = 1;
 
 const WAIT: i64 = 2;
 
-export "C" fn weir_rt_slot_next(t: usize) -> i64 with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
     let t = table(t);
     let me = my_shard(t);
     let s = me.get();
@@ -150,7 +150,7 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Alloc, Futex, Heap, Host {
 // Waits for a continuation, on a thread of a `par`, or, `Err`, until the table is quiet with so many
 // in flight.
 #[inline(never)]
-fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Alloc, Futex, Heap, Host {
+fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working {
     if may_nap(me) { return nap_next(t, me) };
     let s = me.get();
     let table = t.get();
@@ -201,7 +201,7 @@ fn get_up(t: At<Table>, me: At<Shard>) {
     me.get().idle.store(0, SeqCst)
 }
 
-fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Alloc, Futex, Heap, Host {
+fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working {
     lie_down(t, me);
     loop {
         let k = next(me);
@@ -220,7 +220,7 @@ fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Alloc, F
 
 // Until an op of the table completed since `reaped` was `need`, or there may be work for this thread.
 // Another thread's completions do not end it: what they ready is that thread's own.
-fn nap_reap(t: At<Table>, me: At<Shard>, need: i64) with Alloc, Futex, Heap, Host {
+fn nap_reap(t: At<Table>, me: At<Shard>, need: i64) with Working {
     let s = me.get();
     let table = t.get();
     lie_down(t, me);
@@ -397,7 +397,7 @@ fn end_one(s: &Shard) -> Option<i64> {
 }
 
 // A thread that took none may say so of one another took.
-export "C" fn weir_rt_slot_done(t: usize) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_done(t: usize) with Working {
     let t = table(t);
     let me = my_shard(t);
     let left = end_one(me.get());
@@ -431,7 +431,7 @@ export "C" fn weir_rt_slot_submit(
     y: i64,
     once: i64,
     loopback: i64,
-) with Alloc, Futex, Heap, Host {
+) with Working {
     let t = table(t);
     let w = *w;
     let k: At<Frame> = At(k);
@@ -519,7 +519,7 @@ export "C" fn weir_rt_slot_inflight(t: usize) -> i64 with Alloc, Futex, Heap {
 
 // Completes one op in flight, or waits until one completes, on whichever thread: 1; or 0 where none
 // is in flight. It may answer 1 with none completed, where the thread is wanted for other work.
-export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Working {
     let t = table(t);
     let table = t.get();
     if *in_par() != 0 { my_shard(t).get().none_inflight = -1 };
@@ -558,7 +558,7 @@ export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Alloc, Futex, Heap, Host {
 }
 
 // Whether, once the wait was over, an op was completed: by another, or now by this thread.
-fn reap_wait(t: At<Table>, need: i64) -> Bool with Alloc, Futex, Heap, Host {
+fn reap_wait(t: At<Table>, need: i64) -> Bool with Working {
     shared().reapers.fetch_add(1, SeqCst);
     block_on(REAP, t.0, need);
     shared().reapers.fetch_sub(1, SeqCst);
@@ -567,12 +567,7 @@ fn reap_wait(t: At<Table>, need: i64) -> Bool with Alloc, Futex, Heap, Host {
 
 // The same for a thread that may be chosen for work. Counted as a sleeper it scans the shards, as
 // `slot_next` does, and goes to run what it finds; but not where it passed that on.
-fn reap_asleep(t: At<Table>, me: At<Shard>, need: i64, passed: Bool) -> Bool with
-    Alloc,
-    Futex,
-    Heap,
-    Host,
-{
+fn reap_asleep(t: At<Table>, me: At<Shard>, need: i64, passed: Bool) -> Bool with Working {
     let table = t.get();
     table.locked_sleepers.fetch_add(1, SeqCst);
     table.sleepers.fetch_add(1, SeqCst);
@@ -615,7 +610,7 @@ fn of_loopback(t: usize, n: i64, f: fn(At<Slot>) -> i64 with Host) -> i64 with F
     r
 }
 
-fn complete_at(t: usize, n: i64, how: How) -> i64 with Alloc, Futex, Heap, Host {
+fn complete_at(t: usize, n: i64, how: How) -> i64 with Working {
     let t = table(t);
     if *in_par() != 0 { my_shard(t).get().none_inflight = -1 };
     enter();
@@ -625,20 +620,15 @@ fn complete_at(t: usize, n: i64, how: How) -> i64 with Alloc, Futex, Heap, Host 
     if i.is_some() { 1 } else { 0 }
 }
 
-export "C" fn weir_rt_slot_reap_at(t: usize, n: i64) -> i64 with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_reap_at(t: usize, n: i64) -> i64 with Working {
     complete_at(t, n, How::Device)
 }
 
-export "C" fn weir_rt_slot_fail_at(t: usize, n: i64, e: i64) -> i64 with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_slot_fail_at(t: usize, n: i64, e: i64) -> i64 with Working {
     complete_at(t, n, How::Fail(e))
 }
 
-export "C" fn weir_rt_slot_short_at(t: usize, n: i64, draw: i64) -> i64 with
-    Alloc,
-    Futex,
-    Heap,
-    Host,
-{
+export "C" fn weir_rt_slot_short_at(t: usize, n: i64, draw: i64) -> i64 with Working {
     complete_at(t, n, How::Short(draw))
 }
 
@@ -665,6 +655,6 @@ export "C" fn weir_rt_slot_label_at(t: usize, n: i64, peer: Bool) -> i64 with Fu
 // ── For the program's locks ──
 
 // Waits until the lock whose word is at `word` is free, or says that nobody waits for it.
-export "C" fn weir_rt_lock_park(word: usize) with Alloc, Futex, Heap, Host {
+export "C" fn weir_rt_lock_park(word: usize) with Working {
     block_on(1, word, 0)
 }
