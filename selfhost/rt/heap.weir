@@ -1,4 +1,5 @@
-// The root's heap: C's, and before it two caches of blocks a thread gave back, which the thread
+// The root's heap: `rt::pages`, whose quickest path is here too, by no call, and before it, called by
+// C's names, two caches of blocks a thread gave back, which the thread
 // takes again with no lock: of task frames, and of the chunks arenas and frames are carved from.
 //
 // A block of a cache counts as an allocation, as one of C's does, so the count is the program's and
@@ -6,6 +7,8 @@
 use std::raw::{fn_addr, ptr_addr};
 use rt::flags::{count_live, counts};
 use rt::futex::{Futex, Word, lock, unlock};
+use rt::pages::{at_hand, handed_back};
+use rt::pages;
 use rt::sys::{ALIGNED, At, Backed, Backing, Heap, Thread, copy, counted, is_nowhere, nowhere};
 use rt::sys::{out_of_memory, too_large};
 
@@ -185,8 +188,6 @@ struct Mine: forget {
     // The chunks by class, the one freed last first, and their bytes.
     chunks: [At<Chunk>; 10],
     kept: usize,
-    // The frame's chunk going back through its allocator now (`weir_rt_frame_chunk_free`).
-    going: usize,
     // Whether `weir_rt_thread_end` runs as the thread ends.
     ends: Bool,
 }
@@ -301,6 +302,20 @@ fn live(n: i64) {
 // The program's `alloc` of the root: `size` is its count of bytes, one that overflowed past any
 // block's.
 export "C" fn weir_rt_heap_alloc(size: usize, align: usize) -> usize with Heap {
+    if align <= ALIGNED && !counts() {
+        if size == 0 { return nowhere(align) };
+        let page = at_hand(size);
+        if !page.is_none() {
+            let p = page.get();
+            if p.has_freed() { return p.freed() };
+            if p.has_fresh() { return p.fresh() }
+        }
+    };
+    asked(size, align)
+}
+
+#[inline(never)]
+fn asked(size: usize, align: usize) -> usize with Heap {
     let p = if size == 0 {
         counted();
         nowhere(align)
@@ -315,13 +330,18 @@ export "C" fn weir_rt_heap_alloc(size: usize, align: usize) -> usize with Heap {
 }
 
 export "C" fn weir_rt_heap_free(p: usize) with Heap, Thread {
-    if p != 0 { live(-1) };
-    given_back(p)
+    if is_nowhere(p) {
+        if p != 0 { live(-1) };
+        return
+    };
+    if counts() { count_live(-1) };
+    let me = pages::mine();
+    if p == me.going || !handed_back(p, me) { given_back(p) }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn given_back(p: usize) with Heap, Thread {
-    if p == mine().going && p != 0 && keep(p, 0, FRAME_CHUNK) { return };
+    if p == pages::mine().going && p != 0 && keep(p, 0, FRAME_CHUNK) { return };
     if !is_nowhere(p) { free(p) }
 }
 
@@ -334,7 +354,25 @@ export "C" fn weir_rt_heap_realloc(p: usize, old: usize, size: usize, align: usi
     Heap,
     Thread,
 {
+    // The first block of what was empty, as most are.
+    if is_nowhere(p) && !counts() { return weir_rt_heap_alloc(size, align) };
     if size > MOVED_MAX { return regrown(p, old, size, align) };
+    if size != 0 && align <= ALIGNED && !counts() {
+        let page = at_hand(size);
+        if !page.is_none() && (page.get().has_freed() || page.get().has_fresh()) {
+            let page = page.get();
+            let q = if page.has_freed() { page.freed() } else { page.fresh() };
+            let n = if old < size { old } else { size };
+            if n != 0 { copy(p, q, n) };
+            weir_rt_heap_free(p);
+            return q
+        }
+    };
+    moved(p, old, size, align)
+}
+
+#[inline(never)]
+fn moved(p: usize, old: usize, size: usize, align: usize) -> usize with Heap, Thread {
     let q = if size == 0 {
         counted();
         nowhere(align)
@@ -507,9 +545,9 @@ export "C" fn weir_rt_frame_chunk_free(
     };
     // Where the allocator hands it on to the root, the thread keeps it. A `free` clause cannot
     // suspend, so no other chunk goes back meanwhile.
-    mine().going = if size == FRAME_CHUNK { p } else { 0 };
+    pages::mine().going = if size == FRAME_CHUNK { p } else { 0 };
     Backing::of(run, env).free(p, size, align);
-    mine().going = 0
+    pages::mine().going = 0
 }
 
 #[test]

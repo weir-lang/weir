@@ -1,5 +1,6 @@
-// A heap over the kernel's pages, under C's names: what `malloc` and its kin are to the whole program
-// where this is linked.
+// A heap over the kernel's pages: the root's, and the runtime's own (`rt::sys`). In a program with none of
+// C's library it is what C's names for one mean too (`rt::malloc`); in another C's stands beside it, and
+// neither is given a block of the other.
 //
 // Each thread allocates from a heap of its own with no lock. Memory is mapped a segment of 4 MiB at a
 // time, aligned to its size and cut in 64 slices, the first of which says what the others hold: so
@@ -11,7 +12,8 @@
 // when a class has no block left. The heap of a thread that ended is the next new thread's.
 //
 // Most threads never fill a segment, and starting one is to cost the kernel little. So a heap's first
-// segment, where the heap itself is too, comes from a mapping of 16 that all threads share.
+// segment, where the heap itself is too, comes from a mapping of 16 that all threads share, but for
+// the first thread's.
 use std::raw::{fn_addr, ptr_addr};
 use std::num::{};
 use rt::futex::{Futex, Word, lock, unlock};
@@ -23,6 +25,9 @@ pub effect Memory {
     fn unmap(at: usize, n: usize);
     // Has the kernel take what is touched of them, and not 2 MiB at once.
     fn sparing(at: usize, n: usize);
+    // Has it take them 2 MiB at once, where it has that: a fault for 512, and fewer looks for where a
+    // page is.
+    fn ample(at: usize, n: usize);
     // Moves the pages of `n` bytes at `from` over the `m` mapped at `to`, those past `n` zeros.
     fn remap(from: usize, n: usize, to: usize, m: usize) -> Bool;
 }
@@ -54,6 +59,8 @@ const PRIVATE_ANONYMOUS_NORESERVE: i32 = 0x02 | 0x20 | 0x4000;
 
 const MAYMOVE_FIXED: i32 = 1 | 2;
 
+const HUGE_PAGE: i32 = 14;
+
 const NO_HUGE_PAGE: i32 = 15;
 
 // Its error is every bit set.
@@ -67,6 +74,9 @@ handler Kernel: link shared for Memory {
     }
     fn sparing(at, n) {
         let _ = c_madvise(at, n, NO_HUGE_PAGE);
+    }
+    fn ample(at, n) {
+        let _ = c_madvise(at, n, HUGE_PAGE);
     }
     fn remap(from, n, to, m) {
         c_mremap(from, n, m, MAYMOVE_FIXED, to) == to
@@ -112,7 +122,7 @@ struct Block: forget {
 
 // What a run of slices holds, told at the place of its first; the places of the others say which that
 // is.
-struct Page: forget {
+pub struct Page: forget {
     free: At<Block>,
     heap: At<Heap>,
     // The bytes of a block; of a page of one block, all it has.
@@ -129,6 +139,15 @@ struct Page: forget {
     listed: Bool,
     next: At<Page>,
     back: At<Page>,
+}
+
+impl Page {
+    // Whether its heap lists others of its class, or it is of none: one page of a class is kept, so
+    // that a block made and freed again costs no page.
+    #[inline(always)]
+    fn is_one_of_many(&self) -> Bool {
+        self.next.0 | self.back.0 != 0 || self.class == CLASSES.wrap()
+    }
 }
 
 const ALONE: usize = CLASSES + 1;
@@ -167,26 +186,39 @@ fn page_of(p: usize) -> At<Page> {
 // ── A thread's heap ──
 
 struct Heap: forget {
-    // The pages of each class that may have a block.
+    // The pages of each class that may have a block, and the last of them. A full page a block comes
+    // back to goes last, so that more have come back by its turn.
     pages: [At<Page>; 40],
+    last: [At<Page>; 40],
     // What other threads freed.
     given: Atomic<usize>,
     // The segments with a slice free, and how many are wholly so.
     segments: At<Segment>,
     empty: usize,
+    // How many it has.
+    count: usize,
     // The next heap whose thread ended.
     next: At<Heap>,
 }
 
-struct Mine: forget {
+pub struct Mine: forget {
     heap: At<Heap>,
+    // The frame's chunk going back through its allocator now (`rt::heap`), which is not for this heap.
+    pub going: usize,
+    // Of each count of 16 bytes up to `QUICK`, the first of the heap's pages for its class.
+    quick: [At<Page>; 65],
 }
+
+// Up to here a block is found by its size with no class.
+const QUICK: usize = 1024;
+
+const QUICK_STEPS: usize = 64;
 
 #[thread_local]
 static MINE: Mine;
 
-#[inline]
-fn mine() -> &mut Mine {
+#[inline(always)]
+pub fn mine() -> &mut Mine {
     At::of(MINE).get()
 }
 
@@ -223,6 +255,7 @@ export "C" fn weir_rt_pages_end(_v: usize) with Futex {
     let h = me.heap;
     if h.is_none() { return };
     me.heap = At(0);
+    for q in &mut me.quick { *q = At(0) };
     let (l, s) = shared();
     lock(l);
     h.get().next = s.heaps;
@@ -238,7 +271,8 @@ const HEAP: usize = 16_384;
 // A heap with one segment, none of whose pages is touched but its first; or none.
 fn made(s: &mut Shared) -> At<Heap> with Memory {
     if s.first == s.end {
-        let n = FIRSTS;
+        // A process with one thread has the use of one.
+        let n = if s.end == 0 { SEGMENT } else { FIRSTS };
         let at = map_aligned(n);
         if at == 0 {
             n = SEGMENT;
@@ -269,6 +303,7 @@ fn new_heap() -> At<Heap> with Futex, Memory, Thread {
     unlock(l);
     // First, as what follows may allocate.
     mine().heap = h;
+    if !h.is_none() { for c in 0..CLASSES { first(h.get(), c, h.get().pages[c]) } };
     once(&mut s.once, ptr_addr(fn_addr(weir_rt_pages_once)));
     ends(s.key);
     h
@@ -276,27 +311,39 @@ fn new_heap() -> At<Heap> with Futex, Memory, Thread {
 
 // ── Lists ──
 
+// Has `page` be the first of class `c` of this thread's heap, `h`.
+fn first(h: &mut Heap, c: usize, page: At<Page>) {
+    let Some(p) = h.pages.get_mut(c) else { return };
+    *p = page;
+    let size = class_size(c);
+    if QUICK < size { return };
+    let from = if c == 0 { 0 } else { class_size(c -% 1) / 16 +% 1 };
+    for i in from..size / 16 + 1 { if i <= QUICK_STEPS { mine().quick[i] = page } }
+}
+
 fn list_page(h: &mut Heap, at: At<Page>) {
     let p = at.get();
     if p.listed { return };
-    let Some(first) = h.pages.get_mut(p.class.wrap()) else { return };
+    let c = p.class.wrap::<usize>();
+    let Some(last) = h.last.get_mut(c) else { return };
+    let was = replace(last, at);
     p.listed = true;
-    p.back = At(0);
-    p.next = *first;
-    if !p.next.is_none() { p.next.get().back = at };
-    *first = at
+    p.next = At(0);
+    p.back = was;
+    if was.is_none() { first(h, c, at) } else { was.get().next = at }
 }
 
 fn unlist_page(h: &mut Heap, at: At<Page>) {
     let p = at.get();
     if !p.listed { return };
     p.listed = false;
-    if !p.next.is_none() { p.next.get().back = p.back };
-    if !p.back.is_none() {
-        p.back.get().next = p.next
-    } else if let Some(first) = h.pages.get_mut(p.class.wrap()) {
-        *first = p.next
-    }
+    let c = p.class.wrap::<usize>();
+    if !p.next.is_none() {
+        p.next.get().back = p.back
+    } else if let Some(last) = h.last.get_mut(c) {
+        *last = p.back
+    };
+    if p.back.is_none() { first(h, c, p.next) } else { p.back.get().next = p.next }
 }
 
 fn list_segment(h: &mut Heap, at: At<Segment>) {
@@ -360,6 +407,8 @@ fn new_page(at: At<Heap>, n: usize, size: usize, class: usize) -> At<Page> with 
     if s.is_none() {
         let new_ = map_aligned(SEGMENT);
         if new_ == 0 { return At(0) };
+        if AMPLE <= h.count { ample(new_, SEGMENT) };
+        h.count +%= 1;
         s = At(new_);
         s.get().room = ROOM;
         s.get().heap = at;
@@ -391,6 +440,10 @@ fn new_page(at: At<Heap>, n: usize, size: usize, class: usize) -> At<Page> with 
     page
 }
 
+// From how many segments on, past its first, a heap is one that grows: what it takes at once from the
+// kernel then is small beside what it has.
+const AMPLE: usize = 3;
+
 // How many segments a heap keeps with nothing in them.
 const KEPT: usize = 16;
 
@@ -403,6 +456,7 @@ fn free_page(h: &mut Heap, at: At<Page>) with Memory {
     seg.room |= freed << (i & 63);
     if seg.room == ROOM && KEPT <= h.empty && segment_of(seg.heap.0) != s.0 {
         unlist_segment(h, s);
+        h.count -%= 1;
         return unmap(s.0, SEGMENT)
     };
     if seg.room == ROOM { h.empty +%= 1 };
@@ -410,20 +464,6 @@ fn free_page(h: &mut Heap, at: At<Page>) with Memory {
 }
 
 // ── Blocks ──
-
-fn take(p: &mut Page) -> usize {
-    let b = p.free;
-    if !b.is_none() {
-        p.free = b.get().next;
-        p.used +%= 1;
-        return b.0
-    };
-    let b = p.fresh;
-    if p.end < b +% p.size { return 0 };
-    p.fresh = b +% p.size;
-    p.used +%= 1;
-    b
-}
 
 fn give(at: At<Heap>, p: usize) with Memory {
     let h = at.get();
@@ -433,11 +473,9 @@ fn give(at: At<Heap>, p: usize) with Memory {
     b.get().next = own.free;
     own.free = b;
     own.used -%= 1;
-    if own.used != 0 { return list_page(h, page) };
-    // One page of a class is kept, so that a block made and freed again costs no page.
-    let first = h.pages.get(own.class.wrap());
-    let only = first.is_some_and(|f| f.is_none() || f.0 == page.0 && own.next.is_none());
-    if only { list_page(h, page) } else { free_page(h, page) }
+    list_page(h, page);
+    let own = page.get();
+    if own.used == 0 && own.is_one_of_many() { free_page(h, page) }
 }
 
 // Takes back what other threads freed.
@@ -466,10 +504,68 @@ fn more(c: usize) -> usize with Futex, Memory, Thread {
             if page.is_none() { return 0 };
             list_page(h, page)
         };
-        let b = take(page.get());
+        let b = page.get().take();
         if b != 0 { return b };
         unlist_page(h, page)
     }
+}
+
+// The page that a block of `n` bytes comes from by a look, or none where `QUICK` is less or there is
+// none yet.
+#[inline(always)]
+pub fn at_hand(n: usize) -> At<Page> {
+    let i = (n +% 15) >> 4;
+    if i <= QUICK_STEPS { mine().quick[i] } else { At(0) }
+}
+
+impl Page {
+    #[inline(always)]
+    pub fn has_freed(&self) -> Bool {
+        !self.free.is_none()
+    }
+
+    // The block freed last, where one was.
+    #[inline(always)]
+    pub fn freed(&mut self) -> usize {
+        let b = self.free;
+        self.free = b.get().next;
+        self.used +%= 1;
+        b.0
+    }
+
+    #[inline(always)]
+    pub fn has_fresh(&self) -> Bool {
+        self.fresh +% self.size <= self.end
+    }
+
+    // One never handed out yet, where there is one.
+    #[inline(always)]
+    pub fn fresh(&mut self) -> usize {
+        let b = self.fresh;
+        self.fresh = b +% self.size;
+        self.used +%= 1;
+        b
+    }
+
+    fn take(&mut self) -> usize {
+        if self.has_freed() { return self.freed() };
+        if self.has_fresh() { self.fresh() } else { 0 }
+    }
+}
+
+// Whether the block at `p`, an address past `nowhere`'s, was given back by a look, where `me` is this
+// thread's.
+#[inline(always)]
+pub fn handed_back(p: usize, me: &Mine) -> Bool {
+    let own = page_of(p).get();
+    // What most frees are: of a page of this thread's that stays listed.
+    if own.heap.0 != me.heap.0 || !own.listed { return false };
+    if own.used == 1 && own.is_one_of_many() { return false };
+    let b: At<Block> = At(p);
+    b.get().next = own.free;
+    own.free = b;
+    own.used -%= 1;
+    true
 }
 
 #[inline]
@@ -501,13 +597,16 @@ fn alloc_run(n: usize) -> usize with Futex, Memory, Thread {
     take_given(at);
     let slices = (n +% SLICE -% 1) / SLICE;
     let page = new_page(at, slices, slices *% SLICE, CLASSES);
-    if page.is_none() { 0 } else { take(page.get()) }
+    if page.is_none() { 0 } else { page.get().take() }
 }
 
 // ── Blocks mapped alone ──
 
 // The most bytes of those that are kept once freed, whose pages need no fault again.
 const ALONE_KEPT: usize = 64 << 20;
+
+// From how many bytes on one is given its pages 2 MiB at once.
+const ALONE_AMPLE: usize = 8 << 20;
 
 fn whole_of(at: usize) -> usize {
     place(at, 0).get().size +% SLICE
@@ -544,6 +643,8 @@ fn alone(at: usize, whole: usize) -> usize {
     *starts(at).nth(1).get() = 1;
     page.get().size = whole -% SLICE;
     page.get().class = ALONE.wrap();
+    // No thread's.
+    page.get().heap = At(1);
     at +% SLICE
 }
 
@@ -558,7 +659,9 @@ fn alloc_alone(n: usize) -> usize with Futex, Memory {
     let kept = kept_alone(whole);
     if kept != 0 { return kept +% SLICE };
     let at = map_aligned(whole);
-    if at == 0 { 0 } else { alone(at, whole) }
+    if at == 0 { return 0 };
+    if ALONE_AMPLE <= whole { ample(at, whole) };
+    alone(at, whole)
 }
 
 #[inline(never)]
@@ -602,13 +705,13 @@ fn realloc_alone(p: usize, n: usize) -> usize with Memory {
         unmap(to, whole);
         return 0
     };
+    if ALONE_AMPLE <= whole { ample(to, whole) };
     place(to, 0).get().size = whole -% SLICE;
     to +% SLICE
 }
 
-// ── C's names ──
+// ── What is asked of it ──
 
-#[inline]
 fn alloc(n: usize) -> usize with Futex, Memory, Thread {
     if n <= SMALL { return alloc_small(class(n)) };
     alloc_large(n)
@@ -619,38 +722,32 @@ fn alloc_large(n: usize) -> usize with Futex, Memory, Thread {
     if n <= SEGMENT / 2 { alloc_run(n) } else { alloc_alone(n) }
 }
 
-export "C" fn malloc(n: usize) -> usize with Futex, Memory, Thread {
+export "C" fn rt_malloc(n: usize) -> usize with Futex, Memory, Thread {
+    let page = at_hand(n);
+    if !page.is_none() && page.get().has_freed() { return page.get().freed() };
     alloc(n)
 }
 
-export "C" fn calloc(n: usize, size: usize) -> usize with Futex, Memory, Thread {
+export "C" fn rt_calloc(n: usize, size: usize) -> usize with Futex, Memory, Thread {
     let bytes = n.saturating_mul(size);
     let p = alloc(bytes);
     // A block may be one that was freed.
-    if p != 0 { zero(p, bytes +% 7) };
+    if p != 0 { zero(p, bytes) };
     p
 }
 
-export "C" fn free(p: usize) with Futex, Memory {
-    if p == 0 { return };
-    let page = page_of(p);
-    let own = page.get();
-    let h = mine().heap;
-    if own.heap.0 == h.0 && !h.is_none() {
-        // What most frees are: of a page that stays listed.
-        if 1 < own.used && own.listed {
-            let b: At<Block> = At(p);
-            b.get().next = own.free;
-            own.free = b;
-            own.used -%= 1;
-            return
-        };
-        return give(h, p)
-    };
-    free_others(p, own)
+export "C" fn rt_free(p: usize) with Futex, Memory {
+    if p == 0 || handed_back(p, mine()) { return };
+    freed(p)
 }
 
 #[inline(never)]
+fn freed(p: usize) with Futex, Memory {
+    let own = page_of(p).get();
+    let h = mine().heap;
+    if own.heap.0 == h.0 { give(h, p) } else { free_others(p, own) }
+}
+
 fn free_others(p: usize, page: &Page) with Futex, Memory {
     if page.class == ALONE.wrap() { return free_alone(p) };
     let given = &page.heap.get().given;
@@ -668,11 +765,11 @@ fn free_others(p: usize, page: &Page) with Futex, Memory {
 }
 
 // How many bytes the block at `p` has.
-export "C" fn malloc_usable_size(p: usize) -> usize {
+export "C" fn rt_block_size(p: usize) -> usize {
     if p == 0 { 0 } else { page_of(p).get().size }
 }
 
-export "C" fn realloc(p: usize, n: usize) -> usize with Futex, Memory, Thread {
+export "C" fn rt_realloc(p: usize, n: usize) -> usize with Futex, Memory, Thread {
     if p == 0 { return alloc(n) };
     let page = page_of(p).get();
     let has = page.size;
@@ -682,7 +779,7 @@ export "C" fn realloc(p: usize, n: usize) -> usize with Futex, Memory, Thread {
     let to = alloc(n);
     if to == 0 { return 0 };
     copy(p, to, if has < n { has } else { n });
-    free(p);
+    rt_free(p);
     to
 }
 
@@ -697,24 +794,8 @@ fn alloc_aligned(align: usize, n: usize) -> usize with Futex, Memory, Thread {
     alloc(size)
 }
 
-export "C" fn posix_memalign(out: &mut usize, align: usize, n: usize) -> i32 with
-    Futex,
-    Memory,
-    Thread,
-{
-    let p = alloc_aligned(align, n);
-    if p == 0 { return ENOMEM };
-    *out = p;
-    0
-}
-
-const ENOMEM: i32 = 12;
-
-export "C" fn aligned_alloc(align: usize, n: usize) -> usize with Futex, Memory, Thread {
-    alloc_aligned(align, n)
-}
-
-export "C" fn memalign(align: usize, n: usize) -> usize with Futex, Memory, Thread {
+// Aligned to `align`, or 0.
+export "C" fn rt_memalign(align: usize, n: usize) -> usize with Futex, Memory, Thread {
     alloc_aligned(align, n)
 }
 

@@ -228,14 +228,24 @@ fn with_synced(fd: i64, f: fn(&mut Synced)) with Alloc, Futex {
 }
 
 // `p` is about to be submitted: a sync notes the writes before it.
-#[inline]
+#[inline(always)]
 pub fn will_run(p: &mut Pending) with Alloc, Futex {
-    if p.op == SYNC { with_synced(p.fd(), |s| { p.seen = s.wrote }) }
+    if p.op == SYNC { note_sync(p) }
+}
+
+#[inline(never)]
+fn note_sync(p: &mut Pending) with Alloc, Futex {
+    with_synced(p.fd(), |s| { p.seen = s.wrote })
 }
 
 // `p` did what it was asked, with result `val`.
-#[inline]
+#[inline(always)]
 pub fn did_run(p: &Pending, val: i64) with Alloc, Futex {
+    if p.op is OPENAT | WRITE_AT | SYNC { note_written(p, val) }
+}
+
+#[inline(never)]
+fn note_written(p: &Pending, val: i64) with Alloc, Futex {
     match p.op {
         OPENAT if p.x & WRITING != 0 => {
             let wrote = if p.x & TRUNCATED != 0 { 1u64 } else { 0 };
@@ -248,6 +258,7 @@ pub fn did_run(p: &Pending, val: i64) with Alloc, Futex {
 }
 
 // Whether the close of `fd` owes a sync; the number may then name another file.
+#[inline(never)]
 fn owes(fd: i64) -> Bool with Alloc, Futex {
     let owes = false;
     with_synced(fd, |s| {

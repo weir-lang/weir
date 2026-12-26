@@ -9,7 +9,7 @@ use std::rand::{Random, Xoshiro, XoshiroRandom, below, next_u64};
 use std::simd::{};
 use std::test::{assert, assert_eq};
 use rt::pile::{address};
-use rt::sys::{bytes, bytes_mut};
+use rt::sys::{At, bytes, bytes_mut};
 
 // Each view is as long as was asked, which its test says to the checker; none is left compiled.
 
@@ -33,9 +33,6 @@ fn put32(at: usize, v: Simd<u8, 32>) with Avx2 {
     if 32 <= b.len() { Simd::store(b, 0, v) }
 }
 
-// From how many bytes on the wide vectors are worth their choice.
-const LONG: usize = 256;
-
 fn get8(at: usize) -> u64 {
     let b = bytes(at, 8);
     if 8 <= b.len() { load_le(b, 0) } else { 0 }
@@ -56,12 +53,22 @@ fn put4(at: usize, v: u32) {
     if 4 <= b.len() { store_le(b, 0, v) }
 }
 
+fn get2(at: usize) -> u16 {
+    let b = bytes(at, 2);
+    if 2 <= b.len() { load_le(b, 0) } else { 0 }
+}
+
+fn put2(at: usize, v: u16) {
+    let b = bytes_mut(at, 2);
+    if 2 <= b.len() { store_le(b, 0, v) }
+}
+
 fn get1(at: usize) -> u8 {
-    bytes(at, 1).first().map(|b| *b) ?? 0
+    *At::<u8>(at).get()
 }
 
 fn put1(at: usize, v: u8) {
-    if let Some(b) = bytes_mut(at, 1).first_mut() { *b = v }
+    *At::<u8>(at).get() = v
 }
 
 // Up to 32 bytes: all of them are read before any is written, so the ranges may overlap.
@@ -84,22 +91,49 @@ fn copy_short(to: usize, from: usize, n: usize) {
         let b = get4(end -% 4);
         put4(to, a);
         put4(to_end -% 4, b)
+    } else if 2 <= n {
+        let a = get2(from);
+        let b = get2(end -% 2);
+        put2(to, a);
+        put2(to_end -% 2, b)
     } else if n != 0 {
-        let a = get1(from);
-        let b = get1(from +% n / 2);
-        let c = get1(end -% 1);
-        put1(to, a);
-        put1(to +% n / 2, b);
-        put1(to_end -% 1, c)
+        put1(to, get1(from))
     }
 }
 
-// From the start on, for ranges apart or a `to` below `from`.
-fn copy_up_wide(to: usize, from: usize, n: usize) with Avx2 {
+// The same of 33 to 128: from both ends, as many vectors as half of them take.
+#[inline]
+fn copy_middle(to: usize, from: usize, n: usize) {
     let end = from +% n;
+    let to_end = to +% n;
+    let (a, b) = (get(from), get(from +% 16));
+    let (y, z) = (get(end -% 32), get(end -% 16));
+    if 64 < n {
+        let (c, d) = (get(from +% 32), get(from +% 48));
+        let (w, x) = (get(end -% 64), get(end -% 48));
+        put(to +% 32, c);
+        put(to +% 48, d);
+        put(to_end -% 64, w);
+        put(to_end -% 48, x)
+    };
+    put(to, a);
+    put(to +% 16, b);
+    put(to_end -% 32, y);
+    put(to_end -% 16, z)
+}
+
+// Copies of more than 128 bytes answer `to`, so that who called has nothing to keep. Their loops
+// write where a vector is aligned, and what is before that and after it from vectors that were read
+// before anything was written.
+
+// From the start on, for ranges apart or a `to` below `from`.
+#[inline(never)]
+fn copy_up_wide(to: usize, from: usize, n: usize) -> usize with Avx2 {
+    let end = from +% n;
+    let v = get32(from);
     let (w, x) = (get32(end -% 128), get32(end -% 96));
     let (y, z) = (get32(end -% 64), get32(end -% 32));
-    let i = 0usize;
+    let i = 32 -% (to & 31);
     while i +% 128 < n {
         let a = get32(from +% i);
         let b = get32(from +% i +% 32);
@@ -112,43 +146,59 @@ fn copy_up_wide(to: usize, from: usize, n: usize) with Avx2 {
         i +%= 128
     };
     let end = to +% n;
+    put32(to, v);
     put32(end -% 128, w);
     put32(end -% 96, x);
     put32(end -% 64, y);
-    put32(end -% 32, z)
+    put32(end -% 32, z);
+    to
 }
 
-fn copy_up(to: usize, from: usize, n: usize) with Cpu {
-    if LONG <= n && Cpu.avx2() {
-        with HasAvx2;
-        return copy_up_wide(to, from, n)
+// From the end on, for a `to` within the bytes at `from`.
+#[inline(never)]
+fn copy_down_wide(to: usize, from: usize, n: usize) -> usize with Avx2 {
+    let (w, x) = (get32(from), get32(from +% 32));
+    let (y, z) = (get32(from +% 64), get32(from +% 96));
+    let v = get32(from +% n -% 32);
+    let i = n -% (to +% n & 31);
+    while 128 < i {
+        i -%= 128;
+        let a = get32(from +% i);
+        let b = get32(from +% i +% 32);
+        let c = get32(from +% i +% 64);
+        let d = get32(from +% i +% 96);
+        put32(to +% i +% 96, d);
+        put32(to +% i +% 64, c);
+        put32(to +% i +% 32, b);
+        put32(to +% i, a)
     };
+    put32(to +% n -% 32, v);
+    put32(to +% 96, z);
+    put32(to +% 64, y);
+    put32(to +% 32, x);
+    put32(to, w);
+    to
+}
+
+#[inline(never)]
+fn copy_up(to: usize, from: usize, n: usize) -> usize {
     let a = get(from +% n -% 32);
     let b = get(from +% n -% 16);
     let i = 0usize;
-    while i +% 64 < n {
+    while i +% 32 < n {
         let c = get(from +% i);
         let d = get(from +% i +% 16);
-        let e = get(from +% i +% 32);
-        let f = get(from +% i +% 48);
         put(to +% i, c);
         put(to +% i +% 16, d);
-        put(to +% i +% 32, e);
-        put(to +% i +% 48, f);
-        i +%= 64
-    };
-    // At most 64 are left, the last 32 of them from the end.
-    if i +% 32 < n {
-        let c = get(from +% i);
-        let d = get(from +% i +% 16);
-        put(to +% i, c);
-        put(to +% i +% 16, d)
+        i +%= 32
     };
     put(to +% n -% 32, a);
-    put(to +% n -% 16, b)
+    put(to +% n -% 16, b);
+    to
 }
 
-fn copy_down(to: usize, from: usize, n: usize) {
+#[inline(never)]
+fn copy_down(to: usize, from: usize, n: usize) -> usize {
     let a = get(from);
     let b = get(from +% 16);
     let i = n;
@@ -160,27 +210,51 @@ fn copy_down(to: usize, from: usize, n: usize) {
         put(to +% i, c)
     };
     put(to, a);
-    put(to +% 16, b)
+    put(to +% 16, b);
+    to
 }
 
 export "C" fn memcpy(to: usize, from: usize, n: usize) -> usize with Cpu {
-    if n <= 32 { copy_short(to, from, n) } else { copy_up(to, from, n) };
-    to
+    if n <= 32 {
+        copy_short(to, from, n);
+        return to
+    };
+    if n <= 128 {
+        copy_middle(to, from, n);
+        return to
+    };
+    if Cpu.avx2() {
+        with HasAvx2;
+        return copy_up_wide(to, from, n)
+    };
+    copy_up(to, from, n)
 }
 
 export "C" fn memmove(to: usize, from: usize, n: usize) -> usize with Cpu {
     if n <= 32 {
-        copy_short(to, from, n)
-    } else if n <= to -% from {
-        // `to` below `from` too, where the difference wraps.
-        copy_up(to, from, n)
-    } else {
-        copy_down(to, from, n)
+        copy_short(to, from, n);
+        return to
     };
-    to
+    if n <= 128 {
+        copy_middle(to, from, n);
+        return to
+    };
+    // `to` below `from` too, where the difference wraps.
+    let up = n <= to -% from;
+    if Cpu.avx2() {
+        with HasAvx2;
+        if up { return copy_up_wide(to, from, n) };
+        return copy_down_wide(to, from, n)
+    };
+    if up { return copy_up(to, from, n) };
+    copy_down(to, from, n)
 }
 
-fn fill_wide(to: usize, b: u8, n: usize) with Avx2 {
+// From how many bytes on the wide vectors are worth their choice.
+const LONG: usize = 256;
+
+#[inline(never)]
+fn fill_wide(to: usize, b: u8, n: usize) -> usize with Avx2 {
     let v = Simd::<u8, 32>::splat(b);
     let i = 0usize;
     while i +% 128 < n {
@@ -194,7 +268,8 @@ fn fill_wide(to: usize, b: u8, n: usize) with Avx2 {
     put32(end -% 128, v);
     put32(end -% 96, v);
     put32(end -% 64, v);
-    put32(end -% 32, v)
+    put32(end -% 32, v);
+    to
 }
 
 export "C" fn memset(to: usize, b: i32, n: usize) -> usize with Cpu {
@@ -217,8 +292,7 @@ export "C" fn memset(to: usize, b: i32, n: usize) -> usize with Cpu {
     };
     if LONG <= n && Cpu.avx2() {
         with HasAvx2;
-        fill_wide(to, b, n);
-        return to
+        return fill_wide(to, b, n)
     };
     let v = Simd::<u8, 16>::splat(b);
     let at = to;
@@ -259,6 +333,10 @@ fn ends4(at: usize, n: usize) -> u64 {
 export "C" fn memcmp(a: usize, b: usize, n: usize) -> i32 with Cpu {
     let i = 0usize;
     if 4 <= n < 8 { return order8(ends4(a, n), ends4(b, n)) };
+    if 8 <= n <= 16 {
+        let r = order8(get8(a), get8(b));
+        return if r != 0 { r } else { order8(get8(a +% n -% 8), get8(b +% n -% 8)) }
+    };
     if LONG <= n && Cpu.avx2() {
         with HasAvx2;
         i = same_wide(a, b, n)

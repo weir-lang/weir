@@ -43,10 +43,9 @@ pub fn copy(from: usize, to: usize, n: usize) {
     unsafe { ptr_copy(ptr_from_addr::<u8>(from), ptr_from_addr::<u8>(to), n) }
 }
 
-// Zeroes the `n` bytes at `at`, a multiple of 8, the caller's alone.
+// Zeroes the `n` bytes at `at`, the caller's alone.
 pub fn zero(at: usize, n: usize) {
-    let words: At<u64> = At(at);
-    for i in 0..n / 8 { *words.nth(i).get() = 0 }
+    bytes_mut(at, n).fill(0)
 }
 
 // The `n` bytes at `at`, none of which is written while the view lives, as whoever asks promises.
@@ -73,17 +72,13 @@ pub effect Heap {
     fn free(p: usize);
 }
 
-extern "C" fn c_malloc(n: usize) -> usize with {block} link "malloc";
+extern "C" fn c_malloc(n: usize) -> usize with {block} link "rt_malloc";
 
-extern "C" fn c_posix_memalign(
-    p: &mut usize,
-    align: usize,
-    n: usize,
-) -> i32 with {block} link "posix_memalign";
+extern "C" fn c_memalign(align: usize, n: usize) -> usize with {block} link "rt_memalign";
 
-extern "C" fn c_realloc(p: usize, n: usize) -> usize with {block} link "realloc";
+extern "C" fn c_realloc(p: usize, n: usize) -> usize with {block} link "rt_realloc";
 
-extern "C" fn c_free(p: usize) with {block} link "free";
+extern "C" fn c_free(p: usize) with {block} link "rt_free";
 
 handler CHeap: link shared for Heap {
     fn malloc(n) {
@@ -91,8 +86,7 @@ handler CHeap: link shared for Heap {
     }
     // 0 where there is none.
     fn memalign(align, n) {
-        let p = 0usize;
-        if c_posix_memalign(&mut p, align, n) == 0 { p } else { 0 }
+        c_memalign(align, n)
     }
     fn realloc(p, n) {
         c_realloc(p, n)

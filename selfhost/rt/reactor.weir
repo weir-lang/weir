@@ -10,7 +10,8 @@ use rt::epoll::{Epoll, Poller};
 use rt::futex::{Futex};
 use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt};
 use rt::op::{Answer, Completion, EAGAIN, EALREADY, EINTR, EINVAL, EMFILE, ENFILE, ENOMEM, ENOSYS};
-use rt::op::{ACCEPT, EPERM, Flight, Landed, Op, RECV, Request, SEND};
+use rt::op::{ACCEPT, CLOSE, EPERM, Flight, Landed, Op, READ_AT, RECV, Request, SEND, STATAT};
+use rt::op::{WRITE_AT, is_file};
 use rt::pool::{Crew, here, post, started};
 use rt::sys::{At, Heap, bytes, halt};
 use rt::uring::{Ring, Uring};
@@ -207,7 +208,7 @@ fn engine(door: Door) -> Result<Engine, i32> with Alloc, Bells, Epoll, Heap, Soc
     let chosen = d.chosen.load(Acquire);
     if chosen != EPOLL {
         let r = rt::uring::open(bell, door.rung());
-        if let Err(e) = &r { if chosen == URING || !(*e is EPERM | ENOSYS) { return Err(*e) } };
+        if let Err(e) = &r && (chosen == URING || !(*e is EPERM | ENOSYS)) { return Err(*e) };
         let mine = if r.is_ok() { URING } else { EPOLL };
         let all = match d.chosen.compare_exchange(UNDECIDED, mine, AcqRel, Acquire) {
             Ok(_) => mine,
@@ -359,10 +360,29 @@ fn given(a: Answer, val: &mut i64) -> i32 {
     if a.give(val) { 1 } else { 0 }
 }
 
+// What most of a program's ops are: one of the file system's that the device takes as it is, and never
+// waits. `None` for any other, or one refused.
+fn at_a_file(op: &Op) -> Option<Answer> with FileOps, Heap {
+    match op.code {
+        READ_AT | WRITE_AT if 0 <= op.x => {
+            let n = move_at(op);
+            if n is INTERRUPTED | NOT_YET { None } else { Some(Answer::of(n)) }
+        },
+        CLOSE => Some(Answer::failed(end(op.fd.wrap(), if op.y != 0 { 1 } else { 0 }))),
+        STATAT => None,
+        code => if is_file(code) { Some(here(op)) } else { None },
+    }
+}
+
+const INTERRUPTED: i64 = -4;
+
+const NOT_YET: i64 = -11;
+
 // Runs `op` on the calling thread, which sleeps until it is over or `stop`, a descriptor or below
 // 0, has something to read. It is tried before each sleep and once more after a stop, so an op
 // that is over by then has its answer.
 fn run(op: &Op, val: &mut i64, stop: i32) -> i32 with FileOps, Futex, Heap, Sockets {
+    if let Some(a) = at_a_file(op) { return given(a, val) };
     let r = match Request::read(op) {
         Ok(File) => return given(here(op), val),
         Ok(Timer(ns)) => return slept(ns, val, stop),

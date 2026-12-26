@@ -202,7 +202,7 @@ impl Conn {
 
     // The peer closed, or shut its writing.
     fn ends(&mut self, how: Incoming) {
-        if let Up { incoming, .. } = &mut self.link { if !(incoming is Gone) { *incoming = how } }
+        if let Up { incoming, .. } = &mut self.link && !(incoming is Gone) { *incoming = how }
     }
 }
 
@@ -399,7 +399,7 @@ impl Sim {
     fn serving(&self, to: Addr) -> Option<Handle> {
         let to = if to.ip == ANY { Addr { ip: LOOPBACK, ..to } } else { to };
         for &fd in &self.listening {
-            if let Some(Listener(l)) = self.desc(fd) { if l.addr.serves(to) { return Some(fd) } }
+            if let Some(Listener(l)) = self.desc(fd) && l.addr.serves(to) { return Some(fd) }
         };
         None
     }
@@ -407,7 +407,7 @@ impl Sim {
     // Whether a listener at `a` would share its address: with a listener, or with a connect's own end.
     fn is_taken(&self, a: Addr) -> Bool {
         for &fd in &self.listening {
-            if let Some(Listener(l)) = self.desc(fd) { if l.addr.overlaps(a) { return true } }
+            if let Some(Listener(l)) = self.desc(fd) && l.addr.overlaps(a) { return true }
         };
         self.ports.is_held(a.port)
             && self.rows.iter().any(
@@ -434,7 +434,7 @@ impl Sim {
     pub fn connect(&mut self, to: Addr) -> Handle with Alloc, Panic, Throw<Refused> {
         if to.port == 0 { throw(EINVAL) };
         let at = self.serving(to) ?? throw(ECONNREFUSED);
-        if let Some(Listener(l)) = self.desc(at) { if l.is_full() { throw(ECONNREFUSED) } };
+        if let Some(Listener(l)) = self.desc(at) && l.is_full() { throw(ECONNREFUSED) };
         let port = self.ports.free() ?? throw(EADDRNOTAVAIL);
         let here = Addr { ip: LOOPBACK, port };
         let there = Addr { ip: if to.ip == ANY { LOOPBACK } else { to.ip }, port: to.port };
@@ -446,8 +446,8 @@ impl Sim {
         self.add(Desc::Conn(Conn::new(ours, there, here, false)), false);
         // Until it is accepted an end is its listener's.
         self.rows.at_mut(theirs).label = self.rows.at(at).label;
-        if let Listener(l) = &mut self.rows.at_mut(at).desc {
-            if let Some(q) = &mut l.waiting { q.push_back(theirs) }
+        if let Listener(l) = &mut self.rows.at_mut(at).desc && let Some(q) = &mut l.waiting {
+            q.push_back(theirs)
         };
         ours
     }
@@ -491,7 +491,7 @@ impl Sim {
             Some(p) => p.push(from),
             None => true,
         };
-        if !stands { if let Some(c) = self.conn_mut(fd) { c.link = Reset } };
+        if !stands && let Some(c) = self.conn_mut(fd) { c.link = Reset };
         from.len()
     }
 
@@ -511,7 +511,7 @@ impl Sim {
                 if c.is_over() { throw(ENOTCONN) };
                 c.shut(how != 1, how != 0);
                 let peer = c.peer;
-                if how != 0 { if let Some(p) = self.conn_mut(peer) { p.ends(Done) } }
+                if how != 0 && let Some(p) = self.conn_mut(peer) { p.ends(Done) }
             },
             _ => throw(ENOTSOCK),
         }
@@ -612,13 +612,11 @@ impl Sim {
     }
 
     pub fn mkdir(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
-        let dir = self.dir(dir);
-        self.tree.mkdir(dir, path)
+        self.tree.mkdir(self.dir(dir), path)
     }
 
     pub fn remove(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
-        let dir = self.dir(dir);
-        self.tree.remove(dir, path)
+        self.tree.remove(self.dir(dir), path)
     }
 
     pub fn rename(&mut self, dir: Handle, from: &[u8], to: &[u8]) with
@@ -626,8 +624,7 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        let dir = self.dir(dir);
-        self.tree.rename(dir, from, to)
+        self.tree.rename(self.dir(dir), from, to)
     }
 
     pub fn symlink(&mut self, dir: Handle, target: &[u8], path: &[u8]) with
@@ -635,8 +632,7 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        let dir = self.dir(dir);
-        self.tree.symlink(dir, target, path)
+        self.tree.symlink(self.dir(dir), target, path)
     }
 
     // The length of link `path`'s target, put in `to`, which has a byte to spare.
@@ -645,8 +641,7 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        let dir = self.dir(dir);
-        self.tree.readlink(dir, path, to)
+        self.tree.readlink(self.dir(dir), path, to)
     }
 
     // Puts the entries from the `from`th on that fit in `to`; how many.
@@ -654,8 +649,7 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        let dir = self.dir(dir);
-        self.tree.list(dir, from, to)
+        self.tree.list(self.dir(dir), from, to)
     }
 
     // The record of `path`, its last link followed where `follow` is 1 and not where it is 0; its length.
@@ -665,8 +659,7 @@ impl Sim {
         Throw<Refused>,
     {
         if !(follow is 0 | 1) { throw(EINVAL) };
-        let dir = self.dir(dir);
-        self.tree.stat_at(dir, path, follow == 1, to)
+        self.tree.stat_at(self.dir(dir), path, follow == 1, to)
     }
 
     pub fn fstat(&mut self, fd: Handle, to: &mut [u8]) -> usize with Panic, Throw<Refused> {
@@ -737,9 +730,8 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        let n = self.at(fd, off, from.len(), true);
-        self.tree.write(n, off, from);
-        if !from.is_empty() { if let File(f) = &mut self.rows.at_mut(fd).desc { f.dirty = true } };
+        self.tree.write(self.at(fd, off, from.len(), true), off, from);
+        if !from.is_empty() && let File(f) = &mut self.rows.at_mut(fd).desc { f.dirty = true };
         from.len()
     }
 
