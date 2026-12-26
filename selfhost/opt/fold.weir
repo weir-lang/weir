@@ -10,7 +10,7 @@ pub enum Folded: forget copy {
 }
 
 // How many bits an integer of `r` has; none where it is no integer.
-fn width(r: Rep) -> Option<u64> {
+pub fn width(r: Rep) -> Option<u64> {
     match r {
         I1 => Some(1),
         I8 => Some(8),
@@ -82,6 +82,17 @@ pub fn folded(i: &Inst, made: Makers) -> Option<Folded> with Panic {
         },
         First(_, v) => if let Some(Pair(_, p, _)) = made.of(v) { Some(Is(p)) } else { None },
         Second(_, v) => if let Some(Pair(_, _, n)) = made.of(v) { Some(Is(n)) } else { None },
+        Inst::Bin(_, o, Rep::Lanes(_, _), a, b) => {
+            // Nothing in each lane changes none.
+            let none = |v: Val| made.of(v) is Some(Inst::Un(_, Splat, _, Val::Bits(0)));
+            match o {
+                Bin::Add | FitAddS | FitAddU | Bin::Or | Bin::Xor if none(a) => Some(Is(b)),
+                Bin::Add | FitAddS | FitAddU | Bin::Or | Bin::Xor | Bin::Sub if none(b) => Some(
+                    Is(a),
+                ),
+                _ => None,
+            }
+        },
         Inst::Bin(d, o, r, a, b) => {
             let w = width(r)?;
             match (constant(a, r), constant(b, r)) {
@@ -211,7 +222,7 @@ fn commutes(o: Bin) -> Bool {
         | Bin::Xor
 }
 
-fn computed(o: Bin, w: u64, x: u64, y: u64) -> Option<u64> with Panic {
+pub fn computed(o: Bin, w: u64, x: u64, y: u64) -> Option<u64> with Panic {
     Some(
         low(
             match o {
@@ -253,6 +264,20 @@ fn by_constant(o: Bin, w: u64, a: Val, y: u64) -> Option<Folded> with Panic {
     None
 }
 
+// Whether `x o y`, both numbers of `r`; none where they are no integers.
+pub fn holds(o: Test, r: Rep, x: u64, y: u64) -> Option<Bool> with Panic {
+    let w = width(r)?;
+    Some(match o {
+        Test::Eq => x == y,
+        Test::Ne => x != y,
+        LtU => x < y,
+        LeU => x <= y,
+        LtS => signed(x, w) < signed(y, w),
+        LeS => signed(x, w) <= signed(y, w),
+        _ => return None,
+    })
+}
+
 fn tested(i: &Inst, made: Makers) -> Option<Folded> with Panic {
     let Inst::Test(d, o, r, a, b) = *i else { return None };
     if o is FEq | FNe | FLt | FLe { return None };
@@ -263,24 +288,17 @@ fn tested(i: &Inst, made: Makers) -> Option<Folded> with Panic {
         let object = |v: Val| {
             v is Val::Slot(_) | Val::Text(_) | Val::Global(_) | Val::Fun(_) | Val::Runtime(_)
         };
-        return if b is Val::Null && object(a) || a is Val::Null && object(b) {
-            if o is Test::Eq | Test::Ne { Some(truth(o is Test::Ne)) } else { None }
-        } else {
-            None
-        }
+        if !(o is Test::Eq | Test::Ne) { return None };
+        // Of two slots, or of a slot and what is there before the function runs, neither is the other.
+        let apart = (a is Val::Slot(_) && object(b)) || (b is Val::Slot(_) && object(a));
+        if apart || b is Val::Null && object(a) || a is Val::Null && object(b) {
+            return Some(truth(o is Test::Ne))
+        };
+        let ((p, j), (q, k)) = (made.root(a), made.root(b));
+        return if p == q { Some(truth((j == k) == (o is Test::Eq))) } else { None }
     };
-    let w = width(r)?;
     match (constant(a, r), constant(b, r)) {
-        (Some(x), Some(y)) => Some(
-            truth(match o {
-                Test::Eq => x == y,
-                Test::Ne => x != y,
-                LtU => x < y,
-                LeU => x <= y,
-                LtS => signed(x, w) < signed(y, w),
-                _ => signed(x, w) <= signed(y, w),
-            }),
-        ),
+        (Some(x), Some(y)) => Some(truth(holds(o, r, x, y)?)),
         (Some(_), None) if o is Test::Eq | Test::Ne => Some(Do(Inst::Test(d, o, r, b, a))),
         (Some(0), None) if o is LeU => Some(truth(true)),
         (None, Some(y)) => {

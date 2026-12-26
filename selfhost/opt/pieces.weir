@@ -1,0 +1,650 @@
+// Cuts each vector that no register of the function's CPU holds into pieces that one does, of 16 bytes
+// or with AVX2 of 32, before anything else is made of the code: the passes then see values where
+// there was memory.
+//
+// An operation on lanes is the same one on each piece, and one that combines lanes combines the
+// pieces first. A parameter becomes one for each piece. What a function answers goes by way of an
+// address it is handed, since it answers one value: its caller reads the pieces from there where it
+// needs them. Lanes that get wider or narrower change places among the pieces, by way of memory.
+//
+// What a function compiled for more than the baseline calls, and works on vectors, is made once more
+// for the same CPU: its pieces are then as long as its caller's, and taken in they stay so.
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::id::{BitSet};
+use ast::{InlineHint};
+use native::cpu::{Feature, Features, NONE};
+use native::mir::{Bin, Cast, Fun, FunId, Inst, Mir, Reg, Rep, Run, Slot, Test, Un, Val, bytes, truth};
+use opt::body::{Body, operands, replace_each, with_operands};
+
+// The bytes of the shortest piece, to which each is aligned in memory.
+const PIECE: u64 = 16;
+
+// Cuts into pieces of this many bytes.
+struct Knife(u64): forget copy;
+
+// That for the CPU `f` is compiled for.
+fn knife(f: Fun) -> Knife {
+    Knife(if f.features.has(Feature::Avx2) { 32 } else { PIECE })
+}
+
+impl Knife {
+    // Whether an `r` is cut.
+    fn cuts(self, r: Rep) -> Bool {
+        self.0 < bytes(r)
+    }
+
+    // How many pieces an `r` has, one that is not cut one.
+    fn count(self, r: Rep) -> usize with Panic {
+        if self.cuts(r) { (bytes(r) / self.0).wrap::<usize>() } else { 1 }
+    }
+
+    // A piece of an `r`.
+    fn piece(self, r: Rep) -> Rep with Panic {
+        let (_, w) = shape(r);
+        if self.cuts(r) { lanes_of(r, (self.0 * 8).wrap::<u32>() / w) } else { r }
+    }
+
+    // The address of piece `k` of what is at `p`.
+    fn past(self, to: &mut Body, p: Val, k: usize) -> Val with Alloc, Panic {
+        beyond(to, p, u64::from(k) * self.0)
+    }
+
+    // Whether what `f` is handed or answers is cut.
+    fn cuts_call(self, m: &Mir, f: Fun) -> Bool with Panic {
+        f.ret.is_some_and(|r| self.cuts(r)) || f.params.of(&m.reps).iter().any(|r| self.cuts(*r))
+    }
+}
+
+// `n` lanes as wide as those of `r`.
+fn lanes_of(r: Rep, n: u32) -> Rep {
+    match r {
+        Rep::Lanes(_, w) => Rep::Lanes(n, w),
+        Rep::Reals(_, w) => Rep::Reals(n, w),
+        Rep::Truths(_, w) => Rep::Truths(n, w),
+        _ => r,
+    }
+}
+
+// How many lanes `r` has, and how many bits each.
+fn shape(r: Rep) -> (u32, u32) {
+    if let Rep::Lanes(n, w) | Rep::Reals(n, w) | Rep::Truths(n, w) = r { (n, w) } else { (1, 64) }
+}
+
+// Where the pieces of a value are.
+enum Parts: forget copy {
+    // The value is none of these.
+    Whole,
+    // From this row of `parts` on.
+    Row(usize),
+    // In memory: its slot.
+    Kept(Slot),
+}
+
+struct Pieces {
+    a: Body,
+    by: Knife,
+    parts: Buf<Val>,
+    // By a register, and by a parameter with where those begin now.
+    of: Buf<Parts>,
+    params: Buf<(u32, Parts)>,
+    // The parameter that says where the result goes.
+    out: Option<u32>,
+    row: Buf<Val>,
+}
+
+// Cuts the vectors of `m`; where it has none so wide nothing changes.
+pub fn cut(m: &mut Mir) with Alloc, Panic {
+    raise(m);
+    let all: Buf<FunId> = Buf::new();
+    for f in m.funs.ids() { if needs(m, *m.funs.at(f)) { all.push(f) } };
+    if all.is_empty() { return };
+    let p = Pieces {
+        a: Body::new(),
+        by: Knife(PIECE),
+        parts: Buf::new(),
+        of: Buf::new(),
+        params: Buf::new(),
+        out: None,
+        row: Buf::new(),
+    };
+    let b = Body::new();
+    // Each call is by what its callee was: those change once all code is written.
+    for &f in &all {
+        p.write(m, *m.funs.at(f), &mut b);
+        b.write(m, f)
+    }
+    for f in m.funs.ids() {
+        let fun = *m.funs.at(f);
+        if knife(fun).cuts_call(m, fun) { *m.funs.at_mut(f) = resigned(m, fun) }
+    }
+}
+
+// How an instruction holds the vectors it reads or makes, if it does, the narrower first.
+fn held(i: &Inst) -> Option<(Rep, Rep)> {
+    let r = match *i {
+        Load(_, r, _, _) | Store(r, _, _, _) | MulAdd(_, r, _, _, _) => r,
+        Inst::Bin(_, _, r, _, _) | Inst::Un(_, _, r, _) | Inst::Test(_, _, r, _, _) => r,
+        Inst::Trap(_, _, _, r, _, _) | Inst::Select(_, r, _, _, _) => r,
+        Inst::Cast(_, _, r, s, _) => {
+            return if is_vector(r) || is_vector(s) { Some((r, s)) } else { None }
+        },
+        _ => return None,
+    };
+    if is_vector(r) { Some((r, r)) } else { None }
+}
+
+fn is_vector(r: Rep) -> Bool {
+    r is Rep::Lanes(_, _) | Rep::Reals(_, _) | Rep::Truths(_, _)
+}
+
+// Whether the code of `f` has a vector to cut, or a call where one of the two does.
+fn needs(m: &Mir, f: Fun) -> Bool with Panic {
+    let by = knife(f);
+    by.cuts_call(m, f)
+        || f.code.of(&m.code).iter().any(
+            |i| if let Inst::Call(_, _, g, _) = *i {
+                let g = *m.funs.at(g);
+                by.cuts_call(m, g) || knife(g).cuts_call(m, g)
+            } else if let Some((r, s)) = held(i) {
+                by.cuts(r) || by.cuts(s)
+            } else {
+                false
+            },
+        )
+}
+
+// Has each function compiled for more than the baseline call, of those that work on vectors, one
+// compiled for as much: the same, or a copy.
+fn raise(m: &mut Mir) with Alloc, Panic {
+    if !m.funs.iter().any(|f| f.features != NONE) { return };
+    // Which work on vectors, or call one that does.
+    let works: BitSet<FunId> = BitSet::new();
+    let calls: Buf<(FunId, FunId)> = Buf::new();
+    for f in m.funs.ids() {
+        for i in m.funs.at(f).code.of(&m.code) {
+            if let Inst::Call(_, _, g, _) = *i {
+                calls.push((f, g))
+            } else if held(i).is_some() {
+                works.insert(f);
+            }
+        }
+    };
+    loop {
+        let more = false;
+        // A callee is mostly after its caller.
+        for &(f, g) in calls.iter().rev() {
+            if works.contains(g) && works.insert(f) { more = true }
+        };
+        if !more { break }
+    };
+    // Each copy, by what of and what for.
+    let made: Buf<(FunId, Features, FunId)> = Buf::new();
+    let left: Buf<FunId> = Buf::new();
+    for f in m.funs.ids() { if m.funs.at(f).features != NONE { left.push(f) } };
+    while let Some(f) = left.pop() {
+        let fun = *m.funs.at(f);
+        for k in fun.code.at..fun.code.at + fun.code.len {
+            let Inst::Call(v, u, g, run) = m.code[k] else { continue };
+            let callee = *m.funs.at(g);
+            if callee.features == fun.features || !fun.features.includes(callee.features) {
+                continue
+            };
+            // One the runtime has the address of stays what it is.
+            if !works.contains(g) || callee.cited || callee.inline is Some(InlineHint::Cold) {
+                continue
+            };
+            let known = made.iter().find(|x| x.0 == g && x.1 == fun.features).map(|x| x.2);
+            let own = known ?? {
+                let copy = copied(m, callee, fun.features);
+                let own = m.funs.push(copy);
+                made.push((g, fun.features, own));
+                works.insert(own);
+                left.push(own);
+                own
+            };
+            m.code[k] = Inst::Call(v, u, own, run)
+        }
+    }
+}
+
+// `f` with code of its own, compiled for `features`.
+fn copied(m: &mut Mir, f: Fun, features: Features) -> Fun with Alloc, Panic {
+    let at = m.code.len();
+    let row = m.row_of(f.code.at);
+    for k in f.code.at..f.code.at + f.code.len {
+        while row < m.places.len() && m.places[row].0 <= k {
+            let p = m.places[row].1;
+            m.places.push((m.code.len(), p));
+            row += 1
+        };
+        let i = m.code[k];
+        m.code.push(i)
+    };
+    Fun { code: Run { at, len: f.code.len }, features, ..f }
+}
+
+// `f` with its parameters and its result as they are cut.
+fn resigned(m: &mut Mir, f: Fun) -> Fun with Alloc, Panic {
+    let by = knife(f);
+    let (at, was) = (m.reps.len(), f.params);
+    let (own, frozen) = (0u64, 0u64);
+    for k in 0..was.len {
+        let r = m.reps[was.at + k];
+        let n = m.reps.len() - at;
+        let there = |of: u64| {
+            if k < 64 && n < 64 { (of >> u64::from(k) & 1) << u64::from(n) } else { 0 }
+        };
+        own |= there(f.own);
+        frozen |= there(f.frozen);
+        for _ in 0..by.count(r) { m.reps.push(by.piece(r)) }
+    };
+    let ret = f.ret;
+    if ret.is_some_and(|r| by.cuts(r)) {
+        let n = m.reps.len() - at;
+        // The caller made it for this alone.
+        if n < 64 { own |= 1 << u64::from(n) };
+        m.reps.push(Rep::Ptr);
+        ret = None
+    };
+    Fun { params: Run { at, len: m.reps.len() - at }, ret, own, frozen, ..f }
+}
+
+impl Pieces {
+    fn write(&mut self, m: &Mir, f: Fun, to: &mut Body) with Alloc, Panic {
+        self.a.read(m, f);
+        let by = knife(f);
+        self.by = by;
+        self.parts.clear();
+        self.of.clear();
+        self.of.resize(usize::from(self.a.regs), Whole);
+        self.params.clear();
+        let n = 0u32;
+        for &r in f.params.of(&m.reps) {
+            if !by.cuts(r) {
+                self.params.push((n, Whole));
+                n += 1;
+                continue
+            };
+            self.params.push((n, Row(self.parts.len())));
+            for _ in 0..by.count(r) {
+                self.parts.push(Val::Param(n));
+                n += 1
+            }
+        };
+        self.out = if f.ret.is_some_and(|r| by.cuts(r)) { Some(n) } else { None };
+        to.starts_as(&self.a);
+        let row = 0usize;
+        for k in 0..self.a.code.len() {
+            to.follow(&self.a.places, &mut row, k);
+            let i = self.a.code[k];
+            replace_each(&mut i, |v| self.renamed(v));
+            self.one(m, f, to, i)
+        }
+    }
+
+    // `v`, a parameter by where it is now.
+    fn renamed(&self, v: Val) -> Val with Panic {
+        if let Val::Param(n) = v {
+            let (at, is) = self.params[usize::from(n)];
+            // One that is cut is asked for by what it was.
+            if is is Whole { Val::Param(at) } else { Val::Param(n | CUT) }
+        } else {
+            v
+        }
+    }
+
+    // Piece `k` of `v`, an `r`; all of it where that is one.
+    fn part(&self, to: &mut Body, v: Val, r: Rep, k: usize) -> Val with Alloc, Panic {
+        if !self.by.cuts(r) { return v };
+        let at = match v {
+            Val::Reg(d) => self.of[usize::from(d.0)],
+            Val::Param(n) if CUT <= n => self.params[usize::from(n - CUT)].1,
+            _ => return Val::Undef,
+        };
+        match at {
+            Row(n) => self.parts[n + k],
+            Kept(s) => {
+                let at = self.by.past(to, Val::Slot(s), k);
+                load(to, self.by.piece(r), at)
+            },
+            Whole => Val::Undef,
+        }
+    }
+
+    // Has the pieces of `d`, an `r`, be what `f` makes of each; `d` itself where that is one.
+    fn each<F: Fn(&mut Body, Reg, usize)>(&mut self, to: &mut Body, d: Reg, r: Rep, f: F) with
+        F::E,
+        Alloc,
+        Panic,
+    {
+        if !self.by.cuts(r) { return f(to, d, 0) };
+        self.of[usize::from(d.0)] = Row(self.parts.len());
+        for k in 0..self.by.count(r) {
+            let e = to.reg();
+            self.parts.push(Val::Reg(e));
+            f(to, e, k)
+        }
+    }
+
+    fn one(&mut self, m: &Mir, f: Fun, to: &mut Body, i: Inst) with Alloc, Panic {
+        let by = self.by;
+        match i {
+            Load(d, r, p, align) if self.by.cuts(r) => {
+                let q = by.piece(r);
+                self.each(to, d, r, |to, e, k| {
+                    let at = by.past(to, p, k);
+                    to.put(Load(e, q, at, within(align)))
+                })
+            },
+            Store(r, v, p, align) if self.by.cuts(r) => for k in 0..self.by.count(r) {
+                let v = self.part(to, v, r, k);
+                let at = by.past(to, p, k);
+                to.put(Store(by.piece(r), v, at, within(align)))
+            },
+            Inst::Bin(d, o, r, a, b) if self.by.cuts(r) => {
+                let (made, q) = (if o is Madd | MaddSat { summed(r) } else { r }, by.piece(r));
+                let all: Buf<(Val, Val)> = Buf::new();
+                for k in 0..self.by.count(r) {
+                    // A table of 16 is read by all.
+                    let b = if o is Lookup16 { b } else { self.part(to, b, r, k) };
+                    all.push((self.part(to, a, r, k), b))
+                };
+                let o = if o is LookupWide && by.0 == PIECE { Lookup16 } else { o };
+                self.each(to, d, made, |to, e, k| to.put(Inst::Bin(e, o, q, all[k].0, all[k].1)))
+            },
+            Inst::Un(d, o, r, a) if self.by.cuts(r) => self.unary(to, d, o, r, a),
+            Inst::Test(d, o, r, a, b) if self.by.cuts(r) => {
+                let all = self.two(to, r, a, b);
+                self.each(
+                    to,
+                    d,
+                    truth(r),
+                    |to, e, k| to.put(Inst::Test(e, o, by.piece(r), all[k].0, all[k].1)),
+                )
+            },
+            Inst::Trap(d, past, o, r, a, b) if self.by.cuts(r) => {
+                let all = self.two(to, r, a, b);
+                let over: Buf<Reg> = Buf::new();
+                self.each(to, past, truth(r), |_, e, _| over.push(e));
+                self.each(
+                    to,
+                    d,
+                    r,
+                    |to, e, k| to.put(Inst::Trap(e, over[k], o, by.piece(r), all[k].0, all[k].1)),
+                )
+            },
+            Inst::Select(d, r, c, a, b) if self.by.cuts(r) => {
+                let all = self.two(to, r, a, b);
+                let masks: Buf<Val> = Buf::new();
+                for k in 0..self.by.count(r) { masks.push(self.part(to, c, truth(r), k)) };
+                self.each(
+                    to,
+                    d,
+                    r,
+                    |to, e, k| to.put(Inst::Select(e, by.piece(r), masks[k], all[k].0, all[k].1)),
+                )
+            },
+            MulAdd(d, r, a, b, c) if self.by.cuts(r) => {
+                let all = self.two(to, r, a, b);
+                let sums: Buf<Val> = Buf::new();
+                for k in 0..self.by.count(r) { sums.push(self.part(to, c, r, k)) };
+                self.each(
+                    to,
+                    d,
+                    r,
+                    |to, e, k| to.put(MulAdd(e, by.piece(r), all[k].0, all[k].1, sums[k])),
+                )
+            },
+            Inst::Cast(d, o, from, into, a) if self.by.cuts(from) || self.by.cuts(into) => {
+                self.convert(to, d, o, from, into, a)
+            },
+            Inst::Return(u, v) if self.out is Some(_) => {
+                if let (Some(n), Some(v), Some(r)) = (self.out, v, f.ret) {
+                    if !(v is Val::Undef) {
+                        for k in 0..self.by.count(r) {
+                            let v = self.part(to, v, r, k);
+                            let at = by.past(to, Val::Param(n), k);
+                            to.put(Store(by.piece(r), v, at, PIECE))
+                        }
+                    }
+                };
+                to.put(Inst::Return(u, None))
+            },
+            Inst::Call(v, u, g, run) => self.call(m, to, (v, u, g), run),
+            _ => {
+                let Some(run) = operands(&i) else {
+                    return to.push(i, &self.a.args, &self.a.cases)
+                };
+                self.row.clear();
+                for &v in run.of(&self.a.args) { self.row.push(self.renamed(v)) };
+                to.push(with_operands(i, Run { at: 0, len: run.len }), &self.row, &[])
+            },
+        }
+    }
+
+    // The pieces of `a` and of `b`, both an `r`.
+    fn two(&self, to: &mut Body, r: Rep, a: Val, b: Val) -> Buf<(Val, Val)> with Alloc, Panic {
+        let all: Buf<(Val, Val)> = Buf::new();
+        for k in 0..self.by.count(r) { all.push((self.part(to, a, r, k), self.part(to, b, r, k))) };
+        all
+    }
+
+    fn call(&mut self, m: &Mir, to: &mut Body, of: (Option<Reg>, Reg, FunId), run: Run) with
+        Alloc,
+        Panic,
+    {
+        let (v, u, g) = of;
+        let callee = *m.funs.at(g);
+        let (by, its) = (self.by, knife(callee));
+        let given: Buf<Val> = Buf::new();
+        for &v in run.of(&self.a.args), &r in callee.params.of(&m.reps) {
+            let v = self.renamed(v);
+            if by.piece(r) == its.piece(r) {
+                for k in 0..by.count(r) { given.push(self.part(to, v, r, k)) }
+                continue
+            };
+            // Compiled for another CPU it takes pieces of another size.
+            let s = Val::Slot(to.slot(bytes(r), PIECE));
+            self.keep(to, v, r, s);
+            for k in 0..its.count(r) {
+                let at = its.past(to, s, k);
+                given.push(load(to, its.piece(r), at))
+            }
+        };
+        let (d, answer) = (v, callee.ret);
+        let kept = if answer.is_some_and(|r| by.cuts(r) || its.cuts(r)) {
+            answer.map(|r| (to.slot(bytes(r), PIECE), r))
+        } else {
+            None
+        };
+        if let Some((s, r)) = kept {
+            if its.cuts(r) {
+                given.push(Val::Slot(s));
+                v = None
+            }
+        };
+        to.push(Inst::Call(v, u, g, Run { at: 0, len: given.len() }), &given, &[]);
+        let (Some((s, r)), Some(d)) = (kept, d) else { return };
+        if !its.cuts(r) { to.put(Store(r, Val::Reg(d), Val::Slot(s), PIECE)) };
+        if by.cuts(r) {
+            self.of[usize::from(d.0)] = Kept(s)
+        } else {
+            to.put(Load(d, r, Val::Slot(s), PIECE))
+        }
+    }
+
+    // Writes `v`, an `r`, to `p` by its pieces.
+    fn keep(&self, to: &mut Body, v: Val, r: Rep, p: Val) with Alloc, Panic {
+        for k in 0..self.by.count(r) {
+            let v = self.part(to, v, r, k);
+            let at = self.by.past(to, p, k);
+            to.put(Store(self.by.piece(r), v, at, PIECE))
+        }
+    }
+
+    fn unary(&mut self, to: &mut Body, d: Reg, o: Un, r: Rep, a: Val) with Alloc, Panic {
+        let (n, q) = (self.by.count(r), self.by.piece(r));
+        if o is Splat {
+            // The same one for all.
+            let e = to.reg();
+            to.put(Inst::Un(e, o, q, a));
+            self.of[usize::from(d.0)] = Row(self.parts.len());
+            for _ in 0..n { self.parts.push(Val::Reg(e)) }
+            return
+        };
+        let all: Buf<Val> = Buf::new();
+        for k in 0..n { all.push(self.part(to, a, r, k)) };
+        match o {
+            LaneBits => {
+                let (each, _) = shape(q);
+                let bits: Option<Val> = None;
+                for k in 0..n {
+                    let e = to.reg();
+                    to.put(Inst::Un(e, o, q, all[k]));
+                    let by = Val::Bits(u64::from(each) * u64::from(k));
+                    let v = if k == 0 { Val::Reg(e) } else { bin(to, Shl, I64, Val::Reg(e), by) };
+                    bits = Some(if let Some(w) = bits { bin(to, Bin::Or, I64, w, v) } else { v })
+                };
+                to.put(Inst::Cast(d, Same, I64, I64, bits ?? Val::Bits(0)))
+            },
+            _ if combines(o) => {
+                // Each with the one half as many on, as the lanes of one are.
+                while 1 < all.len() {
+                    let half = all.len() / 2;
+                    for k in 0..half { all[k] = combined(to, o, q, all[k], all[k + half]) };
+                    all.truncate(half)
+                };
+                to.put(Inst::Un(d, o, q, all[0]))
+            },
+            _ => self.each(to, d, r, |to, e, k| {
+                let from = if o is Reverse { n - 1 - k } else { k };
+                to.put(Inst::Un(e, o, q, all[from]))
+            }),
+        }
+    }
+
+    // `d`, an `into`, of the lanes of `a`, a `from`, by as many at once as a piece of the wider of the
+    // two has.
+    fn convert(&mut self, to: &mut Body, d: Reg, o: Cast, from: Rep, into: Rep, a: Val) with
+        Alloc,
+        Panic,
+    {
+        let by = self.by;
+        if bytes(from) == bytes(into) {
+            let all: Buf<Val> = Buf::new();
+            for k in 0..self.by.count(from) { all.push(self.part(to, a, from, k)) };
+            return self.each(
+                to,
+                d,
+                into,
+                |to, e, k| to.put(Inst::Cast(e, o, by.piece(from), by.piece(into), all[k])),
+            )
+        };
+        let ((n, v), (_, w)) = (shape(from), shape(into));
+        let each = (by.0 * 8).wrap::<u32>() / max(v, w);
+        let (x, y) = (lanes_of(from, each), lanes_of(into, each));
+        let turns = usize::from(n / each);
+        let all: Buf<Val> = Buf::new();
+        if bytes(x) == by.0 {
+            for k in 0..turns { all.push(self.part(to, a, from, k)) }
+        } else {
+            let s = Val::Slot(to.slot(bytes(from), PIECE));
+            self.keep(to, a, from, s);
+            for k in 0..turns {
+                let at = beyond(to, s, u64::from(k) * bytes(x));
+                all.push(load(to, x, at))
+            }
+        };
+        if bytes(y) == by.0 {
+            return self.each(to, d, into, |to, e, k| to.put(Inst::Cast(e, o, x, y, all[k])))
+        };
+        let s = to.slot(bytes(into), PIECE);
+        for k in 0..turns {
+            let e = to.reg();
+            to.put(Inst::Cast(e, o, x, y, all[k]));
+            let at = beyond(to, Val::Slot(s), u64::from(k) * bytes(y));
+            to.put(Store(y, Val::Reg(e), at, 1))
+        };
+        self.each(to, d, into, |to, e, k| {
+            let at = by.past(to, Val::Slot(s), k);
+            to.put(Load(e, by.piece(into), at, 1))
+        })
+    }
+}
+
+// What the number of a parameter that is cut has until its pieces are asked for.
+const CUT: u32 = 0x8000_0000;
+
+// What `Madd` of two `r` answers.
+fn summed(r: Rep) -> Rep {
+    let (n, w) = shape(r);
+    Rep::Lanes(n / 2, w *% 2)
+}
+
+fn within(align: u64) -> u64 {
+    if PIECE < align { PIECE } else { align }
+}
+
+fn bin(to: &mut Body, o: Bin, r: Rep, a: Val, b: Val) -> Val with Alloc, Panic {
+    let d = to.reg();
+    to.put(Inst::Bin(d, o, r, a, b));
+    Val::Reg(d)
+}
+
+fn load(to: &mut Body, r: Rep, p: Val) -> Val with Alloc, Panic {
+    let d = to.reg();
+    to.put(Load(d, r, p, 1));
+    Val::Reg(d)
+}
+
+// The address `at` bytes past `p`.
+fn beyond(to: &mut Body, p: Val, at: u64) -> Val with Alloc, Panic {
+    if at == 0 { return p };
+    let d = to.reg();
+    to.put(Within(d, p, Val::Bits(at), 1));
+    Val::Reg(d)
+}
+
+// Whether `o` makes one scalar of the lanes.
+fn combines(o: Un) -> Bool {
+    o is AnyLane
+        | AllLanes
+        | ReduceAdd
+        | ReduceAnd
+        | ReduceOr
+        | ReduceXor
+        | ReduceMinS
+        | ReduceMinU
+        | ReduceMaxS
+        | ReduceMaxU
+        | ReduceFAdd
+        | ReduceFMin
+        | ReduceFMax
+}
+
+// Each lane of `a` and that of `b` as `o` combines them.
+fn combined(to: &mut Body, o: Un, r: Rep, a: Val, b: Val) -> Val with Alloc, Panic {
+    let by = match o {
+        AnyLane | ReduceOr => Bin::Or,
+        AllLanes | ReduceAnd => Bin::And,
+        ReduceXor => Bin::Xor,
+        ReduceFAdd => FAdd,
+        ReduceFMin => FMin,
+        ReduceFMax => FMax,
+        ReduceAdd => Bin::Add,
+        _ => {
+            let (asks, x, y) = match o {
+                ReduceMinS => (LtS, a, b),
+                ReduceMinU => (LtU, a, b),
+                ReduceMaxS => (LtS, b, a),
+                _ => (LtU, b, a),
+            };
+            let (c, d) = (to.reg(), to.reg());
+            to.put(Inst::Test(c, asks, r, x, y));
+            to.put(Inst::Select(d, r, Val::Reg(c), a, b));
+            return Val::Reg(d)
+        },
+    };
+    bin(to, by, r, a, b)
+}

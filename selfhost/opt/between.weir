@@ -1,0 +1,163 @@
+// Has two questions, one after the other, whether a number is at least one constant and at most
+// another be one: less the first, as a number without a sign, it is at most what lies between them.
+// Both ways out go to the same place, or the two are left as they are.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use native::mir::{Bin, Inst, Label, Reg, Rep, Test, Val, written};
+use opt::blocks::{Blocks};
+use opt::body::{Body, each_operand};
+use opt::fold::{low};
+
+const NONE: usize = 0xFFFF_FFFF;
+
+// The numbers `of`, an `r`, may be: those from `least` to `most`, counted from the lowest that there
+// is, with a sign or without.
+struct Span: forget copy {
+    of: Val,
+    rep: Rep,
+    signed: Bool,
+    least: u64,
+    most: u64,
+}
+
+// Block `next` is asked with the one before it: whether `span`, and where to then, and else.
+struct Joined: forget copy {
+    next: usize,
+    span: Span,
+    yes: Label,
+    no: Label,
+}
+
+// Writes `a`, which is in order and whose blocks are `blocks`, to `to` with such questions made one;
+// `false` where there are none and nothing is written.
+pub fn between(a: &Body, to: &mut Body, blocks: &Blocks) -> Bool with Alloc, Panic {
+    // A block that but asks once more, after one that asks.
+    let some = (0..blocks.count()).iter().any(|b| {
+        blocks.is_lone(b)
+            && blocks.end(b) - blocks.start(b) == 3
+            && a.code[blocks.start(b) + 1] is Inst::Test(_, LtU | LeU | LtS | LeS, _, _, _)
+    });
+    if !some { return false };
+    let by: Buf<usize> = Buf::new();
+    by.resize(usize::from(a.regs), NONE);
+    for i in &a.code, k in 0usize.. { if let Some(r) = written(i).0 { by[usize::from(r.0)] = k } };
+    let all: Buf<(usize, Joined)> = Buf::new();
+    let gone: Buf<Bool> = Buf::new();
+    gone.resize(blocks.count(), false);
+    for b in 0..blocks.count() {
+        if gone[b] { continue };
+        let j = joined(a, blocks, &by, b) ?? continue;
+        if j.next <= b { continue };
+        gone[j.next] = true;
+        all.push((b, j))
+    };
+    if all.is_empty() { return false };
+    to.starts_as(a);
+    let (row, n) = (0usize, 0usize);
+    for b in 0..blocks.count() {
+        let last = blocks.end(b) - 1;
+        for k in blocks.start(b)..last + 1 {
+            to.follow(&a.places, &mut row, k);
+            if gone[b] || k == last && n < all.len() && all[n].0 == b { continue };
+            to.push(a.code[k], &a.args, &a.cases)
+        };
+        if n < all.len() && all[n].0 == b {
+            let j = all[n].1;
+            let Span { of, rep, .. } = j.span;
+            let w = width(rep);
+            // Counted from the lowest, the lowest itself is half of all of them where there is a sign.
+            let first = if j.span.signed { j.span.least ^ 1 << (w - 1) } else { j.span.least };
+            let (less, asks) = (to.reg(), to.reg());
+            to.put(Inst::Bin(less, Bin::Sub, rep, of, Val::Bits(low(first, w))));
+            to.put(
+                Inst::Test(asks, LeU, rep, Val::Reg(less), Val::Bits(j.span.most - j.span.least)),
+            );
+            to.put(Branch(Val::Reg(asks), j.yes, j.no));
+            n += 1
+        }
+    };
+    true
+}
+
+fn width(r: Rep) -> u64 {
+    match r {
+        I8 => 8,
+        I16 => 16,
+        I32 => 32,
+        _ => 64,
+    }
+}
+
+// What block `b` asks together with the one it goes on to.
+fn joined(a: &Body, blocks: &Blocks, by: &[usize], b: usize) -> Option<Joined> with Panic {
+    let Branch(c, x, y) = a.code[blocks.end(b) - 1] else { return None };
+    for (on, out, goes) in [(x, y, true), (y, x, false)] {
+        let next = blocks.block(on);
+        // It does nothing but ask, and is come to from here alone.
+        if next == b || !blocks.is_lone(next) || blocks.end(next) - blocks.start(next) != 3 {
+            continue
+        };
+        let k = blocks.start(next) + 1;
+        let (Inst::Test(d, _, _, _, _), Branch(Val::Reg(e), p, q)) = (a.code[k], a.code[k + 1]) else {
+            continue
+        };
+        if d != e || (p == out) == (q == out) { continue };
+        let Val::Reg(c) = c else { return None };
+        if by[usize::from(c.0)] == NONE { return None };
+        let one = span(a.code[by[usize::from(c.0)]], goes)?;
+        let other = span(a.code[k], q == out) ?? continue;
+        if one.of != other.of || one.rep != other.rep || one.signed != other.signed { continue };
+        let (least, most) = (max(one.least, other.least), min(one.most, other.most));
+        // One that says all is one question already, and one of none is `simplify`'s.
+        let all = low(u64::MAX, width(one.rep));
+        if most < least || least == 0 || most == all { continue };
+        // All of the body is gone through for that.
+        if uses(a, d) != 1 { continue };
+        let yes = if q == out { p } else { q };
+        return Some(Joined { next, span: Span { least, most, ..one }, yes, no: out })
+    }
+    None
+}
+
+// What a number is where the comparison `i` of it to a constant is `goes`.
+fn span(i: Inst, goes: Bool) -> Option<Span> with Panic {
+    let Inst::Test(_, o, rep, x, y) = i else { return None };
+    if !(rep is I8 | I16 | I32 | I64) || !(o is LtU | LeU | LtS | LeS) { return None };
+    let w = width(rep);
+    let all = low(u64::MAX, w);
+    let sign = o is LtS | LeS;
+    let place = |n: u64| if sign { low(n, w) ^ 1 << (w - 1) } else { low(n, w) };
+    let equal = o is LeU | LeS;
+    let (of, least, most) = match (x, y) {
+        (Val::Reg(_) | Val::Param(_), Val::Bits(n)) => {
+            let n = place(n);
+            // At most `n`, or one less.
+            if goes {
+                if !equal && n == 0 { return None };
+                (x, 0, if equal { n } else { n - 1 })
+            } else {
+                if equal && n == all { return None };
+                (x, if equal { n + 1 } else { n }, all)
+            }
+        },
+        (Val::Bits(n), Val::Reg(_) | Val::Param(_)) => {
+            let n = place(n);
+            if goes {
+                if !equal && n == all { return None };
+                (y, if equal { n } else { n + 1 }, all)
+            } else {
+                if equal && n == 0 { return None };
+                (y, 0, if equal { n - 1 } else { n })
+            }
+        },
+        _ => return None,
+    };
+    Some(Span { of, rep, signed: sign, least, most })
+}
+
+// How many read `r`.
+fn uses(a: &Body, r: Reg) -> usize with Panic {
+    let n = 0usize;
+    for i in &a.code { each_operand(i, &a.args, |v| { if v == Val::Reg(r) { n += 1 } }) };
+    n
+}

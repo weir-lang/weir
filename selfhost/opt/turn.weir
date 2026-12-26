@@ -105,7 +105,7 @@ impl Turns {
         let count = self.blocks.count();
         let row = 0usize;
         for b in 0..count {
-            for k in self.blocks.start(b)..self.end(a, b) {
+            for k in self.blocks.start(b)..self.blocks.end(b) {
                 to.follow(&a.places, &mut row, k);
                 self.one(a, to, a.code[k], b)
             };
@@ -122,23 +122,14 @@ impl Turns {
         true
     }
 
-    // The instruction past the last of `b`.
-    fn end(&self, a: &Body, b: usize) -> usize with Panic {
-        if b + 1 < self.blocks.count() { self.blocks.start(b + 1) } else { a.code.len() }
-    }
-
     fn name(&self, a: &Body, b: usize) -> Label with Panic {
-        if let Inst::Label(l) = a.code[self.blocks.start(b)] {
-            l
-        } else {
-            Panic.panic("a block's label")
-        }
+        a.label_at(self.blocks.start(b))
     }
 
     // Notes the loop `l`, if it is to be turned.
     fn find(&mut self, a: &Body, to: &mut Body, l: Loop) with Alloc, Panic {
         let inside = |b: usize| l.head <= b <= l.last;
-        let (start, end) = (self.blocks.start(l.head) + 1, self.end(a, l.head) - 1);
+        let (start, end) = (self.blocks.start(l.head) + 1, self.blocks.end(l.head) - 1);
         if end - start > MOST { return };
         let Branch(c, x, y) = a.code[end] else { return };
         let (x, y) = (self.blocks.block(x), self.blocks.block(y));
@@ -152,9 +143,9 @@ impl Turns {
         if on == l.head || !self.blocks.is_lone(on) { return };
         let holds = on == x;
         // An index out of bounds is no way a loop ends.
-        if a.code[self.end(a, out) - 1] is Inst::Unreachable { return };
+        if a.code[self.blocks.end(out) - 1] is Inst::Unreachable { return };
         // One that asks at its end already.
-        if let Branch(_, p, q) = a.code[self.end(a, l.last) - 1] {
+        if let Branch(_, p, q) = a.code[self.blocks.end(l.last) - 1] {
             if !inside(self.blocks.block(p)) || !inside(self.blocks.block(q)) { return }
         };
         for k in start..end { if held(&a.code[k]).is_none() { return } };
@@ -218,7 +209,7 @@ impl Turns {
 
     // Whether the loop `l` may write to memory that is no slot by its name.
     fn writes(&self, a: &Body, l: Loop) -> Bool with Panic {
-        a.code[self.blocks.start(l.head)..self.end(a, l.last)].iter().any(
+        a.code[self.blocks.start(l.head)..self.blocks.end(l.last)].iter().any(
             |i| match *i {
                 Store(_, _, p, _) => !(p is Val::Slot(_)),
                 _ => !is_pure(i) && !ends(i) && !(i is Inst::Label(_)),
@@ -407,7 +398,7 @@ impl Turns {
         let t = self.turns[k];
         let h = t.is.head;
         to.put(Inst::Label(t.again));
-        for k in self.blocks.start(h) + 1..self.end(a, h) {
+        for k in self.blocks.start(h) + 1..self.blocks.end(h) {
             let i = a.code[k];
             self.fetch(to, i, &[], h);
             replace_each(&mut i, |v| {

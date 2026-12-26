@@ -1,0 +1,103 @@
+// Has a number of a loop that is too long to be part of an instruction be in a variable through it,
+// where it would be put in a register again at each turn.
+use std::buf::{Buf};
+use native::mir::{Inst, Slot, Val};
+use opt::blocks::{Blocks};
+use opt::body::{Body, replace_each};
+use opt::keep::{is_quiet};
+
+// The most of them in one loop: each takes a register, or a load.
+const MOST: usize = 4;
+
+// The number `n` of the loop from `head` to `last`, which block `from` enters, and its variable.
+struct Number: forget copy {
+    head: usize,
+    last: usize,
+    from: usize,
+    n: u64,
+    slot: Slot,
+}
+
+pub struct Numbers {
+    blocks: Blocks,
+    found: Buf<Number>,
+}
+
+impl Numbers {
+    pub fn new() -> Numbers with Alloc {
+        Numbers { blocks: Blocks::new(), found: Buf::new() }
+    }
+
+    // Writes `a`, which is in order, to `to` with such numbers in variables; `false` where there is
+    // none and nothing is written.
+    pub fn write(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
+        if !a.code.iter().any(|i| long(i) is Some(_)) { return false };
+        self.blocks.read(a);
+        if self.blocks.loops.is_empty() || !self.blocks.plain { return false };
+        self.found.clear();
+        for k in 0..self.blocks.loops.len() {
+            let l = self.blocks.loops[k];
+            // Around another, or a call, too much is to be in registers already.
+            if self.blocks.loops.iter().any(|m| m.outer == Some(k)) { continue };
+            let from = self.blocks.above(l.head);
+            if !self.blocks.enters(l.head, from) || !is_quiet(a, &self.blocks, l) { continue };
+            let first = self.found.len();
+            for i in &a.code[self.blocks.start(l.head)..self.blocks.end(l.last)] {
+                let n = long(i) ?? continue;
+                if self.found[first..].iter().any(|x| x.n == n) { continue };
+                if self.found.len() - first == MOST { break };
+                self.found.push(Number { head: l.head, last: l.last, from, n, slot: Slot(0) })
+            }
+        };
+        if self.found.is_empty() { return false };
+        to.starts_as(a);
+        for x in &mut self.found { x.slot = to.slot(8, 8) };
+        // What each is in the loop being written.
+        let now: Buf<(u64, Val)> = Buf::new();
+        let row = 0usize;
+        for b in 0..self.blocks.count() {
+            let end = self.blocks.end(b) - 1;
+            // A comparison right before the branch it is for stays there.
+            let asks = 0 < end && a.code[end - 1] is Inst::Test(_, _, _, _, _);
+            let sets = if asks { end - 1 } else { end };
+            for k in self.blocks.start(b)..end + 1 {
+                to.follow(&a.places, &mut row, k);
+                if k == sets {
+                    for x in &self.found {
+                        if x.from == b { to.put(Store(I64, Val::Bits(x.n), Val::Slot(x.slot), 8)) }
+                    }
+                };
+                let i = a.code[k];
+                if let Some(n) = long(&i) {
+                    if let Some(d) = now.iter().find(|x| x.0 == n) {
+                        let is = d.1;
+                        replace_each(&mut i, |v| if v == Val::Bits(n) { is } else { v })
+                    }
+                };
+                to.push(i, &a.args, &a.cases);
+                if k != self.blocks.start(b) { continue };
+                if self.found.iter().any(|x| x.head == b) { now.clear() };
+                for x in &self.found {
+                    if x.head != b { continue };
+                    let d = to.reg();
+                    to.put(Load(d, I64, Val::Slot(x.slot), 8));
+                    now.push((x.n, Val::Reg(d)))
+                }
+            };
+            if self.found.iter().any(|x| x.last == b) { now.clear() }
+        }
+        true
+    }
+}
+
+// The number of 8 bytes that `i` has for an operand, where its instruction holds 4 alone.
+fn long(i: &Inst) -> Option<u64> {
+    let v = match *i {
+        Inst::Bin(_, o, I64, _, v) if !(o is DivS | DivU | RemS | RemU) => v,
+        Inst::Test(_, _, I64, _, v) => v,
+        _ => return None,
+    };
+    let Val::Bits(n) = v else { return None };
+    let k = n.wrap::<i64>();
+    if -0x8000_0000 <= k < 0x8000_0000 { None } else { Some(n) }
+}

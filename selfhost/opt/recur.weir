@@ -1,0 +1,278 @@
+// Has a loop that only computes the next numbers of some variables from the last, by sums and by
+// products with constants, do `AHEAD` turns at once: what comes of that many is such a sum again,
+// whose constants are known, and none of its products waits for another.
+//
+// The loop counts up by 1 to a number it does not change. The few turns that remain are its own.
+use std::buf::{Buf};
+use native::mir::{Bin, Inst, Label, Reg, Slot, Test, Val};
+use opt::blocks::{Blocks};
+use opt::body::{Body, each_operand, redirect};
+
+const AHEAD: u64 = 8;
+
+// How many variables it may have, and instructions.
+const VARS: usize = 3;
+const LONG: usize = 24;
+
+// So many times each variable's number as a turn began, and past those a constant.
+struct Sum([u64; VARS + 1]): forget copy;
+
+impl Sum {
+    fn constant(n: u64) -> Sum {
+        let all = [0u64; VARS + 1];
+        all[VARS] = n;
+        Sum(all)
+    }
+
+    // The number of variable `k`.
+    fn of(k: usize) -> Sum with Panic {
+        let all = [0u64; VARS + 1];
+        all[k] = 1;
+        Sum(all)
+    }
+
+    fn add(self, o: Sum) -> Sum {
+        let all = self.0;
+        for k in 0..VARS + 1 { all[k] = all[k] +% o.0[k] };
+        Sum(all)
+    }
+
+    fn is(self, o: Sum) -> Bool {
+        &self.0[..] == &o.0[..]
+    }
+
+    fn times(self, n: u64) -> Sum {
+        let all = self.0;
+        for k in 0..VARS + 1 { all[k] = all[k] *% n };
+        Sum(all)
+    }
+
+    // The constant it is, if it is one.
+    fn known(self) -> Option<u64> {
+        for k in 0..VARS { if self.0[k] != 0 { return None } };
+        Some(self.0[VARS])
+    }
+
+    // It of what `from` says the variables are.
+    fn after(self, from: [Sum; VARS]) -> Sum {
+        let sum = Sum::constant(self.0[VARS]);
+        for k in 0..VARS { sum = sum.add(from[k].times(self.0[k])) };
+        sum
+    }
+}
+
+// A loop to do so: its block, its variables, what each is after a turn, the one it counts by, how far
+// and how that is asked, and where it goes then.
+struct Found: forget copy {
+    block: usize,
+    vars: [Slot; VARS],
+    count: usize,
+    next: [Sum; VARS],
+    by: usize,
+    until: Val,
+    test: Test,
+    out: Label,
+}
+
+pub struct Recur {
+    blocks: Blocks,
+    // What each register of the loop looked at is.
+    sums: Buf<(Reg, Sum)>,
+}
+
+impl Recur {
+    pub fn new() -> Recur with Alloc {
+        Recur { blocks: Blocks::new(), sums: Buf::new() }
+    }
+
+    // Writes `a` to `to` with such turns before those of each such loop; `false` where there is none
+    // and nothing is written.
+    pub fn write(&mut self, a: &Body, to: &mut Body, all: &mut Blocks) -> Bool with Alloc, Panic {
+        if all.loops.is_empty() || !all.plain { return false };
+        swap(&mut self.blocks, all);
+        let does = self.does(a, to);
+        swap(&mut self.blocks, all);
+        does
+    }
+
+    fn does(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
+        let some = false;
+        for k in 0..self.blocks.loops.len() {
+            let l = self.blocks.loops[k];
+            if l.head != l.last { continue };
+            let Some(f) = self.find(a, l.head) else { continue };
+            if !some {
+                to.starts_as(a);
+                let row = 0usize;
+                for &i in &a.code, k in 0.. {
+                    to.follow(&a.places, &mut row, k);
+                    to.push(i, &a.args, &a.cases)
+                };
+                some = true
+            };
+            self.turns(a, to, f)
+        };
+        some
+    }
+
+    fn sum(&self, v: Val) -> Option<Sum> {
+        match v {
+            Val::Bits(n) => Some(Sum::constant(n)),
+            Val::Reg(r) => self.sums.iter().find(|s| s.0 == r).map(|s| s.1),
+            _ => None,
+        }
+    }
+
+    // The loop that is block `b`, if it is one.
+    fn find(&mut self, a: &Body, b: usize) -> Option<Found> with Alloc, Panic {
+        let (start, end) = (self.blocks.start(b) + 1, self.blocks.end(b) - 1);
+        if LONG < end - start { return None };
+        let Branch(Val::Reg(asks), x, out) = a.code[end] else { return None };
+        if self.blocks.block(x) != b || self.blocks.block(out) == b { return None };
+        self.sums.clear();
+        let vars = [Slot(0); VARS];
+        let (count, next) = (0usize, [Sum::constant(0); VARS]);
+        let set = [false; VARS];
+        let end_of: Option<(Test, Sum, Val)> = None;
+        for i in &a.code[start..end] {
+            match *i {
+                Load(d, I64, Val::Slot(s), _) => {
+                    // Each is loaded once, before it is stored.
+                    if VARS == count || vars[..count].iter().any(|v| *v == s) { return None };
+                    vars[count] = s;
+                    next[count] = Sum::of(count);
+                    self.sums.push((d, Sum::of(count)));
+                    count += 1
+                },
+                Store(I64, v, Val::Slot(s), _) => {
+                    let k = vars[..count].iter().position(|v| *v == s)?;
+                    if set[k] { return None };
+                    set[k] = true;
+                    next[k] = self.sum(v)?
+                },
+                Inst::Bin(d, o, I64, x, y) => {
+                    let (x, y) = (self.sum(x)?, self.sum(y)?);
+                    let is = match o {
+                        Bin::Add | FitAddS | FitAddU => x.add(y),
+                        Bin::Sub | FitSubS | FitSubU => x.add(y.times(u64::MAX)),
+                        Bin::Mul | FitMulS | FitMulU => if let Some(n) = y.known() {
+                            x.times(n)
+                        } else {
+                            y.times(x.known()?)
+                        },
+                        Shl => x.times(1 << (y.known()? & 63)),
+                        _ => return None,
+                    };
+                    self.sums.push((d, is))
+                },
+                Inst::Test(d, o, I64, x, y) if d == asks && o is LtS | LtU => {
+                    end_of = Some((o, self.sum(x)?, y))
+                },
+                _ => return None,
+            }
+        };
+        let (test, at, until) = end_of?;
+        let by = (0..count).iter().find(
+            |k| next[*k].is(at) && at.is(Sum::of(*k).add(Sum::constant(1))),
+        )?;
+        // What only counts is as well done a turn at a time, and by `opt::sums` at once.
+        let grows = (0..count).iter().any(|k| next[k].0[k] > 1);
+        if !grows || self.sum(until).is_some_and(|s| s.known().is_none()) { return None };
+        for k in 0..count { if !self.blocks.is_variable(vars[k], I64) { return None } };
+        let seen = false;
+        for i in &a.code, k in 0usize.. {
+            if start <= k <= end { continue };
+            each_operand(
+                i,
+                &a.args,
+                |v| if let Val::Reg(r) = v {
+                    seen |= self.sums.iter().any(|s| s.0 == r) || r == asks
+                },
+            )
+        };
+        if seen { return None };
+        Some(Found { block: b, vars, count, next, by, until, test, out })
+    }
+
+    // Writes those turns of `f` to `to`, which has the body `a`, and has what enters the loop go there.
+    fn turns(&self, a: &Body, to: &mut Body, f: Found) with Alloc, Panic {
+        let head = a.label_at(self.blocks.start(f.block));
+        let (enter, turn, rest) = (to.label(), to.label(), to.label());
+        let (start, end) = (self.blocks.start(f.block), self.blocks.end(f.block));
+        for k in 0..to.code.len() {
+            if start <= k < end { continue };
+            redirect(&mut to.code[k], |l| if l == head { enter } else { l });
+            if let Switch(_, _, run, _) = to.code[k] {
+                for c in &mut to.cases[run.at..run.at + run.len] {
+                    if c.to == head { c.to = enter }
+                }
+            }
+        };
+        let next = f.next;
+        let n = 1u64;
+        while n < AHEAD {
+            let twice = next;
+            for k in 0..f.count { twice[k] = next[k].after(next) };
+            next = twice;
+            n *= 2
+        };
+        let row = a.places.partition_point(|&(k, _)| k <= start);
+        if 0 < row { to.place = a.places[row - 1].1 };
+        let by = Val::Slot(f.vars[f.by]);
+        // Whether there are turns enough, from the number `now` on.
+        let enough = |now: Val| {
+            let (some, left, many) = (to.reg(), to.reg(), to.reg());
+            to.put(Inst::Test(some, f.test, I64, now, f.until));
+            to.put(Inst::Bin(left, Bin::Sub, I64, f.until, now));
+            to.put(Inst::Test(many, LtU, I64, Val::Bits(AHEAD), Val::Reg(left)));
+            let both = to.reg();
+            to.put(Inst::Bin(both, Bin::And, I1, Val::Reg(some), Val::Reg(many)));
+            Val::Reg(both)
+        };
+        to.put(Inst::Label(enter));
+        let now = to.reg();
+        to.put(Load(now, I64, by, 8));
+        let c = enough(Val::Reg(now));
+        to.put(Branch(c, turn, head));
+        to.put(Inst::Label(turn));
+        let was: Buf<Val> = Buf::new();
+        for k in 0..f.count {
+            let d = to.reg();
+            to.put(Load(d, I64, Val::Slot(f.vars[k]), 8));
+            was.push(Val::Reg(d))
+        };
+        let is: Buf<Val> = Buf::new();
+        for k in 0..f.count { is.push(made(to, next[k], &was)) };
+        for k in 0..f.count { to.put(Store(I64, is[k], Val::Slot(f.vars[k]), 8)) };
+        // One turn at least is left to the loop.
+        let (left, many) = (to.reg(), to.reg());
+        to.put(Inst::Bin(left, Bin::Sub, I64, f.until, is[f.by]));
+        to.put(Inst::Test(many, LtU, I64, Val::Bits(AHEAD), Val::Reg(left)));
+        to.put(Branch(Val::Reg(many), turn, rest));
+        to.put(Inst::Label(rest));
+        to.put(Jump(head))
+    }
+}
+
+// The sum `s` of `was`.
+fn made(to: &mut Body, s: Sum, was: &[Val]) -> Val with Alloc, Panic {
+    let sum: Option<Val> = None;
+    for k in 0..was.len() {
+        let n = s.0[k];
+        if n == 0 { continue };
+        let part = if n == 1 { was[k] } else { bin(to, Bin::Mul, was[k], Val::Bits(n)) };
+        sum = Some(if let Some(v) = sum { bin(to, Bin::Add, v, part) } else { part })
+    };
+    let n = Val::Bits(s.0[VARS]);
+    match sum {
+        Some(v) if s.0[VARS] == 0 => v,
+        Some(v) => bin(to, Bin::Add, v, n),
+        None => n,
+    }
+}
+
+fn bin(to: &mut Body, o: Bin, a: Val, b: Val) -> Val with Alloc, Panic {
+    let d = to.reg();
+    to.put(Inst::Bin(d, o, I64, a, b));
+    Val::Reg(d)
+}

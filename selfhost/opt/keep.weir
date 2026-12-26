@@ -1,0 +1,231 @@
+// Has memory that a loop stores to at each turn be a variable through it, loaded before it and stored
+// where the loop is left: a count kept in a struct whose address others have.
+//
+// It is one place, whose address no turn changes, and nothing the loop does may read or write it
+// but by that address: it calls nothing.
+use std::buf::{Buf};
+use native::mir::{Fun, Inst, Label, Rep, Slot, Val, bytes, ends};
+use opt::blocks::{Blocks, Loop};
+use opt::body::{Body, is_pure, is_scalar, redirect};
+use opt::effects::{Effects};
+use opt::memory::{spares};
+use opt::survey::{ALL, Survey};
+
+// The most ways out of a loop, each of which stores it.
+const WAYS: usize = 2;
+
+// The place `at` bytes past `base` that the loop from `head` to `last` keeps, an `r`, and the variable
+// it is there.
+struct Kept: forget copy {
+    head: usize,
+    last: usize,
+    base: Val,
+    at: u64,
+    rep: Rep,
+    align: u64,
+    slot: Slot,
+}
+
+pub struct Keep {
+    blocks: Blocks,
+    survey: Survey,
+    kept: Buf<Kept>,
+    // The new blocks between the loops and what they go to.
+    outs: Buf<(Label, Label, Kept)>,
+}
+
+impl Keep {
+    pub fn new() -> Keep with Alloc {
+        Keep { blocks: Blocks::new(), survey: Survey::new(), kept: Buf::new(), outs: Buf::new() }
+    }
+
+    // Writes `a`, the code of `of`, which is in order, to `to` with such memory in variables; `false`
+    // where there is none and nothing is written.
+    pub fn write(
+        &mut self,
+        a: &Body,
+        to: &mut Body,
+        all: &mut Blocks,
+        calls: &Effects,
+        of: Fun,
+    ) -> Bool with Alloc, Panic {
+        if all.loops.is_empty() || !all.plain { return false };
+        swap(&mut self.blocks, all);
+        let does = self.does(a, to, calls, of);
+        swap(&mut self.blocks, all);
+        does
+    }
+
+    fn does(&mut self, a: &Body, to: &mut Body, calls: &Effects, of: Fun) -> Bool with
+        Alloc,
+        Panic,
+    {
+        self.kept.clear();
+        let read = false;
+        for k in 0..self.blocks.loops.len() {
+            let l = self.blocks.loops[k];
+            // The inner ones alone, which have a block before them.
+            if self.blocks.loops.iter().any(|m| m.outer == Some(k)) { continue };
+            let p = self.blocks.above(l.head);
+            if !(a.code[self.blocks.end(p) - 1] is Jump(_)) || !is_quiet(a, &self.blocks, l) {
+                continue
+            };
+            if !read {
+                self.survey.read(a, &self.blocks, calls, of);
+                read = true
+            };
+            if self.ways(a, l) > WAYS { continue };
+            if let Some(k) = self.find(a, l) { self.kept.push(k) }
+        };
+        if self.kept.is_empty() { return false };
+        to.starts_as(a);
+        self.outs.clear();
+        for k in &mut self.kept { k.slot = to.slot(bytes(k.rep), bytes(k.rep)) };
+        let row = 0usize;
+        for b in 0..self.blocks.count() + 1 {
+            // Those that lead back to a loop around are right after the loop, the others before where
+            // they go.
+            for n in 0..self.outs.len() {
+                let (l, goal, k) = self.outs[n];
+                let to_block = self.blocks.block(goal);
+                if b == (if to_block <= k.last { k.last + 1 } else { to_block }) {
+                    left(to, l, goal, k)
+                }
+            };
+            if b == self.blocks.count() { break };
+            let of = self.kept.iter().find(|k| k.head <= b <= k.last).copied();
+            let before = self.kept.iter().find(|k| self.blocks.above(k.head) == b).copied();
+            let end = self.blocks.end(b);
+            for n in self.blocks.start(b)..end {
+                to.follow(&a.places, &mut row, n);
+                let i = a.code[n];
+                if n + 1 == end {
+                    if let Some(k) = before {
+                        let p = address(to, k);
+                        let d = to.reg();
+                        to.put(Load(d, k.rep, p, k.align));
+                        to.put(Store(k.rep, Val::Reg(d), Val::Slot(k.slot), bytes(k.rep)))
+                    };
+                    if let Some(k) = of { self.leave(to, &mut i, k) }
+                } else if let Some(k) = of {
+                    match &mut i {
+                        Load(_, _, p, align) | Store(_, _, p, align) if self.survey.root(
+                            *p,
+                        ) == (k.base, k.at) => {
+                            *p = Val::Slot(k.slot);
+                            *align = bytes(k.rep)
+                        },
+                        _ => (),
+                    }
+                };
+                to.push(i, &a.args, &a.cases)
+            }
+        };
+        true
+    }
+
+    // Has the ways that the last instruction `i` of a block goes out of the loop of `k` store it.
+    fn leave(&mut self, to: &mut Body, i: &mut Inst, k: Kept) with Alloc, Panic {
+        redirect(i, |l| {
+            if k.head <= self.blocks.block(l) <= k.last { return l };
+            let out = to.label();
+            self.outs.push((out, l, k));
+            out
+        })
+    }
+
+    // How many ways lead out of `l`, more than there may be where one is a switch's.
+    fn ways(&self, a: &Body, l: Loop) -> usize with Panic {
+        let n = 0usize;
+        for b in l.head..l.last + 1 {
+            let i = a.code[self.blocks.end(b) - 1];
+            if i is Switch(_, _, _, _) { return WAYS + 1 };
+            redirect(&mut i, |t| {
+                if !(l.head <= self.blocks.block(t) <= l.last) { n += 1 };
+                t
+            })
+        };
+        n
+    }
+
+    // A place that each turn of `l` stores to and all else in it leaves alone.
+    fn find(&self, a: &Body, l: Loop) -> Option<Kept> with Panic {
+        for b in l.head..l.last + 1 {
+            // It is stored to on every way through a turn, and out of it.
+            if !self.blocks.is_over(b, l.last) || !self.is_before_all(a, l, b) { continue };
+            for i in &a.code[self.blocks.start(b)..self.blocks.end(b)] {
+                let Store(rep, _, p, align) = *i else { continue };
+                if p is Val::Slot(_) && self.survey.variable_at(p) || !is_scalar(rep) { continue };
+                let (base, at) = self.survey.root(p);
+                if at == ALL || !self.is_outside(l, base) { continue };
+                let k = Kept { head: l.head, last: l.last, base, at, rep, align, slot: Slot(0) };
+                if self.is_alone(a, l, k) { return Some(k) }
+            }
+        }
+        None
+    }
+
+    // Whether every way out of `l` goes through `b`.
+    fn is_before_all(&self, a: &Body, l: Loop, b: usize) -> Bool with Panic {
+        for c in l.head..l.last + 1 {
+            let out = false;
+            let i = a.code[self.blocks.end(c) - 1];
+            redirect(&mut i, |t| {
+                out |= !(l.head <= self.blocks.block(t) <= l.last);
+                t
+            });
+            if out && !self.blocks.is_over(b, c) { return false }
+        };
+        true
+    }
+
+    // Whether `v` is there before `l`.
+    fn is_outside(&self, l: Loop, v: Val) -> Bool with Panic {
+        if let Val::Reg(r) = v { !(l.head <= self.survey.written_in(r) <= l.last) } else { true }
+    }
+
+    // Whether the loop reads it, for else its last store is as well left, and what else the loop reads
+    // and writes is elsewhere.
+    fn is_alone(&self, a: &Body, l: Loop, k: Kept) -> Bool with Panic {
+        let read = false;
+        for i in &a.code[self.blocks.start(l.head)..self.blocks.end(l.last)] {
+            let (Load(_, r, p, _) | Store(r, _, p, _)) = *i else { continue };
+            if p is Val::Slot(_) && self.survey.variable_at(p) { continue };
+            let (base, at) = self.survey.root(p);
+            if base == k.base && at == k.at && r == k.rep {
+                read |= *i is Load(_, _, _, _);
+                continue
+            };
+            if at == ALL { if base == k.base { return false } };
+            let len = if at == ALL { ALL } else { bytes(r) };
+            let at = if at == ALL { 0 } else { at };
+            if !spares(&self.survey, base, at, len, k.base, k.at, bytes(k.rep)) { return false }
+        };
+        read
+    }
+}
+
+// The block `l`, which stores what `k` keeps on the way to `goal`.
+fn left(to: &mut Body, l: Label, goal: Label, k: Kept) with Alloc, Panic {
+    to.put(Inst::Label(l));
+    let p = address(to, k);
+    let d = to.reg();
+    to.put(Load(d, k.rep, Val::Slot(k.slot), bytes(k.rep)));
+    to.put(Store(k.rep, Val::Reg(d), p, k.align));
+    to.put(Jump(goal))
+}
+
+// The address of what `k` keeps.
+fn address(to: &mut Body, k: Kept) -> Val with Alloc, Panic {
+    if k.at == 0 { return k.base };
+    let d = to.reg();
+    to.put(Within(d, k.base, Val::Bits(k.at), 1));
+    Val::Reg(d)
+}
+
+// Whether `l` does nothing but compute, load, store and jump.
+pub fn is_quiet(a: &Body, all: &Blocks, l: Loop) -> Bool with Panic {
+    a.code[all.start(l.head)..all.end(l.last)].iter().all(
+        |i| is_pure(i) || i is Store(_, _, _, _) | Inst::Label(_) || ends(i),
+    )
+}

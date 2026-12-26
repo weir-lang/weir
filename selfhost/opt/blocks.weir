@@ -3,8 +3,8 @@
 use std::buf::{Buf};
 use std::cmp::{max};
 use std::id::{IdMap};
-use native::mir::{Inst, Label};
-use opt::body::{Body};
+use native::mir::{Inst, Label, Rep, Slot, Val};
+use opt::body::{Body, each_operand};
 
 // A loop: the block it goes back to, the last that goes back there, and the loop it is in. Its
 // blocks are those from the first to the last, as `opt::order` puts them.
@@ -17,7 +17,7 @@ pub struct Loop: forget copy {
 pub struct Blocks {
     // The block each label starts.
     of: IdMap<Label, usize>,
-    // Where each block's code starts.
+    // Where each block's code starts, and past them where the last one's ends.
     starts: Buf<usize>,
     // The jumps, each from a block to a block.
     jumps: Buf<(usize, usize)>,
@@ -29,6 +29,10 @@ pub struct Blocks {
     inner: Buf<Option<usize>>,
     // Whether each loop is entered by its first block alone.
     pub plain: Bool,
+    // Of a body with a loop: how each slot is loaded and stored, and whether anything else is done with
+    // it.
+    reps: Buf<Option<Rep>>,
+    other: Buf<Bool>,
 }
 
 const NONE: usize = 0xFFFF_FFFF;
@@ -44,6 +48,8 @@ impl Blocks {
             loops: Buf::new(),
             inner: Buf::new(),
             plain: true,
+            reps: Buf::new(),
+            other: Buf::new(),
         }
     }
 
@@ -63,10 +69,10 @@ impl Blocks {
                 self.refs.push(0)
             }
         }
-        for b in 0..self.starts.len() {
+        self.starts.push(a.code.len());
+        for b in 0..self.refs.len() {
             // The one jump of a block is its last instruction.
-            let end = if b + 1 < self.starts.len() { self.starts[b + 1] } else { a.code.len() };
-            match a.code[end - 1] {
+            match a.code[self.end(b) - 1] {
                 Jump(l) => self.jump(b, l),
                 Branch(_, x, y) | Unwinds(_, x, y) => {
                     self.jump(b, x);
@@ -84,7 +90,43 @@ impl Blocks {
         let _ = self.settle();
         self.find();
         // Once is enough where each loop has one way in.
-        if !self.plain { while self.settle() {} }
+        if !self.plain { while self.settle() {} };
+        if !self.loops.is_empty() { self.slots(a) }
+    }
+
+    fn slots(&mut self, a: &Body) with Alloc, Panic {
+        self.reps.clear();
+        self.reps.resize(a.slots.len(), None);
+        self.other.clear();
+        self.other.resize(a.slots.len(), false);
+        for i in &a.code {
+            match *i {
+                Load(_, r, p, _) => self.moved(p, r),
+                Store(r, v, p, _) => {
+                    if let Val::Slot(s) = v { self.other[usize::from(s.0)] = true };
+                    self.moved(p, r)
+                },
+                _ => each_operand(
+                    i,
+                    &a.args,
+                    |v| if let Val::Slot(s) = v { self.other[usize::from(s.0)] = true },
+                ),
+            }
+        }
+    }
+
+    // What is at `p` is loaded or stored as an `r`.
+    fn moved(&mut self, p: Val, r: Rep) with Panic {
+        let Val::Slot(s) = p else { return };
+        let k = usize::from(s.0);
+        if self.reps[k].is_some_and(|q| q != r) { self.other[k] = true };
+        self.reps[k] = Some(r)
+    }
+
+    // Whether all the body, one with a loop, does with `s` is to load and store it as an `r`.
+    pub fn is_variable(&self, s: Slot, r: Rep) -> Bool with Panic {
+        let k = usize::from(s.0);
+        !self.other[k] && self.reps[k] == Some(r)
     }
 
     // Finds the last block on every way to each, by those of the blocks that go there; whether one
@@ -179,9 +221,28 @@ impl Blocks {
         self.starts[b]
     }
 
+    // The place past its last instruction.
+    pub fn end(&self, b: usize) -> usize with Panic {
+        self.starts[b + 1]
+    }
+
+    // Whether `from` goes to `head`, a loop's first block, and no other does but from the loop.
+    pub fn enters(&self, head: usize, from: usize) -> Bool with Panic {
+        let found = 0u32;
+        for &(p, q) in &self.jumps {
+            if q == head && p < head { found += if p == from { 1 } else { 2 } }
+        };
+        found == 1
+    }
+
     // Whether one jump alone leads to `b`.
     pub fn is_lone(&self, b: usize) -> Bool with Panic {
         self.refs[b] == 1
+    }
+
+    // The block that instruction `k` is in.
+    pub fn holding(&self, k: usize) -> usize with Panic {
+        self.starts.partition_point(|s| *s <= k) - 1
     }
 
     // Whether every way to `b` goes through `a`.

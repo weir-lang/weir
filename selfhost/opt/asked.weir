@@ -1,0 +1,91 @@
+// Has what a comparison answers be asked again in each other block that reads it, where the block it is
+// in goes by it: there the processor's flags are the answer, and nothing keeps it in a register.
+use std::buf::{Buf};
+use native::mir::{Inst, Reg, Rep, Run, Val};
+use opt::body::{Body, each_operand, operands, replace_each, with_operands};
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+pub struct Asked {
+    // The instruction that is the comparison each register is, where it is asked again, and the
+    // block it is in.
+    by: Buf<(u32, u32)>,
+    // What each is in the block being written.
+    now: Buf<(Reg, Reg)>,
+}
+
+impl Asked {
+    pub fn new() -> Asked with Alloc {
+        Asked { by: Buf::new(), now: Buf::new() }
+    }
+
+    // Writes `a` to `to` so; `false` where none is and nothing is written.
+    pub fn write(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
+        self.by.clear();
+        self.by.resize(usize::from(a.regs), (NONE, 0));
+        let block = 0u32;
+        for i in &a.code, k in 1usize.. {
+            if *i is Inst::Label(_) { block += 1 };
+            let Inst::Test(d, _, r, _, _) = *i else { continue };
+            if r is Rep::Lanes(_, _) | Rep::Reals(_, _) | Rep::Truths(_, _) { continue };
+            // The last of its block but for the branch.
+            if let Branch(Val::Reg(c), _, _) = a.code[k] {
+                if c == d { self.by[usize::from(d.0)] = ((k - 1).wrap::<u32>(), block) }
+            }
+        };
+        block = 0;
+        let some = false;
+        for i in &a.code {
+            if *i is Inst::Label(_) { block += 1 };
+            each_operand(
+                i,
+                &a.args,
+                |v| if let Val::Reg(r) = v {
+                    let (k, b) = self.by[usize::from(r.0)];
+                    some |= k != NONE && b != block
+                },
+            )
+        };
+        if !some { return false };
+        to.starts_as(a);
+        self.now.clear();
+        block = 0;
+        let row = 0usize;
+        for &i in &a.code, k in 0usize.. {
+            to.follow(&a.places, &mut row, k);
+            if i is Inst::Label(_) {
+                block += 1;
+                self.now.clear()
+            };
+            // Those it reads of other blocks first.
+            each_operand(
+                &i,
+                &a.args,
+                |v| if let Val::Reg(r) = v {
+                    let (at, b) = self.by[usize::from(r.0)];
+                    if at == NONE || b == block || self.now.iter().any(|n| n.0 == r) { return };
+                    let Inst::Test(_, o, rep, x, y) = a.code[usize::from(at)] else { return };
+                    let d = to.reg();
+                    to.put(Inst::Test(d, o, rep, x, y));
+                    self.now.push((r, d))
+                },
+            );
+            replace_each(&mut i, |v| self.here(v));
+            if let Some(run) = operands(&i) {
+                let at = to.args.len();
+                for &v in run.of(&a.args) { to.args.push(self.here(v)) };
+                to.put(with_operands(i, Run { at, len: run.len }))
+            } else {
+                to.push(i, &a.args, &a.cases)
+            }
+        }
+        true
+    }
+
+    // What `v` is in the block being written.
+    fn here(&self, v: Val) -> Val {
+        let Val::Reg(r) = v else { return v };
+        for n in &self.now { if n.0 == r { return Val::Reg(n.1) } };
+        v
+    }
+}

@@ -1,0 +1,126 @@
+// Gives each loop that is not entered by one jump that goes nowhere else a block of its own before it,
+// where `opt::simplify` puts what every turn has the same.
+use std::buf::{Buf};
+use native::mir::{Bin, Case, Inst, Label, Run, Val, written};
+use opt::blocks::{Blocks, Loop};
+use opt::body::{Body, each_operand, is_pure, redirect};
+use opt::keep::{is_quiet};
+
+pub struct Entries {
+    blocks: Blocks,
+    // Each loop to give one, and the label of the new one.
+    found: Buf<(Loop, Label)>,
+    // The last loop looked at in which each register and each slot is another in each turn, by its
+    // number from 1.
+    moves: Buf<u32>,
+    set: Buf<u32>,
+}
+
+impl Entries {
+    pub fn new() -> Entries with Alloc {
+        Entries { blocks: Blocks::new(), found: Buf::new(), moves: Buf::new(), set: Buf::new() }
+    }
+
+    // Writes `a`, which is in order, to `to` with those blocks; `false` where no loop is to have one
+    // and nothing is written.
+    pub fn write(&mut self, a: &Body, to: &mut Body, all: &mut Blocks) -> Bool with Alloc, Panic {
+        if all.loops.is_empty() || !all.plain { return false };
+        swap(&mut self.blocks, all);
+        let does = self.does(a, to);
+        swap(&mut self.blocks, all);
+        does
+    }
+
+    fn does(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
+        self.found.clear();
+        self.moves.clear();
+        self.moves.resize(usize::from(a.regs), 0);
+        self.set.clear();
+        self.set.resize(a.slots.len(), 0);
+        for k in 0..self.blocks.loops.len() {
+            let (l, n) = (self.blocks.loops[k], k.wrap::<u32>() +% 1);
+            let from = self.blocks.above(l.head);
+            let has = a.code[self.blocks.end(from) - 1] is Jump(_)
+                && self.blocks.enters(l.head, from);
+            if !has && is_quiet(a, &self.blocks, l) && self.gains(a, l, n) {
+                self.found.push((l, Label(0)))
+            }
+        };
+        if self.found.is_empty() { return false };
+        to.starts_as(a);
+        for f in &mut self.found { f.1 = to.label() };
+        let row = 0usize;
+        for b in 0..self.blocks.count() {
+            let head = self.blocks.start(b);
+            if let Some(f) = self.found.iter().find(|f| f.0.head == b) {
+                to.put(Inst::Label(f.1));
+                to.put(Jump(a.label_at(head)))
+            };
+            for k in head..self.blocks.end(b) - 1 {
+                to.follow(&a.places, &mut row, k);
+                to.push(a.code[k], &a.args, &a.cases)
+            };
+            let k = self.blocks.end(b) - 1;
+            to.follow(&a.places, &mut row, k);
+            let i = a.code[k];
+            if let Switch(r, v, run, l) = i {
+                let at = to.cases.len();
+                for &c in run.of(&a.cases) { to.cases.push(Case { to: self.goal(c.to, b), ..c }) };
+                to.put(Switch(r, v, Run { at, len: run.len }, self.goal(l, b)));
+                continue
+            };
+            redirect(&mut i, |l| self.goal(l, b));
+            to.push(i, &a.args, &a.cases)
+        }
+        true
+    }
+
+    // Whether `l`, which calls nothing, loads what may be the same in every turn, or makes a vector or
+    // multiplies so. What is cheaper is as well done in each.
+    fn gains(&mut self, a: &Body, l: Loop, n: u32) -> Bool with Panic {
+        let code = &a.code[self.blocks.start(l.head)..self.blocks.end(l.last)];
+        for i in code {
+            if let Store(_, _, Val::Slot(s), _) = *i { self.set[usize::from(s.0)] = n }
+        };
+        for i in code {
+            let (d, e) = written(i);
+            let d = d ?? continue;
+            let stays = is_pure(i)
+                && match *i {
+                    Load(_, r, Val::Slot(s), _) if self.blocks.is_variable(
+                        s,
+                        r,
+                    ) => self.set[usize::from(s.0)] != n,
+                    _ => {
+                        let stays = true;
+                        each_operand(
+                            i,
+                            &a.args,
+                            |v| if let Val::Reg(r) = v {
+                                stays = stays && self.moves[usize::from(r.0)] != n
+                            },
+                        );
+                        stays
+                    },
+                };
+            if stays {
+                match *i {
+                    Load(_, _, _, _) | Inst::Un(_, Splat, _, _) => return true,
+                    Inst::Bin(_, Bin::Mul | FitMulS | FitMulU, _, _, _) => return true,
+                    _ => (),
+                }
+            };
+            if stays { continue };
+            self.moves[usize::from(d.0)] = n;
+            if let Some(e) = e { self.moves[usize::from(e.0)] = n }
+        }
+        false
+    }
+
+    // Where a jump of block `b` to `l` goes now.
+    fn goal(&self, l: Label, b: usize) -> Label with Panic {
+        let to = self.blocks.block(l);
+        for f in &self.found { if f.0.head == to && !(to <= b <= f.0.last) { return f.1 } };
+        l
+    }
+}

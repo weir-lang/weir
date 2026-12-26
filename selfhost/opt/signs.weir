@@ -1,0 +1,48 @@
+// Has lanes of 4 and 8 bytes without a sign be compared as x86-64 compares them, as numbers with one:
+// with their highest bits turned over, which `opt::simplify` then does once for each vector, and before a
+// loop where it is the same in each turn.
+use std::buf::{Buf};
+use native::mir::{Bin, FunId, Inst, Mir, Rep, Val};
+use opt::body::{Body};
+
+pub fn signs(m: &mut Mir) with Alloc, Panic {
+    let all: Buf<FunId> = Buf::new();
+    for (n, f) in m.funs.enumerate() {
+        if f.code.of(&m.code).iter().any(|i| is_unsigned(*i)) { all.push(n) }
+    };
+    if all.is_empty() { return };
+    let (a, b) = (Body::new(), Body::new());
+    for &f in &all {
+        a.read(m, *m.funs.at(f));
+        b.starts_as(&a);
+        // One of each for all of the function, so that what is made with it is the same everywhere.
+        let lanes: Buf<(Rep, Val)> = Buf::new();
+        for i in &a.code {
+            let Inst::Test(_, _, r, _, _) = *i else { continue };
+            if !is_unsigned(*i) || lanes.iter().any(|l| l.0 == r) { continue };
+            let high = if r is Rep::Lanes(_, 32) { 1u64 << 31 } else { 1 << 63 };
+            let sign = b.reg();
+            b.put(Inst::Un(sign, Splat, r, Val::Bits(high)));
+            lanes.push((r, Val::Reg(sign)))
+        };
+        let row = 0usize;
+        for &i in &a.code, k in 0usize.. {
+            b.follow(&a.places, &mut row, k);
+            let (Inst::Test(d, o, r, x, y), true) = (i, is_unsigned(i)) else {
+                b.push(i, &a.args, &a.cases);
+                continue
+            };
+            let sign = lanes.iter().find(|l| l.0 == r).map(|l| l.1) ?? Val::Undef;
+            let (p, q) = (b.reg(), b.reg());
+            b.put(Inst::Bin(p, Bin::Xor, r, x, sign));
+            b.put(Inst::Bin(q, Bin::Xor, r, y, sign));
+            b.put(Inst::Test(d, if o is LtU { LtS } else { LeS }, r, Val::Reg(p), Val::Reg(q)))
+        };
+        b.write(m, f)
+    }
+}
+
+// Whether `i` compares such lanes so.
+fn is_unsigned(i: Inst) -> Bool {
+    i is Inst::Test(_, LtU | LeU, Rep::Lanes(_, 32 | 64), _, _)
+}

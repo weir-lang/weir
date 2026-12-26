@@ -172,8 +172,16 @@ fn whole(bytes: u64) -> Rep {
         1 => Rep::I8,
         2 => Rep::I16,
         4 => Rep::I32,
+        WIDEST => Rep::Lanes(16, 8),
         _ => Rep::I64,
     }
+}
+
+// The bytes of a vector that is one field: one that a register holds.
+const WIDEST: u64 = 16;
+
+fn is_vector(r: Rep) -> Bool {
+    !(r is Rep::View | Rep::Memory) && bytes(r) == WIDEST
 }
 
 impl Fields {
@@ -198,8 +206,8 @@ impl Fields {
     }
 
     // Writes `a` to `to` with its slots taken apart; `false` where none can be and nothing is
-    // written.
-    pub fn write(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
+    // written, or where, asked `again`, none was not already.
+    pub fn write(&mut self, a: &Body, to: &mut Body, again: Bool) -> Bool with Alloc, Panic {
         self.barred.clear();
         let some = true;
         for k in 0..TURNS {
@@ -213,13 +221,24 @@ impl Fields {
         self.loosen();
         to.starts_as(a);
         self.lay(a, to);
-        if self.fields.is_empty() { return false };
+        if self.fields.is_empty() || again && !self.is_worth(a) { return false };
         let row = 0usize;
         for i in &a.code, k in 0.. {
             to.follow(&a.places, &mut row, k);
             self.one(a, to, i)
         };
         true
+    }
+
+    // Whether a slot is less than what it was: of one that is a scalar by itself is made another.
+    fn is_worth(&self, a: &Body) -> Bool with Panic {
+        for s in 0..self.rows.len() {
+            let (at, end) = self.rows[s];
+            if end - at > 1 || at < end && bytes(self.fields[at].rep) < a.slots[s].size {
+                return true
+            }
+        };
+        false
     }
 
     fn place(&self, v: Val) -> Option<Place> with Panic {
@@ -377,7 +396,9 @@ impl Fields {
     // The code reads or writes an `r` at address `p`.
     fn access(&mut self, a: &Body, p: Val, r: Rep) with Alloc, Panic {
         let Some(q) = self.still(self.place(p)) else { return };
-        if a.slots[q.slot].size < q.at + bytes(r) || !(r is Rep::View || is_scalar(r)) {
+        if a.slots[q.slot].size < q.at + bytes(r)
+            || !(r is Rep::View || is_scalar(r) || is_vector(r))
+        {
             self.open[q.slot] = false;
             return
         };
@@ -435,11 +456,29 @@ impl Fields {
         true
     }
 
+    // Keeps whole the slots with a vector that something cuts; whether there is one more.
+    fn divide(&mut self) -> Bool with Panic {
+        let more = false;
+        for s in 0..self.open.len() {
+            let f = self.first[s];
+            while let Some(k) = f {
+                let g = self.seen[k];
+                f = g.next;
+                if self.open[s] && is_vector(g.rep) && !self.is_one(s, g.at, WIDEST) {
+                    self.open[s] = false;
+                    more = true
+                }
+            }
+        };
+        more
+    }
+
     // Has both sides of each copy cut alike, or neither taken apart.
     fn settle(&mut self) with Alloc, Panic {
+        let vectors = self.seen.iter().any(|s| is_vector(s.rep));
         let more = true;
         while more {
-            more = false;
+            more = vectors && self.divide();
             for k in 0..self.copies.len() {
                 let Moved { to, from, len } = self.copies[k];
                 match (self.still(to), self.still(from)) {
@@ -540,7 +579,7 @@ impl Fields {
                     continue
                 };
                 // By where it was cut alone, so the other side of a copy has the same.
-                let n = 1u64;
+                let n = if self.is_vector_at(s, at) { WIDEST } else { 1 };
                 while n < 8 && at + n * 2 <= size && self.is_one(s, at, n * 2) { n *= 2 };
                 self.fields.push(Field { at, rep: self.kind(s, at, n), made: Slot(0) });
                 at += n
@@ -551,6 +590,16 @@ impl Fields {
             };
             self.rows.push((start, self.fields.len()))
         }
+    }
+
+    fn is_vector_at(&self, s: usize, at: u64) -> Bool with Panic {
+        let f = self.first[s];
+        while let Some(k) = f {
+            let g = self.seen[k];
+            if g.at == at && is_vector(g.rep) { return true };
+            f = g.next
+        }
+        false
     }
 
     // Whether the `n` bytes at `at` of slot `s` are named and not cut.
@@ -573,6 +622,7 @@ impl Fields {
                 return match g.rep {
                     Rep::I1 => Rep::I8,
                     Rep::Ptr => Rep::I64,
+                    Rep::Truths(n, w) => Rep::Lanes(n, w),
                     r => r,
                 }
             };
@@ -659,7 +709,14 @@ impl Fields {
                 for k in start..end {
                     let g = self.fields[k];
                     let r = whole(bytes(g.rep));
-                    self.set(to, Place { slot: q.slot, at: g.at }, r, Val::Bits(n))
+                    let v = if is_vector(r) {
+                        let d = to.reg();
+                        to.put(Inst::Un(d, Splat, r, Val::Bits(b & 0xFF)));
+                        Val::Reg(d)
+                    } else {
+                        Val::Bits(n)
+                    };
+                    self.set(to, Place { slot: q.slot, at: g.at }, r, v)
                 }
             },
             _ => to.push(*i, &a.args, &a.cases),
@@ -728,6 +785,16 @@ fn turned(b: &mut Body, v: Val, from: Rep, to: Rep) -> Val with Alloc, Panic {
         Val::Reg(d)
     };
     let (x, y) = (whole(bytes(from)), whole(bytes(to)));
+    if is_vector(from) || is_vector(to) {
+        // A mask is its lanes' lowest bits, and all of each lane where it is written.
+        let (v, from) = match from {
+            Rep::Truths(n, w) => (cast(ExtS, from, Rep::Lanes(n, w), v), Rep::Lanes(n, w)),
+            _ => (v, from),
+        };
+        let Rep::Truths(n, w) = to else { return cast(Same, from, to, v) };
+        let v = cast(Same, from, Rep::Lanes(n, w), v);
+        return cast(Cast::Trunc, Rep::Lanes(n, w), to, v)
+    };
     let v = match from {
         Rep::Ptr => cast(PtrToInt, from, x, v),
         Rep::F32 | Rep::F64 => cast(Same, from, x, v),
@@ -758,7 +825,7 @@ fn a_word_from_memory_is_not_read_as_an_address() with Alloc, Panic {
     a.put(Load(d, Rep::Ptr, s, 8));
     a.put(Copy(Val::Param(1), s, Val::Bits(8)));
     let to = Body::new();
-    assert(Fields::new().write(&a, &mut to), "the slot is taken apart");
+    assert(Fields::new().write(&a, &mut to, false), "the slot is taken apart");
     let words = to.code.iter().filter(|&i| i is Load(_, Rep::I64, Val::Param(_), _)).count();
     assert_eq(words, 1)
 }

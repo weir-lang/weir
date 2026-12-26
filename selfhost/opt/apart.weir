@@ -1,0 +1,115 @@
+// Has addresses of one block that are constants apart share what is the same of them: `p` with `x + c`
+// for its index is `c` elements past `p` with `x`, and `c` is the address's own in an access.
+use std::buf::{Buf};
+use native::mir::{Bin, Inst, Reg, Val};
+use opt::body::{Body};
+
+// The farthest a constant in an access reaches.
+const FAR: i64 = 0x4000_0000;
+
+// How many of a block are looked at, for each asks about all.
+const MOST: usize = 64;
+
+// The address `is` of the element `x` of `scale` bytes past `base`.
+struct Shared: forget copy {
+    base: Val,
+    x: Val,
+    scale: u64,
+    is: Reg,
+}
+
+// An address so: its base, the index less a constant, and how many bytes that is.
+struct Apart: forget copy {
+    base: Val,
+    x: Val,
+    scale: u64,
+    by: i64,
+}
+
+// Writes to `b` the body `a` with those made so; `false` where no two are and nothing is written.
+pub fn apart(a: &Body, b: &mut Body) -> Bool with Alloc, Panic {
+    // The sums of the block, and what is asked of them.
+    let sums: Buf<(Reg, Val, i64)> = Buf::new();
+    let seen: Buf<Apart> = Buf::new();
+    let twice = false;
+    for i in &a.code {
+        if i is Inst::Label(_) {
+            sums.clear();
+            seen.clear()
+        };
+        keep(&mut sums, sum(*i));
+        let p = part(*i, &sums) ?? continue;
+        twice = twice || seen.iter().any(|q| same(q, &p));
+        keep(&mut seen, Some(p))
+    };
+    if !twice { return false };
+    b.starts_as(a);
+    sums.clear();
+    let made: Buf<Shared> = Buf::new();
+    let (row, end) = (0usize, 0usize);
+    for &i in &a.code, k in 0usize.. {
+        b.follow(&a.places, &mut row, k);
+        if k == end {
+            sums.clear();
+            made.clear();
+            seen.clear();
+            // What the whole block asks is known before any of it is written.
+            end = k + 1;
+            while end < a.code.len() && !(a.code[end] is Inst::Label(_)) { end += 1 };
+            for i in &a.code[k..end] {
+                keep(&mut sums, sum(*i));
+                keep(&mut seen, part(*i, &sums))
+            };
+            sums.clear()
+        };
+        keep(&mut sums, sum(i));
+        let (Some(p), Inst::Offset(d, _, _, _) | Within(d, _, _, _)) = (part(i, &sums), i) else {
+            b.push(i, &a.args, &a.cases);
+            continue
+        };
+        if seen.iter().filter(|q| same(*q, &p)).count() < 2 {
+            b.push(i, &a.args, &a.cases);
+            continue
+        };
+        let is = match made.iter().find(|s| s.base == p.base && s.x == p.x && s.scale == p.scale) {
+            Some(s) => s.is,
+            None => {
+                let is = b.reg();
+                b.put(Inst::Offset(is, p.base, p.x, p.scale));
+                made.push(Shared { base: p.base, x: p.x, scale: p.scale, is });
+                is
+            },
+        };
+        b.put(Inst::Offset(d, Val::Reg(is), Val::Bits(p.by.wrap::<u64>()), 1))
+    };
+    true
+}
+
+fn keep<T>(all: &mut Buf<T>, one: Option<T>) with Alloc {
+    if all.len() < MOST { if let Some(one) = one { all.push(one) } }
+}
+
+fn same(p: &Apart, q: &Apart) -> Bool {
+    p.base == q.base && p.x == q.x && p.scale == q.scale
+}
+
+// What `i` adds a constant to, if that is what it does.
+fn sum(i: Inst) -> Option<(Reg, Val, i64)> {
+    let Inst::Bin(d, o, I64, x, Val::Bits(n)) = i else { return None };
+    let n = n.wrap::<i64>();
+    match o {
+        Bin::Add | FitAddS | FitAddU if -FAR < n < FAR => Some((d, x, n)),
+        _ => None,
+    }
+}
+
+// The address `i` makes, where it is one such: with an index of `sums`, or with none of them, which
+// is 0 past itself.
+fn part(i: Inst, sums: &[(Reg, Val, i64)]) -> Option<Apart> {
+    let (Inst::Offset(_, base, k, scale) | Within(_, base, k, scale)) = i else { return None };
+    if !(scale is 1 | 2 | 4 | 8) || !(k is Val::Reg(_) | Val::Param(_)) { return None };
+    for &(d, x, n) in sums {
+        if k == Val::Reg(d) { return Some(Apart { base, x, scale, by: n *% scale.wrap::<i64>() }) }
+    };
+    Some(Apart { base, x: k, scale, by: 0 })
+}

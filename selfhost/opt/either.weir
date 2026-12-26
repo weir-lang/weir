@@ -1,0 +1,240 @@
+// Has a choice between two short ways that only compute and set variables be made without a jump:
+// what both compute is, and each variable is given the one or the other. A jump the processor
+// guesses wrong costs more than either way, and `opt::wide` takes loops of one block alone.
+use std::buf::{Buf};
+use std::cmp::{Ordinal};
+use native::mir::{Bin, Cast, Inst, Reg, Rep, Slot, Val, bytes, written};
+use opt::blocks::{Blocks};
+use opt::body::{Body, is_pure, is_scalar};
+use opt::keep::{is_quiet};
+
+// How many instructions the two ways may have together, and variables they may set.
+const LONG: usize = 4;
+const SET: usize = 3;
+// And of those, how many a choice is made for: where both ways set one alike there is none.
+const CHOSEN: usize = 1;
+
+// A variable that a way sets, to what: the one where it is taken, or the other.
+struct Set: forget copy {
+    slot: Slot,
+    rep: Rep,
+    yes: Option<Val>,
+    no: Option<Val>,
+}
+
+pub struct Either {
+    blocks: Blocks,
+    sets: Buf<Set>,
+    // Whether the code of each block is written where the choice was.
+    gone: Buf<Bool>,
+    // Whether each loop does nothing but compute, load and store.
+    quiet: Buf<Bool>,
+}
+
+impl Either {
+    pub fn new() -> Either with Alloc {
+        Either { blocks: Blocks::new(), sets: Buf::new(), gone: Buf::new(), quiet: Buf::new() }
+    }
+
+    // Writes `a`, which is in order, to `to` with such choices of its loops made so; `false` where
+    // there is none and nothing is written.
+    pub fn write(&mut self, a: &Body, to: &mut Body, all: &mut Blocks) -> Bool with Alloc, Panic {
+        if all.loops.is_empty() || !all.plain { return false };
+        swap(&mut self.blocks, all);
+        let does = self.does(a, to);
+        swap(&mut self.blocks, all);
+        does
+    }
+
+    fn does(&mut self, a: &Body, to: &mut Body) -> Bool with Alloc, Panic {
+        self.quiet.clear();
+        for &l in &self.blocks.loops { self.quiet.push(is_quiet(a, &self.blocks, l)) };
+        if !self.quiet.contains(&true) { return false };
+        self.gone.clear();
+        self.gone.resize(self.blocks.count(), false);
+        let (some, row) = (false, 0usize);
+        for b in 0..self.blocks.count() {
+            if self.gone[b] { continue };
+            let end = self.blocks.end(b) - 1;
+            let found = if self.blocks.loop_of(b).is_some_and(|l| self.quiet[l]) {
+                self.find(a, end)
+            } else {
+                None
+            };
+            if found.is_some() && !some {
+                some = true;
+                to.starts_as(a);
+                for k in 0..self.blocks.start(b) {
+                    to.follow(&a.places, &mut row, k);
+                    to.push(a.code[k], &a.args, &a.cases)
+                }
+            };
+            if !some { continue };
+            // What the choice is by is asked right before it is made, after what both ways compute.
+            let asks = found.is_some() && a.code[end - 1] is Inst::Test(_, _, _, _, _);
+            for k in self.blocks.start(b)..end {
+                to.follow(&a.places, &mut row, k);
+                if asks && k + 1 == end { continue };
+                to.push(a.code[k], &a.args, &a.cases)
+            };
+            to.follow(&a.places, &mut row, end);
+            let Some((x, y, out)) = found else {
+                to.push(a.code[end], &a.args, &a.cases);
+                continue
+            };
+            let Branch(c, _, _) = a.code[end] else { continue };
+            for w in [x, y] {
+                let w = w ?? continue;
+                for k in self.blocks.start(w) + 1..self.blocks.end(w) - 1 {
+                    if !(a.code[k] is Store(_, _, _, _)) { to.put(a.code[k]) }
+                };
+                self.gone[w] = true
+            };
+            for s in &mut self.sets {
+                let was = to.reg();
+                to.put(Load(was, s.rep, Val::Slot(s.slot), bytes(s.rep)));
+                s.yes = Some(s.yes ?? Val::Reg(was));
+                s.no = Some(s.no ?? Val::Reg(was))
+            };
+            if asks { to.put(a.code[end - 1]) };
+            for &s in &self.sets { set(to, c, s) };
+            to.put(Jump(a.label_at(self.blocks.start(out))))
+        };
+        some
+    }
+
+    // The ways from the branch at `end`, those that are blocks of their own, and where both go.
+    fn find(&mut self, a: &Body, end: usize) -> Option<(Option<usize>, Option<usize>, usize)> with
+        Alloc,
+        Panic,
+    {
+        let Branch(_, x, y) = a.code[end] else { return None };
+        let (x, y) = (self.blocks.block(x), self.blocks.block(y));
+        if x == y { return None };
+        let (p, q) = (self.next(a, x), self.next(a, y));
+        let ways = if p.is_some() && p == q {
+            (Some(x), Some(y), p?)
+        } else if p == Some(y) {
+            (Some(x), None, y)
+        } else if q == Some(x) {
+            (None, Some(y), x)
+        } else {
+            return None
+        };
+        // The choice is no loop's end.
+        if ways.2 <= x && ways.2 <= y { return None };
+        self.sets.clear();
+        let cost = 0usize;
+        for (w, yes) in [(ways.0, true), (ways.1, false)] {
+            let w = w ?? continue;
+            for i in &a.code[self.blocks.start(w) + 1..self.blocks.end(w) - 1] {
+                match *i {
+                    // One of floats is a jump all the same.
+                    Store(rep, v, Val::Slot(slot), _) if is_scalar(rep) && !(rep is F32 | F64) => {
+                        let n = self.sets.iter().position(|s| s.slot == slot) ?? {
+                            self.sets.push(Set { slot, rep, yes: None, no: None });
+                            self.sets.len() - 1
+                        };
+                        let s = &mut self.sets[n];
+                        if s.rep != rep { return None };
+                        let old = if yes { &mut s.yes } else { &mut s.no };
+                        if old.is_some() { return None };
+                        *old = Some(v)
+                    },
+                    Load(_, _, Val::Slot(slot), _) => {
+                        // Before it is set.
+                        let set = self.sets.iter().any(
+                            |s| s.slot == slot && (if yes { s.yes } else { s.no }).is_some(),
+                        );
+                        if set { return None }
+                    },
+                    Load(_, _, _, _)
+                    | Inst::Trap(_, _, _, _, _, _)
+                    | MulAdd(_, _, _, _, _) => return None,
+                    Inst::Bin(_, o, _, _, _) if o is DivS
+                        | DivU
+                        | RemS
+                        | RemU
+                        | FRem => return None,
+                    _ if is_pure(i) => cost += 1,
+                    _ => return None,
+                }
+            }
+        };
+        if LONG < cost || SET < self.sets.len() || self.sets.is_empty() { return None };
+        for s in &self.sets { if !self.blocks.is_variable(s.slot, s.rep) { return None } };
+        let chosen = self.sets.iter().filter(|s| !is_same(a, s.yes, s.no)).count();
+        if CHOSEN < chosen { return None };
+        Some(ways)
+    }
+
+    // Where `b`, that one jump alone leads to, goes, if that is one place.
+    fn next(&self, a: &Body, b: usize) -> Option<usize> with Panic {
+        if !self.blocks.is_lone(b) { return None };
+        let Jump(l) = a.code[self.blocks.end(b) - 1] else { return None };
+        Some(self.blocks.block(l))
+    }
+}
+
+// Gives the variable of `s` what it is where `c` holds or does not.
+fn set(to: &mut Body, c: Val, s: Set) with Alloc, Panic {
+    let (Some(yes), Some(no)) = (s.yes, s.no) else { return };
+    let is = stepped(to, c, s.rep, yes, no) ?? {
+        let d = to.reg();
+        to.put(Inst::Select(d, s.rep, c, yes, no));
+        Val::Reg(d)
+    };
+    to.put(Store(s.rep, is, Val::Slot(s.slot), bytes(s.rep)))
+}
+
+// What is 1 more than `no` where `c` holds, `yes`, and else `no`: `c` added.
+fn stepped(to: &mut Body, c: Val, r: Rep, yes: Val, no: Val) -> Option<Val> with Alloc, Panic {
+    if !(r is I32 | I64) { return None };
+    let Inst::Bin(_, Bin::Add | FitAddS | FitAddU, _, x, Val::Bits(1)) = made(to, yes)? else {
+        return None
+    };
+    if x != no {
+        // Both may be of the one variable, which is not set yet.
+        let (Load(_, _, p, _), Load(_, _, q, _)) = (made(to, x)?, made(to, no)?) else {
+            return None
+        };
+        if p != q || !(p is Val::Slot(_)) { return None }
+    };
+    let (d, e) = (to.reg(), to.reg());
+    to.put(Inst::Cast(e, ExtU, I1, r, c));
+    to.put(Inst::Bin(d, Bin::Add, r, no, Val::Reg(e)));
+    Some(Val::Reg(d))
+}
+
+// The instruction of the block being written that made `v`.
+fn made(to: &Body, v: Val) -> Option<Inst> {
+    let Val::Reg(r) = v else { return None };
+    for i in to.code.iter().rev() {
+        if *i is Inst::Label(_) { return None };
+        if written(i).0 == Some(r) { return Some(*i) }
+    }
+    None
+}
+
+// Whether both are made alike, of the same.
+fn is_same(a: &Body, x: Option<Val>, y: Option<Val>) -> Bool {
+    let (Some(Val::Reg(x)), Some(Val::Reg(y))) = (x, y) else { return x == y };
+    let by = |r: Reg| a.code.iter().find(|i| written(*i).0 == Some(r)).copied();
+    if let (Some(Inst::Bin(_, o, r, p, q)), Some(Inst::Bin(_, u, s, v, w))) = (by(x), by(y)) {
+        o.ordinal() == u.ordinal()
+            && r == s
+            && q == w
+            && (p == v || loaded(a, p) == loaded(a, v) && loaded(a, p) is Some(_))
+    } else {
+        false
+    }
+}
+
+// The variable `v` is loaded from.
+fn loaded(a: &Body, v: Val) -> Option<Val> {
+    let Val::Reg(r) = v else { return None };
+    match a.code.iter().find(|i| written(*i).0 == Some(r)) {
+        Some(&Load(_, _, p, _)) if p is Val::Slot(_) => Some(p),
+        _ => None,
+    }
+}

@@ -1,0 +1,159 @@
+// What is done to masks of vectors last. A comparison that choices alone are by is the opposite one
+// where that is asked sooner, and each choice takes the other of its two then. Adding 1 in the lanes
+// where a mask holds is taking the mask away, whose lanes are -1 there. Whether a mask holds anywhere is
+// asked of its bits where those are wanted later.
+use std::buf::{Buf};
+use native::mir::{Bin, Inst, Reg, Rep, Test, Val};
+use opt::blocks::{Blocks};
+use opt::body::{Body, each_operand};
+
+// How many choices are looked at, for each operand asks about all.
+const MOST: usize = 32;
+
+// Whether something was turned over in `a`.
+pub fn masks(a: &mut Body) -> Bool with Alloc, Panic {
+    let some = opposite(a);
+    counted(a) || some
+}
+
+// Writes `a` to `to` with each question whether a mask holds anywhere asked of the mask's bits, where
+// those are made on a way from there; `false` where none are and nothing is written.
+pub fn bits(a: &Body, to: &mut Body, all: &mut Blocks) -> Bool with Alloc, Panic {
+    // The masks whose bits are made, where first, and where the question is asked.
+    let made: Buf<(Reg, usize, Reg)> = Buf::new();
+    for i in &a.code, k in 0usize.. {
+        if let Inst::Un(d, LaneBits, _, Val::Reg(m)) = *i {
+            if made.len() < MOST && !made.iter().any(|x| x.0 == m) { made.push((m, k, d)) }
+        }
+    };
+    if made.is_empty() { return false };
+    let asked: Buf<(usize, usize, Reg)> = Buf::new();
+    for i in &a.code, k in 0usize.. {
+        let Inst::Un(_, AnyLane, _, Val::Reg(m)) = *i else { continue };
+        if let Some(x) = made.iter().find(|x| x.0 == m) {
+            if k < x.1 && !asked.iter().any(|y| y.1 == x.1) { asked.push((k, x.1, x.2)) }
+        }
+    };
+    if asked.is_empty() { return false };
+    all.read(a);
+    asked.retain(|x| all.is_over(all.holding(x.0), all.holding(x.1)));
+    if asked.is_empty() { return false };
+    to.starts_as(a);
+    let row = 0usize;
+    for &i in &a.code, k in 0usize.. {
+        to.follow(&a.places, &mut row, k);
+        if asked.iter().any(|x| x.1 == k) { continue };
+        if let (Some(x), Inst::Un(d, _, r, v)) = (asked.iter().find(|x| x.0 == k), i) {
+            to.put(Inst::Un(x.2, LaneBits, r, v));
+            to.put(Inst::Test(d, Test::Ne, I64, Val::Reg(x.2), Val::Bits(0)));
+            continue
+        };
+        to.push(i, &a.args, &a.cases)
+    };
+    true
+}
+
+fn opposite(a: &mut Body) -> Bool with Alloc, Panic {
+    let turns: Buf<Bool> = Buf::new();
+    for i in &a.code {
+        let Inst::Test(d, _, _, _, _) = *i else { continue };
+        if !(turned(*i) is Some(_)) { continue };
+        if turns.is_empty() { turns.resize(usize::from(a.regs), false) };
+        turns[usize::from(d.0)] = true
+    };
+    if turns.is_empty() { return false };
+    for i in &a.code {
+        let left = match *i {
+            // What it is by may be so; the two it takes may not.
+            Inst::Select(d, r, _, x, y) => Inst::Select(d, r, Val::Undef, x, y),
+            i => i,
+        };
+        each_operand(&left, &a.args, |v| if let Val::Reg(r) = v { turns[usize::from(r.0)] = false })
+    };
+    let some = false;
+    for i in &mut a.code {
+        match *i {
+            Inst::Test(d, _, _, _, _) if turns[usize::from(d.0)] => {
+                *i = turned(*i) ?? *i;
+                some = true
+            },
+            Inst::Select(d, r, Val::Reg(c), x, y) if turns[usize::from(c.0)] => {
+                *i = Inst::Select(d, r, Val::Reg(c), y, x)
+            },
+            _ => (),
+        }
+    };
+    some
+}
+
+// The opposite of `i`, a comparison of vectors that takes one more instruction than that.
+fn turned(i: Inst) -> Option<Inst> {
+    let Inst::Test(d, o, r, x, y) = i else { return None };
+    let Rep::Lanes(_, bits) = r else { return None };
+    match o {
+        Test::Ne => Some(Inst::Test(d, Test::Eq, r, x, y)),
+        LeS => Some(Inst::Test(d, LtS, r, y, x)),
+        LeU if 16 < bits => Some(Inst::Test(d, LtU, r, y, x)),
+        LtU if bits <= 16 => Some(Inst::Test(d, LeU, r, y, x)),
+        _ => None,
+    }
+}
+
+// A register of a vector whose lanes are each a constant.
+struct Same: forget copy {
+    reg: Reg,
+    n: u64,
+}
+
+// Has each choice of 1 or 0 that is added alone be its mask, and be taken away.
+fn counted(a: &mut Body) -> Bool with Alloc, Panic {
+    let known: Buf<Same> = Buf::new();
+    for i in &a.code {
+        if let Inst::Un(reg, Splat, Rep::Lanes(_, _), Val::Bits(n)) = *i {
+            known.push(Same { reg, n })
+        }
+    };
+    let is = |v: Val, n: u64| known.iter().any(|k| v == Val::Reg(k.reg) && k.n == n);
+    let ones: Buf<Reg> = Buf::new();
+    for i in &a.code {
+        let (d, so) = match *i {
+            Inst::Select(d, Rep::Lanes(_, _), _, x, y) => (d, is(x, 1) && is(y, 0)),
+            Inst::Cast(d, ExtU, Rep::Truths(_, v), Rep::Lanes(_, w), _) => (d, v == w),
+            _ => continue,
+        };
+        if so && ones.len() < MOST { ones.push(d) }
+    };
+    if ones.is_empty() { return false };
+    for i in &a.code {
+        let sum = i is Inst::Bin(_, Bin::Add, _, _, _);
+        each_operand(
+            i,
+            &a.args,
+            |v| if let Val::Reg(r) = v { if !sum { ones.retain(|o| *o != r) } },
+        )
+    };
+    // One of two that are both so stays what it was, wherever it is read.
+    for i in &a.code {
+        let Inst::Bin(_, Bin::Add, _, x, Val::Reg(y)) = *i else { continue };
+        if ones.contains(&y) && ones.iter().any(|o| x == Val::Reg(*o)) { ones.retain(|o| *o != y) }
+    };
+    if ones.is_empty() { return false };
+    let has = |v: Val| ones.iter().any(|o| v == Val::Reg(*o));
+    for i in &mut a.code {
+        match *i {
+            Inst::Select(d, Rep::Lanes(n, bits), c, _, _)
+            | Inst::Cast(d, _, _, Rep::Lanes(n, bits), c) if has(Val::Reg(d)) => {
+                *i = Inst::Cast(d, ExtS, Rep::Truths(n, bits), Rep::Lanes(n, bits), c)
+            },
+            Inst::Bin(d, Bin::Add, r, x, y) => {
+                if has(x) {
+                    *i = Inst::Bin(d, Bin::Sub, r, y, x)
+                } else if has(y) {
+                    *i = Inst::Bin(d, Bin::Sub, r, x, y)
+                }
+            },
+            _ => (),
+        }
+    };
+    true
+}
