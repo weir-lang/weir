@@ -1,0 +1,129 @@
+# `weir test --filter <text>` runs only the tests whose printed name contains the text, or
+# one of several (a package's test is named by its module, so `b::` selects a module's); the
+# summary then counts the tests left out. It composes with `--explore`,
+# `--coins` and a package directory. A filter no test matches, and a `--coins` naming a test
+# the filter leaves out, exit 2 and run nothing.
+-- replaces tests/cli.rs test_filter_selects_by_name
+-- file tests.weir
+use std::time::{Clock};
+use std::rand::{Random};
+use std::sim::{Draws, world};
+
+fn backoff(tries: Int) -> Int with Clock, Random, Panic {
+    let waited = 0;
+    let i = 0;
+    while i < tries {
+        waited += Random.next() % 4;
+        i += 1;
+    };
+    Clock.now() + waited
+}
+
+#[test]
+fn backoff_waits_four() with Alloc, Panic {
+    let t = world(1000, Draws::Seed(42), || backoff(3));
+    if t != 1004 { Panic.panic("backoff") }
+}
+
+#[test]
+fn halts() with Panic {
+    event("before");
+    Panic.panic("boom")
+}
+
+#[test]
+fn unwinds() with Throw<Str> {
+    Throw.throw("thrown")
+}
+
+#[test]
+fn spins() {
+    loop {}
+}
+
+#[test]
+fn flips() with Panic {
+    if coin() { Panic.panic("heads") }
+}
+-- run weir test --filter flips tests.weir
+-- out
+test flips: ok
+1 tests: 1 passed, 0 failed, 4 filtered out
+-- run weir test --filter wind tests.weir
+-- exit 9
+-- out
+test unwinds: FAILED
+  outcome: unwind "thrown"
+  trace: 
+1 tests: 0 passed, 1 failed, 4 filtered out
+-- run weir test --filter flip --filter four tests.weir
+-- out
+test backoff_waits_four: ok
+test flips: ok
+2 tests: 2 passed, 0 failed, 3 filtered out
+-- run weir test --filter s tests.weir
+-- exit 9
+-- out
+test backoff_waits_four: ok
+test halts: FAILED
+  outcome: halt "boom" at 24:5
+  trace: before, fatal:boom
+test unwinds: FAILED
+  outcome: unwind "thrown"
+  trace: 
+test spins: FAILED
+  outcome: inconclusive (fuel limit exhausted: per-run limit 1000000; raise it with `--max-fuel <n>`, or run it compiled, with no fuel: `weir test --native`)
+  trace: 
+test flips: ok
+5 tests: 2 passed, 3 failed, 0 filtered out
+-- run weir test --explore --filter flips tests.weir
+-- exit 9
+-- out
+test flips: FAILED
+  paths: 2 (all), inconclusive: 0
+  outcome: every path ends in an outcome
+    value (): 1 paths
+    halt "heads": 1 paths
+1 tests: 0 passed, 1 failed, 4 filtered out
+-- run weir test --filter flips --coins flips=0 tests.weir
+-- exit 9
+-- out
+test flips: FAILED
+  outcome: halt "heads" at 39:17
+  trace: fatal:heads
+1 tests: 0 passed, 1 failed, 4 filtered out
+-- run weir test --filter nope tests.weir
+-- exit 2
+-- err
+weir: `--filter` matches no test of the program
+-- run weir test --filter flips --filter nope --coins halts=0 tests.weir
+-- exit 2
+-- err
+weir: `--coins` names test `halts`, which `--filter` leaves out
+-- run weir test --filter flips --coins nope=0 tests.weir
+-- exit 2
+-- err
+weir: `--coins` names `nope`, which is no test of the program
+-- fresh
+-- file none.weir
+fn main() {}
+-- run weir test --filter x none.weir
+-- exit 2
+-- err
+weir: `--filter` matches no test of the program
+-- fresh
+-- file a.weir
+#[test]
+fn one() {}
+
+#[test]
+fn two() {}
+-- file b.weir
+#[test]
+fn three() {}
+-- file weir.pkg
+package demo
+-- run weir test --filter b:: .
+-- out
+test demo::b::three: ok
+1 tests: 1 passed, 0 failed, 2 filtered out

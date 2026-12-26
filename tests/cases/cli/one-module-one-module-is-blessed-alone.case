@@ -1,0 +1,127 @@
+# `--bless --lib` writes the module's own `.iface`, the bytes `--bless` writes, and nothing
+# else; a stale import refuses it, writing nothing.
+-- replaces tests/cli.rs one_module::one_module_is_blessed_alone
+-- file area.weir
+use shape::{FOUR, Side, side};
+
+pub fn area(s: &Side) -> Int {
+    s.n *% s.n +% FOUR
+}
+
+pub fn unit_area() -> Int {
+    area(&side(1))
+}
+-- file main.weir
+use area::{unit_area};
+
+fn main() -> Int {
+    unit_area()
+}
+-- file shape.weir
+use unit::{twice};
+
+pub struct Side {
+    pub n: Int,
+}
+
+pub const FOUR: Int = quad(1);
+
+const _: Unit = whole();
+
+pub fn quad(n: Int) -> Int {
+    twice(twice(n))
+}
+
+fn whole() -> Unit {}
+
+pub fn side(n: Int) -> Side {
+    Side { n }
+}
+-- file unit.weir
+pub fn twice(n: Int) -> Int {
+    n +% n
+}
+-- file weir.pkg
+package geo
+-- run weir interface --bless main.weir
+-- out
+wrote area.iface
+wrote shape.iface
+wrote unit.iface
+-- then area.iface
+«...»
+
+pub fn area__geo__area(s: &Side__geo__shape) -> Int
+
+pub fn unit_area__geo__area() -> Int
+-- then shape.iface
+«...»
+
+pub const FOUR__geo__shape: Int = 4
+
+pub fn quad__geo__shape(n: Int) -> Int
+
+pub fn side__geo__shape(n: Int) -> Side__geo__shape
+-- then unit.iface
+«...»
+
+pub fn twice__geo__unit(n: Int) -> Int
+-- remove area.iface
+-- run weir interface --bless --lib area.weir
+-- out
+wrote area.iface
+-- then area.iface
+«...»
+
+pub fn area__geo__area(s: &Side__geo__shape) -> Int
+
+pub fn unit_area__geo__area() -> Int
+-- file unit.weir
+pub fn twice(n: Int) -> Int {
+    if n < 0 { loop {} } else { n +% n }
+}
+-- run weir interface --bless --lib shape.weir
+-- out
+shape.iface is current
+-- run weir interface --bless --lib unit.weir
+-- out
+wrote unit.iface
+-- then unit.iface
+«...»
+
+pub fn twice__geo__unit(n: Int) -> Int
+  may diverge
+-- run weir interface --bless --lib shape.weir
+-- out
+wrote shape.iface
+-- then shape.iface
+«...»
+
+pub const FOUR__geo__shape: Int = 4
+
+pub fn quad__geo__shape(n: Int) -> Int
+  may diverge
+
+pub fn side__geo__shape(n: Int) -> Side__geo__shape
+-- run weir interface --bless main.weir
+-- out
+area.iface is current
+shape.iface is current
+unit.iface is current
+-- remove shape.iface
+-- run weir interface --bless --lib area.weir
+-- exit 1
+-- err
+error[R-Interface]: `shape.iface`, which this check reads the module by, is missing
+ --> area.weir:1:1
+  |
+1 | use shape::{FOUR, Side, side};
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = `weir interface --bless --lib shape.weir` rewrites it
+
+-- run weir interface --lib area.weir
+-- exit 2
+-- err
+weir: `weir interface` reads any file as a library: `--lib` goes with `--bless`, for the file's own `.iface` alone
+usage: weir interface [--check <file.iface> | --diff <base> | --since <rev>
+                      | --blame <item> | --bless [--lib]] [--format human|short] <file.w|file.weir>

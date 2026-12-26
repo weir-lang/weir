@@ -1,0 +1,48 @@
+# A handler that is not canonical keeps `INSTANCE_DEPTH` (decision 15351): `Down`'s clause
+# installs `Drop0`, a suspending handler, and a `Down` over it around its own `go`, so each
+# level is a new `Down` instance and a new clause instance, which `weir build` refuses at 128
+# (a canonical handler's clauses nest up to R-Canon clause 13's limit instead).
+-- replaces tests/cli.rs non_canonical_clause_instances_refused_at_128
+-- file down.weir
+use std::sched::{drop_empty, pop, push, queue};
+
+effect Push {
+    linear fn yield(x: Int);
+}
+effect Rec {
+    linear fn go(n: Int) -> Int;
+}
+handler Sum(mut t: Int) for Push {
+    fn yield(x) cont k {
+        self.t +%= x;
+        resume k(())
+    }
+}
+handler Drop0(mut q: Queue<Unit, linear>) for Push {
+    fn yield(_x) cont k {
+        push(self.q, k);
+        let j = pop(self.q);
+        resume j(())
+    }
+    finally {
+        drop_empty(self.q)
+    }
+}
+handler Down : shared for Rec with Push, Alloc {
+    fn go(n) cont k {
+        yield(n);
+        let r = if n == 0 { 0 } else { with Drop0(queue()) { with Down { go(n -% 1) } } };
+        resume k(r)
+    }
+}
+fn main() -> Int with Alloc {
+    with Sum(0) { with Down { go(10) } }
+}
+-- run weir run down.weir
+-- out
+outcome: value 0
+trace: 
+-- run weir build --emit-llvm down.weir
+-- exit 2
+-- err
+outside the native slice: `Down.go` is instantiated inside 128 of its own instances, each a new one (the latest `Down[Drop0, Alloc].go`), so its monomorphisation would not end: a recursive call under a suspending or forwarding handler installed around it makes a new instance per level at down.weir:26:5, in the `Down.go` clause at down.weir:26:5, in the `Down.go` clause at down.weir:26:5, in the `Down.go` clause at down.weir:26:5, in the `Down.go` clause at down.weir:26:5, in the `Down.go` clause at down.weir:26:5, in the `Down.go` clause at down.weir:26:5, in the `Down.go` clause at down.weir:26:5, in the `Down.go` clause at down.weir:26:5, in 120 more, in `main` at down.weir:32:1

@@ -1,0 +1,370 @@
+# disk rare arms are explained at the op
+-- replaces tests/cli.rs disk_rare_arms_are_explained_at_the_op
+-- file disk.weir
+use std::fs::{Fs};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+const WANT: Int = 1;
+
+fn boot(want: Int, boots: &Atomic<Int>) -> Int with MemTree, Panic {
+    let b = boots.fetch_add(1, SeqCst);
+    let name = [0u8; 1];
+    name[0usize] = b'f';
+    match root() {
+        Ok(d) => match d.open_or_create(&name) {
+            Ok(f) => {
+                let s = d.sync();
+                let buf = [0u8; 4];
+                let r = if b > 0 {
+                    match f.size() {
+                        Ok(n) => if want == 5 && n == 2usize {
+                            Panic.panic("torn")
+                        } else if want == 6 && n == 4usize {
+                            Panic.panic("kept")
+                        },
+                        Err(_) => (),
+                    };
+                    0
+                } else {
+                    let w = f.write_at(&buf, 0usize);
+                    match w {
+                        Err(InputOutputError) => if want == 1 { Panic.panic("eio") },
+                        Err(StorageFull) => if want == 2 { Panic.panic("enospc") },
+                        Ok(1usize) => if want == 3 { Panic.panic("cut") },
+                        Ok(3usize) => if want == 4 { Panic.panic("part") },
+                        _ => (),
+                    };
+                    let r = f.read_at(&mut buf, 0usize);
+                    1
+                };
+                let c = f.close();
+                r
+            },
+            Err(_) => -1,
+        },
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let boots = atomic(0);
+    disk_world(
+        Draws::Search(2),
+        Disk { fail: 1, short: 1, full: 1, crash: 1 },
+        || boot(WANT, &boots),
+    )
+}
+-- run weir explore --stop-on-failure disk.weir
+-- exit 9
+-- out
+paths: 5 (stopped at failure), inconclusive: 0
+coin: 3
+rare arms: 1
+  #3 fault: write_at failed (EIO) at disk.weir:27:29 in boot ← closure (disk.weir:52:12)
+outcome: halt "eio" at 29:65
+trace: fatal:eio
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> disk.weir:14:21
+   |
+14 |                 let s = d.sync();
+   |                     ^
+help: write `_s`
+   |
+14 |                 let _s = d.sync();
+   |                     +
+
+warning[S-UnusedVar]: unused variable `r`; if that is meant, write `_r`
+  --> disk.weir:35:25
+   |
+35 |                     let r = f.read_at(&mut buf, 0usize);
+   |                         ^
+help: write `_r`
+   |
+35 |                     let _r = f.read_at(&mut buf, 0usize);
+   |                         +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> disk.weir:38:21
+   |
+38 |                 let c = f.close();
+   |                     ^
+help: write `_c`
+   |
+38 |                 let _c = f.close();
+   |                     +
+
+-- edit disk.weir
+ 
+-const WANT: Int = 1;
++const WANT: Int = 2;
+ 
+-- run weir explore --stop-on-failure disk.weir
+-- exit 9
+-- out
+paths: 6 (stopped at failure), inconclusive: 0
+coin: 4
+rare arms: 1
+  #4 fault: write_at failed (ENOSPC) at disk.weir:27:29 in boot ← closure (disk.weir:52:12)
+outcome: halt "enospc" at 30:60
+trace: fatal:enospc
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> disk.weir:14:21
+   |
+14 |                 let s = d.sync();
+   |                     ^
+help: write `_s`
+   |
+14 |                 let _s = d.sync();
+   |                     +
+
+warning[S-UnusedVar]: unused variable `r`; if that is meant, write `_r`
+  --> disk.weir:35:25
+   |
+35 |                     let r = f.read_at(&mut buf, 0usize);
+   |                         ^
+help: write `_r`
+   |
+35 |                     let _r = f.read_at(&mut buf, 0usize);
+   |                         +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> disk.weir:38:21
+   |
+38 |                 let c = f.close();
+   |                     ^
+help: write `_c`
+   |
+38 |                 let _c = f.close();
+   |                     +
+
+-- edit disk.weir
+ 
+-const WANT: Int = 2;
++const WANT: Int = 3;
+ 
+-- run weir explore --stop-on-failure disk.weir
+-- exit 9
+-- out
+paths: 7 (stopped at failure), inconclusive: 0
+coin: 5
+rare arms: 1
+  #5 fault: write_at cut short at disk.weir:27:29 in boot ← closure (disk.weir:52:12)
+outcome: halt "cut" at 31:54
+trace: fatal:cut
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> disk.weir:14:21
+   |
+14 |                 let s = d.sync();
+   |                     ^
+help: write `_s`
+   |
+14 |                 let _s = d.sync();
+   |                     +
+
+warning[S-UnusedVar]: unused variable `r`; if that is meant, write `_r`
+  --> disk.weir:35:25
+   |
+35 |                     let r = f.read_at(&mut buf, 0usize);
+   |                         ^
+help: write `_r`
+   |
+35 |                     let _r = f.read_at(&mut buf, 0usize);
+   |                         +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> disk.weir:38:21
+   |
+38 |                 let c = f.close();
+   |                     ^
+help: write `_c`
+   |
+38 |                 let _c = f.close();
+   |                     +
+
+-- edit disk.weir
+ 
+-const WANT: Int = 3;
++const WANT: Int = 4;
+ 
+-- run weir explore --stop-on-failure disk.weir
+-- exit 9
+-- out
+paths: 33 (stopped at failure), inconclusive: 0
+coin: 5,6
+rare arms: 2
+  #5 fault: write_at cut short at disk.weir:27:29 in boot ← closure (disk.weir:52:12)
+  #6 part: the short write_at moves all but the last byte, not 1 at disk.weir:27:29 in boot ← closure (disk.weir:52:12)
+outcome: halt "part" at 32:54
+trace: fatal:part
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> disk.weir:14:21
+   |
+14 |                 let s = d.sync();
+   |                     ^
+help: write `_s`
+   |
+14 |                 let _s = d.sync();
+   |                     +
+
+warning[S-UnusedVar]: unused variable `r`; if that is meant, write `_r`
+  --> disk.weir:35:25
+   |
+35 |                     let r = f.read_at(&mut buf, 0usize);
+   |                         ^
+help: write `_r`
+   |
+35 |                     let _r = f.read_at(&mut buf, 0usize);
+   |                         +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> disk.weir:38:21
+   |
+38 |                 let c = f.close();
+   |                     ^
+help: write `_c`
+   |
+38 |                 let _c = f.close();
+   |                     +
+
+-- edit disk.weir
+ 
+-const WANT: Int = 4;
++const WANT: Int = 5;
+ 
+-- run weir explore --stop-on-failure disk.weir
+-- exit 9
+-- out
+paths: 50 (stopped at failure), inconclusive: 0
+coin: 6,7,8
+rare arms: 2
+  #6 crash: the machine crashed before read_at at disk.weir:35:29 in boot ← closure (disk.weir:52:12)
+  #7 pick: the crash tears the next unsynced item at disk.weir:35:29 in boot ← closure (disk.weir:52:12)
+    torn: 4 bytes written at 0 to disk0/f: the first 2 on the disk
+outcome: halt "torn" at 19:29
+trace: fatal:torn
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> disk.weir:14:21
+   |
+14 |                 let s = d.sync();
+   |                     ^
+help: write `_s`
+   |
+14 |                 let _s = d.sync();
+   |                     +
+
+warning[S-UnusedVar]: unused variable `r`; if that is meant, write `_r`
+  --> disk.weir:35:25
+   |
+35 |                     let r = f.read_at(&mut buf, 0usize);
+   |                         ^
+help: write `_r`
+   |
+35 |                     let _r = f.read_at(&mut buf, 0usize);
+   |                         +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> disk.weir:38:21
+   |
+38 |                 let c = f.close();
+   |                     ^
+help: write `_c`
+   |
+38 |                 let _c = f.close();
+   |                     +
+
+-- edit disk.weir
+ 
+-const WANT: Int = 5;
++const WANT: Int = 6;
+ 
+-- run weir explore --stop-on-failure disk.weir
+-- exit 9
+-- out
+paths: 38 (stopped at failure), inconclusive: 0
+coin: 6,7
+rare arms: 2
+  #6 crash: the machine crashed before read_at at disk.weir:35:29 in boot ← closure (disk.weir:52:12)
+  #7 pick: the crash keeps the next unsynced item at disk.weir:35:29 in boot ← closure (disk.weir:52:12)
+    kept: 4 bytes written at 0 to disk0/f
+outcome: halt "kept" at 21:29
+trace: fatal:kept
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> disk.weir:14:21
+   |
+14 |                 let s = d.sync();
+   |                     ^
+help: write `_s`
+   |
+14 |                 let _s = d.sync();
+   |                     +
+
+warning[S-UnusedVar]: unused variable `r`; if that is meant, write `_r`
+  --> disk.weir:35:25
+   |
+35 |                     let r = f.read_at(&mut buf, 0usize);
+   |                         ^
+help: write `_r`
+   |
+35 |                     let _r = f.read_at(&mut buf, 0usize);
+   |                         +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> disk.weir:38:21
+   |
+38 |                 let c = f.close();
+   |                     ^
+help: write `_c`
+   |
+38 |                 let _c = f.close();
+   |                     +
+
+-- edit disk.weir
+ 
+-const WANT: Int = 6;
++const WANT: Int = 4;
+ 
+-- run weir run --coins 5,6,7 --explain-path disk.weir
+-- out
+rare arms: 2
+  #5 fault: write_at cut short at disk.weir:27:29 in boot ← closure (disk.weir:52:12)
+  #6 part: the short write_at moves half its bytes, not 1 at disk.weir:27:29 in boot ← closure (disk.weir:52:12)
+outcome: value 1
+trace: 
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> disk.weir:14:21
+   |
+14 |                 let s = d.sync();
+   |                     ^
+help: write `_s`
+   |
+14 |                 let _s = d.sync();
+   |                     +
+
+warning[S-UnusedVar]: unused variable `r`; if that is meant, write `_r`
+  --> disk.weir:35:25
+   |
+35 |                     let r = f.read_at(&mut buf, 0usize);
+   |                         ^
+help: write `_r`
+   |
+35 |                     let _r = f.read_at(&mut buf, 0usize);
+   |                         +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> disk.weir:38:21
+   |
+38 |                 let c = f.close();
+   |                     ^
+help: write `_c`
+   |
+38 |                 let _c = f.close();
+   |                     +
+

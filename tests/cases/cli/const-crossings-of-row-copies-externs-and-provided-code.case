@@ -1,0 +1,136 @@
+# R-Comptime clauses 8–9 at what a row copy, an `extern` and a trait's provided code are:
+# `q`'s row-generic `take` copied at the dependent's row is `q`'s code, refused unmarked and
+# run unentered when marked (its private helper is `q`'s to answer for); `q`'s `extern` is
+# refused in a `const fn` as the package's own is; a provided method is refused with what to
+# write instead; a trait's default `const` an impl takes is reported at the impl.
+-- replaces tests/cli.rs const_crossings_of_row_copies_externs_and_provided_code
+-- file app/main.weir
+use q::q::{Src, take};
+struct P { n: usize }
+impl Src for P { fn get(&mut self) -> usize { self.n } }
+const N: usize = { let p = P { n: 1 }; take(&mut p) };
+fn main() -> usize { let a: [usize; N] = [0, 0, 0, 0]; a[0] }
+-- file app/weir.pkg
+package app
+dep q path ../q
+-- file q/q.weir
+pub trait Src { row E; fn get(&mut self) -> usize with Self::E; }
+pub fn take<S: Src>(s: &mut S) -> usize with S::E { s.get() +% 3 }
+-- file q/weir.pkg
+package q
+-- run cd q; weir interface --bless q.weir
+-- out
+wrote q.iface
+-- then q/q.iface
+«...»
+
+pub fn take__q__q<S: canon(Src__q__q__row_take__q__q__S__E)>[__row_S: take__q__q__S__E](s: &mut S) -> usize
+  bound __row_S: take__q__q__S__E any
+  aborts: __row_S.__row
+  scheduling point: __row_S not quiet
+  enters the backing of s
+  writes through s: everything
+  writes regions type S
+  loan of __row_S across the backing of s
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:4:40: error[R-Comptime]: `take` of package `q` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`
+../q/q.weir:2:1: note: `q::q::take` is declared here
+-- remove q/q.iface
+-- file q/q.weir
+fn helper() -> usize { 3 }
+pub trait Src { row E; fn get(&mut self) -> usize with Self::E; }
+pub const fn take<S: Src>(s: &mut S) -> usize with S::E { s.get() +% helper() }
+-- run cd q; weir interface --bless q.weir
+-- out
+wrote q.iface
+-- then q/q.iface
+«...»
+
+pub const fn take__q__q<S: canon(Src__q__q__row_take__q__q__S__E)>[__row_S: take__q__q__S__E](s: &mut S) -> usize
+  bound __row_S: take__q__q__S__E any
+  aborts: __row_S.__row
+  scheduling point: __row_S not quiet
+  enters the backing of s
+  writes through s: everything
+  writes regions type S
+  loan of __row_S across the backing of s
+-- run cd app; weir check --format short main.weir
+-- out
+ok
+-- remove q/q.iface
+-- file app/main.weir
+use q::q::{probe};
+const fn f() -> i64 { probe(3) }
+fn main() -> i64 { f() }
+-- file app/weir.pkg
+package app
+dep q path ../q unsafe
+unsafe main
+-- file q/q.weir
+pub extern "C" fn probe(n: i64) -> i64 with {} { n }
+-- file q/weir.pkg
+package q
+unsafe q
+-- run cd q; weir interface --bless q.weir
+-- out
+no `.iface` to write for q.weir
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:2:23: error[R-Comptime]: extern `probe` runs here, which a `const fn` may not: no `extern` runs at compile time
+../q/q.weir:1:1: note: `q::q::probe` is declared here
+-- file app/main.weir
+use q::q::{Tr};
+struct P { n: usize }
+impl Tr for P { fn a(&self) -> usize { self.n } }
+const N: usize = P { n: 1 }.b();
+fn main() -> usize { N }
+-- file app/weir.pkg
+package app
+dep q path ../q
+-- file q/q.weir
+pub trait Tr { fn a(&self) -> usize; fn b(&self) -> usize { self.a() +% 1 } }
+-- file q/weir.pkg
+package q
+-- run cd q; weir interface --bless q.weir
+-- out
+wrote q.iface
+-- then q/q.iface
+«...»
+
+pub fn Tr__q__q__b<Self_>[Tr: Tr__q__q<Self_>](__self: &Self_) -> usize
+  bound Tr: Tr__q__q<Self_> any row {diverge}
+  scheduling point: Tr not quiet
+  enters the backing of self
+  writes regions type Self_
+  loan of Tr across the backing of self
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:4:18: error[R-Comptime]: `Tr::b`, a provided method of a trait of package `q`, runs at compile time here, but no trait method is `const fn`: implement it in this package's impl, which a `const` may run
+../q/q.weir:1:59: note: `q::q::Tr::b` is declared here
+-- remove q/q.iface
+-- file app/main.weir
+use q::q::{Shape};
+struct Sq {}
+impl Shape for Sq {}
+const N: usize = Sq::SIDES;
+fn main() -> usize { let a: [usize; N] = [0, 0, 0]; a[0] }
+-- file q/q.weir
+pub fn hidden() -> usize { 3 }
+pub trait Shape { const SIDES: usize = hidden(); }
+-- run cd q; weir interface --bless q.weir
+-- out
+wrote q.iface
+-- then q/q.iface
+«...»
+
+pub fn hidden__q__q() -> usize
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:3:1: error[R-Comptime]: `q::q::hidden` of package `q` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`
+../q/q.weir:1:1: note: `q::q::hidden` is declared here
+main.weir:4:1: note: `const` `N` runs it at compile time

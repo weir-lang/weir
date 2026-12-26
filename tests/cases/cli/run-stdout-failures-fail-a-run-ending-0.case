@@ -1,0 +1,39 @@
+# Decision 14690: `weir run` captures the program's standard output, so its `try_write`
+# (`StdoutWrite`) answers `Ok`, and prints it with the report after the run. When that print
+# fails, a run that would exit 0 ends by SIGPIPE for a pipe nobody reads, else exits 9 naming the
+# error on stderr; a run ending `exit 3` keeps its status. `examples/wc.weir` is such a run.
+-- replaces tests/cli.rs run_stdout_failures_fail_a_run_ending_0
+-- file ok.weir
+use std::io::{StdoutWrite, write_all};
+
+fn main() -> Bool with Stdout {
+    with StdoutWrite { write_all(b"hello\n") }.is_ok()
+}
+-- file three.weir
+use std::string::{println};
+
+fn main() -> ExitCode with Stdout {
+    println("hello");
+    ExitCode { code: 3 }
+}
+-- run weir run ok.weir
+-- out
+hello
+outcome: value true
+trace: 
+-- run bash -c '(sleep 0.3; "$WEIR" run ok.weir; echo $? >&2) | true'
+-- err
+141
+-- run bash -c '(sleep 0.3; "$WEIR" run «root»/examples/wc.weir; echo $? >&2) | true'
+-- err
+141
+-- run sh -c '"$WEIR" run ok.weir > /dev/full'
+-- exit 9
+-- err
+weir: standard output: No space left on device (os error 28)
+-- run sh -c '"$WEIR" run three.weir > /dev/full'
+-- exit 3
+-- run bash -c 'trap "" PIPE; (sleep 0.3; "$WEIR" run ok.weir; echo $? >&2) | true'
+-- err
+weir: standard output: Broken pipe (os error 32)
+9

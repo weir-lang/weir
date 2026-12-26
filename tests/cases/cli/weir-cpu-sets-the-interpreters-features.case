@@ -1,0 +1,73 @@
+# Decision 9462 (systems.md §18.4): `WEIR_CPU` names the features the interpreter's root `Cpu`
+# answers present, every one when unset, in `weir run`, `explore` and `test` alike, so a test
+# reaches both branches of a feature test; a feature handler installed where the set lacks its
+# feature halts, and a name that is no feature is refused before the run.
+-- replaces tests/cli.rs weir_cpu_sets_the_interpreters_features
+-- file ask.w
+fn main[cpu: Cpu]() -> Int { if cpu.avx2() { 1 } else { 0 } +% if cpu.sse42() { 10 } else { 0 } +% if cpu.avx512() { 100 } else { 0 } +% if cpu.bmi2() { 1000 } else { 0 } }
+-- file level.w
+fn rank[i: Isa]() -> Int { match i.level() { Baseline => 0, X86V2 => 2, X86V3 => 3, X86V4 => 4 } }
+fn main() -> Int { with i = Widest() { rank[i]() } }
+-- file wide.w
+fn main[cpu: Cpu]() -> Int { with t = HasAvx512[cpu]() { 1 } }
+-- run cd «root»; weir run «dir»/ask.w
+-- out
+outcome: value 1111
+trace: 
+-- run cd «root»; WEIR_CPU=all weir run «dir»/ask.w
+-- out
+outcome: value 1111
+trace: 
+-- run cd «root»; WEIR_CPU=none weir run «dir»/ask.w
+-- out
+outcome: value 0
+trace: 
+-- run cd «root»; WEIR_CPU=avx2 weir run «dir»/ask.w
+-- out
+outcome: value 11
+trace: 
+-- run cd «root»; WEIR_CPU='avx512, bmi2' weir explore «dir»/ask.w
+-- out
+paths: 1 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 1111: 1 paths
+-- run cd «root»; WEIR_CPU=none weir run «root»/tests/corpus/accept/A-cpu-feature-dispatch.w
+-- out
+outcome: value 24
+trace: 
+-- run cd «root»; WEIR_CPU=avx512 weir run «dir»/wide.w
+-- out
+outcome: value 1
+trace: 
+-- run cd «root»; WEIR_CPU=avx2,bmi2 weir run «dir»/wide.w
+-- exit 9
+-- out
+outcome: halt "the CPU lacks `Avx512`"
+trace: 
+-- run cd «root»; weir run «dir»/level.w
+-- out
+outcome: value 3
+trace: 
+-- run cd «root»; WEIR_CPU=none weir run «dir»/level.w
+-- out
+outcome: value 0
+trace: 
+-- run cd «root»; WEIR_CPU=avx2 weir run «dir»/level.w
+-- out
+outcome: value 2
+trace: 
+-- run cd «root»; WEIR_CPU=sse42,bmi2 weir run «dir»/level.w
+-- out
+outcome: value 2
+trace: 
+-- run cd «root»; WEIR_CPU=avx512,bmi2 weir run «dir»/level.w
+-- out
+outcome: value 3
+trace: 
+-- run cd «root»; WEIR_CPU=avx3 weir run «dir»/ask.w
+-- exit 2
+-- err
+weir: `WEIR_CPU` names `avx3`, which is no feature: `all`, `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas
+usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
+                [--format human|short] <file.w|file.weir> [-- args..]

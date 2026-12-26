@@ -1,0 +1,144 @@
+# `weir explain` prints a rule as the specification states it, from the binary alone: a core
+# rule through its `Sources:` line, a named clause with the rule it belongs to, a surface
+# rule's row, and nothing after the statement of a rule with no example; `--list` names each
+# of them once, and a name no rule has is a usage error.
+-- replaces tests/cli.rs explain_prints_a_rule_statement
+-- run cd «root»; weir explain R-DepCycle
+-- out
+R-DepCycle. No package depends on itself through `dep` lines: the line closing a cycle is R-DepCycle, naming the cycle's packages.
+
+Sources: decision 4106.
+
+Stated in docs/core.md §3.
+-- fresh
+-- run cd «root»; weir explain R-AllocNoSuspend
+-- out
+R-AllocNoSuspend. If `E ∈ {Alloc, Free}`, then `S ∉ edges(clauserow(H))`.
+1. A clause of `H` also reaches no scheduling point and does not migrate the task.
+2. So no `Alloc`/`Free` capability migrates or has a scheduling point (R-Bound's default bound).
+
+Sources: decisions 8, 139.
+
+Stated in docs/core.md §3.
+
+Example, saved as `example.weir`:
+
+```weir
+// Allocator handler cannot suspend.
+handler AsyncPool for Alloc in up with io: Io, up: Alloc { fallible fn alloc(l: Layout) { io.readable(); up.alloc(l) } fn free(p: Mem) { up.free(p) } fn resize(p: &mut Mem, l: Layout) { up.resize(p, l) } }
+fn main() with Alloc { with io = LocalExecutor { with p = AsyncPool { () } } }
+```
+
+`weir check example.weir` prints:
+
+```text
+error[R-AllocNoSuspend]: `Alloc` clause `alloc` may suspend
+ --> example.weir:2:91
+  |
+2 | ...oc(l: Layout) { io.readable(); up.alloc(l) } fn free(p: Mem) { up.free(p) } fn resize(p: &...
+  |                    ^^^^^^^^^^^^^
+  = every allocation site would become a suspension point
+```
+-- fresh
+-- run cd «root»; weir explain R-Envelope-Decl
+-- out
+R-Envelope-Decl. a `pub` helper whose inferred `ε_f ⊉ {A, S}` must declare `ε_f`.
+
+Stated in docs/core.md §3, as a clause of R-Envelope: weir explain R-Envelope
+
+Example, saved as `example.weir`:
+
+```weir
+// A `pub fn` whose callback parameter needs a narrower envelope than `{A, S}` must declare it (R-Envelope-Decl).
+effect Db { fn log(m: Str); }
+handler DbLog for Db { fn log(m: Str) { event(m) } }
+// `Tx` designates no canonical abort consumer: one would guard `tx` implicitly (surface.md §9.6)
+struct Tx: linear {}
+fn begin() -> Tx with Db { Db.log("begin"); Tx {} }
+fn commit(tx: Tx) with Db { Db.log("commit"); discard tx }
+fn rollback(tx: Tx) with Db { Db.log("rollback"); discard tx }
+fn parse(x: Int) -> Int with t: Throw { if x < 0 { t.throw("bad input") } else { x } }
+pub fn with_tx(f: fn(Int) -> Int) -> Int with Db any {
+    let tx = begin();
+    let r = f(1);
+    commit(tx);
+    r
+}
+fn main() -> Int with Panic { with DbLog { with_tx(|x| x + 1) } }
+```
+
+`weir check example.weir` prints:
+
+```text
+error[R-Envelope-Decl]: pub `with_tx` must declare the envelope of `f`
+  --> example.weir:10:16
+   |
+10 | pub fn with_tx(f: fn(Int) -> Int) -> Int with Db any {
+   |                ^^^^^^^^^^^^^^^^^
+   = its inferred envelope {S} does not include {A, S}
+```
+-- fresh
+-- run cd «root»; weir explain S-Cap
+-- out
+S-Cap. Reported for: no capability in scope satisfies a callee's parameter, or a bare op is ambiguous; a `?` whose error two `Throw<D>` in scope could each convert (§5); a missing capability once per unit that lacks it
+
+Stated in docs/surface.md §12.
+
+Example, saved as `example.weir`:
+
+```weir
+fn f() -> Int { let b = Box::new(1); *b }
+fn main() -> Int with Alloc { f() }
+```
+
+`weir check example.weir` prints:
+
+```text
+error[S-Cap]: no `Alloc` capability in scope
+ --> example.weir:1:25
+  |
+1 | fn f() -> Int { let b = Box::new(1); *b }
+  |                         ^^^^^^^^^^^
+help: add `Alloc` to the row of `f`
+  |
+1 | fn f() -> Int with Alloc { let b = Box::new(1); *b }
+  |               +++++++++++
+```
+-- fresh
+-- run cd «root»; weir explain --list
+-- out
+«...»
+R-NoReentry        What `aᵢ` of `c.op(ā)` runs, it runs under the loan `op`'s clause holds of its receiver (R-Loan clause 5), and it may enter `c` only where that loan admits it.
+«...»
+R-Loan             A use of a capability borrows, for its duration, the state of every instance it may enter, exclusively under an exclusive receiver and shared under a `shared` one, and it conflicts with every borrow of that state that is live after the use, pending, or handed to it, unless both are shared.
+R-AllocNoSuspend   If `E ∈ {Alloc, Free}`, then `S ∉ edges(clauserow(H))`.
+«...»
+R-Footprint        A function's summary records, per `&mut` parameter `p`, the places of `*p` its body may write (its *footprint*: fields, and the element storage they hold) and whether it may change a shape behind `p`, and a call forgets only the facts, ends only the loans (R-Loan clause 15), and retires only the shapes, the footprints of its arguments cover.
+R-Disjoint         A call whose result is declared to borrow elements of a parameter's storage (`-> &{v[i]} T`, `-> &mut {v[lo..hi]} T`) lends only those elements, and R-Loan compares two lent ranges of the same storage by decision 15's facts.
+«...»
+R-Interface        Each program file `X`, the entry and each module it loads, is in the package of the nearest ancestor directory holding a `weir.pkg`, whatever package the file that loads it is in.
+«...»
+W-Move             A moved value is not used again.
+«...»
+R-DepCycle         No package depends on itself through `dep` lines: the line closing a cycle is R-DepCycle, naming the cycle's packages.
+R-DepName          A package's items and `.iface` entries are named by its declared name (surface.md §11), so a dependency graph holds one package per declared name: a second package of a name is R-DepName at its `package` line.
+«...»
+R-Envelope-Decl    a `pub` helper whose inferred `ε_f ⊉ {A, S}` must declare `ε_f`.
+«...»
+S-Match            a `[v](p)` arm not first of exactly two with `_` second, a `match` (§5 "Patterns") that misses a value (a `let` pattern without an `else` included), a variant pattern with the wrong number of fields, a struct pattern that leaves a field unnamed without `..` (outside its module, any struct with a private field, §11) or names one twice, a by-value `match` binding a non-`copy` field of a struct with drop glue outside its module, or what such a field holds, or leaving a non-`copy` field to `_` where an arm takes one apart in its module (§5 "Patterns"), or a non-`copy` element of an array, an array pattern on a `&mut` array reaching two elements, a name bound twice in one pattern or not in every alternative, a `match` too large to compile as a chain or to judge its coverage (§5 "Patterns"); as a warning, an unreachable arm
+«...»
+S-Module           a `use`d module file is missing or has the module path of another loaded file; a package file, the entry included, whose path under its package's root is not identifiers (§11)
+S-UnusedVar        a warning: a `let`, parameter (a trait impl method's and a handler clause's too, as Rust's), pattern, closure, `for` or `cont` binder of the program's own files that no code reads, or that code only assigns whole (`x = e`); a name starting with `_` and `self` are never judged, nor an `extern`'s parameters, a region owner, a parameter its list binds twice (W-Name's), a parameter or local its signature or a written type names (a `requires`, an `ensures`, a borrow's origin `&{a, b} T`, the op's or trait method's a clause answers), or a binder of a body that failed to lower; a name bound in each alternative of an or-pattern is one variable, one warning; its fix renames it `_x` at every place it is bound (`x: _x` for a struct pattern's shorthand field) and at each whole assignment
+S-UnusedImport     a warning: a name a `use` of the program's own files binds that the file never names, one warning per `use`, naming each such name; its fix deletes those names with their separators, or the whole `use` when it binds nothing used.
+«...»
+-- fresh
+-- run cd «root»; weir explain R-Nope
+-- exit 2
+-- err
+weir: no rule `R-Nope`: a diagnostic names its rule in `error[…]`, and `weir explain --list` prints every rule
+-- fresh
+-- run cd «root»; weir explain
+-- exit 2
+-- err
+weir: missing <rule>
+usage: weir explain <rule> | --list

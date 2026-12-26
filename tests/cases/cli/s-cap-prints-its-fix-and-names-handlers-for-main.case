@@ -1,0 +1,34 @@
+# S-Cap prints its fix as a `help:` line where the row atom goes and quotes no doc comment of
+# the callee; in `main`, an effect the root does not supply gets no row atom (it would be
+# W-Root) but the handlers in scope to install.
+-- replaces tests/cli.rs s_cap_prints_its_fix_and_names_handlers_for_main
+-- file t.weir
+use std::test::{assert_eq};
+struct P { v: Int }
+fn helper() -> Int with Alloc { let b = new P { v: 3 }; b.v }
+fn f() -> Int { helper() }
+fn main() -> Int { assert_eq(1, 1); f() }
+-- run weir check --format short t.weir
+-- exit 1
+-- err
+t.weir:4:17: error[S-Cap]: no `Alloc` capability in scope, which `helper` needs
+t.weir:4:15: help: add `Alloc` to the row of `f`
+t.weir:5:20: error[S-Cap]: no `Panic` capability in scope, which `assert_eq` needs
+t.weir:5:18: help: add `Panic` to the row of `main`
+t.weir:5:20: error[S-Cap]: no `Free` capability in scope, which `assert_eq` needs
+t.weir:5:18: help: add `Free` to the row of `main`
+-- file t.weir
+effect Config { fn get() -> Int; }
+handler Fixed for Config { fn get() { 7 } }
+handler Other(n: Int) for Config { fn get() { self.n } }
+fn read() -> Int with Config { get() }
+fn main() -> Int { read() +% get() }
+-- run weir check --format short t.weir
+-- exit 1
+-- err
+t.weir:5:20: error[S-Cap]: no `Config` capability in scope, which `read` needs; 1 other use in `main` needs `Config` too; the root supplies `main` no `Config`; install a handler: `with <H> { … }` (in scope: `Fixed`, `Other`)
+t.weir:5:30: note: `get` needs `Config` here too
+-- run weir check --format json t.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"t.weir","line":5,"col":20,"end_line":5,"end_col":26},"message":"no `Config` capability in scope, which `read` needs; 1 other use in `main` needs `Config` too; the root supplies `main` no `Config`; install a handler: `with <H> { … }` (in scope: `Fixed`, `Other`)","notes":[{"location":{"file":"t.weir","line":5,"col":30,"end_line":5,"end_col":35},"message":"`get` needs `Config` here too"}],"chain":[],"fixes":[]}]}

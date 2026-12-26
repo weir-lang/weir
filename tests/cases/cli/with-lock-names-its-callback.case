@@ -1,0 +1,43 @@
+# `with_lock`'s call of a callback given by name names it as a call by name does (R-Envelope
+# clause 8, `fn_value_call`): a `let`-bound closure's envelope entry and a callback
+# parameter's are reported as `g`'s and `f`'s, not an anonymous callback's (decision 7270).
+-- replaces tests/cli.rs with_lock_names_its_callback
+-- file lock_let.w
+extern "C" fn poke(a: Int) -> Int { a }
+struct Q: forget copy { x: Int }
+handler Bk[up: Alloc] for Alloc region up { tail alloc(l: Layout) { poke(1); up.alloc(l) } tail free(m: Mem[_]) { poke(1); up.free(m) } tail resize(m: &mut Mem[_], l: Layout) { up.resize(m, l) } }
+limit soft = names only {Alloc, Free, Lock} ground {heap, block, halt};
+fn main[lk: Lock, al: Alloc]() -> Int {
+    with bk = Bk[al] {
+        let a = arena[bk]();
+        let g: fn(&mut Arena) -> Unit within soft = |x: &mut Arena| -> Unit { let q = alloc_ref(*x, Q { x: 1 }); () };
+        let m = mutex<Arena>(a);
+        lk.with_lock(&m, g);
+        destroy m;
+        1
+    }
+}
+-- run weir check --format short lock_let.w
+-- exit 1
+-- err
+lock_let.w:10:9: error[R-BoundSupply]: `g` has envelope `soft`, but its call here runs the `Alloc` capability `bk` of what its arguments carry, whose clause row {foreign} is not within `soft`
+-- fresh
+-- file lock_param.w
+extern "C" fn poke(a: Int) -> Int { a }
+struct Q: forget copy { x: Int }
+handler Bk[up: Alloc] for Alloc region up { tail alloc(l: Layout) { poke(1); up.alloc(l) } tail free(m: Mem[_]) { poke(1); up.free(m) } tail resize(m: &mut Mem[_], l: Layout) { up.resize(m, l) } }
+limit soft = names only {Alloc, Free, Lock} ground {heap, block, halt};
+fn app[lk: Lock, al: Alloc](f: fn(&mut Arena) -> Unit within soft) -> Int {
+    with bk = Bk[al] {
+        let a = arena[bk]();
+        let m = mutex<Arena>(a);
+        lk.with_lock(&m, f);
+        destroy m;
+        1
+    }
+}
+fn main[lk: Lock, al: Alloc]() -> Int { app[lk, al](|x: &mut Arena| -> Unit { let q = alloc_ref(*x, Q { x: 1 }); () }) }
+-- run weir check --format short lock_param.w
+-- exit 1
+-- err
+lock_param.w:9:9: error[R-BoundSupply]: `f` runs within `soft`, but argument 1 carries the `Alloc` capability, whose clause row {foreign} is not within `soft`

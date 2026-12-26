@@ -1,0 +1,105 @@
+# A performer whose op's `once` clause resumes it before returning runs that clause in the
+# handler's drive, past a suspension rather than a call; the clause's push is still what the
+# performer reaches, so its verdict is `yes`, never `no`.
+-- replaces tests/cli.rs cost_report::cost_report_follows_a_suspending_perform_to_its_clause
+-- file p.weir
+use std::buf::{Buf};
+
+effect Note {
+    once fn note(x: u8);
+}
+
+handler Keep<r>(out: &mut Buf<u8> in r) for Note with Alloc in r {
+    once fn note(x) cont k {
+        self.out.push(x);
+        let r = resume k(());
+        r
+    }
+}
+
+fn hot(n: u8) with Note {
+    for i in 0..n {
+        note(i)
+    }
+}
+
+fn main() -> usize with Alloc {
+    let b: Buf<u8> = Buf::new();
+    with Keep(&mut b) {
+        hot(4)
+    };
+    b.len()
+}
+-- run weir build --emit-llvm -o «dir»/p.ll --cost-report p.weir
+-- out
+cost report: p.weir, block moves over 64 bytes
+Keep.note: clause `once`, run by its drive at p.weir:8, Keep[Alloc]
+Keep.note kind: drive clause
+Keep.note allocates: yes
+Keep.note allocs: 0
+Keep.note allocs-reached: 3 sites in 1 instance
+Keep.note bounds: 0 retained, 0 proved
+Keep.note copies: 0
+hot: fn at p.weir:15, hot[Keep[Alloc]]
+hot kind: suspending
+hot allocates: yes
+hot suspends: perform `Note.note`, a `once` clause of `Keep` at p.weir:17
+hot frame: 40 bytes, align 8
+hot frame-start: by `with-body@p.weir:24` at p.weir:24: the caller's call area, in the caller's frame, shared by the calls it makes
+hot allocs: 0
+hot allocs-reached: 3 sites in 1 instance
+hot bounds: 0 retained, 0 proved
+hot copies: 0
+main: fn at p.weir:21, main[Alloc]
+main kind: plain
+main allocates: yes
+main allocs: 0
+main allocs-reached: 5 sites in 3 instances
+main bounds: 0 retained, 0 proved
+main copies: 0
+with-body@p.weir:24: with body at p.weir:24
+with-body@p.weir:24 kind: suspending
+with-body@p.weir:24 allocates: yes
+with-body@p.weir:24 suspends: perform `Note.note`, a `once` clause of `Keep` at p.weir:17, via `hot`
+with-body@p.weir:24 frame: 80 bytes, align 8
+with-body@p.weir:24 frame-start: by `main` at p.weir:23: a local of the caller, in the caller's stack, one per start
+with-body@p.weir:24 allocs: 0
+with-body@p.weir:24 allocs-reached: 3 sites in 1 instance
+with-body@p.weir:24 bounds: 0 retained, 0 proved
+with-body@p.weir:24 copies: 0
+drop std::buf::Buf: glue at <std>/buf.weir:«n», std::buf::Buf<u8>[Alloc]
+drop std::buf::Buf kind: plain
+drop std::buf::Buf allocates: yes
+drop std::buf::Buf allocs: 1
+drop std::buf::Buf alloc: free at <std>/buf.weir:«n» by the root heap
+drop std::buf::Buf allocs-reached: 0 sites
+drop std::buf::Buf bounds: 0 retained, 0 proved
+drop std::buf::Buf copies: 0
+std::buf::Buf::with_capacity: fn at <std>/buf.weir:«n», std::buf::Buf::with_capacity<u8>[Alloc]
+std::buf::Buf::with_capacity kind: plain
+std::buf::Buf::with_capacity allocates: yes
+std::buf::Buf::with_capacity allocs: 1
+std::buf::Buf::with_capacity alloc: alloc at <std>/buf.weir:«n» by the root heap
+std::buf::Buf::with_capacity allocs-reached: 0 sites
+std::buf::Buf::with_capacity bounds: 0 retained, 0 proved
+std::buf::Buf::with_capacity copies: 0
+std::buf::Buf::new: fn at <std>/buf.weir:«n», std::buf::Buf::new<u8>[Alloc]
+std::buf::Buf::new kind: plain
+std::buf::Buf::new allocates: yes
+std::buf::Buf::new allocs: 0
+std::buf::Buf::new allocs-reached: 1 site in 1 instance
+std::buf::Buf::new bounds: 0 retained, 0 proved
+std::buf::Buf::new copies: 0
+std::buf::Buf::push: fn at <std>/buf.weir:«n», std::buf::Buf::push<u8>[Alloc]
+std::buf::Buf::push kind: plain
+std::buf::Buf::push allocates: yes
+std::buf::Buf::push allocs: 3
+std::buf::Buf::push alloc: alloc at <std>/buf.weir:«n» by the root heap
+std::buf::Buf::push alloc: free at <std>/buf.weir:«n» by the root heap
+std::buf::Buf::push alloc: resize at <std>/buf.weir:«n» by the root heap
+std::buf::Buf::push allocs-reached: 0 sites
+std::buf::Buf::push bounds: 0 retained, 0 proved
+std::buf::Buf::push copies: 1
+std::buf::Buf::push copy: memmove at <std>/buf.weir:«n», a run-time length
+totals: 8 instances, 2 suspending, 5 allocation sites, 0 retained bounds checks, 0 proved, 1 block move
+-- made p.ll

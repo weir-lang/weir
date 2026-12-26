@@ -1,0 +1,39 @@
+# Decision 14227: the interpreter's lease lasts only its copy, so a writer of the mapped file
+# opens it at once (with the lease kept it would wait the kernel's `lease-break-time`, 45 s by
+# default), and the view keeps the bytes of the map.
+-- replaces tests/cli.rs host_map::host_map_lets_a_writer_through_after_its_copy
+-- file kept.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::io::{read_line};
+
+// Maps `f.txt`, makes `ready`, waits for a line and prints the view.
+fn kept(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Stdin, Stdout, Alloc {
+    let m = dir.map(b"f.txt")?;
+    dir.write_all(b"ready", b"")?;
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    Stdout.write_bytes(m.bytes());
+    Ok(())
+}
+
+fn main() -> Int with Sys, Stdin, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                let _ = kept(&dir);
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+-- file f.txt
+old
+-- run mkfifo in
+-- run bash -c '"$WEIR" run kept.weir < in & exec 3> in; until [ -e ready ]; do sleep 0.02; done; timeout 10 sh -c "echo new > f.txt" || echo the writer waited; echo go >&3; wait $!'
+-- out
+old
+outcome: value 0
+trace: 

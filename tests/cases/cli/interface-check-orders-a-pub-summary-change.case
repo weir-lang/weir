@@ -1,0 +1,103 @@
+# A committed entry is a declaration the body must stay below (R-Interface): calling the
+# callback last no longer pins `l` (R-Migrate), which narrows `twice`'s interface, so the
+# check passes and reports the entry as narrowable; the body checked against the narrowed
+# entry pins `l` again, which widens it, and that fails.
+-- replaces tests/cli.rs interface_check_orders_a_pub_summary_change
+-- file iface-pub.w
+// `tests/cli.rs`: `weir interface` prints `interface.iface`, and `--check` against it passes.
+effect Lg { tail op log(m: Str) -> Unit; }
+effect St { tail op peek() -> &Int; once op step() -> Unit; tail op bump() -> Unit; }
+handler L for Lg { tail log(m: Str) { event(m) } }
+handler Counter[l: Lg, al: Alloc](mut n: Int, z: Int) for St {
+    tail peek() { &self.z }
+    tail bump() { self.n = self.n +% 1 }
+    once step() cont k { l.log("s"); let r = resume k(()); l.log("t"); r }
+    finally { let m = self.n; l.log("f") }
+}
+handler Hop for Io shared strict { once readable() cont k { migrate(); resume k(()) } }
+pub fn twice[l: Lg](f: fn() -> Unit) -> Unit { l.log("a"); l.log("b"); f() }
+pub fn pause[l: Lg, io: Io migrates]() -> Unit { l.log("p"); io.readable() }
+struct P: forget copy { x: Int }
+pub fn fill<r: region>(a: &mut Arena[r]) -> Int { let h = alloc_ref(a, P { x: 4 }); h.x }
+struct Cache: destruct { a: Arena, head: Option<Ref[home] P> } drop { let a = self.a; with a { let h = alloc_ref(a, P { x: 1 }); () } }
+pub fn kill<r: region>(c: Cache[r]) -> Unit { destroy c }
+fn helper[l: Lg]() -> Unit { l.log("h") }
+pub fn nest[l: Lg inside(n)](n: &Int) -> Unit { l.log("n") }
+fn main[al: Alloc]() -> Unit {
+    with l = L { twice[l](|| -> Unit { helper[l]() }) };
+    with l = L { with c = Counter[l, al](1, 0) { c.step(); let p = c.peek(); event("v") } };
+    let n = 1;
+    with l = L { nest[l](&n) }
+}
+-- run weir interface --check «root»/tests/cli/interface.iface iface-pub.w
+-- out
+ok
+narrowable: these bodies need less than «root»/tests/cli/interface.iface declares:
+@@ pub fn twice[l: Lg](f: fn() -> Unit) -> Unit
+-   callback f: envelope edges {A, S}; pinned: l not portable
++   callback f: envelope edges {A, S}
+-- fresh
+-- copy tests/cli/interface.w iface-wider.w
+-- file s2/narrowed.iface
+drop Cache
+
+fn helper[l: Lg]() -> Unit
+  bound l: Lg
+  scheduling point: l not quiet
+
+fn main[al: Alloc]() -> Unit
+  bound al: Alloc { alloc: tail } any movable forget shared portable row {heap, block, halt}
+  scheduling point: always
+
+handler Counter[l: Lg, al: Alloc] for St
+  bound l: Lg
+  bound al: Alloc
+  answer: R linear
+  resume: {A, S} pinned
+  clause step: may diverge: l not terminates; scheduling point: l not quiet; holds the loan of l at a scheduling point: l not quiet; row {Lg of l}; uses l; enters l
+  op peek result borrows the state
+  clauses: may diverge: l not terminates; scheduling point: l not quiet; holds the loan of l at a scheduling point: l not quiet; row {Lg of l}; uses l; enters l
+  clauses resume admitting {A, S}
+  finally: may diverge: l not terminates; scheduling point: l not quiet; holds the loan of l at a scheduling point: l not quiet; row {Lg of l}; uses l; enters l
+  finally reads fields n
+  finally names l
+
+handler Hop for Io
+  answer: R linear
+  resume: {A, S} migrates
+  clauses resume admitting {A, S}
+
+handler L for Lg
+  answer: R linear
+  resume: {A, S} migrates
+
+pub fn fill<r: region>(a: &mut Arena[r]) -> Int
+  enters the backing of a
+  reads regions r
+  writes regions allocator r
+
+pub fn kill<r: region>(c: Cache[r]) -> Unit
+  enters the backing of c
+  writes regions allocator r
+
+pub fn nest[l: Lg](n: &Int) -> Unit
+  bound l: Lg any inside(n)
+  scheduling point: l not quiet
+
+pub fn pause[l: Lg, io: Io]() -> Unit
+  bound l: Lg any
+  bound io: Io
+  aborts: io.readable
+  scheduling point: always
+
+pub fn twice[l: Lg](f: fn() -> Unit) -> Unit
+  bound l: Lg any
+  scheduling point: l not quiet
+  callback f: envelope edges {A, S}
+-- run weir interface --check «dir»/s2/narrowed.iface iface-wider.w
+-- exit 6
+-- out
+the `pub` interface differs from «dir»/s2/narrowed.iface:
+@@ pub fn twice[l: Lg](f: fn() -> Unit) -> Unit
+-   callback f: envelope edges {A, S}
++   callback f: envelope edges {A, S}; pinned: l not portable

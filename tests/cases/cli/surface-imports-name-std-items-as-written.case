@@ -1,0 +1,84 @@
+# Decision 2500: a surface program names each std item as the file holding the text imports
+# it (`Clock` in `main.weir`, `Buf` in `util.weir`), and by its path where that file does not
+# (`std::buf::Buf` in `main.weir`), in `weir interface` and `weir query`; a module the file
+# imports by `use m;` by its binding. The committed `.iface` keeps the Core W names its entries
+# are matched by.
+-- replaces tests/cli.rs surface_imports_name_std_items_as_written
+-- file main.weir
+use std::time::{Clock};
+use std::sim::{Draws, world};
+use util;
+
+fn stamp() -> Int with Clock {
+    Clock.now()
+}
+
+fn main() -> Int with Alloc, Panic {
+    world(0, Draws::Seed(1), || {
+        let b = util::make();
+        util::fill(&mut b, stamp());
+        let n = b.len();
+        destroy b;
+        if n == 1usize { 1 } else { 0 }
+    })
+}
+-- file util.weir
+use std::buf::{Buf};
+
+pub fn make() -> Buf<Int> with Alloc {
+    Buf::new()
+}
+
+pub fn fill(b: &mut Buf<Int>, n: Int) with Alloc {
+    b.push(n);
+}
+-- file weir.pkg
+package demo
+-- run weir interface --bless main.weir
+-- out
+wrote util.iface
+-- then util.iface
+«...»
+
+pub fn fill__demo__util[Alloc: Alloc](b: &mut Buf__std__buf<Int>[_], n: Int) -> Unit
+  bound Alloc: Alloc any
+  aborts: Alloc.alloc
+  writes through b: {cap, data, len, [..]} and its shape
+
+pub fn make__demo__util[Alloc: Alloc]() -> Buf__std__buf<Int>[_]
+  bound Alloc: Alloc any
+  aborts: Alloc.alloc
+-- run weir interface main.weir
+-- out
+fn main[Alloc: Alloc, Panic: Panic]() -> Int
+  bound Alloc: Alloc { alloc: tail } any movable forget shared portable row {heap, block, halt}
+  bound Panic: Panic { panic: terminal } any quiet movable forget shared portable row {heap, block, io, halt}
+  may diverge
+  scheduling point: always
+
+fn stamp[Clock: Clock]() -> Int
+  bound Clock: Clock
+  scheduling point: Clock not quiet
+
+pub fn demo::util::fill[Alloc: Alloc](b: &mut Buf<Int>[_], n: Int) -> Unit
+  bound Alloc: Alloc any
+  aborts: Alloc.alloc
+  writes through b: {cap, data, len, [..]} and its shape
+
+pub fn demo::util::make[Alloc: Alloc]() -> Buf<Int>[_]
+  bound Alloc: Alloc any
+  aborts: Alloc.alloc
+-- run weir check main.weir
+-- out
+ok
+-- run weir query row stamp main.weir
+-- out
+bound Clock: Clock
+-- run weir query interface demo::util::make main.weir
+-- out
+pub fn demo::util::make[Alloc: Alloc]() -> Buf<Int>[_]
+  bound Alloc: Alloc any
+  aborts: Alloc.alloc
+-- run weir query type 11:17 main.weir
+-- out
+std::buf::Buf<Int>[heap]

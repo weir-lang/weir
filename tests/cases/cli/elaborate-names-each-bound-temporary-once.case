@@ -1,0 +1,85 @@
+# An element field assignment binds its value to a temporary before it takes the place's
+# `&mut` (`bind_value_temp`), here after the value's own temporary for `vs.get_ref_checked(0)`:
+# each is named once. A repeated name would still mean the same program, as each `let`
+# shadows the one before and every temporary is used only in its own statement after it is
+# bound, so only the elaboration shows it (decision 7343).
+-- replaces tests/cli.rs elaborate_names_each_bound_temporary_once
+-- file temps.weir
+use std::buf::{Buf};
+struct V: copy forget { pos: usize }
+fn main() -> usize with Alloc, Panic {
+    let vs: Buf<V> = Buf::new();
+    vs.push(V { pos: 1 });
+    vs[0].pos = vs.get_ref_checked(0).pos + 1;
+    let n = vs[0].pos;
+    destroy vs;
+    n
+}
+-- run weir elaborate temps.weir
+-- out
+struct V: forget copy {
+    pos: usize,
+}
+
+fn main[Alloc: Alloc, Panic: Panic]() -> usize {
+    let vs: Buf__std__buf<V>[_] = Buf__std__buf__new<V>[Alloc]();
+    Buf__std__buf__push<V>[Alloc](&mut vs, V { pos: 1usize });
+    let __b1 = Buf__std__buf__get_ref_checked<V>[Panic](&vs, 0usize);
+    let __b2 = add[Panic](__b1.pos, 1usize);
+    let __b3 = Buf__std__buf__get_mut_checked<V>[Panic](&mut vs, 0usize);
+    (*__b3).pos = __b2;
+    let n = Buf__std__buf__get_checked<V>[Panic](&vs, 0usize).pos;
+    destroy vs;
+    n
+}
+
+struct Buf__std__buf as Buf<T: linear>: destruct unsafe portable(T) {
+    data: Ptr[home] T,
+    len: usize,
+    cap: usize,
+} drop[Free: Free[home]] {
+    unsafe {
+        for i in 0usize..self.len { destroy_raw(ptr_offset(self.data, i)) };
+        free_raw[Free](self.data, self.cap)
+    }
+}
+
+pub fn Buf__std__buf__with_capacity<T: linear, r: region>[Alloc: Alloc[r]](cap: usize) -> Buf__std__buf<T>[r] {
+    let data: Ptr[r] T = alloc_raw<T>[Alloc](cap);
+    unsafe { Buf__std__buf<T> { data: data, len: 0usize, cap: cap } }
+}
+
+pub fn Buf__std__buf__new<T: linear, r: region>[Alloc: Alloc[r]]() -> Buf__std__buf<T>[r] { Buf__std__buf__with_capacity<T>[Alloc](0usize) }
+
+pub fn Buf__std__buf__get_ref<T: linear, r: region>(__self: &Buf__std__buf<T>[r], i: usize) -> &{__self[i]} T requires i < __self.len { unsafe { ptr_ref(ptr_offset(__self.data, i)) } }
+
+pub fn Buf__std__buf__get_ref_checked<T: linear, r: region>[Panic: Panic {panic: raise}](__self: &Buf__std__buf<T>[r], i: usize) -> &{__self[i]} T {
+    if i < __self.len { Buf__std__buf__get_ref<T>(__self, i) } else { panic_bounds[Panic](i, __self.len) }
+}
+
+pub fn Buf__std__buf__get_mut<T: linear, r: region>(__self: &mut Buf__std__buf<T>[r], i: usize) -> &mut {__self[i]} T requires i < __self.len { unsafe { ptr_mut(ptr_offset(__self.data, i)) } }
+
+pub fn Buf__std__buf__get_mut_checked<T: linear, r: region>[Panic: Panic {panic: raise}](__self: &mut Buf__std__buf<T>[r], i: usize) -> &mut {__self[i]} T {
+    if i < __self.len { Buf__std__buf__get_mut<T>(__self, i) } else { panic_bounds[Panic](i, __self.len) }
+}
+
+pub fn Buf__std__buf__get<T: copy, r: region>(__self: &Buf__std__buf<T>[r], i: usize) -> T requires i < __self.len { unsafe { ptr_read(ptr_offset(__self.data, i)) } }
+
+pub fn Buf__std__buf__get_checked<T: copy, r: region>[Panic: Panic {panic: raise}](__self: &Buf__std__buf<T>[r], i: usize) -> T {
+    if i < __self.len { Buf__std__buf__get<T>(__self, i) } else { panic_bounds[Panic](i, __self.len) }
+}
+
+pub fn Buf__std__buf__push<T: drops {Alloc}, r: region>[Alloc: Alloc[r]](__self: &mut Buf__std__buf<T>[r], x: T) -> Unit {
+    if __self.len == __self.cap {
+        let cap = saturating_add(saturating_mul(__self.cap, 2usize), 1usize);
+        let data = unsafe { realloc_raw[Alloc](__self.data, __self.cap, cap) } on_abort { destroy x };
+        unsafe {
+            __self.data = data;
+            __self.cap = cap;
+        }
+    } else { () };
+    unsafe {
+        ptr_write(ptr_offset(__self.data, __self.len), x);
+        __self.len = __self.len +% 1usize;
+    }
+}

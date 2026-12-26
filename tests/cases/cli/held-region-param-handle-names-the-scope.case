@@ -1,0 +1,22 @@
+# A task handed to the caller's executor holding a handle into a region parameter is refused at
+# the hand-over with what to write instead (decision 13230): the corpus compares only the
+# (rule, line) set. The advice followed, the task forked into a scope the function installs and
+# the write after that scope, checks.
+-- replaces tests/cli.rs held_region_param_handle_names_the_scope
+-- copy tests/corpus/reject/R-held-region-param-handle-escape.w esc.w
+-- run weir check --format short esc.w
+-- exit 1
+-- err
+esc.w:64:13: error[R-Escape]: a `held` argument is a task that may run until `Tasks`'s `finally` ends, and it holds a `Ref[q] Node`, whose storage lies in region `q`, which this code binds nowhere: that storage may end first, and code beside the task may write it unseen. Fork it into a scope this code installs over `t`, whose `with` ends first (`with sc = Scope[t](t.open()) { sc.fork(…) }`); or capture a borrow the caller lends instead (a parameter of type `&…`), which `t`'s bound can name `inside(…)`; or hand the task over where `q`'s owner is bound
+-- edit esc.w
+ fn go<q: region>[t: Tasks portable migrates cross](y: Ref[q] Node) -> Unit {
+-    t.spawn(|| -> Unit { let k = y.v; });
+-    t.yield_now();
++    with s = Scope[t](t.open()) {
++        s.fork(|| -> Unit { let k = y.v; });
++        t.yield_now()
++    };
+     y.v = 2
+-- run weir check esc.w
+-- out
+ok

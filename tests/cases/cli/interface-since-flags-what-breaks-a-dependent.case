@@ -1,0 +1,1447 @@
+# Each change a dependent's check fails on is breaking, exit 6: a `pub fn` renamed; a type,
+# effect, handler or field made private; a `pub fn` naming an effect no `pub fn` named, against
+# a ceiling; a blanket impl overlapping the dependent's own; a first `unsafe` grant; a rename
+# in a module the entry does not load; a `pub handler`'s answer; a type reached only through
+# another (reach runs to a fixpoint); an impl at a `pub` type, though one at the prelude's
+# `Option` of a private type is not counted.
+-- replaces tests/cli.rs interface_since_flags_what_breaks_a_dependent
+-- file lib1/lib.weir
+pub fn one() -> Int { 1 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub fn one__lib__lib() -> Int
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn one__lib__lib() -> Int
+-- file repo/lib.weir
+pub fn one() -> Int { 1 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+1f75f2585ceb471394bfa816e0322db859ff6319
+-- file app1/main.weir
+use lib::lib::{one};
+fn main() -> Int { one() }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+pub fn uno() -> Int { 1 }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn uno__lib__lib() -> Int
+-- edit repo/lib.iface
+ 
+-pub fn one__lib__lib() -> Int
++pub fn uno__lib__lib() -> Int
+-- file repo/lib.weir
+pub fn uno() -> Int { 1 }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+604fb23318da29a850f1990d7482e3be1cfff27d
+-- file app2/main.weir
+use lib::lib::{one};
+fn main() -> Int { one() }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 1f75f2585ceb471394bfa816e0322db859ff6319 lib.weir
+-- exit 6
+-- out
+removed   pub fn lib::lib::one() -> Int
+added     pub fn lib::lib::uno() -> Int
+2 items differ from 1f75f2585ceb471394bfa816e0322db859ff6319
+compatibility of package `lib`: breaking (1 item: removed `lib::lib::one`): a minor release before 1.0, a major one from 1.0
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[S-Name]: module `lib` has no item `one`
+ --> main.weir:1:16
+  |
+1 | use lib::lib::{one};
+  |                ^^^
+
+error[S-Cap]: no capability in scope provides op `one`
+ --> main.weir:2:20
+  |
+2 | fn main() -> Int { one() }
+  |                    ^^^^^
+
+-- fresh
+-- file lib1/lib.weir
+pub struct Point: copy { pub x: Int }
+pub fn zero() -> Int { 0 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub struct Point: copy { pub x: Int }
+pub fn zero() -> Int { 0 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+d5dc2b443452a1a7580f3b2afaf79979d9e1c5d9
+-- file app1/main.weir
+use lib::lib::{Point};
+fn main() -> Int { let p = Point { x: 1 }; p.x }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+struct Point: copy { pub x: Int }
+pub fn zero() -> Int { 0 }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+struct Point: copy { pub x: Int }
+pub fn zero() -> Int { 0 }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+c29d4c5713ac46403b07b4b4c8dc5ba27f067204
+-- file app2/main.weir
+use lib::lib::{Point};
+fn main() -> Int { let p = Point { x: 1 }; p.x }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since d5dc2b443452a1a7580f3b2afaf79979d9e1c5d9 lib.weir
+-- exit 6
+-- out
+removed   struct lib::lib::Point
+1 item differs from d5dc2b443452a1a7580f3b2afaf79979d9e1c5d9
+compatibility of package `lib`: breaking (1 item: removed `struct lib::lib::Point`): a minor release before 1.0, a major one from 1.0
+-- err
+warning[S-UnusedItem]: struct `Point` is never used
+ --> lib.weir:1:8
+  |
+1 | struct Point: copy { pub x: Int }
+  |        ^^^^^
+  = no `pub` item, `main`, test, `const _` or `canon` declaration reaches it
+
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[S-Name]: `Point` is private
+ --> main.weir:1:16
+  |
+1 | use lib::lib::{Point};
+  |                ^^^^^
+
+error[S-Name]: `Point` is private
+ --> main.weir:2:28
+  |
+2 | fn main() -> Int { let p = Point { x: 1 }; p.x }
+  |                            ^^^^^
+
+-- fresh
+-- file lib1/lib.weir
+pub effect Log { tail fn log(n: Int); }
+pub handler Quiet for Log { tail fn log(n) { } }
+pub fn zero() -> Int { 0 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- err
+warning[S-UnusedVar]: unused variable `n`; if that is meant, write `_n`
+ --> lib.weir:2:41
+  |
+2 | pub handler Quiet for Log { tail fn log(n) { } }
+  |                                         ^
+help: write `_n`
+  |
+2 | pub handler Quiet for Log { tail fn log(_n) { } }
+  |                                         +
+
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub effect Log { tail fn log(n: Int); }
+pub handler Quiet for Log { tail fn log(n) { } }
+pub fn zero() -> Int { 0 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+84be32eee028c189083af2020671583f32da578f
+-- file app1/main.weir
+use lib::lib::{Log, Quiet};
+fn f() with Log { log(1) }
+fn main() -> Int { with Quiet { f() }; 0 }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+effect Log { tail fn log(n: Int); }
+handler Quiet for Log { tail fn log(n) { } }
+pub fn zero() -> Int { 0 }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- err
+warning[S-UnusedVar]: unused variable `n`; if that is meant, write `_n`
+ --> lib.weir:2:37
+  |
+2 | handler Quiet for Log { tail fn log(n) { } }
+  |                                     ^
+help: write `_n`
+  |
+2 | handler Quiet for Log { tail fn log(_n) { } }
+  |                                     +
+
+-- then lib2/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+effect Log { tail fn log(n: Int); }
+handler Quiet for Log { tail fn log(n) { } }
+pub fn zero() -> Int { 0 }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+22132b4476b111168a38bbe0a9ce9095a36ba6ae
+-- file app2/main.weir
+use lib::lib::{Log, Quiet};
+fn f() with Log { log(1) }
+fn main() -> Int { with Quiet { f() }; 0 }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 84be32eee028c189083af2020671583f32da578f lib.weir
+-- exit 6
+-- out
+removed   effect lib::lib::Log
+removed   handler lib::lib::Quiet for lib::lib::Log
+2 items differ from 84be32eee028c189083af2020671583f32da578f
+compatibility of package `lib`: breaking (2 items: removed `effect lib::lib::Log`, removed `lib::lib::Quiet`): a minor release before 1.0, a major one from 1.0
+-- err
+warning[S-UnusedItem]: effect `Log` is never used
+ --> lib.weir:1:8
+  |
+1 | effect Log { tail fn log(n: Int); }
+  |        ^^^
+  = no `pub` item, `main`, test, `const _` or `canon` declaration reaches it
+
+warning[S-UnusedItem]: handler `Quiet` is never used
+ --> lib.weir:2:9
+  |
+2 | handler Quiet for Log { tail fn log(n) { } }
+  |         ^^^^^
+  = no `pub` item, `main`, test, `const _` or `canon` declaration reaches it
+
+warning[S-UnusedVar]: unused variable `n`; if that is meant, write `_n`
+ --> lib.weir:2:37
+  |
+2 | handler Quiet for Log { tail fn log(n) { } }
+  |                                     ^
+help: write `_n`
+  |
+2 | handler Quiet for Log { tail fn log(_n) { } }
+  |                                     +
+
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[S-Name]: `Log` is private
+ --> main.weir:1:16
+  |
+1 | use lib::lib::{Log, Quiet};
+  |                ^^^
+
+error[S-Name]: `Quiet` is private
+ --> main.weir:1:21
+  |
+1 | use lib::lib::{Log, Quiet};
+  |                     ^^^^^
+
+error[S-Name]: `Log` is private
+ --> main.weir:2:13
+  |
+2 | fn f() with Log { log(1) }
+  |             ^^^
+
+error[S-Name]: `Quiet` is private
+ --> main.weir:3:25
+  |
+3 | fn main() -> Int { with Quiet { f() }; 0 }
+  |                         ^^^^^
+
+-- fresh
+-- file lib1/lib.weir
+pub struct Point: copy { pub x: Int }
+pub fn zero() -> Point { Point { x: 0 } }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Point__lib__lib
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Point__lib__lib
+-- file repo/lib.weir
+pub struct Point: copy { pub x: Int }
+pub fn zero() -> Point { Point { x: 0 } }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+e437b77ced8174d1d3204679606fb56b58efb57e
+-- file app1/main.weir
+use lib::lib::{Point, zero};
+fn main() -> Int { let p = zero(); p.x }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+pub struct Point: copy { x: Int }
+pub fn zero() -> Point { Point { x: 0 } }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Point__lib__lib
+-- file repo/lib.weir
+pub struct Point: copy { x: Int }
+pub fn zero() -> Point { Point { x: 0 } }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+54956c1281fdd5c1b0103a952aca2e9c93ca0565
+-- file app2/main.weir
+use lib::lib::{Point, zero};
+fn main() -> Int { let p = zero(); p.x }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since e437b77ced8174d1d3204679606fb56b58efb57e lib.weir
+-- exit 6
+-- out
+decl      struct lib::lib::Point
+1 item differs from e437b77ced8174d1d3204679606fb56b58efb57e
+compatibility of package `lib`: breaking (1 item: decl `struct lib::lib::Point`): a minor release before 1.0, a major one from 1.0
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- err
+warning[S-UnusedImport]: unused import `Point`: the file never names it
+ --> main.weir:1:16
+  |
+1 | use lib::lib::{Point, zero};
+  |                ^^^^^
+help: remove the unused import
+  |
+1 | use lib::lib::{zero};
+
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[S-Name]: field `x` of `Point` is private to module `lib::lib`
+ --> main.weir:2:38
+  |
+2 | fn main() -> Int { let p = zero(); p.x }
+  |                                      ^
+
+-- fresh
+-- file lib1/lib.weir
+pub fn zero() -> Int { 0 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub fn zero() -> Int { 0 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+059f961ae342b851995046d0c39028ee740a1b50
+-- file app1/main.weir
+use lib::lib::{zero};
+fn main() -> Int { zero() }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1 with { Panic }
+-- file lib2/lib.weir
+pub fn zero() -> Int { 0 }
+pub fn say() with Stdout { Stdout.write("hi"); }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn say__lib__lib[Stdout: Stdout]() -> Unit
+  bound Stdout: Stdout any
+  scheduling point: Stdout not quiet
+
+pub fn zero__lib__lib() -> Int
+-- edit repo/lib.iface
+ 
++pub fn say__lib__lib[Stdout: Stdout]() -> Unit
++  bound Stdout: Stdout any
++  scheduling point: Stdout not quiet
++
+ pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub fn zero() -> Int { 0 }
+pub fn say() with Stdout { Stdout.write("hi"); }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+6f3d5fa9e86d4f3effb404a206f227bdcdc898ce
+-- file app2/main.weir
+use lib::lib::{zero};
+fn main() -> Int { zero() }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2 with { Panic }
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 059f961ae342b851995046d0c39028ee740a1b50 lib.weir
+-- exit 6
+-- out
+ceiling   pub fn lib::lib::say[Stdout: Stdout]() -> Unit
+  + names Stdout, which no `pub fn` of the base names
+1 item differs from 059f961ae342b851995046d0c39028ee740a1b50
+compatibility of package `lib`: breaking (1 item: ceiling `lib::lib::say`): a minor release before 1.0, a major one from 1.0; a dependent's ceiling must admit `Stdout`
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[R-Ceiling]: `lib::lib::say` takes `Stdout`, outside the ceiling `with { Panic }` that
+                  `weir.pkg` gives dependency `lib`
+ --> ../lib2/lib.weir:2:1
+  |
+2 | pub fn say() with Stdout { Stdout.write("hi"); }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: the ceiling of dependency `lib`: widen it here, or narrow the dependency
+ --> weir.pkg:2:1
+
+-- fresh
+-- file lib1/lib.weir
+pub trait Show {
+    fn show(&self) -> Int;
+}
+pub fn zero() -> Int { 0 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub trait Show {
+    fn show(&self) -> Int;
+}
+pub fn zero() -> Int { 0 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+44573acbaec59501da1f81d44462b9092e02229f
+-- file app1/main.weir
+use lib::lib::{Show};
+struct D: copy { x: Int }
+impl Show for D {
+    fn show(&self) -> Int { self.x }
+}
+fn main() -> Int { let d = D { x: 1 }; d.show() }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+pub trait Show {
+    fn show(&self) -> Int;
+}
+impl<T: copy> Show for T {
+    fn show(&self) -> Int { 0 }
+}
+pub fn zero() -> Int { 0 }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub trait Show {
+    fn show(&self) -> Int;
+}
+impl<T: copy> Show for T {
+    fn show(&self) -> Int { 0 }
+}
+pub fn zero() -> Int { 0 }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+68d3d5d8d6df5178d755df032adbdd3d19aefa49
+-- file app2/main.weir
+use lib::lib::{Show};
+struct D: copy { x: Int }
+impl Show for D {
+    fn show(&self) -> Int { self.x }
+}
+fn main() -> Int { let d = D { x: 1 }; d.show() }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 44573acbaec59501da1f81d44462b9092e02229f lib.weir
+-- exit 6
+-- out
+blanket   canon<T: copy> lib::lib::Show<T> = impl Show for T<T>;
+added     handler impl Show for T<T: copy> for lib::lib::Show<T>
+2 items differ from 44573acbaec59501da1f81d44462b9092e02229f
+compatibility of package `lib`: breaking (1 item: blanket `canon<T: copy> lib::lib::Show<T>`): a minor release before 1.0, a major one from 1.0
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[S-Coherence]: duplicate `impl` of `Show` for `T`
+ --> ../lib2/lib.weir:4:1
+  |
+4 | impl<T: copy> Show for T {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+5 |     fn show(&self) -> Int { 0 }
+6 | }
+  | ^
+note: the other `impl` is here
+ --> main.weir:3:1
+  |
+3 | impl Show for D {
+  | ^^^^^^^^^^^^^^^^^
+4 |     fn show(&self) -> Int { self.x }
+5 | }
+  | ^
+
+-- fresh
+-- file lib1/fast.weir
+pub fn one() -> Int { 1 }
+-- file lib1/lib.weir
+use fast;
+pub fn zero() -> Int { fast::one() -% 1 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+wrote fast.iface
+-- then lib1/fast.iface
+«...»
+
+pub fn one__lib__fast() -> Int
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- run cd lib1; weir interface --bless fast.weir
+-- out
+fast.iface is current
+-- file repo/fast.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn one__lib__fast() -> Int
+-- file repo/fast.weir
+pub fn one() -> Int { 1 }
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+use fast;
+pub fn zero() -> Int { fast::one() -% 1 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+ad97b0d2f29747aa3f47f831148709ae8e37b0b7
+-- file app1/main.weir
+use lib::lib::{zero};
+fn main() -> Int { zero() }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/fast.weir
+pub fn one() -> Int { unsafe { 1 } }
+-- file lib2/lib.weir
+use fast;
+pub fn zero() -> Int { fast::one() -% 1 }
+-- file lib2/weir.pkg
+package lib
+unsafe fast
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+wrote fast.iface
+-- then lib2/fast.iface
+«...»
+
+pub fn one__lib__fast() -> Int
+-- then lib2/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- run cd lib2; weir interface --bless fast.weir
+-- out
+fast.iface is current
+-- file repo/fast.weir
+pub fn one() -> Int { unsafe { 1 } }
+-- file repo/weir.pkg
+package lib
+unsafe fast
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+af85e5d63547d73458f51782b902b9215a0276ed
+-- file app2/main.weir
+use lib::lib::{zero};
+fn main() -> Int { zero() }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since ad97b0d2f29747aa3f47f831148709ae8e37b0b7 lib.weir
+-- exit 6
+-- out
+grant     weir.pkg
+  + unsafe fast
+body      pub fn lib::fast::one() -> Int
+2 items differ from ad97b0d2f29747aa3f47f831148709ae8e37b0b7
+compatibility of package `lib`: breaking (1 item: grant `weir.pkg`): a minor release before 1.0, a major one from 1.0
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[R-UnsafeDep]: dependency `lib` (package `lib`) permits `unsafe` in its modules `fast`
+ --> weir.pkg:2:1
+  = accept them by writing `unsafe` after its `dep` line's source, before any `with`
+
+-- fresh
+-- file lib1/lib.weir
+pub fn zero() -> Int { 0 }
+-- file lib1/util.weir
+pub fn one() -> Int { 1 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- run cd lib1; weir interface --bless util.weir
+-- out
+wrote util.iface
+-- then lib1/util.iface
+«...»
+
+pub fn one__lib__util() -> Int
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub fn zero() -> Int { 0 }
+-- file repo/util.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn one__lib__util() -> Int
+-- file repo/util.weir
+pub fn one() -> Int { 1 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+ac308aed7193f7478e13978765766ea4a04efb61
+-- file app1/main.weir
+use lib::util::{one};
+fn main() -> Int { one() }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+pub fn zero() -> Int { 0 }
+-- file lib2/util.weir
+pub fn uno() -> Int { 1 }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- run cd lib2; weir interface --bless util.weir
+-- out
+wrote util.iface
+-- then lib2/util.iface
+«...»
+
+pub fn uno__lib__util() -> Int
+-- edit repo/util.iface
+ 
+-pub fn one__lib__util() -> Int
++pub fn uno__lib__util() -> Int
+-- file repo/util.weir
+pub fn uno() -> Int { 1 }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+a42ef98f317c9f855f3cef3ede18ed1fb434c43f
+-- file app2/main.weir
+use lib::util::{one};
+fn main() -> Int { one() }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since ac308aed7193f7478e13978765766ea4a04efb61 lib.weir
+-- exit 6
+-- out
+removed   pub fn lib::util::one() -> Int
+added     pub fn lib::util::uno() -> Int
+2 items differ from ac308aed7193f7478e13978765766ea4a04efb61
+compatibility of package `lib`: breaking (1 item: removed `lib::util::one`): a minor release before 1.0, a major one from 1.0
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[S-Name]: module `util` has no item `one`
+ --> main.weir:1:17
+  |
+1 | use lib::util::{one};
+  |                 ^^^
+
+error[S-Cap]: no capability in scope provides op `one`
+ --> main.weir:2:20
+  |
+2 | fn main() -> Int { one() }
+  |                    ^^^^^
+
+-- fresh
+-- file lib1/lib.weir
+pub effect Log { raise fn log(n: Int); }
+pub handler Quiet for Log { raise fn log(n) { () } }
+pub fn zero() -> Int { 0 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- err
+warning[S-UnusedVar]: unused variable `n`; if that is meant, write `_n`
+ --> lib.weir:2:42
+  |
+2 | pub handler Quiet for Log { raise fn log(n) { () } }
+  |                                          ^
+help: write `_n`
+  |
+2 | pub handler Quiet for Log { raise fn log(_n) { () } }
+  |                                          +
+
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub effect Log { raise fn log(n: Int); }
+pub handler Quiet for Log { raise fn log(n) { () } }
+pub fn zero() -> Int { 0 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+7d65d3d497b1b5b6687f13fe0427accc34240044
+-- file app1/main.weir
+use lib::lib::{Log, Quiet};
+fn f() with Log { log(1) }
+fn main() -> Int { let u: Unit = with Quiet { f() }; 0 }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+pub effect Log { raise fn log(n: Int); }
+pub handler Quiet for Log -> Int { raise fn log(n) { n } }
+pub fn zero() -> Int { 0 }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub effect Log { raise fn log(n: Int); }
+pub handler Quiet for Log -> Int { raise fn log(n) { n } }
+pub fn zero() -> Int { 0 }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+19d9adc51ec1e3e038c408cb64b98bdd8e0dd9ff
+-- file app2/main.weir
+use lib::lib::{Log, Quiet};
+fn f() with Log { log(1) }
+fn main() -> Int { let u: Unit = with Quiet { f() }; 0 }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 7d65d3d497b1b5b6687f13fe0427accc34240044 lib.weir
+-- exit 6
+-- out
+changed   handler lib::lib::Quiet for lib::lib::Log
+  - answer: Unit
+  + answer: Int
+1 item differs from 7d65d3d497b1b5b6687f13fe0427accc34240044
+compatibility of package `lib`: breaking (1 item: changed `lib::lib::Quiet`): a minor release before 1.0, a major one from 1.0
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- err
+warning[S-UnusedVar]: unused variable `u`; if that is meant, write `_u`
+ --> main.weir:3:24
+  |
+3 | fn main() -> Int { let u: Unit = with Quiet { f() }; 0 }
+  |                        ^
+help: write `_u`
+  |
+3 | fn main() -> Int { let _u: Unit = with Quiet { f() }; 0 }
+  |                        +
+
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[S-Type]: this `with` body is `Unit`; `Quiet` declares `-> Int`
+ --> main.weir:3:45
+  |
+3 | fn main() -> Int { let u: Unit = with Quiet { f() }; 0 }
+  |                                             ^^^^^^^
+
+-- fresh
+-- file lib1/lib.weir
+struct A: copy { pub x: Int }
+struct B: copy { pub a: A }
+pub fn mk() -> B { B { a: A { x: 1 } } }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub fn mk__lib__lib() -> B__lib__lib
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn mk__lib__lib() -> B__lib__lib
+-- file repo/lib.weir
+struct A: copy { pub x: Int }
+struct B: copy { pub a: A }
+pub fn mk() -> B { B { a: A { x: 1 } } }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+f060589eb11b0dbab7807e673c8ac6e893255c4f
+-- file app1/main.weir
+use lib::lib::{mk};
+fn main() -> Int { mk().a.x }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+struct A: copy { pub x: Bool }
+struct B: copy { pub a: A }
+pub fn mk() -> B { B { a: A { x: true } } }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn mk__lib__lib() -> B__lib__lib
+-- file repo/lib.weir
+struct A: copy { pub x: Bool }
+struct B: copy { pub a: A }
+pub fn mk() -> B { B { a: A { x: true } } }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+03c8cfbf53c6c660c7ecdf615f2f882da04d2d8b
+-- file app2/main.weir
+use lib::lib::{mk};
+fn main() -> Int { mk().a.x }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since f060589eb11b0dbab7807e673c8ac6e893255c4f lib.weir
+-- exit 6
+-- out
+decl      struct lib::lib::A
+body      pub fn lib::lib::mk() -> lib::lib::B
+2 items differ from f060589eb11b0dbab7807e673c8ac6e893255c4f
+compatibility of package `lib`: breaking (1 item: decl `struct lib::lib::A`): a minor release before 1.0, a major one from 1.0
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[W-Type]: expected `Int`, found `Bool`
+ --> main.weir:2:18
+  |
+2 | fn main() -> Int { mk().a.x }
+  |                  ^^^^^^^^^^^^
+
+-- fresh
+-- file lib1/lib.weir
+pub trait Show {
+    fn show(&self) -> Int;
+}
+pub struct Pub: copy { pub x: Int }
+struct Priv: copy { x: Int }
+impl Show for Pub {
+    fn show(&self) -> Int { self.x }
+}
+impl Show for Option<Priv> {
+    fn show(&self) -> Int { 3 }
+}
+pub fn none() -> Option<Int> { None }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub fn none__lib__lib() -> Option<Int>
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn none__lib__lib() -> Option<Int>
+-- file repo/lib.weir
+pub trait Show {
+    fn show(&self) -> Int;
+}
+pub struct Pub: copy { pub x: Int }
+struct Priv: copy { x: Int }
+impl Show for Pub {
+    fn show(&self) -> Int { self.x }
+}
+impl Show for Option<Priv> {
+    fn show(&self) -> Int { 3 }
+}
+pub fn none() -> Option<Int> { None }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+0f8f139afb8fa762d2e1b7d4f5847e8d8274fd0f
+-- file app1/main.weir
+use lib::lib::{Pub, Show};
+fn main() -> Int { let p = Pub { x: 1 }; p.show() }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+pub trait Show {
+    fn show(&self) -> Int;
+}
+pub struct Pub: copy { pub x: Int }
+struct Priv: copy { x: Int }
+pub fn none() -> Option<Int> { None }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn none__lib__lib() -> Option<Int>
+-- file repo/lib.weir
+pub trait Show {
+    fn show(&self) -> Int;
+}
+pub struct Pub: copy { pub x: Int }
+struct Priv: copy { x: Int }
+pub fn none() -> Option<Int> { None }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+deb6aac6561fb0c5bfedc54e2c5abc1df52f8d15
+-- file app2/main.weir
+use lib::lib::{Pub, Show};
+fn main() -> Int { let p = Pub { x: 1 }; p.show() }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 0f8f139afb8fa762d2e1b7d4f5847e8d8274fd0f lib.weir
+-- exit 6
+-- out
+removed   canon lib::lib::Show<Option<lib::lib::Priv>> = impl Show for Option<lib::lib::Priv>;
+removed   canon lib::lib::Show<lib::lib::Pub> = impl Show for lib::lib::Pub;
+removed   handler impl Show for Option<lib::lib::Priv> for lib::lib::Show<Option<lib::lib::Priv>>
+removed   handler impl Show for lib::lib::Pub for lib::lib::Show<lib::lib::Pub>
+4 items differ from 0f8f139afb8fa762d2e1b7d4f5847e8d8274fd0f
+compatibility of package `lib`: breaking (2 items: removed `canon lib::lib::Show<lib::lib::Pub>`, removed `impl Show for lib::lib::Pub`): a minor release before 1.0, a major one from 1.0
+-- err
+warning[S-UnusedItem]: struct `Priv` is never used
+ --> lib.weir:5:8
+  |
+5 | struct Priv: copy { x: Int }
+  |        ^^^^
+  = no `pub` item, `main`, test, `const _` or `canon` declaration reaches it
+
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- err
+warning[S-UnusedImport]: unused import `Show`: the file never names it
+ --> main.weir:1:21
+  |
+1 | use lib::lib::{Pub, Show};
+  |                     ^^^^
+help: remove the unused import
+  |
+1 | use lib::lib::{Pub};
+
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[S-Cap]: no `Show<Pub>` capability in scope
+ --> main.weir:2:42
+  |
+2 | fn main() -> Int { let p = Pub { x: 1 }; p.show() }
+  |                                          ^^^^^^^^
+  = `show` here is trait `Show`'s method, which `Pub` does not implement
+
+-- fresh
+-- file lib1/lib.weir
+pub effect Desc {
+    fn close(fd: i32) -> i32;
+}
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+handler DescLib: link for Desc {
+    fn close(fd: i32) { c_close(fd) }
+}
+handler DescSim: model for Desc {
+    fn close(fd: i32) { 0i32 }
+}
+pub fn zero() -> Int { 0 }
+-- file lib1/weir.pkg
+package lib
+unsafe lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- err
+warning[S-UnusedVar]: unused variable `fd`; if that is meant, write `_fd`
+ --> lib.weir:9:14
+  |
+9 |     fn close(fd: i32) { 0i32 }
+  |              ^^
+help: write `_fd`
+  |
+9 |     fn close(_fd: i32) { 0i32 }
+  |              +
+
+-- then lib1/lib.iface
+«...»
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn zero__lib__lib() -> Int
+-- file repo/lib.weir
+pub effect Desc {
+    fn close(fd: i32) -> i32;
+}
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+handler DescLib: link for Desc {
+    fn close(fd: i32) { c_close(fd) }
+}
+handler DescSim: model for Desc {
+    fn close(fd: i32) { 0i32 }
+}
+pub fn zero() -> Int { 0 }
+-- file repo/weir.pkg
+package lib
+unsafe lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+4baff22f01cfdc077f2485567d99b48cade6b5e5
+-- file app1/main.weir
+use lib::lib::{zero};
+fn main() -> Int { zero() }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1 unsafe with { Panic }
+-- file lib2/lib.weir
+pub effect Desc {
+    fn close(fd: i32) -> i32;
+}
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+handler DescLib: link for Desc {
+    fn close(fd: i32) { c_close(fd) }
+}
+handler DescSim: model for Desc {
+    fn close(fd: i32) { 0i32 }
+}
+pub fn zero() -> Int { 0 }
+pub fn shut(fd: i32) -> i32 with Desc { close(fd) }
+-- file lib2/weir.pkg
+package lib
+unsafe lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- err
+warning[S-UnusedVar]: unused variable `fd`; if that is meant, write `_fd`
+ --> lib.weir:9:14
+  |
+9 |     fn close(fd: i32) { 0i32 }
+  |              ^^
+help: write `_fd`
+  |
+9 |     fn close(_fd: i32) { 0i32 }
+  |              +
+
+-- then lib2/lib.iface
+«...»
+
+pub fn shut__lib__lib[Desc: Desc__lib__lib](fd: i32) -> i32
+  bound Desc: Desc__lib__lib any
+  scheduling point: Desc not quiet
+
+pub fn zero__lib__lib() -> Int
+-- edit repo/lib.iface
+ 
++pub fn shut__lib__lib[Desc: Desc__lib__lib](fd: i32) -> i32
++  bound Desc: Desc__lib__lib any
++  scheduling point: Desc not quiet
++
+ pub fn zero__lib__lib() -> Int
+-- edit repo/lib.weir
+ pub fn zero() -> Int { 0 }
++pub fn shut(fd: i32) -> i32 with Desc { close(fd) }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+6ecb46790c2ed2d02f93ce208ab6d751cd62c8fe
+-- file app2/main.weir
+use lib::lib::{zero};
+fn main() -> Int { zero() }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2 unsafe with { Panic }
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 4baff22f01cfdc077f2485567d99b48cade6b5e5 lib.weir
+-- exit 6
+-- out
+ceiling   pub fn lib::lib::shut[Desc: lib::lib::Desc](fd: i32) -> i32
+  + names lib::lib::Desc, which no `pub fn` of the base names
+1 item differs from 4baff22f01cfdc077f2485567d99b48cade6b5e5
+compatibility of package `lib`: breaking (1 item: ceiling `lib::lib::shut`): a minor release before 1.0, a major one from 1.0; a dependent's ceiling must admit `lib::lib::Desc`
+-- err
+warning[S-UnusedVar]: unused variable `fd`; if that is meant, write `_fd`
+ --> lib.weir:9:14
+  |
+9 |     fn close(fd: i32) { 0i32 }
+  |              ^^
+help: write `_fd`
+  |
+9 |     fn close(_fd: i32) { 0i32 }
+  |              +
+
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[R-Ceiling]: `lib::lib::shut` takes `lib::lib::Desc`, outside the ceiling `with { Panic }` that
+                  `weir.pkg` gives dependency `lib`
+  --> ../lib2/lib.weir:12:1
+   |
+12 | pub fn shut(fd: i32) -> i32 with Desc { close(fd) }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: the ceiling of dependency `lib`: widen it here, or narrow the dependency
+  --> weir.pkg:2:1
+
+-- fresh
+-- file lib1/lib.weir
+pub const fn three() -> usize { 3 }
+-- file lib1/weir.pkg
+package lib
+-- dir repo
+-- run cd lib1; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib1/lib.iface
+«...»
+
+pub const fn three__lib__lib() -> usize
+-- file repo/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub const fn three__lib__lib() -> usize
+-- file repo/lib.weir
+pub const fn three() -> usize { 3 }
+-- file repo/weir.pkg
+package lib
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v1
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+07b98bed4b293dc7739b341f0c2c51704e6147dc
+-- file app1/main.weir
+use lib::lib::{three};
+const N: usize = three();
+fn main() -> usize { N }
+-- file app1/weir.pkg
+package app
+dep lib path ../lib1
+-- file lib2/lib.weir
+pub fn three() -> usize { 3 }
+-- file lib2/weir.pkg
+package lib
+-- run cd lib2; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib2/lib.iface
+«...»
+
+pub fn three__lib__lib() -> usize
+-- edit repo/lib.iface
+ 
+-pub const fn three__lib__lib() -> usize
++pub fn three__lib__lib() -> usize
+-- file repo/lib.weir
+pub fn three() -> usize { 3 }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m v2
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+2cdf2832cbd4871de5def3fb3b6adb9d21301ad9
+-- file app2/main.weir
+use lib::lib::{three};
+const N: usize = three();
+fn main() -> usize { N }
+-- file app2/weir.pkg
+package app
+dep lib path ../lib2
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 07b98bed4b293dc7739b341f0c2c51704e6147dc lib.weir
+-- exit 6
+-- out
+signature pub fn lib::lib::three() -> usize
+  was pub const fn lib::lib::three() -> usize
+1 item differs from 07b98bed4b293dc7739b341f0c2c51704e6147dc
+compatibility of package `lib`: breaking (1 item: signature `lib::lib::three`): a minor release before 1.0, a major one from 1.0
+-- run cd app1; weir check main.weir
+-- out
+ok
+-- run cd app2; weir check main.weir
+-- exit 1
+-- err
+error[R-Comptime]: `three` of package `lib` runs at compile time here, but its interface does not
+                   mark it `const fn`
+ --> main.weir:2:18
+  |
+2 | const N: usize = three();
+  |                  ^^^^^^^
+  = another package's function runs at compile time only when declared `pub const fn`
+note: `lib::lib::three` is declared here
+ --> ../lib2/lib.weir:1:1
+  |
+1 | pub fn three() -> usize { 3 }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+

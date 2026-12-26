@@ -1,0 +1,38 @@
+# A task calling a callback parameter whose literal captures a local of the executor's `with`
+# names the capture and the two ways out, and the first followed checks: `a` bound before the
+# executor (decision 13070).
+-- replaces tests/cli.rs held_task_callback_names_its_capture_and_the_fix
+-- copy tests/corpus/reject/R-held-task-callback-captures-end.w cb.w
+-- run weir check --format short cb.w
+-- exit 1
+-- err
+cb.w:29:11: error[R-Bound]: the `Tasks` capability supplied for `t` does not satisfy `f`'s bound: the callback passed for `g` captures `a`, which is not bound outside its `with`; `t: inside(g)` required: R-Escape: a `held` argument is a task that may run until `Tasks`'s `finally` ends, and it calls callback `g`, whose captures its caller bound and which may end first: install the executor inside what `g` captures (`inside(g)` on its bound), or write the code the task runs in its literal
+cb.w:24:13: note: `t: inside(g)` required here
+-- edit cb.w
+ fn main[al: Alloc]() -> Int {
++    let a = atomic(0);
+     with t = Exec(slots[al]()) {
+-        let a = atomic(0);
+         f[t](|| -> Unit { let o = fetch_add(&a, 1, SeqCst); () });
+-- run weir check cb.w
+-- out
+ok
+-- edit cb.w
+ }
+-fn f[t: Tasks portable migrates cross](g: fn() -> Unit portable) -> Unit {
+-    t.spawn(|| -> Unit { g() })
++fn f[t: Tasks portable migrates cross](g: &Atomic[Int]) -> Unit {
++    t.spawn(|| -> Unit { let o = fetch_add(g, 1, SeqCst); () })
+ }
+ fn main[al: Alloc]() -> Int {
+-    let a = atomic(0);
+     with t = Exec(slots[al]()) {
+-        f[t](|| -> Unit { let o = fetch_add(&a, 1, SeqCst); () });
++        let a = atomic(0);
++        f[t](&a);
+         ()
+-- run weir check --format short cb.w
+-- exit 1
+-- err
+cb.w:29:11: error[R-Bound]: the `Tasks` capability supplied for `t` does not satisfy `f`'s bound: argument `g` borrows `a`, which is not bound outside its `with`; `t: inside(g)` required: R-Escape: a `held` argument is a task that may run until `Tasks`'s `finally` ends, and it captures `*g`, which may end first
+cb.w:24:13: note: `t: inside(g)` required here

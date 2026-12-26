@@ -1,0 +1,101 @@
+# Variants live in their enum's namespace (surface.md §11 "Variant names", decision 8800).
+# An enum imported by its type name brings its variants, below the module's own (step 5): a
+# bare `Ident` of the imported `Tok` resolves, and the module's own `Guard` beside an imported
+# enum with a `Guard` is its own, with no diagnostic. Two modules each declare an `enum E`.
+# A bare name two imported enums share, `use m::{V}` and `m::V` of a name two enums of `m`
+# share are each one `S-Name` naming every `E::V`; a variant shares its name with a type
+# another module exports (spikes/flagship/gaps/10-variant-type-clash).
+-- replaces tests/cli.rs variant_names_through_imports
+-- file a.weir
+pub enum E { A }
+-- file ambiguous.weir
+use token::{Tok};
+use other::{Guarded};
+use b::{B};
+use b;
+
+fn main() -> Int {
+    let t = Eof;
+    let x = b::B;
+    0
+}
+-- file b.weir
+pub enum E { A, B }
+
+pub enum F { B }
+-- file clash.weir
+use other::{Command};
+
+pub enum Parsed {
+    Command(Int),
+}
+
+pub fn set(x: Int) -> Command {
+    Command::Set(x)
+}
+
+pub fn parsed(x: Int) -> Parsed {
+    Parsed::Command(x)
+}
+-- file main.weir
+use token::{Tok};
+use other::{Guarded};
+use a;
+use b;
+
+enum Local { Guard, Open }
+
+fn kind(t: Tok) -> Int {
+    match t {
+        Ident(n) => n,
+        ByteStr => 2,
+        Tok::Eof => 3,
+    }
+}
+
+fn g(l: Local) -> Int {
+    match l {
+        Guard => 1,
+        Open => 2,
+    }
+}
+
+fn h(x: Guarded) -> Int {
+    match x {
+        Loose => 1,
+        _ => 0,
+    }
+}
+
+fn two() -> Int {
+    let x = match b::E::B {
+        b::E::A => 1,
+        _ => 2,
+    };
+    x +% match a::E::A {
+        a::E::A => 10,
+    }
+}
+
+fn main() -> Int with Panic {
+    kind(Ident(4)) * 1000 + g(Guard) * 100 + h(Loose) * 10 + two()
+}
+-- file other.weir
+pub enum Guarded { Guard, Loose, Eof }
+
+pub enum Command { Set(Int) }
+-- file token.weir
+pub enum Tok { Ident(Int), ByteStr, Eof }
+-- run weir run --format short main.weir
+-- out
+outcome: value 4122
+trace: 
+-- run weir check --format short --lib clash.weir
+-- out
+ok
+-- run weir check --format short ambiguous.weir
+-- exit 1
+-- err
+ambiguous.weir:3:9: error[S-Name]: `B` names a variant of `b::E` and of `b::F`: write `b::E::B` or `b::F::B`
+ambiguous.weir:7:13: error[S-Name]: `Eof` names a variant of `Guarded` and of `Tok`: write `Guarded::Eof` or `Tok::Eof`
+ambiguous.weir:8:16: error[S-Name]: `B` names a variant of `b::E` and of `b::F`: write `b::E::B` or `b::F::B`

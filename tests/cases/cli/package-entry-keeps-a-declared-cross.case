@@ -1,0 +1,39 @@
+# A `pub fn`'s `cross` round-trips through its committed entry:
+# the bound line writes it, so a caller reading the entry may supply a `cross` handler, as
+# `Dir::read_all`'s callers supply `Evented` or `MemFs`. Without `cross`, the `pub` default
+# `local` refuses that handler where its dispatch is observable: `ping` takes a `held` task.
+-- replaces tests/cli.rs package_entry_keeps_a_declared_cross
+-- file main.w
+effect E { tail op ping(f: held fn() -> Unit) -> Unit; }
+handler H(s: Slots[Unit, once]) for E shared cross { tail ping(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) } finally { loop { if slot_next(self.s) { let k = slot_take(self.s); resume k(()); slot_done(self.s) } else { break } }; slot_drop(self.s) } }
+pub fn wide[e: E cross]() -> Unit { e.ping(|| -> Unit { () }) }
+fn main[al: Alloc]() -> Int { with e = H(slots[al]()) { wide[e]() }; 0 }
+-- file weir.pkg
+package lib
+-- run weir interface --format short --bless main.w
+-- out
+wrote main.iface
+-- then main.iface
+«...»
+
+pub fn wide[e: E]() -> Unit
+  bound e: E any cross
+  scheduling point: e not quiet
+-- run weir check --format short main.w
+-- out
+ok
+-- file s2/main.iface
+-- file s2/main.w
+effect E { tail op ping(f: held fn() -> Unit) -> Unit; }
+handler H(s: Slots[Unit, once]) for E shared cross { tail ping(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) } finally { loop { if slot_next(self.s) { let k = slot_take(self.s); resume k(()); slot_done(self.s) } else { break } }; slot_drop(self.s) } }
+pub fn wide[e: E]() -> Unit { e.ping(|| -> Unit { () }) }
+fn main[al: Alloc]() -> Int { with e = H(slots[al]()) { wide[e]() }; 0 }
+-- file s2/weir.pkg
+package lib
+-- run cd s2; weir check --format short main.w
+-- exit 1
+-- err
+main.w:3:13: error[R-Bound]: `wide` is `pub` with no entry in `main.iface` yet, and its undeclared `e: local` takes the `pub` default, which its callers did not need while it was private: declare `e: E cross`
+main.w:3:13: help: declare `e: E cross` for `e: E`
+main.w:3:1: error[R-Interface]: `wide` has no entry in `main.iface`; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: publish `wide`'s interface in `main.iface`

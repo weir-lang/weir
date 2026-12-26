@@ -1,0 +1,120 @@
+# A `pub fn` whose signature says nothing of its `Panic` publishes whether it must halt
+# (R-Bound clause 4, R-Interface): `--bless` writes it where the body holds a linear value
+# across the panic and nowhere else, a caller reads it from the entry, an entry asking for
+# more than the body needs is accepted and `--check` reports it narrowable, and a body that
+# comes to need it exceeds its entry. An entry may not contradict a kind the signature writes.
+-- replaces tests/cli.rs package_publishes_whether_a_panic_must_halt
+-- file main.w
+handler CatchPanic for Panic { raise panic(m: Str) { event("caught"); 0 } }
+struct Tx: linear {}
+pub fn idx[p: Panic](i: Int) -> Int { if i > 9 { p.panic("oob") } else { i } }
+pub fn held[p: Panic](i: Int) -> Int { let t = Tx {}; let v = idx[p](i); discard t; v }
+fn main() -> Int { with cp = CatchPanic { idx[cp](1) } }
+-- file weir.pkg
+package lib
+-- run weir interface --format short --bless main.w
+-- out
+wrote main.iface
+-- then main.iface
+«...»
+
+pub fn held[p: Panic](i: Int) -> Int
+  bound p: Panic { panic: terminal } any
+  scheduling point: p not quiet
+
+pub fn idx[p: Panic](i: Int) -> Int
+  bound p: Panic any
+  aborts: p.panic
+  scheduling point: p not quiet
+-- run weir check --format short main.w
+-- out
+ok
+-- file main.w
+handler CatchPanic for Panic { raise panic(m: Str) { event("caught"); 0 } }
+struct Tx: linear {}
+pub fn idx[p: Panic](i: Int) -> Int { if i > 9 { p.panic("oob") } else { i } }
+pub fn held[p: Panic](i: Int) -> Int { let t = Tx {}; let v = idx[p](i); discard t; v }
+fn main() -> Int { with cp = CatchPanic { held[cp](1) } }
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:5:48: error[R-Bound]: the `Panic` capability supplied for `p` does not satisfy `held`'s bound: it supplies `panic: raise`; `p.panic: terminal`, as its interface says; install a `terminal` handler around the call (`PanicIsFatal`)
+-- edit main.iface
+ pub fn idx[p: Panic](i: Int) -> Int
+-  bound p: Panic any
+-  aborts: p.panic
++  bound p: Panic { panic: terminal } any
+   scheduling point: p not quiet
+-- file main.w
+handler CatchPanic for Panic { raise panic(m: Str) { event("caught"); 0 } }
+struct Tx: linear {}
+pub fn idx[p: Panic](i: Int) -> Int { if i > 9 { p.panic("oob") } else { i } }
+pub fn held[p: Panic](i: Int) -> Int { let t = Tx {}; let v = idx[p](i); discard t; v }
+fn main() -> Int { 0 }
+-- run weir check --format short main.w
+-- out
+ok
+-- run weir interface --check main.iface main.w
+-- out
+ok
+narrowable: these bodies need less than main.iface declares:
+@@ pub fn idx[p: Panic](i: Int) -> Int
+-   bound p: Panic { panic: terminal } any
++   bound p: Panic any
++   aborts: p.panic
+-- file main.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn held[p: Panic](i: Int) -> Int
+  bound p: Panic any
+  aborts: p.panic
+  scheduling point: p not quiet
+
+pub fn idx[p: Panic](i: Int) -> Int
+  bound p: Panic any
+  aborts: p.panic
+  scheduling point: p not quiet
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:4:1: error[R-Interface]: `held`'s body exceeds its declaration in `main.iface`, which its callers read: `-   bound p: Panic any`, `-   aborts: p.panic`, `+   bound p: Panic { panic: terminal } any`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `held`'s declaration in `main.iface`
+-- file s2/main.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn f[p: Panic](i: Int) -> Int
+  bound p: Panic any
+  scheduling point: p not quiet
+-- file s2/main.w
+pub fn f[p: Panic {panic: terminal}](i: Int) -> Int { if i > 9 { p.panic("x") } else { i } }
+-- file s2/weir.pkg
+package lib
+-- run cd s2; weir check --lib --format short main.w
+-- exit 1
+-- err
+main.w:1:1: error[R-Interface]: `f`'s body exceeds its declaration in `main.iface`, which its callers read: `-   bound p: Panic any`, `+   bound p: Panic { panic: terminal } any`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `f`'s declaration in `main.iface`
+-- remove s2/main.iface
+-- remove s2/main.w
+-- remove s2/weir.pkg
+-- file s3/main.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn f[p: Panic](i: Int) -> Int
+  bound p: Panic { panic: terminal } any
+  scheduling point: p not quiet
+-- file s3/main.w
+pub fn f[p: Panic {panic: raise}](i: Int) -> Int { if i > 9 { p.panic("x") } else { i } }
+-- file s3/weir.pkg
+package lib
+-- run cd s3; weir check --lib --format short main.w
+-- exit 1
+-- err
+main.w:1:1: error[R-Interface]: `f`'s body exceeds its declaration in `main.iface`, which its callers read: `-   bound p: Panic { panic: terminal } any`, `+   bound p: Panic any`, `+   aborts: p.panic`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `f`'s declaration in `main.iface`

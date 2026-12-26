@@ -1,0 +1,110 @@
+# `--since <rev>` is `--diff` against the file as a revision of its repository has it, read
+# from that revision's tree in the cache, and `--blame <item>` walks the commits that changed
+# the program's files back to the newest one that moved the item's interface: a commit that
+# only edits a body or another file is passed over, an item no commit moved was added by the
+# oldest, and an uncommitted move is the working tree's.
+-- replaces tests/cli.rs interface_since_and_blame_read_the_repository
+-- file repo/src/interface.w
+// `tests/cli.rs`: `weir interface` prints `interface.iface`, and `--check` against it passes.
+effect Lg { tail op log(m: Str) -> Unit; }
+effect St { tail op peek() -> &Int; once op step() -> Unit; tail op bump() -> Unit; }
+handler L for Lg { tail log(m: Str) { event(m) } }
+handler Counter[l: Lg, al: Alloc](mut n: Int, z: Int) for St {
+    tail peek() { &self.z }
+    tail bump() { self.n = self.n +% 1 }
+    once step() cont k { l.log("s"); let r = resume k(()); l.log("t"); r }
+    finally { let m = self.n; l.log("f") }
+}
+handler Hop for Io shared strict { once readable() cont k { migrate(); resume k(()) } }
+pub fn twice[l: Lg](f: fn() -> Unit) -> Unit { l.log("a"); l.log("b"); f() }
+pub fn pause[l: Lg, io: Io migrates]() -> Unit { l.log("p"); io.readable() }
+struct P: forget copy { x: Int }
+pub fn fill<r: region>(a: &mut Arena[r]) -> Int { let h = alloc_ref(a, P { x: 4 }); h.x }
+struct Cache: destruct { a: Arena, head: Option<Ref[home] P> } drop { let a = self.a; with a { let h = alloc_ref(a, P { x: 1 }); () } }
+pub fn kill<r: region>(c: Cache[r]) -> Unit { destroy c }
+fn helper[l: Lg]() -> Unit { l.log("h") }
+pub fn nest[l: Lg inside(n)](n: &Int) -> Unit { l.log("n") }
+fn main[al: Alloc]() -> Unit {
+    with l = L { twice[l](|| -> Unit { helper[l]() }) };
+    with l = L { with c = Counter[l, al](1, 0) { c.step(); let p = c.peek(); event("v") } };
+    let n = 1;
+    with l = L { nest[l](&n) }
+}
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m 'twice calls its callback last'
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+fb3054896b2ac89c35f5f75ca032a2dc59f9fa7b
+-- edit repo/src/interface.w
+ struct P: forget copy { x: Int }
+-pub fn fill<r: region>(a: &mut Arena[r]) -> Int { let h = alloc_ref(a, P { x: 4 }); h.x }
++pub fn fill<r: region>(a: &mut Arena[r]) -> Int { let h = alloc_ref(a, P { x: 5 }); h.x }
+ struct Cache: destruct { a: Arena, head: Option<Ref[home] P> } drop { let a = self.a; with a { let h = alloc_ref(a, P { x: 1 }); () } }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m 'fill writes five'
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+d3b0430b18d500db719e9eef088c9e64c6572873
+-- edit repo/src/interface.w
+ handler Hop for Io shared strict { once readable() cont k { migrate(); resume k(()) } }
+-pub fn twice[l: Lg](f: fn() -> Unit) -> Unit { l.log("a"); l.log("b"); f() }
++pub fn twice[l: Lg](f: fn() -> Unit) -> Unit { l.log("a"); f(); l.log("b") }
+ pub fn pause[l: Lg, io: Io migrates]() -> Unit { l.log("p"); io.readable() }
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m 'twice logs after the callback'
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+3d9619221421530b8cb4c0b67d1da6fb770e034e
+-- file repo/NOTES
+another file
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m notes
+-- run cd repo; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+72536632d2606e523df05ee9873f46c20e32d61b
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since fb3054896b2ac89c35f5f75ca032a2dc59f9fa7b src/interface.w
+-- exit 6
+-- out
+widened   pub fn twice[l: Lg](f: fn() -> Unit) -> Unit
+  - callback f: envelope edges {A, S}
+  + callback f: envelope edges {A, S}; pinned: l not portable
+body      pub fn fill<r: region>(a: &mut Arena[r]) -> Int
+2 items differ from fb3054896b2ac89c35f5f75ca032a2dc59f9fa7b
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since 'HEAD~1' src/interface.w
+-- out
+no item differs from HEAD~1
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --blame twice src/interface.w
+-- out
+widened   pub fn twice[l: Lg](f: fn() -> Unit) -> Unit
+  - callback f: envelope edges {A, S}
+  + callback f: envelope edges {A, S}; pinned: l not portable
+in 3d96192 2026-11-07 weir: twice logs after the callback
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --blame fill src/interface.w
+-- out
+added     pub fn fill<r: region>(a: &mut Arena[r]) -> Int
+in fb30548 2026-11-07 weir: twice calls its callback last
+-- edit repo/src/interface.w
+ fn helper[l: Lg]() -> Unit { l.log("h") }
+-pub fn nest[l: Lg inside(n)](n: &Int) -> Unit { l.log("n") }
++pub fn nest[l: Lg](n: &Int) -> Unit { l.log("n") }
+ fn main[al: Alloc]() -> Unit {
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --blame nest src/interface.w
+-- out
+changed   pub fn nest[l: Lg](n: &Int) -> Unit
+  - bound l: Lg any inside(n)
+  + bound l: Lg any
+in the working tree, not committed
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --since nope src/interface.w
+-- exit 2
+-- err
+weir: `nope` names no commit of «dir»/repo
+-- run cd repo; WEIR_HOME=«dir»/cache weir interface --blame nope src/interface.w
+-- exit 2
+-- err
+weir: no item `nope` with an interface
+-- copy tests/cli/interface.w s2/x.w
+-- run cd s2; WEIR_HOME=«dir»/cache weir interface --since HEAD x.w
+-- exit 2
+-- err
+weir: x.w is in no git repository

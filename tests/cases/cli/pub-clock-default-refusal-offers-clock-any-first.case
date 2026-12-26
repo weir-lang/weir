@@ -1,0 +1,43 @@
+# A `pub fn` whose bare `Clock` took `migrates` from `std::time::Clock`'s default and holds an
+# `Rc` across `sleep`: R-Migrate in its body, and an R-Bound asking for `Free portable`, which
+# alone leaves the R-Migrate. Both lead with the rewrite that removes them, `Clock any`, which
+# checks (decision 13942).
+-- replaces tests/cli.rs pub_clock_default_refusal_offers_clock_any_first
+-- file nap.weir
+use std::sim::{SimClock};
+use std::time::{Clock, Duration, sleep};
+
+pub fn nap(ms: Int) -> Int with Clock, Alloc, Free {
+    let r: Rc<Int> = rc(ms);
+    sleep(Duration::from_millis(ms));
+    *r
+}
+
+fn main() -> Int with Alloc, Free {
+    with SimClock(0) { nap(1) }
+}
+-- run weir check --format short nap.weir
+-- exit 1
+-- err
+nap.weir:6:5: error[R-Migrate]: `sleep` may suspend under a migrating handler, which `Clock` admits (`Clock`'s default is `migrates`), and the suspension state holds non-portable `r: Rc<Int>`
+nap.weir:4:33: help: declare `Clock any` in the row of `nap`, which only a handler that never moves the task meets
+nap.weir:4:47: error[R-Bound]: `nap` is `pub`, and its body needs `Free: portable`: declare `with Free portable`
+nap.weir:6:5: note: `Free: portable` required: R-Migrate: `sleep` may suspend under a migrating handler, which `Clock` admits (`Clock`'s default is `migrates`), and the suspension state holds the `Free` capability that reclaiming `r` uses, a `Free` token whose bound does not say `portable`: declare it portable in the row: `Free portable`, which a handler meets that has no fields or is `shared`, and is given only portable tokens
+nap.weir:4:33: help: declare `Clock any` in the row of `nap`, which only a handler that never moves the task meets
+nap.weir:4:47: help: declare `Free portable` for `Free`
+-- file nap.weir
+use std::sim::{SimClock};
+use std::time::{Clock, Duration, sleep};
+
+pub fn nap(ms: Int) -> Int with Clock any, Alloc, Free {
+    let r: Rc<Int> = rc(ms);
+    sleep(Duration::from_millis(ms));
+    *r
+}
+
+fn main() -> Int with Alloc, Free {
+    with SimClock(0) { nap(1) }
+}
+-- run weir check nap.weir
+-- out
+ok

@@ -1,0 +1,103 @@
+# What a choice's class is (decisions 8600, 8604), pinned by the path a seed finds the failure
+# at: a coin in a clause of a handler not of `Draw` is of the coins' one class (the eleventh
+# path sampled, the twentieth grown), and a crash point reached through `crash_point` is of
+# its caller's (the first drawn).
+-- replaces tests/cli.rs explore_sample_classes_a_choice_by_its_draw_and_the_programs_function
+-- file gate.weir
+effect Gate { once fn pass() -> Bool; }
+
+handler Flip for Gate {
+    once fn pass() cont k {
+        let f = coin();
+        resume k(f)
+    }
+}
+
+fn often() -> Int {
+    let n = 0;
+    let k = 0;
+    while k < 20 {
+        if coin() { n +%= 1 };
+        k +%= 1
+    };
+    n
+}
+
+fn main() -> Int with Panic {
+    let n = often();
+    if with Flip { pass() } { Panic.panic("gate") };
+    n
+}
+-- run weir explore --stop-on-failure --sample 1 --deviations 1 gate.weir
+-- exit 9
+-- out
+paths: 11 (stopped at failure), inconclusive: 0
+coin: 20
+rare arms: 1
+  #20 coin: coin() answered true at gate.weir:5:17 in Flip.pass ← main (gate.weir:22:20)
+outcome: halt "gate" at 22:31
+trace: fatal:gate
+-- run weir explore --stop-on-failure --grow 1 --deviations 1 gate.weir
+-- exit 9
+-- out
+paths: 20 (stopped at failure), inconclusive: 0
+coin: 20
+rare arms: 1
+  #20 coin: coin() answered true at gate.weir:5:17 in Flip.pass ← main (gate.weir:22:20)
+outcome: halt "gate" at 22:31
+trace: fatal:gate
+-- fresh
+-- file crashes.weir
+use std::rand::{Draw};
+use std::sim::{net_world, node, crash_point, Crash, Network, Draws};
+
+fn often(at: &Atomic<Int>) with Draw, Crash {
+    let k = 0;
+    while k < 20 {
+        at.store(1, SeqCst);
+        crash_point(1);
+        k +%= 1
+    };
+}
+
+fn once(at: &Atomic<Int>) with Draw, Crash {
+    at.store(2, SeqCst);
+    crash_point(1);
+    at.store(0, SeqCst)
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let at = atomic(0);
+    let hit = atomic(false);
+    net_world(0, Draws::Search(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        spawn(|| -> Unit {
+            let _ = node(|| {
+                if at.load(SeqCst) == 2 { hit.store(true, SeqCst) };
+                often(&at);
+                once(&at)
+            });
+        });
+        sleep(10);
+        stop()
+    });
+    if hit.load(SeqCst) { Panic.panic("once") };
+    0
+}
+-- run weir explore --stop-on-failure --sample 1 --deviations 1 crashes.weir
+-- exit 9
+-- out
+paths: 2 (stopped at failure), inconclusive: 0
+coin: 20
+rare arms: 1
+  #20 crash: the node crashed and restarts at crashes.weir:15:5 in once ← closure (crashes.weir:27:17) ← task (crashes.weir:24:21)
+outcome: halt "once" at 33:27
+trace: fatal:once
+-- run weir explore --stop-on-failure --grow 1 --deviations 1 crashes.weir
+-- exit 9
+-- out
+paths: 2 (stopped at failure), inconclusive: 0
+coin: 20
+rare arms: 1
+  #20 crash: the node crashed and restarts at crashes.weir:15:5 in once ← closure (crashes.weir:27:17) ← task (crashes.weir:24:21)
+outcome: halt "once" at 33:27
+trace: fatal:once

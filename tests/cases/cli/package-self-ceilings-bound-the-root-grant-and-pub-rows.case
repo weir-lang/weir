@@ -1,0 +1,83 @@
+# A package's own ceilings (R-Ceiling clauses 4–5): `app with { … }` on its `package` line
+# bounds its root grant, each `main`'s and `#[test]`'s capabilities, and its externs' declared
+# rows; `lib with { … }` bounds its `pub fn` entries, and is the ceiling a `dep` line naming
+# the package takes when it writes none. Both read effect names, an included effect admitted
+# with the one that includes it.
+-- replaces tests/cli.rs package_self_ceilings_bound_the_root_grant_and_pub_rows
+-- file app/main.weir
+fn main() -> Int with Panic, Alloc {
+    let b = Box::new(2);
+    *b * 3
+}
+-- file app/weir.pkg
+package app app with { Panic }
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:1:30: error[R-Ceiling]: `main` takes `Alloc`, outside the `app` ceiling `with { Panic }` that package `app` gives itself in `weir.pkg`: it bounds the root grant
+weir.pkg:1:1: note: the `app` ceiling of package `app`: widen it here, or narrow the grant
+-- file app/weir.pkg
+package app app with { Panic, Alloc }
+-- run cd app; weir run --format short main.weir
+-- out
+outcome: value 6
+trace: 
+-- file app/weir.pkg
+package app app with { Panic, Alloc, Net }
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+weir.pkg:1:1: error[S-Name]: `Net` in the ceiling of package `app` names no prelude effect, and a ceiling names any other effect by its path from the root
+-- file app/weir.pkg
+package app app with { Panic } app with {}
+-- run cd app; weir check --format short main.weir
+-- exit 2
+-- err
+«dir»/app/weir.pkg:1: `app with { … }` twice on the package line
+-- file geometry/area.weir
+pub fn square(side: Int) -> Int with Panic {
+    side * side
+}
+-- file geometry/weir.pkg
+package geometry lib with { Panic }
+-- run cd geometry; weir interface --bless area.weir
+-- out
+wrote area.iface
+-- then geometry/area.iface
+«...»
+
+pub fn square__geometry__area[Panic: Panic](side: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- run cd geometry; weir check --format short --lib area.weir
+-- out
+ok
+-- file geometry/weir.pkg
+package geometry lib with {}
+-- run cd geometry; weir check --format short --lib area.weir
+-- exit 1
+-- err
+area.weir:1:1: error[R-Ceiling]: `square` takes `Panic`, outside the ceiling `with {}` that package `geometry` gives itself in `weir.pkg`
+weir.pkg:1:1: note: the `lib` ceiling of package `geometry`: widen it here, or narrow the function
+-- file shop/main.weir
+use geo::area::{square};
+
+fn main() -> Int with Panic {
+    square(3)
+}
+-- file shop/weir.pkg
+package shop
+dep geo path ../geometry
+-- run cd shop; weir check --format short main.weir
+-- exit 1
+-- err
+../geometry/area.weir:1:1: error[R-Ceiling]: `geometry::area::square` takes `Panic`, outside the ceiling `with {}` that `weir.pkg` gives dependency `geo`
+../geometry/weir.pkg:1:1: note: the `lib` ceiling package `geometry` declares for itself, which a `dep` line without one takes
+-- file shop/weir.pkg
+package shop
+dep geo path ../geometry with { Panic }
+-- run cd shop; weir run --format short main.weir
+-- out
+outcome: value 9
+trace: 

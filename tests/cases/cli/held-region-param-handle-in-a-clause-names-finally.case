@@ -1,0 +1,17 @@
+# In a clause the same hand-over names no scope and no borrow, which a clause cannot write, but
+# the handler's `finally` with a scope over the executor (decision 13230); the advice followed
+# checks.
+-- replaces tests/cli.rs held_region_param_handle_in_a_clause_names_finally
+-- copy tests/corpus/reject/R-held-clause-region-param-handle.w cl.w
+-- run weir check --format short cl.w
+-- exit 1
+-- err
+cl.w:64:118: error[R-Escape]: a `held` argument is a task that may run until `Tasks`'s `finally` ends, and it holds a `Ref[q] Node`, whose storage lies in region `q`, which this code binds nowhere: that storage may end first, and code beside the task may write it unseen. A clause can neither install a scope nor name that storage to a bound: hand the task over from the handler's `finally`, inside a scope over the executor; or hand the task over where `q`'s owner is bound
+-- edit cl.w
+ effect E { tail op put() -> Unit; }
+-handler HC<q: region>[t: Tasks portable migrates cross](n: Ref[q] Node) for E { tail put() { let p = self.n; t.spawn(|| -> Unit { let k = p.v; }) } }
++handler HC<q: region>[t: Tasks portable migrates cross](n: Ref[q] Node) for E { tail put() { () } finally { let p = self.n; with s = Scope[t](t.open()) { s.fork(|| -> Unit { let k = p.v; }) } } }
+ fn go<q: region>[t: Tasks portable migrates cross](y: Ref[q] Node) -> Unit {
+-- run weir check cl.w
+-- out
+ok

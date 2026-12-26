@@ -1,0 +1,164 @@
+# The outside review's program (round r11349): a function no test calls is ill-typed and a
+# test is valid. The test runs and passes, the error is printed, and the run exits 1; a test
+# calling the function is named `not run`, with the error and the item it reaches it through,
+# whether the error is the check's (W-Type) or the elaboration's, which leaves the function
+# without its body (S-Name).
+-- replaces tests/cli.rs test_runs_the_tests_whose_reach_checked_and_names_the_rest_not_run
+-- file review.weir
+fn broken() -> Int {
+    let x: Int = true;
+    x
+}
+
+fn helper() -> Int {
+    2
+}
+
+#[test]
+fn passes() {
+    let y = helper();
+}
+-- run weir test --format short review.weir
+-- exit 1
+-- out
+test passes: ok
+1 tests: 1 passed, 0 failed
+-- err
+review.weir:2:18: error[W-Type]: expected `Int`, found `Bool`
+review.weir:12:9: warning[S-UnusedVar]: unused variable `y`; if that is meant, write `_y`
+review.weir:12:9: help: write `_y`
+-- copy tests/selfhost_tool/testing/review.weir review.weir
+-- run weir test review.weir
+-- exit 1
+-- out
+test passes: ok
+test calls: not run: it reaches `broken`, which has an error: W-Type at review.weir:2:18
+2 tests: 1 passed, 0 failed, 1 not run
+-- err
+error[W-Type]: expected `Int`, found `Bool`
+ --> review.weir:2:18
+  |
+2 |     let x: Int = true;
+  |                  ^^^^
+
+warning[S-UnusedVar]: unused variable `y`; if that is meant, write `_y`
+  --> review.weir:12:9
+   |
+12 |     let y = helper();
+   |         ^
+help: write `_y`
+   |
+12 |     let _y = helper();
+   |         +
+
+warning[S-UnusedVar]: unused variable `z`; if that is meant, write `_z`
+  --> review.weir:17:9
+   |
+17 |     let z = broken();
+   |         ^
+help: write `_z`
+   |
+17 |     let _z = broken();
+   |         +
+
+-- edit review.weir
+ fn broken() -> Int {
+-    let x: Int = true;
+-    x
++    nosuch()
+ }
+-- run weir test --format short review.weir
+-- exit 1
+-- out
+test passes: ok
+test calls: not run: it reaches `broken`, which has an error: S-Name at review.weir:2:5
+2 tests: 1 passed, 0 failed, 1 not run
+-- err
+review.weir:2:5: error[S-Name]: unknown function `nosuch`
+review.weir:11:9: warning[S-UnusedVar]: unused variable `y`; if that is meant, write `_y`
+review.weir:11:9: help: write `_y`
+review.weir:16:9: warning[S-UnusedVar]: unused variable `z`; if that is meant, write `_z`
+review.weir:16:9: help: write `_z`
+-- edit review.weir
+ fn broken() -> Int {
+-    nosuch()
++    
+ }
+-- run weir test review.weir
+-- exit 1
+-- out
+test passes: ok
+test calls: not run: it reaches `broken`, which has an error: W-Type at review.weir:1:20
+2 tests: 1 passed, 0 failed, 1 not run
+-- err
+error[W-Type]: expected `Int`, found `Unit`
+ --> review.weir:1:20
+  |
+1 | fn broken() -> Int {
+  |                    ^
+2 |     
+3 | }
+  | ^
+
+warning[S-UnusedVar]: unused variable `y`; if that is meant, write `_y`
+  --> review.weir:11:9
+   |
+11 |     let y = helper();
+   |         ^
+help: write `_y`
+   |
+11 |     let _y = helper();
+   |         +
+
+warning[S-UnusedVar]: unused variable `z`; if that is meant, write `_z`
+  --> review.weir:16:9
+   |
+16 |     let z = broken();
+   |         ^
+help: write `_z`
+   |
+16 |     let _z = broken();
+   |         +
+
+-- fresh
+-- copy tests/selfhost_tool/testing/own.weir own.weir
+-- run weir test own.weir
+-- exit 1
+-- out
+test through_a_const: not run: it reaches `reads`, which the errors above left without its body
+test itself: not run: it has an error: W-Type at own.weir:18:19
+test clean: not run: the errors above removed declarations, so a name may resolve to another item
+3 tests: 0 passed, 0 failed, 3 not run
+-- err
+error[S-Name]: unknown function `nosuch`
+ --> own.weir:2:5
+  |
+2 |     nosuch()
+  |     ^^^^^^
+
+warning[S-UnusedVar]: unused variable `n`; if that is meant, write `_n`
+  --> own.weir:13:9
+   |
+13 |     let n = reads();
+   |         ^
+help: write `_n`
+   |
+13 |     let _n = reads();
+   |         +
+
+warning[S-UnusedVar]: unused variable `b`; if that is meant, write `_b`
+  --> own.weir:18:9
+   |
+18 |     let b: Bool = 1;
+   |         ^
+help: write `_b`
+   |
+18 |     let _b: Bool = 1;
+   |         +
+
+error[W-Type]: expected `Bool`, found `Int`
+  --> own.weir:18:19
+   |
+18 |     let b: Bool = 1;
+   |                   ^
+

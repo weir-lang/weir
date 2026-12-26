@@ -1,0 +1,31 @@
+# A copy of an object pays fuel for its fields (`M::copy`), and so does a read of a box's
+# contents whole once a fork has made accesses recorded (`M::whole_access`): 100 reads of a
+# boxed `Array[65536] Int` after a `par` spend about 27 000 units, each read 128 for its copy and
+# 128 for its access, so 20 000 is not enough.
+-- replaces tests/cli.rs mut_gate::copies_and_whole_reads_pay_for_their_fields
+-- file reads.w
+effect E { tail op get() -> Int; }
+handler C[th: Threads, al: Alloc, fr: Free] for E shared cross {
+    tail get() { 0 }
+    finally {
+        par[th] i in 0..2 { () };
+        let b = new[al] (array_repeat(1, 65536usize));
+        let i = 0;
+        loop {
+            if i == 100 { break () } else { () };
+            let c = *b;
+            i = i +% 1;
+        };
+        destroy b
+    }
+}
+fn main[al: Alloc, fr: Free, th: Threads]() -> Int { with e = C[th, al, fr] { e.get() } }
+-- run weir run --max-fuel 40000 reads.w
+-- out
+outcome: value 0
+trace: 
+-- run weir run --max-fuel 20000 reads.w
+-- exit 4
+-- out
+outcome: inconclusive (fuel limit exhausted: per-run limit 20000; raise it with `--max-fuel <n>`, or run it compiled, with no fuel: `weir build -O`)
+trace: 

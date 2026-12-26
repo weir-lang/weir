@@ -1,0 +1,37 @@
+# An owner's backing run uncharged inside a bounded extent is reported with its atom and its
+# clause row (R-BoundSupply clause 7); an atom in both prints once (round r6400's report).
+-- replaces tests/cli.rs bound_supply_lists_each_atom_once
+-- file atom_once.w
+struct V: forget { x: Int }
+handler Loud[up: Alloc, o: Stdout]() for Alloc shared region up {
+    tail alloc(l: Layout) { o.write("a"); up.alloc(l) }
+    tail free(p: Mem[_]) { o.write("f"); up.free(p) }
+    tail resize(p: &mut Mem[_], l: Layout) { up.resize(p, l) }
+}
+limit fr = names only {Free} ground {};
+fn g(a: Arena) -> Int within fr { let q = alloc_ref(a, V { x: 1 }); let r = q.x; destroy a; r }
+fn main[al: Alloc, s: Stdout]() -> Int {
+    with lb = Loud[al, s]() { g(arena[lb]()) }
+}
+-- run weir check atom_once.w
+-- exit 1
+-- err
+error[R-Residual]: the residual row of `g` contains `Alloc`, which `fr` excludes
+ --> atom_once.w:8:43
+  |
+8 | fn g(a: Arena) -> Int within fr { let q = alloc_ref(a, V { x: 1 }); let r = q.x; destroy a; r }
+  |                                           ^^^^^^^^^^^^^^^^^^^^^^^^
+note: `g` runs within `fr` here
+ --> atom_once.w:8:23
+  |
+8 | fn g(a: Arena) -> Int within fr { let q = alloc_ref(a, V { x: 1 }); let r = q.x; destroy a; r }
+  |                       ^^^^^^^^^
+
+error[R-BoundSupply]: `g` runs within `fr`, but argument 1 carries the `Alloc` capability, which it
+                      runs as an owner's backing, charging nothing for it here
+  --> atom_once.w:10:31
+   |
+10 |     with lb = Loud[al, s]() { g(arena[lb]()) }
+   |                               ^^^^^^^^^^^^^^
+   = its atom and clause row {Alloc, heap, block, io, halt, Stdout} are not within `fr`
+

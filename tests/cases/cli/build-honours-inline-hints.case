@@ -1,0 +1,57 @@
+# `weir build -O --emit-llvm` writes each hint on the `define` line of every instance of its
+# function or clause (`inlinehint`, `alwaysinline`, `noinline`), the user's hint replacing
+# lowering's own mark both ways; at `-O0` no unit of the program carries any of the three, the
+# hints dropped with lowering's own marks (decision 10619). Only the IR shows a hint: the
+# outputs are equal by design, so each pin is what catches a hint lost or swapped.
+-- replaces tests/cli.rs build_honours_inline_hints
+-- file hinted.w
+effect Ask { tail op get(x: Int) -> Int; fallible op half(x: Int) -> Int; }
+handler H for Ask {
+    #[inline(never)]
+    tail get(x: Int) { x +% 1 }
+    #[inline(always)]
+    fallible half(x: Int) { x +% x }
+}
+handler Plain for Ask {
+    tail get(x: Int) { x +% 2 }
+    fallible half(x: Int) { x +% 3 }
+}
+effect Tr<Self_> { tail op k(__self: &Self_) -> Int row {}; }
+#[inline(never)]
+fn Tr__m<Self_>[Tr: Tr<Self_> row {diverge}](__self: &Self_) -> Int { Tr.k(__self) +% 1 }
+struct S: destruct { v: Int, }
+handler Tr__S for Tr<S> shared { tail k(__self: &S) { __self.v } }
+canon Tr<S> = Tr__S;
+#[inline]
+fn hinted(x: Int) -> Int { x +% 2 }
+#[inline(always)]
+fn always(x: Int) -> Int { x +% 3 }
+#[inline(never)]
+fn never(x: Int) -> Int { x +% 4 }
+#[inline(never)]
+fn id<T>(x: T) -> T { x }
+fn below[i: Isa](v: Simd[4] i64, k: i64) -> Int {
+    let m = simd_lt(v, simd_splat<Simd[4] i64>(k));
+    from<i64, Int>(simd_reduce_add(simd_select(m, v, simd_splat<Simd[4] i64>(0i64))))
+}
+#[inline(always)]
+fn count(k: i64) -> Int { with i = Widest() { below[i](simd_splat<Simd[4] i64>(1i64), k) } }
+fn count_plain(k: i64) -> Int { with i = Widest() { below[i](simd_splat<Simd[4] i64>(2i64), k) } }
+fn main() -> Int {
+    let s = S { v: 3 };
+    let m = with t = canon Tr<S> { Tr__m<S>[t](&s) };
+    let g = with a = H { a.half(a.get(1)) };
+    let p = with a = Plain { a.half(a.get(1)) };
+    let b = if id<Bool>(true) { 1 } else { 0 };
+    hinted(1) +% always(2) +% never(3) +% id<Int>(m) +% g +% p +% b +% count(4i64) +% count_plain(4i64)
+}
+-- run weir build -O --emit-llvm hinted.w
+-- out
+«...»
+define «..» @main(«..»
+«...»
+-- run weir build --emit-llvm hinted.w
+-- out
+«...»
+define «..» @main(«..»
+«...»

@@ -1,0 +1,50 @@
+# The cause found along what a report's value or holder reaches (`Checker::owned_path`): an
+# `&mut self` holding a loan its referent was given by a store (`self.head = next`), a Core W
+# `&mut I` holding the state a lending handler
+# wrote through it, and the Core W edit after a written bound (`T: forget owned`, not
+# `+ owned`).
+-- replaces tests/cli.rs owned_cause_found_along_what_is_reached
+-- file main.weir
+struct Node<T> {
+    val: T,
+    next: Option<Box<Node<T>>>,
+}
+
+struct List<T> {
+    head: Option<Box<Node<T>>>,
+    len: usize,
+}
+
+impl<T> List<T> {
+    fn pop(&mut self) -> Option<T> with Free {
+        let Some(node) = replace(&mut self.head, None) else { return None };
+        let Node { val, next } = Box::into_inner(node);
+        self.head = next;
+        self.len -%= 1;
+        Some(val)
+    }
+}
+
+fn main() -> Int {
+    0
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:15:9: error[R-Loan]: `self.head = next` hands on argument 1, which may write `*self`, together with argument 2, which reaches it too: the code receiving them takes them for distinct storage; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.weir:11:7: help: declare `T: owned`: no value of `T` holds a borrow
+-- fresh
+-- copy tests/corpus/reject/R-trait-pull-loop-unbounded.w main.w
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:14:27: error[R-Loan]: `x` borrows the state of `it`, which this use may enter a clause of while the borrow is held; a value of type parameter `I` counts as holding a borrow unless its bound says `owned`: declare `I: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.w:12:9: help: declare `I: owned`: no value of `I` holds a borrow
+main.w:14:27: error[R-Loan]: an argument borrows the state of `it`, which this use may enter a clause of while the borrow is held
+-- copy tests/corpus/reject/R-mut-gate-canon-nested-stateful.w main.w
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:16:9: error[R-Loan]: `keep<T>(&mut out, z)` hands on argument 1, which may write `*self`, together with argument 2, which reaches it too (`out` holds a borrow of `*self`, stored there earlier: by a store, or by a call it was handed to with that value): the code receiving them takes them for distinct storage; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.w:10:25: help: declare `T: forget owned`: no value of `T` holds a borrow
+main.w:16:9: error[R-Store]: this may store a borrow of the perform site's frame into `self` or what its fields borrow, which outlive this code

@@ -1,0 +1,108 @@
+# A variant binder builds its fieldless variant as `[v] {}`, and a bare `[v]`, no value, says
+# so (W-FieldLoop clause 5, decision 12551).
+-- replaces tests/cli.rs a_variant_binder_s_bare_use_names_the_reflected_literal
+-- file empty.weir
+enum Colour: copy { R, G }
+fn first() -> Option<Colour> {
+    comptime for v in variants::<Colour>() { return Some([v] {}) };
+    None
+}
+fn main() -> Int { match first() { Some(Colour::R) => 1, _ => 0 } }
+-- run weir run empty.weir
+-- out
+outcome: value 1
+trace: 
+-- fresh
+-- file bare.weir
+enum Colour: copy { R, G }
+fn first() -> Option<Colour> {
+    comptime for v in variants::<Colour>() { return Some([v]) };
+    None
+}
+fn main() -> Int { match first() { Some(Colour::R) => 1, _ => 0 } }
+-- run weir check --format short bare.weir
+-- exit 1
+-- err
+bare.weir:3:59: error[S-Type]: `v` is a variant binder: write `[v](p)`, `v.fields()`, `v.name` or `v.index`; the variant itself is `[v] {}` where no variant of the type has a payload field, else `[v] { [f]: e }` builds it from a value per field
+-- fresh
+-- file matched.weir
+enum Colour: copy { R, G }
+fn f(x: &Colour) -> Int { comptime match x { [w] => { let y = w; 0 } } }
+fn main() -> Int { 0 }
+-- run weir check --format short matched.weir
+-- exit 1
+-- err
+matched.weir:2:63: error[S-Type]: `w` is a variant binder: write `[w](p)`, `w.fields()`, `w.name` or `w.index`; the variant itself is `[w] {}` where no variant of the type has a payload field, else `[w] { [f]: e }` builds it from a value per field
+-- fresh
+-- file field.weir
+struct P: copy { x: Int }
+fn first() -> Int {
+    comptime for f in fields::<P>() { let y = f; };
+    0
+}
+fn main() -> Int { first() }
+-- run weir check --format short field.weir
+-- exit 1
+-- err
+field.weir:3:47: error[S-Type]: `f` is a field binder: write `x.[f]`, `f.name` or `f.index`
+-- fresh
+-- file cond.weir
+enum Colour: copy { R, G }
+fn first() -> Int {
+    let n = 0;
+    comptime for v in variants::<Colour>() { if let Colour::G = [v] {} { n = 1 } };
+    n
+}
+fn main() -> Int { first() }
+-- run weir check --format short cond.weir
+-- exit 1
+-- err
+cond.weir:4:65: error[S-Parse]: a reflected literal in a `for` head, a condition or a `match` scrutinee is parenthesised, `([v] {})`: there `{` opens the body
+-- fresh
+-- file cond2.weir
+enum Colour: copy { R, G }
+fn first() -> Int {
+    let n = 0;
+    comptime for v in variants::<Colour>() { if let Colour::G = [v] { [f]: 0 } { n = 1 } };
+    n
+}
+fn main() -> Int { first() }
+-- run weir check --format short cond2.weir
+-- exit 1
+-- err
+cond2.weir:4:65: error[S-Parse]: a reflected literal in a `for` head, a condition or a `match` scrutinee is parenthesised, `([v] {})`: there `{` opens the body
+-- fresh
+-- file empty_body.weir
+fn main() -> Int {
+    let a = 1;
+    for _e in [a] {};
+    0
+}
+-- run weir check --format short empty_body.weir
+-- out
+ok
+-- fresh
+-- file fieldlit.weir
+struct P: copy { x: Int }
+fn first() -> Int {
+    comptime for f in fields::<P>() { let y = [f] {}; };
+    0
+}
+fn main() -> Int { first() }
+-- run weir check --format short fieldlit.weir
+-- exit 1
+-- err
+fieldlit.weir:3:48: error[S-Name]: `f` is a field binder, which names a field, not a variant: `[v] {}`, `[v] { [f]: e }`, `[v](p)` and `v.fields()` take the binder of `comptime for v in variants::<T>()` or `comptime match`
+-- fresh
+-- file place.weir
+enum Colour: copy { R, G }
+struct P: copy { x: Int }
+fn first(p: &P) -> Int {
+    comptime for v in variants::<Colour>() { let y = p.[v]; };
+    0
+}
+fn main() -> Int { let p = P { x: 1 }; first(&p) }
+-- run weir check --format short place.weir
+-- exit 1
+-- err
+place.weir:4:57: error[S-Name]: `v` is a variant binder, which names a variant, not a field

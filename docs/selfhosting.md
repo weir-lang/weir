@@ -16,16 +16,28 @@
 
 `just bootstrap` has the self-hosted compiler build `selfhost/weir.weir`, the whole `weir` command, until the result stops changing:
 
-1. the Rust `weir` and clang make `asm1`, the self-hosted compiler alone (`selfhost/asm.weir`);
-2. `asm1` makes the runtime and itself again, as `asm2`, and `asm2` makes `weir1`;
-3. `weir1` makes `weir2`;
-4. `weir2` makes `weir3`.
+1. the last `weir` it made (`target/selfhost/weir`, where you may put a release's) makes `weir1`;
+2. `weir1` makes `weir2`;
+3. `weir2` makes `weir3`, and checks the source it was made from.
 
-`weir2` and `weir3` must be the same file, byte for byte. Then `weir2` checks the source it was made from.
+`weir2` and `weir3` must be the same file, byte for byte. With std, the runtime and the documents put after it (`weir pack`), it is the next `target/selfhost/weir`: one file that needs nothing beside it. `just install-self` copies it to `~/.local/bin`, or to the directory you name.
 
-From step 2 on there is no C toolchain: the steps run on a copy that holds `std/` and `selfhost/` and no C, and their `PATH` is one directory where `clang`, `cc`, `ld` and the like are stand-ins that write down who called them and fail. The recipe fails if one was called, and if `weir2` needs a dynamic loader.
+With no earlier `weir`, or with `just bootstrap rust`, step 1 is longer: the Rust `weir` and clang make `asm1`, the self-hosted compiler alone (`selfhost/asm.weir`); `asm1` makes the runtime and itself again, as `asm2`; and `asm2` makes `weir1`.
 
-At cad1f1e00 (2026-12-25, x86-64 Linux, a machine three times overloaded: compare the CPU seconds), `just bootstrap diverse` printed:
+After what the Rust `weir` makes there is no C toolchain: the steps run on a copy that holds `std/` and `selfhost/` and no C, and their `PATH` is one directory where `clang`, `cc`, `ld` and the like are stand-ins that write down who called them and fail. The recipe fails if one was called, and if `weir2` needs a dynamic loader.
+
+At f2bd5372d (2026-12-25, x86-64 Linux, 32 threads under a load of 60 to 100), `just bootstrap` printed:
+
+```text
+weir1    by weir                          45.9 s    118.9 CPU-s   6,067 MiB   109,059,600 bytes  c61e22d232c18d32
+weir2    by weir1                         48.5 s    119.8 CPU-s   6,097 MiB   109,059,600 bytes  67a15ec3e1109bb6
+weir3    by weir2                         47.4 s    119.7 CPU-s   6,086 MiB   109,059,600 bytes  67a15ec3e1109bb6
+check    by weir2                         68.4 s    138.3 CPU-s   3,257 MiB  selfhost/weir.weir: no errors
+weir2 = weir3, byte for byte; no C toolchain was reached for, and neither needs a loader
+bootstrap: ok, in 170 s; target/selfhost/weir
+```
+
+`weir1` differs there because the compiler had just been mended: the one before it wrote other code. At cad1f1e00, a few hours earlier and without `-O`, `just bootstrap diverse` printed:
 
 ```text
 std/ and selfhost/ at cad1f1e00: 792 files, 364,416 lines; 32 cores
@@ -43,14 +55,15 @@ check    by weir2                        336.4 s    546.8 CPU-s   4,048 MiB  sel
 bootstrap: a fixed point, but weir2 refuses the source it is made from; target/bootstrap/weir2
 ```
 
-So the files are the same, and the last step still fails (exit 3): the self-hosted checker reports two errors in its own source. Both are false. The Rust `weir` checks that source whole when it makes `llvm1`, and accepts it.
+The two errors were false: the Rust `weir` checks that source whole when it makes `llvm1`, and accepts it. A `weir2` that refuses its own source fails the bootstrap with exit 3.
 
 | to | run |
 |---|---|
-| start from a self-hosted `weir` you have, with no Rust and no clang | `just bootstrap from=<weir>` |
+| start from another self-hosted `weir` | `just bootstrap from=<weir>` |
+| start from the Rust one and clang | `just bootstrap rust` |
 | compare two ways to a first `weir` | `just bootstrap diverse` |
 | leave out the check of its own source | `just bootstrap unchecked` |
-| have each `weir` built by the optimiser that it has | `just bootstrap optimised` |
+| keep the optimiser out of it | `just bootstrap plain` |
 | have a difference say its line in the source | `just bootstrap lines` |
 | see where two programs differ | `just bootstrap diff <a> <b>` |
 
@@ -59,6 +72,23 @@ So the files are the same, and the last step still fails (exit 3): the self-host
 **The second way in.** `diverse` answers part of that last doubt, as [diverse double-compiling](https://dwheeler.com/trusting-trust/) does. `weir1` is made by the self-hosted compiler, with its own optimiser and assembler. A second one, `llvm1`, is made by the Rust front end and LLVM alone. The two share no code generator, and what each makes of the source must be the same file. What they share is clang, which compiled `asm1` too.
 
 **When it fails.** The recipe names the first function that differs and shows its instructions in both programs. An address that moved because something before it grew is not counted, so the function named is where the difference begins. It then tells whether one compiler differs from itself from run to run, and looks for the smallest program in `examples/` that the two compile differently.
+
+## Starting with no Rust
+
+A tree without Rust begins from a release. All it takes is an earlier self-hosted `weir`, for x86-64 or aarch64 Linux, and a POSIX shell:
+
+```sh
+tar xzf weir-0.1.0-x86_64-linux.tar.gz
+scripts/seed.sh weir-0.1.0-x86_64-linux/weir     # in the source tree; writes target/seed/weir
+```
+
+`scripts/seed.sh` runs the same three steps and the check, with no Python, no `just`, no C compiler and no C library. What it writes depends on the source and the commit it is told (`WEIR_COMMIT`), and not on the `weir` it began with.
+
+`just release-self` (`scripts/release.sh`) makes a release that way: from this commit, a `weir` for each of the two machines, each in a `.tar.gz` with the licences, and `SHA256SUMS` of the archives and of the programs. The aarch64 one is made on the same machine. Made twice, from two different earlier `weir`s, the files are the same.
+
+Run once from nothing, at 1d3060ebc: in an Alpine container with no network, no compiler and no libc but musl, holding the x86-64 archive and the source, `scripts/seed.sh` took 150 s with its check, and its `weir` was the release's own, byte for byte. At 89a592a8b, releases made from two different earlier `weir`s had the same four checksums, and the aarch64 `weir`, under qemu-user, checked a program and built it for both machines.
+
+The first self-hosted `weir` came from the Rust one, so today's trust goes back to it. `just bootstrap rust` walks that way again.
 
 ## The map
 
@@ -118,7 +148,7 @@ Each part has a suite that holds it to the Rust one. `just selfhost` runs all of
 | runtime | `selfhost_rt` | programs that reach every part of it, linked with no C, do as `weir run` | none may differ |
 | commands, language server | `selfhost_tool` | stdout, stderr and status of each command line in tests/selfhost_tool.d/; each recorded editor session | `known` there and in tests/lsp-sessions/ |
 | the modules themselves | `selfhost_programs` | each checks clean under the Rust `weir`, its interface is current, its tests pass | none may differ |
-| WebAssembly backend | `just playground-self-smoke` | what the command line prints, over the playground's programs | printed |
+| WebAssembly backend | `just playground-smoke` | what `weir` prints, over the playground's programs | none may differ |
 | all of it | `just bootstrap` | itself | printed |
 
 These print the numbers pinned at your commit:
@@ -127,8 +157,6 @@ These print the numbers pinned at your commit:
 grep -E 'const COMPILED' tests/selfhost_*.rs
 grep -vc '^#' selfhost/*.known tests/selfhost_check/known tests/selfhost_tool.d/known tests/lsp-sessions/known
 ```
-
-At cad1f1e00 (2026-12-25): `PAIRS` 3,432, `COMPILED` 2,770 and `COMPILED_WHOLE` 1,979, 41 for the x86-64 suite, and 176 corpus files in `selfhost/run.known`, of 7,324.
 
 ## Working on it
 
@@ -153,12 +181,14 @@ just bootstrap                                             # after a change to e
 - **Every module with a `pub` item has an `.iface`** beside it, which its callers are checked against. `weir check` fails while it is stale, `--bless` rewrites it, and its diff is part of the change.
 - **Each part is a program too.** `selfhost/check.weir`, `run.weir`, `vet.weir`, `compile.weir` and the others in [selfhost/README.md](../selfhost/README.md) take one file and print one thing. They build faster than the whole `weir`, and `--check` on `asm` and `weirc` also checks the mid-level code on the way.
 - **A difference from the Rust one is a question.** docs/core.md, docs/surface.md and docs/commands.md say which of the two is right. The Rust one has been wrong.
-- **`weir build --unchecked`** exists only in the self-hosted `weir`, and its `--help` leaves it out. It builds a program without judging it, which the bootstrap does to judge its source once and not at each step.
+- **`weir build --unchecked` and `weir pack`** exist only in the self-hosted `weir`, and its `--help` leaves them out. The one builds a program without judging it, which the bootstrap does to judge its source once and not at each step. The other puts what a `weir` reads into the program: std, the runtime's objects for each machine, the C runtime for the flags that need clang, and the documents of `weir explain` and `weir doc`.
+- **Where a `weir` reads std from**: `$WEIR_ROOT`, else out of itself where it was packed, else the tree it lies in. Working on `std/` or `selfhost/rt/`, set `WEIR_ROOT` to your tree.
+- **`just by=self quick`**, `rebless` and `lint` (or `WEIR_BY=self` in your shell) do what those recipes do with `target/selfhost/weir`, and with no cargo and no clang. They name at the end what still needs the Rust crate and is not done.
 
 ## What it cannot do yet
 
-- **Say that a program is accepted.** Its checker misses faults that `weir check` finds, and now and then reports one that is not there, in its own source too. `just selfhost selfhost_check` counts both.
+- **Say that a program is accepted.** Its checker misses faults that `weir check` finds, and now and then reports one that is not there. `just selfhost selfhost_check` holds both to `tests/selfhost_check/known`.
 - **Make native code without clang for anything but Linux on x86-64 and aarch64.** `weir build --target aarch64-linux` makes a static program from either; what it was made on is the default. aarch64 is judged under qemu-user, not on a machine.
 - **`weir build -O3`, `-Os`, `-Oz`, a CPU's features, `--remarks`, `--tsan` or `--link-lib` without clang.** They go through LLVM. `-O1`, `-O2` and `-O` are the self-hosted optimiser's (`selfhost/opt/`), which needs no clang. What `-O3` still gives, on `wgrep` counting a pattern over this tree: 109 M instructions and 78 ms, where `-O` takes 384 M and 124 ms and no `-O` 935 M and 252 ms. What it costs: clang 23.1 or newer, and 24 s of CPU for the build where `-O` takes 5. Others lose less: `weir fmt` of one module runs 63 M instructions at `-O`, 55 M at clang's `-O2`.
 - **Everything `weir` can.** `weir explore --conform`, `weir query residual` and a few forms are refused by name (`not in this toolchain yet`) and not answered. The lines that differ are in tests/selfhost_tool.d/known.
-- **Install itself.** `selfhost/pack.weir` puts the program and the files it reads into one file, but no recipe installs it: use the Rust `weir`.
+- **Run on macOS.** A program is made for Linux; the Rust `weir` is the one for a Mac.

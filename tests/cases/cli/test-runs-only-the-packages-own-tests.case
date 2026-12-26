@@ -1,0 +1,63 @@
+# `weir test` runs the `#[test]`s of the entry's own package and never a dependency's, though
+# the dependency's module holding them is loaded (decision 4490); `weir test <dir>` loads every
+# module of the package at or above `dir` and runs their tests, and `weir test` alone is
+# `weir test .`; a directory in no package exits 2.
+-- replaces tests/cli.rs test_runs_only_the_packages_own_tests
+-- file app/main.weir
+use lib::num::{two};
+
+#[test]
+fn mine() {
+    let x = two();
+}
+-- file app/weir.pkg
+package app
+dep lib path ../lib
+-- file lib/more.weir
+#[test]
+fn more() {}
+-- file lib/num.weir
+pub fn two() -> Int {
+    2
+}
+
+#[test]
+fn libs_own() {}
+-- file lib/weir.pkg
+package lib
+-- run cd lib; weir interface --bless num.weir
+-- out
+wrote num.iface
+-- then lib/num.iface
+«...»
+
+pub fn two__lib__num() -> Int
+-- run cd app; weir test main.weir
+-- out
+test mine: ok
+1 tests: 1 passed, 0 failed
+-- err
+warning[S-UnusedVar]: unused variable `x`; if that is meant, write `_x`
+ --> main.weir:5:9
+  |
+5 |     let x = two();
+  |         ^
+help: write `_x`
+  |
+5 |     let _x = two();
+  |         +
+
+-- run weir test lib
+-- out
+test lib::more::more: ok
+test lib::num::libs_own: ok
+2 tests: 2 passed, 0 failed
+-- run cd lib; weir test
+-- out
+test lib::more::more: ok
+test lib::num::libs_own: ok
+2 tests: 2 passed, 0 failed
+-- run weir test .
+-- exit 2
+-- err
+no `weir.pkg` at or above .

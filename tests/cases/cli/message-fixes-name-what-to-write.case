@@ -1,0 +1,193 @@
+# The suggestions and notes this round's message fixes add, by `--format json` (backlog L36
+# items 2, 6, 18, 19, 21, 22; tests/fixes.rs applies each): per program, each text with the
+# number of times the output holds it.
+-- replaces tests/cli.rs message_fixes_name_what_to_write
+-- file main.weir
+use std::buf::{Buf};
+use std::iter::{Iterator};
+struct Node<T> { val: T, next: Option<usize> }
+struct Iter<T>: forget { nodes: &Buf<Node<T>>, cur: Option<usize> }
+impl<T> Iterator for Iter<T> {
+    type Item = &T;
+    fn next(&mut self) -> Option<&T> {
+        let nodes = self.nodes;
+        let Some(i) = self.cur else { return None };
+        if i < nodes.len() { let v = &nodes[i].val; self.cur = nodes[i].next; Some(v) } else { None }
+    }
+}
+fn main() -> Int { 0 }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Escape","rule":"R-Escape","severity":"error","primary":{"file":"main.weir","line":10,"col":84,"end_line":10,"end_col":85},"message":"`v` depends on the shape of `**self` it was borrowed from (its variant or its elements), which a write may have changed; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"declare `T: owned`: no value of `T` holds a borrow","edits":[{"location":{"file":"main.weir","line":5,"col":7,"end_line":5,"end_col":7},"new_text":": owned"}]}]},{"code":"R-ShapeStable","rule":"R-ShapeStable","severity":"error","primary":{"file":"main.weir","line":9,"col":13,"end_line":9,"end_col":20},"message":"the value of clause `next`, the op result, borrows into an enum payload of `next(..)`: no write outside this code would end it when the variant changes","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+struct Node<T> { val: T, next: Option<Box<Node<T>>> }
+struct List<T> { head: Option<Box<Node<T>>> }
+impl<T: drops {Alloc}> List<T> {
+    fn push(&mut self, v: T) with Alloc {
+        let old = replace(&mut self.head, None);
+        let _ = replace(&mut self.head, Some(Box::new(Node { val: v, next: old })));
+    }
+}
+fn main() -> Int { 0 }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Loan","rule":"R-Loan","severity":"error","primary":{"file":"main.weir","line":6,"col":17,"end_line":6,"end_col":84},"message":"this expression hands on argument 1, which may write `*self`, together with argument 2, which reaches it too: the code receiving them takes them for distinct storage; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"declare `T: drops {Alloc} + owned`: no value of `T` holds a borrow","edits":[{"location":{"file":"main.weir","line":3,"col":22,"end_line":3,"end_col":22},"new_text":" + owned"}]}]}]}
+-- file main.weir
+use std::string::{String};
+fn f(s: &String) -> usize { s.len() }
+fn main() -> usize with Alloc { let s = String::new(); let n = s.len(); destroy s; n }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":2,"col":29,"end_line":2,"end_col":36},"message":"no `std::iter::ExactSizeIterator<String>` capability in scope: `len` here is trait `ExactSizeIterator`'s method, which `String` does not implement","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"write `byte_len`, the type's own method whose name holds `len`","edits":[{"location":{"file":"main.weir","line":2,"col":31,"end_line":2,"end_col":34},"new_text":"byte_len"}]}]},{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":3,"col":64,"end_line":3,"end_col":71},"message":"no `std::iter::ExactSizeIterator<String>` capability in scope: `len` here is trait `ExactSizeIterator`'s method, which `String` does not implement","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"write `byte_len`, the type's own method whose name holds `len`","edits":[{"location":{"file":"main.weir","line":3,"col":66,"end_line":3,"end_col":69},"new_text":"byte_len"}]}]}]}
+-- file main.weir
+fn f<T>(x: &T) -> usize { x.len() }
+fn main() -> usize { 0 }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":1,"col":27,"end_line":1,"end_col":34},"message":"no `std::iter::ExactSizeIterator<T>` capability in scope","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+struct W: copy { n: usize }
+impl W { fn from_len(n: usize) -> W { W { n: n } } }
+fn main() -> usize { let w = W::from_len(3); w.len() }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":3,"col":46,"end_line":3,"end_col":53},"message":"no `std::iter::ExactSizeIterator<W>` capability in scope: `len` here is trait `ExactSizeIterator`'s method, which `W` does not implement","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+trait From<S> { fn from(s: S) -> Self; }
+struct Duration: copy { ns: u64 }
+impl From<u64> for Duration { fn from(s: u64) -> Duration { Duration { ns: s } } }
+fn main() -> u64 { let d = Duration::from(1000); d.ns }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":4,"col":28,"end_line":4,"end_col":48},"message":"no `From<Duration, _>` capability in scope","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"the literal `1000` has no type here: suffix it, `1000u64`","edits":[{"location":{"file":"main.weir","line":4,"col":47,"end_line":4,"end_col":47},"new_text":"u64"}]}]}]}
+-- file main.weir
+struct Var { val: Int }
+enum Expr: copy { Var(Int), Lit(Int) }
+enum Op: copy { Add }
+fn ev(e: Expr) -> Int { match e { Expr::Var(l) => l, Lit(n) => n } }
+fn main() -> Int { ev(Var(1)) }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"main.weir","line":5,"col":23,"end_line":5,"end_col":26},"message":"unknown function `Var`: struct `Var` hides the variant of `Expr` written `Expr::Var`","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"write `Expr::Var`","edits":[{"location":{"file":"main.weir","line":5,"col":23,"end_line":5,"end_col":26},"new_text":"Expr::Var"}]}]}]}
+-- file main.weir
+struct Var { val: Int }
+enum Expr: copy { Var(Int), Lit(Int) }
+enum Term: copy { Var(Int) }
+fn ev(e: Expr) -> Int { match e { Expr::Var(l) => l, Lit(n) => n } }
+fn main() -> Int { ev(Var(1)) }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"main.weir","line":5,"col":23,"end_line":5,"end_col":26},"message":"unknown function `Var`","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+struct Bag { n: usize }
+impl Bag {
+    fn a_len() -> usize { 0 }
+    fn byte_len(&self) -> usize { self.n }
+}
+fn f(b: &Bag) -> usize { b.len() }
+fn main() -> usize { Bag::a_len() }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":6,"col":26,"end_line":6,"end_col":33},"message":"no `std::iter::ExactSizeIterator<Bag>` capability in scope: `len` here is trait `ExactSizeIterator`'s method, which `Bag` does not implement","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"write `byte_len`, the type's own method whose name holds `len`","edits":[{"location":{"file":"main.weir","line":6,"col":28,"end_line":6,"end_col":31},"new_text":"byte_len"}]}]}]}
+-- file main.weir
+use std::path::{Path};
+fn main() -> usize { let c = Path::new("a/b").components(); c.len() }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":2,"col":61,"end_line":2,"end_col":68},"message":"no `std::iter::ExactSizeIterator<std::path::Components>` capability in scope: `len` here is trait `ExactSizeIterator`'s method, which `std::path::Components` does not implement","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+trait Scale<S> { fn scale(s: S, k: S) -> Self; }
+struct Duration: copy { ns: u64 }
+impl Scale<u64> for Duration { fn scale(s: u64, k: u64) -> Duration { Duration { ns: s *% k } } }
+fn main() -> u64 { let d = Duration::scale(1000, 3u32); d.ns }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":4,"col":28,"end_line":4,"end_col":55},"message":"no `Scale<Duration, u32>` capability in scope","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+trait Scale<S> { fn scale(&self, s: S) -> Self; }
+struct D: copy { v: u64 }
+impl Scale<u32> for D { fn scale(&self, s: u32) -> D { D { v: 0 } } }
+fn main() -> u64 { let d = D { v: 1 }; let e = d.scale(3); e.v }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"main.weir","line":3,"col":41,"end_line":3,"end_col":42},"message":"unused variable `s`; if that is meant, write `_s`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_s`","edits":[{"location":{"file":"main.weir","line":3,"col":41,"end_line":3,"end_col":41},"new_text":"_"}]}]},{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":4,"col":48,"end_line":4,"end_col":58},"message":"no `Scale<D, _>` capability in scope","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"the literal `3` has no type here: suffix it, `3u32`","edits":[{"location":{"file":"main.weir","line":4,"col":57,"end_line":4,"end_col":57},"new_text":"u32"}]}]}]}
+-- file main.weir
+trait Scale<S> { fn scale(&self, s: S) -> Self; }
+struct D: copy { v: u64 }
+impl Scale<u32> for D { fn scale(&self, s: u32) -> D { D { v: 0 } } }
+fn main() -> u64 { let d = D { v: 1 }; let k: u64 = 3; let e = d.scale(k); e.v }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"main.weir","line":3,"col":41,"end_line":3,"end_col":42},"message":"unused variable `s`; if that is meant, write `_s`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_s`","edits":[{"location":{"file":"main.weir","line":3,"col":41,"end_line":3,"end_col":41},"new_text":"_"}]}]},{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":4,"col":64,"end_line":4,"end_col":74},"message":"no `Scale<D, u64>` capability in scope","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+trait From<S> { fn from(s: S) -> Self; }
+struct Small: copy { v: u8 }
+impl From<u8> for Small { fn from(s: u8) -> Small { Small { v: s } } }
+fn main() -> u8 { let d = Small::from(1000); d.v }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":4,"col":27,"end_line":4,"end_col":44},"message":"no `From<Small, _>` capability in scope","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+struct Node<T> { val: T, next: Option<Box<Node<T>>> }
+struct List<K, T> { key: K, head: Option<Box<Node<T>>> }
+impl<K, T: drops {Alloc}> List<K, T> {
+    fn push(&mut self, v: T) with Alloc {
+        let old = replace(&mut self.head, None);
+        let _ = replace(&mut self.head, Some(Box::new(Node { val: v, next: old })));
+    }
+}
+fn main() -> Int { 0 }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Loan","rule":"R-Loan","severity":"error","primary":{"file":"main.weir","line":6,"col":17,"end_line":6,"end_col":84},"message":"this expression hands on argument 1, which may write `*self`, together with argument 2, which reaches it too: the code receiving them takes them for distinct storage; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"declare `T: drops {Alloc} + owned`: no value of `T` holds a borrow","edits":[{"location":{"file":"main.weir","line":3,"col":25,"end_line":3,"end_col":25},"new_text":" + owned"}]}]}]}
+-- file main.weir
+use std::btree::{Bound as B};
+struct Included: copy { n: Int }
+fn lo(b: B<Int>) -> Int { match b { B::Included(n) => n, _ => 0 } }
+fn main() -> Int { lo(Included(1)) }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"main.weir","line":4,"col":23,"end_line":4,"end_col":31},"message":"unknown function `Included`: struct `Included` hides the variant of `B` written `B::Included`","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"write `B::Included`","edits":[{"location":{"file":"main.weir","line":4,"col":23,"end_line":4,"end_col":31},"new_text":"B::Included"}]}]}]}
+-- file main.weir
+struct P: copy { x: Int }
+impl P { fn byte_len(&self, extra: Int) -> usize { 0 } }
+fn main() -> usize { let p = P { x: 1 }; p.len() }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"main.weir","line":2,"col":29,"end_line":2,"end_col":34},"message":"unused variable `extra`; if that is meant, write `_extra`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_extra`","edits":[{"location":{"file":"main.weir","line":2,"col":29,"end_line":2,"end_col":29},"new_text":"_"}]}]},{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":3,"col":42,"end_line":3,"end_col":49},"message":"no `std::iter::ExactSizeIterator<P>` capability in scope: `len` here is trait `ExactSizeIterator`'s method, which `P` does not implement","notes":[],"chain":[],"fixes":[]}]}
+-- file main.weir
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{Display, print, println};
+fn show<T: copy, I: Iterator>(t: T, it: I) -> T with Stdout, I::E where I::Item: Display {
+    for x in it { print(&x) };
+    println(&"");
+    t
+}
+fn main() -> Int with Alloc, Stdout {
+    let v: Buf<Int> = Buf::new();
+    let r = show(5, v.iter());
+    destroy v;
+    r
+}
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Canon","rule":"R-Canon","severity":"error","primary":{"file":"main.weir","line":11,"col":13,"end_line":11,"end_col":30},"message":"no canonical handler of `Display<&Int>` serves `I::Item: canon(Display)` of `show`: `I::Item` is a borrow here; bound its referent instead, `I: Iterator<Item = &U>, U: Display`","notes":[],"chain":[],"fixes":[]}]}

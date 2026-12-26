@@ -1,0 +1,135 @@
+# A dependency whose committed `.iface` is stale is refused by `weir check` exactly as by
+# `weir run`, `weir test` and `weir build`: every command loads the dependency's bodies, so
+# the call is elaborated against its signature as written (S-Cap), and once the caller
+# supplies the capability the packages' check reports the stale entry (R-Interface) and the
+# effect outside the `dep` line's ceiling (R-Ceiling). A check reading the committed entry as
+# a header instead answered `ok` for a program no other command would run.
+-- replaces tests/cli.rs check_reports_a_stale_dependency_interface_as_run_does
+-- file geometry/area.weir
+struct P { v: Int }
+
+pub fn square(x: Int) -> Int with Panic {
+    x * x
+}
+-- file geometry/weir.pkg
+package geometry
+-- file shop/main.weir
+use geo::area::{square};
+fn main() -> Int with Panic { square(4) }
+-- file shop/weir.pkg
+package shop
+dep geo path ../geometry with { Panic }
+-- run cd geometry; weir interface --format short --bless area.weir
+-- out
+wrote area.iface
+-- then geometry/area.iface
+«...»
+
+pub fn square__geometry__area[Panic: Panic](x: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- run cd shop; weir check --format short main.weir
+-- out
+ok
+-- file geometry/area.weir
+struct P { v: Int }
+
+pub fn square(x: Int) -> Int with Panic, Alloc {
+    let b = new P { v: x };
+    b.v * b.v
+}
+-- run cd shop; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:2:31: error[S-Cap]: no `Alloc` capability in scope, which `square` needs
+main.weir:2:28: help: add `Alloc` to the row of `main`
+-- run cd shop; weir run --format short main.weir
+-- exit 1
+-- err
+main.weir:2:31: error[S-Cap]: no `Alloc` capability in scope, which `square` needs
+main.weir:2:28: help: add `Alloc` to the row of `main`
+-- run cd shop; weir test --format short main.weir
+-- exit 1
+-- out
+0 tests: 0 passed, 0 failed
+-- err
+main.weir:2:31: error[S-Cap]: no `Alloc` capability in scope, which `square` needs
+main.weir:2:28: help: add `Alloc` to the row of `main`
+-- run cd shop; weir build --format short -o «dir»/a.out main.weir
+-- exit 1
+-- err
+main.weir:2:31: error[S-Cap]: no `Alloc` capability in scope, which `square` needs
+main.weir:2:28: help: add `Alloc` to the row of `main`
+-- run cd shop; weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"main.weir","line":2,"col":31,"end_line":2,"end_col":40},"message":"no `Alloc` capability in scope, which `square` needs","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"add `Alloc` to the row of `main`","edits":[{"location":{"file":"main.weir","line":2,"col":28,"end_line":2,"end_col":28},"new_text":", Alloc"}]}]}]}
+-- file shop/main.weir
+use geo::area::{square};
+fn main() -> Int with Panic, Alloc { square(4) }
+-- run cd shop; weir check --format short main.weir
+-- exit 1
+-- err
+../geometry/area.weir:3:1: error[R-Interface]: `geometry::area::square`'s signature differs from its entry in `../geometry/area.iface`: `- pub fn geometry::area::square[Panic: Panic](x: Int) -> Int`, `+ pub fn geometry::area::square[Panic: Panic, Alloc: Alloc](x: Int) -> Int`, `-   aborts: Panic.panic`, `+   bound Alloc: Alloc any`, `+   aborts: Panic.panic, Alloc.alloc`; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`
+../geometry/area.weir:3:1: error[R-Ceiling]: `geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir run --format short main.weir
+-- exit 1
+-- err
+../geometry/area.weir:3:1: error[R-Interface]: `geometry::area::square`'s signature differs from its entry in `../geometry/area.iface`: `- pub fn geometry::area::square[Panic: Panic](x: Int) -> Int`, `+ pub fn geometry::area::square[Panic: Panic, Alloc: Alloc](x: Int) -> Int`, `-   aborts: Panic.panic`, `+   bound Alloc: Alloc any`, `+   aborts: Panic.panic, Alloc.alloc`; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`
+../geometry/area.weir:3:1: error[R-Ceiling]: `geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir test --format short main.weir
+-- exit 1
+-- out
+0 tests: 0 passed, 0 failed
+-- err
+../geometry/area.weir:3:1: error[R-Interface]: `geometry::area::square`'s signature differs from its entry in `../geometry/area.iface`: `- pub fn geometry::area::square[Panic: Panic](x: Int) -> Int`, `+ pub fn geometry::area::square[Panic: Panic, Alloc: Alloc](x: Int) -> Int`, `-   aborts: Panic.panic`, `+   bound Alloc: Alloc any`, `+   aborts: Panic.panic, Alloc.alloc`; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`
+../geometry/area.weir:3:1: error[R-Ceiling]: `geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir build --format short -o «dir»/a.out main.weir
+-- exit 1
+-- err
+../geometry/area.weir:3:1: error[R-Interface]: `geometry::area::square`'s signature differs from its entry in `../geometry/area.iface`: `- pub fn geometry::area::square[Panic: Panic](x: Int) -> Int`, `+ pub fn geometry::area::square[Panic: Panic, Alloc: Alloc](x: Int) -> Int`, `-   aborts: Panic.panic`, `+   bound Alloc: Alloc any`, `+   aborts: Panic.panic, Alloc.alloc`; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`
+../geometry/area.weir:3:1: error[R-Ceiling]: `geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Interface","rule":"R-Interface","severity":"error","primary":{"file":"../geometry/area.weir","line":3,"col":1,"end_line":6,"end_col":2},"message":"`geometry::area::square`'s signature differs from its entry in `../geometry/area.iface`: `- pub fn geometry::area::square[Panic: Panic](x: Int) -> Int`, `+ pub fn geometry::area::square[Panic: Panic, Alloc: Alloc](x: Int) -> Int`, `-   aborts: Panic.panic`, `+   bound Alloc: Alloc any`, `+   aborts: Panic.panic, Alloc.alloc`; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`","notes":[],"chain":[],"fixes":[]},{"code":"R-Ceiling","rule":"R-Ceiling","severity":"error","primary":{"file":"../geometry/area.weir","line":3,"col":1,"end_line":6,"end_col":2},"message":"`geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`","notes":[{"location":{"file":"weir.pkg","line":2,"col":1,"end_line":2,"end_col":40},"message":"the ceiling of dependency `geo`: widen it here, or narrow the dependency"}],"chain":[],"fixes":[]}]}
+-- remove geometry/area.iface
+-- run cd shop; weir check --format short main.weir
+-- exit 1
+-- err
+../geometry/area.weir:1:1: error[R-Interface]: `../geometry/area.iface` is missing: it commits the interfaces of the file's `pub` item; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`
+../geometry/area.iface:1:1: help: write `../geometry/area.iface`
+../geometry/area.weir:3:1: error[R-Ceiling]: `geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir run --format short main.weir
+-- exit 1
+-- err
+../geometry/area.weir:1:1: error[R-Interface]: `../geometry/area.iface` is missing: it commits the interfaces of the file's `pub` item; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`
+../geometry/area.iface:1:1: help: write `../geometry/area.iface`
+../geometry/area.weir:3:1: error[R-Ceiling]: `geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir test --format short main.weir
+-- exit 1
+-- out
+0 tests: 0 passed, 0 failed
+-- err
+../geometry/area.weir:1:1: error[R-Interface]: `../geometry/area.iface` is missing: it commits the interfaces of the file's `pub` item; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`
+../geometry/area.iface:1:1: help: write `../geometry/area.iface`
+../geometry/area.weir:3:1: error[R-Ceiling]: `geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir build --format short -o «dir»/a.out main.weir
+-- exit 1
+-- err
+../geometry/area.weir:1:1: error[R-Interface]: `../geometry/area.iface` is missing: it commits the interfaces of the file's `pub` item; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`
+../geometry/area.iface:1:1: help: write `../geometry/area.iface`
+../geometry/area.weir:3:1: error[R-Ceiling]: `geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Interface","rule":"R-Interface","severity":"error","primary":{"file":"../geometry/area.weir","line":1,"col":1,"end_line":1,"end_col":2},"message":"`../geometry/area.iface` is missing: it commits the interfaces of the file's `pub` item; package `geometry` rewrites it: `weir interface --bless ../geometry/area.weir`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `../geometry/area.iface`","edits":[{"location":{"file":"../geometry/area.iface","line":1,"col":1,"end_line":1,"end_col":1},"new_text":"# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is\n# what every caller outside the module is checked against. `weir interface --bless` rewrites it;\n# review its diff with the code's, and a dependency's on every upgrade.\n\npub fn square__geometry__area[Panic: Panic, Alloc: Alloc](x: Int) -> Int\n  bound Panic: Panic any\n  bound Alloc: Alloc any\n  aborts: Panic.panic, Alloc.alloc\n  scheduling point: Panic not quiet\n"}]}]},{"code":"R-Ceiling","rule":"R-Ceiling","severity":"error","primary":{"file":"../geometry/area.weir","line":3,"col":1,"end_line":6,"end_col":2},"message":"`geometry::area::square` takes `Alloc`, outside the ceiling `with { Panic }` that `weir.pkg` gives dependency `geo`","notes":[{"location":{"file":"weir.pkg","line":2,"col":1,"end_line":2,"end_col":40},"message":"the ceiling of dependency `geo`: widen it here, or narrow the dependency"}],"chain":[],"fixes":[]}]}

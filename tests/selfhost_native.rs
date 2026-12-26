@@ -65,8 +65,9 @@ const OTHER_WAY: [&str; 9] = [
 ];
 
 /// The programs whose value or trace on threads is the schedule's.
-const SCHEDULED: [&str; 5] = [
+const SCHEDULED: [&str; 6] = [
     "examples/http/blocking_selftest.weir",
+    "examples/kvd.weir",
     "tests/corpus/accept/A-io-timer-waits-for-sleeper.w",
     "tests/corpus/accept/A-par-backing-clause-above-ends-first.w",
     "tests/corpus/accept/A-par-handover-last-runnable.w",
@@ -249,7 +250,7 @@ enum Verdict {
 }
 
 /// Programs `weir check` accepts that weirc's `--check` refuses.
-const CORE_REFUSED: [&str; 5] = [
+const CORE_REFUSED: [&str; 6] = [
     // As docs/core.md does (R-Loan clauses 21 and 28), and `weir check` is to: an element of a
     // call's result that lends nothing (spikes/r15753-round/findings.md 45).
     "tests/rust-oracle/borrowck/issue-81365-6.weir",
@@ -261,6 +262,9 @@ const CORE_REFUSED: [&str; 5] = [
     "tests/rust-oracle/borrowck/two-phase-across-loop.weir",
     // An invariant whose bound is a `const` expression gives weirc no fact at the index:
     "tests/surface/accept/A-fact-const-expr-invariant.weir",
+    // An array local a loop fills by a copied field's elements (selfhost/opt/recur.weir `Sum::add`)
+    // has no length to weirc, which says R-EntryFact; the self-hosted `weir check` takes it.
+    "selfhost/mutants.weir",
 ];
 
 /// The IR the backend `exe` makes of the Core W file `file` of directory `dir`, its mid-level code

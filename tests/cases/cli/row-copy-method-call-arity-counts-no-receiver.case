@@ -1,0 +1,49 @@
+# A row-generic function's copy reports a method call's W-Arity at the call site that
+# instantiates it, counting the parentheses' arguments as the stand-in check does (decision
+# 10092): the copy records the method call too (`Copier::method_calls`). Beside a path call of
+# the wrong count in the same function, whose span in the copy is the same, the copy's one
+# message counts the receiver, as the path call writes it.
+-- replaces tests/cli.rs row_copy_method_call_arity_counts_no_receiver
+-- run cd «root»/tests/surface/reject; weir check --format short R-row-copy-method-call-arity.weir
+-- exit 1
+-- err
+R-row-copy-method-call-arity.weir:19:10: error[W-Arity]: method `Square::area` takes 0 arguments, 1 given
+R-row-copy-method-call-arity.weir:25:5: error[W-Arity]: method `Square::area` takes 0 arguments, 1 given
+R-row-copy-method-call-arity.weir:25:5: note: in `total` at `I::E` = {}
+-- fresh
+-- file mixed.weir
+// surface-only R-row-copy-method-call-arity ❌ a method call `x.m(…)` with too many arguments in a function generic in an associated row is W-Arity in its stand-in check and again in its copy at the row its call site gives it, reported there with a note naming the row; the copy's message counts the parentheses' arguments as the stand-in's does (``method `Square::area` takes 0 arguments, 1 given``), since the copy records the method call too (decision 10092, after 10070; surface.md §10 "Associated rows")
+use std::iter::Iterator;
+
+struct Square {
+    side: Int,
+}
+
+impl Square {
+    fn area(&self) -> Int {
+        self.side *% self.side
+    }
+}
+
+fn total<I: Iterator<Item = Int>>(it: &mut I, s: &Square) -> Int with I::E {
+    let t = 0;
+    while let Some(x) = it.next() {
+        t = t +% x;
+    }
+    t +% s.area(2) +% Square::area(s, 1)
+}
+
+fn main() -> Int {
+    let s = Square { side: 2 };
+    let it = (0..3).iter();
+    total(&mut it, &s)
+}
+//~ ERROR W-Arity @19
+//~ ERROR W-Arity @25
+-- run weir check --format short mixed.weir
+-- exit 1
+-- err
+mixed.weir:19:10: error[W-Arity]: method `Square::area` takes 0 arguments, 1 given
+mixed.weir:19:23: error[W-Arity]: `Square::area` takes 1 argument, 2 given
+mixed.weir:25:5: error[W-Arity]: `Square::area` takes 1 argument, 2 given
+mixed.weir:25:5: note: in `total` at `I::E` = {}

@@ -1,0 +1,132 @@
+# A run keeps one entry per test that reads no host file, printing what a run with the cache
+# off does, and a second run prints the same from them, writing none; an edit of `b` is a miss
+# for the tests reaching it alone; a line added above every item leaves each pass's key but
+# moves the failure's lines, which a run prints moved; a variable `te` reads and a file `tr`
+# reads change their tests' ends.
+-- replaces tests/cli.rs kept_test::a_kept_test_run_is_keyed_by_its_reach_its_load_and_its_host
+-- file t.weir
+use std::fs::{Blocking, cwd};
+use std::env::{var};
+fn a() -> Int { 1 }
+fn b() -> Int { 2 }
+fn main() -> Int { a() +% b() }
+#[test]
+fn ta() { let _ = a(); }
+#[test]
+fn tb() { let _ = b(); }
+#[test]
+fn tf() with Panic { if b() == 2 { Panic.panic("two") } }
+#[test]
+fn te() with Env, Alloc, Panic { if var(b"WEIR_KEPT_PROBE").is_some() { Panic.panic("set") } }
+#[test]
+fn tr() with Sys, Alloc, Panic {
+    with Blocking { if let Ok(d) = cwd() { if d.read_all(b"flag").is_ok() { Panic.panic("flag") } } }
+}
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- run WEIR_CHECK_CACHE=0 XDG_CACHE_HOME=«dir»/cold weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- run WEIR_CHECK_CACHE=1 WEIR_KEPT_PROBE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: FAILED
+  outcome: halt "set" at 13:73
+  trace: fatal:set
+test tr: ok
+5 tests: 3 passed, 2 failed
+-- file flag (no newline)
+x
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: FAILED
+  outcome: halt "flag" at 16:77
+  trace: fatal:flag
+5 tests: 3 passed, 2 failed
+-- remove flag
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- edit t.weir
+ fn a() -> Int { 1 }
+-fn b() -> Int { 2 }
++fn b() -> Int { 1 +% 1 }
+ fn main() -> Int { a() +% b() }
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- edit t.weir
++// moved
+ use std::fs::{Blocking, cwd};
+@@
+ fn a() -> Int { 1 }
+-fn b() -> Int { 1 +% 1 }
++fn b() -> Int { 2 }
+ fn main() -> Int { a() +% b() }
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 12:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed

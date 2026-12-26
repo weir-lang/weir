@@ -1,0 +1,79 @@
+# A `pub fn`'s committed entry, not its body, is what its callers read (R-Interface, decision
+# 634): `calm`'s, with one line written into it by hand, which stays above the body. A
+# scheduling point it declares is one of `outer` and `still` where the capability they supply
+# has the cause, and their entries do not declare it. `no` is no cause; a row cause `{names any}` holds
+# of no capability and `{names any ground {heap, block, io, halt, thread, foreign}}` of one that may diverge, not `still`'s `terminates` one;
+# `#i` names only a capability past the last, so `#0` reads back as nothing.
+-- replaces tests/cli.rs package_declared_entries_are_what_callers_read
+-- file main.w
+effect Lg { tail op log(m: Str) -> Unit; }
+handler L for Lg { tail log(m: Str) { event(m) } }
+pub fn calm[l: Lg]() -> Unit { let u = U { x: 0 }; destroy[l] u }
+pub fn outer[l: Lg]() -> Unit { calm[l]() }
+pub fn still[l: Lg terminates]() -> Unit { calm[l]() }
+fn main() -> Unit { with l = L { outer[l]() } }
+struct U: destruct { x: Int }
+-- file weir.pkg
+package lib
+-- run weir interface --format short --bless main.w
+-- out
+wrote main.iface
+-- then main.iface
+«...»
+
+pub fn calm[l: Lg]() -> Unit
+  bound l: Lg any
+
+pub fn outer[l: Lg]() -> Unit
+  bound l: Lg any
+  scheduling point: l not quiet
+
+pub fn still[l: Lg]() -> Unit
+  bound l: Lg any terminates
+  scheduling point: l not quiet
+-- edit main.iface
+   bound l: Lg any
++  scheduling point: l row wider than {Lg}
+ 
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:4:1: error[R-Interface]: `outer`'s body exceeds its declaration in `main.iface`, which its callers read: `-   scheduling point: l not quiet`, `+   scheduling point: l not quiet | l row wider than {Lg}`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `outer`'s declaration in `main.iface`
+main.w:5:1: error[R-Interface]: `still`'s body exceeds its declaration in `main.iface`, which its callers read: `-   scheduling point: l not quiet`, `+   scheduling point: l not quiet | l row wider than {Lg}`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `still`'s declaration in `main.iface`
+-- edit main.iface
+   bound l: Lg any
+-  scheduling point: l row wider than {Lg}
++  scheduling point: no
+ 
+-- run weir check --format short main.w
+-- out
+ok
+-- edit main.iface
+   bound l: Lg any
+-  scheduling point: no
++  scheduling point: l row wider than {names any}
+ 
+-- run weir check --format short main.w
+-- out
+ok
+-- edit main.iface
+   bound l: Lg any
+-  scheduling point: l row wider than {names any}
++  scheduling point: l row wider than {names any ground {heap, block, io, halt, thread, foreign}}
+ 
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:4:1: error[R-Interface]: `outer`'s body exceeds its declaration in `main.iface`, which its callers read: `-   scheduling point: l not quiet`, `+   scheduling point: l not quiet | l row wider than {names any ground {heap, block, io, halt, thread, foreign}}`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `outer`'s declaration in `main.iface`
+-- edit main.iface
+   bound l: Lg any
+-  scheduling point: l row wider than {names any ground {heap, block, io, halt, thread, foreign}}
++  scheduling point: #0 not quiet
+ 
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:3:1: error[R-Interface]: `calm`'s entry in `main.iface` does not read back: `scheduling point: #0 not quiet`: `#0` is no capability parameter; `weir interface --bless main.w` rewrites it

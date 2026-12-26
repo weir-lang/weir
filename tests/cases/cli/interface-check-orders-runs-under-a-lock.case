@@ -1,0 +1,57 @@
+# A callback run under a lock says so (`runs under a lock`, R-Envelope clause 8, decision
+# 3640), `--check` reads it back, a body that stops locking narrows the entry, and an entry
+# without it is below a body that locks, which fails.
+-- replaces tests/cli.rs interface_check_orders_runs_under_a_lock
+-- copy tests/selfhost_tool/entries/lock.w iface-lock.w
+-- run weir interface iface-lock.w
+-- out
+fn main[l: Lock]() -> Int
+  bound l: Lock any quiet movable forget shared portable row {block}
+
+pub fn crit[l: Lock](m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int
+  bound l: Lock any
+  scheduling point: l not quiet
+  callback f: envelope edges {A}; runs under a lock
+  receiver of l (exclusive) across calls of f
+-- file s2/lock.iface
+fn main[l: Lock]() -> Int
+  bound l: Lock any quiet movable forget shared portable row {block}
+
+pub fn crit[l: Lock](m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int
+  bound l: Lock any
+  scheduling point: l not quiet
+  callback f: envelope edges {A}; runs under a lock
+  receiver of l (exclusive) across calls of f
+-- run weir interface --check «dir»/s2/lock.iface iface-lock.w
+-- out
+ok
+-- remove iface-lock.w
+-- file s3/iface-unlocked.w
+pub fn crit[l: Lock](m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int { let y = l.with_lock(m, |p: &mut Int| -> Int { *p }); let x = 0; y +% f(&mut x) }
+fn main[l: Lock]() -> Int { let m = mutex(1); crit[l](&m, |p: &mut Int| -> Int { *p }) }
+-- run cd s3; weir interface --check «dir»/s2/lock.iface iface-unlocked.w
+-- out
+ok
+narrowable: these bodies need less than «dir»/s2/lock.iface declares:
+@@ pub fn crit[l: Lock](m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int
+-   callback f: envelope edges {A}; runs under a lock
+-   receiver of l (exclusive) across calls of f
++   callback f: envelope edges {A}
+-- remove s3/iface-unlocked.w
+-- file s2/lost.iface
+fn main[l: Lock]() -> Int
+  bound l: Lock any quiet movable forget shared portable row {block}
+
+pub fn crit[l: Lock](m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int
+  bound l: Lock any
+  scheduling point: l not quiet
+  callback f: envelope edges {A}
+  receiver of l (exclusive) across calls of f
+-- copy tests/selfhost_tool/entries/lock.w s4/iface-lock-wider.w
+-- run cd s4; weir interface --check «dir»/s2/lost.iface iface-lock-wider.w
+-- exit 6
+-- out
+the `pub` interface differs from «dir»/s2/lost.iface:
+@@ pub fn crit[l: Lock](m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int
+-   callback f: envelope edges {A}
++   callback f: envelope edges {A}; runs under a lock

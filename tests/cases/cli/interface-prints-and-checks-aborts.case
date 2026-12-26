@@ -1,0 +1,49 @@
+# The `aborts` fact names the ops a body may abort through, not every aborting op it is
+# supplied with (decision 341): `undo` performs only the `tail` `log`, so it has none, and
+# a body edit that makes it query is an interface change.
+-- replaces tests/cli.rs interface_prints_and_checks_aborts
+-- copy tests/selfhost_tool/entries/aborts.w iface-aborts.w
+-- run weir interface iface-aborts.w
+-- out
+fn main() -> Int
+
+handler Conn for Db
+  answer: R linear
+  resume: {A, S} migrates
+
+pub fn load[db: Db](n: Int) -> Int
+  bound db: Db any
+  aborts: db.query
+  scheduling point: db not quiet
+
+pub fn undo[db: Db]() -> Unit
+  bound db: Db any
+  scheduling point: db not quiet
+-- fresh
+-- file iface-aborts-edit.w
+effect Db { tail op log(m: Str) -> Unit; fallible op query(n: Int) -> Int; }
+handler Conn for Db { tail log(m: Str) { event(m) } fallible query(n: Int) { n } }
+pub fn undo[db: Db]() -> Unit { db.query(0); }
+pub fn load[db: Db](n: Int) -> Int { db.log("load"); db.query(n) }
+fn main() -> Int { with db = Conn { undo[db](); load[db](1) } }
+-- file s2/aborts.iface
+fn main() -> Int
+
+handler Conn for Db
+  answer: R linear
+  resume: {A, S} migrates
+
+pub fn load[db: Db](n: Int) -> Int
+  bound db: Db any
+  aborts: db.query
+  scheduling point: db not quiet
+
+pub fn undo[db: Db]() -> Unit
+  bound db: Db any
+  scheduling point: db not quiet
+-- run weir interface --check «dir»/s2/aborts.iface iface-aborts-edit.w
+-- exit 6
+-- out
+the `pub` interface differs from «dir»/s2/aborts.iface:
+@@ pub fn undo[db: Db]() -> Unit
++   aborts: db.query

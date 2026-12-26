@@ -1,0 +1,88 @@
+# A header's `writes regions` line reads back each storage it names (decision 1920): `type T`
+# is the storage behind the caller's type argument, `allocator a` the allocator state of the
+# argument's region. `each` handing a `Ref` into `a` writes storage of region `a`, which a
+# task on another thread reads through `r`; `fill` allocates in `a`, which a task holding `a`
+# reaches (R-Spawn both). Read as a plain region named `type T` or `allocator a`, neither
+# line wrote anything the caller has, and both were accepted.
+-- replaces tests/cli.rs header_writes_regions_reads_back_type_and_allocator
+-- file d/u.weir
+pub fn fill(a: &Arena) -> Int {
+    let h = alloc_ref(a, 4);
+    *h
+}
+
+pub fn each<T>(x: &T, f: fn(&T)) -> Int {
+    f(x);
+    1
+}
+-- file d/weir.pkg
+package d
+-- file each.weir
+use d::u::{each};
+use std::task::{Pool, Scope};
+
+fn peek(a: &Arena) -> Int { 1 }
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let a = arena();
+    let r = alloc_ref(a, 1);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| { let x = *r; });
+            let k = each(&r, |h: &Ref<Int> in a| { });
+        }
+    };
+    *r
+}
+-- file fill.weir
+use d::u::{fill};
+use std::task::{Pool, Scope};
+
+fn peek(a: &Arena) -> Int { 1 }
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let a = arena();
+    let r = alloc_ref(a, 1);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| { let q = peek(&a); });
+            let k = fill(&a);
+        }
+    };
+    *r
+}
+-- run cd d; weir interface --format short --bless u.weir
+-- out
+wrote u.iface
+-- then d/u.iface
+«...»
+
+pub fn each__d__u<T>(x: &T, f: fn(&T) -> Unit) -> Int
+  enters the backing of x
+  callback f: envelope edges {A, S}; holds x
+  writes regions type T
+
+pub fn fill__d__u(a: &Arena) -> Int
+  enters the backing of a
+  reads regions a
+  writes regions allocator a
+-- run weir check --format short each.weir
+-- exit 1
+-- err
+each.weir:11:27: warning[S-UnusedVar]: unused variable `x`; if that is meant, write `_x`
+each.weir:11:27: help: write `_x`
+each.weir:12:17: warning[S-UnusedVar]: unused variable `k`; if that is meant, write `_k`
+each.weir:12:17: help: write `_k`
+each.weir:12:21: error[R-Spawn]: this writes storage of region `a`, which a cross-thread child reaches through a handle it captures
+each.weir:11:18: note: held from here until the `with` that runs it ends
+each.weir:12:31: warning[S-UnusedVar]: unused variable `h`; if that is meant, write `_h`
+each.weir:12:31: help: write `_h`
+-- run weir check --format short fill.weir
+-- exit 1
+-- err
+fill.weir:11:27: warning[S-UnusedVar]: unused variable `q`; if that is meant, write `_q`
+fill.weir:11:27: help: write `_q`
+fill.weir:12:17: warning[S-UnusedVar]: unused variable `k`; if that is meant, write `_k`
+fill.weir:12:17: help: write `_k`
+fill.weir:12:21: error[R-Spawn]: this writes the allocator of region `a`, which a cross-thread child reaches through a handle it captures
+fill.weir:11:18: note: held from here until the `with` that runs it ends

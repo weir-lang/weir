@@ -1,0 +1,32 @@
+# `weir build -O --remarks` lists a call LLVM kept of an `#[inline(always)]` function by its
+# Weir name, and no other remark of LLVM's inliners: a mutual recursion of unhinted functions
+# draws `inline-cost` remarks naming IR functions (`w.fn_b.2 has uninlinable pattern
+# (recursive)`), which the missed-remark pattern took while it was unanchored (round r14255).
+-- replaces tests/cli.rs remarks_list_only_kept_always_calls
+-- file rec.w
+#[inline(always)]
+fn s(x: u64, n: Int) -> u64 {
+    if n <= 0 { return x } else { () };
+    s(x *% 3u64, n -% 1)
+}
+fn a(x: u64, n: Int) -> u64 {
+    if n <= 0 { return x } else { () };
+    let y = b(x +% 1u64, n -% 1);
+    b(y, n -% 2)
+}
+fn b(x: u64, n: Int) -> u64 {
+    if n <= 0 { return x } else { () };
+    let y = a(x *% 3u64, n -% 1);
+    a(y, n -% 2)
+}
+fn main() -> Int {
+    wrap<u64, Int>(rem_proved(s(5u64, 12) +% a(5u64, 12), 1000u64))
+}
+-- run weir build -O --remarks -o rec rec.w
+-- err
+rec.w:4:5: remark: `s` is #[inline(always)] and is not inlined (recursive call)
+rec.w:12:5: remark: loop not vectorized: value that could not be identified as reduction is used outside the loop [-Rpass-analysis=loop-vectorize]
+rec.w:13:13: remark: loop not vectorized: call instruction cannot be vectorized [-Rpass-analysis=loop-vectorize]
+rec.w:14:5: remark: loop not vectorized: call instruction cannot be vectorized [-Rpass-analysis=loop-vectorize]
+rec.w:12:5: remark: loop not vectorized [-Rpass-missed=loop-vectorize]
+-- made rec

@@ -6,7 +6,7 @@
 # without, even with a src/ line changed since it; `just model` and the pinned
 # `just model-diff` only with a base and a model/ change since it (decision 10030's miss), the
 # land recipe's src/check/ matrices only with a base and a src/check/ change since it (10056), the
-# playground crate's wasm `cargo check` only with a base and a src/ (std/, Cargo, playground/) change (10057).
+# playground's own tests only with a base and a playground/ change.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$here/target"
@@ -15,13 +15,14 @@ trap 'rm -rf "$work"' EXIT
 fail() { echo "handoff_test: $*" >&2; echo "--- output:" >&2; cat "$work/out" >&2; exit 1; }
 
 real_just=$(command -v just)
-mkdir -p "$work/bin" "$work/repo/src"
+mkdir -p "$work/bin" "$work/repo/src" "$work/repo/playground"
 # cargo: records its subcommand, fails the one named in $work/fail.
 cat >"$work/bin/cargo" <<EOF
 #!/bin/sh
 echo "cargo \$1" >>"$work/ran"
 [ ! -e "$work/fail" ] || [ "\$(cat "$work/fail")" != "\$1" ] || exit 7
 EOF
+sed 's/"cargo /"node /' "$work/bin/cargo" >"$work/bin/node"
 # just: the recipe's inner calls are recorded; anything else is the real one.
 cat >"$work/bin/just" <<EOF
 #!/bin/sh
@@ -34,11 +35,11 @@ case "\$1" in
     *) exec "$real_just" "\$@" ;;
 esac
 EOF
-chmod +x "$work/bin/cargo" "$work/bin/just"
+chmod +x "$work/bin/cargo" "$work/bin/node" "$work/bin/just"
 cp "$here/justfile" "$work/repo/justfile"
 cd "$work/repo"
 git init -q . && git config user.email t@t && git config user.name t
-mkdir -p model && echo one >src/a.rs && echo m >model/M.lean && git add -A && git commit -q -m base
+mkdir -p model && echo one >src/a.rs && echo m >model/M.lean && echo p >playground/a.mjs && git add -A && git commit -q -m base
 base=$(git rev-parse HEAD)
 export PATH="$work/bin:$PATH"
 run() { local c=0; rm -f "$work/ran"; just handoff "$@" >"$work/out" 2>&1 || c=$?; echo "$c"; }
@@ -59,8 +60,8 @@ grep -qxF "handoff: model/ unchanged since $base, no model build" "$work/out" ||
 ! grep -q 'just model' "$work/ran" || fail "unchanged model/: a model step ran"
 grep -qxF "handoff: src/check/ and the matrices unchanged since $base, no matrices" "$work/out" || fail "unchanged src/check/: no line"
 ! grep -q 'just matrices' "$work/ran" || fail "unchanged src/check/: the matrices ran"
-grep -qxF "handoff: src/, std/, Cargo.toml, Cargo.lock and playground/ unchanged since $base, no playground check" "$work/out" || fail "unchanged src/: no playground line"
-! grep -qxF 'cargo check' "$work/ran" || fail "unchanged src/: the playground was checked"
+grep -qxF "handoff: playground/ unchanged since $base, no playground check" "$work/out" || fail "unchanged playground/: no line"
+! grep -qxF 'node --test' "$work/ran" || fail "unchanged playground/: it was checked"
 
 echo two >src/a.rs
 c=$(run "$base")
@@ -68,9 +69,11 @@ c=$(run "$base")
 ! grep -qE '^just (mutants|weir-mutants|mutate)' "$work/ran" || fail "changed src/: a mutation step ran: $(tr '\n' ';' <"$work/ran")"
 grep -qF 'with uncommitted changes' "$work/out" || fail "a dirty tree is not said"
 ! grep -q 'just model' "$work/ran" || fail "src/ change only: a model step ran"
-grep -qxF 'cargo check' "$work/ran" && grep -qxF 'handoff: playground exit=0 (log target/handoff/playground.log)' "$work/out" \
-    || fail "changed src/: the playground was not checked"
-echo check >"$work/fail"
+echo q >playground/a.mjs
+c=$(run "$base")
+[ "$c" = 0 ] && grep -qxF 'node --test' "$work/ran" && grep -qxF 'handoff: playground exit=0 (log target/handoff/playground.log)' "$work/out" \
+    || fail "changed playground/: exit $c, or it was not checked"
+echo --test >"$work/fail"
 c=$(run "$base")
 [ "$c" = 1 ] && grep -qxF 'handoff: FAILED (playground)' "$work/out" || fail "failing playground: exit $c"
 rm -f "$work/fail"
@@ -106,6 +109,6 @@ echo clippy >"$work/fail"
 c=$(run "$base")
 # just adds its own `error: recipe … failed` line after the recipe's last.
 [ "$c" = 1 ] && grep -qxF 'handoff: FAILED (clippy)' "$work/out" || fail "failing clippy: exit $c"
-grep -qxF 'cargo test' "$work/ran" && grep -qxF 'just quick' "$work/ran" && grep -qxF 'cargo check' "$work/ran" \
+grep -qxF 'cargo test' "$work/ran" && grep -qxF 'just quick' "$work/ran" && grep -qxF 'node --test' "$work/ran" \
     || fail "failing clippy: later steps did not run"
 echo "handoff_test: ok"

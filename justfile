@@ -6,6 +6,11 @@
 # neither reads nor fills the user's (kept checks, runtime objects; docs/commands.md).
 test_cache := justfile_directory() / "target" / "test-cache"
 
+# Which `weir` `quick` and `rebless` work by: `rust`, the crate of src/, or `self`, the one that is
+# written in Weir (target/selfhost/weir, which `just bootstrap` makes), with no cargo and no clang.
+# `just by=self quick`, or `WEIR_BY=self` for a shell; scripts/by_self.sh names what it leaves out.
+by := env("WEIR_BY", "rust")
+
 # The suites that hold what selfhost/ writes in Weir to the Rust it mirrors (Cargo.toml's
 # `test = false`): `just background` runs them whole, a landing that changes selfhost/ a sample.
 selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost_check selfhost_run selfhost_x86 selfhost_rt selfhost_programs selfhost_tool"
@@ -29,6 +34,7 @@ selfhost_suites := "selfhost selfhost_fmt selfhost_elab selfhost_native selfhost
 quick *pats:
     #!/usr/bin/env bash
     set -euo pipefail
+    [ "{{by}}" != self ] || exec scripts/by_self.sh quick {{pats}}
     # The last line names the result, so a run read through `tail` cannot lose it (rule 12). A
     # signal reaches the EXIT trap with `$?` still 0, so a killed run exits through its own code.
     trap 'exit 143' TERM; trap 'exit 130' INT
@@ -50,7 +56,7 @@ quick *pats:
         # the background beside the suites that use every core, which run one at a time and niced,
         # so its threads keep their cores: all at once would oversubscribe the cores and stretch
         # wall-clock limits (process.md §8).
-        suites=(lib corpus surface spec examples cli fmt generate mutate std_base std_demand)
+        suites=(lib corpus surface spec examples cli cases fmt generate mutate std_base std_demand)
         args() { if [ "$1" = lib ]; then echo --lib; else echo --test "$1"; fi; }
         # `gate` is optimized: never incremental (decision 3859), even where the caller exports
         # CARGO_INCREMENTAL=1, which overrides the profile's `incremental = false`.
@@ -65,7 +71,7 @@ quick *pats:
             if [ "$rc" != 0 ]; then echo "quick: $1 FAILED (exit $rc)" >&2; status=1; fi
         }
         run lib &
-        for s in corpus surface spec examples cli fmt generate mutate std_demand; do run $s nice -n 5; show $s; done
+        for s in corpus surface spec examples cli cases fmt generate mutate std_demand; do run $s nice -n 5; show $s; done
         # std's base against its reference over a fixed sample of 20 loads; `check` and `land` run all.
         run std_base env WEIR_STD_BASE_N=20 nice -n 5; show std_base
         wait
@@ -89,6 +95,16 @@ quick *pats:
         cargo fmt --check
         exit $status
     fi
+
+# What reads the text and runs nothing: the layout of the Rust and the Weir sources, clippy, and the doc
+# harness (`just harness lint`).
+lint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    [ "{{by}}" != self ] || exec scripts/by_self.sh lint
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+    just harness lint
 
 # The route matrices `land` (when the merge changes src/check/) and `handoff <base>` run
 # (decisions 8260, 8269, 8462, 10056).
@@ -134,14 +150,12 @@ handoff base="":
     else
         step matrices env -u WEIR just matrices {{check_matrices}}
     fi
-    # The wasm crate `just playground` builds constructs the CLI's types; no other step compiles it
-    # (decision 10057). `--target`: playground/.cargo/config.toml is read only from that directory.
     if [ -z "{{base}}" ]; then
         :
-    elif git diff --quiet "{{base}}" -- src std Cargo.toml Cargo.lock playground; then
-        echo "handoff: src/, std/, Cargo.toml, Cargo.lock and playground/ unchanged since {{base}}, no playground check"
+    elif git diff --quiet "{{base}}" -- playground; then
+        echo "handoff: playground/ unchanged since {{base}}, no playground check"
     else
-        step playground cargo check -q --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown
+        step playground node --test playground/
     fi
     if [ ${#failed[@]} = 0 ]; then echo "handoff: ok"; else echo "handoff: FAILED (${failed[*]})" >&2; exit 1; fi
 
@@ -308,9 +322,8 @@ land branch: _host-room
     plan build "cargo build --release"
     plan reads "python3 scripts/land_reads.py check"
     plan bless "the blessing (just rebless)"
-    # The wasm playground crate constructs the CLI's types (src/cli.rs) and is built by no other
-    # step (decision 10057: master c4483be04 broke it); its own target dir, playground/target.
-    ! changed src std Cargo.toml Cargo.lock playground || plan play "cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown"
+    # The page's own tests; its engine is selfhost/'s, which no landing builds.
+    ! changed playground || plan play "node --test playground/"
     # The proofs on the merge (rule 29): two proof branches each built alone merge unbuilt, and
     # model-diff builds only `kw` (round r8100: a 137 s landing; `just model` after took 634 s).
     ! changed model || plan model "just model"
@@ -361,7 +374,7 @@ land branch: _host-room
             reads) set -- python3 scripts/land_reads.py check ;;
             # The model's pin is `mdiff`'s, beside it.
             bless) set -- env XDG_CACHE_HOME="$tree/target/test-cache" just rebless --but-model ;;
-            play) set -- env RUSTC_WRAPPER= cargo check -q --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown ;;
+            play) set -- node --test playground/ ;;
             model) set -- just model target/proofs/model ;;
             mdiff) set -- env MODEL_DIFF_PIN=1 just model-diff ;;
             mmd) set -- just model-matrices-diff $mmd ;;
@@ -914,15 +927,16 @@ certify file:
 
 # Regenerates what a change moves and no hand writes, each by its own bless: the `.iface` files of
 # std, selfhost/ and wgrep/ (the binary rebuilt until none moves: it embeds std's),
-# src/stdlib/checked.txt, docs/corpus.md and docs/rule-examples.md, the `weir build --cost-report`,
-# `weir doc` and inline-hint goldens of tests/cli/, model/inside.txt and the numbers of
-# docs/guarantees.md. `just land`'s blessing is this recipe with `--but-model` (its model step
+# src/stdlib/checked.txt, selfhost/std_names.weir, docs/corpus.md and docs/rule-examples.md, the
+# inline-hint golden of tests/cli/, model/inside.txt and the numbers of docs/guarantees.md. A case of
+# tests/cases/ is an answer somebody read: `WEIR_BLESS=1 cargo test --test cases` rewrites those alone. `just land`'s blessing is this recipe with `--but-model` (its model step
 # writes the pin beside it) and fails where a file moves; run it on a branch merged with master,
 # then commit. `LAZY_STD_USES` (src/surface/lazy.rs) is written by hand: the last line says when
 # it is stale.
 rebless but-model="": _host-room
     #!/usr/bin/env bash
     set -euo pipefail
+    [ "{{by}}" != self ] || exec scripts/by_self.sh rebless
     export RUSTC_WRAPPER= CARGO_INCREMENTAL=0 WEIR_BLESS=1
     suite() { cargo test -q --profile gate "$@" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }; }
     # `ifaces <pattern> [<entry>…]`: every tracked interface of the pattern, in as few loads as
@@ -949,10 +963,12 @@ rebless but-model="": _host-room
         [ "$moved" = 1 ] || break
         [ "$round" != 5 ] || { echo "rebless: std's interfaces still move after $round rounds" >&2; exit 1; }
     done
-    suite --no-run --lib --test spec --test cli
+    suite --no-run --lib --test spec --test cases --test selfhost
     facts=$(git hash-object src/stdlib/checked.txt)
     suite --lib checked_std_facts
     [ "$facts" = "$(git hash-object src/stdlib/checked.txt)" ] || cargo build -q --release
+    # The effects and types of std that the front end written in Weir knows by name.
+    suite --test selfhost -- std_names_are_current
     # The programs last, `asm` the very last: a module's `may diverge` depends on what else is
     # loaded, and what a program sees is the widest.
     ifaces 'selfhost/*.iface' selfhost/tests.weir selfhost/weir.weir selfhost/wasm.weir selfhost/asm.weir
@@ -960,7 +976,6 @@ rebless but-model="": _host-room
     target/release/weir elaborate tests/surface/accept/A-inline-hints.weir >"$log"
     cmp -s "$log" tests/cli/inline-hints.elab || cat "$log" >tests/cli/inline-hints.elab
     suite --test spec
-    suite --test cli -- cost_report_goldens doc_writes_a_packages_reference
     if [ -z "{{but-model}}" ]; then
         env -u WEIR_BLESS MODEL_DIFF_PIN=1 just model-diff >"$log" 2>&1 || { cat "$log" >&2; exit 1; }
         python3 scripts/guarantees.py --write
@@ -995,20 +1010,27 @@ model-mutants file="semantics" jobs=num_cpus():
     model/mutants.py --file {{file}} --jobs {{jobs}}
 
 # The site (playground/web/, static): the landing page at its root, the browser playground under
-# play/ (the wasm engine, the tutorial, the examples) and std's API reference under std/ (`weir
+# play/ (its engine, the tutorial, the examples) and std's API reference under std/ (`weir
 # doc --std`, its style.css given the site's fonts). `just playground-serve` serves it on
 # localhost:8000 (Share falls back to links carrying the program); `just playground-dev` serves
-# it with the share Worker and a local D1 database. A brotli copy of the engine from an earlier
-# build is removed: api.js serves the plain one until `just playground-site` writes it again.
-playground: landing
-    cd playground && cargo build --release
-    cp playground/target/wasm32-unknown-unknown/release/weir_playground.wasm playground/web/play/
-    rm -f playground/web/play/weir_playground.wasm.br
+# it with the share Worker and a local D1 database.
+playground: landing playground-engine
     cp docs/tutorial.md playground/web/play/
     rm -rf playground/web/play/examples && for d in . bugs http bank kvstore durable; do mkdir -p playground/web/play/examples/$d && cp examples/$d/*.weir playground/web/play/examples/$d/; done
-    cargo build -q --release
-    rm -rf playground/web/std && target/release/weir doc --std --out playground/web/std
+    just selfhost-build selfhost/weir.weir target/selfhost/weir
+    rm -rf playground/web/std && target/selfhost/weir doc --std --out playground/web/std
     printf '@import url("../fonts.css");\n' | cat - playground/web/std/style.css > playground/web/std/style.css.fonts && mv playground/web/std/style.css.fonts playground/web/std/style.css
+
+# The page's engine (playground/web/play/weir.js): the toolchain written in Weir, selfhost/play.weir,
+# made a WebAssembly module by selfhost/wasm.weir, with std in its memory (playground/freeze.mjs). A
+# brotli copy of an earlier one is removed: api.js serves the plain one until `just playground-site`
+# writes it again.
+playground-engine:
+    just selfhost-build selfhost/wasm.weir target/selfhost/wasm
+    target/selfhost/wasm -Os selfhost/play.weir -o target/selfhost/play.wasm
+    cp selfhost/wasm/host.js playground/web/play/
+    node playground/freeze.mjs target/selfhost/play.wasm playground/web/play/weir.wasm
+    rm -f playground/web/play/weir.wasm.br
 
 # The landing page alone (playground/web/index.html), from its template and sample programs
 # (playground/landing/): the edit loop for the page's text, with `python3 -m http.server -d
@@ -1019,7 +1041,7 @@ landing:
 # The site as it ships: `playground`, then the engine's brotli-11 copy api.js serves in its place
 # (playground/brotli.mjs; about 30 s).
 playground-site: playground
-    node playground/brotli.mjs playground/web/play/weir_playground.wasm
+    node playground/brotli.mjs playground/web/play/weir.wasm
 
 playground-serve: playground
     python3 -m http.server -d playground/web 8000
@@ -1027,9 +1049,10 @@ playground-serve: playground
 playground-dev: playground-site
     cd playground && npx wrangler@4 d1 migrations apply weir-shares --local && npx wrangler@4 dev --port 8000
 
-# The wasm engine prints what the CLI prints over examples/, playground/landing/ and tests/surface/.
-playground-smoke: playground
-    cargo build -q --release
+# The page's engine answers what `weir` prints, both of selfhost/, over examples/, playground/landing/,
+# tests/std/ and tests/surface/ (playground/smoke.mjs).
+playground-smoke: playground-engine
+    just selfhost-build selfhost/weir.weir target/selfhost/weir
     node playground/smoke.mjs
 
 # The suites of selfhost/, or the named ones, each run whatever an earlier one found; the ones that
@@ -1051,6 +1074,8 @@ selfhost *suites:
 selfhost-build main out *flags:
     #!/usr/bin/env bash
     set -euo pipefail
+    # As it was made last: `just bootstrap` has a change of the compiler compile.
+    [ "{{by}}" != self ] || exec env WEIR_ROOT="$PWD" target/selfhost/weir build --unchecked {{flags}} "{{main}}" -o "{{out}}"
     dir=target/selfhost; mkdir -p $dir
     libs=$(for l in libc.so.6 libm.so.6; do clang -print-file-name=$l; done)
     by() { "$1" {{flags}} "$2" $dir/rt.o $dir/rt_dev.o $libs -o "$3"; }
@@ -1062,27 +1087,31 @@ selfhost-build main out *flags:
     fi
     by $dir/asm "{{main}}" "{{out}}"
 
-# The toolchain written in Weir makes itself (docs/selfhosting.md): its compiler by the Rust `weir` and
-# clang, then with no C toolchain on the PATH weir1 by that, weir2 by weir1 and weir3 by weir2. Where
-# weir2 and weir3 are not one file it fails (exit 1) and names the first function that differs; where
-# weir2 refuses its own source it fails too (exit 3). The words, among them `from=<weir>`, `diverse` and
-# `diff <a> <b>`, are in scripts/bootstrap.py.
+# The toolchain written in Weir makes itself (docs/selfhosting.md), with no C toolchain on the PATH:
+# weir1 by the last one (target/selfhost/weir, where a release's may be put; the Rust `weir` and clang
+# where there is none), weir2 by weir1 and weir3 by weir2; the result is target/selfhost/weir. Where weir2
+# and weir3 are not one file it fails (exit 1) and names the first function that differs; where weir2
+# refuses its own source it fails too (exit 3). The words, among them `from=<weir>`, `rust`, `diverse`
+# and `diff <a> <b>`, are in scripts/bootstrap.py.
 bootstrap *words:
     @cd "{{invocation_directory()}}" && python3 "{{justfile_directory()}}/scripts/bootstrap.py" {{words}}
 
-# The toolchain written in Weir as the page's engine, at `play/?engine=weir`: selfhost/play.weir made
-# a module by selfhost/wasm.weir, and std's files (playground/web/play/weir.js).
-playground-self:
-    cargo build -q --release
-    target/release/weir build -O selfhost/wasm.weir -o target/weir-wasm
-    target/weir-wasm -Os selfhost/play.weir -o playground/web/play/weir_self.wasm
-    cp selfhost/wasm/host.js playground/web/play/
-    node playground/pack.mjs playground/web/play/std.pack
+# The `weir` written in Weir, for every directory of yours: one file with std and the runtime in it,
+# which needs nothing beside it. `just bootstrap` makes it where the last is older than its sources.
+install-self dir=(home_directory() / ".local/bin"):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    made=target/selfhost/weir
+    [ -e $made ] && [ -z "$(find selfhost std docs/core.md docs/surface.md -type f -newer $made -print -quit)" ] || just bootstrap
+    mkdir -p "{{dir}}"
+    cp $made "{{dir}}/weir.new"
+    mv "{{dir}}/weir.new" "{{dir}}/weir"
+    echo "$("{{dir}}/weir" --version) in {{dir}}/weir"
 
-# That engine prints what the CLI prints, over the files `playground-smoke` takes.
-playground-self-smoke: playground-self
-    node playground/smoke.mjs --self
-
+# The release's archives for Linux on x86-64 and aarch64, with their checksums, in target/release-weir:
+# made from this commit by the self-hosted `weir` alone, the same bytes each time (scripts/release.sh).
+release-self:
+    scripts/release.sh target/selfhost/weir
 # The page's state without a page or the wasm engine (playground/state.test.mjs): answers that
 # arrive after an edit, and the worker's engine across traps and failed fetches; share names
 # (playground/share.test.mjs); the `weir doc` reference's search ranking (src/doc/search.js,
@@ -1096,11 +1125,11 @@ playground-test:
 # `git worktree add --detach` of the commit to ship, after `just playground-smoke` there.
 # A D1 query made in the same wrangler process that renewed the expired OAuth token (it lasts an
 # hour) fails with code 7403, so `whoami` renews it in its own process first. The last line is
-# the engine as a browser gets it: `br` and about 1.9 MB means api.js's brotli copy went out;
-# `zstd` or `gzip` means Cloudflare re-encoded it (2.6 MB or more).
+# the engine as a browser gets it: `br` means api.js's brotli copy went out; `zstd` or `gzip` means
+# Cloudflare re-encoded it, about a third larger.
 playground-deploy: playground-site
     cd playground && npx wrangler@4 whoami > /dev/null && npx wrangler@4 d1 migrations apply weir-shares --remote && npx wrangler@4 deploy
-    curl -sS -o /dev/null -H 'Accept-Encoding: gzip, deflate, br, zstd' -w 'engine as a browser gets it: %{content_type}, %header{content-encoding}, %{size_download} bytes\n' https://weir-lang.org/play/weir_playground.wasm
+    curl -sS -o /dev/null -H 'Accept-Encoding: gzip, deflate, br, zstd' -w 'engine as a browser gets it: %{content_type}, %header{content-encoding}, %{size_download} bytes\n' https://weir-lang.org/play/weir.wasm
 
 # The tree-sitter grammar (editors/tree-sitter-weir/): regenerate its parser, run its corpus,
 # then parse every tracked `.weir` file (spikes/ and `//~ ERROR S-Parse` cases aside) and every

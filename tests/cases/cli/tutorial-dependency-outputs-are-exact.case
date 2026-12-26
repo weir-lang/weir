@@ -1,0 +1,98 @@
+# docs/tutorial.md lesson 18's dependency outputs are exact: each is what `weir` prints for the
+# lesson's packages, rebuilt here on disk (the tutorial's own harness has no file system). The
+# git repository is committed with a fixed author and date, so its commit id is the lesson's;
+# its URL is a scratch path, shown in the lesson as `https://example.com/units.git`.
+-- replaces tests/cli.rs tutorial_dependency_outputs_are_exact
+-- file units/convert.weir
+pub fn cm(m: Int) -> Int with Panic {
+    m * 100
+}
+-- file units/weir.pkg
+package units
+-- run cd units; weir interface --bless convert.weir
+-- out
+wrote convert.iface
+-- then units/convert.iface
+«...»
+
+pub fn cm__units__convert[Panic: Panic](m: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m units
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+c7aeedb394135fa70097bc47b6390e3319f350ca
+-- file geometry/area.weir
+pub fn square(side: Int) -> Int with Panic {
+    side * side
+}
+-- file geometry/weir.pkg
+package geometry
+-- run cd geometry; weir interface --bless area.weir
+-- out
+wrote area.iface
+-- then geometry/area.iface
+«...»
+
+pub fn square__geometry__area[Panic: Panic](side: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- file shop/main.weir
+use geo::area::{square};
+use units::convert::{cm};
+
+fn main() -> Int with Panic {
+    square(cm(2))
+}
+-- file shop/weir.pkg
+package shop
+dep geo path ../geometry with { Panic }
+dep units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca with { Panic }
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch
+-- out
+fetched units file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca
+wrote weir.lock
+-- then shop/weir.lock
+# weir.lock: the git packages of this package's dependency graph, written by `weir fetch`
+units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca hash sha256:6d912a027ec62ae42733a01ea234f821442a7440982a151251cf34339fabd926
+-- run cd shop; WEIR_HOME=«dir»/cache weir run main.weir
+-- out
+outcome: value 40000
+trace: 
+-- file shop/weir.pkg
+package shop
+dep geo path ../geometry with {}
+dep units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca with { Panic }
+-- run cd shop; WEIR_HOME=«dir»/cache weir check main.weir
+-- exit 1
+-- err
+error[R-Ceiling]: `geometry::area::square` takes `Panic`, outside the ceiling `with {}` that
+                  `weir.pkg` gives dependency `geo`
+ --> ../geometry/area.weir:1:1
+  |
+1 | pub fn square(side: Int) -> Int with Panic {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+2 |     side * side
+3 | }
+  | ^
+note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+ --> weir.pkg:2:1
+
+-- file geometry/weir.pkg
+package geometry
+unsafe area
+-- file shop/weir.pkg
+package shop
+dep geo path ../geometry with { Panic }
+dep units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca with { Panic }
+-- run cd shop; WEIR_HOME=«dir»/cache weir check main.weir
+-- exit 1
+-- err
+error[R-UnsafeDep]: dependency `geo` (package `geometry`) permits `unsafe` in its modules `area`
+ --> weir.pkg:2:1
+  = accept them by writing `unsafe` after its `dep` line's source, before any `with`
+

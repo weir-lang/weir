@@ -1,0 +1,66 @@
+# Decision 2500: a Core W file that imports std items by an alias list reads them under its
+# bindings in `weir interface`, every `weir query` and diagnostics (`Buf`, `buf_push`), and a
+# std item it does not import under its path (`std::buf::Buf`), never as `Buf__std__buf`.
+-- replaces tests/cli.rs core_w_imports_name_std_items_as_bound
+-- file imports.w
+use std::buf::{Buf, Buf::push as buf_push, Buf::with_capacity as buf_new};
+
+pub fn fill[al: Alloc](b: &mut Buf<Int>, n: Int) -> Unit {
+    buf_push<Int>[al](b, n)
+}
+
+fn main[al: Alloc]() -> Int {
+    let b = buf_new<Int>[al](4usize);
+    fill[al](&mut b, 1);
+    destroy[al] b;
+    0
+}
+-- run weir interface --format short imports.w
+-- out
+fn main[al: Alloc]() -> Int
+  bound al: Alloc { alloc: tail } any movable forget shared portable row {heap, block, halt}
+
+pub fn fill[al: Alloc](b: &mut Buf<Int>[_], n: Int) -> Unit
+  bound al: Alloc any
+  aborts: al.alloc
+  writes through b: {cap, data, len, [..]} and its shape
+-- run weir query interface fill imports.w
+-- out
+pub fn fill[al: Alloc](b: &mut Buf<Int>[_], n: Int) -> Unit
+  bound al: Alloc any
+  aborts: al.alloc
+  writes through b: {cap, data, len, [..]} and its shape
+-- run weir query row fill imports.w
+-- out
+bound al: Alloc any
+-- run weir query summary fill imports.w
+-- out
+aborts: al.alloc
+writes through b: {cap, data, len, [..]} and its shape
+-- run weir query envelope fill imports.w
+-- run weir query residual fill imports.w
+-- out
+{diverge, Alloc}
+-- run weir query callers fill imports.w
+-- out
+imports.w:9:5
+-- run weir query type 8:13 imports.w
+-- out
+Buf<Int>[heap]
+-- fresh
+-- file unbound.w
+use std::buf::{Buf::with_capacity as buf_new, Buf::push as buf_push};
+fn main[al: Alloc]() -> Int {
+    let b = buf_new<Int>[al](4usize);
+    buf_push[al](&mut b, 1);
+    0
+}
+-- run weir check --format short unbound.w
+-- exit 1
+-- err
+unbound.w:4:5: error[W-TypeArity]: `buf_push` takes 1 type arguments, 0 given
+unbound.w:3:5: error[W-ExplicitDrop]: `b: std::buf::Buf<Int>[heap]` reaches scope end without an explicit `destroy`
+unbound.w:6:1: note: the scope of `b` ends here
+-- run weir query type 3:13 unbound.w
+-- out
+std::buf::Buf<Int>[heap]

@@ -3574,7 +3574,7 @@ fn hint_sites(src: &str) -> Vec<usize> {
         return Vec::new();
     }
     let takes = |n: &Node| {
-        ![ItemAttr::Builtin, ItemAttr::Inline]
+        ![ItemAttr::Builtin, ItemAttr::Inline, ItemAttr::Cold]
             .iter()
             .any(|&a| n.has_attr(src, a))
     };

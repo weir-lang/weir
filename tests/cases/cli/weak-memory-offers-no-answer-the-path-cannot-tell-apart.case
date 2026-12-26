@@ -1,0 +1,120 @@
+# A weak-memory deviation that spends the path's last unit offers only answers the rest of
+# the path can tell apart (decision 15377, core.md §4 *Weak memory*): after it every load reads
+# a cell's latest store. At `--preemptions 0` the writer runs first. A reader loading twice
+# after `Relaxed` stores of 1, 2 and 1 is offered the 2 and the initial 0 at `--weak 1`, not
+# the first 1, alike the latest (3 paths); at `--weak 2` its first read still may take the
+# first 1, so the second reads the 2 after it (value 12). A store of 5 beside stores of 1 and
+# 2 goes before them at one place, not two (2 paths). A store of 1 that does not release,
+# followed by a `Release` store of 1, is still offered: read by an `Acquire` load it acquires
+# nothing, and the reader's read of the slot the release published races (`--unchecked`).
+-- replaces tests/cli.rs weak_memory_offers_no_answer_the_path_cannot_tell_apart
+-- file weak.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                atomic_store(&x, 1, Relaxed);
+                atomic_store(&x, 2, Relaxed);
+                atomic_store(&x, 1, Relaxed)
+            } else {
+                let a = atomic_load(&x, Relaxed);
+                let b = atomic_load(&x, Relaxed);
+                atomic_store(&r, a *% 10 +% b, Relaxed)
+            }
+        };
+        atomic_load(&r, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 weak.w
+-- out
+paths: 3 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 11: 1 paths
+  value 21: 1 paths
+  value 1: 1 paths
+-- run weir explore --preemptions 0 --weak 2 weak.w
+-- out
+paths: 8 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 11: 2 paths
+  value 21: 1 paths
+  value 22: 1 paths
+  value 12: 1 paths
+  value 1: 1 paths
+  value 2: 1 paths
+  value 0: 1 paths
+-- file weak.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                atomic_store(&x, 1, Relaxed);
+                atomic_store(&x, 2, Relaxed)
+            } else {
+                atomic_store(&x, 5, Relaxed)
+            }
+        };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 weak.w
+-- out
+paths: 2 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 5: 1 paths
+  value 2: 1 paths
+-- fresh
+-- file released.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads, al: Alloc[heap], fr: Free[heap]] for E shared cross {
+    tail run() {
+        let n = alloc_raw<Int>[al](1usize);
+        let src = atomic(n);
+        let flag = atomic(0);
+        let done = atomic(0);
+        let out = atomic(0);
+        par[th] i in 0..2 {
+            let p = atomic_load(&src, Relaxed);
+            if i == 0 {
+                unsafe { ptr_write(p, 7) };
+                atomic_store(&flag, 1, Relaxed);
+                atomic_store(&flag, 1, Release);
+                atomic_store(&done, 1, Relaxed)
+            } else {
+                if atomic_load(&done, Relaxed) == 1 {
+                    if atomic_load(&flag, Acquire) == 1 {
+                        let o = fetch_add(&out, ptr_read(p), Relaxed);
+                        ()
+                    } else {
+                        ()
+                    }
+                } else {
+                    ()
+                }
+            }
+        };
+        unsafe { free_raw[fr](n, 1usize) };
+        atomic_load(&out, SeqCst)
+    }
+}
+fn main[th: Threads, al: Alloc, fr: Free]() -> Int { with c = C[th, al, fr] { c.run() } }
+-- run weir explore --unchecked --stop-on-failure --weak 0 released.w
+-- out
+paths: 18 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 7: 10 paths
+  value 0: 8 paths
+-- run weir explore --unchecked --stop-on-failure --weak 1 released.w
+-- exit 3
+-- out
+paths: 8 (stopped at violation), inconclusive: 0
+coin: w1
+violation[data-race]: read of `slot 0 of a raw allocation` on thread 2 races with a write on thread 1 at 19:49
+trace: 

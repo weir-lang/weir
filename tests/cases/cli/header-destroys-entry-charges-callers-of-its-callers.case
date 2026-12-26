@@ -1,0 +1,46 @@
+# Another package's `pub fn` read as a header has no body: whether it destroys values of its
+# type parameters is its committed entry's `destroys values of` (decision 680), so an app
+# function handing it a struct whose glue calls an extern reaches that glue, and a `realtime`
+# caller of that function reads `foreign` (R-Residual). (kills `delete match arm Unit::Fn(n)
+# in call_graph` at the `entry` closure)
+-- replaces tests/cli.rs header_destroys_entry_charges_callers_of_its_callers
+-- file d/u.weir
+pub fn spend_all<T>(x: T) -> Int {
+    1
+}
+-- file d/weir.pkg
+package d
+-- file main.weir
+use d::u::{spend_all};
+
+extern "C" fn log_c(n: Int) -> Int { n }
+
+struct Noisy: destruct { n: Int } drop { log_c(self.n); () }
+
+fn mid(x: Noisy) -> Int {
+    spend_all(x)
+}
+
+fn rt() -> Int within realtime {
+    mid(Noisy { n: 1 })
+}
+
+fn main() -> Int {
+    rt()
+}
+-- run cd d; weir interface --format short --bless u.weir
+-- out
+wrote u.iface
+-- err
+u.weir:1:21: warning[S-UnusedVar]: unused variable `x`; if that is meant, write `_x`
+u.weir:1:21: help: write `_x`
+-- then d/u.iface
+«...»
+
+pub fn spend_all__d__u<T>(x: T) -> Int
+  destroys values of T
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:12:5: error[R-Residual]: the residual row of `rt` contains `foreign`, which `realtime` excludes
+main.weir:11:23: note: `rt` runs within `realtime` here

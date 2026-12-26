@@ -1,0 +1,122 @@
+# The `requires` fixes compose (decision 12744): a method's names `self` as written, not its
+# elaborated receiver; a function needing two atoms gets one edit writing both, on its first
+# report, the second's a suggestion (an editor's fix-all and one fix at a time both end in a
+# checking program), and with one atom written the other extends that clause; a recursive
+# helper is offered the weaker atom its guard completes, as a suggestion.
+-- replaces tests/cli.rs requires_fixes_compose_and_name_what_the_author_writes
+-- copy tests/surface/reject/R-entry-fact-method-self.weir m.weir
+-- run weir check --format json m.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"m.weir","line":10,"col":9,"end_line":10,"end_col":29},"message":"`self.data[self.head]` needs `self.head < self.data.len`: `array_get` requires `i < a.len` at entry, and no fact here proves it; no fact here names `self.head` beyond its type; establish it with a dominating `if`, write `requires self.head < 8` on `Ring::here` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `requires self.head < 8` on `Ring::here`","edits":[{"location":{"file":"m.weir","line":9,"col":26,"end_line":9,"end_col":26},"new_text":"requires self.head < 8 "}]}]}]}
+-- fresh
+-- copy tests/surface/reject/R-entry-fact-two-atoms.weir two.weir
+-- run weir check --format json two.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"two.weir","line":6,"col":6,"end_line":6,"end_col":16},"message":"`&v[lo..hi]` calls `Buf::slice`, which requires `lo <= hi` at entry, and no fact here proves it; no fact here names `lo`, `hi` beyond their types; establish it with a dominating `if`, write `requires lo <= hi` on `window` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `requires lo <= hi, hi <= v.len` on `window`","edits":[{"location":{"file":"two.weir","line":5,"col":55,"end_line":5,"end_col":55},"new_text":"requires lo <= hi, hi <= v.len "}]}]},{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"two.weir","line":6,"col":6,"end_line":6,"end_col":16},"message":"`&v[lo..hi]` needs `hi <= v.len`: `Buf::slice` requires `hi <= self.len` at entry, and no fact here proves it; no fact here names `hi`, `v.len` beyond their types; establish it with a dominating `if`, write `requires hi <= v.len` on `window` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"write `requires hi <= v.len` on `window`","edits":[{"location":{"file":"two.weir","line":5,"col":55,"end_line":5,"end_col":55},"new_text":"requires hi <= v.len "}]}]}]}
+-- fresh
+-- copy tests/surface/reject/R-entry-fact-extend-requires.weir one.weir
+-- run weir check --format json one.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"one.weir","line":6,"col":6,"end_line":6,"end_col":16},"message":"`&v[lo..hi]` needs `hi <= v.len`: `Buf::slice` requires `hi <= self.len` at entry, and no fact here proves it; the facts here about `hi`, `v.len`: lo <= hi; establish it with a dominating `if`, write `requires hi <= v.len` on `window` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `requires hi <= v.len` on `window`","edits":[{"location":{"file":"one.weir","line":5,"col":72,"end_line":5,"end_col":72},"new_text":", hi <= v.len"}]}]}]}
+-- fresh
+-- copy tests/surface/reject/R-entry-fact-recursive-weaker.weir rec.weir
+-- run weir check --format json rec.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"rec.weir","line":8,"col":19,"end_line":8,"end_col":23},"message":"`v[i]` needs `i < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; the facts here about `i`, `v.len`: i != v.len; establish it with a dominating `if`, write `requires i <= v.len` on `sum_from` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"write `requires i <= v.len` on `sum_from`","edits":[{"location":{"file":"rec.weir","line":4,"col":40,"end_line":4,"end_col":40},"new_text":"requires i <= v.len "}]}]},{"code":"R-OverflowFact","rule":"R-OverflowFact","severity":"error","primary":{"file":"rec.weir","line":8,"col":40,"end_line":8,"end_col":45},"message":"`+` may overflow: no fact keeps `i` below the top of the range of `usize`; the facts here about `i`: i != v.len; put `Panic` in the row to trap instead, use a wrapping or `checked_` form, or establish it with a dominating `if`","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"add `Panic` to the row of `sum_from`","edits":[{"location":{"file":"rec.weir","line":4,"col":40,"end_line":4,"end_col":40},"new_text":"with Panic "}]}]}]}
+-- fresh
+-- file copy.weir
+fn at(v: &[u8], i: usize) -> u8 {
+    let j = i;
+    v[j]
+}
+
+fn main() -> u8 {
+    let a = [1u8, 2, 3, 4];
+    if 1 < a.len() { at(&a, 1) } else { 0 }
+}
+-- run weir check --format json copy.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"copy.weir","line":3,"col":5,"end_line":3,"end_col":9},"message":"`v[j]` needs `j < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; the facts here about `j`, `v.len`: j >= 0, i <= j, j <= i; establish it with a dominating `if`, write `requires i < v.len` on `at` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `requires i < v.len` on `at`","edits":[{"location":{"file":"copy.weir","line":1,"col":33,"end_line":1,"end_col":33},"new_text":"requires i < v.len "}]}]}]}
+-- fresh
+-- file written.weir
+struct Cell {
+    i: usize,
+}
+
+fn bump(c: &mut Cell) {
+    c.i = 9;
+}
+
+fn moved(v: &[u8], i: usize) -> u8 {
+    i = i +% 1;
+    v[i]
+}
+
+fn through(v: &[u8], c: &mut Cell) -> u8 {
+    bump(c);
+    v[c.i]
+}
+
+fn lent(v: &[u8], c: Cell) -> u8 {
+    bump(&mut c);
+    v[c.i]
+}
+
+fn main() -> u8 {
+    let a = [1u8, 2, 3, 4];
+    let c = Cell { i: 1 };
+    moved(&a, 1) +% through(&a, &mut c) +% lent(&a, Cell { i: 1 })
+}
+-- run weir check --format json written.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"written.weir","line":11,"col":5,"end_line":11,"end_col":9},"message":"`v[i]` needs `i < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; the facts here about `i`, `v.len`: i >= 0; establish it with a dominating `if`, or call a checked form","notes":[],"chain":[],"fixes":[]},{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"written.weir","line":16,"col":5,"end_line":16,"end_col":11},"message":"`v[c.i]` needs `c.i < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; no fact here names `c.i`, `v.len` beyond their types; establish it with a dominating `if`, or call a checked form","notes":[],"chain":[],"fixes":[]},{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"written.weir","line":21,"col":5,"end_line":21,"end_col":11},"message":"`v[c.i]` needs `c.i < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; no fact here names `c.i`, `v.len` beyond their types; establish it with a dominating `if`, or call a checked form","notes":[],"chain":[],"fixes":[]}]}
+-- fresh
+-- file field.weir
+struct Cell {
+    i: usize,
+}
+
+fn set(v: &[u8], c: Cell) -> u8 {
+    c.i = c.i +% 1;
+    v[c.i]
+}
+
+fn main() -> u8 {
+    let a = [1u8, 2, 3, 4];
+    set(&a, Cell { i: 1 })
+}
+-- run weir check --format json field.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"field.weir","line":7,"col":5,"end_line":7,"end_col":11},"message":"`v[c.i]` needs `c.i < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; the facts here about `c.i`, `v.len`: c.i >= 0; establish it with a dominating `if`, or call a checked form","notes":[],"chain":[],"fixes":[]}]}
+-- fresh
+-- file other.weir
+fn other(v: &[u8], i: usize, j: usize) -> u8 {
+    j = i;
+    v[j]
+}
+
+fn main() -> u8 {
+    let a = [1u8, 2, 3, 4];
+    if 1 < a.len() { other(&a, 1, 0) } else { 0 }
+}
+-- run weir check --format json other.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"other.weir","line":3,"col":5,"end_line":3,"end_col":9},"message":"`v[j]` needs `j < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; the facts here about `j`, `v.len`: j >= 0, i <= j, j <= i; establish it with a dominating `if`, write `requires i < v.len` on `other` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `requires i < v.len` on `other`","edits":[{"location":{"file":"other.weir","line":1,"col":46,"end_line":1,"end_col":46},"new_text":"requires i < v.len "}]}]}]}
+-- fresh
+-- copy tests/surface/reject/R-entry-fact-before-ensures.weir before.weir
+-- run weir check --format json before.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"before.weir","line":4,"col":8,"end_line":4,"end_col":20},"message":"`v[x_ensures]` needs `x_ensures < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; no fact here names `x_ensures`, `v.len` beyond their types; establish it with a dominating `if`, write `requires x_ensures < v.len` on `pick` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `requires x_ensures < v.len` on `pick`","edits":[{"location":{"file":"before.weir","line":3,"col":80,"end_line":3,"end_col":80},"new_text":"requires x_ensures < v.len "}]}]}]}
+-- run weir check --format json before.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-EntryFact","rule":"R-EntryFact","severity":"error","primary":{"file":"before.weir","line":4,"col":8,"end_line":4,"end_col":20},"message":"`v[x_ensures]` needs `x_ensures < v.len`: `byte_at` requires `i < b.len` at entry, and no fact here proves it; no fact here names `x_ensures`, `v.len` beyond their types; establish it with a dominating `if`, write `requires x_ensures < v.len` on `pick` so its callers establish it, or call a checked form","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `requires x_ensures < v.len` on `pick`","edits":[{"location":{"file":"before.weir","line":3,"col":80,"end_line":3,"end_col":80},"new_text":"requires x_ensures < v.len "}]}]}]}

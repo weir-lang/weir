@@ -1,0 +1,93 @@
+# A call of a declared function reads its committed entry's `may diverge` and ambient atoms
+# (`runs foreign code`, `performs with no capability: …`), not its body's (the divergence call
+# graph; R-Interface): `b`, committed without either, calls `a`, whose entry was blessed with
+# one while its body now has neither, and is one R-Interface. An extern without a row runs
+# foreign code, one with a row performs its atoms, and so does its caller. Each fact is its own
+# line: `diverge` and `foreign` are never listed among the atoms performed with no capability.
+-- replaces tests/cli.rs package_callers_read_a_declared_entrys_reach
+-- file main.w
+extern "C" fn x() -> Int { 1 }
+extern "C" fn y() -> Int with { block } { 1 }
+pub fn a() -> Int { loop { () } }
+pub fn b() -> Int { 1 }
+fn main() -> Int { b() }
+-- file weir.pkg
+package lib
+unsafe main
+-- run weir interface --format short --bless main.w
+-- out
+wrote main.iface
+-- then main.iface
+«...»
+
+pub fn a() -> Int
+  may diverge
+
+pub fn b() -> Int
+-- file main.w
+extern "C" fn x() -> Int { 1 }
+extern "C" fn y() -> Int with { block } { 1 }
+pub fn a() -> Int { 1 }
+pub fn b() -> Int { a() }
+fn main() -> Int { b() }
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:4:1: error[R-Interface]: `b`'s body exceeds its declaration in `main.iface`, which its callers read: `+   may diverge`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `b`'s declaration in `main.iface`
+-- remove main.iface
+-- file main.w
+extern "C" fn x() -> Int { 1 }
+extern "C" fn y() -> Int with { block } { 1 }
+pub fn a() -> Int { x() }
+pub fn b() -> Int { 1 }
+fn main() -> Int { b() }
+-- run weir interface --format short --bless main.w
+-- out
+wrote main.iface
+-- then main.iface
+«...»
+
+pub fn a() -> Int
+  runs foreign code
+
+pub fn b() -> Int
+-- file main.w
+extern "C" fn x() -> Int { 1 }
+extern "C" fn y() -> Int with { block } { 1 }
+pub fn a() -> Int { 1 }
+pub fn b() -> Int { a() }
+fn main() -> Int { b() }
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:4:1: error[R-Interface]: `b`'s body exceeds its declaration in `main.iface`, which its callers read: `+   runs foreign code`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `b`'s declaration in `main.iface`
+-- remove main.iface
+-- file main.w
+extern "C" fn x() -> Int { 1 }
+extern "C" fn y() -> Int with { block } { 1 }
+pub fn a() -> Int { y() }
+pub fn b() -> Int { 1 }
+fn main() -> Int { b() }
+-- run weir interface --format short --bless main.w
+-- out
+wrote main.iface
+-- then main.iface
+«...»
+
+pub fn a() -> Int
+  performs with no capability: block
+
+pub fn b() -> Int
+-- file main.w
+extern "C" fn x() -> Int { 1 }
+extern "C" fn y() -> Int with { block } { 1 }
+pub fn a() -> Int { 1 }
+pub fn b() -> Int { a() }
+fn main() -> Int { b() }
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:4:1: error[R-Interface]: `b`'s body exceeds its declaration in `main.iface`, which its callers read: `+   performs with no capability: block`; widening it may break callers; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: widen `b`'s declaration in `main.iface`

@@ -1,0 +1,60 @@
+# A Rust-shaped `fold` or `try_fold` step, answering the next accumulator, names the in-place
+# shape std's take, and a closure at a one-argument `&mut` bound or answering something else
+# keeps the checker's `W-Type` (decision 12637); a closure `?` whose closure's result nothing
+# has fixed says to write it, unless the rest of the body fixes it (decision 12636).
+-- replaces tests/cli.rs closure_step_and_open_result_name_the_fix
+-- copy tests/surface/reject/R-closure-step-rust-shaped.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:7:65: error[S-Type]: this step answers the next accumulator, and its bound `Fn2` wants `Result<Unit, Unit>`: it is passed its accumulator by `&mut` to write in place, as std's `fold`, `try_fold` and `reduce` take their step; write `|acc, x| { *acc = …; Ok(()) }`, or a `for` loop with `?`
+main.weir:12:41: error[S-Type]: this step answers the next accumulator, and its bound `Fn2` wants `Unit`: it is passed its accumulator by `&mut` to write in place, as std's `fold`, `try_fold` and `reduce` take their step; write `|acc, x| { *acc = … }`
+-- copy tests/surface/reject/R-closure-step-not-a-fold.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:18:14: error[W-Type]: expected `Unit`, found `Int`
+main.weir:21:14: error[W-Type]: expected `Unit`, found `Option<Int>`
+main.weir:22:27: error[W-Type]: expected `Unit`, found `Int`
+-- copy tests/surface/reject/R-closure-question-open-result.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:14:17: error[S-Type]: `?` on an `Option` returns `None` from the closure, and nothing has fixed the closure's result type yet: write it, `|…| -> Option<…> { … }`
+main.weir:18:17: error[S-Cap]: no `Throw<Str>` capability in scope; a stored closure is supplied its row per call, by effect, where it is pulled: it names no capability, its `Alloc` or `Free` serves the region its puller's serves, and its row holds no effect that lends; `?` returns its `Err` from a closure whose result type is a `Result`, and nothing has fixed this closure's yet: write it, `|…| -> Result<…, Str> { … }`
+-- copy tests/surface/reject/R-closure-question-option-fixed-result.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:11:17: error[S-Type]: `?` on an `Option` returns `None` from the closure, and nothing has fixed the closure's result type yet: write it, `|…| -> Option<…> { … }`
+main.weir:15:18: error[S-Type]: `?` on an `Option` returns `None` from the closure, and nothing has fixed the closure's result type yet: write it, `|…| -> Option<…> { … }`
+main.weir:19:17: error[S-Type]: `?` on an `Option` returns `None` early, so it needs code returning an `Option`, and this returns `Result<Int, Str>`: write `.ok_or(err)?`, which returns `Err(err)` on `None`, or `match` on the `Option`
+-- copy tests/surface/reject/R-question-result-fixed-not-open.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:15:30: error[S-Type]: `?` on an `Option` returns `None` early, so it needs code returning an `Option`, and this returns `R`: write `.ok_or(err)?`, which throws `err` on `None` through the row's `Throw`, or `match` on the `Option`
+main.weir:16:30: error[S-Cap]: no `Throw<Str>` capability in scope
+main.weir:24:31: error[S-Cap]: no `Throw<Str>` capability in scope
+-- copy tests/surface/reject/R-closure-exit-question-mismatch.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:15:26: error[S-Type]: `?` returns this `Int` error as the `Err` of `Result<Int, Str>`, and `Str` is not `Int` and has no conversion variant `from V(Int)`: add one to `Str`, or convert with `.map_err(|e| …)?`
+main.weir:18:12: error[S-Type]: `?` on an `Option` returns `None` early, so it needs code returning an `Option`, and this returns `Result<Int, Str>`: write `.ok_or(err)?`, which returns `Err(err)` on `None`, or `match` on the `Option`
+-- file main.weir
+struct Wrap {
+    n: Int,
+}
+
+fn first(o: Option<Int>) -> Wrap {
+    Wrap { n: o? }
+}
+
+fn main() -> Int {
+    first(Some(1)).n
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:6:15: error[S-Type]: `?` on an `Option` returns `None` early, so it needs code returning an `Option`, and this returns `Wrap`: write `.ok_or(err)?`, which throws `err` on `None` through the row's `Throw`, or `match` on the `Option`

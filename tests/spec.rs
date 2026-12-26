@@ -231,7 +231,7 @@ fn corpus_md_is_generated_from_case_headers() {
 }
 
 /// Every diagnostic rule has a reject case reporting it (a `Rule` in tests/corpus, an `SRule` in
-/// tests/surface, a `PackageRule` in tests/cli.rs, whose packages are directories) or, a
+/// tests/surface, a `PackageRule` in tests/cases, whose packages are directories) or, a
 /// warning's rule, an accepted surface case warning of it, and every
 /// monitor has an `UNCHECKED violation` witness: a rule or monitor no case reaches can be deleted
 /// unnoticed. The `ALL` lists are generated with the enums (`named_enum!`), so none is missed.
@@ -264,7 +264,9 @@ fn every_rule_and_monitor_has_a_case() {
             rules.extend(warnings.into_iter().map(|a| a.rule));
         }
     }
-    let cli = std::fs::read_to_string(dir.join("cli.rs")).expect("tests/cli.rs");
+    let cli: String = (common::case_files_ext(&dir, "cases/cli", "case").iter())
+        .map(|p| std::fs::read_to_string(p).expect("a case"))
+        .collect();
     let missing: Vec<String> = (weir::check::Rule::ALL.iter().map(|r| r.name()))
         .chain(weir::surface::SRule::ALL.iter().map(|r| r.name()))
         .filter(|r| !rules.contains(*r))
@@ -272,7 +274,7 @@ fn every_rule_and_monitor_has_a_case() {
         .chain(
             (weir::diagnostics::PackageRule::ALL.iter())
                 .filter(|r| !cli.contains(&format!("error[{}]", r.name())))
-                .map(|r| format!("{} (tests/cli.rs)", r.name())),
+                .map(|r| format!("{} (tests/cases)", r.name())),
         )
         .chain(
             (weir::interp::Monitor::ALL.iter())

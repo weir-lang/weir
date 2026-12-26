@@ -1,0 +1,55 @@
+# A host descriptor written through syncs its data at its close and answers the sync's error
+# (decisions 4137, 4508): on Linux `fdatasync` of `/dev/null` is `EINVAL`, so a `Writer`'s
+# close after a write answers 22. A `Reader` only read closes when dropped, with no answer.
+-- replaces tests/cli.rs mut_gate::host_close_syncs_only_what_was_written
+-- file c.weir
+use std::fs::{Fs, Blocking, Dir, cwd};
+
+fn written(d: &Dir) -> Int with Fs {
+    match d.open_rw(b"null") {
+        Ok(f) => {
+            let one = [1u8; 1];
+            let w = f.write_at(&one, 0usize);
+            match f.close() {
+                Ok(_) => 0,
+                Err(e) => e.errno().unwrap_or(0),
+            }
+        },
+        Err(e) => 1000 +% e.errno().unwrap_or(0),
+    }
+}
+
+fn read(d: &Dir) -> Int with Fs {
+    match d.open(b"null") {
+        Ok(_) => 0,
+        Err(e) => 1000 +% e.errno().unwrap_or(0),
+    }
+}
+
+fn main() -> Int with Sys {
+    with Blocking {
+        match cwd() {
+            Ok(d) => {
+                let w = written(&d);
+                let r = read(&d);
+                w *% 100 +% r
+            },
+            Err(e) => 0 -% e.errno().unwrap_or(0),
+        }
+    }
+}
+-- run cd /dev; weir run «dir»/c.weir
+-- out
+outcome: value 2200
+trace: 
+-- err
+warning[S-UnusedVar]: unused variable `w`; if that is meant, write `_w`
+ --> «dir»/c.weir:7:17
+  |
+7 |             let w = f.write_at(&one, 0usize);
+  |                 ^
+help: write `_w`
+  |
+7 |             let _w = f.write_at(&one, 0usize);
+  |                 +
+

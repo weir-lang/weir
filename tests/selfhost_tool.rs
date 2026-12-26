@@ -9,6 +9,8 @@
 //! eight cores, so every twentieth is judged unless `WEIR_SELFHOST_STEP` says otherwise, as `just
 //! background` does.
 
+#[path = "common/cases.rs"]
+mod cases;
 mod common;
 #[path = "common/selfhost.rs"]
 mod selfhost;
@@ -88,4 +90,11 @@ fn answers_every_session_as_weir_lsp_does() {
             .chain(sessions.iter().map(|s| text(s)))
             .chain(after),
     );
+}
+
+/// The command lines of tests/cases/ (tests/cases.rs), but those of the list.
+#[test]
+fn answers_the_cases_as_they_say() {
+    let weir = selfhost::ASM.program("weir");
+    cases::as_they_say(&weir, "tests/cases/self.known", cases::Blesses::List);
 }

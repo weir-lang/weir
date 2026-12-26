@@ -1,0 +1,297 @@
+# an inline hinted program through every layer
+-- replaces tests/cli.rs an_inline_hinted_program_through_every_layer
+-- file hinted/layers.weir
+//! Every inline hint through every layer.
+
+use std::test::{assert};
+
+effect Ask {
+    fn get() -> Int;
+    fallible fn maybe() -> Int;
+}
+
+handler Fixed for Ask {
+    #[inline(always)]
+    fn get() {
+        5
+    }
+    #[inline(never)]
+    fallible fn maybe() {
+        6
+    }
+}
+
+pub trait Gauge {
+    fn level(&self) -> Int;
+    /// Twice the level.
+    #[inline]
+    fn doubled(&self) -> Int {
+        self.level() *% 2
+    }
+}
+
+pub struct Tank {
+    v: Int,
+}
+
+impl Gauge for Tank {
+    #[inline(never)]
+    fn level(&self) -> Int {
+        self.v
+    }
+}
+
+impl Tank {
+    /// Half the volume.
+    #[inline(always)]
+    pub fn half(&self) -> Int {
+        self.v / 2
+    }
+}
+
+/// The first of two.
+#[inline(never)]
+pub fn first<T: copy>(a: T, _b: T) -> T {
+    a
+}
+
+/// Doubles `x`.
+#[inline]
+pub fn double(x: Int) -> Int {
+    x *% 2
+}
+
+#[inline(always)]
+fn ask() -> Int with Ask {
+    get() +% maybe()
+}
+
+#[inline(never)]
+fn main() -> Int {
+    let t = Tank { v: 10 };
+    let one = if first(true, false) { 1 } else { 0 };
+    double(first(3, 4)) +% one +% t.doubled() +% t.half() +% with Fixed { ask() }
+}
+
+#[test]
+#[inline(always)]
+fn sums() with Panic {
+    assert(main() == 43, "sum");
+}
+-- file hinted/weir.pkg
+package layers
+-- file plain/layers.weir
+//! Every inline hint through every layer.
+
+use std::test::{assert};
+
+effect Ask {
+    fn get() -> Int;
+    fallible fn maybe() -> Int;
+}
+
+handler Fixed for Ask {
+    fn get() {
+        5
+    }
+    fallible fn maybe() {
+        6
+    }
+}
+
+pub trait Gauge {
+    fn level(&self) -> Int;
+    /// Twice the level.
+    fn doubled(&self) -> Int {
+        self.level() *% 2
+    }
+}
+
+pub struct Tank {
+    v: Int,
+}
+
+impl Gauge for Tank {
+    fn level(&self) -> Int {
+        self.v
+    }
+}
+
+impl Tank {
+    /// Half the volume.
+    pub fn half(&self) -> Int {
+        self.v / 2
+    }
+}
+
+/// The first of two.
+pub fn first<T: copy>(a: T, _b: T) -> T {
+    a
+}
+
+/// Doubles `x`.
+pub fn double(x: Int) -> Int {
+    x *% 2
+}
+
+fn ask() -> Int with Ask {
+    get() +% maybe()
+}
+
+fn main() -> Int {
+    let t = Tank { v: 10 };
+    let one = if first(true, false) { 1 } else { 0 };
+    double(first(3, 4)) +% one +% t.doubled() +% t.half() +% with Fixed { ask() }
+}
+
+#[test]
+fn sums() with Panic {
+    assert(main() == 43, "sum");
+}
+-- file plain/weir.pkg
+package layers
+-- run cd hinted; weir interface --bless layers.weir
+-- out
+wrote layers.iface
+-- then hinted/layers.iface
+«...»
+
+pub fn Gauge__layers__layers__doubled<Self_>[Gauge: Gauge__layers__layers<Self_>](__self: &Self_) -> Int
+  bound Gauge: Gauge__layers__layers<Self_> any row {diverge}
+  scheduling point: Gauge not quiet
+  enters the backing of self
+  writes regions type Self_
+  loan of Gauge across the backing of self
+
+pub fn Tank__layers__layers__half(__self: &Tank__layers__layers) -> Int
+
+pub fn double__layers__layers(x: Int) -> Int
+
+pub fn first__layers__layers<T: copy>(a: T, _b: T) -> T
+-- run cd plain; weir interface --bless layers.weir
+-- out
+wrote layers.iface
+-- then plain/layers.iface
+«...»
+
+pub fn Gauge__layers__layers__doubled<Self_>[Gauge: Gauge__layers__layers<Self_>](__self: &Self_) -> Int
+  bound Gauge: Gauge__layers__layers<Self_> any row {diverge}
+  scheduling point: Gauge not quiet
+  enters the backing of self
+  writes regions type Self_
+  loan of Gauge across the backing of self
+
+pub fn Tank__layers__layers__half(__self: &Tank__layers__layers) -> Int
+
+pub fn double__layers__layers(x: Int) -> Int
+
+pub fn first__layers__layers<T: copy>(a: T, _b: T) -> T
+-- run cd hinted; weir check layers.weir
+-- out
+ok
+-- run cd hinted; weir run layers.weir
+-- out
+outcome: value 43
+trace: 
+-- run cd hinted; weir test layers.weir
+-- out
+test sums: ok
+1 tests: 1 passed, 0 failed
+-- run cd hinted; weir fmt --check layers.weir
+-- run cd hinted; weir elaborate layers.weir
+-- out
+effect Ask__layers__layers {
+    tail op get() -> Int;
+    fallible op maybe() -> Int;
+}
+
+handler Fixed__layers__layers for Ask__layers__layers {
+    #[inline(always)]
+    tail get() { 5 }
+    #[inline(never)]
+    fallible maybe() { 6 }
+}
+
+effect Gauge__layers__layers<Self_> {
+    tail op level(__self: &Self_) -> Int row {};
+}
+
+#[inline]
+pub fn Gauge__layers__layers__doubled<Self_>[Gauge: Gauge__layers__layers<Self_> row {diverge}](__self: &Self_) -> Int { Gauge.level(__self) *% 2 }
+
+struct Tank__layers__layers as Tank: destruct {
+    v: Int,
+}
+
+handler Gauge__layers__layers__Tank__layers__layers for Gauge__layers__layers<Tank__layers__layers> shared {
+    #[inline(never)]
+    tail level(__self: &Tank__layers__layers) { __self.v }
+}
+
+canon Gauge__layers__layers<Tank__layers__layers> = Gauge__layers__layers__Tank__layers__layers;
+
+#[inline(always)]
+pub fn Tank__layers__layers__half(__self: &Tank__layers__layers) -> Int { div_proved(__self.v, 2) }
+
+#[inline(never)]
+pub fn first__layers__layers<T: copy>(a: T, _b: T) -> T { a }
+
+#[inline]
+pub fn double__layers__layers(x: Int) -> Int { x *% 2 }
+
+#[inline(always)]
+fn ask__layers__layers[Ask: Ask__layers__layers]() -> Int { Ask.get() +% Ask.maybe() }
+
+#[inline(never)]
+fn main() -> Int {
+    let t = Tank__layers__layers { v: 10 };
+    let one = if first__layers__layers<Bool>(true, false) { 1 } else { 0 };
+    double__layers__layers(first__layers__layers<Int>(3, 4)) +% one +% with __h1 = canon Gauge__layers__layers<Tank__layers__layers> {
+        Gauge__layers__layers__doubled<Tank__layers__layers>[__h1](&t)
+    } +% Tank__layers__layers__half(&t) +% with __h2 = Fixed__layers__layers { ask__layers__layers[__h2]() }
+}
+
+#[test]
+#[inline(always)]
+fn sums__layers__layers[Panic: Panic]() -> Unit {
+    assert__std__test[Panic](main() == 43, "sum");
+}
+
+pub const fn assert__std__test[Panic: Panic {panic: raise}](c: Bool, m: Str) -> Unit {
+    if if c { false } else { true } { Panic.panic(m) } else { () }
+}
+-- run cd hinted; weir build -O --emit-llvm layers.weir
+-- out
+«...»
+define «..» @main(«..»
+«...»
+-- run cd hinted; weir build -O -o layers layers.weir
+-- made hinted/layers
+-- run cd hinted; weir doc layers.weir
+-- out
+# API reference: `layers::layers`
+«...»
+- [`layers::layers`](layers.layers.md): Every inline hint through every layer.
+«...»
+A function of a package lists its committed interface: the lines of its entry in the module's
+«...»
+# Module `layers::layers`
+«...»
+Source: `layers.weir`; committed interface: `layers.iface`. [Index](index.md)
+«...»
+Committed interface (`layers.iface`): the signature alone.
+«...»
+-- run cd plain; weir doc layers.weir
+-- out
+# API reference: `layers::layers`
+«...»
+- [`layers::layers`](layers.layers.md): Every inline hint through every layer.
+«...»
+A function of a package lists its committed interface: the lines of its entry in the module's
+«...»
+# Module `layers::layers`
+«...»
+Source: `layers.weir`; committed interface: `layers.iface`. [Index](index.md)
+«...»
+Committed interface (`layers.iface`): the signature alone.
+«...»

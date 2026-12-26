@@ -1,0 +1,58 @@
+# `weir fetch` verifies a tree before it installs it (decision 10960): a tree holding a
+# symlink, or whose hash differs from the lockfile's pin, never reaches the cache.
+-- replaces tests/cli.rs fetch_refuses_before_installing
+-- file units/convert.weir
+pub fn cm(m: Int) -> Int with Panic {
+    m * 100
+}
+-- file units/weir.pkg
+package units
+-- run cd units; weir interface --bless convert.weir
+-- out
+wrote convert.iface
+-- then units/convert.iface
+«...»
+
+pub fn cm__units__convert[Panic: Panic](m: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m units
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+c7aeedb394135fa70097bc47b6390e3319f350ca
+-- file shop/weir.pkg
+package shop
+dep units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca with { Panic }
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch
+-- out
+fetched units file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca
+wrote weir.lock
+-- then shop/weir.lock
+# weir.lock: the git packages of this package's dependency graph, written by `weir fetch`
+units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca hash sha256:6d912a027ec62ae42733a01ea234f821442a7440982a151251cf34339fabd926
+-- remove cache
+-- file shop/weir.lock
+# weir.lock: the git packages of this package's dependency graph, written by `weir fetch`
+units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca hash sha256:0000000000000000000000000000000000000000000000000000000000000000
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch
+-- exit 7
+-- err
+weir: file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca for `«dir»/cache/git/c7aeedb394135fa70097bc47b6390e3319f350ca` hashes to sha256:6d912a027ec62ae42733a01ea234f821442a7440982a151251cf34339fabd926, but `weir.lock` pins sha256:0000000000000000000000000000000000000000000000000000000000000000: the cache or the repository cannot be trusted
+-- dir units
+-- run ln -s convert.weir units/link.weir
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m 'a symlink'
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+2c200537ae84ee07ab1572b32391982d5030e532
+-- remove shop/weir.lock
+-- file shop/weir.pkg
+package shop
+dep units git file://«dir»/units rev 2c200537ae84ee07ab1572b32391982d5030e532 with { Panic }
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch
+-- exit 7
+-- err
+weir: `link.weir` is a symbolic link or special file, which a package tree may not hold

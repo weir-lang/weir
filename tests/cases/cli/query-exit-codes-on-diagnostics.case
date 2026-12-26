@@ -1,0 +1,72 @@
+# A program with diagnostics: `callers` and `type` still answer, the check's facts do not.
+-- replaces tests/cli.rs query_exit_codes_on_diagnostics
+-- file query-bad.weir
+// `weir query` fixture (tests/cli.rs): a method, a callback, a handler installed inside a
+// function, and two calls of one function.
+effect Log { fn log(n: Int); }
+handler Quiet for Log { fn log(_n: Int) { () } }
+handler Zero for Throw { raise fn throw(_m: Str) { 0 } }
+
+struct Counter: copy { n: Int }
+
+impl Counter {
+    fn bump(&mut self, d: Int) with Panic, Log {
+        log(d);
+        self.n += d;
+    }
+}
+
+fn each(n: Int, g: fn(Int)) with Panic {
+    g(n);
+    g(n + 1)
+}
+
+fn clamped_sub(a: Int, b: Int) -> Int with Panic, Log {
+    log(a);
+    with Zero { if b > a { throw("negative") } else { a - b } }
+}
+
+fn main() -> Int with Panic {
+    with Quiet {
+        let c = Counter { n: 1 };
+        c.bump(2);
+        c.bump(true);
+        each(1, |k| log(k));
+        clamped_sub(c.n, 2)
+    }
+}
+
+fn each_logged(n: Int, g: fn(Int)) with Log {
+    log(n);
+    g(n)
+}
+
+#[test]
+fn logs() {
+    with Quiet { each_logged(1, |_k| ()) }
+}
+-- run weir query row each query-bad.weir
+-- exit 1
+-- err
+error[W-Type]: expected `Int`, found `Bool`
+  --> query-bad.weir:30:16
+   |
+30 |         c.bump(true);
+   |                ^^^^
+
+-- run weir query residual main query-bad.weir
+-- exit 1
+-- err
+error[W-Type]: expected `Int`, found `Bool`
+  --> query-bad.weir:30:16
+   |
+30 |         c.bump(true);
+   |                ^^^^
+
+-- run weir query callers each query-bad.weir
+-- out
+query-bad.weir:31:9
+<std>/string.weir:2074:9
+-- run weir query type 29:11 query-bad.weir
+-- out
+Unit

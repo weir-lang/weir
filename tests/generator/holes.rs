@@ -459,6 +459,7 @@ holes! { |o, d|
     inst_alias_reentry 60 [NoReentry] (o);
     glue_alias_reentry 40 [NoReentry, Loan] (o);
     installed_alias_reentry 40 [NoReentry] (o);
+    guarded_slot_abort 30 [Escape, Bound] (o);
     shared_reentry 40 [NoReentry] (o);
     owner_over_loan 30 [Loan] (o);
     array_range_escape 30 [Escape, Loan] (o);
@@ -12057,6 +12058,50 @@ impl<S: Source> Gen<S> {
         let v = self.simple_int().code;
         let call = self.guarded(Val::int(format!("{f}[{al}, {fr}]({c}, {v})")).calling(true));
         self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// A slot declared in a guarded block holds an arena over a handler installed inside it,
+    /// where an abort crosses that `with` and then ends the block on its way to the guard
+    /// (decision 16575), in one arm or two, by a `cancel`, the slot an `Option`. Neighbour: the
+    /// slot refilled over the outer allocator before the abort.
+    fn guarded_slot_abort(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let (e, h, up) = (self.fresh("Ex"), self.fresh("Hx"), self.fresh("Ux"));
+        let (mk, s, b, c) = (
+            self.fresh("mkx"),
+            self.fresh("sx"),
+            self.fresh("bx"),
+            self.fresh("cx"),
+        );
+        self.items
+            .push(format!("effect {e} {{ once op quit() -> Unit; }}"));
+        let clause = match self.chance(0.5) {
+            true => "cancel k",
+            false => "cancel k; ()",
+        };
+        self.items.push(format!(
+            "handler {h} for {e} {{ once quit() cont k {{ {clause} }} }}"
+        ));
+        self.items.push(format!(
+            "handler {up}[up: Alloc](mut n: Int) for Alloc region up {{ tail alloc(l: Layout) {{ up.alloc(l) }} tail free(m: Mem[_]) {{ self.n = self.n +% 1; up.free(m) }} tail resize(m: &mut Mem[_], l: Layout) {{ up.resize(m, l) }} }}"
+        ));
+        self.items.push(format!(
+            "fn {mk}[b: Alloc]() -> Option<Arena> {{ let a = arena[b](); let r = alloc_ref(a, 5); Some<Arena>(a) }}"
+        ));
+        let refill = match self.chance(0.35) {
+            true => format!(" {s} = {mk}[{al}]();"),
+            false => String::new(),
+        };
+        let cond = self.cond().code;
+        let mut code = format!(
+            "{{ let {s} = {mk}[{al}](); with {b} = {up}[{al}](0) {{ {s} = {mk}[{b}]();{refill} if {cond} {{ {c}.quit() }} else {{ () }}; {s} = {mk}[{al}]() }}; () }} on_abort {{ () }}"
+        );
+        if self.chance(0.4) {
+            code = format!("{{ {code}; () }} on_abort {{ () }}");
+        }
+        out.push(format!("with {c} = {h} {{ {code} }};"));
     }
 
     /// A `US` local holding a heap box, `{ … } on_abort { s.b = w; destroy s; }` completing it

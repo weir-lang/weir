@@ -1,0 +1,731 @@
+# Each program checks and warns of nothing, prints the `//> ` lines that close it, and passes
+# the tests it carries; one with neither would show nothing and is refused.
+-- replaces tests/cli.rs skill::skill_programs_do_what_they_show
+-- file main.weir
+use std::buf::{Buf};
+use std::debug::{Debug, DeriveDebug};
+use std::map::{HashMap};
+use std::string::{Display, Fmt, String, println};
+
+// `copy`: copied at each use (an `enum` too). With no kind a value moves; its last owner drops it.
+struct Span: copy {
+    lo: usize = 0,
+    hi: usize,
+}
+
+enum Node {
+    Leaf(Int),
+    Pair(Box<Node>, Box<Node>),
+    Named { name: String, body: Box<Node> },
+}
+
+impl Debug for Span = DeriveDebug;
+
+impl Span {
+    // The caller proves `requires`, the body `ensures`; neither runs.
+    fn len(self) -> usize requires self.lo <= self.hi ensures result <= self.hi {
+        self.hi - self.lo
+    }
+}
+
+impl Display for Node {
+    fn fmt(&self) with Fmt {
+        match self {
+            Leaf(n) if *n < 0 => "?".fmt(),
+            Leaf(n) => n.fmt(),
+            Pair(a, b) => f"({**a} {**b})".fmt(),
+            Named { name, .. } => name.fmt(),
+        }
+    }
+}
+
+// A callback is a type parameter; `F::E` is whatever it performs.
+fn twice<F: Fn(Int) -> Int>(f: F, x: Int) -> Int with F::E {
+    let y = f(x);
+    f(y)
+}
+
+// `?` leaves with the `None` or `Err`; `??` gives an `Option`'s default, or a way out.
+fn setting(line: &[u8]) -> Option<(&[u8], u64)> {
+    let (key, value) = line.trim().split_once(b'=')?;
+    let n = value.parse_u64().ok() ?? return None;
+    Some((key, n))
+}
+
+// A word is looked up by its bytes; only a new one is made a `String`.
+fn count(text: &[u8]) -> HashMap<String, usize> with Alloc, Panic {
+    let seen: HashMap<String, usize> = HashMap::new();
+    for word in text.split(b' ') {
+        if word.is_empty() { continue };
+        *seen.get_or_insert_view(word, |w| (String::from_utf8_lossy(w), 0)) += 1
+    }
+    seen
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let n = 1;
+    while n < 5 { n += 1 }
+    let s = Span { hi: n };
+    s = Span { lo: 1, ..s };
+    let len = if s.lo <= s.hi { s.len() } else { 0 };
+    println(f"{s:?} {len:>3}|{1.5:.2}");
+    println(f"{Pair(Box::new(Leaf(3)), Box::new(Leaf(-4)))}");
+    let xs: Buf<Int> = Buf::from_slice(&[30, 10, 20]);
+    xs.sort_by(|a, b| b < a);
+    for x in &mut xs { *x += 1 }
+    for &x in &xs, i in 0.. { if i is 0 | 2 { println(f"{i}: {x}") } }
+    let big: Int = xs.iter().filter(|x| **x > 11).map(|x| twice(|y| y + 1, *x)).sum();
+    println(f"{big}");
+    let words = count(b"a b a");
+    println(f"{words.get_view(b"a").copied() ?? 0} {setting(b"port=80").is_some()}")
+}
+
+//> Span { lo: 1, hi: 5 }   4|1.50
+//> (3 ?)
+//> 0: 31
+//> 2: 11
+//> 56
+//> 2 true
+//> outcome: value ()
+//> trace:
+-- run weir check main.weir
+-- out
+ok
+-- run weir run main.weir
+-- out
+Span { lo: 1, hi: 5 }   4|1.50
+(3 ?)
+0: 31
+2: 11
+56
+2 true
+outcome: value ()
+trace: 
+-- file main.weir
+use std::buf::{Buf};
+use std::result::{catch};
+use std::string::{println};
+
+// Operations. Each comes back (`tail`) unless its kind says otherwise: `fallible` may end the
+// `with` block instead, `raise` always does.
+effect Store {
+    fn get(key: Str) -> Option<Int>;
+    fallible fn put(key: Str, v: Int);
+}
+
+// Its state, `mut` where a clause writes it or through it; `-> Bool`, what `abort` gives the `with`
+// block; the row its clauses perform.
+handler Small(mut held: Buf<(Str, Int)>, cap: usize) for Store -> Bool with Alloc {
+    fn get(key) {
+        for (k, v) in &self.held { if *k == key { return Some(*v) } };
+        None
+    }
+    fn put(key, v) {
+        if self.held.len() == self.cap { abort(false) };
+        self.held.push((key, v))
+    }
+}
+
+fn double(key: Str) with Store, Throw<Str> {
+    let v = get(key) ?? throw("no such key");
+    put("double", v *| 2)
+}
+
+fn main() with Alloc, Stdout {
+    let fits = with Small(Buf::new(), 2) {
+        put("a", 21);
+        println(f"{catch(|| double("a")):?} {catch(|| double("b")):?} {get("double"):?}");
+        put("c", 1);
+        true
+    };
+    println(f"{fits}")
+}
+
+//> Ok(()) Err("no such key") Some(42)
+//> false
+//> outcome: value ()
+//> trace:
+-- run weir check main.weir
+-- out
+ok
+-- run weir run main.weir
+-- out
+Ok(()) Err("no such key") Some(42)
+false
+outcome: value ()
+trace: 
+-- file main.weir
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::env::{args};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::io::{BufWrite, StdoutWrite, Write, write_fmt};
+use std::memfs::{MemFs, root};
+use std::string::{Display, Fmt, eprintln};
+use std::test::{assert_eq};
+
+enum Error {
+    // `?` wraps an `ErrorKind` in this variant by itself.
+    from Unread(ErrorKind),
+    NotNumber(usize),
+}
+
+impl Eq for Error = DeriveEq;
+
+impl Debug for Error = DeriveDebug;
+
+impl Display for Error {
+    fn fmt(&self) with Fmt {
+        match self {
+            Unread(e) => e.fmt(),
+            NotNumber(n) => f"line {n}: not a number".fmt(),
+        }
+    }
+}
+
+fn sum(dir: &Dir, path: &[u8]) -> Result<Int, Error> with Alloc, Fs, Panic {
+    let text = dir.read_all(path)?;
+    let total = 0;
+    for line in text.lines(), n in 1.. {
+        total += line.trim().parse_int().ok() ?? return Err(NotNumber(n))
+    }
+    Ok(total)
+}
+
+// All of the program but its handlers, so that a test runs what `main` runs.
+fn run(dir: &Dir, paths: &[Buf<u8>]) -> ExitCode with Alloc, Fs local, Panic, Stderr, Write {
+    if paths.is_empty() {
+        eprintln("usage: sum FILE..");
+        return ExitCode::from(2)
+    };
+    for path in paths {
+        match sum(dir, path) {
+            Ok(total) => if write_fmt(f"{path}: {total}\n").is_err() { return ExitCode::FAILURE },
+            Err(e) => {
+                eprintln(f"{path}: {e}");
+                return ExitCode::FAILURE
+            },
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+// `cwd()` reaches only what is beneath the directory the program runs in.
+fn main() -> ExitCode with Alloc, Env, Panic, Stderr, Stdout, Sys {
+    with Blocking;
+    with StdoutWrite;
+    run(&cwd().expect("no working directory"), &args())
+}
+
+#[test]
+fn sums_files() with Alloc, Loopback, Panic, Stderr {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"40\n 1\n").expect("a written");
+    let out: Buf<u8> = Buf::new();
+    let code = with BufWrite(&mut out) { run(&dir, &[Buf::from_slice(b"a")]).code };
+    assert_eq(code, 0);
+    assert_eq(&out[..], b"a: 41\n");
+    assert_eq(sum(&dir, b"b"), Err(Unread(NotFound)))
+}
+
+//> outcome: exit 2
+//> trace: stderr:usage: sum FILE..
+-- run weir check main.weir
+-- out
+ok
+-- run weir run main.weir
+-- exit 2
+-- out
+outcome: exit 2
+trace: stderr:usage: sum FILE..
+-- run weir test main.weir
+-- out
+test sums_files: ok
+1 tests: 1 passed, 0 failed
+-- file main.weir
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::iter::{Iterator};
+use std::result::{catch};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+enum Kind: copy {
+    Word,
+    Quote,
+    Open,
+    Close,
+}
+
+struct Token: copy {
+    kind: Kind,
+    text: &[u8],
+    at: usize,
+}
+
+// A function of the text, not a method: what it answers borrows the text and nothing else. Its
+// error is the place of a byte that starts no token.
+fn lex(text: &[u8]) -> Result<Buf<Token>, usize> with Alloc, Panic {
+    let tokens: Buf<Token> = Buf::new();
+    let i = 0;
+    while i < text.len() {
+        let at = i;
+        i += 1;
+        let kind = match text[at] {
+            b' ' | b'\n' => continue,
+            b'\'' => Quote,
+            b'(' => Open,
+            b')' => Close,
+            b'a'..=b'z' => {
+                while i < text.len() && text[i] is b'a'..=b'z' { i += 1 };
+                Word
+            },
+            _ => return Err(at),
+        };
+        tokens.push(Token { kind, text: &text[at..i], at })
+    }
+    Ok(tokens)
+}
+
+// A tree owns its parts by `Box` and `Buf`. Nothing here speaks of a region: the nodes go to
+// whatever `Alloc` the caller installed.
+enum Item {
+    Name { at: usize, len: usize },
+    Quoted(Box<Item>),
+    List(Buf<Item>),
+}
+
+// It owns its tokens: a struct whose `&mut self` methods grow one field while another is a borrow
+// is refused at every such call. What a method answers holds places, not text.
+struct Parser {
+    tokens: Buf<Token>,
+    next: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<Kind> {
+        Some(self.tokens.as_slice().get(self.next)?.kind)
+    }
+
+    // A mistake is thrown as a place; `read` catches it once.
+    fn item(&mut self) -> Item with Alloc, Panic, Throw<usize> {
+        let t = self.tokens.as_slice().get(self.next).copied() ?? throw(self.end());
+        self.next += 1;
+        match t.kind {
+            Word => Name { at: t.at, len: t.text.len() },
+            Quote => Quoted(Box::new(self.item())),
+            Open => {
+                let items: Buf<Item> = Buf::new();
+                while !(self.peek() is Some(Close)) { items.push(self.item()) };
+                self.next += 1;
+                List(items)
+            },
+            Close => throw(t.at),
+        }
+    }
+
+    fn end(&self) -> usize {
+        match &self.tokens[..] {
+            [.., t] => t.at +| t.text.len(),
+            [] => 0,
+        }
+    }
+}
+
+fn read(text: &[u8]) -> Result<Item, usize> with Alloc, Panic {
+    let parser = Parser { tokens: lex(text)?, next: 0 };
+    catch(|| parser.item())
+}
+
+fn depth(item: &Item) -> usize {
+    match item {
+        Name { .. } => 0,
+        Quoted(inner) => depth(inner),
+        List(items) => {
+            let most = 0;
+            for x in items { most = max(most, depth(x)) }
+            most +| 1
+        },
+    }
+}
+
+// A phase in an arena: the whole tree goes at once. The result is the caller's: its region `r` is
+// in the row, in the type and on the `let`, so it can grow while `scratch` is installed.
+fn depths<r>(texts: &[Str]) -> Buf<Result<usize, usize>> in r with Alloc in r, Panic {
+    let out: Buf<Result<usize, usize>> in r = Buf::new();
+    for text in texts {
+        let scratch = arena();
+        with scratch { out.push(read(text.as_bytes()).map(|item| depth(&item))) }
+    }
+    out
+}
+
+// A container of the program's own that serves any region, and its iterator: a slice and a place.
+// `owned` stands on every `T`: without it a `T` may hold a borrow, and each field counts as borrowed
+// from the others.
+struct Names<T> {
+    all: Buf<T>,
+}
+
+impl<T: owned + drops {Alloc}, r> Names<T> in r {
+    fn new() -> Names<T> in r with Alloc in r {
+        Names { all: Buf::new() }
+    }
+
+    fn add(&mut self, x: T) -> usize with Alloc in r {
+        self.all.push(x);
+        self.all.len()
+    }
+
+    fn iter(&self) -> NamesIter<T> {
+        NamesIter { all: &self.all, at: 0 }
+    }
+}
+
+struct NamesIter<T> {
+    all: &[T],
+    at: usize,
+}
+
+impl<T: owned> Iterator for NamesIter<T> {
+    type Item = &T;
+
+    fn next(&mut self) -> Option<&T> {
+        let all = self.all;
+        let x = all.get(self.at)?;
+        self.at = self.at +| 1;
+        Some(x)
+    }
+}
+
+// An allocator over the one around it, which it calls `up`: it grants `left` allocations, then
+// ends its `with` with `false`.
+handler Quota(mut left: Int) for Alloc in up -> Bool with up: Alloc {
+    fallible fn alloc(layout) {
+        let left = self.left;
+        if left <= 0 { abort(false) };
+        self.left = left - 1;
+        up.alloc(layout)
+    }
+    // `free` and `resize`, as `up` answers them.
+    ..up
+}
+
+fn main() with Alloc, Panic, Stdout {
+    println(f"{depths(&["a", "(a '(b) (c (d)))", "(a ?", "(a"]):?}")
+}
+
+// Each allocation refused in turn: nothing is half done.
+#[test]
+fn a_refused_name_is_not_added() with Alloc, Panic {
+    let names: Names<String> = Names::new();
+    for granted in 0..10 {
+        let before = names.all.len();
+        let done = with Quota(granted) {
+            names.add(String::from_str("ada"));
+            true
+        };
+        assert_eq(names.all.len(), if done { before + 1 } else { before })
+    }
+    assert(0 < names.all.len(), "some name was added");
+    for name in names.iter() { assert_eq(name.as_bytes(), b"ada") }
+}
+
+//> [Ok(0), Ok(3), Err(3), Err(2)]
+//> outcome: value ()
+//> trace:
+-- run weir check main.weir
+-- out
+ok
+-- run weir run main.weir
+-- out
+[Ok(0), Ok(3), Err(3), Err(2)]
+outcome: value ()
+trace: 
+-- run weir test main.weir
+-- out
+test a_refused_name_is_not_added: ok
+1 tests: 1 passed, 0 failed
+-- file main.weir
+use std::buf::{Buf};
+use std::string::{println};
+use std::task::{Pool, Scope, Tasks};
+
+fn cost(n: u64) -> u64 {
+    let steps = 0;
+    while n > 1 {
+        n = if n % 2 == 0 { n / 2 } else { n *% 3 +% 1 };
+        steps +%= 1
+    }
+    steps
+}
+
+// The cost of each number, in their order. The tasks borrow `xs` and `out`, which stand outside
+// the `with`; it ends once every task has.
+fn costs(xs: &[u64]) -> Buf<u64> with Alloc, Lock, Panic, Tasks {
+    let room: Buf<u64> = Buf::new();
+    room.resize(xs.len(), 0);
+    let out = mutex(room);
+    with Scope(open()) {
+        for &x in xs, i in 0.. {
+            fork(|| {
+                let c = cost(x);
+                out.with_lock(|o| { o[i] = c })
+            })
+        }
+    };
+    out.with_lock(|o| replace(o, Buf::new()))
+}
+
+fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    let all = with Pool(slots(), 4, atomic(false)) { costs(&[27, 97, 1]) };
+    println(f"{all:?}")
+}
+
+//> [111, 118, 0]
+//> outcome: value ()
+//> trace:
+-- run weir check main.weir
+-- out
+ok
+-- run weir run main.weir
+-- out
+[111, 118, 0]
+outcome: value ()
+trace: 
+-- file main.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{LineReader};
+use std::log::{Discard, Info, Log, ToStderr, info};
+use std::net::{Addr, Evented, Listener, Net, Shutdown, Socket};
+use std::sim::{Draws, Network, net_world};
+use std::string::{String, eprintln};
+use std::task::{Join, Scope};
+use std::test::{assert_eq};
+use std::time::{Duration, sleep};
+
+// What every task of the server shares, by `&`.
+struct Server {
+    listener: Listener,
+    words: Atomic<u64>,
+}
+
+impl Server {
+    fn bind(addr: Addr) -> Result<Server, ErrorKind> with Net {
+        Ok(Server { listener: Listener::bind(addr, 128)?, words: atomic(0) })
+    }
+
+    // One task a connection. Ends once the listener is shut down and every task has ended.
+    fn serve(&self) with Alloc, Log, Net {
+        with Scope(open());
+        while let Ok(socket) = self.listener.accept() {
+            fork(move(socket) || {
+                if let Err(e) = self.attend(&socket) { info(f"connection: {e}") }
+            })
+        }
+    }
+
+    // `recv` takes no time limit: a second task ends the reading of a client that stays silent.
+    fn attend(&self, socket: &Socket) -> Result<Unit, ErrorKind> with Alloc, Net {
+        let r = Ok(());
+        with Scope(open()) {
+            fork(|| {
+                sleep(Duration::from_secs(60));
+                let _ = socket.shutdown(Read);
+            });
+            r = self.answer(socket);
+            cancel_scope()
+        };
+        r
+    }
+
+    // A `recv` may bring half a line or several; `LineReader` keeps what is not yet read.
+    fn answer(&self, socket: &Socket) -> Result<Unit, ErrorKind> with Alloc, Net {
+        let reader = LineReader::new();
+        let line: Buf<u8> = Buf::new();
+        while reader.read_line(&mut line, |b| socket.recv(b))? {
+            let text = line.as_slice().trim();
+            if text == b"quit" { return self.listener.shutdown() };
+            let count = text.split(b' ').filter(|w| !w.is_empty()).count();
+            let _ = self.words.fetch_add(u64::from(count), SeqCst);
+            socket.send_all(String::from_fmt(f"{count}\n").as_bytes())?;
+            line.clear()
+        }
+        Ok(())
+    }
+}
+
+// `with Evented` answers its body's value, which takes `Panic`.
+fn main() -> ExitCode with Alloc, Panic, Reactor, Stderr, Sys, Threads {
+    with ToStderr(Info);
+    let served = with Evented(slots(), 2, atomic(false)) {
+        match Server::bind(Addr::loopback(7000)) {
+            Ok(server) => {
+                server.serve();
+                Ok(())
+            },
+            Err(e) => Err(e),
+        }
+    };
+    if let Err(e) = served {
+        eprintln(f"words: {e}");
+        return ExitCode::FAILURE
+    };
+    ExitCode::SUCCESS
+}
+
+// What a client that sends `text` is answered, its writing end closed after it.
+fn talk(addr: Addr, text: &[u8]) -> Buf<u8> with Alloc, Net, Panic {
+    let socket = Socket::connect(addr).expect("a connection");
+    socket.send_all(text).expect("the text sent");
+    socket.shutdown(Write).expect("the end sent");
+    let got: Buf<u8> = Buf::new();
+    let b = [0u8; 64];
+    loop {
+        let n = socket.recv(&mut b).expect("an answer");
+        if n == 0 { return got };
+        got.extend_from_slice(&b[..n])
+    }
+}
+
+// Server and clients in one simulated world, whose clock, order of events and short or failed
+// operations are drawn from a seed: the same run each time.
+#[test]
+fn answers_two_clients_and_quits() with Alloc, Lock, Loopback, Panic {
+    for seed in 0..10 {
+        let net = Network { fail: 0, short: 50, latency: 1000, cut: 0 };
+        net_world(0, Draws::Seed(seed), net, || {
+            with Discard;
+            let addr = Addr::loopback(7000);
+            let server = Server::bind(addr).expect("a listener");
+            let (one, two) = (Join::new(), Join::new());
+            with Scope(open());
+            fork(|| server.serve());
+            fork(|| one.set(talk(addr, b"a b\nc\n")));
+            fork(|| two.set(talk(addr, b"\n")));
+            assert_eq(&one.join()[..], b"2\n1\n");
+            assert_eq(&two.join()[..], b"0\n");
+            talk(addr, b"quit\n");
+            assert_eq(server.words.load(SeqCst), 3)
+        })
+    }
+}
+-- run weir check main.weir
+-- out
+ok
+-- run weir test main.weir
+-- out
+test answers_two_clients_and_quits: ok
+1 tests: 1 passed, 0 failed
+-- file main.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::io::{BufWrite, FailingWrite, Write, read_line, write_fmt};
+use std::log::{Capture, Log, Warn, warn};
+use std::memfs::{MemFs, root};
+use std::sim::{SimClock, SimStdin};
+use std::test::{assert, assert_eq, assert_ok};
+use std::time::{Clock, Duration, sleep};
+
+// Reads through `Stdin` and writes through `Write`, so that a test supplies both. `main` runs it
+// under `with StdoutWrite`.
+fn double() -> Result<Unit, ErrorKind> with Alloc, Stdin, Write {
+    let line: Buf<u8> = Buf::new();
+    while read_line(&mut line)? {
+        match line.as_slice().trim().parse_int() {
+            Ok(n) => write_fmt(f"{n *| 2}\n")?,
+            Err(_) => write_fmt("?\n")?,
+        };
+        line.clear()
+    }
+    Ok(())
+}
+
+fn doubled(input: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    with SimStdin(input, 0) { with BufWrite(&mut out) { assert_ok(double()) } };
+    out
+}
+
+#[test]
+fn doubles_each_line() with Alloc, Panic {
+    assert_eq(&doubled(b"1\n-20\nx\n3")[..], b"2\n-40\n?\n6\n");
+    assert(doubled(b"").is_empty(), "nothing in, nothing out")
+}
+
+#[test]
+fn a_closed_output_ends_it() with Alloc, Panic {
+    with SimStdin(b"1\n2\n", 0);
+    with FailingWrite(BrokenPipe);
+    assert_eq(double(), Err(BrokenPipe))
+}
+
+fn longest(dir: &Dir) -> Result<Buf<u8>, ErrorKind> with Alloc, Fs {
+    let best: Buf<u8> = Buf::new();
+    for entry in &dir.read_dir()? {
+        let text = dir.read_all(entry.file_name())?;
+        if best.len() < text.len() { best = text }
+    }
+    Ok(best)
+}
+
+#[test]
+fn finds_the_longest_file() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"a", b"one").expect("a written");
+    dir.write_all(b"b", b"three").expect("b written");
+    assert_eq(&assert_ok(longest(&dir))[..], b"three")
+}
+
+// What no std module simulates is an effect of the program's own; its handler here is a script.
+effect Remote {
+    fn ask(n: u32) -> Result<u32, ErrorKind>;
+}
+
+handler Silent(mut times: u32) for Remote {
+    fn ask(n) {
+        let times = self.times;
+        if times == 0 { return Ok(n) };
+        self.times = times - 1;
+        Err(TimedOut)
+    }
+}
+
+fn patient(n: u32) -> Result<u32, ErrorKind> with Clock local, Log, Remote {
+    for wait in [100, 200] {
+        match ask(n) {
+            Err(TimedOut) => warn(f"no answer to {n}"),
+            answer => return answer,
+        };
+        sleep(Duration::from_millis(wait))
+    }
+    ask(n)
+}
+
+#[test]
+fn asks_again_after_each_wait() with Alloc, Panic {
+    let logged: Buf<u8> = Buf::new();
+    with Capture(&mut logged, Warn) {
+        with SimClock(0);
+        with Silent(2);
+        assert_eq(patient(7), Ok(7));
+        assert_eq(now(), 300_000_000)
+    };
+    assert_eq(&logged[..], b"WARN no answer to 7\nWARN no answer to 7\n")
+}
+-- run weir check --lib main.weir
+-- out
+ok
+-- run weir test main.weir
+-- out
+test doubles_each_line: ok
+test a_closed_output_ends_it: ok
+test finds_the_longest_file: ok
+test asks_again_after_each_wait: ok
+4 tests: 4 passed, 0 failed

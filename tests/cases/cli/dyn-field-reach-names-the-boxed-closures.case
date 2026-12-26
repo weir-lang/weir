@@ -1,0 +1,114 @@
+# A struct that holds a borrow only in boxed closures marked `+ &` (`Sheet.fs:
+# Buf<Box<dyn Fn… + &>>`) counts as holding one (core.md R-Dyn clauses 3, 9): the R-Store at
+# the `&mut` parameter's exit and the R-Loan of a call handed both name that field and what to
+# write instead; an unmarked box refuses the borrow at the capture (decisions 9850, 9955, the
+# agent benchmark's `dyn-reach` probes).
+-- replaces tests/cli.rs dyn_field_reach_names_the_boxed_closures
+-- copy tests/surface/reject/R-surface-dyn-reach-store.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:14:9: error[R-Store]: `add1` may store a borrow of `deps` through parameter `r`, into storage that outlives the call: what `r` points to holds a borrow only in `Sheet.fs`, whose boxed closures' type is marked `+ &` and so may capture `&` copies, so a borrow of `deps` may be left there; drop the `+ &` if they capture no borrow, declare `deps` where it outlives what `r` points to (a parameter, or a local of the caller), or hand on its contents by value
+-- copy tests/surface/reject/R-surface-dyn-reach-loan.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:23:5: error[R-Loan]: `show(&mut line, &r)` hands on argument 1, which may write `line`, together with argument 2, which reaches it too: the code receiving them takes them for distinct storage; `r` may hold a borrow of `line` only in `Sheet.fs`, whose boxed closures' type is marked `+ &` and so may capture `&` copies, so a call handed both may have left one there: drop the `+ &` if they capture no borrow, hand `r` and a borrow of `line` to separate calls, or keep the boxed closures in storage of their own
+main.weir:25:5: error[R-Loan]: `r` holds the exclusive borrow `&mut line`, which the shared borrow of `line` that `line.println()` takes ended: a shared borrow and a mutable one of the same place cannot both be used; call `line.println()` after the last use of `r`, or read `line` through `r`
+main.weir:22:9: note: the `&mut` borrow is taken here
+main.weir:24:5: note: `line.println()` borrows its receiver `line` here, ending it
+-- copy tests/surface/reject/R-surface-dyn-owned-captures-borrow.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:13:26: error[R-Dyn]: the boxed closure captures `p: &Int`, which may hold a borrow, into a `dyn` box whose type holds none (Rust's `'static` default): mark the box's type as one that may hold borrows, `Box<dyn Fn(…) + &>`, or capture what the borrow points to by value
+main.weir:35:9: warning[S-UnusedVar]: unused variable `n`; if that is meant, write `_n`
+main.weir:35:9: help: write `_n`
+-- file main.weir
+// surface-only R-surface-dyn-reach-store ❌ R-Store: `r.add(&deps[..], f)` hands `&mut Sheet` beside a borrow of a local, and `Sheet.fs` holds boxed closures marked `+ &`, which may capture `&` copies, so the callee may leave the borrow there; the message names the field and the fixes (the agent benchmark's `dyn-reach.weir`, r9200, with the marker; decisions 9850, 9955)
+//~ ERROR R-Store @14
+use std::buf::{Buf};
+
+struct Sheet { fs: Buf<Box<dyn Fn(Int) -> Int + &>>, k: &Int }
+
+impl Sheet {
+    fn add(&mut self, deps: &[Int], f: Box<dyn Fn(Int) -> Int + &>) -> usize with Alloc {
+        self.fs.push(f);
+        deps.len()
+    }
+}
+
+fn add1(r: &mut Sheet, f: Box<dyn Fn(Int) -> Int + &>) -> usize with Alloc {
+    let deps: [Int; 1] = [1];
+    r.add(&deps[..], f)
+}
+
+fn main() -> usize with Alloc {
+    let n0 = 0;
+    let r = Sheet { fs: Buf::new(), k: &n0 };
+    let n = add1(&mut r, |x: Int| x +% 1);
+    destroy r;
+    n
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:14:9: error[R-Store]: `add1` may store a borrow of `deps` through parameter `r`, into storage that outlives the call
+-- file main.weir
+// surface-only R-surface-dyn-reach-store ❌ R-Store: `r.add(&deps[..], f)` hands `&mut Sheet` beside a borrow of a local, and `Sheet.fs` holds boxed closures marked `+ &`, which may capture `&` copies, so the callee may leave the borrow there; the message names the field and the fixes (the agent benchmark's `dyn-reach.weir`, r9200, with the marker; decisions 9850, 9955)
+//~ ERROR R-Store @14
+use std::buf::{Buf};
+
+struct Sheet<T> { fs: Buf<Box<dyn Fn(Int) -> Int + &>>, t: T }
+
+impl<T> Sheet<T> {
+    fn add(&mut self, deps: &[Int], f: Box<dyn Fn(Int) -> Int + &>) -> usize with Alloc {
+        self.fs.push(f);
+        deps.len()
+    }
+}
+
+fn add1<T>(r: &mut Sheet<T>, f: Box<dyn Fn(Int) -> Int + &>) -> usize with Alloc {
+    let deps: [Int; 1] = [1];
+    r.add(&deps[..], f)
+}
+
+fn main() -> usize with Alloc {
+    let r = Sheet { fs: Buf::new(), t: 0 };
+    let n = add1(&mut r, |x: Int| x +% 1);
+    destroy r;
+    n
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:14:12: error[R-Store]: `add1` may store a borrow of `deps` through parameter `r`, into storage that outlives the call
+-- file main.weir
+// surface-only R-surface-dyn-reach-store ❌ R-Store: `r.add(&deps[..], f)` hands `&mut Sheet` beside a borrow of a local, and `Sheet.fs` holds boxed closures marked `+ &`, which may capture `&` copies, so the callee may leave the borrow there; the message names the field and the fixes (the agent benchmark's `dyn-reach.weir`, r9200, with the marker; decisions 9850, 9955)
+//~ ERROR R-Store @14
+use std::buf::{Buf};
+
+struct Sheet<T: owned> { fs: Buf<Box<dyn Fn(Int) -> Int + &>>, t: T }
+
+impl<T: owned> Sheet<T> {
+    fn add(&mut self, deps: &[Int], f: Box<dyn Fn(Int) -> Int + &>) -> usize with Alloc {
+        self.fs.push(f);
+        deps.len()
+    }
+}
+
+fn add1<T: owned>(r: &mut Sheet<T>, f: Box<dyn Fn(Int) -> Int + &>) -> usize with Alloc {
+    let deps: [Int; 1] = [1];
+    r.add(&deps[..], f)
+}
+
+fn main() -> usize with Alloc {
+    let r = Sheet { fs: Buf::new(), t: 0 };
+    let n = add1(&mut r, |x: Int| x +% 1);
+    destroy r;
+    n
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:14:19: error[R-Store]: `add1` may store a borrow of `deps` through parameter `r`, into storage that outlives the call: what `r` points to holds a borrow only in `Sheet.fs`, whose boxed closures' type is marked `+ &` and so may capture `&` copies, so a borrow of `deps` may be left there; drop the `+ &` if they capture no borrow, declare `deps` where it outlives what `r` points to (a parameter, or a local of the caller), or hand on its contents by value

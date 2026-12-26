@@ -1,0 +1,72 @@
+# A foreign effect a dependency declares is authority the root supplies, not a handler its
+# callers choose, so a `pub fn` naming it is bounded by the depender's ceiling as any other
+# effect is (R-Ceiling, W-Root clause 6, as a Rust `-sys` crate's): a ceiling that leaves it
+# out rejects the function at the item, and one listing it by path accepts the program, whose
+# `main` the interpreter's root hands the dependency's model.
+-- replaces tests/cli.rs deps_ceiling_bounds_a_foreign_effect
+-- file sys/desc.weir
+pub effect Desc {
+    fn close(fd: i32) -> i32;
+}
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+handler DescLib: link for Desc {
+    fn close(fd: i32) {
+        c_close(fd)
+    }
+}
+
+handler DescSim: model for Desc {
+    fn close(fd: i32) {
+        0i32
+    }
+}
+
+pub fn shut(fd: i32) -> i32 with Desc {
+    close(fd)
+}
+-- file sys/weir.pkg
+package sys
+unsafe desc
+-- run cd sys; weir interface --bless desc.weir
+-- out
+wrote desc.iface
+-- err
+warning[S-UnusedVar]: unused variable `fd`; if that is meant, write `_fd`
+  --> desc.weir:14:14
+   |
+14 |     fn close(fd: i32) {
+   |              ^^
+help: write `_fd`
+   |
+14 |     fn close(_fd: i32) {
+   |              +
+
+-- then sys/desc.iface
+«...»
+
+pub fn shut__sys__desc[Desc: Desc__sys__desc](fd: i32) -> i32
+  bound Desc: Desc__sys__desc any
+  scheduling point: Desc not quiet
+-- file app/main.weir
+use sys::desc::{Desc, shut};
+
+fn main() -> Int with Desc {
+    Int::from(shut(3i32))
+}
+-- file app/weir.pkg
+package app
+dep sys path ../sys unsafe with {}
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+../sys/desc.weir:19:1: error[R-Ceiling]: `sys::desc::shut` takes `sys::desc::Desc`, outside the ceiling `with {}` that `weir.pkg` gives dependency `sys`
+weir.pkg:2:1: note: the ceiling of dependency `sys`: widen it here, or narrow the dependency
+-- file app/weir.pkg
+package app
+dep sys path ../sys unsafe with { sys::desc::Desc }
+-- run cd app; weir run --format short main.weir
+-- out
+outcome: value 0
+trace: 

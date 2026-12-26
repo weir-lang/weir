@@ -1,0 +1,102 @@
+# A path from `std` or from a dependency's name loads the module its leading segments name with
+# no `use` (decision 10090; issue 4). From either, a path reaching no module says the root has
+# none so named, and any other out-of-scope module names its `use`, std's where std has one; a
+# rooted path in a file that also declares or imports the root's name is ambiguous, at its first
+# segment (decision 10091).
+-- replaces tests/cli.rs rooted_paths_load_their_module
+-- file env.weir
+fn main() -> usize with Env {
+    std::env::args_len()
+}
+-- run weir check --format short env.weir
+-- out
+ok
+-- fresh
+-- file names.weir
+fn main() -> usize with Env {
+    std::envv::args_len() +% std::f() +% env::args_len()
+}
+-- run weir check --format short names.weir
+-- exit 1
+-- err
+names.weir:2:5: error[S-Name]: the standard library has no module `std::envv`
+names.weir:2:30: error[S-Name]: `std` names the standard library, whose items are each in one of its modules (`std::<module>::<item>`)
+names.weir:2:42: error[S-Name]: no module `env` is in scope here (`use std::env;` brings it in, or write `std::env::…`)
+-- fresh
+-- file main.weir
+use util::{std};
+
+fn main() -> usize with Env {
+    std::env::args_len()
+}
+-- file util.weir
+pub fn std() -> Int {
+    0
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:4:5: error[S-Name]: `std` is ambiguous: this path starts at the standard library, and this module also imports an item `std`; rename that one
+-- file s2/main.weir
+fn main() -> Int {
+    util::sub::seven()
+}
+-- file s2/util/sub.weir
+pub fn seven() -> Int {
+    7
+}
+-- run cd s2; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:2:5: error[S-Name]: no module `util::sub` is in scope here (`use util::sub;` brings it in)
+-- file s3/geometry/area.weir
+pub fn square(side: Int) -> Int with Panic {
+    side * side
+}
+-- file s3/geometry/weir.pkg
+package geometry
+-- run cd s3/geometry; weir interface --bless area.weir
+-- out
+wrote area.iface
+-- then s3/geometry/area.iface
+«...»
+
+pub fn square__geometry__area[Panic: Panic](side: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- file s3/shop/main.weir
+fn main() -> Int with Panic {
+    geo::area::square(3)
+}
+-- file s3/shop/weir.pkg
+package shop
+dep geo path ../geometry with { Panic }
+-- run cd s3/shop; weir run --format short main.weir
+-- out
+outcome: value 9
+trace: 
+-- file s3/shop/main.weir
+fn geo() -> Int {
+    0
+}
+
+fn main() -> Int with Panic {
+    geo::area::square(3) +% geo::nope::f()
+}
+-- run cd s3/shop; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:6:5: error[S-Name]: `geo` is ambiguous: this path starts at dependency `geo`, and this module also declares an item `geo`; rename that one
+main.weir:6:29: error[S-Name]: dependency `geo` has no module `geo::nope`
+-- file s3/shop/main.weir
+fn main() -> Int with Panic {
+    units::convert::cm(2)
+}
+-- file s3/shop/weir.pkg
+package shop
+dep units git https://example.invalid/units rev 0123456789abcdef0123456789abcdef01234567 with { Panic }
+-- run cd s3/shop; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:2:5: error[S-Module]: cannot load module `units::convert`: dependency `units` is not fetched; run `weir fetch`

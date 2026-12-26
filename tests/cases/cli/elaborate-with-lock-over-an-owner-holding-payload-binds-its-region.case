@@ -1,0 +1,45 @@
+# `with_lock`'s callback over a payload holding its home's owner (a pool) binds the mutex's
+# own region, `for<r: region>` (R-Home clause 15), as the payload's home.
+-- replaces tests/cli.rs elaborate_with_lock_over_an_owner_holding_payload_binds_its_region
+-- file lock.weir
+struct Node: forget copy {
+    key: Int,
+}
+
+struct Cache {
+    nodes: Pool<Node>,
+    head: Option<Gen<Node>>,
+}
+
+fn main() -> Int with Alloc, Panic, Lock {
+    let m = mutex(Cache { nodes: pool(), head: None });
+    let n = m.with_lock(|c| {
+        let g = c.nodes.gen_new(Node { key: 7 });
+        c.head = Some(g);
+        g.key
+    });
+    destroy m;
+    n
+}
+-- run weir elaborate lock.weir
+-- out
+struct Node: forget copy {
+    key: Int,
+}
+
+struct Cache: destruct {
+    nodes: Pool[home; Node],
+    head: Option<Gen[home] Node>,
+}
+
+fn main[Alloc: Alloc, Panic: Panic, Lock: Lock]() -> Int {
+    let __b1 = pool[Alloc]();
+    let m: Mutex[Cache[__b1]] = mutex<Cache[__b1]>(Cache { nodes: __b1, head: None<Gen[__b1] Node>() });
+    let n = Lock.with_lock(&m, for<r: region> |c: &mut Cache[r]| -> Int {
+        let g = gen_new(c.nodes, Node { key: 7 });
+        c.head = Some<Gen[r] Node>(g);
+        (*[Panic] g).key
+    });
+    destroy m;
+    n
+}

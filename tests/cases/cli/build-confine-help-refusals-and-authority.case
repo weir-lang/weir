@@ -1,0 +1,94 @@
+# `weir build --confine` (systems.md §26): the help names it; it is refused beside `--tsan` and
+# by every command but `build`; `--emit-llvm` shows C `main` calling `weir_rt_confine` with the
+# authority's bits after `weir_rt_init`, which an unconfined build never calls, and the build's
+# note names what the program holds and what the kernel refuses it.
+-- replaces tests/cli.rs build_confine_help_refusals_and_authority
+-- run cd «root»; weir build --help
+-- out
+weir build: compile a program to a native binary
+
+usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
+                  [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
+                  [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
+                  [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
+                  [--format human|short] <file.w|file.weir>
+
+options:
+  -O[0|1|2|3|s|z]                optimize at clang's level of that name, -O at its -O2; the last one given wins
+  -g                             DWARF line tables, in Weir lines
+  --remarks[=all]                above -O0: each loop the vectorizer met (=all: std's loops too)
+  --target-cpu <cpu>             the CPU to compile for
+  --target-feature +<f>|-<f>,..  target features to turn on or off; repeatable
+  --tsan                         build with ThreadSanitizer
+  --confine                      the kernel refuses what the program's root authority lacks (Linux: seccomp, Landlock)
+  --assume-claims                also hand the optimiser each relation the checker proved (llvm.assume)
+  --check-claims                 test each fact the binary would assume, halting where one is false
+  --link-lib <name>              link the library `lib<name>` for linked externs' symbols; repeatable
+  --emit-llvm                    write the LLVM IR text instead of a binary (stdout without -o)
+  --instances                    print every item's native instance count
+  --cost-report[=json]           print what each function instance costs: frames, allocations, bounds checks, copies
+  --manifest <path>              also write the build's manifest: its root authority, trusted code and options
+  -o <out>                       the output file (default a.out)
+  --format human|short           the diagnostics with their source lines (default), or a line each
+-- fresh
+-- file confine.w
+fn main() -> Int { 0 }
+-- run weir build --confine --tsan confine.w
+-- exit 2
+-- err
+weir: `--confine` and `--tsan` exclude each other: ThreadSanitizer's runtime is not vetted under the confinement's system call filter
+usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
+                  [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
+                  [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
+                  [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
+                  [--format human|short] <file.w|file.weir>
+-- run weir run --confine confine.w
+-- exit 2
+-- err
+weir: `weir run` has no option `--confine`
+usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
+                [--format human|short] <file.w|file.weir> [-- args..]
+-- run weir check --confine confine.w
+-- exit 2
+-- err
+weir: `weir check` has no option `--confine`
+usage: weir check [--lib] [--explain <line>] [--format human|short] <file.w|file.weir>
+       weir check [--lib] --format json <file.w|file.weir>
+-- run weir test --confine confine.w
+-- exit 2
+-- err
+weir: `weir test` has no option `--confine`
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir build --emit-llvm confine.w
+-- out
+«...»
+define «..» @main(«..»
+«...»
+-- run weir build --emit-llvm --confine confine.w
+-- out
+«...»
+define «..» @main(«..»
+«...»
+-- err
+note: --confine: the program holds nothing; refused: network, files, process creation, io_uring, metadata writes
+-- fresh
+-- file confine.weir
+use std::fs::{Blocking, cwd};
+fn main() -> Int with Sys {
+    let n = 0;
+    with Blocking {
+        n = match cwd() { Ok(_) => 1, Err(_) => 2 };
+    };
+    n
+}
+-- run weir build --emit-llvm --confine confine.weir
+-- out
+«...»
+define «..» @main(«..»
+«...»
+-- err
+note: --confine: the program holds files; refused: network, process creation, io_uring, metadata writes

@@ -1,0 +1,61 @@
+# A surface module's `unsafe` forms (a block, an extern's declared row or `link`, an `unsafe
+# portable` assertion) are S-Unsafe at elaboration unless its package's manifest lists the module, which
+# names it by its path under the root; another module of the package stays without it, and
+# with the line the program elaborates to the Core W it means and runs.
+-- replaces tests/cli.rs package_unsafe_is_permitted_per_surface_module
+-- file main.weir
+use sys::raw::{sum};
+fn main() -> u64 with Alloc, Free { sum(3usize) }
+-- file sys/raw.weir
+use std::raw::{alloc_raw, free_raw, ptr_offset, ptr_read, ptr_write};
+pub fn sum(n: usize) -> u64 with Alloc, Free {
+    let p = alloc_raw::<u64>(n);
+    let s = 0u64;
+    unsafe {
+        for i in 0usize..n { ptr_write(ptr_offset(p, i), 3u64) };
+        for i in 0usize..n { s +%= ptr_read(ptr_offset(p, i)) };
+        free_raw(p, n);
+    }
+    s
+}
+extern "C" fn y() -> Int with { block } { 1 }
+struct Cell<T>: destruct unsafe portable(T) { p: Ptr<T> }
+extern "C" fn z(x: i32) -> i32 link "abs" { x }
+-- file weir.pkg
+package app
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+sys/raw.weir:13:26: error[S-Unsafe]: module `app::sys::raw` may not contain an `unsafe portable` assertion: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`
+sys/raw.weir:12:15: error[S-Unsafe]: module `app::sys::raw` may not contain an extern's declared row: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`
+sys/raw.weir:14:15: error[S-Unsafe]: module `app::sys::raw` may not contain an extern's declared row: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`
+sys/raw.weir:5:5: error[S-Unsafe]: module `app::sys::raw` may not contain an `unsafe` block: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`
+-- file weir.pkg
+package app
+unsafe main
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+sys/raw.weir:13:26: error[S-Unsafe]: module `app::sys::raw` may not contain an `unsafe portable` assertion: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`
+sys/raw.weir:12:15: error[S-Unsafe]: module `app::sys::raw` may not contain an extern's declared row: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`
+sys/raw.weir:14:15: error[S-Unsafe]: module `app::sys::raw` may not contain an extern's declared row: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`
+sys/raw.weir:5:5: error[S-Unsafe]: module `app::sys::raw` may not contain an `unsafe` block: its package's weir.pkg permits `unsafe` per module, so add the line `unsafe sys::raw`
+-- file weir.pkg
+package app
+unsafe sys::raw
+-- run weir interface --format short --bless main.weir
+-- out
+wrote sys/raw.iface
+-- then sys/raw.iface
+«...»
+
+pub fn sum__app__sys__raw[Alloc: Alloc, Free: Free](n: usize) -> u64
+  bound Alloc: Alloc any
+  bound Free: Free any
+  aborts: Alloc.alloc
+-- run weir run --format short main.weir
+-- out
+outcome: value 9
+trace: 
+-- err
+sys/raw.weir:13:8: warning[S-UnusedItem]: struct `Cell` is never used: no `pub` item, `main`, test, `const _` or `canon` declaration reaches it

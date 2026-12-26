@@ -1,0 +1,54 @@
+# `--diff` classes each item by what its callers can observe, worst first: a renamed `pub`
+# function is one removed and one added, a changed return type a signature, a declared bound
+# that lost a component and a handler's facts are in no order, `twice` calling its callback
+# last is below its base (R-Migrate pins nothing), a struct's fields are a declaration, and
+# `fill` writing another value moved nothing a caller reads. The three `pub` items and the two
+# structs `kill`'s header reaches, which a caller of the base may no longer check against,
+# make the change breaking, exit 6.
+-- replaces tests/cli.rs interface_diff_classes_each_item
+-- copy tests/cli/interface.w base.w
+-- file cur.w
+// `tests/cli.rs`: `weir interface` prints `interface.iface`, and `--check` against it passes.
+effect Lg { tail op log(m: Str) -> Unit; }
+effect St { tail op peek() -> &Int; once op step() -> Unit; tail op bump() -> Unit; }
+handler L for Lg { tail log(m: Str) { event(m) } }
+handler Counter[l: Lg, al: Alloc](mut n: Int, z: Int) for St {
+    tail peek() { &self.z }
+    tail bump() { self.n = self.n +% 1 }
+    once step() cont k { l.log("s"); let r = resume k(()); l.log("t"); r }
+    finally { l.log("f") }
+}
+handler Hop for Io shared strict { once readable() cont k { migrate(); resume k(()) } }
+pub fn twice[l: Lg](f: fn() -> Unit) -> Unit { l.log("a"); l.log("b"); f() }
+pub fn wait[l: Lg, io: Io migrates]() -> Unit { l.log("p"); io.readable() }
+struct P: forget copy { x: Int, y: Int }
+pub fn fill<r: region>(a: &mut Arena[r]) -> Int { let h = alloc_ref(a, P { x: 5, y: 0 }); h.x }
+struct Cache: destruct { a: Arena, head: Option<Ref[home] P> } drop { let a = self.a; with a { let h = alloc_ref(a, P { x: 1, y: 0 }); () } }
+pub fn kill<r: region>(c: Cache[r]) -> Int { destroy c; 0 }
+fn helper[l: Lg]() -> Unit { l.log("h") }
+pub fn nest[l: Lg](n: &Int) -> Unit { l.log("n") }
+fn main[al: Alloc]() -> Unit {
+    with l = L { twice[l](|| -> Unit { helper[l]() }) };
+    with l = L { with c = Counter[l, al](1, 0) { c.step(); let p = c.peek(); event("v") } };
+    let n = 1;
+    with l = L { nest[l](&n) }
+}
+-- run weir interface --format short --diff base.w cur.w
+-- exit 6
+-- out
+removed   pub fn pause[l: Lg, io: Io]() -> Unit
+signature pub fn kill<r: region>(c: Cache[r]) -> Int
+  was pub fn kill<r: region>(c: Cache[r]) -> Unit
+changed   handler Counter[l: Lg, al: Alloc] for St
+  - finally reads fields n
+changed   pub fn nest[l: Lg](n: &Int) -> Unit
+  - bound l: Lg any inside(n)
+  + bound l: Lg any
+narrowed  pub fn twice[l: Lg](f: fn() -> Unit) -> Unit
+  - callback f: envelope edges {A, S}; pinned: l not portable
+  + callback f: envelope edges {A, S}
+added     pub fn wait[l: Lg, io: Io]() -> Unit
+decl      struct Cache
+decl      struct P
+body      pub fn fill<r: region>(a: &mut Arena[r]) -> Int
+9 items differ from base.w

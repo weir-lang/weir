@@ -1,0 +1,48 @@
+# `ptr_offset(p, 0 -% d)` steps `d` slots back, as native code's `getelementptr` does
+# (decision 12691): an interposing allocator stepping back inside its own block runs under
+# `weir run` as its binary does, where the interpreter used to saturate the offset and report
+# a `raw` violation at slot `usize::MAX`. A step back past the block's start is still met by
+# the access that uses it.
+-- replaces tests/cli.rs ptr_offset_steps_back_by_a_wrapped_offset
+-- file shift.weir
+use std::raw::{layout_new, mem_from_ptr, mem_into_ptr, ptr_offset};
+struct V: forget { x: Int }
+handler Shift for Alloc in up with up: Alloc {
+    fn alloc(l: Layout) {
+        let m = up.alloc(unsafe { layout_new(l.size +% 16, 16) });
+        let p = unsafe { mem_into_ptr(m) };
+        unsafe { mem_from_ptr(ptr_offset(p, 16), l.size) }
+    }
+    fn free(m: Mem) {
+        let q = unsafe { mem_into_ptr(m) };
+        up.free(unsafe { mem_from_ptr(ptr_offset(q, 0 -% 16), 0) })
+    }
+    fn resize(_m: &mut Mem, _l: Layout) {}
+}
+fn main() -> Int with Alloc {
+    with a = Shift {
+        let b = new[a] V { x: 7 };
+        let n = b.x;
+        destroy b;
+        n
+    }
+}
+-- run weir run shift.weir
+-- out
+outcome: value 7
+trace: 
+-- fresh
+-- file before.weir
+use std::raw::{alloc_raw, free_raw, ptr_offset, ptr_read, ptr_write};
+fn main() -> u64 with Alloc {
+    let p = alloc_raw::<u64>(4, 8);
+    unsafe { ptr_write(p, 5u64) };
+    let v = unsafe { ptr_read(ptr_offset(p, 0 -% 1)) };
+    unsafe { free_raw(p, 4) };
+    v
+}
+-- run weir run before.weir
+-- exit 3
+-- out
+violation[raw]: `ptr_read` at slot 18446744073709551615 of a raw allocation of 4 slots at 5:22
+trace: 

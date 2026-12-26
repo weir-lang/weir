@@ -1,0 +1,57 @@
+# A closure literal's row takes `Free` only for a value its body destroys that may free
+# (decision 8433): not for `Int`s, a `String` it borrows from a capture, a `copy` type
+# parameter beside one bounded `drops {Alloc}`, or one bounded `drops {}`; and one `Free`,
+# where the function's row holds `Free` alone.
+-- replaces tests/cli.rs elaborate_closure_row_takes_free_only_when_destroying
+-- file nofree.weir
+use std::string::String;
+fn apply<A, F: Fn(A) -> Int>(f: F, x: A) -> Int with F::E { f.call(x) }
+fn ge<T: drops {}>(t: T) -> Int with Alloc { let b = Box::new(1); apply(|x: T| 5, t) +% *b }
+fn gu<T: drops {Alloc}, U: copy>(t: T, u: U) -> Int with Alloc { apply(|x: U| 5, u) }
+fn main() -> Int with Alloc {
+    let s = String::from_str("ab");
+    apply(|x: Int| x +% 1, 3) +% apply(|x: Int| x +% s.byte_len().wrap::<Int>(), 3) +% ge(4) +% gu(String::from_str("c"), 6)
+}
+-- run weir elaborate nofree.weir
+-- out
+«...»
+-- err
+warning[S-UnusedVar]: unused variable `x`; if that is meant, write `_x`
+ --> nofree.weir:3:74
+  |
+3 | fn ge<T: drops {}>(t: T) -> Int with Alloc { let b = Box::new(1); apply(|x: T| 5, t) +% *b }
+  |                                                                          ^
+help: write `_x`
+  |
+3 | fn ge<T: drops {}>(t: T) -> Int with Alloc { let b = Box::new(1); apply(|_x: T| 5, t) +% *b }
+  |                                                                          +
+
+warning[S-UnusedVar]: unused variable `t`; if that is meant, write `_t`
+ --> nofree.weir:4:34
+  |
+4 | fn gu<T: drops {Alloc}, U: copy>(t: T, u: U) -> Int with Alloc { apply(|x: U| 5, u) }
+  |                                  ^
+help: write `_t`
+  |
+4 | fn gu<T: drops {Alloc}, U: copy>(_t: T, u: U) -> Int with Alloc { apply(|x: U| 5, u) }
+  |                                  +
+
+warning[S-UnusedVar]: unused variable `x`; if that is meant, write `_x`
+ --> nofree.weir:4:73
+  |
+4 | fn gu<T: drops {Alloc}, U: copy>(t: T, u: U) -> Int with Alloc { apply(|x: U| 5, u) }
+  |                                                                         ^
+help: write `_x`
+  |
+4 | fn gu<T: drops {Alloc}, U: copy>(t: T, u: U) -> Int with Alloc { apply(|_x: U| 5, u) }
+  |                                                                         +
+
+-- fresh
+-- file free.weir
+use std::string::String;
+fn apply<A, F: Fn(A) -> Int>(f: F, x: A) -> Int with F::E { f.call(x) }
+fn len(s: String) -> Int with Free { apply(|t: String| t.byte_len().wrap::<Int>(), s) }
+fn main() -> Int with Alloc { len(String::from_str("abc")) }
+-- run weir elaborate free.weir
+-- out
+«...»

@@ -1,0 +1,70 @@
+# The dependency graph's own rules (decision 4106), judged on the manifests whichever files
+# load: a cycle (R-DepCycle), two packages of one declared name (R-DepName), a source holding
+# no package (R-DepSource); `weir fetch` reports them too, and refuses a directory in no
+# package (exit 2).
+-- replaces tests/cli.rs deps_graph_rules
+-- file a/main.weir
+fn main() -> Int {
+    1
+}
+-- file a/weir.pkg
+package a
+dep b path ../b
+-- file b/weir.pkg
+package b
+dep a path ../a
+-- file c/main.weir
+fn main() -> Int {
+    1
+}
+-- file c/weir.pkg
+package c
+dep one path ../g1
+dep two path ../g2
+dep gone path ../nowhere
+-- file g1/weir.pkg
+package geometry
+-- file g2/weir.pkg
+package geometry
+-- run cd a; weir check --format short main.weir
+-- exit 1
+-- err
+../b/weir.pkg:2:1: error[R-DepCycle]: package `a` depends on itself: a → b → a
+-- run cd c; weir check --format short main.weir
+-- exit 1
+-- err
+weir.pkg:4:1: error[R-DepSource]: dependency `gone`: `../nowhere` is not a directory
+../g2/weir.pkg:1:1: error[R-DepName]: package `geometry` at `../g2` and package `geometry` at `../g1` are both in one dependency graph, which holds one package per name
+-- run cd c; weir fetch
+-- exit 1
+-- err
+error[R-DepSource]: dependency `gone`: `../nowhere` is not a directory
+ --> weir.pkg:4:1
+
+error[R-DepName]: package `geometry` at `../g2` and package `geometry` at `../g1` are both in one
+                  dependency graph, which holds one package per name
+ --> ../g2/weir.pkg:1:1
+
+-- run weir fetch
+-- exit 2
+-- err
+weir: no `weir.pkg` in . or above it
+-- file gp/weir.pkg
+package gp
+dep b path ../b
+-- run cd gp; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd gp; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd gp; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m gp
+-- run cd gp; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+7d25a7992e887f24e59074abbaedaa6d7bfd9cd2
+-- file d/weir.pkg
+package d
+dep gp git file://«dir»/gp rev 7d25a7992e887f24e59074abbaedaa6d7bfd9cd2
+-- run cd d; WEIR_HOME=«dir»/cache weir fetch
+-- exit 1
+-- err
+error[R-DepSource]: package `gp` is fetched by git, so its dependency `b` must be a git revision,
+                    not a path
+ --> «dir»/cache/git/7d25a7992e887f24e59074abbaedaa6d7bfd9cd2/weir.pkg:2:1
+

@@ -1,0 +1,75 @@
+# What the surface says where a tuple struct, a `&p` pattern or a loop over an array is
+# misused: each message names the form written, and a field the text does not name is an
+# empty span at its operand (round r15526's mutation pass found each unpinned).
+-- replaces tests/cli.rs tuple_struct_ref_pattern_and_array_loop_messages
+-- copy tests/surface/reject/R-tuple-struct-misuse.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:9:13: error[S-Type]: tuple struct `N` has 2 fields; `N(…)` gives 1
+main.weir:10:13: error[S-Type]: struct `B` names its fields, so its value is written with them: `B { a: … }`
+main.weir:11:9: error[S-Match]: tuple struct `N` has 2 fields; the pattern gives 1
+main.weir:12:13: error[S-Match]: patterns not exhaustive: `N(_, false)` is not covered
+-- copy tests/surface/reject/S-type-array-for-elem-open.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:6:5: error[S-Type]: the element type of this array is not known at the loop, so whether `for x in a` gives each element's value (`copy` elements) or must borrow the array is not decided: write the array's type, `let a: [T; N] = …`
+-- copy tests/surface/reject/R-ref-pattern-refused.weir main.weir
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:10:28: error[S-Type]: an integer pattern where `&u8` is matched
+main.weir:15:15: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a range, a variant, a tuple or a struct (`&x`, `&_`, `&0`, `&Some(x)`, `&(a, b)`), not an array or slice: bind the borrow (`b`) and test what it points to in the arm (`if *b == …`, `match *b { … }`)
+main.weir:18:15: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a range, a variant, a tuple or a struct (`&x`, `&_`, `&0`, `&Some(x)`, `&(a, b)`), not a `Bool`: bind the borrow (`b`) and test what it points to in the arm (`if *b == …`, `match *b { … }`)
+main.weir:21:15: error[S-Match]: `&` takes a name, `_`, a number, a `char`, a range, a variant, a tuple or a struct (`&x`, `&_`, `&0`, `&Some(x)`, `&(a, b)`), not a string: bind the borrow (`b`) and test what it points to in the arm (`if *b == …`, `match *b { … }`)
+main.weir:24:16: error[S-Type]: the pattern `&…` matches a borrow (`&T`, `&mut T`), not `Int`: drop the `&` (in `match &e` the patterns match `e`, which the `match` borrows: a name binds a borrow of its part)
+main.weir:28:16: error[S-Type]: the pattern `&…` matches a borrow (`&T`, `&mut T`), not `N`: drop the `&` (in `match &e` the patterns match `e`, which the `match` borrows: a name binds a borrow of its part)
+-- file main.weir
+fn f<T: copy>(x: T) -> T { let &y = x; y }
+fn main() -> Int { f(3) }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:1:32: error[S-Type]: the pattern `&…` matches a borrow (`&T`, `&mut T`), not `T`: drop the `&` (in `match &e` the patterns match `e`, which the `match` borrows: a name binds a borrow of its part)
+-- file main.weir
+fn main() -> Int { let v = None; match v { Some(&x) => x, None => 0 } }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:1:49: error[S-Type]: the pattern `&…` matches a borrow, and the type matched here is not known: annotate it
+-- file main.weir
+fn main() -> Int { let x = 3; let r = &x; let &&y = r; y }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:1:48: error[S-Type]: the pattern `&…` matches a borrow, and the type matched here is not known: annotate it
+-- file main.weir
+use std::buf::{Buf};
+fn f(b: &mut Buf<u8>, n: usize, m: usize) -> usize with Panic, Alloc {
+    let s: usize = 0;
+    for c in b.chunks_exact(n) { s += c.len() }
+    for d in b.chunks_exact(m) { b.push(1u8); s += d.len() }
+    s
+}
+fn main() -> usize with Panic, Alloc { let b: Buf<u8> = Buf::new(); b.push(1u8); f(&mut b, 1usize, 1usize) }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:5:5: error[R-Escape]: the iterator of the `for` loop at line 5 depends on the shape of `*b` it was borrowed from (its variant or its elements), which a write may have changed
+main.weir:5:52: error[R-Escape]: `d` depends on the shape of `*b` it was borrowed from (its variant or its elements), which a write may have changed
+main.weir:5:52: error[R-Escape]: argument 1 depends on the shape of `*b` it was borrowed from (its variant or its elements), which a write may have changed
+-- file main.weir
+use pm::v::{V, mk};
+fn main() -> Int {
+    let a = V(10, 20);
+    let V(xy, y) = mk();
+    0
+}
+-- file pm/v.weir
+pub struct V(Int, pub Int): copy;
+pub fn mk() -> V { V(1, 2) }
+-- run weir check --format json main.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"main.weir","line":3,"col":15,"end_line":3,"end_col":15},"message":"field `0` of `V` is private to module `pm::v`","notes":[],"chain":[],"fixes":[]},{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"main.weir","line":4,"col":11,"end_line":4,"end_col":11},"message":"field `0` of `V` is private to module `pm::v`","notes":[],"chain":[],"fixes":[]}]}

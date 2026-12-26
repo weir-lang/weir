@@ -1,0 +1,113 @@
+# `weir elaborate --reached` prints what `main` reaches, a program that checks and runs as the
+# whole one does; without a `main` it is a usage error.
+-- replaces tests/cli.rs elaborate_reached_prints_what_main_reaches
+-- file main.weir
+struct Unread {
+    n: Int,
+}
+
+fn idle(u: Unread) -> Int {
+    u.n
+}
+
+fn used(b: Bool) -> Option<Int> {
+    if b { Some(4) } else { None }
+}
+
+fn main() -> Int {
+    used(true) ?? 0
+}
+-- run weir elaborate main.weir
+-- out
+struct Unread: destruct {
+    n: Int,
+}
+
+fn idle(u: Unread) -> Int { u.n }
+
+fn used(b: Bool) -> Option<Int> { if b { Some<Int>(4) } else { None<Int>() } }
+
+fn main() -> Int {
+    match used(true) {
+        Some(__v) => __v,
+        None => 0,
+    }
+}
+-- run weir elaborate --reached main.weir
+-- out
+fn used(b: Bool) -> Option<Int> { if b { Some<Int>(4) } else { None<Int>() } }
+
+fn main() -> Int {
+    match used(true) {
+        Some(__v) => __v,
+        None => 0,
+    }
+}
+-- fresh
+-- file reached.w
+fn used(b: Bool) -> Option<Int> { if b { Some<Int>(4) } else { None<Int>() } }
+
+fn main() -> Int {
+    match used(true) {
+        Some(__v) => __v,
+        None => 0,
+    }
+}
+-- run weir run reached.w
+-- out
+outcome: value 4
+trace: 
+-- fresh
+-- file main.weir
+effect Desc { fn close(fd: i32) -> i32; }
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+handler DescLib: link for Desc { fn close(fd: i32) { c_close(fd) } }
+handler DescSim: model for Desc { fn close(_fd: i32) { 7i32 } }
+fn main() -> i32 with Desc { close(3i32) }
+-- run weir elaborate --reached main.weir
+-- out
+effect Desc {
+    tail op close(fd: i32) -> i32;
+}
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+handler DescLib for Desc link {
+    tail close(fd: i32) { c_close(fd) }
+}
+
+handler DescSim for Desc model {
+    tail close(_fd: i32) { 7i32 }
+}
+
+fn main[Desc: Desc]() -> i32 { Desc.close(3i32) }
+-- fresh
+-- file reached.w
+effect Desc {
+    tail op close(fd: i32) -> i32;
+}
+
+extern "C" fn c_close(fd: i32) -> i32 with {block} link "close";
+
+handler DescLib for Desc link {
+    tail close(fd: i32) { c_close(fd) }
+}
+
+handler DescSim for Desc model {
+    tail close(_fd: i32) { 7i32 }
+}
+
+fn main[Desc: Desc]() -> i32 { Desc.close(3i32) }
+-- run weir run reached.w
+-- out
+outcome: value 7
+trace: 
+-- fresh
+-- file lib.weir
+pub fn f() -> Int {
+    1
+}
+-- run weir elaborate --reached lib.weir
+-- exit 2
+-- err
+`--reached` prints what `main` reaches, and this program has no `main`

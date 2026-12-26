@@ -11,8 +11,8 @@
 # merge moving a std module runs `std_demand`, which any other leaves to the background; a merge
 # changing model/, the checker or a matrix runs `just
 # model-matrices-diff` (whole, or over the matrices it changes), whose failure refuses the landing,
-# and a docs-only one does not; a merge changing src/ checks the wasm playground crate, whose
-# failure refuses the landing, and a docs-only one does not; a branch that moves while it is gated
+# and a docs-only one does not; a merge changing playground/ runs the page's tests, whose
+# failure refuses the landing, and another does not; a branch that moves while it is gated
 # lands as it was and the last line names the move; a good branch lands as a merge commit and `land: ok`.
 # The steps run at once (decisions 10610-10613): every test binary runs, from the landing tree with
 # cargo's environment, though another failed first; a landing killed while the playground check and
@@ -111,8 +111,14 @@ case $1 in
         if grep -rqs SLOW tests; then echo $$ >"$LAND_TEST_SLOW"; sleep 60; fi
         if grep -rqs MOVEME tests; then b=$(git -C "$LAND_TEST_REPO" rev-parse moving); git -C "$LAND_TEST_REPO" update-ref refs/heads/moving "$(git -C "$LAND_TEST_REPO" commit-tree "$b^{tree}" -p "$b" -m later)"; fi
         ! grep -rqs BADCASE tests ;;
-    check) echo "$*" >>"$LAND_TEST_PLAY"; if grep -rqs PLAYWAIT src; then echo $$ >"$LAND_TEST_PLAYPID"; sleep 60; fi; ! grep -rqs BADPLAY src ;;
 esac
+EOF
+# node: the page's tests, which fail on a playground/ file holding BADPLAY and wait on PLAYWAIT.
+cat >"$work/bin/node" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$LAND_TEST_PLAY"
+if grep -rqs PLAYWAIT playground; then echo $$ >"$LAND_TEST_PLAYPID"; sleep 60; fi
+! grep -rqs BADPLAY playground
 EOF
 printf '#!/bin/sh\necho "host: x86_64-land-test"\n' >"$work/bin/rustc"
 # The test binaries, run as cargo runs them or failing: a does what the stub `cargo test` does
@@ -132,7 +138,7 @@ EOF
 cp "$work/bins/a" "$work/bins/b"
 # A sweep left to the background but where a std module moves; it leaves what it was told.
 printf '#!/bin/sh\necho "$WEIR_STD_DEMAND_SINCE" >>"$LAND_TEST_DEMAND"\n' >"$work/bins/std_demand"
-chmod +x "$work/bin/cargo" "$work/bin/rustc" "$work"/bins/*
+chmod +x "$work/bin/cargo" "$work/bin/node" "$work/bin/rustc" "$work"/bins/*
 # `WEIR` set here: the landing must run the matrices on its own build, so the stub fails if it sees it.
 export PATH="$work/bin:$PATH" LAND_TEST_SLOW="$work/slow.pid" LAND_TEST_MATRICES="$work/matrices" LAND_TEST_MUTATION="$work/mutation" LAND_TEST_MODEL="$work/model" LAND_TEST_MMD="$work/mmd" LAND_TEST_PLAY="$work/play" LAND_TEST_REPO="$repo" WEIR=/nonexistent
 export LAND_TEST_BINS="$work/bins" LAND_TEST_PLAYPID="$work/play.pid" LAND_TEST_B_DONE="$work/b.done" LAND_TEST_RAN="$work/ran" LAND_TEST_MDIFF="$work/mdiff" LAND_TEST_DEMAND="$work/demand"
@@ -198,14 +204,14 @@ branch slow 'echo SLOW >>tests/corpus/accept/a.w'
 branch good 'echo "fn h() {}" >>src/lib.rs'
 branch bad-matrix 'mkdir -p tests/matrices/hole && echo pass >tests/matrices/hole/routes.py'
 branch checker 'mkdir -p src/check && echo "fn k() {}" >src/check/k.rs'
-branch bad-play 'echo BADPLAY >>src/lib.rs'
+branch bad-play 'mkdir -p playground && echo BADPLAY >playground/a.mjs'
 branch docs-only 'echo guide >docs/guide'
 branch bad-proof 'mkdir -p model && echo BADPROOF >model/P.lean'
 branch proof 'mkdir -p model && echo "theorem t : True := trivial" >model/T.lean'
 branch mmd-stale 'mkdir -p model && echo MMDSTALE >model/matrix-disagreements.txt'
 branch moving 'echo MOVEME >>tests/corpus/accept/a.w'
 branch concurrent 'echo BINFAIL >tests/a.rs; echo BINDELAY >tests/b.rs'
-branch two 'echo PLAYWAIT >src/two.rs; echo SLOW >tests/two.rs'
+branch two 'mkdir -p playground && echo PLAYWAIT >playground/two.mjs; echo SLOW >tests/two.rs'
 
 land() { local c=0; just land "$1" >"$work/out" 2>&1 || c=$?; echo "$c"; }
 # expect_refused <branch> <exit> <text the last line holds>
@@ -221,7 +227,7 @@ expect_refused() {
 }
 expect_refused bad-case 1 'FAILED: cargo test --profile gate --no-fail-fast'
 expect_refused bad-fmt 1 'FAILED: cargo fmt --check'
-expect_refused bad-play 1 'FAILED: cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown (exit 1; log'
+expect_refused bad-play 1 'FAILED: node --test playground/ (exit 1; log'
 expect_refused stale-bless 1 'tests/cli/inline-hints.elab'
 grep -q 'moved files' "$work/out" || fail "stale-bless: no line names the blessing"
 git branch -q empty master
@@ -276,11 +282,10 @@ grep -q 'landing of slow onto .* was interrupted before its merge reached the ch
 [ ! -e "$LAND_TEST_MMD" ] || fail "good: a branch touching no model, checker or matrix ran \`just model-matrices-diff\`"
 [ ! -e "$LAND_TEST_MUTATION" ] || fail "good: a merge changing src/ ran $(tr '\n' ' ' <"$LAND_TEST_MUTATION")"
 [ "$(git rev-parse refs/weir/mutated)" = "$from" ] || fail "good: refs/weir/mutated moved"
-[ "$(cat "$LAND_TEST_PLAY")" = "check -q --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown" ] || fail "good: a merge changing src/ checked the playground as \`$(cat "$LAND_TEST_PLAY" 2>/dev/null)\`"
-rm -f "$LAND_TEST_PLAY"
+[ ! -e "$LAND_TEST_PLAY" ] || fail "good: a merge changing nothing under playground/ ran the page's tests"
 c=$(land docs-only)
 [ "$c" = 0 ] && [ "$(tail -n1 "$work/out")" = "land: ok" ] || fail "docs-only: exit $c"
-[ ! -e "$LAND_TEST_PLAY" ] || fail "docs-only: a merge changing no src/, std/, Cargo file or playground/ checked the playground"
+[ ! -e "$LAND_TEST_PLAY" ] || fail "docs-only: a merge changing nothing under playground/ ran the page's tests"
 [ ! -e "$LAND_TEST_MODEL" ] || fail "docs-only: a merge changing nothing under model/ ran \`just model\`"
 [ ! -e "$LAND_TEST_MMD" ] || fail "docs-only: a merge changing no model, checker or matrix ran \`just model-matrices-diff\`"
 c=$(land proof)

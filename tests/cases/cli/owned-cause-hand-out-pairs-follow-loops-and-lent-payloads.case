@@ -1,0 +1,113 @@
+# The hand-out's pairs (`Flow::elided_gains`) follow the path: a loop's head keeps those of
+# its back edge for the code after the loop (`t` handed `&y` in a loop names no cause), only
+# of the locals outside the loop (a `continue` past a hand-out of `&w`, `w` the body's own,
+# leaves the next pass's `st(&mut t, &w)` named), and a payload `with_lock` lent its body
+# is the lender's storage after it (no cause of `t` holding `m`). Survivors of the round
+# r15526 mutation pass: `head_join`'s filter and `Flow::rename_into`'s `keep` test.
+-- replaces tests/cli.rs owned_cause_hand_out_pairs_follow_loops_and_lent_payloads
+-- file main.weir
+struct P { k: Int }
+trait Lk { fn lm(&self) -> &Mutex<Option<&P>>; }
+fn put(m: &Mutex<Option<&P>>, v: &P) with Lock { m.with_lock(|o| { *o = Some(v); }) }
+fn gq<U: Lk>(u: &U, v: &P) with Lock { put(u.lm(), v); }
+fn ga<T: Lk>(mk: fn(&P) -> T, n: Int) -> Int with Lock {
+    let z = P { k: 1 };
+    let t = mk(&z);
+    let i = 0;
+    {
+        let y = P { k: 5 };
+        while i < n { gq(&t, &y); i = i +% 1; }
+    }
+    let _u = &t;
+    0
+}
+fn main() -> Int { 0 }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:12:5: error[R-Escape]: `t` holds a borrow of `y`, which ends with this block
+main.weir:12:5: note: `y` ends here
+main.weir:13:15: error[R-Escape]: `t` depends on `y`, which has been moved or destroyed
+main.weir:15:1: error[R-Escape]: `t` depends on `y`, which has been moved or destroyed
+-- file main.weir
+struct P { k: Int }
+trait Lk { fn lm(&self) -> &Mutex<Option<&P>>; }
+fn put(m: &Mutex<Option<&P>>, v: &P) with Lock { m.with_lock(|o| { *o = Some(v); }) }
+fn gq<U: Lk>(u: &U, v: &P) with Lock { put(u.lm(), v); }
+fn st<U>(_u: &mut U, _v: &P) { () }
+fn gb<T: Lk>(t: T, n: Int) -> T with Lock {
+    let i = 0;
+    while i < n {
+        let w = P { k: 5 };
+        i = i +% 1;
+        if i == 2 { gq(&t, &w); continue; }
+        st(&mut t, &w);
+    }
+    t
+}
+fn main() -> Int { 0 }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:11:21: error[R-Store]: this call may store a borrow of `w` into a `Mutex` that a trait op of the bound of `T` hands out, storage that outlives this code
+main.weir:11:21: error[R-Escape]: `t` holds a borrow of `w`, which ends with this block
+main.weir:13:5: note: `w` ends here
+main.weir:12:9: error[R-Escape]: `t` holds a borrow of `w`, which ends with this block; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.weir:13:5: note: `w` ends here
+main.weir:6:12: help: declare `T: Lk + owned`: no value of `T` holds a borrow
+-- file main.weir
+struct P { k: Int }
+trait Lk { fn lm(&self) -> &Mutex<Option<&P>>; }
+fn put(m: &Mutex<Option<&P>>, v: &P) with Lock { m.with_lock(|o| { *o = Some(v); }) }
+fn gq<U: Lk>(u: &U, v: &P) with Lock { put(u.lm(), v); }
+fn gc<T: Lk>(t: T) -> T with Lock {
+    {
+        let m: Mutex<P> = mutex(P { k: 1 });
+        m.with_lock(|o| { gq(&t, &*o); });
+    }
+    t
+}
+fn main() -> Int { 0 }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:8:27: error[R-Store]: this call may store a borrow of `*o` into a `Mutex` that a trait op of the bound of `T` hands out, storage that outlives this code
+main.weir:8:9: error[R-NoReentry]: an argument of `Lock.with_lock` runs inside that op's clause, which holds its receiver, and may enter that instance
+main.weir:8:27: error[R-Escape]: `t` holds a borrow of `*o`, which ends with the lock
+main.weir:8:40: note: `*o` ends here
+-- file main.weir
+struct P { k: Int }
+trait Ls { fn ls(&self) -> &Mutex<Option<Self>>; }
+fn gs<U: Ls>(u: &U, v: U) -> U with Lock { u.ls().with_lock(|_o| 0); v }
+fn g3<U: Ls>(u: &U, v: U, _w: &U) -> U with Lock { u.ls().with_lock(|_o| 0); v }
+fn gc<T: Ls>(t: T, mk: fn(&P) -> T) -> T with Lock {
+    let y = P { k: 2 };
+    {
+        let z = P { k: 1 };
+        let t2 = mk(&z);
+        let _w = g3(&t, mk(&y), &t2);
+    }
+    t
+}
+fn main() -> Int { 0 }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:10:18: error[R-Store]: this call may store a borrow of `y` into a `Mutex` that a trait op of the bound of `T` hands out, storage that outlives this code; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.weir:5:7: note: 5 of the errors reported have this cause: `owned` on `T`, declared here, removes each
+main.weir:5:12: help: declare `T: Ls + owned`: no value of `T` holds a borrow
+main.weir:11:5: error[R-Escape]: `}` ends `t2` and runs drop glue this code cannot see (a type parameter's or a `dyn` box's) on its value, moved out of `t2`, but `t2` may hold a borrow of its own storage, directly or through what it borrows, which that glue could read where `t2` was: borrow a value declared outside `t2`, which outlives it, or hold a handle (`Ref`, `Rc`) and read through it in code, not in glue
+main.weir:10:18: error[R-Escape]: `t` holds a borrow of `z`, which ends with this block; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.weir:11:5: note: `z` ends here
+main.weir:5:7: note: 5 of the errors reported have this cause: `owned` on `T`, declared here, removes each
+main.weir:5:12: help: declare `T: Ls + owned`: no value of `T` holds a borrow
+main.weir:12:5: error[R-Escape]: `t` depends on `t2`, which has been moved or destroyed; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.weir:5:7: note: 5 of the errors reported have this cause: `owned` on `T`, declared here, removes each
+main.weir:5:12: help: declare `T: Ls + owned`: no value of `T` holds a borrow
+main.weir:12:5: error[R-Escape]: the value of this block borrows `y`, which ends with it; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.weir:13:1: note: `y` ends here
+main.weir:5:7: note: 5 of the errors reported have this cause: `owned` on `T`, declared here, removes each
+main.weir:5:12: help: declare `T: Ls + owned`: no value of `T` holds a borrow
+main.weir:10:18: error[R-Store]: `gc` may store a borrow of `t` through parameter `t`, into storage that outlives the call; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.weir:5:7: note: 5 of the errors reported have this cause: `owned` on `T`, declared here, removes each
+main.weir:5:12: help: declare `T: Ls + owned`: no value of `T` holds a borrow

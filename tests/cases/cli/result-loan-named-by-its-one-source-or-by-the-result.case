@@ -1,0 +1,47 @@
+# A call or op result's loan keeps the name of the one loan it refines as it is (`get(&mut m)`
+# is reported as the `&mut m` borrow), and is named by the result where it refines several,
+# the two `&mut` arguments of an op that hands out a borrow of what it was handed
+# (`h.get(&mut q, &mut z)`; `result_loan`, decision 7383). The result covers the storage
+# `q`'s `&mut`s point to, which the callee may reach, so a reborrow through `q.b` ends it.
+-- replaces tests/cli.rs result_loan_named_by_its_one_source_or_by_the_result
+-- file one.w
+fn get(r: &mut &mut Int) -> &mut Int { &mut **r }
+fn main() -> Int {
+    let x = 1;
+    let m = &mut x;
+    let p = get(&mut m);
+    let s = &*m;
+    *p = 5;
+    *s
+}
+-- run weir check --format short one.w
+-- exit 1
+-- err
+one.w:7:6: error[R-Loan]: `p` holds the `&mut m` borrow, which the shared borrow `&*m` ended: a shared borrow and a mutable one of the same place cannot both be used; take `&*m` after the last use of `p`, or read `*m` through `p`
+one.w:5:17: note: the `&mut` borrow is taken here
+one.w:6:13: note: the shared borrow `&*m` is taken here, which ends it
+one.w:8:6: note: the shared borrow `&*m` is used later here
+-- fresh
+-- file two.w
+struct P2: forget { a: &mut Int, b: &mut Int }
+effect Rd { tail op get(p: &mut P2, r: &mut Int) -> &mut Int; }
+handler S for Rd { tail get(p: &mut P2, r: &mut Int) { &mut *p.a } }
+fn main() -> Int {
+    let x = 1;
+    let y = 2;
+    let z = 3;
+    let q = P2 { a: &mut x, b: &mut y };
+    with h = S {
+        let w = h.get(&mut q, &mut z);
+        let w2 = &mut *q.b;
+        *w2 = 1;
+        *w = 5;
+        0
+    }
+}
+-- run weir check --format short two.w
+-- exit 1
+-- err
+two.w:13:10: error[R-Loan]: `w` holds the exclusive loan `h.get(&mut q, &mut z)`, ended by `&mut *q.b`: while a borrow is live, nothing else borrows its place `&mut` or writes it
+two.w:10:17: note: the loan is taken here
+two.w:11:18: note: and ended here

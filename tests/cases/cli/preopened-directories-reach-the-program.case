@@ -1,0 +1,104 @@
+# `weir run --dir <path>:<name>` (R-Path clause 3, decision 4157): the program opens the host
+# directory by its name with `std::fs::preopen`, reads a file beneath it, and a name it was not
+# handed is `ENOENT`; a directory that does not exist, a path that is no directory and a name
+# given twice are the command's misuse (exit 2), before the program runs.
+-- replaces tests/cli.rs preopened_directories_reach_the_program
+-- file d/x.txt (no newline)
+hello
+-- file p.weir
+use std::fs::{Fs, Blocking, preopen};
+
+fn main() -> Int with Sys, Alloc, Panic {
+    let name = [0u8; 4];
+    name.put_str(0, "data");
+    let other = [0u8; 4];
+    other.put_str(0, "none");
+    let path = [0u8; 5];
+    path.put_str(0, "x.txt");
+    with Blocking {
+        let missing = match preopen(&other) {
+            Ok(_) => 0,
+            Err(e) => e.errno().unwrap_or(0),
+        };
+        match preopen(&name) {
+            Ok(d) => {
+                let n = match d.read_all(&path) {
+                    Ok(b) => b.len().wrap::<Int>(),
+                    Err(e) => 0 -% e.errno().unwrap_or(0),
+                };
+                n *% 100 +% missing
+            },
+            Err(e) => 0 -% e.errno().unwrap_or(0),
+        }
+    }
+}
+-- run weir run --dir «dir»/d:data p.weir
+-- out
+outcome: value 502
+trace: 
+-- err
+warning[S-UnusedImport]: unused import `Fs`: the file never names it
+ --> p.weir:1:15
+  |
+1 | use std::fs::{Fs, Blocking, preopen};
+  |               ^^
+help: remove the unused import
+  |
+1 | use std::fs::{Blocking, preopen};
+
+-- run weir run p.weir
+-- out
+outcome: value -2
+trace: 
+-- err
+warning[S-UnusedImport]: unused import `Fs`: the file never names it
+ --> p.weir:1:15
+  |
+1 | use std::fs::{Fs, Blocking, preopen};
+  |               ^^
+help: remove the unused import
+  |
+1 | use std::fs::{Blocking, preopen};
+
+-- run weir run --dir d p.weir
+-- out
+outcome: value -2
+trace: 
+-- err
+warning[S-UnusedImport]: unused import `Fs`: the file never names it
+ --> p.weir:1:15
+  |
+1 | use std::fs::{Fs, Blocking, preopen};
+  |               ^^
+help: remove the unused import
+  |
+1 | use std::fs::{Blocking, preopen};
+
+-- run weir run --dir nowhere:data p.weir
+-- exit 2
+-- err
+weir: `--dir nowhere:data`: nowhere: No such file or directory (os error 2)
+usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
+                [--format human|short] <file.w|file.weir> [-- args..]
+-- run weir run --dir d/x.txt:data p.weir
+-- exit 2
+-- err
+weir: `--dir d/x.txt:data`: d/x.txt is not a directory
+usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
+                [--format human|short] <file.w|file.weir> [-- args..]
+-- run weir run --dir d:data --dir .:data p.weir
+-- exit 2
+-- err
+weir: `--dir` names `data` twice
+usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
+                [--format human|short] <file.w|file.weir> [-- args..]
+-- run weir run --dir :data p.weir
+-- exit 2
+-- err
+weir: `--dir` takes <path>[:<name>], not `:data`
+usage: weir run [--unchecked] [--coins <i>,..] [--explain-path] [--trace-steps]
+                [--max-fuel <n>] [--io-faults <n>] [--weak <n>] [--dir <path>[:<name>]]..
+                [--format human|short] <file.w|file.weir> [-- args..]

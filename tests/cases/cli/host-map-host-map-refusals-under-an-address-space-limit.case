@@ -1,0 +1,70 @@
+# Decisions 14232, 14250, 14251 and 14227: under an 8 GiB `RLIMIT_AS` the 257th live mapping
+# is `EMFILE`, a FIFO is refused without waiting for a writer, a file open for writing is
+# `EAGAIN` (its lease refused), a 64 MiB file maps and a 6 GiB one is `ENOMEM` (its mapping
+# and copy past the limit), each mapping holding the file's bytes.
+-- replaces tests/cli.rs host_map::host_map_refusals_under_an_address_space_limit
+-- file limits.weir
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::string::{print};
+
+// Maps `f` `n` more times, each mapping held while the deeper ones are taken: how many held
+// `f`'s bytes.
+fn deep(dir: &Dir, n: Int) -> Int with Fs, Stdout, Alloc {
+    if n == 0 { return 0 };
+    match dir.map(b"f") {
+        Ok(m) => {
+            let k = deep(dir, n -% 1);
+            let b = m.bytes();
+            if b.len() == 3 && b[0] == 97 && b[2] == 99 { k +% 1 } else { k }
+        },
+        Err(e) => {
+            print(f"refused at depth {n}: {e}\n");
+            0
+        },
+    }
+}
+
+// What `map` answers for `path`.
+fn said(dir: &Dir, what: Str, path: &[u8]) with Fs, Stdout {
+    match dir.map(path) {
+        Ok(_) => print(f"{what}: mapped\n"),
+        Err(e) => print(f"{what}: {e}\n"),
+    }
+}
+
+fn main() -> Int with Sys, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                print(f"mapped {deep(&dir, 300)}\n");
+                said(&dir, "a FIFO", b"q");
+                match dir.create(b"w") {
+                    Ok(w) => {
+                        said(&dir, "open for writing", b"w");
+                        let _ = w.close();
+                    },
+                    Err(_) => print(f"no w\n"),
+                };
+                said(&dir, "64 MiB", b"mid");
+                said(&dir, "6 GiB", b"big");
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+-- file f (no newline)
+abc
+-- run mkfifo q
+-- run truncate -s 64M mid
+-- run truncate -s 6G big
+-- run sh -c 'ulimit -n 1024; ulimit -v 8388608; exec "$WEIR" run limits.weir'
+-- out
+refused at depth 44: Too many open files
+mapped 256
+a FIFO: Operation not supported
+open for writing: Resource temporarily unavailable
+64 MiB: mapped
+6 GiB: Cannot allocate memory
+outcome: value 0
+trace: 

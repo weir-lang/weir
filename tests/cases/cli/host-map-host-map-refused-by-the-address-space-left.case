@@ -1,0 +1,35 @@
+# Decision 14232 for `weir run` under an address-space limit set once the interpreter runs
+# (`prlimit` on its pid at `ready`): its own size and 64 MiB, so a 100 MiB file, under
+# `MAX_MEMORY` and below every other limit, is `ENOMEM` for its mapping and copy. Without the
+# limit read (the room taken as no limit) the copy is made and its allocation fails.
+-- replaces tests/cli.rs host_map::host_map_refused_by_the_address_space_left
+-- file later.weir
+use std::buf::{Buf};
+use std::fs::{Blocking, cwd};
+use std::io::{read_line};
+use std::string::{print};
+
+fn main() -> Int with Sys, Stdin, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                let _ = dir.write_all(b"ready", b"");
+                let line: Buf<u8> = Buf::new();
+                let _ = read_line(&mut line);
+                match dir.map(b"g") {
+                    Ok(m) => print(f"mapped {m.bytes().len()}\n"),
+                    Err(e) => print(f"refused: {e}\n"),
+                };
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+-- run truncate -s 100M g
+-- run mkfifo in
+-- run bash -c '"$WEIR" run later.weir < in & exec 3> in; until [ -e ready ]; do sleep 0.02; done; size=$(sed -n "s/^VmSize:[^0-9]*\([0-9]*\).*/\1/p" /proc/$!/status); prlimit --pid=$! --as=$((size * 1024 + 67108864)); echo go >&3; wait $!'
+-- out
+refused: Cannot allocate memory
+outcome: value 0
+trace: 

@@ -29,7 +29,8 @@ import sys
 READS = {
     # A blessing writes it into the merge (scripts/land_generated.py).
     "docs/corpus.md": "cli selfhost_fmt selfhost_tool std_base",
-    "tests/cli/": "cli fmt fmt_widths lsp selfhost_fmt selfhost_native surface",
+    "tests/cases/": "cases selfhost_tool",
+    "tests/cli/": "cases cli fmt fmt_widths lsp selfhost_fmt selfhost_native surface",
     "tests/cli.rs": "",
     "tests/examples-extra/": "examples fmt fmt_widths generate metamorphic mutate native por roundtrip"
     " selfhost_check selfhost_elab selfhost_fmt selfhost_native steps",
@@ -52,6 +53,7 @@ ALWAYS = {"spec"}
 # Functions of tests/common/ that read paths of `READS` for the suite calling them: the files each
 # reads.
 HELPERS = {
+    "as_they_say": "tests/cases/*",
     "example_files": "tests/examples-extra/*",
     "surface_example_files": "tests/examples-extra/*",
     "repository_files": "tests/**/*.weir",

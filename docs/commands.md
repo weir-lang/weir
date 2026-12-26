@@ -968,6 +968,11 @@ exit 9 4211.
 | `just selfhost [suite…]` | the suites of `selfhost/` (`selfhost_suites`, or the ones named), which a landing runs only where it changes `selfhost/` or those suites, each a sample where the whole takes over ten minutes ([below](#just-background)) |
 | `just selfhost-build <main.weir> <out> [flags]` | a program compiled by the compiler written in Weir (`selfhost/asm.weir`), in seconds: target/selfhost/asm, which `weir build` makes the first time and which makes itself again after a change |
 | `just bootstrap [word…]` | the toolchain written in Weir makes itself: `weir1`, then `weir2` by `weir1` and `weir3` by `weir2`, which must be one file, with no C toolchain ([below](#just-bootstrap)) |
+| `just install-self [dir]` | the `weir` written in Weir, one file, into `~/.local/bin` or `dir`; `just bootstrap` first where the last is older than its sources |
+| `just release-self`, `scripts/release.sh <weir> [dir]` | the self-hosted `weir` for Linux on x86-64 and aarch64, each in a `.tar.gz`, and SHA256SUMS, in target/release-weir; the same commit gives the same bytes; refuses a tree with changes |
+| `scripts/seed.sh <weir> [dir]` | this tree's self-hosted `weir` from an earlier one, with a POSIX shell alone; `SEED_CHECK=0` leaves out its check of its own source |
+| `just lint` | `cargo fmt --check`, clippy and `just harness lint` |
+| `just by=self quick\|rebless\|lint\|selfhost-build` | the recipe by `target/selfhost/weir` with no cargo and no clang (`WEIR_BY=self` for a shell; `scripts/by_self.sh`, whose `$WEIR` names another); the last lines name what still needs the Rust crate and was not done |
 | `just playground` | build the site into playground/web/ (static; [below](#just-playground)) |
 | `just tree-sitter` | the tree-sitter grammar (editors/tree-sitter-weir, `scripts/tree_sitter.py`): `tree-sitter generate`, `tree-sitter test` (its `test/corpus/`), then parse every tracked `.weir` file but spikes/ and the `//~ ERROR S-Parse` cases, and every ` ```weir ` program of docs/tutorial.md and docs/reference.md; each `ERROR` or `MISSING` node is listed as `file:line:col: ERROR` and fails it; last line `tree-sitter: corpus ok; <n> files and <m> doc programs parse …`. Needs the `tree-sitter` CLI (0.25 or later) and a C compiler; not part of `just check` |
 
@@ -1029,7 +1034,7 @@ The gate a stream owes before it hands its branch off (docs/agent/rules.md 38, 4
 In order, each step run whatever an earlier one found: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, every test binary (`cargo test --profile gate --no-fail-fast`), `just quick`;
 with `base`, when model/ changed since it, `just model` then `MODEL_DIFF_PIN=1 just model-diff` (model-diff builds only `kw`, so a proof broken by a changed function shows only here; decision 10030), else `handoff: model/ unchanged since <base>, no model build`;
 with `base`, when src/check/, scripts/matrices.py or tests/matrices/ changed since it, `just matrices` over the justfile's `check_matrices`, the list `just land` runs for a src/check/ change (step `matrices`, failing as `handoff: FAILED (matrices)`; decision 10056), else `handoff: src/check/ and the matrices unchanged since <base>, no matrices`;
-with `base`, when src/, std/, `Cargo.toml`, `Cargo.lock` or playground/ changed since it, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types; step `playground`, failing as `handoff: FAILED (playground)`; decision 10057), else one `no playground check` line.
+with `base`, when playground/ changed since it, `node --test playground/` (step `playground`, failing as `handoff: FAILED (playground)`), else one `no playground check` line.
 No mutation pass, with a base or without: survivors are found by [`just background`](#just-background) on master, after the landing.
 Without `base` one line says neither the model build, the matrices nor the playground check ran: a branch that changes src/ or model/ owes `just handoff <base>`.
 First line `handoff: gating <sha>` (`with uncommitted changes` when the tree is dirty: the result then describes no commit); one `handoff: <step> exit=<n> (log target/handoff/<step>.log)` per step;
@@ -1070,7 +1075,7 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 - `cargo fmt --check`, `python3 scripts/harness.py lint` and `python3 scripts/land_reads.py check` (below), one after the other (a failure of one stops here, before the build);
 - release build (a failure stops here);
 - `just rebless --but-model`, the blessing (below);
-- when it touches `src/`, `std/`, `Cargo.toml`, `Cargo.lock` or `playground/`, `cargo check --release --manifest-path playground/Cargo.toml --target wasm32-unknown-unknown` (the wasm crate builds the CLI's types and no other step compiles it; decision 10057);
+- when it touches `playground/`, `node --test playground/`, the page's own tests;
 - when the merge touches `model/`, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
   Lake's content-addressed cache, one for every checkout, gives each module that any of them built with the same text over the same imports: 228 jobs in 4 s in a new worktree of a proved tip).
   It runs from the end of the seconds-long checks, in a copy of the merge's `model/` (`just model target/proofs/model`), beside the build and model-diff (decision 16408);
@@ -1152,7 +1157,7 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
 - 100000-program sweep;
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
 - AFL smoke;
-- playground smoke (wasm engine = CLI);
+- playground smoke (the page's engine = `weir`, both of selfhost/);
 - native and model differentials.
 
 #### just background
@@ -1309,10 +1314,10 @@ It keeps its per-program results in a `mktemp -d` under `TMPDIR` until it writes
 
 `just bootstrap` (`scripts/bootstrap.py`; docs/selfhosting.md) prints a line a step: wall time, CPU time, peak memory, size and hash. Everything it makes is in target/bootstrap (`out=<dir>` for another).
 
-It copies `std/` and `selfhost/` first, so an edit during the run changes nothing. The Rust `weir` and clang make `asm1`, of `selfhost/asm.weir`; `asm1` makes the runtime's objects and `asm2`, which makes `weir1`. After `asm1`, `PATH` holds only stand-ins for `clang`, `cc`, `ld` and the like that record their caller and fail.
+It copies `std/` and `selfhost/` first, so an edit during the run changes nothing. `target/selfhost/weir`, the last one made, makes `weir1`, and is replaced by the result with its files in it (`weir pack`). With none there, the Rust `weir` and clang make `asm1`, of `selfhost/asm.weir`; `asm1` makes the runtime's objects and `asm2`, which makes `weir1`. After `asm1`, `PATH` holds only stand-ins for `clang`, `cc`, `ld` and the like that record their caller and fail.
 
-- `from=<weir>`: `weir1` by that self-hosted `weir`, with no Rust and no clang;
-- `optimised`: each `weir` builds the next with `-O`, so that the optimiser too is one that it made;
+- `from=<weir>`: `weir1` by that self-hosted `weir`; `rust`: by the Rust one's way, whatever was made last;
+- `plain`: builds without `-O`, which leaves the optimiser out of a difference;
 - `diverse`: a second first `weir`, `llvm1`, by the Rust `weir` and clang alone, which takes far longer; the `llvm2` it makes must be `weir2`;
 - `unchecked`: leaves out `weir2 check selfhost/weir.weir`, the last step;
 - `lines`: builds with `-g`, so that a difference names its line; `rust=<weir>`: that Rust `weir`, built already;
@@ -1327,12 +1332,12 @@ the browser playground under `play/`,
 and std's reference (`weir doc --std`, its `style.css` given the site's fonts) under `std/` (the built parts are ignored by git).
 
 - `just playground-serve` on :8000 (no share Worker: Share falls back to links carrying the program);
-- `just playground-site` the site as it ships, `playground` plus the engine's brotli-11 copy (`weir_playground.wasm.br`, which `playground` removes, so an old copy never outlives its engine; about 30 s) that the Worker serves in the engine's place;
+- `just playground-site` the site as it ships, `playground` plus the engine's brotli-11 copy (`weir.wasm.br`, which `playground` removes, so an old copy never outlives its engine; about 30 s) that the Worker serves in the engine's place;
 - `just playground-dev` on :8000 under `wrangler dev` with the Worker and a local D1 database;
-- `just playground-smoke` engine = CLI (it runs the CLI under `WEIR_DEVICE=sim`; an engine trap is a `TRAP <command> <file>: <panic message>` line, and the file's next request gets a fresh instance);
-- `just playground-self` the toolchain written in Weir as the page's engine, which `play/?engine=weir` takes (`weir_self.wasm`, selfhost/play.weir compiled by selfhost/wasm.weir, beside `std.pack`, std's files); `just playground-self-smoke` judges it against the CLI as `playground-smoke` does the other, counting apart what it says it does not have yet;
+- `just playground-engine` the engine alone, `play/weir.wasm`: selfhost/play.weir compiled by selfhost/wasm.weir, with std in its memory (playground/freeze.mjs);
+- `just playground-smoke` the engine answers what the native `weir` of selfhost/ prints, command by command (under `WEIR_DEVICE=sim`; an engine trap is a `TRAP <command> <file>: …` line, a file with no answer in `WEIR_SMOKE_LIMIT` seconds a `LATE` one). `WEIR=<weir>` compares with another, `WEIR_SMOKE_JOBS` sets the workers, `WEIR_SMOKE_STEP=<n>` takes every nth file;
 - `just playground-test` the page's state, share names and the landing page's build under node (no wasm);
-- `just playground-deploy` applies the share database's migrations, uploads `playground-site` to Cloudflare at <https://weir-lang.org> and `www.` (playground/wrangler.jsonc), then prints the engine's encoding and size as a browser gets it (`br`, about 1.9 MB, when the copy went out);
+- `just playground-deploy` applies the share database's migrations, uploads `playground-site` to Cloudflare at <https://weir-lang.org> and `www.` (playground/wrangler.jsonc), then prints the engine's encoding and size as a browser gets it (`br` when the copy went out);
   it ships the working tree, so deploy from a clean worktree of a commit.
 
 ### Test suites and their environment variables

@@ -1,0 +1,44 @@
+# What the R-Interface and R-Bound fixes write: a missing entry inserted in header order, the
+# entries one blank line apart, as a file of two entries `--bless` wrote, which checks; and
+# the `pub` default an unpublished function's caller needed, declared at its widest.
+-- replaces tests/cli.rs package_fix_texts
+-- file main.w
+effect Lg { tail op log(m: Str) -> Unit; }
+pub fn one(x: Int) -> Int { x }
+pub fn two[l: Lg]() -> Unit { l.log("a") }
+-- file weir.pkg
+package lib
+-- run weir interface --format short --bless main.w
+-- out
+wrote main.iface
+-- then main.iface
+«...»
+
+pub fn one(x: Int) -> Int
+
+pub fn two[l: Lg]() -> Unit
+  bound l: Lg any
+  scheduling point: l not quiet
+-- run weir check --format short --lib main.w
+-- out
+ok
+-- edit main.w
+ pub fn two[l: Lg]() -> Unit { l.log("a") }
++pub fn three() -> Int { 3 }
+-- run weir check --lib --format json main.w
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Interface","rule":"R-Interface","severity":"error","primary":{"file":"main.w","line":4,"col":1,"end_line":4,"end_col":28},"message":"`three` has no entry in `main.iface`; `weir interface --bless main.w` rewrites it","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"publish `three`'s interface in `main.iface`","edits":[{"location":{"file":"main.iface","line":1,"col":1,"end_line":10,"end_col":1},"new_text":"# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is\n# what every caller outside the module is checked against. `weir interface --bless` rewrites it;\n# review its diff with the code's, and a dependency's on every upgrade.\n\npub fn one(x: Int) -> Int\n\npub fn three() -> Int\n\npub fn two[l: Lg]() -> Unit\n  bound l: Lg any\n  scheduling point: l not quiet\n"}]}]}]}
+-- file s2/main.w
+handler Hop for Io shared strict { once readable() cont k { migrate(); resume k(()) } }
+pub fn pause[io: Io]() -> Unit { io.readable() }
+fn main() -> Unit { with io = Hop { pause[io]() } }
+-- file s2/weir.pkg
+package lib
+-- run cd s2; weir check --format short main.w
+-- exit 1
+-- err
+main.w:2:14: error[R-Bound]: `pause` is `pub` with no entry in `main.iface` yet, and its undeclared `io: any` takes the `pub` default, which its callers did not need while it was private: declare `io: Io migrates`
+main.w:2:14: help: declare `io: Io migrates` for `io: Io`
+main.w:1:1: error[R-Interface]: `main.iface` is missing: it commits the interfaces of the file's `pub` item; `weir interface --bless main.w` rewrites it
+main.iface:1:1: help: write `main.iface`

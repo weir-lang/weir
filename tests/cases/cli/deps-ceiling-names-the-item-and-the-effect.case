@@ -1,0 +1,111 @@
+# A dependency is identified by its source; the `dep` line's name is the depender's alias,
+# which its `use` paths start with (decision 4100). A ceiling naming no effect rejects a
+# dependency whose `pub fn` takes `Panic`, at the item, naming the effect and the manifest
+# line (R-Ceiling, decision 4102), and widening it accepts it again; an effect the ceiling
+# includes through `effect Alloc : Free` is admitted.
+-- replaces tests/cli.rs deps_ceiling_names_the_item_and_the_effect
+-- file geometry/area.weir
+pub fn square(side: Int) -> Int with Panic {
+    side * side
+}
+-- file geometry/weir.pkg
+package geometry
+-- run cd geometry; weir interface --bless area.weir
+-- out
+wrote area.iface
+-- then geometry/area.iface
+«...»
+
+pub fn square__geometry__area[Panic: Panic](side: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- file shop/main.weir
+use geo::area::{square};
+
+fn main() -> Int with Panic {
+    square(3)
+}
+-- file shop/weir.pkg
+package shop
+dep geo path ../geometry with {}
+-- run cd shop; weir check --format short main.weir
+-- exit 1
+-- err
+../geometry/area.weir:1:1: error[R-Ceiling]: `geometry::area::square` takes `Panic`, outside the ceiling `with {}` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- run cd shop; weir run --format short main.weir
+-- exit 1
+-- err
+../geometry/area.weir:1:1: error[R-Ceiling]: `geometry::area::square` takes `Panic`, outside the ceiling `with {}` that `weir.pkg` gives dependency `geo`
+weir.pkg:2:1: note: the ceiling of dependency `geo`: widen it here, or narrow the dependency
+-- file shop/weir.pkg
+package shop
+dep geo path ../geometry with { Panic }
+-- run cd shop; weir run --format short main.weir
+-- out
+outcome: value 9
+trace: 
+-- file mem/keep.weir
+pub fn keep(x: Int) -> Int with reserve Free {
+    x
+}
+-- file mem/weir.pkg
+package mem
+-- run cd mem; weir interface --bless keep.weir
+-- out
+wrote keep.iface
+-- then mem/keep.iface
+«...»
+
+pub fn keep__mem__keep[reserve Free: Free](x: Int) -> Int
+  bound Free: Free any
+-- file shop/main.weir
+use mem::keep::{keep};
+
+fn main() -> Int with Alloc {
+    keep(4)
+}
+-- file shop/weir.pkg
+package shop
+dep mem path ../mem with { Alloc }
+-- run cd shop; weir check --format short main.weir
+-- out
+ok
+-- file ext/sys.weir
+extern "C" fn y() -> Int with { block } { 1 }
+
+pub fn poll() -> Int {
+    y()
+}
+-- file ext/weir.pkg
+package ext
+unsafe sys
+-- run cd ext; weir interface --bless sys.weir
+-- out
+wrote sys.iface
+-- then ext/sys.iface
+«...»
+
+pub fn poll__ext__sys() -> Int
+  performs with no capability: block
+-- file shop/main.weir
+use ext::sys::{poll};
+
+fn main() -> Int {
+    poll()
+}
+-- file shop/weir.pkg
+package shop
+dep ext path ../ext unsafe with {}
+-- run cd shop; weir check --format short main.weir
+-- exit 1
+-- err
+../ext/sys.weir:3:1: error[R-Ceiling]: `ext::sys::poll` performs with no capability `block`, outside the ceiling `with {}` that `weir.pkg` gives dependency `ext`
+weir.pkg:2:1: note: the ceiling of dependency `ext`: widen it here, or narrow the dependency
+-- file shop/weir.pkg
+package shop
+dep ext path ../ext unsafe with { block }
+-- run cd shop; weir check --format short main.weir
+-- out
+ok

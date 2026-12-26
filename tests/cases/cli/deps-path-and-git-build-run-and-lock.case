@@ -1,0 +1,131 @@
+# A package depending on a path package and a git package pinned by revision (decisions
+# 4100, 4101): before `weir fetch` the git dependency is not loaded; `weir fetch` clones it
+# into the cache and writes `weir.lock`, after which the program checks and runs. The lock is
+# reproducible (a second fetch, and a fetch into an emptied cache, write the same bytes), and
+# `--locked` accepts it, refuses a manifest naming a revision it does not pin before fetching,
+# and a check refuses a lock that pins another revision (R-Lock). `weir interface` and `weir
+# query` read the dependencies as headers.
+-- replaces tests/cli.rs deps_path_and_git_build_run_and_lock
+-- file units/convert.weir
+pub fn cm(m: Int) -> Int with Panic {
+    m * 100
+}
+-- file units/weir.pkg
+package units
+-- run cd units; weir interface --bless convert.weir
+-- out
+wrote convert.iface
+-- then units/convert.iface
+«...»
+
+pub fn cm__units__convert[Panic: Panic](m: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false init -q
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m units
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+c7aeedb394135fa70097bc47b6390e3319f350ca
+-- file geometry/area.weir
+pub fn square(side: Int) -> Int with Panic {
+    side * side
+}
+-- file geometry/weir.pkg
+package geometry
+-- run cd geometry; weir interface --bless area.weir
+-- out
+wrote area.iface
+-- then geometry/area.iface
+«...»
+
+pub fn square__geometry__area[Panic: Panic](side: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- file shop/main.weir
+use geometry::area::{square};
+use units::convert::{cm};
+
+fn main() -> Int with Panic {
+    square(cm(2))
+}
+-- file shop/weir.pkg
+package shop
+dep geometry path ../geometry with { Panic }
+dep units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca with { Panic }
+-- run cd shop; WEIR_HOME=«dir»/cache weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:2:1: error[S-Module]: cannot load module `units::convert`: dependency `units` is not fetched; run `weir fetch`
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch
+-- out
+fetched units file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca
+wrote weir.lock
+-- then shop/weir.lock
+# weir.lock: the git packages of this package's dependency graph, written by `weir fetch`
+units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca hash sha256:6d912a027ec62ae42733a01ea234f821442a7440982a151251cf34339fabd926
+-- run cd shop; WEIR_HOME=«dir»/cache weir run --format short main.weir
+-- out
+outcome: value 40000
+trace: 
+-- run cd shop; WEIR_HOME=«dir»/cache weir check --format short main.weir
+-- out
+ok
+-- run cd shop; WEIR_HOME=«dir»/cache weir interface --format short main.weir
+-- out
+fn main[Panic: Panic]() -> Int
+  bound Panic: Panic { panic: terminal } any quiet movable forget shared portable row {heap, block, io, halt}
+
+pub fn units::convert::cm[Panic: Panic](m: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+
+pub fn geometry::area::square[Panic: Panic](side: Int) -> Int
+  bound Panic: Panic any
+  aborts: Panic.panic
+  scheduling point: Panic not quiet
+-- run cd shop; WEIR_HOME=«dir»/cache weir query --format short type 5:5 main.weir
+-- out
+Int
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch
+-- out
+cached units file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca
+-- remove cache
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch --locked
+-- out
+fetched units file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca
+-- file units/extra.weir
+pub fn one() -> Int {
+    1
+}
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false add -A
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false commit -q -m extra
+-- run cd units; git -c user.name=weir -c user.email=weir@example.com -c init.defaultBranch=main -c commit.gpgsign=false rev-parse HEAD
+-- out
+d21f83e2632adbb775c12cd1734464f16f6f059c
+-- file shop/weir.pkg
+package shop
+dep geometry path ../geometry with { Panic }
+dep units git file://«dir»/units rev d21f83e2632adbb775c12cd1734464f16f6f059c with { Panic }
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch --locked
+-- exit 6
+-- err
+weir: `weir.lock` does not pin dependency `units` (file://«dir»/units rev d21f83e2632adbb775c12cd1734464f16f6f059c): the manifest changed; run `weir fetch` without `--locked`
+-- run cd shop; WEIR_HOME=«dir»/cache weir fetch
+-- out
+fetched units file://«dir»/units rev d21f83e2632adbb775c12cd1734464f16f6f059c
+wrote weir.lock
+-- then shop/weir.lock
+# weir.lock: the git packages of this package's dependency graph, written by `weir fetch`
+units git file://«dir»/units rev d21f83e2632adbb775c12cd1734464f16f6f059c hash sha256:94c1f0a6ec5f534ea368c2935697ba0c8216248af6eedfe05eadc95498b4b85b
+-- file shop/weir.pkg
+package shop
+dep geometry path ../geometry with { Panic }
+dep units git file://«dir»/units rev c7aeedb394135fa70097bc47b6390e3319f350ca with { Panic }
+-- run cd shop; WEIR_HOME=«dir»/cache weir check --format short main.weir
+-- exit 1
+-- err
+weir.pkg:3:1: error[R-Lock]: dependency `units` at rev c7aeedb394135fa70097bc47b6390e3319f350ca is not pinned in `weir.lock`: run `weir fetch` in ``

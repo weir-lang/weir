@@ -1,0 +1,54 @@
+# A handler's facts (`with_facts`): an abort to a Δ_inst capability and to `self`, each by its
+# own cause; a suspend; a fact the resume envelope holds by; and a clause's loan of a Δ_inst
+# capability's state across a call of its clause parameter, judged in the clause (R-Envelope
+# clause 11), which bounds that capability `shared`.
+-- replaces tests/cli.rs interface_prints_handler_facts
+-- file iface-facts.w
+effect Db { tail op log(m: Str) -> Unit; fallible op query(n: Int) -> Int; linear op wait() -> Unit; tail op peek() -> &Int; }
+effect Tr { fallible op get() -> Int; linear op pause() -> Unit; }
+effect Lk { tail op look(g: fn() -> Unit) -> Unit; once op keep() -> Unit; }
+handler Conn(n: Int) for Db shared { tail log(m: Str) { event(m) } fallible query(n: Int) { n } linear wait() cont k { resume k(()) } tail peek() { &self.n } }
+handler T[db: Db] for Tr shared {
+    fallible get() { if db.query(1) > 0 { abort(1) } else { db.query(2) } }
+    linear pause() cont k { db.wait(); resume k(()) }
+}
+handler L[db: Db, al: Alloc](p: &Int) for Lk {
+    tail look(g: fn() -> Unit) { let p = db.peek(); g(); let q = *p; () }
+    once keep() cont k { let q = self.p; let r = resume k(()); let y = *q; r }
+}
+fn main[al: Alloc]() -> Int {
+    let n = 1;
+    with db = Conn(1) { with t = T[db] { with l = L[db, al](&n) { l.look(|| -> Unit { () }); l.keep(); t.pause(); t.get() } } }
+}
+-- run weir interface iface-facts.w
+-- out
+fn main[al: Alloc]() -> Int
+  bound al: Alloc { alloc: tail } any movable forget shared portable row {heap, block, halt}
+  scheduling point: always
+
+handler Conn for Db
+  answer: R linear
+  resume: {A, S} migrates
+  op peek result borrows the state
+  clauses resume admitting {A, S}
+
+handler L[db: Db, al: Alloc] for Lk
+  bound db: Db shared
+  bound al: Alloc
+  answer: R linear
+  resume: {A, S} migrates
+  clause look: may diverge: db not terminates; scheduling point: db not quiet; holds the loan of db at a scheduling point: db not quiet; row {Db of db}; uses db; enters db; calls g
+  op look pins its callback argument: db not portable
+  clauses: may diverge: db not terminates; scheduling point: db not quiet; holds the loan of db at a scheduling point: db not quiet; row {Db of db}; uses db; enters db; calls g
+  clauses resume admitting {A, S}
+  a nested clause run holds the free of a frame chunk of al across its move: resume not pinned
+  holds what its fields borrow across a migration: resume not pinned
+
+handler T[db: Db] for Tr
+  bound db: Db
+  answer: Int
+  resume: {A, S} migrates
+  clause get: abort to db: db.query wider than tail; abort to self: always; may diverge: db not terminates; scheduling point: db not quiet; holds the loan of db at a scheduling point: db not quiet; row {Db of db}; uses db; enters db
+  clause pause: suspend to db: always; db resumes elsewhere: db resumes elsewhere; may diverge: db not terminates; scheduling point: always; holds the loan of db at a scheduling point: db not quiet; row {Db of db}; uses db; enters db
+  clauses: abort to db: db.query wider than tail; suspend to db: always; db resumes elsewhere: db resumes elsewhere; may diverge: db not terminates; scheduling point: always; holds the loan of db at a scheduling point: db not quiet; row {Db of db}; uses db; enters db
+  clauses resume admitting {A, S}

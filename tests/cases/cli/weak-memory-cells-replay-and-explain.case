@@ -1,0 +1,326 @@
+# The weak model's per-cell rules, each on a two-branch program at `--preemptions 0` (the
+# first branch runs whole, then the second) and `--weak 1`, by its exact outcome counts
+# (core.md §4 *Weak memory*, decisions 15370–15378): an RMW goes right after an older store it
+# reads, one place per store it would read alike (`rmws`), a `compare_exchange` only after one
+# holding its expected value (`cas`); a `Relaxed` RMW is no cell's `SeqCst` store (`rmw_sc`),
+# a `SeqCst` store bounds only `SeqCst` loads (`sc_floor`), and a `SeqCst` load finds the
+# cell's `SeqCst` store by its own stamp, after a store before the fork too (`stamps`,
+# `prefork`); a store alike the latest takes no place (`alike`), one of the same value but
+# another clock does (`released`), stores alike by a fence's clock read alike (`fenced`), and
+# a cell keeps four stores (`history`). A `SeqCst` fence at `--weak 0`, and any other fence,
+# writes no cell, so sleep sets commute it with another thread's atomics (`fence_sc`). A stale
+# read followed by a coin replays by `weir run --coins`, the coin numbered past the weak answer
+# and the weak answer in its own space, each explanation counting the stores it skipped, and a
+# later load or store taking no deviation leaves the explanation as it was.
+-- replaces tests/cli.rs weak_memory_cells_replay_and_explain
+-- file explain.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, Relaxed); atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed) } else { let a = fetch_add(&x, 10, Relaxed); atomic_store(&r, a, Relaxed) } };
+        atomic_load(&r, SeqCst) *% 100 +% atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir run --explain-path --coins w0,w1,w2 explain.w
+-- out
+rare arms: 1
+  #w0 store-order: the store went before 3 later store(s) its thread did not know
+outcome: value 2
+trace: 
+-- file explain.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed); atomic_store(&x, 1, Relaxed) } else { let a = atomic_load(&x, Relaxed); let b = atomic_load(&x, Relaxed); atomic_store(&r, a *% 10 +% b, Relaxed) } };
+        atomic_load(&r, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir run --explain-path --weak 2 --coins w0 explain.w
+-- out
+rare arms: 1
+  #w0 stale-read: the load read the store 1 before the latest
+outcome: value 21
+trace: 
+-- file explain.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed) } else { atomic_store(&x, 5, Relaxed); atomic_store(&x, 6, Relaxed) } };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir run --explain-path --weak 2 --coins w0,w1 explain.w
+-- out
+rare arms: 1
+  #w0 store-order: the store went before 2 later store(s) its thread did not know
+outcome: value 6
+trace: 
+-- fresh
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { fence(Release); atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed); atomic_store(&x, 1, Relaxed) } else { let a = atomic_load(&x, Relaxed); let b = atomic_load(&x, Relaxed); atomic_store(&r, a *% 10 +% b, Relaxed) } };
+        atomic_load(&r, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 3 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 11: 1 paths
+  value 21: 1 paths
+  value 1: 1 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 2, Relaxed) } else { atomic_store(&x, 2, Relaxed) } };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 1 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 1 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 2, Release) } else { atomic_store(&x, 2, Release) } };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 2 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 2 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed); atomic_store(&x, 3, Relaxed); atomic_store(&x, 4, Relaxed); atomic_store(&x, 5, Relaxed) } else { let a = atomic_load(&x, Relaxed); atomic_store(&r, a, Relaxed) } };
+        atomic_load(&r, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 4 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 5: 1 paths
+  value 4: 1 paths
+  value 3: 1 paths
+  value 2: 1 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, Relaxed); atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed) } else { let a = fetch_add(&x, 10, Relaxed); atomic_store(&r, a, Relaxed) } };
+        atomic_load(&r, SeqCst) *% 100 +% atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 3 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 212: 1 paths
+  value 102: 1 paths
+  value 2: 1 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, Relaxed) } else { let v = match compare_exchange(&x, 0, 5, Relaxed, Relaxed) { Ok(o) => o, Err(o) => 10 +% o }; atomic_store(&r, v, Relaxed) } };
+        atomic_load(&r, SeqCst) *% 100 +% atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 2 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 1101: 1 paths
+  value 1: 1 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { let o = fetch_add(&x, 1, Relaxed); () } else { let a = atomic_load(&x, SeqCst); atomic_store(&x, a, Relaxed) } };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 2 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 1: 1 paths
+  value 0: 1 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, SeqCst) } else { let a = atomic_load(&x, Relaxed); atomic_store(&r, a, Relaxed) } };
+        atomic_load(&r, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 2 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 1: 1 paths
+  value 0: 1 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, SeqCst) } else { let a = atomic_load(&x, SeqCst); atomic_store(&r, a, Relaxed) } };
+        atomic_load(&r, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 1 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 1 paths
+-- file cell.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        atomic_store(&x, 5, Relaxed);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 2, SeqCst); atomic_store(&x, 1, Relaxed) } else { let a = atomic_load(&x, SeqCst); atomic_store(&r, a, Relaxed) } };
+        atomic_load(&r, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --preemptions 0 --weak 1 cell.w
+-- out
+paths: 2 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 1: 1 paths
+  value 2: 1 paths
+-- fresh
+-- file fence.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        let y = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                fence(SeqCst);
+                atomic_store(&x, 1, Relaxed);
+                fence(Acquire)
+            } else {
+                let a = atomic_load(&y, Relaxed);
+                atomic_store(&y, a +% 1, Relaxed)
+            }
+        };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir explore --reduction sleep-sets --weak 0 fence.w
+-- out
+paths: «≤7» (all), inconclusive: 0, pruned: «n»
+outcome: every path ends in an outcome
+  value 1: «≤7» paths
+-- fresh
+-- file stale.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads, f: Fatal] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let done = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                atomic_store(&x, 1, Relaxed);
+                atomic_store(&done, 1, Relaxed)
+            } else {
+                if atomic_load(&done, Relaxed) == 1 {
+                    let a = atomic_load(&x, Relaxed);
+                    if coin() { if a == 1 { () } else { f.fatal("stale, then a coin") } } else { () }
+                } else {
+                    ()
+                }
+            }
+        };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads, f: Fatal]() -> Int { with c = C[th, f] { c.run() } }
+-- run weir explore --stop-on-failure --weak 1 stale.w
+-- exit 9
+-- out
+paths: 15 (stopped at failure), inconclusive: 0
+coin: 3,w1
+rare arms: 2
+  #w1 stale-read: the load read the store 1 before the latest
+  #3 coin: coin() answered true
+outcome: halt "stale, then a coin" at 13:57
+trace: fatal:stale, then a coin
+-- run weir run --coins 3,w1 --explain-path stale.w
+-- exit 9
+-- out
+rare arms: 2
+  #w1 stale-read: the load read the store 1 before the latest
+  #3 coin: coin() answered true
+outcome: halt "stale, then a coin" at 13:57
+trace: fatal:stale, then a coin
+-- fresh
+-- file stores.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads] for E shared cross {
+    tail run() {
+        let x = atomic(0);
+        let r = atomic(0);
+        par[th] i in 0..2 { if i == 0 { atomic_store(&x, 1, Relaxed); atomic_store(&x, 2, Relaxed) } else { atomic_store(&x, 5, Relaxed) } };
+        atomic_load(&x, SeqCst)
+    }
+}
+fn main[th: Threads]() -> Int { with c = C[th] { c.run() } }
+-- run weir run --coins w0 --explain-path stores.w
+-- out
+rare arms: 1
+  #w0 store-order: the store went before 1 later store(s) its thread did not know
+outcome: value 2
+trace: 

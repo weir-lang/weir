@@ -1,0 +1,29 @@
+# What drop glue leaves behind its fields is judged at its exit (R-Store clause 13, decisions
+# 13031, 13035), and every field shares `*self`: the report names the field whose referent
+# holds the stored elements' type (`xs`, not `ys`, whose `keep` perform alone is accepted),
+# at that field, and offers no `T: owned`, which `ys`'s type alone would suggest and which
+# would not clear it (review of r13000-keep, W2).
+-- replaces tests/cli.rs glue_self_store_names_the_field_stored_through
+-- file h04.weir
+use std::buf::{Buf};
+struct W { i: Int, m: Mutex<Option<&W>> }
+fn mk(i: Int) -> W { W { i, m: mutex(None) } }
+fn put_w(a: &W, b: &W) with Lock { b.m.with_lock(|p| { *p = Some(a) }) }
+effect Visit<T> { fn visit(a: keep &T); }
+handler VI: shared for Visit<Int> { fn visit(_a: &Int) { () } }
+struct D<T>: destruct { ys: &Buf<T>, xs: &Buf<W> } drop with Visit<T> shared, Lock, Panic { visit(&self.ys[0]); put_w(&self.xs[0], &self.xs[1]) }
+fn main() -> Int with Alloc, Panic, Lock {
+    let xs: Buf<W> = Buf::new();
+    xs.push(mk(4));
+    xs.push(mk(5));
+    let ys: Buf<Int> = Buf::new();
+    ys.push(1);
+    with VI { let d = D { ys: &ys, xs: &xs }; destroy d; };
+    let k = 0;
+    while k < 40 { xs.push(mk(k)); k += 1; }
+    xs[1].m.with_lock(|p| match *p { Some(r) => r.i, None => 0 })
+}
+-- run weir check --format short h04.weir
+-- exit 1
+-- err
+h04.weir:7:38: error[R-ShapeStable]: what the drop glue of `D` stores behind field `xs` borrows into an enum payload of `*self`: no write outside this code would end it when the variant changes

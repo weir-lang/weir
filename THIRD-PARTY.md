@@ -26,6 +26,6 @@ The comparison programs under `bench/` are written for this repository and fetch
 
 ## Site and playground
 
-`playground/web/` holds no third-party JavaScript or CSS: every script and stylesheet there is written for this repository, and its pages load nothing from another origin. `playground/Cargo.toml` depends on the `weir` crate alone.
+`playground/web/` holds no third-party JavaScript or CSS: every script and stylesheet there is written for this repository, and its pages load nothing from another origin.
 
 - **IBM Plex Sans** and **IBM Plex Mono** (SIL Open Font License 1.1, Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"), in `playground/web/fonts/` with their licence (`LICENSE.txt`): eight WOFF2 files exactly as IBM ships them in the npm packages `@ibm/plex-sans` 1.1.0 and `@ibm/plex-mono` 2.5.0 (`fonts/split/woff2/`: the Latin 1 and Pi ranges), unmodified, so they keep their name. The site's pages use them (`fonts.css`); the `weir` binary embeds none of them, and a `weir doc` page names the family and falls back to the system's fonts.

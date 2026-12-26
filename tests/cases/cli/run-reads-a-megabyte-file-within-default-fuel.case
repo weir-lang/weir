@@ -1,0 +1,35 @@
+# `weir run` reads a 1.1 MB file with `Dir::read_all` and drops the result within the
+# default fuel: 64 KiB per `read_at`, each chunk appended in one copy (decision 4504), and the
+# `Buf<u8>`'s drop loop at one unit (decision 4541). Before, the drop alone spent 1.1 M units.
+-- replaces tests/cli.rs run_reads_a_megabyte_file_within_default_fuel
+-- run sh -c 'head -c 1100000 /dev/zero | tr "\0" x > big.bin'
+-- file p.weir
+use std::fs::{Fs, Blocking, cwd};
+
+fn main() -> Int with Sys, Alloc, Panic {
+    let path = [0u8; 7];
+    path.put_str(0, "big.bin");
+    with Blocking {
+        match cwd() {
+            Ok(d) => match d.read_all(&path) {
+                Ok(b) => b.len().wrap::<Int>(),
+                Err(e) => 0 -% e.errno().unwrap_or(0),
+            },
+            Err(e) => 0 -% e.errno().unwrap_or(0),
+        }
+    }
+}
+-- run weir run p.weir
+-- out
+outcome: value 1100000
+trace: 
+-- err
+warning[S-UnusedImport]: unused import `Fs`: the file never names it
+ --> p.weir:1:15
+  |
+1 | use std::fs::{Fs, Blocking, cwd};
+  |               ^^
+help: remove the unused import
+  |
+1 | use std::fs::{Blocking, cwd};
+

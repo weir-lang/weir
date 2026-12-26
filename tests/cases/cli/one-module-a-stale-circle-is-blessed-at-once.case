@@ -1,0 +1,106 @@
+# Modules on a circle of imports with stale entries are blessed by one command, each with the
+# others it needs: neither could be first. The bytes are `--bless`'s, a module of the circle
+# whose entries serve is left alone, and one outside it still refuses.
+-- replaces tests/cli.rs one_module::a_stale_circle_is_blessed_at_once
+-- file base.weir
+pub fn base() -> Int {
+    0
+}
+-- file even.weir
+use base::{base};
+use odd::{odd};
+
+pub fn even(n: Int) -> Int {
+    if n < 1 { 0 } else { odd(n -% 1) }
+}
+
+pub fn zero() -> Int {
+    base()
+}
+-- file odd.weir
+use third::{third};
+
+pub fn odd(n: Int) -> Int {
+    if n < 1 { 0 } else { third(n -% 1) }
+}
+-- file third.weir
+use even::{even};
+
+pub fn third(n: Int) -> Int {
+    if n < 1 { 0 } else { even(n -% 1) }
+}
+-- file weir.pkg
+package ring
+-- run weir interface --bless even.weir
+-- out
+wrote even.iface
+wrote base.iface
+wrote odd.iface
+wrote third.iface
+-- then base.iface
+«...»
+
+pub fn base__ring__base() -> Int
+-- then even.iface
+«...»
+
+pub fn even__ring__even(n: Int) -> Int
+  may diverge
+
+pub fn zero__ring__even() -> Int
+-- then odd.iface
+«...»
+
+pub fn odd__ring__odd(n: Int) -> Int
+  may diverge
+-- then third.iface
+«...»
+
+pub fn third__ring__third(n: Int) -> Int
+  may diverge
+-- remove even.iface
+-- remove odd.iface
+-- remove third.iface
+-- run weir interface --bless --lib odd.weir
+-- out
+wrote odd.iface
+wrote third.iface
+wrote even.iface
+-- then even.iface
+«...»
+
+pub fn even__ring__even(n: Int) -> Int
+  may diverge
+
+pub fn zero__ring__even() -> Int
+-- then odd.iface
+«...»
+
+pub fn odd__ring__odd(n: Int) -> Int
+  may diverge
+-- then third.iface
+«...»
+
+pub fn third__ring__third(n: Int) -> Int
+  may diverge
+-- remove odd.iface
+-- run weir interface --bless --lib even.weir
+-- out
+even.iface is current
+wrote odd.iface
+-- then odd.iface
+«...»
+
+pub fn odd__ring__odd(n: Int) -> Int
+  may diverge
+-- remove base.iface
+-- run weir interface --bless --lib even.weir
+-- exit 1
+-- err
+error[R-Interface]: `base.iface`, which this check reads the module by, is missing
+ --> even.weir:1:1
+  |
+1 | use base::{base};
+  | ^^^^^^^^^^^^^^^^^
+  = `weir interface --bless --lib base.weir` rewrites it
+

@@ -1,0 +1,96 @@
+# A call through a closure-trait bound, `f(x)` or `f.call(x)`, that cannot be made says why
+# (decision 12602): another arity names the bound's, every bound's where a type parameter has
+# several; type arguments are refused; a type parameter with no `Fn` bound is named, `S-Cap` at
+# `.call` and the checker's `W-Type` at `f(x)`; `.call` on a closure value names its call
+# syntax; a parenthesised callee of no callable type is `S-Name`. A Core W call of a value of a
+# type parameter bounded by a trait with a `call` op names that op. Any other local that is no
+# `fn` value keeps the bare message, and one whose type is already an error is not reported.
+-- replaces tests/cli.rs uncallable_values_name_what_is_missing
+-- file uncallable.weir
+fn two<P: Fn(u8, u8) -> u8>(f: P) -> u8 with P::E { f(1) +% f.call(1, 2, 3) }
+fn both<P: Fn(u8, u8) -> u8 + Fn(u8) -> u8 + Fn(u16) + Fn() -> u8>(f: P) -> u8 with P::E { f(1, 2, 3) }
+fn targ<P: Fn(u8) -> u8>(f: P) -> u8 with P::E { f::<u8>(1) }
+fn plain<P: copy>(f: P) -> u8 { f.call(1) }
+fn idc<P: copy>(f: P) -> P { f }
+fn recv<P: copy>(f: P) -> u8 { idc(f).call(1) }
+struct Hold<F: Fn(Int) -> Int> { f: F }
+fn keep<F: Fn(Int) -> Int>(f: F) -> Hold<F> { Hold { f } }
+fn idf<F: Fn(Int) -> Int>(f: F) -> F { f }
+fn tup() -> Int { let n = 1; let t = (&n, 2); (t.0)(5) }
+fn main() -> Int { let add = |x: Int| x; let h = keep(|x| x); add.call(1) +% (h.f)(1, 2) +% (keep(|x| x))(3) +% (idf(|x| x))(1, 2) }
+-- run weir check --format short uncallable.weir
+-- exit 1
+-- err
+uncallable.weir:1:53: error[S-Type]: `f` takes 2 arguments, 1 given: its type `P` has the bound `Fn(u8, u8) -> u8`
+uncallable.weir:1:61: error[S-Type]: `f` takes 2 arguments, 3 given: its type `P` has the bound `Fn(u8, u8) -> u8`
+uncallable.weir:2:92: error[S-Type]: `f` takes 0, 1 or 2 arguments, 3 given: its type `P` has the bounds `Fn(u8, u8) -> u8`, `Fn(u8) -> u8`, `Fn(u16)` and `Fn() -> u8`
+uncallable.weir:3:50: error[S-Type]: `f` takes no type arguments or capabilities: it is called through its type's `Fn` bound
+uncallable.weir:4:33: error[S-Cap]: `f` is not callable: type parameter `P` has no `Fn` bound
+uncallable.weir:6:32: error[S-Cap]: the receiver is not callable: type parameter `P` has no `Fn` bound
+uncallable.weir:10:48: error[S-Name]: callee must be a name, a path, a place holding a `dyn` box or a value whose type has an `Fn` bound
+uncallable.weir:11:63: error[S-Cap]: `add` is a closure value, called as `add(…)`: `call` is the method of a type with an `Fn` bound
+uncallable.weir:11:78: error[S-Type]: `h.f` takes 1 argument, 2 given
+uncallable.weir:11:94: error[S-Name]: callee must be a name, a path, a place holding a `dyn` box or a value whose type has an `Fn` bound
+uncallable.weir:11:113: error[S-Type]: the callee takes 1 argument, 2 given
+-- fresh
+-- file not_callable.weir
+fn one<P: copy>(f: P) -> u8 { f(1) }
+fn main() -> u8 { let x = 1; x(); one(2) }
+-- run weir check --format short not_callable.weir
+-- exit 1
+-- err
+not_callable.weir:1:31: error[S-Type]: `f` is not callable: type parameter `P` has no `Fn` bound
+not_callable.weir:2:30: error[S-Type]: `x` is not callable: its type is `Int`
+-- fresh
+-- file core_call.w
+effect run__P__E {
+    fallible op __row() -> Unit;
+}
+effect Fn1__std__fun__row_run__P__E<Self_, A, R> {
+    fallible op call(__self: &mut Self_, a: A) -> R row {run__P__E};
+}
+fn run<P: canon(Fn1__std__fun__row_run__P__E<Int, Int>)>[__row_P: run__P__E](parse: P) -> Int {
+    parse(1)
+}
+fn main() -> Int { 0 }
+-- run weir check --format short core_call.w
+-- exit 1
+-- err
+core_call.w:8:5: error[W-Type]: `parse` is not callable: a value of type parameter `P` is called through its bound's `call` op
+core_call.w:7:78: error[W-ExplicitDrop]: `parse: P` reaches scope end without an explicit `destroy`
+core_call.w:9:1: note: the scope of `parse` ends here
+core_call.w:7:58: error[R-UnusedCap]: `run` takes capability `__row_P: run__P__E` and never uses it: nothing in its code performs on it, supplies it or captures it, and its signature does not need it
+core_call.w:7:57: help: delete the unused `__row_P: run__P__E`
+-- fresh
+-- file same_arity.weir
+pub fn one<P: Fn(u8) -> u8 + Fn(u16) -> u8>(f: P) -> u8 with P::E { f(1) +% f(-1i8) }
+pub fn two<P: Fn(u8, u8) -> u8 + Fn(u16, u16) -> u8>(f: P) -> u8 with P::E { f(1, 2) }
+pub fn boxed<P: Fn(&mut u8) -> u8 + Fn(&mut u16) -> u8>(f: P, x: &Box<u8>) -> u8 with P::E { f(x) }
+pub fn nope<P: Fn(u8) -> u8 + Fn(u16) -> u8>(f: P) -> u8 with P::E { f(nothing) }
+fn main() -> u8 { 0 }
+-- run weir check --format short same_arity.weir
+-- exit 1
+-- err
+same_arity.weir:1:69: error[S-Type]: the arguments of `f` fit more than one of its type `P`'s bounds of 1 argument, `Fn(u8) -> u8` and `Fn(u16) -> u8`: write their types, as `1u8` for a literal
+same_arity.weir:1:77: error[S-Type]: the arguments of `f` fit none of its type `P`'s bounds of 1 argument, `Fn(u8) -> u8` and `Fn(u16) -> u8`
+same_arity.weir:2:78: error[S-Type]: the arguments of `f` fit more than one of its type `P`'s bounds of 2 arguments, `Fn(u8, u8) -> u8` and `Fn(u16, u16) -> u8`: write their types, as `1u8` for a literal
+same_arity.weir:3:94: error[S-Type]: the arguments of `f` fit none of its type `P`'s bounds of 1 argument, `Fn(&mut u8) -> u8` and `Fn(&mut u16) -> u8`
+same_arity.weir:4:72: error[S-Name]: `nothing` is not in scope
+-- fresh
+-- file own_fn1.weir
+trait Fn1<A, R> { fn call(&mut self, a: A) -> R; }
+pub fn two<P: Fn(u8) -> u8>(f: P) -> u8 { f(1, 2) }
+pub fn targ<P: Fn(u8) -> u8>(f: P) -> u8 { f::<u8>(1) }
+fn main() -> u8 { 0 }
+-- run weir check --format short own_fn1.weir
+-- exit 1
+-- err
+own_fn1.weir:2:43: error[S-Type]: `f` takes 1 argument, 2 given
+own_fn1.weir:3:44: error[S-Type]: `f` takes no type arguments or capabilities: it is called through its type's `Fn` bound
+-- fresh
+-- file error_typed.w
+fn main() -> Int { let x = nope(); x() }
+-- run weir check --format short error_typed.w
+-- exit 1
+-- err
+error_typed.w:1:28: error[W-Name]: unknown function `nope`

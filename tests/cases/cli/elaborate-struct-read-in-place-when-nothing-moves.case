@@ -1,0 +1,127 @@
+# By value, a struct no arm moves a field out of is read in place, not taken apart (decision
+# 4487): an arm binding only a `copy` field, behind a guard or not, copies it out of the
+# struct, which is dropped whole; a variant of a field read in place that a later binder of
+# the whole struct would rebuild if it were taken apart holds its payload in no local
+# (decision 5411), only the slot the payload's glue needs.
+-- replaces tests/cli.rs elaborate_struct_read_in_place_when_nothing_moves
+-- file inplace.weir
+struct D {
+    v: Int,
+} drop {
+    event("drop");
+}
+
+struct P {
+    d: D,
+    n: Int,
+}
+
+fn plain(p: P) -> Int {
+    match p {
+        P { n: 0, .. } => 0,
+        P { n, .. } => n,
+    }
+}
+
+fn guarded(p: P) -> Int {
+    match p {
+        P { n, .. } if n > 0 => n,
+        _ => 0,
+    }
+}
+
+enum U {
+    H(D, Int),
+    N,
+}
+
+struct G {
+    u: U,
+    n: Int,
+} drop {
+    event("g");
+}
+
+fn glued(g: G) -> Int {
+    match g {
+        G { u: N, .. } => 0,
+        whole => whole.n,
+    }
+}
+
+fn main() -> Int {
+    plain(P { d: D { v: 1 }, n: 3 }) +% guarded(P { d: D { v: 1 }, n: 4 }) +% glued(G { u: N, n: 6 })
+}
+-- run weir elaborate inplace.weir
+-- out
+struct D: destruct {
+    v: Int,
+} drop {
+    event("drop");
+}
+
+struct P: destruct {
+    d: D,
+    n: Int,
+}
+
+fn plain(p: P) -> Int {
+    {
+        let __p1 = p;
+        let __t1 = if __p1.n == 0 { 0 } else {
+            {
+                let n = __p1.n;
+                n
+            }
+        };
+        destroy __p1;
+        __t1
+    }
+}
+
+fn guarded(p: P) -> Int {
+    {
+        let __p1 = p;
+        let __t1 = {
+            let n__p2 = __p1.n;
+            if n__p2 > 0 { n__p2 } else { 0 }
+        };
+        destroy __p1;
+        __t1
+    }
+}
+
+enum U: destruct {
+    H(D, Int),
+    N,
+}
+
+struct G: destruct {
+    u: U,
+    n: Int,
+} drop {
+    event("g");
+}
+
+fn glued(g: G) -> Int {
+    {
+        let __p1 = g;
+        match &__p1.u {
+            H(__w2, _) => {
+                let whole = __p1;
+                let __t1 = whole.n;
+                destroy whole;
+                __t1
+            },
+            N => {
+                let __t2 = 0;
+                destroy __p1;
+                __t2
+            },
+        }
+    }
+}
+
+fn main() -> Int {
+    plain(P { d: D { v: 1 }, n: 3 }) +% guarded(P { d: D { v: 1 }, n: 4 }) +% glued(G { u: (N), n: 6 })
+}

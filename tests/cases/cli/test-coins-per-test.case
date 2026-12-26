@@ -1,0 +1,155 @@
+# `weir test --coins <test>=<path>` (decision 2060) replays that test on the path given, as
+# `weir run --coins` does `main`; every other test keeps its default path. A name that is no
+# test, a malformed path (the old `true`/`false` items, an item that is no plain decimal,
+# indices out of order or repeated in either space: decisions 4520, 4592), a test named twice
+# and `--explore` with it exit 2 and run nothing.
+-- replaces tests/cli.rs test_coins_per_test
+-- file tests.weir
+use std::time::{Clock};
+use std::rand::{Random};
+use std::sim::{Draws, world};
+
+fn backoff(tries: Int) -> Int with Clock, Random, Panic {
+    let waited = 0;
+    let i = 0;
+    while i < tries {
+        waited += Random.next() % 4;
+        i += 1;
+    };
+    Clock.now() + waited
+}
+
+#[test]
+fn backoff_waits_four() with Alloc, Panic {
+    let t = world(1000, Draws::Seed(42), || backoff(3));
+    if t != 1004 { Panic.panic("backoff") }
+}
+
+#[test]
+fn halts() with Panic {
+    event("before");
+    Panic.panic("boom")
+}
+
+#[test]
+fn unwinds() with Throw<Str> {
+    Throw.throw("thrown")
+}
+
+#[test]
+fn spins() {
+    loop {}
+}
+
+#[test]
+fn flips() with Panic {
+    if coin() { Panic.panic("heads") }
+}
+-- run weir test --coins flips=0 tests.weir
+-- exit 9
+-- out
+test backoff_waits_four: ok
+test halts: FAILED
+  outcome: halt "boom" at 24:5
+  trace: before, fatal:boom
+test unwinds: FAILED
+  outcome: unwind "thrown"
+  trace: 
+test spins: FAILED
+  outcome: inconclusive (fuel limit exhausted: per-run limit 1000000; raise it with `--max-fuel <n>`, or run it compiled, with no fuel: `weir test --native`)
+  trace: 
+test flips: FAILED
+  outcome: halt "heads" at 39:17
+  trace: fatal:heads
+5 tests: 1 passed, 4 failed
+-- run weir test --coins 'flips=(none)' tests.weir
+-- exit 9
+-- out
+test backoff_waits_four: ok
+test halts: FAILED
+  outcome: halt "boom" at 24:5
+  trace: before, fatal:boom
+test unwinds: FAILED
+  outcome: unwind "thrown"
+  trace: 
+test spins: FAILED
+  outcome: inconclusive (fuel limit exhausted: per-run limit 1000000; raise it with `--max-fuel <n>`, or run it compiled, with no fuel: `weir test --native`)
+  trace: 
+test flips: ok
+5 tests: 2 passed, 3 failed
+-- run weir test --coins nope=0 tests.weir
+-- exit 2
+-- err
+weir: `--coins` names `nope`, which is no test of the program
+-- run weir test --coins 0 tests.weir
+-- exit 2
+-- err
+weir: `--coins` takes `<test>=<path>`, not `0`
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir test --coins flips=yes tests.weir
+-- exit 2
+-- err
+weir: `--coins` takes the increasing indices of the `true` answers (`7,13`), each pause's after a `p` (`p0`), not `yes`
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir test --coins flips=true tests.weir
+-- exit 2
+-- err
+weir: `--coins` takes the increasing indices of the `true` answers (`7,13`), each pause's after a `p` (`p0`), not `true`
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir test --coins flips=2,1 tests.weir
+-- exit 2
+-- err
+weir: `--coins` takes the increasing indices of the `true` answers (`7,13`), each pause's after a `p` (`p0`), not `1`
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir test --coins flips=1,1 tests.weir
+-- exit 2
+-- err
+weir: `--coins` takes the increasing indices of the `true` answers (`7,13`), each pause's after a `p` (`p0`), not `1`
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir test --coins flips=+1 tests.weir
+-- exit 2
+-- err
+weir: `--coins` takes the increasing indices of the `true` answers (`7,13`), each pause's after a `p` (`p0`), not `+1`
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir test --coins flips=0,p1,p1 tests.weir
+-- exit 2
+-- err
+weir: `--coins` takes the increasing indices of the `true` answers (`7,13`), each pause's after a `p` (`p0`), not `p1`
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir test --coins flips=0 --coins 'flips=(none)' tests.weir
+-- exit 2
+-- err
+weir: `--coins` names test `flips` twice
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]
+-- run weir test --explore --coins flips=0 tests.weir
+-- exit 2
+-- err
+weir: `--explore` and `--coins` exclude each other
+usage: weir test [--explore | --native] [--max-paths <n>] [--max-fuel <n>]
+                 [--total-fuel <n>] [--jobs <n>] [--weak <n>] [--coins <test>=<i>,..]..
+                 [--filter <text>].. [--dir <path>[:<name>]].. [--format human|short]
+                 [<file.w|file.weir|dir>] [-- args..]

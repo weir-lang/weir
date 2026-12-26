@@ -1,0 +1,288 @@
+# A local or parameter named like an item reaches nothing: a clean test runs beside a broken
+# `fn x` though a function it calls binds `x`, and beside a broken `fn k` though std's
+# `assert_eq` reaches code binding `k`. A variable no local binds still names an item: a unit
+# variant reaches its enum, and so the drop body of a type another variant holds. Every
+# `not run` line names a printed error.
+-- replaces tests/cli.rs test_a_local_named_like_a_broken_item_reaches_nothing
+-- file local.weir
+fn x() -> Int {
+    let y: Int = true;
+    y
+}
+
+fn fine() -> Int {
+    let x = 3;
+    x
+}
+
+#[test]
+fn clean() {
+    let n = fine();
+}
+-- run weir test --format short local.weir
+-- exit 1
+-- out
+test clean: ok
+1 tests: 1 passed, 0 failed
+-- err
+local.weir:2:18: error[W-Type]: expected `Int`, found `Bool`
+local.weir:13:9: warning[S-UnusedVar]: unused variable `n`; if that is meant, write `_n`
+local.weir:13:9: help: write `_n`
+-- fresh
+-- file std_local.weir
+use std::test::{assert_eq};
+
+fn k() -> Int {
+    let y: Int = true;
+    y
+}
+
+#[test]
+fn adds() with Panic, Free {
+    assert_eq(1 + 2, 3);
+}
+-- run weir test --format short std_local.weir
+-- exit 1
+-- out
+test adds: ok
+1 tests: 1 passed, 0 failed
+-- err
+std_local.weir:4:18: error[W-Type]: expected `Int`, found `Bool`
+-- fresh
+-- file variant.weir
+struct D {
+    v: Int,
+} drop {
+    let x: Int = true;
+}
+
+enum E {
+    A,
+    B(D),
+}
+
+#[test]
+fn names_a_variant() {
+    let e = E::A;
+}
+-- run weir test variant.weir
+-- exit 1
+-- out
+test names_a_variant: not run: it reaches `D`, which has an error: W-Type at variant.weir:4:18
+1 tests: 0 passed, 0 failed, 1 not run
+-- err
+warning[S-UnusedVar]: unused variable `x`; if that is meant, write `_x`
+ --> variant.weir:4:9
+  |
+4 |     let x: Int = true;
+  |         ^
+help: write `_x`
+  |
+4 |     let _x: Int = true;
+  |         +
+
+error[W-Type]: expected `Int`, found `Bool`
+ --> variant.weir:4:18
+  |
+4 |     let x: Int = true;
+  |                  ^^^^
+
+warning[S-UnusedVar]: unused variable `e`; if that is meant, write `_e`
+  --> variant.weir:14:9
+   |
+14 |     let e = E::A;
+   |         ^
+help: write `_e`
+   |
+14 |     let _e = E::A;
+   |         +
+
+-- fresh
+-- copy tests/selfhost_tool/testing/reaches.weir reaches.weir
+-- run weir test reaches.weir
+-- exit 1
+-- out
+test direct: not run: it reaches `broken`, which has an error: W-Type at reaches.weir:34:18
+test through_two_calls: not run: it reaches `broken`, which has an error: W-Type at reaches.weir:34:18
+test through_a_clause: not run: it reaches `Bad`, which has an error: W-Type at reaches.weir:7:22
+test through_an_impl: not run: it reaches `impl Size for P`, which has an error: W-Type at reaches.weir:22:22
+test through_a_drop: not run: it reaches `D`, which has an error: W-Type at reaches.weir:30:18
+test clean: ok
+6 tests: 1 passed, 0 failed, 5 not run
+-- err
+«...»
+  --> reaches.weir:30:9
+«...»
+error[W-Type]: expected `Int`, found `Bool`
+  --> reaches.weir:34:18
+«...»
+error[W-Type]: expected `Int`, found `Bool`
+ --> reaches.weir:7:22
+«...»
+error[W-Type]: expected `Int`, found `Bool`
+  --> reaches.weir:22:22
+«...»
+error[W-Type]: expected `Int`, found `Bool`
+  --> reaches.weir:30:18
+«...»
+  --> reaches.weir:60:9
+«...»
+  --> reaches.weir:65:9
+«...»
+  --> reaches.weir:71:13
+«...»
+  --> reaches.weir:78:9
+«...»
+  --> reaches.weir:83:9
+«...»
+  --> reaches.weir:88:9
+«...»
+-- run weir check --lib --format json reaches.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"reaches.weir","line":30,"col":9,"end_line":30,"end_col":10},"message":"unused variable `x`; if that is meant, write `_x`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_x`","edits":[{"location":{"file":"reaches.weir","line":30,"col":9,"end_line":30,"end_col":9},"new_text":"_"}]}]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"reaches.weir","line":34,"col":18,"end_line":34,"end_col":22},"message":"expected `Int`, found `Bool`","notes":[],"chain":[],"fixes":[]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"reaches.weir","line":7,"col":22,"end_line":7,"end_col":26},"message":"expected `Int`, found `Bool`","notes":[],"chain":[],"fixes":[]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"reaches.weir","line":22,"col":22,"end_line":22,"end_col":26},"message":"expected `Int`, found `Bool`","notes":[],"chain":[],"fixes":[]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"reaches.weir","line":30,"col":18,"end_line":30,"end_col":22},"message":"expected `Int`, found `Bool`","notes":[],"chain":[],"fixes":[]},{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"reaches.weir","line":60,"col":9,"end_line":60,"end_col":10},"message":"unused variable `a`; if that is meant, write `_a`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_a`","edits":[{"location":{"file":"reaches.weir","line":60,"col":9,"end_line":60,"end_col":9},"new_text":"_"}]}]},{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"reaches.weir","line":65,"col":9,"end_line":65,"end_col":10},"message":"unused variable `a`; if that is meant, write `_a`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_a`","edits":[{"location":{"file":"reaches.weir","line":65,"col":9,"end_line":65,"end_col":9},"new_text":"_"}]}]},{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"reaches.weir","line":71,"col":13,"end_line":71,"end_col":14},"message":"unused variable `v`; if that is meant, write `_v`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_v`","edits":[{"location":{"file":"reaches.weir","line":71,"col":13,"end_line":71,"end_col":13},"new_text":"_"}]}]},{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"reaches.weir","line":78,"col":9,"end_line":78,"end_col":10},"message":"unused variable `n`; if that is meant, write `_n`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_n`","edits":[{"location":{"file":"reaches.weir","line":78,"col":9,"end_line":78,"end_col":9},"new_text":"_"}]}]},{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"reaches.weir","line":83,"col":9,"end_line":83,"end_col":10},"message":"unused variable `d`; if that is meant, write `_d`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_d`","edits":[{"location":{"file":"reaches.weir","line":83,"col":9,"end_line":83,"end_col":9},"new_text":"_"}]}]},{"code":"S-UnusedVar","rule":"S-UnusedVar","severity":"warning","primary":{"file":"reaches.weir","line":88,"col":9,"end_line":88,"end_col":10},"message":"unused variable `n`; if that is meant, write `_n`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `_n`","edits":[{"location":{"file":"reaches.weir","line":88,"col":9,"end_line":88,"end_col":9},"new_text":"_"}]}]}]}
+-- fresh
+-- file assoc.weir
+use std::test::{assert_eq};
+
+trait Named {
+    const N: Int = 1;
+}
+
+struct S {
+    v: Int,
+}
+
+impl Named for S {}
+
+impl S {
+    const N: Int = helper();
+}
+
+fn helper() -> Int {
+    nosuch();
+    2
+}
+
+#[test]
+fn reads_n() with Panic, Free {
+    assert_eq(S::N, 1);
+}
+-- run weir test assoc.weir
+-- exit 1
+-- out
+test reads_n: not run: the errors above removed declarations, so a name may resolve to another item
+1 tests: 0 passed, 0 failed, 1 not run
+-- err
+error[S-Name]: unknown function `nosuch`
+  --> assoc.weir:18:5
+   |
+18 |     nosuch();
+   |     ^^^^^^
+
+-- run weir check --lib --format json assoc.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"assoc.weir","line":18,"col":5,"end_line":18,"end_col":11},"message":"unknown function `nosuch`","notes":[],"chain":[],"fixes":[]}]}
+-- fresh
+-- file meth.weir
+use std::test::{assert_eq};
+
+trait Kind {
+    fn kind(&self) -> Int;
+}
+
+struct S: copy {
+    v: Int,
+}
+
+impl Kind for S {
+    fn kind(&self) -> Int {
+        1
+    }
+}
+
+impl S {
+    const LIMIT: Int = limit();
+
+    fn kind(&self) -> Int {
+        2
+    }
+}
+
+fn limit() -> Int {
+    nosuch();
+    8
+}
+
+#[test]
+fn which() with Panic, Free {
+    let s = S { v: 0 };
+    assert_eq(s.kind(), 1);
+}
+-- run weir test meth.weir
+-- exit 1
+-- out
+test which: not run: the errors above removed declarations, so a name may resolve to another item
+1 tests: 0 passed, 0 failed, 1 not run
+-- err
+error[S-Name]: unknown function `nosuch`
+  --> meth.weir:26:5
+   |
+26 |     nosuch();
+   |     ^^^^^^
+
+-- run weir check --lib --format json meth.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"meth.weir","line":26,"col":5,"end_line":26,"end_col":11},"message":"unknown function `nosuch`","notes":[],"chain":[],"fixes":[]}]}
+-- fresh
+-- file builtin.weir
+use std::test::{assert_eq};
+
+const K: Int = kvalue();
+
+fn kvalue() -> Int {
+    nosuch();
+    1
+}
+
+trait Size {
+    fn size(&self) -> Int;
+}
+
+struct P {
+    v: Int,
+}
+
+impl Size for P {
+    fn size(&self) -> Int {
+        self.v *% K
+    }
+}
+
+fn choice(n: Int) -> Int {
+    let p = P { v: n };
+    p.size() *% 4
+}
+
+#[test]
+fn chooses() with Panic, Free {
+    assert_eq(choice(3), 0);
+}
+-- run weir test builtin.weir
+-- exit 1
+-- out
+test chooses: not run: the errors above removed declarations, so a name may resolve to another item
+1 tests: 0 passed, 0 failed, 1 not run
+-- err
+error[S-Name]: unknown function `nosuch`
+ --> builtin.weir:6:5
+  |
+6 |     nosuch();
+  |     ^^^^^^
+
+-- run weir check --lib --format json builtin.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"builtin.weir","line":6,"col":5,"end_line":6,"end_col":11},"message":"unknown function `nosuch`","notes":[],"chain":[],"fixes":[]}]}

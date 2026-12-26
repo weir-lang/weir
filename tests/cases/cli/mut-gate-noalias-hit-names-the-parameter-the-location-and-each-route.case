@@ -1,0 +1,50 @@
+# A `noalias` hit's message (core.md §8.24, decision 7973): the function, how its parameter is
+# marked, the location by kind (a local, a field, a byte, handler state, a raw slot) and how
+# each route had touched it when the hit was noted (read, written, or both), at the access
+# that made it one. The corpus checks the monitor's name only.
+-- replaces tests/cli.rs mut_gate::noalias_hit_names_the_parameter_the_location_and_each_route
+-- file cell.w
+fn g(a: &mut Int, f: fn() -> Unit) -> Int { let k = *a; *a = k +% 1; f(); *a }
+fn main() -> Int { let n = 0; let a = &mut n; let b = a; g(a, || -> Unit { *b = 2 }) }
+-- run weir run --unchecked cell.w
+-- exit 3
+-- out
+violation[noalias]: `g`'s noalias parameter `a`: `n` was read and written through it and written through another route during the call at 2:76
+trace: 
+-- fresh
+-- file field.w
+struct P: forget { v: Int, w: Int }
+fn g(a: &P, f: fn() -> Unit) -> Int { let k = (*a).v; f(); k }
+fn main() -> Int { let s = P { v: 0, w: 0 }; let b = &mut s; g(&s, || -> Unit { (*b).v = 2 }) }
+-- run weir run --unchecked field.w
+-- exit 3
+-- out
+violation[noalias]: `g`'s noalias readonly parameter `a`: field 0 of a `P` was read through it and written through another route during the call at 3:82
+trace: 
+-- fresh
+-- file byte.w
+fn g(a: &mut Array[4] u8, f: fn() -> Int) -> Int { byte_set(array_view_mut(a), 0usize, 1u8); f() }
+fn main() -> Int { let k: Array[4] u8 = array_repeat(0u8, 4); let a = &mut k; let b = a; g(a, || -> Int { from<u8, Int>(byte_at(array_view(&*b), 0usize)) }) }
+-- run weir run --unchecked byte.w
+-- exit 3
+-- out
+violation[noalias]: `g`'s noalias parameter `a`: byte 0 of a byte buffer was written through it and read through another route during the call at 2:121
+trace: 
+-- fresh
+-- file state.w
+effect E { tail op run() -> Int; }
+fn g(a: &mut Int, f: fn() -> Unit) -> Int { f(); *a = 1; 0 }
+handler H(mut k: Int) for E { tail run() { let a = &mut self.k; let b = a; g(a, || -> Unit { *b = *b +% 1 }) } }
+fn main() -> Int { with e = H(0) { e.run() } }
+-- run weir run --unchecked state.w
+-- exit 3
+-- out
+violation[noalias]: `g`'s noalias parameter `a`: handler state was written through it and read and written through another route during the call at 2:50
+trace: 
+-- fresh
+-- copy tests/corpus/reject/R-noalias-raw-slot.w raw.w
+-- run weir run --unchecked raw.w
+-- exit 3
+-- out
+violation[noalias]: `g`'s noalias parameter `a`: a raw slot was written through it and written through another route during the call at 6:30
+trace: 

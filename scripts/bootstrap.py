@@ -1,28 +1,33 @@
 #!/usr/bin/env python3
 """The toolchain written in Weir makes itself (docs/selfhosting.md): `just bootstrap [word…]`.
 
-    just bootstrap                  the Rust weir and clang make selfhost/asm.weir, which makes itself and
+    just bootstrap                  the last weir it made, or one of a release that is put there, makes
                                     weir1; weir1 makes weir2, and weir2 makes weir3
-    just bootstrap from=<weir>      weir1 by that earlier self-hosted weir, so no Rust and no clang
+    just bootstrap from=<weir>      weir1 by that earlier self-hosted weir
+    just bootstrap rust             weir1 with no earlier one, which is also what it does where there is
+                                    none: the Rust weir and clang make selfhost/asm.weir, which makes
+                                    itself and weir1 (rust=<weir>: by that Rust weir)
     just bootstrap diverse          also a first weir by the Rust weir and clang alone, llvm1, whose llvm2
                                     must be that weir2
     just bootstrap unchecked        leaves out weir2's check of its own source
-    just bootstrap optimised        each weir builds the next with -O: the optimiser too is one that it made
+    just bootstrap plain            builds without -O, so that the optimiser is no part of a difference
     just bootstrap lines            builds with -g, so that a difference has its line in the source
     just bootstrap diff <a> <b>     the first function in which two programs differ, by name
 
 It exits 0 when weir2 and weir3 are the same file and weir2 accepts the source it is made from, 1
 when two that must be the same file differ, 3 when they do not and weir2 refuses the source, 2 when a
-step fails. All of it is in target/bootstrap (`out=<dir>` for another): a copy of
-std/ and selfhost/, which every step reads, and the programs.
+step fails. The result with all that it reads in it, one file, is target/selfhost/weir (scripts/seed.sh
+does the same with no Python). The rest is in target/bootstrap (`out=<dir>` for another): a copy of std/
+and selfhost/, which every step reads, and the programs.
 
-After the first step a step's PATH is one directory of programs that write down who called them and
+After what the Rust weir makes, a step's PATH is one directory of programs that write down who called them and
 fail: clang, cc, ld and the like. The copy has no C in it, and the programs must need no loader. A step
 builds with `--unchecked`, since the source is one: weir2 checks it once, after the builds.
 """
 
 import bisect
 import collections
+import concurrent.futures
 import difflib
 import hashlib
 import os
@@ -35,6 +40,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAIN = "selfhost/weir.weir"
+# The last weir made here, or one of a release: the next one is made by it.
+OURS = os.path.join(ROOT, "target/selfhost/weir")
 
 # What a toolchain reaches for when it cannot do the work itself.
 C_TOOLS = """ar as c++ c89 c99 cc clang clang++ clang-23 cpp g++ gcc gold ld ld.bfd ld.gold ld.lld
@@ -293,7 +300,7 @@ class Bootstrap:
         self.out = os.path.abspath(out)
         self.tree = os.path.join(self.out, "tree")
         self.asked = os.path.join(self.out, "asked")
-        self.flags = ["--unchecked"]
+        self.flags = ["--unchecked", "-O"]
         shutil.rmtree(self.out, ignore_errors=True)
         for d in ("tree", "path", "home", "cache", "tmp"):
             os.makedirs(os.path.join(self.out, d))
@@ -323,7 +330,7 @@ class Bootstrap:
     def ran(self, what, cmd, env, ok=(0,)):
         """Runs `cmd` in the copy, prints what it cost, and answers its status and what it said."""
         start = time.monotonic()
-        with open(self.at("said"), "w+b") as said:
+        with open(self.at(re.sub(r"\W+", "-", what) + ".said"), "w+b") as said:
             p = subprocess.Popen(
                 cmd, cwd=self.tree, env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=said
             )
@@ -379,19 +386,39 @@ class Bootstrap:
         first = self.made("asm1", "the Rust weir, clang", [weir, "build", "selfhost/asm.weir"], self.with_c)
         with open(os.path.join(self.tree, "selfhost/tool/runtime.weir")) as f:
             listed = re.search(r"const PARTS: [^=]*= \[(.*?)\];", f.read(), re.S)
-        objects, start = [], time.monotonic()
-        for part in re.findall(r'"(\w+)"', listed[1]):
-            objects.append(self.at(part + ".o"))
-            with open(objects[-1], "wb") as o:
+        start = time.monotonic()
+
+        def compiled(part):
+            to = self.at(part + ".o")
+            with open(to, "wb") as o:
                 cmd = [first, "--library", f"selfhost/rt/{part}.weir"]
                 r = subprocess.run(cmd, cwd=self.tree, env=self.alone, stdout=o, stderr=subprocess.PIPE)
             if r.returncode != 0:
                 raise Failed(f"selfhost/rt/{part}.weir by asm1: {r.stderr.decode()}")
+            return to
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            objects = list(pool.map(compiled, re.findall(r'"(\w+)"', listed[1])))
         bytes = sum(map(os.path.getsize, objects))
         wall = time.monotonic() - start
         print(f"{'rt':<8} by {'asm1':<26} {wall:7.1f} s {len(objects)} objects, {bytes:,} bytes")
         second = self.made("asm2", "asm1", [first, "-O", "selfhost/asm.weir", *objects], self.alone)
         return self.made("weir1", "asm2", [second, "-O", "--sealed", MAIN, *objects], self.alone)
+
+    def packed(self, by):
+        """`by` made one file with what it reads, in the place of the last."""
+        with open(os.path.join(self.tree, "selfhost/tool/packed.weir")) as f:
+            listed = re.search(r"const READ: [^=]*= \[(.*?)\];", f.read(), re.S)
+        for path in re.findall(r'"([^"]+)"', listed[1]):
+            to = os.path.join(self.tree, path)
+            if not os.path.exists(to):
+                os.makedirs(os.path.dirname(to), exist_ok=True)
+                shutil.copy(os.path.join(ROOT, path), to)
+        made = self.at("weir")
+        self.ran("pack", [by, "pack", by, made], self.alone)
+        os.makedirs(os.path.dirname(OURS), exist_ok=True)
+        shutil.copy(made, OURS + ".new")
+        os.replace(OURS + ".new", OURS)
 
 
 def same(a, b):
@@ -461,31 +488,38 @@ def main(words):
             return 0
         print("\n".join(compared(Elf(a), Elf(b))))
         return 1
+    start = time.monotonic()
     given = {"out": os.path.join(ROOT, "target/bootstrap")}
     asked = set()
     for w in words:
         key, eq, value = w.partition("=")
         if eq and key in ("from", "out", "rust") and value:
             given[key] = value
-        elif w in ("diverse", "unchecked", "optimised", "lines"):
+        elif w in ("rust", "diverse", "unchecked", "plain", "lines"):
             asked.add(w)
         else:
             print(__doc__, file=sys.stderr)
             return 2
+    if "from" not in given and "rust" not in asked | set(given) and os.path.exists(OURS):
+        given["from"] = OURS
     if "from" in given:
         given["from"] = os.path.abspath(given["from"])
     boot = Bootstrap(given["out"])
     if "lines" in asked:
         boot.flags.append("-g")
-    if "optimised" in asked:
-        boot.flags.append("-O")
+    if "plain" in asked:
+        boot.flags.remove("-O")
     head(boot)
     rust = None
     if "from" not in given or "diverse" in asked:
         rust = os.path.abspath(given["rust"]) if "rust" in given else rust_weir()
     weir1 = boot.next("weir1", given["from"]) if "from" in given else boot.by_asm(rust)
     weir2 = boot.next("weir2", weir1)
-    weir3 = boot.next("weir3", weir2)
+    # The check and the last build are of one program and one source, side by side.
+    with concurrent.futures.ThreadPoolExecutor(1) as beside:
+        errors = None if "unchecked" in asked else beside.submit(boot.judged, weir2)
+        weir3 = boot.next("weir3", weir2)
+        errors = errors.result() if errors else 0
     good = same(weir2, weir3)
     if good:
         print("weir2 = weir3, byte for byte; no C toolchain was reached for, and neither needs a loader")
@@ -505,12 +539,12 @@ def main(words):
     if not good:
         print(f"bootstrap: FAILED: two compilers of one source differ; {boot.shown(boot.out)}")
         return 1
-    errors = 0 if "unchecked" in asked else boot.judged(weir2)
     if errors:
         print(f"bootstrap: a fixed point, but weir2 refuses the source it is made from; {boot.shown(weir2)}")
         return 3
+    boot.packed(weir2)
     judged = "" if "unchecked" not in asked else ", its source not judged"
-    print(f"bootstrap: ok{judged}; {boot.shown(weir2)}")
+    print(f"bootstrap: ok{judged}, in {time.monotonic() - start:.0f} s; {os.path.relpath(OURS)}")
     return 0
 
 

@@ -1,0 +1,47 @@
+# A ceiling names a module's effect by its path, so a bare name no prelude effect has, a
+# trait bound's `Eq` written as `use` would bring it in, is S-Name at the `dep` line, naming
+# the path; the R-Ceiling a trait bound outside the ceiling gives names the effect by that path
+# (decision 4493).
+-- replaces tests/cli.rs deps_ceiling_names_effects_by_path
+-- file lib/keys.weir
+use std::cmp::{Eq};
+
+pub fn same<K: Eq>(a: &K, b: &K) -> Bool {
+    a.eq(b)
+}
+-- file lib/weir.pkg
+package lib
+-- run cd lib; weir interface --bless keys.weir
+-- out
+wrote keys.iface
+-- then lib/keys.iface
+«...»
+
+pub fn same__lib__keys<K>[Eq: Eq__std__cmp<K>](a: &K, b: &K) -> Bool
+  bound Eq: Eq__std__cmp<K> any row {diverge}
+  scheduling point: Eq not quiet
+  enters the backing of a, b
+  writes regions type K
+  loan of Eq across the backing of a
+  loan of Eq across the backing of b
+-- file app/main.weir
+use lib::keys::{same};
+
+fn main() -> Int {
+    if same(&3, &3) { 1 } else { 0 }
+}
+-- file app/weir.pkg
+package app
+dep lib path ../lib with { Eq }
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+weir.pkg:2:1: error[S-Name]: `Eq` in the ceiling of dependency `lib` names no prelude effect, and a ceiling names any other effect by its path from the root: write its path, `std::cmp::Eq`
+../lib/keys.weir:3:1: error[R-Ceiling]: `lib::keys::same` takes `std::cmp::Eq`, outside the ceiling `with { Eq }` that `weir.pkg` gives dependency `lib`
+weir.pkg:2:1: note: the ceiling of dependency `lib`: widen it here, or narrow the dependency
+-- file app/weir.pkg
+package app
+dep lib path ../lib with { std::cmp::Eq }
+-- run cd app; weir check --format short main.weir
+-- out
+ok

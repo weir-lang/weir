@@ -1,0 +1,40 @@
+# R-Bound names the values a call holds across an abort with what they owe said once when
+# they owe the same: two linear parameters held across a cancelling `park` read "linear `l: L`
+# and `m: L`" (found by the mutation pass, `supply_check`'s `*o == owed`).
+-- replaces tests/cli.rs held_values_owing_alike_share_one_owed_word
+-- file held-two.w
+effect Park { once op park() -> Unit; }
+handler Cancel for Park { once park() cont k { cancel k } }
+struct L: linear {}
+fn h[c: Park](l: L, m: L) -> L { c.park(); discard m; l }
+fn main() -> Int { with c = Cancel { let l = h[c](L {}, L {}); discard l }; 1 }
+-- run weir check held-two.w
+-- exit 1
+-- err
+error[R-Bound]: `h` holds linear `l: L` and `m: L` across aborts that the `Park` capability supplied
+                for `c` unwinds past (`park: once`)
+ --> held-two.w:5:48
+  |
+5 | fn main() -> Int { with c = Cancel { let l = h[c](L {}, L {}); discard l }; 1 }
+  |                                                ^
+  = guard each with `… on_abort { … }` where it may abort, or consume it before; else `h` requires
+    `c.park: linear`
+note: R-Edge: `c.park` may abort, and linear value `l: L` is live and unguarded
+ --> held-two.w:4:34
+  |
+4 | fn h[c: Park](l: L, m: L) -> L { c.park(); discard m; l }
+  |                                  ^^^^^^^^
+note: R-Edge: `c.park` may abort, and linear value `m: L` is live and unguarded
+ --> held-two.w:4:34
+  |
+4 | fn h[c: Park](l: L, m: L) -> L { c.park(); discard m; l }
+  |                                  ^^^^^^^^
+help: guard `l` with `discard l` if this aborts
+  |
+4 | fn h[c: Park](l: L, m: L) -> L { c.park() on_abort { discard l }; discard m; l }
+  |                                          +++++++++++++++++++++++
+help: guard `m` with `discard m` if this aborts
+  |
+4 | fn h[c: Park](l: L, m: L) -> L { c.park() on_abort { discard m }; discard m; l }
+  |                                          +++++++++++++++++++++++
+

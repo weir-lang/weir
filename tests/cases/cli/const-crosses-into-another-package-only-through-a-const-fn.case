@@ -1,0 +1,90 @@
+# R-Comptime clause 8 across packages: `lib`'s `pub const fn` naming `base`'s unmarked `one` is
+# refused in `lib`, the package whose mark promises it; `app`'s `const`s calling `lib`'s
+# unmarked `three` are refused at each call, through `app`'s own helper too (a note at the
+# `const` running it); marking `three` clears them. Exact short output.
+-- replaces tests/cli.rs const_crosses_into_another_package_only_through_a_const_fn
+-- file app/main.weir
+use lib::lib::{three, four};
+fn helper() -> usize { three() }
+const N: usize = three();
+const M: usize = helper() +% four();
+fn main() -> usize { N +% M }
+-- file app/weir.pkg
+package app
+dep lib path ../lib
+-- file base/base.weir
+pub fn one() -> usize { 1 }
+-- file base/weir.pkg
+package base
+-- file lib/lib.weir
+use base::base::{one};
+pub fn three() -> usize { 3 }
+pub const fn four() -> usize { one() +% 3 }
+-- file lib/weir.pkg
+package lib
+dep base path ../base
+-- run cd base; weir interface --bless base.weir
+-- out
+wrote base.iface
+-- then base/base.iface
+«...»
+
+pub fn one__base__base() -> usize
+-- run cd lib; weir check --lib --format short lib.weir
+-- exit 1
+-- err
+lib.weir:3:32: error[R-Comptime]: `one` of package `base` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`
+../base/base.weir:1:1: note: `base::base::one` is declared here
+lib.weir:1:1: error[R-Interface]: `lib.iface` is missing: it commits the interfaces of the file's 2 `pub` items; `weir interface --bless lib.weir` rewrites it
+lib.iface:1:1: help: write `lib.iface`
+-- file base/base.weir
+pub const fn one() -> usize { 1 }
+-- run cd base; weir interface --bless base.weir
+-- out
+wrote base.iface
+-- then base/base.iface
+«...»
+
+pub const fn one__base__base() -> usize
+-- run cd lib; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib/lib.iface
+«...»
+
+pub const fn four__lib__lib() -> usize
+
+pub fn three__lib__lib() -> usize
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:2:24: error[R-Comptime]: `three` of package `lib` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`
+../lib/lib.weir:2:1: note: `lib::lib::three` is declared here
+main.weir:4:1: note: `const` `M` runs it at compile time
+main.weir:3:18: error[R-Comptime]: `three` of package `lib` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`
+../lib/lib.weir:2:1: note: `lib::lib::three` is declared here
+-- file lib/lib.weir
+use base::base::{one};
+pub const fn three() -> usize { 3 }
+pub const fn four() -> usize { one() +% 3 }
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:2:24: error[R-Comptime]: `three` of package `lib` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`; its source marks it, but its committed entry does not: bless `../lib/lib.iface` again
+../lib/lib.weir:2:1: note: `lib::lib::three` is declared here
+main.weir:4:1: note: `const` `M` runs it at compile time
+main.weir:3:18: error[R-Comptime]: `three` of package `lib` runs at compile time here, but its interface does not mark it `const fn`: another package's function runs at compile time only when declared `pub const fn`; its source marks it, but its committed entry does not: bless `../lib/lib.iface` again
+../lib/lib.weir:2:1: note: `lib::lib::three` is declared here
+../lib/lib.weir:2:1: error[R-Interface]: `lib::lib::three`'s signature differs from its entry in `../lib/lib.iface`: `- pub fn lib::lib::three() -> usize`, `+ pub const fn lib::lib::three() -> usize`; package `lib` rewrites it: `weir interface --bless ../lib/lib.weir`
+-- run cd lib; weir interface --bless lib.weir
+-- out
+wrote lib.iface
+-- then lib/lib.iface
+«...»
+
+pub const fn four__lib__lib() -> usize
+
+pub const fn three__lib__lib() -> usize
+-- run cd app; weir check main.weir
+-- out
+ok

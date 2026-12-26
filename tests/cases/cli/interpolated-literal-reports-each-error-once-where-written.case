@@ -1,0 +1,63 @@
+# An `f"…"` literal's diagnostics are each once, where the source has them (surface.md §5,
+# decisions 4042, 10449): a missing `Alloc` at explicit materialization beside a hole's
+# unknown name, with another hole's own missing `Alloc` its note,
+# the function's other use (surface.md §12 "One `S-Cap` per unit and capability"); a hole
+# without `Display` after another hole at that hole; a moved value a hole borrows named by the
+# hole, the text after it adding no report of its own.
+-- replaces tests/cli.rs interpolated_literal_reports_each_error_once_where_written
+-- file main.weir
+use std::string::{String, Display};
+fn mk() -> Int with Alloc {
+let b = Box::new(3);
+*b
+}
+fn label(n: Int) -> usize {
+let s = String::from_fmt(f"n = {zz}, twice {mk()}");
+let k = s.byte_len();
+destroy s;
+k
+}
+fn main() -> usize with Alloc {
+label(3)
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:7:33: error[S-Name]: `zz` is not in scope
+main.weir:7:9: error[S-Cap]: no `Alloc` capability in scope, which `String::from_fmt` needs; 1 other use in `label` needs `Alloc` too
+main.weir:7:45: note: `mk` needs `Alloc` here too
+main.weir:6:27: help: add `Alloc` to the row of `label`
+-- file main.weir
+use std::string::{String, Display};
+struct Point: copy { x: Int }
+fn main() -> Int {
+let a = 1;
+let p = Point { x: 2 };
+let _f = f"{a}{p}";
+0
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:1:27: warning[S-UnusedImport]: unused import `Display`: the file never names it
+main.weir:1:25: help: remove the unused import
+main.weir:6:16: error[R-Canon]: no canonical handler of `Display<Point>` serves `B: canon(Display)` of `std::string::formatted_then`
+main.weir:6:16: help: `Display` has no derive: write `impl Display for Point { fn fmt(&self) with Fmt { … } }` beside `Point`'s declaration, with `use std::string::{Display, Fmt};`
+-- file main.weir
+use std::string::{String, println};
+fn main() -> Int with Alloc, Stdout {
+let s = String::from_str("a");
+let r = &s;
+let t = s;
+println(f"a{r}");
+0
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:5:5: warning[S-UnusedVar]: unused variable `t`; if that is meant, write `_t`
+main.weir:5:5: help: write `_t`
+main.weir:6:13: error[R-Escape]: `r` depends on `s`, which has been moved or destroyed
+main.weir:6:13: error[R-Escape]: the interpolated value `r` depends on `s`, which has been moved or destroyed
+main.weir:6:13: error[R-Escape]: the temporary holding `r` depends on `s`, which has been moved or destroyed
+main.weir:6:1: error[R-Escape]: argument 1 depends on `s`, which has been moved or destroyed

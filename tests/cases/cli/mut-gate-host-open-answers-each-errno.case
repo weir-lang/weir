@@ -1,0 +1,68 @@
+# `weir run` opening host paths answers what `openat` would (systems.md §21.14): an existing
+# directory by `Dir::create_new` `EEXIST`, by `Dir::open_rw` `EISDIR`; a file by `Dir::open_dir`
+# `ENOTDIR`, and through a `/` `ENOTDIR`; a missing name with a `/` `ENOENT`, created with one
+# (`Dir::open_or_create`) `EISDIR`. The
+# value holds each errno in two decimal digits, the first open's lowest.
+-- replaces tests/cli.rs mut_gate::host_open_answers_each_errno
+-- dir d
+-- file f.txt (no newline)
+hi
+-- file p.weir
+use std::fs::{Fs, Blocking, Dir, Reader, Writer, cwd};
+use std::error::{ErrorKind};
+
+fn code_w(r: Result<Writer, ErrorKind>) -> Int with Fs {
+    match r {
+        Ok(f) => {
+            let c = f.close();
+            0
+        },
+        Err(e) => e.errno().unwrap_or(0),
+    }
+}
+
+fn code_r(r: Result<Reader, ErrorKind>) -> Int with Fs {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e.errno().unwrap_or(0),
+    }
+}
+
+fn code_d(r: Result<Dir, ErrorKind>) -> Int with Fs {
+    match r {
+        Ok(_) => 0,
+        Err(e) => e.errno().unwrap_or(0),
+    }
+}
+
+fn main() -> Int with Sys {
+    with Blocking {
+        match cwd() {
+            Ok(d) => {
+                let a = code_w(d.create_new(b"d"));
+                let b = code_w(d.open_rw(b"d"));
+                let c = code_d(d.open_dir(b"f.txt"));
+                let s = code_r(d.open(b"f.txt/"));
+                let m = code_r(d.open(b"missing/"));
+                let n = code_w(d.open_or_create(b"new/"));
+                a +% b *% 100 +% c *% 10000 +% s *% 1000000 +% m *% 100000000 +% n *% 10000000000
+            },
+            Err(e) => 0 -% e.errno().unwrap_or(0),
+        }
+    }
+}
+-- run weir run p.weir
+-- out
+outcome: value 210220202117
+trace: 
+-- err
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+ --> p.weir:7:17
+  |
+7 |             let c = f.close();
+  |                 ^
+help: write `_c`
+  |
+7 |             let _c = f.close();
+  |                 +
+

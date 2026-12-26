@@ -1,0 +1,55 @@
+# A task that suspends on, or aborts through, a handler other than its executor is refused
+# where it does, with what to write instead (R-Held clause 8, decision 12940); an abort a
+# capability parameter's bound could rule out reaches the caller as R-Bound, quoting it. The
+# corpus compares only the (rule, line) set.
+-- replaces tests/cli.rs held_task_other_handler_names_the_fix
+-- copy tests/corpus/reject/R-spawn-resume-task-suspends-outside.w s.w
+-- run weir check --format short s.w
+-- exit 1
+-- err
+s.w:22:53: error[R-Held]: this task may suspend on `io`, which is not the executor it is handed to: a task runs where `T`'s clauses resume it, outside this code, and suspends only on that handler; perform on the executor, or install the handler inside the task
+-- edit s.w
+     with io = G {
+-        with h = H(slots[al]()) { h.go(|| -> Unit { io.y(); event("task") }) }
++        with h = H(slots[al]()) { h.go(|| -> Unit { with g = G { g.y() }; event("task") }) }
+     };
+-- run weir check s.w
+-- out
+ok
+-- fresh
+-- copy tests/corpus/reject/R-held-task-aborts-through-param.w a.w
+-- run weir check --format short a.w
+-- exit 1
+-- err
+a.w:36:18: error[R-Bound]: the `Op` capability supplied for `p` does not satisfy `f`'s bound: it supplies `go: fallible`; `p.go: tail` required: R-Held: this task may abort through `p`, which is not the executor it is handed to: a task runs where `Tasks`'s clauses resume it, outside this code, and takes edges only to that handler; handle the error inside the task and hand the outcome back through a `Join`, or perform on the executor
+a.w:30:26: note: `p.go: tail` required here
+-- fresh
+-- file c.weir
+use std::task::{Pool};
+use std::time::{Clock};
+handler Ticks(t: Atomic<Int>): shared for Clock {
+    fn now() { self.t.load(SeqCst) }
+    once fn sleep(d: Int) cont k { let _ = self.t.fetch_add(d, SeqCst); resume k(()) }
+}
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let out = atomic(0);
+    with c = Ticks(atomic(0)) {
+        with Pool(slots(), 1, atomic(false)) {
+            spawn(|| { c.sleep(5); let _ = out.fetch_add(1, SeqCst); })
+        };
+        out.fetch_add(c.now(), SeqCst)
+    };
+    out.load(SeqCst)
+}
+-- run weir check --format short c.weir
+-- exit 1
+-- err
+c.weir:11:24: error[R-Held]: this task may suspend on `Clock`, which is not its executor: a task runs where `std::task::Tasks`'s clauses resume it, outside this code, and suspends only on that handler; perform on the executor, or install the handler inside the closure
+-- edit c.weir
+         with Pool(slots(), 1, atomic(false)) {
+-            spawn(|| { c.sleep(5); let _ = out.fetch_add(1, SeqCst); })
++            spawn(|| { with t = Ticks(atomic(0)) { t.sleep(5) }; let _ = out.fetch_add(1, SeqCst); })
+         };
+-- run weir check c.weir
+-- out
+ok

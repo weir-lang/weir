@@ -149,10 +149,6 @@ fn elaborates_every_program_as_weir_does() {
     let files: Vec<&Path> = (files.iter())
         .map(|f| f.strip_prefix(root()).expect("a file of the repository"))
         .collect();
-    // `stdlib::FILES` has `clone` before `cli`, so the two print std::clone at another place.
-    let files: Vec<&Path> = (files.into_iter())
-        .filter(|f| *f != Path::new("examples/words.weir"))
-        .collect();
     let results = par_map(&files, |f| differs(&exe, f));
     let compared = results.iter().flatten().count();
     assert!(compared > 1000, "only {compared} programs");

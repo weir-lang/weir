@@ -1,0 +1,286 @@
+# What a crash or a failed sync did to each unsynced change, in the run's own names (systems.md
+# §21.14, decision 4525; newcomer report finding 7): under the crash's line, each creation,
+# rename and write it took back; under a failed sync's, the writes it left readable but never
+# durable, or, its rare arm, evicted. `weir run --coins <path> --explain-path` prints the same.
+-- replaces tests/cli.rs crash_explanation_names_what_it_took_back
+-- file names.weir
+use std::fs::{Fs, Dir};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+fn first(d: &Dir, stage: &Atomic<Int>) -> Int with Fs {
+    match d.open_or_create(b"log") {
+        Ok(log) => {
+            let s = d.sync();
+            let abc = [97u8; 3];
+            let w = log.write_at(&abc, 0usize);
+            match d.open_or_create(b"tmp") {
+                Ok(t) => {
+                    let c = t.close();
+                },
+                Err(_) => (),
+            };
+            let m = d.rename(b"tmp", b"data");
+            stage.store(1, SeqCst);
+            let r = match log.size() {
+                Ok(n) => n.wrap::<Int>(),
+                Err(_) => -1,
+            };
+            let c = log.close();
+            r
+        },
+        Err(_) => -1,
+    }
+}
+
+fn boot(stage: &Atomic<Int>) -> Int with MemTree, Panic {
+    match root() {
+        Ok(d) => if stage.load(SeqCst) == 0 {
+            first(&d, stage)
+        } else {
+            match d.open(b"data") {
+                Ok(_) => 0,
+                Err(_) => Panic.panic("lost"),
+            }
+        },
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    let stage = atomic(0);
+    disk_world(Draws::Search(1), Disk { fail: 0, short: 0, full: 0, crash: 1 }, || boot(&stage))
+}
+-- run weir explore --stop-on-failure names.weir
+-- exit 9
+-- out
+paths: 7 (stopped at failure), inconclusive: 0
+coin: 5
+rare arms: 1
+  #5 crash: the machine crashed before size at names.weir:19:27 in first ← boot (names.weir:33:13) ← closure (names.weir:46:84)
+    lost: the creation of disk0/tmp
+    lost: the rename of disk0/tmp to disk0/data
+    lost: 3 bytes written at 0 to disk0/log
+outcome: halt "lost" at 37:27
+trace: fatal:lost
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+ --> names.weir:8:17
+  |
+8 |             let s = d.sync();
+  |                 ^
+help: write `_s`
+  |
+8 |             let _s = d.sync();
+  |                 +
+
+warning[S-UnusedVar]: unused variable `w`; if that is meant, write `_w`
+  --> names.weir:10:17
+   |
+10 |             let w = log.write_at(&abc, 0usize);
+   |                 ^
+help: write `_w`
+   |
+10 |             let _w = log.write_at(&abc, 0usize);
+   |                 +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> names.weir:13:25
+   |
+13 |                     let c = t.close();
+   |                         ^
+help: write `_c`
+   |
+13 |                     let _c = t.close();
+   |                         +
+
+warning[S-UnusedVar]: unused variable `m`; if that is meant, write `_m`
+  --> names.weir:17:17
+   |
+17 |             let m = d.rename(b"tmp", b"data");
+   |                 ^
+help: write `_m`
+   |
+17 |             let _m = d.rename(b"tmp", b"data");
+   |                 +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> names.weir:23:17
+   |
+23 |             let c = log.close();
+   |                 ^
+help: write `_c`
+   |
+23 |             let _c = log.close();
+   |                 +
+
+-- run weir run --coins 5 --explain-path names.weir
+-- exit 9
+-- out
+rare arms: 1
+  #5 crash: the machine crashed before size at names.weir:19:27 in first ← boot (names.weir:33:13) ← closure (names.weir:46:84)
+    lost: the creation of disk0/tmp
+    lost: the rename of disk0/tmp to disk0/data
+    lost: 3 bytes written at 0 to disk0/log
+outcome: halt "lost" at 37:27
+trace: fatal:lost
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+ --> names.weir:8:17
+  |
+8 |             let s = d.sync();
+  |                 ^
+help: write `_s`
+  |
+8 |             let _s = d.sync();
+  |                 +
+
+warning[S-UnusedVar]: unused variable `w`; if that is meant, write `_w`
+  --> names.weir:10:17
+   |
+10 |             let w = log.write_at(&abc, 0usize);
+   |                 ^
+help: write `_w`
+   |
+10 |             let _w = log.write_at(&abc, 0usize);
+   |                 +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> names.weir:13:25
+   |
+13 |                     let c = t.close();
+   |                         ^
+help: write `_c`
+   |
+13 |                     let _c = t.close();
+   |                         +
+
+warning[S-UnusedVar]: unused variable `m`; if that is meant, write `_m`
+  --> names.weir:17:17
+   |
+17 |             let m = d.rename(b"tmp", b"data");
+   |                 ^
+help: write `_m`
+   |
+17 |             let _m = d.rename(b"tmp", b"data");
+   |                 +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> names.weir:23:17
+   |
+23 |             let c = log.close();
+   |                 ^
+help: write `_c`
+   |
+23 |             let _c = log.close();
+   |                 +
+
+-- fresh
+-- file failed.weir
+use std::fs::{Fs, Dir};
+use std::memfs::{MemTree, root};
+use std::sim::{disk_world, Disk, Draws};
+
+const WANT: Int = 0;
+
+fn work(d: &Dir, want: Int) -> Int with Fs, Panic {
+    match d.open_or_create(b"f") {
+        Ok(f) => {
+            let s = d.sync();
+            let abcd = [97u8; 4];
+            match f.write_at(&abcd, 0usize) {
+                Ok(4usize) => match f.sync() {
+                    Ok(_) => (),
+                    Err(_) => match f.size() {
+                        Ok(4usize) => if want == 0 { Panic.panic("still read") },
+                        Ok(0usize) => if want == 1 { Panic.panic("evicted") },
+                        _ => (),
+                    },
+                },
+                _ => (),
+            };
+            let c = f.close();
+            0
+        },
+        Err(_) => -1,
+    }
+}
+
+fn boot(want: Int) -> Int with MemTree, Panic {
+    match root() {
+        Ok(d) => work(&d, want),
+        Err(_) => -1,
+    }
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    disk_world(Draws::Search(2), Disk { fail: 1, short: 0, full: 0, crash: 0 }, || boot(WANT))
+}
+-- run weir explore --stop-on-failure failed.weir
+-- exit 9
+-- out
+paths: 4 (stopped at failure), inconclusive: 0
+coin: 2
+rare arms: 1
+  #2 fault: sync failed (EIO) at failed.weir:13:37 in work ← boot (failed.weir:32:18) ← closure (failed.weir:38:84)
+    not durable: 4 bytes written at 0 to disk0/f
+outcome: halt "still read" at 16:54
+trace: fatal:still read
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> failed.weir:10:17
+   |
+10 |             let s = d.sync();
+   |                 ^
+help: write `_s`
+   |
+10 |             let _s = d.sync();
+   |                 +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> failed.weir:23:17
+   |
+23 |             let c = f.close();
+   |                 ^
+help: write `_c`
+   |
+23 |             let _c = f.close();
+   |                 +
+
+-- edit failed.weir
+ 
+-const WANT: Int = 0;
++const WANT: Int = 1;
+ 
+-- run weir explore --stop-on-failure failed.weir
+-- exit 9
+-- out
+paths: 8 (stopped at failure), inconclusive: 0
+coin: 2,3
+rare arms: 2
+  #2 fault: sync failed (EIO) at failed.weir:13:37 in work ← boot (failed.weir:32:18) ← closure (failed.weir:38:84)
+  #3 pick: the failed sync's writes are evicted from the cache at failed.weir:13:37 in work ← boot (failed.weir:32:18) ← closure (failed.weir:38:84)
+    lost: 4 bytes written at 0 to disk0/f
+outcome: halt "evicted" at 17:54
+trace: fatal:evicted
+-- err
+warning[S-UnusedVar]: unused variable `s`; if that is meant, write `_s`
+  --> failed.weir:10:17
+   |
+10 |             let s = d.sync();
+   |                 ^
+help: write `_s`
+   |
+10 |             let _s = d.sync();
+   |                 +
+
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> failed.weir:23:17
+   |
+23 |             let c = f.close();
+   |                 ^
+help: write `_c`
+   |
+23 |             let _c = f.close();
+   |                 +
+

@@ -1,0 +1,99 @@
+# The cache switched off, a schema build recording the mutants a run reaches with no switch
+# named, `--explore`, and a program with errors whose clean tests still run: none keeps a test
+# run. A recording run that names both switches keeps its runs.
+-- replaces tests/cli.rs kept_test::switched_off_recording_explored_and_rejected_runs_keep_no_test
+-- file t.weir
+use std::fs::{Blocking, cwd};
+use std::env::{var};
+fn a() -> Int { 1 }
+fn b() -> Int { 2 }
+fn main() -> Int { a() +% b() }
+#[test]
+fn ta() { let _ = a(); }
+#[test]
+fn tb() { let _ = b(); }
+#[test]
+fn tf() with Panic { if b() == 2 { Panic.panic("two") } }
+#[test]
+fn te() with Env, Alloc, Panic { if var(b"WEIR_KEPT_PROBE").is_some() { Panic.panic("set") } }
+#[test]
+fn tr() with Sys, Alloc, Panic {
+    with Blocking { if let Ok(d) = cwd() { if d.read_all(b"flag").is_ok() { Panic.panic("flag") } } }
+}
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=0 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- run WEIR_CHECK_CACHE=0 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test --explore t.weir
+-- exit 9
+-- out
+test ta: ok, 1 paths
+test tb: ok, 1 paths
+test tf: FAILED
+  paths: 1 (all), inconclusive: 0
+  outcome: every path ends in an outcome
+    halt "two": 1 paths
+test te: ok, 1 paths
+test tr: ok, 1 paths
+5 tests: 4 passed, 1 failed
+-- run WEIR_SCHEMA_REACH=«dir»/reach XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- run WEIR_CHECK_CACHE=1 WEIR_SCHEMA_REACH=«dir»/reach WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/named weir test t.weir
+-- exit 9
+-- out
+test ta: ok
+test tb: ok
+test tf: FAILED
+  outcome: halt "two" at 11:36
+  trace: fatal:two
+test te: ok
+test tr: ok
+5 tests: 4 passed, 1 failed
+-- edit t.weir
+ fn a() -> Int { 1 }
+-fn b() -> Int { 2 }
++fn b() -> Int { x }
+ fn main() -> Int { a() +% b() }
+-- run WEIR_CHECK_CACHE=1 WEIR_TEST_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir test t.weir
+-- exit 1
+-- out
+test ta: ok
+test tb: not run: it reaches `b`, which has an error: S-Name at t.weir:4:17
+test tf: not run: it reaches `b`, which has an error: S-Name at t.weir:4:17
+test te: ok
+test tr: ok
+5 tests: 3 passed, 0 failed, 2 not run
+-- err
+error[S-Name]: `x` is not in scope
+ --> t.weir:4:17
+  |
+4 | fn b() -> Int { x }
+  |                 ^
+

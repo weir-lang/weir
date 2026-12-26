@@ -1,0 +1,105 @@
+# Messages name what the author writes (round r9800): an integer literal's method, two types
+# alike but for their region, a range of a non-byte array, a type parameter's missing `owned`
+# at a loop iteration's end, a held task by its capture.
+-- replaces tests/cli.rs messages_name_what_the_author_writes
+-- file lit.weir
+fn main() {
+    let n = 3;
+    n.nope();
+}
+-- run weir check --format short lit.weir
+-- exit 1
+-- err
+lit.weir:3:7: error[S-Name]: unknown method `nope` on an integer literal
+-- fresh
+-- file float.weir
+fn main() {
+    let x = 1.5;
+    x.nope();
+}
+-- run weir check --format short float.weir
+-- exit 1
+-- err
+float.weir:3:7: error[S-Name]: unknown method `nope` on a float literal
+-- fresh
+-- file region.weir
+fn main() with Alloc {
+    let a = arena();
+    let b = arena();
+    let c = a;
+    c = b;
+}
+-- run weir check --format short region.weir
+-- exit 1
+-- err
+region.weir:5:9: error[W-Type]: expected `Arena in a`, found `Arena in b`; the two types differ only in region
+-- fresh
+-- file range.weir
+struct R { keys: [u64; 8] }
+fn g(r: &mut R) {
+    let a = r.keys[..4];
+    r.keys[..2] = a;
+}
+fn main() {}
+-- run weir check --format short range.weir
+-- exit 1
+-- err
+range.weir:3:13: error[S-Type]: a range of `u64` elements is a view: write `&b[lo..hi]` or `&mut b[lo..hi]`, or call a slice method on it (`b[lo..hi].copy_from_slice(&src)`)
+range.weir:4:5: error[S-Type]: a range of `u64` elements is a view, not a place: assign to one element `b[i]`, or copy into the range with `b[lo..hi].copy_from_slice(&src)`
+-- fresh
+-- file owned.weir
+use std::buf::{Buf};
+
+fn fill<T>(n: usize, mk: fn(&usize) -> T) -> Buf<T> with Alloc {
+    let out: Buf<T> = Buf::new();
+    for i in 0..n { let b: Buf<usize> = Buf::new(); b.push(i); out.push(mk(&b[0usize])); destroy b };
+    out
+}
+
+fn main() {}
+-- run weir check --format short owned.weir
+-- exit 1
+-- err
+owned.weir:5:76: error[R-EntryFact]: `&b[0usize]` needs `0usize < b.len`: `Buf::get_ref` requires `i < self.len` at entry, and no fact here proves it; no fact here names `b.len` beyond its type; establish it with a dominating `if`, or call a checked form
+owned.weir:5:64: error[R-Escape]: `out` holds a borrow of `b`, which ends with this block; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+owned.weir:5:100: note: `b` ends here
+owned.weir:3:9: note: 3 of the errors reported have this cause: `owned` on `T`, declared here, removes each
+owned.weir:3:10: help: declare `T: owned`: no value of `T` holds a borrow
+owned.weir:6:5: error[R-Escape]: `out` depends on `b`, which has been moved or destroyed; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+owned.weir:3:9: note: 3 of the errors reported have this cause: `owned` on `T`, declared here, removes each
+owned.weir:3:10: help: declare `T: owned`: no value of `T` holds a borrow
+owned.weir:6:5: error[R-ShapeStable]: the result of `fill` borrows into an enum payload of `b`: no write outside this code would end it when the variant changes; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+owned.weir:3:9: note: 3 of the errors reported have this cause: `owned` on `T`, declared here, removes each
+owned.weir:3:10: help: declare `T: owned`: no value of `T` holds a borrow
+-- fresh
+-- file held.weir
+use std::task::{Pool};
+
+fn count(xs: &[Int]) -> Int { let t = 0; for x in xs { t +%= *x }; t }
+
+fn main() -> Int with Alloc, Lock, Reactor, Sys, Threads {
+    let total = mutex(0);
+    with Pool(slots(), 2, atomic(false)) {
+        for k in 0..2usize {
+            let lo = k *% 2;
+            let hi = lo +% 2;
+            if lo < hi && hi <= 4 {
+                let input: [Int; 4] = [1, 2, 3, 4];
+                let chunk = &input[lo..hi];
+                let shared = &total;
+                spawn(|| {
+                    let part = count(chunk);
+                    shared.with_lock(|t| { *t +%= part });
+                })
+            }
+        }
+    };
+    let r = total.with_lock(|t| *t);
+    destroy total;
+    r
+}
+-- run weir check --format short held.weir
+-- exit 1
+-- err
+held.weir:15:23: error[R-Escape]: `<held task capturing chunk>` holds a borrow of `input`, which ends with this block
+held.weir:19:13: note: `input` ends here

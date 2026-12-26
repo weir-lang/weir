@@ -1,0 +1,112 @@
+# `weir run --trace-steps` ends a run that leaves heap allocations with `unfreed: n heap
+# allocations` (decision 4752), the native differential's free oracle, which the mutation
+# pass's suites do not run: the block a box given up sits on and two raw allocations given up
+# are counted, a destroyed box and a freed allocation are not, and a run that frees everything
+# prints no such line (decision 4819: the survivors of landing 825ad2c9).
+-- replaces tests/cli.rs mut_gate::trace_steps_count_the_heap_allocations_a_run_leaves
+-- file freed.w
+struct G: forget { x: Int }
+fn main[al: Alloc]() -> Int {
+    let b = new[al] (G { x: 1 });
+    destroy b;
+    let p = alloc_raw<Int>[al](2usize);
+    unsafe { free_raw[al](p, 2usize) };
+    0
+}
+-- run weir run --trace-steps freed.w
+-- out
+outcome: value 0
+trace: 
+-- err
+    1 2:29             install h0 Alloc: Alloc
+    2 2:29             enter fn main @0
+    3 3:29               perform Alloc.alloc -> h0 Alloc [tail]
+    4 3:29               alloc o0 G in r0
+    5 4:5                destroy o0 G
+    6 4:5                free o0 G in r0
+    7 4:5                perform Alloc.free -> h0 Alloc [tail]
+    8 5:32               perform Alloc.alloc -> h0 Alloc [tail]
+    9 6:30               perform Alloc.free -> h0 Alloc [tail]
+   10 7:5              return fn main @0
+   11 7:5              outcome value 0
+-- fresh
+-- file box.w
+struct G: forget { x: Int }
+fn main[al: Alloc]() -> Int {
+    let c = new[al] (G { x: 2 });
+    forget c;
+    0
+}
+-- run weir run --trace-steps box.w
+-- out
+outcome: value 0
+trace: 
+-- err
+    1 2:29             install h0 Alloc: Alloc
+    2 2:29             enter fn main @0
+    3 3:29               perform Alloc.alloc -> h0 Alloc [tail]
+    4 3:29               alloc o0 G in r0
+    5 4:5                leak o0 G
+    6 5:5              return fn main @0
+    7 5:5              unfreed: 1 heap allocations
+    8 5:5              outcome value 0
+-- fresh
+-- file raws.w
+struct G: forget { x: Int }
+fn main[al: Alloc]() -> Int {
+    let q = alloc_raw<Int>[al](2usize);
+    let r = alloc_raw<Int>[al](2usize);
+    forget q;
+    forget r;
+    0
+}
+-- run weir run --trace-steps raws.w
+-- out
+outcome: value 0
+trace: 
+-- err
+    1 2:29             install h0 Alloc: Alloc
+    2 2:29             enter fn main @0
+    3 3:32               perform Alloc.alloc -> h0 Alloc [tail]
+    4 4:32               perform Alloc.alloc -> h0 Alloc [tail]
+    5 7:5              return fn main @0
+    6 7:5              unfreed: 4 heap allocations
+    7 7:5              outcome value 0
+-- fresh
+-- file all.w
+struct G: forget { x: Int }
+fn main[al: Alloc]() -> Int {
+    let b = new[al] (G { x: 1 });
+    destroy b;
+    let c = new[al] (G { x: 2 });
+    forget c;
+    let p = alloc_raw<Int>[al](2usize);
+    unsafe { free_raw[al](p, 2usize) };
+    let q = alloc_raw<Int>[al](2usize);
+    let r = alloc_raw<Int>[al](2usize);
+    forget q;
+    forget r;
+    0
+}
+-- run weir run --trace-steps all.w
+-- out
+outcome: value 0
+trace: 
+-- err
+    1 2:29             install h0 Alloc: Alloc
+    2 2:29             enter fn main @0
+    3 3:29               perform Alloc.alloc -> h0 Alloc [tail]
+    4 3:29               alloc o0 G in r0
+    5 4:5                destroy o0 G
+    6 4:5                free o0 G in r0
+    7 4:5                perform Alloc.free -> h0 Alloc [tail]
+    8 5:29               perform Alloc.alloc -> h0 Alloc [tail]
+    9 5:29               alloc o2 G in r0
+   10 6:5                leak o2 G
+   11 7:32               perform Alloc.alloc -> h0 Alloc [tail]
+   12 8:30               perform Alloc.free -> h0 Alloc [tail]
+   13 9:32               perform Alloc.alloc -> h0 Alloc [tail]
+   14 10:32              perform Alloc.alloc -> h0 Alloc [tail]
+   15 13:5             return fn main @0
+   16 13:5             unfreed: 5 heap allocations
+   17 13:5             outcome value 0

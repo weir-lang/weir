@@ -1,0 +1,41 @@
+# `weir kernel` leaves out a handler R-Spawn clause 25 may refuse, which `KW.check` does not
+# transcribe: one given a capability, with a field naming a region beside a borrow field
+# (decision 16503). Given none it stays inside, as `weir check` accepts it.
+-- replaces tests/cli.rs kernel_leaves_out_a_handler_judged_as_a_call
+-- file given.w
+struct Node: forget copy { v: Int }
+effect Go { tail op go() -> Unit; }
+handler I for Go { tail go() { () } }
+handler H[i: Go](p: &Node, n: Ref[_] Node) for Go { tail go() { i.go(); let n = self.n; n.v = 9 } }
+fn main[al: Alloc]() -> Int {
+    let a = arena[al]();
+    let y = alloc_ref(a, Node { v: 1 });
+    with i = I { i.go(); with g = H[i](&*y, y) { g.go() } };
+    y.v
+}
+-- run weir check --format short given.w
+-- exit 1
+-- err
+given.w:8:26: error[R-Spawn]: `H` writes the storage of its region `_`, and an argument hands it region `a` at a position whose type does not name that storage: the handler sees them as distinct, and may share one with a cross-thread child while writing the other
+-- run weir kernel given.w
+-- exit 2
+-- err
+outside the fragment: a handler naming a region beside a borrow field (R-Spawn clause 15) at given.w:4
+-- fresh
+-- file alone.w
+struct Node: forget copy { v: Int }
+effect Go { tail op go() -> Unit; }
+handler I for Go { tail go() { () } }
+handler H(p: &Node, n: Ref[_] Node) for Go { tail go() { let n = self.n; n.v = 9 } }
+fn main[al: Alloc]() -> Int {
+    let a = arena[al]();
+    let y = alloc_ref(a, Node { v: 1 });
+    with i = I { i.go(); with g = H(&*y, y) { g.go() } };
+    y.v
+}
+-- run weir check alone.w
+-- out
+ok
+-- run weir kernel alone.w
+-- out
+{"effects":[{"name":"Panic","ops":[{"kind":"raise","name":"panic","params":[{"name":"m","ty":"str"}],"ret":"never","line":0,"keeps":[]}],"line":0},{"name":"Fatal","ops":[{"kind":"terminal","name":"fatal","params":[{"name":"m","ty":"str"}],"ret":"never","line":0,"keeps":[]}],"line":0},{"name":"Process","ops":[{"kind":"terminal","name":"abort","params":[],"ret":"never","line":0,"keeps":[]}],"line":0},{"name":"Throw","ops":[{"kind":"raise","name":"throw","params":[{"name":"e","ty":"str"}],"ret":"never","line":0,"keeps":[]}],"line":0},{"name":"Signal","ops":[{"kind":"tail","name":"store","params":[{"name":"m","ty":"str"}],"ret":"unit","line":0,"keeps":[]}],"line":0},{"name":"Stderr","ops":[{"kind":"tail","name":"write","params":[{"name":"m","ty":"str"}],"ret":"unit","line":0,"keeps":[]}],"line":0},{"name":"Free","ops":[{"kind":"tail","name":"free","params":[],"ret":"unit","line":0,"keeps":[]}],"line":0},{"name":"Alloc","ops":[{"kind":"tail","name":"free","params":[],"ret":"unit","line":0,"keeps":[]},{"kind":"fallible","name":"alloc","params":[],"ret":"unit","line":0,"keeps":[]},{"kind":"tail","name":"resize","params":[],"ret":"unit","line":0,"keeps":[]}],"line":0},{"name":"Stdout","ops":[{"kind":"tail","name":"write","params":[{"name":"s","ty":"str"}],"ret":"unit","line":0,"keeps":[]}],"line":0},{"name":"Go","ops":[{"kind":"tail","name":"go","params":[],"ret":"unit","line":2,"keeps":[]}],"line":2}],"structs":[{"name":"Node","destr":"forget","copy":true,"fields":[{"name":"v","ty":"int","line":1}],"drop":null,"dropCaps":[],"dropLine":0,"line":1}],"enums":[],"handlers":[{"name":"PanicIsFatal","caps":[{"name":"f","effect":"Fatal","bound":{"kinds":[],"attrs":[],"optIn":null,"row":null,"line":null},"line":0,"region":null}],"fields":[],"mutFields":[],"effect":"Panic","shared":false,"regionFrom":null,"clauses":[{"kind":"terminal","op":"panic","params":[{"name":"m","ty":"str"}],"cont":null,"body":{"seq":{"line":0,"a":{"unit":{"line":0}},"b":{"perform":{"line":0,"c":"f","op":"fatal","args":[{"read":{"line":0,"p":{"var":{"x":"m"}}}}]}}}},"line":0}],"finallyCap":null,"finBody":null,"finLine":0,"line":0},{"name":"RtFailsafe","caps":[{"name":"a","effect":"Signal","bound":{"kinds":[],"attrs":[],"optIn":null,"row":null,"line":null},"line":0,"region":null},{"name":"p","effect":"Process","bound":{"kinds":[],"attrs":[],"optIn":null,"row":null,"line":null},"line":0,"region":null}],"fields":[],"mutFields":[],"effect":"Panic","shared":false,"regionFrom":null,"clauses":[{"kind":"terminal","op":"panic","params":[{"name":"m","ty":"str"}],"cont":null,"body":{"seq":{"line":0,"a":{"perform":{"line":0,"c":"a","op":"store","args":[{"str":{"line":0,"s":"fault"}}]}},"b":{"seq":{"line":0,"a":{"unit":{"line":0}},"b":{"perform":{"line":0,"c":"p","op":"abort","args":[]}}}}}},"line":0}],"finallyCap":null,"finBody":null,"finLine":0,"line":0},{"name":"I","caps":[],"fields":[],"mutFields":[],"effect":"Go","shared":false,"regionFrom":null,"clauses":[{"kind":"tail","op":"go","params":[],"cont":null,"body":{"seq":{"line":3,"a":{"unit":{"line":3}},"b":{"unit":{"line":3}}}},"line":3}],"finallyCap":null,"finBody":null,"finLine":0,"line":3},{"name":"H","caps":[],"fields":[{"name":"p","ty":{"ref":{"t":{"struct":{"name":"Node"}}}}},{"name":"n","ty":{"rref":{"r":"_","t":{"struct":{"name":"Node"}}}}}],"mutFields":[],"effect":"Go","shared":false,"regionFrom":null,"clauses":[{"kind":"tail","op":"go","params":[],"cont":null,"body":{"let_":{"line":4,"x":"n","ty":null,"e":{"read":{"line":4,"p":{"selfField":{"f":"n"}}}},"body":{"seq":{"line":4,"a":{"unit":{"line":4}},"b":{"assign":{"line":4,"p":{"field":{"p":{"var":{"x":"n"}},"f":"v"}},"e":{"int":{"line":4,"n":9}}}}}}}},"line":4}],"finallyCap":null,"finBody":null,"finLine":0,"line":4}],"fns":[{"name":"main","isPub":false,"tparams":[],"caps":[{"name":"al","effect":"Alloc","bound":{"kinds":[],"attrs":[],"optIn":null,"row":null,"line":null},"line":5,"region":null}],"regions":[],"params":[],"ret":"int","retLine":5,"body":{"let_":{"line":6,"x":"a","ty":null,"e":{"arena":{"line":6,"c":"al"}},"body":{"let_":{"line":7,"x":"y","ty":null,"e":{"allocRef":{"line":7,"leak":false,"o":{"var":{"x":"a"}},"e":{"fieldLit":{"line":7,"name":"Node","fields":[["v",7]],"args":[{"int":{"line":7,"n":1}}]}}}},"body":{"seq":{"line":8,"a":{"with_":{"line":8,"c":"i","h":"I","caps":[],"args":[],"body":{"seq":{"line":8,"a":{"perform":{"line":8,"c":"i","op":"go","args":[]}},"b":{"seq":{"line":8,"a":{"unit":{"line":8}},"b":{"with_":{"line":8,"c":"g","h":"H","caps":[],"args":[{"borrow":{"line":8,"p":{"deref":{"p":{"var":{"x":"y"}}}}}},{"read":{"line":8,"p":{"var":{"x":"y"}}}}],"body":{"seq":{"line":8,"a":{"unit":{"line":8}},"b":{"perform":{"line":8,"c":"g","op":"go","args":[]}}}}}}}}}}}},"b":{"seq":{"line":9,"a":{"unit":{"line":10}},"b":{"read":{"line":9,"p":{"field":{"p":{"var":{"x":"y"}},"f":"v"}}}}}}}}}}}},"line":5}]}

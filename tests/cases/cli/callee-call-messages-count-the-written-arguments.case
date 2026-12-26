@@ -1,0 +1,36 @@
+# The checker reads a call `f(a…)` of a value as the method call `f.call(a…)`: a message
+# about it, or pointing at it, names its argument 1 as the callee and its call as the
+# callee's, and counts the written arguments from 1 (decision 12602).
+-- replaces tests/cli.rs callee_call_messages_count_the_written_arguments
+-- file callee_call.weir
+use std::buf::{Buf};
+fn id<P: Fn(usize) -> usize>(f: P) -> P { f }
+fn count<F: Fn(Int) -> Int>(f: F) -> Int with F::E { f(f(1)) }
+fn gone() -> usize with Alloc { let v: Buf<Int> = Buf::new(); v.push(1); let g = id(|x| x +% v.len()); destroy v; g(1) }
+fn main() -> usize with Alloc, Panic {
+    let v: Buf<Int> = Buf::new();
+    v.push(1);
+    let g = id(|x| { v.push(2); x });
+    let first = &v[0];
+    let a = g(0);
+    a +% usize::try_from(*first).unwrap_or(0)
+}
+-- run weir check --format short callee_call.weir
+-- exit 1
+-- err
+callee_call.weir:4:115: error[R-Escape]: `g` depends on `v`, which has been moved or destroyed
+callee_call.weir:4:115: error[R-Escape]: `g` depends on `v`, which has been moved or destroyed
+callee_call.weir:10:13: error[R-Loan]: `g` holds the `&mut v` borrow, which the shared borrow `&v` ended: a shared borrow and a mutable one of the same place cannot both be used; take `&v` after the last use of `g`, or read `v` through `g`
+callee_call.weir:8:16: note: the `&mut` borrow is taken here
+callee_call.weir:9:18: note: the shared borrow `&v` is taken here, which ends it
+callee_call.weir:11:27: error[R-Loan]: `first` holds the shared loan `&v[0]`, ended by the call of `g`, which writes through `g`: while a borrow is live, nothing else borrows its place `&mut` or writes it
+callee_call.weir:9:17: note: the loan is taken here
+callee_call.weir:10:13: note: and ended here
+-- fresh
+-- copy tests/rust-oracle/closures/2229_closure_analysis--run_pass--issue-88372.weir issue-88372.weir
+-- run weir check --format short issue-88372.weir
+-- exit 1
+-- err
+issue-88372.weir:8:9: error[R-Loan]: `validate(&mut position)` hands on `validate`, which may write `position`, together with argument 1, which reaches it too (`validate` holds a borrow of `position`, stored there earlier: by a store, or by a call it was handed to with that value): the code receiving them takes them for distinct storage
+issue-88372.weir:15:5: error[R-Loan]: `solve(|_| ())` hands on argument 1, which may write `position`, together with argument 2, which reaches it too (`validate` holds a borrow of `position`, stored there earlier: by a store, or by a call it was handed to with that value): the code receiving them takes them for distinct storage
+issue-88372.weir:15:5: note: in `solve` at `F::E` = {}

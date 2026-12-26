@@ -1,0 +1,150 @@
+# Only `net_world`'s own `sync_errno` clause decides the sync it serves (decisions 5381, 6338):
+# its failed sync is explained at the program's `sync`, as the disk's faults are; a draw in a
+# program's handler whose op is also named `sync_errno` is explained in that clause's frame,
+# as any user clause's is. `tests/std/search_net_disk.weir` with the network's `fail` (which
+# fails syncs too) in place of `disk_faults`, coin 6: the first sync's failure.
+-- replaces tests/cli.rs explain_path_places_a_sync_draw_by_its_handler
+-- file nsync.weir
+// A network and a disk in one world (systems.md §21.14; `tests/std.rs`
+// `storage_bugs_found_by_search`): `net_world` serves the simulated tree's files as its `Net`, and
+// `disk_faults` makes them misbehave, each fault drawn from the world's draws as the network's
+// are. A server appends each byte a client sends to its log and acknowledges it once a `sync`,
+// tried up to three times, makes it durable; the client sends three. The server then checks its
+// log holds every byte it acknowledged. Under `Search(2)` `weir explore` finds the history in
+// which a sync fails and its pages are evicted too (the failed sync's rare arm: the byte is gone
+// from reads as well as from the disk), the retry succeeds without writing it and the byte is
+// acknowledged anyway (value -2); treating a failed sync as fatal (`tests/std.rs` makes that
+// change) passes every history. With the failed sync's common arm the byte stays readable and
+// only a crash shows it lost; a crash of a node in such a world settles the disk where it
+// happens (`std::sim::lose_unsynced`; `search_node_disk.weir`).
+use std::fs::{Fs, Dir, Writer};
+use std::net::{Addr, Net, Socket, Listener};
+use std::sim::{net_world, Network, Draws, disk_root};
+
+// Syncs `f`, trying up to three times: the bug, since a failure left what a retry would sync off
+// the disk for good.
+fn sync_log(f: &Writer) -> Bool with Fs {
+    let tries = 0;
+    let synced = false;
+    while !synced && tries < 3 {
+        if f.sync().is_ok() { synced = true };
+        tries += 1
+    };
+    synced
+}
+
+// Appends byte `b` at `at` of `log` and makes it durable: whether it is.
+fn store(log: &Writer, b: &[u8], at: usize) -> Bool with Fs {
+    match log.write_at(b, at) {
+        Ok(1usize) => sync_log(log),
+        _ => false,
+    }
+}
+
+// Serves one connection: each byte stored in `log` and acknowledged (`k`) once durable, `e`
+// when the disk failed it. How many it acknowledged.
+fn serve(s: &Socket, log: &Writer) -> Int with Net, disk: Fs {
+    let acked = 0;
+    let open = true;
+    while open {
+        let b = [0u8; 1];
+        match s.recv(&mut b) {
+            Ok(1) => {
+                let reply = [b'e'; 1];
+                if store(log, &b, acked.wrap::<usize>()) {
+                    acked +%= 1;
+                    reply[0] = b'k'
+                };
+                open = s.send(&reply) == Ok(1)
+            },
+            _ => open = false,
+        }
+    };
+    acked
+}
+
+// The server, its log in the directory `d`: serves one client, then checks the log holds every
+// byte it acknowledged: how many, or -2.
+fn server(l: &Listener, d: &Dir) -> Int with net: Net, disk: Fs {
+    let Ok(log) = d.open_or_create(b"log") else { return -1 };
+    let r = match l.accept() {
+        Ok(s) => {
+            let n = serve(&s, &log);
+            match log.size() {
+                Ok(k) => if k.wrap::<Int>() < n { -2 } else { n },
+                Err(_) => -1,
+            }
+        },
+        Err(_) => -1,
+    };
+    let _c = log.close();
+    r
+}
+
+// The client: sends three bytes, one at a time, each waiting for its reply.
+fn client(port: u16) with Net {
+    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return };
+    let i = 0;
+    let up = true;
+    while up && i < 3 {
+        let b = [b'a'; 1];
+        up = s.send(&b) == Ok(1) && s.recv(&mut b) == Ok(1);
+        i += 1
+    };
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Search(1), Network { fail: 1, short: 0, latency: 0, cut: 0 }, || {
+        match Listener::bind(Addr::loopback(7300), 8) {
+            Ok(l) => {
+                spawn(|| client(7300));
+                match disk_root() {
+                    Ok(d) => ({
+                        server(&l, &d)
+                    }),
+                    Err(_) => -1,
+                }
+            },
+            Err(_) => -1,
+        }
+    })
+}
+
+//> outcome: value 3
+//> trace:
+-- run weir run --coins 6 --explain-path nsync.weir
+-- out
+rare arms: 1
+  #6 fault: sync failed (EIO) at nsync.weir:23:12 in sync_log ← store (nsync.weir:32:23) ← serve (nsync.weir:47:20) ← server (nsync.weir:65:21) ← closure (nsync.weir:96:25)
+    not durable: 1 byte written at 0 to log
+outcome: value 3
+trace: 
+-- fresh
+-- file user.weir
+use std::rand::{Draw};
+use std::sim::{world, Draws};
+
+effect Store { once fn sync_errno() -> Bool; }
+
+handler Flaky for Store with Draw {
+    once fn sync_errno() cont k {
+        let f = Draw.fault(5);
+        resume k(!f)
+    }
+}
+
+fn save() -> Int with Store {
+    if sync_errno() { 1 } else { 2 }
+}
+
+fn main() -> Int with Alloc, Panic {
+    world(0, Draws::Search(1), || {
+        with Flaky { save() }
+    })
+}
+-- run weir run --coins 0 --explain-path user.weir
+-- out
+rare arms: 1
+  #0 fault: the fault point fired at user.weir:8:17 in Flaky.sync_errno ← save (user.weir:14:8) ← closure (user.weir:19:22) ← main (user.weir:18:5)
+outcome: value 2
+trace: 

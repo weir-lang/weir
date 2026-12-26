@@ -115,10 +115,6 @@ fn sample(all: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-/// Tests of the runtime the self-hosted `weir` does not run yet: it says R-Interface of a module they
-/// load whose `.iface` is current by the Rust one (a region read that has no name). It only shrinks.
-const NOT_RUN: [&str; 2] = ["selfhost/rt/paths_test.weir", "selfhost/rt/uring_test.weir"];
-
 #[test]
 fn every_test_passes() {
     let all = modules();
@@ -144,16 +140,12 @@ fn every_test_passes() {
             .args(sample.iter().filter(|_| *file == TESTS))
             .output()
             .expect("run a weir");
-        let not_run = NOT_RUN.contains(file);
         if out.status.success() {
-            return not_run.then(|| format!("{file}: it passes: take it out of `NOT_RUN`"));
+            return None;
         }
         let said = [out.stdout, out.stderr].map(|s| String::from_utf8_lossy(&s).into_owned());
         let said = said.concat();
         let first = (said.lines()).find(|l| !l.is_empty() && !l.ends_with(": ok"));
-        if not_run && said.contains("R-Interface") {
-            return None;
-        }
         Some(format!("{file}: {}", first.unwrap_or("no word")))
     });
     no_faults(

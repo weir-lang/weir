@@ -1,0 +1,32 @@
+# The handle cells a type holds (`holder_positions`' `Cell` positions) depend on the bounds of
+# the type parameters in scope: two functions over one `Rc` cell type, each storing a value of
+# the parameter the other bounds `owned`, are each R-Store at their own store, whichever is
+# checked first (a list kept across their scopes dropped the second).
+-- replaces tests/cli.rs rc_cell_stores_under_crossed_owned_bounds_are_each_reported
+-- file main.w
+struct Two<A, B>: forget { a: A, b: B }
+fn put<T: copy>[Lock: Lock](m: &Mutex[Option<T>], r: &T) -> Unit {
+    Lock.with_lock(m, |o: &mut Option<T>| -> Unit { let old = replace(o, Some<T>(*r)); destroy old; });
+}
+fn second<T: copy owned, U: copy>[al: Alloc, Lock: Lock](v: U) -> U {
+    let c: Rc[_] Two<Mutex[Option<T>], Mutex[Option<U>]> = rc[al](Two<Mutex[Option<T>], Mutex[Option<U>]> { a: mutex<Option<T>>(None<T>()), b: mutex<Option<U>>(None<U>()) });
+    let x = v;
+    put<U>[Lock](&(*c).b, &x);
+    destroy c;
+    v
+}
+fn first<T: copy, U: copy owned>[al: Alloc, Lock: Lock](v: T) -> T {
+    let c: Rc[_] Two<Mutex[Option<T>], Mutex[Option<U>]> = rc[al](Two<Mutex[Option<T>], Mutex[Option<U>]> { a: mutex<Option<T>>(None<T>()), b: mutex<Option<U>>(None<U>()) });
+    let x = v;
+    put<T>[Lock](&(*c).a, &x);
+    destroy c;
+    v
+}
+fn main[al: Alloc, Lock: Lock]() -> Int { first<Int, Int>[al, Lock](7) +% second<Int, Int>[al, Lock](7) }
+-- run weir check --format short main.w
+-- exit 1
+-- err
+main.w:8:5: error[R-Store]: this call may store a borrow into a `Mutex` in an `Rc` or `Arc` cell its arguments reach, past the handle: every copy of the handle reaches it, outside local storage, where its origin cannot be confined; a value of type parameter `U` counts as holding a borrow unless its bound says `owned` (`copy` admits `&U`): declare `U: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.w:5:33: help: declare `U: copy owned`: no value of `U` holds a borrow
+main.w:15:5: error[R-Store]: this call may store a borrow into a `Mutex` in an `Rc` or `Arc` cell its arguments reach, past the handle: every copy of the handle reaches it, outside local storage, where its origin cannot be confined; a value of type parameter `T` counts as holding a borrow unless its bound says `owned` (`copy` admits `&U`): declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)
+main.w:12:17: help: declare `T: copy owned`: no value of `T` holds a borrow

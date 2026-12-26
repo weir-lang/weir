@@ -1,0 +1,49 @@
+# `explore --conform` prints the steps outside the check's run-order graph and exits 8 when
+# every path still ended in an outcome: `helper`'s envelope for `g` excludes A (its guard's
+# `div_proved` knows no fact on `d`, the result of a `pub` function, which infers none), so
+# the check never ran the guard at
+# `g()`, which the unchecked run does, on the path whose `coin()` answers `true`, which the
+# line names as `weir run --coins` takes it.
+-- replaces tests/cli.rs explore_conform_reports_unchecked_edges
+-- file conform.w
+handler Catch for Throw { raise throw(m: Str) { event("caught") } }
+pub fn five() -> Int { 5 }
+fn helper(g: fn() -> Unit) -> Unit {
+    let d = five();
+    { g() } on_abort { let q = div_proved(10, d); () };
+    ()
+}
+fn main() -> Unit { with t = Catch { if coin() { helper(|| -> Unit { t.throw("x") }) } else { () } } }
+-- run weir explore --conform conform.w
+-- exit 1
+-- err
+error[R-OverflowFact]: `div_proved` may overflow or divide by zero
+ --> conform.w:5:32
+  |
+5 |     { g() } on_abort { let q = div_proved(10, d); () };
+  |                                ^^^^^^^^^^^^^^^^^
+  = no fact makes `d` nonzero; put `Panic` in the row to trap instead, use a wrapping or `checked_`
+    form, or establish it with a dominating `if`
+
+error[R-Envelope]: the callback passed for `g` takes edges {A}, outside `helper`'s envelope {S}
+ --> conform.w:8:50
+  |
+8 | ...h { if coin() { helper(|| -> Unit { t.throw("x") }) } else { () } } }
+  |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+-- run weir explore --conform --unchecked conform.w
+-- exit 8
+-- out
+paths: 2 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value (): 2 paths
+unconformed: conform.w:5:7: the guard of the expression at conform.w:5:5 ran for an abort here, which the check never ran it at (--coins 0)
+-- fresh
+-- file outcomes.w
+fn main() -> Int { if coin() { 1 } else { if coin() { 1 } else { 2 } } }
+-- run weir explore --conform outcomes.w
+-- out
+paths: 3 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 1 paths
+  value 1: 2 paths
