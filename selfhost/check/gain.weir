@@ -112,7 +112,7 @@ pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Al
         Ends(l, caps) => {
             let to: Buf<Lands> = Buf::new();
             let found = s.reach(cx, Node::Local(l));
-            to.push(Lands { ty: cx.local_of(l).ty, found, keeper: None });
+            to.push(Lands { ty: cx.local_of(l).ty, found, keepers: Buf::new() });
             let caps = Buf::from_slice(rows(&cx.here.trace.deps, caps));
             clauses_store(cx, s, &to, &caps, line, &mut out)
         },
@@ -125,8 +125,8 @@ pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Al
 struct Lands {
     ty: TyId,
     found: Buf<Origin>,
-    // The handle that the value was borrowed past: what holds that has none of the payload.
-    keeper: Option<TyId>,
+    // The handles that the value was borrowed past: what holds one has none of the payload.
+    keepers: Buf<TyId>,
 }
 
 // Those of the values `vs`, but of the code among them.
@@ -136,8 +136,8 @@ fn values(cx: &mut Cx, s: &Nodes, vs: &Buf<ValId>) -> Buf<Lands> with Alloc, Pan
         let ty = cx.here.trace.val(v).0;
         if is_code(cx, v) || !cx.borrows(ty) && !cx.types.has_regions(ty) { continue };
         let found = s.reach(cx, Node::Val(v));
-        let keeper = if found.is_empty() { None } else { origin::handle_of(cx, v) };
-        out.push(Lands { ty, found, keeper })
+        let keepers = if found.is_empty() { Buf::new() } else { origin::handles_of(cx, v) };
+        out.push(Lands { ty, found, keepers })
     };
     out
 }
@@ -188,7 +188,7 @@ fn clauses_store(
         for &c in caps {
             if c == i { continue };
             for t in &field_types(cx, c) {
-                let x = Lands { ty: *t, found: s.reach(cx, Node::Inst(c)), keeper: None };
+                let x = Lands { ty: *t, found: s.reach(cx, Node::Inst(c)), keepers: Buf::new() };
                 stores_in(cx, &x, &from, Only::Locks, line, out)
             }
         }
@@ -747,8 +747,8 @@ fn spread(
     // The `unsafe` code of what holds raw storage stores as the mutex beside that tells (R-UnsafeScope
     // clause 4).
     let locks = locks || holds_raw(cx, cx.types.stripped(t));
-    let keeper = if found.is_empty() { None } else { origin::handle_of(cx, v) };
-    let to = Lands { ty: t, found, keeper };
+    let keepers = if found.is_empty() { Buf::new() } else { origin::handles_of(cx, v) };
+    let to = Lands { ty: t, found, keepers };
     stores_in(cx, &to, from, if locks { Only::None } else { Only::Muts }, line, out)
 }
 
@@ -768,9 +768,9 @@ fn stores_in(
     line: u32,
     out: &mut Buf<Gain>,
 ) with Alloc, Panic {
-    let (t, keeper) = (to.ty, to.keeper);
+    let t = to.ty;
     let found = Buf::from_slice(&to.found);
-    found.retain(|o| o.own || Some(o.ty) != keeper);
+    found.retain(|o| o.own || !to.keepers.contains(&o.ty));
     for p in &positions(cx, t).list {
         let skips = match p.kind {
             Cell => true,
@@ -818,16 +818,17 @@ fn stores_in(
         if p.kind is Lock {
             past(cx, t, p.ty, from, line, true, out);
             // Or where it was borrowed past one.
-            let h = keeper ?? continue;
-            let r = match cx.ty(h) {
-                Rc(_, r, _) | Ref(r, _) | Gen(r, _) => r,
-                _ => continue,
-            };
-            // A type parameter's value takes no borrow of storage of another type.
-            let shown = shows_borrow(cx, p.ty);
-            let of = Buf::from_slice(from);
-            of.retain(|o| shown || o.ty == ERROR || cx.borrows(o.ty));
-            out.push(Gain { to: Node::Region(r), ty: p.ty, of, line, handle: Some(h) })
+            for &h in &to.keepers {
+                let r = match cx.ty(h) {
+                    Rc(_, r, _) | Ref(r, _) | Gen(r, _) => r,
+                    _ => continue,
+                };
+                // A type parameter's value takes no borrow of storage of another type.
+                let shown = shows_borrow(cx, p.ty);
+                let of = Buf::from_slice(from);
+                of.retain(|o| shown || o.ty == ERROR || cx.borrows(o.ty));
+                out.push(Gain { to: Node::Region(r), ty: p.ty, of, line, handle: Some(h) })
+            }
         }
     }
 }

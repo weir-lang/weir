@@ -2561,33 +2561,65 @@ pub fn made_by(cx: &mut Cx) -> &Makers with Alloc, Panic {
     cx.here.made.as_ref().expect("it was made")
 }
 
-// The handle that the borrow `v` points past, as its literal says, or that of the local it is read from.
-pub fn handle_of(cx: &mut Cx, v: ValId) -> Option<TyId> with Alloc, Panic {
-    let v = v;
-    for _ in 0..4 {
-        if v == NONE { return None };
-        let from: Option<Place> = lent_place(&cx.here.trace, v);
-        if from.is_none() {
-            made_by(cx);
-            let made = cx.here.made.as_ref()?;
-            for &(_, r) in made.of(v) {
-                if let Act::Reads(_, p) = cx.here.trace.rows[usize::from(r)].act {
-                    from = Some(p);
-                    break
+// How many values `handles_of` goes back over.
+const FOLLOWED: usize = 64;
+
+// The handles that the borrow `v` may point past, on any path: as its literal says, those of the locals it is
+// read from and, where a call answers one of a mutex, those by which what that was handed leads to one.
+pub fn handles_of(cx: &mut Cx, v: ValId) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    let (left, met): (Buf<(ValId, Bool)>, Buf<ValId>) = (Buf::new(), Buf::new());
+    let locked = if v == NONE { None } else { payload_of(cx, cx.here.trace.val(v).0) };
+    left.push((v, false));
+    made_by(cx);
+    while let Some((v, called)) = left.pop() {
+        if v == NONE || met.contains(&v) || met.len() == FOLLOWED { continue };
+        met.push(v);
+        let places: Buf<Place> = Buf::new();
+        if let Some(p) = lent_place(&cx.here.trace, v) { places.push(p) };
+        let made = cx.here.made.as_ref() ?? return out;
+        for &(_, r) in made.of(v) {
+            let (vs, called) = match cx.here.trace.rows[usize::from(r)].act {
+                Act::Reads(_, p) => {
+                    places.push(p);
+                    continue
+                },
+                Joins(_, vs) => (vs, called),
+                Answers(_, vs, _) => (vs, true),
+                _ => continue,
+            };
+            if called && locked.is_none() { continue };
+            for &u in rows(&cx.here.trace.lists, vs) { left.push((u, called)) }
+        };
+        for &p in &places {
+            if let Some(h) = p.handle && !called && !out.contains(&h) { out.push(h) };
+            if !called && (p.handle.is_some() || p.past) { continue };
+            if let (true, Some(u)) = (called && is_local(p.root) && p.root != SELF, locked) {
+                locks_past(cx, cx.local_of(p.root).ty, u, &mut out)
+            };
+            let made = cx.here.made.as_ref() ?? return out;
+            for &(_, r) in made.of_local(p.root) {
+                if let Binds(_, u) | Stores(_, u, _) = cx.here.trace.rows[usize::from(r)].act {
+                    left.push((u, called))
                 }
             }
-        };
-        let p = from ?? return None;
-        if p.handle.is_some() || p.past { return p.handle };
-        for s in rows(&cx.here.trace.steps, p.steps) { if s is Step::Field(_) { return None } };
-        made_by(cx);
-        let made = cx.here.made.as_ref()?;
-        v = NONE;
-        for &(_, r) in made.of_local(p.root) {
-            if let Act::Binds(_, u) = cx.here.trace.rows[usize::from(r)].act { v = u }
         }
     };
-    None
+    out
+}
+
+// What the mutex holds that a borrow of type `t` is of.
+fn payload_of(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
+    let Ty::Borrow(_, m) = cx.ty(t) else { return None };
+    if let Ty::Mutex(u) = cx.ty(m) { Some(u) } else { None }
+}
+
+// Adds the handles past which a value of type `t` leads to a mutex that may hold a `u`.
+fn locks_past(cx: &mut Cx, t: TyId, u: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+    for p in &holds::positions(cx, t).list {
+        let h = p.handle ?? continue;
+        if p.kind is Lock && !out.contains(&h) && holds::may_be(cx, p.ty, u) { out.push(h) }
+    }
 }
 
 // The type of field `f` of a value of type `t`, whose home is not looked at.
