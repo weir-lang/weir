@@ -15,14 +15,15 @@ use elab::cx::{Bound, Cx, Instance, Lack};
 use elab::fault::{Rule};
 use elab::hir::{After, FnRow, RowEnd};
 use elab::infer::{Lit};
-use elab::name::{ALLOC, FREE, HEAP, HOME, MAIN, Name, PANIC, THROW};
+use elab::name::{ALLOC, FREE, HEAP, HOME, LOCK, MAIN, Name, PANIC, THROW};
 use elab::place::{bind_types};
 use elab::naming::{renumber};
 use elab::prog::{Effect, Fn, HandlerText, Item, Kin, PRELUDE, Sort, TParam};
 use elab::rowtab::{Row, row_here, supplies};
 use elab::show;
 use elab::sig::{head};
-use elab::types::{Binds, CapParam, EffectId, NO_BOUND, NO_TYS, Region, STR, Ty, TyId};
+use elab::types::{Binds, BoundExpr, BoundTerm, CapParam, EffectId, Listed, NO_BOUND, NO_TYS, Region};
+use elab::types::{STR, Ty, TyId};
 use place::{Place};
 use table::{List, Span, rows};
 
@@ -203,7 +204,9 @@ const FEATURES: [(&[u8], Str, Str); 4] = [
 pub fn lacks<T: Display>(cx: &mut Cx, at: Place, n: Need, text: &T) with Alloc, Panic {
     let d = Diagnostic::error(Rule::Cap.name(), at, text);
     let advice = None;
-    if let (false, Some(f)) = (is_trait(cx, n.effect), reader(cx)) {
+    if let Some(why) = excluded(cx, n) {
+        d.text.push_fmt(&why)
+    } else if let (false, Some(f)) = (is_trait(cx, n.effect), reader(cx)) {
         let r = cx.prog.fn_of(f);
         if r.is_root() && !given_by_root(cx, r, n.effect) {
             advice = Some(root_advice(cx, r, n.effect))
@@ -240,6 +243,71 @@ pub fn lacks<T: Display>(cx: &mut Cx, at: Place, n: Need, text: &T) with Alloc, 
     let by = n.op.map(|o| show::name(cx, o));
     cx.here.lacks.push(Lack { fault: cx.faults.len(), cap, by, within: cx.here.closure, advice });
     cx.report(d)
+}
+
+// Why the row of the function being read may not take `n`: its limit leaves it out.
+fn excluded(cx: &Cx, n: Need) -> Option<String> with Alloc, Panic {
+    let r = cx.prog.fn_of(reader(cx)?);
+    let l = r.limit?;
+    let of = cx.hir.fn_row(r.from?);
+    if admits(cx, l, n) { return None };
+    let limit = String::from_utf8_lossy(cx.hir.sources.slice(of.limit_at?.of(r.file)));
+    let e = show::item(cx, Item::Effect(n.effect));
+    let how = if n.effect == cx.prelude_effect(ALLOC) || n.effect == cx.prelude_effect(FREE) {
+        "allocate from memory it is given, through an allocator over it (`with pool = FixedBuffer(buf, 0) { … new[pool] … }`), or allocate before the real-time path starts"
+    } else if n.effect == cx.prelude_effect(LOCK) {
+        "a lock may block; share state through atomics or a lock-free structure"
+    } else {
+        "move this work out of the limited code"
+    };
+    Some(
+        String::from_fmt(
+            f"; `{show::name(cx, of.name)}` runs within `{limit}`, which excludes `{e}`, so adding it to the row would be R-Residual: {how}",
+        ),
+    )
+}
+
+// Whether limit `l` admits `n`: its op, by the effect that declares it, else every op it has.
+fn admits(cx: &Cx, l: BoundExpr, n: Need) -> Bool with Panic {
+    cx.types.terms.at(l.0).iter().all(
+        |t| match *t {
+            BoundTerm::Named(l) => {
+                let of = cx.prog.limits.at(l);
+                // One declared after `l` is refused there.
+                admits(cx, of.expr, n)
+            },
+            BoundTerm::Parts(Some(Listed::Only(es)), _, _) => named_all(
+                cx,
+                es,
+                n.effect,
+                n.op,
+                true,
+            ),
+            BoundTerm::Parts(Some(Listed::Except(es)), _, _) => {
+                named_all(cx, es, n.effect, n.op, false)
+            },
+            BoundTerm::Parts(None | Some(Listed::Any), _, _) => true,
+        },
+    )
+}
+
+// Whether each effect that declares `op`, or any op, for `e` is one of `es` or of their parents, or,
+// without `among`, is none of them.
+fn named_all(cx: &Cx, es: List<EffectId>, e: EffectId, op: Option<Name>, among: Bool) -> Bool with
+    Panic,
+{
+    let declares = match op {
+        Some(o) => cx.prog.own_op(e, o).is_some(),
+        None => cx.prog.effect(e).ops.count() != 0,
+    };
+    if declares {
+        let is = cx.types.effects.at(es).iter().any(|&x| cx.prog.includes(x, e));
+        if is != among { return false };
+        if op.is_some() { return true }
+    };
+    rows(&cx.prog.parents, cx.prog.effect(e).parents).iter().all(
+        |&p| named_all(cx, es, p, op, among),
+    )
 }
 
 // `d` with the fix `title`, which adds `atom` to the row that ends at `e` in file `file`.
@@ -709,6 +777,21 @@ pub fn may_serve(cx: &mut Cx, e: EffectId, t: TyId) -> Bool with Alloc, Panic {
         if cx.types.get(target) is Ty::Param(_) || head(cx, target) == of { return true }
     };
     false
+}
+
+// The types that the impls of trait `e` for a target of the form of `t` take as argument `j`.
+pub fn taken(cx: &mut Cx, e: EffectId, t: TyId, j: usize) -> Buf<TyId> with Alloc, Panic {
+    let of = head(cx, cx.infer.shallow(&cx.types, t));
+    let out: Buf<TyId> = Buf::new();
+    let next = cx.prog.canons_of(e);
+    while let Some(id) = next {
+        let c = cx.prog.canon(id);
+        next = c.next;
+        let target = cx.types.tys(c.args)[0];
+        if !(cx.types.get(target) is Ty::Param(_) || head(cx, target) == of) { continue };
+        if let Some(&t) = cx.types.tys(c.args).get(j) { out.push(t) }
+    };
+    out
 }
 
 // Whether method `f` is one of a receiver of type `this`, and what its row takes resolves there.
