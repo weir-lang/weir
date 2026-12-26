@@ -1796,6 +1796,9 @@ impl<'p> Checker<'p> {
         }
         eff.join_here(fin);
         eff.join(exit_eff);
+        // A callback parameter a clause runs is a closure of the perform that ran the clause,
+        // which charged it there: no name of this code's.
+        esc.calls.clear();
         eff.join_here(esc);
         // Where a clause's value may be the `with`'s, a `fn` value names no one code (W-FnValue).
         if matches!(hi.answer, Answer::Fixed(Ty::Fn(_), _)) {

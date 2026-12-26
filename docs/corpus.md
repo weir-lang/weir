@@ -7089,6 +7089,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-residual-block-callback-edge-quiet** ✅ R-Envelope: R-residual-block-callback-edge's neighbours: a closure that takes no edge, one through a clause whose op says so, and a function bounded by the limit itself (value 6)
 
+**A-residual-block-holds-a-with-that-runs-its-callback** ✅ R-Residual: a `within soft` block installs a handler whose clause runs its callback parameter `f`, beside a parameter of the block's function of that name (value 5)
+
+**R-residual-block-holds-a-with-that-runs-its-callback** ❌ R-Residual: A-residual-block-holds-a-with-that-runs-its-callback's neighbour: the closure the block's own perform supplies calls an extern, which the limit excludes
+
 **A-residual-block-runs-a-clause-callback** ✅ R-Residual: a clause runs its callback in a `within soft` block, and the op declares the callback `within soft`, which every perform holds it to (value 3)
 
 **R-residual-block-runs-a-clause-callback** ❌ R-Residual: A-residual-block-runs-a-clause-callback's neighbour: only the clause writes the limit, which no perform reads

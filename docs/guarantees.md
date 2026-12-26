@@ -19,7 +19,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 
 | § | monitor | reject cases with its `UNCHECKED` line (*monitored*) | of them inside Kernel W (*model-diffed*) | in the Lean machine | theorems the row cites, each found under model/KW |
 |---|---|---|---|---|---|
-| 8.1 | `region-liveness` | 142 | 44 | yes | none |
+| 8.1 | `region-liveness` | 143 | 44 | yes | none |
 | 8.2 | `object-liveness` | 303 | 94 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.3 | `linear` | 139 | 57 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.4 | `explicit-drop` | 111 | 38 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
@@ -34,16 +34,16 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.14 | `ambient` | 175 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.16 | `data-race` | 264 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
-| 8.18 | `shape` | 86 | 49 | yes | `w4_sound` |
+| 8.18 | `shape` | 88 | 49 | yes | `w4_sound` |
 | 8.19 | `fact` | 232 | 0 | no | none |
 | 8.20 | `raw` | 104 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
-| 8.22 | `effect-row` | 214 | 0 | no | none |
-| 8.23 | `frozen-referent` | 516 | 210 | yes | `w4_sound` |
+| 8.22 | `effect-row` | 219 | 0 | no | none |
+| 8.23 | `frozen-referent` | 517 | 210 | yes | `w4_sound` |
 | 8.24 | `noalias` | 77 | 14 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 71 | 9 | no | none |
 
-Corpus: 7724 cases, 4895 of them reject cases; 3297 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1668 cases, 1109 of them reject cases, 804 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 7741 cases, 4905 of them reject cases; 3306 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1668 cases, 1109 of them reject cases, 804 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 
