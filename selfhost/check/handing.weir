@@ -1053,7 +1053,14 @@ fn shared(cx: &Cx, r: &Run, p: &Option<Spot>, q: &Option<Spot>, out: &mut BitSet
 fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Panic {
     for i in 0..args.len() {
         let a = &args[i];
-        let Borrow(Mutability::Mut, u) = cx.ty(a.ty) else { continue };
+        if a.v == NONE { continue };
+        let u = match cx.ty(a.ty) {
+            Borrow(Mutability::Mut, u) => u,
+            Fn(_) => continue,
+            // One that holds an `&mut` is a way to where that leads.
+            _ => if cx.has_mut(a.ty) { a.ty } else { continue },
+        };
+        let direct = u != a.ty;
         if !cx.borrows(u) || !lands_in(cx, c, i) { continue };
         let gained: Buf<Held> = Buf::new();
         for j in 0..args.len() {
@@ -1065,12 +1072,18 @@ fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Pan
             if let Some(h) = args[j].kept { gained.push(h) }
         };
         if gained.is_empty() { continue };
-        let of = r.live(a.v);
-        let s = lent(cx, r, a.v, &of);
-        lands(cx, r, &s.base, Some(u), &gained);
+        let there = if direct {
+            let of = r.live(a.v);
+            let s = lent(cx, r, a.v, &of);
+            lands(cx, r, &s.base, Some(u), &gained);
+            r.u.behind(cx, &s.base)
+        } else {
+            a.writes.clone()
+        };
         // Past the storage it points to, where the `&mut`s held there lead. A callee leaves none that this
         // unit was given with a borrow of itself.
-        for d in &r.u.behind(cx, &s.base) {
+        for d in &there {
+            if !r.u.is_storage(d) { continue };
             let t = r.u.stood(cx, d);
             if t.is_some_and(|t| !cx.borrows(t)) { continue };
             let is_given = r.u.web.what(d) is What::Behind(_);
