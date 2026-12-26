@@ -17,19 +17,22 @@ use interp::suspend;
 use interp::value::{FrameId, InstId, ObjId, Value};
 use interp::watch::{Charge, Noted, Typed, Watch, Watching};
 use interp::world::{Choose, World};
+use table::{Span};
 
 // Installs the handler of `w` around the code that follows.
 pub fn install(m: &mut Machine, w: With) with Watching, World {
     let c = m.code;
     let h = c.handler(w.handler);
-    let caps = m.take_all(w.from, h.caps);
-    let fields = m.take_all(w.from.after(h.caps), h.fields.len);
+    let (caps, fields) = (m.list(), m.list());
+    m.take_onto(w.from, h.caps, &mut caps);
+    m.take_onto(w.from.after(h.caps), h.fields.len, &mut fields);
     root::proves(c, w.handler);
     let i = make(m, w.handler, &caps, &fields);
+    m.give_back(caps);
+    m.give_back(fields);
     m.insts.at_mut(i).canonical = w.canonical;
     Watch.noted(m, Noted::Installs(i));
-    let f = m.push(On::With(i, Leaving::No), w.from);
-    let row = m.frames.at_mut(f);
+    let row = m.frames.at_mut(m.push(On::With(i, Leaving::No), w.from));
     row.pc = w.after.0;
     row.to = w.to;
     m.push(On::Body(i), w.from);
@@ -46,7 +49,7 @@ pub fn make(m: &mut Machine, h: HandlerAt, caps: &[Value], fields: &[Value]) -> 
         Watch.noted(m, Noted::Opens(a));
         Some(a)
     } else if let (true, Some(k)) = (row.regional, row.serves) {
-        let Value::Cap(i) = caps[usize::from(k)] else { ill("a handler is given no capability") };
+        let Value::Cap(i) = caps[k] else { ill("a handler is given no capability") };
         m.inst(i).area
     } else {
         None
@@ -118,11 +121,12 @@ pub fn enter(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value], k: Option
     m.insts.at_mut(i).entered = now;
     clause(m, i);
     if excl { m.insts.at_mut(i).loan = true };
-    let vals = given(m, i, args);
-    // A clause that names no continuation leaves it as it is.
-    if let Some(k) = k { if cl.takes { vals.push(k) } };
     let given = if let Some(Value::Cont(k)) = k { Some(k) } else { None };
-    call::start(m, cl.proc, On::Clause { of: i, loaned: excl, given }, &vals)
+    // A clause that names no continuation leaves it as it is.
+    let last = if cl.takes { k } else { None };
+    let (own, caps) = given_first(m, i);
+    call::passed(m, cl.proc, On::Clause { of: i, loaned: excl, given }, own, caps, args, last);
+    if cl.kind is Kind::Terminal || m.inst(i).canonical { m.limited() }
 }
 
 // Whether a clause of `i` takes its loan, which no other clause may hold now that `op` is performed.
@@ -140,14 +144,10 @@ pub fn is_free(m: &Machine, i: InstId, op: Name) -> Bool with Stepping {
     excl
 }
 
-// What a clause or a `finally` of `i` is entered with before its continuation.
-fn given(m: &Machine, i: InstId, args: &[Value]) -> Buf<Value> with Stepping {
+// What a clause or a `finally` of `i` is entered with first: its state and its capabilities.
+fn given_first(m: &Machine, i: InstId) -> (Value, Span<Value>) with Stepping {
     let inst = m.inst(i);
-    let vals: Buf<Value> = Buf::new();
-    vals.push(Value::Whole(inst.state ?? ill("a handler has no state")));
-    vals.extend_from_slice(m.kept(inst.caps));
-    vals.extend_from_slice(args);
-    vals
+    (Value::Whole(inst.state ?? ill("a handler has no state")), inst.caps)
 }
 
 // The body of the innermost `with` ends with `v`.
@@ -179,7 +179,7 @@ pub fn quits(m: &mut Machine) with Watching {
 
 // The frame of the `with` of `i` on the running stack.
 fn with_of(m: &Machine, i: InstId) -> Option<FrameId> {
-    for (at, f) in m.stack() { if let On::With(j, _) = f.on { if j == i { return Some(at) } } };
+    for (at, f) in m.stack() { if let On::With(j, _) = f.on && j == i { return Some(at) } };
     None
 }
 
@@ -192,16 +192,15 @@ pub fn leave(m: &mut Machine, i: InstId) with Watching {
     if !inst.finalised {
         let Of::Handler(h) = inst.of else { ill("a `with` of the root's") };
         let Some(p) = m.code.handler(h).finally else { ill("a handler has no `finally`") };
-        let vals = given(m, i, &[]);
-        vals.push(Value::Cap(i));
-        return call::start(m, p, On::Finally(i), &vals)
+        let (own, caps) = given_first(m, i);
+        return call::passed(m, p, On::Finally(i), own, caps, &[Value::Cap(i)], None)
     };
     m.insts.at_mut(i).active = false;
-    if let Some(o) = inst.state { if !emptied(m, o) { return } };
+    if let Some(o) = inst.state && !emptied(m, o) { return };
     // Its region may take several goes to release.
     let again = inst.owns_area && inst.area.is_some_and(|a| m.regions.is_released(a));
     if !again { Watch.noted(m, Noted::Uninstalls(i)) };
-    if let Some(a) = inst.area { if inst.owns_area && !region::release(m, a) { return } };
+    if let Some(a) = inst.area && inst.owns_area && !region::release(m, a) { return };
     let f = m.pop();
     if inst.waiting != 0 { suspend::outlived(m, i, f) };
     match how {
@@ -252,8 +251,10 @@ pub fn caught(m: &mut Machine, i: InstId, why: Why) with Watching {
         Why::Raise(op, args) => {
             let Of::Handler(h) = m.inst(i).of else { ill("a `raise` clause of the root's") };
             let cl = m.code.clause(h, op) ?? ill("a handler has no clause for the op raised");
-            let args: Buf<Value> = Buf::from_slice(m.kept(args));
-            enter(m, i, cl, &args, None)
+            let vals = m.list();
+            vals.extend_from_slice(m.kept(args));
+            enter(m, i, cl, &vals, None);
+            m.give_back(vals)
         },
         Why::Abort(v) => m.mode = Mode::Give(v),
         Why::Cancel => m.mode = Mode::Give(Value::Unit),

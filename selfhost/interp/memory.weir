@@ -16,8 +16,8 @@ use std::string::{Display};
 use ast::{Count};
 use check::types::{TyId};
 use interp::cells::{Cells};
-use interp::code::{ShapeId};
-use interp::spare::{Spare};
+use interp::code::{Code, ShapeId};
+use interp::spare::{Spare, map_of, rows_of};
 use interp::state::region::{BlockId, LeaseId, RawId};
 use interp::stop::{Limit, Monitor, Stepping, Stopped, moved_out, violation};
 use interp::texts::{Texts};
@@ -166,10 +166,9 @@ pub struct Memory {
     rows: Buf<ObjId>,
     runs: Spare,
     byte_runs: Spare,
-    // The texts of the code, and past them those the run made.
+    code: &Code,
+    // The texts the run made, whose numbers go on from the code's.
     texts: Texts,
-    // What the type of each shape is called, and its variant.
-    shown: Buf<(TextId, TextId)>,
     // By text, the static bytes it is viewed as.
     fixed: IdMap<TextId, ObjId>,
     pub gone: IdMap<ObjId, Gone>,
@@ -180,39 +179,70 @@ pub struct Memory {
     pub live: usize,
 }
 
+// What a memory is between two steps of its run, apart from the code's.
+pub struct Rested {
+    slots: Buf<Value>,
+    bytes: Cells,
+    objs: Table<ObjId, Obj>,
+    rows: Buf<ObjId>,
+    runs: Spare,
+    byte_runs: Spare,
+    texts: Texts,
+    fixed: IdMap<TextId, ObjId>,
+    gone: IdMap<ObjId, Gone>,
+    clock: u32,
+    born: u32,
+    live: usize,
+}
+
 impl Memory {
-    // Becomes a copy of `o`, a memory of the same code.
-    pub fn becomes(&mut self, o: &Memory) with Alloc {
+    pub fn rested(&self) -> Rested with Alloc {
         // Each field is named, so that none is left out.
-        let Memory { slots, bytes, objs, rows, runs, byte_runs,
-        // The code's.
-        shown: _, texts, fixed, gone, clock, born, live } = o;
+        let Memory { code: _, slots, bytes, objs, rows, runs, byte_runs, texts, fixed, gone, clock, born, live } = self;
+        Rested {
+            slots: Buf::from_slice(&slots[..]),
+            bytes: bytes.clone(),
+            objs: rows_of(objs),
+            rows: Buf::from_slice(rows),
+            runs: runs.clone(),
+            byte_runs: byte_runs.clone(),
+            texts: texts.clone(),
+            fixed: map_of(fixed),
+            gone: map_of(gone),
+            clock: *clock,
+            born: *born,
+            live: *live,
+        }
+    }
+
+    pub fn becomes(&mut self, o: &Rested) with Alloc {
+        let Rested { slots, bytes, objs, rows, runs, byte_runs, texts, fixed, gone, clock, born, live } = o;
         self.slots.clear();
         self.slots.extend_from_slice(&slots[..]);
         self.bytes = bytes.clone();
-        self.objs = objs.clone();
-        self.rows = rows.clone();
+        self.objs.copy_from(objs);
+        self.rows.clear();
+        self.rows.extend_from_slice(rows);
         self.runs = runs.clone();
         self.byte_runs = byte_runs.clone();
         self.texts = texts.clone();
-        self.fixed = fixed.clone();
-        self.gone = gone.clone();
+        self.fixed.copy_from(fixed);
+        self.gone.copy_from(gone);
         self.clock = *clock;
         self.born = *born;
         self.live = *live
     }
 
-    // An empty one, whose first texts are the code's.
-    pub fn new(texts: &Texts, shown: &Buf<(TextId, TextId)>) -> Memory with Alloc {
+    pub fn new(code: &Code) -> Memory with Alloc {
         Memory {
+            code,
             slots: Buf::new(),
             bytes: Cells::new(),
             objs: Table::new(),
             rows: Buf::new(),
             runs: Spare::new(),
             byte_runs: Spare::new(),
-            texts: texts.clone(),
-            shown: Buf::from_slice(shown),
+            texts: Texts::new(),
             fixed: IdMap::new(),
             gone: IdMap::new(),
             clock: 0,
@@ -319,9 +349,9 @@ impl Memory {
 
     // Storage of the bytes of `t`.
     pub fn bytes_text(&mut self, is: Is, t: TextId) -> ObjId with Stepping {
-        let o = self.bytes_room(is, self.texts.get(t).len());
+        let o = self.bytes_room(is, self.text(t).len());
         let at = usize::from(self.obj(o).at);
-        self.bytes.write(at, self.texts.get(t));
+        self.bytes.write(at, of(self.code, &self.texts, t));
         o
     }
 
@@ -420,7 +450,7 @@ impl Memory {
     fn spread(&mut self, o: ObjId) with Alloc, Panic {
         let was = *self.obj(o);
         let at = self.slot_run(usize::from(was.room));
-        for i in 0..self.used(o) { self.slots[usize::from(at + i)] = self.get(o.at(i)) };
+        for i in 0..self.used(o) { self.slots[at + i] = self.get(o.at(i)) };
         self.give_run(was);
         let row = self.objs.at_mut(o);
         row.at = at;
@@ -471,10 +501,14 @@ impl Memory {
         }
     }
 
-    // The storage of `t` as static bytes, which is the run's own: it counts against no limit.
-    pub fn fixed_bytes(&mut self, t: TextId) -> ObjId with Alloc, Panic {
-        if let Some(&o) = self.fixed.get(t) { return o };
-        let text = self.texts.get(t);
+    // The static bytes of `t`, where they are made.
+    pub fn fixed(&self, t: TextId) -> Option<ObjId> {
+        self.fixed.get(t).copied()
+    }
+
+    // Makes them; they are the run's own, and count against no limit.
+    pub fn fix(&mut self, t: TextId) -> ObjId with Alloc, Panic {
+        let text = of(self.code, &self.texts, t);
         let len = small(text.len());
         let at = self.bytes.more(text.len());
         self.bytes.write(at, text);
@@ -492,6 +526,11 @@ impl Memory {
             Value::Obj(x) if x == o => Some(a),
             _ => None,
         }
+    }
+
+    // The object that a slot of holds `o` in place, or did last.
+    pub fn holder(&self, o: ObjId) -> Option<ObjId> with Panic {
+        self.obj(o).within.map(|a| a.obj)
     }
 
     // The storage `o` is a part of, itself where no slot holds it.
@@ -568,8 +607,8 @@ impl Memory {
         let was = *self.obj(o);
         if was.ended.is_some() { return };
         // A box or a region's cell of a struct is called what the struct is, after both too.
-        if was.is is Is::Cell | Is::Box {
-            if let Value::Obj(x) = self.get(o.at(0)) { self.objs.at_mut(o).is = self.obj(x).is }
+        if was.is is Is::Cell | Is::Box && let Value::Obj(x) = self.get(o.at(0)) {
+            self.objs.at_mut(o).is = self.obj(x).is
         };
         self.live -= usize::from(was.cost);
         if was.room != 0 { self.give_run(was) };
@@ -612,14 +651,9 @@ impl Memory {
             at = p
         };
         // A raw slot that was emptied may hold another variant by now, which is what is met there.
-        if why is Freed | Reshaped {
-            if let Some((was, now)) = self.became(o) {
-                let (was, now) = (self.text(was), self.text(now));
-                violation(
-                    Monitor::Shape,
-                    f"borrow into variant `{was}` read after enum became `{now}`",
-                )
-            }
+        if why is Freed | Reshaped && let Some((was, now)) = self.became(o) {
+            let (was, now) = (self.text(was), self.text(now));
+            violation(Monitor::Shape, f"borrow into variant `{was}` read after enum became `{now}`")
         };
         if let (Freed | Carried, Some(p)) = (why, self.obj(at).within) {
             if self.obj(p.obj).ended.is_some() {
@@ -673,7 +707,7 @@ impl Memory {
             let row = self.obj(o);
             if let Some(Value::Obj(n)) = row.within.map(|a| self.get(a)) {
                 if let (Is::Data(was), Is::Data(now)) = (row.is, self.obj(n).is) {
-                    let variant = |s: ShapeId| self.shown[usize::from(s.0)].1;
+                    let variant = |s: ShapeId| self.code.shown[usize::from(s.0)].1;
                     if was != now { return Some((variant(was), variant(now))) }
                 }
             };
@@ -699,7 +733,7 @@ impl Memory {
         match self.obj(o).is {
             Is::Local(Some(n)) => self.text(n),
             Is::Local(None) => b"<mutex>",
-            Is::Data(s) => self.text(self.shown[usize::from(s.0)].0),
+            Is::Data(s) => self.text(self.code.shown[usize::from(s.0)].0),
             Is::Array(_) | Is::Static => b"Array",
             Is::Counted(Plain) => b"<rc>",
             Is::Counted(Atomic) => b"<arc>",
@@ -709,7 +743,7 @@ impl Memory {
                 None => b"<cell>",
             },
             _ if self.obj(o).ended.is_some() => match self.obj(o).held {
-                Some(s) => self.text(self.shown[usize::from(s.0)].0),
+                Some(s) => self.text(self.code.shown[usize::from(s.0)].0),
                 None => b"<cell>",
             },
             _ => match self.get(o.at(0)) {
@@ -722,7 +756,7 @@ impl Memory {
     // The type of what is the storage `is`, which may have ended.
     pub fn typed(&self, is: Is) -> &[u8] with Panic {
         match is {
-            Is::Data(s) => self.text(self.shown[usize::from(s.0)].0),
+            Is::Data(s) => self.text(self.code.shown[usize::from(s.0)].0),
             Is::Array(_) => b"Array",
             Is::Counted(Plain) => b"<rc>",
             Is::Counted(Atomic) => b"<arc>",
@@ -795,11 +829,11 @@ impl Memory {
     }
 
     pub fn text(&self, t: TextId) -> &[u8] with Panic {
-        self.texts.get(t)
+        of(self.code, &self.texts, t)
     }
 
     pub fn say(&mut self, b: &[u8]) -> TextId with Alloc, Panic {
-        self.texts.push(b)
+        TextId(self.code.texts.count() + self.texts.push(b).0)
     }
 
     // The next reading of the clock: what is written now is written after every borrow made so far.
@@ -817,6 +851,12 @@ impl Memory {
     pub fn count_objs(&self) -> usize {
         self.objs.len()
     }
+}
+
+// Text `t`, one of the code's or one of `own`, which the run made.
+fn of(code: &Code, own: &Texts, t: TextId) -> &[u8] with Panic {
+    let n = code.texts.count();
+    if t.0 < n { code.text(t) } else { own.get(TextId(t.0 - n)) }
 }
 
 // A row that is live and holds nothing.

@@ -49,7 +49,7 @@ fn parts_copy(m: &Machine, o: ObjId) -> Bool with Panic {
 pub fn copy(m: &mut Machine, v: Value) -> Value with Watching {
     let Value::Obj(o) = v else { return v };
     let row = *m.mem.obj(o);
-    m.pay(u64::from(row.len) / 512);
+    m.pay_for(usize::from(row.len), row.store);
     let to = match row.store {
         Bytes => m.mem.bytes_room(row.is, usize::from(row.len)),
         Slots => m.mem.room(row.is, usize::from(row.len)),
@@ -78,9 +78,7 @@ pub fn parted(m: &mut Machine, v: Value, why: End) -> Value with Watching {
 // As `detached`, of what slot `a` held.
 pub fn out_of(m: &mut Machine, a: At, v: Value) -> Value with Watching {
     let to = detached(m, v);
-    if let (Value::Obj(was), Value::Obj(now)) = (v, to) {
-        if was != now { m.mem.left(was, a.obj) }
-    };
+    if let (Value::Obj(was), Value::Obj(now)) = (v, to) && was != now { m.mem.left(was, a.obj) };
     to
 }
 
@@ -141,7 +139,7 @@ pub fn exchanged(m: &mut Machine, old: Value, v: Value) -> (Value, Value) with W
         let (now, was) = exchanged(m, x, y);
         m.mem.put(a, now);
         m.mem.put(b, was);
-        if let Value::Obj(p) = x { if m.mem.obj(p).ended.is_some() { m.mem.was_in(p, a) } };
+        if let Value::Obj(p) = x && m.mem.obj(p).ended.is_some() { m.mem.was_in(p, a) };
     };
     (old, v)
 }
@@ -165,6 +163,8 @@ pub fn told(m: &mut Machine, v: Value, write: Bool, by: Option<Access>) with Wat
 fn all(m: &mut Machine, o: ObjId, write: Bool, by: Option<Access>) with Watching {
     let n = m.mem.obj(o).len;
     if n == 0 { return };
+    // Each slot has a history of its own then.
+    if m.sync.strands.many() { m.pay_for(usize::from(n), m.mem.obj(o).store) };
     let a = o.at(0);
     if write { Watch.write(m, a, n, by) } else { Watch.read(m, a, n, by) };
     if m.mem.obj(o).store is Store::Bytes { return };
@@ -214,10 +214,8 @@ pub fn owes(m: &Machine, v: Value) -> Option<Monitor> with Panic {
             };
             Some(Monitor::ExplicitDrop)
         },
-        Value::Rc(o) => {
-            let row = m.mem.obj(o);
-            if row.leaked || row.ended.is_some() { None } else { Some(Monitor::ExplicitDrop) }
-        },
+        // A handle is owed whatever became of its cell: it may have gone with its region.
+        Value::Rc(o) => if m.mem.obj(o).leaked { None } else { Some(Monitor::ExplicitDrop) },
         Value::Cont(k) => if m.conts.at(k).is is Drive::Fresh {
             Some(Monitor::Resume)
         } else {

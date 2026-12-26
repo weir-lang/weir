@@ -62,6 +62,23 @@ pub enum Outcome {
     Without,
 }
 
+// The number that the one of `rows` comes to, in `c`, if it comes to one.
+pub fn number(c: Code, rows: &Buf<(u32, Row<Constant>)>) -> Option<u64> with
+    Alloc,
+    Lock,
+    Panic quiet,
+{
+    let &(_, k) = rows.first()?;
+    let lost: Buf<Lost> = Buf::new();
+    with Wanted;
+    evaluate(&mut c, k, &mut lost);
+    let Known::At(row) = c.consts.at(k).is else { return None };
+    match c.fixed[usize::from(row)] {
+        Fixed::Scalar(Value::Num(_, n)) => Some(n),
+        _ => None,
+    }
+}
+
 // What the `const`s come to that the program of `t` writes at the lines `wanted`, in the order they
 // are written.
 // The caller's handler of `Lose` hears between two stretches of a long run whether it is wanted
@@ -78,12 +95,12 @@ pub fn outcomes(t: &mut Trees, wanted: &[u32]) -> Buf<(u32, Outcome)> with
     for &(_, k) in &at { evaluate(&mut c, k, &mut lost) };
     for &(line, k) in &at {
         let is = if let Known::At(row) = c.consts.at(k).is {
-            let number = match c.fixed[usize::from(row)] {
+            let number = match c.fixed[row] {
                 Fixed::Scalar(Value::Num(_, n)) => Some(n),
                 Fixed::Scalar(Value::Int(n)) => u64::try_from(n),
                 _ => None,
             };
-            let length = match c.fixed[usize::from(row)] {
+            let length = match c.fixed[row] {
                 Fixed::Scalar(Value::Str(t)) | Fixed::View(t) => Some(u64::from(c.text(t).len())),
                 _ => None,
             };
@@ -396,7 +413,7 @@ fn thaw(m: &mut Machine, at: &mut usize) -> Value with Watching {
         Fixed::Scalar(v) => v,
         Fixed::View(t) => bytes::written(m, t),
         Fixed::Bytes(t) => {
-            m.pay(u64::try_from(c.text(t).len() / 512) ?? 0);
+            m.pay_for(c.text(t).len(), Store::Bytes);
             let o = m.mem.bytes_text(Is::Array(U8), t);
             begun(m, o);
             Value::Obj(o)
@@ -418,10 +435,7 @@ fn thaw(m: &mut Machine, at: &mut usize) -> Value with Watching {
             };
             array::made(m, &vals, t)
         },
-        Fixed::Cell => {
-            let v = thaw(m, at);
-            sync::new_cell(m, v)
-        },
+        Fixed::Cell => { sync::new_cell(m, thaw(m, at)) },
     }
 }
 

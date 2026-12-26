@@ -12,9 +12,9 @@ use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{IdMap};
 use std::map::{HashMap};
 use std::string::{String};
-use elab::name::{Name};
+use elab::name::{NONE, Name};
 use interp::called;
-use interp::code::{Code, Mark};
+use interp::code::{Code, Mark, RESULT};
 use interp::machine::{Machine};
 use interp::value::{Access, ActId, At, ObjId, Tag, Value};
 use interp::watch::{Watch};
@@ -57,7 +57,7 @@ impl Routes {
 // or in what they hold in place was reached: a row of `.rows` for each 64, `.last` the one asked
 // last; past `FEW`, `.seen` says where each is.
 struct Param {
-    act: ActId,
+    of: ObjId,
     who: Name,
     mark: Mark,
     tag: Tag,
@@ -66,6 +66,9 @@ struct Param {
     rows: Buf<Row>,
     last: usize,
     seen: HashMap<Group, usize>,
+    // The one before it of the same object, and of the same call.
+    older: Option<u32>,
+    beside: Option<u32>,
 }
 
 // 64 slots of an object: its number, and theirs over 64.
@@ -86,9 +89,12 @@ struct Row: forget copy {
 const FEW: usize = 8;
 
 pub struct State {
-    on: IdMap<ObjId, Buf<Param>>,
-    // The objects of each call's, and how many calls have one.
-    of: IdMap<ActId, Buf<ObjId>>,
+    // Rows of calls that run, and those free to be used again, whose lists keep their room.
+    params: Buf<Param>,
+    free: Buf<u32>,
+    // The youngest of each object and of each call, and how many calls have one.
+    on: IdMap<ObjId, u32>,
+    of: IdMap<ActId, u32>,
     live: usize,
     pub late: Option<Hit>,
 }
@@ -98,7 +104,14 @@ impl Clone for State = DeriveClone;
 
 impl State {
     pub fn new() -> State with Alloc {
-        State { on: IdMap::new(), of: IdMap::new(), live: 0, late: None }
+        State {
+            params: Buf::new(),
+            free: Buf::new(),
+            on: IdMap::new(),
+            of: IdMap::new(),
+            live: 0,
+            late: None,
+        }
     }
 
     fn entered(&mut self, m: &Machine, act: ActId) with Alloc, Panic {
@@ -106,38 +119,82 @@ impl State {
         let row = *m.acts.at(act);
         let marks = c.proc(row.proc).marks;
         if marks.len == 0 { return };
-        let of: Buf<ObjId> = Buf::new();
+        let last: Option<u32> = None;
         for &k in rows(&c.marks, marks) {
-            let (a, n, by) = match m.regs[usize::from(row.base + k.reg.0)] {
+            let (a, n, by) = match m.regs[row.base + k.reg.0] {
                 Value::Ref(a, by) => (a, 1, by),
                 Value::View(a, n, by) => (a, n, by),
                 _ => continue,
             };
-            if !self.on.contains_key(a.obj) {
-                self.on.insert(a.obj, Buf::new());
-            };
-            let p = Param {
-                act,
-                who: c.proc(row.proc).name,
-                mark: k,
-                tag: by.tag,
-                lo: a.slot,
-                hi: a.slot + n,
-                rows: Buf::new(),
-                last: 0,
-                seen: HashMap::new(),
-            };
-            self.on.get_mut(a.obj).expect("just put in").push(p);
-            of.push(a.obj)
+            let i = self.row();
+            let older = self.on.insert(a.obj, i);
+            let p = &mut self.params[i];
+            p.of = a.obj;
+            p.who = c.proc(row.proc).name;
+            p.mark = k;
+            p.tag = by.tag;
+            p.lo = a.slot;
+            p.hi = a.slot + n;
+            p.older = older;
+            p.beside = last;
+            last = Some(i)
         };
-        if of.is_empty() { return };
-        self.of.insert(act, of);
+        let Some(last) = last else { return };
+        self.of.insert(act, last);
         self.live += 1
     }
 
+    // A row nothing uses, through which nothing was reached.
+    fn row(&mut self) -> u32 with Alloc, Panic {
+        if let Some(i) = self.free.pop() {
+            let p = &mut self.params[i];
+            p.rows.clear();
+            p.last = 0;
+            if !p.seen.is_empty() { p.seen.clear() };
+            return i
+        };
+        self.params.push(Param {
+            of: ObjId(0),
+            who: NONE,
+            mark: Mark { reg: RESULT, name: NONE, shared: false },
+            tag: ROOT,
+            lo: 0,
+            hi: 0,
+            rows: Buf::new(),
+            last: 0,
+            seen: HashMap::new(),
+            older: None,
+            beside: None,
+        });
+        u32::try_from(self.params.len() - 1).expect("fewer than 2^32 parameters")
+    }
+
     fn left(&mut self, act: ActId) with Alloc, Panic {
-        let of = self.of.remove(act) ?? return;
-        for &o in &of { if let Some(ps) = self.on.get_mut(o) { ps.retain(|p| p.act != act) } };
+        if self.live == 0 { return };
+        let next = self.of.remove(act);
+        if next.is_none() { return };
+        while let Some(i) = next {
+            let Param { of, older, beside, .. } = &self.params[i];
+            let (of, older) = (*of, *older);
+            next = *beside;
+            // The youngest of its object, as a rule: calls end in the order they do not begin.
+            if self.on.get(of).copied() == Some(i) {
+                match older {
+                    Some(k) => self.on.insert(of, k),
+                    None => self.on.remove(of),
+                };
+            } else {
+                let at = self.on.get(of).copied();
+                while let Some(k) = at {
+                    at = self.params[k].older;
+                    if at == Some(i) {
+                        self.params[k].older = older;
+                        break
+                    }
+                }
+            };
+            self.free.push(i)
+        };
         self.live -= 1
     }
 
@@ -152,14 +209,14 @@ impl State {
         // The slots of `o` that hold what is reached.
         let (o, lo, hi) = (a.obj, a.slot, a.slot + n);
         loop {
-            if let Some(ps) = self.on.get_mut(o) {
+            if let Some(&youngest) = self.on.get(o) {
                 // The call that began last is the first that is wronged. Older calls have older
                 // tags, so one walk over what the access is based on serves them all.
                 let from_tag = tag;
-                let k = ps.len();
-                while 0 < k {
-                    k -= 1;
-                    let p = &mut ps[k];
+                let next = Some(youngest);
+                while let Some(k) = next {
+                    let p = &mut self.params[k];
+                    next = p.older;
                     from_tag = m.ways.back(from_tag, p.tag);
                     let (from, to) = if o == a.obj {
                         (lo.max(p.lo), hi.min(p.hi))

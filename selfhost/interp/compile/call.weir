@@ -13,7 +13,7 @@ use check::sig;
 use check::types::{ERROR, Region, Ty, TyId, U8};
 use elab::name;
 use elab::name::{Name};
-use interp::code::{Builtin, Invoke, Op, Perform, ProcId, RESULT, Reg, What};
+use interp::code::{Builtin, Invoke, Op, OwnerCap, Perform, ProcId, RESULT, Reg, What};
 use interp::compile::cx::{Bind, Cx, FnKey, Job, count};
 use interp::compile::device;
 use interp::compile::expr::{expr, fit, known, operand, operands, parts};
@@ -25,8 +25,15 @@ use interp::compile::operand;
 use interp::compile::place::{place};
 use interp::compile::shape;
 use interp::compile::uses::{by_place};
-use table::{List, put, rows};
+use table::{List, Span, put, rows};
 use token::{IntTy};
+
+// What is wrong where `name` is given another number of something than it takes: of each of `of`, what
+// they are, how many it takes and how many it is given.
+pub fn miscount(name: &String, of: &[(Str, usize, usize)]) -> Option<String> with Alloc {
+    let &(what, takes, given) = of.iter().find(|x| x.1 != x.2)?;
+    Some(String::from_fmt(f"`{name}` takes {takes} {what}, given {given}"))
+}
 
 pub fn call(cc: &mut Cx, c: &ast::Call, want: Option<TyId>, to: Reg) -> TyId with Alloc, Panic {
     let n = cc.name(&c.callee);
@@ -36,13 +43,15 @@ pub fn call(cc: &mut Cx, c: &ast::Call, want: Option<TyId>, to: Reg) -> TyId wit
     match cc.decls.prog.item(n) {
         Some(Item::Fn(f)) => {
             let decl = cc.decls.prog.fun(f);
-            if decl.caps.count() != c.caps.len()
-                || decl.params.count() != c.args.len()
-                || cc.type_params(decl.tparams) != c.targs.len()
-            {
-                let what = f"`{c.callee}` is given other operands than it takes";
-                return cc.ill(what)
-            };
+            let miscounted = miscount(
+                &c.callee,
+                &[
+                    ("type arguments", cc.type_params(decl.tparams), c.targs.len()),
+                    ("capabilities", decl.caps.count(), c.caps.len()),
+                    ("arguments", decl.params.count(), c.args.len()),
+                ],
+            );
+            if let Some(what) = &miscounted { return cc.ill(what) };
             let args = cc.written_all(&c.targs);
             let p = instance(cc, f, args);
             let from = caps(cc, &c.caps);
@@ -57,10 +66,9 @@ pub fn call(cc: &mut Cx, c: &ast::Call, want: Option<TyId>, to: Reg) -> TyId wit
             let args = cc.written_all(&c.targs);
             let ty = shape::named(cc, d, args);
             let Some(s) = shape::shape(cc, ty, Some(v)) else { return ERROR };
-            if cc.out.shape(s).arity != count(c.args.len()) {
-                let what = f"`{c.callee}` is given another number of parts than it has";
-                return cc.ill(what)
-            };
+            let takes = usize::from(cc.out.shape(s).arity);
+            let miscounted = miscount(&c.callee, &[("arguments", takes, c.args.len())]);
+            if let Some(what) = &miscounted { return cc.ill(what) };
             let wants = parts(cc, ty, Some(v));
             let from = operands(cc, &c.args, &wants);
             cc.emit(Op::Make(to, s, from));
@@ -169,8 +177,7 @@ pub fn op_answers(cc: &mut Cx, e: EffectAt, op: Name) -> TyId with Alloc, Panic 
     let Some(o) = cc.decls.prog.op(e.effect, op) else { return ERROR };
     let ps = cc.decls.prog.effect(e.effect).tparams;
     let inst = cc.decls.prog.inst(&cc.decls.types, ps, e.args);
-    let u = cc.decls.types.at(o.ret, &inst);
-    cc.bare(u)
+    cc.bare(cc.decls.types.at(o.ret, &inst))
 }
 
 // The register capability `c` is in, if it names one in scope.
@@ -199,7 +206,10 @@ pub fn cap(cc: &mut Cx, c: &CapArg, to: Reg) with Alloc, Panic {
                 return
             };
             let active = cc.is_active(n);
-            cc.emit(Op::OwnerCap(to, r, *which, active));
+            let around = if active { Span::none() } else { cc.owners_in() };
+            let x = OwnerCap { to, owner: r, which: *which, active, around };
+            let x = cc.out.owner_caps.push(x);
+            cc.emit(Op::OwnerCap(x));
         },
     }
 }
@@ -237,8 +247,9 @@ fn built_in(cc: &mut Cx, c: &ast::Call, o: builtin::Op, want: Option<TyId>, to: 
         Targs::Exactly(n) => c.targs.len() == n,
         Targs::AtMostOne => c.targs.len() <= 1,
     };
-    if c.args.len() < least || most < c.args.len() || !fits {
-        return cc.ill(f"`{o.name()}` is given other operands than it takes")
+    if !fits { return cc.ill(f"`{o.name()}` does not take {c.targs.len()} type arguments") };
+    if c.args.len() < least || most < c.args.len() {
+        return cc.ill(f"`{o.name()}` takes {least} arguments, given {c.args.len()}")
     };
     let targs = cc.written_all(&c.targs);
     let given = Buf::from_slice(cc.decls.types.tys(targs));
@@ -264,7 +275,17 @@ fn built_in(cc: &mut Cx, c: &ast::Call, o: builtin::Op, want: Option<TyId>, to: 
     let scope = cc.caps_in();
     let types = put(&mut cc.out.tys, &given);
     let (caps, n) = (count(c.caps.len()), count(c.args.len()));
+    let turns = if let (builtin::Op::Convert(From | Wrap), [from, to, ..]) = (o, &given[..]) {
+        match (cc.ty(*from), cc.ty(*to)) {
+            (Ty::Fixed(_) | Ty::Int, Ty::Fixed(t)) => Some(Some(t)),
+            (Ty::Fixed(_) | Ty::Int, Ty::Int) => Some(None),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let row = cc.out.builtins.push(Builtin {
+        turns,
         op: o,
         to,
         from,
@@ -344,8 +365,8 @@ fn typed(
         if of.is_none() && p is sig::Term::Own && i == 0 { of = hint.or(known(got)) }
     };
     for i in late ?? count(c.args.len())..count(c.args.len()) {
-        let e = &c.args[usize::from(i)];
-        if s.params[usize::from(i)] is sig::Term::T && operand::waits(e) {
+        let e = &c.args[i];
+        if s.params[i] is sig::Term::T && operand::waits(e) {
             let hint = of.or(if s.ret is sig::Term::T { want } else { None });
             let got = expr(cc, e, hint, args.after(i));
             of = of.or(known(got))
@@ -455,8 +476,7 @@ pub fn bind_caps(cc: &mut Cx, cs: &Buf<ast::CapParam>) with Alloc, Panic {
     for c in cs {
         let r = cc.temp();
         let effect = cc.effect(c);
-        let n = cc.name(&c.name);
-        cc.bind(n, Bind::Cap(r, effect))
+        cc.bind(cc.name(&c.name), Bind::Cap(r, effect))
     }
 }
 
@@ -467,8 +487,8 @@ pub fn params(cc: &mut Cx, ps: &Buf<ast::Param>) with Alloc, Panic {
         let ty = cc.written(&p.ty);
         let n = cc.name(&p.name);
         let r = from.after(i);
-        if cc.ty(ty) is Ty::Fixed(_) {
-            cc.emit(Op::Fit(r, ty));
+        if let Ty::Fixed(t) = cc.ty(ty) {
+            cc.emit(Op::Fit(r, Some(t)));
         };
         limit::handed(cc, r, &p.ty);
         local(cc, n, r, ty)
@@ -479,8 +499,7 @@ pub fn params(cc: &mut Cx, ps: &Buf<ast::Param>) with Alloc, Panic {
 pub fn body(cc: &mut Cx, b: &ast::Block) with Alloc, Panic {
     let ret = cc.here.ret;
     cc.here.tail = cc.here.hand.is_some();
-    let got = block(cc, b, Some(ret), RESULT);
-    fit(cc, RESULT, ret, got);
+    fit(cc, RESULT, ret, block(cc, b, Some(ret), RESULT));
     let first = cc.here.first;
     let n = cc.here.next - first.0;
     if n != 0 {

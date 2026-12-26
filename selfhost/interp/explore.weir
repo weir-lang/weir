@@ -5,12 +5,12 @@ use std::deque::{Deque};
 use std::string::{String, append_fmt};
 use interp::code::{Code};
 use interp::explore::coins::{Coins};
-use interp::explore::copy::{Copies, rests_soon};
+use interp::explore::copy::{Trail, rests_soon};
 use many::{Many, each};
 use interp::explore::explain::{Explained, Notes, tell};
 use interp::explore::heard::{Heard, Hears, Hearsay};
-use interp::explore::order::{Drawn, Fewest, Order, SPENT, draws, turned};
-use interp::explore::path::{Answer, Path, Rarely, coins, followed, goes_on};
+use interp::explore::order::{Drawn, Fewest, Order, SPENT, draws};
+use interp::explore::path::{Answer, Answers, Path, Rarely, Turn, coins_after, deviations, followed, goes_on};
 use interp::explore::walk;
 use interp::explore::walk::{Step, Walk};
 use interp::machine::{Machine};
@@ -51,6 +51,31 @@ pub enum Spent: forget copy {
     Fuel,
     // Draws gave no path that had not run.
     Sample,
+    // `Between` had it stop.
+    Told,
+}
+
+// How far an exploration got.
+pub struct Reached: forget copy {
+    // The most deviations of a path that ran.
+    pub deviations: usize,
+    // Where the paths go by their deviations, how many each that has not run takes at least.
+    pub fewest: Option<usize>,
+    // The copies held of runs, and the bytes in them.
+    pub copies: usize,
+    pub bytes: usize,
+}
+
+// What happens between two stretches of an exploration's paths, each of about a second at most.
+pub effect Between {
+    // Whether the exploration, which came to `ex` so far, goes on.
+    fn goes_on(ex: &Explored) -> Bool;
+}
+
+handler Unasked: shared for Between {
+    fn goes_on(_ex) {
+        true
+    }
 }
 
 // An outcome, how many paths ended in it, and the first of them.
@@ -76,6 +101,7 @@ pub struct Explored {
     pub arms: Option<Explained>,
     // In the order they were met.
     pub outcomes: Buf<Found>,
+    pub reached: Reached,
     // What the aborts of its paths ran, each step once, where that is asked for.
     pub walk: Buf<Step>,
 }
@@ -89,57 +115,88 @@ pub fn explore(c: &Code, search: Search) -> Explored with
     Panic quiet portable,
     World,
 {
+    with Unasked;
+    watched(c, search)
+}
+
+// As `explore`, until `Between` has it stop.
+pub fn watched(c: &Code, search: Search) -> Explored with
+    Many,
+    Between,
+    Lock portable,
+    Alloc {alloc: tail} portable,
+    Panic quiet portable,
+    World,
+{
     match search.steer {
         Drawn { seed, most, grow } if !search.reduce => {
             with Drawn(draws(seed, most, grow));
             all(c, search, !grow)
         },
         _ if search.to_failure && !search.reduce => {
-            with Fewest(Buf::new(), Buf::new());
+            with Fewest(Buf::new(), Buf::new(), 0);
             all(c, search, true)
         },
         _ => deepest(c, search),
     }
 }
 
-// A path run: what it came to unless it was cut short, its answers, and its steps: all, and those that
-// were run and not copied.
+// A path run: what it came to unless it was cut short, and its steps: all, and those that were run and
+// not copied.
 struct Went {
     ran: Option<Ran>,
-    made: Buf<Answer>,
     fuel: u64,
     steps: u64,
     // What its aborts ran.
     walk: Buf<Step>,
 }
 
-// What a walk over paths does with each, and where it goes after.
+// What a walk over paths does with each that ran, which answered `made` after `first`, and how many of
+// those the next one answers before it goes the rarer way; `None`: there is none for this walk.
 effect Walks {
-    fn went(w: Went);
-    // The first answers of the next path; `None`: there is none for this walk.
-    fallible fn next() -> Option<Buf<Bool>>;
+    fallible fn went(w: Went, first: &[Answer], made: &Answers) -> Option<usize>;
 }
 
-// Runs the path of `c` that begins with `given` and those that `Walks` says, each going on from where
-// one before it was with its answers.
-fn walk(c: &Code, search: Search, given: Buf<Bool>) with Alloc, Lock, Panic quiet, Walks, World {
+// The values that the copies of one path hold together, at most: a quarter of a gigabyte or so.
+const ROOM: usize = 1 << 23;
+
+// Runs the path of `c` that begins as `turn` says after that of `from`, and then those that `Walks`
+// says, each going on from where the one before it was with its answers; the last of them. `alone`:
+// the first one may be the only one, so no copy is made of it.
+fn walk(c: &Code, search: Search, from: &Trail, turn: Turn, room: usize, alone: Bool) -> Trail with
+    Alloc,
+    Lock,
+    Panic quiet,
+    Walks,
+    World,
+{
+    // How many answers of `from` it begins with, and the last copy of that within those.
+    let theirs = match &turn {
+        Told(given) => from.made.shared(given),
+        Rarer(n) => *n,
+    };
+    // What a path's aborts run is told by all its answers.
+    let base = if search.walk { None } else { from.copies.within(theirs) };
     let first = Path::new(Coins { yes: Buf::new() }, search.rarely);
     if !(search.steer is Steer::All) { first.classed() };
     if search.walk { first.walk = Some(Walk::new()) };
+    first.starts(&from.made, base, &turn);
     let path = mutex(first);
-    let copies = Copies::new();
-    // Nothing goes on from a copy of the first path before another one ran; and what a stretch of a
-    // thread did, which a reduced exploration reads, is not in one.
-    let copied = false;
+    let own = Trail::new(room);
+    // What a stretch of a thread did, which a reduced exploration reads, is not in a copy.
+    let copied = !search.reduce && !alone;
+    // How many answers the path has of the one before it.
+    let shared: usize = 0;
     loop {
         let m = Machine::new(c, search.path_fuel);
         m.start = search.start;
         let seen = Seen::new();
-        path.with_lock(|p| p.begin(&given, search.rarely));
-        if let Some(at) = copies.toward(&mut m, &mut seen, &given) {
-            path.with_lock(|p| p.back(&at))
+        if own.copies.within(shared).is_some() {
+            own.copies.bring(shared, &mut m, &mut seen)
+        } else if base.is_some() {
+            from.copies.bring(theirs, &mut m, &mut seen)
         };
-        let from = m.fuel;
+        let had = m.fuel;
         let ran = loop {
             if copied { rests_soon(&mut m, &seen) };
             match goes_on(&path, &mut m, &mut seen, search.reduce) {
@@ -147,7 +204,7 @@ fn walk(c: &Code, search: Search, given: Buf<Bool>) with Alloc, Lock, Panic quie
                 Cut => break None,
                 Rests => {
                     let at = path.with_lock(|p| p.mark());
-                    copies.keep(&m, &seen, at)
+                    own.copies.keep(&m, &seen, at)
                 },
             }
         };
@@ -158,12 +215,21 @@ fn walk(c: &Code, search: Search, given: Buf<Bool>) with Alloc, Lock, Panic quie
             } else {
                 Buf::new()
             };
-            (replace(&mut p.made, Buf::new()), walk)
+            (replace(&mut p.made, Answers::new()), walk)
         });
-        let (fuel, steps) = (search.path_fuel - m.fuel, from - m.fuel);
-        went(Went { ran, made, fuel, steps, walk });
+        let (fuel, steps) = (search.path_fuel - m.fuel, had - m.fuel);
+        let next = went(Went { ran, fuel, steps, walk }, &from.made.made[..made.skip], &made);
         copied = !search.reduce;
-        given = next() ?? return
+        shared = next ?? {
+            own.made = made;
+            return own
+        };
+        own.copies.forget(shared);
+        let at = own.copies.within(shared).or(base);
+        path.with_lock(|p| {
+            p.made = replace(&mut made, Answers::new());
+            p.turns(shared, at, search.rarely)
+        })
     }
 }
 
@@ -174,9 +240,9 @@ struct Stretch {
     fuel: u64,
     before: u64,
     steps: u64,
-    // The answers of the last. Those that may still go the other way, past the ones it was given, are
-    // where paths are left.
-    made: Buf<Answer>,
+    // The last. Its answers that may still go the other way, past the ones it was given, are where
+    // paths are left.
+    last: Trail,
 }
 
 // When a stretch ends: once `paths` ran, once `fuel` steps went, or once about `steps` were run.
@@ -190,54 +256,74 @@ struct Until: copy {
 const STRETCH: u64 = 1_000_000;
 
 // The last ordinary answer goes the other way, but the first `own`.
-handler Deepest(mut s: &mut Stretch, own: usize, until: Until) for Walks with Alloc, Panic {
-    fn went(w) {
-        let Went { ran, made, fuel, steps, walk } = w;
+// A reduced exploration is one stretch, whose paths know what those before them did, so it asks on
+// the way, once it went `asks` steps.
+handler Deepest(mut s: &mut Stretch, own: usize, until: Until, mut asks: u64) for Walks with
+    Between,
+    Alloc,
+    Panic,
+{
+    fallible fn went(w, first, made) {
+        let Went { ran, fuel, steps, walk } = w;
         self.s.ex.walked(walk);
         self.s.before = self.s.fuel;
         self.s.fuel += fuel;
         self.s.steps += steps;
+        let (skip, made) = (made.skip, &made.made);
         match ran {
             Some(ran) => {
-                self.s.ex.take(ran, &made);
+                self.s.ex.take(ran, first, made);
             },
             None => self.s.ex.pruned += 1,
         };
-        self.s.made = made
-    }
-    fallible fn next() {
         let s = &*self.s;
         let u = self.until;
         if s.ex.last.is_some() || s.ex.paths == u.paths { return None };
         if u.steps <= s.steps || u.fuel <= s.fuel { return None };
-        let k = s.made.len();
-        while self.own < k && (s.made[k - 1].yes || s.made[k - 1].settled) { k -= 1 };
-        if k <= self.own { None } else { Some(turned(&s.made[..k - 1])) }
+        if s.ex.search.reduce && self.asks <= s.steps {
+            self.asks = s.steps + STRETCH;
+            if !Between.goes_on(&s.ex) {
+                self.s.ex.spent = Some(Spent::Told);
+                return None
+            }
+        };
+        let k = made.len();
+        while self.own < skip + k && (made[k - 1].yes || made[k - 1].settled) { k -= 1 };
+        if skip + k <= self.own { None } else { Some(skip + k - 1) }
     }
 }
 
-// The stretch of the paths that begin with `given`.
-fn stretch(c: &Code, search: Search, given: Buf<Bool>, until: Until) -> Stretch with
-    Alloc,
-    Lock,
-    Panic quiet,
-    World,
-{
-    let s = Stretch { ex: Explored::new(search), fuel: 0, before: 0, steps: 0, made: Buf::new() };
-    {
-        with Deepest(&mut s, given.len(), until);
-        walk(c, search, given)
+// The stretch of the paths that go the other way at answer `at` of `from`; without, of every path.
+fn stretch(
+    c: &Code,
+    search: Search,
+    from: &Trail,
+    at: Option<usize>,
+    until: Until,
+    room: usize,
+) -> Stretch with Alloc, Between, Lock, Panic quiet, World {
+    let s = Stretch {
+        ex: Explored::new(search),
+        fuel: 0,
+        before: 0,
+        steps: 0,
+        last: Trail::new(0),
     };
+    let own = if let Some(i) = at { i + 1 } else { 0 };
+    let turn = if let Some(i) = at { Turn::Rarer(i) } else { Turn::Told(Buf::new()) };
+    let last = {
+        with Deepest(&mut s, own, until, STRETCH);
+        walk(c, search, from, turn, room, at.is_none())
+    };
+    s.last = last;
     s
 }
 
-// Where paths are left to run: those of the path that ran last that go the other way at its answer
-// `at`, which is `None` for all there are.
-struct Left {
-    at: Option<usize>,
-    // A stretch of them run ahead of its turn, and whether that was tried.
-    found: Option<Stretch>,
-    tried: Bool,
+// A stretch of the paths that go the other way at answer `at` of the one that ran last, run ahead of
+// its turn; `None`: one of them asks the host what nobody heard yet.
+struct Early {
+    at: usize,
+    found: Option<Box<Stretch>>,
 }
 
 // The paths of `c`, each time the last answer that may going the other way.
@@ -246,54 +332,82 @@ struct Left {
 // each by a thread, and taken in their order. One that the budgets end in is run again within them.
 fn deepest(c: &Code, search: Search) -> Explored with
     Many,
+    Between,
     Lock portable,
     Alloc {alloc: tail} portable,
     Panic quiet portable,
     World,
 {
     let ex = Explored::new(search);
-    let steps = if search.reduce || width() < 2 { u64::MAX } else { STRETCH };
+    let steps = if search.reduce { u64::MAX } else { STRETCH };
     let heard = Heard::new();
-    let made: Buf<Answer> = Buf::new();
+    let last = Trail::new(ROOM);
     let fuel = 0u64;
-    let left: Buf<Left> = Buf::new();
-    left.push(Left { at: None, found: None, tried: true });
-    while let Some(now) = left.pop() {
-        if let Some(i) = now.at { if made[i].settled { continue } };
+    let stretches: u64 = 0;
+    // Those of the last path's answers, the first of them last.
+    let early: Buf<Early> = Buf::new();
+    // The answer whose other way is next, `None` for every path there is.
+    let at: Option<usize> = None;
+    loop {
         ex.spent = spent(&ex, fuel);
         if ex.spent.is_some() { return ex };
-        if !now.tried && !heard.acts {
-            left.push(now);
-            ahead(c, search, &heard, &made, &mut left);
-            now = left.pop() ?? continue
+        (ex.reached.copies, ex.reached.bytes) = last.copies.held();
+        if !Between.goes_on(&ex) {
+            ex.spent = Some(Spent::Told);
+            return ex
         };
         let until = Until { paths: search.paths - ex.paths, fuel: search.fuel - fuel, steps };
-        let Left { at, found, .. } = now;
+        let found: Option<Box<Stretch>> = None;
+        if let Some(i) = at {
+            // One past what is next was settled since.
+            while early.last().is_some_and(|e| i < e.at) {
+                early.pop();
+            };
+            if 1 < width() && !early.last().is_some_and(|e| e.at == i) && !heard.acts {
+                // As many as the budgets may still take, going by those before.
+                let most = (until.paths / (ex.paths / stretches).max(1)).min(
+                    until.fuel / (fuel / stretches).max(1),
+                );
+                ahead(c, search, &heard, &last, i, usize::try_from(most) ?? usize::MAX, &mut early)
+            };
+            if let Some(e) = early.last_mut() { if e.at == i { found = e.found.take() } }
+        };
         let whole = if let Some(s) = &found {
             s.ex.paths <= until.paths && s.before < until.fuel
         } else {
             false
         };
-        let s = if whole { found } else { None };
-        let Stretch { ex: more, fuel: used, made: last, .. } = s ?? {
-            let given = if let Some(i) = at { turned(&made[..i]) } else { Buf::new() };
+        let s = if whole { found.map(|s| Box::into_inner(s)) } else { None };
+        let Stretch { ex: more, fuel: used, last: Trail { made, copies }, .. } = s ?? {
             with Hears(&mut heard);
-            stretch(c, search, given, until)
+            stretch(c, search, &last, at, until, ROOM)
         };
         fuel += used;
-        made = last;
+        stretches += 1;
+        last.copies.forget(at ?? 0);
+        last.copies.append(copies);
+        last.made.goes_on(made);
+        let told = more.spent;
         ex.adds(more);
+        if told.is_some() {
+            ex.spent = told;
+            return ex
+        };
         if ex.last.is_some() {
             ex.explains(c);
             return ex
         };
-        // One settled by this path may not be by the one that runs before its turn.
-        let own = if let Some(i) = at { i + 1 } else { 0 };
-        for i in own..made.len() {
-            if !made[i].yes { left.push(Left { at: Some(i), found: None, tried: made[i].settled }) }
-        }
+        at = Some(before(&last.made.made, last.made.made.len()) ?? return ex)
+    }
+}
+
+// The last of the first `n` answers of `made` whose other way is still to go.
+fn before(made: &[Answer], n: usize) -> Option<usize> with Panic {
+    while 0 < n {
+        n -= 1;
+        if !made[n].yes && !made[n].settled { return Some(n) }
     };
-    ex
+    None
 }
 
 // The budget that is spent once `fuel` steps went.
@@ -310,41 +424,44 @@ fn spent(ex: &Explored, fuel: u64) -> Option<Spent> {
 // How many stretches are run ahead for each thread.
 const AHEAD: usize = 4;
 
-// Runs a stretch of each of the first of `left`, the last of them first, that was not tried.
-fn ahead(c: &Code, search: Search, heard: &Heard, made: &Buf<Answer>, left: &mut Buf<Left>) with
-    Many,
-    Lock portable,
-    Alloc {alloc: tail} portable,
-    Panic quiet portable,
-{
-    let (of, given): (Buf<usize>, Buf<Buf<Bool>>) = (Buf::new(), Buf::new());
-    for i in (0..left.len()).iter().rev() {
-        if of.len() == width() * AHEAD { break };
-        if left[i].tried { continue };
-        let Some(at) = left[i].at else { continue };
-        of.push(i);
-        given.push(turned(&made[..at]))
+// Runs a stretch at answer `at` of the path that ran last and at each before it that is to go the other
+// way, but for those in `early`, which they are put to: as many as `most` lets there be, and one.
+fn ahead(
+    c: &Code,
+    search: Search,
+    heard: &Heard,
+    last: &Trail,
+    at: usize,
+    most: usize,
+    early: &mut Buf<Early>,
+) with Many, Lock portable, Alloc {alloc: tail} portable, Panic quiet portable {
+    let most = most.min(width() * AHEAD);
+    let made = &last.made.made;
+    let of: Buf<usize> = Buf::from_slice(&[at]);
+    let next = at;
+    while of.len() + early.len() < most {
+        next = before(made, next) ?? break;
+        if !early.iter().any(|e| e.at == next) { of.push(next) }
     };
     let until = Until { paths: search.paths, fuel: search.fuel, steps: STRETCH };
     let found = each(of.len(), |k| {
-        let s: Option<Stretch> = None;
+        let s: Option<Box<Stretch>> = None;
         with Hearsay(heard) {
-            s = Some(stretch(c, search, given[k].clone(), until));
+            with Unasked;
+            let one = stretch(c, search, last, Some(of[k]), until, ROOM / of.len());
+            s = Some(Box::new(one));
             true
         };
         s
     });
-    for s in found.into_iter(), k in 0usize.. {
-        if let Some(l) = left.as_mut_slice().get_mut(of[k]) {
-            l.found = s;
-            l.tried = true
-        }
-    }
+    for s in found.into_iter(), k in 0usize.. { early.push(Early { at: of[k], found: s }) };
+    early.sort_by(|a, b| a.at < b.at)
 }
 
 // The paths of `c` in the order that `Order` says. Those it is `sure` of are run ahead.
 fn all(c: &Code, search: Search, sure: Bool) -> Explored with
     Many,
+    Between,
     Lock portable,
     Alloc {alloc: tail} portable,
     Order,
@@ -352,38 +469,53 @@ fn all(c: &Code, search: Search, sure: Bool) -> Explored with
     World,
 {
     let ex = Explored::new(search);
-    let heard = Heard::new();
     let fuel = 0u64;
+    ex.spent = spent(&ex, fuel);
+    if ex.spent.is_some() { return ex };
+    let heard = Heard::new();
     let given: Buf<Bool> = Buf::new();
-    let ready: Deque<(Buf<Bool>, Went)> = Deque::new();
+    let ready: Deque<(Buf<Bool>, One)> = Deque::new();
+    // The others begin as the first path does, which also says what the host is asked.
+    let (one, first) = {
+        with Hears(&mut heard);
+        let none = Trail::new(0);
+        let ran: Buf<One> = Buf::new();
+        let last = {
+            with Listed(&mut ran);
+            walk(c, search, &none, Turn::Told(Buf::new()), ROOM, false)
+        };
+        (ran, last)
+    };
+    for w in one.into_iter() { ready.push_back((Buf::new(), w)) };
     loop {
         ex.spent = spent(&ex, fuel);
         if ex.spent.is_some() { return ex };
         if ready.is_empty() {
+            ex.reached.fewest = Order.level();
+            if !Between.goes_on(&ex) {
+                ex.spent = Some(Spent::Told);
+                return ex
+            };
             let to: Buf<Buf<Bool>> = Buf::new();
             to.push(given.clone());
-            // The first says what the host is asked.
-            if sure && ex.paths != 0 { Order.ahead(BATCH * width(), &mut to) };
-            let done: Buf<Went> = Buf::new();
-            if to.len() == 1 || heard.acts || width() < 2 {
+            if sure { Order.ahead(BATCH * width(), &mut to) };
+            let done: Buf<One> = Buf::new();
+            if 1 < width() && 1 < to.len() && !heard.acts {
+                done = batches(c, search, &heard, &first, &to)
+            };
+            if done.is_empty() {
+                to.truncate(1);
                 with Hears(&mut heard);
-                done = listed(c, search, &to)
-            } else {
-                done = batches(c, search, &heard, &to);
-                if done.is_empty() {
-                    to.truncate(1);
-                    with Hears(&mut heard);
-                    done = listed(c, search, &to)
-                }
+                done = listed(c, search, &first, &to)
             };
             for (p, w) in to.into_iter().zip(done.into_iter()) { ready.push_back((p, w)) }
         };
-        let Some((_, w)) = ready.pop_front() else { return ex };
-        let Went { ran, made, fuel: used, walk, .. } = w;
+        let Some((_, One { of: w, made })) = ready.pop_front() else { return ex };
+        let Went { ran, fuel: used, walk, .. } = w;
         ex.walked(walk);
         fuel += used;
         let over = match ran {
-            Some(ran) => ex.take(ran, &made),
+            Some(ran) => ex.take(ran, &[], &made),
             None => {
                 ex.pruned += 1;
                 false
@@ -405,45 +537,56 @@ fn all(c: &Code, search: Search, sure: Bool) -> Explored with
     }
 }
 
+// A path run in its order, and what it answered.
+struct One {
+    of: Went,
+    made: Buf<Answer>,
+}
+
 // How many paths in their order a thread runs one after another.
 const BATCH: usize = 8;
 
-// Runs `paths` in their order, which `to` has what became of.
-handler Listed(paths: &[Buf<Bool>], to: &mut Buf<Went>) for Walks with Alloc {
-    fn went(w) {
-        self.to.push(w)
-    }
-    fallible fn next() {
-        self.paths.get(self.to.len()).map(|p| p.clone())
+// What became of the one path that runs goes to `to`.
+handler Listed(to: &mut Buf<One>) for Walks with Alloc {
+    fallible fn went(w, first, made) {
+        let all: Buf<Answer> = Buf::with_capacity(made.len());
+        all.extend_from_slice(first);
+        all.extend_from_slice(&made.made);
+        self.to.push(One { of: w, made: all });
+        None
     }
 }
 
-fn listed(c: &Code, search: Search, paths: &[Buf<Bool>]) -> Buf<Went> with
+// Runs each of `paths`, which begin as that of `from` does.
+fn listed(c: &Code, search: Search, from: &Trail, paths: &[Buf<Bool>]) -> Buf<One> with
     Alloc,
     Lock,
     Panic quiet,
     World,
 {
-    let done: Buf<Went> = Buf::new();
-    {
-        with Listed(paths, &mut done);
-        walk(c, search, paths[0].clone())
+    let done: Buf<One> = Buf::new();
+    for p in paths {
+        with Listed(&mut done);
+        walk(c, search, from, Turn::Told(p.clone()), 0, true);
     };
     done
 }
 
 // Runs `paths`, several at once: those before the first that asks what is not heard.
-fn batches(c: &Code, search: Search, heard: &Heard, paths: &Buf<Buf<Bool>>) -> Buf<Went> with
-    Many,
-    Lock portable,
-    Alloc {alloc: tail} portable,
-    Panic quiet portable,
-{
-    let done: Buf<Went> = Buf::with_capacity(paths.len());
-    for some in each(paths.len().div_ceil(BATCH), |k| {
-        let some: Buf<Went> = Buf::new();
+fn batches(
+    c: &Code,
+    search: Search,
+    heard: &Heard,
+    from: &Trail,
+    paths: &Buf<Buf<Bool>>,
+) -> Buf<One> with Many, Lock portable, Alloc {alloc: tail} portable, Panic quiet portable {
+    let done: Buf<One> = Buf::with_capacity(paths.len());
+    let n = paths.len().div_ceil(BATCH);
+    for some in each(n, |k| {
+        let some: Buf<One> = Buf::new();
         with Hearsay(heard) {
-            some = listed(c, search, &paths[k * BATCH..(k * BATCH + BATCH).min(paths.len())]);
+            let of = &paths[k * BATCH..(k * BATCH + BATCH).min(paths.len())];
+            some = listed(c, search, from, of);
             true
         };
         some
@@ -483,6 +626,7 @@ impl Explored {
             last: None,
             arms: None,
             outcomes: Buf::new(),
+            reached: Reached { deviations: 0, fewest: None, copies: 0, bytes: 0 },
             walk: Buf::new(),
         }
     }
@@ -502,13 +646,14 @@ impl Explored {
 
     // Counts what `o` found after it.
     fn adds(&mut self, o: Explored) with Alloc, Panic {
-        let Explored { paths, pruned, inconclusive, out_of_fuel, last, outcomes, walk, .. } = o;
+        let Explored { paths, pruned, inconclusive, out_of_fuel, last, outcomes, reached, walk, .. } = o;
         self.walked(walk);
         self.paths += paths;
         self.pruned += pruned;
         self.inconclusive += inconclusive;
         self.out_of_fuel += out_of_fuel;
         self.last = last;
+        self.reached.deviations = self.reached.deviations.max(reached.deviations);
         for f in outcomes.into_iter() {
             match self.outcomes.position(|x| x.outcome == f.outcome) {
                 Some(k) => self.outcomes[k].paths += f.paths,
@@ -518,8 +663,11 @@ impl Explored {
     }
 
     // Counts a path that answered `made`; whether the exploration ends with it.
-    fn take(&mut self, ran: Ran, made: &[Answer]) -> Bool with Alloc, Panic {
+    // Those of `first` came before.
+    fn take(&mut self, ran: Ran, first: &[Answer], made: &[Answer]) -> Bool with Alloc, Panic {
         self.paths += 1;
+        let r = &mut self.reached;
+        r.deviations = r.deviations.max(deviations(first) + deviations(made));
         if let End::Stopped(Stopped::Limit(l)) = &ran.end {
             self.inconclusive += 1;
             if l is Limit::Fuel { self.out_of_fuel += 1 };
@@ -531,7 +679,7 @@ impl Explored {
             Some(_) => self.search.to_failure && !(ran.end is End::Value(_)),
         };
         if over {
-            self.last = Some((coins(made), ran));
+            self.last = Some((coins_after(first, made), ran));
             return true
         };
         if let Some(outcome) = outcome {
@@ -541,7 +689,7 @@ impl Explored {
                     return false
                 }
             };
-            self.outcomes.push(Found { outcome, paths: 1, first: coins(made) })
+            self.outcomes.push(Found { outcome, paths: 1, first: coins_after(first, made) })
         };
         false
     }
@@ -552,6 +700,15 @@ pub fn report(ex: &Explored, places: &Places, at: &Sources, out: &mut Buf<u8>) -
     Alloc,
     Panic,
 {
+    reported(ex, "something", places, at, out)
+}
+
+// As `report`, of an exploration that `by` stopped where `Between` did.
+pub fn reported(ex: &Explored, by: Str, places: &Places, at: &Sources, out: &mut Buf<u8>) -> u8 with
+    Alloc,
+    Panic,
+{
+    append_fmt(out, f"paths: {ex.paths} (");
     let scope = match (&ex.last, ex.spent) {
         (Some((_, ran)), _) => match &ran.end {
             End::Stopped(Stopped::Violation(_, _)) => "stopped at violation",
@@ -559,10 +716,14 @@ pub fn report(ex: &Explored, places: &Places, at: &Sources, out: &mut Buf<u8>) -
             End::Stopped(Stopped::Later(_)) => "stopped at a form not written",
             _ => "stopped at failure",
         },
+        (None, Some(Spent::Told)) => {
+            out.extend_from_slice(b"interrupted by ");
+            by
+        },
         (None, Some(_)) => "budget reached",
         (None, None) => "all",
     };
-    append_fmt(out, f"paths: {ex.paths} ({scope}), inconclusive: {ex.inconclusive}");
+    append_fmt(out, f"{scope}), inconclusive: {ex.inconclusive}");
     if ex.pruned != 0 { append_fmt(out, f", pruned: {ex.pruned}") };
     out.push(b'\n');
     if let Some((coins, ran)) = &ex.last {
@@ -580,6 +741,14 @@ pub fn report(ex: &Explored, places: &Places, at: &Sources, out: &mut Buf<u8>) -
                 out,
                 f"budget: the total fuel budget ({ex.search.fuel} fuel over all paths) ran out first; raise it with `--total-fuel <n>`\n",
             ),
+            Told => {
+                let Reached { deviations, fewest, copies, bytes } = ex.reached;
+                append_fmt(out, f"depth: at most {deviations} deviations on a path");
+                if let Some(n) = fewest {
+                    append_fmt(out, f", every path with fewer than {n} run")
+                };
+                append_fmt(out, f"\ncheckpoints: {copies} held, {bytes >> 20u32} MiB\n")
+            },
             Sample => append_fmt(
                 out,
                 f"budget: the sample drew only paths it had run, {SPENT} in a row; raise `--deviations <n>`, or enumerate without `--sample`\n",

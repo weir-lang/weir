@@ -2,6 +2,7 @@
 // what encloses it. The numbers of instances (`h`), continuations (`k`), queues (`q`), regions (`r`)
 // and objects (`o`) are the machine's own, the same in every run of one path.
 use std::buf::{Buf};
+use std::id::{IdMap};
 use std::string::{Display, String, append_fmt, eprintln};
 use ast::{RegionClass};
 use elab::name;
@@ -22,9 +23,16 @@ use print_ty::{kind_name};
 const RIGHT: usize = 32;
 
 // Where the steps go, and how many there were.
+// The number that each object a step names is told by: how many were named before it.
+struct Named {
+    of: IdMap<ObjId, u32>,
+    count: u32,
+}
+
 struct Told {
     path: &Mutex<Path>,
     steps: Mutex<u64>,
+    named: Mutex<Named>,
     places: &Places,
     at: &Sources,
     // Where a step is that comes before any expression.
@@ -41,7 +49,14 @@ pub fn traced(
     first: Option<Place>,
 ) -> Ran with Alloc, Lock, Panic quiet, Stderr, World {
     path.with_lock(|p| { p.answers = Some(Buf::new()) });
-    let told = Told { path, steps: mutex(0), places, at, first };
+    let told = Told {
+        path,
+        steps: mutex(0),
+        named: mutex(Named { of: IdMap::new(), count: 0 }),
+        places,
+        at,
+        first,
+    };
     let seen = Seen::new();
     let stage = with Blind {
         with Follow(path, false);
@@ -75,16 +90,19 @@ handler Traced(to: &Told): shared for Followed -> Stage with
     fallible fn spare(what) {
         Choose.spare(what)
     }
-    fallible fn thread(m, running, others) {
-        let to = Choose.thread(m, running, others);
+    fallible fn thread(m, runs, others) {
+        let k = Choose.thread(m, runs, others);
         answered(self.to, m);
-        to
+        k
+    }
+    fallible fn turns(running, to) {
+        Choose.turns(running, to)
     }
     fallible fn entered(m, a) {
-        if let Some(f) = frame(m, a) { step(self.to, m, 1, f"enter {f}") }
+        if let Some(f) = frame(self.to, m, a) { step(self.to, m, 1, f"enter {f}") }
     }
     fallible fn left(m, a) {
-        let Some(f) = frame(m, a) else { return };
+        let Some(f) = frame(self.to, m, a) else { return };
         let how = if m.mode is Mode::Down(_) { "unwind-through" } else { "return" };
         step(self.to, m, 1, f"{how} {f}")
     }
@@ -105,9 +123,11 @@ handler Traced(to: &Told): shared for Followed -> Stage with
         step(self.to, m, 0, f"{what} [{kind}]")
     }
     fallible fn begun(m, o) {
+        // It may have the row of one that is gone.
+        self.to.named.with_lock(|n| n.of.remove(o));
         if is_box(m, o) {
             let r = m.mem.obj(o).area.index();
-            step(self.to, m, 0, f"alloc o{o.index()} {shown(m, o)} in r{r}")
+            step(self.to, m, 0, f"alloc {numbered(self.to, m, o)} {shown(m, o)} in r{r}")
         }
     }
     fallible fn noted(m, n) {
@@ -158,10 +178,12 @@ handler Traced(to: &Told): shared for Followed -> Stage with
             Frees(o, is) => {
                 let what = String::from_utf8_lossy(m.mem.typed(is));
                 let r = m.mem.obj(o).area.index();
-                step(to, m, 0, f"free o{o.index()} {what} in r{r}")
+                step(to, m, 0, f"free {numbered(to, m, o)} {what} in r{r}")
             },
-            Destroys(o) => step(to, m, 0, f"destroy o{o.index()} {shown(m, o)}"),
-            Leaks(o) => step(to, m, 0, f"leak o{o.index()} {shown(m, o)}"),
+            Destroys(o) => step(to, m, 0, f"destroy {numbered(to, m, o)} {shown(m, o)}"),
+            Leaks(o) => if boxed(m, o) == o {
+                step(to, m, 0, f"leak {numbered(to, m, o)} {shown(m, o)}")
+            },
             Opens(a) => {
                 let class = match m.regions.area(a).class {
                     Some(Arena) => "Arena",
@@ -229,7 +251,26 @@ fn supplies(m: &Machine, f: Frame) -> Bool with Panic {
 }
 
 // What activation `a`, the one on top, is of; none where it is nobody's code.
-fn frame(m: &Machine, a: ActId) -> Option<String> with Alloc, Panic {
+// The box that `o` is the value of, or was until this step; else `o`.
+fn boxed(m: &Machine, o: ObjId) -> ObjId with Panic {
+    let b = m.mem.holder(o) ?? return o;
+    if is_box(m, b) { b } else { o }
+}
+
+fn numbered(to: &Told, m: &Machine, o: ObjId) -> String with Alloc, Lock, Panic {
+    let o = boxed(m, o);
+    let k = to.named.with_lock(
+        |n| n.of.get(o).copied() ?? {
+            let k = n.count;
+            n.count += 1;
+            n.of.insert(o, k);
+            k
+        },
+    );
+    String::from_fmt(f"o{k}")
+}
+
+fn frame(to: &Told, m: &Machine, a: ActId) -> Option<String> with Alloc, Lock, Panic {
     let c = m.code;
     let f = m.frames.at(m.top?);
     let p = c.proc(m.acts.at(a).proc);
@@ -246,7 +287,7 @@ fn frame(m: &Machine, a: ActId) -> Option<String> with Alloc, Panic {
         (On::Finally(i), What::Finally(h)) => {
             String::from_fmt(f"finally {text(c, c.handler(h).name)} h{i.index()}")
         },
-        (On::Glue(o), _) => String::from_fmt(f"drop {shown(m, o)} o{o.index()}"),
+        (On::Glue(o), _) => String::from_fmt(f"drop {shown(m, o)} {numbered(to, m, o)}"),
         _ => return None,
     })
 }

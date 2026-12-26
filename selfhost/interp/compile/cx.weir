@@ -19,8 +19,8 @@ use check::types::{ConstId, ERROR, Inst, Len, Ty, TyId, Types, UNIT};
 use check::written::{written};
 use elab::name::{Name, Names};
 use interp::code::{Code, Constant, Destroy, HandlerAt, Limit, Op, Pc, PlaceId, Proc, ProcId, RESULT, Reg, ShapeId, Step};
-use interp::code::{Mark, Named, What};
-use interp::trees::{Site};
+use interp::code::{Mark, Named, Told, What};
+use interp::trees::{Site, Tree, Trees};
 use interp::value::{TextId, Value};
 use table::{List, Row, Span, put, rows};
 
@@ -68,8 +68,9 @@ impl Hash for ShapeKey = DeriveHash;
 pub enum Bind: forget copy {
     Local(Reg, TyId),
     Cap(Reg, Option<EffectAt>),
-    // `with r { … }` around the code activates the owner that this local is.
-    Active,
+    // `with r { … }` around the code activates the owner that this local is; the register that keeps
+    // which region that is, in the code that has the `with` itself.
+    Active(Option<Reg>),
 }
 
 pub struct Seen: forget copy {
@@ -113,7 +114,7 @@ pub struct Leave: forget copy {
 pub struct Here {
     pub ops: Buf<Op>,
     pub lines: Buf<u32>,
-    // Of each op, `Code::begun`.
+    // Of each op, `Told::begun`.
     begun: Buf<u32>,
     // The names its registers have had, and which of them last still, the innermost last.
     pub named: Buf<Named>,
@@ -145,6 +146,8 @@ pub struct Here {
     pub marks: Buf<Mark>,
     // Whether the places its tree numbers are the program's.
     pub own: Bool,
+    // Whether it is std's or the prelude's code.
+    pub library: Bool,
     pub line: u32,
     // The expression begun last, until an op is told of it.
     pub last: u32,
@@ -175,9 +178,18 @@ impl Here {
             first: Reg(1),
             marks: Buf::new(),
             own: true,
+            library: false,
             last: 0,
             line: 0,
         }
+    }
+
+    // The proc is of the item at `at`: std's bodies are in the program's tree where it was elaborated.
+    pub fn stands(&mut self, t: &Trees, at: Site) with Panic {
+        self.own = at.tree is Tree::Own;
+        // While it is checked, the checker holds the places of a program.
+        let places = &t.prog.places;
+        self.library = !self.own || !places.is_empty() && places.is_library(t.item(at).line())
     }
 }
 
@@ -213,6 +225,8 @@ pub struct Cx {
     bares: IdMap<TyId, TyId>,
     // Whether a layout asked for came to a length that is not known (interp::compile::layout).
     pub lacking: Bool,
+    // The `const`s that say those.
+    pub missing: HashSet<ConstId>,
     texts: HashMap<Name, TextId>,
 }
 
@@ -241,6 +255,7 @@ impl Cx {
             plain: IdMap::new(),
             bares: IdMap::new(),
             lacking: false,
+            missing: HashSet::new(),
             texts: HashMap::new(),
         }
     }
@@ -273,8 +288,7 @@ impl Cx {
 
     // A declaration's type at the proc's type arguments, regions forgotten.
     pub fn at(&mut self, t: TyId) -> TyId with Alloc, Panic {
-        let t = self.decls.types.at(t, &self.here.inst);
-        self.bare(t)
+        self.bare(self.decls.types.at(t, &self.here.inst))
     }
 
     pub fn bare(&mut self, t: TyId) -> TyId with Alloc, Panic {
@@ -339,8 +353,7 @@ impl Cx {
 
     // What capability parameter `c` is one of, as it writes it.
     pub fn effect(&mut self, c: &ast::CapParam) -> Option<EffectAt> with Alloc, Panic {
-        let n = self.decls.names.of(c.effect.as_bytes());
-        let effect = self.decls.prog.effect_named(n)?;
+        let effect = self.decls.prog.effect_named(self.decls.names.of(c.effect.as_bytes()))?;
         let args = self.written_all(&c.effect_args);
         let args = self.decls.prog.filled(&mut self.decls.types, effect, args);
         Some(EffectAt { effect, args: self.decls.types.bare_all(args) })
@@ -402,8 +415,7 @@ impl Cx {
 
     // The jump at `at` goes to the next op.
     pub fn land(&mut self, at: Pc) with Panic {
-        let to = self.pc();
-        self.aim(at, to)
+        self.aim(at, self.pc())
     }
 
     pub fn aim(&mut self, at: Pc, to: Pc) with Panic {
@@ -429,8 +441,7 @@ impl Cx {
     }
 
     pub fn say(&mut self, b: &[u8]) -> TextId with Alloc, Panic {
-        let n = self.decls.names.of(b);
-        self.say_name(n)
+        self.say_name(self.decls.names.of(b))
     }
 
     pub fn say_name(&mut self, n: Name) -> TextId with Alloc, Panic {
@@ -472,14 +483,14 @@ impl Cx {
 
     pub fn lookup(&self, n: Name) -> Option<Bind> {
         for s in self.here.seen.iter().rev() {
-            if s.name == n && !(s.is is Bind::Active) { return Some(s.is) }
+            if s.name == n && !(s.is is Bind::Active(_)) { return Some(s.is) }
         };
         None
     }
 
     // Whether `with n { … }` is around the code.
     pub fn is_active(&self, n: Name) -> Bool {
-        for s in self.here.seen.iter().rev() { if s.name == n { return s.is is Bind::Active } };
+        for s in self.here.seen.iter().rev() { if s.name == n { return s.is is Bind::Active(_) } };
         false
     }
 
@@ -487,6 +498,13 @@ impl Cx {
     pub fn caps_in(&mut self) -> Span<Reg> with Alloc, Panic {
         let rs: Buf<Reg> = Buf::new();
         for s in self.here.seen.iter().rev() { if let Bind::Cap(r, _) = s.is { rs.push(r) } };
+        put(&mut self.out.regs, &rs)
+    }
+
+    // The registers that keep which regions are active around the code.
+    pub fn owners_in(&mut self) -> Span<Reg> with Alloc, Panic {
+        let rs: Buf<Reg> = Buf::new();
+        for s in &self.here.seen { if let Bind::Active(Some(r)) = s.is { rs.push(r) } };
         put(&mut self.out.regs, &rs)
     }
 
@@ -500,8 +518,9 @@ impl Cx {
     pub fn finish(&mut self, p: ProcId, takes: u32, args: u32) with Alloc, Panic {
         let at = count(self.out.ops.len());
         for o in &self.here.ops { self.out.ops.push(*o) };
-        for l in &self.here.lines { self.out.lines.push(*l) };
-        for l in &self.here.begun { self.out.begun.push(*l) };
+        for &line in &self.here.lines, &begun in &self.here.begun[..] {
+            self.out.told.push(Told { line, begun })
+        };
         let marks = put(&mut self.out.marks, &self.here.marks);
         let named = put(&mut self.out.named, &self.here.named);
         let row = self.out.procs.at_mut(p);
@@ -514,6 +533,7 @@ impl Cx {
             marks,
             ret: self.here.ret,
             named,
+            library: self.here.library,
             ..*row
         }
     }
@@ -531,6 +551,7 @@ impl Cx {
             marks: Span::none(),
             ret: ERROR,
             limit: None,
+            library: false,
             placed: false,
             signed: None,
             facts: Span::none(),

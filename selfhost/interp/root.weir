@@ -20,19 +20,19 @@ use token::{IntTy};
 
 // Where the running code is, then where each code under it called what is above it, or for a clause
 // where its handler was installed: a halt within std is the program's own code's that is nearest.
-fn sites(m: &Machine) -> Buf<u32> with Alloc, Panic {
+pub fn sites(m: &Machine) -> Buf<u32> with Alloc, Panic {
     let c = m.code;
     let out: Buf<u32> = Buf::new();
-    out.push(c.lines[usize::from(m.ops + m.pc.max(1) - 1)]);
+    out.push(c.line(m.ops + m.pc.max(1) - 1));
     // Whether the frame that comes next called the last; the handler whose `with` comes next.
     let (called, down): (Bool, Option<InstId>) = (false, None);
     for (_, f) in m.stack() {
         if let Some(h) = down {
-            if let On::Body(i) = f.on { if i == h { down = None } };
+            if let On::Body(i) = f.on && i == h { down = None };
             continue
         };
         if called {
-            out.push(c.lines[usize::from(m.acts.at(f.act).ops + f.pc.max(1) - 1)]);
+            out.push(c.line(m.acts.at(f.act).ops + f.pc.max(1) - 1));
             called = false
         };
         match f.on {
@@ -97,7 +97,11 @@ pub fn perform(m: &mut Machine, i: InstId, op: Name, args: &[Value]) -> Next wit
         (b"Stdin", b"read" | b"read_line") => {
             let to = span_mut(m, args[0]);
             let t: Buf<u8> = Buf::new();
-            input(usize::from(to.len), op_name == b"read_line", &mut t);
+            let failed = input(usize::from(to.len), op_name == b"read_line", &mut t);
+            if let Some(e) = failed {
+                let made = m.code.answers.counted;
+                return Next::Value(plain::made(m, made, name::ERR, &[Value::Int(i64::from(e))]))
+            };
             write(m, to, &t);
             Next::Value(counted(m, t.len()))
         },

@@ -1,6 +1,8 @@
 // The machine's turn: one op, or what a frame does with the value of what ended above it. A run is
 // turns until its stack is empty.
 use std::buf::{Buf};
+use builtin::{Op as Asks};
+use std::string::{String};
 use interp::arith;
 use interp::array;
 use interp::builtin;
@@ -19,6 +21,7 @@ use interp::place;
 use interp::raw;
 use interp::region;
 use interp::rest;
+use interp::root::{sites};
 use interp::statics;
 use interp::stop::{Limit, Monitor, Stopped, ill, later, moved_out, violation};
 use interp::suspend;
@@ -41,7 +44,7 @@ pub fn run(m: &mut Machine) -> Option<Ended> with Watching, Choose, World {
     loop {
         if m.fuel < m.rests { return None };
         match m.mode {
-            Mode::Run => step(m),
+            Mode::Run => steps(m),
             Mode::Give(v) => {
                 if m.top.is_none() { return Some(Ended::Value(v)) };
                 given(m, v)
@@ -63,11 +66,11 @@ fn given(m: &mut Machine, v: Value) with Watching, Choose, World {
             handler::leave(m, i)
         },
         On::Down(u) => {
-            m.pop();
+            m.leave_top();
             m.mode = Mode::Down(*m.pending.at(u))
         },
         On::Again => {
-            m.pop();
+            m.leave_top();
             // An owner's clause answers `()`; what it answers otherwise is ended here.
             if !own::dropped(m, v) { later("an owner answered by an allocator's clause") };
             m.mode = match m.frame().on {
@@ -113,30 +116,105 @@ fn let_go(m: &mut Machine) -> Bool with Watching {
     true
 }
 
-fn step(m: &mut Machine) with Watching, Choose, World {
+// Runs the code of the top frame until an op of it leaves that to something else, or the run rests.
+fn steps(m: &mut Machine) with Watching, Choose, World {
     let c = m.code;
-    let at = usize::from(m.ops + m.pc);
-    m.pc += 1;
-    let op = c.ops[at];
+    while m.mode is Mode::Run && m.rests <= m.fuel {
+        let at = usize::from(m.ops + m.pc);
+        m.pc += 1;
+        // Std's code and the prelude's is where the program's own called it.
+        let told = c.told[at];
+        if told.line != 0 { m.line = told.line };
+        if told.begun != 0 { m.begun = told.begun };
+        let op = &c.ops[at];
+        if !quick(m, op) { step(m, op) }
+    }
+}
+
+// Whether `op` was one that only computes with what registers hold, and is done.
+#[inline(always)]
+fn quick(m: &mut Machine, op: &Op) -> Bool with Panic {
+    let c = m.code;
+    if m.fuel == 0 { return false };
+    match op {
+        &Op::Lit(r, k) => {
+            m.set(r, *c.lits.at(k));
+            return true
+        },
+        &Op::Move(r, x) => {
+            let v = m.take(x);
+            m.set(r, v);
+            return true
+        },
+        &Op::Fit(r, t) => {
+            m.set(r, arith::at_width(m.reg(r), t));
+            return true
+        },
+        &Op::Drop(r, _) => {
+            if !m.reg(r).is_scalar() { return false };
+            m.set(r, Value::Void);
+            return true
+        },
+        // What it leaves is `ends`'s, which goes on from there.
+        &Op::End(r, n) => {
+            let i = n;
+            while 0 < i {
+                i -= 1;
+                let x = r.after(i);
+                let v = m.reg(x);
+                if !(v.is_scalar() || v is Value::Void | Value::Cap(_)) { return false };
+                m.set(x, Value::Void)
+            };
+            return true
+        },
+        &Op::Read(r, x) => {
+            let v = m.reg(x);
+            if !(v.is_scalar() || v is Value::Cap(_)) { return false };
+            m.set(r, v)
+        },
+        &Op::Binary(op, r, a, b) => {
+            let Some(v) = arith::plainly(op, m.reg(a), m.reg(b)) else { return false };
+            m.set(r, v)
+        },
+        &Op::Jump(p) => m.pc = p.0,
+        &Op::Unless(r, p) => {
+            let Value::Bool(b) = m.reg(r) else { return false };
+            if !b { m.pc = p.0 }
+        },
+        &Op::Builtin(i) => {
+            let b = c.builtins.at(i);
+            if !(b.op is Asks::Arith(_) | Asks::Convert(_) | Asks::Bits(_)) { return false };
+            let x = b.from.after(b.caps);
+            let y = if b.args == 2 { x.after(1) } else { x };
+            let Some(v) = arith::quickly(b, m.reg(x), m.reg(y)) else { return false };
+            m.set(x, Value::Void);
+            m.set(y, Value::Void);
+            m.pauses.seen += 1;
+            m.set(b.to, v)
+        },
+        _ => return false,
+    };
+    m.fuel -= 1;
+    true
+}
+
+fn step(m: &mut Machine, op: &Op) with Watching, Choose, World {
+    let c = m.code;
     // What only moves values between registers is no step of the program's; every loop has others.
     if !(op is Op::Lit(_, _) | Op::Move(_, _) | Op::Fit(_, _) | Op::End(_, _) | Op::Drop(_, _)) {
         m.pay(1)
     };
-    // Std's code and the prelude's is where the program's own called it.
-    if c.lines[at] != 0 { m.line = c.lines[at] };
-    if c.begun[at] != 0 { m.begun = c.begun[at] };
-    match op {
+    match *op {
         Op::Lit(r, k) => m.set(r, *c.lits.at(k)),
         Op::Read(r, x) => place::read(m, x).to(m, r),
         Op::Move(r, x) => m.take(x).to(m, r),
         Op::Load(r, p) => place::load(m, p).to(m, r),
         Op::Store(p, x) => {
-            let v = m.take(x);
-            let old = place::store(m, p, v);
+            let old = place::store(m, p, m.take(x));
             m.set(x, old)
         },
         Op::Lend(r, how, p) => place::lend(m, how, p).to(m, r),
-        Op::Fit(r, t) => arith::fitted(c, m.reg(r), t).to(m, r),
+        Op::Fit(r, t) => arith::at_width(m.reg(r), t).to(m, r),
         Op::Settle(r, n) => {
             let v = m.take(r);
             Value::Local(own::stored(m, Is::Local(Some(n)), &[v])).to(m, r)
@@ -174,12 +252,16 @@ fn step(m: &mut Machine) with Watching, Choose, World {
             if raw::is_emptied(m, m.reg(p), m.reg(r), m.reg(r.after(1)), counted) { m.pc = out.0 }
         },
         Op::Make(r, s, from) => {
-            let vals = m.take_all(from, c.shape(s).arity);
-            Value::Obj(own::stored(m, Is::Data(s), &vals)).to(m, r)
+            let vals = m.list();
+            m.take_onto(from, c.shape(s).arity, &mut vals);
+            Value::Obj(own::stored(m, Is::Data(s), &vals)).to(m, r);
+            m.give_back(vals)
         },
         Op::Array(r, from, n, t) => {
-            let vals = m.take_all(from, n);
-            array::made(m, &vals, t).to(m, r)
+            let vals = m.list();
+            m.take_onto(from, n, &mut vals);
+            array::made(m, &vals, t).to(m, r);
+            m.give_back(vals)
         },
         Op::Switch(r, at, d) => {
             let (o, by) = place::on(m, m.reg(r));
@@ -224,8 +306,10 @@ fn step(m: &mut Machine) with Watching, Choose, World {
         Op::Perform(i) => {
             let p = *c.performs.at(i);
             m.await_in(p.to);
-            let args = m.take_all(p.from, p.args);
-            handler::perform(m, m.reg(p.cap), p.op, &args).to(m, p.to)
+            let args = m.list();
+            m.take_onto(p.from, p.args, &mut args);
+            handler::perform(m, m.reg(p.cap), p.op, &args).to(m, p.to);
+            m.give_back(args)
         },
         Op::Builtin(i) => {
             let b = *c.builtins.at(i);
@@ -254,13 +338,13 @@ fn step(m: &mut Machine) with Watching, Choose, World {
             m.out.trace.push(t);
             Watch.noted(m, Noted::Says)
         },
-        Op::OwnerCap(r, x, which, active) => region::cap(m, x, which, active).to(m, r),
+        Op::OwnerCap(i) => {
+            let x = *c.owner_caps.at(i);
+            region::cap(m, x).to(m, x.to)
+        },
         Op::Fresh(i) => region::guarded(m, *c.freshes.at(i)),
         Op::With(i) => handler::install(m, *c.withs.at(i)),
-        Op::Yield(r) => {
-            let v = m.take(r);
-            handler::yields(m, v)
-        },
+        Op::Yield(r) => { handler::yields(m, m.take(r)) },
         Op::Quit => handler::quits(m),
         Op::Guard(p, floor) => {
             m.push(On::Guard(p), floor);
@@ -268,7 +352,7 @@ fn step(m: &mut Machine) with Watching, Choose, World {
         Op::Escape => violation(Monitor::CleanupEscape, "a `break` or a `return` escaped a guard"),
         Op::Guarded => match m.frame().on {
             On::Cleanup(u) => {
-                m.pop();
+                m.leave_top();
                 let u = *m.pending.at(u);
                 Watch.noted(m, Noted::Guarded(u));
                 m.mode = Mode::Down(u)
@@ -289,13 +373,10 @@ fn step(m: &mut Machine) with Watching, Choose, World {
         Op::Hand(r, l) => call::handed(m, m.reg(r), l).to(m, r),
         Op::Pop => {
             let pc = m.pc;
-            m.pop();
+            m.leave_top();
             m.pc = pc
         },
-        Op::Abort(r) => {
-            let v = m.take(r);
-            handler::aborts(m, v)
-        },
+        Op::Abort(r) => { handler::aborts(m, m.take(r)) },
         Op::Framed(p, r, from) => {
             m.await_in(r);
             chunk::enter(m, p, from)
@@ -318,9 +399,7 @@ fn step(m: &mut Machine) with Watching, Choose, World {
             suspend::undriven(m, k);
             m.set(r, k)
         },
-        Op::Activate(r) => {
-            region::named_owner(m, r);
-        },
+        Op::Activate(r, to) => region::number(region::named_owner(m, r)).to(m, to),
         Op::Discard(r, n) => {
             let v = place::consumed(m, r);
             Watch.noted(m, Noted::GivesUp);
@@ -348,8 +427,7 @@ fn step(m: &mut Machine) with Watching, Choose, World {
         Op::Consume(i) => {
             let d = *c.destroys.at(i);
             m.await_in(d.to);
-            let v = place::consumed(m, d.var);
-            destroy::consume(m, v, d.caps)
+            destroy::consume(m, place::consumed(m, d.var), d.caps)
         },
         Op::Par(i) => thread::par(m, *c.pars.at(i)),
         Op::Hold(r) => task::hold(m, m.reg(r)).to(m, r),
@@ -358,6 +436,9 @@ fn step(m: &mut Machine) with Watching, Choose, World {
         Op::Storage(r, k) => statics::address(m, k).to(m, r),
         Op::Bytes(r, t) => bytes::written(m, t).to(m, r),
         Op::Endless => throw(Stopped::Limit(Limit::Depth)),
+        Op::Foreign(t) => if m.constant.is_some() {
+            throw(Stopped::Foreign(String::from_fmt(f"{c.text(t)}"), sites(m)))
+        },
         Op::Ill(t) => ill(f"{c.text(t)}"),
         Op::Later(t) => later(f"{c.text(t)}"),
     }

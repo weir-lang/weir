@@ -114,7 +114,7 @@ fn turn(m: &mut Machine, n: u32) with Watching {
         if !done { return }
     };
     let then = m.ends.close(n);
-    m.pop();
+    m.leave_top();
     m.mode = Mode::Give(then)
 }
 
@@ -153,16 +153,13 @@ fn ended(m: &mut Machine, n: u32, v: Value) -> Bool with Watching {
             // What it holds in place is one with it.
             if !(v is Value::Obj(_)) { Watch.noted(m, Noted::Destroys(o)) };
             // A struct or an enum is one with its box, and what took it out of there consumed both.
-            if v is Value::Void {
-                if let Some(x) = m.mem.taken_from(o) {
-                    violation(
-                        Monitor::ObjectLiveness,
-                        f"`{m.mem.called(x)}` accessed after its destructor ran",
-                    )
-                }
+            if v is Value::Void && let Some(x) = m.mem.taken_from(o) {
+                violation(
+                    Monitor::ObjectLiveness,
+                    f"`{m.mem.called(x)}` accessed after its destructor ran",
+                )
             };
-            let is = held_is(m, o, v);
-            m.ends.push(n, Left::Storage(o, is));
+            m.ends.push(n, Left::Storage(o, held_is(m, o, v)));
             contents(m, n, o)
         },
         Value::Rc(o) => if region::let_go(m, o) {
@@ -348,10 +345,8 @@ fn abandons(m: &Machine, v: Value) -> Option<String> with Alloc, Panic {
         Value::Obj(o) => {
             let row = m.mem.obj(o);
             if row.leaked || row.ended.is_some() { return None };
-            if let Is::Data(s) = row.is {
-                if m.code.shape(s).glue.is_some() {
-                    return Some(String::from_fmt(f"a `{m.mem.called(o)}` with drop glue"))
-                }
+            if let Is::Data(s) = row.is && m.code.shape(s).glue.is_some() {
+                return Some(String::from_fmt(f"a `{m.mem.called(o)}` with drop glue"))
             };
             part_abandons(m, o)
         },
@@ -451,7 +446,7 @@ pub fn project(m: &mut Machine, x: Reg, n: Name) -> Option<Value> with Watching 
     for i in 0..m.mem.obj(o).len {
         if i == k { continue };
         let a = o.at(i);
-        let by = As::Field(rows(&c.field_names, s.fields)[usize::from(i)]);
+        let by = As::Field(rows(&c.field_names, s.fields)[i]);
         if !own::dropped_as(m, m.mem.get(a), by) { return None };
         m.mem.put(a, Value::Void);
     };

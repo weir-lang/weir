@@ -25,7 +25,8 @@ use table::{Span, rows};
 
 // What it learnt in the run so far.
 pub struct State {
-    // The closures that foreign code made, whose calls are its own.
+    // Whether any foreign code ran, and the closures it made, whose calls are its own.
+    any: Bool,
     foreign: BitSet<ClosureId>,
 }
 
@@ -33,7 +34,7 @@ impl Clone for State = DeriveClone;
 
 impl State {
     pub fn new() -> State with Alloc {
-        State { foreign: BitSet::new() }
+        State { any: false, foreign: BitSet::new() }
     }
 }
 
@@ -72,7 +73,7 @@ const NOTHING: Does = Does {
 
 pub handler Row(mut state: &mut State) for Watch with Watch, Alloc, Panic, Throw<Stopped> {
     fallible fn enclosed(m, f) {
-        if is_foreign(m, &self.state.foreign) {
+        if self.state.any && is_foreign(m, &self.state.foreign) {
             self.state.foreign.insert(f);
         };
         enclosed(m, f)
@@ -81,7 +82,7 @@ pub handler Row(mut state: &mut State) for Watch with Watch, Alloc, Panic, Throw
     fallible fn begun(m, o) {
         let c = m.code;
         if let Is::State(i) = m.mem.obj(o).is {
-            if !c.limits.is_empty() {
+            if m.extents != 0 {
                 if let (Some(f), Some(&Value::Cap(cpu))) = (feature(c, m.inst(i).effect), m.kept(
                     m.inst(i).caps,
                 ).first()) {
@@ -100,8 +101,11 @@ pub handler Row(mut state: &mut State) for Watch with Watch, Alloc, Panic, Throw
             Charge::Ground(g, what) => {
                 held(m, Does { by: By::Asks(what), ground: atoms(g), ..NOTHING })
             },
-            Charge::Extern(f) => if !is_foreign(m, &self.state.foreign) {
-                called(m, f, Does { by: By::Extern(f), ..NOTHING })
+            Charge::Extern(f) => {
+                if !self.state.any || !is_foreign(m, &self.state.foreign) {
+                    called(m, f, Does { by: By::Extern(f), ..NOTHING })
+                };
+                self.state.any = true
             },
             Charge::Aborts(i) => {
                 held(m, Does { by: By::Abort(i), to: Some(i), aborts: true, ..NOTHING })
@@ -117,7 +121,7 @@ pub handler Row(mut state: &mut State) for Watch with Watch, Alloc, Panic, Throw
 // of a clause that does not come back.
 fn performed(m: &Machine, i: InstId, op: Name) with Stepping {
     let c = m.code;
-    if c.limits.is_empty() { return };
+    if m.extents == 0 { return };
     let inst = m.inst(i);
     let kind = match inst.of {
         Of::Handler(h) => c.clause(h, op).map(|cl| cl.kind),
@@ -235,6 +239,7 @@ struct Broken {
 
 // Holds `d` to the extents around the running code.
 fn held(m: &Machine, d: Does) with Stepping {
+    if m.extents == 0 { return };
     let c = m.code;
     // The handlers whose continuations run above, and those whose clauses do, until their own
     // `with`: what runs above one is charged where it is written, not to an extent in between.
@@ -276,7 +281,7 @@ fn held(m: &Machine, d: Does) with Stepping {
 // Whether activation `a` was entered with `i`.
 fn is_given(m: &Machine, a: &Act, i: InstId) -> Bool with Panic {
     for k in 0..m.code.proc(a.proc).takes {
-        if let Value::Cap(j) = m.regs[usize::from(a.base + 1 + k)] { if j == i { return true } }
+        if let Value::Cap(j) = m.regs[usize::from(a.base + 1 + k)] && j == i { return true }
     };
     false
 }
@@ -312,7 +317,7 @@ fn by_call(m: &Machine, d: Does, a: &Act, own: Bool) -> Option<Broken> with Allo
     if let (true, Some(i)) = (d.aborts || d.suspends, d.to) {
         for k in 0..f.caps {
             let r = usize::from(a.base + 1 + f.env.len + k);
-            if let Value::Cap(j) = m.regs[r] { if j == i { return None } }
+            if let Value::Cap(j) = m.regs[r] && j == i { return None }
         }
     };
     breaks(c, &envelopes(m, f.within), d, "a callback")

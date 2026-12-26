@@ -22,27 +22,33 @@ use interp::world::{Choice, Choose, World, far};
 // Runs `b`, its capabilities and operands in the registers it names. A family's function answers the
 // value, or pushes the code that it needs first and a frame of its own below it.
 pub fn call(m: &mut Machine, b: Builtin) -> Next with Watching, Choose, World {
-    let caps: Buf<Value> = Buf::new();
+    let (caps, args) = (m.list(), m.list());
     for i in 0..b.caps { caps.push(m.reg(b.from.after(i))) };
-    let args = m.take_all(b.from.after(b.caps), b.args);
+    m.take_onto(b.from.after(b.caps), b.args, &mut args);
     Watch.asked(m, b.op, &args);
     m.pauses.seen += 1;
+    let v = run(m, b, &args, &caps);
+    m.give_back(args);
+    m.give_back(caps);
+    v
+}
+
+fn run(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -> Next with
+    Watching,
+    Choose,
+    World,
+{
     match b.op {
-        Op::Arith(_) | Op::Bits(_) | Op::Convert(_) | Op::Float(_) => arith::call(
-            m,
-            b,
-            &args,
-            &caps,
-        ),
-        Op::View(_) | Op::Word(_) => bytes::call(m, b, &args, &caps),
-        Op::Array(_) => array::call(m, b, &args, &caps),
-        Op::Raw(_) => raw::call(m, b, &args, &caps),
-        Op::Lanes(_) | Op::Reduce(_) => lanes::call(m, b, &args, &caps),
-        Op::Device(_) | Op::Sys(_) | Op::Disk(_) => device::call(m, b, &args, &caps),
-        Op::Cell(_) | Op::Mutex | Op::Fence(_) => sync::call(m, b, &args),
-        Op::Slot(_) | Op::Tasks(_) => task::call(m, b, &args, &caps),
-        Op::Gen(_) | Op::Arena | Op::Tracked | Op::Pool => region::call(m, b, &args, &caps),
-        Op::Counted(_) | Op::Clone(_) | Op::Unbox => region::call(m, b, &args, &caps),
+        Op::Arith(_) | Op::Bits(_) | Op::Convert(_) | Op::Float(_) => arith::call(m, b, args, caps),
+        Op::View(_) | Op::Word(_) => bytes::call(m, b, args, caps),
+        Op::Array(_) => array::call(m, b, args, caps),
+        Op::Raw(_) => raw::call(m, b, args, caps),
+        Op::Lanes(_) | Op::Reduce(_) => lanes::call(m, b, args, caps),
+        Op::Device(_) | Op::Sys(_) | Op::Disk(_) => device::call(m, b, args, caps),
+        Op::Cell(_) | Op::Mutex | Op::Fence(_) => sync::call(m, b, args),
+        Op::Slot(_) | Op::Tasks(_) => task::call(m, b, args, caps),
+        Op::Gen(_) | Op::Arena | Op::Tracked | Op::Pool => region::call(m, b, args, caps),
+        Op::Counted(_) | Op::Clone(_) | Op::Unbox => region::call(m, b, args, caps),
         Op::Coin => Next::Value(Value::Bool(pause::draws(m) || choose(m, Choice::Coin))),
         Op::Choice => {
             let Some(Value::Int(n)) = args.first().copied() else { ill("`choice` takes an `Int`") };
@@ -52,9 +58,9 @@ pub fn call(m: &mut Machine, b: Builtin) -> Next with Watching, Choose, World {
             Next::Value(Value::Int(i64::try_from(k) ?? 0))
         },
         Op::SpinLoop | Op::Prefetch(_) => Next::Value(Value::Unit),
-        Op::Replace | Op::Swap | Op::Unwrap | Op::Expect => { plain::call(m, b, &args, &caps) },
+        Op::Replace | Op::Swap | Op::Unwrap | Op::Expect => { plain::call(m, b, args, caps) },
         Op::PanicBounds | Op::PanicDetail | Op::SelectUnpredictable => {
-            plain::call(m, b, &args, &caps)
+            plain::call(m, b, args, caps)
         },
     }
 }

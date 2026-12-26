@@ -2,6 +2,8 @@
 // run makes one of these for each buffer it has, and most of its lengths never come up.
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
+use std::id::{Id, IdMap, Table};
+use std::slice::{copy_within, split_at_mut_checked};
 
 pub struct Spare {
     // By the class of their length.
@@ -24,5 +26,121 @@ impl Spare {
     pub fn give(&mut self, k: usize, at: u32) with Alloc, Panic {
         if self.by.len() <= k { self.by.resize_with(k + 1, || Buf::new()) };
         self.by[k].push(at)
+    }
+}
+
+// A list of `Runs`: its first `len` cells are its own, and as many as `room` may be.
+pub struct Run: forget copy {
+    at: u32,
+    pub len: u32,
+    room: u32,
+}
+
+pub const NO_RUN: Run = Run { at: 0, len: 0, room: 0 };
+
+// Many lists of plain values in one buffer, so that a copy of all of them is one of the buffer.
+pub struct Runs<T> {
+    cells: Buf<T>,
+    free: Spare,
+}
+
+fn small(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("lists of fewer than 2^32 cells together")
+}
+
+impl<T: copy + forget + owned> Runs<T> {
+    pub fn new() -> Runs<T> with Alloc {
+        Runs { cells: Buf::new(), free: Spare::new() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn copied(&self) -> Runs<T> with Alloc {
+        Runs { cells: Buf::from_slice(&self.cells), free: self.free.clone() }
+    }
+
+    pub fn at(&self, r: Run) -> &[T] with Panic {
+        &self.cells[usize::from(r.at)..usize::from(r.at + r.len)]
+    }
+
+    pub fn at_mut(&mut self, r: Run) -> &mut [T] with Panic {
+        &mut self.cells[usize::from(r.at)..usize::from(r.at + r.len)]
+    }
+
+    // Each cell of `to`, which is another list and no shorter, by it and that of `from`.
+    pub fn merge<F: Fn(usize, T, T) -> T>(&mut self, to: Run, from: Run, f: F) with F::E, Panic {
+        let (a, b) = (usize::from(to.at), usize::from(from.at));
+        let n = usize::from(from.len);
+        if a < b {
+            let p = split_at_mut_checked(&mut self.cells[..], b);
+            for i in 0..n { p.0[a + i] = f(i, p.0[a + i], p.1[i]) }
+        } else {
+            let p = split_at_mut_checked(&mut self.cells[..], a);
+            for i in 0..n { p.1[i] = f(i, p.1[i], p.0[b + i]) }
+        }
+    }
+
+    // `r` is `n` long from now on, each cell it had not a `blank`.
+    pub fn resize(&mut self, r: &mut Run, n: usize, blank: T) with Alloc, Panic {
+        let n = small(n);
+        let was = *r;
+        if was.room < n {
+            let room = n.max(4).next_power_of_two();
+            let k = usize::from(room.ilog2());
+            let at = self.free.take(k) ?? {
+                let at = small(self.cells.len());
+                self.cells.resize_with(self.cells.len() + usize::from(room), || blank);
+                at
+            };
+            let from = usize::from(was.at);
+            copy_within(&mut self.cells[..], from, from + usize::from(was.len), usize::from(at));
+            self.give_back(was);
+            *r = Run { at, len: was.len, room }
+        };
+        if r.len < n { self.cells[usize::from(r.at + r.len)..usize::from(r.at + n)].fill(blank) };
+        r.len = n
+    }
+
+    // Nothing uses `r` any more.
+    pub fn give_back(&mut self, r: Run) with Alloc, Panic {
+        if r.room != 0 { self.free.give(usize::from(r.room.ilog2()), r.at) }
+    }
+}
+
+// A copy of `t`, all at once.
+pub fn rows_of<I: Id, T: copy + forget + owned>(t: &Table<I, T>) -> Table<I, T> with Alloc {
+    let to: Table<I, T> = Table::new();
+    to.copy_from(t);
+    to
+}
+
+pub fn map_of<I: Id, V: copy + forget + owned>(t: &IdMap<I, V>) -> IdMap<I, V> with Alloc {
+    let to: IdMap<I, V> = IdMap::new();
+    to.copy_from(t);
+    to
+}
+
+// How many counts are raised at once.
+const LANES: usize = 4;
+
+impl Runs<u32> {
+    // Each count of `to`, which is another list and no shorter, is that of `from` at least.
+    pub fn raise(&mut self, to: Run, from: Run) with Panic {
+        let (a, b) = (usize::from(to.at), usize::from(from.at));
+        let n = usize::from(from.len);
+        let cells = &mut self.cells[..];
+        let i: usize = 0;
+        while i + LANES <= n {
+            let x = Simd::<u32, 4>::load(cells, a + i);
+            let y = Simd::<u32, 4>::load(cells, b + i);
+            Simd::store(cells, a + i, y.simd_gt(x).select(y, x));
+            i += LANES
+        };
+        while i < n {
+            cells[a + i] = cells[a + i].max(cells[b + i]);
+            i += 1
+        }
     }
 }

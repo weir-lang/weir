@@ -10,7 +10,7 @@ use elab::name;
 use interp::bytes::{Span, read, size, span, span_mut};
 use interp::code::{Builtin};
 use interp::machine::{Machine};
-use interp::memory::{End, Is};
+use interp::memory::{End, Is, Store};
 use interp::plain::{made};
 use interp::stop::{Limit, Stepping, Stopped, ill};
 use interp::task;
@@ -67,8 +67,8 @@ pub fn run(m: &mut Machine, x: Builtin, args: &[Value], by: For) -> Value with
     };
     match r {
         Ok(g) => {
-            if let (Got::Opened(fd), true) = (g, by.loopback) {
-                if d is Listen | Connect | Accept { m.device.sim.label(fd, by.label) }
+            if let (Got::Opened(fd), true) = (g, by.loopback) && d is Listen | Connect | Accept {
+                m.device.sim.label(fd, by.label)
             };
             let v = shown(g);
             if x.makes.len == 0 { v } else { made(m, x.makes, name::OK, &[v]) }
@@ -125,8 +125,7 @@ pub fn address(ip: Value, port: Value) -> Addr with Alloc, Throw<Stopped> {
 // The bytes that view `v` names.
 fn view(m: &mut Machine, v: Value) -> Buf<u8> with Watching {
     let out: Buf<u8> = Buf::new();
-    let s = span(m, v);
-    read(m, s, &mut out);
+    read(m, span(m, v), &mut out);
     out
 }
 
@@ -285,7 +284,7 @@ fn simulated(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got,
     Choose,
     World,
 {
-    if d is Cwd | Preopen && !by.loopback { if let Some(r) = mounted(m, d, args) { return r } };
+    if d is Cwd | Preopen && !by.loopback && let Some(r) = mounted(m, d, args) { return r };
     loop {
         let r = asked(m, d, args, by);
         let Err(Away(n)) = r else { return r };
@@ -509,7 +508,7 @@ pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with Steppin
 // Snapshots (R-Path clause 6).
 
 // `map_bytes(&f)`: a view of the bytes `f` was opened with, in storage that ends with `f`.
-pub fn mapped(m: &mut Machine, f: Value) -> Value with Stepping, World {
+pub fn mapped(m: &mut Machine, f: Value) -> Value with Watching, World {
     let fd = handle(m, f);
     let found = m.device.maps.iter().find(|x| x.0 == fd).map(|x| x.1);
     let o: ObjId = found ?? {
@@ -518,8 +517,10 @@ pub fn mapped(m: &mut Machine, f: Value) -> Value with Stepping, World {
             Value::Fd(n) if HOSTED <= n => World.mapped(n - HOSTED, &mut of),
             _ => of.extend_from_slice(m.device.sim.mapped(fd)),
         };
+        m.pay_for(of.len(), Store::Bytes);
         let o = m.mem.bytes_of(Is::Static, &of);
         m.mem.obj_mut(o).lent = true;
+        begun(m, o);
         m.device.maps.push((fd, o));
         o
     };

@@ -65,10 +65,7 @@ pub fn expr(cc: &mut Cx, e: &Expr, want: Option<TyId>, to: Reg) -> TyId with All
             cc.emit(Op::Bytes(to, s));
             BYTES
         },
-        Expr::Var(n) => {
-            let n = cc.name(n);
-            variable(cc, n, to)
-        },
+        Expr::Var(n) => { variable(cc, cc.name(n), to) },
         Expr::StructLit(s) => made::literal(cc, s, to),
         Expr::New(n) => made::allocated(cc, n, to),
         Expr::ArrayLit(es) => made::array(cc, es, want, to),
@@ -176,10 +173,7 @@ pub fn expr(cc: &mut Cx, e: &Expr, want: Option<TyId>, to: Reg) -> TyId with All
         Expr::Dyn(d) => closure::dynamic(cc, d, to),
         Expr::Par(p) => closure::par(cc, p, to),
         Expr::WithCanon(w) => canon::with_canon(cc, w, want, to),
-        Expr::Const(n) => {
-            let of = cc.name(n);
-            constant::constant(cc, of, to) ?? cc.ill(f"no `const` `{n}`")
-        },
+        Expr::Const(n) => { constant::constant(cc, cc.name(n), to) ?? cc.ill(f"no `const` `{n}`") },
         Expr::FieldLoop(l) => reflect::field_loop(cc, l, to),
         Expr::Reflect(q) => reflect::query(cc, q, to),
         Expr::VariantMatch(x) | Expr::ReflectMatch(x) => reflect::matched(cc, x, want, to),
@@ -271,9 +265,13 @@ pub fn joined(a: TyId, b: TyId) -> TyId {
 
 // The number in `r`, whose type is `got`, is to be a `want`.
 pub fn fit(cc: &mut Cx, r: Reg, want: TyId, got: TyId) with Alloc, Panic {
-    if want != got && cc.ty(want) is Ty::Fixed(_) | Ty::Int && got != NEVER {
-        cc.emit(Op::Fit(r, want));
-    }
+    if want == got || got == NEVER { return };
+    let to = match cc.ty(want) {
+        Ty::Fixed(t) => Some(t),
+        Ty::Int => None,
+        _ => return,
+    };
+    cc.emit(Op::Fit(r, to));
 }
 
 // The operands `es` of variant or call, each wanted at its type of `wants`, in registers in a row.
@@ -288,8 +286,7 @@ pub fn operands(cc: &mut Cx, es: &Buf<Expr>, wants: &Buf<TyId>) -> Reg with Allo
 
 // The operand `e`, wanted as a `want`, in `r`.
 pub fn operand(cc: &mut Cx, e: &Expr, want: TyId, r: Reg) with Alloc, Panic {
-    let got = expr(cc, e, known(want), r);
-    fit(cc, r, want, got)
+    fit(cc, r, want, expr(cc, e, known(want), r))
 }
 
 // The types of the parts of `ty`, a struct or variant `v` of an enum.
@@ -302,10 +299,7 @@ pub fn parts(cc: &mut Cx, ty: TyId, v: Option<u32>) -> Buf<TyId> with Alloc, Pan
         None => for f in cc.decls.prog.fields(d) { held.push(f.ty) },
         Some(v) => held.extend_from_slice(cc.decls.types.tys(cc.decls.prog.variant(d, v).fields)),
     };
-    for h in &held {
-        let u = cc.decls.types.at(*h, &inst);
-        out.push(cc.bare(u))
-    };
+    for h in &held { out.push(cc.bare(cc.decls.types.at(*h, &inst))) };
     out
 }
 

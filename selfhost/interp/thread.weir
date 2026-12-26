@@ -27,9 +27,9 @@ const WIDEST: u32 = 256;
 pub fn point(m: &mut Machine) with Watching, Choose {
     if m.tasks.threads.len() < 2 || spare(Choice::Preempt) == 0 { return };
     let others = runnable(m);
-    if others.is_empty() { return };
+    if others == 0 { return };
     let me = m.tasks.now;
-    let next = thread(m, Some(me), &others);
+    let next = goes_on(m, Some(me), others);
     if next == me { return };
     park(m, Wait::Ready);
     switches(m, next)
@@ -49,8 +49,8 @@ pub fn block(m: &mut Machine, w: Wait) with Watching, Choose {
     let me = m.tasks.now;
     park(m, w);
     let others = runnable(m);
-    while others.is_empty() && !can_run(m, me) && device::idle(m) { others = runnable(m) };
-    if !others.is_empty() { return switches(m, thread(m, None, &others)) };
+    while others == 0 && !can_run(m, me) && device::idle(m) { others = runnable(m) };
+    if others != 0 { return switches(m, goes_on(m, None, others)) };
     if !can_run(m, me) { throw(Stopped::Limit(Limit::Deadlock)) };
     switches(m, me)
 }
@@ -63,13 +63,33 @@ fn switches(m: &mut Machine, j: u32) with Watching {
     synced(m, Sync::Switched)
 }
 
-// The threads that can run but the current one, in order.
-fn runnable(m: &Machine) -> Buf<u32> with Stepping {
-    let out: Buf<u32> = Buf::new();
-    for j in 0..m.tasks.threads.len().wrap::<u32>() {
-        if j != m.tasks.now && can_run(m, j) { out.push(j) }
-    };
-    out
+// The thread that goes on, of the `n` that `runnable` counts and `running`.
+fn goes_on(m: &Machine, running: Option<u32>, n: usize) -> u32 with Stepping, Choose {
+    let k = thread(m, running.is_some(), n) ?? return running ?? m.tasks.now;
+    let to = nth(m, k, n);
+    turns(running, to);
+    to
+}
+
+// How many threads can run but the current one.
+fn runnable(m: &Machine) -> usize with Stepping {
+    let now = m.tasks.now;
+    let n = m.tasks.ready;
+    if m.tasks.threads.at(now).wait is Wait::Ready { n -= 1 };
+    for &j in &m.tasks.waits { if j != now && can_run(m, j) { n += 1 } };
+    n
+}
+
+// The `k`th of the `n` that `runnable` counts, by their number.
+fn nth(m: &Machine, k: usize, n: usize) -> u32 with Stepping {
+    // From the last on: what goes on unasked is that.
+    let left = n - k;
+    let j: u32 = m.tasks.threads.next_id();
+    loop {
+        j -= 1;
+        if j != m.tasks.now && can_run(m, j) { left -= 1 };
+        if left == 0 { return j }
+    }
 }
 
 // Whether thread `j`, which does not run, may go on.
@@ -88,7 +108,7 @@ pub fn can_run(m: &Machine, j: u32) -> Bool with Stepping {
 }
 
 // Keeps where the running thread goes on.
-fn park(m: &mut Machine, wait: Wait) with Panic {
+fn park(m: &mut Machine, wait: Wait) with Alloc, Panic {
     let row = Thread {
         wait,
         worker: m.tasks.worker,
@@ -100,12 +120,14 @@ fn park(m: &mut Machine, wait: Wait) with Panic {
         depth: m.depth,
         line: m.line,
     };
-    *m.tasks.threads.at_mut(m.tasks.now) = row
+    let now = m.tasks.now;
+    m.tasks.waits_for(now, wait);
+    *m.tasks.threads.at_mut(now) = row
 }
 
-fn load(m: &mut Machine, j: u32) with Panic {
+fn load(m: &mut Machine, j: u32) with Alloc, Panic {
     let t = *m.tasks.threads.at(j);
-    m.tasks.threads.at_mut(j).wait = Wait::Running;
+    m.tasks.waits_for(j, Wait::Running);
     m.tasks.now = j;
     m.tasks.worker = t.worker;
     m.top = t.top;
@@ -120,7 +142,7 @@ fn load(m: &mut Machine, j: u32) with Panic {
 // `par[th] i in 0..n { … }`: branch 0 runs here above the join, each other on a thread of its own.
 // All of them are there before any takes a step.
 pub fn par(m: &mut Machine, p: ParAt) with Watching, Choose {
-    let c = m.code;
+    let (c, line) = (m.code, m.line);
     let th = m.take(p.from);
     let n = m.take(p.from.after(1));
     let Value::Cap(th) = th else { ill("`par` is given no capability") };
@@ -162,7 +184,7 @@ pub fn par(m: &mut Machine, p: ParAt) with Watching, Choose {
     let join = m.push_bare(On::Join(id));
     m.tasks.pars.push(Par { parent: me, first, width, left: width, join });
     park(m, Wait::Ready);
-    let home = *m.tasks.threads.at(me);
+    let home = Thread { wait: Wait::Running, ..*m.tasks.threads.at(me) };
     for i in 1..width {
         let worker = m.tasks.fresh_worker();
         m.tasks.threads.push(Thread { worker, top: None, depth: 0, ..home });
@@ -176,6 +198,8 @@ pub fn par(m: &mut Machine, p: ParAt) with Watching, Choose {
     env.push(numbered(0));
     synced(m, Sync::Forked(id));
     call::start(m, row.proc, On::Branch(id), &env);
+    // Another may go on before the first step of branch 0: that is the `par`'s doing.
+    m.line = line;
     point(m)
 }
 
@@ -190,7 +214,7 @@ pub fn done(m: &mut Machine, n: Row<Par>, v: Value) with Watching, Choose {
     m.pc -= 1;
     m.set(RESULT, v);
     if !own::dropped(m, v) { return };
-    m.pop();
+    m.leave_top();
     let p = m.tasks.pars.at_mut(n);
     p.left -= 1;
     let p = *p;
@@ -204,7 +228,7 @@ pub fn done(m: &mut Machine, n: Row<Par>, v: Value) with Watching, Choose {
 
 // Every branch of `par` `n` ended.
 pub fn joined(m: &mut Machine, n: Row<Par>) with Stepping {
-    m.pop();
+    m.leave_top();
     synced(m, Sync::Joined(n));
     m.mode = Mode::Give(Value::Unit)
 }

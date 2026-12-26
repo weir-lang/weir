@@ -1,6 +1,7 @@
 // A program's tree to interp::code: everything `main` reaches, an instance for each choice of type
 // arguments, regions forgotten.
 use std::buf::{Buf};
+use std::set::{HashSet};
 use ast;
 use ast::{Block, Item};
 use check::canon::{find_traits};
@@ -41,25 +42,76 @@ pub fn compile_tests(t: &mut Trees) -> Code with Alloc {alloc: tail}, Lock, Pani
 }
 
 fn entered(t: &mut Trees, tests: Bool) -> Code with Alloc {alloc: tail}, Lock, Panic quiet {
+    let out = loop {
+        let (out, missing) = entries(t, tests);
+        if !measured(t, &missing) { break out }
+    };
+    comptime::settle(&mut out);
+    out
+}
+
+// Runs those of `missing` that no run has said the value of: whether one says more than before.
+fn measured(t: &mut Trees, missing: &HashSet<ConstId>) -> Bool with
+    Alloc {alloc: tail},
+    Lock,
+    Panic quiet,
+{
+    let more = false;
+    for c in missing {
+        let line = line_of(t, *c) ?? continue;
+        if t.lengths.iter().any(|(l, _)| *l == line) { continue };
+        let at = t.lengths.len();
+        t.lengths.push((line, None));
+        let n = loop {
+            let (code, rows, missing) = some(t, &[line]);
+            if measured(t, &missing) { continue };
+            break if missing.is_empty() { comptime::number(code, &rows) } else { None }
+        };
+        t.lengths[at].1 = n;
+        more |= n.is_some()
+    };
+    more
+}
+
+// The line of `const` `c`, if the program has it.
+fn line_of(t: &Trees, c: ConstId) -> Option<u32> {
+    let consts = |p: &ast::Program| p.items.iter().filter(|i| i is Item::Const(_));
+    let before = consts(&t.given).count() +% consts(&t.std.prog).count();
+    let Item::Const(d) = consts(&t.prog).nth(usize::from(c.0).checked_sub(before)?)? else {
+        return None
+    };
+    Some(d.line)
+}
+
+// The code of `t` entered at `main` or its tests, and the `const`s it had to know the value of.
+fn entries(t: &mut Trees, tests: Bool) -> (Code, HashSet<ConstId>) with Alloc {alloc: tail}, Panic {
     let cc = declared(t);
     for i in &t.prog.items {
         let Item::Fn(d) = i else { continue };
         if if tests { !d.test } else { !d.name.eq_str("main") } { continue };
         let n = cc.name(&d.name);
         if let Some(Declared::Fn(f)) = cc.decls.prog.item(n) {
-            let e = root::entry(&mut cc, t, f);
-            cc.out.entries.push(e)
+            cc.out.entries.push(root::entry(&mut cc, t, f))
         }
     };
-    let out = finished(cc, t);
-    cycle::mark(&mut out);
-    comptime::settle(&mut out);
-    out
+    finished(cc, t)
 }
 
 // The code of the program's `const`s at the lines `wanted`, used or not: the line of each, and its
 // row in `Code::consts`.
 pub fn constants(t: &mut Trees, wanted: &[u32]) -> (Code, Buf<(u32, Row<Constant>)>) with
+    Alloc {alloc: tail},
+    Lock,
+    Panic quiet,
+{
+    loop {
+        let (out, at, missing) = some(t, wanted);
+        if !measured(t, &missing) { return (out, at) }
+    }
+}
+
+// The same, and the `const`s it had to know the value of.
+fn some(t: &mut Trees, wanted: &[u32]) -> (Code, Buf<(u32, Row<Constant>)>, HashSet<ConstId>) with
     Alloc {alloc: tail},
     Panic,
 {
@@ -74,9 +126,8 @@ pub fn constants(t: &mut Trees, wanted: &[u32]) -> (Code, Buf<(u32, Row<Constant
         };
         k += 1
     };
-    let out = finished(cc, t);
-    cycle::mark(&mut out);
-    (out, at)
+    let (out, missing) = finished(cc, t);
+    (out, at, missing)
 }
 
 // The compiler with what `t` declares.
@@ -89,22 +140,31 @@ fn declared(t: &mut Trees) -> Cx with Alloc {alloc: tail}, Panic {
     let cc = Cx::new(decls);
     limit::read(&mut cc, &[&t.given, &t.std.prog, &t.prog]);
     for tree in [Tree::Given, Tree::Std, Tree::Own] { index(&mut cc, t.of(tree), tree) };
+    for i in &t.prog.items {
+        let Item::Const(d) = i else { continue };
+        let Some(&(_, n)) = t.lengths.iter().find(|(l, _)| *l == d.line) else { continue };
+        let name = cc.name(&d.name);
+        if let Some(Declared::Const(c)) = cc.decls.prog.item(name) {
+            cc.decls.prog.consts[usize::from(c.0)].length = n
+        }
+    };
     layout::measure(&mut cc, &t.prog);
     cc.out.allocator = allocator(&mut cc);
     cc.out.answers = root::answers(&mut cc);
     cc
 }
 
-// Everything that `cc` came to so far, and what that comes to.
-fn finished(cc: Cx, t: &Trees) -> Code with Alloc, Panic {
+// Everything that `cc` came to so far, and what that comes to; and the `const`s it lacks.
+fn finished(cc: Cx, t: &Trees) -> (Code, HashSet<ConstId>) with Alloc, Panic {
     while let Some((p, j)) = cc.todo.pop() { job(&mut cc, t, p, j) };
-    let Cx { decls, out, consts, .. } = cc;
+    let Cx { decls, out, consts, missing, .. } = cc;
     for s in &out.shapes { out.shown.push((s.shown, s.variant_shown)) };
     out.const_rows = consts;
     out.names = replace(&mut decls.names, elab::name::Names::new());
     out.types = replace(&mut decls.types, check::types::Types::new());
     out.prog = replace(&mut decls.prog, check::decl::Prog::new());
-    out
+    cycle::mark(&mut out);
+    (out, missing)
 }
 
 // What the prelude's allocators are asked with.
@@ -112,8 +172,7 @@ fn allocator(cc: &mut Cx) -> Option<Allocator> with Alloc, Panic {
     let args = List(0);
     let alloc_effect = EffectAt { effect: cc.decls.prog.effect_named(name::ALLOC)?, args };
     let free_effect = EffectAt { effect: cc.decls.prog.effect_named(name::FREE)?, args };
-    let ty = shape::prelude(cc, name::LAYOUT, &[]);
-    let layout = shape::shape(cc, ty, None)?;
+    let layout = shape::shape(cc, shape::prelude(cc, name::LAYOUT, &[]), None)?;
     let alloc = cc.decls.names.of(b"alloc");
     let free = cc.decls.names.of(b"free");
     Some(Allocator { alloc, free, alloc_effect, free_effect, layout })
@@ -126,8 +185,7 @@ fn variants(cc: &mut Cx, d: &ast::EnumDecl) with Alloc, Panic {
         for n in &v.names { fields.push(cc.name(n)) };
         out.push(Called { own: cc.name(if let Some(s) = &v.shown { s } else { &v.name }), fields })
     };
-    let n = cc.name(&d.name);
-    cc.variants.insert(n, out);
+    cc.variants.insert(cc.name(&d.name), out);
 }
 
 // Notes where the items of `p` are, and what its enums' variants are called.
@@ -145,8 +203,7 @@ fn index(cc: &mut Cx, p: &ast::Program, tree: Tree) with Alloc, Panic {
             Item::Const(c) => &c.name,
             _ => continue,
         };
-        let n = cc.name(s);
-        cc.items.insert(n, Site { tree, item });
+        cc.items.insert(cc.name(s), Site { tree, item });
     }
 }
 
@@ -171,7 +228,7 @@ fn function(cc: &mut Cx, t: &Trees, p: ProcId, f: FnId, args: List<TyId>) with A
     if decl.name == name::MAIN { cc.decls.here.ambient = Region::Heap };
     cc.here = Here::new(inst, UNIT);
     cc.here.ret = cc.at(decl.ret);
-    cc.here.own = at.tree is Tree::Own;
+    cc.here.stands(t, at);
     match t.item(at) {
         Item::Fn(d) => {
             start(cc, &d.body, d.line);
@@ -210,14 +267,13 @@ fn clause(cc: &mut Cx, t: &Trees, p: ProcId, h: HandlerAt, i: u32) with Alloc, P
     let decl = cc.decls.prog.handler(row.decl);
     let Some(&at) = cc.items.get(&decl.name) else { return };
     let Item::Handler(d) = t.item(at) else { return };
-    let cl = &d.clauses[usize::from(i)];
+    let cl = &d.clauses[i];
     state(cc, h, &cl.body, cl.line);
-    cc.here.own = at.tree is Tree::Own;
+    cc.here.stands(t, at);
     bind_caps(cc, &d.caps);
-    let n = cc.name(&cl.op);
-    let answer = op_answers(cc, row.effect, n);
+    let answer = op_answers(cc, row.effect, cc.name(&cl.op));
     // One that takes its continuation answers its `with`.
-    let takes = rows(&cc.out.clauses, row.clauses)[usize::from(i)].takes;
+    let takes = rows(&cc.out.clauses, row.clauses)[i].takes;
     cc.here.ret = if takes { ERROR } else { answer };
     let first = cc.mark();
     cc.here.first = first;
@@ -225,8 +281,7 @@ fn clause(cc: &mut Cx, t: &Trees, p: ProcId, h: HandlerAt, i: u32) with Alloc, P
     if let (Some(k), true) = (&cl.cont, takes) {
         let r = cc.temp();
         let k = cc.name(k);
-        let ty = cc.decls.types.of(Ty::Cont(answer, cl.kind));
-        local(cc, k, r, ty)
+        local(cc, k, r, cc.decls.types.of(Ty::Cont(answer, cl.kind)))
     } else {
         mark(cc, &cl.params, first)
     };
@@ -242,13 +297,10 @@ fn finally(cc: &mut Cx, t: &Trees, p: ProcId, h: HandlerAt) with Alloc, Panic {
     let Item::Handler(d) = t.item(at) else { return };
     let Some(b) = &d.finally else { return };
     state(cc, h, b, d.finally_line);
-    cc.here.own = at.tree is Tree::Own;
+    cc.here.stands(t, at);
     bind_caps(cc, &d.caps);
     let own = cc.temp();
-    if let Some(c) = &d.finally_cap {
-        let n = cc.name(c);
-        cc.bind(n, Bind::Cap(own, Some(row.effect)))
-    };
+    if let Some(c) = &d.finally_cap { cc.bind(cc.name(c), Bind::Cap(own, Some(row.effect))) };
     let takes = cc.here.next - 1;
     cc.here.first = cc.mark();
     body(cc, b);
@@ -266,7 +318,7 @@ fn glue(cc: &mut Cx, t: &Trees, p: ProcId, s: ShapeId) with Alloc, Panic {
     let inst = cc.decls.prog.inst(&cc.decls.types, row.tparams, args);
     cc.enter(row.name, row.tparams);
     cc.here = Here::new(inst, UNIT);
-    cc.here.own = at.tree is Tree::Own;
+    cc.here.stands(t, at);
     start(cc, &g.body, g.line);
     let own = cc.temp();
     cc.bind(name::SELF, Bind::Local(own, shape.ty));
@@ -291,7 +343,7 @@ fn start(cc: &mut Cx, b: &Block, line: u32) with Alloc, Panic {
 // Starts code of handler `h`, whose `self` is its state.
 fn state(cc: &mut Cx, h: HandlerAt, b: &Block, line: u32) with Alloc, Panic {
     let decl = cc.decls.prog.handler(cc.out.handler(h).decl);
-    let args = cc.handler_args[usize::from(h.0)];
+    let args = cc.handler_args[h.0];
     let inst = cc.decls.prog.inst(&cc.decls.types, decl.tparams, args);
     cc.enter(decl.name, decl.tparams);
     cc.here = Here::new(inst, ERROR);

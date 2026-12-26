@@ -10,7 +10,7 @@ use elab::name;
 use interp::code::{Builtin, Code};
 use interp::lanes;
 use interp::machine::{Machine, Next};
-use interp::number::{Misfit, Sort, applied, below, converted, misfit, order, wrapped};
+use interp::number::{Misfit, Sort, applied, below, bits, converted, fitting, misfit, order, wrapped};
 use interp::plain;
 use interp::stop::{Monitor, Stopped, ill, violation};
 use interp::value::{Value};
@@ -59,6 +59,67 @@ pub fn fitted(c: &Code, v: Value, t: TyId) -> Value with Panic {
         (Value::Num(_, n), Ty::Fixed(u)) => Value::Num(u, wrapped(u, n)),
         (Value::Num(_, n), Ty::Int) => Value::Int(n.wrap::<i64>()),
         _ => v,
+    }
+}
+
+// Number `v` at the width of `t`, `Int`'s where that is `None`; anything else as it is.
+#[inline]
+pub fn at_width(v: Value, t: Option<IntTy>) -> Value {
+    match (v, t) {
+        (Value::Int(n), Some(w)) => Value::Num(w, wrapped(w, n.wrap::<u64>())),
+        (Value::Num(_, n), Some(u)) => Value::Num(u, wrapped(u, n)),
+        (Value::Num(_, n), None) => Value::Int(n.wrap::<i64>()),
+        _ => v,
+    }
+}
+
+// `a op b` of two numbers of one integer type, which most are.
+#[inline]
+pub fn plainly(op: BinOp, a: Value, b: Value) -> Option<Value> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(match op {
+            WrapAdd => Value::Int(x +% y),
+            WrapSub => Value::Int(x -% y),
+            WrapMul => Value::Int(x *% y),
+            Lt => Value::Bool(x < y),
+            Gt => Value::Bool(x > y),
+            Le => Value::Bool(x <= y),
+            Ge => Value::Bool(x >= y),
+            Eq => Value::Bool(x == y),
+        }),
+        (Value::Num(t, x), Value::Num(u, y)) if t == u => Some(match op {
+            WrapAdd => Value::Num(t, wrapped(t, x +% y)),
+            WrapSub => Value::Num(t, wrapped(t, x -% y)),
+            WrapMul => Value::Num(t, wrapped(t, x *% y)),
+            Lt => Value::Bool(below(t, x, y)),
+            Gt => Value::Bool(below(t, y, x)),
+            Le => Value::Bool(!below(t, y, x)),
+            Ge => Value::Bool(!below(t, x, y)),
+            Eq => Value::Bool(x == y),
+        }),
+        _ => None,
+    }
+}
+
+// What `b` answers, a built-in of integers, for `x` and, if it takes two, `y`; `None` where `call`
+// has to say.
+#[inline]
+pub fn quickly(b: &Builtin, x: Value, y: Value) -> Option<Value> {
+    match (b.op, x, y) {
+        (builtin::Op::Convert(_), Value::Num(_, _) | Value::Int(_), _) => {
+            Some(at_width(x, b.turns?))
+        },
+        (builtin::Op::Arith(a), Value::Num(t, n), Value::Num(u, k)) if t == u => {
+            Some(Value::Num(t, fitting(a, t, n, k)?))
+        },
+        (builtin::Op::Arith(a), Value::Int(n), Value::Int(k)) => {
+            let r = fitting(a, IntTy::I64, n.wrap::<u64>(), k.wrap::<u64>())?;
+            Some(Value::Int(r.wrap::<i64>()))
+        },
+        (builtin::Op::Bits(o), Value::Num(t, n), Value::Num(u, k)) if t == u && b.args == 2 => {
+            Some(Value::Num(t, bits(o, t, n, k)))
+        },
+        _ => None,
     }
 }
 

@@ -20,22 +20,60 @@ use interp::watch::{Charge, Watch, Watching};
 use interp::way;
 use interp::way::{OPEN};
 use interp::world::{Choose};
-use table::{Row, rows};
+use table::{Row, Span, rows};
 
 // Enters `p` on top as `on`, with `vals` in the registers it takes.
 pub fn start(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with Watching {
-    ready(m, p, on, vals);
+    ready(m, p, on, None, Span::none(), vals, None);
+    begins(m, p)
+}
+
+// The same with `own` before what `kept` has, `vals` after it and `last`.
+pub fn passed(
+    m: &mut Machine,
+    p: ProcId,
+    on: On,
+    own: Value,
+    kept: Span<Value>,
+    vals: &[Value],
+    last: Option<Value>,
+) with Watching {
+    ready(m, p, on, Some(own), kept, vals, last);
     begins(m, p)
 }
 
 // An activation of `p` on top, with what it takes.
-fn ready(m: &mut Machine, p: ProcId, on: On, vals: &[Value]) with Stepping {
+fn ready(
+    m: &mut Machine,
+    p: ProcId,
+    on: On,
+    own: Option<Value>,
+    kept: Span<Value>,
+    vals: &[Value],
+    last: Option<Value>,
+) with Stepping {
     let c = m.code;
-    if vals.len() != usize::from(c.proc(p).takes) {
-        ill(f"`{c.names.text(c.proc(p).name)}` is given {vals.len()} operands")
+    let one = |v: Option<Value>| if v.is_some() { 1usize } else { 0 };
+    let n = one(own) + kept.count() + vals.len() + one(last);
+    if n != usize::from(c.proc(p).takes) {
+        let takes = c.proc(p).takes;
+        let name = c.names.text(c.proc(p).name);
+        if name.is_empty() { ill(f"a closure takes {takes} operands, given {n}") };
+        ill(f"`{name}` takes {takes} operands, given {n}")
     };
     m.enter(p, on);
-    for v in vals, i in 1u32.. { m.set(Reg(i), *v) }
+    let at = usize::from(m.base) + 1;
+    if let Some(v) = own {
+        m.regs[at] = v;
+        at += 1
+    };
+    for i in 0..kept.count() {
+        let v = rows(&m.held, kept)[i];
+        m.regs[at] = v;
+        at += 1
+    };
+    m.regs[at..at + vals.len()].copy_from_slice(vals);
+    if let Some(v) = last { m.regs[at + vals.len()] = v }
 }
 
 // The activation of `p` on top has what it takes, and runs.
@@ -52,7 +90,7 @@ fn begins(m: &mut Machine, p: ProcId) with Watching {
         m.set(k.reg, v)
     };
     m.mode = Mode::Run;
-    let act = m.frame().act;
+    let act = m.act_now();
     entered(m, act)
 }
 
@@ -86,15 +124,15 @@ pub fn invoke(m: &mut Machine, i: Invoke) with Watching {
     let at = Found { spot: place::local(m, i.callee), zone: OPEN };
     while let Some(next) = place::below(m, at) { at = next };
     let f = place::held(m, at.spot);
-    if let Spot::At(a) = at.spot {
-        if m.mem.obj(a.obj).is is Is::Box { ill("a call of a value that is not callable") }
+    if let Spot::At(a) = at.spot && m.mem.obj(a.obj).is is Is::Box {
+        ill("a call of a value that is not callable")
     };
-    let vals = m.take_all(i.from, i.caps + i.args);
+    let vals = m.list();
+    m.take_onto(i.from, i.caps + i.args, &mut vals);
     m.await_in(i.to);
-    if let Spot::At(a) = at.spot {
-        if m.mem.obj(a.obj).is is Is::Dyn { return chunk::apply(m, f, i.caps, &vals) }
-    };
-    apply(m, f, &vals)
+    let dynamic = if let Spot::At(a) = at.spot { m.mem.obj(a.obj).is is Is::Dyn } else { false };
+    if dynamic { chunk::apply(m, f, i.caps, &vals) } else { apply(m, f, &vals) };
+    m.give_back(vals)
 }
 
 // Calls `f`, its capabilities and then its arguments in `vals`.
@@ -102,11 +140,10 @@ pub fn apply(m: &mut Machine, f: Value, vals: &[Value]) with Watching {
     let Value::Fun(id) = f else { ill("a call of a value that is not callable") };
     task::called(m, id);
     let f = *m.closures.at(id);
-    let all: Buf<Value> = Buf::from_slice(m.kept(f.env));
-    all.extend_from_slice(vals);
-    ready(m, f.proc, On::Call, &all);
-    let act = m.frame().act;
+    ready(m, f.proc, On::Call, None, f.env, vals, None);
+    let act = m.act_now();
     m.acts.at_mut(act).closure = Some(id);
+    if f.within.is_some() || m.code.lambdas.at(f.lambda).boxed.is_some() { m.limited() };
     begins(m, f.proc)
 }
 
@@ -126,9 +163,14 @@ pub fn closure(m: &mut Machine, l: Row<Lambda>) -> Value with Watching {
     let c = m.code;
     let row = *c.lambdas.at(l);
     if row.moves.len != 0 { return task::holding(m, l) };
-    let env: Buf<Value> = Buf::new();
-    for &r in rows(&c.regs, row.captures) { env.push(m.reg(r)) };
-    let env = m.keep(&env);
+    let env: Span<Value> = m.held_from();
+    for &r in rows(&c.regs, row.captures) {
+        let v = m.reg(r);
+        // A call after its scope ended finds it gone, and nothing else in its row.
+        if let Value::Local(o) = v { m.mem.obj_mut(o).lent = true };
+        m.held.push(v)
+    };
+    env.len = row.captures.len;
     let f = m.closures.push(Closure { proc: row.proc, env, caps: row.caps, lambda: l });
     enclosed(m, f);
     Value::Fun(f)
@@ -136,14 +178,14 @@ pub fn closure(m: &mut Machine, l: Row<Lambda>) -> Value with Watching {
 
 // The running activation ends.
 pub fn left(m: &mut Machine) with Watching {
-    let act = m.frame().act;
+    let act = m.act_now();
     Watch.left(m, act)
 }
 
 // The control kind of the clause whose activation runs.
 pub fn clause_kind(m: &Machine) -> Option<Kind> with Stepping {
     let c = m.code;
-    let What::Clause(h, op) = c.proc(m.acts.at(m.frame().act).proc).what else { return None };
+    let What::Clause(h, op) = c.proc(m.acts.at(m.act_now()).proc).what else { return None };
     Some(c.clause(h, op)?.kind)
 }
 
@@ -152,24 +194,25 @@ pub fn returned(m: &mut Machine) with Watching, Choose {
     let c = m.code;
     let v = m.take(RESULT);
     if !v.is_scalar() {
-        let act = m.frame().act;
+        let act = m.act_now();
         gives(m, act, v)
     };
     left(m);
-    match m.frame().on {
+    let on = m.frame().on;
+    match on {
         On::Call => {
-            let pauses = m.acts.at(m.frame().act).pauses;
-            m.pop();
+            let pauses = m.acts.at(m.act_now()).pauses;
+            m.leave_top();
             m.mode = Mode::Give(v);
             if pauses { pause::point(m, v) }
         },
         On::Clause { of: i, loaned: excl, .. } => {
             if clause_kind(m) is Some(Kind::Terminal) {
-                let op = c.proc(m.acts.at(m.frame().act).proc).name;
+                let op = c.proc(m.acts.at(m.act_now()).proc).name;
                 let what = f"terminal clause `{c.names.text(op)}` returned";
                 violation(Monitor::TerminalReturn, what)
             };
-            m.pop();
+            m.leave_top();
             if excl { m.insts.at_mut(i).loan = false };
             m.mode = Mode::Give(v)
         },
@@ -177,7 +220,7 @@ pub fn returned(m: &mut Machine) with Watching, Choose {
             if !own::dropped_as(m, v, As::What("finally value")) {
                 ill("a `finally` answers a value that is no `()`")
             };
-            m.pop();
+            m.leave_top();
             m.insts.at_mut(i).finalised = true;
             handler::leave(m, i)
         },
@@ -185,7 +228,7 @@ pub fn returned(m: &mut Machine) with Watching, Choose {
             if !own::dropped_as(m, v, As::What("drop glue value")) {
                 ill("a `drop` answers a value that is no `()`")
             };
-            m.pop();
+            m.leave_top();
             destroy::parts(m, o)
         },
         On::Branch(n) => thread::done(m, n, v),

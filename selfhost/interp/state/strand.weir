@@ -8,6 +8,7 @@ use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{DeriveId, Id, Table};
+use interp::spare::{NO_RUN, Run as List, Runs};
 use interp::value::{BoardId};
 
 pub struct StrandId(pub u32): forget copy;
@@ -79,9 +80,18 @@ pub enum Taken: forget copy {
     Anew(StrandId, Option<StrandId>),
 }
 
+// Before all: no strand's.
+const NEVER: Moment = Moment { strand: MAIN, time: 0 };
+
 pub struct Strands {
     rows: Table<StrandId, Strand>,
-    clocks: Table<ClockId, Buf<u32>>,
+    clocks: Table<ClockId, List>,
+    counts: Runs<u32>,
+    // The moment that each says what was known at, and no more; `NEVER` where that is not known.
+    whole: Table<ClockId, Moment>,
+    // Whether a worker kept something to itself (`release_to`), so that who knows a moment may not
+    // know what was known then.
+    kept: Bool,
     // Clocks whose holders are gone.
     spare: Buf<ClockId>,
     // Where the running code runs.
@@ -92,21 +102,45 @@ pub struct Strands {
 }
 
 impl Clone for Strand = DeriveClone;
-impl Clone for Strands = DeriveClone;
+
+impl Clone for Strands {
+    fn clone(&self) -> Strands with Alloc {
+        let Strands { rows, clocks, counts, whole, kept, spare, here, thread, runs } = self;
+        let to = Strands {
+            rows: rows.clone(),
+            clocks: Table::new(),
+            counts: counts.copied(),
+            whole: Table::new(),
+            kept: *kept,
+            spare: Buf::from_slice(spare),
+            here: *here,
+            thread: *thread,
+            runs: Buf::from_slice(runs),
+        };
+        to.clocks.copy_from(clocks);
+        to.whole.copy_from(whole);
+        to
+    }
+}
 
 impl Strands {
     pub fn new() -> Strands with Alloc, Panic {
         let s = Strands {
             rows: Table::new(),
             clocks: Table::new(),
+            counts: Runs::new(),
+            whole: Table::new(),
+            kept: false,
             spare: Buf::new(),
             here: Run::own(MAIN),
             thread: 0,
             runs: Buf::new(),
         };
-        s.clocks.push(Buf::new());
+        s.clocks.push(NO_RUN);
+        s.whole.push(NEVER);
         let clock = s.fresh();
-        s.clocks.at_mut(clock).push(1);
+        s.long(clock, 1);
+        s.counts_of(clock)[0] = 1;
         s.row(clock, None, Buf::new());
         s
     }
@@ -126,10 +160,14 @@ impl Strands {
     fn fresh(&mut self) -> ClockId with Alloc, Panic {
         match self.spare.pop() {
             Some(l) => {
-                self.clocks.at_mut(l).clear();
+                self.clocks.at_mut(l).len = 0;
+                *self.whole.at_mut(l) = NEVER;
                 l
             },
-            None => self.clocks.push(Buf::new()),
+            None => {
+                self.whole.push(NEVER);
+                self.clocks.push(NO_RUN)
+            },
         }
     }
 
@@ -142,24 +180,40 @@ impl Strands {
     pub fn copied(&mut self, l: ClockId) -> ClockId with Alloc, Panic {
         if l == EMPTY { return EMPTY };
         let to = self.fresh();
-        let row: Buf<u32> = replace(&mut *self.clocks.at_mut(to), Buf::new());
-        row.extend_from_slice(self.clocks.at(l));
-        *self.clocks.at_mut(to) = row;
+        self.raise(to, l);
+        *self.whole.at_mut(to) = *self.whole.at(l);
         to
     }
 
     fn at(&self, l: ClockId, s: usize) -> u32 with Panic {
-        self.clocks.at(l).as_slice().get(s).copied() ?? 0
+        self.counts.at(*self.clocks.at(l)).get(s).copied() ?? 0
+    }
+
+    // What `l` says of each strand it knows of.
+    fn counts_of(&mut self, l: ClockId) -> &{self} mut [u32] with Panic {
+        self.counts.at_mut(*self.clocks.at(l))
+    }
+
+    // `l` says something of `n` strands at least.
+    fn long(&mut self, l: ClockId, n: usize) with Alloc, Panic {
+        let r = *self.clocks.at(l);
+        if n <= usize::from(r.len) { return };
+        self.counts.resize(&mut r, n, 0);
+        *self.clocks.at_mut(l) = r
+    }
+
+    // Of how many strands `a` or `b` says something.
+    fn longest(&self, a: ClockId, b: ClockId) -> usize with Panic {
+        usize::from(self.clocks.at(a).len.max(self.clocks.at(b).len))
     }
 
     // `to` learns what `from` says.
     fn raise(&mut self, to: ClockId, from: ClockId) with Alloc, Panic {
-        // Out of its row meanwhile: one table lends no two at once.
-        let had: Buf<u32> = replace(&mut *self.clocks.at_mut(to), Buf::new());
-        let says = self.clocks.at(from);
-        if had.len() < says.len() { had.resize(says.len(), 0) };
-        for x in &mut had[..says.len()], &t in &says[..] { if *x < t { *x = t } };
-        *self.clocks.at_mut(to) = had
+        let n = usize::from(self.clocks.at(from).len);
+        if n == 0 || to == from { return };
+        *self.whole.at_mut(to) = NEVER;
+        self.long(to, n);
+        self.counts.raise(*self.clocks.at(to), *self.clocks.at(from))
     }
 
     // `to` learns what `from` says.
@@ -177,7 +231,7 @@ impl Strands {
     fn step(&mut self) with Panic {
         let s = self.here.strand;
         let l = self.rows.at(s).clock;
-        self.clocks.at_mut(l)[usize::from(s.0)] += 1
+        self.counts_of(l)[usize::from(s.0)] += 1
     }
 
     pub fn now(&self) -> Moment with Panic {
@@ -193,7 +247,7 @@ impl Strands {
     // Whether acquiring `a` leaves the running strand knowing what acquiring `b` does.
     pub fn alike(&self, a: ClockId, b: ClockId) -> Bool with Panic {
         let own = self.own();
-        for i in 0..self.clocks.at(a).len().max(self.clocks.at(b).len()) {
+        for i in 0..self.longest(a, b) {
             let had = self.at(own, i);
             if self.at(a, i).max(had) != self.at(b, i).max(had) { return false }
         };
@@ -202,9 +256,7 @@ impl Strands {
 
     // Whether `a` and `b` say the same.
     pub fn same(&self, a: ClockId, b: ClockId) -> Bool with Panic {
-        for i in 0..self.clocks.at(a).len().max(self.clocks.at(b).len()) {
-            if self.at(a, i) != self.at(b, i) { return false }
-        };
+        for i in 0..self.longest(a, b) { if self.at(a, i) != self.at(b, i) { return false } };
         true
     }
 
@@ -212,8 +264,16 @@ impl Strands {
     pub fn release(&mut self, l: &mut ClockId) with Alloc, Panic {
         if !self.many() { return };
         let own = self.own();
+        let now = if *l == EMPTY || self.has(*l) { self.now() } else { NEVER };
         self.joined(l, own);
+        *self.whole.at_mut(*l) = now;
         self.step()
+    }
+
+    // Whether the running strand is known to know all `l` says.
+    fn has(&self, l: ClockId) -> Bool with Panic {
+        let x = *self.whole.at(l);
+        !self.kept && x.time != 0 && self.knows(x)
     }
 
     pub fn released(&mut self) -> ClockId with Alloc, Panic {
@@ -224,7 +284,7 @@ impl Strands {
 
     // What the running strand does from now on comes after what `l` says.
     pub fn acquire(&mut self, l: ClockId) with Alloc, Panic {
-        if l == EMPTY { return };
+        if l == EMPTY || self.has(l) { return };
         let own = self.own();
         self.raise(own, l)
     }
@@ -243,8 +303,9 @@ impl Strands {
         let clock = if from == EMPTY { self.fresh() } else { from };
         // What `main` did alone is before everything.
         let n = self.rows.len();
-        let row = self.clocks.at_mut(clock);
-        row.resize(n + 1, 0);
+        self.long(clock, n + 1);
+        *self.whole.at_mut(clock) = NEVER;
+        let row = self.counts_of(clock);
         if row[0] == 0 { row[0] = 1 };
         row[n] = 1;
         self.row(clock, task, works)
@@ -252,8 +313,7 @@ impl Strands {
 
     // A strand beside the running one, whose code goes on with what that runs.
     pub fn fork(&mut self) -> StrandId with Alloc, Panic {
-        let own = self.own();
-        let from = self.copied(own);
+        let from = self.copied(self.own());
         let row = self.rows.at(self.here.strand);
         let (task, works) = (row.task, Buf::from_slice(&row.works));
         let s = self.start(from, task, works);
@@ -304,16 +364,17 @@ impl Strands {
             None
         };
         let own = self.own();
-        let n = self.clocks.at(own).len();
-        if self.clocks.at(*l).len() < n { self.clocks.at_mut(*l).resize(n, 0) };
-        for i in 0..n {
-            if let Some(x) = self.rows.at(StrandId(small(i))).task {
-                if x.table == t && kept != Some(x.first) { continue }
+        let n = usize::from(self.clocks.at(own).len);
+        self.long(*l, n);
+        *self.whole.at_mut(*l) = NEVER;
+        self.kept = true;
+        let rows = &self.rows;
+        self.counts.merge(*self.clocks.at(*l), *self.clocks.at(own), |i, x, now| {
+            if let Some(of) = rows.as_slice()[i].task {
+                if of.table == t && kept != Some(of.first) { return x }
             };
-            let now = self.at(own, i);
-            let old = &mut self.clocks.at_mut(*l)[i];
-            *old = now.max(*old)
-        };
+            x.max(now)
+        });
         self.step()
     }
 
@@ -386,7 +447,7 @@ impl Strands {
         if t == self.thread { return };
         self.starts(self.thread, self.here);
         self.thread = t;
-        self.here = self.runs[usize::from(t)]
+        self.here = self.runs[t]
     }
 
     // A `resume` returns to the code that ran at `back`, which comes after all it ran.
@@ -437,8 +498,4 @@ pub fn acquires(o: Ordering) -> Bool {
 
 pub fn releases(o: Ordering) -> Bool {
     o is Release | AcqRel | SeqCst
-}
-
-fn small(n: usize) -> u32 with Panic {
-    u32::try_from(n).expect("a run has fewer than 2^32 strands")
 }

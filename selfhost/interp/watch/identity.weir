@@ -8,6 +8,8 @@
 // value typed by it does; what comes after in another region is the hit.
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::iter::{Iterator};
 use std::id::{DeriveId, Id, IdMap, Table};
 use std::string::{Display, String};
 use ast::{Kind};
@@ -25,6 +27,7 @@ use table::{List, Span, rows};
 struct ScopeId(u32): forget copy;
 
 impl Id for ScopeId = DeriveId;
+impl Eq for ScopeId = DeriveEq;
 
 // A type, and the scope that its names mean something in: `None`, where only `heap` does.
 struct Meant: forget copy {
@@ -54,8 +57,25 @@ pub struct State {
     closures: IdMap<ClosureId, ScopeId>,
     // The effect arguments that a canonical installation wrote, by its instance.
     installed: IdMap<InstId, Buf<Meant>>,
-    // The type arguments of the call or the installation that comes next.
+    // The type arguments of the call or the installation that comes next, and those of the last one,
+    // which nothing reads.
     next: Buf<Meant>,
+    read: Buf<Meant>,
+    // Empty between two checks: their room is used again.
+    walk: Walk,
+    header: Header,
+}
+
+impl Clone for Walk {
+    fn clone(&self) -> Walk with Alloc {
+        Walk::new()
+    }
+}
+
+impl Clone for Header {
+    fn clone(&self) -> Header with Alloc {
+        Header::new()
+    }
 }
 
 impl Clone for Scope = DeriveClone;
@@ -71,15 +91,33 @@ impl State {
             closures: IdMap::new(),
             installed: IdMap::new(),
             next: Buf::new(),
+            read: Buf::new(),
+            walk: Walk::new(),
+            header: Header::new(),
         }
     }
 
-    fn open(&mut self, s: Scope) -> ScopeId with Alloc, Panic {
+    // A scope that says nothing itself yet.
+    fn open(&mut self, outer: Option<ScopeId>, given: Bool) -> ScopeId with Alloc, Panic {
         if let Some(i) = self.free.pop() {
-            *self.scopes.at_mut(i) = s;
+            let s = self.scopes.at_mut(i);
+            s.outer = outer;
+            s.kept = false;
+            s.given = given;
             return i
         };
-        self.scopes.push(s)
+        self.scopes.push(Scope {
+            outer,
+            regions: Buf::new(),
+            types: Buf::new(),
+            kept: false,
+            given,
+        })
+    }
+
+    // Region `q` is `a` in scope `i`.
+    fn says(&mut self, i: ScopeId, q: Region, a: Option<AreaId>) with Alloc, Panic {
+        self.scopes.at_mut(i).regions.push((q, a))
     }
 
     // The unit of scope `i` ended.
@@ -88,15 +126,14 @@ impl State {
         if s.kept { return };
         // Closed twice, it is not twice free.
         s.kept = true;
-        s.regions = Buf::new();
-        let types = replace(&mut s.types, Buf::new());
-        self.free.push(i);
-        self.done(types.iter().map(|(_, t)| *t).collect())
+        s.regions.clear();
+        while let Some((_, t)) = self.scopes.at_mut(i).types.pop() { self.done(t) };
+        self.free.push(i)
     }
 
-    // Nothing reads the type arguments `ts` any more.
-    fn done(&mut self, ts: Buf<Meant>) with Alloc, Panic {
-        for t in &ts { if let Some(i) = t.at { if self.scopes.at(i).given { self.close(i) } } }
+    // Nothing reads the type argument `t` any more.
+    fn done(&mut self, t: Meant) with Alloc, Panic {
+        if let Some(i) = t.at { if self.scopes.at(i).given { self.close(i) } }
     }
 
     // Something that may outlive its unit reads scope `i`.
@@ -138,14 +175,6 @@ impl State {
     }
 }
 
-// What the names of one part of a check mean: some by a slot of the check, the rest by a scope.
-struct Env {
-    regions: Buf<(Region, usize)>,
-    // A type parameter's type, and the `Env` of the check that it means something in.
-    types: Buf<(ParamId, TyId, usize)>,
-    scope: Option<ScopeId>,
-}
-
 // Storage in region `lies`, where a type names `named`.
 struct Hit: forget copy {
     // `None`: any one of the owners' of a handler.
@@ -157,18 +186,40 @@ struct Hit: forget copy {
 // The objects one check goes through at most, so that a long list handed on and on costs little.
 const OBJECTS: u32 = 64;
 
-// One check: its slots, `None` until storage takes them.
+// One check: its slots, `None` until storage takes them. What the names of a part of it mean is by an
+// environment, numbered in the order they are made: some by a slot, the rest by a scope.
 struct Walk {
     // The regions of which `_` is any one, where a handler has several owners.
     among: Buf<AreaId>,
     slots: Buf<Option<AreaId>>,
-    envs: Buf<Env>,
+    // The scope of each environment, and what it says itself: of a type parameter, its type and the
+    // environment that means something in.
+    envs: Buf<Option<ScopeId>>,
+    regions: Buf<(usize, Region, usize)>,
+    types: Buf<(usize, ParamId, TyId, usize)>,
     left: u32,
 }
 
 impl Walk {
     fn new() -> Walk with Alloc {
-        Walk { among: Buf::new(), slots: Buf::new(), envs: Buf::new(), left: OBJECTS }
+        Walk {
+            among: Buf::new(),
+            slots: Buf::new(),
+            envs: Buf::new(),
+            regions: Buf::new(),
+            types: Buf::new(),
+            left: OBJECTS,
+        }
+    }
+
+    // It is over, or another begins.
+    fn clear(&mut self) with Free {
+        self.among.clear();
+        self.slots.clear();
+        self.envs.clear();
+        self.regions.clear();
+        self.types.clear();
+        self.left = OBJECTS
     }
 
     fn slot(&mut self, a: Option<AreaId>) -> usize with Alloc {
@@ -177,12 +228,12 @@ impl Walk {
     }
 
     fn env(&mut self, scope: Option<ScopeId>) -> usize with Alloc {
-        self.envs.push(Env { regions: Buf::new(), types: Buf::new(), scope });
+        self.envs.push(scope);
         self.envs.len() -% 1
     }
 
-    fn slot_of(&self, e: usize, r: Region) -> Option<usize> with Panic {
-        for &(q, k) in &self.envs[e].regions { if q == r { return Some(k) } };
+    fn slot_of(&self, e: usize, r: Region) -> Option<usize> {
+        for &(f, q, k) in &self.regions { if f == e && q == r { return Some(k) } };
         None
     }
 
@@ -191,8 +242,8 @@ impl Walk {
         Alloc,
         Panic,
     {
-        for &(q, t, f) in &self.envs[e].types { if q == p { return Some((t, f)) } };
-        let t = s.param(self.envs[e].scope, p)?;
+        for &(g, q, t, f) in &self.types { if g == e && q == p { return Some((t, f)) } };
+        let t = s.param(self.envs[e], p)?;
         Some((t.ty, self.env(t.at)))
     }
 
@@ -209,7 +260,7 @@ impl Walk {
                 if self.slots[k].is_none() { self.slots[k] = Some(lies) };
                 self.slots[k]?
             },
-            None => s.region(self.envs[e].scope, r)?,
+            None => s.region(self.envs[e], r)?,
         };
         if named == lies { None } else { Some(Hit { named: Some(named), lies, what }) }
     }
@@ -255,7 +306,7 @@ fn walked(m: &Machine, s: &State, w: &mut Walk, v: Value, t: TyId, e: usize) -> 
         (Ty::Owner(_, Some(r), _), Value::Owner(a)) => w.meet(s, e, r, a, "an owner's region"),
         (Ty::Named(_, home, args), Value::Obj(o)) => {
             let home = if let Some(r) = home {
-                let a = s.region(w.envs[e].scope, r);
+                let a = s.region(w.envs[e], r);
                 Some(w.slot_of(e, r) ?? w.slot(a))
             } else {
                 None
@@ -306,32 +357,56 @@ fn parts(
     let shape = c.shape(shape);
     if !shape.placed || m.mem.obj(o).ended.is_some() { return None };
     let d = shape.data;
-    let tys: Buf<TyId> = Buf::new();
-    match shape.variant {
-        None => for f in c.prog.fields(d) { tys.push(f.ty) },
-        Some(v) => tys.extend_from_slice(c.types.tys(c.prog.variant(d, v).fields)),
-    };
     let own: Option<usize> = None;
-    for &t in &tys, slot in 0u32.. {
+    for slot in 0..m.mem.obj(o).len {
         let v = m.mem.get(o.at(slot));
         if v.is_scalar() || v is Value::Void || is_plain(m, v) { continue };
         if !w.enters() { return None };
         let f = own ?? {
             let f = w.env(None);
-            if let Some(k) = home { w.envs[f].regions.push((Region::Home, k)) };
-            let ps: Buf<ParamId> = Buf::new();
-            c.prog.types_of(c.prog.data(d).tparams, &mut ps);
+            if let Some(k) = home { w.regions.push((f, Region::Home, k)) };
             // A variant written alone does not say its enum's arguments.
-            for (&p, &t) in ps.iter().zip(c.types.tys(args).iter()) {
-                w.envs[f].types.push((p, t, e))
+            let args = c.types.tys(args).iter();
+            for p in type_params(c, c.prog.data(d).tparams) {
+                let Some(&t) = args.next() else { break };
+                w.types.push((f, p, t, e))
             };
             own = Some(f);
             f
+        };
+        let i = usize::from(slot);
+        let t = match shape.variant {
+            None => c.prog.fields(d)[i].ty,
+            Some(v) => c.types.tys(c.prog.variant(d, v).fields)[i],
         };
         let hit = walked(m, s, w, v, t, f);
         if hit.is_some() { return hit }
     };
     None
+}
+
+// The type parameters among `ps`, which type arguments stand for in order.
+fn type_params(c: &Code, ps: Span<check::decl::TParam>) -> TypeParams with Panic {
+    TypeParams { of: rows(&c.prog.tparams, ps), at: ps.at }
+}
+
+struct TypeParams: forget {
+    of: &[check::decl::TParam],
+    at: u32,
+}
+
+impl Iterator for TypeParams {
+    type Item = ParamId;
+
+    fn next(&mut self) -> Option<ParamId> {
+        loop {
+            let [first, rest @ ..] = self.of else { return None };
+            let at = self.at;
+            self.of = rest;
+            self.at = at +% 1;
+            if first.is_type() { return Some(ParamId(at)) }
+        }
+    }
 }
 
 fn fires<T: Display>(m: &Machine, site: &T, h: Hit) -> ! with Stepping {
@@ -365,7 +440,7 @@ fn type_name(m: &Machine, v: Value) -> String with Alloc, Panic {
 
 // The region of the owner, the borrow of one or the capability in `r` of the window from `base`.
 fn opened(m: &Machine, base: u32, r: Reg) -> Option<AreaId> with Panic {
-    let v = m.regs[usize::from(base + r.0)];
+    let v = m.regs[base + r.0];
     if let Value::Cap(i) = v { return if m.inst(i).owns_area { m.inst(i).area } else { None } };
     if let Value::Local(o) = v { v = m.mem.get(o.at(0)) };
     owned(m, v)
@@ -403,7 +478,7 @@ struct Header {
 }
 
 impl Header {
-    fn new(outer: Option<ScopeId>) -> Header with Alloc {
+    fn new() -> Header with Alloc {
         Header {
             binders: Buf::new(),
             brands: Buf::new(),
@@ -411,9 +486,21 @@ impl Header {
             params: Buf::new(),
             owners: false,
             among: Buf::new(),
-            outer,
+            outer: None,
             types: Buf::new(),
         }
+    }
+
+    // It is over, or another begins.
+    fn clear(&mut self) with Free {
+        self.binders.clear();
+        self.brands.clear();
+        self.caps.clear();
+        self.params.clear();
+        self.owners = false;
+        self.among.clear();
+        self.outer = None;
+        self.types.clear()
     }
 
     // Capability `v`, where its parameter names the region it serves by `r`.
@@ -423,56 +510,61 @@ impl Header {
 }
 
 // Enters `u`, of the name `of`: the scope that what it takes fixes.
-fn enter(m: &Machine, s: &mut State, u: Header, of: &[u8]) -> ScopeId with Stepping {
+fn enter(m: &Machine, s: &mut State, u: &Header, of: &[u8]) -> ScopeId with Stepping {
     let c = m.code;
-    let Header { binders, brands, caps, params, owners, among, outer, types } = u;
-    let at = s.open(Scope { outer, regions: Buf::new(), types, kept: false, given: false });
-    let w = Walk::new();
-    w.among = among;
+    let at = s.open(u.outer, false);
+    s.scopes.at_mut(at).types.extend_from_slice(&u.types);
+    let w = replace(&mut s.walk, Walk::new());
+    w.among.extend_from_slice(&u.among);
     let e = w.env(Some(at));
-    for &r in &binders {
+    for &r in &u.binders {
         let k = w.slot(None);
-        w.envs[e].regions.push((r, k))
+        w.regions.push((e, r, k))
     };
-    for &(r, i, n) in &caps {
+    // What a type names of the unit's own is after these.
+    let own = w.regions.len();
+    for &(r, i, n) in &u.caps {
         let a = served(m, i) ?? continue;
         if let Some(h) = w.meet(s, e, r, a, "the storage it allocates") {
             fires(m, f"capability `{c.names.text(n)}` of `{of}`", h)
         }
     };
-    if !brands.is_empty() {
-        for &(t, v, _) in &params {
+    if !u.brands.is_empty() {
+        for &(t, v, _) in &u.params {
             if let (Some(r), Some(a)) = (c.types.brand(t), owned(m, v)) {
-                if !brands.contains(&r) { continue };
+                if !u.brands.contains(&r) { continue };
                 if let Some(k) = w.slot_of(e, r) {
                     if w.slots[k].is_none() { w.slots[k] = Some(a) }
                 }
             }
         }
     };
-    for &(t, v, n) in &params {
-        if owners && v is Value::Owner(_) { continue };
+    for &(t, v, n) in &u.params {
+        if u.owners && v is Value::Owner(_) { continue };
         w.left = OBJECTS;
         if let Some(h) = walked(m, s, &mut w, v, t, e) {
             fires(m, f"parameter `{c.names.text(n)}` of `{of}`", h)
         }
     };
-    let regions = &mut s.scopes.at_mut(at).regions;
-    for &(r, k) in &w.envs[e].regions { regions.push((r, w.slots[k])) };
+    for &(_, r, k) in &w.regions[..own] { s.says(at, r, w.slots[k]) };
+    w.clear();
+    s.walk = w;
     at
 }
 
-// The type parameters `ps` of a declaration at the type arguments that the op before gave.
-fn taken(c: &Code, s: &mut State, ps: Span<check::decl::TParam>) -> Buf<(ParamId, Meant)> with
-    Alloc,
-    Panic,
-{
-    let ids: Buf<ParamId> = Buf::new();
-    c.prog.types_of(ps, &mut ids);
-    let ts = replace(&mut s.next, Buf::new());
-    let out: Buf<(ParamId, Meant)> = Buf::new();
-    for i in 0..ids.len().min(ts.len()) { out.push((ids[i], ts[i])) };
-    out
+// The type parameters `ps` of a declaration at the type arguments that the op before gave, onto `out`.
+fn taken(
+    c: &Code,
+    s: &mut State,
+    ps: Span<check::decl::TParam>,
+    out: &mut Buf<(ParamId, Meant)>,
+) with Alloc, Panic {
+    let ts = s.next.iter();
+    for p in type_params(c, ps) {
+        let Some(&t) = ts.next() else { break };
+        out.push((p, t))
+    };
+    s.next.clear()
 }
 
 // The region parameters among `ps`, onto `out`.
@@ -487,30 +579,30 @@ fn function(m: &Machine, s: &mut State, a: ActId, f: check::decl::FnId) with Ste
     let proc = c.proc(act.proc);
     if !proc.placed { return };
     let row = c.prog.fun(f);
-    let u = Header::new(None);
-    u.types = taken(c, s, row.tparams);
+    let u = replace(&mut s.header, Header::new());
+    taken(c, s, row.tparams, &mut u.types);
     u.binders.push(Region::Ambient);
     binders(c, row.tparams, &mut u.binders);
     for k in rows(&c.prog.caps, row.caps), i in 1u32.. {
-        u.cap(k.ty.and_then(|t| t.region), m.regs[usize::from(act.base + i)], k.name)
+        u.cap(k.ty.and_then(|t| t.region), m.regs[act.base + i], k.name)
     };
     for p in rows(&c.prog.params, row.params), i in 0u32.. {
         let v = m.regs[usize::from(act.base + proc.first.0 + i)];
         // A number lies nowhere.
         if v.is_scalar() { continue };
         // An owner's type is branded with a region of the signature's own.
-        if let Some(r) = c.types.brand(p.ty) {
-            if !u.binders.contains(&r) {
-                u.binders.push(r);
-                // A region parameter of the same name is what a call reads there.
-                let shared = rows(&c.prog.tparams, row.tparams).iter().any(|t| t.name == p.name);
-                if !shared { u.brands.push(r) }
-            }
+        if let Some(r) = c.types.brand(p.ty) && !u.binders.contains(&r) {
+            u.binders.push(r);
+            // A region parameter of the same name is what a call reads there.
+            let shared = rows(&c.prog.tparams, row.tparams).iter().any(|t| t.name == p.name);
+            if !shared { u.brands.push(r) }
         };
         u.params.push((p.ty, v, p.name))
     };
-    let i = enter(m, s, u, c.names.text(row.name));
+    let i = enter(m, s, &u, c.names.text(row.name));
     s.acts.insert(a, i);
+    u.clear();
+    s.header = u
 }
 
 // The scope that closure `f` was written in.
@@ -532,7 +624,8 @@ fn closure(m: &Machine, s: &mut State, a: ActId) with Stepping {
         };
         return
     };
-    let u = Header::new(outer);
+    let u = replace(&mut s.header, Header::new());
+    u.outer = outer;
     u.owners = true;
     u.binders.extend_from_slice(rows(&c.regions, row.binders));
     // Its arguments are the last of what it takes, and its capabilities before them.
@@ -540,17 +633,15 @@ fn closure(m: &Machine, s: &mut State, a: ActId) with Stepping {
     let names = rows(&c.field_names, row.names);
     let caps = c.types.caps.at(row.caps).len();
     for k in c.types.caps.at(row.caps), i in 0u32.. {
-        u.cap(
-            k.region,
-            m.regs[usize::from(first - m.closures.at(f).caps + i)],
-            names[usize::from(i)],
-        )
+        u.cap(k.region, m.regs[first - m.closures.at(f).caps + i], names[i])
     };
     for &t in c.types.tys(row.params), i in 0u32.. {
-        u.params.push((t, m.regs[usize::from(first + i)], names[caps + usize::from(i)]))
+        u.params.push((t, m.regs[first + i], names[caps + usize::from(i)]))
     };
-    let i = enter(m, s, u, b"<closure>");
+    let i = enter(m, s, &u, b"<closure>");
     s.acts.insert(a, i);
+    u.clear();
+    s.header = u
 }
 
 // The regions of the owners among the slots of `o`.
@@ -580,9 +671,9 @@ fn installed(m: &Machine, s: &mut State, i: InstId, h: HandlerAt, o: ObjId) with
     };
     if !code.placed { return };
     let row: Handler = c.prog.handler(code.decl);
-    let u = Header::new(None);
+    let u = Header::new();
     u.owners = true;
-    u.types = taken(c, s, row.tparams);
+    taken(c, s, row.tparams, &mut u.types);
     let caps = m.kept(m.inst(i).caps);
     let params = rows(&c.prog.params, row.fields);
     // With several owners `_` is the region of any one of them.
@@ -593,7 +684,7 @@ fn installed(m: &Machine, s: &mut State, i: InstId, h: HandlerAt, o: ObjId) with
         u.cap(k.ty.and_then(|t| t.region), v, k.name)
     };
     for p in params, slot in 0u32.. { u.params.push((p.ty, m.mem.get(o.at(slot)), p.name)) };
-    let x = enter(m, s, u, c.names.text(row.name));
+    let x = enter(m, s, &u, c.names.text(row.name));
     s.insts.insert(i, x);
 }
 
@@ -607,21 +698,23 @@ fn glued(m: &Machine, s: &mut State, a: ActId, d: DataId, o: ObjId) with Steppin
     if let Some(h) = parts(m, s, &mut w, o, Some(k), List(0), e) {
         fires(m, f"the `{c.names.text(c.prog.data(d).name)}` whose drop glue runs", h)
     };
-    let regions: Buf<(Region, Option<AreaId>)> = Buf::from_slice(&[(Region::Home, w.slots[k])]);
-    let i = s.open(Scope { outer: None, regions, types: Buf::new(), kept: false, given: false });
+    let i = s.open(None, false);
+    s.says(i, Region::Home, w.slots[k]);
     s.acts.insert(a, i);
 }
 
 // Argument `k` of op `op` of `i`, or what it answers, is `v`: at the type the op declares, under the
 // arguments its handler handles the effect at, and those a canonical installation wrote.
-fn operand(m: &Machine, s: &State, i: InstId, op: Name, k: Option<u32>, v: Value) with Stepping {
+fn operand(m: &Machine, s: &mut State, i: InstId, op: Name, k: Option<u32>, v: Value) with
+    Stepping,
+{
     let c = m.code;
     let inst = m.inst(i);
     let Of::Handler(h) = inst.of else { return };
     let o = c.prog.op(inst.effect.effect, op) ?? return;
     let t = match k {
         None => o.ret,
-        Some(k) => rows(&c.prog.params, o.params)[usize::from(k)].ty,
+        Some(k) => rows(&c.prog.params, o.params)[k].ty,
     };
     if !c.types.has_regions(t)
         && !c.types.has_params(t)
@@ -629,27 +722,29 @@ fn operand(m: &Machine, s: &State, i: InstId, op: Name, k: Option<u32>, v: Value
     {
         return
     };
+    // What says nowhere where it lies has nothing to be held to.
+    if !v.lies() || is_plain(m, v) { return };
     let own = s.insts.get(i).copied();
     let ambient = served(m, i).or(s.region(own, Region::Ambient));
-    let ps: Buf<ParamId> = Buf::new();
-    c.prog.types_of(c.prog.effect(inst.effect.effect).tparams, &mut ps);
+    let ps = c.prog.effect(inst.effect.effect).tparams;
+    let w = replace(&mut s.walk, Walk::new());
     let at = |ts: &[Meant]| -> Option<Hit> {
-        let w = Walk::new();
+        w.clear();
         // An effect that serves no region may still be handled at the region of an owner.
-        if ambient.is_none() {
-            if let Some(o) = inst.state {
-                w.among = owned_by(m, o);
-                if w.among.len() < 2 { w.among.clear() }
-            }
+        if ambient.is_none() && let Some(o) = inst.state {
+            w.among = owned_by(m, o);
+            if w.among.len() < 2 { w.among.clear() }
         };
         let e = w.env(None);
         if ambient.is_some() {
             let k = w.slot(ambient);
-            w.envs[e].regions.push((Region::Ambient, k))
+            w.regions.push((e, Region::Ambient, k))
         };
-        for j in 0..ps.len().min(ts.len()) {
-            let f = w.env(ts[j].at);
-            w.envs[e].types.push((ps[j], ts[j].ty, f))
+        let given = ts.iter();
+        for p in type_params(c, ps) {
+            let Some(t) = given.next() else { break };
+            let f = w.env(t.at);
+            w.types.push((e, p, t.ty, f))
         };
         walked(m, s, &mut w, v, t, e)
     };
@@ -659,6 +754,8 @@ fn operand(m: &Machine, s: &State, i: InstId, op: Name, k: Option<u32>, v: Value
     };
     let hit = at(&handled);
     if let Some(ts) = s.installed.get(i) { hit = hit.or(at(ts)) };
+    w.clear();
+    s.walk = w;
     if let Some(h) = hit {
         let (of, op) = (c.names.text(c.effect(inst.effect)), c.names.text(op));
         match k {
@@ -669,33 +766,33 @@ fn operand(m: &Machine, s: &State, i: InstId, op: Name, k: Option<u32>, v: Value
 }
 
 // What a unit of the name `of` and scope `at` answers, `v`, at its type `t`.
-fn answers(m: &Machine, s: &State, v: Value, t: TyId, at: Option<ScopeId>, of: &[u8]) with
+fn answers(m: &Machine, s: &mut State, v: Value, t: TyId, at: Option<ScopeId>, of: &[u8]) with
     Stepping,
 {
-    let w = Walk::new();
+    if !v.lies() || is_plain(m, v) { return };
+    let w = replace(&mut s.walk, Walk::new());
     let e = w.env(at);
-    if let Some(h) = walked(m, s, &mut w, v, t, e) { fires(m, f"the result of `{of}`", h) }
+    if let Some(h) = walked(m, s, &mut w, v, t, e) { fires(m, f"the result of `{of}`", h) };
+    w.clear();
+    s.walk = w
 }
 
 pub handler Identity(mut state: &mut State) for Watch with Watch, Alloc, Panic, Throw<Stopped> {
     fallible fn given(m, ts) {
         let c = m.code;
-        let a = m.frame().act;
-        let at = self.state.of_act(a);
-        let out: Buf<Meant> = Buf::new();
-        let regions: Buf<(Region, Option<AreaId>)> = Buf::new();
+        let s = &mut *self.state;
+        let outer = s.of_act(m.act_now());
+        let at = outer;
         for t in rows(&c.written, ts) {
             for &(n, r) in rows(&c.opens, t.opens) {
-                regions.push((Region::Lost(n), opened(m, m.base, r)))
+                if at == outer { at = Some(s.open(outer, true)) };
+                if let Some(at) = at { s.says(at, Region::Lost(n), opened(m, m.base, r)) }
             }
         };
-        if !regions.is_empty() {
-            let row = Scope { outer: at, regions, types: Buf::new(), kept: false, given: true };
-            at = Some(self.state.open(row))
-        };
-        for t in rows(&c.written, ts) { out.push(Meant { ty: t.ty, at }) };
-        let unread = replace(&mut self.state.next, out);
-        self.state.done(unread);
+        let unread = replace(&mut s.next, replace(&mut s.read, Buf::new()));
+        for t in rows(&c.written, ts) { s.next.push(Meant { ty: t.ty, at }) };
+        while let Some(t) = unread.pop() { s.done(t) };
+        s.read = unread;
         given(m, ts)
     }
     fallible fn entered(m, a) {
@@ -718,8 +815,8 @@ pub handler Identity(mut state: &mut State) for Watch with Watch, Alloc, Panic, 
         entered(m, a)
     }
     fallible fn begun(m, o) {
-        if let Is::State(i) = m.mem.obj(o).is {
-            if let Of::Handler(h) = m.inst(i).of { installed(m, self.state, i, h, o) }
+        if let Is::State(i) = m.mem.obj(o).is && let Of::Handler(h) = m.inst(i).of {
+            installed(m, self.state, i, h, o)
         };
         begun(m, o)
     }
@@ -734,13 +831,11 @@ pub handler Identity(mut state: &mut State) for Watch with Watch, Alloc, Panic, 
         let c = m.code;
         if let Some(k) = c.proc(m.closures.at(f).proc).signed {
             let row: Signed = *c.signed.at(k);
-            let regions: Buf<(Region, Option<AreaId>)> = Buf::new();
+            let outer = self.state.of_act(m.act_now());
+            let i = self.state.open(outer, false);
             for &(n, r) in rows(&c.opens, row.opens) {
-                regions.push((Region::Lost(n), opened(m, m.base, r)))
+                self.state.says(i, Region::Lost(n), opened(m, m.base, r))
             };
-            let outer = self.state.of_act(m.frame().act);
-            let row = Scope { outer, regions, types: Buf::new(), kept: false, given: false };
-            let i = self.state.open(row);
             self.state.keep(i);
             self.state.closures.insert(f, i);
         };
@@ -752,11 +847,11 @@ pub handler Identity(mut state: &mut State) for Watch with Watch, Alloc, Panic, 
             Typed::Written(of) => {
                 let t = rows(&c.written, of)[0];
                 let w = Walk::new();
-                let e = w.env(self.state.of_act(m.frame().act));
+                let e = w.env(self.state.of_act(m.act_now()));
                 for &(n, r) in rows(&c.opens, t.opens) {
                     if let Some(a) = opened(m, m.base, r) {
                         let k = w.slot(Some(a));
-                        w.envs[e].regions.push((Region::Lost(n), k))
+                        w.regions.push((e, Region::Lost(n), k))
                     }
                 };
                 // A literal in a box is made of the type of what the box holds.

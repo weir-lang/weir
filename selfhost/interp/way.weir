@@ -6,8 +6,7 @@
 // may write behind it, and the state of a handler, which its other clauses write. So a borrow keeps
 // where it lies, and of a state the instances whose clauses end what it freezes.
 use std::buf::{Buf};
-use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
-use std::id::{Interner, ListInterner};
+use std::id::{ListInterner};
 use interp::machine::{Machine, On};
 use interp::memory::{Is};
 use interp::value::{Access, InstId, ObjId, StatesId, Tag, WayId};
@@ -35,10 +34,39 @@ pub struct Way: forget copy {
     pub pointed: Bool,
 }
 
-impl Eq for Lies = DeriveEq;
-impl Hash for Lies = DeriveHash;
-impl Eq for Way = DeriveEq;
-impl Hash for Way = DeriveHash;
+impl Way {
+    // Its id says all of it: a bit for each of `write`, `pointed` and `late`, two for where it lies,
+    // and the number of its states above them, 0 for none.
+    fn id(self) -> WayId {
+        let lies = match self.lies {
+            Open => 0u32,
+            State => 4,
+            Handle => 8,
+        };
+        let bits = lies | if self.write { 1 } else { 0 } | if self.pointed {
+            2
+        } else {
+            0
+        } | if self.late { 16 } else { 0 };
+        WayId((self.states.map(|s| s.0 << 5) ?? 0) | bits)
+    }
+}
+
+// What `id` says.
+fn told(id: WayId) -> Way {
+    let n = id.0;
+    Way {
+        write: n & 1 != 0,
+        lies: match n & 12 {
+            0 => Lies::Open,
+            4 => Lies::State,
+            _ => Lies::Handle,
+        },
+        states: if n < 32 { None } else { Some(StatesId(n >> 5)) },
+        late: n & 16 != 0,
+        pointed: n & 2 != 0,
+    }
+}
 
 // What a walk went through so far.
 pub struct Zone: forget copy {
@@ -66,45 +94,35 @@ const SHARED: Way = Way {
     pointed: false,
 };
 const MUT: Way = Way { write: true, ..SHARED };
-const POINTED: Way = Way { pointed: true, ..SHARED };
 
-// Their ids, the first of any table's.
 const BY_SHARED: WayId = WayId(0);
 const BY_MUT: WayId = WayId(1);
 const BY_POINTED: WayId = WayId(2);
 
 pub struct Ways {
-    rows: Interner<WayId, Way>,
     states: ListInterner<StatesId, InstId>,
     // The tag each marked parameter's argument had, by the parameter's own.
     parents: Buf<Tag>,
 }
 
 impl Ways {
-    // Becomes a copy of `o`. Each has the number it has there, as they are met in the same order.
-    pub fn becomes(&mut self, o: &Ways) with Alloc, Panic {
-        self.rows = Interner::new();
-        for w in &o.rows {
-            self.rows.id(*w);
-        };
-        self.states = ListInterner::new();
-        for i in 1..o.states.len() {
+    // The same. Each list has the number it has here, as they are met in the same order.
+    pub fn copied(&self) -> Ways with Alloc, Panic {
+        let states: ListInterner<StatesId, InstId> = ListInterner::new();
+        for i in 1..self.states.len() {
             if let Some(s) = StatesId::of(i) {
-                self.states.id(o.states.at(s));
+                states.id(self.states.at(s));
             }
         };
-        self.parents = Buf::from_slice(&o.parents)
-    }
-    pub fn new() -> Ways with Alloc, Panic {
-        let w = Ways { rows: Interner::new(), states: ListInterner::new(), parents: Buf::new() };
-        w.rows.id(SHARED);
-        w.rows.id(MUT);
-        w.rows.id(POINTED);
-        w
+        Ways { states, parents: Buf::from_slice(&self.parents) }
     }
 
-    pub fn of(&self, a: Access) -> Way with Panic {
-        *self.rows.at(a.way)
+    pub fn new() -> Ways with Alloc {
+        Ways { states: ListInterner::new(), parents: Buf::new() }
+    }
+
+    pub fn of(&self, a: Access) -> Way {
+        told(a.way)
     }
 
     pub fn states(&self, s: StatesId) -> &[InstId] with Panic {
@@ -122,8 +140,8 @@ impl Ways {
     }
 
     // That of a pointer that an atomic cell held: whoever has the cell may have put it there.
-    pub fn stored(&mut self) -> Access with Alloc, Panic {
-        Access { way: self.rows.id(Way { lies: Lies::Handle, ..MUT }), ..self.raw() }
+    pub fn stored(&self) -> Access {
+        Access { way: Way { lies: Lies::Handle, ..MUT }.id(), ..self.raw() }
     }
 
     // How an access straight through pointer `p` is told. A write through one that nothing vouches
@@ -133,20 +151,20 @@ impl Ways {
     }
 
     // That of a view's own pointer, the view reached in `z`.
-    pub fn pointer(&mut self, z: Zone) -> Access with Alloc, Panic {
+    pub fn pointer(&self, z: Zone) -> Access {
         let lies = if z.is_past() { Lies::Handle } else { Lies::Open };
-        Access { epoch: 0, way: self.rows.id(Way { lies, ..MUT }), tag: z.tag() }
+        Access { epoch: 0, way: Way { lies, ..MUT }.id(), tag: z.tag() }
     }
 
     // That of pointer `p` once it is read in `z`.
-    pub fn read_in(&mut self, z: Zone, p: Access) -> Access with Alloc, Panic {
+    pub fn read_in(&self, z: Zone, p: Access) -> Access {
         if z.is_past() { Access { way: self.pointer(z).way, ..p } } else { p }
     }
 
     // A borrow made from pointer `p` at `now`.
-    pub fn from_pointer(&mut self, p: Access, write: Bool, now: u32) -> Access with Alloc, Panic {
+    pub fn from_pointer(&self, p: Access, write: Bool, now: u32) -> Access {
         let way = Way { write, pointed: true, ..self.of(p) };
-        Access { epoch: now, way: self.rows.id(way), tag: p.tag }
+        Access { epoch: now, way: way.id(), tag: p.tag }
     }
 
     // The tag of a marked parameter whose argument has tag `t`.
@@ -163,9 +181,25 @@ impl Ways {
         t
     }
 
-    fn join(&mut self, a: Option<StatesId>, b: &[InstId]) -> StatesId with Alloc, Panic {
+    // Those of `a`, and `i`.
+    fn with_one(&mut self, a: Option<StatesId>, i: InstId) -> StatesId with Alloc, Panic {
+        match a {
+            None => self.states.id(&[i]),
+            Some(a) => if self.states.at(a).contains(&i) { a } else { self.join(a, &[i]) },
+        }
+    }
+
+    // Those of `a`, and those of `b` past them.
+    fn with_all(&mut self, a: Option<StatesId>, b: StatesId) -> StatesId with Alloc, Panic {
+        let Some(a) = a else { return b };
+        if a == b { return a };
+        let of = Buf::from_slice(self.states.at(b));
+        self.join(a, &of)
+    }
+
+    fn join(&mut self, a: StatesId, b: &[InstId]) -> StatesId with Alloc, Panic {
         let all: Buf<InstId> = Buf::new();
-        if let Some(a) = a { all.extend_from_slice(self.states.at(a)) };
+        all.extend_from_slice(self.states.at(a));
         for i in b { if !all.contains(i) { all.push(*i) } };
         self.states.id(&all)
     }
@@ -197,7 +231,7 @@ impl Zone {
 
 // Inside the state of `i`, reached in `z`. What a borrow of the state froze stays so.
 pub fn in_state(m: &mut Machine, z: Zone, i: InstId) -> Zone with Alloc, Panic {
-    let states = m.ways.join(z.states, &[i]);
+    let states = m.ways.with_one(z.states, i);
     let lies = if z.lies is Lies::Open && z.since.is_some() { Lies::Open } else { Lies::State };
     Zone::of(lies, z.since, Some(states), z.tag())
 }
@@ -228,10 +262,7 @@ pub fn past(m: &mut Machine, z: Zone, a: Access, to: ObjId) -> Zone with Alloc, 
     let since = if !held { None } else if w.write { z.since } else { Some(a.epoch) };
     let states = match w.states {
         None => if w.write { z.states } else { None },
-        Some(s) => {
-            let of = Buf::from_slice(m.ways.states(s));
-            Some(m.ways.join(z.states, &of))
-        },
+        Some(s) => Some(m.ways.with_all(z.states, s)),
     };
     let z = Zone::of(lies, since, states, a.tag);
     let z = match z.by {
@@ -249,13 +280,13 @@ pub fn past(m: &mut Machine, z: Zone, a: Access, to: ObjId) -> Zone with Alloc, 
 
 // A borrow, made now, of a place the walk reached in `z`. A shared one made inside what a shared
 // one froze reads through that one, so it is as old.
-pub fn borrow(m: &mut Machine, z: Zone, write: Bool) -> Access with Alloc, Panic {
+pub fn borrow(m: &mut Machine, z: Zone, write: Bool) -> Access with Panic {
     let late = match z.states {
         Some(s) => m.ways.states(s).iter().any(|i| !m.is_exclusive(*i)) && in_finally(m),
         None => false,
     };
     let way = Way { write, lies: z.lies, states: z.states, late, pointed: false };
-    let way = m.ways.rows.id(way);
+    let way = way.id();
     let epoch = match (z.lies, z.states, z.since) {
         (Open, None, Some(t)) if !write => t,
         _ => m.mem.clock,

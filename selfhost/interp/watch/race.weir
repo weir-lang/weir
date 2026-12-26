@@ -3,11 +3,12 @@
 // reads since, kept from when a second strand starts [from FastTrack, Flanagan and Freund, PLDI
 // 2009]. The clocks are the machine's (interp::state::strand).
 use std::buf::{Buf};
-use std::clone::{Clone, DeriveClone};
+use std::clone::{Clone};
 use std::id::{IdMap};
 use interp::called;
 use interp::code::{Code};
 use interp::machine::{Machine};
+use interp::spare::{NO_RUN, Run, Runs};
 use interp::state::strand::{MAIN, Moment};
 use interp::stop::{Monitor, Stepping, Stopped, violation};
 use interp::value::{At, ObjId};
@@ -40,43 +41,44 @@ impl Shadow {
 // What it learnt in the run so far.
 pub struct State {
     // By object, the shadows of its slots, once one is reached.
-    rows: IdMap<ObjId, Row>,
+    rows: IdMap<ObjId, Run>,
+    shadows: Runs<Shadow>,
     lists: Buf<Buf<Moment>>,
     spare: Buf<u32>,
 }
 
-struct Row {
-    of: Buf<Shadow>,
-}
-
-impl Clone for Row {
-    fn clone(&self) -> Row with Alloc {
-        Row { of: Buf::from_slice(&self.of) }
+impl Clone for State {
+    fn clone(&self) -> State with Alloc {
+        let to = State {
+            rows: IdMap::new(),
+            shadows: self.shadows.copied(),
+            lists: self.lists.clone(),
+            spare: Buf::from_slice(&self.spare),
+        };
+        to.rows.copy_from(&self.rows);
+        to
     }
 }
 
-impl Clone for State = DeriveClone;
-
 impl State {
     pub fn new() -> State with Alloc {
-        State { rows: IdMap::new(), lists: Buf::new(), spare: Buf::new() }
+        State { rows: IdMap::new(), shadows: Runs::new(), lists: Buf::new(), spare: Buf::new() }
     }
 
     // About how many values a copy of it moves.
     pub fn size(&self) -> usize {
-        let n: usize = 0;
-        for (_, row) in &self.rows { n +|= row.of.len() };
-        n *| 2
+        self.shadows.len()
     }
 
-    // The shadows of `o`, those of its first `n` slots among them, which leave `self`.
-    fn row(&mut self, m: &Machine, o: ObjId, n: u32) -> Row with Alloc, Panic {
-        let row = self.rows.remove(o) ?? Row { of: Buf::new() };
-        if row.of.len() < usize::from(n) {
+    // The shadows of `o`, those of its first `n` slots among them.
+    fn row(&mut self, m: &Machine, o: ObjId, n: u32) -> Run with Alloc, Panic {
+        let row = self.rows.get(o).copied() ?? NO_RUN;
+        if row.len < n {
             // A pool's table grows.
             let len = m.mem.obj(o).len;
             let n = if n <= len { len } else { n.next_power_of_two() };
-            row.of.resize(usize::from(n), CLEAR)
+            self.shadows.resize(&mut row, usize::from(n), CLEAR);
+            self.rows.insert(o, row);
         };
         row
     }
@@ -91,19 +93,18 @@ impl State {
         let (was, is) = (CLEAR, None);
         for i in 0..n {
             let k = first + usize::from(i);
-            let x = row.of[k];
+            let x = self.shadows.at(row)[k];
             if let Some(is) = is {
                 if x.like(was) {
-                    row.of[k] = is;
+                    self.shadows.at_mut(row)[k] = is;
                     continue
                 }
             };
             let y = self.met(m, At { slot: a.slot + i, ..a }, x, now, writes);
-            row.of[k] = y;
+            self.shadows.at_mut(row)[k] = y;
             was = x;
             is = if y.others.is_none() { Some(y) } else { None }
-        };
-        self.rows.insert(a.obj, row);
+        }
     }
 
     // The shadow of slot `a`, which was `x`, once the running strand reads or writes it at `now`.
@@ -132,7 +133,7 @@ impl State {
         // What a strand knows of another's reads it may keep from a third (`release_to`), so each
         // strand's own is kept.
         let l = x.others ?? self.list();
-        let list = &mut self.lists[usize::from(l)];
+        let list = &mut self.lists[l];
         list.retain(|t| t.strand != now.strand);
         list.push(now);
         Shadow { others: Some(l), ..x }
@@ -147,7 +148,7 @@ impl State {
 
 pub handler Race(mut st: &mut State) for Watch with outer: Watch, Alloc, Panic, Throw<Stopped> {
     fallible fn begun(m, o) {
-        self.st.rows.remove(o);
+        if let Some(r) = self.st.rows.remove(o) { self.st.shadows.give_back(r) };
         outer.begun(m, o)
     }
     fallible fn read(m, a, n, by) {

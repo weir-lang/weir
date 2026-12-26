@@ -12,7 +12,7 @@ use interp::arith::{Scalar};
 use interp::code::{Builtin};
 use interp::lanes;
 use interp::machine::{Machine, Next};
-use interp::memory::{Is};
+use interp::memory::{Is, Store};
 use interp::number::{Sort, wrapped};
 use interp::place;
 use interp::place::{viewed};
@@ -41,8 +41,8 @@ pub fn span(m: &mut Machine, v: Value) -> Span with Watching {
 
 // As `span`, of a view to write through.
 pub fn span_mut(m: &mut Machine, v: Value) -> Span with Watching {
-    if let Value::View(_, _, by) = v {
-        if !m.ways.of(by).write { ill("a write through a shared view") }
+    if let Value::View(_, _, by) = v && !m.ways.of(by).write {
+        ill("a write through a shared view")
     };
     span(m, v)
 }
@@ -59,7 +59,7 @@ impl Span {
     }
 
     // A view of it, borrowed now.
-    pub fn lend(self, m: &mut Machine, write: Bool) -> Value with Alloc, Panic, Watch {
+    pub fn lend(self, m: &mut Machine, write: Bool) -> Value with Panic, Watch {
         let v = Value::View(self.at, self.len, borrow(m, self.zone, write));
         lent(m, v, self.zone.by);
         m.mem.obj_mut(self.at.obj).lent = true;
@@ -70,7 +70,7 @@ impl Span {
 // The bytes `s` names, onto `out`.
 pub fn read(m: &mut Machine, s: Span, out: &mut Buf<u8>) with Watching {
     if s.len == 0 { return };
-    m.pay(u64::from(s.len) / 512);
+    m.pay_for(usize::from(s.len), Store::Bytes);
     Watch.read(m, s.at, s.len, s.zone.by);
     if !m.mem.view(s.at.obj, s.at.slot, s.len, out) { unset(m, s.at) }
 }
@@ -84,15 +84,19 @@ pub fn unset(m: &Machine, a: At) -> ! with Stepping {
 // Writes `b` over the first of what `s` names.
 pub fn write(m: &mut Machine, s: Span, b: &[u8]) with Watching {
     if b.is_empty() { return };
-    m.pay(u64::try_from(b.len() / 512) ?? 0);
+    m.pay_for(b.len(), Store::Bytes);
     m.mem.tick();
     Watch.write(m, s.at, u32::try_from(b.len()) ?? s.len, s.zone.by);
     m.mem.fill(s.at, b)
 }
 
 // A view of the static bytes `t`.
-pub fn written(m: &mut Machine, t: TextId) -> Value with Alloc, Panic {
-    let o = m.mem.fixed_bytes(t);
+pub fn written(m: &mut Machine, t: TextId) -> Value with Alloc, Panic, Watch {
+    let o = m.mem.fixed(t) ?? {
+        let o = m.mem.fix(t);
+        begun(m, o);
+        o
+    };
     let n = m.mem.obj(o).len;
     Value::View(o.at(0), n, m.ways.plain(false))
 }
@@ -224,7 +228,7 @@ fn view(m: &mut Machine, b: Builtin, o: View, args: &Buf<Value>, caps: &Buf<Valu
             let i = place(args[1]);
             let n = m.text(t).len();
             match i {
-                Some(i) if usize::from(i) < n => u8_of(m.text(t)[usize::from(i)]),
+                Some(i) if usize::from(i) < n => u8_of(m.text(t)[i]),
                 _ => return trap(m, b, caps, args[1], u32::try_from(n) ?? u32::MAX),
             }
         },
@@ -307,7 +311,7 @@ fn word(m: &mut Machine, b: Builtin, o: Word, args: &Buf<Value>, caps: &Buf<Valu
         let t = str(args[0]);
         let len = u32::try_from(m.text(t).len()) ?? u32::MAX;
         if len < at || len - at < n { return misused(m, b, caps, why) };
-        got.extend_from_slice(&m.text(t)[usize::from(at)..usize::from(at + n)])
+        got.extend_from_slice(&m.text(t)[at..at + n])
     } else {
         let s = span(m, args[0]);
         if s.len < at || s.len - at < n { return misused(m, b, caps, why) };
@@ -345,10 +349,7 @@ pub fn images(b: &[u8], sort: Sort, big: Bool, out: &mut Buf<Scalar>) with Alloc
 pub fn taken(m: &mut Machine, v: Value, out: &mut Buf<u8>) with Watching {
     match v {
         Value::Str(t) => out.extend_from_slice(m.text(t)),
-        _ => {
-            let s = span(m, v);
-            read(m, s, out)
-        },
+        _ => { read(m, span(m, v), out) },
     }
 }
 

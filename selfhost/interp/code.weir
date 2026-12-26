@@ -21,6 +21,7 @@ use elab::name::{Name, Names};
 use interp::texts::{Texts};
 use interp::value::{TextId, Value};
 use table::{List, Row, Span, rows};
+use token::{IntTy};
 
 // Register `.0` of the running activation's window.
 pub struct Reg(pub u32): forget copy;
@@ -136,6 +137,8 @@ pub struct Proc: forget copy {
     pub placed: Bool,
     pub signed: Option<Row<Signed>>,
     pub named: Span<Named>,
+    // Whether it is std's or the prelude's code.
+    pub library: Bool,
 }
 
 // The local that a register is from op `from` of its proc up to `to`, by its name.
@@ -327,6 +330,17 @@ pub struct ParAt: forget copy {
     pub op: Name,
 }
 
+// `r.alloc` or `r.free` of the owner that the local in `owner` is or borrows. It is active where a
+// `with r { … }` encloses it: by that name, or by another the owner had, whose region one of `around`
+// keeps the number of.
+pub struct OwnerCap: forget copy {
+    pub to: Reg,
+    pub owner: Reg,
+    pub which: RegionCap,
+    pub active: Bool,
+    pub around: Span<Reg>,
+}
+
 pub struct Invoke: forget copy {
     pub callee: Reg,
     pub to: Reg,
@@ -362,6 +376,8 @@ pub struct Builtin: forget copy {
     pub makes: Span<ShapeId>,
     // The device operation that its last operands are of.
     pub asks: Option<Row<Builtin>>,
+    // The integer a conversion of integers, `from` or `wrap`, gives; `None` of that: an `Int`.
+    pub turns: Option<Option<IntTy>> = None,
     // The symbol `fn_addr` is given, in `Code::symbols`.
     pub symbol: Option<u32> = None,
     // Every capability in scope, the innermost first, for one that ends a value.
@@ -422,8 +438,8 @@ pub enum Op: forget copy {
     // Stores `.1`, which takes what was there.
     Store(PlaceId, Reg),
     Lend(Reg, Mutability, PlaceId),
-    // The value of a register as its written type has it: a number at its width.
-    Fit(Reg, TyId),
+    // The number in a register at the width of its written type; `None`: `Int`'s.
+    Fit(Reg, Option<IntTy>),
     // A local that is borrowed or captured moves into storage of its own.
     Settle(Reg, TextId),
     // The scope of `.1` locals from `.0` on ends.
@@ -468,9 +484,7 @@ pub enum Op: forget copy {
     Callee(Reg, Reg),
     Return,
     Event(Reg),
-    // `r.alloc` or `r.free` of the owner local `.1` is or borrows; `true`: where `with r { … }`
-    // encloses it.
-    OwnerCap(Reg, Reg, RegionCap, Bool),
+    OwnerCap(Row<OwnerCap>),
     // Panics where a handle on the way there is stale (R-GenCheck clause 7).
     Fresh(Row<Fresh>),
     With(Row<With>),
@@ -501,8 +515,8 @@ pub enum Op: forget copy {
     // The continuation in local `.1` is to be driven once the scopes around are over, from `.0`, so
     // it is not yet.
     Driven(Reg, Reg),
-    // `with r { … }` begins, `r` the local `.0`.
-    Activate(Reg),
+    // `with r { … }` begins, `r` the local `.0`, whose region `.1` keeps the number of.
+    Activate(Reg, Reg),
     Discard(Reg, Name),
     Forget(Reg, Name),
     Destroy(Row<Destroy>),
@@ -523,6 +537,8 @@ pub enum Op: forget copy {
     Bytes(Reg, TextId),
     // A canonical installation that takes itself: a run is too deep before it is made.
     Endless,
+    // The extern so named starts, which no constant's evaluation calls (R-Comptime clause 5).
+    Foreign(TextId),
     // What is no well-formed Core W, and what is not compiled yet, met only where they are reached.
     Ill(TextId),
     Later(TextId),
@@ -577,6 +593,13 @@ pub struct Stored: forget copy {
     pub thread: Bool,
 }
 
+// Where an op is: its line, and the place of the expression begun last before it and after the op
+// before; 0 where none was.
+pub struct Told: forget copy {
+    pub line: u32,
+    pub begun: u32,
+}
+
 // Where a run starts: `main`, how many arguments it asks for, and the effects it is given.
 pub struct Entry: forget copy {
     pub proc: ProcId,
@@ -621,11 +644,8 @@ pub struct Code {
     pub procs: Table<ProcId, Proc>,
     pub marks: Buf<Mark>,
     pub ops: Buf<Op>,
-    // The line of each op.
-    pub lines: Buf<u32>,
-    // The place of the expression begun last before each op and after the op before it; 0 where none
-    // was.
-    pub begun: Buf<u32>,
+    // Where each is.
+    pub told: Buf<Told>,
     pub named: Buf<Named>,
     pub lits: Table<Row<Value>, Value>,
     // The text the program writes and what its constants made.
@@ -654,6 +674,7 @@ pub struct Code {
     pub arms: Buf<Pc>,
     pub lambdas: Table<Row<Lambda>, Lambda>,
     pub pars: Table<Row<ParAt>, ParAt>,
+    pub owner_caps: Table<Row<OwnerCap>, OwnerCap>,
     pub moved: Buf<Moved>,
     pub regs: Buf<Reg>,
     pub tys: Buf<TyId>,
@@ -690,8 +711,7 @@ impl Code {
             procs: Table::new(),
             marks: Buf::new(),
             ops: Buf::new(),
-            lines: Buf::new(),
-            begun: Buf::new(),
+            told: Buf::new(),
             named: Buf::new(),
             lits: Table::new(),
             texts: Texts::new(),
@@ -714,6 +734,7 @@ impl Code {
             arms: Buf::new(),
             lambdas: Table::new(),
             pars: Table::new(),
+            owner_caps: Table::new(),
             moved: Buf::new(),
             regs: Buf::new(),
             tys: Buf::new(),
@@ -735,6 +756,11 @@ impl Code {
 
     pub fn text(&self, t: TextId) -> &[u8] with Panic {
         self.texts.get(t)
+    }
+
+    // The line of op `at`.
+    pub fn line(&self, at: u32) -> u32 with Panic {
+        self.told[usize::from(at)].line
     }
 
     pub fn proc(&self, p: ProcId) -> &Proc with Panic {

@@ -10,6 +10,7 @@ use elab::name::{Name};
 use interp::code::{Driver, Op, Pc, RESULT, Reg};
 use interp::code::{Waste, With};
 use interp::compile::call;
+use interp::compile::call::{miscount};
 use interp::compile::cx::{Around, Bind, Cx, Leave, count};
 use interp::compile::expr::{consumed, ended, expr, fit, known, operand, operands, parts};
 use interp::compile::identity;
@@ -47,8 +48,7 @@ pub fn block(cc: &mut Cx, b: &Block, want: Option<TyId>, to: Reg) -> TyId with A
                     if written == ERROR { got } else { written }
                 };
                 cc.here.line = was;
-                let n = cc.name(&l.name);
-                local(cc, n, r, ty)
+                local(cc, cc.name(&l.name), r, ty)
             },
             Stmt::Expr(e) => {
                 let r = cc.temp();
@@ -173,8 +173,7 @@ pub fn counted(cc: &mut Cx, l: &ast::ForExpr, to: Reg) -> TyId with Alloc, Panic
     let x = cc.temp();
     let again = cc.emit(Op::Next(state, x, Pc(0), l.inclusive));
     let scope = cc.here.seen.len();
-    let n = cc.name(&l.var);
-    local(cc, n, x, ty);
+    local(cc, cc.name(&l.var), x, ty);
     wasted(cc, &l.body, Waste::LoopBody);
     ends(cc, x);
     cc.emit(Op::Jump(again));
@@ -260,8 +259,8 @@ pub fn leaves(cc: &mut Cx, l: &Option<String>, x: &Option<Box<Expr>>, again: Boo
     let label = cc.label(l);
     let found: Option<(Reg, u32)> = None;
     for a in &cc.here.around {
-        if let Around::Loop { label: own, to, id, .. } = *a {
-            if label.is_none() || own == label { found = Some((to, id)) }
+        if let Around::Loop { label: own, to, id, .. } = *a && (label.is_none() || own == label) {
+            found = Some((to, id))
         }
     };
     let Some((to, id)) = found else {
@@ -287,8 +286,7 @@ pub fn returned(cc: &mut Cx, x: &Option<Box<Expr>>) -> TyId with Alloc, Panic {
     match x {
         Some(x) => {
             cc.here.tail = cc.here.hand.is_some();
-            let got = expr(cc, x, Some(ret), RESULT);
-            fit(cc, RESULT, ret, got)
+            fit(cc, RESULT, ret, expr(cc, x, Some(ret), RESULT))
         },
         None => cc.lit(RESULT, Value::Unit),
     };
@@ -318,9 +316,14 @@ pub fn installed(cc: &mut Cx, w: &ast::WithExpr, want: Option<TyId>, to: Reg) ->
         return cc.ill(f"no handler `{w.handler}`")
     };
     let decl = cc.decls.prog.handler(h);
-    if decl.caps.count() != w.caps.len() || decl.fields.count() != w.args.len() {
-        return cc.ill(f"`{w.handler}` is given other operands than it takes")
-    };
+    let miscounted = miscount(
+        &w.handler,
+        &[
+            ("capabilities", decl.caps.count(), w.caps.len()),
+            ("fields", decl.fields.count(), w.args.len()),
+        ],
+    );
+    if let Some(what) = &miscounted { return cc.ill(what) };
     let args = cc.written_all(&w.targs);
     let at = shape::handler(cc, h, args);
     if decl.serves.is_some() && cc.out.handler(at).serves.is_none() {
@@ -367,10 +370,12 @@ pub fn activated(cc: &mut Cx, a: &ast::ActivateExpr, want: Option<TyId>, to: Reg
         return cc.ill(f"`{a.region}` is not a region owner in scope")
     };
     // The owner is met here, whatever the block takes from it.
-    cc.emit(Op::Activate(r));
-    cc.bind(n, Bind::Active);
+    let is = cc.temp();
+    cc.emit(Op::Activate(r, is));
+    cc.bind(n, Bind::Active(Some(is)));
     let ty = block(cc, &a.body, want, to);
     cc.here.seen.pop();
+    cc.free(is);
     ty
 }
 

@@ -1,13 +1,13 @@
 // The `frozen-referent` monitor (docs/core.md §8.23): a shared borrow is used after what it froze was
 // written. Each slot keeps the clock of its last write; a use is judged by the age of the borrow
 // that froze the slot, which a walk hands to its events as one borrow (interp::way).
-use std::buf::{Buf};
-use std::clone::{Clone, DeriveClone};
+use std::clone::{Clone};
 use std::id::{IdMap};
 use std::string::{String};
 use interp::called;
 use interp::code::{Code};
 use interp::memory::{Is};
+use interp::spare::{NO_RUN, Run, Runs};
 use interp::machine::{Machine};
 use interp::value::{Access, At, ObjId, Value};
 use interp::watch::{Watch};
@@ -16,42 +16,46 @@ use interp::way;
 
 // When the slots of an object were last written, and any slot in it, those of what it holds in
 // place included.
-struct Stamps {
-    slots: Buf<u32>,
+struct Stamps: forget copy {
+    slots: Run,
     inside: u32,
 }
 
 pub struct State {
     stamps: IdMap<ObjId, Stamps>,
+    clocks: Runs<u32>,
     pub late: Option<Hit>,
 }
 
-impl Clone for Stamps {
-    fn clone(&self) -> Stamps with Alloc {
-        Stamps { slots: Buf::from_slice(&self.slots), inside: self.inside }
+impl Clone for State {
+    fn clone(&self) -> State with Alloc {
+        let to = State {
+            stamps: IdMap::new(),
+            clocks: self.clocks.copied(),
+            late: self.late.clone(),
+        };
+        to.stamps.copy_from(&self.stamps);
+        to
     }
 }
 
-impl Clone for State = DeriveClone;
-
 impl State {
     pub fn new() -> State with Alloc {
-        State { stamps: IdMap::new(), late: None }
+        State { stamps: IdMap::new(), clocks: Runs::new(), late: None }
     }
 
     // About how many values a copy of it moves.
     pub fn size(&self) -> usize {
-        let n: usize = 0;
-        for (_, s) in &self.stamps { n +|= 1 +| s.slots.len() / 4 };
-        n
+        self.clocks.len() / 8
     }
 
     // Whether one of the slots `a..a + n` was written after `since`.
     fn written_since(&self, a: At, n: u32, since: u32) -> Bool with Panic {
         let Some(s) = self.stamps.get(a.obj) else { return false };
         if s.inside <= since { return false };
-        let (lo, hi) = (usize::from(a.slot).min(s.slots.len()), usize::from(a.slot + n));
-        s.slots[lo..hi.min(s.slots.len()).max(lo)].iter().any(|t| since < *t)
+        let slots = self.clocks.at(s.slots);
+        let (lo, hi) = (usize::from(a.slot).min(slots.len()), usize::from(a.slot + n));
+        slots[lo..hi.min(slots.len()).max(lo)].iter().any(|t| since < *t)
     }
 
     // Slots `a..a + n` are used through `by`: those written since it froze them are a hit.
@@ -107,14 +111,16 @@ impl State {
     fn written(&mut self, m: &Machine, a: At, n: u32) with Alloc, Panic {
         let now = m.mem.clock;
         let len = usize::from(a.slot + n);
-        let s = self.of(a.obj);
-        if s.slots.len() < len { s.slots.resize(len, 0) };
-        s.slots[usize::from(a.slot)..len].fill(now);
+        let s = self.stamps.get(a.obj).copied() ?? CLEAR;
+        if usize::from(s.slots.len) < len { self.clocks.resize(&mut s.slots, len, 0) };
+        self.clocks.at_mut(s.slots)[usize::from(a.slot)..len].fill(now);
         s.inside = now;
+        self.stamps.insert(a.obj, s);
         let o = a.obj;
         while let Some(at) = m.mem.home(o) {
             o = at.obj;
-            self.of(o).inside = now
+            let s = self.stamps.get(o).copied() ?? CLEAR;
+            self.stamps.insert(o, Stamps { inside: now, ..s });
         };
         // A constant's storage is frozen for the whole run (W-Const clause 7).
         if self.late.is_none() && m.mem.obj(o).is is Is::Static {
@@ -123,22 +129,25 @@ impl State {
         }
     }
 
-    fn of(&mut self, o: ObjId) -> &{self} mut Stamps with Alloc, Panic {
-        if !self.stamps.contains_key(o) {
-            self.stamps.insert(o, Stamps { slots: Buf::new(), inside: 0 });
-        };
-        self.stamps.get_mut(o).expect("just put in")
+    // Nothing of the object in row `o` was written yet.
+    fn forgets(&mut self, o: ObjId) with Alloc, Panic {
+        if let Some(s) = self.stamps.get(o).copied() {
+            self.clocks.give_back(s.slots);
+            self.stamps.insert(o, CLEAR);
+        }
     }
 }
 
-pub handler Frozen(mut state: &mut State) for Watch with Watch, Alloc, Panic {
+const CLEAR: Stamps = Stamps { slots: NO_RUN, inside: 0 };
+
+pub handler Frozen(state: &mut State) for Watch with Watch, Alloc, Panic {
     fallible fn begun(m, o) {
-        self.state.stamps.remove(o);
+        self.state.forgets(o);
         Watch.begun(m, o)
     }
     // The next object of its row may be a constant's bytes, which are not told to begin.
     fallible fn ended(m, o) {
-        self.state.stamps.remove(o);
+        self.state.forgets(o);
         Watch.ended(m, o)
     }
     fallible fn read(m, a, n, by) {

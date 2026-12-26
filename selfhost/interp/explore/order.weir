@@ -19,11 +19,13 @@ pub enum Next {
 
 pub effect Order {
     // A path answered `made`, the first `given` of them as told.
-    fallible fn went(made: Buf<Answer>, given: usize);
-    fallible fn next() -> Next;
+    fn went(made: Buf<Answer>, given: usize);
+    fn next() -> Next;
+    // Where they go by their deviations, how many each path that has not run takes at least.
+    fn level() -> Option<usize>;
     // Adds to `to` the paths that `next` is sure to answer next, whatever those before them do, `most`
     // of them at most.
-    fallible fn ahead(most: usize, to: &mut Buf<Buf<Bool>>);
+    fn ahead(most: usize, to: &mut Buf<Buf<Bool>>);
 }
 
 // The answers `made`, and the rarer one after them.
@@ -42,11 +44,13 @@ struct Child: forget copy {
 
 // Those that deviate least go first, and among them the ones met first: a queue for each number of
 // deviations.
-pub handler Fewest(mut runs: Buf<Buf<Answer>>, mut levels: Buf<Deque<Child>>) for Order with
-    Alloc,
-    Panic,
-{
-    fallible fn went(made, given) {
+pub handler Fewest(
+    mut runs: Buf<Buf<Answer>>,
+    mut levels: Buf<Deque<Child>>,
+    // That of the path `next` answered last.
+    mut at: usize,
+) for Order with Alloc, Panic {
+    fn went(made, given) {
         // Past what it was told a path only goes the ordinary way.
         let so_far = deviations(&made[..given]);
         let run = self.runs.len();
@@ -58,16 +62,20 @@ pub handler Fewest(mut runs: Buf<Buf<Answer>>, mut levels: Buf<Deque<Child>>) fo
         };
         self.runs.push(made)
     }
-    fallible fn next() {
-        for level in &mut self.levels {
+    fn next() {
+        for level in &mut self.levels, n in 0usize.. {
             if let Some(Child { run, at }) = level.pop_front() {
+                self.at = n;
                 return Next::Path(turned(&self.runs[run][..at]))
             }
         };
         Next::Done
     }
+    fn level() {
+        Some(self.at)
+    }
     // A path leaves none that deviates less than it does, and those that deviate as much go last.
-    fallible fn ahead(most, to) {
+    fn ahead(most, to) {
         let Some(level) = self.levels.iter().find(|l| !l.is_empty()) else { return };
         for &Child { run, at } in level.iter().take(most) { to.push(turned(&self.runs[run][..at])) }
     }
@@ -113,13 +121,16 @@ struct Draws {
 }
 
 pub handler Drawn(mut d: Draws) for Order with Alloc, Panic {
-    fallible fn went(made, given) {
+    fn went(made, given) {
         if given == 0 { self.d.begin(&made) } else { self.d.keep(&made, given) }
     }
-    fallible fn next() {
+    fn next() {
         self.d.next()
     }
-    fallible fn ahead(most, to) {
+    fn level() {
+        None
+    }
+    fn ahead(most, to) {
         for p in self.d.waiting.iter().take(most) { to.push(p.clone()) }
     }
 }
@@ -295,7 +306,7 @@ fn walked(a: usize, n: usize) -> String with Alloc, Order, Panic {
 
 #[test]
 fn each_path_runs_once_the_least_deviating_first() with Alloc, Panic {
-    let fewest = with Fewest(Buf::new(), Buf::new()) { walked(2, 99) };
+    let fewest = with Fewest(Buf::new(), Buf::new(), 0) { walked(2, 99) };
     assert_eq(fewest, String::from_str("(none);0;1;0,1;0,2;0,2,3;0,1,2;0,1,2,3;"))
 }
 

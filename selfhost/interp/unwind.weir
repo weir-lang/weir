@@ -26,7 +26,7 @@ pub fn down(m: &mut Machine, u: Unwind) with Watching, Choose, World {
     match f.on {
         On::Guard(at) => {
             let row = m.wait(u);
-            m.pop();
+            m.leave_top();
             m.push(On::Cleanup(row), f.floor);
             Watch.noted(m, Noted::Guards(at));
             m.pc = at.0;
@@ -35,7 +35,7 @@ pub fn down(m: &mut Machine, u: Unwind) with Watching, Choose, World {
         On::Cleanup(n) | On::Down(n) => out_of_cleanup(m, u, n),
         On::With(i, how) => leaves(m, i, how, u),
         On::Body(i) => {
-            m.pop();
+            m.leave_top();
             if i == u.to && !(u.why is Why::Exit) { handler::caught(m, i, u.why) }
         },
         On::Base(i, n) => task::ended(m, i, n, Mode::Down(u)),
@@ -43,7 +43,7 @@ pub fn down(m: &mut Machine, u: Unwind) with Watching, Choose, World {
         On::Call => {
             let of = c.proc(m.acts.at(f.act).proc);
             call::left(m);
-            m.pop();
+            m.leave_top();
             if of.what is What::Extern(_, false) {
                 violation(
                     Monitor::ForeignUnwind,
@@ -55,7 +55,7 @@ pub fn down(m: &mut Machine, u: Unwind) with Watching, Choose, World {
             let kind = call::clause_kind(m);
             let op = c.proc(m.acts.at(f.act).proc).name;
             call::left(m);
-            m.pop();
+            m.leave_top();
             if excl { m.insts.at_mut(i).loan = false };
             if kind is Some(Terminal) {
                 let what = f"terminal clause `{c.names.text(op)}` propagated abort `{u.why.name(c)}`";
@@ -63,7 +63,7 @@ pub fn down(m: &mut Machine, u: Unwind) with Watching, Choose, World {
             }
         },
         On::Finally(i) => {
-            m.pop();
+            m.leave_top();
             m.insts.at_mut(i).finalised = true
         },
         On::Glue(o) => violation(
@@ -71,14 +71,14 @@ pub fn down(m: &mut Machine, u: Unwind) with Watching, Choose, World {
             f"abort `{u.why.name(c)}` escaped the drop glue of `{m.mem.called(o)}`",
         ),
         On::Shield | On::Within(_) => {
-            m.pop();
+            m.leave_top();
         },
         On::Again => ill("an abort out of code an allocator runs for an owner"),
         On::Rest(whose, n) => rest::left(m, whose, n, u),
         On::Resumed(k) => suspend::left(m, k),
         On::Branch(_) => halt(f"abort `{u.why.name(c)}` escaped a `par` branch"),
         On::Join(_) => {
-            m.pop();
+            m.leave_top();
         },
     }
 }
@@ -105,7 +105,7 @@ fn leaves(m: &mut Machine, i: InstId, how: Leaving, u: Unwind) with Watching {
             let row = m.wait(u);
             m.push_bare(On::Down(row));
             if !own::dropped_as(m, v, As::What("with value")) { return };
-            m.pop();
+            m.leave_top();
             m.leave(Leaving::Down(row))
         },
         Leaving::Out => {
@@ -147,7 +147,7 @@ fn swept(m: &mut Machine, f: Frame, u: Unwind) -> Bool with Watching {
         let row = m.wait(u);
         m.push(On::Down(row), Reg(act.regs));
         if !end_local(m, v, by) { return false };
-        m.pop();
+        m.leave_top();
         m.regs[at] = Value::Void
     };
     true

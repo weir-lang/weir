@@ -11,7 +11,7 @@ use elab::name;
 use elab::name::{Name};
 use interp::block;
 use interp::called;
-use interp::code::{Builtin, Fresh, Lambda, Layout, New, Reg, aligned};
+use interp::code::{Builtin, Fresh, Lambda, Layout, New, OwnerCap, Reg, aligned};
 use interp::destroy;
 use interp::handler;
 use interp::machine::{Closure, Family, Inst, Machine, Next, Of, On};
@@ -45,6 +45,11 @@ pub fn named_owner(m: &Machine, r: Reg) -> AreaId with Stepping {
     owner_in(m, m.reg(r)) ?? ill(f"`{called::local(m, r)}` is not a region owner")
 }
 
+// The number of region `a`, as `Op::Activate` keeps it.
+pub fn number(a: AreaId) -> Value {
+    Value::count(u64::from(a.0))
+}
+
 fn owner_in(m: &Machine, v: Value) -> Option<AreaId> with Stepping {
     let v = v;
     loop {
@@ -60,10 +65,14 @@ fn owner_in(m: &Machine, v: Value) -> Option<AreaId> with Stepping {
     }
 }
 
-// The capability `r.alloc` or `r.free` of the owner that the local in `r` is or borrows; one not
-// `active` stands where no `with r` encloses it.
-pub fn cap(m: &mut Machine, r: Reg, which: RegionCap, active: Bool) -> Value with Stepping {
-    let a = named_owner(m, r);
+// The capability that `x` names.
+pub fn cap(m: &mut Machine, x: OwnerCap) -> Value with Stepping {
+    let which = x.which;
+    let a = named_owner(m, x.owner);
+    let active = x.active
+        || rows(&m.code.regs, x.around).iter().any(
+            |r| if let Value::Num(_, n) = m.reg(*r) { n == u64::from(a.0) } else { false },
+        );
     let k = match (which, active) {
         (Alloc, true) => 0,
         (Alloc, false) => 1,
@@ -100,10 +109,8 @@ pub fn backing(m: &Machine, b: Builtin, caps: &Buf<Value>) -> InstId with Steppi
         let what = f"`{b.op.name()}` backed by an inactive `Alloc` handler";
         violation(Monitor::Ambient, what)
     };
-    if let Of::Owner(a) = inst.of {
-        if m.regions.is_released(a) {
-            violation(Monitor::RegionLiveness, f"`{b.op.name()}` backed by a released region")
-        }
+    if let Of::Owner(a) = inst.of && m.regions.is_released(a) {
+        violation(Monitor::RegionLiveness, f"`{b.op.name()}` backed by a released region")
     };
     i
 }
@@ -120,8 +127,7 @@ pub fn new(m: &mut Machine, n: New) -> Next with Watching {
         },
         None => m.take(n.from),
     };
-    let l = block::layout(m, v);
-    storage::ask(m, i, l, Then::Boxed(Is::Box, v), n.scope)
+    storage::ask(m, i, block::layout(m, v), Then::Boxed(Is::Box, v), n.scope)
 }
 
 // `v` in the box or cell that `is` says, whose storage is `l`.
@@ -182,7 +188,7 @@ pub fn with_boxes(m: &Machine, f: Value) -> Buf<Value> with Alloc, Panic {
     for &v in m.kept(m.closures.at(id).env) {
         let Value::Local(o) = v else { continue };
         let v = m.mem.get(o.at(0));
-        if let Value::Box(b) = v { if m.mem.obj(b).is is Is::Dyn { out.push(v) } }
+        if let Value::Box(b) = v && m.mem.obj(b).is is Is::Dyn { out.push(v) }
     };
     out
 }
@@ -297,10 +303,7 @@ fn handles(
     };
     let slot = |o: ObjId| Found { spot: Spot::At(o.at(0)), zone: OPEN.past_handle() };
     match g {
-        New => {
-            let a = pool(m, args[0]);
-            storage::ask_node(m, a, args[1], b.scope)
-        },
+        New => { storage::ask_node(m, pool(m, args[0]), args[1], b.scope) },
         Get => {
             told(m, args[0], false);
             let Some(o) = named(m, args[0], "read") else { return missed(m, "stale", None) };
@@ -491,8 +494,7 @@ pub fn reclaim(m: &mut Machine, o: ObjId, supply: &[Value]) -> Option<Bool> with
     if m.regions.is_owner(row.area) { return Some(true) };
     let i = freeing(m, supply, row.area)?;
     let l = row.placed ?? ill("a box on no storage");
-    let mem = block::unplace(m, l);
-    Some(storage::given_back(m, i, mem))
+    Some(storage::given_back(m, i, block::unplace(m, l)))
 }
 
 // The first of `supply` that frees storage of `a`.
@@ -532,7 +534,7 @@ pub fn release(m: &mut Machine, a: AreaId) -> Bool with Watching {
         let mem = block::unplace(m, l);
         m.push_bare(On::Again);
         if !storage::given_back(m, i, mem) { return false };
-        m.pop();
+        m.leave_top();
     };
     true
 }

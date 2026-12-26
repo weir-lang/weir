@@ -17,8 +17,9 @@ use check::decl::{EffectAt};
 use elab::name::{Name};
 use interp::code::{Code, Constant, HandlerAt, Lambda, Pc, ProcId, RESULT, Reg};
 use interp::code;
-use interp::memory::{Memory};
-use interp::spare::{Spare};
+use interp::memory;
+use interp::memory::{Memory, Store};
+use interp::spare::{Spare, map_of, rows_of};
 use interp::state::destroy;
 use interp::state::device;
 use interp::state::pause;
@@ -111,6 +112,8 @@ pub struct Frame: forget copy {
     pub to: Reg,
     // The registers from here on are what its code, and that of the frames above, fills.
     pub floor: Reg,
+    // Whether what runs in it is held to a limit (interp::watch::row).
+    pub extent: Bool = false,
 }
 
 // What a capability is of.
@@ -261,6 +264,8 @@ pub struct Machine {
     acts_free: Buf<ActId>,
     pub frames: Table<FrameId, Frame>,
     frames_free: Buf<FrameId>,
+    // Empty ones, for what an op hands on.
+    lists: Buf<Buf<Value>>,
     pub insts: Table<InstId, Inst>,
     pub conts: Table<ContId, Captured>,
     pub closures: Table<ClosureId, Closure>,
@@ -274,6 +279,8 @@ pub struct Machine {
     pub pc: u32,
     pub base: u32,
     pub depth: u32,
+    // How many frames there are, of any stack, that are an extent.
+    pub extents: u32,
     pub fuel: u64,
     // The run rests between two steps once it has less than this left, for a copy to be made of it.
     pub rests: u64,
@@ -300,6 +307,46 @@ pub struct Machine {
     pub sync: sync::State,
     pub device: device::State,
     pub pauses: pause::State,
+}
+
+// What a run is between two of its steps, apart from the code it runs.
+pub struct Rested {
+    mem: memory::Rested,
+    ways: Ways,
+    regs: Buf<Value>,
+    windows: Spare,
+    acts: Table<ActId, Act>,
+    acts_free: Buf<ActId>,
+    frames: Table<FrameId, Frame>,
+    frames_free: Buf<FrameId>,
+    insts: Table<InstId, Inst>,
+    conts: Table<ContId, Captured>,
+    closures: Table<ClosureId, Closure>,
+    held: Buf<Value>,
+    pending: Table<Row<Unwind>, Unwind>,
+    mode: Mode,
+    top: Option<FrameId>,
+    ops: u32,
+    pc: u32,
+    base: u32,
+    depth: u32,
+    extents: u32,
+    fuel: u64,
+    line: u32,
+    begun: u32,
+    out: Out,
+    start: usize,
+    constant: Option<Row<Constant>>,
+    statics: IdMap<Row<Constant>, ObjId>,
+    lens: HashMap<u32, ObjId>,
+    stores: statics::State,
+    ends: destroy::State,
+    regions: region::State,
+    chunks: chunk::State,
+    tasks: task::State,
+    sync: sync::State,
+    device: device::State,
+    pauses: pause::State,
 }
 
 impl Clone for Out = DeriveClone;
@@ -331,38 +378,85 @@ impl Iterator for Below {
 }
 
 impl Machine {
-    // Becomes a copy of `o`, a machine of the same code.
-    pub fn becomes(&mut self, o: &Machine) with Alloc, Panic {
+    // What it is now, which a machine of the same code may become again.
+    pub fn rested(&self) -> Rested with Alloc, Panic {
         // Each field is named, so that none is left out.
-        let Machine { code: _, mem, ways, regs, windows, acts, acts_free, frames, frames_free, insts, conts, closures, held, pending, mode, top, ops, pc, base, depth, fuel, rests, line, begun, out, start, constant, statics, lens, stores, ends, regions, chunks, tasks, sync, device, pauses } = o;
+        let Machine { code: _, lists: _, mem, ways, regs, windows, acts, acts_free, frames, frames_free, insts, conts, closures, held, pending, mode, top, ops, pc, base, depth, extents, fuel, rests: _, line, begun, out, start, constant, statics, lens, stores, ends, regions, chunks, tasks, sync, device, pauses } = self;
+        Rested {
+            mem: mem.rested(),
+            ways: ways.copied(),
+            regs: Buf::from_slice(&regs[..]),
+            windows: windows.clone(),
+            acts: rows_of(acts),
+            acts_free: Buf::from_slice(acts_free),
+            frames: rows_of(frames),
+            frames_free: Buf::from_slice(frames_free),
+            insts: rows_of(insts),
+            conts: rows_of(conts),
+            closures: rows_of(closures),
+            held: Buf::from_slice(held),
+            pending: rows_of(pending),
+            mode: *mode,
+            top: *top,
+            ops: *ops,
+            pc: *pc,
+            base: *base,
+            depth: *depth,
+            extents: *extents,
+            fuel: *fuel,
+            line: *line,
+            begun: *begun,
+            out: out.clone(),
+            start: *start,
+            constant: *constant,
+            statics: map_of(statics),
+            lens: lens.clone(),
+            stores: stores.clone(),
+            ends: ends.clone(),
+            regions: regions.clone(),
+            chunks: chunks.clone(),
+            tasks: tasks.clone(),
+            sync: sync.clone(),
+            device: device.clone(),
+            pauses: pauses.clone(),
+        }
+    }
+
+    // Goes on from `o`, which a run of the same code was.
+    pub fn becomes(&mut self, o: &Rested) with Alloc, Panic {
+        let Rested { mem, ways, regs, windows, acts, acts_free, frames, frames_free, insts, conts, closures, held, pending, mode, top, ops, pc, base, depth, extents, fuel, line, begun, out, start, constant, statics, lens, stores, ends, regions, chunks, tasks, sync, device, pauses } = o;
         self.mem.becomes(mem);
-        self.ways.becomes(ways);
+        self.ways = ways.copied();
         self.regs.clear();
         self.regs.extend_from_slice(&regs[..]);
         self.windows = windows.clone();
-        self.acts = acts.clone();
-        self.acts_free = acts_free.clone();
-        self.frames = frames.clone();
-        self.frames_free = frames_free.clone();
-        self.insts = insts.clone();
-        self.conts = conts.clone();
-        self.closures = closures.clone();
-        self.held = held.clone();
-        self.pending = pending.clone();
+        self.acts.copy_from(acts);
+        self.acts_free.clear();
+        self.acts_free.extend_from_slice(acts_free);
+        self.frames.copy_from(frames);
+        self.frames_free.clear();
+        self.frames_free.extend_from_slice(frames_free);
+        self.insts.copy_from(insts);
+        self.conts.copy_from(conts);
+        self.closures.copy_from(closures);
+        self.held.clear();
+        self.held.extend_from_slice(held);
+        self.pending.copy_from(pending);
         self.mode = *mode;
         self.top = *top;
         self.ops = *ops;
         self.pc = *pc;
         self.base = *base;
         self.depth = *depth;
+        self.extents = *extents;
         self.fuel = *fuel;
-        self.rests = *rests;
+        self.rests = 0;
         self.line = *line;
         self.begun = *begun;
         self.out = out.clone();
         self.start = *start;
         self.constant = *constant;
-        self.statics = statics.clone();
+        self.statics.copy_from(statics);
         self.lens = lens.clone();
         self.stores = stores.clone();
         self.ends = ends.clone();
@@ -377,7 +471,7 @@ impl Machine {
     pub fn new(c: &Code, fuel: u64) -> Machine with Alloc, Panic {
         Machine {
             code: c,
-            mem: Memory::new(&c.texts, &c.shown),
+            mem: Memory::new(c),
             ways: Ways::new(),
             regs: Buf::new(),
             windows: Spare::new(),
@@ -385,6 +479,7 @@ impl Machine {
             acts_free: Buf::new(),
             frames: Table::new(),
             frames_free: Buf::new(),
+            lists: Buf::new(),
             insts: Table::new(),
             conts: Table::new(),
             closures: Table::new(),
@@ -396,6 +491,7 @@ impl Machine {
             pc: 0,
             base: 0,
             depth: 0,
+            extents: 0,
             fuel,
             rests: 0,
             line: 0,
@@ -422,11 +518,11 @@ impl Machine {
     }
 
     pub fn reg(&self, r: Reg) -> Value with Panic {
-        self.regs[usize::from(self.base + r.0)]
+        self.regs[self.base + r.0]
     }
 
     pub fn set(&mut self, r: Reg, v: Value) with Panic {
-        self.regs[usize::from(self.base + r.0)] = v
+        self.regs[self.base + r.0] = v
     }
 
     // What temporary `r` holds, which leaves it.
@@ -435,10 +531,28 @@ impl Machine {
         replace(&mut self.regs[i], Value::Void)
     }
 
+    // An empty list for values, one given back before where there is any.
+    pub fn list(&mut self) -> Buf<Value> with Alloc {
+        self.lists.pop() ?? Buf::new()
+    }
+
+    pub fn give_back(&mut self, vs: Buf<Value>) with Alloc {
+        vs.clear();
+        self.lists.push(vs)
+    }
+
+    // Puts the `n` registers from `r` on, which leave them, onto `out`.
+    pub fn take_onto(&mut self, r: Reg, n: u32, out: &mut Buf<Value>) with Alloc, Panic {
+        let at = usize::from(self.base + r.0);
+        let from = &mut self.regs[at..at + usize::from(n)];
+        out.extend_from_slice(from);
+        from.fill(Value::Void)
+    }
+
     // The `n` registers from `r` on, which leave them.
     pub fn take_all(&mut self, r: Reg, n: u32) -> Buf<Value> with Alloc, Panic {
         let out: Buf<Value> = Buf::new();
-        for i in 0..n { out.push(self.take(r.after(i))) };
+        self.take_onto(r, n, &mut out);
         out
     }
 
@@ -449,10 +563,27 @@ impl Machine {
         }
     }
 
+    // The activation of the running code.
+    pub fn act_now(&self) -> ActId with Stepping {
+        match self.top {
+            Some(f) => self.frames.at(f).act,
+            None => ill("a stack ends too soon"),
+        }
+    }
+
     // Pays `n` steps.
     pub fn pay(&mut self, n: u64) with Throw<Stopped> {
         if self.fuel < n { throw(Stopped::Limit(Limit::Fuel)) };
         self.fuel -= n
+    }
+
+    // Pays for `n` slots, or bytes in storage of bytes, that a step makes or copies.
+    pub fn pay_for(&mut self, n: usize, store: Store) with Throw<Stopped> {
+        let units = match store {
+            Slots => n / 512,
+            Bytes => n / 8192,
+        };
+        self.pay(units.wrap::<u64>())
     }
 
     // The value that comes back to the running code goes to `r`.
@@ -462,7 +593,7 @@ impl Machine {
 
     // A frame of the running activation, on top.
     pub fn push(&mut self, on: On, floor: Reg) -> FrameId with Stepping {
-        let act = self.frame().act;
+        let act = self.act_now();
         self.acts.at_mut(act).frames += 1;
         self.push_of(act, on, floor)
     }
@@ -471,7 +602,8 @@ impl Machine {
         if DEEPEST <= self.depth { throw(Stopped::Limit(Limit::Depth)) };
         self.depth += 1;
         self.hold();
-        let row = Frame { below: self.top, act, on, pc: self.pc, to: RESULT, floor };
+        let extent = on is On::Within(_);
+        let row = Frame { below: self.top, act, on, pc: self.pc, to: RESULT, floor, extent };
         let f = self.frame_of(row);
         self.top = Some(f);
         f
@@ -526,6 +658,7 @@ impl Machine {
     }
 
     fn frame_of(&mut self, row: Frame) -> FrameId with Alloc, Panic {
+        if row.extent { self.extents += 1 };
         let Some(f) = self.frames_free.pop() else { return self.frames.push(row) };
         *self.frames.at_mut(f) = row;
         f
@@ -555,7 +688,7 @@ impl Machine {
 
     // A frame of the running activation, on top, which has no registers of its own to end.
     pub fn push_bare(&mut self, on: On) -> FrameId with Stepping {
-        let floor = Reg(self.acts.at(self.frame().act).regs);
+        let floor = Reg(self.acts.at(self.act_now()).regs);
         self.push(on, floor)
     }
 
@@ -565,17 +698,27 @@ impl Machine {
         let row = self.code.proc(p);
         let base = self.window(row.regs);
         let act = Act { proc: p, ops: row.ops.at, base, regs: row.regs, frames: 1, closure: None };
-        let a = self.act(act);
-        self.push_of(a, on, row.first);
+        self.push_of(self.act(act), on, row.first);
         self.ops = row.ops.at;
         self.base = base;
-        self.pc = 0
+        self.pc = 0;
+        if row.limit.is_some() { self.limited() }
+    }
+
+    // What runs in the top frame is held to a limit.
+    pub fn limited(&mut self) with Panic {
+        let Some(f) = self.top else { return };
+        let f = self.frames.at_mut(f);
+        if !f.extent {
+            f.extent = true;
+            self.extents += 1
+        }
     }
 
     // `n` registers in a row that hold nothing; the first.
     fn window(&mut self, n: u32) -> u32 with Alloc, Panic {
         let n = usize::from(n);
-        if n <= SMALL { if let Some(at) = self.windows.take(n) { return at } };
+        if n <= SMALL && let Some(at) = self.windows.take(n) { return at };
         let at = u32::try_from(self.regs.len()).expect("fewer than 2^32 registers");
         self.regs.resize(self.regs.len() + n, Value::Void);
         at
@@ -594,7 +737,7 @@ impl Machine {
         let base = self.window(act.regs);
         for i in 0..act.regs {
             let at = usize::from(act.base + i);
-            self.regs[usize::from(base + i)] = self.regs[at];
+            self.regs[base + i] = self.regs[at];
             if from.0 <= i { self.regs[at] = Value::Void }
         };
         self.act(Act { base, frames: 0, ..act })
@@ -602,41 +745,46 @@ impl Machine {
 
     // Frame `f` is of activation `to` from now on.
     pub fn hand(&mut self, f: FrameId, to: ActId) with Panic {
-        let was = replace(&mut self.frames.at_mut(f).act, to);
-        self.acts.at_mut(was).frames -= 1;
+        self.acts.at_mut(replace(&mut self.frames.at_mut(f).act, to)).frames -= 1;
         self.acts.at_mut(to).frames += 1
     }
 
     // Takes the top frame off; the machine is where the one below goes on.
     pub fn pop(&mut self) -> Frame with Stepping {
+        let was = self.frame();
+        self.leave_top();
+        was
+    }
+
+    // The same, of a frame that nothing more is asked of.
+    pub fn leave_top(&mut self) with Stepping {
         let Some(f) = self.top else { ill("a stack ends too soon") };
-        let was = *self.frames.at(f);
-        self.top = was.below;
+        self.top = self.frames.at(f).below;
         self.depth -= 1;
         self.drop_frame(f);
-        self.focus();
-        was
+        self.focus()
     }
 
     // Frame `f`, off every stack, is no more, nor its activation if it was its last.
     pub fn drop_frame(&mut self, f: FrameId) with Alloc, Panic {
-        let a = self.frames.at(f).act;
+        let Frame { act: a, extent, .. } = *self.frames.at(f);
+        if extent { self.extents -= 1 };
         self.frames_free.push(f);
         let act = self.acts.at_mut(a);
         act.frames -= 1;
         if act.frames != 0 { return };
-        let act = *act;
-        let n = usize::from(act.regs);
-        for i in 0..n { self.regs[usize::from(act.base) + i] = Value::Void };
-        if n <= SMALL { self.windows.give(n, act.base) };
+        let (n, base) = (usize::from(act.regs), act.base);
+        let at = usize::from(base);
+        self.regs[at..at + n].fill(Value::Void);
+        if n <= SMALL { self.windows.give(n, base) };
         self.acts_free.push(a)
     }
 
     // Goes on where the top frame's code does.
     pub fn focus(&mut self) with Panic {
         let Some(f) = self.top else { return };
-        let f = *self.frames.at(f);
-        let act = *self.acts.at(f.act);
+        let f = self.frames.at(f);
+        let act = self.acts.at(f.act);
         self.ops = act.ops;
         self.base = act.base;
         self.pc = f.pc
@@ -663,6 +811,11 @@ impl Machine {
     // Keeps `vs` for a row of the machine's tables.
     pub fn keep(&mut self, vs: &[Value]) -> Span<Value> with Alloc, Panic {
         put(&mut self.held, vs)
+    }
+
+    // The list of none that the values pushed on `held` next go on.
+    pub fn held_from(&self) -> Span<Value> with Panic {
+        Span { at: u32::try_from(self.held.len()).expect("fewer than 2^32 values"), len: 0 }
     }
 
     pub fn kept(&self, s: Span<Value>) -> &[Value] with Panic {

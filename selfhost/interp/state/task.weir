@@ -187,6 +187,9 @@ pub struct State {
     // Every thread there was; the row of the running one is stale.
     pub threads: Table<u32, Thread>,
     pub now: u32,
+    // How many of them are `Wait::Ready`, and the others that wait for something.
+    pub ready: usize,
+    pub waits: Buf<u32>,
     // Whether the running one went on because its sleep was over.
     pub slept: Bool,
     pub pars: Table<Row<Par>, Par>,
@@ -209,6 +212,8 @@ impl State {
             loads: Table::new(),
             threads: Table::new(),
             now: 0,
+            ready: 0,
+            waits: Buf::new(),
             slept: false,
             pars: Table::new(),
             worker: 0,
@@ -226,6 +231,23 @@ impl State {
             line: 0,
         });
         s
+    }
+
+    // Thread `j` waits for `w` from now on.
+    pub fn waits_for(&mut self, j: u32, w: Wait) with Alloc, Panic {
+        let was = replace(&mut self.threads.at_mut(j).wait, w);
+        match was {
+            Running | Done => (),
+            Ready => self.ready -= 1,
+            _ => if let Some(i) = self.waits.iter().position(|x| *x == j) {
+                let _ = self.waits.swap_remove(i);
+            },
+        };
+        match w {
+            Running | Done => (),
+            Ready => self.ready += 1,
+            _ => self.waits.push(j),
+        }
     }
 
     // The number of a worker nothing ran on yet.

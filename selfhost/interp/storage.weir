@@ -93,10 +93,7 @@ pub fn ask(m: &mut Machine, i: InstId, l: Layout, then: Then, scope: Span<Reg>) 
     let own = inst.of is Of::Owner(_);
     let n = m.regions.asked(Ask { layout: l, then, area, own, scope });
     match inst.of {
-        Of::Root => {
-            let v = block::root(m, area, l);
-            got(m, n, v)
-        },
+        Of::Root => { got(m, n, block::root(m, area, l)) },
         Of::Owner(a) => bump(m, a, n),
         Of::Handler(h) => {
             let v = block::wanted(m, l);
@@ -116,8 +113,7 @@ pub fn ask_owner(m: &mut Machine, a: AreaId, l: Layout, then: Then, scope: Span<
 
 // A node of pool `a` for `v`.
 pub fn ask_node(m: &mut Machine, a: AreaId, v: Value, scope: Span<Reg>) -> Next with Watching {
-    let l = block::layout(m, v);
-    ask_owner(m, a, l, Then::Node(v), scope)
+    ask_owner(m, a, block::layout(m, v), Then::Node(v), scope)
 }
 
 // Gives `mem` back through `i`; the value is then `after`.
@@ -215,22 +211,17 @@ fn bump(m: &mut Machine, a: AreaId, n: u32) -> Next with Watching {
     if m.regions.area(a).class is Some(RegionClass::Pool) {
         return ask(m, backing, l, Then::Pooled { owner: a, after: n }, Span::none())
     };
-    if l.size == 0 {
-        let v = block::root(m, a, l);
-        return got(m, n, v)
-    };
+    if l.size == 0 { return got(m, n, block::root(m, a, l)) };
     let need = bumped(l.size);
     let align = l.align.max(1);
     let last = open_chunk(m, a);
-    if let Some((o, aligned)) = last {
-        if align <= aligned {
-            let base = block::address(m, o.at(0));
-            let row = m.regions.area_mut(a);
-            let at = padded(base + row.cur, align) - base;
-            if at +| need <= row.end {
-                row.cur = at + need;
-                return got(m, n, mem(o, at, l.size))
-            }
+    if let Some((o, aligned)) = last && align <= aligned {
+        let base = block::address(m, o.at(0));
+        let row = m.regions.area_mut(a);
+        let at = padded(base + row.cur, align) - base;
+        if at +| need <= row.end {
+            row.cur = at + need;
+            return got(m, n, mem(o, at, l.size))
         }
     };
     let first = padded(HEADER, align);
@@ -261,8 +252,8 @@ fn open_chunk(m: &Machine, a: AreaId) -> Option<(ObjId, u64)> with Stepping {
 
 // The lease that owner's block `o` is on.
 pub fn under(m: &Machine, o: ObjId) -> LeaseId with Stepping {
-    if let Is::Block(b) = m.mem.obj(o).is {
-        if let Over::Lease(l) = m.regions.blocks.at(b).over { return l }
+    if let Is::Block(b) = m.mem.obj(o).is && let Over::Lease(l) = m.regions.blocks.at(b).over {
+        return l
     };
     ill("an owner's block is on no storage of its backing's")
 }
@@ -353,8 +344,7 @@ fn got(m: &mut Machine, n: u32, v: Value) -> Next with Watching {
         Then::Listed(x) => region::stored_in(m, a.area, x, false),
         Then::Node(_) => ill("a pool's node is given no block"),
         Then::Chunk { owner, first, need, alone, after } => {
-            let l = placed(m, a, v);
-            let o = made_over(m, owner, l);
+            let o = made_over(m, owner, placed(m, a, v));
             let end = u64::from(m.mem.obj(o).len);
             let bumps = open_chunk(m, owner).is_some();
             let row = m.regions.area_mut(owner);
@@ -388,8 +378,7 @@ fn got(m: &mut Machine, n: u32, v: Value) -> Next with Watching {
             let (Some(was), Some(i)) = (was, row.backing) else {
                 return pooled(m, owner, node, after)
             };
-            let mem = block::unplace(m, was);
-            return give_to(m, i, mem, Then::Placed { owner, node, after })
+            return give_to(m, i, block::unplace(m, was), Then::Placed { owner, node, after })
         },
         Then::Placed { owner, node, after } => {
             own::dropped(m, v);
@@ -436,7 +425,7 @@ pub fn left(m: &mut Machine, n: u32, u: Unwind) with Watching {
     let v = match a.then {
         Then::Boxed(Is::Dyn, f) => {
             let held = region::with_boxes(m, f);
-            Value::Obj(m.mem.make(Is::Dyn, &held))
+            Value::Obj(own::stored(m, Is::Dyn, &held))
         },
         Then::Boxed(_, v) | Then::Stored { v, .. } | Then::Listed(v) => v,
         Then::Node(v) | Then::Trapped(v) => v,

@@ -9,7 +9,7 @@ use interp::bytes;
 use interp::called;
 use interp::code::{Builtin};
 use interp::machine::{Machine, Next};
-use interp::memory::{Is};
+use interp::memory::{Is, Store};
 use interp::own;
 use interp::place;
 use interp::place::{Found, Spot, follow};
@@ -26,13 +26,13 @@ const MOST: u32 = 1 << 20;
 
 // The array of `vals`, of element type `elem`.
 pub fn made(m: &mut Machine, vals: &Buf<Value>, elem: TyId) -> Value with Watching {
-    m.pay(u64::try_from(vals.len() / 32) ?? 0);
     let t = if elem == ERROR && vals.first().copied() is Some(Value::Num(IntTy::U8, _)) {
         U8
     } else {
         elem
     };
     let o = if t == U8 {
+        m.pay_for(vals.len(), Store::Bytes);
         let o = m.mem.bytes_room(Is::Array(U8), vals.len());
         for v in vals, i in 0u32.. {
             if !(v is Value::Num(IntTy::U8, _) | Value::Int(_)) {
@@ -42,6 +42,7 @@ pub fn made(m: &mut Machine, vals: &Buf<Value>, elem: TyId) -> Value with Watchi
         };
         o
     } else {
+        m.pay_for(vals.len(), Store::Slots);
         let fit: Buf<Value> = Buf::new();
         for v in vals { fit.push(fitted(m.code, *v, t)) };
         m.mem.make(Is::Array(t), &fit)
@@ -120,7 +121,7 @@ pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -
 // `n` copies of `x`.
 fn repeated(m: &mut Machine, x: Value, n: u32, elem: TyId) -> Value with Watching {
     if let Value::Num(IntTy::U8, b) = x {
-        m.pay(u64::from(n) / 512);
+        m.pay_for(usize::from(n), Store::Bytes);
         let o = m.mem.bytes_all(Is::Array(U8), usize::from(n), b.wrap::<u8>());
         begun(m, o);
         return Value::Obj(o)

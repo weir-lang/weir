@@ -30,11 +30,7 @@ pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Watching {
 
 // Calls the boxed closure `f`, the first `caps` of `vals` its capabilities (clause 12).
 pub fn apply(m: &mut Machine, f: Value, caps: u32, vals: &[Value]) with Watching {
-    let i = if usize::from(caps) <= vals.len() {
-        asked_of(m, &vals[..usize::from(caps)])
-    } else {
-        None
-    };
+    let i = if usize::from(caps) <= vals.len() { asked_of(m, &vals[..caps]) } else { None };
     let Some(i) = i else { return call::apply(m, f, vals) };
     let vals = m.keep(vals);
     ask(m, i, Start::Apply(f, vals))
@@ -43,7 +39,7 @@ pub fn apply(m: &mut Machine, f: Value, caps: u32, vals: &[Value]) with Watching
 // Runs clause `cl` of `i`, given `k`: it takes a frame above a `resume` that another clause of `i`
 // goes on after (clauses 6 and 8).
 pub fn clause(m: &mut Machine, i: InstId, cl: ClauseAt, args: &[Value], k: ContId) with Watching {
-    let from = if nests(m, i) { allocator(m, m.kept(m.inst(i).caps)) } else { None };
+    let from = allocator(m, m.kept(m.inst(i).caps)).filter(|_| nests(m, i));
     let Some(from) = from else { return handler::enter(m, i, cl, args, Some(Value::Cont(k))) };
     let args = m.keep(args);
     ask(m, from, Start::Clause(i, cl, args, k))
@@ -72,24 +68,24 @@ pub fn begun(m: &mut Machine, n: u32, mem: Value) with Watching {
             handler::enter(m, i, cl, &args, Some(Value::Cont(k)))
         },
     };
-    let act = m.frame().act;
+    let act = m.act_now();
     m.chunks.held.insert(act, Chunk { from, mem });
 }
 
 // Gives back the frame of the activation on top, if it has one: whether no code runs for it. What
 // does runs over a frame `then`.
 pub fn is_back(m: &mut Machine, then: On) -> Bool with Watching {
-    let act = m.frame().act;
+    let act = m.act_now();
     let Some(h) = m.chunks.held.remove(act) else { return true };
     m.push_bare(then);
     if !storage::given_back(m, h.from, h.mem) { return false };
-    m.pop();
+    m.leave_top();
     true
 }
 
 // The same where abort `u` leaves the activation.
 pub fn unwound(m: &mut Machine, u: Unwind) -> Bool with Watching {
-    if !m.chunks.held.contains_key(m.frame().act) { return true };
+    if !m.chunks.held.contains_key(m.act_now()) { return true };
     let row = m.wait(u);
     if is_back(m, On::Down(row)) { return true };
     m.mode = Mode::Run;
@@ -100,7 +96,7 @@ pub fn unwound(m: &mut Machine, u: Unwind) -> Bool with Watching {
 // suspend.
 fn asked_of(m: &Machine, caps: &[Value]) -> Option<InstId> with Panic {
     let i = allocator(m, caps)?;
-    for v in caps { if let Value::Cap(j) = *v { if suspends(m, j) { return Some(i) } } };
+    for v in caps { if let Value::Cap(j) = *v && suspends(m, j) { return Some(i) } };
     None
 }
 
@@ -124,7 +120,7 @@ fn suspends(m: &Machine, i: InstId) -> Bool with Panic {
     for cl in rows(&c.clauses, c.handler(h).clauses) {
         if cl.kind is Kind::Once | Kind::Linear { return true }
     };
-    for v in m.kept(inst.caps) { if let Value::Cap(j) = *v { if suspends(m, j) { return true } } };
+    for v in m.kept(inst.caps) { if let Value::Cap(j) = *v && suspends(m, j) { return true } };
     false
 }
 
@@ -145,7 +141,7 @@ fn nests(m: &Machine, i: InstId) -> Bool with Panic {
         while let Some(at) = f {
             let row = *m.frames.at(at);
             f = row.below;
-            if let On::Clause { of: j, .. } = row.on { if i == j { break } }
+            if let On::Clause { of: j, .. } = row.on && i == j { break }
         }
     };
     false

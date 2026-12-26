@@ -47,7 +47,7 @@ pub fn local(m: &Machine, r: Reg) -> Spot with Panic {
 // What `s` holds, its storage live.
 pub fn held(m: &Machine, s: Spot) -> Value with Stepping {
     match s {
-        Reg(i) => m.regs[usize::from(i)],
+        Reg(i) => m.regs[i],
         At(a) => {
             m.mem.alive(a.obj);
             m.mem.get(a)
@@ -248,8 +248,8 @@ enum Which: forget copy {
 fn part(m: &mut Machine, f: Found, w: Which, lend: Bool) -> Found with Watching {
     let f = f;
     loop {
-        if let (Spot::Run(_, n), Named(k)) = (f.spot, w) {
-            if k == name::LEN { return Found { spot: Spot::Len(n), ..f } }
+        if let (Spot::Run(_, n), Named(k)) = (f.spot, w) && k == name::LEN {
+            return Found { spot: Spot::Len(n), ..f }
         };
         let v = held(m, f.spot);
         match (v, w) {
@@ -310,8 +310,7 @@ fn slot_of(m: &Machine, o: ObjId, w: Which) -> u32 with Stepping {
 
 // Reads what is at `p`: copies what is copied, moves anything else out of it.
 pub fn load(m: &mut Machine, p: PlaceId) -> Value with Watching {
-    let f = walk(m, p, false);
-    take(m, f)
+    take(m, walk(m, p, false))
 }
 
 // Reads local `r`.
@@ -358,7 +357,7 @@ pub fn take(m: &mut Machine, f: Found) -> Value with Watching {
     if let Value::Ptr(p) = v { return Value::Ptr(p.based(m.ways.read_in(f.zone, p.by()))) };
     if copied { return own::copy(m, v) };
     match f.spot {
-        Reg(i) => m.regs[usize::from(i)] = Value::Void,
+        Reg(i) => m.regs[i] = Value::Void,
         At(a) => {
             m.mem.put(a, Value::Void);
         },
@@ -374,20 +373,19 @@ fn lent_inside(m: &Machine, v: Value) -> Bool with Panic {
 
 // Stores `v` at `p`, and answers what was there.
 pub fn store(m: &mut Machine, p: PlaceId, v: Value) -> Value with Watching {
-    let f = walk(m, p, false);
-    put(m, f, v)
+    put(m, walk(m, p, false), v)
 }
 
 // Puts `v` where `f` found, and answers what was there.
 pub fn put(m: &mut Machine, f: Found, v: Value) -> Value with Watching {
     match f.spot {
         Reg(i) => {
-            let old = m.regs[usize::from(i)];
+            let old = m.regs[i];
             let lent = lent_inside(m, old);
             m.mem.tick();
             if lent { own::told(m, old, true, None) };
             let (now, was) = own::exchanged(m, old, v);
-            m.regs[usize::from(i)] = now;
+            m.regs[i] = now;
             if lent { own::told(m, now, true, None) };
             was
         },
@@ -409,8 +407,7 @@ pub fn put(m: &mut Machine, f: Found, v: Value) -> Value with Watching {
 
 // Borrows `p`.
 pub fn lend(m: &mut Machine, how: Mutability, p: PlaceId) -> Value with Watching {
-    let f = walk(m, p, true);
-    borrowed(m, f, how)
+    borrowed(m, walk(m, p, true), how)
 }
 
 // A borrow of `n`, a view's `len`, which has no storage: all of one number share some.

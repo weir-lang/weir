@@ -84,6 +84,17 @@ fn path(c: &Code, name: Name) -> String with Alloc, Panic {
     out
 }
 
+// Function `name` as its module writes it: `Notify::notified` of `Notify__std__sync__notified`.
+pub fn item(c: &Code, name: Name) -> String with Alloc, Panic {
+    let n = c.names.text(name);
+    let (first, module) = n.split_once_str(b"__") ?? return text(c, name);
+    let out = String::from_utf8_lossy(first);
+    if first.first().is_some_and(|b| is_ascii_uppercase(*b)) {
+        if let Some((_, last)) = module.rsplit_once_str(b"__") { out.push_fmt(f"::{last}") }
+    };
+    out
+}
+
 // Whether `i` answers what a program draws of `std::rand`.
 pub fn is_draw(m: &Machine, i: InstId) -> Bool with Panic {
     m.code.names.text(m.code.effect(m.inst(i).effect)) == b"Draw__std__rand"
@@ -99,7 +110,7 @@ pub fn handler(m: &Machine, i: InstId) -> Option<Name> with Panic {
 
 // Of the running code.
 pub fn running(m: &Machine) -> Calls with Alloc, Panic {
-    let at = m.code.lines[usize::from(m.ops + m.pc.max(1) - 1)];
+    let at = m.code.line(m.ops + m.pc.max(1) - 1);
     let out = Calls::none();
     walk(m, m.stack(), Some(at), &mut out);
     out
@@ -143,10 +154,8 @@ fn walk(
                 at = None
             },
             Clause { given: k, .. } => {
-                if let What::Clause(h, op) = p.what {
-                    if !is_std(c, c.handler(h).name) {
-                        out.calls.push(Call { name: Some(clause(c, h, op)), at: here })
-                    }
+                if let What::Clause(h, op) = p.what && !is_std(c, c.handler(h).name) {
+                    out.calls.push(Call { name: Some(clause(c, h, op)), at: here })
                 };
                 at = None;
                 // Its performer waits in `k`, and under the clause is the code of the `with`.
@@ -155,7 +164,7 @@ fn walk(
             Glue(_) => at = None,
             Rest(Family::Task, n) => {
                 if let Rest::Start(Value::Fun(fun), _) = *m.tasks.rests.at(n) {
-                    let at = c.lines[usize::from(c.proc(m.closures.at(fun).proc).ops.at)];
+                    let at = c.line(c.proc(m.closures.at(fun).proc).ops.at);
                     out.calls.push(Call { name: None, at });
                     out.task = true;
                     return Err(Began {})
@@ -179,5 +188,5 @@ pub fn clause(c: &Code, h: HandlerAt, op: Name) -> String with Alloc, Panic {
 // The place of the operation after which the code of `f` goes on.
 fn stands(m: &Machine, f: Frame) -> u32 with Panic {
     let ops = m.acts.at(f.act).ops;
-    m.code.lines[usize::from(ops + f.pc.max(1) - 1)]
+    m.code.line(ops + f.pc.max(1) - 1)
 }
