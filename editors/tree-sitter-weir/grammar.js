@@ -617,7 +617,7 @@ module.exports = grammar({
 
     // `name: &out T` (R-Init).
     parameter: $ => seq(
-      field('pattern', $.identifier),
+      field('pattern', $._pattern_alt),
       ':',
       choice(
         field('type', $._type),
