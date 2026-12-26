@@ -44,6 +44,15 @@ fn scale(n: Val, size: u64) -> Val with Code {
     bin(Bin::Mul, Rep::I64, n, Val::Bits(size))
 }
 
+// The bytes a block for `n` values of `size` bytes is asked for: more than any memory has where they
+// are past what a word counts, so that no smaller block answers.
+fn wanted(n: Val, size: u64) -> Val with Code {
+    if size < 2 { return scale(n, size) };
+    const MOST: u64 = 0xffff_ffff_ffff_ffff;
+    let over = test(Test::LtU, Rep::I64, Val::Bits(MOST / size), n);
+    select(Rep::I64, over, Val::Bits(MOST), scale(n, size))
+}
+
 // The address `p`, and its bits below `align`.
 fn tagged(p: Val, align: u64) -> (Val, Val) with Panic, Code {
     let a = cast(Cast::PtrToInt, Rep::Ptr, Rep::I64, p);
@@ -60,7 +69,7 @@ fn aligned(cx: &mut Cx, idx: &Index, c: Call, i: usize, own: u64) -> u64 with Re
 
 // The region a pointer made of an address names: the one wanted, else the one around.
 fn region_of(cx: &Cx, want: Option<TyId>) -> Region with Panic {
-    if let Some(t) = want { if let Ty::Ptr(r, _) = cx.types.get(t) { return r } };
+    if let Some(t) = want && let Ty::Ptr(r, _) = cx.types.get(t) { return r };
     cx.around()
 }
 
@@ -80,7 +89,7 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
             let n = count(cx, idx, c, 0)?;
             let l = cx.layout(idx, t);
             let align = aligned(cx, idx, c, 1, l.align);
-            let p = allocate(cx, idx, caps[0], scale(n, l.size), align);
+            let p = allocate(cx, idx, caps[0], wanted(n, l.size), align);
             let ty = cx.types.of(Ty::Ptr(caps[0].region, t));
             deliver(cx, idx, ty, p, to)
         },
@@ -90,7 +99,7 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
             let m = count(cx, idx, c, 2)?;
             let l = cx.layout(idx, p.to);
             let align = aligned(cx, idx, c, 3, l.align);
-            let (old, next) = (scale(n, l.size), scale(m, l.size));
+            let (old, next) = (scale(n, l.size), wanted(m, l.size));
             match o {
                 Raw::ResizeRaw => {
                     let ok = resized(cx, idx, caps[0], p.at, old, next, align);
@@ -136,8 +145,7 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
                 Raw::PtrMut => Access::Mut,
                 _ => Access::Shared,
             };
-            let ty = cx.types.of(Ty::Borrow(a, p.to));
-            deliver(cx, idx, ty, p.at, to)
+            deliver(cx, idx, cx.types.of(Ty::Borrow(a, p.to)), p.at, to)
         },
         Raw::PtrCopy | Raw::PtrMove => {
             let from = pointer(cx, idx, c, 0)?;
@@ -213,8 +221,7 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
         Raw::PtrCast => {
             let t = type_arg(cx, idx, c, 0);
             let p = pointer(cx, idx, c, 0)?;
-            let ty = cx.types.of(Ty::Ptr(Region::Elsewhere, t));
-            deliver(cx, idx, ty, p.at, to)
+            deliver(cx, idx, cx.types.of(Ty::Ptr(Region::Elsewhere, t)), p.at, to)
         },
         Raw::FnAddr => {
             let Expr::Str(s) = idx.expr(arg_id(idx, c, 0)) else {
@@ -248,8 +255,7 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
                 },
                 (_, _) => (),
             };
-            let ty = cx.types.of(Ty::InRegion(Region::Arena, v.ty));
-            deliver(cx, idx, ty, p, to)
+            deliver(cx, idx, cx.types.of(Ty::InRegion(Region::Arena, v.ty)), p, to)
         },
         Raw::PtrAlignOffset => {
             let p = pointer(cx, idx, c, 0)?;
@@ -282,8 +288,7 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
             let (size, align) = match o {
                 Raw::LayoutNew => (count(cx, idx, c, 0)?, count(cx, idx, c, 1)?),
                 _ => {
-                    let t = type_arg(cx, idx, c, 0);
-                    let l = cx.layout(idx, t);
+                    let l = cx.layout(idx, type_arg(cx, idx, c, 0));
                     let size = match o {
                         Raw::LayoutOf => Val::Bits(l.size),
                         _ => {
@@ -304,13 +309,11 @@ fn raw_op(cx: &mut Cx, idx: &Index, o: Raw, c: Call, want: Option<TyId>, to: To)
             Out { ty, val: at }
         },
         Raw::SizeOf => {
-            let t = type_arg(cx, idx, c, 0);
-            let l: Layout = cx.layout(idx, t);
+            let l: Layout = cx.layout(idx, type_arg(cx, idx, c, 0));
             deliver(cx, idx, USIZE, Val::Bits(l.size), to)
         },
         Raw::AlignOf => {
-            let t = type_arg(cx, idx, c, 0);
-            let l: Layout = cx.layout(idx, t);
+            let l: Layout = cx.layout(idx, type_arg(cx, idx, c, 0));
             deliver(cx, idx, USIZE, Val::Bits(l.align), to)
         },
         Raw::CharFromU32 => {

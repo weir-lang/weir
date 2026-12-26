@@ -8,7 +8,7 @@ use std::buf::{Buf};
 use std::map::{HashMap};
 use std::clone::{Clone, CopyClone};
 use std::cmp::{Eq, Hash, DeriveEq, DeriveHash};
-use std::id::{BitSet, DeriveId, Id, Interner, ListInterner};
+use std::id::{BitSet, DeriveId, Id, IdMap, Interner, ListInterner};
 use std::slice;
 use ast::{Count};
 use token::{IntTy, FloatTy};
@@ -218,6 +218,22 @@ impl Hash for Read = DeriveHash;
 impl Clone for Read = CopyClone;
 impl Clone for TyId = CopyClone;
 
+// How many of its answers `subst` has at hand.
+const LATE: usize = 1024;
+
+// None of them.
+fn no_late() -> Buf<(Read, TyId)> with Alloc {
+    let none = Read { ty: TyId(u32::MAX), env: BARE };
+    let late = Buf::with_capacity(LATE);
+    late.resize(LATE, (none, none.ty));
+    late
+}
+
+// Where among them the answer for `k` is.
+fn near(k: Read) -> usize {
+    usize::from(k.ty.0 +% k.env.0 *% 97) % LATE
+}
+
 pub struct Types {
     rows: Interner<TyId, Ty>,
     lists: ListInterner<List<TyId>, TyId>,
@@ -225,10 +241,12 @@ pub struct Types {
     envs: Interner<EnvId, Env>,
     // `subst`'s answers.
     read: HashMap<Read, TyId>,
+    // Those it gave last, each at its place (`near`): a unit asks for few types, over and over.
+    late: Buf<(Read, TyId)>,
     // The lengths found, by their `const`'s number.
     lengths: HashMap<u32, u64>,
     // `names`' answers, once a pool has a number.
-    pools: HashMap<TyId, BitSet<u32>>,
+    pools: IdMap<TyId, BitSet<u32>>,
     pub numbered: Bool,
 }
 
@@ -240,8 +258,9 @@ impl Types {
             regions: ListInterner::new(),
             envs: Interner::new(),
             read: HashMap::new(),
+            late: no_late(),
             lengths: HashMap::new(),
-            pools: HashMap::new(),
+            pools: IdMap::new(),
             numbered: false,
         };
         let slice = TyId(10);
@@ -285,6 +304,7 @@ impl Types {
             regions: relisted(&self.regions),
             envs: again(&self.envs),
             read: self.read.clone(),
+            late: no_late(),
             lengths: self.lengths.clone(),
             pools: self.pools.clone(),
             numbered: self.numbered,
@@ -452,10 +472,20 @@ impl Types {
     // `t` with its parameters as `env` binds them.
     pub fn subst(&mut self, t: TyId, env: EnvId) -> TyId with Alloc, Panic {
         let key = Read { ty: t, env };
+        let at = near(key);
+        let (k, s) = self.late[at];
+        if k == key { return s };
+        let s = self.found(key);
+        self.late[at] = (key, s);
+        s
+    }
+
+    fn found(&mut self, key: Read) -> TyId with Alloc, Panic {
         if let Some(&s) = self.read.get(&key) { return s };
+        let Read { ty: t, env } = key;
         let s = match self.get(t) {
             Ty::Param(_) if env == BARE || self.env_of(env).renamed.is_some() => t,
-            Ty::Param(i) => self.tys(self.env_of(env).types)[usize::from(i)],
+            Ty::Param(i) => self.tys(self.env_of(env).types)[i],
             Ty::Named(d, r, ts) => {
                 let home = self.region(r, env);
                 let args = self.subst_list(ts, env);
@@ -534,8 +564,7 @@ impl Types {
                 let e = self.env_of(env);
                 e.ambient = Region::Arena;
                 e.home = Region::Arena;
-                let e = self.env(e);
-                let ts = self.subst_list(ts, e);
+                let ts = self.subst_list(ts, self.env(e));
                 self.of(Ty::Tracked(Stored::Written(ts)))
             },
             Ty::Tracked(Stored::Here(_)) => t,
@@ -543,8 +572,7 @@ impl Types {
                 let own = self.region(r, env);
                 let e = self.env_of(env);
                 e.home = Region::Home;
-                let e = self.env(e);
-                let ts = self.subst_list(ts, e);
+                let ts = self.subst_list(ts, self.env(e));
                 self.of(Ty::Pool(own, Stored::Written(ts)))
             },
             Ty::Pool(r, s) => self.of(Ty::Pool(self.region(r, env), s)),
@@ -600,7 +628,7 @@ impl Types {
     // Adds to `out` the pools `t` names, each by the number the unit knows it by.
     pub fn names(&mut self, t: TyId, out: &mut BitSet<u32>) with Alloc, Panic {
         if !self.numbered { return };
-        if let Some(n) = self.pools.get(&t) {
+        if let Some(n) = self.pools.get(t) {
             out.union_with(n);
             return
         };
@@ -740,6 +768,30 @@ impl Types {
                 self.in_arena(u)
             },
             Ty::Atomic(u) | Ty::Mutex(u) => self.in_arena(u),
+            _ => false,
+        }
+    }
+
+    // Whether `t`, of a declaration, names `_`.
+    pub fn names_ambient(&self, t: TyId) -> Bool with Panic {
+        let any = |l: List<TyId>| self.tys(l).iter().any(|u| self.names_ambient(*u));
+        match self.get(t) {
+            Ty::Named(_, r, ts) | Ty::Needs(_, r, ts) => r == Region::Ambient || any(ts),
+            Ty::Boxed(r, u)
+            | Ty::Ptr(r, u)
+            | Ty::InRegion(r, u)
+            | Ty::Counted(_, r, u)
+            | Ty::Dyn(r, u)
+            | Ty::Gen(r, u) => r == Region::Ambient || self.names_ambient(u),
+            Ty::Mem(r) => r == Region::Ambient,
+            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Sized(_, _, u) => {
+                self.names_ambient(u)
+            },
+            Ty::Atomic(u) | Ty::Mutex(u) | Ty::Cont(u) | Ty::Queue(u) | Ty::Slots(u) => {
+                self.names_ambient(u)
+            },
+            Ty::Sig(_, ns, ps, u) => any(ns) || any(ps) || self.names_ambient(u),
+            Ty::Fn(ps, u) => any(ps) || self.names_ambient(u),
             _ => false,
         }
     }

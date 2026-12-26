@@ -4,7 +4,7 @@
 // glue of the value's type, one function per type and handlers, and the `free` of the storage it
 // owns, through the capability in scope that serves its region.
 use std::buf::{Buf};
-use std::map::{HashMap};
+use std::id::{IdMap};
 use table;
 use table::{List, Span, rows};
 use native::types::{TyId, Ty, Region, Env, Stored, ROOT, UNIT, NEVER, NO_TYS, owned};
@@ -40,13 +40,13 @@ pub struct Dropped: forget copy {
 
 // The answers `dropped` gave.
 pub struct Drops {
-    known: HashMap<TyId, Dropped>,
+    known: IdMap<TyId, Dropped>,
     needs: Buf<CapParam>,
 }
 
 impl Drops {
     pub fn new() -> Drops with Alloc {
-        Drops { known: HashMap::new(), needs: Buf::new() }
+        Drops { known: IdMap::new(), needs: Buf::new() }
     }
 }
 
@@ -70,8 +70,7 @@ pub fn new_box(
     let l = cx.layout(idx, v.ty);
     let p = allocate_for(cx, idx, c, l.size, l.align, v, caps);
     store(cx, idx, v.ty, v.val, p);
-    let ty = cx.types.of(Ty::Boxed(c.region, v.ty));
-    deliver(cx, idx, ty, p, to)
+    deliver(cx, idx, cx.types.of(Ty::Boxed(c.region, v.ty)), p, to)
 }
 
 // `c.alloc` of the block `v` goes in: where it aborts, `v` is destroyed on `caps` (R-Edge
@@ -277,8 +276,7 @@ pub fn free_block(
     given: &[Bound],
 ) with Lowering {
     if owned(r) { return };
-    let c = answering(cx, idx, free_in(idx, r), t, given);
-    release(cx, idx, c, p, Val::Bits(size))
+    release(cx, idx, answering(cx, idx, free_in(idx, r), t, given), p, Val::Bits(size))
 }
 
 // The `Free` that gives back a block in region `r`.
@@ -320,6 +318,12 @@ fn gather(cx: &mut Cx, idx: &Index, t: TyId, g: &mut Gathered) with Refusing {
             for u in &stored(cx, t) { gather(cx, idx, *u, g) }
         },
         Ty::Named(d, home, args) => {
+            // What was found of it before, in the order it would be found again.
+            if !g.last && let Some(&Dropped { runs, needs: Some(needs) }) = cx.drops.known.get(t) {
+                g.runs |= runs;
+                for &n in rows(&cx.drops.needs, needs) { g.need(n) };
+                return
+            };
             for s in &g.seen { if *s == t { return } };
             g.seen.push(t);
             cx.layout(idx, t);
@@ -340,11 +344,11 @@ fn gather(cx: &mut Cx, idx: &Index, t: TyId, g: &mut Gathered) with Refusing {
             };
             for v in 0..idx.data(d).variants.len {
                 for i in 0..idx.variant(d, v).fields.len {
-                    let f = cx.layouts.part(idx, &mut cx.types, t, v, i).ty;
+                    let f = cx.layouts.part(t, v, i).ty;
                     gather(cx, idx, f, g);
                     // The block destroys the values it keeps behind raw pointers itself.
-                    if own.is_some() {
-                        if let Ty::Ptr(_, u) = cx.types.get(f) { gather(cx, idx, u, g) }
+                    if own.is_some() && let Ty::Ptr(_, u) = cx.types.get(f) {
+                        gather(cx, idx, u, g)
                     }
                 }
             }
@@ -360,7 +364,7 @@ pub fn dropped(cx: &mut Cx, idx: &Index, t: TyId) -> Dropped with Refusing {
     if cx.types.get(t) is Ty::Tracked(Stored::Here(_)) | Ty::Pool(_, Stored::Here(_)) {
         return Dropped { runs: true, needs: None }
     };
-    if let Some(&d) = cx.drops.known.get(&t) { return d };
+    if let Some(&d) = cx.drops.known.get(t) { return d };
     let g = Gathered::new(false);
     gather(cx, idx, t, &mut g);
     let needs = if g.grows { None } else { Some(table::put(&mut cx.drops.needs, &g.needs)) };
@@ -409,8 +413,10 @@ fn one_of(cx: &mut Cx, idx: &Index, n: CapParam, given: &[Bound]) -> Option<Boun
     let (again, other) = (false, false);
     // An arena's own `free` does nothing, whichever arena's it is.
     let frees = idle(idx, n);
+    // What a glue was given for any region is one of a region's only where nothing else is.
+    let known = given.iter().any(|b| !cx.is_loose(*b) && may_answer(cx, idx, *b, n));
     for b in given {
-        if !may_answer(cx, idx, *b, n) { continue };
+        if known && cx.is_loose(*b) || !may_answer(cx, idx, *b, n) { continue };
         match found {
             None => found = Some(*b),
             Some(f) => {
@@ -443,10 +449,14 @@ fn own(r: Region) -> Bool {
 fn answering(cx: &mut Cx, idx: &Index, n: CapParam, t: TyId, given: &[Bound]) -> Bound with
     Refusing,
 {
-    if names_arena(cx, n) || own(n.region) {
-        if let Some(b) = one_of(cx, idx, n, given) { return b }
+    if (names_arena(cx, n) || own(n.region)) && let Some(b) = one_of(cx, idx, n, given) {
+        return b
     };
-    for b in given { if answers(idx, *b, n) { return *b } };
+    // In a glue, what it was given for a need of that kind before what it was given for another.
+    let any = n.region == Region::Ambient;
+    for own in [true, false] {
+        for b in given { if (cx.is_loose(*b) == any) == own && answers(idx, *b, n) { return *b } }
+    };
     for b in &cx.here.outer { if answers(idx, *b, n) { return *b } };
     // A handler whose arguments left its regions open.
     if let Some(b) = one_of(cx, idx, n, given) { return b };
@@ -551,23 +561,20 @@ pub fn glue(cx: &mut Cx, idx: &Index, t: TyId, caps: List<Cap>, m: &mut Mir) wit
         let p = Val::Param(0);
         // One that owns its home, in storage that names it nowhere, is at home in it.
         let t = owned_by(cx, idx, VarId(0), t, p);
-        if let Ty::Named(_, r, _) = cx.types.get(t) {
-            if r != home {
-                let e = cx.types.env_of(cx.here.env);
-                cx.here.env = cx.types.env(Env { ambient: r, home: r, ..e })
-            }
+        if let Ty::Named(_, r, _) = cx.types.get(t) && r != home {
+            let e = cx.types.env_of(cx.here.env);
+            cx.here.env = cx.types.env(Env { ambient: r, home: r, ..e })
         };
         let env = cx.here.env;
         if let Some(g) = decl.drop {
             cx.bind(VarId(0), Local { ty: t, at: p, closure: None });
             for q in rows(&idx.cap_params, g.caps), i in 0u32.. {
-                let n = homed(cx, *q, env);
-                let b = own_cap(cx, idx, n, t, &given);
+                let b = own_cap(cx, idx, homed(cx, *q, env), t, &given);
                 cx.bind_cap(CapVar(i), b)
             };
             for i in 0..idx.variant(d, 0).fields.len {
                 cx.layout(idx, t);
-                let f = cx.layouts.part(idx, &mut cx.types, t, 0, i);
+                let f = cx.layouts.part(t, 0, i);
                 let kept = if dropped(cx, idx, f.ty).runs {
                     let s = Val::Slot(slot(1, 1));
                     put(Do::Store(Rep::I8, Val::Bits(1), s, 1));
@@ -592,12 +599,12 @@ pub fn glue(cx: &mut Cx, idx: &Index, t: TyId, caps: List<Cap>, m: &mut Mir) wit
 }
 
 // The capabilities glue of needs `needs` is given, their words its parameters past the value's
-// address. One needed for any region serves its own.
+// address: those needed for any region first, each serving its own, for the parts that need any.
 fn glue_caps(cx: &mut Cx, idx: &Index, needs: &Buf<CapParam>, caps: List<Cap>) -> Buf<Bound> with
     Alloc,
     Panic,
 {
-    let out: Buf<Bound> = Buf::new();
+    let (out, exact): (Buf<Bound>, Buf<Bound>) = (Buf::new(), Buf::new());
     let at = 1u32;
     for n in needs, i in 0.. {
         let cap = cx.insts.caps_of(caps)[i];
@@ -607,13 +614,19 @@ fn glue_caps(cx: &mut Cx, idx: &Index, needs: &Buf<CapParam>, caps: List<Cap>) -
         } else {
             Val::Null
         };
-        let region = if n.region == Region::Ambient {
-            answer(cx, idx, cap, word).region
+        if n.region == Region::Ambient {
+            let region = answer(cx, idx, cap, word).region;
+            if word != Val::Null { cx.here.loose.push(word) };
+            out.push(Bound { cap, word, effect: n.effect, region })
         } else {
-            n.region
-        };
-        out.push(Bound { cap, word, effect: n.effect, region })
-    }
+            exact.push(Bound { cap, word, effect: n.effect, region: n.region })
+        }
+    };
+    // What serves less is there for its own need alone.
+    let least = |b: &Bound| idx.effect(b.effect.effect).includes.len;
+    out.sort_by_key(least);
+    exact.sort_by_key(least);
+    out.append(&mut exact);
     out
 }
 
@@ -665,7 +678,7 @@ fn parts(cx: &mut Cx, idx: &Index, t: TyId, p: Val, given: &[Bound]) with Loweri
 fn owns(cx: &mut Cx, idx: &Index, t: TyId, v: u32) -> Bool with Refusing {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return false };
     for i in 0..idx.variant(d, v).fields.len {
-        let f = cx.layouts.part(idx, &mut cx.types, t, v, i).ty;
+        let f = cx.layouts.part(t, v, i).ty;
         if dropped(cx, idx, f).runs { return true }
     }
     false
@@ -674,9 +687,9 @@ fn owns(cx: &mut Cx, idx: &Index, t: TyId, v: u32) -> Bool with Refusing {
 fn fields(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val, given: &[Bound]) with Lowering {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return };
     for i in 0..idx.variant(d, v).fields.len {
-        let f = cx.layouts.part(idx, &mut cx.types, t, v, i);
+        let f = cx.layouts.part(t, v, i);
         if !dropped(cx, idx, f.ty).runs { continue };
-        let kept = if cx.here.whole.is_empty() { None } else { cx.here.whole[usize::from(i)] };
+        let kept = if cx.here.whole.is_empty() { None } else { cx.here.whole[i] };
         let Some(s) = kept else {
             destroy_at(cx, idx, f.ty, past(p, f.at), given);
             continue
@@ -707,9 +720,9 @@ pub fn release_held(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Lowering {
             let done = label();
             dispatch(cx, t, p, &labels[..]);
             for v in 0..n {
-                put(Do::Label(labels[usize::from(v)]));
+                put(Do::Label(labels[v]));
                 for i in 0..idx.variant(d, v).fields.len {
-                    let part = cx.layouts.part(idx, &mut cx.types, t, v, i);
+                    let part = cx.layouts.part(t, v, i);
                     release_held(cx, idx, part.ty, past(p, part.at))
                 };
                 put(Do::Jump(done))

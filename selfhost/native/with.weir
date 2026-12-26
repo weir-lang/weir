@@ -54,8 +54,7 @@ pub fn frame(cx: &mut Cx, idx: &Index, h: HandlerAt) -> Frame with Refusing {
     let (at, align) = (16u64, 8u64);
     let fields = cx.offsets.len();
     for f in rows(&idx.fields, decl.fields) {
-        let t = cx.types.subst(f.ty, i.env);
-        let l = cx.layout(idx, t);
+        let l = cx.layout(idx, cx.types.subst(f.ty, i.env));
         at = at.next_multiple_of(l.align);
         cx.offsets.push(at);
         at += l.size;
@@ -141,7 +140,7 @@ pub fn laid_from(cx: &mut Cx, idx: &Index, h: HandlerAt, n: u32, at: u64, align:
 
 pub fn clause_of(idx: &Index, h: HandlerAt, cx: &Cx, n: u32) -> Clause with Panic {
     let decl = idx.handler(cx.insts.handler_of(h).handler);
-    rows(&idx.clauses, decl.clauses)[usize::from(n)]
+    rows(&idx.clauses, decl.clauses)[n]
 }
 
 // The capability handler `h`, whose frame is `word`, answers.
@@ -151,7 +150,7 @@ pub fn answered(cx: &mut Cx, idx: &Index, h: HandlerAt, word: Val) -> Bound with
     let args = cx.types.subst_list(decl.effect.args, i.env);
     let region = match decl.serves {
         Some(c) => {
-            let from = cx.insts.caps_of(i.caps)[usize::from(c.0)];
+            let from = cx.insts.caps_of(i.caps)[c.0];
             answer(cx, idx, from, Val::Undef).region
         },
         None if carries(idx, decl.effect.effect) => Region::Own(h.0),
@@ -271,7 +270,9 @@ pub fn carries(idx: &Index, e: EffectId) -> Bool with Panic {
 
 // Binds what `c`, given for the next capability parameter `p`, says of regions.
 pub fn serve(idx: &Index, b: &mut Binds, p: CapParam, c: Bound) with Alloc, Panic {
-    if carries(idx, p.effect.effect) {
+    // What an instance answers in its own `_` is of the region that fixed that (R-Home clause 14).
+    let answers = idx.effect(p.effect.effect).ambient && c.region != Region::Elsewhere;
+    if answers || carries(idx, p.effect.effect) {
         b.region(p.region, c.region);
         b.caps.push(c.region)
     } else {
@@ -342,8 +343,7 @@ fn widest(cx: &mut Cx, idx: &Index, w: With, h: HandlerId, want: Option<TyId>, t
         let at = cx.insts.handler(idx, i, idx.text(unit));
         let word = lay(cx, idx, at, &[]);
         let known = if j.ty == NEVER { want } else { Some(j.ty) };
-        let b = answered(cx, idx, at, word);
-        let o = handled(cx, idx, w, b, known, To::At(j.at));
+        let o = handled(cx, idx, w, answered(cx, idx, at, word), known, To::At(j.at));
         j = arm(cx, idx, j, o);
         if live() { put(Do::Jump(done)) };
         if level != NONE { put(Do::Label(next)) }
@@ -429,8 +429,7 @@ fn install(
     if !args.is_empty() {
         let fr = frame(cx, idx, at);
         for i in 0..args.len() {
-            let p = past(word, cx.offsets[fr.fields + i]);
-            store(cx, idx, args[i].ty, args[i].val, p)
+            store(cx, idx, args[i].ty, args[i].val, past(word, cx.offsets[fr.fields + i]))
         };
         if let Some(n) = fr.running { put(Do::Store(Rep::Ptr, Val::Null, past(word, n), 8)) }
     };
@@ -454,7 +453,7 @@ fn handled(cx: &mut Cx, idx: &Index, w: With, b: Bound, want: Option<TyId>, to: 
     let o = block(cx, idx, w.body, want, To::At(j.at));
     j = arm(cx, idx, j, o);
     // An implicit `destroy` after the `with` finds no handler of it.
-    cx.here.caps[usize::from(w.cap.0)] = None;
+    cx.here.caps[w.cap.0] = None;
     cx.here.env = env;
     let ended = label();
     put(Do::Jump(ended));
@@ -534,8 +533,7 @@ pub fn caught(
             caps: NO_CAPS,
             fns: NO_FNS,
         };
-        let g = cx.insts.want(i);
-        invoke(cx, idx, g, &args[..], ty, To::At(at));
+        invoke(cx, idx, cx.insts.want(i), &args[..], ty, To::At(at));
         put(Do::Jump(ended))
     }
 }
@@ -566,8 +564,7 @@ pub fn ended_by(cx: &mut Cx, idx: &Index, h: HandlerAt, aborts: Bool) -> TyId wi
         let t = trial();
         let word = Val::Slot(slot(8, 8));
         let around = replace(&mut cx.here, Here::new());
-        let b = answered(cx, idx, h, word);
-        let env = op_env(cx, b);
+        let env = op_env(cx, answered(cx, idx, h, word));
         let answer = cx.types.subst(op.ret, env);
         let ret = if own { NEVER } else { answer };
         cx.enter(decl.name, i.env, c.body, ret);
@@ -685,7 +682,7 @@ pub fn state(cx: &mut Cx, idx: &Index, i: u32) -> Out with Lowering {
     let f = frame(cx, idx, h);
     let inst = cx.insts.handler_of(h);
     let decl = idx.handler(inst.handler);
-    let ty = cx.types.subst(rows(&idx.fields, decl.fields)[usize::from(i)].ty, inst.env);
+    let ty = cx.types.subst(rows(&idx.fields, decl.fields)[i].ty, inst.env);
     Out { ty, val: past(word, cx.offsets[f.fields + usize::from(i)]) }
 }
 
@@ -759,11 +756,10 @@ pub fn clause(
     let decl = idx.handler(i.handler);
     cx.here.unit = decl.name;
     let c = clause_of(idx, h, cx, n);
-    let op: OpDecl = rows(&idx.op_decls, idx.effect(decl.effect.effect).ops)[usize::from(n)];
+    let op: OpDecl = rows(&idx.op_decls, idx.effect(decl.effect.effect).ops)[n];
     let ret = match c.kind {
         Tail | Fallible => {
-            let b = answered(cx, idx, h, Val::Undef);
-            let env = op_env(cx, b);
+            let env = op_env(cx, answered(cx, idx, h, Val::Undef));
             cx.types.subst(op.ret, env)
         },
         Kind::Raise => ends.expect("a `raise` clause runs for a `with`"),
@@ -789,8 +785,7 @@ pub fn clause(
         if suspends(c.kind) {
             let at = Val::Slot(slot(8, 8));
             put(Do::Store(Rep::Ptr, Val::Param(last), at, 8));
-            let b = answered(cx, idx, h, Val::Undef);
-            let env = op_env(cx, b);
+            let env = op_env(cx, answered(cx, idx, h, Val::Undef));
             let t = cx.types.subst(op.ret, env);
             let ty = cx.types.of(Ty::Cont(t));
             cx.bind(VarId(c.params.len), Local { ty, at, closure: None });

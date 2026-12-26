@@ -28,7 +28,7 @@ impl Word {
     // Lane `k` of those `bits` wide.
     fn lane(self, k: u32, bits: u32) -> u64 with Panic {
         let at = k * bits;
-        self.0[usize::from(at / 64)] >> u64::from(at % 64) & ones(bits)
+        self.0[at / 64] >> u64::from(at % 64) & ones(bits)
     }
 
     fn put(&mut self, k: u32, bits: u32, n: u64) with Panic {
@@ -128,11 +128,6 @@ impl World {
         };
         w.bytes.resize(ROOM, JUNK);
         w.said.resize(ROOM, false);
-        for g in m.globals.iter() {
-            let at = w.take(g.room.size, g.room.align);
-            for k in 0..g.room.size { w.write(at + k, 1, 0) };
-            w.globals.push(at)
-        }
         for t in m.texts.iter() {
             let b = t.as_bytes();
             let at = w.take(u64::from(b.len()) + 9, 8);
@@ -140,6 +135,12 @@ impl World {
             for &c in b, k in 0u64.. { w.write(at + 8 + k, 1, u64::from(c)) };
             w.write(at + 8 + u64::from(b.len()), 1, 0);
             w.texts.push(at + 8)
+        }
+        // Last, for a pass may add one, and what was there is to stay where it was.
+        for g in m.globals.iter() {
+            let at = w.take(g.room.size, g.room.align);
+            for k in 0..g.room.size { w.write(at + k, 1, 0) };
+            w.globals.push(at)
         }
         for g in m.globals.iter(), n in 0.. {
             let Some(run) = g.value else { continue };
@@ -437,7 +438,7 @@ pub fn unary(o: Un, r: Rep, a: u64) -> u64 with Panic, Throw<Str> {
             while k < n && a >> u64::from(n - 1 - k) & 1 == 0 { k += 1 };
             u64::from(k)
         },
-        Un::TrailingZeros => {
+        Un::TrailingZeros | LowestOne => {
             let k = 0u32;
             while k < n && a >> u64::from(k) & 1 == 0 { k += 1 };
             u64::from(k)
@@ -683,8 +684,8 @@ impl Frame {
                 None if w.strict => throw("a register nothing wrote"),
                 None => word(u64::from(JUNK)),
             },
-            Val::Param(n) => self.args[usize::from(n)],
-            Val::Slot(s) => word(self.slots[usize::from(s.0)]),
+            Val::Param(n) => self.args[n],
+            Val::Slot(s) => word(self.slots[s.0]),
             _ => w.constant(v, r),
         }
     }

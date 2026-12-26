@@ -5,9 +5,10 @@ use std::id::{BitSet};
 use std::iter::{Range};
 use std::wire::{put_u64_le};
 use many::{Many, cut, each};
-use native::mir::{Fun, FunId, Global, Held, Imported, Means, Mir, Rep, Static, Text, Val, Whose, bytes};
+use native::mir::{Export, Fun, FunId, Inst, Global, Held, Imported, Means, Mir, Rep, Static, Text, Val, Whose, bytes};
 use machine::object::{Code, Format, Object, Reloc, Section, Sym, Wire};
 use machine::place::{Plan};
+use machine::regs::{is_vector};
 
 // How far each table's rows are from the start of `Object::syms`.
 pub struct Names: forget copy {
@@ -39,6 +40,13 @@ pub enum Outer: forget copy {
     Pointer,
 }
 
+impl Outer {
+    // Whether it runs a function.
+    pub fn calls(self) -> Bool {
+        self is Calls(_) | Pointer
+    }
+}
+
 // What the code of every function is written from.
 pub struct Work: copy {
     pub m: &Mir,
@@ -47,6 +55,16 @@ pub struct Work: copy {
     pub imports: &[Outer],
     // Whether a debugger is to find each function's frame.
     pub traced: Bool,
+    // What C calls each function by that it alone calls, by the function's row; none past the last.
+    outward: &[Option<Export>],
+}
+
+impl Work {
+    // What `Fun::outward` says of the function `f`.
+    pub fn outward(self, f: FunId) -> Option<Bool> {
+        let Some(Some(e)) = self.outward.get(usize::from(f.0)) else { return None };
+        Some(e.signed)
+    }
 }
 
 // A function no Weir says.
@@ -92,8 +110,12 @@ pub fn assembled(m: &Mir, start: Option<(FunId, Str)>, traced: Bool, apart: Bool
     let o = Object::new(Machine.format());
     o.apart = apart;
     // The rows of each table in their order, one table after another.
-    for f in m.funs.iter() {
-        o.declare(f"{m.texts.at(f.label).as_bytes()}", false);
+    let outward = alone(m);
+    for (f, d) in m.funs.enumerate() {
+        match outward.as_slice().get(usize::from(f.0)).copied() {
+            Some(Some(e)) => o.shared(m.texts.at(e.symbol).as_bytes()),
+            _ => o.declare(f"{m.texts.at(d.label).as_bytes()}", false),
+        };
     };
     let texts = o.syms.next_id().0;
     for _ in m.texts.iter() {
@@ -108,7 +130,7 @@ pub fn assembled(m: &Mir, start: Option<(FunId, Str)>, traced: Bool, apart: Bool
     for c in m.imports.iter() { imports.push(outer(m, &mut o, *c)) };
 
     let own = o.syms.next_id();
-    let (work, at) = (Work { m, names, imports: &imports, traced }, runs(m));
+    let (work, at) = (Work { m, names, imports: &imports, traced, outward: &outward }, runs(m));
     for c in &each(at.len(), |i| Machine.code(work, at[i], own)) { o.append(c) };
     if let Some((start, init)) = start {
         let main = o.shared(b"main");
@@ -116,6 +138,7 @@ pub fn assembled(m: &Mir, start: Option<(FunId, Str)>, traced: Bool, apart: Bool
         one(&mut o, m, main, Entry { start: names.fun(start), init, picks })
     };
     for &e in &m.exports {
+        if outward[usize::from(e.fun.0)].is_some() { continue };
         let s = o.shared(m.texts.at(e.symbol).as_bytes());
         let g = Exported { f: *m.funs.at(e.fun), to: names.fun(e.fun), signed: e.signed };
         one(&mut o, m, s, g)
@@ -190,6 +213,42 @@ pub fn locals<F: Fn(u32) -> (u8, i32)>(c: &mut Code, m: &Mir, f: Fun, plan: &Pla
     }
 }
 
+// What each function of `m` is called by that C alone calls, by one name, and hands everything in
+// registers: it is that name's function itself, where another would have one around it. None at all
+// where C calls nothing.
+fn alone(m: &Mir) -> Buf<Option<Export>> with Alloc, Panic {
+    let out: Buf<Option<Export>> = Buf::new();
+    if m.exports.is_empty() { return out };
+    out.resize(m.funs.len(), None);
+    let named: BitSet<FunId> = BitSet::new();
+    for &e in &m.exports {
+        let f = m.funs.at(e.fun);
+        let first = named.insert(e.fun);
+        let fits = first && !f.cited && hands_registers(f.params.of(&m.reps), f.ret);
+        out[usize::from(e.fun.0)] = if fits { Some(e) } else { None }
+    };
+    for f in m.funs.iter() {
+        for i in f.code.of(&m.code) {
+            if let Inst::Call(_, _, g, _) = *i { out[usize::from(g.0)] = None }
+        }
+    };
+    out
+}
+
+// Whether C hands over `params` in registers alone, whatever the machine, and a `ret` in one.
+fn hands_registers(params: &[Rep], ret: Option<Rep>) -> Bool {
+    let words = 0usize;
+    for &r in params {
+        if is_vector(r) { return false };
+        words +|= if r is Rep::View { 2 } else { 1 }
+    };
+    words <= 6
+        && match ret {
+            Some(r) => !is_vector(r) && !(r is Rep::View),
+            None => true,
+        }
+}
+
 // The fewest instructions a task is worth.
 const LEAST: usize = 4096;
 
@@ -239,8 +298,7 @@ pub fn starter(own: Bool) -> Object with Machine, Alloc {alloc: tail}, Panic {
     };
     let k = 0usize;
     while let Some(name) = called(k) {
-        let s = o.shared(name.as_bytes());
-        one(&mut o, &none, s, Given::Called(k));
+        one(&mut o, &none, o.shared(name.as_bytes()), Given::Called(k));
         k += 1
     }
     o

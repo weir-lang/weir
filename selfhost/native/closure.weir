@@ -37,7 +37,7 @@ pub struct Laid {
 
 // The environment of instance `i`.
 pub fn laid(cx: &mut Cx, idx: &Index, i: ClosureInst) -> Laid with Refusing {
-    let c = idx.closures[usize::from(i.closure)];
+    let c = idx.closures[i.closure];
     let e = Laid { vars: Buf::new(), words: 0, size: 0, align: 8 };
     for k in 0..usize::from(c.vars.len) {
         let ty = cx.types.tys(i.vars)[k];
@@ -74,7 +74,7 @@ fn copies(cx: &mut Cx, idx: &Index, t: TyId) -> Bool with Alloc, Panic {
             if !data.copy || cx.types.tys(args).is_empty() { return data.copy };
             for v in 0..data.variants.len {
                 for i in 0..idx.variant(d, v).fields.len {
-                    let part = cx.layouts.part(idx, &mut cx.types, t, v, i);
+                    let part = cx.layouts.part(t, v, i);
                     if !copies(cx, idx, part.ty) { return false }
                 }
             };
@@ -93,8 +93,8 @@ pub fn closure(cx: &mut Cx, idx: &Index, c: Closure, at: u32) -> Local with Lowe
     let from: Buf<Val> = Buf::new();
     for v in rows(&idx.vars, c.vars) {
         let l = cx.local(*v);
-        if let Some(f) = l.closure {
-            if !held && cx.insts.nested(f, at) >= NESTS { l = any_of(cx, idx, l, f) }
+        if let Some(f) = l.closure && !held && cx.insts.nested(f, at) >= NESTS {
+            l = any_of(cx, idx, l, f)
         };
         tys.push(l.ty);
         from.push(l.at);
@@ -245,7 +245,7 @@ impl Given {
     fn regions(&self) -> Buf<Region> with Alloc, Panic {
         let out: Buf<Region> = Buf::new();
         for i in self.l.region..self.l.region + self.l.regions {
-            out.push(self.binds.regions[usize::from(i)] ?? Region::Elsewhere)
+            out.push(self.binds.regions[i] ?? Region::Elsewhere)
         }
         out
     }
@@ -281,7 +281,7 @@ pub fn closure_body(
 ) with Alloc {alloc: tail}, Panic, Refuse {
     let i = cx.insts.closure_of(c);
     let caps = at.caps;
-    let l = idx.closures[usize::from(i.closure)];
+    let l = idx.closures[i.closure];
     let own: Buf<Region> = Buf::from_slice(cx.types.regions_of(cx.types.env_of(at.env).regions));
     let env = called(cx, idx, l, i.env, caps, &own);
     let ret = cx.types.subst(l.ret, env);
@@ -310,7 +310,7 @@ pub fn closure_body(
 // Whether a task of closure `c` that never starts has a guard to run or an arena to release.
 pub fn owes(cx: &mut Cx, idx: &Index, c: ClosureAt) -> Bool with Refusing {
     let i = cx.insts.closure_of(c);
-    let l = idx.closures[usize::from(i.closure)];
+    let l = idx.closures[i.closure];
     for m in rows(&idx.moves, l.moves) { if m.guard is Some(_) { return true } };
     for k in 0..cx.types.tys(i.vars).len() {
         let t = cx.types.tys(i.vars)[k];
@@ -325,7 +325,7 @@ pub fn moved_in(cx: &mut Cx, idx: &Index, c: ClosureAt, env: Val) -> Buf<(TyId, 
     Lowering,
 {
     let i = cx.insts.closure_of(c);
-    let l = idx.closures[usize::from(i.closure)];
+    let l = idx.closures[i.closure];
     let out: Buf<(TyId, Val)> = Buf::new();
     // A literal that moves something in is handed to no function.
     if i.any { return out };
@@ -346,7 +346,7 @@ pub fn start_guards(cx: &mut Cx, idx: &Index, c: ClosureAt, m: &mut Mir) with
     Refuse,
 {
     let i = cx.insts.closure_of(c);
-    let l = idx.closures[usize::from(i.closure)];
+    let l = idx.closures[i.closure];
     let params: Buf<Rep> = Buf::from_slice(&[Rep::Ptr]);
     take_cells(cx, &mut params);
     m.start(b"unstarted", &params, None);
@@ -370,7 +370,7 @@ pub fn start_guards(cx: &mut Cx, idx: &Index, c: ClosureAt, m: &mut Mir) with
 // Binds what the literal `of` captured, through its environment `env`.
 fn captures(cx: &mut Cx, idx: &Index, of: ClosureAt, env: Val) with Lowering {
     let i = cx.insts.closure_of(of);
-    let c = idx.closures[usize::from(i.closure)];
+    let c = idx.closures[i.closure];
     let e = laid(cx, idx, i);
     let callbacks = 0usize;
     for k in 0..usize::from(c.vars.len) {
@@ -395,8 +395,7 @@ fn captures(cx: &mut Cx, idx: &Index, of: ClosureAt, env: Val) with Lowering {
         let v: CapVar = rows(&idx.cap_vars, c.given)[k];
         let cap = cx.insts.caps_of(i.given)[k];
         let word = if cx.insts.held(cap) { load(Rep::Ptr, past(env, p), 8) } else { Val::Null };
-        let b = answer(cx, idx, cap, word);
-        cx.bind_cap(v, b);
+        cx.bind_cap(v, answer(cx, idx, cap, word));
         p += 8
     };
     if let Some(h) = i.frame {

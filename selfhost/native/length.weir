@@ -7,9 +7,9 @@
 use std::buf::{Buf};
 use builtin::{Arith, Bits, Convert, Op, Raw, View};
 use table::{List, rows};
-use native::types::{TyId, Ty, Env, EnvId, Region, ROOT, USIZE};
-use native::index::{Block, Call, Callee, Cmp, ConstId, Expr, ExprId, FnId, For, Index, LoopId, Name};
-use native::index::{Stmt};
+use native::types::{Access, TyId, Ty, Env, EnvId, Region, ROOT, USIZE};
+use native::index::{Block, Call, Callee, Cmp, ConstId, Expr, ExprId, FnId, For, Index, LoopId};
+use native::index::{Make, Match, Name, Stmt, VarId};
 use native::layout::{Layout, Layouts, int_bits};
 use native::lower::{Cx};
 use native::expr::{literal_ty, signed};
@@ -21,6 +21,8 @@ enum Known: forget copy {
     Truth(Bool),
     Number(u64, TyId),
     Text(Name),
+    // The variant, and where the payload is in `Run.made`.
+    Made(u32, u32),
 }
 
 // What leaves an expression without its value.
@@ -30,10 +32,25 @@ enum Leaving: forget copy {
     Return(Known),
 }
 
-// A body being run: its locals and what its types' parameters are.
+// A body being run: its locals and what its types' parameters are, and the fields of all that was
+// made since the first of them began.
 struct Run {
     locals: Buf<Option<Known>>,
     env: EnvId,
+    made: Buf<Known>,
+}
+
+impl Run {
+    fn new(env: EnvId) -> Run with Alloc {
+        Run { locals: Buf::new(), env, made: Buf::new() }
+    }
+
+    // `v` holds `k`.
+    fn set(&mut self, v: VarId, k: Option<Known>) with Alloc, Panic {
+        let v = usize::from(v.0);
+        while self.locals.len() <= v { self.locals.push(None) };
+        self.locals[v] = k
+    }
 }
 
 fn beyond(cx: &Cx, idx: &Index) -> ! with Panic, Refuse {
@@ -49,7 +66,7 @@ fn length(cx: &mut Cx, idx: &Index, c: ConstId) with Refusing {
     if cx.types.length(c.0).is_some() { return };
     let unit = cx.here.unit;
     cx.here.unit = idx.constant(c).name;
-    let n = number(constant(cx, idx, c)) ?? beyond(cx, idx);
+    let n = number(constant(cx, idx, &mut Buf::new(), c)) ?? beyond(cx, idx);
     cx.here.unit = unit;
     cx.types.measured(c.0, n);
     // What was laid out without it may name it.
@@ -81,7 +98,7 @@ fn settle(cx: &mut Cx, idx: &Index, t: TyId, seen: &mut Buf<TyId>) with Refusing
 
 // The number the length operand `e` is.
 pub fn length_of(cx: &mut Cx, idx: &Index, e: ExprId) -> u64 with Refusing {
-    let r = Run { locals: Buf::new(), env: cx.here.env };
+    let r = Run::new(cx.here.env);
     let Ok(k) = value(cx, idx, &mut r, e, Some(USIZE)) else { beyond(cx, idx) };
     number(k) ?? beyond(cx, idx)
 }
@@ -94,12 +111,21 @@ fn truth(k: Known) -> Option<Bool> {
     if let Truth(b) = k { Some(b) } else { None }
 }
 
-fn constant(cx: &mut Cx, idx: &Index, c: ConstId) -> Known with Refusing {
+fn constant(cx: &mut Cx, idx: &Index, made: &mut Buf<Known>, c: ConstId) -> Known with Refusing {
     let decl = idx.constant(c);
-    let r = Run { locals: Buf::new(), env: ROOT };
-    match block(cx, idx, &mut r, decl.value.block, Some(decl.ty)) {
+    body(cx, idx, made, Run::new(ROOT), decl.value.block, decl.ty)
+}
+
+// What the body `b` answers, run by `r` and beside what was `made` before.
+fn body(cx: &mut Cx, idx: &Index, made: &mut Buf<Known>, r: Run, b: Block, want: TyId) -> Known with
+    Refusing,
+{
+    swap(&mut r.made, made);
+    let k = block(cx, idx, &mut r, b, Some(want));
+    swap(&mut r.made, made);
+    match k {
         Ok(k) | Err(Return(k)) => k,
-        Err(_) => Panic.panic("a `const` leaves no loop around it"),
+        Err(_) => Panic.panic("a body leaves no loop around it"),
     }
 }
 
@@ -114,10 +140,10 @@ handler Later for Refuse -> Option<u64> {
 // The bits of the integer or truth `c` is, where the code it is written by is of those alone.
 pub fn evaluated(cx: &mut Cx, idx: &Index, c: ConstId) -> Option<u64> with Alloc, Panic {
     with Later;
-    match constant(cx, idx, c) {
+    match constant(cx, idx, &mut Buf::new(), c) {
         Number(n, _) => Some(n),
         Truth(b) => Some(if b { 1 } else { 0 }),
-        Nothing | Known::Text(_) => None,
+        Nothing | Known::Text(_) | Made(_, _) => None,
     }
 }
 
@@ -139,9 +165,7 @@ fn block(
                     Some(e) => Some(value(cx, idx, r, e, want)?),
                     None => None,
                 };
-                let v = usize::from(v.0);
-                while r.locals.len() <= v { r.locals.push(None) };
-                r.locals[v] = k
+                r.set(v, k)
             },
             Stmt::Expr(e) => {
                 value(cx, idx, r, e, None)?;
@@ -188,7 +212,7 @@ fn value(
         Expr::Int(n, Some(t)) => Number(n, cx.types.of(Ty::Fixed(t))),
         Expr::Int(n, None) => Number(n, literal_ty(cx, want)),
         Expr::Str(n) | Expr::ByteStr(n) => Known::Text(n),
-        Expr::Const(c) => constant(cx, idx, c),
+        Expr::Const(c) => constant(cx, idx, &mut r.made, c),
         Expr::Var(v) => {
             let v = usize::from(v.0);
             if r.locals.len() <= v { beyond(cx, idx) };
@@ -253,6 +277,12 @@ fn value(
             };
             return Err(Leaving::Return(k))
         },
+        Expr::Make(m) => return make(cx, idx, r, rows(&idx.makes, m)[0], want),
+        Expr::Match(m) => return chosen(cx, idx, r, rows(&idx.matches, m)[0], want),
+        // Nothing here has an address, so what is lent to be read is the value.
+        Expr::Borrow(Access::Shared, e) | Expr::Deref(e) => return value(cx, idx, r, e, None),
+        // Nor anything to give back.
+        Expr::Destroy(_, _) | Expr::Consume(_, _) | Expr::Forget(_) => Nothing,
         Expr::Call(c) => {
             let c = rows(&idx.calls, c)[0];
             match c.callee {
@@ -307,10 +337,8 @@ fn counted(cx: &mut Cx, idx: &Index, r: &mut Run, f: For) -> Result<Known, Leavi
     // A bare literal takes the type of the other bound.
     let Number(hi, t) = value(cx, idx, r, f.hi, None)? else { beyond(cx, idx) };
     let Number(at, u) = value(cx, idx, r, f.lo, Some(t))? else { beyond(cx, idx) };
-    let v = usize::from(f.var.0);
-    while r.locals.len() <= v { r.locals.push(None) };
     while below(cx, at, hi, u) || f.inclusive && at == hi {
-        r.locals[v] = Some(Number(at, u));
+        r.set(f.var, Some(Number(at, u)));
         match block(cx, idx, r, f.body, None) {
             Err(Leaving::Break(m, _)) if m.0 == f.id.0 => break,
             Err(Leaving::Continue(m)) if m.0 == f.id.0 => (),
@@ -324,6 +352,11 @@ fn counted(cx: &mut Cx, idx: &Index, r: &mut Run, f: For) -> Result<Known, Leavi
     Ok(Nothing)
 }
 
+// Of parameters that are these `types`, and nothing else.
+fn plain(types: List<TyId>) -> Env {
+    Env { types, regions: List(0), caps: List(0), ambient: Region::Heap, home: Region::Heap }
+}
+
 // A call of function `f`, its types written where it has parameters.
 fn called(cx: &mut Cx, idx: &Index, r: &mut Run, f: FnId, c: Call) -> Result<Known, Leaving> with
     Refusing,
@@ -334,24 +367,68 @@ fn called(cx: &mut Cx, idx: &Index, r: &mut Run, f: FnId, c: Call) -> Result<Kno
         None if decl.generics.types == 0 => List(0),
         None => beyond(cx, idx),
     };
-    let env = cx.types.env(Env {
-        types,
-        regions: List(0),
-        caps: List(0),
-        ambient: Region::Heap,
-        home: Region::Heap,
-    });
-    let inner = Run { locals: Buf::new(), env };
+    let env = cx.types.env(plain(types));
+    let inner = Run::new(env);
     for a in rows(&idx.args, c.args), p in rows(&idx.tys, decl.params) {
         let want = cx.types.subst(*p, env);
         let k = value(cx, idx, r, *a, Some(want))?;
         inner.locals.push(Some(k))
     };
     let ret = cx.types.subst(decl.ret, env);
-    match block(cx, idx, &mut inner, decl.body.block, Some(ret)) {
-        Ok(k) | Err(Leaving::Return(k)) => Ok(k),
-        Err(_) => Panic.panic("a function leaves no loop around its call"),
+    Ok(body(cx, idx, &mut r.made, inner, decl.body.block, ret))
+}
+
+fn make(
+    cx: &mut Cx,
+    idx: &Index,
+    r: &mut Run,
+    m: Make,
+    want: Option<TyId>,
+) -> Result<Known, Leaving> with Refusing {
+    let types = match (m.types, want) {
+        (Some(ts), _) => Some(cx.types.subst_list(ts, r.env)),
+        (None, Some(w)) => match cx.types.get(w) {
+            Ty::Named(d, _, ts) if d == m.data => Some(ts),
+            _ => None,
+        },
+        (None, None) => None,
+    };
+    let env = types.map(|ts| cx.types.env(plain(ts)));
+    let fields = idx.fields_of(m.data, m.variant);
+    let made: Buf<Known> = Buf::new();
+    made.resize(fields.len(), Nothing);
+    for f in rows(&idx.inits, m.fields) {
+        let i = usize::from(f.field);
+        let want = match env {
+            Some(env) => Some(cx.types.subst(fields[i].ty, env)),
+            None => None,
+        };
+        made[i] = value(cx, idx, r, f.value, want)?
+    };
+    let at = u32::try_from(r.made.len()) ?? beyond(cx, idx);
+    r.made.append(&mut made);
+    Ok(Made(m.variant, at))
+}
+
+fn chosen(
+    cx: &mut Cx,
+    idx: &Index,
+    r: &mut Run,
+    m: Match,
+    want: Option<TyId>,
+) -> Result<Known, Leaving> with Refusing {
+    let Made(v, at) = value(cx, idx, r, m.on, None)? else { beyond(cx, idx) };
+    for a in rows(&idx.arms, m.arms) {
+        if !rows(&idx.arm_variants, a.variants).contains(&v) { continue };
+        for b in rows(&idx.binders, a.binders), i in usize::from(at).. {
+            if let Some(b) = *b {
+                let k = r.made[i];
+                r.set(b, Some(k))
+            }
+        };
+        return value(cx, idx, r, a.body, want)
     }
+    beyond(cx, idx)
 }
 
 // The built-in `o`, on what it is of here.
@@ -400,8 +477,7 @@ fn operation(
             let seen: Buf<TyId> = Buf::new();
             settle(cx, idx, t, &mut seen);
             // Read again: a length found since is part of it.
-            let t = cx.types.subst(t, r.env);
-            let l: Layout = cx.layout(idx, t);
+            let l: Layout = cx.layout(idx, cx.types.subst(t, r.env));
             Number(if o is Op::Raw(Raw::SizeOf) { l.size } else { l.align }, USIZE)
         },
         Op::View(View::StrLen | View::Len) => {

@@ -492,6 +492,10 @@ impl Flat {
                 if !row.contains(&e) { row.push(e) }
             }
         };
+        let ambient = ops.iter().any(|o| {
+            self.types.names_ambient(o.ret)
+                || rows(&self.idx.tys, o.params).iter().any(|t| self.types.names_ambient(*t))
+        });
         let includes = put(&mut self.idx.effect_ids, &includes);
         let row = put(&mut self.idx.effect_ids, &row);
         let ops = put(&mut self.idx.op_decls, &ops);
@@ -506,15 +510,13 @@ impl Flat {
             includes,
             ops,
             row,
+            ambient,
         });
     }
 
     fn param_types(&mut self, ps: &Buf<Param>) -> Span<TyId> with Alloc, Panic {
         let mark = self.work.tys.len();
-        for p in ps {
-            let t = self.ty(&p.ty);
-            self.work.tys.push(t)
-        };
+        for p in ps { self.work.tys.push(self.ty(&p.ty)) };
         put_from(&mut self.idx.tys, &mut self.work.tys, mark)
     }
 
@@ -538,8 +540,7 @@ impl Flat {
         };
         let mark = self.work.tys.len();
         for p in ps, &own in &own {
-            let t = self.pool_ty(&p.ty, own ?? Region::Elsewhere);
-            self.work.tys.push(t);
+            self.work.tys.push(self.pool_ty(&p.ty, own ?? Region::Elsewhere));
             let v = self.bind_var(p.name.as_bytes());
             if let Some(r) = own { self.owners.push((v, r)) }
         };
@@ -571,9 +572,7 @@ impl Flat {
         let several = false;
         for p in ps {
             if pool_brand(&p.ty).is_none() { continue };
-            if let Some(os) = origins(t) {
-                if !os.iter().any(|o| starts_at(o, &p.name)) { continue }
-            };
+            if let Some(os) = origins(t) && !os.iter().any(|o| starts_at(o, &p.name)) { continue };
             several = known.is_some();
             known = Some(self.region(p.name.as_bytes()))
         };
@@ -586,8 +585,7 @@ impl Flat {
     fn bind_params(&mut self, ps: &Buf<Param>) -> Span<TyId> with Alloc, Panic {
         let mark = self.work.tys.len();
         for p in ps {
-            let t = self.ty(&p.ty);
-            self.work.tys.push(t);
+            self.work.tys.push(self.ty(&p.ty));
             self.bind_var(p.name.as_bytes());
         };
         put_from(&mut self.idx.tys, &mut self.work.tys, mark)
@@ -859,7 +857,7 @@ impl Flat {
             if s.is is Bound::Cap(_) {
                 self.caps_in.pop();
             };
-            self.scope[usize::from(s.name.0)] = s.hides
+            self.scope[s.name.0] = s.hides
         }
     }
 
@@ -992,10 +990,7 @@ impl Flat {
 
     fn tys(&mut self, ts: &Buf<ast::Ty>) -> List<TyId> with Alloc, Panic {
         let mark = self.work.tys.len();
-        for t in ts {
-            let t = self.ty(t);
-            self.work.tys.push(t)
-        };
+        for t in ts { self.work.tys.push(self.ty(t)) };
         listed(&mut self.types, &mut self.work.tys, mark)
     }
 
@@ -1063,18 +1058,9 @@ impl Flat {
             ast::Ty::Slice(u) => Ty::Slice(self.ty(u)),
             ast::Ty::Mem(r) => Ty::Mem(self.region(r.as_bytes())),
             ast::Ty::Fd => Ty::Fd,
-            ast::Ty::Array(n, u) => {
-                let u = self.ty(u);
-                self.elements(Elements::Array, n, u)
-            },
-            ast::Ty::Simd(n, l) => {
-                let u = self.lane(*l);
-                self.elements(Elements::Simd, n, u)
-            },
-            ast::Ty::Mask(n, l) => {
-                let u = self.lane(*l);
-                self.elements(Elements::Mask, n, u)
-            },
+            ast::Ty::Array(n, u) => { self.elements(Elements::Array, n, self.ty(u)) },
+            ast::Ty::Simd(n, l) => { self.elements(Elements::Simd, n, self.lane(*l)) },
+            ast::Ty::Mask(n, l) => { self.elements(Elements::Mask, n, self.lane(*l)) },
             ast::Ty::Fn(f) => {
                 let outside = self.seen.len();
                 // Each call brings its own regions, which nothing here can free in.
@@ -1188,10 +1174,7 @@ impl Flat {
 
     fn exprs(&mut self, es: &Buf<ast::Expr>) -> Span<ExprId> with Alloc, Panic {
         let mark = self.work.exprs.len();
-        for e in es {
-            let e = self.expr(e);
-            self.work.exprs.push(e)
-        };
+        for e in es { self.work.exprs.push(self.expr(e)) };
         put_from(&mut self.idx.args, &mut self.work.exprs, mark)
     }
 
@@ -1208,10 +1191,7 @@ impl Flat {
 
     fn cap_uses(&mut self, cs: &Buf<CapArg>) -> Span<CapUse> with Alloc, Panic {
         let mark = self.work.uses.len();
-        for c in cs {
-            let c = self.cap_use(c);
-            self.work.uses.push(c)
-        };
+        for c in cs { self.work.uses.push(self.cap_use(c)) };
         put_from(&mut self.idx.cap_uses, &mut self.work.uses, mark)
     }
 
@@ -1224,10 +1204,7 @@ impl Flat {
     // the innermost first (R-DropRow clause 9). A closure thereby captures the ones it may need.
     fn drop_uses(&mut self, cs: &Buf<CapArg>) -> Span<CapUse> with Alloc, Panic {
         let mark = self.work.uses.len();
-        for c in cs {
-            let c = self.cap_use(c);
-            self.work.uses.push(c)
-        };
+        for c in cs { self.work.uses.push(self.cap_use(c)) };
         self.in_scope(mark)
     }
 
@@ -1240,8 +1217,7 @@ impl Flat {
             let Bound::Cap(c) = self.seen[self.caps_in[k]].is else {
                 Panic.panic("a capability's row")
             };
-            let c = CapUse::Bound(self.capability(c));
-            self.work.uses.push(c)
+            self.work.uses.push(CapUse::Bound(self.capability(c)))
         }
         put_from(&mut self.idx.cap_uses, &mut self.work.uses, mark)
     }
@@ -1333,10 +1309,7 @@ impl Flat {
         let name = n.name.as_bytes();
         let none: Buf<ast::Expr> = Buf::new();
         let what = match &n.init {
-            NewInit::Struct(fs) => {
-                let x = self.literal(name, &n.targs, fs);
-                self.node(x)
-            },
+            NewInit::Struct(fs) => { self.node(self.literal(name, &n.targs, fs)) },
             NewInit::Variant(es) => {
                 let Some(Item::Variant(d, v)) = self.idx.item(name) else {
                     Panic.panic("a `new` of no variant")
@@ -1478,9 +1451,7 @@ impl Flat {
         let mark = usize::from(vs.at);
         let names: Buf<Name> = Buf::new();
         for v in rows(&self.idx.vars, vs) {
-            for s in &self.seen {
-                if let Bound::Var(w) = s.is { if w == *v { names.push(s.name) } }
-            }
+            for s in &self.seen { if let Bound::Var(w) = s.is && w == *v { names.push(s.name) } }
         };
         for i in 1..names.len() {
             let j = i;
@@ -1504,8 +1475,8 @@ impl Flat {
             // arguments say.
             let is: Option<Region> = None;
             for p in &c.caps, at in cap.0.. {
-                if let Some(q) = &p.region {
-                    if is.is_none() && q.as_bytes() == r.as_bytes() { is = Some(Region::Cap(at)) }
+                if let Some(q) = &p.region && is.is_none() && q.as_bytes() == r.as_bytes() {
+                    is = Some(Region::Cap(at))
                 }
             };
             if is.is_none() { self.regions += 1 };
@@ -1677,19 +1648,16 @@ impl Flat {
 
     fn field(&mut self, b: &ast::Expr, n: &[u8]) -> Expr with Alloc, Panic {
         let n = self.idx.name(n);
-        if let (ast::Expr::Var(s), Some(fs)) = (b, self.state) {
-            if s.eq_str("self") {
-                for f in rows(&self.idx.fields, fs), i in 0u32.. {
-                    if f.name == n { return Expr::State(i) }
-                }
+        if let (ast::Expr::Var(s), Some(fs)) = (b, self.state) && s.eq_str("self") {
+            for f in rows(&self.idx.fields, fs), i in 0u32.. {
+                if f.name == n { return Expr::State(i) }
             }
         };
         Expr::Field(self.expr(b), n)
     }
 
     fn boxed(&mut self, b: &ast::Block) -> Expr with Alloc, Panic {
-        let b = self.block(b);
-        Expr::Block(one(&mut self.idx.blocks, b))
+        Expr::Block(one(&mut self.idx.blocks, self.block(b)))
     }
 
     fn node(&mut self, x: Expr) -> ExprId with Alloc, Panic {
@@ -1776,10 +1744,7 @@ impl Flat {
             // A limit changes only what is accepted.
             ast::Expr::Block(b) | ast::Expr::Unsafe(b) => self.boxed(b),
             ast::Expr::Within(w) => self.boxed(&w.body),
-            ast::Expr::Shield(b) => {
-                let b = self.block(b);
-                Expr::Shield(one(&mut self.idx.blocks, b))
-            },
+            ast::Expr::Shield(b) => { Expr::Shield(one(&mut self.idx.blocks, self.block(b))) },
             ast::Expr::OnAbort(g) => {
                 let e = self.expr(&g.body);
                 let b = self.guard(&g.guard);

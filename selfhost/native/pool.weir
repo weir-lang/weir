@@ -153,10 +153,7 @@ fn reached(cx: &mut Cx, i: Inst) -> BitSet<u32> with Alloc, Panic {
             of_handler(cx, h, &mut n)
         },
         What::Glue(t) | What::Static(_, t, _) => cx.types.names(t, &mut n),
-        What::Boxed(b) => {
-            let env = cx.types.env_of(cx.boxes.written_in(b));
-            cx.types.names_of(env, &mut n)
-        },
+        What::Boxed(b) => { cx.types.names_of(cx.types.env_of(cx.boxes.written_in(b)), &mut n) },
         What::Fn(_)
         | What::Const(_)
         | What::Dispatch(_)
@@ -209,7 +206,7 @@ pub fn tabled(cx: &mut Cx, idx: &Index, params: List<TyId>, ret: TyId, given: &[
     let (at, bound): (Buf<Region>, Buf<Region>) = (Buf::new(), Buf::new());
     let (said, here): (Buf<Region>, Buf<Region>) = (Buf::new(), Buf::new());
     for t in given, k in 0.. {
-        if let Ty::Gen(r, _) = cx.types.get(*t) { if !(r is Region::Pool(_)) { unknown(cx, idx) } };
+        if let Ty::Gen(r, _) = cx.types.get(*t) && !(r is Region::Pool(_)) { unknown(cx, idx) };
         said.clear();
         here.clear();
         cx.types.places(cx.types.tys(params)[k], &mut said);
@@ -257,8 +254,7 @@ pub fn untabled(cx: &mut Cx, tys: &[TyId], table: Val) with Alloc, Panic, Code {
 pub fn boxed_env(cx: &mut Cx, idx: &Index, l: Closure, env: EnvId) -> EnvId with Alloc, Panic {
     if !idx.pooled { return env };
     let names: BitSet<u32> = BitSet::new();
-    let e = cx.types.env_of(env);
-    cx.types.names_of(e, &mut names);
+    cx.types.names_of(cx.types.env_of(env), &mut names);
     for n in names.iter() {
         if !cx.pools.handed.contains(n) { continue };
         let to = fresh(cx);
@@ -433,8 +429,8 @@ fn owner_in(cx: &mut Cx, idx: &Index, t: TyId) -> Option<u64> with Refusing {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return None };
     if !(idx.data(d).sort is Sort::Struct) || !cx.layout(idx, t).pools { return None };
     for i in 0..idx.variant(d, 0).fields.len {
-        let declared = cx.types.get(idx.fields_of(d, 0)[usize::from(i)].ty);
-        let part = cx.layouts.part(idx, &mut cx.types, t, 0, i);
+        let declared = cx.types.get(idx.fields_of(d, 0)[i].ty);
+        let part = cx.layouts.part(t, 0, i);
         match declared {
             Ty::Pool(Region::Home, _) => return Some(part.at),
             Ty::Named(_, Region::Home, _) | Ty::Array(_, _) => {
@@ -518,7 +514,7 @@ pub fn owned_by(cx: &mut Cx, idx: &Index, v: VarId, t: TyId, p: Val) -> TyId wit
     let e = cx.types.env_of(cx.here.env);
     let locals: Buf<Region> = Buf::from_slice(cx.types.regions_of(e.locals));
     while locals.len() <= usize::from(v.0) { locals.push(Region::Arena) };
-    locals[usize::from(v.0)] = r;
+    locals[v.0] = r;
     e.locals = cx.types.region_list(&locals);
     cx.here.env = cx.types.env(e);
     t
@@ -558,7 +554,7 @@ pub fn moved(cx: &mut Cx, idx: &Index, t: TyId, p: Val) with Lowering {
 fn fields_moved(cx: &mut Cx, idx: &Index, t: TyId, v: u32, p: Val) with Lowering {
     let Ty::Named(d, _, _) = cx.types.get(t) else { return };
     for i in 0..idx.variant(d, v).fields.len {
-        let part = cx.layouts.part(idx, &mut cx.types, t, v, i);
+        let part = cx.layouts.part(t, v, i);
         moved(cx, idx, part.ty, past(p, part.at))
     }
 }

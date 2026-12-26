@@ -1,6 +1,7 @@
 // The linker read back: objects drawn at random, written by `machine::elf` and linked, and each address
 // their code and data were to hold looked for in the program as the kernel loads it.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin, index};
 use std::string::{String};
 use std::test::{assert, assert_eq};
@@ -147,6 +148,8 @@ struct Image {
     file: Buf<u8>,
     loads: Buf<Load>,
     thread: Option<Load>,
+    // Where the words are that move with the program, for one that may lie anywhere.
+    moved: Option<BitSet<usize>>,
 }
 
 fn word(b: &[u8], at: usize) -> usize with Panic {
@@ -156,9 +159,10 @@ fn word(b: &[u8], at: usize) -> usize with Panic {
 impl Image {
     fn read(file: Buf<u8>) -> Image with Alloc, Panic {
         let loads: Buf<Load> = Buf::new();
-        let thread: Option<Load> = None;
+        let (thread, dynamic): (Option<Load>, Option<Load>) = (None, None);
         assert(file.starts_with(b"\x7FELF\x02\x01\x01"), "an ELF file of 64 bits");
-        assert_eq((load_le::<u16>(&file, 16), load_le::<u16>(&file, 18)), (2, 62));
+        let (sort, machine) = (load_le::<u16>(&file, 16), load_le::<u16>(&file, 18));
+        assert(sort in 2..=3 && machine == 62, "a program of x86-64");
         let table = word(&file, 32);
         for k in 0..usize::from(load_le::<u16>(&file, 56)) {
             let h = &file[table + 56 * k..table + 56 * k + 56];
@@ -173,10 +177,48 @@ impl Image {
             match load_le::<u32>(h, 0) {
                 1 => loads.push(l),
                 7 => thread = Some(l),
+                2 => dynamic = Some(l),
                 _ => (),
             }
         }
-        Image { file, loads, thread }
+        assert_eq(sort == 3, dynamic is Some(_));
+        let i = Image { file, loads, thread, moved: None };
+        if let Some(d) = dynamic { i.moved = Some(i.told(d)) };
+        i
+    }
+
+    // The words that the table `d` says move, a word for one and a word for the 63 after it by turns.
+    fn told(&self, d: Load) -> BitSet<usize> with Alloc, Panic {
+        let row = |tag: usize| {
+            let k = (0..d.size / 16).iter().find(|k| word(&self.file, d.at + 16 * *k) == tag);
+            word(&self.file, d.at + 16 * k.expect("a row of it") + 8)
+        };
+        let len = row(35);
+        let (out, at): (BitSet<usize>, usize) = (BitSet::new(), 0);
+        if len == 0 { return out };
+        let from = self.at(row(36));
+        for k in 0..len / 8 {
+            let w = word(&self.file, from + 8 * k);
+            if w % 2 == 0 {
+                out.insert(w);
+                at = w + 8;
+                continue
+            };
+            for j in 0..63 {
+                if w >> (j + 1) & 1 == 1 {
+                    out.insert(at + 8 * j);
+                }
+            };
+            at += 8 * 63
+        };
+        out
+    }
+
+    // Holds the word at `address`, which holds an address, to be told of where the program moves.
+    fn moves(&self, address: usize) with Panic {
+        if let Some(all) = &self.moved {
+            assert(all.contains(address), "it moves with the program")
+        }
     }
 
     // Holds the program to what the kernel asks of it, and no page to be written and run.
@@ -270,7 +312,10 @@ fn every_address_is_that_of_its_symbol() with Alloc {alloc: tail}, Panic {
             let near = i64::from(load_le::<i32>(&i.file, here));
             let to = match w.kind {
                 Coded(NEAR | CALL) => near + place - w.addend,
-                Address => load_le::<i64>(&i.file, here) - w.addend,
+                Address => {
+                    i.moves(place.wrap::<usize>());
+                    load_le::<i64>(&i.file, here) - w.addend
+                },
                 Kind::Low => i64::from(load_le::<u32>(&i.file, here)) - w.addend,
                 Coded(OWN) => near - w.addend,
                 // The address itself where `mov` became `lea`, else that of a word that holds it.
@@ -279,14 +324,15 @@ fn every_address_is_that_of_its_symbol() with Alloc {alloc: tail}, Panic {
                     if i.file[here - 2] == 0x8D {
                         held
                     } else {
+                        i.moves(held.wrap::<usize>());
                         load_le::<i64>(&i.file, i.at(held.wrap::<usize>()))
                     }
                 },
             };
             assert_eq(to, *at[w.to].get_or_insert(to))
         }
-        for l in &i.loads {
-            if l.flags & 2 == 0 { continue };
+        // The last that is written; the one before it is not once the program's words have moved.
+        if let Some(l) = i.loads.last() && l.flags & 2 != 0 {
             let end = (l.address + l.room).wrap::<i64>();
             apart(&p, &at, Zero, (l.address + l.size).wrap::<i64>(), end)
         };

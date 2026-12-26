@@ -7,8 +7,7 @@
 // `Writes`'s, each machine's own.
 use std::buf::{Buf};
 use std::cmp::{min};
-use std::id::{IdMap};
-use native::mir::{Fun, Inst, Label, Mir, Val, written};
+use native::mir::{Fun, Inst, Label, Mir, Reg, Val, written};
 use machine::live::{each_target, is_note};
 use machine::place::{Plan, Save};
 use machine::regs::{Home, Registers, Selects};
@@ -56,6 +55,9 @@ pub effect Writes {
     // As `Asm`'s: the source's place of what is next, and that the next instruction's code is.
     fn from(place: u32);
     fn here();
+    // Whether what is seldom run can be written past the function's end; then whether what is next is.
+    fn parts() -> Bool;
+    fn aside(is: Bool);
     // The function's first instructions.
     fn enter();
     // The code of `i`, instruction `at`, which `next` follows.
@@ -74,42 +76,95 @@ pub fn walk(m: &Mir, f: Fun, plan: &Plan) with Writes, Selects, Alloc, Panic {
     enter();
     let code = f.code.of(&m.code);
     let row = m.row_of(f.code.at);
-    let ways = Ways { plan, came: IdMap::new(), next: 0, now: Buf::new() };
+    let ways = Ways { plan, came: Buf::new(), next: 0, now: Buf::new(), open: 0 };
+    ways.came.resize(usize::from(plan.labels), Came { regs: 0, from: NONE });
+    // Where the next row of places starts, by the instructions here.
+    let turns = 0usize;
+    // What a debugger is told of stands in the order of the code.
+    let parts = m.places.is_empty() && !m.tells && parts();
+    // The blocks met last that are written aside: their first instruction, and the one past them.
+    let (away, back) = (0usize, 0usize);
     for &i in code, k in 1u32.. {
         let n = usize::from(k);
+        if parts && (n == away || n == back) { aside(n == away) };
         if m.tells { here() };
-        while row < m.places.len() && m.places[row].0 <= f.code.at + n - 1 {
-            from(m.places[row].1);
-            row += 1
+        while turns < n {
+            if row < m.places.len() && m.places[row].0 <= f.code.at + n - 1 {
+                from(m.places[row].1);
+                row += 1
+            } else {
+                turns = if row < m.places.len() { m.places[row].0 - f.code.at } else { usize::MAX }
+            }
         };
         ways.come(k);
-        opened(plan, k);
+        ways.opens(k);
         let next = if n < code.len() { code[n] } else { Inst::Unreachable };
+        if parts && back <= n && next is Inst::Label(_) {
+            let end = seldom(plan, code, n);
+            if end != n && end != code.len() {
+                away = n + 1;
+                back = end + 1;
+                next = code[end]
+            }
+        } else if parts && n + 1 == back {
+            // Nothing follows it there.
+            next = Inst::Unreachable
+        };
         if let Inst::Jump(l) = i {
             // A loop that starts by asking whether to go on asks it at its end too.
             let start = plan.at(l);
             if let Some(asked) = asks(code, usize::from(start), n) {
                 // As it does there, with what is said to be in registers there.
-                hold(Held { regs: ways.came.get(l).copied().map(|c| c.regs) ?? 0, still: false });
+                hold(Held { regs: ways.came[l.0].regs, still: false });
                 for &j in asked, by in 0u32.. {
                     let to = usize::from(by) + 1;
                     let next = if to < asked.len() { asked[to] } else { next };
                     opened(plan, start + by + 1);
-                    one(plan, start + by + 1, j, next)
+                    one(plan, start + by + 1, j, next, calls(j))
                 };
                 continue
             }
         };
-        if let Inst::Label(l) = i { hold(Held { regs: ways.bound(l, k), still: false }) };
-        let over = calls(i) && !(next is Inst::Unreachable);
-        if over { for &s in &plan.saves { if s.is_over(k) { save(s) } } };
-        one(plan, k, i, next);
-        if over {
-            for &s in &plan.saves { if s.is_over(k) && !answers(plan, k, s, i) { restore(s) } }
-        };
-        let regs = held().regs;
-        each_target(m, i, |l| ways.leaves(l, regs, k))
+        match i {
+            // These write no value, and no code of them is a call.
+            Inst::Label(l) => {
+                hold(Held { regs: ways.bound(l, k), still: false });
+                step(k, i, next)
+            },
+            Store(_, _, _, _) => step(k, i, next),
+            Branch(_, _, _) | Unwinds(_, _, _) | Inst::Jump(_) | Switch(_, _, _, _) => {
+                step(k, i, next);
+                let regs = held().regs;
+                each_target(m, i, |l| ways.leaves(l, regs, k))
+            },
+            Load(_, _, _, _) | Within(_, _, _, _) => one(plan, k, i, next, false),
+            _ => {
+                let calls = calls(i);
+                let over = calls && !(next is Inst::Unreachable);
+                if over { for &s in &plan.saves { if s.is_over(k) { save(s) } } };
+                one(plan, k, i, next, calls);
+                if over {
+                    for &s in &plan.saves {
+                        if s.is_over(k) && !answers(plan, k, s, i) { restore(s) }
+                    }
+                }
+            },
+        }
     }
+}
+
+// Where the blocks from `code[at]` on that are seldom run end: those `plan` says are, and those that end
+// the program.
+fn seldom(plan: &Plan, code: &[Inst], at: usize) -> usize with Panic {
+    let at = at;
+    while at < code.len() {
+        let Inst::Label(l) = code[at] else { return at };
+        let end = at + 1;
+        while end < code.len() && !(code[end] is Inst::Label(_)) { end += 1 };
+        if !plan.is_rare(l) && !(code[end - 1] is Inst::Unreachable) { return at };
+        at = end
+    };
+    at
 }
 
 // Whether the call `i` answers to the register `s` is of.
@@ -138,12 +193,14 @@ fn opened(plan: &Plan, n: u32) with Writes, Panic {
     }
 }
 
-// Writes `i`, instruction `at`, which `next` follows: one that nothing reads is not written and asks
-// nothing.
-fn one(plan: &Plan, at: u32, i: Inst, next: Inst) with Writes, Selects, Panic {
+// Writes `i`, instruction `at`, which `next` follows, and which `calls` something or not: one that
+// nothing reads is not written and asks nothing.
+fn one(plan: &Plan, at: u32, i: Inst, next: Inst, calls: Bool) with Writes, Panic {
     if is_note(i) { return };
-    if plan.free_of_code(i) || is_unread(plan, at, i) { return skip() };
-    if !calls(i) { return step(at, i, next) };
+    if let (Some(d), None) = written(&i) {
+        if plan.free_of_code(i, d) || is_unread(plan, at, i, d) { return skip() }
+    };
+    if !calls { return step(at, i, next) };
     // Its arguments' registers are not to be written while they are passed; what it answers is
     // all that is in one after it.
     hold(Held { still: true, ..held() });
@@ -154,8 +211,8 @@ fn one(plan: &Plan, at: u32, i: Inst, next: Inst) with Writes, Selects, Panic {
     hold(Held { regs: held().regs & left, still: false })
 }
 
-// Whether `i` does nothing but write what nothing reads.
-fn is_unread(plan: &Plan, at: u32, i: Inst) -> Bool with Panic {
+// Whether `i` does nothing but write `d`, which nothing reads.
+fn is_unread(plan: &Plan, at: u32, i: Inst, d: Reg) -> Bool with Panic {
     let pure = i is Load(_, _, _, _)
         | Inst::Offset(_, _, _, _)
         | Within(_, _, _, _)
@@ -167,8 +224,7 @@ fn is_unread(plan: &Plan, at: u32, i: Inst) -> Bool with Panic {
         | Pair(_, _, _)
         | First(_, _)
         | Second(_, _);
-    let (Some(d), _) = written(&i) else { return false };
-    pure && plan.home_at(Val::Reg(d), at) is Nowhere
+    pure && (plan.home_at(Val::Reg(d), at) is Nowhere || plan.is_unread(d))
 }
 
 // How many instructions a loop's question may have to be written twice.
@@ -197,12 +253,18 @@ struct Came: forget copy {
     from: u32,
 }
 
+// The jump of a label that nothing came to.
+const NONE: u32 = 0xFFFF_FFFF;
+
 struct Ways {
     plan: &Plan,
-    came: IdMap<Label, Came>,
+    // By their numbers.
+    came: Buf<Came>,
     // The windows open at the instruction being written, and the next to open.
     next: usize,
     now: Buf<Window>,
+    // The first of the windows not to have opened before it (`opened`).
+    open: usize,
 }
 
 impl Ways {
@@ -217,9 +279,17 @@ impl Ways {
         }
     }
 
+    // `opened`, for each instruction in turn.
+    fn opens(&mut self, n: u32) with Writes, Panic {
+        let all = &self.plan.windows.all;
+        while self.open < all.len() && all[self.open].from < n * 2 { self.open += 1 };
+        if self.open < all.len() && all[self.open].from == n * 2 { opened(self.plan, n) }
+    }
+
     // What is in the registers at the label `l`, instruction `n`.
-    fn bound(&mut self, l: Label, n: u32) -> u64 with Alloc, Panic {
-        let c = self.came.get(l).copied() ?? Came { regs: 0, from: 0 };
+    fn bound(&mut self, l: Label, n: u32) -> u64 with Panic {
+        let c = self.came[l.0];
+        if c.from == NONE { c.from = 0 };
         // A loop comes back with what its last call left: what a call keeps. One entered elsewhere
         // may come back with nothing.
         let regs = if self.plan.is_entered(l) {
@@ -230,7 +300,7 @@ impl Ways {
             c.regs
         };
         regs &= !self.strange(n, c.from);
-        self.came.insert(l, Came { regs, from: c.from });
+        self.came[l.0] = Came { regs, ..c };
         regs
     }
 
@@ -244,8 +314,8 @@ impl Ways {
     }
 
     // Instruction `n` goes to `l` with what `regs` hold.
-    fn leaves(&mut self, l: Label, regs: u64, n: u32) with Alloc {
-        let c = self.came.get(l).copied() ?? Came { regs, from: n };
-        self.came.insert(l, Came { regs: c.regs & regs, ..c });
+    fn leaves(&mut self, l: Label, regs: u64, n: u32) with Panic {
+        let c = &mut self.came[l.0];
+        if c.from == NONE { *c = Came { regs, from: n } } else { c.regs &= regs }
     }
 }

@@ -43,6 +43,9 @@ pub struct Input: copy {
     pub ours: Bool = false,
 }
 
+// The sort of a symbol that is a function which picks another.
+const PICKS: u8 = 10;
+
 // What a word holds, where that is one of the program's own: the address of a symbol, or how far it
 // is from the thread's register.
 struct Word: forget copy {
@@ -94,6 +97,10 @@ struct Link {
     words: Buf<Word>,
     word_of: HashMap<(Meant, Bool), usize>,
     steps: usize,
+    // The functions that pick what stands for them, by the file and the symbol: the piece, how far into
+    // it, and the step that goes where it says.
+    picked: Buf<(u32, usize, Option<usize>)>,
+    picked_of: HashMap<(usize, usize), u32>,
     // How many addresses the loader is to write for a symbol, and where the program's own are that it
     // moves with the program: a piece, and how far into it.
     named: usize,
@@ -153,6 +160,8 @@ fn program(inputs: &[Input]) -> Buf<u8> with
         words: Buf::new(),
         word_of: HashMap::new(),
         steps: 0,
+        picked: Buf::new(),
+        picked_of: HashMap::new(),
         named: 0,
         moved: Buf::new(),
         movable: false,
@@ -311,7 +320,8 @@ impl Link {
         for i in 0..self.exports.len() {
             self.ask(self.exports[i].file, self.exports[i].symbol, &mut left)
         };
-        self.movable = !self.libraries.is_empty();
+        // The loader moves a program that has one, and the runtime that stands alone moves its own.
+        self.movable = !self.libraries.is_empty() || self.shared.get(&b"weir_rt_start") is Some(_);
         loop {
             while let Some(n) = left.pop() {
                 let x = self.pieces[n];
@@ -447,7 +457,16 @@ impl Link {
                 Here(p, 0)
             },
             s => match found(&self.pieces, &self.rows[k], s, e.value.wrap()) {
-                Some((p, at)) if self.pieces[p].reached => Here(p, at),
+                Some((p, at)) if self.pieces[p].reached => if e.sort != PICKS {
+                    Here(p, at)
+                } else if let Some(&i) = self.picked_of.get(&(k, n)) {
+                    Meant::Picked(i)
+                } else {
+                    let i = self.picked.len().wrap::<u32>();
+                    self.picked.push((p, at, None));
+                    self.picked_of.insert((k, n), i);
+                    Meant::Picked(i)
+                },
                 _ => Nothing,
             },
         }
@@ -518,6 +537,7 @@ impl Link {
             for k in x.first..x.last {
                 let f = self.files[x.file].fix(x.fixes, k);
                 let m = self.meant[x.file][f.symbol];
+                if let Meant::Picked(i) = m { self.pick(i, self.files[x.file], f) };
                 if f.kind == self.format.address {
                     let writes = match m {
                         Meant::Import(_) => {
@@ -572,6 +592,17 @@ impl Link {
         self.word(Meant::Import(i), false);
         if self.imports[i].step is Some(_) { return };
         self.imports[i].step = Some(self.steps);
+        self.steps += 1
+    }
+
+    // What a function of the program's picks has a word that the loader writes, and a step that goes
+    // there, whose address is the function's everywhere. `f` of `file` asks for it.
+    fn pick(&mut self, i: u32, file: File, f: Fix) with Alloc, Panic, Throw<String> {
+        if self.libraries.is_empty() { unmet(file, f) };
+        self.word(Meant::Picked(i), false);
+        let (_, _, step) = self.picked[i];
+        if step is Some(_) { return };
+        self.picked[i].2 = Some(self.steps);
         self.steps += 1
     }
 
@@ -670,6 +701,10 @@ impl Link {
                     _ => 0,
                 }
             },
+            Meant::Picked(i) => match self.picked[i].2 {
+                Some(k) => self.rooms.address(Steps) + k * self.format.step,
+                None => 0,
+            },
             Nothing => 0,
         }
     }
@@ -677,7 +712,7 @@ impl Link {
     // Whether what `m` stands for is as far from the program's code wherever the program lies.
     fn is_near(&self, m: Meant) -> Bool {
         match m {
-            Meant::Import(_) => false,
+            Meant::Import(_) | Meant::Picked(_) => false,
             Nothing | Meant::Fixed(_) => !self.movable,
             _ => true,
         }
@@ -714,11 +749,17 @@ impl Link {
 
     fn written(&mut self) -> Buf<u8> with Wire, Alloc, Panic, Throw<String> {
         let loads = !self.libraries.is_empty();
+        // An odd address is one no word of `Packed` says.
+        let even = self.moved.iter().all(|&(p, at)| (at | self.pieces[p].align) % 2 == 0);
+        if !loads && !even {
+            self.movable = false;
+            self.moved.clear()
+        };
         self.rooms.base = if self.movable { 0 } else { BASE };
-        self.rooms.guarded = loads;
+        self.rooms.guarded = loads || self.movable;
         self.rooms.take(Steps, self.steps * self.format.step, 16);
         self.rooms.take(Words, 8 * self.words.len(), 8);
-        let t = if loads { Some(self.tables()) } else { None };
+        let t = if loads || self.movable { Some(self.tables(even)) } else { None };
         self.rooms.lay();
         // Where the program's own addresses are is told in as many words as they come to once each has
         // its place, which moves what is after those words.
@@ -761,17 +802,18 @@ impl Link {
 
     // Whether the word holds an address that moves with the program.
     fn moves(&self, w: Word) -> Bool {
-        self.movable && !w.own && !(w.of is Nothing | Meant::Fixed(_) | Meant::Import(_))
+        self.movable
+            && !w.own
+            && !(w.of is Nothing | Meant::Fixed(_) | Meant::Import(_) | Meant::Picked(_))
     }
 
     // Tells the loader of the program, and takes room for that.
-    fn tables(&mut self) -> Tables with Alloc, Panic {
+    fn tables(&mut self, even: Bool) -> Tables with Alloc, Panic {
         let own = self.moved.len();
         for &w in &self.words { if self.moves(w) { own += 1 } };
-        // An odd address is one no word of `Packed` says.
-        let even = self.moved.iter().all(|&(p, at)| (at | self.pieces[p].align) % 2 == 0);
+        let loads = !self.libraries.is_empty();
         let packs = if own != 0 && even { self.packs() } else { None };
-        self.packs = packs is Some(_);
+        self.packs = packs is Some(_) || !loads;
         let t = tables(
             &self.libraries,
             &self.names,
@@ -782,7 +824,9 @@ impl Link {
             packs,
         );
         let copies = self.imports.iter().filter(|i| i.copy is Some(_)).count();
-        let theirs = self.words.iter().filter(|w| w.of is Meant::Import(_)).count();
+        let theirs = self.words.iter().filter(
+            |w| w.of is Meant::Import(_) | Meant::Picked(_),
+        ).count();
         let count = theirs + self.named + copies + if self.packs { 0 } else { own };
         for (tag, c) in [(5, Texts), (6, Symbols), (0x6FFF_FFF0, Versions), (7, Moves)] {
             t.rows.push((tag, Told::Start(c)))
@@ -809,7 +853,9 @@ impl Link {
         t.rows.push((0x6FFF_FFFB, Number(if self.movable { 0x0800_0001 } else { 1 })));
         t.rows.push((0, Number(0)));
 
-        self.rooms.take(Loader, self.format.loader.as_bytes().len() + 1, 1);
+        if loads {
+            self.rooms.take(Loader, self.format.loader.as_bytes().len() + 1, 1);
+        };
         for (c, size, align) in [
             (Class::Hash, t.hash.len(), 8),
             (Symbols, t.symbols.len(), 8),
@@ -849,7 +895,7 @@ impl Link {
 
     // Writes what the loader reads.
     fn tell(&self, out: &mut Buf<u8>, t: &Tables) with Alloc, Panic {
-        self.put(out, Loader, self.format.loader.as_bytes());
+        if !self.libraries.is_empty() { self.put(out, Loader, self.format.loader.as_bytes()) };
         self.put(out, Class::Hash, &t.hash);
         self.put(out, Symbols, &t.symbols);
         self.put(out, Versions, &t.versions);
@@ -892,7 +938,7 @@ impl Link {
     // Writes the loader's rows of what it is to write: where, the row of a symbol and how, what is added.
     fn told_to_write(&self, out: &mut Buf<u8>, t: &Tables) with Panic {
         let next = self.rooms.place(Moves);
-        let Format { address, import, copied, moved, own, .. } = self.format;
+        let Format { address, import, copied, moved, own, picked, .. } = self.format;
         let tell = |at: usize, symbol: u32, kind: u32, more: i64| {
             store_le(&mut out[..], next, u64::from(at));
             store_le(&mut out[..], next + 8, u64::from(symbol) << 32 | u64::from(kind));
@@ -932,6 +978,12 @@ impl Link {
                 let Meant::Import(i) = self.meant[x.file][r.symbol] else { continue };
                 tell(self.value(Here(n, r.at - x.from)), t.numbers[i], address, r.addend)
             }
+        };
+        // The last, once all that such a function may read is there.
+        for w in &self.words, n in 0.. {
+            let Meant::Picked(i) = w.of else { continue };
+            let (p, at, _) = self.picked[i];
+            tell(self.word_at(n), 0, picked, self.value(Here(p, at)).wrap::<i64>())
         }
     }
 
@@ -950,7 +1002,7 @@ impl Link {
         for w in &self.words, n in 0.. {
             let v = if w.own {
                 (self.far(w.of) ?? 0).wrap::<u64>()
-            } else if w.of is Meant::Import(_) {
+            } else if w.of is Meant::Import(_) | Meant::Picked(_) {
                 0
             } else {
                 u64::from(self.value(w.of))
@@ -1049,13 +1101,19 @@ impl Link {
     }
 
     fn write_step(&self, out: &mut Buf<u8>, k: usize) with Wire, Panic {
-        let i = self.imports.iter().find(|i| i.step == Some(k)).expect("a step's function");
+        let word = match self.picked.iter().position(|p| p.2 == Some(k)) {
+            Some(i) => self.word_of(Meant::Picked(i.wrap::<u32>()), false),
+            None => {
+                let i = self.imports.iter().find(|i| i.step == Some(k)).expect("a step's function");
+                self.word_at(i.word.expect("a step's word"))
+            },
+        };
         let far = k * self.format.step;
         step(
             out,
             self.rooms.place(Steps) + far,
             (self.rooms.address(Steps) + far).wrap::<i64>(),
-            self.word_at(i.word.expect("a step's word")).wrap::<i64>(),
+            word.wrap::<i64>(),
         )
     }
 

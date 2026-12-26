@@ -26,11 +26,12 @@ struct Touch: forget copy {
     until: u32,
 }
 
-// The code's loops, by where each starts and ends, in order, and how many calls are made up to each
-// instruction.
+// The code's loops, by where each starts and ends, in order, and up to each instruction how many
+// calls are made and how many write the register that some write for their own.
 struct Code {
     loops: &[(u32, u32)],
     calls: &[u32],
+    spends: &[u32],
 }
 
 // Reads of one value, `count` of `touches` from the `first`th on, that one register may serve.
@@ -60,6 +61,10 @@ pub struct Windows {
 }
 
 impl Windows {
+    // Whether something is in the register `g` at some time.
+    pub fn is_taken(&self, g: u8) -> Bool with Panic {
+        !self.busy[usize::from(g)].is_empty()
+    }
     pub fn new() -> Windows with Alloc {
         let busy: Buf<Buf<(u32, u32)>> = Buf::new();
         for _ in 0..32 { busy.push(Buf::new()) };
@@ -86,7 +91,7 @@ impl Windows {
 
     // Register `g` is another value's from `from` to `to`; said in the order of `from`.
     pub fn take(&mut self, g: u8, from: u32, to: u32) with Alloc, Panic {
-        self.busy[usize::from(g)].push((from, to))
+        self.busy[g].push((from, to))
     }
 
     // `value` is read or written at `at`, in the order of the code.
@@ -94,15 +99,21 @@ impl Windows {
         self.touches.push(Touch { value, at, weight, until })
     }
 
-    // Finds the windows, for code of these `loops`, each its first and last instruction, and `calls`,
-    // how many are made up to each. `lost` are the registers that a call does not keep, `kept` those
-    // it does and the function saves already.
-    pub fn find(&mut self, loops: &[(u32, u32)], calls: &[u32], lost: &[u8], kept: &[u8]) with
-        Alloc,
-        Panic,
-    {
+    // Finds the windows, for code of these `loops`, each its first and last instruction. How many
+    // `calls` are made up to each instruction, and how many up to it write `spent` for their own.
+    // `lost` are the registers that a call does not keep, `kept` those it does and the function saves
+    // already.
+    pub fn find(
+        &mut self,
+        loops: &[(u32, u32)],
+        calls: &[u32],
+        spends: &[u32],
+        lost: &[u8],
+        kept: &[u8],
+        spent: Option<u8>,
+    ) with Alloc, Panic {
         if self.touches.is_empty() { return };
-        let code = &Code { loops, calls };
+        let code = &Code { loops, calls, spends };
         for b in &mut self.busy { b.sort_by(|x, y| x.0 < y.0) };
         self.touches.sort_by(|a, b| a.value < b.value || a.value == b.value && a.at < b.at);
         let k = 0usize;
@@ -122,7 +133,9 @@ impl Windows {
         while k < self.runs.len() {
             let r = self.runs[k];
             k += 1;
-            let g = if 0 < r.gain { self.free(r, lost, kept) } else { None };
+            // It is never in the one that is spent while it lasts.
+            let not = if is_spent(code.spends, r.from, r.to) { spent } else { None };
+            let g = if 0 < r.gain { self.free(r, lost, kept, not) } else { None };
             if let Some(g) = g { self.put(r, g) } else { self.halve(r, code) }
         };
         self.all.sort_by(|a, b| a.from < b.from);
@@ -200,21 +213,23 @@ impl Windows {
         }
     }
 
-    fn free(&self, r: Run, lost: &[u8], kept: &[u8]) -> Option<u8> with Panic {
-        if !r.crossed { for &g in lost { if self.is_free(g, r) { return Some(g) } } };
+    fn free(&self, r: Run, lost: &[u8], kept: &[u8], not: Option<u8>) -> Option<u8> with Panic {
+        if !r.crossed {
+            for &g in lost { if not != Some(g) && self.is_free(g, r) { return Some(g) } }
+        };
         for &g in kept { if self.is_free(g, r) { return Some(g) } };
         None
     }
 
     fn is_free(&self, g: u8, r: Run) -> Bool with Panic {
-        let b = &self.busy[usize::from(g)];
+        let b = &self.busy[g];
         let k = b.partition_point(|x| x.0 <= r.to);
         // Those that start before it ends are over before it starts. None is in another.
         k == 0 || b[k - 1].1 < r.from
     }
 
     fn put(&mut self, r: Run, reg: u8) with Alloc, Panic {
-        let b = &mut self.busy[usize::from(reg)];
+        let b = &mut self.busy[reg];
         let k = b.partition_point(|x| x.0 <= r.from);
         b.insert(k, (r.from, r.to));
         let value = self.touches[r.first].value;
@@ -226,7 +241,7 @@ impl Windows {
     pub fn at(&self, value: usize, n: u32) -> Option<u8> with Panic {
         let k = self.first[value];
         while k != NONE {
-            let w = &self.all[usize::from(k)];
+            let w = &self.all[k];
             if w.from <= n * 2 + 1 && n * 2 <= w.to { return Some(w.reg) };
             k = w.next
         }
@@ -237,6 +252,13 @@ impl Windows {
     pub fn share(&mut self, value: usize, other: usize) with Panic {
         self.first[value] = self.first[other]
     }
+}
+
+// Whether one of the instructions that `spends` counts is among those from `from` to `to`, those two
+// too.
+pub fn is_spent(spends: &[u32], from: u32, to: u32) -> Bool with Panic {
+    let (a, b) = (usize::from(max(from / 2, 1)), min(usize::from(to / 2), spends.len() - 1));
+    a <= b && spends[a - 1] < spends[b]
 }
 
 // Whether a call is made after `from` and before `to`.

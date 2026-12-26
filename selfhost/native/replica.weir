@@ -86,15 +86,16 @@ impl Replicas {
         let (from, to) = (m.funs.len(), cx.insts.count());
         if to - from < WAVE { return false };
         while self.all.len() < n { self.all.push(Replica::new(cx)) };
-        let (of, tracks) = (From { idx, cx }, m.tracks);
+        let (of, how) = (From { idx, cx }, Written { tracks: m.tracks, brief: m.brief });
         let cells = apart(&mut self.all);
         self.all = each(n, |k| {
             let r = taken(&cells[k]);
-            r.lower(of, from + k, to, n, tracks);
+            r.lower(of, from + k, to, n, how);
             r
         });
         for i in from..to {
             let next = cx.insts.next().expect("an instance of the wave");
+            lower::bounded(cx, idx, next);
             if !self.all[(i - from) % n].tells((i - from) / n, cx, idx, m) {
                 lower::one(cx, idx, next, m)
             }
@@ -108,6 +109,12 @@ impl Replicas {
     }
 }
 
+// How a `Mir` is written, as the program's is (`Mir::tracks`, `Mir::brief`).
+struct Written: forget copy {
+    tracks: Bool,
+    brief: Bool,
+}
+
 impl Replica {
     fn new(cx: &Cx) -> Replica with Alloc, Panic {
         Replica {
@@ -119,14 +126,14 @@ impl Replica {
     }
 
     // Lowers each `step`th instance of `of` from `from` up to `to`.
-    fn lower(&mut self, of: From, from: usize, to: usize, step: usize, tracks: Bool) with
+    fn lower(&mut self, of: From, from: usize, to: usize, step: usize, how: Written) with
         Alloc {alloc: tail},
         Panic,
     {
         self.pieces.clear();
         let i = from;
         while i < to {
-            let p = with Left { self.piece(of, of.cx.insts.inst(FunId(i.wrap::<u32>())), tracks) };
+            let p = with Left { self.piece(of, of.cx.insts.inst(FunId(i.wrap::<u32>())), how) };
             self.cx.forget();
             self.pieces.push(p);
             i += step
@@ -145,7 +152,7 @@ impl Replica {
         cx.holds = cx.holds.or(self.cx.holds)
     }
 
-    fn piece(&mut self, of: From, i: Inst, tracks: Bool) -> Option<Piece> with
+    fn piece(&mut self, of: From, i: Inst, how: Written) -> Option<Piece> with
         Alloc {alloc: tail},
         Panic,
         Refuse,
@@ -160,7 +167,8 @@ impl Replica {
         let i = i.carried(&mut self.down, of, &mut self.cx);
         self.cx.insts.asked.clear();
         let mir = Mir::new();
-        mir.tracks = tracks;
+        mir.tracks = how.tracks;
+        mir.brief = how.brief;
         lower::one(&mut self.cx, of.idx, i, &mut mir);
         if mir.code.iter().any(|i| suspends(*i)) { return None };
         Some(Piece {
@@ -181,8 +189,7 @@ fn give(p: Piece, own: &Cx, back: &mut Back, cx: &mut Cx, idx: &Index, m: &mut M
     let of = From { idx, cx: own };
     for &f in &p.asked {
         if back.funs.contains_key(f) { continue };
-        let i = own.insts.inst(f).carried(&mut back.way, of, cx);
-        back.funs.insert(f, cx.insts.want(i));
+        back.funs.insert(f, cx.insts.want(own.insts.inst(f).carried(&mut back.way, of, cx)));
     };
     let imports: Buf<Import> = Buf::new();
     for c in p.mir.imports.iter() {
@@ -214,10 +221,7 @@ fn give(p: Piece, own: &Cx, back: &mut Back, cx: &mut Cx, idx: &Index, m: &mut M
 // Has `cx` keep the closures that `own` found a task may lead to.
 fn kept(own: &Cx, way: &mut Way, cx: &mut Cx, idx: &Index) with Refusing {
     let of = From { idx, cx: own };
-    for c in own.insts.kept.iter() {
-        let c = ClosureAt(c).carried(way, of, cx);
-        cx.insts.keep(c)
-    }
+    for c in own.insts.kept.iter() { cx.insts.keep(ClosureAt(c).carried(way, of, cx)) }
 }
 
 fn links(texts: &[Text], globals: &[Global], imports: &[Import], back: &Back) -> Links {
@@ -232,7 +236,7 @@ fn const_of(p: &Piece, g: Global) -> Option<ConstId> {
 
 // The program's global that is `g` of `p`, where another function made it.
 fn global_of(p: &Piece, g: Global, cx: &Cx, by: Links) -> Option<Global> with Panic {
-    if let Some(c) = const_of(p, g) { if let Some(&g) = cx.consts.get(&c) { return Some(g) } };
+    if let Some(c) = const_of(p, g) && let Some(&g) = cx.consts.get(&c) { return Some(g) };
     let f = by.fun(p.inits.iter().find(|f| f.global == g)?.by);
     Some(cx.inits.iter().find(|i| i.by == f)?.global)
 }

@@ -17,6 +17,7 @@
 // rest of the way is run where the `with` ends (`Way`).
 use std::buf::{Buf};
 use std::map::{HashMap};
+use std::id::{IdMap};
 use std::string::{String};
 use ast::{InlineHint, Kind};
 use builtin::{Op};
@@ -160,6 +161,8 @@ pub struct Here {
     // the block's `return` goes; and per field that has glue, where it is kept whether the block
     // left it to destroy: it may move one on some path only, and give one back.
     pub outer: Buf<Bound>,
+    // The words of those of them it needs for whatever region.
+    pub loose: Buf<Val>,
     pub after: Option<Label>,
     pub whole: Buf<Option<Val>>,
     // The region the literal lowered next is placed in, where a `new` or an `alloc_ref` says.
@@ -204,7 +207,7 @@ pub struct Cx {
     pub boxes: Boxes,
     pub drops: Drops,
     // What `native::frozen` said of each type.
-    pub frozen: HashMap<TyId, Bool>,
+    pub frozen: IdMap<TyId, Bool>,
     pub owners: Owners,
     pub pools: Pools,
     pub consts: HashMap<ConstId, Global>,
@@ -270,6 +273,7 @@ impl Here {
                 first: Slot(0),
             },
             outer: Buf::new(),
+            loose: Buf::new(),
             after: None,
             whole: Buf::new(),
             placed: None,
@@ -292,7 +296,7 @@ impl Cx {
             insts: Insts::new(),
             boxes: Boxes::new(),
             drops: Drops::new(),
-            frozen: HashMap::new(),
+            frozen: IdMap::new(),
             owners: Owners::new(),
             pools: Pools::new(),
             consts: HashMap::new(),
@@ -362,7 +366,7 @@ impl Cx {
     }
 
     pub fn local(&self, v: VarId) -> Local with Panic {
-        self.here.locals[usize::from(v.0)].expect("a local is bound before it is named")
+        self.here.locals[v.0].expect("a local is bound before it is named")
     }
 
     // Binds a local; a closure's are numbered past what its own function counted.
@@ -375,16 +379,16 @@ impl Cx {
 
     fn bind_unnamed(&mut self, v: VarId, l: Local) with Alloc, Panic {
         while self.here.locals.len() <= usize::from(v.0) { self.here.locals.push(None) };
-        self.here.locals[usize::from(v.0)] = Some(l)
+        self.here.locals[v.0] = Some(l)
     }
 
     pub fn cap(&self, c: CapVar) -> Bound with Panic {
-        self.here.caps[usize::from(c.0)].expect("a capability is bound before it is named")
+        self.here.caps[c.0].expect("a capability is bound before it is named")
     }
 
     pub fn bind_cap(&mut self, c: CapVar, b: Bound) with Alloc, Panic {
         while self.here.caps.len() <= usize::from(c.0) { self.here.caps.push(None) };
-        self.here.caps[usize::from(c.0)] = Some(b)
+        self.here.caps[c.0] = Some(b)
     }
 
     // Has types name the region of the allocator `c` as `r`.
@@ -393,18 +397,18 @@ impl Cx {
         let caps: Buf<Region> = Buf::new();
         caps.extend_from_slice(self.types.regions_of(e.caps));
         while caps.len() <= usize::from(c.0) { caps.push(Region::Elsewhere) };
-        caps[usize::from(c.0)] = r;
+        caps[c.0] = r;
         e.caps = self.types.region_list(&caps[..]);
         self.here.env = self.types.env(e)
     }
 
     pub fn bind_loop(&mut self, n: LoopId, l: Loop) with Alloc, Panic {
         while self.here.loops.len() <= usize::from(n.0) { self.here.loops.push(None) };
-        self.here.loops[usize::from(n.0)] = Some(l)
+        self.here.loops[n.0] = Some(l)
     }
 
     pub fn looped(&self, l: LoopId) -> Loop with Panic {
-        self.here.loops[usize::from(l.0)].expect("a loop is entered before it is left")
+        self.here.loops[l.0].expect("a loop is entered before it is left")
     }
 
     // A slot for a value of type `t`.
@@ -475,15 +479,20 @@ impl Cx {
     // where this body made or installed what is over it.
     pub fn storage_of(&self, b: Bound) -> Option<Val> {
         if b.cap == Cap::Arena { return Some(b.word) };
-        if let (Cap::Handler(h), Region::Own(r)) = (b.cap, b.region) {
-            if h.0 == r { return Some(b.word) }
+        if let (Cap::Handler(h), Region::Own(r)) = (b.cap, b.region) && h.0 == r {
+            return Some(b.word)
         };
         self.here.over.iter().find(|o| o.0 == b.word).map(|o| o.1)
     }
 
+    // Whether this is a glue, which was given `b` for whatever region.
+    pub fn is_loose(&self, b: Bound) -> Bool {
+        self.here.loose.contains(&b.word)
+    }
+
     // Whether a capability here gives the storage of region `r`.
     pub fn in_scope(&self, r: Region) -> Bool {
-        for b in &self.here.caps { if let Some(b) = b { if b.region == r { return true } } };
+        for b in &self.here.caps { if let Some(b) = b && b.region == r { return true } };
         self.here.outer.iter().any(|b| b.region == r)
     }
 
@@ -544,14 +553,8 @@ impl Cx {
     // After a call that answered the unwind word `u`: goes on where it returned.
     pub fn check(&mut self, u: Val) with Panic, Code {
         if !live() { return };
-        let back = label();
-        let left = label();
         let pad = self.unwound();
-        put(Do::Unwinds(u, left, back));
-        put(Do::Label(left));
-        put(Do::Store(Rep::Ptr, u, Val::Slot(self.here.word), 8));
-        put(Do::Jump(pad));
-        put(Do::Label(back))
+        unwinds(u, self.here.word, pad)
     }
 
     pub fn push(&mut self, part: Part) with Alloc, Code {
@@ -586,8 +589,7 @@ impl Cx {
                 if unwinding {
                     let made = self.here.made;
                     let b = rows(&idx.blocks, b)[0];
-                    let o = block(self, idx, b, None, To::Value);
-                    discarded(self, idx, o);
+                    discarded(self, idx, block(self, idx, b, None, To::Value));
                     self.here.made = made
                 }
             },
@@ -840,11 +842,26 @@ pub fn wanted(cx: &mut Cx, idx: &Index, m: &mut Mir) with
             if redrive(cx, idx, m) || settle(cx, idx, m) || write_releases(cx, idx, m) { continue };
             break
         };
+        bounded(cx, idx, i);
         one(cx, idx, i, m)
     };
     replicas.end(cx, idx);
     m.kept = cx.insts.kept.clone();
     agree(cx, idx)
+}
+
+// Refuses the instance `i`, the next, of a recursion that never comes back to one of its own.
+pub fn bounded(cx: &Cx, idx: &Index, i: Inst) with Panic, Refuse {
+    let (what, of) = match i.what {
+        What::Fn(f) => ("a function instantiated inside 128 of its own instances,", idx.fun(
+            f,
+        ).name),
+        What::Clause(h, _) => ("a clause instantiated inside 128 of its own instances, of handler", idx.handler(
+            cx.insts.handler_of(h).handler,
+        ).name),
+        _ => return,
+    };
+    if cx.insts.grows(i.what) { cx.refuse(idx, what, of) }
 }
 
 // Lowers instance `i` as the next function of `m`.
@@ -883,10 +900,7 @@ fn inlined(cx: &Cx, idx: &Index, w: What) -> Option<InlineHint> with Panic {
     match w {
         What::Fn(f) => idx.fun(f).inline,
         What::Clause(h, n) => {
-            let c = rows(
-                &idx.clauses,
-                idx.handler(cx.insts.handler_of(h).handler).clauses,
-            )[usize::from(n)];
+            let c = rows(&idx.clauses, idx.handler(cx.insts.handler_of(h).handler).clauses)[n];
             match c.kind {
                 Tail if c.inline.is_none() => Some(Always),
                 _ => c.inline,

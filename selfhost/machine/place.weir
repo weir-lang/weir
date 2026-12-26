@@ -16,12 +16,16 @@
 use std::buf::{Buf};
 use std::cmp::{Reverse, max, min};
 use std::heap::{BinaryHeap};
-use std::id::{BitSet, IdMap};
+use std::id::{BitSet};
 use native::mir::{Cast, Fun, Inst, Label, Mir, Reg, Rep, Slot, Val, bytes, each_def, each_use, written};
-use native::mir::{Un, param};
+use native::mir::{Lane};
+use native::mir::{Global, Un, param};
 use machine::live::{Vars, each_target, is_note};
 use machine::regs::{Count, Home, Registers, Selects, Spot, Taken, answers_apart, is_vector};
-use machine::window::{Windows};
+use machine::window::{Windows, is_spent};
+
+// How many instructions a loop may have whose code is brought to the start of a line.
+const TIGHT: u32 = 48;
 
 // What a value stands for where it is made of another alone.
 enum Alias: forget copy {
@@ -50,6 +54,9 @@ struct Life: forget copy {
     framed: Bool = false,
     alike: Bool = false,
     fixed: Option<u64> = None,
+    // How often such a one is read together with what is read from memory: once more where it is no
+    // register's.
+    beside: u32 = 0,
     stays: Option<Val> = None,
     // Whether its last use is by the branch right after it.
     branched: Bool = false,
@@ -132,6 +139,13 @@ pub struct Plan {
     pub align: u32,
     // Whether it needs none: it has nothing there, calls nothing and takes nothing on the stack.
     pub bare: Bool,
+    // Whether it has no frame but around each call, none of which anything follows but the way back
+    // (`is_last`), so that the ways through it that call nothing pay for none.
+    pub brief: Bool,
+    // Whether it is, and gives back around each call the one register of `Registers::lent`.
+    pub gives: Bool,
+    // Whether it calls another function of the program, which may write `Registers::lent`.
+    lends: Bool,
     // Whether it calls any.
     pub calling: Bool,
     // How far the stack's pointer goes down for it.
@@ -152,6 +166,8 @@ pub struct Plan {
     order: Buf<(u32, usize)>,
     // How many calls the instructions up to each hold, but those that do not return.
     calls: Buf<u32>,
+    // How many instructions up to each write `Registers::spent`.
+    spends: Buf<u32>,
     // How often those are made, as `often` counts.
     made: Buf<u64>,
     pub saves: Buf<Save>,
@@ -164,6 +180,9 @@ pub struct Plan {
     // Whether the block being read is seldom run, and the labels that one that is not goes to.
     rare: Bool,
     common: BitSet<u32>,
+    // Those of them that are so where a value in a loop is seldom a given constant too: too weak a
+    // guess for what a value costs, and enough for where code stands.
+    prompt: BitSet<u32>,
     // How many jumps lead to each label, by its number, and the instruction that is the first.
     jumps: Buf<(u32, u32)>,
     // The loads whose memory nothing has written to since: into what, from where, as what. And the
@@ -179,9 +198,13 @@ pub struct Plan {
     able: Bool,
     // The registers read as anything but the address of an access.
     valued: BitSet<Reg>,
+    steady: BitSet<Reg>,
     // Those that have nothing but zeros above their bits: a narrow number from memory is loaded so.
     clean: BitSet<Reg>,
-    bound: IdMap<Label, u32>,
+    // Those made a constant past another, and that one.
+    past: Buf<(Reg, Reg)>,
+    // The instruction each label is, by its number; 0 of none.
+    bound: Buf<u32>,
     // The loads and stores of variables, in order, and the last instruction that read or wrote
     // each, or read what was loaded from it.
     moves: Buf<Move>,
@@ -189,6 +212,11 @@ pub struct Plan {
     // The loops, by their first instruction and their last, and those around the one being read.
     loops: Buf<(u32, u32)>,
     open: Buf<(u32, u32)>,
+    // The next instruction at which those change, and what a read or a write counts for up to there.
+    turns: u32,
+    much: u32,
+    // The next of the loops to start.
+    coming: usize,
     // Until when each register is taken, and by which life.
     until: [u32; 32],
     holder: [usize; 32],
@@ -224,9 +252,36 @@ fn ends(i: Inst) -> Bool {
         | Inst::Unreachable
 }
 
-// Whether the program ends past instruction `at` of `code`, counted from 1.
-fn is_last(code: &[Inst], at: usize) -> Bool with Panic {
-    at < code.len() && code[at] is Inst::Unreachable
+// Whether nothing but what it answers is read past instruction `at` of `code`, counted from 1: there
+// the program ends, or the function answers that, or goes to one of `outs`, where it answers nothing.
+fn is_last(m: &Mir, code: &[Inst], at: usize, outs: &BitSet<Label>) -> Bool with Panic {
+    if code.len() <= at { return false };
+    let Inst::Return(u, v) = code[at] else {
+        return match code[at] {
+            Inst::Unreachable => true,
+            Inst::Label(l) | Inst::Jump(l) => outs.contains(l),
+            _ => false,
+        }
+    };
+    let is_its = |v: Val| {
+        let its = is_constant(v);
+        each_def(m, code[at - 1], |d, _| { its |= v == Val::Reg(d) });
+        its
+    };
+    is_its(u) && (v is None || is_its(v ?? u))
+}
+
+// The labels where a function only goes back, with no value but a constant.
+fn outs(code: &[Inst]) -> BitSet<Label> with Alloc, Panic {
+    let out: BitSet<Label> = BitSet::new();
+    for k in 1..code.len() {
+        if let (Inst::Label(l), Inst::Return(u, v)) = (code[k - 1], code[k]) {
+            if is_constant(u) && (v is None || is_constant(v ?? u)) {
+                out.insert(l);
+            }
+        }
+    };
+    out
 }
 
 fn double(at: u32) -> u32 {
@@ -253,6 +308,9 @@ impl Plan {
             size: 0,
             align: 16,
             bare: false,
+            brief: false,
+            gives: false,
+            lends: false,
             calling: false,
             result: 0,
             kept: 0,
@@ -260,6 +318,7 @@ impl Plan {
             lives: Buf::new(),
             order: Buf::new(),
             calls: Buf::new(),
+            spends: Buf::new(),
             made: Buf::new(),
             saves: Buf::new(),
             windows: Windows::new(),
@@ -267,6 +326,7 @@ impl Plan {
             entered: BitSet::new(),
             rare: false,
             common: BitSet::new(),
+            prompt: BitSet::new(),
             jumps: Buf::new(),
             loaded: Buf::new(),
             tests: Buf::new(),
@@ -275,10 +335,15 @@ impl Plan {
             folds: Buf::new(),
             able: false,
             valued: BitSet::new(),
+            steady: BitSet::new(),
             clean: BitSet::new(),
-            bound: IdMap::new(),
+            past: Buf::new(),
+            bound: Buf::new(),
             loops: Buf::new(),
             open: Buf::new(),
+            turns: 0,
+            much: 0,
+            coming: 0,
             until: [0; 32],
             holder: [0; 32],
             float_until: [0; 32],
@@ -311,12 +376,25 @@ impl Plan {
 
     // Which of the function's instructions label `l` is, counted from 1.
     pub fn at(&self, l: Label) -> u32 with Panic {
-        *self.bound.get(l).expect("a label's place")
+        self.bound[l.0]
     }
 
     // Whether a loop that `l` starts makes a call.
     pub fn is_broken(&self, l: Label) -> Bool {
         self.broken.contains(l.0)
+    }
+
+    // Whether the block `l` starts is seldom run.
+    pub fn is_rare(&self, l: Label) -> Bool {
+        !self.prompt.contains(l.0)
+    }
+
+    // Whether instruction `n` starts a loop that is short and has none in it.
+    pub fn is_tight(&self, n: u32) -> Bool with Panic {
+        let k = self.loops.partition_point(|l| l.0 < n);
+        if self.loops.len() <= k || self.loops[k].0 != n { return false };
+        let end = self.loops[k].1;
+        end - n <= TIGHT && (k + 1 == self.loops.len() || end < self.loops[k + 1].0)
     }
 
     // Whether there is a way into the loop `l` starts that does not come by `l`.
@@ -326,14 +404,16 @@ impl Plan {
 
     // Where slot `s` starts on the frame.
     pub fn slot(&self, s: Slot) -> u32 with Panic {
-        self.slots[usize::from(s.0)]
+        self.slots[s.0]
     }
 
     // By how much `v`, a vector, shifts the lanes of another.
     pub fn count(&self, v: Val) -> Count with Panic {
         let Val::Reg(r) = v else { return Varies };
         let life = &self.lives[self.named + usize::from(r.0)];
+        if let Same(u) = life.alias { return self.count(u) };
         if let Some(n) = life.fixed { return Fixed(n) };
+        if life.stays.is_some() { return Constant };
         if life.alike { Alike } else { Varies }
     }
 
@@ -352,9 +432,9 @@ impl Plan {
         self.vars.rep(s).is_some()
     }
 
-    // Whether what `i` writes is held where the value it is made of is, so it needs no code.
-    pub fn free_of_code(&self, i: Inst) -> Bool with Panic {
-        let (Some(d), None) = written(&i) else { return false };
+    // Whether `d`, which is all `i` writes, is held where the value it is made of is, so it needs no
+    // code.
+    pub fn free_of_code(&self, i: Inst, d: Reg) -> Bool with Panic {
         match self.lives[self.named + usize::from(d.0)].alias {
             Own => false,
             // One made in the variable it is stored to is made all the same.
@@ -370,12 +450,12 @@ impl Plan {
     }
 
     // What the value `i` writes is made of.
-    fn alias(&self, i: Inst) -> Alias with Panic {
+    fn alias(&self, i: Inst) -> Alias with Selects, Panic {
         match i {
             Inst::Offset(d, p, k, s) | Within(d, p, k, s) if s is 1 | 2 | 4 | 8
                 && held(k)
-                && p is Val::Reg(_) | Val::Param(_) | Val::Slot(_) => {
-                if self.valued.contains(d) || self.is_fixed(p) {
+                && p is Val::Reg(_) | Val::Param(_) | Val::Slot(_) | Val::Cell(_) => {
+                if self.valued.contains(d) || self.fixed(p).is_some_and(|v| !reaches(v)) {
                     Own
                 } else {
                     Reach(p, k, s.wrap::<u8>())
@@ -406,15 +486,15 @@ impl Plan {
         }
     }
 
-    // Whether the address `v` is some bytes past a constant's, which no register and no place on
-    // the frame has: with an index in neither, one register is too few for the two.
-    fn is_fixed(&self, v: Val) -> Bool with Panic {
+    // The constant that the address `v` is some bytes past, which no register and no place on the
+    // frame has: with an index in neither, one register is too few for the two.
+    fn fixed(&self, v: Val) -> Option<Val> with Panic {
         let v = v;
         loop {
-            let n = self.name(v) ?? return is_constant(v);
+            let n = self.name(v) ?? return if is_constant(v) { Some(v) } else { None };
             match self.lives[n].alias {
                 Beyond(u, _) | Same(u) => v = u,
-                _ => return false,
+                _ => return None,
             }
         }
     }
@@ -457,13 +537,13 @@ impl Plan {
             self.lives.push(Life { rep, from: 1, to: 1, framed: true })
         };
         for l in f.locals.of(&m.told.locals) {
-            if let Val::Param(n) = l.at { self.lives[usize::from(n)].told = true }
+            if let Val::Param(n) = l.at { self.lives[n].told = true }
         }
         self.variables(f.slots.len);
         self.read(m, f);
         self.join(m, f);
         self.homes.resize(self.lives.len(), Nowhere);
-        let taken = self.regs.taken_by(f);
+        let taken = self.regs.taken_by(&f);
         if answers_apart(f.ret) {
             taken.next(Rep::Ptr);
         };
@@ -474,14 +554,13 @@ impl Plan {
         }
         // What is made in place of an operand that ends there is best made where it goes.
         for k in (0..self.order.len()).iter().rev() {
-            let life = self.lives[self.order[k].1];
+            let life = &self.lives[self.order[k].1];
             let (Some(Spot::Int(_)), Some(v), Own) = (life.wish, life.first, life.alias) else {
                 continue
             };
-            let n = self.own(v) ?? continue;
-            if self.lives[n].wish is None && self.lives[n].to < life.from {
-                self.lives[n].wish = life.wish
-            }
+            let (wish, from, n) = (life.wish, life.from, self.own(v) ?? continue);
+            let to = &mut self.lives[n];
+            if to.wish is None && to.to < from { to.wish = wish }
         };
         for k in 0..self.order.len() {
             let n = self.order[k].1;
@@ -503,14 +582,38 @@ impl Plan {
             if 0 < self.lives[n].uses { self.homes[n] = self.shared(n) }
         }
         self.open_windows(m, f);
+        self.gives = false;
+        if f.cited || f.outward.is_some() {
+            for &g in self.regs.lent.row() {
+                if self.windows.is_taken(g) {
+                    self.kept |= 1 << u32::from(g)
+                } else if self.lends {
+                    self.gives = true
+                }
+            }
+        };
         self.lay(m, f);
         let calls = !self.bare;
         self.calling = calls;
-        let pushed = self.kept.count_ones() * 8;
-        self.bare &= self.size + pushed + taken.words == 0;
+        let empty = self.size + self.kept + taken.words == 0;
+        self.bare &= empty;
+        if self.brief && empty && calls && !self.anchored && self.regs.pushed != 0 {
+            self.bare = true;
+            self.low = 0;
+            return
+        };
+        self.brief = false;
+        if self.gives {
+            for &g in self.regs.lent.row() { self.kept |= 1 << u32::from(g) };
+            self.gives = false
+        };
         // The stack is aligned to 16 bytes at a call: a multiple of it, less what is pushed, where
         // to go back to among it; and where an array lies there, whose address shows it.
-        let pushed = pushed + (if self.anchored { 0 } else { self.regs.pushed });
+        let pushed = self.kept.count_ones() * 8 + (if self.anchored {
+            0
+        } else {
+            self.regs.pushed
+        });
         if calls || self.anchored || 16 <= self.size {
             self.size = up(self.size + pushed, 16) - pushed
         };
@@ -519,7 +622,7 @@ impl Plan {
 
     // Whether value or variable `n` is on the frame alone, where a window may be open on it.
     fn is_framed(&self, n: usize) -> Bool with Panic {
-        let life = self.lives[n];
+        let life = &self.lives[n];
         (n < self.params
             || self.named <= n
             || self.is_variable(Slot((n - self.params).wrap::<u32>())))
@@ -532,38 +635,58 @@ impl Plan {
     // Finds registers for stretches of what is on the frame.
     fn open_windows(&mut self, m: &Mir, f: Fun) with Selects, Alloc, Panic {
         self.windows.start(self.lives.len());
-        self.open.clear();
-        self.rare = false;
-        let next = 0usize;
+        // C is to have back what of its registers is taken at any time.
+        let tells = f.cited || f.outward.is_some();
+        if tells || self.order.iter().any(|o| self.is_framed(o.1)) { self.find_windows(m, f) };
+        for k in 0..self.order.len() {
+            let n = self.order[k].1;
+            if let Same(v) = self.lives[n].alias {
+                let u = self.name(v) ?? continue;
+                self.homes[n] = self.homes[u];
+                self.windows.share(n, u)
+            }
+        }
+    }
+
+    fn find_windows(&mut self, m: &Mir, f: Fun) with Selects, Alloc, Panic {
+        self.starts();
         for n in 0..self.params {
             if self.is_framed(n) { self.windows.touch(n, 1, 0, self.lives[n].to) }
         };
         for &i in f.code.of(&m.code), at in 1u32.. {
-            while let Some(l) = self.open.last() {
-                if at <= l.1 { break };
-                self.open.pop();
-            };
-            while next < self.loops.len() && self.loops[next].0 == at {
-                self.open.push(self.loops[next]);
-                next += 1
-            };
-            if let Inst::Label(l) = i { self.rare = !self.common.contains(l.0) };
-            if is_note(i) || self.is_idle(i) { continue };
-            each_use(m, f, i, |v, _| self.touched_at(v, at));
-            if let Store(_, _, Val::Slot(s), _) = i { self.rewritten(s, at) };
-            each_def(m, i, |r, _| {
-                let n = self.named + usize::from(r.0);
-                let life = self.lives[n];
-                if self.is_framed(n) { self.windows.touch(n, at * 2 + 1, 0, life.to) };
-                // One made where a variable is writes that.
-                if let (Same(Val::Slot(s)), None) = (life.alias, life.source) {
-                    self.rewritten(s, at)
-                }
-            })
+            if self.turns <= at { self.turn(at) };
+            // Most are one of these.
+            match i {
+                Inst::Label(l) => self.enters(l),
+                Inst::Jump(_) => (),
+                Branch(v, _, _) | Unwinds(v, _, _) => self.touched_at(v, at),
+                Store(r, v, p, _) if !is_vector(r) => {
+                    self.touched_at(v, at);
+                    self.touched_at(p, at);
+                    if let Val::Slot(s) = p { self.rewritten(s, at) }
+                },
+                Load(d, r, p, _) if !is_vector(r) => {
+                    if self.homes[self.named + usize::from(d.0)] is Nowhere { continue };
+                    self.touched_at(p, at);
+                    self.written_at(d, at)
+                },
+                Within(d, p, k, _) => {
+                    if self.homes[self.named + usize::from(d.0)] is Nowhere { continue };
+                    self.touched_at(p, at);
+                    self.touched_at(k, at);
+                    self.written_at(d, at)
+                },
+                _ => {
+                    if is_note(i) || self.is_idle(i) { continue };
+                    each_use(m, f, i, |v, _| self.touched_at(v, at));
+                    if let Store(_, _, Val::Slot(s), _) = i { self.rewritten(s, at) };
+                    each_def(m, i, |r, _| self.written_at(r, at))
+                },
+            }
         };
         for k in 0..self.order.len() {
             let n = self.order[k].1;
-            let life = self.lives[n];
+            let life = &self.lives[n];
             match self.homes[n] {
                 InGpr(g) | AlsoGpr(g, _) if life.alias is Own => self.windows.take(
                     g,
@@ -580,16 +703,9 @@ impl Plan {
         let kept: Buf<u8> = Buf::new();
         for &g in self.regs.kept.row() { if self.kept >> u32::from(g) & 1 == 1 { kept.push(g) } };
         let lost = self.regs.lost;
-        self.windows.find(&self.loops, &self.calls, lost.row(), &kept);
-        for &(n, g) in &self.windows.whole { self.homes[n] = InGpr(g) };
-        for k in 0..self.order.len() {
-            let n = self.order[k].1;
-            if let Same(v) = self.lives[n].alias {
-                let u = self.name(v) ?? continue;
-                self.homes[n] = self.homes[u];
-                self.windows.share(n, u)
-            }
-        }
+        let spent = self.regs.spent;
+        self.windows.find(&self.loops, &self.calls, &self.spends, lost.row(), &kept, spent);
+        for &(n, g) in &self.windows.whole { self.homes[n] = InGpr(g) }
     }
 
     // Whether nothing reads what `i` makes, and so no code comes of it.
@@ -598,11 +714,21 @@ impl Plan {
         !calls(i) && self.homes[self.named + usize::from(d.0)] is Nowhere
     }
 
+    // `r` is written by instruction `at`.
+    fn written_at(&mut self, r: Reg, at: u32) with Alloc, Panic {
+        let n = self.named + usize::from(r.0);
+        let life = &self.lives[n];
+        let (to, made) = (life.to, if life.source is None { life.alias } else { Own });
+        if self.is_framed(n) { self.windows.touch(n, at * 2 + 1, 0, to) };
+        // One made where a variable is writes that.
+        if let Same(Val::Slot(s)) = made { self.rewritten(s, at) }
+    }
+
     // Variable `s` is written by instruction `n`, which may read it too.
     fn rewritten(&mut self, s: Slot, n: u32) with Alloc, Panic {
         let k = self.params + usize::from(s.0);
         // It takes a copy more.
-        let more = i64::from(self.often());
+        let more = i64::from(self.much);
         if self.is_framed(k) { self.windows.touch(k, double(n), -more, double(n) + 1) }
     }
 
@@ -619,7 +745,7 @@ impl Plan {
                 },
                 Own => {
                     if !self.is_framed(k) { return };
-                    return self.windows.touch(k, double(n), i64::from(self.often()), 0)
+                    return self.windows.touch(k, double(n), i64::from(self.much), 0)
                 },
             }
         }
@@ -629,60 +755,101 @@ impl Plan {
     fn flow(&mut self, m: &Mir, f: Fun) with Selects, Alloc, Panic {
         self.calls.clear();
         self.valued.clear();
+        self.steady.clear();
         self.clean.clear();
+        self.past.clear();
         self.bound.clear();
         self.loops.clear();
         self.jumps.clear();
         self.calls.push(0);
+        self.spends.clear();
+        self.spends.push(0);
         self.bare = true;
-        let (count, words) = (0u32, 0u32);
+        self.brief = true;
+        self.lends = false;
+        let (count, words, spent) = (0u32, 0u32, 0u32);
         let code = f.code.of(&m.code);
         let floats = f.params.of(&m.reps).iter().filter(|r| **r is Rep::F32 | Rep::F64).count();
         self.first = self.regs.floats.0;
         self.widest = 0;
         self.leave(floats);
+        let outs = outs(code);
+        if !code.is_empty() { self.leave(usize::from(takes(Inst::Unreachable, false))) };
         for &i in code, at in 1u32.. {
-            if let Inst::Label(l) = i {
-                self.bound.insert(l, at);
-                self.labels = max(self.labels, l.0 + 1)
-            };
-            each_target(m, i, |l| {
-                if let Some(&h) = self.bound.get(l) { self.loops.push((h, at)) };
-                let k = usize::from(l.0);
-                if self.jumps.len() <= k { self.jumps.resize(k + 1, (0, at)) };
-                self.jumps[k] = match self.jumps[k] {
-                    (0, _) => (1, at),
-                    (n, first) => (n + 1, first),
-                }
-            });
-            if calls(i) {
-                self.bare = false;
-                // After one that does not return nothing asks for what it lost.
-                if !is_last(code, usize::from(at)) { count += 1 };
-                let taken = taken(self.regs, m, i);
-                words = max(words, taken.words);
-                self.leave(taken.floats)
-            };
-            self.leave(usize::from(takes(i)));
-            each_def(m, i, |_, r| if fills(r) { self.widest = max(self.widest, bytes(r)) });
             match i {
-                // A vector that no register holds is copied piece by piece, from its address.
-                Load(_, r, _, _) if !is_vector(r) || works(i, Varies) is AtOnce => (),
-                Store(r, v, _, _) if !is_vector(r) || works(i, Varies) is AtOnce => self.value(v),
-                Copy(_, _, _) if !calls(i) => (),
-                Fill(_, b, _) if !calls(i) => self.value(b),
-                Inst::Offset(_, _, Val::Bits(_), _) | Within(_, _, Val::Bits(_), _) => (),
-                _ => each_use(m, f, i, |v, _| self.value(v)),
+                Inst::Label(l) => {
+                    self.knows(l);
+                    self.bound[l.0] = at;
+                    self.labels = max(self.labels, l.0 + 1)
+                },
+                // No code of these is a call.
+                Inst::Jump(l) => self.jump(l, at),
+                Branch(v, x, y) | Unwinds(v, x, y) => {
+                    self.jump(x, at);
+                    self.jump(y, at);
+                    self.value(v)
+                },
+                Load(_, r, _, _) if !is_vector(r) => (),
+                Store(r, v, _, _) if !is_vector(r) => self.value(v),
+                Inst::Offset(d, p, Val::Bits(_), _) | Within(d, p, Val::Bits(_), _) => {
+                    if let Val::Reg(p) = p { self.past.push((d, p)) }
+                },
+                First(_, v) | Second(_, v) => self.value(v),
+                _ => {
+                    each_target(m, i, |l| self.jump(l, at));
+                    if calls(i) {
+                        self.bare = false;
+                        // Another function of the program does not keep what C's do.
+                        if i is Inst::Call(_, _, _, _) { self.lends = true };
+                        // After one that does not return, or whose answer is the function's, nothing
+                        // asks for what it lost.
+                        let last = is_last(m, code, usize::from(at), &outs);
+                        if !last { count += 1 };
+                        // What a float is made by is called with no thought of the frame.
+                        self.brief &= last
+                            && !(i is Inst::Bin(_, _, _, _, _)
+                                | Inst::Un(_, _, _, _)
+                                | MulAdd(_, _, _, _, _));
+                        let taken = taken(self.regs, m, i);
+                        words = max(words, taken.words);
+                        self.leave(taken.floats)
+                    };
+                    // Vectors of one number are read as this goes, where they stand in order.
+                    if repeats(i).is_some() && let Some(d) = written(&i).0 {
+                        self.steady.insert(d);
+                    };
+                    let steady = if let Inst::Bin(_, _, _, _, Val::Reg(n)) = i {
+                        self.steady.contains(n)
+                    } else {
+                        false
+                    };
+                    self.leave(usize::from(takes(i, steady)));
+                    if spends(i) { spent += 1 };
+                    each_def(
+                        m,
+                        i,
+                        |_, r| if is_vector(r) && fills(r) {
+                            self.widest = max(self.widest, bytes(r))
+                        },
+                    );
+                    match i {
+                        // A vector that no register holds is copied piece by piece, from its address.
+                        Load(_, _, _, _) if works(i, Varies) is AtOnce => (),
+                        Store(_, v, _, _) if works(i, Varies) is AtOnce => self.value(v),
+                        Copy(_, _, _) if !calls(i) => (),
+                        Fill(_, b, _) if !calls(i) => self.value(b),
+                        _ => each_use(m, f, i, |v, _| self.value(v)),
+                    }
+                },
             };
-            self.calls.push(count)
+            self.calls.push(count);
+            self.spends.push(spent)
         };
         // An address is a value where one a constant past it is. Nearly all stand in order.
         loop {
             let more = false;
-            for i in code.iter().rev() {
-                if let Inst::Offset(d, Val::Reg(p), Val::Bits(_), _) | Within(d, Val::Reg(p), Val::Bits(_), _) = *i {
-                    if self.valued.contains(d) && self.valued.insert(p) { more = true }
-                }
+            for &(d, p) in self.past.iter().rev() {
+                if self.valued.contains(d) && self.valued.insert(p) { more = true }
             };
             if !more { break }
         }
@@ -700,10 +867,8 @@ impl Plan {
         };
         self.broken.clear();
         for &(h, j) in &self.loops {
-            if self.calls[usize::from(h)] < self.calls[usize::from(j)] {
-                if let Inst::Label(l) = code[usize::from(h) - 1] {
-                    self.broken.insert(l.0);
-                }
+            if self.calls[h] < self.calls[j] && let Inst::Label(l) = code[usize::from(h) - 1] {
+                self.broken.insert(l.0);
             }
         };
         self.entered.clear();
@@ -736,6 +901,25 @@ impl Plan {
                 next += 1
             }
         }
+    }
+
+    // Makes room for what is known of label `l`.
+    fn knows(&mut self, l: Label) with Alloc, Panic {
+        let n = usize::from(l.0) + 1;
+        if self.bound.len() < n {
+            self.bound.resize(n, 0);
+            self.jumps.resize(n, (0, 0))
+        }
+    }
+
+    // Instruction `at` may go to `l`.
+    fn jump(&mut self, l: Label, at: u32) with Alloc, Panic {
+        self.knows(l);
+        let h = self.bound[l.0];
+        if h != 0 { self.loops.push((h, at)) };
+        let j = &mut self.jumps[l.0];
+        if j.0 == 0 { j.1 = at };
+        j.0 += 1
     }
 
     fn value(&mut self, v: Val) with Alloc {
@@ -808,7 +992,7 @@ impl Plan {
             };
             let w = self.moves[n];
             let v = self.params + k;
-            let life = self.lives[w.value];
+            let life = &self.lives[w.value];
             if w.store {
                 // A constant has no life of its own.
                 self.moves[n].early &= life.fixed is None
@@ -817,24 +1001,31 @@ impl Plan {
                 self.touched[k] = u32::try_from(n + 1).expect("a function's moves");
                 continue
             };
-            self.lives[v].uses += 1;
-            if life.alias is Own && 0 < life.uses && life.to <= double(self.until_store(m, f, w)) {
-                self.lives[w.value].alias = Same(Val::Slot(w.slot));
-                self.lives[v].framed |= life.framed;
-                self.lives[v].weight += life.weight;
-                self.lives[v].to = max(self.lives[v].to, life.to)
+            let joins = life.alias is Own
+                && 0 < life.uses
+                && life.to <= double(self.until_store(m, f, w));
+            let (framed, weight, to) = (life.framed, life.weight, life.to);
+            if joins { self.lives[w.value].alias = Same(Val::Slot(w.slot)) };
+            let var = &mut self.lives[v];
+            var.uses += 1;
+            if joins {
+                var.framed |= framed;
+                var.weight += weight;
+                var.to = max(var.to, to)
             }
         }
         // The last instruction that reads a value made in each variable before.
         self.touched.fill(0);
         for &w in &self.moves {
-            let life = self.lives[w.value];
+            // A load's is of another kind, and most are one.
+            if !w.early { continue };
+            let life = &self.lives[w.value];
+            if life.branched || !(life.alias is Own) { continue };
+            let life = *life;
             let k = usize::from(w.slot.0);
             // None of this one may be made before what it takes the place of is read.
             let since = max(w.since, self.touched[k]);
-            if !w.early || life.branched || !(life.alias is Own) || life.from / 2 < since {
-                continue
-            };
+            if life.from / 2 < since { continue };
             self.touched[k] = max(self.touched[k], life.to / 2);
             let v = self.params + k;
             self.lives[w.value].alias = Same(Val::Slot(w.slot));
@@ -864,13 +1055,14 @@ impl Plan {
         // until the next.
         for k in 0..self.order.len() {
             let n = self.order[k].1;
-            let life = self.lives[n];
+            let life = &self.lives[n];
             if !(life.alias is Own) || life.uses == 0 || life.branched { continue };
             // A constant is made nowhere.
             if life.fixed is Some(_) || life.stays is Some(_) { continue };
             let v = self.own(life.first ?? continue) ?? continue;
             if v < self.params || self.named <= v || self.lives[v].rep != life.rep { continue };
             if !self.is_spare(m, f, n, v) { continue };
+            let life = *life;
             self.lives[n].alias = Same(Val::Slot(Slot((v - self.params).wrap::<u32>())));
             let var = &mut self.lives[v];
             var.framed |= life.framed;
@@ -901,7 +1093,7 @@ impl Plan {
     // Whether nothing reads value `n` on any way on from instruction `at` before it is made again,
     // as far as a look at `LOOK` instructions tells.
     fn is_done(&self, m: &Mir, f: Fun, at: u32, n: usize) -> Bool with Alloc, Panic {
-        let life = self.lives[n];
+        let life = &self.lives[n];
         self.goes_on(m, f, at, |at, i| {
             // Outside its life it is read no more, or made first.
             if at <= life.from / 2 || life.to < double(at) { return Some(true) };
@@ -912,7 +1104,7 @@ impl Plan {
     // Whether variable `v` holds nothing from where value `n` is made to its next write, on every way
     // on from there, and nothing reads the value after that.
     fn is_spare(&self, m: &Mir, f: Fun, n: usize, v: usize) -> Bool with Alloc, Panic {
-        let var = self.lives[v];
+        let var = &self.lives[v];
         self.goes_on(m, f, self.lives[n].from / 2, |at, i| {
             if at < var.from / 2 || var.to < double(at) { return Some(true) };
             let stored = if let Store(_, x, Val::Slot(s), _) = i {
@@ -987,20 +1179,21 @@ impl Plan {
 
     // Reads the lives off the code.
     fn read(&mut self, m: &Mir, f: Fun) with Selects, Alloc, Panic {
-        self.open.clear();
+        self.starts();
         self.loaded.clear();
         self.tests.clear();
         self.small.clear();
         self.joined.clear();
         self.folds.clear();
         self.common.clear();
-        self.rare = false;
+        self.prompt.clear();
+        let late = false;
         self.made.clear();
         self.made.push(0);
         let made = 0u64;
         // The last comparison of two values for being the same, and whether it holds where they are.
         let alike: Option<(Reg, Bool)> = None;
-        let next = 0usize;
+        let given = alike;
         let last: Option<usize> = None;
         let twofold = false;
         // Where the block being read starts, or the one before it where that runs on into it but
@@ -1009,41 +1202,112 @@ impl Plan {
         let on: Option<(Label, Label, u32)> = None;
         let code = f.code.of(&m.code);
         for &i in code, at in 1u32.. {
-            while let Some(l) = self.open.last() {
-                if at <= l.1 { break };
-                self.open.pop();
-            }
-            while next < self.loops.len() && self.loops[next].0 == at {
-                self.open.push(self.loops[next]);
-                next += 1
-            };
-            if let Inst::Label(l) = i { self.rare = !self.common.contains(l.0) };
+            if self.turns <= at { self.turn(at) };
             let k = usize::from(at);
-            if self.calls[k - 1] < self.calls[k] { made += u64::from(self.often()) };
+            if self.calls[k - 1] < self.calls[k] { made += u64::from(self.much) };
             self.made.push(made);
             if is_note(i) { continue };
+            // Most are one of these.
+            let plain = match i {
+                Inst::Label(l) => {
+                    self.enters(l);
+                    late = !self.prompt.contains(l.0);
+                    start = at;
+                    self.tests.clear();
+                    if let Some((x, y, from)) = on.take() {
+                        if l == x {
+                            // The block of `x` is all there may be before that of `y`.
+                            on = Some((y, y, from))
+                        } else if l == y && x == y {
+                            let ended = code[usize::from(at) - 2] is Inst::Unreachable;
+                            if ended && self.jumps[usize::from(l.0)].0 == 1 { start = from }
+                        }
+                    };
+                    self.loaded.clear();
+                    true
+                },
+                Inst::Jump(_) => {
+                    self.leads(m, i, alike, given, late);
+                    self.loaded.clear();
+                    true
+                },
+                Branch(v, x, y) => {
+                    self.leads(m, i, alike, given, late);
+                    on = Some((x, y, start));
+                    self.fold(i, double(at));
+                    self.used(v, double(at));
+                    if let Some(n) = last {
+                        if self.name(v) == Some(n) { self.lives[n].branched = true }
+                    };
+                    self.loaded.clear();
+                    true
+                },
+                Unwinds(v, _, _) => {
+                    self.leads(m, i, alike, given, late);
+                    self.fold(i, double(at));
+                    self.used(v, double(at));
+                    self.loaded.clear();
+                    true
+                },
+                Load(d, r, p, _) if !is_vector(r) => {
+                    self.used(p, double(at));
+                    let source = self.variable(p);
+                    if let Some(slot) = source {
+                        self.moved(slot);
+                        let value = self.named + usize::from(d.0);
+                        self.moves.push(Move { slot, value, at, store: false });
+                        self.touched[usize::from(slot.0)] = at
+                    } else {
+                        if r is I8 | I16 | I32 {
+                            self.clean.insert(d);
+                        };
+                        if !(r is Rep::View) { self.loaded.push((d, p, r)) }
+                    };
+                    self.made_at(d, Life { source, ..self.fresh(r, at) });
+                    true
+                },
+                Store(r, v, p, _) if !is_vector(r) => {
+                    self.used(v, double(at));
+                    self.used(p, double(at));
+                    match self.variable(p) {
+                        Some(slot) => self.kept(slot, v, at, start),
+                        None => self.loaded.clear(),
+                    };
+                    true
+                },
+                Inst::Offset(d, p, k, _) | Within(d, p, k, _) => {
+                    self.used(p, double(at));
+                    self.used(k, double(at));
+                    self.made_at(d, Life { alias: self.alias(i), ..self.fresh(Rep::Ptr, at) });
+                    true
+                },
+                First(d, v) | Second(d, v) => {
+                    self.used(v, double(at));
+                    let rep = if i is First(_, _) { Rep::Ptr } else { I64 };
+                    self.made_at(d, Life { alias: self.alias(i), ..self.fresh(rep, at) });
+                    true
+                },
+                _ => false,
+            };
+            if plain {
+                twofold = false;
+                last = None;
+                continue
+            };
             if let Inst::Test(d, o, _, a, b) = i {
-                if o is Test::Eq | Test::Ne && !is_constant(a) && !is_constant(b) {
-                    alike = Some((d, o is Test::Eq))
+                if o is Test::Eq | Test::Ne {
+                    let is = Some((d, o is Test::Eq));
+                    if !is_constant(a) && !is_constant(b) { alike = is };
+                    given = if self.open.is_empty() { alike } else { is }
                 }
             };
-            if !self.rare { self.goes(m, i, alike) };
-            if let Inst::Label(l) = i {
-                start = at;
-                self.tests.clear();
-                if let Some((x, y, from)) = on.take() {
-                    if l == x {
-                        // The block of `x` is all there may be before that of `y`.
-                        on = Some((y, y, from))
-                    } else if l == y && x == y {
-                        let ended = is_last(code, usize::from(at) - 2);
-                        if ended && self.jumps[usize::from(l.0)].0 == 1 { start = from }
-                    }
-                }
-            } else if let Branch(_, x, y) = i {
-                on = Some((x, y, start))
+            self.leads(m, i, alike, given, late);
+            let by = match i {
+                // What picks may be known, or what is picked from.
+                Inst::Bin(_, Lookup16, _, a, _) if self.count(a) is Constant => Constant,
+                Inst::Bin(_, _, _, _, b) => self.count(b),
+                _ => Varies,
             };
-            let by = if let Inst::Bin(_, _, _, _, b) = i { self.count(b) } else { Varies };
             let how = works(i, by);
             self.able = !(how is Framed);
             let able = self.able;
@@ -1052,18 +1316,31 @@ impl Plan {
             each_def(m, i, |_, r| { whole |= is_vector(r) && !(how is AtOnce) });
             let when = double(at) + (if whole { 1 } else { 0 });
             self.fold(i, when);
-            if let Inst::Bin(d, And, r, a, b) = i {
-                if is_vector(r) && (self.is_nibbles(a) || self.is_nibbles(b)) {
+            match i {
+                Inst::Bin(d, And, r, a, b) if is_vector(r)
+                    && (self.is_nibbles(a) || self.is_nibbles(b)) => {
                     self.small.insert(d);
-                }
+                },
+                Inst::Bin(d, ShrU, Rep::Vector(Lane::Int, _, 8), _, Val::Reg(n)) => {
+                    if let Fixed(k) = self.count(Val::Reg(n)) {
+                        if 4 <= k & 255 && k & 255 < 8 {
+                            self.small.insert(d);
+                        }
+                    }
+                },
+                Inst::Cast(d, Cast::Same, _, _, v) if self.is_small(v) => {
+                    self.small.insert(d);
+                },
+                _ => (),
             };
             let joined = self.at_once(i);
             each_use(m, f, i, |v, _| if joined != Some(v) { self.used(v, when) });
-            if let Inst::Test(d, _, r, _, _) = i { if is_vector(r) { self.tests.push((d, i)) } };
-            self.wishes(m, f, i);
-            if let (Branch(v, _, _), Some(n)) = (i, last) {
-                if self.name(v) == Some(n) { self.lives[n].branched = true }
+            if let (Some(v), Inst::Un(_, _, _, _)) = (joined, i) && let Some(x) = self.signs(v) {
+                // It reads what was compared.
+                self.used(x, when)
             };
+            if let Inst::Test(d, _, r, _, _) = i && is_vector(r) { self.tests.push((d, i)) };
+            self.wishes(m, f, i);
             if let (Inst::Select(_, r, v, _, _), Some(n), false) = (i, last, twofold) {
                 if !is_vector(r) && self.name(v) == Some(n) { self.lives[n].branched = true }
             };
@@ -1071,51 +1348,25 @@ impl Plan {
             twofold = i is Inst::Test(_, FEq | FNe, _, _, _);
             last = None;
             let alias = self.alias(i);
-            if let Load(d, I8 | I16 | I32, p, _) = i {
-                let variable = if let Val::Slot(s) = p { self.is_variable(s) } else { false };
-                if !variable {
-                    self.clean.insert(d);
-                }
-            };
             let first = match i {
                 Inst::Bin(_, _, _, a, _) | Inst::Un(_, _, _, a) => Some(a),
                 Inst::Trap(_, _, _, _, a, _) | Inst::Select(_, _, _, _, a) => Some(a),
                 _ => None,
             };
-            let source = match i {
-                Load(_, _, Val::Slot(s), _) if self.is_variable(s) => Some(s),
-                _ => None,
-            };
-            if let Store(_, v, Val::Slot(slot), _) = i {
-                if self.is_variable(slot) {
-                    self.moved(slot);
-                    let often = self.often();
-                    self.lives[self.params + usize::from(slot.0)].writes += often;
-                    if let Some(value) = self.name(v) {
-                        let from = self.lives[value].from / 2;
-                        let k = usize::from(slot.0);
-                        let since = max(start, self.touched[k]);
-                        self.moves.push(Move {
-                            slot,
-                            value,
-                            at,
-                            store: true,
-                            early: since <= from,
-                            since,
-                        })
-                    } else {
-                        // A constant: a store all the same.
-                        self.moves.push(Move { slot, value: 0, at, store: true })
-                    };
-                    self.touched[usize::from(slot.0)] = at
-                }
+            let source = if let Load(_, _, p, _) = i { self.variable(p) } else { None };
+            if let Store(_, v, p, _) = i && let Some(slot) = self.variable(p) {
+                self.kept(slot, v, at, start)
             };
             let stays = match i {
-                Load(_, r, p, _) if stays(r) => constant_at(m, p),
+                Load(_, r, p, _) if stays(r) => if self.constant_at(m, p) is Some(_) {
+                    Some(p)
+                } else {
+                    None
+                },
                 _ => None,
             };
             let called = match i {
-                Inst::Call(Some(d), _, g, _) => Some((d, *m.funs.at(g))),
+                Inst::Call(Some(d), _, g, _) => Some((d, m.funs.at(g).cited)),
                 _ => None,
             };
             each_def(m, i, |r, rep| {
@@ -1124,17 +1375,17 @@ impl Plan {
                 if self.lives.len() <= n { self.lives.resize(n + 1, blank) };
                 let from = double(at) + 1;
                 let came = match called {
-                    Some((d, callee)) if d == r && !is_vector(rep) => Some(
-                        self.regs.answer(callee, rep),
+                    Some((d, cited)) if d == r && !is_vector(rep) => Some(
+                        self.regs.answer(cited, rep),
                     ),
                     _ => None,
                 };
                 if let Some(slot) = source {
                     self.moved(slot);
                     self.moves.push(Move { slot, value: n, at, store: false });
-                    self.touched[usize::from(slot.0)] = at
+                    self.touched[slot.0] = at
                 };
-                let weight = self.often();
+                let weight = self.much;
                 let life = Life {
                     rep,
                     from,
@@ -1156,6 +1407,7 @@ impl Plan {
             });
             let asks = i is Inst::Test(_, _, _, _, _)
                 | Inst::Trap(_, _, _, _, _, _)
+                | Inst::Trade { .. }
                 | Inst::Un(_, AnyLane | AllLanes, _, _);
             if !asks || whole { last = None };
             let variable = if let Load(_, _, Val::Slot(s), _) | Store(_, _, Val::Slot(s), _) = i {
@@ -1176,6 +1428,43 @@ impl Plan {
         }
     }
 
+    // The variable that the address `p` is.
+    fn variable(&self, p: Val) -> Option<Slot> with Panic {
+        if let Val::Slot(s) = p && self.is_variable(s) { Some(s) } else { None }
+    }
+
+    // Instruction `at`, in the block that starts at `start`, stores `v` to the variable `slot`.
+    fn kept(&mut self, slot: Slot, v: Val, at: u32, start: u32) with Alloc, Panic {
+        self.moved(slot);
+        self.lives[self.params + usize::from(slot.0)].writes += self.much;
+        if let Some(value) = self.name(v) {
+            let from = self.lives[value].from / 2;
+            let since = max(start, self.touched[slot.0]);
+            let early = since <= from;
+            self.moves.push(Move { slot, value, at, store: true, early, since })
+        } else {
+            // A constant: a store all the same.
+            self.moves.push(Move { slot, value: 0, at, store: true })
+        };
+        self.touched[slot.0] = at
+    }
+
+    // The life of an `rep` that instruction `at` makes, before anything reads it.
+    fn fresh(&self, rep: Rep, at: u32) -> Life {
+        let from = double(at) +% 1;
+        Life { rep, from, to: from, weight: self.much, writes: self.much }
+    }
+
+    // `d` lives as `life`.
+    fn made_at(&mut self, d: Reg, life: Life) with Alloc, Panic {
+        let n = self.named + usize::from(d.0);
+        if self.lives.len() <= n {
+            self.lives.resize(n + 1, Life { rep: Rep::I1, from: 0, to: 0 })
+        };
+        self.order.push((life.from, n));
+        self.lives[n] = life
+    }
+
     // The value `v` is, or stands for alone.
     fn own(&self, v: Val) -> Option<usize> with Panic {
         let v = v;
@@ -1194,10 +1483,10 @@ impl Plan {
         let taken = self.regs.taken();
         match i {
             Inst::Return(_, Some(v)) => if let Some(r) = f.ret {
-                if !is_vector(r) { self.wish(v, self.regs.answer(f, r)) }
+                if !is_vector(r) { self.wish(v, self.regs.answer(f.cited, r)) }
             },
             Inst::Call(_, _, g, args) => {
-                let f = *m.funs.at(g);
+                let f = m.funs.at(g);
                 let taken = self.regs.taken_by(f);
                 if answers_apart(f.ret) {
                     taken.next(Rep::Ptr);
@@ -1223,34 +1512,70 @@ impl Plan {
                 if let Alias::Both(p, q) = self.lives[n].alias {
                     self.wish(p, Spot::Int(a));
                     self.wish(q, Spot::Int(b))
-                } else if let Some(n) = self.own(v) {
-                    if self.lives[n].wish is None { self.lives[n].wish = Some(to) }
+                } else if let Some(n) = self.own(v) && self.lives[n].wish is None {
+                    self.lives[n].wish = Some(to)
                 }
             },
             _ => (),
         }
     }
 
-    // Marks where `i`, in a block that is not rare, goes in the common way: two values are seldom
-    // the same, and a call seldom unwinds. To leave a loop is always common.
-    fn goes(&mut self, m: &Mir, i: Inst, alike: Option<(Reg, Bool)>) with Alloc, Panic {
-        let seldom = match i {
-            Branch(Val::Reg(c), x, y) => match alike {
-                Some((d, same)) if d == c => Some(if same { x } else { y }),
-                _ => None,
-            },
-            Unwinds(_, x, _) => Some(x),
+    // Marks where `i` goes in the common way, for a block that is not seldom run: two values are
+    // seldom the same, as `alike` says of the comparison of two, and a call seldom unwinds. To leave a
+    // loop is always common. And the same by `given`, for where the code stands, in a block not `late`.
+    fn leads(
+        &mut self,
+        m: &Mir,
+        i: Inst,
+        alike: Option<(Reg, Bool)>,
+        given: Option<(Reg, Bool)>,
+        late: Bool,
+    ) with Alloc, Panic {
+        let seldom = |by: Option<(Reg, Bool)>| match (i, by) {
+            (Branch(Val::Reg(c), x, y), Some((d, same))) if d == c => Some(
+                if same { x } else { y },
+            ),
+            (Unwinds(_, x, _), _) => Some(x),
             _ => None,
         };
-        let end = if let Some(l) = self.open.last() { l.1 } else { u32::MAX };
+        let (one, two) = (seldom(alike), seldom(given));
+        let (rare, end) = (self.rare, if let Some(l) = self.open.last() { l.1 } else { u32::MAX });
         each_target(m, i, |l| {
-            let inside = (self.bound.get(l).copied() ?? 0) <= end;
-            if seldom != Some(l) || !inside {
+            let leaves = end < self.bound[l.0];
+            if !rare && (leaves || one != Some(l)) {
                 self.common.insert(l.0);
+            };
+            if !late && (leaves || two != Some(l)) {
+                self.prompt.insert(l.0);
             }
         })
     }
 
+    // The global that `p` is an address in, and how far, where nothing ever writes there.
+    pub fn constant_at(&self, m: &Mir, p: Val) -> Option<(Global, u64)> with Panic {
+        let (p, off) = (p, 0u64);
+        loop {
+            match p {
+                Val::Global(g) => return m.globals.at(g).value.map(|_| (g, off)),
+                Val::Reg(_) => {
+                    let Beyond(q, k) = self.lives[self.name(p)?].alias else { return None };
+                    off = off +% i64::from(k).wrap::<u64>();
+                    p = q
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    // Whether nothing reads `d`.
+    pub fn is_unread(&self, d: Reg) -> Bool with Panic {
+        self.lives[self.named + usize::from(d.0)].uses == 0
+    }
+
+    // Whether one instruction alone reads `d`.
+    pub fn is_once(&self, d: Reg) -> Bool with Panic {
+        self.lives[self.named + usize::from(d.0)].uses == 1
+    }
     // Whether each byte of the vector `v` is known to be below 16.
     pub fn is_small(&self, v: Val) -> Bool {
         if let Val::Reg(r) = v { self.small.contains(r) } else { false }
@@ -1262,12 +1587,33 @@ impl Plan {
         None
     }
 
-    // What the choice `i` is by, where it is done as one with the comparison that makes it, which
-    // this does not read then.
-    fn at_once(&mut self, i: Inst) -> Option<Val> with Selects, Alloc {
-        let Inst::Select(_, _, c, _, _) = i else { return None };
+    // What the mask `v` says the highest bits of, where what asks for its bits was read as one with the
+    // comparison that makes it.
+    pub fn signs(&self, v: Val) -> Option<Val> with Panic {
+        self.signed(self.joined(v)?)
+    }
+
+    // The bytes whose highest bits `test` answers.
+    fn signed(&self, test: Inst) -> Option<Val> with Panic {
+        let Inst::Test(_, o, Rep::Vector(Lane::Int, _, 8), a, x) = test else { return None };
+        let Fixed(n) = self.count(a) else { return None };
+        if o is LeU && n == 0x8080_8080_8080_8080 || o is LtU && n == 0x7F7F_7F7F_7F7F_7F7F {
+            Some(x)
+        } else {
+            None
+        }
+    }
+
+    // What the choice `i` is by, or whose bits it asks for, where it is done as one with the
+    // comparison that makes it, which this does not read then.
+    fn at_once(&mut self, i: Inst) -> Option<Val> with Selects, Alloc, Panic {
+        let (c, asks) = match i {
+            Inst::Select(_, _, c, _, _) => (c, false),
+            Inst::Un(_, LaneBits | AnyLane, _, c) => (c, true),
+            _ => return None,
+        };
         for &(d, test) in &self.tests {
-            if c == Val::Reg(d) && joins(i, test) {
+            if c == Val::Reg(d) && joins(i, test) && (!asks || self.signed(test).is_some()) {
                 self.joined.push((d, test));
                 return Some(c)
             }
@@ -1286,6 +1632,13 @@ impl Plan {
                 let (e, p, r) = self.loaded[k];
                 if e == d && r == rep {
                     self.folds.push((self.named + usize::from(d.0), p));
+                    if let Inst::Bin(_, _, _, a, b) = i {
+                        for u in [a, b] {
+                            if v == Some(u) { continue };
+                            let n = self.name(u) ?? continue;
+                            self.lives[n].beside += self.much
+                        }
+                    };
                     return self.lasts(p, when)
                 }
             }
@@ -1310,7 +1663,7 @@ impl Plan {
 
     // Value `n` is still read at `when`, or past the loop it is read in and not made in.
     fn stretch(&mut self, n: usize, when: u32) with Panic {
-        if let Some(s) = self.lives[n].source { self.touched[usize::from(s.0)] = when / 2 };
+        if let Some(s) = self.lives[n].source { self.touched[s.0] = when / 2 };
         let from = self.lives[n].from;
         let to = when;
         for &(start, end) in &self.open {
@@ -1322,21 +1675,53 @@ impl Plan {
         self.lives[n].to = max(self.lives[n].to, to)
     }
 
-    // What a read or a write counts for where the code being read is.
-    fn often(&self) -> u32 with Panic {
+    // Starts a reading of the code.
+    fn starts(&mut self) with Alloc, Panic {
+        self.open.clear();
+        self.rare = false;
+        self.coming = 0;
+        self.turn(1)
+    }
+
+    // Comes to instruction `at`, where loops end or start.
+    fn turn(&mut self, at: u32) with Alloc, Panic {
+        while let Some(l) = self.open.last() {
+            if at <= l.1 { break };
+            self.open.pop();
+        };
+        while self.coming < self.loops.len() && self.loops[self.coming].0 == at {
+            self.open.push(self.loops[self.coming]);
+            self.coming += 1
+        };
+        self.turns = u32::MAX;
+        if let Some(l) = self.open.last() { self.turns = l.1 + 1 };
+        if self.coming < self.loops.len() {
+            self.turns = min(self.turns, self.loops[self.coming].0)
+        };
+        self.counts()
+    }
+
+    // Comes to the block `l`.
+    fn enters(&mut self, l: Label) with Panic {
+        self.rare = !self.common.contains(l.0);
+        self.counts()
+    }
+
+    // Finds what a read or a write counts for where the code being read is.
+    fn counts(&mut self) with Panic {
         let n = 8 << (3 * min(self.open.len(), 4)).wrap::<u32>();
-        if self.rare { n / 8 } else { n }
+        self.much = if self.rare { n / 8 } else { n }
     }
 
     // Variable `s` is read or written.
     fn moved(&mut self, s: Slot) with Panic {
-        let n = self.often();
+        let n = self.much;
         self.lives[self.params + usize::from(s.0)].weight += n
     }
 
     // `v` is read at `when`.
     fn used(&mut self, v: Val, when: u32) with Panic {
-        let often = self.often();
+        let often = self.much;
         let v = v;
         loop {
             let n = self.name(v) ?? return;
@@ -1378,9 +1763,7 @@ impl Plan {
                 _ => Panic.panic("a view is in two registers or on the frame"),
             },
             Beyond(v, k) => {
-                if held(v) {
-                    if let Home::Past(u, j) = self.home(v) { return Home::Past(u, j +% k) }
-                };
+                if held(v) && let Home::Past(u, j) = self.home(v) { return Home::Past(u, j +% k) };
                 Home::Past(v, k)
             },
             Reach(p, k, s) => Indexed(p, k, s),
@@ -1408,11 +1791,26 @@ impl Plan {
         let near = if let InReal(x) = given { x } else { self.first };
         let given = if let InGpr(g) = given { Some(g) } else { None };
         // A call writes a vector it answers whether that is read or not.
-        if life.uses == 0 && !is_vector(life.rep) { return Nowhere };
+        if life.uses == 0 {
+            let joined = self.joined.iter().any(|j| self.named + usize::from(j.0.0) == n);
+            if joined || !is_vector(life.rep) { return Nowhere }
+        };
         if life.branched && life.uses == 1 { return Flags };
         let whole = fills(life.rep) && !life.framed;
         if whole {
-            if let Some(b) = life.fixed { return Repeated(b) };
+            if let Some(b) = life.fixed {
+                // One load of it is less than one for each time.
+                if life.beside < 2 * (life.writes + 8) || self.crossed(life) { return Repeated(b) };
+                for x in self.first..end {
+                    let k = usize::from(x);
+                    if self.float_until[k] < life.from {
+                        self.float_until[k] = life.to;
+                        self.float_holder[k] = n;
+                        return InReal(x)
+                    }
+                };
+                return Repeated(b)
+            };
             if let Some(p) = life.stays { return InMemory(p) }
         };
         let crossed = self.crossed(life);
@@ -1441,7 +1839,7 @@ impl Plan {
             let least = life;
             let worst: Option<u8> = None;
             for x in self.first..end {
-                let other = self.lives[self.float_holder[usize::from(x)]];
+                let other = self.lives[self.float_holder[x]];
                 if other.is_less(least) {
                     least = other;
                     worst = Some(x)
@@ -1474,10 +1872,8 @@ impl Plan {
                     }
                 };
                 if let Some(home) = self.two(life, crossed) { return home };
-                if crossed && shared {
-                    if let Some(home) = self.two(life, false) {
-                        return self.lodged(n, home, true, around)
-                    }
+                if crossed && shared && let Some(home) = self.two(life, false) {
+                    return self.lodged(n, home, true, around)
                 };
                 self.framed(life, 1)
             },
@@ -1497,14 +1893,12 @@ impl Plan {
                     self.take(g, n, life.to);
                     return InGpr(g)
                 };
-                if crossed && shared {
-                    if let Some(g) = self.free(life, false, given) {
-                        self.take(g, n, life.to);
-                        // Most of its reads would have cost nothing on the frame: it is soon to
-                        // give way.
-                        if !around { self.lives[n].weight /= 8 };
-                        return self.lodged(n, InGpr(g), true, around)
-                    }
+                if crossed && shared && let Some(g) = self.free(life, false, given) {
+                    self.take(g, n, life.to);
+                    // Most of its reads would have cost nothing on the frame: it is soon to
+                    // give way.
+                    if !around { self.lives[n].weight /= 8 };
+                    return self.lodged(n, InGpr(g), true, around)
                 };
                 // The one a register does the least for goes to the frame, this or another.
                 let worst: Option<u8> = None;
@@ -1512,7 +1906,7 @@ impl Plan {
                 for list in [if shared { regs.lost.row() } else { &[] }, regs.kept.row()] {
                     for &g in list {
                         let k = usize::from(g);
-                        if self.holder[k] == PAIRED { continue };
+                        if self.holder[k] == PAIRED || self.is_spent(g, life) { continue };
                         let other = self.lives[self.holder[k]];
                         if other.is_less(least) {
                             least = other;
@@ -1521,7 +1915,7 @@ impl Plan {
                     }
                 };
                 let g = worst ?? return self.framed(life, 0);
-                self.evict(self.holder[usize::from(g)], 0);
+                self.evict(self.holder[g], 0);
                 self.take(g, n, life.to);
                 self.lodged(n, InGpr(g), crossed && regs.lost.row().contains(&g), around)
             },
@@ -1553,11 +1947,15 @@ impl Plan {
 
     // How often a call is made during `life`.
     fn crossings(&self, life: Life) -> u64 with Panic {
-        self.made[usize::from(life.to / 2) - 1] - self.made[usize::from(life.from / 2)]
+        self.made[usize::from(life.to / 2) - 1] - self.made[life.from / 2]
     }
 
     // Has the frame hold value `other`, in a place of `8 << rank` bytes.
     fn evict(&mut self, other: usize, rank: usize) with Alloc, Panic {
+        if let Some(b) = self.lives[other].fixed {
+            self.homes[other] = Repeated(b);
+            return
+        };
         if let AlsoGpr(_, at) | AlsoReal(_, at, _) = self.homes[other] {
             self.homes[other] = OnFrame(at);
             return
@@ -1572,13 +1970,13 @@ impl Plan {
     // Two registers free from the start of `life`.
     fn two(&mut self, life: Life, crossed: Bool) -> Option<Home<u8, u8>> with Panic {
         let a = self.free(life, crossed, None)?;
-        let was = self.until[usize::from(a)];
+        let was = self.until[a];
         self.take(a, PAIRED, life.to);
         if let Some(b) = self.free(life, crossed, None) {
             self.take(b, PAIRED, life.to);
             return Some(InTwo(a, b))
         };
-        self.until[usize::from(a)] = was;
+        self.until[a] = was;
         None
     }
 
@@ -1590,7 +1988,14 @@ impl Plan {
         if !crossed { return home };
         let vector = is_vector(life.rep);
         let wide = life.rep is Rep::View || vector;
-        let room = if vector { max(bytes(life.rep), 16) } else { 8 };
+        // As it is written, for what is read back wider waits until all of it is there.
+        let room = if vector {
+            max(bytes(life.rep), 16)
+        } else if life.rep is Rep::F32 {
+            4
+        } else {
+            8
+        };
         let rank = if wide { class(max(room, 16)) } else { 0 };
         let OnFrame(at) = self.framed(life, rank) else { return home };
         match home {
@@ -1614,14 +2019,19 @@ impl Plan {
         if self.regs.kept.row().contains(&g) { self.kept |= 1 << u32::from(g) }
     }
 
-    fn is_free(&self, g: u8, life: Life) -> Bool {
-        self.until[usize::from(g & 31)] < life.from
+    fn is_free(&self, g: u8, life: Life) -> Bool with Panic {
+        self.until[usize::from(g & 31)] < life.from && !self.is_spent(g, life)
+    }
+
+    // Whether an instruction writes `g` for its own while `life` lasts.
+    fn is_spent(&self, g: u8, life: Life) -> Bool with Panic {
+        self.regs.spent == Some(g) && is_spent(&self.spends, life.from, life.to)
     }
 
     // A register free from the start of `life`: `given`, where that is one a value may stay in.
-    fn free(&self, life: Life, crossed: Bool, given: Option<u8>) -> Option<u8> {
+    fn free(&self, life: Life, crossed: Bool, given: Option<u8>) -> Option<u8> with Panic {
         let regs = self.regs;
-        let open = |g: u8| self.until[usize::from(g & 31)] < life.from;
+        let open = |g: u8| self.is_free(g, life);
         if let Some(g) = given {
             if open(g)
                 && (regs.kept.row().contains(&g) || !crossed && regs.lost.row().contains(&g))
@@ -1668,7 +2078,7 @@ fn taken(regs: Registers, m: &Mir, i: Inst) -> Taken with Panic {
     let taken = regs.taken();
     match i {
         Inst::Call(_, _, g, _) => {
-            let callee = *m.funs.at(g);
+            let callee = m.funs.at(g);
             taken = regs.taken_by(callee);
             if answers_apart(callee.ret) {
                 taken.next(Rep::Ptr);
@@ -1710,7 +2120,12 @@ fn made_of(i: Inst) -> Alias {
         Second(_, v) if held(v) => Alias::Half(v, true),
         // What is above a value's own bits says nothing, so a narrower one is there already.
         Inst::Cast(_, o, from, to, v) if held(v) => {
-            if is_vector(from) || is_vector(to) { return Own };
+            if is_vector(from) || is_vector(to) {
+                // The same bytes with other lanes; a mask may be held in another way.
+                let masks = from is Rep::Vector(Lane::Truth, _, _)
+                    || to is Rep::Vector(Lane::Truth, _, _);
+                return if o is Cast::Same && !masks || is_kept(o, from, to) { Same(v) } else { Own }
+            };
             match o {
                 Cast::Trunc if !(to is Rep::I1) => Same(v),
                 Cast::PtrToInt | Cast::IntToPtr => Same(v),
@@ -1722,10 +2137,14 @@ fn made_of(i: Inst) -> Alias {
     }
 }
 
-// The address `p` where nothing ever writes there.
-fn constant_at(m: &Mir, p: Val) -> Option<Val> with Panic {
-    let Val::Global(g) = p else { return None };
-    if m.globals.at(g).value.is_some() { Some(p) } else { None }
+// Whether a mask becomes lanes as wide as its own, all ones where it holds: what a register has.
+fn is_kept(o: Cast, from: Rep, to: Rep) -> Bool {
+    match (from, to) {
+        (Rep::Vector(Lane::Truth, n, w), Rep::Vector(Lane::Int, m, k)) => o is Cast::ExtS
+            && n == m
+            && w == k,
+        _ => false,
+    }
 }
 
 fn is_constant(v: Val) -> Bool {

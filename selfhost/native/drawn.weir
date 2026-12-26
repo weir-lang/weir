@@ -160,7 +160,7 @@ impl Draw {
     }
 
     fn value(&mut self, r: Rep) -> Val with Code, Random, Alloc, Panic {
-        if chance(0.75) { if let Some(v) = self.known(r) { return v } };
+        if chance(0.75) && let Some(v) = self.known(r) { return v };
         if chance(0.4) {
             for (s, q) in &self.vars { if *q == r && coin() { return load(r, Val::Slot(*s), 1) } }
         };
@@ -209,8 +209,8 @@ impl Draw {
     // An address with `size` written bytes after it, and whether they outlive the function.
     fn address(&mut self, size: u64, align: u64) -> (Val, Bool) with Code, Random, Alloc, Panic {
         // A pointer in hand has 16.
-        if size <= 16 && align == 1 && chance(0.2) {
-            if let Some(p) = self.known(Rep::Ptr) { return (p, true) }
+        if size <= 16 && align == 1 && chance(0.2) && let Some(p) = self.known(Rep::Ptr) {
+            return (p, true)
         };
         let from = under(self.spots.len());
         let k = 0usize;
@@ -326,10 +326,7 @@ impl Draw {
                 );
                 bin(o, r, a, b)
             },
-            4 => {
-                let c = self.value(r);
-                mul_add(r, a, b, c)
-            },
+            4 => { mul_add(r, a, b, self.value(r)) },
             _ => un(
                 of(&[Un::FNeg, Un::FAbs, Un::FSqrt, Un::FFloor, Un::FCeil, Un::FTrunc, Un::FRound]),
                 r,
@@ -381,8 +378,7 @@ impl Draw {
             },
             2 => {
                 let (r, s, o) = of(&[(F32, F64, Cast::FExt), (F64, F32, Cast::FTrunc)]);
-                let a = self.value(r);
-                self.keep(cast(o, r, s, a), s);
+                self.keep(cast(o, r, s, self.value(r)), s);
             },
             3 => {
                 let (r, s) = of(&[(F32, I32), (F64, I64)]);
@@ -396,8 +392,7 @@ impl Draw {
                 } else {
                     of(&[Cast::ExtS, Cast::ExtU])
                 };
-                let a = self.value(from);
-                self.keep(cast(o, from, to, a), to);
+                self.keep(cast(o, from, to, self.value(from)), to);
             },
         }
     }
@@ -451,8 +446,7 @@ impl Draw {
             let v = self.value(s);
             return put(Inst::Store(s, self.number(v, s), p, 1))
         };
-        let v = self.value(r);
-        put(Inst::Store(r, v, p, 1))
+        put(Inst::Store(r, self.value(r), p, 1))
     }
 
     fn variable(&mut self) with Code, Random, Alloc, Panic {
@@ -469,8 +463,7 @@ impl Draw {
             self.keep(v, r);
             return
         };
-        let v = self.value(r);
-        put(Inst::Store(r, v, Val::Slot(s), 1))
+        put(Inst::Store(r, self.value(r), Val::Slot(s), 1))
     }
 
     fn record(&mut self) with Code, Random, Alloc, Panic {
@@ -478,10 +471,7 @@ impl Draw {
             let n = under(LAYOUTS.len());
             let (size, fields) = LAYOUTS[n];
             let s = slot(size, 8);
-            for (at, r) in fields {
-                let v = self.value(r);
-                put(Inst::Store(r, v, past(Val::Slot(s), at), 1))
-            }
+            for (at, r) in fields { put(Inst::Store(r, self.value(r), past(Val::Slot(s), at), 1)) }
             return self.records.push(Record { slot: s, layout: n })
         };
         let k = under(self.records.len());
@@ -493,10 +483,7 @@ impl Draw {
                 let v = load(r, past(Val::Slot(s), at), 1);
                 self.keep(v, r);
             },
-            1 => {
-                let v = self.value(r);
-                put(Inst::Store(r, v, past(Val::Slot(s), at), 1))
-            },
+            1 => { put(Inst::Store(r, self.value(r), past(Val::Slot(s), at), 1)) },
             _ => {
                 for o in &self.records {
                     if o.layout == n && o.slot != s {
@@ -559,8 +546,7 @@ impl Draw {
                 self.keep(Val::Reg(d), r);
             },
             1 => {
-                let v = self.value(r);
-                put(Inst::StoreAtomic(r, v, p, if coin() { SeqCst } else { Release }))
+                put(Inst::StoreAtomic(r, self.value(r), p, if coin() { SeqCst } else { Release }))
             },
             2 => {
                 let v = self.value(r);
@@ -1156,6 +1142,81 @@ pub fn knot(count: usize, crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc:
         put(Inst::Label(out));
         runtime(Rt::OutUint, &[load(I64, Val::Slot(word), 8)], None);
         for &v in &all { runtime(Rt::OutUint, &[v], None) };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    (m, FunId(0))
+}
+
+// Blocks in a loop that go to one another anywhere, most by what is asked in several of them: of
+// numbers set on some ways only, or of what no one knows but is the same in all of a turn. What they
+// say is computed alike in several too.
+pub fn tangle(count: usize) -> (Mir, FunId) with Random, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let word = Val::Slot(slot(8, 8));
+        let left = Val::Slot(slot(4, 4));
+        let set = [Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8))];
+        put(Inst::Store(I64, Val::Bits(next_u64()), word, 8));
+        put(Inst::Store(I32, Val::Bits(below(60) + 20), left, 4));
+        for &s in &set { put(Inst::Store(I64, Val::Bits(below(3)), s, 8)) };
+        let (top, out) = (label(), label());
+        put(Inst::Jump(top));
+        put(Inst::Label(top));
+        let same = load(I64, word, 8);
+        let blocks: Buf<Label> = Buf::new();
+        for _ in 0..count { blocks.push(label()) };
+        let ask = || match below(5) {
+            0 | 1 => test(
+                Test::Eq,
+                I64,
+                bin(Bin::And, I64, same, Val::Bits(1 << below(2))),
+                Val::Bits(0),
+            ),
+            _ => test(Test::Eq, I64, load(I64, of(&set), 8), Val::Bits(below(3))),
+        };
+        put(Inst::Branch(ask(), of(&blocks), of(&blocks)));
+        for &l in &blocks, k in 0u64.. {
+            put(Inst::Label(l));
+            for _ in 0..below(3) {
+                match below(5) {
+                    0 => put(Inst::Store(I64, Val::Bits(below(3)), of(&set), 8)),
+                    1 => put(Inst::Store(I64, load(I64, of(&set), 8), of(&set), 8)),
+                    2 => put(Inst::Store(I64, bin(Bin::And, I64, same, Val::Bits(3)), of(&set), 8)),
+                    3 => runtime(Rt::OutUint, &[load(I64, of(&set), 8)], None),
+                    _ => runtime(
+                        Rt::OutUint,
+                        &[bin(Bin::Mul, I64, same, Val::Bits(below(2) + 5))],
+                        None,
+                    ),
+                }
+            };
+            if chance(0.4) {
+                put(Inst::Branch(ask(), of(&blocks), of(&blocks)));
+                continue
+            };
+            if chance(0.3) {
+                put(Inst::Jump(of(&blocks)));
+                continue
+            };
+            let n = bin(Bin::Sub, I32, load(I32, left, 4), Val::Bits(1));
+            put(Inst::Store(I32, n, left, 4));
+            let on = label();
+            put(Inst::Branch(test(Test::Eq, I32, n, Val::Bits(0)), out, on));
+            put(Inst::Label(on));
+            if chance(0.4) {
+                let v = bin(Bin::Mul, I64, load(I64, word, 8), Val::Bits(0x5851_F42D_4C95_7F2D));
+                let v = bin(Bin::Add, I64, v, Val::Bits(k | 1));
+                put(Inst::Store(I64, bin(Bin::RotateLeft, I64, v, Val::Bits(23)), word, 8));
+                put(Inst::Jump(top))
+            } else {
+                put(Inst::Branch(ask(), of(&blocks), of(&blocks)))
+            }
+        }
+        put(Inst::Label(out));
+        for &s in &set { runtime(Rt::OutUint, &[load(I64, s, 8)], None) };
         put(Inst::Return(Val::Null, None))
     };
     m.finish();

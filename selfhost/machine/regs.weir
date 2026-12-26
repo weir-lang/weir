@@ -32,6 +32,11 @@ pub struct Registers: forget copy {
     // and keeps the second. The others, and the floats before `floats`, are selection's own.
     pub lost: List,
     pub kept: List,
+    // Those of `lost` that C's calls keep: a function C may call gives them back (`Fun::cited`).
+    pub lent: List,
+    // One of `lost` that some instructions write for their own (`Selects::spends`), where no value
+    // may be in it.
+    pub spent: Option<u8>,
     // The one of `kept` that says where the frame is, in a function that has one say so.
     pub frame: u8,
     // The first of the floats' that a value may stay in at least cost, and the one past the last: no
@@ -58,6 +63,8 @@ pub enum Count: forget copy {
     // By the same, all of them, that is not known, or is.
     Alike,
     Fixed(u64),
+    // By memory that never changes: what is there can be read as code is written.
+    Constant,
 }
 
 // How an instruction works on its vectors: on the frame alone; or on whatever registers hold, a part
@@ -72,11 +79,15 @@ pub enum Works: forget copy {
 pub effect Selects {
     // Whether its code calls a function, which keeps only some registers.
     fn calls(i: Inst) -> Bool;
+    // Whether its code writes `Registers::spent` for its own, before it has read all it reads or
+    // where what it makes is to be.
+    fn spends(i: Inst) -> Bool;
     // How it does with its vectors, `by` where it shifts them.
     fn works(i: Inst, by: Count) -> Works;
     // How many of the first registers of floats it takes for its own: a value may stay in none of
     // them in the whole function.
-    fn takes(i: Inst) -> u8;
+    // `steady` says whether it shifts lanes by a number that is known.
+    fn takes(i: Inst, steady: Bool) -> u8;
     // Whether one register holds a vector of `r`, which may so stay in it.
     fn fills(r: Rep) -> Bool;
     // The 8 bytes that the vector it makes is of, again and again, where whatever reads that has
@@ -87,6 +98,9 @@ pub effect Selects {
     // The operands it can read from memory, the one it does so at least cost first, and what they
     // must have been loaded as.
     fn folds(i: Inst) -> ([Option<Val>; 2], Rep);
+    // Whether any address past `v`, a constant's, is read and written with no register for `v`,
+    // an index beside it or not.
+    fn reaches(v: Val) -> Bool;
     // Whether the choice `i` is done at once with the comparison `by` it is by.
     fn joins(i: Inst, by: Inst) -> Bool;
 }
@@ -177,9 +191,9 @@ pub fn answers_apart(ret: Option<Rep>) -> Bool {
 }
 
 impl Registers {
-    // Where `f` answers a value of `r` that is no vector.
-    pub fn answer(self, f: Fun, r: Rep) -> Spot<u8, u8> {
-        let [a, b] = if f.cited { self.answers } else { self.own_answers };
+    // Where a function, `cited` or not, answers a value of `r` that is no vector.
+    pub fn answer(&self, cited: Bool, r: Rep) -> Spot<u8, u8> {
+        let [a, b] = if cited { self.answers } else { self.own_answers };
         match r {
             Rep::View => Spot::Both(a, b),
             Rep::F32 | Rep::F64 => Spot::Float(0),
@@ -188,13 +202,14 @@ impl Registers {
     }
 
     // Where the arguments of a call of C's go.
-    pub fn taken(self) -> Taken {
+    pub fn taken(&self) -> Taken {
         Taken { args: self.args, most: self.float_args }
     }
 
     // Where those of the program's function `f` do.
-    pub fn taken_by(self, f: Fun) -> Taken {
-        Taken { args: if f.cited { self.args } else { self.own_args }, most: self.float_args }
+    pub fn taken_by(&self, f: &Fun) -> Taken {
+        let c = f.cited || f.outward.is_some();
+        Taken { args: if c { self.args } else { self.own_args }, most: self.float_args }
     }
 }
 

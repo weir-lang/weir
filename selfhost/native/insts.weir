@@ -23,6 +23,8 @@ use refuse::{Refusing, refuse};
 // The deepest nesting of handlers and closures an instance names: R-Canon clause 13's limit, past
 // what a program writes out.
 const NESTED: u32 = 8192;
+// The most instances of one function that ask for one another.
+const MOST: u32 = 128;
 // The most instances of one closure literal.
 const WIDTH: u32 = 4096;
 
@@ -169,6 +171,8 @@ pub struct Insts {
     // Each instance asked for, as often as it was, where that is told (`native::replica`).
     pub tells: Bool,
     pub asked: Buf<FunId>,
+    // The function that asked for each first.
+    askers: Buf<FunId>,
     // How many instances `next` has handed out.
     done: u32,
     // Whether a root's `Panic` is handed where the program's own code passed it on: not in a library,
@@ -191,6 +195,7 @@ impl Insts {
             fns: ListInterner::new(),
             tells: false,
             asked: Buf::new(),
+            askers: Buf::new(),
             done: 0,
             cites: true,
         }
@@ -336,6 +341,7 @@ impl Insts {
     // The function of instance `i`, queued to be lowered the first time it is asked for.
     pub fn want(&mut self, i: Inst) -> FunId with Alloc, Panic {
         let f = self.insts.id(i);
+        if self.askers.len() < self.insts.len() { self.askers.push(self.now()) };
         if self.tells { self.asked.push(f) };
         f
     }
@@ -353,6 +359,33 @@ impl Insts {
     pub fn now(&self) -> FunId {
         FunId(self.done -% 1)
     }
+
+    // Whether the instance `of` lowered now was asked for inside `MOST` others of its function, or of
+    // its clause and handler at the same types, each by the one before it: what it calls itself with
+    // grows at every call, and no program is that long. Canonical handlers inside one another differ
+    // in their types, and the checker bounds those (R-Canon clause 13).
+    pub fn grows(&self, of: What) -> Bool with Panic {
+        let (n, at) = (0u32, self.now());
+        while let Some(&by) = self.askers.as_slice().get(usize::from(at.0)) {
+            if self.askers.len() <= usize::from(by.0) { break };
+            if self.recurs(of, self.inst(by).what) { n += 1 };
+            if n == MOST { return true };
+            at = by
+        };
+        false
+    }
+
+    fn recurs(&self, a: What, b: What) -> Bool with Panic {
+        match (a, b) {
+            (What::Fn(f), What::Fn(g)) => f == g,
+            (What::Clause(g, m), What::Clause(h, n)) => {
+                let (g, h) = (self.handler_of(g), self.handler_of(h));
+                m == n && g.handler == h.handler && g.env == h.env
+            },
+            _ => false,
+        }
+    }
+
     // The next instance to lower, in the order they were asked for: its function is the next
     // one of the `Mir`.
     pub fn next(&mut self) -> Option<Inst> with Panic {

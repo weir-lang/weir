@@ -2,7 +2,7 @@
 // the bytes of a value of each of their types, as `native::layout` lays it out.
 use std::buf::{Buf};
 use std::bytes::{is_ascii_digit};
-use std::map::{HashMap};
+use std::id::{IdMap};
 use table::{rows};
 use native::index::{Index, Sort};
 use native::layout::{guarded, int_bits};
@@ -22,7 +22,7 @@ handler Nameless for Refuse -> Bool {
 
 struct Teller {
     // The shape of each type met.
-    known: HashMap<TyId, u32>,
+    known: IdMap<TyId, u32>,
     // Those of a count, and of what a `Str` is the address of.
     count: u32,
     text: u32,
@@ -33,7 +33,7 @@ pub fn tell(cx: &mut Cx, idx: &Index, m: &mut Mir) with Refusing {
     let count = add(m, b"usize", 8, Form::Whole(false));
     let byte = add(m, b"u8", 1, Form::Whole(false));
     let text = add(m, b"", 0, Tail(byte));
-    let t = Teller { known: HashMap::new(), count, text };
+    let t = Teller { known: IdMap::new(), count, text };
     for k in 0..m.told.locals.len() {
         let l = m.told.locals[k];
         let name = m.text(idx.text(idx.locals[l.name]));
@@ -47,7 +47,7 @@ pub fn tell(cx: &mut Cx, idx: &Index, m: &mut Mir) with Refusing {
 impl Teller {
     // The number of `t`'s shape.
     fn shape(&mut self, cx: &mut Cx, idx: &Index, m: &mut Mir, t: TyId) -> u32 with Refusing {
-        if let Some(&n) = self.known.get(&t) { return n };
+        if let Some(&n) = self.known.get(t) { return n };
         let name: Buf<u8> = Buf::new();
         let said = {
             with Nameless;
@@ -60,7 +60,7 @@ impl Teller {
         let n = add(m, &name, size, Opaque);
         self.known.insert(t, n);
         let form = self.form(cx, idx, m, t, &name);
-        m.told.shapes[usize::from(n)].form = form;
+        m.told.shapes[n].form = form;
         n
     }
 
@@ -88,7 +88,7 @@ impl Teller {
             },
             Ty::Atomic(u) => {
                 let n = self.shape(cx, idx, m, u);
-                m.told.shapes[usize::from(n)].form
+                m.told.shapes[n].form
             },
             Ty::Mutex(u) => {
                 let at = guarded(cx.layout(idx, u));
@@ -115,7 +115,7 @@ impl Teller {
             let variant = idx.variant(d, v);
             let of: Buf<Member> = Buf::new();
             for f in rows(&idx.fields, variant.fields), i in 0u32.. {
-                let part = cx.layouts.part(idx, &mut cx.types, t, v, i);
+                let part = cx.layouts.part(t, v, i);
                 let shape = self.shape(cx, idx, m, part.ty);
                 let field = idx.text(f.name);
                 // One that has a number for a name is a Rust debugger's `__0`.
@@ -148,7 +148,7 @@ impl Teller {
             Null(_) => Maybe(run),
             // One variant alone.
             Implied => match all.first() {
-                Some(v) => m.told.shapes[usize::from(v.shape)].form,
+                Some(v) => m.told.shapes[v.shape].form,
                 None => Opaque,
             },
         }

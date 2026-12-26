@@ -79,6 +79,8 @@ pub enum Val: forget copy {
     Slot(Slot),
     Text(Text),
     Global(Global),
+    // Of the storage an import keeps, each thread's own or not: `opt` writes it for the call.
+    Cell(Import),
     Runtime(Rt),
     Fun(FunId),
     // Of code nothing reaches.
@@ -98,7 +100,26 @@ impl Eq for Text = DeriveEq;
 impl Id for Global = DeriveId;
 impl Eq for Global = DeriveEq;
 impl Eq for Rt = DeriveEq;
-impl Eq for Val = DeriveEq;
+
+// By one look at each: what compares two is most of what a pass does.
+impl Eq for Val {
+    fn eq(&self, o: &Val) -> Bool {
+        match (*self, *o) {
+            (Reg(a), Reg(b)) => a.0 == b.0,
+            (Param(a), Param(b)) => a == b,
+            (Bits(a), Bits(b)) | (Val::Real(a), Val::Real(b)) => a == b,
+            (Null, Null) | (Undef, Undef) => true,
+            (Val::Slot(a), Val::Slot(b)) => a.0 == b.0,
+            (Val::Text(a), Val::Text(b)) => a.0 == b.0,
+            (Val::Global(a), Val::Global(b)) => a.0 == b.0,
+            (Cell(a), Cell(b)) => a == b,
+            (Val::Runtime(a), Val::Runtime(b)) => a == b,
+            (Val::Fun(a), Val::Fun(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl Ordinal for Rep = DeriveOrdinal;
 impl Ordinal for Bin = DeriveOrdinal;
 impl Ordinal for Un = DeriveOrdinal;
@@ -164,6 +185,8 @@ pub enum Un: forget copy {
     CountOnes,
     LeadingZeros,
     TrailingZeros,
+    // The same of an integer of 4 or 8 bytes that is known not to be 0; of 0 it is any number.
+    LowestOne,
     SwapBytes,
     FNeg,
     FAbs,
@@ -564,6 +587,7 @@ impl Rt {
 pub struct Import(pub u32): forget copy;
 
 impl Id for Import = DeriveId;
+impl Eq for Import = DeriveEq;
 
 // Whose storage is: the program's alone, the program's by a C name, or C's.
 pub enum Whose: forget copy {
@@ -890,6 +914,9 @@ pub struct Fun: forget copy {
     pub frozen: u64,
     // Whether its address is a value, by which the runtime calls it: a function of C's then.
     pub cited: Bool,
+    // Where C alone calls it, by a name (`machine::program`): it answers as C's functions do, with no
+    // unwind word, and whether what it answers below 4 bytes is extended by its sign.
+    pub outward: Option<Bool>,
     // The rows of `Told::locals` of its locals.
     pub locals: Run,
     // The CPU features it is compiled with past the baseline: it runs where they were found alone.
@@ -960,6 +987,9 @@ pub struct Mir {
     pub featured: Bool,
     // Whether any code names a continuation or shields one: `native::step` has work.
     pub suspends: Bool,
+    // Whether only a machine reads it, and no optimiser: what is the shorter code is written, where
+    // one that knows more would rather have it apart.
+    pub brief: Bool,
     // Whether a function may have a frame, so `Fresh`, `Lent` and `Over` are written.
     pub tracks: Bool,
     // The closures whose environment a task may read, long after the call that was handed them.
@@ -1010,6 +1040,8 @@ pub effect Code {
     // reached code, a terminator ends it.
     fn put(i: Inst);
     fn live() -> Bool;
+    // Goes to `pad` with the unwind word `u` in the slot `word`, if it is one, and else on here.
+    fn unwinds(u: Val, word: Slot, pad: Label);
     // A call and a runtime call, each with the register its result goes in, if it has one.
     fn call(f: FunId, args: &[Val], unwind: Reg, value: Option<Reg>);
     fn runtime(f: Rt, args: &[Val], value: Option<Reg>);
@@ -1071,6 +1103,7 @@ impl Mir {
             library: false,
             featured: false,
             suspends: false,
+            brief: false,
             tracks: false,
             kept: BitSet::new(),
             at: FunId(0),
@@ -1137,6 +1170,7 @@ impl Mir {
             own: 0,
             frozen: 0,
             cited: false,
+            outward: None,
             locals,
         };
         self.at = self.funs.push(f);
@@ -1227,9 +1261,11 @@ impl Mir {
         f.locals.len = self.told.locals.len() - f.locals.at
     }
 
-    // Notes which functions are `cited`, once all are written.
-    pub fn cite(&mut self) with Alloc, Panic {
+    // Notes which functions are `cited`, once all are written: the program's `start`, and those whose
+    // address goes somewhere.
+    pub fn cite(&mut self, start: Option<FunId>) with Alloc, Panic {
         let all: Buf<FunId> = Buf::new();
+        if let Some(f) = start { all.push(f) };
         for h in &self.held { if let Val::Fun(g) = h.val { all.push(g) } };
         for f in self.funs.iter() {
             for i in f.code.of(&self.code) {
@@ -1317,11 +1353,9 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
         if !self.m.tracks || !self.m.live { return };
         let end = self.m.next_slot();
         let from = from;
-        if let Val::Slot(s) = but {
-            if from.0 <= s.0 {
-                if from.0 < s.0 { self.m.code.push(Inst::Over(from, s, until)) };
-                from = Slot(s.0 + 1)
-            }
+        if let Val::Slot(s) = but && from.0 <= s.0 {
+            if from.0 < s.0 { self.m.code.push(Inst::Over(from, s, until)) };
+            from = Slot(s.0 + 1)
         };
         if from.0 < end.0 { self.m.code.push(Inst::Over(from, end, until)) }
     }
@@ -1350,6 +1384,24 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
     }
     fn live() {
         self.m.live
+    }
+    fn unwinds(u, word, pad) {
+        if !self.m.live { return };
+        let back = self.m.labels;
+        self.m.labels = back + 1;
+        let (back, keeps) = (Label(back), Store(Rep::Ptr, u, Val::Slot(word), 8));
+        if self.m.brief {
+            self.m.write(keeps);
+            self.m.write(Unwinds(u, pad, back))
+        } else {
+            let left = Label(self.m.labels);
+            self.m.labels = left.0 + 1;
+            self.m.write(Unwinds(u, left, back));
+            self.m.write(Inst::Label(left));
+            self.m.write(keeps);
+            self.m.write(Jump(pad))
+        };
+        self.m.write(Inst::Label(back))
     }
     fn call(f, args, unwind, value) {
         if self.m.live {
@@ -1664,7 +1716,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
         },
         First(_, v) | Second(_, v) => f(v, View),
         Inst::Call(_, _, g, args) => {
-            let callee = *m.funs.at(g);
+            let callee = m.funs.at(g);
             for k in 0..args.len {
                 // A missing or extra argument is `check`'s to report.
                 if k < callee.params.len { f(m.args[args.at + k], m.reps[callee.params.at + k]) }
@@ -1704,7 +1756,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
         Fresh(_) | Over(_, _, _) => (),
         Lent(p, _) => f(p, Rep::Ptr),
         Seat(p, g, args) => {
-            let callee = *m.funs.at(g);
+            let callee = m.funs.at(g);
             f(p, Rep::Ptr);
             for k in 0..args.len {
                 if k < callee.params.len { f(m.args[args.at + k], m.reps[callee.params.at + k]) }
@@ -1930,6 +1982,7 @@ impl Display for Val {
             // Past the length the text's bytes start.
             Text(t) => f"getelementptr (i8, ptr @t{t.0}, i64 8)".fmt(),
             Global(g) => f"@g{g.0}".fmt(),
+            Cell(g) => f"@k{g.0}".fmt(),
             Val::Fun(g) => f"@f{g.0}".fmt(),
             Val::Runtime(f) => {
                 let s = f.sig();
