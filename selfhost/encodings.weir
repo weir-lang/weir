@@ -6,13 +6,14 @@
 // holds each line to `llvm-mc`'s bytes. With an argument it prints the count and the digest that the
 // test pins: they say that nothing has changed since (`weir test --native`).
 use std::buf::{Buf};
+use std::bytes::{split_once};
 use std::env::{arg};
-use std::string::{Display, Fmt, println};
+use std::string::{Display, Fmt, String, Utf8View, print, println};
 use std::test::{assert_eq};
 use machine::object::{Mark, Sym};
-use x86::encode::{encode};
-use x86::ins::{Addr, Alu, Cond, FloatOp, Gpr, Ins, One, Packed, Real, Rm, Shift, Width};
-use x86::ins::{Xm, Xmm};
+use x86::encode::{encode, in_avx};
+use x86::ins::{Addr, Alu, Cond, FloatOp, Gpr, Ins, One, Order, Packed, Real, Rm, Shift, Vex};
+use x86::ins::{Width, Xm, Xmm};
 
 effect Cases {
     fn case(i: Ins);
@@ -189,31 +190,154 @@ fn floats() with Cases {
                 case(Ins::Packed(PAdd(w), x, m));
                 case(Ins::Packed(PSub(w), x, m));
                 case(Ins::Packed(UnpackLow(w), x, m));
-                if w != Q {
-                    case(Ins::Packed(PEq(w), x, m));
-                    case(Ins::Packed(PGt(w), x, m))
-                }
+                case(Ins::Packed(UnpackHigh(w), x, m));
+                case(Ins::Packed(PEq(w), x, m));
+                case(Ins::Packed(PGt(w), x, m));
+                if w == B { continue };
+                case(Ins::Packed(PShl(w), x, m));
+                case(Ins::Packed(PShrU(w), x, m));
+                if w != Q { case(Ins::Packed(PShrS(w), x, m)) }
             };
             for o in [PAnd, PAndNot, POr, PXor, PMinUB, PMaxUB, PMulLowW, PMaddW] {
                 case(Ins::Packed(o, x, m))
+            };
+            for o in [PMinSW, PMaxSW, PMulEven, PackU, PSumB, PShuffle, PMaddSat, PMulLowD] {
+                case(Ins::Packed(o, x, m))
+            };
+            for o in [PackS(W), PackS(D), PFromInts, PFromIntsWide, PToInts, PWiden, PNarrow] {
+                case(Ins::Packed(o, x, m))
+            };
+            for s in [false, true] {
+                case(Ins::Packed(PMulHigh(s), x, m));
+                for w in [B, W] {
+                    case(Ins::Packed(PAddSat(s, w), x, m));
+                    case(Ins::Packed(PSubSat(s, w), x, m))
+                }
+            };
+            for r in [Single, Double] {
+                for o in [AddF, MulF, SubF, DivF, MinF, MaxF, SqrtF] {
+                    case(Ins::Packed(PReal(o, r), x, m))
+                };
+                for o in [Order::Same, Under, UpTo, Order::Apart, Differs] {
+                    case(CompareReals(o, r, x, m))
+                }
             }
         });
-        for y in FLOATS { case(Pick(x, y, 0x1B)) };
-        for g in REGS { case(ByteSigns(g, x)) }
+        for y in FLOATS {
+            case(Ins::Pick(x, y, 0x1B));
+            case(Ins::PickHalf(false, x, y, 0x1B));
+            case(Ins::PickHalf(true, x, y, 0x1B))
+        };
+        for w in [W, D, Q] {
+            case(Ins::ShiftLanes(Shift::Shl, w, x, 7));
+            case(Ins::ShiftLanes(Shr, w, x, 7));
+            if w != Q { case(Ins::ShiftLanes(Sar, w, x, 7)) }
+        };
+        for up in [false, true] { case(Ins::ShiftWhole(up, x, 5)) };
+        for g in REGS {
+            case(ByteSigns(g, x));
+            for r in [Single, Double] { case(RealSigns(r, g, x)) }
+        }
+    }
+}
+
+// What is one of AVX's own, on 16 bytes and on 32.
+fn vectors() with Cases {
+    case(ZeroUpper);
+    for long in [false, true] {
+        for m in places() { for x in FLOATS { case(AvxTo(long, m, x)) } };
+        for x in FLOATS {
+            for g in REGS {
+                for r in [None, Some(Single), Some(Double)] { case(AvxSigns(long, r, g, x)) }
+            };
+            either_x(|m| {
+                case(Avx(long, x, x, Vex::Copy(m)));
+                for p in [
+                    PFromInts,
+                    PFromIntsWide,
+                    PToInts,
+                    PWiden,
+                    PNarrow,
+                    PReal(SqrtF, Double),
+                ] {
+                    // Which of two sizes it reads, no register says.
+                    case(Avx(long, x, x, Do(p, m)))
+                }
+            });
+            for y in FLOATS {
+                either_x(|m| {
+                    for p in [PAdd(B), PSub(Q), PAndNot, PXor, PGt(Q), PShuffle, PMulLowD, PackU] {
+                        case(Avx(long, x, y, Do(p, m)))
+                    };
+                    for p in [
+                        PShl(W),
+                        PShrU(Q),
+                        PShrS(D),
+                        PReal(MulF, Single),
+                        PReal(DivF, Double),
+                    ] { case(Avx(long, x, y, Do(p, m))) };
+                    for r in [Single, Double] {
+                        case(Avx(long, x, y, Compare(UpTo, r, m)));
+                        case(Avx(long, x, y, Vex::MulAdd(r, m)))
+                    }
+                });
+                for w in WIDTHS { case(Avx(long, x, y, Spread(w))) };
+                for s in [false, true] {
+                    for (v, w) in [(B, W), (B, D), (B, Q), (W, D), (W, Q), (D, Q)] {
+                        case(Avx(long, x, y, Extend(s, v, w)))
+                    };
+                    case(Avx(long, x, y, Vex::PickHalf(s, 0x1B)));
+                    case(Avx(long, x, y, Vex::ShiftWhole(s, 5)))
+                };
+                case(Avx(long, x, y, Vex::Pick(0x1B)));
+                for w in [W, D, Q] {
+                    for o in [Shift::Shl, Shr] { case(Avx(long, x, y, Vex::ShiftLanes(o, w, 7))) };
+                    if w != Q { case(Avx(long, x, y, Vex::ShiftLanes(Sar, w, 7))) }
+                };
+                for k in FLOATS { case(Avx(long, x, y, Blend(k, X(y)))) };
+                if long {
+                    for m in places() {
+                        case(Avx(long, x, y, Blend(y, F(m))));
+                        case(Avx(long, x, y, Vex::Both(m)))
+                    };
+                    case(Avx(long, x, y, High));
+                    case(Avx(long, x, y, Quarters(0x44)))
+                }
+            }
+        }
     }
 }
 
 fn all() with Cases {
     integers();
     others();
-    floats()
+    floats();
+    vectors()
 }
 
-handler Print(mut out: Buf<u8>) for Cases with Alloc, Free, Stdout {
+// With `avx`, as a function that has AVX2 gets them.
+handler Print(mut out: Buf<u8>, avx: Bool) for Cases with Alloc, Free, Panic, Stdout {
     fn case(i) {
         self.out.clear();
-        encode(&mut self.out, i);
-        println(f"{i}\t{Hex(&self.out)}")
+        encode(&mut self.out, self.avx, i);
+        let i = if self.avx { in_avx(i) } else { i };
+        if !self.avx || i is Avx(_, _, _, _) | AvxTo(_, _, _) | AvxSigns(_, _, _, _) {
+            return println(f"{i}\t{Hex(&self.out)}")
+        };
+        // What is made of two registers names both.
+        let text = String::from_fmt(&i);
+        let (name, rest) = split_once(text.as_bytes(), b' ').expect("operands");
+        let (to, from) = split_once(rest, b',').expect("two of them");
+        let other = if i is Float(SqrtF, _, _, X(_)) | Resize(_, _, X(_)) {
+            &from[1..]
+        } else if i is Float(_, _, _, _) | FromInt(_, _, _, _) | Resize(_, _, _) {
+            to
+        } else {
+            &[]
+        };
+        print(f"v{Utf8View::prefix(name)} {Utf8View::prefix(to)},");
+        if other.len() != 0 { print(f" {Utf8View::prefix(other)},") };
+        println(f"{Utf8View::prefix(from)}\t{Hex(&self.out)}")
     }
 }
 
@@ -226,13 +350,13 @@ impl Display for Hex {
 }
 
 // Counts the cases and mixes their bytes into one number (FNV-1a).
-handler Digest(mut out: Buf<u8>, mut count: &mut usize, mut sum: &mut u64) for Cases with
+handler Digest(mut out: Buf<u8>, avx: Bool, mut count: &mut usize, mut sum: &mut u64) for Cases with
     Alloc,
     Free,
 {
     fn case(i) {
         self.out.clear();
-        encode(&mut self.out, i);
+        encode(&mut self.out, self.avx, i);
         *self.count +%= 1;
         for &b in self.out.as_slice() { *self.sum = (*self.sum ^ u64::from(b)) *% 0x100_0000_01B3 }
     }
@@ -240,20 +364,21 @@ handler Digest(mut out: Buf<u8>, mut count: &mut usize, mut sum: &mut u64) for C
 
 fn digest() -> (usize, u64) with Alloc {
     let (count, sum) = (0usize, 0xCBF2_9CE4_8422_2325u64);
-    with Digest(Buf::new(), &mut count, &mut sum) { all() };
+    with Digest(Buf::new(), false, &mut count, &mut sum) { all() };
+    with Digest(Buf::new(), true, &mut count, &mut sum) { floats() };
     (count, sum)
 }
 
-fn main() with Alloc, Env, Stdout {
+fn main() with Alloc, Env, Panic, Stdout {
     if arg(0).is_some() {
         let (count, sum) = digest();
         return println(f"{count} {sum:#x}")
     };
-    with Print(Buf::new());
-    all()
+    with Print(Buf::new(), false) { all() };
+    with Print(Buf::new(), true) { floats() }
 }
 
 #[test]
 fn encodes_as_llvm_does() with Alloc, Panic {
-    assert_eq(digest(), (14969, 0x71F5_2CE9_8660_9074))
+    assert_eq(digest(), (31722, 0x8749_0490_13A1_C3DF))
 }
