@@ -122,9 +122,11 @@ pub const TARGETS: &[Target] = &[
 /// `src/native/` drawn from round r8900's lines that the whole binary killed, the 20th once
 /// `const_byte_view_differential` joined them (decisions 9100, 9101).
 /// A native lowering line the rest leave unpinned gets a fast test, as a checker line gets a
-/// corpus case; `cargo test --test native` still runs these.
+/// corpus case; `cargo test --test native` still runs these. `checked_programs_lower` lowers the
+/// self-hosted toolchain: past 24 GB in one process, where ten run at once.
 const NATIVE_SLOW: &[&str] = &[
     "base64::base64_programs_at_each_x86_level",
+    "contract::checked_programs_lower",
     "corpus_accept_differential",
     "device_operand_edges_real_backends",
     "durable_demo_resumes_natively_and_replays_the_explored_failure",
