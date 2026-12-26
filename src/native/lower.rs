@@ -115,12 +115,23 @@ fn new_symbol(sym: &str, span: Span) -> Res<()> {
     Err(Outside::at(msg, span))
 }
 
-/// Whether libc or libm, which the build links, define `sym`: asked of the two this process has.
+/// Whether libc or libm, which the build links, define `sym`: asked of the two in this process,
+/// which has libm only where something of its own calls it.
 #[cfg(unix)]
 fn libc_defines(sym: &str) -> bool {
     use std::ffi::{CString, c_char, c_void};
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        #[cfg(target_os = "linux")]
+        fn dlopen(name: *const c_char, flags: std::ffi::c_int) -> *mut c_void;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static LIBM: std::sync::Once = std::sync::Once::new();
+        // `RTLD_LAZY | RTLD_GLOBAL`: what `RTLD_DEFAULT` searches has it from here on. A libc with
+        // no such file has libm's names itself (musl).
+        // SAFETY: the name is NUL-terminated, and libm runs nothing when it is loaded.
+        LIBM.call_once(|| _ = unsafe { dlopen(c"libm.so.6".as_ptr(), 0x101) });
     }
     // Those glibc links into each program, which its shared library does not list.
     if matches!(sym, "atexit" | "at_quick_exit" | "pthread_atfork") {
