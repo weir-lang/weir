@@ -2,7 +2,7 @@
 
 > **What this document is.** The design drafts of the systems layer, kept because other documents and code comments cite them as `systems.md §N`. They are not the specification: [`core.md`](core.md) is normative, and where a section and core.md differ, core.md is right. Each section says whether it is implemented, in its heading or its first lines (§3, §8, §11–§22, §24); for the rest: §1, §2, §4 and §5 are implemented as core.md's rules (integer types and R-PanicSite, R-EntryFact and R-OverflowFact, R-AtomicOrd, R-SharedState and R-LockEnvelope), §6 holds sketches in pseudo-syntax, §7 predicted costs, §9–§10 the planning notes of the time, and §25 is implemented as core.md's R-Residual, R-BoundSupply, R-Envelope, R-GroundCharge and R-UnusedCap (its kernel-model theorem open).
 
-Status: every numbered section except §6, §7's predictions, §9, §10, §12's step C3, the parts of §15–§16 their headings mark as draft, §27–§28 (the deferred device round, drafted in round r10620), and §29 (embedding, drafted in round r11349; its exports from C's side alone are built, §30) is implemented; a `(draft)` rule name below is the draft's, and the rule that shipped is the one core.md states.
+Status: every numbered section except §6, §7's predictions, §9, §10, §12's step C3, the parts of §15–§16 their headings mark as draft, §27–§28 (the deferred device round, drafted in round r10620), §29 (embedding, drafted in round r11349; its exports from C's side alone are built, §30), and §32 (an index of a type of one's own) is implemented; a `(draft)` rule name below is the draft's, and the rule that shipped is the one core.md states.
 
 This document drafts what Weir's standard library stands on: fixed-width integers and overflow, which operations panic, `unsafe` and raw pointers, atomics and the memory model, and synchronisation for `shared` receivers. Section numbers here are cited as `systems.md §N`. Rules are named `R-…`/`W-…` as in core.md and marked **(draft)** until a milestone moves them to core.md §3. Corpus cases are sketched in corpus.md's format with a `[draft, Mx]` tag; a reject case names the monitor its `UNCHECKED` line would carry, or says "static only". Snippets are provisional surface syntax unless marked Core W. Prior-art surveys cited as `research/…` are the maintainers' records (CONTRIBUTING.md invariant 3); **[new]** and **[from X]** mark origins as in design.md; `[INFERENCE]` marks claims nobody has checked.
 
@@ -3022,3 +3022,70 @@ fn step(d: &mut Dev) with Device, Panic { … }
 **Declined.** An alias that merges two bounds into the weaker or the stronger: a reader would have to compute it. `with Device - Epoll`: a subset is a name of its own. A type alias, which Weir refuses: a struct gives a type a name, and nothing gives a row one.
 
 **Cases.** Accept: **A-row-alias** (each place of clause 4, a row of rows, an `impl` that lists the atoms), **A-row-alias-overlap**. Reject: **S-row-alias-forms** (clauses 1, 2 and 4), **S-row-alias-bounds-differ**, **R-row-alias-unused**. Across modules: tests/cli.rs `a_named_row_crosses_modules`.
+
+## 32. An index of a type of one's own (draft, round r15753; nothing built)
+
+A `Buf` has `v[i]`; a table over it, which every compiler pass of `selfhost/` reads its nodes from, has `*t.at(i)`. `selfhost/` calls `.at(` 1,322 times and `.at_mut(` 286 times, 206 and 39 of them under a `*` that only undoes the borrow they answer, and `*self.sites.at_mut(n) = Some(e)` is the way to store one word.
+
+### 32.1 What one writes
+
+```
+pub struct Table<I: Id, T> { rows: Buf<T>, … }
+
+impl<I: Id, T> Table<I, T> {
+    pub fn at(&self, i: I) -> &T with Panic { &self.rows[i.index()] }
+    pub fn at_mut(&mut self, i: I) -> &mut T with Panic { &mut self.rows[i.index()] }
+}
+
+let k = cx.kinds[n];             // *cx.kinds.at(n)
+cx.kinds[n] = Kind::Call;        // *cx.kinds.at_mut(n) = Kind::Call
+cx.uses[n] += 1;
+let row = &cx.rows[n];           // cx.rows.at(n)
+cx.marks[cx.next[n]].push(m);
+```
+
+`std::id`'s `Table`, `Interner` and `ListInterner` have their `at` already, so they change by nothing. The type says which it has by the two methods, as one with `len` and `get` is walked by `for x in &t`: there is no trait, no attribute and nothing to derive.
+
+### 32.2 Rules (surface.md §5; no rule of core.md changes)
+
+1. *What has one.* `e[i]`, where the type of `e`, through every borrow of it, is a `struct` or `enum` with a method `at(&self, i: I) -> &T` its writer can call. An array, a slice, a byte view and a `Buf` keep their own index, asked first. A type parameter has none: its bound would have to name a trait. `at` of another shape, as `std::json`'s `Json::at`, which answers an `Option`, gives no index.
+2. *What it is.* The place `*e.at(i)`; where it is assigned, borrowed `&mut`, or the receiver of a `&mut self` method, `*e.at_mut(i)`. `at_mut` is `at_mut(&mut self, i: I) -> &mut T` with `at`'s `I` and `T`, else `S-Type` where the index is written to. A type with no `at_mut` is read by index and no more, which the message at a write says.
+3. *The index* is typed by `I`, so an id's own type is asked for and no `usize` passes for it; a `u8`, `u16` or `u32` widens where `I` is `usize` (decision 16541). A range is no index: what it would answer is another type, and a method may have a name for it.
+4. *Order.* As a `Buf`'s: the value stored runs first, then `e` and `i`, then the call, once also for `op=`. So `t[i] = f(t[j])` and `t[i] += t[j]` read before the exclusive loan is taken.
+5. *Row.* What `at` performs, at the index: with `Panic` in its row, `t[i]` asks for `Panic`; with `requires i < self.len()` instead, for that fact. A `Buf`'s index picks the one or the other by what is in scope, and a type of one's own has the one it declares.
+
+Core W sees two calls and a dereference, which it judges today, so there is no monitor to add and nothing for the model. In particular the loan is a call's: `f(&mut t[i], &t[j])` is R-Loan where `f(&mut t.rows[i], &t.rows[j])` is refused or taken by what the facts say of `i` and `j`.
+
+### 32.3 Cost
+
+At run time, the call, which is inlined as `at` is. In the compiler, one look at the base's type where an index is lowered: 45 places in 11 files of src/surface/lower ask today whether an expression has an index step, and the least change rewrites the index to clause 2's place before any of them is asked. The self-hosted elaborator needs the same, and nothing in either checker. For a reader, one form more whose cost is not on the page: `t[i]` on a type of one's own is a call, which may do more than find an element. Three things bound that: it answers a borrow, so it stores what it finds somewhere and makes nothing; its row stands in the caller's row; and hover shows the method.
+
+Nothing that checks today changes: an index of such a type is `S-Type`. A library that has an `at` for another purpose, with the shape of clause 1, gains an index it did not ask for.
+
+### 32.4 What Rust did, and what it regretted
+
+| Rust | Regret | Here |
+|---|---|---|
+| traits `Index` and `IndexMut`, each answering a reference | a bit set or a computed value has none, and `m[k] = v` cannot insert; `IndexGet`, `IndexSet` and `IndexMove` have been asked for since 2015 (rust-lang/rfcs#997) | a place is storage, so the first stays: a value that is computed has a method. A store that may insert is a method too (`insert`) |
+| `HashMap` has `Index` and no `IndexMut` | `m[&k]` halts where the key is missing, and reads as a slice's index does | a map's lookup may fail, so it has `get` and no `at`: `m[&k]` is `S-Type`, and names `get` |
+| `v[v.idx(r, c)] = x` takes `&mut v` before the index runs | E0502 for a `Vec`, whose index goes through `DerefMut`; a type with an `IndexMut` of its own is taken (rust-lang/rust#58419, open since 2019) | clause 4, and decision 16540 for a call among the operands |
+| a slice's index is a `usize` | `newtype_index!`, `IndexVec`, an `as usize` at each index | decision 16541, and clause 3 for an id |
+| any type may be an index of any other, by a second `impl` | the type of `i` cannot be inferred from the base where there are two | one `at`, so `i` is typed by it |
+
+### 32.5 Declined
+
+| Asked | Why not |
+|---|---|
+| a trait `Index<I>` | generic code over "something indexed" has asked for nothing `&[T]` does not give; a trait is two declarations to keep alike, and a row on each |
+| an attribute `#[index]` on a method of any name | std and `selfhost/` agree on `at` with no one having asked them to |
+| `t(i)` | it reads as a call of a value |
+| a method `of(i) -> T` for `copy` rows, and no new form | it does for the 206 reads under a `*` and for no store, and is a second name for one lookup. It is what to do if this section is refused |
+
+### 32.6 Open
+
+- Whether an `at` with `requires` and one with `Panic` may both be had, as a `Buf` has them. It needs two methods and a rule that picks, and `selfhost/` has not wanted the first: its ids are in range by how they are made, which no fact says.
+- Whether clause 1's look at the shape of `at` is enough of a statement. A library's author who renames `at` breaks callers that never wrote the name.
+
+### 32.7 Cases (sketches)
+
+Accept: **A-own-index** (read, store, `op=`, `&`, `&mut`, a field below, a method's receiver, through a borrow, an unsized `[T]` answered), **A-own-index-order** (`t[i] = f(t[j])`, a trace of the operands). Reject: **S-own-index-none** (no `at`; one answering an `Option`; a type parameter; a range; a map, naming `get`), **S-own-index-read-only** (a store with no `at_mut`; an `at_mut` of another `T`), **S-own-index-id** (a `usize` for an id), **R-own-index-loan** (two elements, one exclusive).

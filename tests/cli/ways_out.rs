@@ -123,7 +123,7 @@ fn an_error_names_the_form_to_write() {
         ),
         (
             "reject/S-parse-parameter-pattern",
-            &["`p: (A, B)`, then `let (a, b) = p;`"],
+            &["a pattern stands where the function has a body"],
         ),
         (
             "reject/S-name-import-op",
@@ -177,7 +177,7 @@ fn an_error_names_the_form_to_write() {
         (
             "reject/R-canon-closure-callee-panic",
             &[
-                "it needs `Panic.panic: terminal` of what an installation supplies",
+                "this closure needs `Panic.panic: terminal`, and one passed for an `Fn` bound may count on nothing of the capabilities its caller hands it but their effects: write a `for` loop in its place",
                 "does not satisfy `put`'s bound: it supplies `panic: raise`",
             ],
         ),

@@ -1,0 +1,153 @@
+// words: the most frequent words, or lines, of the files named on the command line, or of standard
+// input when none is named. Its command line is the struct `Words` and a line for each option:
+// `from_env` reads the one by the other, and prints the help, or what is wrong with status 2.
+//
+//   weir run examples/words.weir -- --top=3 README.md
+//   weir build -O examples/words.weir -o words && ./words -in 5 --skip the -xa README.md
+//   weir run examples/words.weir -- --help
+//   weir test examples/words.weir
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Opt, Options, arg, flag, from_env, opt, parse};
+use std::buf::{Buf};
+use std::bytes::{split_ascii_whitespace, to_ascii_lowercase};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, named};
+use std::io::{read_to_end};
+use std::map::{HashMap};
+use std::string::{String, eprintln, print};
+use std::test::{assert_eq};
+
+enum By {
+    Word,
+    Line,
+}
+
+impl FromArg for By = DeriveChoice;
+
+enum Order {
+    Count,
+    Name,
+}
+
+impl FromArg for Order = DeriveChoice;
+
+struct Words {
+    top: usize,
+    min_length: usize,
+    ignore_case: Bool,
+    by: By,
+    order: Order,
+    reverse: Bool,
+    skip: Buf<Buf<u8>>,
+    bare: Bool,
+    out: Option<Buf<u8>>,
+    files: Buf<Buf<u8>>,
+}
+
+impl Args for Words = DeriveArgs;
+
+impl Options for Words {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 10] = [
+            opt("top", "N", "print the N most frequent").short('n').or("10"),
+            opt("min-length", "N", "count those of N bytes or more").short('m').or("1"),
+            flag("ignore-case", "count `The` as `the`").short('i'),
+            opt("by", "UNIT", "count each UNIT").short('b').or("word"),
+            opt("order", "KEY", "sort them by KEY").short('s').or("count"),
+            flag("reverse", "print the last first").short('r'),
+            opt("skip", "WORD", "do not count WORD").short('x'),
+            flag("bare", "print no counts"),
+            opt("out", "FILE", "write to FILE, not to standard output").short('o'),
+            arg("files", "FILE", "what to read; standard input when none"),
+        ];
+        &OPTS
+    }
+}
+
+// Counts one word or line, unless `o` leaves it out.
+fn count_one(o: &Words, w: &[u8], seen: &mut HashMap<Buf<u8>, u64>) with Alloc {
+    if w.len() < o.min_length || o.skip.iter().any(|s| s.as_bytes() == w) { return };
+    *seen.get_or_insert_view(w, |w| (Buf::from_slice(w), 0)) +|= 1
+}
+
+fn count(o: &Words, text: &[u8], seen: &mut HashMap<Buf<u8>, u64>) with Alloc {
+    match o.by {
+        Word => for w in split_ascii_whitespace(text) { count_one(o, w, seen) },
+        Line => for l in text.lines() { count_one(o, l, seen) },
+    }
+}
+
+// The lines `o` asks for of what was counted.
+fn report(o: &Words, seen: &HashMap<Buf<u8>, u64>) -> String with Alloc {
+    let rows: Buf<(&[u8], u64)> = Buf::new();
+    for (w, n) in seen { rows.push((w.as_bytes(), *n)) };
+    rows.sort_by(|a, b| if a.1 == b.1 { a.0 < b.0 } else { a.1 > b.1 });
+    rows.truncate(o.top);
+    if o.order is Name { rows.sort_by(|a, b| a.0 < b.0) };
+    if o.reverse { rows.reverse() };
+    let out = String::new();
+    for &(w, n) in &rows {
+        if o.bare { out.push_fmt(f"{w}\n") } else { out.push_fmt(f"{n:>7} {w}\n") }
+    };
+    out
+}
+
+fn read(path: &[u8]) -> Result<Buf<u8>, ErrorKind> with Alloc, Sys {
+    with Blocking;
+    let (dir, rest) = named(path)?;
+    dir.read_all(rest)
+}
+
+fn write(path: &[u8], text: &[u8]) -> Result<Unit, ErrorKind> with Sys {
+    with Blocking;
+    let (dir, rest) = named(path)?;
+    dir.write_all(rest, text)
+}
+
+// Prints why `name` could not be used, for status 1.
+fn failed(name: &[u8], e: ErrorKind) -> ExitCode with Stderr {
+    eprintln(f"words: {name}: {e}");
+    ExitCode::FAILURE
+}
+
+fn main() -> ExitCode with Alloc, Env, Exit, Stderr, Stdin, Stdout, Sys {
+    let o: Words = from_env("words", "print the most frequent words of files");
+    let text: Buf<u8> = Buf::new();
+    if o.files.is_empty() && let Err(e) = read_to_end(&mut text) {
+        return failed(b"standard input", e)
+    };
+    for path in &o.files {
+        match read(path) {
+            Ok(b) => text.extend_from_slice(&b),
+            Err(e) => return failed(path, e),
+        }
+    };
+    if o.ignore_case { text = to_ascii_lowercase(&text) };
+    let seen: HashMap<Buf<u8>, u64> = HashMap::new();
+    count(&o, &text, &mut seen);
+    let report = report(&o, &seen);
+    match &o.out {
+        Some(path) => if let Err(e) = write(path, report.as_bytes()) { return failed(path, e) },
+        None => print(&report),
+    };
+    ExitCode::SUCCESS
+}
+
+// What is printed of `text` under the options `line`.
+fn printed(line: &[Str], text: &[u8]) -> String with Alloc, Panic {
+    let Ok(o) = parse::<Words>("words", "", line) else { panic("the options are refused") };
+    let seen: HashMap<Buf<u8>, u64> = HashMap::new();
+    count(&o, text, &mut seen);
+    report(&o, &seen)
+}
+
+#[test]
+fn the_options_choose_what_is_printed() with Alloc, Panic {
+    let text = b"b a b\nb a cc\n";
+    assert_eq(printed(&[], text).as_bytes(), b"      3 b\n      2 a\n      1 cc\n");
+    assert_eq(printed(&["--bare", "-n2", "-r"], text).as_bytes(), b"a\nb\n");
+    assert_eq(printed(&["--bare", "--order=name", "-xb"], text).as_bytes(), b"a\ncc\n");
+    assert_eq(printed(&["--bare", "-m", "2", "--by", "line", "-n1"], text).as_bytes(), b"b a b\n")
+}
+
+//> outcome: exit 0
+//> trace:

@@ -26,20 +26,12 @@ const KNOWN: &str = "tests/selfhost_check/known";
 
 /// Pairs it reports that `weir check` does not, each with why. `weir check` reports some faults
 /// once, or stops at another rule.
-const EXTRA: [(&str, &str, u32, &str); 2] = [
-    (
-        "R-loop-closure-warm-loan-ill-typed",
-        "R-Escape",
-        21,
-        "told at the store that outlives the block, not at the block's end, line 26",
-    ),
-    (
-        "R-par-cap-not-threads-shared",
-        "R-Par",
-        13,
-        "the tree has no line for a `par`'s capability: told at the `par`, not at line 14",
-    ),
-];
+const EXTRA: [(&str, &str, u32, &str); 1] = [(
+    "R-loop-closure-warm-loan-ill-typed",
+    "R-Escape",
+    21,
+    "told at the store that outlives the block, not at the block's end, line 26",
+)];
 
 /// Fails when `got`, what the two say apart, is not `KNOWN`'s lines of `kinds`, or rewrites those.
 fn as_known(kinds: &[&str], got: BTreeSet<String>) {
@@ -70,10 +62,10 @@ fn as_known(kinds: &[&str], got: BTreeSet<String>) {
 /// What it says of the mutants of a quarter of the accept cases (`mutants::mutant`). A case that is
 /// added moves the counts one time in four, by its own mutant.
 const MUTANTS: Tally = Tally {
-    accepted: 86,
-    refused: 462,
+    accepted: 87,
+    refused: 464,
     unread: 95,
-    same: 511,
+    same: 514,
     extra: 3,
     on_accepted: 0,
 };

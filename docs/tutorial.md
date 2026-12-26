@@ -2252,8 +2252,8 @@ fn main() -> Int with Panic, Lock {
 ```
 
 ```text
-error[R-NoReentry]: an argument of `Lock.with_lock` may enter the clauses of the capability it is
-                    handed to (directly, or through another capability's clauses)
+error[R-NoReentry]: an argument of `Lock.with_lock` runs inside that op's clause, which holds its
+                    receiver, and may enter that instance
   --> main.weir:23:9
    |
 23 |         m.with_lock(|n| {
@@ -2261,7 +2261,6 @@ error[R-NoReentry]: an argument of `Lock.with_lock` may enter the clauses of the
 ...
 27 |         });
    |         ^^
-   = the clause would re-enter its own capability
 
 error[R-Envelope]: `Lock.with_lock` holds the lock across its callback, whose envelope is at most
                    {A} (R-LockEnvelope), and the callback takes edges {A, S}

@@ -50,7 +50,8 @@
 //! capability region at an op parameter, `with` field, call result or struct or enum field
 //! (`fn_cap_region_sites`), a resume-pinned handler whose body calls a migrating callback
 //! (`resume_pin_callback`), a closure over a callback's let-alias handed to an op and a
-//! clause's loan across its `fn` parameter (`alias_clause_reentry`), and a `with` field
+//! clause's loan across its `fn` parameter (`alias_clause_reentry`; a `shared` instance's:
+//! `shared_reentry`), and a `with` field
 //! borrowing the state of an instance the body enters (`with_field_loan`). (The shapes of a
 //! deferred child's start, of decisions 3043, 3045, 3301–3306, 3630, 3721–3724 and the others
 //! the `Spawn` stack's deletion retires, went with it: decision 13271.) And decision 3725's: a
@@ -458,6 +459,7 @@ holes! { |o, d|
     inst_alias_reentry 60 [NoReentry] (o);
     glue_alias_reentry 40 [NoReentry, Loan] (o);
     installed_alias_reentry 40 [NoReentry] (o);
+    shared_reentry 40 [NoReentry] (o);
     owner_over_loan 30 [Loan] (o);
     array_range_escape 30 [Escape, Loan] (o);
     self_loan_escape 30 [Escape, Loan] (o);
@@ -3182,7 +3184,7 @@ impl<S: Source> Gen<S> {
     /// same-thread child it spawns is retired, decision 13271), the `with` supplying one
     /// instance for both, a handler over `h` for `g`, two, or a handler over `g` for `h`
     /// (decision 9750: the
-    /// `with` judges the clause's `g ↦ h` as a call judges a function's, R-NoReentry clause 7).
+    /// `with` judges the clause's `g ↦ h` as a call judges a function's, R-Loan clause 13).
     /// `run` calls its callback directly, through a local closure or through a helper.
     /// Neighbours: two instances, `h` a handler over `g`, a closure entering nothing.
     fn inst_alias_reentry(&mut self, out: &mut Vec<String>) {
@@ -3332,6 +3334,64 @@ impl<S: Source> Gen<S> {
             2 => format!("with {hv} = {hd}(0) {{ with {dv} = {hd}(0) {{ {code} }} }};"),
             _ => format!("with {dv} = {hd}(0) {{ with {hv} = {fw}[{dv}] {{ {code} }} }};"),
         });
+    }
+
+    /// A `shared` instance entered by the closure handed to one of its ops, which its receiver
+    /// admits where the clause calls it at the perform site (`run`, `trial`) and not where it runs
+    /// it at the instance's own delimiter (`park`; decision 16515): directly, through a
+    /// function, a callback, or a closure called with the instance as its own parameter.
+    /// Neighbour: an exclusive instance, for which each is refused.
+    fn shared_reentry(&mut self, out: &mut Vec<String>) {
+        let (e, h, f) = (self.fresh("Es"), self.fresh("Hs"), self.fresh("runs"));
+        self.items.push(format!(
+            "effect {e} {{ tail op run(f: fn() -> Unit) -> Unit; fallible op trial(f: fn() -> Unit) -> Unit; once op park(f: fn() -> Unit within edges {{S}}) -> Unit; tail op ping() -> Unit; }}"
+        ));
+        let (attr, field, ping) = match self.chance(0.75) {
+            true => (
+                " shared",
+                "n: Atomic[Int]",
+                "let v = fetch_add<Int>(&self.n, 1, Relaxed); ()",
+            ),
+            false => ("", "mut n: Int", "self.n = self.n +% 1"),
+        };
+        let init = if attr.is_empty() {
+            "0"
+        } else {
+            "atomic<Int>(0)"
+        };
+        self.items.push(format!(
+            "handler {h}({field}) for {e}{attr} {{ tail run(f: fn() -> Unit) {{ {ping}; f(); {ping} }} fallible trial(f: fn() -> Unit) {{ f(); {ping} }} once park(f: fn() -> Unit within edges {{S}}) cont k {{ f(); resume k(()) }} tail ping() {{ {ping} }} }}"
+        ));
+        let op = match self.rng.below(5) {
+            0 | 1 => "run",
+            2 | 3 => "trial",
+            _ => "park",
+        };
+        let hv = self.fresh("hs");
+        let code = match self.rng.below(4) {
+            0 => format!("{hv}.{op}(|| -> Unit {{ {hv}.ping() }})"),
+            1 => {
+                self.items.push(format!(
+                    "fn {f}[c: {e}{attr}, d: {e}{attr}]() -> Unit {{ c.{op}(|| -> Unit {{ d.ping() }}) }}"
+                ));
+                format!("{f}[{hv}, {hv}]()")
+            }
+            2 => {
+                self.items.push(format!(
+                    "fn {f}[c: {e}{attr}](g: fn() -> Unit) -> Unit {{ c.{op}(|| -> Unit {{ g() }}) }}"
+                ));
+                format!("{f}[{hv}](|| -> Unit {{ {hv}.ping() }})")
+            }
+            _ => {
+                self.items.push(format!(
+                    "fn {f}[c: {e}{attr}](g: fn[d: {e}{attr}]() -> Unit) -> Unit {{ g[c]() }}"
+                ));
+                format!(
+                    "{f}[{hv}](fn[d: {e}{attr}] || -> Unit {{ d.{op}(|| -> Unit {{ {hv}.ping() }}) }})"
+                )
+            }
+        };
+        out.push(format!("with {hv} = {h}({init}) {{ {code} }};"));
     }
 
     /// Code holding a loan of `a` (a borrow `peek` lent, or `run`'s receiver) where the backing

@@ -28,10 +28,10 @@ use weir::Analysis;
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
 /// How many of `programs` the backend compiles.
-const COMPILED: usize = 2798;
+const COMPILED: usize = 2837;
 
 /// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
-const COMPILED_WHOLE: usize = 2052;
+const COMPILED_WHOLE: usize = 2082;
 
 /// The programs whose arena, in a struct a `with`'s state holds over a user allocator, the backend
 /// releases as R-Owner clause 10 says and `weir run` and `weir build` do not: a block fewer is left.
@@ -248,20 +248,14 @@ enum Verdict {
     Endless,
 }
 
-/// Programs `weir check` accepts that weirc's `--check` refuses: the first three as docs/core.md
-/// does.
-const CORE_REFUSED: [&str; 8] = [
-    // Its `const end` is a name std's locals have (W-Name): `weir check` refuses its Core W too.
-    "tests/selfhost_elab/const_patterns.weir",
-    // `weir check` is to refuse these two: spikes/r15753-round/findings.md 45, an element of a
-    // call's result that lends nothing (R-Loan clauses 21 and 28), and 25, an `&mut` re-pointed in
-    // one arm alone (clause 15).
+/// Programs `weir check` accepts that weirc's `--check` refuses.
+const CORE_REFUSED: [&str; 5] = [
+    // As docs/core.md does (R-Loan clauses 21 and 28), and `weir check` is to: an element of a
+    // call's result that lends nothing (spikes/r15753-round/findings.md 45).
     "tests/rust-oracle/borrowck/issue-81365-6.weir",
-    "tests/surface/accept/A-surface-loan-repoint-cursor-field.weir",
     // The rest the two checkers say apart, and which is right is open. A cursor re-pointed in a
     // loop keeps, by weirc, the loan of the place it left:
     "tests/rust-oracle/nll/polonius--iterating-updating-mutref--3.weir",
-    "tests/surface/accept/A-loan-loop-cursor-fields.weir",
     // By weirc a borrow a call returns keeps the exclusive loan of what it was made from:
     "tests/rust-oracle/borrowck/call-and-ref-option-mutate.weir",
     "tests/rust-oracle/borrowck/two-phase-across-loop.weir",

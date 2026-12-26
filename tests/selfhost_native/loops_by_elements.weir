@@ -1,0 +1,150 @@
+// Loops over rows of elements, which `selfhost/opt/wide.weir` does many at once, at every length from
+// none to more than two registers hold: sums, choices, steps, copies between rows that overlap or
+// not, of each width, against the same done one element at a time in another order.
+use std::buf::{Buf};
+
+fn filled(n: usize, by: u64) -> Buf<u64> with Alloc {
+    let b: Buf<u64> = Buf::with_capacity(n);
+    let x = by | 1;
+    for _ in 0..n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        b.push(x)
+    };
+    b
+}
+
+fn sum(a: &[u64]) -> u64 {
+    let s = 0u64;
+    for i in 0..a.len() { s = s +% a[i] };
+    s
+}
+
+fn mixed(a: &[u32], k: u32) -> u32 {
+    let s = k;
+    for i in 0..a.len() { s ^= a[i] *% 5 +% k };
+    s
+}
+
+fn below(a: &[u64], k: u64) -> usize {
+    let n = 0usize;
+    for i in 0..a.len() { if a[i] < k { n +%= 1 } };
+    n
+}
+
+fn same(a: &[u8], k: u8) -> u32 {
+    let n = 0u32;
+    for i in 0..a.len() { if a[i] == k { n +%= 1 } };
+    n
+}
+
+fn all(a: &[u16]) -> u16 {
+    let s = 0xFFFFu16;
+    for i in 0..a.len() { s &= a[i] | 0x1100 };
+    s
+}
+
+fn shifted(a: &mut [u32], k: u32) {
+    let x = k;
+    for i in 0..a.len() {
+        x = x +% k;
+        a[i] = a[i] +% x *% 5
+    }
+}
+
+fn numbered(a: &mut [u32]) {
+    for i in 0..a.len() { a[i] = i.wrap::<u32>() ^ a[i] >> 3 }
+}
+
+fn copied(to: &mut [u16], from: &[u16]) with Panic {
+    let n = to.len();
+    let from = &from[..n];
+    for i in 0..n { to[i] = from[i] }
+}
+
+fn cleared(a: &mut [u8], k: u8) {
+    for i in 0..a.len() { a[i] = k }
+}
+
+fn moved(a: &mut [u64], by: usize) with Panic {
+    for i in 0..a.len() - by { a[i] = a[i + by] }
+}
+
+fn spread(a: &mut [u64], by: usize) with Panic {
+    for i in 0..a.len() - by { a[i + by] = a[i] }
+}
+
+fn limited(a: &mut [i32], k: i32) {
+    for i in 0..a.len() { a[i] = if a[i] < k { k } else { a[i] } }
+}
+
+fn scaled(a: &mut [f32], b: &[f32], k: f32) with Panic {
+    let n = a.len();
+    let b = &b[..n];
+    for i in 0..n { a[i] = a[i] * k + b[i] }
+}
+
+fn wider(a: &[u8]) -> u64 {
+    let s = 0u64;
+    for i in 0..a.len() { s = s +% u64::from(a[i]) };
+    s
+}
+
+fn stepped(a: &[u32], s: &mut u64) {
+    for i in 0..a.len() { *s = *s +% u64::from(a[i] >> 7) }
+}
+
+// The digest of `x` after `h`.
+fn mix(h: u64, x: u64) -> u64 {
+    (h ^ x) *% 0x100_0000_01B3
+}
+
+fn one(n: usize) -> u64 with Alloc, Panic {
+    let h = 0xCBF2_9CE4_8422_2325u64;
+    let a = filled(n, 77);
+    let words: Buf<u32> = a.iter().map(|x| (*x >> 9).wrap::<u32>()).collect();
+    let halves: Buf<u16> = a.iter().map(|x| (*x >> 5).wrap::<u16>()).collect();
+    let bytes: Buf<u8> = a.iter().map(|x| (*x >> 3).wrap::<u8>() & 7).collect();
+    h = mix(h, sum(&a));
+    h = mix(h, u64::from(mixed(&words, 9)));
+    h = mix(h, u64::from(below(&a, 1 << 63)));
+    h = mix(h, u64::from(same(&bytes, 3)));
+    h = mix(h, u64::from(all(&halves)));
+    shifted(&mut words, 0xFFF1);
+    numbered(&mut words);
+    for w in &words { h = mix(h, u64::from(*w)) };
+    let to: Buf<u16> = Buf::new();
+    to.resize(n, 9);
+    copied(&mut to, &halves);
+    for w in &to { h = mix(h, u64::from(*w)) };
+    for by in 0..n.min(5) {
+        moved(&mut a, by);
+        h = mix(h, sum(&a));
+        spread(&mut a, by);
+        for x in &a { h = mix(h, *x) }
+    };
+    let ints: Buf<i32> = words.iter().map(|x| x.wrap::<i32>()).collect();
+    limited(&mut ints, -40000);
+    for x in &ints { h = mix(h, x.wrap::<u64>()) };
+    let (p, q): (Buf<f32>, Buf<f32>) = (Buf::new(), Buf::new());
+    for x in &halves {
+        p.push(f32::from(*x));
+        q.push(0.5)
+    };
+    scaled(&mut p, &q, 1.25);
+    for x in &p { h = mix(h, u64::from(x.to_bits())) };
+    h = mix(h, wider(&bytes));
+    let s = 1u64;
+    stepped(&words, &mut s);
+    h = mix(h, s);
+    cleared(&mut bytes, 0xA5);
+    for x in &bytes { h = mix(h, u64::from(*x)) };
+    h
+}
+
+fn main() -> u64 with Alloc, Panic {
+    let h = 0u64;
+    for n in 0..75usize { h = mix(h, one(n)) };
+    h
+}

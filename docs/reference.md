@@ -60,7 +60,7 @@ No word is reserved by the lexer: the parser recognises each word below where it
 | limits (§6.7) | `names` `any` `only` `except` `ground` `edges` |
 | region names (§7) | `heap` `home` `caller` |
 
-The names of the built-in types (§9.1) cannot name a declaration of yours. `Slice` and `Bytes` are free, except for a type parameter or an associated type: `[T]` and `[u8]` are how those types are written. A function of yours may have the name of a built-in function (§10).
+The names of the built-in types every program is written with cannot name a declaration of yours: `Int`, `Bool`, `Str`, `char`, `Box`, `Simd`, `Mask` and the number types. A `struct` or `enum` may take any other built-in type's name (`Mutex`, `Pool`, `Queue`, `Unit`, §9.1) and hides it in its module and where it is imported, as in Rust. `Slice` and `Bytes` are free, except for a type parameter or an associated type: `[T]` and `[u8]` are how those types are written. A function of yours may have the name of a built-in function (§10).
 
 ```weir
 fn main() -> Int {
@@ -1168,8 +1168,8 @@ fn main() -> Int {
 //>   |
 //> 3 |     let Some(x) = o;
 //>   |     ^^^^^^^^^^^^^^^^
-//>   = `None` is not covered; the pattern of a `let`, a `for` or a closure's parameter matches every
-//>     value: for one that may not, write `let … else { … }` or `if let`
+//>   = `None` is not covered; the pattern of a `let`, a `for` or a parameter matches every value: for
+//>     one that may not, write `let … else { … }` or `if let`
 //>
 //> error[S-Type]: the `else` block of a `let … else` must diverge, since the code after the `let` reads
 //>                what its pattern binds
@@ -1615,7 +1615,7 @@ fn main() -> Int with Alloc {
 
 ```ebnf
 fn    = "fn" name [ tparams ] "(" param,* ")" [ "->" ty ] [ "within" bexpr ] [ row ] [ requires ] [ ensures ] [ where ] block ;
-param = name ":" ty ;
+param = ( name | pattern ) ":" ty ;    (* a pattern that matches every value, as a `let`'s: `(a, b): (Int, Int)`, `&c: &Int` *)
 requires = "requires" fact ( ( "," | "&&" ) fact )* ;
 ensures  = "ensures" efact ( "," efact )* ;    (* facts naming `result`, or a guard's names *)
 efact = [ Name "(" pattern ")" "=>" ] fact ( "&&" fact )* ;    (* `Some((i, j)) =>`: of the payload of a `Some` result *)
@@ -3315,7 +3315,8 @@ fn main() -> Int with Panic {
 | module | what it holds |
 |---|---|
 | `std::alloc` | `FixedBuffer`, an allocator over a byte buffer, `FailAfter(n)`, which grants `n` allocations and ends its `with` with `None` at the next, and `bump_alloc`, the step for writing a bump allocator |
-| `std::args` | command-line parsing: `Parser`, a pull parser over byte arguments (lexopt's design: `new(args)` or `from_env()`, `next()` answering `Short(c)`, `Long(name)` and `Value(bytes)`, `value()`, `optional_value()`, `value_i64`, `value_u64`, `value_usize`, `value_string`, `value_with(f)`; `-abc`, `-j4`, `-j=4`, `--jobs=4`, `--`, `-`), `Arg::is('j', "jobs")`, `Arg::unexpected()`, `Error` (copy, its `Display` the conventional message), `Excerpt`, each `Debug` (`Long(b"jobs")`, `MissingValue(b"--jobs")`); `help(usage, &opts)`, a `Help` text over a table of `Opt` rows; `parse_arg` and `parse_arg_or(i, parse, default)`, one positional argument with no allocation |
+| `std::cli` | a command line as a struct, read by its field types: `impl Args for T = DeriveArgs;` (`DeriveCommands` for an enum of subcommands), `Options` its table of `flag(name, help)`, `opt(name, value, help)`, `arg(name, value, help)` and `cmd(name, help)` lines, `.short('j')`, `.or(default)`, `.alone(value)`; `FromArg` and `value_with(f)` for a type of the program's own, `DeriveChoice` for an enum of names; `from_env(name, about)` for `main`, `parse(name, about, &["-j4"])` for a test, a `Result<T, Stop>` whose `Stop` is the text a user would read and the status; `misuse(&opts, name, why)`; `help(usage, &opts)`, a usage text for a program that uses the `Parser` |
+| `std::args` | the layer beneath: `Parser`, a pull parser over byte arguments (lexopt's design: `new(args)` or `from_env()`, `next()` answering `Short(c)`, `Long(name)` and `Value(bytes)`, `value()`, `optional_value()`, `value_i64`, `value_u64`, `value_usize`, `value_string`, `value_with(f)`; `-abc`, `-j4`, `-j=4`, `--jobs=4`, `--`, `-`), `Arg::is('j', "jobs")`, `Arg::unexpected()`, `Error` (copy, its `Display` the conventional message), `Excerpt`, each `Debug` (`Long(b"jobs")`, `MissingValue(b"--jobs")`); `word(b, done)` and `short_at(b, i)`, what one argument is; `parse_arg` and `parse_arg_or(i, parse, default)`, one positional argument with no allocation |
 | `std::base64` | base64 (RFC 4648) in the standard and URL-safe alphabets: `Alphabet` (`Standard`, `UrlSafe`) with `encode` and `decode` appending to a `Buf<u8>`, `encoded_len`, `decoded_len`; `DecodeError`, where and why a text is no encoding (strict, RFC 4648 §3.5) |
 | `std::btree` | `BTreeMap<K, V>` and `BTreeSet<K>`, ordered by `Ord` (Rust's), in any region: `insert`, `get`, `get_mut`, `get_key_value`, `contains_key`, `remove`, `remove_entry`, `first_key_value`, `last_key_value`, `pop_first`, `pop_last`, `retain`, `extend`, `from_iter`, `clear`, `iter` (`(&K, &V)` in key order), `keys`, `values`, `iter_mut` (a lending cursor), `for_each`, `for_each_mut`, `range` between two `Bound`s (`Included`, `Excluded`, `Unbounded`; empty when the start lies past the end, where Rust panics), `clone`, `==`, `cmp` (lexicographic), `Default` (empty), `Debug` as `{k: v}`; Rust's `entry` as `std::map`'s three, `get_or_insert`, `get_or_insert_with` and `get_or_insert_from`, each one descent answering `&mut V`; `get_by`, `get_mut_by`, `get_key_value_by` and `remove_entry_by` look a key up by a comparator that captures the target (`m.get_by(\|k\| k.as_bytes().cmp(&key))` for a `String` key and a `&[u8]` target, no `String` made), where Rust uses `K: Borrow<Q>`, which Weir has not; the set's `contains`, `first`, `last`, `take`, `is_subset`, `is_superset`, `is_disjoint`, and `union`, `intersection`, `difference` as ordered merges; `check`, the tree's structural invariants and rebalancing counts (`BTreeStats`), for tests. Lookup, insert and remove are O(log n) |
 | `std::buf` | `Buf<T>`, the growable buffer (Rust's `Vec`), every method serving the region the buffer is in (`Buf<T> in heap` with `Alloc in heap`; `resize` alone the caller's): `push`, `push_mut`, `pop`, `is_empty`, indexing, `first`, `last` (and `_mut`), `from_slice`, `extend_from_slice`, `extend` (from an `Iterator`), `from_iter`, `append`, `append_from` (the tail of another buffer, moved), `split_off`, `resize`, `resize_with`, `fill`, `rotate_left`, `rotate_right`, `reverse`, `shrink_to_fit`, `is_sorted`, `is_sorted_by`, `binary_search`, `binary_search_by`, `binary_search_by_key`, `retain`, `dedup`, `dedup_by`, `dedup_by_key`, `contains`, `starts_with`, `ends_with`, `clone`, `iter` (double-ended), `into_iter` (the elements by value), and every function of `std::slice` it declares no method for (`v.sort()`, `v.sort_unstable()`, `v.chunks(n)`, …, on `&mut v[..]`); a `Buf<u8>`'s `as_bytes`, `insert_bytes` |

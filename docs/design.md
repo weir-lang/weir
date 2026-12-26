@@ -292,7 +292,7 @@ A capability is **not** an `&mut` borrow of the handler:
 - **Handler state** is reached through a **receiver**. Exclusive handlers (`&mut self`) hold a *receiver loan*. Shared handlers (`&self`) have no loan; one that crosses threads changes its state only through synchronised cells (R-SharedState).
 
 The obligations move into these rules (core.md §3 states them):
-- **R-NoReentry.** An op's arguments must not capture the capability it is performed on; a clause is typed where its handler was *installed*, so it cannot name its own capability.
+- **R-NoReentry.** A closure handed to an op runs while the clause holds the capability's receiver, so it may enter that capability only under a `shared` receiver; a clause is typed where its handler was *installed*, so it cannot name its own capability.
 - **R-Loan.** Handler state is a local of its `with` frame, and every use of a capability borrows it in the receiver's mode. Without this, a second local task could enter a handler while a clause holds a field borrow, even on one thread; Weir has no `RefCell` (systems.md §5.3).
 - **R-ShareCap / R-SharedState.** A capability with an exclusive receiver and state is thread-affine. One whose handler has no state may cross threads on a shared one's terms: its clauses see no state, so exclusivity keeps nothing on the thread. A shared one may cross threads only if its state is portable and written only through synchronised cells (`Atomic<T>`, `Mutex<T>`, `Slots`).
 - **R-Escape.** Nothing outlives what it depends on: the storage it borrows from or the owner of a region its type names. Unnamed storage counts too **[new]**: a handler instance and its state, a perform site's frame, a re-initialised variable's earlier value.

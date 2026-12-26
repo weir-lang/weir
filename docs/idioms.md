@@ -89,7 +89,8 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `s.push_string(&String::from_fmt(f"…"))`, `let t = String::from_fmt(f"…");` only to write `t`: a `String` built to be copied | `s.push_fmt(f"…")`, `println(f"…")`, `out.write_fmt(f"…")`: `f"…"` formats into the sink, no `String` | 20 |
 | a run of `out.extend_from_str(…)` and `put_uint(out, n)` that writes one line into a `Buf<u8>`; `if 0 < i { out.extend_from_str(", ") }` in a loop | `append_fmt(out, f"  let {name} = v{n};\n")`, no slower; `joined(&xs, ", ")` in the hole, or `put_joined(it, ", ", \|x\| …)` under `with ToBuf(out)` | 20 |
 | `s.push_padded(&n, 4, '0')`, a hand-written hex digit loop, `s.push_fixed(x, 3)`, `f"{debugged(&v)}"`, for a literal width, radix or precision | a hole's format specification, as Rust's: `f"{n:04}"`, `{b:02x}`, `{x:.3}`, `{v:?}`, `{name:<12}`; the methods for a width or precision known only at run time | 20 |
-| `fn int_arg(i, d) { let Some(a) = arg(i) else { return d }; parse_int(a.as_bytes()).unwrap_or(d) }`, an index loop over `arg(i)` testing for `-` | `parse_arg_or(i, parse_int, d)`, where a wrong argument may mean the default too; a `std::args::Parser` loop for flags | 21 |
+| `fn int_arg(i, d) { let Some(a) = arg(i) else { return d }; parse_int(a.as_bytes()).unwrap_or(d) }`, an index loop over `arg(i)` testing for `-` | `parse_arg_or(i, parse_int, d)`, where a wrong argument may mean the default too; for flags a struct read by `std::cli::from_env` | 21 |
+| a `while let Some(arg) = p.next()?` loop with an arm an option, and a usage text beside it | `struct Options { jobs: usize, verbose: Bool, … }`, `impl Args for Options = DeriveArgs;` and one `opt(…)` line a field; the loop only where options override each other by their order | 21 |
 | a `Log` effect of the program's own, a `verbose: Bool` threaded through calls | `std::log`: `info(f"…")` with `Log` in the row, the handler (`ToStderr`, `Capture`, `Discard`, `Filter`, or one of yours) chosen in `main` | 21 |
 | counters threaded through calls, numbers packed into a result, or a copy of the program, to see what a run did | `debug(f"…")` with `Log` in the row; `main` installs `ToStderr`, a test or a benchmark `Discard` | 21 |
 | a binder, import, `mut` field or private item nothing uses, kept "for later" | delete it; a binder an interface fixes (a trait impl's or a clause's parameter, a `let` whose value must live to the scope's end) is named `_x`, which `S-UnusedVar` never reports (surface.md §12) | 1 |
@@ -1308,49 +1309,64 @@ fn main() -> usize with Alloc, Loopback, Panic {
 //> trace:
 ```
 
-## 21. Flags are a `std::args` loop, logging is `Log` in the row
+## 21. A command line is a struct, logging is `Log` in the row
 
-A program reads its options with `std::args::Parser` (`Parser::from_env()` in `main`, `Parser::new(args)` in a test): `while let Some(arg) = p.next()? { … }`, `arg.is('j', "jobs")` for the two spellings of an option, `p.value_usize()?` or `p.value_with(f)?` for its value, and `other.unexpected()` for the error, whose text is what the user reads. The values are the arguments' own buffers, so a file list is a `Buf<Buf<u8>>` and nothing is copied. A single positional number is one line, `parse_arg_or(0, parse_int, 4)`, never a helper over `arg(i)`; it answers the default for a wrong argument as for a missing one, so a program that a user runs reads the argument with `Parser` and says what is wrong. Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with an `f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON.
+A program declares the struct it wants its command line to be, and one line for each field: `let c: Config = from_env("pack", "pack files");` is then all of the parsing in `main` (`std::cli`). The field's type says how the option behaves: `Bool` is a switch, a `flag`, a number or a `Buf<u8>` takes a value, an `opt`, `Option<T>` may be absent, `Buf<T>` may be repeated, and an enum of names is read by `DeriveChoice`. What is not a `Bool`, an `Option` or a `Buf` of values must be given, unless its line has a default, `.or("1")`. The line holds the name (the field's), what the value is called and the help, `opt("jobs", "N", "pack N files at once")`, and `.short('j')` where there is a short name; a line made by `arg` is a positional argument, and a `Buf` there takes the rest. `--help`, the usage line and the errors come from the same two, and a line that names no field, or a field without a line, is an error at the first run. A type of the program's own is `impl FromArg` with one line, `value_with(|b| …)`; subcommands are an enum of such structs (`DeriveCommands`); what only the program can judge ends in `misuse(&c, "pack", "--out needs a file")`. A test reads a line with `parse("pack", "pack files", &["-j4", "a"])`, whose `Err` holds the text a user would see and the status.
+
+The layer below is `std::args::Parser`, a loop over the arguments: `while let Some(arg) = p.next()? { … }`, `arg.is('j', "jobs")`, `p.value_usize()?`, `other.unexpected()`. It is for a command line a struct cannot say, one where an option undoes an earlier one (wgrep/config.weir, whose `-p -N` is not `-N -p`). A single positional number is one line, `parse_arg_or(0, parse_int, 4)`, which answers the default for a wrong argument as for a missing one: right for a benchmark, wrong for a program a user runs.
+
+Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with an `f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON.
 
 ```weir
-use std::args::{Error, Parser, Value};
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Given, Opt, Options, arg, flag, opt, parse, value_with};
 use std::buf::{Buf};
-use std::log::{Info, Level, Log, debug, info, warn};
-use std::string::{Display, Fmt, println, put_str, put_utf8_lossy};
+use std::log::{Level, Log, debug, info, warn};
+use std::string::{Display, Fmt, print, println, put_str, put_utf8_lossy};
+
+enum Order {
+    AsGiven,
+    LargestFirst,
+}
+
+impl FromArg for Order = DeriveChoice;
+
+// The level of `--log`: a type of the program's own around `std::log`'s.
+struct Loud(Level): copy;
+
+impl FromArg for Loud {
+    fn from_arg() -> Loud with Given, Alloc {
+        value_with(|b| Level::parse(b).map(Loud).ok_or("not a level"))
+    }
+}
 
 struct Config {
     jobs: usize,
-    level: Level,
+    log: Loud,
+    order: Order,
+    out: Option<Buf<u8>>,
+    dry_run: Bool,
     files: Buf<Buf<u8>>,
 }
 
-fn level(b: &[u8]) -> Result<Level, Str> {
-    Level::parse(b).ok_or("not a level")
-}
+impl Args for Config = DeriveArgs;
 
-// The flags `-j, --jobs N` and `-l, --log LEVEL`, then the files.
-fn config(p: &mut Parser) -> Result<Config, Error> with Alloc {
-    let c = Config { jobs: 1, level: Info, files: Buf::new() };
-    while let Some(arg) = p.next()? {
-        if arg.is('j', "jobs") {
-            c.jobs = p.value_usize()?
-        } else if arg.is('l', "log") {
-            c.level = p.value_with(level)?
-        } else {
-            match arg {
-                Value(f) => c.files.push(f),
-                other => return Err(other.unexpected()),
-            }
-        }
+impl Options for Config {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 6] = [
+            opt("jobs", "N", "pack N files at once").short('j').or("1"),
+            opt("log", "LEVEL", "say what is done, from LEVEL up").short('l').or("info"),
+            opt("order", "HOW", "which files go first").or("as-given"),
+            opt("out", "FILE", "write to FILE").short('o'),
+            flag("dry-run", "write nothing").short('n'),
+            arg("files", "FILE", "what to pack"),
+        ];
+        &OPTS
     }
-    Ok(c)
 }
 
 fn work(c: &Config) with Log {
     info(f"{c.files.len()} files on {c.jobs} jobs");
-    for f in &c.files {
-        if f.len() == 0 { warn(f"an empty name") } else { debug(f"reading {f.as_bytes()}") }
-    }
+    for f in &c.files { if f.is_empty() { warn(f"an empty name") } else { debug(f"reading {f}") } }
 }
 
 // The message's bytes as a JSON string's contents: `"` and `\` escaped, a control byte as a space.
@@ -1383,34 +1399,41 @@ handler JsonLines(max: Level) for Log with Stdout {
     }
 }
 
-// A command line as the process would hand it over.
-fn argv(xs: &[Str]) -> Buf<Buf<u8>> with Alloc {
-    let out: Buf<Buf<u8>> = Buf::new();
-    for x in xs {
-        let a: Buf<u8> = Buf::new();
-        a.extend_from_str(*x);
-        out.push(a)
+fn run(line: &[Str]) with Alloc, Stdout {
+    match parse::<Config>("pack", "pack files", line) {
+        Ok(c) => with JsonLines(c.log.0) { work(&c) },
+        Err(stop) => print(&stop.text),
     }
-    out
 }
 
+// Command lines written here, to be read below: a program's `main` begins
+// `let c: Config = from_env("pack", "pack files");`.
 fn main() with Alloc, Stdout {
-    let line: [Str; 5] = ["-j4", "--log=debug", "a.txt", "", "b \"2\".txt"];
-    let p = Parser::new(argv(&line));
-    match config(&mut p) {
-        Ok(c) => with JsonLines(c.level) { work(&c) },
-        Err(e) => println(f"error: {e}"),
-    };
-    let bad: [Str; 2] = ["--log", "loud"];
-    let p = Parser::new(argv(&bad));
-    if let Err(e) = config(&mut p) { println(f"error: {e}") }
+    run(&["-j4", "--log=debug", "a.txt", "", "b \"2\".txt"]);
+    run(&["--log", "loud"]);
+    run(&["--help"])
 }
-
 //> {"level":"INFO","target":"","msg":"3 files on 4 jobs"}
 //> {"level":"DEBUG","target":"","msg":"reading a.txt"}
 //> {"level":"WARN","target":"","msg":"an empty name"}
 //> {"level":"DEBUG","target":"","msg":"reading b \"2\".txt"}
-//> error: invalid value "loud" for --log: not a level
+//> pack: invalid value "loud" for --log: not a level
+//> usage: pack [options] [FILE]...
+//> `pack --help` says more
+//> pack: pack files
+//>
+//> usage: pack [options] [FILE]...
+//>
+//> arguments:
+//>   [FILE]...        what to pack
+//>
+//> options:
+//>   -j, --jobs N     pack N files at once (default 1)
+//>   -l, --log LEVEL  say what is done, from LEVEL up (default info)
+//>       --order HOW  which files go first: as-given|largest-first (default as-given)
+//>   -o, --out FILE   write to FILE
+//>   -n, --dry-run    write nothing
+//>   -h, --help       print this
 //> outcome: value ()
 //> trace:
 ```

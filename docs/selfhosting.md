@@ -103,14 +103,14 @@ The seams, for changing one part without the others:
 
 ## How each part is judged
 
-Each part has a suite that holds it to the Rust one. `just selfhost` runs all of them, `just selfhost <suite>…` the ones you name. No landing runs them: `just background` does, on master. A suite pins what agrees, in a constant that only rises or a list that only shrinks, so today's number is in the file named here.
+Each part has a suite that holds it to the Rust one. `just selfhost` runs all of them, `just selfhost <suite>…` the ones you name. A landing that changes `selfhost/` or one of these suites runs them: whole, but for `selfhost_run`, `selfhost_native`, `selfhost_tool` and the tests of `selfhost_programs`, which take every twentieth case, another twentieth each landing. `just background` runs all of them whole, on master. A suite pins what agrees, in a constant that only rises or a list that only shrinks, so today's number is in the file named here. A sample only notes a line of such a list that agrees by now; the whole run fails on it.
 
 | part | suite | what must agree | today's number |
 |---|---|---|---|
 | Core W's reader and printer | `selfhost` | the text `weir elaborate` prints, over every corpus file; the errors | `selfhost/roundtrip.known`, the files that differ |
 | surface reader, `weir fmt` | `selfhost_fmt` | tokens, tree, errors and layout of every tracked `.weir` file | none may differ |
 | elaborator | `selfhost_elab` | the Core W of `selfhost/`, `examples/` and the surface accept cases | none may differ |
-| checker | `selfhost_check` | the rule and line of each fault of the reject cases; nothing told of an accept case | `PAIRS`, and the list `EXTRA`, in tests/selfhost_check.rs |
+| checker | `selfhost_check` | the rule and line of each fault of the reject cases; nothing told of an accept case; the same of small mutants of the accept cases | `tests/selfhost_check/known`, what the two say apart; `EXTRA`, those with a reason, and `MUTANTS` in tests/selfhost_check.rs |
 | interpreter | `selfhost_run` | what `weir run` and `weir explore` print, on every path of every corpus case | `selfhost/run.known`, the cases that differ |
 | native backend, LLVM | `selfhost_native` | output, exit status and allocations of each program compiled | `COMPILED` and `COMPILED_WHOLE` in tests/selfhost_native.rs |
 | x86-64 backend, linker | `selfhost_x86` | the same without LLVM; the bytes of each instruction are `llvm-mc`'s | `COMPILED` in tests/selfhost_x86.rs |
@@ -124,8 +124,8 @@ Each part has a suite that holds it to the Rust one. `just selfhost` runs all of
 These print the numbers pinned at your commit:
 
 ```sh
-grep -E 'const (PAIRS|COMPILED)' tests/selfhost_*.rs
-grep -vc '^#' selfhost/*.known tests/selfhost_tool.d/known tests/lsp-sessions/known
+grep -E 'const COMPILED' tests/selfhost_*.rs
+grep -vc '^#' selfhost/*.known tests/selfhost_check/known tests/selfhost_tool.d/known tests/lsp-sessions/known
 ```
 
 At cad1f1e00 (2026-12-25): `PAIRS` 3,432, `COMPILED` 2,770 and `COMPILED_WHOLE` 1,979, 41 for the x86-64 suite, and 176 corpus files in `selfhost/run.known`, of 7,324.
@@ -159,6 +159,6 @@ just bootstrap                                             # after a change to e
 
 - **Say that a program is accepted.** Its checker misses faults that `weir check` finds, and now and then reports one that is not there, in its own source too. `just selfhost selfhost_check` counts both.
 - **Make native code without clang for anything but Linux on x86-64 and aarch64.** `weir build --target aarch64-linux` makes a static program from either; what it was made on is the default. aarch64 is judged under qemu-user, not on a machine.
-- **`weir build -O3`, `-Os`, `-Oz`, a CPU's features, `--remarks`, `--tsan` or `--link-lib` without clang.** They go through LLVM. `-O1`, `-O2` and `-O` are the self-hosted optimiser's (`selfhost/opt/`), whose programs run up to half as many instructions more than clang's `-O2` makes them.
+- **`weir build -O3`, `-Os`, `-Oz`, a CPU's features, `--remarks`, `--tsan` or `--link-lib` without clang.** They go through LLVM. `-O1`, `-O2` and `-O` are the self-hosted optimiser's (`selfhost/opt/`), which needs no clang. What `-O3` still gives, on `wgrep` counting a pattern over this tree: 109 M instructions and 78 ms, where `-O` takes 384 M and 124 ms and no `-O` 935 M and 252 ms. What it costs: clang 23.1 or newer, and 24 s of CPU for the build where `-O` takes 5. Others lose less: `weir fmt` of one module runs 63 M instructions at `-O`, 55 M at clang's `-O2`.
 - **Everything `weir` can.** `weir explore --conform`, `weir query residual` and a few forms are refused by name (`not in this toolchain yet`) and not answered. The lines that differ are in tests/selfhost_tool.d/known.
 - **Install itself.** `selfhost/pack.weir` puts the program and the files it reads into one file, but no recipe installs it: use the Rust `weir`.

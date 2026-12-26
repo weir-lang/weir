@@ -1017,7 +1017,7 @@ fn check_explain_groups_by_instance_pass() {
     assert_eq!(code, 1, "{out}");
     assert!(
         out.contains(
-            "outside any instance (declarations, `main`'s root, the rounds' fixpoint)\n  \
+            "outside any instance (declarations, `main`'s root)\n  \
              4:9 error[W-Root]: `main` takes only capability parameters\n"
         ),
         "{out}"
@@ -4142,13 +4142,13 @@ fn stand_in_loan_names_owned_and_its_help() {
     assert_eq!((named, helps), (1, 1), "{err}");
 }
 
-/// On a parameter with a bound already written (`T: copy`), the R-Loan help names the whole
-/// bound the author writes, `T: copy + owned`, not the added text (`T + owned`).
+/// On a parameter with a bound already written (`T: forget`), the R-Loan help names the whole
+/// bound the author writes, `T: forget + owned`, not the added text (`T + owned`).
 #[test]
 fn stand_in_loan_help_names_the_whole_bound() {
     let src = "use std::buf::{Buf};\n\
-               struct Tree<T: copy> { label: T, kids: Buf<Tree<T>> }\n\
-               impl<T: copy> Tree<T> {\n    \
+               struct Tree<T: forget> { label: T, kids: Buf<Tree<T>> }\n\
+               impl<T: forget> Tree<T> {\n    \
                    fn reroot(&mut self, c: Tree<T>) with Alloc {\n        \
                        let old = replace(self, c);\n        \
                        self.kids.push(old);\n    \
@@ -4158,7 +4158,7 @@ fn stand_in_loan_help_names_the_whole_bound() {
     let (code, _, err) = run("tree.weir", src, &["check"]);
     assert_eq!(code, 1, "{err}");
     assert!(
-        err.contains("help: declare `T: copy + owned`: no value of `T` holds a borrow"),
+        err.contains("help: declare `T: forget + owned`: no value of `T` holds a borrow"),
         "{err}"
     );
 }
@@ -4598,8 +4598,8 @@ fn canonical_guard_of_a_box_names_the_guard_to_write() {
 }
 
 /// The cause found along what a report's value or holder reaches (`Checker::owned_path`): an
-/// `&mut self` holding a loan its referent was given by a store (`self.head = next`), also
-/// where `T: copy` (which admits `&U`), a Core W `&mut I` holding the state a lending handler
+/// `&mut self` holding a loan its referent was given by a store (`self.head = next`), a Core W
+/// `&mut I` holding the state a lending handler
 /// wrote through it, and the Core W edit after a written bound (`T: forget owned`, not
 /// `+ owned`).
 #[test]
@@ -4616,7 +4616,6 @@ fn owned_cause_found_along_what_is_reached() {
                    }\n\
                }\n\n\
                fn main() -> Int {\n    0\n}\n";
-    let copied = pop.replace("impl<T>", "impl<T: copy>");
     let read = |n: &str| {
         std::fs::read_to_string(format!("{ROOT}/tests/corpus/reject/{n}.w")).expect("case")
     };
@@ -4625,11 +4624,6 @@ fn owned_cause_found_along_what_is_reached() {
             "main.weir",
             pop.to_string(),
             "main.weir:15:9: error[R-Loan]: `self.head = next` hands on argument 1, which may write `*self`, together with argument 2, which reaches it too: the code receiving them takes them for distinct storage; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n",
-        ),
-        (
-            "main.weir",
-            copied,
-            "main.weir:15:9: error[R-Loan]: `self.head = next` hands on argument 1, which may write `*self`, together with argument 2, which reaches it too: the code receiving them takes them for distinct storage; a value of type parameter `T` counts as holding a borrow unless its bound says `owned` (`copy` admits `&U`): declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)\n",
         ),
         (
             "main.w",
@@ -6420,8 +6414,10 @@ fn interface_check_orders_runs_under_a_lock() {
     let src = "pub fn crit[l: Lock](m: &Mutex[Int], f: fn(&mut Int) -> Int within edges {A}) -> Int { l.with_lock(m, f) }\nfn main[l: Lock]() -> Int { let m = mutex(1); crit[l](&m, |p: &mut Int| -> Int { *p }) }\n";
     let (code, iface) = weir("iface-lock.w", src, &["interface"]);
     assert_eq!(code, 0, "{iface}");
-    let line = "  callback f: envelope edges {A}; handed to l; runs under a lock\n";
+    let line = "  callback f: envelope edges {A}; runs under a lock\n";
     assert!(iface.contains(line), "{iface}");
+    let held = "  receiver of l (exclusive) across calls of f\n";
+    assert!(iface.contains(held), "{iface}");
     let dir = Scratch::new("cli-lock");
     let committed = dir.join("lock.iface");
     std::fs::write(&committed, &iface).expect("write iface");
@@ -6444,7 +6440,7 @@ fn interface_check_orders_runs_under_a_lock() {
         "{out}"
     );
     let lost = dir.join("lost.iface");
-    let text = iface.replace(line, "  callback f: envelope edges {A}; handed to l\n");
+    let text = iface.replace(line, "  callback f: envelope edges {A}\n");
     std::fs::write(&lost, text).expect("write iface");
     let args = ["interface", "--check", lost.to_str().expect("utf-8 path")];
     let (code, out) = weir("iface-lock-wider.w", src, &args);
@@ -11436,11 +11432,10 @@ fn unnamed_operand_says_what_to_write() {
     // trapping form that is in range but proves nothing, a test no `let` may bind, and the
     // bind over each form of test and requirement.
     let forms = check("R-entry-wrapping-forms");
-    let [next, lit, prev, tested, bounded, loose, wide] = &forms[..] else {
-        panic!("seven diagnostics: {forms:?}")
+    let [next, prev, tested, bounded, loose, wide] = &forms[..] else {
+        panic!("six diagnostics: {forms:?}")
     };
     assert_eq!(next.1, machine("write `k + 1`"));
-    assert_eq!(lit.1, machine("write `2 - 1`"));
     assert!(prev.0.ends_with("but the facts here keep `n - 1` in range, which they follow: write `n - 1`, then establish the rest with a dominating `if`"), "{prev:?}");
     assert!(prev.1.is_empty(), "{prev:?}");
     assert_eq!(tested.1, machine("bind `k -% 1` as `i` before the `if`"));
@@ -17334,7 +17329,7 @@ fn array_messages_speak_surface() {
             "R-array-pattern-refused.weir:14:9: error[S-Match]: binding element 0 of an array by value would move it out, and `Tag` is not `copy`: match a borrow (`let [a, b] = &arr;` binds `&` borrows of the elements), or take one with `replace(&mut arr[i], x)`\n\
              R-array-pattern-refused.weir:16:9: error[S-Match]: a pattern on a `&mut` array reaches one element at most, since each element's `&mut` borrow lends the whole array (R-Loan): bind one, or match `&arr` to borrow them shared\n\
              R-array-pattern-refused.weir:18:9: error[S-Type]: an array pattern takes apart an array of literal length, and this one has the `const` length `N`: index it (`a[i]`)\n\
-             R-array-pattern-refused.weir:21:5: error[S-Match]: patterns not exhaustive: `[_, _]` is not covered; the pattern of a `let`, a `for` or a closure's parameter matches every value: for one that may not, write `let … else { … }` or `if let`\n",
+             R-array-pattern-refused.weir:21:5: error[S-Match]: patterns not exhaustive: `[_, _]` is not covered; the pattern of a `let`, a `for` or a parameter matches every value: for one that may not, write `let … else { … }` or `if let`\n",
         ),
     ];
     for (file, want) in cases {
@@ -17575,7 +17570,7 @@ fn a_refutable_let_names_let_else_and_if_let() {
         &["check", "--format", "short", "R-let-pattern-refutable.weir"],
     );
     let first = err.lines().next().unwrap_or_default();
-    let want = "R-let-pattern-refutable.weir:6:5: error[S-Match]: patterns not exhaustive: `None` is not covered; the pattern of a `let`, a `for` or a closure's parameter matches every value: for one that may not, write `let … else { … }` or `if let`";
+    let want = "R-let-pattern-refutable.weir:6:5: error[S-Match]: patterns not exhaustive: `None` is not covered; the pattern of a `let`, a `for` or a parameter matches every value: for one that may not, write `let … else { … }` or `if let`";
     assert_eq!((code, first), (1, want));
 }
 

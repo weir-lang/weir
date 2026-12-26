@@ -306,7 +306,8 @@ In a test:
 |---|---|
 | collections | `std::buf::Buf`, `std::map::HashMap`, `std::btree::BTreeMap` (ordered), `std::set::HashSet`, `std::deque::Deque`, `std::heap::BinaryHeap`; `std::cmp::{min, max, Reverse}` |
 | rows named by a number; each distinct value numbered once | `std::id::{Table, IdMap, BitSet, Interner}` |
-| flags; stdin | `std::args::Parser`; `std::io::{read_line, read_to_end}` |
+| flags, `--help`, subcommands | a struct and a line for each option: `std::cli::{Args, DeriveArgs, Options, flag, opt, arg, from_env}`, its program in `weir doc std::cli`; a value of your own type, `FromArg` |
+| stdin | `std::io::{read_line, read_to_end}` |
 | a file too large to hold | `std::fs::LineBlocks` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |
 | logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard` |
