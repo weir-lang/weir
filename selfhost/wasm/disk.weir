@@ -58,6 +58,9 @@ struct Open: forget copy {
 struct Disk {
     // The rest is zeros until then.
     known: Bool,
+    // Whether the host's files of this run are there. A module may start with the memory that another
+    // run left (playground/freeze.mjs), the files that one was handed in it.
+    read: Bool,
     files: Buf<File>,
     by_path: HashMap<Buf<u8>, usize>,
     open: Buf<Open>,
@@ -92,11 +95,20 @@ fn disk() -> &mut Disk with Alloc, Panic {
         d.known = true;
         d.files = Buf::new();
         d.by_path = HashMap::new();
-        d.open = Buf::new();
         d.make(b"".to_buf(), true, b"");
+    };
+    if !d.read {
+        d.read = true;
+        d.open = Buf::new();
         d.load()
     };
     d
+}
+
+// Has the host's files be read, as the run that starts now first asks for one.
+pub fn starts() {
+    let d: At<Disk> = At(ptr_addr(DISK));
+    d.get().read = false
 }
 
 fn word(b: &[u8], at: usize) -> usize {
@@ -113,7 +125,7 @@ impl Disk {
             }
         };
         let n = self.files.len();
-        self.by_path.insert(path.clone(), n);
+        if let Some(was) = self.by_path.insert(path.clone(), n) { self.files[was].gone = true };
         self.files.push(File {
             path,
             directory,

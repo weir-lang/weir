@@ -2,6 +2,7 @@ import { escape, highlight } from "../highlight.js";
 import { lessons as parseLessons } from "./markdown.js";
 import { gutterMarks, offsetOf, Program } from "./program.js";
 import { b64url, NAME, names, unb64url } from "./share.js";
+import { coins } from "./weir.js";
 
 const $ = (id) => document.getElementById(id);
 const code = $("code");
@@ -10,16 +11,14 @@ const STORE = "weir-playground-files";
 const ENTRY = "main.weir";
 
 // ── Engine ────────────────────────────────────────────────────────────────
-// `?engine=weir` answers with the toolchain written in Weir (weir.js).
-const own = new URLSearchParams(location.search).get("engine") === "weir";
-const worker = new Worker(`worker.js${own ? "?engine=weir" : ""}`, { type: "module" });
+const worker = new Worker("worker.js", { type: "module" });
 const pending = new Map();
 let nextId = 0;
 worker.onmessage = ({ data }) => {
   pending.get(data.id)?.(data);
   pending.delete(data.id);
 };
-// `req` is a request of playground/src/lib.rs without its files, which are the editor's.
+// `req` is a request of weir.js without its files, which are the editor's.
 const call = (req) => new Promise((resolve) => {
   const id = nextId++;
   pending.set(id, resolve);
@@ -239,7 +238,9 @@ code.addEventListener("mousemove", (e) => {
     const r = await call({ cmd: "hover", file: active, ...p });
     if (hoverAt !== key || !program.fresh(at) || r.exit !== 0 || !r.text.trim()) return;
     const box = $("hover");
-    box.innerHTML = highlight(r.text.trimEnd());
+    // A declaration as code, then what its comment says, up to an example.
+    const [, code, doc = ""] = /^```\w*\n(.*?)\n```\s*(.*?)\s*(?:```.*)?$/s.exec(r.text) ?? ["", r.text];
+    box.innerHTML = `<pre>${highlight(code)}</pre>${doc ? `<p>${escape(doc)}</p>` : ""}`;
     box.hidden = false;
     // Clamped to the viewport, above the pointer when there is no room below.
     const below = e.clientY + 16 + box.offsetHeight <= innerHeight;
@@ -341,7 +342,8 @@ const RUNS = new Set(["run", "explore", "trace"]);
 let busy = false;
 
 // The paths the last exploration found, replayable from the Trace menu. An option's value is the
-// path's answers, `{ coins, pauses, weak }`, as the engine's trace request takes them.
+// path's `true` answers, `{ coins, pauses, weak }`, by their indices, as the engine's trace request
+// takes them.
 function resetTrace() {
   const t = $("trace");
   t.innerHTML = '<option value="">Trace…</option><option value=\'{"coins":[],"pauses":[],"weak":[]}\'>default path</option>';
@@ -352,15 +354,10 @@ function fillTrace(paths) {
   resetTrace();
   for (const p of paths) {
     const o = document.createElement("option");
-    const pauses = p.pauses ?? [];
-    const weak = p.weak ?? [];
-    o.value = JSON.stringify({ coins: p.coins, pauses, weak });
-    // The path as `weir explore` prints it after `coin:`: the indices of its `true` answers, then
-    // those of its pauses after a `p` (systems.md §21.17), then its weak-memory answers after a
-    // `w` (docs/core.md §4).
-    const trues = (a, pre) => a.flatMap((c, i) => (c ? [`${pre}${i}`] : []));
-    const items = [...trues(p.coins, ""), ...trues(pauses, "p"), ...trues(weak, "w")];
-    o.textContent = `${p.label}  [${items.length ? items.join(",") : "(none)"}]`;
+    const { label, ...path } = p;
+    o.value = JSON.stringify(path);
+    // The path as `weir explore` prints it after `coin:`.
+    o.textContent = `${label}  [${coins(path)}]`;
     $("trace").append(o);
   }
 }

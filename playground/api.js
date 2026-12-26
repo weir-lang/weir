@@ -29,10 +29,10 @@ async function get(id, db) {
   });
 }
 
-const ENGINE = "/play/weir_playground.wasm";
+const ENGINE = "/play/weir.wasm";
 
-// The engine from its brotli-11 copy (`just playground-site`, playground/brotli.mjs), 1.9 MB where
-// Cloudflare's on-the-fly compression is 2.6 MB or more. Sent encoded as stored (`encodeBody`);
+// The engine from its brotli-11 copy (`just playground-site`, playground/brotli.mjs), about three
+// quarters of what Cloudflare's on-the-fly compression leaves. Sent encoded as stored (`encodeBody`);
 // Cloudflare decodes it for a client that does not take brotli (the Worker always sees
 // `accept-encoding: br, gzip`). The request's conditional headers go to the copy, whose ETag the
 // answer carries. Without a copy, the plain asset. `wrangler dev` re-encodes to the first of gzip

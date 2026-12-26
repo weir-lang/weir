@@ -1,6 +1,6 @@
 // Writes `<file>.br` beside a file, brotli at quality 11, for api.js to serve in its place.
-// Cloudflare compresses assets on the fly at a low level: before stripping, the engine went out
-// as 2.9 MB of zstd; stripped, `gzip -9` makes it 2.6 MB and this 1.9 MB.
+// Cloudflare compresses assets on the fly at a low level, which leaves the engine about a third
+// larger.
 // Usage: node playground/brotli.mjs <file>   (`just playground-site`)
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { brotliCompressSync, constants as c } from "node:zlib";

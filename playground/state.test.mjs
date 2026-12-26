@@ -3,8 +3,12 @@
 // Usage: node --test playground/   (`just playground-test`)
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { copyFileSync } from "node:fs";
 import { gutterMarks, Program } from "./web/play/program.js";
-import { server } from "./web/play/engine.js";
+
+// weir.js imports the host's side beside itself, where `just playground-engine` puts it.
+copyFileSync(new URL("../selfhost/wasm/host.js", import.meta.url), new URL("./web/play/host.js", import.meta.url));
+const { coins, server } = await import("./web/play/weir.js");
 
 // A fix inserting `mut ` at 1:5 of main.weir.
 const fix = { edits: [{ location: { file: "main.weir", line: 1, col: 5, end_line: 1, end_col: 5 }, new_text: "mut " }] };
@@ -72,7 +76,13 @@ test("an S-Cap marks each of its uses, its notes' lines too, as an error", () =>
   assert.deepEqual([...marks["main.weir"]], [[2, "err"], [3, "err"]]);
 });
 
-// An engine whose `n`th instance answers with `n` and traps on `{trap: true}`.
+test("a path is written as `weir explore` prints it", () => {
+  assert.equal(coins({ coins: [0, 3], pauses: [1], weak: [2] }), "0,3,p1,w2");
+  assert.equal(coins({ coins: [], pauses: [], weak: [] }), "(none)");
+  assert.equal(coins({}), "(none)");
+});
+
+// An engine made from a module for the `n`th time answers with `n` and traps on `{trap: true}`.
 function engines() {
   let made = 0;
   return async () => {
@@ -95,10 +105,10 @@ test("a failed compile is tried again by the next request", async () => {
   assert.equal(compiles, 2);
 });
 
-test("requests sent together share one instance, in order; a trap replaces it, not the module", async () => {
+test("requests sent together share one module, in order; a trap answers its own request alone", async () => {
   let compiles = 0;
   const evaluate = server(async () => (compiles++, {}), engines());
   const answers = await Promise.all([evaluate({ i: 0 }), evaluate({ i: 1 }), evaluate({ i: 2, trap: true }), evaluate({ i: 3 })]);
-  assert.deepEqual(answers.map((a) => a.text), ["1:0", "1:1", "engine trap: unreachable", "2:3"]);
+  assert.deepEqual(answers.map((a) => a.text), ["1:0", "1:1", "engine trap: unreachable", "1:3"]);
   assert.equal(compiles, 1);
 });

@@ -6,7 +6,7 @@
 // is a function of `wasm::rt`, named for what it does.
 use std::cmp::{Eq};
 use native::mir::{Bin, Cast, Rep, Test, Trap, Un, Val};
-use wasm::hold::{Cx, Link, Opd, bits, const32, constant, cut, get, int, is_wide, ones, sign};
+use wasm::hold::{Assembling, Cx, Link, Opd, bits, const32, constant, cut, get, int, is_wide, ones, sign};
 use wasm::ins::{Body, DEMOTE, EXTEND_S, EXTEND_U, F32_OF_BITS, F64_OF_BITS, BITS_OF_F32};
 use wasm::ins::{BITS_OF_F64, Ins, IntOp, PROMOTE, RealOp, Ty, WRAP, from_int, to_int};
 use wasm::plan::{part};
@@ -35,7 +35,7 @@ fn known(o: Opd, r: Rep) -> Option<u64> {
     if let V(Val::Bits(n)) = o { Some(n & ones(bits(r))) } else { None }
 }
 
-pub fn binary(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+pub fn binary(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Assembling {
     match r {
         Rep::F32 | Rep::F64 => return reals(cx, o, r, a, b),
         _ => (),
@@ -119,7 +119,7 @@ pub fn binary(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Pa
 }
 
 // `a o b`, of a width below 8 bytes, in 8.
-fn twice(cx: Cx, o: IntOp, r: Rep, signed: Bool, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+fn twice(cx: Cx, o: IntOp, r: Rep, signed: Bool, a: Opd, b: Opd) with Assembling {
     for x in [a, b] {
         if signed { cx.put_signed(x, r) } else { cx.put(x, r) };
         ins(Convert(if signed { EXTEND_S } else { EXTEND_U }))
@@ -127,7 +127,7 @@ fn twice(cx: Cx, o: IntOp, r: Rep, signed: Bool, a: Opd, b: Opd) with Alloc, Bod
     ins(Ins::Int(o, true))
 }
 
-fn saturating(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+fn saturating(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Assembling {
     let add = o is SatAddS | SatAddU;
     let signed = o is SatAddS | SatSubS;
     let (x, y) = (cx.again(a, r), cx.again(b, r));
@@ -171,7 +171,7 @@ fn saturating(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Pa
 }
 
 // Whether the sum or difference `s` of `a` and `b`, signed, wrapped: its sign is not theirs.
-fn wrapped(cx: Cx, add: Bool, r: Rep, a: Opd, b: Opd, s: u32) with Alloc, Body, Link, Panic {
+fn wrapped(cx: Cx, add: Bool, r: Rep, a: Opd, b: Opd, s: u32) with Assembling {
     if let Some(n) = known(b, r) {
         // Past a constant, it is on the wrong side of `a`.
         let below = n >> u64::from(bits(r) -% 1) & 1 == 1;
@@ -197,7 +197,7 @@ fn wrapped(cx: Cx, add: Bool, r: Rep, a: Opd, b: Opd, s: u32) with Alloc, Body, 
 }
 
 // Puts whether `a o b` did not fit on the stack, and what is left of it in `to`.
-pub fn trap(cx: Cx, o: Trap, r: Rep, a: Opd, b: Opd, to: u32) with Alloc, Body, Link, Panic {
+pub fn trap(cx: Cx, o: Trap, r: Rep, a: Opd, b: Opd, to: u32) with Assembling {
     let (a, b) = (cx.again(a, r), cx.again(b, r));
     let plain = match o {
         AddS | AddU => IntOp::Add,
@@ -268,7 +268,7 @@ pub fn trap(cx: Cx, o: Trap, r: Rep, a: Opd, b: Opd, to: u32) with Alloc, Body, 
     }
 }
 
-fn reals(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+fn reals(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Assembling {
     let plain = match o {
         FAdd => RealOp::Add,
         FSub => RealOp::Sub,
@@ -301,7 +301,7 @@ fn reals(cx: Cx, o: Bin, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
     real(plain, r)
 }
 
-pub fn unary(cx: Cx, o: Un, r: Rep, a: Opd) with Alloc, Body, Link, Panic {
+pub fn unary(cx: Cx, o: Un, r: Rep, a: Opd) with Assembling {
     let w = bits(r);
     match o {
         Un::Not => {
@@ -398,7 +398,7 @@ pub fn unary(cx: Cx, o: Un, r: Rep, a: Opd) with Alloc, Body, Link, Panic {
     }
 }
 
-pub fn test(cx: Cx, o: Test, r: Rep, a: Opd, b: Opd) with Alloc, Body, Link, Panic {
+pub fn test(cx: Cx, o: Test, r: Rep, a: Opd, b: Opd) with Assembling {
     let float = match o {
         FEq => Some(RealOp::Eq),
         FNe => Some(RealOp::Ne),
@@ -435,7 +435,7 @@ fn is_real(r: Rep) -> Bool {
     r is Rep::F32 | Rep::F64
 }
 
-pub fn convert(cx: Cx, o: Cast, from: Rep, to: Rep, a: Opd) with Alloc, Body, Link, Panic {
+pub fn convert(cx: Cx, o: Cast, from: Rep, to: Rep, a: Opd) with Assembling {
     match o {
         Cast::Trunc => {
             cx.put(a, from);
@@ -511,7 +511,7 @@ pub fn convert(cx: Cx, o: Cast, from: Rep, to: Rep, a: Opd) with Alloc, Body, Li
 }
 
 // `a * b + c`, rounded once.
-pub fn mul_add(cx: Cx, r: Rep, a: Opd, b: Opd, c: Opd) with Alloc, Body, Link, Panic {
+pub fn mul_add(cx: Cx, r: Rep, a: Opd, b: Opd, c: Opd) with Assembling {
     for x in [a, b, c] { cx.put(x, r) };
     answer(if r is Rep::F64 { "fused" } else { "fused_single" }, part(r, 0))
 }

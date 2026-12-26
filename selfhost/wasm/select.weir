@@ -3,9 +3,9 @@
 use std::buf::{Buf};
 use std::cmp::{max, min};
 use native::mir::{Bin, Case, Inst, Label, Reg, Rep, Rmw, Rt, Run, Test, Val, param};
-use native::mir::{written};
+use native::mir::{traded, written};
 use wasm::flow::{Goal, Node};
-use wasm::hold::{Callee, Cx, Link, Opd, Outer, STACK, bits, const32, constant, cut, fit, get, int};
+use wasm::hold::{Assembling, Callee, Cx, Link, Opd, Outer, STACK, bits, const32, constant, cut, fit, get, int};
 use wasm::hold::{is_wide, ones, zero};
 use wasm::ins::{Access, Body, EXTEND_U, Ins, IntOp, Ty, WRAP};
 use wasm::lanes::{is_vector};
@@ -30,7 +30,7 @@ enum Scope: forget copy {
 // ── Values ──
 
 // Puts what `i`, which makes a value and changes nothing, or a call's one, makes on the stack.
-pub fn value(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
+pub fn value(cx: Cx, i: Inst) with Assembling {
     match i {
         Inst::Load(_, r, p, align) => load(cx, r, p, align.wrap::<u32>()),
         LoadAtomic(_, r, p, _) => load(cx, r, p, 8),
@@ -93,7 +93,7 @@ pub fn value(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
     }
 }
 
-fn load(cx: Cx, r: Rep, p: Val, align: u32) with Alloc, Body, Link, Panic {
+fn load(cx: Cx, r: Rep, p: Val, align: u32) with Assembling {
     // A variable, which a later store writes before the value is used.
     if let Val::Slot(s) = p { if cx.plan.variable(s).is_some() { return cx.push(p, r) } };
     if is_vector(r) { return lanes::load(cx, r, p, align) };
@@ -122,7 +122,7 @@ fn access(r: Rep) -> Access {
 }
 
 // Puts the address `k * s` bytes past `p` on the stack.
-fn offset(cx: Cx, p: Val, k: Val, s: u64) with Alloc, Body, Link, Panic {
+fn offset(cx: Cx, p: Val, k: Val, s: u64) with Assembling {
     if let Val::Bits(n) = k {
         cx.push(p, Rep::Ptr);
         const32((n *% s).wrap::<u32>());
@@ -150,7 +150,7 @@ fn offset(cx: Cx, p: Val, k: Val, s: u64) with Alloc, Body, Link, Panic {
 
 // ── What changes memory ──
 
-fn store(cx: Cx, r: Rep, v: Val, p: Val, align: u32) with Alloc, Body, Link, Panic {
+fn store(cx: Cx, r: Rep, v: Val, p: Val, align: u32) with Assembling {
     if v is Val::Undef { return };
     if is_vector(r) { return lanes::store(cx, r, v, p, align) };
     if r is Rep::View {
@@ -213,7 +213,7 @@ fn pieces<F: Fn(u32, Access)>(n: u32, f: F) with F::E {
     }
 }
 
-fn copy(cx: Cx, to: Val, from: Val, n: Val) with Alloc, Body, Link, Panic {
+fn copy(cx: Cx, to: Val, from: Val, n: Val) with Assembling {
     if let Val::Bits(k) = n {
         if k <= IN_PLACE {
             let ((a, at), (b, past)) = (cx.reached(to), cx.reached(from));
@@ -228,20 +228,20 @@ fn copy(cx: Cx, to: Val, from: Val, n: Val) with Alloc, Body, Link, Panic {
     moved(cx, to, from, n)
 }
 
-fn moved(cx: Cx, to: Val, from: Val, n: Val) with Alloc, Body, Link, Panic {
+fn moved(cx: Cx, to: Val, from: Val, n: Val) with Assembling {
     cx.push(to, Rep::Ptr);
     cx.push(from, Rep::Ptr);
     length(cx, n);
     ins(Ins::Copy)
 }
 
-fn length(cx: Cx, n: Val) with Alloc, Body, Link, Panic {
+fn length(cx: Cx, n: Val) with Assembling {
     if let Val::Bits(k) = n { return const32(k.wrap::<u32>()) };
     cx.push(n, Rep::I64);
     ins(Convert(WRAP))
 }
 
-fn fill(cx: Cx, to: Val, b: Val, n: Val) with Alloc, Body, Link, Panic {
+fn fill(cx: Cx, to: Val, b: Val, n: Val) with Assembling {
     if let (Val::Bits(k), Val::Bits(x)) = (n, b) {
         if k <= IN_PLACE {
             let (a, at) = cx.reached(to);
@@ -270,7 +270,7 @@ fn written_word(r: Rep, at: u32) with Body {
 }
 
 // One thread runs, so what is atomic is what is done.
-fn exchange(cx: Cx, d: Reg, how: Rmw, r: Rep, p: Val, v: Val) with Alloc, Body, Link, Panic {
+fn exchange(cx: Cx, d: Reg, how: Rmw, r: Rep, p: Val, v: Val) with Assembling {
     let (base, at) = cx.reached(p);
     let x = cx.held(v, r);
     let was = spare(part(r, 0));
@@ -318,7 +318,7 @@ fn exchange(cx: Cx, d: Reg, how: Rmw, r: Rep, p: Val, v: Val) with Alloc, Body, 
 // ── Calls ──
 
 // Puts the arguments of `f` on the stack, `v`s held as `reps` says, as `f` takes them.
-fn passed(cx: Cx, f: Callee, args: &[Val], reps: &[Rep]) with Alloc, Body, Link, Panic {
+fn passed(cx: Cx, f: Callee, args: &[Val], reps: &[Rep]) with Assembling {
     let at = 0u32;
     for &v in args, &r in reps {
         for k in 0..count(r) {
@@ -357,7 +357,7 @@ fn letters(b: &[u8]) -> Buf<Rep> with Alloc, Panic {
     out
 }
 
-fn runtime(cx: Cx, d: Option<Reg>, g: Rt, args: Run) with Alloc, Body, Link, Panic {
+fn runtime(cx: Cx, d: Option<Reg>, g: Rt, args: Run) with Assembling {
     let s = g.sig();
     let given = args.of(&cx.m.args);
     // The branches of a `par` run in turns.
@@ -369,12 +369,7 @@ fn runtime(cx: Cx, d: Option<Reg>, g: Rt, args: Run) with Alloc, Body, Link, Pan
     answered(cx, f, d, s.ret)
 }
 
-fn foreign(cx: Cx, d: Option<Reg>, g: native::mir::Import, args: Run) with
-    Alloc,
-    Body,
-    Link,
-    Panic,
-{
+fn foreign(cx: Cx, d: Option<Reg>, g: native::mir::Import, args: Run) with Assembling {
     let c = *cx.m.imports.at(g);
     let reps = letters(cx.m.texts.at(c.params).as_bytes());
     let given = args.of(&cx.m.args);
@@ -413,7 +408,7 @@ fn into(cx: Cx, d: Option<Reg>, n: u32) with Body, Panic {
 }
 
 // Puts arguments on the stack as a function called by its address takes them, each a word.
-fn words(cx: Cx, args: &[Val], reps: &[Rep]) with Alloc, Body, Link, Panic {
+fn words(cx: Cx, args: &[Val], reps: &[Rep]) with Assembling {
     let n = 0u32;
     for &v in args, &r in reps {
         if r is Rep::View {
@@ -489,7 +484,7 @@ fn labelled(cx: Cx, g: Goal) with Body {
 }
 
 // Writes the function `cx` is of.
-pub fn function(cx: Cx) with Alloc, Body, Link, Panic {
+pub fn function(cx: Cx) with Assembling {
     enter(cx);
     let s = Scopes { open: Buf::new() };
     let flow = cx.flow;
@@ -585,7 +580,7 @@ fn leave(cx: Cx) with Body {
 }
 
 // The last instruction of block `b`, at node `at`.
-fn last(cx: Cx, s: &mut Scopes, i: Inst, b: usize, at: usize) with Alloc, Body, Link, Panic {
+fn last(cx: Cx, s: &mut Scopes, i: Inst, b: usize, at: usize) with Assembling {
     let flow = cx.flow;
     let goal = |l: Label| flow.goal(b, flow.block(l));
     let next = |g: Goal| g.back.is_none() && g.node == at + 1;
@@ -600,7 +595,27 @@ fn last(cx: Cx, s: &mut Scopes, i: Inst, b: usize, at: usize) with Alloc, Body, 
             let to: Buf<Goal> = Buf::new();
             let cases = cases.of(&cx.m.cases);
             for c in cases { to.push(goal(c.to)) };
-            switch(cx, s, r, v, cases, &to, goal(l))
+            let mask = ones(bits(r));
+            let two = Two { one: Buf::new(), way: goal(l) };
+            // What no value goes to is any of the ways, the first case's.
+            let other = goal(if is_never(cx, l) && !cases.is_empty() { cases[0].to } else { l });
+            for &c in cases, &g in &to {
+                if is_same(g, other) { continue };
+                if !two.one.is_empty() && !is_same(g, two.way) {
+                    return switch(cx, s, r, v, cases, &to, goal(l))
+                };
+                two.way = g;
+                two.one.push(c.value & mask)
+            };
+            two.one.sort();
+            two.one.dedup();
+            if two.one.is_empty() {
+                if next(other) { labelled(cx, other) } else { s.jump(cx, other) }
+            } else if one_of(cx, r, v, &two.one) {
+                chosen(cx, s, two.way, other, at)
+            } else {
+                switch(cx, s, r, v, cases, &to, goal(l))
+            }
         },
         Inst::Return(u, v) => {
             if cx.loud { cx.push(u, Rep::Ptr) };
@@ -612,13 +627,95 @@ fn last(cx: Cx, s: &mut Scopes, i: Inst, b: usize, at: usize) with Alloc, Body, 
     }
 }
 
+// The numbers for which a switch of two ways goes the one it does not go for the rest.
+struct Two {
+    one: Buf<u64>,
+    way: Goal,
+}
+
+fn is_same(a: Goal, b: Goal) -> Bool {
+    a.node == b.node && a.back == b.back && a.label == b.label
+}
+
+// Whether the code at `l` says that nothing comes there.
+fn is_never(cx: Cx, l: Label) -> Bool with Panic {
+    let (from, end) = cx.flow.blocks[cx.flow.block(l)];
+    cx.code(end - 1) is Inst::Unreachable && end <= from + 2
+}
+
+// The most runs of numbers that are asked about one after another.
+const RUNS: usize = 3;
+
+// Puts whether `v`, held as `r`, is one of `all`, which are in order, on the stack: `false` for so many
+// and so far apart that a table is better, and nothing is put.
+fn one_of(cx: Cx, r: Rep, v: Val, all: &[u64]) -> Bool with Assembling {
+    let runs = 1usize;
+    for k in 1..all.len() { if all[k] - all[k - 1] != 1 { runs += 1 } };
+    let (least, most) = (all[0], all[all.len() - 1]);
+    let wide = is_wide(r);
+    if runs == 1 {
+        within(cx, r, V(v), least, most);
+        return true
+    };
+    if runs == 2 || 64 <= most && runs <= RUNS {
+        let x = cx.held(v, r);
+        let from = 0usize;
+        for k in 1..all.len() + 1 {
+            if k < all.len() && all[k] - all[k - 1] == 1 { continue };
+            within(cx, r, x, all[from], all[k - 1]);
+            if from != 0 { int(IntOp::Or) };
+            from = k
+        };
+        return true
+    };
+    if 64 <= most { return false };
+    // A bit for each of them, of which the one `v` is the number of is put lowest. A shift goes by the
+    // count's lowest bits alone, so it says nothing of a larger `v`.
+    let bits = 0u64;
+    for &n in all { bits |= 1 << n };
+    let long = 32 <= most;
+    if long || wide { ins(Ins::Const64(bits.wrap::<i64>())) } else { const32(bits.wrap::<u32>()) };
+    cx.push(v, r);
+    let t = spare(part(r, 0));
+    ins(Tee(t));
+    if long && !wide { ins(Convert(EXTEND_U)) };
+    ins(Ins::Int(IntOp::ShrU, long || wide));
+    if long || wide { ins(Convert(WRAP)) };
+    get(t);
+    constant(if long || wide { 64 } else { 32 }, if wide { r } else { Rep::I32 });
+    ins(Ins::Int(IntOp::LtU, wide));
+    int(IntOp::And);
+    true
+}
+
+// Puts whether `x` is one of the numbers from `least` to `most` on the stack.
+fn within(cx: Cx, r: Rep, x: Opd, least: u64, most: u64) with Assembling {
+    if least == most { return scalar::test(cx, Test::Eq, r, x, V(Val::Bits(least))) };
+    let wide = is_wide(r);
+    let held = if wide { r } else { Rep::I32 };
+    cx.put(x, r);
+    if least != 0 {
+        constant(least, held);
+        ins(Ins::Int(IntOp::Sub, wide))
+    };
+    constant(most - least, held);
+    ins(Ins::Int(IntOp::LeU, wide))
+}
+
+// Goes to `x` where the integer on the stack is not 0, else to `y`.
+fn chosen(cx: Cx, s: &mut Scopes, x: Goal, y: Goal, at: usize) with Alloc, Body, Panic {
+    let next = |g: Goal| g.back.is_none() && g.node == at + 1;
+    if next(x) {
+        int(IntOp::Eqz);
+        s.jump_if(cx, y);
+        return labelled(cx, x)
+    };
+    s.jump_if(cx, x);
+    if next(y) { labelled(cx, y) } else { s.jump(cx, y) }
+}
+
 // Goes to `x` where `c` is not 0, else to `y`.
-fn either(cx: Cx, s: &mut Scopes, c: Val, r: Rep, x: Goal, y: Goal, at: usize) with
-    Alloc,
-    Body,
-    Link,
-    Panic,
-{
+fn either(cx: Cx, s: &mut Scopes, c: Val, r: Rep, x: Goal, y: Goal, at: usize) with Assembling {
     let next = |g: Goal| g.back.is_none() && g.node == at + 1;
     if next(x) && next(y) {
         // One place, but it may be a choice that each tells another number.
@@ -644,12 +741,11 @@ fn either(cx: Cx, s: &mut Scopes, c: Val, r: Rep, x: Goal, y: Goal, at: usize) w
         return labelled(cx, x)
     };
     cx.push(c, r);
-    s.jump_if(cx, x);
-    if next(y) { labelled(cx, y) } else { s.jump(cx, y) }
+    chosen(cx, s, x, y, at)
 }
 
 // Puts whether the test `i` does not hold on the stack.
-fn negated(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
+fn negated(cx: Cx, i: Inst) with Assembling {
     if let Inst::Test(_, o, r, a, b) = i {
         let turned = match o {
             Test::Eq => Some((Test::Ne, a, b)),
@@ -670,10 +766,7 @@ fn negated(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
 const TABLED: usize = 4;
 
 fn switch(cx: Cx, s: &mut Scopes, r: Rep, v: Val, cases: &[Case], to: &[Goal], other: Goal) with
-    Alloc,
-    Body,
-    Link,
-    Panic,
+    Assembling,
 {
     let mask = ones(bits(r));
     let (least, most) = (u64::MAX, 0u64);
@@ -720,7 +813,7 @@ fn switch(cx: Cx, s: &mut Scopes, r: Rep, v: Val, cases: &[Case], to: &[Goal], o
 // ── The rest ──
 
 // An instruction that ends no block.
-fn one(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
+fn one(cx: Cx, i: Inst) with Assembling {
     match i {
         Inst::Label(_) | Inst::Prefetch(_, _) | Inst::Fence(_, _) => (),
         Inst::Store(r, v, Val::Slot(s), _) if cx.plan.variable(s).is_some() => {
@@ -735,7 +828,8 @@ fn one(cx: Cx, i: Inst) with Alloc, Body, Link, Panic {
         Move(to, from, n) => moved(cx, to, from, n),
         Inst::Fill(to, b, n) => fill(cx, to, b, n),
         Exchange(d, how, r, p, v, _) => exchange(cx, d, how, r, p, v),
-        Inst::Trade { was, ok, rep, cell, old, next, .. } => {
+        Inst::Trade { was, ok, rep, of, .. } => {
+            let [cell, old, next] = traded(of.of(&cx.m.args));
             let (base, at) = cx.reached(cell);
             let (a, b) = (cx.held(old, rep), cx.held(next, rep));
             let (had, same) = (spare(part(rep, 0)), spare(Ty::I32));

@@ -4,8 +4,8 @@
 //
 // Each operation is done on whole vectors where the machine has it, else lane by lane as a scalar's.
 use std::cmp::{max, min};
-use native::mir::{Bin, Cast, Inst, Rep, Test, Trap, Un, Val, lane};
-use wasm::hold::{Cx, Link, Opd, const32, get, int, ones};
+use native::mir::{Bin, Cast, Inst, Lane, Rep, Test, Trap, Un, Val, lane, lanes, vector};
+use wasm::hold::{Assembling, Cx, Opd, const32, get, int, ones};
 use wasm::ins::{Access, Body, EXTEND_U, Ins, IntOp, Ty, WRAP};
 use wasm::plan::{Home, count};
 use wasm::scalar;
@@ -21,15 +21,13 @@ fn vec(o: u32) with Body {
 }
 
 pub fn is_vector(r: Rep) -> Bool {
-    r is Rep::Lanes(_, _) | Rep::Truths(_, _) | Rep::Reals(_, _)
+    r is Rep::Vector(_, _, _)
 }
 
 // How many lanes `r` has and how wide they are.
 fn shape(r: Rep) -> (u32, u32) with Panic {
-    match r {
-        Rep::Lanes(n, w) | Rep::Truths(n, w) | Rep::Reals(n, w) => (n, w),
-        _ => Panic.panic("only a vector has lanes"),
-    }
+    if !is_vector(r) { Panic.panic("only a vector has lanes") };
+    lanes(r)
 }
 
 // The lanes one part holds.
@@ -51,7 +49,7 @@ fn size(w: u32) -> usize {
 // How a lane is held; a mask's is its bits.
 fn held(r: Rep) -> Rep with Panic {
     match r {
-        Rep::Truths(n, w) => lane(Rep::Lanes(n, w)),
+        Rep::Vector(Lane::Truth, n, w) => lane(Rep::Vector(Lane::Int, n, w)),
         _ => lane(r),
     }
 }
@@ -59,18 +57,18 @@ fn held(r: Rep) -> Rep with Panic {
 // The opcode that takes a lane out, and the one that puts it in.
 fn take_out(r: Rep) -> u32 with Panic {
     let (_, w) = shape(r);
-    if r is Rep::Reals(_, _) { return if w == 32 { 0x1F } else { 0x21 } };
+    if r is Rep::Vector(Lane::Real, _, _) { return if w == 32 { 0x1F } else { 0x21 } };
     [0x16, 0x19, 0x1B, 0x1D][size(w)]
 }
 
 fn put_in(r: Rep) -> u32 with Panic {
     let (_, w) = shape(r);
-    if r is Rep::Reals(_, _) { return if w == 32 { 0x20 } else { 0x22 } };
+    if r is Rep::Vector(Lane::Real, _, _) { return if w == 32 { 0x20 } else { 0x22 } };
     [0x17, 0x1A, 0x1C, 0x1E][size(w)]
 }
 
 // The vector `v`, held as `r`; `again` where each part is read more than once.
-fn parts(cx: Cx, v: Val, r: Rep, again: Bool) -> Parts with Alloc, Body, Link, Panic {
+fn parts(cx: Cx, v: Val, r: Rep, again: Bool) -> Parts with Assembling {
     let n = count(r);
     let v_ = narrowed(cx, v, r);
     if let Some(p) = v_ { return p };
@@ -86,10 +84,10 @@ fn parts(cx: Cx, v: Val, r: Rep, again: Bool) -> Parts with Alloc, Body, Link, P
 }
 
 // A mask made for lanes of another width than `r` says, its lanes as wide as those.
-fn narrowed(cx: Cx, v: Val, r: Rep) -> Option<Parts> with Alloc, Body, Link, Panic {
-    let (Rep::Truths(_, w), Val::Reg(_) | Val::Param(_)) = (r, v) else { return None };
+fn narrowed(cx: Cx, v: Val, r: Rep) -> Option<Parts> with Assembling {
+    let (Rep::Vector(Lane::Truth, _, w), Val::Reg(_) | Val::Param(_)) = (r, v) else { return None };
     let (_, own) = cx.plan.home(v);
-    let Rep::Truths(_, had) = own else { return None };
+    let Rep::Vector(Lane::Truth, _, had) = own else { return None };
     if had == w { return None };
     let x = parts(cx, v, own, true);
     let p = Parts { whole: None, at: [0; 32] };
@@ -103,7 +101,7 @@ fn narrowed(cx: Cx, v: Val, r: Rep) -> Option<Parts> with Alloc, Body, Link, Pan
 }
 
 impl Parts {
-    fn put(self, cx: Cx, c: u32) with Alloc, Body, Link, Panic {
+    fn put(self, cx: Cx, c: u32) with Assembling {
         match self.whole {
             Some((v, r)) => cx.push(v, r),
             None => get(self.at[usize::from(c)]),
@@ -126,7 +124,7 @@ fn first(p: u32) -> Parts with Panic {
 // What does `o` for lanes of `w` bits of a whole vector.
 fn packed(o: Bin, r: Rep) -> Option<u32> with Panic {
     let (_, w) = shape(r);
-    if r is Rep::Reals(_, _) {
+    if r is Rep::Vector(Lane::Real, _, _) {
         let single = match o {
             FAdd => 0xE4u32,
             FSub => 0xE5,
@@ -162,7 +160,7 @@ fn amount(cx: Cx, v: Val) -> Option<Val> with Panic {
 }
 
 // Shifts each lane of what is on the stack by the scalar `by`.
-fn shift(cx: Cx, o: Bin, r: Rep, by: Val) with Alloc, Body, Link, Panic {
+fn shift(cx: Cx, o: Bin, r: Rep, by: Val) with Assembling {
     let (_, w) = shape(r);
     cx.push(by, held(r));
     if w == 64 { ins(Convert(WRAP)) };
@@ -174,7 +172,7 @@ fn shift(cx: Cx, o: Bin, r: Rep, by: Val) with Alloc, Body, Link, Panic {
     vec(first + 0x20 * size(w).wrap::<u32>())
 }
 
-pub fn binary(cx: Cx, o: Bin, r: Rep, a: Val, b: Val) with Alloc, Body, Link, Panic {
+pub fn binary(cx: Cx, o: Bin, r: Rep, a: Val, b: Val) with Assembling {
     let n = count(r);
     if o is Bin::Shl | Bin::ShrS | Bin::ShrU {
         if let Some(by) = amount(cx, b) {
@@ -188,7 +186,7 @@ pub fn binary(cx: Cx, o: Bin, r: Rep, a: Val, b: Val) with Alloc, Body, Link, Pa
     };
     if o is Lookup16 | LookupWide {
         let x = parts(cx, a, r, false);
-        let y = parts(cx, b, if o is Lookup16 { Rep::Lanes(16, 8) } else { r }, 1 < n);
+        let y = parts(cx, b, if o is Lookup16 { Rep::Vector(Lane::Int, 16, 8) } else { r }, 1 < n);
         for c in 0..n {
             y.put(cx, if o is Lookup16 { 0 } else { c });
             x.put(cx, c);
@@ -204,7 +202,7 @@ pub fn binary(cx: Cx, o: Bin, r: Rep, a: Val, b: Val) with Alloc, Body, Link, Pa
 }
 
 // Part `c` of `x o y`.
-fn pair(cx: Cx, o: Bin, r: Rep, x: Parts, y: Parts, c: u32) with Alloc, Body, Link, Panic {
+fn pair(cx: Cx, o: Bin, r: Rep, x: Parts, y: Parts, c: u32) with Assembling {
     let (_, w) = shape(r);
     if let Some(p) = packed(o, r) {
         x.put(cx, c);
@@ -258,7 +256,7 @@ fn pair(cx: Cx, o: Bin, r: Rep, x: Parts, y: Parts, c: u32) with Alloc, Body, Li
     }
 }
 
-pub fn test(cx: Cx, o: Test, r: Rep, a: Val, b: Val) with Alloc, Body, Link, Panic {
+pub fn test(cx: Cx, o: Test, r: Rep, a: Val, b: Val) with Assembling {
     let (x, y) = (parts(cx, a, r, false), parts(cx, b, r, false));
     for c in 0..count(r) {
         for z in [x, y] {
@@ -276,7 +274,7 @@ pub fn test(cx: Cx, o: Test, r: Rep, a: Val, b: Val) with Alloc, Body, Link, Pan
 // Compares the two vectors on the stack.
 fn compare(o: Test, r: Rep) with Body, Panic {
     let (_, w) = shape(r);
-    if r is Rep::Reals(_, _) {
+    if r is Rep::Vector(Lane::Real, _, _) {
         let k = match o {
             FEq => 0u32,
             FNe => 1,
@@ -305,10 +303,10 @@ fn compare(o: Test, r: Rep) with Body, Panic {
 }
 
 // Each lane of `a` where the mask `c` holds, of `b` elsewhere.
-pub fn select(cx: Cx, r: Rep, c: Val, a: Val, b: Val) with Alloc, Body, Link, Panic {
+pub fn select(cx: Cx, r: Rep, c: Val, a: Val, b: Val) with Assembling {
     let (n, w) = shape(r);
     let (x, y) = (parts(cx, a, r, false), parts(cx, b, r, false));
-    let m = parts(cx, c, Rep::Truths(n, w), false);
+    let m = parts(cx, c, vector(Lane::Truth, n, w), false);
     for k in 0..count(r) {
         x.put(cx, k);
         y.put(cx, k);
@@ -317,7 +315,7 @@ pub fn select(cx: Cx, r: Rep, c: Val, a: Val, b: Val) with Alloc, Body, Link, Pa
     }
 }
 
-pub fn mul_add(cx: Cx, r: Rep, a: Val, b: Val, c: Val) with Alloc, Body, Link, Panic {
+pub fn mul_add(cx: Cx, r: Rep, a: Val, b: Val, c: Val) with Assembling {
     let (x, y, z) = (parts(cx, a, r, true), parts(cx, b, r, true), parts(cx, c, r, true));
     let n = each(r);
     for p in 0..count(r) {
@@ -330,7 +328,7 @@ pub fn mul_add(cx: Cx, r: Rep, a: Val, b: Val, c: Val) with Alloc, Body, Link, P
 }
 
 // Puts lane `k` of the mask at bit `k` of an integer of 8 bytes on the stack.
-fn lane_bits(cx: Cx, r: Rep, x: Parts) with Alloc, Body, Link, Panic {
+fn lane_bits(cx: Cx, r: Rep, x: Parts) with Assembling {
     let (_, w) = shape(r);
     let n = each(r);
     for c in 0..count(r) {
@@ -349,7 +347,7 @@ fn lane_bits(cx: Cx, r: Rep, x: Parts) with Alloc, Body, Link, Panic {
     }
 }
 
-pub fn unary(cx: Cx, o: Un, r: Rep, a: Val) with Alloc, Body, Link, Panic {
+pub fn unary(cx: Cx, o: Un, r: Rep, a: Val) with Assembling {
     let (n, w) = shape(r);
     let parts_ = count(r);
     match o {
@@ -419,17 +417,17 @@ pub fn unary(cx: Cx, o: Un, r: Rep, a: Val) with Alloc, Body, Link, Panic {
     }
 }
 
-fn splat(cx: Cx, r: Rep, a: Val) with Alloc, Body, Link, Panic {
+fn splat(cx: Cx, r: Rep, a: Val) with Assembling {
     let (_, w) = shape(r);
     let n = count(r);
     match r {
-        Rep::Truths(_, _) => {
+        Rep::Vector(Lane::Truth, _, _) => {
             const32(0);
             cx.push(a, Rep::I1);
             int(IntOp::Sub);
             vec(0x0F)
         },
-        Rep::Reals(_, _) => {
+        Rep::Vector(Lane::Real, _, _) => {
             cx.push(a, held(r));
             vec(if w == 32 { 0x13 } else { 0x14 })
         },
@@ -462,7 +460,7 @@ fn combined(o: Un) -> Option<Bin> {
 }
 
 // The lanes combined, half of them with the other half, until one is left.
-fn reduce(cx: Cx, by: Bin, o: Un, r: Rep, a: Val) with Alloc, Body, Link, Panic {
+fn reduce(cx: Cx, by: Bin, o: Un, r: Rep, a: Val) with Assembling {
     let (_, w) = shape(r);
     let x = parts(cx, a, r, true);
     let n = count(r);
@@ -495,7 +493,7 @@ fn reduce(cx: Cx, by: Bin, o: Un, r: Rep, a: Val) with Alloc, Body, Link, Panic 
     ins(Ins::Lane(take_out(r), 0))
 }
 
-fn two_halves(cx: Cx, by: Bin, o: Un, r: Rep, x: u32, y: u32) with Alloc, Body, Link, Panic {
+fn two_halves(cx: Cx, by: Bin, o: Un, r: Rep, x: u32, y: u32) with Assembling {
     let (least, signed) = match o {
         ReduceMinS => (true, true),
         ReduceMinU => (true, false),
@@ -518,7 +516,7 @@ fn two_halves(cx: Cx, by: Bin, o: Un, r: Rep, x: u32, y: u32) with Alloc, Body, 
 }
 
 // Puts what is left of `a o b` on the stack, and over it the mask of the lanes that did not fit.
-pub fn trap(cx: Cx, o: Trap, r: Rep, a: Val, b: Val) with Alloc, Body, Link, Panic {
+pub fn trap(cx: Cx, o: Trap, r: Rep, a: Val, b: Val) with Assembling {
     let (x, y) = (parts(cx, a, r, true), parts(cx, b, r, true));
     let (_, w) = shape(r);
     let (n, e) = (count(r), each(r));
@@ -592,35 +590,38 @@ fn held_type(r: Rep) -> Ty with Panic {
     wasm::plan::part(held(r), 0)
 }
 
-pub fn convert(cx: Cx, o: Cast, from: Rep, to: Rep, a: Val) with Alloc, Body, Link, Panic {
+pub fn convert(cx: Cx, o: Cast, from: Rep, to: Rep, a: Val) with Assembling {
     let x = parts(cx, a, from, true);
     for c in 0..count(to) { converted(cx, o, from, to, x, c) }
 }
 
 // Part `c` of the vector `x`, held as `from`, as `to`.
-fn converted(cx: Cx, o: Cast, from: Rep, to: Rep, x: Parts, c: u32) with Alloc, Body, Link, Panic {
+fn converted(cx: Cx, o: Cast, from: Rep, to: Rep, x: Parts, c: u32) with Assembling {
     let ((_, v), (_, w)) = (shape(from), shape(to));
     let (e, g) = (each(from), each(to));
     match (from, to) {
         _ if o is Cast::Same => return x.put(cx, c),
         // A lane's truth is its lowest bit.
-        (Rep::Lanes(_, _), Rep::Truths(_, _)) if v == w => {
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Truth, _, _)) if v == w => {
             x.put(cx, c);
             shift(cx, Bin::Shl, from, Val::Bits(u64::from(w - 1)));
             return shift(cx, Bin::ShrS, from, Val::Bits(u64::from(w - 1)))
         },
-        (Rep::Truths(_, _), Rep::Lanes(_, _) | Rep::Truths(_, _)) if v == w => {
+        (Rep::Vector(Lane::Truth, _, _), Rep::Vector(Lane::Int, _, _) | Rep::Vector(Lane::Truth, _, _)) if v == w => {
             x.put(cx, c);
             if o is ExtU { low_bits(w) };
             return
         },
-        (Rep::Lanes(_, _), Rep::Lanes(_, _)) if v == w => return x.put(cx, c),
-        (Rep::Lanes(_, _), Rep::Lanes(_, _)) if v * 2 == w => {
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Int, _, _)) if v == w => return x.put(
+            cx,
+            c,
+        ),
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Int, _, _)) if v * 2 == w => {
             x.put(cx, c / 2);
             let first = [0x87u32, 0xA7, 0xC7][size(v)];
             return vec(first + (if o is ExtU { 2 } else { 0 }) + c % 2)
         },
-        (Rep::Lanes(_, _), Rep::Lanes(_, _)) if v == w * 2 => {
+        (Rep::Vector(Lane::Int, _, _), Rep::Vector(Lane::Int, _, _)) if v == w * 2 => {
             let last = count(from) - 1;
             x.put(cx, c * 2);
             x.put(cx, min(c * 2 + 1, last));
@@ -631,11 +632,11 @@ fn converted(cx: Cx, o: Cast, from: Rep, to: Rep, x: Parts, c: u32) with Alloc, 
             };
             return ins(Shuffle(which))
         },
-        (Rep::Lanes(_, 32), Rep::Reals(_, 32)) => {
+        (Rep::Vector(Lane::Int, _, 32), Rep::Vector(Lane::Real, _, 32)) => {
             x.put(cx, c);
             return vec(if o is SToF { 0xFA } else { 0xFB })
         },
-        (Rep::Reals(_, 32), Rep::Lanes(_, 32)) => {
+        (Rep::Vector(Lane::Real, _, 32), Rep::Vector(Lane::Int, _, 32)) => {
             x.put(cx, c);
             return vec(if o is FToS { 0xF8 } else { 0xF9 })
         },
@@ -644,13 +645,13 @@ fn converted(cx: Cx, o: Cast, from: Rep, to: Rep, x: Parts, c: u32) with Alloc, 
     let _ = e;
     // A mask's lanes are integers of all ones.
     let how = match from {
-        Rep::Truths(_, _) => if v < w { ExtS } else { Cast::Trunc },
+        Rep::Vector(Lane::Truth, _, _) => if v < w { ExtS } else { Cast::Trunc },
         _ => o,
     };
     ins(Const128(0, 0));
     for k in 0..g {
         match to {
-            Rep::Truths(_, _) if from is Rep::Lanes(_, _) => {
+            Rep::Vector(Lane::Truth, _, _) if from is Rep::Vector(Lane::Int, _, _) => {
                 const32(0);
                 scalar::convert(cx, Cast::Trunc, held(from), Rep::I1, x.lane(from, c * g + k));
                 int(IntOp::Sub);
@@ -660,7 +661,9 @@ fn converted(cx: Cx, o: Cast, from: Rep, to: Rep, x: Parts, c: u32) with Alloc, 
         };
         ins(Ins::Lane(put_in(to), k.wrap::<u8>()))
     };
-    if from is Rep::Truths(_, _) && o is ExtU && to is Rep::Lanes(_, _) { low_bits(w) }
+    if from is Rep::Vector(Lane::Truth, _, _) && o is ExtU && to is Rep::Vector(Lane::Int, _, _) {
+        low_bits(w)
+    }
 }
 
 // Leaves the lowest bit of each lane.
@@ -676,7 +679,7 @@ fn low_bits(w: u32) with Body {
 }
 
 // Reads the vector at an address.
-pub fn load(cx: Cx, r: Rep, p: Val, align: u32) with Alloc, Body, Link, Panic {
+pub fn load(cx: Cx, r: Rep, p: Val, align: u32) with Assembling {
     let (n, w) = shape(r);
     let (base, at) = if 1 < count(r) {
         cx.reached(p)
@@ -703,7 +706,7 @@ pub fn load(cx: Cx, r: Rep, p: Val, align: u32) with Alloc, Body, Link, Panic {
     }
 }
 
-pub fn store(cx: Cx, r: Rep, v: Val, p: Val, align: u32) with Alloc, Body, Link, Panic {
+pub fn store(cx: Cx, r: Rep, v: Val, p: Val, align: u32) with Assembling {
     let (n, w) = shape(r);
     let all = n * w;
     let x = parts(cx, v, r, false);

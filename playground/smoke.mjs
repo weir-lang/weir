@@ -1,137 +1,128 @@
-// The wasm engine prints what the CLI prints: every `examples/*.weir`, `examples/bugs`,
-// `playground/landing` (the landing page's samples), `tests/surface` and `tests/std` file,
-// against `target/release/weir`. Every file: `run` (`--unchecked` too for a rejected one);
-// accepted ones also `explore`, `interface` and the replay of every path `explore` found.
-// The CLI runs with `WEIR_DEVICE=sim`, the simulated world the wasm engine has (an empty file
-// tree, no arguments, no environment; decision 4186), so the comparison is like for like.
-// Files go one at a time to a worker thread per core, each with its own engine instance; each
-// CLI call runs beside its wasm call. A trap is a failure naming the command, the file and the
-// panic's message (`TRAP explore examples/hello.weir: unreachable: panicked at …`), and the
-// worker goes on with a fresh instance.
-// Usage: node playground/smoke.mjs [--self] [file.weir…]   (after `just playground` and `cargo build
-// --release`). `--self` judges the toolchain written in Weir (web/play/weir.js, after `just
-// playground-self`) in the engine's place, and counts apart what it says it does not have yet.
-// `WEIR` names the CLI to compare with, `WEIR_SMOKE_JOBS` the number of workers.
+// The page's engine answers what `weir` prints: every `examples/*.weir`, `examples/bugs`,
+// `playground/landing` (the landing page's samples), `tests/surface` and `tests/std` file, against
+// the `weir` that `WEIR` names, else target/selfhost/weir, the same toolchain made for this machine.
+// Every file: `run`, and what `weir check --format json` lists. A rejected one: `run --unchecked` and
+// `check --explain` of the first line an error is on. An accepted one: `fmt`, `interface`,
+// `elaborate`, `explore`, and the replay of every path `explore` found, which ends as `explore` said.
+// Each is asked by the arguments the engine takes (weir.js `asked`), so the comparison is like for
+// like; `weir` runs with `WEIR_DEVICE=sim`, the world that the page has (decision 4186).
+// Files go one at a time to a worker thread per core; `weir` runs beside the engine. A trap is a
+// failure naming the command and the file, as is a file with no answer in `WEIR_SMOKE_LIMIT` seconds.
+// Usage: node playground/smoke.mjs [file.weir…]   (`just playground-smoke`)
+// `WEIR_SMOKE_JOBS` is the number of workers; `WEIR_SMOKE_STEP=<n>` takes every `n`th file, from
+// `WEIR_SMOKE_FROM` on.
 import { closeSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import * as rust from "./web/play/engine.js";
-import * as weir from "./web/play/weir.js";
+import { asked, load } from "./web/play/weir.js";
 
 const root = new URL("..", import.meta.url).pathname;
-const given = isMainThread ? process.argv.slice(2) : workerData.given;
-const self = given.includes("--self");
-const ABSENT = /not in this toolchain yet/;
+const LIMIT = 1000 * +(process.env.WEIR_SMOKE_LIMIT ?? 300);
 
 if (isMainThread) {
+  const named = process.argv.slice(2);
+  const step = +(process.env.WEIR_SMOKE_STEP ?? 1);
+  const from = +(process.env.WEIR_SMOKE_FROM ?? 0);
   // tests/std first: its explorations are the longest, so none of them starts last.
-  const named = given.filter((a) => a !== "--self");
-  const files = named.length ? named : [
-    ...readdirSync(join(root, "tests/std")).filter((f) => f.endsWith(".weir")).map((f) => `tests/std/${f}`),
-    ...["examples", "examples/bugs", "playground/landing"].flatMap((d) =>
-      readdirSync(join(root, d)).filter((f) => f.endsWith(".weir")).map((f) => `${d}/${f}`)),
-    ...["accept", "reject"].flatMap((d) =>
-      readdirSync(join(root, "tests/surface", d)).filter((f) => f.endsWith(".weir")).map((f) => `tests/surface/${d}/${f}`)),
-  ];
+  const files = named.length ? named : ["tests/std", "examples", "examples/bugs", "playground/landing", "tests/surface/accept", "tests/surface/reject"]
+    .flatMap((d) => readdirSync(join(root, d)).filter((f) => f.endsWith(".weir")).map((f) => `${d}/${f}`))
+    .filter((_, i) => i % step === from);
   const failures = new Array(files.length);
   let compared = 0;
-  let absent = 0;
   let next = 0;
   const scratch = mkdtempSync(join(tmpdir(), "weir-smoke-"));
-  await Promise.all(Array.from({ length: Math.min(+(process.env.WEIR_SMOKE_JOBS ?? availableParallelism()), files.length) }, (_, k) =>
-    new Promise((resolve, reject) => {
-      const w = new Worker(new URL(import.meta.url), { workerData: { given, printed: join(scratch, `${k}`) } });
-      const give = () => (next < files.length ? w.postMessage({ i: next, path: files[next++] }) : w.terminate().then(resolve));
-      w.on("message", (r) => {
-        compared += r.compared;
-        absent += r.absent;
-        failures[r.i] = r.failures;
-        give();
+  const jobs = Math.min(+(process.env.WEIR_SMOKE_JOBS ?? availableParallelism()), files.length);
+  await Promise.all(Array.from({ length: jobs }, async (_, k) => {
+    let w = null;
+    while (next < files.length) {
+      const i = next++;
+      w ??= new Worker(new URL(import.meta.url), { workerData: { printed: join(scratch, `${k}`) } });
+      const r = await new Promise((resolve, reject) => {
+        const late = setTimeout(() => {
+          w.terminate();
+          w = null;
+          resolve({ compared: 0, failures: [`LATE ${files[i]}: no answer in ${LIMIT / 1000} s`] });
+        }, LIMIT);
+        w.removeAllListeners("message").removeAllListeners("error");
+        w.on("error", reject).on("message", (r) => {
+          clearTimeout(late);
+          resolve(r);
+        });
+        w.postMessage(files[i]);
       });
-      w.on("error", reject);
-      w.once("online", give);
-    })));
+      compared += r.compared;
+      failures[i] = r.failures;
+    }
+    await w?.terminate();
+  }));
   rmSync(scratch, { recursive: true });
   // In file order, whichever worker finished first.
   const fails = failures.flat();
   for (const f of fails) console.log(f);
-  console.log(`${files.length} files, ${compared} comparisons, ${fails.length} mismatches${self ? `, ${absent} not in the toolchain yet` : ""}`);
+  console.log(`${files.length} files, ${compared} comparisons, ${fails.length} mismatches`);
   process.exit(fails.length ? 1 : 0);
 } else {
-  const play = join(root, "playground/web/play");
-  const module = await WebAssembly.compile(readFileSync(join(play, self ? "weir_self.wasm" : "weir_playground.wasm")));
-  const load = self ? () => weir.load({ module, std: readFileSync(join(play, "std.pack")) }) : () => rust.load(module);
-  let evaluate = await load();
-  const cli = (args, path) => new Promise((resolve) => {
-    // stdout and stderr into one file, in the order the CLI wrote them, as a terminal shows
-    // them and the engine's one text holds them; stdin empty, as the engine's simulated world's.
+  const evaluate = await load(await WebAssembly.compile(readFileSync(join(root, "playground/web/play/weir.wasm"))));
+  const weir = (args) => new Promise((resolve, reject) => {
+    // stdout and stderr into one file, in the order they were written, as a terminal shows them and
+    // the engine's one text holds them; stdin empty, as the page's.
     const fd = openSync(workerData.printed, "w");
-    const env = { ...process.env, WEIR_DEVICE: "sim" };
-    spawn(process.env.WEIR ?? join(root, "target/release/weir"), [...args, path], { cwd: root, env, stdio: ["ignore", fd, fd] })
+    const env = { ...process.env, WEIR_ROOT: root, WEIR_DEVICE: "sim" };
+    spawn(process.env.WEIR ?? join(root, "target/selfhost/weir"), args, { cwd: root, env, stdio: ["ignore", fd, fd] })
+      .on("error", reject)
       .on("close", (exit) => resolve({ exit, text: readFileSync(workerData.printed, "utf8") }));
     closeSync(fd);
   });
-  parentPort.on("message", async ({ i, path }) => {
+  parentPort.on("message", async (path) => {
+    const src = readFileSync(join(root, path), "utf8");
     const failures = [];
     let compared = 0;
-    let absent = 0;
-    // A trap is a failure naming the file, the command and the panic (engine.js), and leaves the
-    // instance unusable: the next request gets a fresh one, as the page's worker does.
+    const norm = (s) => s.split(path).join("main.weir").trimEnd();
+    const differ = (label, want, got) => {
+      compared++;
+      if (want.exit !== got.exit || want.text !== got.text) {
+        failures.push(`FAIL ${label} ${path}: exit ${want.exit} vs ${got.exit}\n--- weir\n${want.text}\n--- page\n${got.text}`);
+      }
+    };
     const ask = async (label, req) => {
       try {
-        return evaluate(req);
+        return evaluate({ ...req, files: { "main.weir": src } });
       } catch (e) {
         failures.push(`TRAP ${label} ${path}: ${e.message}`);
-        evaluate = await load();
         return null;
       }
     };
-    const compare = async (label, args, req, src) => {
-      const pending = cli(args, path);
-      const got = await ask(label, { ...req, files: { "main.weir": src } });
+    const compare = async (label, req, head = "") => {
+      const pending = weir(asked(req).map((a) => (a === "main.weir" ? path : a)));
+      const got = await ask(label, req);
       const want = await pending;
-      if (self && got && ABSENT.test(got.text)) {
-        absent++;
-        return got;
-      }
-      const norm = (s) => s.split(path).join("main.weir").trimEnd();
-      compared++;
-      if (got && (want.exit !== got.exit || norm(want.text) !== got.text.trimEnd())) {
-        failures.push(`FAIL ${label} ${path}: exit ${want.exit} vs ${got.exit}\n--- cli\n${norm(want.text)}\n--- wasm\n${got.text}`);
-      }
+      if (got) differ(label, { exit: want.exit, text: norm(head + want.text) }, { exit: got.exit, text: norm(got.text) });
       return got;
     };
-    const check = async () => {
-      const src = readFileSync(join(root, path), "utf8");
-      // Modules beside the file: tests/examples.rs runs the tutorial's. The engine embeds std.
-      if (/^use (?!std::)/m.test(src)) return;
-      // The playground runs on `Limits::DEFAULT`'s fuel, not `weir run`'s `Limits::RUN_FUEL`
-      // (decision 9050): the CLI is given the same, as `explore` below.
-      const fuel = ["--max-fuel", "1000000"];
-      const run = await compare("run", ["run", ...fuel], { cmd: "run" }, src);
-      if (run?.exit === 1) {
-        // The page's Explain is `weir check --explain`: for a program that does not parse or
-        // elaborate, its diagnostics in the CLI's layout.
-        await compare("explain", ["check", "--explain", "1"], { cmd: "explain", line: 1 }, src);
-        await compare("run --unchecked", ["run", "--unchecked", ...fuel], { cmd: "run", unchecked: true }, src);
-        return;
+    // The modules beside a file are none of the page's here; std is.
+    if (!/^use (?!std::)/m.test(src)) {
+      const run = await compare("run", { cmd: "run" });
+      const json = JSON.parse((await weir(["check", "--format", "json", path])).text).diagnostics;
+      const errors = json.filter((d) => d.severity === "error");
+      if (run) differ("diagnostics", { exit: 0, text: norm(JSON.stringify(json)) }, { exit: 0, text: JSON.stringify(run.diagnostics) });
+      if (errors.length) {
+        await compare("explain", { cmd: "explain", line: errors[0].primary.line });
+        await compare("run --unchecked", { cmd: "run", unchecked: true });
+      } else {
+        for (const cmd of ["fmt", "interface", "elaborate"]) await compare(cmd, { cmd });
+        const ex = await compare("explore", { cmd: "explore" });
+        for (const p of ex?.paths ?? []) {
+          // A replay ends with the run's result line, then its `trace:` line; the result holds the label.
+          const t = await ask(`trace ${p.label}`, { cmd: "trace", ...p });
+          if (!t) continue;
+          const result = t.text.trimEnd().split("\n").findLast((l) => /^(outcome|violation|ill-formed)/.test(l)) ?? "";
+          compared++;
+          if (!result.includes(p.label)) failures.push(`FAIL trace ${path}: expected ${p.label}, got ${result}`);
+        }
       }
-      if (run?.exit !== 0) return;
-      await compare("interface", ["interface"], { cmd: "interface" }, src);
-      // The playground explores on `ExploreBudget::SMALL` (decision 4312): the CLI is given the same.
-      const ex = await compare("explore", ["explore", "--max-paths", "4096", "--total-fuel", "64000000"], { cmd: "explore" }, src);
-      for (const p of ex?.paths ?? []) {
-        // A replay ends with the run's result line, then its `trace:` line; the result holds the label.
-        const t = await ask(`trace [${p.coins}|${p.pauses}]`, { cmd: "trace", coins: p.coins, pauses: p.pauses, weak: p.weak, files: { "main.weir": src } });
-        if (!t) continue;
-        const result = t.text.trimEnd().split("\n").at(-2) ?? "";
-        compared++;
-        if (!result.includes(p.label)) failures.push(`FAIL trace ${path} [${p.coins}|${p.pauses}]: expected ${p.label}, got ${result}`);
-      }
-    };
-    await check();
-    parentPort.postMessage({ i, compared, absent, failures });
+    }
+    parentPort.postMessage({ compared, failures });
   });
 }

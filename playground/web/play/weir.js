@@ -1,101 +1,97 @@
-// The toolchain written in Weir as the page's engine: selfhost/play.weir compiled to WebAssembly by
-// selfhost/wasm.weir, run once for each request over files in memory. `load` answers as engine.js's
-// does, so `server` and the smoke test take either.
+// The page's engine: the toolchain written in Weir, selfhost/play.weir compiled to WebAssembly by
+// selfhost/wasm.weir and frozen with std in its memory (playground/freeze.mjs). It runs once for each
+// request, over the request's files, from the memory it was frozen with: no request sees another's,
+// and one that ends badly spoils nothing.
 import { packed, run } from "./host.js";
 
 const ENTRY = "main.weir";
-// What the page allows a program (playground/src/lib.rs runs on the same).
+// What the page allows a program: less than `weir run` and `weir explore` do on a command line.
 const FUEL = ["--max-fuel", "1000000"];
 const SEARCH = ["--max-paths", "4096", "--total-fuel", "64000000"];
-const STEPS = "20000";
+// A replay runs to its end, but the page shows no more of its steps than this.
+const STEPS = 20000;
 
 // A path's `true` answers, as `weir explore` prints them after `coin:`.
-function coins({ coins = [], pauses = [], weak = [] }) {
-  const trues = (a, pre) => a.flatMap((c, i) => (c ? [`${pre}${i}`] : []));
-  return [...trues(coins, ""), ...trues(pauses, "p"), ...trues(weak, "w")].join(",") || "(none)";
+export function coins({ coins = [], pauses = [], weak = [] }) {
+  return [...coins, ...pauses.map((i) => `p${i}`), ...weak.map((i) => `w${i}`)].join(",") || "(none)";
 }
 
-// The arguments of `weir` that ask what `req` does.
-function asked(req) {
+// The arguments of `weir` that ask what `req`, `{cmd, files: {path: text}, …}`, does.
+export function asked(req) {
   const gate = req.unchecked ? ["--unchecked"] : [];
   switch (req.cmd) {
     case "fmt": return ["fmt", req.file ?? ENTRY];
     case "run": return ["run", ...gate, ...FUEL, ENTRY];
     case "explore": return ["explore", ...gate, ...SEARCH, ENTRY];
-    case "trace": return ["run", ...gate, ...FUEL, "--trace-steps", STEPS, "--coins", coins(req), ENTRY];
+    case "trace": return ["run", ...gate, ...FUEL, "--trace-steps", "--coins", coins(req), ENTRY];
     case "check": return ["check", ENTRY];
-    case "explain": return ["check", "--explain", `${req.line}`, ENTRY];
+    // A module's own lines are asked of it as a library.
+    case "explain": return ["check", "--explain", `${req.line}`, ...((req.file ?? ENTRY) === ENTRY ? [] : ["--lib"]), req.file ?? ENTRY];
     case "interface": return ["interface", ENTRY];
     case "elaborate": return ["elaborate", ENTRY];
     case "llvm": return ["build", "--emit-llvm", ENTRY];
     case "query": return ["query", req.kind, req.target, ENTRY];
     case "hover":
-    case "definition": return [req.cmd, req.file ?? ENTRY, ...placed(req)];
+    case "definition": return [req.cmd, req.file ?? ENTRY, `${req.line}`, `${req.col ?? 1}`];
     default: throw new Error(`unknown command \`${req.cmd}\``);
   }
 }
 
-// The page counts lines and characters from 1; the module, as editors do, from 0 and in UTF-16.
-function placed({ files, file = ENTRY, line, col = 1 }) {
-  const text = (files[file] ?? "").split("\n")[line - 1] ?? "";
-  return [`${line - 1}`, `${[...text].slice(0, col - 1).join("").length}`];
-}
-
-// `module` is the compiled `WebAssembly.Module`, `std` the bytes of `packed` over std's files.
-export async function load({ module, std }) {
-  const dec = new TextDecoder();
-  const own = Object.keys(unpacked(std));
+// `module` is the compiled `WebAssembly.Module`, whose runs share its code. Answers what answers a
+// request: `{exit, text, diagnostics}`, the exit status and the output of the command, both streams
+// in the order they were written, and what `weir check --format json` lists; with `paths` for an
+// exploration, a path to each outcome, and `file`, `line` and `col` for a definition.
+export async function load(module) {
   return function evaluate(req) {
-    const mine = packed(req.files);
-    const files = new Uint8Array(std.length + mine.length);
-    files.set(std);
-    files.set(mine, std.length);
-    const out = [];
+    // A character may come in two writes.
+    const dec = new TextDecoder();
+    let text = "";
     const kept = {};
+    // How many steps are still shown: a line each, on the standard error.
+    let steps = req.cmd === "trace" ? STEPS : Infinity;
     const exit = run(module, {
       args: ["weir", ...asked(req)],
       env: { WEIR_ROOT: "/", WEIR_DEVICE: "sim" },
-      files,
-      write: (_, bytes) => out.push(bytes.slice()),
-      keep: (path, bytes) => (kept[path.replace(/^\//, "")] = bytes),
+      files: packed(req.files),
+      write(fd, bytes) {
+        if (fd === 2 && steps !== Infinity) {
+          if (steps < 0) return;
+          for (const b of bytes) if (b === 10) steps--;
+          if (steps < 0) bytes = new TextEncoder().encode(`… more than ${STEPS} steps\n`);
+        }
+        text += dec.decode(bytes, { stream: true });
+      },
+      keep: (path, bytes) => (kept[path] = new TextDecoder().decode(bytes ?? new Uint8Array(0))),
     });
-    const text = joined(out);
-    if (req.cmd === "definition" && exit === 0) return { exit, text: "", diagnostics: [], ...declared(text, req.files) };
-    const found = kept["found.json"];
-    const answer = { exit, text, diagnostics: found ? JSON.parse(dec.decode(found)).diagnostics : [] };
-    if (req.cmd === "explore") answer.paths = [];
-    return answer;
+    text += dec.decode();
+    const diagnostics = kept["found.json"] ? JSON.parse(kept["found.json"]).diagnostics : [];
+    if (req.cmd === "explore") return { exit, text, diagnostics, paths: JSON.parse(kept["paths.json"] ?? "[]") };
+    if (req.cmd === "definition" && exit === 0) {
+      const [, file, line, col] = /^(.*) (\d+) (\d+)\n$/s.exec(text);
+      return { exit, text: "", diagnostics, file, line: +line, col: +col };
+    }
+    // A replayed path starts with the choices it replays, where it ran.
+    if (req.cmd === "trace" && !diagnostics.some((d) => d.severity === "error")) text = `coin: ${coins(req)}\n${text}`;
+    return { exit, text, diagnostics };
   };
-
-  function joined(parts) {
-    // A character may come in two writes.
-    const some = new TextDecoder();
-    return parts.map((b) => some.decode(b, { stream: true })).join("") + some.decode();
-  }
-
-  // Where `text`, a file, a line and a column, says a name is declared, as the page counts.
-  function declared(text, files) {
-    const [, path, line, col] = /^\/?(.*) (\d+) (\d+)\n$/s.exec(text);
-    const src = files[path] ?? (own.includes(path) ? dec.decode(unpacked(std)[path]) : "");
-    const before = (src.split("\n")[line] ?? "").slice(0, col);
-    return {
-      file: path in files ? path : path.replace(/^std\//, "<std>/"),
-      line: +line + 1,
-      col: [...before].length + 1,
-    };
-  }
 }
 
-// `packed`'s files by path, their bytes in place.
-function unpacked(bytes) {
-  const words = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const files = {};
-  for (let at = 0; at < bytes.length; ) {
-    const path = words.getUint32(at, true);
-    const text = words.getUint32(at + 4, true);
-    const from = at + 8 + path;
-    files[new TextDecoder().decode(bytes.subarray(at + 8, from))] = bytes.subarray(from, from + text);
-    at = from + text;
-  }
-  return files;
+// The worker's engine (worker.js): answers requests one at a time, in the order they came. A run that
+// traps is the answer to its request; a failed `compile` (the fetch with it) is tried again by the
+// next request, never kept. `make`: `load` but in tests.
+export function server(compile, make = load) {
+  let engine = null;
+  let last = Promise.resolve();
+  const answer = async (req) => {
+    try {
+      engine ??= compile().then(make).catch((e) => {
+        engine = null;
+        throw e;
+      });
+      return (await engine)(req);
+    } catch (e) {
+      return { exit: -1, text: `engine trap: ${e.message}`, diagnostics: [] };
+    }
+  };
+  return (req) => (last = last.then(() => answer(req)));
 }

@@ -32,8 +32,9 @@ export function packed(files) {
 }
 
 // Runs `module`, a `WebAssembly.Module`, to its end; answers its exit status. `files` is `packed`'s
-// bytes; `write(fd, bytes)` and `keep(path, bytes)`, null for a file that is gone, see what it writes.
-export function run(module, { args = ["weir"], env = {}, files = NOTHING, input = NOTHING, write, keep }) {
+// bytes; `write(fd, bytes)` and `keep(path, bytes)`, null for a file that is gone, see what it writes;
+// `over(memory)` the module's memory once it ended.
+export function run(module, { args = ["weir"], env = {}, files = NOTHING, input = NOTHING, write, keep, over }) {
   const enc = new TextEncoder();
   const given = [
     enc.encode(args.map((a) => `${a}\0`).join("")),
@@ -95,8 +96,9 @@ export function run(module, { args = ["weir"], env = {}, files = NOTHING, input 
     try {
       f();
     } catch (e) {
-      if (e instanceof Exit) return e.status;
-      throw e;
+      if (!(e instanceof Exit)) throw e;
+      over?.(memory);
+      return e.status;
     }
     throw new Error("the program did not say how it ended");
   };
