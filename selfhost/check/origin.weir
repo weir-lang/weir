@@ -2279,7 +2279,8 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
     let (tasks, reads) = (false, false);
     for i in from.rows..cx.here.trace.rows.len() {
         reads |= cx.here.trace.rows[i].act is Act::Fields(_);
-        if let Act::Calls(k) = cx.here.trace.rows[i].act { tasks |= hands_task(cx, k) }
+        let Act::Calls(k) = cx.here.trace.rows[i].act else { continue };
+        tasks = tasks || hands_task(cx, k) || gives_executor(cx, k)
     };
     let captures = !(named.is_empty() && used.is_empty() && entered.is_empty() && taken.is_empty());
     let t = &mut cx.here.trace;
@@ -2382,6 +2383,18 @@ fn runs(cx: &mut Cx, b: usize, kids: Span<ValId>, line: u32) with Alloc, Panic {
     for i in 0..b.writes.count() {
         acts(cx, Act::Writes(rows(&cx.here.trace.places, b.writes)[i]), line)
     }
+}
+
+// Whether call `k` gives a function an instance that takes tasks, to which it may hand some.
+fn gives_executor(cx: &Cx, k: u32) -> Bool with Panic {
+    let c = cx.here.trace.calls[k];
+    if !(c.what is Callee::Fn(_)) { return false };
+    rows(&cx.here.trace.deps, c.caps).iter().any(|i| {
+        let e = cx.here.trace.insts[usize::from(i.0)].of ?? return false;
+        rows(&cx.prog.ops, cx.prog.effect(e.effect).ops).iter().any(
+            |o| rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No)),
+        )
+    })
 }
 
 // Whether call `k` performs an op that takes code as a task (R-Held clause 1).

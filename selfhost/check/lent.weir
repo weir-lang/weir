@@ -1622,8 +1622,13 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
     };
     // Through a borrow of raw storage.
     if s.base.is_empty() && !is_inline(&steps) { r.u.writes_raw(cx) };
-    // The one place it is, whose loans it replaces, or those of them that ended (clause 22).
-    let place = r.u.sole(cx, &s, t);
+    // The one place it is, whose loans it replaces, or those of them that ended (clause 22). Where a write
+    // ended a loan that the pointer has, it may lead there still.
+    let place = if p.root != SELF && !is_inline(&steps) && has_lost(cx, r, p.root) {
+        None
+    } else {
+        r.u.sole(cx, &s, t)
+    };
     if p.root != SELF && is_inline(&steps) {
         stray::gains(cx, r, root, steps.is_empty(), &hs);
         if !steps.is_empty() && !(covers is Covers::All) {
@@ -1692,6 +1697,18 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         }
     };
     lands(cx, r, &s.base, Some(t), &hs)
+}
+
+// Whether a write ended a loan by which local `l`, an `&mut`, leads where it does.
+fn has_lost(cx: &mut Cx, r: &mut Run, l: LocalId) -> Bool with Alloc, Panic {
+    let t = cx.local_of(l).ty;
+    if !(cx.ty(t) is Ty::Borrow(Mutability::Mut, _)) { return false };
+    let d = r.dep(slot(l));
+    for h in &r.u.of(d) {
+        if h.end == LIVE || !(r.u.web.end_of(h.end).how is How::Written) { continue };
+        if r.u.is_excl(h.of) && r.u.lies(cx, h.of, Some(t)) { return true }
+    };
+    false
 }
 
 // Whether no field beside those that `steps` go by from `root` brings an owner too: the storage of all
