@@ -8,8 +8,8 @@ use std::result::{catch};
 use std::test::{assert, assert_eq_ref};
 use many::{Alone};
 use native::drawn::{Kinds, divided, knot, program};
-use native::mir::{Bin, Build, FunId, Inst, Mir, Rep, Rt, Test, Val, bin, load, past, select, test};
-use native::mir::{Cast, cast, within};
+use native::mir::{Bin, Build, Case, FunId, Inst, Label, Mir, Rep, Rt, Test, Val, bin, load, past};
+use native::mir::{Cast, cast, select, test, within};
 use native::model::{World, run};
 use opt::program::{shortened};
 use machine::place::{Plan};
@@ -31,7 +31,7 @@ fn listed(m: &Mir) -> Listing with Alloc {alloc: tail}, Panic {
     let plan = Plan::new(REGISTERS, m.code.len() % 4 == 0);
     for f in m.funs.iter() {
         {
-            with Scan(f.features);
+            with Scan(f.features, &[]);
             plan.make(m, *f)
         };
         l.begin(plan.labels);
@@ -39,7 +39,7 @@ fn listed(m: &Mir) -> Listing with Alloc {alloc: tail}, Panic {
         let late = Waiting::new(plan.labels % 2 == 0);
         {
             with Neat(&mut late);
-            function(Cx { m, f: *f, plan: &plan, names: Names { texts, globals }, imports: &[] })
+            function(Cx { m, f, plan: &plan, names: Names { texts, globals }, imports: &[] })
         };
         late.release(true)
     }
@@ -65,6 +65,8 @@ fn same(m: &Mir, f: FunId, w: &World) with Alloc {alloc: tail}, Panic {
 
 // Holds the code of `m` to what `m` does, as it is and made shorter; whether that is anything.
 fn held(m: Mir, f: FunId) -> Bool with Lock portable, Alloc {alloc: tail} portable, Panic portable {
+    // As C calls what a program starts at.
+    m.funs.at_mut(f).cited = true;
     let w = catch(|| {
         let w = World::new(&m, true);
         let floor = w.free;
@@ -297,7 +299,12 @@ fn crowded(count: u64) -> Mir with Random, Alloc {alloc: tail}, Panic {
             made.push(bin(Bin::Mul, I64, bin(Bin::Add, I64, last, any()), Val::Bits(below(9) + 3)))
         };
         let all_made = load(I64, sum, 8);
-        for &v in &made { all_made = bin(Bin::Xor, I64, all_made, v) };
+        for &v in &made {
+            all_made = bin(Bin::Xor, I64, all_made, v);
+            // By 1 too, which no shift or mask is.
+            let rest = bin(Bin::RemU, I64, v, Val::Bits(below(3) + 1));
+            all_made = bin(Bin::Add, I64, all_made, rest)
+        };
         put(Inst::Store(I64, all_made, sum, 8));
         put(Inst::Store(I64, bin(Bin::Add, I64, load(I64, at, 8), Val::Bits(1)), at, 8));
         put(Inst::Jump(top));
@@ -324,6 +331,64 @@ fn and_that_of_loops_entered_anywhere() with Lock, Alloc {alloc: tail}, Panic {
         for crowd in [0u64, 12, 20, 30] {
             let (m, f) = knot(below(12).wrap::<usize>() + 2, crowd);
             assert(held(m, f), "it ends")
+        }
+    }
+}
+
+// Says where a switch of `n` cases goes for each number below 80, or below `n` where the default is
+// code that nothing reaches: each case at random to one of `ways` labels, most to the first.
+fn ways(n: u64, ways: u64, reached: Bool) -> Mir with Random, Alloc, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(8, 8));
+        let to: Buf<Label> = Buf::new();
+        for _ in 0..ways { to.push(label()) };
+        let other = label();
+        let cases: Buf<Case> = Buf::new();
+        for value in 0..n {
+            let k = if below(3) == 0 { below(ways.max(1)) } else { 0 };
+            cases.push(Case { value, to: to[usize::try_from(k).expect("a label")] })
+        };
+        let (again, on, done) = (label(), label(), label());
+        put(Inst::Store(I64, Val::Bits(0), g, 8));
+        put(Inst::Jump(again));
+        put(Inst::Label(again));
+        let v = load(I8, g, 1);
+        switch(I8, v, &cases, other);
+        for l in &to, k in 0u64.. {
+            put(Inst::Label(*l));
+            runtime(Rt::OutUint, &[Val::Bits(k)], None);
+            put(Inst::Jump(on))
+        };
+        put(Inst::Label(other));
+        if reached {
+            runtime(Rt::OutUint, &[Val::Bits(99)], None);
+            put(Inst::Jump(on))
+        } else {
+            put(Inst::Unreachable)
+        };
+        put(Inst::Label(on));
+        let next = bin(Bin::Add, I64, load(I64, g, 8), Val::Bits(1));
+        put(Inst::Store(I64, next, g, 8));
+        let end = Val::Bits(if reached { 80 } else { n });
+        put(Inst::Branch(test(Test::LtU, I64, next, end), again, done));
+        put(Inst::Label(done));
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m
+}
+
+#[test]
+fn a_switch_goes_where_it_says() with Lock, Alloc {alloc: tail}, Panic {
+    with XoshiroRandom(Xoshiro::seed(6));
+    for n in 1u64..72 {
+        for of in 1u64..5 {
+            for reached in [false, true] {
+                held(ways(n, of, reached), FunId(0));
+            }
         }
     }
 }

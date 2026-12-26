@@ -19,6 +19,18 @@ pub fn store(cx: Cx, r: Rep, v: Val, p: Val, order: Ordering) with Asm, Panic {
 pub fn exchange(cx: Cx, d: Reg, how: Rmw, r: Rep, p: Val, v: Val) with Asm, Panic {
     let w = width(r);
     let to = cx.at(p, R11);
+    if cx.placed(Val::Reg(d)) is Nowhere {
+        // One instruction does each of these where what the cell held is not asked for.
+        let o = match how {
+            Rmw::Add => Some(Alu::Add),
+            Rmw::Sub => Some(Alu::Sub),
+            Rmw::And => Some(Alu::And),
+            Rmw::Or => Some(Alu::Or),
+            Rmw::Xor => Some(Alu::Xor),
+            _ => None,
+        };
+        if let Some(o) = o { return ins(LockTo(o, w, to, cx.read(v, w, Rax))) }
+    };
     match how {
         Rmw::Swap => {
             cx.load(v, w, Rax);
@@ -63,14 +75,13 @@ pub fn exchange(cx: Cx, d: Reg, how: Rmw, r: Rep, p: Val, v: Val) with Asm, Pani
     cx.write(d, Rax)
 }
 
-// Puts `next` in the cell at `p` where it holds `old`: `was` is what it held, `ok` whether it did.
-pub fn trade(cx: Cx, was: Reg, ok: Reg, r: Rep, p: Val, old: Val, next: Val) with Asm, Panic {
+// Puts `next` in the cell at `p` where it holds `old`: `was` is what it held, and the flags say
+// whether that was so.
+pub fn trade(cx: Cx, was: Reg, r: Rep, p: Val, old: Val, next: Val) with Asm, Panic {
     let w = width(r);
     let to = cx.at(p, R11);
     cx.load(old, w, Rax);
     let next = cx.read(next, w, Rdx);
     ins(TradeTo(w, to, next));
-    ins(Set(Cond::Equal, Rcx));
-    cx.write(was, Rax);
-    cx.write(ok, Rcx)
+    cx.write(was, Rax)
 }

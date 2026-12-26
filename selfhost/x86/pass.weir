@@ -6,7 +6,7 @@ use machine::program::{Outer};
 use machine::regs::{Home, Spot, answers_apart, is_vector};
 use machine::walk::{Held};
 use x86::abi::{KEPT, REGISTERS, answer, spot};
-use x86::hold::{Cx, Half, bit, extend, real, width};
+use x86::hold::{Cx, Half, bit, extend, lea, real, width};
 use x86::ins::{Addr, Alu, Asm, Gpr, Ins, Rm, Width, Xm, Xmm};
 use x86::lanes;
 
@@ -60,14 +60,14 @@ struct Arg: forget copy {
 fn arguments(cx: Cx, called: Called, args: Run) -> Buf<Arg> with Alloc, Panic {
     let out: Buf<Arg> = Buf::new();
     let taken = if let Ours(g) = called {
-        REGISTERS.taken_by(*cx.m.funs.at(g))
+        REGISTERS.taken_by(cx.m.funs.at(g))
     } else {
         REGISTERS.taken()
     };
     let given = args.of(&cx.m.args);
     match called {
         Ours(g) => {
-            let callee = *cx.m.funs.at(g);
+            let callee = cx.m.funs.at(g);
             if answers_apart(callee.ret) {
                 taken.next(Rep::Ptr);
             };
@@ -200,9 +200,22 @@ fn stacked(cx: Cx, a: Arg, to: Addr) with Asm, Panic {
     ins(MovTo(Q, to, Rax))
 }
 
+// Makes the call `i`, with a frame for it alone where the function has none.
+pub fn call(cx: Cx, i: Ins) with Asm {
+    if !cx.plan.brief { return ins(i) };
+    if cx.plan.gives {
+        ins(Push(Rbx));
+        ins(i);
+        return ins(Pop(Rbx))
+    };
+    ins(Push(Rax));
+    ins(i);
+    ins(AluImm(Alu::Add, Q, R(Rsp), 8))
+}
+
 // A call of a function of the program: its value goes to `value`, its unwind word to `u`.
 pub fn ours(cx: Cx, value: Option<Reg>, u: Reg, g: FunId, args: Run) with Alloc, Asm, Panic {
-    let callee = *cx.m.funs.at(g);
+    let callee = cx.m.funs.at(g);
     let ret = callee.ret;
     pass(cx, Ours(g), args, None);
     let apart = answers_apart(ret);
@@ -211,7 +224,7 @@ pub fn ours(cx: Cx, value: Option<Reg>, u: Reg, g: FunId, args: Run) with Alloc,
         ins(Lea(Rdi, cx.spot(Val::Reg(v))))
     };
     narrow(cx);
-    ins(Ins::Call(cx.names.fun(g)));
+    call(cx, Ins::Call(cx.names.fun(g)));
     // The word's home may be where the value came.
     if let (Some(v), Some(r), false) = (value, ret, apart) {
         match answer(callee, r) {
@@ -238,35 +251,45 @@ pub fn runtime(cx: Cx, value: Option<Reg>, g: Rt, args: Run) with Alloc, Asm, Pa
     let s = g.sig();
     pass(cx, Theirs(s.params), args, None);
     narrow(cx);
-    ins(Ins::Call(cx.runtime(g)));
+    call(cx, Ins::Call(cx.runtime(g)));
     answered(cx, value, s.ret)
+}
+
+// The register that `value` is best made in.
+fn into(cx: Cx, value: Option<Reg>) -> Gpr with Panic {
+    let v = value ?? return Rax;
+    match cx.placed(Val::Reg(v)) {
+        InGpr(g) | AlsoGpr(g, _) => g,
+        _ => Rax,
+    }
 }
 
 pub fn foreign(cx: Cx, value: Option<Reg>, g: Import, args: Run) with Alloc, Asm, Panic {
     let c = *cx.m.imports.at(g);
     let letters = cx.m.texts.at(c.params).as_bytes();
-    match cx.imports[usize::from(g.0)] {
+    match cx.imports[g.0] {
         Outer::Calls(to) => {
             pass(cx, Theirs(letters), args, None);
             narrow(cx);
-            ins(Ins::Call(to));
+            call(cx, Ins::Call(to));
             answered(cx, value, c.ret)
         },
         Pointer => {
             let rest = Run { at: args.at + 1, len: args.len - 1 };
             pass(cx, Theirs(&letters[1..]), rest, Some(cx.m.args[args.at]));
             narrow(cx);
-            ins(CallTo(R(Rax)));
+            call(cx, CallTo(R(Rax)));
             answered(cx, value, c.ret)
         },
         Outer::Whole(s) => {
-            ins(Mov(Q, Rax, M(Got(s))));
-            if let Some(v) = value { cx.write(v, Rax) }
+            let to = into(cx, value);
+            ins(Mov(Q, to, M(Got(s))));
+            if let Some(v) = value { cx.write(v, to) }
         },
         Own(s) => {
-            ins(ThreadEnd(Rax));
-            ins(LeaThread(Rax, s));
-            if let Some(v) = value { cx.write(v, Rax) }
+            let to = into(cx, value);
+            lea(to, Addr::Thread(s, 0));
+            if let Some(v) = value { cx.write(v, to) }
         },
     }
 }
@@ -287,7 +310,7 @@ pub fn c(cx: Cx, name: Str, given: &[(Val, Rep)]) with Asm, Panic {
         if r is Rep::I8 { extend(B, false, regs[i], R(regs[i])) }
     }
     narrow(cx);
-    ins(Ins::Call(outside("", name)))
+    call(cx, Ins::Call(outside("", name)))
 }
 
 // A step of the continuation `k` by the function at address `g`.
@@ -301,7 +324,7 @@ pub fn step(cx: Cx, u: Reg, g: Val, k: Val, how: Val) with Asm, Panic {
     if !in_register(cx, k) { cx.load(k, Q, Rdi) };
     if !in_register(cx, how) { cx.load(how, B, Rsi) };
     narrow(cx);
-    ins(CallTo(R(Rax)));
+    call(cx, CallTo(R(Rax)));
     cx.write(u, Rax)
 }
 
@@ -452,10 +475,20 @@ pub fn leave(cx: Cx, u: Val, v: Option<Val>) with Asm, Panic {
     let held = !(v is None | Some(Val::Undef));
     if let (Some(v), Some(r), true) = (v, cx.f.ret, held) {
         if is_vector(r) {
-            ins(Mov(Q, Rdx, M(cx.frame(cx.plan.result))));
-            lanes::move_bytes(At { base: Rdx, disp: 0 }, cx.spot(v), lanes::size(r))
+            ins(Mov(Q, R11, M(cx.frame(cx.plan.result))));
+            lanes::move_bytes(At { base: R11, disp: 0 }, cx.spot(v), lanes::size(r))
         };
         if r is Rep::F32 | Rep::F64 { cx.load_real(v, real(r), Xmm(0)) }
+    };
+    if let Some(signed) = cx.f.outward {
+        // Nothing the root gives what C calls unwinds.
+        if let (Some(v), Some(r), true) = (v, cx.f.ret, held) {
+            if !(r is Rep::F32 | Rep::F64) {
+                last(cx, v, width(r), Rax);
+                extend(width(r), signed && !(r is Rep::I1), Rax, R(Rax))
+            }
+        };
+        return back(cx)
     };
     // The word may be where the value goes, and by no way of `Rax` does that go there.
     last(cx, u, Q, Rax);
@@ -466,6 +499,11 @@ pub fn leave(cx: Cx, u: Val, v: Option<Val>) with Asm, Panic {
             _ => (),
         }
     };
+    back(cx)
+}
+
+// Takes the frame down and goes back.
+fn back(cx: Cx) with Asm, Panic {
     let plan = cx.plan;
     if plan.bare {
         ()

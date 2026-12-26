@@ -2,9 +2,10 @@
 // their operands may stay in memory, and what is done to vectors in registers.
 use native::cpu::{Feature, Features};
 use native::mir::{Bin as Op, Inst, Rep, Un, Val, bytes};
-use machine::regs::{Selects, Works, is_vector};
-use x86::able::{MANY, OWN};
+use machine::program::{Outer};
+use machine::regs::{Count, Selects, Works, is_vector};
 use x86::able;
+use x86::hold::{masked, width};
 
 // The operands of `i` that it can read from memory, the one it does so at least cost first, and
 // what they must have been loaded as.
@@ -37,7 +38,7 @@ pub const IN_PLACE: u64 = 128;
 // for any other.
 fn is_call(i: Inst) -> Bool {
     match i {
-        Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Inst::Foreign(_, _, _) => true,
+        Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) => true,
         CallAt(_, _, _, _) | MulAdd(_, _, _, _, _) => true,
         Inst::Bin(_, o, _, _, _) => o is Op::FRem,
         Inst::Un(_, o, _, _) => o is Un::FFloor | Un::FCeil | Un::FTrunc | Un::FRound,
@@ -48,16 +49,59 @@ fn is_call(i: Inst) -> Bool {
     }
 }
 
-// For a function of the features `f`.
-pub handler Scan(f: Features) for Selects {
+// Whether the code of `i` writes `Rdx`: what no instruction not named here does.
+fn writes_third(i: Inst) -> Bool {
+    match i {
+        // Lane by lane it may be any of the scalars'.
+        Inst::Bin(_, _, r, _, _)
+        | Inst::Un(_, _, r, _)
+        | Inst::Test(_, _, r, _, _)
+        | Inst::Trap(_, _, _, r, _, _)
+        | Inst::Select(_, r, _, _, _)
+        | MulAdd(_, r, _, _, _) if is_vector(r) => true,
+        Inst::Cast(_, _, from, to, _) => is_vector(from) || is_vector(to),
+        Inst::Bin(_, Op::DivU | RemU, r, _, Val::Bits(n)) => {
+            // By 1 it is a division as any is, where nothing folded it.
+            let n = masked(n, width(r));
+            n < 2 || n & (n -% 1) != 0
+        },
+        Inst::Bin(_, o, _, _, _) => {
+            o is Op::DivS
+                | RemS
+                | Op::DivU
+                | RemU
+                | MulHighS
+                | MulHighU
+                | SatAddS
+                | SatSubS
+                | CarrylessMul
+        },
+        Inst::Un(_, o, _, _) => o is CountOnes,
+        Inst::Trap(_, _, o, _, _, _) => o is MulS | MulU,
+        Inst::Select(_, r, _, _, _) => !(r is F32 | F64),
+        Exchange(_, _, _, _, _, _) | Inst::Trade { .. } => true,
+        _ => false,
+    }
+}
+
+// For a function of the features `f`, in a program with these `imports`.
+pub handler Scan(f: Features, imports: &[Outer]) for Selects with Panic {
     fn calls(i) {
-        is_call(i)
+        // The address of what has a name is read, not asked for.
+        if let Inst::Foreign(_, g, _) = i {
+            self.imports[usize::from(g.0)].calls()
+        } else {
+            is_call(i)
+        }
+    }
+    fn spends(i) {
+        writes_third(i)
     }
     fn works(i, by) {
         if able::in_registers(i, self.f, by) { AtOnce } else { Framed }
     }
-    fn takes(i) {
-        if able::is_long(i, self.f) { MANY } else { OWN }
+    fn takes(i, steady) {
+        able::needs(i, self.f, if steady { Count::Fixed(0) } else { Count::Alike })
     }
     fn fills(r) {
         able::is_whole(r, self.f)
@@ -70,10 +114,14 @@ pub handler Scan(f: Features) for Selects {
     }
     fn folds(i) {
         // The newer form alone reads a vector from wherever it is.
-        if self.f.has(Feature::Avx2) { if let Some(all) = able::folds(i, self.f) { return all } };
+        if self.f.has(Feature::Avx2) && let Some(all) = able::folds(i, self.f) { return all };
         in_memory(i)
     }
+    fn reaches(v) {
+        if let Val::Cell(g) = v { self.imports[usize::from(g.0)] is Outer::Own(_) } else { false }
+    }
     fn joins(i, by) {
-        able::lesser(i, by).is_some() && able::in_registers(i, self.f, Varies)
+        let one = able::lesser(i, by).is_some() || i is Inst::Un(_, LaneBits | AnyLane, _, _);
+        one && able::in_registers(i, self.f, Varies) && able::in_registers(by, self.f, Varies)
     }
 }

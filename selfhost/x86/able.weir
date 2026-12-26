@@ -1,6 +1,7 @@
 // Which operations on vectors are done in registers: those on no more than one of them holds, 16
 // bytes or with AVX2 32, that the function's CPU has a few instructions for. All else is done lane
 // by lane in memory (`x86::lanes`).
+use std::cmp::{max};
 use native::cpu::{Feature, Features};
 use native::mir::{Lane, Bin, Cast, Inst, Rep, Test, Un, Val, bytes};
 use machine::regs::{Count, is_vector};
@@ -60,6 +61,7 @@ pub fn in_registers(i: Inst, f: Features, by: Count) -> Bool {
             && !(o is Un::CountOnes
                 | Un::LeadingZeros
                 | Un::TrailingZeros
+                | Un::LowestOne
                 | Un::SwapBytes
                 | Un::FFloor
                 | Un::FCeil
@@ -77,29 +79,62 @@ pub fn in_registers(i: Inst, f: Features, by: Count) -> Bool {
 // How many of the first registers of floats an operation has for its own, and how many one that
 // is long does.
 pub const OWN: u8 = 4;
+const FEW: u8 = 2;
 pub const MANY: u8 = 8;
+
+// How many of the first registers of floats what is done for `i` takes, by a function of the features
+// `f`: two for whatever moves a value by way of one, and `OWN` where nothing says that it is fewer.
+pub fn needs(i: Inst, f: Features, by: Count) -> u8 {
+    if is_long(i, f, by) { return MANY };
+    let newer = f.has(Feature::Avx2);
+    let scalar = |r: Rep| if r is Rep::F32 | Rep::F64 { OWN } else { FEW };
+    match i {
+        Load(_, _, _, _) | Store(_, _, _, _) | Copy(_, _, _) | Move(_, _, _) => FEW,
+        Fill(_, _, _) => FEW,
+        // AVX2 has what it is made of in a third register.
+        Inst::Bin(_, o, r, _, _) if is_vector(r) => {
+            let one = packed(o, r).is_some() || o is Lookup16 | LookupWide;
+            if newer && one { FEW } else if newer && o is Shl | ShrU | ShrS { 3 } else { OWN }
+        },
+        Inst::Un(_, o, r, _) if is_vector(r) => {
+            if newer && o is Splat | LaneBits | AnyLane | AllLanes { FEW } else { OWN }
+        },
+        Inst::Test(_, _, r, _, _) | Inst::Select(_, r, _, _, _) if is_vector(r) => {
+            if newer && !(r is Rep::Vector(Lane::Real, _, _)) { 3 } else { OWN }
+        },
+        Inst::Cast(_, o, r, s, _) if is_vector(r) || is_vector(s) => {
+            if o is Same { FEW } else { OWN }
+        },
+        Inst::Cast(_, _, r, s, _) => max(scalar(r), scalar(s)),
+        Inst::Bin(_, _, r, _, _) | Inst::Un(_, _, r, _) => scalar(r),
+        Inst::Test(_, _, r, _, _) | Inst::Select(_, r, _, _, _) => scalar(r),
+        Inst::Trap(_, _, _, _, _, _) | Offset(_, _, _, _) | Within(_, _, _, _) => FEW,
+        Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Inst::Label(_) => FEW,
+        Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => FEW,
+        Inst::Return(_, _) | Inst::Unreachable | Pair(_, _, _) | First(_, _) | Second(_, _) => FEW,
+        _ => OWN,
+    }
+}
 
 // Whether what is done for `i` takes more than `OWN` registers of floats, by a function of the
 // features `f`.
-pub fn is_long(i: Inst, f: Features) -> Bool {
+fn is_long(i: Inst, f: Features, by: Count) -> Bool {
     match i {
         Inst::Bin(_, o, r, _, _) if is_vector(r) => {
-            !in_registers(i, f, Alike)
+            !(o is Lookup16) && !in_registers(i, f, by)
                 || o is FMin | FMax
                 || o is Bin::Mul | FitMulS | FitMulU && lane(r) == B
         },
         Inst::Un(_, o, r, _) if is_vector(r) => {
-            !in_registers(i, f, Alike)
+            !in_registers(i, f, by)
                 || o is ReduceFMin | ReduceFMax
                 || o is ReduceMinS | ReduceMinU | ReduceMaxS | ReduceMaxU && lane(r) == Q
         },
         Inst::Trap(_, _, _, r, _, _) => is_vector(r),
         Inst::Test(_, _, r, _, _) | Inst::Select(_, r, _, _, _) | MulAdd(_, r, _, _, _) => {
-            is_vector(r) && !in_registers(i, f, Alike)
+            is_vector(r) && !in_registers(i, f, by)
         },
-        Inst::Cast(_, _, r, s, _) => {
-            (is_vector(r) || is_vector(s)) && !in_registers(i, f, Alike)
-        },
+        Inst::Cast(_, _, r, s, _) => { (is_vector(r) || is_vector(s)) && !in_registers(i, f, by) },
         _ => false,
     }
 }
@@ -116,7 +151,9 @@ fn has_binary(o: Bin, r: Rep, f: Features, by: Count) -> Bool {
         (_, Shl | ShrU) => by is Fixed(_) || by is Alike && w != B,
         (_, ShrS) => by is Fixed(_) || by is Alike && w is W | D,
         (_, RotateLeft | RotateRight) => by is Fixed(_),
-        (_, Lookup16 | LookupWide | MaddSat) => f.has(Feature::Sse42),
+        (_, Lookup16) => f.has(Feature::Sse42) || by is Constant,
+        (_, LookupWide) => f.has(Feature::Sse42),
+        (_, MaddSat) => true,
         _ => false,
     }
 }

@@ -7,11 +7,12 @@ use native::mir::{Bin, Case, Cast, Inst, Label, Reg, Rep, Test, Un, Val, traded,
 use machine::object::{Mark};
 use machine::place::{Save};
 use machine::regs::{Home, is_vector};
+use machine::switch::{Question, Questions, asked};
 use machine::walk::{Held, Writes, walk};
 use x86::abi::{home};
 use x86::cell;
 use x86::float;
-use x86::hold::{Cx, Truth, bits, copy, imm, jump_if, masked, ones, real, registers, small, wide, width};
+use x86::hold::{Cx, Truth, bits, copy, imm, jump_if, lea, masked, ones, real, registers, small, wide, width};
 use x86::ins::{Addr, Alu, Asm, Cond, Counted, Gpr, Ins, One, Rm, Shift, Width, Xm, Xmm};
 use x86::lanes;
 use x86::pass;
@@ -20,9 +21,9 @@ use x86::scalar;
 
 // Writes the function `cx` is of; its marks up to the count of its labels are those.
 pub fn function(cx: Cx) with Alloc {alloc: tail}, Asm, Panic {
-    with Scan(cx.f.features);
+    with Scan(cx.f.features, cx.imports);
     with Select(cx, None, None);
-    walk(cx.m, cx.f, cx.plan)
+    walk(cx.m, *cx.f, cx.plan)
 }
 
 // `flags` is what a comparison left for the instruction after it, a branch or a choice, and for no
@@ -44,6 +45,12 @@ handler Select(cx: Cx, mut flags: Option<Truth>, mut made: Option<Reg>) for Writ
     fn here() {
         Asm.here()
     }
+    fn parts() {
+        Asm.parts()
+    }
+    fn aside(is) {
+        Asm.aside(is)
+    }
     fn enter() {
         pass::enter(self.cx)
     }
@@ -53,6 +60,8 @@ handler Select(cx: Cx, mut flags: Option<Truth>, mut made: Option<Reg>) for Writ
         self.made = None;
         if made.is_some() && written(&i).0 == made { return };
         let cx = Cx { at, ..self.cx };
+        // Left to the test.
+        if masks(cx, i, next).is_some() { return };
         self.made = product(cx, i, next);
         if self.made.is_none() { self.flags = written_out(cx, i, next, left) }
     }
@@ -127,9 +136,10 @@ fn written_out(cx: Cx, i: Inst, next: Inst, left: Option<Truth>) -> Option<Truth
             branch(Is(NotEqual), a, b, after)
         },
         Inst::Jump(l) => if after != Some(l) { ins(Ins::Jump(Mark(l.0))) },
-        Switch(r, v, cases, l) => switch(cx, r, v, cases.of(&cx.m.cases), l),
+        Switch(r, v, cases, l) => switch(cx, r, v, cases.of(&cx.m.cases), l, after),
         Inst::Test(d, o, r, a, b) if !is_vector(r) => {
-            flags = told(cx, d, compare(cx, o, r, a, b), next)
+            let t = left_to(cx, i) ?? compare(cx, o, r, a, b);
+            flags = told(cx, d, t, next)
         },
         Inst::Un(d, AnyLane | AllLanes, r, a) => {
             flags = told(cx, d, lanes::asked(cx, i is Inst::Un(_, AllLanes, _, _), r, a), next)
@@ -161,6 +171,11 @@ fn written_out(cx: Cx, i: Inst, next: Inst, left: Option<Truth>) -> Option<Truth
                 cx.write(past, Rcx)
             }
         },
+        Inst::Trade { was, ok, rep, of, .. } => {
+            let [p, old, new_] = traded(of.of(&cx.m.args));
+            cell::trade(cx, was, rep, p, old, new_);
+            flags = told(cx, ok, Is(Cond::Equal), next)
+        },
         Inst::Select(d, r, c, a, b) if !is_vector(r) => select(cx, d, r, c, a, b, left),
         _ => one(cx, i),
     };
@@ -172,7 +187,7 @@ fn told(cx: Cx, d: Reg, t: Truth, next: Inst) -> Option<Truth> with Asm, Panic {
     if cx.placed(Val::Reg(d)) is Flags { return Some(t) };
     cx.write_truth(d, t);
     // To write it down changes no flag.
-    if let (Branch(Val::Reg(e), _, _), Is(_)) = (next, t) { if e.0 == d.0 { return Some(t) } };
+    if let (Branch(Val::Reg(e), _, _), Is(_)) = (next, t) && e.0 == d.0 { return Some(t) };
     None
 }
 
@@ -198,6 +213,39 @@ fn branch(t: Truth, a: Label, b: Label, after: Option<Label>) with Asm {
     if after != Some(b) { ins(Ins::Jump(Mark(b.0))) }
 }
 
+// The two operands of `i`, whose `And` `next` alone reads, and only for whether it is 0.
+fn masks(cx: Cx, i: Inst, next: Inst) -> Option<(Rep, Val, Val)> with Panic {
+    let Inst::Bin(d, Bin::And, r, a, b) = i else { return None };
+    let Inst::Test(_, Test::Eq | Test::Ne, _, Val::Reg(e), Val::Bits(n)) = next else {
+        return None
+    };
+    let its = d.0 == e.0 && !is_vector(r) && small(Val::Bits(n), width(r)) == Some(0);
+    if its && cx.plan.is_once(d) { Some((r, a, b)) } else { None }
+}
+
+// What the test `i` says, where the instruction before it left its own to it.
+fn left_to(cx: Cx, i: Inst) -> Option<Truth> with Asm, Panic {
+    if cx.at < 2 { return None };
+    let cx = Cx { at: cx.at - 1, ..cx };
+    let before = cx.f.code.of(&cx.m.code)[usize::from(cx.at) - 1];
+    let (r, a, b) = masks(cx, before, i)?;
+    let w = width(r);
+    match small(b, w) {
+        // The bits above a mask of 4 bytes say nothing.
+        Some(k) if w == Q && 0 <= k => {
+            let m = cx.either(a, Q, Rax);
+            ins(TestImm(D, m, k))
+        },
+        Some(k) => ins(TestImm(w, cx.either(a, w, Rax), k)),
+        None => {
+            let x = cx.read(a, w, Rax);
+            ins(Ins::Test(w, x, cx.read(b, w, Rcx)))
+        },
+    };
+    let Inst::Test(_, o, _, _, _) = i else { return None };
+    Some(scalar::truth(o))
+}
+
 // Compares `v` with 0.
 fn zero(cx: Cx, v: Val, w: Width) with Asm, Panic {
     match cx.either(v, w, Rax) {
@@ -216,8 +264,7 @@ fn compare(cx: Cx, o: Test, r: Rep, a: Val, b: Val) -> Truth with Asm, Panic {
     if r is Rep::F32 | Rep::F64 {
         let f = real(r);
         let x = cx.read_real(a, f, Xmm(0));
-        let y = cx.read_real(b, f, Xmm(1));
-        return float::compare(o, f, x, y)
+        return float::compare(o, f, x, cx.read_real(b, f, Xmm(1)))
     };
     let w = width(r);
     if small(a, w) is Some(_) && small(b, w) is None {
@@ -234,10 +281,7 @@ fn compare(cx: Cx, o: Test, r: Rep, a: Val, b: Val) -> Truth with Asm, Panic {
         Some(k) => ins(AluImm(Cmp, w, cx.either(a, w, Rax), k)),
         None => match cx.in_memory(a, Rax) {
             Some(m) => ins(AluTo(Cmp, w, m, cx.read(b, w, Rcx))),
-            None => {
-                let x = cx.read(a, w, Rax);
-                ins(Ins::Alu(Cmp, w, x, cx.either(b, w, Rcx)))
-            },
+            None => { ins(Ins::Alu(Cmp, w, cx.read(a, w, Rax), cx.either(b, w, Rcx))) },
         },
     };
     scalar::truth(o)
@@ -252,8 +296,16 @@ fn said(cx: Cx, o: Test, r: Rep, a: Val, b: Val) -> Truth with Asm, Panic {
 // Where a switch jumps by a table: from this many cases on, that fill a quarter of it or more.
 const TABLED: usize = 5;
 
-fn switch(cx: Cx, r: Rep, v: Val, cases: &[Case], other: Label) with Alloc, Asm, Panic {
+fn switch(cx: Cx, r: Rep, v: Val, cases: &[Case], other: Label, after: Option<Label>) with
+    Alloc,
+    Asm,
+    Panic,
+{
     let w = width(r);
+    let first = cx.f.code.of(&cx.m.code)[usize::from(cx.plan.at(other))];
+    if let Some(q) = asked(cases, ones(bits(w)), other, !(first is Inst::Unreachable), true) {
+        return asks(cx.read(v, w, Rax), w, &q, after)
+    };
     let (least, most) = (u64::MAX, 0u64);
     for c in cases {
         let n = masked(c.value, w);
@@ -294,6 +346,55 @@ fn switch(cx: Cx, r: Rep, v: Val, cases: &[Case], other: Label) with Alloc, Asm,
     ins(Ins::Jump(Mark(other.0)))
 }
 
+// Goes where `q` says of `x`, of `w`.
+fn asks(x: Gpr, w: Width, q: &Questions, after: Option<Label>) with Asm, Panic {
+    let all = q.row();
+    for &Question { asks, to } in all, k in 1.. {
+        let is = match asks {
+            Is(0) => {
+                ins(Ins::Test(w, x, x));
+                Cond::Equal
+            },
+            Is(n) => {
+                match small(Val::Bits(n), w) {
+                    Some(n) => ins(AluImm(Cmp, w, R(x), n)),
+                    None => {
+                        imm(Rcx, n);
+                        ins(Ins::Alu(Cmp, w, x, R(Rcx)))
+                    },
+                };
+                Cond::Equal
+            },
+            In(0, b) => {
+                compared(x, w, b);
+                BelowEq
+            },
+            In(a, b) => {
+                ins(Lea(Rcx, At { base: x, disp: 0 -% a.wrap::<i32>() }));
+                compared(Rcx, w, b - a);
+                BelowEq
+            },
+            Among(bits) => {
+                if !q.low {
+                    compared(x, w, 63);
+                    ins(JumpIf(Above, Mark(q.rest.0)))
+                };
+                imm(Rcx, bits);
+                ins(HasBit(Q, Rcx, x));
+                Below
+            },
+        };
+        if k == all.len() { return branch(Is(is), to, q.rest, after) };
+        ins(JumpIf(is, Mark(to.0)))
+    };
+    if after != Some(q.rest) { ins(Ins::Jump(Mark(q.rest.0))) }
+}
+
+// Compares `x`, of `w`, with `n`, which is one of its values below 2^31.
+fn compared(x: Gpr, w: Width, n: u64) with Asm, Panic {
+    ins(AluImm(Cmp, w, R(x), small(Val::Bits(n), w).expect("a constant of an instruction's")))
+}
+
 // `o` of all of `a` and `n`, by way of `Rcx` where that has no room in the instruction.
 fn with_constant(o: Alu, a: Gpr, n: u64) with Asm {
     match small(Val::Bits(n), Q) {
@@ -308,7 +409,10 @@ fn with_constant(o: Alu, a: Gpr, n: u64) with Asm {
 // An instruction that has nothing to do with the one after it.
 fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
     match i {
-        Inst::Label(l) => bind(Mark(l.0)),
+        Inst::Label(l) => {
+            if !cx.m.small && cx.plan.is_tight(cx.at) { head() };
+            bind(Mark(l.0))
+        },
         Load(d, r, Val::Slot(s), _) if cx.plan.is_variable(s) => {
             assign(cx, Val::Reg(d), r, Val::Slot(s))
         },
@@ -364,6 +468,11 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
                 ins(AluImm(Alu::Xor, D, R(Rax), 1));
                 cx.write(d, Rax)
             },
+            I32 | I64 if o is LowestOne => {
+                let (w, to) = (width(r), cx.target(d, Val::Undef));
+                ins(LowOne(w, to, cx.either(a, w, to)));
+                cx.write(d, to)
+            },
             I32 | I64 if o is Un::Not | SwapBytes
                 || o is TrailingZeros && counted(o, cx.f.features) is None => {
                 let (w, to) = (width(r), cx.target(d, Val::Undef));
@@ -408,10 +517,6 @@ fn one(cx: Cx, i: Inst) with Alloc, Asm, Panic {
         LoadAtomic(d, r, p, _) => load(cx, d, r, p),
         StoreAtomic(r, v, p, o) => cell::store(cx, r, v, p, o),
         Exchange(d, how, r, p, v, _) => cell::exchange(cx, d, how, r, p, v),
-        Inst::Trade { was, ok, rep, of, .. } => {
-            let [p, old, next] = traded(of.of(&cx.m.args));
-            cell::trade(cx, was, ok, rep, p, old, next)
-        },
         Inst::Fence(o, alone) => if !alone && o is SeqCst { ins(Ins::Fence) },
         Inst::Prefetch(p, _) => ins(Ins::Prefetch(cx.at(p, R11))),
         Pair(d, p, n) => {
@@ -477,11 +582,9 @@ fn store(cx: Cx, r: Rep, v: Val, p: Val) with Asm, Panic {
         Rep::View => {
             for second in [false, true] {
                 let m = to.plus(if second { 8 } else { 0 });
-                if let Made(u) = cx.half(v, second) {
-                    if let Some(k) = small(u, Q) {
-                        ins(MovImmTo(Q, m, k));
-                        continue
-                    }
+                if let Made(u) = cx.half(v, second) && let Some(k) = small(u, Q) {
+                    ins(MovImmTo(Q, m, k));
+                    continue
                 };
                 ins(MovTo(Q, m, cx.read_half(v, second, Rax)))
             }
@@ -509,7 +612,7 @@ fn offset(cx: Cx, d: Reg, p: Val, k: Val, s: u64) with Asm, Panic {
     let to = cx.target(d, Val::Null);
     let base = cx.at(p, R11);
     if s == 0 {
-        ins(Lea(to, base));
+        lea(to, base);
         return cx.write(d, to)
     };
     let (index, scale) = match s {
@@ -529,7 +632,7 @@ fn offset(cx: Cx, d: Reg, p: Val, k: Val, s: u64) with Asm, Panic {
     let from = match base {
         At { base, disp } => Addr::Index { base, index, scale, disp },
         _ => {
-            ins(Lea(R11, base));
+            lea(R11, base);
             Addr::Index { base: R11, index, scale, disp: 0 }
         },
     };
@@ -820,9 +923,9 @@ fn convert(cx: Cx, d: Reg, o: Cast, from: Rep, to: Rep, a: Val) with Asm, Panic 
             cx.write_real(d, real(to), Xmm(0))
         },
         Same if is_real(to) && !is_real(from) => {
-            let w = width(to);
-            ins(FromBits(w, Xmm(0), cx.read(a, w, Rax)));
-            cx.write_real(d, real(to), Xmm(0))
+            let (w, x) = (width(to), cx.target_real(d, Val::Undef));
+            ins(FromBits(w, x, cx.read(a, w, Rax)));
+            cx.write_real(d, real(to), x)
         },
         Same if is_real(to) => {
             cx.load_real(a, real(to), Xmm(0));

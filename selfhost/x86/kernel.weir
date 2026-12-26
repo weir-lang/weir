@@ -74,7 +74,7 @@ pub fn entry(start: Sym, init: Str, picks: Bool) with Asm {
 // handed, and wants its value where that has the unwind word.
 pub fn exported(m: &Mir, f: Fun, to: Sym, signed: Bool) with Asm, Panic {
     let params = f.params.of(&m.reps);
-    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(f));
+    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(&f));
     for &r in params {
         // C splits a view that the sixth register ends in, and a function of the program does not.
         if r is Rep::View && from.one_left() {
@@ -85,12 +85,17 @@ pub fn exported(m: &Mir, f: Fun, to: Sym, signed: Bool) with Asm, Panic {
     };
     ins(Push(Rbp));
     ins(Mov(Q, Rbp, R(Rsp)));
+    // What C finds again and the function may not keep; twice, for the stack's alignment.
+    for &g in REGISTERS.lent.row() {
+        ins(Push(Gpr::numbered(g)));
+        ins(Push(Gpr::numbered(g)))
+    };
     if own.words != 0 {
         ins(AluImm(Alu::Sub, Q, R(Rsp), ((own.words + 1) / 2 * 16).wrap::<i32>()))
     };
     // First what stays on the stack, then what is in registers, and last what comes to be there.
     let incoming = |n: u32| At { base: Rbp, disp: (n * 8 + 16).wrap::<i32>() };
-    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(f));
+    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(&f));
     for &r in params {
         let (Stack(a), Stack(b)) = (from.next(r), own.next(r)) else { continue };
         for k in 0u32..if r is Rep::View { 2 } else { 1 } {
@@ -99,7 +104,7 @@ pub fn exported(m: &Mir, f: Fun, to: Sym, signed: Bool) with Asm, Panic {
         }
     };
     let moves = moves();
-    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(f));
+    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(&f));
     for &r in params {
         match (spot(from.next(r)), spot(own.next(r))) {
             (Spot::Int(a), Spot::Int(b)) => moves.add(b, a, 0),
@@ -111,7 +116,7 @@ pub fn exported(m: &Mir, f: Fun, to: Sym, signed: Bool) with Asm, Panic {
         }
     };
     run(moves);
-    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(f));
+    let (from, own) = (REGISTERS.taken(), REGISTERS.taken_by(&f));
     for &r in params {
         match (spot(from.next(r)), spot(own.next(r))) {
             (Stack(n), Spot::Int(g)) => ins(Mov(Q, g, M(incoming(n)))),
@@ -123,10 +128,11 @@ pub fn exported(m: &Mir, f: Fun, to: Sym, signed: Bool) with Asm, Panic {
         }
     };
     ins(Ins::Call(to));
-    if let Some(r) = f.ret {
-        if let Spot::Int(g) = answer(f, r) {
-            extend(width(r), signed && !(r is Rep::I1), Rax, R(g))
-        }
+    if let Some(r) = f.ret && let Spot::Int(g) = answer(&f, r) {
+        extend(width(r), signed && !(r is Rep::I1), Rax, R(g))
+    };
+    for &g in REGISTERS.lent.row(), k in 0i32.. {
+        ins(Mov(Q, Gpr::numbered(g), M(At { base: Rbp, disp: -8 -% k *% 16 })))
     };
     ins(Leave);
     ins(Ret)

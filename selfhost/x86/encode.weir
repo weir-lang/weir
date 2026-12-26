@@ -13,15 +13,15 @@ use x86::ins::{Xmm};
 
 pub enum Target: forget copy {
     Place(Mark),
-    // 32 bytes that are these 8 four times.
-    Twice(u64),
+    // 32 bytes that are these 16 twice.
+    Twice(u64, u64),
     // A symbol and the bytes past it.
     Symbol(Sym, i32),
     Called(Sym),
     // The word that holds its address.
     Slot(Sym),
     // No distance: how far past the end of each thread's storage it is.
-    Thread(Sym),
+    Thread(Sym, i32),
 }
 
 // The four bytes at `at` are to be the distance to `to` from `past` bytes after them.
@@ -97,6 +97,29 @@ fn short(k: i32) -> Bool {
     -128 <= k <= 127
 }
 
+// `code` of `to` and the word the `fs` segment starts with, which is its own address: at a constant
+// address, which a base of none says.
+fn thread_end(out: &mut Buf<u8>, code: u8, to: Gpr) -> Option<Hole> with Alloc {
+    let n = to.number();
+    out.push(0x64);
+    out.push(0x48 | n >> 3 << 2);
+    out.push(code);
+    out.push((n & 7) << 3 | 4);
+    out.push(0x25);
+    put_u32_le(out, 0);
+    None
+}
+
+// The bits that say an index is `scale` times as much.
+fn scaled(scale: u8) -> u8 {
+    match scale {
+        1 => 0,
+        2 => 0x40,
+        4 => 0x80,
+        _ => 0xC0,
+    }
+}
+
 // `form` where three bits of the opcode stand for the register.
 fn digit(out: &mut Buf<u8>, o: Op, d: u8, rm: Beside, past: u8) -> Option<Hole> with Alloc {
     form(out, Op { of_byte: false, ..o }, d, rm, past)
@@ -108,9 +131,12 @@ fn form(out: &mut Buf<u8>, o: Op, reg: u8, rm: Beside, past: u8) -> Option<Hole>
         Reg(n) => (0, n),
         Beside::Mem(At { base, .. }) => (0, base.number()),
         Beside::Mem(Addr::Index { base, index, .. }) => (index.number(), base.number()),
-        Beside::Mem(Named(_, _)) | Beside::Mem(Got(_)) => (0, 0),
+        Beside::Mem(ThreadAt { index, .. }) => (index.number(), 0),
+        Beside::Mem(Named(_, _) | Addr::Thread(_, _) | Got(_)) => (0, 0),
     };
     let rex = (if o.wide { 8u8 } else { 0 }) | reg >> 3 << 2 | index >> 3 << 1 | base >> 3;
+    // By the `fs` segment, which starts where the thread's own do end.
+    if rm is Beside::Mem(Addr::Thread(_, _) | ThreadAt { .. }) { out.push(0x64) };
     if let Some(a) = o.of {
         vex(out, o, rex, a)
     } else {
@@ -138,19 +164,24 @@ fn form(out: &mut Buf<u8>, o: Op, reg: u8, rm: Beside, past: u8) -> Option<Hole>
         Beside::Mem(Addr::Index { base, index, scale, disp }) => {
             let low = base.number() & 7;
             out.push(reach(low, disp) | mid | 4);
-            let by: u8 = match scale {
-                1 => 0,
-                2 => 1,
-                4 => 2,
-                _ => 3,
-            };
-            out.push(by << 6 | (index.number() & 7) << 3 | low);
+            out.push(scaled(scale) | (index.number() & 7) << 3 | low);
             distance(out, low, disp);
             None
         },
         Beside::Mem(Named(s, d)) => {
             out.push(mid | 5);
             Some(hole(out, past, Symbol(s, d)))
+        },
+        // At a distance alone, which a base of none says.
+        Beside::Mem(Addr::Thread(s, d)) => {
+            out.push(mid | 4);
+            out.push(0x25);
+            Some(hole(out, past, Target::Thread(s, d)))
+        },
+        Beside::Mem(ThreadAt { of, disp, index, scale }) => {
+            out.push(mid | 4);
+            out.push(scaled(scale) | (index.number() & 7) << 3 | 5);
+            Some(hole(out, past, Target::Thread(of, disp)))
         },
         Beside::Mem(Got(s)) => {
             out.push(mid | 5);
@@ -243,6 +274,20 @@ fn alu_imm(out: &mut Buf<u8>, o: Alu, w: Width, to: Rm, k: i32) -> Option<Hole> 
         return None
     };
     let h = digit(out, sized(w, 0x81, false), d, beside(to), constant_bytes(w));
+    constant(out, w, k);
+    h
+}
+
+fn test_imm(out: &mut Buf<u8>, w: Width, a: Rm, k: i32) -> Option<Hole> with Alloc {
+    if a is R(Rax) {
+        let p = sized(w, 0xA9, false);
+        if p.prefix != 0 { out.push(p.prefix) };
+        if p.wide { out.push(0x48) };
+        out.push(p.code);
+        constant(out, w, k);
+        return None
+    };
+    let h = digit(out, sized(w, 0xF7, false), 0, beside(a), constant_bytes(w));
     constant(out, w, k);
     h
 }
@@ -407,6 +452,7 @@ pub fn encode(out: &mut Buf<u8>, modern: Bool, i: Ins) -> Option<Hole> with Allo
             form(out, sized(w, code, false), from.number(), Beside::Mem(to), 0)
         },
         AluImm(o, w, to, k) => alu_imm(out, o, w, to, k),
+        TestImm(w, a, k) => test_imm(out, w, a, k),
         Ins::Test(w, a, b) => { form(out, sized(w, 0x85, false), b.number(), Reg(a.number()), 0) },
         Mov(w, to, R(from)) => {
             form(out, sized(w, 0x89, false), from.number(), Reg(to.number()), 0)
@@ -458,23 +504,14 @@ pub fn encode(out: &mut Buf<u8>, modern: Bool, i: Ins) -> Option<Hole> with Allo
             ) else { return None };
             Some(Hole { to: Place(m), ..h })
         },
-        ThreadEnd(to) => {
-            // By the `fs` segment, at a constant address, which a base of none says.
-            let n = to.number();
-            out.push(0x64);
-            out.push(0x48 | n >> 3 << 2);
-            out.push(0x8B);
-            out.push((n & 7) << 3 | 4);
-            out.push(0x25);
-            put_u32_le(out, 0);
-            None
-        },
-        LeaThread(to, s) => {
+        ThreadEnd(to) => thread_end(out, 0x8B, to),
+        AddThreadEnd(to) => thread_end(out, 0x03, to),
+        LeaThread(to, s, d) => {
             // As from any distance of 4 bytes.
             let far = Beside::Mem(At { base: to, disp: 0x7FFF_FFFF });
             form(out, sized(Q, 0x8D, false), to.number(), far, 0);
             let at = out.len() -% 4;
-            Some(Hole { at, past: 0, to: Target::Thread(s) })
+            Some(Hole { at, past: 0, to: Target::Thread(s, d) })
         },
         Ins::One(o, w, a) => digit(out, sized(w, 0xF7, false), one_digit(o), beside(a), 0),
         Ins::Mul(w, to, from) => form(out, sized(w, 0xAF, true), to.number(), beside(from), 0),
@@ -493,7 +530,11 @@ pub fn encode(out: &mut Buf<u8>, modern: Bool, i: Ins) -> Option<Hole> with Allo
             out.push(k);
             h
         },
+        HasBit(w, a, k) => form(out, sized_far(w, 0xA3), k.number(), Reg(a.number()), 0),
         LowBit(w, to, from) => form(out, sized_far(w, 0xBC), to.number(), beside(from), 0),
+        LowOne(w, to, from) => {
+            form(out, Op { prefix: 0xF3, ..sized_far(w, 0xBC) }, to.number(), beside(from), 0)
+        },
         HighBit(w, to, from) => form(out, sized_far(w, 0xBD), to.number(), beside(from), 0),
         Count(o, w, to, from) => {
             let code = match o {
@@ -597,13 +638,18 @@ pub fn encode(out: &mut Buf<u8>, modern: Bool, i: Ins) -> Option<Hole> with Allo
             let o = Op { lock: true, ..sized(w, 0xB1, true) };
             form(out, o, g.number(), Beside::Mem(m), 0)
         },
+        LockTo(o, w, m, g) => {
+            let code = o.ordinal().wrap::<u8>() << 3 | 1;
+            let o = Op { lock: true, ..sized(w, code, false) };
+            form(out, o, g.number(), Beside::Mem(m), 0)
+        },
         AddTo(w, m, g) => {
             let o = Op { lock: true, ..sized(w, 0xC1, true) };
             form(out, o, g.number(), Beside::Mem(m), 0)
         },
         SwapTo(w, m, g) => form(out, sized(w, 0x87, false), g.number(), Beside::Mem(m), 0),
         Ins::Fence => {
-            out.extend_from_slice(b"\x0F\xAE\xF0");
+            out.extend_from_slice(b"\xF0\x83\x4C\x24\xC0\x00");
             None
         },
         Ins::Prefetch(m) => digit(out, far(0, 0x18), 1, Beside::Mem(m), 0),
@@ -693,6 +739,7 @@ pub fn encode(out: &mut Buf<u8>, modern: Bool, i: Ins) -> Option<Hole> with Allo
         },
         WholeOf(to, n) => twice(out, far(0, 0x10), to.0, n),
         PackedOf(o, to, n) => twice(out, packed_op(o), to.0, n),
+        PackedOfTwo(o, to, a, b) => repeated(out, packed_op(o), to.0, a, b),
     }
 }
 
@@ -807,9 +854,13 @@ fn picked(out: &mut Buf<u8>, o: Op, to: Xmm, from: Beside, k: u8) -> Option<Hole
 
 // `o` of the register `reg` and the bytes that are `n` again and again.
 fn twice(out: &mut Buf<u8>, o: Op, reg: u8, n: u64) -> Option<Hole> with Alloc {
+    repeated(out, o, reg, n, n)
+}
+
+fn repeated(out: &mut Buf<u8>, o: Op, reg: u8, a: u64, b: u64) -> Option<Hole> with Alloc {
     // As from a symbol's address, whose number does not matter.
     let h = form(out, o, reg, Beside::Mem(Named(Sym(0), 0)), 0)?;
-    Some(Hole { to: Twice(n), ..h })
+    Some(Hole { to: Twice(a, b), ..h })
 }
 
 fn sized_far(w: Width, code: u8) -> Op {

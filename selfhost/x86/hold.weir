@@ -1,11 +1,12 @@
 // Between the values of the mid-level code and the registers and memory they are in: the function
 // being written, its frame, and how a value is read and written.
 //
-// `Rax`, `Rcx`, `Rdx`, `R11` and the first eight floats hold no value from one instruction to the
-// next: each instruction uses them as it likes. What is above a value's own bits in its register
+// `Rax`, `Rcx`, `R11` and the first eight floats hold no value from one instruction to the next: each
+// instruction uses them as it likes, and `Rdx` those that `x86::scan` says do, which no value in it
+// lives over. What is above a value's own bits in its register
 // or its 8 bytes of frame says nothing.
 use native::cpu::{Feature};
-use native::mir::{Fun, Mir, Reg, Rep, Rt, Val};
+use native::mir::{Fun, Mir, Reg, Rep, Rt, Val, bytes};
 use machine::object::{Mark, Sym};
 use machine::place::{Plan};
 use machine::program::{Names, Outer};
@@ -18,7 +19,7 @@ use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, Real, Rm, Shift, Vex, Width, Xm, 
 // The function being written.
 pub struct Cx: copy {
     pub m: &Mir,
-    pub f: Fun,
+    pub f: &Fun,
     pub plan: &Plan,
     // The instruction being written, counted from 1; 0 as the function starts.
     pub at: u32 = 0,
@@ -108,6 +109,25 @@ pub fn copy(to: Gpr, from: Gpr) with Asm {
     if to != from { ins(Mov(Q, to, R(from))) }
 }
 
+// The address `a` in `to`.
+pub fn lea(to: Gpr, a: Addr) with Asm {
+    match a {
+        Addr::Thread(s, d) => {
+            ins(ThreadEnd(to));
+            ins(LeaThread(to, s, d))
+        },
+        ThreadAt { of, disp, index, scale } => {
+            copy(to, index);
+            if scale != 1 {
+                ins(ShiftImm(Shift::Shl, Q, R(to), scale.trailing_zeros().wrap::<u8>()))
+            };
+            ins(AddThreadEnd(to));
+            ins(LeaThread(to, of, disp))
+        },
+        _ => ins(Lea(to, a)),
+    }
+}
+
 // One half of a view: in a register or on the frame, or what `Cx::load` makes of a constant or an
 // address.
 pub enum Half: forget copy {
@@ -194,6 +214,21 @@ impl Cx {
         home(self.plan.home_at(v, self.at))
     }
 
+    // The first 16 bytes of the vector `v`, where it is a constant's.
+    pub fn known(self, v: Val) -> Option<[u8; 16]> with Panic {
+        let InMemory(p) = self.placed(v) else { return None };
+        let (g, from) = self.plan.constant_at(self.m, p)?;
+        let out = [0u8; 16];
+        for h in self.m.globals.at(g).value?.of(&self.m.held) {
+            let Val::Bits(n) = h.val else { return None };
+            for k in 0..bytes(h.rep) {
+                let at = h.at +% k -% from;
+                if at < 16 { out[at.wrap::<usize>()] = (n >> (8 * (k & 7))).wrap::<u8>() }
+            }
+        }
+        Some(out)
+    }
+
     // Where `v` is here: what is on the frame and in a register is there or on the frame alone.
     pub fn home(self, v: Val) -> Home<Gpr, Xmm> with Asm, Panic {
         match self.placed(v) {
@@ -232,11 +267,11 @@ impl Cx {
     }
 
     // Copies the `n` bytes a register of floats holds of a value between it and memory: 8 where they
-    // are fewer than 16.
+    // are fewer than 16, but for one float of 4.
     pub fn read_all(self, x: Xmm, m: Addr, n: u32) with Asm {
         ins(
             if n < 16 {
-                FMov(Double, x, F(m))
+                FMov(if n == 4 { Single } else { Double }, x, F(m))
             } else if self.f.features.has(Feature::Avx2) {
                 Avx(n == 32, x, x, Vex::Copy(F(m)))
             } else {
@@ -291,13 +326,11 @@ impl Cx {
         let home = self.placed(to);
         if self.homed(v) {
             let was = self.placed(v);
-            if let (Some(a), Some(b)) = (framed(home), framed(was)) {
-                if a == b {
-                    // It is there already, if in no register but the one that both have.
-                    let h = held();
-                    hold(Held { regs: h.regs & !(registers(home) & !registers(was)), ..h });
-                    return
-                }
+            if let (Some(a), Some(b)) = (framed(home), framed(was)) && a == b {
+                // It is there already, if in no register but the one that both have.
+                let h = held();
+                hold(Held { regs: h.regs & !(registers(home) & !registers(was)), ..h });
+                return
             }
         };
         match home {
@@ -349,6 +382,9 @@ impl Cx {
             // Past the length the text's bytes start.
             Val::Text(t) => return Named(self.names.text(t), 8),
             Val::Global(g) => return Named(self.names.global(g), 0),
+            Val::Cell(g) => if let Own(s) = self.imports[usize::from(g.0)] {
+                return Addr::Thread(s, 0)
+            },
             Val::Reg(_) | Val::Param(_) | Val::Slot(_) => match self.fresh(v) {
                 InGpr(g) => return At { base: g, disp: 0 },
                 Past(u, k) => return self.at(u, by).plus(k),
@@ -364,6 +400,11 @@ impl Cx {
     // The memory `scale` times `k` past the address `p`, by way of `by` where one is in no register.
     fn indexed(self, p: Val, k: Val, scale: u8, by: Gpr) -> Addr with Asm, Panic {
         let index = self.read(k, Q, by);
+        if let (Val::Cell(g), disp) = self.beneath(p) {
+            if let Own(of) = self.imports[usize::from(g.0)] {
+                return ThreadAt { of, disp, index, scale }
+            }
+        };
         match self.base(p) {
             Some((base, disp)) => Addr::Index { base, index, scale, disp },
             None if index != by => {
@@ -416,13 +457,18 @@ impl Cx {
             Val::Real(n) => imm(to, real_bits(n, if w == D { Single } else { Double })),
             Val::Fun(f) => ins(Lea(to, Named(self.names.fun(f), 0))),
             Val::Runtime(g) => ins(Mov(Q, to, M(Got(self.runtime(g))))),
+            Val::Cell(g) => match self.imports[usize::from(g.0)] {
+                Own(s) => lea(to, Addr::Thread(s, 0)),
+                Whole(s) => ins(Mov(Q, to, M(Got(s)))),
+                _ => Panic.panic("a call is no storage"),
+            },
             Val::Undef => (),
             Val::Text(_) | Val::Global(_) => ins(Lea(to, self.at(v, to))),
             Val::Slot(_) if !self.homed(v) => ins(Lea(to, self.at(v, to))),
             Val::Reg(_) | Val::Param(_) | Val::Slot(_) => match self.home(v) {
                 InGpr(g) => copy(to, g),
                 OnFrame(at) => ins(Mov(wide(w), to, M(self.frame(at)))),
-                Past(_, _) | Indexed(_, _, _) => ins(Lea(to, self.at(v, to))),
+                Past(_, _) | Indexed(_, _, _) => lea(to, self.at(v, to)),
                 InMemory(p) => {
                     let m = M(self.at(p, to));
                     ins(if w is B | W { MovZero(w, to, m) } else { Mov(w, to, m) })
@@ -444,7 +490,7 @@ impl Cx {
 
     // `v` in a register: its own, or `by`.
     pub fn read(self, v: Val, w: Width, by: Gpr) -> Gpr with Asm, Panic {
-        if self.homed(v) { if let InGpr(g) = self.fresh(v) { return g } };
+        if self.homed(v) && let InGpr(g) = self.fresh(v) { return g };
         self.load(v, w, by);
         by
     }
@@ -713,7 +759,7 @@ impl Cx {
 
     // `v` in a register: its own, or `by`.
     pub fn read_real(self, v: Val, r: Real, by: Xmm) -> Xmm with Asm, Panic {
-        if self.homed(v) { if let InReal(x) = self.fresh(v) { return x } };
+        if self.homed(v) && let InReal(x) = self.fresh(v) { return x };
         match self.either_real(v, r, by) {
             X(x) => x,
             F(m) => {

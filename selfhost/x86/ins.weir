@@ -79,6 +79,10 @@ pub enum Addr: forget copy {
     // `scale` is 1, 2, 4 or 8, and `index` is not `Rsp`.
     Index { base: Gpr, index: Gpr, scale: u8, disp: i32 },
     Named(Sym, i32),
+    // So many bytes past what each thread has of the symbol's.
+    Thread(Sym, i32),
+    // The same, and `scale` times `index` past it.
+    ThreadAt { of: Sym, disp: i32, index: Gpr, scale: u8 },
     // The word that holds the address of a symbol another file may define.
     Got(Sym),
 }
@@ -89,7 +93,8 @@ impl Addr {
         match self {
             At { base, .. } => base == g,
             Addr::Index { base, index, .. } => base == g || index == g,
-            Named(_, _) | Got(_) => false,
+            ThreadAt { index, .. } => index == g,
+            Named(_, _) | Addr::Thread(_, _) | Got(_) => false,
         }
     }
 
@@ -104,6 +109,8 @@ impl Addr {
                 disp: disp +% k,
             },
             Named(s, d) => Named(s, d +% k),
+            Addr::Thread(s, d) => Addr::Thread(s, d +% k),
+            ThreadAt { of, disp, index, scale } => ThreadAt { of, disp: disp +% k, index, scale },
             Got(s) => Got(s),
         }
     }
@@ -286,6 +293,8 @@ pub enum Ins: forget copy {
     Alu(Alu, Width, Gpr, Rm),
     AluTo(Alu, Width, Addr, Gpr),
     AluImm(Alu, Width, Rm, i32),
+    // The flags of the two's `And`, which goes nowhere.
+    TestImm(Width, Rm, i32),
     Test(Width, Gpr, Gpr),
     // A register from a register or memory, memory from a register or a constant.
     Mov(Width, Gpr, Rm),
@@ -301,7 +310,8 @@ pub enum Ins: forget copy {
     LeaMark(Gpr, Mark),
     // The thread's register, which ends its own storage, and a symbol there past that in `to`.
     ThreadEnd(Gpr),
-    LeaThread(Gpr, Sym),
+    LeaThread(Gpr, Sym, i32),
+    AddThreadEnd(Gpr),
     One(One, Width, Rm),
     Mul(Width, Gpr, Rm),
     MulImm(Width, Gpr, Rm, i32),
@@ -310,6 +320,10 @@ pub enum Ins: forget copy {
     ShiftImm(Shift, Width, Rm, u8),
     // The lowest and the highest bit set; of zero, nothing but the flag `Equal`.
     LowBit(Width, Gpr, Rm),
+    // Whether the first has the bit of the second's number set, modulo its width, by the flag `Below`.
+    HasBit(Width, Gpr, Gpr),
+    // The same of a number that has one, which is `tzcnt` where the CPU has that: soon done.
+    LowOne(Width, Gpr, Rm),
     HighBit(Width, Gpr, Rm),
     // How many bits are set, how many above the highest are not, how many below the lowest: of zero,
     // each of the last two the width.
@@ -342,8 +356,13 @@ pub enum Ins: forget copy {
     CallTo(Rm),
     // Each locked. `Rax` holds what the memory is to hold, then what it held.
     TradeTo(Width, Addr, Gpr),
+    // The memory by the register, which stays.
+    LockTo(Alu, Width, Addr, Gpr),
     AddTo(Width, Addr, Gpr),
     SwapTo(Width, Addr, Gpr),
+    // What comes to memory before it is there for all before what comes after: any locked instruction
+    // does so, and one that changes nothing costs a third of `mfence`. It is where no other value is
+    // waited for, and leaves other flags.
     Fence,
     Prefetch(Addr),
     // A float from memory clears the rest of the register.
@@ -381,6 +400,8 @@ pub enum Ins: forget copy {
     // 16 bytes of the function's own, the constant's 8 twice, aligned.
     WholeOf(Xmm, u64),
     PackedOf(Packed, Xmm, u64),
+    // Of two that differ.
+    PackedOfTwo(Packed, Xmm, u64, u64),
     // AVX's forms, for a function compiled with `Avx2`: the first register made of the second, which
     // keeps its value; on 16 bytes with zeros above, or, where the first says so, on 32, each half
     // apart where the operation is of a whole register.
@@ -438,6 +459,11 @@ pub effect Asm {
     // A place yet to be bound, and its binding to the next instruction.
     fn mark() -> Mark;
     fn bind(m: Mark);
+    // What is written next is a loop's, and best read from the start of a line.
+    fn head();
+    // Whether code can be written past the function's end; then whether what is next is.
+    fn parts() -> Bool;
+    fn aside(is: Bool);
     // What is written next is from the source's place of this number.
     fn from(place: u32);
     // What is written next is the code of the function's next instruction, for one told of where its
@@ -546,7 +572,7 @@ impl Gpr {
     }
 
     pub fn numbered(n: u8) -> Gpr {
-        GPRS[usize::from(n & 15)]
+        GPRS[n & 15]
     }
 }
 
@@ -578,6 +604,10 @@ impl Display for Addr {
             At { base, disp } => f"[{base}{disp:+}]".fmt(),
             Addr::Index { base, index, scale, disp } => f"[{base}+{scale}*{index}{disp:+}]".fmt(),
             Named(s, d) => f"[rip+{s}{d:+}]".fmt(),
+            Addr::Thread(s, d) => f"fs:[{s}@TPOFF{d:+}]".fmt(),
+            ThreadAt { of, disp, index, scale } => {
+                f"fs:[{scale}*{index}+{of}@TPOFF{disp:+}]".fmt()
+            },
             Got(s) => f"[rip+{s}@GOTPCREL]".fmt(),
         }
     }
@@ -888,6 +918,7 @@ impl Display for Ins {
             Ins::Alu(o, w, to, from) => f"{o} {Part(w, to)}, {Either(w, from)}".fmt(),
             AluTo(o, w, to, from) => f"{o} {Sized(w.bytes(), to)}, {Part(w, from)}".fmt(),
             AluImm(o, w, to, k) => f"{o} {Either(w, to)}, {k}".fmt(),
+            TestImm(w, a, k) => f"test {Either(w, a)}, {k}".fmt(),
             Ins::Test(w, a, b) => f"test {Part(w, a)}, {Part(w, b)}".fmt(),
             Mov(w, to, from) => f"mov {Part(w, to)}, {Either(w, from)}".fmt(),
             MovTo(w, to, from) => f"mov {Sized(w.bytes(), to)}, {Part(w, from)}".fmt(),
@@ -905,13 +936,16 @@ impl Display for Ins {
             Lea(to, m) => f"lea {to}, {m}".fmt(),
             LeaMark(to, m) => f"lea {to}, [rip+{m}]".fmt(),
             ThreadEnd(to) => f"mov {to}, qword ptr fs:[0]".fmt(),
-            LeaThread(to, s) => f"lea {to}, [{to}+{s}@TPOFF]".fmt(),
+            AddThreadEnd(to) => f"add {to}, qword ptr fs:[0]".fmt(),
+            LeaThread(to, s, d) => f"lea {to}, [{to}+{s}@TPOFF{d:+}]".fmt(),
             Ins::One(o, w, a) => f"{o} {Either(w, a)}".fmt(),
             Ins::Mul(w, to, from) => f"imul {Part(w, to)}, {Either(w, from)}".fmt(),
             MulImm(w, to, from, k) => f"imul {Part(w, to)}, {Either(w, from)}, {k}".fmt(),
             Ins::Shift(o, w, a) => f"{o} {Either(w, a)}, cl".fmt(),
             ShiftImm(o, w, a, k) => f"{o} {Either(w, a)}, {k}".fmt(),
+            HasBit(w, a, k) => f"bt {Part(w, a)}, {Part(w, k)}".fmt(),
             LowBit(w, to, from) => f"bsf {Part(w, to)}, {Either(w, from)}".fmt(),
+            LowOne(w, to, from) => f"tzcnt {Part(w, to)}, {Either(w, from)}".fmt(),
             HighBit(w, to, from) => f"bsr {Part(w, to)}, {Either(w, from)}".fmt(),
             Count(o, w, to, from) => f"{o} {Part(w, to)}, {Either(w, from)}".fmt(),
             ShiftBy(o, w, to, from, by) => {
@@ -938,9 +972,10 @@ impl Display for Ins {
             Ins::Call(s) => f"call {s}".fmt(),
             CallTo(a) => f"call {Either(Q, a)}".fmt(),
             TradeTo(w, m, g) => f"lock cmpxchg {Sized(w.bytes(), m)}, {Part(w, g)}".fmt(),
+            LockTo(o, w, m, g) => f"lock {o} {Sized(w.bytes(), m)}, {Part(w, g)}".fmt(),
             AddTo(w, m, g) => f"lock xadd {Sized(w.bytes(), m)}, {Part(w, g)}".fmt(),
             SwapTo(w, m, g) => f"xchg {Sized(w.bytes(), m)}, {Part(w, g)}".fmt(),
-            Ins::Fence => put_str("mfence"),
+            Ins::Fence => put_str("lock or dword ptr [rsp - 64], 0"),
             Ins::Prefetch(m) => f"prefetcht0 {Sized(1, m)}".fmt(),
             FMov(_, to, X(from)) => f"movaps {to}, {from}".fmt(),
             FMov(r, to, from) => f"mov{r.suffix()} {to}, {EitherX(r.bytes(), from)}".fmt(),
@@ -983,6 +1018,7 @@ impl Display for Ins {
             ZeroUpper => put_str("vzeroupper"),
             WholeOf(to, n) => f"movups {to}, xmmword ptr [{n:#x}]".fmt(),
             PackedOf(o, to, n) => f"{o} {to}, xmmword ptr [{n:#x}]".fmt(),
+            PackedOfTwo(o, to, a, b) => f"{o} {to}, xmmword ptr [{a:#x}, {b:#x}]".fmt(),
         }
     }
 }
