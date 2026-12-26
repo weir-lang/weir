@@ -1,0 +1,63 @@
+# What a real device answers where the simulated one cannot say it: a disk that is full when a file is
+# closed, a peer that is gone, the clock on the wall.
+-- replaces tests/native.rs close_answers_sync_error_real_backends
+-- replaces tests/native.rs write_to_closed_socket_real_backends
+-- replaces tests/native.rs realtime_real_backends
+-- replaces tests/native.rs closed_stdout_ends_by_sigpipe_only_when_output_is_lost
+-- replaces tests/native.rs durable_record_limit_real_backends
+-- copy tests/native/dev_full.w dev_full.w
+-- copy tests/native/write_closed_socket.w write_closed_socket.w.in
+-- copy tests/native/durable_record_limit.weir durable_record_limit.weir
+-- file clock.w
+fn main[sy: Sys]() -> Int { sys_run[sy](op_realtime()) }
+-- file seven.w
+fn main() -> Int { 7 }
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+# Below the ports the system gives out, one of which another connection may hold.
+port=$((20000 + $$ % 12000))
+put() { for f in *.in; do sed "s/$1/$2/" $f > ${f%.in}; done; }
+export WEIR_RT=--report
+put 8083 $port
+for p in dev_full.w write_closed_socket.w clock.w seven.w durable_record_limit.weir; do weir build -O -o ${p%.*} $p; done
+WEIR_DEVICE=sim ./clock
+top=$PWD
+for d in uring epoll
+do
+    export WEIR_DEVICE=$d
+    (cd /dev && "$top"/dev_full)
+    ./write_closed_socket | sed 's/value .*/value/'
+    a=$(date +%s)
+    v=$(./clock | sed -n 's/^outcome: value \(.*\)[0-9]\{9\}$/\1/p')
+    [ $((a - 1)) -le "$v" ] && [ "$v" -le $(($(date +%s) + 1)) ] && echo now
+    mkdir j
+    (cd j && ../durable_record_limit; stat -c '%n %s' *)
+    rm -r j
+done
+(sleep 0.2; WEIR_DEVICE=sim exec ./seven) | :
+echo ${PIPESTATUS[0]}
+(sleep 0.2; WEIR_RT= WEIR_DEVICE=sim exec ./seven) | :
+echo ${PIPESTATUS[0]}
+-- run bash go.sh
+-- out
+outcome: value 1000000000000000000
+trace: 
+outcome: value 28222822
+trace: 
+outcome: value
+trace: 
+now
+outcome: halt "durable: a record over MAX_RECORD (16 MiB) cannot be journaled" at 20:13
+trace: 16 MiB replays, fatal:durable: a record over MAX_RECORD (16 MiB) cannot be journaled
+journal-18446744073709551615 24
+outcome: value 28222822
+trace: 
+outcome: value
+trace: 
+now
+outcome: halt "durable: a record over MAX_RECORD (16 MiB) cannot be journaled" at 20:13
+trace: 16 MiB replays, fatal:durable: a record over MAX_RECORD (16 MiB) cannot be journaled
+journal-18446744073709551615 24
+141
+0

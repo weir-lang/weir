@@ -10,7 +10,8 @@
 | native code | an assembler and linker of its own, for x86-64 and A64; LLVM IR for clang; WebAssembly | LLVM IR for clang |
 | the runtime a native program is linked with | yes, for Linux on x86-64 and aarch64 (`selfhost/rt/`), with no libc | C (`src/native/rt.c`, `rt_dev.c`), on every platform |
 | std | `std/`, one copy that both read | |
-| the Lean model, the generators, the fuzzers, the test suites | no | Lean, Rust and Python |
+| the generators and the fuzzers | `selfhost/fuzz.weir`: edits of the corpora, programs by productions, neutral rewrites | yes, Rust and Python |
+| the Lean model, the test suites | no | Lean, Rust and Python |
 
 ## It makes itself
 
@@ -112,7 +113,7 @@ rt: linked into each program         tool, lsp: the commands and the editor's se
 | `interp/` | runs Core W under every monitor, on one path or all | `program.weir`, `explore.weir` | 28,600 |
 | `native/` | Core W to the mid-level code `Mir`, and that to LLVM IR | `program.weir`, `mir.weir` | 27,700 |
 | `opt/` | makes `Mir` shorter and faster | `program.weir` | 7,500 |
-| `machine/` | what is of no machine's instructions: a home for each value, ELF objects, the linker, debug lines, a program from `Mir` | `build.weir`, `program.weir`, `link.weir` | 5,700 |
+| `machine/` | what is of no machine's instructions: a home for each value, ELF objects, the linker, debug lines, a program from `Mir` | `build.weir`, `program.weir`, `link.weir` | 7,600 |
 | `x86/` | `Mir` to x86-64's instructions | `program.weir`, `select.weir` | 6,300 |
 | `arm64/` | `Mir` to A64's | `program.weir`, `select.weir` | 5,600 |
 | `wasm/` | `Mir` and the runtime to one WebAssembly module | `module.weir` | 6,900 |
@@ -131,6 +132,16 @@ The seams, for changing one part without the others:
 - **The commands see one effect, `Toolchain`** (`tool/toolchain.weir`), so they are checked and tested without a compiler behind them.
 - **What comes out does not depend on how many threads made it** (`many.weir`): work is cut into parts and taken back in the order of the work. `weir2` and `weir3` would differ otherwise.
 
+## A check again
+
+`weir check`, `build`, `run` and `test` keep what a check read and said, and what each module of an accepted program shows to the others (`tool/verdict.weir`; F-Verdicts in [state-machines.md](state-machines.md)).
+
+- **Nothing it read has changed**: what it said is said again. For `selfhost/weir.weir` that is 0.03 s of CPU, where a whole check takes 140.
+- **Texts have changed**: the modules that the change may matter to are judged in one run, the others stand by what they were judged to be. A body matters to its module and, where its `.iface` entry changes, to those that name the function; a signature, a type, a `const` or a handler's clause matters to every module that uses the file.
+- **Anything else**, or something wrong outside the edited modules: the whole program is judged.
+
+`WEIR_CHECK_CACHE=0` keeps and reads nothing. `WEIR_CHECK_CACHE=verify` judges the whole program beside each reuse and halts where they differ; a change to `check/` or `elab/` that makes one module's judgement ask something new of another has to come with it in `tool/exposed.weir` or `tool/edited.weir`, and that is how it is found.
+
 ## How each part is judged
 
 Each part has a suite that holds it to the Rust one. `just selfhost` runs all of them, `just selfhost <suite>…` the ones you name. A landing that changes `selfhost/` or one of these suites runs them: whole, but for `selfhost_run`, `selfhost_native`, `selfhost_tool` and the tests of `selfhost_programs`, which take every twentieth case, another twentieth each landing. `just background` runs all of them whole, on master. A suite pins what agrees, in a constant that only rises or a list that only shrinks, so today's number is in the file named here. A sample only notes a line of such a list that agrees by now; the whole run fails on it.
@@ -140,8 +151,10 @@ Each part has a suite that holds it to the Rust one. `just selfhost` runs all of
 | Core W's reader and printer | `selfhost` | the text `weir elaborate` prints, over every corpus file; the errors | `selfhost/roundtrip.known`, the files that differ |
 | surface reader, `weir fmt` | `selfhost_fmt` | tokens, tree, errors and layout of every tracked `.weir` file | none may differ |
 | elaborator | `selfhost_elab` | the Core W of `selfhost/`, `examples/` and the surface accept cases | none may differ |
-| checker | `selfhost_check` | the rule and line of each fault of the reject cases; nothing told of an accept case; the same of small mutants of the accept cases | `tests/selfhost_check/known`, what the two say apart; `EXTRA`, those with a reason, and `MUTANTS` in tests/selfhost_check.rs |
+| checker | `selfhost_check` | the rule and line of each fault of the reject cases; nothing told of an accept case; the same of small mutants of the accept cases | `tests/selfhost_check/known`, what the two say apart; `MUTANTS` in tests/selfhost_check.rs |
 | interpreter | `selfhost_run` | what `weir run` and `weir explore` print, on every path of every corpus case | `selfhost/run.known`, the cases that differ |
+| native backend, x86-64, optimiser, runtime | `gate --only native` (selfhost/gate.weir) | each accept program at `-O0` and `-O`, on threads, on the interpreter's own paths: output, exit, allocations, leaks | 5,110 checks, 41 skipped, none may fail |
+| built programs on real devices, under signals, limits and C | `gate --only cases native/` | what each file of tests/cases/native says | none may fail |
 | native backend, LLVM | `selfhost_native` | output, exit status and allocations of each program compiled | `COMPILED` and `COMPILED_WHOLE` in tests/selfhost_native.rs |
 | x86-64 backend, linker | `selfhost_x86` | the same without LLVM; the bytes of each instruction are `llvm-mc`'s | `COMPILED` in tests/selfhost_x86.rs |
 | A64 backend | none: by hand, under qemu-user | the words of each instruction are `llvm-mc`'s (`selfhost/encodings_arm64.weir`); random `Mir` programs against the model (`selfhost/drawn_arm64.weir`); the accept cases as `weir run` has them | 2,486 of 2,492 Core W programs and 1,122 of 1,124 surface ones that this toolchain compiles; the others call functions that only C's library has |
@@ -185,10 +198,40 @@ just bootstrap                                             # after a change to e
 - **Where a `weir` reads std from**: `$WEIR_ROOT`, else out of itself where it was packed, else the tree it lies in. Working on `std/` or `selfhost/rt/`, set `WEIR_ROOT` to your tree.
 - **`just by=self quick`**, `rebless` and `lint` (or `WEIR_BY=self` in your shell) do what those recipes do with `target/selfhost/weir`, and with no cargo and no clang. They name at the end what still needs the Rust crate and is not done.
 
+## What `weir build` makes
+
+A program that calls no function of C's is linked with nothing but the runtime in `selfhost/rt/`: a static file that asks for no loader. One that calls some, or names a library (`--link-lib`), is linked with C's library, which then starts it, and whose heap and threads the runtime uses. Both lie wherever the system puts them (PIE), and what holds an address is read-only once it runs. A library is a shared one or an archive, looked for where distributions keep theirs and where `LIBRARY_PATH` says. The linker takes C's and C++'s objects: archives, sections that are there once, thread storage, constructors, exceptions, functions that pick their code as the program starts (IFUNC). What a C compiler's code calls of its own compiler it takes from the newest `libgcc.a` under `/usr/lib/gcc`.
+
+| flag | what it does here |
+|---|---|
+| none, `-O0` | the instructions as lowered, each function's calls resolved in place: the fastest to build |
+| `-O1`, `-O2`, `-O` | the optimiser in `selfhost/opt/`. What nothing reaches is left out, and functions and constants that are alike are there once |
+| `-O3` | as `-O`, taking in functions up to three times as large: 5 to 12% fewer instructions on some programs, up to 35% more on one, 8% larger |
+| `-Os`, `-Oz` | the same as each other: only what is no longer than its call is taken in, the runtime too is made so, and no function is aligned |
+| `--target-cpu`, `--target-feature` | clang's names. What the program takes for granted is the whole set of `Sse42`, `Avx2`, `Bmi2` or `Avx512` (`Cpu` answers `true` without asking), or nothing: a part of a set is no use to it. The runtime is made for the baseline |
+
+## What still asks for Rust
+
+`just by=self <recipe>`, or `WEIR_BY=self` in your shell, has a recipe use `target/selfhost/weir`. This is what then remains, and what each waits for:
+
+| what | who runs it | what it is for, and what takes its place |
+|---|---|---|
+| `cargo test` over the cases | `just quick`, `check`, `handoff`, `land`, `background`, CI | whether every case has the verdict its header states. `selfhost/gate.weir` judges the same cases; `just by=self quick` runs it, the other recipes do not yet |
+| the generators and mutators of programs | `just gen`, `mutate`, `mutate-set`, `model-gen-diff`, `model-frag-diff`, `fuzz`, `fuzz-smoke` | programs nobody wrote. `selfhost/fuzz.weir` makes some and no recipe runs it yet; AFL's search by coverage has nothing in its place |
+| mutants of `src/` | `just mutants`, `mutants-diff`, `mutants-owed`, `weir-mutants` | which line of the Rust checker no case holds. `selfhost/mutants.weir` asks that of the self-hosted one |
+| clippy, `just stable`, `just coverage`, `just metrics --compile`, `tests/selfhost*.rs` | `just lint`, `check`, `selfhost`, `land`, CI | the Rust crate itself, and the self-hosted parts against it: they go where it goes |
+| `src/stdlib/checked.txt`, docs/corpus.md, docs/rule-examples.md, the goldens of tests/cli | `just rebless` | files written by the Rust checker or its suites |
+| the tables of std::bytes for reading floats | `cargo test --test floats` | powers of five, and cases from Rust's `str::parse` |
+| clang | `weir bind`; `weir build --remarks`, `--tsan`; `just bootstrap rust`, `diverse` | C's headers read as C reads them, LLVM's remarks, a race detector, and the first `weir` where there is none |
+| macOS and Windows | the release, CI | the self-hosted compiler makes programs for Linux alone |
+
+With no Rust and no clang: `just bootstrap`, `install-self`, `release-self`, `unicode`, `matrices`, `matrices-diff` and `scripts/seed.sh`; with Lean too, `model`, `model-diff`, `model-matrices-diff` and `certify`.
+
 ## What it cannot do yet
 
+- **Undo what an older one compiled.** From commit b8ac35ad6 until landing 26 `weir build -O` and `-Os` of the self-hosted `weir` could give a wrong answer: for a chain of comparisons, for a loop entered in its middle, and for short loops of a task that yields in them, 14 in 1,000 functions drawn for that shape. Programs built so are to be built again; without `-O`, and by the Rust `weir`, they are right.
 - **Say that a program is accepted.** Its checker misses faults that `weir check` finds, and now and then reports one that is not there. `just selfhost selfhost_check` holds both to `tests/selfhost_check/known`.
 - **Make native code without clang for anything but Linux on x86-64 and aarch64.** `weir build --target aarch64-linux` makes a static program from either; what it was made on is the default. aarch64 is judged under qemu-user, not on a machine.
-- **`weir build -O3`, `-Os`, `-Oz`, a CPU's features, `--remarks`, `--tsan` or `--link-lib` without clang.** They go through LLVM. `-O1`, `-O2` and `-O` are the self-hosted optimiser's (`selfhost/opt/`), which needs no clang. What `-O3` still gives, on `wgrep` counting a pattern over this tree: 109 M instructions and 78 ms, where `-O` takes 384 M and 124 ms and no `-O` 935 M and 252 ms. What it costs: clang 23.1 or newer, and 24 s of CPU for the build where `-O` takes 5. Others lose less: `weir fmt` of one module runs 63 M instructions at `-O`, 55 M at clang's `-O2`.
+- **`weir build --remarks` or `--tsan` without clang.** `--remarks` prints what LLVM did, so it has nothing to say of another optimiser. `--tsan` needs a runtime that keeps each thread's clock and what last touched each word. Every other flag is this toolchain's own ("What `weir build` makes", above).
 - **Everything `weir` can.** `weir explore --conform`, `weir query residual` and a few forms are refused by name (`not in this toolchain yet`) and not answered. The lines that differ are in tests/selfhost_tool.d/known.
 - **Run on macOS.** A program is made for Linux; the Rust `weir` is the one for a Mac.

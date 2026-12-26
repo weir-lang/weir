@@ -138,7 +138,7 @@ Checks the program, then interprets it on its default path and prints the run's 
 | `-- args..` | the program's arguments |
 
 Exit: 0 a value, 1 diagnostics, 2 a usage error, 3 a violation, 4 inconclusive, 5 ill-formed, 9 a halt or an unwind, `n` for `exit n`.
-The program's standard output is captured and printed with the report after the run, so the program's `try_write` never fails; when printing the report fails, a run that would exit 0 ends by SIGPIPE for a pipe nobody reads (a shell's 141), else exits 9 after `weir: standard output: <error>` on stderr, and any other status stands (decision 14690).
+The program's standard output is captured and printed with the report after the run, so the program's `try_write` never fails; when printing the report fails, a run that would exit 0 ends by SIGPIPE for a pipe nobody reads (a shell's 141), else exits 9 after `halt "standard output: <error>"` on stderr, and any other status stands (decision 14690).
 
 ```sh
 weir run examples/wc.weir -- README.md
@@ -330,7 +330,7 @@ usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--format human|short] <file.w|file.weir>
 ```
 
-Checks the program and compiles it, inside the native slice, to a native binary through clang.
+Checks the program and compiles it, inside the native slice, to a native binary through clang. The `weir` written in Weir makes it without clang, on Linux, but for `--remarks` and `--tsan`: what each flag does there is in docs/selfhosting.md "What `weir build` makes".
 
 | Option | Effect |
 |---|---|
@@ -589,7 +589,7 @@ usage: weir query type|row|envelope|summary|interface|residual|callers
                   <item|line:col> [--format human|short] <file.w|file.weir>
 ```
 
-Prints one fact of the check about an item or a position; its one option is the layout of the diagnostics of a program it refuses. It loads the whole of std, every module and every item (surface.md §11 "What a program elaborates of std"), as `weir doc` and `weir lsp` do: an answer about a std item, its callers in std included, does not depend on what the program reaches, and a std module read as a header has only the functions its bodies call.
+Prints one fact of the check about an item or a position; its one option is the layout of the diagnostics of a program it refuses. It answers of what the program reaches: a function's `callers` are the program's own calls of it, and an item of std that nothing here reaches is no item.
 
 Exit: 0, 1 diagnostics, 2 an unknown target.
 
@@ -893,6 +893,7 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | `WEIR_HOME` | `weir fetch` and every command that reads dependencies | the dependency cache |
 | `XDG_CACHE_HOME` | `weir check`, `weir build`, `weir fetch`, `weir lsp`, `weir run`, `weir explore`, `weir test` | the caches' parent (default `~/.cache`) |
 | `WEIR_CHECK_CACHE=0` | `weir check`, `weir build`, `weir run`, `weir explore`, `weir test` | reads and keeps no check, IR, object list or test result (below); any other value (`off`) leaves them on; does not disable clang's object reuse |
+| `WEIR_CHECK_CACHE=verify` | the self-hosted `weir check`, `weir build`, `weir run`, `weir test` | judges the whole program beside every check that a kept one would answer, and halts `a kept check differs from a whole one` where they are not alike (selfhosting.md) |
 | `WEIR_TEST_CACHE=0` | `weir test` | reruns interpreted tests even if a result was kept; the check can still be reused |
 | `WEIR_CHECK_THREADS` | every command that checks, `weir lsp` | how many threads a check runs its instance checks on (default: the cpus the process may run on; `1` checks on one). Output is the same at any count: each check a worker ran ahead is kept only where what it read is what the one-thread order reads there, and checked again otherwise; read once |
 | `TMPDIR` | `weir build` | scratch files, and the runtime cache when no home is known |
@@ -973,6 +974,7 @@ exit 9 4211.
 | `scripts/seed.sh <weir> [dir]` | this tree's self-hosted `weir` from an earlier one, with a POSIX shell alone; `SEED_CHECK=0` leaves out its check of its own source |
 | `just lint` | `cargo fmt --check`, clippy and `just harness lint` |
 | `just by=self quick\|rebless\|lint\|selfhost-build` | the recipe by `target/selfhost/weir` with no cargo and no clang (`WEIR_BY=self` for a shell; `scripts/by_self.sh`, whose `$WEIR` names another); the last lines name what still needs the Rust crate and was not done |
+| `just unicode [--write]` | whether the tables of std/unicode.weir, std/debug.weir, std/ucd.weir and std/width.weir, and the programs of tests/std that ask them at their edges, are what tests/unicode/ucd/ gives (selfhost/unicode.weir, by any `weir`, in seconds); `--write` makes them so. A new version of Unicode: its files as tests/unicode/ucd/README.md says, then `--write`, then `weir interface --bless` for each module whose `pub` items changed |
 | `just playground` | build the site into playground/web/ (static; [below](#just-playground)) |
 | `just tree-sitter` | the tree-sitter grammar (editors/tree-sitter-weir, `scripts/tree_sitter.py`): `tree-sitter generate`, `tree-sitter test` (its `test/corpus/`), then parse every tracked `.weir` file but spikes/ and the `//~ ERROR S-Parse` cases, and every ` ```weir ` program of docs/tutorial.md and docs/reference.md; each `ERROR` or `MISSING` node is listed as `file:line:col: ERROR` and fails it; last line `tree-sitter: corpus ok; <n> files and <m> doc programs parse …`. Needs the `tree-sitter` CLI (0.25 or later) and a C compiler; not part of `just check` |
 
@@ -1351,7 +1353,6 @@ and std's reference (`weir doc --std`, its `style.css` given the site's fonts) u
 | `cargo test --test std -- <pat>` (also `--test examples`, `--test std_demand`) | case-per-worker harnesses as corpus's: one case per module or program and check (`std/buf.weir (interface)`, `std/option.weir:<line> (doc)` for a doc test, `tests/std/buf_sort.weir (footer)`, `examples/hello.weir (conform)`, `docs/tutorial.md:<line> (outputs)`; std_demand's per load, `tests/std/buf_sort.weir (headers)` or `(bodies)`) and each check over the whole by its name; `--exact <name>` runs one, `--list` lists them |
 | `WEIR_CORPUS_DIR=<dir> cargo test --test corpus` | judges the case files of another directory with this tree's binary: a batch of rewrites checked with no per-tree build |
 | `WEIR_BLESS=1 cargo test --test spec` | regenerate docs/corpus.md from the case-file headers, and docs/rule-examples.md (`weir explain`'s examples) from tests/surface/reject |
-| `WEIR_BLESS=1 cargo test --test unicode` | regenerate std/unicode.weir's tables and Unicode version line and tests/std/unicode.weir from the pinned toolchain's `char` methods (systems.md §23.7), and std/ucd.weir's and std/width.weir's with tests/std/ucd_tables.weir and tests/std/width_tables.weir from the UCD files in tests/unicode/ucd/ (its README: replacing them when the toolchain's Unicode moves); then `weir interface --bless` each module whose `pub` signatures changed |
 | `WEIR_BLESS=1 cargo test --test floats` | regenerate std/bytes.weir's float-parsing tables (powers of five, the decimal shift table) and tests/std/float_parse.weir's cases from Rust's `str::parse` and ryu's layout (docs/research/float-parse.md); `cargo test --release --test floats -- --ignored` builds the same checker natively and runs `WEIR_FLOAT_CASES` random lines (default 1,000,000) from `WEIR_FLOAT_SEED` (default 2) |
 | `WEIR_ALLOW_NO_URING=1 WEIR_ALLOW_NO_TSAN=1 cargo test --test native` | only on a host whose kernel refuses io_uring / whose clang cannot link -fsanitize=thread: those runs skip instead of failing (also `--test rt_dev`) |
 | `WEIR_ALLOW_NO_LANDLOCK=1 cargo test --test native` | only on a host whose kernel lacks Landlock ABI 2: the `confine_*` tests of a program holding files skip instead of failing |

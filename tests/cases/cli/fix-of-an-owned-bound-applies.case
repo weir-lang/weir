@@ -1,0 +1,32 @@
+# R-Loan where the borrow in question is a type parameter's stand-in (`Diag::owned_bound`):
+# the diagnostic says what it refused, then that `T` is not `owned`, and suggests it, a
+# suggestion since it narrows what callers may pass; applied, the program checks (the agent
+# benchmark's `stored-borrow.weir`, r8900, tests/surface/reject/R-surface-generic-stored-borrow.weir).
+-- replaces tests/fixes.rs owned_bound_fix_applies
+-- file stored-borrow.weir
+use std::buf::{Buf};
+struct Tree<T> { label: T, kids: Buf<Tree<T>> }
+impl<T> Tree<T> {
+    fn reroot(&mut self, c: Tree<T>) with Alloc {
+        let old = replace(self, c);
+        self.kids.push(old);
+    }
+}
+fn main() -> usize with Alloc {
+    let t = Tree { label: 1, kids: Buf::new() };
+    t.reroot(Tree { label: 2, kids: Buf::new() });
+    let n = t.kids.len();
+    destroy t;
+    n
+}
+-- run weir check --format json stored-borrow.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Loan","rule":"R-Loan","severity":"error","primary":{"file":"stored-borrow.weir","line":6,"col":9,"end_line":6,"end_col":28},"message":"`self.kids.push(old)` hands on argument 1, which may write `*self`, `*c`, together with argument 2, which reaches them too (`*self` holds a borrow of `*c`, stored there earlier: by a store, or by a call it was handed to with that value): the code receiving them takes them for distinct storage; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"declare `T: owned`: no value of `T` holds a borrow","edits":[{"location":{"file":"stored-borrow.weir","line":3,"col":7,"end_line":3,"end_col":7},"new_text":": owned"}]}]}]}
+-- edit stored-borrow.weir
+ struct Tree<T> { label: T, kids: Buf<Tree<T>> }
+-impl<T> Tree<T> {
++impl<T: owned> Tree<T> {
+-- run weir check stored-borrow.weir
+-- out
+ok

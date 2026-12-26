@@ -1,0 +1,76 @@
+# The word counter counts what `weir run` counts, and stops on an output that fails.
+-- replaces tests/native.rs wc_example_real_backends
+-- replaces tests/native/stdout.rs wc_and_wgrep_stop_on_a_failed_stdout_real_backends
+-- copy examples/wc.weir wc.weir
+-- dir sub
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+weir build -o wc wc.weir
+weir build -o wgrep «root»/wgrep/main.weir
+printf 'one\ntwo\n' > a.txt
+printf 'three  four\tfive\n' > b.txt
+(head -c 65536 /dev/zero | tr '\0' x; printf '\377 y\nz') > long
+yes 'a line of text to count and to match' | head -n 20000 > big.txt
+for d in uring epoll
+do
+    export WEIR_DEVICE=$d
+    ./wc < long
+    for a in 'a.txt b.txt' b.txt 'a.txt missing.txt sub /etc/hostname' '' '-- --report a.txt'
+    do
+        weir run wc.weir -- $a < long > want
+        w=$?
+        WEIR_RT=--report ./wc $a < long > got
+        [ $? = $w ] && cmp want got && echo "$w $a"
+        ./wc $a < long > plain 2> err
+        [ $? = $w ] && sed '/^outcome: /,$d' want | cmp - plain && echo "$w $(wc -l < err)"
+    done
+    ./wc big.txt > /dev/full; echo $?
+    ./wgrep match big.txt > /dev/full; echo $?
+    ./wgrep match big.txt | head -n 1; echo ${PIPESTATUS[0]}
+    (sleep 0.2; exec ./wc big.txt) | :; echo ${PIPESTATUS[0]}
+    (trap '' PIPE; sleep 0.2; exec ./wc big.txt) | :; echo ${PIPESTATUS[0]}
+done
+-- run bash go.sh
+-- out
+      1       3   65541
+0 a.txt b.txt
+0 0
+0 b.txt
+0 0
+1 a.txt missing.txt sub /etc/hostname
+1 2
+0 
+0 0
+1 -- --report a.txt
+1 2
+1
+2
+a line of text to count and to match
+1
+141
+9
+      1       3   65541
+0 a.txt b.txt
+0 0
+0 b.txt
+0 0
+1 a.txt missing.txt sub /etc/hostname
+1 2
+0 
+0 0
+1 -- --report a.txt
+1 2
+1
+2
+a line of text to count and to match
+1
+141
+9
+-- err
+wc: write error: No space left on device
+wgrep: No space left on device
+halt "standard output: Broken pipe"
+wc: write error: No space left on device
+wgrep: No space left on device
+halt "standard output: Broken pipe"

@@ -1,0 +1,49 @@
+# A server of its own process serves connections from outside: two at a time, and 128 threads that each
+# wait for one.
+-- replaces tests/native.rs serve_external_client_real_backends
+-- replaces tests/native.rs sys_run_pool_128_threads_real_backends
+-- copy tests/native/serve_external.w serve_external.w.in
+-- copy tests/native/sys_pool.w sys_pool.w.in
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+# Below the ports the system gives out, one of which another connection may hold.
+port=$((20000 + $$ % 12000))
+put() { for f in *.in; do sed "s/$1/$2/" $f > ${f%.in}; done; }
+export WEIR_RT=--report
+put '8082\|18931' $port
+weir build -o echo serve_external.w
+weir build -O -o pool sys_pool.w
+open() {
+    for k in $(seq 400); do eval "exec $1<> /dev/tcp/127.0.0.1/$port" 2> /dev/null && return; sleep 0.05; done
+    echo "no connection"
+}
+for d in uring epoll
+do
+    export WEIR_DEVICE=$d
+    timeout 60 ./echo > said &
+    open 20; open 21
+    printf b >&21; read -r -N 1 -t 20 l <&21; echo "$l"
+    printf a >&20; read -r -N 1 -t 20 l <&20; echo "$l"
+    exec 20>&- 21>&-
+    wait
+    cat said
+    timeout 60 ./pool &
+    for i in $(seq 20 147); do open $i; done
+    wait
+    for i in $(seq 20 147); do eval "exec $i>&-"; done
+done
+-- run bash go.sh
+-- out
+b
+a
+outcome: value 0
+trace: 
+outcome: value 128
+trace: 
+b
+a
+outcome: value 0
+trace: 
+outcome: value 128
+trace: 

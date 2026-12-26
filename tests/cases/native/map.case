@@ -1,0 +1,171 @@
+# A mapped file is what it was when it was mapped, whoever writes it, and what cannot be mapped is said.
+-- replaces tests/native/map.rs mapped_file_rewritten_real_backends
+-- replaces tests/native/map.rs map_limits_real_backends
+-- file map.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::io::{read_line};
+use std::string::{print};
+
+// Maps `f.txt`, says so by making `ready` (the interpreter prints only at the end) and waits for
+// a line, while the test truncates and rewrites the file; then prints the view, rewrites the file
+// itself and prints the view and the file.
+fn kept(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Stdin, Stdout, Alloc {
+    let m = dir.map(b"f.txt")?;
+    dir.write_all(b"ready", b"")?;
+    Stdout.write("mapped\n");
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    Stdout.write_bytes(m.bytes());
+    dir.write_all(b"f.txt", b"own\n")?;
+    Stdout.write_bytes(m.bytes());
+    Stdout.write_bytes(dir.read_all(b"f.txt")?.as_bytes());
+    Ok(())
+}
+
+// What `map` answers for `path`.
+fn said(dir: &Dir, what: Str, path: &[u8]) with Fs, Stdout {
+    match dir.map(path) {
+        Ok(_) => print(f"{what}: mapped\n"),
+        Err(e) => print(f"{what}: {e}\n"),
+    }
+}
+
+fn main() -> Int with Sys, Stdin, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                if let Err(e) = kept(&dir) { print(f"refused: {e}\n") };
+                match dir.create(b"w.txt") {
+                    Ok(w) => {
+                        said(&dir, "open for writing", b"w.txt");
+                        let _ = w.close();
+                    },
+                    Err(_) => Stdout.write("no w.txt\n"),
+                };
+                said(&dir, "a directory", b".");
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+-- file limits.weir
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::string::{print};
+
+// Maps `f` `n` more times, each mapping held while the deeper ones are taken: how many it took.
+fn deep(dir: &Dir, n: Int) -> Int with Fs, Stdout, Alloc {
+    if n == 0 { return 0 };
+    match dir.map(b"f") {
+        Ok(m) => {
+            let k = deep(dir, n -% 1);
+            if m.bytes().len() == 3 { k +% 1 } else { k }
+        },
+        Err(e) => {
+            print(f"refused at depth {n}: {e}\n");
+            0
+        },
+    }
+}
+
+// What `map` answers for `path`.
+fn said(dir: &Dir, what: Str, path: &[u8]) with Fs, Stdout {
+    match dir.map(path) {
+        Ok(_) => print(f"{what}: mapped\n"),
+        Err(e) => print(f"{what}: {e}\n"),
+    }
+}
+
+fn main() -> Int with Sys, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                print(f"mapped {deep(&dir, 300)}\n");
+                said(&dir, "a FIFO", b"q");
+                said(&dir, "64 MiB", b"mid");
+                said(&dir, "6 GiB", b"big");
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+-- file f (no newline)
+abc
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+export WEIR_RT=--report
+weir build -o map map.weir
+weir build -o limits limits.weir
+trap '' PIPE
+rewritten() {
+    printf 'hello, old contents\n' > f.txt
+    rm -f w.txt ready
+    mkfifo in
+    "$@" < in &
+    exec 3> in
+    for i in $(seq 400); do [ -e ready ] || ! kill -0 $! 2> /dev/null && break; sleep 0.05; done
+    s=$SECONDS
+    printf 'new\n' > f.txt
+    [ $((SECONDS - s)) -lt 10 ] || echo "the writer waited"
+    echo go >&3 2> /dev/null
+    exec 3>&-
+    wait
+    rm in
+}
+interpreted() { weir run map.weir; }
+rewritten interpreted
+for d in uring epoll; do WEIR_DEVICE=$d rewritten ./map; done
+WEIR_DEVICE=sim rewritten ./map
+mkfifo q
+truncate -s 64M mid
+truncate -s 6G big
+for d in uring epoll; do (ulimit -v 8388608; WEIR_DEVICE=$d exec ./limits); done
+-- run bash go.sh
+-- out
+mapped
+hello, old contents
+hello, old contents
+own
+open for writing: Resource temporarily unavailable
+a directory: Is a directory
+outcome: value 0
+trace: 
+mapped
+hello, old contents
+hello, old contents
+own
+open for writing: Resource temporarily unavailable
+a directory: Is a directory
+outcome: value 0
+trace: 
+mapped
+hello, old contents
+hello, old contents
+own
+open for writing: Resource temporarily unavailable
+a directory: Is a directory
+outcome: value 0
+trace: 
+refused: No such file or directory
+open for writing: mapped
+a directory: Is a directory
+outcome: value 0
+trace: 
+refused at depth 44: Too many open files
+mapped 256
+a FIFO: Operation not supported
+64 MiB: mapped
+6 GiB: Cannot allocate memory
+outcome: value 0
+trace: 
+refused at depth 44: Too many open files
+mapped 256
+a FIFO: Operation not supported
+64 MiB: mapped
+6 GiB: Cannot allocate memory
+outcome: value 0
+trace: 

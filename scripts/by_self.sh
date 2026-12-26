@@ -82,6 +82,7 @@ quick)
     step examples examples
     step wgrep "$weir" test wgrep
     step selfhost "$weir" test --native selfhost/tests.weir
+    step unicode just by=self unicode
     step lint records
     left "the suites cli, spec, generate, mutate, std_base and std_demand, and src/'s own"
     ;;

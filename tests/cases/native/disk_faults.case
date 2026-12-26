@@ -1,0 +1,27 @@
+# The faults of the simulated disk that a search finds happen again in a program that is built.
+-- replaces tests/native.rs simulated_disk_faults_replay_natively
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+torn='    disk_world(Draws::Search(2), Disk { fail: 0, short: 0, full: 0, crash: 1 }, || boot(&acked))'
+awk -v from="$torn" '$0 == from { sub(/^ */, ""); print "    let n = " $0 ";\n    if n == -2 { Panic.panic(\"a value never put\") };\n    n"; next } { print }' «root»/tests/std/search_torn_record.weir > torn.weir
+for k in 40 0
+do
+    awk -v k=$k '$0 == "    seen.load(SeqCst) * 10 + n" { print "    let r = seen.load(SeqCst) * 10 + n;\n    if r == " k " { Panic.panic(\"it is " k "\") };\n    r"; next } { print }' «root»/tests/std/search_failed_sync.weir > sync$k.weir
+done
+for p in torn sync40 sync0
+do
+    c=$(weir explore --stop-on-failure $p.weir 2> /dev/null | sed -n 's/^coin: //p')
+    weir run --coins $c $p.weir > want 2> /dev/null
+    head -n 1 want
+    weir build -O -o p $p.weir 2> /dev/null
+    WEIR_DEVICE=sim WEIR_RT="--report --coins $c" ./p | cmp want - && echo "$p again"
+done
+-- run bash go.sh
+-- out
+outcome: halt "a value never put" at 109:18
+torn again
+outcome: halt "it is 40" at 57:18
+sync40 again
+outcome: halt "it is 0" at 57:17
+sync0 again

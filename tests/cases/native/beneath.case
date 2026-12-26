@@ -1,0 +1,118 @@
+# No name leads out of the directory it is opened beneath, through no link.
+-- replaces tests/native.rs paths_stay_beneath_real_backends
+-- replaces tests/native.rs one_name_stays_beneath_real_backends
+-- file paths.w
+fn opened[sy: Sys](r: Result<Fd, Int>) -> Int {
+    match r { Ok(f) => { sys_run[sy](op_close(f)); 0 }, Err(e) => e }
+}
+fn main[sy: Sys, p: Panic]() -> Int {
+    let pb: Array[32] u8 = array_repeat(0u8, 32);
+    match sys_run[sy](op_cwd()) {
+        Ok(d) => {
+            let n = put_str[p](array_view_mut(&mut pb), 0usize, "esc/etc/passwd");
+            let a = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 1)));
+            let m = put_str[p](array_view_mut(&mut pb), 0usize, "up");
+            let b = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, m), 32)));
+            let k = put_str[p](array_view_mut(&mut pb), 0usize, "in/f");
+            let c = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, k), 1)));
+            let j = put_str[p](array_view_mut(&mut pb), 0usize, "up/x");
+            let e = match sys_run[sy](op_mkdirat(&d, slice[p](array_view(&pb), 0usize, j))) { Ok(u) => 0, Err(x) => x };
+            sys_run[sy](op_close(d));
+            a *% 1000000 +% b *% 10000 +% c *% 100 +% e
+        },
+        Err(x) => 0 -% x
+    }
+}
+-- file names.w
+fn opened[sy: Sys](r: Result<Fd, Int>) -> Int {
+    match r { Ok(f) => { sys_run[sy](op_close(f)); 0 }, Err(e) => e }
+}
+fn open_in[sy: Sys, p: Panic](d: &Fd, name: Str, flags: Int) -> Int {
+    let pb: Array[16] u8 = array_repeat(0u8, 16);
+    let n = put_str[p](array_view_mut(&mut pb), 0usize, name);
+    opened[sy](sys_run[sy](op_openat(d, slice[p](array_view(&pb), 0usize, n), flags)))
+}
+fn main[sy: Sys, p: Panic]() -> Int {
+    let pb: Array[4] u8 = array_repeat(0u8, 4);
+    match sys_run[sy](op_cwd()) {
+        Ok(d) => {
+            let n = put_str[p](array_view_mut(&mut pb), 0usize, "box");
+            let r = match sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 32)) {
+                Ok(b) => {
+                    let v = open_in[sy, p](&b, "esc", 1);
+                    v = v *% 100 +% open_in[sy, p](&b, "esc", 32);
+                    v = v *% 100 +% open_in[sy, p](&b, "..", 32);
+                    v = v *% 100 +% open_in[sy, p](&b, "loop", 1);
+                    v = v *% 100 +% open_in[sy, p](&b, "out", 6);
+                    v = v *% 100 +% open_in[sy, p](&b, "in", 32);
+                    v = v *% 100 +% open_in[sy, p](&b, "lf", 1);
+                    v = v *% 100 +% open_in[sy, p](&b, "dang", 6);
+                    v = v *% 100 +% open_in[sy, p](&b, "plain", 6);
+                    sys_run[sy](op_close(b));
+                    v
+                },
+                Err(x) => 0 -% x
+            };
+            sys_run[sy](op_close(d));
+            r
+        },
+        Err(x) => 0 -% x
+    }
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+export WEIR_RT=--report
+for p in paths names; do weir build -o $p $p.w; done
+for d in uring epoll
+do
+    export WEIR_DEVICE=$d
+    mkdir -p a/real b/box/real
+    echo x > a/real/f
+    ln -s / a/esc; ln -s .. a/up; ln -s real a/in
+    (cd a && ../paths)
+    echo x > b/box/real/f
+    cd b/box
+    ln -s / esc; ln -s loop loop; ln -s ../outside out; ln -s real in; ln -s real/f lf; ln -s made dang
+    cd ..
+    ../names
+    ls . box
+    cd ..
+    rm -r a b
+done
+-- run bash go.sh
+-- out
+outcome: value 18180018
+trace: 
+outcome: value 181818401800000000
+trace: 
+.:
+box
+
+box:
+dang
+esc
+in
+lf
+loop
+made
+out
+plain
+real
+outcome: value 18180018
+trace: 
+outcome: value 181818401800000000
+trace: 
+.:
+box
+
+box:
+dang
+esc
+in
+lf
+loop
+made
+out
+plain
+real

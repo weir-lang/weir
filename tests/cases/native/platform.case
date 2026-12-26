@@ -1,0 +1,56 @@
+# The same programs on the host's own device, by its fallback and on the simulated one, with lines and
+# optimised, end as the interpreter says.
+-- replaces tests/macos.rs native_matches_the_interpreter_on_device_and_simulator
+-- replaces tests/macos.rs simulated_socket_errors_keep_the_language_numbers
+-- replaces tests/macos.rs a_wake_reaches_both_the_reaper_and_the_blocking_wait
+-- copy examples/hello.weir hello.weir
+-- copy tests/readme/realtime.weir realtime.weir
+-- copy tests/native/link.w link.w
+-- copy tests/native/files.w files.w
+-- copy tests/corpus/accept/A-io-loopback-fail-at.w loopback.w
+-- copy tests/corpus/accept/A-fs-symlink-sim.w symlink.w
+-- copy tests/corpus/accept/A-net-shutdown-sim.w shutdown.w
+-- copy tests/native/reap_choice.w reap.in
+-- copy tests/native/sys_run_in_cancel.w cancel.in
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+at() {
+    rm -rf at; mkdir at
+    (cd at && env $1 WEIR_RT=--report ../p > ../got) && cmp want got && n=$((n + 1))
+}
+for f in hello.weir realtime.weir link.w files.w loopback.w symlink.w shutdown.w
+do
+    WEIR_DEVICE=sim "$WEIR" run $f > want
+    n=0
+    for how in -g -O
+    do
+        weir build $how -o p $f && at WEIR_DEVICE=sim
+        # What it says of ports is the simulated network's.
+        [ $f = shutdown.w ] || at A=1
+    done
+    echo "$f: $n"
+done
+for f in reap cancel
+do
+    # No peer connects: the kernel chooses the port.
+    sed s/8080u16/0u16/ $f.in > $f.w; weir build -O -o p $f.w
+    for d in epoll epoll uring uring; do WEIR_DEVICE=$d WEIR_RT=--report ./p | head -1; done
+done
+-- run bash go.sh
+-- out
+hello.weir: 4
+realtime.weir: 4
+link.w: 4
+files.w: 4
+loopback.w: 4
+symlink.w: 4
+shutdown.w: 2
+outcome: value 111
+outcome: value 111
+outcome: value 111
+outcome: value 111
+outcome: value 2
+outcome: value 2
+outcome: value 2
+outcome: value 2

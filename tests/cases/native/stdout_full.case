@@ -1,0 +1,65 @@
+# A write of a run that nothing answered fails that run where it would have ended with 0.
+-- replaces tests/native/stdout.rs stdout_write_flush_answers_a_buffered_print
+-- replaces tests/native/stdout.rs stdout_unanswered_failure_fails_only_a_run_ending_0
+-- file flush.weir
+use std::error::{ErrorKind};
+use std::io::{StdoutWrite, Write};
+use std::string::{println};
+
+fn code(r: Result<Unit, ErrorKind>) -> ExitCode {
+    match r {
+        Ok(()) => ExitCode { code: 0 },
+        Err(BrokenPipe) => ExitCode { code: 10 },
+        Err(StorageFull) => ExitCode { code: 11 },
+        Err(BadDescriptor) => ExitCode { code: 12 },
+        Err(_) => ExitCode { code: 13 },
+    }
+}
+
+
+fn main() -> ExitCode with Stdout {
+    println(&"buffered");
+    code(with StdoutWrite { Write.flush() })
+}
+-- file hello.weir
+use std::string::{println};
+fn main() with Stdout { println(&"hello") }
+-- file three.weir
+use std::string::{println};
+fn main() -> ExitCode with Stdout { println(&"hello"); ExitCode { code: 3 } }
+-- file abort.weir
+use std::string::{println};
+fn main() with Stdout, Process { println(&"hello"); Process.abort() }
+-- file panic.weir
+use std::string::{println};
+fn main() with Stdout, Panic {
+    println(&"hello");
+    Panic.panic("boom")
+}
+-- run weir build -o flush flush.weir
+-- run weir build -o hello hello.weir
+-- run weir build -o three three.weir
+-- run weir build -o abort abort.weir
+-- run weir build -o panic panic.weir
+-- file go.sh
+export WEIR_DEVICE=sim
+for p in flush hello three abort panic
+do
+./$p > /dev/full
+echo "$p $?"
+done
+-- run bash go.sh
+-- out
+flush 11
+hello 9
+three 3
+abort 9
+panic 9
+-- err
+halt "standard output: No space left on device"
+halt "abort"
+halt "boom" at 4:5
+-- file go2.sh
+WEIR_DEVICE=sim WEIR_RT=--report ./hello > /dev/full 2> /dev/null
+-- run bash go2.sh
+-- exit 9

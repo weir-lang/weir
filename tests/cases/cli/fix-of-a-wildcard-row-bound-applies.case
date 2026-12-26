@@ -1,0 +1,25 @@
+# R-Bound's declare for a wildcard row narrowing (open names, some ground atoms) writes it in
+# bound words, `row {names any ground {halt}}` (decision 5780): applied, the program parses, and
+# with an allocator inside the bound supplied, it checks.
+-- replaces tests/fixes.rs wildcard_row_bound_fix_applies
+-- file wildcard-row.w
+use std::alloc::{FixedBuffer};
+struct V: forget { x: Int }
+fn render(acc: &mut Int, f: fn(Int) -> Int) -> Unit within realtime { *acc = f(*acc) }
+pub fn relay[
+    al: Alloc
+](acc: &mut Int) -> Unit {
+    render(acc, |x: Int| -> Int { let b = new[al] V { x: x }; let r = b.x; forget b; r })
+}
+fn main[p: Process]() -> Int { let a: Int = 1; let buf = array_repeat(0u8, 64); with fb = FixedBuffer[p](array_view_mut(&mut buf), 0usize) { relay[fb](&mut a) }; a }
+-- run weir check --format json wildcard-row.w
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Bound","rule":"R-Bound","severity":"error","primary":{"file":"wildcard-row.w","line":5,"col":5,"end_line":5,"end_col":14},"message":"`relay` is `pub`, and its body needs `al: terminates`, `al: row {names any ground {halt}}`: declare `al: Alloc terminates row {names any ground {halt}}`","notes":[{"location":{"file":"wildcard-row.w","line":7,"col":43,"end_line":7,"end_col":61},"message":"`al: terminates` required: R-Residual: `render` runs within `realtime`, so the callback passed for `f` does too, but its residual row contains `diverge`, which `realtime` excludes"},{"location":{"file":"wildcard-row.w","line":7,"col":17,"end_line":7,"end_col":89},"message":"`al: row {names any ground {halt}}` required: R-BoundSupply: `render` runs within `realtime`, so the callback passed for `f` does too, but the `Alloc` capability `al` it uses has clause row {names any}, not within `realtime`"}],"chain":[{"location":{"file":"wildcard-row.w","line":7,"col":43,"end_line":7,"end_col":61},"code":"R-Residual","message":"`render` runs within `realtime`, so the callback passed for `f` does too, but its residual row contains `diverge`, which `realtime` excludes"},{"location":{"file":"wildcard-row.w","line":7,"col":17,"end_line":7,"end_col":89},"code":"R-BoundSupply","message":"`render` runs within `realtime`, so the callback passed for `f` does too, but the `Alloc` capability `al` it uses has clause row {names any}, not within `realtime`"}],"fixes":[{"class":"suggestion","title":"declare `al: Alloc terminates row {names any ground {halt}}` for `al: Alloc`","edits":[{"location":{"file":"wildcard-row.w","line":5,"col":5,"end_line":5,"end_col":14},"new_text":"al: Alloc terminates row {names any ground {halt}}"}]}]}]}
+-- edit wildcard-row.w
+ pub fn relay[
+-    al: Alloc
++    al: Alloc terminates row {names any ground {halt}}
+-- run weir check wildcard-row.w
+-- out
+ok

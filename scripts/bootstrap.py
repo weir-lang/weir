@@ -66,8 +66,8 @@ class Elf:
             raise Failed(f"{path} is no 64-bit ELF file")
         headers, count = struct.unpack_from("<Q", b, 32)[0], struct.unpack_from("<H", b, 56)[0]
         kinds = {struct.unpack_from("<I", b, headers + 56 * k)[0] for k in range(count)}
-        # PT_DYNAMIC, PT_INTERP.
-        self.static = not kinds & {2, 3}
+        # PT_INTERP: one that moves itself has PT_DYNAMIC too.
+        self.static = 3 not in kinds
         at, (size, n, names) = struct.unpack_from("<Q", b, 40)[0], struct.unpack_from("<HHH", b, 58)
         rows = [struct.unpack_from("<IIQQQQII", b, at + size * k) for k in range(n)]
         strings = rows[names][4] if rows else 0
@@ -364,6 +364,19 @@ class Bootstrap:
             raise Failed(f"{name} needs a loader and C's shared libraries")
         return to
 
+    def first(self, by):
+        """weir1 by an earlier weir: with the std and the runtime that it carries, which it is known to
+        work with, and where the source asks for what they have not, with the tree's. One from before the
+        runtime was cut as the tree's is may link C's libraries into it: weir2 and weir3 may not."""
+        own = {k: v for k, v in self.alone.items() if k != "WEIR_ROOT"}
+        try:
+            return self.made("weir1", os.path.basename(by), [by, "build", *self.flags, MAIN], own)
+        except Failed as why:
+            print(f"weir1: not with what {os.path.basename(by)} carries, so with the tree's: {str(why)[:300]}")
+            if os.path.exists(self.asked):
+                os.remove(self.asked)
+            return self.made("weir1", os.path.basename(by), [by, "build", *self.flags, MAIN], self.alone)
+
     def judged(self, by):
         """How many errors `by` finds in the source it is made from."""
         name = os.path.basename(by)
@@ -386,6 +399,8 @@ class Bootstrap:
         first = self.made("asm1", "the Rust weir, clang", [weir, "build", "selfhost/asm.weir"], self.with_c)
         with open(os.path.join(self.tree, "selfhost/tool/runtime.weir")) as f:
             listed = re.search(r"const PARTS: [^=]*= \[(.*?)\];", f.read(), re.S)
+        # `beside` stands for `alone` and `pages` in a program that is linked with C's library.
+        parts = [p for p in re.findall(r'"(\w+)"', listed[1]) if p != "beside"]
         start = time.monotonic()
 
         def compiled(part):
@@ -398,7 +413,7 @@ class Bootstrap:
             return to
 
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            objects = list(pool.map(compiled, re.findall(r'"(\w+)"', listed[1])))
+            objects = list(pool.map(compiled, parts))
         bytes = sum(map(os.path.getsize, objects))
         wall = time.monotonic() - start
         print(f"{'rt':<8} by {'asm1':<26} {wall:7.1f} s {len(objects)} objects, {bytes:,} bytes")
@@ -513,7 +528,7 @@ def main(words):
     rust = None
     if "from" not in given or "diverse" in asked:
         rust = os.path.abspath(given["rust"]) if "rust" in given else rust_weir()
-    weir1 = boot.next("weir1", given["from"]) if "from" in given else boot.by_asm(rust)
+    weir1 = boot.first(given["from"]) if "from" in given else boot.by_asm(rust)
     weir2 = boot.next("weir2", weir1)
     # The check and the last build are of one program and one source, side by side.
     with concurrent.futures.ThreadPoolExecutor(1) as beside:

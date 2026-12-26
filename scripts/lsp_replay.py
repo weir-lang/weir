@@ -13,6 +13,9 @@ A session (tests/lsp-sessions/*.json, made by scripts/lsp_record.py) is what a c
     {"await": id}             the client waited for the answer to request `id`
     {"publish": [uri, version]}   ... for the diagnostics of a document at a version (null: any)
 
+or one that only the gate plays (selfhost/gate/lsp.weir), as it alone reads what a step `is` to be
+answered: here the two servers are held to each other.
+
 `--kept DIR` keeps B's answers in DIR and plays only the sessions it has none of: for an oracle that
 does not change. `--jobs N` plays N sessions at once.
 
@@ -147,7 +150,7 @@ def play(argv, session, cwd):
             key = json.dumps(step["await"])
             if not server.until(lambda: key in server.answers):
                 late.append(key)
-        else:
+        elif "publish" in step:
             uri, version = step["publish"]
             seen = lambda: uri in server.shown and version in (None, server.shown[uri].get("version"))
             if not server.until(seen):
@@ -159,7 +162,7 @@ def play(argv, session, cwd):
 
 def in_dir(value, to):
     if isinstance(value, str):
-        return value.replace("$DIR", to).replace("$REPO", REPO)
+        return value.replace("$DIR", to).replace("$REPO", REPO).replace("$STD", REPO + "/std")
     if isinstance(value, list):
         return [in_dir(v, to) for v in value]
     if isinstance(value, dict):

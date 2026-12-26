@@ -21,7 +21,7 @@ pub const WIDTH_MODULE: &str = "std/width.weir";
 pub const UCD_PROBES: &str = "tests/std/ucd_tables.weir";
 pub const WIDTH_PROBES: &str = "tests/std/width_tables.weir";
 /// The line of a module after which everything is generated.
-const MARK: &str = "// Tables written by `WEIR_BLESS=1 cargo test --test unicode`: edit tests/unicode/ucd.rs, not them.";
+const MARK: &str = "// Tables written by `just unicode --write`: edit selfhost/unicode/, not them.";
 /// The prefix of a module's header line naming the Unicode version.
 const HEADER: &str = "// Unicode ";
 const N: u32 = 0x11_0000;
@@ -1455,7 +1455,7 @@ fn ucd_run(probes: &[(u32, u32)]) -> u64 {
 }
 
 const UCD_PROGRAM: &str = r#"// std::ucd against the UCD files at a sample of the edges of its tables ±1, generated with
-// std/ucd.weir by `WEIR_BLESS=1 cargo test --test unicode`, which computes the values below from
+// std/ucd.weir by `just unicode --write`, which computes the values below from
 // tests/unicode/ucd/. `main` and each `#[test]` take a slice of the probes, one run's fuel
 // each; tests/native.rs runs `every`, every question about every scalar value and every class
 // regex-syntax resolves, natively as `main`.
@@ -1640,6 +1640,7 @@ pub fn ucd_program() -> String {
         .collect();
     table(&mut out, "probes", &bytes);
     writeln!(out, "\n//> outcome: value {main}\n//> trace:").unwrap();
+    super::tables::unread(&mut out, &[59, 75, 189]);
     out
 }
 
@@ -1689,7 +1690,7 @@ fn width_run(probes: &[(u32, u32)]) -> u64 {
 }
 
 const WIDTH_PROGRAM: &str = r#"// std::width against the UCD files at every edge of its tables ±1, generated with
-// std/width.weir by `WEIR_BLESS=1 cargo test --test unicode`, which computes the values below
+// std/width.weir by `just unicode --write`, which computes the values below
 // from tests/unicode/ucd/ by unicode-width 0.2.3's rules. `main` and each `#[test]` take a slice
 // of the probes, one run's fuel each; tests/native.rs runs `every`, both widths of every scalar
 // value, natively as `main`.
@@ -1765,5 +1766,6 @@ pub fn width_program() -> String {
         .collect();
     table(&mut out, "probes", &bytes);
     writeln!(out, "\n//> outcome: value {main}\n//> trace:").unwrap();
+    super::tables::unread(&mut out, &[23]);
     out
 }

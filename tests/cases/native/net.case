@@ -1,0 +1,24 @@
+# std's programs of the network on a real one: each prints its footer.
+-- replaces tests/native.rs std_net_programs_real_backends
+-- file one.sh
+n=$(basename $2 .weir)
+mkdir $n && cd $n || exit
+awk -v p=$(($1 + $3 * 8)) '/^const [A-Z_0-9]*: u16 = [0-9]*;/ { sub(/= [0-9]*;/, "= " p++ ";") } { print }' $2 > p.weir
+"$WEIR" build -o p p.weir || exit
+sed -n 's/^\/\/> \?//p' $2 | sed 's/ *$//' > want
+for d in uring epoll
+do
+    WEIR_RT=--report WEIR_DEVICE=$d timeout 60 ./p 2>&1 | sed 's/ *$//' > got
+    cmp want got || { echo "$n on $d"; diff want got; }
+done
+-- file go.sh
+# Below the ports the system gives out, one of which another connection may hold.
+port=$((20000 + $$ % 12000))
+k=0
+for f in «root»/tests/std/net*.weir «root»/tests/std/sim_net*.weir
+do
+    k=$((k + 1))
+    echo $port $f $k
+done | xargs -P 4 -n 3 bash one.sh
+-- run bash go.sh
+-- out

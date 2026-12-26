@@ -16,7 +16,7 @@ use common::{OutputWithin, Scratch, par_map};
 use selfhost::ASM;
 
 /// How many of `programs` it compiles.
-const COMPILED: usize = 41;
+const COMPILED: usize = 43;
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))

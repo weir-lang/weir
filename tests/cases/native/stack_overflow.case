@@ -1,0 +1,109 @@
+# A recursion past the end of its stack halts and says so, on the main thread and on branches, in small
+# frames and in frames that reach past the guard page.
+-- replaces tests/native/stack.rs stack_overflow_halts_on_the_main_thread
+-- replaces tests/native/stack.rs stack_overflow_halts_on_par_threads
+-- replaces tests/native/stack.rs plain_recursion_overflow_halts
+-- file deep_main.w
+fn g[p: Panic](n: Int, up: &mut Slice u8) -> Int {
+    let mine = array_repeat(0u8, 16usize);
+    byte_set[p](up, 0usize, 1u8);
+    if n == 0 { 0 } else { 1 +% g[p](n -% 1, array_view_mut(&mut mine)) +% wrap<u8, Int>(byte_at[p](array_view(&mine), 0usize)) }
+}
+fn main[p: Panic]() -> Int { let top = array_repeat(0u8, 16usize); g[p](100000000, array_view_mut(&mut top)) }
+-- file deep_par.w
+fn g[p: Panic](n: Int, up: &mut Slice u8) -> Int {
+    let mine = array_repeat(0u8, 16usize);
+    byte_set[p](up, 0usize, 1u8);
+    if n == 0 { 0 } else { 1 +% g[p](n -% 1, array_view_mut(&mut mine)) +% wrap<u8, Int>(byte_at[p](array_view(&mine), 0usize)) }
+}
+effect E { tail op run() -> Int; }
+handler C[th: Threads, p: Panic] for E shared cross {
+    tail run() {
+        let got = atomic(0);
+        par[th] i in 0..4 {
+            let top = array_repeat(0u8, 16usize);
+            let o = fetch_add(&got, g[p](100000000, array_view_mut(&mut top)), SeqCst);
+            ()
+        };
+        atomic_load(&got, SeqCst)
+    }
+}
+fn main[th: Threads, p: Panic]() -> Int { with c = C[th, p] { c.run() } }
+-- file big_main.w
+fn g[p: Panic](n: Int, up: &mut Slice u8) -> Int {
+    let mine = array_repeat(0u8, 1048576usize);
+    byte_set[p](up, 0usize, 1u8);
+    if n == 0 { 0 } else { 1 +% g[p](n -% 1, array_view_mut(&mut mine)) +% wrap<u8, Int>(byte_at[p](array_view(&mine), 0usize)) }
+}
+fn main[p: Panic]() -> Int { let top = array_repeat(0u8, 16usize); g[p](100, array_view_mut(&mut top)) }
+-- file big_par.w
+fn g[p: Panic](n: Int, up: &mut Slice u8) -> Int {
+    let mine = array_repeat(0u8, 1048576usize);
+    byte_set[p](up, 0usize, 1u8);
+    if n == 0 { 0 } else { 1 +% g[p](n -% 1, array_view_mut(&mut mine)) +% wrap<u8, Int>(byte_at[p](array_view(&mine), 0usize)) }
+}
+effect E { tail op run() -> Int; }
+handler C[th: Threads, p: Panic] for E shared cross {
+    tail run() {
+        let got = atomic(0);
+        par[th] i in 0..4 {
+            let top = array_repeat(0u8, 16usize);
+            let o = fetch_add(&got, g[p](100, array_view_mut(&mut top)), SeqCst);
+            ()
+        };
+        atomic_load(&got, SeqCst)
+    }
+}
+fn main[th: Threads, p: Panic]() -> Int { with c = C[th, p] { c.run() } }
+-- file plain.w
+fn f(n: Int) -> Int { if n == 0 { 0 } else { 1 +% f(n -% 1) } }
+fn main() -> Int { f(100000000) }
+-- run weir build -o deep_main deep_main.w
+-- run weir build -o deep_par deep_par.w
+-- run weir build -o big_main big_main.w
+-- run weir build -o big_par big_par.w
+-- run weir build -o plain plain.w
+-- run weir build -O -o deep_main_fast deep_main.w
+-- run weir build -O -o deep_par_fast deep_par.w
+-- run weir build -O -o big_main_fast big_main.w
+-- run weir build -O -o big_par_fast big_par.w
+-- file go.sh
+ulimit -S -s 8192
+export WEIR_DEVICE=sim
+for p in deep_main deep_main_fast deep_par deep_par_fast big_main big_main_fast big_par big_par_fast plain
+do
+for r in "" --report --sequential-par
+do
+WEIR_RT=$r ./$p 2> err
+echo "$p $? $(cat err)"
+done
+done
+-- run bash go.sh
+-- out
+deep_main 9 halt "stack overflow"
+deep_main 9 halt "stack overflow"
+deep_main 9 halt "stack overflow"
+deep_main_fast 9 halt "stack overflow"
+deep_main_fast 9 halt "stack overflow"
+deep_main_fast 9 halt "stack overflow"
+deep_par 9 halt "stack overflow"
+deep_par 9 halt "stack overflow"
+deep_par 9 halt "stack overflow"
+deep_par_fast 9 halt "stack overflow"
+deep_par_fast 9 halt "stack overflow"
+deep_par_fast 9 halt "stack overflow"
+big_main 9 halt "stack overflow"
+big_main 9 halt "stack overflow"
+big_main 9 halt "stack overflow"
+big_main_fast 9 halt "stack overflow"
+big_main_fast 9 halt "stack overflow"
+big_main_fast 9 halt "stack overflow"
+big_par 9 halt "stack overflow"
+big_par 9 halt "stack overflow"
+big_par 9 halt "stack overflow"
+big_par_fast 9 halt "stack overflow"
+big_par_fast 9 halt "stack overflow"
+big_par_fast 9 halt "stack overflow"
+plain 9 halt "stack overflow"
+plain 9 halt "stack overflow"
+plain 9 halt "stack overflow"

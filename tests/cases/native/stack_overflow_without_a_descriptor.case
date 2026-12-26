@@ -1,0 +1,103 @@
+# The end of the main stack is known with no descriptor left to ask by, and another fault keeps what it
+# does.
+-- replaces tests/native/stack.rs main_overflow_halts_with_no_free_descriptor
+-- replaces tests/native/stack.rs other_faults_keep_the_default_action
+-- file held.weir
+use std::fs::{Blocking, cwd};
+
+fn rec(n: Int) -> Int { if n == 0 { 0 } else { 1 +% rec(n -% 1) } }
+
+fn main() -> Int with Sys {
+    with Blocking {
+        let Ok(d) = cwd() else { return 2 };
+        let Ok(_f) = d.open(b"input.txt") else { return 3 };
+        rec(100000000)
+    }
+}
+-- file emfile.w
+fn rec(n: Int) -> Int { if n == 0 { 0 } else { 1 +% rec(n -% 1) } }
+fn open_f[sy: Sys](d: &Fd, name: &Slice u8) -> Result<Fd, Int> {
+    sys_run[sy](op_openat(d, name, 7))
+}
+fn fill[sy: Sys](d: &Fd, name: &Slice u8, prev: Fd) -> Int {
+    match open_f[sy](d, name) {
+        Ok(fd) => {
+            let r = fill[sy](d, name, fd);
+            sys_run[sy](op_close(prev));
+            r
+        },
+        Err(e) => {
+            let r = rec(100000000);
+            sys_run[sy](op_close(prev));
+            r +% e
+        }
+    }
+}
+fn main[sy: Sys, p: Panic]() -> Int {
+    let name: Array[1] u8 = array_repeat(0u8, 1);
+    byte_set[p](array_view_mut(&mut name), 0, 102u8);
+    match sys_run[sy](op_cwd()) {
+        Ok(d) => {
+            let r = match open_f[sy](&d, array_view(&name)) {
+                Ok(fd) => fill[sy](&d, array_view(&name), fd),
+                Err(e) => 0 -% e
+            };
+            sys_run[sy](op_close(d));
+            r
+        },
+        Err(e) => 0 -% e
+    }
+}
+-- file null.w
+fn main() -> Int { let p = ptr_null<Int>(); unsafe { ptr_read(p) } }
+-- file input.txt
+hello
+-- file f
+f
+-- run weir build -o held held.weir
+-- run weir build -o emfile emfile.w
+-- run weir build -o null null.w
+-- file go.sh
+ulimit -S -s 8192
+for d in uring epoll
+do
+export WEIR_DEVICE=$d
+for i in 1 2 3
+do
+(ulimit -n 5
+exec ./held)
+echo $?
+(ulimit -n 200
+exec ./emfile)
+echo $?
+done
+done
+-- run bash go.sh
+-- out
+9
+9
+9
+9
+9
+9
+9
+9
+9
+9
+9
+9
+-- err
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+halt "stack overflow"
+-- run env WEIR_DEVICE=sim ./null
+-- signal 11

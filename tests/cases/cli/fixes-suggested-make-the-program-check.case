@@ -1,0 +1,70 @@
+# The review of this round's suggestions (r11349): where one is offered, it is the one that
+# makes the program check. Each program's diagnostics carry one fix among them, and applying it
+# leaves no error: a literal suffix where an impl exists, the `owned` of the parameter a
+# two-parameter slab's stored value names, an enum imported under an alias, and a view's
+# built-in through a `Box` and through a field.
+-- replaces tests/fixes.rs review_suggestions_make_the_program_check
+-- file review.weir
+trait Scale<S> { fn scale(&self, s: S) -> Self; }
+struct D: copy { v: u64 }
+impl Scale<u32> for D { fn scale(&self, _s: u32) -> D { D { v: 0 } } }
+fn main() -> u64 { let d = D { v: 1 }; let e = d.scale(3); e.v }
+-- run weir check --format json review.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Cap","rule":"S-Cap","severity":"error","primary":{"file":"review.weir","line":4,"col":48,"end_line":4,"end_col":58},"message":"no `Scale<D, _>` capability in scope","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"the literal `3` has no type here: suffix it, `3u32`","edits":[{"location":{"file":"review.weir","line":4,"col":57,"end_line":4,"end_col":57},"new_text":"u32"}]}]}]}
+-- edit review.weir
+ impl Scale<u32> for D { fn scale(&self, _s: u32) -> D { D { v: 0 } } }
+-fn main() -> u64 { let d = D { v: 1 }; let e = d.scale(3); e.v }
++fn main() -> u64 { let d = D { v: 1 }; let e = d.scale(3u32); e.v }
+-- run weir check review.weir
+-- out
+ok
+-- fresh
+-- file review.weir
+enum E<T> { A(T), B(Int) }
+fn grab<K, T: drops {Alloc}>(_k: &K, e: &mut E<T>, out: &out Option<T>, mk: fn(&Int) -> T) with Alloc {
+    if let E::B(n) = &*e { *out = Some(mk(n)) } else { *out = None }
+}
+fn main() -> Int with Alloc {
+    let e: E<Int> = E::B(3);
+    let got: Option<Int> = None;
+    grab(&1, &mut e, &out got, |n| *n);
+    got ?? 0
+}
+-- run weir check --format json review.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"R-Escape","rule":"R-Escape","severity":"error","primary":{"file":"review.weir","line":3,"col":29,"end_line":3,"end_col":32},"message":"`out` depends on the shape of `*e` it was borrowed from (its variant or its elements), which a write may have changed; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)","notes":[{"location":{"file":"review.weir","line":2,"col":12,"end_line":2,"end_col":28},"message":"2 of the errors reported have this cause: `owned` on `T`, declared here, removes each"}],"chain":[],"fixes":[{"class":"suggestion","title":"declare `T: drops {Alloc} + owned`: no value of `T` holds a borrow","edits":[{"location":{"file":"review.weir","line":2,"col":28,"end_line":2,"end_col":28},"new_text":" + owned"}]}]},{"code":"R-ShapeStable","rule":"R-ShapeStable","severity":"error","primary":{"file":"review.weir","line":2,"col":52,"end_line":2,"end_col":71},"message":"what `grab` stores through parameter `out` borrows into an enum payload of `*e`: no write outside this code would end it when the variant changes; a value of type parameter `T` counts as holding a borrow unless its bound says `owned`: declare `T: owned` (no borrow inside it, as Rust's `T: 'static`)","notes":[{"location":{"file":"review.weir","line":2,"col":12,"end_line":2,"end_col":28},"message":"2 of the errors reported have this cause: `owned` on `T`, declared here, removes each"}],"chain":[],"fixes":[{"class":"suggestion","title":"declare `T: drops {Alloc} + owned`: no value of `T` holds a borrow","edits":[{"location":{"file":"review.weir","line":2,"col":28,"end_line":2,"end_col":28},"new_text":" + owned"}]}]}]}
+-- edit review.weir
+ enum E<T> { A(T), B(Int) }
+-fn grab<K, T: drops {Alloc}>(_k: &K, e: &mut E<T>, out: &out Option<T>, mk: fn(&Int) -> T) with Alloc {
++fn grab<K, T: drops {Alloc} + owned>(_k: &K, e: &mut E<T>, out: &out Option<T>, mk: fn(&Int) -> T) with Alloc {
+-- run weir check review.weir
+-- out
+ok
+-- fresh
+-- file review.weir
+use std::btree::{Bound as B};
+struct Included: copy { n: Int }
+fn lo(b: B<Int>) -> Int { match b { B::Included(n) => n, _ => 0 } }
+fn main() -> Int { lo(Included(1)) }
+-- run weir check --format json review.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"review.weir","line":4,"col":23,"end_line":4,"end_col":31},"message":"unknown function `Included`: struct `Included` hides the variant of `B` written `B::Included`","notes":[],"chain":[],"fixes":[{"class":"suggestion","title":"write `B::Included`","edits":[{"location":{"file":"review.weir","line":4,"col":23,"end_line":4,"end_col":31},"new_text":"B::Included"}]}]}]}
+-- edit review.weir
+ fn lo(b: B<Int>) -> Int { match b { B::Included(n) => n, _ => 0 } }
+-fn main() -> Int { lo(Included(1)) }
++fn main() -> Int { lo(B::Included(1)) }
+-- run weir check review.weir
+-- out
+ok
+-- err
+warning[S-UnusedItem]: struct `Included` is never used
+ --> review.weir:2:8
+  |
+2 | struct Included: copy { n: Int }
+  |        ^^^^^^^^
+  = no `pub` item, `main`, test, `const _` or `canon` declaration reaches it
+

@@ -173,6 +173,54 @@ fn a_loose_program_runs_from_its_kept_check() {
     runs_from_its_kept_check(&main, &dir.join("cache"));
 }
 
+/// An intact artifact for another invocation is a miss, not just a file with a good checksum.
+#[test]
+fn kept_llvm_separates_modes_and_replays_notes_to_a_new_destination() {
+    let dir = Scratch::new("cli-kept-llvm");
+    let cache = dir.join("cache");
+    let bin = Path::new(env!("CARGO_BIN_EXE_weir"));
+    let path = dir.join("main.w");
+    let src = "fn main() -> Int {\n    let f = |x: Int| -> Int { x +% 1 };\n    f(1)\n}\n";
+    std::fs::write(&path, src).unwrap();
+    let run = |args: &[&str]| kept_run(bin, dir.path(), &cache, args);
+    let artifacts = || {
+        std::fs::read_dir(cache.join("weir"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("llvm-")
+            })
+            .collect::<Vec<_>>()
+    };
+    let opts = ["build", "--emit-llvm", "-O", "--instances", "main.w"];
+    let first = run(&opts);
+    assert_eq!(first.0, 0, "{}", first.2);
+    assert!(first.1.contains(" alwaysinline ") && first.2.contains("instances:"));
+    let file = artifacts().pop().unwrap();
+    let (code, stdout, stderr) = run(&[&opts[..], &["-o", "copy.ll"]].concat());
+    assert_eq!((code, stdout, stderr), (0, String::new(), first.2.clone()));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("copy.ll")).unwrap(),
+        first.1
+    );
+    assert_eq!(run(&[&opts[..], &["-o", "."]].concat()).0, 7);
+    let plain = run(&["build", "--emit-llvm", "main.w"]);
+    assert_eq!(plain.0, 0, "{}", plain.2);
+    assert!(!plain.1.contains(" alwaysinline ") && plain.2.is_empty());
+    let other = artifacts().into_iter().find(|p| *p != file).unwrap();
+    std::fs::copy(other, &file).unwrap();
+    assert_eq!(run(&opts), first);
+    std::fs::write(file, b"torn").unwrap();
+    assert_eq!(run(&opts), first);
+    std::fs::write(path, src.replace("f(1)", "f(2)")).unwrap();
+    let edited = run(&opts);
+    assert_eq!(edited.0, 0, "{}", edited.2);
+    assert_ne!(edited.1, first.1);
+}
+
 /// `weir build` of `path` with `args` to `out`, loaded to keep its check and its build in
 /// `cache`, in process (the only way a mutation pass's recording run keeps any): what it prints
 /// and its exit.

@@ -1,0 +1,92 @@
+# What a program was not given the kernel refuses it, whatever C it calls, and what it was given it has.
+-- replaces tests/native/confine.rs confine_refuses_a_socket_and_a_process_to_a_program_without_them
+-- replaces tests/native/confine.rs confine_keeps_files_beneath_the_working_directory
+-- replaces tests/native/confine.rs confine_serves_tcp_holding_network_and_refuses_io_uring
+-- replaces tests/native/confine.rs confine_runs_kvd_example_with_equal_output
+-- replaces tests/native/confine.rs confine_runs_echo_example_with_equal_output
+-- replaces tests/native/confine.rs confine_holds_files_for_metadata_and_links
+-- replaces tests/native/confine.rs confine_holds_no_class_for_the_wall_clock_and_the_environment
+-- copy tests/native/confine_socket.weir confine_socket.weir
+-- copy tests/native/confine_files.weir confine_files.weir
+-- copy tests/native/confine_symlink.weir confine_symlink.weir
+-- copy tests/native/metadata.w metadata.w
+-- copy tests/native/serve_external.w serve_external.w.in
+-- copy examples/kvd.weir kvd.weir
+-- copy examples/echo.weir echo.weir
+-- file clock.w
+fn main[sy: Sys, e: Env]() -> Int {
+    let b: Array[1] u8 = array_repeat(0u8, 1);
+    let late = if sys_run[sy](op_realtime()) > 1000000000000000000 { 1 } else { 0 };
+    let listed = match e.var_at(0usize, array_view_mut(&mut b)) { Ok(_len) => 10, Err(_err) => 0 };
+    let named = match e.program(array_view_mut(&mut b)) { Ok(_len) => 100, Err(_err) => 0 };
+    late +% listed +% named
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+# Below the ports the system gives out, one of which another connection may hold.
+port=$((20000 + $$ % 12000))
+put() { for f in *.in; do sed "s/$1/$2/" $f > ${f%.in}; done; }
+export WEIR_RT=--report WEIR_DEVICE=epoll
+put 8082 $port
+for f in confine_socket.weir confine_files.weir confine_symlink.weir metadata.w clock.w kvd.weir echo.weir serve_external.w
+do
+    weir build -o ${f%.*} $f 2> /dev/null
+    weir build --confine -o ${f%.*}_c $f 2>&1 | grep '^note: --confine'
+done
+for p in confine_socket confine_files confine_symlink metadata clock
+do
+    for c in $p ${p}_c
+    do
+        mkdir at
+        printf hello > at/data.txt
+        (cd at && ../$c > ../$c.out)
+        rm -r at
+        head -n 1 $c.out
+    done
+done
+cmp metadata.out metadata_c.out
+for c in kvd kvd_c; do WEIR_DEVICE=sim WEIR_RT='--report --sequential-par' ./$c > $c.out; done
+head -n 1 kvd.out
+cmp kvd.out kvd_c.out
+for c in echo echo_c
+do
+    port=$((port + 1))
+    WEIR_RT= ./$c $port > $c.out 2>&1 &
+    for i in $(seq 400); do (exec 3<> /dev/tcp/127.0.0.1/$port) 2> /dev/null && break; sleep 0.05; done
+    exec 3<> /dev/tcp/127.0.0.1/$port
+    echo hi >&3
+    read -r -t 20 l <&3
+    exec 3>&-
+    kill $!
+    wait $! 2> /dev/null
+    echo "$l"
+    sed "s/$port/PORT/" $c.out
+done
+WEIR_DEVICE=uring ./serve_external_c | head -n 1 | cut -c 1-80
+-- run bash go.sh
+-- out
+note: --confine: the program holds nothing; refused: network, files, process creation, io_uring, metadata writes
+note: --confine: the program holds files; refused: network, process creation, io_uring, metadata writes
+note: --confine: the program holds nothing; refused: network, files, process creation, io_uring, metadata writes
+note: --confine: the program holds files; refused: network, process creation, io_uring, metadata writes
+note: --confine: the program holds nothing; refused: network, files, process creation, io_uring, metadata writes
+note: --confine: the program holds network; refused: files, process creation, io_uring, metadata writes
+note: --confine: the program holds network; refused: files, process creation, io_uring, metadata writes
+note: --confine: the program holds network; refused: files, process creation, io_uring, metadata writes
+outcome: value 11
+outcome: value 0
+outcome: value 51
+outcome: value 50
+outcome: value 1
+outcome: value 0
+outcome: value 0
+outcome: value 0
+outcome: value 111
+outcome: value 111
+outcome: value 9
+hi
+listening on 127.0.0.1:PORT
+hi
+listening on 127.0.0.1:PORT
+outcome: halt "--confine: io_uring's operations bypass seccomp, so a confined bi

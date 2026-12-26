@@ -29,7 +29,13 @@ makes() {
     echo "$2: made by $1"
 }
 
-makes "$from" weir1
+# The earlier one works with the std and the runtime it carries; the source may ask for what they have not.
+if env -i PATH=/none HOME="$work" XDG_CACHE_HOME="$work" TMPDIR="$work/tmp" \
+    "$from" build --unchecked -O $main -o "$work/weir1" 2>"$work/said"; then
+    echo "weir1: made by $from"
+else
+    makes "$from" weir1
+fi
 makes "$work/weir1" weir2
 if [ "${SEED_CHECK:-1}" != 0 ]; then
     alone "$work/weir2" check --format short $main >"$work/check" 2>&1 &

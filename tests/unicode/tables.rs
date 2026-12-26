@@ -1,17 +1,17 @@
-//! The generator of std::unicode's tables, of std::debug's escape table and of
-//! tests/std/unicode.weir, from the pinned toolchain's `char` methods (tests/unicode.rs runs it;
-//! tests/native.rs reads `hash`).
+//! What the pinned toolchain's `char` methods make of std::unicode's tables, std::debug's escape
+//! table and tests/std/unicode.weir, which `just unicode --write` makes of the Unicode Character
+//! Database (selfhost/unicode/): tests/unicode.rs holds the two to the same bytes; tests/native.rs
+//! reads `every`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
-use std::path::Path;
 
 pub const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 pub const MODULE: &str = "std/unicode.weir";
 pub const PROBES: &str = "tests/std/unicode.weir";
 pub const DEBUG_MODULE: &str = "std/debug.weir";
 /// The line of the module after which everything is generated.
-const MARK: &str = "// Tables written by `WEIR_BLESS=1 cargo test --test unicode`: edit tests/unicode/tables.rs, not them.";
+const MARK: &str = "// Tables written by `just unicode --write`: edit selfhost/unicode/, not them.";
 /// The prefix of the module's header line naming the Unicode version.
 const HEADER: &str = "// Unicode ";
 
@@ -172,13 +172,6 @@ fn table(out: &mut String, name: &str, b: &[u8]) {
     writeln!(out, "\nfn {name}() -> &[u8] {{\n    {}\n}}", byte_string(b)).unwrap();
 }
 
-/// The Rust toolchain rust-toolchain.toml pins.
-fn toolchain() -> String {
-    let pin = std::fs::read_to_string(Path::new(ROOT).join("rust-toolchain.toml")).unwrap();
-    let line = pin.lines().find_map(|l| l.strip_prefix("channel = "));
-    line.expect("a channel line").trim_matches('"').to_string()
-}
-
 fn version() -> String {
     let (a, b, c) = char::UNICODE_VERSION;
     format!("{a}.{b}.{c}")
@@ -191,12 +184,7 @@ fn generated(src: &str, tables: impl FnOnce(&mut String)) -> String {
     let mut out = String::new();
     for line in head.lines() {
         match line.starts_with(HEADER) {
-            true => writeln!(
-                out,
-                "{HEADER}{}, from Rust {}'s `char` methods.",
-                version(),
-                toolchain()
-            ),
+            true => writeln!(out, "{HEADER}{}, from tests/unicode/ucd/.", version()),
             false => writeln!(out, "{line}"),
         }
         .unwrap();
@@ -327,9 +315,9 @@ fn run(probes: &[(char, u32)]) -> u64 {
     })
 }
 
-const PROGRAM: &str = r#"// std::unicode against Rust's `char` at every edge of its tables ±1, generated with
-// std/unicode.weir by `WEIR_BLESS=1 cargo test --test unicode`, which computes the values below
-// from Rust's answers. `main` and each `#[test]` take a slice of the probes, one run's fuel each;
+const PROGRAM: &str = r#"// std::unicode against the UCD files at every edge of its tables ±1, generated with
+// std/unicode.weir by `just unicode --write`, which computes the values below from
+// tests/unicode/ucd/. `main` and each `#[test]` take a slice of the probes, one run's fuel each;
 // tests/native.rs runs `every`, every question about every scalar value, natively as `main`.
 use std::test::{assert_eq};
 use std::unicode::{CaseMapping, is_alphabetic, is_alphanumeric, is_lowercase, is_numeric, is_uppercase, is_whitespace, to_lowercase, to_uppercase};
@@ -424,5 +412,14 @@ pub fn program() -> String {
         .collect();
     table(&mut out, "probes", &bytes);
     writeln!(out, "\n//> outcome: value {main}\n//> trace:").unwrap();
+    unread(&mut out, &[39]);
     out
+}
+
+/// What a check of a program warns of: the items that nothing reads, by the lines `at`.
+pub fn unread(out: &mut String, at: &[u32]) {
+    writeln!(out, "\n// Kept unread, or for what swaps it in as `main`.").unwrap();
+    for l in at {
+        writeln!(out, "//~ WARNING S-UnusedItem @{l}").unwrap();
+    }
 }

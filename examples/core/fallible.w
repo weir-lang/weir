@@ -19,8 +19,8 @@ handler Fallible[up: Alloc] for Alloc region up {
 }
 
 fn main[al: Alloc]() -> Int {
-    let v = buf_with_capacity<Dev>[al](0);
-    // Capacity grows 0 → 1 → 3 → 7; the growth to 7 slots is refused, so the fourth device is destroyed.
+    let v = buf_with_capacity<Dev>[al](3);
+    // There is room for three; the growth to 7 slots is refused, so the fourth device is destroyed.
     let r = with f = Fallible[al] {
         buf_push<Dev>[f](&mut v, Dev { id: 1 });
         buf_push<Dev>[f](&mut v, Dev { id: 2 });

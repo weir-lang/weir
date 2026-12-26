@@ -1,0 +1,89 @@
+# `weir bind` over the host's headers, which clang reads: what it writes of symbols, rows and constants,
+# and `--check` of linked functions by how C passes them.
+-- replaces tests/native/bind.rs bind_sym_writes_the_raw_layer
+-- replaces tests/native/bind.rs bind_sym_output_checks
+-- replaces tests/native/bind.rs bind_check_reports_a_class_mismatch
+-- replaces tests/native/bind.rs bind_check_accepts_the_link_test
+-- replaces tests/native/bind.rs bind_check_reads_a_surface_file
+-- replaces tests/native/bind.rs bind_row_writes_authority_externs
+-- replaces tests/native/bind.rs bind_const_writes_header_constants
+-- copy tests/native/bind.w bind.w
+-- copy tests/native/bind_wrong.w bind_wrong.w
+-- copy tests/native/link.w link.w
+-- file abs.weir
+extern "C" fn c_abs(x: i32) -> i32 link "abs" {
+    x
+}
+
+fn main() -> Int {
+    Int::from(c_abs(-3i32))
+}
+-- file desc.end
+effect Desc { tail op shut(fd: i32) -> i32; }
+handler DescLib for Desc link { tail shut(fd: i32) { close(fd) } }
+handler DescSim for Desc model { tail shut(fd: i32) { 0i32 -% 1i32 } }
+fn main[f: Desc]() -> Int { if f.shut(99i32) == 0i32 { 0 } else { 1 } }
+-- run weir bind --sym strnlen,memchr --sym printf string.h stdio.h
+-- exit 1
+-- out
+// weir bind --sym strnlen,memchr,printf string.h stdio.h: raw layer, ABI-plain types; refine each type by its ABI class and replace the body `loop {}` with the model (research/ffi.md §4.4)
+extern "C" fn strnlen(string: Ptr[foreign] u8, maxlen: usize) -> usize with {} link "strnlen" { loop {} }
+extern "C" fn memchr(s: Ptr[foreign] u8, c: i32, n: usize) -> Ptr[foreign] u8 with {} link "memchr" { loop {} }
+-- err
+weir: bind: `printf`: is variadic: a refinement fixes its arity (research/ffi.md §4.4)
+-- run weir bind --check bind.w string.h
+-- out
+bind.w:4:1: `strnlen` links `strnlen`: (ptr, u64) -> u64: ok
+bind.w:16:1: `memchr` links `memchr`: (ptr, i32, u64) -> ptr: ok
+-- run weir bind --check bind_wrong.w unistd.h
+-- exit 1
+-- out
+bind_wrong.w:1:1: `c_close` links `close`: declared (i64) -> i64, the header (i32) -> i32
+-- run weir bind --check link.w string.h stdlib.h ctype.h math.h strings.h
+-- out
+link.w:2:1: `c_strlen` links `strlen`: (ptr) -> u64: ok
+link.w:3:1: `c_abs` links `abs`: (i32) -> i32: ok
+link.w:4:1: `c_labs` links `labs`: (i64) -> i64: ok
+link.w:5:1: `c_toupper` links `toupper`: (i32) -> i32: ok
+link.w:8:1: `c_fabs` links `fabs`: (f64) -> f64: ok
+link.w:9:1: `c_strncmp` links `strncmp`: (ptr, ptr, u64) -> i32: ok
+link.w:26:1: `c_bcmp` links `bcmp`: (ptr, ptr, u64) -> i32: ok
+link.w:35:1: `c_bzero` links `bzero`: (ptr, u64) -> void: ok
+-- run weir bind --check abs.weir stdlib.h
+-- out
+abs.weir:1:1: `c_abs` links `abs`: (i32) -> i32: ok
+-- run weir bind --check abs.weir string.h
+-- exit 1
+-- out
+abs.weir:1:1: `c_abs` links `abs`: the headers declare no `abs`
+-- run weir bind --row block --sym close unistd.h
+-- out
+// weir bind --row block --sym close unistd.h: raw layer, ABI-plain types; refine each type by its ABI class; the effect's `model` handler is each extern's model (research/ffi.md §4.4, research/foreign-effects.md)
+extern "C" fn close(fd: i32) -> i32 with { block } link "close";
+-- file go.sh
+weir() { "$WEIR" "$@"; }
+weir bind --sym labs,memchr stdlib.h string.h > raw.w
+echo 'fn main() -> Int { 0 }' >> raw.w
+weir bind --check raw.w stdlib.h string.h && weir check raw.w
+{ weir bind --row block --sym close unistd.h; cat desc.end; } > desc.w
+weir check desc.w && weir bind --check desc.w unistd.h
+weir bind --const EOF,INT_MIN,ULONG_MAX,SEEK_END,SOCK_STREAM --const stdin,P_tmpdir,NOPE stdio.h limits.h sys/socket.h > consts.w 2> err
+echo "exit $?"; grep -v '^//' consts.w; sed 's/\(integer constant\).*/\1/' err
+echo 'fn main() -> Int { 0 }' >> consts.w; weir check consts.w
+-- run bash go.sh
+-- out
+raw.w:2:1: `labs` links `labs`: (i64) -> i64: ok
+raw.w:3:1: `memchr` links `memchr`: (ptr, i32, u64) -> ptr: ok
+ok
+ok
+desc.w:2:1: `close` links `close`: (i32) -> i32: ok
+exit 1
+const EOF: i32 = 0 -% 1;
+const INT_MIN: i32 = 0 -% 2147483647 -% 1;
+const ULONG_MAX: u64 = 18446744073709551615;
+const SEEK_END: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+weir: bind: `stdin`: is not an integer constant
+weir: bind: `P_tmpdir`: is not an integer constant
+weir: bind: `NOPE`: is not an integer constant
+ok

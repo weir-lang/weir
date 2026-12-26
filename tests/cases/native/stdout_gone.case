@@ -1,0 +1,119 @@
+# What a program prints into a pipe that nobody reads: the signal ends it, and where that is ignored
+# the write fails.
+-- replaces tests/native/stdout.rs sigpipe_ignored_at_start_keeps_a_gone_pipe_as_a_failure_real_backends
+-- replaces tests/native/stdout.rs stdout_closed_pipe_ends_a_print_loop_by_sigpipe_real_backends
+-- replaces tests/native/stdout.rs stdout_write_answers_the_streams_error_real_backends
+-- file hello.weir
+use std::string::{println};
+
+fn main() with Stdout { println(&"hello") }
+-- file loop.weir
+use std::string::{println};
+
+fn main() with Stdout {
+    let i = 0;
+    loop {
+        println(f"line {i}");
+        i +%= 1
+    }
+}
+-- file answer.weir
+use std::error::{ErrorKind};
+use std::io::{StdoutWrite, Write, write_all};
+
+fn code(r: Result<Unit, ErrorKind>) -> ExitCode {
+    match r {
+        Ok(()) => ExitCode { code: 0 },
+        Err(BrokenPipe) => ExitCode { code: 10 },
+        Err(StorageFull) => ExitCode { code: 11 },
+        Err(BadDescriptor) => ExitCode { code: 12 },
+        Err(_) => ExitCode { code: 13 },
+    }
+}
+
+fn fill() -> Result<Unit, ErrorKind> with Write {
+    loop { write_all(b"0123456789012345678901234567890123456789\n")? }
+}
+
+fn main() -> ExitCode with Stdout { code(with StdoutWrite { fill() }) }
+-- run weir build -o hello hello.weir
+-- run weir build -o loop loop.weir
+-- run weir build -O -o fast loop.weir
+-- run weir build -o answer answer.weir
+-- file go.sh
+for d in uring epoll
+do
+for p in loop fast
+do
+for r in "" --report
+do
+WEIR_DEVICE=$d WEIR_RT=$r ./$p | head -n 1
+echo "$d $p $r ${PIPESTATUS[0]}"
+done
+done
+done
+-- run bash go.sh
+-- out
+line 0
+uring loop  141
+line 0
+uring loop --report 141
+line 0
+uring fast  141
+line 0
+uring fast --report 141
+line 0
+epoll loop  141
+line 0
+epoll loop --report 141
+line 0
+epoll fast  141
+line 0
+epoll fast --report 141
+-- file go2.sh
+for d in uring epoll
+do
+export WEIR_DEVICE=$d
+for p in hello answer
+do
+(trap "" PIPE
+sleep 0.2
+exec ./$p) | :
+echo "$p ${PIPESTATUS[0]}"
+done
+(sleep 0.2
+exec ./hello) | :
+echo "hello ${PIPESTATUS[0]}"
+done
+-- run bash go2.sh
+-- out
+hello 9
+answer 10
+hello 141
+hello 9
+answer 10
+hello 141
+-- err
+halt "standard output: Broken pipe"
+halt "standard output: Broken pipe"
+-- file go3.sh
+for d in uring epoll
+do
+export WEIR_DEVICE=$d
+./answer | head -n 1
+echo ${PIPESTATUS[0]}
+./answer > /dev/full
+echo $?
+./answer >&-
+echo $?
+done
+-- run bash go3.sh
+-- out
+0123456789012345678901234567890123456789
+10
+11
+12
+0123456789012345678901234567890123456789
+10
+11
+12

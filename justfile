@@ -10,6 +10,7 @@ test_cache := justfile_directory() / "target" / "test-cache"
 # written in Weir (target/selfhost/weir, which `just bootstrap` makes), with no cargo and no clang.
 # `just by=self quick`, or `WEIR_BY=self` for a shell; scripts/by_self.sh names what it leaves out.
 by := env("WEIR_BY", "rust")
+export WEIR_BY := by
 
 # The suites that hold what selfhost/ writes in Weir to the Rust it mirrors (Cargo.toml's
 # `test = false`): `just background` runs them whole, a landing that changes selfhost/ a sample.
@@ -743,7 +744,8 @@ rule19-test:
 matrices *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    [ -n "${WEIR:-}" ] || RUSTC_WRAPPER= CARGO_INCREMENTAL=0 cargo build -q --release
+    WEIR=$(scripts/weir.sh)
+    export WEIR
     python3 scripts/matrices.py oracle {{args}}
 
 # The matrices' verdict differential (decision 7376): `just matrices-diff <base weir> <new weir>
@@ -971,7 +973,7 @@ rebless but-model="": _host-room
     suite --test selfhost -- std_names_are_current
     # The programs last, `asm` the very last: a module's `may diverge` depends on what else is
     # loaded, and what a program sees is the widest.
-    ifaces 'selfhost/*.iface' selfhost/tests.weir selfhost/weir.weir selfhost/wasm.weir selfhost/asm.weir
+    ifaces 'selfhost/*.iface' selfhost/tests.weir selfhost/gate.weir selfhost/fuzz.weir selfhost/mutants.weir selfhost/weir.weir selfhost/wasm.weir selfhost/asm.weir
     ifaces 'wgrep/*.iface' wgrep/main.weir
     target/release/weir elaborate tests/surface/accept/A-inline-hints.weir >"$log"
     cmp -s "$log" tests/cli/inline-hints.elab || cat "$log" >tests/cli/inline-hints.elab
@@ -1017,16 +1019,17 @@ model-mutants file="semantics" jobs=num_cpus():
 playground: landing playground-engine
     cp docs/tutorial.md playground/web/play/
     rm -rf playground/web/play/examples && for d in . bugs http bank kvstore durable; do mkdir -p playground/web/play/examples/$d && cp examples/$d/*.weir playground/web/play/examples/$d/; done
-    just selfhost-build selfhost/weir.weir target/selfhost/weir
-    rm -rf playground/web/std && target/selfhost/weir doc --std --out playground/web/std
+    rm -rf playground/web/std && WEIR_ROOT=$PWD target/selfhost/weir doc --std --out playground/web/std
     printf '@import url("../fonts.css");\n' | cat - playground/web/std/style.css > playground/web/std/style.css.fonts && mv playground/web/std/style.css.fonts playground/web/std/style.css
 
 # The page's engine (playground/web/play/weir.js): the toolchain written in Weir, selfhost/play.weir,
-# made a WebAssembly module by selfhost/wasm.weir, with std in its memory (playground/freeze.mjs). A
-# brotli copy of an earlier one is removed: api.js serves the plain one until `just playground-site`
-# writes it again.
+# made a WebAssembly module by selfhost/wasm.weir, with std in its memory (playground/freeze.mjs). No
+# Rust, clang or `wasm32` target: this tree's `weir` makes it (`just bootstrap`, where there is none or
+# selfhost/ changed since). A brotli copy of an earlier one is removed: api.js serves the plain one until
+# `just playground-site` writes it again.
 playground-engine:
-    just selfhost-build selfhost/wasm.weir target/selfhost/wasm
+    [ -x target/selfhost/weir ] && [ -z "$(find selfhost std -name '*.weir' -newer target/selfhost/weir -print -quit)" ] || just bootstrap
+    WEIR_ROOT=$PWD target/selfhost/weir build --unchecked -O selfhost/wasm.weir -o target/selfhost/wasm
     target/selfhost/wasm -Os selfhost/play.weir -o target/selfhost/play.wasm
     cp selfhost/wasm/host.js playground/web/play/
     node playground/freeze.mjs target/selfhost/play.wasm playground/web/play/weir.wasm
@@ -1052,8 +1055,7 @@ playground-dev: playground-site
 # The page's engine answers what `weir` prints, both of selfhost/, over examples/, playground/landing/,
 # tests/std/ and tests/surface/ (playground/smoke.mjs).
 playground-smoke: playground-engine
-    just selfhost-build selfhost/weir.weir target/selfhost/weir
-    node playground/smoke.mjs
+    WEIR=$(WEIR_BY=self scripts/weir.sh) node playground/smoke.mjs
 
 # The suites of selfhost/, or the named ones, each run whatever an earlier one found; the ones that
 # sample take their samples (`WEIR_SELFHOST_STEP=1` before it: the whole, as `just background` does).
@@ -1112,6 +1114,7 @@ install-self dir=(home_directory() / ".local/bin"):
 # made from this commit by the self-hosted `weir` alone, the same bytes each time (scripts/release.sh).
 release-self:
     scripts/release.sh target/selfhost/weir
+
 # The page's state without a page or the wasm engine (playground/state.test.mjs): answers that
 # arrive after an edit, and the worker's engine across traps and failed fetches; share names
 # (playground/share.test.mjs); the `weir doc` reference's search ranking (src/doc/search.js,
@@ -1130,6 +1133,12 @@ playground-test:
 playground-deploy: playground-site
     cd playground && npx wrangler@4 whoami > /dev/null && npx wrangler@4 d1 migrations apply weir-shares --remote && npx wrangler@4 deploy
     curl -sS -o /dev/null -H 'Accept-Encoding: gzip, deflate, br, zstd' -w 'engine as a browser gets it: %{content_type}, %header{content-encoding}, %{size_download} bytes\n' https://weir-lang.org/play/weir.wasm
+
+# Std's Unicode tables against the files of tests/unicode/ucd (selfhost/unicode.weir); `--write` writes them.
+unicode *flags:
+    @mkdir -p target/by-self
+    @WEIR_ROOT="$PWD" "$(scripts/weir.sh)" build -O selfhost/unicode.weir -o target/by-self/unicode
+    @target/by-self/unicode {{flags}}
 
 # The tree-sitter grammar (editors/tree-sitter-weir/): regenerate its parser, run its corpus,
 # then parse every tracked `.weir` file (spikes/ and `//~ ERROR S-Parse` cases aside) and every

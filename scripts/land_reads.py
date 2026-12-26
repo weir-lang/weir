@@ -46,7 +46,7 @@ READS = {
     "tests/selfhost_elab/": "fmt fmt_widths selfhost_elab selfhost_fmt selfhost_native",
     "tests/selfhost_native/": "fmt fmt_widths selfhost_fmt selfhost_native selfhost_x86",
     "tests/taste/": "fmt fmt_widths native selfhost_fmt",
-    "tests/unicode/": "native unicode",
+    "tests/unicode/": "unicode",
 }
 # Every landing runs it, in the blessing and as a test binary: it reads all of tests/ for its rules.
 ALWAYS = {"spec"}

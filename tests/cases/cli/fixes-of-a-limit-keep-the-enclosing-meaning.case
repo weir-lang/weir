@@ -1,0 +1,73 @@
+# A surface fix writing `within` keeps what the program meant where the slot it writes into is
+# not the type's own: an old `env B` on a `fn` type with no row, followed by the enclosing
+# type's `with Tick`, and a limit in the row of a closure literal's `fn` return type, whose slot
+# is closed. Each fix parenthesises the type; applied, the program checks and elaborates with
+# `Tick` on the enclosing type (as the base binary elaborated the old form) and the limit on the
+# returned type, not on the closure's body.
+-- replaces tests/fixes.rs surface_limit_fixes_keep_the_enclosing_meaning
+-- file R-old-fn-type-env-before-a-row.weir
+effect Tick { fn tick() -> Int; }
+handler One for Tick { fn tick() { 1 } }
+limit nodiv = ground { halt };
+fn take(_p: fn() -> fn() -> Int env nodiv with Tick) -> Int { 0 }
+fn main() -> Int { with One { take(|| -> fn() -> Int { let _t = tick(); || -> Int { 1 } }) } }
+-- run weir check --format json R-old-fn-type-env-before-a-row.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Parse","rule":"S-Parse","severity":"error","primary":{"file":"R-old-fn-type-env-before-a-row.weir","line":4,"col":33,"end_line":4,"end_col":36},"message":"a `fn` type's limit is written `within B` before its row: `env B` is its old form","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `within`","edits":[{"location":{"file":"R-old-fn-type-env-before-a-row.weir","line":4,"col":21,"end_line":4,"end_col":21},"new_text":"("},{"location":{"file":"R-old-fn-type-env-before-a-row.weir","line":4,"col":33,"end_line":4,"end_col":36},"new_text":"within"},{"location":{"file":"R-old-fn-type-env-before-a-row.weir","line":4,"col":42,"end_line":4,"end_col":42},"new_text":")"}]}]}]}
+-- edit R-old-fn-type-env-before-a-row.weir
+ limit nodiv = ground { halt };
+-fn take(_p: fn() -> fn() -> Int env nodiv with Tick) -> Int { 0 }
++fn take(_p: fn() -> (fn() -> Int within nodiv) with Tick) -> Int { 0 }
+-- run weir check R-old-fn-type-env-before-a-row.weir
+-- out
+ok
+-- run weir elaborate R-old-fn-type-env-before-a-row.weir
+-- out
+effect Tick {
+    tail op tick() -> Int;
+}
+
+handler One for Tick {
+    tail tick() { 1 }
+}
+
+limit nodiv = ground {halt};
+
+fn take(_p: fn[Tick: Tick]() -> fn() -> Int within nodiv) -> Int { 0 }
+
+fn main() -> Int {
+    with __h1 = One {
+        take(fn[Tick: Tick] || -> fn() -> Int {
+            let _t = Tick.tick();
+            || -> Int { 1 }
+        })
+    }
+}
+-- fresh
+-- file R-limit-in-closure-return-row.weir
+limit nodiv = ground { halt };
+fn run(_f: fn(Int) -> fn() -> Int) -> Int { 0 }
+fn main() -> Int {
+    run(|_x| -> fn() -> Int with nodiv { || -> Int { 1 } })
+}
+-- run weir check --format json R-limit-in-closure-return-row.weir
+-- exit 1
+-- out
+{"diagnostics":[{"code":"S-Name","rule":"S-Name","severity":"error","primary":{"file":"R-limit-in-closure-return-row.weir","line":4,"col":34,"end_line":4,"end_col":39},"message":"`nodiv` is a limit: write `within nodiv` before `with`","notes":[],"chain":[],"fixes":[{"class":"machine-applicable","title":"write `within`","edits":[{"location":{"file":"R-limit-in-closure-return-row.weir","line":4,"col":33,"end_line":4,"end_col":39},"new_text":""},{"location":{"file":"R-limit-in-closure-return-row.weir","line":4,"col":29,"end_line":4,"end_col":33},"new_text":"within nodiv"},{"location":{"file":"R-limit-in-closure-return-row.weir","line":4,"col":17,"end_line":4,"end_col":17},"new_text":"("},{"location":{"file":"R-limit-in-closure-return-row.weir","line":4,"col":39,"end_line":4,"end_col":39},"new_text":")"}]}]}]}
+-- edit R-limit-in-closure-return-row.weir
+ fn main() -> Int {
+-    run(|_x| -> fn() -> Int with nodiv { || -> Int { 1 } })
++    run(|_x| -> (fn() -> Int within nodiv) { || -> Int { 1 } })
+-- run weir check R-limit-in-closure-return-row.weir
+-- out
+ok
+-- run weir elaborate R-limit-in-closure-return-row.weir
+-- out
+limit nodiv = ground {halt};
+
+fn run(_f: fn(Int) -> fn() -> Int) -> Int { 0 }
+
+fn main() -> Int {
+    run(|_x: Int| -> fn() -> Int within nodiv { || -> Int { 1 } })
+}

@@ -1,0 +1,76 @@
+# Pauses at atomic operations (systems.md §21.17, decisions 4590–4594):
+# `tests/std/search_lost_update.weir`'s two tasks add one to a counter by a `load` then a `store`
+# with no suspension between, which one pause after the `load` breaks: `--stop-on-failure`
+# finds it with that one rare arm, a pause (`p` item) explained at the `load` in `bump`, and
+# its replay halts alike; `fetch_add` and a `compare_exchange` loop pass every history; a read
+# in one critical section and the write in the next is found after the first, and one
+# critical section passes.
+-- replaces tests/std.rs searched_pause_finds_a_lost_update
+-- copy tests/std/search_lost_update.weir m.weir
+-- run weir explore --stop-on-failure m.weir
+-- exit 9
+-- out
+paths: 3 (stopped at failure), inconclusive: 0
+coin: p0
+rare arms: 1
+  #p0 preempt: the other ready tasks ran after this load at m.weir:15:13 in bump ← bump_with (m.weir:37:19) ← task (m.weir:56:18)
+outcome: halt "lost update: the count is not 2" at 61:5
+trace: fatal:lost update: the count is not 2
+-- err
+«...»
+-- edit m.weir
+ fn main() -> Int with Alloc, Panic {
+-    racy()
++    split()
+-- run weir explore --stop-on-failure m.weir
+-- exit 1
+-- err
+error[S-Cap]: no `Lock` capability in scope, which `split` needs
+   --> m.weir:130:5
+    |
+130 |     split()
+    |     ^^^^^^^
+help: add `Lock` to the row of `main`
+    |
+129 | fn main() -> Int with Alloc, Panic, Lock {
+    |                                   ++++++
+
+-- edit m.weir
+ fn main() -> Int with Alloc, Panic {
+-    split()
++    rmw()
+-- run weir explore --stop-on-failure m.weir
+-- out
+paths: 2 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 2 paths
+-- err
+«...»
+-- edit m.weir
+ fn main() -> Int with Alloc, Panic {
+-    rmw()
++    cas()
+-- run weir explore --stop-on-failure m.weir
+-- out
+paths: 3 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 3 paths
+-- err
+«...»
+-- edit m.weir
+ fn main() -> Int with Alloc, Panic {
+-    cas()
++    whole()
+-- run weir explore --stop-on-failure m.weir
+-- exit 1
+-- err
+error[S-Cap]: no `Lock` capability in scope, which `whole` needs
+   --> m.weir:130:5
+    |
+130 |     whole()
+    |     ^^^^^^^
+help: add `Lock` to the row of `main`
+    |
+129 | fn main() -> Int with Alloc, Panic, Lock {
+    |                                   ++++++
+

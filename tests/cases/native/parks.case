@@ -1,0 +1,31 @@
+# A park with a deadline ends once, by its wake or by its time.
+-- replaces tests/native.rs park_timeout_real_backends
+-- copy tests/native/park_stress.w park_stress.w
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+export WEIR_RT=--report
+sed 's/^fn deadline() -> Int { 2000000 }/fn deadline() -> Int { 1000000000000000 }/' park_stress.w > long.w
+weir build -O -o short park_stress.w
+weir build -O -o long long.w
+# The value holds four counts: of bad rounds, of those woken, not yet parked, and timed out.
+for d in sim uring epoll
+do
+    for p in short long
+    do
+        v=$(WEIR_DEVICE=$d timeout 100 ./$p | sed -n 's/^outcome: value //p')
+        late=$((v % 10000))
+        echo "$d $p: $((v / 1000000000000)) bad of $((v / 100000000 % 10000 + v / 10000 % 10000 + late))"
+        [ $p = long ] && [ $d != sim ] && echo "$late late"
+    done
+done
+-- run bash go.sh
+-- out
+sim short: 0 bad of 500
+sim long: 0 bad of 500
+uring short: 0 bad of 500
+uring long: 0 bad of 500
+0 late
+epoll short: 0 bad of 500
+epoll long: 0 bad of 500
+0 late

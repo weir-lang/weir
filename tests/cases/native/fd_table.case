@@ -1,0 +1,161 @@
+# 14 threads or more have the table of descriptors grown for them before they start, 8 slots for each,
+# where no other thread shares it yet; none is left open by that.
+-- replaces tests/native/fd_table.rs many_threads_grow_the_descriptor_table_before_they_start
+-- file data
+data
+-- file fresh.c
+#define _GNU_SOURCE
+#include <sched.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return 124;
+  rlim_t floor = rl.rlim_max < 1024 ? rl.rlim_max : 1024;
+  if (rl.rlim_cur < floor) {
+    rl.rlim_cur = floor;
+    if (setrlimit(RLIMIT_NOFILE, &rl) != 0) return 124;
+  }
+  long pid = syscall(SYS_clone, CLONE_FILES | SIGCHLD, 0, 0, 0, 0);
+  if (pid < 0) return 125;
+  if (pid == 0) {
+    for (;;) pause();
+  }
+  long r = syscall(SYS_close_range, 3, ~0U, 2 /* CLOSE_RANGE_UNSHARE */);
+  kill((pid_t)pid, SIGKILL);
+  waitpid((pid_t)pid, 0, 0);
+  if (r != 0) return 126;
+  execv(argv[1], argv + 1);
+  return 127;
+}
+-- file single.weir
+use std::buf::{Buf};
+use std::io::{read_line};
+
+fn main() -> Int with Alloc, Stdin, Stdout {
+    Stdout.write_bytes(b"ready\n");
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    0
+}
+-- file fewer.weir
+use std::buf::{Buf};
+use std::io::{read_line};
+use std::task::{Pool};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Stdin, Stdout {
+    let read = 0usize;
+    read = 4usize;
+    with Pool(slots(), 13, atomic(false)) { spawn(|| ()) };
+    Stdout.write_bytes(b"ready\n");
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    if read == 4usize { 0 } else { 1 }
+}
+-- file many.weir
+use std::buf::{Buf};
+use std::io::{read_line};
+use std::task::{Pool};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Stdin, Stdout {
+    let read = 0usize;
+    read = 4usize;
+    with Pool(slots(), 14, atomic(false)) { spawn(|| ()) };
+    Stdout.write_bytes(b"ready\n");
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    if read == 4usize { 0 } else { 1 }
+}
+-- file wider.weir
+use std::buf::{Buf};
+use std::io::{read_line};
+use std::task::{Pool};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Stdin, Stdout {
+    let read = 0usize;
+    read = 4usize;
+    with Pool(slots(), 14, atomic(false)) { spawn(|| ()) };
+    with Pool(slots(), 128, atomic(false)) { spawn(|| ()) };
+    Stdout.write_bytes(b"ready\n");
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    if read == 4usize { 0 } else { 1 }
+}
+-- file pooled_fewer.weir
+use std::buf::{Buf};
+use std::fs::{Blocking, Evented, cwd};
+use std::io::{read_line};
+use std::task::{Pool};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Stdin, Stdout {
+    let read = 0usize;
+    with Blocking {
+        if let Ok(dir) = cwd() {
+            with Evented(slots()) {
+                if let Ok(f) = dir.open(b"data") {
+                    let chunk = [0u8; 16];
+                    if let Ok(n) = f.read_at(&mut chunk, 0usize) { read = n }
+                }
+            }
+        }
+    };
+    with Pool(slots(), 13, atomic(false)) { spawn(|| ()) };
+    Stdout.write_bytes(b"ready\n");
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    if read == 4usize { 0 } else { 1 }
+}
+-- file pooled.weir
+use std::buf::{Buf};
+use std::fs::{Blocking, Evented, cwd};
+use std::io::{read_line};
+use std::task::{Pool};
+
+fn main() -> Int with Alloc, Reactor, Sys, Threads, Stdin, Stdout {
+    let read = 0usize;
+    with Blocking {
+        if let Ok(dir) = cwd() {
+            with Evented(slots()) {
+                if let Ok(f) = dir.open(b"data") {
+                    let chunk = [0u8; 16];
+                    if let Ok(n) = f.read_at(&mut chunk, 0usize) { read = n }
+                }
+            }
+        }
+    };
+    with Pool(slots(), 14, atomic(false)) { spawn(|| ()) };
+    Stdout.write_bytes(b"ready\n");
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    if read == 4usize { 0 } else { 1 }
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+cc -O2 -o fresh fresh.c
+for p in single fewer many wider pooled_fewer pooled
+do
+    weir build -O -o $p $p.weir
+    mkfifo in out
+    env -u WEIR_RT -u WEIR_DEVICE ./fresh ./$p < in > out &
+    exec 4> in 5< out
+    read -r line <&5
+    size=$(sed -n 's/^FDSize:[^0-9]*//p' /proc/$!/status)
+    echo "$p: $line, $size slots, $(ls /proc/$!/fd | wc -l) open"
+    exec 4>&- 5<&-
+    wait $! || echo "$p: exit $?"
+    rm in out
+done
+-- run bash go.sh
+-- out
+single: ready, 64 slots, 3 open
+fewer: ready, 64 slots, 3 open
+many: ready, 128 slots, 3 open
+wider: ready, 1024 slots, 3 open
+pooled_fewer: ready, 64 slots, 5 open
+pooled: ready, 64 slots, 5 open

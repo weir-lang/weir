@@ -1,0 +1,72 @@
+# A halt ends the process though another thread holds the lock of what the program prints, in a write
+# nobody reads.
+-- replaces tests/native/halt.rs realtime_abort_ends_while_another_thread_blocks_in_the_runtime
+-- replaces tests/native/halt.rs plain_abort_writes_what_stdout_buffered
+-- file race.w
+effect Go { tail op go(f: fn() -> Unit portable) -> Int; }
+fn stop[p: Panic]() -> Int within realtime { p.panic("stop") }
+handler Race[th: Threads, o: Stdout](started: Atomic[Bool], lines: Atomic[Int], spins: Atomic[Int]) for Go shared cross {
+    tail go(f: fn() -> Unit portable) {
+        par[th] i in 0..2 {
+            if i == 0 {
+                loop { if atomic_load(&self.started, SeqCst) { break } else { spin_loop() } };
+                loop {
+                    o.write("0123456789012345678901234567890123456789012345678901234567890123\n");
+                    let x = fetch_add(&self.lines, 1, SeqCst);
+                    ()
+                }
+            } else {
+                atomic_store(&self.started, true, SeqCst);
+                let last = 0;
+                let still = 0;
+                loop {
+                    let k = 0;
+                    loop {
+                        if k == 1000000 { break } else { let s = fetch_add(&self.spins, 1, Relaxed); k = k +% 1 }
+                    };
+                    let now = atomic_load(&self.lines, SeqCst);
+                    if now == last { still = still +% 1 } else { still = 0 };
+                    if still >= 3 { if now > 64 { break } else { () } } else { () };
+                    last = now
+                };
+                f()
+            }
+        };
+        0
+    }
+}
+fn main[th: Threads, o: Stdout, a: Signal, pr: Process]() -> Int {
+    with g = Race[th, o](atomic(false), atomic(0), atomic(0)) {
+        g.go(|| -> Unit { with fp = RtFailsafe[a, pr] { let v = stop[fp](); () } })
+    }
+}
+-- file plain.w
+fn main[o: Stdout, pr: Process]() -> Int { o.write("before\n"); o.write("the abort"); pr.abort() }
+-- run weir build -o race race.w
+-- run weir build -O -o fast race.w
+-- run weir build -o plain plain.w
+-- file go.sh
+export WEIR_DEVICE=sim
+for p in race fast
+do
+./$p | { read -r l
+sleep 3
+}
+echo ${PIPESTATUS[0]}
+done
+-- run bash go.sh
+-- out
+9
+9
+-- err
+halt "abort"
+halt "abort"
+-- file go2.sh
+WEIR_DEVICE=sim ./plain
+-- run bash go2.sh
+-- exit 9
+-- out (no newline)
+before
+the abort
+-- err
+halt "abort"

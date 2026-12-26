@@ -1,0 +1,57 @@
+# A borrow of an array where a view of its elements is expected (a call's `&Slice u8` or
+# `&mut Slice u8` parameter, `event`'s operand) and a call of a retired byte built-in
+# (`bytes_new`, `slice_bytes`) are each one error with one machine-applicable Core W fix,
+# `array_view`/`array_view_mut` of the borrow or the built-in's rewrite (decision 14974);
+# applied, the program checks. An `&` borrow where an `&mut` view is expected has no view to
+# suggest.
+-- replaces tests/fixes.rs array_view_and_retired_byte_fixes_make_the_program_check
+-- file views.w
+fn len(s: &Slice u8) -> usize { bytes_len(s) }
+fn put(s: &mut Slice u8) -> Unit { () }
+fn via(r: &mut Array[4] u8) -> usize { len(r) }
+fn main() -> usize {
+    let b: Array[4] u8 = array_repeat(0u8, 4usize);
+    let n = len(&b);
+    let m = len(&mut b);
+    put(&mut b);
+    event(&b);
+    event(&mut b);
+    let c = bytes_new(4usize);
+    let d = slice_bytes(array_view(&c));
+    n +% m +% bytes_len(d) +% via(&mut b)
+}
+-- run weir check --format json views.w
+-- exit 1
+-- out
+{"diagnostics":[{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"views.w","line":3,"col":44,"end_line":3,"end_col":45},"message":"expected `&Slice u8`, found `&mut Array[4] u8`","notes":[],"chain":[],"fixes":[]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"views.w","line":6,"col":17,"end_line":6,"end_col":19},"message":"expected `&Slice u8`, found `&Array[4] u8`","notes":[],"chain":[],"fixes":[]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"views.w","line":7,"col":17,"end_line":7,"end_col":23},"message":"expected `&Slice u8`, found `&mut Array[4] u8`","notes":[],"chain":[],"fixes":[]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"views.w","line":8,"col":9,"end_line":8,"end_col":15},"message":"expected `&mut Slice u8`, found `&mut Array[4] u8`","notes":[],"chain":[],"fixes":[]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"views.w","line":9,"col":11,"end_line":9,"end_col":13},"message":"`event` takes a `Str` or a byte view, found `&Array[4] u8`","notes":[],"chain":[],"fixes":[]},{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"views.w","line":10,"col":11,"end_line":10,"end_col":17},"message":"`event` takes a `Str` or a byte view, found `&mut Array[4] u8`","notes":[],"chain":[],"fixes":[]},{"code":"W-Name","rule":"W-Name","severity":"error","primary":{"file":"views.w","line":11,"col":13,"end_line":11,"end_col":30},"message":"unknown function `bytes_new`","notes":[],"chain":[],"fixes":[]},{"code":"W-Name","rule":"W-Name","severity":"error","primary":{"file":"views.w","line":12,"col":13,"end_line":12,"end_col":40},"message":"unknown function `slice_bytes`","notes":[],"chain":[],"fixes":[]}]}
+-- edit views.w
+ fn put(s: &mut Slice u8) -> Unit { () }
+-fn via(r: &mut Array[4] u8) -> usize { len(r) }
++fn via(r: &mut Array[4] u8) -> usize { len(array_view(&*r)) }
+@@
+     let b: Array[4] u8 = array_repeat(0u8, 4usize);
+-    let n = len(&b);
+-    let m = len(&mut b);
+-    put(&mut b);
+-    event(&b);
+-    event(&mut b);
+-    let c = bytes_new(4usize);
+-    let d = slice_bytes(array_view(&c));
++    let n = len(array_view(&b));
++    let m = len(array_view(&b));
++    put(array_view_mut(&mut b));
++    event(array_view(&b));
++    event(array_view(&b));
++    let c = array_repeat(0u8, 4usize);
++    let d = array_view(&c);
+-- run weir check views.w
+-- out
+ok
+-- fresh
+-- file views.w
+fn put(s: &mut Slice u8) -> Unit { () }
+fn main() -> Unit { let b: Array[4] u8 = array_repeat(0u8, 4usize); put(&b) }
+-- run weir check --format json views.w
+-- exit 1
+-- out
+{"diagnostics":[{"code":"W-Type","rule":"W-Type","severity":"error","primary":{"file":"views.w","line":2,"col":73,"end_line":2,"end_col":75},"message":"expected `&mut Slice u8`, found `&Array[4] u8`","notes":[],"chain":[],"fixes":[]}]}

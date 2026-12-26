@@ -1,0 +1,108 @@
+# Programs whose other half is C: a library's functions of narrow integers, C that calls what a
+# program exports, and C's own threads that do. `cc` and `ar` are the host's.
+-- replaces tests/native/link.rs link_lib_links_a_library_with_narrow_integers
+-- replaces tests/native/link.rs c_calls_exports
+-- replaces tests/native/link.rs c_threads_call_exports
+-- file ffi.c
+#include <stdbool.h>
+#include <stdint.h>
+int16_t weirffi_neg16(int16_t x) { return (int16_t)-x; }
+uint8_t weirffi_inc8(uint8_t x) { return (uint8_t)(x + 1); }
+bool weirffi_neg8(int8_t x) { return x < 0; }
+double weirffi_twice(double x) { return x + x; }
+uint8_t weirffi_low8(uint32_t x) { return (uint8_t)x; }
+int8_t weirffi_low8s(uint32_t x) { return (int8_t)x; }
+-- file narrow.w
+extern "C" fn neg16(x: i16) -> i16 with {} link "weirffi_neg16" { 0i16 -% x }
+extern "C" fn inc8(x: u8) -> u8 with {} link "weirffi_inc8" { x +% 1u8 }
+extern "C" fn neg8(x: i8) -> Bool with {} link "weirffi_neg8" { x < 0i8 }
+extern "C" fn twice(x: f64) -> f64 with {} link "weirffi_twice" { fadd(x, x) }
+extern "C" fn low8(x: u32) -> u8 with {} link "weirffi_low8" { wrap<u32, u8>(x) }
+extern "C" fn low8s(x: u32) -> i8 with {} link "weirffi_low8s" { wrap<u32, i8>(x) }
+fn main() -> Int {
+    let a = from<i16, Int>(neg16(0i16 -% 300i16)) +% from<i16, Int>(neg16(7i16));
+    let b = from<u8, Int>(inc8(255u8)) +% from<u8, Int>(inc8(200u8));
+    let c = if neg8(0i8 -% 127i8 -% 1i8) { 1000 } else { 0 };
+    let e = if neg8(127i8) { 1 } else { 0 };
+    let d = if twice(1.5) == 3.0 { 10000 } else { 0 };
+    let f = from<u8, Int>(low8(511u32)) *% 100000 +% from<i8, Int>(low8s(384u32));
+    a +% b +% c +% d +% e +% f
+}
+-- file exp.c
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+int16_t twice(int16_t x);
+uint8_t low(uint32_t x);
+bool pos(int64_t x);
+int64_t sum_of(const int64_t *p, size_t n);
+extern int64_t weirexp_kept;
+int64_t weirexp_run(int64_t k) {
+  int64_t v[4] = {k, k * 2, k * 3, k * 4}, a = k ^ 1, b = k ^ 2, c = k ^ 3;
+  int64_t r = (int64_t)twice((int16_t)-k) * 1000000 + (int64_t)low(511) * 1000;
+  r += pos(k) + sum_of(v, 4) + weirexp_kept;
+  return a == (k ^ 1) && b == (k ^ 2) && c == (k ^ 3) ? r : 0;
+}
+int64_t weirexp_table(int64_t (*const *t)(const int64_t *, size_t), int64_t k) {
+  return t[0](&k, 1);
+}
+-- file exports.w
+use std::slice::{index as slice_get};
+static kept: Int link "weirexp_kept";
+export "C" fn twice(x: i16) -> i16 { x +% x }
+export "C" fn low(x: u32) -> u8 { wrap<u32, u8>(x) }
+export "C" fn pos(x: Int) -> Bool { x > 0 }
+export "C" fn total[a: Alloc[heap]](v: &Slice Int) -> Int link "sum_of" {
+    let b = new[a] (0);
+    let i = 0usize;
+    loop { if i < v.len { *b = *b +% slice_get<Int>(v, i); i = i +% 1usize } else { break () } };
+    let n = *b;
+    destroy[a] b;
+    n
+}
+extern "C" fn c_run(k: Int) -> Int with { block } link "weirexp_run";
+extern "C" fn c_table(t: &Array[1] Ptr[foreign] u8, k: Int) -> Int with { block } link "weirexp_table";
+effect Lib { tail op run(k: Int) -> Int; tail op table(k: Int) -> Int; }
+handler Linked for Lib link shared {
+    tail run(k: Int) { c_run(k) }
+    tail table(k: Int) { let t: Array[1] Ptr[foreign] u8 = [fn_addr("sum_of")]; c_table(&t, k) }
+}
+handler Model for Lib model shared {
+    tail run(k: Int) { 0 -% k *% 2000000 +% 255000 +% 1 +% k *% 10 }
+    tail table(k: Int) { k }
+}
+fn main[l: Lib]() -> Int { l.run(7) +% l.table(100) }
+-- copy tests/native/link_threads.c thr.c
+-- copy tests/native/link_threads.w threads.w
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+export LIBRARY_PATH=$PWD
+one() {
+    cc -c -O2 $2.c && ar rcs lib$2.a $2.o
+    for o in -O0 -O
+    do weir build $o --link-lib $2 -o $1 $1.w && WEIR_RT=--report ./$1; done
+}
+one narrow ffi
+one exports exp
+one threads thr | grep outcome
+weir run narrow.w
+weir run exports.w
+weir build -o none narrow.w 2> /dev/null || echo "none without its library"
+-- run bash go.sh
+-- out
+outcome: value 25511366
+trace: 
+outcome: value 25511366
+trace: 
+outcome: value -13744829
+trace: 
+outcome: value -13744829
+trace: 
+outcome: value 576000001
+outcome: value 576000001
+outcome: value 25511366
+trace: 
+outcome: value -13744829
+trace: 
+none without its library

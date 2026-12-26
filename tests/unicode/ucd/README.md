@@ -1,12 +1,12 @@
-# Unicode Character Database 18.0.0, as tests/unicode/tables.rs reads it
+# Unicode Character Database 18.0.0, as selfhost/unicode reads it
 
-The files beside this one are from the Unicode Character Database 18.0.0, the version the pinned toolchain's `char::UNICODE_VERSION` names. The generator in tests/unicode/tables.rs (`WEIR_BLESS=1 cargo test --test unicode`) derives the tables of std/ucd.weir and std/width.weir from them; tests/unicode.rs fails when a committed table differs from what they give, or when the toolchain's Unicode version is not the one named here.
+The files beside this one are from the Unicode Character Database 18.0.0. `just unicode --write` derives the tables of std/unicode.weir, std/debug.weir, std/ucd.weir and std/width.weir from them, and `just unicode` fails when a committed table differs from what they give. tests/unicode.rs computes the same tables a second way, and fails when the Rust toolchain's Unicode version (`char::UNICODE_VERSION`) is not the one named here.
 
 They are used under the Unicode License v3, [LICENSE-UNICODE](LICENSE-UNICODE) (from <https://www.unicode.org/license.txt>), Copyright © 1991-2026 Unicode, Inc.
 
 ## Reproducing them
 
-Each file is transformed from the upstream file to keep the tree small (the 21 files are 5,574,235 bytes upstream, 1,537,770 here): every line but the first (which names the file and its version) loses its `#` comment with the blanks before it, and the lines left empty are dropped; data lines are otherwise unchanged. UnicodeData.txt has no comment lines and keeps only its fields 0 (code point), 3 (Canonical_Combining_Class) and 5 (decomposition), the ones the generator reads; General_Category comes from DerivedGeneralCategory.txt, which lists ranges UnicodeData.txt marks only in the dropped name field.
+Each file is transformed from the upstream file to keep the tree small (the 22 files are 5,591,657 bytes upstream, 1,637,263 here): every line but the first (which names the file and its version) loses its `#` comment with the blanks before it, and the lines left empty are dropped; data lines are otherwise unchanged. UnicodeData.txt has no comment lines and keeps only its fields 0 (code point), 3 (Canonical_Combining_Class), 5 (decomposition), 12 and 13 (the simple upper and lower case mappings), the ones the generator reads; General_Category comes from DerivedGeneralCategory.txt, which lists ranges UnicodeData.txt marks only in the dropped name field.
 
 ```sh
 base=https://www.unicode.org/Public/18.0.0/ucd
@@ -14,7 +14,7 @@ curl -sSfO $base/UCD.zip && unzip -q UCD.zip -d upstream    # or fetch each file
 for f in <each path below but UnicodeData.txt>; do
   sed -E '1!{s/[[:space:]]*#.*//;/^$/d}' upstream/$f > $(basename $f)
 done
-cut -d';' -f1,4,6 upstream/UnicodeData.txt > UnicodeData.txt
+cut -d';' -f1,4,6,13,14 upstream/UnicodeData.txt > UnicodeData.txt
 ```
 
 The upstream path under `$base`, and the SHA-256 of the upstream file:
@@ -38,9 +38,10 @@ The upstream path under `$base`, and the SHA-256 of the upstream file:
 | ScriptExtensions.txt | ScriptExtensions.txt | 5c9d34a922f687726f2a8bcf57d49f905987e51f1b21b58c95a00fbe255cec23 |
 | Scripts.txt | Scripts.txt | 0071fd81b6aeae25f6e8bce8efec3066a6476a91b49bdb2f52dc76e817862a6a |
 | SentenceBreakProperty.txt | auxiliary/SentenceBreakProperty.txt | 0ac10c9d6dca3b33ac695ff0968f26356465a51626950c463b3dce8fa07e61cc |
+| SpecialCasing.txt | SpecialCasing.txt | 8538dea57c184f1ef3783885ea79677b10f6efa06423717157e63712f14d1ad2 |
 | UnicodeData.txt | UnicodeData.txt | 0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950 |
 | WordBreakProperty.txt | auxiliary/WordBreakProperty.txt | 8dbfa17063e11084201f33c3e76d485d3b9166930c71db8e39ed1c9234171aec |
 | emoji-data.txt | emoji/emoji-data.txt | 80d00f8e616a0ef27fd6b8de3b758c06383b5d917e2977709578e68baf733bf1 |
 | emoji-variation-sequences.txt | emoji/emoji-variation-sequences.txt | ff1707564aa1f1b2fcf4ec92d609d4cb26940bc0d4dcf07f5328ad6879e84da3 |
 
-On a new toolchain whose `char::UNICODE_VERSION` moves, replace them all from the new version's directory by the commands above, update this table, and bless.
+For a new version of Unicode, replace them all from its directory by the commands above, update this table, and run `just unicode --write`.

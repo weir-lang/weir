@@ -1,0 +1,44 @@
+# Threads that print into a pipe nobody reads end by the signal, whichever holds the lock.
+-- replaces tests/native/stdout.rs stdout_closed_pipe_ends_two_writer_threads_real_backends
+-- file two.w
+effect Go { tail op go() -> Int; }
+handler Two[th: Threads, o: Stdout, i: Stdin]() for Go shared cross {
+    tail go() {
+        par[th] k in 0..3 {
+            if k == 2 {
+                let b: Array[8] u8 = array_repeat(0u8, 8);
+                let r = i.read(array_view_mut(&mut b));
+                ()
+            } else {
+                loop { o.write("0123456789012345678901234567890123456789012345678901234567890123\n"); () }
+            }
+        };
+        0
+    }
+}
+fn main[th: Threads, o: Stdout, i: Stdin]() -> Int {
+    with g = Two[th, o, i]() { g.go() }
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+weir build -O -o two two.w
+mkfifo wait
+exec 3<> wait
+for d in uring epoll
+do
+    export WEIR_DEVICE=$d
+    for i in 1 2 3 4 5; do timeout 20 ./two < wait | head -c 1; echo " ${PIPESTATUS[0]}"; done
+done
+-- run bash go.sh
+-- out
+0 141
+0 141
+0 141
+0 141
+0 141
+0 141
+0 141
+0 141
+0 141
+0 141

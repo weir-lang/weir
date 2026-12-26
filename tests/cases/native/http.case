@@ -1,0 +1,193 @@
+# The server of examples/http over real sockets, on threads and on tasks: its routes, the requests that
+# close, a flood that takes every descriptor, and no descriptor kept.
+-- replaces tests/native.rs http_blocking_serves_curl_real_backends
+-- replaces tests/native.rs http_evented_serves_curl_real_backends
+-- replaces tests/native.rs http_evented_serves_after_emfile_real_backends
+-- replaces tests/native.rs http_blocking_serves_after_emfile_real_backends
+-- replaces tests/native.rs http_evented_closes_every_connection_real_backends
+-- replaces tests/native.rs http_blocking_closes_every_connection_real_backends
+-- replaces tests/native.rs http_evented_keeps_its_workers_real_backends
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+# Below the ports the system gives out, one of which another connection may hold.
+port=$((20000 + $$ % 12000))
+# Fails where the server is gone, as one whose port is taken.
+hello() { for i in $(seq 400); do curl -s $at/ && return; kill -0 $pid 2> /dev/null || return; sleep 0.05; done; false; }
+# Starts $p on device $1 with $2 descriptors, each time on a port of its own.
+serve() {
+    for try in 1 2 3 4 5
+    do
+        port=$((port + 1))
+        at=http://127.0.0.1:$port
+        (ulimit -n $2; WEIR_DEVICE=$1 WEIR_RT=--report exec ./$p $port) > log 2>&1 &
+        pid=$!
+        hello && return
+        stop
+    done
+}
+stop() { kill -9 $pid; wait $pid 2> /dev/null; }
+raw() {
+    exec 3<> /dev/tcp/127.0.0.1/$port
+    printf "$1" >&3
+    timeout 60 cat <&3
+    exec 3>&-
+}
+for p in blocking evented
+do
+    weir build -O -o $p «root»/examples/http/$p.weir
+    for d in uring epoll
+    do
+        echo "$p $d"
+        serve $d 1024
+        curl -sS $at/ $at/len/16; echo
+        curl -sS -o /dev/null -w '%{http_code}\n' $at/nope
+        curl -sS -o /dev/null -w '%{num_connects}\n' $at/ -o /dev/null -w '%{num_connects}\n' $at/len/4
+        for r in GARBAGE 'GET / HTTP/1.0' 'GET / HTTP/1.1\r\nConnection: TE, close' 'GET / HTTP/1.1\r\nconnection:Close'
+        do
+            raw "$r\r\n\r\n" | tr -d '\r'
+        done
+        raw "GET / HTTP/1.1\r\nX: $(head -c 1005 /dev/zero | tr '\0' a)" | head -n 1 | tr -d '\r'
+        n=$(ls /proc/$pid/fd | wc -l)
+        for i in $(seq 200); do raw 'GET / HTTP/1.0\r\n\r\n' > /dev/null; exec 3<> /dev/tcp/127.0.0.1/$port; exec 3>&-; done
+        sleep 0.5
+        [ $(ls /proc/$pid/fd | wc -l) -le $((n + 8)) ] && echo closed
+        stop
+        serve $d 64
+        (for i in $(seq 10 99); do eval "exec $i<> /dev/tcp/127.0.0.1/$port"; done; sleep 1; ls /proc/$pid/fd | wc -l)
+        hello
+        stop
+    done
+done
+echo served
+-- run bash go.sh
+-- out
+blocking uring
+hello, weir
+hello, weir
+xxxxxxxxxxxxxxxx
+404
+1
+0
+HTTP/1.1 400 Bad Request
+Content-Length: 12
+Connection: close
+
+bad request
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 400 Bad Request
+closed
+hello, weir
+64
+hello, weir
+blocking epoll
+hello, weir
+hello, weir
+xxxxxxxxxxxxxxxx
+404
+1
+0
+HTTP/1.1 400 Bad Request
+Content-Length: 12
+Connection: close
+
+bad request
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 400 Bad Request
+closed
+hello, weir
+64
+hello, weir
+evented uring
+hello, weir
+hello, weir
+xxxxxxxxxxxxxxxx
+404
+1
+0
+HTTP/1.1 400 Bad Request
+Content-Length: 12
+Connection: close
+
+bad request
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 400 Bad Request
+closed
+hello, weir
+64
+hello, weir
+evented epoll
+hello, weir
+hello, weir
+xxxxxxxxxxxxxxxx
+404
+1
+0
+HTTP/1.1 400 Bad Request
+Content-Length: 12
+Connection: close
+
+bad request
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 200 OK
+Content-Length: 12
+Connection: close
+
+hello, weir
+HTTP/1.1 400 Bad Request
+closed
+hello, weir
+64
+hello, weir
+served

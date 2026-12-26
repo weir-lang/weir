@@ -1,0 +1,163 @@
+# A program reads its input as it stands, and prints before it waits.
+-- replaces tests/native.rs stdin_real_backends
+-- replaces tests/native.rs stdout_is_written_before_a_wait_real_backends
+-- file stdin.weir
+use std::buf::{Buf};
+use std::io::{read_line, read_to_end};
+
+fn main() -> Int with Stdin, Stdout, Alloc {
+let first: Buf<u8> = Buf::new();
+let lines = 0;
+match read_line(&mut first) {
+    Ok(true) => lines = 1,
+    _ => (),
+};
+let rest: Buf<u8> = Buf::new();
+let n = match read_to_end(&mut rest) {
+    Ok(n) => n.wrap::<Int>(),
+    Err(e) => 0 -% e.errno().unwrap_or(0),
+};
+Stdout.write("first: ");
+Stdout.write_bytes(first.as_bytes());
+Stdout.write("rest: ");
+Stdout.write_bytes(rest.as_bytes());
+lines *% 1000000 +% n
+}
+-- file prompt.weir
+use std::buf::{Buf};
+use std::io::{read_line};
+
+fn main() -> Int with Stdin, Stdout, Alloc {
+    Stdout.write("name? ");
+    let line: Buf<u8> = Buf::new();
+    match read_line(&mut line) {
+        Ok(true) => 1,
+        _ => 0,
+    }
+}
+-- file blocking.weir.in
+use std::net::{Addr, Net, Blocking, Listener};
+
+fn serve(l: Listener, got: &Atomic<Int>) with Net {
+    match l.accept() {
+        Ok(_s) => got.store(1, SeqCst),
+        Err(_) => (),
+    };
+    stop()
+}
+
+fn main() -> Int with Alloc, Stdout, Reactor, Sys, Threads {
+    let got = atomic(0);
+    with Blocking(slots(), atomic(false)) {
+        match Listener::bind(Addr::loopback(8080), 8) {
+            Ok(l) => {
+                Stdout.write("ready\n");
+                spawn(move(l) || serve(l, &got))
+            },
+            Err(_) => (),
+        }
+    };
+    got.load(SeqCst)
+}
+-- file evented.weir.in
+use std::net::{Addr, Net, Evented, Listener};
+
+fn serve(l: Listener, got: &Atomic<Int>) with Net {
+    match l.accept() {
+        Ok(_s) => got.store(1, SeqCst),
+        Err(_) => (),
+    };
+    stop()
+}
+
+fn main() -> Int with Alloc, Stdout, Reactor, Sys, Threads {
+    let got = atomic(0);
+    with Evented(slots(), 2, atomic(false)) {
+        match Listener::bind(Addr::loopback(8080), 8) {
+            Ok(l) => {
+                Stdout.write("ready\n");
+                spawn(move(l) || serve(l, &got))
+            },
+            Err(_) => (),
+        }
+    };
+    got.load(SeqCst)
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+# Below the ports the system gives out, one of which another connection may hold.
+port=$((20000 + $$ % 12000))
+put() { for f in *.in; do sed "s/$1/$2/" $f > ${f%.in}; done; }
+export WEIR_RT=--report
+put 8080 $port
+for p in stdin prompt blocking evented; do weir build -o $p $p.weir; done
+: > empty
+printf 'one\ntwo\nthree' > short
+(head -c 5000 /dev/zero | tr '\0' a; echo; yes 012345678901234567890123456789012345678901234567890123456789 | head -c 200000) > long
+for i in empty short long
+do
+    weir run stdin.weir < $i > want
+    WEIR_DEVICE=sim ./stdin < $i
+    for d in uring epoll; do WEIR_DEVICE=$d ./stdin < $i | cmp - want && tail -n 2 want; done
+done
+for d in uring epoll
+do
+    export WEIR_DEVICE=$d
+    for p in blocking evented
+    do
+        ./$p | { read -r l; echo "$l"; exec 3<> /dev/tcp/127.0.0.1/$port; cat; }
+    done
+    mkfifo in out
+    ./prompt < in > out &
+    exec 4> in 5< out
+    read -r -N 6 -t 20 l <&5; echo "$l"
+    echo weir >&4
+    cat <&5
+    exec 4>&- 5<&-
+    wait
+    rm in out
+done
+-- run bash go.sh
+-- out
+first: rest: 
+outcome: value 0
+trace: 
+outcome: value 0
+trace: 
+outcome: value 0
+trace: 
+first: rest: 
+outcome: value 0
+trace: 
+outcome: value 1000009
+trace: 
+outcome: value 1000009
+trace: 
+first: rest: 
+outcome: value 0
+trace: 
+outcome: value 1200000
+trace: 
+outcome: value 1200000
+trace: 
+ready
+outcome: value 1
+trace: 
+ready
+outcome: value 1
+trace: 
+name? 
+
+outcome: value 1
+trace: 
+ready
+outcome: value 1
+trace: 
+ready
+outcome: value 1
+trace: 
+name? 
+
+outcome: value 1
+trace: 

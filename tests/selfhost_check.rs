@@ -24,15 +24,6 @@ use weir::Analysis;
 /// accepted one. It only shrinks: one that no longer holds fails too. `WEIR_BLESS=1` rewrites it.
 const KNOWN: &str = "tests/selfhost_check/known";
 
-/// Pairs it reports that `weir check` does not, each with why. `weir check` reports some faults
-/// once, or stops at another rule.
-const EXTRA: [(&str, &str, u32, &str); 1] = [(
-    "R-loop-closure-warm-loan-ill-typed",
-    "R-Escape",
-    21,
-    "told at the store that outlives the block, not at the block's end, line 26",
-)];
-
 /// Fails when `got`, what the two say apart, is not `KNOWN`'s lines of `kinds`, or rewrites those.
 fn as_known(kinds: &[&str], got: BTreeSet<String>) {
     static LIST: Mutex<()> = Mutex::new(());
@@ -62,10 +53,10 @@ fn as_known(kinds: &[&str], got: BTreeSet<String>) {
 /// What it says of the mutants of a quarter of the accept cases (`mutants::mutant`). A case that is
 /// added moves the counts one time in four, by its own mutant.
 const MUTANTS: Tally = Tally {
-    accepted: 87,
-    refused: 466,
+    accepted: 89,
+    refused: 473,
     unread: 95,
-    same: 516,
+    same: 524,
     extra: 3,
     on_accepted: 0,
 };
@@ -273,7 +264,7 @@ fn reports_what_weir_check_does_of_mutants() {
 }
 
 /// On each reject case it reports the case's pairs but what `KNOWN` says is missed, and no pair
-/// the case does not name but those of `EXTRA` and `KNOWN`.
+/// the case does not name but those of `KNOWN`.
 #[test]
 fn reports_the_pairs_of_the_reject_cases() {
     let exe = selfhost::ASM.program("check");
@@ -291,7 +282,7 @@ fn reports_the_pairs_of_the_reject_cases() {
         let read = |_| Err(format!("{}: parsed", c.display()));
         (named, got.map_or_else(|_| Ok(Pairs::new()), read))
     });
-    let (mut apart, mut met) = (BTreeSet::new(), BTreeSet::new());
+    let mut apart = BTreeSet::new();
     for (c, (named, got)) in cases.iter().zip(&judged) {
         let name = c.file_stem().expect("a name").to_string_lossy();
         let got = got.as_ref().unwrap_or_else(|halt| panic!("{halt}"));
@@ -299,18 +290,8 @@ fn reports_the_pairs_of_the_reject_cases() {
             apart.insert(format!("missed {name} {r} {l}"));
         }
         for (r, l) in got.difference(named) {
-            match EXTRA
-                .iter()
-                .position(|e| e.0 == name && e.1 == r && e.2 == *l)
-            {
-                Some(i) => _ = met.insert(i),
-                None => _ = apart.insert(format!("extra {name} {r} {l}")),
-            }
+            apart.insert(format!("extra {name} {r} {l}"));
         }
     }
-    for (_, (f, r, l, _)) in EXTRA.iter().enumerate().filter(|(i, _)| !met.contains(i)) {
-        eprintln!("DRIFT extra {f} {r} {l}: no more so: take it out of `EXTRA`");
-    }
     as_known(&["missed", "extra"], apart);
-    assert_eq!(met.len(), EXTRA.len(), "an entry of `EXTRA` is not met");
 }

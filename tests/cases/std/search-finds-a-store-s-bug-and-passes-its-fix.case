@@ -1,0 +1,112 @@
+# Searched storage (systems.md §21.14): `weir explore` finds, as an outcome of -2, the store
+# bugs a disk's crashes and failed syncs expose, and passes each fix, a one-line change to the
+# program, on every history within the same budget: a log that retries a failed `sync`, after
+# which no sync makes the writes durable (`search_fsync_retry.weir`, `disk_world`); a file
+# replaced by a rename with no sync of its directory, which a crash takes back
+# (`search_dir_sync.weir`); a server in `net_world` whose disk (`disk_faults`) fails a sync
+# it retries (`search_net_disk.weir`); a `node` in `net_world` that acknowledges a write
+# before syncing it, which its crash loses (`search_node_disk.weir`, `Reboot.crash` calling
+# `lose_unsynced`); and a log whose recovery never compares its records' check bytes, which a
+# crash that tears a record's second half off, the file as long as if it were written, fools
+# (`search_torn_record.weir`).
+-- replaces tests/std.rs storage_bugs_found_by_search
+-- run cd «root»; weir explore tests/std/search_fsync_retry.weir
+-- out
+paths: 73 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 51 paths
+  value -2: 4 paths
+  value -1: 18 paths
+-- copy tests/std/search_fsync_retry.weir m.weir
+-- edit m.weir
+     let synced = false;
+-    while !synced && tries < 3 {
++    while !synced && tries < 1 {
+-- run weir explore m.weir
+-- out
+paths: 65 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 36 paths
+  value -1: 29 paths
+-- run cd «root»; weir explore tests/std/search_dir_sync.weir
+-- out
+paths: 9 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 4 paths
+  value -2: 5 paths
+-- copy tests/std/search_dir_sync.weir m.weir
+-- edit m.weir
+     match w {
+-        Ok(1) => d.rename(tmp, cur),
++        Ok(1) => match d.rename(tmp, cur) {
++            Ok(_) => d.sync(),
++            Err(e) => Err(e),
++        },
+-- run weir explore m.weir
+-- out
+paths: 10 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 10 paths
+-- run cd «root»; weir explore tests/std/search_net_disk.weir
+-- out
+paths: 41 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 3: 22 paths
+  value -2: 1 paths
+  value 2: 15 paths
+  value 1: 3 paths
+-- copy tests/std/search_net_disk.weir m.weir
+-- edit m.weir
+     let synced = false;
+-    while !synced && tries < 3 {
++    while !synced && tries < 1 {
+-- run weir explore m.weir
+-- out
+paths: 38 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 3: 5 paths
+  value 2: 21 paths
+  value 1: 12 paths
+-- run cd «root»; weir explore tests/std/search_node_disk.weir
+-- out
+paths: 13 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 3: 10 paths
+  value -2: 3 paths
+-- copy tests/std/search_node_disk.weir m.weir
+-- edit m.weir
+ fn append(log: &Writer, b: &[u8], at: usize) -> Bool with Net {
+-    log.write_at(b, at) == Ok(1)
++    log.write_at(b, at) == Ok(1) && log.sync().is_ok()
+-- run weir explore m.weir
+-- out
+paths: 13 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 3: 13 paths
+-- run cd «root»; weir explore tests/std/search_torn_record.weir
+-- out
+paths: 36 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 34 paths
+  value -2: 2 paths
+-- err
+warning[S-UnusedVar]: unused variable `c`; if that is meant, write `_c`
+  --> tests/std/search_torn_record.weir:41:13
+   |
+41 |         let c = byte(b, k *% 3 +% 2);
+   |             ^
+help: write `_c`
+   |
+41 |         let _c = byte(b, k *% 3 +% 2);
+   |             +
+
+-- copy tests/std/search_torn_record.weir m.weir
+-- edit m.weir
+         let c = byte(b, k *% 3 +% 2);
+-        if tag == 1 {
++        if tag == 1 && c == check(v) {
+-- run weir explore m.weir
+-- out
+paths: 36 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 2: 36 paths

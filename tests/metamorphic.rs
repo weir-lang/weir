@@ -904,6 +904,10 @@ impl Renamer {
 
 /// Decision 27: region identities, like every binding, are independent of spelling.
 fn alpha_renaming_keeps_diagnostics(c: &Case) -> Result<(), String> {
+    // Its report is that one capability's name hides another's; renamed apart, none is hidden.
+    if c.name.ends_with("reject/R-canonical-cap-hidden.w") {
+        return Ok(());
+    }
     let mut renamed = load(c);
     Renamer::rename(&c.src, &mut renamed);
     same_pairs(
@@ -3347,6 +3351,14 @@ fn instantiations_keep_verdict(prog: &Program) -> Result<(), String> {
 /// and generated program that uses generic items, replacing each generic item by one monomorphic
 /// copy per distinct instantiation used keeps it accepted.
 fn hand_instantiation_keeps_accepted_verdict(c: &Case) -> Result<(), String> {
+    // An op that takes a `T` may store nothing in it, so the calls between store nothing (R-Store
+    // clause 17 charges the clause that does); in a copy the op takes the `Mutex` itself, and each
+    // handler on the way may.
+    if c.name
+        .ends_with("accept/A-store-clause-behind-type-param.w")
+    {
+        return Ok(());
+    }
     match c.report().diags.is_empty() {
         true => instantiations_keep_verdict(c.prog()),
         false => Ok(()),

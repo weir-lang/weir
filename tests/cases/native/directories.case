@@ -1,0 +1,63 @@
+# A program is handed directories by name.
+-- replaces tests/native.rs preopened_directories_real_backends
+-- replaces tests/native.rs net_and_files_on_one_executor_real_backends
+-- file p.weir
+use std::fs::{Blocking, preopen};
+
+fn main() -> Int with Sys, Alloc, Panic {
+let name = [0u8; 4];
+name.put_str(0, "data");
+let path = [0u8; 5];
+path.put_str(0, "x.txt");
+with Blocking {
+    match preopen(&name) {
+        Ok(d) => match d.read_all(&path) {
+            Ok(b) => b.len().wrap::<Int>(),
+            Err(e) => 0 -% e.errno().unwrap_or(0),
+        },
+        Err(e) => 0 -% e.errno().unwrap_or(0),
+    }
+}
+}
+-- file d/x.txt (no newline)
+hello
+-- copy tests/std/net_files.weir net_files.weir
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+weir run --dir d:data p.weir
+weir build -o p p.weir
+weir build -o net_files net_files.weir
+for d in uring epoll
+do
+    export WEIR_DEVICE=$d
+    for n in d:data d:other nowhere:data; do WEIR_RT="--report --dir $n" ./p; echo $?; done
+    mkdir at
+    (cd at && WEIR_RT=--report ../net_files)
+    rmdir at
+done
+-- run bash go.sh
+-- out
+outcome: value 5
+trace: 
+outcome: value 5
+trace: 
+0
+outcome: value -2
+trace: 
+0
+2
+outcome: value 0
+trace: kept ping, evented done, kept ping, blocking done
+outcome: value 5
+trace: 
+0
+outcome: value -2
+trace: 
+0
+2
+outcome: value 0
+trace: kept ping, evented done, kept ping, blocking done
+-- err
+weir: `--dir nowhere:data`: No such file or directory
+weir: `--dir nowhere:data`: No such file or directory

@@ -1,0 +1,146 @@
+# A file is mapped where the process could pay for a copy of it beside those it owes already, by the
+# memory its cgroup leaves; and a copy that then has no room leaves a writer waiting on the lease.
+# Where systemd gives a user no scope of its own there is nothing to ask, and it says what is wanted.
+-- replaces tests/native/map.rs two_maps_leave_room_for_two_copies_real_backends
+-- replaces tests/native/map.rs a_copy_the_room_cannot_hold_keeps_the_lease_real_backends
+-- file two.weir
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::string::{print};
+
+// Maps `b` while `a` is mapped.
+fn two(dir: &Dir) with Fs, Stdout {
+    match dir.map(b"a") {
+        Ok(_held) => match dir.map(b"b") {
+            Ok(_) => print(f"a: mapped\nb: mapped\n"),
+            Err(e) => print(f"a: mapped\nb: {e}\n"),
+        },
+        Err(e) => print(f"a: {e}\n"),
+    }
+}
+
+fn main() -> Int with Sys, Stdout {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                two(&dir);
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+-- file fills.weir
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Dir, Fs, cwd};
+use std::io::{read_line};
+use std::string::{print};
+
+fn fills(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Stdin, Stdout, Alloc {
+    let a = dir.map(b"a")?;
+    let big: Buf<u8> = Buf::new();
+    let page = [1u8; 4096];
+    for _ in 0..51200 { big.extend_from_slice(&page) };
+    dir.write_all(b"ready", b"")?;
+    let line: Buf<u8> = Buf::new();
+    let _ = read_line(&mut line);
+    let x = a.bytes();
+    if 0 < x.len() {
+        let first = x[0];
+        print(f"{x.len()} {first} {big.len()}\n")
+    };
+    Ok(())
+}
+
+fn main() -> Int with Sys, Stdin, Stdout, Alloc {
+    with Blocking {
+        match cwd() {
+            Ok(dir) => {
+                if let Err(e) = fills(&dir) { print(f"refused: {e}\n") };
+                0
+            },
+            Err(_) => 1,
+        }
+    }
+}
+-- file writer.py
+import errno, os, sys
+try:
+    os.close(os.open("a", os.O_WRONLY | os.O_NONBLOCK))
+    print("writes")
+except OSError as e:
+    print("waits" if e.errno == errno.EWOULDBLOCK else e)
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+within() { m=$1; shift; systemd-run --user --scope -q -p MemorySwapMax=0 -p MemoryMax=$m "$@"; }
+weir build -o two two.weir && weir build -o fills fills.weir
+within 300M true 2> /dev/null || { cat want; exit; }
+truncate -s 150M a b
+for d in uring epoll; do within 300M env WEIR_DEVICE=$d WEIR_RT=--report ./two; done
+mkfifo in
+for d in uring epoll
+do
+    for m in 300M 372M
+    do
+        rm -f ready a; truncate -s 150M a
+        within $m env WEIR_DEVICE=$d WEIR_RT=--report ./fills < in > out &
+        exec 4> in
+        for _ in $(seq 400); do [ -e ready ] && break; sleep 0.05; done
+        python3 writer.py; sleep 0.1; python3 writer.py
+        echo go >&4; exec 4>&-
+        wait $! || echo "exit $?"
+        head -1 out; python3 writer.py
+    done
+done
+-- file want
+a: mapped
+b: Cannot allocate memory
+outcome: value 0
+trace: 
+a: mapped
+b: Cannot allocate memory
+outcome: value 0
+trace: 
+waits
+waits
+157286400 0 209715200
+writes
+waits
+waits
+157286400 0 209715200
+writes
+waits
+waits
+157286400 0 209715200
+writes
+waits
+waits
+157286400 0 209715200
+writes
+-- run bash go.sh
+-- out
+a: mapped
+b: Cannot allocate memory
+outcome: value 0
+trace: 
+a: mapped
+b: Cannot allocate memory
+outcome: value 0
+trace: 
+waits
+waits
+157286400 0 209715200
+writes
+waits
+waits
+157286400 0 209715200
+writes
+waits
+waits
+157286400 0 209715200
+writes
+waits
+waits
+157286400 0 209715200
+writes

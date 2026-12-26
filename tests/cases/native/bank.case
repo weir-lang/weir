@@ -1,0 +1,42 @@
+# A bank whose deposits meet a failing network: each world it runs in, and the failure a search finds,
+# played again.
+-- replaces tests/native.rs sim_demo_runs_natively_and_replays_the_explored_failure
+-- copy examples/bank/bank.weir bank.weir
+-- copy examples/bank/search.weir search.weir
+-- copy examples/bank/threads.weir threads.weir.in
+-- copy examples/bank/io_uring.weir io_uring.weir.in
+-- copy examples/bank/sweep.weir sweep.weir.in
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+# Below the ports the system gives out, one of which another connection may hold.
+port=$((20000 + $$ % 12000))
+put() { for f in *.in; do sed "s/$1/$2/" $f > ${f%.in}; done; }
+export WEIR_RT=--report
+put '710[01];\(.*\)' "$port;\\1"
+sed 's/let seeds = 25;/let seeds = 400;/' sweep.weir.in > sweep.weir
+for p in threads io_uring sweep search; do weir build -O -o $p $p.weir; done
+for p in threads io_uring; do for d in sim uring epoll; do WEIR_DEVICE=$d ./$p; done; done
+export WEIR_DEVICE=sim
+./sweep | head -n 1
+c=$(weir explore --stop-on-failure search.weir | sed -n 's/^coin: //p')
+WEIR_RT="--report --coins $c" ./search
+echo $?
+-- run bash go.sh
+-- out
+outcome: value 0
+trace: balance 5
+outcome: value 0
+trace: balance 5
+outcome: value 0
+trace: balance 5
+outcome: value 0
+trace: balance 5
+outcome: value 0
+trace: balance 5
+outcome: value 0
+trace: balance 5
+outcome: value 0
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 27:9
+trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
+9

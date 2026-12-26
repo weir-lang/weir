@@ -460,6 +460,7 @@ holes! { |o, d|
     glue_alias_reentry 40 [NoReentry, Loan] (o);
     installed_alias_reentry 40 [NoReentry] (o);
     guarded_slot_abort 30 [Escape, Bound] (o);
+    release_writes_fact 30 [EntryFact] (o);
     shared_reentry 40 [NoReentry] (o);
     owner_over_loan 30 [Loan] (o);
     array_range_escape 30 [Escape, Loan] (o);
@@ -12058,6 +12059,54 @@ impl<S: Source> Gen<S> {
         let v = self.simple_int().code;
         let call = self.guarded(Val::int(format!("{f}[{al}, {fr}]({c}, {v})")).calling(true));
         self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// An owner over a handler whose `free` clause writes `y` is released while a fact read
+    /// through a borrow of `y` stands: at a block's end, over an overwritten slot, by a callee
+    /// handed the slot (decisions 16577, 16578). Neighbour: the fact is read again first.
+    fn release_writes_fact(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let (k, w, need, mk, empty) = (
+            self.fresh("Kx"),
+            self.fresh("Wx"),
+            self.fresh("needx"),
+            self.fresh("mkx"),
+            self.fresh("emptyx"),
+        );
+        let (a, y, b, p, o) = (
+            self.fresh("ax"),
+            self.fresh("yx"),
+            self.fresh("bx"),
+            self.fresh("px"),
+            self.fresh("ox"),
+        );
+        self.items
+            .push(format!("struct {k}: forget copy {{ v: Int }}"));
+        self.items.push(format!(
+            "handler {w}<r: region>[up: Alloc](y: Ref[r] {k}) for Alloc region up shared {{ tail alloc(l: Layout) {{ up.alloc(l) }} tail free(m: Mem[_]) {{ let y = self.y; y.v = 99; up.free(m) }} tail resize(m: &mut Mem[_], l: Layout) {{ up.resize(m, l) }} }}"
+        ));
+        self.items
+            .push(format!("fn {need}(x: Int) -> Int requires x < 10 {{ x }}"));
+        self.items.push(format!(
+            "fn {mk}[b: Alloc]() -> Option<Arena> {{ let a = arena[b](); let r = alloc_ref(a, 5); Some<Arena>(a) }}"
+        ));
+        self.items.push(format!(
+            "fn {empty}(h: &mut Option<Arena>) -> Unit {{ *h = None<Arena>() }}"
+        ));
+        let release = match self.rng.below(3) {
+            0 => format!("{{ let hx = {o}; () }}"),
+            1 => format!("{o} = None<Arena>()"),
+            _ => format!("{empty}(&mut {o})"),
+        };
+        let read = match self.chance(0.35) {
+            true => format!("if {p}.v < 10 {{ {need}({p}.v) }} else {{ 0 }}"),
+            false => format!("{need}({p}.v)"),
+        };
+        out.push(format!(
+            "{{ let {a} = arena[{al}](); let {y} = alloc_ref({a}, {k} {{ v: 3 }}); with {b} = {w}[{al}]({y}) {{ let {p} = &*{y}; let {o} = {mk}[{b}](); if {p}.v < 10 {{ {release}; {read} }} else {{ 0 }} }}; () }};"
+        ));
     }
 
     /// A slot declared in a guarded block holds an arena over a handler installed inside it,

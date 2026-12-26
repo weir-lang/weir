@@ -16,6 +16,9 @@ The tools are in docs/commands.md; a finding becomes a decision and a corpus cas
 - **Wrong rejection**: `--explain` on the diagnostic's line names the emitting `src/check/*.rs:N` and the state it judged.
 - **Generator failure**: start from the minimised `target/generate-failures/<seed>.w`, then as above.
   A property test that writes `#[hegel::test(test_cases = N)]` ignores `HEGEL_TEST_CASES`: for a longer hunt run its test binary again.
+- **A finding of `selfhost/fuzz`**: it is printed as a corpus case, with the number that draws it again: `fuzz --mode <mode> --first N --count 1`, or `--show N` for the program before it was made short.
+  Ask Rust first (`weir check`): what it refuses is a hole of the self-hosted checker alone, and its rule names the module to read; what both accept is a hole of the language or a fault of the interpreter.
+  `--without RULE` leaves a rule's reports out, which says whether the fuzzer reaches the programs that only that rule refuses. After `DIED` or a halt, `--loud` names the step.
 - **Unconformed finding** (`unconformed[guard|start|release|backing]`, a corpus or surface FAIL "control conformance", or `explore --conform` exit 8): code ran at a point the check never ran it at.
   The miss names the point, the node's site and the `--coins` of the first path that took it; `weir run --coins … --trace-steps` shows the run there, and `--explain` on the point's line what the checker did there.
   Either the checker misses a place code runs (a hole until traced: R-Envelope's callback trial, a scheduling point, a release) or the interpreter's point attribution is wrong (`Crossing` in `src/interp.rs`); fix the side that is wrong and pin it with a §5.K.60-style case.

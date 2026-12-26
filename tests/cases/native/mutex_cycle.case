@@ -1,0 +1,35 @@
+# Threads that each hold what another waits for are told of, not waited for.
+-- replaces tests/native.rs mutex_cycle_deadlocks_on_threads
+-- file p.w
+effect E { tail op run() -> Int; }
+handler C[th: Threads, l: Lock, l2: Lock] for E shared cross {
+    tail run() {
+        let a = mutex(0);
+        let b = mutex(0);
+        let fa = atomic(0);
+        let fb = atomic(0);
+        par[th] i in 0..2 {
+            if i == 0 {
+                l.with_lock(&a, |x: &mut Int| -> Unit {
+                    atomic_store(&fa, 1, SeqCst);
+                    loop { if atomic_load(&fb, SeqCst) == 1 { break } else { () } };
+                    l2.with_lock(&b, |y: &mut Int| -> Unit { *y = *y +% 1 })
+                })
+            } else {
+                l.with_lock(&b, |x: &mut Int| -> Unit {
+                    atomic_store(&fb, 1, SeqCst);
+                    loop { if atomic_load(&fa, SeqCst) == 1 { break } else { () } };
+                    l2.with_lock(&a, |y: &mut Int| -> Unit { *y = *y +% 1 })
+                })
+            }
+        };
+        l.with_lock(&a, |p: &mut Int| -> Int { *p })
+    }
+}
+fn main[th: Threads, l: Lock, l2: Lock]() -> Int { with c = C[th, l, l2] { c.run() } }
+-- run weir build -O -o p p.w
+-- run env WEIR_DEVICE=sim WEIR_RT=--report timeout 60 ./p
+-- exit 4
+-- out
+outcome: inconclusive (deadlock)
+trace: 

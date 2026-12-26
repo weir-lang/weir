@@ -1,0 +1,91 @@
+# What the backend has no code for ends a build with 2 and leaves no file.
+-- replaces tests/native.rs growing_instances_refused
+-- replaces tests/native.rs cli_weir_build_flags_and_exit_codes
+-- file grows.weir
+use std::sched::{drop_empty, pop, push, queue};
+
+effect Push {
+    linear fn yield(x: Int);
+}
+
+handler Sum(mut t: Int) for Push {
+    fn yield(x) cont k {
+        self.t +%= x;
+        resume k(())
+    }
+}
+
+handler Drop0(mut q: Queue<Unit, linear>) for Push {
+    fn yield(x) cont k {
+        push(self.q, k);
+        let j = pop(self.q);
+        resume j(())
+    }
+    finally {
+        drop_empty(self.q)
+    }
+}
+
+fn lvl(n: Int) -> Int with Push, Alloc {
+    yield(n);
+    if n == 0 {
+        0
+    } else {
+        let w = with Drop0(queue()) { lvl(n -% 1) };
+        w +% 1
+    }
+}
+
+fn main() -> Int with Alloc {
+    with Sum(0) { lvl(10) }
+}
+-- file enums.w
+enum E: forget copy { A(Int), B }
+fn main() -> Array[2] E { array_repeat(A(3), 2usize) }
+-- file bad.w
+fn main() -> Int { unknown_var }
+-- run weir run grows.weir
+-- out
+outcome: value 10
+trace: 
+-- err
+warning[S-UnusedVar]: unused variable `x`; if that is meant, write `_x`
+  --> grows.weir:15:14
+   |
+15 |     fn yield(x) cont k {
+   |              ^
+help: write `_x`
+   |
+15 |     fn yield(_x) cont k {
+   |              +
+
+-- run weir build -o p grows.weir
+-- exit 2
+-- err
+warning[S-UnusedVar]: unused variable `x`; if that is meant, write `_x`
+  --> grows.weir:15:14
+   |
+15 |     fn yield(x) cont k {
+   |              ^
+help: write `_x`
+   |
+15 |     fn yield(_x) cont k {
+   |              +
+
+outside the native slice: a function instantiated inside 128 of its own instances, `lvl` in `Drop0`
+-- gone p
+-- run weir build -o p enums.w
+-- exit 2
+-- err
+outside the native slice: a `main` answering an array of enums, in `main`
+-- gone p
+-- run weir build -o p bad.w
+-- exit 1
+-- err
+error[W-Name]: `unknown_var` is not in scope
+ --> bad.w:1:20
+  |
+1 | fn main() -> Int { unknown_var }
+  |                    ^^^^^^^^^^^
+
+-- gone p

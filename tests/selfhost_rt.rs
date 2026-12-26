@@ -19,7 +19,7 @@ use selfhost::ASM;
 
 /// The libraries the runtime is made of, each a file of `selfhost/rt`.
 const PARTS: [&str; 13] = [
-    "alone", "arena", "files", "heap", "lock", "math", "mem", "pages", "reactor", "report",
+    "alone", "arena", "files", "heap", "lock", "malloc", "math", "mem", "reactor", "report",
     "sched", "sim", "trace",
 ];
 

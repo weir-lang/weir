@@ -1,0 +1,59 @@
+# Tasks go on with no descriptor left for a thread to wait by, and a wake reaches a thread that looks.
+-- replaces tests/native.rs attach_under_emfile_real_backends
+-- replaces tests/native.rs woken_park_resumes_without_a_worker_real_backends
+-- replaces tests/native.rs push_chooses_a_thread_that_looks_real_backends
+-- copy tests/native/attach_emfile.w attach_emfile.w
+-- copy tests/native/park_unattached.w park_unattached.w
+-- copy tests/native/park_unattached_reaper.w park_unattached_reaper.w
+-- copy tests/native/reap_choice.w reap_choice.w
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+export WEIR_RT=--report
+for p in attach_emfile park_unattached park_unattached_reaper reap_choice; do weir build -O -o $p $p.w; done
+cpu=$(sed -n 's/^Cpus_allowed_list:[^0-9]*\([0-9]*\).*/\1/p' /proc/self/status)
+woken='s/^outcome: value \([0-9]\{1,4\}\)011$/woken/p'
+for d in uring epoll
+do
+    export WEIR_DEVICE=$d
+    : > f
+    (ulimit -n 32; exec timeout 60 ./attach_emfile)
+    timeout 60 ./park_unattached | sed -n "$woken"
+    (ulimit -n 4; exec timeout 60 ./park_unattached) | sed -n "$woken"
+    (ulimit -n 6; exec timeout 60 ./park_unattached_reaper)
+    for i in 1 2 3 4 5; do timeout 60 taskset -c $cpu ./reap_choice; done
+done
+-- run bash go.sh
+-- out
+outcome: value 241000
+trace: 
+woken
+woken
+outcome: value 2
+trace: 
+outcome: value 111
+trace: 
+outcome: value 111
+trace: 
+outcome: value 111
+trace: 
+outcome: value 111
+trace: 
+outcome: value 111
+trace: 
+outcome: value 241000
+trace: 
+woken
+woken
+outcome: value 2
+trace: 
+outcome: value 111
+trace: 
+outcome: value 111
+trace: 
+outcome: value 111
+trace: 
+outcome: value 111
+trace: 
+outcome: value 111
+trace: 
