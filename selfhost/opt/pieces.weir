@@ -14,7 +14,8 @@ use std::cmp::{max};
 use std::id::{BitSet};
 use ast::{InlineHint};
 use native::cpu::{Feature, Features, NONE};
-use native::mir::{Bin, Cast, Fun, FunId, Inst, Mir, Reg, Rep, Run, Slot, Test, Un, Val, bytes, truth};
+use native::mir::{Bin, Cast, Fun, FunId, Inst, Lane, Mir, Reg, Rep, Run, Slot, Test, Un, Val, bytes};
+use native::mir::{lanes, truth, vector};
 use opt::body::{Body, operands, replace_each, with_operands};
 
 // The bytes of the shortest piece, to which each is aligned in memory.
@@ -58,17 +59,12 @@ impl Knife {
 
 // `n` lanes as wide as those of `r`.
 fn lanes_of(r: Rep, n: u32) -> Rep {
-    match r {
-        Rep::Lanes(_, w) => Rep::Lanes(n, w),
-        Rep::Reals(_, w) => Rep::Reals(n, w),
-        Rep::Truths(_, w) => Rep::Truths(n, w),
-        _ => r,
-    }
+    if let Rep::Vector(of, _, w) = r { vector(of, n, u32::from(w)) } else { r }
 }
 
 // How many lanes `r` has, and how many bits each.
 fn shape(r: Rep) -> (u32, u32) {
-    if let Rep::Lanes(n, w) | Rep::Reals(n, w) | Rep::Truths(n, w) = r { (n, w) } else { (1, 64) }
+    if r is Rep::Vector(_, _, _) { lanes(r) } else { (1, 64) }
 }
 
 // Where the pieces of a value are.
@@ -135,7 +131,7 @@ fn held(i: &Inst) -> Option<(Rep, Rep)> {
 }
 
 fn is_vector(r: Rep) -> Bool {
-    r is Rep::Lanes(_, _) | Rep::Reals(_, _) | Rep::Truths(_, _)
+    r is Rep::Vector(_, _, _)
 }
 
 // Whether the code of `f` has a vector to cut, or a call where one of the two does.
@@ -579,7 +575,7 @@ const CUT: u32 = 0x8000_0000;
 // What `Madd` of two `r` answers.
 fn summed(r: Rep) -> Rep {
     let (n, w) = shape(r);
-    Rep::Lanes(n / 2, w *% 2)
+    vector(Lane::Int, n / 2, w *% 2)
 }
 
 fn within(align: u64) -> u64 {

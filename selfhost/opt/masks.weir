@@ -3,7 +3,7 @@
 // where a mask holds is taking the mask away, whose lanes are -1 there. Whether a mask holds anywhere is
 // asked of its bits where those are wanted later.
 use std::buf::{Buf};
-use native::mir::{Bin, Inst, Reg, Rep, Test, Val};
+use native::mir::{Lane, Bin, Inst, Reg, Rep, Test, Val};
 use opt::blocks::{Blocks};
 use opt::body::{Body, each_operand};
 
@@ -89,7 +89,7 @@ fn opposite(a: &mut Body) -> Bool with Alloc, Panic {
 // The opposite of `i`, a comparison of vectors that takes one more instruction than that.
 fn turned(i: Inst) -> Option<Inst> {
     let Inst::Test(d, o, r, x, y) = i else { return None };
-    let Rep::Lanes(_, bits) = r else { return None };
+    let Rep::Vector(Lane::Int, _, bits) = r else { return None };
     match o {
         Test::Ne => Some(Inst::Test(d, Test::Eq, r, x, y)),
         LeS => Some(Inst::Test(d, LtS, r, y, x)),
@@ -109,7 +109,7 @@ struct Same: forget copy {
 fn counted(a: &mut Body) -> Bool with Alloc, Panic {
     let known: Buf<Same> = Buf::new();
     for i in &a.code {
-        if let Inst::Un(reg, Splat, Rep::Lanes(_, _), Val::Bits(n)) = *i {
+        if let Inst::Un(reg, Splat, Rep::Vector(Lane::Int, _, _), Val::Bits(n)) = *i {
             known.push(Same { reg, n })
         }
     };
@@ -117,8 +117,8 @@ fn counted(a: &mut Body) -> Bool with Alloc, Panic {
     let ones: Buf<Reg> = Buf::new();
     for i in &a.code {
         let (d, so) = match *i {
-            Inst::Select(d, Rep::Lanes(_, _), _, x, y) => (d, is(x, 1) && is(y, 0)),
-            Inst::Cast(d, ExtU, Rep::Truths(_, v), Rep::Lanes(_, w), _) => (d, v == w),
+            Inst::Select(d, Rep::Vector(Lane::Int, _, _), _, x, y) => (d, is(x, 1) && is(y, 0)),
+            Inst::Cast(d, ExtU, Rep::Vector(Lane::Truth, _, v), Rep::Vector(Lane::Int, _, w), _) => (d, v == w),
             _ => continue,
         };
         if so && ones.len() < MOST { ones.push(d) }
@@ -141,9 +141,15 @@ fn counted(a: &mut Body) -> Bool with Alloc, Panic {
     let has = |v: Val| ones.iter().any(|o| v == Val::Reg(*o));
     for i in &mut a.code {
         match *i {
-            Inst::Select(d, Rep::Lanes(n, bits), c, _, _)
-            | Inst::Cast(d, _, _, Rep::Lanes(n, bits), c) if has(Val::Reg(d)) => {
-                *i = Inst::Cast(d, ExtS, Rep::Truths(n, bits), Rep::Lanes(n, bits), c)
+            Inst::Select(d, Rep::Vector(Lane::Int, n, bits), c, _, _)
+            | Inst::Cast(d, _, _, Rep::Vector(Lane::Int, n, bits), c) if has(Val::Reg(d)) => {
+                *i = Inst::Cast(
+                    d,
+                    ExtS,
+                    Rep::Vector(Lane::Truth, n, bits),
+                    Rep::Vector(Lane::Int, n, bits),
+                    c,
+                )
             },
             Inst::Bin(d, Bin::Add, r, x, y) => {
                 if has(x) {

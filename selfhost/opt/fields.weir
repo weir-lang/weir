@@ -13,7 +13,7 @@
 use std::buf::{Buf};
 use std::cmp::{max, min};
 use std::test::{assert, assert_eq};
-use native::mir::{Bin, Cast, Inst, Reg, Rep, Slot, Val, bytes};
+use native::mir::{Lane, Bin, Cast, Inst, Reg, Rep, Slot, Val, bytes};
 use opt::body::{Body, each_operand, is_scalar};
 
 // Bytes into a slot.
@@ -113,6 +113,24 @@ struct Moved: forget copy {
     len: u64,
 }
 
+// Whether some slot may be accessed in parts: one is, or an address in one is made, or that of one is
+// put where it is read from again. Else each is whole already.
+fn is_parted(a: &Body) -> Bool with Panic {
+    let part = |p: Val, r: Rep| {
+        if let Val::Slot(s) = p { bytes(r) < a.slots[usize::from(s.0)].size } else { false }
+    };
+    for i in &a.code {
+        let parts = match *i {
+            Load(_, r, p, _) => part(p, r),
+            Store(r, v, p, _) => v is Val::Slot(_) || part(p, r),
+            Offset(_, p, _, _) | Within(_, p, _, _) => p is Val::Slot(_),
+            _ => false,
+        };
+        if parts { return true }
+    };
+    false
+}
+
 pub struct Fields {
     // The place each register is the address of.
     places: Buf<Option<Place>>,
@@ -172,7 +190,7 @@ fn whole(bytes: u64) -> Rep {
         1 => Rep::I8,
         2 => Rep::I16,
         4 => Rep::I32,
-        WIDEST => Rep::Lanes(16, 8),
+        WIDEST => Rep::Vector(Lane::Int, 16, 8),
         _ => Rep::I64,
     }
 }
@@ -208,6 +226,7 @@ impl Fields {
     // Writes `a` to `to` with its slots taken apart; `false` where none can be and nothing is
     // written, or where, asked `again`, none was not already.
     pub fn write(&mut self, a: &Body, to: &mut Body, again: Bool) -> Bool with Alloc, Panic {
+        if again && !is_parted(a) { return false };
         self.barred.clear();
         let some = true;
         for k in 0..TURNS {
@@ -622,7 +641,7 @@ impl Fields {
                 return match g.rep {
                     Rep::I1 => Rep::I8,
                     Rep::Ptr => Rep::I64,
-                    Rep::Truths(n, w) => Rep::Lanes(n, w),
+                    Rep::Vector(Lane::Truth, n, w) => Rep::Vector(Lane::Int, n, w),
                     r => r,
                 }
             };
@@ -788,12 +807,17 @@ fn turned(b: &mut Body, v: Val, from: Rep, to: Rep) -> Val with Alloc, Panic {
     if is_vector(from) || is_vector(to) {
         // A mask is its lanes' lowest bits, and all of each lane where it is written.
         let (v, from) = match from {
-            Rep::Truths(n, w) => (cast(ExtS, from, Rep::Lanes(n, w), v), Rep::Lanes(n, w)),
+            Rep::Vector(Lane::Truth, n, w) => (cast(
+                ExtS,
+                from,
+                Rep::Vector(Lane::Int, n, w),
+                v,
+            ), Rep::Vector(Lane::Int, n, w)),
             _ => (v, from),
         };
-        let Rep::Truths(n, w) = to else { return cast(Same, from, to, v) };
-        let v = cast(Same, from, Rep::Lanes(n, w), v);
-        return cast(Cast::Trunc, Rep::Lanes(n, w), to, v)
+        let Rep::Vector(Lane::Truth, n, w) = to else { return cast(Same, from, to, v) };
+        let v = cast(Same, from, Rep::Vector(Lane::Int, n, w), v);
+        return cast(Cast::Trunc, Rep::Vector(Lane::Int, n, w), to, v)
     };
     let v = match from {
         Rep::Ptr => cast(PtrToInt, from, x, v),

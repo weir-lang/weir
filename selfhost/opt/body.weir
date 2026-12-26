@@ -160,6 +160,7 @@ impl Body {
             sum += match *i {
                 Inst::Label(_) | Within(_, _, Val::Bits(_), _) | First(_, _) | Second(_, _) => 0,
                 Jump(_) | Pair(_, _, _) | Inst::Cast(_, PtrToInt | IntToPtr | Same, _, _, _) => 0,
+                Inst::Trade { .. } => 1,
                 _ => 1 + (if let Some(run) = operands(i) { run.len } else { 0 }),
             }
         }
@@ -209,6 +210,7 @@ impl Body {
                 Inst::Call(_, _, _, run) | Inst::Runtime(_, _, run) | Inst::Foreign(_, _, run) => {
                     run.at += args
                 },
+                Inst::Trade { of, .. } => of.at += args,
                 _ => (),
             }
         }
@@ -225,6 +227,7 @@ pub fn operands(i: &Inst) -> Option<Run> {
         Inst::Call(_, _, _, args) | Inst::Runtime(_, _, args) | Inst::Foreign(_, _, args) => {
             Some(args)
         },
+        Inst::Trade { of, .. } => Some(of),
         _ => None,
     }
 }
@@ -235,6 +238,9 @@ pub fn with_operands(i: Inst, args: Run) -> Inst {
         Inst::Call(v, u, g, _) => Inst::Call(v, u, g, args),
         Inst::Runtime(v, g, _) => Inst::Runtime(v, g, args),
         Inst::Foreign(v, g, _) => Inst::Foreign(v, g, args),
+        Inst::Trade { was, ok, rep, order, failed, weak, .. } => {
+            Inst::Trade { was, ok, rep, of: args, order, failed, weak }
+        },
         _ => i,
     }
 }
@@ -267,17 +273,13 @@ pub fn replace_each<F: Fn(Val) -> Val>(i: &mut Inst, f: F) with F::E, Panic {
             *b = f(*b);
             *c = f(*c)
         },
-        Inst::Trade { cell, old, next, .. } => {
-            *cell = f(*cell);
-            *old = f(*old);
-            *next = f(*next)
-        },
         Return(u, v) => {
             *u = f(*u);
             if let Some(v) = v { *v = f(*v) }
         },
         Inst::Label(_) | Jump(_) | Inst::Fence(_, _) | Unreachable => (),
         Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) | Inst::Foreign(_, _, _) => (),
+        Inst::Trade { .. } => (),
         _ => Panic.panic("a form `native::step` writes away"),
     }
 }
@@ -310,11 +312,6 @@ pub fn each_operand<F: Fn(Val)>(i: &Inst, args: &[Val], f: F) with F::E, Panic {
             f(b);
             f(c)
         },
-        Inst::Trade { cell, old, next, .. } => {
-            f(cell);
-            f(old);
-            f(next)
-        },
         Return(u, v) => {
             f(u);
             if let Some(v) = v { f(v) }
@@ -323,6 +320,7 @@ pub fn each_operand<F: Fn(Val)>(i: &Inst, args: &[Val], f: F) with F::E, Panic {
         Inst::Call(_, _, _, run) | Inst::Runtime(_, _, run) | Inst::Foreign(_, _, run) => {
             for &v in run.of(args) { f(v) }
         },
+        Inst::Trade { of, .. } => for &v in of.of(args) { f(v) },
         _ => Panic.panic("a form `native::step` writes away"),
     }
 }
@@ -411,7 +409,7 @@ fn is_slot(v: Val, s: Slot) -> Bool {
 
 // Whether a value held as `r` is one register's: neither a view nor a vector nor memory.
 pub fn is_scalar(r: Rep) -> Bool {
-    !(r is Rep::View | Rep::Memory | Rep::Lanes(_, _) | Rep::Truths(_, _) | Rep::Reals(_, _))
+    !(r is Rep::View | Rep::Memory | Rep::Vector(_, _, _))
 }
 
 // How what `i` writes is held, where it does no more than write one scalar and cannot fail.

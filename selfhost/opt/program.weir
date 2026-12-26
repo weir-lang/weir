@@ -10,6 +10,7 @@ use std::id::{Id};
 use ast::{InlineHint};
 use many::{Many, cut, each};
 use native::mir::{Fun, FunId, Inst, Mir};
+use native::options::{Size};
 use opt::apart::{apart};
 use opt::asked::{Asked};
 use opt::between::{between};
@@ -44,15 +45,19 @@ use opt::wide::{Wide};
 // How many instructions a function may have for each of its calls to be its code: always; where
 // that adds no more than `ADDED` to the program; and of one with but one call, whose code then
 // goes. Past these the passes and the processor hold more than the call is worth.
-const FAST: Sizes = Sizes { small: 50, middle: 100 };
+const FAST: Sizes = Sizes { small: 50, middle: 100, longer: true };
+// Where only speed does.
+const WIDE: Sizes = Sizes { small: 120, middle: 300, longer: true };
 // Where size counts, one that is no more than the call and what is asked after it.
-const TIGHT: Sizes = Sizes { small: 10, middle: 10 };
+const TIGHT: Sizes = Sizes { small: 10, middle: 10, longer: false };
 const ONCE: usize = 400;
 const ADDED: usize = 4000;
 
 struct Sizes: forget copy {
     small: usize,
     middle: usize,
+    // Whether a loop may be made longer for its turns to be fewer.
+    longer: Bool,
 }
 
 impl Sizes {
@@ -120,6 +125,20 @@ pub fn shortened(m: &mut Mir, start: Option<FunId>) with
     all(m, start, FAST)
 }
 
+// What `size` asks for.
+pub fn made_for(size: Size, m: &mut Mir, start: Option<FunId>) with
+    Many,
+    Lock portable,
+    Alloc portable,
+    Panic portable,
+{
+    match size {
+        Size::Any => shortened(m, start),
+        Larger => all(m, start, WIDE),
+        Small | Smallest => smaller(m, start),
+    }
+}
+
 // As `shortened`, for a program whose size counts for more than its speed: a large one is half the
 // size and runs for a third longer.
 pub fn smaller(m: &mut Mir, start: Option<FunId>) with
@@ -128,6 +147,7 @@ pub fn smaller(m: &mut Mir, start: Option<FunId>) with
     Alloc portable,
     Panic portable,
 {
+    m.small = true;
     all(m, start, TIGHT)
 }
 
@@ -166,7 +186,7 @@ fn all(m: &mut Mir, start: Option<FunId>, sizes: Sizes) with
         let fun = *m.funs.at(f);
         if known.small[n].is_none() || fun.code.len == 0 { continue };
         p.a.read(m, fun);
-        let longer = p.finish(fun, &known.effects);
+        let longer = p.finish(fun, &known.effects, known.sizes.longer);
         if p.end() || longer { p.a.write(m, f) }
     }
 }
@@ -250,7 +270,7 @@ impl Passes {
         };
         let does = known.effects.read(&self.a, &mut self.past);
         if small.is_none() {
-            let _ = self.finish(fun, &known.effects);
+            let _ = self.finish(fun, &known.effects, known.sizes.longer);
             let _ = self.end();
         };
         Made { of: f, does, body: self.a.clone(), small }
@@ -272,12 +292,14 @@ impl Passes {
         does || shares || long || bits || turns || asks
     }
 
-    // Does to the body in `a`, the function `of`'s, what makes it longer, which is for one that no
-    // other takes in; whether it did.
-    fn finish(&mut self, of: Fun, calls: &Effects) -> Bool with Alloc, Panic {
+    // Does to the body in `a`, the function `of`'s, what is for one that no other takes in, and with
+    // `longer` what makes it longer; whether it did.
+    fn finish(&mut self, of: Fun, calls: &Effects, longer: Bool) -> Bool with Alloc, Panic {
         self.blocks.read(&self.a);
         // Most functions have no loop.
-        let does = !self.blocks.loops.is_empty() && self.blocks.plain && self.loops(of, calls);
+        let does = !self.blocks.loops.is_empty()
+            && self.blocks.plain
+            && self.loops(of, calls, longer);
         if between(&self.a, &mut self.b, &self.blocks) {
             does = true;
             swap(&mut self.a, &mut self.b);
@@ -287,12 +309,13 @@ impl Passes {
     }
 
     // What `finish` does to one with loops.
-    fn loops(&mut self, of: Fun, calls: &Effects) -> Bool with Alloc, Panic {
+    fn loops(&mut self, of: Fun, calls: &Effects, longer: Bool) -> Bool with Alloc, Panic {
         let does = self.lift(of, calls);
         if self.either.write(&self.a, &mut self.b, &mut self.blocks) {
             does = true;
             self.anew(of, calls)
         };
+        if !longer { return does };
         if self.ahead.write(&self.a, &mut self.b, &mut self.blocks) {
             does = true;
             self.anew(of, calls)
