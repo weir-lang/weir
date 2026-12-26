@@ -475,10 +475,10 @@ impl Plan {
                         let u = if i is First(_, _) { p } else { n };
                         if held(u) { Same(u) } else { Own }
                     },
-                    _ => made_of(i),
+                    _ => made_of(i, self.regs.wide_masks),
                 }
             },
-            _ => made_of(i),
+            _ => made_of(i, self.regs.wide_masks),
         }
     }
 
@@ -2115,7 +2115,7 @@ fn taken(regs: Registers, m: &Mir, i: Inst) -> Taken with Panic {
 }
 
 // What the value `i` writes is made of, where that is another alone.
-fn made_of(i: Inst) -> Alias {
+fn made_of(i: Inst, wide_masks: Bool) -> Alias {
     match i {
         Inst::Offset(_, p, Val::Bits(k), s) | Within(_, p, Val::Bits(k), s) => {
             let far = (k *% s).wrap::<i64>();
@@ -2134,7 +2134,8 @@ fn made_of(i: Inst) -> Alias {
                 // The same bytes with other lanes; a mask may be held in another way.
                 let masks = from is Rep::Vector(Lane::Truth, _, _)
                     || to is Rep::Vector(Lane::Truth, _, _);
-                return if o is Cast::Same && !masks || is_kept(o, from, to) { Same(v) } else { Own }
+                let kept = o is Cast::Same && !masks || is_kept(o, from, to, wide_masks);
+                return if kept { Same(v) } else { Own }
             };
             match o {
                 Cast::Trunc if !(to is Rep::I1) => Same(v),
@@ -2147,12 +2148,14 @@ fn made_of(i: Inst) -> Alias {
     }
 }
 
-// Whether a mask becomes lanes as wide as its own, all ones where it holds: what a register has.
-fn is_kept(o: Cast, from: Rep, to: Rep) -> Bool {
+// Whether a mask becomes lanes as wide as its own, all ones where it holds: what a register has, where
+// a mask's lanes are of that width there.
+fn is_kept(o: Cast, from: Rep, to: Rep, wide_masks: Bool) -> Bool {
     match (from, to) {
         (Rep::Vector(Lane::Truth, n, w), Rep::Vector(Lane::Int, m, k)) => o is Cast::ExtS
             && n == m
-            && w == k,
+            && w == k
+            && (wide_masks || w == 8),
         _ => false,
     }
 }
