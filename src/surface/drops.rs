@@ -2090,12 +2090,12 @@ fn lone_answer(body: &mut Block) {
     let [Stmt::Let { init, .. }] = &mut body.stmts[..] else {
         return;
     };
-    let mut e = init;
-    if matches!(&e.kind, ExprKind::OnAbort(_, Guard::Block(g)) if answered(g))
-        && let ExprKind::OnAbort(inner, _) = &mut e.kind
-    {
-        e = inner;
-    }
+    // Matched before it is borrowed: stable's borrow checker holds `init` past a failed `let`.
+    let guarded = matches!(&init.kind, ExprKind::OnAbort(_, Guard::Block(g)) if answered(g));
+    let e = match &mut init.kind {
+        ExprKind::OnAbort(inner, _) if guarded => &mut **inner,
+        _ => init,
+    };
     if let ExprKind::Block(b) = &mut e.kind
         && b.stmts.is_empty()
         && let Some(tail) = b.tail.take()

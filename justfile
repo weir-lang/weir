@@ -325,6 +325,9 @@ land branch: _host-room
     plan bless "the blessing (just rebless)"
     # The page's own tests; its engine is selfhost/'s, which no landing builds.
     ! changed playground || plan play "node --test playground/"
+    # What a user's compiler and the macOS build make of the crate: the pinned nightly's borrow
+    # checker takes code that stable's refuses (master went out so on 26 December).
+    ! changed src tests build.rs Cargo.toml Cargo.lock || plan stable "just stable"
     # The proofs on the merge (rule 29): two proof branches each built alone merge unbuilt, and
     # model-diff builds only `kw` (round r8100: a 137 s landing; `just model` after took 634 s).
     ! changed model || plan model "just model"
@@ -376,6 +379,7 @@ land branch: _host-room
             # The model's pin is `mdiff`'s, beside it.
             bless) set -- env XDG_CACHE_HOME="$tree/target/test-cache" just rebless --but-model ;;
             play) set -- node --test playground/ ;;
+            stable) set -- env RUSTC_WRAPPER= CARGO_TARGET_DIR="$tree/target/stable" just stable ;;
             model) set -- just model target/proofs/model ;;
             mdiff) set -- env MODEL_DIFF_PIN=1 just model-diff ;;
             mmd) set -- just model-matrices-diff $mmd ;;
@@ -469,9 +473,10 @@ land branch: _host-room
                     settle
                     moved=$(git -C "$tree" status --short)
                     gated=$(export GIT_INDEX_FILE="$logs/index"; cd "$tree" && git read-tree HEAD && git add -A -- . ':!model' && git write-tree)
-                    keeps "$gated" ${num[play]:+play} ${num[mats]:+mats} $(reads ids "$verdicts" | grep '^t:')
+                    keeps "$gated" ${num[play]:+play} ${num[stable]:+stable} ${num[mats]:+mats} $(reads ids "$verdicts" | grep '^t:')
                     suites_cost
                     [ -z "${num[play]:-}" ] || skip play || start play "$(loose)"
+                    [ -z "${num[stable]:-}" ] || skip stable || start stable "$(loose)"
                     [ -z "${num[tests]:-}" ] || start tests "$(loose)"
                     [ -z "${num[mats]:-}" ] || skip mats || queue+=(mats)
                     ;;

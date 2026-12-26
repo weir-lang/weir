@@ -1078,6 +1078,7 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 - release build (a failure stops here);
 - `just rebless --but-model`, the blessing (below);
 - when it touches `playground/`, `node --test playground/`, the page's own tests;
+- when it touches `src/`, `tests/` or Cargo's files, `just stable`: stable's borrow checker refuses code that the pinned nightly takes, and users and the macOS build have stable;
 - when the merge touches `model/`, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
   Lake's content-addressed cache, one for every checkout, gives each module that any of them built with the same text over the same imports: 228 jobs in 4 s in a new worktree of a proved tip).
   It runs from the end of the seconds-long checks, in a copy of the merge's `model/` (`just model target/proofs/model`), beside the build and model-diff (decision 16408);
@@ -1094,6 +1095,7 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
   `cargo test --profile gate --no-fail-fast` builds them and runs the doc tests, its runner recording how cargo runs each binary (directory, environment, arguments) and running none;
   then each binary runs as recorded, on cpus of its own (below), every one whatever another did, and the step fails when its build or any binary failed, ``(exit 101; log <n>.log; failed: <n>/<binary>.log …)``;
   `--test native` runs under `WEIR_NATIVE_SINCE=<the commit landed on>`: its differentials build at -O0 alone, and, unless the merge touches the backend, the interpreter, the prelude or `std/` (`RUNS_ON`), those over whole sets (the corpus, tests/std, the surface cases, the generated seeds) cover the programs it changes and a tenth of the rest, another tenth each landing; `just background`'s `check` runs all of it at -O0 and -O2;
+  `WEIR_TEST_SMALL_HOST=1` leaves the self-hosted toolchain out of its `contract::checked_programs_lower`, which lowers it in more memory than a 16 GB host has (GitHub's runner);
   `bash scripts/land_dispatch.sh <tree> <logs dir>` runs the binaries of a built tree the same way, alone;
   `<n>.log` ends with a line a binary: its exit status, seconds, CPU-seconds, cpus and log.
 

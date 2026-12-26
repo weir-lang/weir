@@ -74,9 +74,12 @@ fn checked_programs_lower() {
     for dir in ["bench", "tests/native"] {
         programs_under(&root.join(dir), &mut files);
     }
-    let mut selfhost = Vec::new();
-    programs_under(&root.join("selfhost"), &mut selfhost);
-    files.extend(covered(selfhost));
+    // Each takes gigabytes: `WEIR_TEST_SMALL_HOST` leaves them out, as CI's 16 GB runner does.
+    if std::env::var_os("WEIR_TEST_SMALL_HOST").is_none() {
+        let mut selfhost = Vec::new();
+        programs_under(&root.join("selfhost"), &mut selfhost);
+        files.extend(covered(selfhost));
+    }
     files.sort();
     files.dedup();
     // First what takes longest, the self-hosted compiler's programs: one started last runs on
