@@ -84,20 +84,31 @@ use string::{Display, Fmt, String, eprint, print, put_str, render};
 /// `const`: `opt("jobs", "N", "run N jobs at once").short('j')`. The name is the field's, its `_`
 /// typed `-`; a field named as a keyword is, `type_`, is `type`.
 pub struct Opt: copy forget {
-    form: Form,
-    name: Str,
-    letter: Option<char> = None,
-    value: Str = "",
-    help: Str,
-    default: Option<Str> = None,
-    bare: Option<Str> = None,
+    /// What it is a line of.
+    pub form: Form,
+    pub name: Str,
+    /// Its short name.
+    pub letter: Option<char> = None,
+    /// Whether its name is typed too, `--jobs` beside `-j`.
+    pub long: Bool = true,
+    /// What the help calls its value.
+    pub value: Str = "",
+    pub help: Str,
+    /// The value it has when it is not given.
+    pub default: Option<Str> = None,
+    /// The value it has when it is given without one.
+    pub bare: Option<Str> = None,
 }
 
-// What a line is of.
-enum Form: copy {
+/// What an [`Opt`] is a line of.
+pub enum Form: copy forget {
+    /// A switch, [`flag`].
     Flag,
+    /// An option that takes a value, [`opt`].
     Valued,
+    /// A positional argument, [`arg`].
     Place,
+    /// A subcommand, [`cmd`].
     Command,
 }
 
@@ -131,6 +142,11 @@ impl Opt {
         Opt { letter: Some(letter), ..self }
     }
 
+    /// With a short name alone: `.only('g')` for `-g`, where the field's name is not typed.
+    pub const fn only(self, letter: char) -> Opt {
+        Opt { letter: Some(letter), long: false, ..self }
+    }
+
     /// With the value it has when it is not given, written as it would be typed: `.or("4")`. The
     /// help shows it.
     pub const fn or(self, default: Str) -> Opt {
@@ -141,6 +157,19 @@ impl Opt {
     /// `.alone("always")`. Its value is then only ever attached, never the next argument.
     pub const fn alone(self, value: Str) -> Opt {
         Opt { bare: Some(value), ..self }
+    }
+}
+
+/// As a user types it: `--jobs`, `-g` of an option with that name alone, a subcommand's name, and
+/// for a positional argument what the help calls it.
+impl Display for Opt {
+    fn fmt(&self) with Fmt {
+        match (self.form, self.letter) {
+            (Place, _) => put_str(self.value),
+            (Command, _) => put_str(self.name),
+            (_, Some(c)) if !self.long => f"-{c}".fmt(),
+            _ => f"--{self.name}".fmt(),
+        }
     }
 }
 
@@ -220,13 +249,45 @@ pub trait Args {
 }
 
 /// Why a command line is no value: `text` is all of what a user reads, for `--help` the help,
-/// status 0, else the error and the usage, status 2.
+/// status 0, else the error and the usage, status 2. A program that says it in words of its own
+/// makes them of the others: `what` was wrong, `of` which line, with which `value`.
 pub struct Stop {
     /// What the run ends with.
     pub status: u8,
     /// What it prints, its last line ended.
     pub text: String,
+    pub what: Mistake,
+    /// The line of the option or the argument, where the mistake is of one.
+    pub of: Option<Opt>,
+    /// What was typed: the option, the argument or the value that is not taken.
+    pub value: String,
+    /// Why a value is invalid, empty for one that is none of a [`DeriveChoice`]'s names.
+    pub why: Str,
 }
+
+/// What of a command line is wrong ([`Stop`]).
+pub enum Mistake: copy forget {
+    /// Nothing: the help was asked for.
+    Help,
+    /// An option no line has.
+    UnknownOption,
+    /// An argument more than the lines take.
+    UnknownArgument,
+    /// A subcommand no line has.
+    UnknownCommand,
+    /// An option that must be given and is not, an argument, or, of no line, the subcommand.
+    Missing,
+    /// An option given without its value.
+    MissingValue,
+    /// A value given to a switch.
+    UnexpectedValue,
+    /// A value its field's type does not read.
+    InvalidValue,
+    /// None of the user's: the table and the struct disagree.
+    BadTable,
+}
+
+impl Eq for Mistake = DeriveEq;
 
 /// A command line being read ([`Args::read`]): the program's name and what it does, its
 /// arguments, and how many of them are the names of subcommands.
@@ -290,10 +351,9 @@ fn typed(name: Str, w: &mut [u8; 64]) -> &[u8] {
     if n <= w.len() { &w[..n] } else { b"" }
 }
 
-// Why a line was not read: `what`, a text and its closing quote, the option it is of and why.
+// Why a line was not read: `what` is wrong with `text`, the option it is of and why.
 struct Fault: copy {
-    // Empty for `--help`.
-    what: Str,
+    what: Mistake,
     text: Text = Absent,
     row: usize = MOST,
     letter: Option<char> = None,
@@ -301,7 +361,7 @@ struct Fault: copy {
     why: Str = "",
 }
 
-const ASKED: Fault = Fault { what: "" };
+const ASKED: Fault = Fault { what: Help };
 
 impl Shape {
     /// The options `opts`, none of whose fields has been met.
@@ -356,11 +416,7 @@ impl Shape {
 
     // What is wrong with the table, once every field was met.
     fn fit(&self) -> Result<Unit, Fault> {
-        let misfit = |name: Str, why: Str| Fault {
-            what: "the options' table: \"",
-            text: Fixed(name),
-            why,
-        };
+        let misfit = |name: Str, why: Str| Fault { what: BadTable, text: Fixed(name), why };
         if let Some(name) = self.lost { return Err(misfit(name, "has no line")) };
         // The last kind of a positional argument that may be left out.
         let open: Kind = Unset;
@@ -402,8 +458,11 @@ impl Shape {
             Place if self.is_required(o, i) => s.push_str(o.value),
             Place => s.push_fmt(f"[{o.value}]{many}"),
             _ => {
-                if let Some(c) = o.letter { s.push_fmt(f"-{c}, ") } else { s.push_str("    ") };
-                s.push_fmt(f"--{o.name}");
+                match o.letter {
+                    Some(c) if o.long => s.push_fmt(f"-{c}, --{o.name}"),
+                    Some(c) => s.push_fmt(f"-{c}"),
+                    None => s.push_fmt(f"    --{o.name}"),
+                };
                 if o.bare.is_some() {
                     s.push_fmt(f"[={o.value}]")
                 } else if o.form == Valued {
@@ -443,7 +502,7 @@ impl Shape {
             match o.form {
                 Command => return String::from_str(" COMMAND ..."),
                 Place => places.push_fmt(f" {self.left(o, i)}"),
-                _ if self.is_required(o, i) => must.push_fmt(f" --{o.name} {o.value}"),
+                _ if self.is_required(o, i) => must.push_fmt(f" {*o} {o.value}"),
                 _ => some = true,
             }
         };
@@ -527,8 +586,7 @@ fn text(words: &[Buf<u8>], value: Text) -> &[u8] {
 
 // The error of an option no line has, or the help where it asks for that.
 fn unknown(i: usize, from: usize, to: usize, help: Bool) -> Fault {
-    let what = if from == 0 { "unexpected option " } else { "unexpected option -" };
-    if help { ASKED } else { Fault { what, text: In(i, from, to) } }
+    if help { ASKED } else { Fault { what: UnknownOption, text: In(i, from, to) } }
 }
 
 impl Line {
@@ -547,7 +605,7 @@ impl Line {
             match word(b, walk.done) {
                 Plain => {
                     let row = shape.place(walk.places) ?? return Err(Fault {
-                        what: "unexpected argument \"",
+                        what: UnknownArgument,
                         text: In(i, 0, END),
                     });
                     walk.places +%= 1;
@@ -558,7 +616,7 @@ impl Line {
                 Name(end) => {
                     let name = &b[2..end];
                     let row = shape.find(
-                        |o| o.form is Flag | Valued && o.name.as_bytes() == name,
+                        |o| o.form is Flag | Valued && o.long && o.name.as_bytes() == name,
                     ) ?? return Err(unknown(i, 0, end, name == b"help"));
                     let tail = if end < b.len() { In(i, end +% 1, END) } else { Absent };
                     return Ok(Some(self.option(shape, walk, row, None, tail)?))
@@ -598,13 +656,13 @@ impl Line {
         let bare = shape.opts.get(row).and_then(|o| o.bare);
         let value = match (shape.kind(row), tail) {
             (Switch, Absent) => Absent,
-            (Switch, v) => return Err(Fault { what: "unexpected value \"", text: v, row, letter }),
+            (Switch, v) => return Err(Fault { what: UnexpectedValue, text: v, row, letter }),
             (_, Absent) => match bare {
                 Some(v) => Fixed(v),
                 None => {
                     let i = walk.word;
                     if self.words.len() <= i {
-                        return Err(Fault { what: "missing value for ", row, letter })
+                        return Err(Fault { what: MissingValue, row, letter })
                     };
                     walk.word +%= 1;
                     In(i, 0, END)
@@ -649,12 +707,12 @@ impl Shape {
     pub fn command(&self, line: Line) -> Result<usize, Fault> {
         self.fit()?;
         let i = line.first;
-        if line.words.len() <= i { return Err(Fault { what: "missing COMMAND" }) };
+        if line.words.len() <= i { return Err(Fault { what: Missing }) };
         let first = text(line.words, In(i, 0, END));
         if first is b"-h" | b"--help" { return Err(ASKED) };
         if let Some(row) = self.find(|o| o.name.as_bytes() == first) { return Ok(row) };
         if !(word(first, false) is Plain) { return Err(unknown(i, 0, END, false)) };
-        Err(Fault { what: "unknown command \"", text: In(i, 0, END) })
+        Err(Fault { what: UnknownCommand, text: In(i, 0, END) })
     }
 
     /// What the subcommand of `row` does.
@@ -666,58 +724,76 @@ impl Shape {
     pub fn stop(&self, line: Line, why: Fault) -> Stop with Alloc {
         let name = String::from_str(line.name);
         for i in 0..line.first { name.push_fmt(f" {text(line.words, In(i, 0, END))}") };
-        if why.what != "" {
-            return self.refuse(&name, f"{Told { why, words: line.words, shape: self }}")
+        let told = Told { why, words: line.words, shape: self };
+        let (status, text) = if why.what is Help {
+            let out = String::from_fmt(f"{name}: {line.about}\n\nusage: {name}{self.usage()}");
+            self.help(&mut out, true);
+            out.push_str("\n");
+            (0, out)
+        } else {
+            (2, self.refuse(&name, f"{told}"))
         };
-        let out = String::from_fmt(f"{name}: {line.about}\n\nusage: {name}{self.usage()}");
-        self.help(&mut out, true);
-        out.push_str("\n");
-        Stop { status: 0, text: out }
+        Stop {
+            status,
+            text,
+            what: why.what,
+            of: self.opts.get(why.row).copied(),
+            value: String::from_fmt(f"{told.dash()}{told.value()}"),
+            why: why.why,
+        }
     }
 
     /// What a user of the command `name` is told, which is refused for `why`.
-    pub fn refuse<N: Display, D: Display>(&self, name: &N, why: &D) -> Stop with Alloc {
+    pub fn refuse<N: Display, D: Display>(&self, name: &N, why: &D) -> String with Alloc {
         let usage = self.usage();
-        let text = String::from_fmt(
-            f"{*name}: {*why}\nusage: {*name}{usage}\n`{*name} --help` says more\n",
-        );
-        Stop { status: 2, text }
+        String::from_fmt(f"{*name}: {*why}\nusage: {*name}{usage}\n`{*name} --help` says more\n")
     }
 }
 
 // The error `why`, of the arguments `words`.
-struct Told {
+struct Told: copy {
     why: Fault,
     words: &[Buf<u8>],
     shape: &Shape,
 }
 
+impl Told {
+    // The text the error is about.
+    fn value(self) -> &[u8] {
+        text(self.words, self.why.text)
+    }
+
+    // What a short option of a cluster lacks.
+    fn dash(self) -> Str {
+        if self.why.what is UnknownOption && self.why.text is In(_, 1.., _) { "-" } else { "" }
+    }
+}
+
 impl Display for Told {
     fn fmt(&self) with Fmt {
-        let Fault { what, text: value, row, letter, why } = self.why;
-        put_str(what);
-        text(self.words, value).fmt();
-        let quoted = what.as_bytes().ends_with(b"\"");
-        if quoted { put_str("\"") };
-        let opts = self.shape.opts;
-        if opts.len() <= row {
-            if why != "" { f" {why}".fmt() };
+        let Fault { what, row, letter, why, .. } = self.why;
+        let value = self.value();
+        match what {
+            Help => (),
+            UnknownOption => f"unexpected option {self.dash()}{value}".fmt(),
+            UnknownArgument => f"unexpected argument \"{value}\"".fmt(),
+            UnknownCommand => f"unknown command \"{value}\"".fmt(),
+            Missing => put_str("missing "),
+            MissingValue => put_str("missing value for "),
+            UnexpectedValue => f"unexpected value \"{value}\" for ".fmt(),
+            InvalidValue => f"invalid value \"{value}\" for ".fmt(),
+            BadTable => f"the options' table: \"{value}\" {why}".fmt(),
+        };
+        let o = self.shape.opts.get(row) ?? {
+            if what is Missing { put_str("COMMAND") };
             return
         };
-        if quoted { put_str(" for ") };
-        let o = &opts[row];
-        match letter {
-            Some(c) => f"-{c}".fmt(),
-            None if o.form == Place => put_str(o.value),
-            None => f"--{o.name}".fmt(),
-        };
-        if what != REFUSED { return };
+        if let Some(c) = letter { f"-{c}".fmt() } else { o.fmt() };
+        if !(what is InvalidValue) { return };
         if why != "" { return f": {why}".fmt() };
         if row < self.shape.names.len() { f": not one of {self.shape.names[row]}".fmt() }
     }
 }
-
-const REFUSED: Str = "invalid value \"";
 
 /// An option being read from a line ([`Shape::reader`]).
 pub struct Reader: copy {
@@ -758,7 +834,7 @@ impl Reader {
         self.last();
         if let Some(f) = self.now { return Ok(f.value) };
         let default = self.shape.opts.get(self.row).and_then(|o| o.default);
-        let value = Fixed(default ?? return Err(Fault { what: "missing ", row: self.row }));
+        let value = Fixed(default ?? return Err(Fault { what: Missing, row: self.row }));
         self.now = Some(Found { row: self.row, letter: None, value });
         Ok(value)
     }
@@ -789,7 +865,7 @@ impl Reader {
     /// The error of the value: `why`, or that it is no choice.
     pub fn refused(&self, why: Option<Str>) -> Fault {
         let Some(f) = self.now else { return ASKED };
-        Fault { what: REFUSED, text: f.value, row: self.row, letter: f.letter, why: why ?? "" }
+        Fault { what: InvalidValue, text: f.value, row: self.row, letter: f.letter, why: why ?? "" }
     }
 }
 
@@ -1069,7 +1145,7 @@ pub fn from_env<T: Args + owned>(name: Str, about: Str) -> T with Env, Alloc, Ex
 /// each other") }`. Of a subcommand, it is given the command's struct and both names, `"weir
 /// fmt"`.
 pub fn misuse<T: Args, D: Display>(_of: &T, name: Str, why: &D) -> ! with Alloc, Exit, Stderr {
-    eprint(&T::shape(false).refuse(&name, why).text);
+    eprint(&T::shape(false).refuse(&name, why));
     exit(2)
 }
 

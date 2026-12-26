@@ -1,8 +1,9 @@
 // What a user is told of a command line no struct can be read from (`std::cli`'s `DeriveArgs`): the
 // exact text of each error, of the usage under it, and of the help.
-use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Given, Opt, Options, arg, flag, opt, parse, value_with};
+use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Given, Mistake, Opt, Options, arg, flag, opt, parse, value_with};
 use std::buf::{Buf};
 use std::string::{String, print, println};
+use std::test::{assert, assert_eq};
 
 enum Order {
     Unsorted,
@@ -64,6 +65,41 @@ fn refuse(line: &[Str]) with Alloc, Stdout {
             println(&l);
             break
         },
+    }
+}
+
+struct Pack {
+    level: Option<u8>,
+    quiet: Bool,
+}
+
+impl Args for Pack = DeriveArgs;
+
+impl Options for Pack {
+    fn options() -> &[Opt] {
+        const OPTS: [Opt; 2] = [
+            opt("level", "N", "how hard to try").only('L').alone("9"),
+            flag("quiet", "say nothing").only('q'),
+        ];
+        &OPTS
+    }
+}
+
+// A program that tells its mistakes in words of its own has their parts.
+#[test]
+fn a_stop_has_its_parts() with Alloc, Panic {
+    for (line, what, of, value) in [
+        (&["--level=1"][..], Mistake::UnknownOption, "", "--level"),
+        (&["-qx"][..], Mistake::UnknownOption, "", "-x"),
+        (&["-qLx"][..], Mistake::InvalidValue, "-L", "x"),
+        (&["-q=1"][..], Mistake::UnexpectedValue, "-q", "1"),
+        (&["a"][..], Mistake::UnknownArgument, "", "a"),
+    ] {
+        let Err(stop) = parse::<Pack>("pack", "", line) else { panic("the line is taken") };
+        assert(stop.what == what, "another mistake");
+        let named = stop.of.map(|o| String::from_fmt(f"{o}")) ?? String::new();
+        assert_eq(named.as_bytes(), of.as_bytes());
+        assert_eq(stop.value.as_bytes(), value.as_bytes())
     }
 }
 

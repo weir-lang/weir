@@ -461,13 +461,18 @@ impl<'p> Checker<'p> {
                     self.joined_err(ctx, c, lost, span);
                 }
             }
+            // Their owners, and its pending operands', are released as they end, before the
+            // guard runs and before anything outside it ends (R-Owner clause 13).
+            let operands = ctx.pending[ctx.guards[gi].site.pending..].to_vec();
+            self.unwound_releases(ctx, &mut state, |id| {
+                inner.contains(&id) || operands.contains(&id)
+            })?;
             for &x in &inner {
                 let held = self.ends_owing(ctx, &mut state, x, true);
                 ended.extend(held.map(|h| (x, h)));
             }
             // So do the guarded expression's operands pending at the abort point, which the
             // guard, run at its site, cannot see.
-            let operands = ctx.pending[ctx.guards[gi].site.pending..].to_vec();
             for x in operands {
                 if state.get(x)
                     && let Some(lost) = self.joined(ctx, &state, x)
@@ -513,23 +518,7 @@ impl<'p> Checker<'p> {
                 self.joined_err(ctx, c, lost, span);
             }
         }
-        // The owners it unwinds give their storage back through their backings (R-Owner
-        // clause 9), after the guards it crosses, the last declared first: what each depends on
-        // must still be owned, by no local gone before it (R-Owner clause 13).
-        let released: Vec<usize> = (ctx.in_scope())
-            .filter(|&id| ctx.locals[id].level > t && self.released_owner(ctx, &state, id))
-            .collect();
-        let mut gone = Vec::with_capacity(released.len());
-        for id in released.into_iter().rev() {
-            let held = (ctx.locals[id].ty(), true);
-            if let Some(dep) = self.lost_dep(ctx, &state, held, state.origins(id), Some(id)) {
-                return Err(Unwound::Release(id, dep));
-            }
-            gone.push((id, state.give_up(id)));
-        }
-        for (id, was) in gone {
-            state.take_back(id, was);
-        }
+        self.unwound_releases(ctx, &mut state, |id| ctx.locals[id].level > t)?;
         // An `&out` referent is the caller's storage: where the abort leaves the function, it is
         // judged as the caller takes it (`init_out_abort`). Each other local ends, with what it
         // still owes if it is a value in scope here.
@@ -562,6 +551,32 @@ impl<'p> Checker<'p> {
         state.unwinding.clear();
         state.exits.clear();
         Ok((state, ended))
+    }
+
+    /// The owners an abort unwinds in `state`, of the locals `ending` that end together, give
+    /// their storage back through their backings (R-Owner clause 9), the last declared first:
+    /// what each depends on must still be owned, by no local gone before it (R-Owner clause 13).
+    fn unwound_releases(
+        &self,
+        ctx: &Ctx,
+        state: &mut Flow,
+        ending: impl Fn(usize) -> bool,
+    ) -> Result<(), Unwound> {
+        let released: Vec<usize> = (ctx.in_scope())
+            .filter(|&id| ending(id) && self.released_owner(ctx, state, id))
+            .collect();
+        let mut gone = Vec::with_capacity(released.len());
+        for id in released.into_iter().rev() {
+            let held = (ctx.locals[id].ty(), true);
+            if let Some(dep) = self.lost_dep(ctx, state, held, state.origins(id), Some(id)) {
+                return Err(Unwound::Release(id, dep));
+            }
+            gone.push((id, state.give_up(id)));
+        }
+        for (id, was) in gone {
+            state.take_back(id, was);
+        }
+        Ok(())
     }
 
     /// What a point's code does, in run order (R-Edge's `D` and `S` clauses): in `finally`, it
