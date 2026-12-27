@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use crate::check::{InterfaceItem, fixed_answer};
-use crate::surface::Names;
+use crate::surface::{Names, TraitMethod};
 use crate::syntax::{
     CanonBound, CanonDecl, CapParam, ConstDecl, DropDecl, EffectDecl, EffectParent, EnumDecl,
     ExternDecl, FnDecl, Foreign, HandlerDecl, ItemRef, LimitItem, OpDecl, Param, Program,
@@ -25,12 +25,6 @@ const FORWARD: &str = "Forward__std__effect";
 fn template(f: &str) -> Option<String> {
     let (h, rest) = f.split_once("__each")?;
     Some(format!("{h}{rest}"))
-}
-
-/// The trait effect `e` is, where an impl's row gave it one of its own, `Tr__row_…` (surface.md
-/// §10).
-fn trait_of(e: &str) -> &str {
-    e.split_once("__row_").map_or(e, |(tr, _)| tr)
 }
 
 /// Whose a declaration is, as the reach from one package reads it.
@@ -425,7 +419,16 @@ impl<'p> Reach<'p, '_> {
 
     fn effect(&mut self, n: &str) {
         self.name(n, Mark::Held);
-        self.name(trait_of(n), Mark::Held);
+        self.name(self.trait_of(n), Mark::Held);
+    }
+
+    /// The trait effect `e` is, where an impl's row gave it one of its own, `Tr__row_…`
+    /// (surface.md §10), and `e` itself elsewhere: a module may be called `row_…` too, so what
+    /// comes before is a trait only where the program has it.
+    fn trait_of<'e>(&self, e: &'e str) -> &'e str {
+        (e.rmatch_indices("__row_").map(|(at, _)| &e[..at]))
+            .find(|tr| matches!(self.items.get(tr), Some(ItemRef::Effect(_))))
+            .unwrap_or(e)
     }
 
     fn held(&self, n: &str) -> bool {
@@ -519,13 +522,43 @@ impl<'p> Reach<'p, '_> {
     /// package declares.
     fn holds(&self, t: &Ty) -> bool {
         let own = match t {
-            Ty::Named(n, ..) => {
-                self.held(n)
-                    || (self.items.get(&**n)).is_none_or(|i| (self.whose)(i.span()) == Whose::Other)
-            }
+            Ty::Named(n, ..) => self.held(n) || self.other(n),
             _ => true,
         };
         own && t.children().all(|c| self.holds(c))
+    }
+
+    /// Whether item `n` is none of a package's here, or not one the program has.
+    fn other(&self, n: &str) -> bool {
+        (self.items.get(n)).is_none_or(|i| (self.whose)(i.span()) == Whose::Other)
+    }
+
+    fn trait_method(&self, f: &FnDecl) -> Option<&TraitMethod> {
+        self.names.and_then(|x| x.trait_method(&f.name))
+    }
+
+    /// Whether a depender may call `f`, a `pub` function of a package beneath, with no name of that
+    /// package: a method, on what it holds, or by a type it can name (`Int::make()`).
+    fn called(&self, f: &FnDecl) -> bool {
+        // One a trait provides, once an impl of the trait is reached: the trait is among its
+        // capabilities, or, where it declares a row, a bound of its `Self`.
+        if let Some(tp) = f.tparams.iter().find(|tp| tp.name == SELF_TYPE) {
+            let bounds = tp.bound.canon.iter().map(|c| &c.effect);
+            return (f.caps.iter().map(|c| &c.effect).chain(bounds))
+                .any(|e| self.held(self.trait_of(e)));
+        }
+        let of = self.trait_method(f);
+        if of.is_some_and(|m| !self.seen(&m.of)) {
+            return false;
+        }
+        match f.params.first().filter(|p| p.name == SELF_PARAM) {
+            Some(p) => self.holds(&p.ty),
+            // A trait's, a function of the type before its last name; an inherent one's type is the
+            // package's own, which a depender cannot name.
+            None => {
+                of.is_some() && (f.name.rsplit_once("__")).is_some_and(|(head, _)| self.other(head))
+            }
+        }
     }
 
     /// Whether an answer of type `t` leads to anything (`Reached::answers`).
@@ -550,10 +583,10 @@ impl<'p> Reach<'p, '_> {
 
     /// Whether code outside its module may perform on effect `e`, or call it as a trait's.
     fn seen(&self, e: &str) -> bool {
-        let e = trait_of(e);
+        let e = self.trait_of(e);
         (self.names.is_some_and(|x| x.exposure().items.contains(e)))
             || self.held(e)
-            || (self.items.get(e)).is_none_or(|i| (self.whose)(i.span()) == Whose::Other)
+            || self.other(e)
     }
 
     /// The code of `i` that runs under a declared row, and what of that row a ceiling bounds
@@ -563,7 +596,10 @@ impl<'p> Reach<'p, '_> {
         match i {
             ItemRef::Fn(f) => {
                 let each = template(&f.name).is_some();
-                let takes = names(&f.caps).filter(|e| !each || *e != FORWARD);
+                let given = (self.trait_method(f)).filter(|m| self.other(&m.of));
+                let takes = names(&f.caps)
+                    .filter(|e| !each || *e != FORWARD)
+                    .filter(|e| given.is_none_or(|m| !m.row.iter().any(|r| r == e)));
                 (Some(InterfaceItem::Fn(f.name.clone())), takes.collect())
             }
             ItemRef::Struct(s) => match &s.drop {
@@ -575,7 +611,8 @@ impl<'p> Reach<'p, '_> {
             },
             ItemRef::Handler(h) if h.foreign.is_none() => {
                 // A copy of the trait for one row declares that row: the trait itself is asked.
-                let of = (self.implemented(h)).and_then(|_| self.items.get(trait_of(&h.effect)));
+                let of =
+                    (self.implemented(h)).and_then(|_| self.items.get(self.trait_of(&h.effect)));
                 let given: Vec<&str> = match of {
                     Some(&ItemRef::Effect(e)) if (self.whose)(e.span) == Whose::Other => (e.ops)
                         .iter()
@@ -659,7 +696,6 @@ pub fn reached<'p>(
             }
         } else if let ItemRef::Fn(f) = i
             && f.public
-            && f.params.first().is_some_and(|p| p.name == SELF_PARAM)
         {
             methods.push(f);
         }
@@ -683,16 +719,7 @@ pub fn reached<'p>(
             false
         });
         methods.retain(|&f| {
-            let mut at = &f.params[0].ty;
-            while let Ty::Borrow(_, t, _) | Ty::Boxed(_, t) = at {
-                at = t;
-            }
-            let called = match at {
-                Ty::Named(n, ..) => r.held(n),
-                // A trait's provided method.
-                Ty::Param(_) => f.caps.iter().any(|c| r.held(&c.effect)),
-                _ => false,
-            };
+            let called = r.called(f);
             if called {
                 r.meet(ItemRef::Fn(f), Mark::Held);
             }

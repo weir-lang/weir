@@ -51,9 +51,16 @@ fn template(f: &[u8]) -> Option<Buf<u8>> with Alloc {
     Some(out)
 }
 
-// The trait effect `e` is, where an impl's row gave it one of its own, `Tr__row_…`.
-fn trait_of(e: &[u8]) -> &[u8] {
-    if let Some((tr, _)) = e.split_once_str(b"__row_") { tr } else { e }
+// The trait effect `e` is, where an impl's row gave it one of its own, `Tr__row_…`, and `e` itself
+// elsewhere: a module may be called `row_…` too, so what comes before is a trait only where it is one of
+// `traits`.
+fn trait_of(e: &[u8], traits: &Traits) -> &[u8] {
+    let tr = e;
+    while let Some(at) = tr.rfind(b"__row_") {
+        tr = &tr[..at];
+        if traits.of.contains_view(tr) { return tr }
+    };
+    e
 }
 
 fn once(to: &mut Buf<Buf<u8>>, n: &[u8]) with Alloc {
@@ -372,13 +379,16 @@ impl Reach {
     }
 
     // Reads the declarations left, and those they reach.
-    fn read(&mut self, core: &Program, names: &Names, stated: &Stated) with Alloc, Panic {
+    fn read(&mut self, core: &Program, names: &Names, stated: &Stated, traits: &Traits) with
+        Alloc,
+        Panic,
+    {
         while let Some((k, held)) = self.left.pop() {
             let said = self.said(core, k, held, names, stated);
             for (n, held) in &said.types { self.name(n, *held) };
             for n in &said.effects {
                 self.name(n, true);
-                self.name(trait_of(n), true)
+                self.name(trait_of(n, traits), true)
             };
             if let Some(f) = &said.consumer { self.name(f, true) }
         }
@@ -389,12 +399,12 @@ impl Reach {
     fn holds(&self, t: &Ty) -> Bool with Alloc, Panic {
         let said = Said::new();
         said.ty(t, true);
-        said.types.iter().all(
-            |x| match self.named.get(&x.0) {
-                Some(&i) => self.whose[i] == Whose::Other || self.is_held(&x.0),
-                None => true,
-            },
-        )
+        said.types.iter().all(|x| self.is_other(&x.0) || self.is_held(&x.0))
+    }
+
+    // Whether item `n` is none of a package's here, or not one the program has.
+    fn is_other(&self, n: &[u8]) -> Bool with Panic {
+        if let Some(&i) = self.named.get_view(n) { self.whose[i] == Whose::Other } else { true }
     }
 
     // Whether an answer of type `t` leads to anything (`Reached::answers`).
@@ -411,26 +421,33 @@ impl Reach {
     }
 
     // Whether code outside its module may perform on effect `e`, or call it as a trait's.
-    fn sees(&self, e: &[u8], names: &Names) -> Bool with Panic {
-        let e = trait_of(e);
-        if names.is_exposed(e) { return true };
-        match self.named.get_view(e) {
-            Some(&i) => self.whose[i] == Whose::Other || self.is_held(e),
-            None => true,
-        }
+    fn sees(&self, e: &[u8], names: &Names, traits: &Traits) -> Bool with Panic {
+        let e = trait_of(e, traits);
+        names.is_exposed(e) || self.is_other(e) || self.is_held(e)
     }
 
-    // Whether the methods of what a depender may hold have `d`, another package's: it is the receiver's,
-    // or one that a trait met provides.
-    fn calls(&self, d: &FnDecl) -> Bool {
-        let Some(p) = d.params.first() else { return false };
-        let t = &p.ty;
-        while let Ty::Borrow(_, u, _) | Ty::Boxed(_, u) = t { t = &**u };
-        match t {
-            Ty::Named(n, _, _) => self.is_held(n.as_bytes()),
-            Ty::Param(_) => d.caps.iter().any(|c| self.is_held(c.effect.as_bytes())),
-            _ => false,
-        }
+    // Whether a depender may call `d`, a `pub` function of a package beneath, with no name of that package:
+    // a method, on what it holds, or by a type it can name (`Int::make()`).
+    fn calls(&self, d: &FnDecl, names: &Names, traits: &Traits) -> Bool with Alloc, Panic {
+        // One a trait provides, once an impl of the trait is reached: the trait is among its
+        // capabilities, or, where it declares a row, a bound of its `Self`.
+        for p in &d.tparams {
+            if !p.name.eq_str(SELF_TYPE) { continue };
+            for c in &d.caps {
+                if self.is_held(trait_of(c.effect.as_bytes(), traits)) { return true }
+            };
+            for c in &p.bound.canon {
+                if self.is_held(trait_of(c.effect.as_bytes(), traits)) { return true }
+            };
+            return false
+        };
+        let of = names.method_of(d.name.as_bytes());
+        if let Some(m) = of { if !self.sees(&m.of, names, traits) { return false } };
+        if let Some(p) = d.params.first() && p.name.eq_str(RECEIVER) { return self.holds(&p.ty) };
+        // A trait's, a function of the type before its last name; an inherent one's type is the
+        // package's own, which a depender cannot name.
+        let Some((head, _)) = d.name.as_bytes().rsplit_once_str(b"__") else { return false };
+        of.is_some() && self.is_other(head)
     }
 }
 
@@ -450,22 +467,31 @@ impl Traits {
         self.of.insert(Buf::from_slice(d.name.as_bytes()), (of.is_entered(), given));
     }
 
+    // Whether trait `e` is of no package here.
+    fn is_other(&self, e: &[u8]) -> Bool {
+        if let Some((here, _)) = self.of.get_view(e) { !*here } else { true }
+    }
+
     // Whether `h` is an impl's.
     fn has(&self, h: &HandlerDecl) -> Bool {
-        self.of.contains_view(h.effect.as_bytes())
-            || self.of.contains_view(trait_of(h.effect.as_bytes()))
+        self.of.contains_view(trait_of(h.effect.as_bytes(), self))
     }
 }
 
 // The code of `i` that runs under a declared row, and what of that row a ceiling bounds
 // (`Reached::takes`).
-fn code(i: &Item, traits: &Traits) -> (Option<Sort>, Buf<Buf<u8>>) with Alloc {
+fn code(i: &Item, traits: &Traits, names: &Names) -> (Option<Sort>, Buf<Buf<u8>>) with Alloc {
     let out: Buf<Buf<u8>> = Buf::new();
     match i {
         Item::Fn(d) => {
             let is_each = template(d.name.as_bytes()).is_some();
+            let of = names.method_of(d.name.as_bytes());
             for c in &d.caps {
-                if !is_each || !c.effect.eq_str(FORWARD) {
+                let given = of.is_some_and(
+                    |m| traits.is_other(&m.of)
+                        && m.row.iter().any(|r| r.as_bytes() == c.effect.as_bytes()),
+                );
+                if !given && (!is_each || !c.effect.eq_str(FORWARD)) {
                     out.push(Buf::from_slice(c.effect.as_bytes()))
                 }
             };
@@ -478,7 +504,7 @@ fn code(i: &Item, traits: &Traits) -> (Option<Sort>, Buf<Buf<u8>>) with Alloc {
         },
         Item::Handler(d) if d.foreign.is_none() => {
             // A copy of the trait for one row declares that row: the trait itself is asked.
-            let of = traits.of.get_view(trait_of(d.effect.as_bytes()));
+            let of = traits.of.get_view(trait_of(d.effect.as_bytes(), traits));
             for c in &d.caps {
                 let e = c.effect.as_bytes();
                 if let Some((false, given)) = of && given.iter().any(|g| g.as_bytes() == e) {
@@ -546,12 +572,7 @@ pub fn reached<W: Fn(u32) -> Whose>(
         let own = r.whose[k] == Whose::Own;
         let starts = match i {
             Item::Fn(d) if d.public => {
-                let has = if let Some(p) = d.params.first() {
-                    p.name.eq_str(RECEIVER)
-                } else {
-                    false
-                };
-                if !own && has { methods.push(k) };
+                if !own { methods.push(k) };
                 true
             },
             // The clause of a `pub` effect-generic handler, which has no handler until it is
@@ -580,7 +601,7 @@ pub fn reached<W: Fn(u32) -> Whose>(
         if own && starts { r.meet(k, true) }
     };
     loop {
-        r.read(core, names, stated);
+        r.read(core, names, stated, &traits);
         // A `canon` may name a handler of another's, and one with a row of its own has none in the
         // program.
         let rest: Buf<usize> = Buf::new();
@@ -591,13 +612,13 @@ pub fn reached<W: Fn(u32) -> Whose>(
                 _ => continue,
             };
             let at = if let Some(t) = ts.first() { r.holds(t) } else { true };
-            if at && r.sees(e.as_bytes(), names) { r.meet(k, true) } else { rest.push(k) }
+            if at && r.sees(e.as_bytes(), names, &traits) { r.meet(k, true) } else { rest.push(k) }
         };
         impls = rest;
         let rest: Buf<usize> = Buf::new();
         for &k in &methods {
             let Item::Fn(d) = &core.items[k] else { continue };
-            if r.calls(d) { r.meet(k, true) } else { rest.push(k) }
+            if r.calls(d, names, &traits) { r.meet(k, true) } else { rest.push(k) }
         };
         methods = rest;
         if r.left.is_empty() { break }
@@ -608,7 +629,7 @@ pub fn reached<W: Fn(u32) -> Whose>(
             if rank(i) != kind || i is Item::Canon(_) { continue };
             let held = r.met.get(&k).copied() ?? continue;
             let Said { closures, .. } = r.said(core, k, held, names, stated);
-            let (code, takes) = code(i, &traits);
+            let (code, takes) = code(i, &traits, names);
             let answers = if let Item::Handler(d) = i
                 && let Some(t) = stated.answer(d.name.as_bytes())
             {

@@ -49,7 +49,7 @@ impl<'p> Checker<'p> {
                     continue;
                 };
                 let (n, got) = (TypeParam::types(&e.tparams).count(), 1 + c.args.len());
-                if self.canon_bound_args(c, &Ty::Unit, &[]).len() != n {
+                if self.canon_bound_args(c, &Ty::Unit, &[], AMBIENT).len() != n {
                     let (e, t) = (&c.effect, &tp.name);
                     let msg = format!(
                         "`{t}: canon({e}…)` gives `{e}` {got} type arguments, `{t}` first, but `{e}` takes {n}"
@@ -568,7 +568,7 @@ impl<'p> Checker<'p> {
             // A function installing `canon E<T>` at its bounded `T` reaches the handler serving
             // each instance where it is instantiated, not every one (`reach_canons`).
             for c in &tp.bound.canon {
-                let args = self.canon_bound_args(c, arg, &sub);
+                let args = self.canon_bound_args(c, arg, &sub, served);
                 self.reach_canons(&c.effect, &args);
             }
         }

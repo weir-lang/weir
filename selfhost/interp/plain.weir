@@ -81,7 +81,7 @@ pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -
                 own::accessed(m, a, false, f.zone.by)
             };
             let was = place::put(m, f, args[1]);
-            // An array that is copied leaves as a copy; a view of it is of the one that was there.
+            // An array that is copied leaves as a copy: what still views the one given finds it ended.
             let Value::Obj(o) = was else { return Next::Value(was) };
             let row = m.mem.obj(o);
             if !row.lent || !(row.is is Is::Array(_)) || !own::copyable(m, was) {
@@ -97,10 +97,14 @@ pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -
         },
         Op::Unwrap | Op::Expect => unwrap(m, b, args, caps),
         Op::PanicBounds => {
-            let (Some(i), Some(n)) = (bytes::number(args[0]), bytes::number(args[1])) else {
-                ill("`panic_bounds` takes an index and a length")
+            // An index may be past what a signed number holds.
+            let i = match args[0] {
+                Value::Int(n) => String::from_fmt(f"{n}"),
+                Value::Num(_, n) => String::from_fmt(f"{n}"),
+                _ => ill("`panic_bounds` takes an index and a length"),
             };
-            out_of_bounds(m, caps, f"{i}", u32::try_from(n) ?? u32::MAX)
+            let n = bytes::number(args[1]) ?? ill("`panic_bounds` takes an index and a length");
+            out_of_bounds(m, caps, &i, u32::try_from(n) ?? u32::MAX)
         },
         Op::PanicDetail => {
             let Value::Str(t) = args[0] else {

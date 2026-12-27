@@ -3609,7 +3609,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if depth > self.left.depth {
             return Err(Stop::Limit(Limit::Depth));
         }
-        let Some(res) = self.idx.canon_resolve(effect, args) else {
+        let served = (row.iter())
+            .find_map(|&i| self.insts[i].region)
+            .map_or_else(|| AMBIENT.into(), identity::known);
+        let Some(res) = self.idx.canon_resolve(effect, args, &served) else {
             let eff = crate::syntax::fmt_effect(effect, args);
             return ill(format!("no `canon {eff}` resolves"));
         };
