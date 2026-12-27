@@ -720,9 +720,9 @@ impl<'p> Checker<'p> {
     /// clause 14). Never past a shared borrow, whose referent is frozen (W-Type clause 15), but
     /// one to storage written through it. Past storage no type says, all it reaches. A place is
     /// entered once per type; once per declaration in a program with an expansive cycle, whose
-    /// types grow at each step (W-Type clause 13, `position_key`).
+    /// types grow at each step (W-Type clause 13, `Index::once`).
     pub(super) fn store_reach(&self, ctx: &Ctx, flow: &Flow, landed: &Landed) -> Landed {
-        let key = |at: &Option<Ty>| at.as_ref().map(|t| self.position_key(t));
+        let key = |at: &Option<Ty>| at.as_ref().map(|t| self.idx.once(t));
         let entered = |seen: &Landed, (y, at): &(usize, Option<Ty>)| {
             !self.idx.finite() && {
                 let at = key(at);

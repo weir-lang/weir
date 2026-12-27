@@ -3373,7 +3373,7 @@ impl<'p> Checker<'p> {
         let Ty::Named(n, _, args) = ty else {
             return Vec::new();
         };
-        if !seen.insert(ty.to_string()) {
+        if !seen.insert(self.idx.once(ty).to_string()) {
             return Vec::new();
         }
         self.idx.fields_at(n, args).unwrap_or_default()

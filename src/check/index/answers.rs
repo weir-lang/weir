@@ -780,10 +780,11 @@ impl<'p> Index<'p> {
             | Ty::Mutex(t)
             | Ty::Array(_, t) => self.unnamed_in(t, how, w, out, seen),
             Ty::Named(n, home, args) => {
-                if seen.contains(ty) {
+                let key = self.once(ty);
+                if seen.contains(&key) {
                     return;
                 }
-                seen.push(ty.clone());
+                seen.push(key);
                 let (tparams, fields): (&[TypeParam], Vec<&Ty>) =
                     if let Some(s) = self.struct_decl(n) {
                         (&s.tparams, s.fields.iter().map(|f| &f.ty).collect())
@@ -1411,6 +1412,14 @@ impl<'p> Index<'p> {
             (n, home, args)
         } else {
             (n, None, &[])
+        }
+    }
+    /// `t` as a walk that keeps types enters it once: itself, or, where a use is expansive and
+    /// its instances never repeat, each declaration it names without arguments (`seen_key`).
+    pub(in crate::check) fn once(&self, t: &Ty) -> Ty {
+        match self.finite() {
+            true => t.clone(),
+            false => t.erase_args(),
         }
     }
     /// A type walk of this program (`Walk`), keyed as `seen_key` keys it.

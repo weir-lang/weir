@@ -7012,7 +7012,7 @@ impl<'p> Checker<'p> {
             | Ty::Cont(u, _)
             | Ty::Queue(u, _) => self.pointees_in(u, seen, out),
             Ty::Named(n, home, args) => {
-                if !seen.insert(self.walk_key(t)) {
+                if !seen.insert(self.idx.once(t)) {
                     return true;
                 }
                 (self.idx.fields_homed(n, home.as_deref(), args))
@@ -7028,15 +7028,6 @@ impl<'p> Checker<'p> {
             | Ty::Owner(..)
             | Ty::Mem(_)
             | Ty::Param(_) => true,
-        }
-    }
-
-    /// A named type's key in a walk's `seen`: by instance, by declaration where a use is
-    /// expansive (W-Type), whose instances are unbounded (`borrow_positions`).
-    pub(super) fn walk_key(&self, t: &Ty) -> Ty {
-        match (t, self.idx.finite()) {
-            (Ty::Named(n, ..), false) => Ty::Named(n.clone(), None, Vec::new()),
-            _ => t.clone(),
         }
     }
 
@@ -7063,7 +7054,7 @@ impl<'p> Checker<'p> {
                 self.paired_storage(u, pointees, seen, out)
             }
             Ty::Named(n, home, args) => {
-                if !seen.insert(self.walk_key(t)) {
+                if !seen.insert(self.idx.once(t)) {
                     return;
                 }
                 for f in (self.idx.fields_homed(n, home.as_deref(), args)).unwrap_or_default() {
@@ -7098,7 +7089,7 @@ impl<'p> Checker<'p> {
         }
         match v {
             Ty::Named(n, home, args) => {
-                seen.insert(self.walk_key(v))
+                seen.insert(self.idx.once(v))
                     && (self.idx.fields_homed(n, home.as_deref(), args))
                         .unwrap_or_default()
                         .iter()

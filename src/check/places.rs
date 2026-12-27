@@ -1574,13 +1574,7 @@ impl<'p> Checker<'p> {
             | Ty::Mutex(t)
             | Ty::Array(_, t) => self.positions_walk(t, seen, out),
             Ty::Named(n, home, args) => {
-                // By instance, as `Index::seen_key` cuts its walks: by declaration where a use
-                // is expansive (W-Type), whose instances are unbounded.
-                let key = match self.idx.finite() {
-                    true => ty.clone(),
-                    false => Ty::Named(n.clone(), None, Vec::new()),
-                };
-                if !seen.insert(key) {
+                if !seen.insert(self.idx.once(ty)) {
                     return;
                 }
                 for f in (self.idx.fields_homed(n, home.as_deref(), args)).unwrap_or_default() {

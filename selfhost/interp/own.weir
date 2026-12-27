@@ -87,7 +87,7 @@ fn moved(m: &mut Machine, o: ObjId, why: End) -> ObjId with Watching {
     if !row.lent { return o };
     if row.is is Is::Array(_) {
         m.mem.tick();
-        m.mem.go(o, None, why);
+        m.mem.go(o, why);
         return o
     };
     let to = m.mem.room(row.is, 0);
@@ -115,8 +115,8 @@ pub fn stored(m: &mut Machine, is: Is, vals: &[Value]) -> ObjId with Watching {
     o
 }
 
-// What a place that held `old` holds once `v` is stored there, and what it held: a struct that is
-// borrowed inside stays the place it is and takes the contents of `v`.
+// What a place that held `old` holds once `v` is stored there, and what it held: a struct or an array
+// that is borrowed inside stays the place it is and takes the contents of `v`.
 pub fn exchanged(m: &mut Machine, old: Value, v: Value) -> (Value, Value) with Watching {
     let (Value::Obj(o) | Value::Whole(o), Value::Obj(n)) = (old, v) else {
         return (v, detached(m, old))
@@ -125,14 +125,11 @@ pub fn exchanged(m: &mut Machine, old: Value, v: Value) -> (Value, Value) with W
     if old is Value::Obj(_) && !m.mem.obj(o).lent { return (v, old) };
     let reshaped = match (m.mem.obj(o).is, m.mem.obj(n).is) {
         (Is::Data(s), Is::Data(t)) => s != t,
-        (Is::Array(_), _) => {
-            m.mem.go(o, Some(n), End::Reshaped);
-            return (v, old)
-        },
         _ => false,
     };
     if reshaped { return (v, Value::Obj(moved(m, o, End::Reshaped))) };
     m.mem.trade(o, n);
+    if (m.mem.obj(o).store, m.mem.obj(n).store) is (Store::Bytes, Store::Bytes) { return (old, v) };
     for i in 0..m.mem.obj(o).len.min(m.mem.obj(n).len) {
         let (a, b) = (o.at(i), n.at(i));
         let (x, y) = (m.mem.get(b), m.mem.get(a));
