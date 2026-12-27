@@ -2360,13 +2360,25 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-owned-struct-crosses** ✅ R-Escape: a struct owning its home goes through a generic call, a call naming its region, `arc`, a `Mutex` and a chain of them, and its nodes are read where it lands
 
+**R-owned-struct-emptied-alias** ❌ R-Escape: a `Ref` taken out of the struct in a parameter's `Option`, used after the parameter is emptied by an assignment, by a callee or by a move
+
+**A-owned-struct-left-block** ✅ R-Escape: R-owned-struct-left-block's neighbour: a block's and an arm's value carry the struct and its home out, with a borrow stored that outlives both
+
+**R-owned-struct-left-block** ❌ R-Escape: a borrow stored into the home of a struct whose binder ended with an earlier block, read once what it borrows is gone
+
 **A-owned-struct-moved-into-task** ✅ R-Held: a struct owning its home, a bare arena, and two `Arc` clones of the struct go into tasks that may run elsewhere, which write what they own alone and read what they share
 
 **A-owned-struct-param-read** ✅ R-Escape: R-owned-struct-param-released's neighbours: the `Ref` is read while the parameter still owns the home, and the struct is handed back under the region the signature names
 
 **R-owned-struct-param-released** ❌ R-Escape: a function handed a struct owning its home, bare, in the ambient region or in an `Option`, reads a node through a `Ref` it took out first, after the struct is gone
 
+**A-owned-struct-pool-places** ✅ R-Home: a pool owned by a struct is found where the struct is: a handler's field, a box, an assigned box, a struct in an `Option`, and the variable a borrow named before a move
+
 **A-owned-struct-wrapped-dropped** ✅ R-Home: a struct owning its home, inside an `Option`, an array or another struct, is dropped, destroyed or taken out again: its home goes with it
+
+**R-owned-struct-wrapped-home-store** ❌ R-Store: a borrow of a local stored into the home of a struct inside a parameter's `Option`, `Arc` or destructible wrapper, read once the local is gone: by the caller, through its clone, or by the destructor
+
+**A-owned-struct-wrapped-param** ✅ R-Escape: the neighbours of R-owned-struct-wrapped-home-store and -emptied-alias: a `Ref` taken out of the struct in a parameter's `Option` or `Box` is used while the parameter lives, beside a panic, and the parameter is emptied and moved once nothing uses the `Ref`
 
 **A-owner-handed-apart** ✅ R-Spawn: R-owner-handed-writes-fact's neighbours: an arena whose allocator writes a node is handed on beside a handle into its own storage and a borrow of it, a borrow of another region, a callback that reads the node and runs none of its holder's code, in a struct that borrows elsewhere, beside a callback that gives a handle to another region, and beside a borrow of a struct holding an arena there
 
