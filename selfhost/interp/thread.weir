@@ -14,7 +14,7 @@ use interp::state::task::{Par, Thread, Wait};
 use interp::stop::{Limit, Monitor, Stepping, Stopped, ill, violation};
 use interp::strand::{Sync, synced};
 use interp::sync;
-use interp::value::{InstId, Value};
+use interp::value::{BoardId, InstId, Value};
 use interp::watch::{Charge, Noted, Watch, Watching};
 use interp::world::{Choice, Choose};
 use table::{Row, rows};
@@ -41,6 +41,26 @@ pub fn after(m: &mut Machine, v: Value) -> Next with Watching, Choose {
     m.mode = Mode::Give(v);
     point(m);
     Next::Go
+}
+
+// The next thread that can run, in the order they were made and round, but for those that wait for a
+// continuation of table `t`, as the running one could.
+pub fn next_beside(m: &Machine, t: BoardId) -> Option<u32> with Stepping {
+    let (me, n) = (m.tasks.now, m.tasks.threads.next_id());
+    for i in 1..n {
+        let j = (me + i) % n;
+        if let Wait::Next(u) = m.tasks.threads.at(j).wait && u == t { continue };
+        if can_run(m, j) { return Some(j) }
+    };
+    None
+}
+
+// The running thread, in a `slot_next` of table `t`, gives way to `j` with no choice made. It finds
+// continuations ready again and again, so it would never wait, and `j` never run. It goes on, as
+// `m.mode` says, as one that waits for a continuation of `t`.
+pub fn gives_way(m: &mut Machine, j: u32, t: BoardId) with Watching {
+    park(m, Wait::Next(t));
+    switches(m, j)
 }
 
 // The running thread waits for `w`, and goes on then as `m.mode` says. Where no other can run, and

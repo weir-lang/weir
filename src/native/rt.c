@@ -467,7 +467,7 @@ static int64_t seq_waiting = 0;
 // The device worker this thread owns, or -1 (`dev_*` below). Read by `rt_wake` before its definition.
 static _Thread_local int dev_w = -1;
 static int waiter_ready(const WeirWaiter *w);
-static WeirWaiter *sleep_fire(void);
+static WeirWaiter *sleep_fire(int late);
 static int timer_fire(int64_t wake);
 static int64_t sleep_next(void);
 
@@ -556,25 +556,8 @@ static WeirSerial *serial_runnable(void) {
     return pick;
 }
 
-// Under the runtime lock, by the holder: the token to the last runnable thread other than this
-// one, or (real device) free when none is. On the simulator, with none runnable, a timer in flight
-// due before every sleep completes (`timer_fire`), which may ready one, the holder's own wait
-// included; else the earliest sleeper is due (`sleep_fire`) and takes it, the holder keeping it
-// when that sleeper is its own.
-static void serial_pass(void) {
-    WeirSerial *pick = serial_runnable();
-    while (!pick && !dev_real && timer_fire(sleep_next())) {
-        pick = serial_runnable();
-        if (!pick && serial_me->w && waiter_ready(serial_me->w)) return;
-    }
-    if (!pick && !dev_real) {
-        WeirWaiter *due = sleep_fire();
-        if (!due) weir_rt_deadlock();
-        if (due == my_waiter) return;
-        for (WeirSerial *s = serial_head; s; s = s->next) {
-            if (s->w == due) pick = s;
-        }
-    }
+// Under the runtime lock: the token to `pick`, which is woken, or free when null.
+static void serial_hand(WeirSerial *pick) {
     serial_token = pick;
     if (!pick) return;
     if (pick->w) {
@@ -582,6 +565,30 @@ static void serial_pass(void) {
     } else {
         pthread_cond_signal(&pick->cond);
     }
+}
+
+// Under the runtime lock, by the holder: the token to the last runnable thread other than this
+// one, or (real device) free when none is. On the simulator, with none runnable, a timer in flight
+// due before every sleep completes (`timer_fire`), which may ready one, the holder's own wait
+// included; else the earliest sleeper is due (`sleep_fire`) and takes it, the holder keeping it
+// when that sleeper is its own.
+static void serial_pass(void) {
+    WeirSerial *pick = serial_runnable();
+    int late = 0;
+    while (!pick && !dev_real && timer_fire(sleep_next())) {
+        late = 1;
+        pick = serial_runnable();
+        if (!pick && serial_me->w && waiter_ready(serial_me->w)) return;
+    }
+    if (!pick && !dev_real) {
+        WeirWaiter *due = sleep_fire(late);
+        if (!due) weir_rt_deadlock();
+        if (due == my_waiter) return;
+        for (WeirSerial *s = serial_head; s; s = s->next) {
+            if (s->w == due) pick = s;
+        }
+    }
+    serial_hand(pick);
 }
 
 // Under the runtime lock: waits until this thread holds the token, taking it if it is free.
@@ -2546,7 +2553,23 @@ typedef struct WeirShard {
     // no completion, and its `slot_next` has not run since: a `slot_reap` that finds it set passes
     // the choice on before it waits (decision 11705). The owner's alone.
     int reap_owes;
+    // How many continuations the owner takes before the device has a turn (`device_turn`), from
+    // `TURN_TAKES` whenever it finds the table quiet, pumps its device worker or had one. Once
+    // serialised threads give way (`open`), 0 at a turn and one less at each taken, so that each
+    // `slot_next` asks; `gave` is what it was when one gave way last, 1 for none since the turn.
+    // The owner's alone (serialised threads share them, one at a time).
+    int32_t due;
+    int32_t open;
+    int32_t gave;
+    // The shard the owner looks at from one device turn to the next, and that shard's `changes`
+    // when it began to (`take_held`).
+    struct WeirShard *watched;
+    int64_t seen;
 } WeirShard;
+
+// How many continuations in a row a thread takes before the device has a turn (the interpreter's
+// `TURN_TAKES`): tokio's number, prime so that no executor's own round falls in step with it.
+enum { TURN_TAKES = 61 };
 
 // A stealer finds non-empty shards through a bitmap, a bit per shard set while its queue holds a
 // continuation, so a search costs a few loads however many threads share the table (the blocking
@@ -2751,6 +2774,7 @@ static WeirShard *shard_claim(WeirSlotsRt *rt) {
         pthread_mutex_init(&sh->lock, &attr);
         pthread_mutexattr_destroy(&attr);
         sh->rt = rt;
+        sh->due = TURN_TAKES; // once: serialised threads count one row on the shard they share
         sh->idx = rt->nshards++;
         if (sh->idx < SHARD_BITS) __atomic_store_n(&rt->by_idx[sh->idx], sh, __ATOMIC_RELEASE);
         sh->next = rt->shards;
@@ -3009,10 +3033,10 @@ static WeirFrame *shard_pop(WeirShard *me) {
 enum { STEAL_MAX = 64 };
 
 // The oldest continuation of `from` past `keep` ones, counted running on `me`, or null, with a
-// batch of the next ones moved to `me`'s queue, ahead of anything queued on `me` since (older
-// first, so `me` stays first-in first-out); the batch is covered by the running count of the one
-// taken until it is queued, so no quiet check misses it in between.
-static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t keep) {
+// batch of the next ones, `most` in all, moved to `me`'s queue, ahead of anything queued on `me`
+// since (older first, so `me` stays first-in first-out); the batch is covered by the running count
+// of the one taken until it is queued, so no quiet check misses it in between.
+static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t keep, int64_t most) {
     WeirFrame *k = NULL, *batch[STEAL_MAX - 1];
     int64_t moved = 0;
     // Counted before it leaves `from`, so a quiet check never misses it in between.
@@ -3025,7 +3049,7 @@ static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t keep) {
         k = *ring_at(from, 0);
         int64_t left = from->q_len - 1;
         int64_t extra = (left - keep) / 2;
-        if (extra > STEAL_MAX - 1) extra = STEAL_MAX - 1;
+        if (extra > most - 1) extra = most - 1;
         for (int64_t j = 0; j < extra; j++) batch[j] = *ring_at(from, 1 + j);
         moved = extra > 0 ? extra : 0;
         left -= moved;
@@ -3061,16 +3085,39 @@ static WeirFrame *next_take(WeirShard *me) {
     WeirFrame *k = shard_len(me) > 0 ? shard_pop(me) : NULL;
     WeirSlotsRt *rt = me->rt;
     for (WeirShard *s = shards_of(rt); !k && s && s->idx >= SHARD_BITS; s = shard_next(s)) {
-        if (s != me && shard_stealable(s)) k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST));
+        if (s != me && shard_stealable(s)) {
+            k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), STEAL_MAX);
+        }
     }
     for (int w = 0; !k && w < SHARD_WORDS; w++) {
         uint64_t bits = __atomic_load_n(&rt->nonempty[w], __ATOMIC_SEQ_CST);
         while (!k && bits) {
             WeirShard *s = __atomic_load_n(&rt->by_idx[w * 64 + __builtin_ctzll(bits)], __ATOMIC_ACQUIRE);
             bits &= bits - 1;
-            if (s && s != me && shard_stealable(s)) k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST));
+            if (s && s != me && shard_stealable(s)) {
+                k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), STEAL_MAX);
+            }
         }
     }
+    return k;
+}
+
+// At a device turn: a continuation queued behind one that holds its thread, in a blocking call or
+// a computation, or null. A thread steals only when its own queue is empty, which it never is
+// while its tasks yield in a loop, so it looks at each other shard in turn, from one turn to the
+// next: one whose queue did not change meanwhile has an owner that took nothing, and it takes the
+// oldest there, alone, since a batch goes ahead of its own queue.
+static WeirFrame *take_held(WeirShard *me) {
+    WeirShard *s = me->watched;
+    WeirFrame *k = NULL;
+    if (s && shard_stealable(s) && __atomic_load_n(&s->changes, __ATOMIC_ACQUIRE) == me->seen) {
+        k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), 1);
+    }
+    s = s ? shard_next(s) : NULL;
+    if (!s) s = shards_of(me->rt);
+    if (s == me) s = shard_next(s);
+    me->watched = s;
+    if (s) me->seen = __atomic_load_n(&s->changes, __ATOMIC_ACQUIRE);
     return k;
 }
 
@@ -3310,6 +3357,7 @@ static int dev_queue_cancel(DevWorker *dw, int w, int64_t key) {
 static int64_t unattached_timers = 0;
 
 static int unattached_apply(void);
+static void sim_turn(WeirSlotsRt *rt);
 
 // Under the runtime lock: a `once` op's cancel (decision 390), for slot `s` seen in flight at
 // generation `gen`. Its owner issues the kernel cancel (`dev_queue_cancel`). The owner completes
@@ -3393,8 +3441,12 @@ static WeirFrame *slot_finish(WeirSlotsRt *rt, int64_t i, int64_t ok, int64_t va
 // thread ends its scheduler loop past it. A reaper waits on `reaped`.
 static void slot_ready(WeirSlotsRt *rt, int64_t i, WeirFrame *k) {
     ready_push(rt, k, (int32_t)(i + 1));
-    __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
+    int64_t left = __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&rt->reaped, 1, __ATOMIC_SEQ_CST);
+    // Invariant: of the last finisher and the last completion, the later one wakes the sleepers of
+    // the table gone idle. Another thread may take `k` and finish it before the count above falls:
+    // its `quiet_notify` still saw this entry in flight and woke no one.
+    if (left == 0) quiet_notify(rt, my_shard(rt));
 }
 
 // Applies `n` (at most 64) completions from this thread's worker: `sys_run` results and slot
@@ -3524,14 +3576,34 @@ static void dev_pump_idle(const WeirShard *me) {
     }
 }
 
+// Submits what this thread's worker holds and applies what completed, waiting for nothing
+// (`device_turn`). A thread with nothing in flight makes no system call. No lock is held.
+static void dev_poll(void) {
+    if (__atomic_load_n(&unattached_timers, __ATOMIC_SEQ_CST)) {
+        rt_enter();
+        if (unattached_apply()) rt_wake();
+        rt_leave();
+    }
+    if (dev_w < 0 || dev_workers[dev_w].nlive == 0) return;
+    WeirDevCqe cq[64];
+    dev_drain_cancels();
+    dev_drain_apply(cq, weir_dev_reap_until(dev_w, cq, 64, 0), 0);
+}
+
 // Forward: the device and the in-flight table answer the readiness of `WAIT_DEVICE`/`WAIT_REAP`.
 uint8_t weir_rt_sim_enabled(const WeirPending *p);
 static int listed_ready(WeirSlotsRt *rt);
 
 static int waiter_ready(const WeirWaiter *w) {
     switch (w->kind) {
-    case WAIT_NEXT:
-        return shard_len((WeirShard *)w->p) > 0 || __atomic_load_n(&w->notified, __ATOMIC_SEQ_CST);
+    case WAIT_NEXT: {
+        // Of serialised threads, on their one shard, as the interpreter's `runnable` has it: with
+        // none ready one goes on once none runs, and a notice of a continuation another has taken
+        // since lets none go first.
+        const WeirShard *s = (const WeirShard *)w->p;
+        return shard_len(s) > 0 || (serial_head ? !__atomic_load_n(&s->running, __ATOMIC_SEQ_CST)
+                                                : __atomic_load_n(&w->notified, __ATOMIC_SEQ_CST));
+    }
     case WAIT_LOCK: {
         // Free, or taken since without the parked bit: the waiter takes it or sets the bit again.
         int64_t word = __atomic_load_n((const int64_t *)w->p, __ATOMIC_RELAXED);
@@ -3565,13 +3637,14 @@ static int waiter_ready(const WeirWaiter *w) {
 }
 
 // Whether waiter `w` is a sleep still waiting whose turn comes before `pick`'s: an earlier
-// deadline, or the same one and `pick` not the caller's own (a sleep due when it is called
-// completes at once), so the last of a tie in the order scanned wins, as `serial_pass` picks.
-static int sleep_before(const WeirWaiter *w, const WeirWaiter *pick) {
+// deadline, or the same one, so the last of a tie in the order scanned wins, as `serial_pass`
+// picks. The caller's own comes before its equals, since a sleep due when it is called completes
+// at once, but after them where it waited for a timer first (`late`), as the interpreter's does.
+static int sleep_before(const WeirWaiter *w, const WeirWaiter *pick, int late) {
     if (!w || w->kind != WAIT_SLEEP || waiter_ready(w)) return 0;
     if (!pick) return 1;
     int64_t a = ((const WeirSleep *)w->p)->until, b = ((const WeirSleep *)pick->p)->until;
-    return a < b || (a == b && pick != my_waiter);
+    return a < b || (a == b && (late ? w : pick) != my_waiter);
 }
 
 // The earliest deadline of a simulated sleep still waiting (the interpreter's `next_wake`), -1 when
@@ -3591,15 +3664,15 @@ static int64_t sleep_next(void) {
 // deadline falls due (the interpreter's `due`), and its thread moves the clock to it
 // (`sleep_until`), so time passes only when nothing else can happen. Serialised threads are
 // scanned in creation order. Its waiter, or null when no thread sleeps.
-static WeirWaiter *sleep_fire(void) {
+static WeirWaiter *sleep_fire(int late) {
     WeirWaiter *pick = NULL;
     if (serial_head) {
         for (WeirSerial *s = serial_head; s; s = s->next) {
-            if (sleep_before(s->w, pick)) pick = s->w;
+            if (sleep_before(s->w, pick, late)) pick = s->w;
         }
     } else {
         for (WeirWaiter *w = waiters; w; w = w->next) {
-            if (sleep_before(w, pick)) pick = w;
+            if (sleep_before(w, pick, late)) pick = w;
         }
     }
     if (pick) ((WeirSleep *)pick->p)->due = 1;
@@ -3625,7 +3698,7 @@ static int deadlock_check(void) {
             if (waiter_ready(w)) return 0;
         }
     }
-    WeirWaiter *due = sleep_fire();
+    WeirWaiter *due = sleep_fire(0);
     if (!due) weir_rt_deadlock();
     if (due == my_waiter) return 1;
     waiter_wake(due);
@@ -3662,10 +3735,11 @@ static inline int reap_sleeps(void) {
 }
 
 // Blocks under the lock until the condition `kind`/`p`/`need` names holds. A serialised thread
-// hands the run token over first and goes on once it holds it again with the condition met.
-static void block_on(WeirWait kind, void *p, int64_t need) {
+// hands the run token over first and goes on once it holds it again with the condition met; with
+// `to`, it hands the token to that thread even where the condition holds.
+static void block_giving(WeirWait kind, void *p, int64_t need, WeirSerial *to) {
     WeirWaiter me = {.kind = kind, .p = p, .need = need, .next = waiters, .worker = dev_w};
-    if (waiter_ready(&me)) return;
+    if (!to && waiter_ready(&me)) return;
     pthread_cond_init(&me.cond, NULL);
     WeirWaiter *outer = my_waiter;
     my_waiter = &me;
@@ -3677,6 +3751,7 @@ static void block_on(WeirWait kind, void *p, int64_t need) {
     if (kind == WAIT_LOCK) side_link(lock_bucket(p), &me);
     WeirWaiter *outer_serial = serial_me ? serial_me->w : NULL;
     if (serial_me) serial_me->w = &me;
+    if (to) serial_hand(to);
     for (;;) {
         int ready = waiter_ready(&me);
         if (serial_me) {
@@ -3712,6 +3787,10 @@ static void block_on(WeirWait kind, void *p, int64_t need) {
     if (me.next) me.next->pprev = me.pprev;
     my_waiter = outer;
     pthread_cond_destroy(&me.cond);
+}
+
+static void block_on(WeirWait kind, void *p, int64_t need) {
+    block_giving(kind, p, need, NULL);
 }
 
 // A slot index from the table's free list, else a new one at the end of `t`'s state `rt`. A chunk
@@ -3966,6 +4045,7 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
         k = next_take(me);
         if (k || table_quiet(rt, inflight)) break;
         dev_pump_idle(me);
+        me->due = TURN_TAKES;
         if (__atomic_exchange_n(&me->nap_notified, 0, __ATOMIC_SEQ_CST)) {
             __atomic_or_fetch(word, bit, __ATOMIC_SEQ_CST);
         }
@@ -3976,6 +4056,68 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
     return k;
 }
 
+// The next serialised thread that can go on, in creation order and round, but for those that wait
+// for a continuation of table `rt`, as this one could (the interpreter's `next_beside`), or null.
+// Under the runtime lock.
+static WeirSerial *serial_beside(const WeirSlotsRt *rt) {
+    for (WeirSerial *s = serial_me;;) {
+        s = s->next ? s->next : serial_head;
+        if (s == serial_me) return NULL;
+        const WeirWaiter *w = s->w;
+        if (s->kernel || (w && w->kind == WAIT_NEXT && ((const WeirShard *)w->p)->rt == rt)) continue;
+        if (!w || waiter_ready(w)) return s;
+    }
+}
+
+// The device's turn (core.md §4 *Device turn*), once a thread's table handed out `TURN_TAKES`
+// continuations on end. No thread waits while one is ready, and only a wait pumped its worker,
+// moved the simulator's clock or handed the run token on: tasks that yield in a loop kept what
+// they waited for from ever happening. No lock is held.
+static void device_turn(WeirShard *me) {
+    if (dev_real) dev_poll();
+    else sim_turn(me->rt);
+    me->open = serial_me != NULL;
+    me->due = me->open ? 0 : TURN_TAKES;
+    me->gave = 1;
+}
+
+// Whether the thread is to give the run token to one beside it before it takes a continuation, as
+// a serialised one does from the first turn since the table was quiet, once between two taken (the
+// interpreter's `Way`).
+static inline int gives_way(const WeirShard *me) {
+    return me->open && par_mode && me->gave != me->due;
+}
+
+// What a thread finds once its count is down (`due`): after the device's turn, a continuation
+// that is held up elsewhere before its own; null for a thread that is to give way first.
+__attribute__((noinline)) static WeirFrame *turn_take(WeirShard *me) {
+    if (!me->open || me->due <= -TURN_TAKES) device_turn(me);
+    WeirFrame *k = take_held(me);
+    return k || gives_way(me) ? k : next_take(me);
+}
+
+// The continuation a `slot_next` finds, or null. Invariant: while a thread finds continuations
+// ready, each op on its worker is submitted, and each completion readied, within `TURN_TAKES` of
+// them; a queue is first in, first out, so what is readied runs after what was queued before it.
+static inline WeirFrame *next_find(WeirShard *me) {
+    return __builtin_expect(me->due <= 0, 0) ? turn_take(me) : next_take(me);
+}
+
+// The table is quiet: a row of continuations taken ends.
+static inline void row_ends(WeirShard *me) {
+    me->due = TURN_TAKES;
+    me->open = 0;
+}
+
+// `k` is in the thread's hand.
+static inline int64_t taken_next(WeirShard *me, WeirFrame *k) {
+    __atomic_store_n(&me->hand, k, __ATOMIC_RELAXED);
+    me->due--;
+    return NEXT_TAKEN;
+}
+
+// `slot_next` where the thread found none, or gives way first.
+//
 // A thread of a threaded `par` blocks until it takes a continuation or the table is quiet; the
 // others answer at once. A shard's `hand` is read by `slot_drop` on other threads. On a threaded
 // `par` the answer "none" carries the in-flight count read with it to the thread's next
@@ -3983,20 +4125,20 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
 // the other decides to leave on "none ready, none running, none in flight", and a completion
 // readied between its two reads (a continuation queued, the entry counted out of flight) made a
 // worker see none and then zero and leave for good, until one thread served every connection.
-int64_t weir_rt_slot_next(WeirSlots *t) {
-    WeirSlotsRt *rt = rt_of(t);
-    WeirShard *me = my_shard(rt);
-    if (__atomic_load_n(&me->hand, __ATOMIC_RELAXED)) rt_halt("`slot_next` with a continuation in hand");
-    me->none_inflight = -1;
-    me->reap_owes = 0; // it looks for work itself
+__attribute__((noinline)) static int64_t next_wait(WeirSlotsRt *rt, WeirShard *me) {
     int64_t inflight = 0;
-    WeirFrame *k = next_take(me);
+    WeirFrame *k = NULL;
     while (!k) {
-        if (!par_mode) return table_quiet(rt, NULL) ? NEXT_NONE : NEXT_WAIT;
+        if (!par_mode) {
+            if (!table_quiet(rt, NULL)) return NEXT_WAIT;
+            row_ends(me);
+            return NEXT_NONE;
+        }
         // A serialised thread waits in `block_on`, where it hands the run token over.
         if (dev_w >= 0 && me->idx < SHARD_BITS && !serial_me) {
             k = next_nap(rt, me, &inflight);
             if (!k) {
+                row_ends(me);
                 me->none_inflight = inflight;
                 me->none_by = serial_me;
                 return NEXT_NONE;
@@ -4008,25 +4150,45 @@ int64_t weir_rt_slot_next(WeirSlots *t) {
         __atomic_add_fetch(&rt->sleepers, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&me->idle, 1, __ATOMIC_SEQ_CST);
         // Counted first, then a scan of every shard: a push it misses notifies it (`next_notify`).
-        k = next_take(me);
-        int quiet = !k && table_quiet(rt, &inflight);
+        // One that gives way waits first, though a continuation is ready (the interpreter's
+        // `give_way`), but not on a quiet table: its last finisher has woken who sleeps, and
+        // would wake no other.
+        WeirSerial *to = gives_way(me) && shard_len(me) > 0 ? serial_beside(rt) : NULL;
+        if (to) me->gave = me->due;
+        k = to ? NULL : next_take(me);
+        int quiet = !k && !to && table_quiet(rt, &inflight);
         if (!k && !quiet) {
-            block_on(WAIT_NEXT, me, 0);
-            k = next_take(me);
-            quiet = !k && table_quiet(rt, &inflight);
+            block_giving(WAIT_NEXT, me, 0, to);
+            if (!serial_me) {
+                k = next_take(me);
+                quiet = !k && table_quiet(rt, &inflight);
+            }
         }
         __atomic_store_n(&me->idle, 0, __ATOMIC_SEQ_CST);
         __atomic_sub_fetch(&rt->sleepers, 1, __ATOMIC_SEQ_CST);
         __atomic_sub_fetch(&rt->locked_sleepers, 1, __ATOMIC_SEQ_CST);
         rt_leave();
         if (quiet) {
+            row_ends(me);
             me->none_inflight = inflight;
             me->none_by = serial_me;
             return NEXT_NONE;
         }
+        // A serialised one begins again, as the interpreter does: the threads beside it took
+        // continuations of the same row meanwhile.
+        if (!k) k = next_find(me);
     }
-    __atomic_store_n(&me->hand, k, __ATOMIC_RELAXED);
-    return NEXT_TAKEN;
+    return taken_next(me, k);
+}
+
+int64_t weir_rt_slot_next(WeirSlots *t) {
+    WeirSlotsRt *rt = rt_of(t);
+    WeirShard *me = my_shard(rt);
+    if (__atomic_load_n(&me->hand, __ATOMIC_RELAXED)) rt_halt("`slot_next` with a continuation in hand");
+    me->none_inflight = -1;
+    me->reap_owes = 0; // it looks for work itself
+    WeirFrame *k = next_find(me);
+    return k ? taken_next(me, k) : next_wait(rt, me);
 }
 
 // The completion the device perform site resumed last on this thread reads: put here by the drive
@@ -6315,12 +6477,17 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
 
 // Unlinks the listed entry that completes now (`listed_completes`) and comes first in the device's
 // order (the interpreter's `enabled_inflight`): what is due now, then simulated timers by deadline,
-// submission order among equals. Its index, or -1 when none completes.
-static int64_t listed_take_first(WeirSlotsRt *rt) {
-    int64_t prev = 0, best = 0, best_prev = 0, best_due = 0, wake = sleep_next();
+// submission order among equals. Its index, or -1 when none completes. `turn`: at the simulated
+// device's own turn (`sim_turn`), where a `Loopback` entry waits for the program and a timer for
+// the clock to be at its deadline, whichever sleeper comes first.
+static int64_t listed_take_first(WeirSlotsRt *rt, int turn) {
+    int64_t prev = 0, best = 0, best_prev = 0, best_due = 0, wake = turn ? -1 : sleep_next();
     for (int64_t j = rt->inflight_head; j; j = slot_at(rt, j - 1)->next_free) {
         const WeirSlot *s = slot_at(rt, j - 1);
-        if (listed_completes(s, 0, wake)) {
+        int early = turn && (__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) ||
+                             (dev_timer(s->pend.op) && !s->woken && !(s->once && s->cancel) &&
+                              s->pend.y > weir_rt_sim_now()));
+        if (!early && listed_completes(s, 0, wake)) {
             // A woken timed park completes now, its clock unmoved (R-Device clause 6).
             int64_t due = listed_sim(s) && dev_timer(s->pend.op) && !s->woken ? s->pend.y : -1;
             if (!best || due < best_due) {
@@ -6373,7 +6540,7 @@ static int unattached_apply(void) {
 // the device does, one that reached no worker with the result it holds. 0 when none does. Under
 // the runtime lock.
 static int listed_reap(WeirSlotsRt *rt) {
-    int64_t i = listed_take_first(rt);
+    int64_t i = listed_take_first(rt, 0);
     if (i < 0) return 0;
     WeirSlot *s = slot_at(rt, i);
     if (listed_sim(s)) {
@@ -6383,6 +6550,18 @@ static int listed_reap(WeirSlotsRt *rt) {
         listed_wake();
     }
     return 1;
+}
+
+// What a turn of the simulated device moves its clock on by: the interpreter's `TURN`.
+enum { TURN_NS = 1000000 };
+
+// The simulated device's turn (`device_turn`, the interpreter's): its clock moves on by `TURN_NS`,
+// and it completes what it can now of table `rt`.
+static void sim_turn(WeirSlotsRt *rt) {
+    rt_enter();
+    weir_rt_sim_clock_to(weir_rt_sim_deadline(TURN_NS));
+    for (int64_t i; (i = listed_take_first(rt, 1)) >= 0;) inflight_complete(rt, i, FINISH_DEVICE, 0);
+    rt_leave();
 }
 
 // Under the runtime lock, on the simulator: the device completes the listed timer whose deadline

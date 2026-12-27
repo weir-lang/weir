@@ -594,6 +594,36 @@ fn reaps(m: &mut Machine, t: BoardId, b: Builtin, loopback: Bool) -> Next with
     if flying(m, t).is_empty() { return after(m, Value::Int(0)) };
     let of = completing(m, t, false);
     if of.is_empty() { return waits(m, Rest::Reap { call: b, of: t, loopback }) };
+    completes_one(m, of, loopback);
+    after(m, Value::Int(1))
+}
+
+// What a turn of the device moves its clock on by, in nanoseconds: a sleep beside tasks that yield
+// ends in a few thousand steps, and a deadline of seconds does not pass while a long queue runs.
+const TURN: i64 = 1_000_000;
+
+// The device's turn (docs/core.md §4 *Device turn*): table `t` hands out continuation after
+// continuation, so its executor never reaps, and time passes only when no thread can run. The clock
+// moves on, and the device completes what it can now of `t`, a timer once the clock is there. What
+// is on the simulated network waits for the program.
+pub fn turn(m: &mut Machine, t: BoardId) with Watching, Choose, World {
+    Watch.reaches(m, Shared::Device);
+    let now = m.device.sim.deadline(TURN);
+    m.device.sim.clock_to(now);
+    loop {
+        let of: Buf<usize> = Buf::new();
+        for f in &m.device.flights, i in 0.. {
+            // No sleeper holds a timer back here: its thread may be late.
+            if f.table != t || f.loopback || !completes(m, *f, None) { continue };
+            if f.once && f.cancel || (due(m, *f) ?? now) <= now { of.push(i) }
+        };
+        if of.is_empty() { return };
+        completes_one(m, of, false)
+    }
+}
+
+// Completes one of those at the places `of`, the oldest first there.
+fn completes_one(m: &mut Machine, of: Buf<usize>, loopback: Bool) with Watching, Choose, World {
     // In the device's order: what is due now, then the timers by when they are, the oldest first
     // among equals.
     let oldest = of[0];
@@ -613,8 +643,7 @@ fn reaps(m: &mut Machine, t: BoardId, b: Builtin, loopback: Bool) -> Next with
         };
         if let Some(i) = pick(m, Choice::Device, of.len() - 1) { of[0] = of[i + 1] }
     };
-    complete(m, of[0], End::Device);
-    after(m, Value::Int(1))
+    complete(m, of[0], End::Device)
 }
 
 // The bytes that `f` would move whole now, 0 where it would fail or moves none, and -1 for one that

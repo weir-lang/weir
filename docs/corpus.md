@@ -10865,6 +10865,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-write-at-socket-espipe** ✅ `write_at` and `read_at` on a connection fail with `ESPIPE` (29) as `pwrite`/`pread` do, and an offset past `i64::MAX` is `EINVAL` (22) first, in their order (decision 560)
 
+**A-io-yield-beside-timer** ✅ R-Device clause 10, §4 device turn: a task that yields until another's sleep ends is always ready, so its executor never reaps; the device has a turn after each 61 hand-outs of a row, its clock a millisecond on, and completes the timer once the clock is at its deadline
+
 **A-kind-linear-tail-clause** ✅ R-Conform, R-Bound: a `linear` op implemented at `tail` (the kind it declares, stricter) is supplied to a `linear` bound
 
 **A-net-port-zero-sim** ✅ `op_listen` on port 0 binds the lowest port from 32768 no listener or connection holds on the simulated network, deterministically, and `op_sockname` reads it back (systems.md §27.7): the first listener takes 32768, the second 32769, a connect to the second takes 32770 for its own end, and a third listener skips it. A `backlog` of 0 is still `EINVAL`, and a connect to `0.0.0.0` reaches the listener at `127.0.0.1`
@@ -10872,6 +10874,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-net-shutdown-read-sim** ✅ The simulated network answers as Linux's TCP does (systems.md §27.7): a read shutdown answers end of file past the inbox but keeps the bytes that arrive later. A connection whose two directions both ended, by shutdowns or a close, has no peer address and no shutdown (`ENOTCONN`). An explicit listen on a connect's own port is `EADDRINUSE`, while an accepted end leaves its port free.
 
 **A-net-shutdown-sim** ✅ `op_shutdown` on the simulated network (systems.md §27.7): a write shutdown lets the peer read what was queued, then end of file, while the shutter still reads and its own send is `EPIPE`. Bytes reaching an end that shut both directions down reset the connection, as Linux's TCP does: that end reads what it had queued, then `ECONNRESET` once, a zero-length receive included, then end of file, and the sender's next send is `EPIPE`.
+
+**A-par-yield-gives-way** ✅ R-Par, §4 device turn: branch 0's executor always finds its yielding task ready, so it never waits; once a row of hand-outs had a device turn, its `slot_next` hands over to branch 1, which sets the flag the task yields for
 
 **R-root-loopback-handler** ❌ W-Root: `Loopback` is the root's alone, the authority over the simulated network, so no handler may be declared for it
 

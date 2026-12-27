@@ -10,14 +10,15 @@ use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
 use rt::flags::{in_par, is_real};
-use rt::flight::{apply_loose, fire_timer, is_over, next_loose, next_sleep, pump, sleeps, wake_all};
+use rt::flight::{apply_loose, complete_due, fire_timer, is_over, next_loose, next_sleep, pump, sleeps};
+use rt::flight::{wake_all};
 use rt::futex::{Futex};
 use rt::host::{Host, Working};
-use rt::slots::{ALL, ALSO, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, Waiter};
+use rt::slots::{ALL, ALSO, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, TURN, Table, Waiter};
 use rt::slots::{mine, my_waiter, own_waits, shared, sleeping_at, waiters_at};
 use rt::sys::{At, halt};
 use rt::wait::{all_waiters, enter, insert, leave, remove, signal_at, wait_at, wake_waiter};
-use rt::worker::{is_asked, pass_cancels};
+use rt::worker::{is_asked, on_worker, pass_cancels};
 
 // No thread can go on: the run is inconclusive.
 pub extern "C" fn deadlock() -> ! link "rt_deadlock" {
@@ -51,6 +52,11 @@ pub fn may_be_chosen() -> Bool {
 
 // Waits until what `kind`, `of` and `need` say holds, under the runtime's lock, left meanwhile.
 pub fn block_on(kind: i32, of: usize, need: i64) with Working {
+    block_giving(kind, of, need, At(0))
+}
+
+// The same; with a thread `to`, which has this one's turn first, even where that holds already.
+pub fn block_giving(kind: i32, of: usize, need: i64, to: At<Serial>) with Working {
     let me = mine();
     if 4 <= me.waits { halt("a thread waits within its waits") };
     let w = own_waits().nth(me.waits);
@@ -65,13 +71,13 @@ pub fn block_on(kind: i32, of: usize, need: i64) with Working {
         also: none,
         signal: [0; 2],
     };
-    if is_over(w.get()) { return };
+    if to.is_none() && is_over(w.get()) { return };
     me.waits +%= 1;
     let outer = *my_waiter();
     *my_waiter() = w;
     insert(waiters_at(), w, ALL);
     if let Some(list) = place_of(kind, of) { insert(list, w, ALSO) };
-    if me.serial.is_none() { wait_out(w) } else { wait_in_turn(w, me.serial.get()) };
+    if me.serial.is_none() { wait_out(w) } else { wait_in_turn(w, me.serial.get(), to) };
     remove(w, ALSO);
     remove(w, ALL);
     *my_waiter() = outer;
@@ -82,11 +88,12 @@ fn wait_out(w: At<Waiter>) with Working {
     while !is_over(w.get()) { wait_once(w) }
 }
 
-fn wait_in_turn(w: At<Waiter>, me: &mut Serial) with Working {
+fn wait_in_turn(w: At<Waiter>, me: &mut Serial, to: At<Serial>) with Working {
     let s = shared();
     let own = mine().serial;
     let outer = me.waiter;
     me.waiter = w;
+    if !to.is_none() { hand_turn(to) };
     loop {
         let over = is_over(w.get());
         // The real device may leave the turn to none.
@@ -140,6 +147,19 @@ fn pump_unless_woken(s: &Shard, due: i64) with Working {
     pump(if is_woken(s) { 0 } else { due }, false)
 }
 
+// Submits what this thread's worker holds and applies what completed, and waits for nothing. With
+// no lock held.
+fn poll() with Working {
+    if shared().loose.load(SeqCst) != 0 {
+        enter();
+        if apply_loose() { wake_all() };
+        leave()
+    };
+    if on_worker() == 0 { return };
+    pass_cancels();
+    pump(0, false)
+}
+
 // Whether the owner of `s`, which naps, has something to do.
 pub fn is_woken(s: &Shard) -> Bool {
     s.chosen.load(SeqCst) != 0 || 0 < s.len.load(SeqCst) || is_asked()
@@ -163,30 +183,90 @@ fn pump_bounded(s: &Shard) with Working {
     }
 }
 
+// The device's turn (docs/core.md §4 *Device turn*), once the table of the thread's shard `s` handed
+// out `TURN` continuations on end. A thread that finds one never waits, and only a wait would pump
+// its worker, move the simulated device's clock or give its turn away: tasks that yield in a loop
+// would keep what they wait for from ever happening. With no lock held.
+pub fn device_turn(s: &mut Shard) with Working {
+    if s.open && -TURN < s.due { return };
+    if is_real() {
+        poll()
+    } else {
+        enter();
+        complete_due(s.table);
+        leave()
+    };
+    s.open = !mine().serial.is_none();
+    s.due = if s.open { 0 } else { TURN };
+    s.gave = 1
+}
+
+// Whether the thread of `s` is to give way before it takes a continuation, as one that takes turns
+// does from the first turn since the table was quiet, once between two taken.
+pub fn gives_way(s: &Shard) -> Bool {
+    s.open && *in_par() != 0 && s.gave != s.due
+}
+
+// The next thread that can go on, of those that take turns, in the order they were made and round,
+// but for those that wait for a continuation of `t`, as this one could; or none. Under the
+// runtime's lock.
+pub fn turn_beside(t: At<Table>) -> At<Serial> with Host {
+    let own = mine().serial;
+    let after: At<Serial> = At(0);
+    let first: At<Serial> = At(0);
+    let passed = false;
+    for o in shared().serials.iter() {
+        if o.0 == own.0 {
+            passed = true;
+            continue
+        };
+        let (s, w) = (o.get(), o.get().waiter);
+        if s.kernel || !w.is_none() && (serves(w.get(), t) || !is_over(w.get())) { continue };
+        if passed && after.is_none() { after = *o };
+        if first.is_none() { first = *o }
+    };
+    if after.is_none() { first } else { after }
+}
+
+// Whether `w` waits for a continuation of `t`.
+fn serves(w: &Waiter, t: At<Table>) -> Bool {
+    if w.kind != NEXT { return false };
+    let s: At<Shard> = At(w.of);
+    s.get().table.0 == t.0
+}
+
 // ── Nothing can go on ──
 
-// Whether a sleep due at `until` comes before the one picked: of equals the last, but the caller's
-// own before all.
-fn is_before(until: i64, pick: Option<(At<Waiter>, i64)>) -> Bool {
+// Whether the sleep of `w`, due at `until`, comes before the one picked: of equals the last, but the
+// caller's own before all, or after all where it waited for a timer first (`late`), as the
+// interpreter's.
+fn is_before(w: At<Waiter>, until: i64, pick: Option<(At<Waiter>, i64)>, late: Bool) -> Bool {
     match pick {
         None => true,
-        Some((p, at)) => until < at || until == at && p.0 != my_waiter().0,
+        Some((p, at)) => {
+            let other = if late { w } else { p };
+            until < at || until == at && other.0 != my_waiter().0
+        },
     }
 }
 
 // Has the earliest sleep fall due. Its waiter, or none where no thread sleeps.
-fn fire_sleep() -> Option<At<Waiter>> {
+fn fire_sleep(late: Bool) -> Option<At<Waiter>> {
     let pick: Option<(At<Waiter>, i64)> = None;
     let threads = &shared().serials;
     if threads.is_empty() {
         for w in all_waiters() {
-            if let Some(until) = sleeps(w) && is_before(until, pick) { pick = Some((w, until)) }
+            if let Some(until) = sleeps(w) && is_before(w, until, pick, late) {
+                pick = Some((w, until))
+            }
         }
     } else {
         for t in threads.iter() {
             let w = t.get().waiter;
             if w.is_none() { continue };
-            if let Some(until) = sleeps(w) && is_before(until, pick) { pick = Some((w, until)) }
+            if let Some(until) = sleeps(w) && is_before(w, until, pick, late) {
+                pick = Some((w, until))
+            }
         }
     };
     let (w, _until) = pick?;
@@ -210,7 +290,7 @@ pub fn settle() -> Bool with Working {
         if !own.is_none() && is_over(own.get()) { return true };
         if all_waiters().any(|w| is_over(w.get())) { return false }
     };
-    let Some(w) = fire_sleep() else { deadlock() };
+    let Some(w) = fire_sleep(false) else { deadlock() };
     if w.0 == my_waiter().0 { return true };
     wake_waiter(w);
     false
@@ -248,20 +328,27 @@ pub fn pass_turn() with Working {
     let own = mine().serial.get();
     let pick = next_turn();
     if !is_real() {
+        let late = false;
         while pick.is_none() && fire_timer(next_sleep()) {
+            late = true;
             pick = next_turn();
             if pick.is_none() && !own.waiter.is_none() && is_over(own.waiter.get()) { return }
         };
         if pick.is_none() {
-            let Some(due) = fire_sleep() else { deadlock() };
+            let Some(due) = fire_sleep(late) else { deadlock() };
             if due.0 == my_waiter().0 { return };
             if let Some(t) = s.serials.iter().find(|t| t.get().waiter.0 == due.0) { pick = *t }
         }
     };
-    s.turn = pick;
-    if pick.is_none() { return };
-    let w = pick.get().waiter;
-    if w.is_none() { signal_at(pick.0) } else { wake_waiter(w) }
+    hand_turn(pick)
+}
+
+// It is the turn of `t`, which is woken, or of no one.
+fn hand_turn(t: At<Serial>) with Futex, Host {
+    shared().turn = t;
+    if t.is_none() { return };
+    let w = t.get().waiter;
+    if w.is_none() { signal_at(t.0) } else { wake_waiter(w) }
 }
 
 // Waits until it is this thread's turn, or takes it where it is no one's.

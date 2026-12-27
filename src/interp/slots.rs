@@ -97,6 +97,10 @@ pub(super) struct TableParts<'p> {
     /// By simulated thread: continuations it took with `slot_next` and has not marked done; the
     /// table's running count is their sum.
     running: Total<usize>,
+    /// Its hand-outs since a `slot_next` last found it idle. Unrecorded, since the containers
+    /// beside it order every step that changes it: a hand-out pops `ready`, a `slot_next` that
+    /// ends the row finds `ready` empty, and two of those commute.
+    row: Row,
     /// Device ops in flight: each keeps its continuation until `slot_reap` completes it.
     pub(super) inflight: Res<Vec<InFlight<'p>>>,
     /// The table's blocking calls (`sys_run_in`), one resource with `inflight`: a cancel
@@ -134,6 +138,30 @@ pub(super) enum Slotted<'p> {
     Next,
 }
 
+/// How many continuations a table hands out before the device has a turn (rt.c `TURN_TAKES`).
+const TURN_TAKES: u32 = 61;
+
+/// A table's continuations handed out one after another, `slot_next` finding one ready each time:
+/// what the device's turns and the threads beside it go by (§4 *Device turn*). A `slot_next` that
+/// finds the table idle ends it.
+#[derive(Clone, Copy, Default)]
+struct Row {
+    /// Hand-outs since the device's last turn.
+    handed: u32,
+    way: Way,
+}
+
+/// Whether a `slot_next` gives way to a thread beside it before it hands one out.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Way {
+    /// No: the device had no turn in this row.
+    #[default]
+    Keep,
+    Give,
+    /// One did since the last hand-out, so the table's own tasks go on too.
+    Gave,
+}
+
 impl<'p> Parts for SlotTable<'p> {
     type Parts = TableParts<'p>;
     fn parts(&mut self) -> &mut TableParts<'p> {
@@ -164,6 +192,7 @@ impl<'p> SlotTable<'p> {
                 ready: Queue::new(Field::Ready(t), log),
                 hands: Total::new(Field::Hands(t), log),
                 running: Total::new(Field::Running(t), log),
+                row: Row::default(),
                 inflight: Res::new(Vec::new(), Key::At(Field::Inflight, t), log),
                 blocking: Res::new(Blocking::default(), Key::At(Field::Inflight, t), log),
                 done: Total::new(Field::Done(t), log),
@@ -550,6 +579,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     Some((c, l)) => {
                         *p.hands.get_mut(me) = Some(c);
                         *p.running.get_mut(me) += 1;
+                        p.row.handed += 1;
+                        if p.row.way == Way::Gave {
+                            p.row.way = Way::Give;
+                        }
                         self.hand_out(t, c, &l);
                         Value::Bool(true)
                     }
@@ -557,6 +590,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         return Ok(Slotted::Next);
                     }
                     None => {
+                        p.row = Row::default();
                         self.acquire_done(t);
                         Value::Bool(false)
                     }
@@ -1019,6 +1053,30 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | SlotState::Woken
             | SlotState::Used => None,
         })
+    }
+
+    /// What comes before a `slot_next` of table `t` looks for a continuation (§4 *Device turn*):
+    /// the device's turn after `TURN_TAKES` hand-outs in a row, and, from the row's first turn
+    /// on, the thread beside the running one that this one gives way to, once between two
+    /// hand-outs.
+    pub(super) fn before_next(&mut self, t: Id) -> R<Option<usize>> {
+        let row = &mut self.tables.parts_mut(t).row;
+        if row.handed == TURN_TAKES {
+            row.handed = 0;
+            if row.way == Way::Keep {
+                row.way = Way::Give;
+            }
+            self.device_turn(t)?;
+        }
+        let p = self.tables[t].view();
+        if p.row.way != Way::Give || p.ready.is_empty() {
+            return Ok(None);
+        }
+        let to = self.next_beside(t);
+        if to.is_some() {
+            self.tables.parts_mut(t).row.way = Way::Gave;
+        }
+        Ok(to)
     }
 
     /// A `slot_next` that finds table `t` idle (nothing ready, nothing running) or its
