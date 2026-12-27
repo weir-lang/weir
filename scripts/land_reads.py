@@ -37,6 +37,7 @@ READS = {
     "tests/fmt/": "fmt fmt_widths selfhost_fmt",
     "tests/generator/": "generate metamorphic mutate native selfhost_native",
     "tests/incremental/": "incremental_sweep",
+    "tests/lsp-sessions/": "lsp selfhost_tool",
     "tests/mutator/": "generate mutate",
     "tests/native/": "cli fmt fmt_widths macos native selfhost_fmt selfhost_native",
     "tests/readme/": "fmt fmt_widths macos selfhost_fmt",
@@ -45,6 +46,7 @@ READS = {
     "tests/selfhost_check/": "selfhost_check",
     "tests/selfhost_elab/": "fmt fmt_widths selfhost_elab selfhost_fmt selfhost_native",
     "tests/selfhost_native/": "fmt fmt_widths selfhost_fmt selfhost_native selfhost_x86",
+    "tests/selfhost_tool.d/": "selfhost_tool",
     "tests/taste/": "fmt fmt_widths native selfhost_fmt",
     "tests/unicode/": "unicode",
 }
