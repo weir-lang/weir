@@ -178,6 +178,56 @@ fn main[th: Threads, al: Alloc]() -> Int {
     with p = Pair[th, al](&woke) { p.nop() };
     atomic_load(&woke, SeqCst)
 }
+-- file gives.w
+// One branch's executor always finds its yielding task ready, so it never waits; the other branch, not
+// begun, begins at a `slot_next`, as an executor's worker does, so it is given the run, and sets the
+// flag the task yields for.
+effect Exec {
+    tail op spawn(f: held fn() -> Unit) -> Unit;
+    once op yield_now() -> Unit;
+}
+handler One(s: Slots[Unit, once]) for Exec shared strict cross {
+    tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
+    once yield_now() cont k { slot_push_ready(self.s, k) }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+
+effect Nop {
+    tail op nop() -> Unit;
+}
+handler Pair[th: Threads, al: Alloc](s: Slots[Unit, once], woke: &Atomic[Int]) for Nop shared strict cross {
+    tail nop() { () }
+    finally {
+        par[th] i in 0..2 {
+            let ready = slot_next(self.s);
+            if i == 0 {
+                with ex = One(slots[al]()) {
+                    ex.spawn(|| -> Unit { loop { if atomic_load(self.woke, SeqCst) == 0 { ex.yield_now() } else { break } } })
+                }
+            } else {
+                atomic_store(self.woke, 1, SeqCst)
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+
+fn main[th: Threads, al: Alloc]() -> Int {
+    let woke = atomic(0);
+    with p = Pair[th, al](slots[al](), &woke) { p.nop() };
+    atomic_load(&woke, SeqCst)
+}
 -- file go.sh
 # Ours is a program of Weir too: what is said to those it builds is not for it.
 weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
@@ -213,12 +263,16 @@ for d in uring epoll
 do
     echo "dropped on $d:" $(for i in 1 2 3; do MALLOC_PERTURB_=165 WEIR_DEVICE=$d WEIR_RT="--report --stress-drain-us 200" timeout 20 ./dropped 2>&1; done | sort | uniq -c)
 done
-weir build -O -o spin spin.w
-echo "spin by weir run:" $(weir run --max-fuel 1000000 spin.w)
-for d in sim uring epoll
+for f in spin gives
 do
-    echo "spin on $d --sequential-par:" $(WEIR_DEVICE=$d WEIR_RT="--report --sequential-par" timeout 20 ./spin)
+    weir build -O -o $f $f.w
+    echo "$f by weir run:" $(weir run --max-fuel 1000000 $f.w)
+    for d in sim uring epoll
+    do
+        echo "$f on $d --sequential-par:" $(WEIR_DEVICE=$d WEIR_RT="--report --sequential-par" timeout 20 ./$f)
+    done
 done
+weir explore gives.w
 -- run bash go.sh
 -- out
 starve on sim: 3 outcome: value () 3 trace:
@@ -253,3 +307,10 @@ spin by weir run: outcome: value 1 trace:
 spin on sim --sequential-par: outcome: value 1 trace:
 spin on uring --sequential-par: outcome: value 1 trace:
 spin on epoll --sequential-par: outcome: value 1 trace:
+gives by weir run: outcome: value 1 trace:
+gives on sim --sequential-par: outcome: value 1 trace:
+gives on uring --sequential-par: outcome: value 1 trace:
+gives on epoll --sequential-par: outcome: value 1 trace:
+paths: 1122 (all), inconclusive: 0
+outcome: every path ends in an outcome
+  value 1: 1122 paths
