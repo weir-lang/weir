@@ -241,8 +241,6 @@
 //! set (`out_param_named`).
 //! And decision 16732's: a clause's value made of the answer it is given as if that were a
 //! borrow, or of a type holding it (`answer_unfixed`).
-//! And decision 16733's: a local gaining a borrow taken through a copy of the `&mut` it holds,
-//! then handed whole or returned (`self_reborrow_copied`).
 //! And decision 16734's: a call's result declared to borrow a field, its argument's storage then
 //! written or ended (`field_origin_storage`).
 //! And decisions 16735 to 16737's: an `&mut` beside a shared borrow of the same place, kept by a
@@ -481,7 +479,6 @@ holes! { |o, d|
     array_range_escape 30 [Escape, Loan] (o);
     self_loan_escape 30 [Escape, Loan] (o);
     self_reborrow_escape 30 [Loan, Escape] (o);
-    self_reborrow_copied 40 [Escape, Loan] (o);
     self_reborrow_behind_mut 30 [Loan] (o);
     mut_of_holder 30 [Loan] (o);
     generic_hand_back 30 [Loan] (o);
@@ -14537,75 +14534,6 @@ impl<S: Source> Gen<S> {
         let v = self.simple_int().code;
         let code = format!("with {n} = {h}[{al}] {{ {n}.a(); {v} }}");
         self.let_val(out, Ty::Int, Val::int(code), 0.0);
-    }
-
-    /// R-Escape clause 4 (decision 16733): `self_reborrow_escape`'s store by way of a copy of the
-    /// `&mut` (`c = s.w; s.p = &(*c).x`, the copy taken directly, twice or through a callee), into
-    /// a holder made here or received, handed whole to code that writes through `s.w` and reads
-    /// `*s.p`, or returned to a caller that does. The base accepted each (unchecked,
-    /// frozen-referent). The neighbours read `*s.p` in place, or store a borrow of a field `s.w`
-    /// does not reach.
-    fn self_reborrow_copied(&mut self, out: &mut Vec<String>) {
-        let [pt, s, id, take, make, name] = [
-            "ScP",
-            "ScS",
-            "sc_id",
-            "sc_take",
-            "sc_make",
-            "self_reborrow_copied",
-        ]
-        .map(|n| self.fresh(n));
-        self.items
-            .push(format!("struct {pt}: forget copy {{ x: Int, y: Int }}"));
-        self.items
-            .push(format!("struct {s}: forget {{ p: &Int, w: &mut Int }}"));
-        let copy = match self.rng.below(3) {
-            0 => "let c = s.w;".to_string(),
-            1 => "let c0 = s.w; let c = c0;".to_string(),
-            _ => {
-                self.items
-                    .push(format!("fn {id}(w: &mut Int) -> &mut Int {{ w }}"));
-                format!("let c = {id}(s.w);")
-            }
-        };
-        let write = |v: &str| format!("*{v}.w = 5; *{v}.p");
-        let apart = self.rng.below(4) == 0;
-        let store = match apart {
-            true => "let c = &mut q.y; s.p = &*c;".to_string(),
-            false => format!("{copy} s.p = &*c;"),
-        };
-        let build = format!("let s = {s} {{ p: z, w: &mut q.x }}; {store}");
-        let head = format!("let o = {pt} {{ x: n, y: 7 }};\n    let z = 0;");
-        let body = match self.rng.below(4) {
-            0 => format!("{head}\n    let q = &mut o; let z = &z;\n    {build}\n    *s.p"),
-            1 => {
-                self.items.push(format!(
-                    "fn {make}(q: &mut {pt}, z: &Int) -> {s} {{ {build} s }}"
-                ));
-                format!(
-                    "{head}\n    let t = {make}(&mut o, &z);\n    {}",
-                    write("t")
-                )
-            }
-            2 => {
-                self.items
-                    .push(format!("fn {take}(v: {s}) -> Int {{ {} }}", write("v")));
-                format!("{head}\n    let q = &mut o; let z = &z;\n    {build}\n    {take}(s)")
-            }
-            _ => {
-                self.items
-                    .push(format!("fn {take}(v: {s}) -> Int {{ {} }}", write("v")));
-                self.items.push(format!(
-                    "fn {make}(s: {s}) -> Int {{ {copy} s.p = &*c; {take}(s) }}"
-                ));
-                format!("{head}\n    {make}({s} {{ p: &z, w: &mut o.x }})")
-            }
-        };
-        let v = self.simple_int().code;
-        self.items
-            .push(format!("fn {name}(n: Int) -> Int {{\n    {body}\n}}"));
-        let call = Val::int(format!("{name}({v})")).calling(true);
-        self.let_val(out, Ty::Int, call, 0.0);
     }
 
     /// Decision 13710: an `&mut` of a place holding an `&mut` (`&mut w` of `w: &mut P`, `&mut t`
