@@ -12,13 +12,14 @@ use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, Host, LISTEN, PARK_TIME
 use rt::host::{RECV, SEND, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT, is_timer};
 use rt::op::{is_file};
 use rt::label::{label_of};
-use rt::shard::{notify, ready};
+use rt::shard::{my_shard, notify, notify_quiet, ready};
 use rt::slots::{BATCH, Completion, DEVICE, DONE, Finished, Frame, INFLIGHT, JOIN, LOCK, NEXT, Pending};
 use rt::slots::{REAP, RUN_IN, RunIn, SLEEP, Sleep, Slot, Table, Tag, Waiter, done_at};
 use rt::slots::{mine, my_waiter, own_cqes, own_finished, own_val, pend_at, shared, slot};
 use rt::sys::{At};
 use rt::wait::{all_waiters, enter, leave, may_look, tell_change, unlocked, wake_waiter};
-use rt::worker::{ask_owner, crossing, did_run, lock_worker, pass_cancels, take_key, unlock_worker};
+use rt::worker::{ask_owner, batch_turns, crossing, did_run, lock_worker, pass_cancels, take_key};
+use rt::worker::{unlock_worker};
 
 // ── A completion ──
 
@@ -50,8 +51,15 @@ fn finish(t: At<Table>, i: usize, ok: Bool, val: i64) -> At<Frame> with Alloc, F
 // queued the table is not quiet and the count has it, so no thread leaves its loop past it.
 fn land(t: At<Table>, i: usize, k: At<Frame>) with Working {
     ready(t, k, (i +% 1).wrap());
-    t.get().inflight.fetch_sub(1, SeqCst);
+    let was = t.get().inflight.fetch_sub(1, SeqCst);
     t.get().reaped.fetch_add(1, SeqCst);
+    // Another thread may have taken `k` and finished it before the count fell: it saw this op in
+    // flight and roused no one, so whichever comes last, that or this, rouses who sleeps on.
+    if was == 1 {
+        // For a test: another thread drops the table here.
+        pause();
+        notify_quiet(t, my_shard(t))
+    }
 }
 
 // Applies the first `n` of this thread's completions. With the runtime's lock held (`locked`) any
@@ -63,6 +71,9 @@ pub fn apply(n: usize, locked: Bool) with Working {
     let seat = mine().seat;
     let landed = 0usize;
     let ran = false;
+    // The table outlives this (`batches_end`): `land` touches it after it counted the op out of
+    // flight, when an executor that another thread went on with may leave its loop and drop it.
+    batch_turns(seat);
     lock_worker(seat);
     for j in 0..n {
         let c = *own_cqes().nth(j).get();
@@ -84,6 +95,7 @@ pub fn apply(n: usize, locked: Bool) with Working {
         let f = *own_finished().nth(j).get();
         land(f.table, f.slot, f.k)
     };
+    batch_turns(seat);
     let s = shared();
     if locked || ran || 0 < s.reapers.load(SeqCst) || 0 < s.idle.load(SeqCst) {
         enter();
@@ -300,15 +312,17 @@ pub fn take_loopback(t: At<Table>, n: i64) -> Option<usize> with Host {
 }
 
 // Takes off the list the op that completes now and is first in the device's order: what is due now,
-// then the simulated timers by deadline, and among equals as they were submitted.
-fn take_first(t: At<Table>) -> Option<usize> with Host {
+// then the simulated timers by deadline, and among equals as they were submitted. At the simulated
+// device's own turn (`turn`) one of the loopback network waits for the program, and a timer for the
+// clock to be at its deadline, whichever sleep comes first.
+fn take_first(t: At<Table>, turn: Bool) -> Option<usize> with Host {
     if t.get().first.load(Relaxed) == 0 { return None };
     let best: Option<(Option<usize>, usize)> = None;
     let best_due = 0i64;
     let before: Option<usize> = None;
-    let wake = next_sleep();
+    let wake = if turn { -1 } else { next_sleep() };
     for (i, s) in listed(t) {
-        if completes(s, wake) {
+        if !(turn && is_early(s.get())) && completes(s, wake) {
             let s = s.get();
             let due = if is_simulated(s) && is_timer(s.pend.op) && s.woken == 0 {
                 s.pend.y
@@ -328,9 +342,27 @@ fn take_first(t: At<Table>) -> Option<usize> with Host {
     Some(i)
 }
 
+// Whether the simulated device's own turn leaves `s` in flight.
+fn is_early(s: &Slot) -> Bool with Host {
+    s.loopback.load(Relaxed) != 0
+        || is_timer(s.pend.op) && s.woken == 0 && !is_asked(s) && sim_clock() < s.pend.y
+}
+
+// What a turn of the simulated device moves its clock on by, in nanoseconds: the interpreter's too.
+const TURN_NS: i64 = 61_000;
+
+// The simulated device's turn: its clock moves on, and it completes what it can now of every table,
+// the oldest first, as a real one's poll does. Under the runtime's lock.
+pub fn complete_due() with Working {
+    sim_clock_to(sim_deadline(TURN_NS));
+    for t in &shared().tables {
+        while let Some(i) = take_first(*t, true) { complete(*t, i, How::Device) }
+    }
+}
+
 // Completes the first op listed that completes now. Whether there was one.
 pub fn reap_listed(t: At<Table>) -> Bool with Working {
-    let Some(i) = take_first(t) else { return false };
+    let Some(i) = take_first(t, false) else { return false };
     if is_simulated(slot(t, i).get()) {
         complete(t, i, How::Device)
     } else {

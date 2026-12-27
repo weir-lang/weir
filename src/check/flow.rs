@@ -1088,10 +1088,18 @@ impl Flow {
     }
     /// `origins` and every node they reach through current origins.
     pub(super) fn reach(&self, origins: &BTreeSet<usize>) -> BTreeSet<usize> {
+        self.reach_but(origins, &NO_NODES)
+    }
+    /// `reach`, but for the nodes `past` and what is reached through them alone.
+    pub(super) fn reach_but(
+        &self,
+        origins: &BTreeSet<usize>,
+        past: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
         let mut seen = BTreeSet::new();
         let mut work: Vec<usize> = origins.iter().copied().collect();
         while let Some(o) = work.pop() {
-            if seen.insert(o) {
+            if !past.contains(&o) && seen.insert(o) {
                 work.extend(self.origins(o).iter().copied());
             }
         }
@@ -1282,6 +1290,9 @@ pub(super) struct ClauseCtx {
     /// clause's name of its group parameter where it is `held(g)`, which only `task_in(g, f)`
     /// may take (clause 11).
     pub(super) held: Vec<(String, Option<String>)>,
+    /// What each callback parameter's closure is held to at the perform site: the limit its
+    /// op's declaration writes (R-Envelope clause 12), under the clause's name for it.
+    pub(super) limits: Rc<[(String, Bound)]>,
     /// In an `Alloc` `resize` clause: its block parameter, which borrows the storage of the
     /// caller's live allocation, so outside `unsafe` only a `resize` perform may take it
     /// (R-UnsafeScope clause 3).
@@ -1333,6 +1344,7 @@ impl ClauseCtx {
             fields,
             allocator,
             held,
+            limits,
             lent,
             cross,
             finally,
@@ -1355,6 +1367,7 @@ impl ClauseCtx {
             fields: Rc::clone(fields),
             allocator: *allocator,
             held: held.clone(),
+            limits: Rc::clone(limits),
             lent: lent.clone(),
             cross: *cross,
             finally: *finally,
@@ -3273,6 +3286,27 @@ impl Ctx {
         self.nodes.elements.contains_key(&o)
     }
 
+    /// What a write landing on `storage` writes outside the callbacks of the locks run here
+    /// (`LockRun`): in one, what the payload points to is a stand-in made for its parameter, and
+    /// outside it, the storage what holds the mutex reaches (R-OverflowFact clause 9).
+    pub(super) fn past_payload(&self, flow: &Flow, storage: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let past = |run: &&Rc<LockRun>| {
+            let payload = run.lent.first().map(|&y| flow.origins(y));
+            (run.lent.iter().skip(1))
+                .any(|x| storage.contains(x) && !payload.is_some_and(|p| p.contains(x)))
+        };
+        (self.locks.iter().filter(past))
+            .flat_map(|run| self.past_lock(flow, &run.holder))
+            .collect()
+    }
+
+    /// The storage what holds a mutex, `holder`, reaches: where a write past its payload lands.
+    pub(super) fn past_lock(&self, flow: &Flow, holder: &BTreeSet<usize>) -> BTreeSet<usize> {
+        (flow.reach(holder).into_iter())
+            .filter(|&x| self.locals[x].kind != LocalKind::Loan)
+            .collect()
+    }
+
     /// Element node `e` and the element nodes it may lend from: a range of a view, the view's
     /// range, and so on, each view it may be a range of (empty when `e` is no element node).
     pub(super) fn element_ancestors(&self, e: usize) -> Vec<usize> {
@@ -3340,9 +3374,24 @@ pub(super) struct Pin {
     /// cancel it there and has no place for a clause its cleanup runs (R-FrameAlloc clause 8,
     /// R-Clause clause 13): the closure supplied does not suspend on one as cleanup.
     pub(super) quiet: BTreeSet<usize>,
+    /// What the instances some call hands it, of its capability parameters, write that a value
+    /// may reach (`CapInfo::reached_puts`): it runs their clauses (R-Spawn clause 26).
+    pub(super) puts: BTreeSet<Storage>,
 }
 
 impl Pin {
+    /// A call that hands the callback capabilities `given`, or a perform on one whose clause
+    /// makes what it gives it: that one's clauses write what `given`'s do.
+    pub(super) fn giving<'c>(given: impl IntoIterator<Item = &'c CapInfo>) -> Pin {
+        Pin {
+            puts: (given.into_iter())
+                .flat_map(CapInfo::reached_puts)
+                .cloned()
+                .collect(),
+            ..Pin::default()
+        }
+    }
+
     pub(super) fn join(&mut self, o: &Pin) {
         for w in &o.why {
             if !self.why.contains(w) {
@@ -3354,6 +3403,7 @@ impl Pin {
         self.tasks.extend(o.tasks.iter().copied());
         self.task_local |= o.task_local;
         self.quiet.extend(o.quiet.iter().copied());
+        self.puts.extend(o.puts.iter().cloned());
     }
 }
 

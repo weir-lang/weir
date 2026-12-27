@@ -1,0 +1,35 @@
+// Tasks that yield in a loop beside file operations, under both executors: they go on until one
+// beside them has written a file, read it back and removed it (tests/std/net_yield_beside.weir's
+// of sockets).
+use std::fs::{Dir, cwd};
+use std::net::{Blocking, Evented, Net};
+use std::task::{Scope};
+
+// Tasks that yield until one beside them has written a file, read it back and removed it.
+fn round_trip(dir: &Dir, yielders: usize) with Alloc portable, Net {
+    let done = atomic(false);
+    let ok = atomic(false);
+    with Scope(open()) {
+        for _i in 0..yielders { fork(|| { while !done.load(SeqCst) { yield_now() } }) };
+        fork(|| {
+            if dir.write_all(b"starve.txt", b"kept").is_ok()
+                && dir.read_all(b"starve.txt").is_ok_and(|b| b.len() == 4)
+                && dir.remove(b"starve.txt").is_ok()
+            {
+                ok.store(true, SeqCst)
+            };
+            done.store(true, SeqCst)
+        })
+    };
+    event(if ok.load(SeqCst) { "kept" } else { "not kept" })
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with std::fs::Blocking;
+    let dir = cwd().expect("a working directory");
+    with Evented(slots(), 2, atomic(false)) { round_trip(&dir, 2) };
+    with Blocking(slots(), atomic(false)) { round_trip(&dir, 256) }
+}
+
+//> outcome: value ()
+//> trace: kept, kept

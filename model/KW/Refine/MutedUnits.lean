@@ -95,14 +95,16 @@ theorem mut_clauseWithTy {p : Program} (hw : DeclW3 p) (n : Nat) (h : HandlerDec
         · cases ht
         · exact hc.2 t ht
         · cases ht; exact hc.1 (by cases hk : cl.kind <;> simp_all [isTailLike])
-      have key : mut_fok ((Option.filter (fun t => !(t == CTy.never || t == CTy.err || t.isAnswer))
+      have key : mut_fok ((Option.filter
+          (fun t => !(t == CTy.never || t == CTy.err || t.isAnswer || t.hasErr || t.hasAnswer))
           (match cl.kind with
             | Kind.tail => none
             | Kind.terminal => none
             | Kind.fallible => c.abortTy
             | _ => some c.ty)).orElse fun _ => s1.answerHint.join) := by
         intro t ht
-        cases hf : Option.filter (fun t => !(t == CTy.never || t == CTy.err || t.isAnswer))
+        cases hf : Option.filter
+            (fun t => !(t == CTy.never || t == CTy.err || t.isAnswer || t.hasErr || t.hasAnswer))
             (match cl.kind with
               | Kind.tail => none
               | Kind.terminal => none
@@ -116,7 +118,7 @@ theorem mut_clauseWithTy {p : Program} (hw : DeclW3 p) (n : Nat) (h : HandlerDec
           refine ⟨hty _ hm, fun he => ?_, fun he => ?_, ?_⟩
           · subst he; simp at hc'
           · subst he; simp at hc'
-          · simp only [Bool.not_eq_true', Bool.or_eq_false_iff] at hc'; exact hc'.2
+          · simp only [Bool.not_eq_true', Bool.or_eq_false_iff] at hc'; exact hc'.1.1.2
       exact mut_ite (mut_pure key) (mut_pure key)
     · exact mut_pure hacc
   split

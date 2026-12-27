@@ -97,6 +97,10 @@ fn charged(cx: &mut Cx, f: &Follow, x: &Extent, a: Act) -> Buf<EffectId> with Al
         if free || b is By::Token(_, _) { continue };
         if let Some(e) = f.effect_by(cx, x.unit, b) { charges(cx, e, &mut out) }
     };
+    // So is one that a box's or a count's end gives its block back to.
+    if let Did::Frees(b) = a.did && x.open && !is_inside(x, b) && !(b is By::Token(_, _)) {
+        if let Some(e) = f.effect_by(cx, x.unit, b) { charges(cx, e, &mut out) }
+    };
     for e in &f.entries(cx, a) {
         if !e.held || !e.seen { continue };
         if !f.carries(cx, x.unit, e.on, x.alone).is_charged() { continue };
@@ -120,7 +124,8 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
                 f.clause_of(cx, h, e.1).is_some_and(|u| f.is_unending(u))
             });
         if runs_on { atoms.push(Atom::Ground(GroundAtom::Diverge)) };
-        for &e in &charged(cx, f, x, a) { atoms.push(Atom::Effect(e)) };
+        let given = charged(cx, f, x, a);
+        for &e in &given { atoms.push(Atom::Effect(e)) };
         if x.open && gives_back(cx, f, x.unit, a) {
             let e = cx.effect_named(name::FREE).expect("the prelude declares `Free`");
             atoms.push(Atom::Effect(e))
@@ -134,8 +139,9 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
         };
         for &m in &atoms {
             // One it is given, by every op it may hand on.
-            let fits = match (a.did, m) {
-                (Did::Install(_, _, _) | Did::Call(_, _), Atom::Effect(e)) => admits_all(cx, l, e),
+            let fits = match m {
+                Atom::Effect(e) if (a.did is Did::Install(_, _, _) | Did::Call(_, _))
+                    || given.contains(&e) => admits_all(cx, l, e),
                 _ => admits(cx, l, m),
             };
             if fits || met.contains(&m) { continue };
@@ -263,12 +269,12 @@ pub fn limited(cx: &mut Cx, f: &Follow, u: usize) with Checking {
             let line = f.from_call(u, w.line);
             left(cx, f, &x, b.limit, w, Site::Block(b.line), Rule::Residual, line)
         };
-        for &(v, k) in &callbacks(cx, f, u, &x.acts) {
-            if is_held(cx, f, v, k, b.limit) || is_bounded(cx, f, u, b.limit) { continue };
+        for &(k, _) in &callbacks(cx, f, u, &x.acts) {
+            if is_held(cx, f, u, k, b.limit) || is_bounded(cx, f, u, b.limit) { continue };
             tells(
                 Rule::Residual,
                 b.line,
-                || say_supply::calls(cx, f, u, Site::Block(b.line), b.limit, (v, k)),
+                || say_supply::calls(cx, f, u, Site::Block(b.line), b.limit, k),
             )
         }
     };
@@ -291,10 +297,28 @@ pub fn limited(cx: &mut Cx, f: &Follow, u: usize) with Checking {
     }
 }
 
-// The callback parameters that `acts`, of unit `u`, may run, each with the unit it is of: those of `u` that
-// they call or hand to code that does, and those that the clauses of the handlers they install do.
-fn callbacks(cx: &Cx, f: &Follow, u: usize, acts: &[Act]) -> Buf<(usize, u32)> with Alloc, Panic {
-    let out: Buf<(usize, u32)> = Buf::new();
+// What unit `u`'s callback parameters may take where a limit holds the code that runs them, each with the
+// line: a block's, and that of a function which is handed one or a closure that runs one. The callers of
+// one that is itself held to the limit are held to that (R-Residual clause 3).
+pub fn narrowed(cx: &Cx, f: &Follow, u: usize) -> Buf<(u32, Edges, u32)> with Alloc, Panic {
+    let out: Buf<(u32, Edges, u32)> = Buf::new();
+    let narrows = |l: Admits, acts: &[Act]| {
+        let to = Edges { a: l.aborts, s: l.suspends };
+        if to.a && to.s || is_bounded(cx, f, u, l) { return };
+        for &(k, line) in &callbacks(cx, f, u, acts) { out.push((k, to, line)) }
+    };
+    for &b in f.blocks_of(u) { narrows(b.limit, &f.acts_in(u, b)) };
+    for &a in f.acts(u) {
+        let Did::Passes(Taker::Fn(g, _), _, _) = a.did else { continue };
+        if let Some(l) = cx.prog.fun(g).limit { narrows(l, &[a]) }
+    };
+    out
+}
+
+// The callback parameters of unit `u` that its `acts` may run, each with the line: those that they call or
+// hand to code that does. What a handler installed there runs, an op performed there was handed.
+fn callbacks(cx: &Cx, f: &Follow, u: usize, acts: &[Act]) -> Buf<(u32, u32)> with Alloc, Panic {
+    let out: Buf<(u32, u32)> = Buf::new();
     let all: Buf<Act> = Buf::from_slice(acts);
     let codes: Buf<u32> = Buf::new();
     let i = 0usize;
@@ -304,19 +328,8 @@ fn callbacks(cx: &Cx, f: &Follow, u: usize, acts: &[Act]) -> Buf<(usize, u32)> w
                 codes.push(c.0);
                 for &a in f.acts_of(u, c) { all.push(a) }
             },
-            Did::Install(h, _, _) => {
-                let s = f.units_of(h);
-                for v in usize::from(s.at)..usize::from(s.at + s.len) {
-                    for a in f.acts(v) {
-                        let k = runs(cx, f, *a) ?? continue;
-                        if !out.contains(&(v, k)) { out.push((v, k)) }
-                    }
-                }
-            },
-            _ => {
-                if let Some(k) = runs(cx, f, all[i]) {
-                    if !out.contains(&(u, k)) { out.push((u, k)) }
-                }
+            _ => if let Some(k) = runs(cx, f, all[i]) {
+                if !out.iter().any(|x| x.0 == k) { out.push((k, all[i].line)) }
             },
         };
         i += 1
@@ -399,7 +412,7 @@ fn given_leaves(
         Literal(c) => c,
         Callback(c) => {
             if !is_held(cx, f, u, c.0, l) {
-                tells(r, line, || say_supply::calls(cx, f, u, s, l, (u, c.0)))
+                tells(r, line, || say_supply::calls(cx, f, u, s, l, c.0))
             };
             return
         },
@@ -410,9 +423,9 @@ fn given_leaves(
         // A type's edges are what check::envelope holds it to.
         if w.what.is_some() || r is Rule::Residual { left(cx, f, &x, l, w, s, r, w.line) }
     };
-    for &(v, k) in &callbacks(cx, f, u, &x.acts) {
-        if !is_held(cx, f, v, k, l) && !is_bounded(cx, f, u, l) {
-            return tells(r, line, || say_supply::calls(cx, f, u, s, l, (v, k)))
+    for &(k, _) in &callbacks(cx, f, u, &x.acts) {
+        if !is_held(cx, f, u, k, l) && !is_bounded(cx, f, u, l) {
+            return tells(r, line, || say_supply::calls(cx, f, u, s, l, k))
         }
     }
 }

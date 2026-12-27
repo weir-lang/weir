@@ -6,11 +6,13 @@ use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
 use ast;
-use ast::{CanonDecl, FnDecl, Item};
+use ast::{CanonDecl, Item};
 use place::{Place};
 use print;
 use tool::iface_check::{printed};
 use tool::iface_moved::{Change, Class, Moved};
+use tool::iface_reach::{Stated, Whose};
+use tool::iface_reach;
 use tool::iface_order;
 use tool::iface_order::{Order, Signature};
 use tool::iface_text::{Entry, Sort, is_same_header};
@@ -27,12 +29,21 @@ struct Version {
     items: HashMap<Buf<u8>, usize>,
     // The names of its items.
     names: HashSet<Buf<u8>>,
+    stated: Stated,
     entries: Buf<&Entry>,
     entry_of: HashMap<Buf<u8>, usize>,
     // The items with no `pub` in Core W that code outside the package reaches.
     reached: HashSet<Buf<u8>>,
-    // What its `pub fn`s name that a dependent's ceiling bounds.
+    // What a dependent's ceiling bounds: of each item that may run for one, by its name, and of them
+    // all.
+    asks: HashMap<Buf<u8>, Asks>,
     authority: HashSet<Buf<u8>>,
+}
+
+// What an item names that a dependent's ceiling bounds: its code's row, and its declaration.
+struct Asks {
+    code: HashSet<Buf<u8>>,
+    declared: HashSet<Buf<u8>>,
 }
 
 fn kind(i: &Item) -> Str {
@@ -119,9 +130,11 @@ impl Version {
             keys: Buf::new(),
             items: HashMap::new(),
             names: HashSet::new(),
+            stated: Stated::new(es),
             entries: printed(l, es),
             entry_of: HashMap::new(),
             reached: HashSet::new(),
+            asks: HashMap::new(),
             authority: HashSet::new(),
         };
         for i in &core.items, k in 0.. {
@@ -141,11 +154,16 @@ impl Version {
             v.entry_of.insert(key_of(*e), k);
         };
         v.reach();
-        let all: HashSet<Buf<u8>> = HashSet::new();
-        for k in &v.keys {
-            if let Some(Item::Fn(f)) = v.item(k) && f.public { v.asked(f, &mut all) }
+        let asks = v.asked();
+        for a in asks.values() {
+            for n in a.code.iter() {
+                v.authority.insert(n.clone());
+            };
+            for n in a.declared.iter() {
+                v.authority.insert(n.clone());
+            }
         };
-        v.authority = all;
+        v.asks = asks;
         v
     }
 
@@ -180,7 +198,10 @@ impl Version {
 
     // Whether code outside the package was checked against it.
     fn counts(&self, key: &[u8]) -> Bool with Panic {
-        self.written_pub(key) || self.reached.contains_view(key)
+        // An abort consumer, or an effect-generic handler's clause, runs for code that does not name
+        // it.
+        let runs = self.item(key) is Some(Item::Fn(_)) && self.asks.contains_view(named(key));
+        self.written_pub(key) || self.reached.contains_view(key) || runs
     }
 
     // The program's own items that `c`, of text `text`, is at.
@@ -236,36 +257,55 @@ impl Version {
         self.reached = found
     }
 
-    // Adds what `f` names that a dependent's ceiling bounds: not the package's own effects, whose
-    // handlers its callers choose, unless a `link` handler makes one foreign.
-    fn asked(&self, f: &FnDecl, to: &mut HashSet<Buf<u8>>) with Alloc, Panic {
-        let all: HashSet<Buf<u8>> = HashSet::new();
-        for c in &f.caps {
-            all.insert(Buf::from_slice(c.effect.as_bytes()));
+    // What each item that may run for a dependent names that its ceiling bounds: not the package's own
+    // effects, whose handlers its callers choose, unless a `link` handler makes one foreign.
+    fn asked(&self) -> HashMap<Buf<u8>, Asks> with Alloc, Panic {
+        let whose = |line: u32| match self.core.places.get(line) {
+            Some(p) if !self.l.sources.at(p.file).library => Whose::Own,
+            _ => Whose::Other,
         };
-        if let Some(e) = self.entry(&key("fn", f.name.as_bytes())) {
-            for l in e.lines.as_bytes().lines() {
-                if l == b"runs foreign code" {
-                    all.insert(Buf::from_slice(b"foreign"));
-                };
-                let rest = l.strip_prefix(b"performs with no capability: ") ?? continue;
-                for a in rest.split_str(b", ") {
-                    all.insert(Buf::from_slice(a));
+        let out: HashMap<Buf<u8>, Asks> = HashMap::new();
+        let heads = self.l.imports.as_ref();
+        let (names, of) = (&self.l.names, &self.stated);
+        for r in iface_reach::reached(self.core, heads, names, of, whose).into_iter() {
+            let i = &self.core.items[r.item];
+            let n = i.name() ?? continue;
+            let a = Asks { code: HashSet::new(), declared: HashSet::new() };
+            if let Some(sort) = r.code {
+                for e in &r.takes { self.bounded(e, &mut a.code) };
+                if let Some(e) = of.of(sort, n.as_bytes()) {
+                    for l in e.lines.as_bytes().lines() {
+                        if l == b"runs foreign code" { self.bounded(b"foreign", &mut a.code) };
+                        let rest = l.strip_prefix(b"performs with no capability: ") ?? continue;
+                        for x in rest.split_str(b", ") { self.bounded(x, &mut a.code) }
+                    }
                 }
-            }
+            };
+            for e in &r.closures { self.bounded(e, &mut a.declared) };
+            if let Item::Extern(x) = i {
+                match &x.row {
+                    Some(r) => for x in r { self.bounded(x.as_bytes(), &mut a.declared) },
+                    None => self.bounded(b"foreign", &mut a.declared),
+                }
+            };
+            out.insert(Buf::from_slice(n.as_bytes()), a);
         };
-        for a in all.iter() {
-            let own = self.items.contains_key(&key("effect", a));
-            let foreign = self.core.items.iter().any(
-                |i| match i {
-                    Item::Handler(h) => h.foreign is Some(ast::Foreign::Link)
-                        && h.effect.as_bytes() == a.as_bytes(),
-                    _ => false,
-                },
-            );
-            if !own || foreign {
-                to.insert(a.clone());
-            }
+        out
+    }
+
+    // Adds `a`, an effect or an atom, where a ceiling bounds it.
+    fn bounded(&self, a: &[u8], to: &mut HashSet<Buf<u8>>) with Alloc {
+        if a == b"diverge" { return };
+        let own = self.items.contains_key(&key("effect", a));
+        let foreign = self.core.items.iter().any(
+            |i| match i {
+                Item::Handler(h) => h.foreign is Some(ast::Foreign::Link)
+                    && h.effect.as_bytes() == a,
+                _ => false,
+            },
+        );
+        if !own || foreign {
+            to.insert(Buf::from_slice(a));
         }
     }
 }
@@ -371,21 +411,32 @@ impl Pair {
             v.shown(e.at, &e.name),
             v.shown(e.at, &e.header),
         );
-        let Some(Item::Fn(f)) = v.item(k) else { return m };
-        if !f.public { return m };
-        let all: HashSet<Buf<u8>> = HashSet::new();
-        v.asked(f, &mut all);
+        let Some(a) = v.asks.get(&e.name) else { return m };
+        let all = a.code.clone();
+        // Its struct's declaration tells the rest of a drop glue's.
+        if !(e.sort is Sort::Drop) {
+            for n in a.declared.iter() {
+                all.insert(n.clone());
+            }
+        };
+        self.asks_more(&mut m, &all, e.at);
+        m
+    }
+
+    // Makes `m`, an item at `at` new to callers, one that a dependent's ceiling must admit where `all`,
+    // what it asks for, is more than anything of the base does.
+    fn asks_more(&self, m: &mut Moved, all: &HashSet<Buf<u8>>, at: Place) with Alloc, Panic {
+        if !m.public { return };
         let more: Buf<Buf<u8>> = Buf::new();
         for a in all.iter() { if !self.base.authority.contains(a) { more.push(a.clone()) } };
-        if more.is_empty() { return m };
+        if more.is_empty() { return };
         more.sort_by(|a, b| a.as_bytes() < b.as_bytes());
-        for a in &more { m.admits.push(v.shown(e.at, a)) };
+        for a in &more { m.admits.push(self.cur.shown(at, a)) };
         let line = String::from_str("names ");
         for a in &m.admits, i in 0.. { line.push_fmt(f"{if i == 0 { "" } else { ", " }}{a}") };
-        line.push_str(", which no `pub fn` of the base names");
+        line.push_str(", which nothing of the base does");
         m.gained.push(line);
-        m.class = Class::Ceiling;
-        m
+        m.class = Class::Ceiling
     }
 
     // How the entry `e` moved from the base's of the same item; `None` when a caller and a reader of
@@ -490,7 +541,12 @@ impl Pair {
                     },
                 }
             };
-            to.push(declared(&self.cur, k, i, class, public))
+            let m = declared(&self.cur, k, i, class, public);
+            // A struct's drop glue is told as an interface.
+            if class is Class::Added && let Some(a) = self.cur.asks.get_view(named(k)) {
+                self.asks_more(&mut m, &a.declared, self.cur.place(i))
+            };
+            to.push(m)
         };
         for k in &self.base.keys {
             let i = self.base.item(k) ?? continue;

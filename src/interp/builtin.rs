@@ -413,24 +413,32 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let (Some(Value::Ref(p, _)), Some(v)) = (vals.next(), vals.next()) else {
             return ill("`replace` takes a `&mut` borrow and a value");
         };
-        Ok(Mode::Ret(self.replace_at(&p, v, true)?))
+        Ok(Mode::Ret(self.replace_at(&p, v, None)?))
     }
 
-    /// Stores `v` at `p` and answers the old value, read (moved out) first when `read`; else the
-    /// slot was moved out already and `Unit` is answered.
-    fn replace_at(&mut self, p: &Place<'p>, v: Value<'p>, read: bool) -> R<Value<'p>> {
+    /// Stores `v` at `p` and answers the old value, read (moved out) first; else, with `taken`,
+    /// the slot was read already, when it held these views, and `Unit` is answered.
+    fn replace_at(
+        &mut self,
+        p: &Place<'p>,
+        v: Value<'p>,
+        taken: Option<Vec<Viewed<'p>>>,
+    ) -> R<Value<'p>> {
         let (s, deeper) = self.walk(p)?;
         if let Slot::Whole(o) = s {
             let old = self.replace_whole(o, v)?;
             self.stamp_write(&Place::at(Root::Obj(o)))?;
             return Ok(old);
         }
-        let old = if read { self.read(p)? } else { Value::Unit };
+        let (views, old) = match taken {
+            Some(views) => (views, Value::Unit),
+            None => (self.viewed_at(s), self.read(p)?),
+        };
         self.race(s, Acc::Write)?;
         let via = self.via.get();
         self.stamp_write(deeper.as_ref().unwrap_or(p))?;
         // A copy value was read as a copy: the one overwritten ends, as an assigned-over one.
-        if let Some(Value::Obj(o)) = self.set_slot(s, Some(v)) {
+        if let Some(Value::Obj(o)) = self.store_over(s, v, views) {
             self.end_inline(o);
         }
         // What the slot now holds is read field by field through a borrow (decision 2281).
@@ -475,9 +483,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         // The whole one, if any, is written by `replace_at`; the other is read first.
         let (to, from) = if wb.is_some() { (&b, &a) } else { (&a, &b) };
+        let views = self.viewed_at(self.walk(from)?.0);
         let moved = self.read(from)?;
-        let old = self.replace_at(to, moved, true)?;
-        self.replace_at(from, old, false)?;
+        let old = self.replace_at(to, moved, None)?;
+        self.replace_at(from, old, Some(views))?;
         Ok(Mode::Ret(Value::Unit))
     }
 
@@ -577,6 +586,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         } else {
             self.table_at(&args[0], env)?
         };
+        if op == SlotOp::Next
+            && let Some(j) = self.before_next(t)?
+        {
+            return self.give_way(j, t, env.clone());
+        }
         let v = match op {
             SlotOp::New => return self.slot_new(t, false),
             SlotOp::Group => return self.slot_new(t, true),

@@ -38,6 +38,9 @@ pub(super) const QUIET: &str = "its cleanup may not suspend on ";
 /// (`CallbackSummary::given`), and one it is called with that is no parameter of the function.
 pub(super) const GIVEN: &str = "given ";
 pub(super) const MADE: &str = "its own";
+/// How a callback line names the regions its function's own instances write inside it
+/// (`CallbackSummary::given_puts`).
+pub(super) const GIVEN_PUTS: &str = "its own write regions ";
 
 /// How a line names a loan of a capability (`Loans`, R-Loan clause 12), a receiver apart, that it
 /// conflicts under a `shared` receiver too, and that it is held where a backing over another
@@ -231,8 +234,9 @@ impl fmt::Display for Hunk<'_> {
 /// What committed interface text holds, which decides what else it may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Holds {
-    /// A package's `.iface`: exactly what `render` prints for the `pub` items, nothing else
-    /// (R-Interface), so a reviewer reads the interface the checker compares.
+    /// A package's `.iface`: exactly what `render` prints for the items given, nothing else
+    /// (R-Interface), so a reviewer reads the interface the checker compares: the `pub` ones,
+    /// and the row of each other that runs for a depender (`rows`).
     Pub,
     /// What `weir interface` prints, every item's entry; only the `pub` ones are compared.
     All,
@@ -243,8 +247,11 @@ pub enum Holds {
 pub enum Defect {
     /// Neither an entry's header nor one of its lines nor the blank line between entries.
     NotInterface,
-    /// The header of an item that is not `pub`, in text that holds `pub` items only.
+    /// The entry of a function that is neither `pub` nor run for a depender, in text that holds
+    /// such items only.
     NotPub,
+    /// That of a drop glue or a handler that runs for no depender, or with no row.
+    NotRun,
     /// A second entry for an item: the line of the first.
     Repeats(usize),
     /// Every entry agrees, but the text is not `render`'s from this line: entry order, blank
@@ -269,6 +276,10 @@ impl fmt::Display for Malformed<'_> {
             Defect::NotPub => write!(
                 f,
                 "line {n} is the entry of an item that is not `pub`: `{t}`"
+            ),
+            Defect::NotRun => write!(
+                f,
+                "line {n} is the row of code that runs for no other module, or with no row: `{t}`"
             ),
             Defect::Repeats(first) => {
                 write!(f, "line {n} repeats the entry at line {first}: `{t}`")
@@ -337,8 +348,10 @@ fn item_key(i: &ItemInterface) -> Key<'_> {
     (kind, i.item.name())
 }
 
-/// One entry of committed interface text: its header, whether it is `pub`, and its lines.
+/// One entry of committed interface text: the 1-based line of its header, the header, whether it
+/// is `pub`, and its lines.
 struct Committed<'a> {
+    at: usize,
     header: &'a str,
     public: bool,
     lines: Vec<&'a str>,
@@ -389,7 +402,7 @@ fn committed(text: &str, holds: Holds) -> (BTreeMap<Key<'_>, Committed<'_>>, Vec
         at = Some(None);
         if let Some(&n) = first.get(&key) {
             defect(Defect::Repeats(n));
-        } else if !public && holds == Holds::Pub {
+        } else if !public && holds == Holds::Pub && key.0 == "const" {
             defect(Defect::NotPub);
         } else {
             first.insert(key, line);
@@ -397,6 +410,7 @@ fn committed(text: &str, holds: Holds) -> (BTreeMap<Key<'_>, Committed<'_>>, Vec
             items.insert(
                 key,
                 Committed {
+                    at: line,
                     header: l,
                     public,
                     lines,
@@ -409,14 +423,50 @@ fn committed(text: &str, holds: Holds) -> (BTreeMap<Key<'_>, Committed<'_>>, Vec
 }
 
 /// The `pub fn` entries of committed `.iface` text: each one's name, header and lines. What
-/// is malformed in it, an entry that is not `pub` included, is left out here and reported by
-/// its package (R-Interface).
+/// is malformed in it is left out here and reported by its package (R-Interface), and an entry
+/// that is not `pub` is one of `rows`.
 pub fn entries(committed: &str) -> Vec<(&str, &str, Vec<&str>)> {
     let (entries, _) = self::committed(committed, Holds::Pub);
     (entries.into_iter())
-        .filter(|((kind, _), _)| *kind == "fn")
+        .filter(|((kind, _), c)| *kind == "fn" && c.public)
         .map(|((_, name), c)| (name, c.header, c.lines))
         .collect()
+}
+
+/// The entries of committed `.iface` text that are not `pub`, each one's item's name and lines:
+/// what runs for a depender that does not name it (R-Ceiling clause 2).
+pub fn rows(committed: &str) -> Vec<(&str, Vec<&str>)> {
+    let (entries, _) = self::committed(committed, Holds::Pub);
+    (entries.into_iter())
+        .filter(|(_, c)| !c.public)
+        .map(|((_, name), c)| (name, c.lines))
+        .collect()
+}
+
+/// What a committed `.iface` states of an item of interface `i` that runs for a depender without
+/// being `pub`: its header, whose capabilities are its row, if it `takes` any, the type its `with`
+/// is fixed to answer, if that is to be read (`answers`), and what it performs with none. `None`
+/// when that is nothing.
+pub fn row_entry(i: &ItemInterface, takes: bool, answers: bool) -> Option<ItemInterface> {
+    let told = |l: &&Line| {
+        l.text == RUNS_FOREIGN
+            || l.text.starts_with(PERFORMS_AMBIENT)
+            || answers && fixed_answer(&l.text).is_some()
+    };
+    let lines: Vec<Line> = i.lines.iter().filter(told).cloned().collect();
+    (takes || !lines.is_empty()).then(|| ItemInterface {
+        item: i.item.clone(),
+        decl: i.decl,
+        header: i.header.clone(),
+        public: false,
+        lines,
+    })
+}
+
+/// The type that line `l` of a handler's interface fixes its answer to; `None` of a line that says
+/// something else, or only what any answer type of its may do (`answer: R …`).
+pub fn fixed_answer(l: &str) -> Option<&str> {
+    l.strip_prefix("answer: ").filter(|t| !t.starts_with("R "))
 }
 
 /// Committed `.iface` text with `item`'s entry written as the current interface prints it,
@@ -428,6 +478,7 @@ pub fn with_entry(committed: &str, item: &ItemInterface) -> String {
     entries.insert(
         item_key(item),
         Committed {
+            at: 0,
             header: &item.header,
             public: true,
             lines,
@@ -479,9 +530,9 @@ pub fn fn_mark(header: &str) -> (Evaluable, Cow<'_, str>) {
     }
 }
 
-/// Where the `pub` items of `current` differ from `committed` (text `render` printed, holding
-/// what `holds` says): each item's entry, header and lines, and for `Holds::Pub` the whole
-/// text. A function's changed entry is compared by `order` when given: one the current
+/// Where the `pub` items of `current`, for `Holds::Pub` all of them, differ from `committed`
+/// (text `render` printed, holding what `holds` says): each item's entry, header and lines, and
+/// for `Holds::Pub` the whole text. A function's changed entry is compared by `order` when given: one the current
 /// interface stays below is `narrowable`, not a difference. Empty when they agree.
 pub fn diff<'a>(
     committed: &'a str,
@@ -489,8 +540,10 @@ pub fn diff<'a>(
     current: impl IntoIterator<Item = &'a ItemInterface>,
     order: Option<OrderOf<'_>>,
 ) -> Diff<'a> {
-    let (mut old, malformed) = self::committed(committed, holds);
-    let pubs: Vec<&ItemInterface> = current.into_iter().filter(|i| i.public).collect();
+    let (mut old, mut malformed) = self::committed(committed, holds);
+    let pubs: Vec<&ItemInterface> = (current.into_iter())
+        .filter(|i| i.public || holds == Holds::Pub)
+        .collect();
     let mut hunks = Vec::new();
     let mut narrowable = Vec::new();
     // The lines each narrowable entry keeps, which the layout check reads in place of the
@@ -520,11 +573,21 @@ pub fn diff<'a>(
         }
         hunks.push(h);
     }
-    hunks.extend(
-        (old.into_iter())
-            .filter(|(_, c)| c.public)
-            .map(|((_, name), c)| Hunk::new(c.header, Change::Removed(name), &c.lines, &[])),
-    );
+    for ((kind, name), c) in old {
+        if c.public {
+            hunks.push(Hunk::new(c.header, Change::Removed(name), &c.lines, &[]));
+        } else if holds == Holds::Pub {
+            malformed.push(Malformed {
+                line: c.at,
+                text: c.header,
+                defect: match kind {
+                    "fn" => Defect::NotPub,
+                    _ => Defect::NotRun,
+                },
+            });
+        }
+    }
+    malformed.sort_by_key(|m| m.line);
     hunks.sort_by_key(|h| h.header);
     narrowable.sort_by_key(|h| h.header);
     let mut diff = Diff {

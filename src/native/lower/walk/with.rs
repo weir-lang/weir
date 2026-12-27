@@ -270,9 +270,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             })
             .collect();
         let eff_args: Vec<Ty> = inst_args.iter().map(Ty::erase_regions).collect();
+        let arena_regs = self.arena_regs(&inst_targs);
         let inst = self.cx.intern(HandlerInst {
             handler: hdecl.name.clone(),
             targs: inst_targs.clone(),
+            arena_regs,
             effect: EffectKey::of(self.cx.idx, &hdecl.effect, &eff_args),
             caps: cap_ids.clone(),
             pools,

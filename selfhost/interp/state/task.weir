@@ -40,6 +40,23 @@ pub struct Crowd: forget copy {
     pub joiner: Option<ContId>,
 }
 
+// The continuations a table hands out one after another, `slot_next` finding one ready each time
+// (docs/core.md §4 *Device turn*); one that finds the table idle ends it.
+pub struct Taken: forget copy {
+    // Those put back, by `slot_push_ready` of one that had run, since the device's last turn.
+    pub yields: u32,
+    pub way: Way,
+}
+
+// Whether a `slot_next` gives way to a thread beside it before it hands one out.
+pub enum Way: forget copy {
+    // No: the device had no turn in this row.
+    Keep,
+    Give,
+    // One did since the last was handed out, so the table's own tasks go on too.
+    Gave,
+}
+
 // A table of continuations.
 pub struct Board {
     pub keys: Table<Row<Key>, Key>,
@@ -53,6 +70,7 @@ pub struct Board {
     pub labels: Buf<i64>,
     // Taken by `slot_next` and not `slot_done`.
     pub running: u32,
+    pub row: Taken,
     // The labels `slot_kill` ended.
     pub killed: Buf<i64>,
     pub groups: Table<Row<Crowd>, Crowd>,
@@ -165,6 +183,9 @@ pub struct Thread: forget copy {
     pub base: u32,
     pub depth: u32,
     pub line: u32,
+    // Whether it began, or begins at a `slot_next`: only then does a thread whose tasks yield give
+    // way to it.
+    pub asks: Bool,
 }
 
 // A `par`: its branch 0 runs on thread `parent`, the others on the `width - 1` threads from `first`.
@@ -229,6 +250,7 @@ impl State {
             base: 0,
             depth: 0,
             line: 0,
+            asks: true,
         });
         s
     }

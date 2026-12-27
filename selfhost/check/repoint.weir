@@ -12,7 +12,7 @@ use check::expr::{bare};
 use check::footprint::{Holds, holds};
 use check::parts::{Part, Visit, walk};
 use check::types::{Ty, TyId};
-use check::value::{Place, bars, local};
+use check::value::{Place, Step, bars, local};
 use elab::name::{Name};
 use table::{rows};
 
@@ -217,8 +217,27 @@ pub fn opens(cx: &mut Cx, c: &Closure) with Alloc, Panic {
         for l in &resolved(cx, p.of) {
             let at: Place = local(cx, *l);
             if let Some(f) = p.field { if !at.step(cx, f) { continue } };
-            if p.deep || of.contains(&at.ty) { bars(cx, &at) }
+            if p.deep || of.contains(&at.ty) { bars(cx, &at) };
+            // Of a place past what that is no field is told: it may be any that they may point to.
+            if p.deep { within(cx, *l, &at, &of, 0) }
         }
+    }
+}
+
+// Bars the places below `at`, in what local `l` leads to, whose types are among `of`.
+fn within(cx: &mut Cx, l: LocalId, at: &Place, of: &Buf<TyId>, depth: u32) with Alloc, Panic {
+    let Ty::Named(d, _, _) = cx.ty(cx.types.stripped(at.ty)) else { return };
+    if 3 < depth || !(cx.prog.data(d).shape is Shape::Struct(_)) { return };
+    for i in 0..cx.prog.fields(d).len() {
+        let f = cx.prog.fields(d)[i].name;
+        let below = local(cx, l);
+        let there = true;
+        for s in &at.steps {
+            there = there && if let Step::Field(f) = *s { below.step(cx, f) } else { false }
+        };
+        if !there || !below.step(cx, f) { continue };
+        if of.contains(&below.ty) { bars(cx, &below) };
+        within(cx, l, &below, of, depth + 1)
     }
 }
 

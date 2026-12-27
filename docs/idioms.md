@@ -1315,12 +1315,12 @@ A program declares the struct it wants its command line to be, and one line for 
 
 The layer below is `std::args::Parser`, a loop over the arguments: `while let Some(arg) = p.next()? { … }`, `arg.is('j', "jobs")`, `p.value_usize()?`, `other.unexpected()`. It is for a command line a struct cannot say, one where an option undoes an earlier one (wgrep/config.weir, whose `-p -N` is not `-N -p`). A single positional number is one line, `parse_arg_or(0, parse_int, 4)`, which answers the default for a wrong argument as for a missing one: right for a benchmark, wrong for a program a user runs.
 
-Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with an `f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON.
+Code that reports what it does has `Log` in its row and calls `info`, `warn` or `debug` with an `f"…"`, which is formatted only when the handler enables the level; `main` picks the handler from the flags, as §7 says. What a program will read from the log is a field beside the message and not a part of its text: `info_with("packing", &[field("jobs", c.jobs)])`, with `text(name, bytes)` for text. A handler of your own is two clauses: `JsonLines` below writes each record as a line of JSON, where a number stays a number.
 
 ```weir
 use std::cli::{Args, DeriveArgs, DeriveChoice, FromArg, Given, Opt, Options, arg, flag, opt, parse, value_with};
 use std::buf::{Buf};
-use std::log::{Level, Log, debug, info, warn};
+use std::log::{Field, Level, Log, Value, debug_with, field, info_with, text, warn};
 use std::string::{Display, Fmt, print, println, put_str, put_utf8_lossy};
 
 enum Order {
@@ -1365,17 +1365,20 @@ impl Options for Config {
 }
 
 fn work(c: &Config) with Log {
-    info(f"{c.files.len()} files on {c.jobs} jobs");
-    for f in &c.files { if f.is_empty() { warn(f"an empty name") } else { debug(f"reading {f}") } }
+    info_with("packing", &[field("files", c.files.len()), field("jobs", c.jobs)]);
+    for f in &c.files {
+        if f.is_empty() { warn("an empty name") } else { debug_with("reading", &[text("file", f)]) }
+    }
 }
 
-// The message's bytes as a JSON string's contents: `"` and `\` escaped, a control byte as a space.
+// Bytes as a JSON string: `"` and `\` escaped, a control byte as a space.
 struct Json {
     b: &[u8],
 }
 
 impl Display for Json {
     fn fmt(&self) with Fmt {
+        put_str("\"");
         let run = 0usize;
         for i in 0..self.b.len() {
             let x = self.b[i];
@@ -1384,7 +1387,24 @@ impl Display for Json {
             put_str(if x == b'"' { "\\\"" } else if x == b'\\' { "\\\\" } else { " " });
             run = i +% 1;
         }
-        if run < self.b.len() { put_utf8_lossy(&self.b[run..]) }
+        if run < self.b.len() { put_utf8_lossy(&self.b[run..]) };
+        put_str("\"")
+    }
+}
+
+// A field as a member of a JSON object: a number stays one, but for what JSON cannot say.
+struct Member {
+    f: Field,
+}
+
+impl Display for Member {
+    fn fmt(&self) with Fmt {
+        f",\"{self.f.name}\":".fmt();
+        match self.f.value {
+            Text(b) => Json { b }.fmt(),
+            Float(x) if !x.is_finite() => "null".fmt(),
+            v => v.fmt(),
+        }
     }
 }
 
@@ -1393,9 +1413,11 @@ handler JsonLines(max: Level) for Log with Stdout {
     fn enabled(level, _) {
         level <= self.max
     }
-    fn record(level, target, message) {
+    fn record(level, target, message, fields) {
         let m = Json { b: message };
-        println(f"{{\"level\":\"{level}\",\"target\":\"{target}\",\"msg\":\"{m}\"}}")
+        print(f"{{\"level\":\"{level}\",\"target\":\"{target}\",\"msg\":{m}");
+        for f in fields { print(f"{Member { f: *f }}") };
+        println("}")
     }
 }
 
@@ -1413,10 +1435,10 @@ fn main() with Alloc, Stdout {
     run(&["--log", "loud"]);
     run(&["--help"])
 }
-//> {"level":"INFO","target":"","msg":"3 files on 4 jobs"}
-//> {"level":"DEBUG","target":"","msg":"reading a.txt"}
+//> {"level":"INFO","target":"","msg":"packing","files":3,"jobs":4}
+//> {"level":"DEBUG","target":"","msg":"reading","file":"a.txt"}
 //> {"level":"WARN","target":"","msg":"an empty name"}
-//> {"level":"DEBUG","target":"","msg":"reading b \"2\".txt"}
+//> {"level":"DEBUG","target":"","msg":"reading","file":"b \"2\".txt"}
 //> pack: invalid value "loud" for --log: not a level
 //> usage: pack [options] [FILE]...
 //> `pack --help` says more

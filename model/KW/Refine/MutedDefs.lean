@@ -1097,8 +1097,8 @@ theorem mut_answerMeets_gen {a b : CTy}
     simp only [hs.hint.2 (by simpa using hh)]
     exact mut_pure_true _
   have key : ∀ t, (match a, b with
-      | .answer _, t => if !(t.isAnswer || t == .never || t == .err || t == .fresh) then some t else none
-      | t, .answer _ => if !(t.isAnswer || t == .never || t == .err || t == .fresh) then some t else none
+      | .answer _, t => if !(t.isAnswer || t == .never || t == .err || t == .fresh || t.hasErr || t.hasAnswer) then some t else none
+      | t, .answer _ => if !(t.isAnswer || t == .never || t == .err || t == .fresh || t.hasErr || t.hasAnswer) then some t else none
       | _, _ => none) = some t → mut_ok t = true ∧ t ≠ .err ∧ t ≠ .never ∧ t.isAnswer = false := by
     intro t ht
     split at ht <;> (try split at ht) <;> (try cases ht)
@@ -1106,8 +1106,8 @@ theorem mut_answerMeets_gen {a b : CTy}
       rename_i hc
       simp only [Bool.not_eq_true', Bool.or_eq_false_iff, beq_eq_false_iff_ne, ne_eq] at hc
       first
-        | exact ⟨(h hh).1 (by first | rfl | simp_all [CTy.isAnswer]) hc.1.1.1, hc.1.2, hc.1.1.2, hc.1.1.1⟩
-        | exact ⟨(h hh).2 (by first | rfl | simp_all [CTy.isAnswer]) hc.1.1.1, hc.1.2, hc.1.1.2, hc.1.1.1⟩
+        | exact ⟨(h hh).1 (by first | rfl | simp_all [CTy.isAnswer]) hc.1.1.1.1.1, hc.1.1.1.2, hc.1.1.1.1.2, hc.1.1.1.1.1⟩
+        | exact ⟨(h hh).2 (by first | rfl | simp_all [CTy.isAnswer]) hc.1.1.1.1.1, hc.1.1.1.2, hc.1.1.1.1.2, hc.1.1.1.1.1⟩
   split
   · dsimp only
     split
@@ -1455,6 +1455,10 @@ mut_register mut_heldMutStep
 theorem mut_movedEndsReborrows (os n) : PS p md (movedEndsReborrows os n) fun _ => True := by
   unfold movedEndsReborrows; mut_tac
 mut_register mut_movedEndsReborrows
+theorem mut_receivedEndsReborrows (q t os n) :
+    PS p md (receivedEndsReborrows q t os n) fun _ => True := by
+  unfold receivedEndsReborrows; mut_tac
+mut_register mut_receivedEndsReborrows
 theorem mut_useEndsReborrows (q t os n) : PS p md (useEndsReborrows q t os n) fun _ => True := by
   unfold useEndsReborrows; mut_tac
 mut_register mut_useEndsReborrows
@@ -1622,6 +1626,10 @@ mut_register mut_performDeps
 theorem mut_loanResult (b t os l) : PS p md (loanResult b t os l) fun _ => True := by
   unfold loanResult; mut_tac
 mut_register mut_loanResult
+theorem mut_keptOperands (q as ts oss t os l) :
+    PS p md (keptOperands q as ts oss t os l) fun _ => True := by
+  unfold keptOperands; mut_tac
+mut_register mut_keptOperands
 
 theorem mut_instSummary (u) : PS p md (instSummary u) mut_sum := by
   unfold instSummary

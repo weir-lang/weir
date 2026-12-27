@@ -1,0 +1,42 @@
+// A simulated world's time passes too while a task yields in a loop: one that yields until another
+// wakes from a sleep of 1 ms ends in `world` and in `net_world`, some 1,000 yields later, and the
+// clock, which never goes back, is past the deadline.
+use std::net::{Net};
+use std::sim::{Draws, Network, net_world, world};
+use std::string::{String};
+use std::task::{Scope, Tasks};
+use std::time::{Clock, Duration, sleep};
+
+fn yields() -> Bool with Tasks {
+    let woke = atomic(false);
+    with Scope(open()) {
+        fork(|| {
+            sleep(Duration::from_millis(1));
+            woke.store(true, SeqCst)
+        });
+        fork(|| {
+            let last = Clock.now();
+            while !woke.load(SeqCst) {
+                yield_now();
+                let now = Clock.now();
+                if now < last { event("back") };
+                last = now
+            }
+        })
+    };
+    1_000_000 <= Clock.now()
+}
+
+fn on_net() -> Bool with Net {
+    yields()
+}
+
+fn main() with Alloc, Loopback, Panic {
+    let still = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+    let a = world(0, Draws::Seed(1), || yields());
+    let b = net_world(0, Draws::Seed(1), still, || on_net());
+    event(String::from_fmt(f"{a} {b}"))
+}
+
+//> outcome: value ()
+//> trace: true true

@@ -41,6 +41,8 @@ struct Scope {
     // `None`: it names a region that nothing fixed.
     regions: Buf<(Region, Option<AreaId>)>,
     types: Buf<(ParamId, Meant)>,
+    // The region that every name is, of what a canonical declaration writes.
+    all: Option<AreaId>,
     // Whether something may read it once its unit ends.
     kept: Bool,
     // Whether it is of the type arguments of one call, and ends with the scope of the callee.
@@ -102,6 +104,7 @@ impl State {
         if let Some(i) = self.free.pop() {
             let s = self.scopes.at_mut(i);
             s.outer = outer;
+            s.all = None;
             s.kept = false;
             s.given = given;
             return i
@@ -110,6 +113,7 @@ impl State {
             outer,
             regions: Buf::new(),
             types: Buf::new(),
+            all: None,
             kept: false,
             given,
         })
@@ -150,6 +154,7 @@ impl State {
 
     // The region `r` is in `at`, if anything fixed it.
     fn region(&self, at: Option<ScopeId>, r: Region) -> Option<AreaId> with Panic {
+        if let Some(i) = at && let Some(a) = self.scopes.at(i).all { return Some(a) };
         if r == Region::Heap { return Some(HEAP) };
         let at = at;
         while let Some(i) = at {
@@ -653,14 +658,23 @@ fn owned_by(m: &Machine, o: ObjId) -> Buf<AreaId> with Alloc, Panic {
     out
 }
 
+// The region that the row capabilities `caps` of handler `h` serve, where it has one that names none.
+fn serving(m: &Machine, h: Handler, caps: &[Value]) -> Option<AreaId> with Panic {
+    for k in rows(&m.code.prog.caps, h.caps), &v in caps {
+        if !(k.ty.and_then(|t| t.region) is None | Some(Region::Ambient)) { continue };
+        if let Value::Cap(i) = v && let Some(a) = served(m, i) { return Some(a) }
+    };
+    None
+}
+
 // Handler `h` is installed as `i`, whose state is `o`.
 fn installed(m: &Machine, s: &mut State, i: InstId, h: HandlerAt, o: ObjId) with Stepping {
     let c = m.code;
     let code = c.handler(h);
     // A canonical one is given the arguments of its effect, and finds its own.
-    let canonical = match c.ops[usize::from(m.ops + m.pc) - 1] {
-        Op::With(w) => c.withs.at(w).canonical,
-        _ => false,
+    let (canonical, written) = match c.ops[usize::from(m.ops + m.pc) - 1] {
+        Op::With(w) => (c.withs.at(w).canonical, c.withs.at(w).served),
+        _ => (false, None),
     };
     if canonical {
         let ts = replace(&mut s.next, Buf::new());
@@ -675,6 +689,16 @@ fn installed(m: &Machine, s: &mut State, i: InstId, h: HandlerAt, o: ObjId) with
     u.owners = true;
     taken(c, s, row.tparams, &mut u.types);
     let caps = m.kept(m.inst(i).caps);
+    if let Some(ts) = written && let Some(a) = serving(m, row, caps) {
+        let at = s.open(None, true);
+        s.scopes.at_mut(at).all = Some(a);
+        u.types.clear();
+        let ts = c.types.tys(ts).iter();
+        for p in type_params(c, row.tparams) {
+            let Some(&ty) = ts.next() else { break };
+            u.types.push((p, Meant { ty, at: Some(at) }))
+        }
+    };
     let params = rows(&c.prog.params, row.fields);
     // With several owners `_` is the region of any one of them.
     let owners = params.iter().filter(|p| c.types.brand(p.ty) == Some(Region::Ambient)).count();

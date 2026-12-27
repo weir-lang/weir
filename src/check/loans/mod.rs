@@ -791,19 +791,7 @@ impl Checker<'_> {
             .collect();
         let direct: Vec<LoanPlace> = (excl.iter())
             .filter(|l| !above.contains(l))
-            .map(|l| {
-                let d = &ctx.nodes.loans[l];
-                LoanPlace {
-                    base: d.base.clone(),
-                    behind: d.behind.clone(),
-                    path: d.path.clone(),
-                    depth: None,
-                    through: d.via.clone(),
-                    may: d.may.clone(),
-                    below: d.below.clone(),
-                    lent_by: Vec::new(),
-                }
-            })
+            .map(|l| ctx.nodes.loans[l].place())
             .collect();
         let ended: Vec<usize> = (flow.origins.held_loans())
             .filter(|x| !reach.contains(x))
@@ -843,6 +831,51 @@ impl Checker<'_> {
             return;
         }
         self.moved_ends_reborrows(ctx, flow, &info.origins, || print::expr(e), e.span);
+        self.received_ends_reborrows(ctx, flow, e, info);
+    }
+
+    /// `moved_ends_reborrows` for the `&mut`s the unit received among what `info`, the value read
+    /// out of place `e`, holds: no loan here stands for one, so what was taken through it is
+    /// each loan of the storage it points to that no exclusive loan of the value lends. The
+    /// operands of a call still checking them (`two_phase_loans`) are its handing check's, which
+    /// tells the pair and why the two meet. A type parameter's `&mut` is none this code can
+    /// borrow through: what a call lent the value for depends on the value itself (R-Escape).
+    fn received_ends_reborrows(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        e: &Expr,
+        info: &ExprInfo,
+    ) {
+        if ctx.nodes.loans.is_empty() || !info.origins.iter().any(|&x| ctx.received_mut(x)) {
+            return;
+        }
+        let mut held = Vec::new();
+        self.borrow_positions(&info.ty, &mut held);
+        if !held.iter().any(|t| self.has_mut_borrow(t)) {
+            return;
+        }
+        let mut own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
+        let lent: BTreeSet<usize> = (own.iter())
+            .filter_map(|l| ctx.nodes.loans.get(l).filter(|loan| loan.excl))
+            .flat_map(|loan| loan.base.iter().copied())
+            .collect();
+        let ws = (Grain::Nodes, Writes::Places);
+        let base: BTreeSet<usize> = (self
+            .value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws)
+            .into_iter())
+        .filter(|x| ctx.received_mut(*x) && !lent.contains(x))
+        .collect();
+        if base.is_empty() {
+            return;
+        }
+        let lp = LoanPlace {
+            base,
+            ..LoanPlace::default()
+        };
+        own.extend(ctx.two_phase_loans());
+        let end = || LoanEnd::Use(print::expr(e));
+        self.end_loans_as(ctx, flow, &lp, &own, (end, e.span));
     }
 
     /// R-Loan clause 14 (design decision 86) [from Rust: an `&mut` is moved or implicitly
@@ -1113,6 +1146,50 @@ impl Checker<'_> {
             loan.recv = None;
         }
         origins.insert(l);
+    }
+
+    /// R-Loan clause 16: an `&mut` operand of `args` whose loan the result `info` of call or
+    /// perform `e` holds is taken past the call, as a borrow of its place written there would be:
+    /// shared where the result lends shared, else exclusive. While the call ran the loan was
+    /// reserved, and its activation ends nothing where the callee's footprint writes nothing, so
+    /// here it ends what that borrow would (clause 14), but what the result holds itself.
+    pub(super) fn kept_operands(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (e, args): (&Expr, &[Expr]),
+        info: &ExprInfo,
+    ) {
+        let kept: Vec<usize> = (args.iter())
+            .filter_map(|a| {
+                let at = LoanAt::Borrow(reserved_operand(a).id);
+                let l = *ctx.nodes.loan_sites.get(&at)?;
+                let excl = ctx.nodes.loans.get(&l).is_some_and(|loan| loan.excl);
+                (excl && info.origins.contains(&l)).then_some(l)
+            })
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+        let shared = self.lends_shared(&info.ty);
+        let own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
+        for l in kept {
+            let lp = ctx.nodes.loans[&l].place();
+            if shared {
+                let end = LoanEnd::Shared {
+                    borrow: result_text(e),
+                    place: ctx.nodes.loans[&l].what.trim_start_matches("&mut ").into(),
+                    call: None,
+                    closure: false,
+                };
+                self.shared_ends_exclusive(ctx, flow, &lp, l, end, e.span);
+            } else {
+                let mut keep = ctx.gone_through(&lp.through);
+                keep.extend(own.iter().copied());
+                let cause = format!("`{}`, which keeps the borrow it is given", result_text(e));
+                self.end_loans(ctx, flow, &lp, &keep, (cause, e.span));
+            }
+        }
     }
 
     /// Whether a value of type `ty` lends what its loans lend shared (`result_loan`): a shared
@@ -1878,13 +1955,15 @@ impl Checker<'_> {
 
 /// An R-Loan diagnostic `report_ended_loan` made (`Checker::loan_reports`): its index in
 /// `diags`, what it notes of a later use of the loan it reports ended (none for a literal's
-/// exit report, `EndedAtExit`), and that loan's place, its storage by name and declaration
-/// (`Ctx::declared`): a closure's code numbers its locals apart from the code around it.
+/// exit report, `EndedAtExit`), that loan's place, its storage by name and declaration
+/// (`Ctx::declared`): a closure's code numbers its locals apart from the code around it, and
+/// the uses of it in the body of the closure whose call is reported.
 pub(super) struct LoanReport {
     pub(super) diag: usize,
     later: Option<String>,
     base: BTreeSet<Declared>,
     path: Vec<Step>,
+    uses: Vec<Span>,
 }
 
 /// A local by its label (`*self` is not `self`) and where it is declared, the same in every
@@ -2097,7 +2176,7 @@ impl Ctx {
     /// Whether node `x` is storage an `&mut` the unit received may point to (R-Loan clause
     /// 11): a stand-in (a parameter's referent, `*self`, one below them) not reached through
     /// `&` alone. No loan here lends it, yet a write through that `&mut` lands there.
-    fn received_mut(&self, x: usize) -> bool {
+    pub(super) fn received_mut(&self, x: usize) -> bool {
         let l = &self.locals[x];
         l.kind == LocalKind::Referent && !matches!(l.ty(), Ty::Borrow(Mutability::Shared, ..))
     }
@@ -2328,6 +2407,26 @@ impl Ctx {
         (per_arg.iter())
             .flat_map(|o| flow.reach(o))
             .filter(|&x| self.locals[x].kind == LocalKind::Loan)
+            .collect()
+    }
+
+    /// The loans that say where the values `per_arg`, a use's operands, point, which the handing
+    /// check (`handed`) judges: those a value holds but not what another it holds was taken
+    /// through. That check compares the place `&z.b` lends and spares `z`'s loan for it, so a
+    /// write there of the rest of what `z` lends ends `z`'s loan like any other (R-Loan clause 15).
+    pub(super) fn operand_loans(
+        &self,
+        flow: &Flow,
+        per_arg: &[BTreeSet<usize>],
+    ) -> BTreeSet<usize> {
+        if self.nodes.loans.is_empty() {
+            return BTreeSet::new();
+        }
+        (per_arg.iter())
+            .flat_map(|o| {
+                let held = self.handed_loans(flow, std::slice::from_ref(o));
+                self.outermost(held.into_iter().collect())
+            })
             .collect()
     }
 
@@ -2819,6 +2918,20 @@ impl Ctx {
 }
 
 impl Loan {
+    /// The place it lends, with the loans it was taken through.
+    fn place(&self) -> LoanPlace {
+        LoanPlace {
+            base: self.base.clone(),
+            behind: self.behind.clone(),
+            path: self.path.clone(),
+            depth: None,
+            through: self.via.clone(),
+            may: self.may.clone(),
+            below: self.below.clone(),
+            lent_by: Vec::new(),
+        }
+    }
+
     /// The place it lends, without what lies behind.
     pub(super) fn spot(&self) -> Spot {
         Spot {

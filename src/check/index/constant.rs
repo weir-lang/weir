@@ -23,7 +23,8 @@ pub(in crate::check) fn not_frozen(idx: &Index, ty: &Ty, seen: &mut Vec<Ty>) -> 
         // A vector has no frozen form: a `const` of one is written as its lanes' `const`s.
         Ty::Simd(..) | Ty::Mask(..) => Some(ty.clone()),
         Ty::Named(n, None, targs) if !idx.homed(n) => {
-            if seen.contains(ty) {
+            let key = idx.once(ty);
+            if seen.contains(&key) {
                 return None;
             }
             if idx.destr_with(ty, TParams::NONE) != Destr::Forget
@@ -31,7 +32,7 @@ pub(in crate::check) fn not_frozen(idx: &Index, ty: &Ty, seen: &mut Vec<Ty>) -> 
             {
                 return Some(ty.clone());
             }
-            seen.push(ty.clone());
+            seen.push(key);
             let fields = idx.fields_at(n, targs)?;
             fields.iter().find_map(|f| not_frozen(idx, f, seen))
         }

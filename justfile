@@ -231,6 +231,9 @@ check:
 land branch: _host-room
     #!/usr/bin/env bash
     set -uo pipefail
+    # What a build or a run reads of its caller's: an export left in a shell failed seven cases at
+    # the end of a landing (a commit's name in `weir --version`).
+    unset WEIR_COMMIT WEIR_ROOT WEIR_RT WEIR_DEVICE WEIR_CPU
     # An edit given a relative path from another worktree lands here (rule 19); merge only a clean tree.
     git diff --quiet && git diff --cached --quiet || { echo "land: the checkout has uncommitted changes (an edit meant for another worktree? rule 19); commit or move them first" >&2; git status --short --untracked-files=no >&2; exit 1; }
     ! git merge-base --is-ancestor "{{branch}}" HEAD 2>/dev/null || { echo "land: nothing to land: the checkout holds every commit of {{branch}}" >&2; exit 1; }
@@ -330,7 +333,9 @@ land branch: _host-room
     ! changed src tests build.rs Cargo.toml Cargo.lock || plan stable "just stable"
     # The proofs on the merge (rule 29): two proof branches each built alone merge unbuilt, and
     # model-diff builds only `kw` (round r8100: a 137 s landing; `just model` after took 634 s).
-    ! changed model || plan model "just model"
+    # model/inside.txt is the pin model-diff itself judges and writes, no source of the proofs.
+    model=(model ':!model/inside.txt')
+    ! changed "${model[@]}" || plan model "just model"
     # A branch's cases entering the model's fragment move model/inside.txt; a disagreement fails here.
     plan mdiff "MODEL_DIFF_PIN=1 just model-diff"
     # `kw` against weir over the route matrices' programs inside Kernel W (decision 8160), on the
@@ -341,7 +346,7 @@ land branch: _host-room
     # the matrices whose directory the merge adds or changes when only they do. A merge that
     # moves the checker alone leaves it to `just background`, which runs it whole (decision 16341).
     mmd=$(echo $dirs)
-    if changed model scripts/matrices.py; then mmd=""; plan mmd "just model-matrices-diff"
+    if changed "${model[@]}" scripts/matrices.py; then mmd=""; plan mmd "just model-matrices-diff"
     elif [ -n "$mmd" ]; then plan mmd "just model-matrices-diff $mmd"; fi
     # The route matrices on this build: every one whose directory the merge adds or changes,
     # and the loan, entry and product matrices when the checker changed (609 CPU-s at the base,

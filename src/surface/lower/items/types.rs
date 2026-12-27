@@ -489,7 +489,14 @@ pub(super) fn complete_trait(env: &mut Env, d: &Decl<'_, ast::Trait>) -> (Effect
                 let msg = "a trait method with type parameters is no op of the trait, so no canonical clause of it is checked to terminate or to establish result facts: drop `terminates` and `ensures`";
                 env.err(SRule::Type, m.span, msg);
             }
+            let row = (m.row.iter())
+                .filter(|a| {
+                    !matches!(&a.atom.module[..], [of] if of.name.starts_with(char::is_uppercase))
+                })
+                .filter_map(|a| env.resolve_effect_atom_in(a.atom.name.span.file, &a.atom))
+                .collect();
             statics.push(StaticMethodSig {
+                row,
                 name: m.name.name.clone(),
                 tparams: m.tparams.len(),
                 recv: m.recv.map(|r| r.kind),

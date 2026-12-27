@@ -531,6 +531,9 @@ impl<'p> Checker<'p> {
                 });
                 l.push_str(&format!("; {GIVEN}{}", list(to)));
             }
+            if !cb.given_puts.is_empty() {
+                l.push_str(&format!("; {GIVEN_PUTS}{}", list(&cb.given_puts)));
+            }
             let pinned: Fact = cb
                 .pinned
                 .iter()

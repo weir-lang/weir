@@ -2,7 +2,7 @@
 //~ ERROR R-Loan @16
 //~ ERROR R-Loan @22
 //~ ERROR R-Loan @32
-//~ UNCHECKED violation raw
+//~ UNCHECKED violation frozen-referent
 struct N: forget { t: Array[2] Int }
 struct C: forget { n: N, u: Int }
 fn all(c: &C) -> &Slice Int { array_view(&(*c).n.t) }

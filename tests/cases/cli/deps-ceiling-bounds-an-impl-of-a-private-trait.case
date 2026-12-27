@@ -1,0 +1,86 @@
+# A generic `pub fn` whose row is its type parameter's runs the impl at the dependency's own type, of a
+# trait the depender cannot name: the impl's row is bounded (R-Ceiling clause 2).
+-- file app/main.weir
+use d::token::{run, token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    run(token())
+}
+-- file app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file dep/weir.pkg
+package d
+-- file dep/token.weir
+trait Act {
+    row E;
+    fn act(&self) with Self::E;
+}
+
+pub struct Token {
+    n: Int,
+}
+
+impl Act for Token {
+    fn act(&self) {}
+}
+
+pub fn run<T: Act>(t: T) with T::E {
+    t.act()
+}
+
+pub fn token() -> Token {
+    Token { n: 1 }
+}
+-- run cd dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd app; weir check --format short main.weir
+-- out
+ok
+-- file dep/token.weir
+trait Act {
+    row E;
+    fn act(&self) with Self::E;
+}
+
+pub struct Token {
+    n: Int,
+}
+
+impl Act for Token {
+    fn act(&self) with Stdout {
+        Stdout.write("acted\n")
+    }
+}
+
+pub fn run<T: Act>(t: T) with T::E {
+    t.act()
+}
+
+pub fn token() -> Token {
+    Token { n: 1 }
+}
+-- run cd dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run grep -v '^#' dep/token.iface
+-- out
+
+handler Act__d__token__Token__d__token[Stdout: Stdout] for Act__d__token__row_Stdout<Token__d__token>
+
+pub fn run__d__token<T: canon(Act__d__token__row_run__d__token__T__E)>[__row_T: run__d__token__T__E](t: T) -> Unit
+  bound __row_T: run__d__token__T__E any
+  aborts: __row_T.__row
+  scheduling point: __row_T not quiet
+  destroys values of T
+  writes regions type T
+  loan of __row_T across the backing of t
+
+pub fn token__d__token() -> Token__d__token
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:10:1: error[R-Ceiling]: `impl Act for d::token::Token` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency

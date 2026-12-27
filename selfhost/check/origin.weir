@@ -29,7 +29,7 @@ use check::ranges::{Ranged};
 use check::reading;
 use check::show;
 use check::stray::{Literal};
-use check::row::{Follow, Unit_};
+use check::row::{Follow, Unit_, callback};
 use check::droprow::{takers};
 use check::types::{EffectId, ERROR, Inst, Region, Ty, TyId};
 use elab::name;
@@ -246,6 +246,8 @@ struct Entry: forget copy {
     params: Span<LocalId>,
     scope: usize,
     insts: usize,
+    // How many of `Trace.returns` are of code around it.
+    returns: usize,
 }
 
 // A `par`: the rows of its body, how many of the first locals every branch has, its line, and the
@@ -493,13 +495,26 @@ pub fn owns(cx: &mut Cx, l: LocalId, by: u32) with Alloc {
 // The owner that `e` is or leads to draws its storage, for the value made last, or gives some back.
 pub fn draws(cx: &mut Cx, e: &Expr, stores: Bool) with Alloc, Panic {
     let p = path::of(cx, e) ?? return;
-    acts(cx, Act::Draws(p, if stores { top(cx, START) } else { NONE }), cx.at)
+    let v = if stores { top(cx, START) } else { NONE };
+    // The owner by its own name is R-Owner's matter.
+    let by = is_local(p.root) && !(cx.ty(cx.local_of(p.root).ty) is Ty::Owner(_, _, _));
+    if by { looks(cx, e) };
+    acts(cx, Act::Draws(p, v), cx.at)
 }
 
 // The owner that `e` is or leads to is looked at: what it is reached by is used.
 pub fn looks(cx: &mut Cx, e: &Expr) with Alloc, Panic {
     let p = path::of(cx, e) ?? return;
-    if is_local(p.root) { acts(cx, Act::Names(p.root), cx.at) }
+    if is_local(p.root) { acts(cx, Act::Names(p.root), root_line(cx.at, e)) }
+}
+
+// Where the name that place `e`, at `line`, starts with is.
+fn root_line(line: u32, e: &Expr) -> u32 {
+    match e {
+        Expr::At(l, e) => root_line(*l, e),
+        Expr::Field(b, _) | Expr::ReflectField(b, _) | Expr::Deref(b, _) => root_line(line, b),
+        _ => line,
+    }
 }
 
 pub fn loses(cx: &mut Cx, v: ValId) with Alloc {
@@ -732,6 +747,8 @@ pub struct Trace {
     // The closures the code is in, and the last that ended.
     entries: Buf<Entry>,
     code: Option<Region_>,
+    // The nodes in which a `return` leaves one of those.
+    returns: Buf<NodeId>,
     locks: Buf<Lock>,
     withs: Buf<Installed>,
     // Where a path leaves for the `with` of a capability that is in scope.
@@ -837,6 +854,7 @@ impl Trace {
             trail: false,
             parted: None,
             entries: Buf::new(),
+            returns: Buf::new(),
             boxes: Buf::new(),
             called_at: Buf::new(),
             made_at: Buf::new(),
@@ -861,6 +879,7 @@ impl Trace {
         self.caps = Buf::new();
         self.broken = Buf::new();
         self.entries = Buf::new();
+        self.returns = Buf::new();
         self.locks = Buf::new();
         self.withs = Buf::new();
         self.cuts = Buf::new();
@@ -936,6 +955,15 @@ impl Trace {
         self.in_body(at) || self.copies.iter().any(|c| c.0 <= at && at < c.1 && !c.2)
     }
 
+    // Whether row `at`, which a `with` runs as it ends, is on the way of an abort to a guard, or out of a
+    // closure's body.
+    pub fn quits_after(&self, at: usize) -> Bool with Panic {
+        for r in &self.rows[at + 1..] {
+            if !(r.act is Lingers(_, _) | Finishes(_)) { return r.act is Quits(_) }
+        };
+        false
+    }
+
     // Whether row `at`, an exit of a closure's body, is the one of its literal.
     pub fn is_first(&self, at: usize) -> Bool {
         !self.copies.iter().any(|c| c.0 <= at && at < c.1)
@@ -970,9 +998,7 @@ impl Trace {
     // Of row `at`, in a guard's code, that code's rows from the first to past the last, and the line of the
     // first abort into it from row `after` on.
     pub fn aborted_to(&self, at: usize, after: u32) -> Option<(u32, u32, u32)> with Panic {
-        let g = self.guarded.iter().position(
-            |g| self.nodes[g.0.0].lo <= at < self.nodes[g.1.0].lo,
-        )?;
+        let g = self.guarded.iter().position(|g| self.starts(g.0) <= at < self.starts(g.1))?;
         let (lo, hi) = self.guarded[g];
         let line: Option<u32> = None;
         for m in &self.meets {
@@ -981,8 +1007,12 @@ impl Trace {
             for r in &self.rows[n.lo..n.hi] { if r.act is Quits(_) { line = Some(r.line) } };
             if n.hi > usize::from(after) && line.is_some() { break }
         };
-        let row = |n: NodeId| number(self.nodes[n.0].lo);
-        Some((row(lo), row(hi), line?))
+        Some((number(self.starts(lo)), number(self.starts(hi)), line?))
+    }
+
+    // The first row of node `n`: past the last where the code before it does not end.
+    fn starts(&self, n: NodeId) -> usize {
+        self.nodes[..].get(usize::from(n.0)).map(|n| n.lo) ?? self.rows.len()
     }
 
     // The type of `v`, and the line it is made at.
@@ -1022,10 +1052,19 @@ impl Trace {
         let (lo, hi) = self.guarded[guard ?? return out];
         // What it declares or sets is its own from there.
         let own: Buf<LocalId> = Buf::new();
-        for i in self.nodes[lo.0].lo..self.nodes[hi.0].lo {
+        for i in self.starts(lo)..self.starts(hi) {
             match self.rows[i].act {
                 Binds(l, _) | Pays(l, _, _, _) => own.push(l),
-                Stores(p, _, _) => if p.steps.len == 0 { own.push(p.root) },
+                // Past a borrow it stores where that leads.
+                Stores(p, _, _) => if rows(&self.steps, p.steps).iter().any(
+                    |s| !(s is Step::Field(_)),
+                ) {
+                    if is_local(p.root) && !own.contains(&p.root) && !out.contains(&p.root) {
+                        out.push(p.root)
+                    }
+                } else if p.steps.len == 0 {
+                    own.push(p.root)
+                },
                 Names(l) | Gone(l, _) | Ends(l, _) => {
                     if is_local(l) && !own.contains(&l) && !out.contains(&l) { out.push(l) }
                 },
@@ -1105,9 +1144,17 @@ impl Trace {
         self.vals.iter().find(|v| v.code == Some(b)).map(|v| v.ty)
     }
 
-    // The closure whose literal was made after row `row`.
-    pub fn made_after(&self, row: usize) -> Option<usize> {
-        self.bodies.iter().position(|b| b.row == row)
+    // The closure whose literal was made after row `row`, and whose body is there again after row `at`: one
+    // that a body begins with is made after the same row.
+    pub fn made_after(&self, row: usize, at: usize) -> Option<usize> with Alloc, Panic {
+        let all = self.ranges();
+        let c = self.copies.iter().find(|c| c.0 == at + 1);
+        let long = c.map(|c| c.1 - c.0);
+        for b in 0..all.len() {
+            let same = long.is_none_or(|n| all[b].1 - all[b].0 == n);
+            if self.bodies[b].row == row && same { return Some(b) }
+        };
+        None
     }
 
     // The local that closure `b` was bound to last.
@@ -1345,7 +1392,8 @@ pub fn body(cx: &mut Cx, from: usize) with Alloc, Panic {
     let params = put(&mut cx.here.trace.ended, &ls);
     let lo = at(cx);
     let insts = installed(cx);
-    cx.here.trace.entries.push(Entry { lo, params, scope: from, insts });
+    let returns = cx.here.trace.returns.len();
+    cx.here.trace.entries.push(Entry { lo, params, scope: from, insts, returns });
     let of = cx.here.trace.lock.take() ?? return;
     let lent = ls.first().copied() ?? return;
     let guards = cx.here.trace.guards;
@@ -1369,9 +1417,17 @@ pub fn locks(cx: &mut Cx, m: &Expr) with Alloc, Panic {
 // The body of a closure ends.
 pub fn ran(cx: &mut Cx) with Alloc, Panic {
     answers(cx);
+    let Entry { lo, params, returns, .. } = cx.here.trace.entries.pop() ?? return;
+    let left = cx.here.trace.returns.split_off_checked(returns);
+    let ends = !cx.here.dead || !left.is_empty();
+    // Where a `return` leaves it, its ends meet in a node of their own.
+    if !left.is_empty() {
+        let last = at(cx);
+        apart(cx);
+        if !cx.here.dead { links(cx, last, at(cx)) };
+        for &n in &left { links(cx, n, at(cx)) }
+    };
     let hi = at(cx);
-    let ends = !cx.here.dead && !cx.here.body.returned;
-    let Entry { lo, params, .. } = cx.here.trace.entries.pop() ?? return;
     cx.here.trace.code = Some(Region_ { lo, hi, params, ends });
     let l = cx.here.trace.locks.last().copied() ?? return;
     if l.depth != cx.here.depth { return };
@@ -1390,7 +1446,14 @@ pub fn unlocks(cx: &mut Cx) with Alloc, Panic {
     follows(cx, end);
     if let Some(&f) = cx.here.trace.stack.last() {
         let code = replace(&mut cx.here.trace.vals[f.0].code, None);
-        if let Some(b) = code { cx.here.trace.unlocked.push((f, b)) }
+        let b = code ?? return;
+        cx.here.trace.unlocked.push((f, b));
+        // The path that made it is not this one, which goes on from the body: it holds what it captured
+        // here too.
+        for i in cx.here.trace.bodies[b].row..cx.here.trace.rows.len() {
+            let Act::Takes(v, l) = cx.here.trace.rows[i].act else { continue };
+            if v == f && l.capture { acts(cx, Act::Takes(v, l), cx.here.trace.rows[i].line) }
+        }
     }
 }
 
@@ -1674,7 +1737,10 @@ pub fn meets(cx: &mut Cx, from: usize, to: usize, scope: usize, around: usize) w
     follows(cx, here);
     let first = at(cx);
     let ls = cx.locals_in(scope, cx.scope());
-    for &(_, i) in &cx.here.trace.of[insts.min(cx.here.trace.of.len())..] { ls.push(state(i)) };
+    // What the `with`s that it crosses run as they end, the innermost first.
+    let inner = Buf::from_slice(&cx.here.trace.of[insts.min(cx.here.trace.of.len())..]);
+    for &(_, i) in inner.iter().rev() { runs_exit(cx, i, cx.at, true) };
+    for &(_, i) in &inner { ls.push(state(i)) };
     let ls = put(&mut cx.here.trace.ended, &ls);
     acts(cx, Act::Quits(ls), cx.at);
     let node = at(cx);
@@ -1694,7 +1760,10 @@ pub fn breaches(cx: &mut Cx, from: usize, to: usize, around: usize) with Alloc, 
     };
     let ls = cx.locals_in(0, cx.scope());
     ls.retain(|l| cx.local_of(*l).depth == cx.here.depth);
-    for &(c, i) in &cx.here.trace.of { if usize::from(c.0) >= around { ls.push(state(i)) } };
+    let inner = Buf::from_slice(&cx.here.trace.of);
+    inner.retain(|x| usize::from(x.0.0) >= around);
+    for &(_, i) in inner.iter().rev() { runs_exit(cx, i, cx.at, true) };
+    for &(_, i) in &inner { ls.push(state(i)) };
     let ls = put(&mut cx.here.trace.ended, &ls);
     acts(cx, Act::Quits(ls), cx.at);
     cx.here.trace.breaches.push(Breach { node, from, to, around });
@@ -1929,12 +1998,17 @@ pub fn installed_at(cx: &Cx, i: InstId) -> Option<u32> with Panic {
 
 // The path leaves the `with` of instance `i`, with `v`.
 fn quit(cx: &mut Cx, i: InstId, v: ValId, line: u32, crosses: Bool) with Alloc, Panic {
+    runs_exit(cx, i, line, crosses);
+    let ls = put(&mut cx.here.trace.ended, &[state(i)]);
+    acts(cx, Act::Leaves(ls, v), line)
+}
+
+// What the code of instance `i` does as the path leaves its `with`.
+fn runs_exit(cx: &mut Cx, i: InstId, line: u32, crosses: Bool) with Alloc, Panic {
     acts(cx, Act::Lingers(i, crosses), line);
     // What aborts out of its body comes in here (`left_at`).
     if !crosses { follows(cx, at(cx)) };
-    if cx.here.trace.insts[i.0].finally { acts(cx, Act::Finishes(i), line) };
-    let ls = put(&mut cx.here.trace.ended, &[state(i)]);
-    acts(cx, Act::Leaves(ls, v), line)
+    if cx.here.trace.insts[i.0].finally { acts(cx, Act::Finishes(i), line) }
 }
 
 // The code calls `f`, which does not come back, given the `n` values made last and the `k` capabilities
@@ -2058,7 +2132,10 @@ pub fn returns(cx: &mut Cx) with Alloc, Panic {
     answers(cx);
     forsakes(cx, 1, v);
     match cx.here.trace.entries.last().copied() {
-        Some(e) => leaves(cx, e.scope, e.insts, v, cx.at),
+        Some(e) => {
+            leaves(cx, e.scope, e.insts, v, cx.at);
+            if cx.here.tries == 0 { cx.here.trace.returns.push(at(cx)) }
+        },
         None => leaves(cx, 0, 0, v, cx.at),
     }
 }
@@ -2088,7 +2165,8 @@ pub fn leaves(cx: &mut Cx, from: usize, insts: usize, v: ValId, line: u32) with 
         acts(cx, Act::Unlocks(l, v), cx.at)
     };
     let ls = put(&mut cx.here.trace.ended, &ls);
-    acts(cx, Act::Leaves(ls, v), line)
+    // No value comes of code that no path reaches the end of.
+    acts(cx, Act::Leaves(ls, if cx.here.dead { NONE } else { v }), line)
 }
 
 // `&p` or `&mut p` was made, of a place that is no constant.
@@ -2159,6 +2237,16 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
         if b.row < from.rows || b.code.hi.0 == 0 { continue };
         within.push((t.nodes[b.code.lo.0].lo, t.nodes[b.code.hi.0].hi))
     };
+    // The locals of the bodies that run in it are its own, however deep each was declared.
+    let made: BitSet<usize> = BitSet::new();
+    for r in &cx.here.trace.rows[from.rows..] {
+        if let Act::Binds(l, _) | Act::Passes(l, _) = r.act && is_local(l) {
+            made.insert(usize::from(l.0));
+        }
+    };
+    let is_outside = |cx: &Cx, l: LocalId| -> Bool {
+        cx.local_of(l).depth <= cx.here.depth && !made.contains(usize::from(l.0))
+    };
     for i in from.rows..cx.here.trace.rows.len() {
         let is_own = !within.iter().any(|w| w.0 <= i < w.1);
         let of_self = match cx.here.trace.rows[i].act {
@@ -2184,7 +2272,7 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
                 if let Act::Gone(_, u) = cx.here.trace.rows[i].act && taken.contains(&u) {
                     continue
                 };
-                if cx.local_of(l).depth <= cx.here.depth && !named.contains(&l) {
+                if is_outside(cx, l) && !named.contains(&l) {
                     named.push(l);
                     // It may be made to lead elsewhere before the closure runs (clause 6).
                     through |= cx.has_mut(cx.local_of(l).ty)
@@ -2197,7 +2285,7 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
             Cap(k) => if !used.contains(&k) { used.push(k) },
             Frees(k) => if is_own && !entered.contains(&k) { entered.push(k) },
             Stores(p, _, _) | Writes(p) => {
-                let outside = !is_local(p.root) || cx.local_of(p.root).depth <= cx.here.depth;
+                let outside = !is_local(p.root) || is_outside(cx, p.root);
                 if outside {
                     wrote.push(p);
                     // It borrows what it only assigns, too.
@@ -2211,13 +2299,13 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
             // Whoever has an `&mut` writes by it.
             Takes(_, t) => if t.mode is Mutability::Mut && !t.capture && !t.copy {
                 let root = t.place.root;
-                let outside = is_local(root) && cx.local_of(root).depth <= cx.here.depth;
+                let outside = is_local(root) && is_outside(cx, root);
                 if root == SELF || outside {
                     if t.place.past { cells.push(t.place) } else { wrote.push(t.place) }
                 }
             },
             Through(v, _, _) => if let Some(p) = lent_place(&cx.here.trace, v) {
-                let outside = !is_local(p.root) || cx.local_of(p.root).depth <= cx.here.depth;
+                let outside = !is_local(p.root) || is_outside(cx, p.root);
                 if outside && !p.past { wrote.push(p) }
             },
             Keeps(_, _) => stores = true,
@@ -2382,6 +2470,9 @@ fn depends(cx: &mut Cx, v: ValId, root: LocalId, line: u32) with Alloc {
     acts(cx, Act::Takes(v, loan), line)
 }
 
+// What `Act::Keeps` says of a local that is replaced whole: its value is kept in it alone.
+pub const REPLACED: u64 = 0xffff_ffff_ffff_fffe;
+
 // Closure `b` may run, in code handed `kids`.
 fn runs(cx: &mut Cx, b: usize, kids: Span<ValId>, line: u32) with Alloc, Panic {
     let b = cx.here.trace.bodies[b];
@@ -2478,7 +2569,9 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
         if n < lo || n > hi { continue };
         let node = NodeId(number(n - lo + to));
         t.breaches.push(Breach { node, ..b });
-        t.broken.push(node)
+        // One of a body run within it goes on there.
+        let on = t.edges.iter().any(|e| e.0 == b.node && lo <= usize::from(e.1.0) <= hi);
+        if !on { t.broken.push(node) }
     };
     t.edges.push((entry, NodeId(number(to))));
     let end = NodeId(number(t.nodes.len() - 1));
@@ -2775,7 +2868,20 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             let given = Span { len: number(most), ..kids };
             // A callback or a box stores none of what it is handed (R-Store clause 8).
             let kept = given.len > 1 && (called.is_some() || cx.names.op(n).is_some());
-            if kept && called.is_none() { acts(cx, Act::Keeps(given, ALL.whole), line) };
+            if kept && called.is_none() {
+                // A local that is replaced whole is written alone, but an `&mut`, through which code that is
+                // handed a borrow of it may write.
+                let first = lent_place(&cx.here.trace, rows(&cx.here.trace.lists, kids)[0]);
+                let whole = first.is_some_and(
+                    |p| p.steps.len == 0
+                        && is_local(p.root)
+                        && !(cx.ty(cx.local_of(p.root).ty) is Ty::Borrow(Mutability::Mut, _)),
+                );
+                let alone = whole
+                    && cx.here.clause.is_none()
+                    && cx.names.op(n) is Some(Op::Replace);
+                acts(cx, Act::Keeps(given, if alone { REPLACED } else { ALL.whole }), line)
+            };
             for &i in &caps { acts(cx, Act::Enters(i, kids), line) };
             if let Some(Bound::Local(l)) = cx.lookup(n) {
                 if let Some(b) = code_of(&cx.here.trace, l) {
@@ -2824,7 +2930,8 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                 (Some(o), _, _) => Some(Callee::Built(o)),
                 (None, Some(Bound::Local(l)), _) => match code_of(&cx.here.trace, l) {
                     Some(b) => Some(Callee::Closure(number(b))),
-                    None => Some(Callee::Unseen(l)),
+                    // By another name it is the parameter's code all the same.
+                    None => Some(Callee::Unseen(callback(cx, l) ?? l)),
                 },
                 (None, _, Some(Item::Fn(f))) => Some(Callee::Fn(f)),
                 _ => None,
@@ -3078,7 +3185,12 @@ fn element(cx: &mut Cx, k: ValId, f: Name, v: ValId, line: u32) with Alloc, Pani
     let Ty::Borrow(_, t) = cx.ty(cx.here.trace.val(k).0) else { return };
     let (_, t) = covered(cx, t, &[Step::Field(f)]);
     if !(cx.ty(t) is Ty::Array(_, _)) { return };
-    let p = lent_place(&cx.here.trace, k) ?? return;
+    // Of a borrow made elsewhere, it borrows what that does.
+    let Some(p) = lent_place(&cx.here.trace, k) else {
+        let how = answer(cx, cx.here.trace.val(v).0, Answer::Ranged);
+        let of = put(&mut cx.here.trace.lists, &[k]);
+        return acts(cx, Act::Answers(v, of, how), line)
+    };
     if p.past { return };
     let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
     steps.push(Step::Field(f));

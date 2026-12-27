@@ -204,6 +204,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
             None => Some("its handler".to_string()),
         };
         let threadable = blocker.is_none();
+        let asks = body.begins_at_next();
         self.cx.pars.push(ParVerdict { span, blocker });
         let unw = self.new_local(MirTy::Ptr);
         self.rt(
@@ -215,7 +216,8 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 env,
                 Operand::local(size, MirTy::Int),
                 Operand::local(align, MirTy::Int),
-                Operand::Bool(threadable),
+                // Bit 0: on threads; bit 1: a branch begins at a `slot_next` (rt.c `PAR_ASKS`).
+                Operand::Fixed(IntTy::U8, i128::from(threadable) | i128::from(asks) << 1),
             ],
         );
         // An abort no branch caught halts (R-Par clause 9), as in the interpreter.

@@ -14,6 +14,7 @@
 //! is a function of its unit, the declarations and the summaries it reads, memoised across
 //! runs (`memo`, `report`).
 
+mod apart;
 mod array;
 mod atoms;
 mod beliefs;
@@ -136,7 +137,7 @@ use cause::*;
 pub use diag::*;
 use driver::Driver;
 pub use dynbox::dyn_capture_names;
-use edges::{ArgParts, Met, NO_ARGS, Runs, Use};
+use edges::{ArgParts, Met, NO_ARGS, NO_NODES, Runs, Use};
 use edges::{Released, ScopeEnd};
 use eff::*;
 pub use explain::{Explanation, explain, explain_types};
@@ -202,7 +203,8 @@ pub use ifacetext::{
     Hunk as InterfaceHunk, InterfaceItem, ItemInterface, Line as InterfaceLine,
     Order as InterfaceOrder, OrderOf as InterfaceOrderOf, Part as InterfacePart,
     diff as interface_diff, entries as interface_entries, file_text as interface_file_text,
-    fn_mark as interface_fn_mark, render as render_interface, same_header as interface_same_header,
+    fixed_answer, fn_mark as interface_fn_mark, render as render_interface,
+    row_entry as interface_row_entry, rows as interface_rows, same_header as interface_same_header,
     with_entry as interface_with_entry,
 };
 use index::*;
@@ -257,6 +259,8 @@ struct Checker<'p> {
     /// where it ended): a later use of that loan, or of one a use reported here ended, is the
     /// same mistake (`report_ended_loan`). Cleared with `seen`.
     loan_reports: FxMap<(Span, Span), loans::LoanReport>,
+    /// The call whose closure's body is being run (`run_closure_here`).
+    run_at: Option<Span>,
     /// Inside a ghost check (drop-glue `get` atoms, loop iterations before the fixpoint):
     /// nothing is reported and no instance is created.
     mute: u32,
@@ -830,6 +834,21 @@ fn has_error(ty: &Ty) -> bool {
     }
 }
 
+/// Whether a value of type `ty` that reaches the `with`, or meets its answer `R`, fixes the
+/// answer type (R-Clause clause 7). One mentioning a reported mistake tells nothing of it, and it
+/// matches every body (`&mut *r` of `r: R` is an `&mut Error`); one mentioning `R` itself (`[r]`)
+/// is no type `R` could be.
+fn fixes_answer(ty: &Ty) -> bool {
+    fn mentions_answer(ty: &Ty) -> bool {
+        match ty {
+            Ty::Answer(_) => true,
+            Ty::Owner(_, _, ts) => ts.iter().any(mentions_answer),
+            _ => ty.args().any(|(_, t)| mentions_answer(t)),
+        }
+    }
+    *ty != Ty::Never && !has_error(ty) && !mentions_answer(ty)
+}
+
 /// Whether pool `pool` holds capability `c` of the code handing it on: `c` itself, or for an
 /// `Alloc` or `Free`, one serving its region (R-TypeBound clause 7, R-DropRow clause 14). `c`
 /// names a `drops` bound's capability, which supplies an instance's destruction only its
@@ -1034,6 +1053,7 @@ impl<'p> Checker<'p> {
             literals: Literals::default(),
             seen: FxMap::default(),
             loan_reports: FxMap::default(),
+            run_at: None,
             mute: 0,
             moving_home: None,
             under: Vec::new(),
@@ -1296,10 +1316,8 @@ impl<'p> Checker<'p> {
             return;
         };
         if let (Ty::Answer(_), t) | (t, Ty::Answer(_)) = (a, b)
-            && !matches!(
-                t,
-                Ty::Answer(_) | Ty::Never | Ty::Error | Ty::NewQueue | Ty::NewSlots
-            )
+            && !matches!(t, Ty::NewQueue | Ty::NewSlots)
+            && fixes_answer(t)
         {
             *hint = Some((t.clone(), span));
         }

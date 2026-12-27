@@ -85,6 +85,19 @@ fn split_list(s: &str) -> Vec<&str> {
     }
 }
 
+/// The storage a line names, as `Storage` prints it.
+fn storage_list(s: &str) -> BTreeSet<Storage> {
+    (split_list(s).into_iter())
+        .map(
+            |x| match (x.strip_prefix("type "), x.strip_prefix("allocator ")) {
+                (Some(t), _) => Storage::Param(t.into()),
+                (_, Some(a)) => Storage::Allocator(a.into()),
+                _ => Storage::Region(x.into()),
+            },
+        )
+        .collect()
+}
+
 /// The capability parameters of the type of callback parameter `p`.
 pub(in crate::check) fn fn_caps(p: Option<&Param>) -> &[CapParam] {
     match p.map(|p| &p.ty) {
@@ -355,6 +368,7 @@ impl<'p> Checker<'p> {
                 cleanup_on: BTreeSet::new(),
                 in_cleanup: false,
                 quiet: BTreeSet::new(),
+                given_puts: BTreeSet::new(),
             };
             let own = Names {
                 caps: fn_caps(n.params.get(i)),
@@ -370,6 +384,8 @@ impl<'p> Checker<'p> {
                         };
                         cb.given.insert((own.cap(j)?, k));
                     }
+                } else if let Some(r) = part.strip_prefix(ifacetext::GIVEN_PUTS) {
+                    cb.given_puts = storage_list(r);
                 } else if let Some(f) = part.strip_prefix("pinned: ") {
                     let why = "what its committed interface says it holds".to_string();
                     let at = n.params.get(i).map_or_default(|p| p.span);
@@ -426,15 +442,7 @@ impl<'p> Checker<'p> {
         } else if let Some(r) = l.strip_prefix("reads regions ") {
             s.gets = split_list(r).into_iter().map(str::to_string).collect();
         } else if let Some(r) = l.strip_prefix("writes regions ") {
-            s.puts = (split_list(r).into_iter())
-                .map(
-                    |x| match (x.strip_prefix("type "), x.strip_prefix("allocator ")) {
-                        (Some(t), _) => Storage::Param(t.into()),
-                        (_, Some(a)) => Storage::Allocator(a.into()),
-                        _ => Storage::Region(x.into()),
-                    },
-                )
-                .collect();
+            s.puts = storage_list(r);
         } else if let Some((of, r)) = (l.strip_prefix(ifacetext::LOAN))
             .map(|r| (LoanOf::Lent, r))
             .or_else(|| Some((LoanOf::Receiver, l.strip_prefix(ifacetext::RECEIVER)?)))
@@ -548,6 +556,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             cleanup_on,
             in_cleanup,
             quiet,
+            given_puts,
         } = c;
         d.env.subset(*env)
             && given.is_subset(&d.given)
@@ -560,6 +569,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
             && cleanup_on.is_subset(&d.cleanup_on)
             && (!in_cleanup || d.in_cleanup)
             && quiet.is_subset(&d.quiet)
+            && given_puts.is_subset(&d.given_puts)
     };
     let callbacks = (callbacks.iter().zip(&y.callbacks)).all(|(c, d)| match (c, d) {
         (Some(c), Some(d)) => callback(c, d),
@@ -840,6 +850,7 @@ mod tests {
                 cleanup_on,
                 in_cleanup,
                 quiet,
+                given_puts,
             } = cb;
             let joined: Fact = (pinned.iter())
                 .flat_map(|(_, _, f)| f.iter().cloned())
@@ -859,6 +870,7 @@ mod tests {
                 cleanup_on,
                 in_cleanup,
                 quiet,
+                given_puts,
             }
         };
         InstSummary {

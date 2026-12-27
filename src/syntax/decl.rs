@@ -1051,6 +1051,9 @@ impl Prefix {
 pub struct Interfaces {
     /// Per declared `pub fn`, by Core W name: its committed entry.
     pub entries: BTreeMap<String, IfaceEntry>,
+    /// Per item a committed `.iface` states the row of though it is not `pub` (a struct for its
+    /// drop glue, a handler, an abort consumer), by Core W name: its entry's lines.
+    pub rows: BTreeMap<String, Vec<String>>,
     /// The `pub fn`s of package files whose committed `.iface` has no entry for them (a new
     /// `pub` item, or a private one made `pub`), each with its `.iface` path as shown.
     pub unpublished: BTreeMap<String, String>,

@@ -33,6 +33,9 @@ pub(super) type ArgParts<'a> = (
 /// No arguments (`ArgParts`): a use of an owner that hands it nothing else.
 pub(super) const NO_ARGS: ArgParts<'static> = (&[], &[], &[]);
 
+/// No node: a walk over all it reaches (`Flow::reach_but`).
+pub(super) static NO_NODES: BTreeSet<usize> = BTreeSet::new();
+
 /// What a value carries from this code's caller out of view (`Checker::carried`): an owner's
 /// backing (R-BoundSupply clause 4).
 pub(super) const OWNER_UNSEEN: &str = "an owner whose backing";
@@ -1095,10 +1098,9 @@ impl<'p> Checker<'p> {
     }
 
     /// Code local `id` (a capability's instance, a called closure) runs here, and what it
-    /// writes, `atoms`
-    /// (returned), changes here: a variant (R-ShapeStable clause 5), the loans of the places it
-    /// writes but the exclusive ones it holds and those in `keep` (R-Loan clause 15). Only a
-    /// closure's code ends loans here: an instance's clauses end theirs where it is entered
+    /// writes, `atoms` (returned), changes a variant here (R-ShapeStable clause 5). A closure's
+    /// changes and the loans it ends are its body's, run after the call's own checks
+    /// (W-ClosureBorrow clause 4); an instance's clauses end loans where it is entered
     /// (`entry_check`). That it races, its writes and the region storage it writes, is the
     /// caller's (`write_beside`, `region_write`; a child's are R-Spawn's at the spawns), as are
     /// the facts it forgets (`forget_call`, `forget_ran`), after a call's entry facts are checked.
@@ -1106,25 +1108,14 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
-        (id, keep): (usize, &BTreeSet<usize>),
-        cause: impl FnOnce() -> String,
-        span: Span,
+        id: usize,
     ) -> BTreeSet<usize> {
         let atoms = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::All));
-        let l = &ctx.locals[id];
-        let closure = l.closure.clone();
         // Writing elements through an `Element` node keeps the storage's shape. A callback
         // parameter changes none of what it is handed beside this code's other operands: its
         // caller's handing check kept that apart from what they borrow.
-        if closure.is_some() || l.kind.is_node() {
-            let writers = self.capture_writers(ctx, flow, closure.as_deref(), flow.origins(id));
-            self.retire_variants_by(ctx, flow, &atoms, &writers, (None, &[]));
-        }
-        if let Some(c) = closure {
-            let own = BTreeSet::from([id]);
-            let places = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::Lent));
-            let direct = ClosureSig::assigned(&c);
-            self.run_ends_loans(ctx, flow, (&direct, &own), (&places, keep), cause, span);
+        if ctx.locals[id].kind.is_node() {
+            self.retire_variants(ctx, flow, &atoms);
         }
         atoms
     }

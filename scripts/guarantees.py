@@ -3,7 +3,7 @@
 
   guarantees.py --write          rewrite the generated block of docs/guarantees.md and every count the
                                  public pages mark (scripts/pages.py: README.md, CHANGELOG.md,
-                                 docs/roadmap.md, the landing page)
+                                 docs/design.md, docs/roadmap.md, the landing page)
   guarantees.py --check          exit 1, naming the line, when the block is stale, a `theorem <name>`
                                  the document cites is not a theorem under model/KW, a monitor of
                                  docs/core.md §8 has no row or a row names no monitor of §8, or

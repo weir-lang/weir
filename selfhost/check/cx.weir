@@ -1014,7 +1014,8 @@ impl Cx {
             (_, Ty::Answer) => want,
             _ => return,
         };
-        if !(self.ty(t) is Ty::NewQueue | Ty::NewSlots) { self.met = Some((t, at)) }
+        let fresh = self.ty(t) is Ty::NewQueue | Ty::NewSlots;
+        if !fresh && self.types.fixes_answer(t) { self.met = Some((t, at)) }
     }
 
     // Starts judging unit `n`: nothing is in scope.
@@ -1140,14 +1141,24 @@ impl Cx {
     // Declares local `n` of type `ty`. An owner nothing names yet is `n`'s: a region of its own
     // (R-Owner clause 1).
     pub fn local(&mut self, n: Name, ty: TyId, code: Code) -> LocalId with Alloc, Panic {
+        let id = self.declared(n, ty, code);
+        self.named(id);
+        id
+    }
+
+    // The same before the code can name it: until `named`, `n` is what it was.
+    pub fn declared(&mut self, n: Name, ty: TyId, code: Code) -> LocalId with Alloc, Panic {
         if self.ty(ty) is Ty::Owner(_, None, _) {
             let r = self.prog.region(n);
             ty = self.types.branded(ty, Some(r))
         };
         let id = self.unnamed(ty, code);
         self.locals[id.0].name = n;
-        self.bind(n, Bound::Local(id));
         id
+    }
+
+    pub fn named(&mut self, id: LocalId) with Alloc, Panic {
+        self.bind(self.locals[id.0].name, Bound::Local(id))
     }
 
     // A local of type `t` that no name reaches.
@@ -1392,7 +1403,8 @@ impl Cx {
 
     // Some type of the program has infinitely many instances (W-Type clause 13).
     pub fn expands(&mut self) with Free {
-        self.kinds.expands()
+        self.kinds.expands();
+        self.types.expands()
     }
 
     pub fn destr(&mut self, t: TyId) -> Destr with Alloc, Panic {

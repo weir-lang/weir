@@ -13,6 +13,7 @@ use builtin::{Op};
 use check::carry;
 use check::cx::{BinderId, Bound, Cx, Domain, LocalId, Reached, Self_, Shared, Source, faulty};
 use check::decl::{HandlerId, Item, Shape};
+use check::edge;
 use check::expr::{bare, expect_at, expr, line_of};
 use check::descend;
 use check::flow;
@@ -452,6 +453,10 @@ pub fn assign(cx: &mut Cx, p: &Expr, v: &Expr) -> TyId with Checking, Refuse {
     };
     let fresh = to.root.is_some_and(|l| flow::is_unset(cx, l));
     let got = expr(cx, v, if to.ty == ERROR { None } else { Some(to.ty) });
+    if let Expr::Var(x) = bare(p) {
+        let n = cx.names.of(x.as_bytes());
+        if let Some(Bound::Local(l)) = cx.lookup(n) { row::holds(cx, l, v) }
+    };
     // It would change the code a name stands for (W-FnValue clause 3).
     if cx.ty(got) is Ty::Fn(_) {
         tells(
@@ -585,7 +590,7 @@ fn stores(cx: &mut Cx, p: &Expr, s: Spot, from: u32) with Alloc, Panic {
     let whole = bare(p) is Expr::Var(_) || of_self(cx, p).is_some();
     if let Some(l) = s.root {
         flow::writes(cx, l);
-        if flow::is_unset(cx, l) && !(whole && flow::is_out(cx, l)) {
+        if flow::is_unset(cx, l) {
             sets(cx, p, l, s.ty, from);
             return
         };
@@ -610,6 +615,8 @@ fn over(cx: &mut Cx, t: TyId, from: u32) with Alloc, Panic {
 // What of storage that is not whole a write sets.
 enum Part: forget copy {
     Whole,
+    // The `&out` parameter that points to it, which leaves it as it is.
+    Pointer,
     // Field `.0` of `.1`.
     Field(usize, usize),
     // Something inside a field, or behind a pointer no write has set.
@@ -637,6 +644,7 @@ fn sets(cx: &mut Cx, p: &Expr, l: LocalId, t: TyId, from: u32) with Alloc, Panic
             flow::sets(cx, l, i, n);
             return
         },
+        Pointer => Why::Repoints(l),
         Inside => Why::Inside,
         Behind => Why::Through(l),
         Each(t) => Why::Each(t),
@@ -648,7 +656,7 @@ fn part(cx: &mut Cx, p: &Expr, l: LocalId) -> Part with Alloc, Panic {
     let out = flow::is_out(cx, l);
     let borrows = cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) | Ty::Rc(_, _, _) | Ty::Ref(_, _);
     match bare(p) {
-        Expr::Var(_) => Whole,
+        Expr::Var(_) => if out { Pointer } else { Whole },
         _ if !out && (borrows || passes(p)) => Behind,
         Expr::Deref(b, _) if out && bare(b) is Expr::Var(_) => Whole,
         Expr::Field(b, f) if bare(b) is Expr::Var(_) || out && is_star(b) => {
@@ -702,8 +710,6 @@ fn reaches(cx: &mut Cx, s: Spot) with Alloc, Panic {
 // `reaches`, and that the place `e` was set.
 fn reads(cx: &mut Cx, s: Spot, e: &Expr) with Alloc, Panic {
     let l = s.root ?? return;
-    // Lending an `&out` parameter itself reads nothing it points to.
-    if flow::is_out(cx, l) && bare(e) is Expr::Var(_) { return };
     let part = if bare(e) is Expr::Field(_, _) { line_of(cx, e) } else { NOWHERE };
     let at = replace(&mut cx.at, s.at);
     // What is not set is the whole place, what was moved its root.
@@ -992,7 +998,11 @@ fn pointed(cx: &mut Cx, s: Spot, caps: &Buf<CapArg>) -> Spot with Checking {
     if s.ty == ERROR || s.ty == NEVER { return s };
     if cx.ty(s.ty) is Ty::Gen(_, _) {
         if caps.len() == 1 {
-            panics(cx, &caps[0])
+            panics(cx, &caps[0]);
+            // An abort of it leaves as one of any act does.
+            let act = cx.row.next_act();
+            row::uses(cx, &caps[0]);
+            edge::follows(cx, act, &[])
         } else {
             tells(
                 Rule::GenCheck,

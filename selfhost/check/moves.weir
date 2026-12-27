@@ -228,8 +228,9 @@ pub struct Point: forget copy {
     pub line: u32,
     // Whether it is in a closure's body, which runs where the closure is called.
     pub inner: Bool,
-    // Whether a capability that a `with` outside that closure installs is used at it.
-    pub around: Bool,
+    // The row from which on the first is there of the capabilities used at it that a `with` installs, or
+    // that a closure is given: what is suspended there is all the code in that.
+    pub since: usize,
     // The handlers of the unit's `with`s around it, the outermost first.
     pub withs: Span<By>,
     pub nests: Span<Nested>,
@@ -295,7 +296,7 @@ impl Moves {
                 row: p.row,
                 line: p.line,
                 inner: p.inner,
-                around: p.around,
+                since: p.since,
                 withs: put(&mut self.by, rows(&from.by, p.withs)),
                 nests: put(&mut self.nests, rows(&from.nests, p.nests)),
                 views: put(&mut self.by, rows(&from.by, p.views)),
@@ -461,7 +462,7 @@ handler Notes(
 
 // Notes the points of the unit the code is in, whose nodes are `n`.
 pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, Panic {
-    branches(cx, m);
+    branches(cx, n, m);
     let (wants, caps, frees) = wanted(cx, f);
     if let Unit_::Finally(h) = f.units[cx.here.row].is {
         for &(_, c) in &caps { m.frees.push((h, row::whose(cx, c))) }
@@ -477,11 +478,26 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
             cx.here.shut.insert(LocalId(origin::number(i)));
         }
     };
-    let uses = Uses { caps, owners, backs: n.backed(cx) };
     // An abort goes on where the `with` it leaves for ends, by way of the guards around it, whose
     // consumers the graph has where the guards are written.
     let withs = withs(cx);
     let last = cx.here.trace.rows.len() - 1;
+    // Each abort that goes by way of a guard to a `with` around that, by the `with` and its row.
+    let later: Buf<(CapId, usize)> = Buf::new();
+    let aborts: Buf<(usize, usize)> = Buf::new();
+    for &(lo, hi, end) in &Buf::from_slice(&cx.here.trace.on_aborts) {
+        for &(b, _, r) in &cuts(cx, f, hi, end) {
+            let By::Installed(_, c, _) = b else { continue };
+            if later.contains(&(c, r)) { continue };
+            let Some(&(_, _, to)) = withs.iter().find(|w| w.0 == c && w.1 < lo && hi <= w.2) else {
+                continue
+            };
+            later.push((c, r));
+            let ends = to <= last && cx.here.trace.rows[to].act is Act::Leaves(_, _);
+            aborts.push((r, (if ends { to + 1 } else { to }).min(last)))
+        }
+    };
+    let uses = Uses { caps, owners, backs: n.backed(cx), aborts };
     for w in &withs { past.push(w.2.min(last)) };
     let lives = live::after(cx, &past, &uses);
     // Where a body does not end, what follows its `with` starts at that row.
@@ -508,6 +524,24 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
                 lives[k].joins(&on)
             } else if to.iter().any(|d| d.0 < c.0) {
                 // The abort ends it on the way.
+                let at = cx.here.trace.insts.iter().position(|x| x.cap == Some(c)) ?? continue;
+                lives[k].released.insert(at);
+                if cx.here.trace.insts[at].finally {
+                    lives[k].ends.insert(at);
+                }
+            }
+        }
+    };
+    // One of those that comes after ends each `with` on the way.
+    for w in &wants, k in 0usize.. {
+        if later.is_empty() { break };
+        let met = live::reached(cx, w.row);
+        let node = |r: usize| cx.here.trace.nodes.partition_point(|g| g.hi <= r);
+        for &(to, r) in &later {
+            let on = met.contains(node(r)) || node(r) == node(w.row) && w.row < r;
+            if !on || tasks.iter().any(|b| b.0 <= w.row && w.row < b.1) { continue };
+            for &(c, from, end) in &withs {
+                if from >= w.row || r <= from || end <= r || c.0 <= to.0 { continue };
                 let at = cx.here.trace.insts.iter().position(|x| x.cap == Some(c)) ?? continue;
                 lives[k].released.insert(at);
                 if cx.here.trace.insts[at].finally {
@@ -639,9 +673,33 @@ pub fn keeping(f: &Follow, m: &Moves) -> Buf<HandlerId> with Alloc, Panic {
     out
 }
 
+// Has what the locals that the branches of a `par` name reach of the unit's callers'.
+handler Reached(out: &mut Buf<Hold>) for Along with Alloc, Panic {
+    fallible fn at(cx, act, s) {
+        if !cx.here.trace.pars.iter().any(|p| p.from <= act && act < p.to) { return };
+        let Names(l) = cx.here.trace.rows[act].act else { return };
+        if !cx.borrows(cx.local_of(l).ty) { return };
+        for o in &s.reach(cx, Node::Local(l)) {
+            let h = match o.node {
+                Behind(p) => Hold::Behind(place_of(cx, p) ?? continue),
+                Fields => Hold::Fields,
+                _ => continue,
+            };
+            if !self.out.contains(&h) { self.out.push(h) }
+        }
+    }
+}
+
 // Notes what the branches of the unit's `par`s reach of its callers', on other threads.
-fn branches(cx: &mut Cx, m: &mut Moves) with Alloc, Panic {
+fn branches(cx: &mut Cx, n: &Followed, m: &mut Moves) with Alloc, Panic {
     let u = cx.here.row;
+    if cx.here.trace.pars.is_empty() { return };
+    let through: Buf<Hold> = Buf::new();
+    {
+        with Reached(&mut through);
+        n.replay(cx)
+    };
+    for &h in &through { if !m.shares.contains(&(u, h)) { m.shares.push((u, h)) } };
     for p in &Buf::from_slice(&cx.here.trace.pars) {
         for r in p.from..p.to {
             let h = match cx.here.trace.rows[r].act {
@@ -981,6 +1039,8 @@ fn finishing(cx: &Cx, i: usize, h: HandlerId) -> (usize, Option<InstId>) with Pa
     let t = &cx.here.trace;
     for k in (0..i).iter().rev() {
         let Act::Finishes(of) = t.rows[k].act else { continue };
+        // One on the way of an abort is another path's.
+        if t.quits_after(k) { continue };
         if let Source::Installed(g) = t.insts[of.0].from && g == h { return (k, Some(of)) }
     };
     // A path that a `return` takes out notes it before.
@@ -1295,7 +1355,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
         carried: put(&mut m.holds, &carried.done()),
         row: w.row,
         line: whole ?? cx.here.trace.rows[w.row].line,
-        around: is_around(cx, &used, bodies, w.row),
+        since: since(cx, &used, bodies),
         inner: bodies.iter().any(|b| b.0 <= w.row && w.row < b.1),
         withs: put(&mut m.by, &withs),
         nests: put(&mut m.nests, &nests),
@@ -1352,19 +1412,24 @@ fn lends(cx: &mut Cx, s: &Nodes, c: Called, b: usize, known: &Known, m: &mut Mov
     }
 }
 
-// Whether one of `used`, at row `at`, is installed outside the innermost closure there.
-fn is_around(cx: &Cx, used: &Buf<By>, bodies: &[(usize, usize)], at: usize) -> Bool with Panic {
-    let lo = 0usize;
-    for b in bodies { if b.0 <= at && at < b.1 && lo < b.0 { lo = b.0 } };
+// The first row of the code that one of `used` is there for: from where a `with` installs it on, or of the
+// body of the closure that is given it.
+fn since(cx: &Cx, used: &Buf<By>, bodies: &[(usize, usize)]) -> usize with Panic {
+    let out = usize::MAX;
+    for x in &cx.here.trace.inner {
+        let By::Closure(k) = by_of(cx, x.0) else { continue };
+        let own = |b: &By| if let By::Closure(j) = *b { j == k } else { false };
+        if used.iter().any(own) { out = out.min(bodies[x.1].0) }
+    };
     for r in &cx.here.trace.rows, k in 0.. {
-        if k >= lo { return false };
+        if out <= k { break };
         let Act::Installs(i, _) = r.act else { continue };
         let c = cx.here.trace.insts[i.0].cap ?? continue;
         if used.iter().any(|b| if let By::Installed(_, d, _) = *b { d == c } else { false }) {
-            return true
+            out = k
         }
     };
-    false
+    out
 }
 
 // What the `k`th parameter of `c` does with code.

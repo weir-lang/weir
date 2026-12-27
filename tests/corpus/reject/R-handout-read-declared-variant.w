@@ -1,7 +1,6 @@
-// corpus.md §5.W.17 R-handout-read-declared-variant ❌ R-ShapeStable, R-HandOut: a clause declared `-> &{d} Int` hands out a borrow into the `Some` payload of what `*h` holds, read out of `*h` (R-ShapeStable clause 6, R-HandOut clause 6; decision 6930)
-// The value reaches the variant node of `o`, storage `h` reaches, which the declaration does not name, so no caller ties it (R-ShapeStable clause 7). Unchecked, `*r` reads the payload after `o = None` (shape).
-//~ ERROR R-ShapeStable @9
-//~ ERROR R-HandOut @9
+// corpus.md §5.W.17 R-handout-read-declared-variant ❌ R-HandOut: a clause declared `-> &{d} Int` hands out a borrow into the `Some` payload of what `*h` holds, read out of `*h` (R-ShapeStable clause 6, R-HandOut clause 6; decision 6930)
+// The value reaches the variant node of `o`, storage `h` reaches, which the declaration does not name, so no caller ties it (R-ShapeStable clause 7); it is told as the undeclared borrow (decision 16756). Unchecked, `*r` reads the payload after `o = None` (shape).
+//~ ERROR R-HandOut @8
 //~ UNCHECKED violation shape
 struct OH: forget { o: &Option<Int> }
 effect Get { tail op get(h: &OH, d: &Int) -> &{d} Int; }

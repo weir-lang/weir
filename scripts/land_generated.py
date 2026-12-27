@@ -21,7 +21,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-COUNTED = {"docs/guarantees.md", "README.md", "CHANGELOG.md", "docs/roadmap.md", "playground/landing/index.html"}
+COUNTED = {"docs/guarantees.md", "README.md", "CHANGELOG.md", "docs/design.md", "docs/roadmap.md",
+           "playground/landing/index.html"}
 CORPUS = "docs/corpus.md"
 CLOSURES = "tests/cli/inline-hints.elab"
 FACTS = "src/stdlib/checked.txt"

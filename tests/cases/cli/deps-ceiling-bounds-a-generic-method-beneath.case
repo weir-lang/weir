@@ -1,0 +1,307 @@
+# A trait's method with type parameters is a function of the implementing type, a built-in one, a tuple or
+# std's as well as a package's own: a package beneath that writes it runs it wherever a depender has a
+# value of the type or can write its name (R-Ceiling clause 8). Each runs with no ceiling.
+-- file int/app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    token().shout(1)
+}
+-- file int/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file int/dep/token.weir
+use i::deep::{one};
+
+pub fn token() -> Int { one() }
+-- file int/dep/weir.pkg
+package d
+dep i path ../inner
+-- file int/inner/deep.weir
+pub trait Shout {
+    fn shout<T: forget>(&self, x: T) with Stdout;
+}
+
+impl Shout for Int {
+    fn shout<T: forget>(&self, _x: T) with Stdout { Stdout.write("GENERIC METHOD RAN\n") }
+}
+
+pub fn one() -> Int { 1 }
+-- file int/inner/weir.pkg
+package inner
+-- run cd int/inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd int/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd int/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:6:51: error[R-Ceiling]: `Int::shout` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+-- file int/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd int/app; weir run --format short main.weir
+-- out
+main
+GENERIC METHOD RAN
+outcome: value ()
+trace: 
+-- file tuple/app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    (token(), 2).shout(1)
+}
+-- file tuple/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file tuple/dep/token.weir
+use i::deep::{one};
+
+pub fn token() -> Int { one() }
+-- file tuple/dep/weir.pkg
+package d
+dep i path ../inner
+-- file tuple/inner/deep.weir
+pub trait Shout { fn shout<X: forget>(&self, x: X) with Stdout; }
+
+impl Shout for (Int, Int) { fn shout<X: forget>(&self, _x: X) with Stdout { Stdout.write("RAN\n") } }
+
+pub fn one() -> Int { 1 }
+-- file tuple/inner/weir.pkg
+package inner
+-- run cd tuple/inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd tuple/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd tuple/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:3:75: error[R-Ceiling]: `std::tuple::Tuple2::shout` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+-- file tuple/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd tuple/app; weir run --format short main.weir
+-- out
+main
+RAN
+outcome: value ()
+trace: 
+-- file option/app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    token().shout(1)
+}
+-- file option/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file option/dep/token.weir
+use i::deep::{one};
+
+pub fn token() -> Option<Int> { Some(one()) }
+-- file option/dep/weir.pkg
+package d
+dep i path ../inner
+-- file option/inner/deep.weir
+pub trait Shout {
+    fn shout<T: forget>(&self, x: T) with Stdout;
+}
+
+impl Shout for Option<Int> {
+    fn shout<T: forget>(&self, _x: T) with Stdout { Stdout.write("GENERIC METHOD RAN\n") }
+}
+
+pub fn one() -> Int { 1 }
+-- file option/inner/weir.pkg
+package inner
+-- run cd option/inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd option/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd option/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:6:51: error[R-Ceiling]: `Option::shout` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+-- file option/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd option/app; weir run --format short main.weir
+-- out
+main
+GENERIC METHOD RAN
+outcome: value ()
+trace: 
+-- file buf/app/main.weir
+use d::token::{token};
+
+fn main() with Alloc, Env {
+    let b = [0u8; 8];
+    let _ = Env.var(b"HOME", &mut b[..]);
+    token().peek(1)
+}
+-- file buf/app/weir.pkg
+package app
+dep d path ../dep with { Alloc }
+-- file buf/dep/token.weir
+use i::deep::{mk};
+use std::buf::{Buf};
+
+pub fn token() -> Buf<u8> with Alloc { mk() }
+-- file buf/dep/weir.pkg
+package d
+dep i path ../inner
+-- file buf/inner/deep.weir
+use std::buf::{Buf};
+
+pub trait Peek { fn peek<T: forget>(&self, x: T) with Env; }
+
+impl Peek for Buf<u8> {
+    fn peek<T: forget>(&self, _x: T) with Env {
+        let b = [0u8; 8];
+        if Env.var(b"LOUD", &mut b[..]) is Ok(8) { event("READ LOUD") }
+    }
+}
+
+pub fn mk() -> Buf<u8> with Alloc { Buf::new() }
+-- file buf/inner/weir.pkg
+package inner
+-- run cd buf/inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd buf/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd buf/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:6:47: error[R-Ceiling]: `Buf::peek` takes `Env`, outside the ceiling `with { Alloc }` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+-- file buf/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd buf/app; weir run --format short main.weir
+-- out
+outcome: value ()
+trace: 
+-- file holds/app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    token().shout(1)
+}
+-- file holds/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file holds/dep/token.weir
+use i::deep::{Token, one};
+
+pub fn token() -> Option<Token> { Some(one()) }
+-- file holds/dep/weir.pkg
+package d
+dep i path ../inner
+-- file holds/inner/deep.weir
+pub trait Shout { fn shout<X: forget>(&self, x: X) with Stdout; }
+
+pub struct Token { n: Int }
+
+impl Shout for Option<Token> { fn shout<X: forget>(&self, _x: X) with Stdout { Stdout.write("RAN\n") } }
+
+pub fn one() -> Token { Token { n: 1 } }
+-- file holds/inner/weir.pkg
+package inner
+-- run cd holds/inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd holds/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd holds/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:5:78: error[R-Ceiling]: `Option::shout` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+-- file holds/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd holds/app; weir run --format short main.weir
+-- out
+main
+RAN
+outcome: value ()
+trace: 
+-- file by-name/app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    let _ = token();
+    let _ = Int::load(1);
+    Int::boom();
+    Int::boom2()
+}
+-- file by-name/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file by-name/dep/token.weir
+use i::deep::{one};
+
+pub fn token() -> Int { one() }
+-- file by-name/dep/weir.pkg
+package d
+dep i path ../inner
+-- file by-name/inner/deep.weir
+pub trait Shout { fn load<T: forget>(x: T) -> Self with Stdout; }
+
+impl Shout for Int { fn load<T: forget>(_x: T) -> Self with Stdout { Stdout.write("LOADED\n"); 1 } }
+
+pub trait Fixed { fn id() -> Int; fn boom() with Stdout { Stdout.write("PROVIDED\n") } }
+
+impl Fixed for Int { fn id() -> Int { 1 } }
+
+pub trait Rowed { row E; fn id2() -> Int with Self::E; fn boom2() with Self::E, Stdout { let _ = Self::id2(); Stdout.write("PROVIDED\n") } }
+
+impl Rowed for Int { fn id2() -> Int { 1 } }
+
+pub fn one() -> Int { 1 }
+-- file by-name/inner/weir.pkg
+package inner
+-- run cd by-name/inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd by-name/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd by-name/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:3:68: error[R-Ceiling]: `Int::load` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+../dep/../inner/deep.weir:5:57: error[R-Ceiling]: `inner::deep::Fixed::boom` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+../dep/../inner/deep.weir:9:88: error[R-Ceiling]: `inner::deep::Rowed::boom2` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+-- file by-name/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd by-name/app; weir run --format short main.weir
+-- out
+main
+LOADED
+PROVIDED
+PROVIDED
+outcome: value ()
+trace: 

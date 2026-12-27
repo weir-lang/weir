@@ -295,8 +295,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         self.race(s, Acc::Write)?;
         let via = self.via.get();
+        let views = self.viewed_at(s);
         self.stamp_write(deeper.as_ref().unwrap_or(p))?;
-        let old = self.set_slot(s, Some(x)).expect("present");
+        let old = self.store_over(s, x, views).expect("present");
         // What the element now holds is read field by field through a borrow (decision 2281).
         self.via.set(via);
         self.held_access(s, Acc::Write)?;

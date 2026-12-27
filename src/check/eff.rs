@@ -1053,13 +1053,18 @@ pub(super) struct CapInfo {
     pub(super) loan_reach: Rc<BTreeMap<usize, Fact>>,
     /// The region storage its clauses may write when it is entered (perform, a call or `with`
     /// handed it), in the regions of the code that installed it: through handles in its state,
-    /// and its Δ_inst's. What a clause writes through its parameters each perform charges from
-    /// the op's declared parameter types, whatever the handler (R-Spawn clause 22). Empty for a
-    /// capability parameter: the code supplying it charges its state's writes at that call.
+    /// its Δ_inst's, and those of the backings of the owners its state holds. What a clause
+    /// writes through its parameters each perform charges from the op's declared parameter
+    /// types, whatever the handler (R-Spawn clause 22). Empty for a capability parameter: the
+    /// code supplying it charges its state's writes at that call.
     pub(super) puts: Rc<BTreeSet<Storage>>,
     /// Those of `puts` its handler's own code alone writes: its `with` judged them against the
     /// types of its ops' parameters (R-Spawn clause 25).
     pub(super) own_puts: Rc<BTreeSet<Storage>>,
+    /// The types of the values its fields hold, in the regions of the code that installed it:
+    /// its clauses may read what their handles name, which no node its state reaches says, and
+    /// write there. Empty for a capability parameter.
+    pub(super) fields: Rc<Vec<Ty>>,
     /// Why a handler instance's properties that come from its Δ_inst hold (R-Bound); `None`
     /// when they are its own.
     pub(super) why: Option<Rc<SigWhy>>,
@@ -1133,6 +1138,7 @@ impl CapInfo {
             loan_reach,
             puts: Rc::default(),
             own_puts: Rc::default(),
+            fields: Rc::default(),
             backs: Rc::default(),
             escapes: Rc::default(),
             inside: Rc::default(),
@@ -1169,6 +1175,7 @@ impl CapInfo {
             loan_reach,
             puts,
             own_puts,
+            fields,
             why,
             backs,
             escapes,
@@ -1192,6 +1199,7 @@ impl CapInfo {
             loan_reach: loan_reach.clone(),
             puts: puts.clone(),
             own_puts: own_puts.clone(),
+            fields: fields.clone(),
             why: why.clone(),
             backs: backs.clone(),
             escapes: escapes.clone(),

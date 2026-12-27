@@ -1,0 +1,59 @@
+# The function a `linear` struct names in `#[on_abort = f]` runs wherever an abort crosses a value of it,
+# though it is private: its row is bounded and committed (R-Ceiling clause 2).
+-- file app/main.weir
+use d::token::{finish, token};
+
+handler Stop for Throw<Int> {
+    fn throw(_e) {}
+}
+
+fn risky() with Throw<Int> {
+    throw(1)
+}
+
+fn main() with Stdout {
+    with Stop {
+        let t = token();
+        risky();
+        finish(t)
+    }
+}
+-- file app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file dep/weir.pkg
+package d
+-- file dep/token.weir
+#[on_abort = quit]
+pub struct Token: linear {
+    n: Int,
+}
+
+fn quit(t: Token) with Stdout {
+    Stdout.write("aborted\n");
+    let Token { n: _ } = t;
+}
+
+pub fn finish(t: Token) {
+    let Token { n: _ } = t;
+}
+
+pub fn token() -> Token {
+    Token { n: 1 }
+}
+-- run cd dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run grep -v '^#' dep/token.iface
+-- out
+
+fn quit__d__token[Stdout: Stdout](t: Token__d__token) -> Unit
+
+pub fn finish__d__token(t: Token__d__token) -> Unit
+
+pub fn token__d__token() -> Token__d__token
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:6:1: error[R-Ceiling]: `d::token::quit` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency

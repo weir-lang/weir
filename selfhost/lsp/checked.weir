@@ -25,7 +25,7 @@ use elab::worth::{Value, value, width};
 use front::{placed};
 use interp::comptime::{Outcome as Ran};
 use lsp::answer::{Changes, CodeAction, Diagnostic, Hover, Location, Markup, OneFileEdit, Related, Severity, Tag, TextEdit};
-use lsp::committed::{Publication, Publishing, committed};
+use lsp::committed::{Publication, Publishing, committed, exposed_of};
 use lsp::document::{Document, Documents, uri_of};
 use lsp::hints::{Hinted};
 use lsp::library::{Files, package};
@@ -271,7 +271,7 @@ fn check_of(doc: &Document, docs: &Mutex<Documents>, stop: &Stop, stands: &Stand
             };
             let (found, _, _) = of_core(
                 prog,
-                std,
+                &mut std,
                 &[false],
                 stop,
                 |p, lines| {
@@ -316,7 +316,7 @@ fn check_of(doc: &Document, docs: &Mutex<Documents>, stop: &Stop, stands: &Stand
         let library = rounds::library(&cx.hir.sources);
         let (found, items, came_to) = of_core(
             &mut prog,
-            heads,
+            &mut heads,
             &library,
             stop,
             |p, lines| {
@@ -337,8 +337,10 @@ fn check_of(doc: &Document, docs: &Mutex<Documents>, stop: &Stop, stands: &Stand
             let lacking: Buf<String> = Buf::new();
             let files = if whole { cx.hir.sources.count() } else { 1 };
             let broken = cx.broken();
+            let exposed = exposed_of(&mut cx);
             let of = &cx.hir.sources;
-            let differ = committed(doc, of, files, &prog, items, broken, &mut lacking);
+            let from = (&prog, &heads);
+            let differ = committed(doc, of, files, from, &exposed, items, broken, &mut lacking);
             reading::read(&mut cx, &prog, &mut differ);
             cx.faults.append(&mut differ);
             left_out.with_lock(|all| all.append(&mut lacking))
@@ -406,7 +408,7 @@ fn edits_move(all: &mut Buf<diag::Edit>, texts: &Sources) with Panic {
 // could go on. So `runs` handles that itself, as it locks what it runs in.
 fn of_core(
     prog: &mut Program,
-    std: Heads,
+    std: &mut Heads,
     library: &[Bool],
     stop: &Stop,
     runs: fn(&mut Program, &[u32]) -> Buf<(u32, Ran)> with Lose any, Refuse any,
@@ -427,7 +429,7 @@ fn of_core(
         with Without(left_out);
         with Every;
         with PanicIsFatal;
-        found = rounds::judged(prog, &mut std, library, |p, lines| runs(p, lines), |p, std, e| {
+        found = rounds::judged(prog, std, library, |p, lines| runs(p, lines), |p, std, e| {
             // Those of a round that is gone over again are not the last.
             published.items.clear();
             let judged = with Halts {

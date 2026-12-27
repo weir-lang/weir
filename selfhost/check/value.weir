@@ -12,7 +12,7 @@ use ast;
 use ast::{Block, Call, Expr, FactOp, MatchMode, Mutability, Stmt};
 use builtin::{Arith, Array, Bits, Convert, Op, View};
 use check::aim;
-use check::aim::{Aim, Held, Kept};
+use check::aim::{Aim, Held, Kept, Spot};
 use check::cx::{Bound, Cx, LocalId, Self_};
 use check::decl::{Fact, FactTerm, Fn, Item, Param, Shape};
 use check::decl;
@@ -20,6 +20,8 @@ use check::expr::{bare};
 use check::fact::{Atom, Facts, Range, Term, Value};
 use check::footprint::{Write};
 use check::origin::{is_local};
+use check::parts;
+use check::parts::{Visit, walk};
 use check::path::{SELF};
 use check::prove;
 use check::prove::{Taken};
@@ -77,6 +79,10 @@ pub struct Terms {
     pub ended: Buf<Aim>,
     // The same of the `break`s of each loop being judged, by how many closures and loops it is in.
     pub broke: Buf<(u32, usize, Aim)>,
+    // What the mutex is that the lock being judged locks, until its callback has it.
+    pub payload: Option<Buf<Aim>>,
+    // Where the callback being judged of a lock wrote, by the integer field written where it is one.
+    pub struck: Option<Buf<(Spot, Option<Name>)>>,
 }
 
 // A write, by the last field of the place where it is one.
@@ -88,6 +94,9 @@ pub enum Wrote: forget copy {
     // Whatever a handle may reach, by code that is not told: not known to write there, so what is
     // handed a closure that runs it is not either.
     Hidden,
+    // The same, by the clauses of an owner's backing that is not in view: whoever has that answers for it
+    // where such a closure is handed on (docs/core.md R-Owner clause 14).
+    Backed,
     // None yet: a closure was made that writes behind a handle, which what is handed the one around it
     // may run.
     Made,
@@ -110,6 +119,8 @@ impl Terms {
             later: Buf::new(),
             ended: Buf::new(),
             broke: Buf::new(),
+            payload: None,
+            struck: None,
         }
     }
 }
@@ -197,6 +208,14 @@ impl Truths {
     // Adds what fields of `self` hold in `o`.
     pub fn stored(&mut self, o: &Truths) with Alloc {
         for h in &o.aims { if h.by == SELF && !self.aims.contains(h) { self.aims.push(*h) } }
+    }
+
+    // Adds what those of the first `n` locals hold in `o`, a body that ran.
+    pub fn gained(&mut self, o: &Truths, n: usize) with Alloc {
+        let kept = |l: LocalId| !is_local(l) || usize::from(l.0) < n;
+        for h in &o.aims {
+            if kept(h.by) && kept(h.aim.to.root) && !self.aims.contains(h) { self.aims.push(*h) }
+        }
     }
 
     // Adds the aims `hs`; whether one is new.
@@ -450,7 +469,7 @@ pub fn reaches(cx: &mut Cx, w: Wrote, but: Option<Term>) with Alloc, Panic {
         let (f, met) = match w {
             Wrote::Made => return,
             Wrote::Under(l, f) => (f, q.root == l),
-            Wrote::Behind(_) | Wrote::Hidden => {
+            Wrote::Behind(_) | Wrote::Hidden | Wrote::Backed => {
                 let of = cx.types.stripped(cx.local_of(q.root).ty);
                 let f = if let Wrote::Behind(f) = w { f } else { None };
                 (f, !may_vary(cx, of, 0) || aim::is_shared(cx, q.root, 0))
@@ -784,10 +803,28 @@ pub fn root(e: &Expr) -> &Expr {
     }
 }
 
-// The tail of a block whose statements bind literals alone.
+handler Named(n: &String, mut found: &mut Bool) for Visit {
+    fallible fn part(p, _line, _depth) {
+        if let parts::Part::Expr(Expr::Var(x)) = p { if *x == *self.n { *self.found = true } }
+    }
+}
+
+// Whether `e` names `n`.
+fn reads(e: &Expr, n: &String) -> Bool {
+    let found = false;
+    {
+        with Named(n, &mut found);
+        walk(parts::Part::Expr(e), 0, 0)
+    };
+    found
+}
+
+// The tail of a block whose statements bind literals alone, none of them to a name that it may read: that
+// is no name of the code around the block.
 pub fn tail(b: &Block) -> Option<&{b} Expr> {
     for s in &b.stmts {
         let Stmt::Let(l) = s else { return None };
+        if let Some(t) = &b.tail && reads(t, &l.name) { return None };
         if !is_literal(&l.init) { return None }
     };
     if let Some(e) = &b.tail { Some(&**e) } else { None }

@@ -5,8 +5,9 @@
 // has them, in the local. While nothing borrows inside it an object goes along with the value that is
 // moved; once something does (`lent`) it stays where it is, its contents leave it, and what named it
 // finds it ended (interp::own). So a borrow is an object and a slot, and whether it still names
-// what it did is one look at the object. An array alone goes along whole, since raw pointers and
-// views lead to its elements by address (`Gone`).
+// what it did is one look at the object. An array alone goes along whole when its value is moved,
+// since raw pointers and views lead to its elements by address (`Gone`); one stored over a borrowed
+// array gives it its elements (interp::own `exchanged`).
 use std::buf::{Buf};
 use std::clone::{Clone};
 use std::cmp::{DeriveEq, Eq};
@@ -133,12 +134,11 @@ pub struct Obj: forget copy {
     pub placed: Option<LeaseId>,
 }
 
-// An array stays the storage it is wherever it goes, as an address in it says, while a borrow that
-// names a place in it stays with the place: one from before `at` finds `to` there, or nothing, which
+// An array that is moved stays the storage it is wherever it goes, as an address in it says, while a
+// borrow that names a place in it stays with the place: one from before `at` finds nothing there, which
 // breaks what `why` does.
 pub struct Gone: forget copy {
     pub at: u32,
-    pub to: Option<ObjId>,
     pub why: End,
 }
 
@@ -765,33 +765,23 @@ impl Memory {
         }
     }
 
-    // Array `o` left its place just now, and what it holds in place with it: `to` is there instead.
-    pub fn go(&mut self, o: ObjId, to: Option<ObjId>, why: End) with Alloc, Panic {
+    // Array `o` left its place just now, and what it holds in place with it.
+    pub fn go(&mut self, o: ObjId, why: End) with Alloc, Panic {
         self.objs.at_mut(o).went = true;
-        self.gone.insert(o, Gone { at: self.clock, to, why });
+        self.gone.insert(o, Gone { at: self.clock, why });
         if !(self.obj(o).store is Store::Slots) { return };
         for slot in 0..self.used(o) {
-            let Value::Obj(x) = self.get(o.at(slot)) else { continue };
-            let y = match self.get((to ?? o).at(slot)) {
-                Value::Obj(y) if to.is_some() => Some(y),
-                _ => None,
-            };
-            self.go(x, y, why)
+            if let Value::Obj(x) = self.get(o.at(slot)) { self.go(x, why) }
         }
     }
 
-    // Where a borrow made at `epoch` of the place that slot `a` was in leads now.
-    pub fn led(&self, a: At, epoch: u32) -> At with Stepping {
-        let a = a;
-        while self.obj(a.obj).went {
-            let Some(&g) = self.gone.get(a.obj) else { break };
-            if g.at <= epoch { break };
-            a.obj = g.to ?? {
-                if g.why is Scope { self.dropped(a.obj) };
-                self.missed(a.obj, g.why)
-            }
-        };
-        a
+    // Refuses a borrow made at `epoch` of what was then in the place of `o`, an array that left it since.
+    pub fn stayed(&self, o: ObjId, epoch: u32) with Stepping {
+        if !self.obj(o).went { return };
+        let Some(&g) = self.gone.get(o) else { return };
+        if g.at <= epoch { return };
+        if g.why is Scope { self.dropped(o) };
+        self.missed(o, g.why)
     }
 
     // Refuses `by`, which goes by an address into `o`, over since.

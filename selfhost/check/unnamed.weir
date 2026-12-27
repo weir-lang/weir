@@ -8,11 +8,12 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use ast::{Mutability};
+use check::carry::{carries};
 use check::cx::{Cx, LocalId, Self_, Source};
 use check::decl::{CapParam, Handler, Held, Op, Param};
 use check::holds::{may_be};
 use check::kind::{MOST, parts_of};
-use check::nodes::{Node, Nodes, Origin};
+use check::nodes::{Node, Nodes, Origin, own_region, type_of};
 use check::origin;
 use check::origin::{Act, Callee, InstId, Loan, Makers, NONE, Trace, ValId};
 use check::path::{SELF};
@@ -53,6 +54,8 @@ struct Handed {
     ty: TyId,
     // Whether the code runs it on its own thread alone: a callback that is not `portable`.
     quiet: Bool,
+    // What is written inside such a one all the same, by the capabilities that the code gives it.
+    inside: Buf<Storage>,
     behind: Behind,
 }
 
@@ -79,17 +82,120 @@ pub fn named(cx: &mut Cx, t: TyId) -> Buf<Storage> with Alloc, Panic {
 
 // The storage that `v` reaches, by its type and by what it borrows.
 pub fn led_to(cx: &mut Cx, s: &Nodes, v: ValId) -> Buf<Storage> with Alloc, Panic {
-    let out = reached(cx, s, Node::Val(v), None);
+    let out = reached(cx, s, Node::Val(v), None, &Buf::new());
     let t = cx.here.trace.val(v).0;
     storage(cx, t, See::Reaches, &mut out);
     out
+}
+
+// The storage that a value of type `t` reaches, and what it shows of it.
+pub fn led_by(cx: &mut Cx, t: TyId) -> Buf<Storage> with Alloc, Panic {
+    let out: Buf<Storage> = Buf::new();
+    storage(cx, t, See::Reaches, &mut out);
+    out
+}
+
+pub fn shown(cx: &mut Cx, t: TyId) -> Buf<Storage> with Alloc, Panic {
+    let out: Buf<Storage> = Buf::new();
+    storage(cx, t, See::Shows, &mut out);
+    out
+}
+
+// The storage that `n` reaches through none of `past`: by what it borrows, and by the handles in the state
+// of each instance among that.
+pub fn led_past(cx: &mut Cx, s: &Nodes, n: Node, past: &Buf<Node>) -> Buf<Storage> with
+    Alloc,
+    Panic,
+{
+    let out = reached(cx, s, n, None, past);
+    let held: Buf<TyId> = Buf::new();
+    if let Inst(i) | State(i) = n { made_of(cx, i, &mut held) };
+    for &o in &s.reach_but(cx, n, past) {
+        if let Inst(i) | State(i) = o.node { made_of(cx, i, &mut held) }
+    };
+    for &t in &held { for &w in &named(cx, t) { adds(&mut out, w) } };
+    out
+}
+
+// The storage that the state of instance `d`, which is supplied here, reaches through none of `past`.
+fn led_of(cx: &mut Cx, s: &Nodes, d: InstId, past: &Buf<Node>) -> Buf<Storage> with Alloc, Panic {
+    if !(cx.here.trace.insts[d.0].from is Source::Installed(_)) { return Buf::new() };
+    let out = led_past(cx, s, Node::Inst(d), past);
+    for r in 0..cx.here.trace.rows.len() {
+        let Act::Installs(i, vs) = cx.here.trace.rows[r].act else { continue };
+        if i != d { continue };
+        for k in 0..vs.count() {
+            let v = rows(&cx.here.trace.lists, vs)[k];
+            for &w in &sources(cx, v) { lender(cx, w, None, &mut out) }
+        }
+    };
+    if opens(cx, s, d) {
+        for l in &cx.locals {
+            let Some(r) = l.region else { continue };
+            if !(cx.ty(l.ty) is Ty::Borrow(_, _)) { adds(&mut out, Storage::Of(r)) }
+        }
+    };
+    out
+}
+
+// The storage that instance `d`, which is supplied here, may have the code meet that is handed it: what the
+// parts of its effect name, and all that its state reaches where one of them hides a borrow, or a clause
+// runs code that it is handed (clauses 25 and 27). A perform hands it whole to its own clause.
+pub fn hands_of(
+    cx: &mut Cx,
+    s: &Nodes,
+    d: InstId,
+    performs: Bool,
+    past: &Buf<Node>,
+) -> Buf<Storage> with Alloc, Panic {
+    let all = led_of(cx, s, d, past);
+    if performs || all.is_empty() { return all };
+    let at = cx.here.trace.insts[d.0];
+    let of = at.of ?? return all;
+    let c = CapTy { effect: of.effect, args: of.args, region: at.serves, bound: NO_BOUND };
+    let out: Buf<Storage> = Buf::new();
+    for &t in &offers(cx, c, true) {
+        storage(cx, t, See::Shows, &mut out);
+        if !(hides(cx, t, &Inst::new()) is Hides::Nothing) { for &w in &all { adds(&mut out, w) } }
+    };
+    out
+}
+
+// Whether code that is handed a value of type `t` may run, by it, code that its supplier wrote: a callback,
+// or the backing of an owner. The body of a box writes no storage that another value reaches (R-Dyn clause
+// 3).
+pub fn runs_in(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let c = carries(cx, t);
+    cx.ty(t) is Ty::Fn(_) || c.held || c.owned
+}
+
+// Whether `t` is a borrow of a value that borrows by the owners in it alone.
+pub fn lends_owner(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let Ty::Borrow(_, u) = cx.ty(t) else { return false };
+    !lends(cx, u) && any(cx, u, |x| x is Ty::Owner(_, _, _))
+}
+
+// Adds the types of what is at `n`: of a box, those of what it captured, where that is known here.
+pub fn made(cx: &mut Cx, n: Node, out: &mut Buf<TyId>) with Alloc, Panic {
+    match n {
+        Local(l) => {
+            let t = cx.local_of(l).ty;
+            if cx.ty(t) is Ty::Dyn(_, _, _, _) && captured(cx, l, out) { return };
+            out.push(t)
+        },
+        Val(v) => if v != NONE { out.push(cx.here.trace.val(v).0) },
+        // What it holds by value its caller judged.
+        Behind(l) => borrows(cx, cx.local_of(l).ty, out),
+        Own | Fields => out.extend_from_slice(&stated(cx)),
+        _ => (),
+    }
 }
 
 // The storage that the borrows `v` holds may point into.
 pub fn lent_from(cx: &mut Cx, s: &Nodes, v: ValId) -> Buf<Storage> with Alloc, Panic {
     let t = cx.here.trace.val(v).0;
     let to = pointees(cx, t);
-    reached(cx, s, Node::Val(v), to)
+    reached(cx, s, Node::Val(v), to, &Buf::new())
 }
 
 // What `w`, of a signature, is at the use of it by `i`.
@@ -107,13 +213,15 @@ fn at(cx: &mut Cx, w: Storage, i: &Inst, see: See) -> Buf<Storage> with Alloc, P
 }
 
 // The storage of `writes` that a use of code hands it unnamed, and what it is here: of the parameters
-// `ps` given `args`, and the capabilities `caps` given `given`, at `i`.
+// `ps` given `args.0`, and the capabilities `caps.0` given `caps.1`, at `i`. `args.1`: what the
+// capabilities that the code gives a parameter's callback write, which meets what that captured (clause
+// 26).
 pub fn handed(
     cx: &mut Cx,
     s: &Nodes,
     writes: &[Storage],
     ps: &[Param],
-    args: &[ValId],
+    args: (&[ValId], &[(u32, Storage)]),
     caps: (&[CapParam], &[InstId]),
     i: &Inst,
 ) -> Option<(Storage, Storage)> with Alloc, Panic {
@@ -124,7 +232,11 @@ pub fn handed(
     };
     if there.is_empty() { return None };
     let all: Buf<Handed> = Buf::new();
-    for p in ps, &v in args { all.push(argument(cx, *p, v, i)) };
+    for p in ps, &v in args.0, j in 0u32.. {
+        let inside: Buf<Storage> = Buf::new();
+        for g in args.1 { if g.0 == j { inside.push(g.1) } };
+        all.push(argument(cx, *p, v, inside, i))
+    };
     given(cx, s, caps, &mut all);
     for (w, is) in &there {
         if let Some(x) = meets(cx, s, *w, is, &mut all, i) { return Some((*w, x)) }
@@ -150,13 +262,13 @@ pub fn installed(
     let all: Buf<Handed> = Buf::new();
     let held: Buf<Storage> = Buf::new();
     for p in &ps, &v in args {
-        all.push(argument(cx, *p, v, i));
+        all.push(argument(cx, *p, v, Buf::new(), i));
         storage(cx, p.ty, See::Reaches, &mut held)
     };
     let fields = all.len();
     given(cx, s, (&caps[..], given_), &mut all);
     for &ty in &taken(cx, h) {
-        all.push(Handed { ty, quiet: false, behind: Behind::All(Buf::new()) })
+        all.push(Handed { ty, quiet: false, inside: Buf::new(), behind: Behind::All(Buf::new()) })
     };
     for (w, is) in writes {
         // What a field names its code reaches by `self`, and one given no capability starts no task.
@@ -224,19 +336,22 @@ pub fn hands(cx: &mut Cx, c: CapTy) -> Buf<Storage> with Alloc, Panic {
     Buf::from_slice(cx.holds.hands.rows(l))
 }
 
-fn argument(cx: &mut Cx, p: Param, v: ValId, i: &Inst) -> Handed with Alloc, Panic {
+fn argument(cx: &mut Cx, p: Param, v: ValId, inside: Buf<Storage>, i: &Inst) -> Handed with
+    Alloc,
+    Panic,
+{
     let quiet = if let Ty::Fn(f) = cx.ty(p.ty) {
         p.held is Held::No && !cx.types.fn_of(f).portable
     } else {
         false
     };
-    let behind = if v == NONE || quiet {
+    let behind = if v == NONE || quiet && inside.is_empty() {
         Behind::All(Buf::new())
     } else {
         let to = cx.types.at(p.ty, i);
         Behind::Of(v, pointees(cx, to))
     };
-    Handed { ty: p.ty, quiet, behind }
+    Handed { ty: p.ty, quiet, inside, behind }
 }
 
 // Adds what the instances `given` for `caps` may hand out by their ops, of what their state reaches.
@@ -246,31 +361,20 @@ fn given(cx: &mut Cx, s: &Nodes, caps: (&[CapParam], &[InstId]), out: &mut Buf<H
 {
     for c in caps.0, &d in caps.1 {
         if !(cx.here.trace.insts[d.0].from is Source::Installed(_)) { continue };
-        let behind = reached(cx, s, Node::Inst(d), None);
-        for r in 0..cx.here.trace.rows.len() {
-            let Act::Installs(i, vs) = cx.here.trace.rows[r].act else { continue };
-            if i != d { continue };
-            for k in 0..vs.count() {
-                let v = rows(&cx.here.trace.lists, vs)[k];
-                for &w in &sources(cx, v) { lender(cx, w, None, &mut behind) }
-            }
-        };
-        if opens(cx, s, d) {
-            for l in &cx.locals {
-                let Some(r) = l.region else { continue };
-                if !(cx.ty(l.ty) is Ty::Borrow(_, _)) { adds(&mut behind, Storage::Of(r)) }
-            }
-        };
+        let behind = led_of(cx, s, d, &Buf::new());
         if behind.is_empty() { continue };
         for &ty in &offers(cx, c.ty ?? continue, true) {
-            out.push(Handed { ty, quiet: false, behind: Behind::All(behind.clone()) })
+            let behind = Behind::All(behind.clone());
+            out.push(Handed { ty, quiet: false, inside: Buf::new(), behind })
         }
     }
 }
 
 // The parts of `c`'s ops by which its clauses hand on what they hold: a result, what they may store
 // through what they are lent, and what they pass the code they are given. A parameter typed by a type
-// parameter is one where `opaque` alone: what is stored behind such a value, its type names already.
+// parameter is one where `opaque` alone: what is stored behind such a value, its type names already. There
+// too is each parameter by which a clause runs code, since it may use whatever its state reaches around
+// that (clause 27); one that is `held` it makes a task alone.
 fn offers(cx: &mut Cx, c: CapTy, opaque: Bool) -> Buf<TyId> with Alloc, Panic {
     let out: Buf<TyId> = Buf::new();
     let ops: Buf<Op> = Buf::new();
@@ -282,7 +386,12 @@ fn offers(cx: &mut Cx, c: CapTy, opaque: Bool) -> Buf<TyId> with Alloc, Panic {
     for o in &ops {
         out.push(cx.types.at(o.ret, &i));
         for k in 0..o.params.count() {
-            let t = cx.types.at(rows(&cx.prog.params, o.params)[k].ty, &i);
+            let p = rows(&cx.prog.params, o.params)[k];
+            let t = cx.types.at(p.ty, &i);
+            if opaque && p.held is Held::No && runs_in(cx, t) {
+                let whole = cx.ty(t) is Ty::Fn(_);
+                out.push(if whole { t } else { cx.types.of(Ty::Borrow(Mutability::Shared, t)) })
+            };
             if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) {
                 out.push(u)
             } else {
@@ -331,7 +440,7 @@ fn meets(
             for &x in &p.names {
                 for &y in &at(cx, x, i, See::Reaches) { if is.contains(&y) { return Some(y) } }
             };
-            if h.quiet { continue };
+            if h.quiet && !h.inside.contains(&w) { continue };
             match hides(cx, p.ty, i) {
                 Nothing => (),
                 Regions => if hidden is Hides::Nothing { hidden = Hides::Regions },
@@ -340,7 +449,9 @@ fn meets(
         };
         if hidden is Hides::Nothing { continue };
         let of = if let Behind::Of(v, to) = &h.behind { Some((*v, *to)) } else { None };
-        if let Some((v, to)) = of { h.behind = Behind::All(reached(cx, s, Node::Val(v), to)) };
+        if let Some((v, to)) = of {
+            h.behind = Behind::All(reached(cx, s, Node::Val(v), to, &Buf::new()))
+        };
         let Behind::All(behind) = &h.behind else { continue };
         for &x in behind {
             let counts = match hidden {
@@ -419,7 +530,7 @@ fn parameters(cx: &Cx, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
 }
 
 // Whether a value of type `t` holds a borrow, or code, that its type shows.
-fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+pub fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     any(cx, t, |u| {
         u is Ty::Borrow(_, _) | Ty::Fn(_) | Ty::Dyn(_, _, true, _) | Ty::Slots(_, _) | Ty::NewSlots
     })
@@ -525,7 +636,7 @@ fn pointees_in(cx: &mut Cx, t: TyId) -> Option<Buf<TyId>> with Alloc, Panic {
 }
 
 // Whether an allocation of type `t` may hold, in place, one of the types `to`.
-fn holds(cx: &mut Cx, t: TyId, to: &Buf<TyId>) -> Bool with Alloc, Panic {
+pub fn holds(cx: &mut Cx, t: TyId, to: &Buf<TyId>) -> Bool with Alloc, Panic {
     let (left, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
     left.push(t);
     while let Some(t) = left.pop() {
@@ -548,23 +659,23 @@ fn holds(cx: &mut Cx, t: TyId, to: &Buf<TyId>) -> Bool with Alloc, Panic {
     false
 }
 
-// The storage that `n` reaches by what it borrows, where its borrows may point to one of the types `to`;
-// `None`: to anything.
-fn reached(cx: &mut Cx, s: &Nodes, n: Node, to: Option<List<TyId>>) -> Buf<Storage> with
-    Alloc,
-    Panic,
-{
+// The storage that `n` reaches by what it borrows, through none of `past`, where its borrows may point to
+// one of the types `to`; `None`: to anything.
+fn reached(
+    cx: &mut Cx,
+    s: &Nodes,
+    n: Node,
+    to: Option<List<TyId>>,
+    past: &Buf<Node>,
+) -> Buf<Storage> with Alloc, Panic {
     let out: Buf<Storage> = Buf::new();
     let sole: Option<Origin> = None;
+    if !(n is Node::Inst(_) | Node::State(_)) { lent_by(cx, s, n, &mut out) };
     if let Node::Val(v) = n {
         for &w in &sources(cx, v) { lender(cx, w, to, &mut out) };
-        for &o in &s.of(n) {
-            let Node::Region(r) = o.node else { continue };
-            if o.own && o.ended.is_none() { adds(&mut out, Storage::Of(r)) }
-        };
         sole = place(cx, s, v)
     };
-    for &o in &s.reach(cx, n) {
+    for &o in &s.reach_but(cx, n, past) {
         if o.ended.is_some() { continue };
         if let Some(p) = sole {
             if p.node == o.node {
@@ -575,7 +686,10 @@ fn reached(cx: &mut Cx, s: &Nodes, n: Node, to: Option<List<TyId>>) -> Buf<Stora
             if leads(o.node, p.node) { continue }
         };
         match o.node {
-            Local(l) => paired(cx, cx.local_of(l).ty, to, &mut out),
+            Local(l) => {
+                paired(cx, cx.local_of(l).ty, to, &mut out);
+                lent_by(cx, s, o.node, &mut out)
+            },
             Val(v) => if v != NONE { paired(cx, cx.here.trace.val(v).0, to, &mut out) },
             // What it holds by value its caller judged.
             Behind(l) => {
@@ -584,10 +698,23 @@ fn reached(cx: &mut Cx, s: &Nodes, n: Node, to: Option<List<TyId>>) -> Buf<Stora
                 for &t in &held { paired(cx, t, to, &mut out) }
             },
             Own | Fields => for &t in &stated(cx) { storage(cx, t, See::Reaches, &mut out) },
+            // What lies there.
+            Region(_) => lent_by(cx, s, o.node, &mut out),
             _ => (),
         }
     };
     out
+}
+
+// Adds the regions that what `n` holds borrows storage of, and what lies in the storage that it owns.
+fn lent_by(cx: &Cx, s: &Nodes, n: Node, out: &mut Buf<Storage>) with Alloc, Panic {
+    if let Some(r) = type_of(cx, n).and_then(|t| own_region(cx, t)) {
+        lent_by(cx, s, Node::Region(r), out)
+    };
+    for &o in &s.of(n) {
+        let Node::Region(r) = o.node else { continue };
+        if o.own && o.ended.is_none() { adds(out, Storage::Of(r)) }
+    }
 }
 
 // The one place that `v` may borrow, where it is a value that a clause reads by its place: of a type
@@ -660,6 +787,19 @@ fn sources(cx: &mut Cx, v: ValId) -> Buf<ValId> with Alloc, Panic {
         }
     };
     out
+}
+
+// Adds the types of what the box in `l` captured; whether it is one that is made here.
+fn captured(cx: &mut Cx, l: LocalId, out: &mut Buf<TyId>) -> Bool with Alloc, Panic {
+    origin::made_by(cx);
+    let t = &cx.here.trace;
+    let Some(made) = &cx.here.made else { return false };
+    let v = given_to(t, made, l) ?? return false;
+    for &(_, r) in made.of(v) {
+        let Act::Reads(_, p) = t.rows[usize::from(r)].act else { return false };
+        out.push(cx.local_of(p.root).ty)
+    };
+    true
 }
 
 // Whether `v` is made of what the handler's own state holds.
@@ -759,7 +899,7 @@ fn stated(cx: &Cx) -> Buf<TyId> with Alloc, Panic {
 }
 
 // The types of the fields that instance `i` was made of.
-fn made_of(cx: &Cx, i: InstId, out: &mut Buf<TyId>) with Alloc, Panic {
+pub fn made_of(cx: &Cx, i: InstId, out: &mut Buf<TyId>) with Alloc, Panic {
     let t = &cx.here.trace;
     for r in &t.rows {
         let Act::Installs(j, vs) = r.act else { continue };

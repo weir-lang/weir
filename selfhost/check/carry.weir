@@ -362,8 +362,14 @@ pub fn holds(cx: &mut Cx, l: LocalId, n: NodeId) with Alloc, Panic {
     let m = c.fresh(t);
     c.flow(n, m);
     // What is stored through it is stored where it points.
-    if cx.ty(t) is Ty::Borrow(Mutability::Mut, _) { cx.row.carry.flow(m, n) };
+    if stores_through(cx, t) { cx.row.carry.flow(m, n) };
     cx.row.carry.holders.push((Holder::Local(l), m))
+}
+
+// Whether what `t`, a borrow, leads to is stored through it: an owner is given values by any borrow of it.
+fn stores_through(cx: &mut Cx, t: TyId) -> Bool with Panic {
+    let Ty::Borrow(m, u) = cx.ty(t) else { return false };
+    m is Mutability::Mut || cx.ty(u) is Ty::Owner(_, _, _)
 }
 
 // Local `l`, a closure's own, holds what it moved out of `from`.
@@ -408,7 +414,7 @@ pub fn installs(cx: &mut Cx, c: CapId, on: &[NodeId]) with Alloc, Panic {
 // the second is stored in `p`.
 pub fn lent(cx: &mut Cx, m: Mutability, p: &Expr, t: TyId) with Alloc, Panic {
     let n = if carries(cx, t).any() { at(cx, p) } else { NOTHING };
-    if n != NOTHING && m is Mutability::Mut {
+    if n != NOTHING && (m is Mutability::Mut || cx.ty(t) is Ty::Owner(_, _, _)) {
         let u = cx.types.borrow(m, t);
         let c = &mut cx.row.carry;
         let b = c.fresh(u);
@@ -500,6 +506,11 @@ fn enters(cx: &mut Cx, n: NodeId, r: Role, line: u32) with Alloc, Panic {
 pub fn drops(cx: &mut Cx, l: LocalId, line: u32) with Alloc, Panic {
     if !carries(cx, cx.local_of(l).ty).dropped { return };
     if let Some(n) = cx.row.carry.find(Holder::Local(l)) { enters(cx, n, Role::Free, line) }
+}
+
+// Nothing takes the value made last, of type `t`, which ends at `line`.
+pub fn loses(cx: &mut Cx, t: TyId, line: u32) with Alloc, Panic {
+    if !cx.here.dead && carries(cx, t).dropped { enters(cx, cx.row.carry.top(), Role::Free, line) }
 }
 
 // `e`, of type `t`, was made of the values since `from`, and is there instead.

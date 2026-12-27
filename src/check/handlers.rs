@@ -475,6 +475,7 @@ impl Clauses<'_> {
             fields: self.fields.clone(),
             allocator: false,
             held: Vec::new(),
+            limits: Rc::default(),
             lent: None,
             cross: h.attrs.dispatch == Dispatch::Cross,
             finally: true,
@@ -1041,7 +1042,8 @@ impl<'p> Checker<'p> {
             rparams: &rparams,
             wanted: &[],
             settle: false,
-            perform: false,
+            perform: None,
+            apart: &[],
         };
         let footed = (&fpts[..], &[][..], &[][..]);
         let types = (ArgTypes::Deferred, seed);
@@ -1245,7 +1247,29 @@ impl<'p> Checker<'p> {
             }
         }
         info.backs = Rc::new(backs);
-        let fin_backs = state_backs(self, ctx, facts.fin_marks.backed_owners());
+        let fin_used = facts.fin_marks.backed_owners();
+        // It writes what those clauses write, as an instance writes what its Δ_inst's do
+        // (R-Spawn clauses 13, 26): its own clauses see none of it (`CapInfo::own_puts`).
+        let state_puts = |ctx: &Ctx, used: &dyn Fn(usize) -> bool| -> BTreeSet<Storage> {
+            // Past a wrong count (W-Arity) an argument has no field.
+            (ctor_args.origins.iter().take(fpts.len()).enumerate())
+                .filter(|(i, _)| used(*i))
+                .flat_map(|(_, o)| ctx.backings(flow, o))
+                .flat_map(|b| b.reached_puts().cloned())
+                .collect()
+        };
+        let runs = |i: usize| {
+            // One given past the fields is W-Arity's to refuse.
+            let table = fpts.get(i).is_some_and(|t| matches!(t, Ty::Slots(..)));
+            used.contains(&i) || lent_owners.contains(&i) || table
+        };
+        let clause_puts = state_puts(ctx, &runs);
+        let fin_owner_puts = state_puts(ctx, &|i| fin_used.contains(&i));
+        if !clause_puts.is_empty() {
+            Rc::make_mut(&mut info.puts).extend(clause_puts);
+        }
+        info.fields = Rc::new(ctor_args.tys.clone());
+        let fin_backs = state_backs(self, ctx, fin_used);
         // What its code runs through the values its state holds is the instance's as its
         // Δ_inst is (R-BoundSupply clause 2): the backings of the owners its clauses use or its
         // ops lend and the backing of its `Slots` table, in which the table's slot array and
@@ -1643,6 +1667,7 @@ impl<'p> Checker<'p> {
         // suspending clause runs after its `resume`, at the end of the body, what its op's
         // arguments brought it included (R-Spawn).
         let mut exit_puts = fin_puts;
+        exit_puts.extend(fin_owner_puts);
         if h.finally.is_some() {
             exit_puts.extend(glue_puts);
             // What it performs on, or supplies to other code, writes there as at any perform.
@@ -1795,6 +1820,9 @@ impl<'p> Checker<'p> {
         }
         eff.join_here(fin);
         eff.join(exit_eff);
+        // A callback parameter a clause runs is no parameter of this code: its closure is a
+        // perform's inside this `with`, which charged it there.
+        esc.calls.clear();
         eff.join_here(esc);
         // Where a clause's value may be the `with`'s, a `fn` value names no one code (W-FnValue).
         if matches!(hi.answer, Answer::Fixed(Ty::Fn(_), _)) {
@@ -3348,7 +3376,7 @@ impl<'p> Checker<'p> {
         let Ty::Named(n, _, args) = ty else {
             return Vec::new();
         };
-        if !seen.insert(ty.to_string()) {
+        if !seen.insert(self.idx.once(ty).to_string()) {
             return Vec::new();
         }
         self.idx.fields_at(n, args).unwrap_or_default()
@@ -3634,8 +3662,7 @@ impl<'p> Checker<'p> {
                 Kind::Fallible => c.abort_ty,
                 Kind::Raise | Kind::Linear | Kind::Once => Some(c.ty),
             };
-            let concrete = |t: &Ty| !matches!(t, Ty::Never | Ty::Error | Ty::Answer(_));
-            fixed = (ty.filter(concrete).map(|t| (t, cl.span)))
+            fixed = (ty.filter(fixes_answer).map(|t| (t, cl.span)))
                 .or_else(|| self.answer_hint.clone().flatten());
             if fixed.is_some() {
                 break;
@@ -3697,6 +3724,41 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// The type of a clause's parameter, written `written`, where its op declares `declared`: the
+    /// op's limits and `portable` on each `fn` type in it, which are all a perform holds what it
+    /// passes to (R-Conform clause 9). What the clause writes of either that the op does not
+    /// declare goes to `undeclared`, with what the op declares there.
+    fn op_param_ty(
+        &self,
+        written: &Ty,
+        declared: &Ty,
+        undeclared: &mut Vec<(String, String)>,
+    ) -> Ty {
+        if written == declared || !written.same_head_up_to_regions(declared) {
+            return written.clone();
+        }
+        let args: Vec<Ty> = (written.args().zip(declared.args()))
+            .map(|((_, w), (_, d))| self.op_param_ty(w, d, undeclared))
+            .collect();
+        let mut ty = written.with_args(args);
+        if let (Ty::Fn(w), Ty::Fn(d)) = (&mut ty, declared) {
+            let bound = |l: &BoundExpr| self.idx.resolve_bound(l);
+            if let Some(l) = &w.limit
+                && d.limit.as_ref().map(bound) != Some(bound(l))
+            {
+                let declares = (d.limit.as_ref())
+                    .map_or_else(|| "no limit".into(), |l| format!("`within {l}`"));
+                undeclared.push((format!("within {l}"), declares));
+            }
+            if w.portable && !d.portable {
+                undeclared.push(("portable".into(), "it not `portable`".into()));
+            }
+            w.limit.clone_from(&d.limit);
+            w.portable = d.portable;
+        }
+        ty
+    }
+
     /// Checks clause `cl` at a `with`. `own` is its effect without what the bodies it resumes
     /// do, from the silent check (`None` when this is that check); it stands in for the body's
     /// effect only where that holds a resumed body's edges.
@@ -3753,6 +3815,12 @@ impl<'p> Checker<'p> {
                         .and_then(|g| op.params.iter().position(|q| q.name == *g))
                         .and_then(|i| cl.params.get(i));
                     (p.name.clone(), g.map(|q| q.name.clone()))
+                })
+                .collect(),
+            limits: (cl.params.iter().zip(&op.params))
+                .filter_map(|(p, d)| match &d.ty {
+                    Ty::Fn(f) => Some((p.name.clone(), self.idx.resolve_bound(f.limit.as_ref()?))),
+                    _ => None,
                 })
                 .collect(),
             lent: (cl.params.first())
@@ -3840,6 +3908,15 @@ impl<'p> Checker<'p> {
             let pty = at_inst(&self.written_regions(&inner, &p.ty, p.ty_span));
             // The clause binds what the perform site passed: a parameter of the op's signature.
             self.expect_at(Position::FnParam, &d.ty, &pty, cl.span);
+            let mut undeclared = Vec::new();
+            let pty = self.op_param_ty(&pty, &d.ty, &mut undeclared);
+            for (wrote, declares) in undeclared {
+                let msg = format!(
+                    "clause `{}` writes `{wrote}` in the type of `{}`, where op `{}` of `{}` declares {declares}: a perform holds what it passes to the op's declaration alone, so write `{wrote}` there or leave it out here",
+                    cl.op, p.name, op.name, h.effect
+                );
+                self.err(Rule::Conform, p.ty_span, msg);
+            }
             // A callback op argument: its edges are taken at the perform site, which cannot see
             // this clause, so the clause must admit there every edge the perform site may let
             // it take, those the op's declared limit admits (R-Envelope clauses 11, 12). A
@@ -4010,19 +4087,40 @@ impl<'p> Checker<'p> {
             (None, false) if shared_held => [frame].into_iter().chain(held_in_frame).collect(),
             _ => BTreeSet::new(),
         };
+        // An op result's declared origins, at each exit; the shapes of what they refuse are told
+        // by that report.
+        let declared = |s: &mut Self, cx: &Ctx, fl: &Flow, os: &BTreeSet<usize>, at: Span| {
+            if to_with {
+                return BTreeSet::new();
+            }
+            s.check_declared_ret_origins(
+                cx,
+                fl,
+                &op.ret,
+                &clause_param_refs,
+                Some(frame).into_iter().chain(cx.instance_nodes(fl)),
+                os,
+                at,
+                &format!("clause `{}`", cl.op),
+                Rule::HandOut,
+            )
+        };
         let mut left = false;
         if !iflow.dead {
             let o = before_body(&origins);
-            let tied = inner.reach_shapes(&iflow, &lends_from);
+            let refused = declared(self, &inner, &iflow, &origins, tail_at);
+            let tied = &inner.reach_shapes(&iflow, &lends_from) | &refused;
             let handed = (&ty, &o, &tied);
             let allow = allow_for(self, &inner, &iflow, &o);
             left = (self.handed_value(&inner, &iflow, handed, allow, &value, tail_at)).1;
         }
         if let Some((rf, vals)) = iflow.exits.remove(&(OUTER, false)) {
             self.release_at_returns(&mut inner, &rf, &vals);
-            let tied = inner.reach_shapes(&rf, &lends_from);
+            let lent = inner.reach_shapes(&rf, &lends_from);
             for v in &vals {
                 let o = before_body(&v.origins);
+                let refused = declared(self, &inner, &rf, &v.origins, v.val_span);
+                let tied = &lent | &refused;
                 let handed = (&v.ty, &o, &tied);
                 let allow = allow_for(self, &inner, &rf, &o);
                 left |= (self.handed_value(&inner, &rf, handed, allow, &value, v.val_span)).1;
@@ -4035,19 +4133,6 @@ impl<'p> Checker<'p> {
         // A value naming a region that ends here is not typed against the `with`'s again.
         if left {
             ty = Ty::Error;
-        }
-        if matches!(cl.kind, Kind::Tail | Kind::Fallible) && !iflow.dead {
-            self.check_declared_ret_origins(
-                &inner,
-                &iflow,
-                &op.ret,
-                &clause_param_refs,
-                Some(frame).into_iter().chain(inner.instance_nodes(&iflow)),
-                &origins,
-                tail_at,
-                &format!("clause `{}`", cl.op),
-                Rule::HandOut,
-            );
         }
         let fields = (&cls.fields[..], h.name.as_str());
         let mut out = self.clause_escape(

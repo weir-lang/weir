@@ -280,17 +280,7 @@ impl<'p> Checker<'p> {
                 body.ty = join_ty(&body.ty, &v.ty).unwrap_or(body.ty);
                 body.origins.extend(v.origins.iter().copied());
                 self.result_loans(&ctx, &rf, (&v.ty, &v.origins), &fname, v.val_span);
-                self.result_escape(
-                    &ctx,
-                    &flow,
-                    &param_ids,
-                    &v.origins,
-                    &[(&f_ret, f.ret_span), (&v.ty, v.val_span)],
-                    v.val_span,
-                    &fname,
-                    &tied,
-                );
-                self.check_declared_ret_origins(
+                let refused = self.check_declared_ret_origins(
                     &ctx,
                     &flow,
                     f.ret,
@@ -300,6 +290,16 @@ impl<'p> Checker<'p> {
                     v.val_span,
                     &fname,
                     Rule::Escape,
+                );
+                self.result_escape(
+                    &ctx,
+                    &flow,
+                    &param_ids,
+                    &v.origins,
+                    &[(&f_ret, f.ret_span), (&v.ty, v.val_span)],
+                    v.val_span,
+                    &fname,
+                    &(&tied | &refused),
                 );
             }
             self.absorb(&mut ctx, &mut flow, rf, f.body.span);
@@ -362,17 +362,7 @@ impl<'p> Checker<'p> {
             .map(|(i, _)| i)
             .collect();
         // Block locals were reported by the body; what remains is a parameter's.
-        self.result_escape(
-            &ctx,
-            &flow,
-            &param_ids,
-            &body.origins,
-            &[(&f_ret, f.ret_span), (&body.ty, tail_at)],
-            tail_at,
-            &fname,
-            &tied,
-        );
-        self.check_declared_ret_origins(
+        let refused = self.check_declared_ret_origins(
             &ctx,
             &flow,
             f.ret,
@@ -382,6 +372,16 @@ impl<'p> Checker<'p> {
             tail_at,
             &fname,
             Rule::Escape,
+        );
+        self.result_escape(
+            &ctx,
+            &flow,
+            &param_ids,
+            &body.origins,
+            &[(&f_ret, f.ret_span), (&body.ty, tail_at)],
+            tail_at,
+            &fname,
+            &(&tied | &refused),
         );
         let mut eff = body.eff;
         eff.join(self.end_scope(&mut ctx, &mut flow, (Point::End(f.body.id), f.body.end)));
@@ -395,6 +395,12 @@ impl<'p> Checker<'p> {
         }
         self.residual = residual;
         let index = |u: &usize| ctx.cap_index.get(u).copied();
+        // The storage behind a type parameter is the caller's, as a region parameter's is.
+        let exported = |g: &Storage| match g {
+            Storage::Region(r) => sig_regions.get(r).cloned().map(Storage::Region),
+            Storage::Allocator(r) => sig_regions.get(r).cloned().map(Storage::Allocator),
+            Storage::Param(t) => Some(Storage::Param(t.clone())),
+        };
         let mut envs = Vec::new();
         for p in f.params {
             let Ty::Fn(cb) = &p.ty else {
@@ -449,6 +455,7 @@ impl<'p> Checker<'p> {
                     .collect(),
                 in_cleanup: eff.cleanup_calls.contains(&p.name),
                 quiet: pin.quiet,
+                given_puts: pin.puts.iter().filter_map(exported).collect(),
             }));
         }
         let kept = export_kept(&eff.kept, index);
@@ -457,14 +464,7 @@ impl<'p> Checker<'p> {
         let gets = (eff.gets.iter())
             .filter_map(|g| sig_regions.get(g).cloned())
             .collect();
-        // The storage behind a type parameter is the caller's, as a region parameter's is.
-        let puts = (ctx.region_writes.iter())
-            .filter_map(|g| match g {
-                Storage::Region(r) => sig_regions.get(r).cloned().map(Storage::Region),
-                Storage::Allocator(r) => sig_regions.get(r).cloned().map(Storage::Allocator),
-                Storage::Param(t) => Some(Storage::Param(t.clone())),
-            })
-            .collect();
+        let puts = ctx.region_writes.iter().filter_map(exported).collect();
         let states = cap_uids.iter().zip(&cap_nodes).map(|(&u, n)| (u, n.1));
         eff.loans.caps.union(ctx.lent_loans(states));
         let mut loans = export_loans(&eff.loans, &cap_uids, |g| {

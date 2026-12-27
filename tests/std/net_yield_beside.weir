@@ -1,0 +1,51 @@
+// Tasks that yield in a loop beside sockets, under both executors: they go on until two tasks
+// beside them have made a round trip. `Evented`'s two workers always have one of them ready, and
+// so does each thread of `Blocking` that no socket holds, so only a turn of the device between
+// tasks, and under the interpreter one of the threads beside, lets the round trip go on
+// (docs/core.md §4 *Device turn*).
+use std::net::{Addr, Blocking, Evented, Listener, Net, Socket};
+use std::task::{Scope};
+
+const EVENTED: u16 = 18611;
+
+const BLOCKING: u16 = 18612;
+
+// Tasks that yield until a round trip over a socket, by two tasks beside them, is over.
+fn round_trip(port: u16, yielders: usize) with Net {
+    let done = atomic(false);
+    let ok = atomic(false);
+    with Scope(open()) {
+        for _i in 0..yielders { fork(|| { while !done.load(SeqCst) { yield_now() } }) };
+        let Ok(l) = Listener::bind(Addr::loopback(port), 4) else {
+            event("no listener");
+            done.store(true, SeqCst);
+            return
+        };
+        fork(move(l) || {
+            if let Ok(s) = l.accept() {
+                let b = [0u8; 4];
+                if s.recv_exact(&mut b).is_ok() {
+                    let _ = s.send_all(&b);
+                }
+            }
+        });
+        fork(|| {
+            if let Ok(s) = Socket::connect(Addr::loopback(port)) {
+                let b = [0u8; 4];
+                if s.send_all(b"ping").is_ok() && s.recv_exact(&mut b).is_ok() && b[3] == b'g' {
+                    ok.store(true, SeqCst)
+                }
+            };
+            done.store(true, SeqCst)
+        })
+    };
+    event(if ok.load(SeqCst) { "echoed" } else { "not echoed" })
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) { round_trip(EVENTED, 2) };
+    with Blocking(slots(), atomic(false)) { round_trip(BLOCKING, 256) }
+}
+
+//> outcome: value ()
+//> trace: echoed, echoed

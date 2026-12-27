@@ -13,7 +13,7 @@ use ast;
 use check::closure::{guard};
 use check::cx::{Answer, Awaited, Bound, Cap, CapId, Code, Cx, InClause, LocalId, Reached, Self_, Shared};
 use check::cx::{Source, faulty};
-use check::decl::{EffectAt, Handler, HandlerId, Item};
+use check::decl::{Admits, Coded, EffectAt, Handler, HandlerId, Item, Param};
 use check::expr::{Handed, bare, block, block_to, expect_at, expr, line_of, unless_group};
 use check::canon::{is_nested, is_trait, resolve, row_of, untrait};
 use check::capture;
@@ -29,6 +29,7 @@ use check::gets::{part};
 use check::puts;
 use check::kind::{Owns};
 use check::held::{code_for};
+use check::limits::{is_wholly_within};
 use check::origin;
 use check::origin::{Mark};
 use check::owner::{unbranded};
@@ -90,7 +91,7 @@ pub fn with_(cx: &mut Cx, w: &WithExpr, want: Option<TyId>) -> TyId with Checkin
     let Some(got) = given_all(cx, &w.caps) else { return ERROR };
     let targs = written_at(cx, &w.targs, w.targs_line);
     let caps = taken(cx, h.caps);
-    let ambient = serving(cx, &caps, &got);
+    let ambient = serving(cx, &caps, &got, (h.tparams, targs));
     cx.targs = w.targs_line;
     let s = installed(cx, h.tparams, targs, ambient, Whom::Handler(h.name));
     cx.targs = NOWHERE;
@@ -491,7 +492,7 @@ pub fn abort_(cx: &mut Cx, v: &Expr) -> TyId with Checking, Refuse {
         }
     };
     // A fresh queue fixes the answer here, where it is the clause's own value.
-    if cx.ty(c.with_ty) is Ty::Answer && cx.met.is_none() && concrete(cx, t) {
+    if cx.ty(c.with_ty) is Ty::Answer && cx.met.is_none() && cx.types.fixes_answer(t) {
         cx.met = Some((t, line_of(cx, v)))
     };
     expect_at(cx, line_of(cx, v), c.with_ty, t);
@@ -567,7 +568,7 @@ pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with Ch
     // It is judged on the storage that each abort finds, some of it set by then, and where none is taken on
     // what there was before (R-OnAbort clause 7).
     let breaks: Buf<Option<Acts>> = Buf::new();
-    if !bare.is_empty() && act < done {
+    if !(bare.is_empty() && others.is_empty()) && act < done {
         let line = replace(&mut cx.at, either(o.guard_line, cx.at));
         let i = to;
         while from < i {
@@ -775,7 +776,7 @@ fn answer(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) -> Answer with Checking, 
         cx.met = None;
         let t = clause(cx, id, i, c, r);
         if c.kind is Kind::Raise | Kind::Linear | Kind::Once {
-            if concrete(cx, t) { return Answer::Fixed(t, c.line) };
+            if cx.types.fixes_answer(t) { return Answer::Fixed(t, c.line) };
             known = known && !(cx.ty(t) is Ty::Error)
         };
         if let Some((t, at)) = cx.met {
@@ -789,11 +790,6 @@ fn answer(cx: &mut Cx, id: HandlerId, d: &HandlerDecl) -> Answer with Checking, 
         if let Some((t, at)) = cx.met { return Answer::Fixed(t, at) }
     };
     if known { Answer::Open } else { Answer::Unknown }
-}
-
-// Whether `t` says what an answer is.
-fn concrete(cx: &Cx, t: TyId) -> Bool with Panic {
-    !(cx.ty(t) is Ty::Never | Ty::Answer) && !cx.types.has_error(t)
 }
 
 // Judges the clauses and the `finally` of handler `id`.
@@ -893,6 +889,24 @@ fn instance(cx: &mut Cx, h: Handler, e: EffectId) -> (Region, Option<Region>) wi
     (served ?? Region::Ambient, None)
 }
 
+// Reports what clause parameter `p` writes of a `fn` type in it that `op` of `e` does not declare there: no
+// perform holds a closure to it (R-Conform clause 9).
+fn undeclared(cx: &Cx, (e, op): (EffectId, Name), p: Param) with Checking {
+    let declared = rows(&cx.prog.coded, p.declared);
+    let written = rows(&cx.prog.coded, p.codes).iter().filter(|w| w.of == name::NONE);
+    for &w in written, i in 0usize.. {
+        let d = declared.get(i).copied() ?? Coded { within: None, portable: false };
+        let same = match (w.within, d.within) {
+            (None, _) => true,
+            (Some(a), Some(b)) => is_wholly_within(cx, a, b) && is_wholly_within(cx, b, a),
+            _ => false,
+        };
+        let says = |l: Option<Admits>| say_conform::undeclared(cx, e, (op, p.name), l, d.within);
+        if !same { tells(Rule::Conform, p.ty_line, || says(w.within)) };
+        if w.portable && !d.portable { tells(Rule::Conform, p.ty_line, || says(None)) }
+    }
+}
+
 // The type of clause `i` of handler `id`, whose `with`s have type `with_ty`.
 fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) -> TyId with
     Checking,
@@ -943,6 +957,8 @@ fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) 
             let want = cx.types.at(q.ty, &sig);
             if !admits_at(&cx.types, Contra, want, t) {
                 tells(Rule::Type, cx.at, || show::admitting(cx, want, t))
+            } else {
+                undeclared(cx, (at.effect, row.op), p)
             };
             // One it calls may be called from any thread where the op takes no other.
             if let (Ty::Fn(f), Ty::Fn(g)) = (cx.ty(want), cx.ty(t)) {

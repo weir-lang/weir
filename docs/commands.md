@@ -109,7 +109,7 @@ A dependency's modules, and a file in no package, have no such entries to trust:
 
 Exit: 0 `ok` (warnings, if any, printed on stderr before it), 1 diagnostics that include an error, 2 a usage error or an unreadable file.
 
-A file in a package is also judged against its `weir.pkg` (syntax.md "Packages"): each `dep` line's ceiling, and the package's own `package <name> app with { … } lib with { … }`, the first bounding the effects of each `main`'s and `#[test]`'s capabilities and of its externs' rows, the second its `pub fn` rows (R-Ceiling clauses 4–5; a `dep` line without a ceiling takes its package's `lib` one).
+A file in a package is also judged against its `weir.pkg` (syntax.md "Packages"): each `dep` line's ceiling, and the package's own `package <name> app with { … } lib with { … }`, the first bounding the effects of each `main`'s and `#[test]`'s capabilities and of its externs' rows, the second the rows of what it lets others run (R-Ceiling clauses 4–6; a `dep` line without a ceiling takes its package's `lib` one).
 
 ```sh
 weir check --explain 143 examples/tour.weir
@@ -621,7 +621,8 @@ Exit: 0, 1 diagnostics (of the file, or of the version it is compared with), 2 a
 weir interface --bless std/buf.weir
 ```
 
-A blessed `.iface` holds a `#` header saying what the file is, how to regenerate it and to review its diff on upgrade, then the `pub` entries, or a line saying the module commits nothing; a module without `pub` items gets no file unless it has one. Another package's `.iface` (a path or git dependency's) is never written: one that is not current refuses the blessing, writing nothing, and names the `weir interface --bless <its file>` to run.
+A blessed `.iface` holds a `#` header saying what the file is, how to regenerate it and to review its diff on upgrade, then the `pub` entries, or a line saying the module commits nothing; a module with nothing to commit gets no file unless it has one.
+Among them, without `pub`, is the row of each drop glue, handler, impl and abort consumer the `pub` items reach that has one (core.md R-Interface): its header, what it performs with no capability and the type a `pub` handler answers where a package declares it. Another package's `.iface` (a path or git dependency's) is never written: one that is not current refuses the blessing, writing nothing, and names the `weir interface --bless <its file>` to run.
 
 std's `.iface` files and std's own source are embedded in the `weir` binary, so after a std edit a `weir` built before it blesses from the old source and checks against the old interface: rebuild, bless, rebuild, then test.
 `--bless` of one std module writes the `.iface` of that module and of every std module its load reaches (those it `use`s, directly or through others), each printed `wrote <path>` or `<path> is current`, and refuses, writing nothing, only on a diagnostic other than R-Interface: after a change spanning std modules that do not load one another, bless each changed module in turn; the first R-EnsureFact in any module loaded blocks it.
@@ -649,7 +650,7 @@ body      pub fn fill<r: region>(a: &mut Arena[r]) -> Int
 | `signature` | has another header (parameters, capabilities, types, a `const`'s value, or a `pub const fn` that lost its `const`); `was` is the base's | breaking: a call was typed against the base's header |
 | `changed` | has other interface lines that are in no order with the base's: a bound, a handler's or a drop glue's facts | breaking: nothing shows that a caller still checks |
 | `widened` | is above the base in R-Interface's order: a caller checked against the base may no longer check | breaking |
-| `ceiling` | is a `pub fn` new to callers whose capabilities or ambient lines name an effect or atom no `pub fn` of the base names (R-Ceiling clause 2) | breaking: a dependent whose `dep` line has a ceiling is R-Ceiling at it, called or not, until its manifest admits the effect |
+| `ceiling` | is new to callers, a `drop` glue or a handler as well as a `pub fn`, and names an effect or atom that nothing they could run of the base names (R-Ceiling clause 2) | breaking: a dependent whose `dep` line has a ceiling is R-Ceiling at it, run or not, until its manifest admits the effect |
 | `blanket` | is a new `canon` (an `impl`) at none of the program's own types, of a trait dependents could implement | breaking: a dependent's own `impl` of the trait may now overlap it (S-Coherence) |
 | `grant` | is the manifest, `weir.pkg`, granting `unsafe` to a module where the base's granted none | breaking: every dependent's `dep` line must end in `unsafe` (R-UnsafeDep) |
 | `narrowed` | is below the base: every caller still checks, a function newly `pub const fn` among them | additive: only a function narrows, and code implements an effect's operations, never a function |
@@ -963,7 +964,7 @@ exit 9 4211.
 | `just harness cores --check <cpu-list>` | exits 1 naming each physical core the list holds only part of (rule 45) |
 | `just harness cores --take <name> <n> --ledger <file>` | prints `taskset -c` for n whole physical cores no holder of the ledger has and records them for `<name>`; exits 1 when `<name>` already holds some or too few are free (rule 45) |
 | `just harness cores --free <name> --ledger <file>`, `cores --held --ledger <file>` | gives `<name>`'s cores back; lists the holders, `name<TAB>cpu-list` a line. A round keeps one ledger beside its sheet |
-| `python3 scripts/guarantees.py --write\|--check` | docs/guarantees.md's numbers block, and the counts README.md, CHANGELOG.md, docs/roadmap.md and the landing page mark `<!-- n:<key> -->` (scripts/pages.py); `--write` rewrites both, owed after a corpus case, std module or core.md rule is added; `--check` (in `just harness lint`) fails naming the line on a stale number, a cited `theorem` not under model/KW, a §8 monitor with no row, or a public page's link to a missing file, heading or private record; `scripts/guarantees_test.sh` shows each refusal |
+| `python3 scripts/guarantees.py --write\|--check` | docs/guarantees.md's numbers block, and the counts README.md, CHANGELOG.md, docs/design.md, docs/roadmap.md and the landing page mark `<!-- n:<key> -->` (scripts/pages.py); `--write` rewrites both, owed after a corpus case, std module or core.md rule; `--check` (in `just harness lint`) fails naming the line on a stale number, a cited `theorem` not under model/KW, a §8 monitor with no row, or a public page's link to a missing file, heading or private record; `scripts/guarantees_test.sh` shows each refusal |
 | `just records next\|check\|fold\|placeholders` | the integrator's fold of a round's side files into the decision log and docs/backlog.md, and its checks ([below](#just-records)); `scripts/records_test.sh` in `quick` and `check` |
 | `just coverage` | tarpaulin line coverage → target/coverage; unreached lines are guaranteed survivors |
 | `just selfhost [suite…]` | the suites of `selfhost/` (`selfhost_suites`, or the ones named), which a landing runs only where it changes `selfhost/` or those suites, each a sample where the whole takes over ten minutes ([below](#just-background)) |
@@ -1080,12 +1081,12 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 - `just rebless --but-model`, the blessing (below);
 - when it touches `playground/`, `node --test playground/`, the page's own tests;
 - when it touches `src/`, `tests/` or Cargo's files, `just stable`: stable's borrow checker refuses code that the pinned nightly takes, and users and the macOS build have stable;
-- when the merge touches `model/`, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
+- when the merge touches `model/`, its pin inside.txt aside, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
   Lake's content-addressed cache, one for every checkout, gives each module that any of them built with the same text over the same imports: 228 jobs in 4 s in a new worktree of a proved tip).
   It runs from the end of the seconds-long checks, in a copy of the merge's `model/` (`just model target/proofs/model`), beside the build and model-diff (decision 16408);
 - `MODEL_DIFF_PIN=1 just model-diff` (re-pins `model/inside.txt`, fails on a disagreement);
 - fail when the blessing or the pin moved or added a file a person judges (the branch merges master and runs `just rebless` in its own worktree, where the moved golden or interface is reviewed; generated text, below, joins the merge instead);
-- when the merge touches `model/` or `scripts/matrices.py` (one moving the checker alone leaves it to `just background`, decision 16341), `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
+- when the merge touches `model/`, its pin aside, or `scripts/matrices.py` (one moving the checker alone leaves it to `just background`, decision 16341), `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
   498 s wall on 10 hyperthreads with weir and `kw` built, 232,401 programs, 16,543 inside, at `1f87909d5` with decisions 8168 and 8169),
   and when it touches only matrix directories, `just model-matrices-diff <names>` over the matrices whose directory it adds or changes;
 - `just matrices <names>` on the landing tree's release build (`WEIR` unset) over every matrix whose directory the merge adds or changes and, when it touches `src/check/`, the 13 loan and entry matrices (depth, handle-copy, state-handle, op-result, op-result-field, loan-lent, loan-hunt, loan-handle-field, holder-write, entry-identity, entry-hunt, entry-child, entry-exit;

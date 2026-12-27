@@ -53,10 +53,10 @@ fn as_known(kinds: &[&str], got: BTreeSet<String>) {
 /// What it says of the mutants of a quarter of the accept cases (`mutants::mutant`). A case that is
 /// added moves the counts one time in four, by its own mutant.
 const MUTANTS: Tally = Tally {
-    accepted: 89,
-    refused: 474,
-    unread: 95,
-    same: 525,
+    accepted: 90,
+    refused: 477,
+    unread: 97,
+    same: 530,
     extra: 3,
     on_accepted: 0,
 };

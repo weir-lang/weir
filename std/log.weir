@@ -11,17 +11,39 @@
 //! handler, and a program that wants none installs `Discard`, so a disabled record costs the
 //! one `enabled` call.
 //!
-//! A record is a [`Level`], a target naming the subsystem (`""` from the five shortcuts, any
-//! `Str` through [`log`]) and the message's bytes. The message is formatted only when the handler
-//! says its level and target are `enabled`, into a 1 KiB buffer on the stack, so logging needs no
-//! `Alloc`; a longer message is cut at a character boundary and ends with `…`. A record carries
-//! no key-value fields: an interpolated `f"…"` already writes typed values into the message
-//! without allocating, and fields as a slice of `(Str, &[u8])` pairs would make every caller
-//! format each value to bytes before the handler could decline it.
+//! A record is a [`Level`], a target naming the subsystem (`""` from the shortcuts, any `Str`
+//! through [`log`]), the message's bytes and its fields. The message is formatted only when the
+//! handler says its level and target are `enabled`, into a 1 KiB buffer on the stack, so logging
+//! needs no `Alloc`; a longer message is cut at a character boundary and ends with `…`.
+//!
+//! A [`Field`] is a name and a typed value beside the message, for the program that reads the log:
+//!
+//! ```weir
+//! use std::log::{Info, Log, ToStderr, field, info_with, text};
+//!
+//! fn served(path: &[u8], status: u16) with Log {
+//!     info_with("served", &[text("path", path), field("status", status)])
+//! }
+//!
+//! fn main() with Stderr {
+//!     with ToStderr(Info) { served(b"/a b", 200) }
+//! }
+//!
+//! //> outcome: value ()
+//! //> trace: stderr:INFO served path="/a b" status=200
+//! ```
+//!
+//! A value is passed as it is, a number as a number and a text borrowed, so a record that is not
+//! kept formats nothing, and a handler that writes JSON answers numbers with numbers. [`ToStderr`]
+//! writes ` name=value` after the message. What has only a `Display`, an error or an address,
+//! belongs in the message, which is formatted late.
+//!
+//! The fields are a slice, not a closure that the handler calls: a handler may not hand a callback
+//! of its own caller on to the `Log` around it (`R-NoReentry`), which is all that [`Filter`] does.
 use buf::{Buf};
 use cmp::{DeriveEq, DeriveOrd, Eq, Ord};
 use debug::{DeriveDebug};
-use string::{Display, Fmt, fit, put_str, render};
+use string::{Display, Fmt, fit, put_char, put_str, put_utf8_lossy, render};
 
 /// How severe a record is, most severe first: `Error < Warn < Info < Debug < Trace`, so a handler
 /// keeps a record when its level is at most the handler's `max` (Rust's `log::Level`).
@@ -91,8 +113,206 @@ pub effect Log {
     /// format nothing when it answers `false`.
     fn enabled(level: Level, target: Str) -> Bool;
     /// Keeps the record of `message` at `level` for `target`, or drops it; `message` is the
-    /// formatted text, at most 1 KiB from the shortcuts.
-    fn record(level: Level, target: Str, message: &[u8]);
+    /// formatted text, at most 1 KiB from the shortcuts, and `fields` what the caller gave beside
+    /// it, in its order, a name twice where it did so.
+    fn record(level: Level, target: Str, message: &[u8], fields: &[Field]);
+}
+
+/// A name and a value beside a record's message, made by [`field`] or [`text`].
+pub struct Field: copy {
+    pub name: Str,
+    pub value: Value,
+}
+
+/// The value of a [`Field`], unformatted: a handler matches on it and writes each kind as its
+/// format does.
+pub enum Value: copy {
+    Signed(i64),
+    Unsigned(u64),
+    /// It may be infinite or no number, for which JSON has no form.
+    Float(f64),
+    Flag(Bool),
+    /// Borrowed text, not escaped: it may hold a quote or a line's end, and bytes that are not
+    /// UTF-8 where the caller's did.
+    Text(&[u8]),
+}
+
+/// A type whose value is a field's as it is: the numbers, `Bool` and `Str`. For a type of yours:
+///
+/// ```text
+/// impl ToValue for UserId {
+///     fn to_value(self, to: &mut Value) { *to = Unsigned(self.0) }
+/// }
+/// ```
+pub trait ToValue {
+    /// Stores `self` in `to`.
+    fn to_value(self, to: &mut Value);
+}
+
+/// The field `name` with a number, a `Bool` or a `Str`: `field("port", port)`.
+pub fn field<T: ToValue>(name: Str, x: T) -> Field {
+    let value = Flag(false);
+    x.to_value(&mut value);
+    Field { name, value }
+}
+
+/// The field `name` with the text `x`, which it borrows: `text("path", &path)` of a `Buf<u8>`,
+/// `text("user", user.as_bytes())` of a `String`.
+pub fn text(name: Str, x: &[u8]) -> Field {
+    Field { name, value: Text(x) }
+}
+
+impl ToValue for Int {
+    fn to_value(self, to: &mut Value) {
+        *to = Signed(i64::from(self))
+    }
+}
+
+impl ToValue for i8 {
+    fn to_value(self, to: &mut Value) {
+        *to = Signed(i64::from(self))
+    }
+}
+
+impl ToValue for i16 {
+    fn to_value(self, to: &mut Value) {
+        *to = Signed(i64::from(self))
+    }
+}
+
+impl ToValue for i32 {
+    fn to_value(self, to: &mut Value) {
+        *to = Signed(i64::from(self))
+    }
+}
+
+impl ToValue for i64 {
+    fn to_value(self, to: &mut Value) {
+        *to = Signed(self)
+    }
+}
+
+impl ToValue for isize {
+    fn to_value(self, to: &mut Value) {
+        *to = Signed(i64::from(self))
+    }
+}
+
+impl ToValue for u8 {
+    fn to_value(self, to: &mut Value) {
+        *to = Unsigned(u64::from(self))
+    }
+}
+
+impl ToValue for u16 {
+    fn to_value(self, to: &mut Value) {
+        *to = Unsigned(u64::from(self))
+    }
+}
+
+impl ToValue for u32 {
+    fn to_value(self, to: &mut Value) {
+        *to = Unsigned(u64::from(self))
+    }
+}
+
+impl ToValue for u64 {
+    fn to_value(self, to: &mut Value) {
+        *to = Unsigned(self)
+    }
+}
+
+impl ToValue for usize {
+    fn to_value(self, to: &mut Value) {
+        *to = Unsigned(u64::from(self))
+    }
+}
+
+impl ToValue for f32 {
+    fn to_value(self, to: &mut Value) {
+        *to = Float(f64::from(self))
+    }
+}
+
+impl ToValue for f64 {
+    fn to_value(self, to: &mut Value) {
+        *to = Float(self)
+    }
+}
+
+impl ToValue for Bool {
+    fn to_value(self, to: &mut Value) {
+        *to = Flag(self)
+    }
+}
+
+impl ToValue for Str {
+    fn to_value(self, to: &mut Value) {
+        *to = Text(self.as_bytes())
+    }
+}
+
+/// As [`ToStderr`] writes it: a text that is not one word of printable ASCII in quotes, its quotes,
+/// backslashes and control characters escaped (`\"`, `\\`, `\n`, `\x1B`), so that a value ends where
+/// it seems to, begins no line and tells a terminal nothing.
+impl Display for Value {
+    fn fmt(&self) with Fmt {
+        match *self {
+            Signed(n) => n.fmt(),
+            Unsigned(n) => n.fmt(),
+            Float(x) => x.fmt(),
+            Flag(b) => b.fmt(),
+            Text(b) => if is_word(b) { put_utf8_lossy(b) } else { put_quoted(b) },
+        }
+    }
+}
+
+/// `name=value`.
+impl Display for Field {
+    fn fmt(&self) with Fmt {
+        f"{self.name}={self.value}".fmt()
+    }
+}
+
+// Writes `b` in quotes. A control character past ASCII is `0xC2` and a byte below `0xA0`. Not
+// `std::debug`'s text of a string: every program that logs would load that module for it.
+fn put_quoted(b: &[u8]) with Fmt {
+    put_str("\"");
+    let run = 0usize;
+    for i in 0..b.len() {
+        let x = b[i];
+        let leads = x == 0xc2 && i + 1 < b.len() && b[i + 1] < 0xa0;
+        let ends = 0x80 <= x < 0xa0 && 0 < i && b[i - 1] == 0xc2;
+        let plain = 0x20 <= x && !(x is b'"' | b'\\' | 0x7f) && !leads && !ends;
+        if plain { continue };
+        if run < i { put_utf8_lossy(&b[run..i]) };
+        run = i +% 1;
+        match x {
+            b'"' => put_str("\\\""),
+            b'\\' => put_str("\\\\"),
+            b'\n' => put_str("\\n"),
+            b'\r' => put_str("\\r"),
+            b'\t' => put_str("\\t"),
+            _ => {
+                put_str("\\x");
+                put_hex(x >> 4);
+                put_hex(x & 15)
+            },
+        }
+    };
+    if run < b.len() { put_utf8_lossy(&b[run..]) };
+    put_str("\"")
+}
+
+// Writes the hexadecimal digit of `d`, less than 16.
+fn put_hex(d: u8) with Fmt {
+    put_char(char::from(if d < 10 { b'0' +% d } else { b'A' -% 10 +% d }))
+}
+
+// Whether `b` reads as one value without quotes: printable ASCII with no space, `"`, `=` or `\`.
+fn is_word(b: &[u8]) -> Bool {
+    for &x in b { if !(x in 0x21..=0x7e) || x is b'"' | b'=' | b'\\' { return false } };
+    b.len() != 0
 }
 
 // The message buffer's size, and where a longer message's mark `…` starts at the latest.
@@ -102,11 +322,17 @@ const ROOM: usize = 1024;
 /// buffer on the stack and performs `Log.record`. A text longer than 1 KiB is formatted a
 /// second time to take its first bytes, cut at a character boundary, and ends with `…`.
 pub fn log<T: Display>(level: Level, target: Str, x: &T) with Log {
+    log_with(level, target, x, &[])
+}
+
+/// As [`log`], with `fields` beside the message: `log_with(Warn, "net", "slow", &[field("ms",
+/// ms)])`.
+pub fn log_with<T: Display>(level: Level, target: Str, x: &T, fields: &[Field]) with Log {
     if !Log.enabled(level, target) { return };
     let w = [0u8; 1024];
     let n = fit(x, &mut w);
     if n <= w.len() {
-        Log.record(level, target, &w[..n]);
+        Log.record(level, target, &w[..n], fields);
         return
     };
     render(x, &mut w, 0);
@@ -114,7 +340,7 @@ pub fn log<T: Display>(level: Level, target: Str, x: &T) with Log {
     let k = ROOM -% 3;
     while 0 < k < w.len() && w[k] & 192 == 128 { k -%= 1 };
     let m = copy_at(&mut w, k, "…".as_bytes());
-    if m <= w.len() { Log.record(level, target, &w[..m]) }
+    if m <= w.len() { Log.record(level, target, &w[..m], fields) }
 }
 
 /// Logs `x` at `Error` with the target `""`, as [`log`].
@@ -122,9 +348,19 @@ pub fn error<T: Display>(x: &T) with Log {
     log(Error, "", x)
 }
 
+/// Logs `x` and `fields` at `Error` with the target `""`, as [`log_with`].
+pub fn error_with<T: Display>(x: &T, fields: &[Field]) with Log {
+    log_with(Error, "", x, fields)
+}
+
 /// Logs `x` at `Warn` with the target `""`, as [`log`].
 pub fn warn<T: Display>(x: &T) with Log {
     log(Warn, "", x)
+}
+
+/// Logs `x` and `fields` at `Warn` with the target `""`, as [`log_with`].
+pub fn warn_with<T: Display>(x: &T, fields: &[Field]) with Log {
+    log_with(Warn, "", x, fields)
 }
 
 /// Logs `x` at `Info` with the target `""`, as [`log`].
@@ -132,9 +368,19 @@ pub fn info<T: Display>(x: &T) with Log {
     log(Info, "", x)
 }
 
+/// Logs `x` and `fields` at `Info` with the target `""`, as [`log_with`].
+pub fn info_with<T: Display>(x: &T, fields: &[Field]) with Log {
+    log_with(Info, "", x, fields)
+}
+
 /// Logs `x` at `Debug` with the target `""`, as [`log`].
 pub fn debug<T: Display>(x: &T) with Log {
     log(Debug, "", x)
+}
+
+/// Logs `x` and `fields` at `Debug` with the target `""`, as [`log_with`].
+pub fn debug_with<T: Display>(x: &T, fields: &[Field]) with Log {
+    log_with(Debug, "", x, fields)
 }
 
 /// Logs `x` at `Trace` with the target `""`, as [`log`].
@@ -142,55 +388,64 @@ pub fn trace<T: Display>(x: &T) with Log {
     log(Trace, "", x)
 }
 
-// The line a record is written as: `LEVEL target: message`, or `LEVEL message` for the target
-// `""`, then a newline; its pieces in order.
-fn line_len(level: Level, target: Str, message: &[u8]) -> usize {
-    let head = level.as_str().len() +% 1;
-    let t = if target.len() == 0 { 0 } else { target.len() +% 2 };
-    head +% t +% message.len() +% 1
+/// Logs `x` and `fields` at `Trace` with the target `""`, as [`log_with`].
+pub fn trace_with<T: Display>(x: &T, fields: &[Field]) with Log {
+    log_with(Trace, "", x, fields)
+}
+
+// Writes the line of a record: `LEVEL target: message name=value`, or `LEVEL message` for the target
+// `""` and no field, then a newline.
+fn put_line(level: Level, target: Str, message: &[u8], fields: &[Field]) with Fmt {
+    put_str(level.as_str());
+    put_str(" ");
+    if target.len() != 0 {
+        put_str(target);
+        put_str(": ")
+    };
+    put_utf8_lossy(message);
+    for f in fields {
+        put_str(" ");
+        f.fmt()
+    };
+    put_str("\n")
 }
 
 /// Writes each record at `max` or more severe to standard error as one line, `INFO net:
-/// listening` (`INFO listening` for the target `""`), in one write when the line is at most
-/// 1280 bytes, as every line of [`log`] with a target of up to 240 bytes is: tasks that share
-/// the handler, also under one that moves them between threads (`std::net::Evented`), never mix
-/// two such lines. A longer one takes several writes.
+/// listening port=80` (`INFO listening` for the target `""` and no field), a text field in quotes
+/// where it is not one word. The line is one write when it is at most 1280 bytes, as every line of
+/// [`log`] with a target of up to 240 bytes is: tasks that share the handler, also under one that
+/// moves them between threads (`std::net::Evented`), never mix two such lines. A longer one takes
+/// several writes.
 pub handler ToStderr(max: Level): shared for Log with Stderr {
     fn enabled(level, _target) {
         let max = self.max;
         level <= max
     }
-    fn record(level, target, message) {
+    fn record(level, target, message, fields) {
         let max = self.max;
         if max < level { return };
         let w = [0u8; 1280];
-        if line_len(level, target, message) <= w.len() {
-            let n = put_line(&mut w, level, target, message);
-            if n <= w.len() { Stderr.write_bytes(&w[..n]) }
-        } else {
-            Stderr.write(level.as_str());
-            Stderr.write(" ");
-            if target.len() != 0 {
-                Stderr.write(target);
-                Stderr.write(": ")
-            };
-            Stderr.write_bytes(message);
-            Stderr.write("\n")
-        }
+        let n = 0usize;
+        with Gathered(&mut w, &mut n) { put_line(level, target, message, fields) };
+        let len = n;
+        if len <= w.len() { Stderr.write_bytes(&w[..len]) }
     }
 }
 
-// Copies the line of a record into `w`, which holds it, and answers its length.
-fn put_line(w: &mut [u8], level: Level, target: Str, message: &[u8]) -> usize {
-    let n = 0usize;
-    n = copy_at(w, n, level.as_str().as_bytes());
-    n = copy_at(w, n, b" ");
-    if target.len() != 0 {
-        n = copy_at(w, n, target.as_bytes());
-        n = copy_at(w, n, b": ")
-    };
-    n = copy_at(w, n, message);
-    copy_at(w, n, b"\n")
+// Gathers text in `w`, whose first `n` bytes are taken, and writes those out where more does not
+// fit.
+handler Gathered(mut w: &mut [u8], mut n: &mut usize) for Fmt with Stderr {
+    tail fn put(s) {
+        let b = s.bytes();
+        let n = *self.n;
+        let w = &mut *self.w;
+        if n <= w.len() && w.len() -% n < b.len() {
+            Stderr.write_bytes(&w[..n]);
+            n = 0
+        };
+        if w.len() < b.len() { Stderr.write_bytes(b) } else { n = copy_at(w, n, b) };
+        *self.n = n
+    }
 }
 
 // Copies `b` to `w` at `at` when it fits and answers where it ends; else answers `at`.
@@ -207,21 +462,23 @@ fn copy_at(w: &mut [u8], at: usize, b: &[u8]) -> usize {
 }
 
 /// Appends each record at `max` or more severe to `out` as the line [`ToStderr`] would write, in
-/// `out`'s region: a test's capture, read back with `out.as_bytes()`.
+/// `out`'s region: a test's capture, read back with `out.as_bytes()`. It writes one buffer with no
+/// lock, so no task logs to it, whatever its executor (`R-Spawn`): a test of tasks gives each its
+/// own, and gathers the buffers.
 pub handler Capture<r>(out: &mut Buf<u8> in r, max: Level) for Log with Alloc in r {
     fn enabled(level, _target) {
         level <= self.max
     }
-    fn record(level, target, message) {
+    fn record(level, target, message, fields) {
         if self.max < level { return };
-        self.out.extend_from_slice(level.as_str().as_bytes());
-        self.out.push(b' ');
-        if target.len() != 0 {
-            self.out.extend_from_slice(target.as_bytes());
-            self.out.extend_from_slice(b": ")
-        };
-        self.out.extend_from_slice(message);
-        self.out.push(b'\n')
+        with Appended(self.out) { put_line(level, target, message, fields) }
+    }
+}
+
+// Appends text to `out`, in its region.
+handler Appended<r>(out: &mut Buf<u8> in r) for Fmt with Alloc in r {
+    tail fn put(s) {
+        self.out.extend_from_slice(s.bytes())
     }
 }
 
@@ -231,18 +488,22 @@ pub handler Discard for Log {
     fn enabled(_level, _target) {
         false
     }
-    fn record(_level, _target, _message) {}
+    fn record(_level, _target, _message, _fields) {}
 }
 
 /// Passes on to the `Log` around it the records at `max` or more severe whose target starts
-/// with `prefix` (`""` passes every target, `"net"` passes `"net"` and `"net::tcp"`), and drops
-/// the others: a stricter filter for one part of a program, inside the handler that writes.
-pub handler Filter(max: Level, prefix: Str) for Log with Log {
+/// with `prefix`, their fields as they are (`""` passes every target, `"net"` passes `"net"` and `"net::tcp"`), and drops
+/// the others: a stricter filter for one part of a program, inside the handler that writes. Tasks
+/// share it where they share that handler: over [`ToStderr`] under `std::task::Pool`, never over
+/// [`Capture`].
+pub handler Filter(max: Level, prefix: Str): shared for Log with Log {
     fn enabled(level, target) {
         passes(self.max, self.prefix, level, target) && Log.enabled(level, target)
     }
-    fn record(level, target, message) {
-        if passes(self.max, self.prefix, level, target) { Log.record(level, target, message) }
+    fn record(level, target, message, fields) {
+        if passes(self.max, self.prefix, level, target) {
+            Log.record(level, target, message, fields)
+        }
     }
 }
 

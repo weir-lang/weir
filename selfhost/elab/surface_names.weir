@@ -19,6 +19,10 @@ pub effect Paths {
     fn exposed(core: &[u8]);
     // Field `name` of struct `core` is not.
     fn hidden(core: &[u8], name: &[u8]);
+    // Function `core` is an `impl`'s method of trait `of` that has type parameters; the trait's row for it
+    // names `effect` itself.
+    fn method(core: &[u8], of: &[u8]);
+    fn given(core: &[u8], effect: &[u8]);
 }
 
 // Tells the paths of the program's items: a method's and an associated `const`'s are read off its
@@ -31,7 +35,8 @@ pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
     for d in cx.prog.datas.iter() {
         if d.order.file == PRELUDE.file { continue };
         told(cx, d.core, d.file, d.name);
-        if is_public(cx, d.order) { exposed(cx.names.text(d.core)) };
+        // A closure's struct is in the item the closure is written in.
+        if d.public && is_public(cx, d.order) { exposed(cx.names.text(d.core)) };
         let Shape::Struct(fs) = d.shape else { continue };
         for f in rows(&cx.prog.fields, fs) {
             if !f.public { hidden(cx.names.text(d.core), cx.names.text(f.param.name)) }
@@ -48,11 +53,49 @@ pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
         } else {
             suffixed(cx, h.core, h.file)
         };
-        if is_public(cx, h.order) { exposed(cx.names.text(h.core)) }
+        let written = !(h.from is HandlerText::None);
+        if written && is_public(cx, h.order) { exposed(cx.names.text(h.core)) }
     };
     for l in cx.prog.limits.iter() { if is_public(cx, l.order) { exposed(cx.names.text(l.core)) } };
     for c in cx.prog.consts.iter() { suffixed(cx, c.core, c.file) };
-    for f in cx.prog.fns.iter() { suffixed(cx, f.core, f.file) };
+    for &(f, e, n) in &cx.prog.loose_fns {
+        let core = cx.names.text(cx.prog.fn_of(f).core);
+        method(core, cx.names.text(cx.prog.effect(e).core));
+        for &(of, m, row) in &cx.prog.loose {
+            if of != e || m != n { continue };
+            for &x in cx.types.effects.at(row) {
+                given(core, cx.names.text(cx.prog.effect(x).core))
+            }
+        };
+        // One of a built-in type has no module's path in its name.
+        if let Some((head, last)) = core.rsplit_once_str(b"__") {
+            if head.find(b"__").is_some() { continue };
+            let path: Buf<u8> = Buf::from_slice(head);
+            path.extend_from_str("::");
+            path.extend_from_slice(last);
+            name(core, &path)
+        }
+    };
+    for f in cx.prog.fns.iter() {
+        suffixed(cx, f.core, f.file);
+        if f.linkage.is_some() && f.public { exposed(cx.names.text(f.core)) }
+    };
+    // An effect-generic handler has none in Core W, whose clause is a function.
+    for t in cx.prog.templates.iter() {
+        let f = cx.prog.fn_of(t.each);
+        let core = cx.names.text(f.core);
+        let (h, rest) = core.split_once_str(b"__each") ?? continue;
+        // `H::_`, as its clause is written.
+        let path = module(cx, f.file);
+        if !path.is_empty() { path.extend_from_str("::") };
+        path.extend_from_slice(h);
+        path.extend_from_str("::_");
+        name(core, &path);
+        if !cx.hir.handlers[t.text].public { continue };
+        let n: Buf<u8> = Buf::from_slice(h);
+        n.extend_from_slice(rest);
+        exposed(&n)
+    };
     // The entry's own.
     let p = module(cx, FileId(0));
     if !p.is_empty() { import(0, &p, b"") };

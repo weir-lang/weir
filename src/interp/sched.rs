@@ -11,6 +11,9 @@ pub(super) struct Sim<'p> {
     pub(super) thread: Thread,
     pub(super) strand: Run,
     pub(super) state: SimState,
+    /// Whether it began, or begins at a `slot_next` (`Block::begins_at_next`): a thread beside a
+    /// row of yielding tasks is handed the run only then (`M::next_beside`).
+    pub(super) asks: bool,
     /// Its `M::point` while it is parked.
     pub(super) point: Option<&'p Expr>,
 }
@@ -109,6 +112,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.k = std::mem::take(&mut s.k);
         let mode = s.mode.take().expect("a parked simulated thread has a mode");
         s.state = SimState::Running;
+        s.asks = true;
         let (t, strand) = (s.thread, s.strand);
         self.point = s.point;
         self.cur_sim = j;
@@ -293,6 +297,32 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(self.load(j))
     }
 
+    /// The next thread that can run, in the order they were made and round, but for those that
+    /// wait for a continuation of table `t`, as the running one could, and for a branch that has
+    /// not begun and asks the scheduler for nothing first (`Sim::asks`): the one it gives way to
+    /// (`before_next`). Such a branch might never give the run back, and what it waits for,
+    /// spinning, be a task of `t`.
+    pub(super) fn next_beside(&self, t: Id) -> Option<usize> {
+        let (cur, n) = (self.cur_sim, self.sims.len());
+        (self.log).unrecorded(|| {
+            (1..n).map(|i| (cur + i) % n).find(|&j| {
+                let s = &self.sims[j];
+                s.asks && !matches!(s.state, SimState::SlotNext(u) if u == t) && self.runnable(j)
+            })
+        })
+    }
+
+    /// The running thread, in a `slot_next` of table `t`, hands over to thread `j` without a
+    /// choice (`before_next`). It finds continuations ready again and again, so it would never
+    /// wait, and `j` never run. It goes on as any thread that waits for a continuation of `t`.
+    pub(super) fn give_way(&mut self, j: usize, t: Id, env: Env<'p>) -> R<Mode<'p>> {
+        self.end_transition();
+        self.check_awake(j)?;
+        let e = self.cur_expr.expect("a call is being evaluated");
+        self.park_current(Some(Mode::Eval(e, env)), SimState::SlotNext(t));
+        Ok(self.load(j))
+    }
+
     /// Ends the running transition for the sleep sets: its footprint wakes or joins sleepers.
     pub(super) fn end_transition(&mut self) {
         let sleep = &mut *self.sleep;
@@ -386,6 +416,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 thread,
                 strand: Run::own(strand),
                 state: SimState::Ready,
+                asks: body.begins_at_next(),
                 point: self.point,
             });
         }

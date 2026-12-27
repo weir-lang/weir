@@ -32,7 +32,7 @@ use check::known::{ground};
 use check::limits::{bit};
 use check::numbers::{DeriveRenumber, Renumber, Same, Shifts, To, fields};
 use check::pool::{is_ended};
-use check::ties::{Tie, captured, tie};
+use check::ties::{Tie, captured, earliest, tie, tied_to};
 use check::say_supply::{Site};
 use check::types::{CapTy, DataId, EffectId, FnTyId, Inside, Inst, ParamId, Region, Ty, TyId, UNIT};
 use elab::name;
@@ -839,6 +839,13 @@ impl Rows {
         self.args.len()
     }
 
+    // What the value of local `l` depends on: of what it held on any path, what ends first.
+    pub fn tied(&self, l: LocalId) -> Tie {
+        let out = Tie::None;
+        for &(m, t) in &self.captured { if m == l { out = earliest(out, t) } };
+        out
+    }
+
     pub fn code_of(&self, l: LocalId) -> Option<CodeId> {
         for &(m, c) in &self.bound { if m == l { return Some(c) } };
         None
@@ -902,12 +909,49 @@ fn code(cx: &mut Cx, e: &Expr, own: CodeId) -> Given_ with Alloc, Panic {
             if let Some(c) = cx.row.code_of(l) { return Given_::Literal(c) };
             if let Some(p) = callback(cx, l) { Given_::Callback(p) } else { Given_::None }
         },
-        _ => Given_::None,
+        _ => {
+            // A callback is passed on by its name alone.
+            let e = within(e) ?? return Given_::None;
+            if let (Expr::Closure(_), Some(c)) = (bare(e), cx.row.code_written(
+                cx.row.unit(),
+                line_of(cx, e),
+            )) {
+                return Given_::Literal(c)
+            };
+            if let Given_::Literal(c) = code(cx, e, own) {
+                Given_::Literal(c)
+            } else {
+                Given_::None
+            }
+        },
     }
 }
 
+// The expression in `e` whose value it is, where it is one whatever path runs: of a block its tail, or
+// what the block binds the name there to.
+fn within(e: &Expr) -> Option<&Expr> with Panic {
+    let b = match bare(e) {
+        Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => b,
+        Expr::With(w) => &w.body,
+        Expr::WithCanon(w) => &w.body,
+        Expr::Activate(a) => &a.body,
+        Expr::Within(w) => &w.body,
+        Expr::OnAbort(o) => return Some(&o.body),
+        _ => return None,
+    };
+    let Some(t) = &b.tail else { return None };
+    let e: &Expr = t;
+    let i = b.stmts.len();
+    while 0 < i {
+        i -= 1;
+        let Expr::Var(n) = bare(e) else { break };
+        if let Stmt::Let(l) = &b.stmts[i] { if l.name == *n { e = &l.init } }
+    };
+    Some(e)
+}
+
 // The callback parameter that local `l` is, or is bound to.
-fn callback(cx: &Cx, l: LocalId) -> Option<LocalId> with Panic {
+pub fn callback(cx: &Cx, l: LocalId) -> Option<LocalId> with Panic {
     if !(cx.local_of(l).code is Code::Callback) { return None };
     for &(m, p) in &cx.row.stands { if m == l { return Some(p) } };
     Some(l)
@@ -930,7 +974,8 @@ fn passes(cx: &mut Cx, to: Taker, at: usize, held: u64) with Alloc, Panic {
     for i in at..cx.row.args.len() {
         let k = count(i - at);
         if k < 64 && held >> k & 1 == 1 { continue };
-        if let Some(is) = passed(cx, cx.row.args[i].0) { cx.row.note(Did::Passes(to, k, is), line) }
+        let is = passed(cx, cx.row.args[i].0) ?? continue;
+        if !(cx.here.dead && is is Passed::Param(_)) { cx.row.note(Did::Passes(to, k, is), line) }
     }
 }
 
@@ -962,7 +1007,7 @@ pub fn binds(cx: &mut Cx, l: LocalId, init: &Expr, at: (usize, CodeId)) with All
             }
         },
         Callback(p) => cx.row.stands.push((l, p)),
-        None => (),
+        None => holds(cx, l, init),
     };
     // Another name of code that a type limits is limited as much.
     if let Expr::Var(x) = bare(init) {
@@ -973,6 +1018,13 @@ pub fn binds(cx: &mut Cx, l: LocalId, init: &Expr, at: (usize, CodeId)) with All
     };
     carry::holds(cx, l, cx.row.carry.top());
     descend::binds(cx, l, init)
+}
+
+// Notes that local `l`, which is no code, comes to hold `e`: what it borrows it depends on from here on.
+pub fn holds(cx: &mut Cx, l: LocalId, e: &Expr) with Alloc, Panic {
+    if !cx.borrows(cx.local_of(l).ty) { return };
+    let t = tied_to(cx, e);
+    if t != Tie::None { cx.row.captured.push((l, t)) }
 }
 
 // Whether one of `acts` installs a handler as `c`.
@@ -1147,7 +1199,8 @@ pub fn valued(cx: &mut Cx, l: LocalId, cs: &Buf<CapArg>, at: usize) with Alloc, 
         },
     };
     let on = cx.row.values(at);
-    cx.row.note_on(did, line, &on);
+    // Code that no path reaches runs no callback (R-Residual clause 3).
+    if !(cx.here.dead && did is Did::Callback(_)) { cx.row.note_on(did, line, &on) };
     passes(cx, Taker::Unseen, at, 0);
     if let (Did::Runs(c), Ty::Fn(f), false) = (did, cx.ty(l_.ty), cs.is_empty()) {
         let caps = given(cx, cs);
@@ -1435,6 +1488,9 @@ pub struct Reach: forget copy {
 pub struct Follow {
     // By place in `Rows::units`.
     pub units: Buf<UnitRow>,
+    // What the arguments of calls depend on as far as the paths to those say (check::ties): by the act of
+    // the call, and the place of the argument.
+    pub ties: HashMap<(usize, u32), Tie>,
     // What every unit does, by place: `Rows` has none of it from now on, so that its copies do not.
     did: Buf<Act>,
     // The type of each value, likewise.
@@ -1448,6 +1504,9 @@ pub struct Follow {
     open: Buf<Buf<Reach>>,
     endless: Buf<Bool>,
     atoms: Buf<Buf<Atom>>,
+    // Of each unit that ends a value, the glue of the structs its item names, any of which that may run
+    // (R-NoAmbient clause 2).
+    glue_named: Buf<Buf<usize>>,
     // Whether a unit is on a cycle that need not end (R-Canon clause 9).
     recurs: Buf<Bool>,
     // The unit of each function by its number, `u32::MAX` with none.
@@ -1530,6 +1589,7 @@ impl Follow {
         cx.row.settle();
         let f = Follow {
             units: replace(&mut cx.row.units, Buf::new()),
+            ties: HashMap::new(),
             did: Buf::new(),
             sees: Buf::new(),
             callers: Buf::new(),
@@ -1538,6 +1598,7 @@ impl Follow {
             open: Buf::new(),
             endless: Buf::new(),
             atoms: Buf::new(),
+            glue_named: Buf::new(),
             recurs: Buf::new(),
             fns: Buf::new(),
             handlers: Buf::new(),
@@ -2121,6 +2182,7 @@ impl Follow {
                     for v in usize::from(s.at)..usize::from(s.at + s.len) { by[v].push(u) }
                 }
             };
+            for &v in &self.glue_named[u] { by[v].push(u) };
             if !out[u].is_empty() { left.push(u) }
         };
         while let Some(v) = left.pop() {
@@ -2214,14 +2276,15 @@ impl Follow {
 
     // What argument `i` of the call at place `at` depends on.
     pub fn tie_at(&self, at: usize, i: u32) -> Tie with Panic {
+        let found = self.ties.get(&(at, i)).copied() ?? Tie::None;
         for k in at + 1..self.did.len() {
             match self.did[k].did {
-                Did::Ties(j, t) => if i == j { return t },
+                Did::Ties(j, t) => if i == j { return earliest(t, found) },
                 Did::Hands(_, _, _) => (),
                 _ => break,
             }
         };
-        Tie::None
+        found
     }
     pub fn unit_of(&self, f: FnId) -> Option<usize> {
         let u = self.fns[..].get(usize::from(f.0)).copied()?;
@@ -3084,11 +3147,24 @@ impl Follow {
                 runs.push(to)
             }
         };
+        for u in 0..self.units.len() {
+            let to = if self.ends_some(cx, u) { named.of(cx, self, u) } else { Buf::new() };
+            for &v in &to { if !by[v].contains(&u) { by[v].push(u) } };
+            self.glue_named.push(to)
+        };
         let due = self.due();
         while due.round() {
             for u in 0..self.units.len() {
                 if !due.takes(u) { continue };
                 let more = false;
+                for k in 0..self.glue_named[u].len() {
+                    let found = self.atoms[self.glue_named[u][k]].clone();
+                    for &m in &found {
+                        if self.atoms[u].contains(&m) { continue };
+                        self.atoms[u].push(m);
+                        more = true
+                    }
+                };
                 for i in self.places(u).0..self.places(u).1 {
                     if !self.live[i] { continue };
                     let found: Buf<Atom> = Buf::new();

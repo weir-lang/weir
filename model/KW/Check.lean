@@ -224,6 +224,14 @@ def CTy.isAnswer : CTy → Bool
   | .answer _ => true
   | _ => false
 
+/-- Whether a type mentions the answer type `R`. -/
+def CTy.hasAnswer : CTy → Bool
+  | .answer _ => true
+  | .ref t | .refMut t | .cont t _ | .queue t _ | .box t | .rref _ t | .rbox _ t => t.hasAnswer
+  | .gen _ t | .tracked _ t | .pool _ t => t.hasAnswer
+  | .cons t ts => t.hasAnswer || ts.hasAnswer
+  | _ => false
+
 /-- Whether a type names a tracked or pool owner or a `Gen` handle anywhere (S6 R6): its join
 is `bound_ty`'s. -/
 def CTy.ownedIn : CTy → Bool
@@ -2736,8 +2744,7 @@ place's type may hold (`mayHold`); a loan, a shape, an instance or a frame gains
 or the state of a capability this code was handed (`seamPosition`, R-Store clause 15) gained a node that does not outlive this code (`outerStorage`), owned or not (one moved on
 some path may be live on another), or the answer (`Ctx.answer`) anything but a loan or a shape:
 R-Store; a parameter's referent is judged at the exits instead (`storedThrough`). A holder
-among `selves` (`storeOrigins`) also keeps itself where `os` holds it, which
-its type alone would drop (`mayHold`). -/
+among `selves` (`storeOrigins`) also keeps itself, which its type alone would drop (`mayHold`). -/
 def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : Landed) (os : List Nat)
     (line : Nat) (again : List Nat × List Nat := ([], [])) (selves : List Nat := []) :
     Flow × Bool :=
@@ -2755,7 +2762,7 @@ def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : Landed) (os : List Nat)
         | _, t => carriesBorrow p t)
     if !carries then (f, bad) else
     let typed := ty.orElse fun _ => c.stoodTy h
-    let kept := os.filter fun o =>
+    let kept := (if selves.contains h then uniq (os ++ [h]) else os).filter fun o =>
       (mayHold p c f0 typed o || (o == h && selves.contains h)) &&
         !(again.1.contains h && again.2.contains o)
     let seam := storage || c.selfStands.contains h || seamPosition c h && l.kind != .referent
@@ -2812,7 +2819,8 @@ def writePoints (p : Program) (c : Ctx) (wt : Option CTy) (x : Nat) : Bool :=
   | none, _ => true
 
 /-- What a value holding `os` may point at directly, its frontier, kept apart from what it reaches
-(`frontier`, decision 1141): not what a live shared loan held behind an origin lends whole, nor a
+(`frontier`, decision 1141): not what a live shared loan held behind an origin lends whole, but
+for storage an `&mut` the unit received points to (`Ctx.receivedMut`, decision 16737), nor a
 loan held behind an origin, nor a handler instance. Of the rest, what a write through the type
 `wt` stored or written through may land on (`writePoints`, any with none): its own loans' places,
 what lies behind no place of theirs, and beside those what a borrow of the type points at itself
@@ -2829,7 +2837,8 @@ def frontierBy (p : Program) (wt : Option CTy) (c : Ctx) (f : Flow) (os : List N
   let frozen (l : Nat) : Bool :=
     go (c.loans.length * c.loans.length + 2) [l] [] &&
       ((c.loans.lookup l).map (·.path.isEmpty)).getD false
-  let lent := (behind.filter frozen).flatMap fun l => ((c.loans.lookup l).map (·.base)).getD []
+  let lent := ((behind.filter frozen).flatMap fun l =>
+    ((c.loans.lookup l).map (·.base)).getD []).filter (!c.receivedMut ·)
   let own := (os.filter (!behind.contains ·)).flatMap fun l =>
     ((c.loans.lookup l).map fun ln => ln.base.filter (!ln.behind.contains ·)).getD []
   let under := (own.filter (writePoints p c wt)).flatMap fun b => f.reach (f.orig b)
@@ -3052,6 +3061,14 @@ where
     | some ln =>
       let new := uniq (ln.via.filter (!out.contains ·))
       go n (work ++ new) (out ++ new)
+
+/-- Those of `own` no other was taken through, at any depth (`outermost`). Two taken through each
+other, as a loop's passes took them, both stay: either may be the last. -/
+def outermost (c : Ctx) (own : List Nat) : List Nat :=
+  let gone := gonePast c own
+  let own := own.filter fun l => !gone.contains l || (gonePast c [l]).contains l
+  own.filter fun l => !gone.contains l ||
+    !own.any fun o => !(gonePast c [l]).contains o && (gonePast c [o]).contains l
 
 /-- Whether an `&mut` `t` may point at the place loan `l` lends, by the type of that place
 (`lies_in`): where no type is known, it may. -/
@@ -4061,7 +4078,8 @@ def capUse (c : CapInfo) (line : Nat) : M Unit := do
 /-- In `clauseWithTy`'s probe, the abstract answer `R` used as a concrete type fixes it. -/
 def answerMeets (a b : CTy) : M Unit := do
   let some none := (← get).answerHint | return
-  let concrete (t : CTy) : Bool := !(t.isAnswer || t == .never || t == .err || t == .fresh)
+  let concrete (t : CTy) : Bool :=
+    !(t.isAnswer || t == .never || t == .err || t == .fresh || t.hasErr || t.hasAnswer)
   let t? := match a, b with
     | .answer _, t => if concrete t then some t else none
     | t, .answer _ => if concrete t then some t else none
@@ -5309,15 +5327,36 @@ def movedEndsReborrows (os : List Nat) (line : Nat) : M Unit := do
         (ln.via.any above.contains && direct.any (placesMeet c ln ·)) then
       renewLoan x line
 
+/-- `movedEndsReborrows` for the `&mut`s the unit received among what a value of type `t` holding
+`os` holds (`received_ends_reborrows`, decision 16738): no loan here stands for one, so what was
+taken through it is each loan of the storage it points to that no exclusive loan of the value
+lends, but the operands of a call still checking them (`Ctx.twoPhase`), its handing check's. A type
+parameter's `&mut` is none this code can borrow through. -/
+def receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
+  let c ← getCtx
+  if c.loans.isEmpty || !os.any c.receivedMut || !(borrowPositions p t).any (hasMutBorrow p) then
+    return
+  let f ← getFlow
+  let own := if c.loans.isEmpty then [] else
+    (f.reach os).filter fun x => (c.locals.getD x default).kind == .loan
+  let lent := own.flatMap fun l => match c.loans.lookup l with
+    | some ln => if ln.excl then ln.base else []
+    | none => []
+  let base := (valueWrites p c f t os).filter fun x => c.receivedMut x && !lent.contains x
+  if base.isEmpty then return
+  endLoans { base := base } (own ++ c.twoPhase) line
+
 /-- R-Loan clause 14 at a place read as a value (`value_use_ends_reborrows`): a value of type `t`
 holding `os` that holds an `&mut` without being one ends the reborrows made through it
-(`movedEndsReborrows`); a copy of an `&mut` is a reborrow through it instead (`copyReborrow`). A
+(`movedEndsReborrows`, `receivedEndsReborrows`); a copy of an `&mut` is a reborrow through it
+instead (`copyReborrow`). A
 call operand the callee's footprint judges is not one (the caller takes `footed`). A program
 without `&mut` has no value holding one (`useEndsReborrows_free`). -/
 def useEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
   if !usesMut p || !hasMutBorrow p t then return
   if let .refMut _ := t then return
   movedEndsReborrows os line
+  receivedEndsReborrows p t os line
 
 theorem useEndsReborrows_free {p : Program} (h : usesMut p = false) (t os line) :
     useEndsReborrows p t os line = pure () := by
@@ -5327,6 +5366,11 @@ theorem useEndsReborrows_free {p : Program} (h : usesMut p = false) (t os line) 
 def handedLoans (c : Ctx) (f : Flow) (oss : List (List Nat)) : List Nat :=
   if c.loans.isEmpty then [] else
   (f.reach oss.flatten).filter fun x => (c.locals.getD x default).kind == .loan
+
+/-- The loans that say where the operands `oss` point (`operand_loans`), which the handing check
+judges: those each holds but not what another it holds was taken through. -/
+def operandLoans (c : Ctx) (f : Flow) (oss : List (List Nat)) : List Nat :=
+  uniq (oss.flatMap fun os => outermost c (handedLoans c f [os]))
 
 /-- The exclusive loans a value holding `own` reaches (`exclusive_loans`): the `&mut`s it holds,
 through which its code writes; by node. -/
@@ -6060,7 +6104,7 @@ def entryEnds (p : Program) (here : Eff) (args : M (List (List Nat))) (line : Na
   if !usesMut p then return
   let c ← getCtx
   if c.loans.isEmpty then return
-  let keep := handedLoans c (← getFlow) (← args)
+  let keep := operandLoans c (← getFlow) (← args)
   let nodes := (← scopeCaps).filterMap fun (_, ci) =>
     if here.enters.contains ci.uid then ci.node else none
   for nd in nodes do instanceEndsLoans nd keep line
@@ -6144,10 +6188,11 @@ def activateOperands (args : List Expr) (tys : List CTy) (foots : List Footprint
     let c0 ← getCtx
     let f0 ← getFlow
     let others := (oss.zipIdx.filter (·.2 != i)).map (·.1)
-    let handed := handedLoans c0 f0 others
+    let handed := operandLoans c0 f0 others
     let reached := target.base ++ behindMut p0 c0 f0 target.base
     let own := handedLoans c0 f0 ((reached.filter fun b => (f0.selfStore b).isSome).map ([·]))
-    let handedAll := (handedLoans c0 f0 oss).filter fun l => handed.contains l || !own.contains l
+    let mine := handedLoans c0 f0 [oss.getD i []]
+    let handedAll := uniq (mine.filter (!own.contains ·) ++ handed)
     let paths := match foots[i]? with
       | some (.paths ps) => ps
       | _ => [[]]
@@ -6265,7 +6310,7 @@ def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (he
       | _ => !(glueRowC p t).isEmpty || hasMutBorrow p t
     if !writer then continue
     let others := (oss.zipIdx.filter (·.2 != i)).map (·.1)
-    writerEndsLoans (oss.getD i []) w (handedLoans (← getCtx) (← getFlow) others) line
+    writerEndsLoans (oss.getD i []) w (operandLoans (← getCtx) (← getFlow) others) line
   -- A capability's instance runs here and writes what it was given (`code_runs`). A Δ_inst
   -- instance (in handler-local code, whose node is `*self`) reaches nothing the code received, as
   -- it writes none (`heldWrites`, R-Loan clause 27).
@@ -6355,6 +6400,10 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
     let atoms := valueWrites p c f lt (f.orig r)
     if !atoms.isEmpty && writesVariant p lt then
       retireVariantsBut atoms ((← ownWriter a) ++ calleeKeeps p c t)
+      -- Each operand must still have what it depends on before the call ends what it ends
+      -- (`check_args_footed`): a copy of a holder that keeps itself (R-Escape clause 4) reaches the
+      -- shape its own `&mut` writes, which a moved one's end reports already.
+      if isCopy p t then regionDeps t (oss.getD i []) none line
   let atys := tys.zipIdx.map fun (t, i) => match exps[i]? with
     | some e@(.ref _) => e
     | _ => t
@@ -6835,6 +6884,37 @@ def performDeps (p : Program) (ci : CapInfo) (op : String) (od : OpDecl) (res : 
 its own loans (`resultLoan`). -/
 def loanResult (carries : Bool) (t : CTy) (os : List Nat) (l : Nat) : M (List Nat) :=
   if carries then resultLoan t os l else pure os
+
+/-- R-Loan clause 16 (`kept_operands`, decision 16735): an `&mut` operand of `args` whose loan the
+result, of type `t` holding `os`, holds is taken past the call at `line` as a borrow of its place
+would be: shared where the result lends shared (`sharedEndsExclusive`), else exclusive, ending all
+but what the result holds itself. An operand's own loan is the exclusive one of what it holds
+(`oss`) that no other was taken through. A program without `&mut` has none (`usesMut`). -/
+def keptOperands (p : Program) (args : List Expr) (tys : List CTy) (oss : List (List Nat))
+    (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
+  if !usesMut p || !carriesBorrow p t then return
+  let c ← getCtx
+  let excl (l : Nat) : Bool := ((c.loans.lookup l).map (·.excl)).getD false
+  let own := (args.zip (tys.zip oss)).flatMap fun (a, (u, o)) =>
+    let taken := match a, u with
+      | .borrowMut .., _ => true
+      | .read .., .refMut _ => true
+      | .read .., u => isCopy p u && hasMutBorrow p u
+      | _, _ => false
+    if taken then (outermost c (o.filter fun l => (c.loans.lookup l).isSome)).filter fun l =>
+      excl l && os.contains l
+    else []
+  let held := handedLoans c (← getFlow) [os]
+  for l in uniq own do
+    let some ln := (← getCtx).loans.lookup l | continue
+    let lp : LoanPlace :=
+      { base := ln.base, behind := ln.behind, path := ln.path, through := ln.via, below := ln.below }
+    if lendsShared p t then sharedEndsExclusive lp l line
+    else endLoans lp (uniq (goneThrough c lp.through ++ held)) line
+
+theorem keptOperands_free {p : Program} (h : usesMut p = false) (args tys oss t os line) :
+    keptOperands p args tys oss t os line = pure () := by
+  simp [keptOperands, h]
 
 theorem callFooting_free {p : Program} (h : usesMut p = false) (args : List Expr) :
     callFooting p args = pure () := by
@@ -10100,6 +10180,7 @@ def chkKind : Nat → Expr → M Info
       let owners ← callOwners p ret tys
       -- R-Loan: a borrow the call returns lends a place below its argument's (`result_loan`).
       let os ← loanResult (carriesBorrow p ret) ret (uniq (allOs ++ borrowed ++ owners)) l
+      keptOperands p args tys oss ret os l
       return { ty := ret, eff := (aeff.join here).join { loans := loans1 ++ loans2 }, origins := os }
     | .perform l c op args =>
       let some b ← lookup c | do
@@ -10148,6 +10229,7 @@ def chkKind : Nat → Expr → M Info
       let ty ← performTy p ci kind od
       -- R-Loan: a borrow the op returns lends a place below its argument's (`result_loan`).
       let os ← loanResult (carriesBorrow p (CTy.of od.ret)) ty (uniq (argOs ++ deps)) l
+      keptOperands p args tys oss ty os l
       return { ty := ty, eff := (aeff.join here).join { loans := loans }, origins := os }
     | .new l c x =>
       -- `new[c] lit` (`check_allocation`, S6 R4): `c` is an `Alloc` (`alloc_cap`, W-Cap), the
@@ -10902,7 +10984,8 @@ def precheck : Nat → HandlerDecl → List (String × CapInfo) → CapSig →
 /-- The answer type the clauses fix (`clause_with_ty`), checked silently with an abstract `R`:
 the first clause value that reaches the `with` (a non-tail clause's result, a `fallible`
 clause's `abort` value) or place `R` meets a concrete type, in clause order, then `finally`'s;
-`none` when `R` stays abstract. -/
+`none` when `R` stays abstract. A type mentioning a reported mistake, which matches every body,
+or `R` itself is none it could be (`fixes_answer`). -/
 def clauseWithTy : Nat → HandlerDecl → List (String × CapInfo) → CapInfo → M (Option CTy)
   | 0, _, _, _ => return none
   | n + 1, h, inst, info => do
@@ -10910,7 +10993,8 @@ def clauseWithTy : Nat → HandlerDecl → List (String × CapInfo) → CapInfo 
     let r := CTy.answer ANSWER_TOP
     let saved := (← get).answerHint
     modify fun s => { s with mute := s.mute + 1, answerHint := some none }
-    let concrete (t : CTy) : Bool := !(t == .never || t == .err || t.isAnswer)
+    let concrete (t : CTy) : Bool :=
+      !(t == .never || t == .err || t.isAnswer || t.hasErr || t.hasAnswer)
     let mut fixed : Option CTy := none
     for cl in h.clauses do
       let some op := opDecl p h.effect cl.op | continue

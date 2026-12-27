@@ -1,0 +1,46 @@
+// A deadline of 10 ms passes over nothing that a real run finishes well within it, wherever the
+// scheduler's clock is a simulated one (docs/core.md §4 *Device turn*): a task that yields 1,000
+// times, and two that pass 400 numbers through a channel of one place, each put on its way by the
+// other's wake.
+use std::string::{String};
+use std::sync::{Channel};
+use std::task::{Join, Pool, Scope, Tasks, race_within};
+use std::time::{Duration};
+
+fn yields(j: &Join<Int>) with Free, Lock, Tasks {
+    for _i in 0..1000usize { yield_now() };
+    j.set(1)
+}
+
+fn main() with Alloc, Lock, Panic, Reactor, Sys, Threads {
+    let within = Duration::from_millis(10);
+    let ones: [Join<Int>; 1] = [Join::new()];
+    let sums: [Join<Int>; 1] = [Join::new()];
+    let c: Channel<Int> = Channel::new(1);
+    with Pool(slots(), 2, atomic(false)) {
+        let one = &ones[0];
+        let a = with Scope(open()) {
+            fork(|| yields(one));
+            race_within(within, &ones[..]).map(|r| r.1) ?? -1
+        };
+        let (sum, ch) = (&sums[0], &c);
+        let b = with Scope(open()) {
+            fork(|| {
+                for i in 0..400 {
+                    let _ = ch.send(i);
+                };
+                ch.close()
+            });
+            fork(|| {
+                let n = 0;
+                while let Some(v) = ch.recv() { n +%= v };
+                sum.set(n)
+            });
+            race_within(within, &sums[..]).map(|r| r.1) ?? -1
+        };
+        event(String::from_fmt(f"{a} {b}"))
+    }
+}
+
+//> outcome: value ()
+//> trace: 1 79800

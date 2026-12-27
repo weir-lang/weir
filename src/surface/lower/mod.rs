@@ -26,7 +26,7 @@ pub use base::KeptBase;
 pub(crate) use base::{StdBase, StdKey};
 pub use closure::literal_rows;
 pub use env::methods::builtin_methods;
-pub(crate) use env::{Made, RowUse};
+pub(crate) use env::{Made, RowUse, TraitMethod};
 #[cfg(test)]
 pub(crate) use expr::route::VIEW_METHODS;
 pub(super) use expr::route::byte_method;

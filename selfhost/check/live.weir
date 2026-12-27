@@ -235,6 +235,17 @@ pub struct Uses {
     pub backs: Buf<(usize, CapId)>,
     // By local: whether its scope's end releases an owner in it.
     pub owners: Buf<Bool>,
+    // The aborts that go on by way of a guard, which has no edge of its own to where they land: the
+    // row each is taken at, and the one it goes on from.
+    pub aborts: Buf<(usize, usize)>,
+}
+
+// Joins what is live where an abort taken at row `r` lands.
+fn aborted(s: &mut Live, more: &Uses, lands: &Buf<NodeId>, ins: &Buf<Live>, r: usize) with
+    Alloc,
+    Panic,
+{
+    for a in &more.aborts, n in lands { if a.0 == r { s.joins(&ins[n.0]) } }
 }
 
 // What is live after each row of the unit that `at` lists.
@@ -255,6 +266,13 @@ pub fn after(cx: &Cx, at: &[usize], uses: &Uses) -> Buf<Live> with Alloc, Panic 
         next[a.0].push(b);
         last[b.0].push(a)
     };
+    let node = |r: usize| NodeId(origin::number(t.nodes.partition_point(|g| g.hi <= r)));
+    let lands: Buf<NodeId> = Buf::with_capacity(uses.aborts.len());
+    for &(r, to) in &uses.aborts {
+        let to = node(to);
+        last[to.0].push(node(r));
+        lands.push(to)
+    };
     let more = true;
     while more {
         more = false;
@@ -262,7 +280,10 @@ pub fn after(cx: &Cx, at: &[usize], uses: &Uses) -> Buf<Live> with Alloc, Panic 
             if !due[i] { continue };
             due[i] = false;
             let s = leaving(&next[i], &ins);
-            for r in (t.nodes[i].lo..t.nodes[i].hi).iter().rev() { s.step(cx, uses, r) };
+            for r in (t.nodes[i].lo..t.nodes[i].hi).iter().rev() {
+                s.step(cx, uses, r);
+                aborted(&mut s, uses, &lands, &ins, r)
+            };
             if &s == &ins[i] { continue };
             let there = &mut ins[i];
             *there = s;
@@ -277,7 +298,10 @@ pub fn after(cx: &Cx, at: &[usize], uses: &Uses) -> Buf<Live> with Alloc, Panic 
     for &r in at {
         let i = t.nodes.partition_point(|g| g.hi <= r);
         let s = leaving(&next[i], &ins);
-        for k in (r + 1..t.nodes[i].hi).iter().rev() { s.step(cx, uses, k) };
+        for k in (r + 1..t.nodes[i].hi).iter().rev() {
+            s.step(cx, uses, k);
+            aborted(&mut s, uses, &lands, &ins, k)
+        };
         out.push(s)
     };
     out
@@ -338,6 +362,19 @@ pub fn comes_back(cx: &Cx, at: usize) -> Bool with Alloc, Panic {
         }
     };
     false
+}
+
+// The nodes that some path comes to after row `at`: its own among them where it comes back.
+pub fn reached(cx: &Cx, at: usize) -> BitSet<usize> with Alloc, Panic {
+    let t = &cx.here.trace;
+    let (left, met): (Buf<usize>, BitSet<usize>) = (Buf::new(), BitSet::new());
+    left.push(t.nodes.partition_point(|g| g.hi <= at));
+    while let Some(n) = left.pop() {
+        for &(a, b) in &t.edges {
+            if usize::from(a.0) == n && met.insert(usize::from(b.0)) { left.push(usize::from(b.0)) }
+        }
+    };
+    met
 }
 
 // The locals that may hold a value as each row of the unit that `at` lists starts, as far as moves say.

@@ -235,6 +235,16 @@
 //! of a holder's `&mut` field stored beside it, the referent then written and the result read
 //! (`shared_holder_freeze`); and decision 15421's: a `finally` moving a field out under the own
 //! capability's result (`finally_move_result`).
+//! And decision 16730's: a call writing part of a place beside an operand borrowed through a
+//! holder of a borrow of the whole, the holder read after it (`operand_through_holder`).
+//! And decision 16731's: an `&out` parameter borrowed or pointed elsewhere before its storage is
+//! set (`out_param_named`).
+//! And decision 16732's: a clause's value made of the answer it is given as if that were a
+//! borrow, or of a type holding it (`answer_unfixed`).
+//! And decision 16734's: a call's result declared to borrow a field, its argument's storage then
+//! written or ended (`field_origin_storage`).
+//! And decisions 16735 to 16737's: an `&mut` beside a shared borrow of the same place, kept by a
+//! callee's result or taken through a received `&mut` (`mut_beside_shared`).
 
 use super::*;
 use weir::check::Rule;
@@ -297,6 +307,7 @@ holes! { |o, d|
     clause_portable_callback 30 [Escape, HandOut, Spawn] (o);
     abort_value 30 [Escape, HandOut] (o, d);
     cancelled_answer 30 [Type] (o);
+    answer_unfixed 30 [Type] (o);
     element_of_result 30 [Loan] (o);
     field_elements_written 30 [Loan] (o);
     closure_fact_lent 30 [EntryFact] (o);
@@ -461,6 +472,8 @@ holes! { |o, d|
     installed_alias_reentry 40 [NoReentry] (o);
     guarded_slot_abort 30 [Escape, Bound] (o);
     release_writes_fact 30 [EntryFact] (o);
+    owner_handed_writes 30 [Spawn, EntryFact] (o);
+    cap_beside_writer 30 [Spawn, EntryFact] (o);
     shared_reentry 40 [NoReentry] (o);
     owner_over_loan 30 [Loan] (o);
     array_range_escape 30 [Escape, Loan] (o);
@@ -481,6 +494,7 @@ holes! { |o, d|
     glue_peer_borrow 60 [RegionRef, Escape] (o);
     abort_value_migrates 60 [Migrate, Bound] (o);
     dyn_call_cap_region 30 [Home] (o);
+    out_param_named 30 [Init] (o);
     canon_other_param 30 [Escape] (o);
     owner_arg_region 30 [Home] (o);
     owner_brand_lent 30 [Name, Home] (o);
@@ -488,6 +502,9 @@ holes! { |o, d|
     region_handing 40 [Spawn] (o);
     capability_handing 40 [Spawn] (o);
     generic_handler_writes 40 [Spawn] (o);
+    operand_through_holder 30 [Loan] (o);
+    field_origin_storage 30 [Loan, Escape] (o);
+    mut_beside_shared 30 [Loan] (o);
     holder_call_result 30 [Loan] (o);
     shared_holder_freeze 30 [Loan] (o);
     finally_move_result 30 [Loan] (o);
@@ -12109,6 +12126,169 @@ impl<S: Source> Gen<S> {
         ));
     }
 
+    /// An arena over a handler whose `free` clause writes `y` is handed on beside `y` or a
+    /// borrow of it: to a function whose closure empties the slot, one that reads the borrow
+    /// around the release, a capability whose state holds the slot, a struct's `drop`
+    /// (decisions 16635, 16636). Neighbour: a node of another arena.
+    fn owner_handed_writes(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let (k, w, need, mk, empty) = (
+            self.fresh("Kx"),
+            self.fresh("Wx"),
+            self.fresh("needx"),
+            self.fresh("mkx"),
+            self.fresh("emptyx"),
+        );
+        let (a, y, c, z, b, o, use_) = (
+            self.fresh("ax"),
+            self.fresh("yx"),
+            self.fresh("cx"),
+            self.fresh("zx"),
+            self.fresh("bx"),
+            self.fresh("ox"),
+            self.fresh("usex"),
+        );
+        self.items
+            .push(format!("struct {k}: forget copy {{ v: Int }}"));
+        self.items.push(format!(
+            "handler {w}<r: region>[up: Alloc](y: Ref[r] {k}) for Alloc region up shared {{ tail alloc(l: Layout) {{ up.alloc(l) }} tail free(m: Mem[_]) {{ let y = self.y; y.v = 99; up.free(m) }} tail resize(m: &mut Mem[_], l: Layout) {{ up.resize(m, l) }} }}"
+        ));
+        self.items
+            .push(format!("fn {need}(x: Int) -> Int requires x < 10 {{ x }}"));
+        self.items.push(format!(
+            "fn {mk}[b: Alloc]() -> Option<Arena> {{ let a = arena[b](); let r = alloc_ref(a, 5); Some<Arena>(a) }}"
+        ));
+        self.items.push(format!(
+            "fn {empty}(h: &mut Option<Arena>) -> Unit {{ *h = None<Arena>() }}"
+        ));
+        let at = match self.chance(0.35) {
+            true => &z,
+            false => &y,
+        };
+        let call = match self.rng.below(4) {
+            0 => {
+                let run = self.fresh("runx");
+                self.items
+                    .push(format!("fn {run}(f: fn() -> Unit) -> Unit {{ f() }}"));
+                self.items.push(format!(
+                    "fn {use_}<r: region>(o: &mut Option<Arena>, y: Ref[r] {k}) -> Int {{ let p = &*y; if p.v < 10 {{ {run}(|| -> Unit {{ {empty}(&mut *o) }}); {need}(p.v) }} else {{ 0 }} }}"
+                ));
+                format!("{use_}(&mut {o}, {at})")
+            }
+            1 => {
+                self.items.push(format!(
+                    "fn {use_}(o: &mut Option<Arena>, p: &{k}) -> Int {{ let n = p.v; {empty}(o); n +% p.v }}"
+                ));
+                format!("{use_}(&mut {o}, &*{at})")
+            }
+            2 => {
+                let (e, h, g) = (self.fresh("Ex"), self.fresh("Hx"), self.fresh("gx"));
+                self.items
+                    .push(format!("effect {e} {{ tail op go() -> Unit; }}"));
+                self.items.push(format!(
+                    "handler {h}(mut o: &mut Option<Arena>) for {e} {{ tail go() {{ *self.o = None<Arena>() }} }}"
+                ));
+                self.items.push(format!(
+                    "fn {use_}<r: region>[g: {e}](y: Ref[r] {k}) -> Int {{ let p = &*y; if p.v < 10 {{ g.go(); {need}(p.v) }} else {{ 0 }} }}"
+                ));
+                format!("with {g} = {h}(&mut {o}) {{ {use_}[{g}]({at}) }}")
+            }
+            _ => {
+                let (s, d) = (self.fresh("Sx"), self.fresh("dx"));
+                self.items.push(format!(
+                    "fn {use_}(o: &mut Option<Arena>, p: &{k}) -> Int {{ let n = p.v; {empty}(o); n +% p.v }}"
+                ));
+                self.items.push(format!(
+                    "struct {s}: destruct {{ o: Option<Arena>, p: &{k} }} drop {{ let n = {use_}(&mut self.o, self.p); () }}"
+                ));
+                format!("{{ let {d} = {s} {{ o: {mk}[{b}](), p: &*{at} }}; destroy {d}; 0 }}")
+            }
+        };
+        out.push(format!(
+            "{{ let {a} = arena[{al}](); let {y} = alloc_ref({a}, {k} {{ v: 3 }}); let {c} = arena[{al}](); let {z} = alloc_ref({c}, {k} {{ v: 4 }}); with {b} = {w}[{al}]({y}) {{ let {o} = {mk}[{b}](); {call} }}; () }};"
+        ));
+    }
+    /// A capability whose clause runs a callback holds a node in its state and relies on what it
+    /// read there; what the run writes is that node: the closure handed, another capability, one
+    /// made over a parameter, a second instance of a `with` (decision 16640). Neighbour: a node
+    /// of another arena.
+    fn cap_beside_writer(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let (k, v, go, h, w, need) = (
+            self.fresh("Kx"),
+            self.fresh("Vx"),
+            self.fresh("Gx"),
+            self.fresh("Hx"),
+            self.fresh("Wx"),
+            self.fresh("needx"),
+        );
+        let (a, y, c, z, g, s, use_) = (
+            self.fresh("ax"),
+            self.fresh("yx"),
+            self.fresh("cx"),
+            self.fresh("zx"),
+            self.fresh("gx"),
+            self.fresh("sx"),
+            self.fresh("usex"),
+        );
+        self.items
+            .push(format!("struct {k}: forget copy {{ v: Int }}"));
+        self.items.push(format!(
+            "effect {v} {{ tail op visit(f: fn() -> Unit) -> Int; }}"
+        ));
+        self.items
+            .push(format!("effect {go} {{ tail op go() -> Unit; }}"));
+        self.items
+            .push(format!("fn {need}(x: Int) -> Int requires x < 10 {{ x }}"));
+        self.items.push(format!(
+            "handler {h}<r: region>(y: Ref[r] {k}) for {v} {{ tail visit(f: fn() -> Unit) {{ let y = self.y; let p = &*y; if p.v < 10 {{ f(); {need}(p.v) }} else {{ 0 }} }} }}"
+        ));
+        self.items.push(format!(
+            "handler {w}<r: region>(y: Ref[r] {k}) for {go} {{ tail go() {{ let y = self.y; y.v = 99 }} }}"
+        ));
+        let at = match self.chance(0.35) {
+            true => &z,
+            false => &y,
+        };
+        let call = match self.rng.below(5) {
+            0 => format!("{g}.visit(|| -> Unit {{ {at}.v = 99 }})"),
+            1 => {
+                self.items.push(format!(
+                    "fn {use_}[g: {v}](f: fn() -> Unit) -> Int {{ g.visit(f) }}"
+                ));
+                format!("{use_}[{g}](|| -> Unit {{ {at}.v = 99 }})")
+            }
+            2 => {
+                self.items.push(format!(
+                    "fn {use_}[g: {v}, w: {go}]() -> Int {{ g.visit(|| -> Unit {{ w.go() }}) }}"
+                ));
+                format!("with {s} = {w}({at}) {{ {use_}[{g}, {s}]() }}")
+            }
+            3 => {
+                self.items.push(format!(
+                    "fn {use_}<r: region>[g: {v}](y: Ref[r] {k}) -> Int {{ g.visit(|| -> Unit {{ y.v = 99 }}) }}"
+                ));
+                format!("{use_}[{g}]({at})")
+            }
+            _ => {
+                let (e, t, x) = (self.fresh("Ex"), self.fresh("Tx"), self.fresh("tx"));
+                self.items
+                    .push(format!("effect {e} {{ tail op two() -> Int; }}"));
+                self.items.push(format!(
+                    "handler {t}[g: {v}, w: {go}] for {e} {{ tail two() {{ g.visit(|| -> Unit {{ w.go() }}) }} }}"
+                ));
+                format!("with {s} = {w}({at}) {{ with {x} = {t}[{g}, {s}] {{ {x}.two() }} }}")
+            }
+        };
+        out.push(format!(
+            "{{ let {a} = arena[{al}](); let {y} = alloc_ref({a}, {k} {{ v: 3 }}); let {c} = arena[{al}](); let {z} = alloc_ref({c}, {k} {{ v: 4 }}); let n = with {g} = {h}({y}) {{ {call} }}; () }};"
+        ));
+    }
+
     /// A slot declared in a guarded block holds an arena over a handler installed inside it,
     /// where an abort crosses that `with` and then ends the block on its way to the guard
     /// (decision 16575), in one arm or two, by a `cancel`, the slot an `Option`. Neighbour: the
@@ -14083,6 +14263,277 @@ impl<S: Source> Gen<S> {
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// R-Loan clause 15 (decision 16730): `bump(&mut p.a, &z.b)`, `z` holding a borrow of `p` (in a
+    /// local, taken through another, in a struct, or an `&mut`), writes `p.a` beside an operand taken
+    /// through `z`, inline or from a local, in either order, and `z.a` is read after it: R-Loan
+    /// (unchecked, frozen-referent but for the `&mut`). The base accepted each. The neighbours read
+    /// `p.a` or what the call hands back of `z.b`.
+    fn operand_through_holder(&mut self, out: &mut Vec<String>) {
+        let [t, w, bump, name] = ["Oh", "OhW", "oh_bump", "operand_through"].map(|n| self.fresh(n));
+        self.items
+            .push(format!("struct {t}: forget {{ a: Int, b: Int }}"));
+        let (hold, z) = match self.rng.below(4) {
+            0 => ("let z = &p;".to_string(), "z"),
+            1 => ("let z0 = &p; let z = &*z0;".to_string(), "z"),
+            2 => ("let z = &mut p;".to_string(), "z"),
+            _ => {
+                self.items
+                    .push(format!("struct {w}: forget {{ r: &{t}, n: Int }}"));
+                (format!("let w = {w} {{ r: &p, n: 0 }};"), "w.r")
+            }
+        };
+        let (bind, y) = match self.chance(0.5) {
+            true => (String::new(), format!("&{z}.b")),
+            false => (format!("let y = &{z}.b;"), "y".to_string()),
+        };
+        let (params, args) = match self.chance(0.5) {
+            true => ("x: &mut Int, y: &Int", format!("&mut p.a, {y}")),
+            false => ("y: &Int, x: &mut Int", format!("{y}, &mut p.a")),
+        };
+        self.items
+            .push(format!("fn {bump}({params}) -> &{{y}} Int {{ *x = 5; y }}"));
+        let read = match self.rng.below(3) {
+            0 => "p.a".to_string(),
+            1 => "*r".to_string(),
+            _ => format!("{z}.a"),
+        };
+        let v = self.simple_int().code;
+        self.items.push(format!(
+            "fn {name}(n: Int) -> Int {{\n    let p = {t} {{ a: n, b: 2 }};\n    {hold} {bind}\n    let r = {bump}({args});\n    {read}\n}}"
+        ));
+        let call = Val::int(format!("{name}({v})")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// R-Escape clause 2 (decision 16734): a function or op declared `-> &{p.a} Int`, `&{p.k.u}`
+    /// or `&mut {p.a}` lends storage of what its argument borrows, a local's holding another
+    /// borrow or what a received `&mut` points to (a parameter, one a struct holds, a clause's
+    /// state), which is then written, or ends with its block, before the result is read: R-Loan
+    /// or R-Escape (unchecked, frozen-referent or borrow-liveness but for the `&mut`). The base
+    /// accepted each. The neighbours read the result first, or declare the field that is a
+    /// borrow out of storage the result could not point at.
+    fn field_origin_storage(&mut self, out: &mut Vec<String>) {
+        let [k, t, w, get, e, h, go, hs, name] = [
+            "FoK",
+            "FoP",
+            "FoW",
+            "fo_get",
+            "FoE",
+            "FoH",
+            "FoG",
+            "FoS",
+            "field_origin",
+        ]
+        .map(|n| self.fresh(n));
+        self.items
+            .push(format!("struct {k}: forget copy {{ u: Int, v: Int }}"));
+        let v = self.simple_int().code;
+        let call = Val::int(format!("{name}({v})")).calling(true);
+        if self.rng.below(5) == 0 {
+            self.items
+                .push(format!("struct {t}: forget {{ r: &Int, s: &Int }}"));
+            self.items
+                .push(format!("fn {get}(p: &{t}) -> &{{p.r}} Int {{ p.r }}"));
+            self.items.push(format!(
+                "fn {name}(n: Int) -> Int {{ let r = {{ let p = {t} {{ r: &n, s: &n }}; {get}(&p) }}; *r }}"
+            ));
+            self.let_val(out, Ty::Int, call, 0.0);
+            return;
+        }
+        self.items
+            .push(format!("struct {t}: forget {{ a: Int, k: {k}, r: &Int }}"));
+        let (m, path) = [("", "a"), ("", "k.u"), ("mut ", "a")][self.rng.below(3)];
+        let sig = format!("(p: &{m}{t}) -> &{m}{{p.{path}}} Int");
+        let made = format!("{t} {{ a: n, k: {k} {{ u: n, v: 1 }}, r: &z }}");
+        let of_op = self.chance(0.3);
+        let get = match of_op {
+            true => {
+                self.items
+                    .push(format!("effect {e} {{ tail op {get}{sig}; }}"));
+                self.items.push(format!(
+                    "handler {h} for {e} {{ tail {get}(p: &{m}{t}) {{ &{m}p.{path} }} }}"
+                ));
+                format!("g.{get}")
+            }
+            false => {
+                self.items.push(format!("fn {get}{sig} {{ &{m}p.{path} }}"));
+                get
+            }
+        };
+        let read_first = self.rng.below(4) == 0;
+        let body = |p: &str| {
+            let body = match read_first {
+                true => format!("let r = {get}(&{m}{p}); let x = *r; {p}.{path} = 9; x"),
+                false => format!("let r = {get}(&{m}{p}); {p}.{path} = 9; *r"),
+            };
+            match of_op {
+                true => format!("with g = {h} {{ {body} }}"),
+                false => body,
+            }
+        };
+        let main = match self.rng.below(5) {
+            0 => format!("let p = {made}; {}", body("p")),
+            1 if !of_op => format!("let r = {{ let p = {made}; {get}(&{m}p) }}; *r"),
+            2 => {
+                self.items
+                    .push(format!("struct {w}: forget {{ p: &mut {t}, n: Int }}"));
+                self.items.push(format!(
+                    "fn {go}(w: &mut {w}) -> Int {{ {} }}",
+                    body("(*w.p)")
+                ));
+                format!("let p = {made}; let w = {w} {{ p: &mut p, n: 0 }}; {go}(&mut w)")
+            }
+            3 => {
+                self.items
+                    .push(format!("effect {go} {{ tail op go() -> Int; }}"));
+                self.items.push(format!(
+                    "handler {hs}(mut p: &mut {t}) for {go} {{ tail go() {{ {} }} }}",
+                    body("(*self.p)")
+                ));
+                format!("let p = {made}; with s = {hs}(&mut p) {{ s.go() }}")
+            }
+            _ => {
+                self.items.push(format!(
+                    "fn {go}(p: &mut {t}) -> Int {{ {} }}",
+                    body("(*p)")
+                ));
+                format!("let p = {made}; {go}(&mut p)")
+            }
+        };
+        self.items
+            .push(format!("fn {name}(n: Int) -> Int {{ let z = 0; {main} }}"));
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decisions 16735 to 16737: a struct holding an `&mut` beside a shared borrow of the place
+    /// that points to, got as the result of a call that writes nothing (`ro(&mut a)`, in the
+    /// literal or by a store), by a getter declared to borrow the `&mut`'s field, or through the
+    /// received `&mut` and stored beside it, then written through before the shared one is read:
+    /// R-Loan (unchecked, frozen-referent). The base accepted each. The neighbours borrow another
+    /// place, or read first.
+    fn mut_beside_shared(&mut self, out: &mut Vec<String>) {
+        let [t, ro, get, us, name] =
+            ["MbS", "mb_ro", "mb_get", "mb_us", "mut_beside"].map(|n| self.fresh(n));
+        let extra = self.chance(0.5);
+        let (field, init) = match extra {
+            true => (", n: Int", ", n: 3"),
+            false => ("", ""),
+        };
+        self.items.push(format!(
+            "struct {t}: forget {{ w: &mut Int, p: &Int{field} }}"
+        ));
+        let read_first = self.rng.below(4) == 0;
+        let end = |w: &str, p: &str| match read_first {
+            true => format!("let x = {p}; {w} = 5; x"),
+            false => format!("{w} = 5; {p}"),
+        };
+        let v = self.simple_int().code;
+        match self.rng.below(4) {
+            k @ (0 | 1) => {
+                let b = if self.rng.below(4) == 0 { "b" } else { "a" };
+                self.items
+                    .push(format!("fn {ro}(x: &mut Int) -> &Int {{ &*x }}"));
+                self.items.push(format!(
+                    "fn {us}(s: {t}) -> Int {{ {} }}",
+                    end("*s.w", "*s.p")
+                ));
+                let made = match k {
+                    0 => format!("{us}({t} {{ w: &mut a, p: {ro}(&mut {b}){init} }})"),
+                    _ => format!(
+                        "let s = {t} {{ w: &mut a, p: &z{init} }}; s.p = {ro}(&mut {b}); {us}(s)"
+                    ),
+                };
+                self.items.push(format!(
+                    "fn {name}(n: Int) -> Int {{ let a = n; let b = 1; let z = 0; {made} }}"
+                ));
+            }
+            2 => {
+                self.items
+                    .push(format!("fn {get}(s: &{t}) -> &{{s.w}} Int {{ &*s.w }}"));
+                self.items.push(format!(
+                    "fn {us}(s: {t}) -> Int {{ let r = {get}(&s); {} }}",
+                    end("*s.w", "*r")
+                ));
+                self.items.push(format!(
+                    "fn {name}(n: Int) -> Int {{ let a = n; let z = 0; {us}({t} {{ w: &mut a, p: &z{init} }}) }}"
+                ));
+            }
+            _ => {
+                self.items.push(format!(
+                    "fn {us}(s: {t}) -> Int {{ s.p = &*s.w; {} }}",
+                    end("*s.w", "*s.p")
+                ));
+                self.items.push(format!(
+                    "fn {name}(n: Int) -> Int {{ let a = n; let z = 0; {us}({t} {{ w: &mut a, p: &z{init} }}) }}"
+                ));
+            }
+        }
+        let call = Val::int(format!("{name}({v})")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// R-Init clause 2 (decision 16731): `&out` parameter `p` named by a borrow (`&mut p`, `&p`,
+    /// kept in a local or handed to a callee that reads through it) or pointed elsewhere (`p = q`)
+    /// before `*p` is set, each accepted by the base (unchecked, an uninitialised read in the
+    /// callee or the caller). The neighbours, one draw in three, set `*p` first.
+    fn out_param_named(&mut self, out: &mut Vec<String>) {
+        let [t, peek, init, name] =
+            ["Ou", "ou_peek", "ou_init", "out_param"].map(|n| self.fresh(n));
+        self.items
+            .push(format!("struct {t}: forget copy {{ a: Int }}"));
+        self.items
+            .push(format!("fn {peek}(p: &mut &mut {t}) -> Int {{ (**p).a }}"));
+        let named = match self.rng.below(5) {
+            0 => "let z = &mut p; let r = (**z).a;".to_string(),
+            1 => "let z = &p; let r = (**z).a;".to_string(),
+            2 => format!("let r = {peek}(&mut p);"),
+            3 => "let z = &mut p; *z = q; let r = 1;".to_string(),
+            _ => "p = q; let r = 1;".to_string(),
+        };
+        let body = match self.rng.below(3) {
+            0 => format!("p.a = 4; {named}"),
+            _ => format!("{named} p.a = 4;"),
+        };
+        self.items.push(format!(
+            "fn {init}(p: &out {t}, q: &mut {t}) -> Int {{ {body} r }}"
+        ));
+        let v = self.simple_int().code;
+        self.items.push(format!(
+            "fn {name}(n: Int) -> Int {{\n    let s: {t} = uninit;\n    let o = {t} {{ a: n }};\n    let r = {init}(&mut s, &mut o);\n    r +% s.a\n}}"
+        ));
+        let call = Val::int(format!("{name}({v})")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// R-Clause clause 7 (decision 16732): a clause whose value is made of the answer `r` it is
+    /// given as if that were a borrow (`&mut *r`, `&*r`), so that its type mentions a reported
+    /// error, which the base took for the answer's and matched with every body (unchecked, `*`
+    /// meets an `Int`), or is an array of `r`, no type `r` could have. The neighbours hand `r`
+    /// back or use it as an `Int`.
+    fn answer_unfixed(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let [e, h, n] = ["Au", "AuH", "h"].map(|n| self.fresh(n));
+        let value = [
+            "&mut *r",
+            "&*r",
+            "{ let q = &mut *r; q }",
+            "[r]",
+            "r",
+            "r +% 1",
+        ][self.rng.below(6)];
+        let kind = ["once", "linear"][self.rng.below(2)];
+        self.items
+            .push(format!("effect {e} {{ {kind} op a() -> Unit; }}"));
+        self.items.push(format!(
+            "handler {h}[al: Alloc] for {e} {{ {kind} a() cont k {{ let r = resume k(()); {value} }} }}"
+        ));
+        let v = self.simple_int().code;
+        let code = format!("with {n} = {h}[{al}] {{ {n}.a(); {v} }}");
+        self.let_val(out, Ty::Int, Val::int(code), 0.0);
     }
 
     /// Decision 13710: an `&mut` of a place holding an `&mut` (`&mut w` of `w: &mut P`, `&mut t`

@@ -196,6 +196,9 @@ pub struct Loan {
     pub holder: Bool,
     // Whether it is an operand's, which ends nothing before the call takes it (clause 16).
     pub reserved: Bool,
+    // The row of what takes that operand: from there on it waits no more. A loop goes over the rows
+    // before it again.
+    taken: u32,
     // The same loan as a loop's pass before took it, and whether this is one.
     past: Option<u32>,
     before: Bool,
@@ -261,6 +264,8 @@ pub struct Lending {
     pub gained: Buf<(u32, u32)>,
     // Those that it may come to borrow the state of a capability parameter of: `.0` of `.1`.
     pub put: Buf<(u32, u32)>,
+    // Those that it may come to hold an owner of that such a one backs: `.0` by `.1`.
+    pub backed: Buf<(u32, u32)>,
     // The rows that ended a loan only where a pointer still holds `.2`.
     pub instead: Buf<(u32, Dep, Dep)>,
     // What the callback of each lock was lent, and what holds the mutex.
@@ -297,6 +302,7 @@ impl Lending {
             reshaped: Buf::new(),
             gained: Buf::new(),
             put: Buf::new(),
+            backed: Buf::new(),
             instead: Buf::new(),
             payloads: Buf::new(),
         }
@@ -840,7 +846,12 @@ impl Lending {
         let lent: BitSet<Dep> = BitSet::new();
         for d in &behind {
             if self.is_frozen(d) && let Some(l) = self.loan(d) {
-                lent.union_with(&l.at.base);
+                // No loan here says where an `&mut` that was received points.
+                for x in &l.at.base {
+                    if !self.is_received(cx, x) {
+                        lent.insert(x);
+                    }
+                }
             }
         };
         let own: BitSet<Dep> = BitSet::new();
@@ -1192,14 +1203,6 @@ impl Lending {
         false
     }
 
-    // Whether loan `d`, live or ended, is an exclusive one that the storage it lends a part of holds.
-    pub fn is_own_part(&self, d: Dep) -> Bool with Alloc, Panic {
-        let l = self.loan(d) ?? return false;
-        l.excl
-            && !l.at.path.is_empty()
-            && l.at.base.iter().any(|x| self.of(x).iter().any(|h| h.of == d))
-    }
-
     // Whether a write through storage `d` may reach past it, by an `&mut` it holds.
     pub fn holds_mut(&mut self, cx: &mut Cx, d: Dep) -> Bool with Alloc, Panic {
         match self.web.what(d) {
@@ -1316,15 +1319,48 @@ impl Lending {
         out.difference_with(&lent);
         let received: BitSet<Dep> = BitSet::new();
         for d in &out {
-            if let What::Behind(k) = self.web.what(d) {
-                let by = cx.ty(self.stands[k].by);
-                if !(by is Ty::Borrow(Mutability::Shared, _)) {
-                    received.insert(d);
-                }
+            if self.is_received(cx, d) {
+                received.insert(d);
             }
         };
         out.difference_with(&received);
         out
+    }
+
+    // Whether `d` is storage that an `&mut` the unit received may point to: it plays that loan (clause 11).
+    fn is_received(&self, cx: &Cx, d: Dep) -> Bool with Panic {
+        if let What::Behind(k) = self.web.what(d) {
+            !(cx.ty(self.stands[k].by) is Ty::Borrow(Mutability::Shared, _))
+        } else {
+            false
+        }
+    }
+
+    // A value holding `origins`, which may write `to`, is moved: what was taken through an `&mut` that it
+    // received ends, as `used_whole` ends that of one made here (clauses 11 and 14).
+    pub fn moved_received(
+        &mut self,
+        cx: &mut Cx,
+        origins: &BitSet<Dep>,
+        to: &BitSet<Dep>,
+        e: End,
+    ) with Alloc, Panic {
+        let all = self.reach(origins);
+        let lent: BitSet<Dep> = BitSet::new();
+        for d in &self.exclusive(&all) {
+            if let Some(l) = self.loan(d) {
+                lent.union_with(&l.at.base);
+            }
+        };
+        let s = Spot::new();
+        for d in to {
+            if self.is_received(cx, d) && !lent.contains(d) {
+                s.base.insert(d);
+            }
+        };
+        if s.base.is_empty() { return };
+        all.union_with(&self.waiting(e.row));
+        self.ends(cx, &s, &all, e)
     }
 
     // Whether two places are of elements that the facts keep apart: some of ranges that are apart in
@@ -1547,6 +1583,7 @@ impl Lending {
         for (d, holds) in &self.payloads {
             if !meets(&l.at.base, holds) { continue };
             let lent = self.live(*d);
+            left.remove(*d);
             left.difference_with(&lent);
             left.difference_with(&self.above(&lent))
         };
@@ -1666,7 +1703,7 @@ impl Lending {
         let through = self.exclusive(&s.through);
         for d in &at.base {
             // One from outside stands for the `&mut` that leads there.
-            if self.web.what(d) is What::Behind(_) | What::Fields {
+            if self.web.what(d) is What::Behind(_) | What::Fields | What::Payload(_) {
                 through.insert(d);
             }
         };
@@ -1707,7 +1744,7 @@ impl Lending {
     fn shares(&mut self, cx: &Cx, s: &Spot, d: Dep, e: End) with Alloc, Panic {
         if self.is_shared_state(cx, s) { return };
         let keep = self.reached(s, d);
-        keep.union_with(&self.waiting());
+        keep.union_with(&self.waiting(e.row));
         keep.union_with(&replace(&mut self.spared, BitSet::new()));
         keep.union_with(&self.captured);
         let over: Buf<Dep> = Buf::new();
@@ -1740,18 +1777,23 @@ impl Lending {
         keep
     }
 
-    // The loans of operands whose call has not run (clause 16).
-    fn waiting(&self) -> BitSet<Dep> with Alloc, Panic {
+    // The loans of operands whose call has not run as row `at` does (clause 16).
+    fn waiting(&self, at: u32) -> BitSet<Dep> with Alloc, Panic {
         let out: BitSet<Dep> = BitSet::new();
         for &d in &self.web.holders(&self.now) {
             if !(self.web.what(d) is What::Made(_)) { continue };
             for x in &self.live(d) {
-                if let Some(l) = self.loan(x) && l.reserved {
+                if let Some(l) = self.loan(x) && l.reserved && at < l.taken {
                     out.insert(x);
                 }
             }
         };
         out
+    }
+
+    // The call or the `with` that loan `d` waited for has it, at row `at`.
+    pub fn settles(&mut self, d: Dep, at: u32) with Panic {
+        if let What::Loan(i) = self.web.what(d) { self.loans[i].taken = at }
     }
 
     // Whether `s` is the state that a clause of a `shared` receiver borrows (clause 4).
@@ -1889,6 +1931,7 @@ impl Lending {
             excl: false,
             holder: false,
             reserved: false,
+            taken: 0xffff_ffff,
             past: None,
             before: false,
         });
@@ -1977,7 +2020,7 @@ impl Lending {
             self.below = None;
             if behind && !self.is_shared_state(cx, s) {
                 let keep = self.reached(s, d);
-                keep.union_with(&self.waiting());
+                keep.union_with(&self.waiting(e.row));
                 self.pierces(cx, s, &keep, true, e)
             }
         };
@@ -2252,6 +2295,12 @@ impl Lending {
             }
         };
         out
+    }
+
+    // The loans that say where a value holding `origins` points, which the handing of an operand judges:
+    // those that no other it holds was taken through (clause 15).
+    pub fn pointed_by(&self, origins: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        self.top(&self.loans_of(origins))
     }
 
     // Whether storage of type `t`, `None` where none says it, may hold a borrow of `d`.

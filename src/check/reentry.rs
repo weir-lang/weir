@@ -12,6 +12,11 @@ impl CapInfo {
     pub(super) fn runs(&self) -> impl Iterator<Item = usize> + Clone + '_ {
         self.entered().chain(self.backs.iter().copied())
     }
+    /// What entering it writes that a value may reach (`CapInfo::puts`): all but the allocator
+    /// state of an owner, which no handle reaches (R-Owner clause 12).
+    pub(super) fn reached_puts(&self) -> impl Iterator<Item = &Storage> {
+        (self.puts.iter()).filter(|s| !matches!(s, Storage::Allocator(_)))
+    }
 }
 
 /// What a closure is handed to: a callee or an op, the capabilities it was given, what each

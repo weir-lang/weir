@@ -254,6 +254,7 @@ impl<'p> Checker<'p> {
         // What the enclosing expression evaluates after this operand is live during it.
         Liveness::push(&mut ctx.live, self.live.after_expr(e));
         let outer = self.at.replace(e.id);
+        let dead = flow.dead;
         // A block, `if` or `unsafe` block where a `Group` may be passes that on to its tails.
         if self.group_spots.contains(&e.id) {
             let tails: Vec<ExprId> = match &e.kind {
@@ -306,6 +307,10 @@ impl<'p> Checker<'p> {
         // value's own owner, or one behind a borrow, keeps it.
         if let Cow::Owned(t) = info.ty.stored_brands(true) {
             info.ty = t;
+        }
+        // Code on a dead path runs no callback.
+        if dead {
+            info.eff.calls.clear();
         }
         info.eff.mark_sites(e.span, e.id);
         self.keep_origins(ctx, &info.ty, &mut info.origins);
@@ -497,7 +502,10 @@ impl<'p> Checker<'p> {
                     self.err(Rule::Type, span, self.unlent(place));
                 }
                 let arg = ctx.call_args.get(&e.id).copied().unwrap_or_default();
-                if !arg.out {
+                // An `&out` argument is storage the call sets, never a parameter whose own
+                // storage is unset.
+                let unset = |id| ctx.unset_out(flow, id).is_some();
+                if !arg.out || ctx.var_local(place).is_some_and(unset) {
                     self.init_read(ctx, flow, place, span);
                 }
                 self.no_node_borrow(ctx, *m, place, span);
@@ -686,6 +694,11 @@ impl<'p> Checker<'p> {
                 ctx.destroyed_tparams.extend(inner.iter().cloned());
                 if self.check_bound_names(bound, span) {
                     self.within_check((ctx, flow), bound, (&info.eff, &inner), span);
+                    self.callback_edges_within(
+                        ctx,
+                        &info.eff.calls,
+                        &self.idx.resolve_bound(bound),
+                    );
                 }
                 info
             }
@@ -941,6 +954,10 @@ impl<'p> Checker<'p> {
                         .is_some_and(|u| u.reserved);
                 if !variant && !reserved_view && self.carries_borrow(&info.ty) {
                     self.result_loan(ctx, flow, (e, &info.ty, lent), &mut info.origins);
+                    // A built-in's operand took its loan where it was written.
+                    if Builtin::from_name(callee).is_none() {
+                        self.kept_operands(ctx, flow, (e, args), &info);
+                    }
                 }
                 info
             }
@@ -948,6 +965,7 @@ impl<'p> Checker<'p> {
                 let mut info = self.check_perform(ctx, flow, (cap, op, e.id), args, span);
                 if self.carries_borrow(&info.ty) {
                     self.result_loan(ctx, flow, (e, &info.ty, None), &mut info.origins);
+                    self.kept_operands(ctx, flow, (e, args), &info);
                 }
                 info
             }
@@ -1182,9 +1200,7 @@ impl<'p> Checker<'p> {
                 let l = &ctx.locals[id];
                 self.check_deps(ctx, flow, id, span);
                 // An `&out` borrow handed on before `*p` is complete would let its receiver read it.
-                let unset_out =
-                    (ctx.nodes.out_refs.get(&id)).is_some_and(|r| flow.uninit.contains_key(r));
-                if unset_out {
+                if ctx.unset_out(flow, id).is_some() {
                     let msg = format!("`{x}` is read before it is initialised");
                     self.err(Rule::Init, span, msg);
                     return ExprInfo::of(l.ty().clone());
@@ -1818,6 +1834,9 @@ impl<'p> Checker<'p> {
             }
             _ => false,
         };
+        // What the head's facts are drawn from (`Facts::widen_from`): the entry's, or, where no
+        // run enters the loop, those of the first head a run reaches.
+        let mut drawn = flow.facts.clone();
         self.loop_frames.push(LoopFrame {
             site,
             entered: HashMap::new(),
@@ -1838,11 +1857,15 @@ impl<'p> Checker<'p> {
                 pass = ctx.pass_mark(n0);
                 carried.clear();
                 head = flow.clone();
+                drawn = flow.facts.clone();
                 kept = entry_of(ctx, &head, n0);
                 warm = false;
                 continue;
             }
             self.loop_pass(span);
+            if drawn.is_infeasible() {
+                drawn = head.facts.clone();
+            }
             if let Some(f) = self.loop_frames.last_mut() {
                 f.entered.clear();
             }
@@ -1891,7 +1914,8 @@ impl<'p> Checker<'p> {
             ctx.widen_iteration_elements(&mut back, n0);
             let mut eff = body.eff;
             let field = matches!(shape, LoopShape::Field);
-            let (next, grew) = self.head_join(ctx, &head, &back, (n0, &outer_caps, field), span);
+            let (next, grew) =
+                self.head_join(ctx, (&drawn, &head), &back, (n0, &outer_caps, field), span);
             let grew = grew || HeadState::loans(ctx, n0) != loans_in || carried_grew;
             let stable = !grew;
             // A read the pass found copying an `&mut` whose loan node `loan_nodes` did not make
@@ -2011,6 +2035,7 @@ impl<'p> Checker<'p> {
             }
             if restart {
                 head = flow.clone();
+                drawn = flow.facts.clone();
                 warm = false;
                 continue;
             }
@@ -2018,14 +2043,15 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// A pass's back edge `back` joined into loop head `head`, over the locals declared before
-    /// the loop (the first `n0`; the body's are rolled back with each pass and their ids
-    /// reused), and whether the head grew. It names every field of `Flow`, so a component added
-    /// there needs its head join here (decision 688's class: a head missing a component).
+    /// A pass's back edge `back` joined into loop head `head`, whose facts are drawn from
+    /// `drawn` (`Facts::widen_from`), over the locals declared before the loop (the first `n0`;
+    /// the body's are rolled back with each pass and their ids reused), and whether the head
+    /// grew. It names every field of `Flow`, so a component added there needs its head join here
+    /// (decision 688's class: a head missing a component).
     fn head_join(
         &mut self,
         ctx: &Ctx,
-        head: &Flow,
+        (drawn, head): (&factstate::Facts, &Flow),
         back: &Flow,
         (n0, outer_caps, fields): (usize, &BTreeSet<usize>, bool),
         span: Span,
@@ -2096,8 +2122,8 @@ impl<'p> Checker<'p> {
             .filter(|&(_, o)| o != Owner::Foreign)
             .collect();
         grew |= next.owners != head.owners;
-        // The head's facts are those the back edge keeps: they only weaken, so this ends.
-        next.facts = factstate::Facts::widen(&head.facts, facts);
+        // Of the facts it is drawn from, the head keeps ever fewer, so this ends.
+        next.facts = factstate::Facts::widen_from(drawn, &head.facts, facts);
         (next.facts).retain_locals(&ctx.fields.borrow(), |id| id < n0);
         grew |= next.facts != head.facts;
         // Storage the back edge initialised differently from the head is R-Init, as at any
@@ -2777,20 +2803,21 @@ impl<'p> Checker<'p> {
         hidden: bool,
         out: &mut BTreeSet<Storage>,
     ) {
-        self.origin_types(ctx, flow, (ty, origins), hidden, &mut |t, _| {
+        let all = (hidden, &NO_NODES);
+        self.origin_types(ctx, flow, (ty, origins), all, &mut |t, _| {
             self.storage_regions(t, out)
         });
     }
 
     /// The types through which `origin_regions` reaches storage, each given to `out` with
     /// whether its storage is a value's of that type (`false` for `*self`'s fields, which
-    /// stand for whatever its fields hold).
+    /// stand for whatever its fields hold). Nothing is reached through a node of `past`.
     pub(super) fn origin_types(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         (ty, origins): (&Ty, &BTreeSet<usize>),
-        hidden: bool,
+        (hidden, past): (bool, &BTreeSet<usize>),
         out: &mut dyn FnMut(&Ty, bool),
     ) {
         let place = (ctx.clause.is_some() && super::index::lends_its_place(ty))
@@ -2799,7 +2826,7 @@ impl<'p> Checker<'p> {
         let content = place
             .as_ref()
             .and_then(|p| self.content_place(ctx, flow, p));
-        for x in flow.reach(origins) {
+        for x in flow.reach_but(origins, past) {
             let node = &ctx.locals[x];
             if hidden && node.kind == LocalKind::Element {
                 continue;

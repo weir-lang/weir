@@ -1,5 +1,5 @@
 // corpus.md §5.O.3 A-activate-owner-before-owned-struct ✅ R-activate-owned-struct's neighbour: the tracked owner is activated while a local still owns it, then moved into the owned struct (value 1, trace `x`)
-// Decision 6650: activation takes a local that is or borrows an owner; the struct that receives it afterwards is released through it by `destroy w`.
+// Decision 6650: activation takes the local that is the owner; the struct that receives it afterwards is released through it by `destroy w`.
 //~ OUTCOME value 1
 //~ TRACE x
 struct Node: forget copy { key: Int }

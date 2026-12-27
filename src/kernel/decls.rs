@@ -41,6 +41,7 @@ fn std_interfaces_only(prog: &Program) -> bool {
         imports,
         unentered: _,
         run: _,
+        rows: _,
     } = &prog.interfaces;
     (entries.iter()).all(|(n, e)| !e.opaque && std_fns.contains(n.as_str()))
         && unpublished.is_empty()

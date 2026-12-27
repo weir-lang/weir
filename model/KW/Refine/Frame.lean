@@ -406,6 +406,9 @@ fr_register fr_heldMutStep
 theorem fr_movedEndsReborrows (os n) : Fr (movedEndsReborrows os n) := by
   unfold movedEndsReborrows; fr_tac
 fr_register fr_movedEndsReborrows
+theorem fr_receivedEndsReborrows (p t os n) : Fr (receivedEndsReborrows p t os n) := by
+  unfold receivedEndsReborrows; fr_tac
+fr_register fr_receivedEndsReborrows
 theorem fr_useEndsReborrows (p t os n) : Fr (useEndsReborrows p t os n) := by
   unfold useEndsReborrows; fr_tac
 fr_register fr_useEndsReborrows
@@ -585,6 +588,9 @@ theorem fr_performDeps (p ci op od r ts hs oss ls l) : Fr (performDeps p ci op o
 fr_register fr_performDeps
 theorem fr_loanResult (b t os l) : Fr (loanResult b t os l) := by unfold loanResult; fr_tac
 fr_register fr_loanResult
+theorem fr_keptOperands (p as ts oss t os l) : Fr (keptOperands p as ts oss t os l) := by
+  unfold keptOperands; fr_tac
+fr_register fr_keptOperands
 
 theorem fr_get_bind {α} {f : St → M α} (h : ∀ s, Keeps s ((f s).run s).2) : Fr (get >>= f) := h
 

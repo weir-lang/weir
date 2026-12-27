@@ -198,7 +198,7 @@ pub fn enters(cx: &mut Cx, r: &mut Run, en: &Entry, vs: &Buf<ValId>, e: End) wit
         let keep: BitSet<Dep> = BitSet::new();
         for &v in vs {
             let of = r.live(v);
-            keep.union_with(&r.u.loans_of(&of));
+            keep.union_with(&r.u.pointed_by(&of));
         };
         // A `shared` receiver's clauses write through no `&mut` (W-Type clause 15).
         if !cx.here.trace.insts[i.0].shared { through(cx, r, i, keep, e) }
@@ -215,6 +215,8 @@ pub fn through(cx: &mut Cx, r: &mut Run, i: InstId, keep: BitSet<Dep>, e: End) w
     keep.union_with(&r.u.loans_of(&of));
     // What its ops lent of that is of its state (`state`).
     keep.union_with(&r.u.taken_through(&by));
+    // But for a borrow that a holder has of what its own `&mut` leads to.
+    keep.difference_with(&r.u.knotted(&of));
     let first: BitSet<Dep> = BitSet::new();
     for x in &by {
         if let Some(l) = r.u.loan(x) {
@@ -254,7 +256,9 @@ fn state(cx: &mut Cx, r: &mut Run, i: InstId, vs: &Buf<ValId>, e: End) with Chec
     for &x in &r.u.web.holders(&r.u.now) {
         let lasts = match r.u.web.what(x) {
             Inst(j) => j != i.0 && !shared,
-            Own | Fields => !own,
+            // No clause of what the unit is given keeps a borrow of its own where it was lent the state
+            // (R-HandOut clause 4).
+            Own | Fields => !own && asked.is_none(),
             // What lies behind a parameter outlives the unit; of one that writes through none, the bound
             // may come to say `shared`.
             Behind(_) => !own && !shared && r.u.stood(cx, x).is_none_or(|t| cx.has_mut(t)),

@@ -207,7 +207,7 @@ fn requirement_hash(effect: &str, args: &[Ty]) -> u64 {
 /// outermost open: what its handler opens is resolved under it (R-Canon clause 5).
 fn under_decl<R>(c: &CanonDecl, f: impl FnOnce(&Open<'_>) -> R) -> R {
     let own: Vec<Ty> = c.effect_args.iter().map(|(t, _)| t.clone()).collect();
-    let fuel = Fuel::default();
+    let fuel = Fuel::serving(AMBIENT);
     let root = Open {
         effect: &c.effect,
         args: &own,
@@ -537,7 +537,7 @@ impl<'p> Checker<'p> {
             && (tp.bound.canon.iter()).any(|c| {
                 c.effect == effect
                     && Ty::same_up_to_regions(
-                        &self.canon_bound_args(c, &args[0], &[]),
+                        &self.canon_bound_args(c, &args[0], &[], AMBIENT),
                         &self.effect_args(effect, args.to_vec()),
                     )
             })
@@ -580,7 +580,7 @@ impl<'p> Checker<'p> {
         let fuel = match open {
             Some(o) => o.fuel,
             None => {
-                fresh = Fuel::default();
+                fresh = Fuel::serving(served);
                 &fresh
             }
         };
@@ -675,7 +675,7 @@ impl<'p> Checker<'p> {
                 });
             }
             for c in &tp.bound.canon {
-                needed.push((&c.effect, self.canon_bound_args(c, t, &sub)));
+                needed.push((&c.effect, self.canon_bound_args(c, t, &sub, served)));
             }
         }
         // Installing it installs its handler's trait capabilities nested in it, and its handler's
@@ -683,7 +683,7 @@ impl<'p> Checker<'p> {
         // declaration's bound's requirement was resolved just above; what names an undetermined
         // parameter, at the declaration, abstract.
         let h = self.idx.handler(&decl.handler)?;
-        let targs: Vec<Ty> = decl.targs.iter().map(|(t, _)| t.subst_ty(&sub)).collect();
+        let targs = self.idx.canon_targs(decl, &sub, &args[0], served);
         let open_params: Vec<&str> = (TypeParam::types(&decl.tparams))
             .filter(|tp| sub.iter().all(|(n, _)| *n != tp.name))
             .map(|tp| tp.name.as_str())
@@ -695,7 +695,7 @@ impl<'p> Checker<'p> {
         let hsub = subst_for(&h.tparams, &targs);
         for (tp, t) in TypeParam::types(&h.tparams).zip(&targs) {
             for c in &tp.bound.canon {
-                let a = self.canon_bound_args(c, t, &hsub);
+                let a = self.canon_bound_args(c, t, &hsub, served);
                 if skip(&needed, &c.effect, &a) {
                     continue;
                 }
@@ -745,7 +745,7 @@ impl<'p> Checker<'p> {
     pub(super) fn scope_args(&self, p: &str, effect: &str) -> Option<Vec<Ty>> {
         let tp = tp_lookup(self.scope.tparams.tps(), p)?;
         let c = tp.bound.canon.iter().find(|c| c.effect == effect)?;
-        Some(self.canon_bound_args(c, &Ty::Param(p.to_string()), &[]))
+        Some(self.canon_bound_args(c, &Ty::Param(p.to_string()), &[], AMBIENT))
     }
 
     /// Each way `t` fails to instantiate `tp` (R-TypeBound clauses 4–5, R-Reflect, R-Canon
@@ -797,7 +797,7 @@ impl<'p> Checker<'p> {
             out.push(Miss::Reflect(why));
         }
         for c in &tp.bound.canon {
-            let args = self.canon_bound_args(c, t, sub);
+            let args = self.canon_bound_args(c, t, sub, served);
             if let Some(why) = self.unresolved_under(&c.effect, &args, open, served, Link::Bound) {
                 out.push(Miss::Canon(c.effect.clone(), args, why));
             }
@@ -880,9 +880,17 @@ impl<'p> Checker<'p> {
     }
 
     /// What bound `canon(E<τ̄>)` on a parameter instantiated at `t` requires: `canon E<t, τ̄>`,
-    /// `τ̄` under `sub` with the effect's trailing defaults filled (R-Canon clause 5).
-    pub(super) fn canon_bound_args(&self, c: &CanonBound, t: &Ty, sub: &[(String, Ty)]) -> Vec<Ty> {
-        let args = std::iter::once(t.clone()).chain(c.args.iter().map(|(a, _)| a.subst_ty(sub)));
+    /// `τ̄` under `sub` with the effect's trailing defaults filled (R-Canon clause 5), the `_` it
+    /// writes, its declaration's, being `served` there (clause 8).
+    pub(super) fn canon_bound_args(
+        &self,
+        c: &CanonBound,
+        t: &Ty,
+        sub: &[(String, Ty)],
+        served: &str,
+    ) -> Vec<Ty> {
+        let args = std::iter::once(t.clone())
+            .chain((c.args.iter()).map(|(a, _)| a.subst_region(AMBIENT, served).subst_ty(sub)));
         self.effect_args(&c.effect, args.collect())
     }
 
@@ -1633,7 +1641,7 @@ impl<'p> Checker<'p> {
                 self.canon_glue_reach(h, s.pools(), i, &targs[i], c.handler_span);
             }
             if TypeParam::types(&c.tparams).next().is_none() {
-                let uses = self.canon_uses(self.installs(h, &targs));
+                let uses = self.canon_uses(self.installs(h, &targs, AMBIENT), AMBIENT);
                 self.canon_use_pools(None, (&uses, &[]), AMBIENT, c.handler_span);
             }
             self.scope = saved;
@@ -1738,14 +1746,14 @@ impl<'p> Checker<'p> {
     /// What canonical handler `h` at type arguments `targs` installs in turn (R-Canon clause
     /// 5): a trait capability at a type parameter, and per `canon` or `reflect` bound of its
     /// type parameters, the requirement at each argument or field type.
-    fn installs(&self, h: &HandlerDecl, targs: &[Ty]) -> Vec<(String, Vec<Ty>)> {
+    fn installs(&self, h: &HandlerDecl, targs: &[Ty], served: &str) -> Vec<(String, Vec<Ty>)> {
         let mut out = Vec::new();
         for cc in self.idx.canon_caps(h, targs) {
             if let CanonCap::Trait(t, ta) = cc {
                 out.push((t, ta));
             }
         }
-        out.extend(self.bound_installs(&h.tparams, targs));
+        out.extend(self.bound_installs(&h.tparams, targs, served));
         out
     }
 
@@ -1755,12 +1763,13 @@ impl<'p> Checker<'p> {
         &self,
         tparams: &[TypeParam],
         targs: &[Ty],
+        served: &str,
     ) -> Vec<(String, Vec<Ty>)> {
         let mut out = Vec::new();
         let sub = subst_for(tparams, targs);
         for (tp, t) in TypeParam::types(tparams).zip(targs) {
             for c in &tp.bound.canon {
-                out.push((c.effect.clone(), self.canon_bound_args(c, t, &sub)));
+                out.push((c.effect.clone(), self.canon_bound_args(c, t, &sub, served)));
             }
             let Some(rb) = &tp.bound.reflect else {
                 continue;
@@ -1783,8 +1792,14 @@ impl<'p> Checker<'p> {
     /// such a one, what its handler installs in turn (`installs`). A declaration without type
     /// parameters is known whole at its own (`canon_glue`); a type parameter of this code or a
     /// field binder as `Self` resolves through its bound, whose instantiations walk their
-    /// instances. A field binder inside an argument is held as its owner (`drop_row`).
-    pub(super) fn canon_uses(&self, mut work: Vec<(String, Vec<Ty>)>) -> Vec<CanonUse<'p>> {
+    /// instances. A field binder inside an argument is held as its owner (`drop_row`). The
+    /// installation's row capabilities serve `served`, which a region-bound handler's
+    /// declaration writes in the instances it determines (R-Canon clause 8).
+    pub(super) fn canon_uses(
+        &self,
+        mut work: Vec<(String, Vec<Ty>)>,
+        served: &str,
+    ) -> Vec<CanonUse<'p>> {
         let mut seen: HashSet<(String, Vec<Ty>)> = HashSet::new();
         // Where a W-Type expansive use makes instances unbounded, each declaration is walked at
         // its first instance only, as type queries key by declaration then (`Index::finite`).
@@ -1808,7 +1823,7 @@ impl<'p> Checker<'p> {
             }
             // Each resolves afresh, as part of a resolution that already ended.
             let Some((decl, sub)) =
-                (self.idx).canon_match(e, a, &|p, x| self.scope_args(p, x), &Fuel::default())
+                (self.idx).canon_match(e, a, &|p, x| self.scope_args(p, x), &Fuel::serving(served))
             else {
                 continue;
             };
@@ -1820,8 +1835,8 @@ impl<'p> Checker<'p> {
             let Some(h) = self.idx.handler(&decl.handler) else {
                 continue;
             };
-            let targs: Vec<Ty> = decl.targs.iter().map(|(t, _)| t.subst_ty(&sub)).collect();
-            work.extend(self.installs(h, &targs));
+            let targs = self.idx.canon_targs(decl, &sub, &a[0], served);
+            work.extend(self.installs(h, &targs, served));
             out.push(CanonUse { decl, sub });
         }
         out
@@ -2049,7 +2064,7 @@ impl<'p> Checker<'p> {
                 }
                 .to_string();
                 let args = args.iter().map(|t| self.resolve_regions(ctx, t)).collect();
-                let uses = self.canon_uses(vec![(effect.to_string(), args)]);
+                let uses = self.canon_uses(vec![(effect.to_string(), args)], &at);
                 // What the installation supplies, one capability per trait-row effect.
                 let inst: Vec<CapInfo> = (caps.iter())
                     .filter_map(|a| match &a.kind {
@@ -2106,7 +2121,8 @@ impl<'p> Checker<'p> {
         let finite = self.idx.finite();
         let mut walked: HashSet<&'p str> = HashSet::new();
         let mut work = vec![(effect.to_string(), args.to_vec())];
-        let fuel = Fuel::default();
+        // Which handlers are reached hangs on no region.
+        let fuel = Fuel::serving(AMBIENT);
         while let Some(at) = work.pop() {
             if seen.contains(&at) {
                 continue;
@@ -2134,7 +2150,7 @@ impl<'p> Checker<'p> {
                     self.note_quiet(view::QuietRead::Reached(unit));
                     self.view.reach(unit);
                 }
-                work.extend(self.installs(h, &targs));
+                work.extend(self.installs(h, &targs, AMBIENT));
             }
             seen.insert(at);
         }

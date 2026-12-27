@@ -191,7 +191,7 @@ pub(super) fn lower_impls<'a>(
                 if imp.name.is_none() && imp.alias.is_none() {
                     let ids = &i.ids[1..i.ids.len() - 1];
                     let head = head_opt.as_deref();
-                    let at = (&*tr_sig, &target_ty, span);
+                    let at = (&tr_core, &*tr_sig, &target_ty, span);
                     inherent_tasks.extend(static_methods(env, at, imp, head, ids));
                 } else if let Some(m) = generic_methods(imp).next() {
                     let msg = "a named impl, and an impl naming one, implements no method with type parameters of its own: write the method in an `impl Tr for T` of the type";
@@ -832,14 +832,14 @@ fn narrow_impl_drops(tparams: &mut [TypeParam], imp: &ast::Impl, caps: &[CapPara
     }
 }
 
-/// The methods with type parameters of trait impl `imp` of `tr` for `target_ty` (at `span`),
+/// The methods with type parameters of trait impl `imp` of `tr` (`of`) for `target_ty` (at `span`),
 /// each the function of its target type its trait's method declares (`StaticMethodSig`),
 /// called on the type (`Stack::from_iter(it)`) as an inherent method is, with ids `ids`.
 /// `S-Name` for one the trait does not declare or the impl leaves out, `S-Type` for one whose
 /// shape differs from the trait's, `S-Coherence` for a target with no head type to hold it.
 fn static_methods<'a>(
     env: &mut Env,
-    (tr, target_ty, span): (&TraitSig, &Ty, Span),
+    (of, tr, target_ty, span): (&String, &TraitSig, &Ty, Span),
     imp: &'a ast::Impl,
     head: Option<&str>,
     ids: &[ItemId],
@@ -880,7 +880,13 @@ fn static_methods<'a>(
             env.err(SRule::Coherence, m.name.span, msg);
             continue;
         };
-        out.push(inherent_method(env, head, target_ty, imp, true, m, item_id));
+        let task = inherent_method(env, head, target_ty, imp, true, m, item_id);
+        (env.records).trait_method(
+            format!("{head}__{}", m.name.name),
+            of.clone(),
+            sm.row.clone(),
+        );
+        out.push(task);
     }
     out
 }
