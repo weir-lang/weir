@@ -1,0 +1,23 @@
+// Tasks that yield in a loop keep a pool's workers in work, and what they wait for still happens:
+// two of them, on two workers, until a third's sleep ends. No worker ever finds nothing ready, so
+// each lets the device go on between tasks (docs/core.md §4 *Device turn*, docs/systems.md
+// §11.12 "Turns"); the program hung on every backend before.
+use std::task::{Pool, Scope};
+use std::time::{Duration, sleep};
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    let woke = atomic(false);
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                sleep(Duration::from_millis(10));
+                woke.store(true, SeqCst)
+            });
+            for _i in 0..2usize { fork(|| { while !woke.load(SeqCst) { yield_now() } }) }
+        }
+    };
+    event("woken")
+}
+
+//> outcome: value ()
+//> trace: woken

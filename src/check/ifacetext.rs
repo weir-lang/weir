@@ -444,11 +444,16 @@ pub fn rows(committed: &str) -> Vec<(&str, Vec<&str>)> {
 }
 
 /// What a committed `.iface` states of an item of interface `i` that runs for a depender without
-/// being `pub`: its header, whose capabilities are its row, if it `takes` any, and what it
-/// performs with none. `None` when that is nothing.
-pub fn row_entry(i: &ItemInterface, takes: bool) -> Option<ItemInterface> {
-    let ambient = |l: &&Line| l.text == RUNS_FOREIGN || l.text.starts_with(PERFORMS_AMBIENT);
-    let lines: Vec<Line> = i.lines.iter().filter(ambient).cloned().collect();
+/// being `pub`: its header, whose capabilities are its row, if it `takes` any, the type its `with`
+/// is fixed to answer, if that is to be read (`answers`), and what it performs with none. `None`
+/// when that is nothing.
+pub fn row_entry(i: &ItemInterface, takes: bool, answers: bool) -> Option<ItemInterface> {
+    let told = |l: &&Line| {
+        l.text == RUNS_FOREIGN
+            || l.text.starts_with(PERFORMS_AMBIENT)
+            || answers && fixed_answer(&l.text).is_some()
+    };
+    let lines: Vec<Line> = i.lines.iter().filter(told).cloned().collect();
     (takes || !lines.is_empty()).then(|| ItemInterface {
         item: i.item.clone(),
         decl: i.decl,
@@ -456,6 +461,12 @@ pub fn row_entry(i: &ItemInterface, takes: bool) -> Option<ItemInterface> {
         public: false,
         lines,
     })
+}
+
+/// The type that line `l` of a handler's interface fixes its answer to; `None` of a line that says
+/// something else, or only what any answer type of its may do (`answer: R …`).
+pub fn fixed_answer(l: &str) -> Option<&str> {
+    l.strip_prefix("answer: ").filter(|t| !t.starts_with("R "))
 }
 
 /// Committed `.iface` text with `item`'s entry written as the current interface prints it,

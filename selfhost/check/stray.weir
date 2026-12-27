@@ -9,9 +9,10 @@ use check::carry;
 use check::cx::{Cx, LocalId};
 use check::excl::{only};
 use check::lent::{Run};
+use check::origin;
 use check::origin::{Act, Callee, Called, NONE, ValId};
 use check::meets::{By};
-use check::path::{SELF};
+use check::path::{SELF, Step};
 use check::report::{Checking, Rule, told};
 use check::say_dyn;
 use check::say_escape;
@@ -19,6 +20,7 @@ use check::say_loan;
 use check::show;
 use check::types::{Ty};
 use check::web::{Dep, Held, What, made};
+use table::{rows};
 
 // A closure's literal: the rows of its body, and how many closures its locals are declared inside.
 pub struct Literal: forget copy {
@@ -134,6 +136,23 @@ pub fn gains(cx: &Cx, r: &mut Run, d: Dep, whole: Bool, hs: &[Held]) with Alloc,
         if row < l.lo || row >= l.hi || !is_outside(cx, r, d, l.depth) { continue };
         let own = false;
         let some = false;
+        let frozen = false;
+        let vs: Buf<ValId> = Buf::new();
+        match cx.here.trace.rows[row].act {
+            Stores(_, v, _) => vs.push(v),
+            Calls(k) => vs.extend_from_slice(
+                rows(&cx.here.trace.lists, cx.here.trace.calls[k].args),
+            ),
+            _ => (),
+        };
+        for &v in &vs {
+            if v == NONE { continue };
+            let Some(p) = origin::lent_place(&cx.here.trace, v) else { continue };
+            frozen |= rows(&cx.here.trace.steps, p.steps).iter().any(|s| *s is Step::Frozen)
+        };
+        // As a struct made of one has it, no loan of the state says that it is.
+        let state = r.dep(What::Own);
+        frozen |= !hs.iter().any(|h| r.u.loan(h.of).is_some_and(|l| l.at.base.contains(state)));
         for h in hs {
             let w = r.u.web.what(h.of);
             if !leaves_with(cx, w, b, l.depth) || had.contains(h.of) { continue };
@@ -142,7 +161,9 @@ pub fn gains(cx: &Cx, r: &mut Run, d: Dep, whole: Bool, hs: &[Held]) with Alloc,
                 if p == q { continue }
             };
             some = true;
-            own |= w is Slot(_) | Made(_) && !is_outside(cx, r, h.of, l.depth)
+            own |= w is Slot(_) | Made(_) && !is_outside(cx, r, h.of, l.depth);
+            // The state is the body's while a clause of it runs, but for what its shared borrows lead to.
+            own |= !whole && !frozen && w is What::Own
         };
         if some && !whole { r.strays.marks(b) };
         if own || some && whole {

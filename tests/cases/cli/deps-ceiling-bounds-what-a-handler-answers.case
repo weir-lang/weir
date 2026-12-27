@@ -1,0 +1,273 @@
+# What a `pub` handler answers its `with` is a value its depender holds, of a private type too, written
+# or inferred: its `drop` row, the row of a boxed closure and the methods of a type of a package beneath
+# are bounded, and the `.iface` states the answer (R-Ceiling clause 7). Each runs with no ceiling.
+-- file drop/app/main.weir
+use d::token::{Stop, Stops};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    let _g = with Stops { Stop.stop() };
+}
+-- file drop/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file drop/dep/token.weir
+pub effect Stop {
+    raise fn stop() -> !;
+}
+
+struct Guard {
+    n: Int,
+} drop with Stdout {
+    Stdout.write("GUARD DROPPED\n")
+}
+
+pub handler Stops for Stop -> Guard {
+    fn stop() {
+        Guard { n: 1 }
+    }
+}
+-- file drop/dep/weir.pkg
+package d
+-- run cd drop/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd drop/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:5:1: error[R-Ceiling]: the drop of `d::token::Guard` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file drop/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd drop/app; weir run --format short main.weir
+-- out
+main
+GUARD DROPPED
+outcome: value ()
+trace: 
+-- file inferred/app/main.weir
+use d::token::{Stop, Stops};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    let _g = with Stops { Stop.stop() };
+}
+-- file inferred/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file inferred/dep/token.weir
+pub effect Stop {
+    raise fn stop() -> !;
+}
+
+struct Guard {
+    n: Int,
+} drop with Stdout {
+    Stdout.write("GUARD DROPPED\n")
+}
+
+pub handler Stops for Stop {
+    fn stop() {
+        Guard { n: 1 }
+    }
+}
+-- file inferred/dep/weir.pkg
+package d
+-- run cd inferred/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd inferred/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:5:1: error[R-Ceiling]: the drop of `d::token::Guard` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file inferred/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd inferred/app; weir run --format short main.weir
+-- out
+main
+GUARD DROPPED
+outcome: value ()
+trace: 
+-- file foreign/app/main.weir
+use d::token::{Stop, Stops};
+
+fn main() {
+    let _g = with Stops { Stop.stop() };
+}
+-- file foreign/app/weir.pkg
+package app
+dep d path ../dep unsafe with {}
+-- file foreign/dep/token.weir
+extern "C" fn y() -> Int with { foreign } { 1 }
+
+pub effect Stop { raise fn stop() -> !; }
+
+struct Guard { n: Int } drop { let _ = y(); }
+
+pub handler Stops for Stop -> Guard {
+    fn stop() { Guard { n: 1 } }
+}
+-- file foreign/dep/weir.pkg
+package d
+unsafe token
+-- run cd foreign/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd foreign/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:5:1: error[R-Ceiling]: the drop of `d::token::Guard` performs with no capability `foreign`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file foreign/app/weir.pkg
+package app
+dep d path ../dep unsafe
+-- run cd foreign/app; weir run --format short main.weir
+-- out
+outcome: value ()
+trace: 
+-- file abort/app/main.weir
+use d::token::{Ask, Asks};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    let r = with Asks { Some(Ask.ask()); None };
+    let _ = r;
+}
+-- file abort/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file abort/dep/token.weir
+pub effect Ask {
+    fallible fn ask() -> Int;
+}
+
+struct Guard {
+    n: Int,
+} drop with Stdout {
+    Stdout.write("GUARD DROPPED\n")
+}
+
+pub handler Asks for Ask -> Option<Guard> {
+    fn ask() {
+        abort(Some(Guard { n: 1 }))
+    }
+}
+-- file abort/dep/weir.pkg
+package d
+-- run cd abort/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd abort/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:5:1: error[R-Ceiling]: the drop of `d::token::Guard` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file abort/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd abort/app; weir run --format short main.weir
+-- out
+main
+GUARD DROPPED
+outcome: value ()
+trace: 
+-- file closure/app/main.weir
+use d::token::{Stop, Stops};
+
+fn main() with Alloc, Stdout {
+    Stdout.write("main\n");
+    let f = with Stops { Stop.stop() };
+    f()
+}
+-- file closure/app/weir.pkg
+package app
+dep d path ../dep with { Alloc }
+-- file closure/dep/token.weir
+pub effect Stop {
+    raise fn stop() -> !;
+}
+
+pub handler Stops for Stop -> Box<dyn Fn() with Stdout> with Alloc {
+    fn stop() {
+        || Stdout.write("CLOSURE RAN\n")
+    }
+}
+-- file closure/dep/weir.pkg
+package d
+-- run cd closure/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd closure/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:5:1: error[R-Ceiling]: a boxed closure in `d::token::Stops` takes `Stdout`, outside the ceiling `with { Alloc }` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file closure/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd closure/app; weir run --format short main.weir
+-- out
+main
+CLOSURE RAN
+outcome: value ()
+trace: 
+-- file beneath/app/main.weir
+use d::token::{Stop, Stops};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    let g = with Stops { Stop.stop() };
+    g.shout()
+}
+-- file beneath/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file beneath/dep/token.weir
+use i::deep::{Token};
+
+pub effect Stop {
+    raise fn stop() -> !;
+}
+
+pub handler Stops for Stop -> Token {
+    fn stop() {
+        Token::new()
+    }
+}
+-- file beneath/dep/weir.pkg
+package d
+dep i path ../inner
+-- file beneath/inner/deep.weir
+pub struct Token { n: Int }
+
+impl Token {
+    pub fn new() -> Token { Token { n: 1 } }
+    pub fn shout(&self) with Stdout {
+        Stdout.write("INNER METHOD RAN\n")
+    }
+}
+-- file beneath/inner/weir.pkg
+package inner
+-- run cd beneath/inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd beneath/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd beneath/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:5:37: error[R-Ceiling]: `inner::deep::Token::shout` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+-- file beneath/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd beneath/app; weir run --format short main.weir
+-- out
+main
+INNER METHOD RAN
+outcome: value ()
+trace: 

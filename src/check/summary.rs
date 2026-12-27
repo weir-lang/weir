@@ -251,7 +251,8 @@ pub(super) struct CallbackSummary {
     pub(super) quiet: BTreeSet<usize>,
     /// Signature regions that instances the body makes itself and hands it write (`Pin::puts`):
     /// the closure supplied runs their clauses, so its captures may not reach them (R-Spawn
-    /// clause 26). What one the caller supplies writes, that caller judges.
+    /// clause 26). What one the caller supplies writes, that caller judges; and where `given` says
+    /// none, so does what the function's own capabilities write, whose clause may be the giver.
     pub(super) given_puts: BTreeSet<Storage>,
 }
 

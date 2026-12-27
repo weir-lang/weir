@@ -10,12 +10,12 @@ use interp::device;
 use interp::machine::{Captured, Machine, Mode, Next, Of, On};
 use interp::place;
 use interp::place::{Found, Spot};
-use interp::state::task::{Board, Crowd, Job, Key, Rest, Wait};
+use interp::state::task::{Board, Crowd, Job, Key, Rest, Taken, Wait, Way};
 use interp::stop::{Stepping, Stopped, halt, ill};
 use interp::strand::{Sync, synced};
 use interp::task;
 use interp::task::{asks, gives_back, rests};
-use interp::thread::{after, block};
+use interp::thread::{after, block, gives_way, next_beside};
 use interp::value::{BoardId, ContId, InstId, Value};
 use interp::watch::{Noted, Shared, Watch, Watching};
 use interp::way::{OPEN};
@@ -49,6 +49,7 @@ pub fn made(m: &mut Machine, backing: InstId, state: Value) -> Value with Alloc,
         hands: Buf::new(),
         labels: Buf::new(),
         running: 0,
+        row: NO_ROW,
         killed: Buf::new(),
         groups: Table::new(),
         stopping: false,
@@ -318,10 +319,32 @@ fn unused(m: &mut Machine, t: BoardId) with Panic {
     b.used = b.used.saturating_sub(1)
 }
 
-// `slot_next`: waits where none is ready and one runs, which may make another ready.
-pub fn next(m: &mut Machine, t: BoardId) -> Next with Watching, Choose {
+// How many continuations a table hands out before the device has a turn.
+const TURN: u32 = 61;
+
+const NO_ROW: Taken = Taken { handed: 0, way: Way::Keep };
+
+// `slot_next`: waits where none is ready and one runs, which may make another ready. In a long row
+// the device has its turns and, from the first on, the threads beside this one go before it, once
+// between two that it hands out.
+pub fn next(m: &mut Machine, t: BoardId) -> Next with Watching, Choose, World {
     Watch.reaches(m, Shared::Table(t));
     let me = m.tasks.now;
+    if board(m, t).row.handed == TURN {
+        let row = &mut board(m, t).row;
+        row.handed = 0;
+        if row.way is Way::Keep { row.way = Way::Give };
+        device::turn(m, t)
+    };
+    if board(m, t).row.way is Way::Give && !board(m, t).ready.is_empty() {
+        if let Some(j) = next_beside(m, t) {
+            board(m, t).row.way = Way::Gave;
+            rests(m, Rest::Next(t));
+            m.mode = Mode::Give(Value::Unit);
+            gives_way(m, j, t);
+            return Next::Go
+        }
+    };
     if board(m, t).hand(me).is_some() { halt("`slot_next` with a continuation in hand") };
     let Some(k) = board(m, t).ready.pop_front() else {
         if 0 < board(m, t).running {
@@ -330,11 +353,15 @@ pub fn next(m: &mut Machine, t: BoardId) -> Next with Watching, Choose {
             block(m, Wait::Next(t));
             return Next::Go
         };
+        board(m, t).row = NO_ROW;
         synced(m, Sync::Idle(t));
         return after(m, Value::Bool(false))
     };
     *board(m, t).hand(me) = Some(k);
-    board(m, t).running += 1;
+    let b = board(m, t);
+    b.running += 1;
+    b.row.handed += 1;
+    if b.row.way is Way::Gave { b.row.way = Way::Give };
     synced(m, Sync::Handed(k, t, None));
     after(m, Value::Bool(true))
 }

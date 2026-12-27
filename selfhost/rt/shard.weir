@@ -11,7 +11,7 @@ use std::iter::{Iterator};
 use std::num::{};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{Host, Working};
-use rt::slots::{ALSO, FREE, Frame, MAPPED, Mapped, NEXT, Shard, Table, Waiter, mine};
+use rt::slots::{ALSO, FREE, Frame, MAPPED, Mapped, NEXT, Shard, TURN, Table, Waiter, mine};
 use rt::slots::{my_waiter, own_progress, shared, slot};
 use rt::sys::{At, Heap, copy, out_of_memory, zero};
 use rt::wait::{enter, leave, remove, waiters_from, wake_waiter};
@@ -101,6 +101,8 @@ fn new_shard(t: At<Table>) -> At<Shard> with Heap {
     if at == 0 { out_of_memory() };
     zero(at, size_of::<Shard>());
     let s: At<Shard> = At(at);
+    // Once: threads that take turns count one row on the shard that they share.
+    s.get().due = TURN;
     let table = t.get();
     let made = s.get();
     made.table = t;
@@ -216,8 +218,8 @@ fn pop(at: At<Shard>) -> At<Frame> with Futex {
 const STEAL: i64 = 64;
 
 // The oldest of `from` past the `keep` its idle owner takes, counted as running on `me`, and none
-// where there is none.
-fn steal(from: At<Shard>, me: At<Shard>, keep: i64) -> At<Frame> with Futex, Heap, Host {
+// where there is none. `most` leave with it, itself one of them.
+fn steal(from: At<Shard>, me: At<Shard>, keep: i64, most: i64) -> At<Frame> with Futex, Heap, Host {
     let k: At<Frame> = At(0);
     let batch = [At(0); 64];
     let moved = 0usize;
@@ -235,7 +237,7 @@ fn steal(from: At<Shard>, me: At<Shard>, keep: i64) -> At<Frame> with Futex, Hea
         k = *place(s, 0).get();
         let left = n -% 1;
         let extra = (left -% keep) / 2;
-        if STEAL -% 1 < extra { extra = STEAL -% 1 };
+        if most -% 1 < extra { extra = most -% 1 };
         if 0 < extra {
             moved = extra.wrap();
             for j in 0..moved { batch[j & 63] = *place(s, 1 +% j).get() };
@@ -267,11 +269,33 @@ fn steal(from: At<Shard>, me: At<Shard>, keep: i64) -> At<Frame> with Futex, Hea
 }
 
 // `steal` where `s` is another's and has one to spare.
-fn steal_from(s: At<Shard>, me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
+fn steal_from(s: At<Shard>, me: At<Shard>, most: i64) -> At<Frame> with Futex, Heap, Host {
     if s.is_none() || s.0 == me.0 { return At(0) };
     let keep = s.get().idle.load(SeqCst);
     if s.get().len.load(SeqCst) <= keep { return At(0) };
-    steal(s, me, keep)
+    steal(s, me, keep, most)
+}
+
+// At a turn of the device: a continuation queued behind one that holds its thread, in a call that
+// blocks or a computation, or none. A thread steals only when its own queue is empty, which it never
+// is while its tasks yield in a loop, so it looks at each other shard in turn, from one of the
+// device's turns to the next. One whose queue did not change meanwhile has an owner that took
+// nothing; the oldest there is taken, alone, for a batch would go before what is queued here.
+pub fn take_held(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
+    let own = me.get();
+    let s = own.watched;
+    let held = !s.is_none() && s.get().changes.load(Acquire) == own.seen;
+    let k = if held { steal_from(s, me, 1) } else { At(0) };
+    let after = |s: At<Shard>| {
+        let n: At<Shard> = At(s.get().next.load(Acquire));
+        n
+    };
+    if !s.is_none() { s = after(s) };
+    if s.is_none() { s = At(own.table.get().shards.load(Acquire)) };
+    if s.0 == me.0 { s = after(s) };
+    own.watched = s;
+    if !s.is_none() { own.seen = s.get().changes.load(Acquire) };
+    k
 }
 
 // This thread's oldest, or another's, or none.
@@ -289,13 +313,13 @@ fn others(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     // The newest come first, and those past the bitmaps are.
     for s in shards(t) {
         if s.get().index < MAPPED { break };
-        let k = steal_from(s, me);
+        let k = steal_from(s, me, STEAL);
         if !k.is_none() { return k }
     };
     for ready in &t.get().ready, w in 0.. {
         let bits = ready.load(SeqCst);
         while bits != 0 {
-            let k = steal_from(by_index(t, w *% 64 +% bits.trailing_zeros().wrap()), me);
+            let k = steal_from(by_index(t, w *% 64 +% bits.trailing_zeros().wrap()), me, STEAL);
             if !k.is_none() { return k };
             bits &= bits -% 1
         }

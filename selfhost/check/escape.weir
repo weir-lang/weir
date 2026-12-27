@@ -433,7 +433,16 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             let (inner, handed) = (cx.here.trace.in_body(at), cx.here.trace.in_code(at));
             for g in &gaining(cx, s, act, line) {
                 let beyond = g.to is Node::Own | Node::Fields | Node::Answer;
-                if beyond && (inner || handed && !g.own) { continue };
+                // What it puts in the state is at fault as it is written, but for what a `resume` answered,
+                // which is its closure's (W-ClosureBorrow).
+                let field = g.to is Node::Own | Node::Fields
+                    && cx.here.self_ is Self_::State(_, _)
+                    && !s.reached(cx, &g.of, ERROR).iter().any(|o| o.node is Node::Answer);
+                if beyond && !(inner && field) && (inner || handed && !g.own) { continue };
+                if let (Tasks(i), true) = (g.to, inner) && is_installed(cx, i) {
+                    deferred_task(cx, s, i, g, at);
+                    continue
+                };
                 stored(cx, s, g, act is Calls(_), told)
             };
             if let Act::Calls(k) = act {
@@ -1155,6 +1164,40 @@ fn in_region(cx: &mut Cx, s: &Nodes, g: &Gain, r: Region, of: &Buf<Origin>, call
     }
 }
 
+// Judges a task that the body of a closure, at row `at`, hands to `i`, whose `with` is around the
+// closure: nothing bound since is in it (R-Escape clause 13).
+fn deferred_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, at: usize) with Checking {
+    let (lo, _) = cx.here.trace.body_at(at) ?? return;
+    let made = made_at(cx, i) ?? return;
+    if lo <= made { return };
+    let of: Buf<Origin> = Buf::new();
+    for &o in &g.of { if g.takes(cx, o) { of.push(o) } };
+    for o in &s.reached(cx, &of, ERROR) {
+        let late = match o.node {
+            // One of the closure's own is told of where its scope ends.
+            Local(l) => l.0 >= cx.here.trace.insts[i.0].locals
+                && !cx.here.trace.rows[lo..at].iter().any(
+                    |r| if let Act::Binds(m, _) = r.act { m == l } else { false },
+                ),
+            State(j) | Inst(j) => j != i
+                && is_installed(cx, j)
+                && made_at(cx, j).is_some_and(|r| made < r),
+            _ => false,
+        };
+        if late {
+            tells(Rule::Escape, g.line, || say_escape::task(cx, i, o.node));
+            return
+        }
+    }
+}
+
+// The row of the `with` that installs `i`.
+fn made_at(cx: &Cx, i: InstId) -> Option<usize> {
+    cx.here.trace.rows.iter().position(
+        |r| if let Act::Installs(j, _) = r.act { i == j } else { false },
+    )
+}
+
 // Judges a task handed to a capability parameter, whose `with` ends after the unit does: nothing of
 // the unit's own is in it (R-Held clause 10).
 fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) with Checking {
@@ -1176,6 +1219,11 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
                 j != i && !admits(cx, i, o.node)
             } else {
                 is_installed(cx, j) && cx.here.trace.insts[j.0].owner.is_none()
+            },
+            // No bound can name what a parameter that is no borrow itself leads to.
+            Behind(l) => {
+                let t = cx.local_of(l).ty;
+                !inner && !(cx.ty(t) is Ty::Borrow(_, _) | Ty::Fn(_))
             },
             _ => false,
         };
@@ -1262,11 +1310,19 @@ fn used(cx: &mut Cx, s: &Nodes, by: Node, on: (usize, u32), how: Use, told: &Buf
             None
         };
         let only = if o.node is Node::Local(_) { by_param(cx, by, o.line) } else { None };
-        tells(
-            Rule::Escape,
-            line ?? on.1,
-            || unowned::because(cx, say_escape::gone(cx, how, o, anew), only),
-        )
+        let line = line ?? on.1;
+        // A loan that ended is the cause of what the same use lost with it (R-Loan), but of what a call's
+        // own operands took.
+        let calls = &cx.here.trace.calls;
+        let within = o.ended.is_some_and(|at| {
+            rows[on.0..].iter().any(
+                |r| if let Calls(c) = r.act { usize::from(calls[c].from) <= at } else { false },
+            )
+        });
+        if !within && (0..reported()).iter().any(|i| nth_report(i) == Some((Rule::Loan, line))) {
+            return
+        };
+        tells(Rule::Escape, line, || unowned::because(cx, say_escape::gone(cx, how, o, anew), only))
     }
 }
 
@@ -1639,14 +1695,20 @@ fn outlived(cx: &Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, end:
         let by = if let Node::Was(l) = by { Node::Local(l) } else { by };
         // An earlier value of a local is no more its scope's.
         let before = o.ended.is_some() && o.stale;
-        // The body's own locals end before its parameters do. An `&mut` that one was set to is read no
-        // more there.
+        // The body's own locals end before its parameters do. An `&mut` that a function's was set to is
+        // read no more there.
         let own = |n: Node| if let Node::Local(l) = n {
             cx.here.trace.params.contains(&l)
         } else {
             false
         };
-        let after = own(by) && !o.exclusive && o.node is Node::Local(_) && !own(o.node);
+        let unread = |n: Node| if let Node::Local(l) = n {
+            cx.here.clause.is_none() && cx.local_of(l).depth == 0
+        } else {
+            false
+        };
+        let read = !o.exclusive || !unread(by);
+        let after = own(by) && read && o.node is Node::Local(_) && !own(o.node);
         if ended.contains(&by) && !after || !ended.contains(&o.node) || before { continue };
         // Of an instance and its state, the state.
         if let Inst(i) = o.node {

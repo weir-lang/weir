@@ -939,6 +939,30 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             || (self.cap_scopes.iter().flatten()).any(|(_, b)| b.id.owner_cap_of(region))
     }
 
+    /// The regions the type arguments `targs` of an instance made here name that their owner
+    /// frees: a `free` there is the owner's, whatever capability the instance is given.
+    pub(super) fn arena_regs(&self, targs: &[Ty]) -> Vec<String> {
+        let mut regs = Vec::new();
+        for t in targs {
+            t.regions(&mut regs);
+        }
+        let mut owned: Vec<String> = Vec::new();
+        for r in regs {
+            if self.owner_frees(&r) && !owned.contains(&r) {
+                owned.push(r);
+            }
+        }
+        owned
+    }
+
+    /// Binds the `free` of each region of `regs` (`arena_regs`) in an instance's unit.
+    pub(super) fn bind_arena_regs(&mut self, regs: impl IntoIterator<Item = String>) {
+        for r in regs {
+            let free = (CapId::ArenaFree(r.clone()), Operand::NullPtr);
+            self.extra_free_caps.entry(r).or_insert(free);
+        }
+    }
+
     /// What reclaims a box or `Rc` cell in `region` (`free⟨r⟩`): its owner, performing no op,
     /// whatever `Free` serving it is in scope (core.md §4, the interpreter's `reclaim`), else
     /// the `Free` serving it (`lookup_free_cap`).
@@ -1209,6 +1233,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let at = Operand::local(tmp, MirTy::Ptr);
             self.bind_cap(&cp.name, cid.clone(), at, inst.shielded.contains(&i));
         }
+        self.bind_arena_regs(inst.arena_regs.iter().cloned());
         if !inst.pools.is_empty() {
             let named = self.cx.state_pools(decl);
             for &i in &inst.pools {

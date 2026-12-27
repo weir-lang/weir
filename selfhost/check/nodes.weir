@@ -1233,9 +1233,21 @@ fn takes(cx: &mut Cx, s: &mut Nodes, v: ValId, l: Loan, line: u32) with Alloc, P
         let o = whole(Node::Behind(l.place.root), ty, line);
         s.holds(Node::Val(v), Origin { own: true, exclusive, ..o });
     };
-    // Past a borrow it may be of what the root reaches.
+    // Past a borrow it may be of what the root reaches, and of the root but where that is the borrow.
     if !is_inline(&on) {
-        for &o in &s.leads(cx, node_of(l.place.root)) {
+        let by = node_of(l.place.root);
+        // A shared borrow read out of storage further on is as good without the root.
+        let past = on.iter().filter(|s| !(*s is Step::Field(_)));
+        let further = past.skip(1).any(|s| *s is Step::Frozen);
+        let holder = !l.copy
+            && !further
+            && origin::is_local(l.place.root)
+            && !(cx.ty(cx.local_of(l.place.root).ty) is Ty::Borrow(_, _));
+        if holder && !s.of(by).is_empty() {
+            let o = whole(by, cx.local_of(l.place.root).ty, line);
+            s.holds(Node::Val(v), Origin { exclusive, ..o });
+        };
+        for &o in &s.leads(cx, by) {
             s.holds(Node::Val(v), Origin { own: false, deep: true, line, ..o });
         }
     }
@@ -1586,6 +1598,8 @@ fn stores(cx: &mut Cx, s: &mut Nodes, p: Place, v: ValId, covers: Covers, on: (u
         let to = node_of(p.root);
         let first = if let Some(Step::Field(f)) = on.first().copied() { Some(f) } else { None };
         let kept = s.of(Node::Val(v));
+        // What was taken through a field of the holder is the holder's again where a field of it has it.
+        if !on.is_empty() { kept.retain(|o| o.node != to || o.own || o.first is Some(_)) };
         if on.is_empty() { copied(cx, s, to) };
         s.stales(Spot { node: to, first }, to);
         s.clears(Node::Val(v));

@@ -19,6 +19,10 @@ pub effect Paths {
     fn exposed(core: &[u8]);
     // Field `name` of struct `core` is not.
     fn hidden(core: &[u8], name: &[u8]);
+    // Function `core` is an `impl`'s method of trait `of` that has type parameters; the trait's row for it
+    // names `effect` itself.
+    fn method(core: &[u8], of: &[u8]);
+    fn given(core: &[u8], effect: &[u8]);
 }
 
 // Tells the paths of the program's items: a method's and an associated `const`'s are read off its
@@ -54,6 +58,24 @@ pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
     };
     for l in cx.prog.limits.iter() { if is_public(cx, l.order) { exposed(cx.names.text(l.core)) } };
     for c in cx.prog.consts.iter() { suffixed(cx, c.core, c.file) };
+    for &(f, e, n) in &cx.prog.loose_fns {
+        let core = cx.names.text(cx.prog.fn_of(f).core);
+        method(core, cx.names.text(cx.prog.effect(e).core));
+        for &(of, m, row) in &cx.prog.loose {
+            if of != e || m != n { continue };
+            for &x in cx.types.effects.at(row) {
+                given(core, cx.names.text(cx.prog.effect(x).core))
+            }
+        };
+        // One of a built-in type has no module's path in its name.
+        if let Some((head, last)) = core.rsplit_once_str(b"__") {
+            if head.find(b"__").is_some() { continue };
+            let path: Buf<u8> = Buf::from_slice(head);
+            path.extend_from_str("::");
+            path.extend_from_slice(last);
+            name(core, &path)
+        }
+    };
     for f in cx.prog.fns.iter() {
         suffixed(cx, f.core, f.file);
         if f.linkage.is_some() && f.public { exposed(cx.names.text(f.core)) }

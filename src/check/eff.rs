@@ -1061,10 +1061,10 @@ pub(super) struct CapInfo {
     /// Those of `puts` its handler's own code alone writes: its `with` judged them against the
     /// types of its ops' parameters (R-Spawn clause 25).
     pub(super) own_puts: Rc<BTreeSet<Storage>>,
-    /// The storage the handles its fields hold name, in the regions of the code that installed
-    /// it: its clauses may read there, which no node its state reaches says. Empty for a
-    /// capability parameter.
-    pub(super) names: Rc<BTreeSet<Storage>>,
+    /// The types of the values its fields hold, in the regions of the code that installed it:
+    /// its clauses may read what their handles name, which no node its state reaches says, and
+    /// write there. Empty for a capability parameter.
+    pub(super) fields: Rc<Vec<Ty>>,
     /// Why a handler instance's properties that come from its Δ_inst hold (R-Bound); `None`
     /// when they are its own.
     pub(super) why: Option<Rc<SigWhy>>,
@@ -1138,7 +1138,7 @@ impl CapInfo {
             loan_reach,
             puts: Rc::default(),
             own_puts: Rc::default(),
-            names: Rc::default(),
+            fields: Rc::default(),
             backs: Rc::default(),
             escapes: Rc::default(),
             inside: Rc::default(),
@@ -1175,7 +1175,7 @@ impl CapInfo {
             loan_reach,
             puts,
             own_puts,
-            names,
+            fields,
             why,
             backs,
             escapes,
@@ -1199,7 +1199,7 @@ impl CapInfo {
             loan_reach: loan_reach.clone(),
             puts: puts.clone(),
             own_puts: own_puts.clone(),
-            names: names.clone(),
+            fields: fields.clone(),
             why: why.clone(),
             backs: backs.clone(),
             escapes: escapes.clone(),

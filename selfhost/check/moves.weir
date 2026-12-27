@@ -461,7 +461,7 @@ handler Notes(
 
 // Notes the points of the unit the code is in, whose nodes are `n`.
 pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, Panic {
-    branches(cx, m);
+    branches(cx, n, m);
     let (wants, caps, frees) = wanted(cx, f);
     if let Unit_::Finally(h) = f.units[cx.here.row].is {
         for &(_, c) in &caps { m.frees.push((h, row::whose(cx, c))) }
@@ -639,9 +639,33 @@ pub fn keeping(f: &Follow, m: &Moves) -> Buf<HandlerId> with Alloc, Panic {
     out
 }
 
+// Has what the locals that the branches of a `par` name reach of the unit's callers'.
+handler Reached(out: &mut Buf<Hold>) for Along with Alloc, Panic {
+    fallible fn at(cx, act, s) {
+        if !cx.here.trace.pars.iter().any(|p| p.from <= act && act < p.to) { return };
+        let Names(l) = cx.here.trace.rows[act].act else { return };
+        if !cx.borrows(cx.local_of(l).ty) { return };
+        for o in &s.reach(cx, Node::Local(l)) {
+            let h = match o.node {
+                Behind(p) => Hold::Behind(place_of(cx, p) ?? continue),
+                Fields => Hold::Fields,
+                _ => continue,
+            };
+            if !self.out.contains(&h) { self.out.push(h) }
+        }
+    }
+}
+
 // Notes what the branches of the unit's `par`s reach of its callers', on other threads.
-fn branches(cx: &mut Cx, m: &mut Moves) with Alloc, Panic {
+fn branches(cx: &mut Cx, n: &Followed, m: &mut Moves) with Alloc, Panic {
     let u = cx.here.row;
+    if cx.here.trace.pars.is_empty() { return };
+    let through: Buf<Hold> = Buf::new();
+    {
+        with Reached(&mut through);
+        n.replay(cx)
+    };
+    for &h in &through { if !m.shares.contains(&(u, h)) { m.shares.push((u, h)) } };
     for p in &Buf::from_slice(&cx.here.trace.pars) {
         for r in p.from..p.to {
             let h = match cx.here.trace.rows[r].act {

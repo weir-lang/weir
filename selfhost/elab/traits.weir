@@ -22,7 +22,8 @@ use elab::scope::{Resolved};
 use elab::show;
 use elab::sig::{Signed, add_method, head_of, item_at, mangle, order};
 use elab::sig_ty::{Binders, Reading, Site, effect as effect_named, in_signature, is_rowful, row};
-use elab::sig_ty::{atom_place, bounding, impl_drops, is_bare, names_region, tparams, ty, tys};
+use elab::sig_ty::{atom_place, bounding, impl_drops, is_associated, is_bare, names_region, tparams};
+use elab::sig_ty::{ty, tys};
 use elab::template;
 use elab::types::{Binds, CapParam, EffectId, Leaves, NO_BOUND, REGIONS, Region, Ty, TyId, UNIT};
 use elab::types::{WRONG};
@@ -357,6 +358,13 @@ fn trait_ops(cx: &mut Cx, e: EffectId, t: hir::Trait) with Refusing {
                 let text = "a trait method with type parameters is no op of the trait, so no canonical clause of it is checked to terminate or to establish result facts: drop `terminates` and `ensures`";
                 cx.fault(Rule::Type, at, text)
             };
+            let effects: Buf<EffectId> = Buf::new();
+            for a in &Buf::from_slice(rows(&cx.hir.atoms, m.row)) {
+                if is_associated(cx, a.effect) { continue };
+                effects.push(effect_named(cx, a.effect) ?? continue)
+            };
+            let effects = cx.types.effects.id(&effects);
+            cx.prog.loose.push((e, m.name, effects));
             continue
         };
         r.recv = m.recv.is_some();
@@ -789,6 +797,7 @@ pub fn implement(
         to.public = true;
         to.outer = h.tparams;
         to.types = h.types;
+        cx.prog.loose_fns.push((id, e, g.name));
         fns.push(Signed { id, provides: None })
     };
     let id = blank_handler(cx, core, f, i, HandlerText::Impl(text));

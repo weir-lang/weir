@@ -1042,7 +1042,7 @@ impl<'p> Checker<'p> {
             rparams: &rparams,
             wanted: &[],
             settle: false,
-            perform: false,
+            perform: None,
             apart: &[],
         };
         let footed = (&fpts[..], &[][..], &[][..]);
@@ -1251,7 +1251,8 @@ impl<'p> Checker<'p> {
         // It writes what those clauses write, as an instance writes what its Δ_inst's do
         // (R-Spawn clauses 13, 26): its own clauses see none of it (`CapInfo::own_puts`).
         let state_puts = |ctx: &Ctx, used: &dyn Fn(usize) -> bool| -> BTreeSet<Storage> {
-            (ctor_args.origins.iter().enumerate())
+            // Past a wrong count (W-Arity) an argument has no field.
+            (ctor_args.origins.iter().take(fpts.len()).enumerate())
                 .filter(|(i, _)| used(*i))
                 .flat_map(|(_, o)| ctx.backings(flow, o))
                 .flat_map(|b| b.reached_puts().cloned())
@@ -1265,11 +1266,7 @@ impl<'p> Checker<'p> {
         if !clause_puts.is_empty() {
             Rc::make_mut(&mut info.puts).extend(clause_puts);
         }
-        let mut names = BTreeSet::new();
-        for t in &ctor_args.tys {
-            (self.idx).handle_storage(t, self.scope.tparams.tps(), &mut names);
-        }
-        info.names = Rc::new(names);
+        info.fields = Rc::new(ctor_args.tys.clone());
         let fin_backs = state_backs(self, ctx, fin_used);
         // What its code runs through the values its state holds is the instance's as its
         // Δ_inst is (R-BoundSupply clause 2): the backings of the owners its clauses use or its
@@ -3725,6 +3722,41 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// The type of a clause's parameter, written `written`, where its op declares `declared`: the
+    /// op's limits and `portable` on each `fn` type in it, which are all a perform holds what it
+    /// passes to (R-Conform clause 9). What the clause writes of either that the op does not
+    /// declare goes to `undeclared`, with what the op declares there.
+    fn op_param_ty(
+        &self,
+        written: &Ty,
+        declared: &Ty,
+        undeclared: &mut Vec<(String, String)>,
+    ) -> Ty {
+        if written == declared || !written.same_head_up_to_regions(declared) {
+            return written.clone();
+        }
+        let args: Vec<Ty> = (written.args().zip(declared.args()))
+            .map(|((_, w), (_, d))| self.op_param_ty(w, d, undeclared))
+            .collect();
+        let mut ty = written.with_args(args);
+        if let (Ty::Fn(w), Ty::Fn(d)) = (&mut ty, declared) {
+            let bound = |l: &BoundExpr| self.idx.resolve_bound(l);
+            if let Some(l) = &w.limit
+                && d.limit.as_ref().map(bound) != Some(bound(l))
+            {
+                let declares = (d.limit.as_ref())
+                    .map_or_else(|| "no limit".into(), |l| format!("`within {l}`"));
+                undeclared.push((format!("within {l}"), declares));
+            }
+            if w.portable && !d.portable {
+                undeclared.push(("portable".into(), "it not `portable`".into()));
+            }
+            w.limit.clone_from(&d.limit);
+            w.portable = d.portable;
+        }
+        ty
+    }
+
     /// Checks clause `cl` at a `with`. `own` is its effect without what the bodies it resumes
     /// do, from the silent check (`None` when this is that check); it stands in for the body's
     /// effect only where that holds a resumed body's edges.
@@ -3874,6 +3906,15 @@ impl<'p> Checker<'p> {
             let pty = at_inst(&self.written_regions(&inner, &p.ty, p.ty_span));
             // The clause binds what the perform site passed: a parameter of the op's signature.
             self.expect_at(Position::FnParam, &d.ty, &pty, cl.span);
+            let mut undeclared = Vec::new();
+            let pty = self.op_param_ty(&pty, &d.ty, &mut undeclared);
+            for (wrote, declares) in undeclared {
+                let msg = format!(
+                    "clause `{}` writes `{wrote}` in the type of `{}`, where op `{}` of `{}` declares {declares}: a perform holds what it passes to the op's declaration alone, so write `{wrote}` there or leave it out here",
+                    cl.op, p.name, op.name, h.effect
+                );
+                self.err(Rule::Conform, p.ty_span, msg);
+            }
             // A callback op argument: its edges are taken at the perform site, which cannot see
             // this clause, so the clause must admit there every edge the perform site may let
             // it take, those the op's declared limit admits (R-Envelope clauses 11, 12). A

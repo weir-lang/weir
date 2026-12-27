@@ -72,9 +72,9 @@ pub struct Fuel {
     /// The outermost and innermost bounds a spent resolution was following, as `note`d.
     first: RefCell<Option<String>>,
     last: RefCell<Option<String>>,
-    /// The region the installation's row capabilities serve, where the caller reads the regions
-    /// of what a match binds: a region-bound handler's declaration writes it (clause 8).
-    served: Option<String>,
+    /// The region the installation's row capabilities serve, which a region-bound handler's
+    /// declaration writes as its own (clause 8).
+    served: String,
 }
 
 /// A `canon` requirement: an effect at its arguments.
@@ -88,8 +88,9 @@ enum Found {
     Args(Option<Vec<Ty>>),
 }
 
-impl Default for Fuel {
-    fn default() -> Fuel {
+impl Fuel {
+    /// A budget for an installation whose row capabilities serve region `served`.
+    pub(in crate::check) fn serving(served: &str) -> Fuel {
         Fuel {
             left: std::cell::Cell::new(CANON_LIMIT),
             out: std::cell::Cell::new(false),
@@ -99,17 +100,7 @@ impl Default for Fuel {
             resolved: RefCell::new(HashMap::new()),
             first: RefCell::new(None),
             last: RefCell::new(None),
-            served: None,
-        }
-    }
-}
-
-impl Fuel {
-    /// A budget for an installation whose row capabilities serve region `served`.
-    pub(in crate::check) fn serving(served: &str) -> Fuel {
-        Fuel {
-            served: Some(served.to_string()),
-            ..Fuel::default()
+            served: served.to_string(),
         }
     }
 
@@ -407,19 +398,7 @@ impl<'p> Index<'p> {
         fuel: &Fuel,
     ) -> Option<Vec<Ty>> {
         let (decl, sub) = self.canon_by_self(effect, this, params, fuel)?;
-        // A region the declaration writes is the served one where its handler is region-bound,
-        // else the one it names in `Self` too (clause 8).
-        let bound = (self.handler(&decl.handler)).is_some_and(|h| self.region_bound(h));
-        let mut held = Vec::new();
-        if let (Some(_), Some((p, _))) = (&fuel.served, decl.effect_args.first()) {
-            let param = |t: &Ty| matches!(t, Ty::Param(p) if TypeParam::types(&decl.tparams).any(|tp| tp.name == *p));
-            p.region_pairs(this, &param, &mut held);
-        }
-        let at = |served: &str, r: &str| match held.iter().find(|(o, _)| *o == r) {
-            _ if bound && r == AMBIENT => served.to_string(),
-            Some((_, got)) => got.to_string(),
-            None => r.to_string(),
-        };
+        let at = self.decl_regions(decl, this, &fuel.served);
         let mut out = Vec::with_capacity(decl.effect_args.len());
         out.push(this.clone());
         for (a, _) in decl.effect_args.iter().skip(1) {
@@ -431,18 +410,54 @@ impl<'p> Index<'p> {
             if TypeParam::types(&decl.tparams).any(open) {
                 return None;
             }
-            out.push(match &fuel.served {
-                Some(s) => a.map_regions(&|r| at(s, r)).subst_ty(&sub),
-                None => a.subst_ty(&sub),
-            });
+            out.push(a.map_regions(&at).subst_ty(&sub));
         }
         Some(out)
     }
 
+    /// The region each region `decl` writes outside its parameters is where it serves `this`
+    /// (clause 8): the served one where its handler is region-bound, else the one it names in
+    /// `Self` too, else itself.
+    fn decl_regions<'t>(
+        &self,
+        decl: &'t CanonDecl,
+        this: &'t Ty,
+        served: &'t str,
+    ) -> impl Fn(&str) -> String + 't {
+        let bound = (self.handler(&decl.handler)).is_some_and(|h| self.region_bound(h));
+        let mut held = Vec::new();
+        if let Some((p, _)) = decl.effect_args.first() {
+            let own = |t: &Ty| matches!(t, Ty::Param(p) if TypeParam::types(&decl.tparams).any(|tp| tp.name == *p));
+            p.region_pairs(this, &own, &mut held);
+        }
+        move |r| match held.iter().find(|(o, _)| *o == r) {
+            _ if bound => served.to_string(),
+            Some((_, got)) => got.to_string(),
+            None => r.to_string(),
+        }
+    }
+
+    /// `decl`'s handler's type arguments where it serves `this` with its parameters at `sub` and
+    /// the installation's row capabilities serve `served`.
+    pub(in crate::check) fn canon_targs(
+        &self,
+        decl: &CanonDecl,
+        sub: &[(String, Ty)],
+        this: &Ty,
+        served: &str,
+    ) -> Vec<Ty> {
+        let at = self.decl_regions(decl, this, served);
+        (decl.targs.iter())
+            .map(|(t, _)| t.map_regions(&at).subst_ty(sub))
+            .collect()
+    }
+
     /// The canonical handler of `effect` at concrete `args` (R-Canon clause 5): `canon_match`'s
-    /// declaration's handler at its arguments.
-    pub fn canon_resolve(&self, effect: &str, args: &[Ty]) -> Option<Resolved<'p>> {
-        self.canon_resolve_in(effect, args, &Fuel::default())
+    /// declaration's handler at its arguments, where the installation's row capabilities serve
+    /// region `served` (clause 8). The checker, the interpreter and native code resolve by
+    /// `canon_match` alone, each saying it, so no two of them differ in a region.
+    pub fn canon_resolve(&self, effect: &str, args: &[Ty], served: &str) -> Option<Resolved<'p>> {
+        self.canon_resolve_in(effect, args, &Fuel::serving(served))
     }
 
     /// `canon_resolve` spending from `fuel`.
@@ -456,7 +471,7 @@ impl<'p> Index<'p> {
         Some(Resolved {
             decl,
             handler: self.handler(&decl.handler)?,
-            targs: decl.targs.iter().map(|(t, _)| t.subst_ty(&sub)).collect(),
+            targs: self.canon_targs(decl, &sub, args.first()?, &fuel.served),
         })
     }
 

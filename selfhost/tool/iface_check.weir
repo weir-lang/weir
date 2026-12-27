@@ -13,7 +13,7 @@ use elab::hir::{FileId};
 use place::{Place};
 use tool::files::{Failure, Files, exists, is_file, parent, read_text};
 use tool::iface_order::{Order};
-use tool::iface_reach::{Whose, reached, rows};
+use tool::iface_reach::{Stated, Whose, reached, rows};
 use tool::iface_text::{Change, Entry, Sort, Holds, Hunk, diff, file_text, with_entry};
 use tool::names::{Names};
 use tool::package::{MANIFEST, site};
@@ -32,10 +32,18 @@ const RULE: Str = "R-Interface";
 
 // The files whose code was read that are in a package, std's own aside unless the program is of std.
 pub fn members(l: &Loaded) -> Buf<Member> with Files, Alloc, Panic {
+    let out = placed(l);
+    out.retain(|m| l.imports.is_none() || l.own.contains(m.file));
+    out
+}
+
+// `members`, and of a module read by itself those of the files it was read with.
+fn placed(l: &Loaded) -> Buf<Member> with Files, Alloc, Panic {
     let out: Buf<Member> = Buf::new();
     let known: Buf<(Buf<u8>, Option<usize>)> = Buf::new();
-    for file in 0..l.sources.count().wrap::<u32>() {
-        if l.imports.is_some() && !l.own.contains(file) { continue };
+    // Those after are the manifests and the like that something found is told in.
+    let count = if l.paths.is_empty() { l.sources.count() } else { l.paths.len() };
+    for file in 0..count.wrap::<u32>() {
         let path = l.sources.at(file).name.as_bytes();
         if path.starts_with(b"<std>") || is_left_out(l, file) { continue };
         let dir = parent(path);
@@ -61,6 +69,8 @@ pub fn members(l: &Loaded) -> Buf<Member> with Files, Alloc, Panic {
 // of such modules' (docs/surface.md §11).
 fn is_left_out(l: &Loaded, file: u32) -> Bool with Panic {
     let (Some(cx), Some(p)) = (&l.elaborated, &l.core) else { return false };
+    // Of what a module was read with, only headers are.
+    if l.imports.is_some() && !l.own.contains(file) { return false };
     if !cx.scopes.module(FileId(file)).implied { return false };
     !p.items.iter().any(|i| p.places.get(i.line()).is_some_and(|at| at.file == file))
 }
@@ -75,13 +85,15 @@ pub fn iface_of(path: &[u8]) -> Buf<u8> with Alloc {
 
 // What the files of `ms` commit beside the entries of their `pub` items, `es` being the program's: the
 // rows of what else runs for a depender.
-fn unnamed(l: &Loaded, ms: &[Member], es: &Buf<Entry>) -> Buf<Entry> with Alloc, Panic {
+fn unnamed(l: &Loaded, es: &Buf<Entry>) -> Buf<Entry> with Files, Alloc, Panic {
     let Some(core) = &l.core else { return Buf::new() };
+    let ms = placed(l);
     let whose = |line: u32| match core.places.get(line) {
         Some(p) if ms.iter().any(|m| m.file == p.file) => Whose::Own,
         _ => Whose::Other,
     };
-    rows(core, &reached(core, l.imports.as_ref(), l.names.exposed(), whose), es)
+    let of = Stated::new(es);
+    rows(core, &reached(core, l.imports.as_ref(), &l.names, &of, whose), &of)
 }
 
 // The entries that the file of file `file`'s interface commits: the `pub` ones of `es`, and those of
@@ -228,7 +240,7 @@ pub fn behind(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) -> Buf<Buf<u8>> wi
     Panic,
 {
     let out: Buf<Buf<u8>> = Buf::new();
-    let more = unnamed(l, ms, es);
+    let more = unnamed(l, es);
     let Some(cx) = &mut l.elaborated else { return out };
     let users = users(cx, FileId(0));
     for m in ms {
@@ -244,7 +256,7 @@ pub fn behind(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) -> Buf<Buf<u8>> wi
 // module's.
 pub fn interfaces(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) with Files, Alloc, Panic {
     let found: Buf<Diagnostic> = Buf::new();
-    let more = unnamed(l, ms, es);
+    let more = unnamed(l, es);
     for m in ms {
         let bless = blessing(l, ms, m);
         judged(l, m, &of_file(es, &more, m.file), &bless, &mut found)
@@ -407,7 +419,7 @@ pub fn bless(l: &Loaded, ms: &[Member], es: &Buf<Entry>) -> Result<Buf<Blessed>,
     };
     let (files, texts): (Buf<Blessed>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
     let lacks: Buf<String> = Buf::new();
-    let more = unnamed(l, ms, es);
+    let more = unnamed(l, es);
     for m in ms {
         let path = iface_of(&m.path);
         let pubs = of_file(es, &more, m.file);

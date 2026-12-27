@@ -171,6 +171,8 @@ pub struct Guarded {
     pub ends_given: Buf<LocalId>,
     // Storage it sets more of.
     fills: Buf<(LocalId, At)>,
+    // What an abort inside it may have left otherwise.
+    doubts: Buf<Doubt>,
     // Storage it names that is not whole where the code around it starts, as that has it: that may set it
     // before it aborts; so is what it gives a value anew. The aborts that met it so, and the others, each
     // with its path there.
@@ -239,6 +241,7 @@ impl Guarded {
             ends: Buf::new(),
             ends_given: Buf::new(),
             fills: Buf::new(),
+            doubts: Buf::new(),
             bare,
             bares: Buf::new(),
             others: Buf::new(),
@@ -256,6 +259,7 @@ impl Guarded {
             let is = f.known(l);
             if !(is is At::Gone) && is != before.known(l) { g.fills.push((l, is)) }
         };
+        for &d in &f.doubts { if !before.doubts.contains(&d) { g.doubts.push(d) } };
         g.after = Some(f.into_truths());
         g
     }
@@ -748,11 +752,14 @@ fn runs(cx: &Cx, p: &mut Path, g: &mut Guarded, of: Option<Acts>) with Alloc, Pa
         } else {
             g.others.push((of, p.at.clone()))
         }
+    } else if !g.lost.is_empty() {
+        g.others.push((of, p.at.clone()))
     };
     for (l, is) in &g.fills {
         p.at.fills(*l, is);
         p.named.push(*l)
     };
+    p.at.doubts.extend_from_slice(&g.doubts);
     for &l in &g.ends { p.at.ends(l) };
     for &l in &g.ends_given { if p.at.known(l) is At::Whole { p.at.ends(l) } };
     p.over = g.halts
@@ -823,6 +830,12 @@ pub fn exits(cx: &mut Cx, sure: &[usize]) with Alloc, Panic {
     if !j.rules.is_empty() { cx.here.joins.push(j) };
     knows(cx, to, &ls, &exits);
     if !cx.here.dead {
+        // By an abort that is taken here the path goes on, whether that by which alone it came is or not.
+        if cx.here.flow.lands.is_some()
+            && exits.iter().any(|e| sure.contains(&e.of.from) || lands(cx, e.of, to))
+        {
+            cx.here.flow.lands = None
+        };
         // What a path that is taken differs on is told where the two join.
         for e in &exits {
             if !sure.contains(&e.of.from) { continue };

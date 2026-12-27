@@ -1,7 +1,6 @@
 // The interfaces the modules of a package commit (docs/core.md R-Interface): the `.iface` of each file
 // that was checked against what its `pub` items' entries are.
 use std::buf::{Buf};
-use std::set::{HashSet};
 use std::string::{String};
 use ast::{Program};
 use check::entries::{Entries};
@@ -14,8 +13,9 @@ use elab::surface_names::{Paths, paths};
 use lsp::document::{Document};
 use lsp::library::{Files, package};
 use place::{Place, Sources};
-use tool::iface_reach::{Whose, reached, rows};
+use tool::iface_reach::{Stated, Whose, reached, rows};
 use tool::iface_text::{Change, Entry, Holds, Sort, diff};
+use tool::names::{Names};
 
 const RULE: Str = "R-Interface";
 
@@ -74,19 +74,28 @@ pub handler Publishing(to: &mut Buf<Published>, mut lacks: Option<Buf<u8>>) for 
     }
 }
 
-// Keeps the items of a program that are written `pub`, functions and `const`s aside.
-handler Exposed(to: &mut HashSet<Buf<u8>>) for Paths with Alloc {
+// Keeps the items of a program that are written `pub`, functions and `const`s aside, and the fields that
+// are not.
+handler Exposed(to: &mut Names) for Paths with Alloc {
     fn name(_core, _path) {}
     fn import(_file, _path, _bound) {}
     fn exposed(core) {
-        self.to.insert(Buf::from_slice(core));
+        self.to.expose(core)
     }
-    fn hidden(_core, _name) {}
+    fn hidden(core, name) {
+        self.to.hide(core, name)
+    }
+    fn method(core, of) {
+        self.to.method(core, of)
+    }
+    fn given(core, effect) {
+        self.to.gives(core, effect)
+    }
 }
 
 // Those of the program of `cx`.
-pub fn exposed_of(cx: &mut Cx) -> HashSet<Buf<u8>> with Alloc {alloc: tail}, Panic {
-    let out: HashSet<Buf<u8>> = HashSet::new();
+pub fn exposed_of(cx: &mut Cx) -> Names with Alloc {alloc: tail}, Panic {
+    let out = Names::new(false);
     {
         with Exposed(&mut out);
         paths(cx)
@@ -102,14 +111,14 @@ fn iface_of(path: &[u8]) -> Buf<u8> with Alloc {
 }
 
 // How what the first `files` of `sources`, of the program of `doc`, commit differs from `all`, the
-// entries of `prog`, whose items `exposed` are written `pub`, `heads` being what it has of other
+// entries of `prog`, whose items `names` says are written `pub`, `heads` being what it has of other
 // modules; what of that is not known is added to `lacking`. `broken`: another error was found.
 pub fn committed(
     doc: &Document,
     sources: &Sources,
     files: usize,
     (prog, heads): (&Program, &Heads),
-    exposed: &HashSet<Buf<u8>>,
+    names: &Names,
     all: Publication,
     broken: Bool,
     lacking: &mut Buf<String>,
@@ -130,7 +139,10 @@ pub fn committed(
         Some(p) if in_package[p.file] => Whose::Own,
         _ => Whose::Other,
     };
-    let pubs = rows(prog, &reached(prog, Some(heads), exposed, whose), &es);
+    let pubs = {
+        let of = Stated::new(&es);
+        rows(prog, &reached(prog, Some(heads), names, &of, whose), &of)
+    };
     for e in es.into_iter() { if e.public { pubs.push(e) } };
     pubs.sort_by(|a, b| a.header.as_bytes() < b.header.as_bytes());
     let found: Buf<Diagnostic> = Buf::new();

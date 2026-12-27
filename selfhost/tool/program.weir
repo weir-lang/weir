@@ -106,7 +106,28 @@ handler Disk(mut w: &mut World) for Source with Files, Trees, Alloc, Panic {
         };
         let home = self.w.home;
         if !home.is_empty() && read_file(&in_home(&at, home), to).is_ok() { return true };
+        if !path.starts_with(b"std/") && is_linked_out(&self.w.graph, &at) { return false };
         read_file(&at, to).is_ok()
+    }
+}
+
+// Whether the file `at`, from `/`, is beneath the root of a package only by a link to a directory that is
+// not that package's: no module of it (docs/surface.md §11).
+fn is_linked_out(g: &Graph, at: &[u8]) -> Bool with Files, Alloc, Panic {
+    let dir = parent(at);
+    let Ok(canon) = real_path(dir) else { return false };
+    if canon.as_bytes() == dir { return false };
+    let root: Option<&[u8]> = None;
+    for n in &g.nodes {
+        let r = n.canon.as_bytes();
+        if (dir == r || beneath(dir, r).is_some()) && root.is_none_or(|b| b.len() < r.len()) {
+            root = Some(r)
+        }
+    };
+    let Some(root) = root else { return false };
+    match site(&canon) {
+        Ok(Some(s)) => s.canon.as_bytes() != root,
+        Ok(None) | Err(_) => true,
     }
 }
 
@@ -183,6 +204,12 @@ handler Told(to: &mut Names) for Paths with Alloc {
     }
     fn hidden(core, name) {
         self.to.hide(core, name)
+    }
+    fn method(core, of) {
+        self.to.method(core, of)
+    }
+    fn given(core, effect) {
+        self.to.gives(core, effect)
     }
 }
 
