@@ -2744,8 +2744,7 @@ place's type may hold (`mayHold`); a loan, a shape, an instance or a frame gains
 or the state of a capability this code was handed (`seamPosition`, R-Store clause 15) gained a node that does not outlive this code (`outerStorage`), owned or not (one moved on
 some path may be live on another), or the answer (`Ctx.answer`) anything but a loan or a shape:
 R-Store; a parameter's referent is judged at the exits instead (`storedThrough`). A holder
-among `selves` (`storeOrigins`) also keeps itself where `os` holds it, which
-its type alone would drop (`mayHold`). -/
+among `selves` (`storeOrigins`) also keeps itself, which its type alone would drop (`mayHold`). -/
 def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : Landed) (os : List Nat)
     (line : Nat) (again : List Nat × List Nat := ([], [])) (selves : List Nat := []) :
     Flow × Bool :=
@@ -2763,7 +2762,7 @@ def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : Landed) (os : List Nat)
         | _, t => carriesBorrow p t)
     if !carries then (f, bad) else
     let typed := ty.orElse fun _ => c.stoodTy h
-    let kept := os.filter fun o =>
+    let kept := (if selves.contains h then uniq (os ++ [h]) else os).filter fun o =>
       (mayHold p c f0 typed o || (o == h && selves.contains h)) &&
         !(again.1.contains h && again.2.contains o)
     let seam := storage || c.selfStands.contains h || seamPosition c h && l.kind != .referent
@@ -9553,13 +9552,46 @@ def placeFieldsOnly : Place → Bool
   | .field q _ => placeFieldsOnly q
   | _ => false
 
+/-- Whether local `h` holds an `&mut` outside `q`, a place in it (`mut_beside`): true where no
+path of fields says which part of `h` that is. -/
+def mutBeside (p : Program) (c : Ctx) (f : Flow) (h : Nat) (q : Place) : Bool :=
+  match loanPlace p c f q with
+  | some lp => if lp.base == [h] then go (c.locals.getD h default).ty lp.path else true
+  | none => true
+where
+  go : CTy → List String → Bool
+  | _, [] => false
+  | t, s :: path =>
+    match t with
+    | .struct n | .hstruct n _ =>
+      match structDecl p n, fieldTy p n s with
+      | some d, some u =>
+        d.fields.any (fun g => g.name != s && hasMutBorrow p (CTy.of g.ty)) || go u path
+      | _, _ => true
+    | _ => true
+
+/-- Whether a value holding `os`, stored into place `q` of local `h`, was taken through an `&mut`
+that `h` holds beside `q` (`own_reborrow`): through an exclusive loan `h` holds that no other of its
+own was taken through, or one of storage `h`'s `&mut`s point to that no loan of its own lends (a
+received `&mut`'s). -/
+def ownReborrow (p : Program) (c : Ctx) (f : Flow) (h : Nat) (q : Place) (os : List Nat) : Bool :=
+  let excl (l : Nat) : Bool := ((c.loans.lookup l).map (·.excl)).getD false
+  let base (l : Nat) : List Nat := ((c.loans.lookup l).map (·.base)).getD []
+  let through := (uniq (os ++ gonePast c os)).filter excl
+  if through.isEmpty || !mutBeside p c f h q then false else
+  let own := (f.orig h).filter excl
+  (outermost c own).any through.contains ||
+    let lent := own.flatMap base
+    let written := valueWrites p c f (c.locals.getD h default).ty (f.orig h)
+    (through.flatMap base).any fun x => written.contains x && c.receivedMut x && !lent.contains x
+
 /-- A store at `line` of a value borrowing `os` into place `q`, under `r`, of type `into`
 (`store_origins`): where the walk of the place ends (`landing`) gains `os` (`storeGain`), where its
 root is a local whose type can hold one through a field, a borrow or a box; else (`self`, a name
 no local has, another type) the store lands outside local storage (R-Store). A `var` local it
 lands in, holding an `&mut` that `os` holds (a borrow taken through that `&mut`,
-`s.p = &(*s.w).x`), keeps itself. It depends on itself, as a local holding a loan of its own
-storage does (R-Escape clause 4). -/
+`s.p = &(*s.w).x`, or a copy of it, `ownReborrow`), keeps itself. It depends on itself, as a local
+holding a loan of its own storage does (R-Escape clause 4). -/
 def storeOrigins (q r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Unit := do
   let some x := placeRoot r | err "R-Store" line
   let some id ← lookupLocal x | err "R-Store" line
@@ -9576,8 +9608,8 @@ def storeOrigins (q r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Uni
     let direct := placeFieldsOnly r && !borrow
     let selves := (hs.map (·.1)).filter fun h =>
       let l := c.locals.getD h default
-      (!direct || h == id) && os.contains h && l.kind == .var && carriesBorrow p l.ty &&
-        hasMutBorrow p l.ty
+      (!direct || h == id) && l.kind == .var && carriesBorrow p l.ty && hasMutBorrow p l.ty &&
+        (os.contains h || ownReborrow p c f h q os)
     let (f, bad) := storeGain p c f hs os line ([], []) selves
     modifyFlow fun _ => f
     if bad then err "R-Store" line

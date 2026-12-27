@@ -10701,6 +10701,12 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-escape-self-reborrow-call-result-shape** ❌ R-Escape, R-Loan: R-escape-self-reborrow-call-result with an enum payload: `s.p = get(&s.w, &z)` borrows into `*s.w`'s variant, and `take(s)` writes `Empty` through `s.w` before reading `*s.p` (decision 13430)
 
+**R-escape-self-reborrow-copied** ❌ R-Escape: `c = s.w; s.p = &*c; s` hands back `s` with a borrow taken through its own `&mut` by way of a copy of it (decision 16733)
+
+**A-escape-self-reborrow-copied-apart** ✅ value 48: R-escape-self-reborrow-copied's neighbours: a borrow of a field `s.w` does not reach, taken through the same `q`, leaves with `s`, and so does an `&mut` stored over the one it was taken through (decision 16733)
+
+**R-escape-self-reborrow-copied-received** ❌ R-Escape, R-Loan: R-escape-self-reborrow-copied in an `s` the code received, whose `&mut` no loan here stands for, handed on whole to code that writes through `s.w` and reads `*s.p` (decision 16733)
+
 **R-escape-self-reborrow-destroy-glue** ❌ R-Escape: `s.p = &(*s.w).x` then `destroy s`, whose glue writes `*self.w` and reads `*self.p`, inside Kernel W (decisions 13430, 12631)
 
 **R-escape-self-reborrow-destroy-homed** ❌ R-Escape: R-escape-self-reborrow-destroy-glue in a homed holder `S[heap]`, the pair stored through `&mut s` (decisions 13430, 12631)

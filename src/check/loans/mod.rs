@@ -2097,7 +2097,7 @@ impl Ctx {
     /// Whether node `x` is storage an `&mut` the unit received may point to (R-Loan clause
     /// 11): a stand-in (a parameter's referent, `*self`, one below them) not reached through
     /// `&` alone. No loan here lends it, yet a write through that `&mut` lands there.
-    fn received_mut(&self, x: usize) -> bool {
+    pub(super) fn received_mut(&self, x: usize) -> bool {
         let l = &self.locals[x];
         l.kind == LocalKind::Referent && !matches!(l.ty(), Ty::Borrow(Mutability::Shared, ..))
     }
