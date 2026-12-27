@@ -1,6 +1,5 @@
-// Tasks that yield, sleep and nap on two workers: under --sequential-par a thread that was chosen
-// for a continuation another took since does not go first, so the turn of the device after 61
-// continuations in a row falls where the interpreter's default run has it (round r16610).
+// Tasks that yield, sleep and nap on two workers: under --sequential-par the turn of the device
+// after 61 yields in a row falls where the interpreter's default run has it (round r16610).
 effect Tasks {
     tail op waker() -> Waker;
     tail op wake(w: Waker) -> Unit;

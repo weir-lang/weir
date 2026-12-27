@@ -44,13 +44,14 @@ pub fn after(m: &mut Machine, v: Value) -> Next with Watching, Choose {
 }
 
 // The next thread that can run, in the order they were made and round, but for those that wait for a
-// continuation of table `t`, as the running one could.
+// continuation of table `t`, as the running one could, and a branch that has not begun and asks the
+// scheduler for nothing first: it might never give the run back, and spin until a task of `t` ends.
 pub fn next_beside(m: &Machine, t: BoardId) -> Option<u32> with Stepping {
     let (me, n) = (m.tasks.now, m.tasks.threads.next_id());
     for i in 1..n {
         let j = (me + i) % n;
         if let Wait::Next(u) = m.tasks.threads.at(j).wait && u == t { continue };
-        if can_run(m, j) { return Some(j) }
+        if m.tasks.threads.at(j).asks && can_run(m, j) { return Some(j) }
     };
     None
 }
@@ -79,6 +80,7 @@ pub fn block(m: &mut Machine, w: Wait) with Watching, Choose {
 fn switches(m: &mut Machine, j: u32) with Watching {
     if j != m.tasks.now { Watch.noted(m, Noted::Switches(j)) };
     m.tasks.slept = device::slept(m, j);
+    m.tasks.threads.at_mut(j).asks = true;
     load(m, j);
     synced(m, Sync::Switched)
 }
@@ -139,6 +141,7 @@ fn park(m: &mut Machine, wait: Wait) with Alloc, Panic {
         base: m.base,
         depth: m.depth,
         line: m.line,
+        asks: m.tasks.threads.at(m.tasks.now).asks,
     };
     let now = m.tasks.now;
     m.tasks.waits_for(now, wait);
@@ -207,7 +210,7 @@ pub fn par(m: &mut Machine, p: ParAt) with Watching, Choose {
     let home = Thread { wait: Wait::Running, ..*m.tasks.threads.at(me) };
     for i in 1..width {
         let worker = m.tasks.fresh_worker();
-        m.tasks.threads.push(Thread { worker, top: None, depth: 0, ..home });
+        m.tasks.threads.push(Thread { worker, top: None, depth: 0, asks: p.asks, ..home });
         load(m, first + (i - 1));
         env.push(numbered(i));
         call::start(m, row.proc, On::Branch(id), &env);

@@ -133,6 +133,7 @@ pub fn call(
         PushReady => {
             let k = cont(args[1]);
             m.conts.at_mut(k).label = board(m, t).label(me);
+            if !task::is_new(m, k) { board(m, t).row.yields += 1 };
             readied(m, t, k, None);
             Value::Unit
         },
@@ -319,10 +320,10 @@ fn unused(m: &mut Machine, t: BoardId) with Panic {
     b.used = b.used.saturating_sub(1)
 }
 
-// How many continuations a table hands out before the device has a turn.
+// How many tasks put themselves back in a table before the device has a turn.
 const TURN: u32 = 61;
 
-const NO_ROW: Taken = Taken { handed: 0, way: Way::Keep };
+const NO_ROW: Taken = Taken { yields: 0, way: Way::Keep };
 
 // `slot_next`: waits where none is ready and one runs, which may make another ready. In a long row
 // the device has its turns and, from the first on, the threads beside this one go before it, once
@@ -330,11 +331,11 @@ const NO_ROW: Taken = Taken { handed: 0, way: Way::Keep };
 pub fn next(m: &mut Machine, t: BoardId) -> Next with Watching, Choose, World {
     Watch.reaches(m, Shared::Table(t));
     let me = m.tasks.now;
-    if board(m, t).row.handed == TURN {
+    if TURN <= board(m, t).row.yields {
         let row = &mut board(m, t).row;
-        row.handed = 0;
+        row.yields = 0;
         if row.way is Way::Keep { row.way = Way::Give };
-        device::turn(m, t)
+        device::turn(m)
     };
     if board(m, t).row.way is Way::Give && !board(m, t).ready.is_empty() {
         if let Some(j) = next_beside(m, t) {
@@ -360,7 +361,6 @@ pub fn next(m: &mut Machine, t: BoardId) -> Next with Watching, Choose, World {
     *board(m, t).hand(me) = Some(k);
     let b = board(m, t);
     b.running += 1;
-    b.row.handed += 1;
     if b.row.way is Way::Gave { b.row.way = Way::Give };
     synced(m, Sync::Handed(k, t, None));
     after(m, Value::Bool(true))

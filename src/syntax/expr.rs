@@ -132,6 +132,35 @@ pub struct Block {
     pub id: BlockId,
 }
 
+impl Block {
+    /// Whether the first call it makes is `slot_next`, as an executor's worker's is: a `par`
+    /// branch that has not begun may then be handed the run by a thread whose tasks yield
+    /// (core.md §4 *Device turn*).
+    pub fn begins_at_next(&self) -> bool {
+        match (self.stmts.first(), &self.tail) {
+            (Some(Stmt::Let { init: e, .. } | Stmt::Expr(e)), _) => e.begins_at_next(),
+            (None, Some(e)) => e.begins_at_next(),
+            (None, None) => false,
+        }
+    }
+}
+
+impl Expr {
+    fn begins_at_next(&self) -> bool {
+        match &self.kind {
+            ExprKind::Loop(_, b)
+            | ExprKind::Block(b)
+            | ExprKind::Unsafe(b)
+            | ExprKind::Within(_, b) => b.begins_at_next(),
+            ExprKind::If(c, ..) => c.begins_at_next(),
+            ExprKind::Call { callee, .. } => {
+                Builtin::from_name(callee) == Some(Builtin::Slot(SlotOp::Next))
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Stmt {
     Let {

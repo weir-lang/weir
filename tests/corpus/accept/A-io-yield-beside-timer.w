@@ -1,7 +1,7 @@
-// corpus.md §5.R.6 A-io-yield-beside-timer ✅ R-Device clause 10, §4 device turn: a task that yields until another's sleep ends is always ready, so its executor never reaps; the device has a turn after each 61 hand-outs of a row, its clock a millisecond on, and completes the timer once the clock is at its deadline
-// The 2 ms sleep ends at the row's second turn. The value is the clock at the end plus the flag the sleeper set. Before the rule every path ran out of fuel.
-//~ OUTCOME value 2000001
-//~ EVERY value 2000001
+// corpus.md §5.R.6 A-io-yield-beside-timer ✅ R-Device clause 10, §4 device turn: a task that yields until another's sleep ends is always ready, so its executor never reaps; the device has a turn after each 61 yields of a row, its clock 61 µs on, and completes the timer once the clock is at its deadline
+// The 2 ms sleep ends at the row's 33rd turn. The value is the clock at the end plus the flag the sleeper set. Before the rule every path ran out of fuel.
+//~ OUTCOME value 2013001
+//~ EVERY value 2013001
 effect Exec {
     tail op spawn(f: held fn() -> Unit) -> Unit;
     once op yield_now() -> Unit;

@@ -769,6 +769,33 @@ pub struct Block {
     pub line: u32 = 0,
 }
 
+impl Block {
+    // Whether the first call it makes is `slot_next`, as an executor's worker's is: a `par` branch
+    // that has not begun may then be handed the run by a thread whose tasks yield (docs/core.md §4
+    // *Device turn*).
+    pub fn begins_at_next(&self) -> Bool {
+        match self.stmts.as_slice().get(0) {
+            Some(Stmt::Let(l)) => at_next(&l.init),
+            Some(Stmt::Expr(e)) => at_next(e),
+            None => match &self.tail {
+                Some(e) => at_next(e),
+                None => false,
+            },
+        }
+    }
+}
+
+fn at_next(e: &Expr) -> Bool {
+    match bare(e) {
+        Expr::Loop(l) => l.body.begins_at_next(),
+        Expr::Block(b) | Expr::Unsafe(b) => b.begins_at_next(),
+        Expr::Within(w) => w.body.begins_at_next(),
+        Expr::If(i) => at_next(&i.cond),
+        Expr::Call(c) => c.callee.as_bytes() == b"slot_next",
+        _ => false,
+    }
+}
+
 // `let name: ty = init;`.
 pub struct LetStmt {
     pub name: String,

@@ -15,7 +15,7 @@ use rt::flight::{wake_all};
 use rt::futex::{Futex};
 use rt::host::{Host, Working};
 use rt::slots::{ALL, ALSO, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, TURN, Table, Waiter};
-use rt::slots::{mine, my_waiter, own_waits, shared, sleeping_at, waiters_at};
+use rt::slots::{a_row, mine, my_waiter, own_waits, shared, sleeping_at, waiters_at};
 use rt::sys::{At, halt};
 use rt::wait::{all_waiters, enter, insert, leave, remove, signal_at, wait_at, wake_waiter};
 use rt::worker::{is_asked, on_worker, pass_cancels};
@@ -183,22 +183,28 @@ fn pump_bounded(s: &Shard) with Working {
     }
 }
 
-// The device's turn (docs/core.md §4 *Device turn*), once the table of the thread's shard `s` handed
-// out `TURN` continuations on end. A thread that finds one never waits, and only a wait would pump
-// its worker, move the simulated device's clock or give its turn away: tasks that yield in a loop
-// would keep what they wait for from ever happening. With no lock held.
+// Whether the device is to have a turn before the thread of `s`, its count down, takes one: once
+// `TURN` were taken on end, or, on the simulated device, as many tasks put themselves back. What a
+// wake or a completion readied, or a task made, is progress there and takes no time.
+pub fn is_turn_due(s: &Shard) -> Bool {
+    if is_real() { !s.open || s.due <= -TURN } else { TURN <= s.yields }
+}
+
+// The device's turn (docs/core.md §4 *Device turn*). A thread that finds a continuation never waits,
+// and only a wait would pump its worker, move the simulated device's clock or give its turn away:
+// tasks that yield in a loop would keep what they wait for from ever happening. With no lock held.
 pub fn device_turn(s: &mut Shard) with Working {
-    if s.open && -TURN < s.due { return };
     if is_real() {
         poll()
     } else {
         enter();
-        complete_due(s.table);
+        complete_due();
         leave()
     };
+    if !s.open { s.gave = 1 };
     s.open = !mine().serial.is_none();
-    s.due = if s.open { 0 } else { TURN };
-    s.gave = 1
+    s.due = if s.open { 0 } else { a_row() };
+    s.yields = 0
 }
 
 // Whether the thread of `s` is to give way before it takes a continuation, as one that takes turns
@@ -208,8 +214,9 @@ pub fn gives_way(s: &Shard) -> Bool {
 }
 
 // The next thread that can go on, of those that take turns, in the order they were made and round,
-// but for those that wait for a continuation of `t`, as this one could; or none. Under the
-// runtime's lock.
+// but for those that wait for a continuation of `t`, as this one could, and a branch that has not
+// begun and asks the scheduler for nothing first, which might never give the turn back; or none.
+// Under the runtime's lock.
 pub fn turn_beside(t: At<Table>) -> At<Serial> with Host {
     let own = mine().serial;
     let after: At<Serial> = At(0);
@@ -221,7 +228,8 @@ pub fn turn_beside(t: At<Table>) -> At<Serial> with Host {
             continue
         };
         let (s, w) = (o.get(), o.get().waiter);
-        if s.kernel || !w.is_none() && (serves(w.get(), t) || !is_over(w.get())) { continue };
+        if s.kernel || !s.asks { continue };
+        if !w.is_none() && (serves(w.get(), t) || !is_over(w.get())) { continue };
         if passed && after.is_none() { after = *o };
         if first.is_none() { first = *o }
     };
@@ -298,9 +306,9 @@ pub fn settle() -> Bool with Working {
 
 // ── Turns ──
 
-// Adds a thread that takes turns.
-pub fn join_turns(t: At<Serial>) with Alloc {
-    *t.get() = Serial { signal: [0; 2], waiter: At(0), kernel: false };
+// Adds a thread that takes turns, and `asks` as `Serial` says.
+pub fn join_turns(t: At<Serial>, asks: Bool) with Alloc {
+    *t.get() = Serial { signal: [0; 2], waiter: At(0), kernel: false, asks };
     shared().serials.push(t)
 }
 
@@ -358,10 +366,11 @@ pub fn take_turn() with Futex, Host {
     while s.turn.0 != own.0 {
         if s.turn.is_none() {
             s.turn = own;
-            return
+            break
         };
         wait_at(own.0, None)
-    }
+    };
+    own.get().asks = true
 }
 
 // Around a call to the kernel that may wait for a branch beside this one.

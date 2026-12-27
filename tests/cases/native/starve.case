@@ -54,6 +54,130 @@ fn round_trip() with Net {
 fn main() with Alloc, Reactor, Sys, Threads {
     with Blocking(slots(), atomic(false)) { round_trip() }
 }
+-- file keeps.weir
+use std::task::{Pool};
+
+// A worker's task never suspends and starts others now and then; the task queued behind it before
+// them ends it, and the other worker, whose task yields, is to take that one.
+fn main() with Alloc, Reactor, Sys, Threads {
+    let done = atomic(false);
+    let up = atomic(false);
+    let ran = atomic(0);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            spawn(|| {
+                up.store(true, SeqCst);
+                while !done.load(SeqCst) { yield_now() }
+            });
+            while !up.load(SeqCst) {};
+            spawn(|| done.store(true, SeqCst));
+            let n = 0u64;
+            while !done.load(SeqCst) {
+                n +%= 1;
+                if n % 1000 == 0 {
+                    spawn(|| {
+                        let _ = ran.fetch_add(1, SeqCst);
+                    })
+                }
+            }
+        })
+    };
+    event("ended")
+}
+-- file dropped.weir
+// An executor inside a task that another thread went on with drops its table while the thread whose
+// ring completed the last op is still at it.
+use std::device::{op_timeout};
+use std::sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
+use std::task::{Pool, Scope, Tasks};
+
+effect Nap default portable cross {
+    once fn nap(d: Int);
+}
+
+// An executor of one table inside a task: its `finally` waits on the pool's scope first, so the
+// pool may carry it to another thread while its op is on the ring of the first.
+handler Inner(s: Slots<Unit, once>): shared strict cross for Nap with Reactor, t: Tasks portable migrates cross {
+    once fn nap(d: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_timeout(d))
+    }
+    finally {
+        with Scope(t.open()) { fork(|| { t.yield_now() }) };
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else if slot_inflight(self.s) > 0 {
+                let _n = slot_reap(self.s);
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    let done = atomic(0);
+    with Pool(slots(), 3, atomic(false)) {
+        for i in 0..200 {
+            spawn(|| {
+                with Inner(slots()) { nap(1000 +% (i & 63) *% 500) };
+                let _ = done.fetch_add(1, SeqCst);
+            });
+        }
+    };
+    event(if done.load(SeqCst) == 200 { "done" } else { "lost" })
+}
+-- file spin.w
+// One branch's task yields 100 times and then sets a flag; the other branch, not begun, asks the
+// scheduler for nothing and spins on it, so it is not given the run while the first yields.
+effect Exec {
+    tail op spawn(f: held fn() -> Unit) -> Unit;
+    once op yield_now() -> Unit;
+}
+handler One(s: Slots[Unit, once]) for Exec shared strict cross {
+    tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
+    once yield_now() cont k { slot_push_ready(self.s, k) }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        };
+        slot_drop(self.s)
+    }
+}
+
+effect Nop {
+    tail op nop() -> Unit;
+}
+handler Pair[th: Threads, al: Alloc](woke: &Atomic[Int]) for Nop shared strict cross {
+    tail nop() { () }
+    finally {
+        par[th] i in 0..2 {
+            if i == 0 {
+                with ex = One(slots[al]()) {
+                    ex.spawn(|| -> Unit { for i in 0..100 { ex.yield_now() }; atomic_store(self.woke, 1, SeqCst) })
+                }
+            } else {
+                loop { if atomic_load(self.woke, SeqCst) == 0 { () } else { break } }
+            }
+        }
+    }
+}
+
+fn main[th: Threads, al: Alloc]() -> Int {
+    let woke = atomic(0);
+    with p = Pair[th, al](&woke) { p.nop() };
+    atomic_load(&woke, SeqCst)
+}
 -- file go.sh
 # Ours is a program of Weir too: what is said to those it builds is not for it.
 weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
@@ -76,6 +200,24 @@ do
             echo "$f on $d${threads:+ $threads}:" $(for i in 1 2 3; do WEIR_DEVICE=$d WEIR_RT="--report $threads" timeout 20 ./$f; done | sort | uniq -c)
         done
     done
+done
+# On threads alone: each is to take what waits on the other's queue.
+weir build -O -o keeps keeps.weir
+for d in uring epoll
+do
+    echo "keeps on $d:" $(for i in 1 2 3; do WEIR_DEVICE=$d WEIR_RT=--report timeout 20 ./keeps; done | sort | uniq -c)
+done
+# What is freed reads as garbage, and a completion pauses where the table may go.
+weir build -O -o dropped dropped.weir
+for d in uring epoll
+do
+    echo "dropped on $d:" $(for i in 1 2 3; do MALLOC_PERTURB_=165 WEIR_DEVICE=$d WEIR_RT="--report --stress-drain-us 200" timeout 20 ./dropped 2>&1; done | sort | uniq -c)
+done
+weir build -O -o spin spin.w
+echo "spin by weir run:" $(weir run --max-fuel 1000000 spin.w)
+for d in sim uring epoll
+do
+    echo "spin on $d --sequential-par:" $(WEIR_DEVICE=$d WEIR_RT="--report --sequential-par" timeout 20 ./spin)
 done
 -- run bash go.sh
 -- out
@@ -103,3 +245,11 @@ held on uring: 3 outcome: value () 3 trace: accepted
 held on uring --sequential-par: 3 outcome: value () 3 trace: accepted
 held on epoll: 3 outcome: value () 3 trace: accepted
 held on epoll --sequential-par: 3 outcome: value () 3 trace: accepted
+keeps on uring: 3 outcome: value () 3 trace: ended
+keeps on epoll: 3 outcome: value () 3 trace: ended
+dropped on uring: 3 outcome: value () 3 trace: done
+dropped on epoll: 3 outcome: value () 3 trace: done
+spin by weir run: outcome: value 1 trace:
+spin on sim --sequential-par: outcome: value 1 trace:
+spin on uring --sequential-par: outcome: value 1 trace:
+spin on epoll --sequential-par: outcome: value 1 trace:

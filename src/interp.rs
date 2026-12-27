@@ -406,6 +406,13 @@ enum ContState<'p> {
     Cancelled,
 }
 
+impl Cont<'_> {
+    /// Whether it ran and suspended, as a task that has not started did not.
+    fn has_run(&self) -> bool {
+        !matches!(&self.state, ContState::Fresh(k) if matches!(k.last(), Some(K::TaskStart { .. })))
+    }
+}
+
 #[derive(Clone)]
 struct Cont<'p> {
     state: ContState<'p>,
@@ -2015,6 +2022,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     thread: 0,
                     strand: Run::own(0),
                     state: SimState::Running,
+                    asks: true,
                     point: None,
                 }],
             ),

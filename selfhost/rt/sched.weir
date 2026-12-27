@@ -11,7 +11,7 @@ use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
 use rt::block::{block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle};
-use rt::block::{gives_way, turn_beside};
+use rt::block::{gives_way, is_turn_due, turn_beside};
 use rt::flight::{How, complete, each_loopback, is_all_simulated, is_cancelled, is_faultable, list};
 use rt::flight::{reap_listed, submit_loose, take_loopback, wake_reapers};
 use rt::futex::{Futex, Word, lock, unlock};
@@ -109,6 +109,9 @@ export "C" fn weir_rt_slot_push_ready(t: usize, k: usize) with Working {
     let t = table(t);
     let k: At<Frame> = At(k);
     label_in(t, k);
+    let me = my_shard(t);
+    // A task that has run puts itself back.
+    if !is_real() && k.get().state != 0 { me.get().yields +%= 1 };
     // A sleeper this read misses finds the task by the notice of `ready`.
     if 0 < t.get().sleepers.load(Relaxed) && notify(t, false, my_shard(t), k) { return };
     ready(t, k, 0)
@@ -165,9 +168,17 @@ fn find(me: At<Shard>) -> At<Frame> with Working {
 #[inline(never)]
 fn find_at_turn(me: At<Shard>) -> At<Frame> with Working {
     let s = me.get();
-    device_turn(s);
-    let k = take_held(me);
-    if k.is_none() && !gives_way(s) { next(me) } else { k }
+    // On the simulated device each `slot_next` comes here; one was taken since the last.
+    if !is_real() && s.due < 0 {
+        s.due = 0;
+        s.gave = 1
+    };
+    if is_turn_due(s) {
+        device_turn(s);
+        let k = take_held(me);
+        if !k.is_none() { return k }
+    };
+    if gives_way(s) { At(0) } else { next(me) }
 }
 
 // Waits for a continuation, on a thread of a `par`, or, `Err`, until the table is quiet with so many

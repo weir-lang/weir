@@ -1,0 +1,26 @@
+// A task that yields in an executor of its own, inside a task of another, until a sleep of the
+// other's ends: a turn of the device completes what is in flight in every table, as a real one's
+// poll does, and the worker that waits for the outer table is given the run (docs/core.md §4
+// *Device turn*).
+use std::net::{Evented, Net};
+use std::task::{Pool};
+use std::time::{Duration, sleep};
+
+fn inner(woke: &Atomic<Bool>) with Net {
+    spawn(|| { while !woke.load(SeqCst) { yield_now() } })
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    let woke = atomic(false);
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            sleep(Duration::from_millis(10));
+            woke.store(true, SeqCst)
+        });
+        spawn(|| { with Evented(slots(), 1, atomic(false)) { inner(&woke) } })
+    };
+    event("woken")
+}
+
+//> outcome: value ()
+//> trace: woken
