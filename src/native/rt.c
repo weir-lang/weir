@@ -8028,7 +8028,6 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     pthread_attr_destroy(&attr);
     par_mode = 1;
     run_branch(&bs[0]);
-    par_mode = outer;
     rt_enter();
     block_on(WAIT_JOIN, &done, n - 1);
     // Each started thread left `live_threads` as it ended; the caller leaves it here.
@@ -8071,7 +8070,9 @@ static void *par_sequential(int64_t n, WeirBranchFn branch, void *env, unsigned 
     for (;;) {
         int64_t before = progress_total();
         uint8_t live = 0;
+    // As a thread of the `par` still: where none can go on, it looks at who sleeps (`sleep_next`).
         for (int64_t b = 0; b < n; b++) {
+    par_mode = outer;
             if (ids[b] < 0) continue;
             cur_thread = ids[b];
             int8_t s = branch(env, b, frames + b * stride, 0, &u);
