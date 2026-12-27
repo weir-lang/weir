@@ -8955,7 +8955,7 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-canon-replace** ❌ R-HandOut, W-Type: a canonical handler whose clause overwrites its `T` in place, declared at `T = Pool`
 
-**R-owner-generic-closure-replace** ❌ R-Escape, R-Loan, W-Type: a closure in a generic body overwrites its `T` in place, called at `T = Pool`
+**R-owner-generic-closure-replace** ❌ R-Loan, W-Type: a closure in a generic body overwrites its `T` in place, called at `T = Pool`
 
 **R-owner-generic-forget-old** ❌ W-Type
 
@@ -8963,9 +8963,9 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **A-owner-generic-mut-no-write** ✅ R-Owner: a generic callee given `&mut T` at `T = Pool` whose footprint writes nothing through it does not overwrite the owner (value 3)
 
-**R-owner-generic-replace** ❌ R-Escape, W-Type
+**R-owner-generic-replace** ❌ W-Type
 
-**R-owner-generic-replace-nested-mut** ❌ R-Escape, W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
+**R-owner-generic-replace-nested-mut** ❌ W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
 
 **A-owner-generic-replace-plain** ✅ R-Owner: a generic callee that overwrites its `T` in place, forwarded through another, at a type that is no owner (value 3)
 
@@ -8981,13 +8981,13 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-replace-arena-field** ❌ R-Escape, W-Type
 
-**R-owner-replace-field** ❌ R-Escape, W-Type
+**R-owner-replace-field** ❌ W-Type
 
 **R-owner-replace-handler-state** ❌ R-Store, W-Type
 
 **R-owner-replace-local** ❌ R-Escape, W-Type
 
-**R-owner-replace-mut-local** ❌ R-Escape, W-Type
+**R-owner-replace-mut-local** ❌ W-Type
 
 **R-owner-replace-param-callee** ❌ W-Type
 
