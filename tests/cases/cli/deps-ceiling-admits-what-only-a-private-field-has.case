@@ -1,0 +1,83 @@
+# A private field's type is destroyed with the struct, not held: no depender calls its methods or its
+# impls, so their rows are not bounded (R-Ceiling clause 7), where its `drop` row is
+# (deps-ceiling-bounds-a-private-field-s-drop).
+-- file method/app/main.weir
+use d::client::{client};
+
+fn main() -> Int { client().n() }
+-- file method/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file method/dep/client.weir
+use i::conn::{Conn, open};
+
+pub struct Client { conn: Conn }
+
+pub fn client() -> Client { Client { conn: open() } }
+
+impl Client {
+    pub fn n(&self) -> Int { self.conn.count() }
+}
+-- file method/dep/weir.pkg
+package d
+dep i path ../inner
+-- file method/inner/conn.weir
+pub struct Conn { n: Int }
+
+pub fn open() -> Conn { Conn { n: 4 } }
+
+impl Conn {
+    pub fn count(&self) -> Int { self.n }
+    pub fn dump(&self) with Stdout { Stdout.write("dump\n") }
+}
+-- file method/inner/weir.pkg
+package inner
+-- run cd method/inner; weir interface --bless --lib --format short conn.weir
+-- out
+wrote conn.iface
+-- run cd method/dep; weir interface --bless --lib --format short client.weir
+-- out
+wrote client.iface
+-- run cd method/app; weir check --format short main.weir
+-- out
+ok
+-- file impl/app/main.weir
+use d::client::{client};
+
+fn main() -> Int { client().n() }
+-- file impl/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file impl/dep/client.weir
+pub trait Tell {
+    row E;
+    fn tell(&self) with Self::E;
+}
+
+struct Conn { n: Int }
+
+impl Tell for Conn {
+    fn tell(&self) with Stdout { Stdout.write("in") }
+}
+
+handler Null for Stdout {
+    fn write(_s) {}
+    fn write_bytes(_s) {}
+    fn try_write(_s) { Ok(()) }
+}
+
+pub struct Client { conn: Conn }
+
+pub fn client() -> Client { Client { conn: Conn { n: 4 } } }
+
+impl Client {
+    pub fn n(&self) -> Int { with Null; self.conn.tell(); self.conn.n }
+}
+-- file impl/dep/weir.pkg
+package d
+-- run cd impl/dep; weir interface --bless --lib --format short client.weir
+-- out
+wrote client.iface
+-- run cd impl/app; weir check --format short main.weir
+-- out
+ok

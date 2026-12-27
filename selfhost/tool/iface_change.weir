@@ -11,7 +11,7 @@ use place::{Place};
 use print;
 use tool::iface_check::{printed};
 use tool::iface_moved::{Change, Class, Moved};
-use tool::iface_reach::{Whose, closures, code};
+use tool::iface_reach::{Stated, Whose};
 use tool::iface_reach;
 use tool::iface_order;
 use tool::iface_order::{Order, Signature};
@@ -29,6 +29,7 @@ struct Version {
     items: HashMap<Buf<u8>, usize>,
     // The names of its items.
     names: HashSet<Buf<u8>>,
+    stated: Stated,
     entries: Buf<&Entry>,
     entry_of: HashMap<Buf<u8>, usize>,
     // The items with no `pub` in Core W that code outside the package reaches.
@@ -129,6 +130,7 @@ impl Version {
             keys: Buf::new(),
             items: HashMap::new(),
             names: HashSet::new(),
+            stated: Stated::new(es),
             entries: printed(l, es),
             entry_of: HashMap::new(),
             reached: HashSet::new(),
@@ -264,13 +266,14 @@ impl Version {
         };
         let out: HashMap<Buf<u8>, Asks> = HashMap::new();
         let heads = self.l.imports.as_ref();
-        for k in iface_reach::reached(self.core, heads, self.l.names.exposed(), whose).into_iter() {
-            let i = &self.core.items[k];
+        let (names, of) = (&self.l.names, &self.stated);
+        for r in iface_reach::reached(self.core, heads, names, of, whose).into_iter() {
+            let i = &self.core.items[r.item];
             let n = i.name() ?? continue;
             let a = Asks { code: HashSet::new(), declared: HashSet::new() };
-            if let Some((_, takes)) = code(i) {
-                for e in &takes { self.bounded(*e, &mut a.code) };
-                if let Some(e) = self.entry(&key(kind(i), n.as_bytes())) {
+            if let Some(sort) = r.code {
+                for e in &r.takes { self.bounded(e, &mut a.code) };
+                if let Some(e) = of.of(sort, n.as_bytes()) {
                     for l in e.lines.as_bytes().lines() {
                         if l == b"runs foreign code" { self.bounded(b"foreign", &mut a.code) };
                         let rest = l.strip_prefix(b"performs with no capability: ") ?? continue;
@@ -278,7 +281,7 @@ impl Version {
                     }
                 }
             };
-            for e in &closures(i) { self.bounded(e, &mut a.declared) };
+            for e in &r.closures { self.bounded(e, &mut a.declared) };
             if let Item::Extern(x) = i {
                 match &x.row {
                     Some(r) => for x in r { self.bounded(x.as_bytes(), &mut a.declared) },

@@ -33,7 +33,7 @@ use crate::surface::{
     DepRoot, ItemPath, LoadOptions, Loader, MANIFEST, PackageRoot, SRule, is_module_segment,
     unsafe_denied,
 };
-use crate::syntax::{FileId, ItemId, SourceMap, Span, rename};
+use crate::syntax::{FileId, ItemId, ItemRef, SourceMap, Span, Ty, rename};
 use crate::syntax::{Ground, GroundAtom};
 
 use reach::{Reached, Whose};
@@ -1224,12 +1224,16 @@ impl Packages {
         };
         let of: HashMap<&str, &ItemInterface> =
             checked.iter().map(|i| (i.item.name(), i)).collect();
-        (reach::reached(prog, an.surface_names(), &whose).into_iter())
-            .filter(|i| !matches!(i, Reached::Fn(f) if f.public))
+        let answers = |h: &str| {
+            let i = of.get(h)?;
+            reach::answer(i.lines.iter().map(|l| l.text.as_str()))
+        };
+        (reach::reached(prog, an.surface_names(), &whose, &answers).into_iter())
+            .filter(|i| !matches!(i.item, ItemRef::Fn(f) if f.public))
             .filter_map(|i| {
-                let (item, caps) = i.code()?;
+                let item = i.code?;
                 let checked = of.get(item.name()).filter(|c| c.item == item)?;
-                interface_row_entry(checked, !caps.is_empty())
+                interface_row_entry(checked, !i.takes.is_empty(), i.answers)
             })
             .collect()
     }
@@ -1280,19 +1284,19 @@ impl Packages {
             let whose = format!("dependency `{}`", dep.name);
             let admitted = match written {
                 true => self.admitted(
-                    e.from,
+                    an,
+                    (e.from, Some(e.to)),
                     ceiling,
                     &effects,
-                    &manifest,
                     (&whose, dep.line, dep.width),
                     &mut out,
                 ),
                 // The dependency's own names, which its manifest reports itself.
                 false => self.admitted(
-                    e.to,
+                    an,
+                    (e.to, Some(e.to)),
                     ceiling,
                     &effects,
-                    &manifest,
                     (&whose, dep.line, dep.width),
                     &mut Vec::new(),
                 ),
@@ -1334,16 +1338,18 @@ impl Packages {
         out
     }
 
-    /// What `ceiling`, written in node `from`'s manifest, admits: the Core W name of each effect
-    /// it names and of the effects that one includes, and each ground atom it names by its
-    /// ground name; a bare name that is no prelude effect or ground atom is S-Name at `line`
-    /// (the manifest line, as `unknown_bare` takes it), into `out`.
+    /// What `ceiling`, written in node `from`'s manifest to bound what node `of` lets others run
+    /// (`None`: a root grant), admits: the Core W name of each effect it names and of the effects
+    /// that one includes, but what an effect of `of`'s own or of a package beneath it includes,
+    /// which those choose, and each ground atom it names by its ground name; a bare name that is
+    /// no prelude effect or ground atom is S-Name at `line` (the manifest line, as `unknown_bare`
+    /// takes it), into `out`.
     fn admitted(
         &self,
-        from: usize,
+        an: &Analysis,
+        (from, of): (usize, Option<usize>),
         ceiling: &[EffectPath],
         effects: &HashMap<&str, &crate::syntax::EffectDecl>,
-        manifest: &Path,
         line: (&str, usize, usize),
         out: &mut Vec<Diagnostic>,
     ) -> Admits {
@@ -1351,14 +1357,33 @@ impl Packages {
             names: Vec::new(),
             ground: Ground::NONE,
         };
-        let get = |n: &str| effects.get(n).copied();
+        let mut bounded = of.map_or(Vec::new(), |n| self.beneath(n));
+        bounded.extend(of);
+        let theirs = |d: &crate::syntax::EffectDecl| {
+            let file = an.sources().range(d.span).0;
+            (self.file_node.get(&file)).is_some_and(|n| bounded.contains(n))
+        };
         for path in ceiling {
             let name = self.effect_core(from, path);
             match effects.get(name.as_str()) {
-                Some(d) => (admits.names).extend(d.lineage(&get).iter().map(|x| x.name.clone())),
+                Some(&d) => {
+                    let mut left = vec![d];
+                    while let Some(d) = left.pop() {
+                        if admits.names.contains(&d.name) {
+                            continue;
+                        }
+                        admits.names.push(d.name.clone());
+                        if !theirs(d) {
+                            left.extend(d.parents.iter().filter_map(|p| effects.get(&*p.name)));
+                        }
+                    }
+                }
                 None if path.0.len() == 1 => match GroundAtom::from_name(&name) {
                     Some(g) => admits.ground = admits.ground.with(g),
-                    None => out.push(unknown_bare(&name, manifest, line, effects)),
+                    None => {
+                        let manifest = self.graph.manifest(from);
+                        out.push(unknown_bare(&name, &manifest, line, effects));
+                    }
                 },
                 None => admits.names.push(name),
             }
@@ -1399,7 +1424,7 @@ impl Packages {
             }) && !reach::foreign(prog, eff)
         };
         let mut out = Vec::new();
-        for i in reach::reached(prog, an.surface_names(), &whose) {
+        for i in reach::reached(prog, an.surface_names(), &whose, &committed_answers(prog)) {
             let (name, span) = (rename(sm, i.span(), i.name()), i.span());
             // `H::_`, the clause of an effect-generic handler.
             let name = name.strip_suffix("::_").unwrap_or(&name);
@@ -1409,14 +1434,14 @@ impl Packages {
                     outside.push((who(), eff, how));
                 }
             };
-            if let Some((_, caps)) = i.code() {
-                let who = || match i {
-                    Reached::Struct(_) => format!("the drop of `{name}`"),
+            if i.code.is_some() {
+                let who = || match i.item {
+                    ItemRef::Struct(_) => format!("the drop of `{name}`"),
                     _ => format!("`{name}`"),
                 };
-                for c in caps {
-                    if !own(&c.effect, span) && !admitted.names.contains(&c.effect) {
-                        ask(&who, c.effect.clone(), "takes");
+                for &e in &i.takes {
+                    if !own(e, span) && !admitted.names.iter().any(|n| n == e) {
+                        ask(&who, e.to_string(), "takes");
                     }
                 }
                 for atom in ambient_atoms(committed_lines(prog, i.name())) {
@@ -1425,13 +1450,13 @@ impl Packages {
                     }
                 }
             }
-            for eff in i.closures() {
+            for eff in &i.closures {
                 if !own(eff, span) && !admitted.names.iter().any(|n| n == eff) {
                     let who = || format!("a boxed closure in `{name}`");
                     ask(&who, eff.to_string(), "takes");
                 }
             }
-            if let Reached::Extern(x) = i {
+            if let ItemRef::Extern(x) = i.item {
                 let who = || format!("extern `{name}`");
                 for atom in extern_row(x) {
                     if let Some(atom) = admitted.outside(&atom) {
@@ -1439,14 +1464,19 @@ impl Packages {
                     }
                 }
             }
-            // One of a package beneath is bounded for what the dependency hands on of it.
-            let through = (node_of(span).filter(|&n| n != node)).map(|n| {
-                format!(
-                    ", which hands on what `{}` declares",
-                    self.graph.nodes[n].package.name
+            // Of a package beneath, which the ceiling bounds as the dependency's own code, it is that
+            // package's to narrow.
+            let of = (node_of(span).filter(|&n| n != node)).map(|n| &self.graph.nodes[n].package);
+            let through = of.map_or(String::new(), |p| {
+                format!(" and so package `{}`, which it depends on", p.name)
+            });
+            let gives = format!("{gives}{through}");
+            let note = of.map_or(note.clone(), |p| {
+                note.replace(
+                    "narrow the dependency",
+                    &format!("narrow package `{}`", p.name),
                 )
             });
-            let gives = format!("{gives}{}", through.unwrap_or_default());
             for (who, eff, how) in outside {
                 let msg = format!(
                     "{who} {how} `{}`, outside the ceiling `{}` {gives}",
@@ -1492,7 +1522,7 @@ impl Packages {
             manifest.display()
         );
         if let Some(app) = &pkg.app {
-            let admitted = self.admitted(node, app, effects, &manifest, line, &mut out);
+            let admitted = self.admitted(an, (node, None), app, effects, line, &mut out);
             let mut outside: Vec<(Span, String, String)> = Vec::new();
             let roots = (prog.fns.iter()).filter(|f| f.is_root() && node_of(f.span) == Some(node));
             for f in roots {
@@ -1534,7 +1564,7 @@ impl Packages {
             }
         }
         if let Some(lib) = &pkg.lib {
-            let admitted = self.admitted(node, lib, effects, &manifest, line, &mut out);
+            let admitted = self.admitted(an, (node, Some(node)), lib, effects, line, &mut out);
             let note = format!(
                 "the `lib` ceiling of package `{}`: widen it here, or narrow the item",
                 pkg.name
@@ -1681,21 +1711,25 @@ fn committed_lines<'p>(prog: &'p crate::syntax::Program, name: &str) -> &'p [Str
         .map_or(&[], Vec::as_slice)
 }
 
+/// What the committed entry of each handler of `prog` fixes its answer to (`reach::answer`).
+pub fn committed_answers(prog: &crate::syntax::Program) -> impl Fn(&str) -> Option<Ty> {
+    |h| reach::answer(committed_lines(prog, h).iter().map(String::as_str))
+}
+
 /// What the code of `i`, an item a depender may run, names that its ceiling bounds (R-Ceiling
 /// clause 2): each capability its row takes and each atom of its committed entry's ambient
 /// lines; the package's own effects are not set aside, here or in `declared_names`.
-pub fn code_names(prog: &crate::syntax::Program, i: Reached) -> Vec<String> {
-    let caps = i.code().map_or(Vec::new(), |(_, caps)| caps);
-    (caps.into_iter().map(|c| c.effect.clone()))
+pub fn code_names(prog: &crate::syntax::Program, i: &Reached) -> Vec<String> {
+    (i.takes.iter().map(|e| e.to_string()))
         .chain(ambient_atoms(committed_lines(prog, i.name())))
         .collect()
 }
 
 /// What `i`'s declaration names so: each effect of a boxed closure's row, each atom of an
 /// extern's.
-pub fn declared_names(i: Reached) -> Vec<String> {
-    let mut out: Vec<String> = i.closures().into_iter().map(str::to_string).collect();
-    if let Reached::Extern(x) = i {
+pub fn declared_names(i: &Reached) -> Vec<String> {
+    let mut out = i.closures.clone();
+    if let ItemRef::Extern(x) = i.item {
         out.extend((extern_row(x).into_iter()).filter(|a| a != GroundAtom::Diverge.name()));
     }
     out
