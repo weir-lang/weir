@@ -18,7 +18,7 @@ use crate::check::{
     interface_same_header,
 };
 use crate::package::reach::{self, Whose};
-use crate::package::{code_names, declared_names};
+use crate::package::{code_names, committed_answers, declared_names};
 use crate::surface::Shown;
 use crate::syntax::{CanonDecl, Evaluable, FileId, ItemRef, Program, Span};
 use crate::{Failure, print, stdlib};
@@ -540,11 +540,12 @@ impl<'a> Version<'a> {
             true => Whose::Other,
             false => Whose::Own,
         };
-        (reach::reached(self.prog, self.an.surface_names(), &whose).into_iter())
+        let answers = committed_answers(self.prog);
+        (reach::reached(self.prog, self.an.surface_names(), &whose, &answers).into_iter())
             .map(|i| {
                 let asks = Asks {
-                    code: bounded(code_names(self.prog, i)),
-                    declared: bounded(declared_names(i)),
+                    code: bounded(code_names(self.prog, &i)),
+                    declared: bounded(declared_names(&i)),
                 };
                 (i.name(), asks)
             })

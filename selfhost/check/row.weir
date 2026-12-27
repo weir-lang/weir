@@ -1499,6 +1499,9 @@ pub struct Follow {
     open: Buf<Buf<Reach>>,
     endless: Buf<Bool>,
     atoms: Buf<Buf<Atom>>,
+    // Of each unit that ends a value, the glue of the structs its item names, any of which that may run
+    // (R-NoAmbient clause 2).
+    glue_named: Buf<Buf<usize>>,
     // Whether a unit is on a cycle that need not end (R-Canon clause 9).
     recurs: Buf<Bool>,
     // The unit of each function by its number, `u32::MAX` with none.
@@ -1589,6 +1592,7 @@ impl Follow {
             open: Buf::new(),
             endless: Buf::new(),
             atoms: Buf::new(),
+            glue_named: Buf::new(),
             recurs: Buf::new(),
             fns: Buf::new(),
             handlers: Buf::new(),
@@ -2172,6 +2176,7 @@ impl Follow {
                     for v in usize::from(s.at)..usize::from(s.at + s.len) { by[v].push(u) }
                 }
             };
+            for &v in &self.glue_named[u] { by[v].push(u) };
             if !out[u].is_empty() { left.push(u) }
         };
         while let Some(v) = left.pop() {
@@ -3135,11 +3140,24 @@ impl Follow {
                 runs.push(to)
             }
         };
+        for u in 0..self.units.len() {
+            let to = if self.ends_some(cx, u) { named.of(cx, self, u) } else { Buf::new() };
+            for &v in &to { if !by[v].contains(&u) { by[v].push(u) } };
+            self.glue_named.push(to)
+        };
         let due = self.due();
         while due.round() {
             for u in 0..self.units.len() {
                 if !due.takes(u) { continue };
                 let more = false;
+                for k in 0..self.glue_named[u].len() {
+                    let found = self.atoms[self.glue_named[u][k]].clone();
+                    for &m in &found {
+                        if self.atoms[u].contains(&m) { continue };
+                        self.atoms[u].push(m);
+                        more = true
+                    }
+                };
                 for i in self.places(u).0..self.places(u).1 {
                     if !self.live[i] { continue };
                     let found: Buf<Atom> = Buf::new();

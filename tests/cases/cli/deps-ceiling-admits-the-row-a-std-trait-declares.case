@@ -1,0 +1,126 @@
+# What `Display` and `Debug` declare their own methods take, `Fmt`, whoever formats a value supplies: an
+# impl written by hand asks its depender's ceiling for no more than a derived one. A trait of the
+# dependency's own could declare anything, so its impl's whole row is bounded (R-Ceiling clause 2);
+# a row that std's trait leaves to the impl is too (deps-ceiling-bounds-an-impl-of-a-std-trait).
+-- file display/app/main.weir
+use d::token::{token};
+use std::string::{println};
+
+fn main() with Stdout { println(f"{token()}") }
+-- file display/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file display/dep/token.weir
+use std::string::{Display, Fmt};
+
+pub struct Token: copy { n: Int }
+
+impl Display for Token {
+    fn fmt(&self) with Fmt { self.n.fmt() }
+}
+
+pub fn token() -> Token { Token { n: 2 } }
+-- file display/dep/weir.pkg
+package d
+-- run cd display/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd display/app; weir check --format short main.weir
+-- out
+ok
+-- file debug/app/main.weir
+use d::token::{token};
+use std::string::{println};
+
+fn main() with Stdout { println(f"{token():?}") }
+-- file debug/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file debug/dep/token.weir
+use std::debug::{Debug};
+use std::string::{Fmt, put_str};
+
+pub struct Token: copy { n: Int }
+
+impl Debug for Token {
+    fn debug(&self) with Fmt { put_str("Token") }
+}
+
+pub fn token() -> Token { Token { n: 2 } }
+-- file debug/dep/weir.pkg
+package d
+-- run cd debug/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd debug/app; weir check --format short main.weir
+-- out
+ok
+-- file derived/app/main.weir
+use d::token::{token};
+use std::string::{println};
+
+fn main() with Stdout { println(f"{token():?}") }
+-- file derived/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file derived/dep/token.weir
+use std::debug::{Debug, DeriveDebug};
+
+pub struct Token: copy { n: Int }
+
+impl Debug for Token = DeriveDebug;
+
+pub fn token() -> Token { Token { n: 2 } }
+-- file derived/dep/weir.pkg
+package d
+-- run cd derived/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd derived/app; weir check --format short main.weir
+-- out
+ok
+-- file own/app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    token().show()
+}
+-- file own/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file own/dep/token.weir
+pub trait Show {
+    fn show(&self) with Stdout;
+}
+
+pub struct Token {
+    n: Int,
+}
+
+impl Show for Token {
+    fn show(&self) with Stdout {
+        Stdout.write("SHOWN\n")
+    }
+}
+
+pub fn token() -> Token {
+    Token { n: 1 }
+}
+-- file own/dep/weir.pkg
+package d
+-- run cd own/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd own/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:9:1: error[R-Ceiling]: `impl Show for d::token::Token` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file own/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd own/app; weir run --format short main.weir
+-- out
+SHOWN
+outcome: value ()
+trace: 

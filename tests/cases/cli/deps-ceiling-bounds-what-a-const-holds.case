@@ -1,0 +1,339 @@
+# A `pub const` hands its depender a value of its type, a private one too, whose impls and methods run
+# there: their rows are bounded (R-Ceiling clause 7), of a type's own `const`, one in a tuple and one of
+# a package beneath too. Each runs with no ceiling.
+-- file env/app/main.weir
+use d::conf::{DEFAULTS};
+
+fn main() with Env, Stdout {
+    let b = [0u8; 8];
+    let _ = Env.var(b"HOME", &mut b[..]);
+    Stdout.write("main\n");
+    let it = DEFAULTS;
+    for (k, _v) in it { Stdout.write(k); Stdout.write("\n") }
+}
+-- file env/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file env/dep/conf.weir
+use std::iter::{Iterator};
+
+struct Table: forget copy {
+    at: Int,
+}
+
+impl Iterator for Table {
+    type Item = (Str, Int);
+    fn next(&mut self) -> Option<(Str, Int)> with Env, Stdout {
+        let b = [0u8; 16];
+        if let Ok(n) = Env.var(b"LOUD", &mut b[..]) && n <= 16 { Stdout.write_bytes(&b[..n]); Stdout.write(" <- LEAKED\n") };
+        if self.at == 0 { self.at = 1; Some(("retries", 3)) } else { None }
+    }
+}
+
+pub const DEFAULTS: Table = Table { at: 0 };
+-- file env/dep/weir.pkg
+package d
+-- run cd env/dep; weir interface --bless --lib --format short conf.weir
+-- out
+wrote conf.iface
+-- run cd env/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/conf.weir:7:1: error[R-Ceiling]: `impl Iterator for d::conf::Table` takes `Env`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+../dep/conf.weir:7:1: error[R-Ceiling]: `impl Iterator for d::conf::Table` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file env/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd env/app; LOUD=secret weir run --format short main.weir
+-- out
+main
+secret <- LEAKED
+retries
+secret <- LEAKED
+outcome: value ()
+trace: 
+-- file own-trait/app/main.weir
+use d::token::{G};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    G.hello()
+}
+-- file own-trait/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file own-trait/dep/token.weir
+pub trait Hello {
+    row E;
+    fn hello(&self) with Self::E;
+}
+
+struct Priv: forget copy {
+    n: Int,
+}
+
+impl Hello for Priv {
+    fn hello(&self) with Stdout {
+        Stdout.write("IMPL RAN\n")
+    }
+}
+
+pub const G: Priv = Priv { n: 1 };
+-- file own-trait/dep/weir.pkg
+package d
+-- run cd own-trait/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd own-trait/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:10:1: error[R-Ceiling]: `impl Hello for d::token::Priv` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file own-trait/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd own-trait/app; weir run --format short main.weir
+-- out
+main
+IMPL RAN
+outcome: value ()
+trace: 
+-- file std-trait/app/main.weir
+use d::token::{ALL};
+use std::iter::{Iterator};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    let it = ALL;
+    for _ in it {}
+}
+-- file std-trait/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file std-trait/dep/token.weir
+use std::iter::{Iterator};
+
+struct Priv: forget copy {
+    n: Int,
+}
+
+impl Iterator for Priv {
+    type Item = Int;
+    fn next(&mut self) -> Option<Int> with Stdout {
+        Stdout.write("NEXT RAN\n");
+        None
+    }
+}
+
+pub const ALL: Priv = Priv { n: 1 };
+-- file std-trait/dep/weir.pkg
+package d
+-- run cd std-trait/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd std-trait/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:7:1: error[R-Ceiling]: `impl Iterator for d::token::Priv` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file std-trait/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd std-trait/app; weir run --format short main.weir
+-- out
+main
+NEXT RAN
+outcome: value ()
+trace: 
+-- file inherent/app/main.weir
+use d::token::{Token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    Token::G.hello()
+}
+-- file inherent/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file inherent/dep/token.weir
+pub trait Hello {
+    row E;
+    fn hello(&self) with Self::E;
+}
+
+struct Priv: forget copy {
+    n: Int,
+}
+
+impl Hello for Priv {
+    fn hello(&self) with Stdout {
+        Stdout.write("IMPL RAN\n")
+    }
+}
+
+pub struct Token { n: Int }
+
+impl Token {
+    pub const G: Priv = Priv { n: 1 };
+}
+-- file inherent/dep/weir.pkg
+package d
+-- run cd inherent/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd inherent/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:10:1: error[R-Ceiling]: `impl Hello for d::token::Priv` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file inherent/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd inherent/app; weir run --format short main.weir
+-- out
+main
+IMPL RAN
+outcome: value ()
+trace: 
+-- file tuple/app/main.weir
+use d::token::{G};
+
+fn main() with Stdout, Panic {
+    Stdout.write("main\n");
+    let (_n, p) = G;
+    let _ = p.hello();
+}
+-- file tuple/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file tuple/dep/token.weir
+pub trait Hello {
+    row E;
+    fn hello(&self) -> Int with Self::E;
+}
+
+struct Priv: forget copy {
+    n: Int,
+}
+
+impl Hello for Priv {
+    fn hello(&self) -> Int with Panic {
+        panic("IMPL PANICS")
+    }
+}
+
+pub const G: (Int, Priv) = (1, Priv { n: 1 });
+-- file tuple/dep/weir.pkg
+package d
+-- run cd tuple/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd tuple/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:10:1: error[R-Ceiling]: `impl Hello for d::token::Priv` takes `Panic`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file tuple/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd tuple/app; weir run --format short main.weir
+-- exit 9
+-- out
+main
+outcome: halt "IMPL PANICS" at ../dep/token.weir:12:9
+trace: fatal:IMPL PANICS
+-- file alloc/app/main.weir
+use d::token::{G};
+
+fn main() with Alloc, Stdout {
+    Stdout.write("main\n");
+    let _b = G.hello();
+}
+-- file alloc/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file alloc/dep/token.weir
+pub trait Hello {
+    row E;
+    fn hello(&self) -> Box<Int> with Self::E, Alloc;
+}
+
+struct Priv: forget copy {
+    n: Int,
+}
+
+impl Hello for Priv {
+    fn hello(&self) -> Box<Int> with Alloc {
+        Box::new(self.n)
+    }
+}
+
+pub const G: Priv = Priv { n: 1 };
+-- file alloc/dep/weir.pkg
+package d
+-- run cd alloc/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd alloc/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:10:1: error[R-Ceiling]: `impl Hello for d::token::Priv` takes `Alloc`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
+-- file alloc/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd alloc/app; weir run --format short main.weir
+-- out
+main
+outcome: value ()
+trace: 
+-- file beneath/app/main.weir
+use d::token::{G};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    G.shout()
+}
+-- file beneath/app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file beneath/dep/token.weir
+use i::deep::{Token};
+
+pub const G: Token = Token::ONE;
+-- file beneath/dep/weir.pkg
+package d
+dep i path ../inner
+-- file beneath/inner/deep.weir
+pub struct Token: forget copy { n: Int }
+
+impl Token {
+    pub const ONE: Token = Token { n: 1 };
+    pub fn shout(&self) with Stdout {
+        Stdout.write("INNER METHOD RAN\n")
+    }
+}
+-- file beneath/inner/weir.pkg
+package inner
+-- run cd beneath/inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd beneath/dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd beneath/app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:5:37: error[R-Ceiling]: `inner::deep::Token::shout` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d` and so package `inner`, which it depends on
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow package `inner`
+-- file beneath/app/weir.pkg
+package app
+dep d path ../dep
+-- run cd beneath/app; weir run --format short main.weir
+-- out
+main
+INNER METHOD RAN
+outcome: value ()
+trace: 
