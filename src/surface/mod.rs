@@ -25,7 +25,7 @@ use self::load::{Loading, Root, place, same_file, std_file, std_uses};
 #[cfg(test)]
 pub(crate) use self::lower::VIEW_METHODS;
 pub use self::lower::builtin_methods;
-pub(crate) use self::lower::{ROUTES, Route, RouteKind, RowUse};
+pub(crate) use self::lower::{ROUTES, Route, RouteKind, RowUse, TraitMethod};
 use self::nav::Nav;
 pub use self::partial::PartialTypes;
 use self::read::ast::{self, Bodies};
@@ -798,6 +798,9 @@ pub struct NameRecords {
     pub alloc_rows: BTreeMap<ItemId, EditFix>,
     /// Each named row written in a `with` row, by its file and offset there.
     pub(crate) row_uses: HashMap<(FileId, u32), lower::RowUse>,
+    /// Each function an impl's method with type parameters is, by its Core W name, with what its
+    /// trait says of it.
+    pub(crate) trait_methods: BTreeMap<String, lower::TraitMethod>,
 }
 
 /// The Core W name of every item and inherent method of a surface program, by its path: the
@@ -887,6 +890,12 @@ impl Names {
     /// The fix that adds `Alloc` to the row of the handler lowered as `item`, if it has none.
     pub fn alloc_row_fix(&self, item: ItemId) -> Option<&EditFix> {
         self.records.alloc_rows.get(&item)
+    }
+
+    /// What the trait of the impl's method with type parameters that function `core` is says of
+    /// it; `None` of any other function.
+    pub(crate) fn trait_method(&self, core: &str) -> Option<&lower::TraitMethod> {
+        self.records.trait_methods.get(core)
     }
 
     /// The named row written at `at`, a capability parameter's place, if one is.

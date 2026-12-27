@@ -27,7 +27,7 @@ use crate::syntax::{
 };
 
 use records::Records;
-pub(crate) use records::{RowUse, RowUseAtom};
+pub(crate) use records::{RowUse, RowUseAtom, TraitMethod};
 use report::Report;
 
 /// The substitution instantiating `tparams`' type (not region) parameters with `args`.
@@ -187,6 +187,9 @@ pub struct StaticMethodSig {
     pub tparams: usize,
     pub recv: Option<ast::RecvKind>,
     pub params: usize,
+    /// The effects its row names itself, by Core W name: not the rows of its type parameters, nor
+    /// what a named row stands for.
+    pub row: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
