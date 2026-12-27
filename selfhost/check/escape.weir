@@ -433,7 +433,12 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             let (inner, handed) = (cx.here.trace.in_body(at), cx.here.trace.in_code(at));
             for g in &gaining(cx, s, act, line) {
                 let beyond = g.to is Node::Own | Node::Fields | Node::Answer;
-                if beyond && (inner || handed && !g.own) { continue };
+                // What it puts in the state is at fault as it is written, but for what a `resume` answered,
+                // which is its closure's (W-ClosureBorrow).
+                let field = g.to is Node::Own | Node::Fields
+                    && cx.here.self_ is Self_::State(_, _)
+                    && !s.reached(cx, &g.of, ERROR).iter().any(|o| o.node is Node::Answer);
+                if beyond && !(inner && field) && (inner || handed && !g.own) { continue };
                 if let (Tasks(i), true) = (g.to, inner) && is_installed(cx, i) {
                     deferred_task(cx, s, i, g, at);
                     continue
@@ -1694,14 +1699,20 @@ fn outlived(cx: &Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, end:
         let by = if let Node::Was(l) = by { Node::Local(l) } else { by };
         // An earlier value of a local is no more its scope's.
         let before = o.ended.is_some() && o.stale;
-        // The body's own locals end before its parameters do. An `&mut` that one was set to is read no
-        // more there.
+        // The body's own locals end before its parameters do. An `&mut` that a function's was set to is
+        // read no more there.
         let own = |n: Node| if let Node::Local(l) = n {
             cx.here.trace.params.contains(&l)
         } else {
             false
         };
-        let after = own(by) && !o.exclusive && o.node is Node::Local(_) && !own(o.node);
+        let unread = |n: Node| if let Node::Local(l) = n {
+            cx.here.clause.is_none() && cx.local_of(l).depth == 0
+        } else {
+            false
+        };
+        let read = !o.exclusive || !unread(by);
+        let after = own(by) && read && o.node is Node::Local(_) && !own(o.node);
         if ended.contains(&by) && !after || !ended.contains(&o.node) || before { continue };
         // Of an instance and its state, the state.
         if let Inst(i) = o.node {
