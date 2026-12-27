@@ -13,7 +13,8 @@ impl Checker<'_> {
         Some(InitTarget { target, write })
     }
 
-    /// R-Init: a read of `place` (a field, a dereference, a borrow) needs it initialised.
+    /// R-Init: a read of `place` (a field, a dereference, a borrow) needs it initialised, and one
+    /// naming an `&out` parameter `p` itself (`&mut p`), which reaches `*p`, needs `*p` so.
     pub(super) fn init_read(&mut self, ctx: &Ctx, flow: &Flow, place: &Expr, span: Span) {
         if ctx.uninit_target(flow, place).is_some() {
             let msg = format!(
@@ -160,6 +161,14 @@ impl Checker<'_> {
                 self.err(Rule::Init, span, msg);
                 return;
             }
+            InitWrite::Repoints => {
+                let msg = format!(
+                    "`{0}` is pointed elsewhere before `*{0}` is initialised: the caller's storage would stay unset",
+                    crate::print::expr(place)
+                );
+                self.err(Rule::Init, span, msg);
+                return;
+            }
             InitWrite::ThroughUninit => {
                 let msg = format!(
                     "`{}` writes through `{}`, which is not initialised",
@@ -288,7 +297,10 @@ impl InitTarget {
     /// Whether R-Init refuses the write wherever it stands (`init_write`): it reaches past what
     /// is initialised, so there is no old value to speak of.
     pub(super) fn refused(&self) -> bool {
-        matches!(self.write, InitWrite::Inside | InitWrite::ThroughUninit)
+        matches!(
+            self.write,
+            InitWrite::Inside | InitWrite::ThroughUninit | InitWrite::Repoints
+        )
     }
     /// Whether the assignment initialises the storage, so it overwrites nothing: storage none of
     /// whose fields is set, or a field not yet set.
@@ -296,7 +308,7 @@ impl InitTarget {
         match &self.write {
             InitWrite::Whole => true,
             InitWrite::Field(f) => !flow.uninit[&self.target].contains(f),
-            InitWrite::Inside | InitWrite::ThroughUninit => false,
+            InitWrite::Inside | InitWrite::ThroughUninit | InitWrite::Repoints => false,
             InitWrite::Reflected => true,
         }
     }
@@ -312,6 +324,8 @@ enum InitWrite {
     Inside,
     /// A path through an uninitialised borrow (`*x = v`, `x.f = v` for `x: &mut S`).
     ThroughUninit,
+    /// The `&out` parameter that points to it (`p = q`): the storage stays as it is.
+    Repoints,
     /// A field loop's field `x.[f]`: no initialisation (R-Init clause 3).
     Reflected,
 }
@@ -357,6 +371,7 @@ impl Ctx {
                 InitWrite::Reflected
             }
             _ if local(place) == Some(target) => InitWrite::Whole,
+            ExprKind::Var(_) => InitWrite::Repoints,
             ExprKind::Field(b, f) if local(b) == Some(target) && holds_struct(target) => {
                 InitWrite::Field(f.clone())
             }
@@ -372,14 +387,20 @@ impl Ctx {
 
 impl Ctx {
     /// The storage a place reads or writes when it is uninitialised: a `let … = uninit` local
-    /// it is rooted at, or the referent of an `&out` parameter it reads through.
+    /// it is rooted at, or the referent of an `&out` parameter it is or reads through.
     fn uninit_target(&self, flow: &Flow, place: &Expr) -> Option<usize> {
         let root = self.place_root_local(place)?;
         if flow.uninit.contains_key(&root) {
             return Some(root);
         }
-        let r = *self.nodes.out_refs.get(&root)?;
-        (flow.uninit.contains_key(&r) && self.through_root_borrow(place, root)).then_some(r)
+        self.unset_out(flow, root)
+    }
+
+    /// The referent of `&out` parameter `id` while it is uninitialised: whatever names the
+    /// parameter then (its value, a borrow of it, a store into it) could read that storage or
+    /// lose it (R-Init clause 2).
+    pub(super) fn unset_out(&self, flow: &Flow, id: usize) -> Option<usize> {
+        (self.nodes.out_refs.get(&id).copied()).filter(|r| flow.uninit.contains_key(r))
     }
 
     /// At entry, each `&out` parameter's referent is uninitialised storage the body must

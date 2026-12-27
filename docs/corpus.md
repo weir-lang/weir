@@ -3698,11 +3698,17 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-init-out-abort-partial** ❌ R-Bound: an abort while an `&out` parameter is partly initialised with a field that needs destruction
 
+**R-init-out-borrowed** ❌ R-Init: `z = &mut p` borrows `&out` parameter `p` before `*p` is set, and `peek(*z)` reads the storage through it (decision 16731)
+
+**A-init-out-borrowed-after** ✅ value 8: once `*p` is set, `&out` parameter `p` is an `&mut` like any other: borrowed, then pointed elsewhere (decision 16731)
+
 **R-init-out-overwrites-destruct** ❌ W-ExplicitDrop: an `&out` argument overwrites a value that needs destruction
 
 **A-init-out-plain-overwrite** ✅ R-Init: an `&out` argument overwrites an initialised local that needs no destruction
 
 **A-init-out-read-after** ✅ R-Init: an `&out` referent read and written once every field is set
+
+**R-init-out-repointed** ❌ R-Init: `p = q` points `&out` parameter `p` elsewhere before `*p` is set, so `p.a = 1` writes `*q` and the caller reads storage no one set (decision 16731)
 
 **R-init-out-unfinished** ❌ R-Init: an `&out` parameter that never gets `p.b` set
 

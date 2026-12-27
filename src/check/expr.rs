@@ -497,7 +497,10 @@ impl<'p> Checker<'p> {
                     self.err(Rule::Type, span, self.unlent(place));
                 }
                 let arg = ctx.call_args.get(&e.id).copied().unwrap_or_default();
-                if !arg.out {
+                // An `&out` argument is storage the call sets, never a parameter whose own
+                // storage is unset.
+                let unset = |id| ctx.unset_out(flow, id).is_some();
+                if !arg.out || ctx.var_local(place).is_some_and(unset) {
                     self.init_read(ctx, flow, place, span);
                 }
                 self.no_node_borrow(ctx, *m, place, span);
@@ -1182,9 +1185,7 @@ impl<'p> Checker<'p> {
                 let l = &ctx.locals[id];
                 self.check_deps(ctx, flow, id, span);
                 // An `&out` borrow handed on before `*p` is complete would let its receiver read it.
-                let unset_out =
-                    (ctx.nodes.out_refs.get(&id)).is_some_and(|r| flow.uninit.contains_key(r));
-                if unset_out {
+                if ctx.unset_out(flow, id).is_some() {
                     let msg = format!("`{x}` is read before it is initialised");
                     self.err(Rule::Init, span, msg);
                     return ExprInfo::of(l.ty().clone());

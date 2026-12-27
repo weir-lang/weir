@@ -237,6 +237,8 @@
 //! capability's result (`finally_move_result`).
 //! And decision 16730's: a call writing part of a place beside an operand borrowed through a
 //! holder of a borrow of the whole, the holder read after it (`operand_through_holder`).
+//! And decision 16731's: an `&out` parameter borrowed or pointed elsewhere before its storage is
+//! set (`out_param_named`).
 
 use super::*;
 use weir::check::Rule;
@@ -484,6 +486,7 @@ holes! { |o, d|
     glue_peer_borrow 60 [RegionRef, Escape] (o);
     abort_value_migrates 60 [Migrate, Bound] (o);
     dyn_call_cap_region 30 [Home] (o);
+    out_param_named 30 [Init] (o);
     canon_other_param 30 [Escape] (o);
     owner_arg_region 30 [Home] (o);
     owner_brand_lent 30 [Name, Home] (o);
@@ -14210,6 +14213,39 @@ impl<S: Source> Gen<S> {
         let v = self.simple_int().code;
         self.items.push(format!(
             "fn {name}(n: Int) -> Int {{\n    let p = {t} {{ a: n, b: 2 }};\n    {hold} {bind}\n    let r = {bump}({args});\n    {read}\n}}"
+        ));
+        let call = Val::int(format!("{name}({v})")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// R-Init clause 2 (decision 16731): `&out` parameter `p` named by a borrow (`&mut p`, `&p`,
+    /// kept in a local or handed to a callee that reads through it) or pointed elsewhere (`p = q`)
+    /// before `*p` is set, each accepted by the base (unchecked, an uninitialised read in the
+    /// callee or the caller). The neighbours, one draw in three, set `*p` first.
+    fn out_param_named(&mut self, out: &mut Vec<String>) {
+        let [t, peek, init, name] =
+            ["Ou", "ou_peek", "ou_init", "out_param"].map(|n| self.fresh(n));
+        self.items
+            .push(format!("struct {t}: forget copy {{ a: Int }}"));
+        self.items
+            .push(format!("fn {peek}(p: &mut &mut {t}) -> Int {{ (**p).a }}"));
+        let named = match self.rng.below(5) {
+            0 => "let z = &mut p; let r = (**z).a;".to_string(),
+            1 => "let z = &p; let r = (**z).a;".to_string(),
+            2 => format!("let r = {peek}(&mut p);"),
+            3 => "let z = &mut p; *z = q; let r = 1;".to_string(),
+            _ => "p = q; let r = 1;".to_string(),
+        };
+        let body = match self.rng.below(3) {
+            0 => format!("p.a = 4; {named}"),
+            _ => format!("{named} p.a = 4;"),
+        };
+        self.items.push(format!(
+            "fn {init}(p: &out {t}, q: &mut {t}) -> Int {{ {body} r }}"
+        ));
+        let v = self.simple_int().code;
+        self.items.push(format!(
+            "fn {name}(n: Int) -> Int {{\n    let s: {t} = uninit;\n    let o = {t} {{ a: n }};\n    let r = {init}(&mut s, &mut o);\n    r +% s.a\n}}"
         ));
         let call = Val::int(format!("{name}({v})")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
