@@ -902,8 +902,41 @@ fn code(cx: &mut Cx, e: &Expr, own: CodeId) -> Given_ with Alloc, Panic {
             if let Some(c) = cx.row.code_of(l) { return Given_::Literal(c) };
             if let Some(p) = callback(cx, l) { Given_::Callback(p) } else { Given_::None }
         },
-        _ => Given_::None,
+        _ => {
+            // A callback is passed on by its name alone.
+            let e = within(e) ?? return Given_::None;
+            if let (Expr::Closure(_), Some(c)) = (
+                bare(e),
+                cx.row.code_written(cx.row.unit(), line_of(cx, e)),
+            ) {
+                return Given_::Literal(c)
+            };
+            if let Given_::Literal(c) = code(cx, e, own) { Given_::Literal(c) } else { Given_::None }
+        },
     }
+}
+
+// The expression in `e` whose value it is, where it is one whatever path runs: of a block its tail, or
+// what the block binds the name there to.
+fn within(e: &Expr) -> Option<&Expr> with Panic {
+    let b = match bare(e) {
+        Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => b,
+        Expr::With(w) => &w.body,
+        Expr::WithCanon(w) => &w.body,
+        Expr::Activate(a) => &a.body,
+        Expr::Within(w) => &w.body,
+        Expr::OnAbort(o) => return Some(&o.body),
+        _ => return None,
+    };
+    let Some(t) = &b.tail else { return None };
+    let e: &Expr = t;
+    let i = b.stmts.len();
+    while 0 < i {
+        i -= 1;
+        let Expr::Var(n) = bare(e) else { break };
+        if let Stmt::Let(l) = &b.stmts[i] { if l.name == *n { e = &l.init } }
+    };
+    Some(e)
 }
 
 // The callback parameter that local `l` is, or is bound to.
