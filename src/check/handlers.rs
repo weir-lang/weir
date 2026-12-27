@@ -1796,9 +1796,14 @@ impl<'p> Checker<'p> {
         }
         eff.join_here(fin);
         eff.join(exit_eff);
-        // A callback parameter a clause runs is a closure of the perform that ran the clause,
-        // which charged it there: no name of this code's.
-        esc.calls.clear();
+        // A callback parameter a clause runs is no parameter of this code: it is named by its
+        // handler, whose op's declaration says what holds it (`clause_callback`).
+        esc.calls = (std::mem::take(&mut esc.calls).into_iter())
+            .map(|g| match g.contains('.') {
+                true => g,
+                false => format!("{handler}.{g}"),
+            })
+            .collect();
         eff.join_here(esc);
         // Where a clause's value may be the `with`'s, a `fn` value names no one code (W-FnValue).
         if matches!(hi.answer, Answer::Fixed(Ty::Fn(_), _)) {

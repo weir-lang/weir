@@ -4656,12 +4656,17 @@ impl<'p> Checker<'p> {
             return;
         }
         for g in passed {
-            if within_ignoring_edges(&self.callback_bound(ctx, &g), allowed) {
+            let installed = g.split_once('.');
+            let held = match installed {
+                Some((h, p)) => self.clause_callback(h, p),
+                None => vec![self.callback_bound(ctx, &g)],
+            };
+            if held.iter().all(|b| within_ignoring_edges(b, allowed)) {
                 continue;
             }
-            let cure = match &ctx.clause {
-                Some(_) => "in the op's declaration",
-                None => "or on this function",
+            let cure = match ctx.clause.is_some() || installed.is_some() {
+                true => "in the op's declaration",
+                false => "or on this function",
             };
             let msg = format!(
                 "{what}, but it runs callback parameter `{g}`, whose envelope is not within `{a}`, so nothing here holds its caller's closure within `{a}`: write `within {a}` on its `fn` type, {cure}"
@@ -4682,6 +4687,28 @@ impl<'p> Checker<'p> {
         if !self.bounded_within(allowed) {
             ctx.restrict_callbacks(calls, allowed.edges);
         }
+    }
+
+    /// What the closures performs supply for callback parameter `p` of a clause of handler `h`,
+    /// installed in the code being checked (`h.p` there), were held to: the limit each op whose
+    /// clause names one so declares (R-Envelope clause 12).
+    fn clause_callback(&self, h: &str, p: &str) -> Vec<Bound> {
+        let Some(h) = self.idx.handler(h) else {
+            return vec![Bound::UNBOUNDED];
+        };
+        let args = self.handled_effect(h, &[]);
+        (h.clauses.iter())
+            .filter_map(|cl| {
+                let i = cl.params.iter().position(|q| q.name == p)?;
+                let op = self.op_subst(&h.effect, &args, &cl.op)?;
+                match &op.params.get(i)?.ty {
+                    Ty::Fn(f) => Some(
+                        (f.limit.as_ref()).map_or(Bound::UNBOUNDED, |b| self.idx.resolve_bound(b)),
+                    ),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// What the closure a caller supplies for callback parameter `g` of the code being checked
