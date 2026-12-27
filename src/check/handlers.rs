@@ -1258,7 +1258,9 @@ impl<'p> Checker<'p> {
                 .collect()
         };
         let runs = |i: usize| {
-            used.contains(&i) || lent_owners.contains(&i) || matches!(fpts[i], Ty::Slots(..))
+            // One given past the fields is W-Arity's to refuse.
+            let table = fpts.get(i).is_some_and(|t| matches!(t, Ty::Slots(..)));
+            used.contains(&i) || lent_owners.contains(&i) || table
         };
         let clause_puts = state_puts(ctx, &runs);
         let fin_owner_puts = state_puts(ctx, &|i| fin_used.contains(&i));
