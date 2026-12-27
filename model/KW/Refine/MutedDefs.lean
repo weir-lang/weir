@@ -1622,6 +1622,10 @@ mut_register mut_performDeps
 theorem mut_loanResult (b t os l) : PS p md (loanResult b t os l) fun _ => True := by
   unfold loanResult; mut_tac
 mut_register mut_loanResult
+theorem mut_keptOperands (q as ts oss t os l) :
+    PS p md (keptOperands q as ts oss t os l) fun _ => True := by
+  unfold keptOperands; mut_tac
+mut_register mut_keptOperands
 
 theorem mut_instSummary (u) : PS p md (instSummary u) mut_sum := by
   unfold instSummary

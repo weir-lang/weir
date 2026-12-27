@@ -533,7 +533,15 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-identity-variant-fields-two-regions** ❌ R-Home: a variant `V(Box[home] P, Box[home] P)` made of a heap box and an arena box
 
+**A-loan-kept-operand** ✅ value 9: R-loan-kept-operand's neighbours: a result that holds no loan of the operand ends none, and one that does ends none of another field, nor what is read before (decision 16735)
+
+**R-loan-kept-operand** ❌ R-Loan: `ro(&mut a)`, whose result keeps the operand's loan, takes it as `&a` would, ending the `&mut a` held beside it: in a literal, in a store, in a `let` (clause 16; decision 16735)
+
+**R-loan-kept-operand-mut** ❌ R-Loan: R-loan-kept-operand where the result is an `&mut`: `id(&mut a)` ends the `&a` taken before it, as `&mut a` would (decision 16735; the open half of decision 13856)
+
 **R-loan-owner-handed-with-borrow** ❌ R-Loan, R-Migrate: a function is handed an arena whose backing writes `x` when the function destroys it, together with `&x`, which a task forked into its scope reads
+
+**R-loan-received-mut-beside** ❌ R-Loan: a received holder stores a shared borrow taken through its `&mut`, then writes through that, hands the two on, or performs on it: the `&mut` still points there, whatever else the holder holds (clauses 11, 15, 17; decision 16737)
 
 **R-loan-sig-origin-hides-state** ❌ R-HandOut, R-Escape
 
@@ -770,6 +778,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 **A-shield-around-resume** ✅ `shield` clause 3: a clause that resumes its body inside `shield` shields what the body then suspends on past the clause's handler, so cancelling that halts; a `with` inside the body is not past it
 
 **A-shield-around-resume-clause** ✅ `shield` clause 3: a clause its handler's own shielded `resume` runs waits inside that `shield`, so cancelling what it waits on halts
+
+**R-sig-origin-field-mut** ❌ R-Loan: `g(&v)`, declared `-> &{m.w} P`, lends what the `&mut` in that field points to: a reborrow through `v`, which `v.w.x = 5` ends (R-Escape clause 2; decision 16736)
 
 **R-sig-origin-field-op** ❌ R-Loan: R-sig-origin-field-storage where an op declares the field, performed in a clause on what its state's `&mut` points to (decision 16734)
 

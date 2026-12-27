@@ -791,19 +791,7 @@ impl Checker<'_> {
             .collect();
         let direct: Vec<LoanPlace> = (excl.iter())
             .filter(|l| !above.contains(l))
-            .map(|l| {
-                let d = &ctx.nodes.loans[l];
-                LoanPlace {
-                    base: d.base.clone(),
-                    behind: d.behind.clone(),
-                    path: d.path.clone(),
-                    depth: None,
-                    through: d.via.clone(),
-                    may: d.may.clone(),
-                    below: d.below.clone(),
-                    lent_by: Vec::new(),
-                }
-            })
+            .map(|l| ctx.nodes.loans[l].place())
             .collect();
         let ended: Vec<usize> = (flow.origins.held_loans())
             .filter(|x| !reach.contains(x))
@@ -1113,6 +1101,50 @@ impl Checker<'_> {
             loan.recv = None;
         }
         origins.insert(l);
+    }
+
+    /// R-Loan clause 16: an `&mut` operand of `args` whose loan the result `info` of call or
+    /// perform `e` holds is taken past the call, as a borrow of its place written there would be:
+    /// shared where the result lends shared, else exclusive. While the call ran the loan was
+    /// reserved, and its activation ends nothing where the callee's footprint writes nothing, so
+    /// here it ends what that borrow would (clause 14), but what the result holds itself.
+    pub(super) fn kept_operands(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (e, args): (&Expr, &[Expr]),
+        info: &ExprInfo,
+    ) {
+        let kept: Vec<usize> = (args.iter())
+            .filter_map(|a| {
+                let at = LoanAt::Borrow(reserved_operand(a).id);
+                let l = *ctx.nodes.loan_sites.get(&at)?;
+                let excl = ctx.nodes.loans.get(&l).is_some_and(|loan| loan.excl);
+                (excl && info.origins.contains(&l)).then_some(l)
+            })
+            .collect();
+        if kept.is_empty() {
+            return;
+        }
+        let shared = self.lends_shared(&info.ty);
+        let own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
+        for l in kept {
+            let lp = ctx.nodes.loans[&l].place();
+            if shared {
+                let end = LoanEnd::Shared {
+                    borrow: result_text(e),
+                    place: ctx.nodes.loans[&l].what.trim_start_matches("&mut ").into(),
+                    call: None,
+                    closure: false,
+                };
+                self.shared_ends_exclusive(ctx, flow, &lp, l, end, e.span);
+            } else {
+                let mut keep = ctx.gone_through(&lp.through);
+                keep.extend(own.iter().copied());
+                let cause = format!("`{}`, which keeps the borrow it is given", result_text(e));
+                self.end_loans(ctx, flow, &lp, &keep, (cause, e.span));
+            }
+        }
     }
 
     /// Whether a value of type `ty` lends what its loans lend shared (`result_loan`): a shared
@@ -2841,6 +2873,20 @@ impl Ctx {
 }
 
 impl Loan {
+    /// The place it lends, with the loans it was taken through.
+    fn place(&self) -> LoanPlace {
+        LoanPlace {
+            base: self.base.clone(),
+            behind: self.behind.clone(),
+            path: self.path.clone(),
+            depth: None,
+            through: self.via.clone(),
+            may: self.may.clone(),
+            below: self.below.clone(),
+            lent_by: Vec::new(),
+        }
+    }
+
     /// The place it lends, without what lies behind.
     pub(super) fn spot(&self) -> Spot {
         Spot {
