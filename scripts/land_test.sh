@@ -205,7 +205,7 @@ branch good 'echo "fn h() {}" >>src/lib.rs'
 branch bad-matrix 'mkdir -p tests/matrices/hole && echo pass >tests/matrices/hole/routes.py'
 branch checker 'mkdir -p src/check && echo "fn k() {}" >src/check/k.rs'
 branch bad-play 'mkdir -p playground && echo BADPLAY >playground/a.mjs'
-branch docs-only 'echo guide >docs/guide'
+branch docs-only 'echo guide >docs/guide; mkdir -p model && echo A-new.w >model/inside.txt'
 branch bad-proof 'mkdir -p model && echo BADPROOF >model/P.lean'
 branch proof 'mkdir -p model && echo "theorem t : True := trivial" >model/T.lean'
 branch mmd-stale 'mkdir -p model && echo MMDSTALE >model/matrix-disagreements.txt'
@@ -286,7 +286,7 @@ grep -q 'landing of slow onto .* was interrupted before its merge reached the ch
 c=$(land docs-only)
 [ "$c" = 0 ] && [ "$(tail -n1 "$work/out")" = "land: ok" ] || fail "docs-only: exit $c"
 [ ! -e "$LAND_TEST_PLAY" ] || fail "docs-only: a merge changing nothing under playground/ ran the page's tests"
-[ ! -e "$LAND_TEST_MODEL" ] || fail "docs-only: a merge changing nothing under model/ ran \`just model\`"
+[ ! -e "$LAND_TEST_MODEL" ] || fail "docs-only: a merge changing nothing under model/ but its pin ran \`just model\`"
 [ ! -e "$LAND_TEST_MMD" ] || fail "docs-only: a merge changing no model, checker or matrix ran \`just model-matrices-diff\`"
 c=$(land proof)
 [ "$c" = 0 ] && [ "$(tail -n1 "$work/out")" = "land: ok" ] || fail "proof: exit $c"

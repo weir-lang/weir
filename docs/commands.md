@@ -1081,12 +1081,12 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 - `just rebless --but-model`, the blessing (below);
 - when it touches `playground/`, `node --test playground/`, the page's own tests;
 - when it touches `src/`, `tests/` or Cargo's files, `just stable`: stable's borrow checker refuses code that the pinned nightly takes, and users and the macOS build have stable;
-- when the merge touches `model/`, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
+- when the merge touches `model/`, its pin inside.txt aside, `just model` (every proof, `--wfail`, no `sorry`: rule 29, since two proof branches each built alone merge unbuilt and `model-diff` builds only `kw`;
   Lake's content-addressed cache, one for every checkout, gives each module that any of them built with the same text over the same imports: 228 jobs in 4 s in a new worktree of a proved tip).
   It runs from the end of the seconds-long checks, in a copy of the merge's `model/` (`just model target/proofs/model`), beside the build and model-diff (decision 16408);
 - `MODEL_DIFF_PIN=1 just model-diff` (re-pins `model/inside.txt`, fails on a disagreement);
 - fail when the blessing or the pin moved or added a file a person judges (the branch merges master and runs `just rebless` in its own worktree, where the moved golden or interface is reviewed; generated text, below, joins the merge instead);
-- when the merge touches `model/` or `scripts/matrices.py` (one moving the checker alone leaves it to `just background`, decision 16341), `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
+- when the merge touches `model/`, its pin aside, or `scripts/matrices.py` (one moving the checker alone leaves it to `just background`, decision 16341), `just model-matrices-diff` (`kw` against weir over every route matrix's programs inside Kernel W, decision 8160: a row of `model/matrix-disagreements.txt` no longer reported, a new disagreement or an `unclassified` row fails the landing;
   498 s wall on 10 hyperthreads with weir and `kw` built, 232,401 programs, 16,543 inside, at `1f87909d5` with decisions 8168 and 8169),
   and when it touches only matrix directories, `just model-matrices-diff <names>` over the matrices whose directory it adds or changes;
 - `just matrices <names>` on the landing tree's release build (`WEIR` unset) over every matrix whose directory the merge adds or changes and, when it touches `src/check/`, the 13 loan and entry matrices (depth, handle-copy, state-handle, op-result, op-result-field, loan-lent, loan-hunt, loan-handle-field, holder-write, entry-identity, entry-hunt, entry-child, entry-exit;
