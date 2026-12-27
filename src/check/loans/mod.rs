@@ -834,32 +834,6 @@ impl Checker<'_> {
         self.received_ends_reborrows(ctx, flow, e, info);
     }
 
-    /// Whether every borrow position of a `ty`, and of what those point to, is a shared borrow,
-    /// and none of it is a value whose borrows no position shows.
-    pub(super) fn holds_shared_alone(&self, ty: &Ty) -> bool {
-        let mut open = Vec::new();
-        super::tywalk::ty_params(ty, &mut open);
-        if !open.is_empty() || self.owns_cont(ty) {
-            return false;
-        }
-        let mut seen = Vec::new();
-        let mut work = vec![ty.clone()];
-        while let Some(t) = work.pop() {
-            let mut held = Vec::new();
-            self.borrow_positions(&t, &mut held);
-            for p in held {
-                let Ty::Borrow(Mutability::Shared, to, _) = p else {
-                    return false;
-                };
-                if !seen.contains(&to) {
-                    seen.push(to.clone());
-                    work.push(*to);
-                }
-            }
-        }
-        !seen.is_empty()
-    }
-
     /// `moved_ends_reborrows` for the `&mut`s the unit received among what `info`, the value read
     /// out of place `e`, holds: no loan here stands for one, so what was taken through it is
     /// each loan of the storage it points to that no exclusive loan of the value lends. The

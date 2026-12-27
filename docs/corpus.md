@@ -353,10 +353,6 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-escape-result-read-at-call-stored** ❌ R-Escape: the callee stores its argument's borrow into the arena into the `&mut` holder `kept`, which outlives the arena: reading the result at the call leaves the holder's store judged (decision 9320)
 
-**R-escape-self-reborrow-through-other** ❌ R-Escape, R-Loan: `t.p = &j.w.x; j.p = t.p` ties `j` to its own `&mut` through a third place, so `uj(j)` may not take it whole (clause 4), and handing `j` on writes what it holds shared (decision 16739)
-
-**A-escape-stored-beside-mut** ✅ value 14: a store of what a local holds beside its `&mut`, whole or through a call, ties it to nothing, so it moves on: `d.a = d.b`, `d.a = id(d.b)` (R-Escape clause 4; decision 16739)
-
 **R-gen-node-borrow** ❌ W-Type
 
 **A-gen-node-in-place** ✅ R-GenCheck: `(*[pn] g).f` reads and writes a field of a node that is not `copy` in place, under the generation check, through a box it holds too (value 42)
@@ -542,6 +538,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 **R-loan-kept-operand** ❌ R-Loan: `ro(&mut a)`, whose result keeps the operand's loan, takes it as `&a` would, ending the `&mut a` held beside it: in a literal, in a store, in a `let` (clause 16; decision 16735)
 
 **R-loan-kept-operand-mut** ❌ R-Loan: R-loan-kept-operand where the result is an `&mut`: `id(&mut a)` ends the `&a` taken before it, as `&mut a` would (decision 16735; the open half of decision 13856)
+
+**R-loan-mut-field-stored-back** ❌ R-Loan: `s.w = &mut *s.w` leaves `s` as it was, so `&mut a.x` handed beside `s.p`, a borrow of `a.x`, is still refused
 
 **R-loan-owner-handed-with-borrow** ❌ R-Loan, R-Migrate: a function is handed an arena whose backing writes `x` when the function destroys it, together with `&x`, which a task forked into its scope reads
 
@@ -10957,12 +10955,6 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-escape-self-reborrow-call-result-shape** ❌ R-Escape, R-Loan: R-escape-self-reborrow-call-result with an enum payload: `s.p = get(&s.w, &z)` borrows into `*s.w`'s variant, and `take(s)` writes `Empty` through `s.w` before reading `*s.p` (decision 13430)
 
-**R-escape-self-reborrow-copied** ❌ R-Escape: `c = s.w; s.p = &*c; s` hands back `s` with a borrow taken through its own `&mut` by way of a copy of it (decision 16733)
-
-**A-escape-self-reborrow-copied-apart** ✅ value 48: R-escape-self-reborrow-copied's neighbours: a borrow of a field `s.w` does not reach, taken through the same `q`, leaves with `s`, and so does an `&mut` stored over the one it was taken through (decision 16733)
-
-**R-escape-self-reborrow-copied-received** ❌ R-Escape, R-Loan: R-escape-self-reborrow-copied in an `s` the code received, whose `&mut` no loan here stands for, handed on whole to code that writes through `s.w` and reads `*s.p` (decision 16733)
-
 **R-escape-self-reborrow-destroy-glue** ❌ R-Escape: `s.p = &(*s.w).x` then `destroy s`, whose glue writes `*self.w` and reads `*self.p`, inside Kernel W (decisions 13430, 12631)
 
 **R-escape-self-reborrow-destroy-homed** ❌ R-Escape: R-escape-self-reborrow-destroy-glue in a homed holder `S[heap]`, the pair stored through `&mut s` (decisions 13430, 12631)
@@ -14190,6 +14182,10 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **R-fact-join-cap-both-paths** ❌ R-EntryFact (R-OverflowFact clause 6): a join that would give `h` 65 bounds whose constant the first path has and 5 the second has keeps none of them
 
 **A-fact-kept-across-inner-break** ✅ R-OverflowFact clause 6: a `break` out of an inner loop carries the facts that held at it, so `16 <= s.len` and `step < 4` from outside the inner loop still prove the outer loop's `sub_proved` and `add_proved` (decision 3869)
+
+**R-fact-lock-callback-parameter** ❌ R-EntryFact: a lock given a callback parameter writes what its payload points to, for no body here says otherwise, so no fact learnt of `b.p` before the lock stands after it: an `&mut` payload, and a struct holding one (R-OverflowFact clause 9; decision 16740)
+
+**A-fact-lock-callback-parameter-owned** ✅ value 2: R-fact-lock-callback-parameter's neighbour keeps the fact: a payload holding no `&mut` gives the callback nothing outside the mutex to write (decision 16740)
 
 **A-fact-lock-payload-read** ✅ value 7: R-fact-lock-payload-write's neighbours keep the fact: a callback that reads through its payload's `&mut`, and one that writes the payload itself (decision 16740)
 

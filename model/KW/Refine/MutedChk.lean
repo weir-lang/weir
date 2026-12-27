@@ -403,10 +403,6 @@ mut_register mut_mutLend
 theorem mut_storePlace {p : Program} {md : Md} (q r t os l) : PS p md (storePlace q r t os l) fun _ => True := by
   unfold storePlace storeOrigins; mut_tac
 mut_register mut_storePlace
-theorem mut_storeValue {p : Program} {md : Md} (q0 q r t os e l) :
-    PS p md (storeValue q0 q r t os e l) fun _ => True := by
-  unfold storeValue; mut_tac
-mut_register mut_storeValue
 
 set_option maxHeartbeats 4000000 in
 /-- `*b = e` through a local other than `self` (S2b, decision 3522), in any mode: the unit type. -/

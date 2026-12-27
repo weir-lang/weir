@@ -9213,6 +9213,11 @@ impl<'p> Checker<'p> {
                 Ty::Error
             }
         };
+        // A body not seen here may write what the payload's `&mut`s point to (R-OverflowFact
+        // clause 9); a closure literal's forgets what it writes where it runs.
+        if a.closures[1].is_none() && self.has_mut_borrow(&elem) {
+            self.forget_reached(ctx, flow, &ctx.past_lock(flow, &holders));
+        }
         // A payload holding its home's owner lives in the mutex's own region (`home` in its
         // type): the callback binds it, `for<r: region> fn(&mut T[r]) -> U`, and `U` cannot
         // name it, so nothing in that region is reached outside the lock (R-Home clause 15).
