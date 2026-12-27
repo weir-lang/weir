@@ -2119,7 +2119,8 @@ pub fn leaves(cx: &mut Cx, from: usize, insts: usize, v: ValId, line: u32) with 
         acts(cx, Act::Unlocks(l, v), cx.at)
     };
     let ls = put(&mut cx.here.trace.ended, &ls);
-    acts(cx, Act::Leaves(ls, v), line)
+    // No value comes of code that no path reaches the end of.
+    acts(cx, Act::Leaves(ls, if cx.here.dead { NONE } else { v }), line)
 }
 
 // `&p` or `&mut p` was made, of a place that is no constant.
@@ -2830,7 +2831,17 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             let given = Span { len: number(most), ..kids };
             // A callback or a box stores none of what it is handed (R-Store clause 8).
             let kept = given.len > 1 && (called.is_some() || cx.names.op(n).is_some());
-            if kept && called.is_none() { acts(cx, Act::Keeps(given, ALL.whole), line) };
+            if kept && called.is_none() {
+                // A local that is replaced whole is written alone.
+                let first = lent_place(&cx.here.trace, rows(&cx.here.trace.lists, kids)[0]);
+                let whole = first.is_some_and(|p| p.steps.len == 0 && is_local(p.root));
+                let bits = if whole && cx.names.op(n) is Some(Op::Replace) {
+                    ALL.whole & !1
+                } else {
+                    ALL.whole
+                };
+                acts(cx, Act::Keeps(given, bits), line)
+            };
             for &i in &caps { acts(cx, Act::Enters(i, kids), line) };
             if let Some(Bound::Local(l)) = cx.lookup(n) {
                 if let Some(b) = code_of(&cx.here.trace, l) {
