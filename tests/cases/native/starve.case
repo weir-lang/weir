@@ -1,0 +1,51 @@
+# Tasks that yield in a loop keep no sleep, socket or file from ending, whichever executor runs them.
+-- file starve.weir
+use std::net::{Blocking, Evented};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Duration, sleep};
+
+// So many tasks yield until one beside them, asleep for 10 ms, wakes.
+fn yielders(n: usize) with Tasks {
+    let woke = atomic(false);
+    with Scope(open()) {
+        fork(|| {
+            sleep(Duration::from_millis(10));
+            woke.store(true, SeqCst)
+        });
+        for _i in 0..n { fork(|| { while !woke.load(SeqCst) { yield_now() } }) }
+    }
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    for &workers in &[1usize, 2, 7, 16] {
+        with Pool(slots(), workers, atomic(false)) { yielders(1) };
+        with Pool(slots(), workers, atomic(false)) { yielders(workers) };
+        with Evented(slots(), workers, atomic(false)) { yielders(workers +| 1) }
+    };
+    with Evented(slots(), 0, atomic(false)) { yielders(1) };
+    with Blocking(slots(), atomic(false)) { yielders(1) };
+    with Blocking(slots(), atomic(false)) { yielders(256) }
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+# Below the ports the system gives out, one of which another connection may hold.
+port=$((20000 + $$ % 12000))
+for f in net_yield_beside net_yield_files
+do
+    awk -v p=$port '/^const [A-Z]*: u16 = [0-9]*;/ { sub(/= [0-9]*;/, "= " p++ ";") } { print }' «root»/tests/std/$f.weir > $f.weir
+done
+for f in starve net_yield_beside net_yield_files
+do
+    weir build -O -o $f $f.weir || continue
+    for d in sim uring epoll
+    do
+        for threads in "" --sequential-par
+        do
+            # Each takes some hundredths of a second, and for ever where the device waits for a quiet table.
+            echo "$f on $d${threads:+ $threads}:" $(for i in 1 2 3; do WEIR_DEVICE=$d WEIR_RT="--report $threads" timeout 20 ./$f; done | sort | uniq -c)
+        done
+    done
+done
+-- run bash go.sh
+-- out

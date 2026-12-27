@@ -577,6 +577,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         } else {
             self.table_at(&args[0], env)?
         };
+        if op == SlotOp::Next
+            && let Some(j) = self.before_next(t)?
+        {
+            return self.give_way(j, t, env.clone());
+        }
         let v = match op {
             SlotOp::New => return self.slot_new(t, false),
             SlotOp::Group => return self.slot_new(t, true),

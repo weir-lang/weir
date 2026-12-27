@@ -300,15 +300,17 @@ pub fn take_loopback(t: At<Table>, n: i64) -> Option<usize> with Host {
 }
 
 // Takes off the list the op that completes now and is first in the device's order: what is due now,
-// then the simulated timers by deadline, and among equals as they were submitted.
-fn take_first(t: At<Table>) -> Option<usize> with Host {
+// then the simulated timers by deadline, and among equals as they were submitted. At the simulated
+// device's own turn (`turn`) one of the loopback network waits for the program, and a timer for the
+// clock to be at its deadline, whichever sleep comes first.
+fn take_first(t: At<Table>, turn: Bool) -> Option<usize> with Host {
     if t.get().first.load(Relaxed) == 0 { return None };
     let best: Option<(Option<usize>, usize)> = None;
     let best_due = 0i64;
     let before: Option<usize> = None;
-    let wake = next_sleep();
+    let wake = if turn { -1 } else { next_sleep() };
     for (i, s) in listed(t) {
-        if completes(s, wake) {
+        if !(turn && is_early(s.get())) && completes(s, wake) {
             let s = s.get();
             let due = if is_simulated(s) && is_timer(s.pend.op) && s.woken == 0 {
                 s.pend.y
@@ -328,9 +330,25 @@ fn take_first(t: At<Table>) -> Option<usize> with Host {
     Some(i)
 }
 
+// Whether the simulated device's own turn leaves `s` in flight.
+fn is_early(s: &Slot) -> Bool with Host {
+    s.loopback.load(Relaxed) != 0
+        || is_timer(s.pend.op) && s.woken == 0 && !is_asked(s) && sim_clock() < s.pend.y
+}
+
+// What a turn of the simulated device moves its clock on by, in nanoseconds: the interpreter's too.
+const TURN_NS: i64 = 1_000_000;
+
+// The simulated device's turn: its clock moves on, and it completes what it can now of `t`. Under
+// the runtime's lock.
+pub fn complete_due(t: At<Table>) with Working {
+    sim_clock_to(sim_deadline(TURN_NS));
+    while let Some(i) = take_first(t, true) { complete(t, i, How::Device) }
+}
+
 // Completes the first op listed that completes now. Whether there was one.
 pub fn reap_listed(t: At<Table>) -> Bool with Working {
-    let Some(i) = take_first(t) else { return false };
+    let Some(i) = take_first(t, false) else { return false };
     if is_simulated(slot(t, i).get()) {
         complete(t, i, How::Device)
     } else {

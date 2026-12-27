@@ -293,6 +293,29 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(self.load(j))
     }
 
+    /// The next thread that can run, in the order they were made and round, but for those that
+    /// wait for a continuation of table `t`, as the running one could: the one it gives way to
+    /// (`before_next`).
+    pub(super) fn next_beside(&self, t: Id) -> Option<usize> {
+        let (cur, n) = (self.cur_sim, self.sims.len());
+        (self.log).unrecorded(|| {
+            (1..n).map(|i| (cur + i) % n).find(|&j| {
+                !matches!(self.sims[j].state, SimState::SlotNext(u) if u == t) && self.runnable(j)
+            })
+        })
+    }
+
+    /// The running thread, in a `slot_next` of table `t`, hands over to thread `j` without a
+    /// choice (`before_next`). It finds continuations ready again and again, so it would never
+    /// wait, and `j` never run. It goes on as any thread that waits for a continuation of `t`.
+    pub(super) fn give_way(&mut self, j: usize, t: Id, env: Env<'p>) -> R<Mode<'p>> {
+        self.end_transition();
+        self.check_awake(j)?;
+        let e = self.cur_expr.expect("a call is being evaluated");
+        self.park_current(Some(Mode::Eval(e, env)), SimState::SlotNext(t));
+        Ok(self.load(j))
+    }
+
     /// Ends the running transition for the sleep sets: its footprint wakes or joins sleepers.
     pub(super) fn end_transition(&mut self) {
         let sleep = &mut *self.sleep;

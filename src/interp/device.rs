@@ -13,6 +13,11 @@ use super::*;
 /// them or for any other bit is `EINVAL` (decision 560).
 const POLL_EVENTS: i64 = 0x1 | 0x4;
 
+/// What a turn of the device (`M::device_turn`) moves its clock on by, in nanoseconds: a
+/// millisecond, so that a sleep beside tasks that yield ends in a few thousand steps, and a
+/// deadline of seconds does not pass while a long queue runs (rt.c `TURN_NS`).
+const TURN: i64 = 1_000_000;
+
 /// Which system-call built-in runs a device op on the calling strand (R-Sys): `sys_run`,
 /// `sys_try`, or `sys_run_in` with the table operand it runs in.
 #[derive(Clone, Copy)]
@@ -140,10 +145,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The in-flight entries of table `t` the device can complete now (`ready_at`), each with the
     /// deadline that orders it and its index into the in-flight list, in the device's order (§4
     /// *Device clock*): what is due now first, then timers by deadline, submission order among
-    /// equals. What `slot_reap` chooses among.
-    fn enabled_inflight(&self, t: Id) -> Vec<(Option<i64>, usize)> {
+    /// equals, no timer that a sleeper due at `wake` comes before. What `slot_reap` chooses among.
+    fn enabled_inflight(&self, t: Id, wake: Option<i64>) -> Vec<(Option<i64>, usize)> {
         let inflight = self.tables[t].view().inflight.get();
-        let wake = self.next_wake();
         let mut ready: Vec<(Option<i64>, usize)> = (inflight.iter().enumerate())
             .filter_map(|(j, e)| Some((self.ready_at(t, e, wake)?, j)))
             .collect();
@@ -289,14 +293,42 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if self.tables[t].view().inflight.get().is_empty() {
             return Ok(Some(Value::Int(0)));
         }
-        let mut ready = self.enabled_inflight(t);
+        let ready = self.enabled_inflight(t, self.next_wake());
         if ready.is_empty() {
             return Ok(None);
         }
         if loopback {
             self.complete_inflight(t, ready[0].1, Finish::Device)?;
-            return Ok(Some(Value::Int(1)));
+        } else {
+            self.complete_first(t, ready)?;
         }
+        Ok(Some(Value::Int(1)))
+    }
+
+    /// The device's turn (§4 *Device turn*): a table that hands out continuation after
+    /// continuation never lets its executor reap, and time passes only when no thread can run, so
+    /// tasks that yield in a loop would hold back what they wait for for ever. The clock moves on
+    /// by `TURN`, and the device completes what it can now of table `t`, a timer once the clock is
+    /// at its deadline, as a real worker's poll does. A `Loopback` entry waits for the program.
+    pub(super) fn device_turn(&mut self, t: Id) -> R<()> {
+        let now = self.device_clock[0].saturating_add(TURN);
+        self.device_clock[0] = now;
+        loop {
+            // No sleeper holds a timer back here: its thread may be late, as on a real device.
+            let mut ready = self.enabled_inflight(t, None);
+            ready.retain(|&(due, j)| {
+                let e = &self.tables[t].view().inflight.get()[j];
+                !e.loopback && (e.once && e.cancel || due.is_none_or(|d| d <= now))
+            });
+            if ready.is_empty() {
+                return Ok(());
+            }
+            self.complete_first(t, ready)?;
+        }
+    }
+
+    /// Completes one of `ready`, entries of table `t` in the device's order (`enabled_inflight`).
+    fn complete_first(&mut self, t: Id, mut ready: Vec<(Option<i64>, usize)>) -> R<()> {
         // Below its timer resolution a real device completes in submission order: the first
         // reap whose oldest entry is not the first by deadline chooses, once per path, which
         // order this device keeps (`device-oldest`, free), so explore meets both ends of the
@@ -312,8 +344,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         // first is the chain's last option.
         let n = ready.len();
         let j = (self.pick(Choice::Device, n) + 1) % n;
-        self.complete_inflight(t, ready[j].1, Finish::Device)?;
-        Ok(Some(Value::Int(1)))
+        self.complete_inflight(t, ready[j].1, Finish::Device)
     }
 
     /// Whether this path's device completes the oldest entry first rather than the earliest

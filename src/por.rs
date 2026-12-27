@@ -85,6 +85,9 @@ pub(crate) enum Field {
     Hands(usize),
     /// Slot table `.0`'s per-thread counts of continuations taken and not yet done.
     Running(usize),
+    /// A slot table's row of hand-outs (`interp::slots::Row`), one resource per table: every
+    /// `slot_next` writes it.
+    Row,
     /// Slot table `.0`'s per-thread labels of what each puts into the table (`slot_label`).
     Labels(usize),
     /// Slot table `.0`'s per-thread clocks of the ends of the tasks each simulated thread ran.
@@ -142,6 +145,7 @@ impl Field {
             | Field::Ready(_)
             | Field::Hands(_)
             | Field::Running(_)
+            | Field::Row
             | Field::Labels(_)
             | Field::Done(_)
             | Field::Inflight

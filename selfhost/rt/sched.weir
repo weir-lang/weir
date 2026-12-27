@@ -10,7 +10,8 @@ use rt::flags::{in_par, is_real};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
-use rt::block::{block_on, deadlock, is_woken, may_be_chosen, pump_idle};
+use rt::block::{TURN, block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle};
+use rt::block::{turn_beside};
 use rt::flight::{How, complete, each_loopback, is_all_simulated, is_cancelled, is_faultable, list};
 use rt::flight::{reap_listed, submit_loose, take_loopback, wake_reapers};
 use rt::futex::{Futex, Word, lock, unlock};
@@ -21,8 +22,8 @@ use rt::park::{cancel_named, group_of, plain, was_cancelled};
 use rt::shard::{free_slot, my_shard, naps, next, notify, notify_quiet, quiet, ready, shards};
 use rt::shard::{tell_progress};
 use rt::slots::{Answer, CHUNKS, Completion, DONE, EMPTY, Frame, GROUP, INFLIGHT, JOINED, JOINING, MAPPED};
-use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Shard, Slot, Store, TABLE, Table, Ticket, alloc};
-use rt::slots::{chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
+use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Serial, Shard, Slot, Store, TABLE, Table, Ticket};
+use rt::slots::{Way, alloc, chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
 use rt::sys::{At, Backed, Heap, halt, zero};
 use rt::syscall::{};
 use rt::threads::{};
@@ -127,16 +128,25 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
     if s.hand.load(Relaxed) != 0 { halt("`slot_next` with a continuation in hand") };
     s.none_inflight = -1;
     s.owes = false;
-    let k = next(me);
+    // So while a thread finds continuations ready, each op on its worker is submitted, and each
+    // completion readied, within `TURN` of them; a queue is first in, first out, so what is readied
+    // runs after what was queued before it.
+    let way = (s.handed >= TURN || s.way is Way::Give) && device_turn(s);
+    let k = if way { At(0) } else { next(me) };
     if k.is_none() {
-        if *in_par() == 0 { return if quiet(t).is_some() { NONE } else { WAIT } };
-        match wait_next(t, me) {
+        if *in_par() == 0 {
+            if quiet(t).is_none() { return WAIT };
+            s.row_ends();
+            return NONE
+        };
+        match wait_next(t, me, way) {
             Ok(got) => {
                 k = got;
             },
             Err(inflight) => {
                 // The count is told with the answer, for the loop to leave by both: read later, it
                 // may be 0 because an op completed since, whose continuation is ready.
+                s.row_ends();
                 s.none_inflight = inflight;
                 s.none_by = mine().serial.0;
                 return NONE
@@ -144,13 +154,15 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
         }
     };
     s.hand.store(k.0, Relaxed);
+    s.handed +%= 1;
+    if s.way is Way::Gave { s.way = Way::Give };
     TAKEN
 }
 
 // Waits for a continuation, on a thread of a `par`, or, `Err`, until the table is quiet with so many
-// in flight.
+// in flight. One that gives `way` waits first, though a continuation is ready.
 #[inline(never)]
-fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working {
+fn wait_next(t: At<Table>, me: At<Shard>, way: Bool) -> Result<At<Frame>, i64> with Working {
     if may_nap(me) { return nap_next(t, me) };
     let s = me.get();
     let table = t.get();
@@ -159,10 +171,13 @@ fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working
         table.locked_sleepers.fetch_add(1, SeqCst);
         table.sleepers.fetch_add(1, SeqCst);
         s.idle.store(1, SeqCst);
-        let k = next(me);
-        let rest = if k.is_none() { quiet(t) } else { None };
+        let to: At<Serial> = if way { turn_beside(t) } else { At(0) };
+        if !to.is_none() { s.way = Way::Gave };
+        way = false;
+        let k = if to.is_none() { next(me) } else { At(0) };
+        let rest = if k.is_none() && to.is_none() { quiet(t) } else { None };
         if k.is_none() && rest.is_none() {
-            block_on(NEXT, me.0, 0);
+            block_giving(NEXT, me.0, 0, to);
             k = next(me);
             if k.is_none() { rest = quiet(t) }
         };
@@ -214,6 +229,7 @@ fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working 
             return Err(inflight)
         };
         pump_idle(me.get());
+        me.get().handed = 0;
         if me.get().chosen.swap(0, SeqCst) != 0 { naps(t, me, true) }
     }
 }
