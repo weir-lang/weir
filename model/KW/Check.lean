@@ -3053,6 +3053,14 @@ where
       let new := uniq (ln.via.filter (!out.contains ·))
       go n (work ++ new) (out ++ new)
 
+/-- Those of `own` no other was taken through, at any depth (`outermost`). Two taken through each
+other, as a loop's passes took them, both stay: either may be the last. -/
+def outermost (c : Ctx) (own : List Nat) : List Nat :=
+  let gone := gonePast c own
+  let own := own.filter fun l => !gone.contains l || (gonePast c [l]).contains l
+  own.filter fun l => !gone.contains l ||
+    !own.any fun o => !(gonePast c [l]).contains o && (gonePast c [o]).contains l
+
 /-- Whether an `&mut` `t` may point at the place loan `l` lends, by the type of that place
 (`lies_in`): where no type is known, it may. -/
 def liesIn (p : Program) (c : Ctx) (l : Nat) (t : Option CTy) : Bool :=
@@ -5328,6 +5336,11 @@ def handedLoans (c : Ctx) (f : Flow) (oss : List (List Nat)) : List Nat :=
   if c.loans.isEmpty then [] else
   (f.reach oss.flatten).filter fun x => (c.locals.getD x default).kind == .loan
 
+/-- The loans that say where the operands `oss` point (`operand_loans`), which the handing check
+judges: those each holds but not what another it holds was taken through. -/
+def operandLoans (c : Ctx) (f : Flow) (oss : List (List Nat)) : List Nat :=
+  uniq (oss.flatMap fun os => outermost c (handedLoans c f [os]))
+
 /-- The exclusive loans a value holding `own` reaches (`exclusive_loans`): the `&mut`s it holds,
 through which its code writes; by node. -/
 def exclusiveLoans (c : Ctx) (f : Flow) (own : List Nat) : List Nat :=
@@ -6060,7 +6073,7 @@ def entryEnds (p : Program) (here : Eff) (args : M (List (List Nat))) (line : Na
   if !usesMut p then return
   let c ← getCtx
   if c.loans.isEmpty then return
-  let keep := handedLoans c (← getFlow) (← args)
+  let keep := operandLoans c (← getFlow) (← args)
   let nodes := (← scopeCaps).filterMap fun (_, ci) =>
     if here.enters.contains ci.uid then ci.node else none
   for nd in nodes do instanceEndsLoans nd keep line
@@ -6144,10 +6157,11 @@ def activateOperands (args : List Expr) (tys : List CTy) (foots : List Footprint
     let c0 ← getCtx
     let f0 ← getFlow
     let others := (oss.zipIdx.filter (·.2 != i)).map (·.1)
-    let handed := handedLoans c0 f0 others
+    let handed := operandLoans c0 f0 others
     let reached := target.base ++ behindMut p0 c0 f0 target.base
     let own := handedLoans c0 f0 ((reached.filter fun b => (f0.selfStore b).isSome).map ([·]))
-    let handedAll := (handedLoans c0 f0 oss).filter fun l => handed.contains l || !own.contains l
+    let mine := handedLoans c0 f0 [oss.getD i []]
+    let handedAll := uniq (mine.filter (!own.contains ·) ++ handed)
     let paths := match foots[i]? with
       | some (.paths ps) => ps
       | _ => [[]]
@@ -6265,7 +6279,7 @@ def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (he
       | _ => !(glueRowC p t).isEmpty || hasMutBorrow p t
     if !writer then continue
     let others := (oss.zipIdx.filter (·.2 != i)).map (·.1)
-    writerEndsLoans (oss.getD i []) w (handedLoans (← getCtx) (← getFlow) others) line
+    writerEndsLoans (oss.getD i []) w (operandLoans (← getCtx) (← getFlow) others) line
   -- A capability's instance runs here and writes what it was given (`code_runs`). A Δ_inst
   -- instance (in handler-local code, whose node is `*self`) reaches nothing the code received, as
   -- it writes none (`heldWrites`, R-Loan clause 27).

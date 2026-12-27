@@ -939,7 +939,7 @@ impl Ctx {
     }
     /// Those of `own` no other was taken through, at any depth. Two taken through each other, as
     /// a loop's passes took them (`Ctx::last_pass`), both stay: either may be the last.
-    fn outermost(&self, mut own: Vec<usize>) -> Vec<usize> {
+    pub(super) fn outermost(&self, mut own: Vec<usize>) -> Vec<usize> {
         let gone = self.gone_past(&own);
         let mut through: Vec<(usize, BTreeSet<usize>)> = Vec::new();
         own.retain(|l| {

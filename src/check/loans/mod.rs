@@ -2331,6 +2331,26 @@ impl Ctx {
             .collect()
     }
 
+    /// The loans that say where the values `per_arg`, a use's operands, point, which the handing
+    /// check (`handed`) judges: those a value holds but not what another it holds was taken
+    /// through. That check compares the place `&z.b` lends and spares `z`'s loan for it, so a
+    /// write there of the rest of what `z` lends ends `z`'s loan like any other (R-Loan clause 15).
+    pub(super) fn operand_loans(
+        &self,
+        flow: &Flow,
+        per_arg: &[BTreeSet<usize>],
+    ) -> BTreeSet<usize> {
+        if self.nodes.loans.is_empty() {
+            return BTreeSet::new();
+        }
+        (per_arg.iter())
+            .flat_map(|o| {
+                let held = self.handed_loans(flow, std::slice::from_ref(o));
+                self.outermost(held.into_iter().collect())
+            })
+            .collect()
+    }
+
     /// The storage only the shared loans among `loans` lend, and none of their exclusive ones:
     /// frozen while those live (W-Type clause 15), so no write through a value holding them
     /// lands there (`S { a: &k, m: &mut n }`: a write through `m` lands on `n`, never `k`).

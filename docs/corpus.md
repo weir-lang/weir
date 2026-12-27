@@ -12105,6 +12105,14 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **A-loan-operand-behind-type-apart** ✅ a holder that can borrow nothing behind the operand's `&mut`s keeps no loan of them, and is read after the write
 
+**A-loan-operand-through-holder** ✅ value 9: R-loan-operand-through-holder's neighbours: the operand's own loan outlives the call, so what `pick` hands back of `z.b` is read after `p.a` is written, where `z` is not (decision 16730)
+
+**R-loan-operand-through-holder** ❌ R-Loan: `bump(&mut p.a, &z.b)` writes `p.a` beside a borrow taken through `z = &p`, so it ends `z`'s loan, and `z.a` is read after it (decision 16730)
+
+**R-loan-operand-through-holder-local** ❌ R-Loan: R-loan-operand-through-holder with the borrow in a local, `y = &w.r.b` through a struct `w` holding `&p`, on which the operand itself depends, so the call is refused (decision 16730)
+
+**R-loan-operand-through-holder-mut** ❌ R-Loan: R-loan-operand-through-holder with `z = &mut p`: the call writes `p.a` beside a borrow taken through `z`, so `z` no longer holds `p` alone, and writing through it after is refused (decision 16730)
+
 **R-loan-param-stored-behind-mut** ❌ R-Loan: as R-loan-param-stored-behind-write, the borrow stored one of what an `&mut` in `*t` points to and the write made through that `&mut`
 
 **R-loan-param-stored-behind-write** ❌ R-Loan: a callee stores in `*p` a shared borrow of `*t`, both `&mut` parameters, and a write to `*t` follows (R-Loan clause 15)

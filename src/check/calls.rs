@@ -1691,7 +1691,7 @@ impl<'p> Checker<'p> {
         // `&mut` operand is `activate_operands`'s, by its footprint): every loan of that storage
         // ends but those the other operands hold (the handing check's) and those it writes
         // through.
-        let handed_loans = ctx.handed_loans(flow, &a.origins);
+        let handed_loans = ctx.operand_loans(flow, &a.origins);
         for (i, (((c, g), t), arg)) in
             (a.closures.iter().zip(&given).zip(&a.tys).zip(1..)).enumerate()
         {
@@ -1709,7 +1709,7 @@ impl<'p> Checker<'p> {
                 .filter(|&(j, _)| j != i)
                 .map(|(_, o)| o.clone())
                 .collect();
-            let keep = ctx.handed_loans(flow, &others);
+            let keep = ctx.operand_loans(flow, &others);
             match c {
                 Some(_) => {
                     let cause =

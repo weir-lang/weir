@@ -235,6 +235,8 @@
 //! of a holder's `&mut` field stored beside it, the referent then written and the result read
 //! (`shared_holder_freeze`); and decision 15421's: a `finally` moving a field out under the own
 //! capability's result (`finally_move_result`).
+//! And decision 16730's: a call writing part of a place beside an operand borrowed through a
+//! holder of a borrow of the whole, the holder read after it (`operand_through_holder`).
 
 use super::*;
 use weir::check::Rule;
@@ -489,6 +491,7 @@ holes! { |o, d|
     region_handing 40 [Spawn] (o);
     capability_handing 40 [Spawn] (o);
     generic_handler_writes 40 [Spawn] (o);
+    operand_through_holder 30 [Loan] (o);
     holder_call_result 30 [Loan] (o);
     shared_holder_freeze 30 [Loan] (o);
     finally_move_result 30 [Loan] (o);
@@ -14167,6 +14170,48 @@ impl<S: Source> Gen<S> {
             "fn {name}() -> Int {{ with c = {h}({k} {{ v: 1 }}, {k} {{ v: 2 }}) {{ 0 }} }}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// R-Loan clause 15 (decision 16730): `bump(&mut p.a, &z.b)`, `z` holding a borrow of `p` (in a
+    /// local, taken through another, in a struct, or an `&mut`), writes `p.a` beside an operand taken
+    /// through `z`, inline or from a local, in either order, and `z.a` is read after it: R-Loan
+    /// (unchecked, frozen-referent but for the `&mut`). The base accepted each. The neighbours read
+    /// `p.a` or what the call hands back of `z.b`.
+    fn operand_through_holder(&mut self, out: &mut Vec<String>) {
+        let [t, w, bump, name] = ["Oh", "OhW", "oh_bump", "operand_through"].map(|n| self.fresh(n));
+        self.items
+            .push(format!("struct {t}: forget {{ a: Int, b: Int }}"));
+        let (hold, z) = match self.rng.below(4) {
+            0 => ("let z = &p;".to_string(), "z"),
+            1 => ("let z0 = &p; let z = &*z0;".to_string(), "z"),
+            2 => ("let z = &mut p;".to_string(), "z"),
+            _ => {
+                self.items
+                    .push(format!("struct {w}: forget {{ r: &{t}, n: Int }}"));
+                (format!("let w = {w} {{ r: &p, n: 0 }};"), "w.r")
+            }
+        };
+        let (bind, y) = match self.chance(0.5) {
+            true => (String::new(), format!("&{z}.b")),
+            false => (format!("let y = &{z}.b;"), "y".to_string()),
+        };
+        let (params, args) = match self.chance(0.5) {
+            true => ("x: &mut Int, y: &Int", format!("&mut p.a, {y}")),
+            false => ("y: &Int, x: &mut Int", format!("{y}, &mut p.a")),
+        };
+        self.items
+            .push(format!("fn {bump}({params}) -> &{{y}} Int {{ *x = 5; y }}"));
+        let read = match self.rng.below(3) {
+            0 => "p.a".to_string(),
+            1 => "*r".to_string(),
+            _ => format!("{z}.a"),
+        };
+        let v = self.simple_int().code;
+        self.items.push(format!(
+            "fn {name}(n: Int) -> Int {{\n    let p = {t} {{ a: n, b: 2 }};\n    {hold} {bind}\n    let r = {bump}({args});\n    {read}\n}}"
+        ));
+        let call = Val::int(format!("{name}({v})")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
