@@ -16,6 +16,7 @@ use check::entry::{ELEMENTS};
 use check::fact::{Atom, Range, Term, Value};
 use check::flow;
 use check::hands;
+use check::holds::{positions};
 use check::into::{holds_code};
 use check::kind::{Owns};
 use check::lead;
@@ -1107,15 +1108,20 @@ fn is_unknown(cx: &mut Cx, a: &Expr, t: TyId) -> Bool with Alloc, Panic {
     if !hands::may_write(cx, t) { return false };
     let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
     match bare(a) {
-        Expr::Borrow(Mutability::Mut, _) => !is_mut,
+        Expr::Borrow(Mutability::Mut, _) => !is_mut || holds_lock(cx, t),
         Expr::Var(x) => {
-            if is_mut { return false };
+            if is_mut { return holds_lock(cx, t) };
             let x = cx.names.of(x.as_bytes());
             let Some(Bound::Local(l)) = cx.lookup(x) else { return true };
             !(cx.ty(t) is Ty::Fn(_) && cx.local_of(l).code is Code::Literal)
         },
         _ => !(cx.ty(t) is Ty::Fn(_)),
     }
+}
+
+// Whether a value of type `t` leads to a mutex that holds an `&mut`, by which its lock's callback writes.
+fn holds_lock(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    positions(cx, t).list.iter().any(|p| p.kind is Lock && cx.has_mut(p.ty))
 }
 
 // Code was given the value `a`, of type `t`, which writes by each `&mut` in it as it likes: of one that is
