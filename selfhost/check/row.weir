@@ -839,6 +839,20 @@ impl Rows {
         self.args.len()
     }
 
+    // What the value of local `l` depends on: of what it held on any path, what ends first.
+    pub fn tied(&self, l: LocalId) -> Tie {
+        let out = Tie::None;
+        for &(m, t) in &self.captured {
+            if m != l { continue };
+            out = match (out, t) {
+                (Since(a, _), Since(b, _)) if b <= a => out,
+                (Since(_, _), Param(_)) => out,
+                _ => t,
+            }
+        };
+        out
+    }
+
     pub fn code_of(&self, l: LocalId) -> Option<CodeId> {
         for &(m, c) in &self.bound { if m == l { return Some(c) } };
         None
@@ -995,7 +1009,7 @@ pub fn binds(cx: &mut Cx, l: LocalId, init: &Expr, at: (usize, CodeId)) with All
             }
         },
         Callback(p) => cx.row.stands.push((l, p)),
-        None => (),
+        None => holds(cx, l, init),
     };
     // Another name of code that a type limits is limited as much.
     if let Expr::Var(x) = bare(init) {
@@ -1006,6 +1020,13 @@ pub fn binds(cx: &mut Cx, l: LocalId, init: &Expr, at: (usize, CodeId)) with All
     };
     carry::holds(cx, l, cx.row.carry.top());
     descend::binds(cx, l, init)
+}
+
+// Notes that local `l`, which is no code, comes to hold `e`: what it borrows it depends on from here on.
+pub fn holds(cx: &mut Cx, l: LocalId, e: &Expr) with Alloc, Panic {
+    if !cx.borrows(cx.local_of(l).ty) { return };
+    let t = tie(cx, e);
+    if t != Tie::None { cx.row.captured.push((l, t)) }
 }
 
 // Whether one of `acts` installs a handler as `c`.
