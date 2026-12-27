@@ -13,7 +13,7 @@ use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
 use std::id::{BitSet, DeriveId, Id, Interner, Table};
 use ast::{InlineHint};
 use std::string::{Display, Fmt, put_str};
-use native::cpu::{Features, NONE};
+use native::cpu::{ANY, Features, Isa, NONE};
 use place::{NOWHERE};
 use refuse::{Refuse};
 
@@ -802,6 +802,47 @@ pub struct Storage: forget copy {
 
 impl Eq for Storage = DeriveEq;
 
+// The most scalars a struct is answered as: as many as x86-64 has registers for them.
+pub const MOST: usize = 3;
+
+// The scalars that a value in memory of `size` bytes is, the first `len` of these, each by its offset.
+pub struct Scalars: forget copy {
+    pub size: u64,
+    pub len: usize,
+    pub at: [u64; MOST],
+    pub reps: [Rep; MOST],
+}
+
+impl Scalars {
+    pub fn held(&self) -> &[Rep] {
+        let n = self.len;
+        if n < MOST { &self.reps[..n] } else { &self.reps }
+    }
+
+    // Adds one held as `r`; whether there is room for it, or it was there.
+    pub fn add(&mut self, at: u64, r: Rep) -> Bool {
+        for (&is, &there) in self.held().iter().zip(self.at.as_slice().iter()) {
+            if there == at && is == r { return true };
+            if at < there +% bytes(is) && there < at +% bytes(r) { return false }
+        };
+        let n = self.len;
+        if MOST <= n { return false };
+        self.at[n] = at;
+        self.reps[n] = r;
+        self.len = n + 1;
+        true
+    }
+}
+
+// As the type LLVM has of them together.
+impl Display for Scalars {
+    fn fmt(&self) with Fmt {
+        put_str("{ ");
+        for r in self.held(), k in 0.. { f"{if k == 0 { "" } else { ", " }}{r}".fmt() };
+        put_str(" }")
+    }
+}
+
 // A scalar of a global's first value, at its offset.
 pub struct Held: forget copy {
     pub at: u64,
@@ -912,6 +953,13 @@ pub struct Fun: forget copy {
     // The same of each that is a shared borrow of what no one writes to while it runs, nor to what is
     // reached from there.
     pub frozen: u64,
+    // The same of each, a view too, whose memory nothing but it leads to while the function runs, or no
+    // one writes to: what LLVM calls `noalias` (docs/core.md §1.3).
+    pub sole: u64,
+    // What its result is, where that goes to the address that is its first parameter and is a few scalars.
+    pub answer: Option<Scalars>,
+    // Whether it is known never to unwind (`opt::quiet`).
+    pub quiet: Bool,
     // Whether its address is a value, by which the runtime calls it: a function of C's then.
     pub cited: Bool,
     // Where C alone calls it, by a name (`machine::program`): it answers as C's functions do, with no
@@ -974,6 +1022,8 @@ pub struct Mir {
     pub tells: Bool,
     // Whether the machine it is for compares wide lanes with their signs alone.
     pub signed: Bool,
+    // What LLVM is to compile it for.
+    pub isa: Isa,
     // Whether its size counts for more than its speed.
     pub small: Bool,
     pub told: Told,
@@ -1019,10 +1069,14 @@ pub effect Code {
     fn coming() -> Slot;
     // The slot `p` is in may be reached by an address kept past the call it is handed to.
     fn lent(p: Val, until: Until);
+    // The function's result, which goes to its first parameter, is these.
+    fn answers(of: Scalars);
     // The memory at `p`, a parameter, is the function's alone: a value handed over.
     fn own(p: Val);
     // Nothing `p`, a parameter, leads to is written while the function runs.
     fn still(p: Val);
+    // While the function runs nothing but `p`, a parameter, leads to its memory, or no one writes to it.
+    fn sole(p: Val);
     // From here on the local of row `name` of `Index::locals`, of type `ty`, is at `at`.
     fn named(name: usize, ty: u32, at: Val, param: Bool);
     // How many were named so far, and the end of what those after the `from`th name.
@@ -1095,6 +1149,7 @@ impl Mir {
             held: Buf::new(),
             tells: false,
             signed: false,
+            isa: ANY,
             small: false,
             told: Told::new(),
             texts: Interner::new(),
@@ -1169,6 +1224,9 @@ impl Mir {
             features,
             own: 0,
             frozen: 0,
+            sole: 0,
+            answer: None,
+            quiet: false,
             cited: false,
             outward: None,
             locals,
@@ -1222,6 +1280,8 @@ impl Mir {
         f.sure = sure;
         f.own = 0;
         f.frozen = 0;
+        f.sole = 0;
+        f.answer = None;
         f.params = Run { at: self.reps.len(), len: params.len() };
         f.ret = ret;
         self.reps.extend_from_slice(params)
@@ -1327,6 +1387,9 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
             self.m.code.push(Inst::Lent(p, until))
         }
     }
+    fn answers(of) {
+        self.m.funs.at_mut(self.m.at).answer = Some(of)
+    }
     fn own(p) {
         let Val::Param(n) = p else { return };
         if n < 64 { self.m.funs.at_mut(self.m.at).own |= 1 << n }
@@ -1334,6 +1397,10 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
     fn still(p) {
         let Val::Param(n) = p else { return };
         if n < 64 { self.m.funs.at_mut(self.m.at).frozen |= 1 << n }
+    }
+    fn sole(p) {
+        let Val::Param(n) = p else { return };
+        if n < 64 { self.m.funs.at_mut(self.m.at).sole |= 1 << n }
     }
     fn named(name, ty, at, param) {
         if !self.m.tells || !self.m.live { return };

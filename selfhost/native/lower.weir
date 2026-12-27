@@ -28,9 +28,9 @@ use native::index::{Index, FnId, VarId, CapVar, LoopId, ConstId, EffectAt, CapPa
 use native::index::{Block, CapUse};
 use native::frozen::{alone, frozen};
 use native::insts::{Insts, Inst, What, Cap, ClosureAt, HandlerAt, NO_FNS};
-use native::layout::{Layouts, Layout};
+use native::layout::{Layouts, Layout, Tag};
 use native::mir::{Build, Code, FunId, Global, Inst as Do, Label, Lowering, Mir, Rep, Rt, Slot, Test, Text, Val};
-use native::mir::{Until, bytes, load, test};
+use native::mir::{MOST, Scalars, Until, bytes, load, test};
 use place::{NOWHERE};
 use many::{Many};
 use refuse::{Refuse, Refusing, refuse_at};
@@ -688,10 +688,41 @@ impl Cx {
 }
 
 // Notes where a function's `Memory` result goes: the number of the parameter after it.
-pub fn place_result(cx: &mut Cx, idx: &Index, ret: TyId) -> u32 with Refusing {
+pub fn place_result(cx: &mut Cx, idx: &Index, ret: TyId) -> u32 with Lowering {
     let big = in_memory(cx, idx, ret);
     cx.here.out = if big { Val::Param(0) } else { Val::Undef };
-    if big { 1 } else { 0 }
+    if !big { return 0 };
+    if let Some(of) = scalars(cx, idx, ret) { answers(of) };
+    1
+}
+
+// The scalars that a value of type `t` in memory is, where it is no more than `MOST`, whichever its
+// variant.
+fn scalars(cx: &mut Cx, idx: &Index, t: TyId) -> Option<Scalars> with Refusing {
+    let size = cx.layout(idx, t).size;
+    let out = Scalars { size, len: 0, at: [0; MOST], reps: [Rep::I8; MOST] };
+    if gathered(cx, idx, t, 0, &mut out) && out.len != 0 { Some(out) } else { None }
+}
+
+// Adds those of the value of type `t` at `at` of the whole; whether there is room, and none is where
+// another variant has something else.
+fn gathered(cx: &mut Cx, idx: &Index, t: TyId, at: u64, out: &mut Scalars) -> Bool with Refusing {
+    if t == UNIT || t == NEVER { return true };
+    match cx.layout(idx, t).rep {
+        Rep::Memory => (),
+        View => return out.add(at, Rep::Ptr) && out.add(at + 8, Rep::I64),
+        Rep::Vector(_, _, _) => return false,
+        r => return out.add(at, r),
+    };
+    let Named(d, _, _) = cx.types.get(t) else { return false };
+    if let Tag::Stored(r) = cx.layouts.tag(t) && !out.add(at, r) { return false };
+    for v in 0..idx.data(d).variants.len {
+        for i in 0..idx.variant(d, v).fields.len {
+            let p = cx.layouts.part(t, v, i);
+            if !gathered(cx, idx, p.ty, at + p.at, out) { return false }
+        }
+    };
+    true
 }
 
 // How a function answers a value of type `t`: in a register, or `None` where there is nothing to
@@ -761,7 +792,8 @@ pub fn bind_caps(
 
 // Binds parameters of types `tys` (of the instance) to the locals from `first` on: a `Memory` one
 // is where the caller put it, any other is stored in a slot of its own. `fns` says which literal
-// each callback is, in order.
+// each callback is, in order. `direct`: a call of the unit is over before other code of its caller's
+// runs, and it reaches nothing of that but what it is handed: no closure, nor a clause that suspends.
 pub fn bind_params(
     cx: &mut Cx,
     idx: &Index,
@@ -769,6 +801,7 @@ pub fn bind_params(
     fns: List<ClosureAt>,
     first: VarId,
     at: u32,
+    direct: Bool,
 ) with Lowering {
     let callbacks = 0usize;
     for t in tys, i in 0u32.. {
@@ -781,9 +814,11 @@ pub fn bind_params(
             },
             r => {
                 if frozen(cx, idx, *t) {
-                    still(v)
-                } else if r is Rep::Ptr && alone(cx, idx, *t) {
-                    own(v)
+                    still(v);
+                    if direct { sole(v) }
+                } else if alone(cx, idx, *t) {
+                    if r is Rep::Ptr { own(v) };
+                    if direct { sole(v) }
                 };
                 let s = Val::Slot(slot(bytes(r), l.align));
                 put(Do::Store(r, v, s, l.align));
@@ -949,7 +984,7 @@ fn function(cx: &mut Cx, idx: &Index, i: Inst, f: FnId, m: &mut Mir) with
         cx.enter(decl.name, i.env, decl.body, ret);
         let first = place_result(cx, idx, ret);
         let at = bind_caps(cx, idx, decl.caps, i.caps, CapVar(0), first);
-        bind_params(cx, idx, &tys[..], i.fns, VarId(0), at);
+        bind_params(cx, idx, &tys[..], i.fns, VarId(0), at, true);
         body(cx, idx, decl.body.block)
     };
     m.finish()

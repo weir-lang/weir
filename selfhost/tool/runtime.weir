@@ -7,6 +7,7 @@
 // else. One that calls others, or names a library, is linked with C's library, which then starts it
 // and whose heap and threads the runtime uses.
 use std::buf::{Buf};
+use std::env::{var};
 use std::string::{String};
 use ast;
 use native::facts::{Facts};
@@ -93,7 +94,26 @@ impl Runtime {
                 return Err(Compiled::Outside(why.as_bytes().to_buf()))
             }
         };
-        if of.is_alone() {
+        if !of.tsan {
+            if var(b"X_LLVM").is_some() && of.level != "-O0" {
+                let other = if host == Some(t) { None } else { Some(t) };
+                let (object, facts, said) = {
+                    let clang = self.clang().map_err(|why| Unlinked(why))?;
+                    match compile(core, texts, options) {
+                        Compiled::Ir(ir, facts) => {
+                            let (o, said) = clang.object_of(&ir, other, of).map_err(
+                                |why| Unlinked(why),
+                            )?;
+                            (o, facts, said)
+                        },
+                        other => return Err(other),
+                    }
+                };
+                let made = self.linked(&object, t, options.is_small(), &of.libs).map_err(
+                    |why| Unlinked(why),
+                )?;
+                return placed(to, &made, facts, said)
+            };
             let (object, facts) = match assemble(core, texts, options, t) {
                 Compiled::Object(o, facts) => (o, facts),
                 other => return Err(other),
@@ -101,7 +121,7 @@ impl Runtime {
             let made = self.linked(&object, t, options.is_small(), &of.libs).map_err(
                 |why| Unlinked(why),
             )?;
-            return placed(to, &made, facts)
+            return placed(to, &made, facts, String::new())
         };
         if host != Some(t) {
             return Err(
@@ -290,14 +310,16 @@ pub fn parts(t: Target) -> Result<Buf<Buf<u8>>, String> with Files, Env, Toolcha
     Ok(out)
 }
 
-fn placed(to: &[u8], b: &[u8], facts: Facts) -> Result<(Facts, String), Compiled> with
-    Files,
-    Alloc,
-{
+fn placed(
+    to: &[u8],
+    b: &[u8],
+    facts: Facts,
+    said: String,
+) -> Result<(Facts, String), Compiled> with Files, Alloc {
     // One running now is replaced, not written into.
     let _ = remove_file(to);
     match write_file(to, b).and_then(|_| set_mode(to, 0o755)) {
-        Ok(_) => Ok((facts, String::new())),
+        Ok(_) => Ok((facts, said)),
         Err(e) => Err(Unlinked(String::from_fmt(f"cannot write {to}: {Failure(e)}"))),
     }
 }

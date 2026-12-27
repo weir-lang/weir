@@ -5,6 +5,7 @@ use std::bytes::{contains};
 use std::env::{var_or};
 use std::string::{String};
 use std::test::{assert, assert_eq};
+use machine::target::{Target};
 use tool::cache::{cache_dir, cached, hash, store};
 use tool::request::{BuildOptions, Remarks};
 use tool::exec::{Exec, Program, Ran, temp_path};
@@ -56,6 +57,74 @@ impl Clang {
         r
     }
 
+    // Whether it compiles for `t`, another machine than the one it runs on.
+    pub fn makes(&self, t: Target) -> Bool with Exec, Alloc {
+        let p = Program::new(&self.name);
+        p.args(&["--print-targets"]);
+        let name = match t {
+            X86_64 => "x86-64",
+            Aarch64 => "aarch64",
+        };
+        let Ok(Ran { out, .. }) = ran(&p) else { return false };
+        out.lines().any(|l| l.split_ascii_whitespace().next() == Some(name.as_bytes()))
+    }
+
+    // The object of `ir`, for `other` where that is not the machine clang runs on, and what clang
+    // said; or why there is none.
+    pub fn object_of(
+        &self,
+        ir: &[u8],
+        other: Option<Target>,
+        of: &BuildOptions,
+    ) -> Result<(Buf<u8>, String), String> with Files, Exec, Env, Alloc {
+        let dir = match make_fresh_dir(&temp_path(b"weir-build-")) {
+            Ok(d) => d,
+            Err(e) => return Err(
+                String::from_fmt(f"cannot create a scratch directory: {Failure(e)}"),
+            ),
+        };
+        let r = self.compiled(&dir, ir, other, of);
+        remove_all(&dir);
+        r
+    }
+
+    fn compiled(
+        &self,
+        dir: &[u8],
+        ir: &[u8],
+        other: Option<Target>,
+        of: &BuildOptions,
+    ) -> Result<(Buf<u8>, String), String> with Files, Exec, Alloc {
+        let (at, to) = (join(dir, b"prog.ll"), join(dir, b"prog.o"));
+        if let Err(e) = write_file(&at, ir) {
+            return Err(String::from_fmt(f"cannot write {at}: {Failure(e)}"))
+        };
+        let p = self.with_flags(of);
+        if let Some(t) = other {
+            p.args(
+                &[
+                    match t {
+                        X86_64 => "--target=x86_64-linux-gnu",
+                        Aarch64 => "--target=aarch64-linux-gnu",
+                    },
+                ],
+            )
+        };
+        // This toolchain's linker makes a program that lies wherever the system puts it.
+        p.args(&["-fPIE"]);
+        told(&mut p, of);
+        p.args(&["-c"]);
+        p.arg(&at);
+        p.args(&["-o"]);
+        p.arg(&to);
+        let said = String::from_utf8_lossy(&ran(&p)?.err);
+        let object: Buf<u8> = Buf::new();
+        match read_file(&to, &mut object) {
+            Ok(_) => Ok((object, said)),
+            Err(e) => Err(String::from_fmt(f"cannot read {to}: {Failure(e)}")),
+        }
+    }
+
     fn within(
         &self,
         dir: &[u8],
@@ -69,20 +138,7 @@ impl Clang {
             return Err(String::from_fmt(f"cannot write {at}: {Failure(e)}"))
         };
         let p = self.with_flags(of);
-        // A program's loops span fetch windows by their own size, not by how much code the linker
-        // put before them. A level that asks for size pads none.
-        if of.level is "-O1" | "-O2" | "-O3" { p.args(&["-falign-loops=64"]) };
-        if !(of.remarks is Remarks::Off) {
-            // clang keeps the last of each flag, so two passes are one pattern, searched in each
-            // pass's name: an unanchored `inline` takes `inline-cost`'s too.
-            p.args(
-                &[
-                    "-Rpass=loop-vectorize",
-                    "-Rpass-missed=^(loop-vectorize|inline)$",
-                    "-Rpass-analysis=loop-vectorize",
-                ],
-            )
-        };
+        told(&mut p, of);
         p.arg(&at);
         for o in &rt { p.arg(o) };
         p.args(&["-Wl,--gc-sections"]);
@@ -183,6 +239,24 @@ impl Clang {
         if of.debug { p.args(&["-gline-tables-only"]) };
         if of.tsan { p.args(&["-fsanitize=thread", "-g"]) };
         p
+    }
+}
+
+// Has `p` compile the program and not the runtime.
+fn told(p: &mut Program, of: &BuildOptions) with Alloc {
+    // A program's loops span fetch windows by their own size, not by how much code the linker put
+    // before them. A level that asks for size pads none.
+    if of.level is "-O1" | "-O2" | "-O3" { p.args(&["-falign-loops=64"]) };
+    if !(of.remarks is Remarks::Off) {
+        // clang keeps the last of each flag, so two passes are one pattern, searched in each pass's
+        // name: an unanchored `inline` takes `inline-cost`'s too.
+        p.args(
+            &[
+                "-Rpass=loop-vectorize",
+                "-Rpass-missed=^(loop-vectorize|inline)$",
+                "-Rpass-analysis=loop-vectorize",
+            ],
+        )
     }
 }
 
