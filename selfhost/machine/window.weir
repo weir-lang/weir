@@ -9,12 +9,17 @@
 use std::buf::{Buf};
 use std::cmp::{max, min};
 
-// Value `value` is in `reg` from `from` to `to`, in the units of `machine::place`'s lives.
+// Value `value` is in `reg` from `from` to `to`, in the units of `machine::place`'s lives: an
+// instruction reads at one place and writes at the next. A window that opens where one writes is that
+// one's if it writes the value; if it reads it, as a branch into the loop the window is ahead of may,
+// what it reads is not there yet.
 pub struct Window: forget copy {
     pub value: usize,
     pub reg: u8,
     pub from: u32,
     pub to: u32,
+    // The first instruction whose reads and writes of the value are the register's.
+    first: u32,
     // The next one of the same value.
     next: u32,
 }
@@ -252,17 +257,19 @@ impl Windows {
         let b = &mut self.busy[reg];
         let k = b.partition_point(|x| x.0 <= r.from);
         b.insert(k, (r.from, r.to));
-        let value = self.touches[r.first].value;
+        let Touch { value, at, .. } = self.touches[r.first];
         if r.whole { return self.whole.push((value, reg)) };
-        self.all.push(Window { value, reg, from: r.from, to: r.to, next: NONE })
+        // Of one ahead of a loop, that loop's first: its first touch is a read past there.
+        let first = if r.from == at { at / 2 } else { r.from / 2 + 1 };
+        self.all.push(Window { value, reg, from: r.from, to: r.to, first, next: NONE })
     }
 
-    // The register `value` has at instruction `n`, if any.
+    // The register `value` has where instruction `n` reads or writes it, if any.
     pub fn at(&self, value: usize, n: u32) -> Option<u8> with Panic {
         let k = self.first[value];
         while k != NONE {
             let w = &self.all[k];
-            if w.from <= n * 2 + 1 && n * 2 <= w.to { return Some(w.reg) };
+            if w.first <= n && n * 2 <= w.to { return Some(w.reg) };
             k = w.next
         }
         None

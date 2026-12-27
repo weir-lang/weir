@@ -1208,6 +1208,156 @@ pub fn knot(count: usize, crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc:
     (m, FunId(0))
 }
 
+// Loops one after another with nothing between them, over `crowd` variables: what ends one, a branch, a
+// switch or a word that says whether something unwinds, is the instruction before the next one's first,
+// and is by a truth, a number or a word that the next reads too. So where one loop's registers end and
+// the other's begin is asked of an instruction that reads.
+pub fn chain(crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let far = Val::Global(global(8, 8));
+        let left = Val::Slot(slot(8, 8));
+        put(Inst::Store(I64, Val::Bits(40), left, 8));
+        let vars: Buf<Val> = Buf::new();
+        for _ in 0..crowd {
+            let v = Val::Slot(slot(8, 8));
+            put(Inst::Store(I64, Val::Bits(below(6)), v, 8));
+            vars.push(v)
+        };
+        // Each is as often on the frame as the numbers are.
+        let truths: Buf<Val> = Buf::new();
+        for _ in 0..below(6) + 1 {
+            let t = Val::Slot(slot(1, 1));
+            put(Inst::Store(I1, Val::Bits(below(2)), t, 1));
+            truths.push(t)
+        };
+        // Null or not.
+        let word = Val::Slot(slot(8, 8));
+        put(Inst::Store(Rep::Ptr, Val::Null, word, 8));
+        // A few are read and written most.
+        let hot = |at: u64| if chance(0.7) {
+            vars[(at +% below(3)).wrap::<usize>() % vars.len()]
+        } else {
+            of(&vars)
+        };
+        let ask = |at: u64| {
+            let (x, y) = (load(I64, hot(at), 8), load(I64, hot(at), 8));
+            test(of(&[Test::LtU, Test::Eq, Test::LtS, Test::Ne]), I64, x, y)
+        };
+        let out = label();
+        let count = below(3) + 2;
+        // What the loops before ended by. All of a loop comes from the end of the last alone.
+        let (asked, nums, words): (
+            Buf<Val>,
+            Buf<Val>,
+            Buf<Val>,
+        ) = (Buf::new(), Buf::new(), Buf::new());
+        let next = label();
+        put(Inst::Jump(next));
+        for _ in 0..count {
+            let at = below(crowd.max(1));
+            let truth = of(&truths);
+            let top = next;
+            next = label();
+            put(Inst::Label(top));
+            let n = bin(Bin::Sub, I64, load(I64, left, 8), Val::Bits(1));
+            put(Inst::Store(I64, n, left, 8));
+            let first = chance(0.7);
+            if first {
+                let on = label();
+                put(Inst::Branch(test(Test::LeS, I64, n, Val::Bits(0)), out, on));
+                put(Inst::Label(on))
+            };
+            for _ in 0..below(9) + 1 {
+                match below(8) {
+                    0 | 1 | 2 => {
+                        let o = of(&[Bin::Add, Bin::Xor, Bin::Mul]);
+                        let v = bin(o, I64, load(I64, hot(at), 8), load(I64, hot(at), 8));
+                        put(Inst::Store(I64, v, hot(at), 8))
+                    },
+                    3 => put(Inst::Store(I1, ask(at), of(&truths), 1)),
+                    4 | 5 => {
+                        // More on one way, by a truth that is there already.
+                        let (yes, on) = (label(), label());
+                        let t = if chance(0.7) { choose(&asked).copied() } else { None };
+                        put(Inst::Branch(t ?? load(I1, of(&truths), 1), yes, on));
+                        put(Inst::Label(yes));
+                        let v = hot(at);
+                        let more = if coin() { choose(&nums).copied() } else { None };
+                        let sum = bin(Bin::Add, I64, load(I64, v, 8), more ?? Val::Bits(1));
+                        put(Inst::Store(I64, sum, v, 8));
+                        put(Inst::Jump(on));
+                        put(Inst::Label(on))
+                    },
+                    6 => {
+                        let v = select(Rep::Ptr, load(I1, of(&truths), 1), far, Val::Null);
+                        put(Inst::Store(Rep::Ptr, v, word, 8))
+                    },
+                    _ => {
+                        let w = if chance(0.7) { choose(&words).copied() } else { None };
+                        let v = test(Test::Eq, Rep::Ptr, w ?? load(Rep::Ptr, word, 8), Val::Null);
+                        put(Inst::Store(I1, v, of(&truths), 1))
+                    },
+                }
+            };
+            if !first {
+                let more = label();
+                put(Inst::Branch(test(Test::LtS, I64, Val::Bits(0), n), more, out));
+                put(Inst::Label(more))
+            };
+            let back = if chance(0.9) { top } else { out };
+            match below(5) {
+                0 | 1 => {
+                    let c = load(I1, truth, 1);
+                    asked.push(c);
+                    if coin() {
+                        put(Inst::Branch(c, back, next))
+                    } else {
+                        put(Inst::Branch(c, next, back))
+                    }
+                },
+                2 => {
+                    let c = ask(at);
+                    put(Inst::Store(I1, c, truth, 1));
+                    asked.push(c);
+                    put(Inst::Branch(c, back, next))
+                },
+                3 => {
+                    let w = load(Rep::Ptr, word, 8);
+                    words.push(w);
+                    if coin() {
+                        put(Inst::Unwinds(w, back, next))
+                    } else {
+                        put(Inst::Unwinds(w, next, back))
+                    }
+                },
+                _ => {
+                    let cases: Buf<Case> = Buf::new();
+                    for value in 0..below(6) + 1 {
+                        cases.push(Case { value, to: if coin() { back } else { next } })
+                    };
+                    let v = load(I64, hot(at), 8);
+                    nums.push(v);
+                    switch(I64, v, &cases, if coin() { back } else { next })
+                },
+            }
+        };
+        put(Inst::Label(next));
+        put(Inst::Jump(out));
+        put(Inst::Label(out));
+        for &v in &vars { runtime(Rt::OutUint, &[load(I64, v, 8)], None) };
+        for &t in &truths {
+            runtime(Rt::OutUint, &[cast(Cast::ExtU, I1, I64, load(I1, t, 1))], None)
+        };
+        runtime(Rt::OutUint, &[load(I64, left, 8)], None);
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    (m, FunId(0))
+}
+
 // Blocks in a loop that go to one another anywhere, most by what is asked in several of them: of
 // numbers set on some ways only, or of what no one knows but is the same in all of a turn. What they
 // say is computed alike in several too.
