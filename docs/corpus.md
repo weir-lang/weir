@@ -7113,6 +7113,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-residual-clause-callback-edge** ❌ R-Envelope: R-residual-block-callback-edge in a clause: its op lets the callback abort, and the clause runs it in a block that admits no edge
 
+**A-residual-dead-code-runs-no-callback** ✅ R-Residual clause 3: a callback called only after an abort inside a `within q` block runs nowhere, so its edges narrow to nothing and the closure supplied may throw (value 0)
+
 **R-root-without-a-handler-hides-its-body** ❌ W-Root: `main` asks for a capability no root supplies, and nothing is told of its body, which is no `Int`
 
 **A-shape-changed-at-the-call** ✅ R-ShapeStable: `f(c, *p)` with `p` a borrow into `*c`'s payload: the callee changes the variant once it runs, and `*p` is read before (value 4)

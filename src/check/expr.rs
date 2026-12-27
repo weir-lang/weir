@@ -254,6 +254,7 @@ impl<'p> Checker<'p> {
         // What the enclosing expression evaluates after this operand is live during it.
         Liveness::push(&mut ctx.live, self.live.after_expr(e));
         let outer = self.at.replace(e.id);
+        let dead = flow.dead;
         // A block, `if` or `unsafe` block where a `Group` may be passes that on to its tails.
         if self.group_spots.contains(&e.id) {
             let tails: Vec<ExprId> = match &e.kind {
@@ -306,6 +307,10 @@ impl<'p> Checker<'p> {
         // value's own owner, or one behind a borrow, keeps it.
         if let Cow::Owned(t) = info.ty.stored_brands(true) {
             info.ty = t;
+        }
+        // Code on a dead path runs no callback.
+        if dead {
+            info.eff.calls.clear();
         }
         info.eff.mark_sites(e.span, e.id);
         self.keep_origins(ctx, &info.ty, &mut info.origins);
