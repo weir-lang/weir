@@ -54,9 +54,9 @@ fn as_known(kinds: &[&str], got: BTreeSet<String>) {
 /// added moves the counts one time in four, by its own mutant.
 const MUTANTS: Tally = Tally {
     accepted: 89,
-    refused: 474,
-    unread: 95,
-    same: 525,
+    refused: 475,
+    unread: 96,
+    same: 527,
     extra: 3,
     on_accepted: 0,
 };
