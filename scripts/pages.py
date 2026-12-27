@@ -9,7 +9,9 @@ Markdown and HTML both render as nothing:
 `just quick`, CI and `just harness lint`) fails, naming the line, on a stale value or an unknown key.
 The keys (`values`):
 
-  rules             rules stated in docs/core.md §1–§4 (scripts/metrics.py's count)
+  rules             rules stated in docs/core.md §1–§4 (scripts/metrics.py's count); `rules-r` and
+                    `rules-w` are those named `R-` and `W-`, `rules-large` those past its size
+                    trigger, `rule-words` their words to the nearest thousand
   accept, reject    corpus cases, tests/corpus/{accept,reject}/*.w; `corpus` is their sum
   model-diff-cases  corpus cases model/inside.txt lists, which `just model-diff` holds to weir check
   std-modules       std/*.weir; `std-module-list` is their names, each in backticks, joined by `, `
@@ -28,7 +30,7 @@ from pathlib import Path, PurePosixPath
 import metrics
 
 # Pages whose marked counts are checked and rewritten.
-NUMBERED = ["README.md", "CHANGELOG.md", "docs/roadmap.md", "playground/landing/index.html"]
+NUMBERED = ["README.md", "CHANGELOG.md", "docs/design.md", "docs/roadmap.md", "playground/landing/index.html"]
 # Pages whose relative links are checked.
 LINKED = ["README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/roadmap.md"]
 # Pages whose "no `sorry`" is checked against model/KW.
@@ -50,8 +52,14 @@ def values(root):
     reject = len(list((root / "tests/corpus/reject").glob("*.w")))
     inside = {l.strip() for l in (root / "model/inside.txt").read_text().splitlines() if l.strip()}
     mods = sorted(p.stem for p in (root / "std").glob("*.weir"))
+    lines = metrics.spec_sections(core)
+    rules = metrics.rules(lines)
     counts = {
-        "rules": len(metrics.rules(metrics.spec_sections(core))),
+        "rules": len(rules),
+        "rules-r": sum(r.startswith("R-") for r in rules),
+        "rules-w": sum(r.startswith("W-") for r in rules),
+        "rules-large": sum(e > metrics.SIZE_CEILING for e in metrics.clause_eqs(core).values()),
+        "rule-words": round(sum(map(sum, metrics.rule_words(lines).values())), -3),
         "accept": accept,
         "reject": reject,
         "corpus": accept + reject,
