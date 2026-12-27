@@ -8,7 +8,8 @@ use elab::cx::{Cx};
 use elab::hir::{ExprId};
 use elab::lower::{expr, wanted_form};
 use elab::name::{ORDERING};
-use elab::types::{BOOL, BYTES, INT, NO_TYS, Ty, TyId, U8, UNIT, USIZE, WRONG};
+use elab::owned::{owns_home};
+use elab::types::{BOOL, BYTES, INT, NO_TYS, Region, Ty, TyId, U8, UNIT, USIZE, WRONG};
 use refuse::{Refusing};
 use table::{Span};
 use token::{IntTy};
@@ -125,6 +126,13 @@ fn kept(cx: &mut Cx, m: &mut Made, e: ExprId, held: Option<TyId>) -> TyId with R
 pub fn mutex(cx: &mut Cx, m: &mut Made, es: &[ExprId], want: Option<TyId>) -> TyId with Refusing {
     let held = if let Some(Ty::Mutex(t)) = wanted_form(cx, want) { Some(t) } else { None };
     let t = kept(cx, m, es[0], held);
+    // A payload that owns its home is homed in the mutex's own region, which only a `Mutex` type
+    // names (core.md R-Home clause 15).
+    if let Ty::Named(d, Some(_), ts) = cx.form_of(t) && owns_home(cx, d) {
+        m.targs.clear();
+        let t = cx.types.of(Ty::Named(d, Some(Region::Home), ts));
+        return cx.types.of(Ty::Mutex(t))
+    };
     cx.types.of(Ty::Mutex(t))
 }
 
