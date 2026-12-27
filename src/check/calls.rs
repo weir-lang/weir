@@ -1275,15 +1275,9 @@ impl<'p> Checker<'p> {
         let (mut rs, mut out) = (Vec::new(), BTreeSet::new());
         ty.held_regions(&mut rs);
         for r in &rs {
-            match ctx.region_binder(r) {
-                // One received in a wrapper takes no store: its node follows the parameter.
-                Some(b) if self.idx.owns_region(ty, r) => {
-                    if ctx.received_home(b).is_none() {
-                        out.extend(flow.origins(b).iter().copied());
-                    }
-                }
-                b => out.extend(b),
-            }
+            let owned = self.idx.owns_region(ty, r);
+            out.extend(ctx.region_binder(r).filter(|_| !owned));
+            ctx.region_gains(flow, r, &mut out);
         }
         out
     }
@@ -1297,11 +1291,8 @@ impl<'p> Checker<'p> {
         }
         ty.held_regions(&mut rs);
         for r in &rs {
-            if let Some(b) = ctx.region_binder(r)
-                && self.idx.owns_region(ty, r)
-                && ctx.received_home(b).is_none()
-            {
-                out.extend(flow.origins(b).iter().copied());
+            if self.idx.owns_region(ty, r) {
+                ctx.region_gains(flow, r, &mut out);
             }
         }
         out

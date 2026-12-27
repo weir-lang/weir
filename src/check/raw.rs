@@ -717,8 +717,8 @@ impl<'p> Checker<'p> {
     fn region_store_origins(&self, ctx: &Ctx, flow: &Flow, r: &str) -> BTreeSet<usize> {
         match ctx.region_binder(r) {
             Some(id) => {
-                let mut o = flow.origins(id).clone();
-                o.insert(id);
+                let mut o = BTreeSet::from([id]);
+                ctx.region_gains(flow, r, &mut o);
                 o
             }
             _ => BTreeSet::new(),

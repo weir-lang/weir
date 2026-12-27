@@ -7578,7 +7578,7 @@ impl<S: Source> Gen<S> {
     /// through a generic call, a wrapper or an array (R-Escape clause 15, decision 16800). The
     /// neighbours read before the end. Or a borrow of the function's local is stored into the home
     /// of the struct in an `Option` parameter and read by the caller (`borrow-liveness`, hole
-    /// 16806).
+    /// 16806), or on one path of a branch whose other path binds the home too (hole 16811).
     fn owned_struct_crosses(&mut self, out: &mut Vec<String>) {
         let Some(al) = self.root_cap(CapK::Alloc) else {
             return;
@@ -7587,20 +7587,41 @@ impl<S: Source> Gen<S> {
         self.items.push(format!(
             "struct {w}: forget {{ r: Ref[home] {p}, a: Arena }}"
         ));
-        let form = self.rng.below(9);
-        if form == 8 {
+        let form = self.rng.below(10);
+        if form >= 8 {
             self.items
                 .push(format!("struct {p}: forget copy {{ x: Int, q: &Int }}"));
             let store = match self.chance(0.6) {
                 true => "(*w.r).q = &y",
                 false => "(*w.r).x = y",
             };
+            let late = format!("match &o {{ Some(w) => {{ {store} }}, None => () }}; o");
+            let some = format!("Some<{w}[r]>");
+            let (param, body) = match form {
+                8 => (format!("Option<{w}[r]>"), late),
+                _ => {
+                    let stores = format!("let v = w; let o = {some}(v); {late}");
+                    let other = format!("let u = w; {some}(u)");
+                    let (n, a, b) = match self.chance(0.5) {
+                        true => (1, stores, other),
+                        false => (2, other, stores),
+                    };
+                    let join = format!("if (*w.r).x == {n} {{ {a} }} else {{ {b} }}");
+                    (format!("{w}[r]"), format!("let b = {join}; b"))
+                }
+            };
+            let par = if form == 8 { "o" } else { "w" };
             self.items.push(format!(
-                "fn {f}<r: region>(o: Option<{w}[r]>) -> Option<{w}[r]> {{ let y = 3; match &o {{ Some(w) => {{ {store} }}, None => () }}; o }}"
+                "fn {f}<r: region>({par}: {param}) -> Option<{w}[r]> {{ let y = 3; {body} }}"
             ));
             let [a, h, z] = ["acr", "hcr", "zcr"].map(|s| self.fresh(s));
+            let made = format!("{w} {{ r: {h}, a: {a} }}");
+            let arg = match form {
+                8 => format!("Some<{w}[{a}]>({made})"),
+                _ => made,
+            };
             out.push(format!(
-                "{{ let {z} = 7; let {a} = arena[{al}](); let {h} = alloc_ref({a}, {p} {{ x: 1, q: &{z} }}); let n = match {f}(Some<{w}[{a}]>({w} {{ r: {h}, a: {a} }})) {{ Some(v) => *(*v.r).q, None => 0 }}; () }};"
+                "{{ let {z} = 7; let {a} = arena[{al}](); let {h} = alloc_ref({a}, {p} {{ x: 1, q: &{z} }}); let n = match {f}({arg}) {{ Some(v) => *(*v.r).q, None => 0 }}; () }};"
             ));
             return;
         }

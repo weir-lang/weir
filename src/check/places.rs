@@ -817,10 +817,11 @@ impl<'p> Checker<'p> {
     /// nothing for a value that can hold no borrow. The one answer of every read out of region
     /// storage: `gen_get`, `gen_set`'s old value, `gen_free` and `read_origins`.
     pub(super) fn stored_in(&self, ctx: &Ctx, flow: &Flow, r: &str, elem: &Ty) -> BTreeSet<usize> {
-        match ctx.region_binder(r) {
-            Some(id) if self.carries_borrow(elem) => flow.reach(flow.origins(id)),
-            _ => BTreeSet::new(),
+        let mut gained = BTreeSet::new();
+        if self.carries_borrow(elem) {
+            ctx.region_gains(flow, r, &mut gained);
         }
+        flow.reach(&gained)
     }
 
     /// Local `id`, just bound to a value, owns the home of the value's own owner (R-Home
@@ -1686,6 +1687,20 @@ impl Ctx {
     /// caller's.
     pub(super) fn region_binder(&self, r: &str) -> Option<usize> {
         self.last_region_local(r, |id| self.is_region_binder(id))
+    }
+
+    /// Adds to `out` what region `r` came to depend on: the origins of every local that bound
+    /// it. A store adds to the binder of its own path, and past a join another path's may be the
+    /// last. The node of a received home (`received_home`) gains nothing.
+    pub(super) fn region_gains(&self, flow: &Flow, r: &str, out: &mut BTreeSet<usize>) {
+        self.last_region_local(r, |id| {
+            let l = &self.locals[id];
+            let borrows = l.kind != LocalKind::Instance && matches!(l.ty(), Ty::Borrow(..));
+            if !borrows && l.kind != LocalKind::Home {
+                out.extend(flow.origins(id).iter().copied());
+            }
+            false
+        });
     }
 
     /// The nodes that hold region `r`'s storage here (R-Held clause 5, "the regions they

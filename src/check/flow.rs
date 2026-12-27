@@ -2844,7 +2844,11 @@ impl Ctx {
     }
 
     /// The last local naming region `r` that `pick` takes.
-    pub(super) fn last_region_local(&self, r: &str, pick: impl Fn(usize) -> bool) -> Option<usize> {
+    pub(super) fn last_region_local(
+        &self,
+        r: &str,
+        mut pick: impl FnMut(usize) -> bool,
+    ) -> Option<usize> {
         let mut rl = self.region_locals.borrow_mut();
         let n = self.locals.len();
         rl.read = rl.read.min(n);

@@ -2378,6 +2378,10 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-owned-struct-emptied-alias** ❌ R-Escape: a `Ref` taken out of the struct in a parameter's `Option`, used after the parameter is emptied by an assignment, by a callee or by a move
 
+**A-owned-struct-late-store-join** ✅ R-Escape: R-owned-struct-late-store-join's neighbour: what the storing path's store borrows outlives every use past the join
+
+**R-owned-struct-late-store-join** ❌ R-Escape: a borrow stored into the home of a struct already in an `Option`, on one path of a branch or of a loop, is used past the join once what it borrows is gone: read in place, through a borrow kept, by a closure, or through a `Ref` taken from the struct moved out again
+
 **A-owned-struct-left-block** ✅ R-Escape: R-owned-struct-left-block's neighbour: a block's and an arm's value carry the struct and its home out, with a borrow stored that outlives both
 
 **R-owned-struct-left-block** ❌ R-Escape: a borrow stored into the home of a struct whose binder ended with an earlier block, read once what it borrows is gone

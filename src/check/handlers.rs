@@ -866,7 +866,11 @@ impl<'p> Checker<'p> {
         let binders: BTreeSet<usize> = (named.iter())
             .filter_map(|r| ctx.region_binder(r))
             .collect();
-        let reached = flow.reach(&origins.union(&binders).copied().collect());
+        let mut from = origins | &binders;
+        for r in &named {
+            ctx.region_gains(flow, r, &mut from);
+        }
+        let reached = flow.reach(&from);
         let shaped = reached.difference(tied).copied().collect();
         self.shape_exit(ctx, (ty, Leaving::Value), &shaped, what, span);
         let nodes = (binders.iter().chain(&reached).copied()).filter(|&x| Some(x) != ctx.answer);
