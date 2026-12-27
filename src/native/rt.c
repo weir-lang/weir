@@ -3224,6 +3224,9 @@ static void *raw_grow(void *p, size_t n, size_t size) {
     void *q = __builtin_mul_overflow(n, size, &bytes) || bytes > PTRDIFF_MAX ? NULL : realloc(p, bytes);
     if (!q) rt_halt("out of memory");
     return q;
+    // atomic, the owner's: odd while it applies completions, one more at each start and end
+    // (`dev_apply_batch`), which `slot_drop` waits out (`dev_batches_end`)
+    uint32_t applying;
 }
 
 #if !defined(WEIR_RT_SCHED)
@@ -3232,6 +3235,9 @@ static void *raw_grow(void *p, size_t n, size_t size) {
 // so. 0, or the errno of an attach that failed for exhaustion (`weir_dev_exhausted`): the thread
 // stays without a worker and tries again at its next device use (decision 576). A full pool, a
 // limit of the runtime rather than of the process, and any other attach error halt.
+// atomic: how many of them a thread ever claimed, the first ones
+static int dev_workers_used = 0;
+
 static int dev_me(void) {
     if (dev_w >= 0) return 0;
     int w = 0;
@@ -3261,6 +3267,7 @@ static int64_t dev_key_new(WeirSlotsRt *rt, int64_t idx, WeirSysRes *sys) {
     DevWorker *dw = &dev_workers[dev_w];
     if (!dw->free_key) {
         int64_t ncap = dw->cap ? dw->cap * 2 : 16;
+    if (w >= dev_workers_used) __atomic_store_n(&dev_workers_used, w + 1, __ATOMIC_RELEASE);
         DevKey *keys = (DevKey *)raw_grow(NULL, (size_t)ncap, sizeof(DevKey));
         if (dw->cap) memcpy(keys, dw->keys, (size_t)dw->cap * sizeof(DevKey));
         for (int64_t j = dw->cap; j < ncap; j++) {
@@ -3446,7 +3453,10 @@ static void slot_ready(WeirSlotsRt *rt, int64_t i, WeirFrame *k) {
     // Invariant: of the last finisher and the last completion, the later one wakes the sleepers of
     // the table gone idle. Another thread may take `k` and finish it before the count above falls:
     // its `quiet_notify` still saw this entry in flight and woke no one.
-    if (left == 0) quiet_notify(rt, my_shard(rt));
+    if (left == 0) {
+        if (stress_drain_us > 0) usleep((useconds_t)stress_drain_us);
+        quiet_notify(rt, my_shard(rt));
+    }
 }
 
 // Applies `n` (at most 64) completions from this thread's worker: `sys_run` results and slot
@@ -3454,6 +3464,13 @@ static void slot_ready(WeirSlotsRt *rt, int64_t i, WeirFrame *k) {
 // re-reads the state under it); its continuation is readied after, without it. `locked`: the
 // caller holds the runtime lock, and wakes the registry after any completion, as before; without
 // it, the registry is woken only when a reaper, a `par_sequential` round or this thread's own
+// Test-only (`WEIR_RT=--stress-drain-us <n>`): the microseconds a pump pauses between issuing the
+// queued cancels and applying the batch it reaped, so that another thread's cancel or wake lands in
+// between (decision 11700's regression test), and a completion between counting the table's last op
+// out of flight and looking at the table, so that another thread drops it there (decision 16750's);
+// 0 without the flag.
+RT_SHARED int64_t stress_drain_us = 0;
+
 // `sys_run` may wait on the batch (decision 1240).
 static void dev_apply_batch(const WeirDevCqe *cq, int n, int locked) {
     DevWorker *dw = &dev_workers[dev_w];
@@ -3473,8 +3490,14 @@ static void dev_apply_batch(const WeirDevCqe *cq, int n, int locked) {
         } else {
             rts[m] = e->rt;
             idxs[m] = e->idx;
+//
+// Invariant: a table outlives every batch that completes an op of it. `slot_ready` touches the table
+// after it counted the op out of flight, when an executor may leave its loop and drop the table on
+// another thread: one inside a task that another thread went on with, its op on the first one's
+// ring. The drop comes after that count, so it reads `applying` odd, or the batch over, and waits.
             ks[m] = slot_finish(e->rt, e->idx, cq[j].ok, cq[j].val);
             m++;
+    __atomic_store_n(&dw->applying, dw->applying + 1, __ATOMIC_RELAXED);
         }
         dev_key_free(dw, k);
     }
@@ -3490,14 +3513,20 @@ static void dev_apply_batch(const WeirDevCqe *cq, int n, int locked) {
     }
 }
 
-// Test-only (`WEIR_RT=--stress-drain-us <n>`): the microseconds a pump pauses between issuing the
-// queued cancels and applying the batch it reaped, so that another thread's cancel or wake lands in
-// between (decision 11700's regression test); 0 without the flag.
-RT_SHARED int64_t stress_drain_us = 0;
+// Waits until each batch of completions begun is applied. No lock is held: a batch takes shards'
+// locks and may take the runtime's.
+static void dev_batches_end(void) {
+    for (int w = 0, n = __atomic_load_n(&dev_workers_used, __ATOMIC_ACQUIRE); w < n; w++) {
+        const uint32_t *at = &dev_workers[w].applying;
+        uint32_t was = __atomic_load_n(at, __ATOMIC_ACQUIRE);
+        while ((was & 1) && __atomic_load_n(at, __ATOMIC_ACQUIRE) == was) sched_yield();
+    }
+}
 
 // Issues the queued cancels, then applies the `n` completions `cq` reaped: a key freed by the
 // batch takes its queued cancel with it (`dev_key_free`).
 static void dev_drain_apply(const WeirDevCqe *cq, int n, int locked) {
+    __atomic_store_n(&dw->applying, dw->applying + 1, __ATOMIC_RELEASE);
     dev_drain_cancels();
     if (stress_drain_us > 0 && n > 0) usleep((useconds_t)stress_drain_us);
     dev_apply_batch(cq, n, locked);
@@ -4596,6 +4625,7 @@ void weir_rt_slot_drop(WeirSlots *t) {
         free(s);
     }
     for (int64_t j = 0; j < my_shards_len; j++) {
+    if (dev_real) dev_batches_end();
         if (my_shards[j].rt == rt) my_shards[j] = my_shards[--my_shards_len];
     }
     free(rt->labelled);
