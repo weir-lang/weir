@@ -1236,11 +1236,16 @@ fn takes(cx: &mut Cx, s: &mut Nodes, v: ValId, l: Loan, line: u32) with Alloc, P
     // Past a borrow it may be of what the root reaches, and of the root but where that is the borrow.
     if !is_inline(&on) {
         let by = node_of(l.place.root);
+        // A shared borrow read out of storage further on is as good without the root.
+        let past = on.iter().filter(|s| !(*s is Step::Field(_)));
+        let further = past.skip(1).any(|s| *s is Step::Frozen);
         let holder = !l.copy
+            && !further
             && origin::is_local(l.place.root)
             && !(cx.ty(cx.local_of(l.place.root).ty) is Ty::Borrow(_, _));
         if holder && !s.of(by).is_empty() {
-            s.holds(Node::Val(v), whole(by, cx.local_of(l.place.root).ty, line));
+            let o = whole(by, cx.local_of(l.place.root).ty, line);
+            s.holds(Node::Val(v), Origin { exclusive, ..o });
         };
         for &o in &s.leads(cx, by) {
             s.holds(Node::Val(v), Origin { own: false, deep: true, line, ..o });
