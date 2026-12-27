@@ -836,7 +836,11 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
     let Row { act, line, .. } = cx.here.trace.rows[at];
     match act {
         Gone(l, v) => gone(cx, s, l, v, at),
-        Ends(l, _) => gone(cx, s, l, NONE, at),
+        Ends(l, _) => {
+            let gained = gaining(cx, s, act, line);
+            gains(cx, s, &gained);
+            gone(cx, s, l, NONE, at)
+        },
         Takes(v, loan) => takes(cx, s, v, loan, line),
         Reads(v, p) => reads(cx, s, v, p, line),
         Joins(v, vs) => {
@@ -893,7 +897,11 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         Unlocks(l, _) => unlocks(cx, s, l.lent, l.of.mutex, l.of.line),
         // The body's own regions are made anew.
         Runs(_) => s.clears(RETURNED),
-        Installs(i, vs) => installs(cx, s, i, &listed(cx, vs), line),
+        Installs(i, vs) => {
+            let gained = gaining(cx, s, act, line);
+            gains(cx, s, &gained);
+            installs(cx, s, i, &listed(cx, vs), line)
+        },
         // Its clauses may keep what the fields borrow past the use (clause 6).
         Enters(i, _) => {
             for &o in &s.reach(cx, Node::State(i)) {
@@ -1097,7 +1105,8 @@ fn opens(cx: &Cx, s: &mut Nodes, l: LocalId) with Alloc, Panic {
     let r = cx.local_of(l).region ?? return;
     if cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) { return };
     s.over.retain(|d| d.0 != r);
-    s.clears(Node::Region(r));
+    // One whose owner was moved there is the one it was, with what it holds.
+    if s.carrier(r).is_none() { s.clears(Node::Region(r)) };
     for &o in &s.of(Node::Local(l)) {
         s.holds(Node::Region(r), Origin { own: false, ..o });
     }
@@ -1425,9 +1434,7 @@ fn unlocks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with All
         s.holds(by, o);
     };
     // One past a cell's handle is what every copy of that reaches.
-    if let Some(h) = origin::handle_of(cx, v) {
-        copies_hold(cx, s, h, &s.of(Node::Behind(l)), line)
-    };
+    for &h in &origin::handles_of(cx, v) { copies_hold(cx, s, h, &s.of(Node::Behind(l)), line) };
     s.held.retain(|h| h.0 != Node::Behind(l) && h.1.node != Node::Behind(l))
 }
 

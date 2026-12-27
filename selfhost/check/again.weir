@@ -26,6 +26,8 @@ pub struct Again {
     // The rows after which such a literal was made, each with what was known there.
     at: Buf<usize>,
     then: Buf<Option<Path>>,
+    // The row gone over last.
+    last: usize,
     runs: Buf<Body>,
     // The loan and the shape that the body of a closure leaves ended in what it captured, the first of
     // each, which it may run on again.
@@ -48,7 +50,13 @@ impl Spent {
 
 impl Again {
     pub fn new(cx: &Cx) -> Again with Alloc, Panic {
-        let out = Again { at: Buf::new(), then: Buf::new(), runs: Buf::new(), spent: Buf::new() };
+        let out = Again {
+            at: Buf::new(),
+            then: Buf::new(),
+            last: 0,
+            runs: Buf::new(),
+            spent: Buf::new(),
+        };
         let made = cx.here.trace.literals();
         for r in &cx.here.trace.rows {
             match r.act {
@@ -85,7 +93,11 @@ pub fn copied(cx: &Cx, r: &Run, b: usize, d: Dep) -> Buf<Held> with Alloc, Panic
 // The code goes on to row `at`.
 pub fn goes(r: &mut Run, at: usize) with Alloc, Panic {
     if r.again.at.is_empty() { return };
-    if let Some(i) = r.again.at.iter().position(|&x| x == at) {
+    let last = replace(&mut r.again.last, at);
+    for i in 0..r.again.at.len() {
+        // A body may begin with the code of a guard that nothing runs, which is not gone over.
+        let row = r.again.at[i];
+        if row != at && !(last < row && row < at) { continue };
         let there = &mut r.again.then[i];
         *there = Some(r.u.now.clone())
     };
