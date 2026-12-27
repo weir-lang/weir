@@ -202,7 +202,8 @@ pub use ifacetext::{
     Hunk as InterfaceHunk, InterfaceItem, ItemInterface, Line as InterfaceLine,
     Order as InterfaceOrder, OrderOf as InterfaceOrderOf, Part as InterfacePart,
     diff as interface_diff, entries as interface_entries, file_text as interface_file_text,
-    fn_mark as interface_fn_mark, render as render_interface, same_header as interface_same_header,
+    fn_mark as interface_fn_mark, render as render_interface, row_entry as interface_row_entry,
+    rows as interface_rows, same_header as interface_same_header,
     with_entry as interface_with_entry,
 };
 use index::*;

@@ -109,7 +109,7 @@ A dependency's modules, and a file in no package, have no such entries to trust:
 
 Exit: 0 `ok` (warnings, if any, printed on stderr before it), 1 diagnostics that include an error, 2 a usage error or an unreadable file.
 
-A file in a package is also judged against its `weir.pkg` (syntax.md "Packages"): each `dep` line's ceiling, and the package's own `package <name> app with { … } lib with { … }`, the first bounding the effects of each `main`'s and `#[test]`'s capabilities and of its externs' rows, the second its `pub fn` rows (R-Ceiling clauses 4–5; a `dep` line without a ceiling takes its package's `lib` one).
+A file in a package is also judged against its `weir.pkg` (syntax.md "Packages"): each `dep` line's ceiling, and the package's own `package <name> app with { … } lib with { … }`, the first bounding the effects of each `main`'s and `#[test]`'s capabilities and of its externs' rows, the second the rows of what it lets others run (R-Ceiling clauses 4–6; a `dep` line without a ceiling takes its package's `lib` one).
 
 ```sh
 weir check --explain 143 examples/tour.weir
@@ -621,7 +621,8 @@ Exit: 0, 1 diagnostics (of the file, or of the version it is compared with), 2 a
 weir interface --bless std/buf.weir
 ```
 
-A blessed `.iface` holds a `#` header saying what the file is, how to regenerate it and to review its diff on upgrade, then the `pub` entries, or a line saying the module commits nothing; a module without `pub` items gets no file unless it has one. Another package's `.iface` (a path or git dependency's) is never written: one that is not current refuses the blessing, writing nothing, and names the `weir interface --bless <its file>` to run.
+A blessed `.iface` holds a `#` header saying what the file is, how to regenerate it and to review its diff on upgrade, then the `pub` entries, or a line saying the module commits nothing; a module with nothing to commit gets no file unless it has one.
+Among them, without `pub`, is the row of each drop glue, handler, impl and abort consumer the `pub` items reach that has one (core.md R-Interface): its header, and what it performs with no capability. Another package's `.iface` (a path or git dependency's) is never written: one that is not current refuses the blessing, writing nothing, and names the `weir interface --bless <its file>` to run.
 
 std's `.iface` files and std's own source are embedded in the `weir` binary, so after a std edit a `weir` built before it blesses from the old source and checks against the old interface: rebuild, bless, rebuild, then test.
 `--bless` of one std module writes the `.iface` of that module and of every std module its load reaches (those it `use`s, directly or through others), each printed `wrote <path>` or `<path> is current`, and refuses, writing nothing, only on a diagnostic other than R-Interface: after a change spanning std modules that do not load one another, bless each changed module in turn; the first R-EnsureFact in any module loaded blocks it.
@@ -649,7 +650,7 @@ body      pub fn fill<r: region>(a: &mut Arena[r]) -> Int
 | `signature` | has another header (parameters, capabilities, types, a `const`'s value, or a `pub const fn` that lost its `const`); `was` is the base's | breaking: a call was typed against the base's header |
 | `changed` | has other interface lines that are in no order with the base's: a bound, a handler's or a drop glue's facts | breaking: nothing shows that a caller still checks |
 | `widened` | is above the base in R-Interface's order: a caller checked against the base may no longer check | breaking |
-| `ceiling` | is a `pub fn` new to callers whose capabilities or ambient lines name an effect or atom no `pub fn` of the base names (R-Ceiling clause 2) | breaking: a dependent whose `dep` line has a ceiling is R-Ceiling at it, called or not, until its manifest admits the effect |
+| `ceiling` | is new to callers, a `drop` glue or a handler as well as a `pub fn`, and names an effect or atom that nothing they could run of the base names (R-Ceiling clause 2) | breaking: a dependent whose `dep` line has a ceiling is R-Ceiling at it, run or not, until its manifest admits the effect |
 | `blanket` | is a new `canon` (an `impl`) at none of the program's own types, of a trait dependents could implement | breaking: a dependent's own `impl` of the trait may now overlap it (S-Coherence) |
 | `grant` | is the manifest, `weir.pkg`, granting `unsafe` to a module where the base's granted none | breaking: every dependent's `dep` line must end in `unsafe` (R-UnsafeDep) |
 | `narrowed` | is below the base: every caller still checks, a function newly `pub const fn` among them | additive: only a function narrows, and code implements an effect's operations, never a function |

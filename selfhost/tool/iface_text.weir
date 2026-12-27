@@ -67,7 +67,7 @@ const HEADER: Str = "# The committed interface of this module (R-Interface): eac
 ";
 const NOTHING: Str = "# This module has no `pub fn` or `pub const`: it commits nothing.\n";
 
-// The file that commits `es`, a module's `pub` items in the order of their headers.
+// The file that commits `es`, those of a module in the order of their headers.
 pub fn file_text(es: &[&Entry]) -> Buf<u8> with Alloc {
     let out: Buf<u8> = Buf::new();
     out.extend_from_str(HEADER);
@@ -78,7 +78,8 @@ pub fn file_text(es: &[&Entry]) -> Buf<u8> with Alloc {
 
 // What a committed text holds, which decides what else it may.
 pub enum Holds: forget copy {
-    // A package's file: the `pub` items' entries as `file_text` writes them, and nothing else.
+    // A package's file: the entries of its `pub` items and the rows of what else runs for a
+    // depender (`iface_reach::rows`) as `file_text` writes them, and nothing else.
     Pub,
     // What `weir interface` prints, of which the `pub` entries are compared.
     All,
@@ -88,7 +89,10 @@ impl Eq for Holds = DeriveEq;
 
 pub enum Defect: forget copy {
     NotInterface,
+    // The entry of a function that is neither `pub` nor run for a depender.
     NotPub,
+    // That of a drop glue or a handler that runs for no depender, or with no row.
+    NotRun,
     // A second entry of an item, and the line of the first.
     Repeats(usize),
     // Every entry agrees, but the text is another from this line on.
@@ -109,6 +113,9 @@ impl Display for Malformed {
         match self.defect {
             Defect::NotInterface => f"line {n} is not an interface line: `{t}`".fmt(),
             Defect::NotPub => f"line {n} is the entry of an item that is not `pub`: `{t}`".fmt(),
+            Defect::NotRun => {
+                f"line {n} is the row of code that runs for no other module, or with no row: `{t}`".fmt()
+            },
             Defect::Repeats(first) => {
                 f"line {n} repeats the entry at line {first}: `{t}`".fmt()
             },
@@ -137,6 +144,8 @@ pub struct Hunk {
     // Its place among the current entries, none of a removed one.
     pub of: Option<usize>,
     pub name: Buf<u8>,
+    // Whether it is a drop glue's, whose name is its struct's.
+    pub drop: Bool,
     pub header: Buf<u8>,
     pub change: Change,
     // The lines only the committed entry has, and those only the current one has.
@@ -159,9 +168,14 @@ impl Display for Hunk {
 }
 
 impl Hunk {
+    // What a message calls its item.
+    pub fn who(&self) -> String with Alloc {
+        String::from_fmt(f"{if self.drop { "the drop of " } else { "" }}`{self.name}`")
+    }
+
     // What it says is another in the interface that `iface` commits for the module at `path`.
     pub fn told(&self, iface: &[u8], path: &[u8]) -> String with Alloc {
-        let name = &self.name;
+        let name = self.who();
         let lines = String::new();
         let sep = "";
         for (sign, ls) in [("-", &self.lost), ("+", &self.gained)] {
@@ -171,31 +185,27 @@ impl Hunk {
             }
         };
         match &self.change {
-            Change::Added => String::from_fmt(f"`{name}` has no entry in `{iface}`"),
+            Change::Added => String::from_fmt(f"{name} has no entry in `{iface}`"),
             Change::Removed => {
                 String::from_fmt(
-                    f"`{iface}` has an entry for `{name}`, which is not a `pub` item of `{path}`",
+                    f"`{iface}` has an entry for {name}, which is not a `pub` item of `{path}`",
                 )
             },
             Change::Changed(Some(Order::Wider)) => {
                 String::from_fmt(
-                    f"`{name}`'s body exceeds its declaration in `{iface}`, which its callers read: {lines}; widening it may break callers",
+                    f"{name}'s body exceeds its declaration in `{iface}`, which its callers read: {lines}; widening it may break callers",
                 )
             },
             Change::Changed(_) => {
-                String::from_fmt(
-                    f"`{name}`'s interface differs from its entry in `{iface}`: {lines}",
-                )
+                String::from_fmt(f"{name}'s interface differs from its entry in `{iface}`: {lines}")
             },
             Change::Unread(line, why) => {
-                String::from_fmt(
-                    f"`{name}`'s entry in `{iface}` does not read back: `{line}`: {why}",
-                )
+                String::from_fmt(f"{name}'s entry in `{iface}` does not read back: `{line}`: {why}")
             },
             Change::Signature(was) => {
                 let rest = if lines.is_empty() { "" } else { ", " };
                 String::from_fmt(
-                    f"`{name}`'s signature differs from its entry in `{iface}`: `- {was}`, `+ {self.header}`{rest}{lines}",
+                    f"{name}'s signature differs from its entry in `{iface}`: `- {was}`, `+ {self.header}`{rest}{lines}",
                 )
             },
         }
@@ -266,7 +276,7 @@ fn committed(text: &[u8], holds: Holds, bad: &mut Buf<Malformed>) -> Buf<Old> wi
         };
         if let Some(body) = l.strip_prefix(b"  ") && !body.is_empty() {
             if !within {
-                bad.push(malformed(line, l, Defect::NotInterface))
+                bad.push(line_of(line, l, Defect::NotInterface))
             } else if kept {
                 if let Some(e) = out.last_mut() { e.lines.push(body) }
             };
@@ -275,14 +285,14 @@ fn committed(text: &[u8], holds: Holds, bad: &mut Buf<Malformed>) -> Buf<Old> wi
         within = true;
         kept = false;
         let (sort, public, name) = declares(l) ?? {
-            bad.push(malformed(line, l, Defect::NotInterface));
+            bad.push(line_of(line, l, Defect::NotInterface));
             continue
         };
         let first = out.iter().find(|e| e.sort == sort && e.name == name).map(|e| e.line);
         if let Some(n) = first {
-            bad.push(malformed(line, l, Defect::Repeats(n)))
-        } else if !public && holds == Holds::Pub {
-            bad.push(malformed(line, l, Defect::NotPub))
+            bad.push(line_of(line, l, Defect::Repeats(n)))
+        } else if !public && holds == Holds::Pub && sort is Sort::Const {
+            bad.push(line_of(line, l, Defect::NotPub))
         } else {
             kept = true;
             out.push(Old { sort, name, header: l, public, lines: Buf::new(), line })
@@ -291,7 +301,7 @@ fn committed(text: &[u8], holds: Holds, bad: &mut Buf<Malformed>) -> Buf<Old> wi
     out
 }
 
-fn malformed(line: usize, text: &[u8], defect: Defect) -> Malformed with Alloc {
+fn line_of(line: usize, text: &[u8], defect: Defect) -> Malformed with Alloc {
     Malformed { line, text: Buf::from_slice(text), defect }
 }
 
@@ -354,7 +364,7 @@ fn lines_of(text: &[u8]) -> Buf<&[u8]> with Alloc {
     out
 }
 
-// Where `pubs`, the program's `pub` entries, differ from the committed `text`: item by item, and for a
+// Where `pubs`, the entries the program has to commit, differ from the committed `text`: item by item, and for a
 // package's file its whole text.
 pub fn diff(text: &[u8], holds: Holds, pubs: &[&Entry]) -> Diff with Alloc, Panic {
     let (malformed, hunks, narrowable): (
@@ -392,7 +402,15 @@ pub fn diff(text: &[u8], holds: Holds, pubs: &[&Entry]) -> Diff with Alloc, Pani
         let (lost, gained) = differ(was, &now);
         let fits = change is Change::Changed(Some(Order::Same | Order::Narrower));
         let (name, header) = (e.name.clone(), e.header.clone());
-        let h = Hunk { of: Some(of), name, header, change, lost, gained };
+        let h = Hunk {
+            of: Some(of),
+            name,
+            drop: e.sort is Sort::Drop,
+            header,
+            change,
+            lost,
+            gained,
+        };
         if fits {
             append_fmt(&mut whole, f"\n{e.header}\n");
             for l in was { append_fmt(&mut whole, f"  {*l}\n") };
@@ -401,12 +419,19 @@ pub fn diff(text: &[u8], holds: Holds, pubs: &[&Entry]) -> Diff with Alloc, Pani
             hunks.push(h)
         }
     };
+    let stray: Buf<Malformed> = Buf::new();
     for o in &old {
-        if o.met || !o.public { continue };
+        if o.met { continue };
+        if !o.public {
+            let what = if o.sort is Sort::Fn { Defect::NotPub } else { Defect::NotRun };
+            if holds == Holds::Pub { stray.push(line_of(o.line, o.header, what)) };
+            continue
+        };
         let (lost, gained) = differ(&o.lines, &[]);
         hunks.push(Hunk {
             of: None,
             name: Buf::from_slice(o.name),
+            drop: false,
             header: Buf::from_slice(o.header),
             change: Change::Removed,
             lost,
@@ -415,6 +440,8 @@ pub fn diff(text: &[u8], holds: Holds, pubs: &[&Entry]) -> Diff with Alloc, Pani
     };
     // They borrow what is moved out next.
     destroy old;
+    malformed.append(&mut stray);
+    malformed.sort_by_key(|m| m.line);
     hunks.sort_by(|a, b| a.header.as_bytes() < b.header.as_bytes());
     let agree = malformed.is_empty() && hunks.is_empty();
     if holds == Holds::Pub && agree && text != whole.as_bytes() {
@@ -445,7 +472,7 @@ fn first_other(text: &[u8], whole: &[u8]) -> Malformed with Alloc, Panic {
     };
     let l = &text[from..];
     let l = l.lines().next() ?? b"";
-    malformed(line, l, Defect::Layout)
+    line_of(line, l, Defect::Layout)
 }
 
 // The committed `text` with `e` in the place of its item's entry, or among them, by its header.
@@ -454,7 +481,8 @@ pub fn with_entry(text: &[u8], e: &Entry) -> Buf<u8> with Alloc, Panic {
     let old = committed(text, Holds::Pub, &mut bad);
     old.retain(|o| o.sort != e.sort || o.name != e.name.as_bytes());
     let lines = lines_of(&e.lines);
-    old.push(Old { sort: e.sort, name: &e.name, header: &e.header, public: true, lines, line: 0 });
+    let (sort, public) = (e.sort, e.public);
+    old.push(Old { sort, name: &e.name, header: &e.header, public, lines, line: 0 });
     old.sort_by(|a, b| a.header < b.header);
     let out = Buf::from_slice(HEADER.as_bytes());
     for o in &old {

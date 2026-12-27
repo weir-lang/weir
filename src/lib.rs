@@ -614,6 +614,12 @@ impl Analysis {
         self.elaboration.as_ref()
     }
 
+    /// What a surface program calls its items and shows outside each module; `None` for a Core W
+    /// one.
+    pub fn surface_names(&self) -> Option<&surface::Names> {
+        self.elaboration.as_ref()?.names.as_ref()
+    }
+
     /// Whether the program's expressions have types an editor reads (`query::editor_type`): its
     /// program elaborated, or its lowering failed with what inference had settled
     /// (`Elaboration::partial`).

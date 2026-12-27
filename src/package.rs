@@ -16,6 +16,7 @@
 mod fetch;
 mod graph;
 pub mod lock;
+pub mod reach;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
@@ -23,8 +24,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::Analysis;
 use crate::check::{
-    InterfaceChange, InterfaceHolds, InterfaceOrder, InterfaceReader, ItemInterface,
-    interface_diff, interface_file_text, interface_with_entry,
+    InterfaceChange, InterfaceHolds, InterfaceItem, InterfaceOrder, InterfaceReader, ItemInterface,
+    interface_diff, interface_file_text, interface_row_entry, interface_with_entry,
 };
 use crate::diagnostics::{Code, Diagnostic, Fix, FixClass, PackageRule, bare, file_edit};
 use crate::stdlib;
@@ -34,6 +35,8 @@ use crate::surface::{
 };
 use crate::syntax::{FileId, ItemId, SourceMap, Span, rename};
 use crate::syntax::{Ground, GroundAtom};
+
+use reach::{Reached, Whose};
 
 pub use fetch::{Commit, FetchError, FetchMode, Fetched, Repo, fetch};
 
@@ -658,15 +661,20 @@ pub fn order_by<'r>(
     }
 }
 
-/// The `pub` items declared in `file`.
-fn pub_items<'r>(
+/// The items declared in `file` that its `.iface` commits, in header order: the `pub` ones, and
+/// those of `rows`.
+fn committed_items<'r>(
     sm: &SourceMap,
     items: &'r [ItemInterface],
+    rows: &'r [ItemInterface],
     file: FileId,
 ) -> Vec<&'r ItemInterface> {
-    (items.iter())
-        .filter(|i| i.public && sm.range(i.decl).0 == file)
-        .collect()
+    let mut out: Vec<&ItemInterface> = (items.iter().filter(|i| i.public))
+        .chain(rows)
+        .filter(|i| sm.range(i.decl).0 == file)
+        .collect();
+    out.sort_by(|a, b| a.header.cmp(&b.header));
+    out
 }
 
 /// R-Interface for one program file: its `pub` items against the committed `.iface` beside
@@ -694,6 +702,11 @@ fn interface_diags(
         let msg = rename(sm, span, &msg);
         bare(sm, Code::Package(PackageRule::Interface), span, &msg)
     };
+    // A drop glue's entry is named by its struct.
+    let who = |i: &ItemInterface| match &i.item {
+        InterfaceItem::Drop(n) => format!("the drop of `{n}`"),
+        i => format!("`{}`", i.name()),
+    };
     let line_one = Span {
         file,
         item: ItemId::FILE,
@@ -710,7 +723,8 @@ fn interface_diags(
         if pubs.is_empty() {
             return Vec::new();
         }
-        let items = match pubs.len() {
+        let items = match pubs.iter().filter(|i| i.public).count() {
+            0 => "what the file lets others run".to_string(),
             1 => "the file's `pub` item".to_string(),
             n => format!("the file's {n} `pub` items"),
         };
@@ -755,9 +769,9 @@ fn interface_diags(
         let mut fix = None;
         let (span, msg) = match h.change {
             InterfaceChange::Added(i) => {
-                let name = i.item.name();
-                let what = format!("`{name}` has no entry in `{shown}`");
-                let title = format!("publish `{name}`'s interface in `{shown}`");
+                let name = who(i);
+                let what = format!("{name} has no entry in `{shown}`");
+                let title = format!("publish {name}'s interface in `{shown}`");
                 fix = Some(write(i, FixClass::MachineApplicable, title));
                 (i.decl, what)
             }
@@ -777,7 +791,8 @@ fn interface_diags(
                         format!("`{name}`'s entry in `{shown}` does not read back: `{line}`: {why}")
                     }
                     _ => format!(
-                        "`{name}`'s interface differs from its entry in `{shown}`: {}",
+                        "{}'s interface differs from its entry in `{shown}`: {}",
+                        who(i),
                         lines.join(", ")
                     ),
                 };
@@ -787,8 +802,8 @@ fn interface_diags(
                 let header = [format!("`- {old}`"), format!("`+ {}`", h.header)];
                 let lines: Vec<String> = header.into_iter().chain(lines).collect();
                 let what = format!(
-                    "`{}`'s signature differs from its entry in `{shown}`: {}",
-                    i.item.name(),
+                    "{}'s signature differs from its entry in `{shown}`: {}",
+                    who(i),
                     lines.join(", ")
                 );
                 (i.decl, what)
@@ -1143,12 +1158,13 @@ impl Packages {
         if interfaces {
             let checked = an.interfaces().expect("parsed");
             let reader = InterfaceReader::new(prog);
+            let rows = self.rows(an, prog, checked);
             let read = &prog.interfaces.imports;
             out.extend(import_diags(an, prog, &reader));
             for m in (self.members.iter())
                 .filter(|m| Some(m.file) != self.doc_entry && !read.contains(&m.file))
             {
-                let pubs = pub_items(sm, checked, m.file);
+                let pubs = committed_items(sm, checked, &rows, m.file);
                 let bless = self.bless_clause(an, m);
                 out.extend(interface_diags(sm, m.file, &m.path, &pubs, &reader, &bless));
             }
@@ -1193,10 +1209,52 @@ impl Packages {
         out
     }
 
+    /// What the packages' `.iface` files commit beside their `pub` items: the row of each other
+    /// item that runs for a depender (`reach`), as `checked`, the program's interfaces, state it.
+    fn rows(
+        &self,
+        an: &Analysis,
+        prog: &crate::syntax::Program,
+        checked: &[ItemInterface],
+    ) -> Vec<ItemInterface> {
+        let sm = an.sources();
+        let whose = |s: Span| match self.file_node.contains_key(&sm.range(s).0) {
+            true => Whose::Own,
+            false => Whose::Other,
+        };
+        let of: HashMap<&str, &ItemInterface> =
+            checked.iter().map(|i| (i.item.name(), i)).collect();
+        (reach::reached(prog, an.surface_names(), &whose).into_iter())
+            .filter(|i| !matches!(i, Reached::Fn(f) if f.public))
+            .filter_map(|i| {
+                let (item, caps) = i.code()?;
+                let checked = of.get(item.name()).filter(|c| c.item == item)?;
+                interface_row_entry(checked, !caps.is_empty())
+            })
+            .collect()
+    }
+
+    /// The packages `node` depends on, through any number of `dep` lines.
+    fn beneath(&self, node: usize) -> Vec<usize> {
+        let mut met = vec![node];
+        let mut k = 0;
+        while k < met.len() {
+            let from = met[k];
+            for e in self.graph.edges.iter().filter(|e| e.from == from) {
+                if !met.contains(&e.to) {
+                    met.push(e.to);
+                }
+            }
+            k += 1;
+        }
+        met.split_off(1)
+    }
+
     /// R-Ceiling (decision 4102): for each `dep` line with a ceiling, or without one to a
-    /// package that declares a `lib` ceiling for itself (clause 5), each `pub fn` of a loaded
-    /// file of the dependency, as its signature (its committed entry's header) and its committed
-    /// entry's ambient lines state it, names only effects the ceiling admits: those it lists
+    /// package that declares a `lib` ceiling for itself (clause 5), each item of a loaded file
+    /// that the dependency lets its depender run (`reach`), as its declared row (a `pub fn`'s
+    /// committed header) and its committed entry's ambient lines state it, each closure type it
+    /// is declared with and each `pub` extern's row name only effects the ceiling admits: those it lists
     /// and the effects they include (`effect Alloc : Free`), or effects the dependency declares
     /// itself, whose handlers its callers choose, unless it is a foreign effect, whose `link`
     /// handler the root installs (W-Root clause 6). A ground atom of an ambient line (`foreign`,
@@ -1308,9 +1366,10 @@ impl Packages {
         admits
     }
 
-    /// R-Ceiling at each `pub fn` of node `node`'s loaded files that names an effect outside
-    /// `admitted` (of `ceiling`, as written) which the package does not declare itself; the
-    /// message says whose ceiling (`gives`) and the note points at it (`at`).
+    /// R-Ceiling at each item node `node` lets code outside it run (`reach`) that names an
+    /// effect outside `admitted` (of `ceiling`, as written) which neither the package nor the
+    /// item's own declares; the message says whose ceiling (`gives`) and the note points at it
+    /// (`at`).
     fn pub_outside(
         &self,
         an: &Analysis,
@@ -1326,50 +1385,75 @@ impl Packages {
     ) -> Vec<Diagnostic> {
         let sm = an.sources();
         let node_of = |span: Span| self.file_node.get(&sm.range(span).0).copied();
-        // A foreign effect is authority the root supplies, not a handler the caller picks.
-        let foreign = |eff: &str| {
-            (prog.handlers.iter())
-                .any(|h| h.effect == eff && h.foreign == Some(crate::syntax::Foreign::Link))
+        let beneath = self.beneath(node);
+        let whose = |span: Span| match node_of(span) {
+            Some(n) if n == node => Whose::Own,
+            Some(n) if beneath.contains(&n) => Whose::Beneath,
+            _ => Whose::Other,
         };
-        let own = |eff: &str| {
-            effects
-                .get(eff)
-                .is_some_and(|d| node_of(d.span) == Some(node))
-                && !foreign(eff)
+        // A foreign effect is authority the root supplies, not a handler the caller picks.
+        let own = |eff: &str, at: Span| {
+            (effects.get(eff)).is_some_and(|d| {
+                let of = node_of(d.span);
+                of == Some(node) || of == node_of(at)
+            }) && !reach::foreign(prog, eff)
         };
         let mut out = Vec::new();
-        let fns = (prog.fns.iter()).filter(|f| f.public && node_of(f.span) == Some(node));
-        for f in fns {
-            let mut outside: Vec<(String, &str)> = Vec::new();
-            for cap in &f.caps {
-                let eff = &cap.effect;
-                if !own(eff)
-                    && !admitted.names.contains(eff)
-                    && !outside.iter().any(|(o, _)| o == eff)
-                {
-                    outside.push((eff.clone(), "takes"));
+        for i in reach::reached(prog, an.surface_names(), &whose) {
+            let (name, span) = (rename(sm, i.span(), i.name()), i.span());
+            // `H::_`, the clause of an effect-generic handler.
+            let name = name.strip_suffix("::_").unwrap_or(&name);
+            let mut outside: Vec<(String, String, &str)> = Vec::new();
+            let mut ask = |who: &dyn Fn() -> String, eff: String, how| {
+                if !outside.iter().any(|(_, o, _)| *o == eff) {
+                    outside.push((who(), eff, how));
+                }
+            };
+            if let Some((_, caps)) = i.code() {
+                let who = || match i {
+                    Reached::Struct(_) => format!("the drop of `{name}`"),
+                    _ => format!("`{name}`"),
+                };
+                for c in caps {
+                    if !own(&c.effect, span) && !admitted.names.contains(&c.effect) {
+                        ask(&who, c.effect.clone(), "takes");
+                    }
+                }
+                for atom in ambient_atoms(committed_lines(prog, i.name())) {
+                    if let Some(atom) = admitted.outside(&atom) {
+                        ask(&who, atom, "performs with no capability");
+                    }
                 }
             }
-            let lines = prog
-                .interfaces
-                .entries
-                .get(&f.name)
-                .map(|e| e.lines.as_slice());
-            for atom in ambient_atoms(lines.unwrap_or_default()) {
-                if let Some(atom) = admitted.outside(&atom)
-                    && !outside.iter().any(|(o, _)| *o == atom)
-                {
-                    outside.push((atom, "performs with no capability"));
+            for eff in i.closures() {
+                if !own(eff, span) && !admitted.names.iter().any(|n| n == eff) {
+                    let who = || format!("a boxed closure in `{name}`");
+                    ask(&who, eff.to_string(), "takes");
                 }
             }
-            for (eff, how) in outside {
+            if let Reached::Extern(x) = i {
+                let who = || format!("extern `{name}`");
+                for atom in extern_row(x) {
+                    if let Some(atom) = admitted.outside(&atom) {
+                        ask(&who, atom, "performs");
+                    }
+                }
+            }
+            // One of a package beneath is bounded for what the dependency hands on of it.
+            let through = (node_of(span).filter(|&n| n != node)).map(|n| {
+                format!(
+                    ", which hands on what `{}` declares",
+                    self.graph.nodes[n].package.name
+                )
+            });
+            let gives = format!("{gives}{}", through.unwrap_or_default());
+            for (who, eff, how) in outside {
                 let msg = format!(
-                    "`{}` {how} `{}`, outside the ceiling `{}` {gives}",
-                    rename(sm, f.span, &f.name),
+                    "{who} {how} `{}`, outside the ceiling `{}` {gives}",
                     effect_path(&eff),
                     ceiling_text(ceiling),
                 );
-                let mut d = bare(sm, Code::Package(PackageRule::Ceiling), f.span, &msg);
+                let mut d = bare(sm, Code::Package(PackageRule::Ceiling), span, &msg);
                 d.notes.push(crate::diagnostics::Note {
                     location: at.clone(),
                     message: note.clone(),
@@ -1426,9 +1510,8 @@ impl Packages {
                 .iter()
                 .filter(|x| node_of(x.span) == Some(node))
             {
-                let foreign = [GroundAtom::Foreign.name().to_string()];
-                for atom in x.row.as_deref().unwrap_or(&foreign) {
-                    if let Some(atom) = admitted.outside(atom) {
+                for atom in extern_row(x) {
+                    if let Some(atom) = admitted.outside(&atom) {
                         outside.push((x.span, format!("extern `{}` performs", x.name), atom));
                     }
                 }
@@ -1453,7 +1536,7 @@ impl Packages {
         if let Some(lib) = &pkg.lib {
             let admitted = self.admitted(node, lib, effects, &manifest, line, &mut out);
             let note = format!(
-                "the `lib` ceiling of package `{}`: widen it here, or narrow the function",
+                "the `lib` ceiling of package `{}`: widen it here, or narrow the item",
                 pkg.name
             );
             out.extend(self.pub_outside(
@@ -1527,19 +1610,18 @@ impl Packages {
                 "{entry} is in a fetched git package, whose interfaces are its publisher's"
             ));
         }
+        let prog = an.program().expect("checked");
+        let rows = self.rows(an, prog, interfaces);
         let mut written = Vec::new();
         let mut foreign = Vec::new();
         let entry_package = match own {
             Some(n) => format!("not to `{}`, the entry's", self.graph.nodes[n].package.name),
             None => format!("and {entry} is in no package"),
         };
-        let read = an
-            .program()
-            .map(|p| &p.interfaces.imports)
-            .expect("checked");
+        let read = &prog.interfaces.imports;
         for m in self.members.iter().filter(|m| !read.contains(&m.file)) {
             let iface = Path::new(&m.path).with_extension("iface");
-            let pubs = pub_items(sm, interfaces, m.file);
+            let pubs = committed_items(sm, interfaces, &rows, m.file);
             let current = std::fs::read_to_string(&iface).ok();
             if pubs.is_empty() && current.is_none() {
                 continue;
@@ -1589,14 +1671,40 @@ impl Admits {
     }
 }
 
-/// What function `f` of `prog` names that a depender's ceiling bounds when it is `pub`
-/// (R-Ceiling clause 2): each capability parameter's effect, then each atom of its committed
-/// entry's ambient lines; the package's own effects are not set aside.
-pub fn ceiling_names(prog: &crate::syntax::Program, f: &crate::syntax::FnDecl) -> Vec<String> {
-    let lines = (prog.interfaces.entries.get(&f.name)).map_or(&[][..], |e| e.lines.as_slice());
-    (f.caps.iter().map(|c| c.effect.clone()))
-        .chain(ambient_atoms(lines))
+/// The lines the committed entry of `prog`'s item `name` states: a `pub fn`'s, or the row of one
+/// that is not `pub`.
+fn committed_lines<'p>(prog: &'p crate::syntax::Program, name: &str) -> &'p [String] {
+    let i = &prog.interfaces;
+    let lines = i.entries.get(name).map(|e| &e.lines);
+    lines
+        .or_else(|| i.rows.get(name))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// What the code of `i`, an item a depender may run, names that its ceiling bounds (R-Ceiling
+/// clause 2): each capability its row takes and each atom of its committed entry's ambient
+/// lines; the package's own effects are not set aside, here or in `declared_names`.
+pub fn code_names(prog: &crate::syntax::Program, i: Reached) -> Vec<String> {
+    let caps = i.code().map_or(Vec::new(), |(_, caps)| caps);
+    (caps.into_iter().map(|c| c.effect.clone()))
+        .chain(ambient_atoms(committed_lines(prog, i.name())))
         .collect()
+}
+
+/// What `i`'s declaration names so: each effect of a boxed closure's row, each atom of an
+/// extern's.
+pub fn declared_names(i: Reached) -> Vec<String> {
+    let mut out: Vec<String> = i.closures().into_iter().map(str::to_string).collect();
+    if let Reached::Extern(x) = i {
+        out.extend((extern_row(x).into_iter()).filter(|a| a != GroundAtom::Diverge.name()));
+    }
+    out
+}
+
+/// The atoms `x` performs: its declared row, `foreign` without one (R-NoAmbient).
+fn extern_row(x: &crate::syntax::ExternDecl) -> Vec<String> {
+    let foreign = || vec![GroundAtom::Foreign.name().to_string()];
+    x.row.clone().unwrap_or_else(foreign)
 }
 
 /// The atoms a committed entry's ambient lines state (R-NoAmbient's `runs foreign code` and

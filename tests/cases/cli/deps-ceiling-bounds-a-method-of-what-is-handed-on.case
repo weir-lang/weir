@@ -1,0 +1,75 @@
+# The methods of a type a dependency hands on are called without naming the package that declares
+# them: the ceiling of the dependency bounds their rows (R-Ceiling clause 2).
+-- file app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    let t = token();
+    t.go()
+}
+-- file app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file dep/weir.pkg
+package d
+dep i path ../inner
+-- file inner/weir.pkg
+package inner
+-- file inner/deep.weir
+pub struct Token {
+    n: Int,
+}
+
+impl Token {
+    pub fn go(&self) {}
+}
+
+pub fn token() -> Token {
+    Token { n: 1 }
+}
+-- file dep/token.weir
+use i::deep::{Token, token as deep};
+
+pub fn token() -> Token {
+    deep()
+}
+-- run cd inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd app; weir check --format short main.weir
+-- out
+ok
+-- file inner/deep.weir
+pub struct Token {
+    n: Int,
+}
+
+impl Token {
+    pub fn go(&self) with Stdout {
+        Stdout.write("go\n")
+    }
+}
+
+pub fn token() -> Token {
+    Token { n: 1 }
+}
+-- run cd inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run grep -v '^#' inner/deep.iface
+-- out
+
+pub fn Token__inner__deep__go[Stdout: Stdout](__self: &Token__inner__deep) -> Unit
+  bound Stdout: Stdout any
+  scheduling point: Stdout not quiet
+
+pub fn token__inner__deep() -> Token__inner__deep
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:6:34: error[R-Ceiling]: `inner::deep::Token::go` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`, which hands on what `inner` declares
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency

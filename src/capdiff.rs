@@ -17,8 +17,10 @@ use crate::check::{
     InterfaceItem, InterfaceOrder, InterfaceReader, ItemInterface, interface_fn_mark,
     interface_same_header,
 };
+use crate::package::reach::{self, Whose};
+use crate::package::{code_names, declared_names};
 use crate::surface::Shown;
-use crate::syntax::{CanonDecl, Evaluable, FileId, Foreign, ItemRef, Program, Span};
+use crate::syntax::{CanonDecl, Evaluable, FileId, ItemRef, Program, Span};
 use crate::{Failure, print, stdlib};
 
 /// How an item moved from the base program to the current one, the worst for a caller first.
@@ -34,8 +36,8 @@ pub enum Class {
     /// Above the base interface in some component and below it in none: a caller checked
     /// against the base may no longer check.
     Widened,
-    /// A `pub fn` new to callers outside the package whose row or ambient lines name an effect
-    /// or atom that no `pub fn` of the base names (R-Ceiling clause 2).
+    /// An item new to callers outside the package that names an effect or atom a dependent's
+    /// ceiling bounds and nothing they could run of the base names (R-Ceiling clause 2).
     Ceiling,
     /// A `canon` new in the current program at none of the program's own types: an impl of
     /// the trait for every type, or for one the package does not declare.
@@ -83,7 +85,7 @@ impl Class {
     ///   checks.
     /// - `Widened`: breaking, the caller may no longer check (R-Interface's order).
     /// - `Ceiling`: breaking, a depender whose `dep` line has a ceiling is R-Ceiling at the new
-    ///   function whether or not it calls it, until its manifest admits what it names.
+    ///   item whether or not it runs it, until its manifest admits what it names.
     /// - `Blanket`: breaking, a depender's own impl of the trait may now overlap it (R-Canon's
     ///   coherence table, S-Coherence).
     /// - `Grant`: breaking, every depender's `dep` line must now end in `unsafe` (R-UnsafeDep).
@@ -468,8 +470,8 @@ fn idents(s: &str) -> impl Iterator<Item = &str> + Clone {
 
 /// One checked version of the program as a comparison reads it: its user items by key and
 /// their names, what its surface shows outside each module (nothing for a Core W program), the
-/// items without a `pub` of their own that code outside the package reaches, and what its
-/// `pub fn`s name that a depender's ceiling bounds.
+/// items without a `pub` of their own that code outside the package reaches, and what a
+/// depender's ceiling bounds: of each item it may run, by name, and of them all.
 struct Version<'a> {
     an: &'a Analysis,
     prog: &'a Program,
@@ -477,7 +479,14 @@ struct Version<'a> {
     names: BTreeSet<&'a str>,
     exposure: Option<&'a Shown>,
     reach: BTreeSet<Key<'a>>,
+    asks: BTreeMap<&'a str, Asks>,
     authority: BTreeSet<String>,
+}
+
+/// What an item names that a depender's ceiling bounds: its code's row, and its declaration.
+struct Asks {
+    code: BTreeSet<String>,
+    declared: BTreeSet<String>,
 }
 
 impl<'a> Version<'a> {
@@ -485,9 +494,7 @@ impl<'a> Version<'a> {
         let prog = an.program()?;
         let items = items(an, prog);
         let names = items.values().filter_map(|i| i.name()).collect();
-        let exposure = (an.elaboration())
-            .and_then(|e| e.names.as_ref())
-            .map(crate::surface::Names::exposure);
+        let exposure = an.surface_names().map(crate::surface::Names::exposure);
         let mut v = Version {
             an,
             prog,
@@ -495,15 +502,13 @@ impl<'a> Version<'a> {
             names,
             exposure,
             reach: BTreeSet::new(),
+            asks: BTreeMap::new(),
             authority: BTreeSet::new(),
         };
         v.reach = v.reach()?;
-        v.authority = (v.items.values())
-            .filter_map(|i| match i {
-                ItemRef::Fn(f) if f.public => Some(v.ceiling_names(f)),
-                _ => None,
-            })
-            .flatten()
+        v.asks = v.asks();
+        v.authority = (v.asks.values())
+            .flat_map(|a| a.code.iter().chain(&a.declared).cloned())
             .collect();
         Ok(v)
     }
@@ -513,25 +518,36 @@ impl<'a> Version<'a> {
         self.an.shown(at, text)
     }
 
-    /// What `pub fn` `f` of this version names that a depender's ceiling bounds and no `pub fn`
-    /// of `base` names, each as written at `at`.
-    fn names_beyond(&self, f: &crate::syntax::FnDecl, base: &Version, at: Span) -> Vec<String> {
-        (self.ceiling_names(f).into_iter())
-            .filter(|e| !base.authority.contains(e))
-            .map(|e| self.shown(at, &e))
+    /// `asked`, of this version's asks, that nothing of `base` names, each as written at `at`.
+    fn beyond(&self, asked: &BTreeSet<String>, base: &Version, at: Span) -> Vec<String> {
+        (asked.iter())
+            .filter(|e| !base.authority.contains(*e))
+            .map(|e| self.shown(at, e))
             .collect()
     }
 
-    /// What `pub fn` `f` names that a depender's ceiling bounds, the package's own effects
-    /// aside, whose handlers its callers choose, unless a `link` handler makes one foreign
-    /// (R-Ceiling clause 2).
-    fn ceiling_names(&self, f: &crate::syntax::FnDecl) -> BTreeSet<String> {
-        let foreign = |e: &str| {
-            (self.prog.handlers.iter()).any(|h| h.effect == e && h.foreign == Some(Foreign::Link))
+    /// What each item a depender may run names that its ceiling bounds, the package's own
+    /// effects aside, whose handlers its callers choose, unless a `link` handler makes one
+    /// foreign (R-Ceiling clause 2).
+    fn asks(&self) -> BTreeMap<&'a str, Asks> {
+        let own = |e: &str| {
+            self.items.contains_key(&("effect", Cow::Borrowed(e))) && !reach::foreign(self.prog, e)
         };
-        let own = |e: &str| self.items.contains_key(&("effect", Cow::Borrowed(e))) && !foreign(e);
-        (crate::package::ceiling_names(self.prog, f).into_iter())
-            .filter(|e| !own(e))
+        let bounded = |names: Vec<String>| names.into_iter().filter(|e| !own(e)).collect();
+        let whose = |s: Span| match s.file == FileId::Prelude
+            || stdlib::is_std(std::path::Path::new(self.an.sources().name(s.file)))
+        {
+            true => Whose::Other,
+            false => Whose::Own,
+        };
+        (reach::reached(self.prog, self.an.surface_names(), &whose).into_iter())
+            .map(|i| {
+                let asks = Asks {
+                    code: bounded(code_names(self.prog, i)),
+                    declared: bounded(declared_names(i)),
+                };
+                (i.name(), asks)
+            })
             .collect()
     }
 
@@ -550,7 +566,10 @@ impl<'a> Version<'a> {
 
     /// Whether code outside the package was checked against the item at `key`.
     fn counts(&self, key: &Key) -> bool {
-        self.written_pub(key) || self.reach.contains(key)
+        // An abort consumer, or an effect-generic handler's clause, runs for code that does not
+        // name it.
+        let runs = key.0 == "fn" && self.asks.contains_key(key.1.as_ref());
+        self.written_pub(key) || self.reach.contains(key) || runs
     }
 
     /// The fields of struct `key` its surface does not show outside its module.
@@ -679,7 +698,11 @@ impl<'a> Pair<'a> {
                 },
             };
             let (name, header) = named(&self.cur, key, new);
-            out.push(Moved::bare(class, public, name, header));
+            // A struct's drop glue is told as an interface.
+            let asked = (new.name().and_then(|n| self.cur.asks.get(n)))
+                .filter(|_| class == Class::Added && public)
+                .map(|a| &a.declared);
+            out.push(self.new_item(asked, public, new.span(), class, (name, header)));
         }
         let gone = |(k, _): &(&Key, &ItemRef)| declares(k) && !self.cur.items.contains_key(*k);
         for (key, &old) in self.base.items.iter().filter(gone) {
@@ -693,28 +716,48 @@ impl<'a> Pair<'a> {
         }
     }
 
-    /// `item`, an interface of the current program, as new to callers outside its module:
-    /// `Ceiling` when it is a `pub fn` naming what no `pub fn` of the base names, else `Added`.
+    /// `item`, an interface of the current program, as new to callers outside its module.
     fn added(&self, item: &ItemInterface, name: String, header: String) -> Moved {
-        let key = interface_key(item);
-        let admits: Vec<String> = match self.cur.items.get(&key) {
-            Some(ItemRef::Fn(f)) if f.public => self.cur.names_beyond(f, &self.base, item.decl),
-            _ => Vec::new(),
-        };
-        let (class, gained) = match admits.as_slice() {
-            [] => (Class::Added, Vec::new()),
-            names => (
-                Class::Ceiling,
-                vec![format!(
-                    "names {}, which no `pub fn` of the base names",
-                    names.join(", ")
-                )],
-            ),
-        };
+        let public = self.cur.counts(&interface_key(item));
+        let asked = self
+            .cur
+            .asks
+            .get(item.item.name())
+            .map(|a| match item.item {
+                // Its struct's declaration tells the rest.
+                InterfaceItem::Drop(_) => a.code.clone(),
+                _ => a.code.union(&a.declared).cloned().collect(),
+            });
+        self.new_item(
+            asked.as_ref().filter(|_| public),
+            public,
+            item.decl,
+            Class::Added,
+            (name, header),
+        )
+    }
+
+    /// An item new to callers at `at`: `Ceiling` when what it asks for (`asked`) is more than
+    /// anything of the base does, else `class`.
+    fn new_item(
+        &self,
+        asked: Option<&BTreeSet<String>>,
+        public: bool,
+        at: Span,
+        class: Class,
+        (name, header): (String, String),
+    ) -> Moved {
+        let admits = asked.map_or(Vec::new(), |a| self.cur.beyond(a, &self.base, at));
+        if admits.is_empty() {
+            return Moved::bare(class, public, name, header);
+        }
         Moved {
-            gained,
+            gained: vec![format!(
+                "names {}, which nothing of the base does",
+                admits.join(", ")
+            )],
             admits,
-            ..Moved::bare(class, self.cur.counts(&key), name, header)
+            ..Moved::bare(Class::Ceiling, public, name, header)
         }
     }
 

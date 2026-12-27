@@ -1,0 +1,56 @@
+# A dependency's `pub` handler runs its clauses where its depender installs it: its row is bounded and
+# committed (R-Ceiling clause 2), one that has only a `finally` to perform it too.
+-- file app/main.weir
+use d::token::{Quiet, Tick};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    with Quiet;
+    tick()
+}
+-- file app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file dep/weir.pkg
+package d
+-- file dep/token.weir
+pub effect Tick {
+    fn tick();
+}
+
+pub handler Quiet for Tick {
+    fn tick() {}
+}
+-- run cd dep; weir interface --bless --lib --format short token.weir
+-- out
+no `.iface` to write for token.weir
+-- run cd app; weir check --format short main.weir
+-- out
+ok
+-- err
+main.weir:1:23: warning[S-UnusedImport]: unused import `Tick`: the file never names it
+main.weir:1:21: help: remove the unused import
+-- file dep/token.weir
+pub effect Tick {
+    fn tick();
+}
+
+pub handler Quiet for Tick with Stdout {
+    fn tick() {
+        Stdout.write("ticked\n")
+    }
+}
+-- run cd dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run grep -v '^#' dep/token.iface
+-- out
+
+handler Quiet__d__token[Stdout: Stdout] for Tick__d__token
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:1:23: warning[S-UnusedImport]: unused import `Tick`: the file never names it
+main.weir:1:21: help: remove the unused import
+../dep/token.weir:5:1: error[R-Ceiling]: `d::token::Quiet` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency
