@@ -310,7 +310,7 @@ In a test:
 | stdin | `std::io::{read_line, read_to_end}` |
 | a file too large to hold | `std::fs::LineBlocks` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |
-| logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard` |
+| logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard`; named values for a program to read, `info_with("served", &[field("status", n), text("path", p)])` |
 | random | `std::rand::{Random, below}`, answered by `XoshiroRandom(Xoshiro::seed(1))` |
 | formats | `std::json`, `std::toml`, `std::wire` (binary), `std::regex`, `std::hash` |
 | tests | `std::test::{assert, assert_eq, assert_ok, assert_err, assert_some, expect_panic}` |
