@@ -20,6 +20,7 @@ use elab::infer::{Lit};
 use elab::lanes;
 use elab::lower::{expr, wanted_form, written};
 use elab::make;
+use elab::methods::{on_atomic, on_float, on_integer, on_vector};
 use elab::name::{ABORT, ALLOC, AS_BYTES, BOX, CHAR as CHAR_NAME, EVENT, F32 as F32_NAME};
 use elab::name::{F64 as F64_NAME, INT as INT_NAME, LEN, MASK, Name, OPTION, RESULT, SIMD, TYPE_NAME};
 use elab::naming;
@@ -890,10 +891,10 @@ fn method_of(cx: &Cx, t: TyId, m: &[u8]) -> Option<(Method, Pass)> with Panic {
         return Some((Method::Op(op), value))
     };
     match of {
-        Ty::Simd(_, _) => if let Some(op) = lanes::method(m, false) {
+        Ty::Simd(_, _) => if let Some(op) = on_vector(m, false) {
             return Some((Method::Op(op), value))
         },
-        Ty::Mask(_, _) => if let Some(op) = lanes::method(m, true) {
+        Ty::Mask(_, _) => if let Some(op) = on_vector(m, true) {
             return Some((Method::Op(op), value))
         },
         _ => (),
@@ -920,7 +921,7 @@ fn method_of(cx: &Cx, t: TyId, m: &[u8]) -> Option<(Method, Pass)> with Panic {
         (_, b"align_offset") if v.is_bytes() => on_view(builtin::View::AlignOffset, shared),
         (Shape::Mutex, b"with_lock") => Some((Method::Lock, shared)),
         (Shape::Atomic, _) => {
-            let c = device::atomic(m)?;
+            let c = on_atomic(m)?;
             Some((Method::Op(Op::Cell(c)), if m == b"into_inner" { Pass::AsIs } else { shared }))
         },
         _ => None,
@@ -958,46 +959,6 @@ fn is_number(of: Ty) -> Bool {
 
 fn is_owner(of: Ty) -> Bool {
     of is Ty::Owner(_, _)
-}
-
-// The integer methods, and whether each is `Int`'s too.
-fn on_integer(m: &[u8]) -> Option<(Op, Bool)> {
-    Some(match m {
-        b"count_ones" => (Op::Bits(Bits::CountOnes), false),
-        b"leading_zeros" => (Op::Bits(Bits::LeadingZeros), false),
-        b"trailing_zeros" => (Op::Bits(Bits::TrailingZeros), false),
-        b"swap_bytes" => (Op::Bits(Bits::SwapBytes), false),
-        b"rotate_left" => (Op::Bits(Bits::RotateLeft), false),
-        b"rotate_right" => (Op::Bits(Bits::RotateRight), false),
-        b"mul_high" => (Op::Bits(Bits::MulHigh), false),
-        b"carryless_mul" => (Op::Bits(Bits::CarrylessMul), false),
-        b"checked_add" => (Op::Arith(Arith::CheckedAdd), true),
-        b"checked_sub" => (Op::Arith(Arith::CheckedSub), true),
-        b"checked_mul" => (Op::Arith(Arith::CheckedMul), true),
-        b"checked_div" => (Op::Arith(Arith::CheckedDiv), true),
-        b"checked_rem" => (Op::Arith(Arith::CheckedRem), true),
-        b"saturating_add" => (Op::Arith(Arith::SaturatingAdd), true),
-        b"saturating_sub" => (Op::Arith(Arith::SaturatingSub), true),
-        b"saturating_mul" => (Op::Arith(Arith::SaturatingMul), true),
-        _ => return None,
-    })
-}
-
-fn on_float(m: &[u8]) -> Option<Float> {
-    Some(match m {
-        b"abs" => Float::Abs,
-        b"sqrt" => Float::Sqrt,
-        b"floor" => Float::Floor,
-        b"ceil" => Float::Ceil,
-        b"trunc" => Float::Trunc,
-        b"round" => Float::Round,
-        b"mul_add" => Float::MulAdd,
-        b"min" => Float::Min,
-        b"max" => Float::Max,
-        b"is_nan" => Float::IsNan,
-        b"to_bits" => Float::ToBits,
-        _ => return None,
-    })
 }
 
 // `x.m(…)`, a built-in on `x`'s type `t`, `recv` being `x` as `receiver` says it is passed.

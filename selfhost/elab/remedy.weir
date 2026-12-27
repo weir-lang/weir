@@ -46,6 +46,9 @@ fn remedies(cx: &mut Cx, prog: &Program, found: &mut Buf<Found>) with Alloc, Pan
             if let Some(x) = panicking(cx, at) { fixes.push(x) }
         };
         cures(cx, prog, t, at, &mut fixes);
+        if f.rule is Rule::Escape && t.text.as_bytes().starts_with(b"closures are second-class") {
+            if let Some(x) = boxed(cx, at) { fixes.push(x) }
+        };
         // Std is no text of the program's to edit.
         if !cx.hir.sources.at(at.file).library {
             fixes.retain(|f| !f.edits.iter().any(|e| cx.hir.sources.at(e.at.file).library))
@@ -309,6 +312,50 @@ fn panicking(cx: &mut Cx, at: Place) -> Option<Fix> with Alloc, Panic {
     Some(one(FixClass::Suggestion, title, at, text))
 }
 
+// The `fn` type written at `at`, a function's result, as that of a boxed closure, whose caller may write
+// what it captured. It only boxes the literals where the function has an `Alloc`; where it has no row,
+// that of the type goes to it. One with a limit or `portable` has no boxed form.
+fn boxed(cx: &Cx, at: Place) -> Option<Fix> with Alloc, Panic {
+    let rest = cx.hir.sources.slice(at).strip_prefix(b"fn")?;
+    if !rest.trim_start().starts_with(b"(") { return None };
+    let i = 0usize;
+    while i < rest.len {
+        let end = max(path(rest, i), i + 1);
+        if &rest[i..end] is b"within" | b"portable" { return None };
+        i = end
+    };
+    let f = cx.hir.fn_row(function(cx, at)?);
+    let row = rows(&cx.hir.atoms, f.row);
+    let alloc = row.iter().any(|a| cx.hir.last(a.effect).0 == ALLOC);
+    let class = if alloc { FixClass::Applicable } else { FixClass::Suggestion };
+    let text = match with_of(rest) {
+        Some(w) if row.is_empty() => {
+            let (sig, own) = (rest[..w].trim_end(), &rest[w..]);
+            String::from_fmt(f"Box<dyn FnMut{sig}> {own}")
+        },
+        _ => String::from_fmt(f"Box<dyn FnMut{rest}>"),
+    };
+    let title = String::from_str("give it a boxed closure's type, `Box<dyn FnMut(…)>`");
+    Some(one(class, title, at, text))
+}
+
+// Where the `with` of the type whose signature is `b` starts, outside any brackets.
+fn with_of(b: &[u8]) -> Option<usize> with Panic {
+    let (i, depth) = (0usize, 0usize);
+    while i < b.len {
+        let c = b[i];
+        if c is b'(' | b'<' | b'[' | b'{' {
+            depth += 1
+        } else if c is b')' | b']' | b'}' || c == b'>' && (i == 0 || b[i - 1] != b'-') {
+            depth = depth -| 1
+        };
+        let end = max(path(b, i), i + 1);
+        if depth == 0 && &b[i..end] == b"with" { return Some(i) };
+        i = end
+    };
+    None
+}
+
 // The function of the program's own whose text has `at`.
 fn function(cx: &Cx, at: Place) -> Option<FnRow> with Panic {
     let holds = |f: FnRow| {
@@ -423,10 +470,25 @@ fn path(b: &[u8], from: usize) -> usize with Panic {
 }
 
 fn narrowed(cx: &Cx, n: &Narrow, p: Place) -> Fix with Alloc, Panic {
-    let atom = restated(cx, p, &n.bound);
+    let atom = if n.crosses {
+        // Only `cross` goes, where it is written: the rest of the bound stays.
+        let b = cx.hir.sources.slice(p);
+        let at = bound_at(b);
+        let out = String::from_utf8_lossy(&b[..at]);
+        out.push_str(" local");
+        out.push_utf8_lossy(b[at..].strip_prefix(b" cross") ?? &b[at..]);
+        out
+    } else {
+        restated(cx, p, &n.bound)
+    };
     let title = if n.leaves {
+        let does = if n.crosses {
+            "starts each task on the thread that hands it over"
+        } else {
+            "never moves the task"
+        };
         String::from_fmt(
-            f"declare `{atom}` in the row of `{n.function}`, which only a handler that never moves the task meets",
+            f"declare `{atom}` in the row of `{n.function}`, which only a handler that {does} meets",
         )
     } else {
         String::from_fmt(

@@ -10,7 +10,7 @@ use elab::name;
 use interp::bytes::{Span, read, size, span, span_mut};
 use interp::code::{Builtin};
 use interp::machine::{Machine};
-use interp::memory::{End, Is, Store};
+use interp::memory::{End, Is, MOST, Store};
 use interp::plain::{made};
 use interp::stop::{Limit, Stepping, Stopped, ill};
 use interp::task;
@@ -38,6 +38,10 @@ pub struct For: forget copy {
     pub label: i64,
     pub loopback: Bool,
 }
+
+// Of a file's flags, that a snapshot of it is taken (std::fs); and the errno of what no memory holds.
+const MAP: i64 = 64;
+const ENOMEM: i64 = 12;
 
 // The program's number of the host's descriptor 0: those below are the simulated device's.
 const HOSTED: u32 = 1 << 31;
@@ -256,6 +260,15 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         Ok(n) => n,
         Err(e) => return Some(Err(Refused::Errno(e))),
     };
+    if d is Openat && n & MAP != 0 {
+        let fd = u32::try_from(r) ?? 0;
+        let of: Buf<u8> = Buf::new();
+        World.mapped(fd, &mut of);
+        if !holds(m, of.len()) {
+            device(Close, fd, &a, &b, 0, &mut room);
+            return Some(Err(Refused::Errno(ENOMEM)))
+        }
+    };
     let count = usize::try_from(r) ?? 0;
     if d is ReadAt { count = moved(m, count, by.moves) };
     if let Some(v) = to {
@@ -277,6 +290,12 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
     )
 }
 
+// Whether the run has the memory for a snapshot of `n` bytes; one it has not is refused as it is
+// opened, as the host's kernel does.
+fn holds(m: &Machine, n: usize) -> Bool {
+    m.mem.live +| n <= MOST
+}
+
 // Asks the device for `d`, which has the host's files in its tree where the run overlays them: what a
 // node holds is brought there as the first operation needs it.
 fn simulated(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Refused> with
@@ -287,6 +306,12 @@ fn simulated(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got,
     if d is Cwd | Preopen && !by.loopback && let Some(r) = mounted(m, d, args) { return r };
     loop {
         let r = asked(m, d, args, by);
+        if d is Openat && let Ok(Got::Opened(fd)) = r && int(args[2]) & MAP != 0 {
+            if !holds(m, m.device.sim.mapped(fd).len()) {
+                catch(|| m.device.sim.close(fd))?;
+                return Err(Errno(ENOMEM))
+            }
+        };
         let Err(Away(n)) = r else { return r };
         let from = m.device.sim.tree.source(n) ?? return r;
         let held: Buf<u8> = Buf::new();

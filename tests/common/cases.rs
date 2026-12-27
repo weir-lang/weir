@@ -56,11 +56,13 @@ pub enum Blesses {
 }
 
 /// Fails unless `weir` answers every case as it says but those `known` lists, a path a line with
-/// ` ?` where it fails in some runs alone. The list only shrinks: one that passes fails too.
+/// ` ?` where it fails in some runs alone. The list only shrinks: one that passes fails too. A line
+/// `<part>: <case>` is of another part of the gate in Weir (selfhost/gate/known.weir).
 pub fn as_they_say(weir: &Path, known: &str, blesses: Blesses) {
     let at = Path::new(env!("CARGO_MANIFEST_DIR")).join(known);
     let list = std::fs::read_to_string(&at).expect("read the list");
-    let lines = || list.lines().filter(|l| !l.starts_with('#'));
+    let other = |l: &str| l.starts_with('#') || l.contains(": ");
+    let lines = || list.lines().filter(|l| !other(l));
     let may: BTreeSet<&str> = lines().filter_map(|l| l.strip_suffix(" ?")).collect();
     let known_to: BTreeSet<&str> = lines().filter(|l| !l.ends_with(" ?")).collect();
     let mut failed = failing(weir, &[], false);
@@ -72,7 +74,7 @@ pub fn as_they_say(weir: &Path, known: &str, blesses: Blesses) {
             Blesses::Cases if new.is_empty() => {}
             Blesses::Cases => _ = failing(weir, &new, true),
             Blesses::List => {
-                let head = list.lines().filter(|l| l.starts_with('#'));
+                let head = list.lines().filter(|l| other(l));
                 let may = lines().filter(|l| l.ends_with(" ?"));
                 let mut rest: Vec<&str> = cases.iter().copied().chain(may).collect();
                 rest.sort_unstable();

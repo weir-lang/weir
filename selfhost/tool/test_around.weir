@@ -13,7 +13,7 @@ use place::{NOWHERE, Place, Sources};
 use surface::lex::{lex};
 use surface::token::{Sym};
 use tool::doc_comment::{Unjudged};
-use tool::test_list::{Home, Test, is_own, path_of};
+use tool::test_list::{Home, Test, is_own, path, path_of};
 use tool::toolchain::{Loaded, Toolchain};
 
 // The bytes of a body, from its `{` to its `}`, and its item.
@@ -118,6 +118,39 @@ pub fn removed(l: &Loaded, homes: &[Home]) -> Buf<Test> with Alloc, Panic {
         };
         let shown = path_of(&g.name, homes);
         out.push(Test { name: g.name.clone(), shown, item: 0, blocked: Some(why) })
+    };
+    out
+}
+
+// The tests of the program's own files, of which an error left no Core W: all wait for the first one. None
+// where a file or a module of the program was not read.
+pub fn unmade_tests(l: &Loaded, homes: &[Home]) -> Buf<Test> with Alloc, Panic {
+    let out: Buf<Test> = Buf::new();
+    if l.found.iter().any(|d| d.code is "S-Module" | "S-Parse") { return out };
+    let first = l.found.iter().find(|d| d.severity is Error) ?? return out;
+    let why = String::from_fmt(
+        f"the program has an error no test runs around: {placed(first, &l.sources)}",
+    );
+    for h in homes, i in 0usize.. {
+        if !h.own { continue };
+        let text = &l.sources.at(u32::try_from(i).expect("few files")).text;
+        let l = with Unjudged { lex(text) };
+        let words: Buf<&[u8]> = Buf::new();
+        for t in &l.toks { if !t.tok.is_trivia() { words.push(&text[t.lo..t.hi]) } };
+        let (test, left) = (false, &words[..]);
+        while let [w, rest @ ..] = left {
+            left = rest;
+            if *w == b"#" && rest is [b"[", b"test", ..] { test = true };
+            let (true, b"fn", [name, ..]) = (test, *w, rest) else { continue };
+            test = false;
+            let name = *name;
+            out.push(Test {
+                name: Buf::from_slice(name),
+                shown: path(name, i, homes),
+                item: 0,
+                blocked: Some(why.clone()),
+            })
+        }
     };
     out
 }

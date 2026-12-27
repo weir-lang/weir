@@ -7,6 +7,7 @@ use std::bytes::{find_byte};
 use std::string::{Display, String};
 use ast::{Abi, Evaluable, Foreign, InlineHint, Policy, Recv as Receiving};
 use diag::{Diagnostic};
+use check::sig::{sig};
 use elab::build_expr::{block, expr};
 use elab::build_fact::{ensures, facts};
 use elab::build_pattern::{literal, pattern};
@@ -22,6 +23,7 @@ use elab::hir::{Impl, Import, Imported, Item, Limit, Op, Param, Recv, Struct, TP
 use elab::hir::{Block, Stmt, Text, TypeId};
 use elab::hir::{Use, Variant, Where};
 use elab::lose::{Lose, OneItem, Taken, told};
+use elab::methods::{is_method};
 use elab::name::{Fresh, Name, SELF, UNIT, WILD};
 use elab::needed::{may_go};
 use elab::show;
@@ -33,6 +35,7 @@ use surface::token::{Sym, Syntax, Tok};
 use surface::tree::{Id, Kind};
 use surface::word::{Word};
 use table::{Span, put, rows};
+use word::{is_word};
 
 // Adds the file `a` is of.
 pub fn file(cx: &mut Cx, a: &At) with Refusing, Lose {
@@ -330,7 +333,19 @@ fn builtin(cx: &mut Cx, a: &At, i: Id, b: Id) with Alloc, Panic {
     let name = a.first(cx, i);
     let given = cx.scopes.is_prelude(name);
     let (known, what) = match a.tree.kind(i) {
-        Some(Kind::Fn) => (cx.names.op(name).is_some(), "built-in function"),
+        Some(Kind::Fn) => {
+            let op = cx.names.op(name);
+            if let Some(op) = op {
+                let s = sig(op);
+                let (takes, has) = (s.params.len() + s.optional, 0usize);
+                for c in a.tree.nodes(i) { if a.tree.is(c, Kind::Param) { has += 1 } };
+                if takes != has {
+                    let text = f"`{show::name(cx, name)}` takes {takes} arguments, so its declaration has as many parameters, not {has}";
+                    refuse(cx, Rule::Builtin, a.first_at(i), &String::from_fmt(text))
+                }
+            };
+            (op.is_some(), "built-in function")
+        },
         Some(Kind::Effect) => (given, "built-in or prelude effect"),
         Some(Kind::Handler) => (given, "built-in or prelude handler"),
         _ => {
@@ -341,6 +356,29 @@ fn builtin(cx: &mut Cx, a: &At, i: Id, b: Id) with Alloc, Panic {
     if known { return };
     let text = String::from_fmt(f"`{show::name(cx, name)}` is no {what}");
     refuse(cx, Rule::Builtin, a.first_at(i), &text)
+}
+
+// Judges `m`, a method that attribute `b` says the compiler implements, of an `impl` of the type
+// written at `of`.
+fn builtin_method(cx: &mut Cx, a: &At, of: Id, m: Id, b: Id) with Alloc, Panic {
+    if !cx.scopes.module(FileId(a.file)).in_std() { return builtin(cx, a, m, b) };
+    let name = a.first(cx, m);
+    let of = a.tree.text(a.src, of).trim();
+    let head = of.split(b'<').next() ?? of;
+    let head = head.trim();
+    let given = head == b"[u8]" || !head.is_empty() && head.iter().all(|&c| is_word(c));
+    let text = if a.tree.child(m, Kind::Recv).is_none() {
+        String::from_fmt(
+            f"`{show::name(cx, name)}` takes no receiver: a built-in method's declaration takes `self`, and a path form (`Box::new`) is documented on its type",
+        )
+    } else if !given {
+        String::from_str("a built-in method is declared on a built-in type")
+    } else if !is_method(head, cx.names.text(name)) {
+        String::from_fmt(f"`{show::name(cx, name)}` is no built-in method of `{head}`")
+    } else {
+        return
+    };
+    refuse(cx, Rule::Builtin, a.first_at(m), &text)
 }
 
 // Tells what function `f` at `i` has that no test may, `t` its attribute.
@@ -853,7 +891,7 @@ fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Refusing {
     let methods: Buf<Fn> = Buf::new();
     let types: Buf<(Name, TypeId)> = Buf::new();
     let consts: Buf<Const> = Buf::new();
-    let outside = !cx.scopes.module(FileId(a.file)).in_std();
+    let (outside, first) = (!cx.scopes.module(FileId(a.file)).in_std(), true);
     for c in t.nodes(i) {
         if t.kind(c) is Some(Kind::AssocType | Kind::Const) {
             hint(cx, a, c);
@@ -861,10 +899,10 @@ fn implementation(cx: &mut Cx, a: &At, i: Id) -> Impl with Refusing {
         match t.kind(c) {
             Some(Kind::ImplMethod) if attribute(a, c, Word::Builtin).is_some() => {
                 hint(cx, a, c);
-                // The first says it for the `impl`.
-                if let (true, Some(b)) = (outside, attribute(a, c, Word::Builtin)) {
-                    builtin(cx, a, c, b);
-                    outside = false
+                // Outside std the first says it for the `impl`.
+                if let (true, Some(b)) = (first || !outside, attribute(a, c, Word::Builtin)) {
+                    builtin_method(cx, a, a.part(i, Kind::Ty), c, b);
+                    first = false
                 }
             },
             Some(Kind::ImplMethod) => {

@@ -43,14 +43,18 @@ pub enum Part: forget copy {
     Text,
     // The receiver of the method call that a surface program writes there.
     Receiver,
+    // What the call `f(…)` that a surface program writes there names.
+    Name,
 }
 
 // What a surface program writes at a place, as far as the words of a fault there differ.
 enum Form: forget copy {
     // `x.m(…)`.
     Method,
-    // `f(…)`; what Core W writes counts as one.
+    // What Core W writes, and what is no whole call.
     Call,
+    // `f(…)`.
+    Named,
     // `|x| …`.
     Closure,
     // Another expression, whose call elaboration made.
@@ -75,12 +79,14 @@ pub struct ByForm {
     pub method: Option<String>,
     pub closure: Option<String>,
     pub other: Option<String>,
+    // Of a call `f(…)`, where `f` may be a value: Core W has it for the first operand.
+    pub named: Option<String> = None,
 }
 
 impl Display for ByForm {
     fn fmt(&self) with Fmt {
         f"\u{3}{if self.at.lends { "1" } else { "0" }}{self.at.at}\u{4}{self.call}".fmt();
-        for x in [&self.method, &self.closure, &self.other] {
+        for x in [&self.method, &self.closure, &self.other, &self.named] {
             f"\u{4}".fmt();
             if let Some(x) = x { x.fmt() } else { self.call.fmt() }
         };
@@ -138,7 +144,7 @@ const DONE: u8 = 0x05;
 // The longest text of a call that is quoted whole, in characters.
 const SHOWN: usize = 60;
 
-const PARTS: [Part; 13] = [
+const PARTS: [Part; 14] = [
     Part::Whole,
     Part::Target,
     Part::Lent,
@@ -152,6 +158,7 @@ const PARTS: [Part; 13] = [
     Part::Shared,
     Part::Text,
     Part::Receiver,
+    Part::Name,
 ];
 
 impl Part {
@@ -170,6 +177,7 @@ impl Part {
             Shared => 10,
             Text => 11,
             Receiver => 12,
+            Name => 13,
         }
     }
 }
@@ -240,9 +248,9 @@ impl Quotes {
                 continue
             };
             // Where the number and each text ends.
-            let ends = [0usize; 5];
+            let ends = [0usize; 6];
             let (depth, k, from) = (0u32, 0usize, i + 1);
-            while k < 5 {
+            while k < 6 {
                 i += 1;
                 match b[i] {
                     FORMS => depth += 1,
@@ -264,6 +272,7 @@ impl Quotes {
                 Method => 2,
                 Closure => 3,
                 Other => 4,
+                Named => 5,
             };
             self.chooses(&b[ends[n - 1] + 1..ends[n]], places, sources, out)
         }
@@ -283,6 +292,7 @@ impl Quotes {
             Applied | Whole if self.surface => Some(Buf::from_slice(text)),
             Call | Text => if is_construct(text) { None } else { Some(Buf::from_slice(text)) },
             Receiver => Some(Buf::from_slice(called(text)?.0?)),
+            Name => Some(Buf::from_slice(called(text)?.1)),
             _ => None,
         }
     }
@@ -834,7 +844,7 @@ fn form_at(at: Site, places: &Places, sources: &Sources) -> Form with Panic {
     if text.starts_with(b"|") || text.starts_with(b"move") { return Form::Closure };
     match called(text) {
         Some((Some(_), _)) => Form::Method,
-        Some((None, _)) => Form::Call,
+        Some((None, _)) => Form::Named,
         None => Form::Other,
     }
 }

@@ -197,7 +197,7 @@ just bootstrap                                             # after a change to e
 - **A difference from the Rust one is a question.** docs/core.md, docs/surface.md and docs/commands.md say which of the two is right. The Rust one has been wrong.
 - **`weir build --unchecked` and `weir pack`** exist only in the self-hosted `weir`, and its `--help` leaves them out. The one builds a program without judging it, which the bootstrap does to judge its source once and not at each step. The other puts what a `weir` reads into the program: std, the runtime's objects for each machine, the C runtime for the flags that need clang, and the documents of `weir explain` and `weir doc`.
 - **Where a `weir` reads std from**: `$WEIR_ROOT`, else out of itself where it was packed, else the tree it lies in. Working on `std/` or `selfhost/rt/`, set `WEIR_ROOT` to your tree.
-- **`just by=self quick`**, `rebless` and `lint` (or `WEIR_BY=self` in your shell) do what those recipes do with `target/selfhost/weir`, and with no cargo and no clang. They name at the end what still needs the Rust crate and is not done.
+- **`just by=self quick`**, `rebless` and `lint` (or `WEIR_BY=self` in your shell) do what those recipes do with `target/selfhost/weir`, and with no cargo and no clang. They name at the end what still needs the Rust crate and is not done. `quick` builds the tree's own gate and `weir`, whose command lines the gate runs. A case known to fail is a line of tests/cases/self.known, whichever part it is of: the gate fails on a failure that is not there and on a line that passes, and `target/by-self/gate --all` tells them all.
 
 ## What `weir build` makes
 
@@ -217,7 +217,7 @@ A program that calls no function of C's is linked with nothing but the runtime i
 
 | what | who runs it | what it is for, and what takes its place |
 |---|---|---|
-| `cargo test` over the cases | `just quick`, `check`, `handoff`, `land`, `background`, CI | whether every case has the verdict its header states. `selfhost/gate.weir` judges the same cases; `just by=self quick` runs it, the other recipes do not yet |
+| `cargo test` over the cases | `just quick`, `check`, `handoff`, `land`, `background`, CI | whether every case has the verdict its header states. `selfhost/gate.weir` judges the same cases but for those of tests/cases/self.known; `just by=self quick` runs it, the other recipes do not yet |
 | the generators and mutators of programs | `just gen`, `mutate`, `mutate-set`, `model-gen-diff`, `model-frag-diff`, `fuzz`, `fuzz-smoke` | programs nobody wrote. `selfhost/fuzz.weir` makes some and no recipe runs it yet; AFL's search by coverage has nothing in its place |
 | mutants of `src/` | `just mutants`, `mutants-diff`, `mutants-owed`, `weir-mutants` | which line of the Rust checker no case holds. `selfhost/mutants.weir` asks that of the self-hosted one |
 | clippy, `just stable`, `just coverage`, `just metrics --compile`, `tests/selfhost*.rs` | `just lint`, `check`, `selfhost`, `land`, CI | the Rust crate itself, and the self-hosted parts against it: they go where it goes |

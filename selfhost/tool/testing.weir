@@ -14,14 +14,14 @@ use tool::files::{Files, exists, is_dir, join, parent};
 use tool::kept::{Kept};
 use tool::package::{site, whole};
 use tool::run::{given};
-use tool::test_around::{block, removed};
+use tool::test_around::{block, removed, unmade_tests};
 use tool::test_doc::{DocTest, doc_tests};
 use tool::test_end::{Results, TestEnd};
 use tool::test_judge::{Judged, Limits, Placement, judge};
 use tool::test_list::{Home, Test, chosen, homes, tests};
 use tool::test_native::{run_native};
-use tool::toolchain::{Entered, Interpreted, Loaded, Reads, Toolchain, lacks, tell};
-use tool::verdict::{Subject, read, vouches};
+use tool::toolchain::{Entered, Interpreted, Loaded, Reads, Toolchain, lacks, tell, unaccepted};
+use tool::verdict::{Subject, read_broken, vouches};
 
 // Runs the tests of the file, or of the package at or above the directory, that `file` names; `args`
 // is what the programs read as their arguments.
@@ -55,9 +55,22 @@ pub fn test(file: &Target, of: &TestOptions, args: &[Buf<u8>]) -> Exit with
         reads: Reads::Program,
         lib: true,
     };
-    let (l, reading) = match read(&program) {
+    let (l, reading) = match read_broken(&program) {
         Ok(r) => r,
         Err(e) => return e,
+    };
+    if l.core.is_none() {
+        unaccepted(&mut l);
+        tell(&l.found, file.layout, &l.sources);
+        let all = unmade_tests(&l, &homes(&l.sources, &l.graph));
+        let count = all.len();
+        all.retain(|t| chosen(&t.shown, &of.filter));
+        if all.is_empty() { return Exit::Diagnostics };
+        Tally::new(&all).pass_blocked(all.len());
+        print(f"{all.len()} tests: 0 passed, 0 failed, {all.len()} not run");
+        if !of.filter.is_empty() { print(f", {count - all.len()} filtered out") };
+        println("");
+        return Exit::Diagnostics
     };
     if !l.outside.is_empty() && !refuses(&l.found) {
         lacks(&l.outside);

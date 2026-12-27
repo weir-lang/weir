@@ -87,6 +87,8 @@ fn within(m: &Machine, p: Pointer, op: Str) -> At with Stepping {
 }
 
 fn writable(m: &Machine, o: ObjId, op: Str) with Stepping {
+    // A constant's array lies in its static.
+    while let Some(at) = m.mem.home(o) { o = at.obj };
     if m.mem.obj(o).is is Is::Static {
         let what = f"`{op}` requires writable storage, not a static byte string or `const`";
         violation(Monitor::Raw, what)
@@ -235,9 +237,13 @@ pub fn is_emptied(m: &mut Machine, p: Value, lo: Value, hi: Value, counted: Bool
     Panic,
     Watch,
 {
-    let (Value::Ptr(p), Value::Num(IntTy::Usize, lo), Value::Num(IntTy::Usize, hi)) = (p, lo, hi) else {
-        return false
+    // An unchecked run may count with an `Int`.
+    let number = |v: Value| match v {
+        Value::Num(IntTy::Usize, n) => Some(n),
+        Value::Int(n) => u64::try_from(n),
+        _ => None,
     };
+    let (Value::Ptr(p), Some(lo), Some(hi)) = (p, number(lo), number(hi)) else { return false };
     let n = if counted { hi +| 1 } else { hi } -| lo;
     let row = m.mem.obj(p.obj);
     if p.mark != 0 || n == 0 || row.ended.is_some() { return false };

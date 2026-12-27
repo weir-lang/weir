@@ -70,7 +70,14 @@ pub fn moved(cx: &Cx, atoms: Span<Atom>, limits: &Buf<Atom>, slot: Slot) -> Fix 
             if all { lo = spaces_before(text, lo) }
         } else {
             lo = spaces_before(text, lo);
-            if text[..lo].ends_with(b",") { lo = spaces_before(text, lo - 1) }
+            let before = text[..lo].trim_end().len();
+            if before == lo && text[..lo].ends_with(b",") {
+                lo = spaces_before(text, lo - 1)
+            } else if text[..before].ends_with(b",") {
+                // The comma ends a line above, which keeps its break.
+                let cut = edits.last().is_some_and(|e| before <= usize::from(e.at.hi));
+                if !cut { edits.push(Edit { at: at(before - 1, before), text: String::new() }) }
+            }
         };
         // One that follows another goes with it.
         if let Some(e) = edits.last_mut() && usize::from(e.at.hi) >= lo {
@@ -107,8 +114,9 @@ fn spaces_after(text: &[u8], at: usize) -> usize with Panic {
     i
 }
 
+// Where the spaces before `at` start, `at` itself where nothing else is before it on its line.
 fn spaces_before(text: &[u8], at: usize) -> usize with Panic {
     let i = at;
     while 0 < i && text[i - 1] == b' ' { i -= 1 };
-    i
+    if i == 0 || text[i - 1] == b'\n' { at } else { i }
 }
