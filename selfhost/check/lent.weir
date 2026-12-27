@@ -44,7 +44,7 @@ use check::shape::{Leaving};
 use check::say_loan::{Who};
 use check::stray;
 use check::stray::{Strays};
-use check::types::{Ty, TyId, UNIT};
+use check::types::{Region, Ty, TyId, UNIT};
 use check::web::{Dep, End, Held, How, LIVE, Path, What, inst, made, slot};
 use place::{NOWHERE};
 use table::{Span, rows};
@@ -1021,6 +1021,19 @@ pub fn kept(cx: &mut Cx, r: &mut Run, t: TyId, hs: &[Held]) -> Buf<Held> with Al
         if !some && !(r.u.web.what(h.of) is What::Backing(_) | What::Backed(_)) { continue };
         if r.u.may_hold(cx, Some(t), h.of) { out.push(*h) }
     };
+    // With a loan it has the exclusive ones that was taken through, whatever they are of (clause 14).
+    if some {
+        let through: BitSet<Dep> = BitSet::new();
+        for h in &out {
+            if let Some(l) = r.u.loan(h.of) {
+                through.union_with(&l.at.through);
+            }
+        };
+        for h in hs {
+            let excl = through.contains(h.of) && r.u.loan(h.of).is_some_and(|l| l.excl);
+            if excl && !out.contains(h) { out.push(*h) }
+        }
+    };
     out
 }
 
@@ -1436,6 +1449,10 @@ fn reads(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, e: End) with Alloc, Panic
     if r.strays.captured(cx, e.row, p.root) { r.u.holds(to, r.dep(What::Captured)) };
     let lost = is_lost(r, &hs);
     r.u.add(to, &hs);
+    // A copy of a value that has a borrow taken through its own `&mut` has it so too.
+    if origin::is_local(p.root) && p.steps.len == 0 && cx.has_mut(t) {
+        r.u.knots_to(r.dep(slot(p.root)), to)
+    };
     if lost || r.is_operand(v) { return };
     // Every copy of a handle reaches what the others do, by no `&mut` of its own (W-Type clause 15).
     if cx.ty(t) is Ty::Borrow(_, _) | Ty::Ptr(_, _) | Ty::Ref(_, _) | Ty::Gen(_, _) { return };
@@ -1598,6 +1615,13 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             r.u.add(root, &hs)
         };
         return
+    };
+    // What it has of the state of an instance it has until it is assigned (R-Loan clause 7).
+    if p.root != SELF {
+        let had = r.u.of(root);
+        for d in &s.base { if d != root { had.extend_from_slice(&r.u.of(d)) } };
+        had.retain(|h| h.end != LIVE && r.u.web.end_of(h.end).how is How::Entered | How::Asked(_));
+        if !had.is_empty() { used(cx, r, Who::Local(p.root), &had, at) }
     };
     let keep = r.u.exclusive(&s.through);
     keep.union_with(&r.u.holders(cx, t));
@@ -1812,5 +1836,29 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
             into.insert(d);
         }
     };
+    if !gained.is_empty() {
+        into.union_with(&past_handle(cx, r, of.mutex));
+    };
     lands(cx, r, &into, None, &gained)
+}
+
+// The locals that lead to what lies past the handles of `v`, a borrow: those of its region, the region's
+// owner among them, since no name says which node of it is meant.
+fn past_handle(cx: &mut Cx, r: &mut Run, v: ValId) -> BitSet<Dep> with Alloc, Panic {
+    let out: BitSet<Dep> = BitSet::new();
+    let homes: Buf<Region> = Buf::new();
+    for &h in &origin::handles_of(cx, v) {
+        if let Ref(home, _) | Gen(home, _) = cx.ty(h) { homes.push(home) }
+    };
+    if homes.is_empty() { return out };
+    for l in 0..cx.locals.len() {
+        let x = cx.locals[l];
+        let all: Buf<Region> = Buf::new();
+        if let Some(home) = x.region { all.push(home) };
+        cx.types.regions(x.ty, &mut all);
+        if all.iter().any(|a| homes.contains(a)) {
+            out.insert(r.dep(slot(LocalId(number(l)))));
+        }
+    };
+    out
 }

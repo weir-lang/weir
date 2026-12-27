@@ -25,24 +25,27 @@ pub struct Ending: forget copy {
     local: Name,
     // What the value owns; `None` where its type is not known.
     owns: Option<Owns>,
+    // Whether it is a box of code.
+    code: Bool,
 }
 
 // Notes what `d` destroys: its glue and its storage's `Free` take capabilities it need not name.
 pub fn ends(cx: &mut Cx, d: &DestroyExpr) with Alloc, Panic {
     let local = cx.names.of(d.var.as_bytes());
-    let owns = if let Some(Bound::Local(l)) = cx.lookup(local) {
-        owned(cx, cx.local_of(l).ty)
-    } else {
-        None
+    let (owns, code): (Option<Owns>, Bool) = (None, false);
+    if let Some(Bound::Local(l)) = cx.lookup(local) {
+        let t = cx.local_of(l).ty;
+        owns = owned(cx, t);
+        code = cx.ty(t) is Ty::Dyn(_, _, _, _)
     };
     let unit = cx.here.unit;
-    cx.endings.push(Ending { unit, local, owns })
+    cx.endings.push(Ending { unit, local, owns, code })
 }
 
 // Notes the same of a `destroy_raw` of a slot of type `t`, called by `callee`.
 pub fn slot_ends(cx: &mut Cx, callee: Name, t: TyId) with Alloc, Panic {
     let (unit, owns) = (cx.here.unit, owned(cx, t));
-    cx.endings.push(Ending { unit, local: callee, owns })
+    cx.endings.push(Ending { unit, local: callee, owns, code: false })
 }
 
 impl Renumber for Ending {
@@ -193,7 +196,18 @@ fn judge(
         // One of no declared effect is W-Name's.
         let Some(e) = bounds.effects[i] else { continue };
         if uses.named.contains(&c.name) || bounds.inside.contains(&c.name) { continue };
-        if taken(cx, u.name, c.name, e, uses, unnamed) || needed(cx, u, i, e, uses) { continue };
+        // Of those that would serve, what nothing names is the last's.
+        let after: Buf<EffectId> = Buf::new();
+        for j in i + 1..written.len() {
+            let same = match (&written[i].region, &written[j].region) {
+                (Some(r), Some(s)) => r.as_bytes() == s.as_bytes(),
+                (None, None) => true,
+                _ => false,
+            };
+            if same && let Some(x) = bounds.effects[j] { after.push(x) }
+        };
+        if taken(cx, u, c.name, e, &after, bounds, uses, unnamed) { continue };
+        if needed(cx, u, i, e, uses) { continue };
         tells(Rule::UnusedCap, c.line, || {
             let (who, w) = (named(cx, u), &written[i]);
             let of = String::from_fmt(&w.effect);
@@ -211,20 +225,44 @@ fn named(cx: &Cx, u: Owner) -> String with Alloc, Panic {
     show::whom(cx, if u.handler.is_some() { Whom::Handler(u.name) } else { Whom::Item(u.name) })
 }
 
-// Whether the code of unit `n` may take its capability `c`, of `e`, which it does not name (clause 2).
-fn taken(cx: &Cx, n: Name, c: Name, e: EffectId, uses: &Uses, unnamed: &Unnamed) -> Bool with
-    Panic,
-{
-    let frees = if let Some(f) = unnamed.free { cx.prog.includes(e, f) } else { false };
-    let glue = serves(cx, e, &unnamed.glue);
+// Whether the code of `u` may take its capability `c`, of `e`, which it does not name (clause 2); those
+// declared after it are of `after`.
+fn taken(
+    cx: &Cx,
+    u: Owner,
+    c: Name,
+    e: EffectId,
+    after: &Buf<EffectId>,
+    bounds: &Bounds,
+    uses: &Uses,
+    unnamed: &Unnamed,
+) -> Bool with Panic {
+    let n = u.name;
     if uses.unboxes && cx.opened.contains(&(n, c)) { return true };
     if uses.guards && serves(cx, e, &unnamed.guards) { return true };
-    for &x in &uses.ended {
+    let caps = rows(&cx.prog.caps, u.caps);
+    for (x, by) in &uses.ended {
+        let x = *x;
+        // One that the `destroy` names comes first, and then the last declared.
+        let is_last = |w: EffectId| -> Bool {
+            cx.prog.includes(e, w) && !after.iter().any(|&y| cx.prog.includes(y, w))
+        };
+        let is_named = |w: EffectId| -> Bool {
+            (0usize..caps.len()).iter().any(
+                |i| by.contains(&caps[i].name)
+                    && bounds.effects[i].is_some_and(|y| cx.prog.includes(y, w)),
+            )
+        };
+        let last = if let Some(f) = unnamed.free { is_last(f) } else { false };
+        let frees = last && !unnamed.free.is_some_and(|f| is_named(f));
+        let glue = unnamed.glue.iter().any(|&w| is_last(w) && !is_named(w));
         let met = false;
         for d in &cx.endings {
             if d.unit != n || d.local != x { continue };
             met = true;
             let Some(o) = d.owns else { return frees || glue };
+            // Only the root's capabilities are known to serve what a box of code frees.
+            if d.code && last && u.name != name::MAIN { return true };
             if frees && o.any(Owns::FREED) || glue && o.any(Owns::RUNS) { return true }
         };
         // In a form that was not judged.
@@ -309,7 +347,7 @@ struct Uses {
     hidden: Buf<Name>,
     hole: Bool,
     // The locals it destroys.
-    ended: Buf<Name>,
+    ended: Buf<(Name, Buf<Name>)>,
     // Whether a canonical guard's consumer, or an `unbox`, finds its capabilities in scope.
     guards: Bool,
     unboxes: Bool,
@@ -405,7 +443,7 @@ impl Uses {
                 let f = ns.of(c.callee.as_bytes());
                 self.unboxes |= ns.op(f) is Some(builtin::Op::Unbox);
                 if ns.op(f) is Some(builtin::Op::Raw(builtin::Raw::DestroyRaw)) {
-                    self.ended.push(f)
+                    self.ended.push((f, Buf::new()))
                 };
                 self.args(ns, &c.caps);
                 self.exprs(ns, &c.args, in_)
@@ -430,8 +468,16 @@ impl Uses {
             },
             Expr::Activate(a) => self.block(ns, &a.body, in_),
             Expr::Destroy(d) => {
-                self.ended.push(ns.of(d.var.as_bytes()));
-                if let Some(cs) = &d.caps { self.args(ns, cs) }
+                let by: Buf<Name> = Buf::new();
+                if let Some(cs) = &d.caps {
+                    self.args(ns, cs);
+                    for c in cs {
+                        let CapArg::Name(n, _) = c else { continue };
+                        let n = ns.of(n.as_bytes());
+                        if !self.hidden.contains(&n) { by.push(n) }
+                    }
+                };
+                self.ended.push((ns.of(d.var.as_bytes()), by))
             },
             Expr::Loop(l) => self.block(ns, &l.body, in_),
             Expr::For(f) => {

@@ -690,6 +690,12 @@ impl Judge {
         if p.runs is Runs::Resume { self.resumed(cx, u, p) };
         // One given less than it asks is told of that where its `with` is (R-Bound).
         if let Runs::Finally(h, caps, _) = p.runs && self.lacks(cx, u, h, caps) { return };
+        // So is one whose own code holds what a move of its body would take along.
+        if let Runs::Finally(h, _, _) = p.runs {
+            let (again, _) = self.reran(u, p);
+            let cleans = again.iter().any(|q| q.cleans);
+            if !again.is_empty() && !self.pinned(cx, h, cleans).is_empty() { return }
+        };
         let movers = self.movers(cx, u, p);
         let from = self.roots(cx, u, p).iter().map(|c| c.0).max();
         // No bound rules out a move that something else makes too (R-Bound clause 9).
@@ -1406,7 +1412,36 @@ impl Judge {
                 if from <= q.row && q.row < to { out.extend_from_slice(&self.roots(cx, u, q)) }
             }
         };
+        let (again, of) = self.reran(u, p);
+        for &q in &again { for &c in &self.roots(cx, u, q) { if c.0 < of { out.push(c) } } };
         out
+    }
+
+    // The points of the body that the `finally` which runs at `p` may resume, and the capability of its
+    // `with`.
+    fn reran(&self, u: usize, p: Point) -> (Buf<Point>, u32) with Alloc, Panic {
+        let out: Buf<Point> = Buf::new();
+        let Runs::Finally(h, _, _) = p.runs else { return (out, 0) };
+        let v = self.f.finally_of(h) ?? return (out, 0);
+        if !self.m.points[v].iter().any(|q| q.runs is Runs::Resume) { return (out, 0) };
+        // One around it is over later.
+        let around = Buf::from_slice(rows(&self.m.by, p.withs));
+        let last: Option<CapId> = None;
+        for &q in &self.m.points[u] {
+            if p.row <= q.row { continue };
+            for &w in rows(&self.m.by, q.withs) {
+                let By::Installed(g, c, _) = w else { continue };
+                if g == h && !around.iter().any(|x| is_one(*x, w)) { last = Some(c) }
+            }
+        };
+        let c = last ?? return (out, 0);
+        for &q in &self.m.points[u] {
+            let there = rows(&self.m.by, q.withs).iter().any(
+                |w| is_one(*w, By::Installed(h, c, false)),
+            );
+            if q.row < p.row && there { out.push(q) }
+        };
+        (out, c.0)
     }
 
     // Whether an op of `b`, or of those its clauses are given, that suspends its caller takes or
@@ -1742,6 +1777,12 @@ impl Judge {
             for &m in &self.sums[*v].movers {
                 for &m in &self.mover(cx, u, m, caps, args) { add(&mut out, m) }
             }
+        };
+        // What the body does past where it was suspended its `finally` does.
+        let (again, of) = self.reran(u, p);
+        for &q in &again {
+            if !self.roots(cx, u, q).iter().any(|c| c.0 < of) { continue };
+            for &m in &self.movers(cx, u, q) { add(&mut out, m) }
         };
         out
     }

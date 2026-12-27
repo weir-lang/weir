@@ -97,6 +97,10 @@ fn charged(cx: &mut Cx, f: &Follow, x: &Extent, a: Act) -> Buf<EffectId> with Al
         if free || b is By::Token(_, _) { continue };
         if let Some(e) = f.effect_by(cx, x.unit, b) { charges(cx, e, &mut out) }
     };
+    // So is one that a box's or a count's end gives its block back to.
+    if let Did::Frees(b) = a.did && x.open && !is_inside(x, b) && !(b is By::Token(_, _)) {
+        if let Some(e) = f.effect_by(cx, x.unit, b) { charges(cx, e, &mut out) }
+    };
     for e in &f.entries(cx, a) {
         if !e.held || !e.seen { continue };
         if !f.carries(cx, x.unit, e.on, x.alone).is_charged() { continue };
@@ -120,7 +124,8 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
                 f.clause_of(cx, h, e.1).is_some_and(|u| f.is_unending(u))
             });
         if runs_on { atoms.push(Atom::Ground(GroundAtom::Diverge)) };
-        for &e in &charged(cx, f, x, a) { atoms.push(Atom::Effect(e)) };
+        let given = charged(cx, f, x, a);
+        for &e in &given { atoms.push(Atom::Effect(e)) };
         if x.open && gives_back(cx, f, x.unit, a) {
             let e = cx.effect_named(name::FREE).expect("the prelude declares `Free`");
             atoms.push(Atom::Effect(e))
@@ -134,8 +139,9 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
         };
         for &m in &atoms {
             // One it is given, by every op it may hand on.
-            let fits = match (a.did, m) {
-                (Did::Install(_, _, _) | Did::Call(_, _), Atom::Effect(e)) => admits_all(cx, l, e),
+            let fits = match m {
+                Atom::Effect(e) if (a.did is Did::Install(_, _, _) | Did::Call(_, _))
+                    || given.contains(&e) => admits_all(cx, l, e),
                 _ => admits(cx, l, m),
             };
             if fits || met.contains(&m) { continue };
