@@ -4,11 +4,11 @@ use super::BodyLowerer;
 use crate::surface::SRule;
 use crate::surface::lower::ity::{IRegion, ITy};
 use crate::surface::read::ast;
-use crate::syntax::{HOME, RootEffect};
 use crate::syntax::{
     AtomicOp, Builtin, CapArg, ConvertOp, Expr, ExprKind, FloatOp, FloatTy, GenOp, IntTy, Kind,
     Mutability, RegionClass, SigTy, SlotOp, Span,
 };
+use crate::syntax::{HOME, RootEffect};
 
 /// The prelude's `Ordering`, an atomic operation's memory order.
 fn ordering_ty() -> ITy {

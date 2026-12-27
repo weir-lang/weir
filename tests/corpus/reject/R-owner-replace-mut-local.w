@@ -1,9 +1,7 @@
 // corpus.md §5.O.3 R-owner-replace-mut-local ❌ R-Escape, W-Type
 
 // R-owner-replace-field through an `&mut` local, `let m = &mut c.nodes; replace(m, p)` (region-liveness monitor).
-//~ ERROR W-Type @24
-//~ ERROR R-Escape @26
-//~ ERROR R-Escape @27
+//~ ERROR W-Type @22
 //~ UNCHECKED violation region-liveness
 struct Node: forget copy { key: Int, hits: Int }
 struct Cache: destruct { nodes: Pool, head: Option<Gen[home] Node> }

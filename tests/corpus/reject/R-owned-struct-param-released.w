@@ -1,4 +1,8 @@
 // corpus.md §5.K.4 R-owned-struct-param-released ❌ R-Escape: a function handed a struct owning its home, bare, in the ambient region or in an `Option`, reads a node through a `Ref` it took out first, after the struct is gone
+//~ ERROR R-Escape @9
+//~ ERROR R-Escape @10
+//~ ERROR R-Escape @11
+//~ ERROR R-Escape @12
 // The parameter bound no region, so the function took the home for its caller's, which outlives it (R-Home clause 13; hole 16801).
 struct P: forget copy { x: Int }
 struct WA: forget { r: Ref[home] P, a: Arena }

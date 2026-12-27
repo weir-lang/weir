@@ -1,4 +1,7 @@
 // corpus.md §5.K.4 R-owned-struct-crossed-alias ❌ R-Escape: a `Ref`, a borrow of a node and a borrow stored in a node, each kept from before a struct owning its home crossed, used once the struct or what the node borrows is gone
+//~ ERROR R-Escape @10
+//~ ERROR R-Escape @11
+//~ ERROR R-Escape @12
 // The struct takes its region along (clause 15); what names the region beside it still depends on the region's binder.
 struct P: forget copy { x: Int, q: &Int }
 struct WA: forget { r: Ref[home] P, a: Arena }

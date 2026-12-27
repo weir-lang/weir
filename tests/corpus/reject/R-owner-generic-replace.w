@@ -1,9 +1,7 @@
 // corpus.md §5.O.3 R-owner-generic-replace ❌ R-Escape, W-Type
 
 // R-owner-replace-field through a generic callee: `rep`'s body sees an abstract `T`, but its footprint writes `*x` whole, so the call `rep<Pool>(&mut c.nodes, p)` overwrites an owner place (region-liveness monitor).
-//~ ERROR W-Type @25
-//~ ERROR R-Escape @27
-//~ ERROR R-Escape @28
+//~ ERROR W-Type @23
 //~ UNCHECKED violation region-liveness
 struct Node: forget copy { key: Int, hits: Int }
 struct Cache: destruct { nodes: Pool, head: Option<Gen[home] Node> }

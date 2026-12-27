@@ -356,6 +356,7 @@ holes! { |o, d|
     release_list_views 370 [Type, GenCheck] (o);
     owner_field_order 65 [Owner, Escape] (o);
     activate_owned_struct 30 [Home, Name] (o);
+    owned_struct_crosses 30 [Escape] (o);
     generic_field_after_owner 110 [Owner, Escape] (o);
     self_field_after_release 30 [Escape] (o);
     generic_local_after_release 30 [Escape] (o);
@@ -7572,6 +7573,61 @@ impl<S: Source> Gen<S> {
                 "{{ {made} let {wv} = {lit}; match {wv} {{ {w}({b2}, {o2}) => {{ with {o2} {{ destroy[{o2}.free] {b2} }}; destroy {o2} }} }} }};"
             ),
         });
+    }
+
+    /// A struct owning its home (R-Home clause 15), taken by value: the function reads a node
+    /// through a `Ref` it took out first, after the struct or the `Option` holding it is gone
+    /// (`region-liveness`, hole 16801: the parameter bound no region), or the struct first goes
+    /// through a generic call, a wrapper or an array (R-Escape clause 15, decision 16800). The
+    /// neighbours read before the end.
+    fn owned_struct_crosses(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.root_cap(CapK::Alloc) else {
+            return;
+        };
+        let (p, w, f) = (self.fresh("Pcr"), self.fresh("Wcr"), self.fresh("fcr"));
+        self.items
+            .push(format!("struct {p}: forget copy {{ x: Int }}"));
+        self.items.push(format!(
+            "struct {w}: forget {{ r: Ref[home] {p}, a: Arena }}"
+        ));
+        let form = self.rng.below(7);
+        let i = self.fresh("idcr");
+        if form > 2 {
+            self.items.push(format!("fn {i}<T>(x: T) -> T {{ x }}"));
+        }
+        let end = match form {
+            0 => "destroy w".to_string(),
+            1 => "destroy o".to_string(),
+            2 => format!("let o = Some<{w}[r]>(w); destroy o"),
+            3 => format!("let v = {i}<{w}[r]>(w); destroy v"),
+            4 => format!("let v = {i}<{w}[r]>({i}<{w}[r]>(w)); destroy v"),
+            5 => format!("let v = {i}<Option<{w}[r]>>(Some<{w}[r]>(w)); destroy v"),
+            _ => format!("let v = [{i}<{w}[r]>(w)]; destroy v"),
+        };
+        let (param, take) = match form {
+            1 => (
+                format!("o: Option<{w}[r]>"),
+                "let z = match &o { Some(w) => w.r, None => loop {} };",
+            ),
+            _ => (format!("w: {w}[r]"), "let z = w.r;"),
+        };
+        let read = match self.chance(0.6) {
+            true => format!("{end}; (*z).x"),
+            false => format!("let n = (*z).x; {end}; n"),
+        };
+        self.items.push(format!(
+            "fn {f}<r: region>({param}) -> Int {{ {take} {read} }}"
+        ));
+        let [a, h] = ["acr", "hcr"].map(|s| self.fresh(s));
+        let v = self.simple_int().code;
+        let made = format!("{w} {{ r: {h}, a: {a} }}");
+        let arg = match form {
+            1 => format!("Some<{w}[{a}]>({made})"),
+            _ => made,
+        };
+        out.push(format!(
+            "{{ let {a} = arena[{al}](); let {h} = alloc_ref({a}, {p} {{ x: {v} }}); let n = {f}({arg}); () }};"
+        ));
     }
 
     /// A generic function hands its `T` parameter to code it does not see: a `Consume<T>`
