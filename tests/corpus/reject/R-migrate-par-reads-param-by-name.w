@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 R-migrate-par-reads-param-by-name ❌ R-Migrate: a clause's `par` reads what its parameter borrows by another name
-// What the branches reach of a parameter is asked of the perform's operand. (decision 16719).
+// What the branches reach of a parameter is asked of the perform's operand (decision 16719).
 //~ ERROR R-Migrate @8
 //~ UNCHECKED violation migration
 struct A: forget affine { v: Int }

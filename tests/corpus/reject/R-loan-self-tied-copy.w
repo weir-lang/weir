@@ -1,5 +1,5 @@
-// corpus.md §5.K.207 R-loan-self-tied-copy ❌ R-Loan: a copy of a struct that holds an `&mut` and a borrow of what that leads to is handed on
-// `take(s)` writes through `v.w`, which ends what `v.p` borrows. (decision 16716).
+// corpus.md §5.K.207 R-loan-self-tied-copy ❌ R-Loan, R-Escape: a copy of a struct that holds an `&mut` and a borrow of what that leads to is handed on
+// `take(s)` writes through `v.w`, which ends what `v.p` borrows (decision 16716).
 //~ ERROR R-Escape @14
 //~ ERROR R-Loan @14
 //~ UNCHECKED violation shape

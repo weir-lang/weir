@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 A-canon-clause-unpinned-bound ✅ a canonical handler whose capability is bound `unpinned` serves its trait
-// What a clause of the trait's row runs is judged where it is installed. (decision 16724).
+// What a clause of the trait's row runs is judged where it is installed (decision 16724).
 //~ OUTCOME value 5
 effect Get<T = Int> { tail op get() -> T; }
 effect Show<Self_> { tail op show(x: &Self_) -> Int row { Get }; }

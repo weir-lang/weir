@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 A-loan-op-given-own-field ✅ a clause lends its own field to an op of an instance it is given, and enters that instance again
-// No clause keeps a borrow of its own state where its perform site lends it a place (R-HandOut clause 4). (decision 16727).
+// No clause keeps a borrow of its own state where its perform site lends it a place (R-HandOut clause 4) (decision 16727).
 //~ OUTCOME value 2
 struct R: forget copy { r: &Int, n: Int }
 effect E { tail op o0() -> Int; tail op o1(x: &mut &Int) -> Int; }

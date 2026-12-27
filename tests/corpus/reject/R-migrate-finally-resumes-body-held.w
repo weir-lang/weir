@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 R-migrate-finally-resumes-body-held ❌ R-Migrate: a `finally` resumes the body, which suspends under a migrating handler while the `with`'s value waits
-// What the body does past the point it was suspended at its handler's `finally` does. (decision 16720).
+// What the body does past the point it was suspended at its handler's `finally` does (decision 16720).
 //~ ERROR R-Migrate @11
 //~ UNCHECKED violation migration
 effect Park { once op park() -> Unit; }

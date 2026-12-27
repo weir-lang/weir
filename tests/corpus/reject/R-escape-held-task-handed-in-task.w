@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 R-escape-held-task-handed-in-task ❌ R-Escape: a task hands an outer executor a task that borrows what was bound inside that executor's `with`
-// A closure that hands on a task is told of what the task holds where it does: nothing bound since the executor. (decision 16722).
+// A closure that hands on a task is told of what the task holds where it does: nothing bound since the executor (decision 16722).
 //~ ERROR R-Escape @13
 //~ UNCHECKED violation cont-capture
 effect Exec { tail op spawn(f: held fn() -> Unit) -> Unit; once op wait() -> Unit; }

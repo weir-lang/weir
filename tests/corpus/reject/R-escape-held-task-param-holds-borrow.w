@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 R-escape-held-task-param-holds-borrow ❌ R-Escape: a task handed to a capability parameter captures a parameter that holds a borrow in a field
-// No bound can name what lies behind such a parameter. (decision 16722).
+// No bound can name what lies behind such a parameter (decision 16722).
 //~ ERROR R-Escape @13
 //~ UNCHECKED violation cont-capture
 effect Exec { tail op spawn(f: held fn() -> Unit) -> Unit; once op wait() -> Unit; }

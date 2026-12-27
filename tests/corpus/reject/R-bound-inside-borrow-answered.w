@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 R-bound-inside-borrow-answered ❌ R-Bound: as R-bound-inside-borrow-by-name, the borrow being a call's answer
-// A call answers with a borrow of what its signature lends. (decision 16721).
+// A call answers with a borrow of what its signature lends (decision 16721).
 //~ ERROR R-Bound @14
 //~ UNCHECKED violation cont-capture
 effect Exec { tail op spawn(f: held fn() -> Unit) -> Unit; once op wait() -> Unit; }

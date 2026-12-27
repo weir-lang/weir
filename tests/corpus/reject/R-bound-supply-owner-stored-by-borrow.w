@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 R-bound-supply-owner-stored-by-borrow ❌ R-BoundSupply: an arena stored in a region by a borrow of the region's owner is released with it, in a `within` block that excludes what its backing does
-// An owner is given values by any borrow of it. (decision 16718).
+// An owner is given values by any borrow of it (decision 16718).
 //~ ERROR R-BoundSupply @12
 extern "C" fn poke(a: Int) -> Int { a }
 handler Bk[up: Alloc] for Alloc region up {

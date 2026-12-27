@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 R-bound-inside-borrow-by-name ❌ R-Bound: a borrow handed to a function that spawns a task on it is a local that borrows what ends before the executor
-// `z` ends when what it borrows does, so `start`'s `inside(l)` asks where `b` is. (decision 16721).
+// `z` ends when what it borrows does, so `start`'s `inside(l)` asks where `b` is (decision 16721).
 //~ ERROR R-Bound @13
 //~ UNCHECKED violation cont-capture
 effect Exec { tail op spawn(f: held fn() -> Unit) -> Unit; once op wait() -> Unit; }

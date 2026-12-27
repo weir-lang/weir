@@ -1,5 +1,5 @@
 // corpus.md §5.K.207 R-noreentry-callback-by-other-name ❌ R-NoReentry: a callback parameter bound to another name enters, where a clause calls it, the instance it is handed to
-// `z` is `j`, whose caller is told of what it may enter. (decision 16715).
+// `z` is `j`, whose caller is told of what it may enter (decision 16715).
 //~ ERROR R-NoReentry @9
 //~ UNCHECKED violation receiver-loan
 effect P { tail op p(f: fn() -> Int) -> Int; tail op q() -> Int; }
