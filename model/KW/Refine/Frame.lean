@@ -585,6 +585,9 @@ theorem fr_performDeps (p ci op od r ts hs oss ls l) : Fr (performDeps p ci op o
 fr_register fr_performDeps
 theorem fr_loanResult (b t os l) : Fr (loanResult b t os l) := by unfold loanResult; fr_tac
 fr_register fr_loanResult
+theorem fr_keptOperands (p as ts oss t os l) : Fr (keptOperands p as ts oss t os l) := by
+  unfold keptOperands; fr_tac
+fr_register fr_keptOperands
 
 theorem fr_get_bind {α} {f : St → M α} (h : ∀ s, Keeps s ((f s).run s).2) : Fr (get >>= f) := h
 

@@ -39,6 +39,18 @@ pub struct Records {
     alloc_rows: Layered<ItemId, EditFix>,
     /// What each named row written in a `with` row stands for, by its file and where it starts.
     row_uses: Layered<(FileId, u32), RowUse>,
+    /// Each function an impl's method with type parameters is, by Core W name, with what its
+    /// trait says of it.
+    trait_methods: Layered<String, TraitMethod>,
+}
+
+/// What the trait of an impl's method with type parameters, no op of it, says of the method.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraitMethod {
+    /// The trait's effect.
+    pub of: String,
+    /// The effects its row there names itself.
+    pub row: Vec<String>,
 }
 
 /// A named row written in a `with` row.
@@ -77,6 +89,7 @@ impl Records {
             panic_rows: self.panic_rows.freeze(),
             alloc_rows: self.alloc_rows.freeze(),
             row_uses: self.row_uses.freeze(),
+            trait_methods: self.trait_methods.freeze(),
         }
     }
 }
@@ -150,6 +163,11 @@ impl Records {
     /// The named row written at `at` in a `with` row is `u`.
     pub fn row_use(&mut self, at: Span, u: RowUse) {
         self.row_uses.insert((at.file, at.lo), u);
+    }
+
+    /// The function `core` is an impl's method of trait `of`, whose row there names `row`.
+    pub fn trait_method(&mut self, core: String, of: String, row: Vec<String>) {
+        self.trait_methods.insert(core, TraitMethod { of, row });
     }
 
     /// Where an attribute is inserted in surface `handler` item `core`.
@@ -276,6 +294,9 @@ impl Records {
                 .collect(),
             row_uses: (self.row_uses.iter())
                 .map(|(at, u)| (*at, u.clone()))
+                .collect(),
+            trait_methods: (self.trait_methods.iter())
+                .map(|(f, m)| (f.clone(), m.clone()))
                 .collect(),
         }
     }

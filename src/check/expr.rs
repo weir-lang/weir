@@ -952,6 +952,10 @@ impl<'p> Checker<'p> {
                         .is_some_and(|u| u.reserved);
                 if !variant && !reserved_view && self.carries_borrow(&info.ty) {
                     self.result_loan(ctx, flow, (e, &info.ty, lent), &mut info.origins);
+                    // A built-in's operand took its loan where it was written.
+                    if Builtin::from_name(callee).is_none() {
+                        self.kept_operands(ctx, flow, (e, args), &info);
+                    }
                 }
                 info
             }
@@ -959,6 +963,7 @@ impl<'p> Checker<'p> {
                 let mut info = self.check_perform(ctx, flow, (cap, op, e.id), args, span);
                 if self.carries_borrow(&info.ty) {
                     self.result_loan(ctx, flow, (e, &info.ty, None), &mut info.origins);
+                    self.kept_operands(ctx, flow, (e, args), &info);
                 }
                 info
             }

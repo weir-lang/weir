@@ -161,7 +161,7 @@ theorem nstK_perform (hA : NStA p n) :
   rotate_left
   · exact qs_bind (fr_err _ _) (fun _ => by fr_tac) (qs_err hm)
   have hprog : Check.usesMut s.prog = false := hw.prog ▸ hw.mutFree.prog
-  simp only [Check.opsFooting_free hprog, pure_bind]
+  simp only [Check.opsFooting_free hprog, Check.keptOperands_free hprog, pure_bind]
   exact qs_bind' (by fr_tac) (fun _ => by fr_tac)
     (qs_mono (hA _ args _ l s hp hd' hin' hA' hw hq (hgs.subL rfl (by gpart) (by gpart)))
       fun _ _ hnx _ _ => nst_const hnx)
@@ -193,7 +193,7 @@ theorem nstK_call (hA : NStA p n) :
     fun ok s1 ⟨hs1, hok, _, _⟩ _ _ => ?_)
   subst hs1 hok
   have hprog : Check.usesMut s1.prog = false := hw.prog ▸ hw.mutFree.prog
-  simp only [Check.callFooting_free hprog, Check.callInst_free hprog, CTy.subst_nil, pure_bind]
+  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callInst_free hprog, CTy.subst_nil, pure_bind]
   exact qs_bind' (by fr_tac) (fun _ => by fr_tac)
     (qs_mono (hA _ args _ l _ hp hd' hin' hA' hw hq (hgs.subL rfl (by gpart) (by gpart)))
       fun _ _ hnx _ _ => nst_const hnx)

@@ -1078,6 +1078,44 @@ impl<'p> Checker<'p> {
         true
     }
 
+    /// The region `_` is of code with type parameters `tparams`, instantiated at `targs`, that
+    /// is given no capability serving it: it installs no canonical handler that allocates there
+    /// (R-Canon clause 8), so its `canon` bounds hold where they hold in any one region. That is
+    /// a region its arguments name, where this code's `_` (`None`) meets a bound in none.
+    fn unsupplied_region(
+        &self,
+        ctx: &Ctx,
+        tparams: &[TypeParam],
+        targs: &[(Ty, Span)],
+    ) -> Option<String> {
+        if TypeParam::types(tparams).all(|tp| tp.bound.canon.is_empty()) {
+            return None;
+        }
+        let args: Vec<Ty> = (targs.iter())
+            .map(|(t, _)| self.resolve_regions(ctx, t))
+            .collect();
+        let sub = subst_for(tparams, &args);
+        let holds = |served: &str| {
+            (TypeParam::types(tparams).zip(&args)).all(|(tp, t)| {
+                !(self.bound_misses(tp, t, &sub, None, served).iter())
+                    .any(|m| m.rule() == Rule::Canon)
+            })
+        };
+        let named = std::cell::RefCell::new(BTreeSet::new());
+        for t in &args {
+            t.map_regions(&|r| {
+                named.borrow_mut().insert(r.to_string());
+                r.to_string()
+            });
+        }
+        let mut named = named.into_inner();
+        named.remove(self.ambient_reg());
+        if named.is_empty() || holds(AMBIENT) {
+            return None;
+        }
+        named.into_iter().find(|r| holds(r))
+    }
+
     /// The instantiation a call or `with` (`what`) makes of code with type parameters `tparams`
     /// and capability parameters `params`, given `got`: the type arguments checked (against
     /// what it destroys of them, `bound`), the capabilities matched at their substitution
@@ -1097,13 +1135,13 @@ impl<'p> Checker<'p> {
             (params.iter().map(|p| p.name.as_str())).zip(got).collect();
         // The callee's `_` is here the region a capability supplied for one serving it serves,
         // the root's being this code's `_` (R-Canon clause 8).
-        let serving = (params.iter().zip(got))
-            .find(|(p, _)| {
-                self.idx.carries_region(&p.effect)
-                    && p.region.as_deref().is_none_or(|r| r == AMBIENT)
-            })
-            .and_then(|(_, g)| g.sig.region.clone())
-            .unwrap_or_else(|| self.ambient_reg().to_string());
+        let serving = match (params.iter().zip(got)).find(|(p, _)| {
+            self.idx.carries_region(&p.effect) && p.region.as_deref().is_none_or(|r| r == AMBIENT)
+        }) {
+            Some((_, g)) => g.sig.region.clone(),
+            None => self.unsupplied_region(ctx, tparams, targs),
+        }
+        .unwrap_or_else(|| self.ambient_reg().to_string());
         let served = Some(serving.as_str())
             .filter(|r| *r != self.ambient_reg())
             .unwrap_or(AMBIENT);
@@ -1120,11 +1158,11 @@ impl<'p> Checker<'p> {
                     let bounded = !tp.bound.canon.is_empty() || tp.bound.reflect.is_some();
                     match bounded && !self.bound_misses(tp, t, &sub, None, served).is_empty() {
                         true => Ty::Error,
-                        false => t.clone(),
+                        false => self.resolve_regions(ctx, t),
                     }
                 })
                 .collect();
-            let uses = self.canon_uses(self.bound_installs(tparams, &held), &serving);
+            let uses = self.canon_uses(self.bound_installs(tparams, &held, &serving), &serving);
             self.canon_use_pools(Some(ctx), (&uses, &[]), &serving, span);
         }
         let reach = (ts.as_ref()).map_or_else(Reach::default, |ts| {
@@ -3869,13 +3907,33 @@ impl<'p> Checker<'p> {
     }
 
     /// Whether a result of type `ret` points at no storage a parameter of type `param` lends, by
-    /// their types: at most at what that storage holds borrows of (`eval_sig_origin_path`).
+    /// their types: at most at what that storage holds shared borrows of (`eval_sig_origin_path`).
+    /// What an `&mut` held there points to is lent through the parameter's borrow, as a reborrow
+    /// is (R-Loan clause 14), so a write through that `&mut` ends it.
     fn lends_held_only(&self, ret: &Ty, param: Option<&Ty>) -> bool {
-        match param {
-            Some(Ty::Borrow(_, lent, _)) => !self.idx.may_borrow_into(ret, lent),
-            Some(_) => true,
-            None => false,
+        let lent = match param {
+            Some(Ty::Borrow(_, lent, _)) => lent,
+            Some(_) => return true,
+            None => return false,
+        };
+        let mut seen = vec![(**lent).clone()];
+        let mut at = 0;
+        while let Some(t) = seen.get(at).cloned() {
+            if self.idx.may_borrow_into(ret, &t) {
+                return false;
+            }
+            at += 1;
+            let mut held = Vec::new();
+            self.borrow_positions(&t, &mut held);
+            for p in held {
+                if let Ty::Borrow(Mutability::Mut, to, _) = p
+                    && !seen.contains(&to)
+                {
+                    seen.push(*to);
+                }
+            }
         }
+        true
     }
 
     /// R-Home for capability `c` supplied for `p` of `unit`: the slot of `p`'s region (`_`

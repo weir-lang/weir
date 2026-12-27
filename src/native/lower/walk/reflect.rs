@@ -69,7 +69,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         if let Some(found) = made.get(&key) {
             return Ok(found.clone());
         }
-        let res = (self.cx.idx.canon_resolve(effect, args))
+        let served = (row.iter())
+            .find_map(|(cid, _)| cid.region())
+            .unwrap_or_else(|| AMBIENT.into());
+        let res = (self.cx.idx.canon_resolve(effect, args, &served))
             .ok_or_else(|| outside(format_args!("no `canon {}` resolves", eff()), span))?;
         // R-Canon clauses 1 and 2 leave `h` no fields, no `finally` and only `tail` or
         // `fallible` clauses, none of which drives: its frame holds its capabilities only.
@@ -125,19 +128,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         // the region its row serves and matches any other region aside (R-Canon clause 8), so
         // `H`'s own arguments may name a `_` the performer would read as its ambient region.
         let eff_args: Vec<Ty> = args.iter().map(Ty::erase_regions).collect();
-        // Each region the declaration writes is the one its row serves (clause 8), and one the
-        // installation wrote is itself: what its clauses' glue frees in.
-        let served =
-            (cap_param_regions(&h.caps, &cap_ids)).find_map(|(s, r)| (s == AMBIENT).then_some(r));
-        let targs = match served {
-            Some(r) => (res.targs.iter())
-                .map(|t| t.subst_region(AMBIENT, &r))
-                .collect(),
-            None => res.targs,
-        };
         let inst = HandlerInst {
             handler: h.name.clone(),
-            targs,
+            arena_regs: self.arena_regs(&res.targs),
+            targs: res.targs,
             effect: EffectKey::of(self.cx.idx, &h.effect, &eff_args),
             caps: cap_ids,
             pools: Vec::new(),

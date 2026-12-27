@@ -301,6 +301,8 @@ struct HandlerInst {
     /// Not erased: its clauses destroy values of these types, and a glue they instantiate binds
     /// no `_` of the clause's, so each box's region is the one the installation wrote.
     targs: Vec<Ty>,
+    /// The installer's regions `targs` names that their owner frees (`CallSpec::arena_regs`).
+    arena_regs: Vec<String>,
     effect: EffectKey,
     caps: Vec<CapId>,
     /// Which of its handler's `state_pools` the installation holds a pool of, whose address its
@@ -2013,10 +2015,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             let lid = fb.add_param(MirTy::Ptr);
             fb.pool_places.insert(preg, Place::deref(lid, MirTy::Pool));
         }
-        for areg in spec.arena_regs {
-            let free = (CapId::ArenaFree(areg.clone()), Operand::NullPtr);
-            fb.extra_free_caps.entry(areg).or_insert(free);
-        }
+        fb.bind_arena_regs(spec.arena_regs);
         let first = fb.params.len();
         for (i, p) in f.params.iter().enumerate() {
             let pty = fb.subst_ty(&p.ty);
@@ -2573,6 +2572,7 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
             self.intern(HandlerInst {
                 handler: link.name.clone(),
                 targs: Vec::new(),
+                arena_regs: Vec::new(),
                 effect: EffectKey::of(idx, &link.effect, &[]),
                 caps,
                 pools: Vec::new(),

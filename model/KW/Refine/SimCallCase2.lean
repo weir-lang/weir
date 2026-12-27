@@ -42,7 +42,7 @@ theorem ctlK_perform {p : Program} {n : Nat} (hA : CtlA p n) (hB : CtlB p n) :
   rotate_left
   · exact qs_bind (fr_err _ _) (fun _ => by fr_tac) (qs_err hm)
   have hprog : Check.usesMut s.prog = false := hw.prog ▸ hw.mutFree.prog
-  simp only [Check.opsFooting_free hprog, Check.performOperands_free hprog, Check.performDeps_free hprog, Check.performTy_free hprog, Check.entryEnds_free hprog, pure_bind]
+  simp only [Check.opsFooting_free hprog, Check.keptOperands_free hprog, Check.performOperands_free hprog, Check.performDeps_free hprog, Check.performTy_free hprog, Check.entryEnds_free hprog, pure_bind]
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (hA _ args _ l s hin' hw
     (hgs.subL rfl (by gpart) (by gpart)))
     fun x s2 ⟨hc2, hw2, hk2, hst2⟩ hm2 _ => ?_)
@@ -122,7 +122,7 @@ theorem goodK_call {p : Program} {C : W2.Cert} {n : Nat} (hG : GoodA p C n) :
     fun ok s1 ⟨hs1, hok, _, _⟩ _ _ => ?_)
   subst hs1 hok
   have hprog : Check.usesMut s1.prog = false := hw.prog ▸ hw.mutFree.prog
-  simp only [Check.callFooting_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
+  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
     Check.callResultOrigins_free hprog, Check.callOwners_free hprog, Check.callAfterArgs_free hprog,
     Check.callTypes_free hprog, Check.entryEnds_free hprog, List.append_nil, CTy.subst_nil, Bool.or_false, bind_assoc, pure_bind]
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac)
@@ -161,7 +161,7 @@ theorem goodK_perform {p : Program} {C : W2.Cert} {n : Nat} (hG : GoodA p C n) :
   rotate_left
   · exact qs_bind (fr_err _ _) (fun _ => by fr_tac) (qs_err hm)
   have hprog : Check.usesMut s.prog = false := hw.prog ▸ hw.mutFree.prog
-  simp only [Check.opsFooting_free hprog, Check.performOperands_free hprog, Check.performDeps_free hprog, Check.performTy_free hprog, Check.entryEnds_free hprog, pure_bind]
+  simp only [Check.opsFooting_free hprog, Check.keptOperands_free hprog, Check.performOperands_free hprog, Check.performDeps_free hprog, Check.performTy_free hprog, Check.entryEnds_free hprog, pure_bind]
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac)
     (qs_mono (hG _ args _ l s sc hd' hin' hsyn' hw (hgs.subL rfl (by gpart) (by gpart)) hgl hcs hbt)
     fun x s2 _ _ _ => ?_)
@@ -598,7 +598,7 @@ theorem simK_perform {p : Program} {C : W2.Cert} {n : Nat} (hA : SimA p C n) (hc
   have hpts : od.params.map (fun prm => CTy.of prm.ty) = (od.params.map (·.ty)).map CTy.of := by simp
   rw [hpts]
   have hprog : Check.usesMut s.prog = false := hi.winv.prog ▸ hi.winv.mutFree.prog
-  simp only [Check.opsFooting_free hprog, Check.performOperands_free hprog, Check.performDeps_free hprog, Check.performTy_free hprog, Check.entryEnds_free hprog, pure_bind]
+  simp only [Check.opsFooting_free hprog, Check.keptOperands_free hprog, Check.performOperands_free hprog, Check.performDeps_free hprog, Check.performTy_free hprog, Check.entryEnds_free hprog, pure_bind]
   have hbl := Soundness.argsOkTs_of_findOp hfo hai.1
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (qs_and (qs_and
     (hA (od.params.map (·.ty)) args [c] l s Γ cm mk hd' hin' hasg hsyn' hai.2 hvis' htw
@@ -917,7 +917,7 @@ theorem simK_call {p : Program} {C : W2.Cert} {n : Nat} (hA : SimA p C n) (hcA :
   obtain ⟨hs1, rfl, hpl, heffc⟩ := h1
   subst s1
   have hprog : Check.usesMut s.prog = false := hi.winv.prog ▸ hi.winv.mutFree.prog
-  simp only [Check.callFooting_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
+  simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
     Check.callResultOrigins_free hprog, Check.callOwners_free hprog, Check.callAfterArgs_free hprog,
     Check.callTypes_free hprog, Check.entryEnds_free hprog, List.append_nil, CTy.subst_nil, Bool.or_false, bind_assoc, pure_bind]
   have hpts : fd.params.map (fun prm => CTy.of prm.ty) = (fd.params.map (·.ty)).map CTy.of := by simp
