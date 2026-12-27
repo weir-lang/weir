@@ -160,9 +160,13 @@ fn run(steps: &[Step], mut f: Facts, mut m: Models) -> (Facts, Models) {
                 }
                 // The head's facts: widened until a pass leaves them unchanged (`check_loop`).
                 let mut stable = false;
+                let mut from = f.clone();
                 for _ in 0..16 {
+                    if from.is_infeasible() {
+                        from = f.clone();
+                    }
                     let (fb, _) = run(body, f.clone(), Models::new());
-                    let head = Facts::widen(&f, &fb);
+                    let head = Facts::widen_from(&from, &f, &fb);
                     stable = head == f;
                     f = head;
                     if stable {
@@ -268,6 +272,7 @@ fn widen_loop_stabilises() {
         (*BOX.start(), *BOX.end()),
     );
     let mut stable = false;
+    let entry = head.clone();
     for _ in 0..5 {
         let mut back = head.clone();
         back.assume(Atom::Lt(Affine::local(i), Affine::local(n)));
@@ -276,7 +281,7 @@ fn widen_loop_stabilises() {
             Some(Affine::local(i).plus(1)),
             (*BOX.start(), *BOX.end()),
         );
-        let next = Facts::widen(&head, &back);
+        let next = Facts::widen_from(&entry, &head, &back);
         if next == head {
             stable = true;
             break;
@@ -792,6 +797,16 @@ impl Dense {
         out.settled(unstable)
     }
 
+    /// The head of a loop entered with `entry` after a back edge `back` (`Facts::widen_from`).
+    fn widen_from(entry: &Dense, head: &Dense, back: &Dense) -> Dense {
+        let kept = Dense::widen(head, back);
+        let same = |a: &Dense, b: &Dense| a.describe() == b.describe();
+        if head.infeasible || back.infeasible || same(&kept, head) || same(head, entry) {
+            return kept;
+        }
+        Dense::widen(entry, &Dense::join(head, back))
+    }
+
     /// As `Facts::describe` lists facts.
     fn describe(&self) -> Vec<String> {
         if self.infeasible {
@@ -952,9 +967,14 @@ fn run_both(ops: &[Op], mut f: Facts, mut d: Dense, run: &Run) -> (Facts, Dense)
             Op::Loop(body) => {
                 // As `check_loop`: the head widens until a pass leaves it unchanged.
                 let mut stable = false;
+                let (mut from, mut dense_from) = (f.clone(), d.clone());
                 for _ in 0..16 {
+                    if from.is_infeasible() {
+                        (from, dense_from) = (f.clone(), d.clone());
+                    }
                     let (fb, db) = run_both(body, f.clone(), d.clone(), run);
-                    let (fw, dw) = (Facts::widen(&f, &fb), Dense::widen(&d, &db));
+                    let fw = Facts::widen_from(&from, &f, &fb);
+                    let dw = Dense::widen_from(&dense_from, &d, &db);
                     stable = fw == f;
                     (f, d) = (fw, dw);
                     if stable {
@@ -1252,12 +1272,16 @@ fn run_joins(ops: &[Op], mut f: Facts, range: (i128, i128), all: &[Op]) -> Facts
                 f = Facts::join(&fa, &fb);
             }
             Op::Loop(body) => {
+                let mut from = f.clone();
                 for _ in 0..8 {
+                    if from.is_infeasible() {
+                        from = f.clone();
+                    }
                     let back = run_joins(body, f.clone(), range, all);
                     if let Some((apart, full)) = Facts::widens(&f, &back) {
                         assert_eq!(apart, full, "{all:?}");
                     }
-                    let head = Facts::widen(&f, &back);
+                    let head = Facts::widen_from(&from, &f, &back);
                     let stable = head == f;
                     f = head;
                     if stable {
@@ -1358,6 +1382,43 @@ fn apart_reaches_the_terms_a_kept_bound_relates() {
     assert_eq!(Facts::apart_terms(&a, &b), vec![x, y]);
     let (apart, full) = Facts::joins(&a, &b).expect("feasible");
     assert_eq!(apart, full);
+}
+
+/// A loop in a loop whose head loses the bounds that gave a weaker one: `x`, which a branch of
+/// the inner loop sets, holds bounds through `p` that go, and what they left weakened by the
+/// type's range at every pass for good before a head was drawn from its loop's entry alone
+/// (`A-fact-nested-loop-head`, whose function this is).
+#[test]
+fn a_loop_head_drawn_from_its_entry_reaches_its_fixpoint() {
+    let [p, y, x] = [0, 1, 2].map(Term::Local);
+    let range = (i128::from(i64::MIN), i128::from(i64::MAX));
+    let eq = |t: Term, k: i128| Op::Assume(Atom::Eq(Affine::term(t), Affine::constant(k)));
+    let ne = |t: Term, k: i128| Op::Assume(Atom::Ne(Affine::term(t), Affine::constant(k)));
+    let set = |t: Term, k: i128| Op::Assign(t, Some(Affine::constant(k)));
+    let (yt, pt) = (Affine::term(y), Affine::term(p));
+    let inner = Op::Loop(vec![Op::Branch(
+        vec![Op::Assume(Atom::Lt(yt, pt)), set(x, 1)],
+        vec![Op::Assume(Atom::Le(pt, yt))],
+    )]);
+    let ops = [Op::Loop(vec![
+        Op::Branch(vec![eq(p, 5), inner], vec![ne(p, 5)]),
+        Op::Branch(vec![eq(p, 47), set(y, 6)], vec![ne(p, 47), set(y, 0)]),
+    ])];
+    let (mut f, mut d) = (Facts::default(), Dense::default());
+    for t in [p, y] {
+        f.range(t, range.0, range.1);
+        d.add_le(t, Term::Zero, range.1);
+        d.add_le(Term::Zero, t, -range.0);
+    }
+    f.assign(x, Some(pt), range);
+    d.assign(x, Some(pt), range);
+    let run = Run {
+        all: &ops,
+        range,
+        agree,
+        every_step: true,
+    };
+    run_both(&ops, f, d, &run);
 }
 
 /// A loop head keeps `x − y ≠ 10` but drops its kept `x − y ≤ 2`, which the back edge does not

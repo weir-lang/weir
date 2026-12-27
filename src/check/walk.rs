@@ -532,17 +532,16 @@ pub(super) fn comes_round(label: Option<&str>, b: &Block) -> bool {
         }
     }
     /// Whether `n` holds a `continue` of the loop: `own`, no loop of `n` is around it, and
-    /// `named`, none has its label.
+    /// `named`, none has its label. One in a closure of `n` is of no loop outside it (W-Exit).
     fn continues(n: Child<'_>, label: Option<&str>, own: bool, named: bool) -> bool {
         let (mut own, mut named) = (own, named);
         if let Child::Expr(e) = n {
             match &e.kind {
                 ExprKind::Continue(None) => return own,
                 ExprKind::Continue(l) => return named && l.as_deref() == label,
-                ExprKind::Closure { .. } => return false,
                 ExprKind::Loop(l, _) | ExprKind::For { label: l, .. } => {
                     own = false;
-                    named &= l.is_none() || l.as_deref() != label;
+                    named &= l.as_deref() != label;
                 }
                 ExprKind::FieldLoop { .. } => own = false,
                 _ => {}

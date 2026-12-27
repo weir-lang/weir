@@ -1818,6 +1818,9 @@ impl<'p> Checker<'p> {
             }
             _ => false,
         };
+        // What the head's facts are drawn from (`Facts::widen_from`): the entry's, or, where no
+        // run enters the loop, those of the first head a run reaches.
+        let mut drawn = flow.facts.clone();
         self.loop_frames.push(LoopFrame {
             site,
             entered: HashMap::new(),
@@ -1838,11 +1841,15 @@ impl<'p> Checker<'p> {
                 pass = ctx.pass_mark(n0);
                 carried.clear();
                 head = flow.clone();
+                drawn = flow.facts.clone();
                 kept = entry_of(ctx, &head, n0);
                 warm = false;
                 continue;
             }
             self.loop_pass(span);
+            if drawn.is_infeasible() {
+                drawn = head.facts.clone();
+            }
             if let Some(f) = self.loop_frames.last_mut() {
                 f.entered.clear();
             }
@@ -1891,7 +1898,8 @@ impl<'p> Checker<'p> {
             ctx.widen_iteration_elements(&mut back, n0);
             let mut eff = body.eff;
             let field = matches!(shape, LoopShape::Field);
-            let (next, grew) = self.head_join(ctx, &head, &back, (n0, &outer_caps, field), span);
+            let (next, grew) =
+                self.head_join(ctx, (&drawn, &head), &back, (n0, &outer_caps, field), span);
             let grew = grew || HeadState::loans(ctx, n0) != loans_in || carried_grew;
             let stable = !grew;
             // A read the pass found copying an `&mut` whose loan node `loan_nodes` did not make
@@ -2011,6 +2019,7 @@ impl<'p> Checker<'p> {
             }
             if restart {
                 head = flow.clone();
+                drawn = flow.facts.clone();
                 warm = false;
                 continue;
             }
@@ -2018,14 +2027,15 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// A pass's back edge `back` joined into loop head `head`, over the locals declared before
-    /// the loop (the first `n0`; the body's are rolled back with each pass and their ids
-    /// reused), and whether the head grew. It names every field of `Flow`, so a component added
-    /// there needs its head join here (decision 688's class: a head missing a component).
+    /// A pass's back edge `back` joined into loop head `head`, whose facts are drawn from
+    /// `drawn` (`Facts::widen_from`), over the locals declared before the loop (the first `n0`;
+    /// the body's are rolled back with each pass and their ids reused), and whether the head
+    /// grew. It names every field of `Flow`, so a component added there needs its head join here
+    /// (decision 688's class: a head missing a component).
     fn head_join(
         &mut self,
         ctx: &Ctx,
-        head: &Flow,
+        (drawn, head): (&factstate::Facts, &Flow),
         back: &Flow,
         (n0, outer_caps, fields): (usize, &BTreeSet<usize>, bool),
         span: Span,
@@ -2096,8 +2106,8 @@ impl<'p> Checker<'p> {
             .filter(|&(_, o)| o != Owner::Foreign)
             .collect();
         grew |= next.owners != head.owners;
-        // The head's facts are those the back edge keeps: they only weaken, so this ends.
-        next.facts = factstate::Facts::widen(&head.facts, facts);
+        // Of the facts it is drawn from, the head keeps ever fewer, so this ends.
+        next.facts = factstate::Facts::widen_from(drawn, &head.facts, facts);
         (next.facts).retain_locals(&ctx.fields.borrow(), |id| id < n0);
         grew |= next.facts != head.facts;
         // Storage the back edge initialised differently from the head is R-Init, as at any

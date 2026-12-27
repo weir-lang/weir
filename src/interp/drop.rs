@@ -927,8 +927,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         self.race(s, Acc::Write)?;
         let via = self.via.get();
+        let views = self.viewed_at(s);
         self.stamp_write(deeper.as_ref().unwrap_or(p))?;
-        if let Some(old) = self.set_slot(s, Some(v)) {
+        if let Some(old) = self.store_over(s, v, views) {
             self.dropped(at, "assigned-over value", old)?;
         }
         // What the slot now holds is read field by field through a borrow (decision 2281).

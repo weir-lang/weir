@@ -26,6 +26,19 @@ pub(super) struct Home<'p> {
     held: Vec<(Id, usize, usize)>,
 }
 
+/// A view made of an array (`array_view`) a place holds in place, as `M::viewed` finds it: the
+/// elements lie in the place's storage, which a store over the place does not end, so the view is
+/// of the array it holds after (`M::reseat`).
+pub(super) struct Viewed<'p> {
+    /// The fields and elements from the place's value down to the array.
+    path: Vec<usize>,
+    /// The view's allocation, and the array it is of.
+    view: Id,
+    of: Id,
+    /// Where the array was recorded as held (`Home::at`).
+    at: Option<Place<'p>>,
+}
+
 /// The declared index of each field a literal gives: every field once (W-Arity, W-Name).
 pub(super) fn literal_slots(s: &StructDecl, fields: &[FieldInit]) -> R<Vec<usize>> {
     let mut slots = Vec::with_capacity(fields.len());
@@ -498,6 +511,96 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.stored(s, old)
     }
 
+    /// The views made of the arrays that object `top` is or holds in place through structs and
+    /// arrays. An enum's payload is none: a store over the enum ends it, as it may change the
+    /// variant (R-ShapeStable).
+    fn viewed(&self, top: Option<Id>) -> Vec<Viewed<'p>> {
+        let mut out = Vec::new();
+        if let Some(o) = top.filter(|_| !self.array_views.is_empty()) {
+            self.views_in(o, &mut Vec::new(), &mut out);
+        }
+        out
+    }
+
+    fn views_in(&self, o: Id, path: &mut Vec<usize>, out: &mut Vec<Viewed<'p>>) {
+        let obj = &self.objs[o];
+        match obj.kind {
+            ObjKind::Struct(_) => {}
+            ObjKind::Array(..) => {
+                if let Some(&view) = self.array_views.get(&o) {
+                    out.push(Viewed {
+                        path: path.clone(),
+                        view,
+                        of: o,
+                        at: self.homes.get(&o).map(|h| h.at.clone()),
+                    });
+                }
+            }
+            ObjKind::Variant(..) | ObjKind::Rc(_) | ObjKind::Cell | ObjKind::Dyn => return,
+        }
+        for (i, f) in obj.fields.iter().enumerate() {
+            if let Some(&Value::Obj(x)) = f.as_ref()
+                && !self.objs[x].boxed
+            {
+                path.push(i);
+                self.views_in(x, path, out);
+                path.pop();
+            }
+        }
+    }
+
+    /// The views of what slot `s` holds, which a store over it is about to write whole.
+    pub(super) fn viewed_at(&self, s: Slot) -> Vec<Viewed<'p>> {
+        self.viewed(self.slot_val(s).and_then(Value::object))
+    }
+
+    /// After a store over the place whose value was `views`' top and now is object `top`: each
+    /// view is of the array that lies where its own did, each element of it written just now
+    /// (frozen-referent: a shared borrow of one taken before is used after a write).
+    fn reseat(&mut self, top: Option<Id>, views: Vec<Viewed<'p>>) {
+        self.stamp += u64::from(!views.is_empty());
+        for v in views {
+            let now = v.path.iter().try_fold(top, |o, &i| {
+                let held = self.objs[o?].fields.get(i)?.as_ref()?;
+                Some(held.object())
+            });
+            let Some(now) = now
+                .flatten()
+                .filter(|&o| o != v.of && matches!(self.objs[o].kind, ObjKind::Array(..)))
+            else {
+                continue;
+            };
+            if self.array_views.get(&v.of) == Some(&v.view) {
+                self.array_views.remove(&v.of);
+            }
+            self.array_views.insert(now, v.view);
+            self.raw[v.view].elems = Some(now);
+            let obj = &mut self.objs[now];
+            obj.inner = self.stamp;
+            obj.stamps.fill(self.stamp);
+            if let Some(at) = v.at {
+                self.set_home(now, at);
+            }
+            // A footprint reached through the view holds the elements of the array it was of.
+            if self.na.watching() {
+                self.na.stored(Loc::Field(v.of, 0));
+            }
+        }
+    }
+
+    /// Stores `v` over slot `s`, written whole: `set_slot`, the views of what it held `reseat`ed.
+    pub(super) fn store_over(
+        &mut self,
+        s: Slot,
+        v: Value<'p>,
+        views: Vec<Viewed<'p>>,
+    ) -> Option<Value<'p>> {
+        let top = v.object();
+        let old = self.set_slot(s, Some(v));
+        self.reseat(top, views);
+        old
+    }
+
     /// Slot `s` was stored to over `old`: tells the `noalias` monitor (`na_stored`).
     fn stored(&mut self, s: Slot, old: Option<Value<'p>>) -> Option<Value<'p>> {
         if self.na.watching() {
@@ -780,10 +883,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if since.is_none_or(|t| seen <= t) || self.frozen.borrow().is_some() {
             return;
         }
-        // A view of an array (`array_view`, a byte view of one) is safe code's: its hit is the
-        // checker's obligation.
+        // A view of an array (`array_view`, a byte view of one) is safe code's, an element of it
+        // among them: its hit is the checker's obligation.
         let elems = match root {
-            Root::RawSlice(a, ..) => self.raw[a].elems,
+            Root::RawSlice(a, ..) | Root::Raw(a, _) => self.raw[a].elems,
             _ => None,
         };
         let what = match (root, elems) {
@@ -1226,6 +1329,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let Value::Obj(n) = v else {
             return ill("a whole object is assigned a value that is not one");
         };
+        let views = self.viewed(Some(o));
         let slots = self.objs[o].fields.len().max(self.objs[n].fields.len());
         for i in 0..slots {
             self.race(Slot::Field(o, i), Acc::Write)?;
@@ -1256,6 +1360,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.na_stored(Slot::Field(o, i), held);
             }
         }
+        self.reseat(Some(o), views);
         Ok(Value::Obj(n))
     }
 
@@ -1264,7 +1369,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// `b`'s slots, at both layouts, was stored to over what `b` held there (`na_stored`), as
     /// `a`'s were: the state two `replace`s through a temporary leave.
     pub(super) fn exchange_whole(&mut self, a: Id, b: Id) -> R<()> {
+        let views = self.viewed(Some(b));
         self.replace_whole(a, Value::Obj(b))?;
+        self.reseat(Some(b), views);
         if self.na.watching() {
             let slots = self.objs[a].fields.len().max(self.objs[b].fields.len());
             for i in 0..slots {

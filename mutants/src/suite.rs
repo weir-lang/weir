@@ -257,9 +257,7 @@ fn list(env: &Env, name: &str, exe: &Path) -> Result<(Vec<String>, usize), Strin
     };
     let ignored: BTreeSet<String> = names(true)?.into_iter().collect();
     let run: Vec<String> = (names(false)?.into_iter())
-        .filter(|n| {
-            !ignored.contains(n) && !n.contains(SKIP) && !compile::skipped(name).contains(&&**n)
-        })
+        .filter(|n| !ignored.contains(n) && !n.contains(SKIP) && !compile::skips(name, n))
         .collect();
     let listed = run.len();
     Ok((compile::cases(name).candidates(run), listed))
