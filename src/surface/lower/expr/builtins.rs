@@ -839,7 +839,7 @@ impl BodyLowerer<'_> {
                     && self.env.decls.owns_home(n)
                 {
                     *home = Some(IRegion::Named(HOME.to_string()));
-                    core_targs = Vec::new();
+                    core_targs.clear();
                 }
                 if atomic {
                     ITy::Atomic(resolved_elem)

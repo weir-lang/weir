@@ -8716,11 +8716,11 @@ impl<'p> Checker<'p> {
     /// A value a task holds in its frame (a `copy` capture, a value its `move(…)` list moves
     /// in) that borrows `o`: the task depends on that and on the regions its type names, as a
     /// borrow does, of a copy local too (`region_nodes`), and as `region_owners` says of a
-    /// region the value owns. Where it may write through the value
-    /// (an `&mut`), or the value holds handles into region storage (`value_handles`), it is a
-    /// copy of its frame holding them: through the first it writes (R-Held clause 5, R-Spawn
-    /// clause 19), and the second is a local whose type reaches those regions, which every write
-    /// of their storage writes (R-Spawn clause 12), whatever binds the region.
+    /// region the value owns. Where it may write through the value (an `&mut`), or the value
+    /// holds handles into region storage (`value_handles`), it is a copy of its frame holding
+    /// them: through the first it writes (R-Held clause 5, R-Spawn clause 19), and the second is
+    /// a local whose type reaches those regions, which every write of their storage writes
+    /// (R-Spawn clause 12), whatever binds the region.
     fn task_copy(
         &self,
         (ctx, flow): (&Ctx, &Flow),
