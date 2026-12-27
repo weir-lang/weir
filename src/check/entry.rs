@@ -103,8 +103,10 @@ impl Checker<'_> {
             return;
         }
         self.bind_home(ctx, id);
-        for (r, own) in self.idx.held_regions(ty) {
-            if own && r != HOME && ctx.region_binder(&r).is_none() {
+        let mut named = Vec::new();
+        ty.held_regions(&mut named);
+        for r in named {
+            if r != HOME && ctx.region_binder(&r).is_none() && self.idx.owns_region(ty, &r) {
                 let l = &ctx.locals[id];
                 let mut gone = LocalInfo::node(l.name.clone(), LocalKind::Generation, l.level);
                 gone.region = Some(RegionId::named(&r));

@@ -1272,10 +1272,13 @@ impl<'p> Checker<'p> {
     /// 5), wherever it goes: the binder of each, or, of a region the value itself owns, only
     /// what the binder depends on, its owner's backing and what stores into the region gained.
     pub(super) fn region_owners(&self, ctx: &Ctx, flow: &Flow, ty: &Ty) -> BTreeSet<usize> {
-        let mut out = BTreeSet::new();
-        for (r, own) in self.idx.held_regions(ty) {
-            match ctx.region_binder(&r) {
-                Some(b) if own => out.extend(flow.origins(b).iter().copied()),
+        let (mut rs, mut out) = (Vec::new(), BTreeSet::new());
+        ty.held_regions(&mut rs);
+        for r in &rs {
+            match ctx.region_binder(r) {
+                Some(b) if self.idx.owns_region(ty, r) => {
+                    out.extend(flow.origins(b).iter().copied());
+                }
                 b => out.extend(b),
             }
         }
@@ -2995,7 +2998,9 @@ impl<'p> Checker<'p> {
         // that, or owns together with others (an `Arc`'s payload), is storage of the code here,
         // which the body writes as a capture's (R-Spawn clause 14).
         for &(id, m) in moves {
-            for (r, _) in self.idx.held_regions(ctx.locals[id].ty()) {
+            let mut named = Vec::new();
+            ctx.locals[id].ty().held_regions(&mut named);
+            for r in named {
                 let Some(b) = ctx.region_binder(&r).filter(|&b| b != id) else {
                     continue;
                 };
@@ -3727,8 +3732,10 @@ impl<'p> Checker<'p> {
                 continue;
             };
             let owner = matches!(ctx.locals[id].ty(), Ty::Owner(..));
-            let named = (tys.iter()).find(|(t, _)| {
-                (self.idx.held_regions(t).iter()).any(|(x, own)| r.is(x) && (owner || !own))
+            let named = tys.iter().find(|(t, _)| {
+                let mut regions = Vec::new();
+                t.held_regions(&mut regions);
+                (regions.iter()).any(|x| r.is(x) && (owner || !self.idx.owns_region(t, x)))
             });
             if let Some(&(_, at)) = named {
                 let x = &ctx.locals[id].label();
@@ -8727,9 +8734,11 @@ impl<'p> Checker<'p> {
         (o, ty): (&BTreeSet<usize>, &Ty),
         (deps, copies): (&mut BTreeSet<usize>, &mut Vec<(BTreeSet<usize>, Ty)>),
     ) {
-        let owners = (self.idx.held_regions(ty).into_iter()).flat_map(|(r, own)| {
-            let held = self.region_held(ctx, flow, &r).unwrap_or_default();
-            match own {
+        let mut named = Vec::new();
+        ty.held_regions(&mut named);
+        let owners = named.iter().flat_map(|r| {
+            let held = self.region_held(ctx, flow, r).unwrap_or_default();
+            match self.idx.owns_region(ty, r) {
                 true => (held.iter().flat_map(|&b| flow.origins(b)))
                     .copied()
                     .collect(),

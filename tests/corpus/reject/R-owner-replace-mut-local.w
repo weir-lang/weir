@@ -1,4 +1,4 @@
-// corpus.md §5.O.3 R-owner-replace-mut-local ❌ R-Escape, W-Type
+// corpus.md §5.O.3 R-owner-replace-mut-local ❌ W-Type
 
 // R-owner-replace-field through an `&mut` local, `let m = &mut c.nodes; replace(m, p)` (region-liveness monitor).
 //~ ERROR W-Type @22

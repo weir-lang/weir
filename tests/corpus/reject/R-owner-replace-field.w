@@ -1,4 +1,4 @@
-// corpus.md §5.O.3 R-owner-replace-field ❌ R-Escape, W-Type
+// corpus.md §5.O.3 R-owner-replace-field ❌ W-Type
 
 // `replace(&mut c.nodes, p)` swaps the pool a struct's handles live in for another with a live node in the same slot: `first` would read 999 natively and the interpreter reports the stale handle. `replace` writes the place it is handed as a store does, so it may not overwrite an owner either (region-liveness monitor).
 //~ ERROR W-Type @22
