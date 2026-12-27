@@ -6767,7 +6767,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-residual-block-hands-over-a-task** ❌ R-Residual: a `within` block without the foreign atom spawns a task that makes a foreign call
 
-**R-residual-block-runs-a-callback** ❌ R-Residual: a `within` block runs a callback parameter that nothing holds to its limit: by calling it, by handing it to a function that does, in a closure handed on, and in the clause of a handler it installs
+**R-residual-block-runs-a-callback** ❌ R-Residual: a `within` block runs a callback parameter that nothing holds to its limit: by calling it, by handing it to a function that does, and in a closure handed on
 
 **R-residual-block-task-by-a-callee** ❌ R-Residual: a `within` block without the foreign atom calls a function whose closure spawns a task that makes a foreign call
 
@@ -6814,6 +6814,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **R-with-over-a-borrow-of-an-owner** ❌ W-Name, R-Owner: `with z { … }` over a local that borrows an arena; only the local that is the owner binds its region
 
 #### K.208 Programs that tell a broken check from the whole one, found by its mutants (round r15753)
+
+**R-block-holds-a-with-handed-an-unlimited-closure** ❌ R-Residual clause 6: what a `within soft` block hands an op of a handler it installs is code of the block: a closure that performs `Say`, and a callback its function's caller holds to nothing
+
+**A-block-holds-a-with-whose-op-names-no-limit** ✅ R-Residual clause 6: a `within soft` block installs a handler whose clause runs its callback, which the op declares without a limit; the closure each perform supplies is charged there, one of the block's own and one its function's caller holds within `soft` (value 3)
 
 **R-bound-quiet-asked-through-a-wrapper** ❌ R-Bound: `hq` asks a quiet `Qg`; `Wrap` is as quiet as the one it wraps, and `Hq1` waits
 
