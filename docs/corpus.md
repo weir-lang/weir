@@ -353,6 +353,10 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-escape-result-read-at-call-stored** ❌ R-Escape: the callee stores its argument's borrow into the arena into the `&mut` holder `kept`, which outlives the arena: reading the result at the call leaves the holder's store judged (decision 9320)
 
+**R-escape-self-reborrow-through-other** ❌ R-Escape, R-Loan: `t.p = &j.w.x; j.p = t.p` ties `j` to its own `&mut` through a third place, so `uj(j)` may not take it whole (clause 4), and handing `j` on writes what it holds shared (decision 16739)
+
+**A-escape-stored-beside-mut** ✅ value 14: a store of what a local holds beside its `&mut`, whole or through a call, ties it to nothing, so it moves on: `d.a = d.b`, `d.a = id(d.b)` (R-Escape clause 4; decision 16739)
+
 **R-gen-node-borrow** ❌ W-Type
 
 **A-gen-node-in-place** ✅ R-GenCheck: `(*[pn] g).f` reads and writes a field of a node that is not `copy` in place, under the generation check, through a box it holds too (value 42)
@@ -540,6 +544,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 **R-loan-kept-operand-mut** ❌ R-Loan: R-loan-kept-operand where the result is an `&mut`: `id(&mut a)` ends the `&a` taken before it, as `&mut a` would (decision 16735; the open half of decision 13856)
 
 **R-loan-owner-handed-with-borrow** ❌ R-Loan, R-Migrate: a function is handed an arena whose backing writes `x` when the function destroys it, together with `&x`, which a task forked into its scope reads
+
+**R-loan-received-holder-moved** ❌ R-Loan: `J { a: a, p: &*c }` moves received `a` beside a borrow through `c`, a copy of its `&mut`: the move ends what was taken through that, as it does for a holder made here (clauses 11, 14; decision 16738)
 
 **R-loan-received-mut-beside** ❌ R-Loan: a received holder stores a shared borrow taken through its `&mut`, then writes through that, hands the two on, or performs on it: the `&mut` still points there, whatever else the holder holds (clauses 11, 15, 17; decision 16737)
 
@@ -14180,6 +14186,10 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **R-fact-join-cap-both-paths** ❌ R-EntryFact (R-OverflowFact clause 6): a join that would give `h` 65 bounds whose constant the first path has and 5 the second has keeps none of them
 
 **A-fact-kept-across-inner-break** ✅ R-OverflowFact clause 6: a `break` out of an inner loop carries the facts that held at it, so `16 <= s.len` and `step < 4` from outside the inner loop still prove the outer loop's `sub_proved` and `add_proved` (decision 3869)
+
+**A-fact-lock-payload-read** ✅ value 7: R-fact-lock-payload-write's neighbours keep the fact: a callback that reads through its payload's `&mut`, and one that writes the payload itself (decision 16740)
+
+**R-fact-lock-payload-write** ❌ R-EntryFact: a lock's callback writes `b.p` through the `&mut` its payload holds, so no fact learnt of `b.p` before the lock stands after it: written in the callback, by what it calls, in a closure called by name (R-OverflowFact clause 9; decision 16740)
 
 **R-fact-mask-join** ❌ R-EntryFact: `i = c & 31` on one branch only: at the join `i` is at most `c`, which proves nothing of 32 slots
 
