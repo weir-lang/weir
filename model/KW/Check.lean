@@ -5330,7 +5330,7 @@ def movedEndsReborrows (os : List Nat) (line : Nat) : M Unit := do
 /-- `movedEndsReborrows` for the `&mut`s the unit received among what a value of type `t` holding
 `os` holds (`received_ends_reborrows`, decision 16738): no loan here stands for one, so what was
 taken through it is each loan of the storage it points to that no exclusive loan of the value
-lends. -/
+lends, but the operands of a call still checking them (`Ctx.twoPhase`), its handing check's. -/
 def receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
   let c ← getCtx
   if c.loans.isEmpty || !os.any c.receivedMut then return
@@ -5342,7 +5342,7 @@ def receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) :
     | none => []
   let base := (valueWrites p c f t os).filter fun x => c.receivedMut x && !lent.contains x
   if base.isEmpty then return
-  endLoans { base := base } own line
+  endLoans { base := base } (own ++ c.twoPhase) line
 
 /-- R-Loan clause 14 at a place read as a value (`value_use_ends_reborrows`): a value of type `t`
 holding `os` that holds an `&mut` without being one ends the reborrows made through it
