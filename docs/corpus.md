@@ -6991,6 +6991,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-unusedcap-free-beside-named-alloc** ❌ R-UnusedCap: a `Free` beside the `Alloc` that every `destroy` names is never used
 
+**R-with-one-argument-too-many** ❌ W-Arity: a `with` gives its handler one argument more than it has fields
+
 **R-with-over-a-borrow-of-an-owner** ❌ W-Name, R-Owner: `with z { … }` over a local that borrows an arena; only the local that is the owner binds its region
 
 #### K.208 Programs that tell a broken check from the whole one, found by its mutants (round r15753)

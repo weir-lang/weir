@@ -1251,7 +1251,8 @@ impl<'p> Checker<'p> {
         // It writes what those clauses write, as an instance writes what its Δ_inst's do
         // (R-Spawn clauses 13, 26): its own clauses see none of it (`CapInfo::own_puts`).
         let state_puts = |ctx: &Ctx, used: &dyn Fn(usize) -> bool| -> BTreeSet<Storage> {
-            (ctor_args.origins.iter().enumerate())
+            // Past a wrong count (W-Arity) an argument has no field.
+            (ctor_args.origins.iter().take(fpts.len()).enumerate())
                 .filter(|(i, _)| used(*i))
                 .flat_map(|(_, o)| ctx.backings(flow, o))
                 .flat_map(|b| b.reached_puts().cloned())
