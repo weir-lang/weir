@@ -5327,15 +5327,34 @@ def movedEndsReborrows (os : List Nat) (line : Nat) : M Unit := do
         (ln.via.any above.contains && direct.any (placesMeet c ln ·)) then
       renewLoan x line
 
+/-- `movedEndsReborrows` for the `&mut`s the unit received among what a value of type `t` holding
+`os` holds (`received_ends_reborrows`, decision 16738): no loan here stands for one, so what was
+taken through it is each loan of the storage it points to that no exclusive loan of the value
+lends. -/
+def receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
+  let c ← getCtx
+  if c.loans.isEmpty || !os.any c.receivedMut then return
+  let f ← getFlow
+  let own := if c.loans.isEmpty then [] else
+    (f.reach os).filter fun x => (c.locals.getD x default).kind == .loan
+  let lent := own.flatMap fun l => match c.loans.lookup l with
+    | some ln => if ln.excl then ln.base else []
+    | none => []
+  let base := (valueWrites p c f t os).filter fun x => c.receivedMut x && !lent.contains x
+  if base.isEmpty then return
+  endLoans { base := base } own line
+
 /-- R-Loan clause 14 at a place read as a value (`value_use_ends_reborrows`): a value of type `t`
 holding `os` that holds an `&mut` without being one ends the reborrows made through it
-(`movedEndsReborrows`); a copy of an `&mut` is a reborrow through it instead (`copyReborrow`). A
+(`movedEndsReborrows`, `receivedEndsReborrows`); a copy of an `&mut` is a reborrow through it
+instead (`copyReborrow`). A
 call operand the callee's footprint judges is not one (the caller takes `footed`). A program
 without `&mut` has no value holding one (`useEndsReborrows_free`). -/
 def useEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
   if !usesMut p || !hasMutBorrow p t then return
   if let .refMut _ := t then return
   movedEndsReborrows os line
+  receivedEndsReborrows p t os line
 
 theorem useEndsReborrows_free {p : Program} (h : usesMut p = false) (t os line) :
     useEndsReborrows p t os line = pure () := by
@@ -6379,6 +6398,10 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
     let atoms := valueWrites p c f lt (f.orig r)
     if !atoms.isEmpty && writesVariant p lt then
       retireVariantsBut atoms ((← ownWriter a) ++ calleeKeeps p c t)
+      -- Each operand must still have what it depends on before the call ends what it ends
+      -- (`check_args_footed`): a copy of a holder that keeps itself (R-Escape clause 4) reaches the
+      -- shape its own `&mut` writes, which a moved one's end reports already.
+      if isCopy p t then regionDeps t (oss.getD i []) none line
   let atys := tys.zipIdx.map fun (t, i) => match exps[i]? with
     | some e@(.ref _) => e
     | _ => t
@@ -9603,20 +9626,83 @@ where
       | _, _ => true
     | _ => true
 
-/-- Whether a value holding `os`, stored into place `q` of local `h`, was taken through an `&mut`
-that `h` holds beside `q` (`own_reborrow`): through an exclusive loan `h` holds that no other of its
-own was taken through, or one of storage `h`'s `&mut`s point to that no loan of its own lends (a
-received `&mut`'s). -/
-def ownReborrow (p : Program) (c : Ctx) (f : Flow) (h : Nat) (q : Place) (os : List Nat) : Bool :=
+/-- Whether a value holding `os`, stored into local `h` beside an `&mut` that holds, was taken
+through it (`own_reborrow`): through an exclusive loan `h` holds that no other of its own was taken
+through, or by a loan of storage `h`'s `&mut`s point to that no loan of its own lends (a received
+`&mut`'s). -/
+def ownReborrow (p : Program) (c : Ctx) (f : Flow) (h : Nat) (os : List Nat) : Bool :=
   let excl (l : Nat) : Bool := ((c.loans.lookup l).map (·.excl)).getD false
   let base (l : Nat) : List Nat := ((c.loans.lookup l).map (·.base)).getD []
-  let through := (uniq (os ++ gonePast c os)).filter excl
-  if through.isEmpty || !mutBeside p c f h q then false else
+  let through := (uniq (os ++ gonePast c os)).filter fun l => (c.loans.lookup l).isSome
+  if through.isEmpty then false else
   let own := (f.orig h).filter excl
   (outermost c own).any through.contains ||
     let lent := own.flatMap base
     let written := valueWrites p c f (c.locals.getD h default).ty (f.orig h)
     (through.flatMap base).any fun x => written.contains x && c.receivedMut x && !lent.contains x
+
+/-- Whether a value holding `os` holds a loan of storage `h`'s own (`lends_storage_of`). -/
+def lendsStorageOf (c : Ctx) (os : List Nat) (h : Nat) : Bool :=
+  os.any fun l => ((c.loans.lookup l).map (·.base.contains h)).getD false
+
+/-- Whether every borrow position of a `t`, and of what those point to, is a shared borrow, and none
+of it is a value whose borrows no position shows (`holds_shared_alone`). -/
+def holdsSharedAlone (p : Program) (t : CTy) : Bool :=
+  !hasMutBorrow p t && !ownsCont p t && !(borrowPositions p t).isEmpty && go (t.depth + 8) [t]
+where
+  go : Nat → List CTy → Bool
+  | _, [] => true
+  | 0, _ => false
+  | n + 1, ts =>
+    let ps := ts.flatMap (borrowPositions p)
+    ps.all (fun b => match b with | .ref _ => true | _ => false) &&
+      go n (ps.filterMap fun b => match b with | .ref u => some u | _ => none)
+
+/-- `made_beside` of value `e` (`made_of`): what the other locals it names hold, where it is made
+of parts of local `h`, of type `t`, holding shared borrows alone, handed to functions or not, and of
+those locals; `none` where of anything else. -/
+def madeOf (p : Program) (c : Ctx) (f : Flow) (find : String → Option Nat) (h : Nat) :
+    Nat → Expr → Option (List Nat)
+  | 0, _ => none
+  | n + 1, e =>
+    let place (own : Bool) (q : Place) : Option (List Nat) :=
+      if !placeFieldsOnly q then none else
+      match (placeRoot q).bind find with
+      | none => none
+      | some id =>
+        if id != h then some (f.reach (f.orig id)) else
+        match own, q with
+        | true, .field .. =>
+          if ((pathTy p (c.locals.getD h default).ty q).map (holdsSharedAlone p)).getD false
+          then some [] else none
+        | _, _ => none
+    match e with
+    | .int .. => some []
+    | .read _ q => place true q
+    | .borrow _ q | .borrowMut _ q => place false q
+    | .call _ g _ [] args =>
+      if (find g).isSome then none else
+      args.foldl (fun acc a => match acc, madeOf p c f find h n a with
+        | some xs, some ys => some (xs ++ ys)
+        | _, _ => none) (some [])
+    | _ => none
+where
+  /-- The type at the path of fields `q` below a value of `t`, a struct at each step. -/
+  pathTy (p : Program) (t : CTy) : Place → Option CTy
+    | .var _ => some t
+    | .field q s => (pathTy p t q).bind fun u => match u with
+      | .struct n | .hstruct n _ => fieldTy p n s
+      | _ => none
+    | _ => none
+
+/-- Whether local `h` holding `held`, tied to the one `&mut` it held, is no longer once one holding
+`os` replaces that (`untied`): it holds no loan of its own storage, and none taken through the new
+one. -/
+def untied (c : Ctx) (held : List Nat) (h : Nat) (os : List Nat) : Bool :=
+  let new := outermost c (os.filter fun l => ((c.loans.lookup l).map (·.excl)).getD false)
+  let rest := held.filter fun l => !os.contains l && (c.loans.lookup l).isSome
+  let past := gonePast c rest
+  !new.isEmpty && !new.any past.contains && !lendsStorageOf c held h
 
 /-- A store at `line` of a value borrowing `os` into place `q`, under `r`, of type `into`
 (`store_origins`): where the walk of the place ends (`landing`) gains `os` (`storeGain`), where its
@@ -9642,7 +9728,7 @@ def storeOrigins (q r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Uni
     let selves := (hs.map (·.1)).filter fun h =>
       let l := c.locals.getD h default
       (!direct || h == id) && l.kind == .var && carriesBorrow p l.ty && hasMutBorrow p l.ty &&
-        (os.contains h || ownReborrow p c f h q os)
+        (lendsStorageOf c os h || mutBeside p c f h q && (os.contains h || ownReborrow p c f h os))
     let (f, bad) := storeGain p c f hs os line ([], []) selves
     modifyFlow fun _ => f
     if bad then err "R-Store" line
@@ -9657,6 +9743,41 @@ def storePlace (q r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Unit 
     regionOwnStore rg (← cellTarget q) into os line
     regionStore rg into os false line
   | _ => storeOrigins q r into os line
+
+/-- `storePlace` of the value of `e`, which leaves the local it lands in, a path of fields below
+`r`, tied to its own `&mut` no more (R-Escape clause 4, decision 16739) where the value is made of
+what the local holds beside that `&mut` already (`madeOf`), or replaces the only `&mut` it held
+(`untied`). A program without `&mut` ties none (`storeValue_free`). -/
+def storeValue (p : Program) (q r : Place) (into : CTy) (os : List Nat) (e : Expr) (line : Nat) :
+    M Unit := do
+  if !usesMut p then return ← storePlace q r into os line
+  let c ← getCtx
+  let f ← getFlow
+  let find (x : String) : Option Nat :=
+    (c.scopes.findSome? fun s => (s.reverse.find? (·.1 == x)).map (·.2)).bind fun b => match b with
+      | .loc id => some id
+      | _ => none
+  let id := (placeRoot r).bind find
+  let loose : Bool := match id with
+    | none => false
+    | some h =>
+      let l := c.locals.getD h default
+      let borrow := match l.ty with
+        | .ref _ | .refMut _ => true
+        | _ => false
+      if !placeFieldsOnly r || borrow || l.kind != .var || lendsStorageOf c os h then false else
+      if mutBeside p c f h q then
+        !(f.orig h).contains h && !os.contains h &&
+          (madeOf p c f find h 16 e).any fun xs => !xs.contains h && !ownReborrow p c f h xs
+      else (f.orig h).contains h && untied c (f.orig h) h os
+  storePlace q r into os line
+  if loose then if let some h := id then
+    modifyFlow fun f => { f.setOrig h ((f.orig h).filter (· != h)) with
+      stores := f.stores.filter fun (x, o, _) => !(x == h && o == h) }
+
+theorem storeValue_free {p : Program} (h : usesMut p = false) (q r into os e line) :
+    storeValue p q r into os e line = storePlace q r into os line := by
+  simp [storeValue, h]
 
 /-- A place's root name and the fields below it, when it is a path of fields from a name. -/
 def fieldPath : Place → Option (String × List String)
@@ -10122,7 +10243,7 @@ def chkKind : Nat → Expr → M Info
             ((c.loans.lookup o).map (·.base.contains id)).getD false
           let held := if lendsOwn then i.origins else i.origins.filter (· != id)
           modifyFlow fun f => (f.recordStores id held l true).setOrig id held
-        | none => if !i.origins.isEmpty then storePlace q r pt i.origins l
+        | none => if !i.origins.isEmpty then storeValue p q r pt i.origins rhs l
         -- A write that may change a variant (R-ShapeStable), inside `*w` through `w`.
         if holdsVariant p pt then retireVariantsBy (← placeStorage q) (← placeWriter q) pt q
         -- A store into the handler's state must be its own; one into a local's field adds to

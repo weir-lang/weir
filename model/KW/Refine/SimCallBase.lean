@@ -417,6 +417,11 @@ theorem ofx_endLoans (lp : Check.LoanPlace) (k : List Nat) (n : Nat) : OF (Check
   ofc_tac
 atom_register ofx ofx_endLoans
 
+theorem ofx_receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (n : Nat) :
+    OF (Check.receivedEndsReborrows p t os n) := by
+  unfold Check.receivedEndsReborrows; ofx_tac
+atom_register ofx ofx_receivedEndsReborrows
+
 theorem ofx_useEndsReborrows (p : Program) (t : CTy) (os : List Nat) (n : Nat) :
     OF (Check.useEndsReborrows p t os n) := by
   unfold Check.useEndsReborrows; ofx_tac

@@ -406,6 +406,9 @@ fr_register fr_heldMutStep
 theorem fr_movedEndsReborrows (os n) : Fr (movedEndsReborrows os n) := by
   unfold movedEndsReborrows; fr_tac
 fr_register fr_movedEndsReborrows
+theorem fr_receivedEndsReborrows (p t os n) : Fr (receivedEndsReborrows p t os n) := by
+  unfold receivedEndsReborrows; fr_tac
+fr_register fr_receivedEndsReborrows
 theorem fr_useEndsReborrows (p t os n) : Fr (useEndsReborrows p t os n) := by
   unfold useEndsReborrows; fr_tac
 fr_register fr_useEndsReborrows
@@ -808,6 +811,9 @@ theorem fr_scrutR (m q l) : Fr (scrutR m q l) := by unfold scrutR; fr_tac
 fr_register fr_scrutR
 theorem fr_storePlace (q r t os l) : Fr (storePlace q r t os l) := by unfold storePlace; fr_tac
 fr_register fr_storePlace
+theorem fr_storeValue (p q r t os e l) : Fr (storeValue p q r t os e l) := by
+  unfold storeValue; fr_tac
+fr_register fr_storeValue
 theorem fr_ownerPlace (l q) : Fr (ownerPlace l q) := by unfold ownerPlace; fr_tac
 fr_register fr_ownerPlace
 theorem fr_ownerLive (a q l) : Fr (ownerLive a q l) := by unfold ownerLive; fr_tac
