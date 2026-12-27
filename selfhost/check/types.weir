@@ -306,7 +306,13 @@ pub struct Types {
     fields: Option<IdMap<TyId, List<TyId>>>,
     // What `bare` answered of each type.
     bares: IdMap<TyId, TyId>,
+    // Whether some type of the program has infinitely many instances (W-Type clause 13).
+    endless: Bool,
 }
+
+// How many types stand in one another in the last instance whose parts are read of a type that has
+// infinitely many: the program is refused, whatever a larger one holds.
+const DEEPEST: u32 = 8;
 
 impl Types {
     // The same types at the same numbers.
@@ -326,6 +332,7 @@ impl Types {
             insides: relisted(&self.insides),
             fields: self.fields.clone(),
             bares: self.bares.clone(),
+            endless: self.endless,
         }
     }
 
@@ -343,6 +350,36 @@ impl Types {
             opt_ins: self.opt_ins.len().wrap::<u32>(),
             atoms: self.atoms.len().wrap::<u32>(),
             insides: self.insides.len().wrap::<u32>(),
+        }
+    }
+
+    // The program was found to have a type of infinitely many instances.
+    pub fn expands(&mut self) {
+        self.endless = true
+    }
+
+    // Whether a walk leaves the parts of `t` unread, a type that may grow for ever.
+    pub fn is_past(&self, t: TyId) -> Bool with Panic {
+        self.endless && self.is_deeper(t, DEEPEST)
+    }
+
+    fn is_deeper(&self, t: TyId, most: u32) -> Bool with Panic {
+        if most == 0 { return true };
+        match self.get(t) {
+            Ty::Named(_, _, us) => self.tys(us).iter().any(|u| self.is_deeper(*u, most - 1)),
+            Ty::Boxed(_, u) | Ty::Ref(_, u) | Ty::Rc(_, _, u) | Ty::Gen(_, u) | Ty::Ptr(_, u) => {
+                self.is_deeper(u, most - 1)
+            },
+            Ty::Borrow(_, u) | Ty::Slice(u) | Ty::Array(_, u) | Ty::Atomic(u) | Ty::Mutex(u) => {
+                self.is_deeper(u, most - 1)
+            },
+            Ty::Cont(u, _) | Ty::Queue(u, _) | Ty::Slots(u, _) => self.is_deeper(u, most - 1),
+            Ty::Fn(f) | Ty::Dyn(_, _, _, f) => {
+                let f = self.fn_of(f);
+                self.is_deeper(f.ret, most - 1)
+                    || self.tys(f.params).iter().any(|u| self.is_deeper(*u, most - 1))
+            },
+            _ => false,
         }
     }
 
@@ -378,6 +415,7 @@ impl Types {
             insides: ListInterner::new(),
             fields: None,
             bares: IdMap::new(),
+            endless: false,
         };
         let slice = TyId(14);
         for (ty, id) in [
