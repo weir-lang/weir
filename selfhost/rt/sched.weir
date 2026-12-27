@@ -10,7 +10,7 @@ use rt::flags::{in_par, is_real};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
-use rt::block::{TURN, block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle};
+use rt::block::{block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle};
 use rt::block::{turn_beside};
 use rt::flight::{How, complete, each_loopback, is_all_simulated, is_cancelled, is_faultable, list};
 use rt::flight::{reap_listed, submit_loose, take_loopback, wake_reapers};
@@ -20,10 +20,10 @@ use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, Worki
 use rt::label::{is_killed, label_in, label_of, label_out};
 use rt::park::{cancel_named, group_of, plain, was_cancelled};
 use rt::shard::{free_slot, my_shard, naps, next, notify, notify_quiet, quiet, ready, shards};
-use rt::shard::{tell_progress};
+use rt::shard::{take_held, tell_progress};
 use rt::slots::{Answer, CHUNKS, Completion, DONE, EMPTY, Frame, GROUP, INFLIGHT, JOINED, JOINING, MAPPED};
-use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Serial, Shard, Slot, Store, TABLE, Table, Ticket};
-use rt::slots::{Way, alloc, chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
+use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Serial, Shard, Slot, Store, TABLE, TURN, Table};
+use rt::slots::{Ticket, alloc, chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
 use rt::sys::{At, Backed, Heap, halt, zero};
 use rt::syscall::{};
 use rt::threads::{};
@@ -131,8 +131,13 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
     // So while a thread finds continuations ready, each op on its worker is submitted, and each
     // completion readied, within `TURN` of them; a queue is first in, first out, so what is readied
     // runs after what was queued before it.
-    let way = (s.handed >= TURN || s.way is Way::Give) && device_turn(s);
-    let k = if way { At(0) } else { next(me) };
+    let way = false;
+    let k: At<Frame> = At(0);
+    if s.due <= 0 {
+        way = device_turn(s);
+        k = take_held(me)
+    };
+    if k.is_none() && !way { k = next(me) };
     if k.is_none() {
         if *in_par() == 0 {
             if quiet(t).is_none() { return WAIT };
@@ -154,8 +159,7 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
         }
     };
     s.hand.store(k.0, Relaxed);
-    s.handed +%= 1;
-    if s.way is Way::Gave { s.way = Way::Give };
+    s.due -%= 1;
     TAKEN
 }
 
@@ -171,8 +175,9 @@ fn wait_next(t: At<Table>, me: At<Shard>, way: Bool) -> Result<At<Frame>, i64> w
         table.locked_sleepers.fetch_add(1, SeqCst);
         table.sleepers.fetch_add(1, SeqCst);
         s.idle.store(1, SeqCst);
-        let to: At<Serial> = if way { turn_beside(t) } else { At(0) };
-        if !to.is_none() { s.way = Way::Gave };
+        // Not on a quiet table: who finished the last there has roused who sleeps, and no other will.
+        let to: At<Serial> = if way && 0 < s.len.load(SeqCst) { turn_beside(t) } else { At(0) };
+        if !to.is_none() { s.gave = s.due };
         way = false;
         let k = if to.is_none() { next(me) } else { At(0) };
         let rest = if k.is_none() && to.is_none() { quiet(t) } else { None };
@@ -229,7 +234,7 @@ fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working 
             return Err(inflight)
         };
         pump_idle(me.get());
-        me.get().handed = 0;
+        me.get().due = TURN;
         if me.get().chosen.swap(0, SeqCst) != 0 { naps(t, me, true) }
     }
 }

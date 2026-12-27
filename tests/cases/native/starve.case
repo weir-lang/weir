@@ -26,16 +26,46 @@ fn main() with Alloc, Reactor, Sys, Threads {
     with Blocking(slots(), atomic(false)) { yielders(1) };
     with Blocking(slots(), atomic(false)) { yielders(256) }
 }
+-- file held.weir
+use std::net::{Addr, Blocking, Listener, Net, Socket};
+use std::task::{Scope};
+
+const PORT: u16 = 18613;
+
+// A server waits for its client on the thread the client is queued on, and every other thread has
+// tasks that yield, so none finds its own queue empty and looks at that one for want of work.
+fn round_trip() with Net {
+    let done = atomic(false);
+    with Scope(open()) {
+        for _i in 0..2000usize { fork(|| { while !done.load(SeqCst) { yield_now() } }) };
+        fork(|| {
+            for _k in 0..50usize { yield_now() };
+            if let Ok(l) = Listener::bind(Addr::loopback(PORT), 4) {
+                fork(|| {
+                    let _ = Socket::connect(Addr::loopback(PORT));
+                });
+                event(if l.accept().is_ok() { "accepted" } else { "not accepted" })
+            };
+            done.store(true, SeqCst)
+        })
+    }
+}
+
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Blocking(slots(), atomic(false)) { round_trip() }
+}
 -- file go.sh
 # Ours is a program of Weir too: what is said to those it builds is not for it.
 weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
 # Below the ports the system gives out, one of which another connection may hold.
 port=$((20000 + $$ % 12000))
-for f in net_yield_beside net_yield_files
+mv held.weir held.at
+for f in «root»/tests/std/net_yield_beside.weir «root»/tests/std/net_yield_files.weir held.at
 do
-    awk -v p=$port '/^const [A-Z]*: u16 = [0-9]*;/ { sub(/= [0-9]*;/, "= " p++ ";") } { print }' «root»/tests/std/$f.weir > $f.weir
+    awk -v p=$port '/^const [A-Z]*: u16 = [0-9]*;/ { sub(/= [0-9]*;/, "= " p++ ";") } { print }' $f > $(basename ${f%.*}).weir
+    port=$((port + 2))
 done
-for f in starve net_yield_beside net_yield_files
+for f in starve net_yield_beside net_yield_files held
 do
     weir build -O -o $f $f.weir || continue
     for d in sim uring epoll
@@ -49,3 +79,21 @@ do
 done
 -- run bash go.sh
 -- out
+starve on sim: 3 outcome: value () 3 trace:
+starve on sim --sequential-par: 3 outcome: value () 3 trace:
+starve on uring: 3 outcome: value () 3 trace:
+starve on uring --sequential-par: 3 outcome: value () 3 trace:
+starve on epoll: 3 outcome: value () 3 trace:
+starve on epoll --sequential-par: 3 outcome: value () 3 trace:
+net_yield_beside on sim: 3 outcome: value () 3 trace: echoed, echoed
+net_yield_beside on sim --sequential-par: 3 outcome: value () 3 trace: echoed, echoed
+net_yield_beside on uring: 3 outcome: value () 3 trace: echoed, echoed
+net_yield_beside on uring --sequential-par: 3 outcome: value () 3 trace: echoed, echoed
+net_yield_beside on epoll: 3 outcome: value () 3 trace: echoed, echoed
+net_yield_beside on epoll --sequential-par: 3 outcome: value () 3 trace: echoed, echoed
+net_yield_files on sim: 3 outcome: value () 3 trace: kept, kept
+net_yield_files on sim --sequential-par: 3 outcome: value () 3 trace: kept, kept
+net_yield_files on uring: 3 outcome: value () 3 trace: kept, kept
+net_yield_files on uring --sequential-par: 3 outcome: value () 3 trace: kept, kept
+net_yield_files on epoll: 3 outcome: value () 3 trace: kept, kept
+net_yield_files on epoll --sequential-par: 3 outcome: value () 3 trace: kept, kept

@@ -12,7 +12,7 @@ use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, Host, LISTEN, PARK_TIME
 use rt::host::{RECV, SEND, SHUTDOWN, SOCKNAME, TIMEOUT, WRITE_AT, is_timer};
 use rt::op::{is_file};
 use rt::label::{label_of};
-use rt::shard::{notify, ready};
+use rt::shard::{my_shard, notify, notify_quiet, ready};
 use rt::slots::{BATCH, Completion, DEVICE, DONE, Finished, Frame, INFLIGHT, JOIN, LOCK, NEXT, Pending};
 use rt::slots::{REAP, RUN_IN, RunIn, SLEEP, Sleep, Slot, Table, Tag, Waiter, done_at};
 use rt::slots::{mine, my_waiter, own_cqes, own_finished, own_val, pend_at, shared, slot};
@@ -50,8 +50,11 @@ fn finish(t: At<Table>, i: usize, ok: Bool, val: i64) -> At<Frame> with Alloc, F
 // queued the table is not quiet and the count has it, so no thread leaves its loop past it.
 fn land(t: At<Table>, i: usize, k: At<Frame>) with Working {
     ready(t, k, (i +% 1).wrap());
-    t.get().inflight.fetch_sub(1, SeqCst);
+    let was = t.get().inflight.fetch_sub(1, SeqCst);
     t.get().reaped.fetch_add(1, SeqCst);
+    // Another thread may have taken `k` and finished it before the count fell: it saw this op in
+    // flight and roused no one, so whichever comes last, that or this, rouses who sleeps on.
+    if was == 1 { notify_quiet(t, my_shard(t)) }
 }
 
 // Applies the first `n` of this thread's completions. With the runtime's lock held (`locked`) any

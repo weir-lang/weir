@@ -372,26 +372,29 @@ pub struct Shard: forget {
     // Whether its last `slot_reap` ended with nothing completed, and it has not looked for work
     // since: the next passes the choice on.
     pub owes: Bool,
-    // What its thread took since it last found the table quiet, pumped its worker or gave the
-    // device a turn; and whether one that takes turns gives way before it takes another: not
-    // before the device's first turn since the table was quiet, then once between two taken.
-    // Threads that take turns share both.
-    pub handed: u32,
-    pub way: Way,
+    // How many continuations its thread takes before the device has a turn, from `TURN` whenever it
+    // finds the table quiet, pumps its worker or had one. Once threads that take turns give way
+    // (`open`), 0 at a turn and one less at each taken, so that each `slot_next` asks; `gave` is
+    // what it was when one gave way last, 1 for none since the turn. Threads that take turns share
+    // them.
+    pub due: i32,
+    pub open: Bool,
+    pub gave: i32,
+    // The shard its thread looks at from one of the device's turns to the next, and that shard's
+    // `changes` when it began to (`shard::take_held`).
+    pub watched: At<Shard>,
+    pub seen: i64,
 }
 
-// Storage is zeros at first, which are the first variant.
-pub enum Way: forget copy {
-    Keep,
-    Give,
-    Gave,
-}
+// How many continuations in a row a thread takes before the device has a turn. A prime, so that no
+// executor's own round falls in step with it.
+pub const TURN: i32 = 61;
 
 impl Shard {
     // The table is quiet: a row of continuations taken ends.
     pub fn row_ends(&mut self) {
-        self.handed = 0;
-        self.way = Way::Keep
+        self.due = TURN;
+        self.open = false
     }
 }
 

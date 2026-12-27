@@ -14,7 +14,7 @@ use rt::flight::{apply_loose, complete_due, fire_timer, is_over, next_loose, nex
 use rt::flight::{wake_all};
 use rt::futex::{Futex};
 use rt::host::{Host, Working};
-use rt::slots::{ALL, ALSO, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, Table, Waiter, Way};
+use rt::slots::{ALL, ALSO, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, TURN, Table, Waiter};
 use rt::slots::{mine, my_waiter, own_waits, shared, sleeping_at, waiters_at};
 use rt::sys::{At, halt};
 use rt::wait::{all_waiters, enter, insert, leave, remove, signal_at, wait_at, wake_waiter};
@@ -183,19 +183,15 @@ fn pump_bounded(s: &Shard) with Working {
     }
 }
 
-// How many continuations in a row a thread takes before the device has a turn. A prime, so that no
-// executor's own round falls in step with it.
-pub const TURN: u32 = 61;
-
 // The device's turn (docs/core.md §4 *Device turn*), once the table of the thread's shard `s` handed
 // out `TURN` continuations on end. A thread that finds one never waits, and only a wait would pump
 // its worker, move the simulated device's clock or give its turn away: tasks that yield in a loop
 // would keep what they wait for from ever happening. With no lock held. Whether the thread is to
-// give way now.
+// give way before it takes a continuation, as one that takes turns does from the first turn since
+// the table was quiet, once between two taken.
 #[inline(never)]
 pub fn device_turn(s: &mut Shard) -> Bool with Working {
-    if s.handed >= TURN {
-        s.handed = 0;
+    if !s.open || s.due <= -TURN {
         if is_real() {
             poll()
         } else {
@@ -203,9 +199,11 @@ pub fn device_turn(s: &mut Shard) -> Bool with Working {
             complete_due(s.table);
             leave()
         };
-        if !mine().serial.is_none() && s.way is Way::Keep { s.way = Way::Give }
+        s.open = !mine().serial.is_none();
+        s.due = if s.open { 0 } else { TURN };
+        s.gave = 1
     };
-    *in_par() != 0 && s.way is Way::Give
+    s.open && *in_par() != 0 && s.gave != s.due
 }
 
 // The next thread that can go on, of those that take turns, in the order they were made and round,
@@ -221,10 +219,8 @@ pub fn turn_beside(t: At<Table>) -> At<Serial> with Host {
             passed = true;
             continue
         };
-        let s = o.get();
-        if s.kernel || !s.waiter.is_none() && (serves(s.waiter.get(), t) || !is_over(s.waiter.get())) {
-            continue
-        };
+        let (s, w) = (o.get(), o.get().waiter);
+        if s.kernel || !w.is_none() && (serves(w.get(), t) || !is_over(w.get())) { continue };
         if passed && after.is_none() { after = *o };
         if first.is_none() { first = *o }
     };

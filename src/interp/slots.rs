@@ -1067,7 +1067,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             self.device_turn(t)?;
         }
-        if self.tables[t].view().row.get().way != Way::Give {
+        let p = self.tables[t].view();
+        if p.row.get().way != Way::Give || p.ready.is_empty() {
             return Ok(None);
         }
         let to = self.next_beside(t);

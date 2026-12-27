@@ -2551,12 +2551,23 @@ typedef struct WeirShard {
     // no completion, and its `slot_next` has not run since: a `slot_reap` that finds it set passes
     // the choice on before it waits (decision 11705). The owner's alone.
     int reap_owes;
-    // Continuations the owner took since it last found the table quiet, pumped its device worker or
-    // gave the device a turn (`device_turn`), and whether serialised threads give way (`WAY_*`).
-    // The owner's alone (serialised threads share both, one at a time).
-    int32_t handed;
-    int32_t way;
+    // How many continuations the owner takes before the device has a turn (`device_turn`), from
+    // `TURN_TAKES` whenever it finds the table quiet, pumps its device worker or had one. Once
+    // serialised threads give way (`open`), 0 at a turn and one less at each taken, so that each
+    // `slot_next` asks; `gave` is what it was when one gave way last, 1 for none since the turn.
+    // The owner's alone (serialised threads share them, one at a time).
+    int32_t due;
+    int32_t open;
+    int32_t gave;
+    // The shard the owner looks at from one device turn to the next, and that shard's `changes`
+    // when it began to (`take_held`).
+    struct WeirShard *watched;
+    int64_t seen;
 } WeirShard;
+
+// How many continuations in a row a thread takes before the device has a turn (the interpreter's
+// `TURN_TAKES`): tokio's number, prime so that no executor's own round falls in step with it.
+enum { TURN_TAKES = 61 };
 
 // A stealer finds non-empty shards through a bitmap, a bit per shard set while its queue holds a
 // continuation, so a search costs a few loads however many threads share the table (the blocking
@@ -2768,6 +2779,7 @@ static WeirShard *shard_claim(WeirSlotsRt *rt) {
     }
     sh->owned = 1;
     sh->none_inflight = -1;
+    sh->due = TURN_TAKES;
     int64_t j = 0;
     while (j < my_shards_len && my_shards[j].rt != rt) j++;
     if (j == my_shards_len) {
@@ -3019,10 +3031,10 @@ static WeirFrame *shard_pop(WeirShard *me) {
 enum { STEAL_MAX = 64 };
 
 // The oldest continuation of `from` past `keep` ones, counted running on `me`, or null, with a
-// batch of the next ones moved to `me`'s queue, ahead of anything queued on `me` since (older
-// first, so `me` stays first-in first-out); the batch is covered by the running count of the one
-// taken until it is queued, so no quiet check misses it in between.
-static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t keep) {
+// batch of the next ones, `most` in all, moved to `me`'s queue, ahead of anything queued on `me`
+// since (older first, so `me` stays first-in first-out); the batch is covered by the running count
+// of the one taken until it is queued, so no quiet check misses it in between.
+static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t keep, int64_t most) {
     WeirFrame *k = NULL, *batch[STEAL_MAX - 1];
     int64_t moved = 0;
     // Counted before it leaves `from`, so a quiet check never misses it in between.
@@ -3035,7 +3047,7 @@ static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t keep) {
         k = *ring_at(from, 0);
         int64_t left = from->q_len - 1;
         int64_t extra = (left - keep) / 2;
-        if (extra > STEAL_MAX - 1) extra = STEAL_MAX - 1;
+        if (extra > most - 1) extra = most - 1;
         for (int64_t j = 0; j < extra; j++) batch[j] = *ring_at(from, 1 + j);
         moved = extra > 0 ? extra : 0;
         left -= moved;
@@ -3071,16 +3083,39 @@ static WeirFrame *next_take(WeirShard *me) {
     WeirFrame *k = shard_len(me) > 0 ? shard_pop(me) : NULL;
     WeirSlotsRt *rt = me->rt;
     for (WeirShard *s = shards_of(rt); !k && s && s->idx >= SHARD_BITS; s = shard_next(s)) {
-        if (s != me && shard_stealable(s)) k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST));
+        if (s != me && shard_stealable(s)) {
+            k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), STEAL_MAX);
+        }
     }
     for (int w = 0; !k && w < SHARD_WORDS; w++) {
         uint64_t bits = __atomic_load_n(&rt->nonempty[w], __ATOMIC_SEQ_CST);
         while (!k && bits) {
             WeirShard *s = __atomic_load_n(&rt->by_idx[w * 64 + __builtin_ctzll(bits)], __ATOMIC_ACQUIRE);
             bits &= bits - 1;
-            if (s && s != me && shard_stealable(s)) k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST));
+            if (s && s != me && shard_stealable(s)) {
+                k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), STEAL_MAX);
+            }
         }
     }
+    return k;
+}
+
+// At a device turn: a continuation queued behind one that holds its thread, in a blocking call or
+// a computation, or null. A thread steals only when its own queue is empty, which it never is
+// while its tasks yield in a loop, so it looks at each other shard in turn, from one turn to the
+// next: one whose queue did not change meanwhile has an owner that took nothing, and it takes the
+// oldest there, alone, since a batch goes ahead of its own queue.
+static WeirFrame *take_held(WeirShard *me) {
+    WeirShard *s = me->watched;
+    WeirFrame *k = NULL;
+    if (s && shard_stealable(s) && __atomic_load_n(&s->changes, __ATOMIC_ACQUIRE) == me->seen) {
+        k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), 1);
+    }
+    s = s ? shard_next(s) : NULL;
+    if (!s) s = shards_of(me->rt);
+    if (s == me) s = shard_next(s);
+    me->watched = s;
+    if (s) me->seen = __atomic_load_n(&s->changes, __ATOMIC_ACQUIRE);
     return k;
 }
 
@@ -3404,8 +3439,12 @@ static WeirFrame *slot_finish(WeirSlotsRt *rt, int64_t i, int64_t ok, int64_t va
 // thread ends its scheduler loop past it. A reaper waits on `reaped`.
 static void slot_ready(WeirSlotsRt *rt, int64_t i, WeirFrame *k) {
     ready_push(rt, k, (int32_t)(i + 1));
-    __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
+    int64_t left = __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&rt->reaped, 1, __ATOMIC_SEQ_CST);
+    // Invariant: of the last finisher and the last completion, the later one wakes the sleepers of
+    // the table gone idle. Another thread may take `k` and finish it before the count above falls:
+    // its `quiet_notify` still saw this entry in flight and woke no one.
+    if (left == 0) quiet_notify(rt, my_shard(rt));
 }
 
 // Applies `n` (at most 64) completions from this thread's worker: `sys_run` results and slot
@@ -3997,7 +4036,7 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
         k = next_take(me);
         if (k || table_quiet(rt, inflight)) break;
         dev_pump_idle(me);
-        me->handed = 0;
+        me->due = TURN_TAKES;
         if (__atomic_exchange_n(&me->nap_notified, 0, __ATOMIC_SEQ_CST)) {
             __atomic_or_fetch(word, bit, __ATOMIC_SEQ_CST);
         }
@@ -4007,10 +4046,6 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
     __atomic_store_n(&me->idle, 0, __ATOMIC_SEQ_CST);
     return k;
 }
-
-// How many continuations in a row a thread takes before the device has a turn (the interpreter's
-// `TURN_TAKES`): tokio's number, prime so that no executor's own round falls in step with it.
-enum { TURN_TAKES = 61 };
 
 // The next serialised thread that can go on, in creation order and round, but for those that wait
 // for a continuation of table `rt`, as this one could (the interpreter's `next_beside`), or null.
@@ -4025,29 +4060,27 @@ static WeirSerial *serial_beside(const WeirSlotsRt *rt) {
     }
 }
 
-// Whether a serialised thread gives the run token to one beside it before it takes a continuation
-// (the interpreter's `Way`): not before the device's first turn since the table was quiet, then
-// once between two continuations taken.
-enum { WAY_KEEP, WAY_GIVE, WAY_GAVE };
-
 // The device's turn (core.md §4 *Device turn*), once a thread's table handed out `TURN_TAKES`
 // continuations on end. No thread waits while one is ready, and only a wait pumped its worker,
 // moved the simulator's clock or handed the run token on: tasks that yield in a loop kept what
-// they waited for from ever happening. No lock is held. Whether the thread is to give way now.
+// they waited for from ever happening. No lock is held. Whether the thread is to give the run token
+// to one beside it before it takes a continuation, as a serialised one does from the first turn
+// since the table was quiet, once between two taken (the interpreter's `Way`).
 __attribute__((noinline)) static int device_turn(WeirShard *me) {
-    if (me->handed >= TURN_TAKES) {
-        me->handed = 0;
+    if (!me->open || me->due <= -TURN_TAKES) {
         if (dev_real) dev_poll();
         else sim_turn(me->rt);
-        if (serial_me && me->way == WAY_KEEP) me->way = WAY_GIVE;
+        me->open = serial_me != NULL;
+        me->due = me->open ? 0 : TURN_TAKES;
+        me->gave = 1;
     }
-    return par_mode && me->way == WAY_GIVE;
+    return me->open && par_mode && me->gave != me->due;
 }
 
 // The table is quiet: a row of continuations taken ends.
 static inline void row_ends(WeirShard *me) {
-    me->handed = 0;
-    me->way = WAY_KEEP;
+    me->due = TURN_TAKES;
+    me->open = 0;
 }
 
 // A thread of a threaded `par` blocks until it takes a continuation or the table is quiet; the
@@ -4066,9 +4099,14 @@ int64_t weir_rt_slot_next(WeirSlots *t) {
     // Invariant: while a thread finds continuations ready, each op on its worker is submitted, and
     // each completion readied, within `TURN_TAKES` of them; a queue is first in, first out, so
     // what is readied runs after what was queued before it.
-    int way = __builtin_expect(me->handed >= TURN_TAKES || me->way == WAY_GIVE, 0) && device_turn(me);
+    int way = 0;
     int64_t inflight = 0;
-    WeirFrame *k = way ? NULL : next_take(me);
+    WeirFrame *k = NULL;
+    if (__builtin_expect(me->due <= 0, 0)) {
+        way = device_turn(me);
+        k = take_held(me);
+    }
+    if (!k && !way) k = next_take(me);
     while (!k) {
         if (!par_mode) {
             if (!table_quiet(rt, NULL)) return NEXT_WAIT;
@@ -4092,9 +4130,10 @@ int64_t weir_rt_slot_next(WeirSlots *t) {
         __atomic_store_n(&me->idle, 1, __ATOMIC_SEQ_CST);
         // Counted first, then a scan of every shard: a push it misses notifies it (`next_notify`).
         // One that gives way waits first, though a continuation is ready (the interpreter's
-        // `give_way`).
-        WeirSerial *to = way ? serial_beside(rt) : NULL;
-        if (to) me->way = WAY_GAVE;
+        // `give_way`), but not on a quiet table: its last finisher has woken who sleeps, and
+        // would wake no other.
+        WeirSerial *to = way && shard_len(me) > 0 ? serial_beside(rt) : NULL;
+        if (to) me->gave = me->due;
         way = 0;
         k = to ? NULL : next_take(me);
         int quiet = !k && !to && table_quiet(rt, &inflight);
@@ -4115,8 +4154,7 @@ int64_t weir_rt_slot_next(WeirSlots *t) {
         }
     }
     __atomic_store_n(&me->hand, k, __ATOMIC_RELAXED);
-    me->handed++;
-    if (__builtin_expect(me->way == WAY_GAVE, 0)) me->way = WAY_GIVE;
+    me->due--;
     return NEXT_TAKEN;
 }
 
