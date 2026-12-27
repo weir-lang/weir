@@ -7543,6 +7543,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-canon-handler-destroys-an-arenas-item** ✅ R-DropRow clause 9: a canonical handler given the heap's allocator destroys a `Box[r] Int`, which `r`'s owner frees (value 0)
 
+**A-canon-homed-source-item-in-an-arena** ✅ R-Canon: an adapter whose own item is `Int` destroys its source's, found through the source's `canon` bound: a `Box[r] Int`, which `r`'s owner frees, though the adapter is given the heap's allocator (value 1)
+
 **R-canon-missing-hides-a-field-of-its-capability** ❌ R-Canon: no `canon` declares a handler of `Tr`, so it is no trait; `h.go`, which names a capability as a struct, is in the body of that `with`, and nothing is told of it
 
 **R-canon-missing-in-a-match-of-nothing** ❌ R-Canon: no `canon` declares a handler of `Iter`, so it is no trait; the `match` on what that `with` answers has no type to be exhaustive for, and is told nothing
@@ -7556,6 +7558,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **R-canon-row-of-an-effect-with-a-terminal-op** ❌ R-Canon: an effect whose op declares a `row` is a trait, whose ops are `tail` or `fallible`: `terminal` is told at the op, beside the install that no canonical handler serves
 
 **R-canon-the-same-impl-declared-twice** ❌ R-Canon: `Consume<G>` has two canonical handlers, though both name the same one
+
+**A-clause-destroys-an-arenas-buf** ✅ R-DropRow clause 9: a clause of a handler given no capability, and of one given the heap's allocator, destroys a `Buf<Int>[r]`, whose `Free[home]` is `r`'s owner's (value 0)
 
 **A-closure-answers-its-arguments-payload** ✅ R-ShapeStable: a closure called by name answers a borrow into its argument's payload, read before the variant changes (value 3)
 
@@ -7596,6 +7600,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **R-const-reaches-a-handler-at-fault** ❌ R-Linear: `Solo` never empties its slots; the `const` whose evaluation would install it has no value for that, and is told nothing of its endless loop
 
 **R-const-without-end-that-is-read** ❌ R-Comptime: the value of `N` never ends; what reads it is told nothing more
+
+**A-destroy-one-type-in-two-regions** ✅ R-DropRow clause 9: one `destroy` of a value holding an `Nd` in an arena and then an `Nd` in the heap frees the heap's box too (value 0)
 
 **R-drop-row-destroyed-twice-is-one-fault-each** ❌ R-DropRow, W-Move: no `Fs` serves the first `destroy`; the second is of a moved value, whose glue runs nowhere, and is told of that alone
 

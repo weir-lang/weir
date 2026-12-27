@@ -292,16 +292,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             .subst_ty(&fn_tsub);
         let ret_mty = self.cx.mir_ty(&ret_ty, span)?;
 
-        let mut arena_regs = Vec::new();
-        for t in inst_targs {
-            let mut regs = Vec::new();
-            t.regions(&mut regs);
-            for r in regs {
-                if self.owner_frees(&r) && !arena_regs.contains(&r) {
-                    arena_regs.push(r);
-                }
-            }
-        }
+        let arena_regs = self.arena_regs(inst_targs);
         let spec = CallSpec {
             reg_args,
             pool_regs,
