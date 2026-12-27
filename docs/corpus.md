@@ -10371,6 +10371,12 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-callback-given-apart** ✅ R-Spawn: R-spawn-callback-given-writer's neighbours: the callee writes the region its parameter names and gives the callback a capability that does not, its caller's or one it makes, and an op whose clause empties an arena runs a callback given nothing
 
+**A-cap-handed-apart** ✅ R-Spawn: R-cap-handed-beside-writer's neighbours: beside a closure or a capability that writes a node, a capability whose clauses run no code they are handed and holds that node, one that runs a callback and holds a node of another region, and one that runs a callback that only reads; an allocator whose clauses log through a capability handed beside the arena
+
+**R-cap-handed-beside-writer** ❌ R-Spawn: a capability whose clause runs a callback, or empties a slot it is handed, holds a node in its state and relies on a fact it read there, and what the run writes is that node: a closure at the perform or at a call, another capability at a call or a `with`, an owner made over one, the function that is handed both
+
+**R-cap-hands-borrow-beside-writer** ❌ R-Spawn: a function is handed a capability that lends a callback a borrow of the node its state holds, or answers a handle to it, beside another capability whose clause writes the node
+
 **A-closure-repointed-int-write** ✅ a closure's write through a re-pointable reference, its body reading an owned `Int` capture
 
 **A-closure-unassigned-borrow-capture** ✅ a closure writes through a borrow capture no assignment re-points, while a task reads an unrelated owner

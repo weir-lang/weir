@@ -462,6 +462,7 @@ holes! { |o, d|
     guarded_slot_abort 30 [Escape, Bound] (o);
     release_writes_fact 30 [EntryFact] (o);
     owner_handed_writes 30 [Spawn, EntryFact] (o);
+    cap_beside_writer 30 [Spawn, EntryFact] (o);
     shared_reentry 40 [NoReentry] (o);
     owner_over_loan 30 [Loan] (o);
     array_range_escape 30 [Escape, Loan] (o);
@@ -12194,6 +12195,85 @@ impl<S: Source> Gen<S> {
             "{{ let {a} = arena[{al}](); let {y} = alloc_ref({a}, {k} {{ v: 3 }}); let {c} = arena[{al}](); let {z} = alloc_ref({c}, {k} {{ v: 4 }}); with {b} = {w}[{al}]({y}) {{ let {o} = {mk}[{b}](); {call} }}; () }};"
         ));
     }
+    /// A capability whose clause runs a callback holds a node in its state and relies on what it
+    /// read there; what the run writes is that node: the closure handed, another capability, one
+    /// made over a parameter, a second instance of a `with` (decision 16640). Neighbour: a node
+    /// of another arena.
+    fn cap_beside_writer(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let (k, v, go, h, w, need) = (
+            self.fresh("Kx"),
+            self.fresh("Vx"),
+            self.fresh("Gx"),
+            self.fresh("Hx"),
+            self.fresh("Wx"),
+            self.fresh("needx"),
+        );
+        let (a, y, c, z, g, s, use_) = (
+            self.fresh("ax"),
+            self.fresh("yx"),
+            self.fresh("cx"),
+            self.fresh("zx"),
+            self.fresh("gx"),
+            self.fresh("sx"),
+            self.fresh("usex"),
+        );
+        self.items
+            .push(format!("struct {k}: forget copy {{ v: Int }}"));
+        self.items.push(format!(
+            "effect {v} {{ tail op visit(f: fn() -> Unit) -> Int; }}"
+        ));
+        self.items
+            .push(format!("effect {go} {{ tail op go() -> Unit; }}"));
+        self.items
+            .push(format!("fn {need}(x: Int) -> Int requires x < 10 {{ x }}"));
+        self.items.push(format!(
+            "handler {h}<r: region>(y: Ref[r] {k}) for {v} {{ tail visit(f: fn() -> Unit) {{ let y = self.y; let p = &*y; if p.v < 10 {{ f(); {need}(p.v) }} else {{ 0 }} }} }}"
+        ));
+        self.items.push(format!(
+            "handler {w}<r: region>(y: Ref[r] {k}) for {go} {{ tail go() {{ let y = self.y; y.v = 99 }} }}"
+        ));
+        let at = match self.chance(0.35) {
+            true => &z,
+            false => &y,
+        };
+        let call = match self.rng.below(5) {
+            0 => format!("{g}.visit(|| -> Unit {{ {at}.v = 99 }})"),
+            1 => {
+                self.items.push(format!(
+                    "fn {use_}[g: {v}](f: fn() -> Unit) -> Int {{ g.visit(f) }}"
+                ));
+                format!("{use_}[{g}](|| -> Unit {{ {at}.v = 99 }})")
+            }
+            2 => {
+                self.items.push(format!(
+                    "fn {use_}[g: {v}, w: {go}]() -> Int {{ g.visit(|| -> Unit {{ w.go() }}) }}"
+                ));
+                format!("with {s} = {w}({at}) {{ {use_}[{g}, {s}]() }}")
+            }
+            3 => {
+                self.items.push(format!(
+                    "fn {use_}<r: region>[g: {v}](y: Ref[r] {k}) -> Int {{ g.visit(|| -> Unit {{ y.v = 99 }}) }}"
+                ));
+                format!("{use_}[{g}]({at})")
+            }
+            _ => {
+                let (e, t, x) = (self.fresh("Ex"), self.fresh("Tx"), self.fresh("tx"));
+                self.items
+                    .push(format!("effect {e} {{ tail op two() -> Int; }}"));
+                self.items.push(format!(
+                    "handler {t}[g: {v}, w: {go}] for {e} {{ tail two() {{ g.visit(|| -> Unit {{ w.go() }}) }} }}"
+                ));
+                format!("with {s} = {w}({at}) {{ with {x} = {t}[{g}, {s}] {{ {x}.two() }} }}")
+            }
+        };
+        out.push(format!(
+            "{{ let {a} = arena[{al}](); let {y} = alloc_ref({a}, {k} {{ v: 3 }}); let {c} = arena[{al}](); let {z} = alloc_ref({c}, {k} {{ v: 4 }}); let n = with {g} = {h}({y}) {{ {call} }}; () }};"
+        ));
+    }
+
     /// A slot declared in a guarded block holds an arena over a handler installed inside it,
     /// where an abort crosses that `with` and then ends the block on its way to the guard
     /// (decision 16575), in one arm or two, by a `cancel`, the slot an `Option`. Neighbour: the

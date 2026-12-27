@@ -512,7 +512,7 @@ impl<'p> Checker<'p> {
             for t in held {
                 let value = (std::slice::from_ref(t), std::slice::from_ref(&origins));
                 let who = |_: usize| format!("`{var}`");
-                self.owners_handed(ctx, flow, (value.0, value.1, &who), (&[], &[]), span);
+                self.owners_handed(ctx, flow, (value.0, value.1, &who), (&[], &[], false), span);
             }
         }
         if self.glue_sees_borrows(&dr) {

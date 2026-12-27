@@ -173,7 +173,8 @@ struct Foot {
     writes: BTreeSet<usize>,
     regions: BTreeSet<Storage>,
     puts: BTreeSet<Storage>,
-    /// Those of `puts` this code sees beside whatever parameter's type names them.
+    /// Those of `puts`, or of an instance's `regions`, the receiving code sees beside whatever
+    /// parameter's type names them.
     seen: BTreeSet<Storage>,
 }
 
@@ -1804,6 +1805,20 @@ impl<'p> Checker<'p> {
                 seen,
             });
         }
+        // Nor does it see what the instance's state reaches where it runs code it is handed,
+        // or hands a value on (R-Spawn clauses 15, 25).
+        if given.iter().any(|w| !w.puts.is_empty()) {
+            for (g, &h) in given[a.tys.len()..].iter_mut().zip(held) {
+                let Some((_, c)) = ctx.scope_caps().find(|(_, c)| c.node == Some(h)) else {
+                    continue;
+                };
+                let runs = seed.perform.then(|| a.tys.iter().any(|t| self.runs_in(t)));
+                g.regions = self.instance_hands(ctx, flow, c, runs, &NO_NODES);
+                if seed.perform {
+                    g.seen.extend(c.names.iter().cloned());
+                }
+            }
+        }
         // R-Loan (Handing): an `&mut` or other writer handed beside a borrow of what it writes.
         // Two borrows lending places whose paths are apart share the storage those lie in only
         // as those places (`places_apart`), as their loans do (*Exclusivity*); so does a borrow
@@ -1902,8 +1917,10 @@ impl<'p> Checker<'p> {
         let shared = putters.any(|(i, w)| {
             (given.iter().enumerate()).any(|(j, g)| {
                 i != j
-                    && (g.regions.intersection(&w.puts))
-                        .any(|r| !((named(i, r) || w.seen.contains(r)) && named(j, r)))
+                    && (g.regions.intersection(&w.puts)).any(|r| {
+                        !((named(i, r) || w.seen.contains(r))
+                            && (named(j, r) || g.seen.contains(r)))
+                    })
             })
         });
         if shared {
@@ -1913,7 +1930,8 @@ impl<'p> Checker<'p> {
         }
         let who = |i: usize| crate::syntax::call_arg(span, i + 1);
         let handed = (&a.tys[..], &a.origins[..], &who as &dyn Fn(usize) -> String);
-        self.owners_handed(ctx, flow, handed, (held, seed.apart), span);
+        let to = (held, seed.apart, seed.perform);
+        self.owners_handed(ctx, flow, handed, to, span);
     }
 
     /// Whether what the closure supplied for a callback parameter of type `t` captures lies
@@ -1939,7 +1957,7 @@ impl<'p> Checker<'p> {
         ctx: &Ctx,
         flow: &Flow,
         (tys, origins, who): HandedValues<'_>,
-        (held, apart): (&[usize], &[bool]),
+        (held, apart, perform): (&[usize], &[bool], bool),
         span: Span,
     ) {
         let mut past = BTreeSet::new();
@@ -1962,18 +1980,6 @@ impl<'p> Checker<'p> {
             return;
         }
         let tps = self.scope.tparams.tps();
-        let through = |origins: &BTreeSet<usize>, out: &mut BTreeSet<Storage>| {
-            let reads = (true, &past);
-            self.origin_types(ctx, flow, (&Ty::Unit, origins), reads, &mut |t, _| {
-                self.storage_regions(t, out)
-            });
-            let entered = flow.reach_but(origins, &past);
-            for (_, c) in ctx.scope_caps() {
-                if c.node.is_some_and(|n| entered.contains(&n)) {
-                    out.extend(c.names.iter().cloned());
-                }
-            }
-        };
         let mut reached: Vec<(String, BTreeSet<Storage>)> = Vec::new();
         for (j, (t, o)) in tys.iter().zip(origins).enumerate() {
             // What a callback's signature names it may hand the code receiving it, wherever it
@@ -1981,7 +1987,21 @@ impl<'p> Checker<'p> {
             let mut out = BTreeSet::new();
             self.idx.handle_storage(t, tps, &mut out);
             if !apart.get(j).copied().unwrap_or(false) && self.concrete_borrow(t) {
-                through(o, &mut out);
+                // A borrow of an owner, or of a value whose one borrow it is, lies in no storage
+                // an instance its own backing runs lends: that instance outlives the owner.
+                let past = match self.borrows_owner_alone(t) {
+                    true => {
+                        let backs = ctx.backings(flow, o);
+                        let runs: BTreeSet<usize> =
+                            (backs.iter()).flat_map(|b| b.entered()).collect();
+                        let nodes = (ctx.scope_caps())
+                            .filter(|(_, c)| runs.contains(&c.uid))
+                            .filter_map(|(_, c)| c.node);
+                        Cow::Owned(nodes.chain(past.iter().copied()).collect())
+                    }
+                    false => Cow::Borrowed(&past),
+                };
+                self.reach_past(ctx, flow, (o, &past), &mut out);
             }
             reached.push((who(j), out));
         }
@@ -1989,9 +2009,8 @@ impl<'p> Checker<'p> {
             let Some(n) = c.node.filter(|n| held.contains(n) && !past.contains(n)) else {
                 continue;
             };
-            if c.handler.is_some() && !ctx.delta_nodes.contains(&n) {
-                let mut out = BTreeSet::new();
-                through(&BTreeSet::from([n]), &mut out);
+            let out = self.instance_hands(ctx, flow, c, perform.then_some(true), &past);
+            if !out.is_empty() {
                 reached.push((format!("the capability `{}`", ctx.locals[n].label()), out));
             }
         }
@@ -2014,6 +2033,16 @@ impl<'p> Checker<'p> {
             );
             self.err(Rule::Spawn, span, msg);
         }
+    }
+
+    /// Whether `t` is a borrow of a value whose every borrow position is a region owner.
+    fn borrows_owner_alone(&self, t: &Ty) -> bool {
+        let Ty::Borrow(_, u, _) = t else {
+            return false;
+        };
+        let mut positions = Vec::new();
+        self.borrow_positions(u, &mut positions);
+        !positions.is_empty() && positions.iter().all(|p| matches!(p, Ty::Owner(..)))
     }
 
     /// R-Loan *Handing*'s message for operand `i`, whose footprint `w` writes what operand
@@ -5266,13 +5295,14 @@ impl<'p> Checker<'p> {
             };
             self.pair_hidden(ctx, flow, &a, &at, &mut handed);
             for (p, c) in f.caps.iter().zip(&got) {
-                let reach = self.cap_reach(ctx, flow, c);
+                let reach = self.cap_reach(ctx, flow, c, &NO_NODES);
                 if reach.is_empty() {
                     continue;
                 }
                 let mut parts = Vec::new();
                 let args = self.cap_param_args(p, &[]);
                 self.cap_positions((&p.effect, &args), f.tparams.into(), true, &mut parts);
+                self.run_positions((&p.effect, &args), &mut parts);
                 handed.extend(parts.iter().map(|_| reach.clone()));
                 cap_pts.extend(parts);
             }
@@ -7016,6 +7046,75 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Whether code handed a value of type `t` may run, by it, code its supplier wrote: a
+    /// callback, or the backing of an owner the value carries. A `dyn` box captures no handle
+    /// (R-Dyn clause 3), so it writes no storage another value reaches.
+    fn runs_in(&self, t: &Ty) -> bool {
+        let carried = self.idx.carry(t);
+        matches!(t, Ty::Fn(_)) || carried.held || carried.owned
+    }
+
+    /// The parts of effect instance `effect<args>` where a clause runs code it is handed: each
+    /// op parameter that `runs_in`, a callback's as it is and an owner's as a borrow, since a
+    /// clause may use whatever its state reaches around the run (R-Spawn clause 25).
+    fn run_positions(&self, (effect, args): (&str, &[Ty]), out: &mut Vec<Ty>) {
+        let Some(e) = self.idx.effect_decl(effect) else {
+            return;
+        };
+        let sub = subst_for(&e.tparams, args);
+        for p in e.ops.iter().flat_map(|op| &op.params) {
+            let t = p.ty.subst_ty(&sub);
+            if self.runs_in(&t) {
+                out.push(match t {
+                    Ty::Fn(_) => t,
+                    t => Ty::Borrow(Mutability::Shared, Box::new(t), None),
+                });
+            }
+        }
+    }
+
+    /// The storage the instance of `c`, supplied here, reaches as far as the code receiving it
+    /// may meet it (R-Spawn clause 25): what the parts of its effect name (`cap_positions`),
+    /// and all its state reaches where a part hides a borrow or its clauses run code they are
+    /// handed (`run_positions`). A perform hands it to its own clause alone, which `runs`
+    /// answers for by the arguments. Nothing is reached through a node of `past`.
+    fn instance_hands(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        c: &CapInfo,
+        runs: Option<bool>,
+        past: &BTreeSet<usize>,
+    ) -> BTreeSet<Storage> {
+        let mut out = BTreeSet::new();
+        if runs == Some(false) {
+            return out;
+        }
+        let reach = self.cap_reach(ctx, flow, c, past);
+        if runs == Some(true) || reach.is_empty() {
+            return reach;
+        }
+        let tps = self.scope.tparams.tps();
+        let sig = (c.sig.effect.as_str(), &c.sig.args[..]);
+        let mut parts = Vec::new();
+        self.cap_positions(sig, tps, true, &mut parts);
+        self.run_positions(sig, &mut parts);
+        let own = c.sig.region.as_deref().unwrap_or(self.ambient_reg());
+        for p in &parts {
+            let mut named = BTreeSet::new();
+            self.idx.position_storage(p, tps, &mut named);
+            out.extend(
+                named
+                    .iter()
+                    .map(|s| s.map_region(|r| if r == AMBIENT { own } else { r }.to_string())),
+            );
+            if self.concrete_borrow(p) || self.opens_tparam(p) {
+                out.extend(reach.iter().cloned());
+            }
+        }
+        out
+    }
+
     /// What a clause handed a value of type `t` may pass the code `t` holds, through borrows,
     /// handles and payloads: the parameters of each callback and `dyn` box (R-Spawn clause 15).
     /// A struct or enum holding code is walked under no instance, so the whole value is a part
@@ -7121,13 +7220,14 @@ impl<'p> Checker<'p> {
         self.pair_hidden(ctx, flow, args, &at, &mut handed);
         let mut pts: Vec<Ty> = h.fields.iter().map(|p| p.ty.clone()).collect();
         for (p, c) in h.caps.iter().zip(inst) {
-            let reach = self.cap_reach(ctx, flow, c);
+            let reach = self.cap_reach(ctx, flow, c, &NO_NODES);
             if reach.is_empty() {
                 continue;
             }
             let mut parts = Vec::new();
             let args = self.cap_param_args(p, &[]);
             self.cap_positions((&p.effect, &args), own, true, &mut parts);
+            self.run_positions((&p.effect, &args), &mut parts);
             handed.extend(parts.iter().map(|_| reach.clone()));
             pts.extend(parts);
         }
@@ -7247,15 +7347,21 @@ impl<'p> Checker<'p> {
     /// instance is judged against the writes this code's summary publishes. A holder node it
     /// reaches whose payload can hold a borrow may come to borrow any storage while the
     /// instance lives, by a store this point does not see (R-Store clause 2, decision 14879):
-    /// so it reaches every region bound here.
-    pub(super) fn cap_reach(&self, ctx: &Ctx, flow: &Flow, c: &CapInfo) -> BTreeSet<Storage> {
+    /// so it reaches every region bound here. Nothing is reached through a node of `past`.
+    pub(super) fn cap_reach(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        c: &CapInfo,
+        past: &BTreeSet<usize>,
+    ) -> BTreeSet<Storage> {
         let mut out = BTreeSet::new();
         if let Some(n) = c.node
             && c.handler.is_some()
             && !ctx.delta_nodes.contains(&n)
         {
             let origins = BTreeSet::from([n]);
-            self.origin_regions(ctx, flow, (&Ty::Unit, &origins), true, &mut out);
+            self.reach_past(ctx, flow, (&origins, past), &mut out);
             let open_holder = (flow.reach(&origins).into_iter()).any(|x| self.open_holder(ctx, x));
             if open_holder {
                 let bound = (0..ctx.locals.len()).filter(|&id| ctx.is_region_binder(id));
@@ -7265,6 +7371,28 @@ impl<'p> Checker<'p> {
             }
         }
         out
+    }
+
+    /// The region storage `origins` reach, through no node of `past`: by the types of what they
+    /// reach, and by the handles the state of each instance among it holds, which a node this
+    /// code received does not say (`CapInfo::names`).
+    fn reach_past(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (origins, past): (&BTreeSet<usize>, &BTreeSet<usize>),
+        out: &mut BTreeSet<Storage>,
+    ) {
+        let reads = (true, past);
+        self.origin_types(ctx, flow, (&Ty::Unit, origins), reads, &mut |t, _| {
+            self.storage_regions(t, out)
+        });
+        let entered = flow.reach_but(origins, past);
+        for (_, c) in ctx.scope_caps() {
+            if c.node.is_some_and(|n| entered.contains(&n)) {
+                out.extend(c.names.iter().cloned());
+            }
+        }
     }
 
     /// Whether node `x` is or holds a mutex payload that can hold a borrow, by node or by type
