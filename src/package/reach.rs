@@ -42,6 +42,15 @@ pub enum Whose {
     Beneath,
     /// Std's, the prelude's or an unrelated package's: no code of the package's choosing.
     Other,
+    /// A copy elaboration made for one use, that use's alone: `reached` finds these itself.
+    Copy,
+}
+
+impl Whose {
+    /// Whether the reach may enter it.
+    fn entered(self) -> bool {
+        matches!(self, Whose::Own | Whose::Beneath)
+    }
 }
 
 /// An item that may run for a depender.
@@ -164,7 +173,7 @@ struct Reach<'p, 'a> {
 
 impl<'p> Reach<'p, '_> {
     fn meet(&mut self, i: Reached<'p>) {
-        if (self.whose)(i.span()) != Whose::Other && self.met.insert(i.name()) {
+        if (self.whose)(i.span()).entered() && self.met.insert(i.name()) {
             self.left.push(i);
         }
     }
@@ -257,7 +266,7 @@ pub fn reached<'p>(
 ) -> Vec<Reached<'p>> {
     let shown = |n: &str| names.is_some_and(|x| x.exposure().items.contains(n));
     let whose = |s: Span| match names.is_some_and(|x| x.relocated(s.item)) {
-        true => Whose::Other,
+        true => Whose::Copy,
         false => whose(s),
     };
     let own = |s: Span| whose(s) == Whose::Own;
@@ -309,10 +318,10 @@ pub fn reached<'p>(
     // Each impl's trait, the types it is at, `Self` first, and its handler: a `canon` may name
     // another's, and one with a row of its own has none in the program.
     let mut impls: Vec<(&str, _, Option<&HandlerDecl>)> = (prog.handlers.iter())
-        .filter(|h| implements(&r, h) && whose(h.span) != Whose::Other)
+        .filter(|h| implements(&r, h) && whose(h.span).entered())
         .map(|h| (&*h.effect, &h.effect_args, Some(h)))
         .chain(
-            (prog.canons.iter().filter(|c| whose(c.span) != Whose::Other))
+            (prog.canons.iter().filter(|c| whose(c.span).entered()))
                 .map(|c| (&*c.effect, &c.effect_args, None)),
         )
         .collect();
@@ -356,7 +365,7 @@ pub fn reached<'p>(
     // Functions first, each kind in the program's order: a consumer that is not `pub` among them.
     (prog.fns.iter().filter(|f| !f.public).map(Reached::Fn))
         .chain(items())
-        .filter(|i| r.met.contains(i.name()) && whose(i.span()) != Whose::Other)
+        .filter(|i| r.met.contains(i.name()) && whose(i.span()).entered())
         .collect()
 }
 

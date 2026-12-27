@@ -20,6 +20,15 @@ pub enum Whose: forget copy {
     Beneath,
     // Std's, the prelude's or an unrelated package's: no code of the package's choosing.
     Other,
+    // A copy elaboration made for one use, that use's alone: `reached` finds these itself.
+    Copy,
+}
+
+impl Whose {
+    // Whether the reach may enter it.
+    fn is_entered(self) -> Bool {
+        self is Whose::Own | Whose::Beneath
+    }
 }
 
 impl Eq for Whose = DeriveEq;
@@ -164,7 +173,9 @@ pub fn code(i: &Item) -> Option<(Sort, Buf<&{i} [u8]>)> with Alloc {
     };
     let is_each = if let Item::Fn(d) = i { template(d.name.as_bytes()).is_some() } else { false };
     let out: Buf<&[u8]> = Buf::new();
-    for c in caps { if !is_each || !c.effect.eq_str(FORWARD) { out.push(c.effect.as_bytes()) } };
+    for c in caps.iter() {
+        if !is_each || !c.effect.eq_str(FORWARD) { out.push(c.effect.as_bytes()) }
+    };
     Some((sort, out))
 }
 
@@ -185,7 +196,7 @@ struct Reach {
 
 impl Reach {
     fn meet(&mut self, i: usize) with Alloc, Panic {
-        if self.whose[i] != Whose::Other && self.met.insert(i) { self.left.push(i) }
+        if self.whose[i].is_entered() && self.met.insert(i) { self.left.push(i) }
     }
 
     fn is_met(&self, n: &[u8]) -> Bool {
@@ -312,7 +323,7 @@ pub fn reached<W: Fn(u32) -> Whose>(
     };
     for i in &core.items, k in 0usize.. {
         let copied = core.places.copy_of(i.line()).is_some();
-        r.whose.push(if copied { Whose::Other } else { whose(i.line()) });
+        r.whose.push(if copied { Whose::Copy } else { whose(i.line()) });
         if let Some(n) = i.name() {
             r.named.insert(Buf::from_slice(n.as_bytes()), k);
         }
@@ -320,7 +331,7 @@ pub fn reached<W: Fn(u32) -> Whose>(
     // The impls, and what of the packages beneath has a receiver, that nothing met reaches yet.
     let (impls, methods): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
     for i in &core.items, k in 0usize.. {
-        if r.whose[k] == Whose::Other { continue };
+        if !r.whose[k].is_entered() { continue };
         let own = r.whose[k] == Whose::Own;
         let starts = match i {
             Item::Fn(d) if d.public => {
