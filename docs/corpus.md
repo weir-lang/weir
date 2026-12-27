@@ -7561,6 +7561,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-clause-destroys-an-arenas-buf** ✅ R-DropRow clause 9: a clause of a handler given no capability, and of one given the heap's allocator, destroys a `Buf<Int>[r]`, whose `Free[home]` is `r`'s owner's (value 0)
 
+**A-clause-leaves-out-or-repeats-its-ops-limit** ✅ R-Conform clause 9: a clause leaves out the limit and `portable` its op declares on a callback parameter, repeats them, or repeats the limit written out where the op names it, and hands `f` where `within soft` is asked (value 9)
+
+**R-clause-limit-its-op-does-not-declare** ❌ R-Conform clause 9: clauses write on a callback parameter a limit where the op declares none, a narrower one, a wider one, and `portable`
+
 **A-closure-answers-its-arguments-payload** ✅ R-ShapeStable: a closure called by name answers a borrow into its argument's payload, read before the variant changes (value 3)
 
 **R-closure-answers-its-arguments-payload** ❌ R-Loan: A-closure-answers-its-arguments-payload's neighbour: the variant changes while the answered borrow is live
@@ -7825,7 +7829,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-residual-block-runs-a-clause-callback** ✅ R-Residual: a clause runs its callback in a `within soft` block, and the op declares the callback `within soft`, which every perform holds it to (value 3)
 
-**R-residual-block-runs-a-clause-callback** ❌ R-Residual: A-residual-block-runs-a-clause-callback's neighbour: only the clause writes the limit, which no perform reads
+**R-residual-block-runs-a-clause-callback** ❌ R-Residual: A-residual-block-runs-a-clause-callback's neighbour: the op declares no limit, so nothing holds what the clause's block runs
 
 **R-residual-callee-callback-edge** ❌ R-Envelope: R-residual-block-callback-edge through a callee `within q`: the function hands it a closure calling the callback, which throws
 
