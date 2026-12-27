@@ -2190,6 +2190,16 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
         if b.row < from.rows || b.code.hi.0 == 0 { continue };
         within.push((t.nodes[b.code.lo.0].lo, t.nodes[b.code.hi.0].hi))
     };
+    // The locals of the bodies that run in it are its own, however deep each was declared.
+    let made: BitSet<usize> = BitSet::new();
+    for r in &cx.here.trace.rows[from.rows..] {
+        if let Act::Binds(l, _) | Act::Passes(l, _) = r.act && is_local(l) {
+            made.insert(usize::from(l.0));
+        }
+    };
+    let is_outside = |cx: &Cx, l: LocalId| -> Bool {
+        cx.local_of(l).depth <= cx.here.depth && !made.contains(usize::from(l.0))
+    };
     for i in from.rows..cx.here.trace.rows.len() {
         let is_own = !within.iter().any(|w| w.0 <= i < w.1);
         let of_self = match cx.here.trace.rows[i].act {
@@ -2215,7 +2225,7 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
                 if let Act::Gone(_, u) = cx.here.trace.rows[i].act && taken.contains(&u) {
                     continue
                 };
-                if cx.local_of(l).depth <= cx.here.depth && !named.contains(&l) {
+                if is_outside(cx, l) && !named.contains(&l) {
                     named.push(l);
                     // It may be made to lead elsewhere before the closure runs (clause 6).
                     through |= cx.has_mut(cx.local_of(l).ty)
@@ -2228,7 +2238,7 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
             Cap(k) => if !used.contains(&k) { used.push(k) },
             Frees(k) => if is_own && !entered.contains(&k) { entered.push(k) },
             Stores(p, _, _) | Writes(p) => {
-                let outside = !is_local(p.root) || cx.local_of(p.root).depth <= cx.here.depth;
+                let outside = !is_local(p.root) || is_outside(cx, p.root);
                 if outside {
                     wrote.push(p);
                     // It borrows what it only assigns, too.
@@ -2242,13 +2252,13 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
             // Whoever has an `&mut` writes by it.
             Takes(_, t) => if t.mode is Mutability::Mut && !t.capture && !t.copy {
                 let root = t.place.root;
-                let outside = is_local(root) && cx.local_of(root).depth <= cx.here.depth;
+                let outside = is_local(root) && is_outside(cx, root);
                 if root == SELF || outside {
                     if t.place.past { cells.push(t.place) } else { wrote.push(t.place) }
                 }
             },
             Through(v, _, _) => if let Some(p) = lent_place(&cx.here.trace, v) {
-                let outside = !is_local(p.root) || cx.local_of(p.root).depth <= cx.here.depth;
+                let outside = !is_local(p.root) || is_outside(cx, p.root);
                 if outside && !p.past { wrote.push(p) }
             },
             Keeps(_, _) => stores = true,
