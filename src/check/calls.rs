@@ -1120,7 +1120,7 @@ impl<'p> Checker<'p> {
                     }
                 })
                 .collect();
-            let uses = self.canon_uses(self.bound_installs(tparams, &held));
+            let uses = self.canon_uses(self.bound_installs(tparams, &held), &serving);
             self.canon_use_pools(Some(ctx), (&uses, &[]), &serving, span);
         }
         let reach = (ts.as_ref()).map_or_else(Reach::default, |ts| {
@@ -1438,7 +1438,9 @@ impl<'p> Checker<'p> {
             let holds = info.closure.is_some() || self.has_mut_borrow(&info.ty);
             let writer = self.own_writer(ctx, a);
             if let Some(r) = ctx.place_root_local(a).filter(|_| holds) {
-                let kept = keeps_shapes(&info.ty, keeps.get(i));
+                // The callee runs once every argument is evaluated, so what it changes through
+                // an `&mut` ends no borrow a later argument reads by (`handed`).
+                let kept = matches!(info.ty, Ty::Borrow(Mutability::Mut, ..));
                 // The argument's held copy writes through the same borrow.
                 let held = ctx.pending.get(held_at).copied();
                 let writers: Vec<usize> = writer
@@ -1696,7 +1698,6 @@ impl<'p> Checker<'p> {
         // `&mut` operand is `activate_operands`'s, by its footprint): every loan of that storage
         // ends but those the other operands hold (the handing check's) and those it writes
         // through.
-        let handed_loans = ctx.operand_loans(flow, &a.origins);
         for (i, (((c, g), t), arg)) in
             (a.closures.iter().zip(&given).zip(&a.tys).zip(1..)).enumerate()
         {
@@ -1775,9 +1776,7 @@ impl<'p> Checker<'p> {
         // A capability's instance reaches region storage only through its state, which keeps
         // its token on this thread (R-SharedState): it reaches no storage a child may share.
         for &h in held {
-            let name = ctx.locals[h].label();
-            let cause = || format!("the call of `{name}`, which writes it");
-            let writes = self.code_runs(ctx, flow, (h, &handed_loans), cause, span);
+            let writes = self.code_runs(ctx, flow, h);
             if !writes.is_empty() {
                 self.write_beside(ctx, flow, &writes, span, ctx.via(h));
             }
@@ -2069,7 +2068,7 @@ impl<'p> Checker<'p> {
         let list = |xs: &[usize]| xs.iter().map(|&x| name(x)).collect::<Vec<_>>().join(", ");
         let common: Vec<usize> = (g.reach.intersection(&w.writes))
             .copied()
-            .filter(|&x| ctx.locals[x].kind != LocalKind::Frame)
+            .filter(|&x| ctx.locals[x].kind != LocalKind::Frame && !ctx.shape_node(x))
             .collect();
         let mut msg = match common.as_slice() {
             [] => format!(
@@ -3172,8 +3171,10 @@ impl<'p> Checker<'p> {
         let tail_at = body.tail.as_ref().map_or(body.end, |t| t.span);
         // A borrow into the shape of captured storage is tied at each call to that storage's
         // variant node in the enclosing code (the summary's `Shape`), whose writes retire it.
+        // So is one into what an argument points to: a call by name runs the body on it, and
+        // handed on the borrow is W-ClosureBorrow's (`borrows_out`).
         let tied: BTreeSet<usize> = (inner.nodes.variants.iter())
-            .filter(|(s, _)| **s < cap.len())
+            .filter(|(s, _)| **s < cap.len() || referents.iter().any(|r| r.contains(s)))
             .map(|(_, v)| *v)
             .collect();
         self.expect_ty(ret, &ty, span);
@@ -4334,7 +4335,9 @@ impl<'p> Checker<'p> {
         let outer_active = std::mem::replace(&mut ctx.active, site.active.clone());
         let outer_exit = flow.exits.remove(&(OUTER, false));
         let body = &site.body;
+        let outer_run = self.run_at.replace(span);
         let info = self.check_block_typed(ctx, flow, body, Some(&ret));
+        self.run_at = outer_run;
         let (mut eff, mut origins) = (info.eff, info.origins);
         if let Some((mut rf, vals)) = flow.exits.remove(&(OUTER, false)) {
             for v in vals {
@@ -4626,7 +4629,7 @@ impl<'p> Checker<'p> {
             ), ChargedBy::Instantiator)));
             self.enter_extent(&Extent::bounded(allowed, arg.span, &Vec::new), held);
         }
-        self.callbacks_within(passed, (what, a, allowed, rule), arg.span);
+        self.callbacks_within(ctx, passed, (what, a, allowed, rule), arg.span);
     }
 
     /// A closure meeting a type that writes `fn(…) env B` (R-Envelope clause 12, R-BoundSupply
@@ -4801,6 +4804,7 @@ impl<'p> Checker<'p> {
     /// bounded within it (R-Residual clause 3).
     fn callbacks_within(
         &mut self,
+        ctx: &Ctx,
         passed: impl IntoIterator<Item = String>,
         (what, a, allowed, rule): (&str, &str, &Bound, Rule),
         span: Span,
@@ -4809,20 +4813,44 @@ impl<'p> Checker<'p> {
             return;
         }
         for g in passed {
-            if within_ignoring_edges(&self.callback_bound(&g), allowed) {
+            if within_ignoring_edges(&self.callback_bound(ctx, &g), allowed) {
                 continue;
             }
+            let cure = match ctx.clause {
+                Some(_) => "in the op's declaration",
+                None => "or on this function",
+            };
             let msg = format!(
-                "{what}, but it runs callback parameter `{g}`, whose envelope is not within `{a}`, so nothing here holds its caller's closure within `{a}`: write `within {a}` on its `fn` type, or on this function"
+                "{what}, but it runs callback parameter `{g}`, whose envelope is not within `{a}`, so nothing here holds its caller's closure within `{a}`: write `within {a}` on its `fn` type, {cure}"
             );
             self.err(rule, span, msg);
         }
     }
 
+    /// The callback parameters `calls` of the code being checked, run where bound `allowed`
+    /// holds, take edges within it (R-Residual clause 3): their envelopes narrow to them, unless
+    /// this code is bounded within it, whose callers' closures are held to that.
+    pub(super) fn callback_edges_within<'a>(
+        &self,
+        ctx: &mut Ctx,
+        calls: impl IntoIterator<Item = &'a String>,
+        allowed: &Bound,
+    ) {
+        if !self.bounded_within(allowed) {
+            ctx.restrict_callbacks(calls, allowed.edges);
+        }
+    }
+
     /// What the closure a caller supplies for callback parameter `g` of the code being checked
     /// was held to: its declared envelope, its names and ground defaulting to the function's
-    /// own bound (R-Envelope-Decl, R-Residual clause 2).
-    fn callback_bound(&self, g: &str) -> Bound {
+    /// own bound (R-Envelope-Decl, R-Residual clause 2); a clause's, the limit its op declares,
+    /// whatever the clause writes (R-Envelope clause 12).
+    fn callback_bound(&self, ctx: &Ctx, g: &str) -> Bound {
+        if let Some(c) = &ctx.clause {
+            return (c.limits.iter())
+                .find(|(p, _)| p == g)
+                .map_or(Bound::UNBOUNDED, |(_, b)| b.clone());
+        }
         let Some(Unit::Fn(n)) = self.checking else {
             return Bound::UNBOUNDED;
         };
@@ -4925,7 +4953,7 @@ impl<'p> Checker<'p> {
         ), ChargedBy::Instantiator)));
         self.enter_extent(&Extent::bounded(&bound, span, &note), held);
         let passed: Vec<String> = eff.calls.iter().cloned().collect();
-        self.callbacks_within(passed, (what, a, &bound, Rule::Residual), span);
+        self.callbacks_within(ctx, passed, (what, a, &bound, Rule::Residual), span);
     }
 
     /// R-BoundSupply at a call of `callee`, bounded by `a` (resolved, `allowed`): every
@@ -5747,6 +5775,9 @@ impl<'p> Checker<'p> {
                 );
                 let call = (what.as_str(), a.as_str(), allowed, Rule::Residual);
                 self.closure_extent((ctx, flow), call, (c.as_deref(), o), arg);
+                let mut calls = ctx.callback_args(std::slice::from_ref(arg));
+                calls.extend(c.iter().flat_map(|c| c.eff.calls.iter().cloned()));
+                self.callback_edges_within(ctx, &calls, allowed);
             }
             let who = format!("the callback passed for `{}`", p.name);
             self.envelope_extent((ctx, flow), (&who, &p.ty), (c.as_deref(), o), arg);

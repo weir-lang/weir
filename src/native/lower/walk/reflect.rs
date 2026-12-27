@@ -125,15 +125,15 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         // the region its row serves and matches any other region aside (R-Canon clause 8), so
         // `H`'s own arguments may name a `_` the performer would read as its ambient region.
         let eff_args: Vec<Ty> = args.iter().map(Ty::erase_regions).collect();
-        // Each region the declaration writes is the one its row serves (clause 8), what its
-        // clauses' glue frees in.
+        // Each region the declaration writes is the one its row serves (clause 8), and one the
+        // installation wrote is itself: what its clauses' glue frees in.
         let served =
             (cap_param_regions(&h.caps, &cap_ids)).find_map(|(s, r)| (s == AMBIENT).then_some(r));
         let targs = match served {
-            Some(r) => (key_targs.iter())
+            Some(r) => (res.targs.iter())
                 .map(|t| t.subst_region(AMBIENT, &r))
                 .collect(),
-            None => key_targs,
+            None => res.targs,
         };
         let inst = HandlerInst {
             handler: h.name.clone(),

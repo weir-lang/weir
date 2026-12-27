@@ -1290,6 +1290,9 @@ pub(super) struct ClauseCtx {
     /// clause's name of its group parameter where it is `held(g)`, which only `task_in(g, f)`
     /// may take (clause 11).
     pub(super) held: Vec<(String, Option<String>)>,
+    /// What each callback parameter's closure is held to at the perform site: the limit its
+    /// op's declaration writes (R-Envelope clause 12), under the clause's name for it.
+    pub(super) limits: Rc<[(String, Bound)]>,
     /// In an `Alloc` `resize` clause: its block parameter, which borrows the storage of the
     /// caller's live allocation, so outside `unsafe` only a `resize` perform may take it
     /// (R-UnsafeScope clause 3).
@@ -1341,6 +1344,7 @@ impl ClauseCtx {
             fields,
             allocator,
             held,
+            limits,
             lent,
             cross,
             finally,
@@ -1363,6 +1367,7 @@ impl ClauseCtx {
             fields: Rc::clone(fields),
             allocator: *allocator,
             held: held.clone(),
+            limits: Rc::clone(limits),
             lent: lent.clone(),
             cross: *cross,
             finally: *finally,

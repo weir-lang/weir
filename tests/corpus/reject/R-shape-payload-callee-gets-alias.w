@@ -1,7 +1,6 @@
-// corpus.md §5.T R-shape-payload-callee-gets-alias ❌ R-Loan, R-Escape: a payload borrow handed to a callee together with an alias of the enum
-// A-shape-payload-push-in-place with `st` handed beside `w`: `clobber` replaces `*st` through it, then pushes into the dropped payload. Handing `st` writes what `w` borrows into (R-Loan *Handing*), and it retires `*st`'s variant node for every holder but `st` itself, so argument 1 is dead too.
-//~ ERROR R-Escape @16
-//~ ERROR R-Loan @16
+// corpus.md §5.T R-shape-payload-callee-gets-alias ❌ R-Loan: a payload borrow handed to a callee together with an alias of the enum
+// A-shape-payload-push-in-place with `st` handed beside `w`: `clobber` replaces `*st` through it, then pushes into the dropped payload. Handing `st` writes what `w` borrows into (R-Loan *Handing*). The variant changes once `clobber` runs, after both are read, so argument 1 is no use of a dead payload (R-ShapeStable clause 5).
+//~ ERROR R-Loan @15
 //~ UNCHECKED violation shape
 use std::buf::{Buf, Buf::with_capacity as buf_with_capacity, Buf::push as buf_push};
 enum State: destruct { Idle, InWord(Buf<u8>[home]) }

@@ -475,6 +475,7 @@ impl Clauses<'_> {
             fields: self.fields.clone(),
             allocator: false,
             held: Vec::new(),
+            limits: Rc::default(),
             lent: None,
             cross: h.attrs.dispatch == Dispatch::Cross,
             finally: true,
@@ -1820,6 +1821,9 @@ impl<'p> Checker<'p> {
         }
         eff.join_here(fin);
         eff.join(exit_eff);
+        // A callback parameter a clause runs is no parameter of this code: its closure is a
+        // perform's inside this `with`, which charged it there.
+        esc.calls.clear();
         eff.join_here(esc);
         // Where a clause's value may be the `with`'s, a `fn` value names no one code (W-FnValue).
         if matches!(hi.answer, Answer::Fixed(Ty::Fn(_), _)) {
@@ -3777,6 +3781,12 @@ impl<'p> Checker<'p> {
                         .and_then(|g| op.params.iter().position(|q| q.name == *g))
                         .and_then(|i| cl.params.get(i));
                     (p.name.clone(), g.map(|q| q.name.clone()))
+                })
+                .collect(),
+            limits: (cl.params.iter().zip(&op.params))
+                .filter_map(|(p, d)| match &d.ty {
+                    Ty::Fn(f) => Some((p.name.clone(), self.idx.resolve_bound(f.limit.as_ref()?))),
+                    _ => None,
                 })
                 .collect(),
             lent: (cl.params.first())
