@@ -14,6 +14,7 @@
 //! is a function of its unit, the declarations and the summaries it reads, memoised across
 //! runs (`memo`, `report`).
 
+mod apart;
 mod array;
 mod atoms;
 mod beliefs;

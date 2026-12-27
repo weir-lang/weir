@@ -3359,7 +3359,8 @@ pub(super) struct Pin {
 }
 
 impl Pin {
-    /// A call that hands the callback capabilities `given`.
+    /// A call that hands the callback capabilities `given`, or a perform on one whose clause
+    /// makes what it gives it: that one's clauses write what `given`'s do.
     pub(super) fn giving<'c>(given: impl IntoIterator<Item = &'c CapInfo>) -> Pin {
         Pin {
             puts: (given.into_iter())
