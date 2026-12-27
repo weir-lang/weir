@@ -1,0 +1,454 @@
+// What of a package runs for its depender (docs/core.md R-Ceiling clause 2): the items its `pub` ones
+// let code outside it run, whether or not it names them. A value that a `pub` declaration's types
+// reach runs its `drop` glue, its abort consumer, the impls at its type and the boxed closures it
+// holds; a `pub` handler runs where it is installed. Read off declarations alone, never bodies.
+use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use ast::{CapParam, FnDecl, FnTy, HandlerDecl, Item, Param, Program, Ty, TypeParam};
+use elab::heads::{Heads};
+use tool::iface_text::{Entry, Sort};
+
+// Whose a declaration is, as the reach from one package reads it.
+pub enum Whose: forget copy {
+    // The package's, whose `pub` items start the reach.
+    Own,
+    // Another's that it depends on, itself or through others: reached where a type of it is, or an
+    // impl of it at a type no package keeps.
+    Beneath,
+    // Std's, the prelude's or an unrelated package's: no code of the package's choosing.
+    Other,
+    // A copy elaboration made for one use, that use's alone: `reached` finds these itself.
+    Copy,
+}
+
+impl Whose {
+    // Whether the reach may enter it.
+    fn is_entered(self) -> Bool {
+        self is Whose::Own | Whose::Beneath
+    }
+}
+
+impl Eq for Whose = DeriveEq;
+
+// The type parameter of a trait's effect that is the type implementing it, its first.
+const SELF_TYPE: Str = "Self_";
+// What the clause of an effect-generic handler reaches the next handler out through.
+const FORWARD: Str = "Forward__std__effect";
+const RECEIVER: Str = "__self";
+
+// The effect-generic handler whose one clause function `f` is: `H__m` of `H__each__m`.
+fn template(f: &[u8]) -> Option<Buf<u8>> with Alloc {
+    let (h, rest) = f.split_once_str(b"__each")?;
+    let out: Buf<u8> = Buf::from_slice(h);
+    out.extend_from_slice(rest);
+    Some(out)
+}
+
+// The trait effect `e` is, where an impl's row gave it one of its own, `Tr__row_…`.
+fn trait_of(e: &[u8]) -> &[u8] {
+    if let Some((tr, _)) = e.split_once_str(b"__row_") { tr } else { e }
+}
+
+// What a declaration's types name, at any depth.
+struct Said {
+    // The structs and enums.
+    types: Buf<Buf<u8>>,
+    // The effects of the rows of `fn` types and boxed closures, and of the closures alone, each once.
+    effects: Buf<Buf<u8>>,
+    closures: Buf<Buf<u8>>,
+}
+
+fn once(to: &mut Buf<Buf<u8>>, n: &[u8]) with Alloc {
+    if !to.iter().any(|x| x.as_bytes() == n) { to.push(Buf::from_slice(n)) }
+}
+
+impl Said {
+    fn new() -> Said with Alloc {
+        Said { types: Buf::new(), effects: Buf::new(), closures: Buf::new() }
+    }
+
+    fn ty(&mut self, t: &Ty) with Alloc {
+        match t {
+            Ty::Named(n, _, us) => {
+                once(&mut self.types, n.as_bytes());
+                self.tys(us)
+            },
+            Ty::Owner(_, _, us) => self.tys(us),
+            Ty::Boxed(_, u)
+            | Ty::Borrow(_, u, _)
+            | Ty::RRef(_, u)
+            | Ty::Ptr(_, u)
+            | Ty::Gen(_, u)
+            | Ty::Rc(_, _, u)
+            | Ty::Slice(u)
+            | Ty::Cont(u, _)
+            | Ty::Queue(u, _)
+            | Ty::Slots(u, _)
+            | Ty::Atomic(u)
+            | Ty::Mutex(u)
+            | Ty::Array(_, u) => self.ty(&**u),
+            Ty::Fn(g) => self.signature(&**g),
+            Ty::Dyn(_, _, _, g) => {
+                for c in &g.caps { once(&mut self.closures, c.effect.as_bytes()) };
+                self.signature(&**g)
+            },
+            _ => (),
+        }
+    }
+
+    fn signature(&mut self, g: &FnTy) with Alloc {
+        for c in &g.caps { once(&mut self.effects, c.effect.as_bytes()) };
+        self.given(&g.caps);
+        self.tys(&g.params);
+        self.ty(&g.ret)
+    }
+
+    fn tys(&mut self, ts: &Buf<Ty>) with Alloc {
+        for t in ts { self.ty(t) }
+    }
+
+    // The arguments of the effects of `cs`.
+    fn given(&mut self, cs: &Buf<CapParam>) with Alloc {
+        for c in cs { self.tys(&c.effect_args) }
+    }
+
+    fn params(&mut self, ps: &Buf<Param>) with Alloc {
+        for p in ps { self.ty(&p.ty) }
+    }
+
+    // What `i` is declared with: a signature's types, a struct's fields', an enum's payloads', an
+    // effect's operations', a handler's state's.
+    fn item(&mut self, i: &Item) with Alloc {
+        match i {
+            Item::Fn(d) => {
+                self.params(&d.params);
+                self.ty(&d.ret);
+                self.given(&d.caps)
+            },
+            Item::Struct(d) => {
+                self.params(&d.fields);
+                if let Some(g) = &d.drop { self.given(&g.caps) }
+            },
+            Item::Enum(d) => for v in &d.variants { self.tys(&v.fields) },
+            Item::Effect(d) => for o in &d.ops {
+                self.params(&o.params);
+                self.ty(&o.ret)
+            },
+            Item::Handler(d) => {
+                self.params(&d.fields);
+                self.tys(&d.effect_args);
+                self.given(&d.caps)
+            },
+            Item::Extern(d) => {
+                self.params(&d.params);
+                self.ty(&d.ret)
+            },
+            _ => (),
+        }
+    }
+}
+
+// The effects of the boxed closures that the types of `i` name, each once: code it may have written,
+// run with what its caller supplies at the call.
+pub fn closures(i: &Item) -> Buf<Buf<u8>> with Alloc {
+    let said = Said::new();
+    said.item(i);
+    let Said { closures, .. } = said;
+    closures
+}
+
+// The code of `i` that runs under a declared row, as its interface sorts it, with the effects of the
+// row: a function, a struct's drop glue, a handler, the clause of an effect-generic one, whose effect of
+// its installer's choosing it only forwards to. A foreign effect's own handler is none: the root
+// installs it wherever that effect is admitted (W-Root clause 6).
+pub fn code(i: &Item) -> Option<(Sort, Buf<&{i} [u8]>)> with Alloc {
+    let (sort, caps) = match i {
+        Item::Fn(d) => (Sort::Fn, &d.caps),
+        Item::Struct(d) => if let Some(g) = &d.drop { (Sort::Drop, &g.caps) } else { return None },
+        Item::Handler(d) if d.foreign.is_none() => (Sort::Handler, &d.caps),
+        _ => return None,
+    };
+    let is_each = if let Item::Fn(d) = i { template(d.name.as_bytes()).is_some() } else { false };
+    let out: Buf<&[u8]> = Buf::new();
+    for c in caps.iter() {
+        if !is_each || !c.effect.eq_str(FORWARD) { out.push(c.effect.as_bytes()) }
+    };
+    Some((sort, out))
+}
+
+// Whether `i` is the effect of a trait.
+fn is_trait(i: &Item) -> Bool {
+    let Item::Effect(d) = i else { return false };
+    if let Some(p) = d.tparams.first() { p.name.eq_str(SELF_TYPE) } else { false }
+}
+
+struct Reach {
+    whose: Buf<Whose>,
+    // The items by name, which no two share (W-Name).
+    named: HashMap<Buf<u8>, usize>,
+    met: HashSet<usize>,
+    // Those whose declarations are not read yet.
+    left: Buf<usize>,
+}
+
+impl Reach {
+    fn meet(&mut self, i: usize) with Alloc, Panic {
+        if self.whose[i].is_entered() && self.met.insert(i) { self.left.push(i) }
+    }
+
+    fn is_met(&self, n: &[u8]) -> Bool {
+        if let Some(i) = self.named.get_view(n) { self.met.contains(i) } else { false }
+    }
+
+    fn name(&mut self, n: &[u8]) with Alloc, Panic {
+        let i = self.named.get_view(n).copied() ?? return;
+        self.meet(i)
+    }
+
+    fn effect(&mut self, n: &[u8]) with Alloc, Panic {
+        self.name(n);
+        self.name(trait_of(n))
+    }
+
+    fn effects(&mut self, cs: &Buf<CapParam>) with Alloc, Panic {
+        for c in cs { self.effect(c.effect.as_bytes()) }
+    }
+
+    fn said(&mut self, s: &Said) with Alloc, Panic {
+        for n in &s.types { self.name(n) };
+        for n in &s.effects { self.effect(n) }
+    }
+
+    fn bounds(&mut self, ps: &Buf<TypeParam>) with Alloc, Panic {
+        for p in ps {
+            if let Some(r) = &p.bound.reflect { for e in &r.traits { self.effect(e.as_bytes()) } };
+            for c in &p.bound.canon { self.effect(c.effect.as_bytes()) }
+        }
+    }
+
+    // Reads the declarations left, and those they reach.
+    fn read(&mut self, core: &Program) with Alloc, Panic {
+        while let Some(k) = self.left.pop() {
+            let i = &core.items[k];
+            let said = Said::new();
+            said.item(i);
+            self.said(&said);
+            match i {
+                Item::Fn(d) => {
+                    self.bounds(&d.tparams);
+                    self.effects(&d.caps)
+                },
+                Item::Struct(d) => {
+                    self.bounds(&d.tparams);
+                    // Its canonical abort consumer runs wherever an abort crosses a value of it.
+                    if let Some(f) = &d.on_abort { self.name(f.as_bytes()) }
+                },
+                Item::Enum(d) => self.bounds(&d.tparams),
+                Item::Effect(d) => for p in &d.parents { self.effect(p.as_bytes()) },
+                Item::Handler(d) => {
+                    self.bounds(&d.tparams);
+                    self.effect(d.effect.as_bytes())
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // Whether a depender may hold a value of `t`: each struct and enum it names that a package
+    // declares is met.
+    fn holds(&self, t: &Ty) -> Bool with Alloc, Panic {
+        let said = Said::new();
+        said.ty(t);
+        said.types.iter().all(
+            |n| match self.named.get(n) {
+                Some(&i) => self.whose[i] == Whose::Other || self.met.contains(&i),
+                None => true,
+            },
+        )
+    }
+
+    // `heads`: the declarations of what the program has of other modules, where it was read by itself.
+    fn is_impl(&self, core: &Program, heads: Option<&Heads>, h: &HandlerDecl) -> Bool with Panic {
+        if let Some(i) = self.named.get_view(h.effect.as_bytes()) {
+            return is_trait(&core.items[*i])
+        };
+        let Some(Heads { prog: p, .. }) = heads else { return false };
+        let of = trait_of(h.effect.as_bytes());
+        p.items.iter().any(|i| i.name().is_some_and(|n| n.as_bytes() == of) && is_trait(i))
+    }
+
+    // Whether code outside its module may perform on effect `e`, or call it as a trait's.
+    fn sees(&self, e: &[u8], exposed: &HashSet<Buf<u8>>) -> Bool with Panic {
+        let e = trait_of(e);
+        if exposed.contains_view(e) { return true };
+        match self.named.get_view(e) {
+            Some(&i) => self.whose[i] == Whose::Other || self.met.contains(&i),
+            None => true,
+        }
+    }
+
+    // Whether the methods of what is met have `d`, another package's: it is the receiver's, or one that
+    // a trait met provides.
+    fn calls(&self, d: &FnDecl) -> Bool {
+        let Some(p) = d.params.first() else { return false };
+        let t = &p.ty;
+        while let Ty::Borrow(_, u, _) | Ty::Boxed(_, u) = t { t = &**u };
+        match t {
+            Ty::Named(n, _, _) => self.is_met(n.as_bytes()),
+            Ty::Param(_) => d.caps.iter().any(|c| self.is_met(c.effect.as_bytes())),
+            _ => false,
+        }
+    }
+}
+
+// The items of `core`, by their numbers, that the packages `whose` says are `Own` let code outside
+// them run: what they declare `pub` (`exposed`; Core W marks functions alone), what its types reach, the
+// impls at the types so reached, and of the packages beneath, the methods of those. A copy made for a use
+// is that use's. Functions that are not `pub` are first, then each kind in the program's order. `heads`:
+// what the program was read with of other modules, where they are none of `core`.
+pub fn reached<W: Fn(u32) -> Whose>(
+    core: &Program,
+    heads: Option<&Heads>,
+    exposed: &HashSet<Buf<u8>>,
+    whose: W,
+) -> Buf<usize> with Alloc, Panic, W::E {
+    let r = Reach {
+        whose: Buf::new(),
+        named: HashMap::new(),
+        met: HashSet::new(),
+        left: Buf::new(),
+    };
+    for i in &core.items, k in 0usize.. {
+        let copied = core.places.copy_of(i.line()).is_some();
+        r.whose.push(if copied { Whose::Copy } else { whose(i.line()) });
+        if let Some(n) = i.name() {
+            r.named.insert(Buf::from_slice(n.as_bytes()), k);
+        }
+    };
+    // The impls, and what of the packages beneath has a receiver, that nothing met reaches yet.
+    let (impls, methods): (Buf<usize>, Buf<usize>) = (Buf::new(), Buf::new());
+    for i in &core.items, k in 0usize.. {
+        if !r.whose[k].is_entered() { continue };
+        let own = r.whose[k] == Whose::Own;
+        let starts = match i {
+            Item::Fn(d) if d.public => {
+                let has = if let Some(p) = d.params.first() {
+                    p.name.eq_str(RECEIVER)
+                } else {
+                    false
+                };
+                if !own && has { methods.push(k) };
+                true
+            },
+            // The clause of a `pub` effect-generic handler, which has no handler until it is
+            // installed.
+            Item::Fn(d) => if let Some(h) = template(d.name.as_bytes()) {
+                exposed.contains(&h)
+            } else {
+                false
+            },
+            Item::Handler(d) if r.is_impl(core, heads, d) => {
+                impls.push(k);
+                false
+            },
+            Item::Canon(_) => {
+                impls.push(k);
+                false
+            },
+            _ => if let Some(n) = i.name() { exposed.contains_view(n.as_bytes()) } else { false },
+        };
+        if own && starts { r.meet(k) }
+    };
+    loop {
+        r.read(core);
+        // Of a `canon`, whose handler may be another's, the types it is at: an impl with a row of its own
+        // has none in the program.
+        let rest: Buf<usize> = Buf::new();
+        for &k in &impls {
+            let (e, ts) = match &core.items[k] {
+                Item::Handler(d) => (&d.effect, &d.effect_args),
+                Item::Canon(d) => (&d.effect, &d.effect_args),
+                _ => continue,
+            };
+            let at = if let Some(t) = ts.first() { r.holds(t) } else { true };
+            if !at || !r.sees(e.as_bytes(), exposed) {
+                rest.push(k);
+                continue
+            };
+            r.meet(k);
+            r.effect(e.as_bytes());
+            let said = Said::new();
+            said.tys(ts);
+            r.said(&said)
+        };
+        impls = rest;
+        let rest: Buf<usize> = Buf::new();
+        for &k in &methods {
+            let Item::Fn(d) = &core.items[k] else { continue };
+            if r.calls(d) { r.meet(k) } else { rest.push(k) }
+        };
+        methods = rest;
+        if r.left.is_empty() { break }
+    };
+    let out: Buf<usize> = Buf::new();
+    for kind in 0..7 {
+        for i in &core.items, k in 0usize.. {
+            if rank(i) == kind && r.met.contains(&k) { out.push(k) }
+        }
+    };
+    out
+}
+
+fn rank(i: &Item) -> Int {
+    match i {
+        Item::Fn(d) => if d.public { 1 } else { 0 },
+        Item::Struct(_) => 2,
+        Item::Enum(_) => 3,
+        Item::Effect(_) => 4,
+        Item::Handler(_) => 5,
+        Item::Extern(_) => 6,
+        _ => 7,
+    }
+}
+
+// What a committed `.iface` states of the items of `core` that `of` has and that are not `pub`: the row
+// of each, its entry in `es` without what its callers are checked against.
+pub fn rows(core: &Program, of: &[usize], es: &Buf<Entry>) -> Buf<Entry> with Alloc, Panic {
+    let at: HashMap<Buf<u8>, usize> = HashMap::new();
+    for e in es, k in 0usize.. {
+        // A trait's own canonical handler has the trait's name.
+        if !e.public && !(e.sort is Sort::Const) {
+            at.insert(e.name.clone(), k);
+        }
+    };
+    let out: Buf<Entry> = Buf::new();
+    for &k in of {
+        let i = &core.items[k];
+        if let Item::Fn(d) = i && d.public { continue };
+        let (Some((sort, takes)), Some(n)) = (code(i), i.name()) else { continue };
+        let e = &es[at.get_view(n.as_bytes()).copied() ?? continue];
+        if e.sort != sort { continue };
+        let lines: Buf<u8> = Buf::new();
+        for l in e.lines.lines() {
+            if l != b"runs foreign code" && !l.starts_with(b"performs with no capability: ") {
+                continue
+            };
+            lines.extend_from_slice(l);
+            lines.push(b'\n')
+        };
+        if takes.is_empty() && lines.is_empty() { continue };
+        out.push(Entry {
+            sort,
+            public: false,
+            name: e.name.clone(),
+            header: e.header.clone(),
+            lines,
+            at: e.at,
+            lacks: None,
+        })
+    };
+    out
+}

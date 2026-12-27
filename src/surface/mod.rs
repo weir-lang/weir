@@ -1960,6 +1960,16 @@ pub fn declare(
             .filter(|c| c.header && !crate::stdlib::is_std(Path::new(&c.iface)))
             .map(|c| c.file)
             .collect(),
+        // Std is under no ceiling.
+        rows: (committed.iter())
+            .filter(|c| !crate::stdlib::is_std(Path::new(&c.iface)))
+            .filter_map(|c| c.text.as_deref())
+            .flat_map(crate::check::interface_rows)
+            .map(|(name, lines)| {
+                let lines = lines.into_iter().map(str::to_string).collect();
+                (name.to_string(), lines)
+            })
+            .collect(),
         unentered: prog.interfaces.unentered.clone(),
         run: prog.interfaces.run.clone(),
         ..Default::default()

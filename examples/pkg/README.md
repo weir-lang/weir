@@ -9,7 +9,7 @@ dep geo path ../geometry with { Panic }
 ```
 
 `geo` is `shop`'s own name for the dependency (`use geo::area::{square};`). `with { Panic }` is a
-*ceiling*: every effect the dependency's `pub` functions may take. `geometry` may panic (an
+*ceiling*: every effect the code it lets `shop` run may take. `geometry` may panic (an
 overflow) and may do nothing else: it cannot allocate, read a file or open a socket, in this
 version or the next, without `shop`'s manifest saying so.
 

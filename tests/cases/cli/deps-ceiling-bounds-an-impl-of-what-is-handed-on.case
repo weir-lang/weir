@@ -1,0 +1,81 @@
+# An impl at a type that a dependency hands on runs for its depender: the ceiling of the dependency
+# bounds its row (R-Ceiling clause 2).
+-- file app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    for _ in token() {}
+}
+-- file app/weir.pkg
+package app
+dep d path ../dep with {}
+-- file dep/weir.pkg
+package d
+dep i path ../inner
+-- file inner/weir.pkg
+package inner
+-- file inner/deep.weir
+use std::iter::{Iterator};
+
+pub struct Token {
+    n: Int,
+}
+
+impl Iterator for Token {
+    type Item = Int;
+    fn next(&mut self) -> Option<Int> {
+        None
+    }
+}
+
+pub fn token() -> Token {
+    Token { n: 1 }
+}
+-- file dep/token.weir
+use i::deep::{Token, token as deep};
+
+pub fn token() -> Token {
+    deep()
+}
+-- run cd inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run cd dep; weir interface --bless --lib --format short token.weir
+-- out
+wrote token.iface
+-- run cd app; weir check --format short main.weir
+-- out
+ok
+-- file inner/deep.weir
+use std::iter::{Iterator};
+
+pub struct Token {
+    n: Int,
+}
+
+impl Iterator for Token {
+    type Item = Int;
+    fn next(&mut self) -> Option<Int> with Stdout {
+        Stdout.write("next\n");
+        None
+    }
+}
+
+pub fn token() -> Token {
+    Token { n: 1 }
+}
+-- run cd inner; weir interface --bless --lib --format short deep.weir
+-- out
+wrote deep.iface
+-- run grep -v '^#' inner/deep.iface
+-- out
+
+handler Iterator__std__iter__Token__inner__deep[Stdout: Stdout] for Iterator__std__iter__row_Stdout<Token__inner__deep, Int>
+
+pub fn token__inner__deep() -> Token__inner__deep
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/../inner/deep.weir:7:1: error[R-Ceiling]: `impl Iterator for inner::deep::Token` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`, which hands on what `inner` declares
+weir.pkg:2:1: note: the ceiling of dependency `d`: widen it here, or narrow the dependency

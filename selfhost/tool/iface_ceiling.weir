@@ -1,15 +1,16 @@
-// What a package's functions and roots may ask for (docs/core.md R-Ceiling): the effects and the
-// ground atoms that a `dep` line gives a dependency, or that a package gives itself.
+// What a package's items and roots may ask for (docs/core.md R-Ceiling): the effects and the ground
+// atoms that a `dep` line gives a dependency, or that a package gives itself.
 use std::buf::{Buf};
 use std::string::{String};
 use ast;
-use ast::{EffectDecl, FnDecl, Item};
+use ast::{EffectDecl, ExternDecl, Item};
 use diag::{Diagnostic};
 use place::{Place};
 use tool::files::{Files};
 use tool::graph::{Edge, line_at};
 use tool::iface_check::{Member};
-use tool::iface_text::{Entry, Sort};
+use tool::iface_reach::{Whose, closures, code, reached};
+use tool::iface_text::{Entry};
 use tool::package::{Written};
 use tool::toolchain::{Loaded};
 
@@ -64,16 +65,18 @@ struct Judge {
     known: Buf<Known>,
     // The package of each file, by its number.
     nodes: Buf<Option<usize>>,
-    fns: Buf<Asked>,
     roots: Buf<Outside>,
 }
 
-// A `pub fn`: where it is, and the names it asks for with how it does.
-struct Asked {
-    name: Buf<u8>,
-    at: Place,
-    caps: Buf<Buf<u8>>,
-    atoms: Buf<Buf<u8>>,
+// How an item names an effect or an atom that a ceiling bounds.
+enum How: forget copy {
+    // Its code's row takes it, its code performs it with no capability.
+    Takes,
+    Performs,
+    // The row of a boxed closure its types name.
+    Closure,
+    // The row an extern declares.
+    Declares,
 }
 
 // Adds to what is found of `l` each name outside a ceiling, where the entries `es` say what a function
@@ -87,25 +90,22 @@ pub fn ceilings(l: &mut Loaded, ms: &[Member], es: &Buf<Entry>) with Files, Allo
         l.graph.nodes[n].package.app.is_some() || l.graph.nodes[n].package.lib.is_some()
     });
     if !given && !self_ { return };
-    let j = read(l, ms, es, own) ?? return;
+    let j = read(l, ms, own) ?? return;
     let found: Buf<Diagnostic> = Buf::new();
     for i in 0..l.graph.edges.len() {
         let e = l.graph.edges[i];
-        dependency(l, &j, e, &mut found)
+        dependency(l, &j, es, e, &mut found)
     };
-    if let Some(n) = own { itself(l, &j, n, &mut found) };
+    if let Some(n) = own { itself(l, &j, es, n, &mut found) };
     l.found.append(&mut found)
 }
 
-fn read(l: &Loaded, ms: &[Member], es: &Buf<Entry>, own: Option<usize>) -> Option<Judge> with
-    Alloc,
-    Panic,
-{
+fn read(l: &Loaded, ms: &[Member], own: Option<usize>) -> Option<Judge> with Alloc, Panic {
     let core = match &l.core {
         Some(c) => c,
         None => return None,
     };
-    let j = Judge { known: Buf::new(), nodes: Buf::new(), fns: Buf::new(), roots: Buf::new() };
+    let j = Judge { known: Buf::new(), nodes: Buf::new(), roots: Buf::new() };
     j.nodes.resize(l.sources.count(), None);
     for m in ms { j.nodes[m.file] = Some(m.node) };
     let node_at = |line: u32| match core.places.get(line) {
@@ -130,7 +130,6 @@ fn read(l: &Loaded, ms: &[Member], es: &Buf<Entry>, own: Option<usize>) -> Optio
         match i {
             Item::Fn(d) => {
                 let Some(at) = core.places.get(d.line) else { continue };
-                if d.public { j.fns.push(asked(d, at, es)) };
                 let root = d.test || d.name.eq_str("main");
                 if !root || own.is_none() || j.nodes[at.file] != own { continue };
                 for c in &d.caps {
@@ -143,11 +142,7 @@ fn read(l: &Loaded, ms: &[Member], es: &Buf<Entry>, own: Option<usize>) -> Optio
             Item::Extern(x) => {
                 let Some(p) = core.places.get(x.line) else { continue };
                 if own.is_none() || j.nodes[p.file] != own { continue };
-                let row: Buf<Buf<u8>> = Buf::new();
-                match &x.row {
-                    Some(r) => for a in r { row.push(Buf::from_slice(a.as_bytes())) },
-                    None => row.push(Buf::from_slice(b"foreign")),
-                };
+                let row = row_of(x);
                 while let Some(what) = row.pop() {
                     let how = String::from_fmt(f"extern `{x.name}` performs");
                     j.roots.push(Outside { at: p, how, what })
@@ -168,21 +163,37 @@ fn includes(effects: &Buf<&EffectDecl>, n: &[u8], out: &mut Buf<Buf<u8>>) with A
     }
 }
 
-// What the function `d` asks for: of each capability its effect, and what its entry says it does
-// with none.
-fn asked(d: &FnDecl, at: Place, es: &Buf<Entry>) -> Asked with Alloc {
-    let (caps, atoms): (Buf<Buf<u8>>, Buf<Buf<u8>>) = (Buf::new(), Buf::new());
-    let n = d.name.as_bytes();
-    for c in &d.caps { once(&mut caps, c.effect.as_bytes()) };
-    for e in es {
-        if !(e.sort is Sort::Fn) || e.name.as_bytes() != n { continue };
-        for l in e.lines.lines() {
-            if l == b"runs foreign code" { once(&mut atoms, b"foreign") };
-            let r = l.strip_prefix(b"performs with no capability: ") ?? continue;
-            for a in r.split_str(b", ") { once(&mut atoms, a) }
+// The atoms `x` performs: its declared row, `foreign` without one.
+fn row_of(x: &ExternDecl) -> Buf<Buf<u8>> with Alloc {
+    let row: Buf<Buf<u8>> = Buf::new();
+    match &x.row {
+        Some(r) => for a in r { row.push(Buf::from_slice(a.as_bytes())) },
+        None => row.push(Buf::from_slice(b"foreign")),
+    };
+    row
+}
+
+// What item `i` names that a ceiling bounds, in the order it is told: its code's row, what that performs
+// with no capability as its entry in `es` says, the rows of the closures its types name, an
+// extern's.
+fn asked(i: &Item, es: &Buf<Entry>) -> Buf<(How, Buf<u8>)> with Alloc {
+    let out: Buf<(How, Buf<u8>)> = Buf::new();
+    if let (Some((sort, takes)), Some(n)) = (code(i), i.name()) {
+        for e in &takes { out.push((How::Takes, Buf::from_slice(*e))) };
+        for e in es {
+            if e.sort != sort || e.name.as_bytes() != n.as_bytes() { continue };
+            for l in e.lines.lines() {
+                if l == b"runs foreign code" {
+                    out.push((How::Performs, Buf::from_slice(b"foreign")))
+                };
+                let r = l.strip_prefix(b"performs with no capability: ") ?? continue;
+                for a in r.split_str(b", ") { out.push((How::Performs, Buf::from_slice(a))) }
+            }
         }
     };
-    Asked { name: Buf::from_slice(n), at, caps, atoms }
+    for e in closures(i).into_iter() { out.push((How::Closure, e)) };
+    if let Item::Extern(x) = i { for a in row_of(x).into_iter() { out.push((How::Declares, a)) } };
+    out
 }
 
 fn once(to: &mut Buf<Buf<u8>>, n: &[u8]) with Alloc {
@@ -306,9 +317,9 @@ fn shown(n: &[u8]) -> String with Alloc {
     out
 }
 
-// Holds the functions of the package that `e` names to what its `dep` line gives them, or to the
+// Holds what the package that `e` names lets its depender run to what its `dep` line gives them, or to the
 // ceiling that package gives itself.
-fn dependency(l: &mut Loaded, j: &Judge, e: Edge, to: &mut Buf<Diagnostic>) with
+fn dependency(l: &mut Loaded, j: &Judge, es: &Buf<Entry>, e: Edge, to: &mut Buf<Diagnostic>) with
     Files,
     Alloc,
     Panic,
@@ -325,21 +336,27 @@ fn dependency(l: &mut Loaded, j: &Judge, e: Edge, to: &mut Buf<Diagnostic>) with
         let note = String::from_fmt(
             f"the ceiling of dependency `{dep.name}`: widen it here, or narrow the dependency",
         );
-        functions(l, j, e.to, &a, c, &gives, (line, &note), to)
+        items(l, j, es, e.to, &a, c, &gives, (line, &note), to)
     } else if let Some(c) = &own.lib {
         let a = admitted(l, j, e.to, c, &whose, None, to);
         let note = String::from_fmt(
             f"the `lib` ceiling package `{own.name}` declares for itself, which a `dep` line without one takes",
         );
-        functions(l, j, e.to, &a, c, &gives, (at, &note), to)
+        items(l, j, es, e.to, &a, c, &gives, (at, &note), to)
     }
 }
 
-// The `pub` functions of package `node` that name what `a` does not admit and the package does not
-// declare: a foreign effect is the root's to give, whoever declares it.
-fn functions(
+// Whether package `node` depends on package `on`, itself or through others.
+fn depends(l: &Loaded, node: usize, on: usize) -> Bool with Alloc, Panic {
+    node != on && l.graph.reached(node).contains(&on)
+}
+
+// What package `node` lets code outside it run that names what `a` does not admit and neither that
+// package nor the item's own declares: a foreign effect is the root's to give, whoever declares it.
+fn items(
     l: &Loaded,
     j: &Judge,
+    es: &Buf<Entry>,
     node: usize,
     a: &Admits,
     of: &Buf<Buf<u8>>,
@@ -347,26 +364,66 @@ fn functions(
     note: (Place, &String),
     to: &mut Buf<Diagnostic>,
 ) with Alloc, Panic {
-    for f in &j.fns {
-        if j.nodes[f.at.file] != Some(node) { continue };
-        let who = l.names.shown(f.at.file, &f.name);
-        let told = |how: Str, what: &[u8]| {
-            let m = String::from_fmt(
-                f"`{who}` {how} `{shown(what)}`, outside the ceiling `{Written(of)}` {gives}",
+    let Some(core) = &l.core else { return };
+    let below: Buf<Bool> = Buf::new();
+    for n in 0..l.graph.nodes.len() { below.push(depends(l, node, n)) };
+    let node_at = |line: u32| match core.places.get(line) {
+        Some(p) => j.nodes[p.file],
+        None => None,
+    };
+    let whose = |line: u32| match node_at(line) {
+        Some(n) if n == node => Whose::Own,
+        Some(n) if below[n] => Whose::Beneath,
+        _ => Whose::Other,
+    };
+    for k in reached(core, l.imports.as_ref(), l.names.exposed(), whose).into_iter() {
+        let i = &core.items[k];
+        let (Some(at), Some(name)) = (core.places.get(i.line()), i.name()) else { continue };
+        let from = node_at(i.line());
+        let who = l.names.shown(at.file, name.as_bytes());
+        // `H::_`, the clause of an effect-generic handler.
+        let who = who.as_bytes().strip_suffix(b"::_") ?? who.as_bytes();
+        let told: Buf<Buf<u8>> = Buf::new();
+        for (how, what) in asked(i, es).into_iter() {
+            let own = j.known.iter().any(
+                |k| k.name == what
+                    && !k.foreign
+                    && k.node.is_some()
+                    && (k.node == Some(node) || k.node == from),
             );
-            to.push(Diagnostic::error(RULE, f.at, &m).note(note.0, note.1))
-        };
-        for c in &f.caps {
-            let own = j.known.iter().any(|k| k.name == *c && k.node == Some(node) && !k.foreign);
-            if !own && !a.effect(c) { told("takes", c) }
-        };
-        for m in &f.atoms { if !a.atom(m) { told("performs with no capability", m) } }
+            let within = match how {
+                How::Takes | How::Closure => own || a.effect(&what),
+                How::Performs | How::Declares => a.atom(&what),
+            };
+            if within || told.contains(&what) { continue };
+            let m = match how {
+                How::Takes => if i is Item::Struct(_) {
+                    String::from_fmt(f"the drop of `{who}` takes")
+                } else {
+                    String::from_fmt(f"`{who}` takes")
+                },
+                How::Performs => if i is Item::Struct(_) {
+                    String::from_fmt(f"the drop of `{who}` performs with no capability")
+                } else {
+                    String::from_fmt(f"`{who}` performs with no capability")
+                },
+                How::Closure => String::from_fmt(f"a boxed closure in `{who}` takes"),
+                How::Declares => String::from_fmt(f"extern `{who}` performs"),
+            };
+            m.push_fmt(f" `{shown(&what)}`, outside the ceiling `{Written(of)}` {gives}");
+            // One of a package beneath is bounded for what the dependency hands on of it.
+            if let Some(n) = from && n != node {
+                m.push_fmt(f", which hands on what `{l.graph.nodes[n].package.name}` declares")
+            };
+            to.push(Diagnostic::error(RULE, at, &m).note(note.0, note.1));
+            told.push(what)
+        }
     }
 }
 
-// Holds the roots and the externs of the entry's package `node` to its `app` ceiling, and its `pub`
-// functions to its `lib` one.
-fn itself(l: &mut Loaded, j: &Judge, node: usize, to: &mut Buf<Diagnostic>) with
+// Holds the roots and the externs of the entry's package `node` to its `app` ceiling, and what it lets
+// others run to its `lib` one.
+fn itself(l: &mut Loaded, j: &Judge, es: &Buf<Entry>, node: usize, to: &mut Buf<Diagnostic>) with
     Files,
     Alloc,
     Panic,
@@ -392,8 +449,8 @@ fn itself(l: &mut Loaded, j: &Judge, node: usize, to: &mut Buf<Diagnostic>) with
     if let Some(lib) = &p.lib {
         let a = admitted(l, j, node, lib, &whose, Some(line), to);
         let note = String::from_fmt(
-            f"the `lib` ceiling of package `{p.name}`: widen it here, or narrow the function",
+            f"the `lib` ceiling of package `{p.name}`: widen it here, or narrow the item",
         );
-        functions(l, j, node, &a, lib, &gives, (line, &note), to)
+        items(l, j, es, node, &a, lib, &gives, (line, &note), to)
     }
 }

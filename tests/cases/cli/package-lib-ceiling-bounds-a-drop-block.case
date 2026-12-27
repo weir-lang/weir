@@ -1,0 +1,57 @@
+# A package's own `lib` ceiling bounds what it lets others run as a depender's would, a `drop` block among
+# it, and is the ceiling of a `dep` line that writes none (R-Ceiling clause 5).
+-- file dep/weir.pkg
+package d lib with {}
+-- file dep/token.weir
+pub struct Token {
+    n: Inner,
+}
+
+struct Inner {
+    n: Int,
+} drop with Stdout {
+    Stdout.write("dropped\n")
+}
+
+pub fn token() -> Token {
+    Token { n: Inner { n: 1 } }
+}
+-- run cd dep; weir interface --bless token.weir
+-- exit 1
+-- err
+error[R-Ceiling]: the drop of `Inner` takes `Stdout`, outside the ceiling `with {}` that package `d`
+                  gives itself in `weir.pkg`
+ --> token.weir:5:1
+  |
+5 | struct Inner {
+  | ^^^^^^^^^^^^^^
+...
+9 | }
+  | ^
+note: the `lib` ceiling of package `d`: widen it here, or narrow the item
+ --> weir.pkg:1:1
+
+-- run cd dep; weir check --lib --format short token.weir
+-- exit 1
+-- err
+token.weir:1:1: error[R-Interface]: `token.iface` is missing: it commits the interfaces of the file's `pub` item; `weir interface --bless token.weir` rewrites it
+token.iface:1:1: help: write `token.iface`
+token.weir:5:1: error[R-Ceiling]: the drop of `Inner` takes `Stdout`, outside the ceiling `with {}` that package `d` gives itself in `weir.pkg`
+weir.pkg:1:1: note: the `lib` ceiling of package `d`: widen it here, or narrow the item
+-- file app/main.weir
+use d::token::{token};
+
+fn main() with Stdout {
+    Stdout.write("main\n");
+    let _t = token();
+}
+-- file app/weir.pkg
+package app
+dep d path ../dep
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+../dep/token.weir:1:1: error[R-Interface]: `../dep/token.iface` is missing: it commits the interfaces of the file's `pub` item; package `d` rewrites it: `weir interface --bless ../dep/token.weir`
+../dep/token.iface:1:1: help: write `../dep/token.iface`
+../dep/token.weir:5:1: error[R-Ceiling]: the drop of `d::token::Inner` takes `Stdout`, outside the ceiling `with {}` that `weir.pkg` gives dependency `d`
+../dep/weir.pkg:1:1: note: the `lib` ceiling package `d` declares for itself, which a `dep` line without one takes
