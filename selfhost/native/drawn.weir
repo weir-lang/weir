@@ -1081,6 +1081,66 @@ fn outermost(m: &mut Mir, f: FunId, split: Bool) with Alloc, Panic {
     m.finish()
 }
 
+// Says where a switch of `r` on numbers with gaps goes, for each of its cases, for what is beside each and
+// for the ends: a few of the numbers around 63, 64 and 127, of the largest and of any, each to one of
+// `ways` labels, runs of them to one.
+pub fn gaps(r: Rep, ways: u64) -> Mir with Random, Alloc {alloc: tail}, Panic {
+    let top = match r {
+        Rep::I8 => 0xFF,
+        Rep::I16 => 0xFFFF,
+        Rep::I32 => 0xFFFF_FFFF,
+        _ => u64::MAX,
+    };
+    let row: Buf<(u64, u64)> = Buf::new();
+    for _ in 0..1 + below(7) {
+        let base = [
+            below(8),
+            40 + below(20),
+            61 + below(6),
+            125 + below(5),
+            top - below(3),
+            next_u64() & top,
+        ];
+        let value = base[usize::try_from(below(6)).expect("a kind")];
+        let to = below(ways.max(1));
+        for k in 0..1 + below(3) {
+            let v = value +% k & top;
+            if !row.iter().any(|x| x.0 == v) { row.push((v, to)) }
+        }
+    };
+    let probes: Buf<u64> = Buf::from_slice(&[0, 1, 62, 63, 64, 65, 127, 128, top - 1, top]);
+    for x in &row { for d in [0u64, 1, u64::MAX, 64, 0 -% 64u64] { probes.push(x.0 +% d & top) } };
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(8, 8));
+        for &p in &probes {
+            let to: Buf<Label> = Buf::new();
+            for _ in 0..ways { to.push(label()) };
+            let (other, on) = (label(), label());
+            let cases: Buf<Case> = Buf::new();
+            for x in &row {
+                cases.push(Case { value: x.0, to: to[usize::try_from(x.1).expect("a label")] })
+            };
+            put(Inst::Store(I64, Val::Bits(p), g, 8));
+            switch(r, load(r, g, 1), &cases, other);
+            for l in &to, k in 0u64.. {
+                put(Inst::Label(*l));
+                runtime(Rt::OutUint, &[Val::Bits(k)], None);
+                put(Inst::Jump(on))
+            };
+            put(Inst::Label(other));
+            runtime(Rt::OutUint, &[Val::Bits(99)], None);
+            put(Inst::Jump(on));
+            put(Inst::Label(on))
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m
+}
+
 // A program of one function whose `count` blocks go to each other as chance has it, into the middle
 // of a loop too, as code that `native::step` split does. Each says that it ran and goes on by what
 // a variable holds, for a few hundred turns. Where `crowd` is not 0 few say so, so few call, and
