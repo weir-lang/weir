@@ -11,7 +11,7 @@ use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
 use rt::block::{block_giving, block_on, deadlock, device_turn, is_woken, may_be_chosen, pump_idle};
-use rt::block::{turn_beside};
+use rt::block::{gives_way, turn_beside};
 use rt::flight::{How, complete, each_loopback, is_all_simulated, is_cancelled, is_faultable, list};
 use rt::flight::{reap_listed, submit_loose, take_loopback, wake_reapers};
 use rt::futex::{Futex, Word, lock, unlock};
@@ -128,23 +128,14 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
     if s.hand.load(Relaxed) != 0 { halt("`slot_next` with a continuation in hand") };
     s.none_inflight = -1;
     s.owes = false;
-    // So while a thread finds continuations ready, each op on its worker is submitted, and each
-    // completion readied, within `TURN` of them; a queue is first in, first out, so what is readied
-    // runs after what was queued before it.
-    let way = false;
-    let k: At<Frame> = At(0);
-    if s.due <= 0 {
-        way = device_turn(s);
-        k = take_held(me)
-    };
-    if k.is_none() && !way { k = next(me) };
+    let k = find(me);
     if k.is_none() {
         if *in_par() == 0 {
             if quiet(t).is_none() { return WAIT };
             s.row_ends();
             return NONE
         };
-        match wait_next(t, me, way) {
+        match wait_next(t, me) {
             Ok(got) => {
                 k = got;
             },
@@ -163,35 +154,60 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
     TAKEN
 }
 
-// Waits for a continuation, on a thread of a `par`, or, `Err`, until the table is quiet with so many
-// in flight. One that gives `way` waits first, though a continuation is ready.
+// The continuation that a `slot_next` finds, or none. So while a thread finds continuations ready,
+// each op on its worker is submitted, and each completion readied, within `TURN` of them; a queue is
+// first in, first out, so what is readied runs after what was queued before it.
+fn find(me: At<Shard>) -> At<Frame> with Working {
+    if me.get().due <= 0 { find_at_turn(me) } else { next(me) }
+}
+
 #[inline(never)]
-fn wait_next(t: At<Table>, me: At<Shard>, way: Bool) -> Result<At<Frame>, i64> with Working {
+fn find_at_turn(me: At<Shard>) -> At<Frame> with Working {
+    let s = me.get();
+    device_turn(s);
+    let k = take_held(me);
+    if k.is_none() && !gives_way(s) { next(me) } else { k }
+}
+
+// Waits for a continuation, on a thread of a `par`, or, `Err`, until the table is quiet with so many
+// in flight. One that is to give way waits first, though a continuation is ready.
+#[inline(never)]
+fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working {
     if may_nap(me) { return nap_next(t, me) };
     let s = me.get();
     let table = t.get();
+    let serial = mine().serial;
     loop {
         enter();
         table.locked_sleepers.fetch_add(1, SeqCst);
         table.sleepers.fetch_add(1, SeqCst);
         s.idle.store(1, SeqCst);
         // Not on a quiet table: who finished the last there has roused who sleeps, and no other will.
-        let to: At<Serial> = if way && 0 < s.len.load(SeqCst) { turn_beside(t) } else { At(0) };
+        let to: At<Serial> = if gives_way(s) && 0 < s.len.load(SeqCst) {
+            turn_beside(t)
+        } else {
+            At(0)
+        };
         if !to.is_none() { s.gave = s.due };
-        way = false;
         let k = if to.is_none() { next(me) } else { At(0) };
         let rest = if k.is_none() && to.is_none() { quiet(t) } else { None };
         if k.is_none() && rest.is_none() {
             block_giving(NEXT, me.0, 0, to);
-            k = next(me);
-            if k.is_none() { rest = quiet(t) }
+            if serial.is_none() {
+                k = next(me);
+                if k.is_none() { rest = quiet(t) }
+            }
         };
         s.idle.store(0, SeqCst);
         table.sleepers.fetch_sub(1, SeqCst);
         table.locked_sleepers.fetch_sub(1, SeqCst);
         leave();
         if !k.is_none() { return Ok(k) };
-        if let Some(inflight) = rest { return Err(inflight) }
+        if let Some(inflight) = rest { return Err(inflight) };
+        // One that takes turns begins again, as the interpreter does: the threads beside it took
+        // continuations of the same row meanwhile.
+        k = find(me);
+        if !k.is_none() { return Ok(k) }
     }
 }
 

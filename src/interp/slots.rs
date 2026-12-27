@@ -97,8 +97,10 @@ pub(super) struct TableParts<'p> {
     /// By simulated thread: continuations it took with `slot_next` and has not marked done; the
     /// table's running count is their sum.
     running: Total<usize>,
-    /// Its hand-outs since a `slot_next` last found it idle.
-    row: Res<Row>,
+    /// Its hand-outs since a `slot_next` last found it idle. Unrecorded, since the containers
+    /// beside it order every step that changes it: a hand-out pops `ready`, a `slot_next` that
+    /// ends the row finds `ready` empty, and two of those commute.
+    row: Row,
     /// Device ops in flight: each keeps its continuation until `slot_reap` completes it.
     pub(super) inflight: Res<Vec<InFlight<'p>>>,
     /// The table's blocking calls (`sys_run_in`), one resource with `inflight`: a cancel
@@ -190,7 +192,7 @@ impl<'p> SlotTable<'p> {
                 ready: Queue::new(Field::Ready(t), log),
                 hands: Total::new(Field::Hands(t), log),
                 running: Total::new(Field::Running(t), log),
-                row: Res::new(Row::default(), Key::At(Field::Row, t), log),
+                row: Row::default(),
                 inflight: Res::new(Vec::new(), Key::At(Field::Inflight, t), log),
                 blocking: Res::new(Blocking::default(), Key::At(Field::Inflight, t), log),
                 done: Total::new(Field::Done(t), log),
@@ -577,10 +579,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     Some((c, l)) => {
                         *p.hands.get_mut(me) = Some(c);
                         *p.running.get_mut(me) += 1;
-                        let row = p.row.get_mut();
-                        row.handed += 1;
-                        if row.way == Way::Gave {
-                            row.way = Way::Give;
+                        p.row.handed += 1;
+                        if p.row.way == Way::Gave {
+                            p.row.way = Way::Give;
                         }
                         self.hand_out(t, c, &l);
                         Value::Bool(true)
@@ -589,7 +590,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         return Ok(Slotted::Next);
                     }
                     None => {
-                        *p.row.get_mut() = Row::default();
+                        p.row = Row::default();
                         self.acquire_done(t);
                         Value::Bool(false)
                     }
@@ -1059,7 +1060,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// on, the thread beside the running one that this one gives way to, once between two
     /// hand-outs.
     pub(super) fn before_next(&mut self, t: Id) -> R<Option<usize>> {
-        let row = self.tables.parts_mut(t).row.get_mut();
+        let row = &mut self.tables.parts_mut(t).row;
         if row.handed == TURN_TAKES {
             row.handed = 0;
             if row.way == Way::Keep {
@@ -1068,12 +1069,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             self.device_turn(t)?;
         }
         let p = self.tables[t].view();
-        if p.row.get().way != Way::Give || p.ready.is_empty() {
+        if p.row.way != Way::Give || p.ready.is_empty() {
             return Ok(None);
         }
         let to = self.next_beside(t);
         if to.is_some() {
-            self.tables.parts_mut(t).row.get_mut().way = Way::Gave;
+            self.tables.parts_mut(t).row.way = Way::Gave;
         }
         Ok(to)
     }

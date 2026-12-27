@@ -186,23 +186,24 @@ fn pump_bounded(s: &Shard) with Working {
 // The device's turn (docs/core.md §4 *Device turn*), once the table of the thread's shard `s` handed
 // out `TURN` continuations on end. A thread that finds one never waits, and only a wait would pump
 // its worker, move the simulated device's clock or give its turn away: tasks that yield in a loop
-// would keep what they wait for from ever happening. With no lock held. Whether the thread is to
-// give way before it takes a continuation, as one that takes turns does from the first turn since
-// the table was quiet, once between two taken.
-#[inline(never)]
-pub fn device_turn(s: &mut Shard) -> Bool with Working {
-    if !s.open || s.due <= -TURN {
-        if is_real() {
-            poll()
-        } else {
-            enter();
-            complete_due(s.table);
-            leave()
-        };
-        s.open = !mine().serial.is_none();
-        s.due = if s.open { 0 } else { TURN };
-        s.gave = 1
+// would keep what they wait for from ever happening. With no lock held.
+pub fn device_turn(s: &mut Shard) with Working {
+    if s.open && -TURN < s.due { return };
+    if is_real() {
+        poll()
+    } else {
+        enter();
+        complete_due(s.table);
+        leave()
     };
+    s.open = !mine().serial.is_none();
+    s.due = if s.open { 0 } else { TURN };
+    s.gave = 1
+}
+
+// Whether the thread of `s` is to give way before it takes a continuation, as one that takes turns
+// does from the first turn since the table was quiet, once between two taken.
+pub fn gives_way(s: &Shard) -> Bool {
     s.open && *in_par() != 0 && s.gave != s.due
 }
 
@@ -236,28 +237,36 @@ fn serves(w: &Waiter, t: At<Table>) -> Bool {
 
 // ── Nothing can go on ──
 
-// Whether a sleep due at `until` comes before the one picked: of equals the last, but the caller's
-// own before all.
-fn is_before(until: i64, pick: Option<(At<Waiter>, i64)>) -> Bool {
+// Whether the sleep of `w`, due at `until`, comes before the one picked: of equals the last, but the
+// caller's own before all, or after all where it waited for a timer first (`late`), as the
+// interpreter's.
+fn is_before(w: At<Waiter>, until: i64, pick: Option<(At<Waiter>, i64)>, late: Bool) -> Bool {
     match pick {
         None => true,
-        Some((p, at)) => until < at || until == at && p.0 != my_waiter().0,
+        Some((p, at)) => {
+            let other = if late { w } else { p };
+            until < at || until == at && other.0 != my_waiter().0
+        },
     }
 }
 
 // Has the earliest sleep fall due. Its waiter, or none where no thread sleeps.
-fn fire_sleep() -> Option<At<Waiter>> {
+fn fire_sleep(late: Bool) -> Option<At<Waiter>> {
     let pick: Option<(At<Waiter>, i64)> = None;
     let threads = &shared().serials;
     if threads.is_empty() {
         for w in all_waiters() {
-            if let Some(until) = sleeps(w) && is_before(until, pick) { pick = Some((w, until)) }
+            if let Some(until) = sleeps(w) && is_before(w, until, pick, late) {
+                pick = Some((w, until))
+            }
         }
     } else {
         for t in threads.iter() {
             let w = t.get().waiter;
             if w.is_none() { continue };
-            if let Some(until) = sleeps(w) && is_before(until, pick) { pick = Some((w, until)) }
+            if let Some(until) = sleeps(w) && is_before(w, until, pick, late) {
+                pick = Some((w, until))
+            }
         }
     };
     let (w, _until) = pick?;
@@ -281,7 +290,7 @@ pub fn settle() -> Bool with Working {
         if !own.is_none() && is_over(own.get()) { return true };
         if all_waiters().any(|w| is_over(w.get())) { return false }
     };
-    let Some(w) = fire_sleep() else { deadlock() };
+    let Some(w) = fire_sleep(false) else { deadlock() };
     if w.0 == my_waiter().0 { return true };
     wake_waiter(w);
     false
@@ -319,12 +328,14 @@ pub fn pass_turn() with Working {
     let own = mine().serial.get();
     let pick = next_turn();
     if !is_real() {
+        let late = false;
         while pick.is_none() && fire_timer(next_sleep()) {
+            late = true;
             pick = next_turn();
             if pick.is_none() && !own.waiter.is_none() && is_over(own.waiter.get()) { return }
         };
         if pick.is_none() {
-            let Some(due) = fire_sleep() else { deadlock() };
+            let Some(due) = fire_sleep(late) else { deadlock() };
             if due.0 == my_waiter().0 { return };
             if let Some(t) = s.serials.iter().find(|t| t.get().waiter.0 == due.0) { pick = *t }
         }

@@ -4183,8 +4183,10 @@ fn mixed_devices_reaper_wakes_on_empty_table() {
 /// under `--sequential-par`), and sleepers wake in deadline order; threaded too, where the last
 /// running thread that blocks or ends makes the earliest sleep due, and the clock ends at the
 /// latest deadline, not the delays' sum (decision 11795); sleepers and table timers fall due in
-/// one deadline order, a timer due first completed with no reap (decision 11797). Every run,
-/// both modes.
+/// one deadline order, a timer due first completed with no reap (decision 11797). A table that
+/// hands out 61 continuations in a row moves the clock on by a millisecond (decision 16748), at
+/// the same one as the interpreter (`sleepers_forty`, `yielders_beside_naps`). Every run, both
+/// modes.
 #[test]
 fn sim_sleeps_wait_their_turn() {
     // `false`: threaded, the order is the threads' and only an outcome is pinned, as when a
@@ -4242,7 +4244,17 @@ fn sim_sleeps_wait_their_turn() {
         ),
         (
             include_str!("native/sleepers_forty.w"),
-            "outcome: value 8782080\ntrace: \n",
+            "outcome: value 1008639080\ntrace: \n",
+            false,
+        ),
+        (
+            include_str!("native/sleepers_tie_after_timer.w"),
+            "outcome: value 16570795898\ntrace: \n",
+            false,
+        ),
+        (
+            include_str!("native/yielders_beside_naps.w"),
+            "outcome: value 15007083000116\ntrace: \n",
             false,
         ),
         (
