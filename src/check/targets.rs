@@ -961,6 +961,34 @@ impl Ctx {
         });
         own
     }
+    /// Whether a value holding `origins` holds a loan of storage `h`'s own, an element range of
+    /// it included (`s.b = &s.a`).
+    pub(super) fn lends_storage_of(&self, origins: &BTreeSet<usize>, h: usize) -> bool {
+        let of_h = |&x: &usize| {
+            x == h
+                || (self.element_ancestors(x).into_iter())
+                    .any(|e| self.nodes.elements[&e].of.contains(&h))
+        };
+        (origins.iter().filter_map(|l| self.nodes.loans.get(l))).any(|l| l.base.iter().any(of_h))
+    }
+
+    /// Whether a local `h` holding `held`, tied to the one `&mut` it held, is no longer once one
+    /// holding `origins` replaces that (R-Escape clause 4): it holds no loan of its own storage,
+    /// and none taken through the new one.
+    pub(super) fn untied(
+        &self,
+        held: &BTreeSet<usize>,
+        h: usize,
+        origins: &BTreeSet<usize>,
+    ) -> bool {
+        let excl = |l: &usize| self.nodes.loans.get(l).is_some_and(|l| l.excl);
+        let new = self.outermost(origins.iter().copied().filter(excl).collect());
+        let rest: Vec<usize> = (held.iter().copied())
+            .filter(|l| !origins.contains(l) && self.nodes.loans.contains_key(l))
+            .collect();
+        let past = self.gone_past(&rest);
+        !new.is_empty() && !new.iter().any(|l| past.contains(l)) && !self.lends_storage_of(held, h)
+    }
     /// The loans those of `own` were taken through, at every depth.
     pub(super) fn gone_past(&self, own: &[usize]) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();

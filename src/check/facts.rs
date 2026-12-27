@@ -903,6 +903,7 @@ impl<'p> Checker<'p> {
             .flat_map(|(_, l)| l.base.iter().copied())
             .collect();
         storage.extend(may);
+        storage.extend(ctx.past_payload(flow, &storage));
         let lent = self.field_path(ctx, place).map(|(p, _)| p);
         if let Some(p) = &lent
             && !p.deref
@@ -1127,6 +1128,8 @@ impl<'p> Checker<'p> {
 
     /// Forgets each field read through a borrow that reaches what `writes` holds (`reaches`).
     pub(super) fn forget_reached(&self, ctx: &Ctx, flow: &mut Flow, writes: &BTreeSet<usize>) {
+        let past = ctx.past_payload(flow, writes);
+        let writes = &(writes | &past);
         let fields = ctx.fields.borrow();
         let mut met: BTreeMap<usize, bool> = BTreeMap::new();
         flow.kill_fields(|flow, i| {

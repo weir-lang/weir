@@ -34,12 +34,12 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.14 | `ambient` | 172 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.16 | `data-race` | 266 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
-| 8.18 | `shape` | 90 | 49 | yes | `w4_sound` |
-| 8.19 | `fact` | 251 | 0 | no | none |
+| 8.18 | `shape` | 90 | 51 | yes | `w4_sound` |
+| 8.19 | `fact` | 252 | 0 | no | none |
 | 8.20 | `raw` | 99 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 223 | 0 | no | none |
-| 8.23 | `frozen-referent` | 550 | 215 | yes | `w4_sound` |
+| 8.23 | `frozen-referent` | 552 | 222 | yes | `w4_sound` |
 | 8.24 | `noalias` | 80 | 15 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 75 | 9 | no | none |
 

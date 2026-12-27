@@ -831,6 +831,68 @@ impl Checker<'_> {
             return;
         }
         self.moved_ends_reborrows(ctx, flow, &info.origins, || print::expr(e), e.span);
+        self.received_ends_reborrows(ctx, flow, e, info);
+    }
+
+    /// Whether every borrow position of a `ty`, and of what those point to, is a shared borrow,
+    /// and none of it is a value whose borrows no position shows.
+    pub(super) fn holds_shared_alone(&self, ty: &Ty) -> bool {
+        let mut open = Vec::new();
+        super::tywalk::ty_params(ty, &mut open);
+        if !open.is_empty() || self.owns_cont(ty) {
+            return false;
+        }
+        let mut seen = Vec::new();
+        let mut work = vec![ty.clone()];
+        while let Some(t) = work.pop() {
+            let mut held = Vec::new();
+            self.borrow_positions(&t, &mut held);
+            for p in held {
+                let Ty::Borrow(Mutability::Shared, to, _) = p else {
+                    return false;
+                };
+                if !seen.contains(&to) {
+                    seen.push(to.clone());
+                    work.push(*to);
+                }
+            }
+        }
+        !seen.is_empty()
+    }
+
+    /// `moved_ends_reborrows` for the `&mut`s the unit received among what `info`, the value read
+    /// out of place `e`, holds: no loan here stands for one, so what was taken through it is
+    /// each loan of the storage it points to that no exclusive loan of the value lends.
+    fn received_ends_reborrows(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        e: &Expr,
+        info: &ExprInfo,
+    ) {
+        if ctx.nodes.loans.is_empty() || !info.origins.iter().any(|&x| ctx.received_mut(x)) {
+            return;
+        }
+        let own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
+        let lent: BTreeSet<usize> = (own.iter())
+            .filter_map(|l| ctx.nodes.loans.get(l).filter(|loan| loan.excl))
+            .flat_map(|loan| loan.base.iter().copied())
+            .collect();
+        let ws = (Grain::Nodes, Writes::Places);
+        let base: BTreeSet<usize> = (self
+            .value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws)
+            .into_iter())
+        .filter(|x| ctx.received_mut(*x) && !lent.contains(x))
+        .collect();
+        if base.is_empty() {
+            return;
+        }
+        let lp = LoanPlace {
+            base,
+            ..LoanPlace::default()
+        };
+        let end = || LoanEnd::Use(print::expr(e));
+        self.end_loans_as(ctx, flow, &lp, &own, (end, e.span));
     }
 
     /// R-Loan clause 14 (design decision 86) [from Rust: an `&mut` is moved or implicitly

@@ -1455,6 +1455,10 @@ mut_register mut_heldMutStep
 theorem mut_movedEndsReborrows (os n) : PS p md (movedEndsReborrows os n) fun _ => True := by
   unfold movedEndsReborrows; mut_tac
 mut_register mut_movedEndsReborrows
+theorem mut_receivedEndsReborrows (q t os n) :
+    PS p md (receivedEndsReborrows q t os n) fun _ => True := by
+  unfold receivedEndsReborrows; mut_tac
+mut_register mut_receivedEndsReborrows
 theorem mut_useEndsReborrows (q t os n) : PS p md (useEndsReborrows q t os n) fun _ => True := by
   unfold useEndsReborrows; mut_tac
 mut_register mut_useEndsReborrows
