@@ -1,5 +1,6 @@
 // corpus.md §5.K.4 R-owned-struct-arc-clones-race ❌ R-Spawn: two tasks hold an `Arc` clone each of a struct owning its home, and one writes a node of the region both share
-//~ ERROR R-Spawn @64
+//~ ERROR R-Spawn @65
+//~ UNCHECKED violation data-race
 // Neither clone owns the region alone, so the write is of the enclosing code's storage, whose owner the clones left behind (R-Spawn clause 12, decision 16800). A writable region opened afresh under each clone would hide the race.
 effect Tasks {
     tail op open() -> Group;

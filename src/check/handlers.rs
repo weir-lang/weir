@@ -1239,14 +1239,17 @@ impl<'p> Checker<'p> {
         // It writes what those clauses write, as an instance writes what its Δ_inst's do
         // (R-Spawn clauses 13, 26): its own clauses see none of it (`CapInfo::own_puts`).
         let state_puts = |ctx: &Ctx, used: &dyn Fn(usize) -> bool| -> BTreeSet<Storage> {
-            (ctor_args.origins.iter().enumerate())
+            // Past a wrong count (W-Arity) an argument has no field.
+            (ctor_args.origins.iter().take(fpts.len()).enumerate())
                 .filter(|(i, _)| used(*i))
                 .flat_map(|(_, o)| ctx.backings(flow, o))
                 .flat_map(|b| b.reached_puts().cloned())
                 .collect()
         };
         let runs = |i: usize| {
-            used.contains(&i) || lent_owners.contains(&i) || matches!(fpts[i], Ty::Slots(..))
+            // One given past the fields is W-Arity's to refuse.
+            let table = fpts.get(i).is_some_and(|t| matches!(t, Ty::Slots(..)));
+            used.contains(&i) || lent_owners.contains(&i) || table
         };
         let clause_puts = state_puts(ctx, &runs);
         let fin_owner_puts = state_puts(ctx, &|i| fin_used.contains(&i));
@@ -3361,7 +3364,7 @@ impl<'p> Checker<'p> {
         let Ty::Named(n, _, args) = ty else {
             return Vec::new();
         };
-        if !seen.insert(ty.to_string()) {
+        if !seen.insert(self.idx.once(ty).to_string()) {
             return Vec::new();
         }
         self.idx.fields_at(n, args).unwrap_or_default()

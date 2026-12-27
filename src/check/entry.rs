@@ -145,7 +145,7 @@ impl Checker<'_> {
     /// Below stand-in `top` of what value `id` received, standing for the storage the borrows
     /// among `held` (the received types) point to: a stand-in per borrow position that storage
     /// holds (`borrow_positions`), at every depth, held by the one above it, down to storage
-    /// that holds no borrow. Positions of one type share one stand-in (`position_key`): a
+    /// that holds no borrow. Positions of one type share one stand-in (`Index::once`): a
     /// recursive type's storage is one node, and so is the storage two positions of one type
     /// point to, wherever they are. So the walk makes at most one stand-in per type of borrow
     /// position the received types reach and reads each one's positions once: finitely many,
@@ -169,7 +169,7 @@ impl Checker<'_> {
         // Each position type's stand-in.
         let mut made: FxMap<Ty, usize> = FxMap::default();
         for b in &first {
-            made.entry(self.position_key(b)).or_insert(top);
+            made.entry(self.idx.once(b)).or_insert(top);
         }
         self.receive_under(ctx, flow, (id, top, 2), &first, home, &mut made, out);
     }
@@ -197,7 +197,7 @@ impl Checker<'_> {
             if below[..i].contains(c) {
                 continue;
             }
-            let key = self.position_key(c);
+            let key = self.idx.once(c);
             if let Some(&n) = made.get(&key) {
                 flow.add_origins(&ctx.locals, holder, [n]);
                 continue;
@@ -272,17 +272,6 @@ impl Checker<'_> {
             _ => None,
         };
         Some(field.unwrap_or_else(|| "a boxed closure".to_string()))
-    }
-
-    /// What the stand-ins of a received value are shared by: a borrow position's type, an
-    /// instance; in a program with an expansive cycle (W-Type clause 13), whose instances are
-    /// unbounded, that type with its declarations' arguments dropped, as `Index::seen_key`
-    /// cuts its walks there.
-    pub(super) fn position_key(&self, c: &Ty) -> Ty {
-        match self.idx.finite() {
-            true => c.clone(),
-            false => c.erase_args(),
-        }
     }
 
     /// The stand-in at depth `k` of what value `id` received from `home`, typed `ty` as a

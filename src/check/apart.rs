@@ -168,7 +168,7 @@ impl Checker<'_> {
                 self.cells_walk(u, r, seen, (found, out))
             }
             Ty::Named(n, home, args) => {
-                if !seen.insert(self.walk_key(t)) {
+                if !seen.insert(self.idx.once(t)) {
                     return;
                 }
                 match self.idx.fields_homed(n, home.as_deref(), args) {

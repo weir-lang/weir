@@ -353,6 +353,10 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-escape-result-read-at-call-stored** ❌ R-Escape: the callee stores its argument's borrow into the arena into the `&mut` holder `kept`, which outlives the arena: reading the result at the call leaves the holder's store judged (decision 9320)
 
+**R-escape-self-reborrow-through-other** ❌ R-Escape, R-Loan: `t.p = &j.w.x; j.p = t.p` ties `j` to its own `&mut` through a third place, so `uj(j)` may not take it whole (clause 4), and handing `j` on writes what it holds shared (decision 16739)
+
+**A-escape-stored-beside-mut** ✅ value 14: a store of what a local holds beside its `&mut`, whole or through a call, ties it to nothing, so it moves on: `d.a = d.b`, `d.a = id(d.b)` (R-Escape clause 4; decision 16739)
+
 **R-gen-node-borrow** ❌ W-Type
 
 **A-gen-node-in-place** ✅ R-GenCheck: `(*[pn] g).f` reads and writes a field of a node that is not `copy` in place, under the generation check, through a box it holds too (value 42)
@@ -540,6 +544,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 **R-loan-kept-operand-mut** ❌ R-Loan: R-loan-kept-operand where the result is an `&mut`: `id(&mut a)` ends the `&a` taken before it, as `&mut a` would (decision 16735; the open half of decision 13856)
 
 **R-loan-owner-handed-with-borrow** ❌ R-Loan, R-Migrate: a function is handed an arena whose backing writes `x` when the function destroys it, together with `&x`, which a task forked into its scope reads
+
+**R-loan-received-holder-moved** ❌ R-Loan: `J { a: a, p: &*c }` moves received `a` beside a borrow through `c`, a copy of its `&mut`: the move ends what was taken through that, as it does for a holder made here (clauses 11, 14; decision 16738)
 
 **R-loan-received-mut-beside** ❌ R-Loan: a received holder stores a shared borrow taken through its `&mut`, then writes through that, hands the two on, or performs on it: the `&mut` still points there, whatever else the holder holds (clauses 11, 15, 17; decision 16737)
 
@@ -4184,6 +4190,10 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-const-twice-cyclic-shadowed** ❌ W-Name, W-Const: of two `const C`, the one the name does not resolve to reads `C`, so its initialiser needs its own value
 
+**R-expansive-destroy-through-mut** ❌ W-Type, R-Store, W-ExplicitDrop: `L<T>` holds `L<Option<T>>`; what an `&mut` of it names is walked once a declaration, so the refusal comes at once
+
+**R-expansive-handed-to-an-op** ❌ W-Type clause 13: a value of a type that grows in its own argument, handed to an operation, is refused at once, as one destroyed through an `&mut` is (R-expansive-destroy-through-mut)
+
 **R-expansive-seen-key-cut** ❌ W-Type: in a program with an expansive cycle a type walk enters each declaration once, so `W<W<L>>` stops at the inner `W`
 
 **R-generic-second-param-linear-field** ❌ R-Linear: `P<A, B>`'s field of type `A` is linear at `P<L, Int>`
@@ -7002,6 +7012,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **R-unused-cap-beside-a-const-without-value** ❌ R-Comptime, R-UnusedCap: `K` has no value, so `f`, which reads it, is not judged and its unused `t` goes unsaid; `g`'s is said
 
 **R-unusedcap-free-beside-named-alloc** ❌ R-UnusedCap: a `Free` beside the `Alloc` that every `destroy` names is never used
+
+**R-with-one-argument-too-many** ❌ W-Arity: a `with` gives its handler one argument more than it has fields
 
 **R-with-over-a-borrow-of-an-owner** ❌ W-Name, R-Owner: `with z { … }` over a local that borrows an arena; only the local that is the owner binds its region
 
@@ -14021,6 +14033,8 @@ Fixed-width integer types (`i8`…`usize`), literal range and context typing (R-
 
 **R-panic-bounds-no-panic** ❌ R-PanicSite
 
+**A-panic-bounds-past-a-signed-index** ✅ R-PanicSite: `panic_bounds` names an index past what an `Int` holds as the `usize` it is (decision 16794)
+
 **A-panic-detail-caught** ✅ R-PanicSite: a `raise` handler that catches a `panic_detail` answers the message alone, so the detail, here a view of a local array the unwind ends, never reaches it (decision 4885)
 
 **A-panic-detail-halts** ✅ R-PanicSite: `panic_detail[p](m, detail)` performs `p.panic(m)`, and under the root's `Panic` the halt reads `m: <detail>`, the detail's bytes as trace text (decision 4885)
@@ -14190,6 +14204,10 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **R-fact-join-cap-both-paths** ❌ R-EntryFact (R-OverflowFact clause 6): a join that would give `h` 65 bounds whose constant the first path has and 5 the second has keeps none of them
 
 **A-fact-kept-across-inner-break** ✅ R-OverflowFact clause 6: a `break` out of an inner loop carries the facts that held at it, so `16 <= s.len` and `step < 4` from outside the inner loop still prove the outer loop's `sub_proved` and `add_proved` (decision 3869)
+
+**A-fact-lock-payload-read** ✅ value 7: R-fact-lock-payload-write's neighbours keep the fact: a callback that reads through its payload's `&mut`, and one that writes the payload itself (decision 16740)
+
+**R-fact-lock-payload-write** ❌ R-EntryFact: a lock's callback writes `b.p` through the `&mut` its payload holds, so no fact learnt of `b.p` before the lock stands after it: written in the callback, by what it calls, in a closure called by name (R-OverflowFact clause 9; decision 16740)
 
 **R-fact-mask-join** ❌ R-EntryFact: `i = c & 31` on one branch only: at the join `i` is at most `c`, which proves nothing of 32 slots
 
@@ -16203,7 +16221,11 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 **A-bytes-read-after-destroy-raw-elem** ✅ value 3: `destroy_raw` of a byte array's first element, through the pointer `slice_ptr` took from its view, leaves the others readable by the byte built-ins
 
+**A-checked-add-of-an-unwrapped-number** ✅ W-Type: `unwrap<u8>` is a `u8`, so `checked_add` of two such answers an `Option<u8>`, `None` past 255. Value 1.
+
 **R-droprow-held-glue-homed** ❌ R-DropRow: destroying a homed holder `S[heap]` runs the glue of its field `Calm`, which takes `Panic`, and none is in scope (R-DropRow clause 9)
+
+**R-handler-one-argument-too-many** ❌ W-Arity: a `with` that gives a handler more than its fields is refused for that, whatever its clauses would do with the rest (decision 16793)
 
 **A-moved-holder-refilled** ✅ W-Move: a value moved out of a variable is its new binding's, and a borrow of one bound again is a copy, whatever the variable takes afterwards: `let of = e; of = t` leaves `e` on what it borrowed; `let y = x; x = mk(…)` keeps both, straight, in a branch, in a `with`, in a loop, and for an enum refilled with another variant, each value read and released once
 

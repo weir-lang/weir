@@ -63,10 +63,7 @@ impl<'p> Checker<'p> {
     /// `holder_positions`' walk.
     fn holder_walk(&self, t: &Ty) -> Positions {
         let mut out = Positions::default();
-        // Keyed by declaration where a use is expansive (W-Type clause 13, which rejects the
-        // program): its instances never repeat (decision 15309).
-        let finite = self.idx.finite();
-        let key = |t: &Ty| if finite { t.clone() } else { t.erase_args() };
+        let key = |t: &Ty| self.idx.once(t);
         let mut seen: FxSet<(Ty, bool, bool, Option<Ty>)> = FxSet::default();
         // (type, frozen, lent, nearest handle)
         let mut work: Vec<(Ty, bool, bool, Option<Ty>)> = vec![(t.clone(), false, false, None)];
@@ -268,8 +265,6 @@ impl<'p> Checker<'p> {
     /// elements and handles but not past a borrow, pushed onto `out`; `None` at a type
     /// parameter's or an answer's value, which may hold any.
     fn borrow_referents(&self, t: &Ty, out: &mut Vec<Ty>) -> Option<()> {
-        let finite = self.idx.finite();
-        let key = |t: &Ty| if finite { t.clone() } else { t.erase_args() };
         let mut seen: FxSet<Ty> = FxSet::default();
         let mut work = vec![t.clone()];
         while let Some(t) = work.pop() {
@@ -290,7 +285,7 @@ impl<'p> Checker<'p> {
                 | Ty::RRef(_, i)
                 | Ty::Gen(_, i) => work.push((**i).clone()),
                 Ty::Named(n, home, args) => {
-                    if seen.insert(key(&t)) {
+                    if seen.insert(self.idx.once(&t)) {
                         let fields = self.idx.fields_at(n, args).unwrap_or_default();
                         work.extend(fields.into_iter().map(|f| match home {
                             Some(h) => f.subst_region(HOME, h),

@@ -121,13 +121,9 @@ impl<'p> Checker<'p> {
         for f in self.idx.fields_at(n, args).unwrap_or_default() {
             inline_named(&f, &mut kids);
         }
-        let finite = self.idx.finite();
         kids.into_iter().any(|k| match &k {
             Ty::Named(m, ..) if m == root => true,
-            _ => {
-                let key = if finite { k.clone() } else { k.erase_args() };
-                seen.insert(key) && self.holds_by_value(root, &k, seen)
-            }
+            _ => seen.insert(self.idx.once(&k)) && self.holds_by_value(root, &k, seen),
         })
     }
 
