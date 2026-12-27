@@ -416,8 +416,8 @@ impl<'p> Index<'p> {
     }
 
     /// The region each region `decl` writes outside its parameters is where it serves `this`
-    /// (clause 8): the served one for the `_` of a region-bound handler, else the one it names
-    /// in `Self` too, else itself.
+    /// (clause 8): the served one where its handler is region-bound, else the one it names in
+    /// `Self` too, else itself.
     fn decl_regions<'t>(
         &self,
         decl: &'t CanonDecl,
@@ -431,7 +431,7 @@ impl<'p> Index<'p> {
             p.region_pairs(this, &own, &mut held);
         }
         move |r| match held.iter().find(|(o, _)| *o == r) {
-            _ if bound && r == AMBIENT => served.to_string(),
+            _ if bound => served.to_string(),
             Some((_, got)) => got.to_string(),
             None => r.to_string(),
         }
