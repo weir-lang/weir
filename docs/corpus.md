@@ -4172,6 +4172,10 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-const-twice-cyclic-shadowed** ❌ W-Name, W-Const: of two `const C`, the one the name does not resolve to reads `C`, so its initialiser needs its own value
 
+**R-expansive-destroy-through-mut** ❌ W-Type, R-Store, W-ExplicitDrop: `L<T>` holds `L<Option<T>>`; what an `&mut` of it names is walked once a declaration, so the refusal comes at once
+
+**R-expansive-handed-to-an-op** ❌ W-Type clause 13: a value of a type that grows in its own argument, handed to an operation, is refused at once, as one destroyed through an `&mut` is (R-expansive-destroy-through-mut)
+
 **R-expansive-seen-key-cut** ❌ W-Type: in a program with an expansive cycle a type walk enters each declaration once, so `W<W<L>>` stops at the inner `W`
 
 **R-generic-second-param-linear-field** ❌ R-Linear: `P<A, B>`'s field of type `A` is linear at `P<L, Int>`
@@ -14011,6 +14015,8 @@ Fixed-width integer types (`i8`…`usize`), literal range and context typing (R-
 
 **R-panic-bounds-no-panic** ❌ R-PanicSite
 
+**A-panic-bounds-past-a-signed-index** ✅ R-PanicSite: `panic_bounds` names an index past what an `Int` holds as the `usize` it is (decision 16794)
+
 **A-panic-detail-caught** ✅ R-PanicSite: a `raise` handler that catches a `panic_detail` answers the message alone, so the detail, here a view of a local array the unwind ends, never reaches it (decision 4885)
 
 **A-panic-detail-halts** ✅ R-PanicSite: `panic_detail[p](m, detail)` performs `p.panic(m)`, and under the root's `Panic` the halt reads `m: <detail>`, the detail's bytes as trace text (decision 4885)
@@ -16193,7 +16199,11 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 **A-bytes-read-after-destroy-raw-elem** ✅ value 3: `destroy_raw` of a byte array's first element, through the pointer `slice_ptr` took from its view, leaves the others readable by the byte built-ins
 
+**A-checked-add-of-an-unwrapped-number** ✅ W-Type: `unwrap<u8>` is a `u8`, so `checked_add` of two such answers an `Option<u8>`, `None` past 255. Value 1.
+
 **R-droprow-held-glue-homed** ❌ R-DropRow: destroying a homed holder `S[heap]` runs the glue of its field `Calm`, which takes `Panic`, and none is in scope (R-DropRow clause 9)
+
+**R-handler-one-argument-too-many** ❌ W-Arity: a `with` that gives a handler more than its fields is refused for that, whatever its clauses would do with the rest (decision 16793)
 
 **A-moved-holder-refilled** ✅ W-Move: a value moved out of a variable is its new binding's, and a borrow of one bound again is a copy, whatever the variable takes afterwards: `let of = e; of = t` leaves `e` on what it borrowed; `let y = x; x = mk(…)` keeps both, straight, in a branch, in a `with`, in a loop, and for an enum refilled with another variant, each value read and released once
 
