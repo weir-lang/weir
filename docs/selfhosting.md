@@ -1,6 +1,6 @@
 # The toolchain written in Weir
 
-`selfhost/` is a second implementation of `weir`, in Weir: the checker, the interpreter, a compiler with its own assembler and linker, the native runtime, the language server and the commands. It compiles itself. The Rust implementation in `src/` is still the one you install, the one that says whether a program is accepted, and the one every part here is compared with.
+`selfhost/` is a second implementation of `weir`, in Weir: the checker, the interpreter, a compiler with its own assembler and linker, the native runtime, the language server and the commands. It compiles itself. The Rust implementation in `src/` is still the one you install, the one that says whether a program is accepted, the one whose `-O` makes the faster programs, and the one every part here is compared with.
 
 | | in Weir | in Rust or C |
 |---|---|---|
@@ -206,10 +206,19 @@ A program that calls no function of C's is linked with nothing but the runtime i
 | flag | what it does here |
 |---|---|
 | none, `-O0` | the instructions as lowered, each function's calls resolved in place: the fastest to build |
-| `-O1`, `-O2`, `-O` | the optimiser in `selfhost/opt/`. What nothing reaches is left out, and functions and constants that are alike are there once |
+| `-O1`, `-O2`, `-O` | the optimiser in `selfhost/opt/`, whose programs are slower than LLVM's ([below](#the-speed-of-what-it-builds)). What nothing reaches is left out, and functions and constants that are alike are there once |
 | `-O3` | as `-O`, taking in functions up to three times as large: 5 to 12% fewer instructions on some programs, up to 35% more on one, 8% larger |
 | `-Os`, `-Oz` | the same as each other: only what is no longer than its call is taken in, the runtime too is made so, and no function is aligned |
 | `--target-cpu`, `--target-feature` | clang's names. What the program takes for granted is the whole set of `Sse42`, `Avx2`, `Bmi2` or `Avx512` (`Cpu` answers `true` without asking), or nothing: a part of a set is no use to it. The runtime is made for the baseline |
+
+## The speed of what it builds
+
+**Weir does not compromise on the speed of compiled programs.** This toolchain does not replace the Rust one while its optimised builds make slower programs than `weir build -O` does through LLVM and clang.
+
+- **An optimised build matches LLVM's program speed**: by going through LLVM and clang, or by the backend here, once it measures equal.
+- **The backend here is for quick builds without optimisation, and for machines without clang.** Where its program may be slower, the build has to say so.
+
+Neither holds yet. Every level of the self-hosted `weir build` runs the optimiser in `selfhost/opt/`, whether clang is there or not, and prints nothing about it. On 27 December 2026, over 71 programs of `bench/`, its `-O` took 1.15 times the instructions and 1.16 times the cycles of the Rust `weir build -O`: 45 programs were more than 5% slower in cycles, 13 more than 5% faster, and the slowest, `utf8`, took 2.6 times as many. For a program whose speed matters, build with the Rust `weir`.
 
 ## What still asks for Rust
 
@@ -223,7 +232,7 @@ A program that calls no function of C's is linked with nothing but the runtime i
 | clippy, `just stable`, `just coverage`, `just metrics --compile`, `tests/selfhost*.rs` | `just lint`, `check`, `selfhost`, `land`, CI | the Rust crate itself, and the self-hosted parts against it: they go where it goes |
 | `src/stdlib/checked.txt`, docs/corpus.md, docs/rule-examples.md, the goldens of tests/cli | `just rebless` | files written by the Rust checker or its suites |
 | the tables of std::bytes for reading floats | `cargo test --test floats` | powers of five, and cases from Rust's `str::parse` |
-| clang | `weir bind`; `weir build --remarks`, `--tsan`; `just bootstrap rust`, `diverse` | C's headers read as C reads them, LLVM's remarks, a race detector, and the first `weir` where there is none |
+| clang | `weir bind`; `weir build --remarks`, `--tsan`; `just bootstrap rust`, `diverse` | C's headers read as C reads them, LLVM's remarks, a race detector, and the first `weir` where there is none. Optimised builds are to ask for it too, until the backend here is as fast ([above](#the-speed-of-what-it-builds)) |
 | macOS and Windows | the release, CI | the self-hosted compiler makes programs for Linux alone |
 
 With no Rust and no clang: `just bootstrap`, `install-self`, `release-self`, `unicode`, `matrices`, `matrices-diff` and `scripts/seed.sh`; with Lean too, `model`, `model-diff`, `model-matrices-diff` and `certify`.
