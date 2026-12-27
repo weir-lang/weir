@@ -395,6 +395,12 @@ impl<'p> Checker<'p> {
         }
         self.residual = residual;
         let index = |u: &usize| ctx.cap_index.get(u).copied();
+        // The storage behind a type parameter is the caller's, as a region parameter's is.
+        let exported = |g: &Storage| match g {
+            Storage::Region(r) => sig_regions.get(r).cloned().map(Storage::Region),
+            Storage::Allocator(r) => sig_regions.get(r).cloned().map(Storage::Allocator),
+            Storage::Param(t) => Some(Storage::Param(t.clone())),
+        };
         let mut envs = Vec::new();
         for p in f.params {
             let Ty::Fn(cb) = &p.ty else {
@@ -449,6 +455,7 @@ impl<'p> Checker<'p> {
                     .collect(),
                 in_cleanup: eff.cleanup_calls.contains(&p.name),
                 quiet: pin.quiet,
+                given_puts: pin.puts.iter().filter_map(exported).collect(),
             }));
         }
         let kept = export_kept(&eff.kept, index);
@@ -457,14 +464,7 @@ impl<'p> Checker<'p> {
         let gets = (eff.gets.iter())
             .filter_map(|g| sig_regions.get(g).cloned())
             .collect();
-        // The storage behind a type parameter is the caller's, as a region parameter's is.
-        let puts = (ctx.region_writes.iter())
-            .filter_map(|g| match g {
-                Storage::Region(r) => sig_regions.get(r).cloned().map(Storage::Region),
-                Storage::Allocator(r) => sig_regions.get(r).cloned().map(Storage::Allocator),
-                Storage::Param(t) => Some(Storage::Param(t.clone())),
-            })
-            .collect();
+        let puts = ctx.region_writes.iter().filter_map(exported).collect();
         let states = cap_uids.iter().zip(&cap_nodes).map(|(&u, n)| (u, n.1));
         eff.loans.caps.union(ctx.lent_loans(states));
         let mut loans = export_loans(&eff.loans, &cap_uids, |g| {

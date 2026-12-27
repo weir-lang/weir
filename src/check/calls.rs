@@ -37,6 +37,9 @@ pub(super) struct Seed<'a> {
     pub(super) settle: bool,
     /// Whether the use is a perform, on the instance it is handed.
     pub(super) perform: bool,
+    /// The callback parameters, by index, whose closure runs beside and inside no release or
+    /// allocation of the receiving code's (`runs_apart`).
+    pub(super) apart: &'a [bool],
 }
 
 impl Seed<'_> {
@@ -47,6 +50,7 @@ impl Seed<'_> {
         wanted: &[],
         settle: false,
         perform: false,
+        apart: &[],
     };
 }
 
@@ -639,12 +643,12 @@ pub(super) fn region_pairs(param: &Ty, arg: &Ty, cx: PairCx<'_>, out: &mut Vec<(
 }
 
 /// Whether a parameter of declared type `t` is a callback the code receiving it may run only on
-/// its own thread, with nothing of that code's running inside it: not `portable` (R-Spawn clause
-/// 7) nor `held`, and given no capability, whose clauses may write inside it (clause 26). What its
-/// captures read never runs beside that code's writes, since a child it starts writes no storage
-/// it shares (clause 14), so they are not handed on for R-Spawn clause 15.
+/// its own thread: not `portable` (R-Spawn clause 7) nor `held`. What its captures read never
+/// runs beside that code's writes, since a child it starts writes no storage it shares (clause
+/// 14), so they are not handed on for R-Spawn clause 15, but for what the capabilities that code
+/// gives it write inside it (clause 26, `CallbackSummary::given_puts`).
 fn quiet_callback(t: &Ty, held: bool) -> bool {
-    matches!(t, Ty::Fn(cb) if !cb.portable && !held && cb.caps.is_empty())
+    matches!(t, Ty::Fn(cb) if !cb.portable && !held)
 }
 
 /// The values a use hands on, as `Checker::owners_handed` reads them: each one's type and
@@ -1556,7 +1560,7 @@ impl<'p> Checker<'p> {
         let footed = (args, &tys[..], foots, keeps);
         self.activate_operands(ctx, flow, footed, &out.origins, what, span);
         let given = (held, keeps, foots);
-        self.handed(ctx, flow, (&out, args, params), given, seed.perform, span);
+        self.handed(ctx, flow, (&out, args, params), given, &seed, span);
         for (i, a) in args.iter().enumerate().skip(foots.len()) {
             self.note_operand(ctx, flow, (a, &out.tys[i], &out.origins[i]));
         }
@@ -1664,7 +1668,7 @@ impl<'p> Checker<'p> {
         flow: &mut Flow,
         (a, args, params): (&Args, &[Expr], &[Ty]),
         (held, keeps, foots): (&[usize], &[bool], &[&Footprint]),
-        perform: bool,
+        seed: &Seed<'_>,
         span: Span,
     ) {
         let mut given: Vec<Foot> = Vec::new();
@@ -1786,7 +1790,7 @@ impl<'p> Checker<'p> {
                 true => BTreeSet::from([h]),
                 false => ctx.reach_atoms(flow, &BTreeSet::from([h])),
             };
-            let seen = match perform {
+            let seen = match seed.perform {
                 true => (ctx.caps().filter(|(_, c)| c.node == Some(h)))
                     .flat_map(|(_, c)| c.own_puts.iter().cloned())
                     .collect(),
@@ -1908,8 +1912,18 @@ impl<'p> Checker<'p> {
             return;
         }
         let who = |i: usize| crate::syntax::call_arg(span, i + 1);
-        let params = if perform { &[] } else { params };
-        self.owners_handed(ctx, flow, (&a.tys, &a.origins, &who), (held, params), span);
+        let handed = (&a.tys[..], &a.origins[..], &who as &dyn Fn(usize) -> String);
+        self.owners_handed(ctx, flow, handed, (held, seed.apart), span);
+    }
+
+    /// Whether what the closure supplied for a callback parameter of type `t` captures lies
+    /// apart from what the owners of the code receiving it write (R-Spawn clause 26): that code
+    /// runs it on its own thread, and no release or allocation of its own runs inside, through
+    /// an owner it hands it or a capability it makes for it (`makes`).
+    fn runs_apart(&self, t: &Ty, held: bool, makes: bool) -> bool {
+        quiet_callback(t, held)
+            && !makes
+            && matches!(t, Ty::Fn(cb) if !cb.params.iter().any(|p| self.idx.may_carry(p)))
     }
 
     /// R-Spawn clause 26, for the owners a use hands on (R-Owner clause 14): the code receiving
@@ -1919,14 +1933,13 @@ impl<'p> Checker<'p> {
     /// reach, nor a borrow or handle the value itself holds beside the owner. What a value
     /// reaches only through such a backing is the backing's own. A struct's `drop` is handed
     /// the destroyed value so. `who` names each value; `held` are the instances handed too, and
-    /// `params` the declared types of a callee's parameters: a callback's says whether its
-    /// holder's code runs beside or inside it, which an op's leaves to its `held`.
+    /// `apart` says of each value whether it is a callback that runs apart (`runs_apart`).
     pub(super) fn owners_handed(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
         (tys, origins, who): HandedValues<'_>,
-        (held, params): (&[usize], &[Ty]),
+        (held, apart): (&[usize], &[bool]),
         span: Span,
     ) {
         let mut past = BTreeSet::new();
@@ -1963,13 +1976,8 @@ impl<'p> Checker<'p> {
         };
         let mut reached: Vec<(String, BTreeSet<Storage>)> = Vec::new();
         for (j, (t, o)) in tys.iter().zip(origins).enumerate() {
-            // A callback handed no owner and no capability runs none of its holder's.
-            let apart = params.get(j).is_some_and(|p| {
-                quiet_callback(p, false)
-                    && matches!(p, Ty::Fn(cb) if !cb.params.iter().any(|p| self.idx.may_carry(p)))
-            });
             let mut out = BTreeSet::new();
-            if !apart {
+            if !apart.get(j).copied().unwrap_or(false) {
                 self.idx.handle_storage(t, tps, &mut out);
                 if self.borrows_beside_owner(t, &mut FxSet::default()) {
                     through(o, &mut out);
@@ -4065,6 +4073,7 @@ impl<'p> Checker<'p> {
             (None, Some(g)) => {
                 // A callback parameter: its edges are the caller's, bounded by the envelope.
                 (here.given).extend((got.iter().enumerate()).map(|(i, c)| (g.clone(), i, Some(c.uid))));
+                ctx.pin_callbacks([&g], &Pin::giving(got.iter()));
                 Unseen::Callback(&g).run(&mut here);
                 self.unseen_body_writes(ctx, flow, &declared, span);
                 self.pin_handed(ctx, flow, &here.calls, &a.origins, span);
@@ -5209,6 +5218,12 @@ impl<'p> Checker<'p> {
             let carries = |e: &str| self.idx.carries_region(e);
             region_pairs(f.ret, e, (&carries, self.ambient_reg()), &mut wanted);
         }
+        let apart: Vec<bool> = (f.params.iter().zip(&summary.callbacks))
+            .map(|(p, cb)| {
+                let makes = |c: &CallbackSummary| c.given.iter().any(|(_, by)| by.is_none());
+                (cb.as_ref()).is_some_and(|c| self.runs_apart(&p.ty, false, makes(c)))
+            })
+            .collect();
         let seed = Seed {
             signature: true,
             pairs: &pairs,
@@ -5216,6 +5231,7 @@ impl<'p> Checker<'p> {
             wanted: &wanted,
             settle,
             perform: false,
+            apart: &apart,
         };
         let mut a = self.check_args_footed(
             ctx,
@@ -5795,8 +5811,14 @@ impl<'p> Checker<'p> {
                     BTreeSet::from([s.map_region(|r| inst_region(&inst, r))])
                 }
             };
-            let hides = |i: usize, p: &Ty| match f.params.get(i) {
-                Some(q) if quiet_callback(&q.ty, false) => Hides::Nothing,
+            // What an instance the callee makes writes inside a callback it gives it meets
+            // what the closure's captures reach (clause 26).
+            let gives = |i: usize, g: &Storage| {
+                (summary.callbacks.get(i).and_then(Option::as_ref))
+                    .is_some_and(|c| c.given_puts.contains(g))
+            };
+            let hides = |g: &Storage, i: usize, p: &Ty| match f.params.get(i) {
+                Some(q) if quiet_callback(&q.ty, false) && !gives(i, g) => Hides::Nothing,
                 _ => self.position_hides(&sub, p),
             };
             // An unbranded owner parameter's region is its own binder, as the callee's body
@@ -5815,6 +5837,7 @@ impl<'p> Checker<'p> {
             let declared = (&pts[..], f.tparams.into(), false);
             let puts: Vec<_> = (puts.iter())
                 .map(|(g, here)| {
+                    let hides = |i: usize, p: &Ty| hides(g, i, p);
                     let unnamed = self.unnamed_reach(g, declared, (&here_of, &hides), &handed);
                     (g, here, unnamed)
                 })
@@ -6072,8 +6095,16 @@ impl<'p> Checker<'p> {
                     .filter(|(_, _, why)| !why.is_empty())
                     .collect(),
                 locked: sum.locked,
-                ..Pin::default()
+                ..Pin::giving((sum.given.iter()).filter_map(|&(_, j)| got.get(j?)))
             };
+            for g in &sum.given_puts {
+                match g {
+                    Storage::Param(t) => pin.puts.extend(self.param_storage(&sub, t)),
+                    Storage::Region(_) | Storage::Allocator(_) => {
+                        pin.puts.insert(g.map_region(|r| inst_region(&inst, r)));
+                    }
+                }
+            }
             // The callee calls it in tasks of the executors supplied for `tasks`, or of one it
             // installs itself (R-Held clause 8): the closure takes edges only to that executor
             // (of a forwarding instance, its executors), checked here as the task's own literal
@@ -7462,6 +7493,10 @@ impl<'p> Checker<'p> {
         // An argument for a parameter of type `Group` may be one (R-Held clause 11).
         let groups = (pts.iter().zip(args)).filter(|(t, _)| **t == Ty::Group);
         self.group_spots.extend(groups.map(|(_, a)| a.id));
+        // An op's clause may make what it gives a callback, which no signature says.
+        let apart: Vec<bool> = (decl.params.iter().zip(&pts))
+            .map(|(p, t)| self.runs_apart(t, p.held, !declared::fn_caps(Some(p)).is_empty()))
+            .collect();
         let mut a = self.check_args_footed(
             ctx,
             flow,
@@ -7470,6 +7505,7 @@ impl<'p> Checker<'p> {
                 ArgTypes::Checked,
                 Seed {
                     perform: true,
+                    apart: &apart,
                     ..Seed::NONE
                 },
             ),
@@ -7599,6 +7635,12 @@ impl<'p> Checker<'p> {
             for g in ctx.callback_args(std::slice::from_ref(a)) {
                 let n = declared::fn_caps(Some(p)).len();
                 (eff.given).extend((0..n).map(|i| (g.clone(), i, None)));
+                if n > 0 {
+                    ctx.pin_callbacks([&g], &Pin::giving([&info]));
+                }
+            }
+            for (g, ..) in c.iter().flat_map(|c| &c.own_given) {
+                ctx.pin_callbacks([g], &Pin::giving([&info]));
             }
             // Handed on as a task, a closure's own capability parameters are its executor's to
             // supply, which no signature says (R-Loan clause 31).

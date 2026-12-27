@@ -10363,6 +10363,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-bound-generic-handler-token** ❌ R-Bound: a handler generic in `S` whose clause writes behind its state's `S` has no portable token at `S = Ref[a] Node`
 
+**A-callback-given-apart** ✅ R-Spawn: R-spawn-callback-given-writer's neighbours: the callee writes the region its parameter names and gives the callback a capability that does not, its caller's or one it makes, and an op whose clause empties an arena runs a callback given nothing
+
 **A-closure-repointed-int-write** ✅ a closure's write through a re-pointable reference, its body reading an owned `Int` capture
 
 **A-closure-unassigned-borrow-capture** ✅ a closure writes through a borrow capture no assignment re-points, while a task reads an unrelated owner

@@ -1,5 +1,5 @@
 // corpus.md §5.K.4 A-owner-handed-apart ✅ R-Spawn: R-owner-handed-writes-fact's neighbours: an arena whose allocator writes a node is handed on beside a handle into its own storage and a borrow of it, a borrow of another region, a callback that reads the node and runs none of its holder's code, and in a struct that borrows elsewhere
-// What a value reaches only through the backing is the backing's own, and a callback given neither an owner nor a capability runs beside nothing its holder writes (R-Spawn clause 26, decision 16635).
+// What a value reaches only through the backing is the backing's own, and a callback given neither an owner nor a capability its holder makes runs beside nothing its holder writes (R-Spawn clause 26, decision 16635).
 struct K: forget copy { v: Int }
 handler Wr<r: region>[up: Alloc](y: Ref[r] K) for Alloc region up shared {
     tail alloc(l: Layout) { up.alloc(l) }

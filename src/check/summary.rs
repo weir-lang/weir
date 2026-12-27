@@ -249,6 +249,10 @@ pub(super) struct CallbackSummary {
     /// Its capability parameters, by index, a closure supplied for it may not suspend on as
     /// cleanup (`Pin::quiet`).
     pub(super) quiet: BTreeSet<usize>,
+    /// Signature regions that instances the body makes itself and hands it write (`Pin::puts`):
+    /// the closure supplied runs their clauses, so its captures may not reach them (R-Spawn
+    /// clause 26). What one the caller supplies writes, that caller judges.
+    pub(super) given_puts: BTreeSet<Storage>,
 }
 
 impl PartialEq for CallbackSummary {
@@ -265,6 +269,7 @@ impl PartialEq for CallbackSummary {
             cleanup_on,
             in_cleanup,
             quiet,
+            given_puts,
         } = self;
         *env == o.env
             && *given == o.given
@@ -278,6 +283,7 @@ impl PartialEq for CallbackSummary {
             && *cleanup_on == o.cleanup_on
             && *in_cleanup == o.in_cleanup
             && *quiet == o.quiet
+            && *given_puts == o.given_puts
     }
 }
 
@@ -733,6 +739,7 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
                     cleanup_on: BTreeSet::new(),
                     in_cleanup: false,
                     quiet: BTreeSet::new(),
+                    given_puts: BTreeSet::new(),
                 }),
                 _ => None,
             })
