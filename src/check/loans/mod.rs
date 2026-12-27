@@ -2097,7 +2097,7 @@ impl Ctx {
     /// Whether node `x` is storage an `&mut` the unit received may point to (R-Loan clause
     /// 11): a stand-in (a parameter's referent, `*self`, one below them) not reached through
     /// `&` alone. No loan here lends it, yet a write through that `&mut` lands there.
-    fn received_mut(&self, x: usize) -> bool {
+    pub(super) fn received_mut(&self, x: usize) -> bool {
         let l = &self.locals[x];
         l.kind == LocalKind::Referent && !matches!(l.ty(), Ty::Borrow(Mutability::Shared, ..))
     }
@@ -2328,6 +2328,26 @@ impl Ctx {
         (per_arg.iter())
             .flat_map(|o| flow.reach(o))
             .filter(|&x| self.locals[x].kind == LocalKind::Loan)
+            .collect()
+    }
+
+    /// The loans that say where the values `per_arg`, a use's operands, point, which the handing
+    /// check (`handed`) judges: those a value holds but not what another it holds was taken
+    /// through. That check compares the place `&z.b` lends and spares `z`'s loan for it, so a
+    /// write there of the rest of what `z` lends ends `z`'s loan like any other (R-Loan clause 15).
+    pub(super) fn operand_loans(
+        &self,
+        flow: &Flow,
+        per_arg: &[BTreeSet<usize>],
+    ) -> BTreeSet<usize> {
+        if self.nodes.loans.is_empty() {
+            return BTreeSet::new();
+        }
+        (per_arg.iter())
+            .flat_map(|o| {
+                let held = self.handed_loans(flow, std::slice::from_ref(o));
+                self.outermost(held.into_iter().collect())
+            })
             .collect()
     }
 

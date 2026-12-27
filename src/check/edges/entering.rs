@@ -253,7 +253,7 @@ impl<'p> Checker<'p> {
                 .collect();
             let keep = match block_end {
                 true => BTreeSet::new(),
-                false => ctx.handed_loans(flow, args),
+                false => ctx.operand_loans(flow, args),
             };
             for node in nodes {
                 let name = ctx.locals[node].label();

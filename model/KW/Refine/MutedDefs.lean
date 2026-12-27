@@ -1097,8 +1097,8 @@ theorem mut_answerMeets_gen {a b : CTy}
     simp only [hs.hint.2 (by simpa using hh)]
     exact mut_pure_true _
   have key : ∀ t, (match a, b with
-      | .answer _, t => if !(t.isAnswer || t == .never || t == .err || t == .fresh) then some t else none
-      | t, .answer _ => if !(t.isAnswer || t == .never || t == .err || t == .fresh) then some t else none
+      | .answer _, t => if !(t.isAnswer || t == .never || t == .err || t == .fresh || t.hasErr || t.hasAnswer) then some t else none
+      | t, .answer _ => if !(t.isAnswer || t == .never || t == .err || t == .fresh || t.hasErr || t.hasAnswer) then some t else none
       | _, _ => none) = some t → mut_ok t = true ∧ t ≠ .err ∧ t ≠ .never ∧ t.isAnswer = false := by
     intro t ht
     split at ht <;> (try split at ht) <;> (try cases ht)
@@ -1106,8 +1106,8 @@ theorem mut_answerMeets_gen {a b : CTy}
       rename_i hc
       simp only [Bool.not_eq_true', Bool.or_eq_false_iff, beq_eq_false_iff_ne, ne_eq] at hc
       first
-        | exact ⟨(h hh).1 (by first | rfl | simp_all [CTy.isAnswer]) hc.1.1.1, hc.1.2, hc.1.1.2, hc.1.1.1⟩
-        | exact ⟨(h hh).2 (by first | rfl | simp_all [CTy.isAnswer]) hc.1.1.1, hc.1.2, hc.1.1.2, hc.1.1.1⟩
+        | exact ⟨(h hh).1 (by first | rfl | simp_all [CTy.isAnswer]) hc.1.1.1.1.1, hc.1.1.1.2, hc.1.1.1.1.2, hc.1.1.1.1.1⟩
+        | exact ⟨(h hh).2 (by first | rfl | simp_all [CTy.isAnswer]) hc.1.1.1.1.1, hc.1.1.1.2, hc.1.1.1.1.2, hc.1.1.1.1.1⟩
   split
   · dsimp only
     split

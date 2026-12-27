@@ -3659,8 +3659,7 @@ impl<'p> Checker<'p> {
                 Kind::Fallible => c.abort_ty,
                 Kind::Raise | Kind::Linear | Kind::Once => Some(c.ty),
             };
-            let concrete = |t: &Ty| !matches!(t, Ty::Never | Ty::Error | Ty::Answer(_));
-            fixed = (ty.filter(concrete).map(|t| (t, cl.span)))
+            fixed = (ty.filter(fixes_answer).map(|t| (t, cl.span)))
                 .or_else(|| self.answer_hint.clone().flatten());
             if fixed.is_some() {
                 break;

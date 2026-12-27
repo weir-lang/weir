@@ -208,15 +208,17 @@ impl Checker<'_> {
                 .filter(|&(j, _)| j != i)
                 .map(|(_, o)| o.clone())
                 .collect();
-            let handed = ctx.handed_loans(flow, &others);
+            let handed = ctx.operand_loans(flow, &others);
             let reached = self.behind_mut(ctx, flow, &target.base);
             let selves: Vec<BTreeSet<usize>> = (target.base.iter().chain(&reached))
                 .filter(|&&b| flow.self_store(b).is_some())
                 .map(|&b| BTreeSet::from([b]))
                 .collect();
             let own = ctx.handed_loans(flow, &selves);
-            let handed_all: BTreeSet<usize> = (ctx.handed_loans(flow, per_arg).into_iter())
-                .filter(|l| handed.contains(l) || !own.contains(l))
+            let mine = ctx.handed_loans(flow, std::slice::from_ref(&per_arg[i]));
+            let handed_all: BTreeSet<usize> = (mine.into_iter())
+                .filter(|l| !own.contains(l))
+                .chain(handed.iter().copied())
                 .collect();
             let paths: Vec<&[Step]> = match foots.get(i) {
                 None | Some(Footprint::All) => vec![&[]],

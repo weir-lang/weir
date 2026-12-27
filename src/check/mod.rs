@@ -831,6 +831,21 @@ fn has_error(ty: &Ty) -> bool {
     }
 }
 
+/// Whether a value of type `ty` that reaches the `with`, or meets its answer `R`, fixes the
+/// answer type (R-Clause clause 7). One mentioning a reported mistake tells nothing of it, and it
+/// matches every body (`&mut *r` of `r: R` is an `&mut Error`); one mentioning `R` itself (`[r]`)
+/// is no type `R` could be.
+fn fixes_answer(ty: &Ty) -> bool {
+    fn mentions_answer(ty: &Ty) -> bool {
+        match ty {
+            Ty::Answer(_) => true,
+            Ty::Owner(_, _, ts) => ts.iter().any(mentions_answer),
+            _ => ty.args().any(|(_, t)| mentions_answer(t)),
+        }
+    }
+    *ty != Ty::Never && !has_error(ty) && !mentions_answer(ty)
+}
+
 /// Whether pool `pool` holds capability `c` of the code handing it on: `c` itself, or for an
 /// `Alloc` or `Free`, one serving its region (R-TypeBound clause 7, R-DropRow clause 14). `c`
 /// names a `drops` bound's capability, which supplies an instance's destruction only its
@@ -1297,10 +1312,8 @@ impl<'p> Checker<'p> {
             return;
         };
         if let (Ty::Answer(_), t) | (t, Ty::Answer(_)) = (a, b)
-            && !matches!(
-                t,
-                Ty::Answer(_) | Ty::Never | Ty::Error | Ty::NewQueue | Ty::NewSlots
-            )
+            && !matches!(t, Ty::NewQueue | Ty::NewSlots)
+            && fixes_answer(t)
         {
             *hint = Some((t.clone(), span));
         }

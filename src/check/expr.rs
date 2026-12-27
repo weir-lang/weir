@@ -497,7 +497,10 @@ impl<'p> Checker<'p> {
                     self.err(Rule::Type, span, self.unlent(place));
                 }
                 let arg = ctx.call_args.get(&e.id).copied().unwrap_or_default();
-                if !arg.out {
+                // An `&out` argument is storage the call sets, never a parameter whose own
+                // storage is unset.
+                let unset = |id| ctx.unset_out(flow, id).is_some();
+                if !arg.out || ctx.var_local(place).is_some_and(unset) {
                     self.init_read(ctx, flow, place, span);
                 }
                 self.no_node_borrow(ctx, *m, place, span);
@@ -1182,9 +1185,7 @@ impl<'p> Checker<'p> {
                 let l = &ctx.locals[id];
                 self.check_deps(ctx, flow, id, span);
                 // An `&out` borrow handed on before `*p` is complete would let its receiver read it.
-                let unset_out =
-                    (ctx.nodes.out_refs.get(&id)).is_some_and(|r| flow.uninit.contains_key(r));
-                if unset_out {
+                if ctx.unset_out(flow, id).is_some() {
                     let msg = format!("`{x}` is read before it is initialised");
                     self.err(Rule::Init, span, msg);
                     return ExprInfo::of(l.ty().clone());
@@ -2855,7 +2856,8 @@ impl<'p> Checker<'p> {
     /// taken through that `&mut` (`s.p = &(*s.w).x`), keeps itself among what it holds, which
     /// its type alone would drop (`may_hold`): it depends on itself, as one holding a loan of its
     /// own storage does, so moving it while it holds that borrow is refused (R-Escape clause 4)
-    /// [from Rust: E0505].
+    /// [from Rust: E0505]. So does one that gains a borrow taken through a copy of that `&mut`
+    /// (`c = s.w; s.p = &*c`, `own_reborrow`), whose origins do not name it.
     fn store_origins(
         &mut self,
         ctx: &mut Ctx,
@@ -2886,10 +2888,11 @@ impl<'p> Checker<'p> {
                     .filter(|h| {
                         let l = &ctx.locals[*h];
                         (!direct || *h == r)
-                            && origins.contains(h)
                             && matches!(l.kind, LocalKind::Var(_))
                             && self.carries_borrow(l.ty())
                             && self.has_mut_borrow(l.ty())
+                            && (origins.contains(h)
+                                || self.own_reborrow(ctx, flow, (*h, place), &origins))
                     })
                     .collect();
                 for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
@@ -2909,6 +2912,68 @@ impl<'p> Checker<'p> {
                 "a borrow is stored outside local storage, where its origin cannot be confined",
             ),
         }
+    }
+
+    /// Whether a value holding `origins`, stored into `place` of local `h`, was taken through an
+    /// `&mut` that `h` holds beside `place`: through an exclusive loan `h` holds that no other of
+    /// its own was taken through, or through an exclusive loan of storage `h`'s `&mut`s point to
+    /// that no loan of its own lends (a received `&mut`'s). One stored over the only `&mut` it
+    /// could have come through replaces that (`s.w = next(s.w)`).
+    fn own_reborrow(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (h, place): (usize, &Expr),
+        origins: &BTreeSet<usize>,
+    ) -> bool {
+        let excl = |l: &usize| ctx.nodes.loans.get(l).is_some_and(|l| l.excl);
+        let held: Vec<usize> = origins.iter().copied().collect();
+        let mut through = ctx.gone_past(&held);
+        through.extend(held);
+        through.retain(excl);
+        if through.is_empty() || !self.mut_beside(ctx, flow, (h, place)) {
+            return false;
+        }
+        let own: Vec<usize> = flow.origins(h).iter().copied().filter(excl).collect();
+        if ctx
+            .outermost(own.clone())
+            .iter()
+            .any(|l| through.contains(l))
+        {
+            return true;
+        }
+        let lent: BTreeSet<usize> = (own.iter())
+            .flat_map(|l| ctx.nodes.loans[l].base.iter().copied())
+            .collect();
+        let ty = ctx.locals[h].ty();
+        let ws = (Grain::Nodes, Writes::Places);
+        let written = self.value_writes(ctx, flow, (&None, ty, flow.origins(h)), ws);
+        (through.iter().flat_map(|l| &ctx.nodes.loans[l].base))
+            .any(|x| written.contains(x) && ctx.received_mut(*x) && !lent.contains(x))
+    }
+
+    /// Whether local `h` holds an `&mut` outside `place`, a place in it: true where no path of
+    /// fields says which part of `h` that is.
+    fn mut_beside(&self, ctx: &Ctx, flow: &Flow, (h, place): (usize, &Expr)) -> bool {
+        let at = (self.loan_place(ctx, flow, place))
+            .filter(|lp| lp.may.is_empty() && lp.base.iter().eq([&h]));
+        let mut ty = Cow::Borrowed(ctx.locals[h].ty());
+        for s in at.iter().flat_map(|lp| &lp.path) {
+            let (Step::Field(f), Ty::Named(n, home, args)) = (s, &*ty) else {
+                return true;
+            };
+            let Some(decl) = self.idx.struct_decl(n) else {
+                return true;
+            };
+            let field = |f: &str| self.idx.field_ty_at(n, home.as_deref(), args, f);
+            let beside = (decl.fields.iter().filter(|g| *g.name != **f))
+                .any(|g| field(&g.name).is_none_or(|t| self.has_mut_borrow(&t)));
+            let Some(t) = field(f).filter(|_| !beside) else {
+                return true;
+            };
+            ty = Cow::Owned(t);
+        }
+        at.is_none()
     }
 
     /// The local a store into `place` replaces whole, for what it holds: `place` is a path of

@@ -224,6 +224,14 @@ def CTy.isAnswer : CTy → Bool
   | .answer _ => true
   | _ => false
 
+/-- Whether a type mentions the answer type `R`. -/
+def CTy.hasAnswer : CTy → Bool
+  | .answer _ => true
+  | .ref t | .refMut t | .cont t _ | .queue t _ | .box t | .rref _ t | .rbox _ t => t.hasAnswer
+  | .gen _ t | .tracked _ t | .pool _ t => t.hasAnswer
+  | .cons t ts => t.hasAnswer || ts.hasAnswer
+  | _ => false
+
 /-- Whether a type names a tracked or pool owner or a `Gen` handle anywhere (S6 R6): its join
 is `bound_ty`'s. -/
 def CTy.ownedIn : CTy → Bool
@@ -2736,8 +2744,7 @@ place's type may hold (`mayHold`); a loan, a shape, an instance or a frame gains
 or the state of a capability this code was handed (`seamPosition`, R-Store clause 15) gained a node that does not outlive this code (`outerStorage`), owned or not (one moved on
 some path may be live on another), or the answer (`Ctx.answer`) anything but a loan or a shape:
 R-Store; a parameter's referent is judged at the exits instead (`storedThrough`). A holder
-among `selves` (`storeOrigins`) also keeps itself where `os` holds it, which
-its type alone would drop (`mayHold`). -/
+among `selves` (`storeOrigins`) also keeps itself, which its type alone would drop (`mayHold`). -/
 def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : Landed) (os : List Nat)
     (line : Nat) (again : List Nat × List Nat := ([], [])) (selves : List Nat := []) :
     Flow × Bool :=
@@ -2755,7 +2762,7 @@ def storeGain (p : Program) (c : Ctx) (f : Flow) (hs : Landed) (os : List Nat)
         | _, t => carriesBorrow p t)
     if !carries then (f, bad) else
     let typed := ty.orElse fun _ => c.stoodTy h
-    let kept := os.filter fun o =>
+    let kept := (if selves.contains h then uniq (os ++ [h]) else os).filter fun o =>
       (mayHold p c f0 typed o || (o == h && selves.contains h)) &&
         !(again.1.contains h && again.2.contains o)
     let seam := storage || c.selfStands.contains h || seamPosition c h && l.kind != .referent
@@ -3052,6 +3059,14 @@ where
     | some ln =>
       let new := uniq (ln.via.filter (!out.contains ·))
       go n (work ++ new) (out ++ new)
+
+/-- Those of `own` no other was taken through, at any depth (`outermost`). Two taken through each
+other, as a loop's passes took them, both stay: either may be the last. -/
+def outermost (c : Ctx) (own : List Nat) : List Nat :=
+  let gone := gonePast c own
+  let own := own.filter fun l => !gone.contains l || (gonePast c [l]).contains l
+  own.filter fun l => !gone.contains l ||
+    !own.any fun o => !(gonePast c [l]).contains o && (gonePast c [o]).contains l
 
 /-- Whether an `&mut` `t` may point at the place loan `l` lends, by the type of that place
 (`lies_in`): where no type is known, it may. -/
@@ -4061,7 +4076,8 @@ def capUse (c : CapInfo) (line : Nat) : M Unit := do
 /-- In `clauseWithTy`'s probe, the abstract answer `R` used as a concrete type fixes it. -/
 def answerMeets (a b : CTy) : M Unit := do
   let some none := (← get).answerHint | return
-  let concrete (t : CTy) : Bool := !(t.isAnswer || t == .never || t == .err || t == .fresh)
+  let concrete (t : CTy) : Bool :=
+    !(t.isAnswer || t == .never || t == .err || t == .fresh || t.hasErr || t.hasAnswer)
   let t? := match a, b with
     | .answer _, t => if concrete t then some t else none
     | t, .answer _ => if concrete t then some t else none
@@ -5328,6 +5344,11 @@ def handedLoans (c : Ctx) (f : Flow) (oss : List (List Nat)) : List Nat :=
   if c.loans.isEmpty then [] else
   (f.reach oss.flatten).filter fun x => (c.locals.getD x default).kind == .loan
 
+/-- The loans that say where the operands `oss` point (`operand_loans`), which the handing check
+judges: those each holds but not what another it holds was taken through. -/
+def operandLoans (c : Ctx) (f : Flow) (oss : List (List Nat)) : List Nat :=
+  uniq (oss.flatMap fun os => outermost c (handedLoans c f [os]))
+
 /-- The exclusive loans a value holding `own` reaches (`exclusive_loans`): the `&mut`s it holds,
 through which its code writes; by node. -/
 def exclusiveLoans (c : Ctx) (f : Flow) (own : List Nat) : List Nat :=
@@ -6060,7 +6081,7 @@ def entryEnds (p : Program) (here : Eff) (args : M (List (List Nat))) (line : Na
   if !usesMut p then return
   let c ← getCtx
   if c.loans.isEmpty then return
-  let keep := handedLoans c (← getFlow) (← args)
+  let keep := operandLoans c (← getFlow) (← args)
   let nodes := (← scopeCaps).filterMap fun (_, ci) =>
     if here.enters.contains ci.uid then ci.node else none
   for nd in nodes do instanceEndsLoans nd keep line
@@ -6144,10 +6165,11 @@ def activateOperands (args : List Expr) (tys : List CTy) (foots : List Footprint
     let c0 ← getCtx
     let f0 ← getFlow
     let others := (oss.zipIdx.filter (·.2 != i)).map (·.1)
-    let handed := handedLoans c0 f0 others
+    let handed := operandLoans c0 f0 others
     let reached := target.base ++ behindMut p0 c0 f0 target.base
     let own := handedLoans c0 f0 ((reached.filter fun b => (f0.selfStore b).isSome).map ([·]))
-    let handedAll := (handedLoans c0 f0 oss).filter fun l => handed.contains l || !own.contains l
+    let mine := handedLoans c0 f0 [oss.getD i []]
+    let handedAll := uniq (mine.filter (!own.contains ·) ++ handed)
     let paths := match foots[i]? with
       | some (.paths ps) => ps
       | _ => [[]]
@@ -6265,7 +6287,7 @@ def handingCheck (args : List Expr) (tys : List CTy) (oss : List (List Nat)) (he
       | _ => !(glueRowC p t).isEmpty || hasMutBorrow p t
     if !writer then continue
     let others := (oss.zipIdx.filter (·.2 != i)).map (·.1)
-    writerEndsLoans (oss.getD i []) w (handedLoans (← getCtx) (← getFlow) others) line
+    writerEndsLoans (oss.getD i []) w (operandLoans (← getCtx) (← getFlow) others) line
   -- A capability's instance runs here and writes what it was given (`code_runs`). A Δ_inst
   -- instance (in handler-local code, whose node is `*self`) reaches nothing the code received, as
   -- it writes none (`heldWrites`, R-Loan clause 27).
@@ -9530,13 +9552,46 @@ def placeFieldsOnly : Place → Bool
   | .field q _ => placeFieldsOnly q
   | _ => false
 
+/-- Whether local `h` holds an `&mut` outside `q`, a place in it (`mut_beside`): true where no
+path of fields says which part of `h` that is. -/
+def mutBeside (p : Program) (c : Ctx) (f : Flow) (h : Nat) (q : Place) : Bool :=
+  match loanPlace p c f q with
+  | some lp => if lp.base == [h] then go (c.locals.getD h default).ty lp.path else true
+  | none => true
+where
+  go : CTy → List String → Bool
+  | _, [] => false
+  | t, s :: path =>
+    match t with
+    | .struct n | .hstruct n _ =>
+      match structDecl p n, fieldTy p n s with
+      | some d, some u =>
+        d.fields.any (fun g => g.name != s && hasMutBorrow p (CTy.of g.ty)) || go u path
+      | _, _ => true
+    | _ => true
+
+/-- Whether a value holding `os`, stored into place `q` of local `h`, was taken through an `&mut`
+that `h` holds beside `q` (`own_reborrow`): through an exclusive loan `h` holds that no other of its
+own was taken through, or one of storage `h`'s `&mut`s point to that no loan of its own lends (a
+received `&mut`'s). -/
+def ownReborrow (p : Program) (c : Ctx) (f : Flow) (h : Nat) (q : Place) (os : List Nat) : Bool :=
+  let excl (l : Nat) : Bool := ((c.loans.lookup l).map (·.excl)).getD false
+  let base (l : Nat) : List Nat := ((c.loans.lookup l).map (·.base)).getD []
+  let through := (uniq (os ++ gonePast c os)).filter excl
+  if through.isEmpty || !mutBeside p c f h q then false else
+  let own := (f.orig h).filter excl
+  (outermost c own).any through.contains ||
+    let lent := own.flatMap base
+    let written := valueWrites p c f (c.locals.getD h default).ty (f.orig h)
+    (through.flatMap base).any fun x => written.contains x && c.receivedMut x && !lent.contains x
+
 /-- A store at `line` of a value borrowing `os` into place `q`, under `r`, of type `into`
 (`store_origins`): where the walk of the place ends (`landing`) gains `os` (`storeGain`), where its
 root is a local whose type can hold one through a field, a borrow or a box; else (`self`, a name
 no local has, another type) the store lands outside local storage (R-Store). A `var` local it
 lands in, holding an `&mut` that `os` holds (a borrow taken through that `&mut`,
-`s.p = &(*s.w).x`), keeps itself. It depends on itself, as a local holding a loan of its own
-storage does (R-Escape clause 4). -/
+`s.p = &(*s.w).x`, or a copy of it, `ownReborrow`), keeps itself. It depends on itself, as a local
+holding a loan of its own storage does (R-Escape clause 4). -/
 def storeOrigins (q r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Unit := do
   let some x := placeRoot r | err "R-Store" line
   let some id ← lookupLocal x | err "R-Store" line
@@ -9553,8 +9608,8 @@ def storeOrigins (q r : Place) (into : CTy) (os : List Nat) (line : Nat) : M Uni
     let direct := placeFieldsOnly r && !borrow
     let selves := (hs.map (·.1)).filter fun h =>
       let l := c.locals.getD h default
-      (!direct || h == id) && os.contains h && l.kind == .var && carriesBorrow p l.ty &&
-        hasMutBorrow p l.ty
+      (!direct || h == id) && l.kind == .var && carriesBorrow p l.ty && hasMutBorrow p l.ty &&
+        (os.contains h || ownReborrow p c f h q os)
     let (f, bad) := storeGain p c f hs os line ([], []) selves
     modifyFlow fun _ => f
     if bad then err "R-Store" line
@@ -10902,7 +10957,8 @@ def precheck : Nat → HandlerDecl → List (String × CapInfo) → CapSig →
 /-- The answer type the clauses fix (`clause_with_ty`), checked silently with an abstract `R`:
 the first clause value that reaches the `with` (a non-tail clause's result, a `fallible`
 clause's `abort` value) or place `R` meets a concrete type, in clause order, then `finally`'s;
-`none` when `R` stays abstract. -/
+`none` when `R` stays abstract. A type mentioning a reported mistake, which matches every body,
+or `R` itself is none it could be (`fixes_answer`). -/
 def clauseWithTy : Nat → HandlerDecl → List (String × CapInfo) → CapInfo → M (Option CTy)
   | 0, _, _, _ => return none
   | n + 1, h, inst, info => do
@@ -10910,7 +10966,8 @@ def clauseWithTy : Nat → HandlerDecl → List (String × CapInfo) → CapInfo 
     let r := CTy.answer ANSWER_TOP
     let saved := (← get).answerHint
     modify fun s => { s with mute := s.mute + 1, answerHint := some none }
-    let concrete (t : CTy) : Bool := !(t == .never || t == .err || t.isAnswer)
+    let concrete (t : CTy) : Bool :=
+      !(t == .never || t == .err || t.isAnswer || t.hasErr || t.hasAnswer)
     let mut fixed : Option CTy := none
     for cl in h.clauses do
       let some op := opDecl p h.effect cl.op | continue
