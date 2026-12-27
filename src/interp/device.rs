@@ -14,9 +14,10 @@ use super::*;
 const POLL_EVENTS: i64 = 0x1 | 0x4;
 
 /// What a turn of the device (`M::device_turn`) moves its clock on by, in nanoseconds: a
-/// millisecond, so that a sleep beside tasks that yield ends in a few thousand steps, and a
-/// deadline of seconds does not pass while a long queue runs (rt.c `TURN_NS`).
-const TURN: i64 = 1_000_000;
+/// microsecond for each task that put itself back (`TURN_YIELDS`), more than one takes on a
+/// machine, so that no deadline passes over work a real run finishes well within it, and a sleep
+/// of 10 ms beside tasks that yield ends within `weir explore`'s fuel for a path (rt.c `TURN_NS`).
+const TURN: i64 = 61_000;
 
 /// Which system-call built-in runs a device op on the calling strand (R-Sys): `sys_run`,
 /// `sys_try`, or `sys_run_in` with the table operand it runs in.
@@ -308,23 +309,27 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The device's turn (§4 *Device turn*): a table that hands out continuation after
     /// continuation never lets its executor reap, and time passes only when no thread can run, so
     /// tasks that yield in a loop would hold back what they wait for for ever. The clock moves on
-    /// by `TURN`, and the device completes what it can now of table `t`, a timer once the clock is
-    /// at its deadline, as a real worker's poll does. A `Loopback` entry waits for the program.
-    pub(super) fn device_turn(&mut self, t: Id) -> R<()> {
+    /// by `TURN`, and the device completes what it can now of each table, the oldest first, a
+    /// timer once the clock is at its deadline, as a real worker's poll does. A `Loopback` entry
+    /// waits for the program.
+    pub(super) fn device_turn(&mut self) -> R<()> {
         let now = self.device_clock[0].saturating_add(TURN);
         self.device_clock[0] = now;
-        loop {
-            // No sleeper holds a timer back here: its thread may be late, as on a real device.
-            let mut ready = self.enabled_inflight(t, None);
-            ready.retain(|&(due, j)| {
-                let e = &self.tables[t].view().inflight.get()[j];
-                !e.loopback && (e.once && e.cancel || due.is_none_or(|d| d <= now))
-            });
-            if ready.is_empty() {
-                return Ok(());
+        for t in 0..self.tables.len() {
+            loop {
+                // No sleeper holds a timer back here: its thread may be late, as on a real device.
+                let mut ready = self.enabled_inflight(t, None);
+                ready.retain(|&(due, j)| {
+                    let e = &self.tables[t].view().inflight.get()[j];
+                    !e.loopback && (e.once && e.cancel || due.is_none_or(|d| d <= now))
+                });
+                if ready.is_empty() {
+                    break;
+                }
+                self.complete_first(t, ready)?;
             }
-            self.complete_first(t, ready)?;
         }
+        Ok(())
     }
 
     /// Completes one of `ready`, entries of table `t` in the device's order (`enabled_inflight`).

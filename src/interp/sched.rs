@@ -11,6 +11,9 @@ pub(super) struct Sim<'p> {
     pub(super) thread: Thread,
     pub(super) strand: Run,
     pub(super) state: SimState,
+    /// Whether it began, or begins at a `slot_next` (`Block::begins_at_next`): a thread beside a
+    /// row of yielding tasks is handed the run only then (`M::next_beside`).
+    pub(super) asks: bool,
     /// Its `M::point` while it is parked.
     pub(super) point: Option<&'p Expr>,
 }
@@ -109,6 +112,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.k = std::mem::take(&mut s.k);
         let mode = s.mode.take().expect("a parked simulated thread has a mode");
         s.state = SimState::Running;
+        s.asks = true;
         let (t, strand) = (s.thread, s.strand);
         self.point = s.point;
         self.cur_sim = j;
@@ -294,13 +298,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// The next thread that can run, in the order they were made and round, but for those that
-    /// wait for a continuation of table `t`, as the running one could: the one it gives way to
-    /// (`before_next`).
+    /// wait for a continuation of table `t`, as the running one could, and for a branch that has
+    /// not begun and asks the scheduler for nothing first (`Sim::asks`): the one it gives way to
+    /// (`before_next`). Such a branch might never give the run back, and what it waits for,
+    /// spinning, be a task of `t`.
     pub(super) fn next_beside(&self, t: Id) -> Option<usize> {
         let (cur, n) = (self.cur_sim, self.sims.len());
         (self.log).unrecorded(|| {
             (1..n).map(|i| (cur + i) % n).find(|&j| {
-                !matches!(self.sims[j].state, SimState::SlotNext(u) if u == t) && self.runnable(j)
+                let s = &self.sims[j];
+                s.asks && !matches!(s.state, SimState::SlotNext(u) if u == t) && self.runnable(j)
             })
         })
     }
@@ -409,6 +416,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 thread,
                 strand: Run::own(strand),
                 state: SimState::Ready,
+                asks: body.begins_at_next(),
                 point: self.point,
             });
         }

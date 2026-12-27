@@ -143,6 +143,11 @@ extern "C" fn too_many() -> ! link "rt_threads_limit" {
     loop {}
 }
 
+// What `how` says: the branches may run on threads, and each begins at a `slot_next`.
+const THREADS: u8 = 1;
+
+const ASKS: u8 = 2;
+
 // The branches of a `par` of width `n`, each with a frame of `size` bytes aligned to `align`, or none.
 // By what the first of them unwound, or 0.
 export "C" fn weir_rt_par(
@@ -151,7 +156,7 @@ export "C" fn weir_rt_par(
     env: usize,
     size: i64,
     align: i64,
-    threadable: Bool,
+    how: u8,
 ) -> usize with Working {
     if i64::from(WORKERS) < n { too_many() };
     if n <= 0 { return 0 };
@@ -167,8 +172,8 @@ export "C" fn weir_rt_par(
             if frames == 0 { out_of_memory() }
         }
     };
-    let u = if threadable {
-        on_threads(n, f, env, frames, stride)
+    let u = if how & THREADS != 0 {
+        on_threads(n, f, env, frames, stride, how & ASKS != 0)
     } else if frames == 0 {
         one_by_one(n, f, env)
     } else {
@@ -178,7 +183,9 @@ export "C" fn weir_rt_par(
     u
 }
 
-fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usize with Working {
+fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize, asks: Bool) -> usize with
+    Working,
+{
     let width: usize = n.wrap();
     let ended: At<i64> = At(block(1, 8));
     *ended.get() = 0;
@@ -194,13 +201,13 @@ fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usi
     // The first `par` in turns makes this thread the first that takes one, and it has it.
     let first = !turns.is_none() && me.serial.is_none();
     if first {
-        join_turns(turns);
+        join_turns(turns, true);
         me.serial = turns;
         s.turn = turns
     };
     for i in 0..width {
         let turn = if turns.is_none() || i == 0 { At(0) } else { turns.nth(i) };
-        if !turn.is_none() { join_turns(turn) };
+        if !turn.is_none() { join_turns(turn, asks) };
         *bs.nth(i).get() = Branch {
             f,
             env,
@@ -221,9 +228,10 @@ fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize) -> usi
     };
     *in_par() = 1;
     run_whole(bs.get());
-    *in_par() = outer;
     enter();
+    // As a thread of the `par` still: where none can go on, it looks at who sleeps (`next_sleep`).
     block_on(JOIN, ended.0, n -% 1);
+    *in_par() = outer;
     // Each thread started took itself off as it ended.
     if outer == 0 { s.live -%= 1 };
     if first {

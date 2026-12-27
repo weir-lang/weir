@@ -520,6 +520,8 @@ typedef struct WeirSerial {
     struct WeirSerial **pprev;
     WeirWaiter *w; // its waiter while in `block_on`
     int kernel;    // in a kernel call, the token released
+    // It began, or its branch begins at a `slot_next`: only then is it given way to (`serial_beside`)
+    int asks;
     pthread_cond_t cond;
 } WeirSerial;
 
@@ -530,7 +532,7 @@ static _Thread_local WeirSerial *serial_me = NULL;
 
 // Under the runtime lock: appends `s` to the threads in creation order.
 static void serial_link(WeirSerial *s) {
-    *s = (WeirSerial){.pprev = serial_tail};
+    *s = (WeirSerial){.pprev = serial_tail, .asks = 1};
     pthread_cond_init(&s->cond, NULL);
     *serial_tail = s;
     serial_tail = &s->next;
@@ -600,6 +602,7 @@ static void serial_take(void) {
         }
         rt_wait_on(&serial_me->cond);
     }
+    serial_me->asks = 1;
 }
 
 // Around a kernel call that may wait on a sibling (a real device): the token released, then taken
@@ -2557,19 +2560,24 @@ typedef struct WeirShard {
     // `TURN_TAKES` whenever it finds the table quiet, pumps its device worker or had one. Once
     // serialised threads give way (`open`), 0 at a turn and one less at each taken, so that each
     // `slot_next` asks; `gave` is what it was when one gave way last, 1 for none since the turn.
-    // The owner's alone (serialised threads share them, one at a time).
+    // On the simulator a turn is due by `yields`, how many tasks the owner put back since the last,
+    // and `due` is 0 but between two `slot_next`s. The owner's alone (serialised threads share
+    // them, one at a time).
     int32_t due;
     int32_t open;
     int32_t gave;
-    // The shard the owner looks at from one device turn to the next, and that shard's `changes`
-    // when it began to (`take_held`).
+    int32_t yields;
+    // The shard the owner looks at from one device turn to the next, and the place of its oldest
+    // continuation when it began to, or `RING_EMPTY` (`take_held`).
     struct WeirShard *watched;
-    int64_t seen;
+    uint64_t seen;
 } WeirShard;
 
 // How many continuations in a row a thread takes before the device has a turn (the interpreter's
 // `TURN_TAKES`): tokio's number, prime so that no executor's own round falls in step with it.
 enum { TURN_TAKES = 61 };
+
+#define RING_EMPTY UINT64_MAX
 
 // A stealer finds non-empty shards through a bitmap, a bit per shard set while its queue holds a
 // continuation, so a search costs a few loads however many threads share the table (the blocking
@@ -2774,7 +2782,8 @@ static WeirShard *shard_claim(WeirSlotsRt *rt) {
         pthread_mutex_init(&sh->lock, &attr);
         pthread_mutexattr_destroy(&attr);
         sh->rt = rt;
-        sh->due = TURN_TAKES; // once: serialised threads count one row on the shard they share
+        // Once: serialised threads count one row on the shard they share.
+        sh->due = dev_real ? TURN_TAKES : 0;
         sh->idx = rt->nshards++;
         if (sh->idx < SHARD_BITS) __atomic_store_n(&rt->by_idx[sh->idx], sh, __ATOMIC_RELEASE);
         sh->next = rt->shards;
@@ -3102,22 +3111,31 @@ static WeirFrame *next_take(WeirShard *me) {
     return k;
 }
 
+// The place of the oldest continuation of `s` in its ring, or `RING_EMPTY`.
+static uint64_t shard_oldest(WeirShard *s) {
+    if (shard_len(s) <= 0) return RING_EMPTY;
+    pthread_mutex_lock(&s->lock);
+    uint64_t at = s->q_len > 0 ? s->ring_head : RING_EMPTY;
+    pthread_mutex_unlock(&s->lock);
+    return at;
+}
+
 // At a device turn: a continuation queued behind one that holds its thread, in a blocking call or
 // a computation, or null. A thread steals only when its own queue is empty, which it never is
 // while its tasks yield in a loop, so it looks at each other shard in turn, from one turn to the
-// next: one whose queue did not change meanwhile has an owner that took nothing, and it takes the
-// oldest there, alone, since a batch goes ahead of its own queue.
+// next: one whose oldest is the one it was has an owner that took nothing, whatever that owner
+// queued since, and it takes that oldest, alone, since a batch goes ahead of its own queue.
 static WeirFrame *take_held(WeirShard *me) {
     WeirShard *s = me->watched;
     WeirFrame *k = NULL;
-    if (s && shard_stealable(s) && __atomic_load_n(&s->changes, __ATOMIC_ACQUIRE) == me->seen) {
+    if (s && me->seen != RING_EMPTY && shard_oldest(s) == me->seen && shard_stealable(s)) {
         k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), 1);
     }
     s = s ? shard_next(s) : NULL;
     if (!s) s = shards_of(me->rt);
     if (s == me) s = shard_next(s);
     me->watched = s;
-    if (s) me->seen = __atomic_load_n(&s->changes, __ATOMIC_ACQUIRE);
+    if (s) me->seen = shard_oldest(s);
     return k;
 }
 
@@ -3206,6 +3224,9 @@ typedef struct DevWorker {
     int64_t free_key; // index + 1 of the first free key; 0: none
     int64_t *cancels; // keys whose cancel another thread queued for the owner, under `lock`
     int64_t ncancel, cap_cancel; // `ncancel` atomic, written under `lock`
+    // atomic, the owner's: odd while it applies completions, one more at each start and end
+    // (`dev_apply_batch`), which `slot_drop` waits out (`dev_batches_end`)
+    uint32_t applying;
 } DevWorker;
 
 // Each lock statically initialised, so starting touches none of the table's pages: an entry is
@@ -3213,6 +3234,9 @@ typedef struct DevWorker {
 static DevWorker dev_workers[WEIR_DEV_MAX_WORKERS] = {
     [0 ... WEIR_DEV_MAX_WORKERS - 1] = {.lock = PTHREAD_MUTEX_INITIALIZER},
 };
+
+// atomic: how many of them a thread ever claimed, the first ones
+static int dev_workers_used = 0;
 
 #endif
 
@@ -3243,6 +3267,7 @@ static int dev_me(void) {
         rt_halt("a device worker could not be attached");
     }
     dev_workers[w].taken = 1;
+    if (w >= dev_workers_used) __atomic_store_n(&dev_workers_used, w + 1, __ATOMIC_RELEASE);
     dev_w = w;
     return 0;
 }
@@ -3357,7 +3382,7 @@ static int dev_queue_cancel(DevWorker *dw, int w, int64_t key) {
 static int64_t unattached_timers = 0;
 
 static int unattached_apply(void);
-static void sim_turn(WeirSlotsRt *rt);
+static void sim_turn(void);
 
 // Under the runtime lock: a `once` op's cancel (decision 390), for slot `s` seen in flight at
 // generation `gen`. Its owner issues the kernel cancel (`dev_queue_cancel`). The owner completes
@@ -3436,6 +3461,13 @@ static WeirFrame *slot_finish(WeirSlotsRt *rt, int64_t i, int64_t ok, int64_t va
     return s->cont;
 }
 
+// Test-only (`WEIR_RT=--stress-drain-us <n>`): the microseconds a pump pauses between issuing the
+// queued cancels and applying the batch it reaped, so that another thread's cancel or wake lands in
+// between (decision 11700's regression test), and a completion between counting the table's last op
+// out of flight and looking at the table, so that another thread drops it there (decision 16750's);
+// 0 without the flag.
+RT_SHARED int64_t stress_drain_us = 0;
+
 // Readies a finished entry's continuation `k` (entry `i` of `rt`), then counts the entry out of
 // flight: until it is queued, the table is not quiet and `slot_inflight` still counts it, so no
 // thread ends its scheduler loop past it. A reaper waits on `reaped`.
@@ -3446,7 +3478,10 @@ static void slot_ready(WeirSlotsRt *rt, int64_t i, WeirFrame *k) {
     // Invariant: of the last finisher and the last completion, the later one wakes the sleepers of
     // the table gone idle. Another thread may take `k` and finish it before the count above falls:
     // its `quiet_notify` still saw this entry in flight and woke no one.
-    if (left == 0) quiet_notify(rt, my_shard(rt));
+    if (left == 0) {
+        if (stress_drain_us > 0) usleep((useconds_t)stress_drain_us);
+        quiet_notify(rt, my_shard(rt));
+    }
 }
 
 // Applies `n` (at most 64) completions from this thread's worker: `sys_run` results and slot
@@ -3455,8 +3490,14 @@ static void slot_ready(WeirSlotsRt *rt, int64_t i, WeirFrame *k) {
 // caller holds the runtime lock, and wakes the registry after any completion, as before; without
 // it, the registry is woken only when a reaper, a `par_sequential` round or this thread's own
 // `sys_run` may wait on the batch (decision 1240).
+//
+// Invariant: a table outlives every batch that completes an op of it. `slot_ready` touches the table
+// after it counted the op out of flight, when an executor may leave its loop and drop the table on
+// another thread: one inside a task that another thread went on with, its op on the first one's
+// ring. The drop comes after that count, so it reads `applying` odd, or the batch over, and waits.
 static void dev_apply_batch(const WeirDevCqe *cq, int n, int locked) {
     DevWorker *dw = &dev_workers[dev_w];
+    __atomic_store_n(&dw->applying, dw->applying + 1, __ATOMIC_RELAXED);
     WeirSlotsRt *rts[64];
     int64_t idxs[64];
     WeirFrame *ks[64];
@@ -3480,6 +3521,7 @@ static void dev_apply_batch(const WeirDevCqe *cq, int n, int locked) {
     }
     pthread_mutex_unlock(&dw->lock);
     for (int j = 0; j < m; j++) slot_ready(rts[j], idxs[j], ks[j]);
+    __atomic_store_n(&dw->applying, dw->applying + 1, __ATOMIC_RELEASE);
     int wake = locked ? n > 0
                       : sys || __atomic_load_n(&reap_waiters, __ATOMIC_SEQ_CST) > 0 ||
                             __atomic_load_n(&seq_waiting, __ATOMIC_SEQ_CST) > 0;
@@ -3490,10 +3532,15 @@ static void dev_apply_batch(const WeirDevCqe *cq, int n, int locked) {
     }
 }
 
-// Test-only (`WEIR_RT=--stress-drain-us <n>`): the microseconds a pump pauses between issuing the
-// queued cancels and applying the batch it reaped, so that another thread's cancel or wake lands in
-// between (decision 11700's regression test); 0 without the flag.
-RT_SHARED int64_t stress_drain_us = 0;
+// Waits until each batch of completions begun is applied. No lock is held: a batch takes shards'
+// locks and may take the runtime's.
+static void dev_batches_end(void) {
+    for (int w = 0, n = __atomic_load_n(&dev_workers_used, __ATOMIC_ACQUIRE); w < n; w++) {
+        const uint32_t *at = &dev_workers[w].applying;
+        uint32_t was = __atomic_load_n(at, __ATOMIC_ACQUIRE);
+        while ((was & 1) && __atomic_load_n(at, __ATOMIC_ACQUIRE) == was) sched_yield();
+    }
+}
 
 // Issues the queued cancels, then applies the `n` completions `cq` reaped: a key freed by the
 // batch takes its queued cancel with it (`dev_key_free`).
@@ -4016,6 +4063,8 @@ uint8_t weir_rt_slot_wake(WeirSlots *t, const WeirWaker *w) {
 void weir_rt_slot_push_ready(WeirSlots *t, WeirFrame *k) {
     WeirSlotsRt *rt = rt_of(t);
     label_in(rt, k);
+    // A task that suspended (its state is no start's) puts itself back.
+    if (!dev_real && k->state) my_shard(rt)->yields++;
     if (__atomic_load_n(&rt->sleepers, __ATOMIC_RELAXED) > 0 && next_notify(rt, 0, my_shard(rt), k)) return;
     ready_push(rt, k, 0);
 }
@@ -4057,28 +4106,32 @@ static WeirFrame *next_nap(WeirSlotsRt *rt, WeirShard *me, int64_t *inflight) {
 }
 
 // The next serialised thread that can go on, in creation order and round, but for those that wait
-// for a continuation of table `rt`, as this one could (the interpreter's `next_beside`), or null.
-// Under the runtime lock.
+// for a continuation of table `rt`, as this one could, and for a branch that has not begun and
+// asks the scheduler for nothing first (the interpreter's `next_beside`), or null: such a branch
+// might never give the token back, and spin until a task of `rt` ends. Under the runtime lock.
 static WeirSerial *serial_beside(const WeirSlotsRt *rt) {
     for (WeirSerial *s = serial_me;;) {
         s = s->next ? s->next : serial_head;
         if (s == serial_me) return NULL;
         const WeirWaiter *w = s->w;
         if (s->kernel || (w && w->kind == WAIT_NEXT && ((const WeirShard *)w->p)->rt == rt)) continue;
-        if (!w || waiter_ready(w)) return s;
+        if (s->asks && (!w || waiter_ready(w))) return s;
     }
 }
 
 // The device's turn (core.md §4 *Device turn*), once a thread's table handed out `TURN_TAKES`
-// continuations on end. No thread waits while one is ready, and only a wait pumped its worker,
-// moved the simulator's clock or handed the run token on: tasks that yield in a loop kept what
-// they waited for from ever happening. No lock is held.
+// continuations on end, on the simulator once as many tasks put themselves back: what a wake or a
+// completion readied, or a task made, is progress there and takes no time. No thread waits while
+// one is ready, and only a wait pumped its worker, moved the simulator's clock or handed the run
+// token on: tasks that yield in a loop kept what they waited for from ever happening. No lock is
+// held.
 static void device_turn(WeirShard *me) {
     if (dev_real) dev_poll();
-    else sim_turn(me->rt);
+    else sim_turn();
+    if (!me->open) me->gave = 1;
     me->open = serial_me != NULL;
-    me->due = me->open ? 0 : TURN_TAKES;
-    me->gave = 1;
+    me->due = me->open || !dev_real ? 0 : TURN_TAKES;
+    me->yields = 0;
 }
 
 // Whether the thread is to give the run token to one beside it before it takes a continuation, as
@@ -4091,8 +4144,15 @@ static inline int gives_way(const WeirShard *me) {
 // What a thread finds once its count is down (`due`): after the device's turn, a continuation
 // that is held up elsewhere before its own; null for a thread that is to give way first.
 __attribute__((noinline)) static WeirFrame *turn_take(WeirShard *me) {
-    if (!me->open || me->due <= -TURN_TAKES) device_turn(me);
-    WeirFrame *k = take_held(me);
+    WeirFrame *k = NULL;
+    if (!dev_real && me->due < 0) { // one was taken since the last `slot_next`
+        me->due = 0;
+        me->gave = 1;
+    }
+    if (dev_real ? !me->open || me->due <= -TURN_TAKES : me->yields >= TURN_TAKES) {
+        device_turn(me);
+        k = take_held(me);
+    }
     return k || gives_way(me) ? k : next_take(me);
 }
 
@@ -4105,8 +4165,9 @@ static inline WeirFrame *next_find(WeirShard *me) {
 
 // The table is quiet: a row of continuations taken ends.
 static inline void row_ends(WeirShard *me) {
-    me->due = TURN_TAKES;
+    me->due = dev_real ? TURN_TAKES : 0;
     me->open = 0;
+    me->yields = 0;
 }
 
 // `k` is in the thread's hand.
@@ -4564,6 +4625,7 @@ WeirFrame *weir_rt_slot_take_joined_parked(WeirSlots *t) {
 // The table's release: its slot array's chunks, oldest first, then its state go back through its
 // backing pair, once the runtime lock is left (the interpreter's `slot_drop`).
 void weir_rt_slot_drop(WeirSlots *t) {
+    if (dev_real) dev_batches_end();
     rt_enter();
     WeirSlotsRt *rt = rt_of(t);
     int holding = __atomic_load_n(&rt->parked, __ATOMIC_SEQ_CST) > 0 ||
@@ -6553,14 +6615,22 @@ static int listed_reap(WeirSlotsRt *rt) {
 }
 
 // What a turn of the simulated device moves its clock on by: the interpreter's `TURN`.
-enum { TURN_NS = 1000000 };
+enum { TURN_NS = 61000 };
+
+// Under the runtime lock: a turn of the simulated device completes what it can now of table `rt`
+// and of those made before it, the oldest first.
+static void sim_turn_tables(WeirSlotsRt *rt) {
+    if (!rt) return;
+    sim_turn_tables(rt->live_next);
+    for (int64_t i; (i = listed_take_first(rt, 1)) >= 0;) inflight_complete(rt, i, FINISH_DEVICE, 0);
+}
 
 // The simulated device's turn (`device_turn`, the interpreter's): its clock moves on by `TURN_NS`,
-// and it completes what it can now of table `rt`.
-static void sim_turn(WeirSlotsRt *rt) {
+// and it completes what it can now of every table, as a real backend's poll does.
+static void sim_turn(void) {
     rt_enter();
     weir_rt_sim_clock_to(weir_rt_sim_deadline(TURN_NS));
-    for (int64_t i; (i = listed_take_first(rt, 1)) >= 0;) inflight_complete(rt, i, FINISH_DEVICE, 0);
+    sim_turn_tables(live_tables);
     rt_leave();
 }
 
@@ -7961,7 +8031,7 @@ static void *par_block(int64_t n, size_t size) {
 // (`WeirSerial`): the caller holds the run token through branch 0, the started threads take it
 // in turn, and the caller's first `par` makes it the first thread in creation order.
 static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned char *frames,
-                          int64_t stride) {
+                          int64_t stride, int asks) {
     WeirBranch *bs = (WeirBranch *)par_block(n, sizeof(WeirBranch));
     pthread_t *tids = (pthread_t *)par_block(n, sizeof(pthread_t));
     WeirSerial *serial = par_threads ? NULL : (WeirSerial *)par_block(n, sizeof(WeirSerial));
@@ -7981,6 +8051,7 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
                              b > 0 ? fresh_id() : cur_thread, NULL, &done, NULL};
         if (serial && b > 0) {
             serial_link(&serial[b]);
+            serial[b].asks = asks;
             bs[b].serial = &serial[b];
         }
     }
@@ -7998,9 +8069,10 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     pthread_attr_destroy(&attr);
     par_mode = 1;
     run_branch(&bs[0]);
-    par_mode = outer;
     rt_enter();
+    // As a thread of the `par` still: where none can go on, it looks at who sleeps (`sleep_next`).
     block_on(WAIT_JOIN, &done, n - 1);
+    par_mode = outer;
     // Each started thread left `live_threads` as it ended; the caller leaves it here.
     if (!outer) live_threads--;
     if (owns) {
@@ -8077,6 +8149,10 @@ static void *par_sequential(int64_t n, WeirBranchFn branch, void *env, unsigned 
     return u;
 }
 
+// What `weir_rt_par`'s `how` says: its branches may run on threads, and each begins at a
+// `slot_next` (src/syntax/expr.rs `begins_at_next`).
+enum { PAR_THREADS = 1, PAR_ASKS = 2 };
+
 // `par[th] i in 0..n` (core.md §1.3, R-Par clause 3): `n` is the width the program evaluated, so
 // any `int64_t`. Branch 0 on the parent's thread, the others on fresh ones, in index order; a
 // width below 1 runs none, and one past `WEIR_DEV_MAX_WORKERS` (the interpreter's
@@ -8087,7 +8163,7 @@ static void *par_sequential(int64_t n, WeirBranchFn branch, void *env, unsigned 
 // are `frame_align`-aligned, their layout's alignment (`frame.rs`): the stride a multiple of it,
 // the block from `posix_memalign` past `MALLOC_ALIGN`. Returns the first branch unwind, else null.
 void *weir_rt_par(int64_t n, WeirBranchFn branch, void *env, int64_t frame_size,
-                  int64_t frame_align, uint8_t threadable) {
+                  int64_t frame_align, uint8_t how) {
     if (n > WEIR_DEV_MAX_WORKERS) exit_inconclusive("threads limit exhausted");
     if (n <= 0) return NULL;
     int64_t al = frame_align > 0 ? frame_align : 1;
@@ -8102,8 +8178,8 @@ void *weir_rt_par(int64_t n, WeirBranchFn branch, void *env, int64_t frame_size,
             rt_halt("out of memory");
         }
     }
-    void *u = threadable ? par_threaded(n, branch, env, frames, stride)
-                         : par_sequential(n, branch, env, frames, stride);
+    void *u = how & PAR_THREADS ? par_threaded(n, branch, env, frames, stride, (how & PAR_ASKS) != 0)
+                                : par_sequential(n, branch, env, frames, stride);
     free(frames);
     return u;
 }

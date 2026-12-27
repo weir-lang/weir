@@ -598,24 +598,32 @@ fn reaps(m: &mut Machine, t: BoardId, b: Builtin, loopback: Bool) -> Next with
     after(m, Value::Int(1))
 }
 
-// What a turn of the device moves its clock on by, in nanoseconds: a sleep beside tasks that yield
-// ends in a few thousand steps, and a deadline of seconds does not pass while a long queue runs.
-const TURN: i64 = 1_000_000;
+// What a turn of the device moves its clock on by, in nanoseconds: a microsecond for each task that
+// put itself back, more than one takes on a machine, so that no deadline passes over work a real run
+// finishes well within it.
+const TURN: i64 = 61_000;
 
-// The device's turn (docs/core.md §4 *Device turn*): table `t` hands out continuation after
+// The device's turn (docs/core.md §4 *Device turn*): a table hands out continuation after
 // continuation, so its executor never reaps, and time passes only when no thread can run. The clock
-// moves on, and the device completes what it can now of `t`, a timer once the clock is there. What
-// is on the simulated network waits for the program.
-pub fn turn(m: &mut Machine, t: BoardId) with Watching, Choose, World {
+// moves on, and the device completes what it can now of every table, the oldest first, a timer once
+// the clock is there. What is on the simulated network waits for the program.
+pub fn turn(m: &mut Machine) with Watching, Choose, World {
     Watch.reaches(m, Shared::Device);
     let now = m.device.sim.deadline(TURN);
     m.device.sim.clock_to(now);
     loop {
+        // Those of the oldest table that has one.
         let of: Buf<usize> = Buf::new();
+        let oldest: Option<BoardId> = None;
         for f in &m.device.flights, i in 0.. {
+            let of_table = oldest.map(|t| t.0) ?? f.table.0;
+            if of_table < f.table.0 { continue };
             // No sleeper holds a timer back here: its thread may be late.
-            if f.table != t || f.loopback || !completes(m, *f, None) { continue };
-            if f.once && f.cancel || (due(m, *f) ?? now) <= now { of.push(i) }
+            if f.loopback || !completes(m, *f, None) { continue };
+            if !(f.once && f.cancel) && now < (due(m, *f) ?? now) { continue };
+            if of_table != f.table.0 { of.clear() };
+            oldest = Some(f.table);
+            of.push(i)
         };
         if of.is_empty() { return };
         completes_one(m, of, false)

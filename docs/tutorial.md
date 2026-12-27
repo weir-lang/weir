@@ -4996,7 +4996,7 @@ Seed 42 draws jitter 7, then 4: retries at ticks 5107 and 5204, both times. Seed
 
 Try it: replace `world(5000, Draws::Seed(42), || schedule())` with `schedule()`. Nothing in `main` supplies a clock: ``error[S-Cap]: no `Clock` capability in scope, which `schedule` needs`` (at `main.weir:19:13`), then the same for `Random`.
 
-`world` is also an executor: `Clock.sleep(d)` parks the task that calls it, and `spawn` from `std::task` starts another. `Tasks` includes `Clock` (`effect Tasks : Clock`), so code written `with Clock` runs in a task unchanged, under `world` and under `Pool`, whose tasks may wake on another thread: `Clock`'s default is `migrates`, so a `pub fn` written `with Clock` admits both. Under `world` every task runs on one thread in virtual time, which moves only while every task sleeps:
+`world` is also an executor: `Clock.sleep(d)` parks the task that calls it, and `spawn` from `std::task` starts another. `Tasks` includes `Clock` (`effect Tasks : Clock`), so code written `with Clock` runs in a task unchanged, under `world` and under `Pool`, whose tasks may wake on another thread: `Clock`'s default is `migrates`, so a `pub fn` written `with Clock` admits both. Under `world` every task runs on one thread in virtual time, which moves only while every task sleeps, and by 61 microseconds each time 61 tasks yielded, so a task may yield until another wakes:
 
 ```weir
 use std::time::{Clock};
