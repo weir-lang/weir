@@ -6,7 +6,7 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
-use ast::{Block, Call, CapArg, DestroyExpr, Expr};
+use ast::{Block, Call, CapArg, DestroyExpr, Expr, Mutability};
 use check::cx::{Bound, Code, Cx, LocalId, Self_, Source};
 use check::decl::{FnId, Item};
 use check::expr::{bare};
@@ -192,7 +192,20 @@ fn lent(cx: &mut Cx, p: &Expr) -> Tie with Alloc, Panic {
             let Some(Bound::Local(l)) = cx.lookup(x) else { return Tie::None };
             Tie::Since(cx.local_of(l).born, x)
         },
-        Expr::Field(b, _) | Expr::ReflectField(b, _) => lent(cx, b),
+        Expr::Field(b, _) | Expr::ReflectField(b, _) => {
+            // A field of what a borrow points to is no part of the local that has the borrow.
+            let past = if let Expr::Var(x) = bare(b) {
+                let x = cx.names.of(x.as_bytes());
+                if let Some(Bound::Local(l)) = cx.lookup(x) {
+                    cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if past { tied_to(cx, b) } else { lent(cx, b) }
+        },
         Expr::Deref(b, _) => tied_to(cx, b),
         _ => Tie::None,
     }
@@ -245,10 +258,18 @@ pub fn captured(cx: &mut Cx, e: &Expr) -> (Buf<u32>, Option<(u32, Name)>) with A
             since = Some(last(since, (0, x)))
         };
         let Some(Bound::Local(l)) = cx.lookup(x) else { continue };
-        if let Some(i) = param(cx, l) {
-            if !ps.contains(&i) { ps.push(i) }
+        let of = if let Some(i) = param(cx, l) {
+            Tie::Param(i)
+        } else if cx.ty(cx.local_of(l).ty) is Ty::Borrow(Mutability::Shared, _) {
+            // It captures a copy of that borrow, which is of what the local was set to.
+            cx.row.tied(l)
         } else {
-            since = Some(last(since, (cx.local_of(l).born, x)))
+            Tie::None
+        };
+        match of {
+            Tie::Param(i) => if !ps.contains(&i) { ps.push(i) },
+            Tie::Since(n, y) => since = Some(last(since, (n, y))),
+            Tie::None => since = Some(last(since, (cx.local_of(l).born, x))),
         }
     };
     for &x in &used.caps {

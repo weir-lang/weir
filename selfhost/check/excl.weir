@@ -336,14 +336,16 @@ impl Lending {
     }
 
     // `hs` is to be stored in `d`, beside what that holds.
-    pub fn knots_in(&mut self, d: Dep, hs: &[Held]) with Alloc, Panic {
+    pub fn knots_in(&mut self, cx: &Cx, d: Dep, hs: &[Held]) with Alloc, Panic {
         if !(self.web.what(d) is What::Slot(_)) { return };
-        let excl = self.exclusive(&self.live(d));
+        let held = self.live(d);
+        let excl = self.exclusive(&held);
         for h in hs {
             let l = self.loan(h.of) ?? continue;
-            if !l.excl && meets(&l.at.through, &excl) && !self.knots.contains(&(d, h.of)) {
-                self.knots.push((d, h.of))
-            }
+            if l.excl || self.knots.contains(&(d, h.of)) { continue };
+            // What a parameter holds is no loan taken here: what it points to stands for it.
+            let received = l.at.base.iter().any(|b| held.contains(b) && self.is_received(cx, b));
+            if received || meets(&l.at.through, &excl) { self.knots.push((d, h.of)) }
         }
     }
 
@@ -1741,7 +1743,7 @@ impl Lending {
     }
 
     // A shared loan `d` of `s` ends the exclusive ones there but those it was reached through.
-    fn shares(&mut self, cx: &Cx, s: &Spot, d: Dep, e: End) with Alloc, Panic {
+    pub fn shares(&mut self, cx: &Cx, s: &Spot, d: Dep, e: End) with Alloc, Panic {
         if self.is_shared_state(cx, s) { return };
         let keep = self.reached(s, d);
         keep.union_with(&self.waiting(e.row));

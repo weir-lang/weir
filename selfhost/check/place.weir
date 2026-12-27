@@ -1132,7 +1132,17 @@ fn lent_to(cx: &mut Cx, m: Mutability, p: &Expr, to: To) -> TyId with Checking, 
             ),
         )
     } else if s.way is Way::Temporary {
-        tells(Rule::Type, cx.at, || told(f"only places can be borrowed"))
+        tells(
+            Rule::Type,
+            cx.at,
+            || if is_repeated(cx, p) {
+                told(
+                    f"only places can be borrowed, and constants: an `array_repeat` is one only of a literal length, with no `const` in its element, making at most {REPEATED} elements; declare the array as a `const` and borrow that",
+                )
+            } else {
+                told(f"only places can be borrowed")
+            },
+        )
     };
     if m is Mutability::Mut {
         for why in unlendable(cx, s, to) {
@@ -1303,6 +1313,33 @@ fn is_constant(cx: &mut Cx, e: &Expr, times: u64) -> Bool with Alloc, Panic {
         },
         _ => false,
     }
+}
+
+// Whether `e`, which has no static, is a constant all the same but for how its `array_repeat`s are.
+fn is_repeated(cx: &mut Cx, e: &Expr) -> Bool with Alloc, Panic {
+    match bare(e) {
+        Expr::Const(_) => true,
+        Expr::Field(b, _) => in_const(b),
+        Expr::ArrayLit(es) => all_repeated(cx, es),
+        Expr::StructLit(s) => {
+            for f in &s.fields { if !is_repeated(cx, &f.value) { return false } };
+            true
+        },
+        Expr::Call(c) if c.caps.is_empty() => {
+            let n = cx.names.of(c.callee.as_bytes());
+            if cx.names.op(n) is Some(Op::Array(builtin::Array::Repeat)) {
+                all_repeated(cx, &c.args)
+            } else {
+                is_variant(cx, &c.callee) && all_repeated(cx, &c.args) || is_constant(cx, e, 1)
+            }
+        },
+        _ => is_constant(cx, e, 1),
+    }
+}
+
+fn all_repeated(cx: &mut Cx, es: &Buf<Expr>) -> Bool with Alloc, Panic {
+    for e in es { if !is_repeated(cx, e) { return false } };
+    true
 }
 
 fn all_constant(cx: &mut Cx, es: &Buf<Expr>, times: u64) -> Bool with Alloc, Panic {
