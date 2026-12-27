@@ -3752,13 +3752,33 @@ impl<'p> Checker<'p> {
     }
 
     /// Whether a result of type `ret` points at no storage a parameter of type `param` lends, by
-    /// their types: at most at what that storage holds borrows of (`eval_sig_origin_path`).
+    /// their types: at most at what that storage holds shared borrows of (`eval_sig_origin_path`).
+    /// What an `&mut` held there points to is lent through the parameter's borrow, as a reborrow
+    /// is (R-Loan clause 14), so a write through that `&mut` ends it.
     fn lends_held_only(&self, ret: &Ty, param: Option<&Ty>) -> bool {
-        match param {
-            Some(Ty::Borrow(_, lent, _)) => !self.idx.may_borrow_into(ret, lent),
-            Some(_) => true,
-            None => false,
+        let lent = match param {
+            Some(Ty::Borrow(_, lent, _)) => lent,
+            Some(_) => return true,
+            None => return false,
+        };
+        let mut seen = vec![(**lent).clone()];
+        let mut at = 0;
+        while let Some(t) = seen.get(at).cloned() {
+            if self.idx.may_borrow_into(ret, &t) {
+                return false;
+            }
+            at += 1;
+            let mut held = Vec::new();
+            self.borrow_positions(&t, &mut held);
+            for p in held {
+                if let Ty::Borrow(Mutability::Mut, to, _) = p
+                    && !seen.contains(&to)
+                {
+                    seen.push(*to);
+                }
+            }
         }
+        true
     }
 
     /// R-Home for capability `c` supplied for `p` of `unit`: the slot of `p`'s region (`_`
