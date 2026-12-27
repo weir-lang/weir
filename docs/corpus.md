@@ -771,6 +771,16 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **A-shield-around-resume-clause** ✅ `shield` clause 3: a clause its handler's own shielded `resume` runs waits inside that `shield`, so cancelling what it waits on halts
 
+**R-sig-origin-field-op** ❌ R-Loan: R-sig-origin-field-storage where an op declares the field, performed in a clause on what its state's `&mut` points to (decision 16734)
+
+**R-sig-origin-field-other** ❌ R-Loan: `get(&h)`, declared `-> &{h.r} Int`, hands back `&h.a`: the path's root alone is held to in the body, so the result borrows all of `h` its type can point at, and `h.a = 9` ends it (decision 16734)
+
+**R-sig-origin-field-outlives** ❌ R-Escape: R-sig-origin-field-storage where the storage ends: `get(&h)`, declared `-> &{h.a} Int`, borrows `h`, a local of the block it leaves, though `h` holds a borrow of `k` too (decision 16734)
+
+**A-sig-origin-field-storage** ✅ value 17: R-sig-origin-field-storage's neighbours: the result read before the write, and one of a field that is a borrow, `-> &{v.r} Int` of storage holding no `Int`, which borrows only what that field does (decision 16734)
+
+**R-sig-origin-field-storage** ❌ R-Loan: `r = pickx(&*p)`, declared `-> &{p.x} Int`, borrows `*p` itself, and `p.x = 5` ends that borrow before `*r` (decision 16734)
+
 **R-sig-origin-lie** ❌ R-Escape
 
 **R-sig-origin-mut-store** ❌ R-Escape
