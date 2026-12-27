@@ -210,7 +210,7 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
                 Finally(h) => (h, true),
                 _ => continue,
             };
-            if !j.stuck(cx, u, true).is_empty() {
+            if !j.stuck(cx, u, true, &None).is_empty() {
                 j.f.sticks.insert((h, ends));
             };
             for i in 0..j.m.points[u].len() {
@@ -694,7 +694,7 @@ impl Judge {
         if let Runs::Finally(h, _, _) = p.runs {
             let (again, _) = self.reran(u, p);
             let cleans = again.iter().any(|q| q.cleans);
-            if !again.is_empty() && !self.pinned(cx, h, cleans).is_empty() { return }
+            if !again.is_empty() && !self.pinned(cx, h, cleans, &None).is_empty() { return }
         };
         let movers = self.movers(cx, u, p);
         let from = self.roots(cx, u, p).iter().map(|c| c.0).max();
@@ -946,7 +946,7 @@ impl Judge {
                 if q.row < from || to <= q.row { continue };
                 for &m in &self.movers(cx, u, q) {
                     // What a `with` in the closure moves is none of the clause's frame.
-                    if m is Mover::Itself && !q.around { continue };
+                    if m is Mover::Itself && from <= q.since { continue };
                     let n = match m {
                         Mover::Param(j) if !self.is_fixed(cx, u, m) => {
                             Need { of: j, is: What::Is(Nature::Stays) }
@@ -1333,7 +1333,6 @@ impl Judge {
     fn moves(&mut self, cx: &mut Cx, u: usize) with Alloc, Panic {
         for (at, &a) in self.f.placed(u) {
             let Did::Install(h, c, _) = a.did else { continue };
-            if cx.prog.handler(h).policy is Policy::Strict { continue };
             let (moves, cleans) = (false, false);
             for &p in &self.m.points[u] {
                 let there = rows(&self.m.by, p.withs).iter().any(
@@ -1343,21 +1342,31 @@ impl Judge {
                 moves = true;
                 cleans |= p.cleans
             };
-            let why = self.pinned(cx, h, cleans);
+            // One that moves the task itself asks that a capability it holds then may go of what it is given.
+            let given = if cx.prog.handler(h).policy is Policy::Strict {
+                let stay: Buf<Bool> = Buf::new();
+                for &b in &Buf::from_slice(check::row::supplies_of(cx, self.f.given_to(u, c))) {
+                    stay.push(!(self.stays(cx, u, b) is Stays::Never))
+                };
+                Some(stay)
+            } else {
+                None
+            };
+            let why = self.pinned(cx, h, cleans, &given);
             if !why.is_empty() { cx.moved.push(Moved { at, moves, why }) }
         }
     }
 
     // What the clauses and the `finally` of `h` hold that stays on its thread where they resume and, if
     // `cleans`, cancel.
-    fn pinned(&self, cx: &mut Cx, h: HandlerId, cleans: Bool) -> Buf<(u32, String)> with
-        Alloc,
-        Panic,
-    {
+    fn pinned(&self, cx: &mut Cx, h: HandlerId, cleans: Bool, given: &Option<Buf<Bool>>) -> Buf<(
+        u32,
+        String,
+    )> with Alloc, Panic {
         let out: Buf<(u32, String)> = Buf::new();
         let s = self.f.units_of(h);
         for v in usize::from(s.at)..usize::from(s.at + s.len) {
-            for &(p, is, of) in &self.stuck(cx, v, cleans) {
+            for &(p, is, of) in &self.stuck(cx, v, cleans, given) {
                 let t = self.says(cx, v, p, Kept { is, of, ..Kept::plain(Mover::Itself, is) });
                 out.push((p.line, say_bound::pins(cx, h, self.f.units[v].is, &t)))
             }
@@ -1366,11 +1375,12 @@ impl Judge {
     }
 
     // What unit `v`, of a handler, holds that stays on its thread where it resumes a body and, if `cleans`,
-    // cancels one.
-    fn stuck(&self, cx: &mut Cx, v: usize, cleans: Bool) -> Buf<(Point, Hold, Whose)> with
-        Alloc,
-        Panic,
-    {
+    // cancels one. `given`: whether each capability that the handler has there stays, where that is asked.
+    fn stuck(&self, cx: &mut Cx, v: usize, cleans: Bool, given: &Option<Buf<Bool>>) -> Buf<(
+        Point,
+        Hold,
+        Whose,
+    )> with Alloc, Panic {
         let out: Buf<(Point, Hold, Whose)> = Buf::new();
         for i in 0..self.m.points[v].len() {
             let p = self.m.points[v][i];
@@ -1378,8 +1388,12 @@ impl Judge {
             for &(is, of) in &Buf::from_slice(rows(&self.m.holds, p.held)) {
                 let stays = match is {
                     Hold::Stays => true,
-                    // Its clauses are judged once, whatever a `with` gives it.
-                    Token(b) => !(self.stays(cx, v, b) is Stays::Never),
+                    // Its clauses are judged once, whatever a `with` gives it, but for those.
+                    Token(b) => match (self.stays(cx, v, b), given) {
+                        (Never, _) => false,
+                        (Unless(i), Some(stay)) => stay[..].get(usize::from(i)).copied() ?? true,
+                        _ => true,
+                    },
                     _ => false,
                 };
                 if stays { out.push((p, is, of)) }
@@ -1805,7 +1819,7 @@ impl Judge {
                         if p.row < from || to <= p.row { continue };
                         for &m in &self.movers(cx, u, p) {
                             // A `with` in the closure moves none of the frames around it.
-                            if !(m is Mover::Itself) || p.around { add(&mut out, m) }
+                            if !(m is Mover::Itself) || p.since < from { add(&mut out, m) }
                         }
                     }
                 }

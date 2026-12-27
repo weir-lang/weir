@@ -29,8 +29,10 @@ pub struct Key: forget {
 }
 
 struct Worker {
-    // Its lock, the first word.
+    // Its lock, the first word; then the owner's count, odd while it applies completions, one more
+    // at each start and end.
     _held: Atomic<u32>,
+    batches: Atomic<u32>,
     taken: Bool,
     keys: At<Key>,
     room: usize,
@@ -56,6 +58,45 @@ pub fn unlock_worker(seat: i32) with Futex {
     unlock(Word::new(worker(seat).0))
 }
 
+// ── Batches ──
+
+// The thread at `seat` begins to apply completions, or is done.
+pub fn batch_turns(seat: i32) {
+    let n = &worker(seat).get().batches;
+    n.store(n.load(Relaxed) +% 1, Release)
+}
+
+// How long a batch is slept on before it is read again, in nanoseconds: none wakes who waits.
+const A_WHILE: i64 = 50_000;
+
+// Waits until each batch of completions begun is applied. A table is dropped after the last op left
+// its count, so what completes one of its ops then is a batch begun, or it is over.
+pub fn batches_end() with Futex {
+    for i in 0..seated().load(Acquire) {
+        let w = worker(i +% 1);
+        let n = &w.get().batches;
+        let was = n.load(Acquire);
+        if was & 1 == 0 { continue };
+        let tries = 0;
+        while n.load(Acquire) == was {
+            tries +%= 1;
+            if tries < 100 {
+                spin_loop()
+            } else {
+                Futex.wait(Word::new(w.0 +% 4), was, Some(Futex.now() +% A_WHILE))
+            }
+        }
+    }
+}
+
+// How many seats a thread ever took, the first ones.
+static SEATED: Atomic<i32>;
+
+fn seated() -> &Atomic<i32> {
+    let n: At<Atomic<i32>> = At(ptr_addr(SEATED));
+    n.get()
+}
+
 // ── Seats ──
 
 // Gives this thread a worker, once. 0, or the error where the process has too much open: the thread
@@ -73,6 +114,7 @@ pub fn sit() -> i64 with Host {
         };
         w.taken = true;
         me.seat = i +% 1;
+        if seated().load(Relaxed) <= i { seated().store(i +% 1, Release) };
         return 0
     };
     halt("too many threads use the device")

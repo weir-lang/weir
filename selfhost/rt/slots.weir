@@ -6,7 +6,7 @@
 // compare fails, where with two it could act on the slot's next use. Every other field is written
 // before the tag is stored with release and read after it is loaded with acquire.
 use std::raw::{fn_addr, ptr_addr};
-use rt::flags::{waiter_at};
+use rt::flags::{is_real, waiter_at};
 use std::buf::{Buf};
 use std::num::{};
 use std::option::{};
@@ -14,7 +14,8 @@ use rt::sys::{At, Backed, Backing, halt};
 
 // A continuation's frame starts so.
 pub struct Frame: forget {
-    _state: i32,
+    // Where it goes on; 0 before its first step.
+    pub state: i32,
     // Of a ready one, index + 1 of the slot that holds its completion; once taken, -(index + 1) of
     // the record that does until it is driven (`held`); or `JOINED`; 0 for none.
     pub slot: i32,
@@ -375,26 +376,34 @@ pub struct Shard: forget {
     // How many continuations its thread takes before the device has a turn, from `TURN` whenever it
     // finds the table quiet, pumps its worker or had one. Once threads that take turns give way
     // (`open`), 0 at a turn and one less at each taken, so that each `slot_next` asks; `gave` is
-    // what it was when one gave way last, 1 for none since the turn. Threads that take turns share
-    // them.
+    // what it was when one gave way last, 1 for none since the turn. On the simulated device a turn
+    // is due by `yields`, how many tasks its thread put back since the last, and `due` is 0 but
+    // between two `slot_next`s. Threads that take turns share them.
     pub due: i32,
     pub open: Bool,
     pub gave: i32,
-    // The shard its thread looks at from one of the device's turns to the next, and that shard's
-    // `changes` when it began to (`shard::take_held`).
+    pub yields: i32,
+    // The shard its thread looks at from one of the device's turns to the next, and the place of
+    // that shard's oldest when it began to, if it had one (`shard::take_held`).
     pub watched: At<Shard>,
-    pub seen: i64,
+    pub seen: Option<usize>,
 }
 
 // How many continuations in a row a thread takes before the device has a turn. A prime, so that no
 // executor's own round falls in step with it.
 pub const TURN: i32 = 61;
 
+// What a thread's count begins at.
+pub fn a_row() -> i32 {
+    if is_real() { TURN } else { 0 }
+}
+
 impl Shard {
     // The table is quiet: a row of continuations taken ends.
     pub fn row_ends(&mut self) {
-        self.due = TURN;
-        self.open = false
+        self.due = a_row();
+        self.open = false;
+        self.yields = 0
     }
 }
 
@@ -488,6 +497,8 @@ pub struct Serial: forget {
     pub waiter: At<Waiter>,
     // Whether it is in a kernel call, with the turn given away.
     pub kernel: Bool,
+    // Whether it began, or its branch begins at a `slot_next`: only then does one give way to it.
+    pub asks: Bool,
 }
 
 // rt_dev.h's `WeirDevOp`.

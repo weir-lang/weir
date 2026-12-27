@@ -258,7 +258,8 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
             if !vouches && into::is_plain(cx, t) { plain.push(number(param_at(cx, l))) }
         };
         let gains = r.u.gained.clone();
-        let did = Did { writes, shapes, plain, gains, puts: r.u.put.clone() };
+        let (puts, backs) = (r.u.put.clone(), r.u.backed.clone());
+        let did = Did { writes, shapes, plain, gains, puts, backs };
         news |= cx.feet.learns(f, did)
     };
     if let Some(w) = meets {
@@ -431,11 +432,13 @@ fn follow(cx: &mut Cx, all: &Follow) -> Option<(Run, Buf<Option<Path>>)> with Al
             passes(cx, &mut r, &next, &mut before, &mut came, &mut news, Some(&mut tells))
         };
         if !settled { continue };
-        if !replace(&mut r.u.news, false) {
+        let more = replace(&mut r.strays.news, false);
+        if !replace(&mut r.u.news, false) && !more {
             if !once && !tells.contains(&true) { r.found = Some(Buf::new()) };
             break
         };
-        // A loan was found to be of more, or taken through more: what ended before may not have.
+        // A loan was found to be of more, or taken through more: what ended before may not have. Or a closure
+        // does more than it was run for.
         settled = false;
         for t in &mut tells { *t = false };
         for b in &mut before[1..] { *b = None };
@@ -826,7 +829,16 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             if v != NONE && !(cx.ty(t) is Ty::Borrow(_, _)) && cx.has_mut(t) {
                 let d = r.dep(slot(l));
                 let of = r.u.live(d);
-                r.u.used_whole(cx, &of, ends)
+                r.u.used_whole(cx, &of, ends);
+                // A call judges its own operands (clause 16), and no copy is made of an `&mut` that only a
+                // type parameter holds.
+                let held: Buf<TyId> = Buf::new();
+                into::positions(cx, t, &mut held);
+                let seen = held.iter().any(|b| cx.ty(*b) is Ty::Borrow(Mutability::Mut, _));
+                if seen && !r.is_operand(v) {
+                    let to = handing::written(cx, r, t, None, &of);
+                    r.u.moved_received(cx, &of, &to, ends)
+                }
             };
             gone(r, l, v, row, line)
         },
@@ -941,6 +953,16 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             if m.contains(own) && m.contains(fields) {
                 holds.insert(fields);
             };
+            // What was stored in one past a handle, each that leads to its region has (`unlocks`).
+            let of = into::referent(cx, cx.here.trace.val(v).0);
+            let of = if let Some(Ty::Mutex(u)) = of.map(|t| cx.ty(t)) { Some(u) } else { None };
+            for x in &past_handle(cx, r, v) {
+                for h in &r.u.live(x) {
+                    if r.u.is_loan(h) && r.u.may_hold(cx, of, h) {
+                        holds.insert(h);
+                    }
+                }
+            };
             let lent = r.dep(What::Payload(l.0));
             r.u.payloads.retain(|p| p.0 != lent);
             r.u.payloads.push((lent, m.clone()));
@@ -1038,11 +1060,6 @@ pub fn kept(cx: &mut Cx, r: &mut Run, t: TyId, hs: &[Held]) -> Buf<Held> with Al
 }
 
 impl Run {
-    // Loan `d`, which row `row` ended, is told of.
-    pub fn is_told_of(&mut self, d: Dep, row: u32) with Alloc {
-        self.told.push(Told::Held(d, row))
-    }
-
     // What the code itself does ends loan `d`, which `by` holds: that is told once.
     pub fn is_ended(&mut self, cx: &Cx, by: Who, d: Dep, e: End) with Checking {
         self.is_ended_at(cx, by, d, e, e.line)
@@ -1551,6 +1568,12 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
                     if !r.u.put.contains(&g) { r.u.put.push(g) };
                     continue
                 },
+                Backing(i) => {
+                    let Source::Param(k) = cx.here.trace.insts[i].from else { continue };
+                    let g = (number(param_at(cx, l)), k);
+                    if !r.u.backed.contains(&g) { r.u.backed.push(g) };
+                    continue
+                },
                 _ => continue,
             };
             if of == l || !ps.contains(&of) { continue };
@@ -1845,11 +1868,16 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
 // The locals that lead to what lies past the handles of `v`, a borrow: those of its region, the region's
 // owner among them, since no name says which node of it is meant.
 fn past_handle(cx: &mut Cx, r: &mut Run, v: ValId) -> BitSet<Dep> with Alloc, Panic {
-    let out: BitSet<Dep> = BitSet::new();
     let homes: Buf<Region> = Buf::new();
     for &h in &origin::handles_of(cx, v) {
         if let Ref(home, _) | Gen(home, _) = cx.ty(h) { homes.push(home) }
     };
+    naming(cx, r, &homes)
+}
+
+// The locals whose types name one of the regions `homes`.
+pub fn naming(cx: &mut Cx, r: &mut Run, homes: &Buf<Region>) -> BitSet<Dep> with Alloc, Panic {
+    let out: BitSet<Dep> = BitSet::new();
     if homes.is_empty() { return out };
     for l in 0..cx.locals.len() {
         let x = cx.locals[l];

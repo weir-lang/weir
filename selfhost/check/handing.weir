@@ -21,8 +21,9 @@ use check::excl;
 use check::excl::{At, Site, Spot, Taken, only, param_at};
 use check::feet;
 use check::into;
+use check::into::{Pointing};
 use check::kind::{Owns};
-use check::lent::{Run, all, kept, lands, used};
+use check::lent::{Run, all, kept, lands, naming, used};
 use check::loan;
 use check::meets::{FINALLY, Whose};
 use check::gain;
@@ -30,7 +31,6 @@ use check::holds::{positions};
 use check::nodes;
 use check::origin;
 use check::origin::{Callee, Called, InstId, NONE, ValId, installed_at, number};
-use check::path;
 use check::path::{SELF, is_inline};
 use check::report::{Checking, Rule};
 use check::say_loan;
@@ -80,34 +80,6 @@ pub enum Foot {
     Paths(Buf<Buf<At>>, Bool, Bool),
 }
 
-// Ends the loans, made before row `from`, of what closure `b` writes some of: it captured that whole,
-// and a call of it is a use of what it captured (R-Loan).
-fn overwrites(
-    cx: &mut Cx,
-    r: &mut Run,
-    b: usize,
-    // What the closure has, whose loans are its own.
-    own: &BitSet<Dep>,
-    from: u32,
-    e: End,
-) with Alloc, Panic {
-    for &p in &origin::written_whole(cx, b) {
-        let (s, t) = r.u.place(cx, p) ?? continue;
-        let keep = r.u.exclusive(&s.through);
-        keep.union_with(&r.u.holders(cx, t));
-        // Those the body took itself are as it left them.
-        let was = r.u.captured.clone();
-        r.u.captured.union_with(&r.u.loans_of(&r.u.reach(own)));
-        for d in &r.u.web.held_loans(&r.u.now) {
-            if !r.u.is_before(d, from) {
-                r.u.captured.insert(d);
-            }
-        };
-        r.u.ends(cx, &s, &keep, e);
-        r.u.captured = was
-    }
-}
-
 // What a call runs is told of it at `e.line`.
 pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     let c = cx.here.trace.calls[i];
@@ -144,30 +116,10 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
         Closure(b) => if let Some(l) = cx.here.trace.named(usize::from(b)) {
             let d = r.dep(slot(l));
             let hs = r.u.web.whole(&r.u.now, &r.u.of(d));
-            let held: BitSet<Dep> = BitSet::new();
-            for h in &hs {
-                held.insert(h.of);
-            };
-            let ended = hs.clone();
-            ended.retain(|h| h.end != LIVE);
             hs.retain(|h| {
                 h.end != LIVE && r.u.is_before(h.of, c.from) && r.u.web.end_of(h.end).row < c.from
             });
-            used(cx, r, Who::Local(l), &hs, e.line);
-            // But that of a place it assigns beside what it holds.
-            if let Some(x) = ends_own(cx, r, usize::from(b), &held) && r.u.is_before(x, c.from) {
-                r.is_ended(cx, Who::Local(l), x, e);
-                for h in &ended { if h.of == x { r.is_told_of(x, r.u.web.end_of(h.end).row) } }
-            };
-            // And that of a part of what holds it, which it used whole.
-            for h in &ended {
-                let row = r.u.web.end_of(h.end).row;
-                if row >= c.from && r.u.is_before(h.of, c.from) && r.u.is_own_part(h.of) {
-                    r.is_ended(cx, Who::Local(l), h.of, e);
-                    r.is_told_of(h.of, row)
-                }
-            };
-            overwrites(cx, r, usize::from(b), &only(d), c.from, e)
+            used(cx, r, Who::Local(l), &hs, e.line)
         },
         _ => (),
     };
@@ -206,6 +158,7 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     let args = operands(cx, r, &vs);
     writes(cx, r, &c, &vs, &feet, e);
     handed(cx, r, &c, &args, e);
+    outlasts(cx, r, &args, e.row);
     // A body that is known ran by now, and may have ended what it was handed.
     // Operands refused together already are not refused again for a shape that one of them may change.
     let clash = r.clashed(e.row);
@@ -214,7 +167,7 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     if clash {
         reshapes(cx, r, &c, &vs, &feet, e);
         for i in 0..args.len() {
-            if !leads_on(cx, r, &args, i) { continue };
+            if !is_element(r, &args, i) { continue };
             let hs = r.of(vs[i]);
             if let Some(d) = turned(r, &hs, e.row) {
                 shape::changed(cx, r, operand(cx, r, i), d, e.line)
@@ -229,6 +182,13 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     };
     keeps(cx, r, &c, &mut args, e);
     stored(cx, r, &c, &args);
+    if let (Built(Op::Gen(Set)), [h, v]) = (c.what, args.as_slice()) {
+        // Every copy of the handle reaches what is there now.
+        if let Gen(home, u) = cx.ty(cx.types.stripped(h.ty)) && cx.borrows(u) {
+            let into = naming(cx, r, &Buf::from_slice(&[home]));
+            lands(cx, r, &into, None, &all(&v.reach))
+        }
+    };
     if let Built(Op::Raw(o)) = c.what { raws(cx, r, o, &args) };
     if let Built(Op::Raw(AllocRef) | Op::Gen(New)) = c.what {
         // The owner is no value here.
@@ -318,9 +278,15 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     };
     own.intersect_with(&from);
     // What it borrows of what an operand's `&mut` leads to, it does as that may be written again.
-    if own.is_empty() && borrows_within(cx, &c) { own = r.u.exclusive(&r.u.top(&from)) };
+    if own.is_empty() && borrows_within(cx, r, &c, &args) { own = r.u.exclusive(&r.u.top(&from)) };
     r.u.put(d, kept(cx, r, t, &out));
-    result(cx, r, &c, &args, own, e);
+    // The answer of a closure that is called holds the loans that its body took through the operands' own.
+    let taken = c.what is Callee::Closure(_)
+        && r.of(c.out).iter().any(|h| {
+            h.end == LIVE
+                && r.u.loan(h.of).is_some_and(|l| l.excl && excl::meets(&l.at.through, &own))
+        });
+    if !taken { result(cx, r, &c, &args, own, e) };
     shape::ties(cx, r, &c, &vs)
 }
 
@@ -335,6 +301,7 @@ pub fn raises(cx: &mut Cx, r: &mut Run, i: InstId, op: Name, args: Span<ValId>, 
     let args = operands(cx, r, &vs);
     writes(cx, r, &c, &vs, &feet, e);
     handed(cx, r, &c, &args, e);
+    outlasts(cx, r, &args, e.row);
     uses(cx, r, &vs, e.line);
     let en = entered(cx, r, &c, &vs);
     enters(cx, r, &en, &vs, e);
@@ -398,6 +365,14 @@ fn operand(cx: &Cx, r: &Run, i: usize) -> Who with Panic {
     say_loan::operand_of(cx, usize::from(r.row), i)
 }
 
+// Whether operand `i` depends on elements that a call lent it, and no operand beside it does.
+fn is_element(r: &Run, args: &Buf<Arg>, i: usize) -> Bool with Alloc, Panic {
+    args[i].of.iter().any(|d| {
+        let Some(by) = r.u.loan(d).and_then(|l| l.at.part) else { return false };
+        args.iter().enumerate().all(|(j, b)| j == i || !b.of.contains(by))
+    })
+}
+
 // A shape among `hs` that row `row` may have changed.
 fn turned(r: &Run, hs: &Buf<Held>, row: u32) -> Option<Dep> with Panic {
     for h in hs {
@@ -438,21 +413,6 @@ fn turns(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, e: End) with Checking {
         };
         if let Some(d) = lost { shape::changed(cx, r, operand(cx, r, i), d, e.line) }
     }
-}
-
-// Whether operand `i` depends on what it was taken of by something else that does: the `&mut` local that it
-// is a copy of, or elements that a call lent it and no operand beside it.
-fn leads_on(cx: &Cx, r: &Run, args: &Buf<Arg>, i: usize) -> Bool with Alloc, Panic {
-    let a = &args[i];
-    if a.v == NONE { return false };
-    if let Some(p) = origin::lent_place(&cx.here.trace, a.v) {
-        let copied = rows(&cx.here.trace.steps, p.steps) is [path::Step::Star];
-        if copied && cx.ty(a.ty) is Ty::Borrow(Mutability::Mut, _) { return true }
-    };
-    a.of.iter().any(|d| {
-        let Some(by) = r.u.loan(d).and_then(|l| l.at.part) else { return false };
-        args.iter().enumerate().all(|(j, b)| j == i || !b.of.contains(by))
-    })
 }
 
 // The operands are used, each at its own line: all they hold must be there.
@@ -544,7 +504,7 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
         for j in 0..vs.len() {
             if j == i { continue };
             let of = r.live(vs[j]);
-            others.union_with(&r.u.loans_of(&of))
+            others.union_with(&r.u.pointed_by(&of))
         };
         let through = r.u.exclusive(&s.through);
         let keep = others.clone();
@@ -574,7 +534,15 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
         keep.union_with(&others);
         keep.union_with(&through);
         r.u.writes(cx, &BitSet::new(), &behind, &keep, e)
-    }
+    };
+    // The answer of a view waits with it.
+    let waits = if let Built(op) = c.what { lends_on(op) } else { false };
+    if !waits { has_taken(r, vs) }
+}
+
+// The loans that the operands `vs` were taken with wait no longer (clause 16).
+fn has_taken(r: &mut Run, vs: &Buf<ValId>) with Panic {
+    for &v in vs { if v != NONE && let Some(d) = r.taken[v.0] { r.u.settles(d, r.row) } }
 }
 
 // The place that `v`, a borrow, leads to.
@@ -632,11 +600,7 @@ fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Ch
         keep.union_with(&r.u.loans_in(if a.code.is_some() { &a.reach } else { &a.of }));
         for j in 0..args.len() {
             if j == i { continue };
-            for d in &args[j].reach {
-                if r.u.is_loan(d) {
-                    keep.insert(d);
-                }
-            }
+            keep.union_with(&r.u.pointed_by(&args[j].reach));
         };
         let own = a.reach.clone();
         own.insert(r.dep(made(a.v)));
@@ -666,6 +630,38 @@ fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Ch
             _ => Buf::from_slice(rows(&cx.here.trace.deps, c.caps)),
         };
         if meets(cx, r, args, &caps, e.line) { r.clashes(e.row) }
+    }
+}
+
+// An operand leads where it did when a write of another in row `row` ended a loan it was only taken through:
+// what has that loan itself lost it, not the operand (clause 15), but for one taken through a part of what
+// has it.
+fn outlasts(cx: &Cx, r: &mut Run, args: &Buf<Arg>, row: u32) with Alloc, Panic {
+    for a in args {
+        if a.v == NONE { continue };
+        let hs = r.of(a.v);
+        let lost = |h: &Held| h.end != LIVE && r.u.web.end_of(h.end).row == row;
+        if !hs.iter().any(lost) { continue };
+        let all = r.u.loans_in(&a.reach);
+        let top = r.u.top(&all);
+        let by: Buf<Held> = Buf::new();
+        for d in &top {
+            let Takes(_, l) = cx.here.trace.rows[(r.u.site(d) ?? continue).row].act else {
+                continue
+            };
+            let p = l.place;
+            if !origin::is_local(p.root) || is_inline(rows(&cx.here.trace.steps, p.steps)) {
+                continue
+            };
+            if cx.ty(cx.local_of(p.root).ty) is Ty::Borrow(_, _) { continue };
+            let d = r.dep(slot(p.root));
+            by.extend_from_slice(&r.u.of(d))
+        };
+        for h in &mut hs {
+            let kept = all.contains(h.of) && !top.contains(h.of) && !by.contains(h);
+            if lost(h) && kept { h.end = LIVE }
+        };
+        r.u.put(r.dep(made(a.v)), hs)
     }
 }
 
@@ -836,7 +832,7 @@ fn beside(cx: &mut Cx, r: &mut Run, l: LocalId, b: usize, args: &Buf<Arg>, e: En
 }
 
 // The storage that code given a value of type `t`, holding `of`, may write.
-fn written(
+pub fn written(
     cx: &mut Cx,
     r: &mut Run,
     t: TyId,
@@ -1310,12 +1306,16 @@ fn clauses_store(cx: &mut Cx, r: &mut Run, there: &BitSet<Dep>, caps: &Buf<InstI
 }
 
 // The function that call `i` runs put borrows of what its capabilities have behind its operands, by its own
-// performs.
+// performs, and owners that those back.
 pub fn left_there(cx: &mut Cx, r: &mut Run, i: usize) with Alloc, Panic {
     let c = cx.here.trace.calls[i];
     let Fn(f) = c.what else { return };
-    let puts = if let Some(d) = cx.feet.did(f) { d.puts.clone() } else { return };
-    if puts.is_empty() { return };
+    let (puts, backs) = if let Some(d) = cx.feet.did(f) {
+        (d.puts.clone(), d.backs.clone())
+    } else {
+        return
+    };
+    if puts.is_empty() && backs.is_empty() { return };
     let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
     let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
     let args = operands(cx, r, &vs);
@@ -1326,6 +1326,14 @@ pub fn left_there(cx: &mut Cx, r: &mut Run, i: usize) with Alloc, Panic {
         // The callee did not see its handler, whose clauses may lend what they are given.
         let by = reached(cx, i);
         put_by(cx, r, a, u, &by, i)
+    };
+    for &(j, k) in &backs {
+        let a = args.as_slice().get(usize::from(j)) ?? continue;
+        let i = caps.as_slice().get(usize::from(k)).copied() ?? continue;
+        let u = put_place(cx, a) ?? continue;
+        if !r.u.pointing.carries(cx, u) { continue };
+        let hs = all(&only(r.dep(What::Backing(i.0))));
+        left_at(cx, r, a, u, &hs)
     }
 }
 
@@ -1335,7 +1343,12 @@ fn put_place(cx: &mut Cx, a: &Arg) -> Option<TyId> with Alloc, Panic {
     match cx.ty(a.ty) {
         Borrow(Mutability::Mut, u) => Some(u),
         Fn(_) => None,
-        _ => if a.v != NONE && cx.has_mut(a.ty) { Some(a.ty) } else { None },
+        _ => {
+            if a.v == NONE || !cx.has_mut(a.ty) { return None };
+            let ps = positions(cx, a.ty);
+            let some = ps.opaque || ps.list.iter().any(|p| cx.borrows(p.ty));
+            if some { Some(a.ty) } else { None }
+        },
     }
 }
 
@@ -1351,12 +1364,17 @@ fn put_by(cx: &mut Cx, r: &mut Run, a: &Arg, u: TyId, by: &Buf<InstId>, i: InstI
         let d = r.dep(inst(j));
         hs.extend_from_slice(&all(&r.u.reach(&r.u.live(d))))
     };
+    left_at(cx, r, a, u, &hs)
+}
+
+// `hs` is left where `a` leads, of type `u`.
+fn left_at(cx: &mut Cx, r: &mut Run, a: &Arg, u: TyId, hs: &Buf<Held>) with Alloc, Panic {
     // Where the `&mut`s of a value lead that is none itself.
-    if u == a.ty { lands(cx, r, &a.writes, None, &hs) };
+    if u == a.ty { lands(cx, r, &a.writes, None, hs) };
     if !(cx.ty(a.ty) is Borrow(_, _)) { return };
     let of = r.live(a.v);
     let s = lent(cx, r, a.v, &of);
-    lands(cx, r, &s.base, if u == a.ty { None } else { Some(u) }, &hs)
+    lands(cx, r, &s.base, if u == a.ty { None } else { Some(u) }, hs)
 }
 
 // Code is given the instances `caps`: what it has besides, `given` and the loans it may take `below`
@@ -1413,8 +1431,9 @@ fn hands_on(cx: &mut Cx, r: &mut Run, caps: &Buf<InstId>, given: &BitSet<Dep>, b
     }
 }
 
-// What the callee keeps of an operand may be a loan of its own, below the operand's place or behind that
-// (clause 17), as those are when it is called: for each, where the callee may keep one at all.
+// What the callee keeps of an operand may be a loan of its own, of what the `&mut`s at the operand's place
+// lead to besides (clause 17), as those are when it is called: for each, where the callee may keep one at
+// all. The operand's own loan says it where nothing lies behind.
 fn keeps(cx: &mut Cx, r: &mut Run, c: &Called, args: &mut Buf<Arg>, e: End) with Alloc, Panic {
     let some = c.caps.len != 0 || c.what is Callee::Op(_, _);
     for i in 0..args.len() {
@@ -1429,6 +1448,8 @@ fn keeps(cx: &mut Cx, r: &mut Run, c: &Called, args: &mut Buf<Arg>, e: End) with
 
 fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> with Alloc, Panic {
     if !into::lends_mut(cx, a.ty) { return None };
+    let past = if let Borrow(Mutability::Mut, u) = cx.ty(a.ty) { cx.has_mut(u) } else { true };
+    if !past { return None };
     let own = r.u.top(&r.u.exclusive(&r.u.own(&a.of)));
     let at: Option<Spot> = None;
     for l in &own {
@@ -1494,13 +1515,18 @@ fn gives(cx: &Cx, c: &Called, j: usize) -> Bool with Panic {
 fn answer(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Buf<Held> with Alloc, Panic {
     let out: BitSet<Dep> = BitSet::new();
     match c.what {
-        Built(Op::Replace | Op::Clone(_) | Op::Gen(Get | Set | Free | Live)) => {
+        Built(Op::Replace | Op::Clone(_)) => {
             let first = args.first() ?? return Buf::new();
             out.union_with(&r.u.contents(&first.reach));
         },
+        // A handle has itself what lies past it.
+        Built(Op::Gen(Get | Set | Free | Live)) => {
+            let first = args.first() ?? return Buf::new();
+            out.union_with(&first.reach);
+        },
         Fn(n) => {
             let f = cx.prog.fun(n);
-            borrowed(r, args, loan::result_lends(cx, f.ret, f.params, f.lends), &mut out);
+            if let Some(l) = lent_of(cx, r, c, args) { borrowed(r, args, l, &mut out) };
             // Elements that field holds itself are of what the operand borrows.
             if let Some((i, x)) = f.lends.of {
                 let a = &args[i];
@@ -1524,7 +1550,7 @@ fn answer(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Buf<Held> wi
         Op(i, op) => {
             let of = cx.here.trace.insts[i.0].of ?? return Buf::new();
             let o = cx.prog.op(of.effect, op) ?? return Buf::new();
-            borrowed(r, args, loan::op_lends(cx, of.effect, o), &mut out);
+            if let Some(l) = lent_of(cx, r, c, args) { borrowed(r, args, l, &mut out) };
             let d = r.dep(inst(i));
             out.union_with(&r.u.live(d));
             // What the clause's own capability has is what its instance holds.
@@ -1553,6 +1579,33 @@ fn answer(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Buf<Held> wi
     all(&out)
 }
 
+// What the result of the call may borrow of its operands, by the types they have here.
+fn lent_of(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Option<Lends> with
+    Alloc,
+    Panic,
+{
+    let ts: Buf<TyId> = Buf::new();
+    for a in args { ts.push(a.ty) };
+    let of = |cx: &mut Cx, to: &mut Pointing, l: Lends| {
+        if c.out == NONE { return l };
+        loan::field_lends(cx, to, cx.here.trace.val(c.out).0, &ts, l)
+    };
+    match c.what {
+        Fn(n) => {
+            let f = cx.prog.fun(n);
+            let l = of(cx, &mut r.u.pointing, f.lends);
+            Some(loan::result_lends(cx, f.ret, f.params, l))
+        },
+        Op(i, op) => {
+            let at = cx.here.trace.insts[i.0].of?;
+            let o = cx.prog.op(at.effect, op)?;
+            let l = of(cx, &mut r.u.pointing, o.lends);
+            Some(loan::op_lends(cx, at.effect, decl::Op { lends: l, ..o }))
+        },
+        _ => None,
+    }
+}
+
 // All that the operands reach.
 fn lent_whole(args: &Buf<Arg>) -> BitSet<Dep> with Alloc {
     let out: BitSet<Dep> = BitSet::new();
@@ -1563,19 +1616,8 @@ fn lent_whole(args: &Buf<Arg>) -> BitSet<Dep> with Alloc {
 }
 
 // Whether the result of the call borrows nothing of its operands but what theirs point to hold.
-fn borrows_within(cx: &mut Cx, c: &Called) -> Bool with Alloc, Panic {
-    let l = match c.what {
-        Fn(n) => {
-            let f = cx.prog.fun(n);
-            loan::result_lends(cx, f.ret, f.params, f.lends)
-        },
-        Op(i, op) => {
-            let of = cx.here.trace.insts[i.0].of ?? return false;
-            let o = cx.prog.op(of.effect, op) ?? return false;
-            loan::op_lends(cx, of.effect, o)
-        },
-        _ => return false,
-    };
+fn borrows_within(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Bool with Alloc, Panic {
+    let l = lent_of(cx, r, c, args) ?? return false;
     let given = ALL.whole >> (64 - c.args.count().clamp(1usize, 64usize).wrap::<u32>());
     l.whole & given == 0
 }
@@ -1750,7 +1792,17 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
         let of = r.dep(inst(i));
         r.u.spared = r.u.taken_through(&r.u.exclusive(&r.u.reach(&r.u.live(of))))
     };
+    // It ends none of what it holds itself (clause 16).
+    let was = r.u.captured.clone();
+    if excl {
+        for a in args, i in 0u64.. {
+            if i < 64 && lends.whole >> i & 1 == 0 && lends.inner >> i & 1 == 0 { continue };
+            let held = r.u.loans_of(&a.reach);
+            r.u.captured.union_with(&held)
+        }
+    };
     let l = r.u.takes(cx, Site { row: e.row, nth: 3 }, &at, UNIT, excl, false, e);
+    r.u.captured = was;
     r.taken[c.out.0] = Some(l);
     if at.part.is_some() {
         // Some elements are all it has of the storage they are in (R-Disjoint clause 1).
@@ -1800,6 +1852,7 @@ pub fn installs(cx: &mut Cx, r: &mut Run, i: InstId, vs: Span<ValId>, e: End) wi
         r.u.add(d, &hs);
         r.u.web.clears(&mut r.u.now, from)
     };
+    has_taken(r, &vs);
     let at = cx.here.trace.insts[i.0];
     let Source::Installed(h) = at.from else { return };
     let own = r.u.live(d);

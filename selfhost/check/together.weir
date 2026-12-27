@@ -1,0 +1,262 @@
+// What a use hands on together (docs/core.md R-Spawn clauses 26 and 27): the code that is handed two things
+// takes them for distinct storage, so what one of them writes no other may reach, but where the types of
+// both say so. A writer is a closure, by what it writes where it runs; a capability, by what its clauses
+// write; and a value that brings an owner, by what the clauses of its backing do.
+use std::buf::{Buf};
+use check::carry::{carries};
+use check::cells;
+use check::cells::{Reached};
+use check::cx::{Cx, LocalId, Source};
+use check::decl::{Handler};
+use check::nodes::{Node, Nodes};
+use check::origin::{InstId, NONE, ValId};
+use check::say_task::{Doing, Side};
+use check::types::{Ty, TyId};
+use check::unnamed;
+use check::unnamed::{Storage};
+use table::{rows};
+
+pub struct Use {
+    // The types of the parameters, or fields, as they are here, each with whether it is `held`, and what
+    // each is given.
+    pub params: Buf<(TyId, Bool)>,
+    pub args: Buf<ValId>,
+    pub caps: Buf<InstId>,
+    // The box that is called.
+    pub boxed: Option<LocalId>,
+    // Whether it is a perform on the one of `caps`, and what the handler's own code writes there.
+    pub performs: Bool,
+    pub own: Buf<Storage>,
+    // Of each argument, whether the clause sees all its state written where that runs (`seen`), and whether
+    // it is a callback that runs beside nothing which its holder writes (`runs_apart`).
+    pub seen: Buf<Bool>,
+    pub apart: Buf<Bool>,
+    // What each argument writes where it runs, and then each of `caps`; and what an argument writes by its
+    // own parameters where it reaches that.
+    pub puts: Buf<Buf<Storage>>,
+    pub by_params: Buf<Buf<Storage>>,
+    // The instances that each argument's code enters.
+    pub enters: Buf<Buf<InstId>>,
+    // The backings of owners that it draws from, and what it writes by those alone.
+    pub drawn: Buf<(Buf<InstId>, Buf<Storage>)>,
+    pub owners: Buf<Brought>,
+}
+
+// Argument `at` brings an owner, whose backings are `by`: their clauses write `puts`.
+pub struct Brought {
+    pub at: usize,
+    pub by: Buf<InstId>,
+    pub puts: Buf<Storage>,
+}
+
+// Whether the code that has a callback of type `t` runs it apart from what the owners that it was handed
+// write: on its own thread, and handing it no owner, nor a capability (`makes`).
+pub fn runs_apart(cx: &mut Cx, t: TyId, held: Bool, makes: Bool) -> Bool with Alloc, Panic {
+    let Ty::Fn(f) = cx.ty(t) else { return false };
+    let f = cx.types.fn_of(f);
+    if makes || f.portable || held { return false };
+    for i in 0..cx.types.tys(f.params).len() {
+        if carries(cx, cx.types.tys(f.params)[i]).any() { return false }
+    };
+    true
+}
+
+// Whether a clause of `h` that runs or ends what it is handed as type `t` sees all its state written there:
+// it is given no capability, its fields hide no borrow, and all the storage that they name is some that
+// such a call is said to write, in the regions of the handler. Two regions that are one at the `with` are
+// two there.
+pub fn seen(cx: &mut Cx, h: Handler, t: TyId) -> Bool with Alloc, Panic {
+    if h.caps.count() != 0 { return false };
+    let given = if let Ty::Fn(f) = cx.ty(t) {
+        let ps = cx.types.fn_of(f).params;
+        Buf::from_slice(cx.types.tys(ps))
+    } else {
+        Buf::from_slice(&[t])
+    };
+    let written = unnamed::writable(cx, &given);
+    for k in 0..h.fields.count() {
+        let f = rows(&cx.prog.params, h.fields)[k].ty;
+        if unnamed::lends(cx, f) { return false };
+        for w in &unnamed::shown(cx, f) { if !written.contains(w) { return false } }
+    };
+    true
+}
+
+// What meets there, if anything does.
+pub fn meets(cx: &mut Cx, s: &Nodes, u: &Use) -> Option<Doing> with Alloc, Panic {
+    if runs(cx, s, u) { return Some(Doing::Hands) };
+    owners(cx, s, u)
+}
+
+// Whether what one of them writes where it runs another reaches (clauses 15, 24 and 27).
+fn runs(cx: &mut Cx, s: &Nodes, u: &Use) -> Bool with Alloc, Panic {
+    let n = u.args.len();
+    if u.puts.iter().all(|p| p.is_empty()) && u.by_params.iter().all(|p| p.is_empty()) {
+        return false
+    };
+    let runs = false;
+    for &(t, held) in &u.params { runs |= !held && unnamed::runs_in(cx, t) };
+    let reached: Buf<Buf<Storage>> = Buf::new();
+    for &v in &u.args {
+        reached.push(if v == NONE { Buf::new() } else { unnamed::led_to(cx, s, v) })
+    };
+    for &d in &u.caps {
+        reached.push(
+            if u.performs && !runs {
+                Buf::new()
+            } else {
+                unnamed::hands_of(cx, s, d, u.performs, &Buf::new())
+            },
+        )
+    };
+    if let Some(l) = u.boxed {
+        reached.push(unnamed::led_past(cx, s, Node::Local(l), &Buf::new()))
+    };
+    let named: Buf<Buf<Storage>> = Buf::new();
+    for p in &u.params { named.push(unnamed::named(cx, p.0)) };
+    for i in 0..u.puts.len() {
+        for j in 0..reached.len() {
+            if i == j || n <= j && i < n && u.performs && u.seen[i] { continue };
+            let puts = Buf::from_slice(&u.puts[i]);
+            if n <= j && i < n { puts.extend_from_slice(&u.by_params[i]) };
+            // One given a capability takes what it captured for apart from what that writes.
+            let given = j < n
+                && u.performs
+                && if let Ty::Fn(f) = cx.ty(u.params[j].0) {
+                    !cx.types.caps.at(cx.types.fn_of(f).caps).is_empty()
+                } else {
+                    false
+                };
+            for w in &puts {
+                if !reached[j].contains(w) { continue };
+                let says = if i < n {
+                    named[i].contains(w)
+                } else {
+                    u.performs && u.own.contains(w)
+                };
+                if says && j < n && !given && named[j].contains(w) { continue };
+                if let Storage::Of(r) = *w {
+                    let (a, b) = (value(cx, u, i), value(cx, u, j));
+                    if cells::apart(cx, s, r, &a, &b) { continue }
+                };
+                // What another argument reaches by the backing that writes it is the backing's own.
+                if i < n && j < n && u.drawn[i].1.contains(w) {
+                    let past: Buf<Node> = Buf::new();
+                    for &b in &u.drawn[i].0 { adds(&mut past, b) };
+                    let to = unnamed::named(cx, u.params[j].0);
+                    past.extend_from_slice(&owned_past(cx, s, u.args[j]));
+                    to.extend_from_slice(&unnamed::led_past(cx, s, Node::Val(u.args[j]), &past));
+                    if !to.contains(w) { continue }
+                };
+                return true
+            }
+        }
+    };
+    false
+}
+
+// What is handed on as number `i`: an argument, a capability, or the box.
+fn value(cx: &Cx, u: &Use, i: usize) -> Reached with Alloc, Panic {
+    let n = u.args.len();
+    if i < n {
+        let v = u.args[i];
+        let ty = cx.here.trace.val(v).0;
+        return Reached { ty, node: Node::Val(v), enters: u.enters[i].clone(), ..Reached::nothing() }
+    };
+    if i - n < u.caps.len() {
+        return Reached { node: Node::Inst(u.caps[i - n]), ..Reached::nothing() }
+    };
+    let Some(l) = u.boxed else { return Reached::nothing() };
+    Reached { ty: cx.local_of(l).ty, node: Node::Local(l), ..Reached::nothing() }
+}
+
+// The first owner that is brought beside what its backing's clauses write, or that is held beside it
+// (clause 26). What something reaches by such a backing alone is the backing's own.
+fn owners(cx: &mut Cx, s: &Nodes, u: &Use) -> Option<Doing> with Alloc, Panic {
+    if u.owners.is_empty() { return None };
+    let past: Buf<Node> = Buf::new();
+    for o in &u.owners { for &b in &o.by { adds(&mut past, b) } };
+    let beside: Buf<(Side, Buf<Storage>, Reached)> = Buf::new();
+    for &v in &u.args, j in 0usize.. {
+        if v == NONE { continue };
+        let ty = cx.here.trace.val(v).0;
+        // What the signature of a callback names it may hand the code, wherever it runs; what it captured,
+        // only where it does not run apart.
+        let to = unnamed::named(cx, ty);
+        let is = Reached { ty, ..Reached::nothing() };
+        if !(u.apart[..].get(j).copied() ?? false) && unnamed::lends(cx, ty) {
+            let past = Buf::from_slice(&past);
+            past.extend_from_slice(&owned_past(cx, s, v));
+            to.extend_from_slice(&unnamed::led_past(cx, s, Node::Val(v), &past));
+            is.node = Node::Val(v);
+            is.past = past
+        };
+        beside.push((Side::Arg(j), to, is))
+    };
+    for &d in &u.caps {
+        if past.contains(&Node::Inst(d)) { continue };
+        let to = unnamed::hands_of(cx, s, d, u.performs, &past);
+        let is = Reached { node: Node::Inst(d), past: past.clone(), ..Reached::nothing() };
+        if !to.is_empty() { beside.push((Side::Cap(d), to, is)) }
+    };
+    if let Some(l) = u.boxed {
+        let to = unnamed::led_past(cx, s, Node::Local(l), &past);
+        let ty = cx.local_of(l).ty;
+        let is = Reached { ty, node: Node::Local(l), past: past.clone(), ..Reached::nothing() };
+        beside.push((Side::Boxed(l), to, is))
+    };
+    for o in &u.owners {
+        let by = Reached { enters: o.by.clone(), ..Reached::nothing() };
+        for (x, to, g) in &beside {
+            for &w in &o.puts {
+                if !to.contains(&w) { continue };
+                if let Storage::Of(r) = w && cells::apart(cx, s, r, &by, g) { continue };
+                return Some(Doing::Backs(o.at, *x, w))
+            }
+        }
+    };
+    None
+}
+
+// What is behind the backings of the owners that `v` lends: what depends on an instance is stored nowhere
+// that outlives it, so a borrow of an owner lies in no storage which one that its backing enters reaches.
+fn owned_past(cx: &mut Cx, s: &Nodes, v: ValId) -> Buf<Node> with Alloc, Panic {
+    let out: Buf<Node> = Buf::new();
+    if !unnamed::lends_owner(cx, cx.here.trace.val(v).0) { return out };
+    for &o in &s.reach(cx, Node::Val(v)) {
+        let Inst(b) = o.node else { continue };
+        if !(cx.here.trace.insts[b.0].from is Source::Installed(_)) { continue };
+        adds(&mut out, b);
+        for &o in &s.reach(cx, Node::Inst(b)) { out.push(o.node) }
+    };
+    out
+}
+
+// The storage that the clauses of the backing `o` of an owner in the value of type `t` at `n` write, where
+// that holds some of it beside the owner too.
+pub fn drops(cx: &mut Cx, s: &Nodes, n: Node, t: TyId, o: &Brought) -> Option<Storage> with
+    Alloc,
+    Panic,
+{
+    let past: Buf<Node> = Buf::new();
+    for &b in &o.by { adds(&mut past, b) };
+    let to = unnamed::named(cx, t);
+    let g = Reached { ty: t, ..Reached::nothing() };
+    if unnamed::lends(cx, t) {
+        to.extend_from_slice(&unnamed::led_past(cx, s, n, &past));
+        g.node = n;
+        g.past = past
+    };
+    let by = Reached { enters: o.by.clone(), ..Reached::nothing() };
+    for &w in &o.puts {
+        if !to.contains(&w) { continue };
+        if let Storage::Of(r) = w && cells::apart(cx, s, r, &by, &g) { continue };
+        return Some(w)
+    };
+    None
+}
+
+fn adds(out: &mut Buf<Node>, i: InstId) with Alloc {
+    out.push(Node::Inst(i));
+    out.push(Node::State(i))
+}

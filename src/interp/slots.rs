@@ -97,8 +97,8 @@ pub(super) struct TableParts<'p> {
     /// By simulated thread: continuations it took with `slot_next` and has not marked done; the
     /// table's running count is their sum.
     running: Total<usize>,
-    /// Its hand-outs since a `slot_next` last found it idle. Unrecorded, since the containers
-    /// beside it order every step that changes it: a hand-out pops `ready`, a `slot_next` that
+    /// Its row since a `slot_next` last found it idle. Unrecorded, since the containers beside it
+    /// order every step that changes it: a push and a hand-out change `ready`, a `slot_next` that
     /// ends the row finds `ready` empty, and two of those commute.
     row: Row,
     /// Device ops in flight: each keeps its continuation until `slot_reap` completes it.
@@ -138,16 +138,16 @@ pub(super) enum Slotted<'p> {
     Next,
 }
 
-/// How many continuations a table hands out before the device has a turn (rt.c `TURN_TAKES`).
-const TURN_TAKES: u32 = 61;
+/// How many tasks put themselves back in a table before the device has a turn (rt.c `TURN_TAKES`).
+const TURN_YIELDS: u32 = 61;
 
 /// A table's continuations handed out one after another, `slot_next` finding one ready each time:
 /// what the device's turns and the threads beside it go by (§4 *Device turn*). A `slot_next` that
 /// finds the table idle ends it.
 #[derive(Clone, Copy, Default)]
 struct Row {
-    /// Hand-outs since the device's last turn.
-    handed: u32,
+    /// Continuations put back (`slot_push_ready` of one that had run) since the device's last turn.
+    yields: u32,
     way: Way,
 }
 
@@ -566,7 +566,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.label_in(t, c);
                 let mut l = Vec::new();
                 self.hb.release_to_task(&mut l, t, self.conts[c].strand);
-                self.tables.parts_mut(t).ready.push_back((c, l));
+                let yields = u32::from(self.conts[c].has_run());
+                let p = self.tables.parts_mut(t);
+                p.row.yields += yields;
+                p.ready.push_back((c, l));
                 Value::Unit
             }
             SlotOp::Next => {
@@ -579,7 +582,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     Some((c, l)) => {
                         *p.hands.get_mut(me) = Some(c);
                         *p.running.get_mut(me) += 1;
-                        p.row.handed += 1;
                         if p.row.way == Way::Gave {
                             p.row.way = Way::Give;
                         }
@@ -1056,17 +1058,17 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// What comes before a `slot_next` of table `t` looks for a continuation (§4 *Device turn*):
-    /// the device's turn after `TURN_TAKES` hand-outs in a row, and, from the row's first turn
-    /// on, the thread beside the running one that this one gives way to, once between two
-    /// hand-outs.
+    /// the device's turn after `TURN_YIELDS` tasks put themselves back in a row, and, from the
+    /// row's first turn on, the thread beside the running one that this one gives way to, once
+    /// between two hand-outs.
     pub(super) fn before_next(&mut self, t: Id) -> R<Option<usize>> {
         let row = &mut self.tables.parts_mut(t).row;
-        if row.handed == TURN_TAKES {
-            row.handed = 0;
+        if row.yields >= TURN_YIELDS {
+            row.yields = 0;
             if row.way == Way::Keep {
                 row.way = Way::Give;
             }
-            self.device_turn(t)?;
+            self.device_turn()?;
         }
         let p = self.tables[t].view();
         if p.row.way != Way::Give || p.ready.is_empty() {

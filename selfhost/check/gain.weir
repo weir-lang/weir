@@ -5,6 +5,7 @@ use std::buf::{Buf};
 use ast::{Mutability, RegionClass};
 use builtin::{Op};
 use check::canon::{is_trait, mentions};
+use check::carry::{carries};
 use check::cx::{Cx, Source};
 use check::decl;
 use check::decl::{ALL, EffectAt, Held, Item};
@@ -552,6 +553,8 @@ impl Gain {
         if self.ty == ERROR { return true };
         // What lies in another region depends on its owner, whether it borrows or not.
         if o.node is Node::Region(_) && cx.types.has_regions(self.ty) { return true };
+        // Nor does an owner borrow what backs it.
+        if o.node is Node::Inst(_) && carries(cx, self.ty).held { return true };
         cx.borrows(self.ty) && (cx.types.has_error(o.ty) || may_borrow(cx, self.ty, o.ty))
     }
 }
@@ -703,7 +706,22 @@ fn put_by(
     line: u32,
     out: &mut Buf<Gain>,
 ) with Alloc, Panic {
-    let puts = if let Some(d) = cx.feet.did(f) { d.puts.clone() } else { return };
+    let (puts, backs) = if let Some(d) = cx.feet.did(f) {
+        (d.puts.clone(), d.backs.clone())
+    } else {
+        return
+    };
+    // An owner that it leaves there depends on what backs it.
+    for &(j, k) in &backs {
+        let v = rows(&cx.here.trace.lists, c.args).get(usize::from(j)).copied() ?? continue;
+        let i = rows(&cx.here.trace.deps, c.caps).get(usize::from(k)).copied() ?? continue;
+        if v == NONE { continue };
+        let from: Buf<Origin> = Buf::new();
+        from.push(whole(Node::Inst(i), ERROR, line));
+        let ty = cx.here.trace.val(v).0;
+        let to = Lands { ty, found: s.reach(cx, Node::Val(v)), keepers: Buf::new() };
+        stores_in(cx, &to, &from, Only::Owners, line, out)
+    };
     for &(j, k) in &puts {
         let v = rows(&cx.here.trace.lists, c.args).get(usize::from(j)).copied() ?? continue;
         let i = rows(&cx.here.trace.deps, c.caps).get(usize::from(k)).copied() ?? continue;
@@ -756,6 +774,8 @@ enum Only: forget copy {
     Muts,
     Locks,
     None,
+    // Both, where an owner may lie.
+    Owners,
 }
 
 // `from` may be stored in what `to` leads to of `only`.
@@ -776,7 +796,8 @@ fn stores_in(
             Lock => only is Only::Muts,
             Mut => only is Only::Locks,
         };
-        if skips || !cx.borrows(p.ty) { continue };
+        let may = if only is Only::Owners { carries(cx, p.ty).held } else { cx.borrows(p.ty) };
+        if skips || !may { continue };
         for &o in &found {
             if o.ended.is_some() || !is_storage(o.node) { continue };
             // A payload behind a handle is in the handle's region.

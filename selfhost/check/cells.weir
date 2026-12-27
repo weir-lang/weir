@@ -1,0 +1,164 @@
+// Whether two things handed on that both reach one region can meet there, by the types of the allocations
+// that one holds handles to and those that the other reads (docs/core.md R-Spawn clause 27). A write goes
+// by a handle or an `&mut` that the writer reaches, so what those point to is what it writes: nothing of
+// the write itself is asked.
+use std::buf::{Buf};
+use std::set::{HashSet};
+use check::cx::{Cx};
+use check::holds::{may_be};
+use check::kind::{MOST, parts_of};
+use check::nodes::{Node, Nodes};
+use check::origin::{InstId, NONE};
+use check::types::{ERROR, Region, Ty, TyId};
+use check::unnamed;
+use table::{rows};
+
+// Something handed on.
+pub struct Reached {
+    // `ERROR` for an instance.
+    pub ty: TyId,
+    pub node: Node,
+    // The instances whose state it reaches too: those that a closure's body enters, an owner's backings.
+    pub enters: Buf<InstId>,
+    // The nodes that nothing is reached through.
+    pub past: Buf<Node>,
+}
+
+impl Reached {
+    // What holds nothing.
+    pub fn nothing() -> Reached with Alloc {
+        Reached { ty: ERROR, node: Node::Val(NONE), enters: Buf::new(), past: Buf::new() }
+    }
+}
+
+// The allocations of one region that something reaches, by type.
+struct Cells {
+    // What its handles point to, each a whole allocation.
+    payloads: Buf<TyId>,
+    // What its borrows point to, a place in one. A raw pointer's is a slice, which only an array or a raw
+    // block holds.
+    places: Buf<TyId>,
+    // The elements of those slices, whose parts a borrow may point to.
+    elems: Buf<TyId>,
+    // Whether some part of it does not show what it reaches there.
+    unknown: Bool,
+}
+
+impl Cells {
+    fn is_nothing(&self) -> Bool {
+        self.unknown || self.payloads.is_empty() && self.places.is_empty()
+    }
+}
+
+// Whether what `w` writes in region `r` lies in allocations of which `g` reads nothing. Two handles meet
+// only at one type; a borrow points to a place in an allocation (clause 24).
+pub fn apart(cx: &mut Cx, s: &Nodes, r: Region, w: &Reached, g: &Reached) -> Bool with
+    Alloc,
+    Panic,
+{
+    let w = cells(cx, s, r, w);
+    if w.is_nothing() { return false };
+    let g = cells(cx, s, r, g);
+    if g.is_nothing() { return false };
+    for &a in &w.payloads { for &b in &g.payloads { if may_be(cx, a, b) { return false } } };
+    !lie(cx, &w, &g.places) && !lie(cx, &g, &w.places)
+}
+
+// Whether an allocation of `c` may hold one of `to` in place.
+fn lie(cx: &mut Cx, c: &Cells, to: &Buf<TyId>) -> Bool with Alloc, Panic {
+    for ts in &[&c.payloads, &c.places, &c.elems] {
+        for &t in *ts { if unnamed::holds(cx, t, to) { return true } }
+    };
+    false
+}
+
+fn cells(cx: &mut Cx, s: &Nodes, r: Region, v: &Reached) -> Cells with Alloc, Panic {
+    let out = Cells { payloads: Buf::new(), places: Buf::new(), elems: Buf::new(), unknown: false };
+    let held: Buf<TyId> = Buf::new();
+    // A box is what it captured.
+    if let Node::Local(_) = v.node {
+        unnamed::made(cx, v.node, &mut held)
+    } else if v.ty != ERROR {
+        held.push(v.ty)
+    };
+    let left = Buf::from_slice(&v.enters);
+    for &o in &s.reach_but(cx, v.node, &v.past) {
+        if o.ended.is_some() { continue };
+        if let Inst(i) | State(i) = o.node {
+            left.push(i)
+        } else {
+            unnamed::made(cx, o.node, &mut held)
+        }
+    };
+    if let Inst(i) | State(i) = v.node { left.push(i) };
+    let seen: Buf<InstId> = Buf::new();
+    while let Some(i) = left.pop() {
+        if seen.contains(&i) { continue };
+        seen.push(i);
+        unnamed::made_of(cx, i, &mut held);
+        let at = cx.here.trace.insts[i.0];
+        left.extend_from_slice(rows(&cx.here.trace.deps, at.given));
+        // What backs an owner whose own it is, or one that its state holds.
+        let of = if let Some(l) = at.owner { Node::Local(l) } else { Node::Inst(i) };
+        for &o in &s.reach(cx, of) { if let Inst(b) = o.node { left.push(b) } }
+    };
+    for &t in &held { typed(cx, t, r, &mut out) };
+    out
+}
+
+// Adds what a value of type `t` reaches of region `r`.
+fn typed(cx: &mut Cx, t: TyId, r: Region, out: &mut Cells) with Alloc, Panic {
+    let found = false;
+    let (left, seen): (Buf<TyId>, HashSet<TyId>) = (Buf::from_slice(&[t]), HashSet::new());
+    while let Some(t) = left.pop() {
+        if MOST < seen.len() {
+            out.unknown = true;
+            return
+        };
+        if !seen.insert(t) { continue };
+        match cx.ty(t) {
+            Ty::Ref(q, u) | Ty::Gen(q, u) | Ty::Rc(_, q, u) => {
+                if q == r {
+                    found = true;
+                    out.payloads.push(u)
+                };
+                left.push(u)
+            },
+            Ty::Boxed(q, u) => {
+                if q == r {
+                    found = true;
+                    out.places.push(u)
+                };
+                left.push(u)
+            },
+            Ty::Ptr(q, u) => {
+                if q == r {
+                    found = true;
+                    out.places.push(cx.types.of(Ty::Slice(u)));
+                    out.elems.push(u)
+                };
+                left.push(u)
+            },
+            Ty::Borrow(_, u) => {
+                if let Ty::Slice(e) = cx.ty(u) { out.elems.push(e) };
+                out.places.push(u);
+                left.push(u)
+            },
+            Ty::Slice(u) | Ty::Array(_, u) | Ty::Mutex(u) | Ty::Atomic(u) => left.push(u),
+            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
+            // Its values are reached by the handles and borrows into it, but those that its glue ends.
+            Ty::Owner(_, q, ts) => {
+                let ts = Buf::from_slice(cx.types.tys(ts));
+                if q == Some(r) {
+                    found = true;
+                    out.places.extend_from_slice(&ts)
+                };
+                left.extend_from_slice(&ts)
+            },
+            Ty::Cont(_, _) | Ty::Queue(_, _) | Ty::NewQueue => out.unknown = true,
+            Ty::Dyn(_, _, borrows, _) => out.unknown |= borrows,
+            _ => (),
+        }
+    };
+    if !found && unnamed::led_by(cx, t).contains(&unnamed::Storage::Of(r)) { out.unknown = true }
+}

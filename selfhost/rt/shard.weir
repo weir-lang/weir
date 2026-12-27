@@ -11,7 +11,7 @@ use std::iter::{Iterator};
 use std::num::{};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{Host, Working};
-use rt::slots::{ALSO, FREE, Frame, MAPPED, Mapped, NEXT, Shard, TURN, Table, Waiter, mine};
+use rt::slots::{ALSO, FREE, Frame, MAPPED, Mapped, NEXT, Shard, Table, Waiter, a_row, mine};
 use rt::slots::{my_waiter, own_progress, shared, slot};
 use rt::sys::{At, Heap, copy, out_of_memory, zero};
 use rt::wait::{enter, leave, remove, waiters_from, wake_waiter};
@@ -102,7 +102,7 @@ fn new_shard(t: At<Table>) -> At<Shard> with Heap {
     zero(at, size_of::<Shard>());
     let s: At<Shard> = At(at);
     // Once: threads that take turns count one row on the shard that they share.
-    s.get().due = TURN;
+    s.get().due = a_row();
     let table = t.get();
     let made = s.get();
     made.table = t;
@@ -188,7 +188,11 @@ pub fn push(at: At<Shard>, k: At<Frame>, done: i32) -> i64 with Futex, Heap {
 
 // Queues `k` on this thread's shard, and chooses a sleeper unless an idle owner takes it next.
 pub fn ready(t: At<Table>, k: At<Frame>, done: i32) with Working {
-    let me = my_shard(t);
+    ready_on(t, my_shard(t), k, done)
+}
+
+#[inline]
+pub fn ready_on(t: At<Table>, me: At<Shard>, k: At<Frame>, done: i32) with Futex, Heap, Host {
     let was = push(me, k, done);
     if was == 0 && me.get().idle.load(Relaxed) != 0 { return };
     let _ = notify(t, false, me, At(0));
@@ -279,12 +283,13 @@ fn steal_from(s: At<Shard>, me: At<Shard>, most: i64) -> At<Frame> with Futex, H
 // At a turn of the device: a continuation queued behind one that holds its thread, in a call that
 // blocks or a computation, or none. A thread steals only when its own queue is empty, which it never
 // is while its tasks yield in a loop, so it looks at each other shard in turn, from one of the
-// device's turns to the next. One whose queue did not change meanwhile has an owner that took
-// nothing; the oldest there is taken, alone, for a batch would go before what is queued here.
+// device's turns to the next. One whose oldest is the one it was has an owner that took nothing,
+// whatever it queued since; that oldest is taken, alone, for a batch would go before what is queued
+// here.
 pub fn take_held(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     let own = me.get();
     let s = own.watched;
-    let held = !s.is_none() && s.get().changes.load(Acquire) == own.seen;
+    let held = !s.is_none() && own.seen.is_some() && oldest(s) == own.seen;
     let k = if held { steal_from(s, me, 1) } else { At(0) };
     let after = |s: At<Shard>| {
         let n: At<Shard> = At(s.get().next.load(Acquire));
@@ -294,8 +299,18 @@ pub fn take_held(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     if s.is_none() { s = At(own.table.get().shards.load(Acquire)) };
     if s.0 == me.0 { s = after(s) };
     own.watched = s;
-    if !s.is_none() { own.seen = s.get().changes.load(Acquire) };
+    if !s.is_none() { own.seen = oldest(s) };
     k
+}
+
+// The place of `at`'s oldest in its ring, if it has one.
+fn oldest(at: At<Shard>) -> Option<usize> with Futex {
+    let s = at.get();
+    if s.len.load(SeqCst) == 0 { return None };
+    lock(Word::new(at.0));
+    let head = if s.len.load(Relaxed) == 0 { None } else { Some(s.head) };
+    unlock(Word::new(at.0));
+    head
 }
 
 // This thread's oldest, or another's, or none.
@@ -308,6 +323,8 @@ pub fn next(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     others(me)
 }
 
+// Apart, so that a thread that takes its own keeps nothing for the search.
+#[inline(never)]
 fn others(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     let t = me.get().table;
     // The newest come first, and those past the bitmaps are.

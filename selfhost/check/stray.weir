@@ -40,6 +40,10 @@ pub struct Strays {
     tasks: Buf<(usize, Dep, Buf<Held>)>,
     // The storage whose shapes a closure may change, each with the closure and the `&mut` it writes by.
     turns: Buf<(usize, Dep, Option<Dep>)>,
+    // The closures asked of where they run, and whether one was found to do more since: its body may be
+    // gone over once more after, where an abort comes back into it.
+    asked: BitSet<usize>,
+    pub news: Bool,
 }
 
 impl Strays {
@@ -50,7 +54,14 @@ impl Strays {
             own: Buf::new(),
             tasks: Buf::new(),
             turns: Buf::new(),
+            asked: BitSet::new(),
+            news: false,
         }
+    }
+
+    // Closure `b` runs here.
+    fn asks(&mut self, b: usize) with Alloc {
+        self.asked.insert(b);
     }
 
     // Row `row` may change the shapes in storage `d`, which it writes through `by`.
@@ -58,12 +69,14 @@ impl Strays {
         let row = usize::from(row);
         for l in &self.literals, b in 0.. {
             if row < l.lo || row >= l.hi || self.turns.contains(&(b, d, by)) { continue };
-            self.turns.push((b, d, by))
+            self.turns.push((b, d, by));
+            self.news |= self.asked.contains(b)
         }
     }
 
     // The storage whose shapes closure `b` may change, and through what.
-    pub fn turned_by(&self, b: usize) -> Buf<(Dep, Option<Dep>)> with Alloc {
+    pub fn turned_by(&mut self, b: usize) -> Buf<(Dep, Option<Dep>)> with Alloc, Panic {
+        self.asks(b);
         let out: Buf<(Dep, Option<Dep>)> = Buf::new();
         for &(of, d, by) in &self.turns { if of == b { out.push((d, by)) } };
         out
@@ -75,13 +88,15 @@ impl Strays {
         for l in &self.literals, b in 0.. {
             if row < l.lo || row >= l.hi { continue };
             if !self.tasks.iter().any(|t| t.0 == b && t.1 == to && t.2 == *hs) {
-                self.tasks.push((b, to, hs.clone()))
+                self.tasks.push((b, to, hs.clone()));
+                self.news |= self.asked.contains(b)
             }
         }
     }
 
     // What the tasks closure `b` leaves hold, by the instance they run on.
-    pub fn left_by(&self, b: usize) -> Buf<(Dep, Buf<Held>)> with Alloc {
+    pub fn left_by(&mut self, b: usize) -> Buf<(Dep, Buf<Held>)> with Alloc, Panic {
+        self.asks(b);
         let out: Buf<(Dep, Buf<Held>)> = Buf::new();
         for (of, to, hs) in &self.tasks { if *of == b { out.push((*to, hs.clone())) } };
         out
@@ -103,12 +118,14 @@ impl Strays {
             )
     }
 
-    fn lets_out(&self, b: usize) -> Bool with Panic {
+    fn lets_out(&mut self, b: usize) -> Bool with Alloc, Panic {
+        self.asks(b);
         self.out.contains(u32::try_from(b).expect("a unit has few closures"))
     }
 
     fn marks(&mut self, b: usize) with Alloc, Panic {
-        self.out.insert(u32::try_from(b).expect("a unit has few closures"));
+        let is_new = self.out.insert(u32::try_from(b).expect("a unit has few closures"));
+        self.news |= is_new && self.asked.contains(b)
     }
 }
 
@@ -205,7 +222,7 @@ pub fn answers(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
 }
 
 // Code is handed the closures among `vs`, and runs them where nothing is known of what leaves them.
-pub fn handed(cx: &mut Cx, r: &Run, c: &Called, vs: &Buf<ValId>) with Checking {
+pub fn handed(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Checking {
     if c.what is Callee::Built(_) { return };
     if c.what is Callee::Lock {
         if vs.len() < 2 || c.out == NONE { return };
@@ -229,7 +246,7 @@ pub fn handed(cx: &mut Cx, r: &Run, c: &Called, vs: &Buf<ValId>) with Checking {
 
 // Judges the boxed closures: no type shows a caller what one stores, nor which of its capabilities are to be
 // two instances, for the borrows it holds of the state of one (R-Dyn clause 4).
-pub fn boxed(cx: &Cx, r: &Run) with Checking {
+pub fn boxed(cx: &Cx, r: &mut Run) with Checking {
     for &(b, line) in &cx.here.trace.boxes {
         if r.strays.lets_out(usize::from(b)) { tells(Rule::Dyn, line, || say_dyn::stores()) };
         for (m, _) in &r.beside {

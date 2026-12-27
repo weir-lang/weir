@@ -834,35 +834,12 @@ impl Checker<'_> {
         self.received_ends_reborrows(ctx, flow, e, info);
     }
 
-    /// Whether every borrow position of a `ty`, and of what those point to, is a shared borrow,
-    /// and none of it is a value whose borrows no position shows.
-    pub(super) fn holds_shared_alone(&self, ty: &Ty) -> bool {
-        let mut open = Vec::new();
-        super::tywalk::ty_params(ty, &mut open);
-        if !open.is_empty() || self.owns_cont(ty) {
-            return false;
-        }
-        let mut seen = Vec::new();
-        let mut work = vec![ty.clone()];
-        while let Some(t) = work.pop() {
-            let mut held = Vec::new();
-            self.borrow_positions(&t, &mut held);
-            for p in held {
-                let Ty::Borrow(Mutability::Shared, to, _) = p else {
-                    return false;
-                };
-                if !seen.contains(&to) {
-                    seen.push(to.clone());
-                    work.push(*to);
-                }
-            }
-        }
-        !seen.is_empty()
-    }
-
     /// `moved_ends_reborrows` for the `&mut`s the unit received among what `info`, the value read
     /// out of place `e`, holds: no loan here stands for one, so what was taken through it is
-    /// each loan of the storage it points to that no exclusive loan of the value lends.
+    /// each loan of the storage it points to that no exclusive loan of the value lends. The
+    /// operands of a call still checking them (`two_phase_loans`) are its handing check's, which
+    /// tells the pair and why the two meet. A type parameter's `&mut` is none this code can
+    /// borrow through: what a call lent the value for depends on the value itself (R-Escape).
     fn received_ends_reborrows(
         &mut self,
         ctx: &mut Ctx,
@@ -873,7 +850,12 @@ impl Checker<'_> {
         if ctx.nodes.loans.is_empty() || !info.origins.iter().any(|&x| ctx.received_mut(x)) {
             return;
         }
-        let own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
+        let mut held = Vec::new();
+        self.borrow_positions(&info.ty, &mut held);
+        if !held.iter().any(|t| self.has_mut_borrow(t)) {
+            return;
+        }
+        let mut own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
         let lent: BTreeSet<usize> = (own.iter())
             .filter_map(|l| ctx.nodes.loans.get(l).filter(|loan| loan.excl))
             .flat_map(|loan| loan.base.iter().copied())
@@ -891,6 +873,7 @@ impl Checker<'_> {
             base,
             ..LoanPlace::default()
         };
+        own.extend(ctx.two_phase_loans());
         let end = || LoanEnd::Use(print::expr(e));
         self.end_loans_as(ctx, flow, &lp, &own, (end, e.span));
     }

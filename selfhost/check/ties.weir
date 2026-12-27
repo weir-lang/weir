@@ -8,14 +8,20 @@ use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
 use ast::{Block, Call, CapArg, DestroyExpr, Expr};
 use check::cx::{Bound, Code, Cx, LocalId, Self_, Source};
-use check::decl::{Item};
+use check::decl::{FnId, Item};
 use check::expr::{bare};
+use check::excl::{param_at};
+use check::nodes::{Along, Followed, Node};
 use check::numbers::{DeriveRenumber, Renumber};
+use check::origin;
+use check::origin::{Act, Callee, NONE};
 use check::parts::{Part, Visit, walk};
+use check::row::{Did, Follow};
 use check::say_escape::{op_name};
 use check::types::{Ty};
 use elab::name;
 use elab::name::{Name};
+use table::{rows};
 
 pub enum Tie: forget copy {
     // Nothing that ends before the unit does, or what is not followed.
@@ -100,6 +106,72 @@ pub fn tied_to(cx: &mut Cx, e: &Expr) -> Tie with Alloc, Panic {
 
 fn ended(cx: &mut Cx, b: &Block) -> Tie with Alloc, Panic {
     if let Some(e) = &b.tail { tied_to(cx, e) } else { Tie::None }
+}
+
+// Notes in `out`, once the paths of the unit are followed, what each argument of its calls depends on that
+// is no code: by the act of the call and the place of the argument.
+pub fn followed(cx: &mut Cx, f: &Follow, n: &Followed) -> Buf<(usize, u32, Tie)> with Alloc, Panic {
+    let out: Buf<(usize, u32, Tie)> = Buf::new();
+    {
+        with Depends(f, &mut out);
+        n.replay(cx)
+    };
+    out
+}
+
+handler Depends(f: &Follow, out: &mut Buf<(usize, u32, Tie)>) for Along with Alloc, Panic {
+    fallible fn at(cx, act, s) {
+        let Act::Calls(k) = cx.here.trace.rows[act].act else { return };
+        let c = cx.here.trace.calls[k];
+        let Callee::Fn(g) = c.what else { return };
+        let on = called(cx, self.f, (c.from, act), g) ?? return;
+        for i in 0u32..c.args.len {
+            let v = rows(&cx.here.trace.lists, c.args)[i];
+            if v == NONE { continue };
+            let t = cx.here.trace.val(v).0;
+            if cx.ty(t) is Ty::Fn(_) || !cx.borrows(t) { continue };
+            let is = Tie::None;
+            for o in &s.of(Node::Val(v)) { is = earliest(is, tied_by(cx, o.node)) };
+            if is != Tie::None { self.out.push((on, i, is)) }
+        }
+    }
+}
+
+// The act that calls `g` in the rows `at` of its call.
+fn called(cx: &Cx, f: &Follow, at: (u32, usize), g: FnId) -> Option<usize> with Panic {
+    for r in cx.here.trace.rows[usize::from(at.0)..at.1].iter().rev() {
+        let Act::Does(from, to) = r.act else { continue };
+        for a in from..to { if let Did::Call(h, _) = f.act(a).did && h == g { return Some(a) } }
+    };
+    None
+}
+
+// What a value that holds node `n` depends on by that.
+fn tied_by(cx: &mut Cx, n: Node) -> Tie with Alloc, Panic {
+    match n {
+        Local(l) => {
+            let l = cx.local_of(l);
+            Tie::Since(l.born, l.name)
+        },
+        Behind(l) => {
+            if cx.local_of(l).depth != 0 { return Tie::None };
+            if !(cx.here.self_ is Self_::State(_, _)) {
+                return Tie::Param(origin::number(param_at(cx, l)))
+            };
+            let n = String::from_fmt(f"{op_name(cx)}(..)");
+            Tie::Since(0, cx.names.of(n.as_bytes()))
+        },
+        Inst(i) | State(i) => {
+            let at = cx.here.trace.insts[i.0];
+            let c = at.cap ?? return Tie::None;
+            if at.from is Source::Installed(_) {
+                Tie::Since(c.0, cx.cap_of(c).name)
+            } else {
+                Tie::None
+            }
+        },
+        _ => Tie::None,
+    }
 }
 
 // Of what a value depends on, by one path or the other, what ends first.

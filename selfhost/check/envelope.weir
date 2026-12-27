@@ -16,6 +16,7 @@ use check::conform::{allocates, serves};
 use check::cx::{CapId, Cx, LocalId, Source};
 use check::decl::{Admits, FnId, Held, Op};
 use check::edge::{broken};
+use check::limit::{narrowed};
 use check::nature::{Nature, says};
 use check::origin;
 use check::origin::{InstId, number};
@@ -359,6 +360,9 @@ fn points_of(cx: &Cx, f: &Follow, u: usize, out: &mut Buf<Point>) with Alloc, Pa
             _ => continue,
         };
         for &of in &runs(f, u, g) { out.push(Point { of, by, line: a.line }) }
+    };
+    for &(at, takes, line) in &narrowed(cx, f, u) {
+        out.push(Point { of: Callback { unit: u, at }, by: Limit::Edges(takes), line })
     }
 }
 
@@ -640,13 +644,16 @@ fn given(
     }
 }
 
-// Whether a closure that unit `u` hands an op of its capability parameter `b` asks that to be `shared`
-// (`awake`).
+// Whether code that unit `u` hands an op of its capability parameter `b` asks that to be `shared`: a
+// closure that suspends (`awake`), or a clause's own callback, which may enter `b` where nothing here
+// sees it (R-NoReentry).
 fn is_shared(cx: &Cx, f: &Follow, u: usize, b: By) -> Bool with Alloc, Panic {
     let By::Param(i) = b else { return false };
     f.written(u).iter().any(|a| {
-        let Did::Lends(By::Param(j), _, Given_::Literal(c)) = a.did else { return false };
-        i == j && taken(cx, f, u, c, &mut Buf::new()).s
+        let Did::Lends(By::Param(j), _, g) = a.did else { return false };
+        if i != j { return false };
+        if f.units[u].is is Unit_::Clause(_, _) && !runs(f, u, g).is_empty() { return true };
+        if let Given_::Literal(c) = g { taken(cx, f, u, c, &mut Buf::new()).s } else { false }
     })
 }
 

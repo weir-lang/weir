@@ -3296,7 +3296,13 @@ impl Ctx {
                 .any(|x| storage.contains(x) && !payload.is_some_and(|p| p.contains(x)))
         };
         (self.locks.iter().filter(past))
-            .flat_map(|run| flow.reach(&run.holder))
+            .flat_map(|run| self.past_lock(flow, &run.holder))
+            .collect()
+    }
+
+    /// The storage what holds a mutex, `holder`, reaches: where a write past its payload lands.
+    pub(super) fn past_lock(&self, flow: &Flow, holder: &BTreeSet<usize>) -> BTreeSet<usize> {
+        (flow.reach(holder).into_iter())
             .filter(|&x| self.locals[x].kind != LocalKind::Loan)
             .collect()
     }
