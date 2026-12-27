@@ -1014,7 +1014,19 @@ pub fn enters(cx: &mut Cx, caps: &Buf<CapArg>) with Alloc, Panic {
 // type parameters are there (clause 8).
 pub fn performs(cx: &mut Cx, c: CapId) with Alloc, Panic {
     aim::enters(cx, c);
-    if crosses(cx, c, 0) || writes_behind(cx, c, 0) { unseen(cx) }
+    if crosses(cx, c, 0) || writes_behind(cx, c, 0) { unseen(cx) };
+    if holds_owner(cx, c, 0) { frees(cx) }
+}
+
+// Whether the state of the instance `c`, or of one it was given, `depth` of them on, holds an owner, whose
+// backing its clauses may enter (R-Spawn clause 26).
+fn holds_owner(cx: &mut Cx, c: CapId, depth: u32) -> Bool with Alloc, Panic {
+    if let Some(ts) = cx.row.fields_as(c) {
+        for i in 0..cx.types.tys(ts).len() {
+            if carries(cx, cx.types.tys(ts)[i]).held { return true }
+        }
+    };
+    depth < 8 && cx.row.given_as(c).iter().any(|d| holds_owner(cx, *d, depth + 1))
 }
 
 // The `with` of the instance `c` ended: its `finally` ran, and what a clause does after its `resume`.
@@ -1024,6 +1036,7 @@ pub fn exits(cx: &mut Cx, c: CapId) with Alloc, Panic {
     let h = cx.prog.handler(id);
     let given = false;
     if h.finally { for &d in &cx.row.given_as(c) { given |= crosses(cx, d, 0) } };
+    if h.finally && holds_owner(cx, c, 0) { frees(cx) };
     if given || cx.crossed.ends.contains(&h.name) || writes_behind(cx, c, 0) {
         unseen(cx)
     } else {
@@ -1074,6 +1087,12 @@ fn crosses(cx: &mut Cx, c: CapId, depth: u32) -> Bool with Alloc, Panic {
 // written behind one is noted where it is.
 pub fn hidden(cx: &mut Cx) with Alloc, Panic {
     notes(cx, Wrote::Hidden)
+}
+
+// A value of type `t` was destroyed: its glue may write by what that holds, and the clause that takes its
+// storage back is one of who supplied the capability.
+pub fn destroys(cx: &mut Cx, t: TyId) with Alloc, Panic {
+    notes(cx, if cx.owns(t).any(Owns::RUNS) { Wrote::Hidden } else { Wrote::Backed })
 }
 
 // Code here wrote `w`, and does wherever the closure around it runs.
@@ -1144,7 +1163,7 @@ fn is_given_owner(cx: &mut Cx) -> Bool with Alloc, Panic {
 }
 
 pub fn frees(cx: &mut Cx) with Alloc, Panic {
-    if is_given_owner(cx) { return unseen(cx) };
+    if is_given_owner(cx) { notes(cx, Wrote::Backed) };
     for i in 0u32..count(cx.caps.len()) {
         let c = CapId(i);
         if !(cx.cap_of(c).from is Source::Installed(_)) { continue };
@@ -1263,10 +1282,16 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
             match w {
                 Wrote::Under(_, _) => repeats(cx, w),
                 Wrote::Behind(_) | Wrote::Made | Wrote::Hidden => behind = true,
+                Wrote::Backed => (),
             }
         }
     };
     if behind { unseen(cx) }
+}
+
+// A lock ran its callback `f`.
+pub fn locks(cx: &mut Cx, f: &[Expr]) with Alloc, Panic {
+    codes_run(cx, f)
 }
 
 // `&mut p` was taken: a closure or a `par` around it lends `p` where it is made (clause 11).

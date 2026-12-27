@@ -800,9 +800,22 @@ fn matching(cx: &mut Cx, s: &mut Search, at: EffectAt) -> Option<(Canon, Inst)> 
     let (d, sub) = matching_self(cx, s, at.effect, this)?;
     let n = cx.types.tys(at.args).len();
     if cx.types.tys(d.of.args).len() != n { return None };
+    let given = Inst::new();
+    given.ambient = sub.ambient;
     for i in 1..n {
         let (p, t) = (cx.types.tys(d.of.args)[i], cx.types.tys(at.args)[i]);
-        if !fits(&mut cx.types, p, t, d.tparams, &mut sub) { return None }
+        if !fits(&mut cx.types, p, t, d.tparams, &mut given) { return None }
+    };
+    // What a bound determined is as its declaration writes it: the instance has the regions, which that
+    // declaration is resolved at in turn (clause 8).
+    for &(p, t) in &given.types {
+        match sub.types.position(|x| x.0 == p) {
+            Some(i) => {
+                if !alike(&mut cx.types, sub.types[i].1, t) { return None };
+                sub.types[i].1 = t
+            },
+            None => sub.types.push((p, t)),
+        }
     };
     Some((d, sub))
 }
@@ -944,6 +957,19 @@ fn found_at(cx: &mut Cx, s: &mut Search, e: EffectId, this: TyId) -> Option<List
     for &p in &own {
         if !sub.types.iter().any(|(q, _)| *q == p) && mentions(cx, d.of.args, p) { return None }
     };
+    // A region the declaration writes is the served one where its handler is bound to that, else the one that
+    // `Self` has where it names it too (clause 8).
+    let there: Buf<Pair> = Buf::new();
+    let &itself = cx.types.tys(d.of.args).first()?;
+    pairs(&mut cx.types, itself, this, d.tparams, &mut there);
+    for p in &there {
+        match p.named {
+            Region::Ambient => sub.ambient = p.got,
+            Region::Of(r) if !sub.regions.iter().any(|x| x.0 == r) => sub.regions.push((r, p.got)),
+            _ => (),
+        }
+    };
+    if is_region_bound(cx, cx.prog.handler(d.handler)) { sub.ambient = s.served };
     let out: Buf<TyId> = Buf::new();
     out.push(this);
     for i in 1..cx.types.tys(d.of.args).len() {

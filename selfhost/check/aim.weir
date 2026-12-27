@@ -143,10 +143,16 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
     let of = cx.local_of(p.root).ty;
     let n = layers(cx, of);
     if !p.steps.is_empty() {
-        for a in &held(cx, p.root) {
-            // Past one borrow, the fields go on from where it points; the fields to a borrow that a
+        let at = held(cx, p.root);
+        for _ in 1..n {
+            let next: Buf<Aim> = Buf::new();
+            for a in &at { past(cx, *a, &mut next) };
+            at = next
+        };
+        for a in &at {
+            // Past the borrows, the fields go on from where the last points; the fields to a borrow that a
             // struct holds are not in what it points to.
-            let to = if n == 1 { further(cx, a.to, &p.steps) } else { a.to };
+            let to = if n != 0 { further(cx, a.to, &p.steps) } else { a.to };
             add(&mut out, Aim { to, ..*a })
         };
         return out
@@ -161,6 +167,15 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
         out = next
     };
     out
+}
+
+// The same, and that storage as the local at `a`, a borrow, names it.
+fn past(cx: &mut Cx, a: Aim, out: &mut Buf<Aim>) with Alloc, Panic {
+    let whole = !a.to.deref && cx.here.terms.steps.at(a.to.steps).is_empty();
+    if whole && !(a.to.root is SELF | ANYWHERE) && layers(cx, cx.local_of(a.to.root).ty) != 0 {
+        add(out, Aim { to: Spot { deref: true, ..a.to }, ..a })
+    };
+    leads(cx, a, out)
 }
 
 // What the borrows in the storage at `a` point to: of a field of `self`, nothing says.

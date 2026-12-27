@@ -7,7 +7,7 @@ use ast::{Mutability};
 use check::canon::{is_trait};
 use check::cx::{Cx, Source};
 use check::decl::{ALL, EffectAt, HandlerId, Lends, Op, Param};
-use check::into::{stores};
+use check::into::{Pointing, stores};
 use check::kind::{parts_of};
 use check::types::{EffectId, Ty, TyId};
 use table::{Span, rows};
@@ -133,6 +133,26 @@ fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 // knows what its type parameters are, and may answer a borrow it was given (R-HandOut clause 7).
 pub fn op_lends(cx: &mut Cx, e: EffectId, o: Op) -> Lends with Alloc, Panic {
     if is_trait(cx, e) { result_lends(cx, o.ret, o.params, o.lends) } else { o.lends }
+}
+
+// `l`, what the result `ret` of a call borrows of its arguments, of the types `ts`: a field that it declares
+// names all of its parameter, whose root alone the callee's body is held to, but where such a result can
+// point at none of the storage lent there (R-Escape clause 2). Elements have a loan of their own.
+pub fn field_lends(cx: &mut Cx, p: &mut Pointing, ret: TyId, ts: &[TyId], l: Lends) -> Lends with
+    Alloc,
+    Panic,
+{
+    if l.whole == ALL.whole || l.inner == 0 || l.ranged { return l };
+    let l = l;
+    for &t in ts, i in 0u32.. {
+        let bit = 1u64 << (i % 64);
+        if i >= 64 || l.inner & bit == 0 { continue };
+        if let Ty::Borrow(_, u) = cx.ty(t) && p.reaches(cx, ret, u) {
+            l.whole |= bit;
+            l.inner ^= bit
+        }
+    };
+    l
 }
 
 // What a result of type `ret` may borrow of the arguments for `ps`, where `l` is what it declares.

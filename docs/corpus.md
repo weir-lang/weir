@@ -1660,6 +1660,8 @@ Shared setup, unless stated otherwise:
 
 **A-envelope-callback-own-cap-edge** ✅ R-Envelope: a callback whose envelope admits no edge aborts through its own capability parameter, supplied by the callee
 
+**A-envelope-clause-hands-its-callback-on** ✅ R-Envelope: a clause hands its op's callback on to the same op of a capability its handler was given, bare and in a closure; the handler's bound then asks that capability to be `shared`, so the callback may take every edge there
+
 **A-envelope-handed-on-within** ✅ R-Envelope: a callback handed as `within names only {Net}` is handed on as `within names except {Log}`, which admits it, and performs `Net`
 
 **R-envelope-inner-aborts** ❌ R-Envelope: a callback handed to a `once` op of `a` aborts to `b`, whose `with` is inside `a`'s (decision 16150)

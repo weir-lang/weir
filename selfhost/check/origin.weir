@@ -955,6 +955,15 @@ impl Trace {
         self.in_body(at) || self.copies.iter().any(|c| c.0 <= at && at < c.1 && !c.2)
     }
 
+    // Whether row `at`, which a `with` runs as it ends, is on the way of an abort to a guard, or out of a
+    // closure's body.
+    pub fn quits_after(&self, at: usize) -> Bool with Panic {
+        for r in &self.rows[at + 1..] {
+            if !(r.act is Lingers(_, _) | Finishes(_)) { return r.act is Quits(_) }
+        };
+        false
+    }
+
     // Whether row `at`, an exit of a closure's body, is the one of its literal.
     pub fn is_first(&self, at: usize) -> Bool {
         !self.copies.iter().any(|c| c.0 <= at && at < c.1)
@@ -989,9 +998,7 @@ impl Trace {
     // Of row `at`, in a guard's code, that code's rows from the first to past the last, and the line of the
     // first abort into it from row `after` on.
     pub fn aborted_to(&self, at: usize, after: u32) -> Option<(u32, u32, u32)> with Panic {
-        let g = self.guarded.iter().position(
-            |g| self.nodes[g.0.0].lo <= at < self.nodes[g.1.0].lo,
-        )?;
+        let g = self.guarded.iter().position(|g| self.starts(g.0) <= at < self.starts(g.1))?;
         let (lo, hi) = self.guarded[g];
         let line: Option<u32> = None;
         for m in &self.meets {
@@ -1000,8 +1007,12 @@ impl Trace {
             for r in &self.rows[n.lo..n.hi] { if r.act is Quits(_) { line = Some(r.line) } };
             if n.hi > usize::from(after) && line.is_some() { break }
         };
-        let row = |n: NodeId| number(self.nodes[n.0].lo);
-        Some((row(lo), row(hi), line?))
+        Some((number(self.starts(lo)), number(self.starts(hi)), line?))
+    }
+
+    // The first row of node `n`: past the last where the code before it does not end.
+    fn starts(&self, n: NodeId) -> usize {
+        self.nodes[..].get(usize::from(n.0)).map(|n| n.lo) ?? self.rows.len()
     }
 
     // The type of `v`, and the line it is made at.
@@ -1041,10 +1052,19 @@ impl Trace {
         let (lo, hi) = self.guarded[guard ?? return out];
         // What it declares or sets is its own from there.
         let own: Buf<LocalId> = Buf::new();
-        for i in self.nodes[lo.0].lo..self.nodes[hi.0].lo {
+        for i in self.starts(lo)..self.starts(hi) {
             match self.rows[i].act {
                 Binds(l, _) | Pays(l, _, _, _) => own.push(l),
-                Stores(p, _, _) => if p.steps.len == 0 { own.push(p.root) },
+                // Past a borrow it stores where that leads.
+                Stores(p, _, _) => if rows(&self.steps, p.steps).iter().any(
+                    |s| !(s is Step::Field(_)),
+                ) {
+                    if is_local(p.root) && !own.contains(&p.root) && !out.contains(&p.root) {
+                        out.push(p.root)
+                    }
+                } else if p.steps.len == 0 {
+                    own.push(p.root)
+                },
                 Names(l) | Gone(l, _) | Ends(l, _) => {
                     if is_local(l) && !own.contains(&l) && !out.contains(&l) { out.push(l) }
                 },
@@ -1426,7 +1446,14 @@ pub fn unlocks(cx: &mut Cx) with Alloc, Panic {
     follows(cx, end);
     if let Some(&f) = cx.here.trace.stack.last() {
         let code = replace(&mut cx.here.trace.vals[f.0].code, None);
-        if let Some(b) = code { cx.here.trace.unlocked.push((f, b)) }
+        let b = code ?? return;
+        cx.here.trace.unlocked.push((f, b));
+        // The path that made it is not this one, which goes on from the body: it holds what it captured
+        // here too.
+        for i in cx.here.trace.bodies[b].row..cx.here.trace.rows.len() {
+            let Act::Takes(v, l) = cx.here.trace.rows[i].act else { continue };
+            if v == f && l.capture { acts(cx, Act::Takes(v, l), cx.here.trace.rows[i].line) }
+        }
     }
 }
 
@@ -1710,7 +1737,10 @@ pub fn meets(cx: &mut Cx, from: usize, to: usize, scope: usize, around: usize) w
     follows(cx, here);
     let first = at(cx);
     let ls = cx.locals_in(scope, cx.scope());
-    for &(_, i) in &cx.here.trace.of[insts.min(cx.here.trace.of.len())..] { ls.push(state(i)) };
+    // What the `with`s that it crosses run as they end, the innermost first.
+    let inner = Buf::from_slice(&cx.here.trace.of[insts.min(cx.here.trace.of.len())..]);
+    for &(_, i) in inner.iter().rev() { runs_exit(cx, i, cx.at, true) };
+    for &(_, i) in &inner { ls.push(state(i)) };
     let ls = put(&mut cx.here.trace.ended, &ls);
     acts(cx, Act::Quits(ls), cx.at);
     let node = at(cx);
@@ -1730,7 +1760,10 @@ pub fn breaches(cx: &mut Cx, from: usize, to: usize, around: usize) with Alloc, 
     };
     let ls = cx.locals_in(0, cx.scope());
     ls.retain(|l| cx.local_of(*l).depth == cx.here.depth);
-    for &(c, i) in &cx.here.trace.of { if usize::from(c.0) >= around { ls.push(state(i)) } };
+    let inner = Buf::from_slice(&cx.here.trace.of);
+    inner.retain(|x| usize::from(x.0.0) >= around);
+    for &(_, i) in inner.iter().rev() { runs_exit(cx, i, cx.at, true) };
+    for &(_, i) in &inner { ls.push(state(i)) };
     let ls = put(&mut cx.here.trace.ended, &ls);
     acts(cx, Act::Quits(ls), cx.at);
     cx.here.trace.breaches.push(Breach { node, from, to, around });
@@ -1965,12 +1998,17 @@ pub fn installed_at(cx: &Cx, i: InstId) -> Option<u32> with Panic {
 
 // The path leaves the `with` of instance `i`, with `v`.
 fn quit(cx: &mut Cx, i: InstId, v: ValId, line: u32, crosses: Bool) with Alloc, Panic {
+    runs_exit(cx, i, line, crosses);
+    let ls = put(&mut cx.here.trace.ended, &[state(i)]);
+    acts(cx, Act::Leaves(ls, v), line)
+}
+
+// What the code of instance `i` does as the path leaves its `with`.
+fn runs_exit(cx: &mut Cx, i: InstId, line: u32, crosses: Bool) with Alloc, Panic {
     acts(cx, Act::Lingers(i, crosses), line);
     // What aborts out of its body comes in here (`left_at`).
     if !crosses { follows(cx, at(cx)) };
-    if cx.here.trace.insts[i.0].finally { acts(cx, Act::Finishes(i), line) };
-    let ls = put(&mut cx.here.trace.ended, &[state(i)]);
-    acts(cx, Act::Leaves(ls, v), line)
+    if cx.here.trace.insts[i.0].finally { acts(cx, Act::Finishes(i), line) }
 }
 
 // The code calls `f`, which does not come back, given the `n` values made last and the `k` capabilities
@@ -2444,20 +2482,6 @@ fn runs(cx: &mut Cx, b: usize, kids: Span<ValId>, line: u32) with Alloc, Panic {
     for i in 0..b.writes.count() {
         acts(cx, Act::Writes(rows(&cx.here.trace.places, b.writes)[i]), line)
     }
-}
-
-// The places closure `b` writes, each with the whole of what it captured to write there: the variable, or
-// what that points to.
-pub fn written_whole(cx: &Cx, b: usize) -> Buf<Place> with Alloc, Panic {
-    let out: Buf<Place> = Buf::new();
-    for &p in rows(&cx.here.trace.places, cx.here.trace.bodies[b].writes) {
-        if p.root != SELF && !is_local(p.root) || p.past { continue };
-        let first = rows(&cx.here.trace.steps, p.steps).first();
-        let n = if first is Some(path::Step::Star) { 1u32 } else { 0u32 };
-        if p.steps.len <= n || out.iter().any(|q| q.root == p.root) { continue };
-        out.push(Place { steps: Span { at: p.steps.at, len: n }, ..p })
-    };
-    out
 }
 
 // Whether call `k` gives a function an instance that takes tasks, to which it may hand some.
@@ -3161,7 +3185,12 @@ fn element(cx: &mut Cx, k: ValId, f: Name, v: ValId, line: u32) with Alloc, Pani
     let Ty::Borrow(_, t) = cx.ty(cx.here.trace.val(k).0) else { return };
     let (_, t) = covered(cx, t, &[Step::Field(f)]);
     if !(cx.ty(t) is Ty::Array(_, _)) { return };
-    let p = lent_place(&cx.here.trace, k) ?? return;
+    // Of a borrow made elsewhere, it borrows what that does.
+    let Some(p) = lent_place(&cx.here.trace, k) else {
+        let how = answer(cx, cx.here.trace.val(v).0, Answer::Ranged);
+        let of = put(&mut cx.here.trace.lists, &[k]);
+        return acts(cx, Act::Answers(v, of, how), line)
+    };
     if p.past { return };
     let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
     steps.push(Step::Field(f));
