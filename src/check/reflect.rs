@@ -207,7 +207,7 @@ fn requirement_hash(effect: &str, args: &[Ty]) -> u64 {
 /// outermost open: what its handler opens is resolved under it (R-Canon clause 5).
 fn under_decl<R>(c: &CanonDecl, f: impl FnOnce(&Open<'_>) -> R) -> R {
     let own: Vec<Ty> = c.effect_args.iter().map(|(t, _)| t.clone()).collect();
-    let fuel = Fuel::default();
+    let fuel = Fuel::serving(AMBIENT);
     let root = Open {
         effect: &c.effect,
         args: &own,
@@ -580,7 +580,7 @@ impl<'p> Checker<'p> {
         let fuel = match open {
             Some(o) => o.fuel,
             None => {
-                fresh = Fuel::default();
+                fresh = Fuel::serving(served);
                 &fresh
             }
         };

@@ -414,29 +414,30 @@ fn generated_kind(word: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// `text` with each quoted Core W type, alone or after a place (`` `b: Box[_] P` ``,
-/// `` `<argument 1 of f>: Rc[heap] Int` ``), written as the surface writes it
-/// (`` `b: Box<P>` ``, `SurfaceTy`). A quote is a type only where it parses as one whole, prints
-/// back as written and starts with a capitalised name or as a `fn` type, so a quoted expression
-/// (`` `v[i]` ``, `` `div[p](…)` ``) stays as it is. Two quoted types that differ but print
-/// alike differ in region: both print every region (`SurfaceTyRegions`) and the message says so.
-/// A shadowed region keeps its identity (`a#2`), and the message says what it names.
+/// `text` with each quoted Core W type, alone, after a place (`` `b: Box[_] P` ``,
+/// `` `<argument 1 of f>: Rc[heap] Int` ``) or as the trait a `canon` item or bound names, written
+/// as the surface writes it (`` `b: Box<P>` ``, `SurfaceTy`). A quote is a type only where it
+/// parses as one whole, prints back as written and starts with a capitalised name or as a `fn`
+/// type, so a quoted expression (`` `v[i]` ``, `` `div[p](…)` ``) stays as it is. Two quoted types
+/// that differ but print alike differ in region: both print every region (`SurfaceTyRegions`) and
+/// the message says so. A shadowed region keeps its identity (`a#2`), and the message says what it
+/// names.
 fn surface_types(text: &str) -> String {
     let parts: Vec<&str> = text.split('`').collect();
-    // Odd parts are quoted; a quoted type's place and Core W type.
-    let typed: Vec<Option<(Option<&str>, Ty)>> = (parts.iter().enumerate())
+    // Odd parts are quoted; a quoted Core W type and what stands before and after it.
+    let typed: Vec<Option<(&str, Ty, &str)>> = (parts.iter().enumerate())
         .map(|(i, q)| (i % 2 == 1).then(|| surface_quote(q)).flatten())
         .collect();
     let plain: Vec<Option<String>> = (typed.iter())
-        .map(|t| t.as_ref().map(|(_, ty)| SurfaceTy(ty).to_string()))
+        .map(|t| t.as_ref().map(|(_, ty, _)| SurfaceTy(ty).to_string()))
         .collect();
     // A type whose surface text another, different, type's also prints.
     let alike = |i: usize| {
-        let (Some((_, a)), Some(pa)) = (&typed[i], &plain[i]) else {
+        let (Some((_, a, _)), Some(pa)) = (&typed[i], &plain[i]) else {
             return false;
         };
         (0..typed.len()).any(|j| match (&typed[j], &plain[j]) {
-            (Some((_, b)), Some(pb)) => pa == pb && a != b,
+            (Some((_, b, _)), Some(pb)) => pa == pb && a != b,
             _ => false,
         })
     };
@@ -448,18 +449,14 @@ fn surface_types(text: &str) -> String {
             out.push('`');
         }
         let shown = match &typed[i] {
-            Some((place, ty)) => {
+            Some((before, ty, after)) => {
                 let ty_text = if alike(i) {
                     regions_shown = true;
                     SurfaceTyRegions(ty).to_string()
                 } else {
                     plain[i].clone().unwrap_or_default()
                 };
-                let ty_text = reshadow(&ty_text);
-                match place {
-                    Some(p) => format!("{p}: {ty_text}"),
-                    None => ty_text,
-                }
+                format!("{before}{}{after}", reshadow(&ty_text))
             }
             None => part.to_string(),
         };
@@ -485,18 +482,21 @@ fn surface_types(text: &str) -> String {
     out
 }
 
-/// One quote's place and Core W type, where `surface_types` rewrites it.
-fn surface_quote(q: &str) -> Option<(Option<&str>, Ty)> {
+/// One quote's Core W type, where `surface_types` rewrites it, and what stands before it
+/// (`b: `, `canon `, `T: canon(`) and after it.
+fn surface_quote(q: &str) -> Option<(&str, Ty, &str)> {
     // A value with no name of its own is `<argument 1 of f>`.
     let placed = q.split_once(": ").filter(|(place, _)| {
         place.starts_with('<')
             || !place.is_empty()
                 && (place.chars()).all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '*'))
     });
-    let (place, ty_text) = match placed {
-        Some((p, t)) => (Some(p), t),
-        None => (None, q),
+    let ty_text = placed.map_or(q, |(_, t)| t);
+    let (ty_text, after) = match ty_text.strip_prefix("canon(") {
+        Some(t) => (t.strip_suffix(')')?, ")"),
+        None => (ty_text.strip_prefix("canon ").unwrap_or(ty_text), ""),
     };
+    let before = &q[..q.len() - after.len() - ty_text.len()];
     let mut head = ty_text;
     while let Some(rest) = (head.strip_prefix('&')).or_else(|| head.strip_prefix("mut ")) {
         head = rest;
@@ -507,7 +507,7 @@ fn surface_quote(q: &str) -> Option<(Option<&str>, Ty)> {
     let ty_text = unshadow(ty_text);
     let ty = (parse_ty_text(&ty_text).or_else(|| untyped(&ty_text)))
         .filter(|t| (capitalised || callback) && t.to_string() == ty_text)?;
-    Some((place, ty))
+    Some((before, ty, after))
 }
 
 /// What a shadowed region `name#k` is parsed as, a name no program declares.

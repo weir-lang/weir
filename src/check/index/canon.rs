@@ -293,9 +293,20 @@ impl<'p> Index<'p> {
         fuel: &Fuel,
     ) -> Option<(&'p CanonDecl, Vec<(String, Ty)>)> {
         let (decl, mut sub) = self.canon_by_self(effect, args.first()?, params, fuel)?;
+        // What a bound determined is its declaration's to say up to regions; the instance is the
+        // use's, whose regions that declaration is then resolved at (clause 8).
+        let mut given = Vec::new();
         let hit = decl.effect_args.len() == args.len()
             && (decl.effect_args.iter().zip(args).skip(1))
-                .all(|((p, _), t)| match_pattern(p, t, &decl.tparams, &mut sub));
+                .all(|((p, _), t)| match_pattern(p, t, &decl.tparams, &mut given))
+            && given.into_iter().all(|(n, t)| {
+                match sub.iter_mut().find(|(m, _)| *m == n) {
+                    Some((_, s)) if !s.eq_up_to_regions(&t) => return false,
+                    Some((_, s)) => *s = t,
+                    None => sub.push((n, t)),
+                }
+                true
+            });
         (hit && !fuel.out()).then_some((decl, sub))
     }
 
@@ -396,8 +407,19 @@ impl<'p> Index<'p> {
         fuel: &Fuel,
     ) -> Option<Vec<Ty>> {
         let (decl, sub) = self.canon_by_self(effect, this, params, fuel)?;
-        let served = (fuel.served.as_deref())
-            .filter(|_| (self.handler(&decl.handler)).is_some_and(|h| self.region_bound(h)));
+        // A region the declaration writes is the served one where its handler is region-bound,
+        // else the one it names in `Self` too (clause 8).
+        let bound = (self.handler(&decl.handler)).is_some_and(|h| self.region_bound(h));
+        let mut held = Vec::new();
+        if let (Some(_), Some((p, _))) = (&fuel.served, decl.effect_args.first()) {
+            let param = |t: &Ty| matches!(t, Ty::Param(p) if TypeParam::types(&decl.tparams).any(|tp| tp.name == *p));
+            p.region_pairs(this, &param, &mut held);
+        }
+        let at = |served: &str, r: &str| match held.iter().find(|(o, _)| *o == r) {
+            _ if bound && r == AMBIENT => served.to_string(),
+            Some((_, got)) => got.to_string(),
+            None => r.to_string(),
+        };
         let mut out = Vec::with_capacity(decl.effect_args.len());
         out.push(this.clone());
         for (a, _) in decl.effect_args.iter().skip(1) {
@@ -409,8 +431,8 @@ impl<'p> Index<'p> {
             if TypeParam::types(&decl.tparams).any(open) {
                 return None;
             }
-            out.push(match served {
-                Some(r) => a.subst_region(AMBIENT, r).subst_ty(&sub),
+            out.push(match &fuel.served {
+                Some(s) => a.map_regions(&|r| at(s, r)).subst_ty(&sub),
                 None => a.subst_ty(&sub),
             });
         }

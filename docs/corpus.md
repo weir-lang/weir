@@ -6819,7 +6819,13 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-bound-unpinned-of-a-clause-that-holds-an-rc** ❌ R-Bound: `R`'s `run` holds an `Rc` across the call of `g`, so it pins the task, and `helper` asks a `Run` that does not
 
+**A-canon-adapter-item-in-the-served-region** ✅ R-Canon: an adapter's canonical handler finds its item through its source's `canon` bound, installed at `Box[r] Int` with `r.alloc`, through one adapter and through two (value 2)
+
+**R-canon-adapter-item-of-another-region** ❌ R-Canon: an adapter over a source that allocates its items by the served capability is installed at `Box[s] Int` with a capability serving `heap`, so its heap box would be held as one of `s`
+
 **R-canon-declared-again-for-one-argument-of-its-constructor** ❌ R-Canon: each second declaration is for a type that the generic one before it covers; the last is for an array of another length
+
+**A-canon-handler-destroys-an-arenas-item** ✅ R-DropRow clause 9: a canonical handler given the heap's allocator destroys a `Box[r] Int`, which `r`'s owner frees (value 0)
 
 **R-canon-missing-hides-a-field-of-its-capability** ❌ R-Canon: no `canon` declares a handler of `Tr`, so it is no trait; `h.go`, which names a capability as a struct, is in the body of that `with`, and nothing is told of it
 
