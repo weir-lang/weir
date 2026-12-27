@@ -82,13 +82,22 @@ pub enum Foot {
 
 // Ends the loans, made before row `from`, of what closure `b` writes some of: it captured that whole,
 // and a call of it is a use of what it captured (R-Loan).
-fn overwrites(cx: &mut Cx, r: &mut Run, b: usize, from: u32, e: End) with Alloc, Panic {
+fn overwrites(
+    cx: &mut Cx,
+    r: &mut Run,
+    b: usize,
+    // What the closure has, whose loans are its own.
+    own: &BitSet<Dep>,
+    from: u32,
+    e: End,
+) with Alloc, Panic {
     for &p in &origin::written_whole(cx, b) {
         let (s, t) = r.u.place(cx, p) ?? continue;
         let keep = r.u.exclusive(&s.through);
         keep.union_with(&r.u.holders(cx, t));
         // Those the body took itself are as it left them.
         let was = r.u.captured.clone();
+        r.u.captured.union_with(&r.u.loans_of(&r.u.reach(own)));
         for d in &r.u.web.held_loans(&r.u.now) {
             if !r.u.is_before(d, from) {
                 r.u.captured.insert(d);
@@ -158,7 +167,7 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
                     r.is_told_of(h.of, row)
                 }
             };
-            overwrites(cx, r, usize::from(b), c.from, e)
+            overwrites(cx, r, usize::from(b), &only(d), c.from, e)
         },
         _ => (),
     };
