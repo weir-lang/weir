@@ -71,6 +71,7 @@ impl Checker<'_> {
         (id, ty): (usize, &Ty),
         home: Home,
     ) -> Received {
+        self.receive_homes(ctx, id, ty);
         let start = ctx.locals.len();
         let mut out = Received::default();
         let portable = matches!(ty, Ty::Fn(f) if f.portable);
@@ -92,6 +93,24 @@ impl Checker<'_> {
         }
         out.nodes = start..ctx.locals.len();
         out
+    }
+
+    /// The homes received value `id` owns end with it (R-Home clause 15): it binds its own
+    /// (`bind_home`), and one only a value inside it owns (an `Option`'s payload) has a binder
+    /// gone from the start, as after a move into such a wrapper here.
+    fn receive_homes(&self, ctx: &mut Ctx, id: usize, ty: &Ty) {
+        if matches!(ty, Ty::Borrow(..)) {
+            return;
+        }
+        self.bind_home(ctx, id);
+        for (r, own) in self.idx.held_regions(ty) {
+            if own && r != HOME && ctx.region_binder(&r).is_none() {
+                let l = &ctx.locals[id];
+                let mut gone = LocalInfo::node(l.name.clone(), LocalKind::Generation, l.level);
+                gone.region = Some(RegionId::named(&r));
+                ctx.locals.push(gone);
+            }
+        }
     }
 
     /// The fields of `self` (`fields`), received in `*self`, the node `Ctx::self_deps` that

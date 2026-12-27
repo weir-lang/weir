@@ -132,7 +132,7 @@ impl Index<'_> {
     fn homes_in(&self, ty: &Ty, within: &[String], out: &mut Homes) {
         match ty {
             Ty::Mutex(t) | Ty::Array(_, t) => self.homes_in(t, within, out),
-            Ty::Boxed(r, t) => {
+            Ty::Boxed(r, t) | Ty::Rc(_, r, t) => {
                 out.name(vec![r.clone()], within);
                 self.homes_in(t, within, out);
             }

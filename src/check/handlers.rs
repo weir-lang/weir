@@ -1131,24 +1131,12 @@ impl<'p> Checker<'p> {
         }
         self.mute -= 1;
         let handler_scope = std::mem::replace(&mut self.scope, saved);
-        // The instance depends on what its fields borrow, the owners of the regions their types
-        // name, and the capabilities it was given; its state is what op results borrow. Both end
-        // with the `with` (R-Escape).
+        // The instance depends on what its fields borrow, the owners of the regions they do not
+        // own, and the capabilities it was given; its state is what op results borrow. Both end
+        // with the `with` (R-Escape). The region an owner field brings is the instance's own
+        // (R-Home clause 15).
         let mut deps = ctor_args.all_origins();
-        for t in &ctor_args.tys {
-            // An owner moved into a field takes its own region along (`held_regions`), and the
-            // region an owner field brings is the instance's own (R-Home clause 15).
-            let mut rs = Vec::new();
-            t.held_regions(&mut rs);
-            for r in rs
-                .iter()
-                .filter(|r| !state_region.as_ref().is_some_and(|s| s.is(r)))
-            {
-                if let Some(id) = ctx.region_binder(r) {
-                    deps.insert(id);
-                }
-            }
-        }
+        deps.extend((ctor_args.tys.iter()).flat_map(|t| self.region_owners(ctx, flow, t)));
         deps.extend(inst.iter().filter_map(|c| c.node));
         if let Some(r) = &state_region
             && let Some(id) = ctx.region_binder(r.name())

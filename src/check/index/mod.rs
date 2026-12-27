@@ -1037,19 +1037,25 @@ impl<'p> Index<'p> {
             | Ty::Param(_) => None,
         }
     }
-    /// The regions a value of type `ty` depends on (`Ty::held_regions`), but those only owned
-    /// structs it holds name (R-Home clause 15): those move and end with that part of it.
-    pub(super) fn held_regions(&self, ty: &Ty, out: &mut Vec<String>) {
-        let from = out.len();
-        ty.held_regions(out);
-        if out.len() == from || matches!(ty, Ty::Borrow(..) | Ty::Owner(..)) {
-            return;
+    /// The regions a value of type `ty` names (`Ty::held_regions`), each with whether the value,
+    /// or the one it borrows, owns it: only owned structs it holds name it (`Shape::homes`).
+    pub(super) fn held_regions(&self, ty: &Ty) -> Vec<(String, bool)> {
+        let mut named = Vec::new();
+        ty.held_regions(&mut named);
+        if named.is_empty() {
+            return Vec::new();
         }
-        let own = &self.carrier_shape(ty).homes;
-        if !own.is_empty() {
-            let named = out.split_off(from);
-            out.extend(named.into_iter().filter(|r| !own.contains(r)));
+        let mut value = ty;
+        while let Ty::Borrow(_, t, _) = value {
+            value = t;
         }
+        let shape = self.carrier_shape(value);
+        (named.into_iter())
+            .map(|r| {
+                let own = shape.homes.contains(&r);
+                (r, own)
+            })
+            .collect()
     }
     /// The fields of `s` that hold its home's owner (`syntax::owner_field`); none unless `s` is
     /// owned.

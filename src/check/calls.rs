@@ -1215,7 +1215,7 @@ impl<'p> Checker<'p> {
                     _ => {
                         let mut reached = ctx.reach_atoms(flow, o);
                         reached.extend(*kept);
-                        (reached, self.region_owners(ctx, t))
+                        (reached, self.region_owners(ctx, flow, t))
                     }
                 })
                 .unzip();
@@ -1230,12 +1230,18 @@ impl<'p> Checker<'p> {
         self.write_back_owned(ctx, flow, parts, handed, &owners, landing, span);
     }
 
-    /// The owners of the regions a value of type `ty` lives in, an owner's own region not
-    /// among them (R-Owner clause 1): what storage holding the value depends on.
-    pub(super) fn region_owners(&self, ctx: &Ctx, ty: &Ty) -> BTreeSet<usize> {
-        let mut rs = Vec::new();
-        ty.held_regions(&mut rs);
-        (rs.iter()).filter_map(|r| ctx.region_binder(r)).collect()
+    /// What a value of type `ty` depends on through the regions its type names (R-Escape clause
+    /// 5), wherever it goes: the binder of each, or, of a region the value itself owns, only
+    /// what the binder depends on, its owner's backing and what stores into the region gained.
+    pub(super) fn region_owners(&self, ctx: &Ctx, flow: &Flow, ty: &Ty) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        for (r, own) in self.idx.held_regions(ty) {
+            match ctx.region_binder(&r) {
+                Some(b) if own => out.extend(flow.origins(b).iter().copied()),
+                b => out.extend(b),
+            }
+        }
+        out
     }
 
     /// The type an argument is expected at when `p`, its parameter's type, is in the callee's
@@ -2947,6 +2953,18 @@ impl<'p> Checker<'p> {
                 Binding::Region(_) => captured.push((n.clone(), b.clone())),
             }
         }
+        // A moved capture brings its home in only where it binds it: a region it names beside
+        // that, or owns together with others (an `Arc`'s payload), is storage of the code here,
+        // which the body writes as a capture's (R-Spawn clause 14).
+        for &(id, m) in moves {
+            for (r, _) in self.idx.held_regions(ctx.locals[id].ty()) {
+                let Some(b) = ctx.region_binder(&r).filter(|&b| b != id) else {
+                    continue;
+                };
+                let what = format_args!("the owner of moved `{}`'s region", m.name);
+                cap.take(ctx, b, flow.get(b), &mut iflow, what);
+            }
+        }
         let mut inner = cap.inner_ctx(ctx, (flow, &mut iflow), moves, by_value);
         iflow.facts = flow.facts.clone();
         iflow
@@ -2985,9 +3003,10 @@ impl<'p> Checker<'p> {
             // A capture is read by reference where the closure runs, after code here may have
             // stored a borrow into it (a callee given `&mut` to it): what a value holding borrows
             // borrows then is not known, so one read out of it is stored into another capture
-            // only if its type carries no borrow (W-ClosureBorrow).
+            // only if its type carries no borrow (W-ClosureBorrow). One gone holds nothing.
             let l = &inner.locals[nid];
-            let holds = !matches!(l.ty(), Ty::Borrow(..)) && self.carries_borrow(l.ty());
+            let holds =
+                iflow.get(nid) && !matches!(l.ty(), Ty::Borrow(..)) && self.carries_borrow(l.ty());
             if matches!(l.kind, LocalKind::Var(_)) && l.captured && holds {
                 iflow.add_origins(&inner.locals, nid, [nid]);
             }
@@ -3652,7 +3671,8 @@ impl<'p> Checker<'p> {
 
     /// R-Escape where the scopes of `owners` end with a value leaving them (a function, closure
     /// or clause result, an `abort` value): its types `tys` may not name a region one of them
-    /// owns, which ends there. Returns whether one does.
+    /// owns, which ends there. One that owns the home a parameter's type names takes it along,
+    /// under the name the signature gives it. Returns whether one does.
     pub(super) fn owner_region_escape(
         &mut self,
         ctx: &Ctx,
@@ -3668,10 +3688,9 @@ impl<'p> Checker<'p> {
             else {
                 continue;
             };
-            let named = tys.iter().find(|(t, _)| {
-                let mut regions = Vec::new();
-                t.held_regions(&mut regions);
-                regions.iter().any(|x| r.is(x))
+            let owner = matches!(ctx.locals[id].ty(), Ty::Owner(..));
+            let named = (tys.iter()).find(|(t, _)| {
+                (self.idx.held_regions(t).iter()).any(|(x, own)| r.is(x) && (owner || !own))
             });
             if let Some(&(_, at)) = named {
                 let x = &ctx.locals[id].label();
@@ -3841,7 +3860,7 @@ impl<'p> Checker<'p> {
             .filter(|o| !o.is_empty());
         let mut out = read.unwrap_or_else(|| ctx.reach_atoms(flow, arg_origins));
         for binder in arg_ty
-            .map(|t| self.region_owners(ctx, t))
+            .map(|t| self.region_owners(ctx, flow, t))
             .unwrap_or_default()
         {
             out.extend(flow.reach(flow.origins(binder)));
@@ -6173,7 +6192,7 @@ impl<'p> Checker<'p> {
         // handed: declaring no origins, anywhere it can hold a borrow; declaring them, in an
         // abstract value it holds by value, whose type names no region a declared origin could.
         let owners: BTreeSet<usize> = (tys.iter())
-            .flat_map(|t| self.region_owners(ctx, t))
+            .flat_map(|t| self.region_owners(ctx, flow, t))
             .collect();
         let hides = if f.ret.declared_origins().is_none() {
             origins.extend(borrowed);
@@ -8638,7 +8657,8 @@ impl<'p> Checker<'p> {
 
     /// A value a task holds in its frame (a `copy` capture, a value its `move(…)` list moves
     /// in) that borrows `o`: the task depends on that and on the regions its type names, as a
-    /// borrow does, of a copy local too (`region_nodes`). Where it may write through the value
+    /// borrow does, of a copy local too (`region_nodes`), and as `region_owners` says of a
+    /// region the value owns. Where it may write through the value
     /// (an `&mut`), or the value holds handles into region storage (`value_handles`), it is a
     /// copy of its frame holding them: through the first it writes (R-Held clause 5, R-Spawn
     /// clause 19), and the second is a local whose type reaches those regions, which every write
@@ -8649,10 +8669,15 @@ impl<'p> Checker<'p> {
         (o, ty): (&BTreeSet<usize>, &Ty),
         (deps, copies): (&mut BTreeSet<usize>, &mut Vec<(BTreeSet<usize>, Ty)>),
     ) {
-        let mut regions = Vec::new();
-        ty.regions(&mut regions);
-        let owners =
-            (regions.iter()).flat_map(|r| self.region_held(ctx, flow, r).unwrap_or_default());
+        let owners = (self.idx.held_regions(ty).into_iter()).flat_map(|(r, own)| {
+            let held = self.region_held(ctx, flow, &r).unwrap_or_default();
+            match own {
+                true => (held.iter().flat_map(|&b| flow.origins(b)))
+                    .copied()
+                    .collect(),
+                false => held,
+            }
+        });
         let held = o.iter().copied().chain(owners);
         if self.has_mut_borrow(ty) || !self.value_handles(ty).is_empty() {
             copies.push((held.collect(), ty.clone()));

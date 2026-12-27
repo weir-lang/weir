@@ -484,7 +484,7 @@ impl<'p> Checker<'p> {
         let home = ctx.self_home();
         let mut seen: BTreeSet<usize> = own.into_iter().collect();
         let mut work: Vec<usize> = (origins.iter().copied())
-            .chain(self.dep_binders(ctx, home, ty))
+            .chain(self.dep_binders((ctx, flow), home, ty))
             .collect();
         while let Some(o) = work.pop() {
             if !seen.insert(o) || (!loans && ctx.ended_loan(o).is_some()) {
@@ -494,26 +494,30 @@ impl<'p> Checker<'p> {
                 return Some(o);
             }
             work.extend(flow.origins(o).iter().copied());
-            work.extend(self.dep_binders(ctx, home, ctx.locals[o].ty()));
+            work.extend(self.dep_binders((ctx, flow), home, ctx.locals[o].ty()));
         }
         None
     }
 
-    /// The binders of the regions a value of type `ty` depends on: those its type names and,
-    /// where `finally` or drop glue decomposes `self`, the region the owner field binds for a
-    /// type naming a non-`copy` type parameter (`lost_dep`).
-    fn dep_binders(&self, ctx: &Ctx, home: Option<&RegionId>, ty: &Ty) -> Vec<usize> {
-        let mut regions = Vec::new();
-        self.idx.held_regions(ty, &mut regions);
+    /// What a value of type `ty` depends on through its regions (`region_owners`) and, where
+    /// `finally` or drop glue decomposes `self`, the binder of the region the owner field binds
+    /// for a type naming a non-`copy` type parameter (`lost_dep`).
+    fn dep_binders(
+        &self,
+        (ctx, flow): (&Ctx, &Flow),
+        home: Option<&RegionId>,
+        ty: &Ty,
+    ) -> BTreeSet<usize> {
+        let mut out = self.region_owners(ctx, flow, ty);
         if let Some(h) = home
             && self.opaque_storage(ty)
         {
-            regions.push(h.name().to_string());
+            out.extend(ctx.region_binder(h.name()));
         }
-        (regions.iter())
-            .filter(|r| self.moving_home.as_ref() != Some(*r))
-            .filter_map(|r| ctx.region_binder(r))
-            .collect()
+        if let Some(b) = (self.moving_home.as_ref()).and_then(|r| ctx.region_binder(r)) {
+            out.remove(&b);
+        }
+        out
     }
 
     /// The type parameter not bound `owned` through whose values alone a value of type `ty`
@@ -532,7 +536,7 @@ impl<'p> Checker<'p> {
     ) -> Option<(String, Span)> {
         let home = ctx.self_home();
         let (cut, mut work) = self.held_in_param((ctx, flow), (ty, origins), None);
-        work.extend(self.dep_binders(ctx, home, ty));
+        work.extend(self.dep_binders((ctx, flow), home, ty));
         self.owned_walk(ctx, flow, (cut, work), to)
     }
 
@@ -578,7 +582,7 @@ impl<'p> Checker<'p> {
             };
             cuts.extend(p);
             work.extend(follow);
-            work.extend(self.dep_binders(ctx, home, l.ty()));
+            work.extend(self.dep_binders((ctx, flow), home, l.ty()));
         }
         let mut cuts = cuts.into_iter();
         match (cuts.next(), cuts.next()) {
