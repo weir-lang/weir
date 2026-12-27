@@ -562,7 +562,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// The `Free` capability, with its operand here, of each region the glue of a `ty` value
     /// frees in. A `drop` block adds none: a destroy there frees in a region whose `Free` the
     /// block declares (R-DropRow), or in `home` through what it moves out of `self`'s fields.
-    fn collect_ty_frees(&self, ty: &Ty, frees: &mut Frees, seen: &mut HashSet<(String, Vec<Ty>)>) {
+    fn collect_ty_frees(&self, ty: &Ty, frees: &mut Frees, seen: &mut HashSet<Ty>) {
         match ty {
             // A `dyn` box frees its block, and the boxes it captured, in its own region.
             Ty::Dyn(r, ..) => {
@@ -589,7 +589,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 frees.extend(stored);
             }
             Ty::Named(n, h, args) => {
-                if !seen.insert((n.to_string(), args.iter().map(Ty::erase_regions).collect())) {
+                if !seen.insert(ty.clone()) {
                     return;
                 }
                 for t in (self.cx.idx.fields_homed(n, h.as_deref(), args))

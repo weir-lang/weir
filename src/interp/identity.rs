@@ -65,7 +65,8 @@ pub(super) fn region_params(tparams: &[TypeParam]) -> Vec<&str> {
 /// A region no check reads.
 const ANY: &str = "?";
 
-fn known(r: Id) -> String {
+/// Run-time region `r` as a resolved type names it.
+pub(super) fn known(r: Id) -> String {
     format!("#{r}")
 }
 
