@@ -1767,12 +1767,15 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
 
         // The environment's words, in `capture_closure_env`'s order.
         let mut words = 0..;
+        // The regions whose pool a moved capture brings along: it lies in the environment.
+        let mut brought = HashSet::new();
         for &i in &site.owned {
             let (n, vb) = &site.vis.vars[i];
             let fplace = sub.struct_ptr_field(env_param, env_sname, i);
             let ty = sub.subst_ty(&vb.ty);
             let own = sub.temp_local(fplace.ty, Rvalue::Use(Operand::Place(fplace)));
-            sub.bind_var(n, own, ty, None, None);
+            sub.bind_var(n, own, ty, vb.region_id.clone(), None);
+            brought.extend(sub.pool_places.keys().cloned());
         }
         for (i, (n, vb)) in site.vis.vars.iter().cloned().enumerate() {
             let fplace = sub.struct_ptr_field(env_param, env_sname, words.next().unwrap());
@@ -1785,7 +1788,16 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
                 Operand::Place(fplace)
             };
             let lid = sub.temp_local(MirTy::Ptr, Rvalue::Use(at));
-            sub.bind_by_ref(n, vb, lid);
+            if site.by_value[i] {
+                let others = std::mem::take(&mut sub.pool_places);
+                sub.bind_by_ref(n, vb, lid);
+                brought.extend(sub.pool_places.keys().cloned());
+                for (r, p) in others {
+                    sub.pool_places.entry(r).or_insert(p);
+                }
+            } else {
+                sub.bind_by_ref(n, vb, lid);
+            }
         }
         for (i, (n, mut cb)) in site.vis.caps.iter().cloned().enumerate() {
             let word = words.next().unwrap();
@@ -1808,6 +1820,9 @@ impl<'a, 'p> LowerCtx<'a, 'p> {
         // `bind_by_ref`'s binding of a variable owning it.
         for (r, _) in site.vis.pools.iter() {
             let fplace = sub.struct_ptr_field(env_param, env_sname, words.next().unwrap());
+            if brought.contains(r) {
+                continue;
+            }
             let lid = sub.temp_local(MirTy::Ptr, Rvalue::Use(Operand::Place(fplace)));
             (sub.pool_places).insert(r.clone(), Place::deref(lid, MirTy::Pool));
         }
