@@ -245,6 +245,8 @@
 //! then handed whole or returned (`self_reborrow_copied`).
 //! And decision 16734's: a call's result declared to borrow a field, its argument's storage then
 //! written or ended (`field_origin_storage`).
+//! And decisions 16735 to 16737's: an `&mut` beside a shared borrow of the same place, kept by a
+//! callee's result or taken through a received `&mut` (`mut_beside_shared`).
 
 use super::*;
 use weir::check::Rule;
@@ -505,6 +507,7 @@ holes! { |o, d|
     generic_handler_writes 40 [Spawn] (o);
     operand_through_holder 30 [Loan] (o);
     field_origin_storage 30 [Loan, Escape] (o);
+    mut_beside_shared 30 [Loan] (o);
     holder_call_result 30 [Loan] (o);
     shared_holder_freeze 30 [Loan] (o);
     finally_move_result 30 [Loan] (o);
@@ -14404,6 +14407,73 @@ impl<S: Source> Gen<S> {
         };
         self.items
             .push(format!("fn {name}(n: Int) -> Int {{ let z = 0; {main} }}"));
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decisions 16735 to 16737: a struct holding an `&mut` beside a shared borrow of the place
+    /// that points to, got as the result of a call that writes nothing (`ro(&mut a)`, in the
+    /// literal or by a store), by a getter declared to borrow the `&mut`'s field, or through the
+    /// received `&mut` and stored beside it, then written through before the shared one is read:
+    /// R-Loan (unchecked, frozen-referent). The base accepted each. The neighbours borrow another
+    /// place, or read first.
+    fn mut_beside_shared(&mut self, out: &mut Vec<String>) {
+        let [t, ro, get, us, name] =
+            ["MbS", "mb_ro", "mb_get", "mb_us", "mut_beside"].map(|n| self.fresh(n));
+        let extra = self.chance(0.5);
+        let (field, init) = match extra {
+            true => (", n: Int", ", n: 3"),
+            false => ("", ""),
+        };
+        self.items.push(format!(
+            "struct {t}: forget {{ w: &mut Int, p: &Int{field} }}"
+        ));
+        let read_first = self.rng.below(4) == 0;
+        let end = |w: &str, p: &str| match read_first {
+            true => format!("let x = {p}; {w} = 5; x"),
+            false => format!("{w} = 5; {p}"),
+        };
+        let v = self.simple_int().code;
+        match self.rng.below(4) {
+            k @ (0 | 1) => {
+                let b = if self.rng.below(4) == 0 { "b" } else { "a" };
+                self.items
+                    .push(format!("fn {ro}(x: &mut Int) -> &Int {{ &*x }}"));
+                self.items.push(format!(
+                    "fn {us}(s: {t}) -> Int {{ {} }}",
+                    end("*s.w", "*s.p")
+                ));
+                let made = match k {
+                    0 => format!("{us}({t} {{ w: &mut a, p: {ro}(&mut {b}){init} }})"),
+                    _ => format!(
+                        "let s = {t} {{ w: &mut a, p: &z{init} }}; s.p = {ro}(&mut {b}); {us}(s)"
+                    ),
+                };
+                self.items.push(format!(
+                    "fn {name}(n: Int) -> Int {{ let a = n; let b = 1; let z = 0; {made} }}"
+                ));
+            }
+            2 => {
+                self.items
+                    .push(format!("fn {get}(s: &{t}) -> &{{s.w}} Int {{ &*s.w }}"));
+                self.items.push(format!(
+                    "fn {us}(s: {t}) -> Int {{ let r = {get}(&s); {} }}",
+                    end("*s.w", "*r")
+                ));
+                self.items.push(format!(
+                    "fn {name}(n: Int) -> Int {{ let a = n; let z = 0; {us}({t} {{ w: &mut a, p: &z{init} }}) }}"
+                ));
+            }
+            _ => {
+                self.items.push(format!(
+                    "fn {us}(s: {t}) -> Int {{ s.p = &*s.w; {} }}",
+                    end("*s.w", "*s.p")
+                ));
+                self.items.push(format!(
+                    "fn {name}(n: Int) -> Int {{ let a = n; let z = 0; {us}({t} {{ w: &mut a, p: &z{init} }}) }}"
+                ));
+            }
+        }
+        let call = Val::int(format!("{name}({v})")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

@@ -6860,6 +6860,37 @@ its own loans (`resultLoan`). -/
 def loanResult (carries : Bool) (t : CTy) (os : List Nat) (l : Nat) : M (List Nat) :=
   if carries then resultLoan t os l else pure os
 
+/-- R-Loan clause 16 (`kept_operands`, decision 16735): an `&mut` operand of `args` whose loan the
+result, of type `t` holding `os`, holds is taken past the call at `line` as a borrow of its place
+would be: shared where the result lends shared (`sharedEndsExclusive`), else exclusive, ending all
+but what the result holds itself. An operand's own loan is the exclusive one of what it holds
+(`oss`) that no other was taken through. A program without `&mut` has none (`usesMut`). -/
+def keptOperands (p : Program) (args : List Expr) (tys : List CTy) (oss : List (List Nat))
+    (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
+  if !usesMut p || !carriesBorrow p t then return
+  let c ← getCtx
+  let excl (l : Nat) : Bool := ((c.loans.lookup l).map (·.excl)).getD false
+  let own := (args.zip (tys.zip oss)).flatMap fun (a, (u, o)) =>
+    let taken := match a, u with
+      | .borrowMut .., _ => true
+      | .read .., .refMut _ => true
+      | .read .., u => isCopy p u && hasMutBorrow p u
+      | _, _ => false
+    if taken then (outermost c (o.filter fun l => (c.loans.lookup l).isSome)).filter fun l =>
+      excl l && os.contains l
+    else []
+  let held := handedLoans c (← getFlow) [os]
+  for l in uniq own do
+    let some ln := (← getCtx).loans.lookup l | continue
+    let lp : LoanPlace :=
+      { base := ln.base, behind := ln.behind, path := ln.path, through := ln.via, below := ln.below }
+    if lendsShared p t then sharedEndsExclusive lp l line
+    else endLoans lp (uniq (goneThrough c lp.through ++ held)) line
+
+theorem keptOperands_free {p : Program} (h : usesMut p = false) (args tys oss t os line) :
+    keptOperands p args tys oss t os line = pure () := by
+  simp [keptOperands, h]
+
 theorem callFooting_free {p : Program} (h : usesMut p = false) (args : List Expr) :
     callFooting p args = pure () := by
   simp [callFooting, h]
@@ -10157,6 +10188,7 @@ def chkKind : Nat → Expr → M Info
       let owners ← callOwners p ret tys
       -- R-Loan: a borrow the call returns lends a place below its argument's (`result_loan`).
       let os ← loanResult (carriesBorrow p ret) ret (uniq (allOs ++ borrowed ++ owners)) l
+      keptOperands p args tys oss ret os l
       return { ty := ret, eff := (aeff.join here).join { loans := loans1 ++ loans2 }, origins := os }
     | .perform l c op args =>
       let some b ← lookup c | do
@@ -10205,6 +10237,7 @@ def chkKind : Nat → Expr → M Info
       let ty ← performTy p ci kind od
       -- R-Loan: a borrow the op returns lends a place below its argument's (`result_loan`).
       let os ← loanResult (carriesBorrow p (CTy.of od.ret)) ty (uniq (argOs ++ deps)) l
+      keptOperands p args tys oss ty os l
       return { ty := ty, eff := (aeff.join here).join { loans := loans }, origins := os }
     | .new l c x =>
       -- `new[c] lit` (`check_allocation`, S6 R4): `c` is an `Alloc` (`alloc_cap`, W-Cap), the
