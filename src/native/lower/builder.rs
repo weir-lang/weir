@@ -710,21 +710,38 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
 
     /// Whether a value of type `ty` holds a home's owner at a place its type alone says: one
     /// `holds_home_owner` accepts, or one holding such a value in a field, a box or an `Rc`
-    /// cell. In an enum's payload the arm that names it finds it.
+    /// cell. In an enum's payload the arm that names it finds it. A type holding itself with no
+    /// enum between has no value, so nothing is found in one.
     pub(super) fn reaches_home_owner(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Borrow(_, t, _) | Ty::Boxed(_, t) | Ty::Rc(_, _, t) => self.reaches_home_owner(t),
-            _ if self.holds_home_owner(ty) => true,
-            Ty::Named(n, home, args) if !args.is_empty() || home.is_some() => {
-                (self.cx.idx.struct_decl(n)).is_some_and(|s| {
-                    let sub = subst_for(&s.tparams, args);
-                    (s.fields.iter()).any(|f| {
-                        self.reaches_home_owner(&homed(&f.ty, home.as_deref()).subst_ty(&sub))
-                    })
-                })
-            }
-            _ => false,
+        self.home_owner_in(ty, &mut Vec::new()).unwrap_or(false)
+    }
+
+    /// `reaches_home_owner` inside the structs `path`; `None` where the type holds itself.
+    fn home_owner_in(&self, mut ty: &Ty, path: &mut Vec<Ty>) -> Option<bool> {
+        while let Ty::Borrow(_, t, _) | Ty::Boxed(_, t) | Ty::Rc(_, _, t) = ty {
+            ty = t;
         }
+        if self.holds_home_owner(ty) {
+            return Some(true);
+        }
+        let Ty::Named(n, home, args) = ty else {
+            return Some(false);
+        };
+        let Some(s) = (self.cx.idx.struct_decl(n)).filter(|_| !args.is_empty() || home.is_some())
+        else {
+            return Some(false);
+        };
+        if path.contains(ty) {
+            return None;
+        }
+        path.push(ty.clone());
+        let sub = subst_for(&s.tparams, args);
+        let mut found = false;
+        for f in &s.fields {
+            found |= self.home_owner_in(&homed(&f.ty, home.as_deref()).subst_ty(&sub), path)?;
+        }
+        path.pop();
+        Some(found)
     }
 
     /// Whether a value of type `t` (one `holds_home_owner` accepts, or a field's declared
