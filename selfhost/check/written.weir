@@ -15,7 +15,7 @@ use check::report::{Checking, Rule, told};
 use check::show;
 use check::show::{Whom};
 use check::types::{Bound, BoundId, CapTy, DataId, EffectId, ERROR, FnTy, FnTyId, Inside, Len};
-use check::types::{NO_TYS, OpKind, Region, RowAtom, Ty, TyId};
+use check::types::{NO_TYS, OpKind, ParamId, Region, RowAtom, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE, either, nth};
@@ -270,6 +270,31 @@ fn named(cx: &mut Cx, d: DataId, home: Option<Region>, args: List<TyId>) -> TyId
     if !instantiable(cx, ps, args, what) { return ERROR };
     let t = cx.types.of(Ty::Named(d, home, args));
     if formed(cx, t) { t } else { ERROR }
+}
+
+// What a value of field type `t`, read as `got`, ends as and may be copied as where that is broken: a
+// struct or an enum whose arguments are not what it takes is the declaration at its own parameters, and
+// an array is as its elements.
+pub fn as_declared(cx: &mut Cx, t: &ast::Ty, got: TyId) -> TyId with Alloc, Panic {
+    if !cx.types.has_error(got) { return got };
+    match t {
+        ast::Ty::Array(_, u) => as_declared(cx, u, got),
+        ast::Ty::Named(n, _, args) => {
+            let n = cx.names.of(n.as_bytes());
+            let Some(Item::Data(d)) = cx.item(n) else { return got };
+            let ps: Buf<ParamId> = Buf::new();
+            cx.prog.types_of(cx.prog.data(d).tparams, &mut ps);
+            let ts: Buf<TyId> = Buf::new();
+            if ps.len() != args.len() {
+                for &p in &ps { ts.push(cx.types.of(Ty::Param(p))) }
+            } else {
+                for u in args { ts.push(as_declared(cx, u, ERROR)) }
+            };
+            let ts = cx.types.list(&ts);
+            cx.types.of(Ty::Named(d, None, ts))
+        },
+        _ => got,
+    }
 }
 
 // The region a type names by `r`.

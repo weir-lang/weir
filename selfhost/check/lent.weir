@@ -842,6 +842,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             };
             gone(r, l, v, row, line)
         },
+        Act::Frees(i) => handing::frees(cx, r, i, ends),
         Ends(l, caps) => {
             handing::destroys(cx, r, l, caps, ends);
             gone(r, l, NONE, row, line)
@@ -1347,8 +1348,11 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     let lost = is_lost(r, &out);
     r.u.add(to, &out);
     if let Some(u) = into::referent(cx, t) { shape::lent(cx, r, v, p, u) };
-    // Reported where it is named: it is a borrow of nothing that is there.
-    if lost { return };
+    // Reported where it is named: it is a borrow of nothing that is there. The local itself is.
+    let own = origin::is_local(p.root)
+        && is_inline(rows(&cx.here.trace.steps, p.steps))
+        && !(l.mode is Mutability::Mut && cx.has_mut(cx.local_of(p.root).ty));
+    if lost && !own { return };
     let operand = r.operands[v.0];
     let excl = l.mode is Mutability::Mut && !(operand is Operand::Shared);
     let reserved = excl && operand is Operand::Reserved;
@@ -1689,7 +1693,7 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         if steps.is_empty() || covers is Covers::All {
             r.u.put(root, hs)
         } else {
-            r.u.knots_in(root, &hs);
+            r.u.knots_in(cx, root, &hs);
             r.u.stays(root, &hs);
             r.u.add(root, &hs)
         };
@@ -1787,7 +1791,7 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
         let out: Buf<Held> = Buf::new();
         for h in hs { if h.of != d && r.u.may_hold(cx, t, h.of) { out.push(*h) } };
         stray::gains(cx, r, d, false, &out);
-        r.u.knots_in(d, &out);
+        r.u.knots_in(cx, d, &out);
         r.u.stays(d, &out);
         r.u.add(d, &out)
     }

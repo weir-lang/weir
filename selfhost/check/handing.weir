@@ -97,6 +97,13 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     if c.what is Callee::Lock && vs.first().is_some_and(|v| r.locked.contains(v)) {
         let en = entered(cx, r, &c, &vs);
         enters(cx, r, &en, &Buf::new(), e);
+        // It may not write the mutex itself, which holds what it has.
+        if let [m, f, ..] = &vs[..] && let Some(b) = cx.here.trace.literal(*f) {
+            let held = r.live(*m);
+            if let Some(d) = ends_own(cx, r, b, &held) {
+                r.is_ended(cx, say_loan::operand_of(cx, usize::from(r.row), 0), d, e)
+            }
+        };
         return stray::handed(cx, r, &c, &vs)
     };
     match c.what {
@@ -1175,7 +1182,14 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
                 into.insert(d);
             }
         };
-        lands(cx, r, &into, Some(t), &gained)
+        lands(cx, r, &into, Some(t), &gained);
+        // The code writes by the `&mut`s that the payload holds too.
+        if !cx.has_mut(t) { continue };
+        for d in &r.u.behind(cx, &into) {
+            if !r.u.is_storage(d) || r.u.web.what(d) is What::Behind(_) { continue };
+            let u = r.u.stood(cx, d) ?? continue;
+            if cx.borrows(u) { lands(cx, r, &only(d), Some(u), &gained) }
+        }
     }
 }
 
@@ -1801,7 +1815,17 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
             r.u.captured.union_with(&held)
         }
     };
+    let spared = r.u.spared.clone();
     let l = r.u.takes(cx, Site { row: e.row, nth: 3 }, &at, UNIT, excl, false, e);
+    if !excl {
+        r.u.captured.union_with(&spared);
+        // It is reached through the `&mut` it was handed, whose place is read so.
+        for a in args { r.u.captured.union_with(&r.u.loans_of(&a.reach)) };
+        for d in &r.u.exclusive(&own) {
+            let s = r.u.loan(d).expect("a loan").at.clone();
+            r.u.shares(cx, &s, d, e)
+        }
+    };
     r.u.captured = was;
     r.taken[c.out.0] = Some(l);
     if at.part.is_some() {
@@ -1959,6 +1983,13 @@ pub fn settles(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, e: End) with Check
     let t = cx.here.trace.val(v).0;
     let hs = kept(cx, r, t, &all(&out));
     r.u.add(r.dep(made(v)), &hs)
+}
+
+// A `destroy` that names no capability gives storage back by a clause of `i`.
+pub fn frees(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Checking {
+    let en = Entry::of(&Buf::from_slice(&[i]));
+    given(cx, r, &mut en);
+    enters(cx, r, &en, &Buf::new(), e)
 }
 
 // `l` is destroyed, its glue given `caps`: glue that sees a borrow uses it, and may write through it

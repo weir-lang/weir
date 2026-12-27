@@ -1050,9 +1050,32 @@ impl Trace {
             if n.lo <= r && r < n.hi { guard = Some(m.guard) }
         };
         let (lo, hi) = self.guarded[guard ?? return out];
-        // What it declares or sets is its own from there.
+        // What it declares or sets is its own from there, on every path to the row.
         let own: Buf<LocalId> = Buf::new();
+        let (first, last) = (usize::from(lo.0), usize::from(hi.0).min(self.nodes.len()));
+        let to: Buf<(usize, usize)> = Buf::new();
+        for e in &self.edges {
+            let (a, b) = (usize::from(e.0.0), usize::from(e.1.0));
+            if first <= a < b && b < last { to.push((a, b)) }
+        };
+        // What each of its nodes ends with, and which of them row `i` is in.
+        let after: Buf<Buf<LocalId>> = Buf::new();
+        let at = first;
         for i in self.starts(lo)..self.starts(hi) {
+            while at < last && self.nodes[at].hi <= i {
+                after.push(replace(&mut own, Buf::new()));
+                at += 1;
+                let once = true;
+                for &(a, b) in &to {
+                    if b != at || after.len() <= a - first { continue };
+                    if once {
+                        own = after[a - first].clone();
+                        once = false
+                    } else {
+                        own.retain(|l| after[a - first].contains(l))
+                    }
+                }
+            };
             match self.rows[i].act {
                 Binds(l, _) | Pays(l, _, _, _) => own.push(l),
                 // Past a borrow it stores where that leads.
@@ -2976,7 +2999,7 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                 let Act::Gone(l, v) = cx.here.trace.rows[i].act else { continue };
                 if v == NONE {
                     let t = cx.local_of(l).ty;
-                    if caps.is_empty() && cx.here.depth != 0 {
+                    if caps.is_empty() {
                         for &c in &takers(cx, t) {
                             let i = instance_of_cap(cx, c);
                             acts(cx, Act::Frees(i), line)

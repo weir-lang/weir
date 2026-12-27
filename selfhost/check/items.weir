@@ -24,6 +24,7 @@ use check::show::{Whom};
 use check::terms;
 use check::terms::{Promised};
 use check::types::{BYTES, ConstId, DataId, EffectId, ERROR, INT, Region, STR, Ty, TyId, USIZE};
+use check::written::{as_declared};
 use elab::name;
 use elab::name::{Name};
 use many::{Many};
@@ -430,6 +431,7 @@ fn ungrouped(at: u32, what: Str) with Alloc, Report {
 fn structure(cx: &mut Cx, id: DataId, d: &ast::StructDecl) with Checking {
     let s = cx.prog.data(id);
     tparams(cx, s.tparams, Of::Data("a struct"), Whom::Item(s.name));
+    let held: Buf<TyId> = Buf::new();
     let seen: Buf<Name> = Buf::new();
     let owners = 0u32;
     for i in 0..cx.prog.fields(id).len() {
@@ -453,14 +455,16 @@ fn structure(cx: &mut Cx, id: DataId, d: &ast::StructDecl) with Checking {
             }
         };
         // What the glue consumes it may be linear for (R-Kinds clause 4).
-        let k = cx.destr(at_forget(&cx.prog, &mut cx.types, id, f.ty));
+        let of = as_declared(cx, &d.fields[i].ty, f.ty);
+        held.push(of);
+        let k = cx.destr(at_forget(&cx.prog, &mut cx.types, id, of));
         let consumed = k is Destr::Linear && s.destr is Destr::Destruct && s.drop.is_some();
         if s.destr < k && !consumed {
             tells(
                 Rule::Kinds,
                 f.line,
                 || told(
-                    f"`{d.name}` is `{destr_name(s.destr)}`, but its field `{show::text(cx, f.name)}: {show::ty(cx, f.ty)}` is `{destr_name(k)}`",
+                    f"`{d.name}` is `{destr_name(s.destr)}`, but its field `{show::text(cx, f.name)}: {show::ty(cx, of)}` is `{destr_name(k)}`",
                 ),
             )
         }
@@ -476,7 +480,7 @@ fn structure(cx: &mut Cx, id: DataId, d: &ast::StructDecl) with Checking {
         )
     };
     aligned(s, d.align_line);
-    copied(cx, id, s);
+    copied(cx, id, s, &held);
     terms::invariant(cx, id, &d.invariant);
     if let Some(ns) = s.unsafe_portable {
         let cx = &*cx;
@@ -509,7 +513,7 @@ fn owns_home(cx: &Cx, t: TyId) -> Bool with Panic {
 
 // R-Kinds clauses 1, 2 and 5: a `copy` type ends as it is and holds copies, a bare type parameter
 // aside, which each instance judges.
-fn copied(cx: &mut Cx, id: DataId, d: Data) with Checking {
+fn copied(cx: &mut Cx, id: DataId, d: Data, held: &Buf<TyId>) with Checking {
     if !d.copy { return };
     if !(d.destr is Destr::Forget) || d.drop.is_some() {
         tells(
@@ -518,9 +522,7 @@ fn copied(cx: &mut Cx, id: DataId, d: Data) with Checking {
             || told(f"bitcopy `{show::text(cx, d.name)}` must be `forget` with no drop glue"),
         )
     };
-    let held: Buf<TyId> = Buf::new();
-    cx.prog.held(&cx.types, id, &mut held);
-    for &t in &held, i in 0usize.. {
+    for &t in held, i in 0usize.. {
         if cx.ty(t) is Ty::Param(_) || cx.is_copy(t) { continue };
         tells(Rule::Kinds, cx.at, || {
             let n = show::text(cx, d.name);
@@ -540,6 +542,7 @@ fn copied(cx: &mut Cx, id: DataId, d: Data) with Checking {
 fn enumeration(cx: &mut Cx, id: DataId, d: &ast::EnumDecl) with Checking {
     let e = cx.prog.data(id);
     tparams(cx, e.tparams, Of::Data("an enum"), Whom::Item(e.name));
+    let held: Buf<TyId> = Buf::new();
     for v in &d.variants, k in 0u32.. {
         cx.at = v.line;
         let called = cx.prog.variant(id, k).name;
@@ -554,6 +557,8 @@ fn enumeration(cx: &mut Cx, id: DataId, d: &ast::EnumDecl) with Checking {
             cx.at = either(nth(v.fields_line, i), v.line);
             settle(cx, t);
             kept(cx, t, called, e.name, true);
+            let t = as_declared(cx, &v.fields[i], t);
+            held.push(t);
             let k = cx.destr(at_forget(&cx.prog, &mut cx.types, id, t));
             if e.destr < k {
                 tells(
@@ -568,7 +573,7 @@ fn enumeration(cx: &mut Cx, id: DataId, d: &ast::EnumDecl) with Checking {
     };
     cx.at = d.line;
     aligned(e, d.align_line);
-    copied(cx, id, e)
+    copied(cx, id, e, &held)
 }
 
 fn function(cx: &mut Cx, id: FnId, d: &ast::FnDecl) with Checking {
