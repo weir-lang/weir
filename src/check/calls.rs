@@ -4180,7 +4180,9 @@ impl<'p> Checker<'p> {
         let outer_active = std::mem::replace(&mut ctx.active, site.active.clone());
         let outer_exit = flow.exits.remove(&(OUTER, false));
         let body = &site.body;
+        let outer_run = self.run_at.replace(span);
         let info = self.check_block_typed(ctx, flow, body, Some(&ret));
+        self.run_at = outer_run;
         let (mut eff, mut origins) = (info.eff, info.origins);
         if let Some((mut rf, vals)) = flow.exits.remove(&(OUTER, false)) {
             for v in vals {

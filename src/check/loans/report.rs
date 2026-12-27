@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// Whether `inner` lies in `outer`.
+fn spans(outer: Span, inner: Span) -> bool {
+    inner.file == outer.file && outer.lo <= inner.lo && inner.hi <= outer.hi
+}
+
 impl Checker<'_> {
     /// R-Loan: `who` (a local's label, an argument, a receiver), which got `o` at `site`,
     /// depends on dead generation `o` of a loan, which a write, a shared borrow or a use of the
@@ -27,6 +32,7 @@ impl Checker<'_> {
         let key = ctx.loan_key(l);
         let base = ctx.declared(&loan.base);
         let report = |diag| LoanReport {
+            uses: Vec::new(),
             diag,
             later: Some(loan.used_later()),
             base: base.clone(),
@@ -49,7 +55,13 @@ impl Checker<'_> {
             }
             // One report for every use: it names a cause only where each use has that one.
             d.merge_owned(owned.as_ref());
-            self.loan_reports.insert(key, report(i));
+            let first = d.span;
+            let mut uses = (self.loan_reports.remove(&key)).map_or_else(Vec::new, |r| r.uses);
+            if self.run_at.is_some_and(|run| spans(run, first)) {
+                uses.push(span);
+            }
+            self.loan_reports
+                .insert(key, LoanReport { uses, ..report(i) });
             return true;
         }
         let (msg, notes) = ctx.ended_loan_report((who, site), l);
@@ -86,6 +98,7 @@ impl Checker<'_> {
         }
         if let Some(i) = self.err_blamed(Rule::Loan, span, msg, notes, Blame::new()) {
             self.loan_reports.entry(key).or_insert(LoanReport {
+                uses: Vec::new(),
                 diag: i,
                 later: None,
                 base: BTreeSet::new(),
@@ -96,8 +109,8 @@ impl Checker<'_> {
 
     /// The R-Loan diagnostic a use of a loan of `base` at `path`, ended where `key` says,
     /// belongs to, if one was reported: that loan's own (`false`), or that of a use the loan's
-    /// end lies on (its writer, `*m = 5`, `set(m)`) of an ended loan of an overlapping place,
-    /// whose other borrow this one is (`true`).
+    /// end lies on (its writer, `*m = 5`, `set(m)`, or `*m = 5` in the closure whose call that
+    /// use is) of an ended loan of an overlapping place, whose other borrow this one is (`true`).
     fn reported_loan(
         &self,
         key: (Span, Span),
@@ -109,10 +122,7 @@ impl Checker<'_> {
         }
         let at = key.1;
         (self.loan_reports.values())
-            .filter(|r| {
-                let d = self.diags[r.diag].span;
-                d.file == at.file && at.lo <= d.lo && d.hi <= at.hi
-            })
+            .filter(|r| (r.uses.iter().chain([&self.diags[r.diag].span])).any(|&d| spans(at, d)))
             .filter(|r| !r.base.is_disjoint(base) && paths_meet(&r.path, path))
             .map(|r| r.diag)
             .min()

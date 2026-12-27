@@ -1878,13 +1878,15 @@ impl Checker<'_> {
 
 /// An R-Loan diagnostic `report_ended_loan` made (`Checker::loan_reports`): its index in
 /// `diags`, what it notes of a later use of the loan it reports ended (none for a literal's
-/// exit report, `EndedAtExit`), and that loan's place, its storage by name and declaration
-/// (`Ctx::declared`): a closure's code numbers its locals apart from the code around it.
+/// exit report, `EndedAtExit`), that loan's place, its storage by name and declaration
+/// (`Ctx::declared`): a closure's code numbers its locals apart from the code around it, and
+/// the uses of it in the body of the closure whose call is reported.
 pub(super) struct LoanReport {
     pub(super) diag: usize,
     later: Option<String>,
     base: BTreeSet<Declared>,
     path: Vec<Step>,
+    uses: Vec<Span>,
 }
 
 /// A local by its label (`*self` is not `self`) and where it is declared, the same in every

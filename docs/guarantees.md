@@ -39,11 +39,11 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.20 | `raw` | 104 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 220 | 0 | no | none |
-| 8.23 | `frozen-referent` | 517 | 210 | yes | `w4_sound` |
+| 8.23 | `frozen-referent` | 518 | 210 | yes | `w4_sound` |
 | 8.24 | `noalias` | 77 | 14 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 72 | 9 | no | none |
 
-Corpus: 7746 cases, 4907 of them reject cases; 3308 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1668 cases, 1109 of them reject cases, 804 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 7747 cases, 4908 of them reject cases; 3309 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1668 cases, 1109 of them reject cases, 804 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 

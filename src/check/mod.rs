@@ -257,6 +257,8 @@ struct Checker<'p> {
     /// where it ended): a later use of that loan, or of one a use reported here ended, is the
     /// same mistake (`report_ended_loan`). Cleared with `seen`.
     loan_reports: FxMap<(Span, Span), loans::LoanReport>,
+    /// The call whose closure's body is being run (`run_closure_here`).
+    run_at: Option<Span>,
     /// Inside a ghost check (drop-glue `get` atoms, loop iterations before the fixpoint):
     /// nothing is reported and no instance is created.
     mute: u32,
@@ -1034,6 +1036,7 @@ impl<'p> Checker<'p> {
             literals: Literals::default(),
             seen: FxMap::default(),
             loan_reports: FxMap::default(),
+            run_at: None,
             mute: 0,
             moving_home: None,
             under: Vec::new(),

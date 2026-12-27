@@ -7023,6 +7023,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-loan-broken-in-a-branch-after-a-throw-and-below-it** ❌ R-Loan: `x18` is read after a write of `x16` in the branch, and again after the one below it, both past an operation that never answers
 
+**R-loan-closure-call-ends-one-report** ❌ R-Loan clause 22: `c()` writes through a `&mut a` that `&a` ended, and `*r` reads after it: the write goes through the ended loan, so `r`'s joins the report at the call
+
 **R-loan-kept-after-a-throw-and-a-branch** ❌ R-Loan: `x18` is read after `x16` was assigned; what follows an operation that never answers is judged as any code is
 
 **R-loan-state-matched-by-a-clause-that-goes-on** ❌ R-Loan: `G`'s state borrows `e`, and a clause reads it in a `match` whose arms resume: the body writes `e` while `g` stands
