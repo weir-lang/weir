@@ -581,7 +581,9 @@ Sources: decisions 44, 79, 132, 145, 397, 752.
 14. *Callees.* A callee handed an `&mut P`, `P` holding no borrow, changes the shapes inside that place alone, so what clause 11 keeps at an assignment of it stands across the call. Not where the place is a field of a struct holding a raw pointer (decision 16444).
 
 Clause 7's tie decides only where a result's loan is narrower than its argument, as a std entry's element borrow is (R-buf-elem-borrow-pop-helper): a call whose result holds a loan on its `&mut` argument itself (R-call-cursor-payload-node, R-call-elem-result-push) is refused by R-Loan with or without the tie (decision 9860).
-Sources: design decision 16, decisions 160, 251, 252, 278, 300, 316, 318, 319, 419, 551, 651, 656, 665, 754, 757, 768, 844, 845, 940, 941, 4464, 5340, 6930, 9740, 9860, 9980, 10061, 13050, 15300, 16351.
+
+A shape of storage that a result's declared origins leave out is told of once: the borrow itself is refused there, as R-Escape at a function's result and R-HandOut at a clause's value (decision 16756).
+Sources: design decision 16, decisions 160, 251, 252, 278, 300, 316, 318, 319, 419, 551, 651, 656, 665, 754, 757, 768, 844, 845, 940, 941, 4464, 5340, 6930, 9740, 9860, 9980, 10061, 13050, 15300, 16351, 16756.
 
 **R-Dyn.** `dyn[a] [mut] [&] [for<ρ̄: region>] fn[c̄] |x̄: τ̄| -> τ { e }` boxes a closure with its captures, by value, in `a`'s region `r`, as a first-class value of type `Box[r] dyn [mut] [&] [for<ρ̄: region>] fn[c̄](τ̄) → τ`; a call reads only that type, so it takes what the type admits (clause 8) and the body does nothing more (clauses 2 and 4).
 1. *Construction.* `a` is an `Alloc` capability for `r`, and the box is allocated through it as by `new[a]`: the captures are the allocation's operand, destroyed before an unwind from it leaves (R-Edge clause 11). Its `Layout` (R-UnsafeScope clause 8) is a struct's of the literal's number, an `Int`, then each capture at its type, in name order; its reclaim gives the block back with `free(m)`.

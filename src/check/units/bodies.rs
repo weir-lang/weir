@@ -280,17 +280,7 @@ impl<'p> Checker<'p> {
                 body.ty = join_ty(&body.ty, &v.ty).unwrap_or(body.ty);
                 body.origins.extend(v.origins.iter().copied());
                 self.result_loans(&ctx, &rf, (&v.ty, &v.origins), &fname, v.val_span);
-                self.result_escape(
-                    &ctx,
-                    &flow,
-                    &param_ids,
-                    &v.origins,
-                    &[(&f_ret, f.ret_span), (&v.ty, v.val_span)],
-                    v.val_span,
-                    &fname,
-                    &tied,
-                );
-                self.check_declared_ret_origins(
+                let refused = self.check_declared_ret_origins(
                     &ctx,
                     &flow,
                     f.ret,
@@ -300,6 +290,16 @@ impl<'p> Checker<'p> {
                     v.val_span,
                     &fname,
                     Rule::Escape,
+                );
+                self.result_escape(
+                    &ctx,
+                    &flow,
+                    &param_ids,
+                    &v.origins,
+                    &[(&f_ret, f.ret_span), (&v.ty, v.val_span)],
+                    v.val_span,
+                    &fname,
+                    &(&tied | &refused),
                 );
             }
             self.absorb(&mut ctx, &mut flow, rf, f.body.span);
@@ -362,17 +362,7 @@ impl<'p> Checker<'p> {
             .map(|(i, _)| i)
             .collect();
         // Block locals were reported by the body; what remains is a parameter's.
-        self.result_escape(
-            &ctx,
-            &flow,
-            &param_ids,
-            &body.origins,
-            &[(&f_ret, f.ret_span), (&body.ty, tail_at)],
-            tail_at,
-            &fname,
-            &tied,
-        );
-        self.check_declared_ret_origins(
+        let refused = self.check_declared_ret_origins(
             &ctx,
             &flow,
             f.ret,
@@ -382,6 +372,16 @@ impl<'p> Checker<'p> {
             tail_at,
             &fname,
             Rule::Escape,
+        );
+        self.result_escape(
+            &ctx,
+            &flow,
+            &param_ids,
+            &body.origins,
+            &[(&f_ret, f.ret_span), (&body.ty, tail_at)],
+            tail_at,
+            &fname,
+            &(&tied | &refused),
         );
         let mut eff = body.eff;
         eff.join(self.end_scope(&mut ctx, &mut flow, (Point::End(f.body.id), f.body.end)));

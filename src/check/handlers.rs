@@ -4044,19 +4044,40 @@ impl<'p> Checker<'p> {
             (None, false) if shared_held => [frame].into_iter().chain(held_in_frame).collect(),
             _ => BTreeSet::new(),
         };
+        // An op result's declared origins, at each exit; the shapes of what they refuse are told
+        // by that report.
+        let declared = |s: &mut Self, cx: &Ctx, fl: &Flow, os: &BTreeSet<usize>, at: Span| {
+            if to_with {
+                return BTreeSet::new();
+            }
+            s.check_declared_ret_origins(
+                cx,
+                fl,
+                &op.ret,
+                &clause_param_refs,
+                Some(frame).into_iter().chain(cx.instance_nodes(fl)),
+                os,
+                at,
+                &format!("clause `{}`", cl.op),
+                Rule::HandOut,
+            )
+        };
         let mut left = false;
         if !iflow.dead {
             let o = before_body(&origins);
-            let tied = inner.reach_shapes(&iflow, &lends_from);
+            let refused = declared(self, &inner, &iflow, &origins, tail_at);
+            let tied = &inner.reach_shapes(&iflow, &lends_from) | &refused;
             let handed = (&ty, &o, &tied);
             let allow = allow_for(self, &inner, &iflow, &o);
             left = (self.handed_value(&inner, &iflow, handed, allow, &value, tail_at)).1;
         }
         if let Some((rf, vals)) = iflow.exits.remove(&(OUTER, false)) {
             self.release_at_returns(&mut inner, &rf, &vals);
-            let tied = inner.reach_shapes(&rf, &lends_from);
+            let lent = inner.reach_shapes(&rf, &lends_from);
             for v in &vals {
                 let o = before_body(&v.origins);
+                let refused = declared(self, &inner, &rf, &v.origins, v.val_span);
+                let tied = &lent | &refused;
                 let handed = (&v.ty, &o, &tied);
                 let allow = allow_for(self, &inner, &rf, &o);
                 left |= (self.handed_value(&inner, &rf, handed, allow, &value, v.val_span)).1;
@@ -4069,19 +4090,6 @@ impl<'p> Checker<'p> {
         // A value naming a region that ends here is not typed against the `with`'s again.
         if left {
             ty = Ty::Error;
-        }
-        if matches!(cl.kind, Kind::Tail | Kind::Fallible) && !iflow.dead {
-            self.check_declared_ret_origins(
-                &inner,
-                &iflow,
-                &op.ret,
-                &clause_param_refs,
-                Some(frame).into_iter().chain(inner.instance_nodes(&iflow)),
-                &origins,
-                tail_at,
-                &format!("clause `{}`", cl.op),
-                Rule::HandOut,
-            );
         }
         let fields = (&cls.fields[..], h.name.as_str());
         let mut out = self.clause_escape(

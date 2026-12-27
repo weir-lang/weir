@@ -1,0 +1,161 @@
+// `std::log`'s fields: names and typed values beside the message. A handler gets each value as it
+// was passed (`Typed` writes a number as a number and a text in JSON's quotes); `ToStderr` and
+// `Capture` write ` name=value` after the message, a text that is not one word in quotes, so that
+// none begins a line of its own; `Filter` passes them on, over a handler of one thread too; a
+// record that is not kept formats nothing. `ToStderr` writes a line of up to 1280 bytes at once.
+use std::buf::{Buf};
+use std::log::{Capture, Debug, Discard, Field, Filter, Info, Level, Log, ToStderr, ToValue, Value, Warn, debug_with, error_with, field, info_with, log_with, text, trace_with, warn_with};
+use std::string::{Display, Fmt, String, ToBuf, put_str};
+use std::test::{assert_eq};
+
+// A message that says when it is formatted.
+struct Probe: copy {}
+
+impl Display for Probe {
+    fn fmt(&self) with Fmt {
+        event("formatted");
+        put_str("probe")
+    }
+}
+
+// A type of the program's own that is a field.
+struct UserId(u64): copy;
+
+impl ToValue for UserId {
+    fn to_value(self, to: &mut Value) {
+        *to = Unsigned(self.0)
+    }
+}
+
+// Each record as a JSON object, a line each; its texts need no escape here.
+handler Typed(out: &mut Buf<u8>) for Log with Alloc {
+    fn enabled(_level, _target) {
+        true
+    }
+    fn record(_level, _target, message, fields) {
+        with ToBuf(self.out);
+        f"{{\"msg\":\"{message}\"".fmt();
+        for f in fields {
+            f",\"{f.name}\":".fmt();
+            match f.value {
+                Signed(n) => n.fmt(),
+                Unsigned(n) => n.fmt(),
+                Float(x) => x.fmt(),
+                Flag(b) => b.fmt(),
+                Text(b) => f"\"{b}\"".fmt(),
+            }
+        };
+        put_str("}\n")
+    }
+}
+
+// Counts what is written to standard error, and gathers it.
+handler Writes(out: &mut Buf<u8>, mut n: &mut usize) for Stderr with Alloc {
+    fn write(s) {
+        self.out.extend_from_slice(s.as_bytes());
+        *self.n +%= 1
+    }
+    fn write_bytes(b) {
+        self.out.extend_from_slice(b);
+        *self.n +%= 1
+    }
+    fn try_write(b) {
+        self.out.extend_from_slice(b);
+        *self.n +%= 1;
+        Ok(())
+    }
+}
+
+fn every(path: &[u8], user: &String) with Log {
+    info_with(
+        "all",
+        &[
+            field("int", -3),
+            field("i8", -8i8),
+            field("i64", i64::MIN),
+            field("u8", 8u8),
+            field("u64", u64::MAX),
+            field("len", path.len()),
+            field("half", 0.5),
+            field("on", true),
+            field("name", "n"),
+            field("id", UserId(7)),
+            text("path", path),
+            text("user", user.as_bytes()),
+        ],
+    )
+}
+
+fn logged(f: Field) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    with Capture(&mut out, Info) { info_with("m", &[f]) };
+    out
+}
+
+fn levels() with Log {
+    let f = [field("n", 1)];
+    error_with("e", &f);
+    warn_with("w", &f);
+    info_with("i", &f);
+    debug_with(&Probe {}, &f);
+    trace_with(&Probe {}, &f);
+    log_with(Warn, "net", "l", &f)
+}
+
+// How many writes a line takes whose one field is a text of `n` bytes, and whether they are the
+// line.
+fn writes(n: usize) -> usize with Alloc, Panic {
+    let long: Buf<u8> = Buf::new();
+    for _ in 0..n { long.push(b'x') };
+    let (out, count) = (Buf::new(), 0usize);
+    with Writes(&mut out, &mut count) {
+        with ToStderr(Info) { info_with("m", &[text("t", &long), field("z", 1)]) }
+    };
+    assert_eq(out.len(), "INFO m t= z=1\n".len() + n);
+    assert_eq(&out[out.len() - 5..], b" z=1\n");
+    count
+}
+
+fn main() with Alloc, Panic, Stderr {
+    let user = String::from_str("ann");
+    let out: Buf<u8> = Buf::new();
+    with Typed(&mut out) { every(b"/a", &user) };
+    assert_eq(
+        out.as_bytes(),
+        b"{\"msg\":\"all\",\"int\":-3,\"i8\":-8,\"i64\":-9223372036854775808,\"u8\":8,\"u64\":18446744073709551615,\"len\":2,\"half\":0.5,\"on\":true,\"name\":\"n\",\"id\":7,\"path\":\"/a\",\"user\":\"ann\"}\n",
+    );
+    with ToStderr(Info) { every(b"/a b", &user) };
+    assert_eq(logged(field("s", "a=b")), Buf::from_slice(b"INFO m s=\"a=b\"\n"));
+    assert_eq(logged(field("s", "")), Buf::from_slice(b"INFO m s=\"\"\n"));
+    assert_eq(logged(field("s", "\"")), Buf::from_slice(b"INFO m s=\"\\\"\"\n"));
+    assert_eq(logged(field("s", "\\")), Buf::from_slice(b"INFO m s=\"\\\\\"\n"));
+    assert_eq(logged(field("s", "é")), Buf::from_slice("INFO m s=\"é\"\n".as_bytes()));
+    assert_eq(logged(field("s", "!~")), Buf::from_slice(b"INFO m s=!~\n"));
+    assert_eq(logged(field("s", "\x7f\t\r")), Buf::from_slice(b"INFO m s=\"\\x7F\\t\\r\"\n"));
+    assert_eq(logged(text("s", b"a\nERROR b")), Buf::from_slice(b"INFO m s=\"a\\nERROR b\"\n"));
+    // A terminal's escape in ASCII, and U+009B, which is one alone; U+00A0 is no control.
+    assert_eq(logged(text("s", b"\x1b[2J")), Buf::from_slice(b"INFO m s=\"\\x1B[2J\"\n"));
+    assert_eq(
+        logged(text("s", b"\xc2\x9b\xc2\xa0")),
+        Buf::from_slice(b"INFO m s=\"\\xC2\\x9B\xc2\xa0\"\n"),
+    );
+    assert_eq(logged(text("s", b"\xff")), Buf::from_slice("INFO m s=\"\u{fffd}\"\n".as_bytes()));
+    let kept: Buf<u8> = Buf::new();
+    with Capture(&mut kept, Debug) { with Filter(Info, "") { levels() } };
+    assert_eq(kept.as_bytes(), b"ERROR e n=1\nWARN w n=1\nINFO i n=1\nWARN net: l n=1\n");
+    with Discard { levels() };
+    event("kept");
+    kept.clear();
+    with Capture(&mut kept, Level::Trace) { levels() };
+    assert_eq(
+        kept.as_bytes(),
+        b"ERROR e n=1\nWARN w n=1\nINFO i n=1\nDEBUG probe n=1\nTRACE probe n=1\nWARN net: l n=1\n",
+    );
+    // 14 bytes beside the text.
+    assert_eq((writes(1), writes(1266), writes(1267)), (1, 1, 2));
+    // A text that no buffer holds is a write of its own, between what stands before and after it.
+    assert_eq((writes(1280), writes(1281)), (3, 3))
+}
+
+//> outcome: value ()
+//> trace: stderr:INFO all int=-3 i8=-8 i64=-9223372036854775808 u8=8 u64=18446744073709551615 len=4 half=0.5 on=true name=n id=7 path="/a b" user=ann, kept, formatted, formatted
