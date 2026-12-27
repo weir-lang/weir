@@ -3726,6 +3726,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-closure-summary-ret-outer-id** ✅ R-Escape: a closure returning a summarised closure's result keeps the borrow when the outer ids of its captures differ
 
+**R-escape-undeclared-param-shape** ❌ R-Escape, R-HandOut: a result declared `&{a}` that borrows into the payload of what `b` points to is told of the undeclared borrow alone, at a function's tail, its `return`, two hops behind `b`, and a clause's `return`
+
 **R-fact-element-held-mut** ❌ R-EntryFact: a write through the `&mut` an element holds changes `(*b).p`, a fact of which was learned after the element took it
 
 **A-fact-field-self-shift** ✅ R-OverflowFact: `v.len = add_proved(v.len, 1)` keeps the bound on `v.len` as a shifted fact
@@ -15377,7 +15379,7 @@ A trait effect's `canon` table names the one handler serving it at a type, and `
 
 **R-handout-read-declared-self** ❌ R-HandOut clause 6: R-handout-read-declared-origins with `-> &{self} Int`: a clause hands out a borrow of what `*h` holds, read out of `*h`, under a declaration naming only the state (decision 6930)
 
-**R-handout-read-declared-variant** ❌ R-ShapeStable, R-HandOut: a clause declared `-> &{d} Int` hands out a borrow into the `Some` payload of what `*h` holds, read out of `*h` (R-ShapeStable clause 6, R-HandOut clause 6; decision 6930)
+**R-handout-read-declared-variant** ❌ R-HandOut: a clause declared `-> &{d} Int` hands out a borrow into the `Some` payload of what `*h` holds, read out of `*h` (R-ShapeStable clause 6, R-HandOut clause 6; decision 6930)
 
 **A-handout-read-lent-undeclared** ✅ R-HandOut clause 5: an op whose result `-> &Int` declares no origins lends from every borrow parameter, so a clause may hand out a borrow of what `*h` holds, read out of `*h` through a match join of its fields (decision 6930)
 

@@ -5,7 +5,7 @@
 use std::buf::{Buf};
 use std::id::{BitSet};
 use std::string::{String};
-use ast::{Mutability, Recv};
+use ast::{Kind, Mutability, Recv};
 use check::canon::{mentions};
 use check::cx::{Cx, LocalId, Self_, Source};
 use check::decl::{ALL, CapParam, FnId, Lends, Shape, TParam};
@@ -830,6 +830,15 @@ fn declared(cx: &mut Cx) -> Option<Lends> with Alloc, Panic {
     }
 }
 
+// Whether the unit's result is declared to borrow of some parameters, and of no other.
+fn is_declared(cx: &Cx) -> Bool with Panic {
+    match cx.here.is {
+        Fn(f) => cx.prog.fun(f).lends.whole != ALL.whole,
+        Clause(_, _) => cx.here.clause.is_some_and(|c| c.kind is Kind::Tail | Kind::Fallible),
+        _ => false,
+    }
+}
+
 // Whether who receives a value that points into a shape of `d` knows to end it where that changes.
 fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool with Panic {
     match r.u.web.what(d) {
@@ -844,7 +853,8 @@ fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool wit
             let i = param_at(cx, s.of);
             // One that says nothing has what lies behind a shared borrow, which the perform freezes.
             let l = l ?? return !s.first;
-            i >= 64 || (l.whole | l.inner) >> i & 1 != 0
+            // Of what the result is declared not to borrow it is told as that (R-Escape clause 12).
+            i >= 64 || (l.whole | l.inner) >> i & 1 != 0 || how is Leaving::Value && is_declared(cx)
         },
         _ => how is Leaving::Inner,
     }

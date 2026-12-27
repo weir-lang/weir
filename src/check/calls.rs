@@ -3449,7 +3449,9 @@ impl<'p> Checker<'p> {
     /// nodes `also` admits: for a tail-like clause's value or a `resume` of the clause's own
     /// continuation, the perform site's frame those referents depend on (R-HandOut clause 2), and
     /// in a clause the handler instance's, which `declared_result` judges. A function's result is
-    /// R-Escape's (clause 12), a clause's or `resume` value's R-HandOut's.
+    /// R-Escape's (clause 12), a clause's or `resume` value's R-HandOut's. Returns the variant
+    /// nodes of the storage it refuses: that a borrow of it may point into its shape is no second
+    /// fault (R-ShapeStable clause 6), so `shape_exit` is given the rest.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_declared_ret_origins(
         &mut self,
@@ -3462,9 +3464,9 @@ impl<'p> Checker<'p> {
         span: Span,
         what: &str,
         rule: Rule,
-    ) {
+    ) -> BTreeSet<usize> {
         let Some(declared) = ret_ty.declared_origins() else {
-            return;
+            return BTreeSet::new();
         };
         let roots: Vec<(usize, bool)> = (declared.iter())
             .filter_map(|path| Some((*param_refs.get(path.path.first()?)?, path.range.is_some())))
@@ -3540,14 +3542,16 @@ impl<'p> Checker<'p> {
         let behind: BTreeSet<usize> = (elements.iter())
             .flat_map(|e| flow.reach(flow.origins(*e)))
             .collect();
-        let bad = reached.iter().find(|&&o| {
-            !allowed.contains(&o)
-                && !ctx.shape_node(o)
-                && !elements.contains(&o)
-                && !behind.contains(&o)
-                && !ctx.loan_marker(o)
-        });
-        if let Some(&bad) = bad {
+        let refused: Vec<usize> = (reached.iter().copied())
+            .filter(|&o| {
+                !allowed.contains(&o)
+                    && !ctx.shape_node(o)
+                    && !elements.contains(&o)
+                    && !behind.contains(&o)
+                    && !ctx.loan_marker(o)
+            })
+            .collect();
+        if let Some(&bad) = refused.first() {
             let x = ctx.locals[bad].label();
             let decl_str = declared
                 .iter()
@@ -3565,6 +3569,9 @@ impl<'p> Checker<'p> {
             };
             self.err(rule, span, msg);
         }
+        (refused.iter())
+            .filter_map(|o| ctx.nodes.variants.get(o).copied())
+            .collect()
     }
 
     /// Evaluates declared origin path `path` (`v`, or `v.f…`) at a call site, given the
