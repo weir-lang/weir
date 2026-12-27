@@ -1041,7 +1041,7 @@ impl<'p> Checker<'p> {
             rparams: &rparams,
             wanted: &[],
             settle: false,
-            perform: false,
+            perform: None,
             apart: &[],
         };
         let footed = (&fpts[..], &[][..], &[][..]);
@@ -1264,11 +1264,7 @@ impl<'p> Checker<'p> {
         if !clause_puts.is_empty() {
             Rc::make_mut(&mut info.puts).extend(clause_puts);
         }
-        let mut names = BTreeSet::new();
-        for t in &ctor_args.tys {
-            (self.idx).handle_storage(t, self.scope.tparams.tps(), &mut names);
-        }
-        info.names = Rc::new(names);
+        info.fields = Rc::new(ctor_args.tys.clone());
         let fin_backs = state_backs(self, ctx, fin_used);
         // What its code runs through the values its state holds is the instance's as its
         // Δ_inst is (R-BoundSupply clause 2): the backings of the owners its clauses use or its
