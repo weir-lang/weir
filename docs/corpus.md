@@ -6829,6 +6829,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-store-lock-callback-aborts-past-guard** ❌ R-Escape: a lock's callback stores a borrow of `x` in `p` and aborts through a guard to a `with` around, after which `p` is read
 
+**R-store-op-puts-behind-local-of-param** ❌ R-Escape, R-Loan: `gc` copies the `&T` it is lent to a local and hands the op `&mut` of that; the clause, to which `T` is a mutex, stores there what outlives the `with`
+
 **A-store-through-mut-a-call-answers** ✅ R-Store: a borrow is stored through the `&mut` that a call answers, which points into what the caller lent it: `*slot(&mut *b) = m` lands in `*b`, as `*b.d = m` does
 
 **R-store-through-owned-operand** ❌ R-Loan: a function given a box of `&mut s` puts `&mut o` in `s`, which is then used after `&o.x`

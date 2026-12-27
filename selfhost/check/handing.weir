@@ -18,7 +18,7 @@ use check::entering::{all_reached, borrowers, hands_closure, left, lends_into, l
 use check::entering::{reached, supplied, supplied_closure};
 use check::entering::{held_by_holder, place, runs_code, supplies, through};
 use check::excl;
-use check::excl::{At, Site, Spot, Taken, only};
+use check::excl::{At, Site, Spot, Taken, only, param_at};
 use check::feet;
 use check::into;
 use check::kind::{Owns};
@@ -29,7 +29,7 @@ use check::gain;
 use check::holds::{positions};
 use check::nodes;
 use check::origin;
-use check::origin::{Callee, Called, InstId, NONE, ValId, installed_at};
+use check::origin::{Callee, Called, InstId, NONE, ValId, installed_at, number};
 use check::path;
 use check::path::{SELF, is_inline};
 use check::report::{Checking, Rule};
@@ -1212,7 +1212,23 @@ fn puts(cx: &mut Cx, r: &mut Run, i: InstId, op: Name, args: &Buf<Arg>) with All
     for a in args {
         let u = put_place(cx, a) ?? continue;
         let by = lenders(cx, i, o, u, true);
-        put_by(cx, r, a, u, &by, i)
+        put_by(cx, r, a, u, &by, i);
+        if by.contains(&i) { hides(cx, r, a, i) }
+    }
+}
+
+// A clause of capability parameter `i` puts a borrow of its state where operand `a`, an `&mut`, leads: that
+// may be a mutex in what a parameter of the unit has of a type parameter, which its caller knows.
+fn hides(cx: &mut Cx, r: &mut Run, a: &Arg, i: InstId) with Alloc, Panic {
+    let Source::Param(k) = cx.here.trace.insts[i.0].from else { return };
+    for d in &a.reach {
+        let l = r.u.param_of(d) ?? continue;
+        let t = r.u.stood(cx, d) ?? continue;
+        if !cx.here.trace.params.contains(&l) || !(cx.ty(t) is Ty::Param(_)) || cx.is_copy(t) {
+            continue
+        };
+        let g = (number(param_at(cx, l)), k);
+        if !r.u.put.contains(&g) { r.u.put.push(g) }
     }
 }
 
