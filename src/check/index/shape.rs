@@ -127,6 +127,19 @@ impl Index<'_> {
         s
     }
 
+    /// Whether struct `n`'s own glue destroys what its raw pointers reach (a `Buf`'s elements):
+    /// it owns them as it does a field.
+    fn destroys_elements(&self, n: &str) -> bool {
+        let mut any = false;
+        if let Some(d) = self.struct_decl(n).and_then(|s| s.drop.as_ref()) {
+            walk_block(&d.body, &mut |e| {
+                any |= matches!(&e.kind, ExprKind::Call { callee, .. }
+                    if Builtin::from_name(callee) == Some(Builtin::Raw(RawOp::DestroyRaw)));
+            });
+        }
+        any
+    }
+
     /// The regions the parts of a value of type `ty` name (`Shape::homes`), `ty` inside owned
     /// structs of the homes `within`.
     fn homes_in(&self, ty: &Ty, within: &[String], out: &mut Homes) {
@@ -163,8 +176,15 @@ impl Index<'_> {
                 if !out.seen.insert((ty.clone(), within.to_vec())) {
                     return;
                 }
+                let elements = self.destroys_elements(n);
                 for f in self.fields_homed(n, Some(home), args).unwrap_or_default() {
-                    self.homes_in(&f, &within, out);
+                    match f {
+                        Ty::Ptr(r, t) if elements => {
+                            out.name(vec![r], &within);
+                            self.homes_in(&t, &within, out);
+                        }
+                        f => self.homes_in(&f, &within, out),
+                    }
                 }
             }
             _ => {
