@@ -5330,10 +5330,12 @@ def movedEndsReborrows (os : List Nat) (line : Nat) : M Unit := do
 /-- `movedEndsReborrows` for the `&mut`s the unit received among what a value of type `t` holding
 `os` holds (`received_ends_reborrows`, decision 16738): no loan here stands for one, so what was
 taken through it is each loan of the storage it points to that no exclusive loan of the value
-lends, but the operands of a call still checking them (`Ctx.twoPhase`), its handing check's. -/
+lends, but the operands of a call still checking them (`Ctx.twoPhase`), its handing check's. A type
+parameter's `&mut` is none this code can borrow through. -/
 def receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (line : Nat) : M Unit := do
   let c ← getCtx
-  if c.loans.isEmpty || !os.any c.receivedMut then return
+  if c.loans.isEmpty || !os.any c.receivedMut || !(borrowPositions p t).any (hasMutBorrow p) then
+    return
   let f ← getFlow
   let own := if c.loans.isEmpty then [] else
     (f.reach os).filter fun x => (c.locals.getD x default).kind == .loan
