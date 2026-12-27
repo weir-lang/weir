@@ -306,9 +306,19 @@ fn take(q: &mut Buf<Sleeper>, r: Int) -> Option<Sleeper> {
 // The common arm of `Draw.fault` a preemption point draws under `Sampled`: one in four.
 const PREEMPT: Int = 25;
 
-// `wake`'s handover from a task's run to `finally`: -1, the task did not sleep or yield at a
-// preemption point; `PREEMPTED`, it was preempted; else the time its sleep ends.
+// `wake`'s handover from a task's run to `finally`: -1, the task did not sleep or yield;
+// `YIELDED`, it yielded; `PREEMPTED`, it was preempted; else the time its sleep ends.
 const PREEMPTED: Int = -2;
+
+// The task yielded, so it is due again now.
+const YIELDED: Int = -3;
+
+// A task that yields until another's sleep ends is always due, so a world's time passes too once
+// this many tasks yielded since it last did, and by how much: the device's turn (core.md §4 *Device
+// turn*).
+const TURN: Int = 61;
+
+const TURN_NS: Int = 61_000;
 
 // The label (R-Device clause 14) a group's join's continuation carries while the table holds it,
 // `JOINING -% p` for process `p` (a world's own tasks are process 0): `finally` parks what is
@@ -372,8 +382,9 @@ fn release(q: &mut Buf<Sleeper>, behind: &mut Buf<Sleeper>, t: Int, busy: Bool) 
 // task, and `park` parks it under its key until a `wake` readies it;
 // `finally` parks what was readied under a key with the time it is due, then runs one due task
 // at a time, drawing from `Draw` which, when several are due at once, and moving the clock to
-// the earliest deadline when none is due: time passes only while every task waits. The
-// deadlines are `finally`'s own, not handler state: a `Buf` field that `sleep` pushes on plainly
+// the earliest deadline when none is due: time passes only while every task waits, or a little
+// once many yielded (`TURN`). The deadlines are
+// `finally`'s own, not handler state: a `Buf` field that `sleep` pushes on plainly
 // is `mut`, which makes the token, which tasks capture, not portable, and one behind a `Mutex`
 // (decision 1330) would put `Lock` in `world`'s row. So `sleep` hands its deadline over in
 // `wake` (`-1`: the task that ran last did not sleep), and the task that slept is the last one
@@ -423,7 +434,12 @@ handler World(
         self.stopped.store(true, SeqCst)
     }
     once fn yield_now() cont k {
-        if slot_group_cancelled(self.s) { cancel k } else { slot_push_ready(self.s, k) }
+        if slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            self.wake.store(YIELDED, SeqCst);
+            slot_push_ready(self.s, k)
+        }
     }
     once fn preempt() cont k {
         if slot_group_cancelled(self.s) {
@@ -481,6 +497,8 @@ handler World(
         let behind: Buf<Sleeper> = Buf::new();
         // Keys of readied sleepers of a cancelled scope, to be cancelled.
         let doomed: Buf<Waker> = Buf::new();
+        // How many tasks yielded since time last passed.
+        let yields = 0;
         loop {
             // What the last run readied, in order: the tasks it spawned, due now, then itself
             // when it slept, yielded or was preempted.
@@ -496,7 +514,14 @@ handler World(
                 if l <= ASLEEP { doomed.push(w) } else { q.push(Sleeper { w, at: t }) }
             };
             let at = self.wake.swap(-1, SeqCst);
-            if at != -1 {
+            if at == YIELDED {
+                yields +%= 1;
+                if yields == TURN {
+                    yields = 0;
+                    t +%= TURN_NS;
+                    self.now.store(t, SeqCst)
+                }
+            } else if at != -1 {
                 if let Some(e) = q.pop() {
                     if at == PREEMPTED { behind.push(e) } else { q.push(Sleeper { w: e.w, at }) }
                 }
@@ -558,7 +583,10 @@ handler World(
             };
             let r = Draw.pick(d.n);
             let Some(e) = take(&mut q, r) else { break };
-            self.now.store(e.at, SeqCst);
+            if e.at > t {
+                yields = 0;
+                self.now.store(e.at, SeqCst)
+            };
             self.others.store(d.n -% 1 +% behind.len().wrap::<Int>(), SeqCst);
             let _b = slot_wake(self.s, e.w);
             if slot_next(self.s) {
@@ -580,12 +608,12 @@ handler World(
 /// Runs `body` in a simulated world: the deterministic executor a test uses.
 ///
 /// `world(0, Draws::Seed(1), || { … })`: its clock starts at `start`, its draws come from
-/// `draws`, and the tasks it spawns run with it
-/// on one thread, in virtual time (time passes only while every task sleeps), until every one has
-/// finished; one seed is one schedule, and `Search` makes each pick among tasks due at once a
-/// `weir explore` choice. No task moves to another thread, so `body` may hold what is not
-/// portable; a task may capture the `Tasks` capability, the generator and what the body's literal
-/// captures. Panics if `body` did not finish (`stop()` cancelled it), or on a deadlock: nothing
+/// `draws`, and the tasks it spawns run with it on one thread, in virtual time, until every one
+/// has finished: time passes only while every task sleeps, and by a little once 61 yielded, so
+/// that one may yield until another's sleep ends. One seed is one schedule, and `Search` makes
+/// each pick among tasks due at once a `weir explore` choice. No task moves to another thread, so
+/// `body` may hold what is not portable; a task may capture the `Tasks` capability, the generator
+/// and what the body's literal captures. Panics if `body` did not finish (`stop()` cancelled it), or on a deadlock: nothing
 /// is due and a task waits on a key no task can wake (`--explain-path` names each). A
 /// [`std::task::Scope`]'s tasks are the world's: when its wait is parked on a task that waits on
 /// a key no task can wake, that task is cancelled first, alone, so the scope's exit goes on, and
@@ -681,8 +709,9 @@ pub effect Nodes : Net default portable migrates cross {
 // seed is one history under `Sampled`, and `weir explore` enumerates the histories under
 // `Searched`; a short count's size is `Draw.part`'s. `finally` draws when the next completion
 // is due once an op is enabled, then runs the earliest of a sleeper and that completion (the
-// sleeper on a tie): time passes only while every task waits. A preemption point is `World`'s,
-// but a preempted task waits `behind` until neither a task nor a completion is due at its time.
+// sleeper on a tie): time passes only while every task waits, or many yielded. A preemption point
+// is `World`'s, but a preempted task waits `behind` until neither a task nor a completion is due
+// at its time.
 // When tasks wait on the network with no sleeper and nothing enabled, or on keys no task can wake
 // with nothing in flight, the world is deadlocked: it cancels every op in flight, drains, cancels
 // every parked task, and sets `stuck`, on which `net_world` panics once the `with` has ended.
@@ -749,6 +778,7 @@ handler NetWorld(
         if slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
+            self.wake.store(YIELDED, SeqCst);
             slot_push_ready(self.s, k)
         }
     }
@@ -1018,6 +1048,8 @@ handler NetWorld(
         // be left (a task a cancelled task's cleanup spawned, that cleanup asleep): one more
         // round parks it and cancels it, and a round that readies nothing ends the world.
         let idle = false;
+        // How many tasks yielded since time last passed.
+        let yields = 0;
         loop {
             // What the last run readied, in order: the tasks it spawned, due now, then itself
             // when it slept, yielded or was preempted. A task of an ended process is set aside.
@@ -1037,7 +1069,14 @@ handler NetWorld(
             if idle && !readied { break };
             idle = false;
             let at = self.wake.swap(-1, SeqCst);
-            if at != -1 {
+            if at == YIELDED {
+                yields +%= 1;
+                if yields == TURN {
+                    yields = 0;
+                    t +%= TURN_NS;
+                    self.now.store(t, SeqCst)
+                }
+            } else if at != -1 {
                 if let Some(e) = q.pop() {
                     if at == PREEMPTED { behind.push(e) } else { q.push(Sleeper { w: e.w, at }) }
                 }
@@ -1173,7 +1212,10 @@ handler NetWorld(
                 // A sleeper is due no later than the next completion: time passes to its
                 // deadline and one of the tasks due then runs, the seed's pick.
                 if let Some(e) = take(&mut q, Draw.pick(d.n)) {
-                    self.now.store(e.at, SeqCst);
+                    if e.at > t {
+                        yields = 0;
+                        self.now.store(e.at, SeqCst)
+                    };
                     let n = if m > 0 && next <= e.at { m } else { 0 };
                     self.others.store(d.n -% 1 +% n +% behind.len().wrap::<Int>(), SeqCst);
                     let _b = slot_wake(self.s, e.w);
@@ -1182,7 +1224,10 @@ handler NetWorld(
                 // The next completion is due: time passes to it, an enabled op completes, the
                 // seed's pick, failed or short as the seed says, and the task it readies runs at
                 // once with its completion.
-                self.now.store(next, SeqCst);
+                if next > t {
+                    yields = 0;
+                    self.now.store(next, SeqCst)
+                };
                 let j = Draw.pick(m);
                 // The `j`th of those that may complete.
                 let r = j;
