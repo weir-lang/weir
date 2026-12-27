@@ -7,14 +7,16 @@ use ast::{BinOp, CapArg, Expr, Lane, NewExpr, NewInit, StructLitExpr, Ty as Writ
 use builtin::{Op};
 use check::builtin::{allocator};
 use check::cx::{Awaited, Cx, faulty};
-use check::decl::{Item, Param, Variant, count};
+use check::decl::{Item, Param, Variant};
 use check::closure::{passed};
 use check::droprow;
 use check::edge;
 use check::expr::{bare, expect_at, expr, line_of, unless_group};
 use check::bound::{instantiable};
+use check::carry;
 use check::fix::{has};
 use check::invariant;
+use check::origin;
 use check::formed::{formed};
 use check::owner::{unbranded};
 use check::prove;
@@ -30,7 +32,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use refuse::{Refuse};
-use table::{List};
+use table::{List, count};
 use token::{FloatTy, IntTy};
 
 // An integer literal of value `n`.
@@ -119,7 +121,16 @@ pub fn placed(cx: &mut Cx, e: &Expr, region: Option<Region>, want: Option<TyId>)
     Refuse,
 {
     if region.is_none() { return expr(cx, e, want) };
+    let formed = match bare(e) {
+        Expr::StructLit(_) => true,
+        Expr::Var(n) => variant_named(cx, n).is_some(),
+        Expr::Call(c) => variant_named(cx, &c.callee).is_some(),
+        _ => false,
+    };
+    if !formed { return expr(cx, e, want) };
     let at = replace(&mut cx.at, line_of(cx, e));
+    let from = origin::mark(cx);
+    let carried = carry::mark(cx);
     let t = match bare(e) {
         Expr::StructLit(s) => structure(cx, s, region, None),
         Expr::Var(n) => match variant_named(cx, n) {
@@ -144,6 +155,9 @@ pub fn placed(cx: &mut Cx, e: &Expr, region: Option<Region>, want: Option<TyId>)
         },
         _ => expr(cx, e, want),
     };
+    // What it is placed by is given one value, as by any other operand.
+    origin::made(cx, e, t, from);
+    carry::made(cx, e, t, carried);
     cx.at = at;
     t
 }

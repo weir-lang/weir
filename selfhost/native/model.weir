@@ -11,6 +11,7 @@ use std::id::{IdMap};
 use std::map::{HashMap};
 use native::mir::{Bin, Cast, FunId, Inst, Label, Lane, Mir, Reg, Rep, Rmw, Test, Trap, Un};
 use native::mir::{Val, bytes, lane, traded, truth};
+use machine::regs::{ones};
 
 pub struct Word(pub [u64; 8]): copy;
 
@@ -36,10 +37,6 @@ impl Word {
         let (w, by) = (usize::from(at / 64), u64::from(at % 64));
         self.0[w] = self.0[w] & !(ones(bits) << by) | (n & ones(bits)) << by
     }
-}
-
-pub fn ones(bits: u32) -> u64 {
-    if bits < 64 { (1 << bits) -% 1 } else { u64::MAX }
 }
 
 pub fn signed(n: u64, bits: u32) -> i64 with Panic {
@@ -95,6 +92,8 @@ pub struct World {
     pub free: u64,
     // What it told the runtime: a number, or of text the hash of its bytes.
     pub heard: Buf<u64>,
+    // Where the last of the globals ends.
+    past: u64,
     // The answers of `coin()`, the first the lowest bit.
     pub coins: u64,
     // The storage the runtime has left to give, and what it gave, a size each until it is back.
@@ -120,6 +119,7 @@ impl World {
             texts: Buf::new(),
             free: u64::from(FIRST),
             heard: Buf::new(),
+            past: 0,
             coins: 0,
             heap: (0, 0),
             given: HashMap::new(),
@@ -150,6 +150,7 @@ impl World {
                 w.write(to, bytes(h.rep).wrap::<u32>(), v.low())
             }
         }
+        w.past = w.free;
         let from = w.take(HEAP, 16);
         w.heap = (from, from + HEAP);
         w
@@ -210,10 +211,15 @@ impl World {
         for k in 0..n { self.write(to + k, 1, b) }
     }
 
-    // Whether the globals hold what `o`'s do, wherever this one's program wrote.
+    // Whether the globals hold what `o`'s do, wherever this one's program wrote. A pass that names
+    // functions adds texts, which are before the globals, so each is looked for where `o` has it.
     pub fn agrees(&self, o: &World) -> Bool with Panic {
-        for k in FIRST..usize::try_from(self.free).expect("a place") {
-            if self.said[k] && self.bytes[k] != o.bytes[k] { return false }
+        for n in 0..self.globals.len().min(o.globals.len()) {
+            let (at, to) = (self.globals[n], o.globals[n]);
+            let end = self.globals[..].get(n + 1).copied() ?? self.past;
+            for k in 0..end - at {
+                if let Some(b) = self.byte(at + k) && o.byte(to + k) != Some(b) { return false }
+            }
         }
         true
     }

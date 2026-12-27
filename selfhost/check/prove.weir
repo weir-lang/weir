@@ -8,7 +8,8 @@ use std::string::{String};
 use ast::{Block, CapArg, Expr, FactOp, Lane, Mutability};
 use builtin::{Arith, Op};
 use check::aim;
-use check::cx::{Bound, CapId, Code, Cx, LocalId, Source};
+use check::carry::{carries};
+use check::cx::{Bound, CapId, Code, Cx, LocalId, Self_, Source};
 use check::decl::{Fact, FactTerm, Fn, Item, Param};
 use check::expr::{bare, line_of};
 use check::entry::{ELEMENTS};
@@ -35,7 +36,7 @@ use check::value::{below, extent_of, length, local, number, place, range, ranged
 use check::value::{early, kept_early};
 use check::value::{settled, sum, tail, tested, type_of, writes, written};
 use elab::wide::{Wide, ZERO};
-use table::{List, Span, put, rows};
+use table::{List, Span, count, put, rows};
 
 // Whether some run takes the path: of one that none does all is true.
 fn is_judged(cx: &Cx) -> Bool {
@@ -328,6 +329,12 @@ fn first(e: &Expr) -> &Expr with Panic {
 
 // What the returned `e` holds of variant `v` (clause 5).
 fn held(cx: &mut Cx, e: &Expr, v: Name) -> Payload with Alloc, Panic {
+    if let Some(i) = carried(cx, e) {
+        let Pays(ps) = &cx.here.terms.carried[i].1 else { return Payload::Unread };
+        let ps = ps.clone();
+        ps.retain(|p| p.variant == v);
+        return kept_of(ps)
+    };
     match bare(e) {
         Expr::Call(c) => {
             let n = cx.names.of(c.callee.as_bytes());
@@ -391,6 +398,18 @@ fn reached(cx: &mut Cx, e: &Expr, path: Span<Name>, k: usize, long: Bool) -> Rea
     Alloc,
     Panic,
 {
+    if let Some(i) = carried(cx, e) {
+        return match &cx.here.terms.carried[i].1 {
+            Integer(v) if k == path.count() => v.clone(),
+            Long(v) if long => v.clone(),
+            Parts(ps) => {
+                let names = rows(&cx.prog.names, path);
+                let p = ps.iter().find(|p| rows(&cx.prog.names, p.path) == &names[k..]);
+                p.map(|p| Read::Exactly(p.is)) ?? Read::Within(Bounds::none())
+            },
+            _ => Read::Within(Bounds::none()),
+        }
+    };
     if k == path.count() { return read(cx, e) };
     if long && k + 1 == path.count() { return length(cx, e) };
     if let Expr::StructLit(s) = bare(e) {
@@ -883,11 +902,14 @@ fn names(v: Value, x: Term) -> Bool {
 
 // The place `p` was assigned `v`.
 pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
-    let Some(at) = place(cx, p) else { return };
+    let to = aim::aims(cx, v);
+    let Some(at) = place(cx, p) else {
+        stores(cx, v);
+        return aim::puts(cx, p, &to)
+    };
     let l = at.root;
     let w = wrote(&at);
     cx.here.terms.wrote.push(w);
-    let to = aim::aims(cx, v);
     if bare(p) is Expr::Var(_) {
         // An assignment takes the length of a view that it makes, and of no other, and no payload's facts.
         let makes = bare(v) is Expr::Call(_) | Expr::Block(_);
@@ -941,7 +963,10 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
 // An `&mut` of the place `p` is kept: from here on no fact names its local, nor for now a field read
 // through the borrow that is (clause 10).
 pub fn lends(cx: &mut Cx, p: &Expr) with Alloc, Panic {
-    let Some(at) = place(cx, p) else { return };
+    if let Some(at) = place(cx, p) { lends_at(cx, at) }
+}
+
+fn lends_at(cx: &mut Cx, at: Place) with Alloc, Panic {
     cx.here.flow.truths.unpays(at.root);
     // A closure around it writes it where it runs.
     let w = wrote(&at);
@@ -960,13 +985,19 @@ pub fn lends(cx: &mut Cx, p: &Expr) with Alloc, Panic {
 
 // A built-in was handed `args`, whose `&mut`s no signature says it gives back.
 pub fn hands_built(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
-    for a in args { stores(cx, a) }
+    for a in args {
+        stores(cx, a);
+        if bare(a) is Expr::Borrow(_, _) { continue };
+        let Some(p) = place(cx, a) else { continue };
+        // An `&mut` that a place holds is as good as `&mut` of what it points to.
+        if cx.ty(p.ty) is Ty::Borrow(Mutability::Mut, _) && p.past(cx) { lends_at(cx, p) }
+    }
 }
 
 // The instance `c` was given `args`, and holds what they lend until its `with` ends.
 pub fn installs(cx: &mut Cx, c: CapId, args: &[Expr]) with Alloc, Panic {
     let to: Buf<Aim> = Buf::new();
-    for a in args { to.extend_from_slice(&aim::aims(cx, a)) };
+    for a in args { to.extend_from_slice(&aim::within(cx, a)) };
     aim::installs(cx, c, &to)
 }
 
@@ -1068,9 +1099,66 @@ fn is_unknown(cx: &mut Cx, a: &Expr, t: TyId) -> Bool with Alloc, Panic {
     }
 }
 
+// Code was given the value `a`, of type `t`, which writes by each `&mut` in it as it likes: of one that is
+// an `&mut`, what it writes is told.
+fn hands_value(cx: &mut Cx, a: &Expr, t: TyId) with Alloc, Panic {
+    if !(cx.ty(t) is Ty::Borrow(_, _)) && cx.has_mut(t) { aim::hands(cx, a) }
+}
+
 // Code that was not followed wrote behind a handle: a closure around it does so where it runs.
 fn unseen(cx: &mut Cx) with Alloc, Panic {
     notes(cx, Wrote::Behind(None))
+}
+
+// A value of type `t` was left to nothing, which releases what it owns by a clause of its allocator's: of
+// which handler that is is not followed.
+pub fn releases(cx: &mut Cx, t: TyId) with Alloc, Panic {
+    if cx.owns(t).any(Owns::RELEASED) { frees(cx) }
+}
+
+// Code was handed a value of type `t`: it may release or draw from an owner that this is, holds or borrows,
+// by a clause of its allocator's (R-Owner clause 9).
+fn brings(cx: &mut Cx, t: TyId) with Alloc, Panic {
+    if carries(cx, t).held { frees(cx) }
+}
+
+// Whether the code was handed an owner, whose allocator it may not see.
+fn is_given_owner(cx: &mut Cx) -> Bool with Alloc, Panic {
+    for i in 0..cx.here.trace.params.len() {
+        let t = cx.local_of(cx.here.trace.params[i]).ty;
+        if carries(cx, t).held { return true }
+    };
+    let fields = match cx.here.self_ {
+        State(h, _) => cx.prog.handler(h).fields,
+        _ => Span::none(),
+    };
+    for i in 0..fields.count() {
+        let t = rows(&cx.prog.params, fields)[i].ty;
+        if carries(cx, t).held { return true }
+    };
+    for i in 0..cx.here.fields.len() {
+        let t = cx.local_of(cx.here.fields[i].1).ty;
+        if carries(cx, t).held { return true }
+    };
+    false
+}
+
+pub fn frees(cx: &mut Cx) with Alloc, Panic {
+    if is_given_owner(cx) { return unseen(cx) };
+    for i in 0u32..count(cx.caps.len()) {
+        let c = CapId(i);
+        if !(cx.cap_of(c).from is Source::Installed(_)) { continue };
+        if crosses(cx, c, 0) || writes_behind(cx, c, 0) { return unseen(cx) }
+    }
+}
+
+// The same on a path that knew `t`.
+pub fn frees_from(cx: &mut Cx, t: &mut Truths) with Alloc, Panic {
+    let wrote = cx.here.terms.wrote.len();
+    swap(&mut cx.here.flow.truths, t);
+    frees(cx);
+    swap(&mut cx.here.flow.truths, t);
+    cx.here.terms.wrote.truncate(wrote)
 }
 
 // Whether code of the handler of `c` may write behind one of its type parameters storage that a field
@@ -1137,8 +1225,12 @@ pub fn calls(cx: &mut Cx, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
         if !(cx.ty(t) is Ty::Borrow(Mutability::Mut, _)) { continue };
         if let Some(p) = lent(cx, a, None) { ran_on(cx, &p) }
     };
+    for &t in ts { brings(cx, t) };
     let unknown = false;
-    for a in args, &t in ts { unknown |= is_unknown(cx, a, t) };
+    for a in args, &t in ts {
+        unknown |= is_unknown(cx, a, t);
+        hands_value(cx, a, t)
+    };
     if unknown { hidden(cx) };
     codes_run(cx, args)
 }
@@ -1160,8 +1252,7 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
             let w = rows(&cx.here.terms.closed, ws)[k];
             match w {
                 Wrote::Under(_, _) => repeats(cx, w),
-                Wrote::Behind(_) | Wrote::Made => behind = true,
-                Wrote::Hidden => (),
+                Wrote::Behind(_) | Wrote::Made | Wrote::Hidden => behind = true,
             }
         }
     };
@@ -1170,7 +1261,7 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
 
 // `&mut p` was taken: a closure or a `par` around it lends `p` where it is made (clause 11).
 pub fn touches(cx: &mut Cx, p: &Expr) with Alloc, Panic {
-    let Some(at) = place(cx, p) else { return };
+    let Some(at) = place(cx, p) else { return aim::opens(cx, p) };
     let w = wrote(&at);
     cx.here.terms.wrote.push(w)
 }
@@ -1265,6 +1356,12 @@ pub fn makes(cx: &Cx) -> Made with Alloc {
     }
 }
 
+// No fact holds where the body of a closure starts: code after the literal may change what it captures
+// before it runs, or runs again.
+pub fn alone(cx: &mut Cx) with Alloc, Panic {
+    cx.here.flow.truths.forget_all()
+}
+
 // Leaves the body of a `par`, which ran.
 pub fn forked(cx: &mut Cx, m: Made) with Alloc, Panic {
     for i in leaves(cx, m)..cx.here.terms.wrote.len() {
@@ -1284,8 +1381,7 @@ pub fn made(cx: &mut Cx, m: Made) with Alloc, Panic {
         let w = rows(&cx.here.terms.closed, ws)[i];
         match w {
             Wrote::Under(_, _) => repeats(cx, w),
-            Wrote::Behind(_) | Wrote::Made => cx.here.terms.wrote.push(Wrote::Made),
-            Wrote::Hidden => (),
+            _ => cx.here.terms.wrote.push(Wrote::Made),
         }
     };
     cx.here.terms.made = ws;
@@ -1296,7 +1392,9 @@ pub fn made(cx: &mut Cx, m: Made) with Alloc, Panic {
 fn leaves(cx: &mut Cx, m: Made) -> usize with Alloc, Panic {
     let Made { truths, wrote, locals, literals } = m;
     cx.here.terms.literals.truncate(literals);
-    cx.here.flow.truths = truths;
+    // What it stores in `self` it may store from here on.
+    let body = replace(&mut cx.here.flow.truths, truths);
+    cx.here.flow.truths.stored(&body);
     for i in wrote..cx.here.terms.wrote.len() {
         if let Wrote::Under(l, _) = cx.here.terms.wrote[i] && usize::from(l.0) < locals {
             unsettles(cx, l)
@@ -1319,13 +1417,17 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
         };
         if let Some(p) = lent(cx, &args[k], w.field) { ran_on(cx, &p) }
     };
+    for &t in ts { brings(cx, t) };
     let seen = hands::seen(cx, f);
     let unknown = false;
     for a in args, &t in ts, i in 0usize.. {
         if f.params.count() <= i { break };
         let p = rows(&cx.prog.params, f.params)[i].ty;
         // Only the callee's own code sees one it declares at its type parameters alone.
-        if !hands::is_opaque(cx, p, &seen) { unknown |= is_unknown(cx, a, t) }
+        if !hands::is_opaque(cx, p, &seen) {
+            unknown |= is_unknown(cx, a, t);
+            hands_value(cx, a, t)
+        }
     };
     if unknown { hidden(cx) };
     codes_run(cx, args);
@@ -1345,7 +1447,7 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
 
 // A `match` takes an `&mut` of the place `p`, which its arms may write by what they bind.
 pub fn opens(cx: &mut Cx, p: &Expr) with Alloc, Panic {
-    if let Some(at) = place(cx, p) { ran_on(cx, &at) }
+    if let Some(at) = place(cx, p) { ran_on(cx, &at) } else { aim::opens(cx, p) }
 }
 
 // Code that was lent `p` wrote it.
@@ -1369,14 +1471,18 @@ fn serves(cx: &Cx, f: Fn, t: TyId) -> Bool with Panic {
 }
 
 // Whether the result of `f` may hold the `&mut` it is given: it holds a borrow, and is not one of the
-// elements of a struct whose storage is raw, which no fact names.
+// elements of a struct whose storage is raw, which no fact names, but one of that struct itself may be.
 fn keeps(cx: &mut Cx, f: Fn) -> Bool with Alloc, Panic {
     if !unowned::borrows(cx, f.ret) { return false };
     let one = cx.ty(f.ret) is Ty::Borrow(_, _);
     for p in rows(&cx.prog.params, f.params) {
         let Ty::Borrow(Mutability::Mut, t) = cx.ty(p.ty) else { continue };
         let raw = if let Ty::Named(d, _, _) = cx.ty(t) {
-            cx.prog.fields(d).iter().any(|q| cx.ty(q.ty) is Ty::Ptr(_, _))
+            let same = match cx.types.pointee(f.ret).map(|u| cx.ty(u)) {
+                Some(Ty::Named(e, _, _)) => e == d,
+                _ => false,
+            };
+            !same && cx.prog.fields(d).iter().any(|q| cx.ty(q.ty) is Ty::Ptr(_, _))
         } else {
             false
         };

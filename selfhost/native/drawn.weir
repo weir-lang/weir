@@ -1081,6 +1081,66 @@ fn outermost(m: &mut Mir, f: FunId, split: Bool) with Alloc, Panic {
     m.finish()
 }
 
+// Says where a switch of `r` on numbers with gaps goes, for each of its cases, for what is beside each and
+// for the ends: a few of the numbers around 63, 64 and 127, of the largest and of any, each to one of
+// `ways` labels, runs of them to one.
+pub fn gaps(r: Rep, ways: u64) -> Mir with Random, Alloc {alloc: tail}, Panic {
+    let top = match r {
+        Rep::I8 => 0xFF,
+        Rep::I16 => 0xFFFF,
+        Rep::I32 => 0xFFFF_FFFF,
+        _ => u64::MAX,
+    };
+    let row: Buf<(u64, u64)> = Buf::new();
+    for _ in 0..1 + below(7) {
+        let base = [
+            below(8),
+            40 + below(20),
+            61 + below(6),
+            125 + below(5),
+            top - below(3),
+            next_u64() & top,
+        ];
+        let value = base[usize::try_from(below(6)).expect("a kind")];
+        let to = below(ways.max(1));
+        for k in 0..1 + below(3) {
+            let v = value +% k & top;
+            if !row.iter().any(|x| x.0 == v) { row.push((v, to)) }
+        }
+    };
+    let probes: Buf<u64> = Buf::from_slice(&[0, 1, 62, 63, 64, 65, 127, 128, top - 1, top]);
+    for x in &row { for d in [0u64, 1, u64::MAX, 64, 0 -% 64u64] { probes.push(x.0 +% d & top) } };
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let g = Val::Global(global(8, 8));
+        for &p in &probes {
+            let to: Buf<Label> = Buf::new();
+            for _ in 0..ways { to.push(label()) };
+            let (other, on) = (label(), label());
+            let cases: Buf<Case> = Buf::new();
+            for x in &row {
+                cases.push(Case { value: x.0, to: to[usize::try_from(x.1).expect("a label")] })
+            };
+            put(Inst::Store(I64, Val::Bits(p), g, 8));
+            switch(r, load(r, g, 1), &cases, other);
+            for l in &to, k in 0u64.. {
+                put(Inst::Label(*l));
+                runtime(Rt::OutUint, &[Val::Bits(k)], None);
+                put(Inst::Jump(on))
+            };
+            put(Inst::Label(other));
+            runtime(Rt::OutUint, &[Val::Bits(99)], None);
+            put(Inst::Jump(on));
+            put(Inst::Label(on))
+        };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    m
+}
+
 // A program of one function whose `count` blocks go to each other as chance has it, into the middle
 // of a loop too, as code that `native::step` split does. Each says that it ran and goes on by what
 // a variable holds, for a few hundred turns. Where `crowd` is not 0 few say so, so few call, and
@@ -1142,6 +1202,156 @@ pub fn knot(count: usize, crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc:
         put(Inst::Label(out));
         runtime(Rt::OutUint, &[load(I64, Val::Slot(word), 8)], None);
         for &v in &all { runtime(Rt::OutUint, &[v], None) };
+        put(Inst::Return(Val::Null, None))
+    };
+    m.finish();
+    (m, FunId(0))
+}
+
+// Loops one after another with nothing between them, over `crowd` variables: what ends one, a branch, a
+// switch or a word that says whether something unwinds, is the instruction before the next one's first,
+// and is by a truth, a number or a word that the next reads too. So where one loop's registers end and
+// the other's begin is asked of an instruction that reads.
+pub fn chain(crowd: u64) -> (Mir, FunId) with Random, Alloc {alloc: tail}, Panic {
+    let m = Mir::new();
+    m.start(b"f", &[], None);
+    {
+        with Build(&mut m);
+        let far = Val::Global(global(8, 8));
+        let left = Val::Slot(slot(8, 8));
+        put(Inst::Store(I64, Val::Bits(40), left, 8));
+        let vars: Buf<Val> = Buf::new();
+        for _ in 0..crowd {
+            let v = Val::Slot(slot(8, 8));
+            put(Inst::Store(I64, Val::Bits(below(6)), v, 8));
+            vars.push(v)
+        };
+        // Each is as often on the frame as the numbers are.
+        let truths: Buf<Val> = Buf::new();
+        for _ in 0..below(6) + 1 {
+            let t = Val::Slot(slot(1, 1));
+            put(Inst::Store(I1, Val::Bits(below(2)), t, 1));
+            truths.push(t)
+        };
+        // Null or not.
+        let word = Val::Slot(slot(8, 8));
+        put(Inst::Store(Rep::Ptr, Val::Null, word, 8));
+        // A few are read and written most.
+        let hot = |at: u64| if chance(0.7) {
+            vars[(at +% below(3)).wrap::<usize>() % vars.len()]
+        } else {
+            of(&vars)
+        };
+        let ask = |at: u64| {
+            let (x, y) = (load(I64, hot(at), 8), load(I64, hot(at), 8));
+            test(of(&[Test::LtU, Test::Eq, Test::LtS, Test::Ne]), I64, x, y)
+        };
+        let out = label();
+        let count = below(3) + 2;
+        // What the loops before ended by. All of a loop comes from the end of the last alone.
+        let (asked, nums, words): (
+            Buf<Val>,
+            Buf<Val>,
+            Buf<Val>,
+        ) = (Buf::new(), Buf::new(), Buf::new());
+        let next = label();
+        put(Inst::Jump(next));
+        for _ in 0..count {
+            let at = below(crowd.max(1));
+            let truth = of(&truths);
+            let top = next;
+            next = label();
+            put(Inst::Label(top));
+            let n = bin(Bin::Sub, I64, load(I64, left, 8), Val::Bits(1));
+            put(Inst::Store(I64, n, left, 8));
+            let first = chance(0.7);
+            if first {
+                let on = label();
+                put(Inst::Branch(test(Test::LeS, I64, n, Val::Bits(0)), out, on));
+                put(Inst::Label(on))
+            };
+            for _ in 0..below(9) + 1 {
+                match below(8) {
+                    0 | 1 | 2 => {
+                        let o = of(&[Bin::Add, Bin::Xor, Bin::Mul]);
+                        let v = bin(o, I64, load(I64, hot(at), 8), load(I64, hot(at), 8));
+                        put(Inst::Store(I64, v, hot(at), 8))
+                    },
+                    3 => put(Inst::Store(I1, ask(at), of(&truths), 1)),
+                    4 | 5 => {
+                        // More on one way, by a truth that is there already.
+                        let (yes, on) = (label(), label());
+                        let t = if chance(0.7) { choose(&asked).copied() } else { None };
+                        put(Inst::Branch(t ?? load(I1, of(&truths), 1), yes, on));
+                        put(Inst::Label(yes));
+                        let v = hot(at);
+                        let more = if coin() { choose(&nums).copied() } else { None };
+                        let sum = bin(Bin::Add, I64, load(I64, v, 8), more ?? Val::Bits(1));
+                        put(Inst::Store(I64, sum, v, 8));
+                        put(Inst::Jump(on));
+                        put(Inst::Label(on))
+                    },
+                    6 => {
+                        let v = select(Rep::Ptr, load(I1, of(&truths), 1), far, Val::Null);
+                        put(Inst::Store(Rep::Ptr, v, word, 8))
+                    },
+                    _ => {
+                        let w = if chance(0.7) { choose(&words).copied() } else { None };
+                        let v = test(Test::Eq, Rep::Ptr, w ?? load(Rep::Ptr, word, 8), Val::Null);
+                        put(Inst::Store(I1, v, of(&truths), 1))
+                    },
+                }
+            };
+            if !first {
+                let more = label();
+                put(Inst::Branch(test(Test::LtS, I64, Val::Bits(0), n), more, out));
+                put(Inst::Label(more))
+            };
+            let back = if chance(0.9) { top } else { out };
+            match below(5) {
+                0 | 1 => {
+                    let c = load(I1, truth, 1);
+                    asked.push(c);
+                    if coin() {
+                        put(Inst::Branch(c, back, next))
+                    } else {
+                        put(Inst::Branch(c, next, back))
+                    }
+                },
+                2 => {
+                    let c = ask(at);
+                    put(Inst::Store(I1, c, truth, 1));
+                    asked.push(c);
+                    put(Inst::Branch(c, back, next))
+                },
+                3 => {
+                    let w = load(Rep::Ptr, word, 8);
+                    words.push(w);
+                    if coin() {
+                        put(Inst::Unwinds(w, back, next))
+                    } else {
+                        put(Inst::Unwinds(w, next, back))
+                    }
+                },
+                _ => {
+                    let cases: Buf<Case> = Buf::new();
+                    for value in 0..below(6) + 1 {
+                        cases.push(Case { value, to: if coin() { back } else { next } })
+                    };
+                    let v = load(I64, hot(at), 8);
+                    nums.push(v);
+                    switch(I64, v, &cases, if coin() { back } else { next })
+                },
+            }
+        };
+        put(Inst::Label(next));
+        put(Inst::Jump(out));
+        put(Inst::Label(out));
+        for &v in &vars { runtime(Rt::OutUint, &[load(I64, v, 8)], None) };
+        for &t in &truths {
+            runtime(Rt::OutUint, &[cast(Cast::ExtU, I1, I64, load(I1, t, 1))], None)
+        };
+        runtime(Rt::OutUint, &[load(I64, left, 8)], None);
         put(Inst::Return(Val::Null, None))
     };
     m.finish();

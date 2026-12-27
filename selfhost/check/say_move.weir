@@ -4,7 +4,7 @@ use std::buf::{Buf};
 use std::string::{String, joined};
 use ast::{BoundAttr, BoundOptIn};
 use check::cx::{Cx};
-use check::decl::{HandlerId, count};
+use check::decl::{HandlerId};
 use check::moves::{Hold, Keeper, Point, Runs, Usage, Whose};
 use check::report::{Narrow, Told, told};
 use check::row::{By, Did, Follow, Unit_};
@@ -17,7 +17,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use print_ty::{In};
-use table::{rows};
+use table::{count, rows};
 
 // What a point suspends under, each by name: a `strict` handler, another whose clauses move the task,
 // and a parameter whose bound admits one, with whether it says so.
@@ -162,6 +162,37 @@ pub fn narrows(cx: &Cx, f: &Follow, u: usize, of: &[(u32, Bool)]) -> Option<Narr
             bound: String::from_fmt(&In(&d.bound)),
             function: show::text(cx, g.name),
             leaves: g.public,
+        })
+    };
+    None
+}
+
+// The bound that keeps the executor `b` of the tasks that `pub` unit `u` hands over from admitting a
+// handler that starts one on another thread, which its effect's default does.
+pub fn stays_put(cx: &Cx, f: &Follow, u: usize, b: By, op: Name) -> Option<Narrow> with
+    Alloc,
+    Panic,
+{
+    let Unit_::Fn(g) = f.units[u].is else { return None };
+    let g = cx.prog.fun(g);
+    if !g.public { return None };
+    for &b in &f.executors(cx, u, b, op) {
+        let By::Param(i) = b else { continue };
+        let c = rows(&cx.prog.caps, g.caps)[i];
+        let effect = c.ty?.effect;
+        let d = show::cap_decl(cx, c)?;
+        let b = &mut d.bound;
+        if !b.opt_in.iter().any(|o| *o is BoundOptIn::Cross) { continue };
+        b.opt_in.retain(|o| !(*o is BoundOptIn::Cross));
+        if !b.attrs.contains(&BoundAttr::Local) { b.attrs.push(BoundAttr::Local) };
+        return Some(Narrow {
+            of: i,
+            effect,
+            line: c.line,
+            bound: String::from_fmt(&In(&d.bound)),
+            function: show::text(cx, g.name),
+            leaves: true,
+            crosses: true,
         })
     };
     None

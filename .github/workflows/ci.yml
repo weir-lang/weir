@@ -203,6 +203,58 @@ jobs:
       # No test run: Windows has no runtime for `weir build` (README.md "Install").
       - run: cargo +stable check --locked --target ${{ matrix.target }}
 
+  # The A64 backend and runtime of selfhost/ on a machine and not under qemu: x86-64 makes the
+  # self-hosted `weir`, then with it an aarch64 one and the test programs, each beside what the
+  # interpreter says of it; the ARM machine runs them, those with threads a hundred times each
+  # (memory order shows on it alone), and the aarch64 `weir` makes itself again, which must be the
+  # file x86-64 made.
+  arm64-made:
+    name: aarch64 programs, made on x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: ./.github/actions/clang
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: .github/monitor.sh just bootstrap rust
+      - name: weir and the programs for aarch64
+        run: |
+          mkdir -p arm64
+          WEIR_COMMIT=$(git rev-parse --short=12 HEAD) WEIR_ROOT=$PWD target/selfhost/weir build --unchecked -O \
+            --target aarch64-linux selfhost/weir.weir -o arm64/weir
+          python3 scripts/arm64.py make --weir target/selfhost/weir --oracle target/release/weir --out arm64/programs --sample 4
+          tar -czf arm64.tar.gz arm64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: arm64
+          path: arm64.tar.gz
+          retention-days: 3
+
+  arm64:
+    name: aarch64 programs, run on aarch64
+    needs: arm64-made
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: arm64
+      - run: tar -xzf arm64.tar.gz
+      - name: the programs
+        run: python3 scripts/arm64.py run arm64/programs --times 100
+      - name: weir makes itself
+        if: always()
+        run: |
+          WEIR_COMMIT=$(git rev-parse --short=12 HEAD) SEED_KEEP=1 .github/monitor.sh scripts/seed.sh arm64/weir
+          cmp arm64/weir target/seed/work/weir2
+
   model:
     name: Lean model (just model)
     runs-on: ubuntu-24.04

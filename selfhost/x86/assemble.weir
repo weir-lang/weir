@@ -8,7 +8,7 @@ use std::cmp::{min};
 use std::id::{BitSet, IdMap};
 use std::slice::{copy_within};
 use std::wire::{put_u64_le};
-use machine::object::{Code, FUNCTION, Kind, Mark, Reloc, Sym, aligned};
+use machine::object::{Code, FUNCTION, Kind, LINE, Mark, Reloc, Sym, aligned};
 use machine::walk::{Held, NOTHING};
 use table::{Span, put, rows};
 use x86::encode::{Hole, encode};
@@ -20,8 +20,11 @@ use x86::wire::{CALL, NEAR, OWN, WORD};
 const TABLE: usize = 4;
 const LOOP: usize = FUNCTION;
 
-// How far a jump of one byte goes, less what the bytes before a table or a loop may come to be more.
-const REACH: i64 = 127 - 15;
+// How far a jump of one byte goes.
+const REACH: i64 = 127;
+
+// How far a loop's code is looked through for its end: the 48 instructions of the longest there is.
+const LONGEST: usize = 400;
 
 // What a function's code may be moved by: a jump written with four bytes that one may do for, or the
 // bytes before a table or a loop.
@@ -40,6 +43,19 @@ struct Aside: forget copy {
     from: usize,
     to: usize,
     before: usize,
+}
+
+// Where a part of the code goes: what was at `from` is at `to`; and whether that is aside.
+struct Shift: forget copy {
+    away: Bool,
+    from: usize,
+    to: usize,
+}
+
+impl Shift {
+    fn of(self, at: usize) -> usize with Panic {
+        self.to + (at - self.from)
+    }
 }
 
 // One of these, what follows it from `end` on, and by how much that moves down.
@@ -68,6 +84,8 @@ pub struct Writer {
     away: BitSet<Mark>,
     // By how much what follows moves from each place on, where it moves.
     moves: Buf<(usize, i64)>,
+    // Whether the function has a table, or a loop to be put where it takes few lines.
+    even: Bool,
 }
 
 fn to_i64(n: usize) -> i64 {
@@ -94,6 +112,7 @@ impl Writer {
             aside: false,
             away: BitSet::new(),
             moves: Buf::new(),
+            even: false,
         }
     }
 
@@ -107,6 +126,7 @@ impl Writer {
         self.asides.clear();
         self.aside = false;
         self.away.clear();
+        self.even = false;
         self.held = NOTHING;
         self.avx = avx;
         self.code.begin(s, marks)
@@ -159,28 +179,43 @@ impl Writer {
         };
         self.code.text.truncate(to);
         self.code.text.extend_from_slice(&past);
-        // What is written of it goes along, in the order it now has.
-        let (turns, holes) = (Buf::new(), Buf::new());
-        for away in [false, true] {
-            for &t in &self.turns {
-                if self.is_away(t.end - 1) != away { continue };
-                let step = match t.step {
-                    Step::Table { from, rows } => Step::Table {
-                        from: self.goes(from, away, to),
-                        rows,
-                    },
-                    Step::Loop { from } => Step::Loop { from: self.goes(from, away, to) },
-                    s => s,
-                };
-                turns.push(Turn { step, end: self.goes(t.end, away, to) })
-            }
-            for &h in &self.holes {
-                if self.is_away(h.at) != away { continue };
-                holes.push(Hole { at: self.goes(h.at, away, to), ..h })
+        // What is written of it goes along, in the order it now has: what stays, then what does not.
+        let past: Buf<Turn> = Buf::new();
+        let (k, stay) = (0usize, 0usize);
+        for n in 0..self.turns.len() {
+            let t = self.turns[n];
+            let by = self.shift(&mut k, t.end, to);
+            let step = match t.step {
+                Step::Table { from, rows } => Step::Table { from: by.of(from), rows },
+                Step::Loop { from } => Step::Loop { from: by.of(from) },
+                s => s,
+            };
+            let t = Turn { step, end: by.of(t.end) };
+            if by.away {
+                past.push(t)
+            } else {
+                self.turns[stay] = t;
+                stay += 1
             }
         };
-        self.turns = turns;
-        self.holes = holes;
+        self.turns.truncate(stay);
+        self.turns.extend_from_slice(&past);
+        let past: Buf<Hole> = Buf::new();
+        k = 0;
+        stay = 0;
+        for n in 0..self.holes.len() {
+            let h = self.holes[n];
+            let by = self.shift(&mut k, h.at + 1, to);
+            let h = Hole { at: by.of(h.at), ..h };
+            if by.away {
+                past.push(h)
+            } else {
+                self.holes[stay] = h;
+                stay += 1
+            }
+        };
+        self.holes.truncate(stay);
+        self.holes.extend_from_slice(&past);
         let marks: Buf<Mark> = Buf::new();
         for (m, _) in self.before.iter() { marks.push(m) };
         for &m in &marks {
@@ -190,10 +225,17 @@ impl Writer {
         }
     }
 
-    // Whether the byte written at `at` stands aside.
-    fn is_away(&self, at: usize) -> Bool with Panic {
-        let k = self.asides.partition_point(|a| a.from <= at);
-        k != 0 && at < self.asides[k - 1].to
+    // Where what ends at `end` goes, code from `past` on being what stands aside. `k` counts the
+    // asides that are over before it, and is to be asked for ends in their order.
+    fn shift(&self, k: &mut usize, end: usize, past: usize) -> Shift with Panic {
+        while *k < self.asides.len() && self.asides[*k].to < end { *k += 1 };
+        if *k < self.asides.len() {
+            let a = self.asides[*k];
+            if a.from < end { return Shift { away: true, from: a.from, to: past + a.before } };
+            return Shift { away: false, from: a.before, to: 0 }
+        };
+        let a = self.asides[*k - 1];
+        Shift { away: false, from: a.before + (a.to - a.from), to: 0 }
     }
 
     // Where what was at `at` is, `away` or not, with all of that from `past` on.
@@ -226,7 +268,7 @@ impl Writer {
                 let t = self.turns[k];
                 let Step::Jump { to, len, short: false } = t.step else { continue };
                 let d = to_i64(self.bound(to)) - to_i64(t.end - t.by);
-                if -REACH <= d <= REACH {
+                if -REACH <= d <= REACH && (!self.even || self.reaches(k, to, d)) {
                     self.turns[k].step = Step::Jump { to, len, short: true };
                     more = true
                 }
@@ -238,17 +280,69 @@ impl Writer {
         any
     }
 
+    // Whether jump `k`, `d` bytes from `to`, stays near whatever the bytes before the loops and tables
+    // between come to be.
+    fn reaches(&self, k: usize, to: Mark, d: i64) -> Bool with Panic {
+        let n = usize::from(*self.before.get(to).expect("a jump to a place never bound"));
+        let (from, to) = if n <= k { (n, k) } else { (k, n) };
+        let more = 0i64;
+        for t in &self.turns[from..to] {
+            more += match t.step {
+                Step::Jump { .. } => 0,
+                Step::Table { .. } => to_i64(TABLE - 1),
+                Step::Loop { .. } => to_i64(LINE - 1),
+            }
+        };
+        d.abs() + more <= REACH
+    }
+
+    // Where the loop whose first bytes, those before it, are turn `k` is best put, from `at` on: as
+    // soon as what it goes round takes no more lines than it must, if it can. The processor reads a
+    // line at a time, and one more in each turn is up to a quarter of its time.
+    fn best(&self, k: usize, at: usize) -> usize with Panic {
+        let head = self.turns[k].end;
+        // How much shorter the code from there is by its short jumps, up to each.
+        let less = 0usize;
+        // What the jumps back in it go to first, and the end of the last of them.
+        let (first, end) = (usize::MAX, 0usize);
+        for t in &self.turns[k + 1..] {
+            let Step::Jump { to, len, short } = t.step else { break };
+            if head + LONGEST < t.end { break };
+            let to = self.code.bound(to);
+            if short { less += len - 2 };
+            if head <= to < t.end {
+                first = min(first, to);
+                end = t.end - head - less
+            }
+        };
+        let at = aligned(at, LOOP);
+        if end == 0 { return at };
+        // What only the first turn runs is before that, and has no jump but one.
+        let skipped = first - head;
+        for t in &self.turns[k + 1..] {
+            if first < t.end { break };
+            if let Step::Jump { len, short: true, .. } = t.step { skipped -= len - 2 }
+        };
+        let least = (end - skipped - 1) / LINE;
+        for more in [0usize, LOOP, 2 * LOOP, 3 * LOOP] {
+            let to = at + more;
+            if (to + end - 1) / LINE - (to + skipped) / LINE == least { return to }
+        };
+        at
+    }
+
     // Finds by how much what follows each jump and each table's start moves.
     fn plan(&mut self) with Panic {
         let by = 0usize;
-        for t in &mut self.turns {
+        for k in 0..self.turns.len() {
+            let t = self.turns[k];
             match t.step {
                 Step::Jump { len, short: true, .. } => by += len - 2,
                 Step::Jump { .. } => (),
                 Step::Table { from, .. } => by = t.end - aligned(from - by, TABLE),
-                Step::Loop { from } => by = t.end - aligned(from - by, LOOP),
+                Step::Loop { from } => by = t.end - self.best(k, from - by),
             };
-            t.by = by
+            self.turns[k].by = by
         }
     }
 
@@ -327,7 +421,7 @@ impl Writer {
             let Twice(a, b) = h.to else { continue };
             if own.iter().any(|c| c.0 == a && c.1 == b) { continue };
             self.code.text.resize(aligned(self.code.text.len(), 16), 0xCC);
-            self.code.steady();
+            self.code.steady(FUNCTION);
             own.push((a, b, self.code.text.len()));
             for n in [a, b, a, b] { put_u64_le(&mut self.code.text, n) }
         };
@@ -420,9 +514,10 @@ pub handler Assemble(mut to: &mut Writer) for Asm with Alloc, Panic {
     fn head() {
         let w = &mut *self.to;
         let from = w.code.text.len();
-        w.code.steady();
-        w.code.text.resize(from + LOOP - 1, 0x90);
-        w.turns.push(Turn { step: Step::Loop { from }, end: from + LOOP - 1 })
+        w.code.steady(LINE);
+        w.even = true;
+        w.code.text.resize(from + LINE - 1, 0x90);
+        w.turns.push(Turn { step: Step::Loop { from }, end: from + LINE - 1 })
     }
     fn parts() {
         true
@@ -441,6 +536,7 @@ pub handler Assemble(mut to: &mut Writer) for Asm with Alloc, Panic {
         let start = from + TABLE - 1;
         let rows = put(&mut self.to.rows, to);
         self.to.code.text.resize(start + 4 * to.len(), 0);
+        self.to.even = true;
         self.to.turns.push(Turn { step: Step::Table { from, rows }, end: start });
         self.to.bind(at, start)
     }

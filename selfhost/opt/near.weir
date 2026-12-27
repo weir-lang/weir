@@ -1,0 +1,58 @@
+// Has a vector whose lanes are all one constant be made in each block that reads it, in a function that
+// calls others: no register holds one through a call, and one that several instructions of a block
+// read beside memory is in a register for those.
+use std::buf::{Buf};
+use native::mir::{Inst, Reg, Val};
+use opt::body::{Body, each_operand, replace_each};
+
+// Writes to `b` the body `a` with those made so; `false` where there are none and nothing is written.
+pub fn near(a: &Body, b: &mut Body) -> Bool with Alloc, Panic {
+    let known: Buf<(Reg, Inst)> = Buf::new();
+    let calls = false;
+    for i in &a.code, k in 1usize.. {
+        match *i {
+            Inst::Un(d, Splat, _, Val::Bits(_)) => known.push((d, *i)),
+            Inst::Call(_, _, _, _) | Inst::Runtime(_, _, _) => {
+                calls = calls || k < a.code.len() && !(a.code[k] is Inst::Unreachable)
+            },
+            _ => (),
+        }
+    };
+    if known.is_empty() || !calls { return false };
+    b.starts_as(a);
+    // What each is in the block being written.
+    let here: Buf<(Reg, Reg)> = Buf::new();
+    let row = 0usize;
+    for &i in &a.code, k in 0usize.. {
+        b.follow(&a.places, &mut row, k);
+        if i is Inst::Label(_) { here.clear() };
+        if let Inst::Un(d, Splat, _, Val::Bits(_)) = i {
+            here.push((d, d));
+            b.put(i);
+            continue
+        };
+        // Of calls and their like the operands are rows of their own.
+        let one = !(i is Inst::Call(_, _, _, _)
+            | Inst::Runtime(_, _, _)
+            | Inst::Foreign(_, _, _)
+            | Inst::Switch(_, _, _, _));
+        if one {
+            each_operand(&i, &a.args, |v| {
+                let Val::Reg(r) = v else { return };
+                if here.iter().any(|h| h.0 == r) { return };
+                let Some(&(_, made)) = known.iter().find(|x| x.0 == r) else { return };
+                let Inst::Un(_, o, s, n) = made else { return };
+                let d = b.reg();
+                b.put(Inst::Un(d, o, s, n));
+                here.push((r, d))
+            });
+            replace_each(&mut i, |v| {
+                let Val::Reg(r) = v else { return v };
+                for h in &here { if h.0 == r { return Val::Reg(h.1) } };
+                v
+            })
+        };
+        b.push(i, &a.args, &a.cases)
+    };
+    true
+}

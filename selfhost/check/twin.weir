@@ -41,7 +41,7 @@ use check::supply::{Need};
 use cores::{rest};
 use elab::name;
 use elab::name::{Name};
-use many::{Many, apart, each_or, taken};
+use many::{Ended, Many, apart, each_or, taken};
 
 // What a pass over the units does with each.
 pub enum Pass: forget copy {
@@ -151,14 +151,6 @@ struct Judged {
     tasks: Buf<Deferred>,
 }
 
-// A twin that panics ends the pass for the others too.
-handler Fails(over: &Atomic<Bool>) for Panic with Panic {
-    fn panic(m) {
-        self.over.store(true, Release);
-        Panic.panic(m)
-    }
-}
-
 // The acts below which a program is judged by one: a twin takes its time to make.
 const WORTH: usize = 20_000;
 
@@ -248,28 +240,39 @@ impl Twins {
             let (order, log) = (&self.order, &self.log);
             self.all = each_or(n, |by| {
                 with report::Quiet;
-                with Fails(&ended);
-                let t = taken(&cells[by]);
-                t.heard = 0;
-                let todo: Buf<usize> = (0..t.mine.len()).iter().collect();
-                while !todo.is_empty() && !ended.load(Acquire) {
-                    let k = todo.position(|&i| left[t.mine[i].u].load(Acquire) == 0) ?? {
-                        rest();
-                        continue
+                let made: Option<Twin> = None;
+                let why = with Ended {
+                    let t = taken(&cells[by]);
+                    t.heard = 0;
+                    let todo: Buf<usize> = (0..t.mine.len()).iter().collect();
+                    while !todo.is_empty() && !ended.load(Acquire) {
+                        let k = todo.position(|&i| left[t.mine[i].u].load(Acquire) == 0) ?? {
+                            rest();
+                            continue
+                        };
+                        let i = todo.remove(k);
+                        t.hears(log, by);
+                        t.goes(f, i, how);
+                        if let Some(x) = t.news(f, i, how, by) { log.adds(t.mine[i].u, x) };
+                        order.over(&left, t.mine[i].u);
+                        over.fetch_add(1, Release);
                     };
-                    let i = todo.remove(k);
-                    t.hears(log, by);
-                    t.goes(f, i, how);
-                    if let Some(x) = t.news(f, i, how, by) { log.adds(t.mine[i].u, x) };
-                    order.over(&left, t.mine[i].u);
-                    over.fetch_add(1, Release);
+                    // What was learnt last is for the pass after, and of the last pass for the first alone.
+                    if by == 0 || !(how is Pass::Judges) {
+                        while over.load(Acquire) < order.all.len() && !ended.load(Acquire) {
+                            rest()
+                        };
+                        t.hears(log, by)
+                    };
+                    made = Some(t);
+                    None
                 };
-                // What was learnt last is for the pass after, and of the last pass for the first alone.
-                if by == 0 || !(how is Pass::Judges) {
-                    while over.load(Acquire) < order.all.len() && !ended.load(Acquire) { rest() };
-                    t.hears(log, by)
+                if let Some(m) = why {
+                    // One that panics ends the pass for the others too.
+                    ended.store(true, Release);
+                    Panic.panic(m)
                 };
-                t
+                made.expect("a twin that came to its end")
             })
         };
         self.all.iter().any(|t| t.mine.iter().any(|m| m.news))
@@ -413,6 +416,11 @@ impl Twin {
                     origin::leads(cx, all);
                     pass();
                     lent::judge(cx, all);
+                    cx.here.trace.loaned = (0..reported()).iter().any(
+                        |i| nth_report(i).is_some_and(
+                            |r| r.0 is report::Rule::Loan | report::Rule::ClosureBorrow,
+                        ),
+                    );
                     if let Some(f) = follow(cx) {
                         pass();
                         escape::judge(cx, all, &f, &mut needs);

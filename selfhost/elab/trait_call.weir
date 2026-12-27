@@ -29,6 +29,7 @@ use elab::uses::{How};
 use place::{Place};
 use refuse::{Refusing};
 use table::{List, Span, rows};
+use token::{IntTy};
 
 // A trait's method found for a type.
 pub struct Through: forget copy {
@@ -573,10 +574,11 @@ pub fn required(
     };
     let installed: Buf<Installed> = Buf::new();
     let all = filled(cx, e, all);
+    let lits = literals(cx, all);
     let name = if let Some(c) = cap::of_trait(cx, e, all, true, &mut installed) {
         cap::text(cx, c)
     } else {
-        unserved(cx, e, o.name, all, named);
+        unserved(cx, e, o.name, all, named, (lits, args));
         cx.prog.effect(e).name
     };
     let args = cx.list(&given);
@@ -584,16 +586,73 @@ pub fn required(
     wrapped(cx, n, &installed)
 }
 
+// Which of the arguments of a trait after `Self` are types that only an unsuffixed literal has: bit
+// `j` for the `j`th.
+fn literals(cx: &Cx, all: List<TyId>) -> u64 with Panic {
+    let out = 0;
+    for &t in cx.types.tys(all), j in 0u64.. {
+        if j != 0 && j < 64 && cx.infer.lit(&cx.types, t).is_some() { out |= 1 << j }
+    };
+    out
+}
+
+// The first unsuffixed literal among `args`, and the integer type it is to have: the one that the
+// impls of trait `e` for `Self` take where `all` has the type of a literal alone, as `lits` says.
+fn untyped(cx: &mut Cx, e: EffectId, all: List<TyId>, (lits, args): (u64, Span<ExprId>)) -> Option<(
+    ExprId,
+    u64,
+    IntTy,
+)> with Alloc, Panic {
+    for i in 0..args.count() {
+        let x = cx.hir.nth(args, i);
+        let hir::Expr::Int(k, None) = cx.hir.get(x) else { continue };
+        for j in 1..cx.types.tys(all).len() {
+            if 64 <= j || lits >> j.wrap::<u64>() & 1 == 0 { continue };
+            let this = cx.types.tys(all)[0];
+            let [t] = &cap::taken(cx, e, this, j)[..] else { return None };
+            let Ty::Fixed(t) = cx.types.get(*t) else { return None };
+            let bits = t.bits() - if t.is_signed() { 1 } else { 0 };
+            if bits < 64 && k >> bits.wrap::<u64>() != 0 { return None };
+            return Some((x, k, t))
+        }
+    };
+    None
+}
+
 // Tells that nothing serves trait `e` at `all`, for its op `o`; of a method the program wrote, `named`,
 // on a type with no impl of the trait at all, that the type does not implement it, and what it has.
-fn unserved(cx: &mut Cx, e: EffectId, o: Name, all: List<TyId>, named: Option<hir::Method>) with
-    Alloc,
-    Panic,
-{
+// `given`: the `literals` of `all`, and what the op was given.
+fn unserved(
+    cx: &mut Cx,
+    e: EffectId,
+    o: Name,
+    all: List<TyId>,
+    named: Option<hir::Method>,
+    given: (u64, Span<ExprId>),
+) with Alloc, Panic {
     if cap::is_wrong(cx, all) { return };
     let n = Need { effect: e, args: all, region: None, op: Some(o) };
-    let (at, text) = (cx.hir.site, cap::absence(cx, n));
     let this = cx.types.tys(all)[0];
+    let said = n;
+    if given.0 != 0 {
+        // Nothing but the literal says such a type.
+        let ts: Buf<TyId> = Buf::from_slice(cx.types.tys(all));
+        for j in 1..ts.len() {
+            if j < 64 && given.0 >> j.wrap::<u64>() & 1 != 0 { ts[j] = cx.fresh_ty() }
+        };
+        said.args = cx.types.list(&ts)
+    };
+    let (at, text) = (cx.hir.site, cap::absence(cx, said));
+    if given.0 != 0 && let Some((x, k, t)) = untyped(cx, e, all, given) {
+        let to = cx.hir.place(x);
+        let d = Diagnostic::error(Rule::Cap.name(), at, &text).fix(
+            f"the literal `{k}` has no type here: suffix it, `{k}{t.name()}`",
+            FixClass::Suggestion,
+            Place { lo: to.hi, ..to },
+            t.name(),
+        );
+        return cx.report(d)
+    };
     let (base, _) = call::peeled(cx, this);
     let known = !(cx.types.get(base) is Ty::Var(_) | Ty::Param(_));
     let Some(m) = named else { return cap::lacks(cx, at, n, &text) };

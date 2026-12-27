@@ -12,7 +12,7 @@ use native::cpu::{Feature, Features};
 use native::mir::{Bin, Cast, Fun, Inst, Label, Lane, Reg, Rep, Slot, Test, Un, Val, bytes, vector};
 use native::mir::{written};
 use opt::blocks::{Blocks, lead};
-use opt::body::{Body, each_operand, rename, replace_each};
+use opt::body::{Body, bin, each_operand, rename, replace_each};
 use opt::fold::{width};
 use opt::whole::{entered};
 
@@ -688,6 +688,26 @@ impl Wide {
                         return
                     }
                 };
+                // One more where a number is no more than another is one less where it is more, and one:
+                // the ones of all turns are a constant.
+                if let (Bin::Add, Some((o, s, p, q))) = (o, self.no_more(a, l, y, r)) {
+                    let of = lanes_of(s, n);
+                    let (p, q) = (self.lanes(to, l, (n, part), p, of), self.lanes(
+                        to,
+                        l,
+                        (n, part),
+                        q,
+                        of,
+                    ));
+                    let more = self.put(to, |d| Inst::Test(d, o, of, q, p));
+                    let bits = width(r).unwrap_or(64).wrap::<u32>();
+                    let truths = vector(Lane::Truth, n.wrap::<u32>(), bits);
+                    let less = self.put(to, |d| Inst::Cast(d, ExtS, truths, lanes, more));
+                    let sum = self.put(to, |d| Inst::Bin(d, Bin::Add, lanes, x, less));
+                    let one = self.same(to, Val::Bits(1), lanes);
+                    self.many[at] = self.put(to, |d| Inst::Bin(d, Bin::Add, lanes, sum, one));
+                    return
+                };
                 let y = self.lanes(to, l, (n, part), y, lanes);
                 self.many[at] = self.put(to, |d| Inst::Bin(d, o, lanes, x, y))
             },
@@ -737,6 +757,21 @@ impl Wide {
                 }
             },
             _ => (),
+        }
+    }
+
+    // Where `v`, an `r`, is 1 where one number is no more than another of as many bits: how it asks whether
+    // the other is less, how the two are held, and they.
+    fn no_more(&self, a: &Body, l: Found, v: Val, r: Rep) -> Option<(Test, Rep, Val, Val)> with
+        Panic,
+    {
+        let Inst::Cast(_, ExtU, Rep::I1, _, c) = a.code[self.made(l, v)?] else { return None };
+        let Inst::Test(_, o, s, p, q) = a.code[self.made(l, c)?] else { return None };
+        if s != r || !(self.of(l, c) is Holds(_)) { return None };
+        match o {
+            LeU => Some((LtU, s, p, q)),
+            LeS => Some((LtS, s, p, q)),
+            _ => None,
         }
     }
 
@@ -925,10 +960,4 @@ fn widened(m: u64, n: u64, large: Bool) -> Option<u64> with Panic {
     if m == n { return Some(0) };
     let (few, most) = if m < n { (m, n) } else { (n, m) };
     if few * 4 < most { None } else if large && m < n { Some(1) } else { Some(most / few) }
-}
-
-fn bin(to: &mut Body, o: Bin, r: Rep, a: Val, b: Val) -> Val with Alloc, Panic {
-    let d = to.reg();
-    to.put(Inst::Bin(d, o, r, a, b));
-    Val::Reg(d)
 }

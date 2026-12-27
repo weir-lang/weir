@@ -4,7 +4,7 @@
 // whichever program it judges, so it knows no surface, and only what is told is read again here.
 use std::buf::{Buf};
 use std::bytes::{is_ascii_digit, is_ascii_uppercase};
-use std::string::{String, joined};
+use std::string::{String, append_fmt, joined};
 use ast;
 use ast::{Expr, Program};
 use builtin::{Op};
@@ -211,6 +211,15 @@ fn fills(cx: &mut Cx, prog: &Program, made: &mut Option<Reading>, at: Place, tex
         of + 4 + (b[of + 2..].find(b": ") ?? return)
     };
     let (head, last) = (Buf::from_slice(&b[..from]), Buf::from_slice(&b[from..]));
+    // That of a handler installed with no name is its handler's.
+    if let Some(name) = head.strip_prefix(SCOPE) && name.starts_with(b"__") {
+        let name = Buf::from_slice(name.strip_suffix(b": ") ?? name);
+        if made.is_none() { *made = Some(gathered(prog)) };
+        if let Some((_, shown)) = generated(cx, made, at, &name) {
+            head = Buf::from_slice(SCOPE);
+            append_fmt(&mut head, f"{shown}: ")
+        }
+    };
     if let (true, Some(Quoted { of: ast::Ty::Named(e, _, args), .. })) = (b.starts_with(
         SCOPE,
     ), quoted(&last)) {
@@ -314,12 +323,33 @@ fn reads(cx: &mut Cx, prog: &Program, made: &mut Option<Reading>, at: Place, tex
             *text = String::from_fmt(f"the iterator of the `for` loop at line {line} {rest}")
         }
     };
+    // An interpolated literal hands on what its holes hold.
+    if let Some(rest) = text.as_bytes().strip_prefix(b"argument ") && let Some(p) = hole(cx, at) {
+        if let Some((n, rest)) = rest.split_once(b' ') && n.parse_u64().is_ok() {
+            let held = String::from_utf8_lossy(cx.hir.sources.slice(p));
+            let rest = String::from_utf8_lossy(rest);
+            *text = String::from_fmt(f"the interpolated value `{held}` {rest}")
+        }
+    };
     let typed = types(text.as_bytes());
     let b = typed.as_bytes();
     if made.is_none() && b.find(b"__").is_some() { *made = Some(gathered(prog)) };
     let out: Buf<u8> = Buf::new();
     words(cx, made, at, b, &mut out);
     *text = String::from_utf8_lossy(&out)
+}
+
+// Where the expression is that an interpolated literal has in the hole at `at`, how to show it aside.
+fn hole(cx: &Cx, at: Place) -> Option<Place> with Panic {
+    for e in 0..cx.hir.count() {
+        let hir::Expr::Interp(ps) = cx.hir.get(ExprId(e)) else { continue };
+        for p in rows(&cx.hir.pieces, ps) {
+            let hir::Piece::Hole(e, _) = *p else { continue };
+            let p = cx.hir.place(e);
+            if p.file == at.file && p.lo == at.lo && p.hi <= at.hi { return Some(p) }
+        }
+    };
+    None
 }
 
 // Adds `b` to `out`, each word of it that is a Core W name as its author reads it.

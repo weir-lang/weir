@@ -5,6 +5,7 @@ use std::slice::{get};
 use std::string::{String};
 use ast::{Block, Expr, ForExpr, IfExpr, Kind, LoopExpr, MatchArm, MatchMode, ParExpr};
 use check::aim;
+use check::aim::{Aim};
 use check::capture;
 use check::capture::{Whose};
 use check::carry;
@@ -77,11 +78,13 @@ pub fn if_(cx: &mut Cx, i: &IfExpr, want: Option<TyId>, to: Handed) -> TyId with
     cx.here.body.tail = last;
     let held = lead::enters(cx, i);
     let t = block_to(cx, &i.then, want, to);
+    let one = replace(&mut cx.here.terms.ended, Buf::new());
     lead::leaves(cx, held);
     let end = flow::swap(cx, start);
     flow::branch(cx);
     cx.here.body.tail = last;
     let u = block_to(cx, &i.otherwise, want, to);
+    aim::joins(cx, &one);
     lead::closes(cx, leads);
     cx.here.body.tail = false;
     cx.here.body.forks.pop();
@@ -184,17 +187,23 @@ pub fn match_(
     // Where the arms so far came to.
     let ends: Option<Flow> = None;
     let t = NEVER;
+    // What its binders may hold, and what its arms answer does.
+    let to = if m is Value && !cx.borrows(of) { Buf::new() } else { aim::aims(cx, on) };
+    let out: Buf<Aim> = Buf::new();
     flow::branches(cx);
     for a in arms {
         flow::branch(cx);
         let start = flow::fork(cx);
         cx.here.body.tail = last;
-        let got = arm(cx, m, on, of, (held, brought, whose), subject, part, a, want);
+        let got = arm(cx, m, on, of, (held, brought, whose), &to, subject, part, a, want);
+        aim::joins(cx, &out);
+        out = replace(&mut cx.here.terms.ended, Buf::new());
         t = joined(cx, "`match` arms", t, got, cx.at);
         flow::joins(cx, ends);
         ends = flow::swap(cx, start)
     };
     cx.here.body.forks.pop();
+    cx.here.terms.ended = out;
     flow::swap(cx, ends);
     reached(cx, t)
 }
@@ -277,6 +286,8 @@ fn arm(
     of: TyId,
     // What it matches, what that carries, and whose the continuations it holds are.
     matched: (ValId, NodeId, Whose),
+    // Where the borrows it holds point.
+    to: &[Aim],
     s: Subject,
     part: Option<descend::Part>,
     a: &MatchArm,
@@ -335,8 +346,7 @@ fn arm(
             carry::holds(cx, l, brought);
             capture::gives(cx, l, whose);
             prove::binds(cx, l, v);
-            let to = aim::aims(cx, on);
-            aim::gives(cx, l, &to);
+            aim::gives(cx, l, to);
             descend::payload(cx, l, part)
         }
     };
@@ -346,6 +356,7 @@ fn arm(
     let made = origin::mark(cx);
     let t = expr(cx, &a.body, want);
     prove::stores(cx, &a.body);
+    aim::ends(cx, Some(&a.body), t);
     cx.here.body.end = around;
     origin::leaves(cx, from, origin::installed(cx), origin::top(cx, made), end);
     let t = kept(cx, from, t, end, ("this `match` arm", end));
@@ -431,6 +442,7 @@ pub fn loop_(cx: &mut Cx, l: &LoopExpr, want: Option<TyId>) -> TyId with Checkin
     let row = flow::ends_owing(cx, cx.at);
     turns(cx, &l.label, want, None, &l.body);
     let left = cx.here.body.loops.pop().and_then(|l| l.left) ?? NEVER;
+    aim::breaks(cx, cx.here.body.loops.len());
     if left != NEVER { origin::goes_on(cx, row) };
     left
 }
@@ -711,6 +723,12 @@ pub fn break_(cx: &mut Cx, l: &Option<String>, v: &Option<Box<Expr>>) -> TyId wi
     };
     let (made, brought) = (origin::mark(cx), carry::mark(cx));
     let (t, line) = carried(cx, v, cx.here.body.loops[i].want);
+    if let Some(e) = v {
+        prove::stores(cx, e);
+        aim::ends(cx, Some(&**e), t);
+        let d = cx.here.depth;
+        for &a in &cx.here.terms.ended { cx.here.terms.broke.push((d, i, a)) }
+    };
     carry::breaks(cx, i, brought);
     if !held::exits(cx, Some(i)) || cx.here.dead {
         flow::swap(cx, None);

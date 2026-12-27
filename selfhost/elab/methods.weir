@@ -1,0 +1,128 @@
+// The methods that are built-ins (docs/surface.md §10), by name: what a call on a receiver is
+// (elab::builtins), and what a `#[builtin]` declaration of std may name (elab::build).
+use builtin::{Arith, Bits, Cell, Float, Fold, Lanes, Op};
+
+// The integer methods, and whether each is `Int`'s too.
+pub fn on_integer(m: &[u8]) -> Option<(Op, Bool)> {
+    Some(match m {
+        b"count_ones" => (Op::Bits(Bits::CountOnes), false),
+        b"leading_zeros" => (Op::Bits(Bits::LeadingZeros), false),
+        b"trailing_zeros" => (Op::Bits(Bits::TrailingZeros), false),
+        b"swap_bytes" => (Op::Bits(Bits::SwapBytes), false),
+        b"rotate_left" => (Op::Bits(Bits::RotateLeft), false),
+        b"rotate_right" => (Op::Bits(Bits::RotateRight), false),
+        b"mul_high" => (Op::Bits(Bits::MulHigh), false),
+        b"carryless_mul" => (Op::Bits(Bits::CarrylessMul), false),
+        b"checked_add" => (Op::Arith(Arith::CheckedAdd), true),
+        b"checked_sub" => (Op::Arith(Arith::CheckedSub), true),
+        b"checked_mul" => (Op::Arith(Arith::CheckedMul), true),
+        b"checked_div" => (Op::Arith(Arith::CheckedDiv), true),
+        b"checked_rem" => (Op::Arith(Arith::CheckedRem), true),
+        b"saturating_add" => (Op::Arith(Arith::SaturatingAdd), true),
+        b"saturating_sub" => (Op::Arith(Arith::SaturatingSub), true),
+        b"saturating_mul" => (Op::Arith(Arith::SaturatingMul), true),
+        _ => return None,
+    })
+}
+
+pub fn on_float(m: &[u8]) -> Option<Float> {
+    Some(match m {
+        b"abs" => Float::Abs,
+        b"sqrt" => Float::Sqrt,
+        b"floor" => Float::Floor,
+        b"ceil" => Float::Ceil,
+        b"trunc" => Float::Trunc,
+        b"round" => Float::Round,
+        b"mul_add" => Float::MulAdd,
+        b"min" => Float::Min,
+        b"max" => Float::Max,
+        b"is_nan" => Float::IsNan,
+        b"to_bits" => Float::ToBits,
+        _ => return None,
+    })
+}
+
+// Those of a vector, or with `mask` of a mask.
+pub fn on_vector(m: &[u8], mask: Bool) -> Option<Op> {
+    if mask {
+        return Some(
+            Op::Lanes(match m {
+                b"select" => Lanes::Select,
+                b"any" => Lanes::Any,
+                b"all" => Lanes::All,
+                b"to_bits" => Lanes::Bits,
+                b"first_set" => Lanes::First,
+                b"count" => Lanes::Count,
+                _ => return None,
+            }),
+        )
+    };
+    Some(match m {
+        b"lane" => Op::Lanes(Lanes::Lane),
+        b"with_lane" => Op::Lanes(Lanes::WithLane),
+        b"simd_eq" => Op::Lanes(Lanes::Eq),
+        b"simd_lt" => Op::Lanes(Lanes::Lt),
+        b"simd_le" => Op::Lanes(Lanes::Le),
+        b"simd_gt" => Op::Lanes(Lanes::Gt),
+        b"simd_ge" => Op::Lanes(Lanes::Ge),
+        b"reduce_add" | b"reduce_wrapping_add" => Op::Reduce(Fold::Add),
+        b"reduce_min" => Op::Reduce(Fold::Min),
+        b"reduce_max" => Op::Reduce(Fold::Max),
+        b"reduce_and" => Op::Reduce(Fold::And),
+        b"reduce_or" => Op::Reduce(Fold::Or),
+        b"reduce_xor" => Op::Reduce(Fold::Xor),
+        b"reverse" => Op::Lanes(Lanes::Reverse),
+        b"lookup16" => Op::Lanes(Lanes::Lookup16),
+        b"madd" => Op::Lanes(Lanes::Madd),
+        b"saturating_madd" => Op::Lanes(Lanes::SaturatingMadd),
+        b"to_array" => Op::Lanes(Lanes::ToArray),
+        b"bitcast" => Op::Lanes(Lanes::Bitcast),
+        _ => return None,
+    })
+}
+
+pub fn on_atomic(m: &[u8]) -> Option<Cell> {
+    Some(match m {
+        b"load" => Cell::Load,
+        b"store" => Cell::Store,
+        b"swap" => Cell::Swap,
+        b"fetch_add" => Cell::Add,
+        b"fetch_sub" => Cell::Sub,
+        b"fetch_and" => Cell::And,
+        b"fetch_or" => Cell::Or,
+        b"fetch_xor" => Cell::Xor,
+        b"fetch_max" => Cell::Max,
+        b"fetch_min" => Cell::Min,
+        b"compare_exchange" => Cell::CompareExchange,
+        b"compare_exchange_weak" => Cell::CompareExchangeWeak,
+        b"into_inner" => Cell::IntoInner,
+        _ => return None,
+    })
+}
+
+// Whether the type written `head`, without its arguments, has the built-in method `m`.
+pub fn is_method(head: &[u8], m: &[u8]) -> Bool {
+    let converts = m is b"wrap" | b"sat" | b"nearest";
+    match head {
+        b"Int" => converts || on_integer(m).is_some_and(|(_, int)| int),
+        b"u8" | b"u16" | b"u32" | b"u64" | b"usize" => converts || on_integer(m).is_some(),
+        b"i8" | b"i16" | b"i32" | b"i64" | b"isize" => converts || on_integer(m).is_some(),
+        b"f32" | b"f64" => converts || on_float(m).is_some(),
+        b"Simd" => {
+            converts
+                || on_vector(m, false).is_some()
+                || on_integer(m).is_some()
+                || on_float(m).is_some()
+        },
+        b"Mask" => on_vector(m, true).is_some(),
+        b"Option" => m is b"unwrap" | b"expect",
+        b"Arena" | b"Tracked" | b"Pool" => {
+            m is b"alloc_ref" | b"leak_ref" | b"gen_new" | b"free_node"
+        },
+        b"Str" => m is b"len" | b"byte" | b"as_bytes",
+        b"[u8]" => m is b"set" | b"put_str" | b"put_bytes" | b"align_offset",
+        b"Atomic" => on_atomic(m).is_some(),
+        b"Mutex" => m == b"with_lock",
+        _ => false,
+    }
+}

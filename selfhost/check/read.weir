@@ -13,7 +13,7 @@ use check::cx::{Bound, Cx, Instance, Pending, Place};
 use check::decl::{Canon, CanonBound, CapParam, Clause, Const, Data, Effect, EffectAt, Extern, Fact};
 use check::decl::{FactConst, FactTerm, Fn, Guarded};
 use check::decl::{FnId, Handler, HandlerId, Held, Item, Limit, Op, Param, Reflect, Shape};
-use check::decl::{ALL, Lends, Site, Sort, TParam, Unending, Variant, count};
+use check::decl::{ALL, Lends, Site, Sort, TParam, Unending, Variant};
 use check::entry::{publish};
 use check::expr::{bare};
 use check::footprint::{footprint, spreads};
@@ -31,8 +31,9 @@ use elab::name;
 use elab::name::{Name};
 use elab::wide::{Wide};
 use place::{NOWHERE, either, nth};
-use table::{List, Span, put, rows};
+use table::{List, Span, count, put, rows};
 use token::{IntTy};
+use check::unit::{begin};
 
 // Reads all three: whether every item of the program has a name of its own. A use of one two items
 // have would be ambiguous, so no body is judged then (W-Name clause 1).
@@ -514,14 +515,6 @@ fn value(cx: &mut Cx, e: &ast::Expr, most: u64) -> Option<u64> with Alloc, Panic
     }
 }
 
-// Starts reading item `n` at `line`, whose parameters are `ps`.
-fn start(cx: &mut Cx, n: Name, line: u32, ps: Span<TParam>) with Checking {
-    cx.enter(n);
-    unit(cx.names.text(n));
-    cx.at = line;
-    cx.tparams(ps)
-}
-
 // The bounds and defaults of the parameters `ps`, whose rows are `at`.
 fn bounds(cx: &mut Cx, ps: &Buf<TypeParam>, at: Span<TParam>) with Checking {
     let line = cx.at;
@@ -597,7 +590,7 @@ fn effects(cx: &mut Cx, p: &Program, at: &mut Next) with Checking {
         let id = EffectId(at.effects);
         at.effects += 1;
         let e = cx.prog.effect(id);
-        start(cx, e.name, d.line, e.tparams);
+        begin(cx, e.name, d.line, e.tparams);
         cx.here.place = Place::Effect;
         bounds(cx, &d.tparams, e.tparams);
         // A parent is declared earlier (the parser's), so what it includes is known.
@@ -740,7 +733,7 @@ fn datas(cx: &mut Cx, p: &Program, at: &mut Next) with Checking {
         match i {
             ast::Item::Struct(d) => {
                 let row = cx.prog.data(id);
-                start(cx, row.name, d.line, row.tparams);
+                begin(cx, row.name, d.line, row.tparams);
                 bounds(cx, &d.tparams, row.tparams);
                 cx.here.place = Place::Field;
                 let fields = params(cx, &d.fields);
@@ -753,7 +746,7 @@ fn datas(cx: &mut Cx, p: &Program, at: &mut Next) with Checking {
             },
             ast::Item::Enum(d) => {
                 let row = cx.prog.data(id);
-                start(cx, row.name, d.line, row.tparams);
+                begin(cx, row.name, d.line, row.tparams);
                 bounds(cx, &d.tparams, row.tparams);
                 cx.here.place = Place::Field;
                 let vs: Buf<Variant> = Buf::new();
@@ -780,7 +773,7 @@ fn consts(cx: &mut Cx, p: &Program, at: &mut Next) with Checking {
         let ast::Item::Const(d) = i else { continue };
         let id = usize::from(at.consts);
         at.consts += 1;
-        start(cx, cx.prog.consts[id].name, d.line, Span::none());
+        begin(cx, cx.prog.consts[id].name, d.line, Span::none());
         cx.here.ambient = Region::Ct;
         cx.at = either(d.ty_line, d.line);
         let ty = written(cx, &d.ty);
@@ -796,7 +789,7 @@ fn coded(cx: &mut Cx, p: &Program, given: Bool, at: &mut Next) with Checking {
                 let id = usize::from(at.fns);
                 at.fns += 1;
                 let row = cx.prog.fns[id];
-                start(cx, row.name, d.line, row.tparams);
+                begin(cx, row.name, d.line, row.tparams);
                 bounds(cx, &d.tparams, row.tparams);
                 if row.name == name::MAIN || d.is_root() { cx.here.ambient = Region::Heap };
                 if let Some(s) = &d.export {
@@ -831,7 +824,7 @@ fn coded(cx: &mut Cx, p: &Program, given: Bool, at: &mut Next) with Checking {
                 let id = usize::from(at.fns);
                 at.fns += 1;
                 let row = cx.prog.fns[id];
-                start(cx, row.name, d.line, row.tparams);
+                begin(cx, row.name, d.line, row.tparams);
                 owners(cx, &d.params);
                 let params = owned_params(cx, &d.params);
                 cx.at = d.ret_line;
@@ -991,7 +984,7 @@ pub fn is_reserved(n: Name) -> Bool {
 
 fn handler(cx: &mut Cx, d: &ast::HandlerDecl, id: HandlerId) with Checking {
     let row = cx.prog.handler(id);
-    start(cx, row.name, d.line, row.tparams);
+    begin(cx, row.name, d.line, row.tparams);
     bounds(cx, &d.tparams, row.tparams);
     let caps = cap_params(cx, &d.caps);
     let args = written_at(cx, &d.effect_args, d.args_line);
@@ -1020,7 +1013,7 @@ fn handled(cx: &mut Cx, e: &String, args: List<TyId>) -> Option<EffectAt> with C
 fn canon(cx: &mut Cx, d: &ast::CanonDecl, item: u32, given: Bool) with Checking {
     let ps = tparams(cx, &d.tparams);
     let asked = if let Some(p) = &cx.pending { p.len() } else { 0 };
-    start(cx, name::NONE, d.line, ps);
+    begin(cx, name::NONE, d.line, ps);
     bounds(cx, &d.tparams, ps);
     cx.at = either(d.effect_line, d.line);
     let args = written_at(cx, &d.effect_args, d.args_line);

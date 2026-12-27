@@ -9,11 +9,11 @@
 // none in the one it is told, and `SPARE` is `Form::op`'s. A `Form` is how the function's CPU does
 // it: `SSE2`'s instructions write over what they read, `AVX`'s do not and hold 32 bytes.
 use native::cpu::{Feature};
-use machine::regs::{Count, Home};
+use machine::regs::{Count, Home, ones, piece};
 use native::mir::{Bin, Cast, Inst, Lane, Rep, Reg, Test, Trap, Un, Val, bytes, vector};
 use x86::able::{every, in_registers, lane, lesser, packed, real_of};
 use x86::float;
-use x86::hold::{Cx, Truth, bits, extend, float_bit, imm, now, ones, set};
+use x86::hold::{Cx, Truth, bits, extend, float_bit, imm, now, set};
 use x86::ins::{Addr, Alu, Asm, Cond, Gpr, Ins, One, Order, Packed, Real, Rm, Shift, Vex, Width, Xm};
 use x86::ins::{Xmm};
 use x86::scalar;
@@ -63,21 +63,6 @@ fn get(w: Width, to: Gpr, from: Addr) with Asm {
 
 fn put(w: Width, to: Addr, from: Gpr) with Asm {
     ins(MovTo(w, to, from))
-}
-
-// The next bytes of `left` a register of floats or one of integers copies at once.
-fn piece(left: u32) -> u32 {
-    if 16 <= left {
-        16
-    } else if 8 <= left {
-        8
-    } else if 4 <= left {
-        4
-    } else if 2 <= left {
-        2
-    } else {
-        1
-    }
 }
 
 // Copies `n` bytes by `Xmm0` and `Rcx`; the two may be the same bytes, and overlap no other way.
@@ -590,27 +575,37 @@ impl Form {
 
     // Combines the `n` lanes of `w` in `Xmm0` into the first by `f`, which takes half of them in
     // `Xmm1`.
-    fn halved<F: Fn(Form)>(self, n: u32, w: Width, f: F) with F::E, Asm {
-        let (n, half) = (n, self.of(false));
+    fn halved<F: Fn(Form, Xmm)>(self, n: u32, w: Width, from: Xmm, f: F) with F::E, Asm {
+        let (n, half, from) = (n, self.of(false), from);
         if self.long {
             n /= 2;
-            self.vex(Xmm(1), Xmm(0), High);
-            f(half)
+            self.vex(Xmm(1), from, High);
+            f(half, from);
+            from = Xmm(0)
         };
         while 1 < n {
             n /= 2;
-            half.down(Xmm(1), Xmm(0), n *% w.bytes());
-            f(half)
-        }
+            match n *% w.bytes() {
+                8 => half.pick(Xmm(1), from, 0xEE),
+                4 => half.pick(Xmm(1), from, 0x55),
+                k => half.down(Xmm(1), from, k),
+            };
+            f(half, from);
+            from = Xmm(0)
+        };
+        self.copy(Xmm(0), from)
     }
 
     // The same by `o`, of integers. Loses the registers up to `Xmm4`.
-    fn reduced(self, o: Un, n: u32, w: Width) with Asm {
+    fn reduced(self, o: Un, n: u32, w: Width, from: Xmm) with Asm {
         let (x, y) = (Xmm(0), Xmm(1));
         let sign = Twice(signs_of(w));
         let one = match o {
             ReduceAdd => {
-                if w == B && 8 <= n { return self.summed(n) };
+                if w == B && 8 <= n {
+                    self.copy(x, from);
+                    return self.summed(n)
+                };
                 PAdd(w)
             },
             ReduceAnd => PAnd,
@@ -622,8 +617,9 @@ impl Form {
             ReduceMaxS if w == W => PMaxSW,
             _ => {
                 let turned = o is ReduceMinU | ReduceMaxU;
+                self.copy(x, from);
                 if turned { self.op(PXor, x, x, sign) };
-                self.halved(n, w, |f| {
+                self.halved(n, w, x, |f, _| {
                     let m = if w == Q && !f.newer { Xmm(4) } else { Xmm(2) };
                     if o is ReduceMinS | ReduceMinU {
                         f.greater(w, m, y, x)
@@ -636,7 +632,7 @@ impl Form {
                 return
             },
         };
-        self.halved(n, w, |f| f.op(one, x, x, In(y)))
+        self.halved(n, w, from, |f, a| f.op(one, x, a, In(y)))
     }
 
     // The sum of the `n` bytes of `Xmm0` in its first: that of their distances from 0.
@@ -644,7 +640,7 @@ impl Form {
         let (x, y) = (Xmm(0), Xmm(1));
         self.zero(y);
         self.op(PSumB, x, x, In(y));
-        if 8 < n { self.halved(n / 8, Q, |f| f.op(PAdd(Q), x, x, In(y))) }
+        if 8 < n { self.halved(n / 8, Q, x, |f, _| f.op(PAdd(Q), x, x, In(y))) }
     }
 
     // The lanes of `w` of the mask `x` in `to`, lane `k` at bit `k`: `n` of them, or none known past
@@ -1094,21 +1090,23 @@ pub fn unary(cx: Cx, d: Reg, o: Un, r: Rep, a: Val) with Asm, Panic {
             if size(r) < 16 { f.down(to, to, 16 -% size(r)) }
         },
         _ => {
-            f.copy(Xmm(0), x);
             if let Floats(p) = s {
+                f.copy(Xmm(0), x);
                 f.halved(
                     n,
                     w,
-                    |f| match o {
+                    Xmm(0),
+                    |f, _| match o {
                         ReduceFAdd => f.op(PReal(AddF, p), Xmm(0), Xmm(0), In(Xmm(1))),
                         _ => f.lesser(o is ReduceFMin, p),
                     },
                 );
                 return cx.write_real(d, p, Xmm(0))
             };
-            f.reduced(o, n, w);
-            ins(ToBits(if w == Q { Q } else { D }, Rax, Xmm(0)));
-            return cx.write(d, Rax)
+            f.reduced(o, n, w, x);
+            let to = cx.target(d, Val::Undef);
+            ins(ToBits(if w == Q { Q } else { D }, to, Xmm(0)));
+            return cx.write(d, to)
         },
     };
     write(cx, d, r, to)

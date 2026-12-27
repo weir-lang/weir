@@ -17,12 +17,12 @@ use std::buf::{Buf};
 use std::cmp::{Reverse, max, min};
 use std::heap::{BinaryHeap};
 use std::id::{BitSet};
-use native::mir::{Cast, Fun, Inst, Label, Mir, Reg, Rep, Slot, Val, bytes, each_def, each_use, written};
+use native::mir::{Cast, Fun, Inst, Label, Mir, Reg, Rep, Slot, Val, bytes, each_def, each_use, is_vector, written};
 use native::mir::{Lane};
 use native::mir::{Global, Un, param};
 use machine::live::{Vars, each_target, is_note};
-use machine::regs::{Count, Home, Registers, Selects, Spot, Taken, answers_apart, is_vector};
-use machine::window::{Windows, is_spent};
+use machine::regs::{Count, Home, Registers, Selects, Spot, Taken, answers_apart};
+use machine::window::{Window, Windows, is_spent};
 
 // How many instructions a loop may have whose code is brought to the start of a line.
 const TIGHT: u32 = 48;
@@ -152,7 +152,7 @@ pub struct Plan {
     pub low: u32,
     // Whether every function has a register say where its frame is, by which a debugger finds the
     // caller's; and whether this one has, which it must where that is aligned to more than 16.
-    traced: Bool,
+    pub traced: Bool,
     pub anchored: Bool,
     // Where the address a vector result is written to is kept.
     pub result: u32,
@@ -180,8 +180,8 @@ pub struct Plan {
     // Whether the block being read is seldom run, and the labels that one that is not goes to.
     rare: Bool,
     common: BitSet<u32>,
-    // Those of them that are so where a value in a loop is seldom a given constant too: too weak a
-    // guess for what a value costs, and enough for where code stands.
+    // Those of them that are so where a value in a short loop is seldom a given constant too: too
+    // weak a guess for what a value costs, and enough for where code stands.
     prompt: BitSet<u32>,
     // How many jumps lead to each label, by its number, and the instruction that is the first.
     jumps: Buf<(u32, u32)>,
@@ -384,6 +384,12 @@ impl Plan {
         self.broken.contains(l.0)
     }
 
+    // What the frame has of the value of `w`, to be read back into its register.
+    pub fn kept_of(&self, w: Window) -> Option<Save> with Panic {
+        let OnFrame(at) = self.homes[w.value] else { return None };
+        Some(Save { value: w.value, from: w.from, to: w.to, home: InGpr(w.reg), at, room: 8 })
+    }
+
     // Whether the block `l` starts is seldom run.
     pub fn is_rare(&self, l: Label) -> Bool {
         !self.prompt.contains(l.0)
@@ -395,6 +401,11 @@ impl Plan {
         if self.loops.len() <= k || self.loops[k].0 != n { return false };
         let end = self.loops[k].1;
         end - n <= TIGHT && (k + 1 == self.loops.len() || end < self.loops[k + 1].0)
+    }
+
+    // Whether some loop is so.
+    pub fn has_tight(&self) -> Bool with Panic {
+        self.loops.iter().any(|l| self.is_tight(l.0))
     }
 
     // Whether there is a way into the loop `l` starts that does not come by `l`.
@@ -469,10 +480,10 @@ impl Plan {
                         let u = if i is First(_, _) { p } else { n };
                         if held(u) { Same(u) } else { Own }
                     },
-                    _ => made_of(i),
+                    _ => made_of(i, self.regs.wide_masks),
                 }
             },
-            _ => made_of(i),
+            _ => made_of(i, self.regs.wide_masks),
         }
     }
 
@@ -1298,7 +1309,11 @@ impl Plan {
                 if o is Test::Eq | Test::Ne {
                     let is = Some((d, o is Test::Eq));
                     if !is_constant(a) && !is_constant(b) { alike = is };
-                    given = if self.open.is_empty() { alike } else { is }
+                    given = if let Some(l) = self.open.last() && self.is_tight(l.0) {
+                        is
+                    } else {
+                        alike
+                    }
                 }
             };
             self.leads(m, i, alike, given, late);
@@ -2105,7 +2120,7 @@ fn taken(regs: Registers, m: &Mir, i: Inst) -> Taken with Panic {
 }
 
 // What the value `i` writes is made of, where that is another alone.
-fn made_of(i: Inst) -> Alias {
+fn made_of(i: Inst, wide_masks: Bool) -> Alias {
     match i {
         Inst::Offset(_, p, Val::Bits(k), s) | Within(_, p, Val::Bits(k), s) => {
             let far = (k *% s).wrap::<i64>();
@@ -2124,7 +2139,8 @@ fn made_of(i: Inst) -> Alias {
                 // The same bytes with other lanes; a mask may be held in another way.
                 let masks = from is Rep::Vector(Lane::Truth, _, _)
                     || to is Rep::Vector(Lane::Truth, _, _);
-                return if o is Cast::Same && !masks || is_kept(o, from, to) { Same(v) } else { Own }
+                let kept = o is Cast::Same && !masks || is_kept(o, from, to, wide_masks);
+                return if kept { Same(v) } else { Own }
             };
             match o {
                 Cast::Trunc if !(to is Rep::I1) => Same(v),
@@ -2137,12 +2153,14 @@ fn made_of(i: Inst) -> Alias {
     }
 }
 
-// Whether a mask becomes lanes as wide as its own, all ones where it holds: what a register has.
-fn is_kept(o: Cast, from: Rep, to: Rep) -> Bool {
+// Whether a mask becomes lanes as wide as its own, all ones where it holds: what a register has, where
+// a mask's lanes are of that width there.
+fn is_kept(o: Cast, from: Rep, to: Rep, wide_masks: Bool) -> Bool {
     match (from, to) {
         (Rep::Vector(Lane::Truth, n, w), Rep::Vector(Lane::Int, m, k)) => o is Cast::ExtS
             && n == m
-            && w == k,
+            && w == k
+            && (wide_masks || w == 8),
         _ => false,
     }
 }

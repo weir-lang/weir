@@ -10,7 +10,8 @@ use std::buf::{Buf};
 use ast::{Foreign, GroundAtom, Kind};
 use check::carry::{NOTHING, NodeId, carries};
 use check::cx::{CapId, Cx};
-use check::decl::{Admits, FnId, HandlerId, count};
+use check::decl::{Admits, FnId, HandlerId};
+use check::frames::{nested_from};
 use check::known::{root};
 use check::limit::{admits};
 use check::pool::{is_spent};
@@ -25,7 +26,7 @@ use check::supply::{Need, What};
 use check::types::{EffectId, ParamId};
 use elab::name;
 use elab::name::{Name};
-use table::{rows};
+use table::{count, rows};
 
 // What a judgement of a unit's supplies finds beside its answer.
 pub struct Asked {
@@ -244,11 +245,13 @@ fn installed_holds(
     let Some(a) = f.install_of(u, c) else { return true };
     let Did::Install(h, _, caps) = a.did else { return true };
     let used: Buf<u32> = Buf::new();
+    // The frames of its nested clauses are chunks of one it is given (R-FrameAlloc clause 6).
+    if let Some(i) = nested_from(cx, h) { used.push(count(i)) };
     let s = f.units_of(h);
     for v in usize::from(s.at)..usize::from(s.at + s.len) {
         for &d in f.acts(v) {
             if !does_within(cx, f, d, l) { return false };
-            for &b in &f.named(cx, d) {
+            for &b in &f.held_by(cx, d) {
                 if let By::Param(i) = b && !used.contains(&i) { used.push(i) }
             };
             // What the `finally` gives back it does where the `with` ends.
@@ -336,7 +339,7 @@ fn finds(cx: &mut Cx, f: &Follow, u: usize, x: &Extent, out: &mut Asked) -> Buf<
     if is_whole(l) { return bad };
     for &a in &x.acts {
         out.starts();
-        let named = f.named(cx, a);
+        let named = f.held_by(cx, a);
         // Code called by its value is handed these.
         if let Did::Into(_, caps, _, _) | Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) = a.did {
             named.extend_from_slice(supplies_of(cx, caps))

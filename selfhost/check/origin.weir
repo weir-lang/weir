@@ -123,8 +123,9 @@ pub enum Act: forget copy {
     Raises(InstId, Name, Span<ValId>),
     // A built-in's check may fail there, which runs the clause of this `Panic` capability.
     Panics(InstId),
-    // A turn of a loop ends, before which the unit had `.0` locals and `.1` values.
-    Turns(u32, u32),
+    // A turn of a loop ends, whose locals are the `.0`th up to the `.1`th, and before which the unit had
+    // `.2` values.
+    Turns(u32, u32, u32),
     // An abort ends the scope of these, on its way to a guard.
     Quits(Span<LocalId>),
     // An abort of one of some acts may take the path out of a `with` here: a row of `unwinds`.
@@ -423,6 +424,8 @@ pub struct Instance: forget copy {
     pub cap: Option<CapId>,
     // Where the `with` that installs it is, if one here does.
     pub at: u32,
+    // How many locals the unit had there: those are declared around it.
+    pub locals: u32 = 0,
 }
 
 // The state of an instance, which its ops lend: the root of a place that is no local's.
@@ -439,7 +442,7 @@ pub fn instance_of(l: LocalId) -> InstId {
 
 // A turn of a loop around which there are `n` locals and `vals` values ends, its body on line `end`.
 pub fn turns(cx: &mut Cx, n: usize, vals: u32, end: u32) with Alloc, Panic {
-    acts(cx, Act::Turns(number(n), vals), end)
+    acts(cx, Act::Turns(number(n), number(cx.locals.len()), vals), end)
 }
 
 // An abort of acts `from..to` may take the path from here to the `with` of `cap`, around which
@@ -491,6 +494,12 @@ pub fn owns(cx: &mut Cx, l: LocalId, by: u32) with Alloc {
 pub fn draws(cx: &mut Cx, e: &Expr, stores: Bool) with Alloc, Panic {
     let p = path::of(cx, e) ?? return;
     acts(cx, Act::Draws(p, if stores { top(cx, START) } else { NONE }), cx.at)
+}
+
+// The owner that `e` is or leads to is looked at: what it is reached by is used.
+pub fn looks(cx: &mut Cx, e: &Expr) with Alloc, Panic {
+    let p = path::of(cx, e) ?? return;
+    if is_local(p.root) { acts(cx, Act::Names(p.root), cx.at) }
 }
 
 pub fn loses(cx: &mut Cx, v: ValId) with Alloc {
@@ -566,9 +575,10 @@ pub struct Mark: forget copy {
     vals: usize,
     caps: usize,
     rows: usize,
+    codes: usize,
 }
 
-pub const START: Mark = Mark { vals: 0, caps: 0, rows: 0 };
+pub const START: Mark = Mark { vals: 0, caps: 0, rows: 0, codes: 0 };
 
 pub struct Loan: forget copy {
     pub place: Place,
@@ -657,6 +667,8 @@ pub struct Trace {
     lands: BitSet<usize>,
     // The line where the scope of each local ends, by its number.
     closed: Buf<u32>,
+    // Whether a loan of the unit's was told of, or a closure that no loan follows since it lets one out.
+    pub loaned: Bool,
     // The locals declared before they are set.
     pub unset: Buf<LocalId>,
     meets: Buf<Met>,
@@ -793,6 +805,7 @@ impl Trace {
             landings: BitSet::new(),
             lands: BitSet::new(),
             closed: Buf::new(),
+            loaned: false,
             unset: Buf::new(),
             meets: Buf::new(),
             breaches: Buf::new(),
@@ -1363,7 +1376,10 @@ pub fn ran(cx: &mut Cx) with Alloc, Panic {
     let l = cx.here.trace.locks.last().copied() ?? return;
     if l.depth != cx.here.depth { return };
     cx.here.trace.locks.pop();
-    cx.here.trace.ran = if ends { Some(hi) } else { None }
+    cx.here.trace.ran = if ends { Some(hi) } else { None };
+    // It ran here, so its aborts go on from the call.
+    let t = &mut cx.here.trace;
+    for b in &t.breaches { if lo.0 <= b.node.0 <= hi.0 { t.broken.push(b.node) } }
 }
 
 // What comes next follows the callback's body.
@@ -1461,7 +1477,7 @@ pub fn starts(cx: &mut Cx) -> usize {
 // Where the stack is.
 pub fn mark(cx: &Cx) -> Mark {
     let t = &cx.here.trace;
-    Mark { vals: t.stack.len(), caps: t.caps.len(), rows: t.rows.len() }
+    Mark { vals: t.stack.len(), caps: t.caps.len(), rows: t.rows.len(), codes: t.codes.len() }
 }
 
 // Drops what was made and done since `from`: a walk over code that was gone over before.
@@ -1469,7 +1485,8 @@ pub fn undoes(cx: &mut Cx, from: Mark) with Free {
     let t = &mut cx.here.trace;
     t.stack.truncate(from.vals);
     t.caps.truncate(from.caps);
-    t.rows.truncate(from.rows)
+    t.rows.truncate(from.rows);
+    t.codes.truncate(from.codes)
 }
 
 // The value made last, of those since `from`.
@@ -1672,6 +1689,9 @@ pub fn breaches(cx: &mut Cx, from: usize, to: usize, around: usize) with Alloc, 
     let here = at(cx);
     follows(cx, here);
     let node = at(cx);
+    if let Some(l) = cx.here.trace.locks.last().copied() && l.depth == cx.here.depth {
+        acts(cx, Act::Unlocks(l, NONE), cx.at)
+    };
     let ls = cx.locals_in(0, cx.scope());
     ls.retain(|l| cx.local_of(*l).depth == cx.here.depth);
     for &(c, i) in &cx.here.trace.of { if usize::from(c.0) >= around { ls.push(state(i)) } };
@@ -1820,6 +1840,7 @@ pub fn installs(cx: &mut Cx, c: CapId, shared: Bool, finally: Bool, from: Mark) 
         finally,
         cap: Some(c),
         at: cx.at,
+        locals: number(cx.locals.len()),
     };
     let i = instances(cx, i);
     let t = &mut cx.here.trace;
@@ -2266,7 +2287,8 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
     let (tasks, reads) = (false, false);
     for i in from.rows..cx.here.trace.rows.len() {
         reads |= cx.here.trace.rows[i].act is Act::Fields(_);
-        if let Act::Calls(k) = cx.here.trace.rows[i].act { tasks |= hands_task(cx, k) }
+        let Act::Calls(k) = cx.here.trace.rows[i].act else { continue };
+        tasks = tasks || hands_task(cx, k) || gives_executor(cx, k)
     };
     let captures = !(named.is_empty() && used.is_empty() && entered.is_empty() && taken.is_empty());
     let t = &mut cx.here.trace;
@@ -2369,6 +2391,18 @@ fn runs(cx: &mut Cx, b: usize, kids: Span<ValId>, line: u32) with Alloc, Panic {
     for i in 0..b.writes.count() {
         acts(cx, Act::Writes(rows(&cx.here.trace.places, b.writes)[i]), line)
     }
+}
+
+// Whether call `k` gives a function an instance that takes tasks, to which it may hand some.
+fn gives_executor(cx: &Cx, k: u32) -> Bool with Panic {
+    let c = cx.here.trace.calls[k];
+    if !(c.what is Callee::Fn(_)) { return false };
+    rows(&cx.here.trace.deps, c.caps).iter().any(|i| {
+        let e = cx.here.trace.insts[usize::from(i.0)].of ?? return false;
+        rows(&cx.prog.ops, cx.prog.effect(e.effect).ops).iter().any(
+            |o| rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No)),
+        )
+    })
 }
 
 // Whether call `k` performs an op that takes code as a task (R-Held clause 1).
@@ -2554,33 +2588,65 @@ pub fn made_by(cx: &mut Cx) -> &Makers with Alloc, Panic {
     cx.here.made.as_ref().expect("it was made")
 }
 
-// The handle that the borrow `v` points past, as its literal says, or that of the local it is read from.
-pub fn handle_of(cx: &mut Cx, v: ValId) -> Option<TyId> with Alloc, Panic {
-    let v = v;
-    for _ in 0..4 {
-        if v == NONE { return None };
-        let from: Option<Place> = lent_place(&cx.here.trace, v);
-        if from.is_none() {
-            made_by(cx);
-            let made = cx.here.made.as_ref()?;
-            for &(_, r) in made.of(v) {
-                if let Act::Reads(_, p) = cx.here.trace.rows[usize::from(r)].act {
-                    from = Some(p);
-                    break
+// How many values `handles_of` goes back over.
+const FOLLOWED: usize = 64;
+
+// The handles that the borrow `v` may point past, on any path: as its literal says, those of the locals it is
+// read from and, where a call answers one of a mutex, those by which what that was handed leads to one.
+pub fn handles_of(cx: &mut Cx, v: ValId) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    let (left, met): (Buf<(ValId, Bool)>, Buf<ValId>) = (Buf::new(), Buf::new());
+    let locked = if v == NONE { None } else { payload_of(cx, cx.here.trace.val(v).0) };
+    left.push((v, false));
+    made_by(cx);
+    while let Some((v, called)) = left.pop() {
+        if v == NONE || met.contains(&v) || met.len() == FOLLOWED { continue };
+        met.push(v);
+        let places: Buf<Place> = Buf::new();
+        if let Some(p) = lent_place(&cx.here.trace, v) { places.push(p) };
+        let made = cx.here.made.as_ref() ?? return out;
+        for &(_, r) in made.of(v) {
+            let (vs, called) = match cx.here.trace.rows[usize::from(r)].act {
+                Act::Reads(_, p) => {
+                    places.push(p);
+                    continue
+                },
+                Joins(_, vs) => (vs, called),
+                Answers(_, vs, _) => (vs, true),
+                _ => continue,
+            };
+            if called && locked.is_none() { continue };
+            for &u in rows(&cx.here.trace.lists, vs) { left.push((u, called)) }
+        };
+        for &p in &places {
+            if let Some(h) = p.handle && !called && !out.contains(&h) { out.push(h) };
+            if !called && (p.handle.is_some() || p.past) { continue };
+            if let (true, Some(u)) = (called && is_local(p.root) && p.root != SELF, locked) {
+                locks_past(cx, cx.local_of(p.root).ty, u, &mut out)
+            };
+            let made = cx.here.made.as_ref() ?? return out;
+            for &(_, r) in made.of_local(p.root) {
+                if let Binds(_, u) | Stores(_, u, _) = cx.here.trace.rows[usize::from(r)].act {
+                    left.push((u, called))
                 }
             }
-        };
-        let p = from ?? return None;
-        if p.handle.is_some() || p.past { return p.handle };
-        for s in rows(&cx.here.trace.steps, p.steps) { if s is Step::Field(_) { return None } };
-        made_by(cx);
-        let made = cx.here.made.as_ref()?;
-        v = NONE;
-        for &(_, r) in made.of_local(p.root) {
-            if let Act::Binds(_, u) = cx.here.trace.rows[usize::from(r)].act { v = u }
         }
     };
-    None
+    out
+}
+
+// What the mutex holds that a borrow of type `t` is of.
+fn payload_of(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
+    let Ty::Borrow(_, m) = cx.ty(t) else { return None };
+    if let Ty::Mutex(u) = cx.ty(m) { Some(u) } else { None }
+}
+
+// Adds the handles past which a value of type `t` leads to a mutex that may hold a `u`.
+fn locks_past(cx: &mut Cx, t: TyId, u: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+    for p in &holds::positions(cx, t).list {
+        let h = p.handle ?? continue;
+        if p.kind is Lock && !out.contains(&h) && holds::may_be(cx, p.ty, u) { out.push(h) }
+    }
 }
 
 // The type of field `f` of a value of type `t`, whose home is not looked at.

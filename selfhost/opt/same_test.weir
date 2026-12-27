@@ -7,8 +7,8 @@ use std::result::{catch};
 use std::test::{assert, assert_eq, assert_eq_ref};
 use many::{Alone};
 use native::check::{Fault, check};
-use native::drawn::{Kinds, Pauses, asking, divided, knot, program, ranged, tangle};
-use native::mir::{Build, FunId, Inst, Mir, Rep, Rt, Test, Val, load, offset, past, select, test};
+use native::drawn::{Kinds, Pauses, asking, chain, divided, knot, program, ranged, tangle};
+use native::mir::{Bin, Build, FunId, Inst, Mir, Rep, Rt, Test, Val, bin, load, offset, past, select, test};
 use native::model::{World, run};
 use native::step::{split};
 use opt::program::{shortened};
@@ -120,6 +120,19 @@ fn and_one_whose_loops_are_entered_anywhere() with
 }
 
 #[test]
+fn and_one_whose_loops_run_on_into_the_next() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    with XoshiroRandom(Xoshiro::seed(9));
+    for _ in 0..1000 {
+        let (m, f) = chain(below(20) + 4);
+        assert(held(m, f), "it ends")
+    }
+}
+
+#[test]
 fn and_one_of_questions_that_are_asked_again() with
     Alloc {alloc: tail} portable,
     Lock portable,
@@ -171,6 +184,52 @@ fn what_a_constant_divides_is_what_it_did() with
     for whole in [false, true] {
         let (m, f) = divided(whole);
         assert(held(m, f), "it ends")
+    }
+}
+
+// A turn adds 1 to a variable and then, on one way, sets it to what it is: the one way's is no more
+// than the other's.
+#[test]
+fn a_choice_of_what_was_just_set_adds_nothing() with
+    Alloc {alloc: tail} portable,
+    Lock portable,
+    Panic portable,
+{
+    for c in [5u64, 6] {
+        let m = Mir::new();
+        m.start(b"f", &[], None);
+        {
+            with Build(&mut m);
+            let g = Val::Global(global(16, 8));
+            put(Inst::Store(I64, Val::Bits(5), g, 8));
+            put(Inst::Store(I64, Val::Bits(20), past(g, 8), 8));
+            // Nothing knows what is there any more.
+            put(Inst::Exchange(reg(), Rmw::Add, I64, g, Val::Bits(0), SeqCst));
+            put(Inst::Exchange(reg(), Rmw::Add, I64, past(g, 8), Val::Bits(0), SeqCst));
+            let (v, i) = (Val::Slot(slot(8, 8)), Val::Slot(slot(8, 8)));
+            put(Inst::Store(I64, Val::Bits(7), v, 8));
+            put(Inst::Store(I64, Val::Bits(0), i, 8));
+            let is = test(Test::Eq, I64, load(I64, g, 8), Val::Bits(c));
+            let turns = load(I64, past(g, 8), 8);
+            let (top, yes, on, out) = (label(), label(), label(), label());
+            put(Inst::Jump(top));
+            put(Inst::Label(top));
+            let more = bin(Bin::Add, I64, load(I64, v, 8), Val::Bits(1));
+            put(Inst::Store(I64, more, v, 8));
+            put(Inst::Branch(is, yes, on));
+            put(Inst::Label(yes));
+            put(Inst::Store(I64, load(I64, v, 8), v, 8));
+            put(Inst::Jump(on));
+            put(Inst::Label(on));
+            let n = bin(Bin::Add, I64, load(I64, i, 8), Val::Bits(1));
+            put(Inst::Store(I64, n, i, 8));
+            put(Inst::Branch(test(Test::LtU, I64, n, turns), top, out));
+            put(Inst::Label(out));
+            runtime(Rt::OutUint, &[load(I64, v, 8)], None);
+            put(Inst::Return(Val::Null, None))
+        };
+        m.finish();
+        assert(held(m, FunId(0)), "it ends")
     }
 }
 

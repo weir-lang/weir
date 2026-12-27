@@ -10,7 +10,7 @@ use elab::cx::{Cx};
 use elab::emit_item::{origin};
 use elab::hir::{Expr, ExprId, FileId};
 use elab::name::{HEAP, HOME, Name, NONE, SELF_PARAM_TY, SELF_TY};
-use elab::prog::{Item};
+use elab::prog::{Item, PRELUDE};
 use elab::types::{CapParam, DataId, EffectId, FnTyId, Len, NO_ORIGINS, Region, Ty, TyId};
 use print_ty::{In, kind_name};
 use table::{List, rows};
@@ -145,10 +145,25 @@ fn item_to(cx: &Cx, i: Item, out: &mut String) with Alloc, Panic {
         return
     };
     let Some((of, n)) = home(cx, i) else { return out.push('_') };
-    // The entry's items, and the prelude's, are named from the root.
-    if of.0 != 0 {
-        module_to(cx, of, out);
-        if cx.scopes.module(of).path != NONE { out.push_str("::") }
+    // The entry's items, and the prelude's, are named from the root; those of a package by the path that
+    // a `use` in it takes.
+    if of.0 != 0 && cx.scopes.module(of).path != NONE {
+        let here = cx.here.file;
+        let from = if here == FileId(PRELUDE.file) { NONE } else { cx.scopes.module(here).package };
+        let to = cx.scopes.module(of).package;
+        let path = String::new();
+        module_to(cx, of, &mut path);
+        let whole = path.as_bytes();
+        let package = cx.names.text(to);
+        if to != NONE
+            && from == to
+            && package != b"std"
+            && let Some(rest) = whole.strip_prefix(package)
+        {
+            whole = rest.strip_prefix(b"::") ?? whole
+        };
+        out.push_utf8_lossy(whole);
+        out.push_str("::")
     };
     if let Item::Variant(d, _) = i {
         out.push_utf8_lossy(cx.names.text(cx.prog.data(d).name));

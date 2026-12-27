@@ -78,6 +78,13 @@ handler Judged(
                 let by = self.all.aborts_of(cx, cx.here.row, from, to);
                 let run = self.all.between(from, to);
                 let sure = by.is_out() || by.to.iter().any(|c| usize::from(c.0) < around);
+                let ended = Buf::from_slice(rows(&cx.here.trace.ended, ls));
+                if let Some((l, o)) = outlasted(cx, s, &ended, act) {
+                    let only = cx.here.trace.trials_at(act);
+                    if !only.is_empty() { return cx.tries(&only) };
+                    let t = say_escape::gone(cx, Use::Unwinds(l, line), o, false);
+                    blames(cx, (&by, &run), sure, (Rule::Escape, line, &t), self.needs)
+                };
                 for &l in &cx.here.trace.guard_uses(act) {
                     let how = Use::Guard(l, line);
                     let found = lost(cx, &past, Node::Local(l), (act, line), how, self.told);
@@ -151,24 +158,27 @@ fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
             && s.of(Node::Val(v)).iter().any(|o| o.node is Node::Region(_) && o.own)
     };
     let row = cx.here.trace.rows[at];
-    match row.act {
+    if out.literals.iter().any(|l| l.lo <= at && at < l.hi) {
         // Every copy of a handle reaches what is stored past it.
-        Stores(p, v, _) if p.past && v != NONE && cx.borrows(cx.here.trace.val(v).0) => {
-            for b in 0..out.literals.len() {
-                let l = out.literals[b];
-                if at < l.lo || l.hi <= at { continue };
-                let around = s.of(Node::Val(v)).iter().any(
-                    |o| match o.node {
-                        Local(m) => cx.local_of(m).depth < l.depth,
-                        Behind(_) | Region(_) | Own | Fields => true,
-                        _ => false,
-                    },
-                );
-                if around {
-                    out.by.insert(b);
-                }
+        let past = past_handles(cx, s, row);
+        for b in 0..out.literals.len() {
+            let l = out.literals[b];
+            if past.is_empty() { break };
+            if at < l.lo || l.hi <= at { continue };
+            let around = past.iter().any(
+                |o| match o.node {
+                    Local(m) => cx.local_of(m).depth < l.depth,
+                    Behind(_) | Region(_) | Own | Fields => true,
+                    _ => false,
+                },
+            );
+            if around {
+                out.by.insert(b);
             }
-        },
+        }
+    };
+    match row.act {
+        Stores(p, _, _) if p.past => (),
         Stores(p, v, _) if p.root != SELF && of_region(cx, v) => {
             let whole = p.steps.len == 0;
             for b in 0..out.literals.len() {
@@ -212,6 +222,29 @@ fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
         },
         _ => (),
     }
+}
+
+// What row `row` stores past a handle: itself, by what it calls, or in the payload of a mutex that lies there.
+fn past_handles(cx: &mut Cx, s: &Nodes, row: Row) -> Buf<Origin> with Alloc, Panic {
+    let out: Buf<Origin> = Buf::new();
+    match row.act {
+        Stores(p, v, _) => {
+            if v == NONE || !cx.borrows(cx.here.trace.val(v).0) { return out };
+            let past = p.past;
+            for a in &lands(cx, s, p).0 {
+                let Behind(l) = a.node else { continue };
+                let m = cx.here.trace.lock_of(l) ?? continue;
+                past = past || !origin::handles_of(cx, m.mutex).is_empty()
+            };
+            if past { return s.of(Node::Val(v)) }
+        },
+        Calls(_) => for g in &gaining(cx, s, row.act, row.line) {
+            if g.handle.is_none() || !(g.to is Node::Region(_)) { continue };
+            for &o in &g.of { if g.takes(cx, o) { out.push(o) } }
+        },
+        _ => (),
+    };
+    out
 }
 
 // Whether what the unit answers may be lent by its capabilities, or its handler's fields.
@@ -508,7 +541,6 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             names_ended(cx, s, &ended, v, at);
             // An abort's releases are told where it is.
             if cx.here.trace.landings.contains(at) { return };
-            let released: Buf<Region> = Buf::new();
             for i in 0..ls.count() {
                 let Node::Local(l) = node_of(rows(&cx.here.trace.ended, ls)[i]) else { continue };
                 // An owner is released there, through what backs it.
@@ -518,17 +550,12 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                     let own = cx.here.trace.params.contains(&l);
                     let line = if own { cx.here.trace.closed_at(l) ?? line } else { line };
                     used(cx, s, Node::Local(l), (at, line), Use::Release(l, line), told);
-                    // One declared after it was released before it.
-                    for o in &s.reach(cx, Node::Local(l)) {
-                        let Node::Region(r) = o.node else { continue };
-                        if released.contains(&r) {
-                            let how = Use::Release(l, line);
-                            tells(Rule::Escape, line, || say_escape::gone(cx, how, *o, false));
-                            break
-                        }
+                    // What borrows a local that ends here was told of (`outlived`).
+                    if let Some(o) = gone_before(cx, s, &ended, l) && !(o.node is Node::Local(_)) {
+                        let how = Use::Release(l, line);
+                        tells(Rule::Escape, line, || say_escape::gone(cx, how, o, false))
                     }
-                };
-                for &n in &ending(cx, s, &[l]) { if let Node::Region(r) = n { released.push(r) } }
+                }
             }
         },
         Unlocks(l, _) => {
@@ -536,7 +563,7 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             lefts(cx, &found, Some(at), line)
         },
         // What a turn made and moved, with what it held since, ends with it (clause 11).
-        Turns(n, vals) => for &(by, o) in s.all() {
+        Turns(n, to, vals) => for &(by, o) in s.all() {
             if let (Local(h), Lends(call)) = (by, o.node) {
                 if n <= h.0 || !cx.here.trace.is_made_since(call, vals) { continue };
                 let x = Left { by, of: o.node, line: o.line, task: None };
@@ -547,13 +574,13 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                 let (h, l) = (owner_of(cx, q) ?? continue, owner_of(cx, r) ?? continue);
                 // Where the turn leaves its scope before its end, that tells of it too.
                 let left = cx.here.trace.closed_at(l) == Some(line);
-                if n <= h.0 || l.0 < n || s.is_gone(h) || left { continue };
+                if n <= h.0 || l.0 < n || to <= l.0 || s.is_gone(h) || left { continue };
                 let x = Left { by, of: o.node, line, task: None };
                 tells(Rule::Escape, line, || say_escape::left(cx, x, &[x], Some(at), line));
                 continue
             };
             let (Local(h), Local(l)) = (by, o.node) else { continue };
-            if h.0 < n && n <= l.0 && o.ended.is_some() && (o.stale || is_fled(cx, o)) {
+            if h.0 < n && n <= l.0 < to && o.ended.is_some() && (o.stale || is_fled(cx, o)) {
                 let x = Left { by, of: o.node, line: o.line, task: None };
                 tells(
                     Rule::Escape,
@@ -857,7 +884,7 @@ fn unlent(cx: &mut Cx, s: &Nodes, v: ValId, o: Op) with Checking {
             tells(
                 Rule::HandOut,
                 line,
-                || say_escape::unlent(cx, o.node is Node::Own | Node::Fields),
+                || say_escape::unlent(cx, o.node is Node::Own, o.node is Node::Fields),
             );
             return
         }
@@ -1006,14 +1033,16 @@ fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) wi
         Behind(l) => {
             if let Some(m) = cx.here.trace.lock_of(l) {
                 // The payload of a mutex past a handle (clause 14).
-                let h = origin::handle_of(cx, m.mutex) ?? return;
-                let r = match cx.ty(h) {
-                    Ty::Rc(_, r, _) | Ty::Ref(r, _) | Ty::Gen(r, _) => r,
-                    _ => return,
+                for &h in &origin::handles_of(cx, m.mutex) {
+                    let r = match cx.ty(h) {
+                        Ty::Rc(_, r, _) | Ty::Ref(r, _) | Ty::Gen(r, _) => r,
+                        _ => continue,
+                    };
+                    let to = Node::Region(r);
+                    let there = Gain { to, handle: Some(h), line: m.line, of: Buf::new(), ..*g };
+                    in_region(cx, s, &there, r, &of, called)
                 };
-                let to = Node::Region(r);
-                let there = Gain { to, handle: Some(h), line: m.line, of: Buf::new(), ..*g };
-                return in_region(cx, s, &there, r, &of, called)
+                return
             };
             return unkept(cx, s, l, g.line, &of)
         },
@@ -1115,7 +1144,7 @@ fn in_region(cx: &mut Cx, s: &Nodes, g: &Gain, r: Region, of: &Buf<Origin>, call
         None
     } else {
         let t = if g.made == ERROR { g.ty } else { g.made };
-        readers(cx, t, &mut by);
+        if !readers(cx, t, &mut by) && by.is_empty() { return };
         Some(t)
     };
     for o in &s.reached(cx, of, ERROR) {
@@ -1317,8 +1346,10 @@ fn lost(
         })
     };
     let how = how;
-    // A write ended what it borrows: that is the cause, whatever else is gone (R-Loan).
-    if found.iter().any(|o| o.stale) { return None };
+    // A write ended what it borrows: that is the cause, whatever else is gone (R-Loan), if it was told: a
+    // loan knows more of the places that it is of than a node does.
+    let loaned = cx.here.trace.loaned;
+    if found.iter().any(|o| o.told || loaned && o.stale) { return None };
     let borrow = match by {
         Local(l) => cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _),
         Val(v) => cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _),
@@ -1421,6 +1452,44 @@ fn crossed(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, on: (usize, u32), over: &B
     out
 }
 
+// Of `ls`, locals and states of instances that end together at row `at`, an owner that is released after what
+// it depends on, and that: the last declared ends first (R-Owner clause 13).
+fn outlasted(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, at: usize) -> Option<(LocalId, Origin)> with
+    Alloc,
+    Panic,
+{
+    for &l in ls {
+        let Node::Local(l) = node_of(l) else { continue };
+        let t = cx.local_of(l).ty;
+        let owned = cx.owns(t).any(Owns::RELEASED) && !(cx.ty(t) is Ty::Borrow(_, _));
+        if !owned || s.is_gone(l) { continue };
+        if let Some(o) = gone_before(cx, s, ls, l) {
+            return Some((l, Origin { ended: Some(at), ..o }))
+        }
+    };
+    None
+}
+
+// What local `l` depends on that ends before it does, of `ls`, which end together.
+fn gone_before(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, l: LocalId) -> Option<Origin> with
+    Alloc,
+    Panic,
+{
+    let over: Buf<Node> = Buf::new();
+    for &m in ls {
+        let first = match node_of(m) {
+            Local(m) => l.0 < m.0 && !s.is_gone(m) && !cx.is_copy(cx.local_of(m).ty),
+            State(i) => l.0 < cx.here.trace.insts[i.0].locals,
+            _ => false,
+        };
+        if first { over.extend_from_slice(&ending(cx, s, &[m])) }
+    };
+    if over.is_empty() { return None };
+    s.reach(cx, Node::Local(l)).iter().find(
+        |o| o.ended.is_none() && !o.stale && over.contains(&o.node),
+    ).copied()
+}
+
 // What breaks a rule where an abort at `line` leaves the unit, its guards run: what outlives it keeps no
 // borrow of what ends (R-Store clauses 6 and 7), and no owner is released after what backs it.
 fn fled(cx: &mut Cx, s: &Nodes, u: Unwound, line: u32) -> Buf<(Rule, u32, Told)> with Alloc, Panic {
@@ -1443,11 +1512,9 @@ fn fled(cx: &mut Cx, s: &Nodes, u: Unwound, line: u32) -> Buf<(Rule, u32, Told)>
         }
     };
     for &x in &all { out.push((Rule::Store, x.line, say_escape::fled(cx, x, &all, line))) };
-    let over: Buf<InstId> = Buf::new();
     for &l in &ls {
         let l = match node_of(l) {
             State(i) => {
-                over.push(i);
                 // A task runs until its executor ends.
                 for o in &s.reach(cx, Node::Tasks(i)) {
                     if o.stale || o.ended.is_none() || !is_lost(cx, *o) { continue };
@@ -1462,14 +1529,15 @@ fn fled(cx: &mut Cx, s: &Nodes, u: Unwound, line: u32) -> Buf<(Rule, u32, Told)>
         let t = cx.local_of(l).ty;
         let owned = cx.owns(t).any(Owns::RELEASED) && !(cx.ty(t) is Ty::Borrow(_, _));
         if !owned || s.is_gone(l) { continue };
-        for o in &s.reach(cx, Node::Local(l)) {
-            // What ended before is lost to it on any path.
-            let gone = o.ended.is_some() && is_lost(cx, *o);
-            let here = if let Inst(i) = o.node { over.contains(&i) } else { false };
-            if o.stale || !gone && !here { continue };
-            out.push((Rule::Escape, line, say_escape::gone(cx, Use::Release(l, line), *o, false)));
+        // What ended before is lost to it on any path.
+        let lost: Option<Origin> = None;
+        for &o in &s.reach(cx, Node::Local(l)) {
+            if o.stale || o.ended.is_none() || !is_lost(cx, o) { continue };
+            lost = Some(o);
             break
-        }
+        };
+        let o = lost ?? gone_before(cx, s, &ls, l) ?? continue;
+        out.push((Rule::Escape, line, say_escape::gone(cx, Use::Release(l, line), o, false)))
     };
     out
 }
@@ -1480,6 +1548,9 @@ fn unwound(cx: &mut Cx, s: &Nodes, u: Unwound, on: (usize, u32), over: &Buf<Regi
     let ls = Buf::from_slice(rows(&cx.here.trace.ended, u.ends));
     let on = (on.0, if u.at == 0 { on.1 } else { u.at });
     for (rule, at, t) in &crossed(cx, s, &ls, on, over) { tells(*rule, *at, || told(&t.text)) };
+    if let Some((l, o)) = outlasted(cx, s, &ls, on.0) {
+        tells(Rule::Escape, on.1, || say_escape::gone(cx, Use::Unwinds(l, on.1), o, false))
+    };
     let found = left_by(cx, s, u.ends);
     lefts(cx, &found, None, u.at)
 }
@@ -1640,9 +1711,18 @@ fn outlived(cx: &Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, end:
             Region(r) => {
                 let l = owner_of(cx, r);
                 if l.is_some_and(|l| s.is_gone(l)) {
-                    let Some(Node::Local(m)) = s.carrier(r) else { continue };
-                    if s.is_gone(m) { continue };
-                    l = Some(m)
+                    match s.carrier(r) {
+                        Some(Node::Local(m)) if !s.is_gone(m) => {
+                            l = Some(m);
+                        },
+                        // It leaves the scope as its value.
+                        Some(Node::Val(k)) if k == v && o.node is Node::Local(_) => {
+                            let line = cx.here.trace.val(v).1;
+                            out.push((Rule::Escape, Left { by: Node::Val(v), line, ..x }));
+                            continue
+                        },
+                        _ => continue,
+                    }
                 };
                 let by = if let (Some(l), Node::Local(_)) = (l, o.node) {
                     Node::Local(l)

@@ -77,6 +77,8 @@ pub struct Origin: forget copy {
     pub ended: Option<usize>,
     // Whether what was there was written over, or lent `&mut`, since: a use of it is R-Loan's.
     pub stale: Bool,
+    // Whether that it outlives what it borrows was told of where it was stored.
+    pub told: Bool,
     // Where the holder got it, and the call by name that handed it to the closure that did.
     pub line: u32,
     pub passed: Option<u32>,
@@ -94,6 +96,7 @@ impl Eq for Origin {
             && self.first == o.first
             && self.exclusive == o.exclusive
             && self.stale == o.stale
+            && self.told == o.told
             && self.deep == o.deep
             && self.ended == o.ended
             && self.passed == o.passed
@@ -558,6 +561,7 @@ pub fn whole(node: Node, ty: TyId, line: u32) -> Origin {
         exclusive: false,
         ended: None,
         stale: false,
+        told: false,
         deep: false,
         line,
         passed: None,
@@ -832,7 +836,11 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
     let Row { act, line, .. } = cx.here.trace.rows[at];
     match act {
         Gone(l, v) => gone(cx, s, l, v, at),
-        Ends(l, _) => gone(cx, s, l, NONE, at),
+        Ends(l, _) => {
+            let gained = gaining(cx, s, act, line);
+            gains(cx, s, &gained);
+            gone(cx, s, l, NONE, at)
+        },
         Takes(v, loan) => takes(cx, s, v, loan, line),
         Reads(v, p) => reads(cx, s, v, p, line),
         Joins(v, vs) => {
@@ -889,7 +897,11 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         Unlocks(l, _) => unlocks(cx, s, l.lent, l.of.mutex, l.of.line),
         // The body's own regions are made anew.
         Runs(_) => s.clears(RETURNED),
-        Installs(i, vs) => installs(cx, s, i, &listed(cx, vs), line),
+        Installs(i, vs) => {
+            let gained = gaining(cx, s, act, line);
+            gains(cx, s, &gained);
+            installs(cx, s, i, &listed(cx, vs), line)
+        },
         // Its clauses may keep what the fields borrow past the use (clause 6).
         Enters(i, _) => {
             for &o in &s.reach(cx, Node::State(i)) {
@@ -936,11 +948,12 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         },
         // What a closure called by name answers its call does (`calls`).
         Exits(v, inner) => if inner && v != NONE { gives(s, Node::Val(v), RETURNED, line) },
-        Turns(n, _) => {
+        Turns(n, to, _) => {
             s.held.retain(
                 |h| match h.1.node {
                     // One around it that an abort left so holds what is no more all the same.
-                    Local(l) if n <= l.0 => match h.0 {
+                    // A closure whose body has the loop may be handed what its caller declared since.
+                    Local(l) if n <= l.0 < to => match h.0 {
                         Local(k) => k.0 < n && is_fled(cx, h.1),
                         _ => false,
                     },
@@ -1092,7 +1105,8 @@ fn opens(cx: &Cx, s: &mut Nodes, l: LocalId) with Alloc, Panic {
     let r = cx.local_of(l).region ?? return;
     if cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) { return };
     s.over.retain(|d| d.0 != r);
-    s.clears(Node::Region(r));
+    // One whose owner was moved there is the one it was, with what it holds.
+    if s.carrier(r).is_none() { s.clears(Node::Region(r)) };
     for &o in &s.of(Node::Local(l)) {
         s.holds(Node::Region(r), Origin { own: false, ..o });
     }
@@ -1411,15 +1425,16 @@ fn unlocks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with All
         let outside = if let Node::Local(h) = by { h.0 < l.0 } else { false };
         if !outside || o.node != Node::Behind(l) || !o.own { continue };
         // That it does is told of where the lock ends, and no use of it.
-        for m in &of { kept.push((by, Origin { node: m.node, first: m.first, stale: true, ..o })) }
+        for m in &of {
+            let at = Origin { node: m.node, first: m.first, stale: true, told: true, ..o };
+            kept.push((by, at))
+        }
     };
     for &(by, o) in &kept {
         s.holds(by, o);
     };
     // One past a cell's handle is what every copy of that reaches.
-    if let Some(h) = origin::handle_of(cx, v) {
-        copies_hold(cx, s, h, &s.of(Node::Behind(l)), line)
-    };
+    for &h in &origin::handles_of(cx, v) { copies_hold(cx, s, h, &s.of(Node::Behind(l)), line) };
     s.held.retain(|h| h.0 != Node::Behind(l) && h.1.node != Node::Behind(l))
 }
 
