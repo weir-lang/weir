@@ -3286,6 +3286,21 @@ impl Ctx {
         self.nodes.elements.contains_key(&o)
     }
 
+    /// What a write landing on `storage` writes outside the callbacks of the locks run here
+    /// (`LockRun`): in one, what the payload points to is a stand-in made for its parameter, and
+    /// outside it, the storage what holds the mutex reaches (R-OverflowFact clause 9).
+    pub(super) fn past_payload(&self, flow: &Flow, storage: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let past = |run: &&Rc<LockRun>| {
+            let payload = run.lent.first().map(|&y| flow.origins(y));
+            (run.lent.iter().skip(1))
+                .any(|x| storage.contains(x) && !payload.is_some_and(|p| p.contains(x)))
+        };
+        (self.locks.iter().filter(past))
+            .flat_map(|run| flow.reach(&run.holder))
+            .filter(|&x| self.locals[x].kind != LocalKind::Loan)
+            .collect()
+    }
+
     /// Element node `e` and the element nodes it may lend from: a range of a view, the view's
     /// range, and so on, each view it may be a range of (empty when `e` is no element node).
     pub(super) fn element_ancestors(&self, e: usize) -> Vec<usize> {
