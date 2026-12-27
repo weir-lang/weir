@@ -19,8 +19,8 @@ use rt::group::{};
 use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, Working, is_timer};
 use rt::label::{is_killed, label_in, label_of, label_out};
 use rt::park::{cancel_named, group_of, plain, was_cancelled};
-use rt::shard::{free_slot, my_shard, naps, next, notify, notify_quiet, quiet, ready, shards};
-use rt::shard::{take_held, tell_progress};
+use rt::shard::{free_slot, my_shard, naps, next, notify, notify_quiet, quiet, shards};
+use rt::shard::{ready_on, take_held, tell_progress};
 use rt::slots::{Answer, CHUNKS, Completion, DONE, EMPTY, Frame, GROUP, INFLIGHT, JOINED, JOINING, MAPPED};
 use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Serial, Shard, Slot, Store, TABLE, TURN, Table};
 use rt::slots::{Ticket, alloc, chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
@@ -113,8 +113,8 @@ export "C" fn weir_rt_slot_push_ready(t: usize, k: usize) with Working {
     // A task that has run puts itself back.
     if !is_real() && k.get().state != 0 { me.get().yields +%= 1 };
     // A sleeper this read misses finds the task by the notice of `ready`.
-    if 0 < t.get().sleepers.load(Relaxed) && notify(t, false, my_shard(t), k) { return };
-    ready(t, k, 0)
+    if 0 < t.get().sleepers.load(Relaxed) && notify(t, false, me, k) { return };
+    ready_on(t, me, k, 0)
 }
 
 // What `slot_next` answers: none ready and none running; one, in hand; none ready while some run,
@@ -133,29 +133,36 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
     s.none_inflight = -1;
     s.owes = false;
     let k = find(me);
-    if k.is_none() {
-        if *in_par() == 0 {
-            if quiet(t).is_none() { return WAIT };
-            s.row_ends();
-            return NONE
-        };
-        match wait_next(t, me) {
-            Ok(got) => {
-                k = got;
-            },
-            Err(inflight) => {
-                // The count is told with the answer, for the loop to leave by both: read later, it
-                // may be 0 because an op completed since, whose continuation is ready.
-                s.row_ends();
-                s.none_inflight = inflight;
-                s.none_by = mine().serial.0;
-                return NONE
-            },
-        }
-    };
+    if k.is_none() { found_none(t, me) } else { taken(s, k) }
+}
+
+// `k` is in the thread's hand.
+fn taken(s: &mut Shard, k: At<Frame>) -> i64 {
     s.hand.store(k.0, Relaxed);
     s.due -%= 1;
     TAKEN
+}
+
+// A `slot_next` that found none, or is to give way: apart, so that one that takes keeps nothing for it.
+#[inline(never)]
+fn found_none(t: At<Table>, me: At<Shard>) -> i64 with Working {
+    let s = me.get();
+    if *in_par() == 0 {
+        if quiet(t).is_none() { return WAIT };
+        s.row_ends();
+        return NONE
+    };
+    match wait_next(t, me) {
+        Ok(k) => taken(s, k),
+        Err(inflight) => {
+            // The count is told with the answer, for the loop to leave by both: read later, it may
+            // be 0 because an op completed since, whose continuation is ready.
+            s.row_ends();
+            s.none_inflight = inflight;
+            s.none_by = mine().serial.0;
+            NONE
+        },
+    }
 }
 
 // The continuation that a `slot_next` finds, or none. So while a thread finds continuations ready,

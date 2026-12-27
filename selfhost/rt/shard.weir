@@ -188,7 +188,11 @@ pub fn push(at: At<Shard>, k: At<Frame>, done: i32) -> i64 with Futex, Heap {
 
 // Queues `k` on this thread's shard, and chooses a sleeper unless an idle owner takes it next.
 pub fn ready(t: At<Table>, k: At<Frame>, done: i32) with Working {
-    let me = my_shard(t);
+    ready_on(t, my_shard(t), k, done)
+}
+
+#[inline]
+pub fn ready_on(t: At<Table>, me: At<Shard>, k: At<Frame>, done: i32) with Futex, Heap, Host {
     let was = push(me, k, done);
     if was == 0 && me.get().idle.load(Relaxed) != 0 { return };
     let _ = notify(t, false, me, At(0));
@@ -299,10 +303,6 @@ pub fn take_held(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     k
 }
 
-// This thread's oldest, or another's, or none.
-#[inline]
-pub fn next(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
-    if 0 < me.get().len.load(SeqCst) {
 // The place of `at`'s oldest in its ring, if it has one.
 fn oldest(at: At<Shard>) -> Option<usize> with Futex {
     let s = at.get();
@@ -313,12 +313,18 @@ fn oldest(at: At<Shard>) -> Option<usize> with Futex {
     head
 }
 
+// This thread's oldest, or another's, or none.
+#[inline]
+pub fn next(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
+    if 0 < me.get().len.load(SeqCst) {
         let k = pop(me);
         if !k.is_none() { return k }
     };
     others(me)
 }
 
+// Apart, so that a thread that takes its own keeps nothing for the search.
+#[inline(never)]
 fn others(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     let t = me.get().table;
     // The newest come first, and those past the bitmaps are.
