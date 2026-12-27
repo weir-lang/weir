@@ -315,7 +315,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             self.relocate_pool(r, fplace, true);
         }
         for (p, t) in hdecl.fields.iter().zip(&field_tys) {
-            if self.holds_home_owner(t) {
+            if self.reaches_home_owner(t) {
                 let f = HField::State(&p.name);
                 let fplace = self.frame_field_place(frame_ptr, frame_sname, f)?;
                 self.note_held_owner_fields(t, fplace, true);

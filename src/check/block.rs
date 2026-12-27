@@ -449,9 +449,10 @@ impl<'p> Checker<'p> {
             }
             let mut regions = Vec::new();
             l.ty().regions(&mut regions);
-            let ended = regions
-                .iter()
-                .find(|r| (ctx.region_binder(r)).is_some_and(|b| self.dead(ctx, flow, b)));
+            let ended = regions.iter().find(|r| {
+                (ctx.region_binder(r)).is_some_and(|b| self.dead(ctx, flow, b))
+                    && !self.idx.owns_region(l.ty(), r)
+            });
             if let Some(r) = ended {
                 let msg = format!(
                     "`{}: {}` is still owed where this path ends, after the owner of region `{r}` ended on it",

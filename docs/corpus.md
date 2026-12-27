@@ -2370,7 +2370,35 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-onabort-terminal-block** ✅ R-OnAbort An `on_abort` block may end in a terminal op
 
+**R-owned-struct-arc-clones-race** ❌ R-Spawn: two tasks hold an `Arc` clone each of a struct owning its home, and one writes a node of the region both share
+
+**R-owned-struct-crossed-alias** ❌ R-Escape: a `Ref`, a borrow of a node and a borrow stored in a node, each kept from before a struct owning its home crossed, used once the struct or what the node borrows is gone
+
+**A-owned-struct-crosses** ✅ R-Escape: a struct owning its home goes through a generic call, a call naming its region, `arc`, a `Mutex` and a chain of them, and its nodes are read where it lands
+
+**R-owned-struct-emptied-alias** ❌ R-Escape: a `Ref` taken out of the struct in a parameter's `Option`, used after the parameter is emptied by an assignment, by a callee or by a move
+
+**A-owned-struct-late-store-join** ✅ R-Escape: R-owned-struct-late-store-join's neighbour: what the storing path's store borrows outlives every use past the join
+
+**R-owned-struct-late-store-join** ❌ R-Escape: a borrow stored into the home of a struct already in an `Option`, on one path of a branch or of a loop, is used past the join once what it borrows is gone: read in place, through a borrow kept, by a closure, or through a `Ref` taken from the struct moved out again
+
+**A-owned-struct-left-block** ✅ R-Escape: R-owned-struct-left-block's neighbour: a block's and an arm's value carry the struct and its home out, with a borrow stored that outlives both
+
+**R-owned-struct-left-block** ❌ R-Escape: a borrow stored into the home of a struct whose binder ended with an earlier block, read once what it borrows is gone
+
+**A-owned-struct-moved-into-task** ✅ R-Held: a struct owning its home, a bare arena, and two `Arc` clones of the struct go into tasks that may run elsewhere, which write what they own alone and read what they share
+
+**A-owned-struct-param-read** ✅ R-Escape: R-owned-struct-param-released's neighbours: the `Ref` is read while the parameter still owns the home, and the struct is handed back under the region the signature names
+
+**R-owned-struct-param-released** ❌ R-Escape: a function handed a struct owning its home, bare, in the ambient region or in an `Option`, reads a node through a `Ref` it took out first, after the struct is gone
+
+**A-owned-struct-pool-places** ✅ R-Home: a pool owned by a struct is found where the struct is: a handler's field, a box, an assigned box, a struct in an `Option`, and the variable a borrow named before a move
+
 **A-owned-struct-wrapped-dropped** ✅ R-Home: a struct owning its home, inside an `Option`, an array or another struct, is dropped, destroyed or taken out again: its home goes with it
+
+**R-owned-struct-wrapped-home-store** ❌ R-Store: a borrow of a local stored into the home of a struct inside a parameter's `Option`, `Arc` or destructible wrapper, read once the local is gone: by the caller, through its clone, or by the destructor
+
+**A-owned-struct-wrapped-param** ✅ R-Escape: the neighbours of R-owned-struct-wrapped-home-store and -emptied-alias: a `Ref` taken out of the struct in a parameter's `Option` or `Box` is used while the parameter lives, beside a panic, and the parameter is emptied and moved once nothing uses the `Ref`
 
 **A-owner-handed-apart** ✅ R-Spawn: R-owner-handed-writes-fact's neighbours: an arena whose allocator writes a node is handed on beside a handle into its own storage and a borrow of it, a borrow of another region, a callback that reads the node and runs none of its holder's code, in a struct that borrows elsewhere, beside a callback that gives a handle to another region, and beside a borrow of a struct holding an arena there
 
@@ -8975,7 +9003,7 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-canon-replace** ❌ R-HandOut, W-Type: a canonical handler whose clause overwrites its `T` in place, declared at `T = Pool`
 
-**R-owner-generic-closure-replace** ❌ R-Escape, R-Loan, W-Type: a closure in a generic body overwrites its `T` in place, called at `T = Pool`
+**R-owner-generic-closure-replace** ❌ R-Loan, W-Type: a closure in a generic body overwrites its `T` in place, called at `T = Pool`
 
 **R-owner-generic-forget-old** ❌ W-Type
 
@@ -8983,9 +9011,9 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **A-owner-generic-mut-no-write** ✅ R-Owner: a generic callee given `&mut T` at `T = Pool` whose footprint writes nothing through it does not overwrite the owner (value 3)
 
-**R-owner-generic-replace** ❌ R-Escape, W-Type
+**R-owner-generic-replace** ❌ W-Type
 
-**R-owner-generic-replace-nested-mut** ❌ R-Escape, W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
+**R-owner-generic-replace-nested-mut** ❌ W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
 
 **A-owner-generic-replace-plain** ✅ R-Owner: a generic callee that overwrites its `T` in place, forwarded through another, at a type that is no owner (value 3)
 
@@ -9001,13 +9029,13 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-replace-arena-field** ❌ R-Escape, W-Type
 
-**R-owner-replace-field** ❌ R-Escape, W-Type
+**R-owner-replace-field** ❌ W-Type
 
 **R-owner-replace-handler-state** ❌ R-Store, W-Type
 
 **R-owner-replace-local** ❌ R-Escape, W-Type
 
-**R-owner-replace-mut-local** ❌ R-Escape, W-Type
+**R-owner-replace-mut-local** ❌ W-Type
 
 **R-owner-replace-param-callee** ❌ W-Type
 

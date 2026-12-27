@@ -918,12 +918,10 @@ impl<'p> Checker<'p> {
                     self.hold_task(ctx, flow, t);
                 }
                 // A moved capture is the task's own: the closure depends on what it borrows
-                // and the regions its type names, not on its local, which the move ends.
+                // and the regions it does not own, not on its local, which the move ends.
                 for &(id, m) in &moved {
                     captured.extend(flow.origins(id).iter().copied());
-                    let mut regions = Vec::new();
-                    ctx.locals[id].ty().regions(&mut regions);
-                    captured.extend((regions.iter()).filter_map(|r| ctx.region_binder(r)));
+                    captured.extend(self.region_owners(ctx, flow, ctx.locals[id].ty()));
                     let (o, what) = (flow.origins(id).clone(), ctx.locals[id].label());
                     self.moved_ends_reborrows(ctx, flow, &o, || what, m.span);
                     self.move_out(ctx, flow, id, true, m.span);

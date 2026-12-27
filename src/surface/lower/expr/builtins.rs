@@ -4,11 +4,11 @@ use super::BodyLowerer;
 use crate::surface::SRule;
 use crate::surface::lower::ity::{IRegion, ITy};
 use crate::surface::read::ast;
-use crate::syntax::RootEffect;
 use crate::syntax::{
     AtomicOp, Builtin, CapArg, ConvertOp, Expr, ExprKind, FloatOp, FloatTy, GenOp, IntTy, Kind,
     Mutability, RegionClass, SigTy, SlotOp, Span,
 };
+use crate::syntax::{HOME, RootEffect};
 
 /// The prelude's `Ordering`, an atomic operation's memory order.
 fn ordering_ty() -> ITy {
@@ -828,9 +828,18 @@ impl BodyLowerer<'_> {
                 for extra in args.iter().skip(1) {
                     core_args.push(self.lower_expr(extra, None).0);
                 }
-                let resolved_elem = Box::new(self.infer.resolve(&elem_var));
+                let mut resolved_elem = Box::new(self.infer.resolve(&elem_var));
                 if explicit_targs.is_none() {
                     core_targs = vec![((*resolved_elem).clone(), span)];
+                }
+                // An owned payload is homed in the mutex's own region, which only a `Mutex` type
+                // names (R-Home clause 15).
+                if let ITy::Named(n, home @ Some(_), _) = &mut *resolved_elem
+                    && !atomic
+                    && self.env.decls.owns_home(n)
+                {
+                    *home = Some(IRegion::Named(HOME.to_string()));
+                    core_targs.clear();
                 }
                 if atomic {
                     ITy::Atomic(resolved_elem)
