@@ -6487,7 +6487,9 @@ The survivors of the mutation pass every `src/` line since `refs/weir/mutated` s
 
 The survivors of the landing pass over frozen-referent's views, moved homes and `dyn` calls (decisions 7100–7102; mutants.land/5fbef268-6c20c780.txt) that change a run outcome: what a use of a raw view whole checks (`view_stamp`), what a pointer read past a handle freezes (`ptr_past`), and which objects a store through a span whose home was taken apart stamps (`M::set_home`, `M::home`).
 
-**R-frozen-box-home-replaced-read-old** ❌ R-Loan: a byte stored through a span of a boxed struct's `b.s.b` after `replace` took `b.s` out to `old`, under a shared borrow of `old`, then `*w` reborrowed; the store stamps the struct that still holds the byte array, wherever it now lives
+**R-frozen-box-home-replaced-read-old** ❌ R-Loan: a byte stored through a span of a boxed struct's `b.s.b` after `replace` took `b.s` out to `old`, under a shared borrow of `old`, then `*w` reborrowed
+
+**R-frozen-box-home-unboxed-read-old** ❌ R-Escape: a byte stored through a span of a boxed struct's `b.s.b` after `unbox` took the struct out to `old`, under a shared borrow of `old`, then `*w` reborrowed; the store stamps the struct that still holds the byte array, wherever it now lives
 
 **A-frozen-raw-view-other-slot-written** ✅ value 3: a shared view of slots 0 and 1 of a raw allocation read after slot 3, outside its range, was written; a use of a view whole checks the slots in its range, not the whole allocation
 
@@ -6526,6 +6528,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **A-abort-forgets-ended-locals-at-cap** ✅ R-OverflowFact: as A-abort-forgets-ended-locals with 64 locals equal to `x`, as many as a term may be related to: `x <= z` after the `with` still holds, the 64 ended locals being forgotten before it is assumed
 
 **A-abort-guard-closure-with-parameter** ✅ R-OnAbort: an `on_abort` block calls a function with a closure that has a parameter and a captured local of the block
+
+**A-array-overwritten-under-a-view** ✅ R-Array: a store over the place an array lies in, through a handle, writes its elements there and ends no storage: a view taken before reads what is stored, of a field, a nested struct's, an element that is an array, a value whole, by assignment, `replace` or `swap`
+
+**A-array-overwritten-under-an-element** ✅ R-Array: A-array-overwritten-under-a-view of an element borrowed out of the view by `std::slice`, which the store through the handle writes in place
 
 **R-bound-answer-glue-body-never-suspends** ❌ R-Bound: a clause destroys what `resume` answers, so the body's type may have no glue that performs, also where the body performs nothing on the handler
 
@@ -12363,6 +12369,8 @@ What shared-reached storage owns is immutable through it: each `R-owned-cell-*` 
 
 A shared borrow into an `Rc` or `Arc` payload lends, shared, the place holding the handle: each `R-rc-holder-*` case replaces that place (a local, an `Arc`, a struct field, an `&mut`'s target, a `Box` payload, an exclusive receiver's state field) directly, in a closure, in a callee handed `&mut` or in a loop while the borrow lives, then destroys the old handle's last copy, so the borrow's read is object-liveness unchecked. The `A-rc-holder-*` neighbours keep what the loan does not cover: a clone kept, a `Ref` copy, a holder behind a shared borrow, the payload written in place, another field, code writing through an `&mut` in the payload.
 
+**R-array-overwritten-before-a-callee-reads-it** ❌ R-Spawn: a callee writes an array whole through a handle and then reads its view of it, which native code takes for storage nothing else writes: the view is of the elements the store put there (decision 16652)
+
 **R-frozen-device-tail-raw-slot** ❌ W-Type: an unrelated `let`; unchecked, a shared `ptr_ref` of a raw block's last slot is read after `op_fstat` put its 128-byte record through a writing view of all 129 slots
 
 **A-loan-element-view-call-keeps-node** ✅ R-Loan: a callee writing through a range of a view of a pool element's field leaves the element's borrow live
@@ -15853,9 +15861,9 @@ Bit counts, byte swaps and rotations of fixed-width integers, scalar and lane-wi
 
 **A-array-field-range-live** ✅ R-Loan: a range of an array field's view is read while its struct lives, and a write to another field does not end its loan; the control of decision 10050's field path
 
-**R-array-field-range-write** ❌ R-Loan: a range of the view of an array field lies at that field's path, so writing the field ends its loan and a later read through the range is R-Loan; run unchecked, the read after the write is the `raw` monitor's, the old array's storage replaced (decision 10050)
+**R-array-field-range-write** ❌ R-Loan: a range of the view of an array field lies at that field's path, so writing the field ends its loan and a later read through the range is R-Loan; run unchecked, the read after the write is the `frozen-referent` monitor's, the elements written in place (decisions 10050, 16652)
 
-**R-array-field-subrange-write** ❌ R-Loan: a range of a range of an array field's view lies at that field's path too, through the range it is a range of, so writing the field ends its loan; run unchecked, the read after the write is the `raw` monitor's (decision 10050)
+**R-array-field-subrange-write** ❌ R-Loan: a range of a range of an array field's view lies at that field's path too, through the range it is a range of, so writing the field ends its loan; run unchecked, the read after the write is the `frozen-referent` monitor's (decisions 10050, 16652)
 
 **R-array-fn-elements** ❌ W-Type: a `fn` value is second-class, so no array holds one; a boxed closure (`Box[r] dyn fn…`) can be an element (decision 4350)
 

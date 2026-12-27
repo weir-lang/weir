@@ -18,7 +18,8 @@ pub struct Target {
     /// A directory prefix: the target joins only a pass with a mutant there (`native`: the
     /// native lowering's suite joins a pass over `src/native/` alone, decision 9100).
     pub only_for: Option<&'static str>,
-    /// Tests the pass neither records nor runs (exact names), as `suite::SKIP`'s sweeps.
+    /// Tests the pass neither records nor runs, as `suite::SKIP`'s sweeps: exact names, or, one
+    /// that ends in `/`, every test below that directory.
     pub skip: &'static [&'static str],
     pub cases: Cases,
 }
@@ -83,6 +84,13 @@ pub const TARGETS: &[Target] = &[
     every("spec"),
     every("examples"),
     every("cli"),
+    // A test a case file (tests/cases.rs), so the text of diagnostics, the packages' commands and
+    // each command's answer have their killers. What is under cli/ took 496 CPU-s, 0.8 a case; the
+    // others build native programs and run them for minutes.
+    Target {
+        skip: &["tests/cases/native/", "tests/cases/std/"],
+        ..every("cases")
+    },
     every("incremental"),
     every("surface"),
     // 3,113 loads that nearly every surface-lowering function reaches: a survivor there ran
@@ -168,9 +176,11 @@ fn target(name: &str) -> Option<&'static Target> {
     TARGETS.iter().find(|t| t.name == name)
 }
 
-/// The tests of target `name` the pass skips.
-pub fn skipped(name: &str) -> &'static [&'static str] {
-    target(name).map_or(&[], |t| t.skip)
+/// Whether the pass leaves out test `test` of target `name` (`Target::skip`).
+pub fn skips(name: &str, test: &str) -> bool {
+    let skip = target(name).map_or(&[][..], |t| t.skip);
+    skip.iter()
+        .any(|s| test == *s || s.ends_with('/') && test.starts_with(s))
 }
 
 /// Which of target `name`'s tests a pass records and runs.
@@ -368,6 +378,16 @@ fn in_tree(tree: &Path, span: &Value) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A target leaves out the tests it names, and those below a directory it names.
+    #[test]
+    fn a_skip_is_a_name_or_a_directory() {
+        assert!(skips("cases", "tests/cases/std/a.case"));
+        assert!(!skips("cases", "tests/cases/cli/std.case"));
+        assert!(skips("native", "corpus_accept_differential"));
+        assert!(!skips("native", "corpus_accept_differential_2"));
+        assert!(!skips("corpus", "accept/A.w"));
+    }
 
     /// A sample is a fixed spread over the sorted names, as `WEIR_STD_BASE_N` picks; `Every`
     /// keeps the listing as it is.
