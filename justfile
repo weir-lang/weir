@@ -231,6 +231,9 @@ check:
 land branch: _host-room
     #!/usr/bin/env bash
     set -uo pipefail
+    # What a build or a run reads of its caller's: an export left in a shell failed seven cases at
+    # the end of a landing (a commit's name in `weir --version`).
+    unset WEIR_COMMIT WEIR_ROOT WEIR_RT WEIR_DEVICE WEIR_CPU
     # An edit given a relative path from another worktree lands here (rule 19); merge only a clean tree.
     git diff --quiet && git diff --cached --quiet || { echo "land: the checkout has uncommitted changes (an edit meant for another worktree? rule 19); commit or move them first" >&2; git status --short --untracked-files=no >&2; exit 1; }
     ! git merge-base --is-ancestor "{{branch}}" HEAD 2>/dev/null || { echo "land: nothing to land: the checkout holds every commit of {{branch}}" >&2; exit 1; }
