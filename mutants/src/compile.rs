@@ -85,8 +85,8 @@ pub const TARGETS: &[Target] = &[
     every("examples"),
     every("cli"),
     // A test a case file (tests/cases.rs), so the text of diagnostics, the packages' commands and
-    // each command's answer have their killers. What is under cli/ took 496 CPU-s, 0.8 a case; the
-    // others build native programs and run them for minutes.
+    // each command's answer have their killers. The 594 under cli/ took 208 CPU-s of a recording's
+    // 3,477 at f2ef26418; the others build native programs and run them for minutes.
     Target {
         skip: &["tests/cases/native/", "tests/cases/std/"],
         ..every("cases")
