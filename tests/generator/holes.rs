@@ -239,6 +239,8 @@
 //! holder of a borrow of the whole, the holder read after it (`operand_through_holder`).
 //! And decision 16731's: an `&out` parameter borrowed or pointed elsewhere before its storage is
 //! set (`out_param_named`).
+//! And decision 16732's: a clause's value made of the answer it is given as if that were a
+//! borrow, or of a type holding it (`answer_unfixed`).
 
 use super::*;
 use weir::check::Rule;
@@ -301,6 +303,7 @@ holes! { |o, d|
     clause_portable_callback 30 [Escape, HandOut, Spawn] (o);
     abort_value 30 [Escape, HandOut] (o, d);
     cancelled_answer 30 [Type] (o);
+    answer_unfixed 30 [Type] (o);
     element_of_result 30 [Loan] (o);
     field_elements_written 30 [Loan] (o);
     closure_fact_lent 30 [EntryFact] (o);
@@ -14249,6 +14252,35 @@ impl<S: Source> Gen<S> {
         ));
         let call = Val::int(format!("{name}({v})")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// R-Clause clause 7 (decision 16732): a clause whose value is made of the answer `r` it is
+    /// given as if that were a borrow (`&mut *r`, `&*r`), so that its type mentions a reported
+    /// error, which the base took for the answer's and matched with every body (unchecked, `*`
+    /// meets an `Int`), or is an array of `r`, no type `r` could have. The neighbours hand `r`
+    /// back or use it as an `Int`.
+    fn answer_unfixed(&mut self, out: &mut Vec<String>) {
+        let Some(al) = self.cap(CapK::Alloc) else {
+            return;
+        };
+        let [e, h, n] = ["Au", "AuH", "h"].map(|n| self.fresh(n));
+        let value = [
+            "&mut *r",
+            "&*r",
+            "{ let q = &mut *r; q }",
+            "[r]",
+            "r",
+            "r +% 1",
+        ][self.rng.below(6)];
+        let kind = ["once", "linear"][self.rng.below(2)];
+        self.items
+            .push(format!("effect {e} {{ {kind} op a() -> Unit; }}"));
+        self.items.push(format!(
+            "handler {h}[al: Alloc] for {e} {{ {kind} a() cont k {{ let r = resume k(()); {value} }} }}"
+        ));
+        let v = self.simple_int().code;
+        let code = format!("with {n} = {h}[{al}] {{ {n}.a(); {v} }}");
+        self.let_val(out, Ty::Int, Val::int(code), 0.0);
     }
 
     /// Decision 13710: an `&mut` of a place holding an `&mut` (`&mut w` of `w: &mut P`, `&mut t`

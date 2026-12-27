@@ -224,6 +224,14 @@ def CTy.isAnswer : CTy → Bool
   | .answer _ => true
   | _ => false
 
+/-- Whether a type mentions the answer type `R`. -/
+def CTy.hasAnswer : CTy → Bool
+  | .answer _ => true
+  | .ref t | .refMut t | .cont t _ | .queue t _ | .box t | .rref _ t | .rbox _ t => t.hasAnswer
+  | .gen _ t | .tracked _ t | .pool _ t => t.hasAnswer
+  | .cons t ts => t.hasAnswer || ts.hasAnswer
+  | _ => false
+
 /-- Whether a type names a tracked or pool owner or a `Gen` handle anywhere (S6 R6): its join
 is `bound_ty`'s. -/
 def CTy.ownedIn : CTy → Bool
@@ -4069,7 +4077,8 @@ def capUse (c : CapInfo) (line : Nat) : M Unit := do
 /-- In `clauseWithTy`'s probe, the abstract answer `R` used as a concrete type fixes it. -/
 def answerMeets (a b : CTy) : M Unit := do
   let some none := (← get).answerHint | return
-  let concrete (t : CTy) : Bool := !(t.isAnswer || t == .never || t == .err || t == .fresh)
+  let concrete (t : CTy) : Bool :=
+    !(t.isAnswer || t == .never || t == .err || t == .fresh || t.hasErr || t.hasAnswer)
   let t? := match a, b with
     | .answer _, t => if concrete t then some t else none
     | t, .answer _ => if concrete t then some t else none
@@ -10916,7 +10925,8 @@ def precheck : Nat → HandlerDecl → List (String × CapInfo) → CapSig →
 /-- The answer type the clauses fix (`clause_with_ty`), checked silently with an abstract `R`:
 the first clause value that reaches the `with` (a non-tail clause's result, a `fallible`
 clause's `abort` value) or place `R` meets a concrete type, in clause order, then `finally`'s;
-`none` when `R` stays abstract. -/
+`none` when `R` stays abstract. A type mentioning a reported mistake, which matches every body,
+or `R` itself is none it could be (`fixes_answer`). -/
 def clauseWithTy : Nat → HandlerDecl → List (String × CapInfo) → CapInfo → M (Option CTy)
   | 0, _, _, _ => return none
   | n + 1, h, inst, info => do
@@ -10924,7 +10934,8 @@ def clauseWithTy : Nat → HandlerDecl → List (String × CapInfo) → CapInfo 
     let r := CTy.answer ANSWER_TOP
     let saved := (← get).answerHint
     modify fun s => { s with mute := s.mute + 1, answerHint := some none }
-    let concrete (t : CTy) : Bool := !(t == .never || t == .err || t.isAnswer)
+    let concrete (t : CTy) : Bool :=
+      !(t == .never || t == .err || t.isAnswer || t.hasErr || t.hasAnswer)
     let mut fixed : Option CTy := none
     for cl in h.clauses do
       let some op := opDecl p h.effect cl.op | continue

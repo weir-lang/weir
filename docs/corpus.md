@@ -3168,6 +3168,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-answer-copy-noncopy** ❌ R-Bound
 
+**R-answer-dereferenced** ❌ W-Type, R-Escape, R-Linear: `&mut *r` of a `resume`'s answer `r`, whose type no clause fixes, dereferences what may be no borrow (decision 16732)
+
 **R-answer-destroy-loud** ❌ R-Bound
 
 **R-answer-destroy-one-branch** ❌ R-Bound
@@ -3184,6 +3186,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-answer-fixed-mismatch** ❌ W-Type
 
+**A-answer-fixed-past-a-deref** ✅ value 6: the second clause fixes the answer type, so the first may dereference what it is given, though no clause before it says that is a borrow (decision 16732)
+
 **A-answer-fixed-queue-fresh-body** ✅ R-answer-fixed-fresh-queue's neighbour: `let r: Queue[Int, once] = resume k(())` fixes the answer type to the queue type, which admits the body's fresh `queue()` (decision 285)
 
 **R-answer-fresh-queue-body** ❌ R-Bound
@@ -3193,6 +3197,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-answer-glue-own-handler** ❌ R-Bound: as A-answer-destroy-quiet, with a body type whose capability-free glue suspends on a user handler it installs: a scheduling point by itself, which quiet no longer admits
 
 **R-answer-if-fresh-queue** ❌ W-Type
+
+**R-answer-of-itself** ❌ W-Type: a clause hands back `[r]`, an array of the answer `r` it was given, so the answer type would be an array of itself (decision 16732)
 
 **A-answer-portable** ✅ `let r = resume k(()); hop(); r`, where `fn hop() -> Unit { with w = WorkStealing { w.readable() } }` may migrate the task
 
