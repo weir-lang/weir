@@ -1,534 +1,369 @@
-// raytrace: smallpt (Kevin Beason, 2008; MIT, LICENSE-smallpt.txt) as ported to Weir by
-// github.com/antoyo (gist d43ac3c0), against its C++ twin smallpt.cpp: a 1024×768 path-traced
-// Cornell box written as a PPM, the sample count per pixel the first argument. Changes from the
-// port: each thread accumulates its row and takes the image's lock once per row (the port took
-// it once a subpixel), `sin` and `cos` of one angle are one `sincos` (gcc fuses them in the
-// twin), and the PPM is formatted straight into a `BufferedWriter` (`write_fmt(f"…")`, no
-// `String` a pixel; decisions 10448, 10449). The image is the twin's, byte for byte, under g++.
-use std::buf::Buf;
-use std::cmp::{DeriveEq, Eq};
-use std::fs;
-use std::error::ErrorKind;
-use std::string::eprint;
+// raytrace: smallpt, Kevin Beason's path tracer (2008; MIT, LICENSE-smallpt.txt), against its C++
+// twin smallpt.cpp: a 1024×768 Cornell box of nine spheres, written as a text PPM.
+//
+//   weir build -O raytrace.weir -o raytrace && ./raytrace 40      40 samples a pixel; image.ppm
+//
+// Every float operation is the twin's, in the twin's order, and each row draws its numbers from a
+// seed of its own, so the image is g++'s byte for byte whatever the threads do. A row is a task of
+// the pool, which answers its text. A ray meets the spheres four at a time, `Widest` picking the
+// instructions the CPU has.
+use std::buf::{Buf};
+use std::env::{args};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, Fs, cwd};
+use std::string::{append_fmt, eprint, eprintln};
+use std::task::{Join, Pool, join_all};
 
-struct Vec: copy {
-    x: f64,
-    y: f64,
-    z: f64,
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 768;
+
+/// A point, a direction or a colour (red, green, blue).
+struct Vec3: forget copy {
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    z: f64 = 0.0,
 }
 
-impl Vec {
-    fn new(x: f64, y: f64, z: f64) -> Self {
-        Self { x, y, z }
+impl Vec3 {
+    const ZERO: Vec3 = Vec3 {};
+
+    fn all(v: f64) -> Vec3 {
+        Vec3 { x: v, y: v, z: v }
     }
 
-    fn origin() -> Self {
-        Vec::new(0.0, 0.0, 0.0)
+    fn add(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
     }
 
-    fn add(self, other: Vec) -> Self {
-        Vec::new(self.x + other.x, self.y + other.y, self.z + other.z)
+    fn sub(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
     }
 
-    fn cross_product(self, other: Vec) -> Self {
-        Vec::new(
-            self.y * other.z - self.z * other.y,
-            self.z * other.x - self.x * other.z,
-            self.x * other.y - self.y * other.x,
-        )
+    fn scale(self, k: f64) -> Vec3 {
+        Vec3 { x: self.x * k, y: self.y * k, z: self.z * k }
     }
 
-    fn dot(self, other: Vec) -> f64 {
-        self.x * other.x + self.y * other.y + self.z * other.z
+    /// Component by component: the light `self` after a surface of colour `o`.
+    fn tint(self, o: Vec3) -> Vec3 {
+        Vec3 { x: self.x * o.x, y: self.y * o.y, z: self.z * o.z }
     }
 
-    fn mul_factor(self, factor: f64) -> Self {
-        Vec::new(self.x * factor, self.y * factor, self.z * factor)
+    fn dot(self, o: Vec3) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
     }
 
-    fn mult(self, other: Vec) -> Self {
-        Vec::new(self.x * other.x, self.y * other.y, self.z * other.z)
+    fn cross(self, o: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.y * o.z - self.z * o.y,
+            y: self.z * o.x - self.x * o.z,
+            z: self.x * o.y - self.y * o.x,
+        }
     }
 
-    fn norm(self) -> Self {
-        let product = self.x * self.x + self.y * self.y + self.z * self.z;
-        self.mul_factor(1.0 / product.sqrt())
+    fn unit(self) -> Vec3 {
+        self.scale(1.0 / self.dot(self).sqrt())
     }
 
-    fn sub(self, other: Vec) -> Self {
-        Vec::new(self.x - other.x, self.y - other.y, self.z - other.z)
+    /// Each component held to `0..=1`.
+    fn clamp(self) -> Vec3 {
+        Vec3 { x: clamp(self.x), y: clamp(self.y), z: clamp(self.z) }
     }
 }
 
-struct Ray {
-    origin: Vec,
-    direction: Vec,
+fn clamp(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
 }
 
-impl Ray {
-    fn new(origin: Vec, direction: Vec) -> Self {
-        Self { origin, direction }
+/// A half-line; `direction` is a unit vector.
+struct Ray: forget copy {
+    origin: Vec3,
+    direction: Vec3,
+}
+
+enum Surface: forget copy {
+    Diffuse,
+    Mirror,
+    Glass,
+}
+
+struct Sphere: forget copy {
+    radius: f64,
+    center: Vec3,
+    emission: Vec3 = Vec3 {},
+    color: Vec3 = Vec3 {},
+    surface: Surface = Surface::Diffuse,
+}
+
+// The walls are spheres so large that they look flat. The twin's list backwards: it scans from its
+// end, so of two spheres as near as each other the first here is the one it keeps.
+const SPHERES: [Sphere; 9] = [
+    // The light.
+    Sphere {
+        radius: 600.0,
+        center: Vec3 { x: 50.0, y: 681.6 - 0.27, z: 81.6 },
+        emission: Vec3::all(12.0),
+    },
+    Sphere {
+        radius: 16.5,
+        center: Vec3 { x: 73.0, y: 16.5, z: 78.0 },
+        color: Vec3::all(0.999),
+        surface: Surface::Glass,
+    },
+    Sphere {
+        radius: 16.5,
+        center: Vec3 { x: 27.0, y: 16.5, z: 47.0 },
+        color: Vec3::all(0.999),
+        surface: Surface::Mirror,
+    },
+    // Top, bottom, front, back, right, left.
+    Sphere {
+        radius: 1e5,
+        center: Vec3 { x: 50.0, y: -1e5 + 81.6, z: 81.6 },
+        color: Vec3::all(0.75),
+    },
+    Sphere { radius: 1e5, center: Vec3 { x: 50.0, y: 1e5, z: 81.6 }, color: Vec3::all(0.75) },
+    Sphere { radius: 1e5, center: Vec3 { x: 50.0, y: 40.8, z: -1e5 + 170.0 } },
+    Sphere { radius: 1e5, center: Vec3 { x: 50.0, y: 40.8, z: 1e5 }, color: Vec3::all(0.75) },
+    Sphere {
+        radius: 1e5,
+        center: Vec3 { x: -1e5 + 99.0, y: 40.8, z: 81.6 },
+        color: Vec3 { x: 0.25, y: 0.25, z: 0.75 },
+    },
+    Sphere {
+        radius: 1e5,
+        center: Vec3 { x: 1e5 + 1.0, y: 40.8, z: 81.6 },
+        color: Vec3 { x: 0.75, y: 0.25, z: 0.25 },
+    },
+];
+
+/// What a ray's meeting with `SPHERES` reads, a column a component, in whole vectors.
+struct Columns: forget {
+    x: [f64; 12] = [0.0; 12],
+    y: [f64; 12] = [0.0; 12],
+    z: [f64; 12] = [0.0; 12],
+    // Negative past the last sphere, where no ray then meets anything.
+    radius_squared: [f64; 12] = [-1.0; 12],
+}
+
+const COLUMNS: Columns = columns();
+
+fn columns() -> Columns with Panic {
+    let c = Columns {};
+    for s in &SPHERES, i in 0.. {
+        c.x[i] = s.center.x;
+        c.y[i] = s.center.y;
+        c.z[i] = s.center.z;
+        c.radius_squared[i] = s.radius * s.radius
     }
+    c
+}
+
+/// How far along `ray` it meets each of the four spheres from `at`, infinity for a miss.
+fn distances(ray: Ray, at: usize) -> Simd<f64, 4> with Isa, Panic {
+    let x = Simd::<f64, 4>::load(&COLUMNS.x[..], at) - Simd::splat(ray.origin.x);
+    let y = Simd::<f64, 4>::load(&COLUMNS.y[..], at) - Simd::splat(ray.origin.y);
+    let z = Simd::<f64, 4>::load(&COLUMNS.z[..], at) - Simd::splat(ray.origin.z);
+    let radius_squared = Simd::<f64, 4>::load(&COLUMNS.radius_squared[..], at);
+    let Vec3 { x: dx, y: dy, z: dz } = ray.direction;
+    let middle = x * Simd::splat(dx) + y * Simd::splat(dy) + z * Simd::splat(dz);
+    // NaN for a miss, and no comparison with that holds.
+    let half = (middle * middle - (x * x + y * y + z * z) + radius_squared).sqrt();
+    let (near, far) = (middle - half, middle + half);
+    let least = Simd::splat(1e-4);
+    let past_near = far.simd_gt(least).select(far, Simd::splat(f64::INFINITY));
+    near.simd_gt(least).select(near, past_near)
+}
+
+/// The sphere `ray` meets first, and how far along.
+fn nearest(ray: Ray) -> Option<(f64, &Sphere)> with Isa, Panic {
+    let (a, b, c) = (distances(ray, 0), distances(ray, 4), distances(ray, 8));
+    let distance = a.min(b).min(c).reduce_min();
+    if distance == f64::INFINITY { return None };
+    let d = Simd::splat(distance);
+    let met = a.simd_eq(d).to_bits() | b.simd_eq(d).to_bits() << 4 | c.simd_eq(d).to_bits() << 8;
+    Some((distance, &SPHERES[usize::try_from(met.trailing_zeros())?]))
+}
+
+effect Sampler {
+    /// The next number, uniform in `[0, 1)`.
+    fn uniform() -> f64;
+}
+
+/// POSIX's `drand48`, from its 48-bit state.
+handler Drand48(mut state: u64) for Sampler {
+    fn uniform() {
+        self.state = (self.state *% 0x5DEECE66D +% 0xB) & 0xFFFF_FFFF_FFFF;
+        // Exact: 48 bits fit an `f64`, and the divisor is 2^48.
+        self.state.nearest::<f64>() / 281474976710656.0
+    }
+}
+
+// The platform's, which the twin calls: std's own differs in a last bit here and there, and a path
+// that differs in one bit ends elsewhere.
+extern "C" fn sincos(angle: f64, sine: &mut f64, cosine: &mut f64) link "sincos" {
+    (*sine, *cosine) = angle.sin_cos()
+}
+
+/// The light that comes back along `ray`, which has bounced `depth` times.
+fn radiance(ray: Ray, depth: u32) -> Vec3 with Isa, Panic, Sampler {
+    let (distance, sphere) = nearest(ray) ?? return Vec3::ZERO;
+    let hit = ray.origin.add(ray.direction.scale(distance));
+    let outward = hit.sub(sphere.center).unit();
+    let entering = outward.dot(ray.direction) < 0.0;
+    let normal = if entering { outward } else { outward.scale(-1.0) };
+    let color = sphere.color;
+    depth += 1;
+    if depth > 5 {
+        // Russian roulette: a path goes on by chance, and what it brings weighs the more.
+        let chance = color.x.max(color.y).max(color.z);
+        if uniform() >= chance { return sphere.emission };
+        color = color.scale(1.0 / chance)
+    };
+    let incoming = match sphere.surface {
+        Diffuse => radiance(Ray { origin: hit, direction: scatter(normal) }, depth),
+        Mirror => radiance(Ray { origin: hit, direction: reflect(ray.direction, outward) }, depth),
+        Glass => refract(ray, hit, outward, entering, depth),
+    };
+    sphere.emission.add(color.tint(incoming))
+}
+
+/// The light a glass surface sends back along `ray`: what it reflects and what it lets through.
+fn refract(ray: Ray, hit: Vec3, outward: Vec3, entering: Bool, depth: u32) -> Vec3 with
+    Isa,
+    Panic,
+    Sampler,
+{
+    let reflected = Ray { origin: hit, direction: reflect(ray.direction, outward) };
+    let normal = if entering { outward } else { outward.scale(-1.0) };
+    let ratio = if entering { 1.0 / 1.5 } else { 1.5 };
+    let along = ray.direction.dot(normal);
+    let cosine_squared = 1.0 - ratio * ratio * (1.0 - along * along);
+    // Total internal reflection.
+    if cosine_squared < 0.0 { return radiance(reflected, depth) };
+    let direction = ray.direction.scale(ratio).sub(
+        normal.scale(along * ratio + cosine_squared.sqrt()),
+    ).unit();
+    let transmitted = Ray { origin: hit, direction };
+
+    // Schlick's approximation of Fresnel's reflectance, 0.04 at a right angle.
+    let c = 1.0 - (if entering { -along } else { direction.dot(outward) });
+    let reflectance = 0.04 + (1.0 - 0.04) * c * c * c * c * c;
+    let transmittance = 1.0 - reflectance;
+    if depth <= 2 {
+        // The transmitted ray draws first, as in g++'s twin.
+        let through = radiance(transmitted, depth).scale(transmittance);
+        return radiance(reflected, depth).scale(reflectance).add(through)
+    };
+    // Deeper, one of the two by chance, or the rays would double at each bounce.
+    let chance = 0.25 + 0.5 * reflectance;
+    if uniform() < chance {
+        radiance(reflected, depth).scale(reflectance / chance)
+    } else {
+        radiance(transmitted, depth).scale(transmittance / (1.0 - chance))
+    }
+}
+
+fn reflect(direction: Vec3, normal: Vec3) -> Vec3 {
+    direction.sub(normal.scale(2.0).scale(normal.dot(direction)))
+}
+
+/// A direction of the hemisphere about `w`, the likelier the closer to it (by its cosine).
+fn scatter(w: Vec3) -> Vec3 with Isa, Sampler {
+    let angle = 2.0 * f64::PI * uniform();
+    let radius_squared = uniform();
+    let radius = radius_squared.sqrt();
+    // The y axis crossed with `w`, or the x axis: the one `w` cannot lie along.
+    let across = if w.x.abs() > 0.1 { Vec3 { x: w.z, z: -w.x } } else { Vec3 { y: -w.z, z: w.y } };
+    let u = across.unit();
+    let v = w.cross(u);
+    let (sine, cosine) = (0.0, 0.0);
+    sincos(angle, &mut sine, &mut cosine);
+    u.scale(cosine).scale(radius).add(v.scale(sine).scale(radius)).add(
+        w.scale((1.0 - radius_squared).sqrt()),
+    ).unit()
+}
+
+/// An offset in `[-1, 1)`, the likelier the closer to 0.
+fn tent() -> f64 with Isa, Sampler {
+    let r = 2.0 * uniform();
+    if r < 1.0 { r.sqrt() - 1.0 } else { 1.0 - (2.0 - r).sqrt() }
+}
+
+/// A component as the image holds it, 0 to 255 after a gamma of 2.2.
+fn level(v: f64) -> u8 {
+    (v.powf(1.0 / 2.2) * 255.0 + 0.5).sat()
+}
+
+/// The PPM text of the row `y` up from the image's foot, `samples` rays to each quarter of a pixel.
+fn render_row(y: usize, samples: usize) -> Buf<u8> with Alloc, Isa, Panic, Sampler {
+    let (width, height) = (WIDTH.nearest::<f64>(), HEIGHT.nearest::<f64>());
+    let eye = Vec3 { x: 50.0, y: 52.0, z: 295.6 };
+    let ahead = Vec3 { y: -0.042612, z: -1.0 }.unit();
+    let right = Vec3 { x: width * 0.5135 / height };
+    let up = right.cross(ahead).unit().scale(0.5135);
+    let share = 1.0 / samples.nearest::<f64>();
+    let text: Buf<u8> = Buf::with_capacity(WIDTH * 12);
+    for x in 0..WIDTH {
+        let pixel = Vec3::ZERO;
+        for (sub_x, sub_y) in [(0.5, 0.5), (1.5, 0.5), (0.5, 1.5), (1.5, 1.5)] {
+            let light = Vec3::ZERO;
+            for _ in 0..samples {
+                let over = ((sub_x + tent()) / 2.0 + x.nearest()) / width - 0.5;
+                let above = ((sub_y + tent()) / 2.0 + y.nearest()) / height - 0.5;
+                let direction = right.scale(over).add(up.scale(above)).add(ahead).unit();
+                // The eye stands outside the room: a ray starts 140 units on, within it.
+                let ray = Ray { origin: eye.add(direction.scale(140.0)), direction };
+                light = light.add(radiance(ray, 0).scale(share))
+            }
+            pixel = pixel.add(light.clamp().scale(0.25))
+        }
+        append_fmt(&mut text, f"{level(pixel.x)} {level(pixel.y)} {level(pixel.z)} ")
+    }
+    text
+}
+
+fn write_image(rows: &[Buf<u8>]) -> Result<Unit, ErrorKind> with Fs, Sys {
+    let file = cwd()?.create(b"image.ppm")?.buffered();
+    file.write_fmt(f"P3\n{WIDTH} {HEIGHT}\n255\n")?;
+    for row in rows { file.write_all(row)? }
+    file.close()
 }
 
 extern "C" fn get_nprocs() -> i32 link "get_nprocs" {
     1
 }
 
-handler Catch: shared for Throw<ErrorKind> -> Result<Unit, Str> {
-    fn throw(error: ErrorKind) {
-        Err(error.description() ?? "unknown file error")
-    }
-}
-
-enum Reflection: forget {
-    Diffuse,
-    Specular,
-    Refractive,
-}
-
-impl Eq for Reflection = DeriveEq;
-
-struct Sphere: forget {
-    radius: f64,
-    position: Vec,
-    emission: Vec,
-    color: Vec,
-    reflection: Reflection,
-}
-
-impl Sphere {
-    fn new(radius: f64, position: Vec, emission: Vec, color: Vec, reflection: Reflection) -> Self {
-        Self { radius, position, emission, color, reflection }
-    }
-
-    /// Returns the distance to the nearest hit in front of the ray, or 0 on a miss.
-    fn intersect(&self, ray: &Ray) -> f64 {
-        // Solves t^2 * d.d + 2 * t * (o - p).d + (o - p).(o - p) - R^2 = 0.
-        let origin_to_center = self.position.sub(ray.origin);
-        let epsilon = 1e-4;
-        let projection = origin_to_center.dot(ray.direction);
-        let determinant = projection * projection - origin_to_center.dot(
-            origin_to_center,
-        ) + self.radius * self.radius;
-        if determinant < 0.0 {
-            return 0.0;
-        }
-        determinant = determinant.sqrt();
-        let distance = projection - determinant;
-        if distance > epsilon {
-            return distance;
-        }
-        distance = projection + determinant;
-        if distance > epsilon { distance } else { 0.0 }
-    }
-}
-
-const SPHERE_COUNT: usize = 9;
-
-fn intersect(
-    ray: &Ray,
-    distance: &out f64,
-    id: &out usize,
-    spheres: &[Sphere; SPHERE_COUNT],
-) -> Bool {
-    let infinity = 1e20;
-    *distance = 1e20;
-    *id = 0;
-    for step in 0..SPHERE_COUNT {
-        // We want to iterate back to front.
-        let index = SPHERE_COUNT - 1 - step;
-        let hit_distance = spheres[index].intersect(ray);
-        if hit_distance != 0.0 && hit_distance < *distance {
-            *distance = hit_distance;
-            *id = index;
-        }
-    }
-    *distance < infinity
-}
-
-fn radiance(
-    ray: &Ray,
-    depth: i32,
-    random_state: &mut [u16; 3],
-    spheres: &[Sphere; SPHERE_COUNT],
-) -> Vec with Math, Panic {
-    let distance: f64;
-    let id = 0;
-    if !intersect(ray, &out distance, &out id, spheres) {
-        return Vec::origin();
-    }
-
-    let object = &spheres[id];
-    let hit = ray.origin.add(ray.direction.mul_factor(distance));
-    let normal = hit.sub(object.position).norm();
-    let oriented_normal = if normal.dot(ray.direction) < 0.0 {
-        normal
-    } else {
-        normal.mul_factor(-1.0)
+fn main() -> ExitCode with Alloc, Env, Lock, Panic, Reactor, Stderr, Sys, Threads {
+    // A pixel is four quarters, each of a fourth of its samples.
+    let samples = match &args()[..] {
+        [] => 1,
+        [n] => n.parse_usize().unwrap_or(0) / 4,
+        _ => 0,
     };
-    let color = object.color;
-    let max_reflectance = if color.x > color.y && color.x > color.z {
-        color.x
-    } else if color.y > color.z {
-        color.y
-    } else {
-        color.z
+    if samples == 0 {
+        eprintln("usage: raytrace [SAMPLES]\nSAMPLES a pixel, at least 4 (the default)");
+        return ExitCode::from(2)
     };
-
-    depth += 1;
-    if depth > 5 {
-        // Russian roulette, which keeps the estimate unbiased.
-        if erand48(random_state) < max_reflectance {
-            color = color.mul_factor(1.0 / max_reflectance);
-        } else {
-            return object.emission;
-        }
-    }
-
-    if object.reflection == Reflection::Diffuse {
-        // Cosine-weighted sample of the hemisphere around the normal.
-        let angle = 2.0 * M_PI * erand48(random_state);
-        let radius_squared = erand48(random_state);
-        let radius = radius_squared.sqrt();
-        let w = oriented_normal;
-        let u = if w.x.abs() > 0.1 {
-            Vec::new(0.0, 1.0, 0.0).cross_product(w).norm()
-        } else {
-            Vec::new(1.0, 0.0, 0.0).cross_product(w).norm()
+    let workers = usize::try_from(get_nprocs()) ?? 1;
+    let rows: Buf<Join<Buf<u8>>> = Buf::new();
+    rows.resize_with(HEIGHT, || Join::new());
+    let image = with Pool(slots(), workers, atomic(false)) {
+        // The image's first row is its topmost.
+        for row in &rows, above in 0.. {
+            let y = HEIGHT - 1 - above;
+            spawn(|| {
+                let percent = 100.0 * y.nearest::<f64>() / (HEIGHT - 1).nearest();
+                eprint(f"\rRendering ({samples * 4} spp) {percent:5.2}%");
+                with Drand48(u64::from((y * y * y).wrap::<u16>()) << 32);
+                row.set(with Widest { render_row(y, samples) })
+            })
         };
-        let v = w.cross_product(u);
-        let (sine, cosine) = sin_cos(angle);
-        let direction = u.mul_factor(cosine).mul_factor(radius).add(
-            v.mul_factor(sine).mul_factor(radius),
-        ).add(w.mul_factor((1.0 - radius_squared).sqrt())).norm();
-        return object.emission.add(
-            color.mult(radiance(&Ray::new(hit, direction), depth, random_state, spheres)),
-        );
-    }
-
-    let reflected = Ray::new(
-        hit,
-        ray.direction.sub(normal.mul_factor(2.0).mul_factor(normal.dot(ray.direction))),
-    );
-    if object.reflection == Reflection::Specular {
-        return object.emission.add(color.mult(radiance(&reflected, depth, random_state, spheres)));
-    }
-
-    let entering = normal.dot(oriented_normal) > 0.0;
-    let air_index = 1.0;
-    let glass_index = 1.5;
-    let index_ratio = if entering { air_index / glass_index } else { glass_index / air_index };
-    let direction_dot_normal = ray.direction.dot(oriented_normal);
-    let cos_squared_transmitted = 1.0 - index_ratio * index_ratio * (1.0 - direction_dot_normal * direction_dot_normal);
-    if cos_squared_transmitted < 0.0 {
-        // Total internal reflection.
-        return object.emission.add(color.mult(radiance(&reflected, depth, random_state, spheres)));
-    }
-
-    let factor = if entering { 1.0 } else { -1.0 };
-    let transmitted = ray.direction.mul_factor(index_ratio).sub(
-        normal.mul_factor(
-            factor * (direction_dot_normal * index_ratio + cos_squared_transmitted.sqrt()),
-        ),
-    ).norm();
-
-    // Schlick's approximation of the Fresnel reflectance.
-    let index_difference = glass_index - air_index;
-    let index_sum = glass_index + air_index;
-    let normal_reflectance = index_difference * index_difference / (index_sum * index_sum);
-    let cosine_term = if entering {
-        1.0 + direction_dot_normal
-    } else {
-        1.0 - transmitted.dot(normal)
+        join_all(&rows)
     };
-    let reflectance = normal_reflectance + (1.0 - normal_reflectance) * cosine_term * cosine_term * cosine_term * cosine_term * cosine_term;
-    let transmittance = 1.0 - reflectance;
-    let reflect_probability = 0.25 + 0.5 * reflectance;
-    let reflect_weight = reflectance / reflect_probability;
-    let transmit_weight = transmittance / (1.0 - reflect_probability);
-
-    // Past depth 2, follow one branch at random so the ray count stays linear in depth.
-    let result = if depth > 2 {
-        if erand48(random_state) < reflect_probability {
-            radiance(&reflected, depth, random_state, spheres).mul_factor(reflect_weight)
-        } else {
-            radiance(&Ray::new(hit, transmitted), depth, random_state, spheres).mul_factor(
-                transmit_weight,
-            )
-        }
-    } else {
-        // The transmitted ray draws its random numbers first.
-        let transmitted_ray = Ray::new(hit, transmitted);
-        let transmitted_part = radiance(&transmitted_ray, depth, random_state, spheres).mul_factor(
-            transmittance,
-        );
-        radiance(&reflected, depth, random_state, spheres).mul_factor(reflectance).add(
-            transmitted_part,
-        )
+    with Blocking;
+    if let Err(e) = write_image(&image) {
+        eprintln(f"\nimage.ppm: {e}");
+        return ExitCode::FAILURE
     };
-
-    object.emission.add(color.mult(result))
-}
-
-effect Parallel {
-    fn run(thread_count: i32, work: fn() portable);
-}
-
-handler Workers: shared cross for Parallel with th: Threads {
-    fn run(thread_count, work) {
-        par[th] _i in 0..thread_count {
-            work();
-        }
-    }
-}
-
-fn main() with Alloc, Env, Lock, Math, Panic, Stderr, Sys, th: Threads {
-    let spheres: [Sphere; SPHERE_COUNT] = [
-        Sphere::new(
-            1e5,
-            Vec::new(1e5 + 1.0, 40.8, 81.6),
-            Vec::origin(),
-            Vec::new(0.75, 0.25, 0.25),
-            Reflection::Diffuse,
-        ), // Left
-        Sphere::new(
-            1e5,
-            Vec::new(-1e5 + 99.0, 40.8, 81.6),
-            Vec::origin(),
-            Vec::new(0.25, 0.25, 0.75),
-            Reflection::Diffuse,
-        ), // Right
-        Sphere::new(
-            1e5,
-            Vec::new(50.0, 40.8, 1e5),
-            Vec::origin(),
-            Vec::new(0.75, 0.75, 0.75),
-            Reflection::Diffuse,
-        ), // Back
-        Sphere::new(
-            1e5,
-            Vec::new(50.0, 40.8, -1e5 + 170.0),
-            Vec::origin(),
-            Vec::origin(),
-            Reflection::Diffuse,
-        ), // Front
-        Sphere::new(
-            1e5,
-            Vec::new(50.0, 1e5, 81.6),
-            Vec::origin(),
-            Vec::new(0.75, 0.75, 0.75),
-            Reflection::Diffuse,
-        ), //Bottom
-        Sphere::new(
-            1e5,
-            Vec::new(50.0, -1e5 + 81.6, 81.6),
-            Vec::origin(),
-            Vec::new(0.75, 0.75, 0.75),
-            Reflection::Diffuse,
-        ),
-        Sphere::new(
-            16.5,
-            Vec::new(27.0, 16.5, 47.0),
-            Vec::origin(),
-            Vec::new(1.0, 1.0, 1.0).mul_factor(0.999),
-            Reflection::Specular,
-        ), // Mirror
-        Sphere::new(
-            16.5,
-            Vec::new(73.0, 16.5, 78.0),
-            Vec::origin(),
-            Vec::new(1.0, 1.0, 1.0).mul_factor(0.999),
-            Reflection::Refractive,
-        ), // Glass
-        Sphere::new(
-            600.0,
-            Vec::new(50.0, 681.6 - 0.27, 81.6),
-            Vec::new(12.0, 12.0, 12.0),
-            Vec::origin(),
-            Reflection::Diffuse,
-        ), // Light
-    ];
-
-    let width = 1024;
-    let height = 768;
-
-    // Each pixel has 2x2 subpixels, so the command-line sample count is split four ways.
-    let samples = match std::env::arg(0) {
-        Some(arg) => {
-            let num = std::bytes::parse_usize(arg.as_bytes()).unwrap_or(1);
-            num / 4
-        },
-        None => 1,
-    };
-
-    let camera = Ray::new(Vec::new(50.0, 52.0, 295.6), Vec::new(0.0, -0.042612, -1.0).norm());
-    let camera_right = Vec::new(width.nearest() * 0.5135 / height.nearest(), 0.0, 0.0);
-    let camera_up = (camera_right.cross_product(camera.direction)).norm().mul_factor(0.5135);
-
-    let initial: Buf<Vec> = Buf::with_capacity(width * height);
-    for _i in 0..width * height {
-        initial.push(Vec::origin());
-    }
-    let image = mutex(initial);
-
-    let next_row = atomic(0);
-
-    let thread_count = get_nprocs();
-    with Workers {
-        run(thread_count, || {
-            loop {
-                let y = next_row.fetch_add(1, SeqCst);
-                if y >= height {
-                    break;
-                }
-                let percent = 100.0 * y.nearest() / (height.nearest() - 1.0);
-                eprint(f"\rRendering ({samples * 4} spp) {percent}%");
-                // Seeded from the row alone, so the image does not depend on thread scheduling.
-                let random_state = [0u16, 0, (y * y * y).wrap()];
-                let row = [Vec::origin(); 1024];
-                for x in 0..width {
-                    for subpixel_y in 0..2 {
-                        for subpixel_x in 0..2 {
-                            let sum = Vec::origin();
-                            for _sample in 0..samples {
-                                // Tent filter offsets in [-1, 1].
-                                let tent_x = 2.0 * erand48(&mut random_state);
-                                let offset_x = if tent_x < 1.0 {
-                                    tent_x.sqrt() - 1.0
-                                } else {
-                                    1.0 - (2.0 - tent_x).sqrt()
-                                };
-                                let tent_y = 2.0 * erand48(&mut random_state);
-                                let offset_y = if tent_y < 1.0 {
-                                    tent_y.sqrt() - 1.0
-                                } else {
-                                    1.0 - (2.0 - tent_y).sqrt()
-                                };
-                                let direction = camera_right.mul_factor(
-                                    ((subpixel_x.nearest() + 0.5 + offset_x) / 2.0 + x.nearest()) / width.nearest() - 0.5,
-                                ).add(
-                                    camera_up.mul_factor(
-                                        ((subpixel_y.nearest() + 0.5 + offset_y) / 2.0 + y.nearest()) / height.nearest() - 0.5,
-                                    ),
-                                ).add(camera.direction);
-                                // Rays start 140 units forward along the unit direction.
-                                let unit_direction = direction.norm();
-                                let camera_ray = Ray::new(
-                                    camera.origin.add(unit_direction.mul_factor(140.0)),
-                                    unit_direction,
-                                );
-                                sum = sum.add(
-                                    radiance(
-                                        &camera_ray,
-                                        0,
-                                        &mut random_state,
-                                        &spheres,
-                                    ).mul_factor(1.0 / samples.nearest()),
-                                );
-                            }
-                            row[x] = row[x].add(
-                                Vec::new(clamp(sum.x), clamp(sum.y), clamp(sum.z)).mul_factor(0.25),
-                            );
-                        }
-                    }
-                }
-                image.with_lock(|img| {
-                    let start = (height - y - 1) * width;
-                    for to in &mut img[start..start + width], &pixel in &row {
-                        *to = pixel;
-                    }
-                });
-            }
-        });
-    }
-
-    let result = with Catch {
-        with fs::Blocking;
-        let img = image.with_lock(|imag| replace(imag, Buf::new()));
-        Ok(write_file(img, width, height))
-    };
-    match result {
-        Ok(_) => (),
-        Err(error) => {
-            Stderr.write_bytes(error.as_bytes());
-        },
-    }
-}
-
-fn to_int(value: f64) -> Int with Math {
-    (pow(clamp(value), 1.0 / 2.2) * 255.0 + 0.5).sat()
-}
-
-fn write_file(image: Buf<Vec>, width: usize, height: usize) with
-    Free,
-    fs::Fs,
-    Math,
-    Panic,
-    Sys,
-    Throw<ErrorKind>,
-{
-    let dir = fs::cwd()?;
-    let file = dir.create(b"image.ppm")?.buffered();
-    file.write_fmt(f"P3\n{width} {height}\n255\n")?;
-    for pixel in &image {
-        let red = to_int(pixel.x);
-        let green = to_int(pixel.y);
-        let blue = to_int(pixel.z);
-        file.write_fmt(f"{red} {green} {blue} ")?;
-    }
-    file.close()?
-}
-
-fn clamp(value: f64) -> f64 {
-    if value < 0.0 {
-        return 0.0;
-    }
-    if value > 1.0 {
-        return 1.0;
-    }
-    return value;
-}
-
-// Math bindings.
-
-const M_PI: f64 = 3.141592653589793;
-
-effect Math {
-    fn pow(base: f64, exponent: f64) -> f64;
-    fn sin_cos(arg: f64) -> (f64, f64);
-}
-
-extern "C" fn c_pow(base: f64, exponent: f64) -> f64 with {foreign} link "pow";
-
-extern "C" fn c_sincos(arg: f64, sine: &mut f64, cosine: &mut f64) with {foreign} link "sincos";
-
-handler Libm: link shared for Math {
-    fn pow(base, exponent) {
-        c_pow(base, exponent)
-    }
-
-    // One libm call for both, as gcc fuses `sin` and `cos` of one angle.
-    fn sin_cos(arg) {
-        let sine = 0.0;
-        let cosine = 0.0;
-        c_sincos(arg, &mut sine, &mut cosine);
-        (sine, cosine)
-    }
-}
-
-// POSIX drand48 family: X' = (a·X + c) mod 2^48, the 48-bit state kept as three u16 words, low first.
-const ERAND48_A: u64 = 0x5DEECE66Du64;
-const ERAND48_C: u64 = 0xBu64;
-const ERAND48_MASK: u64 = 0xFFFFFFFFFFFFu64;
-
-/// Advances `state` and returns the new state as a uniform `f64` in [0, 1), as C's `erand48`.
-fn erand48(state: &mut [u16; 3]) -> f64 {
-    let current = u64::from(state[0]) | (u64::from(state[1]) << 16) | (u64::from(state[2]) << 32);
-    let next = (current *% ERAND48_A +% ERAND48_C) & ERAND48_MASK;
-    state[0] = next.wrap::<u16>();
-    state[1] = (next >> 16).wrap::<u16>();
-    state[2] = (next >> 32).wrap::<u16>();
-    // Exact: the 48 bits fit in an f64's 53-bit significand, and 2^-48 is a power of two.
-    next.nearest::<f64>() / 281474976710656.0
+    ExitCode::SUCCESS
 }
