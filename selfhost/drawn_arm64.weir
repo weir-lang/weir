@@ -1,7 +1,7 @@
 // Programs drawn at random (`native::drawn`) made for A64, each with what `native::model` says that it
 // prints, for qemu to run: `selfhost/x86/same_test.weir` does the same against a machine of its own.
 //
-//   drawn_arm64 <seed> <count> <plain|long|lanes> <prefix> <the runtime's objects>..
+//   drawn_arm64 <seed> <count> <plain|long|lanes|switches> <prefix> <the runtime's objects>..
 //
 // writes <prefix><n>, the program, <prefix><n>o, the same made shorter, and <prefix><n>.want.
 use std::buf::{Buf};
@@ -11,8 +11,8 @@ use std::rand::{Xoshiro, XoshiroRandom};
 use std::result::{catch};
 use std::string::{String, println};
 use many::{Alone};
-use native::drawn::{Kinds, program};
-use native::mir::{FunId, Inst, Mir, Rt};
+use native::drawn::{Kinds, gaps, program};
+use native::mir::{FunId, Inst, Mir, Rep, Rt};
 use native::model::{World, run};
 use opt::program::{shortened};
 use machine::build::{assembled, linked, whole};
@@ -55,6 +55,7 @@ fn main() with Sys, Lock, Env, Alloc, Panic, Stdout {
         b"lanes" => Kinds { lanes: true },
         _ => Kinds {},
     };
+    let switches = arg(2).expect("a kind").as_bytes() == b"switches";
     let to = arg(3).expect("a prefix");
     let rt: Buf<Buf<u8>> = Buf::new();
     let k = 4usize;
@@ -64,7 +65,12 @@ fn main() with Sys, Lock, Env, Alloc, Panic, Stdout {
     };
     with XoshiroRandom(Xoshiro::seed(seed.wrap::<u64>()));
     for n in 0..count {
-        let (m, f) = program(kinds);
+        let (m, f) = if switches {
+            let r = [Rep::I8, Rep::I16, Rep::I32, Rep::I64][n % 4];
+            (gaps(r, 1 + n.wrap::<u64>() / 4 % 3), FunId(0))
+        } else {
+            program(kinds)
+        };
         // Which are signed the model does not keep.
         for i in m.code.iter_mut() {
             if let Inst::Runtime(v, Rt::OutInt, a) = *i { *i = Inst::Runtime(v, Rt::OutUint, a) }
