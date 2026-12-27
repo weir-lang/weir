@@ -155,7 +155,7 @@ Each part has a suite that holds it to the Rust one. `just selfhost` runs all of
 | interpreter | `selfhost_run` | what `weir run` and `weir explore` print, on every path of every corpus case | `selfhost/run.known`, the cases that differ |
 | native backend, x86-64, optimiser, runtime | `gate --only native` (selfhost/gate.weir) | each accept program at `-O0` and `-O`, on threads, on the interpreter's own paths: output, exit, allocations, leaks | 5,110 checks, 41 skipped, none may fail |
 | built programs on real devices, under signals, limits and C | `gate --only cases native/` | what each file of tests/cases/native says | none may fail |
-| native backend, LLVM | `selfhost_native` | output, exit status and allocations of each program compiled | `COMPILED` and `COMPILED_WHOLE` in tests/selfhost_native.rs |
+| native backend, LLVM | `selfhost_native` | output, exit status and allocations of each program compiled | none of Core W's may be refused; `COMPILED_WHOLE` in tests/selfhost_native.rs |
 | x86-64 backend, linker | `selfhost_x86` | the same without LLVM; the bytes of each instruction are `llvm-mc`'s | `COMPILED` in tests/selfhost_x86.rs |
 | WebAssembly backend | `selfhost_wasm` | the page's engine, made of the whole front end, checker and interpreter at `-Os`, answers what `weir` prints of every sixtieth of the page's programs | none may differ |
 | A64 backend | CI's `arm64`, on an aarch64 machine | the words of each instruction are `llvm-mc`'s (`selfhost/encodings_arm64.weir`); random `Mir` programs against the model (`selfhost/drawn_arm64.weir`); the accept cases as `weir run` has them | 2,486 of 2,492 Core W programs and 1,122 of 1,124 surface ones that this toolchain compiles; the others call functions that only C's library has |
