@@ -279,12 +279,13 @@ fn steal_from(s: At<Shard>, me: At<Shard>, most: i64) -> At<Frame> with Futex, H
 // At a turn of the device: a continuation queued behind one that holds its thread, in a call that
 // blocks or a computation, or none. A thread steals only when its own queue is empty, which it never
 // is while its tasks yield in a loop, so it looks at each other shard in turn, from one of the
-// device's turns to the next. One whose queue did not change meanwhile has an owner that took
-// nothing; the oldest there is taken, alone, for a batch would go before what is queued here.
+// device's turns to the next. One whose oldest is the one it was has an owner that took nothing,
+// whatever it queued since; that oldest is taken, alone, for a batch would go before what is queued
+// here.
 pub fn take_held(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     let own = me.get();
     let s = own.watched;
-    let held = !s.is_none() && s.get().changes.load(Acquire) == own.seen;
+    let held = !s.is_none() && own.seen.is_some() && oldest(s) == own.seen;
     let k = if held { steal_from(s, me, 1) } else { At(0) };
     let after = |s: At<Shard>| {
         let n: At<Shard> = At(s.get().next.load(Acquire));
@@ -294,7 +295,7 @@ pub fn take_held(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     if s.is_none() { s = At(own.table.get().shards.load(Acquire)) };
     if s.0 == me.0 { s = after(s) };
     own.watched = s;
-    if !s.is_none() { own.seen = s.get().changes.load(Acquire) };
+    if !s.is_none() { own.seen = oldest(s) };
     k
 }
 
@@ -302,6 +303,16 @@ pub fn take_held(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
 #[inline]
 pub fn next(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     if 0 < me.get().len.load(SeqCst) {
+// The place of `at`'s oldest in its ring, if it has one.
+fn oldest(at: At<Shard>) -> Option<usize> with Futex {
+    let s = at.get();
+    if s.len.load(SeqCst) == 0 { return None };
+    lock(Word::new(at.0));
+    let head = if s.len.load(Relaxed) == 0 { None } else { Some(s.head) };
+    unlock(Word::new(at.0));
+    head
+}
+
         let k = pop(me);
         if !k.is_none() { return k }
     };

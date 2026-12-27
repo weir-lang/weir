@@ -2561,10 +2561,11 @@ typedef struct WeirShard {
     int32_t due;
     int32_t open;
     int32_t gave;
-    // The shard the owner looks at from one device turn to the next, and that shard's `changes`
-    // when it began to (`take_held`).
+    int32_t yields;
+    // The shard the owner looks at from one device turn to the next, and the place of its oldest
+    // continuation when it began to, or `RING_EMPTY` (`take_held`).
     struct WeirShard *watched;
-    int64_t seen;
+    uint64_t seen;
 } WeirShard;
 
 // How many continuations in a row a thread takes before the device has a turn (the interpreter's
@@ -2575,6 +2576,8 @@ enum { TURN_TAKES = 61 };
 // continuation, so a search costs a few loads however many threads share the table (the blocking
 // HTTP server runs 256). Shards past it, newest first in the list, are scanned one by one.
 enum { SHARD_BITS = 1024, SHARD_WORDS = SHARD_BITS / 64 };
+
+#define RING_EMPTY UINT64_MAX
 
 // Chunk `c` holds the slots from index `chunk_base(c)` on, as many as all before it (8 for the
 // first two): slots never move, and a chunk is allocated where the doubling array grew.
@@ -3108,16 +3111,25 @@ static WeirFrame *next_take(WeirShard *me) {
 // next: one whose queue did not change meanwhile has an owner that took nothing, and it takes the
 // oldest there, alone, since a batch goes ahead of its own queue.
 static WeirFrame *take_held(WeirShard *me) {
+// The place of the oldest continuation of `s` in its ring, or `RING_EMPTY`.
+static uint64_t shard_oldest(WeirShard *s) {
+    if (shard_len(s) <= 0) return RING_EMPTY;
+    pthread_mutex_lock(&s->lock);
+    uint64_t at = s->q_len > 0 ? s->ring_head : RING_EMPTY;
+    pthread_mutex_unlock(&s->lock);
+    return at;
+}
+
     WeirShard *s = me->watched;
     WeirFrame *k = NULL;
-    if (s && shard_stealable(s) && __atomic_load_n(&s->changes, __ATOMIC_ACQUIRE) == me->seen) {
+    if (s && me->seen != RING_EMPTY && shard_oldest(s) == me->seen && shard_stealable(s)) {
         k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), 1);
     }
     s = s ? shard_next(s) : NULL;
     if (!s) s = shards_of(me->rt);
     if (s == me) s = shard_next(s);
     me->watched = s;
-    if (s) me->seen = __atomic_load_n(&s->changes, __ATOMIC_ACQUIRE);
+    if (s) me->seen = shard_oldest(s);
     return k;
 }
 
