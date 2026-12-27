@@ -1,13 +1,17 @@
-// A program made from its Core W, with its runtime: by this toolchain alone, with its own assembler and
-// linker and the runtime written in Weir (selfhost/rt), which it carries compiled, or compiles once and
-// keeps in the user's cache; or by LLVM's clang, with the runtime in C, for what only that does
-// (`BuildOptions::is_alone`).
+// A program made from its Core W, with its runtime. Its object is of this toolchain's own assembler where
+// nothing is to be optimised, else of LLVM's clang, whose programs are the faster ones; of the own
+// optimiser and assembler where there is no such clang, which is said, or where WEIR_BACKEND asks for
+// them, as the toolchain does to make itself (docs/selfhosting.md).
+//
+// Whichever makes the object, this toolchain's linker links it with the runtime written in Weir
+// (selfhost/rt), which it carries compiled, or compiles once and keeps in the user's cache. The runtime
+// in C is there for the thread sanitizer alone, whose checks that has.
 //
 // A program that calls none of C's functions but those the runtime has itself is linked with nothing
 // else. One that calls others, or names a library, is linked with C's library, which then starts it
 // and whose heap and threads the runtime uses.
 use std::buf::{Buf};
-use std::env::{var};
+use std::env::{var_or};
 use std::string::{String};
 use ast;
 use native::facts::{Facts};
@@ -16,9 +20,9 @@ use machine::link::{Input};
 use machine::target::{Target};
 use place::{Sources};
 use tool::cache::{cache_dir, cached, hash, store};
-use tool::clang::{Clang};
+use tool::clang::{Clang, OLDEST, Unusable};
 use tool::cnames::{defined, taken};
-use tool::request::{BuildOptions};
+use tool::request::{BuildOptions, Remarks};
 use tool::exec::{Exec, temp_path};
 use tool::files::{Entry, Failure, Files, Kind, Unread, is_dir, is_file, join, remove_all, unread};
 use tool::home::{root};
@@ -94,50 +98,70 @@ impl Runtime {
                 return Err(Compiled::Outside(why.as_bytes().to_buf()))
             }
         };
-        if !of.tsan {
-            if var(b"X_LLVM").is_some() && of.level != "-O0" {
-                let other = if host == Some(t) { None } else { Some(t) };
-                let (object, facts, said) = {
-                    let clang = self.clang().map_err(|why| Unlinked(why))?;
-                    match compile(core, texts, options) {
-                        Compiled::Ir(ir, facts) => {
-                            let (o, said) = clang.object_of(&ir, other, of).map_err(
-                                |why| Unlinked(why),
-                            )?;
-                            (o, facts, said)
-                        },
-                        other => return Err(other),
-                    }
-                };
-                let made = self.linked(&object, t, options.is_small(), &of.libs).map_err(
-                    |why| Unlinked(why),
-                )?;
-                return placed(to, &made, facts, said)
-            };
-            let (object, facts) = match assemble(core, texts, options, t) {
-                Compiled::Object(o, facts) => (o, facts),
-                other => return Err(other),
-            };
-            let made = self.linked(&object, t, options.is_small(), &of.libs).map_err(
-                |why| Unlinked(why),
-            )?;
-            return placed(to, &made, facts, String::new())
-        };
-        if host != Some(t) {
-            return Err(
-                Unlinked(
-                    String::from_str(
-                        "a program for another machine is made with no flag that is LLVM's alone: `--remarks`, `--tsan`",
+        let other = if host == Some(t) { None } else { Some(t) };
+        if of.tsan {
+            if other.is_some() {
+                return Err(
+                    Unlinked(
+                        String::from_str("`--tsan` makes programs for the machine it runs on alone"),
                     ),
-                ),
-            )
+                )
+            };
+            let clang = self.clang(None).map_err(|Unusable { why, .. }| Unlinked(why))?;
+            return match compile(core, texts, options) {
+                Compiled::Ir(ir, facts) => match clang.linked(&ir, to, of) {
+                    Ok(said) => Ok((facts, said)),
+                    Err(why) => Err(Unlinked(why)),
+                },
+                other => Err(other),
+            }
         };
-        let clang = self.clang().map_err(|why| Unlinked(why))?;
-        match compile(core, texts, options) {
-            Compiled::Ir(ir, facts) => match clang.linked(&ir, to, of) {
-                Ok(said) => Ok((facts, said)),
-                Err(why) => Err(Unlinked(why)),
-            },
+        let Made { object, facts, said } = self.compiled(core, texts, options, of, t, other)?;
+        let made = self.linked(&object, t, options.is_small(), &of.libs).map_err(
+            |why| Unlinked(why),
+        )?;
+        placed(to, &made, facts, said)
+    }
+
+    // The object of the program for `t`, which is `other` than the machine this one runs on or not.
+    fn compiled(
+        &mut self,
+        core: &mut ast::Program,
+        texts: &Sources,
+        options: &Options,
+        of: &BuildOptions,
+        t: Target,
+        other: Option<Target>,
+    ) -> Result<Made, Compiled> with
+        Files,
+        Exec,
+        Env,
+        Toolchain,
+        Alloc {alloc: tail},
+        Panic,
+    {
+        let said = String::new();
+        // What only LLVM does asks for it, whatever the variable says.
+        let asked = !(of.remarks is Remarks::Off);
+        if of.level != "-O0" && (asked || !is_own().map_err(|why| Unlinked(why))?) {
+            match self.clang(other) {
+                Ok(clang) => return match compile(core, texts, options) {
+                    Compiled::Ir(ir, facts) => match clang.object_of(&ir, other, of) {
+                        Ok((object, said)) => Ok(Made { object, facts, said }),
+                        Err(why) => Err(Unlinked(why)),
+                    },
+                    other => Err(other),
+                },
+                Err(Unusable { found, why }) => {
+                    if asked { return Err(Unlinked(why)) };
+                    said.push_fmt(
+                        f"note: this toolchain's own backend optimised the program, which may be slower than LLVM's: {found}; install clang {OLDEST.0}.{OLDEST.1} or newer, or set WEIR_CLANG to one\n",
+                    )
+                },
+            }
+        };
+        match assemble(core, texts, options, t) {
+            Compiled::Object(object, facts) => Ok(Made { object, facts, said }),
             other => Err(other),
         }
     }
@@ -245,9 +269,34 @@ impl Runtime {
         }
     }
 
-    fn clang(&mut self) -> Result<&Clang, String> with Exec, Env, Alloc {
+    // The clang that makes programs for this machine, or for `other`.
+    fn clang(&mut self, other: Option<Target>) -> Result<&Clang, Unusable> with
+        Exec,
+        Env,
+        Alloc,
+        Panic,
+    {
         if self.clang.is_none() { self.clang = Some(Clang::usable()?) };
-        self.clang.as_ref().ok_or_else(|| String::from_str("no clang"))
+        let clang = self.clang.as_ref().expect("it was found");
+        if let Some(t) = other { clang.makes(t)? };
+        Ok(clang)
+    }
+}
+
+// An object, what the build knows of the program it is of, and what there is to say of it.
+struct Made {
+    object: Buf<u8>,
+    facts: Facts,
+    said: String,
+}
+
+// Whether WEIR_BACKEND asks for this toolchain's own optimiser and assembler where LLVM's might do.
+fn is_own() -> Result<Bool, String> with Env, Alloc {
+    let v = var_or(b"WEIR_BACKEND", b"");
+    match v.as_bytes() {
+        b"" => Ok(false),
+        b"own" => Ok(true),
+        _ => Err(String::from_fmt(f"WEIR_BACKEND is `own` or unset, not `{v}`")),
     }
 }
 

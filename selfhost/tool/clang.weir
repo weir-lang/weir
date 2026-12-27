@@ -1,5 +1,5 @@
-// LLVM's clang as `weir build` runs it: which one, the flags of a build, and a program and the
-// runtime linked.
+// LLVM's clang as `weir build` runs it: which one, the flags of a build, and a program's object, or the
+// program linked with the runtime in C.
 use std::buf::{Buf};
 use std::bytes::{contains};
 use std::env::{var_or};
@@ -14,11 +14,18 @@ use tool::home::{on_disk};
 
 // The oldest release: LLVM 23 has `llvm.clmul`, and 23.1 on keeps a call of an `alwaysinline`
 // function whose CPU features its caller lacks.
-const OLDEST: (u32, u32) = (23, 1);
+pub const OLDEST: (u32, u32) = (23, 1);
 
 // The runtime's units and the header they share, beneath the toolchain's root.
 const UNITS: [Str; 2] = ["rt", "rt_dev"];
 const SOURCES: [Str; 3] = ["rt.c", "rt_dev.c", "rt_dev.h"];
+
+// That there is no such compiler: what there is instead, in a few words, and what a build that has to
+// have one says.
+pub struct Unusable {
+    pub found: String,
+    pub why: String,
+}
 
 // A compiler that is new enough.
 pub struct Clang {
@@ -28,13 +35,16 @@ pub struct Clang {
 }
 
 impl Clang {
-    // `$WEIR_CLANG`, else `clang`; why it is not one to build with.
-    pub fn usable() -> Result<Clang, String> with Exec, Env, Alloc {
+    // `$WEIR_CLANG`, else `clang`, where it is one to build with.
+    pub fn usable() -> Result<Clang, Unusable> with Exec, Env, Alloc {
         let name = var_or(b"WEIR_CLANG", b"clang");
         let p = Program::new(&name);
         p.args(&["--version"]);
-        let Ran { out: version, .. } = ran(&p)?;
-        if let Some(why) = refusal(&version, &name) { return Err(why) };
+        let Ran { out: version, .. } = ran(&p).map_err(|why| {
+            let line = why.as_bytes().lines().next() ?? b"";
+            Unusable { found: String::from_utf8_lossy(line.strip_suffix(b":") ?? line), why }
+        })?;
+        if let Some(no) = refusal(&version, &name) { return Err(no) };
         Ok(Clang { name, version })
     }
 
@@ -58,15 +68,20 @@ impl Clang {
     }
 
     // Whether it compiles for `t`, another machine than the one it runs on.
-    pub fn makes(&self, t: Target) -> Bool with Exec, Alloc {
+    pub fn makes(&self, t: Target) -> Result<Unit, Unusable> with Exec, Alloc {
         let p = Program::new(&self.name);
         p.args(&["--print-targets"]);
-        let name = match t {
+        let of = match t {
             X86_64 => "x86-64",
             Aarch64 => "aarch64",
         };
-        let Ok(Ran { out, .. }) = ran(&p) else { return false };
-        out.lines().any(|l| l.split_ascii_whitespace().next() == Some(name.as_bytes()))
+        if let Ok(Ran { out, .. }) = ran(&p) &&
+            out.lines().any(|l| l.split_ascii_whitespace().next() == Some(of.as_bytes()))
+        {
+            return Ok(())
+        };
+        let found = String::from_fmt(f"`{self.name}` does not compile for {of}");
+        Err(Unusable { why: found.clone(), found })
     }
 
     // The object of `ir`, for `other` where that is not the machine clang runs on, and what clang
@@ -275,29 +290,27 @@ fn ran(p: &Program) -> Result<Ran, String> with Exec, Alloc {
 }
 
 // Why the compiler `name`, whose `--version` prints `text`, is not one to build with.
-fn refusal(text: &[u8], name: &[u8]) -> Option<String> with Alloc {
+fn refusal(text: &[u8], name: &[u8]) -> Option<Unusable> with Alloc {
+    let no = |clang: Str, found: String, one: Str| {
+        let why = String::from_fmt(
+            f"weir build needs {clang} {OLDEST.0}.{OLDEST.1} or newer; {found}; set WEIR_CLANG to {one}",
+        );
+        Some(Unusable { found, why })
+    };
     let Some((vendor, version)) = release(text) else {
-        return Some(
-            String::from_fmt(
-                f"weir build needs clang {OLDEST.0}.{OLDEST.1} or newer; `{name} --version` names no clang version; set WEIR_CLANG to a clang",
-            ),
-        )
+        let found = String::from_fmt(f"`{name} --version` names no clang version");
+        return no("clang", found, "a clang")
     };
     if vendor == b"Apple" {
-        return Some(
-            String::from_fmt(
-                f"weir build needs LLVM's clang {OLDEST.0}.{OLDEST.1} or newer; found Apple clang {version} (`{name}`), which Apple numbers by its own releases; set WEIR_CLANG to an LLVM clang",
-            ),
-        )
+        let found = String::from_fmt(
+            f"found Apple clang {version} (`{name}`), which Apple numbers by its own releases",
+        );
+        return no("LLVM's clang", found, "an LLVM clang")
     };
     let (major, rest) = number(version);
     let minor = if let Some(m) = rest.strip_prefix(b".") { number(m).0 } else { 0 };
     if OLDEST.0 < major || major == OLDEST.0 && OLDEST.1 <= minor { return None };
-    Some(
-        String::from_fmt(
-            f"weir build needs clang {OLDEST.0}.{OLDEST.1} or newer; found clang {version} (`{name}`); set WEIR_CLANG to a newer one",
-        ),
-    )
+    no("clang", String::from_fmt(f"found clang {version} (`{name}`)"), "a newer one")
 }
 
 // Who made it and its version, of the line `[<vendor> ]clang version <version>[ …]`.
@@ -328,11 +341,17 @@ fn an_old_or_foreign_clang_is_refused() with Alloc, Panic {
     let why = |text: &[u8]| refusal(text, b"cc");
     assert(why(b"clang version 23.1.4\nTarget: x\n").is_none(), "new enough");
     assert(why(b"Ubuntu clang version 24.0.0 (1ubuntu1)\n").is_none(), "newer");
-    let old = why(b"clang version 23.0.0git\n").expect("too old");
-    assert(contains(old.as_bytes(), b"found clang 23.0.0git (`cc`)"), "it names what it found");
-    let apple = why(b"Apple clang version 40.0.0\n").expect("not LLVM's");
-    assert(contains(apple.as_bytes(), b"Apple clang 40.0.0"), "it names Apple's");
-    let gcc = why(b"gcc (GCC) 15.1\n").expect("no clang");
-    assert(contains(gcc.as_bytes(), b"names no clang version"), "it says so");
+    let Some(old) = why(b"clang version 23.0.0git\n") else { return assert(false, "too old") };
+    assert_eq(old.found.as_bytes(), b"found clang 23.0.0git (`cc`)");
+    assert_eq(
+        old.why.as_bytes(),
+        b"weir build needs clang 23.1 or newer; found clang 23.0.0git (`cc`); set WEIR_CLANG to a newer one",
+    );
+    let Some(apple) = why(b"Apple clang version 40.0.0\n") else {
+        return assert(false, "not LLVM's")
+    };
+    assert(contains(apple.why.as_bytes(), b"Apple clang 40.0.0"), "it names Apple's");
+    let Some(gcc) = why(b"gcc (GCC) 15.1\n") else { return assert(false, "no clang") };
+    assert_eq(gcc.found.as_bytes(), b"`cc --version` names no clang version");
     assert_eq(number(b"12x"), (12, b"x"))
 }

@@ -8,7 +8,8 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 weir=${WEIR:-$PWD/target/selfhost/weir}
 [ -x "$weir" ] || { echo "$1: no $weir: \`just bootstrap\` makes it, from a release's put there or by the Rust one" >&2; exit 2; }
-export WEIR_ROOT=$PWD XDG_CACHE_HOME=${XDG_CACHE_HOME:-$PWD/target/test-cache}
+# What it builds with -O its own backend optimises, whether there is a clang or not.
+export WEIR_ROOT=$PWD XDG_CACHE_HOME=${XDG_CACHE_HOME:-$PWD/target/test-cache} WEIR_BACKEND=own
 dir=target/by-self
 mkdir -p "$dir"
 bad=()

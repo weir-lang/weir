@@ -318,6 +318,8 @@ class Bootstrap:
             "XDG_CACHE_HOME": os.path.join(self.out, "cache"),
             "TMPDIR": os.path.join(self.out, "tmp"),
             "WEIR_ROOT": self.tree,
+            # What clang would make depends on which there is, and it is no part of this.
+            "WEIR_BACKEND": "own",
         }
         self.with_c = {**os.environ, **{k: v for k, v in self.alone.items() if k != "PATH"}}
 
