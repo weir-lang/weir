@@ -6675,6 +6675,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-escape-dead-block-value** ✅ the value of a block that no path reaches the end of borrows a local of the block
 
+**A-escape-field-own-reborrow** ✅ a field of a parameter is set to a reborrow of what it points to, and the parameter is handed out
+
 **R-escape-held-task-handed-in-task** ❌ R-Escape: a task hands an outer executor a task that borrows what was bound inside that executor's `with`
 
 **R-escape-held-task-param-holds-borrow** ❌ R-Escape: a task handed to a capability parameter captures a parameter that holds a borrow in a field
