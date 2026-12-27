@@ -1976,12 +1976,12 @@ impl<'p> Checker<'p> {
         };
         let mut reached: Vec<(String, BTreeSet<Storage>)> = Vec::new();
         for (j, (t, o)) in tys.iter().zip(origins).enumerate() {
+            // What a callback's signature names it may hand the code receiving it, wherever it
+            // runs; what it captures, only where it does not run apart.
             let mut out = BTreeSet::new();
-            if !apart.get(j).copied().unwrap_or(false) {
-                self.idx.handle_storage(t, tps, &mut out);
-                if self.borrows_beside_owner(t, &mut FxSet::default()) {
-                    through(o, &mut out);
-                }
+            self.idx.handle_storage(t, tps, &mut out);
+            if !apart.get(j).copied().unwrap_or(false) && self.concrete_borrow(t) {
+                through(o, &mut out);
             }
             reached.push((who(j), out));
         }
@@ -2014,22 +2014,6 @@ impl<'p> Checker<'p> {
             );
             self.err(Rule::Spawn, span, msg);
         }
-    }
-
-    /// Whether a value of type `t` holds a borrow of what carries no owner, itself or behind a
-    /// borrow of what does: one that may point where an owner's backing writes. A borrow of an
-    /// owner, or of a value holding it, is how the owner is reached.
-    fn borrows_beside_owner(&self, t: &Ty, seen: &mut FxSet<Ty>) -> bool {
-        let mut positions = Vec::new();
-        self.borrow_positions(t, &mut positions);
-        positions.iter().any(|p| match p {
-            Ty::Borrow(_, u, _) => {
-                !self.idx.may_carry(u)
-                    || seen.insert(self.walk_key(u)) && self.borrows_beside_owner(u, seen)
-            }
-            Ty::Fn(_) | Ty::Dyn(..) => true,
-            _ => false,
-        })
     }
 
     /// R-Loan *Handing*'s message for operand `i`, whose footprint `w` writes what operand

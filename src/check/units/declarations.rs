@@ -444,6 +444,17 @@ impl<'p> Checker<'p> {
                     format!("only the root implements `{r}`{which}: {}", r.authority()),
                 );
             }
+            // An owner enters its backing at `Alloc`'s own ops, and every place that asks what a
+            // backing writes or runs asks it of an `Alloc` capability: one effect allocates.
+            if self.idx.role(&h.effect) != Role::Alloc
+                && self.idx.includes(&h.effect, RootEffect::Alloc.name())
+            {
+                self.err(
+                    Rule::Cap,
+                    h.span,
+                    format!("`{}` includes `Alloc`, so a capability of it would back owners, and only a handler of `Alloc` itself does: write one handler `for Alloc` and one for an effect with the other ops, and hand both on (W-Cap clause 7)", h.effect),
+                );
+            }
             // A feature capability is the proof that the CPU has the feature, which only the
             // prelude's handler gives, asking the root's `Cpu` (W-Root clause 1).
             // The widest first, so a handler of a feature effect names that feature.

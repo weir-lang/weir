@@ -1248,6 +1248,8 @@ Shared setup, unless stated otherwise:
 
 **R-alias-device-builtin** ❌ R-Residual: a function within `names only {Signal} ground {}` uses the root `Loopback` through a device built-in
 
+**R-alias-include-alloc** ❌ W-Cap: a program effect `Al2` including `Alloc` takes a user handler, whose capability backs an arena
+
 **R-alias-include-lock** ❌ W-Root: a program effect `L2` including the root-only `Lock` takes a user handler, used under `realtime`
 
 **A-alias-include-prelude-named** ✅ an alias naming `Out`, a program effect including `Stdout`, admits a write through a quiet `Out` handler
@@ -2318,9 +2320,13 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-owned-struct-wrapped-dropped** ✅ R-Home: a struct owning its home, inside an `Option`, an array or another struct, is dropped, destroyed or taken out again: its home goes with it
 
-**A-owner-handed-apart** ✅ R-Spawn: R-owner-handed-writes-fact's neighbours: an arena whose allocator writes a node is handed on beside a handle into its own storage and a borrow of it, a borrow of another region, a callback that reads the node and runs none of its holder's code, and in a struct that borrows elsewhere
+**A-owner-handed-apart** ✅ R-Spawn: R-owner-handed-writes-fact's neighbours: an arena whose allocator writes a node is handed on beside a handle into its own storage and a borrow of it, a borrow of another region, a callback that reads the node and runs none of its holder's code, in a struct that borrows elsewhere, beside a callback that gives a handle to another region, and beside a borrow of a struct holding an arena there
 
 **R-owner-handed-beside-borrow** ❌ R-Spawn: an owner is handed on beside a borrow of what its allocator writes when it is released, which the code handed both reads before and after: to a function, a callback, an op, a handler's fields, the holder of a lock, a struct's `drop`, in one struct
+
+**R-owner-handed-beside-owners-borrow** ❌ R-Spawn: an owner is handed on beside a borrow of a struct that itself holds an arena, whose other field the owner's allocator writes when it is released: to a function that keeps a fact over the release, and in one struct to that struct's `drop`
+
+**R-owner-handed-callback-gives** ❌ R-Spawn: an owner is handed on beside a callback that returns a handle to what the owner's allocator writes when it is released, and one that stores the handle where the code handed both looks
 
 **R-owner-handed-races-task** ❌ R-Spawn: a function handed a slot and a handle to what its arena's allocator writes empties the slot beside a task that reads through the handle, itself or by the callback it is handed
 
