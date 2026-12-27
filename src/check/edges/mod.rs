@@ -33,6 +33,9 @@ pub(super) type ArgParts<'a> = (
 /// No arguments (`ArgParts`): a use of an owner that hands it nothing else.
 pub(super) const NO_ARGS: ArgParts<'static> = (&[], &[], &[]);
 
+/// No node: a walk over all it reaches (`Flow::reach_but`).
+pub(super) static NO_NODES: BTreeSet<usize> = BTreeSet::new();
+
 /// What a value carries from this code's caller out of view (`Checker::carried`): an owner's
 /// backing (R-BoundSupply clause 4).
 pub(super) const OWNER_UNSEEN: &str = "an owner whose backing";

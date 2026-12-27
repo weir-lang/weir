@@ -3017,7 +3017,7 @@ fn step(d: &mut Dev) with Device, Panic { … }
 | Koka: `alias io = <exn, ioc>`, `alias pure = <exn, div>` | the same expansion, over rows that are sets. `io` holds exception, divergence, non-determinism, console, net, files, UI and global state, so `: io` says little. Weir's clause 5 keeps a name from saying more than the body does |
 | Effekt: `effect Pretty = { Emit, Layout, LayoutChoice }` | written as an effect, so a handler could name the alias: that crashed the compiler (effekt#1318). A keyword of its own here, and clause 4's refusal |
 | Rust: `trait Alias = A + B;` (RFC 1733) | its tracking issue (rust#41517) is open since 2017. A bound may stand in an `impl`, a `dyn` and a `where`; a `row` in one place, after `with` |
-| `effect Device : Alloc, Bells {}` in Weir today | no substitute: one capability, which some handler must provide whole |
+| `effect Device : Alloc, Bells {}` in Weir today | no substitute: it is one capability, which some handler must provide whole, and none may provide one including `Alloc` (W-Cap clause 7) |
 
 **Declined.** An alias that merges two bounds into the weaker or the stronger: a reader would have to compute it. `with Device - Epoll`: a subset is a name of its own. A type alias, which Weir refuses: a struct gives a type a name, and nothing gives a row one.
 

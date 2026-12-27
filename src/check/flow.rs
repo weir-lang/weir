@@ -1088,10 +1088,18 @@ impl Flow {
     }
     /// `origins` and every node they reach through current origins.
     pub(super) fn reach(&self, origins: &BTreeSet<usize>) -> BTreeSet<usize> {
+        self.reach_but(origins, &NO_NODES)
+    }
+    /// `reach`, but for the nodes `past` and what is reached through them alone.
+    pub(super) fn reach_but(
+        &self,
+        origins: &BTreeSet<usize>,
+        past: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
         let mut seen = BTreeSet::new();
         let mut work: Vec<usize> = origins.iter().copied().collect();
         while let Some(o) = work.pop() {
-            if seen.insert(o) {
+            if !past.contains(&o) && seen.insert(o) {
                 work.extend(self.origins(o).iter().copied());
             }
         }
@@ -3340,9 +3348,23 @@ pub(super) struct Pin {
     /// cancel it there and has no place for a clause its cleanup runs (R-FrameAlloc clause 8,
     /// R-Clause clause 13): the closure supplied does not suspend on one as cleanup.
     pub(super) quiet: BTreeSet<usize>,
+    /// What the instances some call hands it, of its capability parameters, write that a value
+    /// may reach (`CapInfo::reached_puts`): it runs their clauses (R-Spawn clause 26).
+    pub(super) puts: BTreeSet<Storage>,
 }
 
 impl Pin {
+    /// A call that hands the callback capabilities `given`.
+    pub(super) fn giving<'c>(given: impl IntoIterator<Item = &'c CapInfo>) -> Pin {
+        Pin {
+            puts: (given.into_iter())
+                .flat_map(CapInfo::reached_puts)
+                .cloned()
+                .collect(),
+            ..Pin::default()
+        }
+    }
+
     pub(super) fn join(&mut self, o: &Pin) {
         for w in &o.why {
             if !self.why.contains(w) {
@@ -3354,6 +3376,7 @@ impl Pin {
         self.tasks.extend(o.tasks.iter().copied());
         self.task_local |= o.task_local;
         self.quiet.extend(o.quiet.iter().copied());
+        self.puts.extend(o.puts.iter().cloned());
     }
 }
 

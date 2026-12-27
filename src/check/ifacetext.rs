@@ -38,6 +38,9 @@ pub(super) const QUIET: &str = "its cleanup may not suspend on ";
 /// (`CallbackSummary::given`), and one it is called with that is no parameter of the function.
 pub(super) const GIVEN: &str = "given ";
 pub(super) const MADE: &str = "its own";
+/// How a callback line names the regions its function's own instances write inside it
+/// (`CallbackSummary::given_puts`).
+pub(super) const GIVEN_PUTS: &str = "its own write regions ";
 
 /// How a line names a loan of a capability (`Loans`, R-Loan clause 12), a receiver apart, that it
 /// conflicts under a `shared` receiver too, and that it is held where a backing over another

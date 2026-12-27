@@ -60,6 +60,7 @@ record!(CallbackSummary {
     cleanup_on,
     in_cleanup,
     quiet,
+    given_puts,
 });
 
 record!(Edges { a, s });
