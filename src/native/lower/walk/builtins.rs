@@ -594,7 +594,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             ExprKind::Field(b, f) if !matches!(&b.kind, ExprKind::Var(v) if v == "self") => {
                 let (bp, bt) = self.lower_place(b)?;
                 let mut holder = &bt;
-                while let Ty::Borrow(_, t, _) = holder {
+                while let Ty::Borrow(_, t, _) | Ty::Boxed(_, t) | Ty::Rc(_, _, t) = holder {
                     holder = t;
                 }
                 let region = match holder {

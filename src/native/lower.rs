@@ -3187,6 +3187,9 @@ struct FnBuilder<'c, 'a, 'p> {
     /// The locals a `pool[c]()` made its pool in, which nothing names once it moves on: a copy
     /// out of one leaves no header to poison (`relocate_pool`).
     pool_temps: HashSet<LocalId>,
+    /// The regions whose pool has lain in a box or an `Rc` cell here, whose block may be gone
+    /// when the pool is found elsewhere: no header of theirs is poisoned.
+    pools_boxed: HashSet<String>,
     /// The generation checks of the `*[pa] g` nodes on a store's place, deferred until the
     /// stored value is evaluated (`Some` while lowering an assignment's left side).
     gen_checks: Option<Vec<GenCheck>>,

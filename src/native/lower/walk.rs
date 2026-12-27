@@ -559,7 +559,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 }
                 // The old value is dropped where the new one is stored.
                 self.drop_place(lplace.clone(), &lty)?;
-                self.assign(lplace, Rvalue::Use(rv));
+                self.assign(lplace.clone(), Rvalue::Use(rv));
+                if self.reaches_home_owner(&lty) {
+                    self.note_held_owner_fields(&lty, lplace, true);
+                }
                 if let Some(f) = self_field(lhs) {
                     self.note_self_field(f, &lty, false);
                 }

@@ -31,6 +31,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             pool_places: HashMap::new(),
             pool_envs: Vec::new(),
             pool_temps: HashSet::new(),
+            pools_boxed: HashSet::new(),
             gen_checks: None,
             extra_free_caps: BTreeMap::new(),
             glue_free_caps: BTreeMap::new(),
@@ -474,13 +475,32 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
         if old == place {
             return;
         }
-        self.repoint_pool_envs(&r, place);
+        self.repoint_pool_envs(&r, place.clone());
         if copied {
             // A `pool[c]()` temporary is named by nothing but the value it moves into.
-            if old.proj.is_empty() && self.pool_temps.contains(&old.local) {
+            if old.proj.is_empty() && self.pool_temps.contains(&old.local)
+                || self.pools_boxed.contains(&r)
+            {
                 return;
             }
+            // Through a pointer the two may be one header (a borrow of the variable a moved
+            // value stays in): a spare one is poisoned then.
+            let pointed = |p: &Place| p.proj.iter().any(|e| matches!(e, PlaceElem::Deref(_)));
+            let maybe_one = pointed(&old) || pointed(&place);
             let at = self.addr_of_place(old);
+            let at = match maybe_one {
+                true => {
+                    let to = self.addr_of_place(place);
+                    let usize_ty = MirTy::Fixed(IntTy::Usize);
+                    let [from, to] =
+                        [at.clone(), to].map(|p| self.temp(usize_ty, Rvalue::PtrAddr(p)));
+                    let one = self.temp(MirTy::Bool, Rvalue::Binary(BinOp::Eq, from, to));
+                    let spare = self.new_local(MirTy::Pool);
+                    let spare = self.addr_of_place(Place::local(spare, MirTy::Pool));
+                    self.temp(MirTy::Ptr, Rvalue::SelectUnpredictable(one, spare, at))
+                }
+                false => at,
+            };
             self.rt(None, RtFn::PoolMoved, vec![at]);
         }
     }
@@ -525,7 +545,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let (places, mty) = self.owner_places(&vb.ty);
             places.insert(r.clone(), Place::deref(local, mty));
         }
-        if self.holds_home_owner(&vb.ty)
+        if self.reaches_home_owner(&vb.ty)
             && let Ok(mty) = self.cx.mir_ty(&vb.ty, Span::default())
         {
             self.note_held_owner_fields(&vb.ty, Place::deref(local, mty), false);
@@ -646,9 +666,10 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     }
 
     /// Records where the owners a local `local` of type `ty` holds live (R-Home clause 15): a
-    /// struct, or a borrow of one, whose fields hold its home's owner.
+    /// struct, or a borrow of one, whose fields hold its home's owner, or a value holding such a
+    /// struct at a place of its own (`reaches_home_owner`).
     fn note_held_owners(&mut self, ty: &Ty, local: LocalId) {
-        if !self.holds_home_owner(ty) {
+        if !self.reaches_home_owner(ty) {
             return;
         }
         let Ok(mty) = self.cx.mir_ty(ty, Span::default()) else {
@@ -684,6 +705,25 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             None => (idx.enum_decl(sname)).is_some_and(|e| {
                 (e.variants.iter()).any(|v| v.fields.iter().any(|(t, _)| home_owner_field(t)))
             }),
+        }
+    }
+
+    /// Whether a value of type `ty` holds a home's owner at a place its type alone says: one
+    /// `holds_home_owner` accepts, or one holding such a value in a field, a box or an `Rc`
+    /// cell. In an enum's payload the arm that names it finds it.
+    pub(super) fn reaches_home_owner(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Borrow(_, t, _) | Ty::Boxed(_, t) | Ty::Rc(_, _, t) => self.reaches_home_owner(t),
+            _ if self.holds_home_owner(ty) => true,
+            Ty::Named(n, home, args) if !args.is_empty() || home.is_some() => {
+                (self.cx.idx.struct_decl(n)).is_some_and(|s| {
+                    let sub = subst_for(&s.tparams, args);
+                    (s.fields.iter()).any(|f| {
+                        self.reaches_home_owner(&homed(&f.ty, home.as_deref()).subst_ty(&sub))
+                    })
+                })
+            }
+            _ => false,
         }
     }
 
@@ -785,14 +825,22 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
     /// owner, directly or through an owned struct in the same home, is that region's owner;
     /// `copied`: the value at `place` is a copy (`relocate_pool`).
     pub(super) fn note_held_owner_fields(&mut self, ty: &Ty, mut place: Place, copied: bool) {
-        let mut ty = ty;
-        while let Ty::Borrow(_, t, _) = ty {
+        let (mut ty, mut boxed) = (ty, false);
+        while let Ty::Borrow(_, t, _) | Ty::Boxed(_, t) | Ty::Rc(_, _, t) = ty {
             let Ok(mty) = self.cx.mir_ty(t, Span::default()) else {
                 return;
             };
+            boxed |= !matches!(ty, Ty::Borrow(..));
             place.proj.push(PlaceElem::Deref(mty));
             place.ty = mty;
             ty = t;
+        }
+        if !self.holds_home_owner(ty) {
+            self.note_deep_owners(ty, place, copied);
+            return;
+        }
+        if boxed && let Ty::Named(_, Some(home), _) = ty {
+            self.pools_boxed.insert(home.to_string());
         }
         // An owner in an enum's payload or an array's element is where the value puts it:
         // found through a pointer chosen by tag and element, the place before kept for a value
@@ -843,6 +891,31 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             } else if matches!(&fty, Ty::Named(_, Some(h), _) if h == home) {
                 self.note_held_owner_fields(&fty, fplace, copied);
             }
+        }
+    }
+
+    /// `note_held_owner_fields` for a struct whose own home holds no owner, at `place`: each
+    /// field that holds one of another home.
+    fn note_deep_owners(&mut self, ty: &Ty, place: Place, copied: bool) {
+        let Ty::Named(sname, home, args) = ty else {
+            return;
+        };
+        let Some(sdecl) = self.cx.idx.struct_decl(sname) else {
+            return;
+        };
+        let names: Vec<String> = sdecl.fields.iter().map(|f| f.name.clone()).collect();
+        for f in names {
+            let Ok((_, i, fty)) = self.field_of(sname, home.as_deref(), args, &f) else {
+                continue;
+            };
+            if !self.reaches_home_owner(&fty) {
+                continue;
+            }
+            let Ok(fmty) = self.cx.mir_ty(&fty, Span::default()) else {
+                continue;
+            };
+            let fplace = place.clone().project(PlaceElem::Field(i, fmty));
+            self.note_held_owner_fields(&fty, fplace, copied);
         }
     }
 
@@ -1249,6 +1322,14 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             let place = self.frame_field_place(self_lid, frame, HField::State(&f.name))?;
             let (places, _) = self.owner_places(&f.ty);
             places.insert(region.clone(), place);
+        }
+        // So does a field holding an owned struct, by the home its type names.
+        for f in &decl.fields {
+            let ty = self.subst_ty(&f.ty).map_regions(&|r| self.region_of(r));
+            if self.reaches_home_owner(&ty) {
+                let place = self.frame_field_place(self_lid, frame, HField::State(&f.name))?;
+                self.note_held_owner_fields(&ty, place, false);
+            }
         }
         Ok(())
     }
