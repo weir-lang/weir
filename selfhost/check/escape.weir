@@ -556,7 +556,8 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             let ended = Buf::from_slice(rows(&cx.here.trace.ended, ls));
             // The storage behind a parameter outlives the unit's guards where the abort stays in it.
             let guarded = guarded && !cx.here.trace.guard_lands(at);
-            lefts(cx, &outlived(cx, s, &ended, v, guarded, line), Some(at), line);
+            let found = outlived(cx, s, &ended, v, guarded, line);
+            lefts(cx, &found, Some(at), line);
             names_ended(cx, s, &ended, v, at);
             // An abort's releases are told where it is.
             if cx.here.trace.landings.contains(at) { return };
@@ -1695,30 +1696,37 @@ fn left_by(cx: &mut Cx, s: &Nodes, ls: Span<LocalId>) -> Buf<(Rule, Left)> with 
 
 // What is broken where the scope of `ls` ends at `end`, and `v` leaves it: neither it nor what
 // outlives the scope may borrow what ends there (clause 10).
-fn outlived(cx: &Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, end: u32) -> Buf<(
+fn outlived(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, end: u32) -> Buf<(
     Rule,
     Left,
 )> with Alloc, Panic {
     let out: Buf<(Rule, Left)> = Buf::new();
+    // Those that hold an `&mut`, which no copy of them outlives.
+    let moved: Buf<LocalId> = Buf::new();
+    for i in 0..cx.here.trace.params.len() {
+        let l = cx.here.trace.params[i];
+        if cx.has_mut(cx.local_of(l).ty) { moved.push(l) }
+    };
+    let cx = &*cx;
     let ended = ending(cx, s, ls);
     for &(by, o) in s.all() {
         // One moved or ended since held it in its scope all the same.
         let by = if let Node::Was(l) = by { Node::Local(l) } else { by };
         // An earlier value of a local is no more its scope's.
         let before = o.ended.is_some() && o.stale;
-        // The body's own locals end before its parameters do. An `&mut` that a function's was set to is
-        // read no more there.
+        // The body's own locals end before its parameters do. A function's that holds an `&mut` is read no
+        // more there.
         let own = |n: Node| if let Node::Local(l) = n {
             cx.here.trace.params.contains(&l)
         } else {
             false
         };
         let unread = |n: Node| if let Node::Local(l) = n {
-            cx.here.clause.is_none() && cx.local_of(l).depth == 0
+            cx.here.clause.is_none() && cx.local_of(l).depth == 0 && moved.contains(&l)
         } else {
             false
         };
-        let read = !o.exclusive || !unread(by);
+        let read = !unread(by);
         let after = own(by) && read && o.node is Node::Local(_) && !own(o.node);
         if ended.contains(&by) && !after || !ended.contains(&o.node) || before { continue };
         // Of an instance and its state, the state.

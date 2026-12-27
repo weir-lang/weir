@@ -832,7 +832,7 @@ fn beside(cx: &mut Cx, r: &mut Run, l: LocalId, b: usize, args: &Buf<Arg>, e: En
 }
 
 // The storage that code given a value of type `t`, holding `of`, may write.
-fn written(
+pub fn written(
     cx: &mut Cx,
     r: &mut Run,
     t: TyId,
@@ -1343,7 +1343,12 @@ fn put_place(cx: &mut Cx, a: &Arg) -> Option<TyId> with Alloc, Panic {
     match cx.ty(a.ty) {
         Borrow(Mutability::Mut, u) => Some(u),
         Fn(_) => None,
-        _ => if a.v != NONE && cx.has_mut(a.ty) { Some(a.ty) } else { None },
+        _ => {
+            if a.v == NONE || !cx.has_mut(a.ty) { return None };
+            let ps = positions(cx, a.ty);
+            let some = ps.opaque || ps.list.iter().any(|p| cx.borrows(p.ty));
+            if some { Some(a.ty) } else { None }
+        },
     }
 }
 
@@ -1787,7 +1792,17 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
         let of = r.dep(inst(i));
         r.u.spared = r.u.taken_through(&r.u.exclusive(&r.u.reach(&r.u.live(of))))
     };
+    // It ends none of what it holds itself (clause 16).
+    let was = r.u.captured.clone();
+    if excl {
+        for a in args, i in 0u64.. {
+            if i < 64 && lends.whole >> i & 1 == 0 && lends.inner >> i & 1 == 0 { continue };
+            let held = r.u.loans_of(&a.reach);
+            r.u.captured.union_with(&held)
+        }
+    };
     let l = r.u.takes(cx, Site { row: e.row, nth: 3 }, &at, UNIT, excl, false, e);
+    r.u.captured = was;
     r.taken[c.out.0] = Some(l);
     if at.part.is_some() {
         // Some elements are all it has of the storage they are in (R-Disjoint clause 1).

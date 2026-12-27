@@ -1024,11 +1024,20 @@ fn given(cx: &mut Cx, s: &mut Nodes, v: ValId, os: &Buf<Origin>, line: u32) with
     for &o in os {
         // What an `&mut` there leads to is lent as it is, while that is borrowed (R-Loan clause 14).
         let known = o.ty != ERROR && !cx.types.has_params(o.ty);
-        let through = !o.exclusive && known && cx.has_mut(o.ty);
+        // Of the state no node says what its `&mut`s lead to.
+        let through = (!o.exclusive || o.node is Node::Own | Node::Fields)
+            && known
+            && cx.has_mut(o.ty);
         let fits = through
             || o.ty == ERROR
             || if let Some(to) = &all { lies(cx, *to, o.ty) } else { true };
         if !fits { continue };
+        // It is of what lies behind them, which that node stands for too.
+        let o = if through && o.node is Node::Fields {
+            Origin { first: None, ty: ERROR, ..o }
+        } else {
+            o
+        };
         let own = o.ty == ERROR || if let Some(to) = &direct { lies(cx, *to, o.ty) } else { true };
         let own = own && !(o.node is Node::Lends(_));
         let exclusive = o.exclusive && writes;
@@ -1648,7 +1657,10 @@ fn stores(cx: &mut Cx, s: &mut Nodes, p: Place, v: ValId, covers: Covers, on: (u
             if let Some(q) = origin::lent_place(&cx.here.trace, v) {
                 let on = rows(&cx.here.trace.steps, q.steps);
                 let through = q.root == p.root && !q.past && !is_inline(on) && !is_frozen(on);
-                let through = through && !(covers is Covers::All);
+                // The copy of the `&mut` itself is one like it.
+                let through = through
+                    && !(covers is Covers::All)
+                    && origin::is_written(&cx.here.trace, v);
                 if through {
                     s.holds(to, whole(to, ERROR, line));
                 }
@@ -1670,6 +1682,7 @@ fn stores(cx: &mut Cx, s: &mut Nodes, p: Place, v: ValId, covers: Covers, on: (u
     ).count();
     let frozen = is_frozen(rows(&cx.here.trace.steps, q.steps));
     if q.root != p.root || q.past || frozen || derefs(q) <= derefs(p) { return };
+    if !origin::is_written(&cx.here.trace, v) { return };
     for a in &to {
         if a.node is Node::Local(_) {
             s.holds(a.node, whole(a.node, ERROR, line));

@@ -28,7 +28,7 @@ use check::unowned;
 use elab::name;
 use elab::name::{Name};
 use check::terms;
-use check::aim::{Aim};
+use check::aim::{Aim, Spot};
 use check::value;
 use check::value::{Paid, Part, Place, Wrote, answers_at, lent, promised, reaches, wrote};
 use check::value::{Bounds, Read, Truths, assume, atom, constant, floor, ghost, given};
@@ -1289,8 +1289,39 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
     if behind { unseen(cx) }
 }
 
-// A lock ran its callback `f`.
-pub fn locks(cx: &mut Cx, f: &[Expr]) with Alloc, Panic {
+// A lock's callback, a literal, is judged next, which runs as it is made: its parameter leads to the mutex
+// that `m` borrows. Answers what the callback of a lock around it wrote so far.
+pub fn enters_lock(cx: &mut Cx, m: &Expr) -> Option<Buf<(Spot, Option<Name>)>> with Alloc, Panic {
+    let to = aim::payload(cx, m);
+    cx.here.terms.payload = Some(to);
+    replace(&mut cx.here.terms.struck, None)
+}
+
+// The body of a closure starts, whose first parameter is `l`: that of a lock's callback leads to the
+// mutex.
+pub fn has_payload(cx: &mut Cx, l: LocalId) with Alloc, Panic {
+    let to = cx.here.terms.payload.take() ?? return;
+    if usize::from(l.0) < cx.locals.len() { aim::gives(cx, l, &to) };
+    cx.here.terms.struck = Some(Buf::new())
+}
+
+// A lock ran its callback `f`, on what the mutex that `m` borrows holds. `around` is what `enters_lock`
+// answered where it is a literal; one that is not seen, `mutable` telling whether the payload holds an
+// `&mut`, writes whatever that reaches (clause 9).
+pub fn locks(
+    cx: &mut Cx,
+    m: &Expr,
+    f: &[Expr],
+    around: Option<Option<Buf<(Spot, Option<Name>)>>>,
+    mutable: Bool,
+) with Alloc, Panic {
+    if let Some(around) = around {
+        cx.here.terms.payload = None;
+        let all = replace(&mut cx.here.terms.struck, around);
+        for &(s, f) in &(all ?? Buf::new()) { aim::repeats(cx, s, f) }
+    } else if mutable {
+        aim::opened(cx, m)
+    };
     codes_run(cx, f)
 }
 
@@ -1430,6 +1461,8 @@ fn leaves(cx: &mut Cx, m: Made) -> usize with Alloc, Panic {
     // What it stores in `self` it may store from here on.
     let body = replace(&mut cx.here.flow.truths, truths);
     cx.here.flow.truths.stored(&body);
+    // A lock's callback ran.
+    if cx.here.terms.struck.is_some() { cx.here.flow.truths.gained(&body, locals) };
     for i in wrote..cx.here.terms.wrote.len() {
         if let Wrote::Under(l, _) = cx.here.terms.wrote[i] && usize::from(l.0) < locals {
             unsettles(cx, l)

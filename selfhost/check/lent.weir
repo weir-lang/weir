@@ -829,7 +829,16 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             if v != NONE && !(cx.ty(t) is Ty::Borrow(_, _)) && cx.has_mut(t) {
                 let d = r.dep(slot(l));
                 let of = r.u.live(d);
-                r.u.used_whole(cx, &of, ends)
+                r.u.used_whole(cx, &of, ends);
+                // A call judges its own operands (clause 16), and no copy is made of an `&mut` that only a
+                // type parameter holds.
+                let held: Buf<TyId> = Buf::new();
+                into::positions(cx, t, &mut held);
+                let seen = held.iter().any(|b| cx.ty(*b) is Ty::Borrow(Mutability::Mut, _));
+                if seen && !r.is_operand(v) {
+                    let to = handing::written(cx, r, t, None, &of);
+                    r.u.moved_received(cx, &of, &to, ends)
+                }
             };
             gone(r, l, v, row, line)
         },

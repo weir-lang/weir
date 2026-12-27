@@ -846,7 +846,12 @@ impl Lending {
         let lent: BitSet<Dep> = BitSet::new();
         for d in &behind {
             if self.is_frozen(d) && let Some(l) = self.loan(d) {
-                lent.union_with(&l.at.base);
+                // No loan here says where an `&mut` that was received points.
+                for x in &l.at.base {
+                    if !self.is_received(cx, x) {
+                        lent.insert(x);
+                    }
+                }
             }
         };
         let own: BitSet<Dep> = BitSet::new();
@@ -1314,15 +1319,48 @@ impl Lending {
         out.difference_with(&lent);
         let received: BitSet<Dep> = BitSet::new();
         for d in &out {
-            if let What::Behind(k) = self.web.what(d) {
-                let by = cx.ty(self.stands[k].by);
-                if !(by is Ty::Borrow(Mutability::Shared, _)) {
-                    received.insert(d);
-                }
+            if self.is_received(cx, d) {
+                received.insert(d);
             }
         };
         out.difference_with(&received);
         out
+    }
+
+    // Whether `d` is storage that an `&mut` the unit received may point to: it plays that loan (clause 11).
+    fn is_received(&self, cx: &Cx, d: Dep) -> Bool with Panic {
+        if let What::Behind(k) = self.web.what(d) {
+            !(cx.ty(self.stands[k].by) is Ty::Borrow(Mutability::Shared, _))
+        } else {
+            false
+        }
+    }
+
+    // A value holding `origins`, which may write `to`, is moved: what was taken through an `&mut` that it
+    // received ends, as `used_whole` ends that of one made here (clauses 11 and 14).
+    pub fn moved_received(
+        &mut self,
+        cx: &mut Cx,
+        origins: &BitSet<Dep>,
+        to: &BitSet<Dep>,
+        e: End,
+    ) with Alloc, Panic {
+        let all = self.reach(origins);
+        let lent: BitSet<Dep> = BitSet::new();
+        for d in &self.exclusive(&all) {
+            if let Some(l) = self.loan(d) {
+                lent.union_with(&l.at.base);
+            }
+        };
+        let s = Spot::new();
+        for d in to {
+            if self.is_received(cx, d) && !lent.contains(d) {
+                s.base.insert(d);
+            }
+        };
+        if s.base.is_empty() { return };
+        all.union_with(&self.waiting(e.row));
+        self.ends(cx, &s, &all, e)
     }
 
     // Whether two places are of elements that the facts keep apart: some of ranges that are apart in

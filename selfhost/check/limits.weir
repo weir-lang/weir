@@ -6,7 +6,7 @@ use std::string::{String};
 use ast;
 use ast::{BoundExpr, BoundNames, BoundTerm, Expr, GroundAtom, Program};
 use check::cx::{Cx};
-use check::decl::{Admits, AdmitsId, Fn, Item, Param};
+use check::decl::{Admits, AdmitsId, Coded, Fn, Item, Param, Sort};
 use check::known::{ground, is_feature};
 use check::parts::{Part, Visit, bodies};
 use check::report::{Checking, Rule, told};
@@ -93,7 +93,44 @@ pub fn limits(cx: &mut Cx, ps: &[&Program]) with Alloc, Panic {
             }
         }
     };
-    for p in ps { for i in &p.items { envelopes(cx, i) } }
+    for p in ps { for i in &p.items { envelopes(cx, i) } };
+    for p in ps { for i in &p.items { if let ast::Item::Handler(d) = i { clauses(cx, d) } } }
+}
+
+// Notes the `fn` types that the parameters of the clauses of `d` write, and those that their ops declare.
+fn clauses(cx: &mut Cx, d: &ast::HandlerDecl) with Alloc, Panic {
+    let n = cx.names.of(d.name.as_bytes());
+    let Some(Item::Handler(h)) = cx.item(n) else { return };
+    let h = cx.prog.handler(h);
+    let of = (h.effect ?? return).effect;
+    let e = cx.prog.effect(of);
+    let args: Buf<(Name, Buf<Coded>)> = Buf::new();
+    let sorts = rows(&cx.prog.tparams, e.tparams).iter().filter(|p| p.sort is Sort::Type);
+    let named: Buf<Name> = sorts.map(|p| p.name).collect();
+    for t in &d.effect_args, i in 0usize.. {
+        let of: Buf<Coded> = Buf::new();
+        codes_in(cx, t, &mut of);
+        if named.len() <= i { break };
+        args.push((named[i], of))
+    };
+    for c in &d.clauses, k in 0usize.. {
+        let row = rows(&cx.prog.clauses, h.clauses).get(k).copied() ?? return;
+        coded(cx, row.params, &c.params);
+        let op = cx.prog.op(of, row.op) ?? continue;
+        for i in 0..row.params.count().min(op.params.count()) {
+            let at = usize::from(row.params.at) + i;
+            if cx.prog.params[at].codes.len == 0 { continue };
+            let out: Buf<Coded> = Buf::new();
+            for &w in rows(&cx.prog.coded, rows(&cx.prog.params, op.params)[i].codes) {
+                if w.of == NONE {
+                    out.push(w)
+                } else if let Some(a) = args.iter().find(|a| a.0 == w.of) {
+                    out.extend_from_slice(&a.1)
+                }
+            };
+            cx.prog.params[at].declared = put(&mut cx.prog.coded, &out)
+        }
+    }
 }
 
 // Finds what each parameter of `i` whose `fn` type writes a limit is held to.
@@ -117,9 +154,57 @@ fn envelopes(cx: &mut Cx, i: &ast::Item) with Alloc, Panic {
             for o in &d.ops, k in 0usize.. {
                 let ops = rows(&cx.prog.ops, cx.prog.effect(e).ops);
                 let ps = ops.get(k).copied() ?? return;
-                enveloped(cx, ps.params, &o.params)
+                enveloped(cx, ps.params, &o.params);
+                coded(cx, ps.params, &o.params)
             }
         },
+        _ => (),
+    }
+}
+
+// Notes the `fn` types that those of the parameters `ps`, which are `s`, write.
+fn coded(cx: &mut Cx, s: Span<Param>, ps: &Buf<ast::Param>) with Alloc, Panic {
+    for p in ps, i in 0usize.. {
+        if s.count() <= i { return };
+        let out: Buf<Coded> = Buf::new();
+        codes_in(cx, &p.ty, &mut out);
+        if !out.is_empty() {
+            cx.prog.params[usize::from(s.at) + i].codes = put(&mut cx.prog.coded, &out)
+        }
+    }
+}
+
+fn codes_in(cx: &mut Cx, t: &ast::Ty, out: &mut Buf<Coded>) with Alloc, Panic {
+    match t {
+        ast::Ty::Fn(f) => {
+            let within = envelope(cx, t);
+            out.push(Coded { within, portable: f.portable });
+            for u in &f.params { codes_in(cx, u, out) };
+            codes_in(cx, &f.ret, out)
+        },
+        ast::Ty::Dyn(_, _, _, f) => {
+            for u in &f.params { codes_in(cx, u, out) };
+            codes_in(cx, &f.ret, out)
+        },
+        ast::Ty::Param(n) => {
+            let of = cx.names.of(n.as_bytes());
+            out.push(Coded { within: None, portable: false, of })
+        },
+        ast::Ty::Named(n, None, us) if us.is_empty() => {
+            // A type parameter, if it is one of its effect's; no other type of a program is asked for.
+            let of = cx.names.of(n.as_bytes());
+            if cx.item(of).is_none() { out.push(Coded { within: None, portable: false, of }) }
+        },
+        ast::Ty::Named(_, _, us) | ast::Ty::Owner(_, _, us) => for u in us { codes_in(cx, u, out) },
+        ast::Ty::Boxed(_, u) | ast::Ty::Borrow(_, u, _) | ast::Ty::RRef(_, u) => codes_in(
+            cx,
+            u,
+            out,
+        ),
+        ast::Ty::Ptr(_, u) | ast::Ty::Gen(_, u) | ast::Ty::Rc(_, _, u) => codes_in(cx, u, out),
+        ast::Ty::Slice(u) | ast::Ty::Atomic(u) | ast::Ty::Mutex(u) => codes_in(cx, u, out),
+        ast::Ty::Cont(u, _) | ast::Ty::Queue(u, _) | ast::Ty::Slots(u, _) => codes_in(cx, u, out),
+        ast::Ty::Array(_, u) => codes_in(cx, u, out),
         _ => (),
     }
 }

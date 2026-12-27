@@ -62,6 +62,41 @@ pub fn instantiable_in(
     true
 }
 
+// The region that the `_` of code with the type parameters `ps` is at `args`, which is given no capability
+// serving it: it installs no canonical handler that allocates there, so its `canon` bounds hold where they
+// hold in any one region (R-Canon clause 8). That is one its arguments name, where they hold in this code's
+// `_`, `None`, in none.
+pub fn unsupplied(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>) -> Option<Region> with
+    Alloc,
+    Panic,
+{
+    if cx.pending.is_some() { return None };
+    let (wanted, bounded) = (0usize, false);
+    for p in rows(&cx.prog.tparams, ps) {
+        if p.is_type() { wanted += 1 };
+        bounded |= p.canon.len != 0
+    };
+    if !bounded || cx.types.tys(args).len() != wanted { return None };
+    let ambient = cx.here.ambient;
+    let rs: Buf<Region> = Buf::new();
+    for i in 0..wanted { cx.types.regions(cx.types.tys(args)[i], &mut rs) };
+    rs.retain(|r| *r != ambient);
+    if rs.is_empty() { return None };
+    let holds = |cx: &mut Cx, served: Region| -> Bool {
+        met(cx, Instance {
+            of: ParamId(ps.at),
+            count: ps.len,
+            args,
+            served,
+            ambient,
+            under: None,
+        }).canons
+    };
+    if holds(cx, ambient) { return None };
+    for &r in &rs { if holds(cx, r) { return Some(r) } };
+    None
+}
+
 // Reports `!` for the type parameter at `i` among `ps`.
 fn never(cx: &Cx, ps: Span<TParam>, i: usize, what: Whom) with Checking {
     tells(Rule::TypeBound, cx.targ_at(i), || {

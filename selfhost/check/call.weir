@@ -83,7 +83,7 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with Ch
     let Some(got) = given_all(cx, &c.caps) else { return ERROR };
     let targs = written_at(cx, &c.targs, c.targs_line);
     let caps = taken(cx, f.caps);
-    let served = serving(cx, &caps, &got);
+    let served = serving(cx, &caps, &got, (f.tparams, targs));
     cx.targs = c.targs_line;
     let u = signature(cx, f.tparams, targs, served, Whom::Item(f.name));
     cx.targs = NOWHERE;
@@ -418,12 +418,14 @@ fn locked(cx: &mut Cx, l: &String, es: &Buf<Expr>) -> TyId with Checking, Refuse
     let literal = bare(&es[1]) is Expr::Closure(_);
     if literal { origin::locks(cx, &es[0]) };
     let (_, own) = cx.row.next();
+    let around = if literal { Some(prove::enters_lock(cx, &es[0])) } else { None };
     let f = expr(cx, &es[1], None);
     if literal { origin::unlocks(cx) };
     passed(cx, &es[1], f, None);
     let act = cx.row.next_act();
     row::locks(cx, l, &es[1], own, brought);
-    prove::locks(cx, &es[1..]);
+    let mutable = payload(cx, m).is_some_and(|t| cx.has_mut(t));
+    prove::locks(cx, &es[0], &es[1..], around, mutable);
     // An abort of the callback leaves the lock, and the code around it.
     edge::follows(cx, act, &[]);
     note_handed(cx, &[m]);

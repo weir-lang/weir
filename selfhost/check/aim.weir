@@ -15,10 +15,11 @@ use check::excl;
 use check::expr::{bare};
 use check::fact::{Term};
 use check::hands;
+use check::origin::{is_local};
 use check::path;
 use check::path::{SELF};
 use check::types::{Ty, TyId};
-use check::value::{Place, Step, place, root, type_at};
+use check::value::{Place, Step, Wrote, local, place, root, type_at};
 use elab::name::{Name};
 use table::{List, rows};
 
@@ -144,7 +145,8 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
     let n = layers(cx, of);
     if !p.steps.is_empty() {
         let at = held(cx, p.root);
-        for _ in 1..n {
+        let within = fields_past(cx, p);
+        for _ in 1..n + within {
             let next: Buf<Aim> = Buf::new();
             for a in &at { past(cx, *a, &mut next) };
             at = next
@@ -152,7 +154,7 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
         for a in &at {
             // Past the borrows, the fields go on from where the last points; the fields to a borrow that a
             // struct holds are not in what it points to.
-            let to = if n != 0 { further(cx, a.to, &p.steps) } else { a.to };
+            let to = if n != 0 && within == 0 { further(cx, a.to, &p.steps) } else { a.to };
             add(&mut out, Aim { to, ..*a })
         };
         return out
@@ -167,6 +169,17 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
         out = next
     };
     out
+}
+
+// How many borrows that fields hold `p` goes past.
+fn fields_past(cx: &mut Cx, p: &Place) -> u32 with Alloc, Panic {
+    let (at, n) = (local(cx, p.root), 0u32);
+    for s in &p.steps, i in 0usize.. {
+        let Step::Field(f) = *s else { return n };
+        if i != 0 { n += layers(cx, at.ty) };
+        if !at.step(cx, f) { return n }
+    };
+    n + layers(cx, at.ty) - layers(cx, p.ty).min(layers(cx, at.ty))
 }
 
 // The same, and that storage as the local at `a`, a borrow, names it.
@@ -451,8 +464,38 @@ pub fn wields(cx: &mut Cx, l: LocalId, f: Option<Name>) with Alloc, Panic {
     }
 }
 
+// A lock's callback wrote at `s`, as it ran: code around it does so where that runs.
+pub fn repeats(cx: &mut Cx, s: Spot, f: Option<Name>) with Alloc, Panic {
+    if is_local(s.root) && cx.locals.len() <= usize::from(s.root.0) { return };
+    strikes(cx, s, f);
+    let w = if s.root == ANYWHERE {
+        Wrote::Hidden
+    } else if is_local(s.root) {
+        Wrote::Under(s.root, f)
+    } else {
+        return
+    };
+    cx.here.terms.wrote.push(w)
+}
+
+// Code that is not seen wrote whatever the locals that `e` leads to reach.
+pub fn opened(cx: &mut Cx, e: &Expr) with Alloc, Panic {
+    for a in &within(cx, e) {
+        repeats(cx, a.to, None);
+        if is_local(a.to.root) { wields(cx, a.to.root, None) }
+    }
+}
+
+// What the mutex that `e` borrows is, as its lock's callback may write there.
+pub fn payload(cx: &mut Cx, e: &Expr) -> Buf<Aim> with Alloc, Panic {
+    let to = within(cx, e);
+    for a in &mut to { a.exclusive = true };
+    to
+}
+
 // Forgets the fields that lie at `s`, read there or through a borrow of it.
 fn strikes(cx: &mut Cx, s: Spot, f: Option<Name>) with Alloc, Panic {
+    if let Some(all) = &mut cx.here.terms.struck { if !all.contains(&(s, f)) { all.push((s, f)) } };
     for &t in &cx.here.flow.truths.facts.named() {
         let Term::Field(i) = t else { continue };
         let q = cx.here.terms.paths[i];

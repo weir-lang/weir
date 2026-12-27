@@ -12,7 +12,7 @@ use ast;
 use ast::{Block, Call, Expr, FactOp, MatchMode, Mutability, Stmt};
 use builtin::{Arith, Array, Bits, Convert, Op, View};
 use check::aim;
-use check::aim::{Aim, Held, Kept};
+use check::aim::{Aim, Held, Kept, Spot};
 use check::cx::{Bound, Cx, LocalId, Self_};
 use check::decl::{Fact, FactTerm, Fn, Item, Param, Shape};
 use check::decl;
@@ -79,6 +79,10 @@ pub struct Terms {
     pub ended: Buf<Aim>,
     // The same of the `break`s of each loop being judged, by how many closures and loops it is in.
     pub broke: Buf<(u32, usize, Aim)>,
+    // What the mutex is that the lock being judged locks, until its callback has it.
+    pub payload: Option<Buf<Aim>>,
+    // Where the callback being judged of a lock wrote, by the integer field written where it is one.
+    pub struck: Option<Buf<(Spot, Option<Name>)>>,
 }
 
 // A write, by the last field of the place where it is one.
@@ -115,6 +119,8 @@ impl Terms {
             later: Buf::new(),
             ended: Buf::new(),
             broke: Buf::new(),
+            payload: None,
+            struck: None,
         }
     }
 }
@@ -202,6 +208,14 @@ impl Truths {
     // Adds what fields of `self` hold in `o`.
     pub fn stored(&mut self, o: &Truths) with Alloc {
         for h in &o.aims { if h.by == SELF && !self.aims.contains(h) { self.aims.push(*h) } }
+    }
+
+    // Adds what those of the first `n` locals hold in `o`, a body that ran.
+    pub fn gained(&mut self, o: &Truths, n: usize) with Alloc {
+        let kept = |l: LocalId| !is_local(l) || usize::from(l.0) < n;
+        for h in &o.aims {
+            if kept(h.by) && kept(h.aim.to.root) && !self.aims.contains(h) { self.aims.push(*h) }
+        }
     }
 
     // Adds the aims `hs`; whether one is new.
