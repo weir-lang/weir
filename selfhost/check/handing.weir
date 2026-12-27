@@ -80,6 +80,22 @@ pub enum Foot {
     Paths(Buf<Buf<At>>, Bool, Bool),
 }
 
+// Ends the loans, made before row `from`, of what closure `b` writes some of: it captured that whole,
+// and a call of it is a use of what it captured (R-Loan).
+fn overwrites(cx: &mut Cx, r: &mut Run, b: usize, from: u32, e: End) with Alloc, Panic {
+    for &p in &origin::written_whole(cx, b) {
+        let (s, t) = r.u.place(cx, p) ?? continue;
+        let keep = r.u.exclusive(&s.through);
+        keep.union_with(&r.u.holders(cx, t));
+        for d in &r.u.web.held_loans(&r.u.now) {
+            if !r.u.is_before(d, from) {
+                keep.insert(d);
+            }
+        };
+        r.u.ends(cx, &s, &keep, e)
+    }
+}
+
 // What a call runs is told of it at `e.line`.
 pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     let c = cx.here.trace.calls[i];
@@ -138,7 +154,8 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
                     r.is_ended(cx, Who::Local(l), h.of, e);
                     r.is_told_of(h.of, row)
                 }
-            }
+            };
+            overwrites(cx, r, usize::from(b), c.from, e)
         },
         _ => (),
     };
