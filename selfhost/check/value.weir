@@ -20,6 +20,8 @@ use check::expr::{bare};
 use check::fact::{Atom, Facts, Range, Term, Value};
 use check::footprint::{Write};
 use check::origin::{is_local};
+use check::parts;
+use check::parts::{Visit, walk};
 use check::path::{SELF};
 use check::prove;
 use check::prove::{Taken};
@@ -784,17 +786,29 @@ pub fn root(e: &Expr) -> &Expr {
     }
 }
 
+handler Named(n: &String, mut found: &mut Bool) for Visit {
+    fallible fn part(p, _line, _depth) {
+        if let parts::Part::Expr(Expr::Var(x)) = p { if *x == *self.n { *self.found = true } }
+    }
+}
+
+// Whether `e` names `n`.
+fn reads(e: &Expr, n: &String) -> Bool {
+    let found = false;
+    {
+        with Named(n, &mut found);
+        walk(parts::Part::Expr(e), 0, 0)
+    };
+    found
+}
+
 // The tail of a block whose statements bind literals alone, none of them to a name that it may read: that
 // is no name of the code around the block.
 pub fn tail(b: &Block) -> Option<&{b} Expr> {
     for s in &b.stmts {
         let Stmt::Let(l) = s else { return None };
-        let apart = match &b.tail {
-            Some(t) => is_literal(t)
-                || if let Expr::Var(x) = root(t) { *x != l.name } else { false },
-            None => true,
-        };
-        if !apart || !is_literal(&l.init) { return None }
+        if let Some(t) = &b.tail && reads(t, &l.name) { return None };
+        if !is_literal(&l.init) { return None }
     };
     if let Some(e) = &b.tail { Some(&**e) } else { None }
 }
