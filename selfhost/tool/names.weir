@@ -20,6 +20,16 @@ pub struct Names {
     exposed: HashSet<Buf<u8>>,
     // Of each struct, its fields that are not.
     hidden: HashMap<Buf<u8>, Buf<Buf<u8>>>,
+    // Of each function an `impl`'s method with type parameters is, what its trait says of it.
+    methods: HashMap<Buf<u8>, TraitMethod>,
+}
+
+// What the trait of an `impl`'s method with type parameters, no op of it, says of the method.
+pub struct TraitMethod {
+    // The trait's effect.
+    pub of: Buf<u8>,
+    // The effects its row there names itself.
+    pub row: Buf<Buf<u8>>,
 }
 
 impl Names {
@@ -31,7 +41,28 @@ impl Names {
             imports: Buf::new(),
             exposed: HashSet::new(),
             hidden: HashMap::new(),
+            methods: HashMap::new(),
         }
+    }
+
+    pub fn method(&mut self, core: &[u8], of: &[u8]) with Alloc {
+        self.methods.insert(Buf::from_slice(core), TraitMethod {
+            of: Buf::from_slice(of),
+            row: Buf::new(),
+        });
+    }
+
+    pub fn gives(&mut self, core: &[u8], effect: &[u8]) with Alloc {
+        self.methods.get_or_insert_with(
+            Buf::from_slice(core),
+            || TraitMethod { of: Buf::new(), row: Buf::new() },
+        ).row.push(Buf::from_slice(effect))
+    }
+
+    // What its trait says of the `impl`'s method with type parameters that function `core` is; `None` of
+    // any other function.
+    pub fn method_of(&self, core: &[u8]) -> Option<&TraitMethod> {
+        self.methods.get_view(core)
     }
 
     pub fn expose(&mut self, core: &[u8]) with Alloc {
@@ -93,6 +124,14 @@ impl Names {
             return Some(out)
         };
         None
+    }
+
+    // Whether `core` is an item with a path, or a method of one, as it stands: a module may be called
+    // `row_…` too.
+    fn is_named(&self, core: &[u8]) -> Bool {
+        if self.paths.contains_view(core) { return true };
+        let Some((of, last)) = core.rsplit_once_str(b"__") else { return false };
+        !last.starts_with(b"row_") && self.paths.contains_view(of)
     }
 
     // The path of item `core`, from within the entry's module for what is in that.
@@ -190,7 +229,7 @@ impl Names {
                     continue
                 }
             };
-            let word = written(word);
+            let word = if self.is_named(word) { word } else { written(word) };
             match self.path(word) {
                 Some(p) => match p.as_bytes().strip_prefix(b"impl ") {
                     Some(of) => self.implemented(file, of, out),
