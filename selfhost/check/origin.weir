@@ -246,6 +246,8 @@ struct Entry: forget copy {
     params: Span<LocalId>,
     scope: usize,
     insts: usize,
+    // How many of `Trace.returns` are of code around it.
+    returns: usize,
 }
 
 // A `par`: the rows of its body, how many of the first locals every branch has, its line, and the
@@ -732,6 +734,8 @@ pub struct Trace {
     // The closures the code is in, and the last that ended.
     entries: Buf<Entry>,
     code: Option<Region_>,
+    // The nodes in which a `return` leaves one of those.
+    returns: Buf<NodeId>,
     locks: Buf<Lock>,
     withs: Buf<Installed>,
     // Where a path leaves for the `with` of a capability that is in scope.
@@ -837,6 +841,7 @@ impl Trace {
             trail: false,
             parted: None,
             entries: Buf::new(),
+            returns: Buf::new(),
             boxes: Buf::new(),
             called_at: Buf::new(),
             made_at: Buf::new(),
@@ -861,6 +866,7 @@ impl Trace {
         self.caps = Buf::new();
         self.broken = Buf::new();
         self.entries = Buf::new();
+        self.returns = Buf::new();
         self.locks = Buf::new();
         self.withs = Buf::new();
         self.cuts = Buf::new();
@@ -1345,7 +1351,8 @@ pub fn body(cx: &mut Cx, from: usize) with Alloc, Panic {
     let params = put(&mut cx.here.trace.ended, &ls);
     let lo = at(cx);
     let insts = installed(cx);
-    cx.here.trace.entries.push(Entry { lo, params, scope: from, insts });
+    let returns = cx.here.trace.returns.len();
+    cx.here.trace.entries.push(Entry { lo, params, scope: from, insts, returns });
     let of = cx.here.trace.lock.take() ?? return;
     let lent = ls.first().copied() ?? return;
     let guards = cx.here.trace.guards;
@@ -1369,9 +1376,17 @@ pub fn locks(cx: &mut Cx, m: &Expr) with Alloc, Panic {
 // The body of a closure ends.
 pub fn ran(cx: &mut Cx) with Alloc, Panic {
     answers(cx);
+    let Entry { lo, params, returns, .. } = cx.here.trace.entries.pop() ?? return;
+    let left = cx.here.trace.returns.split_off_checked(returns);
+    let ends = !cx.here.dead || !left.is_empty();
+    // Where a `return` leaves it, its ends meet in a node of their own.
+    if !left.is_empty() {
+        let last = at(cx);
+        apart(cx);
+        if !cx.here.dead { links(cx, last, at(cx)) };
+        for &n in &left { links(cx, n, at(cx)) }
+    };
     let hi = at(cx);
-    let ends = !cx.here.dead && !cx.here.body.returned;
-    let Entry { lo, params, .. } = cx.here.trace.entries.pop() ?? return;
     cx.here.trace.code = Some(Region_ { lo, hi, params, ends });
     let l = cx.here.trace.locks.last().copied() ?? return;
     if l.depth != cx.here.depth { return };
@@ -2058,7 +2073,10 @@ pub fn returns(cx: &mut Cx) with Alloc, Panic {
     answers(cx);
     forsakes(cx, 1, v);
     match cx.here.trace.entries.last().copied() {
-        Some(e) => leaves(cx, e.scope, e.insts, v, cx.at),
+        Some(e) => {
+            leaves(cx, e.scope, e.insts, v, cx.at);
+            if cx.here.tries == 0 { cx.here.trace.returns.push(at(cx)) }
+        },
         None => leaves(cx, 0, 0, v, cx.at),
     }
 }

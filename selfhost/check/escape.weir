@@ -1262,9 +1262,21 @@ fn used(cx: &mut Cx, s: &Nodes, by: Node, on: (usize, u32), how: Use, told: &Buf
             None
         };
         let only = if o.node is Node::Local(_) { by_param(cx, by, o.line) } else { None };
+        let line = line ?? on.1;
+        // A loan that ended is the cause of what the same use lost with it (R-Loan), but of what a call's
+        // own operands took.
+        let calls = &cx.here.trace.calls;
+        let within = o.ended.is_some_and(|at| {
+            rows[on.0..].iter().any(
+                |r| if let Calls(c) = r.act { usize::from(calls[c].from) <= at } else { false },
+            )
+        });
+        if !within && (0..reported()).iter().any(|i| nth_report(i) == Some((Rule::Loan, line))) {
+            return
+        };
         tells(
             Rule::Escape,
-            line ?? on.1,
+            line,
             || unowned::because(cx, say_escape::gone(cx, how, o, anew), only),
         )
     }
