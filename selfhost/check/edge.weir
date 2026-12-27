@@ -638,8 +638,12 @@ fn follow(cx: &mut Cx, of: Option<Acts>, sets: &[LocalId]) with Alloc, Panic {
     };
     for &l in sets { p.at.ends(l) };
     let (scope, pending) = (cx.scope(), cx.here.body.pending.len());
-    // How many capabilities are around what the path has left.
+    // How many capabilities are around what the path has left: that of a `with` that is over takes none.
     let around = cx.caps.len();
+    if cx.here.depth == 0 {
+        around = 0;
+        for f in &frames { if let Is::With(c, _, _) = &f.is { around = usize::from(c.0) + 1 } }
+    };
     // Whether a guard that asks for facts was met: what is known past it is told once it is judged
     // (`passes`).
     let met = false;
@@ -746,6 +750,12 @@ fn runs(cx: &Cx, p: &mut Path, g: &mut Guarded, of: Option<Acts>) with Alloc, Pa
         };
         p.named.push(l)
     };
+    // Nor may what it sets hold a value by then that a guard inner to it ended.
+    if let Some(f) = g.fills.iter().find(|f| p.at.is_gone(f.0)) {
+        p.breaks(Rule::GuardMoved, cx.at, Why::Gone(f.0));
+        p.over = true;
+        return
+    };
     if !g.bare.is_empty() {
         if g.bare.iter().all(|b| p.at.known(b.0) == b.1) {
             g.bares.push(of)
@@ -818,6 +828,10 @@ pub fn exits(cx: &mut Cx, sure: &[usize]) with Alloc, Panic {
         for &l in &ls {
             if !(cx.here.flow.at(l) is At::Whole) { continue };
             for e in &exits {
+                // What one that is taken left of it is told where the two meet (`knows`).
+                if flow::differs(cx, l, &At::Whole, &e.at.at(l)).is_none() && lands(cx, e.of, to) {
+                    continue
+                };
                 let rule = match e.at.at(l) {
                     Gone => Rule::Move,
                     At::Set(_) => Rule::Init,
@@ -874,9 +888,21 @@ fn lands_on(cx: &mut Cx, to: CapId, sure: &[usize], ls: &Buf<LocalId>, exits: &B
     };
     // What two paths differ on is told where they join, and whether any other is taken is not known.
     for e in exits {
+        let on = !seen || sure.contains(&e.of.from) || lands(cx, e.of, to);
         for &l in ls {
-            let here = cx.here.flow.at(l);
-            if flow::differs(cx, l, &here, &e.at.at(l)).is_some() { flow::forgets(cx, l) }
+            let (here, there) = (cx.here.flow.at(l), e.at.at(l));
+            if flow::differs(cx, l, &here, &there).is_some() {
+                flow::forgets(cx, l)
+            } else if on {
+                flow::meets(cx, l, &there)
+            } else if here is At::Whole {
+                let rule = match there {
+                    Gone => Rule::Move,
+                    At::Set(_) => Rule::Init,
+                    Whole | Vague => continue,
+                };
+                cx.here.flow.doubts.push(Doubt { local: l, of: e.of, to, rule })
+            }
         }
     };
     if !sure.is_empty() { return };
@@ -894,7 +920,14 @@ fn knows(cx: &mut Cx, to: CapId, ls: &Buf<LocalId>, exits: &Buf<Exit>) with Allo
     };
     for e in exits {
         if !lands(cx, e.of, to) { continue };
-        for &l in ls { flow::meets_set(cx, l, &e.at.at(l)) };
+        for &l in ls {
+            let (here, there) = (cx.here.flow.at(l), e.at.at(l));
+            if flow::differs(cx, l, &here, &there).is_none() {
+                flow::meets(cx, l, &there)
+            } else {
+                flow::meets_set(cx, l, &there)
+            }
+        };
         let there = e.at.truths.clone();
         there.leaves(&cx.here.terms, &kept);
         cx.here.flow.truths.leaves(&cx.here.terms, &kept);

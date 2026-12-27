@@ -296,6 +296,27 @@ impl Nodes {
         out
     }
 
+    // The same through none of `past`, nor any of those.
+    pub fn reach_but(&self, cx: &Cx, by: Node, past: &Buf<Node>) -> Buf<Origin> with Alloc, Panic {
+        let (out, seen): (Buf<Origin>, Buf<Node>) = (Buf::new(), Buf::from_slice(past));
+        self.reaches(cx, by, &BitSet::new(), &mut seen, &mut out);
+        out.retain(|o| !(o.node is Node::Lends(_)) && !past.contains(&o.node));
+        out
+    }
+
+    // The same as far as the instances that it comes to: what those reach is reached by way of them.
+    fn reach_by(&self, cx: &Cx, by: Node) -> Buf<Origin> with Alloc, Panic {
+        let all = self.reach(cx, by);
+        let past: Buf<Node> = Buf::new();
+        for o in &all {
+            if o.node is Node::Inst(_) && !past.contains(&o.node) { past.push(o.node) }
+        };
+        if past.is_empty() { return all };
+        let out = self.reach_but(cx, by, &past);
+        for &o in &all { if o.node is Node::Inst(_) { out.push(o) } };
+        out
+    }
+
     // The same, but past no local that `Here::shut` has: of one only the owners its type names.
     pub fn reach_open(&self, cx: &Cx, by: Node) -> Buf<Origin> with Alloc, Panic {
         let (out, seen): (Buf<Origin>, Buf<Node>) = (Buf::new(), Buf::new());
@@ -544,7 +565,7 @@ fn beside(cx: &Cx, t: TyId, out: &mut Buf<Region>) with Alloc, Panic {
 }
 
 // The region that a value of type `t` owns.
-fn own_region(cx: &Cx, t: TyId) -> Option<Region> with Panic {
+pub fn own_region(cx: &Cx, t: TyId) -> Option<Region> with Panic {
     match cx.ty(t) {
         Owner(_, r, _) => r,
         Named(d, r, _) => if cx.prog.data(d).owned { r } else { None },
@@ -1256,7 +1277,7 @@ fn takes(cx: &mut Cx, s: &mut Nodes, v: ValId, l: Loan, line: u32) with Alloc, P
 // `v` is read or borrowed out of what lies past a handle: what its regions came to hold, and what
 // the handle's holder reaches (R-Store clause 3).
 fn behind(cx: &mut Cx, s: &mut Nodes, v: ValId, p: Place, line: u32) with Alloc, Panic {
-    given(cx, s, v, &s.reach(cx, node_of(p.root)), line);
+    given(cx, s, v, &s.reach_by(cx, node_of(p.root)), line);
     // An `Rc` keeps what it leads to, for as long as what holds that is there.
     let first = rows(&cx.here.trace.steps, p.steps).iter().find(|s| *s is Step::Handle(_));
     if let Some(&Step::Handle(h)) = first && cx.ty(h) is Ty::Rc(_, _, _) && p.root != SELF {
@@ -1356,6 +1377,13 @@ fn answers(cx: &mut Cx, s: &mut Nodes, v: ValId, vs: &Buf<ValId>, _how: Answer, 
             s.reached(cx, &Buf::new(), cx.here.trace.val(k).0)
         } else {
             s.leads(cx, Node::Val(k))
+        };
+        if owner {
+            // A region that only the state of what backs an owner leads to is that one's.
+            let by = s.reach_by(cx, Node::Val(k));
+            leads.retain(|o| {
+                !(o.node is Node::Region(_)) || by.iter().any(|b| b.node == o.node)
+            })
         };
         given(cx, s, v, &leads, line);
         if named_ {

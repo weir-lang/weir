@@ -65,7 +65,9 @@ handler Judged(
                 for (rule, at, t) in &fled(cx, s, u, line) {
                     blames(cx, (&by, &run), false, (*rule, *at, t), self.needs)
                 };
-                if !by.may_leave() { return };
+                // One that a callback alone may take is asked of its envelope.
+                let tried = run.iter().any(|a| a.did is Did::Callback(_));
+                if !by.may_leave() && !tried { return };
                 let ls = Buf::from_slice(rows(&cx.here.trace.ended, u.ends));
                 for (rule, at, t) in &crossed(cx, s, &ls, (act, line), self.told) {
                     blames(cx, (&by, &run), false, (*rule, *at, t), self.needs)
@@ -523,13 +525,21 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             used(cx, s, Node::Val(v), (at, line), Use::By(Who::Arg(origin::number(i))), told)
         },
         Finishes(i) => {
+            // Where a callback's abort alone comes here, that is asked of the callback.
+            let only = cx.here.trace.trials_at(at);
+            if !only.is_empty() {
+                let how = Use::Exit(i, Some(line));
+                if lost(cx, s, Node::Inst(i), (at, line), how, told).is_some() { cx.tries(&only) };
+                return
+            };
             // Its tasks may run until then: on a path that leaves the `with`, until all of it ends.
             let ends = 0 < at && cx.here.trace.rows[at - 1].act is Act::Lingers(_, false);
             let from = cx.here.trace.insts[i.0].at;
             if ends {
                 used(cx, s, Node::Inst(i), (at, from), Use::By(Who::Cap(i)), told)
             } else {
-                used(cx, s, Node::Inst(i), (at, line), Use::Exit(i, Some(line)), told)
+                let by = if cx.here.trace.quits_after(at) { None } else { Some(line) };
+                used(cx, s, Node::Inst(i), (at, line), Use::Exit(i, by), told)
             };
             let there = if ends { line } else { from };
             used(cx, s, Node::Tasks(i), (at, there), Use::Tasks(None, there), told)
@@ -1555,7 +1565,8 @@ fn fled(cx: &mut Cx, s: &Nodes, u: Unwound, line: u32) -> Buf<(Rule, u32, Told)>
     let all: Buf<Left> = Buf::new();
     for &(by, o) in s.all() {
         let (Behind(p), Local(_)) = (by, o.node) else { continue };
-        if cx.local_of(p).depth != 0 || o.stale { continue };
+        // One written since holds another value in the storage that ends.
+        if cx.local_of(p).depth != 0 || o.stale && o.ended.is_some() { continue };
         // One that a block around no guard ended was judged there.
         let left = match o.ended {
             Some(at) => cx.here.trace.rows[at].guarded
@@ -1655,20 +1666,20 @@ fn lefts(cx: &mut Cx, found: &Buf<(Rule, Left)>, at: Option<usize>, end: u32) wi
 }
 
 // What is broken where an abort ends the scope of `ls`: what is no copy is told where it is used
-// after.
+// after, which a task does with no name.
 fn left_by(cx: &mut Cx, s: &Nodes, ls: Span<LocalId>) -> Buf<(Rule, Left)> with Alloc, Panic {
-    let out: Buf<LocalId> = Buf::new();
-    for i in 0..ls.count() {
-        let l = rows(&cx.here.trace.ended, ls)[i];
-        let locked = cx.here.trace.lock_of(l).is_some();
-        if locked || !(node_of(l) is Node::Local(_)) || cx.is_copy(cx.local_of(l).ty) {
-            out.push(l)
-        }
+    let used: Buf<Node> = Buf::new();
+    let ended = Buf::from_slice(rows(&cx.here.trace.ended, ls));
+    for &l in &ended {
+        let is = node_of(l) is Node::Local(_) && cx.here.trace.lock_of(l).is_none();
+        if is && !cx.is_copy(cx.local_of(l).ty) { used.push(node_of(l)) }
     };
-    let found = outlived(cx, s, &out, NONE, false, cx.at);
+    let found = outlived(cx, s, &ended, NONE, false, cx.at);
     // What ends with it holds nothing after.
-    let all = ending(cx, s, rows(&cx.here.trace.ended, ls));
-    found.retain(|f| !all.contains(&f.1.by));
+    let all = ending(cx, s, &ended);
+    found.retain(|f| {
+        !all.contains(&f.1.by) && (f.1.by is Node::Tasks(_) || !used.contains(&f.1.of))
+    });
     // Nor did the guard that ran before put this right.
     for &(by, o) in s.all() {
         let (Node::Local(_), Node::Local(l), Some(at)) = (by, o.node, o.ended) else { continue };

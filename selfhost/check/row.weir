@@ -974,7 +974,8 @@ fn passes(cx: &mut Cx, to: Taker, at: usize, held: u64) with Alloc, Panic {
     for i in at..cx.row.args.len() {
         let k = count(i - at);
         if k < 64 && held >> k & 1 == 1 { continue };
-        if let Some(is) = passed(cx, cx.row.args[i].0) { cx.row.note(Did::Passes(to, k, is), line) }
+        let is = passed(cx, cx.row.args[i].0) ?? continue;
+        if !(cx.here.dead && is is Passed::Param(_)) { cx.row.note(Did::Passes(to, k, is), line) }
     }
 }
 
@@ -1198,7 +1199,8 @@ pub fn valued(cx: &mut Cx, l: LocalId, cs: &Buf<CapArg>, at: usize) with Alloc, 
         },
     };
     let on = cx.row.values(at);
-    cx.row.note_on(did, line, &on);
+    // Code that no path reaches runs no callback (R-Residual clause 3).
+    if !(cx.here.dead && did is Did::Callback(_)) { cx.row.note_on(did, line, &on) };
     passes(cx, Taker::Unseen, at, 0);
     if let (Did::Runs(c), Ty::Fn(f), false) = (did, cx.ty(l_.ty), cs.is_empty()) {
         let caps = given(cx, cs);
@@ -1486,6 +1488,9 @@ pub struct Reach: forget copy {
 pub struct Follow {
     // By place in `Rows::units`.
     pub units: Buf<UnitRow>,
+    // What the arguments of calls depend on as far as the paths to those say (check::ties): by the act of
+    // the call, and the place of the argument.
+    pub ties: HashMap<(usize, u32), Tie>,
     // What every unit does, by place: `Rows` has none of it from now on, so that its copies do not.
     did: Buf<Act>,
     // The type of each value, likewise.
@@ -1581,6 +1586,7 @@ impl Follow {
         cx.row.settle();
         let f = Follow {
             units: replace(&mut cx.row.units, Buf::new()),
+            ties: HashMap::new(),
             did: Buf::new(),
             sees: Buf::new(),
             callers: Buf::new(),
@@ -2265,14 +2271,15 @@ impl Follow {
 
     // What argument `i` of the call at place `at` depends on.
     pub fn tie_at(&self, at: usize, i: u32) -> Tie with Panic {
+        let found = self.ties.get(&(at, i)).copied() ?? Tie::None;
         for k in at + 1..self.did.len() {
             match self.did[k].did {
-                Did::Ties(j, t) => if i == j { return t },
+                Did::Ties(j, t) => if i == j { return earliest(t, found) },
                 Did::Hands(_, _, _) => (),
                 _ => break,
             }
         };
-        Tie::None
+        found
     }
     pub fn unit_of(&self, f: FnId) -> Option<usize> {
         let u = self.fns[..].get(usize::from(f.0)).copied()?;

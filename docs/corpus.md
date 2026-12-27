@@ -1644,6 +1644,8 @@ Shared setup, unless stated otherwise:
 
 **A-envelope-callback-own-cap-edge** ✅ R-Envelope: a callback whose envelope admits no edge aborts through its own capability parameter, supplied by the callee
 
+**A-envelope-clause-hands-its-callback-on** ✅ R-Envelope: a clause hands its op's callback on to the same op of a capability its handler was given, bare and in a closure; the handler's bound then asks that capability to be `shared`, so the callback may take every edge there
+
 **A-envelope-handed-on-within** ✅ R-Envelope: a callback handed as `within names only {Net}` is handed on as `within names except {Log}`, which admits it, and performs `Net`
 
 **R-envelope-inner-aborts** ❌ R-Envelope: a callback handed to a `once` op of `a` aborts to `b`, whose `with` is inside `a`'s (decision 16150)
@@ -7108,6 +7110,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-init-out-parameter-set-in-a-loop** ❌ R-Init: a loop that may turn again sets the whole of an `&out` parameter, over what the turn before it left there
 
+**R-init-two-aborts-of-which-one-set-it** ❌ R-Init: of two aborts to one `with` whose body never ends, one leaves `x` set and the other does not
+
 **R-kinds-copy-linear-parameter-is-forgotten** ❌ R-Kinds: `U: linear copy` is refused at its declaration, and a `U` left unconsumed in the body is no second fault: a `copy` value is forgotten
 
 **A-limit-named-as-a-built-in** ✅ W-Name: a limit is named as a built-in and names an effect whose op takes a callback within that limit: limits have names of their own, and only one limit's of another go in a circle
@@ -7598,6 +7602,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 
 >>>>>>> r16610-rulings
+
+**W-explicit-drop-guard-of-a-node-check-destroys** ❌ W-ExplicitDrop, W-Move: the check of a dereference `*[c] g` aborts to its `with`, and its guard destroyed the pool that the value's path keeps
 
 **R-block-holds-a-with-handed-an-unlimited-closure** ❌ R-Residual clause 6: what a `within soft` block hands an op of a handler it installs is code of the block: a closure that performs `Say`, and a callback its function's caller holds to nothing
 
@@ -11357,6 +11363,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-spawn-delta-capability-clause-other-arena** ✅ R-Spawn: a handler's Δ_inst capability viewing another arena than the region its clause writes (value 9)
 
+**R-spawn-destroy-runs-a-clause-that-writes-the-region** ❌ R-Spawn: a value's storage is given back by an allocator whose `free` writes the arena that a spawned task reads
+
 **R-spawn-field-deref-write-beside** ❌ R-Spawn
 
 **A-spawn-field-deref-write-other** ✅ R-spawn-field-deref-write-beside's neighbour: `s.r` borrows `c`, which the task does not read
@@ -11485,7 +11493,11 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 #### S.2 Exclusivity (`&mut` exclusive, `&` freezing; decision 644)
 
+**R-bound-inside-held-task-borrow-set-later** ❌ R-Bound: a local is set to a borrow of a local of the executor's own body, then handed to code whose summary keeps it for a task that runs past that body
+
 **R-bytes-slice-of-mut-view-is-shared** ❌ W-Type, R-Loan: `slice[p]` handed a `&mut Slice u8` itself, its subview read after a `byte_set` through the writing view
+
+**R-closure-borrow-guard-stores-before-handing** ❌ W-ClosureBorrow: a closure whose `on_abort` guard stores a borrow of the code around it is handed on, past the end of what it borrows
 
 **R-closure-handed-received-rc-reb-precision** ❌ W-ClosureBorrow: a known over-refusal (decision 7774): `f` reborrows its `& &Rc[heap] S2` parameter, `hh = &*x`, and hands `run0` a closure calling `r1(hh)`, which only reads through the `&mut` the payload holds
 
@@ -11568,6 +11580,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-escape-self-reborrow-return** ❌ R-Escape: `make` stores into `s.p` a borrow taken through `s.w` and returns `s`, which `main` then writes through `s.w` and reads through `s.p` (decision 13430)
 
 **R-escape-self-reborrow-shape** ❌ R-Escape, R-Loan: `s.p` borrows into the payload of `*s.w` through `s.w`, and `take(s)` hands the pair to code that writes `Empty` through `s.w` and reads `*s.p` (decision 13430)
+
+**R-escape-with-finally-reads-what-a-guard-destroyed** ❌ R-Escape: inside a closure, an abort leaves a `with` whose `finally` reads a local that the guard nearer the abort destroyed
 
 **R-finally-move-own-result** ❌ R-Loan: in `finally[c]`, `p = c.peek()` (a result of the own capability, `&self.k.v`), then `let m = self.k` moves the lent field out, then `*p` (R-Loan clauses 6, 15: a move out of a place ends its loans as a write does; decision 15421)
 
@@ -11927,6 +11941,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-handle-mut-type-walk-backedge-ref-arg-read-before** ❌ W-Type, R-Spawn: R-type-walk-backedge-ref-arg's former neighbour, `n` read in place before `wr(w)` writes it through the `Ref` back edge, which nothing observes: rejected all the same
 
+**R-held-task-of-a-body-that-its-guard-hands-over** ❌ R-Escape: an `on_abort` guard hands an executor outside the aborted `with` a task that borrows a local of the `with`'s body, which the same abort ends
+
 **R-loan-assign-borrows-overwritten** ❌ R-Loan: `s = S { a: 1, b: &s.a }` stores a value borrowing the old `s.a`, which the store overwrites, then reads `*s.b` (decision 10791)
 
 **R-loan-assign-borrows-overwritten-call** ❌ R-Loan: `s = mk(&s.a)` after a self-loan: the call's result holds the loan of `s.a` the store into `s` ends (decision 10791)
@@ -12018,6 +12034,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-loan-field-reborrow-through-mut-same-field-write** ❌ R-Loan: A-loan-field-reborrow-through-mut-other-field-write's neighbour, the write through `m` to the field `w` borrows (decision 7351)
 
 **R-loan-finally-mut-field-writer** ❌ R-Loan: R-loan-state-mut-field-writer in `finally`, the field `mut m: &mut &mut Int` (hole 7690)
+
+**R-loan-gen-set-then-read-by-the-handle** ❌ R-Loan: `gen_set` stores a borrow of `x` in a node, and what the handle reads there holds it
 
 **R-loan-generic-mut-callback** ❌ R-Loan: an `&mut` handed at a type parameter to a callee that hands it to its callback ends a shared loan of its referent (hole 6584)
 
@@ -12226,6 +12244,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-loan-local-rr-copy-mut-handed** ❌ W-Type: a local `x = &rb`, `rb = &b` holding an `Rc` whose payload's `&mut` is copied out through `x` and handed by `&mut q` to `wmm`; read through `x` after (hole 7680)
 
 **A-loan-local-rr-copy-mut-handed-reader** ✅ value 0: R-loan-local-rr-copy-mut-handed with `q` a reborrow `&*(**x).r` and `rmm`, which only reads through `**m`; read through `x` after (hole 7680)
+
+**R-loan-lock-past-handle-written-in-callback** ❌ R-Loan: a lock's callback writes what the payload borrows, where the mutex lies in an arena and an earlier callback stored the borrow
 
 **R-loan-loop-value-carries** ❌ R-Loan: the value a `break` leaves a `loop` with carries the loans it has
 

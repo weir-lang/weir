@@ -6,7 +6,8 @@ use ast::{BoundAttr, Call, CapArg, DestroyExpr, Destr, Expr, Foreign, Kind, Muta
 use check::closure::{code_of, passed};
 use check::cx::{Bound, Cap, CapId, Code, Cx, InClause, LocalId, Self_, Source, faulty};
 use check::droprow::{destroyed, pooled};
-use check::decl::{Fn, FnId, Item};
+use check::decl;
+use check::decl::{Fn, FnId, Item, Lends};
 use check::edge;
 use check::expr::{bare, expr, line_of};
 use check::fix::{callback, given_all, is_unplaced, named, performed, reused, serving, signature, taken};
@@ -41,6 +42,7 @@ use check::show;
 use check::show::{Whom};
 use check::thrown;
 use check::slots::{note_passed};
+use check::into::{Pointing};
 use check::types::{CapTy, ERROR, FnTyId, NEVER, Region, STR, Ty, TyId, U8, UNIT};
 use check::value;
 use check::written::{written_at};
@@ -101,7 +103,9 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with Ch
     let at = cx.row.mark();
     let ts = u.args(cx, &ps, &c.args, &[]);
     reused(cx, &c.caps);
-    let lends = loan::result_lends(cx, f.ret, f.params, f.lends);
+    let t = cx.types.at(f.ret, u.at());
+    let lends = field_lends(cx, t, &ts, f.lends);
+    lends = loan::result_lends(cx, f.ret, f.params, lends);
     origin::called(cx, f, lends);
     note_ints(cx, &c.args);
     prove::needs(cx, f.params, f.requires, &c.args);
@@ -386,10 +390,18 @@ pub fn perform(cx: &mut Cx, p: &PerformExpr, _want: Option<TyId>) -> TyId with C
         } else {
             false
         };
-        let lends = loan::op_lends(cx, g.of.effect, o);
-        origin::performed(cx, c, o.params, lends, state)
+        let o = decl::Op { lends: field_lends(cx, t, &ts, o.lends), ..o };
+        origin::performed(cx, c, o.params, loan::op_lends(cx, g.of.effect, o), state)
     };
     t
+}
+
+// `check::loan::field_lends`, by what the types of the program are known to point into.
+fn field_lends(cx: &mut Cx, ret: TyId, ts: &[TyId], l: Lends) -> Lends with Alloc, Panic {
+    let to = replace(&mut cx.pointing, Pointing::new());
+    let l = loan::field_lends(cx, &mut to, ret, ts, l);
+    cx.pointing = to;
+    l
 }
 
 // `l.with_lock(&m, f)`: `m` a `Mutex[T]`, `f` a `fn(&mut T) -> U`, whose signature no op writes.
@@ -411,6 +423,7 @@ fn locked(cx: &mut Cx, l: &String, es: &Buf<Expr>) -> TyId with Checking, Refuse
     passed(cx, &es[1], f, None);
     let act = cx.row.next_act();
     row::locks(cx, l, &es[1], own, brought);
+    prove::locks(cx, &es[1..]);
     // An abort of the callback leaves the lock, and the code around it.
     edge::follows(cx, act, &[]);
     note_handed(cx, &[m]);
@@ -617,8 +630,7 @@ pub fn destroy(cx: &mut Cx, d: &DestroyExpr) -> TyId with Checking {
     cx.row.names(act, x);
     if !gone { destroyed(cx, d, l) };
     if let Some(cs) = &d.caps { prove::enters(cx, cs) };
-    // Its glue may write by what the value holds.
-    prove::hidden(cx);
+    prove::destroys(cx, t);
     origin::does(cx, act);
     UNIT
 }

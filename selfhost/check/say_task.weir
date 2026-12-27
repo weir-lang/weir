@@ -5,12 +5,14 @@ use std::cmp::{DeriveEq, Eq};
 use std::string::{String, joined};
 use check::cx::{Cx, LocalId};
 use check::decl::{FnId, HandlerId};
+use check::origin::{InstId};
 use check::par::{Unshared};
 use check::path::{SELF};
 use check::report::{Told, told};
 use check::row::{By, Follow};
 use check::say_cap;
 use check::say_cap::{cap, key};
+use check::say_loan;
 use check::say_token;
 use check::show;
 use check::types::{Region, TyId};
@@ -178,7 +180,20 @@ pub enum Doing: forget copy {
     Gives(Taker, Storage, Storage),
     // The same of code that nothing here names.
     Hands,
+    // It hands argument `.0`, an owner whose backing writes `.2`, on beside `.1`, which reaches that.
+    Backs(usize, Side, Storage),
+    // The same of the value that a `drop` ends, and what it holds beside the owner.
+    Drops(Storage),
 }
+
+// What a use hands on.
+pub enum Side: forget copy {
+    Arg(usize),
+    Cap(InstId),
+    Boxed(LocalId),
+}
+
+impl Eq for Side = DeriveEq;
 
 // What a use hands its operands.
 pub enum Taker: forget copy {
@@ -210,7 +225,9 @@ pub fn race(cx: &Cx, by: Doing, writes: Bool) -> Told with Alloc, Panic {
         Ends => told(
             f"this runs drop glue that writes, through the `&mut`s the destroyed value holds, what {child} captures",
         ),
-        Gives(_, _, _) | Hands | None => told(f"this writes what {child} captures"),
+        Gives(_, _, _) | Hands | Backs(_, _, _) | Drops(_) | None => told(
+            f"this writes what {child} captures",
+        ),
     }
 }
 
@@ -226,8 +243,35 @@ fn named(cx: &Cx, l: LocalId) -> String with Alloc, Panic {
     if l == SELF { String::from_str("self") } else { show::local(cx, l) }
 }
 
+// An owner is handed on beside what its backing's clauses write, `w`, as `by` says.
+fn backs(cx: &Cx, by: Doing, w: Storage) -> Told with Alloc, Panic {
+    let what = match w {
+        Storage::Of(r) => String::from_fmt(f"storage of region `{show::region(cx, r)}`"),
+        Past(t) => String::from_fmt(f"the storage behind `{show::ty(cx, t)}`'s values"),
+    };
+    let (owner, beside, it) = match by {
+        Backs(i, x, _) => {
+            let owner = String::from_fmt(f"argument {i + 1}");
+            let (beside, it) = match x {
+                Side::Arg(j) if i == j => (String::from_str("something else it holds"), "it"),
+                Arg(j) => (String::from_fmt(f"argument {j + 1}"), "them"),
+                Cap(d) => (String::from_fmt(f"the capability {say_loan::instance(cx, d)}"), "them"),
+                Boxed(l) => (String::from_fmt(f"the box `{named(cx, l)}`"), "them"),
+            };
+            (owner, beside, it)
+        },
+        _ => (String::from_str("the value it ends"), String::from_str(
+            "something else it holds",
+        ), "it"),
+    };
+    told(
+        f"this hands on {owner}, which holds an owner whose allocator's clauses write {what}, together with {beside}, which reaches that storage too: the code receiving {it} takes the two for distinct storage, and may allocate through the owner or release it while it uses the other",
+    )
+}
+
 // Code is handed storage that it writes as something else too, as `by` says.
 pub fn clash(cx: &Cx, by: Doing) -> Told with Alloc, Panic {
+    if let Backs(_, _, w) | Doing::Drops(w) = by { return backs(cx, by, w) };
     let Gives(to, own, here) = by else {
         return told(
             "this hands on a writer of region storage that something else it hands on reaches: the code receiving them may share it with a cross-thread child while writing it",

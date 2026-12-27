@@ -38,6 +38,8 @@ use check::row::{By, Follow, Unit_};
 use check::served;
 use check::served::{Lent};
 use check::supply::{Need};
+use check::ties;
+use check::ties::{Tie};
 use cores::{rest};
 use elab::name;
 use elab::name::{Name};
@@ -64,6 +66,8 @@ struct Mine {
     // Why it needs what it does of its parameters.
     asks: Buf<Asking>,
     needs: Buf<(usize, Need)>,
+    // What the arguments of its calls depend on (`Follow::ties`).
+    ties: Buf<(usize, u32, Tie)>,
     // The callbacks whose abort would break a rule (`Cx::trials`).
     trials: Buf<(usize, LocalId, u32)>,
     // Its rows of `Backs` and of `Prints`.
@@ -90,6 +94,7 @@ pub struct Told {
     pub besides: Besides,
     pub backs: Backs,
     pub prints: Prints,
+    pub ties: Buf<(usize, u32, Tie)>,
 }
 
 pub struct Twins {
@@ -209,6 +214,7 @@ impl Twins {
                     shares: Buf::new(),
                     asks: Buf::new(),
                     needs: Buf::new(),
+                    ties: Buf::new(),
                     trials: Buf::new(),
                     ran: ((0, 0), (0, 0)),
                 })
@@ -289,6 +295,7 @@ impl Twins {
     {
         let Twins { all: twins, order, of, .. } = self;
         let first = twins.remove(0);
+        let found_ties: Buf<(usize, u32, Tie)> = Buf::new();
         for t in &mut twins {
             for p in replace(&mut t.cx.past, Buf::new()).into_iter() { first.cx.past.push(p) };
             t.moves.carries(&mut t.way, &t.cx.types, &mut first.cx.types)
@@ -314,6 +321,7 @@ impl Twins {
             first.cx.shares.extend_from_slice(&m.shares);
             needs.extend_from_slice(&m.needs);
             first.cx.trials.extend_from_slice(&m.trials);
+            found_ties.extend_from_slice(&m.ties);
             for a in &m.asks {
                 let a = *a;
                 if let (Because::Told(rule, line, words, k), true) = (a.by, of != 0) {
@@ -330,7 +338,7 @@ impl Twins {
         each_or(cells.len(), |k| {
             let _ = taken(&cells[k]);
         });
-        Told { moves, besides, backs, prints }
+        Told { moves, besides, backs, prints, ties: found_ties }
     }
 }
 
@@ -424,6 +432,7 @@ impl Twin {
                     if let Some(f) = follow(cx) {
                         pass();
                         escape::judge(cx, all, &f, &mut needs);
+                        self.mine[i].ties = ties::followed(cx, all, &f);
                         pass();
                         notes(cx, all, &f, &mut self.moves);
                         pass();

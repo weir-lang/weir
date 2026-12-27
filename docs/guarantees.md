@@ -16,6 +16,35 @@ Strongest first. A row names every class that applies, and how far it reaches.
 Every number on this page is in this block, computed by `python3 scripts/guarantees.py --write` from docs/core.md §8, tests/corpus, model/inside.txt, model/KW/Semantics.lean and the theorems the rows below cite; `just harness lint` fails when it is stale, when a cited theorem is not a `theorem` under model/KW, or when a monitor of §8 has no row.
 
 <!-- guarantees.py: begin generated block; edit scripts/guarantees.py, then run it with --write -->
+
+| § | monitor | reject cases with its `UNCHECKED` line (*monitored*) | of them inside Kernel W (*model-diffed*) | in the Lean machine | theorems the row cites, each found under model/KW |
+|---|---|---|---|---|---|
+| 8.1 | `region-liveness` | 144 | 44 | yes | none |
+| 8.2 | `object-liveness` | 305 | 94 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.3 | `linear` | 139 | 57 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.4 | `explicit-drop` | 111 | 38 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.5 | `resume` | 23 | 14 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.6 | `cleanup-escape` | 48 | 20 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.7 | `terminal-return` | 13 | 6 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.8 | `foreign-unwind` | 17 | 0 | no | none |
+| 8.9 | `receiver-loan` | 195 | 77 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
+| 8.10 | `borrow-liveness` | 306 | 126 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.11 | `cont-capture` | 44 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.12 | `migration` | 217 | 0 | no | none |
+| 8.14 | `ambient` | 175 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.16 | `data-race` | 267 | 0 | no | none |
+| 8.17 | `generation` | 5 | 4 | yes | none |
+| 8.18 | `shape` | 90 | 49 | yes | `w4_sound` |
+| 8.19 | `fact` | 251 | 0 | no | none |
+| 8.20 | `raw` | 99 | 0 | no | none |
+| 8.21 | `lock-thread` | 4 | 0 | no | none |
+| 8.22 | `effect-row` | 222 | 0 | no | none |
+| 8.23 | `frozen-referent` | 549 | 215 | yes | `w4_sound` |
+| 8.24 | `noalias` | 80 | 15 | yes | `w4_sound` |
+| 8.25 | `region-identity` | 72 | 9 | no | none |
+
+Corpus: 7874 cases, 5002 of them reject cases; 3376 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1679 cases, 1118 of them reject cases, 811 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+
 <!-- guarantees.py: end generated block -->
 
 ## Run-time monitors
