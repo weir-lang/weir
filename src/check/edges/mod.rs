@@ -222,6 +222,7 @@ impl<'p> Checker<'p> {
             | LocalKind::Element
             | LocalKind::Shared
             | LocalKind::Holder
+            | LocalKind::Home
             | LocalKind::Loan => false,
         }
     }
@@ -936,7 +937,13 @@ impl<'p> Checker<'p> {
         if let Some((ty, origins, at)) = value {
             let mut named = Vec::new();
             ty.held_regions(&mut named);
-            if let Some(r) = named.iter().find(|r| regions.contains(r)) {
+            let origins = &(origins | &self.home_gains(ctx, flow, ty));
+            // One the value owns goes with it, under a name bound outside this scope.
+            let along = |r: &str| {
+                let outside = |id| !nodes.contains(&id);
+                self.idx.owns_region(ty, r) && ctx.last_region_local(r, outside).is_some()
+            };
+            if let Some(r) = (named.iter()).find(|r| regions.contains(r) && !along(r)) {
                 let msg =
                     format!("a value of type `{ty}` mentions region `{r}`, which ends with {what}");
                 let note = Note {
@@ -960,12 +967,21 @@ impl<'p> Checker<'p> {
         let mut held: BTreeMap<(Span, usize), Vec<usize>> = BTreeMap::new();
         let mut stored: BTreeMap<(Span, usize), Vec<usize>> = BTreeMap::new();
         for h in holders {
+            // One whose home's binder left with an earlier scope holds what the home gained since.
+            let gains = match flow.get(h) {
+                true => self.home_gains(ctx, flow, ctx.locals[h].ty()),
+                false => BTreeSet::new(),
+            };
             // A holder borrowing nothing reaches no ending node.
-            if flow.origins(h).is_empty() {
+            if flow.origins(h).is_empty() && gains.is_empty() {
                 continue;
             }
+            let held_origins = match gains.is_empty() {
+                true => Cow::Borrowed(flow.origins(h)),
+                false => Cow::Owned(flow.origins(h) | &gains),
+            };
             let Some(&x) = ctx
-                .through_held(flow, flow.origins(h))
+                .through_held(flow, &held_origins)
                 .intersection(nodes)
                 .next()
             else {
@@ -1271,6 +1287,7 @@ impl Ctx {
             | LocalKind::Element
             | LocalKind::Shared
             | LocalKind::Loan
+            | LocalKind::Home
             | LocalKind::Child => format!("non-portable `{}: {}`", l.label(), l.ty()),
         }
     }

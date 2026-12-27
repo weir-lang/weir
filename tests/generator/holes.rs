@@ -7576,18 +7576,36 @@ impl<S: Source> Gen<S> {
     /// through a `Ref` it took out first, after the struct or the `Option` holding it is gone
     /// (`region-liveness`, hole 16801: the parameter bound no region), or the struct first goes
     /// through a generic call, a wrapper or an array (R-Escape clause 15, decision 16800). The
-    /// neighbours read before the end.
+    /// neighbours read before the end. Or a borrow of the function's local is stored into the home
+    /// of the struct in an `Option` parameter and read by the caller (`borrow-liveness`, hole
+    /// 16806).
     fn owned_struct_crosses(&mut self, out: &mut Vec<String>) {
         let Some(al) = self.root_cap(CapK::Alloc) else {
             return;
         };
         let (p, w, f) = (self.fresh("Pcr"), self.fresh("Wcr"), self.fresh("fcr"));
-        self.items
-            .push(format!("struct {p}: forget copy {{ x: Int }}"));
         self.items.push(format!(
             "struct {w}: forget {{ r: Ref[home] {p}, a: Arena }}"
         ));
-        let form = self.rng.below(7);
+        let form = self.rng.below(9);
+        if form == 8 {
+            self.items
+                .push(format!("struct {p}: forget copy {{ x: Int, q: &Int }}"));
+            let store = match self.chance(0.6) {
+                true => "(*w.r).q = &y",
+                false => "(*w.r).x = y",
+            };
+            self.items.push(format!(
+                "fn {f}<r: region>(o: Option<{w}[r]>) -> Option<{w}[r]> {{ let y = 3; match &o {{ Some(w) => {{ {store} }}, None => () }}; o }}"
+            ));
+            let [a, h, z] = ["acr", "hcr", "zcr"].map(|s| self.fresh(s));
+            out.push(format!(
+                "{{ let {z} = 7; let {a} = arena[{al}](); let {h} = alloc_ref({a}, {p} {{ x: 1, q: &{z} }}); let n = match {f}(Some<{w}[{a}]>({w} {{ r: {h}, a: {a} }})) {{ Some(v) => *(*v.r).q, None => 0 }}; () }};"
+            ));
+            return;
+        }
+        self.items
+            .push(format!("struct {p}: forget copy {{ x: Int }}"));
         let i = self.fresh("idcr");
         if form > 2 {
             self.items.push(format!("fn {i}<T>(x: T) -> T {{ x }}"));
@@ -7599,10 +7617,11 @@ impl<S: Source> Gen<S> {
             3 => format!("let v = {i}<{w}[r]>(w); destroy v"),
             4 => format!("let v = {i}<{w}[r]>({i}<{w}[r]>(w)); destroy v"),
             5 => format!("let v = {i}<Option<{w}[r]>>(Some<{w}[r]>(w)); destroy v"),
+            7 => format!("let g = replace(&mut o, None<{w}[r]>); destroy g"),
             _ => format!("let v = [{i}<{w}[r]>(w)]; destroy v"),
         };
         let (param, take) = match form {
-            1 => (
+            1 | 7 => (
                 format!("o: Option<{w}[r]>"),
                 "let z = match &o { Some(w) => w.r, None => loop {} };",
             ),
@@ -7619,7 +7638,7 @@ impl<S: Source> Gen<S> {
         let v = self.simple_int().code;
         let made = format!("{w} {{ r: {h}, a: {a} }}");
         let arg = match form {
-            1 => format!("Some<{w}[{a}]>({made})"),
+            1 | 7 => format!("Some<{w}[{a}]>({made})"),
             _ => made,
         };
         out.push(format!(

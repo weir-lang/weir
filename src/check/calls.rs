@@ -1276,10 +1276,32 @@ impl<'p> Checker<'p> {
         ty.held_regions(&mut rs);
         for r in &rs {
             match ctx.region_binder(r) {
+                // One received in a wrapper takes no store: its node follows the parameter.
                 Some(b) if self.idx.owns_region(ty, r) => {
-                    out.extend(flow.origins(b).iter().copied());
+                    if ctx.received_home(b).is_none() {
+                        out.extend(flow.origins(b).iter().copied());
+                    }
                 }
                 b => out.extend(b),
+            }
+        }
+        out
+    }
+
+    /// What the homes a value of type `ty` owns came to depend on (`region_owners`): what an
+    /// exit judges of it beside its origins.
+    pub(super) fn home_gains(&self, ctx: &Ctx, flow: &Flow, ty: &Ty) -> BTreeSet<usize> {
+        let (mut rs, mut out) = (Vec::new(), BTreeSet::new());
+        if !self.idx.owns_homes() {
+            return out;
+        }
+        ty.held_regions(&mut rs);
+        for r in &rs {
+            if let Some(b) = ctx.region_binder(r)
+                && self.idx.owns_region(ty, r)
+                && ctx.received_home(b).is_none()
+            {
+                out.extend(flow.origins(b).iter().copied());
             }
         }
         out
@@ -3107,6 +3129,7 @@ impl<'p> Checker<'p> {
                             | LocalKind::Shared
                             | LocalKind::Loan
                             | LocalKind::Holder
+                            | LocalKind::Home
                             | LocalKind::Child => false,
                         }
                 })
@@ -3665,6 +3688,7 @@ impl<'p> Checker<'p> {
         what: &str,
         tied: &BTreeSet<usize>,
     ) {
+        let origins = &(origins | &self.home_gains(ctx, flow, tys[0].0));
         let mut reached = flow.reach(origins);
         reached.retain(|n| !tied.contains(n));
         // A result declared to borrow from parameter `v` may borrow into the shape of what `v`
@@ -9173,6 +9197,7 @@ impl<'p> Checker<'p> {
                     | LocalKind::Replaced
                     | LocalKind::Shared
                     | LocalKind::Child
+                    | LocalKind::Home
                     | LocalKind::Loan => false,
                 }
             })

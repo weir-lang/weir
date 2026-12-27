@@ -102,6 +102,10 @@ pub(super) enum LocalKind {
     /// reaching it lands in (R-Store clause 2). Its type is the mutex's; never dead itself:
     /// what it depends on is.
     Holder,
+    /// The home a value inside a received one owns (an `Option`'s payload, an `Arc`'s), named by
+    /// its region: it depends on the received value and, where that may be emptied, on its
+    /// variant, and takes no store (R-Escape clause 15, `Checker::receive_homes`).
+    Home,
 }
 
 impl LocalKind {
@@ -115,6 +119,7 @@ impl LocalKind {
                 | LocalKind::Generation
                 | LocalKind::Replaced
                 | LocalKind::Element
+                | LocalKind::Home
         )
     }
 
@@ -310,7 +315,11 @@ impl LocalInfo {
     /// through the handles it holds writes there: a captured local, or a stand-in for what one
     /// received (`receive`: a parameter's referent and those below it, `*self`'s).
     pub(super) fn captured_storage(&self) -> bool {
-        self.captured && matches!(self.kind, LocalKind::Var(_) | LocalKind::Referent)
+        self.captured
+            && matches!(
+                self.kind,
+                LocalKind::Var(_) | LocalKind::Referent | LocalKind::Home
+            )
     }
     /// How diagnostics name the local.
     pub(super) fn label(&self) -> String {
@@ -324,6 +333,7 @@ impl LocalInfo {
             | LocalKind::Loan => self.name.clone(),
             LocalKind::Shared => "non-unique storage".to_string(),
             LocalKind::Holder => format!("the payload of `{}`", self.name),
+            LocalKind::Home => format!("the home in `{}`", self.name),
             LocalKind::Pending | LocalKind::Child => format!("<{}>", self.name),
             LocalKind::Referent => format!("*{}", self.name),
             LocalKind::SelfField { .. } => format!("self.{}", self.name),
@@ -3843,6 +3853,7 @@ impl LocalInfo {
             | LocalKind::Element
             | LocalKind::Shared
             | LocalKind::Holder
+            | LocalKind::Home
             | LocalKind::Loan => return Vec::new(),
         };
         (self.decl.into_iter())

@@ -1044,7 +1044,11 @@ impl<'p> Index<'p> {
         while let Ty::Borrow(_, t, _) = value {
             value = t;
         }
-        !self.owned.is_empty() && self.carrier_shape(value).homes.iter().any(|h| h == r)
+        self.owns_homes() && self.carrier_shape(value).homes.iter().any(|h| h == r)
+    }
+    /// Whether the program declares a struct owning its home.
+    pub(super) fn owns_homes(&self) -> bool {
+        !self.owned.is_empty()
     }
     /// The fields of `s` that hold its home's owner (`syntax::owner_field`); none unless `s` is
     /// owned.

@@ -476,7 +476,8 @@ impl<'p> Checker<'p> {
         if origins.is_empty() || !held {
             return;
         }
-        match binder {
+        let home = binder.ok().and_then(|id| ctx.received_home(id));
+        match home.map_or(binder, Err) {
             Ok(id) => {
                 // `alloc_ref`'s own judgement says so of a value it makes (clause 3). The value
                 // stored into is the one whose glue may see the borrow: one that reads it from
@@ -1636,6 +1637,15 @@ impl Ctx {
         fields
             .iter()
             .find_map(|(_, id)| self.locals[id].region.as_ref())
+    }
+
+    /// The region of node `id` where it stands for a home a value inside a received one owns: a
+    /// store there would reach the caller's other holders of it (an `Arc`'s clones) unseen.
+    pub(super) fn received_home(&self, id: usize) -> Option<&str> {
+        let l = &self.locals[id];
+        (l.region.as_ref())
+            .filter(|_| l.kind == LocalKind::Home)
+            .map(RegionId::name)
     }
 
     /// Whether node `id` binds a region (`region_binder`): it names one and is no borrow of
