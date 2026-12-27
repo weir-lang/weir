@@ -2819,7 +2819,8 @@ def writePoints (p : Program) (c : Ctx) (wt : Option CTy) (x : Nat) : Bool :=
   | none, _ => true
 
 /-- What a value holding `os` may point at directly, its frontier, kept apart from what it reaches
-(`frontier`, decision 1141): not what a live shared loan held behind an origin lends whole, nor a
+(`frontier`, decision 1141): not what a live shared loan held behind an origin lends whole, but
+for storage an `&mut` the unit received points to (`Ctx.receivedMut`, decision 16737), nor a
 loan held behind an origin, nor a handler instance. Of the rest, what a write through the type
 `wt` stored or written through may land on (`writePoints`, any with none): its own loans' places,
 what lies behind no place of theirs, and beside those what a borrow of the type points at itself
@@ -2836,7 +2837,8 @@ def frontierBy (p : Program) (wt : Option CTy) (c : Ctx) (f : Flow) (os : List N
   let frozen (l : Nat) : Bool :=
     go (c.loans.length * c.loans.length + 2) [l] [] &&
       ((c.loans.lookup l).map (·.path.isEmpty)).getD false
-  let lent := (behind.filter frozen).flatMap fun l => ((c.loans.lookup l).map (·.base)).getD []
+  let lent := ((behind.filter frozen).flatMap fun l =>
+    ((c.loans.lookup l).map (·.base)).getD []).filter (!c.receivedMut ·)
   let own := (os.filter (!behind.contains ·)).flatMap fun l =>
     ((c.loans.lookup l).map fun ln => ln.base.filter (!ln.behind.contains ·)).getD []
   let under := (own.filter (writePoints p c wt)).flatMap fun b => f.reach (f.orig b)

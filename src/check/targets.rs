@@ -432,7 +432,8 @@ impl<'p> Checker<'p> {
     /// it reaches (decision 1141). Its own loans (those held behind no other origin) point at
     /// their places, not at their `behind` storage, and what lies behind those it reaches; what
     /// a live shared loan held behind an origin lends whole no live `&mut` points at (R-Loan,
-    /// W-Type clause 15), but for one taken through an exclusive loan (`&*m`); a loan held
+    /// W-Type clause 15), but for one taken through an exclusive loan (`&*m`), or through an
+    /// `&mut` the unit received, which no loan here says (`received_mut`); a loan held
     /// behind an origin is that origin's. A holder loan (K5) says nothing of where its value
     /// points: it is none of these.
     /// With `ty`, the type of the value stored or written through (`value_writes`), a node one
@@ -473,6 +474,7 @@ impl<'p> Checker<'p> {
         let lent: BTreeSet<usize> = (behind.iter().copied())
             .filter(|&l| frozen(l))
             .flat_map(|l| ctx.nodes.loans[&l].base.iter().copied())
+            .filter(|&x| !ctx.received_mut(x))
             .collect();
         let points = |x: usize| match (ty, ctx.stood_ty(x)) {
             (Some(t), Some(s)) => self.idx.may_write_into(t, s),
