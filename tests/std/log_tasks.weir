@@ -1,0 +1,47 @@
+// `std::log` among tasks that run on several threads: `Filter` over `ToStderr` is shared as
+// `ToStderr` is, so a task logs through both, and what the filter drops it does not format. A
+// `Capture` writes its buffer with no lock and is no such handler (the reject case
+// R-spawn-log-capture): a test of tasks gives each its own and gathers the lines.
+use std::buf::{Buf};
+use std::log::{Capture, Filter, Info, Log, ToStderr, Trace, debug, info};
+use std::string::{Display, Fmt, put_str};
+use std::task::{Pool, Scope};
+use std::test::{assert_eq};
+
+struct Probe: copy {}
+
+impl Display for Probe {
+    fn fmt(&self) with Fmt {
+        event("formatted");
+        put_str("probe")
+    }
+}
+
+fn step() with Log {
+    debug(&Probe {});
+    info(f"hi")
+}
+
+fn main() with Alloc, Lock, Panic, Reactor, Stderr, Sys, Threads {
+    with ToStderr(Trace) {
+        with Filter(Info, "") {
+            with Pool(slots(), 2, atomic(false)) { with Scope(open()) { fork(|| step()) } }
+        }
+    };
+    let all: Mutex<Buf<u8>> = mutex(Buf::new());
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            for _ in 0..2 {
+                fork(|| {
+                    let mine: Buf<u8> = Buf::new();
+                    with Capture(&mut mine, Info) { step() };
+                    all.with_lock(|b| b.extend_from_slice(&mine))
+                })
+            }
+        }
+    };
+    all.with_lock(|b| assert_eq(b.as_bytes(), b"INFO hi\nINFO hi\n"))
+}
+
+//> outcome: value ()
+//> trace: stderr:INFO hi

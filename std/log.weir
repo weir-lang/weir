@@ -207,7 +207,9 @@ fn copy_at(w: &mut [u8], at: usize, b: &[u8]) -> usize {
 }
 
 /// Appends each record at `max` or more severe to `out` as the line [`ToStderr`] would write, in
-/// `out`'s region: a test's capture, read back with `out.as_bytes()`.
+/// `out`'s region: a test's capture, read back with `out.as_bytes()`. It writes one buffer with no
+/// lock, so it serves one thread: a task that logs to it under `std::task::Pool` is refused
+/// (`R-Spawn`), and under an executor of one thread it takes the records of every task.
 pub handler Capture<r>(out: &mut Buf<u8> in r, max: Level) for Log with Alloc in r {
     fn enabled(level, _target) {
         level <= self.max
@@ -236,8 +238,10 @@ pub handler Discard for Log {
 
 /// Passes on to the `Log` around it the records at `max` or more severe whose target starts
 /// with `prefix` (`""` passes every target, `"net"` passes `"net"` and `"net::tcp"`), and drops
-/// the others: a stricter filter for one part of a program, inside the handler that writes.
-pub handler Filter(max: Level, prefix: Str) for Log with Log {
+/// the others: a stricter filter for one part of a program, inside the handler that writes. Tasks
+/// share it where they share that handler: over [`ToStderr`] under `std::task::Pool`, never over
+/// [`Capture`].
+pub handler Filter(max: Level, prefix: Str): shared for Log with Log {
     fn enabled(level, target) {
         passes(self.max, self.prefix, level, target) && Log.enabled(level, target)
     }
