@@ -838,7 +838,8 @@ impl Checker<'_> {
     /// out of place `e`, holds: no loan here stands for one, so what was taken through it is
     /// each loan of the storage it points to that no exclusive loan of the value lends. The
     /// operands of a call still checking them (`two_phase_loans`) are its handing check's, which
-    /// tells the pair and why the two meet.
+    /// tells the pair and why the two meet. A type parameter's `&mut` is none this code can
+    /// borrow through: what a call lent the value for depends on the value itself (R-Escape).
     fn received_ends_reborrows(
         &mut self,
         ctx: &mut Ctx,
@@ -847,6 +848,11 @@ impl Checker<'_> {
         info: &ExprInfo,
     ) {
         if ctx.nodes.loans.is_empty() || !info.origins.iter().any(|&x| ctx.received_mut(x)) {
+            return;
+        }
+        let mut held = Vec::new();
+        self.borrow_positions(&info.ty, &mut held);
+        if !held.iter().any(|t| self.has_mut_borrow(t)) {
             return;
         }
         let mut own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
