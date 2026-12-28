@@ -2639,7 +2639,8 @@ impl<'p> Checker<'p> {
             if ctx.self_ty.is_some() && in_place {
                 // One of this code's own storage `gain_origins` names.
                 let stored = |o: usize| {
-                    let reached = flow.reach(&BTreeSet::from([o]));
+                    let base = ctx.nodes.loans.get(&o).into_iter().flat_map(|l| &l.base);
+                    let reached = flow.reach(&base.copied().chain([o]).collect());
                     (ctx.left_behind(flow, reached.into_iter(), OpResult::default())).is_none()
                 };
                 // An owner's region names what its type shows (`concrete_borrow`).
@@ -5686,9 +5687,11 @@ impl<'p> Checker<'p> {
             Some(_) => BTreeSet::new(),
             None if generic_ret => {
                 let mut held = BTreeSet::new();
-                for (p, o) in f.params.iter().zip(&a.origins) {
+                for (j, (p, o)) in f.params.iter().zip(&a.origins).enumerate() {
                     match p.ty {
-                        Ty::Borrow(..) => held.extend(ctx.contents(flow, o)),
+                        Ty::Borrow(..) if !summary.returned.contains(&j) => {
+                            held.extend(ctx.contents(flow, o))
+                        }
                         _ => held.extend(o.iter().copied()),
                     }
                 }

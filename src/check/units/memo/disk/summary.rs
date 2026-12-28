@@ -43,6 +43,7 @@ function!(
     writes,
     moves,
     gains,
+    returned,
     within,
     destroys,
     stores,

@@ -151,7 +151,8 @@ impl<'p> Checker<'p> {
 
     /// Per op of capability `c`, as its effect's arguments fix it, each type it hands out that
     /// lends storage (`lends_position`): its result, and the pointee of each `&mut` parameter
-    /// its clause may store through (an out-parameter; R-HandOut clause 4). Its positions are
+    /// and the payload of each mutex one borrows, which its clause may store through (an
+    /// out-parameter; R-HandOut clause 4). Its positions are
     /// the capability's (R-Store clauses 14, 15), which its state stands for. A value of a type
     /// parameter is opaque to this code and to the code it is handed (R-OverflowFact clause
     /// 7), so nothing is stored through it.
@@ -186,13 +187,18 @@ impl<'p> Checker<'p> {
             if elided(&d) {
                 continue;
             }
-            let outs = (d.params.iter()).filter_map(|p| match &p.ty {
-                Ty::Borrow(Mutability::Mut, t, _) => Some(&**t),
-                _ => None,
+            let outs = d.params.iter().flat_map(|p| {
+                let past = match &p.ty {
+                    Ty::Borrow(Mutability::Mut, t, _) => Some((**t).clone()),
+                    _ => None,
+                };
+                let at = self.holder_positions(&p.ty);
+                let locks = (at.list.iter()).filter(|h| h.kind == PosKind::Lock && h.lent);
+                let payloads: Vec<Ty> = locks.map(|h| h.ty.clone()).collect();
+                past.into_iter().chain(payloads)
             });
-            let handed: Vec<Ty> = (std::iter::once(&d.ret).chain(outs))
+            let handed: Vec<Ty> = (std::iter::once(d.ret.clone()).chain(outs))
                 .filter(|t| shown(t))
-                .cloned()
                 .collect();
             out.extend(handed.into_iter().map(|t| (d.clone(), t)));
         }

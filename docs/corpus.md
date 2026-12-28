@@ -4158,7 +4158,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-closure-repoint-in-body** ✅ W-ClosureBorrow clause 8: the body itself re-points through an `&mut &mut Int`
 
-**R-closure-repoint-instance** ❌ R-Loan, W-ClosureBorrow: a closure installs a handler given a capture re-pointed to `b` and a shared borrow of `b`, and is handed on though a callee may store in what it captured
+**R-closure-repoint-instance** ❌ R-Loan: a closure installs a handler given a capture re-pointed to `b` and a shared borrow of `b`
 
 **R-closure-repoint-mutex** ❌ R-Loan: the `&mut` a captured mutex holds is re-pointed to `b` under its lock, and the closure writes through it under the lock while `s` borrows `b`
 
@@ -4172,7 +4172,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-closure-repoint-param-field-fact** ❌ R-EntryFact: as R-closure-repoint-fact, the place a field of a parameter's referent and the write under a lock
 
-**R-closure-repoint-race** ❌ R-Loan, W-ClosureBorrow: as R-closure-repoint-instance, the shared borrow read by a task while the instance writes
+**R-closure-repoint-race** ❌ R-Loan: as R-closure-repoint-instance, the shared borrow read by a task while the instance writes
 
 **R-closure-repoint-reborrow** ❌ R-Loan: as R-closure-repoint-write, the write through a reborrow taken before the shared borrow
 
@@ -4943,6 +4943,10 @@ A closure literal's body is shared by every check of the literal in its unit, fo
 #### K.67 Storage that outlives a unit, judged at its exits (decision 745)
 
 A function's and a clause's `&mut` parameters are judged at every exit by one check: what they reach borrows only the unit's outer set, holds no loan a write in the unit ended, and no loan of the referent itself.
+
+**R-escape-op-lends-into-a-type-parameter** ❌ R-Escape: a generic function stores its own `&Int` where an op lends a part of a `T`, and gives the `T` back: its summary says the result may borrow that argument, which no value handed as a `T` brought (decision 16978)
+
+**R-escape-op-lends-through-a-mutex-parameter** ❌ R-Escape: an op puts in the mutex it is handed an `&mut` its handler holds, so what the code then stores through the payload lies in what the capability lends, as through an out-parameter (R-Store clause 15; decision 16979)
 
 **R-store-through-ended-loan** ❌ R-Loan: a function and a `tail` clause each store `&*q` through `&mut` parameter `p`, then write `*q`: what `p` points to holds a loan the write ended
 

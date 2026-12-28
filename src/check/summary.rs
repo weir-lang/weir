@@ -369,6 +369,9 @@ pub(super) struct InstSummary {
     /// has every other. One absent may come to hold anything, as every one of a summary read from
     /// an interface may.
     pub(super) gains: BTreeMap<usize, BTreeSet<usize>>,
+    /// Parameters, by index, whose own storage the result may borrow though its type is a type
+    /// parameter's: the body stored a borrow of it in such a value, where an op lent it.
+    pub(super) returned: BTreeSet<usize>,
     /// A handler's ops, with each parameter in one part of what it brings its clause may store
     /// a borrow of another (R-Store clause 18): what `gains` says of a function's own. `None`:
     /// its clauses or `finally` may store so in what its fields bring.
@@ -416,6 +419,7 @@ impl PartialEq for InstSummary {
             writes,
             moves,
             gains,
+            returned,
             within,
             destroys,
             stores,
@@ -443,6 +447,7 @@ impl PartialEq for InstSummary {
             && *writes == o.writes
             && *moves == o.moves
             && *gains == o.gains
+            && *returned == o.returned
             && *within == o.within
             && *destroys == o.destroys
             && *stores == o.stores
@@ -782,6 +787,7 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
                 false => (i, (0..params.len()).filter(|&j| j != i).collect()),
             })
             .collect(),
+        returned: BTreeSet::new(),
         within: BTreeSet::new(),
         destroys: BTreeSet::new(),
         stores: BTreeMap::new(),

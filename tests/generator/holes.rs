@@ -461,6 +461,7 @@ holes! { |o, d|
     two_phase_repoint 30 [Loan] (o);
     state_slot_loan 30 [Loan] (o);
     value_holds_both 30 [Loan] (o);
+    callee_tells 30 [Loan, Store] (o);
     delta_state_cap 30 [Loan] (o);
     state_handle_payload 30 [Loan, Spawn] (o);
     state_owner_thread 90 [Migrate] (o);
@@ -17573,6 +17574,72 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}() -> Int {{\n    let n = 1; let m = 2; let c = 3; {def} {main}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decisions 16975 and 16976 (R-Store clauses 4, 18): a callee stores a borrow of `n` in the
+    /// caller's `r`: out of an element of a range it is handed, into an element of a range
+    /// behind an `&mut`, or, handed a field by drop glue, past that field; then `n` is written
+    /// and `r` read: R-Loan at the write, or R-Store in the glue; unchecked, frozen-referent. The
+    /// twin, one draw in three, has a callee that only reads the same parts: accepted, quiet.
+    fn callee_tells(&mut self, out: &mut Vec<String>) {
+        let [p, d, f, name] = ["CtP", "CtD", "ct_f", "callee_tells"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let (store, body) = match self.rng.below(3) {
+            0 => {
+                let put = if twin {
+                    "let k = slice_get<&Int>(v, 0usize); ()"
+                } else {
+                    "*o = slice_get<&Int>(v, 0usize)"
+                };
+                (
+                    format!(
+                        "fn {f}(o: &mut &Int, v: &Slice &Int) -> Unit {{ if 0usize < v.len {{ {put} }} else {{ () }} }}"
+                    ),
+                    format!(
+                        "let a = [&n, &n]; let r = &c; {f}(&mut r, slice_sub<&Int>(array_view(&a), 0usize, 1usize)); n = 22; *r"
+                    ),
+                )
+            }
+            1 => {
+                let put = if twin {
+                    "let k = *b; ()"
+                } else {
+                    "let k = slice_replace<&Int>(&mut **q, 0usize, b); ()"
+                };
+                (
+                    format!(
+                        "fn {f}(q: &mut &mut Slice &Int, b: &Int) -> Unit {{ if 0usize < (**q).len {{ {put} }} else {{ () }} }}"
+                    ),
+                    format!(
+                        "let a = [&c, &c]; {{ let q = slice_sub_mut<&Int>(array_view_mut(&mut a), 0usize, 1usize); {f}(&mut q, &n) }}; n = 22; let e = array_ref(&a, 0usize); **e"
+                    ),
+                )
+            }
+            _ => {
+                self.items
+                    .push(format!("struct {p}: forget {{ o: &mut &Int, w: &Int }}"));
+                self.items.push(format!(
+                    "struct {d}: destruct {{ p: {p} }} drop {{ {f}(&mut self.p) }}"
+                ));
+                let put = if twin {
+                    "let k = *(*p).w; ()"
+                } else {
+                    "*(*p).o = (*p).w"
+                };
+                (
+                    format!("fn {f}(p: &mut {p}) -> Unit {{ {put} }}"),
+                    format!(
+                        "let r = &c; {{ let g = {d} {{ p: {p} {{ o: &mut r, w: &n }} }}; destroy g }}; n = 22; *r"
+                    ),
+                )
+            }
+        };
+        self.items.push(store);
+        self.items.push(format!(
+            "fn {name}() -> Int {{\n    let n = 1; let c = 3; {body}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);

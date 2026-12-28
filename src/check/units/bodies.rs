@@ -331,6 +331,10 @@ impl<'p> Checker<'p> {
             .chain((flow.aborted.get(&OUTER)).map(|st| (st, held(&st.abort_why))))
             .collect();
         let mut handed = flow.reach(&body.origins);
+        let returned = (received.iter().zip(f.params).enumerate())
+            .filter(|(_, (r, p))| matches!(p.ty, Ty::Borrow(..)) && handed.contains(&r.nodes.start))
+            .map(|(j, _)| j)
+            .collect();
         // `param_ids` ascends in parameter order, as `received` does.
         let left: Vec<(usize, &entry::Received, Span)> = (param_ids.iter().zip(&received))
             .zip(f.params)
@@ -569,6 +573,7 @@ impl<'p> Checker<'p> {
                 .map(|p| p.index)
                 .collect(),
             gains,
+            returned,
             within: BTreeSet::new(),
             destroys: std::mem::take(&mut ctx.destroyed_tparams),
             // A region the body binds itself stays as its binder: no caller's region is it.
