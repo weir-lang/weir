@@ -148,6 +148,28 @@ fn found(cx: &mut Cx, d: DataId, t: TyId) -> Buf<TyId> with Alloc, Panic {
     out
 }
 
+// Whether struct `d` owns its home: a field holds the home's owner (core.md R-Home clause 15).
+pub fn owns_home(cx: &Cx, d: DataId) -> Bool with Alloc, Panic {
+    let seen = Buf::new();
+    home_owner(cx, d, &mut seen)
+}
+
+fn home_owner(cx: &Cx, d: DataId, seen: &mut Buf<DataId>) -> Bool with Alloc, Panic {
+    let r = cx.prog.data(d);
+    let Shape::Struct(fs) = r.shape else { return false };
+    if !r.homed || seen.contains(&d) { return false };
+    seen.push(d);
+    for f in rows(&cx.prog.fields, fs) {
+        let holds = match cx.types.get(f.param.ty) {
+            Ty::Owner(_, _) => true,
+            Ty::Named(n, None | Some(Region::Home), _) => home_owner(cx, n, seen),
+            _ => false,
+        };
+        if holds { return true }
+    };
+    false
+}
+
 // Whether destroying a value of type `t` does anything, storage given back included.
 fn owns(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     match cx.types.get(t) {

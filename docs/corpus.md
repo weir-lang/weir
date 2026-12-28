@@ -533,15 +533,27 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-identity-variant-fields-two-regions** ❌ R-Home: a variant `V(Box[home] P, Box[home] P)` made of a heap box and an arena box
 
+**R-loan-bare-destroy-enters-the-innermost-allocator** ❌ R-Loan: a `destroy` that names no capability gives the box back by the innermost allocator in scope, whose `free` writes `n`
+
+**R-loan-borrow-of-a-local-whose-own-borrow-ended** ❌ R-Loan: `z` borrows `p` itself, which is there whether or not what `p` holds has ended, so the write to `p` ends it
+
+**R-loan-callee-stores-past-a-mutex-payload** ❌ R-Loan: a callee handed `&m` stores its other argument behind the `&mut S` that the payload of `m` holds, so `s` holds the borrow of `t` after the call
+
 **A-loan-kept-operand** ✅ value 9: R-loan-kept-operand's neighbours: a result that holds no loan of the operand ends none, and one that does ends none of another field, nor what is read before (decision 16735)
 
 **R-loan-kept-operand** ❌ R-Loan: `ro(&mut a)`, whose result keeps the operand's loan, takes it as `&a` would, ending the `&mut a` held beside it: in a literal, in a store, in a `let` (clause 16; decision 16735)
 
 **R-loan-kept-operand-mut** ❌ R-Loan: R-loan-kept-operand where the result is an `&mut`: `id(&mut a)` ends the `&a` taken before it, as `&mut a` would (decision 16735; the open half of decision 13856)
 
+**R-loan-literal-mut-then-answer-through-another** ❌ R-Loan: the answer that the second field holds is a shared borrow taken through a new `&mut a`, which ends the `&mut a` of the first field
+
+**R-loan-lock-callback-replaces-its-mutex** ❌ R-Loan: the callback of a lock writes the mutex whose payload it is lent
+
 **R-loan-mut-field-stored-back** ❌ R-Loan: `s.w = &mut *s.w` leaves `s` as it was, so `&mut a.x` handed beside `s.p`, a borrow of `a.x`, is still refused
 
 **R-loan-owner-handed-with-borrow** ❌ R-Loan, R-Migrate: a function is handed an arena whose backing writes `x` when the function destroys it, together with `&x`, which a task forked into its scope reads
+
+**R-loan-parameter-lent-beside-its-own-mut** ❌ R-Loan: `s.p` is made a borrow of what `s.w` points to, and the call handed `&mut s` writes through the one and reads the other; what a by-value parameter's `&mut` points to ends as a local's does
 
 **R-loan-received-holder-moved** ❌ R-Loan: `J { a: a, p: &*c }` moves received `a` beside a borrow through `c`, a copy of its `&mut`: the move ends what was taken through that, as it does for a holder made here (clauses 11, 14; decision 16738)
 
@@ -1168,6 +1180,8 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 **A-glue-recursive-through-buf** ✅ R-NoAmbient clause 2: destroying a `Tree` whose children are a `Buf<Tree>` performs no `diverge`, as destroying a recursive enum through `Box` never did (decision 871)
 
 **R-guard-reads-ended-state** ❌ R-Bound: an `on_abort` guard outside a `with` reads a borrow of its state, which an abort crossing the `with` ended first
+
+**R-guard-reads-what-it-sets-on-one-path** ❌ R-Bound: the guard sets `x` where `z < 3` alone and then reads it, so where it is not the read is of the state of a `with` that the abort ended
 
 **R-loop-comes-round** ❌ R-Residual: a `loop` may come round, and performs `diverge`, where a branch of its body's last expression goes on to the end, and where a `continue` is of it, by its label from a loop inside too (R-NoAmbient clause 4)
 
@@ -2012,6 +2026,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-store-lock-rc-beside** ✅ value 0: `w` holds a mutex in place and, beside it, an `Rc` cell of a mutex-free `Option<&Int>`; `with_lock` through `mx = &w.a` stores a borrow of `x`, which outlives `w`, in the in-place mutex's payload.
 
+**R-store-state-reborrow-through-a-local** ❌ R-Store: a clause reborrows what a field of its state points to, by a local that borrows the state, and stores that in the state, which outlives the clause
+
 **R-store-trait-canon-result-beside-param** ❌ R-Store: R-store-trait-canon-row-lends with the trait op's receiver an `&mut &Int` local of `g`, which the result may also borrow; the local and the stored borrow's referent end together
 
 **R-store-trait-canon-result-beside-param-outer** ❌ R-Store: R-store-trait-canon-result-beside-param with the stored borrow's referent `g`'s own local, outliving the receiver's local but not `g`
@@ -2354,7 +2370,35 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-onabort-terminal-block** ✅ R-OnAbort An `on_abort` block may end in a terminal op
 
+**R-owned-struct-arc-clones-race** ❌ R-Spawn: two tasks hold an `Arc` clone each of a struct owning its home, and one writes a node of the region both share
+
+**R-owned-struct-crossed-alias** ❌ R-Escape: a `Ref`, a borrow of a node and a borrow stored in a node, each kept from before a struct owning its home crossed, used once the struct or what the node borrows is gone
+
+**A-owned-struct-crosses** ✅ R-Escape: a struct owning its home goes through a generic call, a call naming its region, `arc`, a `Mutex` and a chain of them, and its nodes are read where it lands
+
+**R-owned-struct-emptied-alias** ❌ R-Escape: a `Ref` taken out of the struct in a parameter's `Option`, used after the parameter is emptied by an assignment, by a callee or by a move
+
+**A-owned-struct-late-store-join** ✅ R-Escape: R-owned-struct-late-store-join's neighbour: what the storing path's store borrows outlives every use past the join
+
+**R-owned-struct-late-store-join** ❌ R-Escape: a borrow stored into the home of a struct already in an `Option`, on one path of a branch or of a loop, is used past the join once what it borrows is gone: read in place, through a borrow kept, by a closure, or through a `Ref` taken from the struct moved out again
+
+**A-owned-struct-left-block** ✅ R-Escape: R-owned-struct-left-block's neighbour: a block's and an arm's value carry the struct and its home out, with a borrow stored that outlives both
+
+**R-owned-struct-left-block** ❌ R-Escape: a borrow stored into the home of a struct whose binder ended with an earlier block, read once what it borrows is gone
+
+**A-owned-struct-moved-into-task** ✅ R-Held: a struct owning its home, a bare arena, and two `Arc` clones of the struct go into tasks that may run elsewhere, which write what they own alone and read what they share
+
+**A-owned-struct-param-read** ✅ R-Escape: R-owned-struct-param-released's neighbours: the `Ref` is read while the parameter still owns the home, and the struct is handed back under the region the signature names
+
+**R-owned-struct-param-released** ❌ R-Escape: a function handed a struct owning its home, bare, in the ambient region or in an `Option`, reads a node through a `Ref` it took out first, after the struct is gone
+
+**A-owned-struct-pool-places** ✅ R-Home: a pool owned by a struct is found where the struct is: a handler's field, a box, an assigned box, a struct in an `Option`, and the variable a borrow named before a move
+
 **A-owned-struct-wrapped-dropped** ✅ R-Home: a struct owning its home, inside an `Option`, an array or another struct, is dropped, destroyed or taken out again: its home goes with it
+
+**R-owned-struct-wrapped-home-store** ❌ R-Store: a borrow of a local stored into the home of a struct inside a parameter's `Option`, `Arc` or destructible wrapper, read once the local is gone: by the caller, through its clone, or by the destructor
+
+**A-owned-struct-wrapped-param** ✅ R-Escape: the neighbours of R-owned-struct-wrapped-home-store and -emptied-alias: a `Ref` taken out of the struct in a parameter's `Option` or `Box` is used while the parameter lives, beside a panic, and the parameter is emptied and moved once nothing uses the `Ref`
 
 **A-owner-handed-apart** ✅ R-Spawn: R-owner-handed-writes-fact's neighbours: an arena whose allocator writes a node is handed on beside a handle into its own storage and a borrow of it, a borrow of another region, a callback that reads the node and runs none of its holder's code, in a struct that borrows elsewhere, beside a callback that gives a handle to another region, and beside a borrow of a struct holding an arena there
 
@@ -8959,7 +9003,7 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-canon-replace** ❌ R-HandOut, W-Type: a canonical handler whose clause overwrites its `T` in place, declared at `T = Pool`
 
-**R-owner-generic-closure-replace** ❌ R-Escape, R-Loan, W-Type: a closure in a generic body overwrites its `T` in place, called at `T = Pool`
+**R-owner-generic-closure-replace** ❌ R-Loan, W-Type: a closure in a generic body overwrites its `T` in place, called at `T = Pool`
 
 **R-owner-generic-forget-old** ❌ W-Type
 
@@ -8967,9 +9011,9 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **A-owner-generic-mut-no-write** ✅ R-Owner: a generic callee given `&mut T` at `T = Pool` whose footprint writes nothing through it does not overwrite the owner (value 3)
 
-**R-owner-generic-replace** ❌ R-Escape, W-Type
+**R-owner-generic-replace** ❌ W-Type
 
-**R-owner-generic-replace-nested-mut** ❌ R-Escape, W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
+**R-owner-generic-replace-nested-mut** ❌ W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
 
 **A-owner-generic-replace-plain** ✅ R-Owner: a generic callee that overwrites its `T` in place, forwarded through another, at a type that is no owner (value 3)
 
@@ -8985,13 +9029,13 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-replace-arena-field** ❌ R-Escape, W-Type
 
-**R-owner-replace-field** ❌ R-Escape, W-Type
+**R-owner-replace-field** ❌ W-Type
 
 **R-owner-replace-handler-state** ❌ R-Store, W-Type
 
 **R-owner-replace-local** ❌ R-Escape, W-Type
 
-**R-owner-replace-mut-local** ❌ R-Escape, W-Type
+**R-owner-replace-mut-local** ❌ W-Type
 
 **R-owner-replace-param-callee** ❌ W-Type
 
@@ -10908,6 +10952,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 #### S.2 Exclusivity (`&mut` exclusive, `&` freezing; decision 644)
 
 **R-bound-inside-held-task-borrow-set-later** ❌ R-Bound: a local is set to a borrow of a local of the executor's own body, then handed to code whose summary keeps it for a task that runs past that body
+
+**R-bound-inside-held-task-of-a-parameters-field** ❌ R-Bound: a task captures a local that borrows a field of what parameter `l` points to, so the parameter must be there until the executor ends
 
 **R-bytes-slice-of-mut-view-is-shared** ❌ W-Type, R-Loan: `slice[p]` handed a `&mut Slice u8` itself, its subview read after a `byte_set` through the writing view
 
@@ -14619,6 +14665,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 
 **R-entry-fact-canonical-consumer-write** ❌ R-EntryFact: a canonical consumer's entry facts are checked on the facts its guarded expression keeps
 
+**R-entry-fact-capture-set-through-a-borrow-of-a-borrow** ❌ R-EntryFact: `c` is set after the closure that captured it, to a field of `*b` reached through `z`, a borrow of `b`, so what the closure writes by `c` may be `b.p`
+
 **R-entry-fact-clause-runs-glue** ❌ R-EntryFact: a clause destroys a value of a type parameter, whose glue writes the node
 
 **R-entry-fact-clause-writes-behind-lent** ❌ R-EntryFact: a call given a capability that lends a handle writes the node behind it
@@ -14638,6 +14686,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **A-entry-fact-instance-writes-after** ✅ R-EntryFact
 
 **A-entry-fact-instance-writes-nothing** ✅ R-EntryFact
+
+**R-entry-fact-mutex-behind-a-mut** ❌ R-EntryFact: the callee is handed `&mut s` and writes `*b` by the `&mut` that the mutex in `s` holds, under its lock
 
 **R-entry-fact-node-by-other-handle** ❌ R-EntryFact: a node's field read through a borrow of its handle is no term, so a write by the handle's own name leaves no fact of it
 
@@ -14680,6 +14730,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **A-entry-ne-same-term** ✅ R-EntryFact: `k` and `k + 1`, and `1` and `2`, establish `requires i != j`
 
 **A-fact-borrow-kept-callback-alloc** ✅ R-EntryFact: `len` read through a borrowed `Buf` keeps its fact across a callback call and an allocating `buf_push` on another buffer
+
+**R-overflow-fact-closure-writes-by-a-copy** ❌ R-OverflowFact: a closure writes `p.b` by a local of its own that is a copy of `p`
 
 **R-simd-lane-of-operator** ❌ R-EntryFact: a lane past those of the vector that an operator answers
 

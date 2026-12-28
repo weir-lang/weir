@@ -1,0 +1,22 @@
+// surface-only A-mutex-owned-struct ✅ R-Home: a graph and the arena it lies in go into a `Mutex` as one struct, changed and read under its lock
+//~ OUTCOME value 113
+// The lowering wrote the payload's own region where the mutex is its home (R-Home clause 15), so no lock could open it (decision 16802).
+struct Node: copy { v: Int, peer: Option<Ref<Node>> }
+struct Bridge { a: Arena, root: Ref<Node> }
+fn sum(b: &Bridge) -> Int {
+    let p = match b.root.peer { Some(y) => y.v, None => 0 };
+    b.root.v +% p
+}
+fn bump(b: &mut Bridge) {
+    b.root.v = b.root.v +% 10;
+    if let Some(y) = b.root.peer { y.v = y.v +% 100 }
+}
+fn main() -> Int with Alloc, Lock {
+    let a = arena();
+    let x = alloc_ref(a, Node { v: 1, peer: None });
+    let y = alloc_ref(a, Node { v: 2, peer: Some(x) });
+    x.peer = Some(y);
+    let m = mutex(Bridge { root: x, a });
+    m.with_lock(|b| bump(b));
+    m.with_lock(|b| sum(b))
+}

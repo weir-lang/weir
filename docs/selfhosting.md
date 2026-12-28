@@ -1,6 +1,6 @@
 # The toolchain written in Weir
 
-`selfhost/` is a second implementation of `weir`, in Weir: the checker, the interpreter, a compiler with its own assembler and linker, the native runtime, the language server and the commands. It compiles itself. The Rust implementation in `src/` is still the one you install, the one that says whether a program is accepted, and the one every part here is compared with.
+`selfhost/` is a second implementation of `weir`, in Weir: the checker, the interpreter, a compiler with its own assembler and linker, the native runtime, the language server and the commands. It compiles itself. The Rust implementation in `src/` is still the one you install, the one that says whether a program is accepted, the one whose `-O` makes the faster programs, and the one every part here is compared with.
 
 | | in Weir | in Rust or C |
 |---|---|---|
@@ -155,10 +155,10 @@ Each part has a suite that holds it to the Rust one. `just selfhost` runs all of
 | interpreter | `selfhost_run` | what `weir run` and `weir explore` print, on every path of every corpus case | `selfhost/run.known`, the cases that differ |
 | native backend, x86-64, optimiser, runtime | `gate --only native` (selfhost/gate.weir) | each accept program at `-O0` and `-O`, on threads, on the interpreter's own paths: output, exit, allocations, leaks | 5,110 checks, 41 skipped, none may fail |
 | built programs on real devices, under signals, limits and C | `gate --only cases native/` | what each file of tests/cases/native says | none may fail |
-| native backend, LLVM | `selfhost_native` | output, exit status and allocations of each program compiled | `COMPILED` and `COMPILED_WHOLE` in tests/selfhost_native.rs |
+| native backend, LLVM | `selfhost_native` | output, exit status and allocations of each program compiled | none of Core W's may be refused; `COMPILED_WHOLE` in tests/selfhost_native.rs |
 | x86-64 backend, linker | `selfhost_x86` | the same without LLVM; the bytes of each instruction are `llvm-mc`'s | `COMPILED` in tests/selfhost_x86.rs |
 | WebAssembly backend | `selfhost_wasm` | the page's engine, made of the whole front end, checker and interpreter at `-Os`, answers what `weir` prints of every sixtieth of the page's programs | none may differ |
-| A64 backend | none: by hand, under qemu-user | the words of each instruction are `llvm-mc`'s (`selfhost/encodings_arm64.weir`); random `Mir` programs against the model (`selfhost/drawn_arm64.weir`); the accept cases as `weir run` has them | 2,486 of 2,492 Core W programs and 1,122 of 1,124 surface ones that this toolchain compiles; the others call functions that only C's library has |
+| A64 backend | CI's `arm64`, on an aarch64 machine | the words of each instruction are `llvm-mc`'s (`selfhost/encodings_arm64.weir`); random `Mir` programs against the model (`selfhost/drawn_arm64.weir`); the accept cases as `weir run` has them | 2,486 of 2,492 Core W programs and 1,122 of 1,124 surface ones that this toolchain compiles; the others call functions that only C's library has |
 | runtime | `selfhost_rt` | programs that reach every part of it, linked with no C, do as `weir run` | none may differ |
 | commands, language server | `selfhost_tool` | stdout, stderr and status of each command line in tests/selfhost_tool.d/; each recorded editor session | `known` there and in tests/lsp-sessions/ |
 | the modules themselves | `selfhost_programs` | each checks clean under the Rust `weir`, its interface is current, its tests pass | none may differ |
@@ -206,10 +206,19 @@ A program that calls no function of C's is linked with nothing but the runtime i
 | flag | what it does here |
 |---|---|
 | none, `-O0` | the instructions as lowered, each function's calls resolved in place: the fastest to build |
-| `-O1`, `-O2`, `-O` | the optimiser in `selfhost/opt/`. What nothing reaches is left out, and functions and constants that are alike are there once |
+| `-O1`, `-O2`, `-O` | the optimiser in `selfhost/opt/`, whose programs are slower than LLVM's ([below](#the-speed-of-what-it-builds)). What nothing reaches is left out, and functions and constants that are alike are there once |
 | `-O3` | as `-O`, taking in functions up to three times as large: 5 to 12% fewer instructions on some programs, up to 35% more on one, 8% larger |
 | `-Os`, `-Oz` | the same as each other: only what is no longer than its call is taken in, the runtime too is made so, and no function is aligned |
 | `--target-cpu`, `--target-feature` | clang's names. What the program takes for granted is the whole set of `Sse42`, `Avx2`, `Bmi2` or `Avx512` (`Cpu` answers `true` without asking), or nothing: a part of a set is no use to it. The runtime is made for the baseline |
+
+## The speed of what it builds
+
+**Weir does not compromise on the speed of compiled programs.** This toolchain does not replace the Rust one while its optimised builds make slower programs than `weir build -O` does through LLVM and clang.
+
+- **An optimised build matches LLVM's program speed**: by going through LLVM and clang, or by the backend here, once it measures equal.
+- **The backend here is for quick builds without optimisation, and for machines without clang.** Where its program may be slower, the build has to say so.
+
+Neither holds yet. Every level of the self-hosted `weir build` runs the optimiser in `selfhost/opt/`, whether clang is there or not, and prints nothing about it. On 27 December 2026, over 71 programs of `bench/`, its `-O` took 1.15 times the instructions and 1.16 times the cycles of the Rust `weir build -O`: 45 programs were more than 5% slower in cycles, 13 more than 5% faster, and the slowest, `utf8`, took 2.6 times as many. For a program whose speed matters, build with the Rust `weir`.
 
 ## What still asks for Rust
 
@@ -223,16 +232,16 @@ A program that calls no function of C's is linked with nothing but the runtime i
 | clippy, `just stable`, `just coverage`, `just metrics --compile`, `tests/selfhost*.rs` | `just lint`, `check`, `selfhost`, `land`, CI | the Rust crate itself, and the self-hosted parts against it: they go where it goes |
 | `src/stdlib/checked.txt`, docs/corpus.md, docs/rule-examples.md, the goldens of tests/cli | `just rebless` | files written by the Rust checker or its suites |
 | the tables of std::bytes for reading floats | `cargo test --test floats` | powers of five, and cases from Rust's `str::parse` |
-| clang | `weir bind`; `weir build --remarks`, `--tsan`; `just bootstrap rust`, `diverse` | C's headers read as C reads them, LLVM's remarks, a race detector, and the first `weir` where there is none |
+| clang | `weir bind`; `weir build --remarks`, `--tsan`; `just bootstrap rust`, `diverse` | C's headers read as C reads them, LLVM's remarks, a race detector, and the first `weir` where there is none. Optimised builds are to ask for it too, until the backend here is as fast ([above](#the-speed-of-what-it-builds)) |
 | macOS and Windows | the release, CI | the self-hosted compiler makes programs for Linux alone |
 
 With no Rust and no clang: `just bootstrap`, `install-self`, `release-self`, `unicode`, `matrices`, `matrices-diff` and `scripts/seed.sh`; with Lean too, `model`, `model-diff`, `model-matrices-diff` and `certify`.
 
 ## What it cannot do yet
 
-- **Undo what an older one compiled.** From commit b8ac35ad6 until landing 26 `weir build -O` and `-Os` of the self-hosted `weir` could give a wrong answer: for a chain of comparisons, for a loop entered in its middle, and for short loops of a task that yields in them, 14 in 1,000 functions drawn for that shape. Programs built so are to be built again; without `-O`, and by the Rust `weir`, they are right.
+- **Undo what an older one compiled.** From commit b8ac35ad6 until landing 26 `weir build -O` and `-Os` of the self-hosted `weir` could give a wrong answer: for a chain of comparisons, for a loop entered in its middle, and for short loops of a task that yields in them, 14 in 1,000 functions drawn for that shape. Programs built so are to be built again; without `-O`, and by the Rust `weir`, they are right. Two more, until master 5209bf9f71: at any level, a `match` or a switch over more than 64 values where one arm lists several of the first 64 could take the wrong arm; and with `-O` or `-Os` from 25 December 2026, a loop that adds 1 to a variable and on one way sets it to itself could count wrong, and for aarch64 a count of the lanes for which a comparison holds was wrong for lanes wider than a byte.
 - **Say that a program is accepted.** Its checker misses faults that `weir check` finds, and now and then reports one that is not there. `just selfhost selfhost_check` holds both to `tests/selfhost_check/known`.
-- **Make native code without clang for anything but Linux on x86-64 and aarch64.** `weir build --target aarch64-linux` makes a static program from either; what it was made on is the default. aarch64 is judged under qemu-user, not on a machine.
+- **Make native code without clang for anything but Linux on x86-64 and aarch64.** `weir build --target aarch64-linux` makes a static program from either; what it was made on is the default. aarch64 runs on every push on an aarch64 machine (`scripts/arm64.py`, CI's `arm64`): 5,740 programs, each threaded one a hundred times, and the compiler making itself there to the same bytes.
 - **`weir build --remarks` or `--tsan` without clang.** `--remarks` prints what LLVM did, so it has nothing to say of another optimiser. `--tsan` needs a runtime that keeps each thread's clock and what last touched each word. Every other flag is this toolchain's own ("What `weir build` makes", above).
 - **Everything `weir` can.** `weir explore --conform`, `weir query residual` and a few forms are refused by name (`not in this toolchain yet`) and not answered. The lines that differ are in tests/selfhost_tool.d/known.
 - **Run on macOS.** A program is made for Linux; the Rust `weir` is the one for a Mac.

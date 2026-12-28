@@ -134,7 +134,7 @@ c=0; env -u TMPDIR just background >"$work/out" 2>&1 || c=$?
 for s in check matrices weir-mutants gen mutate fuzz-smoke playground-smoke cargo model-gen-diff model-frag-diff model-matrices-diff; do
     grep -q "^$s $repo-background\( \|$\)" "$BG_TEST_RAN" || fail "step $s did not run in $repo-background: $(cat "$BG_TEST_RAN")"
 done
-grep -qF "check $repo-background nice=19 tmp=$repo-background/target/tmp" "$BG_TEST_RAN" || fail "check ran as: $(grep '^check' "$BG_TEST_RAN")"
+grep -qF "check $repo-background nice=19 tmp=$repo-background-tmp" "$BG_TEST_RAN" || fail "check ran as: $(grep '^check' "$BG_TEST_RAN")"
 grep -qF -- "weir-mutants $repo-background --since $base --no-defer" "$BG_TEST_RAN" || fail "the driver ran as: $(grep '^weir-mutants' "$BG_TEST_RAN")"
 [ "$(git -C "$repo-background" rev-parse HEAD)" = "$master" ] || fail "the background tree is not at master"
 report=$dir/$short.md

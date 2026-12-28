@@ -607,7 +607,8 @@ _deep-steps logs base seed jobs="" *flags:
 # the report's), 1 when it cannot run: `refs/weir/mutated` unset, a tree it cannot make or reset,
 # another run holding its lock (`weir-background/lock`, not the landing's: neither waits for the
 # other). Its `mutants-owed` moves the ref to the commit it covered once its pass ran to its end,
-# survivors or not. `TMPDIR` unset or on tmpfs: `target/tmp` in the background tree.
+# survivors or not. `TMPDIR` unset or on tmpfs: `<repo>-background-tmp`, since a case asks for a
+# directory in no repository.
 # Detached, from the checkout: `systemd-run --user --unit=weir-background --collect --same-dir -E PATH="$PATH" just background`.
 background jobs="": _host-room
     #!/usr/bin/env bash
@@ -628,7 +629,7 @@ background jobs="": _host-room
         git worktree prune && git worktree add -q --detach "$tree" "$head" || { echo "background: cannot create the background tree $tree" >&2; exit 1; }
     fi
     [ -e "$tree/model/.lake" ] || [ ! -d "${common%/.git}/model/.lake" ] || cp -a --reflink=auto "${common%/.git}/model/.lake" "$tree/model/"
-    if [ -z "${TMPDIR:-}" ] || [ "$(stat -f -c %T "$TMPDIR" 2>/dev/null)" = tmpfs ]; then export TMPDIR=$tree/target/tmp; fi
+    if [ -z "${TMPDIR:-}" ] || [ "$(stat -f -c %T "$TMPDIR" 2>/dev/null)" = tmpfs ]; then export TMPDIR=$tree-tmp; fi
     mkdir -p "$TMPDIR"
     run=(nice -n 19)
     ! ionice -c 3 true 2>/dev/null || run+=(ionice -c 3)

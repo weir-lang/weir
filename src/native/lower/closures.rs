@@ -535,10 +535,9 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                 continue;
             }
             let ty = self.subst_ty(&vb.ty);
-            let plain = vb.region_id.is_none() && vb.closure.is_none();
-            if moved && !plain {
+            if moved && vb.closure.is_some() {
                 return Err(Outside::at(
-                    format!("a `move(…)` list moving `{n}`, an owner or closure"),
+                    format!("a `move(…)` list moving `{n}`, a closure"),
                     span,
                 ));
             }

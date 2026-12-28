@@ -27,9 +27,6 @@ use generator::{SplitMix, generate};
 use weir::Analysis;
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
-/// How many of `programs` the backend compiles.
-const COMPILED: usize = 2837;
-
 /// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
 const COMPILED_WHOLE: usize = 2082;
 
@@ -296,6 +293,8 @@ fn emitted(exe: &Path, name: &str, dir: &Path, file: &str) -> Result<String, Ver
 /// `t<k>` `weir build`'s.
 const PROGRAM: &str = "WEIR_TEST_PROGRAM";
 const BATCH: usize = 32;
+/// The IR of a batch, in bytes: a binary past 2 GiB cannot name its own places.
+const BATCH_IR: usize = 200 << 20;
 
 /// `<clang> <args>` in `dir`; its stderr when it fails.
 fn clang(dir: &Path, args: &[&str]) -> Result<(), String> {
@@ -575,7 +574,19 @@ fn judge_ir(
         .collect();
     let rt = Scratch::new("selfhost-native-rt");
     runtime(rt.path());
-    let batches: Vec<&[usize]> = compiled.chunks(BATCH).collect();
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut held = 0;
+    for &i in &compiled {
+        let size = verdicts[i].as_ref().map_or(0, String::len);
+        match batches.last_mut() {
+            Some(b) if b.len() < BATCH && held + size <= BATCH_IR => b.push(i),
+            _ => {
+                held = 0;
+                batches.push(vec![i]);
+            }
+        }
+        held += size;
+    }
     let judged = par_map(&batches, |batch| {
         let batch: Vec<_> = (batch.iter())
             .map(|&i| (&programs[i], verdicts[i].as_ref().ok().expect("IR")))
@@ -703,18 +714,13 @@ fn sampled(files: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
 }
 
 #[test]
-fn compiles_as_weir_build_or_refuses() {
-    let (files, whole) = sampled(programs());
+fn compiles_as_weir_build() {
+    let (files, _) = sampled(programs());
     let programs = par_map(&files, |f| Program::file(f));
     let programs: Vec<Program> = programs.into_iter().flatten().collect();
-    let (compiled, refused, wrong) = sorted(&programs, judge(&programs));
-    let of = compiled + refused.len();
-    write_refusals(refused);
+    let (_, refused, wrong) = sorted(&programs, judge(&programs));
     no_drift(&wrong);
-    assert!(
-        !whole || compiled == COMPILED,
-        "{compiled} programs compiled, of {of}: raise `COMPILED` when it rose, never lower it"
-    );
+    assert!(refused.is_empty(), "refused: {refused:#?}");
 }
 
 /// The whole compiler, from `.weir` text to IR: every tracked program `weir check` accepts either

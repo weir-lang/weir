@@ -1037,19 +1037,18 @@ impl<'p> Index<'p> {
             | Ty::Param(_) => None,
         }
     }
-    /// The regions a value of type `ty` depends on (`Ty::held_regions`), but those only owned
-    /// structs it holds name (R-Home clause 15): those move and end with that part of it.
-    pub(super) fn held_regions(&self, ty: &Ty, out: &mut Vec<String>) {
-        let from = out.len();
-        ty.held_regions(out);
-        if out.len() == from || matches!(ty, Ty::Borrow(..) | Ty::Owner(..)) {
-            return;
+    /// Whether a value of type `ty`, or the one it borrows, owns region `r`, which `ty` names:
+    /// only owned structs it holds name it (`Shape::homes`).
+    pub(super) fn owns_region(&self, ty: &Ty, r: &str) -> bool {
+        let mut value = ty;
+        while let Ty::Borrow(_, t, _) = value {
+            value = t;
         }
-        let own = &self.carrier_shape(ty).homes;
-        if !own.is_empty() {
-            let named = out.split_off(from);
-            out.extend(named.into_iter().filter(|r| !own.contains(r)));
-        }
+        self.owns_homes() && self.carrier_shape(value).homes.iter().any(|h| h == r)
+    }
+    /// Whether the program declares a struct owning its home.
+    pub(super) fn owns_homes(&self) -> bool {
+        !self.owned.is_empty()
     }
     /// The fields of `s` that hold its home's owner (`syntax::owner_field`); none unless `s` is
     /// owned.

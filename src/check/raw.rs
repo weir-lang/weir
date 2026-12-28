@@ -717,8 +717,8 @@ impl<'p> Checker<'p> {
     fn region_store_origins(&self, ctx: &Ctx, flow: &Flow, r: &str) -> BTreeSet<usize> {
         match ctx.region_binder(r) {
             Some(id) => {
-                let mut o = flow.origins(id).clone();
-                o.insert(id);
+                let mut o = BTreeSet::from([id]);
+                ctx.region_gains(flow, r, &mut o);
                 o
             }
             _ => BTreeSet::new(),
@@ -739,7 +739,7 @@ impl<'p> Checker<'p> {
         if origins.is_empty() {
             return;
         }
-        match ctx.region_binder(r) {
+        match (ctx.region_binder(r)).filter(|&id| ctx.received_home(id).is_none()) {
             Some(id) => self.gain_origins(ctx, flow, id, origins, span),
             // Storage of a region no owner here holds outlives the call: it may keep only what
             // the arguments referred to, as a store through an `&mut` parameter may.

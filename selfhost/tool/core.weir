@@ -11,8 +11,8 @@ use tool::request::{Target};
 use tool::exit::{Exit};
 use tool::files::{Files, parent, read_text, unread};
 use tool::iface_ceiling::{ceilings};
-use tool::iface_check::{Member, imports, interfaces, members};
-use tool::iface_text::{Entry, Sort};
+use tool::iface_check::{Member, iface_of, imports, interfaces, members};
+use tool::iface_text::{Entry, Sort, stated};
 use tool::package::{site};
 use tool::reach::{reached};
 use token::{Token};
@@ -51,6 +51,7 @@ pub fn judged(l: &mut Loaded, lib: Bool) with Files, Toolchain, Alloc, Panic {
     let ms = members(l);
     // Only a package commits interfaces to hold the program's to.
     let es: Buf<Entry> = Buf::new();
+    unpublished(&mut *l, &ms);
     if ms.is_empty() { judge(&mut *l, lib) } else { es = publish(&mut *l, lib) };
     for e in &es {
         if e.sort is Sort::Handler && e.lines.lines().any(|x| x == b"may diverge") {
@@ -59,6 +60,25 @@ pub fn judged(l: &mut Loaded, lib: Bool) with Files, Toolchain, Alloc, Panic {
     };
     with_packages(&mut *l);
     committed(l, &ms, &es)
+}
+
+// Notes in the program of `l` which `pub` functions of the files `ms` their committed interfaces have no
+// entry of.
+fn unpublished(l: &mut Loaded, ms: &[Member]) with Files, Alloc, Panic {
+    let Some(core) = &mut l.core else { return };
+    let out: Buf<(String, String)> = Buf::new();
+    for m in ms {
+        let iface = iface_of(&m.path);
+        let Ok(text) = read_text(&iface) else { continue };
+        let has = stated(&text);
+        for i in &core.items {
+            let Item::Fn(d) = i else { continue };
+            if !d.public || !core.places.get(d.line).is_some_and(|p| p.file == m.file) { continue };
+            if has.iter().any(|e| e.name.as_bytes() == d.name.as_bytes()) { continue };
+            out.push((d.name.clone(), String::from_utf8_lossy(&iface)))
+        }
+    };
+    core.unpublished = Some(out)
 }
 
 // Adds what the graph of its packages breaks.

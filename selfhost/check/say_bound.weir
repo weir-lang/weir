@@ -3,7 +3,7 @@
 use std::buf::{Buf};
 use std::string::{String, joined};
 use ast;
-use ast::{BoundAttr, Edges, Kind, Mutability, Policy, Recv};
+use ast::{BoundAttr, BoundOptIn, Edges, Kind, Mutability, Policy, Recv};
 use check::conform::{halts_well};
 use check::cx::{Cx};
 use check::decl::{HandlerId};
@@ -641,6 +641,43 @@ fn is_default(cx: &Cx, f: &Follow, v: usize, n: Need) -> Bool with Panic {
     let (Unit_::Fn(g), What::Is(is)) = (f.units[v].is, n.is) else { return false };
     let Some(t) = cap_at(cx, f.caps_of(cx, v), n.of) else { return false };
     cx.prog.fun(g).public && is is Nature::Stays | Nature::Local && says(cx, t, true, is)
+}
+
+// Where unit `v` is a `pub` function with no entry in its interface yet, whose default for a parameter is
+// `n`: the parameter's place.
+pub fn unpublished(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Option<u32> with Alloc, Panic {
+    if is_declared(cx, f, v, n) || !is_default(cx, f, v, n) { return None };
+    let Unit_::Fn(g) = f.units[v].is else { return None };
+    let name = cx.prog.fun(g).name;
+    if !cx.prog.unpublished.iter().any(|u| u.0 == name) { return None };
+    Some(rows(&cx.prog.caps, cx.prog.fun(g).caps)[n.of].line)
+}
+
+// That the author of such a one may declare what its callers had while it was private.
+pub fn unsaid_yet(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Told with Alloc, Panic {
+    let (Unit_::Fn(g), What::Is(is)) = (f.units[v].is, n.is) else { return told("") };
+    let name = cx.prog.fun(g).name;
+    let iface = cx.prog.unpublished.iter().find(|u| u.0 == name).map(|u| u.1.clone()) ?? {
+        return told("")
+    };
+    let own = rows(&cx.prog.caps, cx.prog.fun(g).caps)[n.of];
+    let whole = show::cap_decl(cx, own) ?? return told("");
+    let had = show::cap_param(cx, own);
+    whole.bound.opt_in.push(
+        if is is Nature::Stays { BoundOptIn::Migrates } else { BoundOptIn::Cross },
+    );
+    // The region of an allocator that names none goes unsaid.
+    if whole.region.as_ref().is_some_and(|r| r.as_bytes() == b"_") { whole.region = None };
+    let declared = String::from_fmt(f"{In(&whole)}");
+    let out = told(
+        f"`{show::text(cx, name)}` is `pub` with no entry in `{iface}` yet, and its undeclared {need(cx, f, v, n)} takes the `pub` default, which its callers did not need while it was private: declare `{declared}`",
+    );
+    out.fix(
+        f"declare `{declared}` for `{had}`",
+        FixClass::Applicable,
+        Spot::At(own.line),
+        &declared,
+    )
 }
 
 // Whether the parameter's own bound says `n`.
