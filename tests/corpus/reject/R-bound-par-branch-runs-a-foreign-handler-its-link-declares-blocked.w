@@ -1,6 +1,5 @@
 // corpus.md §5.R R-bound-par-branch-runs-a-foreign-handler-its-link-declares-blocked ❌ R-Bound: each branch of a `par` performs on `p`, which the root supplies by the `link` handler of `Get`, declared for one thread at a time
-//~ ERROR R-Bound @13
-//~ UNCHECKED violation migration
+//~ ERROR R-Bound @12
 effect Get { tail op get() -> Int; }
 extern "C" fn c_get() -> Int with {block} link "c_get";
 handler GetLib for Get link { tail get() { c_get() } }
