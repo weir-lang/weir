@@ -1275,9 +1275,15 @@ fn unkept(cx: &mut Cx, s: &Nodes, l: LocalId, line: u32, of: &Buf<Origin>) with 
     let t = cx.local_of(l).ty;
     if cx.local_of(l).depth != 0 || !cx.has_mut(t) && positions(cx, t).list.is_empty() { return };
     let o = op_of(cx) ?? return;
+    let lent = if let Self_::State(h, _) = cx.here.self_ {
+        let h = cx.prog.handler(h);
+        h.fields.len != 0 && h.effect.is_some_and(|e| is_trait(cx, e.effect))
+    } else {
+        false
+    };
     for o_ in &s.reached(cx, of, ERROR) {
         // Its own state the caller would hold past what a clause writes there.
-        if o_.node is Node::Own && o_.own && !o_.deep {
+        if o_.node is Node::Own && o_.own && (!o_.deep || o_.exclusive) {
             tells(
                 Rule::Store,
                 line,
@@ -1287,8 +1293,14 @@ fn unkept(cx: &mut Cx, s: &Nodes, l: LocalId, line: u32, of: &Buf<Origin>) with 
             );
             return
         };
+        // A trait's op says by its row alone that it lends anything of its handler's (clause 7).
+        if o_.node is Node::Fields && o_.own && lent && !names_lender(cx, o) {
+            tells(Rule::HandOut, line, || say_escape::unlent(cx, false, true));
+            return
+        };
         let Node::Behind(p) = o_.node else { continue };
-        if p == l { continue };
+        // Of one struct, a borrow it came with may go where another of it leads.
+        if p == l && (cx.ty(t) is Ty::Borrow(_, _) || !o_.own) { continue };
         if !is_param(cx, Node::Local(p)) { continue };
         let i = param_at(cx, p);
         if i < o.params.count() && !rows(&cx.prog.params, o.params)[i].keep {
