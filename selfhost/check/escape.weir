@@ -283,6 +283,14 @@ fn past_handles(cx: &mut Cx, s: &Nodes, row: Row) -> Buf<Origin> with Alloc, Pan
                 let Behind(l) = a.node else { continue };
                 let m = cx.here.trace.lock_of(l) ?? continue;
                 past = past || !origin::handles_of(cx, m.mutex).is_empty()
+                    || s.of(Node::Val(m.mutex)).iter().any(
+                        // One that a capability of its caller's lends.
+                        |o| o.own && if let Inst(i) | State(i) = o.node {
+                            !is_installed(cx, i)
+                        } else {
+                            false
+                        },
+                    )
             };
             if past { return s.of(Node::Val(v)) }
         },
@@ -1495,7 +1503,7 @@ fn loose(cx: &mut Cx, t: TyId) -> Option<Option<Region>> with Alloc, Panic {
     let rs: Buf<Region> = Buf::new();
     cx.types.regions(t, &mut rs);
     for &r in &rs {
-        let bound = r is Region::Heap | Region::Home | Region::Ct
+        let bound = r is Region::Heap | Region::Home | Region::Ct | Region::Lost(_)
             || cx.locals.iter().any(|l| l.region == Some(r))
             || cx.caps.iter().any(|c| c.region == Some(r));
         if !bound { return Some(Some(r)) }
