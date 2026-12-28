@@ -15,7 +15,7 @@ use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{ExprId, Path, Type};
 use elab::lower::{expr, written};
-use elab::name::{ITER, LOCK, Name, SELF_PARAM, SELF_TY, WITH_LOCK};
+use elab::name::{ITER, ITERATOR, LOCK, Name, ORD, SELF_PARAM, SELF_TY, WITH_LOCK};
 use elab::naming;
 use elab::place::{bind_types};
 use elab::prog::{Declaring, Item, Op, Sort};
@@ -441,6 +441,14 @@ pub fn through(
     if !t.met && t.provided.is_some() && let Some(applies) = bridges(cx, t.of, t.this) {
         return bridged(cx, t, m, applies)
     };
+    let one = !t.met && t.provided.is_some() && m.args.count() == 1;
+    if one && cx.prog.effect(t.of).core == ITERATOR {
+        match cx.names.text(m.name) {
+            b"max" => { return pickless(cx, t, m, "larger") },
+            b"min" => { return pickless(cx, t, m, "smaller") },
+            _ => (),
+        }
+    };
     let n = call::receiver(cx, n, t.above, r);
     if let Some(f) = t.provided {
         return given(cx, t.of, f, t.this, Some(n), m.targs, m.args, want)
@@ -448,6 +456,24 @@ pub fn through(
     let o = cx.prog.own_op(t.of, m.name).expect("the trait requires it");
     let args = arguments(cx, t.of, t.this, m.targs);
     required(cx, t.of, o, args, None, Some(n), m.args, Some(m), want)
+}
+
+// Tells that `a.max(b)` or `a.min(b)` is no method of `a`: the larger of two values is `std::cmp`'s
+// function, of a type with `Ord`, and `Iterator`'s, the largest of its items, takes no argument.
+fn pickless(cx: &mut Cx, t: Through, m: hir::Method, of: Str) -> NodeId with Refusing {
+    let Some(Item::Effect(ord)) = cx.prog.item(ORD) else { cx.later("a trait of `std::cmp`") };
+    let (name, this) = (show::name(cx, m.name), shown(cx, t.this));
+    let text = if implements(cx, ord, t.this) {
+        String::from_fmt(
+            f"`{this}` has no method `{name}`; the {of} of two values is `std::cmp::{name}(a, b)`",
+        )
+    } else {
+        String::from_fmt(
+            f"`{this}` has no method `{name}`, and no `Ord`, by which `std::cmp::{name}(a, b)` would pick one",
+        )
+    };
+    cx.fault(Rule::Cap, method_at(cx, m), &text);
+    misused(cx, m.args)
 }
 
 // Whether `this`, which has not trait `e`, has an `iter()` whose result has it, as a range or a `Buf`

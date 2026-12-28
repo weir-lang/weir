@@ -159,6 +159,16 @@ pub fn vector_method(m: &str, mask: bool) -> Option<SimdOp> {
         .map(|&(_, _, op)| op)
 }
 
+/// The comparison by which `max` or `min` picks the lanes of an integer vector's result
+/// (`lower_lane_pick`); a float vector's are the float methods'.
+pub fn lane_pick(m: &str) -> Option<SimdOp> {
+    match m {
+        "max" => Some(SimdOp::Gt),
+        "min" => Some(SimdOp::Lt),
+        _ => None,
+    }
+}
+
 /// The built-in methods the surface finds on a receiver of the type named `head` (`Int`,
 /// `u8`…`isize`, `f32`, `f64`, `char`, `Simd`, `Mask`, `Option`, `Arena`, `Tracked`, `Pool`,
 /// `Str`, `[u8]`, `Atomic`, `Mutex`), from the tables `builtin_method` dispatches on: what a

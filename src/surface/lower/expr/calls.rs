@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use super::apply::{ITERATOR, LoweredRecv, iter_fix, written};
+use super::compare::ORD;
 use super::resolve::CANON_BOUND_DEPTH;
 use super::types::{Inst, MethodBuiltin, Shape};
 use super::{BodyLowerer, PlaceUse, RecvProbe, Seen, indexed_place};
@@ -2061,6 +2062,7 @@ impl BodyLowerer<'_> {
                 MethodBuiltin::Call(b) => {
                     self.lower_builtin_call(b, targs, None, &full, span, expected)
                 }
+                MethodBuiltin::Pick(op) => self.lower_lane_pick(op, &full, targs, span, expected),
                 MethodBuiltin::Buf => self.lower_buf_method(&full, mname, targs, span, expected),
                 MethodBuiltin::WithLock => {
                     let lock = self.perform_cap(LOCK, &[], span);
@@ -2213,8 +2215,8 @@ impl BodyLowerer<'_> {
                 self.err_fix(SRule::Cap, method.span, msg, fix);
                 return self.error_node(span);
             }
-            // The larger of two values is `std::cmp`'s function: `Iterator::max`, the largest of
-            // its items, takes no argument.
+            // The larger of two values is `std::cmp`'s function, of a type with `Ord`:
+            // `Iterator::max`, the largest of its items, takes no argument.
             if matches!(mname, "max" | "min")
                 && args.len() == 1
                 && p.trait_ == ITERATOR
@@ -2226,10 +2228,14 @@ impl BodyLowerer<'_> {
                     "max" => "larger",
                     _ => "smaller",
                 };
-                let msg = format!(
-                    "`{mname}` here is trait `Iterator`'s method, which `{}` does not implement; the {of} of two values of a type with `Ord` is `std::cmp::{mname}(a, b)`",
-                    fmt_ity(&self.infer.resolve(&self_ty)),
-                );
+                let rest = match self.trait_resolves(ORD, &self_ty, method.span) {
+                    true => format!("; the {of} of two values is `std::cmp::{mname}(a, b)`"),
+                    false => {
+                        format!(", and no `Ord`, by which `std::cmp::{mname}(a, b)` would pick one")
+                    }
+                };
+                let ty = fmt_ity(&self.infer.resolve(&self_ty));
+                let msg = format!("`{ty}` has no method `{mname}`{rest}");
                 self.err(SRule::Cap, method.span, msg);
                 let _ = self.lower_expr(&args[0], None);
                 return self.error_node(span);
