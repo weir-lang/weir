@@ -37,6 +37,7 @@ use check::par;
 use check::par::{race};
 use check::path::{Place, SELF, Step};
 use check::report::{Checking, Rule, Told};
+use check::row;
 use check::row::{By, Did, Follow, UnitRow, Unit_};
 use check::say_bound::{because};
 use check::say_canon;
@@ -1314,7 +1315,15 @@ impl Walk {
     fn names(&self, cx: &mut Cx, l: LocalId, out: &mut Buf<Access>) with Alloc, Panic {
         if !origin::is_local(l) { return };
         let t = cx.local_of(l).ty;
-        if cx.ty(t) is Ty::Fn(_) { return };
+        if cx.ty(t) is Ty::Fn(_) {
+            // A callback has what it captured, which its giver knows.
+            let of = row::callback(cx, l) ?? return;
+            if cx.here.trace.params.contains(&of) && cx.local_of(of).depth == 0 {
+                let of = access(Node::Behind(of), None, false, Doing::Names(l));
+                out.push(Access { via: Some(l), ..of })
+            };
+            return
+        };
         let copied = cx.is_copy(t);
         let writes = cx.has_mut(t);
         let by = Doing::Names(l);
@@ -1735,6 +1744,7 @@ impl Walk {
             },
             // A callback writes what its parameters are handles into (clause 22).
             Callee::Unseen(l) => {
+                self.names(cx, l, out);
                 let ts: Buf<TyId> = Buf::new();
                 if let Ty::Fn(f) = cx.ty(cx.local_of(l).ty) {
                     let ps = cx.types.fn_of(f).params;
@@ -2323,7 +2333,24 @@ impl Walk {
                 }
             };
             let t = cx.here.trace.val(v).0;
-            for &r in &handled(cx, t) {
+            let rs = handled(cx, t);
+            if cx.ty(t) is Ty::Fn(_) {
+                // Code has what its captures are handles into.
+                let own = if let Some(b) = cx.here.trace.code(v) {
+                    let bodies = cx.here.trace.ranges();
+                    depth(&bodies, bodies[b].0)
+                } else {
+                    cx.here.depth + 1
+                };
+                for &o in &self.s.reach(cx, Node::Val(v)) {
+                    let Local(l) = o.node else { continue };
+                    if o.ended.is_some() || own <= cx.local_of(l).depth { continue };
+                    rs.extend_from_slice(&handled(cx, cx.local_of(l).ty));
+                    // What it reads by itself is behind the parameter too.
+                    out.push(Access { via, ..access(o.node, o.first, false, Doing::None) })
+                }
+            };
+            for &r in &rs {
                 out.push(Access { via, ..access(Node::Region(r), None, false, Doing::None) })
             }
         }
