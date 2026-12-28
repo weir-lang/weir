@@ -1051,7 +1051,7 @@ last line `handoff: ok`, or `handoff: FAILED (<steps>)` with exit 1.
 The integrator's records of a round, mechanical so that no agent folds by hand (docs/agent/loop.md "Close"; docs/agent/rules.md 7, 15).
 A side file, `proposed-decisions-<Name>.md` at a stream's tree root, is: the line `# Proposed decisions: <Name> (round r<N>)`, the line `range: NNNN-NNNN` (the stream's numbers), `## Decisions` with the entries, then `## For the integrator`.
 An entry is one paragraph, `NNNN. *Title (files; cases).* Body.`, which may go on in lines indented by exactly two spaces (docs/process.md §7).
-`## For the integrator` holds free notes, then `### Backlog` (`- *Title* (decision NNNN): its smallest next step`), `### Known issues`, `### Facts dug for` and `### Rules that bit`, each `none.` when empty.
+`## For the integrator` holds free notes, then `### Backlog` (`- *Title* (decision NNNN): its smallest next step`), `### Known issues`, `### Facts dug for`, `### Rules that bit` and `### Warts met` (what the language or std made awkward to write), each `none.` when empty.
 
 - `next [n] [--tree <path>…] [--branch <name>…]` prints the next free decision number, or a free range of `n`, above docs/decisions.md, docs/decisions/ and every side file (its entries and its declared range) in this tree, the trees and the branches named.
 - `check <side-file>…` prints one line per defect and exits 1: the form above; numbers in the range, ascending, not in the log, proposed by one file; a hole title `scripts/metrics.py` counts (`is_hole`) and that names its finder; `**Closes:**` and `**Holes examined:**` lists that parse, right after the title; no instruction to the integrator inside an entry (rule 15).
