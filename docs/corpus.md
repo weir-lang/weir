@@ -539,6 +539,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-loan-callee-stores-past-a-mutex-payload** ❌ R-Loan: a callee handed `&m` stores its other argument behind the `&mut S` that the payload of `m` holds, so `s` holds the borrow of `t` after the call
 
+**R-loan-closure-with-a-loop-ends-its-own-capture** ❌ R-Loan: `twice` runs `c` again, and the loop in `c` ends the box that the `&mut` it came with points into
+
 **A-loan-kept-operand** ✅ value 9: R-loan-kept-operand's neighbours: a result that holds no loan of the operand ends none, and one that does ends none of another field, nor what is read before (decision 16735)
 
 **R-loan-kept-operand** ❌ R-Loan: `ro(&mut a)`, whose result keeps the operand's loan, takes it as `&a` would, ending the `&mut a` held beside it: in a literal, in a store, in a `let` (clause 16; decision 16735)
