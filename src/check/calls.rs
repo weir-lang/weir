@@ -2612,9 +2612,22 @@ impl<'p> Checker<'p> {
             // storage holds already it does not gain; storage that holds no `&mut` gains none
             // (`unseen_store`).
             if within && !closure && holds && handed.get(i).is_some_and(|s| !s.is_empty()) {
+                // Past a handle no code stores a borrow unseen (R-Store clause 2).
+                let at = self.holder_positions(t);
+                let in_place =
+                    (at.list.iter()).any(|p| p.kind == PosKind::Mut && p.handle.is_none());
                 for (x, _) in self.store_reach(ctx, flow, h) {
-                    if ctx.stored_into(x) {
-                        flow.record_stores(x, &BTreeSet::from([x]), span, false);
+                    if !ctx.stored_into(x) {
+                        continue;
+                    }
+                    flow.record_stores(x, &BTreeSet::from([x]), span, false);
+                    // A closure whose callee stores in what it captured is not handed on
+                    // (W-ClosureBorrow), as one that does so itself (`gain_origins`).
+                    if in_place
+                        && ctx.locals[x].captured
+                        && let Some(n) = &ctx.closure_stores
+                    {
+                        n.set(n.get() + 1);
                     }
                 }
             }

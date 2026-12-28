@@ -4158,7 +4158,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-closure-repoint-in-body** ✅ W-ClosureBorrow clause 8: the body itself re-points through an `&mut &mut Int`
 
-**R-closure-repoint-instance** ❌ R-Loan: a closure installs a handler given a capture re-pointed to `b` and a shared borrow of `b`
+**R-closure-repoint-instance** ❌ R-Loan, W-ClosureBorrow: a closure installs a handler given a capture re-pointed to `b` and a shared borrow of `b`, and is handed on though a callee may store in what it captured
 
 **R-closure-repoint-mutex** ❌ R-Loan: the `&mut` a captured mutex holds is re-pointed to `b` under its lock, and the closure writes through it under the lock while `s` borrows `b`
 
@@ -4172,7 +4172,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-closure-repoint-param-field-fact** ❌ R-EntryFact: as R-closure-repoint-fact, the place a field of a parameter's referent and the write under a lock
 
-**R-closure-repoint-race** ❌ R-Loan: as R-closure-repoint-instance, the shared borrow read by a task while the instance writes
+**R-closure-repoint-race** ❌ R-Loan, W-ClosureBorrow: as R-closure-repoint-instance, the shared borrow read by a task while the instance writes
 
 **R-closure-repoint-reborrow** ❌ R-Loan: as R-closure-repoint-write, the write through a reborrow taken before the shared borrow
 
