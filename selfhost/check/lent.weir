@@ -1615,14 +1615,6 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
             let d = r.dep(What::Behind(number(k)));
             there.union_with(&r.u.live(d));
         };
-        // One borrow that a struct came with, stored where another of it leads.
-        let own = r.u.stands.iter().position(|s| s.of == l && s.first);
-        if !(cx.ty(t) is Ty::Borrow(_, _)) && let Some(k) = own {
-            if there.contains(r.dep(What::Behind(number(k)))) {
-                let i = number(param_at(cx, l));
-                if !r.u.gained.contains(&(i, i)) { r.u.gained.push((i, i)) }
-            }
-        };
         for d in &r.u.reach(&there) {
             let of = match r.u.web.what(d) {
                 Slot(x) => LocalId(x),
@@ -1809,7 +1801,12 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
                 for h in &r.u.of(d) {
                     if h.end == LIVE || own.contains(h) { continue };
                     let by = r.u.web.end_of(h.end);
-                    if by.how is How::Written && by.row != e.row { own.push(*h) }
+                    if !(by.how is How::Written) || by.row == e.row { continue };
+                    let stays = place.is_none();
+                    if let Some((_, beside)) = &place {
+                        for &u in beside { stays = stays || r.u.may_hold(cx, Some(u), h.of) }
+                    };
+                    if stays { own.push(*h) }
                 }
             }
         };
