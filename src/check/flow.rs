@@ -731,6 +731,7 @@ impl HeadState {
                     behind,
                     path,
                     via,
+                    past,
                     may,
                     below,
                     what,
@@ -746,6 +747,12 @@ impl HeadState {
                     behind: outer(behind),
                     path: path.clone(),
                     via: outer(via),
+                    past: (past.iter())
+                        .map(|s| Spot {
+                            base: outer(&s.base),
+                            path: s.path.clone(),
+                        })
+                        .collect(),
                     may: (may.iter())
                         .filter(|&(&(g, by), _)| g < n0 && by < n0)
                         .map(|(&way, s)| {
@@ -1263,14 +1270,6 @@ impl Flow {
         for &o in origins {
             self.stores.entry((holder, o)).or_insert(span);
         }
-    }
-    /// Where a store into `h` made it depend on itself (R-Escape clause 4: `s.b = &s.a`, `s.p =
-    /// &(*s.w).x`), if one did. A node that is its own origin by construction, a received
-    /// stand-in of a recursive type or a closure's capture (`check_closure`), is not one.
-    pub(super) fn self_store(&self, h: usize) -> Option<Span> {
-        (self.origins(h).contains(&h))
-            .then(|| self.stores.get(&(h, h)).copied())
-            .flatten()
     }
     /// Where `holder` came to borrow `origin`, directly or through what it borrows.
     pub(super) fn store_site(&self, holder: usize, origin: usize) -> Option<Span> {
@@ -1993,6 +1992,12 @@ impl NodeFacts {
                         base: set(&loan.base),
                         behind: set(&loan.behind),
                         via: set(&loan.via),
+                        past: (loan.past.iter())
+                            .map(|s| Spot {
+                                base: set(&s.base),
+                                path: s.path.clone(),
+                            })
+                            .collect(),
                         below: (loan.below.iter())
                             .filter_map(|b| {
                                 Some(super::loanstate::Below {

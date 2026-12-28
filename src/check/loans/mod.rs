@@ -10,6 +10,7 @@
 mod report;
 mod writes;
 
+use super::expr::Asked;
 use super::loanstate::*;
 use super::path::is_elements;
 use super::*;
@@ -314,6 +315,7 @@ impl Checker<'_> {
             behind: BTreeSet::new(),
             path: lp.path.clone(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: lp.below.clone(),
             what: what.clone(),
@@ -425,12 +427,18 @@ impl Checker<'_> {
         // A method call's borrow of its receiver, which the text writes without an `&`, is
         // named by the call (`Receiver`).
         let recv = self.receivers.get(&e.id).copied();
+        // What one holder holds beside the `&mut` it goes through is no way to it: a write
+        // goes through exclusive loans only.
+        let through: Vec<usize> = (lp.through.iter().copied())
+            .filter(|&x| x != l && (!excl || ctx.nodes.loans.get(&x).is_none_or(|v| v.excl)))
+            .collect();
         let loan = ctx.nodes.loans.entry(l).or_insert_with(|| Loan {
             excl,
             base: BTreeSet::new(),
             behind: BTreeSet::new(),
             path: lp.path.clone(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: lp.below.clone(),
             what: site.name(),
@@ -446,10 +454,15 @@ impl Checker<'_> {
         join_into(&mut loan.path, &lp.path);
         // A loan does not refine itself, or it would never be its holder's own (`target_of`)
         // and its place would drop out of a write's.
-        loan.via
-            .extend(lp.through.iter().copied().filter(|&x| x != l));
+        loan.via.extend(through);
         loan.also_below(&lp.below);
         loan.lend_instead(&lp);
+        for s in self.passed_muts(ctx, flow, &site) {
+            let past = &mut ctx.nodes.loans.get_mut(&l).expect("a loan just taken").past;
+            if !past.contains(&s) {
+                past.push(s);
+            }
+        }
         lp.below.extend(cursor);
         // R-Loan clause 14 [from Rust: E0502, `&mut w` or `&w` beside a borrow through `*w`]:
         // a loan lends too what the `&mut`s held at its place point to, so it ends the loans
@@ -536,6 +549,227 @@ impl Checker<'_> {
             }
         }
         l
+    }
+
+    /// The places of the `&mut`s borrow `site` goes through (`Loan::past`).
+    fn passed_muts(&self, ctx: &Ctx, flow: &Flow, site: &LoanSite<'_>) -> Vec<Spot> {
+        let (mut at, mut out) = (None, Vec::new());
+        let mut pass = |b: &Expr| {
+            let holds = (self.pure_place(ctx, b))
+                .is_some_and(|p| matches!(&*p.ty, Ty::Borrow(Mutability::Mut, ..)));
+            if let Some(lp) = holds.then(|| self.loan_place(ctx, flow, b)).flatten() {
+                out.push(Spot {
+                    base: lp.base,
+                    path: lp.path,
+                });
+            }
+        };
+        match site {
+            LoanSite::Borrow(_, p) => at = Some(*p),
+            LoanSite::Copy(_, c) => {
+                pass(c);
+                at = Some(*c);
+            }
+            LoanSite::Result(_) | LoanSite::Binder(_) => {}
+        }
+        while let Some(p) = at {
+            at = match &p.kind {
+                ExprKind::Deref(b, _) | ExprKind::Field(b, _) | ExprKind::ReflectField(b, _) => {
+                    pass(b);
+                    Some(b)
+                }
+                _ => None,
+            };
+        }
+        out
+    }
+
+    /// R-Loan clause 32: what one storage reaches, through its parts and the `&mut`s it holds,
+    /// holds no exclusive loan of a place beside a live borrow taken through an `&mut` that place
+    /// holds: code handed the storage writes by the one what the other borrows, and nothing says
+    /// which part a write goes by. Asked of a value being made (`into` is `None`; `what` names
+    /// it), whose `gained` are its parts' origins, and of storage `into` gains `gained`, but for
+    /// the `&mut`s the store replaces (`at.cur = &mut (*at.cur).next`) and what the code storing
+    /// it is `asked` of itself.
+    /// Answers what it refuses, none where it reports nothing: a value made of this one is not
+    /// asked of those loans again, and storage does not gain them.
+    pub(super) fn held_beside(
+        &mut self,
+        (ctx, flow): (&Ctx, &Flow),
+        (into, asked): (Option<usize>, Asked<'_>),
+        gained: &BTreeSet<usize>,
+        what: impl FnOnce() -> String,
+        span: Span,
+    ) -> BTreeSet<usize> {
+        let loans = &ctx.nodes.loans;
+        if (loans.values()).all(|l| l.past.is_empty() && (l.excl || l.behind.is_empty())) {
+            return BTreeSet::new();
+        }
+        let above = |l: usize| {
+            let (mut seen, mut work) = (BTreeSet::from([l]), vec![l]);
+            while let Some(l) = work.pop() {
+                let via = loans.get(&l).into_iter().flat_map(|loan| &loan.via);
+                work.extend(via.copied().filter(|&v| seen.insert(v)));
+            }
+            seen
+        };
+        let taken = |of: &BTreeSet<usize>| -> BTreeSet<usize> {
+            (of.iter().copied())
+                .filter(|l| loans.get(l).is_some_and(|loan| loan.repoint.is_none()))
+                .collect()
+        };
+        // A shared loan of a place holding `&mut`s freezes what they point to: what holds it may
+        // borrow through them (`get(&s.w)`). One past a handle is a shared borrow (W-Type clause
+        // 15).
+        let tps = self.scope.tparams.tps();
+        let writes = |x: &usize| (ctx.stood_ty(*x)).is_none_or(|t| self.idx.owned_mut_with(t, tps));
+        let past = |of: &BTreeSet<usize>| -> Vec<Spot> {
+            (of.iter().filter_map(|l| loans.get(l)))
+                .flat_map(|loan| {
+                    let itself =
+                        !loan.excl && !loan.behind.is_empty() && loan.base.iter().any(writes);
+                    (loan.past.iter().cloned()).chain(itself.then(|| loan.spot()))
+                })
+                .collect()
+        };
+        // Of the locals a value depends on, it reaches those a loan held on the way lends, one
+        // another there was taken through being that one's origin alone (`q = &mut *(*x).r`
+        // reaches no `*x`).
+        let behind = |from: BTreeSet<usize>| {
+            let mut reached = self.mut_reach(ctx, flow, from.clone(), Grain::Nodes);
+            let lent: BTreeSet<usize> = (reached.iter())
+                .flat_map(|&x| {
+                    let own = Vec::from_iter(taken(flow.origins(x)));
+                    ctx.top_loans(&own).collect::<Vec<usize>>()
+                })
+                .flat_map(|l| loans[&l].base.iter().chain(&loans[&l].behind))
+                .copied()
+                .collect();
+            reached.retain(|x| {
+                let local = matches!(ctx.locals[*x].kind, LocalKind::Var(_));
+                !local || from.contains(x) || lent.contains(x)
+            });
+            reached
+        };
+        let replaced = |s: &Spot| {
+            (asked.written.iter())
+                .any(|w| w.base.len() == 1 && w.base == s.base && s.path.starts_with(&w.path))
+        };
+        // An element lies in what lends it.
+        let lies_in = |s: &Spot, reached: &BTreeSet<usize>| {
+            let (mut seen, mut work) = (s.base.clone(), Vec::from_iter(s.base.iter().copied()));
+            while let Some(x) = work.pop() {
+                let of = ctx.nodes.elements.get(&x).into_iter().flat_map(|r| &r.of);
+                work.extend(of.copied().filter(|&o| seen.insert(o)));
+            }
+            !seen.is_disjoint(reached)
+        };
+        let mut gained = taken(gained);
+        gained.retain(|l| asked.told.is_none_or(|told| !told.contains(l)));
+        // Most stores bring neither a borrow taken through an `&mut` nor one of a place holding
+        // some: only then is any reach walked.
+        let passed: Vec<(usize, Vec<Spot>)> = (gained.iter())
+            .map(|&y| (y, past(&above(y))))
+            .filter_map(|(y, mut past)| {
+                past.retain(|s| !replaced(s));
+                (!past.is_empty()).then_some((y, past))
+            })
+            .collect();
+        // One of a place that holds an `&mut` itself, whatever lies beside it (`&mut s.seen`).
+        let holds = |x: &usize, path: &[Step]| {
+            let at = ctx.stood_ty(*x).and_then(|t| self.ty_at_path(t, path));
+            writes(x) && at.is_none_or(|t| self.idx.owned_mut_with(&t, tps))
+        };
+        let excl: Vec<usize> = (gained.iter().copied())
+            .filter(|x| {
+                let loan = &loans[x];
+                loan.excl && loan.base.iter().any(|b| holds(b, &loan.path))
+            })
+            .collect();
+        if passed.is_empty() && excl.is_empty() {
+            return BTreeSet::new();
+        }
+        // Storage that gains, with each that reaches it.
+        let holders: Vec<(usize, BTreeSet<usize>)> = match into {
+            Some(h) => (0..ctx.locals.len())
+                .filter(|&x| x == h || !flow.origins(x).is_empty() && self.holds_mut(ctx, flow, x))
+                .map(|x| (x, behind(BTreeSet::from([x]))))
+                .filter(|(_, reached)| reached.contains(&h))
+                .collect(),
+            None => Vec::new(),
+        };
+        let through = passed.iter().find_map(|(y, past)| {
+            let holder = holders.iter().find(|(h, reached)| {
+                // A pointer that is all its holder holds is beside nothing (`first(j, d)`).
+                let pointer = matches!(ctx.locals[*h].ty(), Ty::Borrow(..));
+                let alone =
+                    |s: &Spot| pointer && s.path.is_empty() && s.base == BTreeSet::from([*h]);
+                (past.iter()).any(|s| !alone(s) && lies_in(s, reached))
+            })?;
+            Some((holder.0, *y))
+        });
+        let mut beside: BTreeSet<usize> = gained.clone();
+        for (_, reached) in &holders {
+            beside.extend(reached.iter().flat_map(|&x| taken(flow.origins(x))));
+        }
+        let meets = |&x: &usize| {
+            let (loan, own) = (&loans[&x], above(x));
+            let mut reached = behind(loan.base.clone());
+            reached.retain(|n| !loan.base.contains(n));
+            let mut by = beside.clone();
+            by.extend(reached.iter().flat_map(|&n| taken(flow.origins(n))));
+            by.into_iter().find(|&y| {
+                let up = above(y);
+                let up: BTreeSet<usize> = up.difference(&own).copied().collect();
+                !above(y).contains(&x)
+                    && past(&up).into_iter().any(|s| {
+                        let at = LoanPlace {
+                            base: s.base.clone(),
+                            path: s.path.clone(),
+                            ..LoanPlace::default()
+                        };
+                        // In one storage the paths say whether the two meet (`(&e.key, &mut e.value)`).
+                        match s.base.is_disjoint(&loan.base) {
+                            true => lies_in(&s, &reached) || self.places_meet(ctx, flow, loan, &at),
+                            false => self.places_meet(ctx, flow, loan, &at),
+                        }
+                    })
+            })
+        };
+        let met: BTreeMap<usize, usize> = (excl.iter())
+            .filter_map(|x| Some((*x, meets(x)?)))
+            .collect();
+        let note = |span, msg: &str| Note {
+            span,
+            msg: msg.to_string(),
+            surface: None,
+        };
+        let (msg, notes) = if let Some((x, y)) = met.first_key_value() {
+            let (x, y) = (&loans[x], &loans[y]);
+            let msg = format!(
+                "{} holds `{}` beside `{}`, which borrows what that `&mut` reaches too: keep the two apart (an index in place of the borrow, or the borrow in a local), and borrow through the `&mut` where the borrow is needed",
+                what(),
+                x.what,
+                y.what
+            );
+            let notes = vec![
+                note(x.span, "the `&mut` borrow is taken here"),
+                note(y.span, "and the other here"),
+            ];
+            (msg, notes)
+        } else if let Some((h, l)) = through {
+            let y = &loans[&l];
+            let msg = format!(
+                "`{}` comes to hold `{}`, borrowed through an `&mut` it reaches itself: keep the two apart (an index in place of the borrow, or the borrow in a local), and borrow through the `&mut` where the borrow is needed",
+                ctx.locals[h].label(),
+                y.what
+            );
+            (msg, vec![note(y.span, "the borrow is taken here")])
+        } else {
+            return BTreeSet::new();
+        };
+        self.err_noted(Rule::Loan, span, msg, notes);
+        (met.into_keys()).chain(through.map(|(_, l)| l)).collect()
     }
 
     /// R-Loan clause 14: a loan of place `lp` lends too what the `&mut`s held there point to, so
@@ -644,6 +878,7 @@ impl Checker<'_> {
             behind: BTreeSet::new(),
             path: tp.path.clone(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: tp.below.clone(),
             what: what.clone(),
@@ -736,7 +971,7 @@ impl Checker<'_> {
         keep.extend(ctx.two_phase_loans());
         let given = instead(lp);
         let ended: Vec<(usize, Option<usize>)> = (flow.origins.held_loans())
-            .filter(|&x| !keep.contains(&x) || x != l && self.holds_own_part(ctx, flow, x, lp))
+            .filter(|&x| !keep.contains(&x))
             .filter_map(|x| {
                 let ln = ctx
                     .nodes
@@ -935,6 +1170,11 @@ impl Checker<'_> {
         if behind.is_empty() {
             return None;
         }
+        // The copy's `&mut`s are those the holder copied still holds.
+        let from = Spot {
+            base: lp.base.clone(),
+            path: lp.path.clone(),
+        };
         let mut through = lp.through;
         through.extend(
             (lp.base.iter())
@@ -950,6 +1190,7 @@ impl Checker<'_> {
             behind: BTreeSet::new(),
             path: Vec::new(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: Vec::new(),
             what: site.name(),
@@ -961,6 +1202,9 @@ impl Checker<'_> {
         });
         loan.base.extend(behind.iter().copied());
         loan.via.extend(through.iter().copied().filter(|&x| x != l));
+        if !loan.past.contains(&from) {
+            loan.past.push(from);
+        }
         let lp = LoanPlace {
             base: behind,
             may: ctx.given_whole(&through),
@@ -1114,7 +1358,11 @@ impl Checker<'_> {
         let own_name = (several || srcs.iter().any(|s| ctx.nodes.loans[s].excl != excl))
             .then(|| result_text(e));
         for (&of, behind) in srcs.iter().zip(behinds) {
+            // The callee may have borrowed through the `&mut`s held where the loan lends.
+            let past = (!behind.is_empty()).then(|| ctx.nodes.loans[&of].spot());
             ctx.refining_loan((l, of), path.clone());
+            let loan = ctx.nodes.loans.get_mut(&l).expect("a loan just taken");
+            loan.past.extend(past.filter(|s| !loan.past.contains(s)));
             ctx.lends_behind(flow, (l, of), behind);
             ctx.nodes.loans.get_mut(&l).expect("a loan just taken").excl = excl;
         }
@@ -1125,6 +1373,7 @@ impl Checker<'_> {
                 behind: BTreeSet::new(),
                 path: path.clone(),
                 via: BTreeSet::new(),
+                past: Vec::new(),
                 may: BTreeMap::new(),
                 below: Vec::new(),
                 what: result_text(e),
@@ -1412,46 +1661,6 @@ impl Checker<'_> {
         ctx.nodes.loan_ends.insert(l, end);
     }
 
-    /// Whether loan `l`, which a use of place `lp` goes through or hands on, is one of a part of
-    /// `lp` that `lp`'s own storage holds (`h.m = &mut h.n`, then `h` used whole). The use reaches
-    /// that part beside the loan as well as through it, so it ends the loan as one held anywhere
-    /// else (R-Loan clause 15, decision 16297).
-    fn holds_own_part(&self, ctx: &Ctx, flow: &Flow, l: usize, lp: &LoanPlace) -> bool {
-        let Some(loan) = ctx.nodes.loans.get(&l) else {
-            return false;
-        };
-        // Through a pointer to one of several places the use may go by `l` alone.
-        if lp.lent_by.contains(&l) || !self.places_meet(ctx, flow, loan, lp) {
-            return false;
-        }
-        // Whether it lends a part of `lp` in storage `x`: a loan of all of it is the pointer it
-        // is reached by (`g.h` of `g`). Elements it lends are a part of what holds them.
-        let ranges = loan.base.iter().flat_map(|&x| ctx.element_ancestors(x));
-        let held_in: BTreeSet<usize> = ranges
-            .flat_map(|e| {
-                let r = &ctx.nodes.elements[&e];
-                let at = r.at.iter().flat_map(|s| s.base.iter());
-                r.of.iter().chain(at).copied().collect::<Vec<usize>>()
-            })
-            .collect();
-        let part = |x: &usize| match loan.base.contains(x) {
-            true => !lp.path.starts_with(&loan.path),
-            false => held_in.contains(x),
-        };
-        // The storage it lends from holds it: other storage may be reached through `l` alone
-        // (`h.m = &mut k.n`, then `h` used).
-        (lp.base.iter()).any(|&x| {
-            part(&x) && {
-                let held = flow.reach(flow.origins(x));
-                held.contains(&l) && {
-                    // One a held loan was only taken through is not held by it.
-                    let others: Vec<usize> = held.into_iter().filter(|&o| o != l).collect();
-                    !ctx.gone_past(&others).contains(&l)
-                }
-            }
-        })
-    }
-
     /// The loans `end_loans(lp, keep)` ends in `flow`. One ended with nothing holding it ends
     /// nothing anyone can see. The write lands on `lp`'s storage but what only the shared
     /// loans it is reached through lend (`frozen_storage`), or where the `&mut` it goes through
@@ -1495,7 +1704,7 @@ impl Checker<'_> {
         // Only a loan some local holds can end: walk those, not every loan made so far, by
         // the index of the nodes held that may be loans, not every holder's set.
         let held: Vec<usize> = (flow.origins.held_loans())
-            .filter(|&l| !keep.contains(&l) || self.holds_own_part(ctx, flow, l, lp))
+            .filter(|&l| !keep.contains(&l))
             .filter(|l| (ctx.nodes.loans.get(l)).is_some_and(|loan| loan.repoint.is_none()))
             .collect();
         // Where it may lie instead, each asked what its own place is.
@@ -2343,6 +2552,7 @@ impl Ctx {
             behind: BTreeSet::new(),
             path: path.clone(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: lies_below.clone(),
             what: src.what,

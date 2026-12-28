@@ -18,6 +18,7 @@ use check::decl::{ALL, Lends, Shape, TParam};
 use check::excl::{param_at};
 use check::gain::{Gain, gaining, lends_any, names_lender};
 use check::holds::{borrowed, lies, pointees, positions};
+use check::into;
 use check::into::{holds_shape};
 use check::origin;
 use check::origin::{Act, Answer, Called, Callee, Covers, InstId, Loan, NONE, NodeId, Row, ValId};
@@ -1029,7 +1030,21 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
                 if kept { gives(cx, s, Node::Val(k), Node::Val(v), line) }
             }
         },
-        Answers(v, vs, how) => answers(cx, s, v, &listed(cx, vs), how, line),
+        Answers(v, vs, how) => {
+            answers(cx, s, v, &listed(cx, vs), how, line);
+            if v == NONE || !cx.here.trace.borrows(v) { return };
+            // An owner handed over ends with the call, and what came out of its region may borrow that.
+            for &k in &listed(cx, vs) {
+                let t = cx.here.trace.val(k).0;
+                if cx.ty(t) is Ty::Borrow(_, _) { continue };
+                for &r in &own_regions(cx, t) {
+                    let to = Node::Region(r);
+                    if !s.of(to).iter().any(|o| o.node == to && o.own) { continue };
+                    let o = Origin { own: true, ended: Some(at), ..whole(to, ERROR, line) };
+                    s.holds(Node::Val(v), o);
+                }
+            }
+        },
         Inner(v, vs) => {
             if v == NONE || !cx.here.trace.borrows(v) { return };
             for &k in &listed(cx, vs) {
@@ -1132,7 +1147,7 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
             let (to, _) = lands(cx, s, p);
             for &a in &to { s.stales(a, node_of(p.root)) }
         },
-        Finishes(_) | Lingers(_, _) | Crosses(_) | Panics(_) => (),
+        Finishes(_) | Lingers(_, _) | Crosses(_) | Panics(_) | Act::Returns(_, _) => (),
         Given(i, j) => {
             s.clears(Node::Inst(i));
             s.clears(Node::State(i));
@@ -1494,7 +1509,7 @@ fn behind(cx: &mut Cx, s: &mut Nodes, v: ValId, p: Place, line: u32) with Alloc,
     let first = rows(&cx.here.trace.steps, p.steps).iter().find(|s| *s is Step::Handle(_));
     // What lies in a region goes with its owner, which no type of what is borrowed there names.
     if let Some(&Step::Handle(h)) = first && let Ref(r, _) | Gen(r, _) = cx.ty(h) {
-        s.holds(Node::Val(v), whole(Node::Region(r), ERROR, line));
+        s.holds(Node::Val(v), Origin { own: true, ..whole(Node::Region(r), ERROR, line) });
     };
     if let Some(&Step::Handle(h)) = first && cx.ty(h) is Ty::Rc(_, _, _) && p.root != SELF {
         for a in &lands(cx, s, p).0 {
@@ -1517,7 +1532,16 @@ fn out_of(cx: &mut Cx, s: &mut Nodes, v: ValId, p: Place, line: u32) with Alloc,
     let of = s.reach(cx, node_of(p.root));
     of.retain(|o| !(o.node is Node::Region(_)));
     for o in &mut of { o.exclusive = false };
-    given(cx, s, v, &of, line)
+    given(cx, s, v, &of, line);
+    // Unless a borrow of it was stored there.
+    if let Some(h) = p.handle && let Ref(r, _) | Gen(r, _) = cx.ty(h) {
+        let at = Node::Region(r);
+        for o in &s.of(at) {
+            if o.node != at || !o.own { continue };
+            s.holds(Node::Val(v), Origin { own: true, ..whole(at, ERROR, line) });
+            break
+        }
+    }
 }
 
 fn reads(cx: &mut Cx, s: &mut Nodes, v: ValId, p: Place, line: u32) with Alloc, Panic {
@@ -1672,6 +1696,10 @@ fn unlocks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with All
     let of = s.of(Node::Val(v));
     of.retain(|m| m.own && !(m.node is Node::Inst(_)));
     of.retain(|m| is_bound(cx, m.node));
+    // Of what a struct that the borrow was in holds beside it, none is the mutex.
+    if let Some(t) = into::referent(cx, cx.here.trace.val(v).0) {
+        of.retain(|m| m.ty == ERROR || may_lie(cx, t, m.ty))
+    };
     for &o in &s.of(Node::Behind(l)) {
         if of.iter().any(|m| m.node == o.node) { continue };
         for m in &of {
@@ -2009,9 +2037,9 @@ fn gains(cx: &mut Cx, s: &mut Nodes, gained: &Buf<Gain>) with Alloc, Panic {
             cx.here.trace.elides.push(g.line)
         };
         // What no owner here holds is judged, and holds nothing (clause 3).
-        if !is_bound(cx, g.to) { continue };
+        let bound = is_bound(cx, g.to);
         for &o in &g.of {
-            if g.takes(cx, o) {
+            if (bound || o.own && o.node == g.to) && g.takes(cx, o) {
                 s.holds(g.to, Origin { line: g.line, ..o });
             }
         }
