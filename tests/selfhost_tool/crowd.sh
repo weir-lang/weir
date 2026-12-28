@@ -13,6 +13,16 @@ effect Right {
     fn note(n: Int);
 }
 
+effect Ask {
+    linear fn ask() -> Int;
+}
+
+handler Says(n: Int) for Ask {
+    fn ask() cont k {
+        resume k(self.n)
+    }
+}
+
 handler Lefts(mut last: Int) for Left with Stdout {
     fn note(n) {
         self.last = n;
@@ -51,6 +61,19 @@ struct B {
     r: R,
 }
 
+// Its glue goes on to `next` past the block, in code that is of no expression.
+struct Chain {
+    n: Int,
+    next: Option<Box<Chain>>,
+} drop with Left {
+    Left.note(self.n)
+}
+
+#[inline(never)]
+fn drops_chain(n: Int) with Alloc, Left {
+    let _chain = Chain { n, next: Some(Box::new(Chain { n: 9, next: None })) };
+}
+
 #[inline(never)]
 fn same(n: Int) -> Int {
     n
@@ -67,12 +90,6 @@ fn drops_a(n: Int) with Alloc, Left, Right {
 fn drops_b(n: Int) with Alloc, Left, Right {
     let _b = B { next: None, r: R { n } };
 }
-
-fn sum_of(xs: &[u32]) -> u32 {
-    let sum = 0u32;
-    for &x in xs { sum = sum +% x *% x };
-    sum
-}
 W
 k=0
 while [ $k -lt 100 ]; do
@@ -83,13 +100,14 @@ fn near_$k(n: Int) -> Int {
     n *% $((k + 3)) ^ $k
 }
 W
-    # What boxes a closure is left by a thread that lowers apart, halfway, for the one that knows the program.
+    # What installs a handler that resumes, or boxes a closure, is left halfway by a thread that lowers apart,
+    # for the one that knows the program.
     if [ $((k % 7)) = 3 ]; then
         cat <<W
 
 #[inline(never)]
 fn far_$k(n: Int) -> Int with Alloc, Free {
-    let m = near_$k(n);
+    let m = with Says(n) { near_$k(ask()) };
     let add: Box<dyn Fn(Int) -> Int> = Box::new(|x| x +% m);
     add($k)
 }
@@ -99,9 +117,13 @@ W
 
 #[inline(never)]
 fn far_$k(n: Int) -> Int {
-    let xs = [n.wrap::<u32>(); 40];
-    xs[$((k % 40))] = 0;
-    if near_$k(n) == 1 { 0 } else { sum_of(&xs[..]).wrap::<Int>() }
+    let sum = 0;
+    let left = near_$k(n) & 15;
+    while 0 < left {
+        sum = sum *% 3 ^ left;
+        left = left -% 1
+    };
+    sum
 }
 W
     fi
@@ -112,12 +134,16 @@ echo 'fn main() with Alloc, Stdout {'
 echo '    with Lefts(0);'
 echo '    with Rights(0);'
 echo '    let sum = 0;'
-echo '    drops_a(1);'
-echo '    drops_b(2);'
+echo '    // Not one number, which would be all there is of a function asked for once.'
+echo '    for n in 1..3 {'
+echo '        drops_a(n);'
+echo '        drops_b(n);'
+echo '        drops_chain(n);'
 k=0
 while [ $k -lt 100 ]; do
-    echo "    sum = sum +% far_$k($k);"
+    echo "        sum = sum +% far_$k(n);"
     k=$((k + 1))
 done
+echo '    };'
 echo '    println(f"{sum}")'
 echo '}'
