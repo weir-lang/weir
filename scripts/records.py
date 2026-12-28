@@ -50,8 +50,8 @@ INSTRUCTION = re.compile(r"\b(?:please|for the integrator|integrator(?:'s)? (?:s
 PLACEHOLDER = re.compile(r"PLACEHOLDER\(|\b[A-Z][A-Z-]*[A-Z] PLACEHOLDER\b")
 # The contract's subsections of `## For the integrator`, by the words their headings start with.
 KINDS = [("backlog", "Backlog"), ("known", "Known issues"), ("fact", "Facts dug for"),
-         ("rule", "Rules that bit"), ("retrospective", "Retrospective")]
-REQUIRED = ["backlog", "known", "fact", "rule"]
+         ("rule", "Rules that bit"), ("wart", "Warts met"), ("retrospective", "Retrospective")]
+REQUIRED = ["backlog", "known", "fact", "rule", "wart"]
 # A subsection of `## For the integrator`: `### Name` (the contract's form), or a line alone that names one
 # of KINDS, `**Backlog**`, `**Known issues.**` or `Facts dug for:` (read by fold, accepted by check).
 SUBHEAD = re.compile(r"#{3,4} (.+?)|\*\*([^*]{3,40}?)[.:]?\*\*:?|([A-Z][\w ']{2,30}):")
