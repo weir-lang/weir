@@ -364,8 +364,8 @@ pub(super) struct InstSummary {
     pub(super) moves: BTreeSet<usize>,
     /// Parameters, by index, that may be written through, each with the parameters whose
     /// storage what it points to may borrow where the body leaves, itself where the body stores
-    /// in one part of what it brings a borrow of another: a call stores no other argument there
-    /// (R-Store clause 4). One not of a plain type (`Index::plain_through_shared`) has every
+    /// in one part of what it brings a borrow of another (R-Store clause 18): a call stores no
+    /// other argument there (clause 4). One not of a plain type (`Index::plain_through_shared`) has every
     /// other. One absent may come to hold anything, as every one of a summary read from an
     /// interface may.
     pub(super) gains: BTreeMap<usize, BTreeSet<usize>>,

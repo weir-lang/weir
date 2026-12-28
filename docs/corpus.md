@@ -7795,6 +7795,10 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-loan-value-holds-both** ❌ R-Loan clause 32: one value holds `&mut w`, `w` an `&mut`, beside a borrow taken through `w`: `take` writes by the one what the other freezes
 
+**R-loan-value-slot-and-borrow** ❌ R-Loan clause 32 × R-Store clause 18: one argument brings a slot and the borrow a callee stores there, so the caller's slot gains it
+
+**A-loan-value-slot-and-borrow-read** ✅ R-Loan clause 32 × R-Store clause 18: R-loan-value-slot-and-borrow's neighbours: a callee, or a lock's body, that reads both parts, writes past them or stores a borrow of its own; and a counter beside the borrow, which holds no `&mut`
+
 **A-loop-reinit-borrow** ✅ R-Escape
 
 **R-loop-reinit-generation-block** ❌ R-Escape, R-Loan

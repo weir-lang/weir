@@ -3352,9 +3352,9 @@ impl<'p> Checker<'p> {
 pub(super) struct Again<'a> {
     pub(super) holders: &'a BTreeSet<usize>,
     pub(super) origins: &'a BTreeSet<usize>,
-    /// Handed by a value of several pointers, of which one's storage may gain what another
-    /// brings: each storage is asked what it holds or lends itself.
-    pub(super) each: bool,
+    /// What the callee may store in one storage the value reaches out of another: each is asked
+    /// what it holds or lends itself.
+    pub(super) within: &'a BTreeSet<usize>,
 }
 
 /// What a store that gives storage a loan is asked of (`Checker::held_beside`): the places it
@@ -3421,23 +3421,21 @@ impl<'p> Checker<'p> {
                 (LocalKind::Referent, Ty::Borrow(_, t, _)) => Some(&**t),
                 (_, t) => Some(t),
             };
-            let re = again.filter(|a| a.each || a.holders.contains(&h));
             let held_here = |o: usize| {
                 let own = flow.origins(h);
-                let loan = ctx.nodes.loans.get(&o);
-                // One of an `&mut` may be what a call read through it (`get(&s.w)`).
-                let past = loan.is_some_and(|l| !l.excl && !l.behind.is_empty());
-                own.contains(&o)
+                o == h
+                    || own.contains(&o)
                     || (ctx.gone_past(&Vec::from_iter(own.iter().copied()))).contains(&o)
-                    || !past
-                        && (ctx.points_at((&BTreeSet::from([h]), &BTreeSet::new()), o)
-                            // None stores there a borrow of what reaches it.
-                            || loan.is_some_and(|l| flow.reach(&l.base).contains(&h)))
+                    // None moves into storage the `&mut` that reaches it.
+                    || (ctx.nodes.loans.get(&o))
+                        .is_some_and(|l| l.excl && flow.reach(&l.base).contains(&h))
+            };
+            let held_again = |a: &Again<'_>, o: usize| {
+                a.holders.contains(&h) && a.origins.contains(&o)
+                    || a.within.contains(&o) && held_here(o)
             };
             let mut kept: BTreeSet<usize> = (origins.iter().copied())
-                .filter(|&o| {
-                    !re.is_some_and(|re| re.origins.contains(&o) && (!re.each || held_here(o)))
-                })
+                .filter(|&o| !again.as_ref().is_some_and(|a| held_again(a, o)))
                 .collect();
             match held {
                 Some(t) if !self.carries_borrow(t) => {

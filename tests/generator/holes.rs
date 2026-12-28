@@ -17497,15 +17497,24 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
-    /// Decision 16795 (R-Loan clause 32): one value holds `&mut t0`, `t0` a place holding an
+    /// Decision 16892 (R-Loan clause 32): one value holds `&mut t0`, `t0` a place holding an
     /// `&mut` (a local's or a struct's field), beside a borrow taken through that `&mut`, and is
     /// handed to a function, bare or in another struct, that writes through the first and reads the
-    /// second: R-Loan where the value is made, or the second is stored into it; unchecked,
+    /// second: R-Loan where the value is made, or the second is stored into it, by this code or
+    /// by a callee handed the slot and the borrow in one struct (decision 16896); unchecked,
     /// frozen-referent. The twin, one draw in three, borrows through another `&mut`, or hands on
     /// the first alone and borrows after: accepted, quiet.
     fn value_holds_both(&mut self, out: &mut Vec<String>) {
-        let [h, k, j, f, name] =
-            ["VbH", "VbK", "VbJ", "vb_take", "value_holds_both"].map(|n| self.fresh(n));
+        let [h, k, j, l, f, fill, name] = [
+            "VbH",
+            "VbK",
+            "VbJ",
+            "VbL",
+            "vb_take",
+            "vb_fill",
+            "value_holds_both",
+        ]
+        .map(|n| self.fresh(n));
         let twin = self.rng.below(3) == 0;
         self.items
             .push(format!("struct {h}: forget {{ a: &mut Int, b: &mut Int }}"));
@@ -17537,8 +17546,18 @@ impl<S: Source> Gen<S> {
             false => format!("{f}({v})"),
         };
         let through = if twin { other } else { slot };
-        let main = match self.rng.below(3) {
+        let main = match self.rng.below(4) {
             0 => hand(format!("{k} {{ z: &mut {slot}, w: &*{through} }}")),
+            2 => {
+                self.items
+                    .push(format!("struct {l}: forget {{ o: &mut &Int, w: &Int }}"));
+                self.items
+                    .push(format!("fn {fill}(v: {l}) -> Unit {{ *v.o = v.w }}"));
+                let v = hand("k0".to_string());
+                format!(
+                    "let k0 = {k} {{ z: &mut {slot}, w: &c }}; {fill}({l} {{ o: &mut k0.w, w: &*{through} }}); {v}"
+                )
+            }
             1 => {
                 let v = hand(format!("{k} {{ z: z, w: &*{through} }}"));
                 format!("let z = &mut {slot}; {v}")

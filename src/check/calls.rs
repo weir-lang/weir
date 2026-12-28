@@ -1226,6 +1226,10 @@ impl<'p> Checker<'p> {
                 h.clear();
             }
         }
+        // Nor in one part of what an operand brings a borrow of another.
+        out.gains = (0..args.len())
+            .map(|i| (i, (0..args.len()).filter(|&j| j != i).collect()))
+            .collect();
         self.cross_args(ctx, flow, &out, &[], span);
         out
     }
@@ -2386,14 +2390,18 @@ impl<'p> Checker<'p> {
         self.unseen_store(ctx, flow, parts, span);
     }
 
-    /// R-Store clause 4 where the code run is not seen here (an op's clause, a `fn` value's
+    /// R-Store clause 18 where the code run is not seen here (an op's clause, a `fn` value's
     /// body): what each argument points to may gain what that argument itself brings. One
     /// whose storage holds no `&mut` gains nothing new: what it holds freezes all it reaches.
+    /// Nor does a type parameter's value: this code sees no storage in it, and says of its own
+    /// parameter of one that it may (`InstSummary::gains`).
     fn unseen_store(&mut self, ctx: &mut Ctx, flow: &mut Flow, parts: WriteBack<'_>, span: Span) {
         let reached: Vec<BTreeSet<usize>> = (parts.2.iter().zip(parts.0))
             .map(|(o, t)| match t {
-                Ty::Borrow(_, p, _) if !self.has_mut_borrow(p) => BTreeSet::new(),
-                Ty::Fn(..) => BTreeSet::new(),
+                Ty::Borrow(_, p, _) if matches!(**p, Ty::Param(_)) || !self.has_mut_borrow(p) => {
+                    BTreeSet::new()
+                }
+                Ty::Fn(..) | Ty::Param(_) => BTreeSet::new(),
                 _ => ctx.reach_atoms(flow, o),
             })
             .collect();
@@ -2570,7 +2578,8 @@ impl<'p> Checker<'p> {
             // captures are its own body's to store, which its literal was asked of.
             let closure =
                 matches!(t, Ty::Named(n, ..) if n.starts_with(crate::syntax::CLOSURE_STRUCT));
-            let several = within && !matches!(t, Ty::Borrow(..) | Ty::Param(_)) && !closure;
+            let each = within && !matches!(t, Ty::Param(_)) && !closure;
+            let several = each && !matches!(t, Ty::Borrow(..));
             let itself = |o: usize| !several && ctx.points_at((&own, &shapes), o) || given(o);
             let kept: BTreeSet<usize> = (handed.iter().flatten().chain(extra).copied())
                 .filter(|&o| !itself(o) || !only_here(o))
@@ -2579,20 +2588,20 @@ impl<'p> Checker<'p> {
             // storing it there again stores nothing new (the holder's re-point targets in a
             // closure are not stores of them, decision 724).
             let again: BTreeSet<usize> = (kept.iter().copied())
-                .filter(|&o| {
-                    only_here(o) && (several || own.iter().any(|&x| flow.origins(x).contains(&o)))
-                })
+                .filter(|_| !several)
+                .filter(|&o| only_here(o) && own.iter().any(|&x| flow.origins(x).contains(&o)))
                 .collect();
-            let fresh: BTreeSet<usize> = match several {
-                true => kept.clone(),
-                false => kept.difference(&again).copied().collect(),
-            };
+            let fresh: BTreeSet<usize> = kept.difference(&again).copied().collect();
             let sources = (tys, &handed[..], extra);
             cells(self, (ctx, flow), h, &fresh, sources, &mut past_handles);
-            let again = (!again.is_empty()).then_some(super::expr::Again {
+            let alone: BTreeSet<usize> = (kept.iter().copied())
+                .filter(|&o| each && only_here(o))
+                .collect();
+            let held = !again.is_empty() || !alone.is_empty();
+            let again = held.then_some(super::expr::Again {
                 holders: &own,
                 origins: &again,
-                each: several,
+                within: &alone,
             });
             // What this argument alone hands, a callee that stores none of it in another part
             // makes no pair of (R-Loan clause 32).
@@ -2603,8 +2612,10 @@ impl<'p> Checker<'p> {
             // storage holds already it does not gain; storage that holds no `&mut` gains none
             // (`unseen_store`).
             if within && !closure && holds && handed.get(i).is_some_and(|s| !s.is_empty()) {
-                for &x in own.iter().filter(|&&x| ctx.stored_into(x)) {
-                    flow.record_stores(x, &BTreeSet::from([x]), span, false);
+                for (x, _) in self.store_reach(ctx, flow, h) {
+                    if ctx.stored_into(x) {
+                        flow.record_stores(x, &BTreeSet::from([x]), span, false);
+                    }
                 }
             }
             self.add_origins(ctx, flow, h, (&kept, &told), again, span);
