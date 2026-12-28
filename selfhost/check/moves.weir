@@ -1097,8 +1097,13 @@ fn finishing(cx: &Cx, i: usize, h: HandlerId) -> (usize, Option<InstId>) with Pa
 // Adds the `finally` of each `with` whose body no path ends but by an abort: it runs on the way of that.
 fn fled(cx: &Cx, f: &Follow, out: &mut Buf<Want>) with Alloc, Panic {
     let t = &cx.here.trace;
-    for r in &t.rows, row in 0usize.. {
-        let Act::Finishes(i) = r.act else { continue };
+    let ends: Buf<usize> = Buf::new();
+    let n = t.rows.len();
+    // Where what aborts in the body lands before where the code around it goes on aborting.
+    for k in 0..n { if t.rows[k].act is Act::Finishes(_) && !t.quits_after(k) { ends.push(k) } };
+    for k in 0..n { if t.rows[k].act is Act::Finishes(_) && t.quits_after(k) { ends.push(k) } };
+    for &row in &ends {
+        let Act::Finishes(i) = t.rows[row].act else { continue };
         let Source::Installed(h) = t.insts[i.0].from else { continue };
         if out.iter().any(|w| if let Wanted::Done(_, Some(j)) = w.what { i == j } else { false }) {
             continue
@@ -2229,6 +2234,15 @@ fn ran(cx: &Cx, f: &Follow, s: &Nodes, v: ValId, c: Called, at: usize, k: usize,
         let Act::Calls(k) = t.rows[r].act else { continue };
         let r = filled(cx, k) ?? continue;
         let l = owner_of(cx, r) ?? locked_in(cx, r) ?? continue;
+        // By a local of its own it is one from outside that the local borrows.
+        for r in (own.0..own.1).iter().rev() {
+            if cx.local_of(l).depth < depth { break };
+            let Act::Binds(m, v) = t.rows[r].act else { continue };
+            if m != l || v == NONE { continue };
+            let p = origin::lent_place(t, v) ?? break;
+            if !origin::is_local(p.root) { break };
+            l = p.root
+        };
         if depth <= cx.local_of(l).depth { continue };
         for &o in &s.reach(cx, Node::Local(l)) {
             if let Node::Inst(i) = o.node { backs.push(by_of(cx, i)) }

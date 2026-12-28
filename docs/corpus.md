@@ -12199,11 +12199,15 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-migrate-break-value-that-is-portable** ✅ the value of a `break` that leaves the `with` of an executor whose tasks migrate is an `Int`
 
+**R-migrate-raised-value-across-a-finally-in-a-closure** ❌ R-Migrate: in a closure, whose allocation may abort before it, the `Rc` that the `throw` carries is held while the `finally` of `h` suspends
+
 **R-migrate-raised-value-across-a-suspending-finally** ❌ R-Migrate: the `Rc` that the `throw` carries is held while the `finally` of `h` suspends under a migrating executor
 
 **R-spawn-finally-performs-beside-borrow** ❌ R-Spawn: a function writes what a `finally` it runs performs on its capability writes, beside the borrow of that it is handed
 
 **R-spawn-parent-stores-in-a-mutex-that-the-task-locks** ❌ R-Spawn: the task reads what the mutex holds under its lock, and the parent stores there a borrow of `*y`, then writes `*y`
+
+**R-spawn-pool-in-a-mutex-by-a-borrow-of-the-tasks-own** ❌ R-Spawn: the task locks the mutex by `q`, a local of its own that borrows it, and draws on the pool in it, whose backing `t` stays on the thread that made it
 
 **R-spawn-task-body-callee-writes** ❌ R-Spawn: what a function that a task's body calls writes behind a type parameter, by a handler it installs, the task writes
 
