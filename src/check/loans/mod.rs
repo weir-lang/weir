@@ -697,7 +697,11 @@ impl Checker<'_> {
                             path: s.path.clone(),
                             ..LoanPlace::default()
                         };
-                        lies_in(&s, &reached) || self.places_meet(ctx, flow, loan, &at)
+                        // In one storage the paths say whether the two meet (`(&e.key, &mut e.value)`).
+                        match s.base.is_disjoint(&loan.base) {
+                            true => lies_in(&s, &reached) || self.places_meet(ctx, flow, loan, &at),
+                            false => self.places_meet(ctx, flow, loan, &at),
+                        }
                     })
             })
         };
@@ -937,7 +941,7 @@ impl Checker<'_> {
         keep.extend(ctx.two_phase_loans());
         let given = instead(lp);
         let ended: Vec<(usize, Option<usize>)> = (flow.origins.held_loans())
-            .filter(|&x| !keep.contains(&x) || x != l && self.holds_own_part(ctx, flow, x, lp))
+            .filter(|&x| !keep.contains(&x))
             .filter_map(|x| {
                 let ln = ctx
                     .nodes
@@ -1627,46 +1631,6 @@ impl Checker<'_> {
         ctx.nodes.loan_ends.insert(l, end);
     }
 
-    /// Whether loan `l`, which a use of place `lp` goes through or hands on, is one of a part of
-    /// `lp` that `lp`'s own storage holds (`h.m = &mut h.n`, then `h` used whole). The use reaches
-    /// that part beside the loan as well as through it, so it ends the loan as one held anywhere
-    /// else (R-Loan clause 15, decision 16297).
-    fn holds_own_part(&self, ctx: &Ctx, flow: &Flow, l: usize, lp: &LoanPlace) -> bool {
-        let Some(loan) = ctx.nodes.loans.get(&l) else {
-            return false;
-        };
-        // Through a pointer to one of several places the use may go by `l` alone.
-        if lp.lent_by.contains(&l) || !self.places_meet(ctx, flow, loan, lp) {
-            return false;
-        }
-        // Whether it lends a part of `lp` in storage `x`: a loan of all of it is the pointer it
-        // is reached by (`g.h` of `g`). Elements it lends are a part of what holds them.
-        let ranges = loan.base.iter().flat_map(|&x| ctx.element_ancestors(x));
-        let held_in: BTreeSet<usize> = ranges
-            .flat_map(|e| {
-                let r = &ctx.nodes.elements[&e];
-                let at = r.at.iter().flat_map(|s| s.base.iter());
-                r.of.iter().chain(at).copied().collect::<Vec<usize>>()
-            })
-            .collect();
-        let part = |x: &usize| match loan.base.contains(x) {
-            true => !lp.path.starts_with(&loan.path),
-            false => held_in.contains(x),
-        };
-        // The storage it lends from holds it: other storage may be reached through `l` alone
-        // (`h.m = &mut k.n`, then `h` used).
-        (lp.base.iter()).any(|&x| {
-            part(&x) && {
-                let held = flow.reach(flow.origins(x));
-                held.contains(&l) && {
-                    // One a held loan was only taken through is not held by it.
-                    let others: Vec<usize> = held.into_iter().filter(|&o| o != l).collect();
-                    !ctx.gone_past(&others).contains(&l)
-                }
-            }
-        })
-    }
-
     /// The loans `end_loans(lp, keep)` ends in `flow`. One ended with nothing holding it ends
     /// nothing anyone can see. The write lands on `lp`'s storage but what only the shared
     /// loans it is reached through lend (`frozen_storage`), or where the `&mut` it goes through
@@ -1710,7 +1674,7 @@ impl Checker<'_> {
         // Only a loan some local holds can end: walk those, not every loan made so far, by
         // the index of the nodes held that may be loans, not every holder's set.
         let held: Vec<usize> = (flow.origins.held_loans())
-            .filter(|&l| !keep.contains(&l) || self.holds_own_part(ctx, flow, l, lp))
+            .filter(|&l| !keep.contains(&l))
             .filter(|l| (ctx.nodes.loans.get(l)).is_some_and(|loan| loan.repoint.is_none()))
             .collect();
         // Where it may lie instead, each asked what its own place is.

@@ -2915,7 +2915,7 @@ impl<'p> Checker<'p> {
                     told: None,
                 };
                 for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
-                    self.gain_beside(ctx, flow, (h, asked), &kept, span);
+                    self.gain_origins(ctx, flow, (h, asked), &kept, span);
                 }
             }
             None => self.err(
@@ -3382,25 +3382,7 @@ impl<'p> Checker<'p> {
         };
         let nodes = self.store_reach(ctx, flow, holders);
         for (h, kept) in self.gains(ctx, flow, &nodes, origins, again) {
-            self.gain_beside(ctx, flow, (h, asked), &kept, span);
-        }
-    }
-
-    /// `gain_origins` by a store that may leave what `h` holds: of a borrow taken through an
-    /// `&mut` it holds, it may hold that one still, as where two paths join (`held_past`).
-    fn gain_beside(
-        &mut self,
-        ctx: &mut Ctx,
-        flow: &mut Flow,
-        (h, asked): (usize, Asked<'_>),
-        origins: &BTreeSet<usize>,
-        span: Span,
-    ) {
-        let still = ctx.held_still(flow, flow.origins(h), (flow, origins));
-        self.gain_origins(ctx, flow, (h, asked), origins, span);
-        for l in still {
-            let p = ctx.past_node(l);
-            flow.add_origins(&ctx.locals, h, [p]);
+            self.gain_origins(ctx, flow, (h, asked), &kept, span);
         }
     }
 
