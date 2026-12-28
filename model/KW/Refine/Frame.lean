@@ -348,8 +348,6 @@ theorem fr_storedInAll (t) (rs : List String) : Fr (storedInAll t rs) := by
   | nil => rw [storedInAll]; fr_tac
   | cons r rs ih => rw [storedInAll]; fr_tac
 fr_register fr_storedInAll
-theorem fr_regionStore (r t os f l) : Fr (regionStore r t os f l) := by unfold regionStore; fr_tac
-fr_register fr_regionStore
 theorem fr_cellTarget (q) : Fr (cellTarget q) := by
   induction q with
   | deref r ih => rw [cellTarget]; fr_tac
@@ -391,6 +389,15 @@ theorem fr_renewLoan (l n) : Fr (renewLoan l n) := by unfold renewLoan; fr_tac
 fr_register fr_renewLoan
 theorem fr_endLoans (lp k n) : Fr (endLoans lp k n) := by unfold endLoans; fr_tac
 fr_register fr_endLoans
+theorem fr_gainOrigins (p h w o k l) : Fr (gainOrigins p h w o k l) := by
+  unfold gainOrigins; fr_tac
+fr_register fr_gainOrigins
+theorem fr_regionStore (r t os f l) : Fr (regionStore r t os f l) := by unfold regionStore; fr_tac
+fr_register fr_regionStore
+theorem fr_gainAll (p g w o l) : Fr (gainAll p g w o l) := by unfold gainAll; fr_tac
+fr_register fr_gainAll
+theorem fr_literalApart (p i l) : Fr (literalApart p i l) := by unfold literalApart; fr_tac
+fr_register fr_literalApart
 theorem fr_sharedEndsExclusive (lp l n) : Fr (sharedEndsExclusive lp l n) := by
   unfold sharedEndsExclusive; fr_tac
 fr_register fr_sharedEndsExclusive
@@ -414,6 +421,8 @@ theorem fr_useEndsReborrows (p t os n) : Fr (useEndsReborrows p t os n) := by
 fr_register fr_useEndsReborrows
 theorem fr_takeLoan (q e l r b) : Fr (takeLoan q e l r b) := by unfold takeLoan; fr_tac
 fr_register fr_takeLoan
+theorem fr_takeMutLoan (q e l r b) : Fr (takeMutLoan q e l r b) := by unfold takeMutLoan; fr_tac
+fr_register fr_takeMutLoan
 theorem fr_holderCopy (q r l) : Fr (holderCopy q r l) := by unfold holderCopy; fr_tac
 fr_register fr_holderCopy
 theorem fr_takeReservedArg : Fr takeReservedArg := by unfold takeReservedArg; fr_tac
@@ -423,6 +432,8 @@ theorem fr_copyReborrow (p q f i l) : Fr (copyReborrow p q f i l) := by
 fr_register fr_copyReborrow
 theorem fr_behindLoan (q o l) : Fr (behindLoan q o l) := by unfold behindLoan; fr_tac
 fr_register fr_behindLoan
+theorem fr_resultPast (p c f ss l) : Fr (resultPast p c f ss l) := by unfold resultPast; fr_tac
+fr_register fr_resultPast
 theorem fr_resultLoan (t os l) : Fr (resultLoan t os l) := by unfold resultLoan; fr_tac
 fr_register fr_resultLoan
 theorem fr_addOrigin (h n) : Fr (addOrigin h n) := by unfold addOrigin; fr_tac
@@ -511,6 +522,9 @@ fr_register fr_lentAt
 theorem fr_writeBack (ts hs oss ls hd ex l g) : Fr (writeBack ts hs oss ls hd ex l g) := by
   unfold writeBack; fr_tac
 fr_register fr_writeBack
+theorem fr_unseenStore (ts hs oss ls l) : Fr (unseenStore ts hs oss ls l) := by
+  unfold unseenStore; fr_tac
+fr_register fr_unseenStore
 theorem fr_handedBy (oss) : Fr (handedBy oss) := by unfold handedBy; fr_tac
 fr_register fr_handedBy
 theorem fr_operandTarget (a t os) : Fr (operandTarget a t os) := by unfold operandTarget; fr_tac

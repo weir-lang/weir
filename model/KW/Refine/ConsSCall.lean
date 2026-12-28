@@ -334,8 +334,8 @@ theorem scovK_variant (hc : CtlE p n) (hE : SCovE p K n) (l : Nat) (v : String) 
   have hu : suses (.variant l v bare args) = susesL args := by simp [suses]
   rw [hu]
   simp only [Check.chkKind]
-  refine qs_bind' (by fr_tac) (fun _ => fr_chkVariant _ (fr_chkExpr' n) _ _ _ _)
-    (qs_prog fun _ _ => ?_)
+  qs_bindc; apply qs_prog; intro _ _
+  refine qs_literalApart hm (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) ?_
   unfold Check.chkVariant
   qs_bindc; apply qs_prog; intro _ _
   split

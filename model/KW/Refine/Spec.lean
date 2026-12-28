@@ -135,4 +135,19 @@ theorem qs_checkVar {x : String} {l : Nat} {s : St} {P : Check.Info → St → P
   · exact hmove _ ‹_› ‹_› ‹_› ‹_›
   · exact hcopy _ ‹_› ‹_› ‹_›
 
+/-- What a value literal is asked (`literalApart`) changes nothing on a quiet run. -/
+theorem qs_literalApart {m : Check.M Check.Info} {p : Program} {l : Nat} {s : St}
+    {P : Check.Info → St → Prop} (hm : s.mute = 0) (hf : Fr m) (h : QS m s P) :
+    QS (m >>= fun i => Check.literalApart p i l) s P := by
+  refine qs_bind' hf (fun _ => Check.fr_literalApart _ _ _) (qs_mono h fun i s1 hp hq _ => ?_)
+  unfold Check.literalApart
+  split
+  · exact qs_pure hp
+  qs_bindc; apply qs_getCtx; intro _ _
+  qs_bindc; apply qs_getFlow; intro _ _
+  dsimp only
+  split
+  · exact qs_pure hp
+  · exact qs_err_bind (hq.trans hm) fun _ => by fr_tac
+
 end KW.Refine
