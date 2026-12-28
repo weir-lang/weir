@@ -171,43 +171,64 @@ impl Plan {
         p
     }
 
-    // A function that one call alone names goes with its caller while there is room, since LLVM inlines
-    // such a one whatever its size, but not a copy. Lowering writes a function near the first that asks
-    // for it, so the groups so made are cut in their order.
+    // Of a function LLVM knows more where it sees all that call it, and one that a single call names it
+    // inlines whatever its size, but not a copy. So those go with their callers first, then the others,
+    // the fewer their calls the sooner, each with the group that calls it most and has room. The groups
+    // then go, the largest first, to the part that most calls join them with, or to the emptiest.
     fn settle_homes(&mut self, m: &Mir) with Alloc, Panic {
         let n = self.size.len();
-        let uses: Buf<u32> = Buf::new();
-        uses.resize(n, 0);
-        for x in &self.names { for g in &x.funs { uses[g.0] +|= 1 } };
-        // The address of one is no call.
-        for f in m.funs.iter(), i in 0.. { if f.cited { uses[i] = u32::MAX } };
-        let group: Buf<usize> = Buf::new();
-        for i in 0..n { group.push(i) };
-        let load = self.size.clone();
-        for i in 0..n {
-            for g in &self.names[i].funs {
-                let g = usize::from(g.0);
-                if uses[g] != 1 { continue };
-                let (x, y) = (root(&mut group, i), root(&mut group, g));
-                if x == y || self.target + self.target / 3 < load[x] + load[y] { continue };
-                group[y] = x;
-                load[x] += load[y]
+        // As often as they call it.
+        let callers: Buf<Buf<usize>> = Buf::new();
+        callers.resize_with(n, || Buf::new());
+        for x in &self.names, i in 0.. { for g in &x.funs { callers[g.0].push(i) } };
+        let groups = Groups { of: Buf::new(), load: self.size.clone() };
+        for i in 0..n { groups.of.push(i) };
+        for f in m.funs.iter(), i in 0.. {
+            // The address of one is no call.
+            if callers[i].len() == 1 && !f.cited {
+                groups.join(callers[i][0], i, self.target + self.target / 3);
             }
         };
+        let order: Buf<(usize, usize)> = Buf::new();
+        for c in &callers, i in 0.. { if !c.is_empty() { order.push((c.len(), i)) } };
+        order.sort();
+        for &(_, i) in &order {
+            let from: Buf<usize> = Buf::new();
+            for &c in &callers[i] { from.push(groups.root(c)) };
+            for &(_, x) in &most(&mut from) { if groups.join(x, i, self.target) { break } }
+        };
+        let within: Buf<Buf<usize>> = Buf::new();
+        within.resize_with(n, || Buf::new());
+        for i in 0..n { within[groups.root(i)].push(i) };
+        let order: Buf<(usize, usize)> = Buf::new();
+        for w in &within, x in 0.. { if !w.is_empty() { order.push((groups.load[x], x)) } };
+        order.sort_by_key(|&(load, x)| (usize::MAX - load, x));
         self.home.resize(n, usize::MAX);
-        let done = 0usize;
-        for i in 0..n {
-            let x = root(&mut group, i);
-            if self.home[x] == usize::MAX {
-                self.home[x] = (done / self.target).min(self.count - 1);
-                done += load[x]
+        let full: Buf<usize> = Buf::new();
+        full.resize(self.count, 0);
+        for &(load, x) in &order {
+            let near: Buf<usize> = Buf::new();
+            for &i in &within[x] {
+                for g in &self.names[i].funs { near.push(self.home[g.0]) };
+                for &c in &callers[i] { near.push(self.home[c]) }
             };
-            self.home[i] = self.home[x]
+            near.retain(|k| *k != usize::MAX);
+            let room = self.target + self.target / 10;
+            let k = match most(&mut near).iter().find(|k| full[k.1] + load <= room) {
+                Some(k) => k.1,
+                None => {
+                    let least = 0usize;
+                    for k in 1..self.count { if full[k] < full[least] { least = k } };
+                    least
+                },
+            };
+            full[k] += load;
+            for &i in &within[x] { self.home[i] = k }
         }
     }
 
     // Part `k`: what lives there, and what that needs of the others. The copies are taken from the
-    // nearest calls on, the smaller first, until they are as much as a part.
+    // nearest calls on, the smaller first, until they are half as much again as the part.
     fn part(&self, m: &Mir, k: usize, first: Bool) -> Part with Alloc, Panic {
         let n = self.size.len();
         let how: Buf<Option<Holds>> = Buf::new();
@@ -222,7 +243,7 @@ impl Plan {
                 level.push(i)
             }
         };
-        let (size, left) = (own, max(own, self.target));
+        let (size, left) = (own, max(own, self.target) * 3 / 2);
         while !level.is_empty() {
             let met: Buf<(usize, usize)> = Buf::new();
             for &i in &level {
@@ -266,13 +287,46 @@ impl Plan {
     }
 }
 
-fn root(group: &mut Buf<usize>, i: usize) -> usize with Panic {
-    let x = i;
-    while group[x] != x {
-        group[x] = group[group[x]];
-        x = group[x]
+// Functions that stay together: of each another of its group, down to the first, which has their size.
+struct Groups {
+    of: Buf<usize>,
+    load: Buf<usize>,
+}
+
+impl Groups {
+    fn root(&mut self, i: usize) -> usize with Panic {
+        let x = i;
+        while self.of[x] != x {
+            self.of[x] = self.of[self.of[x]];
+            x = self.of[x]
+        };
+        x
+    }
+
+    // Whether `a` and `b` are of one group, now where that is no larger than `room`.
+    fn join(&mut self, a: usize, b: usize, room: usize) -> Bool with Panic {
+        let (a, b) = (self.root(a), self.root(b));
+        if a == b { return true };
+        if room < self.load[a] + self.load[b] { return false };
+        let (x, y) = if a < b { (a, b) } else { (b, a) };
+        self.of[y] = x;
+        self.load[x] += self.load[y];
+        true
+    }
+}
+
+// Each number of `all` once and how often it is there, the most frequent first, then the lowest.
+fn most(all: &mut Buf<usize>) -> Buf<(usize, usize)> with Alloc, Panic {
+    all.sort();
+    let out: Buf<(usize, usize)> = Buf::new();
+    for &x in &*all {
+        match out.last_mut() {
+            Some(l) if l.1 == x => l.0 += 1,
+            _ => out.push((1, x)),
+        }
     };
-    x
+    out.sort_by_key(|&(n, x)| (usize::MAX - n, x));
+    out
 }
 
 // Says of each function whether another part names it, and gives each text and global its home, the
