@@ -1851,7 +1851,13 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
         let u = cx.here.trace.unwinds[i];
         // Code gone over twice took back what it did the first time.
         let to = u.to.min(all.next_act());
-        if !all.aborts_of(cx, cx.here.row, u.from, to).to.contains(&u.cap) { continue };
+        let a = all.aborts_of(cx, cx.here.row, u.from, to);
+        if u.cap.0 == OUT.0 {
+            let called = (u.from..to).iter().any(|a| all.act(a).did is Did::Callback(_));
+            cx.here.trace.unwinds[i].takes = called || a.may_leave();
+            continue
+        };
+        if !a.to.contains(&u.cap) { continue };
         cx.here.trace.unwinds[i].takes = true;
         for a in u.from..to {
             if all.aborts_of(cx, cx.here.row, a, a + 1).to.contains(&u.cap) {
@@ -2630,9 +2636,7 @@ fn relocks(cx: &mut Cx, vs: Span<ValId>, line: u32) with Alloc, Panic {
     if t.named(b).is_none() { return };
     let lent = rows(&t.ended, t.bodies[b].code.params).last().copied() ?? return;
     let of = Locked { mutex, from: None, line };
-    if !cx.here.trace.locked.iter().any(|x| x.0 == lent) {
-        cx.here.trace.locked.push((lent, of))
-    };
+    if !cx.here.trace.locked.iter().any(|x| x.0 == lent) { cx.here.trace.locked.push((lent, of)) };
     acts(cx, Act::Locks(lent, mutex), line);
     let none = put(&mut cx.here.trace.lists, &[]);
     reruns(cx, b, Some((none, &Buf::new())), line);
@@ -3058,6 +3062,16 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                 Some(Callee::Lock)
             } else {
                 caps.first().map(|&i| Callee::Op(i, op))
+            };
+            if what is Some(Callee::Op(_, _)) {
+                for i in 0..kids.count() {
+                    let k = rows(&cx.here.trace.lists, kids)[i];
+                    if k == NONE { continue };
+                    if let Some(b) = cx.here.trace.vals[k.0].code {
+                        runs(cx, b, kids, line);
+                        reruns(cx, b, None, line)
+                    }
+                }
             };
             if let Some(what) = what { calls(cx, what, kids, &caps, v, from, line) }
         },

@@ -461,6 +461,25 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                     let there = if p.at == NOWHERE { line } else { p.at };
                     used(cx, s, node_of(p.root), (at, there), by, told)
                 };
+                // The old value ends here, and what it borrows is to be there still.
+                let old = if field || !(node_of(p.root) is Local(_)) {
+                    ERROR
+                } else {
+                    cx.local_of(p.root).ty
+                };
+                if !p.past
+                    && is_inline(rows(&cx.here.trace.steps, p.steps))
+                    && !(cx.ty(old) is Ty::Borrow(_, _))
+                    && cx.owns(old).any(Owns::RELEASED)
+                    && !s.is_gone(p.root)
+                {
+                    for &o in &s.reach(cx, node_of(p.root)) {
+                        if o.stale || o.ended.is_none() || !is_lost(cx, o) { continue };
+                        let how = Use::Release(p.root, line);
+                        tells(Rule::Escape, line, || say_escape::gone(cx, how, o, false));
+                        break
+                    }
+                };
                 // What is beside the owner it ends may lie in that owner's storage.
                 let ends = overwritten(cx, s, p);
                 if !ends.is_empty() {
@@ -1016,7 +1035,9 @@ fn unlent(cx: &mut Cx, s: &Nodes, v: ValId, o: Op) with Checking {
     let e = cx.prog.handler(h).effect ?? return;
     let line = clause_line(cx) ?? return;
     let t = cx.here.trace.val(v).0;
-    if !is_trait(cx, e.effect) || !shows_borrow(cx, t) { return };
+    // Nor does the type of a struct that a type parameter stands for show what it holds.
+    let hides = cx.borrows(t) && !cx.types.has_params(t) && cx.types.has_params(o.ret);
+    if !is_trait(cx, e.effect) || !hides && !shows_borrow(cx, t) { return };
     // One that shows one lends what its parameters reach, and nothing of the handler's.
     let shows = shows_borrow(cx, o.ret);
     let row = shows && names_lender(cx, o);
@@ -1196,8 +1217,10 @@ fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) wi
                             unkept(cx, s, p, g.line, &of)
                         },
                         // Nor is there more of what an op lent, or the state's fields lead to.
-                        Fields | State(_) | Inst(_) if o.node is Fields || lends_node(cx, o.node) => {
-                            let there = Gain { to: o.node, of: Buf::from_slice(&of), ..*g };
+                        Fields | State(_) | Inst(_) if o.node is Fields
+                            || lends_node(cx, o.node) => {
+                            let own = g.own || o.node is Fields;
+                            let there = Gain { to: o.node, of: Buf::from_slice(&of), own, ..*g };
                             stored(cx, s, &there, called, told)
                         },
                         _ => (),
@@ -1439,7 +1462,7 @@ fn unheld(cx: &mut Cx, s: &Nodes, c: Called, at: usize) with Checking {
     let Callee::Op(i, op) = c.what else { return };
     let of = cx.here.trace.insts[i.0];
     let e = of.of ?? return;
-    if is_installed(cx, i) || of.from is Source::Closure || cx.here.trace.in_body(at) { return };
+    if is_installed(cx, i) || of.from is Source::Closure { return };
     let o = cx.prog.op(e.effect, op) ?? return;
     for k in 0..c.args.count().min(o.params.count()) {
         let v = rows(&cx.here.trace.lists, c.args)[k];
