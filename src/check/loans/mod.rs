@@ -675,8 +675,16 @@ impl Checker<'_> {
                 (!past.is_empty()).then_some((y, past))
             })
             .collect();
+        // One of a place that holds an `&mut` itself, whatever lies beside it (`&mut s.seen`).
+        let holds = |x: &usize, path: &[Step]| {
+            let at = ctx.stood_ty(*x).and_then(|t| self.ty_at_path(t, path));
+            writes(x) && at.is_none_or(|t| self.idx.owned_mut_with(&t, tps))
+        };
         let excl: Vec<usize> = (gained.iter().copied())
-            .filter(|x| loans[x].excl && loans[x].base.iter().any(writes))
+            .filter(|x| {
+                let loan = &loans[x];
+                loan.excl && loan.base.iter().any(|b| holds(b, &loan.path))
+            })
             .collect();
         if passed.is_empty() && excl.is_empty() {
             return BTreeSet::new();
@@ -739,7 +747,7 @@ impl Checker<'_> {
         let (msg, notes) = if let Some((x, y)) = met.first_key_value() {
             let (x, y) = (&loans[x], &loans[y]);
             let msg = format!(
-                "{} holds `{}` beside `{}`, which borrows what that `&mut` reaches too: keep the two apart, and borrow through the `&mut` where the borrow is needed",
+                "{} holds `{}` beside `{}`, which borrows what that `&mut` reaches too: keep the two apart (an index in place of the borrow, or the borrow in a local), and borrow through the `&mut` where the borrow is needed",
                 what(),
                 x.what,
                 y.what
@@ -752,7 +760,7 @@ impl Checker<'_> {
         } else if let Some((h, l)) = through {
             let y = &loans[&l];
             let msg = format!(
-                "`{}` comes to hold `{}`, borrowed through an `&mut` it reaches itself: keep the two apart, and borrow through the `&mut` where the borrow is needed",
+                "`{}` comes to hold `{}`, borrowed through an `&mut` it reaches itself: keep the two apart (an index in place of the borrow, or the borrow in a local), and borrow through the `&mut` where the borrow is needed",
                 ctx.locals[h].label(),
                 y.what
             );
