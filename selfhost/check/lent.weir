@@ -920,7 +920,9 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             leaves(cx, r, ls, ends)
         },
         Exits(v, inner) => {
-            shape::leaves(cx, r, v, if inner { Leaving::Inner } else { Leaving::Value });
+            let how = if inner { Leaving::Inner } else { Leaving::Value };
+            left_ended(cx, r, v, how);
+            shape::leaves(cx, r, v, how);
             if inner {
                 // Where its body is gone over again, in the code that calls it, it was judged.
                 if cx.here.trace.is_first(at) {
@@ -1025,6 +1027,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             r.exits.push((to, s))
         },
         Resumes(_, v, out) => {
+            left_ended(cx, r, v, Leaving::Resume);
             shape::leaves(cx, r, v, Leaving::Resume);
             entering::goes_on(cx, r, ends);
             // An owner that the `with` answers was handed there.
@@ -1234,6 +1237,16 @@ pub fn used(cx: &Cx, r: &mut Run, by: Who, from: &[Held], line: u32) with Checki
     };
     r.told.push(Told::Use(r.row, h.of));
     r.lates.push(Late { row: r.row, line, by, of: h.of, end: e, later: Buf::new() })
+}
+
+// Value `v` leaves the code, which may have ended no loan it holds since it was made: who receives it would
+// read it after that.
+fn left_ended(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
+    if v == NONE { return };
+    let (t, line) = cx.here.trace.val(v);
+    if !cx.borrows(t) { return };
+    let hs = r.of(v);
+    used(cx, r, Who::Result(how), &hs, line)
 }
 
 // Tells of the uses of loans that had ended, each with where what ended it is used after.

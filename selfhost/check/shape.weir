@@ -3,6 +3,7 @@
 // it is of, and with `Shared` where another alias may change it (clauses 1 and 3): such a borrow leaves
 // the code that sees the writes only where its caller ties it (clauses 6 to 8).
 use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
 use std::string::{String};
 use ast::{Kind, Mutability, Recv};
@@ -750,13 +751,11 @@ pub enum Leaving: forget copy {
     Abort,
 }
 
-// Value `v` leaves the code: it may point into no shape but one that who receives it ties (clause 6).
-pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
-    if v == NONE { return };
-    let (t, line) = cx.here.trace.val(v);
-    if !cx.borrows(t) { return };
-    let hs = r.of(v);
-    let what = match (how, cx.here.is) {
+impl Eq for Leaving = DeriveEq;
+
+// What leaves the code so, as a message names it.
+pub fn leaving(cx: &Cx, how: Leaving) -> String with Alloc, Panic {
+    match (how, cx.here.is) {
         (Inner, _) => String::from_str("the result of the closure"),
         (Value, Unit_::Clause(_, _) | Unit_::Finally(_)) => say_escape::leaving(
             cx,
@@ -765,7 +764,16 @@ pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
         (Value, _) => String::from_fmt(f"the result of `{show::text(cx, cx.here.unit)}`"),
         (Resume, _) => say_escape::leaving(cx, say_escape::Leaving::Resume),
         (Abort, _) => say_escape::leaving(cx, say_escape::Leaving::Abort),
-    };
+    }
+}
+
+// Value `v` leaves the code: it may point into no shape but one that who receives it ties (clause 6).
+pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
+    if v == NONE { return };
+    let (t, line) = cx.here.trace.val(v);
+    if !cx.borrows(t) { return };
+    let hs = r.of(v);
+    let what = leaving(cx, how);
     let l = declared(cx);
     let some = false;
     let found: Buf<Dep> = Buf::new();
