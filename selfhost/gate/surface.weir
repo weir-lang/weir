@@ -23,7 +23,7 @@ use elab::unused::{accepted_only, in_place};
 use gate::header::{Header, Pair, header};
 use gate::notation::{notation};
 use gate::part::{Chosen, Judge, files_in};
-use gate::runs::{Subject, accepted, refused};
+use gate::runs::{Subject, accepted, accepted_wrongly, refused};
 use gate::shelf::{Beside, Shelf};
 use gate::verdict::{Broken, Dies, Unjudged, differ};
 use interp::compile::{compile};
@@ -283,9 +283,13 @@ fn compared(
     let gap: Option<String> = None;
     let left = checked(path, &mut cx, &mut steps, &mut gap);
     let of = &cx.hir.sources;
-    if let Some(why) = differ(&h.errors, &pairs(&cx.faults, Severity::Error, of)) {
-        return Some(why)
-    };
+    let told = pairs(&cx.faults, Severity::Error, of);
+    let wrong = differ(&h.errors, &told);
+    // One that breaks a rule of the surface leaves no program to run.
+    let runs = !h.errors.iter().any(|e| e.rule.as_bytes().starts_with(b"S-"));
+    // One the check passes is run all the same: what stops the run is a hole, which no list excuses.
+    let passed = wrong.is_some() && told.is_empty() && runs && gap.is_none();
+    if !passed && wrong.is_some() { return wrong };
     if let Some(why) = differ(&h.warnings, &pairs(&cx.faults, Severity::Warning, of)) {
         return Some(String::from_fmt(f"warnings: {why}"))
     };
@@ -298,8 +302,6 @@ fn compared(
         if let Some(why) = notation(&out, text, also) { return Some(why) }
     };
     let accept = h.errors.is_empty();
-    // One that breaks a rule of the surface leaves no program to run.
-    let runs = !h.errors.iter().any(|e| e.rule.as_bytes().starts_with(b"S-"));
     if let Some(c) = core {
         if !runs { return Some(String::from_str("a transcription breaks a rule of the surface")) };
         if accept {
@@ -323,6 +325,7 @@ fn compared(
     let trees = Trees::new(std, prog);
     let code = compile(&mut trees);
     let s = Subject { code: &code, places: &trees.prog.places, texts: of };
+    if passed && let Some(why) = wrong { return Some(accepted_wrongly(&s, &h, why)) };
     if accept { accepted(&s, &h, &steps) } else { refused(&s, &h) }
 }
 
