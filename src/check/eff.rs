@@ -1088,7 +1088,7 @@ pub(super) struct CapInfo {
     /// always a canonical installation (R-Canon clauses 1, 5, 10), whose handler has no fields.
     pub(super) canon_nested: bool,
     /// The handler a `with` in view installs it from, as Core W names it; `None` for a
-    /// capability parameter. Diagnostics alone read it (a fix declaring it `shared`).
+    /// capability parameter. A perform reads what its clause stores (`InstSummary::within`).
     pub(super) handler: Option<Rc<str>>,
     /// A `with` in view installs it from a handler whose clauses forward their `held`
     /// arguments (R-Held clause 1): the uids of the Δ_inst capabilities they forward to, the

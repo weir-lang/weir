@@ -2,7 +2,6 @@
 
 use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
-use super::expr::Asked;
 use super::holders::PosKind;
 use super::loanstate::{LoanPlace, Receiver};
 use super::places::{Landing, RegionStore};
@@ -1256,7 +1255,7 @@ impl<'p> Checker<'p> {
                 .map(|((o, t), kept)| match t {
                     Ty::Fn(..) => Default::default(),
                     _ => {
-                        let mut reached = ctx.reach_atoms(flow, o);
+                        let mut reached = ctx.reach_handed(flow, o);
                         reached.extend(*kept);
                         (reached, self.region_owners(ctx, flow, t))
                     }
@@ -2387,22 +2386,43 @@ impl<'p> Checker<'p> {
             &[held][..],
             &[None][..],
         );
-        self.unseen_store(ctx, flow, parts, span);
+        self.unseen_store(ctx, flow, parts, &|_| true, span);
+    }
+
+    /// Whether the body of the closure of type `t` may store in one of its captures a borrow of
+    /// another (R-Store clause 18); `None` where `t` is no closure's.
+    fn closure_stores_within(&mut self, t: &Ty) -> Option<bool> {
+        let Ty::Named(n, ..) = t else { return None };
+        if !n.starts_with(crate::syntax::CLOSURE_STRUCT) {
+            return None;
+        }
+        let h = self.idx.closure_handler(n);
+        let own = |x: &Option<(String, usize)>| matches!(x, Some((_, 0)));
+        Some(h.is_none_or(|h| self.handler_summary(h).within.iter().any(own)))
     }
 
     /// R-Store clause 18 where the code run is not seen here (an op's clause, a `fn` value's
     /// body): what each argument points to may gain what that argument itself brings. One
     /// whose storage holds no `&mut` gains nothing new: what it holds freezes all it reaches.
     /// Nor does a type parameter's value: this code sees no storage in it, and says of its own
-    /// parameter of one that it may (`InstSummary::gains`).
-    fn unseen_store(&mut self, ctx: &mut Ctx, flow: &mut Flow, parts: WriteBack<'_>, span: Span) {
-        let reached: Vec<BTreeSet<usize>> = (parts.2.iter().zip(parts.0))
-            .map(|(o, t)| match t {
+    /// parameter of one that it may (`InstSummary::gains`). `stores`: whether it may in argument
+    /// `i`, where its code is known.
+    fn unseen_store(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        parts: WriteBack<'_>,
+        stores: &dyn Fn(usize) -> bool,
+        span: Span,
+    ) {
+        let reached: Vec<BTreeSet<usize>> = (parts.2.iter().zip(parts.0).enumerate())
+            .map(|(i, (o, t))| match t {
+                _ if !stores(i) => BTreeSet::new(),
                 Ty::Borrow(_, p, _) if matches!(**p, Ty::Param(_)) || !self.has_mut_borrow(p) => {
                     BTreeSet::new()
                 }
                 Ty::Fn(..) | Ty::Param(_) => BTreeSet::new(),
-                _ => ctx.reach_atoms(flow, o),
+                _ => ctx.reach_handed(flow, o),
             })
             .collect();
         let alone = (0..reached.len())
@@ -2547,14 +2567,23 @@ impl<'p> Checker<'p> {
                 Ty::Borrow(_, p, _) => &**p,
                 t => t,
             };
+            // Whether the callee may store in one part of what this argument brings a borrow of
+            // another: where its summary says, or nothing does. Of a closure, whose captures no
+            // code but its body sees, only where that does.
+            let within = gains.get(&i).is_none_or(|from| from.contains(&i))
+                && self.closure_stores_within(into) != Some(false);
             // An argument whose borrows are all shared hands an `&mut`'s storage none.
             let holds = self.has_mut_borrow(into);
             let unlike = |j: usize| {
                 holds && j != i && (tys.get(j)).is_some_and(|t| self.idx.borrows_unlike(t, into))
             };
+            let stored = |j: usize| match j == i {
+                true => within,
+                false => gains.get(&i).is_none_or(|from| from.contains(&j)),
+            };
             let handed: Vec<BTreeSet<usize>> = (handed.iter().enumerate())
                 .map(|(j, s)| {
-                    if j != i && gains.get(&i).is_some_and(|from| !from.contains(&j)) {
+                    if !stored(j) {
                         return BTreeSet::new();
                     }
                     let mut kept = owners.get(j).cloned().unwrap_or_default();
@@ -2571,14 +2600,8 @@ impl<'p> Checker<'p> {
                     && (handed.iter().enumerate()).all(|(j, s)| j == i || !s.contains(&o))
             };
             let given = |o: usize| ctx.may_hold_only(&o);
-            // Whether the callee may store in one part of what this argument brings a borrow of
-            // another: where its summary says, or nothing does.
-            let within = gains.get(&i).is_none_or(|from| from.contains(&i));
-            // A value of several pointers may hand what one points at to another. A closure's
-            // captures are its own body's to store, which its literal was asked of.
-            let closure =
-                matches!(t, Ty::Named(n, ..) if n.starts_with(crate::syntax::CLOSURE_STRUCT));
-            let each = within && !matches!(t, Ty::Param(_)) && !closure;
+            // A value of several pointers may hand what one points at to another.
+            let each = within && !matches!(t, Ty::Param(_));
             let several = each && !matches!(t, Ty::Borrow(..));
             let itself = |o: usize| !several && ctx.points_at((&own, &shapes), o) || given(o);
             let kept: BTreeSet<usize> = (handed.iter().flatten().chain(extra).copied())
@@ -2603,19 +2626,35 @@ impl<'p> Checker<'p> {
                 origins: &again,
                 within: &alone,
             });
-            // What this argument alone hands, a callee that stores none of it in another part
-            // makes no pair of (R-Loan clause 32).
-            let told = (kept.iter().copied())
-                .filter(|&o| !within && only_here(o))
-                .collect();
             // Such a store is this code's own too, for its summary to say, though what the
             // storage holds already it does not gain; storage that holds no `&mut` gains none
-            // (`unseen_store`).
-            if within && !closure && holds && handed.get(i).is_some_and(|s| !s.is_empty()) {
-                // Past a handle no code stores a borrow unseen (R-Store clause 2).
+            // (`unseen_store`), and past a handle no code stores a borrow unseen (clause 2).
+            let in_place = {
                 let at = self.holder_positions(t);
-                let in_place =
-                    (at.list.iter()).any(|p| p.kind == PosKind::Mut && p.handle.is_none());
+                (at.list.iter()).any(|p| p.kind == PosKind::Mut && p.handle.is_none())
+            };
+            // Drop glue stores no borrow past `self` (`assign`), by a callee either: what it
+            // points to is the caller's, who sees no call.
+            let own = |x: usize| ctx.handler_storage(x) || ctx.self_stands.contains(&x);
+            if ctx.self_ty.is_some() && in_place {
+                // One of this code's own storage `gain_origins` names.
+                let stored = |o: usize| {
+                    let reached = flow.reach(&BTreeSet::from([o]));
+                    (ctx.left_behind(flow, reached.into_iter(), OpResult::default())).is_none()
+                };
+                // An owner's region names what its type shows (`concrete_borrow`).
+                let past = |(x, at): &(usize, Option<Ty>)| {
+                    let typed = at.as_ref().or(ctx.stood_ty(*x));
+                    own(*x)
+                        && typed.is_none_or(|t| self.concrete_borrow(t) || self.idx.opaque_in(t))
+                        && (kept.iter()).any(|&o| stored(o) && self.may_hold(ctx, flow, typed, o))
+                };
+                if self.store_reach(ctx, flow, h).iter().any(past) {
+                    let msg = "a borrow is stored outside local storage, where its origin cannot be confined";
+                    self.err(Rule::Store, span, msg);
+                }
+            }
+            if within && holds && handed.get(i).is_some_and(|s| !s.is_empty()) {
                 for (x, _) in self.store_reach(ctx, flow, h) {
                     if !ctx.stored_into(x) {
                         continue;
@@ -2631,7 +2670,7 @@ impl<'p> Checker<'p> {
                     }
                 }
             }
-            self.add_origins(ctx, flow, h, (&kept, &told), again, span);
+            self.add_origins(ctx, flow, h, &kept, again, span);
         }
         // Mutex payloads an argument reaches, where the call may lock.
         let all: BTreeSet<usize> = handed.iter().flatten().chain(extra).copied().collect();
@@ -2762,7 +2801,7 @@ impl<'p> Checker<'p> {
                         false => unclosed,
                     };
                     flow.elided_gains.extend(gains.into_iter().map(|x| (h, x)));
-                    self.gain_origins(ctx, flow, (h, Asked::default()), &kept, span);
+                    self.gain_origins(ctx, flow, (h, &[]), &kept, span);
                 }
             }
         }
@@ -2883,7 +2922,7 @@ impl<'p> Checker<'p> {
                 .collect();
             if !kept.is_empty() {
                 let nodes = nodes.iter().map(|&x| (x, None)).collect();
-                self.add_origins(ctx, flow, &nodes, (&kept, &BTreeSet::new()), None, span);
+                self.add_origins(ctx, flow, &nodes, &kept, None, span);
             }
         }
     }
@@ -4422,7 +4461,7 @@ impl<'p> Checker<'p> {
             let at = (span, what.as_str());
             here.join(self.fn_value_call(ctx, flow, call, Body::Unseen, (&all, a.parts()), at));
             let parts = (&a.tys[..], &a.holders[..], &a.origins[..], &a.lent[..]);
-            self.unseen_store(ctx, flow, parts, span);
+            self.unseen_store(ctx, flow, parts, &|_| true, span);
         }
         let mut handed = a.origins.clone();
         handed.push(flow.origins(id).clone());
@@ -4457,7 +4496,7 @@ impl<'p> Checker<'p> {
         eff.join(here);
         let cb_ret = ret.map_regions(&cb_region);
         // The body reads through the borrows it is given as they are here (R-Escape clause 1).
-        let mut origins = ctx.reach_atoms(flow, &a.all_origins());
+        let mut origins = ctx.reach_handed(flow, &a.all_origins());
         origins.extend(ran);
         ExprInfo::new(cb_ret, eff).with_origins(origins)
     }
@@ -4696,7 +4735,7 @@ impl<'p> Checker<'p> {
             let kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
-            self.gain_origins(ctx, flow, (x, Asked::default()), &kept, *span);
+            self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
         }
         let mut stored = (lent.iter()).flat_map(|&r| flow.stores.range((r, 0)..=(r, usize::MAX)));
         if stored.any(|((_, o), _)| lent.contains(o))
@@ -5653,9 +5692,9 @@ impl<'p> Checker<'p> {
                         _ => held.extend(o.iter().copied()),
                     }
                 }
-                ctx.reach_atoms(flow, &held)
+                ctx.reach_handed(flow, &held)
             }
-            None => ctx.reach_atoms(flow, &a.origins.iter().flatten().copied().collect()),
+            None => ctx.reach_handed(flow, &a.origins.iter().flatten().copied().collect()),
         };
         a.locks = got
             .iter()
@@ -8066,11 +8105,11 @@ impl<'p> Checker<'p> {
                         false => o.clone(),
                     })
                     .collect();
-                ctx.reach_atoms(flow, &held)
+                ctx.reach_handed(flow, &held)
             }
             // The clause reads through the borrows it is given as they are here (R-Escape
             // clause 1).
-            (None, None) => ctx.reach_atoms(flow, &a.all_origins()),
+            (None, None) => ctx.reach_handed(flow, &a.all_origins()),
         };
         // The instance and what it depends on must still be owned (R-Escape), on this thread.
         self.perform_use(ctx, flow, &info, cap, span);
@@ -8261,7 +8300,15 @@ impl<'p> Checker<'p> {
         let parts = (&a.tys[..], &a.holders[..], &a.origins[..], &a.lent[..]);
         let performs = std::slice::from_ref(&info);
         self.clauses_store(ctx, flow, (&a.tys, &a.origins), performs, span);
-        self.unseen_store(ctx, flow, parts, span);
+        // The clause a `with` in view installed says what it stores so, but a trait bound's,
+        // which stands for whichever is supplied.
+        let known = (info.handler.as_deref().and_then(|h| self.idx.handler(h)))
+            .filter(|h| h.foreign.is_none() && !self.idx.is_canon_bound(&h.name))
+            .map(|h| self.handler_summary(h));
+        let stores = |i: usize| {
+            (known.as_ref()).is_none_or(|s| s.within.contains(&Some((op.to_string(), i))))
+        };
+        self.unseen_store(ctx, flow, parts, &stores, span);
         self.write_back(ctx, flow, parts, (&[], &inst), span);
         origins.extend(inst);
         // A clause that may be `terminal` runs its callback arguments under its halting frame,

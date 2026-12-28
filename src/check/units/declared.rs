@@ -520,6 +520,8 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         moves,
         // An interface states none: a parameter may come to hold anything.
         gains: _,
+        // A function has none.
+        within: _,
         destroys,
         stores,
         // A function's is empty (`InstSummary::destroy_pools`).
@@ -833,6 +835,7 @@ mod tests {
             writes,
             moves,
             gains: _,
+            within: _,
             destroys,
             stores,
             destroy_pools,
@@ -902,6 +905,7 @@ mod tests {
             writes,
             moves,
             gains: BTreeMap::new(),
+            within: BTreeSet::new(),
             destroys,
             stores,
             destroy_pools,

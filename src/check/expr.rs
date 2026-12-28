@@ -1380,7 +1380,7 @@ impl<'p> Checker<'p> {
         ctx.release(flow, mark);
         let met = self.held_beside(
             (ctx, flow),
-            (None, Asked::default()),
+            (None, &[]),
             &origins,
             || "this array".into(),
             span,
@@ -1432,7 +1432,7 @@ impl<'p> Checker<'p> {
             }
             .into()
         };
-        let met = self.held_beside((ctx, flow), (None, Asked::default()), &origins, what, span);
+        let met = self.held_beside((ctx, flow), (None, &[]), &origins, what, span);
         origins.retain(|o| !met.contains(o));
         // An unplaced literal none of whose payloads gave a home, and whose position expects
         // no home of its type, is in the ambient region (R-Home clause 10).
@@ -2909,12 +2909,8 @@ impl<'p> Checker<'p> {
                         path: lp.path,
                     })
                     .collect();
-                let asked = Asked {
-                    written: &written,
-                    told: None,
-                };
                 for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
-                    self.gain_origins(ctx, flow, (h, asked), &kept, span);
+                    self.gain_origins(ctx, flow, (h, &written), &kept, span);
                 }
             }
             None => self.err(
@@ -3357,34 +3353,21 @@ pub(super) struct Again<'a> {
     pub(super) within: &'a BTreeSet<usize>,
 }
 
-/// What a store that gives storage a loan is asked of (`Checker::held_beside`): the places it
-/// replaces, and the loans the code storing them is itself asked of.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Asked<'a> {
-    pub(super) written: &'a [Spot],
-    pub(super) told: Option<&'a BTreeSet<usize>>,
-}
-
 impl<'p> Checker<'p> {
     /// Where a callee handed `holders` may store, there and past them (`store_reach`), gains
     /// `origins` (a weak update; `gains`), but none of what `again` says is held already.
-    /// `told` of them the callee's own body is asked of (`Asked`).
     pub(super) fn add_origins(
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
         holders: &Landed,
-        (origins, told): (&BTreeSet<usize>, &BTreeSet<usize>),
+        origins: &BTreeSet<usize>,
         again: Option<Again<'_>>,
         span: Span,
     ) {
-        let asked = Asked {
-            told: Some(told),
-            ..Asked::default()
-        };
         let nodes = self.store_reach(ctx, flow, holders);
         for (h, kept) in self.gains(ctx, flow, &nodes, origins, again) {
-            self.gain_origins(ctx, flow, (h, asked), &kept, span);
+            self.gain_origins(ctx, flow, (h, &[]), &kept, span);
         }
     }
 
@@ -3428,7 +3411,10 @@ impl<'p> Checker<'p> {
                     || (ctx.gone_past(&Vec::from_iter(own.iter().copied()))).contains(&o)
                     // None moves into storage the `&mut` that reaches it.
                     || (ctx.nodes.loans.get(&o))
-                        .is_some_and(|l| l.excl && flow.reach(&l.base).contains(&h))
+                        .is_some_and(|l| {
+                            let lies = l.base.iter().flat_map(|&b| ctx.element_storage(b));
+                            l.excl && flow.reach(&lies.chain(l.base.iter().copied()).collect()).contains(&h)
+                        })
             };
             let held_again = |a: &Again<'_>, o: usize| {
                 a.holders.contains(&h) && a.origins.contains(&o)
@@ -3494,7 +3480,7 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &Ctx,
         flow: &mut Flow,
-        (h, asked): (usize, Asked<'_>),
+        (h, written): (usize, &[Spot]),
         origins: &BTreeSet<usize>,
         span: Span,
     ) {
@@ -3542,7 +3528,7 @@ impl<'p> Checker<'p> {
             }
         }
         let what = || format!("`{}`", ctx.locals[h].label());
-        let refused = self.held_beside((ctx, flow), (Some(h), asked), origins, what, span);
+        let refused = self.held_beside((ctx, flow), (Some(h), written), origins, what, span);
         if !refused.is_empty() {
             return;
         }

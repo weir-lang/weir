@@ -37,6 +37,8 @@ pub(in crate::check) enum Query {
     Synchronised,
     Unplain,
     UnplainOrMut,
+    /// `Unplain`, a raw pointer as what it points to (`cell_in`).
+    Cell,
 }
 
 /// One type walk (`Index::walk`): the (query, type) pairs it has entered, finished or not.
@@ -2001,6 +2003,15 @@ impl<'p> Index<'p> {
                 s.unplain_walk(Query::UnplainOrMut, t, tps, seen)
             })
     }
+    /// Whether code handed a shared borrow of `ty` may store a borrow through it: where `ty` is
+    /// not plain (`plain_through_shared`), but for raw storage, whose elements such code only
+    /// reads (a `Buf`'s; R-Store clause 14).
+    pub(in crate::check) fn cell_in(&self, ty: &Ty) -> bool {
+        !self.expansive.is_empty()
+            || self.asked_bool(Query::Cell, ty, TParams::NONE, |s, t, tps, seen| {
+                s.unplain_walk(Query::Cell, t, tps, seen)
+            })
+    }
     /// Whether a part a value of `ty` holds by value is opaque (`parts_in`) and may be, or hold,
     /// any borrow. A region owner or a handle is none: what is stored past it lies in its region
     /// (R-Store clause 3).
@@ -2024,7 +2035,7 @@ impl<'p> Index<'p> {
                 })
     }
     /// `plain_through_shared`'s complement, one part at a time, and with `query`
-    /// `Query::UnplainOrMut` `plain_without_mut`'s: every form of type is named, so a new one
+    /// `Query::UnplainOrMut` `plain_without_mut`'s, `Query::Cell` `cell_in`: every form of type is named, so a new one
     /// is a build error here, not a silent pass.
     fn unplain_walk(&self, query: Query, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
         match ty {
@@ -2042,6 +2053,7 @@ impl<'p> Index<'p> {
             | Ty::Simd(..)
             | Ty::Mask(..) => false,
             Ty::Borrow(Mutability::Mut, ..) if query == Query::UnplainOrMut => true,
+            Ty::Ptr(_, t) if query == Query::Cell => self.unplain_walk(query, t, tps, seen),
             Ty::Borrow(_, t, _)
             | Ty::Boxed(_, t)
             | Ty::Slice(t)
