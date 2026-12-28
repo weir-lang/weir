@@ -368,7 +368,7 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
         // The use of an owner that is gone is the mistake, and no later one of its region is.
         Misses(l) => if let Some(r) = cx.local_of(l).region { told.push(r) },
         Reaches(t) => if let Some(r) = s.lost_region(cx, t) {
-            tells(Rule::Escape, line, || say_escape::field_lost(cx, r, s.over(r), line))
+            tells(Rule::Escape, line, || say_escape::field_lost(cx, r, s.unbound(r), line))
         },
         Owns(l, by) => if let Some(r) = cx.local_of(l).region {
             if s.is_gone(l) || s.over(r).is_some() {
@@ -422,7 +422,7 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                     s.named(cx, cx.local_of(p.root).ty, &mut beside);
                     for &o in &beside {
                         let Node::Region(r) = o.node else { continue };
-                        if !ends.contains(&r) || o.ended.is_some() { continue };
+                        if !ends.contains(&r) || s.over(r).is_some() { continue };
                         let o = Origin { ended: Some(at), ..o };
                         let how = Use::By(Who::Local(p.root));
                         tells(Rule::Escape, line, || say_escape::gone(cx, how, o, false));
@@ -559,6 +559,7 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             let found = outlived(cx, s, &ended, v, guarded, line);
             lefts(cx, &found, Some(at), line);
             names_ended(cx, s, &ended, v, at);
+            regions_ended(cx, s, &ended, at, line);
             // An abort's releases are told where it is.
             if cx.here.trace.landings.contains(at) { return };
             for i in 0..ls.count() {
@@ -696,7 +697,7 @@ fn names_ended(cx: &mut Cx, s: &Nodes, ended: &Buf<LocalId>, v: ValId, at: usize
     for &e in ended {
         let State(i) = node_of(e) else { continue };
         let line = cx.here.trace.insts[i.0].at;
-        let rs = s.owned_by(Node::Inst(i));
+        let rs = s.bound_by(i);
         if rs.is_empty() { continue };
         let names = |t: TyId| {
             let of: Buf<Region> = Buf::new();
@@ -718,6 +719,36 @@ fn names_ended(cx: &mut Cx, s: &Nodes, ended: &Buf<LocalId>, v: ValId, at: usize
             if is_named_across(cx, l, at) {
                 tells(Rule::Escape, line, || say_escape::outlives(cx, l, r))
             }
+        }
+    }
+}
+
+// Judges the locals outside a scope that ends by row `at`, at `line`, that name the region of one of its
+// `ended`, and are used after: whether that was moved out of it or not (clause 10).
+fn regions_ended(cx: &mut Cx, s: &Nodes, ended: &Buf<LocalId>, at: usize, line: u32) with Checking {
+    if cx.here.trace.landings.contains(at) { return };
+    let rs: Buf<Region> = Buf::new();
+    let depth = 0u32;
+    for &e in ended {
+        let Node::Local(l) = node_of(e) else { continue };
+        let of = cx.local_of(l);
+        depth = of.depth;
+        // A path that leaves the scope early is told of at its end.
+        if !cx.here.trace.params.contains(&l) { line = cx.here.trace.closed_at(l) ?? line };
+        if let Some(r) = of.region && !(cx.ty(of.ty) is Ty::Borrow(_, _)) && !rs.contains(&r) {
+            rs.push(r)
+        }
+    };
+    if rs.is_empty() { return };
+    for i in 0u32..origin::number(cx.locals.len()) {
+        let l = LocalId(i);
+        // What a closure captured is judged where that is used.
+        if ended.contains(&l) || s.is_gone(l) || cx.local_of(l).depth != depth { continue };
+        let of: Buf<Region> = Buf::new();
+        cx.types.regions(cx.local_of(l).ty, &mut of);
+        let r = of.iter().find(|r| rs.contains(*r)).copied() ?? continue;
+        if is_named_across(cx, l, at) {
+            tells(Rule::Escape, line, || say_escape::outlives(cx, l, r))
         }
     }
 }
@@ -1371,15 +1402,15 @@ fn lost(
     if let Node::Local(l) = by {
         // One that an earlier turn moved is at fault for that (W-Move).
         let turned = found.iter().any(|o| o.ended.is_some_and(|at| now < at));
-        if s.is_gone(l) && turned { return None };
-        // What moved its owner out of it left it the storage.
-        if let (Some(r), false) = (cx.local_of(l).region, s.is_gone(l)) {
-            let held = !(cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) | Ty::Owner(_, _, _));
-            if let (Some(at), true) = (s.over(r), held) {
-                found.push(Origin { ended: Some(at), ..whole(Node::Region(r), ERROR, 0) })
-            }
-        }
+        if s.is_gone(l) && turned { return None }
     };
+    // The instance that is made of a value and of an owner beside it binds the region, and code that is
+    // given a raw pointer answers for where that leads.
+    let raw = if let Val(v) = by { cx.ty(cx.here.trace.val(v).0) is Ty::Ptr(_, _) } else { false };
+    found.retain(|o| {
+        let Node::Region(r) = o.node else { return true };
+        s.over(r).is_some() || !raw && !(o.ended.is_some() && is_taken(cx, s, r, now))
+    });
     if let Node::Inst(i) = by {
         // One that serves an owner's region is that owner's (R-Owner).
         if let Some(l) = cx.here.trace.insts[i.0].owner {
@@ -1451,6 +1482,19 @@ fn lost(
         }
     };
     None
+}
+
+// Whether the owner of `r` waits by row `at` for the `with` that takes it.
+fn is_taken(cx: &Cx, s: &Nodes, r: Region, at: usize) -> Bool with Panic {
+    let Some(Node::Val(v)) = s.carrier(r) else { return false };
+    if !(cx.ty(cx.here.trace.val(v).0) is Ty::Owner(_, _, _)) { return false };
+    cx.here.trace.rows[at..].iter().any(
+        |x| if let Installs(_, vs) = x.act {
+            rows(&cx.here.trace.lists, vs).contains(&v)
+        } else {
+            false
+        },
+    )
 }
 
 // `o` of a region whose owner a field of an instance took, as of that instance: its `with` ended it.
@@ -1730,6 +1774,13 @@ fn outlived(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, 
         };
         let read = !unread(by);
         let after = own(by) && read && o.node is Node::Local(_) && !own(o.node);
+        // The owner of a region goes with the unit, wherever it was handed on to.
+        if let (Behind(p), Node::Region(r)) = (by, o.node) && ended.contains(&Node::Local(p)) {
+            if o.ended.is_some() && !names_region(cx, cx.local_of(p).ty, r) {
+                let rule = if cx.local_of(p).depth == 0 { Rule::Store } else { Rule::Escape };
+                out.push((rule, Left { by, of: o.node, line: o.line, task: None, got: o.line }))
+            }
+        };
         if ended.contains(&by) && !after || !ended.contains(&o.node) || before { continue };
         // Of an instance and its state, the state.
         if let Inst(i) = o.node {
@@ -1793,9 +1844,18 @@ fn outlived(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, 
             // One whose owner went on is the owner's that has it by now.
             Region(r) => {
                 let l = owner_of(cx, r);
+                // What has it still is told where that is used.
+                if s.over(r).is_some() { continue };
                 if l.is_some_and(|l| s.is_gone(l)) {
                     match s.carrier(r) {
                         Some(Node::Local(m)) if !s.is_gone(m) => {
+                            // A closure's own is not there when what this was made after ends.
+                            if let Node::Local(x) = o.node
+                                && x.0 < m.0
+                                && cx.local_of(x).depth < cx.local_of(m).depth
+                            {
+                                continue
+                            };
                             l = Some(m);
                         },
                         // It leaves the scope as its value.
@@ -1820,6 +1880,12 @@ fn outlived(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, 
         }
     };
     out
+}
+
+fn names_region(cx: &Cx, t: TyId, r: Region) -> Bool with Alloc, Panic {
+    let of: Buf<Region> = Buf::new();
+    cx.types.regions(t, &mut of);
+    of.contains(&r)
 }
 
 // Whether the unit is a `finally` or drop glue.

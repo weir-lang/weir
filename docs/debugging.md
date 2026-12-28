@@ -169,3 +169,8 @@ The tools are in docs/commands.md; a finding becomes a decision and a corpus cas
   A row copy of a generic function carries the user's spans, so a halt inside a generic function of the user's own, called from several places with iterators, names the first place it was called from (open since round r12553).
 - **A reject case's set against what `weir check` prints**: the surface suite's judge counts every (rule, line) pair, and `weir check` prints one diagnostic where two share a call (R-call-fn-bound-moved: the W-Move at a moved callee's call, not the R-Escape there).
   Read a case's set from the suite's failure message.
+- **A scope of `systemd-run -p MemoryMax=` that meets its limit** ends whole: the program prints nothing and exits 143. `-p OOMPolicy=continue` ends only the process that asked.
+- **A probe that switches code by an environment variable of its own** needs `WEIR_CHECK_CACHE=0`: the kept check is keyed on `WEIR_SCHEMA_MUTANT` alone, so any other variable reads the last answer.
+- **What a check costs**: the first run of a new binary takes six times a later one on a large program, since it keeps its answers. Compare first runs with first runs.
+- **`weir check --format short`** writes its diagnostics to stderr and `ok` to stdout: a script that counts errors on stdout counts none.
+- **Rows of a matrix with one symptom** may have several causes: item 242 of backlog L70 was one program and nine rows, and two causes.
