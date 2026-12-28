@@ -35,7 +35,7 @@ use check::row;
 use check::row::{Follow, Unit_};
 use check::nodes;
 use check::pair;
-use check::pair::{But, Pair};
+use check::pair::{Pair};
 use check::served;
 use check::served::{Serving};
 use check::say_bound::{because};
@@ -127,8 +127,8 @@ pub struct Run {
     pub draws: Bool,
     // What the fields of the instance that was left last held.
     pub left: Buf<Held>,
-    // What storage that gains loans is asked of but these, and what the row refused so.
-    pub but: But,
+    // The place that a store replaces, and the pairs that the row was refused for (R-Loan clause 32).
+    pub over: Buf<Spot>,
     pub paired: Buf<Pair>,
     // The states that aborts of the node took out of it, each to the `with` of the capability.
     exits: Buf<(InstId, Path)>,
@@ -387,7 +387,7 @@ fn follow(cx: &mut Cx, all: &Follow) -> Option<(Run, Buf<Option<Path>>)> with Al
         unseen: Buf::new(),
         backed: Buf::new(),
         left: Buf::new(),
-        but: But::new(),
+        over: Buf::new(),
         paired: Buf::new(),
         drawn: Drawn::new(cx, all),
         serving: Serving::new(),
@@ -1760,9 +1760,9 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         if steps.is_empty() || covers is Covers::All {
             r.u.put(root, hs)
         } else {
-            r.but.written.push(s.clone());
+            r.over.push(s.clone());
             pair::gains(cx, r, root, &mut hs);
-            r.but.written.clear();
+            r.over.clear();
             r.u.knots_in(cx, root, &hs);
             r.u.stays(root, &hs);
             r.u.add(root, &hs)
@@ -1803,6 +1803,16 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             // It lies whole in what is written through: that is judged where it is read.
             own.retain(|h| !is_reshaped(r, *h) || r.u.web.end_of(h.end).row != e.row)
         };
+        // What lies beside the place stays there, as in a local.
+        if !s.path.is_empty() {
+            for d in &s.base {
+                for h in &r.u.of(d) {
+                    if h.end == LIVE || own.contains(h) { continue };
+                    let by = r.u.web.end_of(h.end);
+                    if by.how is How::Written && by.row != e.row { own.push(*h) }
+                }
+            }
+        };
         used(cx, r, Who::Local(p.root), &own, at)
     };
     if let Some((d, beside)) = place {
@@ -1817,9 +1827,9 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             r.u.web.clears(&mut r.u.now, d)
         }
     };
-    r.but.written.push(s.clone());
+    r.over.push(s.clone());
     lands(cx, r, &s.base, Some(t), &hs);
-    r.but.written.clear()
+    r.over.clear()
 }
 
 // Whether a write ended a loan by which local `l`, an `&mut`, leads where it does.
@@ -1860,6 +1870,7 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
     if hs.is_empty() { return };
     for d in into {
         if !r.u.is_storage(d) { continue };
+        stores_within(cx, r, d, t, hs);
         let out: Buf<Held> = Buf::new();
         for h in hs { if h.of != d && r.u.may_hold(cx, t, h.of) { out.push(*h) } };
         stray::gains(cx, r, d, false, &out);
@@ -1867,6 +1878,27 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
         r.u.knots_in(cx, d, &out);
         r.u.stays(d, &out);
         r.u.add(d, &out)
+    }
+}
+
+// Of `hs`, some may be stored in `d`: where both came by one parameter, its callers are told that what one
+// part of an argument leads to may come to borrow what another does (R-Store clause 18). One stand-in may be
+// both.
+fn stores_within(cx: &mut Cx, r: &mut Run, d: Dep, t: Option<TyId>, hs: &[Held]) with Alloc, Panic {
+    let l = r.u.param_of(d) ?? return;
+    if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return };
+    let i = number(param_at(cx, l));
+    if r.u.gained.contains(&(i, i)) { return };
+    let own = r.dep(slot(l));
+    for h in hs {
+        if h.end != LIVE || !r.u.may_hold(cx, t, h.of) { continue };
+        let of = r.u.reach(&only(h.of));
+        if let Some(o) = r.u.loan(h.of) {
+            of.union_with(&o.at.base);
+        };
+        if of.iter().any(|x| x == own || r.u.param_of(x) == Some(l)) {
+            return r.u.gained.push((i, i))
+        }
     }
 }
 

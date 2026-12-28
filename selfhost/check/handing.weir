@@ -11,6 +11,7 @@ use check::beside;
 use check::canon::{answers_held};
 use check::drawn;
 use check::cx::{Cx, LocalId, OfCaps, Self_, Source};
+use check::conform;
 use check::decl;
 use check::decl::{ALL, FnId, Lends, Param, Shape};
 use check::deferred;
@@ -1146,6 +1147,7 @@ fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Pan
             lands(cx, r, &only(d), t, &there)
         }
     };
+    for a in args, i in 0usize.. { stored_within(cx, r, c, i, a) };
     let locks = match c.what {
         Fn(_) => c.caps.len != 0,
         Op(_, _) => true,
@@ -1155,6 +1157,60 @@ fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Pan
     for i in 0..args.len() {
         let raw = !locks && c.what is Callee::Fn(_) && args[i].v != NONE;
         if locks || raw && into::reaches_raw(cx, args[i].ty) { locked(cx, r, c, args, i) }
+    }
+}
+
+// Where the `&mut`s of operand `a` lead may come to borrow what another part of it brings, by what `c` runs
+// (R-Store clause 18). One whose storage holds no `&mut` gains nothing new: what it holds freezes all that it
+// reaches.
+fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with Alloc, Panic {
+    if a.v == NONE || !cx.has_mut(a.ty) { return };
+    let may = match c.what {
+        Callee::Fn(f) => feet::stores_within(cx, f, i),
+        Op(_, _) | Unseen(_) => true,
+        _ => false,
+    };
+    if !may { return };
+    let direct = match cx.ty(a.ty) {
+        Fn(_) | Ty::Param(_) => return,
+        // This code sees no storage in what a type parameter stands for.
+        Borrow(_, u) => {
+            if cx.ty(u) is Ty::Param(_) || !(c.what is Callee::Fn(_)) && !cx.has_mut(u) { return };
+            true
+        },
+        // A closure's captures are its own body's to store, which its literal was asked of.
+        _ if conform::is_closure(cx, a.ty) => return,
+        _ => false,
+    };
+    let there = if direct {
+        let of = r.live(a.v);
+        lent(cx, r, a.v, &of).base
+    } else {
+        a.writes.clone()
+    };
+    // It is given what lies there already.
+    let own: BitSet<Dep> = BitSet::new();
+    if direct {
+        own.union_with(&there);
+        there.union_with(&r.u.behind(cx, &own));
+    };
+    for d in &there {
+        if !r.u.is_storage(d) { continue };
+        let t = r.u.stood(cx, d);
+        if t.is_some_and(|t| !cx.borrows(t)) { continue };
+        let held = r.u.live(d);
+        let had = r.u.above(&held);
+        let hs: Buf<Held> = Buf::new();
+        for o in &a.reach {
+            if o == d || own.contains(o) || held.contains(o) || had.contains(o) { continue };
+            if let Some(l) = r.u.loan(o) {
+                if direct && excl::meets(&l.at.base, &own) { continue };
+                // None moves into storage the `&mut` that reaches it.
+                if l.excl && r.u.reach(&l.at.base).contains(d) { continue }
+            };
+            hs.push(Held { of: o, end: LIVE })
+        };
+        lands(cx, r, &only(d), t, &hs)
     }
 }
 

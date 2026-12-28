@@ -12,20 +12,6 @@ use check::say_loan;
 use check::types::{Ty, TyId};
 use check::web::{Dep, Held, LIVE, What, made};
 
-// What storage that gains loans is asked of but these.
-pub struct But {
-    // The places that the store replaces (`at.cur = &mut (*at.cur).next`).
-    pub written: Buf<Spot>,
-    // The loans that the code storing them is asked of itself.
-    pub told: BitSet<Dep>,
-}
-
-impl But {
-    pub fn new() -> But with Alloc {
-        But { written: Buf::new(), told: BitSet::new() }
-    }
-}
-
 // What was refused: told when the row is over.
 pub enum Pair: forget copy {
     // One value or storage has loan `.0` beside `.1`.
@@ -44,7 +30,7 @@ struct Passed {
 pub fn makes(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
     let d = r.dep(made(v));
     let hs = r.u.of(d);
-    let not = refused(cx, r, None, &hs, &But::new());
+    let not = refused(cx, r, None, &hs, &[]);
     if not.is_empty() { return };
     hs.retain(|h| !not.contains(h.of));
     r.u.put(d, hs)
@@ -52,25 +38,29 @@ pub fn makes(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
 
 // Storage `d` is to gain `hs`: none of those that are refused.
 pub fn gains(cx: &mut Cx, r: &mut Run, d: Dep, hs: &mut Buf<Held>) with Alloc, Panic {
-    let but = replace(&mut r.but, But::new());
-    let not = refused(cx, r, Some(d), hs, &but);
-    r.but = but;
+    let written = replace(&mut r.over, Buf::new());
+    let not = refused(cx, r, Some(d), hs, &written);
+    r.over = written;
     if !not.is_empty() { hs.retain(|h| !not.contains(h.of)) }
 }
 
 // Of `hs`, what one storage would hold beside an `&mut` that it was taken through, or that `&mut`: the value
-// being made, or `into`.
-fn refused(cx: &mut Cx, r: &mut Run, into: Option<Dep>, hs: &[Held], but: &But) -> BitSet<Dep> with
-    Alloc,
-    Panic,
-{
+// being made, or `into`, where a store replaces what lies at the places `over`
+// (`at.cur = &mut (*at.cur).next`).
+fn refused(
+    cx: &mut Cx,
+    r: &mut Run,
+    into: Option<Dep>,
+    hs: &[Held],
+    over: &[Spot],
+) -> BitSet<Dep> with Alloc, Panic {
     let out: BitSet<Dep> = BitSet::new();
     if !r.u.loans.iter().any(|l| !l.went.is_empty() || !l.excl && !l.at.behind.is_empty()) {
         return out
     };
     let gained: BitSet<Dep> = BitSet::new();
     for h in hs {
-        if h.end == LIVE && is_taken(r, h.of) && !but.told.contains(h.of) {
+        if h.end == LIVE && is_taken(r, h.of) {
             gained.insert(h.of);
         }
     };
@@ -79,7 +69,7 @@ fn refused(cx: &mut Cx, r: &mut Run, into: Option<Dep>, hs: &[Held], but: &But) 
     let excl: Buf<Dep> = Buf::new();
     for of in &gained {
         let past = past(cx, r, &above(r, of));
-        past.retain(|s| !is_replaced(s, but));
+        past.retain(|s| !is_replaced(s, over));
         if !past.is_empty() { passed.push(Passed { of, past }) };
         if is_way(cx, r, of) { excl.push(of) }
     };
@@ -197,8 +187,8 @@ fn is_way(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
     })
 }
 
-fn is_replaced(s: &Spot, but: &But) -> Bool {
-    but.written.iter().any(|w| {
+fn is_replaced(s: &Spot, over: &[Spot]) -> Bool {
+    over.iter().any(|w| {
         w.base.len() == 1 && w.base == s.base && s.path.starts_with(&w.path)
     })
 }
