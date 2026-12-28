@@ -85,11 +85,24 @@ pub fn believed(
             for g in &gaps { outside(&g.what, &g.unit) };
             stop()
         };
-        let again = match next(&mut *e, prog, library, &by, &found) {
+        let again = match next(&mut *e, prog, &std.prog, library, &by, &found) {
             Next::Done => false,
-            Next::Run(ready, some) => {
-                let all = runs(&mut *prog, &ready);
-                learned(all, prog, &mut *e, &mut stopped) || some
+            Next::Run(ready, others, some) => {
+                let changes = some;
+                if !ready.is_empty() {
+                    let all = runs(&mut *prog, &ready);
+                    changes |= learned(all, prog, &mut *e, &mut stopped)
+                };
+                if !others.is_empty() {
+                    let all = runs(&mut std.prog, &others);
+                    // What is wrong with one is found where its module is judged.
+                    for (line, o) in &all {
+                        if o is Outcome::Value(_, _, _) { continue };
+                        outside(b"what evaluating a `const` does", name_of(&std.prog, *line))
+                    };
+                    changes |= learned(all, &std.prog, &mut *e, &mut Buf::new())
+                };
+                changes
             },
             Next::Again => true,
         };
@@ -166,18 +179,19 @@ pub fn evaluated(cx: &mut Cx, p: &mut Program, lines: &[u32]) -> Buf<(u32, Outco
 enum Next {
     // Nothing: what was found stands.
     Done,
-    // The `const`s at these lines are run. Whether some are left out for a fault in their code, which
-    // are wanted still.
-    Run(Buf<u32>, Bool),
+    // The `const`s at these lines are run, and those of the modules that the program is judged against.
+    // Whether some are left out for a fault in their code, which are wanted still.
+    Run(Buf<u32>, Buf<u32>, Bool),
     // The program is judged again, some having no value.
     Again,
 }
 
-// What to do of the `const`s that `e` wants, `found` being the faults there are. One whose code is at
+// What to do of the `const`s that `e` wants, of `prog` and of the `others`, `found` being the faults there are. One whose code is at
 // fault is not run (clause 2): it has no value once the others have theirs.
 fn next(
     e: &mut Evaluated,
     prog: &Program,
+    others: &Program,
     library: &[Bool],
     by: &Units,
     found: &[Found],
@@ -191,17 +205,26 @@ fn next(
             at.insert(d.line, k);
         }
     };
-    let kept: Buf<u32> = Buf::new();
+    let (kept, apart): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
     for w in &e.wanted {
         // std's are judged by its own suite.
         if !w.number && of_std(&prog.places, library, w.line) {
             e.values.insert(w.line, None);
             continue
         };
-        let k = at.get(&w.line).copied() ?? continue;
+        let k = at.get(&w.line).copied() ?? {
+            let is_other = others.items.iter().any(
+                |i| if let Item::Const(d) = i { d.line == w.line } else { false },
+            );
+            // Std, where it has places of its own, is by no module of the program.
+            if is_other && others.places.is_empty() && !of_std(&prog.places, library, w.line) {
+                apart.push(w.line)
+            };
+            continue
+        };
         if bad[k] { kept.push(w.line) } else { ready.push(w.line) }
     };
-    if !ready.is_empty() { return Next::Run(ready, !kept.is_empty()) };
+    if !ready.is_empty() || !apart.is_empty() { return Next::Run(ready, apart, !kept.is_empty()) };
     if kept.is_empty() { return Next::Done };
     for &line in &kept {
         e.blocked.insert(line);

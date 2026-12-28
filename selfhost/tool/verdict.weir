@@ -19,6 +19,7 @@ use std::string::{Display, String, ToBuf, eprintln};
 use diag::{Diagnostic, Json, Severity, refuses, render};
 use ast;
 use diag;
+use elab::heads;
 use elab::reads::{Reads, Seen, reads};
 use elab::unused::{in_place};
 use place::{Sources};
@@ -39,7 +40,7 @@ use tool::runtime::{user_cache};
 use tool::said::{Said};
 use tool::sum::{Key, Sum};
 use tool::toolchain::{Loaded, Reads as How, Toolchain, lacks, tell, unaccepted};
-use word::{first_word};
+use word::{first_word, is_name};
 
 // Another once what is kept, or how it is read, is.
 const FORMAT: Str = "verdict 3";
@@ -430,10 +431,23 @@ impl Store {
             let (l, is, more) = among(of, was, &set, self.by)?;
             if more.is_empty() {
                 let own = l.own.clone();
+                // What is told once the modules are judged is after all that is told of these.
+                let last = l.found.split_off_checked(l.judged.min(l.found.len()));
                 l.found.retain(|d| d.severity == Severity::Error || own.contains(d.at.file));
-                l.found.append(&mut warnings(said, &l)?);
-                if refuses(&l.found) { unaccepted(&mut l) };
+                let others = warnings(said, &l)?;
+                // Of a program that breaks a rule of the surface no import is said to be unused.
+                let is_surface = |d: &Diagnostic| {
+                    d.severity == Severity::Error && d.code.as_bytes().starts_with(b"S-")
+                };
+                if l.found.iter().any(is_surface)
+                    || l.elaborated.as_ref().is_some_and(|cx| cx.prog.lacks())
+                {
+                    others.retain(|d| d.code != "S-UnusedImport")
+                };
+                l.found.append(&mut others);
                 in_place(&mut l.found);
+                l.found.append(&mut last);
+                if refuses(&l.found) { unaccepted(&mut l) };
                 let Some(is) = is else {
                     let sure = is_sure(
                         &l,
@@ -630,18 +644,38 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
             if let Some(&lines) = found.get(&e.name.as_bytes()) { e.lines = lines.to_buf() }
         }
     };
-    let guessed = runs_on(&mut l);
+    // Of what the program had, the edited modules' too: one of theirs that is gone is found after.
+    let heads::Unending { effects, .. } = was.unending(|_| false);
+    let guessed = runs_on(&mut l, &effects);
     if l.core.is_none() || l.imports.is_none() { return other("nothing is left of it") };
     judged(&mut l, of.lib);
     if !l.outside.is_empty() { return other("some of it is not judged here") };
-    if refuses(&l.found) {
-        return if guessed {
-            other("what a copy does is not known")
-        } else {
-            Some((l, None, Buf::new()))
-        }
-    };
     let more: Buf<Buf<u8>> = Buf::new();
+    for i in 0..l.sources.count().wrap::<u32>() {
+        if l.sources.at(i).library || l.own.contains(i) || l.paths.len() <= usize::from(i) {
+            continue
+        };
+        // One that the program had not is judged whatever is wrong with the others.
+        let path = join(b"/", &l.paths[i]);
+        if was.place(&path).is_none() { more.push(path) }
+    };
+    if !more.is_empty() { return Some((l, None, more)) };
+    if refuses(&l.found) {
+        if guessed { return other("what a copy does is not known") };
+        // An evaluation of what other modules have, whose bodies are lowered without the copies.
+        let is_lost = |d: &Diagnostic| {
+            d.code == "R-Comptime" && d.text.as_bytes().starts_with(b"internal error")
+        };
+        if l.found.iter().any(is_lost) { return other("a `const` is not evaluated here") };
+        if l.canons.iter().any(|c| c.unending && !effects.contains(&c.of)) {
+            return other("a clause need not end that did")
+        };
+        // The length of an array is shown by the name of the `const` it is where that was not run.
+        if l.found.iter().any(is_named_length) { return other("a length is not evaluated here") };
+        // What is said of that hangs on the modules there are.
+        if !of.lib && !has_main(&l) { return other("it has no `main`") };
+        return Some((l, None, Buf::new()))
+    };
     let to = Maker::new(by);
     let judged: HashSet<Buf<u8>> = HashSet::new();
     for i in 0..l.sources.count().wrap::<u32>() {
@@ -651,11 +685,8 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
             judged.insert(path);
         } else if let Some(k) = was.place(&path) {
             to.takes(was, &was.modules[k])
-        } else {
-            more.push(path)
         }
     };
-    if !more.is_empty() { return Some((l, None, more)) };
     let (library, _) = adds(&mut l, &mut to)?;
     let std = to.unending(was, &was.std);
     to.over(library, std);
@@ -673,11 +704,30 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
     Some((l, Some(is), more))
 }
 
+fn has_main(l: &Loaded) -> Bool {
+    let Some(core) = &l.core else { return false };
+    core.items.iter().any(
+        |i| if let ast::Item::Fn(d) = i { d.name.as_bytes() == b"main" } else { false },
+    )
+}
+
+// Whether `d` may show the type of an array whose length it has by a name.
+fn is_named_length(d: &Diagnostic) -> Bool {
+    let is_named = |t: &String| {
+        t.as_bytes().split_str(b"; ").skip(1).any(|t| {
+            let (n, _) = t.split_once(b']') ?? return false;
+            // Of another module it has a path.
+            n.split_str(b"::").all(|w| is_name(w))
+        })
+    };
+    is_named(&d.text) || d.notes.iter().any(|n| is_named(&n.text))
+}
+
 // Has each copy of a generic function that was made for a row and stands by what the function publishes
 // say that it need not end, where a trait it is generic over has a clause that need not: such a clause
 // may be any the program has, which a check of all of it finds in the copy's body. Whether there is one.
-fn runs_on(l: &mut Loaded) -> Bool with Alloc, Panic {
-    let copies = unending_copies(l);
+fn runs_on(l: &mut Loaded, effects: &Buf<Buf<u8>>) -> Bool with Alloc, Panic {
+    let copies = unending_copies(l, effects);
     let any = false;
     let Some(h) = &mut l.imports else { return false };
     for e in &mut h.entries {
@@ -690,13 +740,12 @@ fn runs_on(l: &mut Loaded) -> Bool with Alloc, Panic {
 }
 
 // The names of those copies.
-fn unending_copies(l: &Loaded) -> HashSet<Buf<u8>> with Alloc, Panic {
+fn unending_copies(l: &Loaded, effects: &Buf<Buf<u8>>) -> HashSet<Buf<u8>> with Alloc, Panic {
     let out: HashSet<Buf<u8>> = HashSet::new();
     let (Some(h), Some(prog)) = (&l.imports, &l.core) else { return out };
-    let Some(u) = &h.unending else { return out };
-    let effects: HashSet<&[u8]> = HashSet::new();
-    for e in &u.effects {
-        effects.insert(e.as_bytes());
+    let of: HashSet<&[u8]> = HashSet::new();
+    for e in effects {
+        of.insert(e.as_bytes());
     };
     for i in &h.prog.items {
         let ast::Item::Fn(d) = i else { continue };
@@ -705,7 +754,7 @@ fn unending_copies(l: &Loaded) -> HashSet<Buf<u8>> with Alloc, Panic {
         if !contains(name, b"__row_") || l.sources.at(at.file).library { continue };
         for t in &d.tparams {
             for b in &t.bound.canon {
-                if effects.contains(&b.effect.as_bytes()) {
+                if of.contains(&b.effect.as_bytes()) {
                     out.insert(name.to_buf());
                 }
             }
