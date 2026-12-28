@@ -2619,6 +2619,28 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
     if (args.is_some() || b.tasks) && b.code.ends { links(cx, end, here) }
 }
 
+// A lock is handed `vs`, its mutex and its callback: a closure by its name runs there, as a literal does where
+// it is written (W-ClosureBorrow clause 4).
+fn relocks(cx: &mut Cx, vs: Span<ValId>, line: u32) with Alloc, Panic {
+    if cx.here.dead || cx.here.tries != 0 || vs.count() != 2 { return };
+    let t = &cx.here.trace;
+    let (mutex, f) = (rows(&t.lists, vs)[0], rows(&t.lists, vs)[1]);
+    if mutex == NONE || f == NONE { return };
+    let b = t.code(f) ?? return;
+    if t.named(b).is_none() { return };
+    let lent = rows(&t.ended, t.bodies[b].code.params).last().copied() ?? return;
+    let of = Locked { mutex, from: None, line };
+    if !cx.here.trace.locked.iter().any(|x| x.0 == lent) {
+        cx.here.trace.locked.push((lent, of))
+    };
+    acts(cx, Act::Locks(lent, mutex), line);
+    let none = put(&mut cx.here.trace.lists, &[]);
+    reruns(cx, b, Some((none, &Buf::new())), line);
+    let guards = cx.here.trace.guards;
+    let l = Lock { lent, of, caps: cx.caps.len(), depth: cx.here.depth, guards };
+    acts(cx, Act::Unlocks(l, NONE), line)
+}
+
 // What the body of the closure that local `f` is names, each with the line.
 pub fn named_by(cx: &Cx, f: LocalId) -> Buf<(Bound, u32)> with Alloc, Panic {
     let out: Buf<(Bound, u32)> = Buf::new();
@@ -3032,6 +3054,7 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             };
             let op = cx.names.of(p.op.as_bytes());
             let what = if op == name::WITH_LOCK {
+                relocks(cx, kids, line);
                 Some(Callee::Lock)
             } else {
                 caps.first().map(|&i| Callee::Op(i, op))

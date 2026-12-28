@@ -1090,9 +1090,19 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         },
         Lent(v, i, writes) => {
             if v == NONE || !cx.here.trace.borrows(v) { return };
-            for &o in &s.of(Node::Inst(i)) {
+            // It may be of what the `&mut`s in the fields lead to by others.
+            let (left, met): (Buf<Origin>, Buf<Node>) = (s.of(Node::Inst(i)), Buf::new());
+            let k = 0usize;
+            while k < left.len() {
+                let o = left[k];
+                k += 1;
                 let exclusive = o.exclusive && writes;
                 s.holds(Node::Val(v), Origin { exclusive, line, ..o });
+                if !o.own || !o.exclusive || !writes || met.contains(&o.node) { continue };
+                met.push(o.node);
+                if o.node is Node::Local(_) {
+                    for &p in &s.of(o.node) { if p.own && p.exclusive { left.push(p) } }
+                }
             }
         },
         Calls(k) => {
@@ -1123,6 +1133,8 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
             s.clears(Node::State(i));
             s.holds(Node::Inst(i), whole(Node::Inst(j), ERROR, line));
             s.holds(Node::State(i), whole(Node::Inst(i), ERROR, line));
+            // Its ops lend what those of the one given lend.
+            gives(cx, s, Node::Inst(j), Node::Inst(i), line);
             gives(cx, s, Node::State(j), Node::State(i), line)
         },
         // What a closure called by name answers its call does (`calls`).
