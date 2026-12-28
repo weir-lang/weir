@@ -1671,11 +1671,11 @@ impl BodyLowerer<'_> {
                 ty,
             });
         }
-        let home = self.capture_home(&captures, span);
         let outside = Outside {
             binders,
             served: self.region_served(&row_caps),
         };
+        let home = self.capture_home(&captures, outside.served.as_deref(), span);
         // Where a capability of the row serves a region, that is what the declaration's `_`
         // is, whatever its struct shows.
         let shows = match (&home, &outside.served) {
@@ -1896,9 +1896,15 @@ impl BodyLowerer<'_> {
     }
 
     /// The region a closure literal's struct is homed in (R-Home): the one its captures' types
-    /// name besides `heap`, which its fields then name `home`; `None` when they name none. A
-    /// struct has one home, so captures in two regions are `S-Type`.
-    fn capture_home(&mut self, captures: &[PendingCapture], span: Span) -> Option<IRegion> {
+    /// name besides `heap`, which its fields then name `home`, or `heap` where they name it and
+    /// the row's capabilities serve it (`served`), whose name in the handler is `_`; `None` when
+    /// they name neither. A struct has one home, so captures in two regions are `S-Type`.
+    fn capture_home(
+        &mut self,
+        captures: &[PendingCapture],
+        served: Option<&str>,
+        span: Span,
+    ) -> Option<IRegion> {
         let found = std::cell::RefCell::new(Vec::new());
         for c in captures {
             let ty = self.infer.resolve(&c.ty);
@@ -1908,10 +1914,11 @@ impl BodyLowerer<'_> {
             });
         }
         let heap = IRegion::Named(HEAP.to_string());
-        let found: Vec<(IRegion, String)> = (found.into_inner().into_iter())
-            .filter(|(r, _)| self.infer.resolve_reg(r) != heap)
-            .collect();
-        let ((home, first), rest) = found.split_first()?;
+        let (in_heap, found): (Vec<_>, Vec<(IRegion, String)>) =
+            (found.into_inner().into_iter()).partition(|(r, _)| self.infer.resolve_reg(r) == heap);
+        let Some(((home, first), rest)) = found.split_first() else {
+            return (served == Some(HEAP) && !in_heap.is_empty()).then_some(heap);
+        };
         if let Some((r, other)) = rest.iter().find(|(r, _)| !self.infer.unify_reg(home, r)) {
             let region = |r: &IRegion| match self.infer.finalize_reg(r) {
                 n if n == crate::syntax::AMBIENT => "the function's own region".to_string(),

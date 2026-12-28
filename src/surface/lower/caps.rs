@@ -152,6 +152,18 @@ impl CapScope {
             .and_then(|c| c.region.as_deref())
     }
 
+    /// The region a callee's row takes its `effect` for, an `Alloc` or a `Free`, where no
+    /// capability of it serves the ambient region: what a closure written here allocates in, so
+    /// the row of one handed to an adapter in a function `with Alloc in r` is `r`'s.
+    pub fn served_apart(&self, effect: &str) -> Option<&str> {
+        let ambient = self.ambient_region();
+        let here = |c: &CapEntry| c.region.as_deref() == Some(ambient);
+        if !Env::is_region_effect(effect) || self.providing(effect).any(here) {
+            return None;
+        }
+        self.served_region()
+    }
+
     pub fn push_frame(&mut self) {
         self.frames.push(Vec::new());
         self.frame_filed.push(self.filed.len());

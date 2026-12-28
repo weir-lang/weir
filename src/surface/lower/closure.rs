@@ -431,8 +431,9 @@ impl Closure {
         named.retain(|r| r != HOME);
         named.extend(self.home.clone());
         self.args.iter().for_each(|t| t.regions(&mut named));
+        let served = outside.served.as_ref().is_some_and(|r| r != AMBIENT);
         let other = |r: &String| r != AMBIENT && !is_fixed_region(r);
-        if !(outside.binders.iter().chain(&outside.served).chain(&named)).any(other) {
+        if !served && !outside.binders.iter().chain(&named).any(other) {
             return None;
         }
         // The body's own owners are its own.

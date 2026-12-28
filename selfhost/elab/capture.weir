@@ -139,8 +139,8 @@ pub fn closure(cx: &mut Cx, c: hir::Closure, at: Callback, want: Option<TyId>) -
             f"this moves the captured `{name}`: a closure passed for an `{bound}` bound copies or borrows what it captures, never moves it (there is no `FnOnce`)",
         )
     };
-    let home = home(cx, &captures);
     let served = row_serves(cx, &row);
+    let home = home(cx, &captures, served);
     // Where a capability of the row serves a region, that is what the declaration's `_` is, whatever
     // its struct shows.
     let shows = if home.is_none() && served.is_none() { region_shown(cx, ret) } else { None };
@@ -200,26 +200,12 @@ fn owns_region(cx: &Cx, t: TyId, seen: &mut Buf<DataId>) -> Bool with Alloc, Pan
     }
 }
 
-// The region that the innermost capability in scope that allocates serves, else the innermost that
-// frees; none with neither.
-fn serving(cx: &Cx) -> Option<Region> with Panic {
-    for e in [ALLOC, FREE] {
-        let e = cx.prelude_effect(e);
-        for b in cx.here.caps.iter().rev() {
-            if b.effect == e && cx.is_live(b) {
-                return Some(cx.infer.region(b.region ?? Region::Ambient))
-            }
-        }
-    };
-    None
-}
-
 // The region that the capabilities of a closure's `row` serve where it is written: what the innermost
 // `Alloc` in scope serves, or `_` for an effect whose ops name that one. `None` when none serves a
 // region.
 fn row_serves(cx: &Cx, row: &[CapParam]) -> Option<Region> with Alloc, Panic {
     if row.iter().any(|c| cap::serves_region(cx, c.effect)) {
-        return Some(serving(cx) ?? Region::Ambient)
+        return Some(cap::allocating(cx) ?? Region::Ambient)
     };
     for c in row { if served(cx, c.effect) { return Some(Region::Ambient) } };
     None
@@ -262,16 +248,18 @@ fn names_owners(cx: &mut Cx, from: Mark, held: &Buf<Capture>) -> Buf<Name> with 
 // Where that body first names the region of the owner `c`.
 fn named_at(cx: &Cx, from: Mark, c: &Capture) -> Option<Place> with Alloc, Panic {
     let own = Region::Named(c.placeholder);
+    let to = cx.core.mark().nodes;
+    // A `with` is the reason for what is in it.
+    for i in from.nodes..to {
+        if let Node::Activate(x, _) = cx.core.get(NodeId(i)) && x == c.placeholder {
+            return Some(cx.node_place(NodeId(i)))
+        }
+    };
     let found: Buf<Region> = Buf::new();
-    for i in from.nodes..cx.core.mark().nodes {
-        let n = NodeId(i);
+    for i in from.nodes..to {
         found.clear();
-        cx.infer.regions(&cx.types, cx.ty(n), &mut found);
-        let entered = match cx.core.get(n) {
-            Node::Activate(x, _) => x == c.placeholder,
-            _ => false,
-        };
-        if entered || found.contains(&own) { return Some(cx.node_place(n)) }
+        cx.infer.regions(&cx.types, cx.ty(NodeId(i)), &mut found);
+        if found.contains(&own) { return Some(cx.node_place(NodeId(i))) }
     };
     None
 }
@@ -295,7 +283,7 @@ fn enclosed(
         if !cx.names.text(n).starts_with(b"__") { hidden.push(n) }
     };
     let hidden = replace(&mut cx.here.hidden, hidden);
-    let at = serving(cx) ?? Region::Ambient;
+    let at = cap::allocating(cx) ?? Region::Ambient;
     let outer: Buf<Bound> = replace(&mut cx.here.caps, Buf::new());
     let regions: Buf<Name> = replace(&mut cx.here.regions, Buf::new());
     // The ambient region of the body is the one here.
@@ -683,16 +671,23 @@ fn met(cx: &Cx, x: Name, at: At, whole: Bool, u: &mut Uses) with Alloc, Panic {
     }
 }
 
-// The region the captures live in, which the struct is homed in; none where they name none but
-// `heap`. That they live in two is told.
-fn home(cx: &mut Cx, cs: &Buf<Capture>) -> Option<Region> with Alloc, Panic {
+// The region the captures live in, which the struct is homed in: one besides `heap`, or `heap` where
+// they name it and the row's capabilities serve it, `served`, whose name in the handler is `_`; none
+// where they name neither. That they live in two is told.
+fn home(cx: &mut Cx, cs: &Buf<Capture>, served: Option<Region>) -> Option<Region> with
+    Alloc,
+    Panic,
+{
     let out: Option<(Region, Name)> = None;
-    let told = false;
+    let (told, in_heap) = (false, false);
     for c in cs {
         let found: Buf<Region> = Buf::new();
         cx.infer.regions(&cx.types, c.ty, &mut found);
         for &r in &found {
-            if let Region::Heap = r { continue };
+            if let Region::Heap = r {
+                in_heap = true;
+                continue
+            };
             let Some((h, first)) = out else {
                 out = Some((r, c.field));
                 continue
@@ -708,6 +703,7 @@ fn home(cx: &mut Cx, cs: &Buf<Capture>) -> Option<Region> with Alloc, Panic {
             )
         }
     };
+    if out.is_none() && in_heap && served == Some(Region::Heap) { return served };
     out.map(|o| o.0)
 }
 
@@ -1150,10 +1146,9 @@ fn lifted(
         cx.infer.regions(&cx.types, cx.types.tys(args)[i], &mut named)
     };
     let other = |r: Region| r != Region::Ambient && !is_fixed(r);
-    let around = cx.types.names.at(c.around).len() != 0;
-    if !around && !served.is_some_and(|r| other(r)) && !named.iter().any(|&r| other(r)) {
-        return None
-    };
+    let plain = cx.types.names.at(c.around).len() == 0
+        && (served ?? Region::Ambient) == Region::Ambient;
+    if plain && !named.iter().any(|&r| other(r)) { return None };
     // The body's own owners are its own.
     let body: Buf<Region> = Buf::new();
     for &n in nodes { cx.infer.regions(&cx.types, cx.ty(NodeId(n)), &mut body) };
