@@ -330,7 +330,7 @@ usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--format human|short] <file.w|file.weir>
 ```
 
-Checks the program and compiles it, inside the native slice, to a native binary through clang. The `weir` written in Weir, on Linux, does so above `-O0`, and needs no clang at `-O0`. Where it finds none it optimises by its own backend, whose program may be slower, and a line on stderr says so. What each flag does there is in docs/selfhosting.md "What `weir build` makes".
+Checks the program and compiles it, inside the native slice, to a native binary through clang. The `weir` written in Weir, on Linux, does so above `-O0`, and needs no clang at `-O0`. Of a large program it runs several clangs at once, by the processors and the memory it may use, and the program is the same however many. Where it finds none it optimises by its own backend, whose program may be slower, and a line on stderr says so. What each flag does there is in docs/selfhosting.md "What `weir build` makes".
 
 | Option | Effect |
 |---|---|
