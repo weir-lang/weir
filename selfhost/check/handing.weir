@@ -527,6 +527,14 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
             r.u.written(cx, &at, &keep, e)
         };
         if !past || !cx.has_mut(u) { continue };
+        // Where one held there leads back to it, the callee has the two as distinct storage.
+        for d in &s.base {
+            for x in &r.u.exclusive(&r.u.live(d)) {
+                let at = r.u.loan(x).expect("a loan").at.clone();
+                if keep.contains(x) || !excl::meets(&at.base, &s.base) { continue };
+                r.u.written(cx, &at, &keep, e)
+            }
+        };
         // What the `&mut`s held there lead to: no loan ends that is held there (clause 15).
         let behind = r.u.behind(cx, &s.base);
         keep.union_with(&r.u.loans_of(&of));
@@ -1162,18 +1170,20 @@ fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with A
         Borrow(Mutability::Shared, _) => return,
         // This code sees no storage in what a type parameter stands for.
         Borrow(_, u) => {
-            if cx.ty(u) is Ty::Param(_) || !(c.what is Callee::Fn(_)) && !cx.has_mut(u) { return };
+            if cx.ty(u) is Ty::Param(_) || !cx.has_mut(u) { return };
             true
         },
         // A closure's captures are its own body's to store, which its literal was asked of.
         _ if conform::is_closure(cx, a.ty) => return,
         _ => false,
     };
-    let there = if direct {
+    let there: BitSet<Dep> = BitSet::new();
+    if direct {
         let of = r.live(a.v);
-        lent(cx, r, a.v, &of).base
+        let s = lent(cx, r, a.v, &of);
+        there.union_with(&s.base)
     } else {
-        a.writes.clone()
+        there.union_with(&a.writes)
     };
     // It is given what lies there already.
     let own: BitSet<Dep> = BitSet::new();

@@ -130,6 +130,7 @@ pub struct Run {
     // The place that a store replaces, and the pairs that the row was refused for (R-Loan clause 32).
     pub over: Buf<Spot>,
     pub paired: Buf<Pair>,
+    pub refused: BitSet<usize>,
     // The states that aborts of the node took out of it, each to the `with` of the capability.
     exits: Buf<(InstId, Path)>,
     // By node: the loop that it is the head of.
@@ -164,7 +165,8 @@ pub fn judge(cx: &mut Cx, all: &Follow) with Alloc portable, Panic, Report {
     if let Some(j) = cx.loans.remove(&cx.here.row) {
         // What it runs is known no better by now.
         if !is_stale(cx, j.turn) && deferred::left(cx) == j.tasks {
-            let Judged { found, shares, askings, .. } = j;
+            let Judged { found, shares, askings, refused, .. } = j;
+            cx.here.trace.refused = refused;
             cx.shares.extend_from_slice(&shares);
             cx.askings.extend_from_slice(&askings);
             return retells(found)
@@ -172,6 +174,7 @@ pub fn judge(cx: &mut Cx, all: &Follow) with Alloc portable, Panic, Report {
     };
     let (r, before) = follow(cx, all) ?? return;
     judges(cx, &mut r, &before);
+    cx.here.trace.refused = replace(&mut r.refused, BitSet::new());
     cx.pointing = replace(&mut r.u.pointing, Pointing::new())
 }
 
@@ -248,6 +251,7 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
         found,
         shares: Buf::from_slice(&cx.shares[shares..]),
         askings: Buf::from_slice(&cx.askings[askings..]),
+        refused: replace(&mut r.refused, BitSet::new()),
     };
     cx.shares.truncate(shares);
     cx.askings.truncate(askings);
@@ -389,6 +393,7 @@ fn follow(cx: &mut Cx, all: &Follow) -> Option<(Run, Buf<Option<Path>>)> with Al
         left: Buf::new(),
         over: Buf::new(),
         paired: Buf::new(),
+        refused: BitSet::new(),
         drawn: Drawn::new(cx, all),
         serving: Serving::new(),
         draws: false,

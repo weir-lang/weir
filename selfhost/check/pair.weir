@@ -177,14 +177,15 @@ fn may_write(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
 
 // Whether loan `d` is exclusive, and of a place that holds an `&mut` itself.
 fn is_way(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
-    let l = r.u.loan(d) ?? return false;
-    if !l.excl { return false };
-    l.at.base.iter().any(|x| {
-        if !may_write(cx, r, x) { return false };
+    if !r.u.is_excl(d) { return false };
+    let at = r.u.loan(d).expect("a loan").at.clone();
+    for x in &at.base {
+        if !may_write(cx, r, x) { continue };
         let t = r.u.stood(cx, x) ?? return true;
-        let t = r.u.at_path(cx, t, &l.at.path) ?? return true;
-        cx.owns_mut(t)
-    })
+        let t = r.u.at_path(cx, t, &at.path) ?? return true;
+        if cx.owns_mut(t) { return true }
+    };
+    false
 }
 
 fn is_replaced(s: &Spot, over: &[Spot]) -> Bool {
@@ -227,6 +228,7 @@ fn behind(cx: &mut Cx, r: &mut Run, from: &BitSet<Dep>) -> BitSet<Dep> with Allo
 // Tells of what the row refused.
 pub fn judges(cx: &Cx, r: &mut Run) with Alloc, Panic, Report {
     if r.paired.is_empty() { return };
+    r.refused.insert(usize::from(r.row));
     let line = cx.here.trace.rows[r.row].line;
     let u = &r.u;
     for &p in &r.paired {
