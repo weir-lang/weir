@@ -2101,7 +2101,8 @@ pub fn runs_out(cx: &mut Cx, l: LocalId, n: usize, k: usize) with Alloc, Panic {
     let cs = t.caps.len();
     let caps = Buf::from_slice(t.caps.slice_checked(cs - cs.min(k), cs));
     acts(cx, Act::Names(l), cx.at);
-    reruns(cx, b, Some((args, &caps)), cx.at)
+    reruns(cx, b, Some((args, &caps)), cx.at);
+    gives_back(cx, b, &caps, cx.at)
 }
 
 // What was made since `from` is over.
@@ -2624,8 +2625,16 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
     follows(cx, from);
     let here = at(cx);
     // What it hands on as a task is there still after it.
-    if (args.is_some() || b.tasks) && b.code.ends { links(cx, end, here) };
-    for &(i, j) in &own { acts(cx, Act::Returns(i, j), line) }
+    if (args.is_some() || b.tasks) && b.code.ends { links(cx, end, here) }
+}
+
+// The call by name of closure `b`, given `caps`, is over.
+fn gives_back(cx: &mut Cx, b: usize, caps: &Buf<InstId>, line: u32) with Alloc, Panic {
+    let all = Buf::from_slice(&cx.here.trace.inner);
+    for &(i, of, k) in &all {
+        if of != b { continue };
+        if let Some(&j) = caps[..].get(k) { acts(cx, Act::Returns(i, j), line) }
+    }
 }
 
 // A lock is handed `vs`, its mutex and its callback: a closure by its name runs there, as a literal does where
@@ -3021,7 +3030,8 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                     );
                     if took { acts(cx, Act::Code(l), line) }
                 };
-                calls(cx, what, given, &caps, v, from, line)
+                calls(cx, what, given, &caps, v, from, line);
+                if let Callee::Closure(b) = what { gives_back(cx, usize::from(b), &caps, line) }
             } else {
                 // A variant's payload is what it is made of.
                 acts(cx, Act::Joins(v, given), line)
