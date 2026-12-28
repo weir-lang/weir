@@ -2568,9 +2568,11 @@ impl<'p> Checker<'p> {
                 t => t,
             };
             // Whether the callee may store in one part of what this argument brings a borrow of
-            // another: where its summary says, or nothing does. Of a closure, whose captures no
-            // code but its body sees, only where that does.
+            // another: where its summary says, or nothing does, and it has parts to store between
+            // (`borrows_beside`). Of a closure, whose captures no code but its body sees, only
+            // where that does.
             let within = gains.get(&i).is_none_or(|from| from.contains(&i))
+                && self.borrows_beside(t)
                 && self.closure_stores_within(into) != Some(false);
             // An argument whose borrows are all shared hands an `&mut`'s storage none.
             let holds = self.has_mut_borrow(into);
@@ -2584,7 +2586,13 @@ impl<'p> Checker<'p> {
             let handed: Vec<BTreeSet<usize>> = (handed.iter().enumerate())
                 .map(|(j, s)| {
                     if !stored(j) {
-                        return BTreeSet::new();
+                        // The instances it came from are no borrow of a part of it: they say whose
+                        // code its owners run (R-BoundSupply clause 2).
+                        let runs = |o: &usize| ctx.locals[*o].kind == LocalKind::Instance;
+                        return match j == i {
+                            true => s.iter().copied().filter(runs).collect(),
+                            false => BTreeSet::new(),
+                        };
                     }
                     let mut kept = owners.get(j).cloned().unwrap_or_default();
                     self.keep_origins(ctx, into, &mut kept);

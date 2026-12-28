@@ -149,6 +149,66 @@ impl<'p> Checker<'p> {
         })
     }
 
+    /// Whether some storage a value of type `t` is or reaches holds two borrows side by side, so
+    /// that code may store in one part of the value a borrow another part brings (R-Store clause
+    /// 18). Where each holds at most one (`&mut S`, `S { r: &mut Int }`), what a part may take is
+    /// what it holds already. A part no type shows counts as two; a collection's elements as one,
+    /// being one storage; a region owner's as none (clause 3).
+    pub(super) fn borrows_beside(&self, t: &Ty) -> bool {
+        let mut seen: FxSet<Ty> = FxSet::default();
+        let mut levels = vec![t.clone()];
+        while let Some(level) = levels.pop() {
+            if !seen.insert(self.idx.once(&level)) {
+                continue;
+            }
+            let mut borrows = 0;
+            let mut inside: FxSet<Ty> = FxSet::default();
+            let mut work = vec![level];
+            while let Some(t) = work.pop() {
+                match &t {
+                    Ty::Borrow(_, i, _) => {
+                        borrows += 1;
+                        levels.push((**i).clone());
+                    }
+                    Ty::Boxed(_, i)
+                    | Ty::Ptr(_, i)
+                    | Ty::Array(_, i)
+                    | Ty::Slice(i)
+                    | Ty::Mutex(i)
+                    | Ty::Atomic(i)
+                    | Ty::Rc(_, _, i)
+                    | Ty::RRef(_, i)
+                    | Ty::Gen(_, i) => work.push((**i).clone()),
+                    Ty::Named(n, _, args) => {
+                        let Some(fields) = self.idx.fields_at(n, args) else {
+                            return true;
+                        };
+                        if inside.insert(self.idx.once(&t)) {
+                            work.extend(fields);
+                        } else if self.carries_borrow(&t) {
+                            // A type met twice by value holds its borrows twice.
+                            borrows += 1;
+                        }
+                    }
+                    Ty::Fn(_) | Ty::Owner(..) | Ty::Fd | Ty::Group | plain_ty!() => {}
+                    Ty::Param(_)
+                    | Ty::Answer(_)
+                    | Ty::Dyn(..)
+                    | Ty::Slots(..)
+                    | Ty::NewSlots
+                    | Ty::Cont(..)
+                    | Ty::Queue(..)
+                    | Ty::NewQueue
+                    | Ty::Mem(_) => return true,
+                }
+                if borrows > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Per op of capability `c`, as its effect's arguments fix it, each type it hands out that
     /// lends storage (`lends_position`): its result, and the pointee of each `&mut` parameter
     /// and the payload of each mutex one borrows, which its clause may store through (an
