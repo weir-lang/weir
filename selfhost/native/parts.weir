@@ -1,0 +1,302 @@
+// A program in parts, each a module of LLVM IR that a clang of its own compiles.
+//
+// Every function, text and global has one home, the part that defines it. A part has besides, to
+// inline and to fold, copies of what its functions call and read elsewhere (`available_externally`):
+// LLVM never writes one out, so there is one function and one constant, of one address, however many
+// parts read it. What only its home names stays `internal`, by which LLVM drops it or changes how it
+// is called.
+//
+// The parts are of the program alone: nothing here asks how many run at once.
+use std::buf::{Buf};
+use std::cmp::{max};
+use std::id::{BitSet};
+use native::mir::{Fun, FunId, Global, Inst, Mir, Rep, Text, Val, each_use};
+
+// How a module holds something.
+pub enum Holds: forget copy {
+    // It alone names it.
+    Alone,
+    // It defines it, and another names it.
+    Shared,
+    // It has a copy to read, of what another defines.
+    Copied,
+    // It names it.
+    Named,
+}
+
+pub struct Part {
+    // Each in the program's order.
+    pub funs: Buf<(FunId, Holds)>,
+    pub texts: Buf<(Text, Holds)>,
+    pub globals: Buf<(Global, Holds)>,
+    // The instructions of what LLVM reads of it, its copies too.
+    pub size: usize,
+    // Whether it has the program's `static`s, and whether there are no others.
+    pub first: Bool,
+    pub only: Bool,
+}
+
+impl Part {
+    // Whether it defines `f`.
+    pub fn defines(&self, f: FunId) -> Bool {
+        self.funs.iter().any(|&(g, how)| g == f && how is Holds::Alone | Holds::Shared)
+    }
+}
+
+// Sizes are in instructions of the mid-level code, of some 45 bytes of IR each.
+//
+// A part: smaller ones take LLVM longer in all and lose more to calls between them. A program under two
+// stays whole.
+const PART: usize = 45_000;
+// The largest function that is copied where nobody asked for it to be inlined.
+const COPIED: usize = 360;
+
+// The program as one module.
+pub fn whole(m: &Mir) -> Part with Alloc, Panic {
+    let (funs, texts, globals) = (Buf::new(), Buf::new(), Buf::new());
+    let p = Part { funs, texts, globals, size: 0, first: true, only: true };
+    for f in m.funs.ids() {
+        p.size += m.funs.at(f).code.len;
+        p.funs.push((f, Alone))
+    };
+    for i in 0..m.texts.len() { p.texts.push((Text(number(i)), Alone)) };
+    for g in m.globals.ids() { p.globals.push((g, Alone)) };
+    p
+}
+
+fn number(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("a table's rows fit 32 bits")
+}
+
+// What a function, or a global's value, names: a function as often as it does.
+struct Names {
+    funs: Buf<FunId>,
+    texts: Buf<Text>,
+    globals: Buf<Global>,
+}
+
+impl Names {
+    fn add(&mut self, v: Val) with Alloc {
+        match v {
+            Val::Fun(g) => self.funs.push(g),
+            Val::Text(t) => self.texts.push(t),
+            Val::Global(g) => self.globals.push(g),
+            _ => (),
+        }
+    }
+
+    fn of(m: &Mir, f: Fun) -> Names with Alloc, Panic {
+        let n = Names { funs: Buf::new(), texts: Buf::new(), globals: Buf::new() };
+        for i in f.code.of(&m.code) {
+            if let Inst::Call(_, _, g, _) = *i { n.funs.push(g) };
+            each_use(m, f, *i, |v, _: Rep| n.add(v))
+        };
+        n
+    }
+
+    fn of_global(m: &Mir, g: Global) -> Names with Alloc, Panic {
+        let n = Names { funs: Buf::new(), texts: Buf::new(), globals: Buf::new() };
+        if let Some(rows) = m.globals.at(g).value { for h in rows.of(&m.held) { n.add(h.val) } };
+        n
+    }
+}
+
+struct Plan {
+    // By function: its size, its home, what it names, and whether a part may have a copy.
+    size: Buf<usize>,
+    home: Buf<usize>,
+    names: Buf<Names>,
+    copied: Buf<Bool>,
+    // By global.
+    held: Buf<Names>,
+    // The instructions a part is to have, and how many there are.
+    target: usize,
+    count: usize,
+}
+
+// The program in as many modules as its size asks for.
+pub fn parted(m: &Mir) -> Buf<Part> with Alloc, Panic {
+    parted_by(m, PART)
+}
+
+// The same where a part is to have so many instructions.
+pub fn parted_by(m: &Mir, part: usize) -> Buf<Part> with Alloc, Panic {
+    let total = 0usize;
+    for f in m.funs.iter() { total += f.code.len };
+    let out: Buf<Part> = Buf::new();
+    if total < 2 * part {
+        out.push(whole(m));
+        return out
+    };
+    let p = Plan::of(m, total, total / part);
+    for k in 0..p.count {
+        if p.home.iter().any(|h| *h == k) {
+            let first = out.is_empty();
+            out.push(p.part(m, k, first))
+        }
+    };
+    // All of it may hang together.
+    if out.len() == 1 {
+        out[0] = whole(m);
+        return out
+    };
+    settle(m, &mut out);
+    out
+}
+
+impl Plan {
+    fn of(m: &Mir, total: usize, count: usize) -> Plan with Alloc, Panic {
+        let p = Plan {
+            size: Buf::new(),
+            home: Buf::new(),
+            names: Buf::new(),
+            copied: Buf::new(),
+            held: Buf::new(),
+            target: total.div_ceil(count),
+            count,
+        };
+        for f in m.funs.iter() {
+            p.size.push(f.code.len);
+            p.names.push(Names::of(m, *f));
+            p.copied.push(match f.inline {
+                Some(Never | Cold) => false,
+                Some(Inline | Always) => true,
+                None => f.code.len <= COPIED,
+            })
+        };
+        for g in m.globals.ids() { p.held.push(Names::of_global(m, g)) };
+        p.settle_homes(m);
+        p
+    }
+
+    // A function that one call alone names goes with its caller while there is room, since LLVM inlines
+    // such a one whatever its size, but not a copy. Lowering writes a function near the first that asks
+    // for it, so the groups so made are cut in their order.
+    fn settle_homes(&mut self, m: &Mir) with Alloc, Panic {
+        let n = self.size.len();
+        let uses: Buf<u32> = Buf::new();
+        uses.resize(n, 0);
+        for x in &self.names { for g in &x.funs { uses[g.0] +|= 1 } };
+        // The address of one is no call.
+        for f in m.funs.iter(), i in 0.. { if f.cited { uses[i] = u32::MAX } };
+        let group: Buf<usize> = Buf::new();
+        for i in 0..n { group.push(i) };
+        let load = self.size.clone();
+        for i in 0..n {
+            for g in &self.names[i].funs {
+                let g = usize::from(g.0);
+                if uses[g] != 1 { continue };
+                let (x, y) = (root(&mut group, i), root(&mut group, g));
+                if x == y || self.target + self.target / 3 < load[x] + load[y] { continue };
+                group[y] = x;
+                load[x] += load[y]
+            }
+        };
+        self.home.resize(n, usize::MAX);
+        let done = 0usize;
+        for i in 0..n {
+            let x = root(&mut group, i);
+            if self.home[x] == usize::MAX {
+                self.home[x] = (done / self.target).min(self.count - 1);
+                done += load[x]
+            };
+            self.home[i] = self.home[x]
+        }
+    }
+
+    // Part `k`: what lives there, and what that needs of the others. The copies are taken from the
+    // nearest calls on, the smaller first, until they are as much as a part.
+    fn part(&self, m: &Mir, k: usize, first: Bool) -> Part with Alloc, Panic {
+        let n = self.size.len();
+        let how: Buf<Option<Holds>> = Buf::new();
+        how.resize(n, None);
+        let (texts, globals): (BitSet<Text>, BitSet<Global>) = (BitSet::new(), BitSet::new());
+        let level: Buf<usize> = Buf::new();
+        let own = 0usize;
+        for i in 0..n {
+            if self.home[i] == k {
+                how[i] = Some(Alone);
+                own += self.size[i];
+                level.push(i)
+            }
+        };
+        let (size, left) = (own, max(own, self.target));
+        while !level.is_empty() {
+            let met: Buf<(usize, usize)> = Buf::new();
+            for &i in &level {
+                let read: Buf<Global> = Buf::new();
+                let names = &self.names[i];
+                loop {
+                    for t in &names.texts {
+                        texts.insert(*t);
+                    };
+                    for g in &names.globals { if globals.insert(*g) { read.push(*g) } };
+                    for g in &names.funs {
+                        let g = usize::from(g.0);
+                        if how[g].is_some() { continue };
+                        // Until it is known which.
+                        how[g] = Some(Named);
+                        met.push((self.size[g], g))
+                    };
+                    let Some(g) = read.pop() else { break };
+                    names = &self.held[g.0]
+                }
+            };
+            met.sort();
+            level.clear();
+            for &(more, g) in &met {
+                if !self.copied[g] || left < more { continue };
+                left -= more;
+                size += more;
+                how[g] = Some(Copied);
+                level.push(g)
+            }
+        };
+        let funs: Buf<(FunId, Holds)> = Buf::new();
+        let p = Part { funs, texts: Buf::new(), globals: Buf::new(), size, first, only: false };
+        for f in m.funs.ids() { if let Some(h) = how[f.0] { p.funs.push((f, h)) } };
+        for i in 0..m.texts.len() {
+            let t = Text(number(i));
+            if texts.contains(t) { p.texts.push((t, Alone)) }
+        };
+        for g in m.globals.ids() { if globals.contains(g) { p.globals.push((g, Alone)) } };
+        p
+    }
+}
+
+fn root(group: &mut Buf<usize>, i: usize) -> usize with Panic {
+    let x = i;
+    while group[x] != x {
+        group[x] = group[group[x]];
+        x = group[x]
+    };
+    x
+}
+
+// Says of each function whether another part names it, and gives each text and global its home, the
+// first part that reads it.
+fn settle(m: &Mir, all: &mut Buf<Part>) with Alloc, Panic {
+    let named: BitSet<FunId> = BitSet::new();
+    let (texts, globals): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+    texts.resize(m.texts.len(), 0);
+    globals.resize(m.globals.len(), 0);
+    for p in &*all {
+        for &(f, how) in &p.funs {
+            if how is Copied | Named {
+                named.insert(f);
+            }
+        };
+        for &(t, _) in &p.texts { texts[t.0] += 1 };
+        for &(g, _) in &p.globals { globals[g.0] += 1 }
+    };
+    let (had, has): (BitSet<Text>, BitSet<Global>) = (BitSet::new(), BitSet::new());
+    for p in all {
+        for (f, how) in &mut p.funs { if *how is Alone && named.contains(*f) { *how = Shared } };
+        for (t, how) in &mut p.texts {
+            if 1 < texts[t.0] { *how = if had.insert(*t) { Shared } else { Copied } }
+        };
+        for (g, how) in &mut p.globals {
+            if 1 < globals[g.0] { *how = if has.insert(*g) { Shared } else { Copied } }
+        }
+    }
+}

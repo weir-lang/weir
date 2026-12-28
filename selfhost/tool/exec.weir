@@ -84,6 +84,8 @@ impl Display for End {
     }
 }
 
+const SIGKILL: i32 = 9;
+
 // Linux's, of the signals that end a program.
 fn signal_name(n: u8) -> Option<Str> {
     Some(match n {
@@ -112,6 +114,14 @@ pub struct Child: linear {
     process: i32,
     out: Buf<u8>,
     err: Buf<u8>,
+    // Its wait status, once `await_one` saw it end.
+    status: Option<i32>,
+}
+
+impl Child {
+    pub fn has_ended(&self) -> Bool {
+        self.status.is_some()
+    }
 }
 
 pub effect Exec {
@@ -120,8 +130,30 @@ pub effect Exec {
     // The two halves of `execute`: other programs run between them.
     fn start(p: &Program) -> Result<Child, ErrorKind>;
     fn finish(c: Child) -> Result<Ran, ErrorKind>;
+    // Until `let_go`, SIGINT and SIGTERM do not end this process: `await_one` tells of them. A program
+    // started meanwhile does not hear them.
+    fn hold();
+    // Waits until one of `going`, or more, `has_ended`; the signal, where one comes first.
+    fn await_one(going: &mut Buf<Child>) -> Option<i32>;
+    // Ends the program, and all it wrote is gone.
+    fn kill(c: Child);
+    // The signals end this process again, as the one it was told of does now.
+    fn let_go(told: Option<i32>);
     // How many programs the host runs at once.
     fn processors() -> usize;
+}
+
+// Appends `x`, which `push` would lose where it finds no room.
+pub fn append<T: linear + owned>(to: &mut Buf<T>, x: T) with Alloc {alloc: tail} {
+    loop {
+        match to.try_push(x) {
+            Ok(_) => return,
+            Err(back) => {
+                x = back;
+                to.reserve(1)
+            },
+        }
+    }
 }
 
 // Its output and errors pass through two files in `$TMPDIR`: read as they come, one stream filling
@@ -135,6 +167,30 @@ pub handler OnHost for Exec with Os, Env, Alloc {
     }
     fn finish(c) {
         ended(c)
+    }
+    fn hold() {
+        hold_signals(true)
+    }
+    fn await_one(going) {
+        loop {
+            let any = going.is_empty();
+            for c in &mut *going {
+                if c.status.is_none() { c.status = has_ended(c.process) };
+                any |= c.status.is_some()
+            };
+            // Before one that ended is answered: what was told to stop starts no other.
+            if let Some(n) = signalled() { return Some(n) };
+            if any { return None };
+            if let Some(n) = await_signal(1_000) { return Some(n) }
+        }
+    }
+    fn kill(c) {
+        if c.status.is_none() { send_signal(c.process, SIGKILL) };
+        let _ = ended(c);
+    }
+    fn let_go(told) {
+        hold_signals(false);
+        if let Some(n) = told { send_signal(process_id(), n) }
     }
     fn processors() {
         processor_count()
@@ -161,7 +217,7 @@ fn started(p: &Program) -> Result<Child, ErrorKind> with Os, Env, Alloc {
         },
     };
     match spawn(&args, &env, &out, &err) {
-        Ok(process) => Ok(Child { process, out, err }),
+        Ok(process) => Ok(Child { process, out, err, status: None }),
         Err(e) => {
             let _ = (remove_path(&out), remove_path(&err));
             Err(e)
@@ -170,8 +226,11 @@ fn started(p: &Program) -> Result<Child, ErrorKind> with Os, Env, Alloc {
 }
 
 fn ended(c: Child) -> Result<Ran, ErrorKind> with Os, Alloc {
-    let Child { process, out, err } = c;
-    let status = wait_for(process);
+    let Child { process, out, err, status } = c;
+    let status = match status {
+        Some(s) => Ok(s),
+        None => wait_for(process),
+    };
     let (wrote, told) = (whole(&out), whole(&err));
     let _ = (remove_path(&out), remove_path(&err));
     Ok(Ran { end: End::of(status?), out: wrote, err: told })

@@ -3,14 +3,18 @@
 use std::buf::{Buf};
 use std::bytes::{contains};
 use std::env::{var_or};
+use std::error::{ErrorKind};
 use std::string::{String};
 use std::test::{assert, assert_eq};
 use machine::target::{Target};
+use native::options::{Options};
+use native::program::{Unwritten};
 use tool::cache::{cache_dir, cached, hash, store};
 use tool::request::{BuildOptions, Remarks};
-use tool::exec::{Exec, Program, Ran, temp_path};
+use tool::exec::{Child, Exec, Program, Ran, append, temp_path};
 use tool::files::{Failure, Files, join, remove_all};
 use tool::home::{on_disk};
+use tool::room::{Room};
 
 // The oldest release: LLVM 23 has `llvm.clmul`, and 23.1 on keeps a call of an `alwaysinline`
 // function whose CPU features its caller lacks.
@@ -84,28 +88,103 @@ impl Clang {
         Err(Unusable { why: found.clone(), found })
     }
 
-    // The object of `ir`, for `other` where that is not the machine clang runs on, and what clang
-    // said; or why there is none.
-    pub fn object_of(&self, ir: &[u8], other: Option<Target>, of: &BuildOptions) -> Result<(
-        Buf<u8>,
-        String,
-    ), String> with Files, Exec, Env, Alloc {
-        let dir = match make_fresh_dir(&temp_path(b"weir-build-")) {
-            Ok(d) => d,
-            Err(e) => return Err(
-                String::from_fmt(f"cannot create a scratch directory: {Failure(e)}"),
-            ),
+    // The objects of the program's parts, in their order, for `other` where that is not the machine
+    // clang runs on, and what clang said of each; or why there are none. As many clangs run at once as
+    // the host has room for, which says nothing of what they make.
+    pub fn objects(
+        &self,
+        program: &Unwritten,
+        options: &Options,
+        other: Option<Target>,
+        of: &BuildOptions,
+    ) -> Result<(Buf<Buf<u8>>, String), String> with Files, Exec, Env, Alloc {alloc: tail}, Panic {
+        // A signal finds nothing to leave behind.
+        hold();
+        let told: Option<i32> = None;
+        let r = match make_fresh_dir(&temp_path(b"weir-build-")) {
+            Ok(dir) => {
+                let r = self.made_in(&dir, program, options, other, of, &mut told);
+                remove_all(&dir);
+                r
+            },
+            Err(e) => Err(String::from_fmt(f"cannot create a scratch directory: {Failure(e)}")),
         };
-        let r = self.compiled(&dir, ir, other, of);
-        remove_all(&dir);
+        let_go(told);
         r
     }
 
-    fn compiled(&self, dir: &[u8], ir: &[u8], other: Option<Target>, of: &BuildOptions) -> Result<(
-        Buf<u8>,
-        String,
-    ), String> with Files, Exec, Alloc {
-        let (at, to) = (join(dir, b"prog.ll"), join(dir, b"prog.o"));
+    // The same with `dir` to write in; `told`: the signal that ended the work, if one did.
+    fn made_in(
+        &self,
+        dir: &[u8],
+        program: &Unwritten,
+        options: &Options,
+        other: Option<Target>,
+        of: &BuildOptions,
+        told: &mut Option<i32>,
+    ) -> Result<(Buf<Buf<u8>>, String), String> with Files, Exec, Alloc {alloc: tail}, Panic {
+        let parts = program.parts();
+        let room = Room::of_host(processors());
+        let made: Buf<Option<Result<(Buf<u8>, String), String>>> = Buf::new();
+        made.resize_with(parts.len(), || None);
+        let (going, which): (Buf<Child>, Buf<usize>) = (Buf::new(), Buf::new());
+        let (next, failed) = (0usize, false);
+        loop {
+            while !failed && next < parts.len() && room.takes(parts[next].size) {
+                let ir = program.ir(&parts[next], options);
+                match self.begun(dir, next, &ir, other, of) {
+                    Ok(c) => {
+                        append(&mut going, c);
+                        which.push(next);
+                        room.take(parts[next].size)
+                    },
+                    Err(why) => {
+                        made[next] = Some(Err(why));
+                        failed = true
+                    },
+                };
+                next += 1
+            };
+            if going.is_empty() { break };
+            *told = await_one(&mut going);
+            if told.is_some() { break };
+            for i in (0..going.len()).iter().rev() {
+                if !going[i].has_ended() { continue };
+                let (c, k) = (going.remove(i), which.remove(i));
+                room.give(parts[k].size);
+                let r = self.ended(dir, k, c);
+                // Those that run go on to their end, so that which is told is the program's to say.
+                failed |= r.is_err();
+                made[k] = Some(r)
+            }
+        };
+        // Those a signal found running: none else is left.
+        going.drain(|c| kill(c));
+        if told.is_some() { return Err(String::from_str("stopped")) };
+        let (objects, said) = (Buf::new(), String::new());
+        for r in made.into_iter(), k in 1usize.. {
+            match r.expect("each before one that failed was begun") {
+                Ok((object, words)) => {
+                    objects.push(object);
+                    said.push_string(&words)
+                },
+                Err(why) if parts.len() == 1 => return Err(why),
+                Err(why) => return Err(String::from_fmt(f"part {k} of {parts.len()}: {why}")),
+            }
+        };
+        Ok((objects, said))
+    }
+
+    // Has clang begin with the object of `ir`, part `k`.
+    fn begun(
+        &self,
+        dir: &[u8],
+        k: usize,
+        ir: &[u8],
+        other: Option<Target>,
+        of: &BuildOptions,
+    ) -> Result<Child, String> with Files, Exec, Alloc {
+        let (at, to) = paths(dir, k);
         if let Err(e) = write_file(&at, ir) {
             return Err(String::from_fmt(f"cannot write {at}: {Failure(e)}"))
         };
@@ -127,12 +206,25 @@ impl Clang {
         p.arg(&at);
         p.args(&["-o"]);
         p.arg(&to);
-        let said = String::from_utf8_lossy(&ran(&p)?.err);
+        start(&p).map_err(|e| unstarted(&self.name, e))
+    }
+
+    // The object of part `k`, which `c` made, and what it said.
+    fn ended(&self, dir: &[u8], k: usize, c: Child) -> Result<(Buf<u8>, String), String> with
+        Files,
+        Exec,
+        Alloc,
+    {
+        let (at, to) = paths(dir, k);
+        let r = finish(c);
+        let _ = remove_file(&at);
+        let said = String::from_utf8_lossy(&well(&self.name, r)?.err);
         let object: Buf<u8> = Buf::new();
-        match read_file(&to, &mut object) {
-            Ok(_) => Ok((object, said)),
-            Err(e) => Err(String::from_fmt(f"cannot read {to}: {Failure(e)}")),
-        }
+        if let Err(e) = read_file(&to, &mut object) {
+            return Err(String::from_fmt(f"cannot read {to}: {Failure(e)}"))
+        };
+        let _ = remove_file(&to);
+        Ok((object, said))
     }
 
     fn within(
@@ -252,6 +344,12 @@ impl Clang {
     }
 }
 
+// Where part `k` of a program is in `dir`, and its object.
+fn paths(dir: &[u8], k: usize) -> (Buf<u8>, Buf<u8>) with Alloc {
+    let at = |end: Str| join(dir, String::from_fmt(f"part{k}.{end}").as_bytes());
+    (at("ll"), at("o"))
+}
+
 // Has `p` compile the program and not the runtime.
 fn told(p: &mut Program, of: &BuildOptions) with Alloc {
     // A program's loops span fetch windows by their own size, not by how much code the linker put
@@ -272,15 +370,25 @@ fn told(p: &mut Program, of: &BuildOptions) with Alloc {
 
 // Runs `p`, clang; an `Err` is that it did not start, or what it said failing.
 fn ran(p: &Program) -> Result<Ran, String> with Exec, Alloc {
-    let name = p.name();
-    match execute(p) {
+    well(p.name(), execute(p))
+}
+
+// What `r`, clang by the name `name`, did, where that is well.
+fn well(name: &[u8], r: Result<Ran, ErrorKind>) -> Result<Ran, String> with Alloc {
+    match r {
         Ok(r) if r.end.ok() => Ok(r),
         Ok(r) => {
             let said = String::from_utf8_lossy(&r.err);
             Err(String::from_fmt(f"`{name}` failed ({r.end}):\n{said}"))
         },
-        Err(NotFound) => Err(String::from_fmt(f"`{name}` not found in PATH: {Failure(NotFound)}")),
-        Err(e) => Err(String::from_fmt(f"failed to invoke `{name}`: {Failure(e)}")),
+        Err(e) => Err(unstarted(name, e)),
+    }
+}
+
+fn unstarted(name: &[u8], e: ErrorKind) -> String with Alloc {
+    match e {
+        NotFound => String::from_fmt(f"`{name}` not found in PATH: {Failure(NotFound)}"),
+        e => String::from_fmt(f"failed to invoke `{name}`: {Failure(e)}"),
     }
 }
 

@@ -13,6 +13,7 @@ use native::index::{FnId, Index};
 use native::insts::{Cap, HandlerAt, Inst as Instance, NO_FNS, What};
 use native::foreign::{kept, named, root_finallies, supplied};
 use native::lower::{Cx, result_rep};
+use native::parts::{Part};
 use native::mir::{Build, Code, Export, FunId, Import, Imported, Inst, Means, Mir, Reg, Rep, Run};
 use native::mir::{Storage as Room, Val, Whose};
 use native::start::{ended, supply};
@@ -127,10 +128,12 @@ fn declares(m: &Mir, c: Imported) -> Option<(&[u8], u8)> with Panic {
     Some((m.texts.at(c.symbol).as_bytes(), much))
 }
 
-// Whether something of `m` besides its import `i`, of `symbol`, declares that: what it exports, or
-// the first of the imports that say more than `i`, which says `much`, or as much.
-fn is_known(m: &Mir, i: Import, symbol: &[u8], much: u8) -> Bool with Panic {
-    if m.exports.iter().any(|e| m.texts.at(e.symbol).as_bytes() == symbol) { return true };
+// Whether something of `m` besides its import `i`, of `symbol`, declares that in `p`: what that
+// exports, or the first of the imports that say more than `i`, which says `much`, or as much.
+fn is_known(m: &Mir, p: &Part, i: Import, symbol: &[u8], much: u8) -> Bool with Panic {
+    if m.exports.iter().any(|e| { m.texts.at(e.symbol).as_bytes() == symbol && p.defines(e.fun) }) {
+        return true
+    };
     for (n, c) in m.imports.enumerate() {
         let Some((s, says)) = declares(m, *c) else { continue };
         if s == symbol && (much < says || says == much && n.0 < i.0) { return true }
@@ -146,9 +149,9 @@ pub fn says(m: &Mir, symbol: &[u8]) -> Bool with Panic {
     false
 }
 
-// Declares the import `i` of `m`, `c`.
-pub fn declared(m: &Mir, i: Import, c: Imported) with Fmt, Panic {
-    if let Some((s, much)) = declares(m, c) && is_known(m, i, s, much) { return };
+// Declares the import `i` of `m`, `c`, in `p`: storage of the program's the first part defines.
+pub fn declared(m: &Mir, p: &Part, i: Import, c: Imported) with Fmt, Panic {
+    if let Some((s, much)) = declares(m, c) && is_known(m, p, i, s, much) { return };
     let of = m.texts.at(c.symbol).as_bytes();
     match c.means {
         Means::Function => {
@@ -165,9 +168,17 @@ pub fn declared(m: &Mir, i: Import, c: Imported) with Fmt, Panic {
             f"@{of} = external {how}global i8\n".fmt()
         },
         Kept { room: Room { size, align }, thread, whose } => {
-            let internal = if whose is Whose::Own { "internal " } else { "" };
+            let own = whose is Whose::Own;
+            let internal = match (own, p.only, p.first) {
+                (true, true, _) => "internal ",
+                (true, false, true) => "hidden ",
+                (true, false, false) => "external hidden ",
+                (false, _, true) => "",
+                (false, _, false) => "external ",
+            };
             let how = if thread { "thread_local(localexec) " } else { "" };
-            f"@{of} = {internal}{how}global [{size} x i8] zeroinitializer, align {align}\n".fmt()
+            let value = if p.first { " zeroinitializer" } else { "" };
+            f"@{if own { "weir." } else { "" }}{of} = {internal}{how}global [{size} x i8]{value}, align {align}\n".fmt()
         },
     }
 }
@@ -184,7 +195,8 @@ pub fn called(m: &Mir, value: Option<Reg>, c: Imported, args: Run) -> Bool with 
             operands(m, &letters[1..], Run { at: args.at + 1, len: args.len - 1 })
         },
         Means::Address | Kept { .. } => if let Some(v) = value {
-            f"  {v} = getelementptr i8, ptr @{m.texts.at(c.symbol).as_bytes()}, i64 0\n".fmt()
+            let own = if (c.means is Kept { whose: Whose::Own, .. }) { "weir." } else { "" };
+            f"  {v} = getelementptr i8, ptr @{own}{m.texts.at(c.symbol).as_bytes()}, i64 0\n".fmt()
         },
     };
     true
@@ -224,7 +236,7 @@ pub fn exported(m: &Mir, e: Export) with Fmt, Panic {
         Some(r) => f"{{ ptr, {r} }}".fmt(),
         None => put_str("ptr"),
     };
-    f" @f{e.fun.0}(".fmt();
+    f" {Val::Fun(e.fun)}(".fmt();
     for &r in reps, k in 0.. {
         if 0 < k { put_str(", ") };
         match r {
