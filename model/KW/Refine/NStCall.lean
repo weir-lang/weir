@@ -249,7 +249,8 @@ theorem nstK_variant (hc : CtlE p n) (hE : NStE p n) (l : Nat) (v : String) (bar
   have hfv : W2.fv (.variant l v bare args) = W2.fvs args := by simp [W2.fv]
   rw [hfv]
   simp only [Check.chkKind]
-  qs_bindc; apply qs_prog; intro _ _
+  refine qs_bind' (by fr_tac) (fun _ => fr_bind (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _)
+    fun _ => fr_literalApart _ _ _) (qs_prog fun _ _ => ?_)
   refine qs_literalApart hm (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) ?_
   unfold Check.chkVariant
   qs_bindc; apply qs_prog; intro _ _

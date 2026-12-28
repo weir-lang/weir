@@ -419,10 +419,9 @@ fr_register fr_receivedEndsReborrows
 theorem fr_useEndsReborrows (p t os n) : Fr (useEndsReborrows p t os n) := by
   unfold useEndsReborrows; fr_tac
 fr_register fr_useEndsReborrows
-theorem fr_takeLoan (q e l r b) : Fr (takeLoan q e l r b) := by unfold takeLoan; fr_tac
+theorem fr_takeLoan (q e l r b ps) : Fr (takeLoan q e l r b ps) := by unfold takeLoan; fr_tac
 fr_register fr_takeLoan
-theorem fr_takeMutLoan (q e l r b) : Fr (takeMutLoan q e l r b) := by unfold takeMutLoan; fr_tac
-fr_register fr_takeMutLoan
+
 theorem fr_holderCopy (q r l) : Fr (holderCopy q r l) := by unfold holderCopy; fr_tac
 fr_register fr_holderCopy
 theorem fr_takeReservedArg : Fr takeReservedArg := by unfold takeReservedArg; fr_tac
@@ -432,8 +431,7 @@ theorem fr_copyReborrow (p q f i l) : Fr (copyReborrow p q f i l) := by
 fr_register fr_copyReborrow
 theorem fr_behindLoan (q o l) : Fr (behindLoan q o l) := by unfold behindLoan; fr_tac
 fr_register fr_behindLoan
-theorem fr_resultPast (p c f ss l) : Fr (resultPast p c f ss l) := by unfold resultPast; fr_tac
-fr_register fr_resultPast
+
 theorem fr_resultLoan (t os l) : Fr (resultLoan t os l) := by unfold resultLoan; fr_tac
 fr_register fr_resultLoan
 theorem fr_addOrigin (h n) : Fr (addOrigin h n) := by unfold addOrigin; fr_tac

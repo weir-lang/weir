@@ -1489,12 +1489,10 @@ mut_register mut_takeFooted
 theorem mut_takeReservedArg : PS p md takeReservedArg fun _ => True := by
   unfold takeReservedArg; mut_tac
 mut_register mut_takeReservedArg
-theorem mut_takeLoan (q e l r b) : PS p md (takeLoan q e l r b) fun _ => True := by
+theorem mut_takeLoan (q e l r b ps) : PS p md (takeLoan q e l r b ps) fun _ => True := by
   unfold takeLoan; mut_tac
 mut_register mut_takeLoan
-theorem mut_takeMutLoan (q e l r b) : PS p md (takeMutLoan q e l r b) fun _ => True := by
-  unfold takeMutLoan; mut_tac
-mut_register mut_takeMutLoan
+
 theorem mut_holderCopy (q r l) : PS p md (holderCopy q r l) fun _ => True := by
   unfold holderCopy; mut_tac
 mut_register mut_holderCopy
@@ -1528,9 +1526,7 @@ mut_register mut_placeOrigins
 theorem mut_noteMutRead (q a i) : PS p md (noteMutRead q a i) fun _ => True := by
   unfold noteMutRead; mut_tac
 mut_register mut_noteMutRead
-theorem mut_resultPast (q c f ss l) : PS p md (resultPast q c f ss l) fun _ => True := by
-  unfold resultPast; mut_tac
-mut_register mut_resultPast
+
 theorem mut_resultLoan (t os l) : PS p md (resultLoan t os l) fun _ => True := by
   unfold resultLoan; mut_tac
 mut_register mut_resultLoan

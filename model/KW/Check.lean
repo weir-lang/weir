@@ -2211,12 +2211,17 @@ def BELOW_OUTER : Int := -2
 it (a borrow a call returned). No field has its spelling. -/
 def ANY_STEP : String := ".."
 
+/-- A place as the storage it lies in and its field path there (`Spot`). -/
+abbrev Spot := List Nat × List String
+
 /-- The loan one borrow expression takes (`src/check/loans.rs` `Loan`): the place it lends, as
 the storage nodes it lies in and its field path there (`self.f`'s `f`; a prefix covers its
 extensions), the loans the place was reached through, which this one refines, the part of
 `base` behind the `&mut`s held at the place (`behindMut`), which loans meet but no write through
 the borrow lands on directly (`frontierBy`), and the borrows the place lies below that lend one no
-path names, each the loan its holder has and how much of `path` is that loan's (`Below`). -/
+path names, each the loan its holder has and how much of `path` is that loan's (`Below`), and the
+places of the `&mut`s its borrow went through (`past`: `w` of `&*w`), by which it meets an exclusive
+loan of one of them in one value (`heldBeside`). -/
 structure Loan where
   excl : Bool
   base : List Nat
@@ -2224,15 +2229,13 @@ structure Loan where
   via : List Nat
   behind : List Nat := []
   below : List (Nat × Nat) := []
+  past : List Spot := []
   deriving Inhabited
 
 /-- The borrows a place below that of loan `l`, `ln`, lies below (`Loan::under`): `l`'s holder
 among them where it lends a place no path names. -/
 def Loan.under (ln : Loan) (l : Nat) : List (Nat × Nat) :=
   ln.below ++ if ln.path.getLast? == some ANY_STEP then [(l, ln.path.length)] else []
-
-/-- A place as the storage it lies in and its field path there (`Spot`). -/
-abbrev Spot := List Nat × List String
 
 structure Ctx where
   locals : Array Local := #[]
@@ -2281,10 +2284,7 @@ structure Ctx where
   shared : Option Nat := none
   /-- Per `loan` node, the place it lends (`NodeFacts::loans`), in creation order. -/
   loans : List (Nat × Loan) := []
-  /-- Per `loan` node, the places of the `&mut`s its borrow went through (`w` of `&*w`;
-  `Loan::past`), by which it meets an exclusive loan of one of them in one value (`heldBeside`).
-  Only a program with `&mut` has any. -/
-  pasts : List (Nat × List Spot) := []
+
   /-- Per ended `loan` node, its dead generation (`NodeFacts::loan_gens`, keyed by the loan). -/
   loanGens : List (Nat × Nat) := []
   /-- Per ended `loan` node, the line of the last end, latest first (`NodeFacts::loan_ends`): its
@@ -3332,7 +3332,7 @@ def gainBad (c : Ctx) (f : Flow) (h : Nat) (kept : List Nat) : Bool :=
       let k := (c.locals.getD o default).kind
       !(c.loanMarker o || k == .variant || k == .replaced || k == .shared)
 
-/-- The places of the `&mut`s a borrow of place `q` goes through (`passed_muts`, `Ctx.pasts`). -/
+/-- The places of the `&mut`s a borrow of place `q` goes through (`passed_muts`, `Loan.past`). -/
 def passedMuts (p : Program) (c : Ctx) (f : Flow) : Place → List Spot
   | .deref b | .field b _ | .gen _ b => (match c.placeTyOf p b with
       | some (.refMut _) => (loanPlace p c f b).toList.map fun lp => (lp.base, lp.path)
@@ -3348,7 +3348,7 @@ the place stored into: `at.cur = &mut (*at.cur).next`) and what the code storing
 itself (`told`). Returns the loans it refuses, none where it holds. -/
 def heldBeside (p : Program) (c : Ctx) (f : Flow) (into : Option Nat) (written : List Spot)
     (told gained : List Nat) : List Nat :=
-  if c.pasts.all (·.2.isEmpty) && c.loans.all fun (_, l) => l.excl || l.behind.isEmpty then [] else
+  if c.loans.all fun (_, l) => l.past.isEmpty && (l.excl || l.behind.isEmpty) then [] else
   let loan (l : Nat) : Loan := (c.loans.lookup l).getD default
   let above (l : Nat) : List Nat := uniq (l :: gonePast c [l])
   let taken (os : List Nat) : List Nat :=
@@ -3358,7 +3358,7 @@ def heldBeside (p : Program) (c : Ctx) (f : Flow) (into : Option Nat) (written :
   let writes (x : Nat) : Bool := (c.stoodTy x).all (exclusiveMut p)
   let past (ls : List Nat) : List Spot := ls.flatMap fun l =>
     let ln := loan l
-    ((c.pasts.lookup l).getD []) ++
+    ln.past ++
       if !ln.excl && !ln.behind.isEmpty && ln.base.any writes then [(ln.base, ln.path)] else []
   -- Of the locals a value depends on, it reaches those a loan held on the way lends, one another
   -- there was taken through being that one's origin alone (`q = &mut *(*x).r` reaches no `*x`).
@@ -5554,7 +5554,9 @@ def heldMutStep (lp : LoanPlace) (keep : List Nat) (l : Nat) (excl : Bool) (line
     heldMutEndsLoans lp (reachedThrough c lp l ++ c.twoPhase) true line
 
 /-- Borrow expression `&q` or `&mut q` (`excl`, also `match &mut q`) takes its loan of `q` at
-`line` (`take_loan`'s `place_loan`): returns the node the borrow's value holds. An exclusive one
+`line` (`take_loan`'s `place_loan`): returns the node the borrow's value holds. An exclusive one was
+taken through exclusive loans alone (R-Loan clause 28): what one holder holds beside the `&mut` it
+goes through is no way to it. It
 ends every loan of an overlapping place but those it goes through (`goneThrough`), a call's `&mut`
 operand when the call activates it (`reserved`); a shared one every exclusive one it is not taken
 through (`sharedEndsExclusive`). Where `behind` (`place_loan`'s: the place's type holds an
@@ -5562,9 +5564,10 @@ through (`sharedEndsExclusive`). Where `behind` (`place_loan`'s: the place's typ
 caller ensures implies `!reserved`), either also ends the loans taken through the `&mut`s held
 there (`heldMutStep`, R-Loan clause 14). `take_loan`'s other half, a shared borrow's
 `behindLoan`, is taken by `borrowR` and `scrutR` alone, the borrows of a program with `&mut`:
-without one no type reaches an `&mut`, and `heldMutTarget` finds nothing. -/
+without one no type reaches an `&mut`, and `heldMutTarget` finds nothing. They, and a copy of an
+`&mut` (`copyReborrow`), say what `&mut`s the borrow goes through (`past`, `passedMuts`). -/
 def takeLoan (q : Place) (excl : Bool) (line : Nat) (reserved : Bool := false)
-    (behind : Bool := false) : M (Option Nat) := do
+    (behind : Bool := false) (past : List Spot := []) : M (Option Nat) := do
   let c ← getCtx
   let p ← prog
   let f ← getFlow
@@ -5575,27 +5578,15 @@ def takeLoan (q : Place) (excl : Bool) (line : Nat) (reserved : Bool := false)
   let held := if behind && !excl then
       lp.behind ++ (behindMut p c f lp.base).filter (!lp.base.contains ·)
     else lp.behind
+  let via := if excl then goneThrough c lp.through else lp.through
   modifyCtx fun c => { c with
-    loans := c.loans ++ [(l, ⟨excl, lp.base, lp.path, lp.through, held, lp.below⟩)] }
+    loans := c.loans ++ [(l, ⟨excl, lp.base, lp.path, via, held, lp.below, past⟩)] }
   if excl && !reserved then endLoans lp (goneThrough c lp.through ++ [l]) line
   if !excl then sharedEndsExclusive lp l line
   if behind then heldMutStep lp (goneThrough c lp.through ++ [l]) l excl line
   return some l
 
-/-- `takeLoan` in a program with `&mut`: the loan keeps the places of the `&mut`s it went through
-(`passedMuts`), and an exclusive one was taken through exclusive loans alone (R-Loan clause 28):
-what one holder holds beside the `&mut` it goes through is no way to it. -/
-def takeMutLoan (q : Place) (excl : Bool) (line : Nat) (reserved behind : Bool) :
-    M (Option Nat) := do
-  let past := passedMuts (← prog) (← getCtx) (← getFlow) q
-  let some l ← takeLoan q excl line reserved behind | return none
-  modifyCtx fun c =>
-    let via (ln : Loan) : List Nat := if !excl then ln.via else
-      ln.via.filter fun x => (c.loans.lookup x).all (·.excl)
-    { c with
-      pasts := c.pasts ++ [(l, past)]
-      loans := c.loans.map fun (x, ln) => (x, if x == l then { ln with via := via ln } else ln) }
-  return some l
+
 
 /-- The storage a copy of the holder in storage `base` reborrows through its `&mut`s
 (`copied_storage`): what they point to (`behindMut`), of which a local only where an exclusive
@@ -5622,10 +5613,9 @@ def holderCopy (q : Place) (reserved : Bool) (line : Nat) : M (Option Nat) := do
     ((c.loans.lookup x).map (·.excl)).getD false
   let through := uniq (lp.through ++ held)
   let l ← newLocal ⟨"loan", .loan, .unit, c.level, line⟩ false []
-  modifyCtx fun c => { c with
-    loans := c.loans ++ [(l, ⟨true, behind, [], through, [], []⟩)]
-    -- The copy's `&mut`s are those the holder copied still holds.
-    pasts := c.pasts ++ [(l, [(lp.base, lp.path)])] }
+  -- The copy's `&mut`s are those the holder copied still holds.
+  let past := [(lp.base, lp.path)]
+  modifyCtx fun c => { c with loans := c.loans ++ [(l, ⟨true, behind, [], through, [], [], past⟩)] }
   if !reserved then
     endLoans { base := behind, through := through } (goneThrough c through ++ [l]) line
   return some l
@@ -5654,7 +5644,9 @@ def copyReborrow (p : Program) (q : Place) (footed : Bool) (i : Info) (line : Na
   let c ← getCtx
   if ((← getFlow).reach i.origins).any fun o => (c.endedLoan o).isSome then return i
   let own ← match i.ty with
-    | .refMut u => takeMutLoan (.deref q) true line reserved (!reserved && hasMutBorrow p u)
+    | .refMut u =>
+      let past := passedMuts p c (← getFlow) (.deref q)
+      takeLoan (.deref q) true line reserved (!reserved && hasMutBorrow p u) past
     | .ref _ => pure none
     | t => if isCopy p t && hasMutBorrow p t then holderCopy q reserved line else pure none
   let some l := own | return i
@@ -5679,7 +5671,7 @@ def behindLoan (q : Place) (own : Option Nat) (line : Nat) : M (Option Nat) := d
   let tp := { tp with through := uniq (tp.through ++ own.toList) }
   let l ← newLocal ⟨"loan", .loan, .unit, c.level, line⟩ false []
   modifyCtx fun c => { c with
-    loans := c.loans ++ [(l, ⟨false, tp.base, tp.path, tp.through, tp.behind, tp.below⟩)] }
+    loans := c.loans ++ [(l, ⟨false, tp.base, tp.path, tp.through, tp.behind, tp.below, []⟩)] }
   sharedEndsExclusive tp l line
   return some l
 
@@ -5710,7 +5702,8 @@ exclusive one's place what the `&mut`s held there point to too (`behindMut`), wh
 may reach through them and hand out, or a write through the result may reach: the loan covers
 that storage whole, as its `behind`. One loan's place keeps its known path, whole where it lies
 below a borrow (`Loan.below`); several places share none, nor does `self`'s state, which a result
-reaching it through the own capability lends (`state`) at a path no loan knows. -/
+reaching it through the own capability lends (`state`) at a path no loan knows. The callee may have
+borrowed through the `&mut`s held where an exclusive one lends (`Loan.past`). -/
 def resultLoanOf (p : Program) (c : Ctx) (f : Flow) (excl : Bool) (srcs : List Nat)
     (state : Option Nat) : Loan :=
   let lns := srcs.map fun s => (s, (c.loans.lookup s).getD default)
@@ -5734,7 +5727,9 @@ def resultLoanOf (p : Program) (c : Ctx) (f : Flow) (excl : Bool) (srcs : List N
     ((ln.base ++ b).flatMap f.orig).filter fun x => ((c.loans.lookup x).map (·.excl)).getD false
   ⟨excl, uniq (lns.flatMap (·.2.base) ++ behinds.flatten ++ state.toList), path,
     uniq ((lns.flatMap fun (s, ln) => ln.via ++ [s]) ++ past),
-    uniq (lns.flatMap (·.2.behind) ++ behinds.flatten), below⟩
+    uniq (lns.flatMap (·.2.behind) ++ behinds.flatten), below,
+    (lns.zip behinds).filterMap fun ((_, ln), b) =>
+      if b.isEmpty then none else some (ln.base, ln.path)⟩
 
 /-- The exclusive loans the `&mut`s an instance's state among `os` holds were taken by
 (`result_loan`'s `own_exclusive` of what each state node not below another origin reaches),
@@ -5746,18 +5741,7 @@ def stateHeldLoans (p : Program) (c : Ctx) (f : Flow) (os : List Nat) : List Nat
   let states := os.filter fun x => (c.locals.getD x default).kind == .state && !below.contains x
   ownExclusive c f (uniq (states.flatMap fun s => f.reach (f.orig s)))
 
-/-- The callee may have borrowed through the `&mut`s held where the exclusive loans `srcs` its
-result's loan `l` refines lend (`Ctx.pasts`). A program without `&mut` has none
-(`resultPast_free`). -/
-def resultPast (p : Program) (c : Ctx) (f : Flow) (srcs : List Nat) (l : Nat) : M Unit := do
-  if !usesMut p then return
-  let past := srcs.filterMap fun s => (c.loans.lookup s).bind fun ln =>
-    if ln.excl && !(behindMut p c f ln.base).isEmpty then some (ln.base, ln.path) else none
-  modifyCtx fun c => { c with pasts := c.pasts ++ [(l, past)] }
 
-theorem resultPast_free {p : Program} (h : usesMut p = false) (c f srcs l) :
-    resultPast p c f srcs l = pure () := by
-  simp [resultPast, h]
 
 theorem stateHeldLoans_free {p : Program} (h : usesMut p = false) (c f os) :
     stateHeldLoans p c f os = [] := by
@@ -5791,7 +5775,6 @@ def resultLoan (t : CTy) (os : List Nat) (line : Nat) : M (List Nat) := do
   let ln := resultLoanOf p c f excl srcs state
   let l ← newLocal ⟨"loan", .loan, .unit, c.level, line⟩ false []
   modifyCtx fun c => { c with loans := c.loans ++ [(l, ln)] }
-  resultPast p c f srcs l
   return uniq (os ++ [l])
 
 /-- Where the storage a unit receives lives (`Home`): the caller's (a function parameter's, whose
@@ -6193,7 +6176,7 @@ def keptLoan (p : Program) (c : Ctx) (f : Flow) (tys : List CTy) (held : List Na
     let own := (ownLoans c f os).filter fun l => ((c.loans.lookup l).map (·.excl)).getD false
     let behind := own.any fun l =>
       !(behindMut p c f (((c.loans.lookup l).map (·.base)).getD [])).isEmpty
-    if behind then some (resultLoanOf p c f true own none) else none
+    if behind then some { resultLoanOf p c f true own none with past := [] } else none
 
 /-- What each operand of a call hands its code (`cross_args`): what it reaches here. -/
 def handedBy (oss : List (List Nat)) : M (List (List Nat)) := do
@@ -9061,7 +9044,8 @@ def borrowR (l : Nat) (q : Place) (excl : Bool) : M Info := do
     if viaRef || (← nonUnique q fromSelf) then os := uniq (os ++ [← sharedNode])
   -- R-Loan clause 14: an `&mut` no call, perform or `with` reserves, or any `&`, of a place whose
   -- type holds an `&mut` lends what that points to too (`place_loan`'s `behind`).
-  let own ← takeMutLoan q excl l footed (!twoPhase && hasMutBorrow p t)
+  let past := passedMuts p (← getCtx) (← getFlow) q
+  let own ← takeLoan q excl l footed (!twoPhase && hasMutBorrow p t) past
   if let some ln := own then
     os := uniq (os ++ [ln])
     -- The `&mut` operand of a call, perform or `with` still checking its operands is two-phase:
@@ -9083,7 +9067,8 @@ def scrutR (m : Bool) (q : Place) (line : Nat) : M (CTy × Eff × List Nat × Ow
     if carriesBorrow p t && (← inHandleTarget q) then err "R-Store" line
     mutLend t q line
   let mut os ← placeOrigins q
-  let own ← takeMutLoan q m line false (hasMutBorrow p t)
+  let past := passedMuts p (← getCtx) (← getFlow) q
+  let own ← takeLoan q m line false (hasMutBorrow p t) past
   if let some ln := own then os := uniq (os ++ [ln])
   if !m then
     if let some lb ← behindLoan q own line then os := uniq (os ++ [lb])
@@ -9711,7 +9696,8 @@ def matchBinders (borrow : Option Bool) (vd? : Option VariantDecl) (sOs : List N
           let path := ln.path ++ [s!"{vd.name}.{j}"]
           modifyCtx fun c => { c with
             loans := c.loans ++
-              [(l, ⟨ln.excl, ln.base, path, uniq (ln.via ++ [src]), ln.behind, ln.under src⟩)] }
+              [(l, ⟨ln.excl, ln.base, path, uniq (ln.via ++ [src]), ln.behind, ln.under src,
+                []⟩)] }
           bos := uniq (bos ++ [l])
       modifyFlow fun f => ((f.recordStores id bos bl true).setOrig id bos).setOwner id sOwner
       ids := ids ++ [id]

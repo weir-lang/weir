@@ -139,7 +139,7 @@ theorem qs_checkVar {x : String} {l : Nat} {s : St} {P : Check.Info → St → P
 theorem qs_literalApart {m : Check.M Check.Info} {p : Program} {l : Nat} {s : St}
     {P : Check.Info → St → Prop} (hm : s.mute = 0) (hf : Fr m) (h : QS m s P) :
     QS (m >>= fun i => Check.literalApart p i l) s P := by
-  refine qs_bind' hf (fun _ => Check.fr_literalApart _ _ _) (qs_mono h fun i s1 hp hq _ => ?_)
+  refine qs_bind' hf (fun _ => fr_literalApart _ _ _) (qs_mono h fun i s1 hp hq _ => ?_)
   unfold Check.literalApart
   split
   · exact qs_pure hp

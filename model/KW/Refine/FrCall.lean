@@ -269,7 +269,8 @@ theorem frK_variant (hc : CtlE p n) (hE : FrE p n) (l : Nat) (v : String) (bare 
   have hm := hwi.mute
   have hin' : codesS1 args = true := by simp only [codeS1, Bool.and_eq_true] at hin; exact hin.1
   simp only [Check.chkKind]
-  qs_bindc; apply qs_prog; intro _ _
+  refine qs_bind' (by fr_tac) (fun _ => fr_bind (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _)
+    fun _ => fr_literalApart _ _ _) (qs_prog fun _ _ => ?_)
   refine qs_literalApart hm (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) ?_
   unfold Check.chkVariant
   qs_bindc; apply qs_prog; intro _ _
