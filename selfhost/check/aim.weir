@@ -6,10 +6,10 @@
 // fact read through a borrow, and what is read there ends at each write.
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
-use std::cmp::{DeriveEq, Eq};
+use std::cmp::{DeriveEq, Eq, max};
 use ast::{Expr, Mutability};
 use builtin::{Op};
-use check::cx::{CapId, Cx, LocalId};
+use check::cx::{CapId, Cx, LocalId, Self_};
 use check::decl::{Item};
 use check::excl;
 use check::expr::{bare};
@@ -18,6 +18,7 @@ use check::hands;
 use check::origin::{is_local};
 use check::path;
 use check::path::{SELF};
+use check::terms;
 use check::types::{Ty, TyId};
 use check::value::{Place, Step, Wrote, local, place, root, type_at};
 use elab::name::{Name};
@@ -201,9 +202,36 @@ fn leads(cx: &mut Cx, a: Aim, out: &mut Buf<Aim>) with Alloc, Panic {
     for &b in &held(cx, a.to.root) { add(out, b) }
 }
 
+// The storage `steps` further than `s`: as far as those are fields there, and of no type that the path went
+// by, so that no turn of a loop finds one that no turn before it could.
 fn further(cx: &mut Cx, s: Spot, steps: &[Step]) -> Spot with Alloc, Panic {
+    if s.root == ANYWHERE { return s };
     let all: Buf<Step> = Buf::from_slice(cx.here.terms.steps.at(s.steps));
+    let kept = all.len();
     all.extend_from_slice(steps);
+    let at = if s.root == SELF {
+        if let Self_::Dropped(t) = cx.here.self_ { Some(t) } else { None }
+    } else {
+        Some(cx.local_of(s.root).ty)
+    };
+    let (n, met): (usize, Buf<TyId>) = (0, Buf::new());
+    for s in &all {
+        let Step::Field(f) = *s else { break };
+        at = if let Some(t) = at {
+            while let Some(u) = cx.types.pointee(t) { t = u };
+            if met.contains(&t) { break };
+            met.push(t);
+            terms::field_type(cx, t, f)
+        } else {
+            // The first is one of a handler's state.
+            let Self_::State(h, _) = cx.here.self_ else { break };
+            let fs = rows(&cx.prog.params, cx.prog.handler(h).fields);
+            fs.iter().find(|p| p.name == f).map(|p| p.ty)
+        };
+        if at.is_none() { break };
+        n += 1
+    };
+    all.truncate(max(n, kept));
     Spot { steps: cx.here.terms.steps.id(&all), ..s }
 }
 

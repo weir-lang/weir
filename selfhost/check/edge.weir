@@ -12,7 +12,7 @@ use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
 use std::string::{String};
-use ast::{Kind};
+use ast::{Kind, Policy};
 use check::cx::{Awaited, CapId, Cx, Local, LocalId};
 use check::decl::{HandlerId};
 use check::envelope::{called};
@@ -27,7 +27,7 @@ use check::row;
 use check::row::{Aborts, Act, By, CodeId, Did, Follow, Given_, supplies_of};
 use check::say_cap::{binds};
 use check::thrown::{throws};
-use check::types::{TyId};
+use check::types::{Ty, TyId};
 use check::value::{Truths};
 use check::say_edge;
 use check::show;
@@ -491,7 +491,11 @@ fn ends(cx: &mut Cx, p: &mut Path, names: (usize, usize), values: (usize, usize)
     let frees = false;
     for i in values.0..values.1 {
         let w = cx.here.body.pending[i];
-        if flow::owes(cx, w.ty) { p.breaks(rule_of(cx, w.ty), line, Why::Waits(w)) };
+        if cx.ty(w.ty) is Ty::Answer {
+            p.breaks(Rule::Edge, line, Why::Waits(w))
+        } else {
+            if flow::owes(cx, w.ty) { p.breaks(rule_of(cx, w.ty), line, Why::Waits(w)) }
+        };
         frees |= cx.owns(w.ty).any(Owns::RELEASED)
     };
     for &l in &cx.locals_in(names.0, names.1) {
@@ -519,6 +523,17 @@ fn rule_of(cx: &mut Cx, t: TyId) -> Rule with Alloc, Panic {
 pub fn crosses(cx: &mut Cx, t: TyId, at: u32, keep: usize) with Alloc, Panic {
     if cx.here.dead { return };
     let n = withs(cx);
+    let left = n;
+    for i in 0..cx.here.body.frames.len() {
+        if left <= keep { break };
+        let f = &cx.here.body.frames[cx.here.body.frames.len() - 1 - i];
+        let Is::With(c, _, _) = &f.is else { continue };
+        let c = *c;
+        left -= 1;
+        let Source::Installed(h) = cx.cap_of(c).from else { continue };
+        if !(cx.prog.handler(h).policy is Policy::Strict) || cx.portable(t) { continue };
+        cx.row.note(Did::Crosses(h, c, t), at)
+    };
     let runs = cx.here.body.frames.iter().any(|f| f.is is Is::With(_, Some(_), _));
     if n <= keep || !runs { return };
     let (flow, line) = (cx.here.flow.clone(), cx.at);

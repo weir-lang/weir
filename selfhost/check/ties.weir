@@ -16,7 +16,7 @@ use check::numbers::{DeriveRenumber, Renumber};
 use check::origin;
 use check::origin::{Act, Callee, NONE};
 use check::parts::{Part, Visit, walk};
-use check::row::{Did, Follow};
+use check::row::{Did, Follow, callback};
 use check::say_escape::{op_name};
 use check::types::{Ty};
 use elab::name;
@@ -49,7 +49,11 @@ pub fn tie(cx: &mut Cx, e: &Expr) -> Tie with Alloc, Panic {
     let (ps, since) = captured(cx, e);
     // What is the unit's own ends before what it was given does.
     if let Some((n, x)) = since { return Tie::Since(n, x) };
-    if let Some(&i) = ps.first() { Tie::Param(i) } else { Tie::None }
+    // The local that has what it was given is the unit's own too, and what the closure captured of it.
+    let i = ps.first().copied() ?? return Tie::None;
+    let l = cx.here.trace.params[usize::from(i)];
+    let l = cx.local_of(l);
+    Tie::Since(l.born, l.name)
 }
 
 // The same of what is no closure.
@@ -258,7 +262,9 @@ pub fn captured(cx: &mut Cx, e: &Expr) -> (Buf<u32>, Option<(u32, Name)>) with A
             since = Some(last(since, (0, x)))
         };
         let Some(Bound::Local(l)) = cx.lookup(x) else { continue };
-        let of = if let Some(i) = param(cx, l) {
+        // Another name for a callback parameter is of what that captured.
+        let p = callback(cx, l) ?? l;
+        let of = if let Some(i) = param(cx, p) {
             Tie::Param(i)
         } else if cx.ty(cx.local_of(l).ty) is Ty::Borrow(Mutability::Shared, _) {
             // It captures a copy of that borrow, which is of what the local was set to.
