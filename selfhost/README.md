@@ -12,7 +12,7 @@ Each begins with how it is built and run. `just selfhost-build selfhost/<name>.w
 |---|---|
 | `weir.weir` | the whole `weir` command |
 | `asm.weir` | the compiler with no LLVM: `.weir` or `.w` to a Linux program, for x86-64 or aarch64 |
-| `weirc.weir`, `compile.weir` | the compiler to LLVM IR, from `.weir` and from `.w` |
+| `weirc.weir`, `compile.weir` | the compiler to LLVM IR, from `.weir` and from `.w`: what `weir build -O` hands clang |
 | `wasm.weir` | the compiler to WebAssembly |
 | `check.weir` | the checker over `.w` files |
 | `vet.weir` | the surface's own rules over a `.weir` program |

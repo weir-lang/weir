@@ -114,6 +114,8 @@ fn reported_all(exe: &Path, dir: &Path, files: &[PathBuf]) -> Vec<Option<Pairs>>
         .map(|of| {
             let mut lines = of.lines();
             let head = lines.next().expect("a file and its exit");
+            // A program judged in part says nothing of the rest: no pair is not no fault.
+            assert!(!head.ends_with(" 2"), "judged in part: {head}");
             (!head.ends_with(" 3")).then(|| pairs(lines))
         })
         .collect();
@@ -131,8 +133,8 @@ fn reported_all(exe: &Path, dir: &Path, files: &[PathBuf]) -> Vec<Option<Pairs>>
 fn reported(exe: &Path, dir: &Path, file: &Path) -> Result<Pairs, String> {
     let out = (Command::new(exe).arg(file).current_dir(dir).output()).expect("run the checker");
     let said = String::from_utf8_lossy(&out.stderr);
-    // 3 is a file it did not read or parse.
-    if !matches!(out.status.code(), Some(0..=2)) {
+    // 2 is a file it judged in part, whose missing pairs are no verdict; 3 one it did not read or parse.
+    if !matches!(out.status.code(), Some(0 | 1)) {
         return Err(format!("{}: {}: {said}", file.display(), out.status));
     }
     Ok(pairs(String::from_utf8_lossy(&out.stdout).lines()))

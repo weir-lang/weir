@@ -1040,7 +1040,7 @@ playground: landing playground-engine
 # `just playground-site` writes it again.
 playground-engine:
     [ -x target/selfhost/weir ] && [ -z "$(find selfhost std -name '*.weir' -newer target/selfhost/weir -print -quit)" ] || just bootstrap
-    WEIR_ROOT=$PWD target/selfhost/weir build --unchecked -O selfhost/wasm.weir -o target/selfhost/wasm
+    WEIR_ROOT=$PWD WEIR_BACKEND=own target/selfhost/weir build --unchecked -O selfhost/wasm.weir -o target/selfhost/wasm
     target/selfhost/wasm -Os selfhost/play.weir -o target/selfhost/play.wasm
     cp selfhost/wasm/host.js playground/web/play/
     node playground/freeze.mjs target/selfhost/play.wasm playground/web/play/weir.wasm
@@ -1088,7 +1088,7 @@ selfhost-build main out *flags:
     #!/usr/bin/env bash
     set -euo pipefail
     # As it was made last: `just bootstrap` has a change of the compiler compile.
-    [ "{{by}}" != self ] || exec env WEIR_ROOT="$PWD" target/selfhost/weir build --unchecked {{flags}} "{{main}}" -o "{{out}}"
+    [ "{{by}}" != self ] || exec env WEIR_ROOT="$PWD" WEIR_BACKEND=own target/selfhost/weir build --unchecked {{flags}} "{{main}}" -o "{{out}}"
     dir=target/selfhost; mkdir -p $dir
     libs=$(for l in libc.so.6 libm.so.6; do clang -print-file-name=$l; done)
     by() { "$1" {{flags}} "$2" $dir/rt.o $dir/rt_dev.o $libs -o "$3"; }
@@ -1148,7 +1148,7 @@ playground-deploy: playground-site
 # Std's Unicode tables against the files of tests/unicode/ucd (selfhost/unicode.weir); `--write` writes them.
 unicode *flags:
     @mkdir -p target/by-self
-    @WEIR_ROOT="$PWD" "$(scripts/weir.sh)" build -O selfhost/unicode.weir -o target/by-self/unicode
+    @WEIR_ROOT="$PWD" WEIR_BACKEND=own "$(scripts/weir.sh)" build -O selfhost/unicode.weir -o target/by-self/unicode
     @target/by-self/unicode {{flags}}
 
 # The tree-sitter grammar (editors/tree-sitter-weir/): regenerate its parser, run its corpus,
