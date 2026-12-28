@@ -34,6 +34,8 @@ use check::report::{Checking, Found, Kept, Noticed, Quiet, Report, Rule, unsaid}
 use check::row;
 use check::row::{Follow, Unit_};
 use check::nodes;
+use check::pair;
+use check::pair::{But, Pair};
 use check::served;
 use check::served::{Serving};
 use check::say_bound::{because};
@@ -125,6 +127,9 @@ pub struct Run {
     pub draws: Bool,
     // What the fields of the instance that was left last held.
     pub left: Buf<Held>,
+    // What storage that gains loans is asked of but these, and what the row refused so.
+    pub but: But,
+    pub paired: Buf<Pair>,
     // The states that aborts of the node took out of it, each to the `with` of the capability.
     exits: Buf<(InstId, Path)>,
     // By node: the loop that it is the head of.
@@ -382,6 +387,8 @@ fn follow(cx: &mut Cx, all: &Follow) -> Option<(Run, Buf<Option<Path>>)> with Al
         unseen: Buf::new(),
         backed: Buf::new(),
         left: Buf::new(),
+        but: But::new(),
+        paired: Buf::new(),
         drawn: Drawn::new(cx, all),
         serving: Serving::new(),
         draws: false,
@@ -782,6 +789,7 @@ fn runs(cx: &mut Cx, i: usize, r: &mut Run) with Checking {
     if let Some(l) = r.loops[i] && !l.on_edge { r.u.turns(l.lo, l.hi) };
     for at in n.lo..n.hi {
         step(cx, at, r);
+        pair::judges(cx, r);
         served::judge(cx, r)
     }
 }
@@ -864,7 +872,8 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
                     r.u.knots_to(from, to)
                 };
                 r.moved(cx, k)
-            }
+            };
+            if cx.here.trace.is_whole(v) { pair::makes(cx, r, v) }
         },
         Calls(i) => {
             handing::calls(cx, r, usize::from(i), ends);
@@ -1382,6 +1391,7 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     let excl = l.mode is Mutability::Mut && !(operand is Operand::Shared);
     let reserved = excl && operand is Operand::Reserved;
     let place = r.u.place(cx, p);
+    let went = r.u.passed(cx, p);
     let (s, u) = if let Some(at) = place {
         at
     } else {
@@ -1405,6 +1415,7 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     r.u.below = below_cursor(cx, r, p);
     let d = r.u.takes(cx, Site { row: e.row, nth: 0 }, &s, u, excl, reserved, e);
     r.u.captured = was;
+    r.u.goes_past(d, &went);
     r.taken[v.0] = Some(d);
     // Where the pointer it was taken through may lead besides, its loan says.
     let also = r.u.loan(d).map(|l| l.at.also.clone()) ?? Buf::new();
@@ -1503,10 +1514,14 @@ fn reads(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, e: End) with Alloc, Panic
     // Every copy of a handle reaches what the others do, by no `&mut` of its own (W-Type clause 15).
     if cx.ty(t) is Ty::Borrow(_, _) | Ty::Ptr(_, _) | Ty::Ref(_, _) | Ty::Gen(_, _) { return };
     if !cx.has_mut(t) || !cx.is_copy(t) { return };
-    let Some((s, _)) = r.u.place(cx, p) else { return };
-    let s = r.u.reborrowed(cx, &s);
+    let Some((from, _)) = r.u.place(cx, p) else { return };
+    let went = r.u.passed(cx, p);
+    let s = r.u.reborrowed(cx, &from);
     if s.base.is_empty() { return };
+    // The copy's `&mut`s are those that the place holds still.
+    went.push(from);
     let d = r.u.takes(cx, Site { row: e.row, nth: 1 }, &s, UNIT, true, false, e);
+    r.u.goes_past(d, &went);
     r.u.holds(to, d)
 }
 
@@ -1732,6 +1747,9 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         if steps.is_empty() || covers is Covers::All {
             r.u.put(root, hs)
         } else {
+            r.but.written.push(s.clone());
+            pair::gains(cx, r, root, &mut hs);
+            r.but.written.clear();
             r.u.knots_in(cx, root, &hs);
             r.u.stays(root, &hs);
             r.u.add(root, &hs)
@@ -1786,7 +1804,9 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             r.u.web.clears(&mut r.u.now, d)
         }
     };
-    lands(cx, r, &s.base, Some(t), &hs)
+    r.but.written.push(s.clone());
+    lands(cx, r, &s.base, Some(t), &hs);
+    r.but.written.clear()
 }
 
 // Whether a write ended a loan by which local `l`, an `&mut`, leads where it does.
@@ -1830,6 +1850,7 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
         let out: Buf<Held> = Buf::new();
         for h in hs { if h.of != d && r.u.may_hold(cx, t, h.of) { out.push(*h) } };
         stray::gains(cx, r, d, false, &out);
+        pair::gains(cx, r, d, &mut out);
         r.u.knots_in(cx, d, &out);
         r.u.stays(d, &out);
         r.u.add(d, &out)

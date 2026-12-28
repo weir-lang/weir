@@ -202,6 +202,9 @@ pub struct Loan {
     // The same loan as a loop's pass before took it, and whether this is one.
     past: Option<u32>,
     before: Bool,
+    // The places of the `&mut`s that it was taken through (`w` of `&*w`), as they were (clause 32).
+    pub went: Buf<Spot>,
+    took: Bool,
 }
 
 // What takes a loan: a row of the trace, and which of those it takes.
@@ -1830,6 +1833,7 @@ impl Lending {
         at.through.remove(to);
         if at.part == Some(d) { at.part = Some(NEW) };
         self.grows(j, &at, excl);
+        self.goes_past(to, &self.loans[i].went.clone());
         self.loans[j].holder = holder;
         // What was taken through it was through that one.
         for k in 0..self.loans.len() {
@@ -1898,6 +1902,7 @@ impl Lending {
             at.part = at.part.map(|x| if x == d { NEW } else { named(x, &self.loans) });
             at.within = at.within.map(|x| named(x, &self.loans));
             self.grows(j, &at, excl);
+            self.goes_past(self.loans[j].dep, &self.loans[self.index(d)].went.clone());
             self.loans[j].holder = holder
         };
         for &(d, j) in &to {
@@ -1936,8 +1941,36 @@ impl Lending {
             taken: 0xffff_ffff,
             past: None,
             before: false,
+            went: Buf::new(),
+            took: false,
         });
         i
+    }
+
+    // Loan `d` was taken through the `&mut`s at the places `of`.
+    pub fn goes_past(&mut self, d: Dep, of: &[Spot]) with Alloc, Panic {
+        let What::Loan(i) = self.web.what(d) else { return };
+        let l = &mut self.loans[i];
+        for s in of {
+            let known = l.went.iter().any(|w| w.base == s.base && w.path.as_slice() == &s.path[..]);
+            if known { continue };
+            l.went.push(s.clone());
+            // Nothing held the loan before it was taken first.
+            self.news = self.news || l.took
+        };
+        l.took = true
+    }
+
+    // The places of the `&mut`s that a borrow of the place `p` goes through.
+    pub fn passed(&mut self, cx: &mut Cx, p: Place) -> Buf<Spot> with Alloc, Panic {
+        let out: Buf<Spot> = Buf::new();
+        let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+        for i in 0..steps.len() {
+            if !(steps[i] is Star | Frozen) { continue };
+            let (s, t) = self.walks(cx, p.root, &steps[..i]) ?? continue;
+            if cx.ty(into::unboxed(cx, t)) is Ty::Borrow(Mutability::Mut, _) { out.push(s) }
+        };
+        out
     }
 
     // Loan `i` is of `s` too.
