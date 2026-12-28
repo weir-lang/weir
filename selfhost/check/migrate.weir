@@ -1326,6 +1326,16 @@ impl Judge {
                 let t = say_move::between(cx, "the `with`'s value", Some(h), w);
                 self.tells(cx, u, cx.row.body_of(at), t)
             }
+        };
+        // So does what a `return` or a `break` takes past one.
+        for (at, &a) in self.f.placed(u) {
+            let Did::Crosses(h, c, t) = a.did else { continue };
+            if !self.f.is_live(at) || cx.types.has_error(t) || cx.portable(t) { continue };
+            if self.suspends(cx, u, c, ALL) {
+                let w = Whose { ty: t, ..Whose::blank(Keeper::None) };
+                let t = say_move::between(cx, "the exit value", Some(h), w);
+                self.tells(cx, u, a.line, t)
+            }
         }
     }
 
@@ -1467,6 +1477,14 @@ impl Judge {
     )> with Alloc, Panic {
         for &b in &self.f.reached(cx, u, b) {
             let e = self.f.effect_of(cx, u, b) ?? continue;
+            // What the effect it is of is given.
+            let args = match b {
+                By::Param(i) => cap_at(cx, self.f.caps_of(cx, u), i).map(|t| t.args),
+                By::Installed(h, _, _) => cx.prog.handler(h).effect.map(|t| t.args),
+                By::Closure(k) => cx.row.ty_of_own(k).map(|t| t.args),
+                _ => None,
+            };
+            let at = args.map(|a| cx.prog.inst(&cx.types, cx.prog.effect(e).tparams, a));
             let ops: Buf<Op> = Buf::new();
             for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
                 ops.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(i).ops))
@@ -1476,9 +1494,11 @@ impl Judge {
                 if !(k is Kind::Linear | Kind::Once) { continue };
                 for i in 0..o.params.count() {
                     let p = rows(&cx.prog.params, o.params)[i];
-                    if pins(cx, p.ty) { return Some((b, (o.name, Some(p.name), p.ty))) }
+                    let t = if let Some(at) = &at { cx.types.at(p.ty, at) } else { p.ty };
+                    if pins(cx, t) { return Some((b, (o.name, Some(p.name), t))) }
                 };
-                if pins(cx, o.ret) { return Some((b, (o.name, None, o.ret))) }
+                let t = if let Some(at) = &at { cx.types.at(o.ret, at) } else { o.ret };
+                if pins(cx, t) { return Some((b, (o.name, None, t))) }
             }
         };
         None

@@ -19,20 +19,20 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 
 | § | monitor | reject cases with its `UNCHECKED` line (*monitored*) | of them inside Kernel W (*model-diffed*) | in the Lean machine | theorems the row cites, each found under model/KW |
 |---|---|---|---|---|---|
-| 8.1 | `region-liveness` | 146 | 44 | yes | none |
-| 8.2 | `object-liveness` | 307 | 96 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.3 | `linear` | 139 | 57 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.1 | `region-liveness` | 148 | 44 | yes | none |
+| 8.2 | `object-liveness` | 309 | 96 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.3 | `linear` | 140 | 57 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.4 | `explicit-drop` | 111 | 38 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.5 | `resume` | 23 | 14 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.6 | `cleanup-escape` | 48 | 20 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.7 | `terminal-return` | 13 | 6 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.8 | `foreign-unwind` | 17 | 0 | no | none |
 | 8.9 | `receiver-loan` | 196 | 78 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
-| 8.10 | `borrow-liveness` | 309 | 126 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.11 | `cont-capture` | 45 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.12 | `migration` | 217 | 0 | no | none |
-| 8.14 | `ambient` | 172 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.16 | `data-race` | 268 | 0 | no | none |
+| 8.10 | `borrow-liveness` | 315 | 126 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.11 | `cont-capture` | 47 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.12 | `migration` | 219 | 0 | no | none |
+| 8.14 | `ambient` | 175 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.16 | `data-race` | 272 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
 | 8.18 | `shape` | 90 | 51 | yes | `w4_sound` |
 | 8.19 | `fact` | 257 | 0 | no | none |

@@ -45,17 +45,27 @@ pub fn panics<T: Display>(m: &mut Machine, caps: &Buf<Value>, why: &T) -> Next w
 }
 
 // Panics as index `i` past the `len` there are: a halt at the root tells both.
-pub fn out_of_bounds<I: Display>(m: &mut Machine, caps: &Buf<Value>, i: &I, len: u32) -> Next with
-    Watching,
-    Choose,
-    World,
-{
+pub fn out_of_bounds<I: Display, N: Display>(
+    m: &mut Machine,
+    caps: &Buf<Value>,
+    i: &I,
+    len: &N,
+) -> Next with Watching, Choose, World {
     let what = "index out of bounds";
     if at_root(m, caps) {
         let told = String::from_fmt(f"{what}: the len is {len} but the index is {i}");
         return panics(m, caps, &told)
     };
     panics(m, caps, what)
+}
+
+// The integer `v` as it is told, whatever its type holds; `None` for any other value.
+pub fn integer(v: Value) -> Option<String> with Alloc {
+    match v {
+        Value::Int(n) => Some(String::from_fmt(f"{n}")),
+        Value::Num(_, n) => Some(String::from_fmt(f"{n}")),
+        _ => None,
+    }
 }
 
 fn at_root(m: &Machine, caps: &Buf<Value>) -> Bool with Panic {
@@ -97,14 +107,9 @@ pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -
         },
         Op::Unwrap | Op::Expect => unwrap(m, b, args, caps),
         Op::PanicBounds => {
-            // An index may be past what a signed number holds.
-            let i = match args[0] {
-                Value::Int(n) => String::from_fmt(f"{n}"),
-                Value::Num(_, n) => String::from_fmt(f"{n}"),
-                _ => ill("`panic_bounds` takes an index and a length"),
-            };
-            let n = bytes::number(args[1]) ?? ill("`panic_bounds` takes an index and a length");
-            out_of_bounds(m, caps, &i, u32::try_from(n) ?? u32::MAX)
+            let i = integer(args[0]) ?? ill("`panic_bounds` takes an index and a length");
+            let n = integer(args[1]) ?? ill("`panic_bounds` takes an index and a length");
+            out_of_bounds(m, caps, &i, &n)
         },
         Op::PanicDetail => {
             let Value::Str(t) = args[0] else {

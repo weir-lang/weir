@@ -29,7 +29,7 @@ use check::row::{supplies_of, suspends};
 use check::say_envelope;
 use check::say_envelope::{Lender};
 use check::say_supply::{Site};
-use check::supply::{Need, What};
+use check::supply::{Need, What, passed_as, passed_through};
 use elab::name::{Name};
 use table::{rows};
 
@@ -726,11 +726,15 @@ fn lent(cx: &Cx, f: &Follow) with Checking {
     for u in 0..f.units.len() {
         if lending.contains(u) { borrowed(cx, f, u, &by) };
         for &a in f.written(u) {
-            if !is_blind(cx, f, u, a) { continue };
+            let (of, own) = is_blind(cx, f, u, a) ?? continue;
+            if own {
+                tells(Rule::Envelope, a.line, || say_envelope::blind());
+                continue
+            };
             // It is the closure that is handed on.
             let by = f.written(u).iter().find(|h| {
-                if let Did::Hands(_, _, Given_::Literal(c)) = h.did {
-                    c.0 == a.within.0
+                if let Did::Hands(_, _, Given_::Literal(c)) | Did::Lends(_, _, Given_::Literal(c)) = h.did {
+                    c.0 == of.0
                 } else {
                     false
                 }
@@ -744,16 +748,14 @@ fn lent(cx: &Cx, f: &Follow) with Checking {
 fn borrowed(cx: &Cx, f: &Follow, u: usize, by: &Buf<Buf<Lent>>) with Checking {
     for (i, &a) in f.placed(u) {
         for &(l, from) in &lends_by(cx, f, u, (i, a), by) {
-            if !is_inner(cx, f, l) { continue };
-            let To::Cap(x, _) = l.to else { continue };
+            let x = is_inner(cx, f, u, l) ?? continue;
             let k = f.kind_of(cx, f.caps_of(cx, u), l.on, l.op) ?? continue;
             let line = if from is Lender::Op(_, _) { f.call_at(i) } else { a.line };
             tells(Rule::Envelope, line, || say_envelope::inner(cx, f, u, from, x, l.op, k))
         }
     };
     for &(l, v, line) in &pooled(cx, f, u, by) {
-        if !is_inner(cx, f, l) { continue };
-        let To::Cap(x, _) = l.to else { continue };
+        let x = is_inner(cx, f, u, l) ?? continue;
         let k = f.kind_of(cx, f.caps_of(cx, u), l.on, l.op) ?? continue;
         tells(
             Rule::Envelope,
@@ -763,41 +765,76 @@ fn borrowed(cx: &Cx, f: &Follow, u: usize, by: &Buf<Buf<Lent>>) with Checking {
     }
 }
 
-// Whether `a`, in a closure handed on or boxed, lends an op of the closure's own capability code that
-// takes an edge to another: its holder supplies the one and does not see the other (clause 14).
-fn is_blind(cx: &Cx, f: &Follow, u: usize, a: Act) -> Bool with Alloc, Panic {
-    let Did::Lends(By::Closure(_), op, g) = a.did else { return false };
-    if !suspends(cx, op) || !is_given(cx, f, u, a.within) { return false };
+// The closure handed on or boxed by whose own capability `a` lends an op code that takes an edge to
+// another, or lends it code that takes one through that: its holder supplies the one and does not see
+// the other (clause 14). With it, whether the edge is to a `with` of the closure's.
+fn is_blind(cx: &Cx, f: &Follow, u: usize, a: Act) -> Option<(CodeId, Bool)> with Alloc, Panic {
+    let Did::Lends(on, op, g) = a.did else { return None };
     let caps = f.caps_of(cx, u);
-    edges_to(cx, f, u, g).iter().any(
-        |to| match to {
+    if !(f.kind_of(cx, caps, on, op) is Some(Kind::Once | Kind::Linear)) { return None };
+    let by = given_by(cx, f, u, on);
+    for to in &edges_to(cx, f, u, g) {
+        match to {
             Cap(b, op) => {
-                f.kind_of(cx, caps, *b, *op).is_some_and(|k| aborts(k) || k is Kind::Linear)
+                let k = f.kind_of(cx, caps, *b, *op) ?? continue;
+                if !(aborts(k) || k is Kind::Linear) || on == *b { continue };
+                if let Some(c) = by { return Some((c, inside_own(cx, f, u, on, *b))) };
+                // An op of what the closure installs is served inside whatever its holder supplies.
+                if inside_own(cx, f, u, *b, on) { continue };
+                if let Some(c) = given_by(cx, f, u, *b) { return Some((c, false)) }
             },
-            Callback(_) => true,
-        },
-    )
+            Callback(_) => if let Some(c) = by { return Some((c, false)) },
+        }
+    };
+    None
 }
 
-// Whether closure `c` of unit `u` is handed on or boxed.
-fn is_given(cx: &Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Panic {
-    cx.dyns.iter().any(|d| d.unit == u && d.code.0 == c.0)
-        || f.written(u).iter().any(|a| {
-            if let Did::Hands(_, _, Given_::Literal(d)) = a.did { d.0 == c.0 } else { false }
-        })
+// The closure of unit `u` whose own capability `b` may be, that is handed on or boxed.
+fn given_by(cx: &Cx, f: &Follow, u: usize, b: By) -> Option<CodeId> with Alloc, Panic {
+    let (_, ks) = passed_through(cx, f, u, b);
+    for &k in &ks {
+        let c = f.owner(cx, k);
+        if f.is_handed(cx, u, c) { return Some(c) }
+    };
+    None
 }
 
-// Whether what `l` takes an edge to is made inside the `with` that its op's clause runs at.
-fn is_inner(cx: &Cx, f: &Follow, l: Lent) -> Bool with Panic {
-    let By::Installed(h, c, _) = l.on else { return false };
-    let To::Cap(By::Installed(g, d, _), op) = l.to else { return false };
-    c.0 < d.0
-        && f.clause_kind(cx, h, l.op) is Some(Kind::Linear | Kind::Once)
-        && f.clause_kind(
+// Whether `on` is a closure's own and `x` that of a `with` in that closure.
+fn inside_own(cx: &Cx, f: &Follow, u: usize, on: By, x: By) -> Bool with Alloc, Panic {
+    let (By::Closure(k), By::Installed(_, c, _)) = (on, x) else { return false };
+    let run: Buf<Act> = f.acts_of(u, f.owner(cx, k)).copied().collect();
+    installs_as(&run, c)
+}
+
+// What `l` takes an edge to, if that is made inside the `with` that its op's clause runs at: what
+// unit `u` itself installs is inside what it is given.
+fn is_inner(cx: &Cx, f: &Follow, u: usize, l: Lent) -> Option<By> with Alloc, Panic {
+    let To::Cap(to, op) = l.to else { return None };
+    let caps = f.caps_of(cx, u);
+    if !(f.kind_of(cx, caps, l.on, l.op) is Some(Kind::Linear | Kind::Once)) { return None };
+    for &x in &passed_as(cx, f, u, to) {
+        let By::Installed(g, d, _) = x else { continue };
+        if !(f.clause_kind(
             cx,
             g,
             op,
-        ) is Some(Kind::Linear | Kind::Once | Kind::Fallible | Kind::Raise)
+        ) is Some(Kind::Linear | Kind::Once | Kind::Fallible | Kind::Raise)) {
+            continue
+        };
+        if inside_own(cx, f, u, l.on, x) { return Some(x) };
+        for &on in &passed_as(cx, f, u, l.on) {
+            match on {
+                By::Installed(h, c, _) => if c.0 < d.0
+                    && f.clause_kind(cx, h, l.op) is Some(Kind::Linear | Kind::Once)
+                {
+                    return Some(x)
+                },
+                By::Param(_) => return Some(x),
+                _ => (),
+            }
+        }
+    };
+    None
 }
 
 // What the code `g` of unit `u` takes an edge to, outside itself.
