@@ -245,21 +245,32 @@ Without clang the programs of the backend here took 1.15 times the instructions 
 **A large program is compiled in parts**, a clang each, since LLVM works on one at a time (`selfhost/native/parts.weir`):
 
 - **The program is the same whatever the machine.** How it is cut is of the program alone, and the objects are linked in the order of the parts; the processors and the memory there are say only how many clangs run at once. Those are the ones `weir` may use, by its affinity mask and its control groups.
-- **A part is some 45,000 instructions of `Mir`**, 2 MB of IR: functions near one another as lowering wrote them, one that a single call names with its caller. For LLVM to inline as it would in the whole, a part has copies of the small and the `#[inline]` functions that it calls in others, the nearest first, until they are as much as the part.
-- **A program under 225,000 instructions stays whole**, all of `bench/` among them. Cut in two or more, `serde` `twitter` took 4 to 6% more instructions and two patterns of `regex` 3% more, to save three seconds. In parts `wgrep` takes from 4% fewer to 1% more.
+- **A part is some 45,000 instructions of `Mir`**, 2 MB of IR: functions that call each other, those with the fewest callers put with them first. For LLVM to inline as it would in the whole, a part has copies of the small and the `#[inline]` functions that it calls in others, the nearest first, until they are half as much again as the part.
+- **A program under 225,000 instructions stays whole**, all of `bench/` among them. Cut in two or more, `serde` `twitter` took 4 to 6% more instructions and two patterns of `regex` 3% more, to save three seconds.
+- **Larger ones are as fast or a few percent slower** than one clang makes them: LLVM learns less of a function whose callers it does not all see. The table has what was measured.
 - **Any linker links them**: the one here, `ld` and `lld` make programs that do the same.
 - **`-g`, `--remarks`, `--confine` and `--target` are of the parts too.** `--remarks` then tells of the parts, a loop once for each way LLVM left it. `--tsan`, `--emit-llvm` and `weir test --native`, which is not optimised, have the program whole.
 - **When clang fails on a part, the build says which** and ends with exit 7; a clang the kernel ended for want of memory is told by its signal. SIGINT and SIGTERM end every clang, and nothing is left in `$TMPDIR`.
 
-On 28 December 2026, four hardware threads, the median of five builds of `wgrep` at `-O`, by turns:
+On 28 December 2026, in parts beside one clang, the programs at `-O` on one thread:
+
+| program | IR | parts | instructions | cycles |
+|---|---:|---:|---:|---:|
+| `wgrep`, three searches | 13 MB | 6 | 0.94, 1.00, 1.01 | 0.96, 1.00, 1.00 |
+| `selfhost/compile.weir`, compiling `wgrep` | 36 MB | 16 | 1.05 | 1.02 to 1.05 |
+| `weir` itself: a build, a check, `weir fmt` | 454 MB | 199 | 1.06, 1.05, 1.05 | 1.05, 1.07, 1.05 |
+
+The second takes 0.89 of the instructions and 0.81 of the cycles of the one that the Rust `weir build -O` makes.
+
+The median of five builds of `wgrep` at `-O` on four hardware threads, by turns:
 
 | | wall | CPU | memory, all processes | binary |
 |---|---:|---:|---:|---:|
-| in parts, six | 6.6 s | 22.2 s | 615 MiB | 1,573,576 bytes |
-| whole, as before | 14.7 s | 14.8 s | 347 MiB | 1,505,192 bytes |
-| the Rust `weir`, its cache empty | 11.4 s | 28.8 s | 782 MiB | 1,383,768 bytes |
+| in parts, six | 5.0 s | 17.6 s | 613 MiB | 1,567,672 bytes |
+| whole, as before | 11.3 s | 11.4 s | 347 MiB | 1,505,192 bytes |
+| the Rust `weir`, its cache empty | 9.2 s | 24.2 s | 783 MiB | 1,383,768 bytes |
 
-On one thread the parts took 12 to 17 s. The backend here takes 0.6 s.
+On one thread the parts take about half as long again as the whole. The backend here takes 0.6 s. `weir` itself, on twelve hardware threads, two of whose cores a pass at low priority shared: 5.3 minutes, 32 of CPU time, 49,881,264 bytes. By one clang it is 38.7 minutes, 6.3 GB in that clang, and 60,295,776 bytes.
 
 ## What still asks for Rust
 
