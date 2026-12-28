@@ -8,7 +8,7 @@ use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{DeriveId, Id, Interner, ListInterner, Table};
 use ast::{BoundAttr, BoundOptIn, Count, Edges, GroundSpec, Kind, Lane, Mutability, RegionClass};
-use elab::name::{Name};
+use elab::name::{CT, FOREIGN, Name};
 use table::{List, again, relisted};
 use token::{FloatTy, IntTy};
 
@@ -271,6 +271,8 @@ pub const NO_TYS: List<TyId> = List(0);
 pub const VARS: u8 = 1;
 pub const PARAMS: u8 = 2;
 pub const REGIONS: u8 = 4;
+// `heap`.
+const HEAPS: u8 = 8;
 
 // What `Types::rebuild` puts in a type's leaves; one handler a use: a callee's parameters at its
 // call's arguments (`Bind`), what inference has solved (elab::infer).
@@ -741,6 +743,32 @@ impl Types {
         self.rebuild(t, REGIONS)
     }
 
+    // `t`, `l`, as the item a closure is lifted to writes them.
+    pub fn lifted(&mut self, t: TyId, by: &Lifted) -> TyId with Alloc, Panic {
+        with Lift(by);
+        self.rebuild(t, REGIONS | HEAPS)
+    }
+
+    pub fn lifted_all(&mut self, l: List<TyId>, by: &Lifted) -> List<TyId> with Alloc, Panic {
+        with Lift(by);
+        self.rebuild_all(l, REGIONS | HEAPS)
+    }
+
+    pub fn lifted_caps(&mut self, l: List<CapParam>, by: &Lifted) -> List<CapParam> with
+        Alloc,
+        Panic,
+    {
+        with Lift(by);
+        self.rebuild_caps(l, REGIONS | HEAPS)
+    }
+
+    // `l` as a `canon` declaration writes them, which declares no region: each is `_`, bound where
+    // the installation resolves.
+    pub fn aside(&mut self, l: List<TyId>) -> List<TyId> with Alloc, Panic {
+        with Aside;
+        self.rebuild_all(l, REGIONS)
+    }
+
     // `t` with its declaration's parameters at `b`.
     pub fn subst(&mut self, t: TyId, b: &Binds) -> TyId with Alloc, Panic {
         with Bind(b);
@@ -777,7 +805,8 @@ fn region_mark(r: Region) -> u8 {
     match r {
         Region::Var(_) => VARS | REGIONS,
         Region::Home | Region::Named(_) | Region::Ambient => REGIONS,
-        Region::Heap | Region::Owned => 0,
+        Region::Heap => HEAPS,
+        Region::Owned => 0,
     }
 }
 
@@ -798,6 +827,55 @@ impl Binds {
             ambient: Region::Ambient,
             home: Region::Home,
         }
+    }
+}
+
+// How the item a closure is lifted to names the regions of the one the closure is written in: what
+// its row's capabilities serve is `_`, each other a region parameter.
+pub struct Lifted {
+    pub served: Option<Region>,
+    // The parameters, by the region each stands for.
+    pub params: Buf<(Region, Name)>,
+}
+
+impl Lifted {
+    pub fn region(&self, r: Region) -> Region {
+        if self.served == Some(r) { return Region::Ambient };
+        for &(of, n) in &self.params { if of == r { return Region::Named(n) } };
+        r
+    }
+}
+
+// Whether every item names `r` alike, so that no lifted one takes it as a parameter.
+pub fn is_fixed(r: Region) -> Bool {
+    match r {
+        Region::Heap | Region::Owned => true,
+        Region::Named(n) => n == CT || n == FOREIGN,
+        _ => false,
+    }
+}
+
+handler Lift(by: &Lifted) for Leaves {
+    fn var(_v) {
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        self.by.region(r)
+    }
+}
+
+handler Aside for Leaves {
+    fn var(_v) {
+        None
+    }
+    fn param(_n) {
+        None
+    }
+    fn region(r) {
+        if is_fixed(r) { r } else { Region::Ambient }
     }
 }
 

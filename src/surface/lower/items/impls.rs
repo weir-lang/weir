@@ -465,8 +465,8 @@ pub(super) fn copy_clones(env: &mut Env, d: &Decls<'_>) -> Vec<(Span, CanonDecl)
             bound.destr = bound.destr.filter(|d| *d == Destr::Forget);
             bound.span.get_or_insert(tp.span);
         }
-        let ty =
-            super::super::closure::Closure::self_ty(cname, &tparams, env.decls.is_homed(cname));
+        let home = env.decls.is_homed(cname).then_some(AMBIENT);
+        let ty = super::super::closure::Closure::self_ty(cname, &tparams, home, None);
         env.decls.impls_mut(CLONE.to_string()).push(TraitImplInfo {
             handler_name: COPY_CLONE.to_string(),
             target_ty: ty.clone(),

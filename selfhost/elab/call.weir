@@ -40,13 +40,50 @@ use elab::uses;
 use elab::uses::{How};
 use elab::view;
 use elab::view::{has_elem};
-use diag::{Edit, Fix, FixClass};
+use diag::{Diagnostic, Edit, Fix, FixClass};
 use place::{Place};
 use refuse::{Refusing};
 use table::{List, Span, put, rows};
 use token::{IntTy};
 
+// Tells of capability `c`, written at `at`, where it names a local that owns a region, which is no
+// capability: it gives one by `with`. `alone`: it is the only one written, and the help writes that.
+pub fn owner_as_cap(cx: &mut Cx, c: hir::Cap, at: hir::Extent, alone: Bool) with Alloc, Panic {
+    let hir::Cap::Name(n) = c else { return };
+    if cx.cap_written(n).is_some() { return };
+    let Some(l) = cx.local(n) else { return };
+    if !cx.names_region(l.ty) { return };
+    let site = cx.hir.site;
+    let n = show::name(cx, n);
+    let d = Diagnostic::error(
+        Rule::Cap.name(),
+        Place { lo: at.lo, hi: at.hi, ..site },
+        f"`{n}` owns a region and is no capability: inside `with {n} {{ … }}` the `Alloc` in scope serves it",
+    );
+    if alone {
+        let edits: Buf<Edit> = Buf::new();
+        edits.push(Edit {
+            at: Place { hi: site.lo, ..site },
+            text: String::from_fmt(f"with {n} {{ "),
+        });
+        edits.push(Edit {
+            at: Place { lo: at.lo - 1, hi: at.hi + 1, ..site },
+            text: String::new(),
+        });
+        edits.push(Edit { at: Place { lo: site.hi, ..site }, text: String::from_str(" }") });
+        let title = String::from_fmt(f"write `with {n} {{ … }}` around it, and no `[{n}]`");
+        d.fixes.push(Fix { class: FixClass::Applicable, title, edits })
+    };
+    cx.report(d)
+}
+
 pub fn call(cx: &mut Cx, c: hir::Call, want: Option<TyId>) -> NodeId with Refusing {
+    if let Some(cs) = c.caps {
+        for i in 0..cs.count() {
+            let at = usize::from(cs.at) + i;
+            owner_as_cap(cx, cx.hir.caps[at], cx.hir.cap_at[at], cs.count() == 1)
+        }
+    };
     let found = match cx.hir.get(c.callee) {
         Expr::Name(n) => {
             if cx.local(n).is_some() { return local(cx, n, c, want) };

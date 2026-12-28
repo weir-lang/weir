@@ -211,6 +211,11 @@ impl BodyLowerer<'_> {
             let is_handler = self.env.decls.has_handler(&single.name);
             if is_local_owner || (!is_handler && self.lookup_local(&single.name).is_some()) {
                 self.read_local(&single.name);
+                let captured =
+                    (self.local(&single.name)).is_some_and(|l| l.core.starts_with(PLACEHOLDER));
+                if captured {
+                    self.captures_owner(&single.name, span);
+                }
                 self.caps.push_activation(self.env, &single.name, span);
                 self.locals.push(HashMap::new());
                 let (b, b_ty) = self.lower_block_in_current_scope(body, expected);
