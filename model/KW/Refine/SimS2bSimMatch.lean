@@ -64,16 +64,16 @@ theorem simK_matchMut (hn : All p C n) :
   have hp : s.prog = p := hi.prog
   rw [hp] at hown hq
   -- the state after the scrutinee: `&mut x`'s loan, the renewal of `x`'s loans, `x`'s variant node
-  have hw0 : WInv p (pushLoan s ⟨true, [id], [], [], [], []⟩ lx) := pushLoan_winv _ _ hi.winv
+  have hw0 : WInv p (pushLoan s ⟨true, [id], [], [], [], [], []⟩ lx) := pushLoan_winv _ _ hi.winv
   have hscr := scrutM hi.winv hs'
   have hc1 : Ctl p s (shapeSt p s' id).2 := hscr.1
   have hw1 : WInv p (shapeSt p s' id).2 := hscr.2.1
-  have hbs0 : ∀ j ∈ locIds (binds s.ctx), j < (pushLoan s ⟨true, [id], [], [], [], []⟩ lx).ctx.locals.size :=
+  have hbs0 : ∀ j ∈ locIds (binds s.ctx), j < (pushLoan s ⟨true, [id], [], [], [], [], []⟩ lx).ctx.locals.size :=
     fun j hj => by have := hi.winv.bindSz j hj; simp [pushLoan]; omega
   have hbs' : ∀ j ∈ locIds (binds s.ctx), j < s'.ctx.locals.size := fun j hj =>
     Nat.lt_of_lt_of_le (hbs0 j hj) hs'.ext.size
   have hcorr1 := shapeSt_corr (id := id) hbs' (renew_corr hw0 hs' hbs0
-    (pushLoan_corr (L := ⟨true, [id], [], [], [], []⟩) (l := lx) (fun j hj => hi.winv.bindSz j hj) hi.corr))
+    (pushLoan_corr (L := ⟨true, [id], [], [], [], [], []⟩) (l := lx) (fun j hj => hi.winv.bindSz j hj) hi.corr))
   have hdead1' : (shapeSt p s' id).2.flow.dead = false := by
     rw [shapeSt_dead, hs'.dead]
     simp only [pushLoan]
