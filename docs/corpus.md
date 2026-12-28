@@ -6915,7 +6915,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-loan-self-tied-clause-write** ❌ R-Loan: a clause of a handler over `&mut s` writes what `s` itself borrows
 
-**R-loan-self-tied-copy** ❌ R-Loan, R-Escape: a copy of a struct that holds an `&mut` and a borrow of what that leads to is handed on
+**R-loan-self-tied-copy** ❌ R-Loan: a copy of a struct that holds an `&mut` and a borrow of what that leads to is handed on
 
 **R-loan-swap-one-place** ❌ R-Loan: `swap(q, q)` hands on one place as two
 
@@ -7901,7 +7901,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-store-handler-field-finally-value** ✅ R-store-handler-field-finally-mutex's `finally` storing the element's value, not a borrow of it, into the other element's `Mutex[Int]`: what `*self` reaches at its exit holds no borrow into a shape, so the `with`'s caller may grow the buffer
 
-**R-store-handler-mut-field-finally-shape** ❌ R-Store: R-store-handler-field-finally-mutex with the handler holding `&mut Buf<W>`: the `finally`'s store reaches handler storage through an `&mut` field, which R-Store clause 2 refuses where it lands
+**R-store-handler-mut-field-finally-shape** ❌ R-Store, R-Loan: R-store-handler-field-finally-mutex with the handler holding `&mut Buf<W>`: the `finally`'s store reaches handler storage through an `&mut` field, which R-Store clause 2 refuses where it lands
 
 **R-store-keep-drop-glue-generic-mutex** ❌ R-ShapeStable: R-store-keep-generic-mutex-grow's perform in the drop glue of a generic `D<T>` holding `&Buf<T>`, destroyed under the handler; the caller then grows the buffer and reads the stored borrow
 
@@ -11011,19 +11011,19 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-escape-self-loan-through-local** ❌ R-Escape: the self-loan reaches `s.b` through a local (`let r = &s.a; s.b = r`), then `let t = s` moves `s` (decision 10790)
 
-**R-escape-self-reborrow-behind** ❌ R-Escape, R-Loan: `(*s.t).p = &(*(*s.t).w).x` stores, behind `s.t`, into `t` a borrow taken through `t`'s own `&mut`, and `take(t)` hands `t` whole to code that writes through `t.w` and reads `*t.p` (decision 13430)
+**R-escape-self-reborrow-behind** ❌ R-Loan: `(*s.t).p = &(*(*s.t).w).x` stores, behind `s.t`, into `t` a borrow taken through `t`'s own `&mut`, and `take(t)` hands `t` whole to code that writes through `t.w` and reads `*t.p` (decision 13430)
 
-**R-escape-self-reborrow-call-result** ❌ R-Escape, R-Loan: `s.p = get(&s.w)` stores into `s` a call's result that reaches what `s.w` points to through a shared borrow of `s.w`, and `take(s)` hands the pair to code that writes through `s.w` and reads `*s.p` (decision 13430)
+**R-escape-self-reborrow-call-result** ❌ R-Loan: `s.p = get(&s.w)` stores into `s` a call's result that reaches what `s.w` points to through a shared borrow of `s.w`, and `take(s)` hands the pair to code that writes through `s.w` and reads `*s.p` (decision 13430)
 
-**R-escape-self-reborrow-call-result-shape** ❌ R-Escape, R-Loan: R-escape-self-reborrow-call-result with an enum payload: `s.p = get(&s.w, &z)` borrows into `*s.w`'s variant, and `take(s)` writes `Empty` through `s.w` before reading `*s.p` (decision 13430)
+**R-escape-self-reborrow-call-result-shape** ❌ R-Loan: R-escape-self-reborrow-call-result with an enum payload: `s.p = get(&s.w, &z)` borrows into `*s.w`'s variant, and `take(s)` writes `Empty` through `s.w` before reading `*s.p` (decision 13430)
 
-**R-escape-self-reborrow-destroy-glue** ❌ R-Escape: `s.p = &(*s.w).x` then `destroy s`, whose glue writes `*self.w` and reads `*self.p`, inside Kernel W (decisions 13430, 12631)
+**R-escape-self-reborrow-destroy-glue** ❌ R-Loan: `s.p = &(*s.w).x` then `destroy s`, whose glue writes `*self.w` and reads `*self.p`, inside Kernel W (decisions 13430, 12631)
 
-**R-escape-self-reborrow-destroy-homed** ❌ R-Escape: R-escape-self-reborrow-destroy-glue in a homed holder `S[heap]`, the pair stored through `&mut s` (decisions 13430, 12631)
+**R-escape-self-reborrow-destroy-homed** ❌ R-Loan: R-escape-self-reborrow-destroy-glue in a homed holder `S[heap]`, the pair stored through `&mut s` (decisions 13430, 12631)
 
 **A-escape-self-reborrow-disjoint** ✅ value 41: R-escape-self-reborrow-handed's neighbour, the pair borrowing two fields of `o` side by side, neither through the other (decision 13430)
 
-**R-escape-self-reborrow-handed** ❌ R-Escape, R-Loan: `s.p = &(*s.w).x` stores into `s` a borrow taken through its own `&mut`, and `take(s)` hands the pair whole to code that writes through one and reads the other (decision 13430)
+**R-escape-self-reborrow-handed** ❌ R-Loan: `s.p = &(*s.w).x` stores into `s` a borrow taken through its own `&mut`, and `take(s)` hands the pair whole to code that writes through one and reads the other (decision 13430)
 
 **A-escape-self-reborrow-local** ✅ value 41: R-escape-self-reborrow-handed's neighbour, the borrow through `s.w` held in a local, read, and never stored into `s` before `s` is handed (decision 13430)
 
@@ -11035,9 +11035,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-escape-self-reborrow-read-in-place** ❌ R-Loan clause 32: `s.p = &(*s.w).x`, a borrow through `s.w`, which `s` holds beside it, read in place alone
 
-**R-escape-self-reborrow-return** ❌ R-Escape: `make` stores into `s.p` a borrow taken through `s.w` and returns `s`, which `main` then writes through `s.w` and reads through `s.p` (decision 13430)
+**R-escape-self-reborrow-return** ❌ R-Loan: `make` stores into `s.p` a borrow taken through `s.w` and returns `s`, which `main` then writes through `s.w` and reads through `s.p` (decision 13430)
 
-**R-escape-self-reborrow-shape** ❌ R-Escape, R-Loan: `s.p` borrows into the payload of `*s.w` through `s.w`, and `take(s)` hands the pair to code that writes `Empty` through `s.w` and reads `*s.p` (decision 13430)
+**R-escape-self-reborrow-shape** ❌ R-Loan: `s.p` borrows into the payload of `*s.w` through `s.w`, and `take(s)` hands the pair to code that writes `Empty` through `s.w` and reads `*s.p` (decision 13430)
 
 **R-escape-with-finally-reads-what-a-guard-destroyed** ❌ R-Escape: inside a closure, an abort leaves a `with` whose `finally` reads a local that the guard nearer the abort destroyed
 
@@ -12293,7 +12293,7 @@ Borrows handed together whose place paths are apart meet only through what they 
 
 **R-loan-result-of-result-field** ❌ R-Loan clause 30: `q.a` of `q = getw(r)` lies some unknown steps past `r`, so it says nothing against `r.w`, which holds it
 
-**R-loan-result-pointing-into-itself** ❌ R-Loan clause 15: `u.m`, `u` a call's result, is made to point at `u.n`, and the struct is then written whole through the `&mut` `u` was taken from
+**R-loan-result-pointing-into-itself** ❌ R-Loan clause 32: `u.m`, `u` a call's result, is made to point at `u.n`, and the struct is then written whole through the `&mut` `u` was taken from
 
 **R-loan-result-through-a-pointer** ❌ R-Loan clause 30: `q = getw(&mut r)` holds a loan of the local `r`, and points some unknown steps below what `r` does, so `q.a` is not `r.a`: it meets `r.w`
 

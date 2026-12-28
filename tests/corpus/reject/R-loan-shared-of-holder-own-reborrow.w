@@ -1,6 +1,6 @@
 // corpus.md §5.S.4 R-loan-shared-of-holder-own-reborrow ❌ R-Loan clause 32: `t.q = &mut (*t.w).x` stores into `t` a reborrow through `t.w`, which `t` holds beside it, then `&t` reads both
 // Runs clean here (value 82); refused where it is stored (decision 16910). Review r13701-closure2's k08.
-//~ ERROR R-Loan @10
+//~ ERROR R-Loan @11
 //~ UNCHECKED outcome
 struct Pt: forget copy { x: Int, y: Int }
 struct T: forget { w: &mut Pt, q: &mut Int }
