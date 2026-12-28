@@ -8,7 +8,7 @@
 // read is copied, another only read is borrowed, a written one is borrowed `&mut`, and so is an
 // `&mut` used by value, which is lent on; what one only read through points to is lent `&`. Once
 // the enclosing item is settled, `settle` puts each placeholder's place under `__self` in its
-// place.
+// place, and has the handler take each region of that item it names as a parameter.
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::string::{String};
@@ -25,18 +25,20 @@ use elab::hir;
 use elab::hir::{Expr};
 use elab::lower::{block_here, scoped, written};
 use elab::name::{ALLOC, CALL, FREE, Fresh, Name, OPTION, RESULT, SELF, SELF_PARAM, SELF_PARAM_TY};
-use elab::name::{SELF_TY};
+use elab::name::{HOME, SELF_TY, WILD};
 use elab::number::{number};
 use elab::place::{is_copy};
 use elab::prog::{CanonId};
 use elab::prog::{Answer, Canon, Clause, Data, Field, Handler, HandlerText, Param, Shape};
-use elab::prog::{Sort, TParam};
+use elab::prog::{CanonBound, Sort, TParam};
 use elab::rowtab;
 use elab::rowtab::{Has, RowImpl, Slot, closure_stand_in, has_row};
+use elab::served::{served};
 use elab::show;
 use elab::show::{shown};
 use elab::traits::{plain};
-use elab::types::{CapParam, DataId, EffectId, NO_BOUND, NO_TYS, Region, Ty, TyId};
+use elab::types::{CapParam, DataId, EffectId, Lifted, NO_BOUND, NO_TYS, Region, Ty, TyId, UNIT};
+use elab::types::{is_fixed};
 use elab::uses;
 use elab::walk::{Part, under};
 use place::{Place};
@@ -104,6 +106,7 @@ pub fn closure(cx: &mut Cx, c: hir::Closure, at: Callback, want: Option<TyId>) -
         }
     };
     let from = cx.core.mark();
+    let around = regions_around(cx);
     let held: Buf<Capture> = Buf::new();
     let params: Buf<Param> = Buf::new();
     let (body, stands) = enclosed(cx, c, &of, &bound, &mut held, &mut params);
@@ -123,10 +126,12 @@ pub fn closure(cx: &mut Cx, c: hir::Closure, at: Callback, want: Option<TyId>) -
             reserve: false,
         })
     };
+    let named = names_owners(cx, from, &held);
     let u = Uses { held, found: Buf::new(), moved: Buf::new() };
     uses(cx, Part::Block(body), At::Value, &mut u);
     let Uses { found: captures, moved, .. } = u;
     for &(x, at) in &moved {
+        if named.contains(&x) { continue };
         let name = written_name(cx, x);
         cx.fault(
             Rule::Type,
@@ -134,11 +139,129 @@ pub fn closure(cx: &mut Cx, c: hir::Closure, at: Callback, want: Option<TyId>) -
             f"this moves the captured `{name}`: a closure passed for an `{bound}` bound copies or borrows what it captures, never moves it (there is no `FnOnce`)",
         )
     };
-    let home = home(cx, &captures);
+    let served = row_serves(cx, &row);
+    let home = home(cx, &captures, served);
+    // Where a capability of the row serves a region, that is what the declaration's `_` is, whatever
+    // its struct shows.
+    let shows = if home.is_none() && served.is_none() { region_shown(cx, ret) } else { None };
+    let regions = Regions { home, shows, served, around };
     let ps = tparams(cx, from, &captures, &of[1..], &row);
     let row = cx.types.caps.id(&row);
     let place = 1 + cx.hir.site.lo;
-    declare(cx, at.of, body, place, from, &captures, home, ps, &of, &params, row, want)
+    declare(cx, at.of, body, place, from, &captures, regions, ps, &of, &params, row, want)
+}
+
+// The regions of a closure (`Closing`).
+struct Regions: forget copy {
+    home: Option<Region>,
+    shows: Option<Region>,
+    served: Option<Region>,
+    around: List<Name>,
+}
+
+// The regions other than `_` in scope where a closure is written: the enclosing item's region
+// parameters, the locals that own or borrow an owner or an owned struct, what the capabilities in
+// scope serve.
+fn regions_around(cx: &mut Cx) -> List<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for p in rows(&cx.prog.tparams, cx.here.tparams) {
+        if let Sort::Region = p.sort { out.push(p.name) }
+    };
+    for l in &cx.here.locals {
+        let seen: Buf<DataId> = Buf::new();
+        let t = cx.types.stripped(cx.infer.shallow(&cx.types, l.ty));
+        if owns_region(cx, t, &mut seen) { out.push(l.name) }
+    };
+    for b in &cx.here.caps {
+        if !cx.is_live(b) { continue };
+        let Some(r) = b.region else { continue };
+        if let Region::Named(n) = cx.infer.region(r) && !is_fixed(Region::Named(n)) { out.push(n) }
+    };
+    cx.types.names.id(&out)
+}
+
+// Whether a value of type `t` owns a region: an owner, or a struct that holds one.
+fn owns_region(cx: &Cx, t: TyId, seen: &mut Buf<DataId>) -> Bool with Alloc, Panic {
+    match cx.form_of(t) {
+        Ty::Owner(_, _) => true,
+        Ty::Named(d, _, _) => {
+            if seen.contains(&d) || !(cx.prog.data(d).shape is Shape::Struct(_)) { return false };
+            seen.push(d);
+            for f in rows(&cx.prog.fields, cx.prog.fields_of(d)) {
+                let held = match cx.types.get(f.param.ty) {
+                    Ty::Owner(_, _) | Ty::Named(_, Some(Region::Home), _) => true,
+                    _ => false,
+                };
+                if held && owns_region(cx, f.param.ty, seen) { return true }
+            };
+            false
+        },
+        _ => false,
+    }
+}
+
+// The region that the capabilities of a closure's `row` serve where it is written: what the innermost
+// `Alloc` in scope serves, or `_` for an effect whose ops name that one. `None` when none serves a
+// region.
+fn row_serves(cx: &Cx, row: &[CapParam]) -> Option<Region> with Alloc, Panic {
+    if row.iter().any(|c| cap::serves_region(cx, c.effect)) {
+        return Some(cap::allocating(cx) ?? Region::Ambient)
+    };
+    for c in row { if served(cx, c.effect) { return Some(Region::Ambient) } };
+    None
+}
+
+// The first region that `ret`, a closure's result, names of those its struct can show, as far as
+// inference has it.
+fn region_shown(cx: &Cx, ret: TyId) -> Option<Region> with Alloc, Panic {
+    let found: Buf<Region> = Buf::new();
+    cx.infer.regions(&cx.types, ret, &mut found);
+    for &r in &found {
+        if let Region::Named(_) | Region::Home = r && !is_fixed(r) { return Some(r) }
+    };
+    None
+}
+
+// Tells of each of the locals `held` that owns or borrows an owner whose region the body names whose
+// rows are those since `from`; the locals.
+fn names_owners(cx: &mut Cx, from: Mark, held: &Buf<Capture>) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for c in held {
+        if !cx.names_region(c.ty) { continue };
+        let Some(at) = named_at(cx, from, c) else { continue };
+        out.push(c.field);
+        let name = written_name(cx, c.field);
+        let text = String::from_fmt(
+            f"this closure allocates in the region of `{name}`, which it captures: a closure passed for an `Fn` bound holds its captures in a struct, and an owner is named through a local; write a `for` loop",
+        );
+        // Only the owner itself is entered (R-Owner).
+        if cx.form_of(c.ty) is Ty::Owner(_, _) {
+            text.push_fmt(
+                f", or put `with {name} {{ … }}` around the call and allocate with `Box::new` or `Buf::new` here, by the `Alloc` it is then given",
+            )
+        };
+        cx.fault(Rule::Type, at, &text)
+    };
+    out
+}
+
+// Where that body first names the region of the owner `c`.
+fn named_at(cx: &Cx, from: Mark, c: &Capture) -> Option<Place> with Alloc, Panic {
+    let own = Region::Named(c.placeholder);
+    let to = cx.core.mark().nodes;
+    // A `with` is the reason for what is in it.
+    for i in from.nodes..to {
+        if let Node::Activate(x, _) = cx.core.get(NodeId(i)) && x == c.placeholder {
+            return Some(cx.node_place(NodeId(i)))
+        }
+    };
+    let found: Buf<Region> = Buf::new();
+    for i in from.nodes..to {
+        found.clear();
+        cx.infer.regions(&cx.types, cx.ty(NodeId(i)), &mut found);
+        if found.contains(&own) { return Some(cx.node_place(NodeId(i))) }
+    };
+    None
 }
 
 // Lowers the body with the enclosing locals under their placeholders; what `held` each stands for,
@@ -160,14 +283,17 @@ fn enclosed(
         if !cx.names.text(n).starts_with(b"__") { hidden.push(n) }
     };
     let hidden = replace(&mut cx.here.hidden, hidden);
+    let at = cap::allocating(cx) ?? Region::Ambient;
     let outer: Buf<Bound> = replace(&mut cx.here.caps, Buf::new());
     let regions: Buf<Name> = replace(&mut cx.here.regions, Buf::new());
+    // The ambient region of the body is the one here.
+    if let Some(&r) = regions.last() { cx.here.regions.push(r) };
     let moved: Buf<Name> = replace(&mut cx.here.moved, Buf::new());
     let loops: Buf<Loop> = replace(&mut cx.here.loops, Buf::new());
     let ret = of[of.len() - 1];
     let was = cx.here.ret;
     cx.here.ret = ret;
-    let stands = stand_ins(cx, &outer, &moved);
+    let stands = stand_ins(cx, &outer, &moved, at);
     let d = cx.open();
     let first = cx.here.locals.len();
     for i in 0..first {
@@ -270,8 +396,11 @@ fn written_name(cx: &Cx, core: Name) -> String with Alloc, Panic {
 }
 
 // Brings in scope a capability for each effect `outer` has that a closure's row may hold, innermost
-// first: none at arguments of its own, and none whose ops lend.
-fn stand_ins(cx: &mut Cx, outer: &Buf<Bound>, moved: &Buf<Name>) -> Buf<Stand> with Alloc, Panic {
+// first: none at arguments of its own, and none whose ops lend. An `Alloc` or a `Free` serves `at`.
+fn stand_ins(cx: &mut Cx, outer: &Buf<Bound>, moved: &Buf<Name>, at: Region) -> Buf<Stand> with
+    Alloc,
+    Panic,
+{
     let out: Buf<Stand> = Buf::new();
     let of: Buf<Instance> = Buf::new();
     for &c in outer.iter().rev() {
@@ -284,7 +413,7 @@ fn stand_ins(cx: &mut Cx, outer: &Buf<Bound>, moved: &Buf<Name>) -> Buf<Stand> w
         of.push(c.instance)
     };
     for s in &out, &i in &of {
-        let region = if cap::serves_region(cx, s.effect) { Some(Region::Ambient) } else { None };
+        let region = if cap::serves_region(cx, s.effect) { Some(at) } else { None };
         let args = cap::filled(cx, s.effect, NO_TYS);
         cx.bind_handler(s.name, s.name, s.effect, args, region);
         cx.stands_for(i)
@@ -542,16 +671,23 @@ fn met(cx: &Cx, x: Name, at: At, whole: Bool, u: &mut Uses) with Alloc, Panic {
     }
 }
 
-// The region the captures live in, which the struct is homed in; none where they name none but
-// `heap`. That they live in two is told.
-fn home(cx: &mut Cx, cs: &Buf<Capture>) -> Option<Region> with Alloc, Panic {
+// The region the captures live in, which the struct is homed in: one besides `heap`, or `heap` where
+// they name it and the row's capabilities serve it, `served`, whose name in the handler is `_`; none
+// where they name neither. That they live in two is told.
+fn home(cx: &mut Cx, cs: &Buf<Capture>, served: Option<Region>) -> Option<Region> with
+    Alloc,
+    Panic,
+{
     let out: Option<(Region, Name)> = None;
-    let told = false;
+    let (told, in_heap) = (false, false);
     for c in cs {
         let found: Buf<Region> = Buf::new();
         cx.infer.regions(&cx.types, c.ty, &mut found);
         for &r in &found {
-            if let Region::Heap = r { continue };
+            if let Region::Heap = r {
+                in_heap = true;
+                continue
+            };
             let Some((h, first)) = out else {
                 out = Some((r, c.field));
                 continue
@@ -567,6 +703,7 @@ fn home(cx: &mut Cx, cs: &Buf<Capture>) -> Option<Region> with Alloc, Panic {
             )
         }
     };
+    if out.is_none() && in_heap && served == Some(Region::Heap) { return served };
     out.map(|o| o.0)
 }
 
@@ -692,7 +829,7 @@ fn declare(
     place: u32,
     from: Mark,
     cs: &Buf<Capture>,
-    home: Option<Region>,
+    regions: Regions,
     ps: Span<TParam>,
     of: &Buf<TyId>,
     params: &Buf<Param>,
@@ -700,6 +837,7 @@ fn declare(
     want: Option<TyId>,
 ) -> NodeId with Refusing {
     let end = cx.core.mark();
+    let Regions { home, shows, served, around } = regions;
     let (order, file) = (cx.here.order, cx.here.file);
     let n = cx.here.closings.len() + 1;
     let t = String::from_fmt(f"Clo__{number(cx, order)}_{n}");
@@ -710,6 +848,7 @@ fn declare(
     // Only the body calls a parameter's impl.
     let kinds: Buf<TParam> = Buf::from_slice(rows(&cx.prog.tparams, ps));
     for p in &mut kinds { p.canon = Span::none() };
+    if shows.is_some() { kinds.push(kind(cx.names.of(b"R__"), Sort::Type)) };
     let kinds = put(&mut cx.prog.tparams, &kinds);
     let data = cx.prog.add_data(Data {
         core: name,
@@ -737,6 +876,8 @@ fn declare(
     for i in 0..ps.count() {
         targs.push(cx.types.of(Ty::Param(rows(&cx.prog.tparams, ps)[i].name)))
     };
+    let its = cx.types.list(&targs);
+    if let Some(r) = shows { targs.push(cx.types.of(Ty::RRef(r, UNIT))) };
     let targs = cx.types.list(&targs);
     let here = if home.is_some() { Some(Region::Ambient) } else { None };
     let own = cx.types.of(Ty::Named(data, here, targs));
@@ -787,7 +928,7 @@ fn declare(
         effect: e,
         args,
         handler,
-        targs,
+        targs: its,
         next: None,
         kin: None,
     });
@@ -801,7 +942,11 @@ fn declare(
         canon,
         from: from.nodes,
         to: end.nodes,
+        blocks: (from.blocks, end.blocks),
         home,
+        shows,
+        served,
+        around,
         captures: Span { at, len },
     });
     let inits: Buf<core::Init> = Buf::new();
@@ -823,6 +968,23 @@ fn declare(
         cx.unify(w, ty);
     };
     cx.mk(Node::Struct(data, targs, inits), ty)
+}
+
+// Parameter `name`, with no bound.
+fn kind(name: Name, sort: Sort) -> TParam {
+    TParam {
+        name,
+        sort,
+        destr: None,
+        copy: false,
+        portable: false,
+        fix: false,
+        owned: false,
+        drops: None,
+        reflect: None,
+        canon: Span::none(),
+        default: None,
+    }
 }
 
 // Files the closure's row: the effects `row` gives, one a type parameter's stand-in is of being
@@ -913,7 +1075,8 @@ fn held_as(cx: &mut Cx, c: Capture, home: Option<Region>, to: Region) -> TyId wi
 }
 
 // Ends the closures of the body whose rows are those since `from`, once it is settled: the types
-// they are declared at, and in each body the places of the captures under `__self`.
+// they are declared at, and in each body the places of the captures under `__self` and the regions as
+// the handler names them.
 pub fn settle(cx: &mut Cx, from: Mark) with Alloc, Panic {
     for i in 0..cx.here.closings.len() {
         let c = cx.here.closings[i];
@@ -932,28 +1095,264 @@ pub fn settle(cx: &mut Cx, from: Mark) with Alloc, Panic {
             cx.prog.params[at].ty = t
         };
         // A closure inside it has its own: the outermost of those, the first last.
-        let inner: Buf<(u32, u32)> = Buf::new();
+        let inner: Buf<Closing> = Buf::new();
         let j = i;
         while 0 < j && c.from <= cx.here.closings[j - 1].from {
             j -= 1;
             let d = cx.here.closings[j];
-            if inner.is_empty() || d.to <= inner[inner.len() - 1].0 { inner.push((d.from, d.to)) }
+            if inner.is_empty() || d.to <= inner[inner.len() - 1].from { inner.push(d) }
         };
+        let (nodes, blocks): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+        let (k, b) = (c.from, c.blocks.0);
+        while let Some(d) = inner.pop() {
+            for n in k..d.from { nodes.push(n) };
+            for n in b..d.blocks.0 { blocks.push(n) };
+            k = d.to;
+            b = d.blocks.1
+        };
+        for n in k..c.to { nodes.push(n) };
+        for n in b..c.blocks.1 { blocks.push(n) };
         let own = h.self_ty.expect("a closure's struct");
-        let k = c.from;
-        while let Some((from, to)) = inner.pop() {
-            for n in k..from { replace_at(cx, c, &cs, NodeId(n), own) };
-            k = to
+        if let Some(l) = lifted(cx, &c, &cs, args, params, &nodes) {
+            lift(cx, &c, &l, args, params, &nodes, &blocks);
+            let own = cx.prog.handler(c.handler).self_ty ?? own;
+            for &n in &nodes { replace_at(cx, c, &cs, NodeId(n), own, Some(&l)) };
+            continue
         };
-        for n in k..c.to { replace_at(cx, c, &cs, NodeId(n), own) }
+        for &n in &nodes { replace_at(cx, c, &cs, NodeId(n), own, None) }
     }
 }
 
-fn replace_at(cx: &mut Cx, c: Closing, cs: &Buf<Capture>, n: NodeId, own: TyId) with Alloc, Panic {
-    if let Some(h) = c.home {
-        let t = cx.types.rehomed(cx.ty(n), cx.infer.settled_region(h), Region::Ambient);
-        cx.core.set_ty(n, t)
+// How the handler of `c`, settled, names the regions its captures `cs`, its trait's `args` and its
+// body's `nodes` name; `None` where no region but `_` is around it, so that it is written as it stands.
+fn lifted(
+    cx: &mut Cx,
+    c: &Closing,
+    cs: &Buf<Capture>,
+    args: List<TyId>,
+    params: Span<Param>,
+    nodes: &Buf<u32>,
+) -> Option<Lifted> with Alloc, Panic {
+    let served = freed(cx, c, params, nodes) ?? c.served;
+    let named: Buf<Region> = Buf::new();
+    for &q in cs {
+        let t = held_as(cx, q, c.home, Region::Home);
+        cx.infer.regions(&cx.types, t, &mut named)
     };
+    // `home` in a capture's type is the closure's, whose region `c.home` is.
+    named.retain(|r| *r != Region::Home);
+    if let Some(h) = c.home { named.push(cx.infer.settled_region(h)) };
+    for i in 1..cx.types.tys(args).len() {
+        cx.infer.regions(&cx.types, cx.types.tys(args)[i], &mut named)
+    };
+    let other = |r: Region| r != Region::Ambient && !is_fixed(r);
+    let plain = cx.types.names.at(c.around).len() == 0
+        && (served ?? Region::Ambient) == Region::Ambient;
+    if plain && !named.iter().any(|&r| other(r)) { return None };
+    // The body's own owners are its own.
+    let body: Buf<Region> = Buf::new();
+    for &n in nodes { cx.infer.regions(&cx.types, cx.ty(NodeId(n)), &mut body) };
+    for &r in &body {
+        let outer = match r {
+            Region::Ambient => true,
+            Region::Named(n) => cx.types.names.at(c.around).contains(&n),
+            _ => false,
+        };
+        if outer { named.push(r) }
+    };
+    let by: Buf<(Name, Region)> = Buf::new();
+    for &r in &named {
+        if is_fixed(r) || served == Some(r) || by.iter().any(|b| b.1 == r) { continue };
+        let n = match r {
+            Region::Ambient => WILD,
+            Region::Home => HOME,
+            Region::Named(n) => n,
+            _ => continue,
+        };
+        by.push((n, r))
+    };
+    by.sort_by(|a: &(Name, Region), b: &(Name, Region)| cx.names.text(a.0) < cx.names.text(b.0));
+    let out: Buf<(Region, Name)> = Buf::new();
+    for (n, r) in &by {
+        let (n, r) = (*n, *r);
+        let taken = rows(&cx.prog.params, params).iter().any(|p| p.name == n);
+        let n = match r {
+            Region::Ambient => cx.names.of(b"caller__"),
+            Region::Named(_) if !taken => n,
+            _ => cx.names.suffixed(n, "__"),
+        };
+        out.push((r, n))
+    };
+    Some(Lifted { served, params: out })
+}
+
+// The region a closure frees in that has a `Free` and no `Alloc` in its row: that of the first value it
+// binds whose end may free.
+fn freed(
+    cx: &mut Cx,
+    c: &Closing,
+    params: Span<Param>,
+    nodes: &Buf<u32>,
+) -> Option<Option<Region>> with Alloc, Panic {
+    let (alloc, free) = (cx.prelude_effect(ALLOC), cx.prelude_effect(FREE));
+    let row = cx.types.caps.at(cx.prog.handler(c.handler).caps);
+    if row.iter().any(|c| c.effect == alloc) || !row.iter().any(|c| c.effect == free) {
+        return None
+    };
+    let binds: Buf<TyId> = Buf::new();
+    // The first is the closure itself.
+    for p in &rows(&cx.prog.params, params)[1..] { binds.push(p.ty) };
+    for &n in nodes {
+        if let Node::Var(x) = cx.core.get(NodeId(n)) {
+            if !(cx.names.made_as(x) is Some((Fresh::Captured, _))) { binds.push(cx.ty(NodeId(n))) }
+        }
+    };
+    for &t in &binds {
+        if !may_free(cx, t, false) { continue };
+        let found: Buf<Region> = Buf::new();
+        cx.infer.regions(&cx.types, t, &mut found);
+        if let Some(&r) = found.first() { return Some(Some(r)) }
+    };
+    None
+}
+
+// Writes the declarations and the body of `c` by `l`: its `nodes` and its `blocks`.
+fn lift(
+    cx: &mut Cx,
+    c: &Closing,
+    l: &Lifted,
+    args: List<TyId>,
+    params: Span<Param>,
+    nodes: &Buf<u32>,
+    blocks: &Buf<u32>,
+) with Alloc, Panic {
+    let h = cx.prog.handler(c.handler);
+    let ps: Buf<TParam> = Buf::from_slice(rows(&cx.prog.tparams, h.tparams));
+    let targs: Buf<TyId> = Buf::new();
+    for p in &ps { targs.push(cx.types.of(Ty::Param(p.name))) };
+    let of = |cx: &mut Cx, home: Option<Region>, shows: Option<Region>| {
+        let targs: Buf<TyId> = Buf::from_slice(&targs[..]);
+        if let Some(r) = shows { targs.push(cx.types.of(Ty::RRef(r, UNIT))) };
+        let targs = cx.types.list(&targs);
+        cx.types.of(Ty::Named(c.data, home, targs))
+    };
+    let at = |cx: &Cx, r: Option<Region>| r.map(|r| l.region(cx.infer.settled_region(r)));
+    let (home, shows) = (at(cx, c.home), at(cx, c.shows));
+    let own = of(cx, home, shows);
+    let aside = of(cx, home.map(|_r| Region::Ambient), shows.map(|_r| Region::Ambient));
+    let with_own = |cx: &mut Cx, own: TyId, l: List<TyId>| {
+        let out: Buf<TyId> = Buf::from_slice(cx.types.tys(l));
+        out[0] = own;
+        cx.types.list(&out)
+    };
+    let its = cx.types.lifted_all(args, l);
+    let its = with_own(cx, own, its);
+    let all = cx.types.aside(args);
+    let all = with_own(cx, aside, all);
+    let tparams: Buf<TParam> = Buf::new();
+    for &(_, n) in &l.params { tparams.push(kind(n, Sort::Region)) };
+    let declared: Buf<TParam> = Buf::new();
+    for &p in &ps {
+        tparams.push(TParam { canon: bounds_at(cx, p.canon, Some(l)), ..p });
+        declared.push(TParam { canon: bounds_at(cx, p.canon, None), ..p })
+    };
+    let tparams = put(&mut cx.prog.tparams, &tparams);
+    let declared = put(&mut cx.prog.tparams, &declared);
+    let handler = cx.prog.handlers.at_mut(c.handler);
+    handler.args = its;
+    handler.tparams = tparams;
+    handler.self_ty = Some(own);
+    let canon = cx.prog.canons.at_mut(c.canon);
+    canon.args = all;
+    canon.tparams = declared;
+    for k in 0..params.count() {
+        let i = usize::from(params.at) + k;
+        let t = if k == 0 {
+            cx.types.borrow(Mutability::Mut, own)
+        } else {
+            cx.types.lifted(cx.prog.params[i].ty, l)
+        };
+        cx.prog.params[i].ty = t
+    };
+    for &n in nodes { lift_node(cx, NodeId(n), l) };
+    for &b in blocks {
+        let ss = cx.core.block_of(BlockId(b)).stmts;
+        for i in 0..ss.count() {
+            if let core::Stmt::Let(x, core::Written::Yes(t), n) = cx.core.stmt(ss, i) {
+                let t = cx.types.lifted(t, l);
+                let to = core::Stmt::Let(x, core::Written::Yes(t), n);
+                cx.core.stmts[usize::from(ss.at) + i] = to
+            }
+        }
+    }
+}
+
+// `bs`, their arguments as the handler has them by `l`, or as the `canon` declaration does.
+fn bounds_at(cx: &mut Cx, bs: Span<CanonBound>, l: Option<&Lifted>) -> Span<CanonBound> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<CanonBound> = Buf::new();
+    for k in 0..bs.count() {
+        let b = rows(&cx.prog.canon_bounds, bs)[k];
+        b.args = if let Some(l) = l {
+            cx.types.lifted_all(b.args, l)
+        } else {
+            cx.types.aside(b.args)
+        };
+        out.push(b)
+    };
+    put(&mut cx.prog.canon_bounds, &out)
+}
+
+// Writes by `l` the type of node `n` and those it writes itself.
+fn lift_node(cx: &mut Cx, n: NodeId, l: &Lifted) with Alloc, Panic {
+    let t = cx.types.lifted(cx.ty(n), l);
+    cx.core.set_ty(n, t);
+    let to = match cx.core.get(n) {
+        Node::Struct(d, ts, fs) => Node::Struct(d, cx.types.lifted_all(ts, l), fs),
+        Node::New(w) => {
+            w.targs = cx.types.lifted_all(w.targs, l);
+            Node::New(w)
+        },
+        Node::Call(c) => {
+            c.targs = cx.types.lifted_all(c.targs, l);
+            Node::Call(c)
+        },
+        Node::With(w) => {
+            w.targs = cx.types.lifted_all(w.targs, l);
+            Node::With(w)
+        },
+        Node::WithCanon(w) => {
+            w.targs = cx.types.lifted_all(w.targs, l);
+            Node::WithCanon(w)
+        },
+        Node::Closure(c) => {
+            for i in 0..c.params.count() {
+                let at = usize::from(c.params.at) + i;
+                let t = cx.types.lifted(cx.core.params[at].ty, l);
+                cx.core.params[at].ty = t
+            };
+            c.caps = cx.types.lifted_caps(c.caps, l);
+            c.ret = cx.types.lifted(c.ret, l);
+            Node::Closure(c)
+        },
+        Node::Reflect(core::Query::TypeName(t)) => {
+            Node::Reflect(core::Query::TypeName(cx.types.lifted(t, l)))
+        },
+        _ => return,
+    };
+    cx.core.set(n, to)
+}
+
+fn replace_at(
+    cx: &mut Cx,
+    c: Closing,
+    cs: &Buf<Capture>,
+    n: NodeId,
+    own: TyId,
+    by: Option<&Lifted>,
+) with Alloc, Panic {
     let Node::Var(x) = cx.core.get(n) else { return };
     for &q in cs {
         if q.placeholder != x { continue };
@@ -963,14 +1362,23 @@ fn replace_at(cx: &mut Cx, c: Closing, cs: &Buf<Capture>, n: NodeId, own: TyId) 
         let form = match q.mode {
             Mode::Copy => field,
             Mode::Lent => {
-                cx.core.set_ty(n, held_as(cx, q, c.home, Region::Ambient));
+                cx.core.set_ty(n, field_ty(cx, c, q, by));
                 field
             },
             Mode::Shared | Mode::Mut => {
-                let ty = held_as(cx, q, c.home, Region::Ambient);
+                let ty = field_ty(cx, c, q, by);
                 Node::Deref(cx.core.mk(field, ty), Span::none())
             },
         };
         return cx.core.set(n, form)
     }
+}
+
+// The type of `c`'s field for capture `q`, its home the instance's.
+fn field_ty(cx: &mut Cx, c: Closing, q: Capture, by: Option<&Lifted>) -> TyId with Alloc, Panic {
+    let Some(l) = by else { return held_as(cx, q, c.home, Region::Ambient) };
+    let t = held_as(cx, q, c.home, Region::Home);
+    let t = cx.types.lifted(t, l);
+    let Some(h) = c.home else { return t };
+    cx.types.rehomed(t, Region::Home, l.region(cx.infer.settled_region(h)))
 }

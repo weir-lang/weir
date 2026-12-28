@@ -5,7 +5,7 @@ use std::buf::{Buf};
 use std::string::{String};
 use ast::{Count, Mutability, RegionClass};
 use builtin;
-use builtin::{Arith, Bits, Convert, Float, Generational, Op, Raw, Word};
+use builtin::{Arith, Bits, Convert, Float, Generational, Lanes, Op, Raw, Word};
 use check::sig::{sig};
 use elab::call;
 use elab::call::{misused, weaken};
@@ -20,7 +20,7 @@ use elab::infer::{Lit};
 use elab::lanes;
 use elab::lower::{expr, wanted_form, written};
 use elab::make;
-use elab::methods::{on_atomic, on_float, on_integer, on_vector};
+use elab::methods::{lane_pick, on_atomic, on_float, on_integer, on_vector};
 use elab::name::{ABORT, ALLOC, AS_BYTES, BOX, CHAR as CHAR_NAME, EVENT, F32 as F32_NAME};
 use elab::name::{F64 as F64_NAME, INT as INT_NAME, LEN, MASK, Name, OPTION, RESULT, SIMD, TYPE_NAME};
 use elab::naming;
@@ -863,6 +863,8 @@ pub enum Pass: forget copy {
 // What a built-in method is a call of.
 enum Method: forget copy {
     Op(Op),
+    // `max` or `min` of integer vectors, by this comparison of their lanes.
+    Pick(Lanes),
     // A field, or a method of `std::buf`'s.
     Buf,
     Lock,
@@ -898,6 +900,9 @@ fn method_of(cx: &Cx, t: TyId, m: &[u8]) -> Option<(Method, Pass)> with Panic {
             return Some((Method::Op(op), value))
         },
         _ => (),
+    };
+    if let Ty::Simd(_, ast::Lane::Int(_)) = of && let Some(o) = lane_pick(m) {
+        return Some((Method::Pick(o), value))
     };
     if is_float(cx, base) && let Some(f) = on_float(m) {
         return Some((Method::Op(Op::Float(f)), value))
@@ -987,6 +992,13 @@ pub fn method(cx: &mut Cx, t: TyId, m: hir::Method, recv: NodeId, want: Option<T
             (_, true) => "Buf__std__buf__swap_remove_checked",
         };
         return expr(cx, view::std_call(cx, name, &args), want)
+    };
+    if let Method::Pick(o) = of {
+        if m.targs.is_none() && m.args.count() == 1 {
+            return lanes::pick(cx, o, recv, cx.hir.nth(m.args, 0))
+        };
+        // Any other number of operands is told as the float built-in's is.
+        of = Method::Op(Op::Float(if o is Lanes::Gt { Float::Max } else { Float::Min }))
     };
     args.push(take(cx, recv));
     args.extend_from_slice(rows(&cx.hir.expr_lists, m.args));

@@ -1111,16 +1111,39 @@ fn given(
     let t = cx.types.subst(t, b);
     let Some(r) = row_at(cx, s.of, t) else { return };
     for k in 0..cx.types.effects.at(r.0).len() {
+        let effect = cx.types.effects.at(r.0)[k];
         let q = CapParam {
             name: p.name,
-            effect: cx.types.effects.at(r.0)[k],
+            effect,
             args: NO_TYS,
-            region: None,
+            region: served_apart(cx, effect),
             bound: NO_BOUND,
             reserve: false,
         };
         found.push((i, one(cx, q, b, installed)))
     }
+}
+
+// The region a callee's row takes its `e` for, an `Alloc` or a `Free`, where no capability of it serves
+// the ambient region: what a closure written here allocates in, so the row of one handed to an adapter
+// in a function `with Alloc in r` is `r`'s.
+fn served_apart(cx: &mut Cx, e: EffectId) -> Option<Region> with Alloc, Panic {
+    if !serves_region(cx, e) || find(cx, e, NO_TYS, cx.ambient()).is_some() { return None };
+    allocating(cx)
+}
+
+// The region that the innermost capability in scope that allocates serves, else the innermost that
+// frees; none with neither.
+pub fn allocating(cx: &Cx) -> Option<Region> with Panic {
+    for e in [ALLOC, FREE] {
+        let e = cx.prelude_effect(e);
+        for b in cx.here.caps.iter().rev() {
+            if b.effect == e && cx.is_live(b) {
+                return Some(cx.infer.region(b.region ?? Region::Ambient))
+            }
+        }
+    };
+    None
 }
 
 fn is_trait(cx: &Cx, e: EffectId) -> Bool with Panic {

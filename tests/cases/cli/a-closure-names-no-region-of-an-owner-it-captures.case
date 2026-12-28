@@ -1,0 +1,31 @@
+# A closure passed for an `Fn` bound holds what it captures in a struct, whose field names no region
+# (R-Home), so one that allocates in a captured owner says so at the surface, and by what to write:
+# `with t { … }` around the call where the code has the owner itself.
+-- file refs.weir
+use std::buf::{Buf};
+
+struct Node {
+    n: usize,
+}
+
+fn refs(t: &Arena) -> Buf<Ref<Node> in t> with Alloc {
+    (0..3usize).iter().map(|i| alloc_ref(t, Node { n: i })).collect()
+}
+
+fn main() -> usize with Alloc {
+    let t = arena();
+    refs(&t).len()
+}
+-- file entered.weir
+fn main() -> usize with Alloc, Panic {
+    let t = arena();
+    (0..3usize).iter().map(|i| *with t { Box::new(i) }).sum()
+}
+-- run weir check --format short refs.weir
+-- exit 1
+-- err
+refs.weir:8:32: error[S-Type]: this closure allocates in the region of `t`, which it captures: a closure passed for an `Fn` bound holds its captures in a struct, and an owner is named through a local; write a `for` loop
+-- run weir check --format short entered.weir
+-- exit 1
+-- err
+entered.weir:3:33: error[S-Type]: this closure allocates in the region of `t`, which it captures: a closure passed for an `Fn` bound holds its captures in a struct, and an owner is named through a local; write a `for` loop, or put `with t { … }` around the call and allocate with `Box::new` or `Buf::new` here, by the `Alloc` it is then given
