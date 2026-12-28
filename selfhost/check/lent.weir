@@ -979,6 +979,22 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             if !again::runs(cx, r, s, at) { r.u.now = Path::new() }
         },
         Over(v) => r.drops(v),
+        Act::Given(i, j) => {
+            let (own, of) = (r.dep(What::State(i.0)), r.state(cx, j));
+            let hs = r.u.of(of);
+            r.u.put(own, hs)
+        },
+        Act::Returns(i, j) => {
+            let (own, of) = (r.dep(What::State(i.0)), r.state(cx, j));
+            let hs = r.u.of(own);
+            r.u.add(of, &hs);
+            // What the fields of one installed here lead to is not told apart.
+            if nodes::is_installed(cx, j) {
+                let d = r.dep(What::Inst(j.0));
+                hs.retain(|h| h.of != d);
+                r.u.add(d, &hs)
+            }
+        },
         Flees(k) => {
             gains(cx, r);
             // What it stored where the caller's borrows lead is there past the abort.
@@ -1005,6 +1021,10 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             // An owner that the `with` answers was handed there.
             if out != NONE && r.u.pointing.carries(cx, cx.here.trace.val(out).0) {
                 r.is_backed(made(out), SELF)
+            };
+            // What it borrows no loan here is of, and a closure finds it around itself.
+            if out != NONE && cx.borrows(cx.here.trace.val(out).0) {
+                r.u.holds(r.dep(made(out)), r.dep(What::Captured))
             }
         },
         Cancels(_) => entering::goes_on(cx, r, ends),
@@ -1566,6 +1586,14 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
             if r.u.stands[k].of != l { continue };
             let d = r.dep(What::Behind(number(k)));
             there.union_with(&r.u.live(d));
+        };
+        // One borrow that a struct came with, stored where another of it leads.
+        let own = r.u.stands.iter().position(|s| s.of == l && s.first);
+        if !(cx.ty(t) is Ty::Borrow(_, _)) && let Some(k) = own {
+            if there.contains(r.dep(What::Behind(number(k)))) {
+                let i = number(param_at(cx, l));
+                if !r.u.gained.contains(&(i, i)) { r.u.gained.push((i, i)) }
+            }
         };
         for d in &r.u.reach(&there) {
             let of = match r.u.web.what(d) {
