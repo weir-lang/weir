@@ -3269,6 +3269,28 @@ impl<'p> Checker<'p> {
         (targets.iter()).any(|t| places.iter().any(|p| same_shape(t, p)))
     }
 
+    /// The types that the borrows `ty` writes point at, only the `&mut`s where `muts`, into
+    /// `out`; what a type parameter of it stands for is not written.
+    pub(super) fn written_borrows(
+        &self,
+        ty: &Ty,
+        muts: bool,
+        out: &mut Vec<Ty>,
+        seen: &mut BTreeSet<String>,
+    ) {
+        match ty {
+            Ty::Borrow(m, t, _) => {
+                if !muts || *m == Mutability::Mut {
+                    out.push((**t).clone());
+                    self.written_borrows(t, muts, out, seen);
+                }
+            }
+            Ty::Named(..) => (self.named_parts(ty, seen).iter())
+                .for_each(|t| self.written_borrows(t, muts, out, seen)),
+            _ => (ty.children()).for_each(|t| self.written_borrows(t, muts, out, seen)),
+        }
+    }
+
     /// The types the borrows a value of `ty` may hold point at, into `out`; `false` when one
     /// may point at anything (a type parameter, a callback's captures).
     fn borrow_targets(&self, ty: &Ty, out: &mut Vec<Ty>, seen: &mut BTreeSet<String>) -> bool {
@@ -4083,9 +4105,15 @@ impl<'p> Checker<'p> {
                 .filter_map(|p| clause_param_refs.get(p.path.first()?).copied())
                 .collect(),
             (None, false) => (received.iter().enumerate())
-                .filter(|&(i, (id, ..))| lent_whole(i) && !self.has_mut_borrow(inner.locals[*id].ty()))
+                .filter(|&(i, (id, ..))| {
+                    lent_whole(i) && !self.has_mut_borrow(inner.locals[*id].ty())
+                })
                 .flat_map(|(_, (_, r, _))| r.nodes.clone().chain(r.behind.iter().copied()))
-                .chain((shared_held.then_some(frame).into_iter()).chain(held_in_frame).filter(|_| shared_held))
+                .chain(
+                    (shared_held.then_some(frame).into_iter())
+                        .chain(held_in_frame)
+                        .filter(|_| shared_held),
+                )
                 .collect(),
             _ => BTreeSet::new(),
         };
@@ -4158,7 +4186,7 @@ impl<'p> Checker<'p> {
             // frame, as what that argument's referent holds; a declared borrow's referent itself
             // is refused. A value read through the referent holds what it holds (`read_origins`);
             // one borrowed of it, the referent.
-            let values: BTreeSet<usize> = (cl.params.iter().enumerate())
+            let values: BTreeSet<usize> = (op.params.iter().enumerate())
                 .filter(|&(i, _)| lent_whole(i))
                 .filter_map(|(_, p)| clause_param_refs.get(&p.name).copied())
                 .collect();
@@ -4172,8 +4200,8 @@ impl<'p> Checker<'p> {
             // A borrow of what a value parameter borrows (`&x.id`) carries all that lies there,
             // the frame its referent depends on among it. What is read out of a declared
             // borrow's referent beside a value parameter carries that referent (`contents_read`).
-            let through_value =
-                (seen.intersection(&values)).any(|&v| iflow.reach(iflow.origins(v)).contains(&frame));
+            let through_value = (seen.intersection(&values))
+                .any(|&v| iflow.reach(iflow.origins(v)).contains(&frame));
             let held = |x: usize| (shared_held || through_value) && x == frame;
             out.result.frame =
                 (seen.iter()).any(|&x| !values.contains(&x) && !held(x) && inner.is_frame(x));

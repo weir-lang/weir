@@ -1641,6 +1641,7 @@ impl<'p> Checker<'p> {
                 self.canon_glue_reach(h, s.pools(), i, &targs[i], c.handler_span);
             }
             if TypeParam::types(&c.tparams).next().is_none() {
+                self.lent_in_result(h, &targs, c.handler_span);
                 let uses = self.canon_uses(self.installs(h, &targs, AMBIENT), AMBIENT);
                 self.canon_use_pools(None, (&uses, &[]), AMBIENT, c.handler_span);
             }
@@ -1862,6 +1863,10 @@ impl<'p> Checker<'p> {
             let Some(h) = self.idx.handler(&u.decl.handler) else {
                 continue;
             };
+            let at_use: Vec<Ty> = (u.decl.targs.iter())
+                .map(|(t, _)| t.subst_ty(&u.sub))
+                .collect();
+            self.lent_in_result(h, &at_use, at);
             let summary = self.handler_part(h, view::Part::Pools);
             let s = summary.pools();
             let targs: Vec<Ty> = u.decl.targs.iter().map(|(t, _)| t.clone()).collect();
@@ -1897,6 +1902,87 @@ impl<'p> Checker<'p> {
                     }
                     self.canon_glue_reach(h, s, i, t, at);
                 }
+            }
+        }
+    }
+
+    /// R-HandOut clause 7 where canonical handler `h` is instantiated at `targs`: its clauses may
+    /// hand out a value of a type parameter `b` that a capability of a bound answered, and one
+    /// whose bound writes an argument as a borrow (`F: Fn(&mut T) -> B`) was lent storage of the
+    /// clause's or of the state. So `b` may not be at a type whose borrows may point into what
+    /// is lent.
+    fn lent_in_result(&mut self, h: &HandlerDecl, targs: &[Ty], at: Span) {
+        let sub = subst_for(&h.tparams, targs);
+        if sub.is_empty() || sub.iter().any(|(_, t)| has_error(t)) {
+            return;
+        }
+        fn mentions(t: &Ty, p: &str) -> bool {
+            matches!(t, Ty::Param(n) if n == p) || t.children().any(|c| mentions(c, p))
+        }
+        let names = |t: &Ty| -> Vec<&str> {
+            (sub.iter().map(|(p, _)| p.as_str()))
+                .filter(|p| mentions(t, p))
+                .collect()
+        };
+        let own: Vec<Ty> = (h.effect_args.iter()).map(|(t, _)| t.clone()).collect();
+        let own = self.effect_args(&h.effect, own);
+        let out: BTreeSet<&str> = (h.clauses.iter())
+            .filter(|cl| self.unlent_result(&h.effect, &cl.op))
+            .filter_map(|cl| self.op_subst(&h.effect, &own, &cl.op))
+            .flat_map(|o| names(&o.ret))
+            .collect();
+        let out: Vec<(&str, &Ty)> = (sub.iter().map(|(p, t)| (p.as_str(), t)))
+            .filter(|(p, t)| out.contains(p) && self.carries_borrow(t))
+            .collect();
+        if out.is_empty() {
+            return;
+        }
+        let asked = (TypeParam::types(&h.tparams))
+            .flat_map(|tp| tp.bound.canon.iter().map(move |c| (tp, c)))
+            .map(|(tp, c)| {
+                let this = Ty::Param(tp.name.clone());
+                let args = self.canon_bound_args(c, &this, &[], AMBIENT);
+                (c.effect.as_str(), args)
+            });
+        let caps = (h.caps.iter()).map(|c| {
+            let args = c.effect_args.iter().map(|(t, _)| t.clone()).collect();
+            (c.effect.as_str(), args)
+        });
+        for (e, args) in caps.chain(asked).collect::<Vec<(&str, Vec<Ty>)>>() {
+            let Some(effect) = self.idx.effect_decl(e) else {
+                continue;
+            };
+            for o in &effect.ops {
+                let Some(borrows) = self.unlent_params(e, &o.name) else {
+                    continue;
+                };
+                let Some(o) = self.op_subst(e, &args, &o.name) else {
+                    continue;
+                };
+                if names(&o.ret).is_empty() {
+                    continue;
+                }
+                let mut lent = Vec::new();
+                for (p, _) in o.params.iter().zip(&borrows).filter(|&(_, &b)| !b) {
+                    self.written_borrows(&p.ty, false, &mut lent, &mut BTreeSet::new());
+                }
+                let hit = (lent.iter()).map(|t| t.subst_ty(&sub)).find_map(|t| {
+                    // What an `&mut` there leads to is lent with it.
+                    let mut there = vec![t.clone()];
+                    self.written_borrows(&t, true, &mut there, &mut BTreeSet::new());
+                    let into = |to: &Ty| there.iter().any(|t| self.idx.may_borrow_into(to, t));
+                    let (_, to) = out.iter().find(|(_, to)| into(to))?;
+                    Some(((*to).clone(), t))
+                });
+                let Some((to, lent)) = hit else {
+                    continue;
+                };
+                let msg = format!(
+                    "this `{}` answers a `{to}`, which may borrow the `{lent}` it lends what `{e}` serves, and that is good for one call only; answer a value that borrows nothing of it (a copy: `x.id`, `*x`), or write a `for` loop",
+                    h.effect
+                );
+                self.err(Rule::HandOut, at, msg);
+                return;
             }
         }
     }

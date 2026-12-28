@@ -1888,6 +1888,16 @@ impl<'p> Checker<'p> {
                     apart.extend(ctx.places_apart(flow, p, q));
                 }
             }
+            // An argument that neither is, holds nor borrows an owner writes no owner: one it
+            // depends on lends the storage it writes, which the owner's own `Alloc` handles as
+            // a region's (`puts`), as where the argument is a borrow taken here.
+            if j >= a.tys.len()
+                && let (Some(t), Some(None)) = (a.tys.get(i), a.closures.get(i))
+                && !self.idx.may_carry(t)
+            {
+                let owner = |x: &&usize| matches!(ctx.locals[**x].ty(), Ty::Owner(..));
+                apart.extend(g.reach.intersection(&w.writes).filter(owner).copied());
+            }
             let meets = |apart: &BTreeSet<usize>| {
                 if apart.is_empty() {
                     return self.atoms_meet(ctx, flow, &g.reach, &w.writes);

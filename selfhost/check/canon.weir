@@ -12,6 +12,7 @@ use std::string::{String, joined};
 use ast;
 use ast::{Destr, Dispatch, Kind, Policy, Recv};
 use check::bound::{instantiable_under, misses, say_kind};
+use check::called::{lent_in_result};
 use check::cx::{Cx, Domain, Instance, Self_, Used};
 use check::decl::{Canon, CanonBound, CapParam, EffectAt, Handler, HandlerId, Op, Reflect, Shape, Sort};
 use check::decl::{TParam};
@@ -253,13 +254,14 @@ fn keep_uses(
     served: Option<Region>,
     left: u32,
     seen: &mut Buf<EffectAt>,
-) with Alloc, Panic {
+) with Checking {
     if seen.contains(&at) { return };
     seen.push(at);
     let Some(&this) = cx.types.tys(at.args).first() else { return };
     if let Ty::Param(p) = cx.ty(this) && (is_bounded(cx, p, at) || is_field(cx, p)) { return };
     let found = with Ended { matching(cx, s, at) };
     let Some((d, sub)) = found else { return };
+    if served.is_some() { lent_in_result(cx, d.handler, cx.types.all_at(d.args, &sub)) };
     let h = cx.prog.handler(d.handler);
     let of: Buf<ParamId> = Buf::new();
     cx.prog.types_of(h.tparams, &mut of);
@@ -293,7 +295,7 @@ fn keep_own(
     served: Option<Region>,
     left: u32,
     seen: &mut Buf<EffectAt>,
-) with Alloc, Panic {
+) with Checking {
     let open = false;
     for &t in cx.types.tys(d.args) { open |= cx.types.has_params(t) };
     if left == 0 || open != served.is_some() { return };
@@ -312,7 +314,7 @@ fn keep_nested(
     served: Option<Region>,
     left: u32,
     seen: &mut Buf<EffectAt>,
-) with Alloc, Panic {
+) with Checking {
     if left == 0 { return };
     let h = cx.prog.handler(d.handler);
     let own = cx.prog.inst(&cx.types, h.tparams, d.args);
@@ -329,10 +331,7 @@ fn keep_nested(
 
 // Keeps what the handlers that serve the `canon` bounds of the parameters `ps`, at `args`, are given
 // to destroy: code with such a bound installs them. Its row's capabilities serve `served`.
-pub fn keep_bounds(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, served: Region) with
-    Alloc,
-    Panic,
-{
+pub fn keep_bounds(cx: &mut Cx, ps: Span<TParam>, args: List<TyId>, served: Region) with Checking {
     keep_bounded(cx, ps, args, Some(served), NESTED, &mut Buf::new())
 }
 
@@ -344,7 +343,7 @@ fn keep_bounded(
     served: Option<Region>,
     left: u32,
     seen: &mut Buf<EffectAt>,
-) with Alloc, Panic {
+) with Checking {
     let home = served ?? Region::Ambient;
     let i = cx.prog.inst(&cx.types, ps, args);
     i.ambient = home;
@@ -508,7 +507,7 @@ fn filled(cx: &mut Cx, e: EffectId, args: List<TyId>) -> EffectAt with Alloc, Pa
 }
 
 // What bound `c` asks of `t`, `i` instantiating the parameters its other arguments name.
-fn required(cx: &mut Cx, c: CanonBound, t: TyId, i: &Inst) -> EffectAt with Alloc, Panic {
+pub fn required(cx: &mut Cx, c: CanonBound, t: TyId, i: &Inst) -> EffectAt with Alloc, Panic {
     let args: Buf<TyId> = Buf::new();
     args.push(t);
     for k in 0..cx.types.tys(c.args).len() {
@@ -519,7 +518,7 @@ fn required(cx: &mut Cx, c: CanonBound, t: TyId, i: &Inst) -> EffectAt with Allo
     filled(cx, c.effect, args)
 }
 
-fn bound_at(cx: &Cx, bs: Span<CanonBound>, i: usize) -> CanonBound with Panic {
+pub fn bound_at(cx: &Cx, bs: Span<CanonBound>, i: usize) -> CanonBound with Panic {
     rows(&cx.prog.canon_bounds, bs)[i]
 }
 
@@ -1189,6 +1188,7 @@ pub fn declared(cx: &mut Cx) with Checking {
         };
         let s = Search::new(cx.here.ambient);
         let seen: Buf<EffectAt> = Buf::new();
+        if d.tparams.count() == 0 { lent_in_result(cx, d.handler, d.args) };
         keep_own(cx, d, &Inst::new(), None, NESTED, &mut seen);
         keep_nested(cx, &mut s, d, &Inst::new(), None, NESTED, &mut seen)
     }
