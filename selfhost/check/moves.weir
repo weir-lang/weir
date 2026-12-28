@@ -1050,6 +1050,7 @@ fn wanted(cx: &mut Cx, f: &Follow) -> (Buf<Want>, Buf<(usize, CapId)>, Buf<(usiz
             _ => (),
         }
     };
+    fled(cx, f, &mut out);
     (out, uses, frees)
 }
 
@@ -1091,6 +1092,30 @@ fn finishing(cx: &Cx, i: usize, h: HandlerId) -> (usize, Option<InstId>) with Pa
         if let Source::Installed(g) = t.insts[of.0].from && g == h { return (k, Some(of)) }
     };
     (i, None)
+}
+
+// Adds the `finally` of each `with` whose body no path ends but by an abort: it runs on the way of that.
+fn fled(cx: &Cx, f: &Follow, out: &mut Buf<Want>) with Alloc, Panic {
+    let t = &cx.here.trace;
+    for r in &t.rows, row in 0usize.. {
+        let Act::Finishes(i) = r.act else { continue };
+        let Source::Installed(h) = t.insts[i.0].from else { continue };
+        if out.iter().any(|w| if let Wanted::Done(_, Some(j)) = w.what { i == j } else { false }) {
+            continue
+        };
+        let (from, to) = f.places(cx.here.row);
+        let act = (from..to).iter().find(|a| {
+            if let Did::Leaves(g, _) = f.act(*a).did {
+                g == h
+                    && !out.iter().any(
+                        |w| if let Wanted::Done(b, _) = w.what { b == *a } else { false },
+                    )
+            } else {
+                false
+            }
+        });
+        if let Some(a) = act { out.push(Want { row, past: row, what: Wanted::Done(a, Some(i)) }) }
+    }
 }
 
 pub fn cap_of(cx: &Cx, b: By) -> Option<CapId> with Panic {
