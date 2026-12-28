@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::ops::ControlFlow;
 
+use super::expr::Asked;
 use super::*;
 
 /// What W-Type says about handler state used whole.
@@ -493,7 +494,7 @@ impl<'p> Checker<'p> {
                     );
                     self.err(Rule::RegionRef, span, msg);
                 }
-                self.gain_origins(ctx, flow, (id, &[]), origins, span)
+                self.gain_origins(ctx, flow, (id, Asked::default()), origins, span)
             }
             Err(r) => {
                 let msg = format!(

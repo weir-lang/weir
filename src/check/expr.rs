@@ -1380,7 +1380,7 @@ impl<'p> Checker<'p> {
         ctx.release(flow, mark);
         let met = self.held_beside(
             (ctx, flow),
-            (None, &[]),
+            (None, Asked::default()),
             &origins,
             || "this array".into(),
             span,
@@ -1432,7 +1432,7 @@ impl<'p> Checker<'p> {
             }
             .into()
         };
-        let met = self.held_beside((ctx, flow), (None, &[]), &origins, what, span);
+        let met = self.held_beside((ctx, flow), (None, Asked::default()), &origins, what, span);
         origins.retain(|o| !met.contains(o));
         // An unplaced literal none of whose payloads gave a home, and whose position expects
         // no home of its type, is in the ambient region (R-Home clause 10).
@@ -2885,11 +2885,7 @@ impl<'p> Checker<'p> {
     /// A store of a borrow-carrying value of type `into` into part of a place. The holders
     /// gain the stored origins (a weak update: other parts keep theirs). Storage outside locals
     /// (a `Ref`, an `Rc`, handler state) outlives what M0's origins can follow, so such a store
-    /// is rejected. A local holding an `&mut` that gains a value depending on itself, a borrow
-    /// taken through that `&mut` (`s.p = &(*s.w).x`), keeps itself among what it holds, which
-    /// its type alone would drop (`may_hold`): it depends on itself, as one holding a loan of its
-    /// own storage does, so moving it while it holds that borrow is refused (R-Escape clause 4)
-    /// [from Rust: E0505].
+    /// is rejected.
     fn store_origins(
         &mut self,
         ctx: &mut Ctx,
@@ -2906,41 +2902,20 @@ impl<'p> Checker<'p> {
             )
         });
         match holder {
-            Some(r) => {
-                // A path of fields of a local that is no borrow lands in the root alone (R-Store
-                // clause 1).
-                let mut base = place;
-                while let ExprKind::Field(b, _) = &base.kind {
-                    base = b;
-                }
-                let direct =
-                    matches!(base.kind, ExprKind::Var(_)) && !ctx.through_root_borrow(place, r);
+            Some(_) => {
                 let nodes = self.lands(ctx, flow, place, into);
-                let selves: Vec<usize> = (nodes.iter().map(|&(h, _)| h))
-                    .filter(|h| {
-                        let l = &ctx.locals[*h];
-                        (!direct || *h == r)
-                            && origins.contains(h)
-                            && matches!(l.kind, LocalKind::Var(_))
-                            && self.carries_borrow(l.ty())
-                            && self.has_mut_borrow(l.ty())
-                    })
-                    .collect();
                 let written: Vec<Spot> = (self.loan_place(ctx, flow, place).into_iter())
                     .map(|lp| Spot {
                         base: lp.base,
                         path: lp.path,
                     })
                     .collect();
+                let asked = Asked {
+                    written: &written,
+                    told: None,
+                };
                 for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
-                    self.gain_beside(ctx, flow, (h, &written), &kept, span);
-                }
-                for h in selves {
-                    if !flow.origins(h).contains(&h) {
-                        let me = BTreeSet::from([h]);
-                        flow.record_stores(h, &me, span, false);
-                        flow.add_origins(&ctx.locals, h, me);
-                    }
+                    self.gain_beside(ctx, flow, (h, asked), &kept, span);
                 }
             }
             None => self.err(
@@ -3380,21 +3355,34 @@ pub(super) struct Again<'a> {
     pub(super) origins: &'a BTreeSet<usize>,
 }
 
+/// What a store that gives storage a loan is asked of (`Checker::held_beside`): the places it
+/// replaces, and the loans the code storing them is itself asked of.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Asked<'a> {
+    pub(super) written: &'a [Spot],
+    pub(super) told: Option<&'a BTreeSet<usize>>,
+}
+
 impl<'p> Checker<'p> {
     /// Where a callee handed `holders` may store, there and past them (`store_reach`), gains
     /// `origins` (a weak update; `gains`), but none of what `again` says is held already.
+    /// `told` of them the callee's own body is asked of (`Asked`).
     pub(super) fn add_origins(
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
         holders: &Landed,
-        origins: &BTreeSet<usize>,
+        (origins, told): (&BTreeSet<usize>, &BTreeSet<usize>),
         again: Option<Again<'_>>,
         span: Span,
     ) {
+        let asked = Asked {
+            told: Some(told),
+            ..Asked::default()
+        };
         let nodes = self.store_reach(ctx, flow, holders);
         for (h, kept) in self.gains(ctx, flow, &nodes, origins, again) {
-            self.gain_beside(ctx, flow, (h, &[]), &kept, span);
+            self.gain_beside(ctx, flow, (h, asked), &kept, span);
         }
     }
 
@@ -3404,12 +3392,12 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
-        (h, written): (usize, &[Spot]),
+        (h, asked): (usize, Asked<'_>),
         origins: &BTreeSet<usize>,
         span: Span,
     ) {
         let still = ctx.held_still(flow, flow.origins(h), (flow, origins));
-        self.gain_origins(ctx, flow, (h, written), origins, span);
+        self.gain_origins(ctx, flow, (h, asked), origins, span);
         for l in still {
             let p = ctx.past_node(l);
             flow.add_origins(&ctx.locals, h, [p]);
@@ -3510,7 +3498,7 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &Ctx,
         flow: &mut Flow,
-        (h, written): (usize, &[Spot]),
+        (h, asked): (usize, Asked<'_>),
         origins: &BTreeSet<usize>,
         span: Span,
     ) {
@@ -3557,13 +3545,11 @@ impl<'p> Checker<'p> {
                 self.err(Rule::Store, span, msg);
             }
         }
-        self.held_beside(
-            (ctx, flow),
-            (Some(h), written),
-            origins,
-            || format!("`{}`", ctx.locals[h].label()),
-            span,
-        );
+        let what = || format!("`{}`", ctx.locals[h].label());
+        let refused = self.held_beside((ctx, flow), (Some(h), asked), origins, what, span);
+        if !refused.is_empty() {
+            return;
+        }
         flow.record_stores(h, origins, span, false);
         flow.add_origins(&ctx.locals, h, origins.iter().copied());
     }

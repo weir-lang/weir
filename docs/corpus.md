@@ -3978,7 +3978,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-loan-rc-in-rc-replaced** ❌ R-Loan: `s` borrows out of an `Rc` that an `Rc` holds, so it is of the place of the outermost, `c`, which is replaced and its old value destroyed
 
-**A-loan-result-pointer-other-part** ✅ R-loan-result-pointer-own-part's neighbour: the loans a pointer out of a call's result is read through stay when it is used: `r.h`'s own, and one of storage beside `h`; and the loan of `h.n` that `h` holds is written through while `h` is not used whole
+**A-loan-result-pointer-other-part** ✅ R-loan-result-pointer-own-part's neighbour: the loans a pointer out of a call's result is read through stay when it is used: `r.h`'s own, and one of storage beside `h`
 
 **R-loan-result-pointer-own-part** ❌ R-Loan: `h` is made to point at its own `n`, then used whole: through a call's result, behind the pointer of what is lent, two pointers deep, or in what a closure writes
 
@@ -7775,9 +7775,13 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **A-loan-store-over-ended** ✅ R-Loan clause 28: `t.m = &mut z` over a borrow of `z` its own take ended, in a loop and written twice, and over one a write ended: a store that replaces a borrow at exactly its place does not use it. Nor does a loop's own store through an `&mut` that points to one holder
 
-**A-loan-store-over-ended-pointed** ✅ R-Loan clause 28: `r.m = &mut r.n` written twice through `r = &mut h`: the second store replaces the first borrow, which its own take ended. So through a pointer to a field and a pointer in a struct
+**A-loan-store-over-ended-pointed** ✅ R-Loan clause 28: `r.m = &mut r.n` written twice through `r = &mut h`: the second store replaces the first borrow, which its own take ended. So through a pointer to a field
 
 **R-loan-store-through-landing** ❌ R-Loan clause 28: a loop's store through an `&mut` replaces its last pass's borrow only where it lands in one holder. Here `pr` points to one of two. `q` points at `t` alone, so the loop is accepted and only the write to what `u.m` lent is refused
+
+**A-loan-value-holds-apart** ✅ R-Loan clause 32: R-loan-value-holds-both's neighbours: a borrow through another `&mut`, a sibling field's too, beside `&mut w`; two borrows used here, never in one value; the borrow taken once the value is spent; and a struct made to point into itself through a pointer nothing else holds
+
+**R-loan-value-holds-both** ❌ R-Loan clause 32: one value holds `&mut w`, `w` an `&mut`, beside a borrow taken through `w`: `take` writes by the one what the other freezes
 
 **A-loop-reinit-borrow** ✅ R-Escape
 
@@ -11027,9 +11031,9 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-escape-self-reborrow-other-mut** ✅ value 41: R-escape-self-reborrow-handed's neighbour, the stored borrow taken through another local's `&mut` before the store, `s.w` pointing elsewhere (decision 13430)
 
-**A-escape-self-reborrow-reached-only** ✅ value 46: R-escape-self-reborrow-behind's neighbour, `s.p = &(*(*s.w).w).x` stored into `s` alone, `t` behind `s.w` only reached, then `t` handed on after `s`'s block (decision 13430)
+**R-escape-self-reborrow-reached-only** ❌ R-Loan clause 32: `s.p = &(*(*s.w).w).x`, a borrow taken two `&mut`s down through `s.w`, which `s` holds beside it
 
-**A-escape-self-reborrow-read-in-place** ✅ value 42: R-escape-self-reborrow-handed's neighbour, `*s.p` read where `s` lives, never handed on (decision 13430)
+**R-escape-self-reborrow-read-in-place** ❌ R-Loan clause 32: `s.p = &(*s.w).x`, a borrow through `s.w`, which `s` holds beside it, read in place alone
 
 **R-escape-self-reborrow-return** ❌ R-Escape: `make` stores into `s.p` a borrow taken through `s.w` and returns `s`, which `main` then writes through `s.w` and reads through `s.p` (decision 13430)
 
@@ -12333,7 +12337,7 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **R-loan-for-self-borrow-next-iteration** ❌ R-Loan: R-loan-for-self-borrow-call with the call before the store, which the next iteration's call meets
 
-**A-loan-for-self-borrow-read** ✅ R-Loan: R-loan-for-self-borrow-call where each iteration reads the borrow and replaces it, and no call is handed `s`
+**R-loan-for-self-borrow-read** ❌ R-Loan clause 32: a loop stores a borrow through `s.w` into `s.p`, reads it and replaces it, `s` never handed on
 
 **R-loan-handle-field-borrow-rc-in-rc** ❌ W-Type: R-loan-shared-ends-mut-rc-in-rc through `w = &(*b).c`, a shared borrow of the inner `Rc` an outer `Rc`'s payload holds, read through after `*(*(*b).c).r = 5` (hole, decision 7210; was A-loan-shared-past-handle-rc-in-rc, decision 7200, accepted until the MonitorHandles stream's monitor saw it)
 
@@ -12603,7 +12607,7 @@ Each `R-loan-shared-ends-mut-*` case is one route of the round's LoanAudit holes
 
 **A-loan-shared-of-holder** ✅ value 42: R-loan-mut-of-holder-handed's read-only neighbour, `K { w: &w, p: p }`: a shared loan of `w` ends no shared loan through the `&mut` it holds (decision 13710)
 
-**A-loan-shared-of-holder-own-reborrow** ✅ value 82: `t.q = &mut (*t.w).x` stores into `t` a reborrow through its own `&mut`, then `r = &t` is taken while `t.q` is read in place: a shared borrow of `t` ends no exclusive loan `t` holds itself (decisions 13710, 13714)
+**R-loan-shared-of-holder-own-reborrow** ❌ R-Loan clause 32: `t.q = &mut (*t.w).x` stores into `t` a reborrow through `t.w`, which `t` holds beside it, then `&t` reads both
 
 **A-loan-shared-other-local-holder-copied-out** ✅ value 1: R-loan-shared-ends-mut-holder-copied-out's neighbour, the shared borrow of another local `k` (decision 7200)
 

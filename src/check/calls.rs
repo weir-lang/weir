@@ -2,6 +2,7 @@
 
 use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
+use super::expr::Asked;
 use super::holders::PosKind;
 use super::loanstate::{LoanPlace, Receiver};
 use super::places::{Landing, RegionStore};
@@ -2560,7 +2561,10 @@ impl<'p> Checker<'p> {
                 holders: &own,
                 origins: &again,
             });
-            self.add_origins(ctx, flow, h, &kept, again, span);
+            // What this argument alone hands, the callee's own body is asked of (R-Loan clause
+            // 32).
+            let told = kept.iter().copied().filter(|&o| only_here(o)).collect();
+            self.add_origins(ctx, flow, h, (&kept, &told), again, span);
         }
         // Mutex payloads an argument reaches, where the call may lock.
         let all: BTreeSet<usize> = handed.iter().flatten().chain(extra).copied().collect();
@@ -2691,7 +2695,7 @@ impl<'p> Checker<'p> {
                         false => unclosed,
                     };
                     flow.elided_gains.extend(gains.into_iter().map(|x| (h, x)));
-                    self.gain_origins(ctx, flow, (h, &[]), &kept, span);
+                    self.gain_origins(ctx, flow, (h, Asked::default()), &kept, span);
                 }
             }
         }
@@ -2812,7 +2816,7 @@ impl<'p> Checker<'p> {
                 .collect();
             if !kept.is_empty() {
                 let nodes = nodes.iter().map(|&x| (x, None)).collect();
-                self.add_origins(ctx, flow, &nodes, &kept, None, span);
+                self.add_origins(ctx, flow, &nodes, (&kept, &BTreeSet::new()), None, span);
             }
         }
     }
@@ -4624,7 +4628,7 @@ impl<'p> Checker<'p> {
             let kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
-            self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
+            self.gain_origins(ctx, flow, (x, Asked::default()), &kept, *span);
         }
         // Past a handle the payload is region storage: what the body stored there is stored
         // into a value already in the region (R-Store clause 3, R-RegionRef clause 3); an
