@@ -661,7 +661,9 @@ impl Checker<'_> {
             let past = past(&above(y));
             let holder = holders.iter().find(|(h, reached)| {
                 // A pointer that is all its holder holds is beside nothing (`first(j, d)`).
-                let alone = |s: &Spot| s.path.is_empty() && s.base == BTreeSet::from([*h]);
+                let pointer = matches!(ctx.locals[*h].ty(), Ty::Borrow(..));
+                let alone =
+                    |s: &Spot| pointer && s.path.is_empty() && s.base == BTreeSet::from([*h]);
                 (past.iter()).any(|s| !replaced(s) && !alone(s) && lies_in(s, reached))
             })?;
             Some((holder.0, y))
@@ -1125,6 +1127,11 @@ impl Checker<'_> {
         if behind.is_empty() {
             return None;
         }
+        // The copy's `&mut`s are those the holder copied still holds.
+        let from = Spot {
+            base: lp.base.clone(),
+            path: lp.path.clone(),
+        };
         let mut through = lp.through;
         through.extend(
             (lp.base.iter())
@@ -1152,6 +1159,9 @@ impl Checker<'_> {
         });
         loan.base.extend(behind.iter().copied());
         loan.via.extend(through.iter().copied().filter(|&x| x != l));
+        if !loan.past.contains(&from) {
+            loan.past.push(from);
+        }
         let lp = LoanPlace {
             base: behind,
             may: ctx.given_whole(&through),
