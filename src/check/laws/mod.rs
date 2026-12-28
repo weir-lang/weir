@@ -1092,6 +1092,7 @@ fn head_flow(s: &HeadSpec) -> (Ctx, Flow) {
         behind: BTreeSet::new(),
         path: Vec::new(),
         via: BTreeSet::new(),
+        past: Vec::new(),
         what: "&mut x".into(),
         span: at(1),
         lent: None,

@@ -493,7 +493,7 @@ impl<'p> Checker<'p> {
                     );
                     self.err(Rule::RegionRef, span, msg);
                 }
-                self.gain_origins(ctx, flow, id, origins, span)
+                self.gain_origins(ctx, flow, (id, &[]), origins, span)
             }
             Err(r) => {
                 let msg = format!(

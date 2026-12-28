@@ -460,6 +460,7 @@ holes! { |o, d|
     shared_cell_borrow 30 [Loan, SharedState] (o);
     two_phase_repoint 30 [Loan] (o);
     state_slot_loan 30 [Loan] (o);
+    value_holds_both 30 [Loan] (o);
     delta_state_cap 30 [Loan] (o);
     state_handle_payload 30 [Loan, Spawn] (o);
     state_owner_thread 90 [Migrate] (o);
@@ -17491,6 +17492,68 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}() -> Int {{\n    let n = 1; {def} {pre} with w = {inst} {{ let s = &*{slot}; {core} }}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 16795 (R-Loan clause 32): one value holds `&mut t0`, `t0` a place holding an
+    /// `&mut` (a local's or a struct's field), beside a borrow taken through that `&mut`, and is
+    /// handed to a function, bare or in another struct, that writes through the first and reads the
+    /// second: R-Loan where the value is made, or the second is stored into it; unchecked,
+    /// frozen-referent. The twin, one draw in three, borrows through another `&mut`, or hands on
+    /// the first alone and borrows after: accepted, quiet.
+    fn value_holds_both(&mut self, out: &mut Vec<String>) {
+        let [h, k, j, f, name] =
+            ["VbH", "VbK", "VbJ", "vb_take", "value_holds_both"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        self.items
+            .push(format!("struct {h}: forget {{ a: &mut Int, b: &mut Int }}"));
+        self.items.push(format!(
+            "struct {k}: forget {{ z: &mut &mut Int, w: &Int }}"
+        ));
+        let (def, slot, other) = match self.rng.below(2) {
+            0 => ("let t0 = &mut n; let t1 = &mut m;".to_string(), "t0", "t1"),
+            _ => (
+                format!("let t = {h} {{ a: &mut n, b: &mut m }};"),
+                "t.a",
+                "t.b",
+            ),
+        };
+        let nested = self.rng.below(2) == 0;
+        let (ty, at) = match nested {
+            true => {
+                self.items
+                    .push(format!("struct {j}: forget {{ k: {k}, n: Int }}"));
+                (&j, "v.k")
+            }
+            false => (&k, "v"),
+        };
+        self.items.push(format!(
+            "fn {f}(v: {ty}) -> Int {{ **{at}.z = 22; *{at}.w }}"
+        ));
+        let hand = |v: String| match nested {
+            true => format!("{f}({j} {{ k: {v}, n: 0 }})"),
+            false => format!("{f}({v})"),
+        };
+        let through = if twin { other } else { slot };
+        let main = match self.rng.below(3) {
+            0 => hand(format!("{k} {{ z: &mut {slot}, w: &*{through} }}")),
+            1 => {
+                let v = hand(format!("{k} {{ z: z, w: &*{through} }}"));
+                format!("let z = &mut {slot}; {v}")
+            }
+            _ if twin => format!(
+                "let r = {}; let s = &*{slot}; r +% *s",
+                hand(format!("{k} {{ z: &mut {slot}, w: &c }}"))
+            ),
+            _ => {
+                let v = hand("k0".to_string());
+                format!("let k0 = {k} {{ z: &mut {slot}, w: &c }}; k0.w = &*{slot}; {v}")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}() -> Int {{\n    let n = 1; let m = 2; let c = 3; {def} {main}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);

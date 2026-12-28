@@ -2691,7 +2691,7 @@ impl<'p> Checker<'p> {
                         false => unclosed,
                     };
                     flow.elided_gains.extend(gains.into_iter().map(|x| (h, x)));
-                    self.gain_origins(ctx, flow, h, &kept, span);
+                    self.gain_origins(ctx, flow, (h, &[]), &kept, span);
                 }
             }
         }
@@ -4624,7 +4624,7 @@ impl<'p> Checker<'p> {
             let kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
-            self.gain_origins(ctx, flow, x, &kept, *span);
+            self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
         }
         // Past a handle the payload is region storage: what the body stored there is stored
         // into a value already in the region (R-Store clause 3, R-RegionRef clause 3); an

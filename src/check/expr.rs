@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use super::loanstate::Spot;
 use super::places::{Landing, NODE_MOVE, RegionStore, derefs, is_handle_target, is_node};
 use super::*;
 
@@ -1377,6 +1378,14 @@ impl<'p> Checker<'p> {
         } = acc;
         origins.extend(ctx.held_origins(flow, mark));
         ctx.release(flow, mark);
+        let met = self.held_beside(
+            (ctx, flow),
+            (None, &[]),
+            &origins,
+            || "this array".into(),
+            span,
+        );
+        origins.retain(|o| !met.contains(o));
         let t = elem.unwrap_or(Ty::Never);
         let ty = Ty::Array(Len::Lit(es.len() as u64), Box::new(t));
         self.check_ty_wf_in(&ty, Some(ctx), span);
@@ -1414,6 +1423,17 @@ impl<'p> Checker<'p> {
         if let Some(fields) = fields {
             self.check_invariant_literal(ctx, flow, name, fields, span);
         }
+        let closure = name.starts_with(crate::syntax::CLOSURE_STRUCT);
+        let what = || {
+            if closure {
+                "this closure"
+            } else {
+                "this value"
+            }
+            .into()
+        };
+        let met = self.held_beside((ctx, flow), (None, &[]), &origins, what, span);
+        origins.retain(|o| !met.contains(o));
         // An unplaced literal none of whose payloads gave a home, and whose position expects
         // no home of its type, is in the ambient region (R-Home clause 10).
         let home = home.unwrap_or_else(|| self.ambient_reg().to_string());
@@ -2906,8 +2926,14 @@ impl<'p> Checker<'p> {
                             && self.has_mut_borrow(l.ty())
                     })
                     .collect();
+                let written: Vec<Spot> = (self.loan_place(ctx, flow, place).into_iter())
+                    .map(|lp| Spot {
+                        base: lp.base,
+                        path: lp.path,
+                    })
+                    .collect();
                 for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
-                    self.gain_beside(ctx, flow, h, &kept, span);
+                    self.gain_beside(ctx, flow, (h, &written), &kept, span);
                 }
                 for h in selves {
                     if !flow.origins(h).contains(&h) {
@@ -3368,7 +3394,7 @@ impl<'p> Checker<'p> {
     ) {
         let nodes = self.store_reach(ctx, flow, holders);
         for (h, kept) in self.gains(ctx, flow, &nodes, origins, again) {
-            self.gain_beside(ctx, flow, h, &kept, span);
+            self.gain_beside(ctx, flow, (h, &[]), &kept, span);
         }
     }
 
@@ -3378,12 +3404,12 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
-        h: usize,
+        (h, written): (usize, &[Spot]),
         origins: &BTreeSet<usize>,
         span: Span,
     ) {
         let still = ctx.held_still(flow, flow.origins(h), (flow, origins));
-        self.gain_origins(ctx, flow, h, origins, span);
+        self.gain_origins(ctx, flow, (h, written), origins, span);
         for l in still {
             let p = ctx.past_node(l);
             flow.add_origins(&ctx.locals, h, [p]);
@@ -3484,7 +3510,7 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &Ctx,
         flow: &mut Flow,
-        h: usize,
+        (h, written): (usize, &[Spot]),
         origins: &BTreeSet<usize>,
         span: Span,
     ) {
@@ -3531,6 +3557,13 @@ impl<'p> Checker<'p> {
                 self.err(Rule::Store, span, msg);
             }
         }
+        self.held_beside(
+            (ctx, flow),
+            (Some(h), written),
+            origins,
+            || format!("`{}`", ctx.locals[h].label()),
+            span,
+        );
         flow.record_stores(h, origins, span, false);
         flow.add_origins(&ctx.locals, h, origins.iter().copied());
     }

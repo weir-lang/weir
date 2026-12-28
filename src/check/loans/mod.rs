@@ -314,6 +314,7 @@ impl Checker<'_> {
             behind: BTreeSet::new(),
             path: lp.path.clone(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: lp.below.clone(),
             what: what.clone(),
@@ -431,6 +432,7 @@ impl Checker<'_> {
             behind: BTreeSet::new(),
             path: lp.path.clone(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: lp.below.clone(),
             what: site.name(),
@@ -450,6 +452,12 @@ impl Checker<'_> {
             .extend(lp.through.iter().copied().filter(|&x| x != l));
         loan.also_below(&lp.below);
         loan.lend_instead(&lp);
+        for s in self.passed_muts((ctx, flow), &site, &lp) {
+            let past = &mut ctx.nodes.loans.get_mut(&l).expect("a loan just taken").past;
+            if !past.contains(&s) {
+                past.push(s);
+            }
+        }
         lp.below.extend(cursor);
         // R-Loan clause 14 [from Rust: E0502, `&mut w` or `&w` beside a borrow through `*w`]:
         // a loan lends too what the `&mut`s held at its place point to, so it ends the loans
@@ -536,6 +544,187 @@ impl Checker<'_> {
             }
         }
         l
+    }
+
+    /// The places of the `&mut`s borrow `site` goes through (`Loan::past`).
+    fn passed_muts(
+        &self,
+        (ctx, flow): (&Ctx, &Flow),
+        site: &LoanSite<'_>,
+        lp: &LoanPlace,
+    ) -> Vec<Spot> {
+        let (mut at, mut out) = (None, Vec::new());
+        let mut pass = |b: &Expr| {
+            let holds = (self.pure_place(ctx, b))
+                .is_some_and(|p| matches!(&*p.ty, Ty::Borrow(Mutability::Mut, ..)));
+            if let Some(lp) = holds.then(|| self.loan_place(ctx, flow, b)).flatten() {
+                out.push(Spot {
+                    base: lp.base,
+                    path: lp.path,
+                });
+            }
+        };
+        match site {
+            LoanSite::Borrow(_, p) => at = Some(*p),
+            LoanSite::Copy(_, c) => {
+                pass(c);
+                at = Some(*c);
+            }
+            LoanSite::Result(_) | LoanSite::Binder(_) => {}
+        }
+        while let Some(p) = at {
+            at = match &p.kind {
+                ExprKind::Deref(b, _) | ExprKind::Field(b, _) | ExprKind::ReflectField(b, _) => {
+                    pass(b);
+                    Some(b)
+                }
+                _ => None,
+            };
+        }
+        // A result borrows through whatever `&mut`s the storage its operands lend holds.
+        if let LoanSite::Result(_) = site {
+            let lent = (lp.through.iter()).filter_map(|l| ctx.nodes.loans.get(l));
+            out.extend(
+                lent.filter(|l| l.base.iter().any(|&x| self.holds_mut(ctx, flow, x)))
+                    .map(|l| Spot {
+                        base: l.base.clone(),
+                        path: l.path.clone(),
+                    }),
+            );
+        }
+        out
+    }
+
+    /// R-Loan clause 32: what one storage reaches, through its parts and the `&mut`s it holds,
+    /// holds no exclusive loan of a place beside a live borrow taken through an `&mut` that place
+    /// holds: code handed the storage writes by the one what the other borrows, and nothing says
+    /// which part a write goes by. Asked of a value being made (`into` is `None`; `what` names
+    /// it), whose `gained` are its parts' origins, and of storage `into` gains `gained`, but for
+    /// the `&mut`s at `written`, which the store replaces (`at.cur = &mut (*at.cur).next`).
+    /// Answers the exclusive loans that meet another, of which a value made of this one is not
+    /// asked again.
+    pub(super) fn held_beside(
+        &mut self,
+        (ctx, flow): (&Ctx, &Flow),
+        (into, written): (Option<usize>, &[Spot]),
+        gained: &BTreeSet<usize>,
+        what: impl FnOnce() -> String,
+        span: Span,
+    ) -> BTreeSet<usize> {
+        let loans = &ctx.nodes.loans;
+        if loans.values().all(|l| l.past.is_empty()) {
+            return BTreeSet::new();
+        }
+        let above = |l: usize| {
+            let (mut seen, mut work) = (BTreeSet::from([l]), vec![l]);
+            while let Some(l) = work.pop() {
+                let via = loans.get(&l).into_iter().flat_map(|loan| &loan.via);
+                work.extend(via.copied().filter(|&v| seen.insert(v)));
+            }
+            seen
+        };
+        let taken = |of: &BTreeSet<usize>| -> BTreeSet<usize> {
+            (of.iter().copied())
+                .filter(|l| loans.get(l).is_some_and(|loan| loan.repoint.is_none()))
+                .collect()
+        };
+        let past = |of: &BTreeSet<usize>| -> Vec<&Spot> {
+            (of.iter().filter_map(|l| loans.get(l)))
+                .flat_map(|loan| &loan.past)
+                .collect()
+        };
+        let behind = |x: BTreeSet<usize>| self.mut_reach(ctx, flow, x, Grain::Nodes);
+        let replaced = |s: &Spot| {
+            (written.iter())
+                .any(|w| w.base.len() == 1 && w.base == s.base && s.path.starts_with(&w.path))
+        };
+        // An element lies in what lends it.
+        let lies_in = |s: &Spot, reached: &BTreeSet<usize>| {
+            let (mut seen, mut work) = (s.base.clone(), Vec::from_iter(s.base.iter().copied()));
+            while let Some(x) = work.pop() {
+                let of = ctx.nodes.elements.get(&x).into_iter().flat_map(|r| &r.of);
+                work.extend(of.copied().filter(|&o| seen.insert(o)));
+            }
+            !seen.is_disjoint(reached)
+        };
+        let gained = taken(gained);
+        // Storage that gains, with each that reaches it.
+        let holders: Vec<(usize, BTreeSet<usize>)> = match into {
+            Some(h) => (0..ctx.locals.len())
+                .filter(|&x| x == h || !flow.origins(x).is_empty())
+                .map(|x| (x, behind(BTreeSet::from([x]))))
+                .filter(|(_, reached)| reached.contains(&h))
+                .collect(),
+            None => Vec::new(),
+        };
+        let through = gained.iter().find_map(|&y| {
+            let past = past(&above(y));
+            let holder = holders.iter().find(|(h, reached)| {
+                // A pointer that is all its holder holds is beside nothing (`first(j, d)`).
+                let alone = |s: &Spot| s.path.is_empty() && s.base == BTreeSet::from([*h]);
+                (past.iter()).any(|s| !replaced(s) && !alone(s) && lies_in(s, reached))
+            })?;
+            Some((holder.0, y))
+        });
+        let mut beside: BTreeSet<usize> = gained.clone();
+        for (_, reached) in &holders {
+            beside.extend(reached.iter().flat_map(|&x| taken(flow.origins(x))));
+        }
+        let meets = |&x: &usize| {
+            let (loan, own) = (&loans[&x], above(x));
+            let mut reached = behind(loan.base.clone());
+            reached.retain(|n| !loan.base.contains(n));
+            let mut by = beside.clone();
+            by.extend(reached.iter().flat_map(|&n| taken(flow.origins(n))));
+            by.into_iter().find(|&y| {
+                let up = above(y);
+                let up: BTreeSet<usize> = up.difference(&own).copied().collect();
+                !above(y).contains(&x)
+                    && past(&up).into_iter().any(|s| {
+                        let at = LoanPlace {
+                            base: s.base.clone(),
+                            path: s.path.clone(),
+                            ..LoanPlace::default()
+                        };
+                        lies_in(s, &reached) || self.places_meet(ctx, flow, loan, &at)
+                    })
+            })
+        };
+        let met: BTreeMap<usize, usize> = (gained.iter())
+            .filter(|x| loans[x].excl)
+            .filter_map(|x| Some((*x, meets(x)?)))
+            .collect();
+        let note = |span, msg: &str| Note {
+            span,
+            msg: msg.to_string(),
+            surface: None,
+        };
+        let (msg, notes) = if let Some((x, y)) = met.first_key_value() {
+            let (x, y) = (&loans[x], &loans[y]);
+            let msg = format!(
+                "{} holds `{}` beside `{}`, which borrows what that `&mut` reaches too: keep the two apart, and borrow through the `&mut` where the borrow is needed",
+                what(),
+                x.what,
+                y.what
+            );
+            let notes = vec![
+                note(x.span, "the `&mut` borrow is taken here"),
+                note(y.span, "and the other here"),
+            ];
+            (msg, notes)
+        } else if let Some((h, y)) = through {
+            let y = &loans[&y];
+            let msg = format!(
+                "`{}` comes to hold `{}`, borrowed through an `&mut` it reaches itself: keep the two apart, and borrow through the `&mut` where the borrow is needed",
+                ctx.locals[h].label(),
+                y.what
+            );
+            (msg, vec![note(y.span, "the borrow is taken here")])
+        } else {
+            return BTreeSet::new();
+        };
+        self.err_noted(Rule::Loan, span, msg, notes);
+        met.into_keys().collect()
     }
 
     /// R-Loan clause 14: a loan of place `lp` lends too what the `&mut`s held there point to, so
@@ -644,6 +833,7 @@ impl Checker<'_> {
             behind: BTreeSet::new(),
             path: tp.path.clone(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: tp.below.clone(),
             what: what.clone(),
@@ -950,6 +1140,7 @@ impl Checker<'_> {
             behind: BTreeSet::new(),
             path: Vec::new(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: Vec::new(),
             what: site.name(),
@@ -1125,6 +1316,7 @@ impl Checker<'_> {
                 behind: BTreeSet::new(),
                 path: path.clone(),
                 via: BTreeSet::new(),
+                past: Vec::new(),
                 may: BTreeMap::new(),
                 below: Vec::new(),
                 what: result_text(e),
@@ -2343,6 +2535,7 @@ impl Ctx {
             behind: BTreeSet::new(),
             path: path.clone(),
             via: BTreeSet::new(),
+            past: Vec::new(),
             may: BTreeMap::new(),
             below: lies_below.clone(),
             what: src.what,

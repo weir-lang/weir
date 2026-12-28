@@ -21,6 +21,9 @@ pub(super) struct Loan {
     pub(super) path: Vec<Step>,
     /// The loans the place was reached through, which this one refines; never itself.
     pub(super) via: BTreeSet<usize>,
+    /// The places of the `&mut`s its borrow went through (`w` of `&*w`), by which it meets an
+    /// exclusive loan of one of them in one value (`held_beside`).
+    pub(super) past: Vec<Spot>,
     /// Where it lends instead if a pointer it was taken through holds an `&mut` it may
     /// (`repoint`): `p.v` of `&mut p.v`, wherever `p` points.
     pub(super) may: BTreeMap<Way, Spot>,
@@ -167,6 +170,7 @@ impl LoanPlace {
             behind: self.behind,
             path: self.path,
             via: self.through,
+            past: Vec::new(),
             what,
             span,
             lent,
