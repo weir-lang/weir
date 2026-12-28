@@ -84,9 +84,18 @@ pub struct Item {
     // Whether it names what code is run by, a function or an effect of anybody's.
     pub calls: Bool,
     pub names: Buf<Word>,
+    // What it comes to, where it is a `const` that was run.
+    pub value: Option<Came>,
     // Of an `impl`'s for a trait, the types of the program it is for, or the trait where there is none:
     // what runs it has a value of one of them.
     pub impls: Buf<Word>,
+}
+
+// What a run `const` comes to of what a check of another module asks: its number, where it is a whole one
+// no less than 0, and its length, where it is text or a view of bytes.
+pub struct Came: forget copy {
+    pub number: Option<u64>,
+    pub length: Option<u64>,
 }
 
 // Clauses that need not end: the traits a canonical handler of which has one, and the handlers. A trait's
@@ -104,6 +113,8 @@ pub struct Program {
     // What of std is loaded, and of its clauses.
     pub library: Sum,
     pub std: Unending,
+    // What std's `const`s come to that were run.
+    pub values: Buf<(Word, Came)>,
 }
 
 impl Encode for Word = DeriveEncode;
@@ -114,6 +125,8 @@ impl Encode for Fact = DeriveEncode;
 impl Decode for Fact = DeriveDecode;
 impl Encode for Item = DeriveEncode;
 impl Decode for Item = DeriveDecode;
+impl Encode for Came = DeriveEncode;
+impl Decode for Came = DeriveDecode;
 impl Encode for Unending = DeriveEncode;
 impl Decode for Unending = DeriveDecode;
 impl Encode for Program = DeriveEncode;
@@ -136,6 +149,45 @@ impl Program {
         adds(&self.std);
         for m in &self.modules { if !aside(self.word(m.path)) { adds(&m.unending) } };
         out
+    }
+
+    // What the `const`s come to that no code of the modules `aside` holds may be run for: std's, and
+    // those of the modules that use none of these, through however many.
+    pub fn known(&self, aside: fn(&[u8]) -> Bool) -> HashMap<&[u8], Came> with Alloc, Panic {
+        let judged: BitSet<u32> = BitSet::new();
+        for m in &self.modules, k in 0u32.. {
+            if aside(self.word(m.path)) {
+                judged.insert(k);
+            }
+        };
+        let not = self.users(&judged);
+        let out: HashMap<&[u8], Came> = HashMap::new();
+        for &(n, v) in &self.values {
+            out.insert(self.word(n), v);
+        };
+        for m in &self.modules, k in 0u32.. {
+            if not.contains(k) { continue };
+            for i in &m.items {
+                if let Some(v) = i.value {
+                    out.insert(self.word(i.name), v);
+                }
+            }
+        };
+        out
+    }
+
+    // `of`, and the modules that use one of them, through however many.
+    fn users(&self, of: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
+        let places: HashMap<u32, u32> = HashMap::new();
+        for m in &self.modules, k in 0u32.. {
+            places.insert(m.path.0, k);
+        };
+        let by: Buf<Buf<u32>> = Buf::new();
+        by.resize_with(self.modules.len(), || Buf::new());
+        for m in &self.modules, k in 0u32.. {
+            for u in &m.uses { if let Some(&to) = places.get(&u.0) { by[to].push(k) } }
+        };
+        reaching(&by, of, |_| true)
     }
 
     // What the function `name` was found to publish, where its `.iface` says otherwise.
@@ -172,7 +224,13 @@ impl Program {
     }
 
     pub fn new() -> Program with Alloc {
-        Program { words: Buf::new(), modules: Buf::new(), library: Sum::NONE, std: Unending::new() }
+        Program {
+            words: Buf::new(),
+            modules: Buf::new(),
+            library: Sum::NONE,
+            std: Unending::new(),
+            values: Buf::new(),
+        }
     }
 
     pub fn word(&self, w: Word) -> &[u8] with Panic {
@@ -248,6 +306,24 @@ impl Maker {
     pub fn over(&mut self, library: Sum, std: Unending) with Free {
         self.of.library = library;
         self.of.std = std
+    }
+
+    // Says what is loaded of std.
+    pub fn of_library(&mut self, library: Sum) {
+        self.of.library = library
+    }
+
+    // Says of std what `from` does.
+    pub fn over_that_of(&mut self, from: &Program) with Alloc, Panic {
+        let std = self.unending(from, &from.std);
+        self.over(from.library, std);
+        for &(n, v) in &from.values { self.comes(from.word(n), v) }
+    }
+
+    // Says that std's `const` `name` comes to `value`.
+    pub fn comes(&mut self, name: &[u8], value: Came) with Alloc, Panic {
+        let name = self.word(name);
+        self.of.values.push((name, value))
     }
 
     pub fn done(self) -> Program with Free {
@@ -423,20 +499,6 @@ impl Web {
         out
     }
 
-    // `of`, and the modules that use one of them, through however many.
-    fn users(&self, of: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
-        let places: HashMap<u32, u32> = HashMap::new();
-        for m in &self.of.modules, k in 0u32.. {
-            places.insert(m.path.0, k);
-        };
-        let by: Buf<Buf<u32>> = Buf::new();
-        by.resize_with(self.of.modules.len(), || Buf::new());
-        for m in &self.of.modules, k in 0u32.. {
-            for u in &m.uses { if let Some(&to) = places.get(&u.0) { by[to].push(k) } }
-        };
-        reaching(&by, of, |_| true)
-    }
-
     // The items of module `m`.
     fn own(&self, m: u32) -> BitSet<u32> with Alloc, Panic {
         let out: BitSet<u32> = BitSet::new();
@@ -525,7 +587,7 @@ impl Web {
                 wide.insert(*m);
             }
         };
-        out.union_with(&self.users(&*wide));
+        out.union_with(&self.of.users(&*wide));
     }
 }
 
@@ -698,6 +760,7 @@ fn an_edit_reaches_who_reads_it() with Alloc, Panic {
                 run: false,
                 within: false,
                 calls: false,
+                value: None,
                 names: Buf::new(),
                 impls: Buf::new(),
             };
@@ -724,6 +787,7 @@ fn an_edit_reaches_who_reads_it() with Alloc, Panic {
                     run: true,
                     within: false,
                     calls: true,
+                    value: None,
                     names: n,
                     impls: Buf::new(),
                 })

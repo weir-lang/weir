@@ -136,9 +136,20 @@ The seams, for changing one part without the others:
 
 `weir check`, `build`, `run` and `test` keep what a check read and said, and what each module of an accepted program shows to the others (`tool/verdict.weir`; F-Verdicts in [state-machines.md](state-machines.md)).
 
-- **Nothing it read has changed**: what it said is said again. For `selfhost/weir.weir` that is 0.03 s of CPU, where a whole check takes 140.
-- **Texts have changed**: the modules that the change may matter to are judged in one run, the others stand by what they were judged to be. A body matters to its module and, where its `.iface` entry changes, to those that name the function; a signature, a type, a `const` or a handler's clause matters to every module that uses the file.
+- **What it read is as at one of the last 64 checks**: what that one said is said again. An edit undone is answered so. For `selfhost/weir.weir` that is 0.13 G instructions, where a whole check takes 298.
+- **Texts have changed**: the modules that the change may matter to are judged in one run, the others stand by what they were judged to be in the accepted check that differs least. That is 13 to 15 G for a private edit, 11 of them to read the declarations of 780 files.
 - **Anything else**, or something wrong outside the edited modules: the whole program is judged.
+
+Of a body, another module's check may read no more than this (`tool/edited.weir`):
+
+1. what is published of it: a `pub` function's entry, a handler's, a `drop`'s, as it was found to be and not as the `.iface` says, which may say more;
+2. all of it, where it is a `pub` handler's clause or a trait's provided method;
+3. all of it, where it is a private function's, handler's or `const`'s that one of these names, or a type, or another that is read so;
+4. the value of a `const` that runs it;
+5. whether a clause of it may never end;
+6. which items of std it names.
+
+So an edit of a private body is judged with its own module, unless 3 or 4 reach it. A signature, a type or an import matters to those that use the file.
 
 `WEIR_CHECK_CACHE=0` keeps and reads nothing. `WEIR_CHECK_CACHE=verify` judges the whole program beside each reuse and halts where they differ; a change to `check/` or `elab/` that makes one module's judgement ask something new of another has to come with it in `tool/exposed.weir` or `tool/edited.weir`, and that is how it is found.
 

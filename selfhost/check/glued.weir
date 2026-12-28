@@ -4,31 +4,73 @@ use std::buf::{Buf};
 use std::id::{BitSet};
 use std::map::{HashMap};
 use check::cx::{Cx};
+use check::cycles::{Edge, components};
 use check::decl::{Item};
 use check::row::{Follow, Unit_};
 use elab::name;
 use elab::name::{Name};
+use table::{count};
 
-// The items that each item names, but for `canon` declarations: one hands its handler values of its own
-// type arguments alone.
+// The glue that each item names, itself or by what that names, but by no `canon` declaration: one hands
+// its handler values of its own type arguments alone. Found once for the program: items that name each
+// other name the same.
 pub struct Glued {
-    to: Buf<Buf<u32>>,
     first: HashMap<Name, u32>,
+    // The group of each item, and of each group its glue, by the places among `glues`.
+    group: Buf<u32>,
+    of: Buf<BitSet<u32>>,
+    // The units that are glue of a struct that an item is.
+    glues: Buf<usize>,
 }
 
 impl Glued {
-    pub fn new(cx: &Cx) -> Glued with Alloc, Panic {
-        let (names, edges) = &cx.reads;
-        let to: Buf<Buf<u32>> = Buf::new();
+    pub fn new(cx: &Cx, f: &Follow) -> Glued with Alloc, Panic {
+        let (names, all) = &cx.reads;
         let first: HashMap<Name, u32> = HashMap::new();
+        let glues: Buf<usize> = Buf::new();
+        // Each item's own, where it has some.
+        let own: Buf<Option<u32>> = Buf::with_capacity(names.len());
         for &n in names, k in 0u32.. {
-            to.push(Buf::new());
-            if n != name::NONE {
+            let glue = if n == name::NONE {
+                None
+            } else {
                 first.get_or_insert(n, k);
-            }
+                if let Some(Item::Data(d)) = cx.item(n) { f.glue(d) } else { None }
+            };
+            own.push(
+                glue.map(|v| {
+                    glues.push(v);
+                    count(glues.len() -% 1)
+                }),
+            )
         };
-        for e in edges { if names[e.to] != name::NONE { to[e.from].push(e.to) } };
-        Glued { to, first }
+        let edges: Buf<Edge> = Buf::with_capacity(all.len());
+        for e in all { if names[e.to] != name::NONE { edges.push(*e) } };
+        let group = components(names.len(), &edges);
+        let of: Buf<BitSet<u32>> = Buf::new();
+        for &g in &group { while of.len() <= usize::from(g) { of.push(BitSet::new()) } };
+        // By group: one names those before it alone.
+        edges.sort_by_key(|e| group[e.from]);
+        let from = 0usize;
+        while from < edges.len() {
+            let g = group[edges[from].from];
+            let to = from;
+            let is: BitSet<u32> = BitSet::new();
+            while to < edges.len() && group[edges[to].from] == g {
+                let n = edges[to].to;
+                let at = usize::from(group[n]);
+                if group[n] != g {
+                    is.union_with(&of[at]);
+                };
+                if let Some(k) = own[n] {
+                    is.insert(k);
+                };
+                to += 1
+            };
+            of[g] = is;
+            from = to
+        };
+        Glued { first, group, of, glues }
     }
 
     // The glue of the structs that the item of unit `u` names. Glue itself ends no value of its own struct
@@ -41,17 +83,9 @@ impl Glued {
             Clause(h, _) | Finally(h) => cx.prog.handler(h).name,
             Other => return out,
         };
-        let met: BitSet<u32> = BitSet::new();
-        let left: Buf<u32> = Buf::new();
-        left.push(self.first.get(&n).copied() ?? return out);
-        while let Some(k) = left.pop() {
-            for &to in &self.to[k] {
-                if !met.insert(to) { continue };
-                left.push(to);
-                let Some(Item::Data(d)) = cx.item(cx.reads.0[to]) else { continue };
-                if let Some(v) = f.glue(d) { out.push(v) }
-            }
-        };
+        let k = self.first.get(&n).copied() ?? return out;
+        let at = usize::from(self.group[k]);
+        for g in &self.of[at] { out.push(self.glues[g]) };
         out
     }
 }

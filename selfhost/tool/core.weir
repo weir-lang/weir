@@ -1,6 +1,8 @@
 // `weir elaborate`: a program's Core W; and what is wrong with one, for every command that judges it
 // (tool/verdict.weir says when one does).
 use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
 use std::string::{String, ToBuf, eprintln};
 use ast::{ExternLink, Item};
 use diag::{Diagnostic, Json, Severity, refuses, render};
@@ -68,14 +70,26 @@ pub fn judged(l: &mut Loaded, lib: Bool) with Files, Toolchain, Alloc, Panic {
 fn unpublished(l: &mut Loaded, ms: &[Member]) with Files, Alloc, Panic {
     let Some(core) = &mut l.core else { return };
     let out: Buf<(String, String)> = Buf::new();
+    // The functions of each file.
+    let of: HashMap<u32, Buf<usize>> = HashMap::new();
+    for i in &core.items, k in 0usize.. {
+        let Item::Fn(d) = i else { continue };
+        if !d.public { continue };
+        if let Some(p) = core.places.get(d.line) {
+            of.get_or_insert_with(p.file, || Buf::new()).push(k)
+        }
+    };
     for m in ms {
+        let own = of.get(&m.file) ?? continue;
         let iface = iface_of(&m.path);
         let Ok(text) = read_text(&iface) else { continue };
-        let has = stated(&text);
-        for i in &core.items {
-            let Item::Fn(d) = i else { continue };
-            if !d.public || !core.places.get(d.line).is_some_and(|p| p.file == m.file) { continue };
-            if has.iter().any(|e| e.name.as_bytes() == d.name.as_bytes()) { continue };
+        let has: HashSet<Buf<u8>> = HashSet::new();
+        for e in &stated(&text) {
+            has.insert(e.name.clone());
+        };
+        for &k in own {
+            let Item::Fn(d) = &core.items[k] else { continue };
+            if has.contains_view(d.name.as_bytes()) { continue };
             out.push((d.name.clone(), String::from_utf8_lossy(&iface)))
         }
     };

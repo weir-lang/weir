@@ -43,7 +43,7 @@ use tool::toolchain::{Loaded, Reads as How, Toolchain, lacks, tell, unaccepted};
 use word::{first_word, is_name};
 
 // Another once what is kept, or how it is read, is.
-const FORMAT: Str = "verdict 3";
+const FORMAT: Str = "verdict 4";
 
 // How many bytes the files of all programs take in the cache.
 const MOST: u64 = 268_435_456;
@@ -644,6 +644,9 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
             if let Some(&lines) = found.get(&e.name.as_bytes()) { e.lines = lines.to_buf() }
         }
     };
+    for (n, v) in &was.known(|p| set.contains_view(p) || p == entry.as_bytes()) {
+        l.consts.insert(n.to_buf(), *v);
+    };
     // Of what the program had, the edited modules' too: one of theirs that is gone is found after.
     let heads::Unending { effects, .. } = was.unending(|_| false);
     let guessed = runs_on(&mut l, &effects);
@@ -688,8 +691,8 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
         }
     };
     let (library, _) = adds(&mut l, &mut to)?;
-    let std = to.unending(was, &was.std);
-    to.over(library, std);
+    to.over_that_of(was);
+    to.of_library(library);
     let is = to.done();
     if is.whole() != was.whole() { return other("the program has another part of std") };
     let own: BitSet<u32> = BitSet::new();
@@ -817,6 +820,7 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
             run: i.seen is Seen::Run | Seen::Tested,
             within: i.seen is Seen::Within | Seen::Tested,
             calls: i.calls,
+            value: l.consts.get(&i.name).copied(),
             names,
             impls,
         })
@@ -826,6 +830,14 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
     for i in 0..l.sources.count().wrap::<u32>() {
         let s = l.sources.at(i);
         if s.library { library.push_fmt(f"{s.name}\n") }
+    };
+    if let (true, Some(core)) = (whole, &l.core) {
+        for i in &core.items {
+            let ast::Item::Const(d) = i else { continue };
+            let Some(&v) = l.consts.get_view(d.name.as_bytes()) else { continue };
+            let at = core.places.get(d.line) ?? continue;
+            if l.sources.at(at.file).library { to.comes(d.name.as_bytes(), v) }
+        }
     };
     for c in &l.canons {
         if !c.unending { continue };

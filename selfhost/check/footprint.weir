@@ -458,6 +458,10 @@ fn function(cx: &Cx, n: Name) -> Option<Fn> with Panic {
     if let Some(Item::Fn(f)) = cx.item(n) { Some(cx.prog.fun(f)) } else { None }
 }
 
+fn numbered(cx: &Cx, n: Name) -> Option<usize> {
+    if let Some(Item::Fn(f)) = cx.item(n) { Some(usize::from(f.0)) } else { None }
+}
+
 // Whether what `h` is handed to may write through it, by the type it takes it as.
 fn is_taken(cx: &mut Cx, h: &Hand) -> Bool with Alloc, Panic {
     let ps: Buf<Span<Param>> = Buf::new();
@@ -505,51 +509,57 @@ fn is_in(w: Write, ms: &[Write]) -> Bool {
 
 // Adds to each function what those it hands its parameters on to write there, once all are read.
 pub fn spreads(cx: &mut Cx) with Alloc, Panic {
-    let hands = replace(&mut cx.hands, Buf::new());
-    // By hand, where the writes of the function it is to were when it was last gone over: one that learnt
-    // nothing since has nothing new for it.
-    let last: Buf<Option<(u32, u32)>> = Buf::new();
-    last.resize(hands.len(), None);
-    let news = !hands.is_empty();
+    // The hands of what may write more once another does, each with the function it is to and where the
+    // writes of that were when it was last gone over: one that learnt nothing since has nothing new.
+    let left: Buf<(Hand, usize, (u32, u32))> = Buf::new();
+    for h in &replace(&mut cx.hands, Buf::new()) {
+        // What std publishes is all of it.
+        if cx.prog.fns[h.by].entry.is_some() { continue };
+        // One that answers no `&mut` hands none on.
+        if let Some(f) = h.via.and_then(|n| numbered(cx, n)) {
+            if !takes(cx, cx.prog.fns[f].ret, !h.read) { continue }
+        };
+        let fun = if let Into::Code(n) = h.to { numbered(cx, n) } else { None };
+        // A function's parameter that is an `&mut` has a footprint; any other use of one is of all.
+        let own = fun.filter(|&f| {
+            let p = rows(&cx.prog.params, cx.prog.fns[f].params).get(usize::from(h.at));
+            p.is_some_and(|p| cx.ty(p.ty) is Ty::Borrow(Mutability::Mut, _))
+        });
+        if let Some(f) = own {
+            left.push((*h, f, (0, 0)));
+            continue
+        };
+        if fun.is_none() && h.lent || is_taken(cx, h) {
+            let more: Buf<Write> = Buf::new();
+            more.push(Write { param: h.param, field: h.field, whole: false });
+            let _ = adds(cx, h.by, &mut more);
+        }
+    };
+    let news = !left.is_empty();
     while news {
         news = false;
-        for h in &hands, was in &mut last {
-            let by = cx.prog.fns[h.by];
-            // What std publishes is all of it.
-            if by.entry.is_some() { continue };
-            // One that answers no `&mut` hands none on.
-            if let Some(f) = h.via.and_then(|n| function(cx, n)) {
-                if !takes(cx, f.ret, !h.read) { continue }
-            };
+        for (h, to, was) in &mut left {
+            let f = cx.prog.fns[*to].writes;
+            if replace(was, (f.at, f.len)) == (f.at, f.len) { continue };
             let more: Buf<Write> = Buf::new();
-            let fun = if let Into::Code(n) = h.to { function(cx, n) } else { None };
-            // A function's parameter that is an `&mut` has a footprint; any other use of one is of all.
-            let own = fun.filter(|f| {
-                let p = rows(&cx.prog.params, f.params).get(usize::from(h.at));
-                p.is_some_and(|p| cx.ty(p.ty) is Ty::Borrow(Mutability::Mut, _))
-            });
-            let now = if let Some(f) = own { (f.writes.at, f.writes.len) } else { (0, 0) };
-            if replace(was, Some(now)) == Some(now) { continue };
-            let writes = if let Some(f) = own {
-                rows(&cx.prog.writes, f.writes)
-            } else {
-                if fun.is_none() && h.lent || is_taken(cx, h) {
-                    more.push(Write { param: h.param, field: h.field, whole: false })
-                };
-                &[]
-            };
-            for w in writes {
+            for w in rows(&cx.prog.writes, f) {
                 if w.param != h.at { continue };
                 let field = if h.part || h.field.is_some() { h.field } else { w.field };
                 more.push(Write { param: h.param, field, whole: false, shape: w.shape })
             };
-            for i in 0..more.len() { more[i] = seen(cx, by.params, more[i]) };
-            more.retain(|w| !is_in(*w, rows(&cx.prog.writes, by.writes)));
-            if more.is_empty() { continue };
-            let all: Buf<Write> = Buf::from_slice(rows(&cx.prog.writes, by.writes));
-            all.append(&mut more);
-            cx.prog.fns[h.by].writes = put(&mut cx.prog.writes, &all);
-            news = true
+            news |= adds(cx, h.by, &mut more)
         }
     }
+}
+
+// Adds `more` to what function `by` writes; whether any of it is new.
+fn adds(cx: &mut Cx, by: usize, more: &mut Buf<Write>) -> Bool with Alloc, Panic {
+    let by_ = cx.prog.fns[by];
+    for i in 0..more.len() { more[i] = seen(cx, by_.params, more[i]) };
+    more.retain(|w| !is_in(*w, rows(&cx.prog.writes, by_.writes)));
+    if more.is_empty() { return false };
+    let all: Buf<Write> = Buf::from_slice(rows(&cx.prog.writes, by_.writes));
+    all.append(more);
+    cx.prog.fns[by].writes = put(&mut cx.prog.writes, &all);
+    true
 }
