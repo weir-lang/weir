@@ -6,10 +6,11 @@
 
 `make` runs anywhere the two `weir`s do. Of each program of tests/selfhost_native and of every Kth
 accept case it asks R, the reference, what a run ends in and traces, or, of a program with threads,
-every outcome `explore` finds; W, the self-hosted `weir`, compiles it for aarch64-linux with and
-without `-O`. `run` needs an aarch64 Linux and python3 alone. It runs a program without threads once,
-its report being the reference's, and one with threads N times, each ending in an outcome of
-`explore`'s: a fault of memory order shows there, and never under qemu on x86-64.
+every outcome `explore` finds; W, the self-hosted `weir`, compiles it for aarch64-linux without `-O`
+and with it, by its own backend and by clang. `run` needs an aarch64 Linux and python3 alone. It runs
+a program without threads once, its report being the reference's, and one with threads N times, each
+ending in an outcome of `explore`'s: a fault of memory order shows there, and never under qemu on
+x86-64.
 """
 import argparse
 import collections
@@ -79,10 +80,12 @@ def make(a):
         if want is None:
             return "no outcome", []
         made = []
-        for flags in ([], ["-O"]):
-            name = f"{n}{''.join(flags)}"
+        # By the backend for the machine, and with `-O` by LLVM's clang too, where there is one.
+        for flags, by in (([], "own"), (["-O"], "own"), (["-O"], "")):
+            name = f"{n}{''.join(flags)}{'' if by else '-llvm'}"
             cmd = [a.weir, "build", "--unchecked", "--target", "aarch64-linux", *flags, path]
-            r = subprocess.run([*cmd, "-o", f"{a.out}/{name}"], capture_output=True, timeout=300)
+            env = {**os.environ, "WEIR_BACKEND": by}
+            r = subprocess.run([*cmd, "-o", f"{a.out}/{name}"], capture_output=True, env=env, timeout=300)
             if r.returncode:
                 why = r.stderr.decode("utf8", "replace").strip()
                 if "nothing defines" in why:

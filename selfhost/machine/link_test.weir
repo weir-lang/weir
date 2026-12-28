@@ -5,7 +5,7 @@ use std::id::{BitSet};
 use std::rand::{Random, Xoshiro, XoshiroRandom, below, coin, index};
 use std::string::{String};
 use std::test::{assert, assert_eq};
-use std::wire::{put_u64_le};
+use std::wire::{put_u32_le, put_u64_le};
 use machine::build::{linked};
 use machine::link::{Input};
 use machine::target::{Target};
@@ -280,12 +280,74 @@ fn apart(p: &Program, at: &[Option<i64>], section: Section, lo: i64, hi: i64) wi
     for k in 1..all.len() { assert(all[k - 1].1 <= all[k].0, "each has its own") }
 }
 
+// `b`, an object, with `more` empty parts before its own, too many for the file's header and for the
+// rows of its symbols: each says so and the number is elsewhere.
+fn spread(b: &[u8], more: usize) -> Buf<u8> with Alloc, Panic {
+    let half = |at: usize| usize::from(load_le::<u16>(b, at));
+    let (table, count, names) = (word(b, 40), half(60), half(62));
+    let out = b[..table].to_buf();
+    let rows = b[table..table + 64 * count].to_buf();
+    let sections: Buf<u8> = Buf::new();
+    let last: Buf<u8> = Buf::new();
+    for n in 0..count {
+        let row = &mut rows[64 * n..64 * n + 64];
+        let (sort, link) = (load_le::<u32>(row, 4), load_le::<u32>(row, 40));
+        if link != 0 { store_le(row, 40, link + more.wrap::<u32>()) };
+        // The part that relocations are of.
+        if sort == 4 { store_le(row, 44, load_le::<u32>(row, 44) + more.wrap::<u32>()) };
+        if sort != 2 { continue };
+        let at = word(row, 24);
+        for k in 0..word(row, 32) / 24 {
+            let row = at + 24 * k + 6;
+            let was = usize::from(load_le::<u16>(&out, row));
+            let is = 0 < was && was < 0xFF00;
+            if is { store_le(&mut out[..], row, 0xFFFFu16) };
+            put_u32_le(&mut sections, if is { (was + more).wrap::<u32>() } else { 0 })
+        };
+        put_u32_le(&mut last, 0);
+        put_u32_le(&mut last, 18);
+        put_u64_le(&mut last, 0);
+        put_u64_le(&mut last, 0);
+        put_u64_le(&mut last, u64::from(out.len()));
+        put_u64_le(&mut last, u64::from(sections.len()));
+        put_u32_le(&mut last, (n + more).wrap::<u32>());
+        put_u32_le(&mut last, 0);
+        put_u64_le(&mut last, 4);
+        put_u64_le(&mut last, 4)
+    };
+    out.extend_from_slice(&sections);
+    out.resize(out.len().next_multiple_of(8), 0);
+    let at = out.len();
+    store_le(&mut rows[..], 32, u64::from(count + more + 1));
+    store_le(&mut rows[..], 40, (names + more).wrap::<u32>());
+    out.extend_from_slice(&rows[..64]);
+    for _ in 0..more {
+        let row = [0u8; 64];
+        // Bytes of the program, as a function that is called by nobody has.
+        store_le(&mut row[..], 4, 1u32);
+        store_le(&mut row[..], 8, 2u64);
+        out.extend_from_slice(&row)
+    };
+    out.extend_from_slice(&rows[64..]);
+    out.extend_from_slice(&last);
+    store_le(&mut out[..], 40, u64::from(at));
+    store_le(&mut out[..], 60, 0u16);
+    store_le(&mut out[..], 62, 0xFFFFu16);
+    out
+}
+
 #[test]
 fn every_address_is_that_of_its_symbol() with Alloc {alloc: tail}, Panic {
     with XoshiroRandom(Xoshiro::seed(1));
-    for _ in 0..200 {
+    // The last are of more parts than 16 bits number, and of as many as they just do not.
+    for n in 0usize..206 {
         let p = drawn();
-        let i = match made(&files(&mut p)) {
+        let all = files(&mut p);
+        if 200 <= n {
+            let more = [66_000, 65_270, 65_280, 65_522, 65_535, 131_072][n - 200];
+            for b in &mut all { *b = spread(b, more) }
+        };
+        let i = match made(&all) {
             Ok(b) => Image::read(b),
             Err(_) => Panic.panic("it links"),
         };
@@ -374,6 +436,53 @@ fn a_name_defined_twice_or_never_is_said() with Alloc {alloc: tail}, Panic {
     ] { assert_eq(link(start("one"), object(name, needs)), String::from_str(said)) };
     // What nothing asks for may lack what it asks for.
     assert_eq(link(start("main"), object("one", "two")), String::from_str("it links"))
+}
+
+// What the linker does not know of an object it says, and does not take it for nothing.
+#[test]
+fn what_is_unknown_is_said() with Alloc {alloc: tail}, Panic {
+    let o = Object::new(FORMAT);
+    for name in ["main", "weir_rt_start"] {
+        let s = o.declare(&name, true);
+        o.define(s, Section::Text, &[0; 16], 16)
+    };
+    let b = relocatable(&o);
+    let rows = |b: &[u8], sort: u32| {
+        let table = word(b, 40);
+        let n = (1usize..10).iter().find(|n| load_le::<u32>(b, table + 64 * *n + 4) == sort);
+        table + 64 * n.expect("a part of the sort")
+    };
+    let said = |b: Buf<u8>| {
+        let all: Buf<Buf<u8>> = Buf::new();
+        all.push(b);
+        match made(&all) {
+            Ok(_) => String::from_str("it links"),
+            Err(why) => why,
+        }
+    };
+    // The last symbol is of a processor's own section, then of one elsewhere that no part tells.
+    for (section, why) in [
+        (0xFF02u16, "an object: `weir_rt_start` is in the unknown section 65282"),
+        (0xFFFFu16, "an object: `weir_rt_start` is in the unknown section 65535"),
+        (99u16, "an object: `weir_rt_start` is in the unknown section 99"),
+    ] {
+        let c = b.clone();
+        let row = rows(&c, 2);
+        let end = word(&c, row + 24) + word(&c, row + 32);
+        store_le(&mut c[..], end - 18, section);
+        assert_eq(said(c), String::from_str(why))
+    };
+    // Its relocations are of a form that is not read, then one of its parts of a type nobody knows.
+    for (sort, to, why) in [
+        (4u32, 9u32, "an object: the section `.rela.text` is of the unknown type 9"),
+        (4u32, 0x4000_0014u32, "an object: the section `.rela.text` is of the unknown type 1073741844"),
+        (1u32, 77u32, "an object: the section `.text` is of the unknown type 77"),
+    ] {
+        let c = b.clone();
+        let row = rows(&c, sort);
+        store_le(&mut c[..], row + 4, to);
+        assert_eq(said(c), String::from_str(why))
+    }
 }
 
 // Functions that call each other in rings, and one text by two names: those that do the same are one.

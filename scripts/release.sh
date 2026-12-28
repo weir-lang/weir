@@ -31,7 +31,7 @@ machine() { # machine <name> <program>
 }
 names=
 version=$("$out/seed/weir" --version | cut -d' ' -f2)
-WEIR_ROOT=$PWD "$weir2" build --unchecked -O --target aarch64-linux selfhost/weir.weir -o "$out/seed/arm" 2>/dev/null
+WEIR_ROOT=$PWD WEIR_BACKEND=own "$weir2" build --unchecked -O --target aarch64-linux selfhost/weir.weir -o "$out/seed/arm" 2>/dev/null
 machine x86_64 "$weir2"
 machine aarch64 "$out/seed/arm"
 (cd "$out" && sha256sum $names >SHA256SUMS && cat SHA256SUMS)

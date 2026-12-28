@@ -330,7 +330,7 @@ usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--format human|short] <file.w|file.weir>
 ```
 
-Checks the program and compiles it, inside the native slice, to a native binary through clang. The `weir` written in Weir makes it without clang, on Linux, but for `--remarks` and `--tsan`: what each flag does there is in docs/selfhosting.md "What `weir build` makes".
+Checks the program and compiles it, inside the native slice, to a native binary through clang. The `weir` written in Weir, on Linux, does so above `-O0`, and needs no clang at `-O0`. Where it finds none it optimises by its own backend, whose program may be slower, and a line on stderr says so. What each flag does there is in docs/selfhosting.md "What `weir build` makes".
 
 | Option | Effect |
 |---|---|
@@ -886,6 +886,7 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | `WEIR_DEVICE=sim` | `weir run`, `weir explore`, `weir test`, a native binary | the simulated world instead of the host (below) |
 | `WEIR_DEVICE=uring`, `epoll` or `kqueue` | a native binary | select a real device explicitly. Linux defaults to io_uring with an epoll fallback; macOS uses kqueue. A backend from another OS is refused. |
 | `WEIR_CLANG` | `weir build`, `weir bind`, `weir test --native` | clang executable (default `clang` on `PATH`). Native builds require LLVM 23.1 or newer. |
+| `WEIR_BACKEND=own` | the self-hosted `weir build` | above `-O0`, its own optimiser and assembler make the program, whether there is a clang or not, and nothing is said of it (selfhosting.md); unset or empty, clang does where there is one; any other value fails every build with exit 7. `--remarks` and `--tsan` are clang's all the same |
 | `SDKROOT` | native builds on macOS | path to the macOS SDK (default: `xcrun`'s). |
 | `MACOSX_DEPLOYMENT_TARGET` | native builds on macOS | oldest macOS release targeted, as `major[.minor[.patch]]`. An invalid value or one below 13.0 fails the build with exit 7. |
 | `WEIR_CPU` | `weir run`, `weir explore`, `weir test`, a native binary | the features the root's `Cpu` answers present (systems.md §18.4): `all` (the default when unset), `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas, each bringing those it includes (`avx2` brings `sse42`, `avx512` both); read once, so every path of a run takes one branch of a feature test, and a feature handler installed outside the set halts `the CPU lacks `Avx2``; any other name exits 2 before the run; a native binary masks its CPU's with it (`weir build`) |
@@ -973,7 +974,7 @@ exit 9 4211.
 | `just install-self [dir]` | the `weir` written in Weir, one file, into `~/.local/bin` or `dir`; `just bootstrap` first where the last is older than its sources |
 | `just release-self`, `scripts/release.sh <weir> [dir]` | the self-hosted `weir` for Linux on x86-64 and aarch64, each in a `.tar.gz`, and SHA256SUMS, in target/release-weir; the same commit gives the same bytes; refuses a tree with changes |
 | `scripts/seed.sh <weir> [dir]` | this tree's self-hosted `weir` from an earlier one, with a POSIX shell alone; `SEED_CHECK=0` leaves out its check of its own source |
-| `scripts/arm64.py make --weir <self> --oracle <weir> --out <dir> [--sample K]`, `run <dir> [--under <qemu>] [--times N]` | the A64 backend and runtime: `make` compiles tests/selfhost_native and every Kth accept case for aarch64 Linux, with and without `-O`, beside the interpreter's outcomes; `run`, on such a machine, holds each to them, a program with threads N times to the outcomes `weir explore` finds. CI runs both |
+| `scripts/arm64.py make --weir <self> --oracle <weir> --out <dir> [--sample K]`, `run <dir> [--under <qemu>] [--times N]` | the A64 backend and runtime: `make` compiles tests/selfhost_native and every Kth accept case for aarch64 Linux, without `-O` and with it, by the backend and by clang, beside the interpreter's outcomes; `run`, on such a machine, holds each to them, a program with threads N times to the outcomes `weir explore` finds. CI runs both |
 | `just lint` | `cargo fmt --check`, clippy and `just harness lint` |
 | `just by=self quick\|rebless\|lint\|selfhost-build` | the recipe by `target/selfhost/weir` with no cargo and no clang (`WEIR_BY=self` for a shell; `scripts/by_self.sh`, whose `$WEIR` names another); the last lines name what still needs the Rust crate and was not done |
 | `just unicode [--write]` | whether the tables of std/unicode.weir, std/debug.weir, std/ucd.weir and std/width.weir, and the programs of tests/std that ask them at their edges, are what tests/unicode/ucd/ gives (selfhost/unicode.weir, by any `weir`, in seconds); `--write` makes them so. A new version of Unicode: its files as tests/unicode/ucd/README.md says, then `--write`, then `weir interface --bless` for each module whose `pub` items changed |

@@ -1,0 +1,42 @@
+# The IR says `noalias` of a borrow that nothing else reaches while the call runs: that of a function
+# and of a clause that answers in place. A clause that suspends runs what performed it, by `resume`,
+# before it is over, and that uses the place again: nothing is said there. No program is known that
+# LLVM makes wrong from the false word, so it is read here. Nor is a field said to be aligned to more
+# than its place in the struct is.
+-- file p.weir
+use std::string::{println};
+
+effect Tail { tail fn bump(m: &mut Int) -> Int; }
+handler T() for Tail { tail fn bump(m) { *m = *m +% 1; 2 } }
+
+effect Once { once fn ask(m: &mut Int) -> Int; }
+handler O() for Once -> Int with Alloc { once fn ask(m) cont k { *m = 7; let r = resume k(2); r +% 1 } }
+
+struct Four: copy { w: u8, x: u8, y: u8, z: u8 }
+struct Q: copy { a: u8, b: Four, c: u64 }
+
+#[inline(never)]
+fn small(x: u8) -> Q { Q { a: x, b: Four { w: x, x: 1, y: 2, z: 3 }, c: 9 } }
+
+fn plain(m: &mut Int) { *m = 3 }
+
+fn main() with Alloc, Stdout {
+    let t = 1;
+    plain(&mut t);
+    let a = with T() { bump(&mut t) };
+    let b = with O() { let u = t; let r = ask(&mut u); u *% 10 +% r };
+    let v = small(5);
+    println(f"{a} {b} {v.a} {v.b.z} {v.c}")
+}
+-- file go.sh
+"$WEIR" build --emit-llvm -o p.ll p.weir
+for f in plain bump ask; do echo "$f $(grep "^define.*; $f\$" p.ll | grep -c noalias)"; done
+sed -n '/^define.*; small$/,/^}/p' p.ll | grep -o 'back.v.* = load.*' | sed 's/ptr .*, //'
+-- run bash go.sh
+-- out
+plain 1
+bump 1
+ask 0
+back.v0 = load i8, align 8
+back.v1 = load i32, align 1
+back.v2 = load i64, align 8
