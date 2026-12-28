@@ -900,13 +900,55 @@ fn carries(cx: &mut Cx, f: &Follow, s: &Nodes, lo: usize, hi: usize) -> Buf<(Hol
                 let t = cx.here.trace.val(v).0;
                 typed(cx, t, &mut out)
             },
-            Calls(k) => if let Callee::Unseen(l) = cx.here.trace.calls[k].what {
-                if let Some(p) = callback(cx, s, l) { out.add(Hold::Throws(p)) }
+            Calls(k) => match cx.here.trace.calls[k].what {
+                Callee::Unseen(l) => if let Some(p) = callback(cx, s, l) {
+                    out.add(Hold::Throws(p))
+                },
+                Callee::Fn(_) | Callee::Op(_, _) => for &t in &raised(cx, f, k, (lo, hi)) {
+                    typed(cx, t, &mut out)
+                },
+                _ => (),
             },
             _ => (),
         }
     };
     out.done()
+}
+
+// The types of what the `raise` ops that call `k` may perform hand their clauses, which are of `with`s
+// around the rows of `at`.
+fn raised(cx: &mut Cx, f: &Follow, k: u32, at: (usize, usize)) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    let c = cx.here.trace.calls[k];
+    let (given, only) = match c.what {
+        Callee::Op(i, op) => {
+            let one: Buf<InstId> = Buf::new();
+            one.push(i);
+            (one, Some(op))
+        },
+        _ => (Buf::from_slice(rows(&cx.here.trace.deps, c.caps)), None),
+    };
+    let caps = f.caps_of(cx, cx.here.row);
+    for &i in &given {
+        let of = cx.here.trace.insts[i.0].of ?? continue;
+        let inside = (at.0..at.1).iter().any(
+            |r| if let Act::Installs(j, _) = cx.here.trace.rows[r].act { i == j } else { false },
+        );
+        if inside { continue };
+        let b = by_of(cx, i);
+        let to = cx.prog.inst(&cx.types, cx.prog.effect(of.effect).tparams, of.args);
+        for &e in &Buf::from_slice(rows(&cx.prog.effect_ids, cx.prog.effect(of.effect).includes)) {
+            for o in &Buf::from_slice(rows(&cx.prog.ops, cx.prog.effect(e).ops)) {
+                if only.is_some_and(|n| n != o.name) { continue };
+                if !((f.kind_of(cx, caps, b, o.name) ?? o.kind) is Kind::Raise) { continue };
+                for j in 0..o.params.count() {
+                    let t = rows(&cx.prog.params, o.params)[j].ty;
+                    out.push(cx.types.at(t, &to))
+                }
+            }
+        }
+    };
+    out
 }
 
 // The type of what the `with` of `c`, in unit `u`, answers, if it stays on its thread.
