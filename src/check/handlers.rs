@@ -970,6 +970,10 @@ impl<'p> Checker<'p> {
         if !ok {
             return none();
         }
+        if !self.idx.is_canon_bound(handler) {
+            let at: Vec<Ty> = targs.iter().map(|(t, _)| t.clone()).collect();
+            self.lent_in_result(h, &at, span);
+        }
         // R-FrameAlloc clauses 6 and 8: the frames the handler's clauses nest are chunks of its
         // first Δ_inst `Alloc`, taken where no A edge is charged.
         let frames = self.idx.handler_frames(h).taken();

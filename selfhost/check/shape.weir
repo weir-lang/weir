@@ -16,6 +16,7 @@ use check::into;
 use check::kind::{parts_of};
 use check::lent::{Run};
 use check::loan;
+use check::nodes::{is_given_whole};
 use check::origin::{Act, Callee, Called, NONE, ValId, is_local, is_written, lent_place};
 use check::path::{Place, SELF, Step, is_inline};
 use check::report::{Checking, Report, Rule, told};
@@ -840,7 +841,7 @@ fn is_declared(cx: &Cx) -> Bool with Panic {
 }
 
 // Whether who receives a value that points into a shape of `d` knows to end it where that changes.
-fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool with Panic {
+fn is_tied(cx: &mut Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool with Alloc, Panic {
     match r.u.web.what(d) {
         // What a closure is lent or captures is told where it is called; that a value outlives a local is
         // told of as it is (R-Escape).
@@ -851,8 +852,11 @@ fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool wit
             let s = r.u.stands[k];
             if s.of == SELF || how is Leaving::Abort { return false };
             let i = param_at(cx, s.of);
-            // One that says nothing has what lies behind a shared borrow, which the perform freezes.
-            let l = l ?? return !s.first;
+            // One that says nothing has what lies behind a shared borrow, which the perform freezes, and
+            // what it was given whole, whose loans the perform's result holds.
+            let l = l ?? {
+                return !s.first || is_given_whole(cx, i) && !cx.has_mut(cx.local_of(s.of).ty)
+            };
             // Of what the result is declared not to borrow it is told as that (R-Escape clause 12).
             i >= 64 || (l.whole | l.inner) >> i & 1 != 0 || how is Leaving::Value && is_declared(cx)
         },

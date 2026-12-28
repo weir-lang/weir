@@ -1911,7 +1911,7 @@ impl<'p> Checker<'p> {
     /// whose bound writes an argument as a borrow (`F: Fn(&mut T) -> B`) was lent storage of the
     /// clause's or of the state. So `b` may not be at a type whose borrows may point into what
     /// is lent.
-    fn lent_in_result(&mut self, h: &HandlerDecl, targs: &[Ty], at: Span) {
+    pub(super) fn lent_in_result(&mut self, h: &HandlerDecl, targs: &[Ty], at: Span) {
         let sub = subst_for(&h.tparams, targs);
         if sub.is_empty() || sub.iter().any(|(_, t)| has_error(t)) {
             return;
@@ -1978,7 +1978,7 @@ impl<'p> Checker<'p> {
                     continue;
                 };
                 let msg = format!(
-                    "this `{}` answers a `{to}`, which may borrow the `{lent}` it lends what `{e}` serves, and that is good for one call only; answer a value that borrows nothing of it (a copy: `x.id`, `*x`), or write a `for` loop",
+                    "this `{}` answers a `{to}`, which may borrow the `{lent}` it lends its `{e}` for one call only; have that answer a value that borrows nothing of it (a copy: `x.id`, `*x`), or write a `for` loop",
                     h.effect
                 );
                 self.err(Rule::HandOut, at, msg);

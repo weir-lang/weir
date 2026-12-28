@@ -1,0 +1,71 @@
+// surface-only A-closure-borrows-into-what-it-is-given ✅ a closure passed for an `Fn` bound answers a borrow into what a borrow it is given lends, as it may answer that borrow itself: a field, an element, a view, a payload, two of them, through `map`, `filter_map`, `flat_map`, `find_map`, `max_by_key` and a generic function of the program's, `&` and `&mut` (R-HandOut clause 7, decision 16986)
+//~ OUTCOME value 921
+use std::buf::{Buf};
+
+struct Item {
+    id: usize,
+    name: Buf<u8>,
+}
+
+enum Shape {
+    Named(Buf<u8>),
+    Bare(usize),
+}
+
+fn apply<A, R, F: Fn(A) -> R>(a: A, f: F) -> R with F::E {
+    f(a)
+}
+
+fn names(a: &Buf<Item>) -> Buf<&Buf<u8>> with Alloc {
+    a.iter().map(|x| &x.name).collect()
+}
+
+fn reads(a: &Buf<Item>) -> usize with Alloc, Panic {
+    let ids: Buf<&usize> = a.iter().map(|x| &x.id).collect();
+    let n = *ids[0] + *ids[1];
+    n += names(a).iter().map(|x| x.len()).sum();
+    let firsts: Buf<&u8> = a.iter().map(|x| &x.name[0]).collect();
+    n += usize::from(*firsts[1]);
+    let tails: Buf<&[u8]> = a.iter().map(|x| &x.name[1..]).collect();
+    n += usize::from(tails[1][0]);
+    let pairs: Buf<(&usize, usize)> = a.iter().map(|x| (&x.id, x.name.len())).collect();
+    n += *pairs[1].0 + pairs[0].1;
+    let big: Buf<&usize> = a.iter().filter_map(
+        |x| if x.id > 3 { Some(&x.id) } else { None },
+    ).collect();
+    n += *big[0];
+    for b in a.iter().flat_map(|x| x.name.iter()) { n += usize::from(*b) };
+    let found = a.iter().find_map(|x| if x.id > 3 { Some(&x.name) } else { None });
+    n += match found {
+        Some(s) => s.len(),
+        None => 0,
+    };
+    let most = a.iter().map(|x| &x.id).max_by_key(|x| **x);
+    n += match most {
+        Some(m) => *m,
+        None => 0,
+    };
+    let shapes = [Shape::Named(Buf::from_slice(b"xyz")), Shape::Bare(1)];
+    let named = shapes.iter().filter_map(
+        |s| match s {
+            Named(b) => Some(b),
+            Bare(_) => None,
+        },
+    );
+    n += named.map(|b| b.len()).sum();
+    n += *apply(&a[1], |x| &x.id);
+    n
+}
+
+fn main() -> usize with Alloc, Panic {
+    let a: Buf<Item> = Buf::new();
+    a.push(Item { id: 3, name: Buf::from_slice(b"abc") });
+    a.push(Item { id: 40, name: Buf::from_slice(b"de") });
+    let n = reads(&a);
+    {
+        let id = apply(&mut a[0], |x| &mut x.id);
+        *id = 5
+    };
+    a[0].name.push(b'!');
+    n + a[0].id + a[0].name.len()
+}
