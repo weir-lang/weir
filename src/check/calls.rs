@@ -1670,11 +1670,7 @@ impl<'p> Checker<'p> {
     fn args_deps(&mut self, ctx: &Ctx, flow: &Flow, (out, args): (&Args, &[Expr]), span: Span) {
         for (i, ((t, o), a)) in out.tys.iter().zip(&out.origins).zip(args).enumerate() {
             let who = ctx.arg_name(a, i + 1, span);
-            let n = self.diags.len();
             self.value_deps(ctx, flow, (t, o), &who, span);
-            if self.diags.len() > n {
-                self.self_reborrow_note(ctx, flow, o, n);
-            }
             if let Some(Some(AtLiteral {
                 copies: Some((_, c)),
                 ..
@@ -1684,30 +1680,6 @@ impl<'p> Checker<'p> {
                 self.value_deps(ctx, flow, (t, c), &who, span);
             }
         }
-    }
-
-    /// What to write where an argument was refused for reaching a local holding a borrow taken
-    /// through its own `&mut` (R-Escape clause 4, decision 13430): diagnostic `d` gains a note
-    /// at the store that made it so.
-    fn self_reborrow_note(&mut self, ctx: &Ctx, flow: &Flow, o: &BTreeSet<usize>, d: usize) {
-        let selfish = (flow.reach(o).into_iter()).find_map(|h| {
-            let l = &ctx.locals[h];
-            let named = matches!(l.kind, LocalKind::Var(_)) && self.has_mut_borrow(l.ty());
-            named
-                .then(|| flow.self_store(h))
-                .flatten()
-                .map(|at| (h, at))
-        });
-        let Some((h, at)) = selfish else { return };
-        let x = ctx.locals[h].label();
-        let msg = format!(
-            "this stores into `{x}` a borrow taken through `{x}`'s own `&mut`, so `{x}` cannot be handed on whole while it holds it: read the borrow before, or store a borrow of storage outside `{x}`"
-        );
-        self.diags[d].notes.push(Note {
-            span: at,
-            msg,
-            surface: None,
-        });
     }
 
     /// The type a callee handed argument `a`, of type `t`, changes the shapes of alone
@@ -3047,8 +3019,7 @@ impl<'p> Checker<'p> {
             if flow.facts.is_unstable(factstate::Term::Local(id)) {
                 iflow.facts.unsettle(factstate::Term::Local(nid));
             }
-            // And where a store made it borrow a capture, so one a store made depend on itself
-            // does in the body too (`Flow::self_store`), and the body's own mark below does not.
+            // And where a store made it borrow a capture, which the body's reports name.
             for (&(_, o), &s) in flow.stores.range((id, 0)..=(id, usize::MAX)) {
                 if let Some(o) = cap.inner(o) {
                     iflow.stores.insert((nid, o), s);

@@ -632,11 +632,16 @@ impl Checker<'_> {
                 })
                 .collect()
         };
-        // Of the locals a value depends on, it reaches those a loan held on the way lends.
+        // Of the locals a value depends on, it reaches those a loan held on the way lends, one
+        // another there was taken through being that one's origin alone (`q = &mut *(*x).r`
+        // reaches no `*x`).
         let behind = |from: BTreeSet<usize>| {
             let mut reached = self.mut_reach(ctx, flow, from.clone(), Grain::Nodes);
             let lent: BTreeSet<usize> = (reached.iter())
-                .flat_map(|&x| taken(flow.origins(x)))
+                .flat_map(|&x| {
+                    let own = Vec::from_iter(taken(flow.origins(x)));
+                    ctx.top_loans(&own).collect::<Vec<usize>>()
+                })
                 .flat_map(|l| loans[&l].base.iter().chain(&loans[&l].behind))
                 .copied()
                 .collect();
@@ -710,7 +715,7 @@ impl Checker<'_> {
             })
         };
         let met: BTreeMap<usize, usize> = (gained.iter())
-            .filter(|x| loans[x].excl)
+            .filter(|x| loans[x].excl && loans[x].base.iter().any(writes))
             .filter_map(|x| Some((*x, meets(x)?)))
             .collect();
         let note = |span, msg: &str| Note {

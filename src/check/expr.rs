@@ -2120,8 +2120,7 @@ impl<'p> Checker<'p> {
         let gains = elided_gains.iter().filter(|&&(h, x)| h < n0 && x < n0);
         next.elided_gains.extend(gains);
         // Where a pair first arose: the entry's sites stand. The next iteration reads the pairs:
-        // what a store made depend on itself (`Flow::self_store`), and what it left in storage
-        // that outlives the code (`Checker::borrowers`).
+        // what a store left in storage that outlives the code (`Checker::borrowers`).
         for (&(h, x), &at) in stores.iter().filter(|&(&(h, x), _)| h < n0 && x < n0) {
             next.stores.entry((h, x)).or_insert_with(|| {
                 grew = true;
