@@ -1,0 +1,89 @@
+# A program does the same however many functions are compiled beside one another, and on however many
+# threads: a function's code is made of what it is, not of what the thread met before it.
+-- file inner.weir
+use std::string::{println};
+
+effect Log {
+    fn log(n: Int);
+}
+
+handler Says(mut last: Int, name: Str) for Log with Stdout {
+    fn log(n) {
+        self.last = n;
+        println(f"{self.name} {n}")
+    }
+}
+
+struct Loud {
+    n: Int,
+} drop with Log {
+    log(self.n)
+}
+
+struct Three: copy {
+    a: Int,
+    b: Int,
+    c: Int,
+}
+
+#[inline(never)]
+fn first(n: Int) with Log {
+    let _loud = Loud { n };
+}
+
+// Its result goes where the first parameter says, so the outer handler's word is its second, as the word
+// of any handler is in the glue of `Loud`, compiled before for `first`.
+#[inline(never)]
+fn second(n: Int) -> Three with Log, Stdout {
+    {
+        with Says(0, "inner");
+        let _loud = Loud { n };
+    };
+    log(n);
+    Three { a: n, b: n, c: n }
+}
+
+#[inline(never)]
+fn later(n: Int) -> Three with Log, Stdout {
+    second(n)
+}
+
+fn main() with Stdout {
+    with Says(0, "outer");
+    first(1);
+    println(f"{later(2).b}")
+}
+-- run weir build -O inner.weir -o inner
+-- run ./inner
+-- out
+outer 1
+inner 2
+outer 2
+2
+-- copy tests/selfhost_tool/crowd.sh crowd.sh
+-- file go.sh
+# On one cpu, and on those there are; nothing kept of the first. With line tables too, and on x86-64 with
+# more instructions.
+export WEIR_CHECK_CACHE=0
+one=$(taskset -cp $$ | sed 's/.*: //; s/[,-].*//')
+sh crowd.sh > crowd.weir
+more=
+[ $(uname -m) = x86_64 ] && more='--target-cpu x86-64-v3'
+taskset -c $one "$WEIR" build -O crowd.weir -o one
+"$WEIR" build -O crowd.weir -o all
+./all
+cmp one all
+taskset -c $one "$WEIR" build -O -g $more crowd.weir -o one
+"$WEIR" build -O -g $more crowd.weir -o all
+cmp one all
+-- run sh go.sh
+-- out
+left 1
+right 1
+left 1
+left 9
+left 2
+right 2
+left 2
+left 9
+1159468130

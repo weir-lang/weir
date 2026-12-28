@@ -80,6 +80,10 @@ The gate ran at abc1234.
 ### Rules that bit
 
 - Rule 41: a brief's claim was not run first.
+
+### Warts met
+
+- *`Buf` has no plain way to push a linear value*: each caller writes its own.
 EOF
 cat >proposed-decisions-Bad.md <<'EOF'
 # Proposed records for Bad
@@ -124,6 +128,7 @@ want=(
   "proposed-decisions-Bad.md:9: decision 320: the title names no \`(files; cases)\`"
   "\`## For the integrator\` has no \`### Known issues\`"
   "\`## For the integrator\` has no \`### Rules that bit\`"
+  "\`## For the integrator\` has no \`### Warts met\`"
   "proposed-decisions-Bad.md:16: a backlog item starts"
   "records check: "
 )
@@ -138,7 +143,7 @@ out=$(rec fold --round L2 --dry-run proposed-decisions-Good.md)
 grep -qxF '+311. *A wrapped entry (d.rs; A-d).*' <<<"$out" || fail "dry run diff: $out"
 [ -z "$(git status --porcelain)" ] || fail "the dry run wrote: $(git status --porcelain)"
 out=$(rec fold --round L2 proposed-decisions-Good.md) || fail "fold: $out"
-grep -qxF "records fold: 2 decision(s): 310, 311; 2 backlog item(s) in L2; 4 inbox line(s)" <<<"$out" || fail "fold summary: $out"
+grep -qxF "records fold: 2 decision(s): 310, 311; 2 backlog item(s) in L2; 5 inbox line(s)" <<<"$out" || fail "fold summary: $out"
 [ "$(git status --porcelain | sort | tr '\n' ' ')" = " M docs/backlog.md  M docs/decisions.md ?? records-inbox-L2.md " ] \
   || fail "fold touched: $(git status --porcelain)"
 python3 - <<'EOF' || fail "the folded log"
@@ -179,6 +184,7 @@ inbox = open("records-inbox-L2.md").read()
 for line in ["## Known issues\n\n- (stream Good) `r.ok()` on a `Result` holding a `String` is refused.",
              "## Facts dug for\n\n- (stream Good) The std `.iface` files",
              "## Rules that bit\n\n- (stream Good) Rule 41: a brief's claim was not run first.",
+             "## Warts met\n\n- (stream Good) *`Buf` has no plain way to push a linear value*",
              "## Other notes\n\n- (stream Good) The gate ran at abc1234."]:
     assert line in inbox, inbox
 EOF

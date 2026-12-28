@@ -33,6 +33,7 @@ use check::report;
 use check::report::{Checking, Found, Kept, Noticed, Quiet, Report, Rule, unsaid};
 use check::row;
 use check::row::{Follow, Unit_};
+use check::nodes;
 use check::served;
 use check::served::{Serving};
 use check::say_bound::{because};
@@ -978,7 +979,27 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             if !again::runs(cx, r, s, at) { r.u.now = Path::new() }
         },
         Over(v) => r.drops(v),
-        Flees(_) => gains(cx, r),
+        Act::Given(i, j) => {
+            let (own, of) = (r.dep(What::State(i.0)), r.state(cx, j));
+            let hs = r.u.of(of);
+            r.u.put(own, hs)
+        },
+        Act::Returns(i, j) => {
+            let (own, of) = (r.dep(What::State(i.0)), r.state(cx, j));
+            let hs = r.u.of(own);
+            r.u.add(of, &hs);
+            // What the fields of one installed here lead to is not told apart.
+            if nodes::is_installed(cx, j) {
+                let d = r.dep(What::Inst(j.0));
+                hs.retain(|h| h.of != d);
+                r.u.add(d, &hs)
+            }
+        },
+        Flees(k) => {
+            gains(cx, r);
+            // What it stored where the caller's borrows lead is there past the abort.
+            if cx.here.trace.unwinds[k].takes && !cx.here.trace.in_body(at) { stays(cx, r, ends) }
+        },
         Panics(i) => entering::panics(cx, r, i, ends),
         Installs(i, vs) => handing::installs(cx, r, i, vs, ends),
         Finishes(i) => handing::finishes(cx, r, i, ends),
@@ -1000,6 +1021,10 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             // An owner that the `with` answers was handed there.
             if out != NONE && r.u.pointing.carries(cx, cx.here.trace.val(out).0) {
                 r.is_backed(made(out), SELF)
+            };
+            // What it borrows no loan here is of, and a closure finds it around itself.
+            if out != NONE && cx.borrows(cx.here.trace.val(out).0) {
+                r.u.holds(r.dep(made(out)), r.dep(What::Captured))
             }
         },
         Cancels(_) => entering::goes_on(cx, r, ends),
@@ -1562,6 +1587,14 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
             let d = r.dep(What::Behind(number(k)));
             there.union_with(&r.u.live(d));
         };
+        // One borrow that a struct came with, stored where another of it leads.
+        let own = r.u.stands.iter().position(|s| s.of == l && s.first);
+        if !(cx.ty(t) is Ty::Borrow(_, _)) && let Some(k) = own {
+            if there.contains(r.dep(What::Behind(number(k)))) {
+                let i = number(param_at(cx, l));
+                if !r.u.gained.contains(&(i, i)) { r.u.gained.push((i, i)) }
+            }
+        };
         for d in &r.u.reach(&there) {
             let of = match r.u.web.what(d) {
                 Slot(x) => LocalId(x),
@@ -1865,7 +1898,7 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
     let into: BitSet<Dep> = BitSet::new();
     for d in &m {
         let s = r.u.stood(cx, d) ?? continue;
-        if r.u.is_storage(d) && into::may_be(cx, s, t) {
+        if r.u.is_storage(d) && nodes::may_lie(cx, t, s) {
             into.insert(d);
         }
     };

@@ -21,7 +21,7 @@ use check::cx::{Bound, Boxed_, CapId, Code, Cx, LocalId, Source};
 use check::canon::{trait_cap};
 use check::carry;
 use check::carry::{ANSWER, Carrier, NOTHING, NodeId, Nodes, Role, carries};
-use check::decl::{Admits, Canon as CanonRow, CapParam, FnId, Handler, HandlerId, Held, Item, Op, Param};
+use check::decl::{Admits, Canon as CanonRow, CapParam, EffectAt, FnId, Handler, HandlerId, Held, Item, Op, Param};
 use check::descend;
 use check::descend::{Parts};
 use check::edge;
@@ -34,7 +34,7 @@ use check::numbers::{DeriveRenumber, Renumber, Same, Shifts, To, fields};
 use check::pool::{is_ended};
 use check::ties::{Tie, captured, earliest, tie, tied_to};
 use check::say_supply::{Site};
-use check::types::{CapTy, DataId, EffectId, FnTyId, Inside, Inst, ParamId, Region, Ty, TyId, UNIT};
+use check::types::{CapTy, DataId, EffectId, FnTyId, Inst, ParamId, Region, Ty, TyId, UNIT};
 use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
@@ -217,8 +217,12 @@ pub enum Did: forget copy {
     Call(FnId, Span<By>),
     // Installs a handler as this capability.
     Install(HandlerId, CapId, Span<By>),
+    // An exit takes a value of this type past the `with` of a `strict` handler.
+    Crosses(HandlerId, CapId, TyId),
     // `with … = canon E<…>`, given these capabilities.
     Canon(EffectId, Span<By>),
+    // The handler that such a `with` is of, where its arguments say.
+    Stands(HandlerId),
     Runs(CodeId),
     // Ends a value of this type, with these capabilities in scope, the innermost first.
     Ends(TyId, Span<Served>),
@@ -988,23 +992,13 @@ fn passed(cx: &Cx, g: Given_) -> Option<Passed> with Panic {
     }
 }
 
-// Whether `t` is the type of code that asks a capability it is given to be `inside(captures)`.
-fn asks_captures(cx: &Cx, t: TyId) -> Bool with Panic {
-    let Ty::Fn(f) = cx.ty(t) else { return false };
-    cx.types.caps.at(cx.types.fn_of(f).caps).iter().any(|c| {
-        cx.types.insides.at(cx.types.bound_of(c.bound).inside).contains(&Inside::Captures)
-    })
-}
-
 // Notes that local `l` is bound to `init`, judged since `at`.
 pub fn binds(cx: &mut Cx, l: LocalId, init: &Expr, at: (usize, CodeId)) with Alloc, Panic {
     match code(cx, init, at.1) {
         Literal(c) => {
             cx.row.bound.push((l, c));
-            if asks_captures(cx, cx.local_of(l).ty) {
-                let t = tie(cx, init);
-                cx.row.captured.push((l, t))
-            }
+            let t = tie(cx, init);
+            if t != Tie::None { cx.row.captured.push((l, t)) }
         },
         Callback(p) => cx.row.stands.push((l, p)),
         None => holds(cx, l, init),
@@ -1316,11 +1310,13 @@ pub fn installs(cx: &mut Cx, h: HandlerId, cs: &Buf<CapArg>, at: usize) with All
     cx.row.note_on(Did::Install(h, c, caps), line, &on)
 }
 
-// Notes a `with` of the canonical handler of `e`, given `cs`.
-pub fn installs_canon(cx: &mut Cx, e: EffectId, cs: &Buf<CapArg>) with Alloc, Panic {
+// Notes a `with` of the canonical handler of `of`, given `cs`.
+pub fn installs_canon(cx: &mut Cx, of: EffectAt, cs: &Buf<CapArg>) with Alloc, Panic {
     let caps = given(cx, cs);
     let line = cx.at;
-    cx.row.note(Did::Canon(e, caps), line)
+    cx.row.note(Did::Canon(of.effect, caps), line);
+    let d = cx.prog.canons.iter().find(|d| d.tparams.len == 0 && d.of == of).copied() ?? return;
+    cx.row.note(Did::Stands(d.handler), line)
 }
 
 // Notes what `l.with_lock(&m, f)` does, where its operands are the last two values made: `f` runs on
@@ -2030,7 +2026,13 @@ impl Follow {
     // task that does `a` is to find it.
     pub fn held_by(&self, cx: &Cx, a: Act) -> Buf<By> with Alloc, Panic {
         let out = self.named(cx, a);
-        if let Did::Frees(b) = a.did { out.push(b) };
+        match a.did {
+            Did::Frees(b) => out.push(b),
+            Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) => {
+                out.extend_from_slice(supplies_of(cx, caps))
+            },
+            _ => (),
+        };
         out
     }
 
@@ -2814,7 +2816,10 @@ impl Follow {
     fn reenters(&self, cx: &Cx, u: usize, h: HandlerId, out: &mut Aborts) with Alloc, Panic {
         let s = self.units_of(h);
         for v in usize::from(s.at)..usize::from(s.at + s.len) {
-            if !(self.units[v].is is Unit_::Clause(_, _)) || !self.runs_past(cx, v) { continue };
+            let Unit_::Clause(_, k) = self.units[v].is else { continue };
+            // A `fallible` clause runs in the body, which goes with what it performs aborts.
+            let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
+            if !self.runs_past(cx, v) && !(c.kind is Kind::Fallible) { continue };
             for &a in self.acts(v) {
                 for &(b, op) in &self.unshielded(cx, v, a) {
                     if b is By::Param(_) { self.goes(cx, u, b, op, out) }
@@ -2870,7 +2875,6 @@ impl Follow {
         let Did::Task(c, given, op, _) = a.did else { return out };
         let execs = self.executors(cx, u, given, op);
         for &a in self.acts_of(u, c) {
-            if a.within.0 != c.0 { continue };
             let s = self.strays_by(cx, u, (c, a), &execs) ?? continue;
             if !out.iter().any(|o| is_one(o.by, s.by)) { out.push(s) }
         };
@@ -2922,7 +2926,8 @@ impl Follow {
             if execs.iter().any(|x| is_one(b, *x)) { continue };
             if b is By::Installed(_, _, false) || self.is_inside(cx, c, b) { continue };
             let k = self.kind_of(cx, self.caps_of(cx, u), b, op) ?? continue;
-            let leaves = if b is By::Installed(_, _, _) {
+            // One of a closure's own is of whoever calls it: no bound tells of it.
+            let leaves = if b is By::Installed(_, _, _) | By::Closure(_) {
                 k is Kind::Linear || aborts(k)
             } else if self.is_root(cx, u) {
                 root_aborts(k, op)
@@ -3079,7 +3084,12 @@ impl Follow {
                 for i in self.places(u).0..self.places(u).1 {
                     if !self.live[i] { continue };
                     let a = self.did[i];
-                    for &r in &self.performed(cx, a, false) {
+                    let on: Buf<Reach> = Buf::new();
+                    for &(b, op) in &self.ops_of(cx, a, false) {
+                        add(&mut on, b, op);
+                        for &(b, op) in &self.passed_on(cx, u, b, op) { add(&mut on, b, op) }
+                    };
+                    for &r in &on {
                         if self.reach[u].iter().any(|q| is_same(q, &r)) { continue };
                         self.reach[u].push(r);
                         more = true
@@ -3715,6 +3725,7 @@ pub fn own_effect(cx: &Cx, caps: Span<CapParam>, b: By, op: Name) -> Option<Effe
     let e = match b {
         Param(i) => cap_at(cx, caps, i)?.effect,
         Installed(h, _, _) => cx.prog.handler(h).effect?.effect,
+        Canonical(e) => e,
         _ => return None,
     };
     for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {

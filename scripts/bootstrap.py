@@ -23,6 +23,9 @@ and selfhost/, which every step reads, and the programs.
 After what the Rust weir makes, a step's PATH is one directory of programs that write down who called them and
 fail: clang, cc, ld and the like. The copy has no C in it, and the programs must need no loader. A step
 builds with `--unchecked`, since the source is one: weir2 checks it once, after the builds.
+
+weir2 makes weir3 on fewer cpus than weir2 was made on: what a program is made into depends on neither the
+compiler that made it nor how many threads that had.
 """
 
 import bisect
@@ -329,13 +332,20 @@ class Bootstrap:
     def shown(self, path):
         return os.path.relpath(path, os.getcwd()) if path.startswith(self.out) else path
 
-    def ran(self, what, cmd, env, ok=(0,)):
-        """Runs `cmd` in the copy, prints what it cost, and answers its status and what it said."""
+    def ran(self, what, cmd, env, ok=(0,), cpus=None):
+        """Runs `cmd` in the copy, on `cpus` alone where given, and answers its status, what it said and
+        what it cost."""
         start = time.monotonic()
         with open(self.at(re.sub(r"\W+", "-", what) + ".said"), "w+b") as said:
-            p = subprocess.Popen(
-                cmd, cwd=self.tree, env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=said
-            )
+            # A process starts with the cpus of the thread that starts it, which are that thread's own.
+            all_cpus = os.sched_getaffinity(0)
+            os.sched_setaffinity(0, cpus or all_cpus)
+            try:
+                p = subprocess.Popen(
+                    cmd, cwd=self.tree, env=env, stdin=subprocess.DEVNULL, stdout=said, stderr=said
+                )
+            finally:
+                os.sched_setaffinity(0, all_cpus)
             _, status, use = os.wait4(p.pid, 0)
             p.returncode = os.waitstatus_to_exitcode(status)
             wall = time.monotonic() - start
@@ -350,18 +360,18 @@ class Bootstrap:
         cost = f"{wall:7.1f} s {use.ru_utime + use.ru_stime:8.1f} CPU-s {use.ru_maxrss >> 10:7,} MiB"
         return p.returncode, text, cost
 
-    def made(self, name, by, cmd, env):
+    def made(self, name, by, cmd, env, cpus=None):
         """One step: the program it makes, which must be there."""
         to = self.at(name)
-        _, _, cost = self.ran(name, [*cmd, "-o", to], env)
+        _, _, cost = self.ran(name, [*cmd, "-o", to], env, cpus=cpus)
         with open(to, "rb") as f:
             hash = hashlib.sha256(f.read()).hexdigest()[:16]
         print(f"{name:<8} by {by:<26} {cost} {os.path.getsize(to):>13,} bytes  {hash}")
         return to
 
-    def next(self, name, by):
+    def next(self, name, by, cpus=None):
         """What the self-hosted weir `by` makes of its source with nothing but itself."""
-        to = self.made(name, os.path.basename(by), [by, "build", *self.flags, MAIN], self.alone)
+        to = self.made(name, os.path.basename(by), [by, "build", *self.flags, MAIN], self.alone, cpus)
         if not Elf(to).static:
             raise Failed(f"{name} needs a loader and C's shared libraries")
         return to
@@ -452,7 +462,7 @@ def explained(boot, a, b, by_a, by_b):
         again = boot.at(os.path.basename(made) + ".again")
         boot.ran(name, [by, "build", *boot.flags, MAIN, "-o", again], boot.alone)
         if not same(made, again):
-            print(f"{name} makes another program of the same source each time: the first two of it:")
+            print(f"{name} makes another program of the same source each time, or on other cpus:")
             print("\n".join(compared(Elf(made), Elf(again))))
             return
         os.remove(again)
@@ -477,9 +487,18 @@ def explained(boot, a, b, by_a, by_b):
     print(f"they compile {tried} programs of examples/ alike")
 
 
+def fewer(cpus):
+    """Some of `cpus` for another number of threads: `weir` has one for each cpu, up to 16."""
+    return set(sorted(cpus)[: 3 if len(cpus) > 4 else 1])
+
+
 def rust_weir():
     subprocess.run(["cargo", "build", "-q", "--release"], cwd=ROOT, check=True)
     return os.path.join(ROOT, "target/release/weir")
+
+
+def cores():
+    return len(os.sched_getaffinity(0))
 
 
 def head(boot):
@@ -493,8 +512,7 @@ def head(boot):
         with open(path, "rb") as f:
             lines += f.read().count(b"\n")
     at = (r.stdout.strip() or "no commit") + (" with changes" if d.stdout else "")
-    cores = len(os.sched_getaffinity(0))
-    print(f"std/ and selfhost/ at {at}: {len(files):,} files, {lines:,} lines; {cores} cores")
+    print(f"std/ and selfhost/ at {at}: {len(files):,} files, {lines:,} lines; {cores()} cores")
 
 
 def main(words):
@@ -535,11 +553,15 @@ def main(words):
     # The check and the last build are of one program and one source, side by side.
     with concurrent.futures.ThreadPoolExecutor(1) as beside:
         errors = None if "unchecked" in asked else beside.submit(boot.judged, weir2)
-        weir3 = boot.next("weir3", weir2)
+        few = fewer(os.sched_getaffinity(0))
+        weir3 = boot.next("weir3", weir2, few)
         errors = errors.result() if errors else 0
     good = same(weir2, weir3)
     if good:
-        print("weir2 = weir3, byte for byte; no C toolchain was reached for, and neither needs a loader")
+        print(
+            f"weir2 = weir3, byte for byte, made on {cores()} cpus and on {len(few)}; no C toolchain was "
+            "reached for, and neither needs a loader"
+        )
     else:
         print("weir2 and weir3 DIFFER")
         explained(boot, weir2, weir3, weir1, weir2)

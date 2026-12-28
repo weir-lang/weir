@@ -10,6 +10,7 @@ use ast::{Mutability};
 use check::cx::{Cx};
 use check::decl::{Shape};
 use check::kind::{parts_of};
+use check::raw::{is_raw};
 use check::same::{Arg, args_of, same_head};
 use check::types::{DataId, ParamId, Ty, TyId, U8};
 use elab::name::{Name};
@@ -373,6 +374,26 @@ pub fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
         }
     };
     true
+}
+
+// Whether a value of type `t` leads, through borrows, boxes, `Arc`s and fields, to a struct with raw storage,
+// whose `unsafe` code stores there with no capability to show for it (R-UnsafeScope clause 4).
+pub fn reaches_raw(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let met: HashSet<TyId> = HashSet::new();
+    let left: Buf<TyId> = Buf::from_slice(&[t]);
+    while let Some(t) = left.pop() {
+        if !met.insert(t) { continue };
+        if met.len() > MOST { return true };
+        match cx.ty(t) {
+            Borrow(_, u) | Boxed(_, u) | Slice(u) | Array(_, u) | Rc(_, _, u) => left.push(u),
+            Named(d, _, _) => {
+                if is_raw(cx, d) { return true };
+                parts_of(&cx.prog, &mut cx.types, t, &mut left)
+            },
+            _ => (),
+        }
+    };
+    false
 }
 
 // Whether what a value of type `from` stores or leads to may be where a borrow that a value of type `to`

@@ -8,7 +8,7 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
-use ast::{BoundAttr, GroundAtom, Kind};
+use ast::{BoundAttr, Foreign, GroundAtom, Kind};
 use check::conform::{allocates, halts_well};
 use check::cx::{CapId, Cx};
 use check::decl::{AdmitsId, CapParam, Const, HandlerId, Op};
@@ -19,8 +19,11 @@ use check::extent;
 use check::extent::{Asked, Late, extents, is_said};
 use check::install::{within};
 use check::limits::{bit, is_within, numbered, row_of};
+use check::nature;
 use check::nature::{NATURES, Nature, is_so, matters, says, unmoved};
 use check::numbers::{DeriveRenumber, Renumber};
+use check::portable;
+use check::portable::{Stays};
 use check::report::{Checking, Rule};
 use check::rerun::{Rerun};
 use check::row::{Act, By, CodeId, Did, Follow, Given_, Unit_, aborts, cap_at, kind_of, root_aborts};
@@ -191,9 +194,18 @@ fn gives(cx: &mut Cx, f: &Follow, u: usize, b: By, n: What) -> Bool with Alloc, 
             if let What::Steady(op) = n {
                 return !f.kind_of(cx, f.caps_of(cx, u), b, op).is_some_and(|k| aborts(k))
             };
+            if let What::Kind(op, of) = n {
+                return f.kind_of(cx, f.caps_of(cx, u), b, op).is_none_or(|k| within(of, k))
+            };
             let (Some(t), What::Is(x)) = (f.owned_ty(cx, k), n) else { return true };
             !matters(cx, t.effect, x) || says(cx, t, false, x) || x is Stays && lends_none(cx, t)
         },
+        Param(of) if n is What::Is(_) && f.is_root(cx, u) => foreign_is(
+            cx,
+            f.caps_of(cx, u),
+            of,
+            n,
+        ),
         _ if n is What::Is(_) => is(cx, f, u, b, n),
         Installed(h, _, _) => meets(cx, f, h, n),
         Param(of) => !f.is_root(cx, u) || root_meets(cx, f.caps_of(cx, u), of, n),
@@ -398,6 +410,12 @@ fn vouched(cx: &Cx, f: &Follow, places: &Places) -> Buf<Bool> with Alloc, Panic 
                         })
                     },
                     Did::Call(g, _) if cx.prog.fun(g).public => false,
+                    Did::Stands(h) => {
+                        let s = f.units_of(h);
+                        (usize::from(s.at)..usize::from(s.at + s.len)).iter().any(
+                            |v| out[v] && files[v].is_some() && files[v] == files[u],
+                        )
+                    },
                     _ => f.supplied(cx, a).any(
                         |s| out[s.0] && files[s.0].is_some() && files[s.0] == files[u],
                     ),
@@ -480,6 +498,36 @@ fn wants(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Buf<Need>>) -> Buf<Asks>
     out
 }
 
+// What `b` is: itself, or what the calls by name give the closure of unit `u` whose own it is.
+pub fn passed_as(cx: &Cx, f: &Follow, u: usize, b: By) -> Buf<By> with Alloc, Panic {
+    let (out, _) = passed_through(cx, f, u, b);
+    out
+}
+
+// The same, with the closures' own that it goes through.
+pub fn passed_through(cx: &Cx, f: &Follow, u: usize, b: By) -> (Buf<By>, Buf<u32>) with
+    Alloc,
+    Panic,
+{
+    let (out, left): (Buf<By>, Buf<By>) = (Buf::new(), Buf::from_slice(&[b]));
+    let met: Buf<u32> = Buf::new();
+    while let Some(b) = left.pop() {
+        let By::Closure(k) = b else {
+            if !out.contains(&b) { out.push(b) };
+            continue
+        };
+        if met.contains(&k) { continue };
+        met.push(k);
+        for a in f.written(u) {
+            let Did::Fits(caps, _, _, first, _) = a.did else { continue };
+            if first <= k < first + caps.len {
+                left.push(supplies_of(cx, caps)[usize::from(k - first)])
+            }
+        }
+    };
+    (out, met)
+}
+
 // What each unit of `given`, which the act at place `at` of unit `u` runs, needs of what it has there. A
 // handler whose clauses must end needs as much of what they perform on.
 fn asked(
@@ -494,14 +542,27 @@ fn asked(
     for (v, caps) in given {
         for &n in &needs[*v] {
             let b = caps[..].get(usize::from(n.of)).copied() ?? continue;
-            let is = match n.is {
-                Inside(j) => {
-                    nested(cx, u, b, caps[..].get(usize::from(j)).copied() ?? continue) ?? continue
-                },
-                Within(j) => tied(b, f.tie_at(at, j)) ?? continue,
-                is => is,
+            if !(n.is is Inside(_) | Within(_)) {
+                out.push(Wanted { by: b, is: n.is, unit: *v, need: n });
+                continue
             };
-            out.push(Wanted { by: b, is, unit: *v, need: n })
+            // A closure's own is what each call of it by name gives it.
+            for &b in &passed_as(cx, f, u, b) {
+                match n.is {
+                    Inside(j) => {
+                        let x = caps[..].get(usize::from(j)).copied() ?? continue;
+                        for &x in &passed_as(cx, f, u, x) {
+                            let is = nested(cx, u, b, x) ?? continue;
+                            out.push(Wanted { by: b, is, unit: *v, need: n })
+                        }
+                    },
+                    Within(j) => {
+                        let is = tied(b, f.tie_at(at, j)) ?? continue;
+                        out.push(Wanted { by: b, is, unit: *v, need: n })
+                    },
+                    _ => (),
+                }
+            }
         }
     };
     let met: Buf<CapId> = Buf::new();
@@ -773,7 +834,13 @@ fn tasks(cx: &mut Cx, f: &Follow, u: usize, t: (CodeId, By, Name), out: &mut Buf
             let (By::Param(j), By::Param(of)) = (b, to) else { continue };
             if of != j { add(cx, f, u, Need { of, is: What::Inside(j) }, out) }
         };
-        for &(b, op) in &f.entered(cx, u, a) {
+        let ops = f.entered(cx, u, a);
+        for i in 0..ops.len() {
+            // What a canonical handler's clause goes on to by what it was given.
+            let on = f.passed_on(cx, u, ops[i].0, ops[i].1);
+            ops.append(&mut on)
+        };
+        for &(b, op) in &ops {
             let By::Param(of) = b else { continue };
             if execs.contains(&b) { continue };
             let k = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? continue;
@@ -924,6 +991,20 @@ fn meets(cx: &Cx, f: &Follow, h: HandlerId, n: What) -> Bool with Panic {
         Is(_) | Inside(_) | Within(_) | Row(_) => true,
         Never => false,
     }
+}
+
+// Whether the root's capability for parameter `of` is what `n` asks: a foreign effect's is as the
+// handler that the program links declares, whatever a build installs (W-Root clause 6).
+fn foreign_is(cx: &mut Cx, caps: Span<CapParam>, of: u32, n: What) -> Bool with Alloc, Panic {
+    let (Some(t), What::Is(n)) = (cap_at(cx, caps, of), n) else { return true };
+    if !matters(cx, t.effect, n) { return true };
+    let h = cx.prog.handlers.position(|h| {
+        h.foreign == Some(Foreign::Link) && h.effect.is_some_and(|x| x.effect == t.effect)
+    }) ?? return true;
+    let h = HandlerId(count(h));
+    let of = cx.prog.handler(h);
+    let goes = !(n is Portable) || portable::state(cx, of, None) is Stays::Never;
+    goes && nature::declares(cx, h, n)
 }
 
 // Whether the root's capability for parameter `of` gives what `n` asks: its clauses end, and none

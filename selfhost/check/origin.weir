@@ -104,6 +104,8 @@ pub enum Act: forget copy {
     Crosses(InstId),
     // Capability parameter `.0` of the closure that runs is `.1` of the call.
     Given(InstId, InstId),
+    // The closure is done, and what it left in the state of the first is in that of the second.
+    Returns(InstId, InstId),
     // The place is written, by a closure that runs.
     Writes(Place),
     // The local borrows what the mutex that `.1` borrows holds, for the callback of its lock.
@@ -1851,7 +1853,13 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
         let u = cx.here.trace.unwinds[i];
         // Code gone over twice took back what it did the first time.
         let to = u.to.min(all.next_act());
-        if !all.aborts_of(cx, cx.here.row, u.from, to).to.contains(&u.cap) { continue };
+        let a = all.aborts_of(cx, cx.here.row, u.from, to);
+        if u.cap.0 == OUT.0 {
+            let called = (u.from..to).iter().any(|a| all.act(a).did is Did::Callback(_));
+            cx.here.trace.unwinds[i].takes = called || a.may_leave();
+            continue
+        };
+        if !a.to.contains(&u.cap) { continue };
         cx.here.trace.unwinds[i].takes = true;
         for a in u.from..to {
             if all.aborts_of(cx, cx.here.row, a, a + 1).to.contains(&u.cap) {
@@ -2093,7 +2101,8 @@ pub fn runs_out(cx: &mut Cx, l: LocalId, n: usize, k: usize) with Alloc, Panic {
     let cs = t.caps.len();
     let caps = Buf::from_slice(t.caps.slice_checked(cs - cs.min(k), cs));
     acts(cx, Act::Names(l), cx.at);
-    reruns(cx, b, Some((args, &caps)), cx.at)
+    reruns(cx, b, Some((args, &caps)), cx.at);
+    gives_back(cx, b, &caps, cx.at)
 }
 
 // What was made since `from` is over.
@@ -2619,6 +2628,35 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
     if (args.is_some() || b.tasks) && b.code.ends { links(cx, end, here) }
 }
 
+// The call by name of closure `b`, given `caps`, is over.
+fn gives_back(cx: &mut Cx, b: usize, caps: &Buf<InstId>, line: u32) with Alloc, Panic {
+    let all = Buf::from_slice(&cx.here.trace.inner);
+    for &(i, of, k) in &all {
+        if of != b { continue };
+        if let Some(&j) = caps[..].get(k) { acts(cx, Act::Returns(i, j), line) }
+    }
+}
+
+// A lock is handed `vs`, its mutex and its callback: a closure by its name runs there, as a literal does where
+// it is written (W-ClosureBorrow clause 4).
+fn relocks(cx: &mut Cx, vs: Span<ValId>, line: u32) with Alloc, Panic {
+    if cx.here.dead || cx.here.tries != 0 || vs.count() != 2 { return };
+    let t = &cx.here.trace;
+    let (mutex, f) = (rows(&t.lists, vs)[0], rows(&t.lists, vs)[1]);
+    if mutex == NONE || f == NONE { return };
+    let b = t.code(f) ?? return;
+    if t.named(b).is_none() { return };
+    let lent = rows(&t.ended, t.bodies[b].code.params).last().copied() ?? return;
+    let of = Locked { mutex, from: None, line };
+    if !cx.here.trace.locked.iter().any(|x| x.0 == lent) { cx.here.trace.locked.push((lent, of)) };
+    acts(cx, Act::Locks(lent, mutex), line);
+    let none = put(&mut cx.here.trace.lists, &[]);
+    reruns(cx, b, Some((none, &Buf::new())), line);
+    let guards = cx.here.trace.guards;
+    let l = Lock { lent, of, caps: cx.caps.len(), depth: cx.here.depth, guards };
+    acts(cx, Act::Unlocks(l, NONE), line)
+}
+
 // What the body of the closure that local `f` is names, each with the line.
 pub fn named_by(cx: &Cx, f: LocalId) -> Buf<(Bound, u32)> with Alloc, Panic {
     let out: Buf<(Bound, u32)> = Buf::new();
@@ -2692,7 +2730,7 @@ pub fn made_by(cx: &mut Cx) -> &Makers with Alloc, Panic {
                     m.vals.push((v.0, i))
                 },
                 Calls(k) => m.vals.push((t.calls[usize::from(k)].out.0, i)),
-                Binds(l, _) => m.locals.push((l.0, i)),
+                Binds(l, _) | Act::Passes(l, _) => m.locals.push((l.0, i)),
                 Stores(p, _, _) => m.locals.push((p.root.0, i)),
                 _ => (),
             }
@@ -2742,7 +2780,8 @@ pub fn handles_of(cx: &mut Cx, v: ValId) -> Buf<TyId> with Alloc, Panic {
             };
             let made = cx.here.made.as_ref() ?? return out;
             for &(_, r) in made.of_local(p.root) {
-                if let Binds(_, u) | Stores(_, u, _) = cx.here.trace.rows[usize::from(r)].act {
+                let by = cx.here.trace.rows[usize::from(r)].act;
+                if let Binds(_, u) | Act::Passes(_, u) | Stores(_, u, _) = by {
                     left.push((u, called))
                 }
             }
@@ -2890,7 +2929,14 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             let most = if runs_op { kids.count() } else { kids.count().min(c.args.len()) };
             let given = Span { len: number(most), ..kids };
             // A callback or a box stores none of what it is handed (R-Store clause 8).
-            let kept = given.len > 1 && (called.is_some() || cx.names.op(n).is_some());
+            // One struct may hold two borrows, of which one goes where the other leads.
+            let one = given.len == 1
+                && called.is_some()
+                && {
+                    let v = rows(&cx.here.trace.lists, given)[0];
+                    v != NONE && cx.ty(cx.here.trace.val(v).0) is Ty::Named(_, _, _)
+                };
+            let kept = one || given.len > 1 && (called.is_some() || cx.names.op(n).is_some());
             if kept && called.is_none() {
                 // A local that is replaced whole is written alone, but an `&mut`, through which code that is
                 // handed a borrow of it may write.
@@ -2986,7 +3032,8 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                     );
                     if took { acts(cx, Act::Code(l), line) }
                 };
-                calls(cx, what, given, &caps, v, from, line)
+                calls(cx, what, given, &caps, v, from, line);
+                if let Callee::Closure(b) = what { gives_back(cx, usize::from(b), &caps, line) }
             } else {
                 // A variant's payload is what it is made of.
                 acts(cx, Act::Joins(v, given), line)
@@ -3031,9 +3078,26 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             };
             let op = cx.names.of(p.op.as_bytes());
             let what = if op == name::WITH_LOCK {
+                relocks(cx, kids, line);
                 Some(Callee::Lock)
             } else {
                 caps.first().map(|&i| Callee::Op(i, op))
+            };
+            // One that it may run runs on what its captures are by now; one that it keeps is a task.
+            if let Some(Callee::Op(j, _)) = what {
+                let o = cx.here.trace.insts[j.0].of.and_then(|e| cx.prog.op(e.effect, op));
+                for i in 0..kids.count() {
+                    let k = rows(&cx.here.trace.lists, kids)[i];
+                    let keeps = o.is_none_or(
+                        |o| i >= o.params.count()
+                            || !(rows(&cx.prog.params, o.params)[i].held is Held::No),
+                    );
+                    if k == NONE || keeps { continue };
+                    if let Some(b) = cx.here.trace.vals[k.0].code {
+                        runs(cx, b, kids, line);
+                        reruns(cx, b, None, line)
+                    }
+                }
             };
             if let Some(what) = what { calls(cx, what, kids, &caps, v, from, line) }
         },
