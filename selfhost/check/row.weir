@@ -34,7 +34,7 @@ use check::numbers::{DeriveRenumber, Renumber, Same, Shifts, To, fields};
 use check::pool::{is_ended};
 use check::ties::{Tie, captured, earliest, tie, tied_to};
 use check::say_supply::{Site};
-use check::types::{CapTy, DataId, EffectId, FnTyId, Inside, Inst, ParamId, Region, Ty, TyId, UNIT};
+use check::types::{CapTy, DataId, EffectId, FnTyId, Inst, ParamId, Region, Ty, TyId, UNIT};
 use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
@@ -988,23 +988,13 @@ fn passed(cx: &Cx, g: Given_) -> Option<Passed> with Panic {
     }
 }
 
-// Whether `t` is the type of code that asks a capability it is given to be `inside(captures)`.
-fn asks_captures(cx: &Cx, t: TyId) -> Bool with Panic {
-    let Ty::Fn(f) = cx.ty(t) else { return false };
-    cx.types.caps.at(cx.types.fn_of(f).caps).iter().any(|c| {
-        cx.types.insides.at(cx.types.bound_of(c.bound).inside).contains(&Inside::Captures)
-    })
-}
-
 // Notes that local `l` is bound to `init`, judged since `at`.
 pub fn binds(cx: &mut Cx, l: LocalId, init: &Expr, at: (usize, CodeId)) with Alloc, Panic {
     match code(cx, init, at.1) {
         Literal(c) => {
             cx.row.bound.push((l, c));
-            if asks_captures(cx, cx.local_of(l).ty) {
-                let t = tie(cx, init);
-                cx.row.captured.push((l, t))
-            }
+            let t = tie(cx, init);
+            if t != Tie::None { cx.row.captured.push((l, t)) }
         },
         Callback(p) => cx.row.stands.push((l, p)),
         None => holds(cx, l, init),
@@ -2030,7 +2020,13 @@ impl Follow {
     // task that does `a` is to find it.
     pub fn held_by(&self, cx: &Cx, a: Act) -> Buf<By> with Alloc, Panic {
         let out = self.named(cx, a);
-        if let Did::Frees(b) = a.did { out.push(b) };
+        match a.did {
+            Did::Frees(b) => out.push(b),
+            Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) => {
+                out.extend_from_slice(supplies_of(cx, caps))
+            },
+            _ => (),
+        };
         out
     }
 

@@ -480,6 +480,27 @@ fn wants(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Buf<Need>>) -> Buf<Asks>
     out
 }
 
+// What `b` is: itself, or what the calls by name give the closure of unit `u` whose own it is.
+fn passed_as(cx: &Cx, f: &Follow, u: usize, b: By) -> Buf<By> with Alloc, Panic {
+    let (out, left): (Buf<By>, Buf<By>) = (Buf::new(), Buf::from_slice(&[b]));
+    let met: Buf<u32> = Buf::new();
+    while let Some(b) = left.pop() {
+        let By::Closure(k) = b else {
+            if !out.contains(&b) { out.push(b) };
+            continue
+        };
+        if met.contains(&k) { continue };
+        met.push(k);
+        for a in f.written(u) {
+            let Did::Fits(caps, _, _, first, _) = a.did else { continue };
+            if first <= k < first + caps.len {
+                left.push(supplies_of(cx, caps)[usize::from(k - first)])
+            }
+        }
+    };
+    out
+}
+
 // What each unit of `given`, which the act at place `at` of unit `u` runs, needs of what it has there. A
 // handler whose clauses must end needs as much of what they perform on.
 fn asked(
@@ -494,14 +515,27 @@ fn asked(
     for (v, caps) in given {
         for &n in &needs[*v] {
             let b = caps[..].get(usize::from(n.of)).copied() ?? continue;
-            let is = match n.is {
-                Inside(j) => {
-                    nested(cx, u, b, caps[..].get(usize::from(j)).copied() ?? continue) ?? continue
-                },
-                Within(j) => tied(b, f.tie_at(at, j)) ?? continue,
-                is => is,
+            if !(n.is is Inside(_) | Within(_)) {
+                out.push(Wanted { by: b, is: n.is, unit: *v, need: n });
+                continue
             };
-            out.push(Wanted { by: b, is, unit: *v, need: n })
+            // A closure's own is what each call of it by name gives it.
+            for &b in &passed_as(cx, f, u, b) {
+                match n.is {
+                    Inside(j) => {
+                        let x = caps[..].get(usize::from(j)).copied() ?? continue;
+                        for &x in &passed_as(cx, f, u, x) {
+                            let is = nested(cx, u, b, x) ?? continue;
+                            out.push(Wanted { by: b, is, unit: *v, need: n })
+                        }
+                    },
+                    Within(j) => {
+                        let is = tied(b, f.tie_at(at, j)) ?? continue;
+                        out.push(Wanted { by: b, is, unit: *v, need: n })
+                    },
+                    _ => (),
+                }
+            }
         }
     };
     let met: Buf<CapId> = Buf::new();

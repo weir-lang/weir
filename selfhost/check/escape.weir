@@ -1269,6 +1269,13 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
                 let t = cx.local_of(l).ty;
                 !inner && !(cx.ty(t) is Ty::Borrow(_, _) | Ty::Fn(_))
             },
+            // One that a value here owns ends with that.
+            Region(r) => {
+                if inner { continue };
+                let l = owner_of(cx, r).filter(|l| !s.is_gone(*l)) ?? continue;
+                tells(Rule::Escape, g.line, || say_escape::task(cx, i, Node::Local(l)));
+                return
+            },
             _ => false,
         };
         if late {
@@ -1276,7 +1283,42 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
             return
         }
     };
+    if let Source::Param(of) = cx.here.trace.insts[i.0].from {
+        for &o in &found { outlasts(cx, i, of, o.node, g.line) }
+    };
     learns(cx, i, &found)
+}
+
+// A task handed to `i`, capability parameter `of` of a function, reaches `n`: the `with` of what is
+// supplied for it is to be inside what holds that, a parameter too (R-Bound clause 6).
+fn outlasts(cx: &mut Cx, i: InstId, of: u32, n: Node, line: u32) with Alloc, Panic {
+    if !(cx.here.self_ is Self_::None) { return };
+    let lent = |l: LocalId| -> Bool {
+        cx.local_of(l).depth == 0 && cx.here.trace.params.contains(&l)
+    };
+    let is = match n {
+        Behind(l) if lent(l) => What::Within(origin::number(param_at(cx, l))),
+        Region(r) => {
+            let p = cx.here.trace.params.iter().find(
+                |l| cx.local_of(**l).region == Some(r) && cx.ty(cx.local_of(**l).ty) is Ty::Borrow(_, _),
+            );
+            match p {
+                Some(&l) => What::Within(origin::number(param_at(cx, l))),
+                None => {
+                    let c = cx.caps.iter().find(|c| c.region == Some(r)) ?? return;
+                    let Source::Param(k) = c.from else { return };
+                    if k == of { return };
+                    What::Inside(k)
+                },
+            }
+        },
+        _ => return,
+    };
+    let (u, n_) = (cx.here.row, Need { of, is });
+    if cx.asked.contains(&(u, n_)) { return };
+    cx.asked.push((u, n_));
+    let t = say_escape::task(cx, i, n);
+    because(cx, u, n_, Rule::Escape, line, &t)
 }
 
 // Judges the values that a task handed to a capability parameter by call `c`, row `at`, takes along:
