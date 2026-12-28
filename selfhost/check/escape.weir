@@ -261,15 +261,17 @@ fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
             let c = cx.here.trace.calls[usize::from(k)];
             // What ends the owner that one operand leads to may write what another borrows of a region.
             let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
-            let owner = c.what is Callee::Fn(_) && vs.iter().any(|&v| {
-                if v == NONE { return false };
+            let (owner, lent) = (false, false);
+            for &v in &vs {
+                if v == NONE || !(c.what is Callee::Fn(_)) { continue };
+                lent |= of_region(cx, v);
                 let Ty::Borrow(Mutability::Mut, u) = cx.ty(cx.here.trace.val(v).0) else {
-                    return false
+                    continue
                 };
-                carries_owner(cx, u)
+                owner |= carries_owner(cx, u)
                     && s.of(Node::Val(v)).iter().any(|o| o.own && o.node is Behind(_))
-            });
-            if owner && vs.iter().any(|&v| of_region(cx, v)) {
+            };
+            if owner && lent {
                 if let Some(b) = out.literals.position(|l| l.lo <= at && at < l.hi) {
                     out.by.insert(b);
                 }
@@ -1536,7 +1538,8 @@ fn loose(cx: &mut Cx, t: TyId) -> Option<Option<Region>> with Alloc, Panic {
         let bound = r is Region::Heap | Region::Home | Region::Ct | Region::Lost(_)
             || cx.locals.iter().any(|l| l.region == Some(r))
             // Who installs a handler is told nothing of the tasks that its clauses hand on.
-            || !(cx.here.self_ is Self_::State(_, _)) && cx.caps.iter().any(|c| c.region == Some(r));
+            || !(cx.here.self_ is Self_::State(_, _))
+                && cx.caps.iter().any(|c| c.region == Some(r));
         if !bound { return Some(Some(r)) }
     };
     if !cx.types.has_params(t) || cx.is_copy(t) || cx.borrows(t) { None } else { Some(None) }
