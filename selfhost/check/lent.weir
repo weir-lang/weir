@@ -867,9 +867,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
                 let t = cx.here.trace.val(v).0;
                 if cx.borrows(t) || r.u.pointing.carries(cx, t) {
                     let hs = r.of(k);
-                    r.u.add(to, &hs);
-                    let from = r.dep(made(k));
-                    r.u.knots_to(from, to)
+                    r.u.add(to, &hs)
                 };
                 r.moved(cx, k)
             };
@@ -903,10 +901,6 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             let to = r.dep(slot(l));
             let hs = r.of(v);
             r.u.put(to, kept(cx, r, cx.local_of(l).ty, &hs));
-            if v != NONE {
-                let from = r.dep(made(v));
-                r.u.knots_to(from, to)
-            };
             r.moved(cx, v)
         },
         Pays(l, v, n, i) => pays(cx, r, l, v, At::Payload(n, i), ends),
@@ -1519,10 +1513,6 @@ fn reads(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, e: End) with Alloc, Panic
     if r.strays.captured(cx, e.row, p.root) { r.u.holds(to, r.dep(What::Captured)) };
     let lost = is_lost(r, &hs);
     r.u.add(to, &hs);
-    // A copy of a value that has a borrow taken through its own `&mut` has it so too.
-    if origin::is_local(p.root) && p.steps.len == 0 && cx.has_mut(t) {
-        r.u.knots_to(r.dep(slot(p.root)), to)
-    };
     if lost || r.is_operand(v) { return };
     // Every copy of a handle reaches what the others do, by no `&mut` of its own (W-Type clause 15).
     if cx.ty(t) is Ty::Borrow(_, _) | Ty::Ptr(_, _) | Ty::Ref(_, _) | Ty::Gen(_, _) { return };
@@ -1671,8 +1661,7 @@ fn gone(r: &mut Run, l: LocalId, v: ValId, row: u32, line: u32) with Alloc, Pani
     let from = r.dep(slot(l));
     let to = r.dep(made(v));
     if v != NONE {
-        r.u.put(to, r.u.of(from));
-        r.u.knots_to(from, to)
+        r.u.put(to, r.u.of(from))
     };
     r.u.web.clears(&mut r.u.now, from);
     r.u.dies(from, End { how: How::Moved, row, line })
@@ -1755,8 +1744,6 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             r.over.push(s.clone());
             pair::gains(cx, r, root, &mut hs);
             r.over.clear();
-            r.u.knots_in(cx, root, &hs);
-            r.u.stays(root, &hs);
             r.u.add(root, &hs)
         };
         return
@@ -1872,8 +1859,6 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
         for h in hs { if h.of != d && r.u.may_hold(cx, t, h.of) { out.push(*h) } };
         stray::gains(cx, r, d, false, &out);
         pair::gains(cx, r, d, &mut out);
-        r.u.knots_in(cx, d, &out);
-        r.u.stays(d, &out);
         r.u.add(d, &out)
     }
 }
@@ -1897,6 +1882,14 @@ fn stores_within(cx: &mut Cx, r: &mut Run, d: Dep, t: Option<TyId>, hs: &[Held])
             return r.u.gained.push((i, i))
         }
     }
+}
+
+// What storage `d` holds may be stored there by a callee: the same is said of the parameter that it came by.
+pub fn is_within(cx: &Cx, r: &mut Run, d: Dep) with Alloc, Panic {
+    let l = r.u.param_of(d) ?? return;
+    if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return };
+    let i = number(param_at(cx, l));
+    if !r.u.gained.contains(&(i, i)) { r.u.gained.push((i, i)) }
 }
 
 // The scope of `ls` ends: what they held is over, and what borrows them borrows nothing.

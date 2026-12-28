@@ -1917,18 +1917,6 @@ fn stores(cx: &mut Cx, s: &mut Nodes, p: Place, v: ValId, covers: Covers, on: (u
             s.holds(to, Origin { line, ..o });
         };
         if to is Node::Local(_) {
-            // A borrow taken through its own `&mut` holds it to where it is (clause 4).
-            if let Some(q) = origin::lent_place(&cx.here.trace, v) {
-                let on = rows(&cx.here.trace.steps, q.steps);
-                let through = q.root == p.root && !q.past && !is_inline(on) && !is_frozen(on);
-                // The copy of the `&mut` itself is one like it.
-                let through = through
-                    && !(covers is Covers::All)
-                    && origin::is_written(&cx.here.trace, v);
-                if through {
-                    s.holds(to, whole(to, ERROR, line));
-                }
-            };
             if on.is_empty() {
                 s.holds_value(p.root);
                 opens(cx, s, p.root);
@@ -1952,20 +1940,7 @@ fn stores(cx: &mut Cx, s: &mut Nodes, p: Place, v: ValId, covers: Covers, on: (u
         s.stales(a, node_of(p.root));
         if let Local(l) = a.node && (t == ERROR || holds_shape(cx, t)) { empties(cx, s, l, at) }
     };
-    gains(cx, s, &gained);
-    // Taken through the `&mut` that lies there, it holds that to where it is (clause 4).
-    let q = origin::lent_place(&cx.here.trace, v) ?? return;
-    let derefs = |p: Place| rows(&cx.here.trace.steps, p.steps).iter().filter(
-        |x| **x is Step::Star,
-    ).count();
-    let frozen = is_frozen(rows(&cx.here.trace.steps, q.steps));
-    if q.root != p.root || q.past || frozen || derefs(q) <= derefs(p) { return };
-    if !origin::is_written(&cx.here.trace, v) { return };
-    for a in &to {
-        if a.node is Node::Local(_) {
-            s.holds(a.node, whole(a.node, ERROR, line));
-        }
-    }
+    gains(cx, s, &gained)
 }
 
 // A literal that waits for the arguments after it took along what `to`, written now, held (R-Held clause

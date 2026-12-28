@@ -25,7 +25,7 @@ use check::feet;
 use check::into;
 use check::into::{Pointing};
 use check::kind::{Owns};
-use check::lent::{Run, all, kept, lands, naming, used};
+use check::lent::{Run, all, is_within, kept, lands, naming, used};
 use check::loan;
 use check::meets::{FINALLY, Whose};
 use check::gain;
@@ -394,8 +394,7 @@ fn turned(r: &Run, hs: &Buf<Held>, row: u32) -> Option<Dep> with Panic {
     None
 }
 
-// The closures among the operands run, and what holds an `&mut` is written through: an operand that reaches a
-// shape there by a local, or in what it leads to itself, has lost it.
+// The closures among the operands run: an operand that reaches a shape there by a local has lost it.
 fn turns(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, e: End) with Checking {
     let some = false;
     for a in args {
@@ -411,15 +410,6 @@ fn turns(cx: &mut Cx, r: &mut Run, args: &Buf<Arg>, e: End) with Checking {
         if some {
             for d in &a.of {
                 if r.u.web.what(d) is What::Slot(_) { lost = lost.or(turned(r, &r.u.of(d), e.row)) }
-            }
-        };
-        if lost is None && !(cx.ty(a.ty) is Ty::Borrow(_, _) | Ty::Fn(_)) && cx.has_mut(a.ty) {
-            let all = a.reach.clone();
-            all.insert(r.dep(made(a.v)));
-            if r.u.knotted(&all).is_empty() { continue };
-            for d in &a.of {
-                let What::Shape(x) = r.u.web.what(d) else { continue };
-                if a.writes.contains(Dep(x)) { lost = Some(d) }
             }
         };
         if let Some(d) = lost { shape::changed(cx, r, operand(cx, r, i), d, e.line) }
@@ -541,7 +531,6 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
         let behind = r.u.behind(cx, &s.base);
         keep.union_with(&r.u.loans_of(&of));
         keep.union_with(&r.u.loans_of(&r.u.contents(&s.base)));
-        keep.difference_with(&r.u.knotted(&r.u.reach(&of)));
         keep.union_with(&others);
         keep.union_with(&through);
         r.u.writes(cx, &BitSet::new(), &behind, &keep, e)
@@ -624,9 +613,6 @@ fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Ch
             if j == i { continue };
             keep.union_with(&r.u.pointed_by(&args[j].reach));
         };
-        let own = a.reach.clone();
-        own.insert(r.dep(made(a.v)));
-        keep.difference_with(&r.u.knotted(&own));
         let by = r.u.own_exclusive(&writing(cx, r, a));
         by.union_with(&lost_parts(cx, r, a.v, a.code));
         r.u.writes(cx, &by, &a.writes, &keep, e);
@@ -1199,6 +1185,9 @@ fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with A
         if !r.u.is_storage(d) { continue };
         let t = r.u.stood(cx, d);
         if t.is_some_and(|t| !cx.borrows(t)) { continue };
+        // Such a store is this code's own too, though it does not gain what it holds already.
+        is_within(cx, r, d);
+        stray::stores(cx, r, d);
         let held = r.u.live(d);
         let had = r.u.above(&held);
         let hs: Buf<Held> = Buf::new();
