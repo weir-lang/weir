@@ -1030,7 +1030,21 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
                 if kept { gives(cx, s, Node::Val(k), Node::Val(v), line) }
             }
         },
-        Answers(v, vs, how) => answers(cx, s, v, &listed(cx, vs), how, line),
+        Answers(v, vs, how) => {
+            answers(cx, s, v, &listed(cx, vs), how, line);
+            if v == NONE || !cx.here.trace.borrows(v) { return };
+            // An owner handed over ends with the call, and what came out of its region may borrow that.
+            for &k in &listed(cx, vs) {
+                let t = cx.here.trace.val(k).0;
+                if cx.ty(t) is Ty::Borrow(_, _) { continue };
+                for &r in &own_regions(cx, t) {
+                    let to = Node::Region(r);
+                    if !s.of(to).iter().any(|o| o.node == to && o.own) { continue };
+                    let o = Origin { own: true, ended: Some(at), ..whole(to, ERROR, line) };
+                    s.holds(Node::Val(v), o);
+                }
+            }
+        },
         Inner(v, vs) => {
             if v == NONE || !cx.here.trace.borrows(v) { return };
             for &k in &listed(cx, vs) {
@@ -1518,7 +1532,16 @@ fn out_of(cx: &mut Cx, s: &mut Nodes, v: ValId, p: Place, line: u32) with Alloc,
     let of = s.reach(cx, node_of(p.root));
     of.retain(|o| !(o.node is Node::Region(_)));
     for o in &mut of { o.exclusive = false };
-    given(cx, s, v, &of, line)
+    given(cx, s, v, &of, line);
+    // Unless a borrow of it was stored there.
+    if let Some(h) = p.handle && let Ref(r, _) | Gen(r, _) = cx.ty(h) {
+        let at = Node::Region(r);
+        for o in &s.of(at) {
+            if o.node != at || !o.own { continue };
+            s.holds(Node::Val(v), Origin { own: true, ..whole(at, ERROR, line) });
+            break
+        }
+    }
 }
 
 fn reads(cx: &mut Cx, s: &mut Nodes, v: ValId, p: Place, line: u32) with Alloc, Panic {
