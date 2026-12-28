@@ -180,7 +180,7 @@ fn program(inputs: &[Input]) -> Buf<u8> with
             throw(String::from_fmt(f"{i.name} is no {format.name} object"))
         };
         if !f.library {
-            l.gather(f, i.ours);
+            l.gather(f, *i);
             continue
         };
         let (count, _) = f.count();
@@ -207,7 +207,7 @@ fn program(inputs: &[Input]) -> Buf<u8> with
         let Some(f) = f else {
             throw(String::from_fmt(f"{i.name} has an object that is no {format.name} one"))
         };
-        l.gather(f, i.ours)
+        l.gather(f, i)
     };
     l.cut();
     l.export();
@@ -245,8 +245,9 @@ fn starts(b: &[u8], machine: u16) -> Bool with Panic {
 }
 
 impl Link {
-    // Takes the file `f` in, and learns the names it shares and those it needs.
-    fn gather(&mut self, f: File, ours: Bool) with Alloc, Panic, Throw<String> {
+    // Takes the file `f` of `i` in, and learns the names it shares and those it needs.
+    fn gather(&mut self, f: File, i: Input) with Alloc, Panic, Throw<String> {
+        if let Some(why) = f.strange() { throw(String::from_fmt(f"{i.name}: {why}")) };
         let k = self.files.len();
         let without: Buf<usize> = Buf::new();
         for (name, parts) in &f.groups() {
@@ -277,7 +278,7 @@ impl Link {
             self.shared.insert(name, (k, n));
         };
         self.files.push(f);
-        self.ours.push(ours);
+        self.ours.push(i.ours);
         self.without.push(without)
     }
 
@@ -401,12 +402,12 @@ impl Link {
             for n in 0..count {
                 let e = self.files[k].entry(n);
                 if !e.shared {
-                    meant.push(self.defined(k, n, e));
+                    meant.push(self.defined(k, n, e, self.asked[k][n]));
                     continue
                 };
                 let name = self.files[k].name(e);
                 let m = if let Some((f, d)) = self.shared.get(&name).copied() {
-                    self.defined(f, d, self.files[f].entry(d))
+                    self.defined(f, d, self.files[f].entry(d), self.asked[k][n])
                 } else if !self.asked[k][n] || name == b"__tls_get_addr" {
                     // What calls that function is answered here.
                     Nothing
@@ -444,8 +445,13 @@ impl Link {
         }
     }
 
-    // What symbol `n` of file `k`, whose row is `e`, stands for, which defines it.
-    fn defined(&mut self, k: usize, n: usize, e: Entry) -> Meant with Alloc, Panic {
+    // What symbol `n` of file `k`, whose row is `e`, stands for, which defines it. `asked`: the
+    // program has its address somewhere.
+    fn defined(&mut self, k: usize, n: usize, e: Entry, asked: Bool) -> Meant with
+        Alloc,
+        Panic,
+        Throw<String>,
+    {
         match e.section {
             0 => Nothing,
             NUMBER => Meant::Fixed(e.value),
@@ -466,6 +472,15 @@ impl Link {
                     self.picked.push((p, at, None));
                     self.picked_of.insert((k, n), i);
                     Meant::Picked(i)
+                },
+                _ if asked => {
+                    let f = self.files[k];
+                    let part = f.part_name(f.part(s));
+                    throw(
+                        String::from_fmt(
+                            f"`{f.name(e)}` is in `{part}`, which the program has not",
+                        ),
+                    )
                 },
                 _ => Nothing,
             },

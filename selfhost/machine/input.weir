@@ -1,6 +1,7 @@
 // An ELF file as the linker reads it: an object to link, or a shared library whose names it uses.
 // Nothing is copied: a table's row is read where it lies.
 use std::buf::{Buf};
+use std::string::{String};
 
 // What a part of the file, a section, is.
 pub const PROGBITS: u32 = 1;
@@ -14,13 +15,28 @@ pub const FINI_ARRAY: u32 = 15;
 pub const PREINIT_ARRAY: u32 = 16;
 const DYNAMIC: u32 = 6;
 const GROUP: u32 = 17;
+const WIDE: u32 = 18;
+// How C's functions are unwound, where that is told by the sort of the part: two ways.
+const UNWIND: u32 = 0x7000_0001;
+const SFRAME: u32 = 0x6FFF_FFF4;
+// Relocations in forms not read here: with what is added in the place itself, without a symbol, packed.
+const REL: u32 = 9;
+const RELR: u32 = 19;
+const CREL: u32 = 0x4000_0014;
 const VERSIONS: u32 = 0x6FFF_FFFD;
 const VERSIONED: u32 = 0x6FFF_FFFF;
 
+// From here on what a symbol's row has for a section is no section's number.
+const RESERVED: usize = 0xFF00;
+// The row of the symbol in the part of sort `WIDE` has its section.
+const ELSEWHERE: usize = 0xFFFF;
+// What is added to such a number, which a part may have as well: no file has as many parts.
+const APART: usize = 0xFFFF_0000;
+
 // The sections of a symbol that is a number, and of one that each file with it asks room for, its
 // value what that is aligned to.
-pub const NUMBER: usize = 0xFFF1;
-pub const COMMON: usize = 0xFFF2;
+pub const NUMBER: usize = APART + 0xFFF1;
+pub const COMMON: usize = APART + 0xFFF2;
 
 pub struct Part: forget copy {
     name: usize,
@@ -50,6 +66,8 @@ pub struct File: copy {
     parts: usize,
     names: usize,
     symbols: Part,
+    // The part that has the sections of the symbols whose rows have no room for them.
+    wide: Part,
     // Where the symbols' names are.
     strings: usize,
 }
@@ -110,6 +128,7 @@ impl File {
             parts: half(b, 60),
             names: 0,
             symbols: Part::none(),
+            wide: Part::none(),
             strings: 0,
         };
         let names = half(b, 62);
@@ -119,6 +138,7 @@ impl File {
         if 0 < f.parts { f.names = f.part(names).at };
         for k in 0..f.parts {
             let p = f.part(k);
+            if p.sort == WIDE { f.wide = p };
             // A library's are those its versions number.
             if p.sort == DYNSYM || p.sort == SYMTAB && f.symbols.sort == 0 {
                 f.symbols = p;
@@ -148,6 +168,43 @@ impl File {
         }
     }
 
+    // What keeps an object from being linked: a part, or the section of a symbol, that means something
+    // unknown here.
+    pub fn strange(self) -> Option<String> with Alloc, Panic {
+        for n in 0..self.parts {
+            let p = self.part(n);
+            let known = match p.sort {
+                REL | RELR | CREL => false,
+                PROGBITS
+                | NOTE
+                | NOBITS
+                | INIT_ARRAY
+                | FINI_ARRAY
+                | PREINIT_ARRAY
+                | GROUP
+                | UNWIND
+                | SFRAME => true,
+                // What is given no memory may be left out.
+                _ => p.flags & 2 == 0,
+            };
+            if !known {
+                return Some(
+                    String::from_fmt(
+                        f"the section `{self.part_name(p)}` is of the unknown type {p.sort}",
+                    ),
+                )
+            }
+        };
+        for n in 0..self.count().0 {
+            let e = self.entry(n);
+            if e.section < self.parts || e.section == NUMBER || e.section == COMMON { continue };
+            return Some(
+                String::from_fmt(f"`{self.name(e)}` is in the unknown section {e.section % APART}"),
+            )
+        };
+        None
+    }
+
     pub fn part_name(self, p: Part) -> &[u8] with Panic {
         string(self.bytes, self.names + p.name)
     }
@@ -160,13 +217,19 @@ impl File {
     pub fn entry(self, n: usize) -> Entry with Panic {
         let at = self.symbols.at + 24 * n;
         let e = &self.bytes[at..at + 24];
+        let section = half(e, 6);
+        if section == ELSEWHERE && self.wide.sort == WIDE {
+            section = four(self.bytes, self.wide.at + 4 * n)
+        } else if RESERVED <= section {
+            section += APART
+        };
         Entry {
             name: self.strings + four(e, 0),
             weak: e[4] >> 4 == 2,
             shared: e[4] >> 4 != 0,
             sort: e[4] & 15,
             align: e[5] >> 2 & 31,
-            section: half(e, 6),
+            section,
             value: load_le::<u64>(e, 8),
             size: load_le::<u64>(e, 16),
         }

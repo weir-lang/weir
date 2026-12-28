@@ -90,6 +90,7 @@ impl Runtime {
         Alloc {alloc: tail},
         Panic,
     {
+        let own = is_own().map_err(|why| Unlinked(why))?;
         let host = host();
         let t = of.machine ?? host ?? X86_64;
         let names = defined(core);
@@ -118,27 +119,29 @@ impl Runtime {
                 other => Err(other),
             }
         };
-        let Made { object, facts, said } = self.compiled(core, texts, options, of, t, other)?;
+        let Made { object, facts, said } = self.compiled(core, texts, options, of, own, t, other)?;
         let made = self.linked(&object, t, options.is_small(), &of.libs).map_err(
             |why| Unlinked(why),
         )?;
         placed(to, &made, facts, said)
     }
 
-    // The object of the program for `t`, which is `other` than the machine this one runs on or not.
+    // The object of the program for `t`, which is `other` than the machine this one runs on or not;
+    // `own`: by this toolchain's own optimiser.
     fn compiled(
         &mut self,
         core: &mut ast::Program,
         texts: &Sources,
         options: &Options,
         of: &BuildOptions,
+        own: Bool,
         t: Target,
         other: Option<Target>,
     ) -> Result<Made, Compiled> with Files, Exec, Env, Toolchain, Alloc {alloc: tail}, Panic {
         let said = String::new();
         // What only LLVM does asks for it, whatever the variable says.
         let asked = !(of.remarks is Remarks::Off);
-        if of.level != "-O0" && (asked || !is_own().map_err(|why| Unlinked(why))?) {
+        if of.level != "-O0" && (asked || !own) {
             match self.clang(other) {
                 Ok(clang) => return match compile(core, texts, options) {
                     Compiled::Ir(ir, facts) => match clang.object_of(&ir, other, of) {
