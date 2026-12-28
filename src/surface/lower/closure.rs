@@ -10,10 +10,12 @@ use std::collections::{HashMap, HashSet};
 use super::Output;
 use super::env::Env;
 use super::unused::Bits;
+use crate::prelude::{CT, HEAP};
 use crate::syntax::{
-    AMBIENT, Block, BlockId, CLOSURE_STRUCT, CanonDecl, CapParam, ChildMut, Clause, Destr, Expr,
-    ExprId, ExprKind, HOME, HandlerAttrs, HandlerDecl, ItemId, ItemNodes, Kind, MatchMode,
-    Mutability, Param, Program, SELF_PARAM, Span, StructDecl, Ty, TypeBoundDecl, TypeParam,
+    AMBIENT, Block, BlockId, CALLER, CLOSURE_STRUCT, CanonDecl, CapParam, ChildMut, Clause, Destr,
+    Expr, ExprId, ExprKind, FOREIGN_REGION, HOME, HandlerAttrs, HandlerDecl, ItemId, ItemNodes,
+    Kind, LoopDomain, MatchMode, Mutability, Param, ParamSort, Program, ReflectQuery, SELF_PARAM,
+    Span, Stmt, StructDecl, Ty, TypeBoundDecl, TypeParam,
 };
 
 /// The Core W names of the closure traits, by arity: `std::fun`'s `Fn0`–`Fn3`.
@@ -273,6 +275,124 @@ impl Capture {
     }
 }
 
+/// The type parameter of a closure's struct by which its type names a region its fields do not
+/// (`Closure::shows`); no surface name holds `__`.
+const SHOWN: &str = "R__";
+
+/// The region parameter that stands, in a closure's handler, for the enclosing item's `_` where
+/// the handler's own `_` is another region, and what a message calls it.
+const OUTER: (&str, &str) = ("caller__", CALLER);
+
+/// Whether `r` is a region every item names alike, which no lifted one takes as a parameter.
+pub fn is_fixed_region(r: &str) -> bool {
+    [HEAP, CT, FOREIGN_REGION].contains(&r)
+}
+
+/// The regions a closure literal may name that the item it is lifted to does not bind.
+#[derive(Clone, Debug, Default)]
+pub struct Outside {
+    /// Those other than `_` in scope where the literal is written: the enclosing item's region
+    /// parameters, its locals that own or borrow an owner, what its capabilities serve.
+    pub binders: Vec<String>,
+    /// The region the capabilities of the closure's row serve, which the handler names `_`
+    /// (R-Canon clause 8); `None` when its row has none that serves a region.
+    pub served: Option<String>,
+}
+
+/// How a lifted item names the enclosing item's regions: what its row's capabilities serve is
+/// `_`, any other a region parameter of the handler, under its own name.
+struct Regions<'a> {
+    served: Option<&'a str>,
+    /// The parameters, by the region each is for, sorted; `None` where `_` is the one region
+    /// around the literal, so that its item is written as it stands.
+    params: Option<Vec<(String, String)>>,
+}
+
+impl Regions<'_> {
+    /// Region `r` of the enclosing item, as the handler names it.
+    fn name(&self, r: &str) -> String {
+        let mut params = self.params.iter().flatten();
+        if self.params.is_some() && self.served == Some(r) {
+            return AMBIENT.to_string();
+        }
+        let param = params.find(|(of, _)| of == r);
+        param.map_or(r, |(_, name)| name).to_string()
+    }
+
+    /// `t` as the handler writes it.
+    fn ty(&self, t: &Ty) -> Ty {
+        if self.params.is_none() {
+            return t.clone();
+        }
+        t.map_regions(&|r| self.name(r))
+    }
+
+    /// `t` as the `canon` declaration writes it, which declares no region: each is `_`, bound
+    /// where the installation resolves.
+    fn aside(&self, t: &Ty) -> Ty {
+        if self.params.is_none() {
+            return t.clone();
+        }
+        t.map_regions(&|r| if is_fixed_region(r) { r } else { AMBIENT }.to_string())
+    }
+
+    /// The handler's region parameters, declared at `span`.
+    fn tparams(&self, span: Span) -> impl Iterator<Item = TypeParam> {
+        (self.params.iter().flatten()).map(move |(_, name)| TypeParam {
+            name: name.clone(),
+            bound: TypeBoundDecl {
+                sort: ParamSort::Region,
+                ..TypeBoundDecl::default()
+            },
+            default: None,
+            span,
+        })
+    }
+}
+
+/// `tps`, the types their bounds write mapped by `f`.
+fn bounds_at(tps: &[TypeParam], f: &dyn Fn(&Ty) -> Ty) -> Vec<TypeParam> {
+    let mut tps = tps.to_vec();
+    for (t, _) in (tps.iter_mut())
+        .flat_map(|tp| &mut tp.bound.canon)
+        .flat_map(|c| &mut c.args)
+    {
+        *t = f(t);
+    }
+    tps
+}
+
+/// Passes each type `e` writes to `f`, its operands' excepted.
+fn written_tys(e: &mut Expr, f: &mut dyn FnMut(&mut Ty)) {
+    match &mut e.kind {
+        ExprKind::StructLit(_, targs, _)
+        | ExprKind::New { targs, .. }
+        | ExprKind::Call { targs, .. }
+        | ExprKind::With { targs, .. }
+        | ExprKind::WithCanon { targs, .. } => targs.iter_mut().for_each(|(t, _)| f(t)),
+        ExprKind::Closure {
+            caps, params, ret, ..
+        } => {
+            for (t, _) in caps.iter_mut().flat_map(|c| &mut c.effect_args) {
+                f(t);
+            }
+            params.iter_mut().for_each(|p| f(&mut p.ty));
+            f(ret);
+        }
+        ExprKind::Hole(_, Some((t, _)))
+        | ExprKind::Reflect(ReflectQuery::TypeName(t, _))
+        | ExprKind::FieldLoop {
+            domain: LoopDomain::Variants(t, _) | LoopDomain::Fields(t, _),
+            ..
+        }
+        | ExprKind::ReflectLit {
+            domain: LoopDomain::Variants(t, _) | LoopDomain::Fields(t, _),
+            ..
+        } => f(t),
+        _ => {}
+    }
+}
+
 /// A closure literal's settled parts, its body lowered in the enclosing item and finalized.
 pub struct Closure {
     /// The struct's name, `Clo__N`.
@@ -280,6 +400,11 @@ pub struct Closure {
     /// The region the captured values live in, which the fields name `home` (R-Home), so the
     /// struct is homed there; `None` when the captures name no region but `heap`.
     pub home: Option<String>,
+    /// The region the closure's struct names in a type argument, one its result's type names
+    /// and no field does, so that its type determines the trait's arguments with their regions
+    /// (R-Canon clause 5).
+    pub shows: Option<String>,
+    pub outside: Outside,
     /// The closure trait's Core W name.
     pub trait_core: String,
     pub tparams: Vec<TypeParam>,
@@ -295,21 +420,77 @@ pub struct Closure {
 }
 
 impl Closure {
-    /// The struct's type, at its own parameters; a homed one in the ambient region `_`, which
-    /// in its impl is the instance's.
-    pub fn self_ty(name: &str, tparams: &[TypeParam], homed: bool) -> Ty {
+    /// The region parameters its handler takes, by the region each stands for, sorted: each
+    /// region that the captures, the trait's arguments or the body, of types `tys`, name, but
+    /// the served one, which is its `_`. `None` where no region but `_` is around the literal.
+    fn region_params(&self, tys: &[Ty]) -> Option<Vec<(String, String)>> {
+        let outside = &self.outside;
+        // `home` in a capture's type is the closure's, whose region `self.home` names.
+        let mut named = Vec::new();
+        (self.captures.iter()).for_each(|c| c.ty.regions(&mut named));
+        named.retain(|r| r != HOME);
+        named.extend(self.home.clone());
+        self.args.iter().for_each(|t| t.regions(&mut named));
+        let served = outside.served.as_ref().is_some_and(|r| r != AMBIENT);
+        let other = |r: &String| r != AMBIENT && !is_fixed_region(r);
+        if !served && !outside.binders.iter().chain(&named).any(other) {
+            return None;
+        }
+        // The body's own owners are its own.
+        let mut body = Vec::new();
+        crate::check::walk_block(&self.body, &mut |e: &Expr| {
+            tys[e.id.local as usize].regions(&mut body);
+        });
+        body.retain(|r| r == AMBIENT || outside.binders.contains(r));
+        named.append(&mut body);
+        named.sort_unstable();
+        named.dedup();
+        named.retain(|r| !is_fixed_region(r) && outside.served.as_ref() != Some(r));
+        let params = named.into_iter().map(|r| {
+            let taken = self.params.iter().any(|p| p.name == r);
+            let name = match r.as_str() {
+                AMBIENT => OUTER.0.to_string(),
+                HOME => format!("{r}__"),
+                _ if taken => format!("{r}__"),
+                _ => r.clone(),
+            };
+            (r, name)
+        });
+        Some(params.collect())
+    }
+
+    /// The struct's type, at its own parameters, homed in `home` and showing region `shows`.
+    pub fn self_ty(
+        name: &str,
+        tparams: &[TypeParam],
+        home: Option<&str>,
+        shows: Option<&str>,
+    ) -> Ty {
         let args = TypeParam::types(tparams).map(|tp| Ty::Param(tp.name.clone()));
-        Ty::Named(name.into(), homed.then(|| AMBIENT.into()), args.collect())
+        let shown = shows.map(|r| Ty::RRef(r.to_string(), Box::new(Ty::Unit)));
+        Ty::Named(
+            name.into(),
+            home.map(Into::into),
+            args.chain(shown).collect(),
+        )
     }
 
     /// The struct's declaration: `forget copy` unless a capture is `&mut` (R-Kinds). Its type
-    /// parameters are the impl's without their trait bounds, which only the body uses.
+    /// parameters are the impl's without their trait bounds, which only the body uses, and the
+    /// one it `shows` a region by.
     pub fn struct_decl(
         name: &str,
         tparams: &[TypeParam],
         captures: &[Capture],
+        shows: bool,
         span: Span,
     ) -> StructDecl {
+        let shown = shows.then(|| TypeParam {
+            name: SHOWN.to_string(),
+            bound: TypeBoundDecl::default(),
+            default: None,
+            span,
+        });
         let fields = captures.iter().map(|c| Param {
             name: c.field.clone(),
             ty: c.field_ty(),
@@ -343,6 +524,7 @@ impl Closure {
                     }
                     tp
                 })
+                .chain(shown)
                 .collect(),
         }
     }
@@ -407,7 +589,19 @@ pub fn emit(
 ) {
     let item = ItemId(out.prog.items.len() as u32);
     out.prog.items.push(ItemNodes::default());
-    let self_ty = Closure::self_ty(&c.name, &c.tparams, c.home.is_some());
+    let regions = Regions {
+        params: c.region_params(enclosing_tys),
+        served: c.outside.served.as_deref(),
+    };
+    for (of, name) in regions.params.iter().flatten() {
+        if of != name {
+            let shown = if of == AMBIENT { OUTER.1 } else { of };
+            env.records.local(name.clone(), shown.to_string());
+        }
+    }
+    let name = |r: &Option<String>| r.as_ref().map(|r| regions.name(r));
+    let (home, shows) = (name(&c.home), name(&c.shows));
+    let self_ty = Closure::self_ty(&c.name, &c.tparams, home.as_deref(), shows.as_deref());
     let mut r = Renumber {
         item,
         old: enclosing_tys,
@@ -416,7 +610,8 @@ pub fn emit(
         values: Bits::default(),
         blocks: 0,
         captures: &c.captures,
-        home: c.home.as_deref(),
+        regions: &regions,
+        home: home.as_deref(),
         self_ref: Ty::Borrow(Mutability::Mut, Box::new(self_ty.clone()), None),
         try_exits: &mut out.try_exits,
     };
@@ -432,17 +627,30 @@ pub fn emit(
     );
     env.records.inherit(item, enclosing);
 
-    let strukt = Closure::struct_decl(&c.name, &c.tparams, &c.captures, c.span);
+    let strukt = Closure::struct_decl(&c.name, &c.tparams, &c.captures, c.shows.is_some(), c.span);
     env.decls
         .declare_struct(c.name.clone(), std::sync::Arc::new(strukt.clone()));
     let handler_name = format!("{}__{}", c.trait_core, c.name);
     let op_kind = (env.decls.effect(&c.trait_core))
         .and_then(|ed| ed.ops.iter().find(|o| o.name == "call").map(|o| o.kind))
         .unwrap_or(Kind::Tail);
-    let effect_args: Vec<(Ty, Span)> = std::iter::once(self_ty.clone())
-        .chain(c.args)
-        .map(|t| (t, c.span))
-        .collect();
+    // The declaration names no region (`Regions::aside`), its struct's the instance's.
+    let aside = Closure::self_ty(
+        &c.name,
+        &c.tparams,
+        home.as_ref().map(|_| AMBIENT),
+        shows.as_ref().map(|_| AMBIENT),
+    );
+    let effect_args = |this: Ty, at: &dyn Fn(&Ty) -> Ty| -> Vec<(Ty, Span)> {
+        (std::iter::once(this).chain(c.args.iter().map(at)))
+            .map(|t| (t, c.span))
+            .collect()
+    };
+    let canon_args = effect_args(aside, &|t| regions.aside(t));
+    let handler_args = effect_args(self_ty, &|t| regions.ty(t));
+    let canon_tparams = bounds_at(&c.tparams, &|t| regions.aside(t));
+    let mut tparams: Vec<TypeParam> = regions.tparams(c.span).collect();
+    tparams.extend(bounds_at(&c.tparams, &|t| regions.ty(t)));
     let mut params = vec![Param {
         name: SELF_PARAM.to_string(),
         ty: r.self_ref,
@@ -454,7 +662,10 @@ pub fn emit(
         span: c.span,
         ty_span: c.span,
     }];
-    params.extend(c.params);
+    params.extend(c.params.iter().map(|p| Param {
+        ty: regions.ty(&p.ty),
+        ..p.clone()
+    }));
     let handler = HandlerDecl {
         name: handler_name.clone(),
         effect: c.trait_core.clone(),
@@ -476,17 +687,17 @@ pub fn emit(
         finally_cap: None,
         span: c.span,
         open: Span::default(),
-        tparams: c.tparams.clone(),
-        effect_args: effect_args.clone(),
+        tparams,
+        effect_args: handler_args,
     };
     let canon = CanonDecl {
         targs: (TypeParam::types(&c.tparams))
             .map(|tp| (Ty::Param(tp.name.clone()), c.span))
             .collect(),
-        tparams: c.tparams,
+        tparams: canon_tparams,
         effect: c.trait_core,
         effect_span: c.span,
-        effect_args,
+        effect_args: canon_args,
         handler: handler_name,
         handler_span: c.span,
         span: c.span,
@@ -499,9 +710,10 @@ pub fn emit(
     });
 }
 
-/// Moves a closure body into its own item: fresh ids, each expression's type carried over with
-/// the closure's home read as the instance's `_`, and each placeholder replaced by its
-/// capture's place under `__self`. A `?`'s error exit (`Output::try_exits`) keeps being one.
+/// Moves a closure body into its own item: fresh ids, each expression's type and each type
+/// written carried over with their regions as the handler names them, and each placeholder
+/// replaced by its capture's place under `__self`. A `?`'s error exit (`Output::try_exits`)
+/// keeps being one.
 struct Renumber<'a> {
     item: ItemId,
     old: &'a [Ty],
@@ -510,6 +722,8 @@ struct Renumber<'a> {
     values: Bits,
     blocks: u32,
     captures: &'a [Capture],
+    regions: &'a Regions<'a>,
+    /// The region of the instance, as the handler names it.
     home: Option<&'a str>,
     self_ref: Ty,
     try_exits: &'a mut HashSet<ExprId>,
@@ -535,7 +749,21 @@ impl Renumber<'_> {
             local: self.blocks,
         };
         self.blocks += 1;
+        for s in &mut b.stmts {
+            if let Stmt::Let { ty: Some(t), .. } = s {
+                *t = self.regions.ty(t);
+            }
+        }
         ChildMut::Block(b).children(|c| self.child(c));
+    }
+
+    /// The type of `c`'s field, its home the instance's.
+    fn field_ty(&self, c: &Capture) -> Ty {
+        let t = self.regions.ty(&c.field_ty());
+        match self.home {
+            Some(h) => t.subst_region(HOME, h),
+            None => t,
+        }
     }
 
     fn child(&mut self, c: ChildMut<'_>) {
@@ -546,11 +774,10 @@ impl Renumber<'_> {
     }
 
     fn expr(&mut self, e: &mut Expr) {
-        let old = &self.old[e.id.local as usize];
-        let ty = match self.home {
-            Some(h) => old.subst_region(h, AMBIENT),
-            None => old.clone(),
-        };
+        let ty = self.regions.ty(&self.old[e.id.local as usize]);
+        if self.regions.params.is_some() {
+            written_tys(e, &mut |t| *t = self.regions.ty(t));
+        }
         let was = std::mem::replace(&mut e.id, self.id(ty));
         if self.old_values.contains(was.local) {
             self.values.insert(e.id.local);
@@ -576,11 +803,11 @@ impl Renumber<'_> {
         e.kind = match c.mode {
             Mode::Copy => field,
             Mode::Lent => {
-                e.id = self.id(c.field_ty().subst_region(HOME, AMBIENT));
+                e.id = self.id(self.field_ty(c));
                 field
             }
             Mode::Shared | Mode::Mut => {
-                let f = self.node(field, e.span, c.field_ty().subst_region(HOME, AMBIENT));
+                let f = self.node(field, e.span, self.field_ty(c));
                 ExprKind::Deref(Box::new(f), Vec::new())
             }
         };
