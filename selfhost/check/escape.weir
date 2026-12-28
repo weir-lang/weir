@@ -56,6 +56,10 @@ handler Judged(
     fallible fn at(cx, act, s) {
         let line = cx.here.trace.rows[act].line;
         reentry::judge(cx, self.all, s, act);
+        lends_region(cx, s, act, self.out);
+        if let Exits(v, false) = cx.here.trace.rows[act].act {
+            lent_past(cx, s, v, line, self.out)
+        };
         match cx.here.trace.rows[act].act {
             Unwinds(k) => { unwound(cx, s, cx.here.trace.unwinds[k], (act, line), self.told) },
             Flees(k) => {
@@ -137,7 +141,7 @@ pub fn judge(cx: &mut Cx, all: &Follow, f: &Followed, needs: &mut Buf<(usize, Ne
     let h = hands(cx);
     // The regions whose lost owner is reported.
     let told: Buf<Region> = Buf::new();
-    let out = Outs { literals: cx.here.trace.literals(), by: BitSet::new() };
+    let out = Outs { literals: cx.here.trace.literals(), by: BitSet::new(), past: Buf::new() };
     with Judged(h, all, &mut told, needs, &mut out);
     f.replay(cx)
 }
@@ -146,6 +150,48 @@ pub fn judge(cx: &mut Cx, all: &Follow, f: &Followed, needs: &mut Buf<(usize, Ne
 struct Outs {
     literals: Buf<Literal>,
     by: BitSet<usize>,
+    // The lines where a borrow of a region's storage is stored, or handed to code that may store it.
+    past: Buf<(Region, u32)>,
+}
+
+fn lends_region(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Alloc, Panic {
+    let row = cx.here.trace.rows[at];
+    let (vs, line) = match row.act {
+        Stores(p, v, _) if !p.past => {
+            let one: Buf<ValId> = Buf::new();
+            one.push(v);
+            (one, if let Some(l) = cx.here.trace.lock_of(p.root) { l.line } else { row.line })
+        },
+        Calls(k) => {
+            (Buf::from_slice(
+                rows(&cx.here.trace.lists, cx.here.trace.calls[usize::from(k)].args),
+            ), row.line)
+        },
+        _ => return,
+    };
+    for &v in &vs {
+        if v == NONE || !cx.borrows(cx.here.trace.val(v).0) { continue };
+        let all = s.of(Node::Val(v));
+        for &o in &all {
+            let Region(r) = o.node else { continue };
+            if !o.own || is_named_by(cx, &all, r) || out.past.contains(&(r, line)) { continue };
+            out.past.push((r, line))
+        }
+    }
+}
+
+// Whether what `all` is of was lent by way of a parameter that borrows a handle into region `r`, or its
+// owner, or is of a local that has one: it is that one's.
+fn is_named_by(cx: &Cx, all: &Buf<Origin>, r: Region) -> Bool with Alloc, Panic {
+    all.iter().any(
+        |b| match b.node {
+            Behind(p) => b.own
+                && is_param(cx, Node::Local(p))
+                && names_region(cx, cx.local_of(p).ty, r),
+            Local(l) => b.own && names_region(cx, cx.local_of(l).ty, r),
+            _ => false,
+        },
+    )
 }
 
 // A closure that keeps a borrow of a region's storage outside it, or answers with one, is checked where it is
@@ -348,7 +394,6 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                 handed(cx, s, v, w);
                 if v != NONE { names_own(cx, v) }
             };
-            lent_past(cx, s, v, line);
             declared(cx, s, v, h, Leaving::Value)
         },
         Aborts(v) => {
@@ -791,7 +836,7 @@ fn unlocked(cx: &Cx, s: &Nodes, l: LocalId) -> Buf<(Rule, Left)> with Alloc, Pan
 // Judges what a function whose value is `v` lends its caller of the storage that a handle it was given
 // leads to: no signature says which region a borrow is of, so none leaves but by a parameter that
 // borrows the handle (R-Escape clause 3, R-Store clause 7).
-fn lent_past(cx: &mut Cx, s: &Nodes, v: ValId, line: u32) with Checking {
+fn lent_past(cx: &mut Cx, s: &Nodes, v: ValId, line: u32, put: &Outs) with Checking {
     if !(cx.here.self_ is Self_::None) || !(cx.here.is is Unit_::Fn(_)) { return };
     let of = |cx: &mut Cx, n: Node| -> Buf<(Origin, LocalId)> {
         let out: Buf<(Origin, LocalId)> = Buf::new();
@@ -799,18 +844,14 @@ fn lent_past(cx: &mut Cx, s: &Nodes, v: ValId, line: u32) with Checking {
         for &o in &all {
             let Region(r) = o.node else { continue };
             if o.ended.is_some() || owner_of(cx, r).is_some() { continue };
+            if n is Behind(_) && !put.past.contains(&(r, o.line)) { continue };
             // A handle there is no borrow.
             let t = if let Behind(m) = n { cx.local_of(m).ty } else { ERROR };
             if !o.own && (t == ERROR || cx.types.has_params(t) || names_region(cx, t, r)) {
                 continue
             };
             let by = Node::Region(r);
-            // What was lent by way of a parameter that borrows a handle, or the region's owner, is that's.
-            let lent = all.iter().any(|b| {
-                let Behind(p) = b.node else { return false };
-                b.own && is_param(cx, Node::Local(p)) && names_region(cx, cx.local_of(p).ty, r)
-            });
-            if lent { continue };
+            if is_named_by(cx, &all, r) { continue };
             let from: Option<LocalId> = None;
             for &p in &cx.here.trace.params {
                 let t = cx.local_of(p).ty;
