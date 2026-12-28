@@ -666,25 +666,39 @@ impl Checker<'_> {
         };
         let mut gained = taken(gained);
         gained.retain(|l| asked.told.is_none_or(|told| !told.contains(l)));
+        // Most stores bring neither a borrow taken through an `&mut` nor one of a place holding
+        // some: only then is any reach walked.
+        let passed: Vec<(usize, Vec<Spot>)> = (gained.iter())
+            .map(|&y| (y, past(&above(y))))
+            .filter_map(|(y, mut past)| {
+                past.retain(|s| !replaced(s));
+                (!past.is_empty()).then_some((y, past))
+            })
+            .collect();
+        let excl: Vec<usize> = (gained.iter().copied())
+            .filter(|x| loans[x].excl && loans[x].base.iter().any(writes))
+            .collect();
+        if passed.is_empty() && excl.is_empty() {
+            return BTreeSet::new();
+        }
         // Storage that gains, with each that reaches it.
         let holders: Vec<(usize, BTreeSet<usize>)> = match into {
             Some(h) => (0..ctx.locals.len())
-                .filter(|&x| x == h || !flow.origins(x).is_empty())
+                .filter(|&x| x == h || !flow.origins(x).is_empty() && self.holds_mut(ctx, flow, x))
                 .map(|x| (x, behind(BTreeSet::from([x]))))
                 .filter(|(_, reached)| reached.contains(&h))
                 .collect(),
             None => Vec::new(),
         };
-        let through = gained.iter().find_map(|&y| {
-            let past = past(&above(y));
+        let through = passed.iter().find_map(|(y, past)| {
             let holder = holders.iter().find(|(h, reached)| {
                 // A pointer that is all its holder holds is beside nothing (`first(j, d)`).
                 let pointer = matches!(ctx.locals[*h].ty(), Ty::Borrow(..));
                 let alone =
                     |s: &Spot| pointer && s.path.is_empty() && s.base == BTreeSet::from([*h]);
-                (past.iter()).any(|s| !replaced(s) && !alone(s) && lies_in(s, reached))
+                (past.iter()).any(|s| !alone(s) && lies_in(s, reached))
             })?;
-            Some((holder.0, y))
+            Some((holder.0, *y))
         });
         let mut beside: BTreeSet<usize> = gained.clone();
         for (_, reached) in &holders {
@@ -714,8 +728,7 @@ impl Checker<'_> {
                     })
             })
         };
-        let met: BTreeMap<usize, usize> = (gained.iter())
-            .filter(|x| loans[x].excl && loans[x].base.iter().any(writes))
+        let met: BTreeMap<usize, usize> = (excl.iter())
             .filter_map(|x| Some((*x, meets(x)?)))
             .collect();
         let note = |span, msg: &str| Note {
