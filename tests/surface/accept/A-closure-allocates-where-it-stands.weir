@@ -1,0 +1,43 @@
+// surface-only A-closure-allocates-where-it-stands ✅ R-Canon: a closure passed for an `Fn` bound that allocates does so in the region the `Alloc` around it serves, as code beside it does: an arena's inside its `with`, where what it makes is collected or pushed, and it may still read what lies in the heap
+//~ OUTCOME value 37
+use std::buf::{Buf};
+use std::iter::{Iterator};
+
+struct Words {
+    n: usize,
+}
+
+impl Iterator for Words {
+    type Item = Box<usize>;
+    fn next(&mut self) -> Option<Box<usize>> with Alloc {
+        if self.n == 3 { return None };
+        self.n = self.n +| 1;
+        Some(Box::new(self.n))
+    }
+}
+
+fn main() -> usize with Alloc, Panic {
+    let heap: Buf<u8> = Buf::from_slice(b"ab");
+    let pool = arena();
+    with pool {
+        let made: Buf<Buf<u8>> = (1..4usize).iter().map(|i| {
+            let v = Buf::with_capacity(i);
+            v.push(7);
+            v
+        }).collect();
+        let out: Buf<Buf<u8>> = Buf::new();
+        made.iter().for_each(|v| out.push(Buf::from_slice(&v[..])));
+        let n = out.len() + made.into_iter().map(|v| v.len()).sum();
+        n += (0..5usize).iter().map(|i| Box::new(i)).filter(|b| **b < heap.len()).count();
+        n += out.iter().map(|v| v.len() + heap.len()).sum();
+        let boxes: Buf<Box<usize> in pool> = (1..4usize).iter().map(|i| Box::new(i)).collect();
+        let kept = with pool { (Words { n: 0 }).filter(|b| **b != 2).count() };
+        let inner = arena();
+        let joined = with inner {
+            let ys: Buf<Buf<u8>> = Buf::new();
+            ys.push(Buf::from_slice(b"z"));
+            ys.iter().map(|y| y.len() + out.len()).sum()
+        };
+        n + boxes.iter().map(|b| **b).sum() + kept * 5 + joined
+    }
+}

@@ -1645,7 +1645,7 @@ impl BodyLowerer<'_> {
             let (name, core, ty) = placeholders[ph].clone();
             let u = &uses.of[ph];
             if let Some(at) = self.names_owner(ph, &ty, &block) {
-                self.captures_owner(&name, at);
+                self.captures_owner(&name, &ty, at);
             } else if let Some(at) = u.moved {
                 let msg = format!(
                     "this moves the captured `{name}`: a closure passed for an `{trait_name}` bound copies or borrows what it captures, never moves it (there is no `FnOnce`)"
@@ -1927,11 +1927,17 @@ impl BodyLowerer<'_> {
     }
 
     /// Reports that a closure passed for an `Fn` bound names, at `at`, the region of the owner
-    /// `name` it captures.
-    pub(super) fn captures_owner(&mut self, name: &str, at: Span) {
-        let msg = format!(
-            "this closure allocates in the region of `{name}`, which it captures: a closure passed for an `Fn` bound holds its captures in a struct, and an owner is named through a local; write a `for` loop, or put `with {name} {{ … }}` around the call and allocate with `Box::new` or `Buf::new` here, by the `Alloc` it is then given"
+    /// `name`, of type `ty`, that it captures.
+    pub(super) fn captures_owner(&mut self, name: &str, ty: &ITy, at: Span) {
+        let mut msg = format!(
+            "this closure allocates in the region of `{name}`, which it captures: a closure passed for an `Fn` bound holds its captures in a struct, and an owner is named through a local; write a `for` loop"
         );
+        // Only the owner itself is entered (R-Owner).
+        if matches!(self.infer.shallow_resolve(ty), ITy::Owner(..)) {
+            msg.push_str(&format!(
+                ", or put `with {name} {{ … }}` around the call and allocate with `Box::new` or `Buf::new` here, by the `Alloc` it is then given"
+            ));
+        }
         self.err(SRule::Type, at, msg);
     }
 

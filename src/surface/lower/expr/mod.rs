@@ -1354,17 +1354,16 @@ impl<'a> BodyLowerer<'a> {
     }
 
     /// Reports each of `caps`, written at the call or `new` at `at`, that names a local owning a
-    /// region, which is no capability: it gives one by `with`. Alone, its help writes that.
+    /// region, which is no capability: it gives one by `with`, as a borrow of it does not
+    /// (R-Owner). Alone, its help writes that.
     fn owner_as_cap(&mut self, caps: &[CapArg], at: Span) {
         for c in caps {
             let CapArgKind::Name(n) = &c.kind else {
                 continue;
             };
-            let owns = |s: &mut Self| {
-                let ty = s.lookup_local(n);
-                ty.is_some_and(|t| s.names_region(&t))
-            };
-            if self.caps.lookup_by_name(n).is_some() || !owns(self) {
+            let owns = (self.lookup_local(n))
+                .is_some_and(|t| matches!(self.infer.shallow_resolve(&t), ITy::Owner(..)));
+            if self.caps.lookup_by_name(n).is_some() || !owns {
                 continue;
             }
             let msg = format!(

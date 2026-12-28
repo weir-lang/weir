@@ -214,7 +214,8 @@ impl BodyLowerer<'_> {
                 let captured =
                     (self.local(&single.name)).is_some_and(|l| l.core.starts_with(PLACEHOLDER));
                 if captured {
-                    self.captures_owner(&single.name, span);
+                    let ty = self.lookup_local(&single.name).expect("a local");
+                    self.captures_owner(&single.name, &ty, span);
                 }
                 self.caps.push_activation(self.env, &single.name, span);
                 self.locals.push(HashMap::new());
