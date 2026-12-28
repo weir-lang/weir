@@ -1690,6 +1690,8 @@ Shared setup, unless stated otherwise:
 
 **R-envelope-inner-glue-pool** ❌ R-Envelope: a function passes its capabilities to a generic callee whose `drops` bound destroys a value whose glue hands an op of `c` a callback suspending on `d` (decision 16150)
 
+**A-envelope-inner-op-not-performed** ✅ R-Envelope: R-envelope-inner-aborts's neighbour: the callback handed to `a`'s `once` op calls a function given `b`, installed inside `a`, that performs its `tail` op alone, so it takes no edge to `b`
+
 **A-envelope-inner-ops** ✅ R-envelope-inner-suspends's neighbours: the edges counted are those of the ops the callback performs itself, at the kinds supplied, so another op of `b` that may abort does not count, nor does it for glue, which cannot abort; a closure handed on installs the op's handler itself, inside what it is supplied (decision 16150)
 
 **R-envelope-inner-own-params** ❌ R-Envelope: a closure handing an op of its capability parameter a callback that suspends on a captured `b` is handed on (decision 16150)
@@ -2302,6 +2304,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-handler-queue-empty-left** ❌ R-Linear
 
+**A-held-move-borrow-of-owner-exclusive-backing** ✅ R-Held clause 9: a struct borrowing an arena over an exclusive backing moves into a task that may run on another thread: what starts or cancels the task releases no owner, so it runs no backing there
+
 **A-held-owner-abort-guarded** ✅ R-Edge, R-Owner: R-held-owner-abort-guarded's neighbours: the slot holds an owner over the outer allocator where the abort is taken, or is declared after what its contents borrow (decision 16575)
 
 **R-held-owner-abort-guarded** ❌ R-Bound: a slot declared inside a guarded block holds an owner whose backing an abort ends before the block, so the block's end on the way to its guard releases it through what is gone
@@ -2362,6 +2366,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **A-loan-inner-suspend** ✅ R-Loan An exclusive clause may suspend on a capability it installs itself; only outer S edges break the loan (R-Loan)
 
+**R-loan-state-borrow-early-exit** ❌ R-Loan: a `with` body writes the local its handler's state borrows and leaves by `break`, by `return` or by an abort past the `with`, on one path alone: the `finally` that runs there reads the local through the borrow
+
 **R-migrate-call** ❌ R-Migrate The S edge of a call through a `strict` executor carries the policy (R-Call, R-Migrate)
 
 **R-migrate-closure** ❌ R-Migrate A closure's S edge through a `strict` executor keeps the policy at its call (R-Migrate)
@@ -2407,6 +2413,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 **R-owner-handed-beside-owners-borrow** ❌ R-Spawn: an owner is handed on beside a borrow of a struct that itself holds an arena, whose other field the owner's allocator writes when it is released: to a function that keeps a fact over the release, and in one struct to that struct's `drop`
 
 **R-owner-handed-callback-gives** ❌ R-Spawn: an owner is handed on beside a callback that returns a handle to what the owner's allocator writes when it is released, and one that stores the handle where the code handed both looks
+
+**R-owner-handed-in-borrowed-struct** ❌ R-Spawn: a struct holding an owner beside a borrow of what the owner's allocator writes when it is released is handed on by `&mut`, to a function that keeps a fact over the release
 
 **R-owner-handed-races-task** ❌ R-Spawn: a function handed a slot and a handle to what its arena's allocator writes empties the slot beside a task that reads through the handle, itself or by the callback it is handed
 
@@ -4132,6 +4140,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-closure-repoint-state** ❌ R-Loan: as R-closure-repoint-write, the capture re-pointed to a field of the handler's state
 
+**A-closure-repoint-state-other-type** ✅ R-Loan: R-closure-repoint-state's neighbour: the state field the clause borrows `&mut` is a `Bool`, where no `&mut Int` points, so the re-pointed capture writes none of the state the closure reads
+
 **R-closure-repoint-state-part** ❌ R-Loan: as R-closure-repoint-callee-part, the place lent a field of the handler's state
 
 **R-closure-repoint-struct** ❌ R-Loan: the capture is a struct holding the `&mut`, re-pointed to `n.i`
@@ -4145,6 +4155,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **A-closure-repoint-write-beside** ✅ W-ClosureBorrow clause 8: a write to a field beside the `&mut` a cursor holds ends nothing of what that `&mut` may have been given
 
 **A-closure-repointed-field-store** ✅ R-Escape: a store into a field of a borrowing capture re-points it before the closure runs; called by name, its body runs on the state there, where `s.r` points at `a`
+
+**A-closure-writes-past-borrowed-handle** ✅ R-Loan clause 24: a closure handed on writes a field past a handle it captures while a borrow of the handle's own local is live: the write lands in the region, and the local stays as it was
 
 **R-expansive-canon-targ** ❌ W-Type, R-Canon: a canonical installation at `Eq<W<W<T>>>` in `grow`, which `W`'s drop glue calls at `T`, is an expansive use
 
@@ -10279,6 +10291,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-io-slice-mut-recv-loan** ❌ R-Escape, R-Spawn: a `slice_mut` view of `b.b` is lent to an in-flight `recv`; a child spawned while the recv is pending holds a borrow of `b`, which ends with the block (decision 389), and reads `b.b` beside the `recv` that writes it (decision 1822)
 
+**A-io-spawned-row-takes-no-time** ✅ §4 device turn: 122 tasks made in a row, each of which runs once and ends, give the device no turn, so its clock stays at 0
+
 **R-io-submit-aliased-k** ❌ R-Device, R-Linear: `slot_submit`'s continuation must be the clause's own `cont k` binder, not a local alias of it
 
 **R-io-submit-foreign** ❌ R-Device, R-Migrate
@@ -10798,6 +10812,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-spawn-capability-hands-type-param** ❌ R-Spawn: two tasks each write behind the `S` a received capability's op hands them
 
 **R-spawn-capability-mut-field-position** ❌ R-Spawn: a supplied capability's op takes a struct holding an `&mut Option<&Node>`, through which its clause hands the callee a view into the region the callee writes
+
+**R-spawn-capability-op-takes-type-param** ❌ R-Spawn: a supplied capability's op takes a value of the callee's `T`, an `&mut Option<&K>` where it is called, through which its clause hands a view into the region the callee writes
 
 **A-spawn-capability-shared-param-other** ✅ R-Spawn: a supplied capability's state views the node the callee writes, but its op only takes a `&Node` and returns an `Int`: it hands the callee nothing it writes (value 13)
 
@@ -13968,6 +13984,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-shape-fields-apart** ✅ R-ShapeStable clause 11: a borrow of a payload of one field stands while another field of the same storage is written, whole, through a box's own local, or by a callee through its `&mut`: a parameter, a local, a field two levels down
 
 **R-shape-fields-meet** ❌ R-Loan: A-shape-fields-apart's neighbour: the write is of the field borrowed from, whole or through a callee, or of what encloses both
+
+**A-shape-store-of-one-field-beside-payload** ✅ R-Store clause 1, R-ShapeStable clause 3: a callee handed a struct of a `&Bool` and a borrow of an enum's payload may store the first alone into a holder of a `&Bool`, which so depends on no shape of the enum and may leave the function
 
 **A-shared-lock-before-resume** ✅ R-Envelope, R-SharedState
 

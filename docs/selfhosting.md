@@ -151,7 +151,7 @@ Each part has a suite that holds it to the Rust one. `just selfhost` runs all of
 | Core W's reader and printer | `selfhost` | the text `weir elaborate` prints, over every corpus file; the errors | `selfhost/roundtrip.known`, the files that differ |
 | surface reader, `weir fmt` | `selfhost_fmt` | tokens, tree, errors and layout of every tracked `.weir` file | none may differ |
 | elaborator | `selfhost_elab` | the Core W of `selfhost/`, `examples/` and the surface accept cases | none may differ |
-| checker | `selfhost_check` | the rule and line of each fault of the reject cases; nothing told of an accept case; the same of small mutants of the accept cases | `tests/selfhost_check/known`, what the two say apart; `MUTANTS` in tests/selfhost_check.rs |
+| checker | `selfhost_check` | the rule and line of each fault of the reject cases; nothing told of an accept case; the same of small mutants of the accept cases | `tests/selfhost_check/known`, what the two say apart |
 | interpreter | `selfhost_run` | what `weir run` and `weir explore` print, on every path of every corpus case | `selfhost/run.known`, the cases that differ |
 | native backend, x86-64, optimiser, runtime | `gate --only native` (selfhost/gate.weir) | each accept program at `-O0` and `-O`, on threads, on the interpreter's own paths: output, exit, allocations, leaks | 5,110 checks, 41 skipped, none may fail |
 | built programs on real devices, under signals, limits and C | `gate --only cases native/` | what each file of tests/cases/native says | none may fail |
