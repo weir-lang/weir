@@ -8,8 +8,10 @@ use elab::alone::{module_of};
 use elab::cx::{Cx};
 use elab::emit::{name_of, order_of};
 use elab::hir::{FileId};
-use elab::name::{WILD};
-use elab::prog::{HandlerText, Item, Order};
+
+use elab::prog::{HandlerText, Item, Order, Shape};
+use elab::reach::{declaration};
+use elab::uses::{Target};
 
 pub struct Module {
     // The file's place in `Hir::sources`.
@@ -18,19 +20,22 @@ pub struct Module {
     pub uses: Buf<u32>,
     // The items of std that its items name.
     pub outer: Buf<Buf<u8>>,
+    // The traits, the effects and the enums that it imports, by their Core W names: its code may read
+    // one without naming it, by a method or a variant.
+    pub brings: Buf<Buf<u8>>,
 }
 
 // How far the code of an item is read by the checks of other modules than its own.
 pub enum Seen: forget copy {
     // By its entry alone, or it has none.
     Published,
-    // Its code itself: a handler's clauses.
+    // Its code itself: a `pub` handler's clauses.
     Read,
-    // A `const`'s value, which every module has.
+    // Its value: a `pub` `const`.
     Run,
-    // Nothing of it: a `const _`, which is run all the same.
+    // As far as what names it in its own module: a private `const`, one with no name among them,
     Tested,
-    // As far as what names it in its own module: a private function.
+    // a private function or handler.
     Within,
 }
 
@@ -38,10 +43,21 @@ pub struct Named {
     // Its Core W name, which no other item has.
     pub name: Buf<u8>,
     pub file: u32,
+    // The item of the file it is or comes of, by its place among those that are no `use`; past them all
+    // for a copy that the elaborator made.
+    pub item: u32,
     pub function: Bool,
+    // Whether it is an `impl`'s of a trait, or comes of a closure, whose code is its item's.
+    pub answers: Bool,
+    pub closure: Bool,
     pub seen: Seen,
     // The items it names, by their places among all.
     pub names: Buf<u32>,
+    // Whether it names something of anybody's that code runs by: a function, a built-in, an effect.
+    pub calls: Bool,
+    // Of an `impl`'s handler, the types of the program it is for, or its trait where it is for none: what
+    // runs a clause of it has one of them, and need not name it.
+    pub impls: Buf<u32>,
 }
 
 pub struct Reads {
@@ -60,18 +76,44 @@ pub fn reads(cx: &mut Cx) -> Reads with Alloc, Panic {
         let own = row(cx, cx.holder(i), &mut known, &mut out.items) ?? continue;
         judged.insert(out.items[usize::from(own)].file);
         for &j in names {
+            out.items[usize::from(own)].calls |= j is Item::Fn(_)
+                | Item::Effect(_)
+                | Item::Builtin(_);
             let to = row(cx, j, &mut known, &mut out.items) ?? {
                 outer.insert((out.items[usize::from(own)].file, j));
                 continue
             };
             let all = &mut out.items[usize::from(own)].names;
             if to != own && !all.contains(&to) { all.push(to) }
-        }
+        };
+        let Item::Handler(h) = i else { continue };
+        if !(cx.prog.handler(h).from is HandlerText::Impl(_)) { continue };
+        let (types, traits): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+        for &j in &declaration(cx, i) {
+            let to = row(cx, j, &mut known, &mut out.items) ?? continue;
+            match j {
+                Item::Data(_) => types.push(to),
+                Item::Effect(_) => traits.push(to),
+                _ => (),
+            }
+        };
+        out.items[usize::from(own)].impls = if types.is_empty() { traits } else { types }
     };
     let at: HashMap<u32, usize> = HashMap::new();
     for file in &judged {
         at.insert(file, out.modules.len());
-        out.modules.push(Module { file, uses: Buf::new(), outer: Buf::new() })
+        out.modules.push(Module { file, uses: Buf::new(), outer: Buf::new(), brings: Buf::new() })
+    };
+    for i in &cx.uses.imports {
+        let Some(&m) = at.get(&i.line.file) else { continue };
+        let Target::Item(of) = i.of else { continue };
+        let is_brought = match of {
+            Item::Effect(_) => true,
+            Item::Data(d) => cx.prog.data(d).shape is Shape::Enum(_),
+            _ => false,
+        };
+        if !is_brought { continue };
+        out.modules[m].brings.push(cx.names.text(name_of(cx, of)).to_buf())
     };
     for &(file, i) in &outer {
         let Some(&m) = at.get(&file) else { continue };
@@ -96,16 +138,25 @@ fn row(
 ) -> Option<u32> with Alloc, Panic {
     if let Some(&r) = known.get(&i) { return r };
     let r = match order_of(cx, i) {
-        Some(Order { file, .. }) if !cx.scopes.module(FileId(file)).std
+        Some(Order { file, item, closure, .. }) if !cx.scopes.module(FileId(file)).std
             && !(i is Item::Canon(_)) => {
             let n = u32::try_from(items.len()).expect("a program has fewer than 2^32 items");
             let name = cx.names.text(name_of(cx, i)).to_buf();
             items.push(Named {
                 name,
                 file,
+                item,
                 function: i is Item::Fn(_),
+                answers: if let Item::Handler(h) = i {
+                    cx.prog.handler(h).from is HandlerText::Impl(_)
+                } else {
+                    false
+                },
+                closure: closure != 0,
                 seen: seen(cx, i),
                 names: Buf::new(),
+                calls: false,
+                impls: Buf::new(),
             });
             Some(n)
         },
@@ -117,13 +168,12 @@ fn row(
 
 fn seen(cx: &Cx, i: Item) -> Seen with Panic {
     match i {
-        Item::Handler(h) if cx.prog.handler(h).from is HandlerText::Handler(_) => Read,
+        Item::Handler(h) => match cx.prog.handler(h).from {
+            HandlerText::Handler(r) => if cx.hir.handlers[r].public { Read } else { Within },
+            HandlerText::Impl(_) | HandlerText::None => Published,
+        },
         Item::Const(c) => {
-            if cx.hir.consts[usize::from(cx.prog.const_of(c).from)].name == WILD {
-                Tested
-            } else {
-                Run
-            }
+            if cx.hir.consts[cx.prog.const_of(c).from].public { Run } else { Tested }
         },
         Item::Fn(f) if !cx.prog.fn_of(f).public => Within,
         _ => Published,

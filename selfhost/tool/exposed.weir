@@ -1,16 +1,26 @@
-// What of a module's text the checks of other modules read. They read every declaration, a handler's
-// clauses, a `const`'s value and a trait's provided methods, and of a `pub` function its head: what its
-// body does they are told by the `.iface`. A private function is its module's own, but that one which
-// any of that names is read whole (elab::reach).
+// What of a module's text the checks of other modules read (docs/selfhosting.md "A check again"). They
+// read every declaration, a handler's clauses, a `const`'s value and a trait's provided methods, and of
+// a `pub` function its head: what its body does they are told by the `.iface`. A private function,
+// handler or `const` is its module's own, but one that a clause, a type or a provided method names,
+// which they read whole (elab::reach). Which are named so only the program elaborated says
+// (tool::edited); by the text it is some of those of a name that something read has (`Code::open`). Of
+// a private method they may meet that it is there, before a trait's of its name.
 //
-// So a module whose exposed text is as it was looks to every other as it did. Comments and blank
-// space are in neither.
+// Two texts are the same where their tokens are and the names in them that may be a function's or an
+// import's are of the same: such a name counts with the path it is imported by, or with the heads of the
+// module's functions of that name. So a `use` line that changes what a name is of changes who has the
+// name, and one that binds what nobody names nothing, but where that is a trait or an enum, whose
+// methods and variants are there unnamed: which those are the program elaborated says too.
+//
+// So a module whose exposed text is as it was, and the bodies of whose private functions that others
+// read are, looks to every other as it did. Comments and blank space are in neither.
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
+use std::map::{HashMap};
 use std::set::{HashSet};
 use std::test::{assert};
-use surface::lex::{lex_at};
+use surface::lex::{Lexed, lex_at};
 use surface::parse::{outline};
 use surface::token::{Syntax, Tok, text};
 use surface::tree::{Id, Kind, Tree};
@@ -18,16 +28,23 @@ use tool::sum::{Key, Sum};
 
 pub struct Exposed: forget copy {
     pub sum: Sum,
+    // Whether any of it is code, which says less of what it names than a declaration does.
+    pub runs: Bool,
     // Whether it says what C links: two modules may name one symbol, which neither sees of the other.
     pub links: Bool,
 }
 
-// A function as the source has it.
+// A function as the source has it, or a private handler or `const`.
 pub struct Code {
     pub name: Buf<u8>,
+    // The item it is, or is in, by its place among those of the file that are no `use`.
+    pub item: u32,
+    // Of it, and of the head of the `impl` it is in.
     pub sum: Sum,
-    // Whether it is an `impl`'s for a trait, or a trait's own.
+    // Whether it is no function of its own: a trait's or an `impl`'s for one, a handler, a `const`.
     pub clause: Bool,
+    // Whether it is private and of a name that something read of the module has.
+    pub open: Bool,
 }
 
 impl Encode for Exposed = DeriveEncode;
@@ -49,48 +66,73 @@ struct Part: forget copy {
     hi: u32,
 }
 
-// A private function: its name, and all of it.
-struct Private: forget copy {
-    name: (u32, u32),
+const NOTHING: Part = Part { lo: 0, hi: 0 };
+
+struct Function: forget copy {
+    name: Part,
+    // The head of its `impl`, what is before its body, and all of it.
+    of: Part,
+    head: Part,
     whole: Part,
+    item: u32,
+    clause: Bool,
+    private: Bool,
 }
 
 struct Parts {
     read: Buf<Part>,
-    private: Buf<Private>,
-    // Every function, and whether it is a clause.
-    code: Buf<(Private, Bool)>,
-    // Whether code is among what is read, which says less of what it names than a declaration does.
+    // The names of private methods, which are read, but name nothing.
+    bare: Buf<Part>,
+    all: Buf<Function>,
     runs: Bool,
     links: Bool,
 }
 
-// The exposed text of the module that `src` is, and its functions, hashed under `by`; `None` where it does not parse.
+// The exposed text of the module that `src` is, and its functions, hashed under `by`; `None` where it
+// does not parse.
 pub fn exposed(src: &[u8], by: Key) -> Option<(Exposed, Buf<Code>)> with Alloc, Panic {
     let wrong = false;
     let t = with Wrong(&mut wrong) { outline(src) };
     if wrong { return None };
     let ps = Parts {
         read: Buf::new(),
-        private: Buf::new(),
-        code: Buf::new(),
+        bare: Buf::new(),
+        all: Buf::new(),
         runs: false,
         links: false,
     };
-    let uses: Buf<Part> = Buf::new();
+    // What each name that may be an import's or a function's is of.
+    let means: HashMap<&[u8], Buf<u8>> = HashMap::new();
+    let item = 0u32;
     for i in t.nodes(t.root()) {
+        if t.is(i, Kind::Use) {
+            binds(src, all(&t, i), &mut means);
+            continue
+        };
+        let at = item;
+        item += 1;
         match t.kind(i) ?? continue {
-            Kind::Use => uses.push(all(&t, i)),
-            Kind::Fn => function(&t, src, i, &mut ps),
-            Kind::Impl => members(&t, src, i, &mut ps),
+            Kind::Fn => function(&t, src, i, NOTHING, at, &mut ps),
+            Kind::Impl => members(&t, src, i, at, &mut ps),
             Kind::Struct | Kind::Enum | Kind::Effect | Kind::LimitItem | Kind::RowItem => {
                 ps.read.push(all(&t, i))
+            },
+            k if k is Kind::Handler | Kind::Const && !is_marked(&t, src, i) => {
+                let word: &[u8] = if k is Kind::Const { b"const" } else { b"handler" };
+                match named(&t, src, i, word) {
+                    Some(f) => {
+                        ps.all.push(Function { item: at, clause: true, private: true, ..f })
+                    },
+                    None => ps.read.push(all(&t, i)),
+                }
             },
             k => {
                 ps.links |= k is Kind::Extern | Kind::Static;
                 if k is Kind::Trait {
                     for m in t.nodes(i) {
-                        if let Some(p) = named(&t, src, m) { ps.code.push((p, true)) }
+                        if let Some(f) = named(&t, src, m, b"fn") {
+                            ps.all.push(Function { item: at, clause: true, ..f })
+                        }
                     }
                 };
                 ps.runs = true;
@@ -98,75 +140,186 @@ pub fn exposed(src: &[u8], by: Key) -> Option<(Exposed, Buf<Code>)> with Alloc, 
             },
         }
     };
-    let named: HashSet<&[u8]> = HashSet::new();
-    for &p in &ps.read { names(src, p, &mut named) };
-    // Those a private function names are named too, once it is read.
+    let Parts { read, bare, all, runs, links } = ps;
+    for f in &all {
+        let n = text(src, f.name.lo, f.name.hi);
+        let to = means.get_or_insert_with(n, || Buf::new());
+        spell(src, f.of, None, to);
+        spell(src, f.head, None, to)
+    };
+    let names: HashSet<&[u8]> = HashSet::new();
+    // A field's default and an `impl`'s `const` are code.
+    for &p in &read { runs |= idents(src, p, &mut names) };
+    // Those that it may name, those that these may, and so on.
+    let open: HashSet<u32> = HashSet::new();
+    let left: Buf<Function> = Buf::new();
+    for f in &all { if f.private { left.push(*f) } };
     loop {
         let more: Buf<Part> = Buf::new();
-        ps.private.retain(|f| {
-            let is = named.contains(&text(src, f.name.0, f.name.1));
-            if is { more.push(f.whole) };
+        left.retain(|f| {
+            let is = names.contains(&text(src, f.name.lo, f.name.hi));
+            if is {
+                more.push(f.whole);
+                open.insert(f.whole.lo);
+            };
             !is
         });
         if more.is_empty() { break };
-        ps.runs = true;
-        for &p in &more { names(src, p, &mut named) };
-        ps.read.append(&mut more)
+        for &p in &more {
+            let _ = idents(src, p, &mut names);
+        }
     };
-    // Which import a method called in code is of may hang on one that nothing names.
-    for &u in &uses { if ps.runs || is_named(src, u, &named) { ps.read.push(u) } };
-    ps.read.sort_by_key(|p| p.lo);
-    let all: Buf<u8> = Buf::new();
-    for &p in &ps.read { tokens(src, p, &mut all) };
-    let sum = by.sum(&all);
-    let code: Buf<Code> = Buf::with_capacity(ps.code.len());
-    for (f, clause) in &ps.code {
-        all.clear();
-        tokens(src, f.whole, &mut all);
-        let name = text(src, f.name.0, f.name.1).to_buf();
-        code.push(Code { name, sum: by.sum(&all), clause: *clause })
+    read.append(&mut bare);
+    read.sort_by_key(|p| (p.lo, p.hi));
+    let out: Buf<u8> = Buf::new();
+    for &p in &read { spell(src, p, Some(&means), &mut out) };
+    let is = Exposed { sum: by.sum(&out), runs, links };
+    let code: Buf<Code> = Buf::with_capacity(all.len());
+    for f in &all {
+        out.clear();
+        spell(src, f.of, Some(&means), &mut out);
+        spell(src, f.whole, Some(&means), &mut out);
+        code.push(Code {
+            name: text(src, f.name.lo, f.name.hi).to_buf(),
+            item: f.item,
+            sum: by.sum(&out),
+            clause: f.clause,
+            open: open.contains(&f.whole.lo),
+        })
     };
-    Some((Exposed { sum, links: ps.links }, code))
+    Some((is, code))
 }
 
-// Adds the tokens of `p`, a line each.
-fn tokens(src: &[u8], p: Part, to: &mut Buf<u8>) with Alloc, Panic {
-    let wrong = false;
+// Adds what the `use` at `p` binds, each name with the path of what it is of.
+fn binds(src: &[u8], p: Part, to: &mut HashMap<&{src} [u8], Buf<u8>>) with Alloc, Panic {
+    let (path, one): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    let listed = false;
+    // The last name read, which is what is bound.
+    let last: Option<&[u8]> = None;
     let part = text(src, p.lo, p.hi);
-    let toks = with Wrong(&mut wrong) { lex_at(part, 0) };
+    let toks = solid(part);
     for &k in &toks.solid {
         let t = toks.toks[k];
-        to.extend_from_slice(text(part, t.lo, t.hi));
-        to.push(b'\n')
+        match text(part, t.lo, t.hi) {
+            b"{" => {
+                listed = true;
+                last = None
+            },
+            b"," | b"}" | b";" => {
+                if let Some(n) = last.take() {
+                    let of = path.clone();
+                    of.extend_from_slice(&one);
+                    to.insert(n, of);
+                };
+                one.clear()
+            },
+            w => {
+                if t.tok is Tok::Ident(_) { last = Some(text(src, p.lo + t.lo, p.lo + t.hi)) };
+                let of = if listed { &mut one } else { &mut path };
+                of.extend_from_slice(w);
+                of.push(b' ')
+            },
+        }
     }
+}
+
+fn solid(part: &[u8]) -> Lexed with Alloc, Panic {
+    let wrong = false;
+    with Wrong(&mut wrong) { lex_at(part, 0) }
+}
+
+// Whether the token at `k` is a name that may be a function's or an import's: neither what is declared
+// or labelled, `x: …`, nor a field.
+fn may_name(part: &[u8], toks: &Lexed, k: usize) -> Bool with Panic {
+    let word = |k: usize| match toks.solid.as_slice().get(k) {
+        Some(&i) => {
+            let t = toks.toks[i];
+            text(part, t.lo, t.hi)
+        },
+        None => b"",
+    };
+    let i = usize::from(toks.solid[k]);
+    if !(toks.toks[i].tok is Tok::Ident(_)) { return false };
+    let next = word(k + 1);
+    if next == b":" { return false };
+    k == 0 || word(k - 1) != b"." || next is b"(" | b"::"
+}
+
+// Adds the tokens of `p`, a line each, a name with what it `means`.
+fn spell(src: &[u8], p: Part, means: Option<&HashMap<&[u8], Buf<u8>>>, to: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+{
+    let part = text(src, p.lo, p.hi);
+    let toks = solid(part);
+    for &i in &toks.solid, k in 0usize.. {
+        let t = toks.toks[i];
+        let w = text(part, t.lo, t.hi);
+        to.extend_from_slice(w);
+        to.push(b'\n');
+        if let Some(means) = means {
+            if let Some(of) = means.get(&w) {
+                if may_name(part, &toks, k) {
+                    to.extend_from_slice(of);
+                    to.push(b'\n')
+                }
+            }
+        }
+    }
+}
+
+// Adds the names of `p` that may be a function's; whether a value is given there, `= …`.
+fn idents(src: &[u8], p: Part, to: &mut HashSet<&{src} [u8]>) -> Bool with Alloc, Panic {
+    let part = text(src, p.lo, p.hi);
+    let toks = solid(part);
+    let gives = false;
+    for &i in &toks.solid, k in 0usize.. {
+        let t = toks.toks[i];
+        gives |= text(part, t.lo, t.hi) == b"=";
+        if may_name(part, &toks, k) {
+            to.insert(text(src, p.lo + t.lo, p.lo + t.hi));
+        }
+    };
+    gives
 }
 
 fn all(t: &Tree, i: Id) -> Part with Panic {
     Part { lo: t.lo(i), hi: t.hi(i) }
 }
 
-// Function `i`: its head where it is `pub`, else among those that may be named.
-fn function(t: &Tree, src: &[u8], i: Id, to: &mut Parts) with Alloc, Panic {
-    let marked = false;
-    for k in t.tokens(i) {
-        let w = t.text(src, k);
-        marked |= w is b"pub" | b"export";
-        to.links |= w == b"export"
+// Function `i` of item `at`, in an `impl` whose head is `of`: its head is read where it is `pub`.
+fn function(t: &Tree, src: &[u8], i: Id, of: Part, at: u32, to: &mut Parts) with Alloc, Panic {
+    let marked = is_marked(t, src, i);
+    for k in t.tokens(i) { to.links |= t.text(src, k) == b"export" };
+    let Some(f) = named(t, src, i, b"fn") else {
+        to.read.push(all(t, i));
+        return
     };
-    let f = named(t, src, i);
-    if let Some(f) = f { to.code.push((f, false)) };
-    match f {
-        Some(f) if !marked => to.private.push(f),
-        _ => to.read.push(head(t, i)),
-    }
+    to.all.push(Function { of, item: at, private: !marked, ..f });
+    if marked { to.read.push(f.head) } else if of.hi != 0 { to.bare.push(f.name) }
 }
 
-// Function `i` with its name, which comes after `fn`.
-fn named(t: &Tree, src: &[u8], i: Id) -> Option<Private> with Panic {
+fn is_marked(t: &Tree, src: &[u8], i: Id) -> Bool with Panic {
+    for k in t.tokens(i) { if t.text(src, k) is b"pub" | b"export" { return true } };
+    false
+}
+
+// Item `i`, whose name comes after `word`, as a function that is `pub` and in no `impl`.
+fn named(t: &Tree, src: &[u8], i: Id, word: &[u8]) -> Option<Function> with Panic {
     let next = false;
     for k in t.tokens(i) {
-        if next { return Some(Private { name: (t.lo(k), t.hi(k)), whole: all(t, i) }) };
-        next = t.text(src, k) == b"fn"
+        if next {
+            return Some(Function {
+                name: Part { lo: t.lo(k), hi: t.hi(k) },
+                of: NOTHING,
+                head: head(t, i),
+                whole: all(t, i),
+                item: 0,
+                clause: false,
+                private: false,
+            })
+        };
+        next = t.text(src, k) == word
     };
     None
 }
@@ -174,73 +327,98 @@ fn named(t: &Tree, src: &[u8], i: Id) -> Option<Private> with Panic {
 // What is before the body of `i`.
 fn head(t: &Tree, i: Id) -> Part with Panic {
     for c in t.nodes(i) {
-        if t.kind(c) is Some(Kind::Unread | Kind::ExprBlock) {
+        if t.kind(c) is Some(Kind::Unread | Kind::Block) {
             return Part { lo: t.lo(i), hi: t.lo(c) }
         }
     };
     all(t, i)
 }
 
-// The members of `impl` `i`.
-fn members(t: &Tree, src: &[u8], i: Id, to: &mut Parts) with Alloc, Panic {
+// The members of `impl` `i`, item `at`.
+fn members(t: &Tree, src: &[u8], i: Id, at: u32, to: &mut Parts) with Alloc, Panic {
     let answers = t.child(i, Kind::ImplTrait).is_some();
     let lo = t.lo(i);
+    let of = Part { lo, hi: t.hi(i) };
+    for k in t.tokens(i) {
+        if t.text(src, k) == b"{" {
+            of.hi = t.hi(k);
+            break
+        }
+    };
     for m in t.nodes(i) {
         if !t.is(m, Kind::ImplMethod) { continue };
         to.read.push(Part { lo, hi: t.lo(m) });
         lo = t.hi(m);
         if !answers {
-            function(t, src, m, to);
+            function(t, src, m, of, at, to);
             continue
         };
-        if let Some(f) = named(t, src, m) { to.code.push((f, true)) };
-        to.read.push(head(t, m))
+        if let Some(f) = named(t, src, m, b"fn") {
+            to.all.push(Function { of, item: at, clause: true, ..f });
+            to.read.push(f.head)
+        }
     };
     to.read.push(Part { lo, hi: t.hi(i) })
 }
 
-// Adds the identifiers of `p`.
-fn names(src: &[u8], p: Part, to: &mut HashSet<&{src} [u8]>) with Alloc, Panic {
-    let wrong = false;
-    let part = text(src, p.lo, p.hi);
-    let toks = with Wrong(&mut wrong) { lex_at(part, 0) };
-    for k in &toks.solid {
-        let t = toks.toks[usize::from(*k)];
-        if t.tok is Tok::Ident(_) {
-            to.insert(text(src, p.lo + t.lo, p.lo + t.hi));
-        }
-    }
-}
-
-// Whether something that the `use` at `p` binds is `named`: its last names are.
-fn is_named(src: &[u8], p: Part, named: &HashSet<&[u8]>) -> Bool with Alloc, Panic {
-    let all: HashSet<&[u8]> = HashSet::new();
-    names(src, p, &mut all);
-    for n in &all { if named.contains(n) { return true } };
-    false
+// Whether two texts are the same to other modules.
+fn is_same(a: &[u8], b: &[u8]) -> Bool with Alloc, Panic {
+    let (Some(a), Some(b)) = (exposed(a, Key(1, 2)), exposed(b, Key(1, 2))) else { return false };
+    a.0.sum == b.0.sum
 }
 
 #[test]
 fn a_body_is_not_exposed() with Alloc, Panic {
-    let is_same = |a: &[u8], b: &[u8]| {
-        let (Some(a), Some(b)) = (exposed(a, Key(1, 2)), exposed(b, Key(1, 2))) else {
-            return false
-        };
-        a.0.sum == b.0.sum
-    };
-    let was = b"use m::{T};\npub fn f(x: T) -> T { x }\n";
-    assert(is_same(was, b"use m::{T};\n// Says so.\npub fn f(x: T) -> T { g(x) }\n"), "a body");
-    assert(!is_same(was, b"use m::{T};\npub fn f(y: T) -> T { x }\n"), "a head");
-    assert(
-        is_same(was, b"use m::{T, U};\nfn g() {}\npub fn f(x: T) -> T { x }\n") == false,
-        "a use",
-    );
-    assert(
-        is_same(was, b"use n::{U};\nuse m::{T};\nfn g() {}\npub fn f(x: T) -> T { x }\n"),
-        "own",
-    );
-    let clause = b"handler H for E { fn op() { g() } }\nfn g() { h() }\nfn h() { 1 }\n";
-    let other = b"handler H for E { fn op() { g() } }\nfn g() { h() }\nfn h() { 2 }\n";
-    assert(!is_same(clause, other), "what a clause runs");
+    let was = b"use m::{T};\npub fn f(x: T) { x }\n";
+    assert(is_same(was, b"use m::{T};\n// Says so.\npub fn f(x: T) { g(x) }\n"), "a body");
+    // A body that the outline reads, for the length in it.
+    assert(is_same(was, b"use m::{T};\npub fn f(x: T) { [0; 2 * 3] }\n"), "a body that is read");
+    assert(!is_same(was, b"use m::{T};\npub fn f(y: T) { x }\n"), "a head");
     assert(exposed(b"fn f( {", Key(1, 2)).is_none(), "no text of a module that does not parse")
+}
+
+#[test]
+fn an_import_is_of_who_names_it() with Alloc, Panic {
+    let was = b"use m::{T};\npub fn f(x: T) { x }\n";
+    assert(is_same(was, b"use m::{T, U};\nfn g() {}\npub fn f(x: T) { x }\n"), "a use");
+    assert(!is_same(was, b"use n::{T};\npub fn f(x: T) { x }\n"), "another's of the name")
+}
+
+#[test]
+fn a_private_method_is_there() with Alloc, Panic {
+    assert(!is_same(b"impl T { }\n", b"impl T { fn f() { } }\n"), "a method that is there");
+    assert(is_same(b"impl T { fn f() { } }\n", b"impl T { fn f() { 1 } }\n"), "its body")
+}
+
+fn code(src: &[u8], f: &[u8]) -> Code with Alloc, Panic {
+    let (_, all) = exposed(src, Key(1, 2)).expect("it parses");
+    let at = all.iter().position(|c| c.name.as_bytes() == f).expect("it is there");
+    all.swap_remove(at)
+}
+
+#[test]
+fn what_is_read_may_name_a_function() with Alloc, Panic {
+    let clause = b"pub handler H for E { fn op() { g() } }\nfn g() { h() }\nfn h() { }\n";
+    let (g, h) = (code(clause, b"g"), code(clause, b"h"));
+    assert(g.open && g.item == 1, "what a clause runs");
+    assert(h.open && h.item == 2, "what that runs");
+    let field = b"struct S { g: u32 }\npub fn f(g: u32) { g() }\nfn g() { }\n";
+    let g = code(field, b"g");
+    assert(!g.open, "a field's name and a parameter's")
+}
+
+#[test]
+fn a_name_is_what_it_is_of() with Alloc, Panic {
+    let sum = |before: &[u8]| {
+        let s = before.to_buf();
+        s.extend_from_slice(b"fn f() { g() }\n");
+        let f = code(&s, b"f");
+        f.sum
+    };
+    let was = sum(b"use m::{g};\n");
+    assert(was != sum(b"use n::{g};\n"), "another");
+    assert(was == sum(b"use m::{h, g};\n"), "the same");
+    let was = sum(b"fn g() {}\n");
+    assert(was != sum(b"fn g(x: T) {}\n"), "of another head");
+    assert(was == sum(b"fn g() { 1 }\n"), "of another body")
 }
