@@ -12,12 +12,14 @@ use tool::os::{Open, Os};
 pub struct Program {
     args: Buf<Buf<u8>>,
     vars: Buf<(Buf<u8>, Buf<u8>)>,
+    // Whether what it starts ends with it (`Exec::kill`) and no terminal's signal reaches either.
+    pub apart: Bool,
 }
 
 impl Program {
     // `name` is found on `PATH` where it has no `/`.
     pub fn new(name: &[u8]) -> Program with Alloc {
-        let p = Program { args: Buf::new(), vars: Buf::new() };
+        let p = Program { args: Buf::new(), vars: Buf::new(), apart: false };
         p.arg(name);
         p
     }
@@ -86,6 +88,27 @@ impl Display for End {
 
 const SIGKILL: i32 = 9;
 
+// It comes once a program that this one started ends.
+const SIGCHLD: i32 = 17;
+
+// By which a user or the system ends a process, each with its bit in a set: SIGHUP, SIGINT, SIGQUIT and
+// SIGTERM.
+const ENDS: [(i32, u64); 4] = [(1, 1), (2, 1 << 1), (3, 1 << 2), (15, 1 << 14)];
+
+// The bits of those that this process does not ignore, and of SIGCHLD.
+fn stops() -> [u64; 16] with Os {
+    let all = [0u64; 16];
+    all[0] = 1 << 16;
+    for &(n, bit) in &ENDS { if !ignores(n) { all[0] |= bit } };
+    all
+}
+
+// The first of those that end this process that waits, or comes within `ms` milliseconds; `None` before
+// that where a program ends.
+fn stopped(ms: i64) -> Option<i32> with Os {
+    first_of(&stops(), ms).filter(|n| *n != SIGCHLD)
+}
+
 // Linux's, of the signals that end a program.
 fn signal_name(n: u8) -> Option<Str> {
     Some(match n {
@@ -112,6 +135,7 @@ fn signal_name(n: u8) -> Option<Str> {
 // A program started and not waited for.
 pub struct Child: linear {
     process: i32,
+    apart: Bool,
     out: Buf<u8>,
     err: Buf<u8>,
     // Its wait status, once `await_one` saw it end.
@@ -130,12 +154,12 @@ pub effect Exec {
     // The two halves of `execute`: other programs run between them.
     fn start(p: &Program) -> Result<Child, ErrorKind>;
     fn finish(c: Child) -> Result<Ran, ErrorKind>;
-    // Until `let_go`, SIGINT and SIGTERM do not end this process: `await_one` tells of them. A program
-    // started meanwhile does not hear them.
+    // Until `let_go`, SIGHUP, SIGINT, SIGQUIT and SIGTERM do not end this process: `await_one` tells of
+    // them, but of one that it was started to ignore.
     fn hold();
     // Waits until one of `going`, or more, `has_ended`; the signal, where one comes first.
     fn await_one(going: &mut Buf<Child>) -> Option<i32>;
-    // Ends the program, and all it wrote is gone.
+    // Ends the program, and those it started where it is `apart`; all it wrote is gone.
     fn kill(c: Child);
     // The signals end this process again, as the one it was told of does now.
     fn let_go(told: Option<i32>);
@@ -169,7 +193,7 @@ pub handler OnHost for Exec with Os, Env, Alloc {
         ended(c)
     }
     fn hold() {
-        hold_signals(true)
+        hold_set(&stops(), true)
     }
     fn await_one(going) {
         loop {
@@ -179,17 +203,19 @@ pub handler OnHost for Exec with Os, Env, Alloc {
                 any |= c.status.is_some()
             };
             // Before one that ended is answered: what was told to stop starts no other.
-            if let Some(n) = signalled() { return Some(n) };
+            if let Some(n) = stopped(0) { return Some(n) };
             if any { return None };
-            if let Some(n) = await_signal(1_000) { return Some(n) }
+            if let Some(n) = stopped(1_000) { return Some(n) }
         }
     }
     fn kill(c) {
-        if c.status.is_none() { send_signal(c.process, SIGKILL) };
+        if c.status.is_none() {
+            send_signal(if c.apart { 0 -% c.process } else { c.process }, SIGKILL)
+        };
         let _ = ended(c);
     }
     fn let_go(told) {
-        hold_signals(false);
+        hold_set(&stops(), false);
         if let Some(n) = told { send_signal(process_id(), n) }
     }
     fn processors() {
@@ -216,8 +242,10 @@ fn started(p: &Program) -> Result<Child, ErrorKind> with Os, Env, Alloc {
             return Err(e)
         },
     };
-    match spawn(&args, &env, &out, &err) {
-        Ok(process) => Ok(Child { process, out, err, status: None }),
+    // One that ignores it, as it may have been started to, is told of no program's end.
+    heed(SIGCHLD);
+    match spawn(&args, &env, &out, &err, p.apart) {
+        Ok(process) => Ok(Child { process, apart: p.apart, out, err, status: None }),
         Err(e) => {
             let _ = (remove_path(&out), remove_path(&err));
             Err(e)
@@ -226,7 +254,7 @@ fn started(p: &Program) -> Result<Child, ErrorKind> with Os, Env, Alloc {
 }
 
 fn ended(c: Child) -> Result<Ran, ErrorKind> with Os, Alloc {
-    let Child { process, out, err, status } = c;
+    let Child { process, out, err, status, .. } = c;
     let status = match status {
         Some(s) => Ok(s),
         None => wait_for(process),

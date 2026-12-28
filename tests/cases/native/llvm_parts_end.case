@@ -1,0 +1,50 @@
+# A signal ends a build in parts and all that it started, a clang behind a script that waits for it
+# too, and leaves no file; one that the build was started to ignore ends nothing. A clang holds back no
+# signal that `weir` does.
+-- file p.weir
+#[inline(never)]
+fn one(n: Int) -> Int { n *% 3 }
+#[inline(never)]
+fn two(n: Int) -> Int { one(n) +% one(n +% 1) }
+#[inline(never)]
+fn three(n: Int) -> Int { two(n) *% one(n) }
+fn main() -> Int { three(two(1)) }
+-- file waits
+#!/bin/sh
+# A clang that never ends, behind a script that waits for it as a wrapper may.
+[ "$1" = --version ] && exec clang "$@"
+sleep 86397
+exit
+-- file slow
+#!/bin/sh
+[ "$1" = --version ] || { grep SigBlk /proc/self/status >> held; sleep 1; }
+exec clang "$@"
+-- file go.sh
+export TMPDIR=$PWD/tmp; mkdir tmp; chmod +x waits slow
+# Those of this case alone: another may run beside it.
+clangs() { for d in /proc/[0-9]*; do [ "$(readlink $d/cwd)" = "$PWD" ] && tr '\0' ' ' < $d/cmdline 2> /dev/null | grep -x 'sleep 86397 '; done | wc -l; }
+# A shell has its background programs ignore SIGINT and SIGQUIT.
+build() { exec env --default-signal=HUP,INT,QUIT $1 WEIR_BACKEND= WEIR_BUILD_PARTS=4 WEIR_CLANG=./$2 "$WEIR" build -O -o p p.weir; }
+for s in HUP INT QUIT TERM
+do
+    build "" waits & w=$!
+    until [ $(clangs) -ge 1 ]; do sleep 0.05; done
+    kill -$s $w; wait $w 2> /dev/null; r=$?
+    for i in 1 2 3 4 5 6 7 8 9; do [ $(clangs) = 0 ] || sleep 0.1; done
+    echo "$s: ends $r, $(clangs) clangs and $(ls tmp | wc -l) files left"
+done
+build --ignore-signal=HUP slow & w=$!
+until [ -e held ]; do sleep 0.05; done
+kill -HUP $w; wait $w; echo "ignored: ends $?, $(ls tmp | wc -l) files left"
+sort -u held; [ $(wc -l < held) -gt 1 ] && echo "in parts"
+WEIR_RT=--report ./p | head -1
+-- run bash go.sh
+-- out
+HUP: ends 129, 0 clangs and 0 files left
+INT: ends 130, 0 clangs and 0 files left
+QUIT: ends 131, 0 clangs and 0 files left
+TERM: ends 143, 0 clangs and 0 files left
+ignored: ends 0, 0 files left
+SigBlk:	0000000000000000
+in parts
+outcome: value 1539

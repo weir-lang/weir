@@ -198,7 +198,7 @@ just bootstrap                                             # after a change to e
 - **The checker's quickest loop**: `weir build --unchecked -O selfhost/check.weir` by a self-hosted `weir` takes 12 s, and the program judges a `.w` file in milliseconds. A type error in it is then miscompiled, not told: `weir check selfhost/check.weir` comes first.
 - **`gate --only std` judges std by the checker the gate was built with**: build the gate again after a change to `selfhost/check/`.
 - **A halt of `selfhost/fuzz.weir` names its own handler**, not the program: `--loud`, then `--show <n>` with the last step's sixteen numbers, tells which.
-- **`weir build --unchecked` and `weir pack`** exist only in the self-hosted `weir`, and its `--help` leaves them out. The one builds a program without judging it, which the bootstrap does to judge its source once and not at each step. The other puts what a `weir` reads into the program: std, the runtime's objects for each machine, the C runtime for the flags that need clang, and the documents of `weir explain` and `weir doc`.
+- **`weir build --unchecked`, `weir build --whole` and `weir pack`** exist only in the self-hosted `weir`, and its `--help` leaves them out. The first builds a program without judging it, which the bootstrap does to judge its source once and not at each step. The second is [below](#the-speed-of-what-it-builds). The last puts what a `weir` reads into the program: std, the runtime's objects for each machine, the C runtime for the flags that need clang, and the documents of `weir explain` and `weir doc`.
 - **Where a `weir` reads std from**: `$WEIR_ROOT`, else out of itself where it was packed, else the tree it lies in. Working on `std/` or `selfhost/rt/`, set `WEIR_ROOT` to your tree.
 - **`just by=self quick`**, `rebless` and `lint` (or `WEIR_BY=self` in your shell) do what those recipes do with `target/selfhost/weir`, and with no cargo and no clang. They name at the end what still needs the Rust crate and is not done. `quick` builds the tree's own gate and `weir`, whose command lines the gate runs. A case known to fail is a line of tests/cases/self.known, whichever part it is of: the gate fails on a failure that is not there and on a line that passes, and `target/by-self/gate --all` tells them all.
 
@@ -242,15 +242,17 @@ On 27 December 2026, x86-64, over 71 programs of `bench/` at `-O`, against the R
 
 Without clang the programs of the backend here took 1.15 times the instructions and 1.16 times the cycles of LLVM's in the mean; `utf8` took 2.6 times as many.
 
-**A large program is compiled in parts**, a clang each, since LLVM works on one at a time (`selfhost/native/parts.weir`):
+**A large program is compiled in parts**, a clang each, since LLVM works on one at a time (`selfhost/native/parts.weir`). `weir build -O --whole` has one clang compile it, for a program that is to be shipped: on four to twelve hardware threads it takes two to seven times as long to build, and what it makes takes from 4% more cycles to 7% fewer.
 
-- **The program is the same whatever the machine.** How it is cut is of the program alone, and the objects are linked in the order of the parts; the processors and the memory there are say only how many clangs run at once. Those are the ones `weir` may use, by its affinity mask and its control groups.
+- **How it is cut is of the program alone**, not of the machine, and the objects are linked in the order of the parts; the processors and the memory there are say only how many clangs run at once. Those are the ones `weir` may use, by its affinity mask and its control groups.
 - **A part is some 45,000 instructions of `Mir`**, 2 MB of IR: functions that call each other, those with the fewest callers put with them first. For LLVM to inline as it would in the whole, a part has copies of the small and the `#[inline]` functions that it calls in others, the nearest first, until they are half as much again as the part.
 - **A program under 225,000 instructions stays whole**, all of `bench/` among them. Cut in two or more, `serde` `twitter` took 4 to 6% more instructions and two patterns of `regex` 3% more, to save three seconds.
-- **Larger ones are as fast or a few percent slower** than one clang makes them: LLVM learns less of a function whose callers it does not all see. The table has what was measured.
+- **Larger ones took 0.96 to 1.07 of the cycles** of what one clang makes, by program: LLVM learns less of a function whose callers it does not all see. The table has what was measured. Of the programs measured `wgrep`, `selfhost/compile.weir` and `weir` itself are cut.
 - **Any linker links them**: the one here, `ld` and `lld` make programs that do the same.
 - **`-g`, `--remarks`, `--confine` and `--target` are of the parts too.** `--remarks` then tells of the parts, a loop once for each way LLVM left it. `--tsan`, `--emit-llvm` and `weir test --native`, which is not optimised, have the program whole.
-- **When clang fails on a part, the build says which** and ends with exit 7; a clang the kernel ended for want of memory is told by its signal. SIGINT and SIGTERM end every clang, and nothing is left in `$TMPDIR`.
+- **When clang fails on a part, the build says which** and ends with exit 7; a clang the kernel ended for want of memory is told by its signal. One that cannot start because the host has no room for another process waits for one of the others to end.
+- **SIGHUP, SIGINT, SIGQUIT and SIGTERM end every clang**, one behind a script that waits for it too, and nothing is left in `$TMPDIR`. Each clang leads a process group of its own, so a terminal's Ctrl-C reaches `weir` alone, which ends them. A signal that `weir` was started to ignore, as under `nohup`, ends nothing.
+- **A release of `weir` is not made in parts**: `scripts/release.sh` and `scripts/seed.sh` use the backend here, and no clang.
 
 On 28 December 2026, in parts beside one clang, the programs at `-O` on one thread:
 

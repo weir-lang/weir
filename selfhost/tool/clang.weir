@@ -8,6 +8,7 @@ use std::string::{String};
 use std::test::{assert, assert_eq};
 use machine::target::{Target};
 use native::options::{Options};
+use native::parts::{Part};
 use native::program::{Unwritten};
 use tool::cache::{cache_dir, cached, hash, store};
 use tool::request::{BuildOptions, Remarks};
@@ -29,6 +30,12 @@ const SOURCES: [Str; 3] = ["rt.c", "rt_dev.c", "rt_dev.h"];
 pub struct Unusable {
     pub found: String,
     pub why: String,
+}
+
+// Why a clang did not begin, and whether that is what else the host runs.
+struct Unbegun {
+    why: String,
+    busy: Bool,
 }
 
 // A compiler that is new enough.
@@ -88,12 +95,13 @@ impl Clang {
         Err(Unusable { why: found.clone(), found })
     }
 
-    // The objects of the program's parts, in their order, for `other` where that is not the machine
+    // The objects of the program's `parts`, in their order, for `other` where that is not the machine
     // clang runs on, and what clang said of each; or why there are none. As many clangs run at once as
     // the host has room for, which says nothing of what they make.
     pub fn objects(
         &self,
         program: &Unwritten,
+        parts: &[Part],
         options: &Options,
         other: Option<Target>,
         of: &BuildOptions,
@@ -103,7 +111,7 @@ impl Clang {
         let told: Option<i32> = None;
         let r = match make_fresh_dir(&temp_path(b"weir-build-")) {
             Ok(dir) => {
-                let r = self.made_in(&dir, program, options, other, of, &mut told);
+                let r = self.made_in(&dir, program, parts, options, other, of, &mut told);
                 remove_all(&dir);
                 r
             },
@@ -118,32 +126,35 @@ impl Clang {
         &self,
         dir: &[u8],
         program: &Unwritten,
+        parts: &[Part],
         options: &Options,
         other: Option<Target>,
         of: &BuildOptions,
         told: &mut Option<i32>,
     ) -> Result<(Buf<Buf<u8>>, String), String> with Files, Exec, Alloc {alloc: tail}, Panic {
-        let parts = program.parts();
         let room = Room::of_host(processors());
         let made: Buf<Option<Result<(Buf<u8>, String), String>>> = Buf::new();
         made.resize_with(parts.len(), || None);
         let (going, which): (Buf<Child>, Buf<usize>) = (Buf::new(), Buf::new());
         let (next, failed) = (0usize, false);
         loop {
-            while !failed && next < parts.len() && room.takes(parts[next].size) {
+            let full = false;
+            while !failed && !full && next < parts.len() && room.takes(parts[next].size) {
                 let ir = program.ir(&parts[next], options);
                 match self.begun(dir, next, &ir, other, of) {
                     Ok(c) => {
                         append(&mut going, c);
                         which.push(next);
-                        room.take(parts[next].size)
+                        room.take(parts[next].size);
+                        next += 1
                     },
-                    Err(why) => {
+                    // The host has room for it once another ends.
+                    Err(Unbegun { busy: true, .. }) if !going.is_empty() => full = true,
+                    Err(Unbegun { why, .. }) => {
                         made[next] = Some(Err(why));
                         failed = true
                     },
-                };
-                next += 1
+                }
             };
             if going.is_empty() { break };
             *told = await_one(&mut going);
@@ -183,12 +194,15 @@ impl Clang {
         ir: &[u8],
         other: Option<Target>,
         of: &BuildOptions,
-    ) -> Result<Child, String> with Files, Exec, Alloc {
+    ) -> Result<Child, Unbegun> with Files, Exec, Alloc {
         let (at, to) = paths(dir, k);
         if let Err(e) = write_file(&at, ir) {
-            return Err(String::from_fmt(f"cannot write {at}: {Failure(e)}"))
+            let why = String::from_fmt(f"cannot write {at}: {Failure(e)}");
+            return Err(Unbegun { why, busy: false })
         };
         let p = self.with_flags(of);
+        // It may be a script that waits for the clang it starts.
+        p.apart = true;
         if let Some(t) = other {
             p.args(
                 &[
@@ -206,7 +220,10 @@ impl Clang {
         p.arg(&at);
         p.args(&["-o"]);
         p.arg(&to);
-        start(&p).map_err(|e| unstarted(&self.name, e))
+        // Too many processes, or too little memory for one more.
+        start(&p).map_err(
+            |e| Unbegun { why: unstarted(&self.name, e), busy: e is WouldBlock | OutOfMemory },
+        )
     }
 
     // The object of part `k`, which `c` made, and what it said.
