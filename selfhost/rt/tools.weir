@@ -3,7 +3,7 @@
 use std::raw::{fn_addr, ptr_addr, slice_ptr};
 use rt::libc::{told, wide};
 use rt::linux;
-use rt::linux::{CHDIR, CLOSE, DIRECTORY, EXECVE, GETAFFINITY, GETDENTS64, GETPID, GETRANDOM, KILL, NANOSLEEP, PIPE2, SIGACTION, SIGPROCMASK, SIGTIMEDWAIT, UNAME, WAIT4, call, open};
+use rt::linux::{CHDIR, CLOSE, DIRECTORY, EXECVE, GETAFFINITY, GETDENTS64, GETPID, GETRANDOM, KILL, NANOSLEEP, PIPE2, SETPGID, SIGACTION, SIGPROCMASK, SIGTIMEDWAIT, UNAME, WAIT4, call, open};
 use rt::process::{PAGE, c_clone, map, unmap, exit_at_once};
 use rt::sys::{At, Heap, bytes, bytes_mut, copy};
 use std::num::{};
@@ -310,16 +310,25 @@ export "C" fn posix_spawn_file_actions_destroy(actions: usize) -> i32 with Heap 
 }
 
 // Of what C's attributes say, the signals whose handlers the new program does not have, nor ignores
-// them: the caller's own 336 bytes.
+// them, and those it holds back: the caller's own 336 bytes. Whether it begins a group of processes
+// is a flag alone.
 struct Attributes: forget {
     flags: i16,
     defaults: u64,
+    held: u64,
 }
 
+const SETPGROUP: i16 = 2;
 const SETSIGDEF: i16 = 4;
+const SETSIGMASK: i16 = 8;
 
 export "C" fn posix_spawnattr_init(attributes: usize) -> i32 {
-    *At::<Attributes>(attributes).get() = Attributes { flags: 0, defaults: 0 };
+    *At::<Attributes>(attributes).get() = Attributes { flags: 0, defaults: 0, held: 0 };
+    0
+}
+
+export "C" fn posix_spawnattr_setsigmask(attributes: usize, signals: usize) -> i32 {
+    At::<Attributes>(attributes).get().held = *At::<u64>(signals).get();
     0
 }
 
@@ -344,6 +353,10 @@ struct Spawn: forget {
     actions: At<Actions>,
     // The signals to be as they are where nobody said, one bit each.
     defaults: u64,
+    // Those it holds back, where that is not what its parent does.
+    held: Option<u64>,
+    // Whether it begins a group of processes.
+    leads: Bool,
     args: usize,
     env: usize,
     // Where programs are looked for, or 0.
@@ -415,6 +428,9 @@ fn prepared(s: &mut Spawn) -> Bool {
         let _ = call(SIGACTION, n.wrap(), ptr_addr(slice_ptr(&none[..])), 0, 8, 0, 0);
         rest &= rest -% 1
     };
+    if s.leads {
+        let _ = call(SETPGID, 0, 0, 0, 0, 0, 0);
+    };
     let o = if s.actions.is_none() { At(0) } else { s.actions.get().first };
     while !o.is_none() {
         let a = o.get();
@@ -445,7 +461,10 @@ fn prepared(s: &mut Spawn) -> Bool {
 export "C" fn weir_rt_spawned(at: usize) {
     let s = At::<Spawn>(at).get();
     if prepared(s) {
-        hold_back(at +% HELD, 0);
+        match s.held {
+            Some(set) => hold_back(ptr_addr(slice_ptr(&[set][..])), 0),
+            None => hold_back(at +% HELD, 0),
+        };
         let named = bytes(s.file, length(s.file)).contains(&b'/');
         s.failed = if named || s.dirs == 0 {
             run_at(s.file, s)
@@ -471,7 +490,9 @@ export "C" fn posix_spawnp(
     s.actions = At(actions);
     if attributes != 0 {
         let a = At::<Attributes>(attributes).get();
-        if a.flags & SETSIGDEF != 0 { s.defaults = a.defaults }
+        if a.flags & SETSIGDEF != 0 { s.defaults = a.defaults };
+        if a.flags & SETSIGMASK != 0 { s.held = Some(a.held) };
+        s.leads = a.flags & SETPGROUP != 0
     };
     s.args = args;
     s.env = env;

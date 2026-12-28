@@ -1,0 +1,84 @@
+// Programs drawn at random, in small parts: each thing is defined once, and what a part reads is there.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::rand::{Xoshiro, XoshiroRandom};
+use std::test::{assert, assert_eq};
+use native::drawn::{Kinds, program};
+use native::mir::{FunId, Global, Inst, Mir, Rep, Text, Val, each_use};
+use native::parts::{Holds, Part, parted};
+
+// Holds `p` to have what its functions and its globals name.
+fn reads(m: &Mir, p: &Part) with Alloc, Panic {
+    let funs: BitSet<FunId> = BitSet::new();
+    let (texts, globals): (BitSet<Text>, BitSet<Global>) = (BitSet::new(), BitSet::new());
+    for &(f, _) in &p.funs {
+        funs.insert(f);
+    };
+    for &(t, _) in &p.texts {
+        texts.insert(t);
+    };
+    for &(g, _) in &p.globals {
+        globals.insert(g);
+    };
+    let there = |v: Val| {
+        match v {
+            Val::Fun(f) => assert(funs.contains(f), "a function"),
+            Val::Text(t) => assert(texts.contains(t), "a text"),
+            Val::Global(g) => assert(globals.contains(g), "a global"),
+            _ => (),
+        }
+    };
+    for &(f, how) in &p.funs {
+        if how is Holds::Named { continue };
+        let f = *m.funs.at(f);
+        for i in f.code.of(&m.code) {
+            if let Inst::Call(_, _, g, _) = *i { there(Val::Fun(g)) };
+            each_use(m, f, *i, |v, _: Rep| there(v))
+        }
+    };
+    for &(g, _) in &p.globals {
+        if let Some(rows) = m.globals.at(g).value { for h in rows.of(&m.held) { there(h.val) } }
+    }
+}
+
+#[test]
+fn a_part_has_what_it_reads_and_one_defines_it() with Alloc {alloc: tail}, Panic {
+    with XoshiroRandom(Xoshiro::seed(1));
+    let several = 0usize;
+    for n in 0usize..300 {
+        let (m, _) = program(Kinds { steps: 40 });
+        let all = parted(&m, Some([20, 60, 200][n % 3]));
+        if 1 < all.len() { several += 1 };
+        let funs: BitSet<FunId> = BitSet::new();
+        let (texts, globals): (BitSet<Text>, BitSet<Global>) = (BitSet::new(), BitSet::new());
+        // What a part alone has, and what it only reads: of another's.
+        let read: Buf<FunId> = Buf::new();
+        let alone: BitSet<FunId> = BitSet::new();
+        for p in &all, k in 0usize.. {
+            reads(&m, p);
+            assert_eq(p.first, k == 0);
+            assert_eq(p.only, all.len() == 1);
+            for &(f, how) in &p.funs {
+                if how is Alone {
+                    alone.insert(f);
+                };
+                if how is Alone | Shared {
+                    assert(funs.insert(f), "one part defines a function")
+                } else {
+                    read.push(f)
+                }
+            };
+            for &(t, how) in &p.texts {
+                if how is Alone | Shared { assert(texts.insert(t), "one part defines a text") }
+            };
+            for &(g, how) in &p.globals {
+                if how is Alone | Shared { assert(globals.insert(g), "one part defines a global") }
+            };
+            for &(t, _) in &p.texts { assert(texts.contains(t), "the first to read it does") };
+            for &(g, _) in &p.globals { assert(globals.contains(g), "the first to read it does") }
+        };
+        for f in m.funs.ids() { assert(funs.contains(f), "a part defines each function") };
+        for f in &read { assert(!alone.contains(*f), "what another reads is shared") }
+    };
+    assert(100 < several, "most are of several parts")
+}

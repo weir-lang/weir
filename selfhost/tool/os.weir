@@ -47,9 +47,21 @@ pub effect Os {
     fn change_dir(path: &[u8]) -> Result<Unit, ErrorKind>;
     // Starts the program `args[0]` with the environment `env`, both strings end to end, its input
     // empty, its output and its errors written to the files `out` and `err`, and answers its number.
-    fn spawn(args: &[u8], env: &[u8], out: &[u8], err: &[u8]) -> Result<i32, ErrorKind>;
+    // `apart`: it leads a group of processes of its own, which no terminal's signal reaches, and holds
+    // back none that this process does.
+    fn spawn(
+        args: &[u8],
+        env: &[u8],
+        out: &[u8],
+        err: &[u8],
+        apart: Bool,
+    ) -> Result<i32, ErrorKind>;
     // Answers the wait status of a program `spawn` started, once it ends.
     fn wait_for(process: i32) -> Result<i32, ErrorKind>;
+    // The same, if it has ended.
+    fn has_ended(process: i32) -> Option<i32>;
+    // To the group that the process leads, where `process` is its number below 0.
+    fn send_signal(process: i32, signal: i32);
     // How many processors this process may run on.
     fn processor_count() -> usize;
     fn process_id() -> i32;
@@ -57,6 +69,13 @@ pub effect Os {
     fn hold_signals(yes: Bool);
     // The signal that waits, if one does.
     fn signalled() -> Option<i32>;
+    // Whether this process ignores the signal; and has it do what the system does.
+    fn ignores(signal: i32) -> Bool;
+    fn heed(signal: i32);
+    // Has the signals `of` wait for `first_of` (`true`), or do what they do.
+    fn hold_set(of: &[u64; 16], yes: Bool);
+    // The first of `of`, held, that waits or comes within `ms` milliseconds.
+    fn first_of(of: &[u64; 16], ms: i64) -> Option<i32>;
     // Milliseconds of a clock that only goes on.
     fn milliseconds() -> i64;
     fn is_terminal(fd: i32) -> Bool;
@@ -135,7 +154,7 @@ extern "C" fn c_spawn(
     pid: &mut i32,
     file: &u8,
     actions: &[u64; 16],
-    attributes: Option<&u64>,
+    attributes: Option<&[u64; 42]>,
     args: &Ptr<u8> in foreign,
     env: &Ptr<u8> in foreign,
 ) -> i32 with {block} link "posix_spawnp";
@@ -195,6 +214,35 @@ fn copy_string(p: Ptr<u8> in foreign, to: &mut Buf<u8>) with Alloc {
 
 // The bits of SIGINT (2) and SIGTERM (15) in glibc's `sigset_t`.
 const STOPS: [u64; 16] = [1 << 1 | 1 << 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+const WNOHANG: i32 = 1;
+
+extern "C" fn c_kill(process: i32, signal: i32) -> i32 with {block} link "kill";
+
+// Of C's `struct sigaction` the first word is what is done: 0 what the system does, 1 nothing.
+extern "C" fn c_sigaction(
+    signal: i32,
+    to: Option<&[u64; 19]>,
+    was: Option<&mut [u64; 19]>,
+) -> i32 with {block} link "sigaction";
+
+const IGNORED: u64 = 1;
+
+// Of `posix_spawn`'s attributes.
+const SETPGROUP: i16 = 2;
+const SETSIGMASK: i16 = 8;
+
+extern "C" fn c_attributes_init(a: &mut [u64; 42]) -> i32 with {block} link "posix_spawnattr_init";
+
+extern "C" fn c_attributes_flags(
+    a: &mut [u64; 42],
+    flags: i16,
+) -> i32 with {block} link "posix_spawnattr_setflags";
+
+extern "C" fn c_attributes_held(
+    a: &mut [u64; 42],
+    signals: &[u64; 16],
+) -> i32 with {block} link "posix_spawnattr_setsigmask";
 
 const SIG_BLOCK: i32 = 0;
 
@@ -328,7 +376,7 @@ handler Libc: link shared for Os with Alloc portable {
         let [first, ..] = path else { return Err(NotFound) };
         if c_chdir(first) == 0 { Ok(()) } else { Err(failure(unsafe { ptr_read(c_errno()) })) }
     }
-    fn spawn(args, env, out, err) {
+    fn spawn(args, env, out, err, apart) {
         let (argv, envp) = (starts(args), starts(env));
         let ([file, ..], [a, ..], [e, ..]) = (args, &argv[..], &envp[..]) else {
             return Err(NotFound)
@@ -339,9 +387,15 @@ handler Libc: link shared for Os with Alloc portable {
         c_actions_open(&mut actions, 0, &b"/dev/null\0"[0], 0, 0);
         c_actions_open(&mut actions, 1, out, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
         c_actions_open(&mut actions, 2, err, O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+        let attributes = [0u64; 42];
+        c_attributes_init(&mut attributes);
+        if apart {
+            c_attributes_flags(&mut attributes, SETPGROUP | SETSIGMASK);
+            c_attributes_held(&mut attributes, &[0; 16]);
+        };
         let pid = 0i32;
         // Its failure is its result, not `errno`.
-        let failed = c_spawn(&mut pid, file, &actions, None, a, e);
+        let failed = c_spawn(&mut pid, file, &actions, Some(&attributes), a, e);
         c_actions_end(&mut actions);
         if failed != 0 { Err(failure(failed)) } else { Ok(pid) }
     }
@@ -353,6 +407,13 @@ handler Libc: link shared for Os with Alloc portable {
         };
         Ok(status)
     }
+    fn has_ended(process) {
+        let status = 0i32;
+        if c_waitpid(process, &mut status, WNOHANG) == process { Some(status) } else { None }
+    }
+    fn send_signal(process, signal) {
+        c_kill(process, signal);
+    }
     fn processor_count() {
         processors()
     }
@@ -361,6 +422,21 @@ handler Libc: link shared for Os with Alloc portable {
     }
     fn hold_signals(yes) {
         c_sigmask(if yes { SIG_BLOCK } else { SIG_UNBLOCK }, &STOPS, None);
+    }
+    fn ignores(signal) {
+        let was = [0u64; 19];
+        c_sigaction(signal, None, Some(&mut was));
+        was[0] == IGNORED
+    }
+    fn heed(signal) {
+        c_sigaction(signal, Some(&[0; 19]), None);
+    }
+    fn hold_set(of, yes) {
+        c_sigmask(if yes { SIG_BLOCK } else { SIG_UNBLOCK }, of, None);
+    }
+    fn first_of(of, ms) {
+        let n = c_sigtimedwait(of, None, &[ms / 1_000, ms % 1_000 *% 1_000_000]);
+        if n < 0 { None } else { Some(n) }
     }
     fn signalled() {
         let n = c_sigtimedwait(&STOPS, None, &[0, 0]);
