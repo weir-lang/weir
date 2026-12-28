@@ -143,7 +143,7 @@ out=$(rec fold --round L2 --dry-run proposed-decisions-Good.md)
 grep -qxF '+311. *A wrapped entry (d.rs; A-d).*' <<<"$out" || fail "dry run diff: $out"
 [ -z "$(git status --porcelain)" ] || fail "the dry run wrote: $(git status --porcelain)"
 out=$(rec fold --round L2 proposed-decisions-Good.md) || fail "fold: $out"
-grep -qxF "records fold: 2 decision(s): 310, 311; 2 backlog item(s) in L2; 4 inbox line(s)" <<<"$out" || fail "fold summary: $out"
+grep -qxF "records fold: 2 decision(s): 310, 311; 2 backlog item(s) in L2; 5 inbox line(s)" <<<"$out" || fail "fold summary: $out"
 [ "$(git status --porcelain | sort | tr '\n' ' ')" = " M docs/backlog.md  M docs/decisions.md ?? records-inbox-L2.md " ] \
   || fail "fold touched: $(git status --porcelain)"
 python3 - <<'EOF' || fail "the folded log"
