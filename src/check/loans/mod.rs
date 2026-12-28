@@ -619,12 +619,16 @@ impl Checker<'_> {
                 .collect()
         };
         // A shared loan of a place holding `&mut`s freezes what they point to: what holds it may
-        // borrow through them (`get(&s.w)`).
+        // borrow through them (`get(&s.w)`). One past a handle is a shared borrow (W-Type clause
+        // 15).
+        let tps = self.scope.tparams.tps();
+        let writes = |x: &usize| (ctx.stood_ty(*x)).is_none_or(|t| self.idx.owned_mut_with(t, tps));
         let past = |of: &BTreeSet<usize>| -> Vec<Spot> {
             (of.iter().filter_map(|l| loans.get(l)))
                 .flat_map(|loan| {
-                    let itself = (!loan.excl && !loan.behind.is_empty()).then(|| loan.spot());
-                    loan.past.iter().cloned().chain(itself)
+                    let itself =
+                        !loan.excl && !loan.behind.is_empty() && loan.base.iter().any(writes);
+                    (loan.past.iter().cloned()).chain(itself.then(|| loan.spot()))
                 })
                 .collect()
         };
