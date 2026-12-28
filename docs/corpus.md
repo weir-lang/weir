@@ -1950,6 +1950,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-escape-closure-stores-where-its-own-capability-lends** ❌ R-Escape: the closure stores `&x` in what an op of its own capability lends, and is called with `h`, whose state leads to `r`
 
+**A-escape-cursor-handed-beside-an-exclusive-borrow** ✅ `run` writes through `it` where it points, in the local, and nothing past there: `out`, which it is handed too, is stored in no value of `pool`
+
 **A-escape-element-that-holds-a-shared-borrow-replaced** ✅ `replace` changes `*e`, an `Option<&Int>`: nothing is written past a shared borrow, so `s`, which `e` came out of, stays
 
 **R-escape-lock-runs-a-closure-by-its-name** ❌ R-Escape: the lock runs `f`, a closure bound before, which stores a borrow of the payload outside the lock
