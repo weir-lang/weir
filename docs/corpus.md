@@ -7779,7 +7779,7 @@ A fourth review (two code reviews, an interpreter review and an adversarial pass
 
 **R-loan-store-through-landing** ❌ R-Loan clause 28: a loop's store through an `&mut` replaces its last pass's borrow only where it lands in one holder. Here `pr` points to one of two. `q` points at `t` alone, so the loop is accepted and only the write to what `u.m` lent is refused
 
-**A-loan-value-holds-apart** ✅ R-Loan clause 32: R-loan-value-holds-both's neighbours: a borrow through another `&mut`, a sibling field's too, beside `&mut w`; two borrows used here, never in one value; the borrow taken once the value is spent; and a struct made to point into itself through a pointer nothing else holds
+**A-loan-value-holds-apart** ✅ R-Loan clause 32: R-loan-value-holds-both's neighbours: a borrow through another `&mut`, a sibling field's too, beside `&mut w`; two borrows used here, never in one value; the borrow taken once the value is spent; a struct made to point into itself through a pointer nothing else holds; and a pointer to a reborrow, alone in its struct
 
 **R-loan-value-holds-both** ❌ R-Loan clause 32: one value holds `&mut w`, `w` an `&mut`, beside a borrow taken through `w`: `take` writes by the one what the other freezes
 
