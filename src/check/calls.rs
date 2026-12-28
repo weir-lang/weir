@@ -1566,18 +1566,7 @@ impl<'p> Checker<'p> {
                 .flatten();
             out.holders.push(match (&info.ty, &lent) {
                 (Ty::Borrow(Mutability::Mut, t, _), Some(lp)) => self.landing(ctx, flow, lp, t),
-                (t, _) => (self.written_past(ctx, flow, t, &info.origins).into_iter())
-                    .flat_map(|(x, at)| match at {
-                        Some(at) => {
-                            let lp = LoanPlace {
-                                base: BTreeSet::from([x]),
-                                ..Default::default()
-                            };
-                            self.landing(ctx, flow, &lp, &at)
-                        }
-                        None => Landed::from([(x, None)]),
-                    })
-                    .collect(),
+                (t, _) => self.landing_past(ctx, flow, t, &info.origins),
             });
             out.lent.push(lent.map(|lp| lp.base));
             out.origins.push(info.origins);
@@ -2356,6 +2345,45 @@ impl<'p> Checker<'p> {
     ) {
         let landing = (&[][..], false, &BTreeMap::new());
         self.write_back_owned(ctx, flow, parts, handed, &[], landing, span);
+    }
+
+    /// Where code handed a value of type `t` holding `held` stores through it, one dereference
+    /// (`written_past`): the storage each such store lands in (`landing`).
+    fn landing_past(&self, ctx: &Ctx, flow: &Flow, t: &Ty, held: &BTreeSet<usize>) -> Landed {
+        (self.written_past(ctx, flow, t, held).into_iter())
+            .flat_map(|(x, at)| match at {
+                Some(at) => {
+                    let lp = LoanPlace {
+                        base: BTreeSet::from([x]),
+                        ..Default::default()
+                    };
+                    self.landing(ctx, flow, &lp, &at)
+                }
+                None => Landed::from([(x, None)]),
+            })
+            .collect()
+    }
+
+    /// `unseen_store` of a mutex's payload, of type `t`, that `holder` holds, at a lock whose
+    /// body may store in one part of it a borrow of another.
+    fn payload_store(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (t, holder): (&Ty, &BTreeSet<usize>),
+        span: Span,
+    ) {
+        let held: BTreeSet<usize> = (holder.iter())
+            .flat_map(|&h| flow.origins(h).iter().copied())
+            .collect();
+        let lands = [self.landing_past(ctx, flow, t, &held)];
+        let parts = (
+            std::slice::from_ref(t),
+            &lands[..],
+            &[held][..],
+            &[None][..],
+        );
+        self.unseen_store(ctx, flow, parts, span);
     }
 
     /// R-Store clause 4 where the code run is not seen here (an op's clause, a `fn` value's
@@ -4645,6 +4673,12 @@ impl<'p> Checker<'p> {
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
             self.gain_origins(ctx, flow, (x, Asked::default()), &kept, *span);
+        }
+        let mut stored = (lent.iter()).flat_map(|&r| flow.stores.range((r, 0)..=(r, usize::MAX)));
+        if stored.any(|((_, o), _)| lent.contains(o))
+            && let Some(Ty::Borrow(_, t, _)) = lent.first().map(|&r| ctx.locals[r].ty().clone())
+        {
+            self.payload_store(ctx, flow, (&t, holder), *span);
         }
         // Past a handle the payload is region storage: what the body stored there is stored
         // into a value already in the region (R-Store clause 3, R-RegionRef clause 3); an
@@ -9384,6 +9418,11 @@ impl<'p> Checker<'p> {
         if closure.is_none() {
             let at = (span, what.as_str());
             here.join(self.fn_value_call(ctx, flow, call, Body::Unseen, (&[0], a.parts()), at));
+            if let Ty::Borrow(_, m, _) = &a.tys[0]
+                && let Ty::Mutex(t) = &**m
+            {
+                self.payload_store(ctx, flow, (t, &holders), span);
+            }
         } else if let Some(e) = closure.as_ref().and_then(|c| c.ended.as_ref()) {
             // A literal's body reruns below on stand-ins of the payload, not the caller's own
             // storage: what its exit left in them (`leave_unit`) is reported here, where it is
