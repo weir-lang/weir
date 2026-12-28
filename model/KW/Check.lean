@@ -4105,7 +4105,8 @@ where
 /-- R-Escape (R-Loan where an ended loan explains it) where a value of type `t` holding `os`
 depends on storage gone on this path (`value_deps`, `local_deps`): a node, or a non-copy value
 not owned, among `regionReach`. `onlyRegions`: only where its origins alone reach none, which
-`valueDeps` reports; without a type naming a region that is never. -/
+`valueDeps` reports; without a type naming a region that is never. A loan that ended in what the
+region's storage holds (`x.f = &y` of a `Ref`, then `&mut y`) is R-Loan as one the value holds. -/
 def regionDeps (t : CTy) (os : List Nat) (own : Option Nat) (line : Nat) (onlyRegions := false) :
     M Unit := do
   let c ← getCtx
@@ -4114,10 +4115,11 @@ def regionDeps (t : CTy) (os : List Nat) (own : Option Nat) (line : Nat) (onlyRe
   let gone (o : Nat) : Bool :=
     let l := c.locals.getD o default
     some o != own && !f.get o && (l.kind.isNode || !isCopy p l.ty)
-  if !(regionReach c f t os own).any gone then return
+  let lost := (regionReach c f t os own).filter gone
+  if lost.isEmpty then return
   let r := f.reach os
   if onlyRegions && r.any gone then return
-  lossErr r line
+  lossErr (if (c.lostLoan r).isNone then lost else r) line
 
 /-- `local_deps`: what local `id` depends on, by its origins and its type. -/
 def localDeps (id line : Nat) : M Unit := do
