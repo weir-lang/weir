@@ -50,32 +50,6 @@ fn as_known(kinds: &[&str], got: BTreeSet<String>) {
     assert!(got == known, "not what {KNOWN} says");
 }
 
-/// What it says of the mutants of a quarter of the accept cases (`mutants::mutant`). A case that is
-/// added moves the counts one time in four, by its own mutant.
-const MUTANTS: Tally = Tally {
-    accepted: 90,
-    refused: 478,
-    unread: 97,
-    same: 531,
-    extra: 3,
-    on_accepted: 0,
-};
-
-#[derive(Debug, Default, PartialEq)]
-struct Tally {
-    /// Those `weir check` accepts, those it refuses, and those neither parses.
-    accepted: usize,
-    refused: usize,
-    unread: usize,
-    /// Those of which both report the same pairs. It only rises.
-    same: usize,
-    /// Pairs it reports of a refused one that `weir check` does not: most follow a fault
-    /// both report.
-    extra: usize,
-    /// Accepted ones it reports a pair of: a defect of one of the two, or of docs/core.md.
-    on_accepted: usize,
-}
-
 type Pairs = BTreeSet<(String, u32)>;
 
 fn root() -> &'static Path {
@@ -196,8 +170,8 @@ fn hash(name: &str) -> u64 {
     })
 }
 
-/// Off the corpus: of small mutants of the accept cases it reports what `weir check` does, but for
-/// the counts of `MUTANTS`.
+/// Off the corpus: of a small mutant of each fourth accept case (`mutants::mutant`) it reports what
+/// `weir check` does, but for those `KNOWN` names, `mutant <case>, <edits>: <what>`.
 #[test]
 fn reports_what_weir_check_does_of_mutants() {
     let dir = Scratch::new("selfhost-check-mutants");
@@ -237,32 +211,27 @@ fn reports_what_weir_check_does_of_mutants() {
     });
     let runs: Vec<&[PathBuf]> = files.chunks(files.len().div_ceil(16)).collect();
     let ours = par_map(&runs, |fs| reported_all(&exe, dir.path(), fs)).concat();
-    let mut got = Tally::default();
+    let (mut judged, mut apart) = (0, BTreeSet::new());
     for (((of, text), theirs), ours) in mutants.iter().zip(&theirs).zip(&ours) {
         let (theirs, ours) = match (theirs, ours) {
             (Some(t), Some(o)) => (t, o),
-            (None, None) => {
-                got.unread += 1;
-                continue;
-            }
+            (None, None) => continue,
             _ => panic!("only one of the two parses a mutant of {of}:\n{text}"),
         };
-        got.same += usize::from(theirs == ours);
-        if theirs.is_empty() {
-            got.accepted += 1;
-            if !ours.is_empty() {
-                got.on_accepted += 1;
-                println!("accepted, a mutant of {of}: {ours:?}\n{text}");
-            }
-        } else {
-            got.refused += 1;
-            for p in ours.difference(theirs) {
-                got.extra += 1;
-                println!("extra, a mutant of {of}: {p:?}, not of {theirs:?}");
-            }
+        judged += 1;
+        if theirs == ours {
+            continue;
         }
+        println!("a mutant of {of}: {ours:?}, `weir check`: {theirs:?}\n{text}");
+        let what = match (theirs.is_empty(), ours.is_empty()) {
+            (true, _) => "refused alone",
+            (_, true) => "accepted alone",
+            _ => "other faults",
+        };
+        apart.insert(format!("mutant {of}: {what}"));
     }
-    assert_eq!(got, MUTANTS, "pin the new counts");
+    assert!(400 < judged, "only {judged} mutants judged");
+    as_known(&["mutant"], apart);
 }
 
 /// On each reject case it reports the case's pairs but what `KNOWN` says is missed, and no pair
