@@ -1330,6 +1330,8 @@ It copies `std/` and `selfhost/` first, so an edit during the run changes nothin
 - `lines`: builds with `-g`, so that a difference names its line; `rust=<weir>`: that Rust `weir`, built already;
 - `diff <a> <b>`: compares two programs instead: the first function that differs in more than where things lie, by name, with its instructions (by `objdump`, where there is one).
 
+`weir3` is made on three of the cpus the run may use, or on one where there are no more than four: what a program is made into depends on neither the compiler that made it nor its threads.
+
 Exit 0 when `weir2` and `weir3` are one file and `weir2` accepts its source; 1 when two that must be one file differ; 3 when they do not and `weir2` refuses its source; 2 when a step fails or reaches for a C toolchain. On a difference it also builds each program again, to tell a compiler that differs from run to run, and looks for the smallest program of `examples/` that the two compile differently.
 
 #### just playground

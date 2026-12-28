@@ -19,7 +19,7 @@
 
 1. the last `weir` it made (`target/selfhost/weir`, where you may put a release's) makes `weir1`;
 2. `weir1` makes `weir2`;
-3. `weir2` makes `weir3`, and checks the source it was made from.
+3. `weir2` makes `weir3`, on fewer cpus than `weir2` was made on, and checks the source it was made from.
 
 `weir2` and `weir3` must be the same file, byte for byte. With std, the runtime and the documents put after it (`weir pack`), it is the next `target/selfhost/weir`: one file that needs nothing beside it. `just install-self` copies it to `~/.local/bin`, or to the directory you name.
 
@@ -130,7 +130,7 @@ The seams, for changing one part without the others:
 - **A machine is data and four effects.** `Registers` and `Format` say which registers hand over what and how ELF numbers its addresses; `Selects` answers the allocator, `Writes` the walk over a function, `Wire` the linker, `Machine` the assembly of a program. `machine/target.weir` names the machines, `machine/build.weir` picks the handlers. In `rt/`, the file that differs is `linux.weir`: another machine's is of the same name in the directory `machine/target.weir` says, and is read in its place.
 - **What a part may ask of its caller is an effect**: a file (`Source`), a report (`Report`, `Diagnose`), a form it does not have (`Refuse`), more cores (`Many`). A program picks the handlers, a test picks others.
 - **The commands see one effect, `Toolchain`** (`tool/toolchain.weir`), so they are checked and tested without a compiler behind them.
-- **What comes out does not depend on how many threads made it** (`many.weir`): work is cut into parts and taken back in the order of the work. `weir2` and `weir3` would differ otherwise.
+- **What comes out does not depend on how many threads made it** (`many.weir`): work is cut into parts and taken back in the order of the work, and a function's code is made of that function and what it calls, never of what its thread met before. Lowering starts each function afresh (`Cx::enter`), an instance left halfway to another thread among them. What a thread keeps from one function to the next is room, or answers that are the same whoever asks and in whatever order (`native/replica.weir`). Three things hold it: `weir2` and `weir3` are made on different numbers of cpus, tests/selfhost_tool.rs compares objects made on 1, 3 and 8 threads for both machines, and tests/cases/native/drops_of_a_crowd.case runs a program with functions enough to be cut among them.
 
 ## A check again
 
