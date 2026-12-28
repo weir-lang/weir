@@ -8,7 +8,7 @@
 use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
-use ast::{BoundAttr, GroundAtom, Kind};
+use ast::{BoundAttr, Foreign, GroundAtom, Kind};
 use check::conform::{allocates, halts_well};
 use check::cx::{CapId, Cx};
 use check::decl::{AdmitsId, CapParam, Const, HandlerId, Op};
@@ -19,8 +19,11 @@ use check::extent;
 use check::extent::{Asked, Late, extents, is_said};
 use check::install::{within};
 use check::limits::{bit, is_within, numbered, row_of};
+use check::nature;
 use check::nature::{NATURES, Nature, is_so, matters, says, unmoved};
 use check::numbers::{DeriveRenumber, Renumber};
+use check::portable;
+use check::portable::{Stays};
 use check::report::{Checking, Rule};
 use check::rerun::{Rerun};
 use check::row::{Act, By, CodeId, Did, Follow, Given_, Unit_, aborts, cap_at, kind_of, root_aborts};
@@ -194,6 +197,7 @@ fn gives(cx: &mut Cx, f: &Follow, u: usize, b: By, n: What) -> Bool with Alloc, 
             let (Some(t), What::Is(x)) = (f.owned_ty(cx, k), n) else { return true };
             !matters(cx, t.effect, x) || says(cx, t, false, x) || x is Stays && lends_none(cx, t)
         },
+        Param(of) if n is What::Is(_) && f.is_root(cx, u) => foreign_is(cx, f.caps_of(cx, u), of, n),
         _ if n is What::Is(_) => is(cx, f, u, b, n),
         Installed(h, _, _) => meets(cx, f, h, n),
         Param(of) => !f.is_root(cx, u) || root_meets(cx, f.caps_of(cx, u), of, n),
@@ -967,6 +971,20 @@ fn meets(cx: &Cx, f: &Follow, h: HandlerId, n: What) -> Bool with Panic {
         Is(_) | Inside(_) | Within(_) | Row(_) => true,
         Never => false,
     }
+}
+
+// Whether the root's capability for parameter `of` is what `n` asks: a foreign effect's is as the
+// handler that the program links declares, whatever a build installs (W-Root clause 6).
+fn foreign_is(cx: &mut Cx, caps: Span<CapParam>, of: u32, n: What) -> Bool with Alloc, Panic {
+    let (Some(t), What::Is(n)) = (cap_at(cx, caps, of), n) else { return true };
+    if !matters(cx, t.effect, n) { return true };
+    let h = cx.prog.handlers.position(|h| {
+        h.foreign == Some(Foreign::Link) && h.effect.is_some_and(|x| x.effect == t.effect)
+    }) ?? return true;
+    let h = HandlerId(count(h));
+    let of = cx.prog.handler(h);
+    let goes = !(n is Portable) || portable::state(cx, of, None) is Stays::Never;
+    goes && nature::declares(cx, h, n)
 }
 
 // Whether the root's capability for parameter `of` gives what `n` asks: its clauses end, and none
