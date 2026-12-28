@@ -387,6 +387,14 @@ pub fn ghost(cx: &mut Cx, t: TyId) -> Term with Alloc, Panic {
     g
 }
 
+// What `v` is now, whatever becomes of the place it is told by.
+pub fn keeps(cx: &mut Cx, v: Value) -> Value with Alloc, Panic {
+    let Of(t, by) = v else { return v };
+    let g = ghost(cx, type_of(cx, t));
+    assume(cx, Atom::Eq(Value::of(g), Value::of(t)));
+    Of(g, by)
+}
+
 pub fn assume(cx: &mut Cx, a: Atom) with Alloc, Panic {
     cx.here.flow.truths.facts.assume(a)
 }
@@ -776,7 +784,11 @@ fn unwrapped(cx: &mut Cx, arms: &Buf<ast::MatchArm>) -> Option<Name> with Alloc,
     let found: Option<Name> = None;
     for a in arms {
         let of = match bare(&a.body) {
-            Expr::Block(b) => if let Some(e) = &b.tail { bare(&**e) } else { continue },
+            Expr::Block(b) => match &b.tail {
+                None => continue,
+                // What goes before it may write the payload, or what that is told by, and name another as it.
+                Some(e) => if bare(&**e) is Expr::Var(_) { bare(tail(b)?) } else { bare(&**e) },
+            },
             e => e,
         };
         match of {
@@ -1182,13 +1194,7 @@ pub fn pays(cx: &mut Cx, p: Promise, args: &[Expr], v: Name, out: &mut Buf<Paid>
     let holds: Buf<Atom> = Buf::new();
     let ps = promises(cx, p, args, Some(v), &mut holds) ?? return;
     // What the arguments are later is no matter of it.
-    let still = |x: Value| -> Value {
-        let Of(t, _) = x else { return x };
-        if t is Ghost(_) { return x };
-        let g = Value::of(ghost(cx, USIZE));
-        assume(cx, Atom::Eq(g, x));
-        g
-    };
+    let still = |x: Value| -> Value { if let Of(Ghost(_), _) = x { x } else { keeps(cx, x) } };
     for a in &mut holds {
         *a = match *a {
             Lt(x, y) => Atom::Lt(still(x), still(y)),

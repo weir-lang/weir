@@ -1090,9 +1090,24 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         },
         Lent(v, i, writes) => {
             if v == NONE || !cx.here.trace.borrows(v) { return };
-            for &o in &s.of(Node::Inst(i)) {
+            // It may be of what the `&mut`s in the fields lead to by others.
+            let (left, met): (Buf<Origin>, Buf<Node>) = (s.of(Node::Inst(i)), Buf::new());
+            let k = 0usize;
+            while k < left.len() {
+                let o = left[k];
+                k += 1;
                 let exclusive = o.exclusive && writes;
                 s.holds(Node::Val(v), Origin { exclusive, line, ..o });
+                if met.contains(&o.node) { continue };
+                met.push(o.node);
+                match o.node {
+                    // What a capability given to its handler lends, it may lend on.
+                    Inst(j) => if j != i { left.append(&mut s.of(o.node)) },
+                    Local(_) => if o.own && o.exclusive && writes {
+                        for &p in &s.of(o.node) { if p.own && p.exclusive { left.push(p) } }
+                    },
+                    _ => (),
+                }
             }
         },
         Calls(k) => {
@@ -1123,6 +1138,8 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
             s.clears(Node::State(i));
             s.holds(Node::Inst(i), whole(Node::Inst(j), ERROR, line));
             s.holds(Node::State(i), whole(Node::Inst(i), ERROR, line));
+            // Its ops lend what those of the one given lend.
+            gives(cx, s, Node::Inst(j), Node::Inst(i), line);
             gives(cx, s, Node::State(j), Node::State(i), line)
         },
         // What a closure called by name answers its call does (`calls`).
@@ -1683,7 +1700,7 @@ fn unlocks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with All
 }
 
 // Has each local around the callback whose parameter is `l`, that may lead to a mutex in region `r`, hold
-// `o`; whether there is one.
+// `o`, and each instance that has a borrow of one there; whether there is such a local.
 fn names_payload(
     cx: &mut Cx,
     s: &mut Nodes,
@@ -1706,6 +1723,15 @@ fn names_payload(
         if !leads { continue };
         any = true;
         s.holds(Node::Local(by), Origin { own: false, line, ..o });
+    };
+    let given: Buf<Node> = Buf::new();
+    for &(by, h) in &s.held.rows {
+        if by is Node::Inst(_) && h.node == Node::Region(r) && !given.contains(&by) {
+            given.push(by)
+        }
+    };
+    for &by in &given {
+        s.holds(by, Origin { own: false, line, ..o });
     };
     any
 }
@@ -1877,7 +1903,18 @@ fn stores(cx: &mut Cx, s: &mut Nodes, p: Place, v: ValId, covers: Covers, on: (u
             };
             if on.is_empty() {
                 s.holds_value(p.root);
-                opens(cx, s, p.root)
+                opens(cx, s, p.root);
+                // One that comes back from where it was moved to since binds no region: the last that had it
+                // did (R-Owner).
+                if let Some(r) = cx.local_of(p.root).region {
+                    let last = (0u32..origin::number(cx.locals.len())).iter().rev().find(|i| {
+                        let l = cx.local_of(LocalId(*i));
+                        l.region == Some(r) && !(cx.ty(l.ty) is Ty::Borrow(_, _))
+                    });
+                    if last.is_some_and(|i| i != p.root.0 && s.is_gone(LocalId(i))) {
+                        s.loses(r, at)
+                    }
+                }
             }
         };
         return
@@ -1982,7 +2019,7 @@ fn gains(cx: &mut Cx, s: &mut Nodes, gained: &Buf<Gain>) with Alloc, Panic {
 }
 
 // Whether `n` is of an instance that lends anything.
-fn lends_node(cx: &mut Cx, n: Node) -> Bool with Alloc, Panic {
+pub fn lends_node(cx: &mut Cx, n: Node) -> Bool with Alloc, Panic {
     if let Inst(i) | State(i) = n { lends_any(cx, i) } else { false }
 }
 

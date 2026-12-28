@@ -34,7 +34,7 @@ use check::numbers::{DeriveRenumber, Renumber, Same, Shifts, To, fields};
 use check::pool::{is_ended};
 use check::ties::{Tie, captured, earliest, tie, tied_to};
 use check::say_supply::{Site};
-use check::types::{CapTy, DataId, EffectId, FnTyId, Inside, Inst, ParamId, Region, Ty, TyId, UNIT};
+use check::types::{CapTy, DataId, EffectId, FnTyId, Inst, ParamId, Region, Ty, TyId, UNIT};
 use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
@@ -217,6 +217,8 @@ pub enum Did: forget copy {
     Call(FnId, Span<By>),
     // Installs a handler as this capability.
     Install(HandlerId, CapId, Span<By>),
+    // An exit takes a value of this type past the `with` of a `strict` handler.
+    Crosses(HandlerId, CapId, TyId),
     // `with … = canon E<…>`, given these capabilities.
     Canon(EffectId, Span<By>),
     Runs(CodeId),
@@ -988,23 +990,13 @@ fn passed(cx: &Cx, g: Given_) -> Option<Passed> with Panic {
     }
 }
 
-// Whether `t` is the type of code that asks a capability it is given to be `inside(captures)`.
-fn asks_captures(cx: &Cx, t: TyId) -> Bool with Panic {
-    let Ty::Fn(f) = cx.ty(t) else { return false };
-    cx.types.caps.at(cx.types.fn_of(f).caps).iter().any(|c| {
-        cx.types.insides.at(cx.types.bound_of(c.bound).inside).contains(&Inside::Captures)
-    })
-}
-
 // Notes that local `l` is bound to `init`, judged since `at`.
 pub fn binds(cx: &mut Cx, l: LocalId, init: &Expr, at: (usize, CodeId)) with Alloc, Panic {
     match code(cx, init, at.1) {
         Literal(c) => {
             cx.row.bound.push((l, c));
-            if asks_captures(cx, cx.local_of(l).ty) {
-                let t = tie(cx, init);
-                cx.row.captured.push((l, t))
-            }
+            let t = tie(cx, init);
+            if t != Tie::None { cx.row.captured.push((l, t)) }
         },
         Callback(p) => cx.row.stands.push((l, p)),
         None => holds(cx, l, init),
@@ -2030,7 +2022,13 @@ impl Follow {
     // task that does `a` is to find it.
     pub fn held_by(&self, cx: &Cx, a: Act) -> Buf<By> with Alloc, Panic {
         let out = self.named(cx, a);
-        if let Did::Frees(b) = a.did { out.push(b) };
+        match a.did {
+            Did::Frees(b) => out.push(b),
+            Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) => {
+                out.extend_from_slice(supplies_of(cx, caps))
+            },
+            _ => (),
+        };
         out
     }
 
@@ -2870,7 +2868,6 @@ impl Follow {
         let Did::Task(c, given, op, _) = a.did else { return out };
         let execs = self.executors(cx, u, given, op);
         for &a in self.acts_of(u, c) {
-            if a.within.0 != c.0 { continue };
             let s = self.strays_by(cx, u, (c, a), &execs) ?? continue;
             if !out.iter().any(|o| is_one(o.by, s.by)) { out.push(s) }
         };
@@ -2922,7 +2919,8 @@ impl Follow {
             if execs.iter().any(|x| is_one(b, *x)) { continue };
             if b is By::Installed(_, _, false) || self.is_inside(cx, c, b) { continue };
             let k = self.kind_of(cx, self.caps_of(cx, u), b, op) ?? continue;
-            let leaves = if b is By::Installed(_, _, _) {
+            // One of a closure's own is of whoever calls it: no bound tells of it.
+            let leaves = if b is By::Installed(_, _, _) | By::Closure(_) {
                 k is Kind::Linear || aborts(k)
             } else if self.is_root(cx, u) {
                 root_aborts(k, op)
@@ -3715,6 +3713,7 @@ pub fn own_effect(cx: &Cx, caps: Span<CapParam>, b: By, op: Name) -> Option<Effe
     let e = match b {
         Param(i) => cap_at(cx, caps, i)?.effect,
         Installed(h, _, _) => cx.prog.handler(h).effect?.effect,
+        Canonical(e) => e,
         _ => return None,
     };
     for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
