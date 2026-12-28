@@ -18,7 +18,7 @@ use check::excl::{param_at};
 use check::deferred::{admits, learns, next_call};
 use check::holds::{may_be, pointees, positions, readers};
 use check::kind::{Owns, parts_of};
-use check::gain::{Gain, class_of, gaining, names_lender};
+use check::gain::{Gain, carries_owner, class_of, gaining, names_lender};
 use check::beside::{owner_of};
 use check::nodes::{Along, Followed, Node, Nodes, Origin, ending, is_installed, whole};
 use check::nodes::{is_bound, is_fled, is_owner, lands, lends_node, node_of, overwritten, past_end};
@@ -259,6 +259,21 @@ fn lets_out(cx: &mut Cx, s: &Nodes, at: usize, out: &mut Outs) with Checking {
         },
         Calls(k) => {
             let c = cx.here.trace.calls[usize::from(k)];
+            // What ends the owner that one operand leads to may write what another borrows of a region.
+            let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
+            let owner = c.what is Callee::Fn(_) && vs.iter().any(|&v| {
+                if v == NONE { return false };
+                let Ty::Borrow(Mutability::Mut, u) = cx.ty(cx.here.trace.val(v).0) else {
+                    return false
+                };
+                carries_owner(cx, u)
+                    && s.of(Node::Val(v)).iter().any(|o| o.own && o.node is Behind(_))
+            });
+            if owner && vs.iter().any(|&v| of_region(cx, v)) {
+                if let Some(b) = out.literals.position(|l| l.lo <= at && at < l.hi) {
+                    out.by.insert(b);
+                }
+            };
             if out.by.is_empty() || !(c.what is Callee::Fn(_) | Op(_, _) | Unseen(_)) { return };
             for &v in rows(&cx.here.trace.lists, c.args) {
                 if v == NONE { continue };
