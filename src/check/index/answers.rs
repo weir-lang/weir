@@ -25,6 +25,7 @@ pub(in crate::check) enum Query {
     HasMutBorrow,
     InteriorMutBorrow,
     ExclusiveMut,
+    OwnedMut,
     Parts,
     HoldsVariant,
     WritesVariant,
@@ -1367,16 +1368,33 @@ impl<'p> Index<'p> {
     /// or a `Gen` an `&mut` is a shared borrow, and a `Mutex` payload is written only under its
     /// lock, so a copy of such a value writes nothing the place it came from does not.
     pub fn exclusive_mut_with(&self, ty: &Ty, tps: TParams<'_>) -> bool {
-        self.asked_bool(Query::ExclusiveMut, ty, tps, Self::exclusive_mut_in)
+        self.asked_bool(
+            Query::ExclusiveMut,
+            ty,
+            tps,
+            Self::exclusive_mut_in::<false>,
+        )
     }
-    fn exclusive_mut_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+    /// `exclusive_mut_with`, a raw pointer's pointee its holder's own (`Buf<&mut T>`).
+    pub fn owned_mut_with(&self, ty: &Ty, tps: TParams<'_>) -> bool {
+        self.asked_bool(Query::OwnedMut, ty, tps, Self::exclusive_mut_in::<true>)
+    }
+    fn exclusive_mut_in<const RAW: bool>(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
         match ty {
             Ty::Param(_) | Ty::Answer(_) | Ty::Borrow(Mutability::Mut, ..) => {
                 self.has_mut_borrow_in(ty, tps, seen)
             }
-            Ty::Boxed(_, t) | Ty::Array(_, t) | Ty::Slice(t) => self.exclusive_mut_in(t, tps, seen),
+            Ty::Boxed(_, t) | Ty::Array(_, t) | Ty::Slice(t) => {
+                self.exclusive_mut_in::<RAW>(t, tps, seen)
+            }
+            Ty::Ptr(_, t) if RAW => self.exclusive_mut_in::<RAW>(t, tps, seen),
             Ty::Named(..) => {
-                self.named_any(Query::ExclusiveMut, ty, tps, seen, Self::exclusive_mut_in)
+                let query = if RAW {
+                    Query::OwnedMut
+                } else {
+                    Query::ExclusiveMut
+                };
+                self.named_any(query, ty, tps, seen, Self::exclusive_mut_in::<RAW>)
             }
             Ty::Borrow(Mutability::Shared, ..)
             | Ty::Ptr(..)

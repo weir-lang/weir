@@ -362,10 +362,12 @@ pub(super) struct InstSummary {
     /// `&mut` parameters, by index, behind which the body may change a shape (R-Footprint
     /// clause 4): a call retires the variant nodes of what it hands them.
     pub(super) moves: BTreeSet<usize>,
-    /// Parameters, by index, of a plain type (`Index::plain_through_shared`) that may be written
-    /// through, each with the parameters whose storage what it points to may borrow where the
-    /// body leaves: a call stores no other argument there (R-Store clause 4). One absent may
-    /// come to hold anything, as every one of a summary read from an interface may.
+    /// Parameters, by index, that may be written through, each with the parameters whose
+    /// storage what it points to may borrow where the body leaves, itself where the body stores
+    /// in one part of what it brings a borrow of another (R-Store clause 18): a call stores no
+    /// other argument there (clause 4). One not of a plain type (`Index::plain_through_shared`)
+    /// has every other. One absent may come to hold anything, as every one of a summary read from
+    /// an interface may.
     pub(super) gains: BTreeMap<usize, BTreeSet<usize>>,
     /// Type parameters, by name, a value the body (a handler's clauses and `finally`) destroys
     /// may hold: an undeclared `drops` bound is checked at a call only for these (R-TypeBound),
@@ -767,8 +769,10 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
         writes: BTreeMap::new(),
         moves: BTreeSet::new(),
         gains: (params.iter().enumerate())
-            .filter(|(_, p)| idx.plain_through_shared(&p.ty))
-            .map(|(i, _)| (i, BTreeSet::new()))
+            .map(|(i, p)| match idx.plain_through_shared(&p.ty) {
+                true => (i, BTreeSet::new()),
+                false => (i, (0..params.len()).filter(|&j| j != i).collect()),
+            })
             .collect(),
         destroys: BTreeSet::new(),
         stores: BTreeMap::new(),

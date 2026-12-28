@@ -36,6 +36,8 @@ pub struct Dropped: forget copy {
     pub runs: Bool,
     // The capabilities it performs on, once they are all known.
     needs: Option<Span<CapParam>>,
+    // Whether what a value of the type holds leads back to one.
+    returns: Bool = false,
 }
 
 // The answers `dropped` gave.
@@ -233,6 +235,8 @@ struct Gathered {
     // over, the glue of what is gathered being about to be called or written.
     grows: Bool,
     last: Bool,
+    // Whether what the first type of `seen` holds leads back to it.
+    returns: Bool = false,
 }
 
 // Whether a program may put an allocator of its own over an owner, whose `free` a `drop` block then
@@ -318,13 +322,25 @@ fn gather(cx: &mut Cx, idx: &Index, t: TyId, g: &mut Gathered) with Refusing {
             for u in &stored(cx, t) { gather(cx, idx, *u, g) }
         },
         Ty::Named(d, home, args) => {
-            // What was found of it before, in the order it would be found again.
-            if !g.last && let Some(&Dropped { runs, needs: Some(needs) }) = cx.drops.known.get(t) {
+            // What was found of it before, in the order it would be found again: that of a type which
+            // leads back to itself is another from here, where some of what it leads to is seen
+            // already. A glue and those that call it, which may be lowered apart, take the needs in one
+            // order, whatever each asked before.
+            if !g.last
+                && let Some(&Dropped { runs, needs: Some(needs), returns: false }) = cx.drops.known.get(
+                    t,
+                )
+            {
                 g.runs |= runs;
                 for &n in rows(&cx.drops.needs, needs) { g.need(n) };
                 return
             };
-            for s in &g.seen { if *s == t { return } };
+            for s in &g.seen, k in 0usize.. {
+                if *s == t {
+                    if k == 0 { g.returns = true };
+                    return
+                }
+            };
             g.seen.push(t);
             cx.layout(idx, t);
             let own = idx.data(d).drop;
@@ -368,7 +384,7 @@ pub fn dropped(cx: &mut Cx, idx: &Index, t: TyId) -> Dropped with Refusing {
     let g = Gathered::new(false);
     gather(cx, idx, t, &mut g);
     let needs = if g.grows { None } else { Some(table::put(&mut cx.drops.needs, &g.needs)) };
-    let d = Dropped { runs: g.runs, needs };
+    let d = Dropped { runs: g.runs, needs, returns: g.returns };
     if !g.grows {
         cx.drops.known.insert(t, d);
     };

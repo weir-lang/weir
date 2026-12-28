@@ -284,7 +284,15 @@ fn released_into(
         // An arena's release runs nothing.
         let arena = class_of(cx, r) is Some(RegionClass::Arena);
         let read = if arena { is_owner(cx, t) } else { is_read_released(cx, t) };
-        if !read { return }
+        // What borrows the region's own storage, though, whoever reads it out of there has.
+        if !read {
+            let own = s.of(Node::Val(v));
+            own.retain(|o| o.own && o.node == Node::Region(r));
+            if !own.is_empty() {
+                out.push(Gain { to: Node::Region(r), ty: ERROR, of: own, line, handle: None })
+            };
+            return
+        }
     };
     let held: Buf<Origin> = Buf::new();
     s.named(cx, t, &mut held);
@@ -310,6 +318,11 @@ pub fn class_of(cx: &Cx, r: Region) -> Option<RegionClass> with Panic {
         if let Ty::Owner(c, _, _) = cx.ty(l.ty) { return Some(c) }
     };
     None
+}
+
+// Whether a value of type `t` holds an owner's backing.
+pub fn carries_owner(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    carries(cx, t).held
 }
 
 // Whether ending a value of type `t` may read what it borrows.
@@ -380,7 +393,7 @@ fn performed(
             if let Some(k) = call { deferred::strayed(cx, s, i, k, v, out) }
         } else if at.from is Source::Installed(_) {
             spread(cx, s, v, &fields, false, line, out)
-        } else if !is_trait(cx, of.effect) {
+        } else if !is_trait(cx, of.effect) || names_lender(cx, o) {
             // It may lend its state there.
             let state = Origin { own: true, exclusive: true, ..whole(Node::State(i), ERROR, line) };
             let of: Buf<Origin> = Buf::new();
@@ -445,6 +458,16 @@ fn handed_on(
                 out.push(Gain { to: Node::State(i), ty, of, line, handle: None })
             };
             continue
+        };
+        // It may lend on what a capability that it was given lends.
+        for o in &there {
+            let Node::Inst(j) = o.node else { continue };
+            if j == i || !(cx.here.trace.insts[j.0].from is Source::Param(_)) { continue };
+            for &ty in &lent_places(cx, j) {
+                if !to.contains(&ty) { continue };
+                let of = Buf::from_slice(&of);
+                out.push(Gain { to: Node::State(j), ty, of, line, handle: None })
+            }
         };
         for &ty in &to {
             for o in &there {
@@ -538,7 +561,10 @@ fn results(cx: &mut Cx, of: EffectAt, all: Bool) -> Buf<TyId> with Alloc, Panic 
         // What it may store its own in.
         for q in 0..o.params.count() {
             let t = cx.types.at(rows(&cx.prog.params, o.params)[q].ty, &at);
-            if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) && cx.has_mut(u) { out.push(u) }
+            if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) && cx.has_mut(u) { out.push(u) };
+            for p in &positions(cx, t).list {
+                if p.kind is Lock && cx.has_mut(p.ty) { out.push(p.ty) }
+            }
         };
         // One that names no state lends none, nor does a trait's whose row names no lender.
         if !all && o.state == Some(false) || is_trait(cx, of.effect) && !names_lender(cx, o) {
@@ -576,7 +602,19 @@ fn kept_by(
     for &v in vs {
         let from: Buf<Origin> = Buf::new();
         for &w in vs, i in 0u32.. {
-            if w == v || i < 64 && kept >> (i % 64) & 1 == 0 { continue };
+            if i < 64 && kept >> (i % 64) & 1 == 0 { continue };
+            // A struct's own borrows may be stored where another of them leads.
+            if w == v {
+                if cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _) { continue };
+                let itself = if let Some((f, args)) = by {
+                    let at = rows(&cx.here.trace.lists, args).iter().position(|y| *y == v);
+                    at.is_some_and(|k| feet::gains_itself(cx, f, k))
+                } else {
+                    locks
+                };
+                if itself { from.extend_from_slice(&s.reach(cx, Node::Val(v))) };
+                continue
+            };
             if let Some((f, args)) = by {
                 let at = |x: ValId| rows(&cx.here.trace.lists, args).iter().position(|y| *y == x);
                 if let (Some(to), Some(from)) = (at(v), at(w)) && !feet::may_gain(cx, f, to, from) {

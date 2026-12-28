@@ -91,6 +91,7 @@ impl Runtime {
         Panic,
     {
         let own = is_own().map_err(|why| Unlinked(why))?;
+        let part = part_size().map_err(|why| Unlinked(why))?;
         let host = host();
         let t = of.machine ?? host ?? X86_64;
         let names = defined(core);
@@ -112,29 +113,40 @@ impl Runtime {
             };
             let clang = self.clang(None).map_err(|Unusable { why, .. }| Unlinked(why))?;
             return match compile(core, texts, options) {
-                Compiled::Ir(ir, facts) => match clang.linked(&ir, to, of) {
-                    Ok(said) => Ok((facts, said)),
-                    Err(why) => Err(Unlinked(why)),
+                Compiled::Ir(program, facts) => {
+                    match clang.linked(&program.ir(&program.whole(), options), to, of) {
+                        Ok(said) => Ok((facts, said)),
+                        Err(why) => Err(Unlinked(why)),
+                    }
                 },
                 other => Err(other),
             }
         };
-        let Made { object, facts, said } = self.compiled(core, texts, options, of, own, t, other)?;
-        let made = self.linked(&object, t, options.is_small(), &of.libs).map_err(
+        let Made { objects, facts, said } = self.compiled(
+            core,
+            texts,
+            options,
+            of,
+            (own, part),
+            t,
+            other,
+        )?;
+        let made = self.linked(&objects, t, options.is_small(), &of.libs).map_err(
             |why| Unlinked(why),
         )?;
         placed(to, &made, facts, said)
     }
 
-    // The object of the program for `t`, which is `other` than the machine this one runs on or not;
-    // `own`: by this toolchain's own optimiser.
+    // The objects of the program for `t`, which is `other` than the machine this one runs on or not;
+    // `own`: by this toolchain's own optimiser, and `part` how many instructions a part of it has where
+    // LLVM's does.
     fn compiled(
         &mut self,
         core: &mut ast::Program,
         texts: &Sources,
         options: &Options,
         of: &BuildOptions,
-        own: Bool,
+        (own, part): (Bool, Option<usize>),
         t: Target,
         other: Option<Target>,
     ) -> Result<Made, Compiled> with Files, Exec, Env, Toolchain, Alloc {alloc: tail}, Panic {
@@ -144,9 +156,12 @@ impl Runtime {
         if of.level != "-O0" && (asked || !own) {
             match self.clang(other) {
                 Ok(clang) => return match compile(core, texts, options) {
-                    Compiled::Ir(ir, facts) => match clang.object_of(&ir, other, of) {
-                        Ok((object, said)) => Ok(Made { object, facts, said }),
-                        Err(why) => Err(Unlinked(why)),
+                    Compiled::Ir(program, facts) => {
+                        let parts = program.parts(if of.whole { Some(usize::MAX) } else { part });
+                        match clang.objects(&program, &parts, options, other, of) {
+                            Ok((objects, said)) => Ok(Made { objects, facts, said }),
+                            Err(why) => Err(Unlinked(why)),
+                        }
                     },
                     other => Err(other),
                 },
@@ -159,22 +174,26 @@ impl Runtime {
             }
         };
         match assemble(core, texts, options, t) {
-            Compiled::Object(object, facts) => Ok(Made { object, facts, said }),
+            Compiled::Object(object, facts) => {
+                let objects: Buf<Buf<u8>> = Buf::new();
+                objects.push(object);
+                Ok(Made { objects, facts, said })
+            },
             other => Err(other),
         }
     }
 
-    // The program that `object` is with its runtime, `small` one made for size, and the libraries
+    // The program that `objects` are with its runtime, `small` one made for size, and the libraries
     // `libs`.
     fn linked(
         &mut self,
-        object: &[u8],
+        objects: &[Buf<u8>],
         t: Target,
         small: Bool,
         libs: &[Buf<u8>],
     ) -> Result<Buf<u8>, String> with Files, Env, Toolchain, Alloc {alloc: tail}, Panic {
         let alone = if libs.is_empty() {
-            match self.with_parts(object, t, small, false, &[]) {
+            match self.with_parts(objects, t, small, false, &[]) {
                 Err(why) => why,
                 made => return made,
             }
@@ -194,13 +213,13 @@ impl Runtime {
                 },
             )
         };
-        self.with_parts(object, t, small, true, &named)
+        self.with_parts(objects, t, small, true, &named)
     }
 
     // The same, `with_c` the library of C's and `named` before it.
     fn with_parts(
         &mut self,
-        object: &[u8],
+        objects: &[Buf<u8>],
         t: Target,
         small: Bool,
         with_c: Bool,
@@ -208,7 +227,9 @@ impl Runtime {
     ) -> Result<Buf<u8>, String> with Files, Env, Toolchain, Alloc {
         self.part(t, small, with_c)?;
         self.of_c(t);
-        link(&self.beside(object, small, with_c, named), t)
+        let of: Buf<&[u8]> = Buf::new();
+        for o in objects { of.push(&o[..]) };
+        link(&self.beside(&of, small, with_c, named), t)
     }
 
     // Finds all that `beside` may name, which many threads then link with.
@@ -219,18 +240,18 @@ impl Runtime {
         Ok(())
     }
 
-    // The files the program that `object` is the code of is linked from: its runtime's, `small` those
+    // The files the program that `objects` are the code of is linked from: its runtime's, `small` those
     // made for size, `with_c` the library of C's too, and `named` before that. They are `find`'s to
     // have found, but for the small ones.
     pub fn beside(
         &self,
-        object: &[u8],
+        objects: &[&[u8]],
         small: Bool,
         with_c: Bool,
         named: &[Library],
     ) -> Buf<Input> with Alloc {
         let files: Buf<Input> = Buf::new();
-        files.push(Input { name: b"the program", bytes: object });
+        for o in objects { files.push(Input { name: b"the program", bytes: *o }) };
         for l in named { files.push(l.input()) };
         for (part, size, bytes) in &self.parts {
             if *size == small && is_of(*part, with_c) {
@@ -281,9 +302,9 @@ impl Runtime {
     }
 }
 
-// An object, what the build knows of the program it is of, and what there is to say of it.
+// Its objects, what the build knows of the program it is of, and what there is to say of it.
 struct Made {
-    object: Buf<u8>,
+    objects: Buf<Buf<u8>>,
     facts: Facts,
     said: String,
 }
@@ -295,6 +316,18 @@ fn is_own() -> Result<Bool, String> with Env, Alloc {
         b"" => Ok(false),
         b"own" => Ok(true),
         _ => Err(String::from_fmt(f"WEIR_BACKEND is `own` or unset, not `{v}`")),
+    }
+}
+
+// The instructions WEIR_BUILD_PARTS asks a part of a program to have, however small the program is.
+fn part_size() -> Result<Option<usize>, String> with Env, Alloc {
+    let v = var_or(b"WEIR_BUILD_PARTS", b"");
+    if v.is_empty() { return Ok(None) };
+    match v.as_bytes().parse_usize() {
+        Ok(n) if n != 0 => Ok(Some(n)),
+        _ => Err(
+            String::from_fmt(f"WEIR_BUILD_PARTS is a number of instructions or unset, not `{v}`"),
+        ),
     }
 }
 

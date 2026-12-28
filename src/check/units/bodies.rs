@@ -3,6 +3,7 @@
 //! root, foreign, comptime) with the residual atoms it may not leave. Above the walk.
 
 use super::*;
+use crate::check::holders::PosKind;
 use calls::atom_list;
 use carrier::{Extent, Handed, Held, Run};
 
@@ -339,17 +340,41 @@ impl<'p> Checker<'p> {
         // Unsafe code may have made a borrow no origin follows.
         let mut gains: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let nodes = || (param_ids.iter().zip(&received)).enumerate();
+        // Whether the body stores in what parameter `x` brings a borrow of what it brings: one
+        // stand-in may be both (`receive_below`), and one the body only reads gains nothing.
+        let within = |x: usize, r: &entry::Received| {
+            let mine = |n: &usize| *n == x || r.nodes.contains(n);
+            let of = |fl: &Flow, o: usize| {
+                let lent = ctx.nodes.loans.get(&o).map(|l| &l.base);
+                fl.reach(&BTreeSet::from([o])).iter().any(mine)
+                    || lent.is_some_and(|b| b.iter().any(mine))
+            };
+            (exits.iter()).any(|(fl, _)| {
+                (r.nodes.clone()).any(|h| {
+                    (fl.stores.range((h, 0)..=(h, usize::MAX))).any(|(&(_, o), _)| of(fl, o))
+                })
+            })
+        };
         for (id, reached) in left.reached {
             let reached: BTreeSet<usize> = reached.into_iter().flatten().collect();
             let at = nodes().find(|(_, (x, _))| **x == id).map(|(i, _)| i);
-            if let Some(i) =
-                at.filter(|&i| !ctx.unsafe_code && self.idx.plain_through_shared(&f.params[i].ty))
-            {
+            if let Some(i) = at.filter(|_| !ctx.unsafe_code) {
+                let ty = &f.params[i].ty;
+                let plain = self.idx.plain_through_shared(ty);
+                // Storage past a handle or in a mutex is not the parameter's own to record.
+                let seen = plain || {
+                    let at = self.holder_positions(ty);
+                    !at.opaque
+                        && (at.list.iter()).all(|h| h.kind == PosKind::Mut && h.handle.is_none())
+                };
                 let of = |(x, r): (&usize, &entry::Received)| {
                     reached.contains(x) || r.nodes.clone().any(|n| reached.contains(&n))
                 };
-                let from = nodes().filter(|&(j, p)| j != i && of(p)).map(|(j, _)| j);
-                gains.insert(i, from.collect());
+                let from = nodes().filter(|&(j, p)| match j == i {
+                    true => !seen || within(*p.0, p.1),
+                    false => !plain || of(p),
+                });
+                gains.insert(i, from.map(|(j, _)| j).collect());
             }
             handed.extend(reached);
         }

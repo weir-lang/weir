@@ -92,6 +92,54 @@ fn answers_every_session_as_weir_lsp_does() {
     );
 }
 
+/// An object is the same bytes on 1, 3 and 8 threads, whichever machine it is for; `just bootstrap` makes
+/// one program on two counts. The first of these asks for its functions a hundred at a time
+/// (tests/cases/native/drops_of_a_crowd.case runs it).
+#[test]
+fn makes_the_same_program_on_any_number_of_threads() {
+    let dir = Scratch::new("selfhost-threads");
+    // It reads no program but beneath where it runs, and std there.
+    for from in ["std", "examples", "wgrep"] {
+        let status = Command::new("cp")
+            .arg("-r")
+            .arg(root().join(from))
+            .arg(dir.path())
+            .status();
+        assert!(status.expect("run cp").success(), "copy {from}");
+    }
+    let crowd = Command::new("sh")
+        .arg(root().join("tests/selfhost_tool/crowd.sh"))
+        .output()
+        .expect("run sh");
+    std::fs::write(dir.join("crowd.weir"), crowd.stdout).expect("write a program");
+    let asm = selfhost::ASM.exe();
+    for path in ["crowd.weir", "wgrep/main.weir", "examples/kvd.weir"] {
+        for target in ["x86_64-linux", "aarch64-linux"] {
+            for flags in [&[][..], &["-O"], &["-O", "-g"]] {
+                let object = |threads: &str| {
+                    let out = Command::new(&asm)
+                        .current_dir(dir.path())
+                        .args(["-j", threads, "--target", target])
+                        .args(flags)
+                        .arg(path)
+                        .output()
+                        .expect("run asm");
+                    let said = String::from_utf8_lossy(&out.stderr);
+                    assert!(out.status.success(), "{path}, {target} {flags:?}: {said}");
+                    out.stdout
+                };
+                let one = object("1");
+                for threads in ["3", "8"] {
+                    assert!(
+                        object(threads) == one,
+                        "{path}, {target} {flags:?}: another object on {threads} threads than on one"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The command lines of tests/cases/ (tests/cases.rs), but those of the list.
 #[test]
 fn answers_the_cases_as_they_say() {

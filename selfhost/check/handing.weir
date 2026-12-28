@@ -7,6 +7,7 @@ use std::id::{BitSet};
 use ast::{Mutability, RegionClass};
 use builtin::{Array, Op, Raw};
 use check::again;
+use check::beside;
 use check::canon::{answers_held};
 use check::drawn;
 use check::cx::{Cx, LocalId, OfCaps, Self_, Source};
@@ -200,7 +201,9 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     if let Built(Op::Raw(AllocRef) | Op::Gen(New)) = c.what {
         // The owner is no value here.
         for a in &args {
-            if a.v != NONE && c.out != NONE { made_in(cx, r, cx.here.trace.val(c.out).0, a) }
+            if a.v == NONE || c.out == NONE { continue };
+            made_in(cx, r, cx.here.trace.val(c.out).0, a);
+            owned(cx, r, cx.here.trace.val(c.out).0, a)
         }
     };
     let en = entered(cx, r, &c, &vs);
@@ -564,6 +567,17 @@ pub fn lent(cx: &mut Cx, r: &mut Run, v: ValId, of: &BitSet<Dep>) -> Spot with A
         }
     };
     r.u.target(cx, of, cx.here.trace.val(v).0, &BitSet::new(), &BitSet::new())
+}
+
+// Operand `a` was put in storage that a handle of type `t` leads to: where its owner's release runs glue that
+// may read what `a` borrows, the owner holds that.
+fn owned(cx: &mut Cx, r: &mut Run, t: TyId, a: &Arg) with Alloc, Panic {
+    let (Ty::Ref(to, u) | Ty::Gen(to, u)) = cx.ty(t) else { return };
+    let c = gain::class_of(cx, to) ?? return;
+    if c is RegionClass::Arena || !gain::is_read_released(cx, u) { return };
+    let l = beside::owner_of(cx, to) ?? return;
+    let d = r.dep(slot(l));
+    r.u.add(d, &all(&a.of))
 }
 
 // The operands `vs` as they are handed on.
@@ -2001,7 +2015,9 @@ pub fn frees(cx: &mut Cx, r: &mut Run, i: InstId, e: End) with Checking {
 pub fn destroys(cx: &mut Cx, r: &mut Run, l: LocalId, caps: Span<InstId>, e: End) with Checking {
     let t = cx.local_of(l).ty;
     let d = r.dep(slot(l));
-    if into::glue_sees(cx, t) {
+    if into::glue_sees(cx, t)
+        || cx.ty(t) is Ty::Owner(RegionClass::Tracked | RegionClass::Pool, _, _)
+    {
         let hs = r.u.of(d);
         used(cx, r, Who::Local(l), &hs, e.line);
         let of = r.u.reach(&r.u.live(d));

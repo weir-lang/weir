@@ -3430,8 +3430,10 @@ fn erase_params_but(t: &Ty, keep: &[String]) -> Ty {
 /// The type parameters of callee `f` that code other than its own may see concretely: those
 /// the effect arguments of its capabilities name, the only ones an op may be handed or return
 /// a value of; those bounded `canon(…)` or `reflect(…)`, whose canonical handlers it may
-/// install and hand values of them; and those a parameter holding code names (`holds_code`: a
-/// callback, a `dyn` box, a value holding one), which `f` may hand a value of them.
+/// install and hand values of them; those an argument of such a trait names that an op of it
+/// takes (`F: Fn(A)`; an iterator's items it only gives); and those a parameter holding code
+/// names (`holds_code`: a callback, a `dyn` box, a value holding one), which `f` may hand a
+/// value of them.
 pub(super) fn seen_tparams(idx: &Index<'_>, f: &Callee<'_>) -> Vec<String> {
     let mut names = Vec::new();
     for (t, _) in f.caps.iter().flat_map(|c| &c.effect_args) {
@@ -3442,6 +3444,21 @@ pub(super) fn seen_tparams(idx: &Index<'_>, f: &Callee<'_>) -> Vec<String> {
     }
     let handled = |p: &&TypeParam| !p.bound.canon.is_empty() || p.bound.reflect.is_some();
     names.extend(f.tparams.iter().filter(handled).map(|p| p.name.clone()));
+    for b in f.tparams.iter().flat_map(|p| &p.bound.canon) {
+        let Some(e) = idx.effect_decl(&b.effect) else {
+            continue;
+        };
+        let mut taken = Vec::new();
+        for p in e.ops.iter().flat_map(|o| &o.params) {
+            super::tywalk::ty_params(&p.ty, &mut taken);
+        }
+        // Its first type parameter is the one bounded.
+        for (_, (t, _)) in
+            (e.tparams.iter().skip(1).zip(&b.args)).filter(|(p, _)| taken.contains(&p.name))
+        {
+            super::tywalk::ty_params(t, &mut names);
+        }
+    }
     names
 }
 

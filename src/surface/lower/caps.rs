@@ -134,6 +134,36 @@ impl CapScope {
         }
     }
 
+    /// The scope of the body of a closure passed for an `Fn` bound: no capability, and the
+    /// ambient region here.
+    pub fn enclosed(&self) -> Self {
+        CapScope {
+            active_regions: self.active_regions.last().into_iter().cloned().collect(),
+            ..CapScope::new()
+        }
+    }
+
+    /// The region the innermost capability that allocates serves, else the innermost that
+    /// frees; `None` with neither.
+    pub fn served_region(&self) -> Option<&str> {
+        let of = |e: RootEffect| self.of_effect(e.name()).next();
+        of(RootEffect::Alloc)
+            .or_else(|| of(RootEffect::Free))
+            .and_then(|c| c.region.as_deref())
+    }
+
+    /// The region a callee's row takes its `effect` for, an `Alloc` or a `Free`, where no
+    /// capability of it serves the ambient region: what a closure written here allocates in, so
+    /// the row of one handed to an adapter in a function `with Alloc in r` is `r`'s.
+    pub fn served_apart(&self, effect: &str) -> Option<&str> {
+        let ambient = self.ambient_region();
+        let here = |c: &CapEntry| c.region.as_deref() == Some(ambient);
+        if !Env::is_region_effect(effect) || self.providing(effect).any(here) {
+            return None;
+        }
+        self.served_region()
+    }
+
     pub fn push_frame(&mut self) {
         self.frames.push(Vec::new());
         self.frame_filed.push(self.filed.len());

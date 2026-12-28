@@ -104,6 +104,8 @@ pub enum Act: forget copy {
     Crosses(InstId),
     // Capability parameter `.0` of the closure that runs is `.1` of the call.
     Given(InstId, InstId),
+    // The closure is done, and what it left in the state of the first is in that of the second.
+    Returns(InstId, InstId),
     // The place is written, by a closure that runs.
     Writes(Place),
     // The local borrows what the mutex that `.1` borrows holds, for the callback of its lock.
@@ -2099,7 +2101,8 @@ pub fn runs_out(cx: &mut Cx, l: LocalId, n: usize, k: usize) with Alloc, Panic {
     let cs = t.caps.len();
     let caps = Buf::from_slice(t.caps.slice_checked(cs - cs.min(k), cs));
     acts(cx, Act::Names(l), cx.at);
-    reruns(cx, b, Some((args, &caps)), cx.at)
+    reruns(cx, b, Some((args, &caps)), cx.at);
+    gives_back(cx, b, &caps, cx.at)
 }
 
 // What was made since `from` is over.
@@ -2625,6 +2628,15 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
     if (args.is_some() || b.tasks) && b.code.ends { links(cx, end, here) }
 }
 
+// The call by name of closure `b`, given `caps`, is over.
+fn gives_back(cx: &mut Cx, b: usize, caps: &Buf<InstId>, line: u32) with Alloc, Panic {
+    let all = Buf::from_slice(&cx.here.trace.inner);
+    for &(i, of, k) in &all {
+        if of != b { continue };
+        if let Some(&j) = caps[..].get(k) { acts(cx, Act::Returns(i, j), line) }
+    }
+}
+
 // A lock is handed `vs`, its mutex and its callback: a closure by its name runs there, as a literal does where
 // it is written (W-ClosureBorrow clause 4).
 fn relocks(cx: &mut Cx, vs: Span<ValId>, line: u32) with Alloc, Panic {
@@ -2917,7 +2929,14 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             let most = if runs_op { kids.count() } else { kids.count().min(c.args.len()) };
             let given = Span { len: number(most), ..kids };
             // A callback or a box stores none of what it is handed (R-Store clause 8).
-            let kept = given.len > 1 && (called.is_some() || cx.names.op(n).is_some());
+            // One struct may hold two borrows, of which one goes where the other leads.
+            let one = given.len == 1
+                && called.is_some()
+                && {
+                    let v = rows(&cx.here.trace.lists, given)[0];
+                    v != NONE && cx.ty(cx.here.trace.val(v).0) is Ty::Named(_, _, _)
+                };
+            let kept = one || given.len > 1 && (called.is_some() || cx.names.op(n).is_some());
             if kept && called.is_none() {
                 // A local that is replaced whole is written alone, but an `&mut`, through which code that is
                 // handed a borrow of it may write.
@@ -3013,7 +3032,8 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                     );
                     if took { acts(cx, Act::Code(l), line) }
                 };
-                calls(cx, what, given, &caps, v, from, line)
+                calls(cx, what, given, &caps, v, from, line);
+                if let Callee::Closure(b) = what { gives_back(cx, usize::from(b), &caps, line) }
             } else {
                 // A variant's payload is what it is made of.
                 acts(cx, Act::Joins(v, given), line)

@@ -21,7 +21,7 @@ use check::cx::{Bound, Boxed_, CapId, Code, Cx, LocalId, Source};
 use check::canon::{trait_cap};
 use check::carry;
 use check::carry::{ANSWER, Carrier, NOTHING, NodeId, Nodes, Role, carries};
-use check::decl::{Admits, Canon as CanonRow, CapParam, FnId, Handler, HandlerId, Held, Item, Op, Param};
+use check::decl::{Admits, Canon as CanonRow, CapParam, EffectAt, FnId, Handler, HandlerId, Held, Item, Op, Param};
 use check::descend;
 use check::descend::{Parts};
 use check::edge;
@@ -221,6 +221,8 @@ pub enum Did: forget copy {
     Crosses(HandlerId, CapId, TyId),
     // `with … = canon E<…>`, given these capabilities.
     Canon(EffectId, Span<By>),
+    // The handler that such a `with` is of, where its arguments say.
+    Stands(HandlerId),
     Runs(CodeId),
     // Ends a value of this type, with these capabilities in scope, the innermost first.
     Ends(TyId, Span<Served>),
@@ -1308,11 +1310,13 @@ pub fn installs(cx: &mut Cx, h: HandlerId, cs: &Buf<CapArg>, at: usize) with All
     cx.row.note_on(Did::Install(h, c, caps), line, &on)
 }
 
-// Notes a `with` of the canonical handler of `e`, given `cs`.
-pub fn installs_canon(cx: &mut Cx, e: EffectId, cs: &Buf<CapArg>) with Alloc, Panic {
+// Notes a `with` of the canonical handler of `of`, given `cs`.
+pub fn installs_canon(cx: &mut Cx, of: EffectAt, cs: &Buf<CapArg>) with Alloc, Panic {
     let caps = given(cx, cs);
     let line = cx.at;
-    cx.row.note(Did::Canon(e, caps), line)
+    cx.row.note(Did::Canon(of.effect, caps), line);
+    let d = cx.prog.canons.iter().find(|d| d.tparams.len == 0 && d.of == of).copied() ?? return;
+    cx.row.note(Did::Stands(d.handler), line)
 }
 
 // Notes what `l.with_lock(&m, f)` does, where its operands are the last two values made: `f` runs on
@@ -2812,7 +2816,10 @@ impl Follow {
     fn reenters(&self, cx: &Cx, u: usize, h: HandlerId, out: &mut Aborts) with Alloc, Panic {
         let s = self.units_of(h);
         for v in usize::from(s.at)..usize::from(s.at + s.len) {
-            if !(self.units[v].is is Unit_::Clause(_, _)) || !self.runs_past(cx, v) { continue };
+            let Unit_::Clause(_, k) = self.units[v].is else { continue };
+            // A `fallible` clause runs in the body, which goes with what it performs aborts.
+            let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
+            if !self.runs_past(cx, v) && !(c.kind is Kind::Fallible) { continue };
             for &a in self.acts(v) {
                 for &(b, op) in &self.unshielded(cx, v, a) {
                     if b is By::Param(_) { self.goes(cx, u, b, op, out) }
@@ -3077,7 +3084,12 @@ impl Follow {
                 for i in self.places(u).0..self.places(u).1 {
                     if !self.live[i] { continue };
                     let a = self.did[i];
-                    for &r in &self.performed(cx, a, false) {
+                    let on: Buf<Reach> = Buf::new();
+                    for &(b, op) in &self.ops_of(cx, a, false) {
+                        add(&mut on, b, op);
+                        for &(b, op) in &self.passed_on(cx, u, b, op) { add(&mut on, b, op) }
+                    };
+                    for &r in &on {
                         if self.reach[u].iter().any(|q| is_same(q, &r)) { continue };
                         self.reach[u].push(r);
                         more = true

@@ -10,7 +10,7 @@ use super::{BodyLowerer, Local, PlaceUse, const_path, region_core_name};
 use crate::prelude::HEAP;
 use crate::surface::SRule;
 use crate::surface::lower::caps::{CapEffect, CapEntry, CapFrom, CapScope};
-use crate::surface::lower::closure::{self, Capture, Closure, Mode, NOTE};
+use crate::surface::lower::closure::{self, Capture, Closure, Mode, NOTE, Outside};
 use crate::surface::lower::env::rows::{RowImpl, norm};
 use crate::surface::lower::env::{Env, Made, TraitImplInfo, first_index, subst_for};
 use crate::surface::lower::ity::{ICapParam, IRegion, ISubst, ITy, member_ty};
@@ -19,8 +19,8 @@ use crate::surface::nav::Target;
 use crate::surface::read::ast;
 use crate::syntax::{
     AMBIENT, Block, CapArg, CapArgKind, CapParam, Destr, DynHolds, Expr, ExprKind, FieldInit,
-    Guard, HOME, IntTy, MatchArm, MatchMode, Moved, Mutability, NewInit, Param, Span, Stmt,
-    StructDecl, Ty, TypeParam, VariantPat,
+    Guard, HOME, IntTy, MatchArm, MatchMode, Moved, Mutability, NewInit, Param, ParamSort, Span,
+    Stmt, StructDecl, Ty, TypeParam, VariantPat,
 };
 use crate::syntax::{CLOSURE_STRUCT, RootEffect};
 
@@ -1169,6 +1169,8 @@ pub(super) struct PendingClosure {
     pub(super) tparams: Vec<TypeParam>,
     pub(super) captures: Vec<PendingCapture>,
     pub(super) home: Option<IRegion>,
+    pub(super) shows: Option<IRegion>,
+    pub(super) outside: Outside,
     pub(super) params: Vec<(Param, ITy)>,
     pub(super) args: Vec<ITy>,
     pub(super) body: Block,
@@ -1528,7 +1530,9 @@ impl BodyLowerer<'_> {
         // The enclosing locals, innermost binding of each name, and what the body sees instead.
         let visible = self.visible();
         let errors = self.errors.len();
-        let caps = std::mem::replace(&mut self.caps, CapScope::new());
+        let binders = self.regions_around(&visible);
+        let within = self.caps.enclosed();
+        let caps = std::mem::replace(&mut self.caps, within);
         // A closure trait with an associated row: the body may perform the effects in scope,
         // each through a capability of its own its puller supplies (design decision 74).
         let assoc = self.env.rows.has_row(&bound.trait_core);
@@ -1640,7 +1644,9 @@ impl BodyLowerer<'_> {
         for ph in &uses.order {
             let (name, core, ty) = placeholders[ph].clone();
             let u = &uses.of[ph];
-            if let Some(at) = u.moved {
+            if let Some(at) = self.names_owner(ph, &ty, &block) {
+                self.captures_owner(&name, &ty, at);
+            } else if let Some(at) = u.moved {
                 let msg = format!(
                     "this moves the captured `{name}`: a closure passed for an `{trait_name}` bound copies or borrows what it captures, never moves it (there is no `FnOnce`)"
                 );
@@ -1665,7 +1671,17 @@ impl BodyLowerer<'_> {
                 ty,
             });
         }
-        let home = self.capture_home(&captures, span);
+        let outside = Outside {
+            binders,
+            served: self.region_served(&row_caps),
+        };
+        let home = self.capture_home(&captures, outside.served.as_deref(), span);
+        // Where a capability of the row serves a region, that is what the declaration's `_`
+        // is, whatever its struct shows.
+        let shows = match (&home, &outside.served) {
+            (None, None) => self.region_shown(ret_ty),
+            _ => None,
+        };
 
         // The struct is generic in what its fields, the trait's arguments and its body name: a
         // type parameter only the body names (`T::tick(y)`, `let z: Option<T> = None`) is one
@@ -1720,14 +1736,17 @@ impl BodyLowerer<'_> {
             format!("impl {trait_name} for {{closure}}"),
         );
         let (settled, home_name) = self.settle_captures(&captures, home.as_ref());
-        let decl = Closure::struct_decl(&name, &tparams, &settled, span);
+        let decl = Closure::struct_decl(&name, &tparams, &settled, shows.is_some(), span);
         self.env.decls.declare_struct(name.clone(), Arc::new(decl));
         let trait_args = (bound.args.iter())
             .map(|t| self.infer.zonk(t).unwrap_or(Ty::Error))
             .collect();
+        let shown = shows.as_ref().map(|r| self.infer.finalize_reg(r));
+        let homed = home_name.map(|_| AMBIENT);
+        let target = Closure::self_ty(&name, &tparams, homed, shown.as_deref());
         let info = TraitImplInfo {
             handler_name,
-            target_ty: Closure::self_ty(&name, &tparams, home_name.is_some()),
+            target_ty: target.clone(),
             tparams: tparams.clone(),
             trait_args,
             span,
@@ -1736,7 +1755,6 @@ impl BodyLowerer<'_> {
         (self.env.decls.impls_mut(bound.trait_core.clone())).push(info);
         let mut row_caps = row_caps;
         if assoc {
-            let target = Closure::self_ty(&name, &tparams, home_name.is_some());
             self.closure_row_impl(
                 &bound.trait_core,
                 &name,
@@ -1749,6 +1767,11 @@ impl BodyLowerer<'_> {
 
         let targs: Vec<(ITy, Span)> = (TypeParam::types(&tparams))
             .map(|tp| (ITy::Param(tp.name.clone()), span))
+            .chain(
+                shows
+                    .iter()
+                    .map(|r| (ITy::RRef(r.clone(), Box::new(ITy::Unit)), span)),
+            )
             .collect();
         let ty = ITy::Named(
             name.clone(),
@@ -1798,6 +1821,8 @@ impl BodyLowerer<'_> {
             tparams,
             captures,
             home,
+            shows,
+            outside,
             params,
             args: bound.args,
             body: block,
@@ -1871,9 +1896,15 @@ impl BodyLowerer<'_> {
     }
 
     /// The region a closure literal's struct is homed in (R-Home): the one its captures' types
-    /// name besides `heap`, which its fields then name `home`; `None` when they name none. A
-    /// struct has one home, so captures in two regions are `S-Type`.
-    fn capture_home(&mut self, captures: &[PendingCapture], span: Span) -> Option<IRegion> {
+    /// name besides `heap`, which its fields then name `home`, or `heap` where they name it and
+    /// the row's capabilities serve it (`served`), whose name in the handler is `_`; `None` when
+    /// they name neither. A struct has one home, so captures in two regions are `S-Type`.
+    fn capture_home(
+        &mut self,
+        captures: &[PendingCapture],
+        served: Option<&str>,
+        span: Span,
+    ) -> Option<IRegion> {
         let found = std::cell::RefCell::new(Vec::new());
         for c in captures {
             let ty = self.infer.resolve(&c.ty);
@@ -1883,10 +1914,11 @@ impl BodyLowerer<'_> {
             });
         }
         let heap = IRegion::Named(HEAP.to_string());
-        let found: Vec<(IRegion, String)> = (found.into_inner().into_iter())
-            .filter(|(r, _)| self.infer.resolve_reg(r) != heap)
-            .collect();
-        let ((home, first), rest) = found.split_first()?;
+        let (in_heap, found): (Vec<_>, Vec<(IRegion, String)>) =
+            (found.into_inner().into_iter()).partition(|(r, _)| self.infer.resolve_reg(r) == heap);
+        let Some(((home, first), rest)) = found.split_first() else {
+            return (served == Some(HEAP) && !in_heap.is_empty()).then_some(heap);
+        };
         if let Some((r, other)) = rest.iter().find(|(r, _)| !self.infer.unify_reg(home, r)) {
             let region = |r: &IRegion| match self.infer.finalize_reg(r) {
                 n if n == crate::syntax::AMBIENT => "the function's own region".to_string(),
@@ -1899,6 +1931,133 @@ impl BodyLowerer<'_> {
             self.err(SRule::Type, span, msg);
         }
         Some(home.clone())
+    }
+
+    /// Reports that a closure passed for an `Fn` bound names, at `at`, the region of the owner
+    /// `name`, of type `ty`, that it captures.
+    pub(super) fn captures_owner(&mut self, name: &str, ty: &ITy, at: Span) {
+        let mut msg = format!(
+            "this closure allocates in the region of `{name}`, which it captures: a closure passed for an `Fn` bound holds its captures in a struct, and an owner is named through a local; write a `for` loop"
+        );
+        // Only the owner itself is entered (R-Owner).
+        if matches!(self.infer.shallow_resolve(ty), ITy::Owner(..)) {
+            msg.push_str(&format!(
+                ", or put `with {name} {{ … }}` around the call and allocate with `Box::new` or `Buf::new` here, by the `Alloc` it is then given"
+            ));
+        }
+        self.err(SRule::Type, at, msg);
+    }
+
+    /// Where the closure body `body` first names the region of its captured local `ph`, of type
+    /// `ty`, if that owns or borrows an owner.
+    fn names_owner(&mut self, ph: &str, ty: &ITy, body: &Block) -> Option<Span> {
+        if !self.names_region(ty) {
+            return None;
+        }
+        let mut found: Option<(u32, Span)> = None;
+        crate::check::walk_block(body, &mut |e: &Expr| {
+            let id = e.id.local;
+            if found.is_some_and(|(at, _)| at < id) {
+                return;
+            }
+            let named = std::cell::Cell::new(false);
+            self.infer.resolve(self.ity(e.id)).map_regions(&|r| {
+                if matches!(self.infer.resolve_reg(r), IRegion::Named(n) if n == ph) {
+                    named.set(true);
+                }
+                r.clone()
+            });
+            if named.get() {
+                found = Some((id, e.span));
+            }
+        });
+        found.map(|(_, at)| at)
+    }
+
+    /// The regions other than `_` in scope where a closure literal is written, whose locals are
+    /// `visible`: the enclosing item's region parameters, the locals that own or borrow an owner
+    /// or an owned struct, what the capabilities in scope serve.
+    fn regions_around(&self, visible: &HashMap<String, Local>) -> Vec<String> {
+        let mut out: Vec<String> = (self.tparam_decls.iter())
+            .filter(|tp| tp.bound.sort == ParamSort::Region)
+            .map(|tp| tp.name.clone())
+            .collect();
+        for (name, l) in visible {
+            let t = match self.infer.shallow_resolve(&l.ty) {
+                ITy::Borrow(_, t, _) => self.infer.shallow_resolve(t),
+                t => t,
+            };
+            let owns = match t {
+                ITy::Owner(..) => true,
+                ITy::Named(n, ..) => self.env.decls.owns_home(n),
+                _ => false,
+            };
+            if owns {
+                out.push(name.clone());
+            }
+        }
+        let served = self.caps.iter_live().filter_map(|c| c.region.clone());
+        out.extend(served.filter(|r| r != AMBIENT && !closure::is_fixed_region(r)));
+        out
+    }
+
+    /// The region the capabilities `row` of a closure serve where it is written: what the
+    /// innermost `Alloc` in scope serves, or `_` for an effect whose ops name that one. `None`
+    /// when none serves a region.
+    fn region_served(&self, row: &[CapParam]) -> Option<String> {
+        if row.iter().any(|c| Env::is_region_effect(&c.effect)) {
+            return Some(self.caps.served_region().unwrap_or(AMBIENT).to_string());
+        }
+        let ambient = |t: &Ty| {
+            let mut rs = Vec::new();
+            t.regions(&mut rs);
+            rs.iter().any(|r| r == AMBIENT)
+        };
+        let names_it = |c: &CapParam| {
+            (self.env.decls.effect(&c.effect)).is_some_and(|e| {
+                (e.ops.iter()).any(|o| ambient(&o.ret) || o.params.iter().any(|p| ambient(&p.ty)))
+            })
+        };
+        row.iter().any(names_it).then(|| AMBIENT.to_string())
+    }
+
+    /// The region a closure `p` frees in that has a `Free` and no `Alloc` in its row: that of
+    /// the first value it binds whose destruction may free.
+    pub(super) fn region_freed(&self, p: &PendingClosure) -> Option<String> {
+        let has = |e: RootEffect| p.caps.iter().any(|c| c.effect == e.name());
+        if !has(RootEffect::Free) || has(RootEffect::Alloc) {
+            return None;
+        }
+        let mut binds = Vec::new();
+        crate::check::walk_block(&p.body, &mut |e: &Expr| {
+            if matches!(&e.kind, ExprKind::Var(x) if !x.starts_with(closure::PLACEHOLDER)) {
+                binds.push(e.id.local);
+            }
+        });
+        binds.sort_unstable();
+        let binds = binds.into_iter().map(|id| &self.expr_itys[id as usize]);
+        (p.params.iter().map(|(_, t)| t).chain(binds)).find_map(|t| {
+            let t = self.infer.zonk_lossy(t);
+            let mut rs = Vec::new();
+            t.regions(&mut rs);
+            (self.ty_may_free(&t, &mut Vec::new()) && !rs.is_empty()).then(|| rs.swap_remove(0))
+        })
+    }
+
+    /// The first region `ret`, a closure's result, names of those its struct can show
+    /// (`Closure::shows`), as far as inference has it.
+    fn region_shown(&self, ret: &ITy) -> Option<IRegion> {
+        let found = std::cell::RefCell::new(None);
+        self.infer.resolve(ret).map_regions(&|r| {
+            if let IRegion::Named(n) = self.infer.resolve_reg(r)
+                && n != AMBIENT
+                && !closure::is_fixed_region(&n)
+            {
+                found.borrow_mut().get_or_insert(IRegion::Named(n));
+            }
+            r.clone()
+        });
+        found.into_inner()
     }
 
     /// `captures` as the struct's fields hold them, settled, with region `home` written
@@ -1948,9 +2107,10 @@ impl BodyLowerer<'_> {
     /// Binds, for a closure body at a trait with an associated row, one capability per effect
     /// `outer` has in scope that an associated row may hold: not an effect at other than its
     /// defaults (R-Canon clause 2), which a trait always is (its `Self` has none), nor one whose
-    /// ops lend. An `Alloc` or `Free` serves the closure's own `_`, which an installation binds
-    /// to the region its puller's capability serves (R-Canon clause 8). Each, with its effect,
-    /// as the clause's capability parameter when the body uses it.
+    /// ops lend. An `Alloc` or `Free` serves the region `outer` allocates in, which the
+    /// closure's handler names `_` and an installation binds to the region its puller's
+    /// capability serves (R-Canon clause 8). Each, with its effect, as the clause's capability
+    /// parameter when the body uses it.
     fn closure_row_scope(&mut self, outer: &CapScope) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         for c in outer.iter_live() {
@@ -1969,7 +2129,7 @@ impl BodyLowerer<'_> {
             );
             let syn = format!("__cr_{}", effect.replace("__", "_"));
             let region = matches!(c.effect, CapEffect::Root(r) if r.serves_region())
-                .then(|| AMBIENT.to_string());
+                .then(|| outer.served_region().unwrap_or(AMBIENT).to_string());
             self.caps.bind(
                 self.env,
                 CapEntry {

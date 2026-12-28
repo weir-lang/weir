@@ -1,6 +1,6 @@
 // corpus.md §5.K.207 R-loan-self-tied-clause-write ❌ R-Loan: a clause of a handler over `&mut s` writes what `s` itself borrows
-// What `s.p` borrows lies behind `s.w`, which the clause writes through, so holding `s` keeps no loan there (decision 16716).
-//~ ERROR R-Loan @14
+// What `s.p` borrows lies behind `s.w`, which the clause writes through, so holding `s` keeps no loan there (decision 16716). Since decision 16910 the store itself is refused (R-Loan clause 32).
+//~ ERROR R-Loan @13
 //~ UNCHECKED violation frozen-referent
 struct Pt: forget copy { x: Int, y: Int }
 struct S: forget { p: &Int, w: &mut Pt }

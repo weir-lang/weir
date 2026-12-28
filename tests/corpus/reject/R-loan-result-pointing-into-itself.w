@@ -1,6 +1,6 @@
-// corpus.md §5.S.3 R-loan-result-pointing-into-itself ❌ R-Loan clause 15: `u.m`, `u` a call's result, is made to point at `u.n`, and the struct is then written whole through the `&mut` `u` was taken from
-// `r.h` was read as pointing where `u.m` does, at an `Int` no `&mut H` points at (found by Breaker).
-//~ ERROR R-Loan @17
+// corpus.md §5.S.3 R-loan-result-pointing-into-itself ❌ R-Loan clause 32: `u.m`, `u` a call's result, is made to point at `u.n`, and the struct is then written whole through the `&mut` `u` was taken from
+// `r.h` was read as pointing where `u.m` does, at an `Int` no `&mut H` points at (found by Breaker). Since decision 16910 the store itself is refused.
+//~ ERROR R-Loan @16
 //~ UNCHECKED violation noalias
 struct H: forget { m: &mut Int, n: Int }
 struct G: forget { h: &mut H }

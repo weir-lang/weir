@@ -2,6 +2,7 @@
 
 use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
+use super::expr::Asked;
 use super::holders::PosKind;
 use super::loanstate::{LoanPlace, Receiver};
 use super::places::{Landing, RegionStore};
@@ -1225,6 +1226,10 @@ impl<'p> Checker<'p> {
                 h.clear();
             }
         }
+        // Nor in one part of what an operand brings a borrow of another.
+        out.gains = (0..args.len())
+            .map(|i| (i, (0..args.len()).filter(|&j| j != i).collect()))
+            .collect();
         self.cross_args(ctx, flow, &out, &[], span);
         out
     }
@@ -1565,18 +1570,7 @@ impl<'p> Checker<'p> {
                 .flatten();
             out.holders.push(match (&info.ty, &lent) {
                 (Ty::Borrow(Mutability::Mut, t, _), Some(lp)) => self.landing(ctx, flow, lp, t),
-                (t, _) => (self.written_past(ctx, flow, t, &info.origins).into_iter())
-                    .flat_map(|(x, at)| match at {
-                        Some(at) => {
-                            let lp = LoanPlace {
-                                base: BTreeSet::from([x]),
-                                ..Default::default()
-                            };
-                            self.landing(ctx, flow, &lp, &at)
-                        }
-                        None => Landed::from([(x, None)]),
-                    })
-                    .collect(),
+                (t, _) => self.landing_past(ctx, flow, t, &info.origins),
             });
             out.lent.push(lent.map(|lp| lp.base));
             out.origins.push(info.origins);
@@ -1669,11 +1663,7 @@ impl<'p> Checker<'p> {
     fn args_deps(&mut self, ctx: &Ctx, flow: &Flow, (out, args): (&Args, &[Expr]), span: Span) {
         for (i, ((t, o), a)) in out.tys.iter().zip(&out.origins).zip(args).enumerate() {
             let who = ctx.arg_name(a, i + 1, span);
-            let n = self.diags.len();
             self.value_deps(ctx, flow, (t, o), &who, span);
-            if self.diags.len() > n {
-                self.self_reborrow_note(ctx, flow, o, n);
-            }
             if let Some(Some(AtLiteral {
                 copies: Some((_, c)),
                 ..
@@ -1683,30 +1673,6 @@ impl<'p> Checker<'p> {
                 self.value_deps(ctx, flow, (t, c), &who, span);
             }
         }
-    }
-
-    /// What to write where an argument was refused for reaching a local holding a borrow taken
-    /// through its own `&mut` (R-Escape clause 4, decision 13430): diagnostic `d` gains a note
-    /// at the store that made it so.
-    fn self_reborrow_note(&mut self, ctx: &Ctx, flow: &Flow, o: &BTreeSet<usize>, d: usize) {
-        let selfish = (flow.reach(o).into_iter()).find_map(|h| {
-            let l = &ctx.locals[h];
-            let named = matches!(l.kind, LocalKind::Var(_)) && self.has_mut_borrow(l.ty());
-            named
-                .then(|| flow.self_store(h))
-                .flatten()
-                .map(|at| (h, at))
-        });
-        let Some((h, at)) = selfish else { return };
-        let x = ctx.locals[h].label();
-        let msg = format!(
-            "this stores into `{x}` a borrow taken through `{x}`'s own `&mut`, so `{x}` cannot be handed on whole while it holds it: read the borrow before, or store a borrow of storage outside `{x}`"
-        );
-        self.diags[d].notes.push(Note {
-            span: at,
-            msg,
-            surface: None,
-        });
     }
 
     /// The type a callee handed argument `a`, of type `t`, changes the shapes of alone
@@ -2385,6 +2351,67 @@ impl<'p> Checker<'p> {
         self.write_back_owned(ctx, flow, parts, handed, &[], landing, span);
     }
 
+    /// Where code handed a value of type `t` holding `held` stores through it, one dereference
+    /// (`written_past`): the storage each such store lands in (`landing`).
+    fn landing_past(&self, ctx: &Ctx, flow: &Flow, t: &Ty, held: &BTreeSet<usize>) -> Landed {
+        (self.written_past(ctx, flow, t, held).into_iter())
+            .flat_map(|(x, at)| match at {
+                Some(at) => {
+                    let lp = LoanPlace {
+                        base: BTreeSet::from([x]),
+                        ..Default::default()
+                    };
+                    self.landing(ctx, flow, &lp, &at)
+                }
+                None => Landed::from([(x, None)]),
+            })
+            .collect()
+    }
+
+    /// `unseen_store` of a mutex's payload, of type `t`, that `holder` holds, at a lock whose
+    /// body may store in one part of it a borrow of another.
+    fn payload_store(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (t, holder): (&Ty, &BTreeSet<usize>),
+        span: Span,
+    ) {
+        let held: BTreeSet<usize> = (holder.iter())
+            .flat_map(|&h| flow.origins(h).iter().copied())
+            .collect();
+        let lands = [self.landing_past(ctx, flow, t, &held)];
+        let parts = (
+            std::slice::from_ref(t),
+            &lands[..],
+            &[held][..],
+            &[None][..],
+        );
+        self.unseen_store(ctx, flow, parts, span);
+    }
+
+    /// R-Store clause 18 where the code run is not seen here (an op's clause, a `fn` value's
+    /// body): what each argument points to may gain what that argument itself brings. One
+    /// whose storage holds no `&mut` gains nothing new: what it holds freezes all it reaches.
+    /// Nor does a type parameter's value: this code sees no storage in it, and says of its own
+    /// parameter of one that it may (`InstSummary::gains`).
+    fn unseen_store(&mut self, ctx: &mut Ctx, flow: &mut Flow, parts: WriteBack<'_>, span: Span) {
+        let reached: Vec<BTreeSet<usize>> = (parts.2.iter().zip(parts.0))
+            .map(|(o, t)| match t {
+                Ty::Borrow(_, p, _) if matches!(**p, Ty::Param(_)) || !self.has_mut_borrow(p) => {
+                    BTreeSet::new()
+                }
+                Ty::Fn(..) | Ty::Param(_) => BTreeSet::new(),
+                _ => ctx.reach_atoms(flow, o),
+            })
+            .collect();
+        let alone = (0..reached.len())
+            .map(|i| (i, BTreeSet::from([i])))
+            .collect();
+        let (handed, landing) = ((&reached[..], &BTreeSet::new()), (&[][..], false, &alone));
+        self.write_back_owned(ctx, flow, parts, handed, &[], landing, span);
+    }
+
     /// R-Store across a call (clauses 4, 14, 15), the one landing: the callee may store what
     /// the call hands (`handed`, one set per argument, and `extra`; argument `j` also hands the
     /// region owners `owners[j]`, of which storage keeps what a value of its type keeps,
@@ -2544,23 +2571,67 @@ impl<'p> Checker<'p> {
                     && (handed.iter().enumerate()).all(|(j, s)| j == i || !s.contains(&o))
             };
             let given = |o: usize| ctx.may_hold_only(&o);
+            // Whether the callee may store in one part of what this argument brings a borrow of
+            // another: where its summary says, or nothing does.
+            let within = gains.get(&i).is_none_or(|from| from.contains(&i));
+            // A value of several pointers may hand what one points at to another. A closure's
+            // captures are its own body's to store, which its literal was asked of.
+            let closure =
+                matches!(t, Ty::Named(n, ..) if n.starts_with(crate::syntax::CLOSURE_STRUCT));
+            let each = within && !matches!(t, Ty::Param(_)) && !closure;
+            let several = each && !matches!(t, Ty::Borrow(..));
+            let itself = |o: usize| !several && ctx.points_at((&own, &shapes), o) || given(o);
             let kept: BTreeSet<usize> = (handed.iter().flatten().chain(extra).copied())
-                .filter(|&o| !(ctx.points_at((&own, &shapes), o) || given(o)) || !only_here(o))
+                .filter(|&o| !itself(o) || !only_here(o))
                 .collect();
             // What the argument's own storage already points at, only it hands: a callee
             // storing it there again stores nothing new (the holder's re-point targets in a
             // closure are not stores of them, decision 724).
             let again: BTreeSet<usize> = (kept.iter().copied())
+                .filter(|_| !several)
                 .filter(|&o| only_here(o) && own.iter().any(|&x| flow.origins(x).contains(&o)))
                 .collect();
             let fresh: BTreeSet<usize> = kept.difference(&again).copied().collect();
             let sources = (tys, &handed[..], extra);
             cells(self, (ctx, flow), h, &fresh, sources, &mut past_handles);
-            let again = (!again.is_empty()).then_some(super::expr::Again {
+            let alone: BTreeSet<usize> = (kept.iter().copied())
+                .filter(|&o| each && only_here(o))
+                .collect();
+            let held = !again.is_empty() || !alone.is_empty();
+            let again = held.then_some(super::expr::Again {
                 holders: &own,
                 origins: &again,
+                within: &alone,
             });
-            self.add_origins(ctx, flow, h, &kept, again, span);
+            // What this argument alone hands, a callee that stores none of it in another part
+            // makes no pair of (R-Loan clause 32).
+            let told = (kept.iter().copied())
+                .filter(|&o| !within && only_here(o))
+                .collect();
+            // Such a store is this code's own too, for its summary to say, though what the
+            // storage holds already it does not gain; storage that holds no `&mut` gains none
+            // (`unseen_store`).
+            if within && !closure && holds && handed.get(i).is_some_and(|s| !s.is_empty()) {
+                // Past a handle no code stores a borrow unseen (R-Store clause 2).
+                let at = self.holder_positions(t);
+                let in_place =
+                    (at.list.iter()).any(|p| p.kind == PosKind::Mut && p.handle.is_none());
+                for (x, _) in self.store_reach(ctx, flow, h) {
+                    if !ctx.stored_into(x) {
+                        continue;
+                    }
+                    flow.record_stores(x, &BTreeSet::from([x]), span, false);
+                    // A closure whose callee stores in what it captured is not handed on
+                    // (W-ClosureBorrow), as one that does so itself (`gain_origins`).
+                    if in_place
+                        && ctx.locals[x].captured
+                        && let Some(n) = &ctx.closure_stores
+                    {
+                        n.set(n.get() + 1);
+                    }
+                }
+            }
+            self.add_origins(ctx, flow, h, (&kept, &told), again, span);
         }
         // Mutex payloads an argument reaches, where the call may lock.
         let all: BTreeSet<usize> = handed.iter().flatten().chain(extra).copied().collect();
@@ -2691,7 +2762,7 @@ impl<'p> Checker<'p> {
                         false => unclosed,
                     };
                     flow.elided_gains.extend(gains.into_iter().map(|x| (h, x)));
-                    self.gain_origins(ctx, flow, h, &kept, span);
+                    self.gain_origins(ctx, flow, (h, Asked::default()), &kept, span);
                 }
             }
         }
@@ -2812,7 +2883,7 @@ impl<'p> Checker<'p> {
                 .collect();
             if !kept.is_empty() {
                 let nodes = nodes.iter().map(|&x| (x, None)).collect();
-                self.add_origins(ctx, flow, &nodes, &kept, None, span);
+                self.add_origins(ctx, flow, &nodes, (&kept, &BTreeSet::new()), None, span);
             }
         }
     }
@@ -3043,8 +3114,7 @@ impl<'p> Checker<'p> {
             if flow.facts.is_unstable(factstate::Term::Local(id)) {
                 iflow.facts.unsettle(factstate::Term::Local(nid));
             }
-            // And where a store made it borrow a capture, so one a store made depend on itself
-            // does in the body too (`Flow::self_store`), and the body's own mark below does not.
+            // And where a store made it borrow a capture, which the body's reports name.
             for (&(_, o), &s) in flow.stores.range((id, 0)..=(id, usize::MAX)) {
                 if let Some(o) = cap.inner(o) {
                     iflow.stores.insert((nid, o), s);
@@ -4351,6 +4421,8 @@ impl<'p> Checker<'p> {
         if closure.is_none() {
             let at = (span, what.as_str());
             here.join(self.fn_value_call(ctx, flow, call, Body::Unseen, (&all, a.parts()), at));
+            let parts = (&a.tys[..], &a.holders[..], &a.origins[..], &a.lent[..]);
+            self.unseen_store(ctx, flow, parts, span);
         }
         let mut handed = a.origins.clone();
         handed.push(flow.origins(id).clone());
@@ -4624,7 +4696,13 @@ impl<'p> Checker<'p> {
             let kept: BTreeSet<usize> = (gained.iter().copied())
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
-            self.gain_origins(ctx, flow, x, &kept, *span);
+            self.gain_origins(ctx, flow, (x, Asked::default()), &kept, *span);
+        }
+        let mut stored = (lent.iter()).flat_map(|&r| flow.stores.range((r, 0)..=(r, usize::MAX)));
+        if stored.any(|((_, o), _)| lent.contains(o))
+            && let Some(Ty::Borrow(_, t, _)) = lent.first().map(|&r| ctx.locals[r].ty().clone())
+        {
+            self.payload_store(ctx, flow, (&t, holder), *span);
         }
         // Past a handle the payload is region storage: what the body stored there is stored
         // into a value already in the region (R-Store clause 3, R-RegionRef clause 3); an
@@ -8183,6 +8261,7 @@ impl<'p> Checker<'p> {
         let parts = (&a.tys[..], &a.holders[..], &a.origins[..], &a.lent[..]);
         let performs = std::slice::from_ref(&info);
         self.clauses_store(ctx, flow, (&a.tys, &a.origins), performs, span);
+        self.unseen_store(ctx, flow, parts, span);
         self.write_back(ctx, flow, parts, (&[], &inst), span);
         origins.extend(inst);
         // A clause that may be `terminal` runs its callback arguments under its halting frame,
@@ -9363,6 +9442,11 @@ impl<'p> Checker<'p> {
         if closure.is_none() {
             let at = (span, what.as_str());
             here.join(self.fn_value_call(ctx, flow, call, Body::Unseen, (&[0], a.parts()), at));
+            if let Ty::Borrow(_, m, _) = &a.tys[0]
+                && let Ty::Mutex(t) = &**m
+            {
+                self.payload_store(ctx, flow, (t, &holders), span);
+            }
         } else if let Some(e) = closure.as_ref().and_then(|c| c.ended.as_ref()) {
             // A literal's body reruns below on stand-ins of the payload, not the caller's own
             // storage: what its exit left in them (`leave_unit`) is reported here, where it is
@@ -9688,7 +9772,11 @@ impl Supply for Supplied<'_> {
 impl Ctx {
     /// Whether node `x` is what an argument points at (`pointed`): its own storage, a shape that
     /// storage lies in, or a loan of it.
-    fn points_at(&self, (own, shapes): (&BTreeSet<usize>, &BTreeSet<usize>), x: usize) -> bool {
+    pub(super) fn points_at(
+        &self,
+        (own, shapes): (&BTreeSet<usize>, &BTreeSet<usize>),
+        x: usize,
+    ) -> bool {
         own.contains(&x)
             || shapes.contains(&x)
             || self

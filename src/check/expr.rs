@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+use super::loanstate::Spot;
 use super::places::{Landing, NODE_MOVE, RegionStore, derefs, is_handle_target, is_node};
 use super::*;
 
@@ -1377,6 +1378,14 @@ impl<'p> Checker<'p> {
         } = acc;
         origins.extend(ctx.held_origins(flow, mark));
         ctx.release(flow, mark);
+        let met = self.held_beside(
+            (ctx, flow),
+            (None, Asked::default()),
+            &origins,
+            || "this array".into(),
+            span,
+        );
+        origins.retain(|o| !met.contains(o));
         let t = elem.unwrap_or(Ty::Never);
         let ty = Ty::Array(Len::Lit(es.len() as u64), Box::new(t));
         self.check_ty_wf_in(&ty, Some(ctx), span);
@@ -1414,6 +1423,17 @@ impl<'p> Checker<'p> {
         if let Some(fields) = fields {
             self.check_invariant_literal(ctx, flow, name, fields, span);
         }
+        let closure = name.starts_with(crate::syntax::CLOSURE_STRUCT);
+        let what = || {
+            if closure {
+                "this closure"
+            } else {
+                "this value"
+            }
+            .into()
+        };
+        let met = self.held_beside((ctx, flow), (None, Asked::default()), &origins, what, span);
+        origins.retain(|o| !met.contains(o));
         // An unplaced literal none of whose payloads gave a home, and whose position expects
         // no home of its type, is in the ambient region (R-Home clause 10).
         let home = home.unwrap_or_else(|| self.ambient_reg().to_string());
@@ -2100,8 +2120,7 @@ impl<'p> Checker<'p> {
         let gains = elided_gains.iter().filter(|&&(h, x)| h < n0 && x < n0);
         next.elided_gains.extend(gains);
         // Where a pair first arose: the entry's sites stand. The next iteration reads the pairs:
-        // what a store made depend on itself (`Flow::self_store`), and what it left in storage
-        // that outlives the code (`Checker::borrowers`).
+        // what a store left in storage that outlives the code (`Checker::borrowers`).
         for (&(h, x), &at) in stores.iter().filter(|&(&(h, x), _)| h < n0 && x < n0) {
             next.stores.entry((h, x)).or_insert_with(|| {
                 grew = true;
@@ -2865,11 +2884,7 @@ impl<'p> Checker<'p> {
     /// A store of a borrow-carrying value of type `into` into part of a place. The holders
     /// gain the stored origins (a weak update: other parts keep theirs). Storage outside locals
     /// (a `Ref`, an `Rc`, handler state) outlives what M0's origins can follow, so such a store
-    /// is rejected. A local holding an `&mut` that gains a value depending on itself, a borrow
-    /// taken through that `&mut` (`s.p = &(*s.w).x`), keeps itself among what it holds, which
-    /// its type alone would drop (`may_hold`): it depends on itself, as one holding a loan of its
-    /// own storage does, so moving it while it holds that borrow is refused (R-Escape clause 4)
-    /// [from Rust: E0505].
+    /// is rejected.
     fn store_origins(
         &mut self,
         ctx: &mut Ctx,
@@ -2886,35 +2901,20 @@ impl<'p> Checker<'p> {
             )
         });
         match holder {
-            Some(r) => {
-                // A path of fields of a local that is no borrow lands in the root alone (R-Store
-                // clause 1).
-                let mut base = place;
-                while let ExprKind::Field(b, _) = &base.kind {
-                    base = b;
-                }
-                let direct =
-                    matches!(base.kind, ExprKind::Var(_)) && !ctx.through_root_borrow(place, r);
+            Some(_) => {
                 let nodes = self.lands(ctx, flow, place, into);
-                let selves: Vec<usize> = (nodes.iter().map(|&(h, _)| h))
-                    .filter(|h| {
-                        let l = &ctx.locals[*h];
-                        (!direct || *h == r)
-                            && origins.contains(h)
-                            && matches!(l.kind, LocalKind::Var(_))
-                            && self.carries_borrow(l.ty())
-                            && self.has_mut_borrow(l.ty())
+                let written: Vec<Spot> = (self.loan_place(ctx, flow, place).into_iter())
+                    .map(|lp| Spot {
+                        base: lp.base,
+                        path: lp.path,
                     })
                     .collect();
+                let asked = Asked {
+                    written: &written,
+                    told: None,
+                };
                 for (h, kept) in self.gains(ctx, flow, &nodes, &origins, None) {
-                    self.gain_beside(ctx, flow, h, &kept, span);
-                }
-                for h in selves {
-                    if !flow.origins(h).contains(&h) {
-                        let me = BTreeSet::from([h]);
-                        flow.record_stores(h, &me, span, false);
-                        flow.add_origins(&ctx.locals, h, me);
-                    }
+                    self.gain_origins(ctx, flow, (h, asked), &kept, span);
                 }
             }
             None => self.err(
@@ -3352,41 +3352,39 @@ impl<'p> Checker<'p> {
 pub(super) struct Again<'a> {
     pub(super) holders: &'a BTreeSet<usize>,
     pub(super) origins: &'a BTreeSet<usize>,
+    /// What the callee may store in one storage the value reaches out of another: each is asked
+    /// what it holds or lends itself.
+    pub(super) within: &'a BTreeSet<usize>,
+}
+
+/// What a store that gives storage a loan is asked of (`Checker::held_beside`): the places it
+/// replaces, and the loans the code storing them is itself asked of.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Asked<'a> {
+    pub(super) written: &'a [Spot],
+    pub(super) told: Option<&'a BTreeSet<usize>>,
 }
 
 impl<'p> Checker<'p> {
     /// Where a callee handed `holders` may store, there and past them (`store_reach`), gains
     /// `origins` (a weak update; `gains`), but none of what `again` says is held already.
+    /// `told` of them the callee's own body is asked of (`Asked`).
     pub(super) fn add_origins(
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
         holders: &Landed,
-        origins: &BTreeSet<usize>,
+        (origins, told): (&BTreeSet<usize>, &BTreeSet<usize>),
         again: Option<Again<'_>>,
         span: Span,
     ) {
+        let asked = Asked {
+            told: Some(told),
+            ..Asked::default()
+        };
         let nodes = self.store_reach(ctx, flow, holders);
         for (h, kept) in self.gains(ctx, flow, &nodes, origins, again) {
-            self.gain_beside(ctx, flow, h, &kept, span);
-        }
-    }
-
-    /// `gain_origins` by a store that may leave what `h` holds: of a borrow taken through an
-    /// `&mut` it holds, it may hold that one still, as where two paths join (`held_past`).
-    fn gain_beside(
-        &mut self,
-        ctx: &mut Ctx,
-        flow: &mut Flow,
-        h: usize,
-        origins: &BTreeSet<usize>,
-        span: Span,
-    ) {
-        let still = ctx.held_still(flow, flow.origins(h), (flow, origins));
-        self.gain_origins(ctx, flow, h, origins, span);
-        for l in still {
-            let p = ctx.past_node(l);
-            flow.add_origins(&ctx.locals, h, [p]);
+            self.gain_origins(ctx, flow, (h, asked), &kept, span);
         }
     }
 
@@ -3423,9 +3421,21 @@ impl<'p> Checker<'p> {
                 (LocalKind::Referent, Ty::Borrow(_, t, _)) => Some(&**t),
                 (_, t) => Some(t),
             };
-            let re = (again.filter(|a| a.holders.contains(&h))).map(|a| a.origins);
+            let held_here = |o: usize| {
+                let own = flow.origins(h);
+                o == h
+                    || own.contains(&o)
+                    || (ctx.gone_past(&Vec::from_iter(own.iter().copied()))).contains(&o)
+                    // None moves into storage the `&mut` that reaches it.
+                    || (ctx.nodes.loans.get(&o))
+                        .is_some_and(|l| l.excl && flow.reach(&l.base).contains(&h))
+            };
+            let held_again = |a: &Again<'_>, o: usize| {
+                a.holders.contains(&h) && a.origins.contains(&o)
+                    || a.within.contains(&o) && held_here(o)
+            };
             let mut kept: BTreeSet<usize> = (origins.iter().copied())
-                .filter(|&o| !re.is_some_and(|re| re.contains(&o)))
+                .filter(|&o| !again.as_ref().is_some_and(|a| held_again(a, o)))
                 .collect();
             match held {
                 Some(t) if !self.carries_borrow(t) => {
@@ -3484,7 +3494,7 @@ impl<'p> Checker<'p> {
         &mut self,
         ctx: &Ctx,
         flow: &mut Flow,
-        h: usize,
+        (h, asked): (usize, Asked<'_>),
         origins: &BTreeSet<usize>,
         span: Span,
     ) {
@@ -3530,6 +3540,11 @@ impl<'p> Checker<'p> {
                 let msg = format!("this may store a borrow of {it} into {into}");
                 self.err(Rule::Store, span, msg);
             }
+        }
+        let what = || format!("`{}`", ctx.locals[h].label());
+        let refused = self.held_beside((ctx, flow), (Some(h), asked), origins, what, span);
+        if !refused.is_empty() {
+            return;
         }
         flow.record_stores(h, origins, span, false);
         flow.add_origins(&ctx.locals, h, origins.iter().copied());
