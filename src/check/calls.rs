@@ -5817,7 +5817,10 @@ impl<'p> Checker<'p> {
         // one it is handed as a type parameter's value (`v: V`, `V = &Int`) moves whole.
         let marked =
             |o: &BTreeSet<usize>| (o.iter()).any(|&x| ctx.locals[x].kind == LocalKind::Lent);
+        // What it answers may be one all the same.
+        let mut brought = None;
         if a.origins.iter().any(marked) && self.stores_values_only(&f) {
+            brought = Some(a.origins.clone());
             for (o, _) in (a.origins.iter_mut().zip(f.params)).filter(|(_, p)| self.lends(&p.ty)) {
                 *o = self.past_borrow(ctx, flow, o);
             }
@@ -5964,10 +5967,11 @@ impl<'p> Checker<'p> {
             })
             .collect();
         let mut lent_loan = None;
+        let brought = brought.as_ref().unwrap_or(&per_arg);
         let mut origins: BTreeSet<usize> = match f.ret.declared_borrow() {
             Some((mutability, _, declared)) => {
                 let mut set = BTreeSet::new();
-                for (path, i, arg, ao) in declared_args(declared, f.params, args, &per_arg) {
+                for (path, i, arg, ao) in declared_args(declared, f.params, args, brought) {
                     let held = self.lends_held_only(&ret_sub, pts.get(i));
                     let at = (arg, tys.get(i));
                     // A range is its elements' node, which has the argument's loans apart.
@@ -6017,6 +6021,8 @@ impl<'p> Checker<'p> {
                     match lent {
                         Some(e) => {
                             set.insert(e);
+                            // Of whose storage they are, `past_borrow` asks of the borrow itself.
+                            set.extend(ao.iter().filter(|&&x| ctx.locals[x].kind == LocalKind::Lent));
                             let excl = mutability == Mutability::Mut;
                             let shown: Vec<String> = args.iter().map(print::expr).collect();
                             let elaborated = format!("{callee}({})", shown.join(", "));

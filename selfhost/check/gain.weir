@@ -612,7 +612,12 @@ fn kept_by(
             };
             let t = cx.here.trace.val(w).0;
             if cx.ty(t) is Ty::Fn(_) { continue };
-            from.extend_from_slice(&s.reach(cx, Node::Val(w)))
+            let had = s.reach(cx, Node::Val(w));
+            if let Some((f, args)) = by {
+                let i = rows(&cx.here.trace.lists, args).iter().position(|y| *y == w) ?? continue;
+                moved(cx, f, i, &mut had)
+            };
+            from.append(&mut had)
         };
         spread(cx, s, v, &from, locks, line, out)
     }
@@ -635,7 +640,19 @@ fn within(
     let u = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { t };
     if cx.ty(u) is Ty::Param(_) { return };
     let parts = feet::parts(cx, t);
-    if !(parts is Parts::None) { between(cx, s, v, parts, line, out) }
+    if parts is Parts::None { return };
+    let n = out.len();
+    between(cx, s, v, parts, line, out);
+    if let Fn(f) = what { for g in &mut out[n..] { moved(cx, f, k, &mut g.of) } }
+}
+
+// What function `f` stores of argument `i`, which has `had`: where it only moves values, those that the
+// storage behind it held, and no borrow of that (R-Store clause 19).
+fn moved(cx: &mut Cx, f: decl::FnId, i: usize, had: &mut Buf<Origin>) with Alloc, Panic {
+    if !had.iter().any(|o| !o.deep && o.node is Node::Behind(_)) { return };
+    let t = rows(&cx.prog.params, cx.prog.fun(f).params).get(i).map(|p| p.ty) ?? return;
+    if !feet::lends(cx, t) || !feet::moves_values(cx, f) { return };
+    for o in &mut *had { if o.node is Node::Behind(_) { o.deep = true } }
 }
 
 // Whether a handle of type `t` leads to a value of type `u`.
@@ -808,9 +825,11 @@ fn kept_in(
         for &w in vs, j in 0.. {
             // Code that is handed on stores no borrow.
             if j == i || w == NONE || cx.ty(cx.here.trace.val(w).0) is Ty::Fn(_) { continue };
+            let had = s.reach(cx, Node::Val(w));
+            moved(cx, f, j, &mut had);
             for &o in &s.reach(cx, Node::Val(v)) {
                 if o.ended.is_some() || !is_storage(o.node) { continue };
-                out.push(Gain { to: o.node, ty, of: s.reach(cx, Node::Val(w)), line, handle: None })
+                out.push(Gain { to: o.node, ty, of: had.clone(), line, handle: None })
             }
         }
     }
