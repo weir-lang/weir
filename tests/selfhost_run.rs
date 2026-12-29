@@ -99,6 +99,16 @@ fn differs(run: &Path, name: &str) -> Option<String> {
     None
 }
 
+/// The compiler, built by itself, and the programs the suites of selfhost/ run, each made once under
+/// one lock.
+#[test]
+#[ignore = "`just land` runs it beside the blessing, so that no suite waits for a build"]
+fn makes_what_the_suites_run() {
+    for name in ["weir", "weirc", "check", "run", "wasm", "compile"] {
+        selfhost::ASM.program(name);
+    }
+}
+
 #[test]
 fn runs_the_cases_as_weir_does() {
     let exe = selfhost::ASM.program("run");

@@ -45,6 +45,7 @@ use check::row;
 use check::row::{Atom, By, Follow, cap_at};
 use check::show;
 use check::slots;
+use check::supply;
 use check::supply::{Need, What};
 use check::summary;
 use check::summary::{Component, summaries};
@@ -267,8 +268,8 @@ struct Body: forget copy {
 enum By_: copy {
     // The header, a `pub fn`'s; whether a `Panic` that says nothing must halt.
     Header(Bool),
-    // The root, which supplies `main`.
-    Root,
+    // The root, which supplies `main`, as is known of the program.
+    Root(&Told),
     // The header, and what the body needs.
     Inferred(&Buf<Need>),
 }
@@ -323,7 +324,9 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
         lacking("a function whose body is not judged", name);
         return entry(Sort::Fn, name, d.public, &header, &lines, d.line)
     };
-    let by = if d.public {
+    let by = if of.f.is_root(cx, u) {
+        By_::Root(of)
+    } else if d.public {
         By_::Header(
             of.needs[u].iter().any(
                 |n| match n.is {
@@ -333,8 +336,6 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
                 },
             ),
         )
-    } else if of.f.is_root(cx, u) {
-        By_::Root
     } else {
         By_::Inferred(&of.needs[u])
     };
@@ -349,6 +350,52 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
         append_fmt(&mut lines, f"residual {{{residual(cx, of.f, u, row.caps)}}}\n")
     };
     entry(Sort::Fn, name, d.public, &header, &lines, d.line)
+}
+
+// What the root gives of an effect: the ground atoms of its clauses, the effects that those are given, by
+// their names, and how it may be used.
+struct Supplied {
+    ground: u8,
+    of: Buf<Buf<u8>>,
+    shared: Bool,
+    portable: Bool,
+}
+
+// The same of the foreign effect of capability `i` of `caps`: by the handler that the program links
+// (W-Root clause 6).
+fn linked(cx: &mut Cx, caps: Span<decl::CapParam>, i: u32, of: &Told) -> Option<Supplied> with
+    Alloc,
+    Panic,
+{
+    let e = cap_at(cx, caps, i)?.effect;
+    let h = cx.prog.handlers.position(
+        |h| h.foreign == Some(ast::Foreign::Link) && h.effect.is_some_and(|x| x.effect == e),
+    )?;
+    let h = HandlerId(h.wrap::<u32>());
+    let gives = |cx: &mut Cx, n| supply::foreign_is(cx, caps, i, What::Is(n));
+    let (shared, portable) = (gives(cx, Nature::Shared), gives(cx, Nature::Portable));
+    let out = Supplied { ground: 0, of: Buf::new(), shared, portable };
+    let its = cx.prog.handler(h).caps;
+    for k in 0..its.len {
+        let n = cx.prog.effect((cap_at(cx, its, k) ?? continue).effect).name;
+        if let Some(r) = known::root(cx, n) { out.ground |= r.ground };
+        out.of.push(Buf::from_slice(cx.names.text(n)))
+    };
+    let units = of.f.units_of(h);
+    for u in usize::from(units.at)..usize::from(units.at + units.len) {
+        for &a in &of.atoms[u] {
+            match a {
+                Atom::Ground(GroundAtom::Foreign | GroundAtom::Diverge) => (),
+                Atom::Ground(g) => out.ground |= bit(g),
+                Atom::Effect(e) => {
+                    out.of.push(Buf::from_slice(cx.names.text(cx.prog.effect(e).name)))
+                },
+            }
+        }
+    };
+    out.of.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out.of.dedup();
+    Some(out)
 }
 
 // A line for each of the capabilities `cs` that code within `limit` takes; `own`: as they are declared, and
@@ -368,9 +415,17 @@ fn bounds(
     };
     for c in cs, i in 0u32.. {
         append_fmt(out, f"bound {c.name}: {In(&Of(c))}");
-        let root = if by is By_::Root {
+        let root = if let By_::Root(of) = by {
             let n = cx.names.of(c.effect.as_bytes());
-            let r = known::root(cx, n);
+            let r = match known::root(cx, n) {
+                Some(r) => Some(Supplied {
+                    ground: r.ground,
+                    of: Buf::new(),
+                    shared: true,
+                    portable: true,
+                }),
+                None => linked(cx, own.0, i, of),
+            };
             if r.is_none() {
                 lacking("what the root supplies of a foreign effect", c.effect.as_bytes())
             };
@@ -382,12 +437,21 @@ fn bounds(
         if let By_::Inferred(ns) = by { for n in ns { if n.of == i { needs.push(n.is) } } };
         let public = by is By_::Header(_);
         let b = &c.bound;
-        let halts = by is By_::Header(true) | By_::Root;
+        let halts = by is By_::Header(true) | By_::Root(_);
         kinds(cx, c, &needs, (halts, root.is_some()), out);
         let calm = c.effect.eq_str("Alloc") || c.effect.eq_str("Free");
+        let gives = |a: Str| match &root {
+            None => false,
+            Some(r) => match a {
+                "quiet" => !calm,
+                "shared" => r.shared,
+                "portable" => r.portable,
+                _ => true,
+            },
+        };
         let has = |a: Str| {
             b.attrs.iter().any(|x| attr(*x) == a)
-                || root.is_some() && !(a == "quiet" && calm)
+                || gives(a)
                 || needs.iter().any(
                     |n| match *n {
                         What::Is(n) => nature(n) == a,
@@ -419,12 +483,16 @@ fn bounds(
         while let (Some(a), Some(b)) = (within, rows_.pop()) { within = Some(both(cx, a, b)) };
         if ends && let Some(w) = &mut within { w.ground &= ALL ^ bit(GroundAtom::Diverge) };
         if root.is_none() && ends && within.is_none() { out.extend_from_str(" terminates") };
-        if let Some(r) = root {
+        if let Some(r) = &root {
             out.extend_from_str(" row {");
             let sep = "";
             for &(g, n) in &GROUND {
                 if r.ground & bit(g) == 0 { continue };
                 append_fmt(out, f"{sep}{n}");
+                sep = ", "
+            };
+            for n in &r.of {
+                append_fmt(out, f"{sep}{*n}");
                 sep = ", "
             };
             out.push(b'}')

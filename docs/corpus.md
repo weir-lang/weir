@@ -6969,6 +6969,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-entry-fact-write-by-lent-behind-param** ❌ R-EntryFact: a clause hands on, by a trait, what an instance it is given lends it, and that writes what a fact names
 
+**R-entryfact-const-that-wraps-at-its-width** ❌ R-EntryFact: a `u8` `const` of `250 +% 10` is 4, and a call that asks for more than 200 is refused it
+
+**A-entryfact-consts-that-wrap-at-their-width** ✅ R-EntryFact: a sum, a difference and a product of fixed-width `const`s, each past its type's range, are known at the value it wraps to
+
 **R-envelope-inner-canonical-row** ❌ R-Envelope: a function hands a `once` op a closure that performs on a canonical capability, whose clause aborts by what the installation was given, a handler inside the op's `with`
 
 **R-envelope-lock-runs-a-callback-past-an-owner** ❌ R-Envelope: a function hands its callback to a lock while it holds a box; its caller's closure throws
@@ -14466,6 +14470,10 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-weak-dekker-rmw** ✅ core.md §4 *Weak memory*: Dekker's handshake through `fetch_add(0)` below `SeqCst` lets both branches read 0 (value 1): a read-modify-write may read an older store and go right after it, before a later store its thread does not know
 
 **A-weak-dekker-rmw-seqcst** ✅ core.md §4 *Weak memory*: Dekker's handshake through `fetch_add(0)` with `SeqCst` stores and read-modify-writes never lets both branches read 0: a `SeqCst` read-modify-write reads the latest store and goes last
+
+**A-weak-due-early-look** ✅ docs/state-machines.md R-Due: a sleeper that reads who computes before it takes back when it looks loses a timer (value 1): the owner between the two finds that somebody looks
+
+**A-weak-due-keep** ✅ docs/state-machines.md R-Due: a worker goes on with a task beside a timer of its own, as the sleeper that looked for timers gives that up and reads who computes: on no path does the owner count on a look that nobody makes
 
 **A-weak-lb-relaxed** ✅ core.md §4 *Weak memory*: load buffering with `Relaxed` accesses never reads 1 twice: a load reads only a store made before it, so the read-from and program orders make no cycle (RC11's choice, no out-of-thin-air value)
 
