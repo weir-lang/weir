@@ -1180,13 +1180,7 @@ fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Pan
 // reaches.
 fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with Alloc, Panic {
     if a.v == NONE || !cx.has_mut(a.ty) { return };
-    let stores = match c.what {
-        Callee::Fn(f) => feet::stores_within(cx, f, i),
-        Op(k, op) => clause_stores(cx, k, op, i),
-        Unseen(_) => true,
-        _ => false,
-    };
-    if !stores { return };
+    if !stores_within(cx, c.what, i) { return };
     let parts = feet::parts(cx, a.ty);
     if parts is Parts::None { return };
     // Nor does this code see what lies in a value of its own type parameter: its callers are told of the
@@ -1209,6 +1203,16 @@ fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with A
         let of = r.u.reach(&only(d));
         let there = r.u.behind(cx, &only(d));
         stores_between(cx, r, (&there, &of), &BitSet::new(), (a.ty, false))
+    }
+}
+
+// Whether the code that `what` runs may store one part of its argument `i` where another leads.
+pub fn stores_within(cx: &mut Cx, what: Callee, i: usize) -> Bool with Alloc, Panic {
+    match what {
+        Callee::Fn(f) => feet::stores_within(cx, f, i),
+        Op(k, op) => clause_stores(cx, k, op, i),
+        Unseen(_) => true,
+        _ => false,
     }
 }
 
@@ -1340,7 +1344,14 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
     if to.is_empty() && hidden.is_empty() { return };
     let gained: Buf<Held> = Buf::new();
     for b in args, j in 0.. {
-        if j == i || b.v == NONE || cx.ty(b.ty) is Ty::Fn(_) || !gives(cx, c, j) { continue };
+        if b.v == NONE || cx.ty(b.ty) is Ty::Fn(_) { continue };
+        if j == i {
+            // One part of it may be stored in the mutex that another leads to (clause 18).
+            let within = stores_within(cx, c.what, i) && !(feet::parts(cx, a.ty) is Parts::None);
+            if within { gained.extend_from_slice(&all(&b.reach)) };
+            continue
+        };
+        if !gives(cx, c, j) { continue };
         gained.extend_from_slice(&all(&b.reach));
         if let Some(h) = b.kept { gained.push(h) }
     };
