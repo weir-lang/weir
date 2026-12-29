@@ -1629,6 +1629,9 @@ mut_register mut_endArgs
 theorem mut_opsChecked (as oss) : PS p md (opsChecked as oss) fun _ => True := by
   unfold opsChecked; mut_tac
 mut_register mut_opsChecked
+theorem mut_valueOperands (q fd oss) : PS p md (valueOperands q fd oss) fun _ => True := by
+  unfold valueOperands; mut_tac
+mut_register mut_valueOperands
 theorem mut_callOperands (q f as ts pts es oss got l) :
     PS p md (callOperands q f as ts pts es oss got l) fun _ => True := by
   unfold callOperands; mut_tac

@@ -716,6 +716,32 @@ def tyParamNames : Ty → List String
 /-- A value of `t` holds a borrow other than through a type parameter (`borrows_concretely`). -/
 def borrowsConcretely (t : CTy) : Bool := carriesBorrow p t.eraseParams
 
+/-- Whether storage of type `t` may itself hold a value of a type parameter (`holds_param`): behind
+no borrow, though past a box or a handle, and in what no type shows. -/
+def holdsParam : CTy → Bool
+  | .param _ | .answer _ | .cont .. | .queue .. | .owner _ | .tracked .. | .pool .. => true
+  | .struct n | .hstruct n _ => heldAny p held (.struct n)
+  | .enum n | .henum n _ => enumAny p held n
+  | .box t | .rbox _ t | .rref _ t | .gen _ t => holdsParam t
+  | _ => false
+where
+  held : Ty → Bool
+  | .param _ | .cont .. | .queue .. | .owner _ | .tracked .. | .pool .. => true
+  | .box t | .rbox _ t | .rref _ t | .gen _ t => held t
+  | _ => false
+
+/-- Whether every value of a type parameter in a parameter of declared type `t` lies behind a
+borrow it brings, so that a value of one read out of it is no borrow it brought (`lends`):
+`Summary.returned` says whether the result holds such a borrow all the same. -/
+def lends : CTy → Bool
+  | .ref _ | .refMut _ => true
+  | t => borrowsConcretely p t && !holdsParam p t
+
+/-- `t` behind every borrow (`strip_borrows`). -/
+def stripBorrows : CTy → CTy
+  | .ref t | .refMut t => stripBorrows t
+  | t => t
+
 /-- The type of the referent node standing behind a pointee of type `u` (`held_borrow`): the one
 borrow type a struct's fields or an enum's payloads hold, when every borrow among them is that
 type (decision 4572); else `u`. The fragment's structs and enums take no type arguments. -/
@@ -2115,6 +2141,11 @@ inductive LKind
   holding that borrow has it among its origins. A write that may change the place ends it by
   renaming it to a dead `generation`; no storage of its own, never dead itself. -/
   | loan
+  /-- The borrow a parameter is, in a function whose result a type parameter types: among the
+  origins of the parameter and of every borrow made through it, and of no value read out of what
+  it points to (`pastBorrow`), so the result says which of the two it holds (R-Store clause 19;
+  `LocalKind::Lent`). No storage. -/
+  | lent
   deriving BEq, Inhabited
 
 /-- Dependency nodes die with their storage, whatever their type. -/
@@ -2545,9 +2576,11 @@ ended loan (`loanOnce`, decision 7207). Kernel W has no closures, loops or eleme
 /-- The loan `o` is the dead generation of (`ended_loan`). -/
 def Ctx.endedLoan (c : Ctx) (o : Nat) : Option Nat := (c.loanGens.find? (·.2 == o)).map (·.1)
 
-/-- `o` is a loan or a loan's dead generation: no storage (`loan_marker`). -/
+/-- `o` is a loan, a loan's dead generation or the borrow a parameter is (`LKind.lent`): no
+storage (`loan_marker`). -/
 def Ctx.loanMarker (c : Ctx) (o : Nat) : Bool :=
-  (c.locals.getD o default).kind == .loan || (c.endedLoan o).isSome
+  (c.locals.getD o default).kind == .loan || (c.locals.getD o default).kind == .lent ||
+    (c.endedLoan o).isSome
 
 /-- The key of a report of a use of dead generation `o` (`report_ended_loan`'s `(loan.span, at)`
 and its `LoanReport`): its loan, where that was taken and where it last ended (`loanEnds`), and its
@@ -2769,6 +2802,17 @@ def keptBorrowers (p : Program) (c : Ctx) (f : Flow) (lv : List Nat) : List (Boo
 /-- What the storage a borrow holding `os` points to holds borrows of (`contents`). -/
 def loanContents (c : Ctx) (f : Flow) (os : List Nat) : List Nat :=
   uniq ((os.filter (!c.loanMarker ·)).flatMap fun y => f.reach (f.orig y))
+
+/-- Of a borrow holding `os`, those of a value of a type parameter read out of what it points to
+(`past_borrow`): all but the marks of the borrow itself (`LKind.lent`), unless storage it reaches
+that may hold such a value (`holdsParam`) came to hold one. -/
+def pastBorrow (p : Program) (c : Ctx) (f : Flow) (os : List Nat) : List Nat :=
+  let mark (x : Nat) : Bool := (c.locals.getD x default).kind == .lent
+  if !os.any mark then os
+  else
+    let held := ((f.reach (os.filter (!mark ·))).filter fun x =>
+      !mark x && !c.loanMarker x && (c.stoodTy x).all (holdsParam p)).flatMap f.orig
+    os.filter fun x => !mark x || held.contains x
 
 /-- `p` up to its first unknown step (`known`). -/
 def knownPath (p : List String) : List String := p.takeWhile (· != ANY_STEP)
@@ -5165,9 +5209,27 @@ def storedInAll (t : CTy) : List String → M (List Nat)
   | [] => return []
   | r :: rs => return (← storedIn r t) ++ (← storedInAll t rs)
 
+/-- Origins `os` of a value read out of place `q`, without the marks of the borrow the place reaches
+through where the value borrows only inside a type parameter's: it holds what the storage held,
+not a borrow of it (R-Store clause 19; the end of `root_read`). -/
+def valueRead (q : Place) (os : List Nat) : M (List Nat) := do
+  let p ← prog
+  let c ← getCtx
+  let some x := placeRoot q | return os
+  let some id ← lookupLocal x | return os
+  match (← local_ id).ty with
+  | .ref _ | .refMut _ =>
+    match ← placeDeclTy q with
+    | some t =>
+      let f ← getFlow
+      return if borrowsConcretely p t then os else pastBorrow p c f os
+    | none => return os
+  | _ => return os
+
 /-- Origins of a value read out of a place: what its root reaches now, and, past a handle, what
 stores through other copies of it gave each region the path passes (`storedIn`). A program that
-names no `Ref` or `Gen` (`usesMut`) passes none. -/
+names no `Ref` or `Gen` (`usesMut`) passes none, and marks no parameter's borrow
+(`valueRead`). -/
 def readOrigins (q : Place) : M (List Nat) := do
   let c ← getCtx
   let root ← if placeSelfRooted q then pure c.selfDeps.toList else
@@ -5182,9 +5244,9 @@ def readOrigins (q : Place) : M (List Nat) := do
   | _ =>
     if !usesMut (← prog) then return root
     let rs := (← storageCells q).filterMap id
-    if rs.isEmpty then return root
+    if rs.isEmpty then return (← valueRead q root)
     match ← placeDeclTy q with
-    | some t => return uniq (root ++ (← storedInAll t rs))
+    | some t => valueRead q (uniq (root ++ (← storedInAll t rs)))
     | none => return root
 
 /-! ## Enum payloads (R-ShapeStable) -/
@@ -7102,6 +7164,19 @@ def noGains (p : Program) (fd : FnDecl) : List (Nat × List Nat) :=
     if plainThroughShared p (CTy.of r.ty) then []
     else (List.range fd.params.length).filter (· != i))
 
+/-- What the storage behind the arguments of a call of `fd`, of origins `oss`, may come to hold of
+them (`stores_values_only`): none of the borrows they are, but what those point to held, where
+what the parameters point to borrows inside type parameters' values alone, as the callee then only
+moves such values; one handed as a type parameter's value moves whole. No op of the fragment is
+declared at a type parameter, so none the callee runs puts a borrow in one. -/
+def valueOperands (p : Program) (fd : Option FnDecl) (oss : List (List Nat)) : M (List (List Nat)) := do
+  let some fd := fd | return oss
+  if fd.params.any fun r => borrowsConcretely p (stripBorrows (CTy.of r.ty)) then return oss
+  let c ← getCtx
+  let f ← getFlow
+  return oss.zipIdx.map fun (o, i) =>
+    if (fd.params[i]?).any fun r => lends p (CTy.of r.ty) then pastBorrow p c f o else o
+
 /-- A call's `&mut` operands (`mutOperands`) with what the callee `fname` writes through each
 argument, whether it keeps the shapes behind it (R-Footprint, its last published summary: a
 parameter it leaves out writes nothing, unless the callee may hand it back, `handsBack`, which
@@ -7115,6 +7190,7 @@ def callOperands (p : Program) (fname : String) (args : List Expr) (tys pts exps
     (oss : List (List Nat)) (got : List CapInfo) (l : Nat) : M Unit := do
   if !usesMut p then return
   endArgs args
+  let oss ← valueOperands p (fnDecl p fname) oss
   let published := (← get).known.lookup (.body fname)
   let known := published.getD {}
   let gains := match published, fnDecl p fname with
@@ -8531,8 +8607,8 @@ def storageReach (own : List Nat) : M (List Nat) := do
 
 /-- What a call's result may hold (`check_fn_call`'s origins): a result whose type holds borrows
 only through the callee's type parameters is a value it was given or read out of what it was
-given, so it reaches what each borrow argument's storage holds and each other argument's
-origins; any other, what every argument reaches now (R-Escape clause 1), and, declaring no
+given, so it reaches what the storage of each argument that `lends` holds and each other
+argument's origins; any other, what every argument reaches now (R-Escape clause 1), and, declaring no
 origins, the shape of what each borrow argument `args` of type `pts` reaches through its borrows,
 which this code changing ends (R-ShapeStable clause 7), where the result's instantiated type
 `ret` may borrow into it (`mayBorrowIntoShape`, decision 9860). -/
@@ -8543,9 +8619,8 @@ def callResultOrigins (p : Program) (fd : FnDecl) (args : List Expr) (pts : List
     let c ← getCtx
     let f ← getFlow
     let returned := (← calleeSummary fd).returned
-    let held := (fd.params.zip oss).zipIdx.flatMap fun ((prm, o), j) => match prm.ty with
-      | .ref _ | .refMut _ => if returned.contains j then o else loanContents c f o
-      | _ => o
+    let held := (fd.params.zip oss).zipIdx.flatMap fun ((prm, o), j) =>
+      if lends p (CTy.of prm.ty) && !returned.contains j then loanContents c f o else o
     reach (uniq held)
   else
     let mut out ← reach (uniq oss.flatten)
@@ -11426,14 +11501,25 @@ def paramFoots (p : Program) (c : Ctx) (fl : Flow) (params : List (Nat × Param)
              written := mutReach p c fl (fl.orig id) }
     | _ => none
 
-/-- The parameters of `f` declared as borrows, `params` its locals, whose own storage the result,
-which reaches `res`, may borrow (`Summary.returned`), by what they pointed to at entry, `fl`. A
-program without `&mut` stores no borrow. -/
-def returnedParams (p : Program) (f : FnDecl) (fl : Flow) (params res : List Nat) : List Nat :=
-  if !usesMut p then [] else (f.params.zip params).zipIdx.filterMap fun ((prm, id), i) =>
-    match prm.ty with
-    | .ref _ | .refMut _ => if (fl.orig id).any res.contains then some i else none
-    | _ => none
+/-- Of a function whose result a type parameter types, the parameters that `lend` (its locals
+`params`), by index, each with a node for the borrow it is (`LKind.lent`), which its origins now
+have: the result holds such a borrow where it reaches the node (`Summary.returned`). A program
+without `&mut` stores no borrow. -/
+def markLent (p : Program) (f : FnDecl) (params : List Nat) : M (List (Nat × Nat)) := do
+  if !usesMut p then return []
+  let ret := CTy.of f.ret
+  if !carriesBorrow p ret || borrowsConcretely p ret then return []
+  let mut lent := []
+  for ((prm, id), j) in (f.params.zip params).zipIdx do
+    if lends p (CTy.of prm.ty) then
+      let n ← newLocal ⟨prm.name, .lent, .unit, (← getCtx).level, f.line⟩ true []
+      addOrigin id n
+      lent := lent ++ [(j, n)]
+  return lent
+
+theorem markLent_free {p : Program} (h : usesMut p = false) (f params) :
+    markLent p f params = pure [] := by
+  simp [markLent, h]
 
 /-- A function instance: capability parameters are instances with a state; a parameter that
 can hold a borrow has a referent node standing for the caller's storage. -/
@@ -11462,6 +11548,7 @@ def chkFnInst (fuel : Nat) (f : FnDecl) (sigs : List CapSig) : M Summary := do
   -- What the body writes through each `&mut` parameter (R-Footprint, `param_foots`).
   let foots := paramFoots p (← getCtx) fl (params.zip f.params)
   if !foots.isEmpty then modifyCtx fun c => { c with foots := foots }
+  let lent ← markLent p f params
   let body ← chkBlock fuel f.body
   let res ← reach body.origins
   -- Nor may the result hold a loan a write ended after it was made (R-Loan, `result_loans`).
@@ -11470,7 +11557,7 @@ def chkFnInst (fuel : Nat) (f : FnDecl) (sigs : List CapSig) : M Summary := do
   -- normal exit and on each abort path leaving the function.
   let exits := ((← getFlow), [Cause.fixed]) ::
     ((← get).aborted.lookup OUTER).toList.map (·, held (← getCtx).exitWhy)
-  let returned := returnedParams p f fl params res
+  let returned := (lent.filter (res.contains ·.2)).map (·.1)
   let mut handed := res
   let mut gains := []
   for (id, own) in muts do

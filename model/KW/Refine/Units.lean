@@ -1442,7 +1442,7 @@ theorem unit_fn_qs {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)
   have hp : Check.usesMut s.prog = false := hs.prog ▸ usesMut_false hw hd
   simp only [Check.paramTy_free hp, Check.sigTy_free hp, Check.ownerRegionEscape_free hp,
     Check.paramRelease_free hp, Check.resultLoans_free hp, Check.capsThrough_free hp,
-    Check.receiveParam_free hp, pure_bind]
+    Check.receiveParam_free hp, Check.markLent_free hp, pure_bind]
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (unit_qs_bindCaps' _ _ _)
     fun r s2 ⟨hcaps, hg2, hsc2, hesc0, hnodes, huids, hcnames, _⟩ _ _ => ?_)
   have hF1 : Fresh p K { s with ctx := {}, flow := {}, aborted := [], handed := [] } :=

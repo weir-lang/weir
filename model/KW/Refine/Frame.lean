@@ -357,6 +357,8 @@ fr_register fr_cellTarget
 theorem fr_regionOwnStore (r i t os l) : Fr (regionOwnStore r i t os l) := by
   unfold regionOwnStore; fr_tac
 fr_register fr_regionOwnStore
+theorem fr_valueRead (q os) : Fr (valueRead q os) := by unfold valueRead; fr_tac
+fr_register fr_valueRead
 theorem fr_readOrigins (q) : Fr (readOrigins q) := by unfold readOrigins; fr_tac
 fr_register fr_readOrigins
 theorem fr_ownCheck (o l) : Fr (ownCheck o l) := by unfold ownCheck; fr_tac
@@ -583,6 +585,8 @@ fr_register fr_pointeeReferent
 theorem fr_receiveParam (p x t l r) : Fr (receiveParam p x t l r) := by
   unfold receiveParam; fr_tac
 fr_register fr_receiveParam
+theorem fr_markLent (p f ps) : Fr (markLent p f ps) := by unfold markLent; fr_tac
+fr_register fr_markLent
 theorem fr_callFooting (p as) : Fr (callFooting p as) := by unfold callFooting; fr_tac
 fr_register fr_callFooting
 theorem fr_opsFooting (p as) : Fr (opsFooting p as) := by unfold opsFooting; fr_tac
@@ -591,6 +595,9 @@ theorem fr_endArgs (as) : Fr (endArgs as) := by unfold endArgs; fr_tac
 fr_register fr_endArgs
 theorem fr_opsChecked (as oss) : Fr (opsChecked as oss) := by unfold opsChecked; fr_tac
 fr_register fr_opsChecked
+theorem fr_valueOperands (p fd oss) : Fr (valueOperands p fd oss) := by
+  unfold valueOperands; fr_tac
+fr_register fr_valueOperands
 theorem fr_callOperands (p f as ts pts es oss got l) :
     Fr (callOperands p f as ts pts es oss got l) := by
   unfold callOperands; fr_tac

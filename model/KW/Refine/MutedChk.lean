@@ -128,6 +128,9 @@ theorem mut_regionStore {p : Program} {md : Md} (r t os f l) :
   unfold regionStore; mut_tac
 mut_register mut_regionStore
 
+theorem mut_valueRead {p : Program} {md : Md} (q os) : PS p md (valueRead q os) fun _ => True := by
+  unfold valueRead; mut_tac
+mut_register mut_valueRead
 theorem mut_readOrigins {p : Program} {md : Md} (q) : PS p md (readOrigins q) fun _ => True := by
   unfold readOrigins; mut_tac
 mut_register mut_readOrigins
