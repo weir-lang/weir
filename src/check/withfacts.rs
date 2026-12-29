@@ -132,6 +132,7 @@ impl<'p> Checker<'p> {
                         (matches!(s, Storage::Param(_)) || puts.contains(s))
                             .then(|| s.map_region(&region))
                     },
+                    &[],
                 )
             },
             puts: (f.puts.iter())

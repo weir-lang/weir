@@ -584,6 +584,7 @@ impl<'p> Checker<'p> {
                 std::mem::take(&mut self.beside_tasks),
                 index,
                 exported,
+                f.params,
             ),
             loans,
             bounds: bounds.to_vec(),
@@ -1044,11 +1045,15 @@ impl<'p> Checker<'p> {
             pauses: pause_ops(&eff, &cap_uids, bounds),
             sched: param_fact(&eff.sched_why(), &cap_uids),
             holds_loans: param_holds(&eff, &cap_uids),
-            // The destruction reads all its value's glue writes for the storage it names here.
+            // The destruction reads the storage named here as all its value's glue writes.
             beside_tasks: export_beside(
                 std::mem::take(&mut self.beside_tasks),
                 |u| cap_uids.iter().position(|c| c == u),
-                |s| Some(s.clone()),
+                |s| match s {
+                    Storage::Region(r) if r != HOME => None,
+                    s => Some(s.clone()),
+                },
+                &[],
             ),
             loans,
             kept,

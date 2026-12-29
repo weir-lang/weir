@@ -30,11 +30,13 @@ pub(super) const HOLDS_BORROW: &str = "result holds a borrow of ";
 pub(super) const NOTHING_HELD: &str = "nothing";
 /// How a line names a capability the body enters beside what writes region storage, one of the
 /// two in a task that may run on another thread, and the writers (`InstSummary::beside_tasks`,
-/// R-Spawn clause 25): the storage it writes itself, and what it writes `THROUGH`, a capability
-/// or `A_BACKING` of an owner it is handed.
+/// R-Spawn clause 25): the storage it writes itself, what it writes `THROUGH`, a capability or
+/// `A_BACKING` of an owner it is handed, and the callback parameters whose closures may, `CALLING`
+/// them.
 pub(super) const ENTERS: &str = "enters ";
 pub(super) const BESIDE_TASKS: &str = " beside a task while writing ";
 pub(super) const THROUGH: &str = "through ";
+pub(super) const CALLING: &str = "by a call of ";
 pub(super) const A_BACKING: &str = "a backing";
 /// How a callback line says some call of the callback runs under a lock
 /// (`CallbackSummary::locked`, R-Envelope clause 8).

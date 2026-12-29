@@ -16,6 +16,8 @@ pub(super) enum PutBy {
     Own(Storage),
     /// It enters this capability, whose clauses may: by uid in the check, in a summary by index.
     Cap(usize),
+    /// It calls the callback parameter of this name, whose closure may.
+    Callback(String),
     /// It runs the backing of an owner it was handed.
     Backing,
 }
@@ -39,12 +41,17 @@ pub(super) fn beside_at(
 }
 
 /// `beside` as a summary states it: the capabilities and writers by `index`, the storage by
-/// `exported`; what neither names is gone where the unit returns.
+/// `exported`; what neither names is gone where the unit returns. A callback is one of `params`,
+/// and a `portable` one writes nothing (R-Spawn clause 7).
 pub(super) fn export_beside(
     beside: BesideTasks,
     index: impl Fn(&usize) -> Option<usize>,
     exported: impl Fn(&Storage) -> Option<Storage>,
+    params: &[Param],
 ) -> BesideTasks {
+    let writes = |p: &Param, g: &String| {
+        p.name == *g && matches!(&p.ty, Ty::Fn(f) if !f.portable)
+    };
     let mut out = BesideTasks::new();
     for (u, by) in beside {
         let Some(i) = index(&u) else { continue };
@@ -52,6 +59,9 @@ pub(super) fn export_beside(
             .filter_map(|w| match w {
                 PutBy::Own(s) => exported(&s).map(PutBy::Own),
                 PutBy::Cap(v) => index(&v).map(PutBy::Cap),
+                PutBy::Callback(g) => {
+                    (params.iter().any(|p| writes(p, &g))).then_some(PutBy::Callback(g))
+                }
                 PutBy::Backing => Some(PutBy::Backing),
             })
             .collect();
@@ -63,13 +73,23 @@ pub(super) fn export_beside(
 }
 
 /// The code a point runs, for `Checker::entered_beside`: its name in a message, the capabilities
-/// it is supplied, and the types and origins of the values it is handed.
+/// it is supplied, the types and origins of the values it is handed, and, where a summary may
+/// name a callback of its own, its parameters with the closure and argument for each.
 #[derive(Clone, Copy)]
 pub(super) struct Ran<'a> {
     pub(super) who: &'a str,
     pub(super) got: &'a [CapInfo],
     pub(super) tys: &'a [Ty],
     pub(super) origins: &'a [BTreeSet<usize>],
+    pub(super) code: (&'a [Param], &'a [Option<Rc<ClosureSig>>], &'a [Expr]),
+}
+
+/// What writes beside code that enters a capability, at a point that runs it: the storage, and
+/// what may write out of view of this code.
+#[derive(Clone, Default)]
+pub(super) struct Written {
+    pub(super) puts: BTreeSet<Storage>,
+    pub(super) unseen: BTreeSet<PutBy>,
 }
 
 /// Whether `s` is storage a value reaches: all but an owner's allocator state.
@@ -127,14 +147,14 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// `note_beside_tasks` at a point that enters the instances `entered`, and the backings of
-    /// owners this code cannot see where `unseen`.
+    /// `note_beside_tasks` at a point that enters the instances `entered`, calls the callbacks
+    /// `calls` and, where `unseen`, runs the backings of owners this code cannot see.
     pub(super) fn entered_beside_tasks(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
         entered: &VecSet<usize>,
-        unseen: bool,
+        (calls, unseen): (&VecSet<String>, bool),
     ) {
         if !ctx.has_children {
             return;
@@ -142,6 +162,7 @@ impl<'p> Checker<'p> {
         let by: Vec<PutBy> = (ctx.scope_caps())
             .filter(|(_, c)| entered.contains(&c.uid) && writes_unseen(c))
             .map(|(_, c)| PutBy::Cap(c.uid))
+            .chain(calls.iter().cloned().map(PutBy::Callback))
             .chain(unseen.then_some(PutBy::Backing))
             .collect();
         self.note_beside_tasks(ctx, flow, &by, entered);
@@ -158,70 +179,94 @@ impl<'p> Checker<'p> {
     ) {
         for (i, by) in beside {
             let Some(c) = ran.got.get(i) else { continue };
-            let (mut puts, mut unseen) = (BTreeSet::new(), BTreeSet::new());
+            let mut out = Written::default();
             for w in by {
                 match w {
-                    PutBy::Own(s) => _ = puts.insert(s),
+                    PutBy::Own(s) => _ = out.puts.insert(s),
                     PutBy::Cap(k) => {
                         if let Some(d) = ran.got.get(k) {
-                            self.clauses_write(ctx, d, &mut puts, &mut unseen);
+                            self.clauses_write(ctx, d, &mut out);
                         }
                     }
+                    PutBy::Callback(g) => self.closure_writes(ctx, ran, &g, &mut out),
                     PutBy::Backing => {
                         for o in ran.origins {
-                            self.backings_put(ctx, flow, o, &mut puts, &mut unseen);
+                            self.backings_put(ctx, flow, o, &mut out);
                         }
                     }
                 }
             }
-            self.enters_beside((ctx, flow), ran, c, (puts, unseen), span);
+            self.enters_beside((ctx, flow), ran, c, out, span);
         }
     }
 
-    /// What the clauses of `c`, supplied here, write: `puts`, and out of view here `unseen`.
-    pub(super) fn clauses_write(
-        &self,
-        ctx: &Ctx,
-        c: &CapInfo,
-        puts: &mut BTreeSet<Storage>,
-        unseen: &mut BTreeSet<PutBy>,
-    ) {
-        puts.extend(c.reached_puts().cloned());
-        let runs = (ctx.scope_caps()).filter(|(_, d)| c.entered().any(|u| u == d.uid));
-        unseen.extend(
-            runs.filter(|(_, d)| writes_unseen(d))
-                .map(|(_, d)| PutBy::Cap(d.uid)),
-        );
+    /// Adds to `out` what the clauses of `c`, supplied here, write.
+    pub(super) fn clauses_write(&self, ctx: &Ctx, c: &CapInfo, out: &mut Written) {
+        out.puts.extend(c.reached_puts().cloned());
+        let entered: VecSet<usize> = c.entered().collect();
+        self.entered_write(ctx, &entered, out);
     }
 
-    /// What the backings of the owners a value holding `origins` brings write, as `clauses_write`.
+    /// Adds to `out` that the capabilities this code received among `entered` may write.
+    fn entered_write(&self, ctx: &Ctx, entered: &VecSet<usize>, out: &mut Written) {
+        let runs = ctx.scope_caps().map(|(_, d)| d);
+        let runs = runs.filter(|d| entered.contains(&d.uid) && writes_unseen(d));
+        out.unseen.extend(runs.map(|d| PutBy::Cap(d.uid)));
+    }
+
+    /// Adds to `out` what the closure supplied to `ran` for its callback parameter `g` writes: by
+    /// what it captured, by the capabilities and callbacks of this code it uses, or, where it is
+    /// a callback of this code passed on, as that is.
+    fn closure_writes(&self, ctx: &Ctx, ran: Ran<'_>, g: &str, out: &mut Written) {
+        let (params, closures, args) = ran.code;
+        let Some(i) = params.iter().position(|p| p.name == g) else {
+            return;
+        };
+        let passed = args.get(i).map(|x| ctx.callback_args(std::slice::from_ref(x)));
+        let passed = passed.unwrap_or_default();
+        out.unseen.extend(passed.into_iter().map(PutBy::Callback));
+        let Some(c) = closures.get(i).and_then(Option::as_deref) else {
+            return;
+        };
+        out.puts.extend(c.captured_puts.iter().cloned());
+        out.puts
+            .extend(c.destroys.iter().cloned().map(Storage::Param));
+        out.unseen
+            .extend(c.eff.calls.iter().cloned().map(PutBy::Callback));
+        self.entered_write(ctx, &c.eff.enters, out);
+        if c.eff.backs.iter().any(|&u| ctx.is_stand_in(u)) {
+            out.unseen.insert(PutBy::Backing);
+        }
+    }
+
+    /// Adds to `out` what the backings of the owners a value holding `origins` brings write.
     fn backings_put(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         origins: &BTreeSet<usize>,
-        puts: &mut BTreeSet<Storage>,
-        unseen: &mut BTreeSet<PutBy>,
+        out: &mut Written,
     ) {
         let carried = self.carried(ctx, flow, origins);
         for b in &carried.known {
-            self.clauses_write(ctx, b, puts, unseen);
+            self.clauses_write(ctx, b, out);
         }
         if carried.unseen.is_some() {
-            unseen.insert(PutBy::Backing);
+            out.unseen.insert(PutBy::Backing);
         }
     }
 
-    /// The code `ran` enters `c` beside a task while it writes `puts`, and what `unseen` says:
-    /// the state of `c` may reach none of `puts`. This code enters what `c` does beside those.
+    /// The code `ran` enters `c` beside a task while `by` writes: the state of `c` may reach
+    /// nothing of that. This code enters what `c` does beside those writers.
     pub(super) fn enters_beside(
         &mut self,
         (ctx, flow): (&Ctx, &Flow),
         ran: Ran<'_>,
         c: &CapInfo,
-        (mut puts, unseen): (BTreeSet<Storage>, BTreeSet<PutBy>),
+        by: Written,
         span: Span,
     ) {
+        let Written { mut puts, unseen } = by;
         puts.retain(reached);
         for u in c.entered() {
             let by = (puts.iter().cloned().map(PutBy::Own))

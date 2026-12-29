@@ -277,6 +277,7 @@ fn beside_lines<'a>(
         let by = by.iter().map(|w| match w {
             PutBy::Own(s) => s.to_string(),
             PutBy::Cap(j) => format!("{THROUGH}{}", name(j)),
+            PutBy::Callback(g) => format!("{CALLING}{g}"),
             PutBy::Backing => format!("{THROUGH}{A_BACKING}"),
         });
         format!("{ENTERS}{}{BESIDE_TASKS}{}", name(i), list(by))

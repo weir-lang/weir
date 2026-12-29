@@ -4462,19 +4462,23 @@ impl<'p> Checker<'p> {
                 got: &got,
                 tys: &a.tys,
                 origins: &a.origins,
+                code: (&[], &[], &[]),
             };
             let declared: Vec<Ty> = pts.iter().map(|t| t.map_regions(&cb_region)).collect();
             let declared = self.declared_puts(&declared, self.scope.tparams.tps());
             for (c, b) in got.iter().zip(&sum.bounds) {
-                let (mut puts, mut unseen) = (declared.clone(), BTreeSet::new());
+                let mut by = Written {
+                    puts: declared.clone(),
+                    ..Written::default()
+                };
                 // No task enters one whose token may stay on this thread, and what another's
                 // clauses write no task does.
                 if b.assumed().portable_token() {
                     for d in got.iter().filter(|d| d.uid != c.uid) {
-                        self.clauses_write(ctx, d, &mut puts, &mut unseen);
+                        self.clauses_write(ctx, d, &mut by);
                     }
                 }
-                self.enters_beside((ctx, flow), ran, c, (puts, unseen), span);
+                self.enters_beside((ctx, flow), ran, c, by, span);
             }
         }
         // A closure passed here may run during this call: its edges are taken here.
@@ -6327,6 +6331,7 @@ impl<'p> Checker<'p> {
             got: &got,
             tys: &tys,
             origins: &per_arg,
+            code: (f.params, &closures, args),
         };
         if !summary.beside_tasks.is_empty() {
             let beside = beside_at(&summary.beside_tasks, |s| match s {
@@ -6348,19 +6353,20 @@ impl<'p> Checker<'p> {
                 let (Some(by), Some(g)) = (its.cloned(), got.get(i)) else {
                     continue;
                 };
-                let mut written: BTreeSet<Storage> =
-                    puts.iter().flat_map(|(_, at)| at).cloned().collect();
-                let mut unseen = BTreeSet::new();
+                let mut written = Written {
+                    puts: puts.iter().flat_map(|(_, at)| at).cloned().collect(),
+                    ..Written::default()
+                };
                 for d in got.iter().filter(|d| d.uid != g.uid) {
-                    self.clauses_write(ctx, d, &mut written, &mut unseen);
+                    self.clauses_write(ctx, d, &mut written);
                 }
                 for w in by {
                     match w {
-                        PutBy::Own(s) => _ = written.insert(s),
-                        w => _ = unseen.insert(w),
+                        PutBy::Own(s) => _ = written.puts.insert(s),
+                        w => _ = written.unseen.insert(w),
                     }
                 }
-                self.enters_beside((ctx, flow), ran, g, (written, unseen), span);
+                self.enters_beside((ctx, flow), ran, g, written, span);
             }
         }
         if !puts.is_empty() {
@@ -7774,6 +7780,7 @@ impl<'p> Checker<'p> {
                 got: inst,
                 tys: &args.tys,
                 origins: &args.origins,
+                code: (&[], &[], &[]),
             };
             let beside = beside_at(&facts.beside_tasks, |s| match s {
                 Storage::Param(t) => self.param_storage(sub, t),

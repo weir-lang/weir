@@ -402,6 +402,11 @@ impl<'p> Checker<'p> {
         {
             let mut writers = BTreeSet::new();
             for w in split_list(by) {
+                if let Some(g) = w.strip_prefix(ifacetext::CALLING) {
+                    n.param(g)?;
+                    writers.insert(PutBy::Callback(g.to_string()));
+                    continue;
+                }
                 match w.strip_prefix(ifacetext::THROUGH) {
                     Some(ifacetext::A_BACKING) => _ = writers.insert(PutBy::Backing),
                     Some(d) => _ = writers.insert(PutBy::Cap(n.cap(d)?)),
