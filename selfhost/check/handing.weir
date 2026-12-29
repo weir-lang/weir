@@ -1129,7 +1129,7 @@ fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Pan
             lands(cx, r, &s.base, Some(u), &gained);
             r.u.behind_handed(cx, &s.base)
         } else {
-            a.writes.clone()
+            all_written(cx, r, a)
         };
         // Past the storage it points to, where the `&mut`s held there lead. A callee leaves none that this
         // unit was given with a borrow of itself.
@@ -1219,15 +1219,28 @@ fn stores_in_one(cx: &mut Cx, r: &mut Run, a: &Arg) with Alloc, Panic {
         let s = lent(cx, r, a.v, &of);
         there.union_with(&s.base)
     } else {
-        there.union_with(&a.writes)
+        there.union_with(&all_written(cx, r, a))
     };
     // It is given what lies there already.
     let own: BitSet<Dep> = BitSet::new();
     if direct {
         own.union_with(&there);
-        there.union_with(&r.u.behind(cx, &own));
+        there.union_with(&r.u.behind_handed(cx, &own));
     };
     stores_between(cx, r, (&there, &a.reach), &own, direct)
+}
+
+// The storage that code given `a` may write, with that which the elements lie in that `a` holds an `&mut` of.
+fn all_written(cx: &mut Cx, r: &mut Run, a: &Arg) -> BitSet<Dep> with Alloc, Panic {
+    let out = a.writes.clone();
+    for d in &a.reach {
+        let l = r.u.loan(d) ?? continue;
+        if l.excl && l.at.part.is_some() {
+            out.union_with(&l.at.base);
+        }
+    };
+    out.union_with(&r.u.behind_handed(cx, &out));
+    out
 }
 
 // Each storage of `there` may come to hold what of `reach` it did not come with, `own` being what an `&mut`
