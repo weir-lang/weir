@@ -1140,7 +1140,10 @@ fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Pan
             let is_given = r.u.web.what(d) is What::Behind(_);
             let there: Buf<Held> = Buf::new();
             for &h in &gained {
-                let own = is_given && r.u.loan(h.of).is_some_and(|l| l.at.base.contains(d));
+                // Nor is an `&mut` stored in what it is of.
+                let own = r.u.loan(h.of).is_some_and(
+                    |l| (is_given || l.excl) && l.at.base.contains(d),
+                );
                 if !own { there.push(h) }
             };
             lands(cx, r, &only(d), t, &there)
@@ -1233,7 +1236,7 @@ fn stores_in_one(cx: &mut Cx, r: &mut Run, a: &Arg) with Alloc, Panic {
 // The storage that code given `a` may write, with that which the elements lie in that `a` holds an `&mut` of.
 fn all_written(cx: &mut Cx, r: &mut Run, a: &Arg) -> BitSet<Dep> with Alloc, Panic {
     let out = a.writes.clone();
-    for d in &a.reach {
+    for d in &r.u.pointed_by(&a.of) {
         let l = r.u.loan(d) ?? continue;
         if l.excl && l.at.part.is_some() {
             out.union_with(&l.at.base);
@@ -1268,7 +1271,8 @@ fn stores_between(
             if let Some(l) = r.u.loan(o) {
                 if direct && excl::meets(&l.at.base, own) { continue };
                 // None moves into storage the `&mut` that reaches it.
-                if l.excl && r.u.reach(&l.at.base).contains(d) { continue }
+                let is_of = l.at.base.contains(d) || r.u.reach(&l.at.base).contains(d);
+                if l.excl && is_of { continue }
             };
             hs.push(Held { of: o, end: LIVE })
         };
