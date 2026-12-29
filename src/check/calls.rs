@@ -4256,6 +4256,7 @@ impl<'p> Checker<'p> {
             let msg = "closures take no capability list; they capture";
             self.err(Rule::Arity, span, msg);
         }
+        let sum = optimistic(&self.idx, &[], self.start_bounds(cb_caps, None, false));
         let (got, caps_ok) = if cb_caps.is_empty() {
             (Vec::new(), true)
         } else {
@@ -4263,8 +4264,6 @@ impl<'p> Checker<'p> {
                 return ExprInfo::of(Ty::Error);
             };
             let ok = self.match_cap_params_subst(cb_caps, &[], &got, span, &what);
-            let bounds = self.start_bounds(cb_caps, None, false);
-            let sum = optimistic(&self.idx, &[], bounds);
             let captures = flow.origins(id).clone();
             self.supply_check(
                 Some((ctx, flow)),
@@ -4344,8 +4343,10 @@ impl<'p> Checker<'p> {
         if borrowed.is_none() {
             self.check_deps(ctx, flow, id, span);
         }
-        // A closure passed here may run during this call: its edges are taken here.
-        let mut here = call_eff(&got, None, Reach::default(), ctx.shield);
+        // A body in view runs below, and takes there each edge it takes through what it is
+        // supplied (R-Call clause 3): `sum` says none. One that is not may take any (clause 2).
+        let seen = closure.as_ref().map(|_| &sum);
+        let mut here = call_eff(&got, seen, Reach::default(), ctx.shield);
         let callback = ctx.callback_of(callee).map(str::to_string);
         // No type says what an unseen body does as cleanup: it may suspend on all it is handed.
         // A function's callback parameter is its caller's to answer for, who supplies the
@@ -4361,6 +4362,7 @@ impl<'p> Checker<'p> {
             }
             _ => here.cleanup_on = here.susp_on.clone(),
         }
+        // A closure passed here may run during this call: its edges are taken here.
         for c in a.closures.iter().flatten() {
             self.record_inside(&c.eff, span);
             here.join_here(c.eff.clone());

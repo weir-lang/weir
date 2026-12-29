@@ -3019,19 +3019,13 @@ impl Follow {
 
     // The capabilities of unit `u` that act `a` may suspend through as it gives them to the code it
     // calls or that ends a value, each with an op that does: by what that code does with them, or
-    // whatever they have where it is not seen (R-Call clause 2).
+    // whatever they have where it is not seen (R-Call clauses 2 and 3).
     pub fn waited(&self, cx: &Cx, u: usize, a: Act) -> Buf<(By, Name)> with Alloc, Panic {
-        let out: Buf<(By, Name)> = Buf::new();
         match a.did {
-            Did::Call(_, _) | Did::Ends(_, _) => return self.pauses_at(cx, u, a),
-            Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) => {
-                for &b in supplies_of(cx, caps) {
-                    if let Some(op) = self.wait_of(cx, u, b) { out.push((b, op)) }
-                }
-            },
-            _ => (),
-        };
-        out
+            Did::Call(_, _) | Did::Ends(_, _) | Did::Unboxes(_, _) => self.pauses_at(cx, u, a),
+            Did::Supplies(_, _, _) | Did::Fits(_, _, _, _, _) => self.pauses_at(cx, u, a),
+            _ => Buf::new(),
+        }
     }
 
     // The ops by which act `a` of unit `u` may suspend that.
@@ -3061,6 +3055,30 @@ impl Follow {
                 };
                 out
             },
+            // Its body is not seen, so it may by whatever it is given.
+            Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) => {
+                let out: Buf<(By, Name)> = Buf::new();
+                for &b in supplies_of(cx, caps) {
+                    let e = self.effect_of(cx, u, b) ?? continue;
+                    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+                        for o in rows(&cx.prog.ops, cx.prog.effect(i).ops) { out.push((b, o.name)) }
+                    }
+                };
+                out
+            },
+            // One called by its name does what its body does with what it is given.
+            Did::Fits(given, _, _, first, _) => {
+                let out: Buf<(By, Name)> = Buf::new();
+                let own = cx.row.owned[first];
+                for &x in self.acts_of(own.unit, own.code) {
+                    for &(b, op) in &self.waits_in(cx, own.unit, x, waiting) {
+                        let By::Closure(k) = b else { continue };
+                        if k < first || first + given.len <= k { continue };
+                        out.push((rows(&cx.row.by, given)[k - first], op))
+                    }
+                };
+                out
+            },
             _ => self.ops_in(cx, a, true, waiting),
         };
         out.retain(|x| self.kind_of(cx, caps, x.0, x.1).is_some_and(|k| pauses(k)));
@@ -3076,6 +3094,14 @@ impl Follow {
             }
         };
         out
+    }
+
+    // Whether the closure of unit `u` whose capability parameter row `k` of `Rows::owned` is may suspend by it.
+    pub fn pauses_by(&self, cx: &Cx, u: usize, k: u32) -> Bool with Alloc, Panic {
+        let own = |b: By| if let By::Closure(j) = b { j == k } else { false };
+        self.acts_of(u, self.owner(cx, k)).any(
+            |a| self.pauses_at(cx, u, *a).iter().any(|x| own(x.0)),
+        )
     }
 
     // The ops of its capability parameters by which unit `u` may suspend its caller.
