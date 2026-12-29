@@ -1,0 +1,46 @@
+// A message goes round a ring of tasks on a `Pool` (bench/ring's, short): each hop readies the next
+// task on the worker that is about to take it, and no wake is owed for it (decision 16962). Two
+// rings, so that a worker that looks for work finds another's lone continuation and leaves it.
+use std::buf::{Buf};
+use std::sync::{Channel};
+use std::task::{Pool, Scope, Tasks};
+
+const TASKS: usize = 5;
+
+// What a token that each of `TASKS` tasks adds 1 to has grown to after `laps` rounds.
+fn ring(laps: Int) -> Int with Alloc, Lock, Panic, Tasks {
+    let links: Buf<Channel<Int>> = Buf::new();
+    for _ in 0..TASKS { links.push(Channel::new(1)) };
+    let token = 0;
+    with Scope(open()) {
+        for i in 0..TASKS - 1 {
+            let (from, to) = (&links[i], &links[i + 1]);
+            fork(|| {
+                while let Some(v) = from.recv() {
+                    let _ = to.send(v + 1);
+                }
+            })
+        };
+        for _ in 0..laps {
+            let _ = links[0].send(token + 1);
+            token = links[TASKS - 1].recv() ?? -1
+        };
+        for l in &links { l.close() }
+    };
+    token
+}
+
+fn main() -> Int with Alloc, Lock, Panic, Reactor, Sys, Threads {
+    let sum = atomic(0);
+    with Pool(slots(), 3, atomic(false)) {
+        for _ in 0..2 {
+            spawn(|| {
+                let _ = sum.fetch_add(ring(40), SeqCst);
+            })
+        }
+    };
+    sum.load(SeqCst)
+}
+
+//> outcome: value 400
+//> trace:
