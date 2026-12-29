@@ -327,16 +327,20 @@ theorem freeVars_fv : ∀ e : Expr, codeS1 e = true → ∀ y ∈ Check.freeVars
     simp only [Check.freeVars, List.mem_append] at hy
     simp only [W2.fv, List.mem_append]
     exact hy.imp (freeVars_fv x h.1.1.2 y) (freeVarsArms_fv pats bodies h.1.2 y)
-  | .match_ _ (some _) (.read _ (.var x)) pats bodies, h => by
-    simp only [codeS1, Bool.and_eq_true] at h
+  | .match_ _ (some _) x pats bodies, h => by
+    obtain ⟨-, _, _, hx, -, -, hb, -⟩ := codeS1_matchSome h
     intro y hy
-    simp only [Check.freeVars, Check.placeVars, List.mem_append] at hy
+    simp only [Check.freeVars, List.mem_append] at hy
     simp only [W2.fv, List.mem_append]
-    exact hy.imp id (freeVarsArms_fv pats bodies h.1.1.2 y)
-  | e, h => by
-    cases e <;> first
-      | (simp [codeS1] at h; done)
-      | (rename_i q _; cases q <;> simp_all [codeS1, Check.freeVars, Check.placeVars, W2.fv, W2.placeName]; done)
+    exact hy.imp (freeVars_fv x (by rw [hx]; rfl) y) (freeVarsArms_fv pats bodies hb y)
+  | .read _ (.field ..), h | .read _ (.gen ..), h | .borrow _ (.selfField _), h
+  | .borrow _ (.deref _), h | .borrow _ (.field ..), h | .borrow _ (.gen ..), h
+  | .assign _ (.selfField _) _, h | .assign _ (.deref _) _, h | .assign _ (.field ..) _, h
+  | .assign _ (.gen ..) _, h | .borrowMut .., h | .destroyCaps .., h | .fieldLit .., h
+  | .resume .., h | .cancel .., h | .queue _, h | .push .., h | .pop .., h | .dropEmpty .., h
+  | .project .., h | .new .., h | .arena .., h | .activate .., h | .allocRef .., h | .tracked .., h
+  | .pool .., h | .genNew .., h | .genGet .., h | .genSet .., h | .genFree .., h | .genLive .., h => by
+    simp [codeS1] at h
 theorem freeVarsList_fv : ∀ es : List Expr, codesS1 es = true → ∀ y ∈ Check.freeVarsList es, y ∈ W2.fvs es
   | [], _ => by simp [Check.freeVarsList]
   | e :: es, h => by
