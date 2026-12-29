@@ -1,7 +1,7 @@
 // What a message says of a clause that does what its kind does not admit, and of code handed to an op
 // whose clause may halt (docs/core.md R-Conform, R-NoReentry, R-AllocNoSuspend).
 use std::string::{String};
-use ast::{Edges, Kind};
+use ast::{Kind};
 use check::cx::{Cx, LocalId};
 use check::decl::{Admits, HandlerId};
 use check::report::{Told, told};
@@ -9,17 +9,18 @@ use check::origin::{InstId};
 use check::row::{By, Follow};
 use check::say_cap::{cap, key, param};
 use check::say_loan::{enters, instance};
-use check::say_supply::{Miss};
+use check::say_supply;
+use check::say_supply::{Breaks, Broken, Miss};
 use check::show;
 use check::types::{EffectId};
 use elab::name::{Name};
-use print_ty::{edges, kind_name};
+use print_ty::{kind_name};
 
 // Why code may not run under a frame that halts.
 pub enum Unwell: forget copy {
     // It runs the unit's callback parameter of this number.
     Calls(u32),
-    Takes(Edges),
+    Takes(Broken),
     // It may not end, there.
     Endless,
 }
@@ -51,7 +52,10 @@ pub fn unwell(cx: &Cx, f: &Follow, u: usize, b: By, op: Name, why: Unwell) -> To
             op,
             f"it runs callback parameter `{param(cx, f, u, g)}`, whose divergence only its caller sees",
         ),
-        Takes(es) => halting(cx, f, u, b, op, f"the callback takes edges {edges(es)}"),
+        Takes(x) => {
+            let t = halting(cx, f, u, b, op, &say_supply::does_so(cx, x.is, x.op));
+            say_supply::stated(t, cx, f, u, x, cx.at)
+        },
         Endless => halting(cx, f, u, b, op, "the callback may diverge"),
     }
 }
@@ -119,16 +123,20 @@ pub fn undeclared(
     )
 }
 
-// A clause of kind `k` lets the edges `es` out.
-pub fn escapes(cx: &Cx, h: HandlerId, op: Name, k: Kind, es: Edges) -> Told with Alloc, Panic {
+// A clause of kind `k` takes the edge `is`, which that kind does not let out, through `by` where an op does.
+pub fn escapes(cx: &Cx, h: HandlerId, op: Name, k: Kind, is: Breaks, by: Option<Name>) -> Told with
+    Alloc,
+    Panic,
+{
     let n = show::text(cx, op);
-    if k is Kind::Tail && es.a && !es.s && let Some(of) = cx.prog.handler(h).effect {
+    if k is Kind::Terminal && is is Aborts { return told(f"an A edge escapes `terminal` clause `{n}`") };
+    let does = say_supply::does_so(cx, is, by);
+    if k is Kind::Tail && is is Aborts && let Some(of) = cx.prog.handler(h).effect {
         return told(
-            f"edges {edges(es)} escape `tail` clause `{n}` (an op declared without a kind is `tail`; to let its clauses abort, declare `{n}` `fallible` in `{show::effect(cx, of.effect)}`)",
+            f"{does}, but `tail` clause `{n}` promises not to (an op declared without a kind is `tail`; to let its clauses abort, declare `{n}` `fallible` in `{show::effect(cx, of.effect)}`)",
         )
     };
-    if k is Kind::Terminal && !es.s { return told(f"an A edge escapes `terminal` clause `{n}`") };
-    told(f"edges {edges(es)} escape `{kind_name(k)}` clause `{n}`")
+    told(f"{does}, but `{kind_name(k)}` clause `{n}` promises not to")
 }
 
 // The `finally` of `h` performs on `c`, its own.

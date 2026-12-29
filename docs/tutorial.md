@@ -2305,8 +2305,8 @@ error[R-NoReentry]: an argument of `Lock.with_lock` runs inside that op's clause
 27 |         });
    |         ^^
 
-error[R-Envelope]: `Lock.with_lock` holds the lock across its callback, whose envelope is at most
-                   {A} (R-LockEnvelope), and the callback takes edges {A, S}
+error[R-Envelope]: `park` may pause, but the callback of `Lock.with_lock`, which runs under the
+                   lock, promises not to
   --> main.weir:23:9
    |
 23 |         m.with_lock(|n| {
@@ -2314,9 +2314,14 @@ error[R-Envelope]: `Lock.with_lock` holds the lock across its callback, whose en
 ...
 27 |         });
    |         ^^
+note: `park` may pause here
+  --> main.weir:25:13
+   |
+25 |             park();
+   |             ^^^^^^
 ```
 
-`A` is an abort edge and `S` the suspension edge of `park()`. R-NoReentry is the same bug seen from the other side: `park` enters `Scheduler`'s clauses, which take the lock again. Without the checker the program never finishes:
+R-NoReentry is the same bug seen from the other side: `park` enters `Scheduler`'s clauses, which take the lock again. Without the checker the program never finishes:
 
 ```text unchecked
 outcome: inconclusive (deadlock)

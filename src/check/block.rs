@@ -272,9 +272,7 @@ impl<'p> Checker<'p> {
                         if env != Edges::ALL {
                             let mut calls = ctx.callback_args(std::slice::from_ref(init));
                             if let Some(c) = closure.as_deref() {
-                                let whose = || "its declared envelope".to_string();
-                                let at = init.span;
-                                self.supplied_within(c, (env, Edges::ALL), (|| who, whose), at);
+                                self.supplied_within(c, (env, Edges::ALL), || who, init.span);
                                 calls.extend(c.eff.calls.iter().cloned());
                             }
                             ctx.restrict_callbacks(&calls, env);

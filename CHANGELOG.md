@@ -11,6 +11,7 @@ The first public release.
 ### Added
 
 - **`Terminal`.** `Terminal.stdout()`, `.stdin()` and `.stderr()` say whether that stream is a terminal, Rust's `IsTerminal`; the root supplies the effect to `main`. The name is now the prelude's: a program with an effect of its own called `Terminal` renames it.
+- **`nopause`.** `limit nopause = edges { A };` is the prelude's: `fn mix() within nopause` may allocate, do I/O and abort, but never pauses. The name is now the prelude's: a program with a limit of its own called `nopause` renames it.
 - **wgrep prints as ripgrep does on a terminal**: colours, line numbers and a heading a file, plain lines into a pipe. It takes ripgrep's `--color`, `-A`/`-B`/`-C`, `-v`, `-o`, `-w`, `-x`, `-S`, `-e`, `-m`, `-q`, `-g`, `-t`/`-T`, `-u`, `--column`, `--vimgrep`, `--count-matches`, `--files-without-match` and more (`wgrep --help`).
 - **Scoped handlers.** `with H;` installs `H` for the rest of the block. Named installs (`with c = H;`) and region activations (`with scratch;`) work too. Keep braces for a shorter scope.
 - **Slice segments.** `[header @ ..[4], rest @ ..]` borrows the first four elements together and the rest separately. A short input fails the pattern.

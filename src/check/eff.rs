@@ -808,15 +808,19 @@ impl Eff {
         self.why.resumes.remove(&uid);
         self.resumes.remove(&uid).then_some(why)
     }
-    /// Drops the migration of the running thread that only the instances `uids` cause: a
-    /// closure's own capability parameters, whose migration is the code's that supplies them,
-    /// taken where it does (R-Call clause 3).
-    pub(super) fn unmigrate_through(&mut self, uids: &[usize]) {
+    /// Drops the migration of the running thread and the scheduling point that only the instances
+    /// `uids` cause: a closure's own capability parameters, whose clauses are the code's that
+    /// supplies them, which takes both where it does (R-Call clause 3).
+    pub(super) fn unmove_through(&mut self, uids: &[usize]) {
         let own =
             |c: &Cause| matches!(c, Cause::Cap(u, _) | Cause::Moves(u, _) if uids.contains(u));
         if self.strict && !self.why.strict.is_empty() && self.why.strict.iter().all(own) {
             self.strict = false;
             self.why.strict.clear();
+        }
+        if self.sched && self.why.sched.iter().any(own) {
+            self.why.sched.retain(|c| !own(c));
+            self.sched = !self.why.sched.is_empty();
         }
     }
     /// A scheduling point (R-Loan) caused by `why`.
@@ -957,6 +961,12 @@ impl Eff {
         o.sites = Sites::default();
         self.join(o);
     }
+    /// `join` for the effect of a closure whose edges are judged where it is handed over: each
+    /// keeps its place in it.
+    pub(super) fn join_inside(&mut self, mut o: Eff) {
+        o.sites.diverge = None;
+        self.join(o);
+    }
     /// Attributes every atom and edge without a site yet to expression `id` at `span`.
     pub(super) fn mark_sites(&mut self, span: Span, id: ExprId) {
         let s = &mut self.sites;
@@ -1063,6 +1073,15 @@ impl Eff {
         }
         out
     }
+    /// The edges `extra` where taking them is one fault, whatever takes them: told by the first of
+    /// `beyond`, and removed only with every cause of each.
+    pub(super) fn breach(&self, extra: Edges) -> Option<Beyond<'_>> {
+        let first = self.beyond(Edges::ALL.minus(extra)).into_iter().next()?;
+        Some(Beyond {
+            why: self.edges_why(extra),
+            ..first
+        })
+    }
     pub(super) fn diverge_site(&self) -> Option<Span> {
         self.sites.diverge.filter(|_| self.diverge)
     }
@@ -1102,20 +1121,142 @@ impl fmt::Display for Beyond<'_> {
 }
 
 impl Beyond<'_> {
-    /// Where `body` takes it in a call, by a callee whose name does not say the op.
-    pub(super) fn through(&self, body: &Block) -> Option<Note> {
-        let (op, at) = (self.op?, self.at?);
-        let call = find_expr(body, |e| {
-            e.span == at && matches!(e.kind, ExprKind::Call { .. })
-        })?;
-        let ExprKind::Call { callee, .. } = &call.kind else {
-            return None;
-        };
-        // An item is `name__its__module` in Core W.
-        (callee.split("__").next() != Some(op)).then(|| Note {
+    /// The sentence that `who` breaks a promise by it.
+    pub(super) fn against(&self, who: &str) -> String {
+        format!("{self}, but {who} promises not to")
+    }
+}
+
+/// How `Checker::ways` tells of an op: a note's text, or the place in a closure that takes it.
+pub(super) enum Told {
+    Note(String),
+    Inside(Span),
+}
+
+/// How code comes to take an edge through an op it does not name (`Checker::ways`).
+pub(super) enum Taking<'a> {
+    /// A value of this type ends there.
+    Drop(&'a Ty),
+    /// The `finally` of this handler runs as its `with`, there, ends.
+    Finally(&'a str),
+    /// A clause of this handler, installed there, takes it.
+    Clause(&'a str),
+    /// This function, called there, hands the capability shown so to a callback.
+    Hands(&'a str, String),
+}
+
+impl Checker<'_> {
+    /// Records that the edges of `takes` arise at `at` by `way`; the first told of an op stands.
+    pub(super) fn record_way<'t>(
+        &mut self,
+        takes: impl Iterator<Item = &'t Take>,
+        at: Span,
+        way: &Taking<'_>,
+    ) {
+        for t in takes {
+            let known = self.ways.entry(at).or_default();
+            if known.iter().any(|(op, _)| *op == t.op) {
+                continue;
+            }
+            let (op, does) = (&t.op, if t.susp { "pause" } else { "abort" });
+            let msg = match way {
+                Taking::Drop(ty) => format!(
+                    "a value of type `{ty}` ends here, and its drop may {does} through `{op}`"
+                ),
+                Taking::Finally(h) => {
+                    format!("the `finally` of `{h}`, installed here, may {does} through `{op}`")
+                }
+                Taking::Clause(h) => {
+                    format!("a clause of `{h}`, installed here, may {does} through `{op}`")
+                }
+                Taking::Hands(f, c) => format!(
+                    "`{f}`, called here, may {does} through `{op}`: it hands `{c}` to a callback, which may do all that `{c}` can"
+                ),
+            };
+            known.push((op.clone(), Told::Note(msg)));
+        }
+    }
+
+    /// Records that code of effect `eff`, handed over at `at`, pauses there where it does itself.
+    pub(super) fn record_inside(&mut self, eff: &Eff, at: Span) {
+        for t in eff.takes.iter().filter(|t| t.susp) {
+            let Some(&inner) = eff.sites.takes.get(t) else {
+                continue;
+            };
+            if inner == at {
+                continue;
+            }
+            let known = self.ways.entry(at).or_default();
+            if !known.iter().any(|(op, _)| *op == t.op) {
+                known.push((t.op.clone(), Told::Inside(inner)));
+            }
+        }
+    }
+
+    /// How the code being checked comes to `x`, where that is not by its op's name: a note there;
+    /// and where `x` arises elsewhere than at `told`, one that says where all the same.
+    pub(super) fn way(&self, x: &Beyond<'_>, told: Option<Span>) -> Option<Note> {
+        let mut at = x.at?;
+        if let Some(op) = x.op {
+            let mut seen = Vec::new();
+            while let Some(known) = self.ways.get(&at) {
+                match known.iter().find(|(o, _)| o == op) {
+                    // Generated code may have one place for a call and the closure it is given.
+                    Some((_, Told::Inside(inner))) if !seen.contains(inner) => {
+                        seen.push(at);
+                        at = *inner;
+                    }
+                    Some((_, Told::Note(msg))) => {
+                        return Some(Note {
+                            span: at,
+                            msg: msg.clone(),
+                            surface: None,
+                        });
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let note = |msg| Note {
             span: at,
-            msg: format!("`{callee}`, called here, may {} through `{op}`", self.verb),
+            msg,
             surface: None,
+        };
+        if let Some(op) = x.op {
+            // An item is `name__its__module` in Core W.
+            if let Some(callee) = self.called_at(at)
+                && callee.split("__").next() != Some(op)
+            {
+                let verb = x.verb;
+                return Some(note(format!(
+                    "`{callee}`, called here, may {verb} through `{op}`"
+                )));
+            }
+        }
+        (told != Some(at)).then(|| note(format!("{x} here")))
+    }
+
+    /// The function or closure that the unit being checked calls by name at `at`.
+    fn called_at(&self, at: Span) -> Option<&str> {
+        let blocks: Vec<&Block> = match self.checking? {
+            Unit::Fn(n) | Unit::Extern(n) => vec![self.idx.callee(n)?.body],
+            Unit::Drop(n) => vec![&self.idx.struct_decl(n)?.drop.as_ref()?.body],
+            Unit::Handler(n) => {
+                let h = self.idx.handler(n)?;
+                (h.clauses.iter().map(|c| &c.body))
+                    .chain(&h.finally)
+                    .collect()
+            }
+            Unit::Const(_) => return None,
+        };
+        blocks.into_iter().find_map(|b| {
+            let call = find_expr(b, |e| {
+                e.span == at && matches!(e.kind, ExprKind::Call { .. })
+            })?;
+            match &call.kind {
+                ExprKind::Call { callee, .. } => Some(callee.as_str()),
+                _ => None,
+            }
         })
     }
 }

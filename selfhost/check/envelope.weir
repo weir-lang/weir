@@ -10,17 +10,18 @@ use std::buf::{Buf};
 use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{BitSet};
 use std::map::{HashMap};
+use std::string::{String};
 use ast::{BoundAttr, Edges, Kind, Recv};
 use check::answer::{steadied};
 use check::conform::{allocates, serves};
 use check::cx::{CapId, Cx, LocalId, Source};
 use check::decl::{Admits, FnId, Held, Op};
 use check::edge::{broken};
-use check::limit::{narrowed};
-use check::nature::{Nature, says};
+use check::limit::{breaking, narrowed};
+use check::nature::{Nature, says, schedules_in};
 use check::origin;
 use check::origin::{InstId, number};
-use check::report::{Checking, Rule, Told, told};
+use check::report::{Checking, Rule, told};
 use check::rerun::{Rerun};
 use check::say_bound::{because};
 use check::show;
@@ -28,7 +29,8 @@ use check::row::{Act, BODY, By, CodeId, Did, Follow, Given_, Unit_, aborts, cap_
 use check::row::{supplies_of, suspends};
 use check::say_envelope;
 use check::say_envelope::{Lender};
-use check::say_supply::{Site};
+use check::say_supply;
+use check::say_supply::{Breaks, Broken, Site};
 use check::supply::{Need, What, passed_as, passed_through};
 use elab::name::{Name};
 use table::{rows};
@@ -521,23 +523,33 @@ fn holds(
 ) with Checking {
     let needs: Buf<Need> = Buf::new();
     let is = taken(cx, f, u, c, &mut needs);
-    // Those aborts that a bound could rule out are taken all the same.
-    let all = Edges { a: is.a || !needs.is_empty(), s: is.s };
-    if !is_in(is, by) { return tells(Rule::Envelope, line, || refused(cx, f, u, all, by, to)) };
+    if !is_in(is, by) {
+        let acts: Buf<Act> = f.acts_of(u, c).copied().collect();
+        if let Some(x) = breaking(cx, f, u, acts, by) {
+            tells(
+                Rule::Envelope,
+                line,
+                || say_supply::against(cx, f, u, x, &promiser(cx, f, u, to), line),
+            )
+        };
+        return
+    };
     if by.a || needs.is_empty() { return };
-    let t = refused(cx, f, u, all, by, to);
+    let who = promiser(cx, f, u, to);
     for &n in &needs {
         asked.push((u, n));
-        because(cx, u, n, Rule::Envelope, line, &t)
+        let What::Steady(op) = n.is else { continue };
+        let x = Broken { is: Breaks::Aborts, op: Some(op), by: None };
+        because(cx, u, n, Rule::Envelope, line, &say_supply::against(cx, f, u, x, &who, line))
     }
 }
 
-// The closure takes the edges `is` where `by` are admitted.
-fn refused(cx: &Cx, f: &Follow, u: usize, is: Edges, by: Edges, to: For) -> Told with Alloc, Panic {
+// How the closure given for `to` is named.
+fn promiser(cx: &Cx, f: &Follow, u: usize, to: For) -> String with Alloc, Panic {
     match to {
-        Param(g, i) => say_envelope::given(cx, g, i, is, by),
-        Type(s) => say_envelope::meets(cx, f, u, s, is, by),
-        Lock(b) => say_envelope::locked(cx, f, u, b, is),
+        Param(g, i) => say_envelope::given(cx, g, i),
+        Type(s) => say_supply::who(cx, f, u, s),
+        Lock(b) => say_envelope::locked(cx, f, u, b),
     }
 }
 
@@ -551,10 +563,12 @@ fn may_abort(cx: &Cx, f: &Follow, u: usize, b: By, op: Name) -> Bool with Panic 
 }
 
 // Whether closure `c` of unit `u` may let another thread or task run, even by a handler of its own.
-fn schedules(cx: &Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, Panic {
+fn schedules(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, Panic {
     let caps = f.caps_of(cx, u);
     for &a in f.acts_of(u, c) {
         if a.did is Did::Boxed { return true };
+        // What it calls and the glue it runs, by a handler of theirs.
+        for &w in &f.sets_off(cx, a) { if schedules_in(cx, f, w) { return true } };
         for &(b, op) in &f.ops_of(cx, a, false) {
             let By::Installed(_, _, _) = b else { continue };
             if f.kind_of(cx, caps, b, op) is Some(Kind::Linear | Kind::Once) { return true }

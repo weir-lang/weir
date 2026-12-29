@@ -1204,6 +1204,7 @@ impl Judge {
                 for &b in rows(&self.m.by, caps) { if self.f.waits(cx, u, b) { used.push(b) } }
             },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { used.push(b) },
+            Glue(a) => used.append(&mut self.f.lets_out(cx, u, self.f.act(a))),
             _ => (),
         };
         used
@@ -1427,12 +1428,8 @@ impl Judge {
     fn roots(&self, cx: &Cx, u: usize, p: Point) -> Buf<CapId> with Alloc, Panic {
         let used = self.used(cx, u, p);
         let out: Buf<CapId> = Buf::new();
-        for &b in &used {
-            for &d in &self.f.reached(cx, u, b) {
-                let By::Installed(h, c, _) = d else { continue };
-                if cx.prog.handler(h).policy is Policy::Strict { out.push(c) }
-            }
-        };
+        let seen: Buf<By> = Buf::new();
+        for &b in &used { self.rooted(cx, u, b, &mut seen, &mut out) };
         for a in rows(&self.m.args, p.args) {
             let Some((from, to)) = a.code else { continue };
             for &q in &self.m.points[u] {
@@ -1442,6 +1439,29 @@ impl Judge {
         let (again, of) = self.reran(u, p);
         for &q in &again { for &c in &self.roots(cx, u, q) { if c.0 < of { out.push(c) } } };
         out
+    }
+
+    // The `strict` handlers of the unit's `with`s that move a task which `b` suspended: its own, and
+    // those that its clauses suspend on in turn.
+    fn rooted(&self, cx: &Cx, u: usize, b: By, seen: &mut Buf<By>, out: &mut Buf<CapId>) with
+        Alloc,
+        Panic,
+    {
+        if seen.iter().any(|x| is_one(*x, b)) { return };
+        seen.push(b);
+        if let By::Installed(h, c, _) = b {
+            if cx.prog.handler(h).policy is Policy::Strict { out.push(c) };
+            let given = check::row::supplies_of(cx, self.f.given_to(u, c));
+            for &m in &self.clauses(cx, h) {
+                let Mover::Param(i) = m else { continue };
+                if let Some(&d) = given.get(usize::from(i)) { self.rooted(cx, u, d, seen, out) }
+            };
+            return
+        };
+        for &d in &self.f.reached(cx, u, b) {
+            let By::Installed(h, c, _) = d else { continue };
+            if cx.prog.handler(h).policy is Policy::Strict { out.push(c) }
+        }
     }
 
     // The points of the body that the `finally` which runs at `p` may resume, and the capability of its
