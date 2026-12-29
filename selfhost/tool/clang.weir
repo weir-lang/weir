@@ -47,11 +47,11 @@ pub struct Clang {
 
 impl Clang {
     // `$WEIR_CLANG`, else `clang`, where it is one to build with.
-    pub fn usable() -> Result<Clang, Unusable> with Exec, Env, Alloc {
+    pub fn usable() -> Result<Clang, Unusable> with Exec, Env, Alloc {alloc: tail} {
         let name = var_or(b"WEIR_CLANG", b"clang");
         let p = Program::new(&name);
         p.args(&["--version"]);
-        let Ran { out: version, .. } = ran(&p).map_err(|why| {
+        let Ran { out: version, .. } = ran(&mut p).map_err(|why| {
             let line = why.as_bytes().lines().next() ?? b"";
             Unusable { found: String::from_utf8_lossy(line.strip_suffix(b":") ?? line), why }
         })?;
@@ -65,7 +65,7 @@ impl Clang {
         Files,
         Exec,
         Env,
-        Alloc,
+        Alloc {alloc: tail},
     {
         let dir = match make_fresh_dir(&temp_path(b"weir-build-")) {
             Ok(d) => d,
@@ -79,14 +79,14 @@ impl Clang {
     }
 
     // Whether it compiles for `t`, another machine than the one it runs on.
-    pub fn makes(&self, t: Target) -> Result<Unit, Unusable> with Exec, Alloc {
+    pub fn makes(&self, t: Target) -> Result<Unit, Unusable> with Exec, Alloc {alloc: tail} {
         let p = Program::new(&self.name);
         p.args(&["--print-targets"]);
         let of = match t {
             X86_64 => "x86-64",
             Aarch64 => "aarch64",
         };
-        if let Ok(Ran { out, .. }) = ran(&p)
+        if let Ok(Ran { out, .. }) = ran(&mut p)
             && out.lines().any(|l| l.split_ascii_whitespace().next() == Some(of.as_bytes()))
         {
             return Ok(())
@@ -265,7 +265,7 @@ impl Clang {
         // libm only where something before it calls it, a library included.
         p.args(&["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed", "-o"]);
         p.arg(out);
-        Ok(String::from_utf8_lossy(&ran(&p)?.err))
+        Ok(String::from_utf8_lossy(&ran(&mut p)?.err))
     }
 
     // The paths of the runtime's objects by the flags of `of`, from the cache or compiled into it.
@@ -334,7 +334,7 @@ impl Clang {
         p.arg(&join(src, String::from_fmt(f"{unit}.c").as_bytes()));
         p.args(&["-o"]);
         p.arg(&at);
-        ran(&p)?;
+        ran(&mut p)?;
         Ok(at)
     }
 
@@ -385,9 +385,22 @@ fn told(p: &mut Program, of: &BuildOptions) with Alloc {
     }
 }
 
-// Runs `p`, clang; an `Err` is that it did not start, or what it said failing.
-fn ran(p: &Program) -> Result<Ran, String> with Exec, Alloc {
-    well(p.name(), execute(p))
+// Runs `p`, clang; an `Err` is that it did not start, or what it said failing. A signal ends it too, and
+// what it wrote.
+fn ran(p: &mut Program) -> Result<Ran, String> with Exec, Alloc {
+    p.apart = true;
+    hold();
+    let told: Option<i32> = None;
+    let r = start(p).and_then(|c| {
+        let going: Buf<Child> = Buf::new();
+        append(&mut going, c);
+        told = await_one(&mut going);
+        let r = Err(Interrupted);
+        going.drain(|c| if told.is_none() { r = finish(c) } else { kill(c) });
+        r
+    });
+    let_go(told);
+    well(p.name(), r)
 }
 
 // What `r`, clang by the name `name`, did, where that is well.

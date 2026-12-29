@@ -1,0 +1,82 @@
+# `weir build -O --parts <n>` cuts a program of any size in at most n parts, `--whole` in one, and
+# `--parts-copy` says how many copies a part gets. Each setting gives the same bytes on one processor and on
+# two, with `-g` too, and another setting others. Where a build has one piece whatever is asked, asking is
+# refused, or a line says that it does nothing. The self-hosted `weir` alone has these options.
+-- file p.weir
+use std::string::{println};
+#[inline(never)]
+fn one(n: Int) -> Int { n *% 3 }
+#[inline(never)]
+fn two(n: Int) -> Int { one(n) +% one(n +% 1) }
+#[inline(never)]
+fn three(n: Int) -> Int { two(n) *% one(n) }
+fn small(n: Int) -> Int { n *% n +% 7 }
+#[inline(never)]
+fn four(n: Int) -> Int { small(three(n)) }
+#[inline(never)]
+fn five(n: Int) -> Int { small(two(n)) }
+fn main() with Stdout { println(f"{four(2)} {five(3)}") }
+-- file keep
+#!/bin/sh
+[ "$1" = --version ] || echo x >> clangs
+exec clang "$@"
+-- file go.sh
+chmod +x keep
+cpus=$(taskset -cp $$ | sed 's/.*: //' | tr , '\n' | while IFS=- read a b; do seq $a ${b:-$a}; done)
+one=$(echo $cpus | cut -d' ' -f1)
+two=$(echo $cpus | cut -d' ' -f1,2 | tr ' ' ,)
+build() { on=$1; to=$2; shift 2; : > clangs; taskset -c $on env WEIR_BACKEND= WEIR_CLANG=./keep "$WEIR" build -O "$@" -o $to p.weir; }
+k=0
+for how in --whole "--parts 1" "--parts 2" "--parts 3" "--parts 1000" "--parts 3 --parts-copy 0" "-g --whole" "-g --parts 3" ""
+do
+    k=$((k + 1)); build $one a$k $how; n=$(wc -l < clangs); build $two b $how
+    case $n in [1-3]) ;; *) n=many;; esac
+    echo "$how: $n clangs, $(cmp a$k b && echo same), $(./b)"
+done
+cmp a1 a2 && cmp a1 a9 && echo "one part is the whole"
+[ $(sha256sum a1 a3 a4 a5 | cut -d' ' -f1 | sort -u | wc -l) = 4 ] && echo "each count its own program"
+for how in "-O --whole --parts 2" "-O --parts 0" "--parts 2" "-O --tsan --whole" "-O --emit-llvm --parts-copy 9"
+do
+    WEIR_BACKEND= "$WEIR" build $how -o p p.weir 2>&1 | head -1
+done
+for how in --whole "--parts 4" "--parts-copy 0" "--parts 4 --parts-copy 20" ""
+do
+    WEIR_BACKEND= "$WEIR" build -O $how --manifest m -o p p.weir; grep '^  parts' m || echo "  none"
+done
+"$WEIR" build -O --whole --parts 1 -o p p.weir && ./p
+"$WEIR" build --help | grep -A 3 -e '--whole'
+-- run bash go.sh
+-- out
+--whole: 1 clangs, same, 8107 448
+--parts 1: 1 clangs, same, 8107 448
+--parts 2: 2 clangs, same, 8107 448
+--parts 3: 3 clangs, same, 8107 448
+--parts 1000: many clangs, same, 8107 448
+--parts 3 --parts-copy 0: 3 clangs, same, 8107 448
+-g --whole: 1 clangs, same, 8107 448
+-g --parts 3: 3 clangs, same, 8107 448
+: 1 clangs, same, 8107 448
+one part is the whole
+each count its own program
+weir: `--whole` is `--parts 1`, and excludes another count
+weir: `--parts` takes a positive count, not `0`
+weir: `--parts` says how the clangs of an optimised build share a program, which `-O0`, `--tsan` and `--emit-llvm` have whole
+weir: `--whole` says how the clangs of an optimised build share a program, which `-O0`, `--tsan` and `--emit-llvm` have whole
+weir: `--parts-copy` says how the clangs of an optimised build share a program, which `-O0`, `--tsan` and `--emit-llvm` have whole
+  parts 1 (--whole)
+  parts 4 at most, copies 150%
+  parts by size, copies 0%
+  parts 4 at most, copies 20%
+  none
+8107 448
+                  [--whole | --parts <n>] [--parts-copy <percent>]
+                  [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
+                  [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
+                  [--format human|short] <file.w|file.weir>
+--
+  --whole                        one clang compiles the program: the fastest program, the slowest build
+  --parts <n>                    cut the program in at most <n> parts, a clang each (default: by its size)
+  --parts-copy <percent>         the most copies of other parts' functions, by a part's own size (default 150)
+  --tsan                         build with ThreadSanitizer
+-- err
+note: `--whole` has no effect: WEIR_BACKEND=own has this toolchain's own backend make the program, in one piece

@@ -1169,6 +1169,11 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     _ => FmtMode::Write,
                 };
             }
+            ("build", _, "--whole" | "--parts" | "--parts-copy") => {
+                return Err(format!(
+                    "`{a}` is an option of the `weir` written in Weir (docs/selfhosting.md); this one, in Rust, cuts a program by its size alone"
+                ));
+            }
             (_, _, flag) if flag.starts_with('-') && flag != "-" => {
                 return Err(format!("`weir {name}` has no option `{flag}`"));
             }

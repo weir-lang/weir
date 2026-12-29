@@ -6,6 +6,7 @@ use std::cli::{Args, DeriveArgs, DeriveChoice, DeriveCommands, FromArg, Given, O
 use std::string::{String};
 use diag::{Layout};
 use machine::target;
+use native::parts::{Cut};
 use tool::request::{COINS, BindMode, BindOptions, BuildOptions, CheckMode, Claims, CoinPath, CostFormat, Documented, Draws, ExploreOptions, FmtMode, IfaceMode, Remarks, Request, RunOptions, Runner, Target, TestOptions, misuse};
 use word::{is_name, is_path, is_word};
 
@@ -523,8 +524,10 @@ struct Build {
     // A program is unchecked only where the toolchain makes itself (scripts/bootstrap.py), which
     // checks it once and builds it at each stage.
     unchecked: Bool,
-    // The Rust `weir` has neither.
+    // The Rust `weir` has none of these.
     whole: Bool,
+    parts: Option<Positive>,
+    parts_copy: Option<u32>,
     target: Option<Buf<u8>>,
     format: Format,
     file: Buf<u8>,
@@ -549,7 +552,7 @@ impl Args for Build = DeriveArgs;
 
 impl Options for Build {
     fn options() -> &[Opt] {
-        const OPTS: [Opt; 20] = [
+        const OPTS: [Opt; 22] = [
             opt(
                 "optimize",
                 "0|1|2|3|s|z",
@@ -563,6 +566,17 @@ impl Options for Build {
             ).alone("own"),
             opt("target-cpu", "<cpu>", "the CPU to compile for"),
             opt("target-feature", "+<f>|-<f>,..", "target features to turn on or off; repeatable"),
+            flag("whole", "one clang compiles the program: the fastest program, the slowest build"),
+            opt(
+                "parts",
+                "<n>",
+                "cut the program in at most <n> parts, a clang each (default: by its size)",
+            ),
+            opt(
+                "parts-copy",
+                "<percent>",
+                "the most copies of other parts' functions, by a part's own size (default 150)",
+            ),
             flag("tsan", "build with ThreadSanitizer"),
             flag(
                 "confine",
@@ -595,7 +609,6 @@ impl Options for Build {
             ),
             opt("out", "<out>", "the output file (default a.out)").only('o'),
             flag("unchecked", ""),
-            flag("whole", ""),
             opt("target", "<machine>", ""),
             FORMAT,
             FILE,
@@ -607,6 +620,7 @@ impl Options for Build {
 impl Command for Build {
     const USAGE: Str = "usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
+                  [--whole | --parts <n>] [--parts-copy <percent>]
                   [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
                   [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
                   [--format human|short] <file.w|file.weir>";
@@ -614,7 +628,7 @@ impl Command for Build {
 
 impl Build {
     pub fn asked(self) -> Request with Alloc, Throw<String> migrates {
-        let Build { optimize, debug, remarks, target_cpu, target_feature, tsan, confine, assume_claims, check_claims, link_lib, emit_llvm, instances, cost_report, manifest, out, unchecked, whole, target, format, file } = self;
+        let Build { optimize, debug, remarks, target_cpu, target_feature, tsan, confine, assume_claims, check_claims, link_lib, emit_llvm, instances, cost_report, manifest, out, unchecked, whole, parts, parts_copy, target, format, file } = self;
         // clang's flags.
         const LEVELS: [Str; 6] = ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"];
         let asked = optimize ?? Buf::from_slice(b"0");
@@ -631,6 +645,10 @@ impl Build {
             if l.is_empty() || l.as_bytes().starts_with(b"-") || l.iter().any(|&c| c <= b' ') {
                 misuse(f"`--link-lib` takes a library name, not `{l}`")
             }
+        };
+        let parts = parts.map(|n| n.0.wrap::<usize>());
+        if whole && parts.is_some_and(|n| n != 1) {
+            misuse("`--whole` is `--parts 1`, and excludes another count")
         };
         let of = BuildOptions {
             level,
@@ -657,7 +675,22 @@ impl Build {
             manifest: once(manifest, "--manifest"),
             out,
             unchecked,
-            whole,
+            cut: Cut {
+                parts: if whole { Some(1) } else { parts },
+                copies: match parts_copy {
+                    Some(n) => n.wrap::<usize>(),
+                    None => Cut::PLAIN.copies,
+                },
+            },
+            cuts: if whole {
+                Some("--whole")
+            } else if parts.is_some() {
+                Some("--parts")
+            } else if parts_copy.is_some() {
+                Some("--parts-copy")
+            } else {
+                None
+            },
             machine: target.map(|m| {
                 target::named(&m) ?? misuse("`--target` takes `x86_64-linux` or `aarch64-linux`")
             }),
@@ -708,6 +741,13 @@ fn judge_build(of: &BuildOptions) with Alloc, Throw<String> migrates {
     };
     if of.machine.is_some() && of.emit_llvm {
         misuse("`--target` says which machine a binary is for, which `--emit-llvm` does not build")
+    };
+    if let Some(flag) = of.cuts {
+        if of.level == "-O0" || of.tsan || of.emit_llvm {
+            misuse(
+                f"`{flag}` says how the clangs of an optimised build share a program, which `-O0`, `--tsan` and `--emit-llvm` have whole",
+            )
+        }
     };
     if of.confine && of.tsan {
         misuse(
