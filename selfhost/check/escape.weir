@@ -86,7 +86,8 @@ handler Judged(
                 let run = self.all.between(from, to);
                 let sure = by.is_out() || by.to.iter().any(|c| usize::from(c.0) < around);
                 let ended = Buf::from_slice(rows(&cx.here.trace.ended, ls));
-                if let Some((l, o)) = outlasted(cx, s, &ended, act) {
+                let late = bereft(cx, s, &ended).or_else(|| outlasted(cx, s, &ended, act));
+                if let Some((l, o)) = late {
                     let only = cx.here.trace.trials_at(act);
                     if !only.is_empty() { return cx.tries(&only) };
                     let t = say_escape::gone(cx, Use::Unwinds(l, line), o, false);
@@ -684,7 +685,7 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
                 let Node::Local(l) = node_of(rows(&cx.here.trace.ended, ls)[i]) else { continue };
                 // An owner is released there, through what backs it.
                 let owned = cx.owns(cx.local_of(l).ty).any(Owns::RELEASED);
-                if owned && !(cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _)) && !s.is_gone(l) {
+                if owned && !(cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _)) && !s.is_spent(l) {
                     // A parameter's is where the unit ends, wherever the path leaves it.
                     let own = cx.here.trace.params.contains(&l);
                     let line = if own { cx.here.trace.closed_at(l) ?? line } else { line };
@@ -1260,6 +1261,11 @@ fn stored(cx: &mut Cx, s: &Nodes, g: &Gain, called: Bool, told: &Buf<Region>) wi
                     };
                     let to = Node::Region(r);
                     let there = Gain { to, handle: Some(h), line: m.line, of: Buf::new(), ..*g };
+                    if called && cx.ty(h) is Ty::Rc(_, _, _) {
+                        // What the payload brought there every copy of the handle reaches already.
+                        let had = s.reach(cx, g.to);
+                        if of.iter().all(|o| had.iter().any(|x| x.node == o.node)) { continue }
+                    };
                     in_region(cx, s, &there, r, &of, called)
                 };
                 // That of one it was lent is as what that leads to.
@@ -1400,7 +1406,7 @@ fn in_region(cx: &mut Cx, s: &Nodes, g: &Gain, r: Region, of: &Buf<Origin>, call
         Some(t)
     };
     for o in &s.reached(cx, of, ERROR) {
-        if o.node == Node::Region(r) && o.own {
+        if o.node == Node::Region(r) {
             tells(Rule::RegionRef, g.line, || say_escape::peers(cx, g, r, made, &by));
             return
         }
@@ -1816,7 +1822,7 @@ fn crossed(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, on: (usize, u32), over: &B
             Local(l) => {
                 let t = cx.local_of(l).ty;
                 let owned = cx.owns(t).any(Owns::RELEASED) && !(cx.ty(t) is Ty::Borrow(_, _));
-                if !owned || s.is_gone(l) { continue };
+                if !owned || s.is_spent(l) { continue };
                 let found = lost(cx, s, Node::Local(l), on, Use::Unwinds(l, on.1), over);
                 let Some((how, o, anew)) = found else { continue };
                 // What an instance over there backs is told of the abort out of the unit.
@@ -1829,6 +1835,30 @@ fn crossed(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, on: (usize, u32), over: &B
     out
 }
 
+// Of `ls`, which end together, an owner released through what ended before, and that.
+fn bereft(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>) -> Option<(LocalId, Origin)> with
+    Alloc,
+    Panic,
+{
+    for &l in ls {
+        let Node::Local(l) = node_of(l) else { continue };
+        let t = cx.local_of(l).ty;
+        let owned = cx.owns(t).any(Owns::RELEASED) && !(cx.ty(t) is Ty::Borrow(_, _));
+        if !owned || s.is_spent(l) { continue };
+        if let Some(o) = lost_to(cx, s, l) { return Some((l, o)) }
+    };
+    None
+}
+
+// What local `l` depends on that ended before, on any path.
+fn lost_to(cx: &mut Cx, s: &Nodes, l: LocalId) -> Option<Origin> with Alloc, Panic {
+    for &o in &s.reach(cx, Node::Local(l)) {
+        if o.stale || o.ended.is_none() || !is_lost(cx, o) { continue };
+        return Some(o)
+    };
+    None
+}
+
 // Of `ls`, locals and states of instances that end together at row `at`, an owner that is released after what
 // it depends on, and that: the last declared ends first (R-Owner clause 13).
 fn outlasted(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, at: usize) -> Option<(LocalId, Origin)> with
@@ -1839,7 +1869,7 @@ fn outlasted(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, at: usize) -> Option<(Lo
         let Node::Local(l) = node_of(l) else { continue };
         let t = cx.local_of(l).ty;
         let owned = cx.owns(t).any(Owns::RELEASED) && !(cx.ty(t) is Ty::Borrow(_, _));
-        if !owned || s.is_gone(l) { continue };
+        if !owned || s.is_spent(l) { continue };
         if let Some(o) = gone_before(cx, s, ls, l) {
             return Some((l, Origin { ended: Some(at), ..o }))
         }
@@ -1855,7 +1885,7 @@ fn gone_before(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, l: LocalId) -> Option<
     let over: Buf<Node> = Buf::new();
     for &m in ls {
         let first = match node_of(m) {
-            Local(m) => l.0 < m.0 && !s.is_gone(m) && !cx.is_copy(cx.local_of(m).ty),
+            Local(m) => l.0 < m.0 && !s.is_spent(m) && !cx.is_copy(cx.local_of(m).ty),
             State(i) => l.0 < cx.here.trace.insts[i.0].locals,
             _ => false,
         };
@@ -1906,15 +1936,8 @@ fn fled(cx: &mut Cx, s: &Nodes, u: Unwound, line: u32) -> Buf<(Rule, u32, Told)>
         };
         let t = cx.local_of(l).ty;
         let owned = cx.owns(t).any(Owns::RELEASED) && !(cx.ty(t) is Ty::Borrow(_, _));
-        if !owned || s.is_gone(l) { continue };
-        // What ended before is lost to it on any path.
-        let lost: Option<Origin> = None;
-        for &o in &s.reach(cx, Node::Local(l)) {
-            if o.stale || o.ended.is_none() || !is_lost(cx, o) { continue };
-            lost = Some(o);
-            break
-        };
-        let o = lost ?? gone_before(cx, s, &ls, l) ?? continue;
+        if !owned || s.is_spent(l) { continue };
+        let o = lost_to(cx, s, l) ?? gone_before(cx, s, &ls, l) ?? continue;
         out.push((Rule::Escape, line, say_escape::gone(cx, Use::Release(l, line), o, false)))
     };
     out

@@ -31,7 +31,7 @@ use check::kind::{MOST, parts};
 use check::known::{ground};
 use check::limits::{bit};
 use check::numbers::{DeriveRenumber, Renumber, Same, Shifts, To, fields};
-use check::pool::{is_ended};
+use check::pool::{is_ended, is_spent};
 use check::ties::{Tie, captured, earliest, tie, tied_to};
 use check::say_supply::{Site};
 use check::types::{CapTy, DataId, EffectId, FnTyId, Inst, ParamId, Region, Ty, TyId, UNIT};
@@ -374,8 +374,9 @@ pub struct UnitRow: forget copy {
 struct Withed: forget copy {
     // The act that installs its handler.
     act: usize,
-    // The types of the handler's fields.
+    // The types of the handler's fields, and what the effect it handles is given.
     fields: List<TyId>,
+    args: List<TyId>,
     // What it answers, once its body was read, and the place past that body's acts.
     answer: Option<(TyId, usize)>,
     // Where the body is.
@@ -738,9 +739,9 @@ impl Rows {
         self.withs[i].body
     }
 
-    // The `with` that act `at` installs has fields of the types `ts`.
-    pub fn has_fields(&mut self, at: usize, ts: List<TyId>) with Alloc {
-        self.withs.push(Withed { act: at, fields: ts, answer: None, body: NOWHERE })
+    // The `with` that act `at` installs has fields of the types `ts`, and handles an effect of `args`.
+    pub fn has_fields(&mut self, at: usize, ts: List<TyId>, args: List<TyId>) with Alloc {
+        self.withs.push(Withed { act: at, fields: ts, args, answer: None, body: NOWHERE })
     }
 
     // The types of the fields of the handler that the unit installed last as `c`.
@@ -901,6 +902,7 @@ impl Renumber for Rows {
         for w in &mut self.withs {
             w.act += to.at.acts;
             w.fields.renumber(to);
+            w.args.renumber(to);
             if let Some((t, end)) = &mut w.answer {
                 t.renumber(to);
                 *end += to.at.acts
@@ -2581,6 +2583,16 @@ impl Follow {
         out
     }
 
+    // The ops that unit `v` may perform on what it is given, `caps` in its parameters' order.
+    pub fn ops_through(&self, v: usize, caps: &Buf<By>) -> Buf<(By, Name)> with Alloc, Panic {
+        let out: Buf<(By, Name)> = Buf::new();
+        for r in &self.reach[v] {
+            let b = caps[..].get(usize::from(r.of ?? continue)).copied() ?? continue;
+            out.push((b, r.op))
+        };
+        out
+    }
+
     // The units `a` supplies capabilities to, and what each is given in its parameters' order.
     pub fn supplied(&self, cx: &Cx, a: Act) -> Supplied with Panic {
         let none = Supplied { at: 0, to: 0, caps: &[], backed: &[], backs: &self.backs };
@@ -3108,11 +3120,20 @@ impl Follow {
 
     // The types of the fields of that handler there.
     pub fn fields_of(&self, cx: &Cx, u: usize, c: CapId) -> Option<List<TyId>> with Panic {
+        Some(self.with_of(cx, u, c)?.fields)
+    }
+
+    // What the effect that it handles is given there.
+    pub fn args_of(&self, cx: &Cx, u: usize, c: CapId) -> Option<List<TyId>> with Panic {
+        Some(self.with_of(cx, u, c)?.args)
+    }
+
+    fn with_of(&self, cx: &Cx, u: usize, c: CapId) -> Option<Withed> with Panic {
         let s = self.units[u].acts;
         for &a in rows(&self.did, s), i in usize::from(s.at).. {
             let Did::Install(_, d, _) = a.did else { continue };
             if d != c { continue };
-            return Some(cx.row.withs[cx.row.with_at(i)?].fields)
+            return Some(cx.row.withs[cx.row.with_at(i)?])
         };
         None
     }
@@ -3888,6 +3909,20 @@ pub fn destroys(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     while let Some(t) = left.pop() {
         if !cx.types.has_params(t) { continue };
         if let Ty::Param(p) = cx.ty(t) && is_ended(cx, p) { return true };
+        cx.types.inside(t, &mut left)
+    };
+    false
+}
+
+// Whether code may end values of a type parameter that `t` names, by a capability too: their glue is the
+// caller's type's, and no summary says what it writes.
+pub fn may_end(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let left: Buf<TyId> = Buf::from_slice(&[t]);
+    while let Some(t) = left.pop() {
+        if !cx.types.has_params(t) { continue };
+        if let Ty::Param(p) = cx.ty(t) {
+            if is_spent(cx, p) || cx.prog.tparam(p).drops.is_some() { return true }
+        };
         cx.types.inside(t, &mut left)
     };
     false
