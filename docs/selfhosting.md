@@ -252,12 +252,12 @@ Without clang the programs of the backend here took 1.15 times the instructions 
 | `--whole` | one part: `--parts 1` |
 | `--parts-copy <percent>` | how large the copies are that a part gets of other parts' functions, to inline them, against its own size: 150 where nobody says, none with 0 |
 
-**Leave the flags out while you develop, `--parts-copy 0` where the build is what you wait for, and ship with `--whole`.** `-O0`, `--tsan` and `--emit-llvm` have one piece whatever is asked, so the flags are refused beside them (exit 2). With `WEIR_BACKEND=own`, or where there is no clang, the backend here makes one piece too, and a line says so. `weir test --native` optimises nothing and takes none of them.
+**Leave the flags out while you develop, `--parts-copy 0` where the build is what you wait for, and ship with `--whole`.** `-O0`, `--tsan` and `--emit-llvm` have one piece whatever is asked, so the flags are refused beside them (exit 2), as `--parts-copy` is where one part is asked for. With `WEIR_BACKEND=own`, or where there is no clang, the backend here makes one piece too, and a line says so. `weir test --native` optimises nothing and takes none of them.
 
 A count below what the size asks for is no quicker way to `--whole`: `weir` in 16 parts took more CPU time than in one, and more memory than any other setting.
 
 - **How it is cut is of the program alone**, not of the machine, and the objects are linked in the order of the parts; the processors and the memory there are say only how many clangs run at once. Those are the ones `weir` may use, by its affinity mask and its control groups.
-- **The program is the same, byte for byte, on any number of processors**, at each setting and with `-g`. Another setting makes another program, which the build's `--manifest` names; no object is kept from one build to the next.
+- **The program is the same, byte for byte, on any number of processors**, at each setting and with `-g`. Another setting makes another program, whose `--manifest` says how it was cut; no object is kept from one build to the next.
 - **A part holds functions that call each other**, those with the fewest callers put with them first. For LLVM to inline as it would in the whole, a part has copies of the small and the `#[inline]` functions that it calls in others, the nearest first, until they are as large as `--parts-copy` allows.
 - **A program under 225,000 instructions stays whole**, all of `bench/` among them. Cut in two or more, `serde` `twitter` took 4 to 6% more instructions and two patterns of `regex` 3% more, to save three seconds.
 - **Larger ones are as fast or up to 6% slower** than what one clang makes: LLVM learns less of a function whose callers it does not all see. The table has what was measured.

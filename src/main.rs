@@ -1169,9 +1169,15 @@ fn parse_args(args: &[String]) -> Result<Invocation, String> {
                     _ => FmtMode::Write,
                 };
             }
-            ("build", _, "--whole" | "--parts" | "--parts-copy") => {
+            ("build", _, flag)
+                if matches!(
+                    flag.split('=').next(),
+                    Some("--whole" | "--parts" | "--parts-copy")
+                ) =>
+            {
+                let name = flag.split_once('=').map_or(flag, |(name, _)| name);
                 return Err(format!(
-                    "`{a}` is an option of the `weir` written in Weir (docs/selfhosting.md); this one, in Rust, cuts a program by its size alone"
+                    "`{name}` is an option of the `weir` written in Weir (docs/selfhosting.md); this one, in Rust, cuts a program by its size alone"
                 ));
             }
             (_, _, flag) if flag.starts_with('-') && flag != "-" => {

@@ -57,9 +57,16 @@ fn weir(name: &str, src: &str, args: &[&str]) -> (i32, String) {
 #[test]
 fn build_says_whose_the_options_of_parts_are() {
     let (_, help, _) = weir_in(Path::new(ROOT), &["build", "--help"]);
-    for flag in ["--whole", "--parts", "--parts-copy"] {
-        let (code, _, err) = run("m.w", "fn main() -> Int { 0 }", &["build", "-O", flag]);
+    for given in [
+        "--whole",
+        "--parts",
+        "--parts=4",
+        "--parts-copy",
+        "--parts-copy=0",
+    ] {
+        let (code, _, err) = run("m.w", "fn main() -> Int { 0 }", &["build", "-O", given]);
         assert_eq!(code, 2, "{err}");
+        let flag = given.split('=').next().expect("a name");
         let want = format!("weir: `{flag}` is an option of the `weir` written in Weir ");
         assert!(err.starts_with(&want), "{err}");
         assert!(!help.contains(flag), "{help}");

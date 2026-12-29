@@ -35,7 +35,7 @@ do
 done
 cmp a1 a2 && cmp a1 a9 && echo "one part is the whole"
 [ $(sha256sum a1 a3 a4 a5 | cut -d' ' -f1 | sort -u | wc -l) = 4 ] && echo "each count its own program"
-for how in "-O --whole --parts 2" "-O --parts 0" "--parts 2" "-O --tsan --whole" "-O --emit-llvm --parts-copy 9"
+for how in "-O --whole --parts 2" "-O --parts 0" "--parts 2" "-O --tsan --whole" "-O --emit-llvm --parts-copy 9" "-O --whole --parts-copy 9" "-O --parts 1 --parts-copy 9"
 do
     WEIR_BACKEND= "$WEIR" build $how -o p p.weir 2>&1 | head -1
 done
@@ -43,7 +43,14 @@ for how in --whole "--parts 4" "--parts-copy 0" "--parts 4 --parts-copy 20" ""
 do
     WEIR_BACKEND= "$WEIR" build -O $how --manifest m -o p p.weir; grep '^  parts' m || echo "  none"
 done
-"$WEIR" build -O --whole --parts 1 -o p p.weir && ./p
+# The own backend makes one piece, of which no cut is told.
+for clang in own none
+do
+    b=$clang; [ $b = own ] || b=
+    WEIR_BACKEND=$b WEIR_CLANG=no-such-clang "$WEIR" build -O --parts 3 --manifest m -o p p.weir 2>&1 | grep -o '`--parts` .*'
+    grep '^  parts' m || echo "  none"
+done
+"$WEIR" build -O --whole --parts 1 -o p p.weir 2> /dev/null && ./p
 "$WEIR" build --help | grep -A 3 -e '--whole'
 -- run bash go.sh
 -- out
@@ -63,10 +70,16 @@ weir: `--parts` takes a positive count, not `0`
 weir: `--parts` says how the clangs of an optimised build share a program, which `-O0`, `--tsan` and `--emit-llvm` have whole
 weir: `--whole` says how the clangs of an optimised build share a program, which `-O0`, `--tsan` and `--emit-llvm` have whole
 weir: `--parts-copy` says how the clangs of an optimised build share a program, which `-O0`, `--tsan` and `--emit-llvm` have whole
-  parts 1 (--whole)
-  parts 4 at most, copies 150%
-  parts by size, copies 0%
-  parts 4 at most, copies 20%
+weir: `--parts-copy` says what parts take of each other, and `--whole` and `--parts 1` make one
+weir: `--parts-copy` says what parts take of each other, and `--whole` and `--parts 1` make one
+  parts 1
+  parts 4 of 4 at most, copies 150%
+  parts 1
+  parts 4 of 4 at most, copies 20%
+  none
+`--parts` has no effect: this toolchain's own backend makes the program in one piece
+  none
+`--parts` has no effect: this toolchain's own backend makes the program in one piece
   none
 8107 448
                   [--whole | --parts <n>] [--parts-copy <percent>]
@@ -78,5 +91,3 @@ weir: `--parts-copy` says how the clangs of an optimised build share a program, 
   --parts <n>                    cut the program in at most <n> parts, a clang each (default: by its size)
   --parts-copy <percent>         the most copies of other parts' functions, by a part's own size (default 150)
   --tsan                         build with ThreadSanitizer
--- err
-note: `--whole` has no effect: WEIR_BACKEND=own has this toolchain's own backend make the program, in one piece
