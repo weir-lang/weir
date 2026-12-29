@@ -503,13 +503,13 @@ impl<'p> Checker<'p> {
             Unit::Fn(n) => {
                 let f = self.idx.fn_decl(n)?;
                 let (gains, returned) = self.told_stores(f, s);
-                for (i, p) in params.iter().enumerate() {
-                    let from = match gains.get(&i) {
-                        Some(from) if !from.is_empty() => list(from.iter().map(param)),
-                        None if !matches!(p.ty, Ty::Fn(_)) => EVERYTHING.to_string(),
-                        _ => continue,
+                for (i, from) in &gains {
+                    let from = match from {
+                        Some(from) if from.is_empty() => continue,
+                        Some(from) => list(from.iter().map(param)),
+                        None => EVERYTHING.to_string(),
                     };
-                    push(Part::Fact, format!("{STORES_IN}{}: {from}", param(&i)));
+                    push(Part::Fact, format!("{STORES_IN}{}: {from}", param(i)));
                 }
                 returned
             }
