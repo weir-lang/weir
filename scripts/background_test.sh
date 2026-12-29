@@ -65,6 +65,12 @@ weir-mutants *args:
         exit 1
     fi
     exit 2
+self-mutants jobs="" *flags:
+    #!/usr/bin/env bash
+    echo "self-mutants $(pwd)" >>"$BG_TEST_RAN"
+    if [ -n "${BG_TEST_STALE:-}" ]; then echo "self-mutants: no weir of this tree"; exit 2; fi
+    mkdir -p mutants.land
+    echo "7 left out selfhost/check/a.weir:1:1 g R-Loan x.push(y)" >"mutants.land/self-$(git rev-parse --short=8 HEAD).txt"; exit 1
 matrices *args:
     @echo "matrices $(pwd)" >>"$BG_TEST_RAN"
 gen n="6000" start="0":
@@ -117,6 +123,9 @@ grep -qF 'not judged: `mutants-owed` exited 1 before its pass ended' "$dir/$shor
     && grep -qF '      entry 7: what = "^replace f$"' "$dir/$short.md" \
     && ! grep -qxF 'none.' <(sed -n '/^## Mutation survivors/,/^## Findings/p' "$dir/$short.md") \
     || fail "a pass that stopped is not reported as not judged: $(sed -n '/^## Mutation/,/^## Findings/p' "$dir/$short.md")"
+grep -qF 'not judged: `self-mutants` exited 2 before its pass ended' "$dir/$short.md" \
+    && grep -qxF '    self-mutants: no weir of this tree' "$dir/$short.md" \
+    || fail "a pass over the checker written in Weir that stopped is not reported as not judged"
 : >"$BG_TEST_RAN"
 
 # The checkout on a branch of its own, with staged, unstaged and untracked changes.
@@ -131,7 +140,7 @@ c=0; env -u TMPDIR just background >"$work/out" 2>&1 || c=$?
 [ "$c" = 0 ] || fail "a run with findings: exit $c"
 [ "$(state)" = "$before" ] || fail "the checkout's HEAD, index or files changed"
 [ "$(git rev-parse refs/weir/mutated)" = "$master" ] || fail "the ref did not move to master after the pass"
-for s in check matrices weir-mutants gen mutate fuzz-smoke playground-smoke cargo model-gen-diff model-frag-diff model-matrices-diff; do
+for s in check matrices weir-mutants self-mutants gen mutate fuzz-smoke playground-smoke cargo model-gen-diff model-frag-diff model-matrices-diff; do
     grep -q "^$s $repo-background\( \|$\)" "$BG_TEST_RAN" || fail "step $s did not run in $repo-background: $(cat "$BG_TEST_RAN")"
 done
 grep -qF "check $repo-background nice=19 tmp=$repo-background-tmp" "$BG_TEST_RAN" || fail "check ran as: $(grep '^check' "$BG_TEST_RAN")"
@@ -142,6 +151,8 @@ report=$dir/$short.md
 seed=$(sed -n 's/^- seed: \([0-9]*\) .*/\1/p' "$report")
 [ -n "$seed" ] && grep -q "^mutate $repo-background seed=$seed$" "$BG_TEST_RAN" || fail "the report's seed is not the fuzzer's"
 grep -qxF -- "- src/lib.rs:1:1: replace f with ()" "$report" || fail "the survivor is not named"
+grep -qxF -- "- 7 left out selfhost/check/a.weir:1:1 g R-Loan x.push(y)" "$report" || fail "the survivor of the checker written in Weir is not named"
+! grep -qF -- "- self-mutants (exit" "$report" || fail "the pass's survivors are a finding too"
 grep -qF -- "FINDING race on a: mutant 42 by swap (1 like it)" "$report" && grep -qF "replay: \`WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=42 just mutate 600\`" "$report" \
     || fail "the fuzzer finding or its replay is not named"
 grep -qF -- "- check (exit 1): replay: \`just check\`" "$report" || fail "the failed check is not listed"

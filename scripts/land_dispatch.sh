@@ -84,11 +84,15 @@ queue_bins() {
         tleft=$((tleft + 1))
     done
 }
-# `bin_ended`: test binary $ended's line in $tlog, its log in `tfail` when it failed.
+# `bin_ended`: test binary $ended's line in $tlog; when it failed its log in `tfail`, and said at once,
+# since the rest runs on for all failures of one landing to be known.
 bin_ended() {
     tleft=$((tleft - 1))
     printf '%s: exit %s, %s s, %s CPU-s on cpus %s (log %s)\n' "${ended#t:}" "${rc[$ended]}" "$((SECONDS - began[$ended]))" "${spent[$ended]:-?}" "${held[$ended]}" "$cap/${ended#t:}.log" >>"$tlog"
-    [ "${rc[$ended]}" = 0 ] || tfail+=("$cap/${ended#t:}.log")
+    [ "${rc[$ended]}" = 0 ] || {
+        tfail+=("$cap/${ended#t:}.log")
+        echo "land: ${ended#t:} failed, $tleft binaries to go (log $cap/${ended#t:}.log)" >&2
+    }
 }
 
 # `reap`: waits for a job to end; `ended` names it, `rc[<id>]` is its status, its cpus are free.

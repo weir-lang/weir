@@ -14,6 +14,7 @@ use rt::flight::{apply_loose, complete_due, fire_timer, is_over, next_loose, nex
 use rt::flight::{wake_all};
 use rt::futex::{Futex};
 use rt::host::{Host, Working};
+use rt::shard::{OPEN};
 use rt::slots::{ALL, ALSO, LOCK, Link, NEXT, REAP, SIGNAL, Serial, Shard, Sleep, TURN, Table, Waiter};
 use rt::slots::{a_row, mine, my_waiter, own_waits, shared, sleeping_at, waiters_at};
 use rt::sys::{At, halt};
@@ -52,11 +53,15 @@ pub fn may_be_chosen() -> Bool {
 
 // Waits until what `kind`, `of` and `need` say holds, under the runtime's lock, left meanwhile.
 pub fn block_on(kind: i32, of: usize, need: i64) with Working {
-    block_giving(kind, of, need, At(0))
+    let _ = block_giving(kind, of, need, At(0), i64::MAX);
 }
 
-// The same; with a thread `to`, which has this one's turn first, even where that holds already.
-pub fn block_giving(kind: i32, of: usize, need: i64, to: At<Serial>) with Working {
+// The same; with a thread `to`, which has this one's turn first, even where that holds already. One
+// that takes no turns returns by `until` on the monotonic clock whatever holds. The choice made of
+// it, or 0, which such a one has to take up (`shard::Duty`).
+pub fn block_giving(kind: i32, of: usize, need: i64, to: At<Serial>, until: i64) -> u64 with
+    Working,
+{
     let me = mine();
     if 4 <= me.waits { halt("a thread waits within its waits") };
     let w = own_waits().nth(me.waits);
@@ -67,25 +72,26 @@ pub fn block_giving(kind: i32, of: usize, need: i64, to: At<Serial>) with Workin
         need,
         all: none,
         seat: me.seat,
-        chosen: atomic(0),
         also: none,
         signal: [0; 2],
+        choice: atomic(0),
     };
-    if to.is_none() && is_over(w.get()) { return };
+    if to.is_none() && is_over(w.get()) { return 0 };
     me.waits +%= 1;
     let outer = *my_waiter();
     *my_waiter() = w;
     insert(waiters_at(), w, ALL);
     if let Some(list) = place_of(kind, of) { insert(list, w, ALSO) };
-    if me.serial.is_none() { wait_out(w) } else { wait_in_turn(w, me.serial.get(), to) };
+    if me.serial.is_none() { wait_out(w, until) } else { wait_in_turn(w, me.serial.get(), to) };
     remove(w, ALSO);
     remove(w, ALL);
     *my_waiter() = outer;
-    me.waits -%= 1
+    me.waits -%= 1;
+    w.get().choice.load(SeqCst)
 }
 
-fn wait_out(w: At<Waiter>) with Working {
-    while !is_over(w.get()) { wait_once(w) }
+fn wait_out(w: At<Waiter>, until: i64) with Working {
+    while !is_over(w.get()) && (until == i64::MAX || now() < until) { wait_once(w, until) }
 }
 
 fn wait_in_turn(w: At<Waiter>, me: &mut Serial, to: At<Serial>) with Working {
@@ -104,42 +110,42 @@ fn wait_in_turn(w: At<Waiter>, me: &mut Serial, to: At<Serial>) with Working {
             // Its own sleep is due.
             if s.turn.0 == own.0 { continue }
         };
-        wait_once(w)
+        wait_once(w, i64::MAX)
     };
     me.waiter = outer
 }
 
 // Waits once, for a completion or a signal, and returns early where the wait may be over.
-fn wait_once(w: At<Waiter>) with Working {
-    if w.get().seat != 0 { return pump_locked() };
+fn wait_once(w: At<Waiter>, until: i64) with Working {
+    if w.get().seat != 0 { return pump_locked(until) };
     if !is_real() && settle() { return };
     if apply_loose() { return wake_all() };
-    let due = if is_real() { next_loose() } else { i64::MAX };
+    let due = if is_real() { next_loose().min(until) } else { i64::MAX };
     wait_at(w.0 +% SIGNAL, if due == i64::MAX { None } else { Some(due) })
 }
 
 // ── Pumps ──
 
-// Waits for completions of this thread's worker and applies them. Under the runtime's lock, left
-// meanwhile.
-pub fn pump_locked() with Working {
+// Waits for completions of this thread's worker, until `until` at the latest, and applies them.
+// Under the runtime's lock, left meanwhile.
+pub fn pump_locked(until: i64) with Working {
     // A thread rouses another only where that one waits, so what is queued by now goes first.
     pass_cancels();
     flush();
     if apply_loose() { return wake_all() };
     let due = next_loose();
     dozing(mine().seat -% 1, 1);
-    pump(due, true);
+    pump(due.min(until), true);
     if due != i64::MAX && apply_loose() { wake_all() }
 }
 
 // The same for a thread that naps with `s` its shard and no lock held. Whoever would end the nap
 // publishes why, then rouses the worker if it dozes: so what they publish is read after it does.
-pub fn pump_idle(s: &Shard) with Working {
+pub fn pump_idle(s: &Shard, until: i64) with Working {
     pass_cancels();
-    if shared().loose.load(SeqCst) != 0 { return pump_bounded(s) };
+    if shared().loose.load(SeqCst) != 0 { return pump_bounded(s, until) };
     flush();
-    pump_unless_woken(s, i64::MAX)
+    pump_unless_woken(s, until)
 }
 
 fn pump_unless_woken(s: &Shard, due: i64) with Working {
@@ -162,12 +168,12 @@ fn poll() with Working {
 
 // Whether the owner of `s`, which naps, has something to do.
 pub fn is_woken(s: &Shard) -> Bool {
-    s.chosen.load(SeqCst) != 0 || 0 < s.len.load(SeqCst) || is_asked()
+    s.choice.load(SeqCst) != OPEN || 0 < s.len.load(SeqCst) || is_asked()
 }
 
 // Where a timer is loose, no nap is longer than it.
 #[inline(never)]
-fn pump_bounded(s: &Shard) with Working {
+fn pump_bounded(s: &Shard, until: i64) with Working {
     enter();
     flush();
     let any = apply_loose();
@@ -175,7 +181,7 @@ fn pump_bounded(s: &Shard) with Working {
     let due = next_loose();
     leave();
     if any { return };
-    pump_unless_woken(s, due);
+    pump_unless_woken(s, due.min(until));
     if due != i64::MAX {
         enter();
         if apply_loose() { wake_all() };
