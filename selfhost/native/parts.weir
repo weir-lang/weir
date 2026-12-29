@@ -8,7 +8,7 @@
 //
 // The parts are of the program alone: nothing here asks how many run at once.
 use std::buf::{Buf};
-use std::cmp::{max};
+use std::cmp::{max, min};
 use std::id::{BitSet};
 use native::mir::{Fun, FunId, Global, Inst, Mir, Rep, Text, Val, each_use};
 
@@ -114,22 +114,37 @@ struct Plan {
     // The instructions a part is to have, and how many there are.
     target: usize,
     count: usize,
+    // `Cut::copies`.
+    copies: usize,
 }
 
-// The program in as many modules as its size asks for, or those of some `size` instructions.
-pub fn parted(m: &Mir, size: Option<usize>) -> Buf<Part> with Alloc, Panic {
-    let (part, least) = match size {
-        Some(n) => (n, 0),
-        None => (PART, WHOLE),
-    };
+// How a program is cut.
+pub struct Cut: forget copy {
+    // The most parts it may have; `None`: as many as its size asks for.
+    pub parts: Option<usize>,
+    // The copies a part may have, in hundredths of its own size.
+    pub copies: usize,
+}
+
+impl Cut {
+    pub const PLAIN: Cut = Cut { parts: None, copies: 150 };
+}
+
+// The program in as many modules as `cut` says, or fewer: a function is never cut, so there are no more
+// than it has of those.
+pub fn parted(m: &Mir, cut: Cut) -> Buf<Part> with Alloc, Panic {
     let total = 0usize;
     for f in m.funs.iter() { total += f.code.len };
+    let count = match cut.parts {
+        Some(n) => min(n, m.funs.len()),
+        None => if total < WHOLE { 1 } else { total / PART },
+    };
     let out: Buf<Part> = Buf::new();
-    if total < max(least, part *| 2) {
+    if count < 2 {
         out.push(whole(m));
         return out
     };
-    let p = Plan::of(m, total, total / part);
+    let p = Plan::of(m, total, count, cut.copies);
     for k in 0..p.count {
         if p.home.iter().any(|h| *h == k) {
             let first = out.is_empty();
@@ -146,7 +161,7 @@ pub fn parted(m: &Mir, size: Option<usize>) -> Buf<Part> with Alloc, Panic {
 }
 
 impl Plan {
-    fn of(m: &Mir, total: usize, count: usize) -> Plan with Alloc, Panic {
+    fn of(m: &Mir, total: usize, count: usize, copies: usize) -> Plan with Alloc, Panic {
         let p = Plan {
             size: Buf::new(),
             home: Buf::new(),
@@ -155,6 +170,7 @@ impl Plan {
             held: Buf::new(),
             target: total.div_ceil(count),
             count,
+            copies,
         };
         for f in m.funs.iter() {
             p.size.push(f.code.len);
@@ -227,7 +243,7 @@ impl Plan {
     }
 
     // Part `k`: what lives there, and what that needs of the others. The copies are taken from the
-    // nearest calls on, the smaller first, until they are half as much again as the part.
+    // nearest calls on, the smaller first, until they are as many as `copies` says.
     fn part(&self, m: &Mir, k: usize, first: Bool) -> Part with Alloc, Panic {
         let n = self.size.len();
         let how: Buf<Option<Holds>> = Buf::new();
@@ -242,7 +258,7 @@ impl Plan {
                 level.push(i)
             }
         };
-        let (size, left) = (own, max(own, self.target) * 3 / 2);
+        let (size, left) = (own, max(own, self.target) *| self.copies / 100);
         while !level.is_empty() {
             let met: Buf<(usize, usize)> = Buf::new();
             for &i in &level {
