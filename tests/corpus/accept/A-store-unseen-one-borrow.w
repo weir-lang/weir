@@ -1,4 +1,4 @@
-// A-store-unseen-one-borrow ✅ R-Store clause 18: code not seen here (a `fn` parameter, a callback's body) handed on an `&mut` to a value that holds one borrow at each level (`&mut S`, `Mutex[S]`, `&mut &mut S`) stores in no part of it what another part brings, so the closure that hands it on stores nothing (W-ClosureBorrow), nor does drop glue (R-Store)
+// corpus.md §5.K.155 A-store-unseen-one-borrow ✅ R-Store clause 18: code not seen here (a `fn` parameter, a callback's body) handed on an `&mut` to a value that holds one borrow at each level (`&mut S`, `Mutex[S]`, `&mut &mut S`) stores in no part of it what another part brings, so the closure that hands it on stores nothing (W-ClosureBorrow), nor does drop glue (R-Store)
 //~ OUTCOME value 12
 struct S: forget { r: &mut Int }
 struct D: destruct { s: &mut S } drop { let _n = call(|x: &mut S| -> Int { *(*x).r = 4; 0 }, &mut *self.s); () }

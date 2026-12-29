@@ -2586,10 +2586,10 @@ impl<'p> Checker<'p> {
             let handed: Vec<BTreeSet<usize>> = (handed.iter().enumerate())
                 .map(|(j, s)| {
                     if !stored(j) {
-                        // The instances it came from are no borrow of a part of it: they say whose
-                        // code its owners run (R-BoundSupply clause 2).
+                        // The instances an owner came from are no borrow of a part of it: they say
+                        // whose code it runs (R-BoundSupply clause 2).
                         let runs = |o: &usize| ctx.locals[*o].kind == LocalKind::Instance;
-                        return match j == i {
+                        return match j == i && self.idx.holds_owner(into) {
                             true => s.iter().copied().filter(runs).collect(),
                             false => BTreeSet::new(),
                         };

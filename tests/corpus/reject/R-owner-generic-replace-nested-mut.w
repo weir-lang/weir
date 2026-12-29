@@ -1,4 +1,4 @@
-// corpus.md §5.O.3 R-owner-generic-replace-nested-mut ❌ W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
+// corpus.md §5.O.3 R-owner-generic-replace-nested-mut ❌ R-Escape, W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
 // As R-owner-generic-closure-replace one level deeper: `rep2<Pool>(&mut mm, p)` fills the brand hole `T = Pool` from `mm: &mut Pool[q;]` (`T = Pool[q;]`, core.md W-Type clause 17), so the new pool `p` is no `T` (W-Type, decision 685; decision 673 needed `rep2`'s summary). Unchecked, `old` is `c`'s pool, and `destroy old` ends the region `g` lives in (region-liveness monitor).
 //~ ERROR W-Type @20
 //~ ERROR R-Escape @22

@@ -1,4 +1,4 @@
-// R-drop-glue-refill-loop ❌ W-ExplicitDrop: drop glue that moves a field out before a loop and stores to it in the loop, on every path or on one, leaves the first store's value to the second; of a local the same is refused
+// corpus.md §5.B R-drop-glue-refill-loop ❌ W-ExplicitDrop: drop glue that moves a field out before a loop and stores to it in the loop, on every path or on one, leaves the first store's value to the second; of a local the same is refused
 //~ ERROR W-ExplicitDrop @10
 //~ ERROR W-ExplicitDrop @15
 //~ UNCHECKED violation explicit-drop
