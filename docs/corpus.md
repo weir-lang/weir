@@ -3396,6 +3396,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-bound-clause-installs-its-own-handler-in-a-closure** ❌ R-Bound: a clause that aborts past its `resume` installs its own handler in a closure it runs while it holds a value: what the inner one lets past is asked once (decision 16992)
 
+**R-bound-closure-own-cap-may-diverge** ❌ R-Bound: a closure gives its own capability, whose type says nothing of `terminates`, where that is asked (R-Bound, decision 17055)
+
 **R-bound-glue-cycle** ❌ R-Bound
 
 **A-bound-glue-unused-raise** ✅ R-Bound
@@ -3405,6 +3407,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **A-bound-migrate-inst-cause** ✅ `Sched[t]` migrates only through `t` (policy `any`, no pinned op)
 
 **A-bound-migrates-by-param-index** ✅ `g1` and `g2` migrate by their `Mig` parameter at index 0 and 1; `f1`/`f2` hold an `Rc` across the calls, and the summaries (computed for `e` first) blame `m`, not the local `HQ`
+
+**R-bound-movable-of-a-fix-handler** ❌ R-Bound: a `fix` handler's instance is not `movable` (R-Bound, decision 17058)
 
 **R-bound-quiet-drive-instance-kernel** ❌ R-Bound: a `quiet` capability parameter supplied an instance whose `tail` clause resumes a queued continuation, a scheduling point (unseen code, decision 2181)
 
@@ -3436,7 +3440,11 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-bound-terminates-declared-row** ✅ `pr` declares a row with `diverge`; inference meets it with `terminates`, leaving the other atoms, which `Quit` satisfies: its clause row is `{Stderr, Process}` with the root rows they run, `{io, block}` and `{halt}`, so the declared row names those ground atoms
 
+**R-canon-handler-cap-movable** ❌ R-Canon: a canonical handler asks its capability to be `movable`, which no installation promises (R-Canon clause 3, decision 17058)
+
 **A-clause-resumes-past-its-hop-and-its-finally** ✅ a clause that goes on past its `resume`, and a `finally` that resumes what is queued and guards that by a `par`; found by the mutate fuzz (decision 16992)
+
+**A-closure-own-cap-terminates** ✅ a closure's own capability says `terminates`, and what lends nothing is `unpinned` unsaid (decision 17055)
 
 **R-entryfact-written-past-an-exclusive-of-a-parameter** ❌ R-EntryFact, R-UnusedCap: a write of all that a parameter leads to, by an `&mut` of the parameter, ends what is known of its fields; found by the mutate fuzz (decision 16999)
 
@@ -3462,7 +3470,13 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-loan-store-of-a-sibling-field-under-its-writer** ❌ R-Loan: a struct's `&mut` is pointed at its own field, and the struct is lent `&mut` (decision 16993)
 
+**R-migrate-abort-before-suspend-in-loop** ❌ R-Migrate: an abort written before the only op that suspends, in a loop: the next turn takes it after (R-Migrate clause 4, decision 17056)
+
+**R-migrate-callee-abort-past-strict-with** ❌ R-Migrate: a function called in a `with` of a `strict` handler aborts past it, with a value that may not go to another thread (R-Migrate clause 4, decision 17056)
+
 **R-migrate-closure-beside-a-guards-closure** ❌ R-Migrate: a closure bound where an `on_abort` guards the literal, whose guard writes a closure too: the call runs the literal, and not the guard's; found by the mutate fuzz (decision 16992)
+
+**R-migrate-once-param-of-handler-type** ❌ R-Migrate: a `once` op of an outer handler takes the type that its `with` gives the handler, which may not cross (R-Migrate clause 11, decision 17057)
 
 **A-migrate-root-free-later** ✅ A box made after a suspension on `WorkStealing` and freed through the root's portable `Free`
 

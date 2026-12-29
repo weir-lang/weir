@@ -28,7 +28,7 @@ use check::say_move;
 use check::say_move::{Past, Route, Under};
 use check::spawn::{crosses, is_portable};
 use check::supply::{Need, What};
-use check::types::{Ty, TyId};
+use check::types::{Inst, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use table::{Span, rows};
@@ -1303,21 +1303,92 @@ impl Judge {
         self.tells(cx, u, at, t)
     }
 
-    // What a `raise` op hands its clause past a `strict` handler's `with`, whose body was suspended
-    // (clause 4).
+    // What a `raise` op hands its clause past a `strict` handler's `with`, whose body may be suspended
+    // (clause 4): one performed there, or by what is called there.
     fn leaves(&mut self, cx: &mut Cx, u: usize, p: Point) with Checking {
-        let Runs::Op(b, op, _) = p.runs else { return };
-        if !(self.f.kind_of(cx, self.f.caps_of(cx, u), b, op) is Some(Kind::Raise)) { return };
-        let v = self.stayed(p) ?? return;
-        for &w in &Buf::from_slice(rows(&self.m.by, p.withs)) {
-            let By::Installed(h, c, _) = w else { continue };
-            let outside = if let By::Installed(_, d, _) = b { d.0 < c.0 } else { true };
-            if !outside || !(cx.prog.handler(h).policy is Policy::Strict) { continue };
-            if self.suspends(cx, u, c, p.row) {
-                let t = say_move::between(cx, "the value the abort carries", Some(h), v);
-                return self.tells(cx, u, p.line, t)
+        let withs = Buf::from_slice(rows(&self.m.by, p.withs));
+        withs.retain(|w| {
+            if let By::Installed(h, _, _) = *w {
+                cx.prog.handler(h).policy is Policy::Strict
+            } else {
+                false
+            }
+        });
+        if withs.is_empty() { return };
+        for &(b, v) in &self.carried(cx, u, p) {
+            for &w in &withs {
+                let By::Installed(h, c, _) = w else { continue };
+                let outside = if let By::Installed(_, d, _) = b { d.0 < c.0 } else { true };
+                if outside && self.suspends(cx, u, c) {
+                    let t = say_move::between(cx, "the value the abort carries", Some(h), v);
+                    return self.tells(cx, u, p.line, t)
+                }
             }
         }
+    }
+
+    // What the aborts taken at `p` carry that may not go to another thread, each with the capability
+    // that it is through. What a callee's does is known by the type of its op alone.
+    fn carried(&self, cx: &mut Cx, u: usize, p: Point) -> Buf<(By, Whose)> with Alloc, Panic {
+        let out: Buf<(By, Whose)> = Buf::new();
+        if let Runs::Op(b, op, _) = p.runs && self.raises(cx, u, b, op) {
+            if let Some(v) = self.stayed(p) { out.push((b, v)) }
+        };
+        let ops: Buf<(By, Name)> = Buf::new();
+        for (v, caps, _) in &self.callees(cx, u, p) {
+            if *v < self.f.units.len() { ops.extend_from_slice(&self.f.ops_through(*v, caps)) }
+        };
+        match p.runs {
+            Runs::Fn(g, caps) => if let Some(e) = cx.prog.published(g) {
+                let caps = rows(&self.m.by, caps);
+                for &(i, op) in rows(&cx.prog.aborts, e.aborts) {
+                    ops.push((caps.get(usize::from(i)).copied() ?? continue, op))
+                }
+            },
+            // It may be any closure of that type.
+            Runs::Callback(_, caps) | Runs::Boxed(caps, true) => {
+                for &b in rows(&self.m.by, caps) {
+                    for o in &self.ops_at(cx, u, b).0 { ops.push((b, o.name)) }
+                }
+            },
+            _ => (),
+        };
+        for &(b, op) in &ops {
+            if !self.raises(cx, u, b, op) { continue };
+            let (all, at) = self.ops_at(cx, u, b);
+            for o in &all {
+                if o.name != op { continue };
+                for i in 0..o.params.count() {
+                    let ty = cx.types.at(rows(&cx.prog.params, o.params)[i].ty, &at);
+                    if pins(cx, ty) { out.push((b, Whose { ty, ..Whose::blank(Keeper::None) })) }
+                }
+            }
+        };
+        out
+    }
+
+    fn raises(&self, cx: &Cx, u: usize, b: By, op: Name) -> Bool with Panic {
+        self.f.kind_of(cx, self.f.caps_of(cx, u), b, op) is Some(Kind::Raise)
+    }
+
+    // The ops of `b`, as unit `u` sees it, and what its effect is given there.
+    fn ops_at(&self, cx: &Cx, u: usize, b: By) -> (Buf<Op>, Inst) with Alloc, Panic {
+        let ops: Buf<Op> = Buf::new();
+        let e = self.f.effect_of(cx, u, b) ?? return (ops, Inst::new());
+        for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+            ops.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(i).ops))
+        };
+        let args = match b {
+            By::Param(i) => cap_at(cx, self.f.caps_of(cx, u), i).map(|t| t.args),
+            By::Installed(_, c, _) => self.f.args_of(cx, u, c),
+            By::Closure(k) => cx.row.ty_of_own(k).map(|t| t.args),
+            _ => None,
+        };
+        let at = match args {
+            Some(a) => cx.prog.inst(&cx.types, cx.prog.effect(e).tparams, a),
+            None => Inst::new(),
+        };
+        (ops, at)
     }
 
     // What a `with` of a `strict` handler, whose body may be suspended, answers (clause 4).
@@ -1327,7 +1398,7 @@ impl Judge {
             if !self.f.is_live(at) || !(cx.prog.handler(h).policy is Policy::Strict) { continue };
             let t = cx.row.answer_of(at) ?? continue;
             if is_answer(cx, t) || cx.types.has_error(t) || cx.portable(t) { continue };
-            if self.suspends(cx, u, c, ALL) {
+            if self.suspends(cx, u, c) {
                 let w = Whose { ty: t, ..Whose::blank(Keeper::None) };
                 let t = say_move::between(cx, "the `with`'s value", Some(h), w);
                 self.tells(cx, u, cx.row.body_of(at), t)
@@ -1337,7 +1408,7 @@ impl Judge {
         for (at, &a) in self.f.placed(u) {
             let Did::Crosses(h, c, t) = a.did else { continue };
             if !self.f.is_live(at) || cx.types.has_error(t) || cx.portable(t) { continue };
-            if self.suspends(cx, u, c, ALL) {
+            if self.suspends(cx, u, c) {
                 let w = Whose { ty: t, ..Whose::blank(Keeper::None) };
                 let t = say_move::between(cx, "the exit value", Some(h), w);
                 self.tells(cx, u, a.line, t)
@@ -1419,12 +1490,9 @@ impl Judge {
         out
     }
 
-    // Whether a point of unit `u` before row `at` may be suspended by `c`.
-    fn suspends(&self, cx: &Cx, u: usize, c: CapId, at: usize) -> Bool with Alloc, Panic {
-        for &p in &self.m.points[u] {
-            if p.row < at && self.roots(cx, u, p).contains(&c) { return true }
-        };
-        false
+    // Whether a point of unit `u` may be suspended by `c`.
+    fn suspends(&self, cx: &Cx, u: usize, c: CapId) -> Bool with Alloc, Panic {
+        self.m.points[u].iter().any(|p| self.roots(cx, u, *p).contains(&c))
     }
 
     // The `strict` handlers that the unit installs which may move the frames at `p`.
@@ -1483,28 +1551,16 @@ impl Judge {
         (Name, Option<Name>, TyId),
     )> with Alloc, Panic {
         for &b in &self.f.reached(cx, u, b) {
-            let e = self.f.effect_of(cx, u, b) ?? continue;
-            // What the effect it is of is given.
-            let args = match b {
-                By::Param(i) => cap_at(cx, self.f.caps_of(cx, u), i).map(|t| t.args),
-                By::Installed(h, _, _) => cx.prog.handler(h).effect.map(|t| t.args),
-                By::Closure(k) => cx.row.ty_of_own(k).map(|t| t.args),
-                _ => None,
-            };
-            let at = args.map(|a| cx.prog.inst(&cx.types, cx.prog.effect(e).tparams, a));
-            let ops: Buf<Op> = Buf::new();
-            for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
-                ops.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(i).ops))
-            };
+            let (ops, at) = self.ops_at(cx, u, b);
             for o in &ops {
                 let k = self.f.kind_of(cx, self.f.caps_of(cx, u), b, o.name) ?? o.kind;
                 if !(k is Kind::Linear | Kind::Once) { continue };
                 for i in 0..o.params.count() {
                     let p = rows(&cx.prog.params, o.params)[i];
-                    let t = if let Some(at) = &at { cx.types.at(p.ty, at) } else { p.ty };
+                    let t = cx.types.at(p.ty, &at);
                     if pins(cx, t) { return Some((b, (o.name, Some(p.name), t))) }
                 };
-                let t = if let Some(at) = &at { cx.types.at(o.ret, at) } else { o.ret };
+                let t = cx.types.at(o.ret, &at);
                 if pins(cx, t) { return Some((b, (o.name, None, t))) }
             }
         };
@@ -1966,9 +2022,6 @@ fn rank(k: Kept) -> u8 {
         _ => 0,
     }
 }
-
-// The last row of a unit, and past it.
-const ALL: usize = 4_294_967_295;
 
 // Whether a value of type `t`, which an op declares, stays on its thread.
 fn pins(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
