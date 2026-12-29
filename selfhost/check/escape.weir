@@ -1449,7 +1449,9 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
             // One that a value here owns ends with that.
             Region(r) => {
                 if inner { continue };
-                let l = owner_of(cx, r).filter(|l| !s.is_gone(*l)) ?? continue;
+                let l = owner_of(cx, r).filter(|l| !s.is_gone(*l)).or_else(
+                    || if o.own { led_by(cx, r) } else { None },
+                ) ?? continue;
                 tells(Rule::Escape, g.line, || say_escape::task(cx, i, Node::Local(l)));
                 return
             },
@@ -1464,6 +1466,25 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
         for &o in &found { outlasts(cx, i, of, o.node, g.line) }
     };
     learns(cx, i, &found)
+}
+
+// The first local whose handle, held by value, leads into region `r`, which no owner here, no capability and
+// no parameter that borrows is of: a borrow past it is of storage that may end with nothing told.
+fn led_by(cx: &Cx, r: Region) -> Option<LocalId> with Alloc, Panic {
+    if cx.caps.iter().any(|c| c.region == Some(r)) { return None };
+    let first: Option<LocalId> = None;
+    for i in 0..cx.locals.len() {
+        let l = LocalId(origin::number(i));
+        let t = cx.local_of(l).ty;
+        let lent = cx.ty(t) is Ty::Borrow(_, _);
+        if lent && !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { continue };
+        let rs: Buf<Region> = Buf::new();
+        cx.types.regions(t, &mut rs);
+        if !rs.contains(&r) { continue };
+        if lent { return None };
+        first = first.or(Some(l))
+    };
+    first
 }
 
 // A task handed to `i`, capability parameter `of` of a function, reaches `n`: the `with` of what is
