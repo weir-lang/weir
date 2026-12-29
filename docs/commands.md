@@ -325,6 +325,7 @@ weir explore --stop-on-failure --max-fuel 50000000 --grow 1 --deviations 2 examp
 ```text
 usage: weir build [-O[0|1|2|3|s|z]] [-g] [--remarks[=all]] [--target-cpu <cpu>]
                   [--target-feature +<f>|-<f>,..].. [--tsan] [--confine]
+                  [--whole | --parts <n>] [--parts-copy <percent>]
                   [--assume-claims | --check-claims] [--link-lib <name>].. [--emit-llvm]
                   [--instances] [--cost-report[=json]] [--manifest <path>] [-o <out>]
                   [--format human|short] <file.w|file.weir>
@@ -339,7 +340,8 @@ Checks the program and compiles it, inside the native slice, to a native binary 
 | `-g` | DWARF 4 line tables in Weir lines (the runtime's C at DWARF 5), code `-O` inlines keeping its own lines: C `main` is an artificial function at the first line of the entry it calls (`tests/native/debug.rs`). `addr2line`, `llvm-symbolizer` and `perf report --sort srcline` read them; where perf's default line lookup names no line, `--addr2line-style addr2line` does |
 | `--remarks[=all]` | above `-O0` only, and what LLVM did at the level given (clang's `-O1` vectorizes only a loop that asks for it): each loop of the program's own files the vectorizer met, at its Weir line, and each direct call of an `#[inline(always)]` function LLVM kept as a call (its callee compiled with CPU features the caller lacks, or a recursion), at the call's Weir line with the reason; `=all` adds std's. A call through a function value or `dyn` is never listed |
 | `--target-cpu <cpu>`, `--target-feature +<f>\|-<f>,..` | clang's `-march`/`-mcpu` and target features, for program and runtime; `--target-cpu` once, `--target-feature` repeatable. (below) |
-| `--whole` | one clang compiles the program, however large it is. Without it the self-hosted `weir build` cuts one of 225,000 instructions of `Mir` or more in parts, a clang each: faster to build, and 0.96 to 1.07 of the cycles when it runs, by program ([selfhosting.md](selfhosting.md#the-speed-of-what-it-builds)). Only the self-hosted `weir` has it, and its `--help` leaves it out |
+| `--whole`, `--parts <n>` | one clang compiles the program, or at most `n` do, each a part of it; `--parts 1` is `--whole`, and another count beside it exits 2. With neither, a large program is cut by its size: up to 6% slower than whole, and built in a half to a ninth of the time. Ship with `--whole` ([selfhosting.md](selfhosting.md#the-speed-of-what-it-builds) has the measurements). The self-hosted `weir` alone has these and `--parts-copy`, above `-O0` and not with `--tsan` or `--emit-llvm` (exit 2) |
+| `--parts-copy <percent>` | the most copies a part gets of other parts' functions, to inline them, by its own size: 150 where nobody says. With 0 a build takes 25 to 90% of the CPU time, and the program 1.4 to 2.1 times the cycles |
 | `--tsan` | build with ThreadSanitizer |
 | `--confine` | the binary has the kernel refuse what the program's root authority lacks (below); Linux on x86_64 and aarch64, not with `--tsan` (exit 2) |
 | `--assume-claims`, `--check-claims` | what the binary does with the facts the checker proved of a function's values (core.md §1.3, design decision 94). Without either, ranges are stated, as `range` attributes and `!range`; `--assume-claims` adds each relation between two values as an `llvm.assume`; `--check-claims` tests every claim instead, relations and each result at its returns too, halting `a native claim failed` naming the function and claim (`tests/native/claims.rs`). They exclude each other (exit 2) |
@@ -386,7 +388,7 @@ Not reported: what LLVM does after (`-O` inlining, a plain function's stack fram
 `"allocs": [{"op", "at", "by", "count"}], "bounds": {"retained": [{"at", "sites"}], "proved"}, "copies": [{"how", "at", "bytes"}]}`: `symbol` is the unit's name in the IR (its frame's type is `%s.sframe.<symbol>`), `why` is set for `unknown` only, a start's `per_call` is `null` where chosen at run time, a copy's `bytes` `null` for a run-time length.
 
 **`--manifest`** (systems.md §26.7). The binary's assumption ledger: what its safety rests on beyond the checker, as this build computed it. Text, one fact a line (a section header at column 0, then `  <key> <value>` lines, a key repeated per entry, `none` when it has none), in a fixed order, so two builds' manifests diff line by line.
-`program`: the entry file, its package, the compiler (`weir --version`), the SHA-256 of each source file that is not std's or the prelude's, and the build's options (`profile`, `debug-info`, `sanitizer`, `claims`, `cpu`, `target-features`, `cpu-features-assumed`: the prelude's CPU features the target has, which the binary requires; `link-libs`).
+`program`: the entry file, its package, the compiler (`weir --version`), the SHA-256 of each source file that is not std's or the prelude's, and the build's options (`profile`, `parts` where a flag set how clang was given the program, `debug-info`, `sanitizer`, `claims`, `cpu`, `target-features`, `cpu-features-assumed`: the prelude's CPU features the target has, which the binary requires; `link-libs`).
 `root authority`: the effects `main` takes from the root, the device classes its lowered ops add up to (systems.md §26.2, computed with or without `--confine`), and whether this binary has the kernel enforce them (`--confine`) or only lists them.
 `trusted code reached from main`, from the units the lowering instantiates: `unsafe-program`, `unsafe-dependency` and `unsafe-std`, each file with its count of `unsafe` blocks; `linked-extern`, each with its symbol, declared row and line; `foreign-effect`, each effect `main` takes whose `link` handler the root installs; `extern-row`, each unlinked extern with a declared row.
 `checked` is a fixed account of what is checked and by what (docs/guarantees.md); `not computed here` names what the build does not know: whether the program is inside the Lean model's certified fragment (`just certify <file>`) and the paths a held `files` class reaches.
@@ -888,7 +890,6 @@ weir lsp   # started by the editor: see editors/nvim/, editors/vscode/, editors/
 | `WEIR_DEVICE=uring`, `epoll` or `kqueue` | a native binary | select a real device explicitly. Linux defaults to io_uring with an epoll fallback; macOS uses kqueue. A backend from another OS is refused. |
 | `WEIR_CLANG` | `weir build`, `weir bind`, `weir test --native` | clang executable (default `clang` on `PATH`). Native builds require LLVM 23.1 or newer. |
 | `WEIR_BACKEND=own` | the self-hosted `weir build` | above `-O0`, its own optimiser and assembler make the program, whether there is a clang or not, and nothing is said of it (selfhosting.md); unset or empty, clang does where there is one; any other value fails every build with exit 7. `--remarks` and `--tsan` are clang's all the same |
-| `WEIR_BUILD_PARTS=<n>` | the self-hosted `weir build` through clang | cuts a program of any size in parts of some `n` instructions of `Mir`, a clang each, for tests of the cut. Unset or empty, one of 225,000 or more is cut in parts of 45,000 (selfhosting.md). `--whole` has one clang all the same. Anything but a number above 0 fails the build with exit 7 |
 | `SDKROOT` | native builds on macOS | path to the macOS SDK (default: `xcrun`'s). |
 | `MACOSX_DEPLOYMENT_TARGET` | native builds on macOS | oldest macOS release targeted, as `major[.minor[.patch]]`. An invalid value or one below 13.0 fails the build with exit 7. |
 | `WEIR_CPU` | `weir run`, `weir explore`, `weir test`, a native binary | the features the root's `Cpu` answers present (systems.md §18.4): `all` (the default when unset), `none`, or any of `sse42`, `avx2`, `bmi2`, `avx512` separated by commas, each bringing those it includes (`avx2` brings `sse42`, `avx512` both); read once, so every path of a run takes one branch of a feature test, and a feature handler installed outside the set halts `the CPU lacks `Avx2``; any other name exits 2 before the run; a native binary masks its CPU's with it (`weir build`) |
@@ -958,6 +959,7 @@ exit 9 4211.
 | `just mutants-diff [base] [jobs] [--iterate]` | the mutants the working tree's src/ has that base did not, through `just weir-mutants --since` (timeouts rerun once at a quarter of the jobs, [below](#just-weir-mutants)); `--iterate` reruns only what the last run did not catch, by key, so an edit above a mutant does not rerun it; `--re <regex>` (repeatable) narrows to mutants whose names match; first refuses a `TMPDIR` on tmpfs. It reads no `model/` file: the model's pass is `just model-mutants` |
 | `just mutants [jobs]` | every mutant (~20000 by `cargo mutants --list`; put TMPDIR on disk, or it is refused first; `just weir-mutants --iterate` resumes) |
 | `just weir-mutants [flags]` | the mutation driver (mutants/, decision 6101; [below](#just-weir-mutants)) |
+| `just self-mutants [jobs] [check\|interp] [--all]` | the mutants of the checker written in Weir and of the interpreter that monitors it, those of the functions that changed since the last pass; exit 1 where one survives that no earlier pass knew ([below](#just-self-mutants)) |
 | `just matrices [--gate] [name…]` | the route matrices (`tests/matrices/list.txt`; `scripts/matrices.py oracle`; [below](#just-matrices)) |
 | `just matrices-diff <base> <new> [name…]` | both binaries check every matrix program, the new one's monitors run wherever either accepts ([below](#just-matrices-diff)) |
 | `just rule19-test` | the tests of the agent-tool extensions in the maintainers' records (decision 7903; [below](#just-rule19-test)) |
@@ -973,6 +975,7 @@ exit 9 4211.
 | `just selfhost [suite…]` | the suites of `selfhost/` (`selfhost_suites`, or the ones named), which a landing runs only where it changes `selfhost/` or those suites, each a sample where the whole takes over ten minutes ([below](#just-background)) |
 | `just selfhost-build <main.weir> <out> [flags]` | a program compiled by the compiler written in Weir (`selfhost/asm.weir`), in seconds: target/selfhost/asm, which `weir build` makes the first time and which makes itself again after a change |
 | `just bootstrap [word…]` | the toolchain written in Weir makes itself: `weir1`, then `weir2` by `weir1` and `weir3` by `weir2`, which must be one file, with no C toolchain ([below](#just-bootstrap)) |
+| `just rt-jitter [runs]` | the programs of tests/cases/native/woken.case, `runs` times each (12) on both native runtimes and devices, with a pause at every lock and step of a nap: one that hangs lost a wake (`scripts/rt_jitter.py`; a step of `just background`) |
 | `just install-self [dir]` | the `weir` written in Weir, one file, into `~/.local/bin` or `dir`; `just bootstrap` first where the last is older than its sources |
 | `just release-self`, `scripts/release.sh <weir> [dir]` | the self-hosted `weir` for Linux on x86-64 and aarch64, each in a `.tar.gz`, and SHA256SUMS, in target/release-weir; the same commit gives the same bytes; refuses a tree with changes |
 | `scripts/seed.sh <weir> [dir]` | this tree's self-hosted `weir` from an earlier one, with a POSIX shell alone; `SEED_CHECK=0` leaves out its check of its own source |
@@ -1163,10 +1166,12 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
   at 21e13b48c 172,686 programs, 2,934 CPU-s past the samples' 268, 1,592 s on 2 hyperthreads; decision 7902);
 - what is written in Weir against the Rust it mirrors (`cargo test --profile gate --test selfhost`, `--test selfhost_fmt`, `--test selfhost_elab` and `--test selfhost_native`, [below](#just-background));
 - `mutants-owed` (what no earlier pass covered, from base on), with `--no-defer`: every mutant judged;
+- [`self-mutants`](#just-self-mutants): the same of the checker written in Weir and its interpreter;
 - 100000-program sweep;
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
 - AFL smoke;
 - playground smoke (the page's engine = `weir`, both of selfhost/);
+- `just rt-jitter 24` (a lost wake of either native scheduler);
 - native and model differentials.
 
 #### just background
@@ -1177,6 +1182,7 @@ The mutation pass and the long sweeps and fuzzers, off the critical path: run on
 `TMPDIR` unset or on tmpfs becomes `<repo>-background-tmp`, outside every repository; the main checkout's refusal does not apply (the tree is a worktree).
 The report is one file outside every worktree, `<git common dir>/weir-background/<commit>.md`, with `last.md` linking to the last, and the logs beside it in `<commit>/` (`<nn>.log` a step, `steps.tsv`):
 the commit, the base, the seed, whether `refs/weir/mutated` moved, a table of each step's exit status, wall seconds and log, every mutation survivor as `weir-mutants` names it (`mutants.land/<from>-<to>.txt`), or, when the pass stopped before its end (a stale `mutants/exclude.toml` entry, a failing baseline), `not judged` with `mutants-owed`'s exit and the driver's reason lines, never `none.`,
+under a heading of their own the survivors of `self-mutants` that no earlier pass knew (the first 200, then their file), or `not judged` with its exit,
 every finding with its replay (a fuzzer `FINDING` as `WEIR_MUT_SEED=<seed> WEIR_MUT_REPLAY=<i> just mutate 600`, `check`'s fixed set with seed 1, any other failed step as its command at the commit, with its `FINDING`, `HOLE`, `FAILED` and `panicked` lines), and the logs' paths.
 Its `selfhost` step is `cargo test --profile gate --test selfhost`, the front end written in Weir (`selfhost/`) against the Rust one, which no `just check` or plain `cargo test` runs, and a landing only where it changes `selfhost/` (`test = false` in Cargo.toml):
 syntax the Weir one lacks is that step's finding, never a landing's failure, and the report names every file on which the two differ, with the first difference.
@@ -1200,6 +1206,17 @@ Started detached, from the checkout (a user unit starts in the home directory an
 `just background-report` prints `last.md`, or says no run has ended and exits 1.
 `scripts/background_test.sh` (in `quick` and `check`) runs both over a scratch repository with stubbed steps and driver:
 the ref unset and the lock held each exit 1 with no report; a run whose driver reports a stale exclusion exits 0, leaves the ref and reports its mutants not judged with the entry; a run with a failing `check`, a surviving mutant and a fuzzer finding runs every step in the background tree at nice 19 and exits 0, its report naming the survivor and the finding with its replay; the ref moves to master; the checkout it started from keeps its HEAD, index and files; last line `background_test: ok`.
+
+#### just self-mutants
+
+`just self-mutants [jobs] [check|interp] [--all]` (`scripts/self_mutants.sh`) says which line of the checker written in Weir no case holds: `selfhost/mutants.weir` builds one program that holds every mutant of `selfhost/check/` (part `check`), another of `selfhost/interp/` (part `interp`), and runs each mutant, in process, on the cases that reach it until one answers otherwise.
+The cases are `tests/corpus/` and what the programs of `tests/surface/` elaborate to. It compares the rules and lines told and, of a case that is accepted, what `weir interface` publishes of it, so a mutant that changes only words of a message survives; `interp` compares what a run and a short exploration print.
+A mutant first has the shortest of its cases, 2,000,000 steps' worth, then, where all let it pass, every one.
+A mutant is known by what it does and by the text of its function, wherever that stands. What a pass comes to is kept in `<git common dir>/weir-background/self-mutants/<part>.record`, shared by every worktree, and the next runs only mutants that are not there: those of functions that changed. `--all` runs every one. A pass that is stopped keeps there what it came to, and the next goes on from it.
+So a survivor whose function stays as it is runs again only with `--all`, a case that was added since or not.
+It prints how many mutants of each module were caught, survived, are known to change nothing (`selfhost/mutants/check.known`, which says why) or are reached by no case, and lists in `mutants.land/self-<commit>.txt` the survivors that no earlier pass knew: exit 1 where there is one, 2 where it could not run.
+It needs `target/selfhost/weir` of this tree, which it has `just bootstrap` make, and `clang` for the runtime's two objects. `jobs` is how many processes run at once, every core by default.
+`target/self-mutants/check/program show <number> <case.w>` prints what the checker says of a case with that mutant on, 0 for none, and `program shrink <number> <case.w>` the least of the case that still tells the two apart.
 
 #### just weir-mutants
 
