@@ -41,6 +41,8 @@ pub(super) struct Seed<'a> {
     /// The callback parameters, by index, whose closure runs beside and inside no release or
     /// allocation of the receiving code's (`runs_apart`).
     pub(super) apart: &'a [bool],
+    /// Whether what takes the arguments is a built-in, which locks no mutex it is lent.
+    pub(super) lockless: bool,
 }
 
 impl Seed<'_> {
@@ -52,6 +54,7 @@ impl Seed<'_> {
         settle: false,
         perform: None,
         apart: &[],
+        lockless: false,
     };
 }
 
@@ -1215,15 +1218,12 @@ impl<'p> Checker<'p> {
         what: &str,
         held: &[usize],
     ) -> Args {
-        // It takes no lock, so it writes nothing it is lent shared.
-        let foots: Vec<&Footprint> = (params.iter())
-            .map(|t| match t {
-                Ty::Borrow(Mutability::Shared, ..) => Footprint::NONE,
-                _ => &Footprint::All,
-            })
-            .collect();
-        let footed = (params, &foots[..], &[][..]);
-        let seed = (types, Seed::NONE);
+        let footed = (params, &[][..], &[][..]);
+        let of = Seed {
+            lockless: true,
+            ..Seed::NONE
+        };
+        let seed = (types, of);
         let mut out = self.check_args_footed(ctx, flow, footed, seed, args, span, what, held);
         // It stores through an `&mut` operand alone, never through a value it is handed, whose
         // type parameter it knows no more of than this code (`replace(&mut *x, v)`, `v: T`).
@@ -1750,7 +1750,8 @@ impl<'p> Checker<'p> {
             // and a shared borrow freezes what it reaches, an `&mut` held past a handle there
             // included (W-Type clause 15), but through the `&mut`s a `Mutex` payload there holds,
             // which code it is handed to writes under the lock (R-Loan clause 17).
-            let locked = matches!(t, Ty::Borrow(Mutability::Shared, ..))
+            let locked = !seed.lockless
+                && matches!(t, Ty::Borrow(Mutability::Shared, ..))
                 && foots.get(i).is_none_or(|f| **f != *Footprint::NONE)
                 && self.locks_mut(t);
             let writer = match t {
@@ -5689,6 +5690,7 @@ impl<'p> Checker<'p> {
             settle,
             perform: None,
             apart: &apart,
+            lockless: false,
         };
         let mut a = self.check_args_footed(
             ctx,
