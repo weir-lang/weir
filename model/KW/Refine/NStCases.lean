@@ -481,10 +481,11 @@ theorem nstK_onAbort (hCB : CtlB p n) (hB : NStB p n) (hE : NStE p n) :
   have hgsg : GSyn (inGSt s true) g := hgs.sub rfl (by gpart) (by gpart)
   have hfv : W2.fv (.onAbort l x g) = W2.fv x ++ W2.fv g := by simp [W2.fv]
   rw [hfv]
-  simp only [Check.chkKind]
+  simp only [Check.chkKind, guard_apart hgs.syn hw2.1 hw2.2, Check.heldStart_apart, bind_assoc, pure_bind]
   qs_bindc; apply qs_prog; intro _ _
   rw [guard_shapeNodesFor (by simpa using hw2'.2.1.1.2), pure_bind]
   qs_bindc; apply qs_getFlow; intro _ _
+  qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_get; intro _ _
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_modifyCtx; intro _ _
