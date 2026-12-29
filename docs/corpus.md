@@ -14135,6 +14135,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-weak-mp-release-acquire** ✅ core.md §4 *Weak memory*: message passing through a `Release` store of the flag and an `Acquire` load: a reader that sees the flag knows the data's store, so no path at two weak-memory deviations reads it unwritten
 
+**A-weak-pop-keep** ✅ docs/state-machines.md R-Nap: a thread that looks beside an idle owner's pop takes what that leaves behind, for it reads the queue's length before `idle`, and `idle` again under the queue's lock
+
 **A-weak-sb-relaxed** ✅ core.md §4 *Weak memory*: store buffering with `Relaxed` accesses; `weir explore --weak` meets both loads reading the initial 0 (value 1), as x86-64's store buffers show natively
 
 **A-weak-sb-release-acquire** ✅ core.md §4 *Weak memory*: store buffering with `Release` stores and `Acquire` loads still reads 0 twice (value 1): release and acquire order nothing between a store and a later load of another cell

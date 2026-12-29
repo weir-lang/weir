@@ -13,7 +13,7 @@ use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{Host, Working};
 use rt::slots::{ALSO, FREE, Frame, MAPPED, Mapped, NEXT, Shard, Table, Waiter, a_row, mine};
 use rt::slots::{my_waiter, own_progress, shared, slot};
-use rt::sys::{At, Heap, copy, out_of_memory, zero};
+use rt::sys::{At, Heap, out_of_memory, zero};
 use rt::wait::{enter, leave, remove, waiters_from, wake_waiter};
 
 struct Shards: forget {
@@ -148,13 +148,16 @@ fn grow(s: &mut Shard, need: usize) with Heap {
     while room < need { room = room *% 2 };
     let at = realloc(s.ring.0, room *% 8);
     if at == 0 { out_of_memory() };
-    // Those past the old end, which had started over from its first place.
-    let head = s.head & (old -% 1);
-    let end = head +% s.len.load(Relaxed).wrap::<usize>();
-    if old < end { copy(at, at +% old *% 8, (end -% old) *% 8) };
-    s.ring = At(at);
-    s.room = room;
-    s.head = head
+    // Each keeps its place, for a choice names it by that; one whose index changes goes past the old
+    // end.
+    let ring: At<At<Frame>> = At(at);
+    for i in 0..s.len.load(Relaxed).wrap::<usize>() {
+        let p = s.head +% i;
+        let (from, to) = (p & (old -% 1), p & (room -% 1));
+        if from != to { *ring.nth(to).get() = *ring.nth(from).get() }
+    };
+    s.ring = ring;
+    s.room = room
 }
 
 // Its lock's holder changed its queue or raised its count: the last it does.
@@ -227,12 +230,12 @@ fn pop(at: At<Shard>) -> At<Frame> with Futex {
 // queue many threads drain costs its lock once a batch.
 const STEAL: i64 = 64;
 
-// The oldest of `from` past the `keep` its idle owner takes, counted as running on `me`, and none
+// The oldest of `from` past the one its idle owner takes, counted as running on `me`, and none
 // where there is none. `most` leave with it, itself one of them, but none while another thread
 // sleeps: so what a sleeper was chosen for is taken to run or keeps its place. One that falls
 // asleep meanwhile reads the two counts of batches (`Duty::looks_again`): it counts itself in
 // `sleepers` before it looks, and `batches_off` is raised before `sleepers` is read.
-fn steal(from: At<Shard>, me: At<Shard>, keep: i64, most: i64) -> At<Frame> with Futex, Heap, Host {
+fn steal(from: At<Shard>, me: At<Shard>, most: i64) -> At<Frame> with Futex, Heap, Host {
     let k: At<Frame> = At(0);
     let batch = [At(0); 64];
     let moved = 0usize;
@@ -246,6 +249,9 @@ fn steal(from: At<Shard>, me: At<Shard>, keep: i64, most: i64) -> At<Frame> with
     let s = from.get();
     lock(Word::new(from.0));
     let n = s.len.load(Relaxed);
+    // Read under the lock the owner's pop lowers it under: read before, it would keep for the owner
+    // what that left behind.
+    let keep = s.idle.load(SeqCst);
     if keep < n {
         k = *place(s, 0).get();
         let left = n -% 1;
@@ -300,9 +306,8 @@ fn may_move(me: &Shard) -> Bool {
 // `steal` where `s` is another's and has one to spare.
 fn steal_from(s: At<Shard>, me: At<Shard>, most: i64) -> At<Frame> with Futex, Heap, Host {
     if s.is_none() || s.0 == me.0 { return At(0) };
-    let keep = s.get().idle.load(SeqCst);
-    if s.get().len.load(SeqCst) <= keep { return At(0) };
-    steal(s, me, keep, most)
+    if !has_spare(s.get()) { return At(0) };
+    steal(s, me, most)
 }
 
 // At a turn of the device: a continuation queued behind one that holds its thread, in a call that
@@ -458,7 +463,9 @@ fn shard_of(t: At<Table>, choice: u64) -> At<Shard> {
 // Whether `s` holds one that another thread may take: any but an idle owner's next. An owner is
 // idle only while it has none in hand.
 fn has_spare(s: &Shard) -> Bool {
-    s.idle.load(SeqCst) < s.len.load(SeqCst)
+    // The length first: an owner's pop lowers `idle` before it.
+    let n = s.len.load(SeqCst);
+    s.idle.load(SeqCst) < n
 }
 
 // Whether what `choice` was made for is queued yet, for others than an idle owner to take. For

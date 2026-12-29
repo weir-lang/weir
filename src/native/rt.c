@@ -2851,7 +2851,9 @@ static inline int64_t shard_len(const WeirShard *s) {
 // Whether `s` holds a continuation another thread may take: any but an idle owner's next one. An
 // owner is idle only while it has none in hand (`shard_pop`, `shard_steal`).
 static inline int shard_stealable(const WeirShard *s) {
-    return shard_len(s) - __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST) > 0;
+    // The length first: an owner's pop lowers `idle` before it.
+    int64_t n = shard_len(s);
+    return n > __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST);
 }
 
 // Last in a change of `s`'s queue or count under its lock, released: `table_quiet` acquires it.
@@ -2893,19 +2895,18 @@ static int table_quiet(WeirSlotsRt *rt, int64_t *inflight) {
 }
 
 // `sh`'s ring grown to hold `need` continuations, under its lock: doubled in place (`realloc`,
-// which remaps a large one), the entries that had wrapped moved past the old end. Plain
-// `realloc`: runtime state, not a program allocation.
+// which remaps a large one), each entry's place the same number, so a choice names what it named; one
+// whose index changes goes past the old end. Plain `realloc`: runtime state, not a program allocation.
 __attribute__((noinline, cold)) static void ring_grow(WeirShard *sh, uint64_t need) {
     uint64_t old = sh->ring_cap, cap = old ? old * 2 : 64;
     while (cap < need) cap *= 2;
     WeirFrame **r = (WeirFrame **)realloc(sh->ring, cap * sizeof *r);
     if (!r) abort();
-    uint64_t h = old ? sh->ring_head & (old - 1) : 0;
-    uint64_t wrapped = h + (uint64_t)sh->q_len > old ? h + (uint64_t)sh->q_len - old : 0;
-    memcpy(r + old, r, wrapped * sizeof *r);
+    for (uint64_t at = sh->ring_head, end = at + (uint64_t)sh->q_len; at != end; at++) {
+        if ((at & (cap - 1)) != (at & (old - 1))) r[at & (cap - 1)] = r[at & (old - 1)];
+    }
     sh->ring = r;
     sh->ring_cap = cap;
-    sh->ring_head = h;
 }
 
 // Room for `n` more continuations on `sh`'s ring, under its lock.
@@ -3162,7 +3163,7 @@ enum { STEAL_MAX = 64 };
 // moves while another thread sleeps, so what a sleeper was chosen for is taken to run or keeps its
 // place. One that falls asleep meanwhile reads the two counts of batches (`look_again`): it counts
 // itself in `sleepers` before it looks, and `batches_off` is raised before `sleepers` is read.
-static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t keep, int64_t most) {
+static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t most) {
     WeirFrame *k = NULL, *batch[STEAL_MAX - 1];
     int64_t moved = 0;
     // Counted before it leaves `from`, so a quiet check never misses it in between.
@@ -3171,6 +3172,9 @@ static WeirFrame *shard_steal(WeirShard *from, WeirShard *me, int64_t keep, int6
     shard_changed(me);
     pthread_mutex_unlock(&me->lock);
     pthread_mutex_lock(&from->lock);
+    // An idle owner's next is its own. Read under the lock its pop lowers it under: read before, it
+    // would keep for the owner what that left behind.
+    int64_t keep = __atomic_load_n(&from->idle, __ATOMIC_SEQ_CST);
     if (from->q_len > keep) {
         k = *ring_at(from, 0);
         int64_t left = from->q_len - 1;
@@ -3219,7 +3223,7 @@ static WeirFrame *next_take(WeirShard *me) {
     WeirSlotsRt *rt = me->rt;
     for (WeirShard *s = shards_of(rt); !k && s && s->idx >= SHARD_BITS; s = shard_next(s)) {
         if (s != me && shard_stealable(s)) {
-            k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), STEAL_MAX);
+            k = shard_steal(s, me, STEAL_MAX);
         }
     }
     for (int w = 0; !k && w < SHARD_WORDS; w++) {
@@ -3228,7 +3232,7 @@ static WeirFrame *next_take(WeirShard *me) {
             WeirShard *s = __atomic_load_n(&rt->by_idx[w * 64 + __builtin_ctzll(bits)], __ATOMIC_ACQUIRE);
             bits &= bits - 1;
             if (s && s != me && shard_stealable(s)) {
-                k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), STEAL_MAX);
+                k = shard_steal(s, me, STEAL_MAX);
             }
         }
     }
@@ -3241,7 +3245,7 @@ static WeirFrame *next_chosen(WeirSlotsRt *rt, WeirShard *me) {
     if (me->duty & CHOICE_ONE && shard_len(me) == 0) {
         WeirShard *s = choice_shard(rt, me->duty);
         if (s != me && shard_stealable(s)) {
-            WeirFrame *k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), STEAL_MAX);
+            WeirFrame *k = shard_steal(s, me, STEAL_MAX);
             if (k) return k;
         }
     }
@@ -3269,7 +3273,7 @@ static WeirFrame *take_held(WeirShard *me) {
     WeirFrame *k = NULL;
     uint64_t at;
     if (s && me->seen_one && shard_oldest(s, &at) && at == me->seen && shard_stealable(s)) {
-        k = shard_steal(s, me, __atomic_load_n(&s->idle, __ATOMIC_SEQ_CST), 1);
+        k = shard_steal(s, me, 1);
     }
     s = s ? shard_next(s) : NULL;
     if (!s) s = shards_of(me->rt);
