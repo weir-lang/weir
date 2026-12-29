@@ -33,12 +33,11 @@ The property is `NeverStuck p` (`KW/Soundness/Defs.lean:92`): no state reachable
 | `FuelOK p` | `KW/Refine/SimDefs.lean:1669` | every function, clause and glue body is shallow enough that the model's checker, which recurses on fuel to stay total, does not run out (`3 · depth + 20 < Check.fuel`) |
 | `∃ K, Converged p K` | `KW/Refine/Bridge.lean:385` | the checker's rounds of summary inference, from the declared bounds, reach a fixpoint within its round limit; where they repeat a state, the model starts them over from narrower bounds (`settle`), and the theorem says nothing of what it then accepts |
 | `(rootsOf p).length ≤ Check.maxInsts` | `Top.lean:61` | the program has no more code units than the model's instance limit |
-| `∀ K, Converged p K → CallsPause p K` | `KW/Refine/ConsSDefs.lean:33` | every function may pause through each op of its capabilities that its settled bounds let suspend. `KW.check`, as `weir check`, counts a call's S edge only through the ops the callee pauses through (R-Call clause 2); `check₂` counts one for every such op of the callee's bounds, so it refuses programs where the two differ |
 | `SynOK p` | `KW/Refine/SimDefs.lean:701` | no binder is named `self`, and in `x on_abort { g }` the guarded `x` names no local `g` names and carries no `on_abort` of its own: the model does not simulate a guard run after another guard |
 | `FnNames p`, `HandlerSelf p` | `KW/Refine/UnitsSide.lean:21`, `KW/Refine/UnitsBounds.lean:25` | no parameter or capability is named `self`, which `weir`'s parser reserves |
 | `RootStd p` | `KW/Refine/UnitsBounds.lean:18` | the program declares the root effects `main` takes as `weir`'s prelude does |
 
-`ContSyn`, `CancelLive`, `CallsPause` and `SynOK`'s guard condition exclude programs `weir check` accepts; the first two hold vacuously on W₂. The others are bounds of the model's total functions or facts the real parser and prelude establish.
+`ContSyn`, `CancelLive` and `SynOK`'s guard condition exclude programs `weir check` accepts; the first two hold vacuously on W₂. The others are bounds of the model's total functions or facts the real parser and prelude establish.
 
 ## What is not proved
 

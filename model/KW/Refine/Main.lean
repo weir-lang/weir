@@ -9,6 +9,7 @@ public import KW.Refine.UnitsGlue
 public import KW.Refine.UnitsArr
 public import KW.Refine.SimHandler
 public import KW.Refine.ConsHandler
+public import KW.Refine.ConsFn
 public import KW.Refine.CoversW2
 public import KW.Soundness.Step
 
@@ -74,7 +75,7 @@ noncomputable def certPairs (p : Program) (K : List (Check.Inst × Check.Summary
     | none => []
 
 /-- The certificate of a converged round: the functions' bounds as their body instances settled
-them (`unitBounds`), those calls take abort points by (`unitCalls`), the handlers' pairs from
+them, without the suspending ops they never pause through (`unitBounds`), those calls take abort points by (`unitCalls`), the handlers' pairs from
 their body instances' interfaces. -/
 noncomputable def unitCert (p : Program) (K : List (Check.Inst × Check.Summary)) : W2.Cert :=
   { bounds := unitBounds p K, calls := unitCalls p K,
@@ -177,8 +178,7 @@ simulation `htail` at every fuel up to weir's:
 clause's `cont` used only by `resume`/`cancel`, a cancelling clause without code of type `!`);
 `hf` weir's fuel suffices (`FuelOK`);
 `hs` the syntactic conditions (`SynOK`); `hconv` the rounds converge; `hlen` the roots fit in one
-round; `hans` the converged answers are concrete (`AnswersOKAt`) and `hlive` not `!`; `hps` every
-function pauses through each op its settled bounds let suspend (`CallsPause`);
+round; `hans` the converged answers are concrete (`AnswersOKAt`) and `hlive` not `!`;
 `hfn`/`hhn` no binder is named `self` (`FnNames`, `HandlerSelf`); `hroot` the root effects are
 the prelude's (`RootStd`). -/
 theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel, All p C m)
@@ -188,7 +188,6 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
     (hans : AnswersOKAt p)
     (hlive : ∀ K, Converged p K → ∀ hn sm, K.lookup (Check.Inst.handler hn) = some sm →
       ∀ hi, sm.handler = some hi → ∀ t, hi.answer = .fixed t → t ≠ .never)
-    (hps : ∀ K, Converged p K → CallsPause p K)
     (hfn : FnNames p) (hhn : HandlerSelf p) (hroot : RootStd p) : ∃ C, W2.check₂ p C = true := by
   obtain ⟨hdecl, -, -⟩ := checkProgram_parts (checkProgram_nil hc)
   have hdec := unit_declsOK hdecl
@@ -285,10 +284,15 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
       simp only [Option.map_some, Option.some.injEq] at hhi
       subst hhi
       exact handler_fin h b s hi0 hr hfs
-  have hcovP : CovP p K := ⟨hps K hK, hfinK, hdec.effs, fun h hh sm hsm => by
+  have hcovP : CovP p K := ⟨hfinK, hdec.effs, fun h hh sm hsm => by
     obtain ⟨sm0, -, hl0, -, -, hz⟩ := hknownH h hh
     rw [hsm] at hl0; cases hl0
-    exact hz⟩
+    exact hz, fun fd hfd sm hsm cb hcb => by
+    obtain ⟨sm0, hl0, -, -, -, hz⟩ := hknown.fns fd hfd
+    rw [hsm] at hl0; cases hl0
+    obtain ⟨h1, h2, h3⟩ := hz cb hcb
+    exact ⟨h1, h3, fun od hod => h2 od (by rw [h1]; exact hod)⟩⟩
+  have hFN : FnNarrow p C K := fnNarrow_of_known hknown
   have hhCov : HandlerCovers p K := by
     intro h hh sm hi hsm hhi
     obtain ⟨sm1, hl1, b, hmb, s, hs0, hq0, hb, hhd⟩ := hq.handlers h hh
@@ -304,7 +308,8 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
       exact handler_cov hcovP hfR hdW hf hops hs hs0.prog hs0.mute hs0.known
         (find_name HandlerDecl.name hdec.hNames hh) hbo.1 (hdec.hCaps h hh) hq0 hi0 hr sm hb hsm
   -- the omission: a pair at narrowed signatures has the full pair's data
-  have hPO : PairOm C (consultN p C) (suspK K) (· ∈ SigU p C) := by
+  have hPO : PairOm p C (consultN p C) (pausesK K) (· ∈ SigU p C) := by
+    refine ⟨fnNS_of_known hknown, ?_⟩
     intro hn sigs sigs' ce hfc hl hk hkl hU' hN
     rw [hN0] at hN
     unfold W2.findCert at hfc
@@ -316,13 +321,8 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
     rw [hcs] at hnar hsU
     have hhn : hd.name = hn := by rw [← hcn, hce']; rfl
     subst hhn
-    have hSk : ∀ j, suspK K hd.name j = suspAt hi j := fun j => by
-      simp [suspK, hsm, hhi]
     have hnar' : NarrowOK (unitN p K) hd.name hi sigs' full := hnar.drop hl hk
-      (fun j s s' h1 h2 => by
-        cases hsk : suspK K hd.name j
-        · exact .inr (by rw [← hSk j]; exact hsk)
-        · exact .inl (hkl j s s' h1 h2 hsk)) hN
+      (fun j s s' h1 h2 o k hp => hkl j s s' h1 h2 o k ⟨sm, hi, hsm, hhi, hp⟩) hN
     have hlen' : sigs'.length = hd.caps.length := by
       obtain ⟨sm0, hi0, hl0, -, hlen0, -⟩ := hknownH hd hhd
       rw [hsm] at hl0; cases hl0
@@ -336,12 +336,18 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
     List.mem_append_right _ (List.mem_append_left _ (List.mem_map_of_mem hh))
   have hHF : ∀ h ∈ p.handlers, W2.finSig p h ∈ SigU p C := fun h hh =>
     List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ (List.mem_map_of_mem hh)))
+  have hkn : ∀ h ∈ p.handlers, ∃ sm hi, K.lookup (.handler h.name) = some sm ∧ sm.handler = some hi ∧
+      sm.bounds.length = h.caps.length := fun h hh => by
+    obtain ⟨sm, hi, a, b, c, -⟩ := hknownH h hh
+    exact ⟨sm, hi, a, b, c⟩
+  have hesc := unit_escAb hcert
+  -- each function's body: at its full bounds by the simulation, at the certificate's by omission
   have hfnpost : ∀ fd ∈ p.fns, ∃ sm, K.lookup (.body fd.name) = some sm ∧ FnPost p C fd sm := by
     intro fd hfd
     obtain ⟨sm, hl, hbody⟩ := hq.fns fd hfd
     obtain ⟨sm', hl', hsig, -, hlen', hzip⟩ := hknown.fns fd hfd
     rw [hl] at hl'; cases hl'
-    obtain ⟨s, hst, hqt, hab⟩ := hbody.2.2
+    obtain ⟨s, hst, hqt, hab, hpa⟩ := hbody.2.2
     have hok' : ∀ sg ∈ sm.bounds.map (·.sig), CapOK p sg := by
       intro sg hsg
       obtain ⟨b, hbm, rfl⟩ := List.mem_map.mp hsg
@@ -350,25 +356,26 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
         (List.mem_iff_getElem.mpr ⟨i, by simp; omega, by simp⟩)).2.1
     have hU : ∀ sg ∈ (sm.bounds.map (·.sig)).map toSig, sg ∈ SigU p C := by
       intro sg hsg
-      have hsg' : sg ∈ W2.fnSigs p C fd := by rw [hsig]; simpa using hsg
-      exact List.mem_append_left _ (List.mem_flatMap.mpr ⟨fd, hfd, hsg'⟩)
+      refine List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _
+        (List.mem_flatMap.mpr ⟨(fd.name, sm.bounds.map fun b => toSig b.sig), ?_, by simpa using hsg⟩)))
+      rw [hCb]
+      exact List.mem_append_right _ (List.mem_map.mpr ⟨fd, hfd, by simp [hl]⟩)
     have hQ := unit_fn_qs ((hall C) Check.fuel (Nat.le_refl _)).simB hfd hfR hdW hcs hf hs hfn hdec hcert
-      hknown hansK hnames hops hU hok' hst
-    have hfull := hQ hqt
+      hknown hansK hnames hops hU hok' hst (fn_claim hcovP hdW hf hs hfd)
+    obtain ⟨hfull, i, uids, hcv, hpi⟩ := hQ hqt
     rw [List.map_map, ← unit_keepOf_congr hab] at hfull
     refine ⟨sm, hl, ?_⟩
-    unfold FnPost; rw [hsig]; exact hfull
+    unfold FnPost; rw [hsig]
+    exact fnPost_om hesc hPO hHU (fun sg hsg => List.mem_append_left _
+      (List.mem_flatMap.mpr ⟨fd, hfd, by rw [hsig]; exact hsg⟩)) hhCov hFN hkn
+      (List.nodup_append.mp (hdec.fnCaps fd hfd)).1
+      (fn_cov (fun cb hcb => ⟨(hzip cb hcb).1, (hzip cb hcb).2.2⟩) hcv (hpa.trans hpi)) hfull
   have hgpost : ∀ sd ∈ p.structs, ∀ b, sd.drop = some b → GluePost p C b := by
     intro sd hsd b hbd
     have hdc : sd.dropCaps = [] := List.isEmpty_iff.mp (frag_dropCaps hfR hsd)
     obtain ⟨s, hst, hqt⟩ := hq.glue sd hsd b hbd hdc
     exact unit_glue_qs ((hall C) Check.fuel (Nat.le_refl _)).simB hsd hbd hfR hdW hcs hf hs hdec hcert
       hknown hansK hnames hops hst hqt
-  have hesc := unit_escAb hcert
-  have hkn : ∀ h ∈ p.handlers, ∃ sm hi, K.lookup (.handler h.name) = some sm ∧ sm.handler = some hi ∧
-      sm.bounds.length = h.caps.length := fun h hh => by
-    obtain ⟨sm, hi, a, b, c, -⟩ := hknownH h hh
-    exact ⟨sm, hi, a, b, c⟩
   -- every pair states its handler's permissive op results (`certResults`)
   have hresC : ∀ hd ∈ p.handlers, ∀ sigs, (∃ c ∈ C.handlers, c.handler = hd.name ∧ c.sigs = sigs) →
       (W2.findCert C hd.name sigs).map (·.results) = some (certResults hd) := by
@@ -414,7 +421,7 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
           obtain ⟨cl, hf, -⟩ := hcon' ed hed od hod
           rw [hf]; rfl
       exact hc' (hglob s hs0) hfx full hfU (by rw [← hb]; exact hfle)
-        (fun fb hfb => finConv_of hesc hPO hHU (hHF hd hhd) hfU hopsF hhCov hkn (hfin fb hfb).2
+        (fun fb hfb => finConv_of hesc hPO hHU (hHF hd hhd) hfU hopsF hhCov hFN hkn (hfin fb hfb).2
           (fragW3_fields hfr hhd) (hcert.pairLM hd.name full)) hresF
     have hfh : findHandler p (certEntry hd full hi).handler = some hd := find_name HandlerDecl.name hdec.hNames hhd
     have hdrop : ∀ (j : Nat) s s', full[j]? = some s → ce.sigs[j]? = some s' → NarrowSig s' s :=
@@ -453,7 +460,7 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
     rw [hfe, hchk]
     simp only [hreach, Bool.and_true, Bool.and_eq_true, beq_iff_eq, Bool.or_eq_true, decide_eq_true_eq,
       List.all_eq_true]
-    refine ⟨⟨by rw [hsig, List.length_map, hlen'], by rw [hcalls, narrowB_length, hlen']⟩, ⟨hty, hmd⟩,
+    refine ⟨⟨by rw [hsig, pauseB_length, hlen'], by rw [hcalls, narrowB_length, hlen']⟩, ⟨hty, hmd⟩,
       fun r hr => ?_⟩
     have hc := harr r hr
     rw [hsig] at hc
@@ -486,9 +493,8 @@ theorem check_refines_check₂_inW2 {p : Program} (hall : ∀ C, ∀ m ≤ Check
     (hans : AnswersOKAt p)
     (hlive : ∀ K, Converged p K → ∀ hn sm, K.lookup (Check.Inst.handler hn) = some sm →
       ∀ hi, sm.handler = some hi → ∀ t, hi.answer = .fixed t → t ≠ .never)
-    (hps : ∀ K, Converged p K → CallsPause p K)
     (hfn : FnNames p) (hhn : HandlerSelf p) (hroot : RootStd p) : ∃ C, W2.check₂ p C = true :=
   check_refines_check₂ hall htail (.inl hw) (W3.w3Side_of_inW2 hw) hc hf hs hconv hlen hans hlive
-    hps hfn hhn hroot
+    hfn hhn hroot
 
 end KW.Refine

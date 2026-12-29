@@ -174,61 +174,23 @@ theorem params_noCaps (ps : List Param) (o : W2.Node) :
 
 /-- A cause by an op of a narrowed signature holds there exactly when it holds at the full one
 and the narrowed signature still lists the op at an aborting kind. -/
-theorem lookup_any_om {s : W2.Sig} {keep : String → Bool} {fin : Bool}
-    (hkey : fin = true → KeyOK (sigOm s keep false)) (hao : AbOf (sigOm s keep fin) s)
+theorem lookup_any_om {s : W2.Sig} {keep fin : String → Bool}
     {Q : Kind → Bool} (hQ : ∀ k, Q k = true → W2.kindAb k = true) (op : String) :
     ((sigOm s keep fin).kinds.lookup op).any Q =
       (((s.kinds.lookup op).any Q) && abIn (sigOm s keep fin) op) := by
-  apply Bool.eq_iff_iff.mpr
-  constructor
-  · intro hl
-    cases hl' : (sigOm s keep fin).kinds.lookup op with
-    | none => rw [hl'] at hl; cases hl
-    | some ks' =>
-      rw [hl'] at hl
-      simp only [Option.any_some] at hl
-      have hab := hQ ks' hl
-      rw [hao op ks' hl' hab]
-      simp only [Option.any_some, hl, Bool.true_and]
-      exact List.any_eq_true.mpr ⟨(op, ks'), W2.lookup_mem hl', by simp [hab]⟩
-  · intro h
-    simp only [Bool.and_eq_true] at h
-    obtain ⟨hq, hin⟩ := h
-    cases hl : s.kinds.lookup op with
-    | none => rw [hl] at hq; cases hq
-    | some ks =>
-      rw [hl] at hq
-      simp only [Option.any_some] at hq
-      have hks := hQ ks hq
-      obtain ⟨y, hy, hyo⟩ := List.any_eq_true.mp hin
-      simp only [Bool.and_eq_true, beq_iff_eq] at hyo
-      simp only [sigOm, List.mem_filter, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true']
-        at hy
-      have hkp : keep op = true := by
-        rcases hy.2.1 with h | h
-        · rw [hyo.2] at h; cases h
-        · rw [← hyo.1]; exact h
-      have hP : ((!W2.kindAb ks || keep op) && (!fin || !W2.kindS ks)) = true := by
-        cases hf : fin
-        · simp [hkp]
-        · have hk1 := hkey hf
-          have hm1 : (op, ks) ∈ (sigOm s keep false).kinds := by
-            simp only [sigOm, List.mem_filter]
-            exact ⟨W2.lookup_mem hl, by simp [hkp]⟩
-          have hm2 : y ∈ (sigOm s keep false).kinds := by
-            simp only [sigOm, List.mem_filter]
-            refine ⟨hy.1, ?_⟩
-            rcases hy.2.1 with h | h <;> simp [h]
-          have heq := hk1 _ hm1 _ hm2 hyo.1.symm
-          simp only at heq
-          rcases hy.2.2 with h | h
-          · rw [hf] at h; cases h
-          · simp [hkp, heq, h]
-      have e2 : (sigOm s keep fin).kinds.lookup op = some ks :=
-        lookup_filter_of (P := fun x => (!W2.kindAb x.2 || keep x.1) && (!fin || !W2.kindS x.2))
-          hl hP
-      rw [e2]
-      simpa using hq
+  cases hin : abIn (sigOm s keep fin) op
+  · rw [Bool.and_false]
+    cases hl : (sigOm s keep fin).kinds.lookup op with
+    | none => rfl
+    | some k =>
+      cases hq : Q k
+      · simp [hq]
+      · have : abIn (sigOm s keep fin) op = true :=
+          List.any_eq_true.mpr ⟨(op, k), W2.lookup_mem hl, by simp [hQ k hq]⟩
+        rw [hin] at this; cases this
+  · obtain ⟨y, hy, hyo⟩ := List.any_eq_true.mp hin
+    simp only [Bool.and_eq_true, beq_iff_eq] at hyo
+    rw [← hyo.1, sigOm_abLookup hy hyo.2, Bool.and_true]
 
 theorem find_none_not_mem {c : W2.Ctx} {x : String} (h : c.find x = none) : ∀ y ∈ c, y.1 ≠ x := by
   intro y hy
@@ -244,43 +206,15 @@ theorem find_none_not_mem {c : W2.Ctx} {x : String} (h : c.find x = none) : ∀ 
       · simpa using hz
       · exact ih h hy
 
-/-- An entry whose op a narrowed signature lists at an aborting kind is one the narrowing keeps. -/
-theorem abIn_keeps {s : W2.Sig} {keep : String → Bool} {fin : Bool}
-    (hkey : fin = true → KeyOK (sigOm s keep false)) {x : String × Kind} (hx : x ∈ s.kinds)
-    (hin : abIn (sigOm s keep fin) x.1 = true) :
-    ((!W2.kindAb x.2 || keep x.1) && (!fin || !W2.kindS x.2)) = true := by
-  obtain ⟨y, hy, hyo⟩ := List.any_eq_true.mp hin
-  simp only [Bool.and_eq_true, beq_iff_eq] at hyo
-  simp only [sigOm, List.mem_filter, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at hy
-  have hkp : keep x.1 = true := by
-    rcases hy.2.1 with h | h
-    · rw [hyo.2] at h; cases h
-    · rw [← hyo.1]; exact h
-  cases hf : fin
-  · simp [hkp]
-  · have hk1 := hkey hf
-    have hm1 : x ∈ (sigOm s keep false).kinds := by
-      simp only [sigOm, List.mem_filter]
-      exact ⟨hx, by simp [hkp]⟩
-    have hm2 : y ∈ (sigOm s keep false).kinds := by
-      simp only [sigOm, List.mem_filter]
-      refine ⟨hy.1, ?_⟩
-      rcases hy.2.1 with h | h <;> simp [h]
-    have heq := hk1 _ hm1 _ hm2 hyo.1.symm
-    rcases hy.2.2 with h | h
-    · rw [hf] at h; cases h
-    · simp [hkp, heq, h]
-
 /-- The ops a narrowed signature lists at aborting kinds: the full one's it still lists so. -/
-theorem fixed_om {s : W2.Sig} {keep : String → Bool} {fin : Bool}
-    (hkey : fin = true → KeyOK (sigOm s keep false)) (hao : AbOf (sigOm s keep fin) s) :
+theorem fixed_om {s : W2.Sig} {keep fin : String → Bool} :
     ((sigOm s keep fin).kinds.map (·.1)).filter
         (fun o => ((sigOm s keep fin).kinds.lookup o).any W2.kindAb) =
       (((s.kinds.map (·.1)).filter fun o => (s.kinds.lookup o).any W2.kindAb).filter
         (abIn (sigOm s keep fin))) := by
-  have hl := lookup_any_om hkey hao (Q := W2.kindAb) (fun _ h => h)
+  have hl := lookup_any_om (s := s) (keep := keep) (fin := fin) (Q := W2.kindAb) (fun _ h => h)
   have hk : (sigOm s keep fin).kinds =
-      s.kinds.filter (fun x => (!W2.kindAb x.2 || keep x.1) && (!fin || !W2.kindS x.2)) := rfl
+      s.kinds.filter (fun x => (!W2.kindAb x.2 || keep x.1) && !fin x.1) := rfl
   simp only [hl]
   rw [List.filter_filter, List.filter_map, List.filter_map, hk, List.filter_filter]
   congr 1
@@ -288,7 +222,11 @@ theorem fixed_om {s : W2.Sig} {keep : String → Bool} {fin : Bool}
   simp only [Function.comp]
   cases hin : abIn (sigOm s keep fin) x.1
   · simp
-  · simp [abIn_keeps hkey hx hin]
+  · obtain ⟨y, hy, hyo⟩ := List.any_eq_true.mp hin
+    simp only [Bool.and_eq_true, beq_iff_eq] at hyo
+    obtain ⟨h1, h2⟩ := sigOm_abKey hy hyo.2
+    rw [hyo.1] at h1 h2
+    simp [h1, h2]
 
 /-- What leaving ops out keeps of a pair's escapes through capability `j`: those by ops the
 narrowed signature still lists at aborting kinds. -/
@@ -303,12 +241,12 @@ theorem escOpsOf_om {e : Check.Eff} {sigs sigs' : List W2.Sig} {j : Nat}
   · have hj' : j < sigs'.length := by omega
     have hs := List.getElem?_eq_getElem hj
     have hs' := List.getElem?_eq_getElem hj'
-    obtain ⟨⟨keep, fin, hk, hkey⟩, hao⟩ := hn _ _ hs hs'
+    obtain ⟨⟨keep, fin, hk, -⟩, -⟩ := hn _ _ hs hs'
     have hab : ∀ o, abAt sigs' j o = abIn sigs'[j] o := by intro o; simp [abAt, hs']
     cases c with
     | fixed =>
       simp only [HoldsIdx, hs, hs', Option.any_some, Option.map_some, Option.getD_some]
-      have hfx := fixed_om (s := sigs[j]) hkey (by rw [← hk]; exact hao)
+      have hfx := fixed_om (s := sigs[j]) (keep := keep) (fin := fin)
       rw [← hk] at hfx
       cases hab' : sigs'[j].ab
       · have hnil : (sigs'[j].kinds.map (·.1)).filter
@@ -343,7 +281,7 @@ theorem escOpsOf_om {e : Check.Eff} {sigs sigs' : List W2.Sig} {j : Nat}
         by_cases hij : i = j
         · subst hij
           simp only [beq_self_eq_true, Bool.true_and]
-          have := lookup_any_om (s := sigs[i]) (op := op) hkey (by rw [← hk]; exact hao)
+          have := lookup_any_om (s := sigs[i]) (keep := keep) (fin := fin) (op := op)
             (Q := fun ks => W2.kindAb ks && Check.kindWithout ks Check.ONLY_A == some k)
             (fun ks h => by simp only [Bool.and_eq_true] at h; exact h.1)
           rw [← hk] at this
@@ -406,9 +344,6 @@ theorem certEntry_om {h : HandlerDecl} {hi : HandlerIface} {sigs sigs' : List W2
 
 /-! ## What clauses and `finally` consult, served at the narrowed signatures -/
 
-/-- A kind a suspending kind conforms to suspends. -/
-theorem kindLe_s {a b : Kind} (h : W2.kindLe a b = true) (hb : W2.kindS b = true) : W2.kindS a = true := by
-  cases a <;> cases b <;> revert h hb <;> decide
 
 /-- What a clause or `finally` consults of the handler's capabilities, narrowed signatures serve
 at the aborting kinds the full ones do. -/
@@ -431,14 +366,14 @@ theorem h_useOK {p : Program} {C : W2.Cert} {h : HandlerDecl} {hi : HandlerIface
     (body_consulted hh hb u hu hbu j cp hcp hname) ks hl hab
 
 /-- What a clause or `finally` S-uses of the handler's capabilities, narrowed signatures serve as
-the full ones where the facts suspend through them. -/
+the full ones where the facts pause through it. -/
 theorem h_suseOK {h : HandlerDecl} {sm : Summary} {hi : HandlerIface} {K : List (Check.Inst × Summary)}
     {N : String → Nat → List String} {full sigs : List W2.Sig}
     (hnd : (h.caps.map (·.name)).Nodup) (hnar : NarrowOK N h.name hi sigs full)
     (hle : SigsLe full sm.bounds)
     {bound : List String} {e : Expr} (hscov : SBodyCov K h sm hi bound e) :
     ∀ u ∈ suses e, u.1 ∉ bound →
-      SUseOK (suspK K) (W2.capsCtx h.caps sigs) (W2.capsCtx h.caps full) u := by
+      SUseOK (pausesK K) (W2.capsCtx h.caps sigs) (W2.capsCtx h.caps full) u := by
   intro u hu hb s s' hB hB'
   obtain ⟨e, hBe, hse⟩ := capSig_some hB
   obtain ⟨j, cp, s1, hcp, hs, hname, he⟩ := capsCtx_find hBe
@@ -452,28 +387,9 @@ theorem h_suseOK {h : HandlerDecl} {sm : Summary} {hi : HandlerIface} {K : List 
   have hjb : j < sm.bounds.length := by rw [← hle.1]; exact hjs
   have hle' := hle.2 j s sm.bounds[j] hs (List.getElem?_eq_getElem hjb)
   have hc := hscov u hu hb j cp sm.bounds[j] hcp hname (List.getElem?_eq_getElem hjb)
-  obtain ⟨x, sk⟩ := u
-  rcases hkl with hkl | hsa
-  · cases sk with
-    | op o => exact fun k hl hS hA => hkl o k hl hS hA
-    | call => exact hkl
-    | with_ hn i => exact fun _ => hkl
-  · cases sk with
-    | op o =>
-      intro k hl hS _
-      obtain ⟨kw, hkw, hlk⟩ := hle'.2.1 o k hl
-      have := hc (by simp [hkw, kindLe_s hlk hS])
-      rw [hsa] at this; cases this
-    | call =>
-      show KeepsLin sigs[j] s
-      intro op k hl hks _
-      obtain ⟨kw, hkw, hlk⟩ := hle'.2.1 op k hl
-      have := hc op (by simp [hkw, kindLe_s hlk hks])
-      rw [hsa] at this; cases this
-    | with_ hn i =>
-      intro hns
-      have := hc.1 hns
-      rw [hsa] at this; cases this
+  intro o k hns hl hS hA
+  obtain ⟨kw, hkw, hlk⟩ := hle'.2.1 o k hl
+  exact hkl o k (hc.1 o hns (by simp [hkw, kindLe_s hlk hS])) hl hS hA
 
 /-! ## A pair at narrowed signatures checks -/
 
@@ -637,7 +553,7 @@ theorem clausePre_noCaps (p : Program) (h : HandlerDecl) (cl : Clause) (od : OpD
 
 section
 variable {p : Program} {C : W2.Cert} {N : String → Nat → List String} {U : W2.Sig → Prop}
-  {NS : String → Nat → Bool}
+  {NS : SK → String → Prop}
 
 /-- **A certificate pair at narrowed signatures** checks, from the pair at the full ones with the
 same data but for its escapes by ops the narrowed signatures no longer list, when what its
@@ -645,7 +561,7 @@ clauses and `finally` consult and S-use of the handler's capabilities is served 
 2483: both pairs without loan pairs or modes, the same op results, so their contexts are
 `capsCtxE`'s, instances where there is handler state). -/
 theorem certOk_om (_hfr : DeclW3 p)
-    (hesc : ∀ hn sigs, EscAb C hn sigs) (hP : PairOm C N NS U)
+    (hesc : ∀ hn sigs, EscAb C hn sigs) (hP : PairOm p C N NS U)
     (hH : ∀ h ∈ p.handlers, U (W2.handlerSig p h)) (hHF : ∀ h ∈ p.handlers, U (W2.finSig p h))
     {ce0 ce : W2.HCert} {h : HandlerDecl} (hf : findHandler p ce0.handler = some h)
     (hnd : (h.caps.map (·.name)).Nodup) (hh : ce.handler = ce0.handler) (hw : ce.wty = ce0.wty)
@@ -950,42 +866,41 @@ theorem finSig_lookup {p : Program} {h : HandlerDecl}
     rw [lookup_filter_same (k := ks) (fun x hx hxo => handlerSig_same hops hx hm hxo), hl]
     cases hS : W2.kindS ks <;> simp [hS, Option.filter]
 
-theorem finSig_abOf {p : Program} {h : HandlerDecl}
+
+/-- `finally`'s own capability: its handler's signature without the ops it lets suspend. -/
+theorem finSig_eq_sigOm {p : Program} {h : HandlerDecl}
     (hops : ∀ od ∈ W2.effOps p h.effect, (h.clauses.find? (·.op == od.name)).isSome = true) :
-    AbOf (W2.finSig p h) (W2.handlerSig p h) := by
-  intro o ks hl _
-  rw [finSig_lookup hops] at hl
-  cases hh : (W2.handlerSig p h).kinds.lookup o with
-  | none => rw [hh] at hl; cases hl
+    W2.finSig p h = sigOm (W2.handlerSig p h) (fun _ => true)
+      (fun o => ((W2.handlerSig p h).kinds.lookup o).any W2.kindS) := by
+  unfold W2.finSig sigOm
+  refine congrArg (W2.Sig.mk _) (List.filter_congr fun x hx => ?_)
+  cases hl : (W2.handlerSig p h).kinds.lookup x.1 with
+  | none => exact absurd hl (lookup_ne_none (k := x.2) hx)
   | some k =>
-    rw [hh] at hl
-    simp only [Option.filter_some] at hl
-    split at hl
-    · exact hl
-    · cases hl
+    have : k = x.2 := handlerSig_same hops (W2.lookup_mem hl) hx rfl
+    simp [hl, this]
 
 /-- **`finally` at `finSig`** (`FinConv`): what it S-uses of its own capability (`FinOwn`) gives no
-S edge to it: it performs no suspending op of it, calls nothing with it while it has one, and
-supplies it to `with`s that do not suspend through it, so consult no suspending op of it
-(`consulted_susp`); leaving out the suspending ops changes nothing but the escapes by them
+S edge to it: it performs no suspending op of it, calls nothing that pauses through it, and
+supplies it to `with`s that do not either, so consult no suspending op of it
+(`callLists_pauses`, `consulted_susp`); leaving out the suspending ops changes nothing but the escapes by them
 (decision 2483: a handler without fields, its pair without loan pairs or modes; the own
 capability an instance where there is handler state). -/
 theorem finConv_of {p : Program} {C : W2.Cert} {U : W2.Sig → Prop} {K : List (Check.Inst × Summary)}
     {h : HandlerDecl} {fb : Expr} {sigs : List W2.Sig}
-    (hesc : ∀ hn sigs, EscAb C hn sigs) (hP : PairOm C (consultN p C) (suspK K) U)
+    (hesc : ∀ hn sigs, EscAb C hn sigs) (hP : PairOm p C (consultN p C) (pausesK K) U)
     (hH : ∀ h ∈ p.handlers, U (W2.handlerSig p h))
     (hHF : U (W2.finSig p h)) (hU : ∀ sg ∈ sigs, U sg)
     (hops : ∀ od ∈ W2.effOps p h.effect, (h.clauses.find? (·.op == od.name)).isSome = true)
-    (hcov : HandlerCovers p K)
+    (hcov : HandlerCovers p K) (hF : FnNarrow p C K)
     (hkn : ∀ h ∈ p.handlers, ∃ sm hi, K.lookup (.handler h.name) = some sm ∧ sm.handler = some hi ∧
       sm.bounds.length = h.caps.length)
     (hown : FinOwn p K h fb) (hfl : h.fields = [])
     (hLM : ((W2.findCert C h.name sigs).map (·.loans)).getD [] = [] ∧
       ((W2.findCert C h.name sigs).map (·.modes)).getD [] = []) : FinConv p C h fb sigs := by
   intro o ho
-  have hab := finSig_abOf hops
-  have hkey : KeyOK (sigOm (W2.handlerSig p h) (fun _ => true) false) := by
-    rw [sigOm_true]; exact fun x hx y hy hxy => handlerSig_same hops hx hy hxy
+  have hfo : FinOK (W2.handlerSig p h) fun o => ((W2.handlerSig p h).kinds.lookup o).any W2.kindS :=
+    fun o k hl hs => .inl (by simpa [hl] using hs)
   have hpre : BOm ((h.finallyCap.map fun c => (c, finOwnE p h
         ((W2.findCert C h.name sigs).map (·.results)) (W2.finSig p h))).toList ++
       [("self", W2.Entry.other)])
@@ -998,15 +913,10 @@ theorem finConv_of {p : Program} {C : W2.Cert} {U : W2.Sig → Prop} {K : List (
       simp only [Option.map_some, Option.toList_some, List.singleton_append]
       unfold finOwnE
       split
-      · refine ⟨rfl, .inr (.inl ⟨_, fun _ => true, true, rfl, ?_, ?_, fun _ => hkey⟩), rfl,
-          .inr (.inr ⟨rfl, rfl⟩), trivial⟩
-        · rw [finSig_eq_sigOm]
-        · show AbOf (sigOm (W2.handlerSig p h) (fun _ => true) true) (W2.handlerSig p h)
-          rw [← finSig_eq_sigOm]; exact hab
-      · refine ⟨rfl, .inl ⟨W2.handlerSig p h, fun _ => true, true, rfl, ?_, ?_, fun _ => hkey⟩, rfl,
-          .inr (.inr ⟨rfl, rfl⟩), trivial⟩
-        · rw [finSig_eq_sigOm]
-        · rw [← finSig_eq_sigOm]; exact hab
+      · exact ⟨rfl, .inr (.inl ⟨_, fun _ => true, _, rfl, by rw [finSig_eq_sigOm hops],
+          sigOm_abOf _ _ _, hfo⟩), rfl, .inr (.inr ⟨rfl, rfl⟩), trivial⟩
+      · exact ⟨rfl, .inl ⟨W2.handlerSig p h, fun _ => true, _, rfl, by rw [finSig_eq_sigOm hops],
+          sigOm_abOf _ _ _, hfo⟩, rfl, .inr (.inr ⟨rfl, rfl⟩), trivial⟩
   have hB : BOm (W2.finCtxW p C h sigs) (finCtxH p C h sigs) := by
     rw [finCtxW_split hfl hLM]; unfold finCtxH; rw [W2.selfE_eq hfl]
     exact BOm.append hpre (BOm.capsCtxE p h.caps sigs sigs rfl fun j s s' h1 h2 => by
@@ -1039,11 +949,14 @@ theorem finConv_of {p : Program} {C : W2.Cert} {U : W2.Sig → Prop} {K : List (
         · exfalso
           obtain ⟨x, oo⟩ := u
           rcases uses_split fb hu with hd | ⟨hn', j', hs, hc'⟩
-          · rcases uses_suses_op fb hd with hm | hm
-            · have := hos _ hm rfl
-              simp only [OwnSUse, hl, Option.any_some, hS] at this
+          · rcases uses_suses_op fb hd with hm | ⟨f, i, hm, hli⟩
+            · have := (hos _ hm rfl).1 oo rfl
+              simp only [hl, Option.any_some, hS] at this
               cases this
-            · exact absurd (hos _ hm rfl oo ks hl) (by simp [hS])
+            · obtain ⟨h1, h2⟩ := hos _ hm rfl
+              have := h1 oo (callLists_pauses hF hli h2 (by simp [hl, hS]))
+              simp only [hl, Option.any_some, hS] at this
+              cases this
           · obtain ⟨hsk, hconf⟩ := hos _ hs rfl
             have hcons := mem_consultN.mp hc'
             obtain ⟨h', hh', hn'e, hj'⟩ := consulted_handler hcons
@@ -1051,35 +964,24 @@ theorem finConv_of {p : Program} {C : W2.Cert} {U : W2.Sig → Prop} {K : List (
             rw [hn'e] at hsm'
             have hj'' : j' < sm'.bounds.length := by rw [hl']; exact hj'
             have hbd := List.getElem?_eq_getElem hj''
-            have hsus := hconf sm' hsm' _ hbd oo (by simp [hl, hS])
-            have := consulted_susp hcov hkn hcons sm' hi' hsm' hhi' _ hbd hsus
-            simp [suspK, hsm', hhi', this] at hsk
+            have hsus := hconf _ (Option.bind_eq_some_iff.mpr ⟨sm', hsm', hbd⟩) oo (by simp [hl, hS])
+            have := hsk oo ⟨sm', hi', hsm', hhi',
+              consulted_susp hcov hF hkn hcons sm' hi' hsm' hhi' _ hbd hsus⟩
+            simp only [hl, Option.any_some, hS] at this
+            cases this
       · have e := hsame u.1 hc
         rw [e, h1] at h2; cases h2; exact hl)
     (fun u hu _ s s' h1 h2 => by
       by_cases hc : h.finallyCap = some u.1
       · rw [hfindH _ hc] at h1; cases h1
         rw [hfindF _ hc] at h2; cases h2
-        have hos := hown u.1 hc u hu rfl
-        obtain ⟨x, sk⟩ := u
-        cases sk with
-        | op o =>
-          intro k hl hS _
-          simp only [OwnSUse, hl, Option.any_some, hS] at hos
-          cases hos
-        | call =>
-          intro op k hl hS _
-          exact absurd (hos op k hl) (by simp [hS])
-        | with_ hn j =>
-          intro hns
-          rw [hos.1] at hns; cases hns
+        intro o k hns hl hS _
+        have := (hown u.1 hc u hu rfl).1 o hns
+        simp only [hl, Option.any_some, hS] at this
+        cases this
       · have e := hsame u.1 hc
         rw [e, h1] at h2; cases h2
-        obtain ⟨x, sk⟩ := u
-        cases sk with
-        | op o => exact fun _ hl _ _ => hl
-        | call => exact KeepsLin.refl s
-        | with_ hn j => exact fun _ => KeepsLin.refl s)
+        exact fun _ _ _ hl _ _ => hl)
     (fun x s' hx => by
       rw [List.nil_append, finCtxW_split hfl hLM, find_append] at hx
       split at hx

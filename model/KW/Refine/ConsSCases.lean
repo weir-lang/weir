@@ -407,10 +407,10 @@ theorem scovK_onAbort (hCB : CtlB p n) (hB : SCovB p K n) (hE : SCovE p K n) :
     -- The guard runs on `x`'s abort paths: its S edges join `x`'s (its A edges are cleared).
     have h : SCov p K (binds s.ctx) (suses x ++ suses g)
         (i.eff.join { gi.eff with aborts := [], whyA := [] }) :=
-      hcx'.join (SCov.mono (e := gi.eff) (fun _ _ hh => hh) hcg)
+      hcx'.join (SCov.mono (e := gi.eff) ⟨fun _ _ hh => hh, fun _ hh => hh⟩ hcg)
     simp only [suses]
     refine SCov.mono ?_ h
-    exact fun _ _ hh => hh
+    exact ⟨fun _ _ hh => hh, fun _ hh => hh⟩
 
 set_option maxHeartbeats 4000000 in
 theorem scovK_abort (hE : SCovE p K n) :

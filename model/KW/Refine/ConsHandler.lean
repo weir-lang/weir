@@ -41,15 +41,16 @@ theorem handler_fin (h : HandlerDecl) (b : Check.UnitBounds) (s : St) :
 section
 variable {p : Program} {K : List (Check.Inst × Summary)}
 
-/-- `SCovC` reads only a capability's signature and level. -/
+/-- `SCovC` reads only a capability's signature, level and uid. -/
 theorem SCovC.congr {ci ci' : CapInfo} {u : SK} {e : Eff}
-    (hs : ci'.sig = ci.sig) (hl : ci'.level = ci.level) (h : SCovC p K ci u e) : SCovC p K ci' u e := by
-  cases u <;> simp only [SCovC, hs, hl] at h ⊢ <;> exact h
+    (hs : ci'.sig = ci.sig) (hl : ci'.level = ci.level) (hu : ci'.uid = ci.uid) (h : SCovC p K ci u e) :
+    SCovC p K ci' u e := by
+  simpa only [SCovC, PauseBy, hs, hl, hu] using h
 
 /-- Removing the edges to another level keeps an S covering. -/
 theorem SCovC.without {ci : CapInfo} {u : SK} {e : Eff} {l : Int}
     (hne : ci.level ≠ l) (hc : SCovC p K ci u e) : SCovC p K ci u (e.withoutLevel l) :=
-  hc.mono_at fun h => suspWhy_withoutLevel hne h
+  hc.mono_at fun _ h => h.without hne
 
 end
 
@@ -58,6 +59,19 @@ theorem export_fixedS {e : Eff} {uids : List Nat} {own j : Nat}
     Cause.fixed ∈ (e.rename (exportRen uids own)).suspWhy (· == (j : Int)) :=
   rename_suspWhy (level_of_suspWhy hc) (siteEff_outer j) rfl
     (uniq_mem.mpr (List.mem_map.mpr ⟨_, hc, rfl⟩))
+
+/-- Published facts name an op by its capability's index (`exportFacts`). -/
+theorem export_pauses {e : Eff} {uids : List Nat} {own j u : Nat} {o : String} (hnd : uids.Nodup)
+    (hown : own ∉ uids) (hj : uids[j]? = some u) (h : (u, o) ∈ e.pauses) :
+    (j, o) ∈ (e.rename (exportRen uids own)).canon.pauses := by
+  have hne : (u == own) = false := by
+    simp only [beq_eq_false_iff_ne, ne_eq]
+    exact fun h => hown (h ▸ List.mem_of_getElem? hj)
+  have h1 := rename_pauses (r := exportRen uids own) (v := j) h (by
+    simp only [exportRen, hne, Bool.false_eq_true, ite_false]
+    exact cert_idxOf hnd hj)
+  unfold Check.Eff.canon
+  exact List.mem_mergeSort.mpr h1
 
 theorem suspAt_of {hi : HandlerIface} {j : Nat}
     (h : Cause.fixed ∈ hi.facts.esc.suspWhy (· == (j : Int)) ∨
@@ -72,24 +86,16 @@ theorem key_of_any {l : List (String × Kind)} {o : String} {f : Kind → Bool}
   | none => rw [hl] at h; cases h
   | some k => exact List.mem_map.mpr ⟨_, W2.lookup_mem hl, rfl⟩
 
-/-- An S covering by an effect whose `fixed` S causes at `j` the facts publish at index `j`, of
-a capability at bound `bd` listing only its effect's ops. -/
+/-- An S covering by an effect whose pauses through `ci` the facts publish at index `j`, of a
+capability at bound `bd` listing only its effect's ops. -/
 theorem scovH_of {p : Program} {K : List (Check.Inst × Summary)} {hi : HandlerIface} {j : Nat}
-    {ci : CapInfo} {u : SK} {bd : Bound} {e : Eff} (hsig : ci.sig = bd.sig) (hl : ci.level = (j : Int))
+    {ci : CapInfo} {u : SK} {bd : Bound} {e : Eff} (hsig : ci.sig = bd.sig)
     (hops : ∀ op ∈ bd.sig.kinds.map (·.1), op ∈ (W2.effOps p bd.sig.effect).map (·.name))
-    (hfx : Cause.fixed ∈ e.suspWhy (· == (j : Int)) → suspAt hi j = true)
-    (hc : SCovC p K ci u e) : SCovH K (suspAt hi j) bd u := by
-  cases u with
-  | with_ hn j' =>
-    obtain ⟨h1, h2⟩ := hc
-    rw [hl] at h1
-    rw [hsig] at h2
-    exact ⟨fun hp => hfx (h1 hp), h2.confK hops⟩
-  | call =>
-    intro o ho
-    simp only [SCovC, hl, hsig] at hc
-    exact hfx (hc ⟨o, hops o (key_of_any ho), ho⟩)
-  | op o => simp only [SCovC, SCovH, hl, hsig] at hc ⊢; exact fun hp => hfx (hc hp)
+    (hfx : ∀ o, PauseBy e ci o → pauseAt hi j o = true)
+    (hc : SCovC p K ci u e) : SCovH K (pauseAt hi j) bd u := by
+  obtain ⟨h1, h2⟩ := hc
+  rw [hsig] at h1 h2
+  exact ⟨fun o hp hs => hfx o (h1 o hp hs), h2.confK hops⟩
 
 /-! ## Δ_inst in a clause or `finally` -/
 
@@ -143,9 +149,9 @@ theorem inst_scovC {p : Program} {K : List (Check.Inst × Summary)} {names : Lis
     (hci : inst[j]? = some ci) : SCovC p K ci u.2 e := by
   have hnd' : ((names.zip inst).map (·.1)).Nodup := by
     rw [List.map_fst_zip (by omega)]; exact hnd
-  obtain ⟨ci', hf, h1, h2, -⟩ := hl_find hr hnd' (q := (u.1, ci)) (j := j)
+  obtain ⟨ci', hf, h1, h2, h3⟩ := hl_find hr hnd' (q := (u.1, ci)) (j := j)
     (List.getElem?_zip_eq_some.mpr ⟨hj, hci⟩)
-  exact (hc u hu ci' (by rw [find_skip hA]; exact hf)).congr h1.symm h2.symm
+  exact (hc u hu ci' (by rw [find_skip hA]; exact hf)).congr h1.symm h2.symm h3.symm
 
 /-- An action whose returned values satisfy `P` and that keeps `Keeps`' fields. -/
 theorem wp_of_ret {α} {m : Check.M α} {s : St} {P : α → Prop} {Q : α → St → Prop} (hf : Fr m)
@@ -278,12 +284,14 @@ theorem cov_clause_leaf {p : Program} {K : List (Check.Inst × Summary)} {m : Na
   intro u hu hb j cp ci hj hn hci'
   exact inst_scovC hcaps hnd (by simp [hlen]) hS hu (hA u.1 hb) (by simp [List.getElem?_map, hj, hn]) hci'
 
-/-- An S covering reads only `fixed` S causes at the capability's level, at or above `0`. -/
+/-- An S covering reads only the ops paused through and `fixed` S causes at the capability's level,
+at or above `0`. -/
 theorem SCovC.mono_nonneg {p : Program} {K : List (Check.Inst × Summary)} {ci : CapInfo} {u : SK} {e e' : Eff}
     (h0 : 0 ≤ ci.level)
-    (h : ∀ t x, 0 ≤ t → x ∈ e.suspWhy (· == t) → x ∈ e'.suspWhy (· == t)) (hc : SCovC p K ci u e) :
+    (h : (∀ t x, 0 ≤ t → x ∈ e.suspWhy (· == t) → x ∈ e'.suspWhy (· == t)) ∧
+      ∀ x ∈ e.pauses, x ∈ e'.pauses) (hc : SCovC p K ci u e) :
     SCovC p K ci u e' :=
-  hc.mono_at fun hc' => h _ _ h0 hc'
+  hc.mono_at fun _ hc' => ⟨h.1 _ _ h0 hc'.1, h.2 _ hc'.2⟩
 
 theorem edgesTo_whyS {e : Eff} {pick : Int → Bool} {t : Int} {c : Cause}
     (hp : pick t = true) (h : c ∈ e.suspWhy (· == t)) : c ∈ (e.edgesTo pick).suspWhy (· == t) :=
@@ -295,7 +303,14 @@ theorem esc_whyS {c : Bool} {e b : Eff} {t : Int} {x : Cause} (h0 : 0 ≤ t)
     x ∈ (if c = true then e.join (b.edgesTo fun l => decide (0 ≤ l)) else e).suspWhy (· == t) := by
   cases c
   · simp only [Bool.false_eq_true, ↓reduceIte]; rw [he rfl]; exact hb
-  · exact sle_join_right _ _ t x (edgesTo_whyS (by simpa using h0) hb)
+  · exact (sle_join_right _ _).1 t x (edgesTo_whyS (by simpa using h0) hb)
+
+/-- `esc_whyS` for the ops paused through: `edgesTo` takes them along. -/
+theorem esc_pauses {c : Bool} {e b : Eff} {x : Nat × String} (hb : x ∈ b.pauses) (he : c = false → e = b) :
+    x ∈ (if c = true then e.join (b.edgesTo fun l => decide (0 ≤ l)) else e).pauses := by
+  cases c
+  · simp only [Bool.false_eq_true, ↓reduceIte]; rw [he rfl]; exact hb
+  · exact (sle_join_right _ _).2 x hb
 
 set_option maxHeartbeats 4000000 in
 /-- A walk of `chkClause`'s run: quiet, its effect covers what its body may suspend through of
@@ -425,15 +440,19 @@ theorem cov_clause_walk {p : Program} {K : List (Check.Inst × Summary)} {m : Na
   have sc4 : s4'.ctx.scopes = s2.ctx.scopes := by subst e4; rfl
   clear e4
   apply wpk_bind (fr_chkBlock _ _); intro bi s5 hB k5
-  refine wp_of_ret (P := fun r => ∀ t x, 0 ≤ t → x ∈ bi.eff.suspWhy (· == t) →
-      x ∈ r.eff.suspWhy (· == t)) (by fr_tac)
+  refine wp_of_ret (P := fun r => (∀ t x, 0 ≤ t → x ∈ bi.eff.suspWhy (· == t) →
+      x ∈ r.eff.suspWhy (· == t)) ∧ ∀ x ∈ bi.eff.pauses, x ∈ r.eff.pauses) (by fr_tac)
     (by
       repeat' first
         | refine ret_bind fun _ => ?_
-        | exact ret_pure fun t x h0 hx => esc_whyS h0 hx fun hc => by
+        | exact ret_pure ⟨fun t x h0 hx => esc_whyS h0 hx fun hc => by
               cases own with
               | none => rfl
-              | some o => simp only [Option.isSome_some, Bool.and_true] at hc; simp [hc]
+              | some o => simp only [Option.isSome_some, Bool.and_true] at hc; simp [hc],
+            fun x hx => esc_pauses hx fun hc => by
+              cases own with
+              | none => rfl
+              | some o => simp only [Option.isSome_some, Bool.and_true] at hc; simp [hc]⟩
         | refine ret_ite (fun _ => ?_) (fun _ => ?_)
         | dsimp only
         | split)
@@ -587,7 +606,7 @@ theorem cov_clauses {p : Program} {K : List (Check.Inst × Summary)} {m : Nat}
     have hX : SLe r.eff (if (Check.isTailLike cl.kind && !Check.writesResume cl.body) = true then
         { r.eff with aborts := [] } else r.eff) := by
       split
-      · exact fun _ _ h => h
+      · exact ⟨fun _ _ h => h, fun _ h => h⟩
       · exact SLe.refl _
     have hI : Same t s2 ∧ ∀ c ∈ done ++ [cl],
         InstSCov p K h inst (("self" :: c.params.map (·.name)) ++ c.cont.toList) c.body
@@ -618,29 +637,12 @@ theorem fin_own {p : Program} {K : List (Check.Inst × Summary)} {bs : List (Str
     (hS : ∀ x, x ∉ e.suspWhy (· == ci.level)) (hSC : SCov p K bs M e) :
     ∀ u ∈ M, u.1 = c → OwnSUse K (toSig ci.sig) u.2 := by
   intro u hu huc
-  · have h1 := hSC u hu ci (by rw [huc]; exact hf)
-    cases hu2 : u.2 with
-    | op o =>
-      rw [hu2] at h1
-      show (ci.sig.kinds.lookup o).any W2.kindS = false
-      cases hq : (ci.sig.kinds.lookup o).any W2.kindS
-      · rfl
-      · exact absurd (h1 hq) (hS _)
-    | call =>
-      rw [hu2] at h1
-      intro o k hl
-      cases hk : W2.kindS k
-      · rfl
-      · have ha : (ci.sig.kinds.lookup o).any W2.kindS = true := by
-          have hl' : ci.sig.kinds.lookup o = some k := hl
-          simp [hl', hk]
-        exact absurd (h1 ⟨o, hops o (key_of_any ha), ha⟩) (hS _)
-    | with_ hn j =>
-      rw [hu2] at h1
-      refine ⟨?_, h1.2.confK hops⟩
-      cases hq : suspK K hn j
-      · rfl
-      · exact absurd (h1.1 hq) (hS _)
+  have h1 := hSC u hu ci (by rw [huc]; exact hf)
+  refine ⟨fun o ho => ?_, h1.2.confK hops⟩
+  show (ci.sig.kinds.lookup o).any W2.kindS = false
+  cases hq : (ci.sig.kinds.lookup o).any W2.kindS
+  · rfl
+  · exact absurd (h1.1 o ho hq).1 (hS _)
 
 set_option maxHeartbeats 1000000 in
 /-- `finally` in its body instance: what it may suspend through of Δ_inst is covered by the
@@ -971,6 +973,7 @@ theorem handler_cov {p : Program} {K : List (Check.Inst × Summary)}
           have e7 : s7 = _ := (congrArg Prod.snd h7).symm
           rw [run_newLocal] at e7
           have e8 : s8 = _ := (congrArg Prod.snd h8).symm
+          have eu : uid = s7.nextUid := (congrArg Prod.fst h8).symm
           have hl11 : s12.ctx.level = h.caps.length := by
             rw [hs11.ctx, hs10.ctx, hs9.ctx, e8]; show s7.ctx.level = _
             rw [e7]; show s6.ctx.level = _
@@ -982,6 +985,10 @@ theorem handler_cov {p : Program} {K : List (Check.Inst × Summary)}
             ({ s with ctx := {}, flow := {}, aborted := [], handed := [] } : St)
           unfold QS at hb1; rw [hr] at hb1
           obtain ⟨hcapsR, -, -⟩ := hb1 q01
+          have hu := bindCaps_uids h.caps (b.caps.map (·.sig))
+            ({ s with ctx := {}, flow := {}, aborted := [], handed := [] } : St)
+          unfold WP at hu; rw [hr] at hu
+          obtain ⟨hu1, hu2⟩ := hu
           have hcaps : UnitF2 CapRel (h.caps.zip (b.caps.map (·.sig))) scope0 := by
             simpa using fin_f2_rev hcapsR
           obtain ⟨cis, hsc, hcisl, hcis⟩ := capRel_shape hcaps
@@ -1010,6 +1017,22 @@ theorem handler_cov {p : Program} {K : List (Check.Inst × Summary)}
             have hjb : j < b.caps.length := by simp at hjl; omega
             simp only [List.getElem?_eq_getElem hjb, Option.map_some, Option.getD_some]
             rw [hq0]; simp
+          -- the uids: Δ_inst's fresh and consecutive, the own instance's later
+          have hcu : scope0.map capUid = cis.map (·.uid) := by
+            rw [hsc, List.map_map]
+            have e : (capUid ∘ fun x : String × CapInfo => (x.1, Binding.cap x.2)) = (fun x : CapInfo => x.uid) ∘ Prod.snd := rfl
+            rw [e, ← List.map_map, List.map_snd_zip (by rw [hcl']; exact Nat.le_refl _)]
+          have huidN : inst.map (·.uid) = List.range' s.nextUid h.caps.length := by
+            rw [hinstE, hRelevel_uid, ← hcu, hu1, hzl]
+          have hundI : (inst.map (·.uid)).Nodup := by rw [huidN]; exact List.nodup_range'
+          have huown : uid ∉ inst.map (·.uid) := by
+            have := hk7.uid; have := hk6.uid; have := hs5.keeps.uid; have := hs4.keeps.uid
+            have := hk3.uid; have := hk2.uid
+            rw [hzl] at hu2
+            have e1 : s1.nextUid = s.nextUid + h.caps.length := hu2
+            rw [huidN]; intro hmem
+            have := List.mem_range'_1.mp hmem
+            omega
           have hed' : Check.effectDecl p h.effect = some ed := by rw [← hp]; exact hed
           have hisig : toSig info.sig = W2.handlerSig p h := by
             have r3 := wa_qs_handlerSig (h := h) (ed := ed) (inst := inst) hm3
@@ -1097,16 +1120,24 @@ theorem handler_cov {p : Program} {K : List (Check.Inst × Summary)}
           refine ⟨fun cl hcl u hu hb j cp bd hjc hn hbd => ?_,
             fun fb hfb => ⟨fun u hu hb j cp bd hjc hn hbd => ?_, fun c hfc => ?_⟩⟩
           · obtain ⟨ci, hci', hl, hsig⟩ := hj j bd hbd (List.getElem?_eq_some_iff.mp hjc).1
-            refine scovH_of hsig hl (hbops j cp bd hjc hbd) (fun hc => suspAt_of (.inl ?_))
+            refine scovH_of hsig (hbops j cp bd hjc hbd) (fun o hc => ?_)
               (hclAt cl hcl u hu hb j cp ci hjc hn hci')
-            rw [hF, exportFacts_esc, hfacts]; exact mem_suspWhy_canon.mpr (export_fixedS hc)
+            have he : hiF.facts.esc = (atWith.rename (exportRen (inst.map (·.uid)) uid)).canon := by
+              rw [hF, exportFacts_esc, hfacts]
+            refine Bool.and_eq_true_iff.mpr ⟨suspAt_of (.inl ?_), Bool.or_eq_true_iff.mpr (.inl
+              (List.contains_iff_mem.mpr ?_))⟩
+            · rw [he]; exact mem_suspWhy_canon.mpr (export_fixedS (hl ▸ hc.1))
+            · rw [he]; exact export_pauses hundI huown (by simp [hci']) hc.2
           · obtain ⟨ci, hci', hl, hsig⟩ := hj j bd hbd (List.getElem?_eq_some_iff.mp hjc).1
             obtain ⟨fe, hfe, hcf, -⟩ := hfinF fb hfb
             have hfin2 : hiF.facts.fin.getD {} = (fe.rename (exportRen (inst.map (·.uid)) uid)).canon := by
               rw [hF, exportFacts_fin, hfe]; rfl
-            refine scovH_of hsig hl (hbops j cp bd hjc hbd) (fun hc => suspAt_of (.inr ?_))
+            refine scovH_of hsig (hbops j cp bd hjc hbd) (fun o hc => ?_)
               (hcf u hu hb j cp ci hjc hn hci')
-            rw [hfin2]; exact mem_suspWhy_canon.mpr (export_fixedS hc)
+            refine Bool.and_eq_true_iff.mpr ⟨suspAt_of (.inr ?_), Bool.or_eq_true_iff.mpr (.inr
+              (List.contains_iff_mem.mpr ?_))⟩
+            · rw [hfin2]; exact mem_suspWhy_canon.mpr (export_fixedS (hl ▸ hc.1))
+            · rw [hfin2]; exact export_pauses hundI huown (by simp [hci']) hc.2
           · obtain ⟨fe, -, -, hown'⟩ := hfinF fb hfb
             rw [← hisig]
             exact hown' c hfc

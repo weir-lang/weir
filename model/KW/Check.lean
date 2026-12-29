@@ -1748,13 +1748,15 @@ def Eff.edgesWhy (e : Eff) (w : Edges) : Fact :=
   uniq ((if w.a then e.abortsWhy fun _ => true else []) ++ (if w.s then e.suspWhy fun _ => true else []))
 
 /-- Only the edges of this effect to the levels `pick` selects, with their causes and no sites
-(`edges_to`); each S edge is a scheduling point by its causes (`Eff::suspend`). -/
+(`edges_to`); each S edge is a scheduling point by its causes (`Eff::suspend`). The ops it pauses
+through come along (weir reads them off the clauses themselves, which a handler's facts join). -/
 def Eff.edgesTo (e : Eff) (pick : Int → Bool) : Eff :=
   let as := (e.aborts.filter (pick ·.1)).map fun (l, _) => (l, (none : Option Nat))
   let ss := (e.susp.filter (pick ·.1)).map fun (l, _) => (l, (none : Option Nat))
   { aborts := as, susp := ss,
     whyA := as.map fun (l, _) => (l, held (factAt e.whyA l)),
     whyS := ss.map fun (l, _) => (l, held (factAt e.whyS l)),
+    pauses := e.pauses,
     sched := !ss.isEmpty, whySched := uniq (ss.flatMap fun (l, _) => held (factAt e.whyS l)) }
 
 def minOpt (xs : List (Option Nat)) : Option Nat :=

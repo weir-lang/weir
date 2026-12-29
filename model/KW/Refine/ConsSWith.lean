@@ -2,8 +2,9 @@
 The S covering lemma's `with` case, read off a quiet run's trace (`WithTr`): the body's S-uses of
 outer capabilities are covered by its effect past the `with` (`withoutLevel` cuts only the
 `with`'s own level; theirs are below it), and a capability the `with` supplies at Δ_inst index
-`j` whose handler's known facts suspend through `j` for a `fixed` cause (`suspK`) by the escapes
-or `finally` edge the facts give it at that capability's level (`siteEff` keeps a `fixed` cause);
+`j`, for each op the handler's known facts pause through at `j` (`pausesK`), by the escapes or
+`finally` edge the facts give it at that capability's level (`siteEff` keeps a `fixed` cause and
+the op);
 the capability supplied is of the effect of the handler's bound there, which serves suspending
 what it serves suspending (`matchCapParams`, R-Bound: `ConfW`).
 -/
@@ -69,20 +70,15 @@ theorem siteEff_susp {w : Check.WithSite} {e : Eff} {j : Nat} {ci : CapInfo}
   exact rename_suspWhy (level_of_suspWhy h0) (siteEff_outer j) (siteEff_level hci)
     (mem_siteFact h0 (by simp))
 
-/-- The facts a `with` reads suspend through index `j` wherever the known summary's do. -/
-theorem suspK_hi {s : St} {K : List (Check.Inst × Summary)} {h : HandlerDecl} (hk : s.known = K)
-    {j : Nat} (hs : suspK K h.name j = true) : suspAt (with_hi s h) j = true := by
-  unfold suspK at hs
-  unfold with_hi with_ifaceOf
-  rw [hk]
-  cases hl : K.lookup (.handler h.name) with
-  | none => simp [hl] at hs
-  | some sm =>
-    simp only [hl] at hs
-    simp only [Option.isSome_some, ite_true, Option.getD_some]
-    cases hh : sm.handler with
-    | none => simp [hh] at hs
-    | some hi => simp only [hh] at hs; simpa using hs
+/-- An op the facts pause through at index `j` is one the site pauses through of the capability
+supplied there. -/
+theorem siteEff_pauses {w : Check.WithSite} {e : Eff} {j : Nat} {ci : CapInfo} {o : String}
+    (hci : w.inst[j]? = some ci) (h0 : (j, o) ∈ e.pauses) :
+    (ci.uid, o) ∈ (Check.siteEff w e).pauses := by
+  unfold Check.siteEff
+  rw [siteEscapes_pauses]
+  unfold Check.siteRen
+  exact rename_pauses h0 (by simp [Check.WithSite.cap, hci])
 
 section
 variable {p : Program} {K : List (Check.Inst × Summary)}
@@ -166,15 +162,14 @@ theorem scovK_with (hP : CovP p K) (n : Nat) (hCA : ∀ m ≤ n, CtlA p m) (hA :
   have hhm : tr.h ∈ p.handlers := by rw [← hw.prog]; exact List.mem_of_find?_eq_some tr.hdecl
   refine SCov.append (SCov.append ?_ ?_) ?_
   · -- the arguments' S-uses, covered by their effect
-    refine hsA.mono fun t x h => ?_
-    exact sle_joinHere_left _ _ _ _ (sle_join_left _ _ _ _
-      (sle_joinHere_left _ _ _ _ (sle_join_right _ _ _ _ h)))
+    exact hsA.mono ((sle_join_right _ _).trans ((sle_joinHere_left _ _).trans
+      ((sle_join_left _ _).trans (sle_joinHere_left _ _))))
   · intro u hu ci hci
     have hlt' := hlt _ ci hci
-    refine SCovC.mono_at (fun h1 => ?_) (hcb' u hu ci hci)
-    have h2 := suspWhy_withoutLevel (l := tr.sY.ctx.level) (by omega) h1
-    exact sle_joinHere_left _ _ _ _ (sle_join_left _ _ _ _
-      (sle_joinHere_left _ _ _ _ (sle_join_left _ _ _ _ h2)))
+    refine SCovC.mono_at (fun o h1 => ?_) (hcb' u hu ci hci)
+    exact PauseBy.mono ((sle_join_left _ _).trans ((sle_joinHere_left _ _).trans
+      ((sle_join_left _ _).trans (sle_joinHere_left _ _))))
+      (h1.without (l := tr.sY.ctx.level) (by omega))
   · intro u hu ci hci
     have hlt' := hlt _ ci hci
     obtain ⟨⟨x, j⟩, hxj, rfl⟩ := List.mem_map.mp hu
@@ -191,10 +186,11 @@ theorem scovK_with (hP : CovP p K) (n : Nat) (hCA : ∀ m ≤ n, CtlA p m) (hA :
         some ci := by
       show tr.core.inst[j]? = some ci
       rw [hcI, ← hci]; exact List.getElem?_eq_getElem hjg
-    refine ⟨fun hsk => ?_, ?_⟩
+    refine ⟨fun o ho _ => ?_, ?_⟩
     rotate_left
     · -- R-Bound: `matchCapParams` and `supplyCheck` against the known bounds
-      intro sm hsm bd hbd
+      intro bd hbd0
+      obtain ⟨sm, hsm, hbd⟩ := boundK_with hbd0
       have hmc := call_qs_matchCapParams (ps := tr.h.caps) (got := tr.inst) (l := l) (s := tr.sR)
         (by rw [hsR]; exact hw.mute)
       unfold QS at hmc; rw [tr.match_.1] at hmc
@@ -226,34 +222,46 @@ theorem scovK_with (hP : CovP p K) (n : Nat) (hCA : ∀ m ≤ n, CtlA p m) (hA :
       exact kindS_of_conforms (fx_conforms hv hbk hk) hks
     have hname' : tr.core.h.name = hn := by rw [hch]; exact hname
     have hhm' : tr.core.h ∈ p.handlers := by rw [hch]; exact hhm
-    have hsa := suspK_hi (h := tr.core.h) hkY (j := j) (by rw [hname']; exact hsk)
-    unfold suspAt at hsa
-    rcases Bool.or_eq_true_iff.mp hsa with h1 | h1
-    · -- an escape's S edge, cut to the levels below the `with`'s
-      have h0 := List.contains_iff_mem.mp h1
-      apply sle_joinHere_right
-      refine suspWhy_filter_lt (by rw [hlvY]; exact hlt') ?_
-      rw [tr.core.escE]
-      exact siteEff_susp hinst h0
-    · -- `finally`'s S edge
-      have h0 := List.contains_iff_mem.mp h1
-      cases hfe : (with_hi tr.sY tr.core.h).facts.fin with
+    obtain ⟨smH, hiH, hsmH, hhiH, hpa⟩ := ho
+    have hhi : with_hi tr.sY tr.core.h = hiH := by
+      rw [with_hi_known (sm := smH) (by rw [hkY, hname']; exact hsmH) hhiH]
+    obtain ⟨hsa, hpo⟩ := Bool.and_eq_true_iff.mp hpa
+    -- `finally`'s facts at the site
+    have hfinS : (Cause.fixed ∈ (hiH.facts.fin.getD {}).suspWhy (· == (j : Int)) →
+          Cause.fixed ∈ tr.core.fin.suspWhy (· == ci.level)) ∧
+        ((j, o) ∈ (hiH.facts.fin.getD {}).pauses → (ci.uid, o) ∈ tr.core.fin.pauses) := by
+      cases hfe : hiH.facts.fin with
       | none =>
-        rw [hfe] at h0
+        refine ⟨fun h0 => ?_, fun h0 => nomatch h0⟩
         have := level_of_suspWhy h0
         simp at this
       | some fe =>
-        rw [hfe] at h0
-        have hfs : (with_hi tr.sY tr.core.h).facts.fin.isSome = true := by rw [hfe]; rfl
-        obtain ⟨sm, hi, hsm, hhi, hhe⟩ := with_hi_fin hfs
+        have hfs : (with_hi tr.sY tr.core.h).facts.fin.isSome = true := by rw [hhi, hfe]; rfl
         have hfb : tr.core.h.finBody.isSome = true :=
-          hP.fin tr.core.h hhm' sm hi (by rw [← hkY]; exact hsm) hhi (by rw [← hhe]; exact hfs)
+          hP.fin tr.core.h hhm' smH hiH (by rw [hname']; exact hsmH) hhiH (by rw [hfe]; rfl)
         rcases tr.core.site_.2 with ⟨-, -, fe', L, hfe', hfin⟩ | ⟨hn', -⟩
-        · rw [hfe] at hfe'; cases hfe'
-          apply sle_joinHere_left; apply sle_join_left; apply sle_joinHere_right
+        · rw [hhi, hfe] at hfe'; cases hfe'
           rw [hfin]
-          exact siteEff_susp hinst h0
+          exact ⟨fun h0 => siteEff_susp hinst h0, fun h0 => siteEff_pauses hinst h0⟩
         · exact absurd ⟨hfs, hfb⟩ hn'
+    have hE : tr.core.esc = _ := tr.core.escE
+    rw [hhi] at hE
+    refine ⟨?_, ?_⟩
+    · unfold suspAt at hsa
+      rcases Bool.or_eq_true_iff.mp hsa with h1 | h1
+      · -- an escape's S edge, cut to the levels below the `with`'s
+        refine (sle_joinHere_right _ _).1 _ _ (suspWhy_filter_lt (by rw [hlvY]; exact hlt') ?_)
+        rw [hE]
+        exact siteEff_susp hinst (List.contains_iff_mem.mp h1)
+      · exact ((sle_joinHere_right _ _).trans ((sle_join_left _ _).trans (sle_joinHere_left _ _))).1 _ _
+          (hfinS.1 (List.contains_iff_mem.mp h1))
+    · rcases Bool.or_eq_true_iff.mp hpo with h1 | h1
+      · refine (sle_joinHere_right _ _).2 _ ?_
+        show (ci.uid, o) ∈ tr.core.esc.pauses
+        rw [hE]
+        exact siteEff_pauses hinst (List.contains_iff_mem.mp h1)
+      · exact ((sle_joinHere_right _ _).trans ((sle_join_left _ _).trans (sle_joinHere_left _ _))).2 _
+          (hfinS.2 (List.contains_iff_mem.mp h1))
   | nil =>
   have hbody := (codeS1_with_nil.mp (by simpa only [codeT] using he)).1
   have hdb := hd
@@ -288,7 +296,7 @@ theorem scovK_with (hP : CovP p K) (n : Nat) (hCA : ∀ m ≤ n, CtlA p m) (hA :
   rw [hb3] at hcb
   have hcb' := hcb.cons_filter
   dsimp only
-  refine SCov.mono (with_value_mono tr (P := SLe) (fun _ _ _ h => h) sle_join_left) ?_
+  refine SCov.mono (with_value_mono tr (P := SLe) SLe.refl sle_join_left) ?_
   have hu : suses (.with_ l c hn cs [] body) =
       (suses body).filter (·.1 != c) ++ cs.zipIdx.map fun x => (x.1, SK.with_ hn x.2) := by
     simp [suses, susesL]
@@ -304,10 +312,10 @@ theorem scovK_with (hP : CovP p K) (n : Nat) (hCA : ∀ m ≤ n, CtlA p m) (hA :
   refine SCov.append ?_ ?_
   · intro u hu ci hci
     have hlt' := hlt _ ci hci
-    refine SCovC.mono_at (fun h1 => ?_) (hcb' u hu ci hci)
-    have h2 := suspWhy_withoutLevel (l := s.ctx.level) (by omega) h1
-    exact sle_joinHere_left _ _ _ _ (sle_join_left _ _ _ _
-      (sle_joinHere_left _ _ _ _ (sle_join_left _ _ _ _ h2)))
+    refine SCovC.mono_at (fun o h1 => ?_) (hcb' u hu ci hci)
+    exact PauseBy.mono ((sle_join_left _ _).trans ((sle_joinHere_left _ _).trans
+      ((sle_join_left _ _).trans (sle_joinHere_left _ _))))
+      (h1.without (l := s.ctx.level) (by omega))
   · intro u hu ci hci
     have hlt' := hlt _ ci hci
     obtain ⟨⟨x, j⟩, hxj, rfl⟩ := List.mem_map.mp hu
@@ -323,10 +331,11 @@ theorem scovK_with (hP : CovP p K) (n : Nat) (hCA : ∀ m ≤ n, CtlA p m) (hA :
     have hinst : (with_site s tr.inst tr.info tr.bi.eff tr.lacks).inst[j]? = some ci := by
       show tr.inst[j]? = some ci
       rw [← hci]; exact List.getElem?_eq_getElem hjg
-    refine ⟨fun hsk => ?_, ?_⟩
+    refine ⟨fun o ho _ => ?_, ?_⟩
     rotate_left
     · -- R-Bound: `matchCapParams` and `supplyCheck` against the known bounds
-      intro sm hsm bd hbd
+      intro bd hbd0
+      obtain ⟨sm, hsm, hbd⟩ := boundK_with hbd0
       have hmc := call_qs_matchCapParams (ps := tr.h.caps) (got := tr.inst) (l := l) (s := tr.sR)
         (by rw [hsR]; exact hw.mute)
       unfold QS at hmc; rw [tr.match_.1] at hmc
@@ -356,34 +365,46 @@ theorem scovK_with (hP : CovP p K) (n : Nat) (hCA : ∀ m ≤ n, CtlA p m) (hA :
           ⟨List.getElem?_zip_eq_some.mpr ⟨hcapj, hinstj⟩, hbd⟩)
       have hv := (hsup hqH).2 _ hm3
       exact kindS_of_conforms (fx_conforms hv hbk hk) hks
-    have hsa := suspK_hi (h := tr.h) hkn (j := j) (by rw [hname]; exact hsk)
-    unfold suspAt at hsa
-    rcases Bool.or_eq_true_iff.mp hsa with h1 | h1
-    · -- an escape's S edge, cut to the levels below the `with`'s
-      have h0 := List.contains_iff_mem.mp h1
-      apply sle_joinHere_right
-      refine suspWhy_filter_lt hlt' ?_
-      rw [tr.escE]
-      exact siteEff_susp hinst h0
-    · -- `finally`'s S edge
-      have h0 := List.contains_iff_mem.mp h1
-      cases hfe : (with_hi s tr.h).facts.fin with
+    obtain ⟨smH, hiH, hsmH, hhiH, hpa⟩ := ho
+    have hhi : with_hi s tr.h = hiH := by
+      rw [with_hi_known (sm := smH) (by rw [hkn, hname]; exact hsmH) hhiH]
+    obtain ⟨hsa, hpo⟩ := Bool.and_eq_true_iff.mp hpa
+    -- `finally`'s facts at the site
+    have hfinS : (Cause.fixed ∈ (hiH.facts.fin.getD {}).suspWhy (· == (j : Int)) →
+          Cause.fixed ∈ tr.fin.suspWhy (· == ci.level)) ∧
+        ((j, o) ∈ (hiH.facts.fin.getD {}).pauses → (ci.uid, o) ∈ tr.fin.pauses) := by
+      cases hfe : hiH.facts.fin with
       | none =>
-        rw [hfe] at h0
+        refine ⟨fun h0 => ?_, fun h0 => nomatch h0⟩
         have := level_of_suspWhy h0
         simp at this
       | some fe =>
-        rw [hfe] at h0
-        have hfs : (with_hi s tr.h).facts.fin.isSome = true := by rw [hfe]; rfl
-        obtain ⟨sm, hi, hsm, hhi, hhe⟩ := with_hi_fin hfs
+        have hfs : (with_hi s tr.h).facts.fin.isSome = true := by rw [hhi, hfe]; rfl
         have hfb : tr.h.finBody.isSome = true :=
-          hP.fin tr.h hhm sm hi (by rw [← hkn]; exact hsm) hhi (by rw [← hhe]; exact hfs)
+          hP.fin tr.h hhm smH hiH (by rw [hname]; exact hsmH) hhiH (by rw [hfe]; rfl)
         rcases tr.site_.2 with ⟨-, -, fe', L, hfe', hfin⟩ | ⟨hn', -⟩
-        · rw [hfe] at hfe'; cases hfe'
-          apply sle_joinHere_left; apply sle_join_left; apply sle_joinHere_right
+        · rw [hhi, hfe] at hfe'; cases hfe'
           rw [hfin]
-          exact siteEff_susp hinst h0
+          exact ⟨fun h0 => siteEff_susp hinst h0, fun h0 => siteEff_pauses hinst h0⟩
         · exact absurd ⟨hfs, hfb⟩ hn'
+    have hE : tr.esc = _ := tr.escE
+    rw [hhi] at hE
+    refine ⟨?_, ?_⟩
+    · unfold suspAt at hsa
+      rcases Bool.or_eq_true_iff.mp hsa with h1 | h1
+      · -- an escape's S edge, cut to the levels below the `with`'s
+        refine (sle_joinHere_right _ _).1 _ _ (suspWhy_filter_lt hlt' ?_)
+        rw [hE]
+        exact siteEff_susp hinst (List.contains_iff_mem.mp h1)
+      · exact ((sle_joinHere_right _ _).trans ((sle_join_left _ _).trans (sle_joinHere_left _ _))).1 _ _
+          (hfinS.1 (List.contains_iff_mem.mp h1))
+    · rcases Bool.or_eq_true_iff.mp hpo with h1 | h1
+      · refine (sle_joinHere_right _ _).2 _ ?_
+        show (ci.uid, o) ∈ tr.esc.pauses
+        rw [hE]
+        exact siteEff_pauses hinst (List.contains_iff_mem.mp h1)
+      · exact ((sle_joinHere_right _ _).trans ((sle_join_left _ _).trans (sle_joinHere_left _ _))).2 _
+          (hfinS.2 (List.contains_iff_mem.mp h1))
 
 end
 
