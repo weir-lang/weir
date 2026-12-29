@@ -3544,6 +3544,10 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-explicit-drop-guard-destroys-what-the-code-gave-anew** ✅ the same, with `destroy`
 
+**R-explicit-drop-guard-before-the-code-gave-anew** ❌ W-Move: A-explicit-drop-guard-destroys-what-the-code-gave-anew with an abort before the assignment too: there the guard finds the value the function destroyed
+
+**A-escape-outer-guard-reads-what-the-inner-pointed-elsewhere** ✅ R-Edge clause 3: an abort that leaves the function runs two guards: the outer one reads the local through the borrow the inner one stored
+
 **A-finally-throws-after-clause-abort** ✅ `handler H[t: Throw] for Try { fallible get() { abort(0) } finally { t.throw("fin") } }` inside `Catch`
 
 **R-forget-guard-discards-what-the-code-gave-anew** ❌ R-Forget: the guard of an `on_abort` discards a value that was gone where the code around it starts, which gives one of a type that `discard` does not take (R-Forget)

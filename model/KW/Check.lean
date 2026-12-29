@@ -1587,6 +1587,48 @@ def freeArms (bound : List String) : List Pat → List Expr → List String
   | _, _ => []
 end
 
+/-- The local a place is rooted at, or `self`, with the generation's cells it goes through. -/
+def placeVars : Place → List String
+  | .var x => [x]
+  | .selfField _ => ["self"]
+  | .deref q | .field q _ => placeVars q
+  | .gen pa q => pa :: placeVars q
+
+mutual
+/-- The locals an expression names from outside it (`freeNames`), without the functions it calls and
+the capabilities it uses. -/
+def freeVars : Expr → List String
+  | .unit _ | .int .. | .bool .. | .str .. | .structLit .. | .coin _ | .queue _ | .arena .. |
+    .tracked .. | .pool .. => []
+  | .read _ p | .borrow _ p | .borrowMut _ p | .pop _ p | .dropEmpty _ p => placeVars p
+  | .let_ _ x _ e b => freeVars e ++ (freeVars b).filter (· != x)
+  | .seq _ e b | .bin _ _ e b | .onAbort _ e b => freeVars e ++ freeVars b
+  | .if_ _ c t e => freeVars c ++ freeVars t ++ freeVars e
+  | .destroy _ x | .discard _ x | .forget _ x | .cancel _ x | .destroyCaps _ _ x => [x]
+  | .assign _ p e => placeVars p ++ freeVars e
+  | .call _ _ _ _ as | .perform _ _ _ as | .variant _ _ _ as | .fieldLit _ _ _ as => freeVarsList as
+  | .with_ _ c _ _ as b => freeVarsList as ++ (freeVars b).filter (· != c)
+  | .abort _ e | .event _ e | .project _ e _ | .new _ _ e => freeVars e
+  | .resume _ k e => freeVars e ++ [k]
+  | .push _ q k => placeVars q ++ [k]
+  | .match_ _ _ x pats bs => freeVars x ++ freeVarsArms pats bs
+  | .activate _ o b => o :: freeVars b
+  | .allocRef _ _ o x | .genNew _ o x | .genLive _ o x => placeVars o ++ freeVars x
+  | .genGet _ pa g => pa :: freeVars g
+  | .genSet _ pa g v => pa :: freeVars g ++ freeVars v
+  | .genFree _ pa o g => pa :: placeVars o ++ freeVars g
+def freeVarsList : List Expr → List String
+  | [] => []
+  | e :: es => freeVars e ++ freeVarsList es
+def freeVarsArms : List Pat → List Expr → List String
+  | p :: ps, b :: bs => (freeVars b).filter (fun y => !p.binders.any (·.1 == y)) ++ freeVarsArms ps bs
+  | _, _ => []
+end
+
+/-- Whether guarded expression `x` names a local its guard `g` names, which it may give anew. -/
+def sharesLocal (x g : Expr) : Bool :=
+  (freeVars x).any (freeVars g).contains
+
 /-- The names guard block `g` only assigns before reading them (`assigned_first`): each whose
 first mention in evaluation order is the target of a whole assignment `x = e` on the block's
 `;` and `let` chains (its statements, and those of blocks nested there as one), `e`
@@ -2197,6 +2239,9 @@ structure GuardFrame where
   later : List String := []
   block : List Nat := []
   keepBlock : Bool := false
+  /-- The guarded expression names a local the guard names (`sharesLocal`): each run says so
+  (`markRun`, weir's `ran`). -/
+  shares : Bool := false
 
 /-- The fields of `*p` a function may write through `&mut` parameter `p` (`Footprint`): field
 paths, each covering the paths it prefixes, or every one. -/
@@ -4370,6 +4415,33 @@ def guardBlockCheck (gi : Info) (g : Expr) : M Unit :=
       errBlamed "R-OnAbort" ((gi.eff.edgeSite ONLY_A).getD g.line) "on_abort aborts"
         [gi.eff.abortsWhy fun _ => true]
 
+/-- The mark a run of the guard with `outer` guards outside it leaves among the diagnostics, which
+alone outlive a `probe`: `heldStart` takes it out. -/
+def runMark (outer : Nat) : String := s!"ran {outer}"
+
+/-- Marks a run of guard `g`, with `outer` guards outside it (`GuardFrame::ran`). -/
+def markRun (g : GuardFrame) (outer : Nat) : M Unit :=
+  if g.shares then err (runMark outer) 0 else pure ()
+
+/-- `first`, a guard's check where it is written, then `rest`, its guarded expression's, which may
+run the guard with `outer` guards outside it. Where they share a local (`shares`), `first`'s
+diagnostics count only if no abort point ran the guard (`check_on_abort`). -/
+def heldStart {α β} (shares : Bool) (outer : Nat) (first : M α) (rest : α → M β) : M β :=
+  if shares then do
+    let before := (← get).diags
+    let a ← first
+    let held := (← get).diags.drop before.length
+    modify fun s => { s with diags := before }
+    let b ← rest a
+    modify fun s =>
+      let (runs, own) := (s.diags.drop before.length).partition (·.rule == runMark outer)
+      { s with diags := before ++ (own ++ if runs.isEmpty then held else []) }
+    return b
+  else first >>= rest
+
+theorem heldStart_apart {α β} (outer : Nat) (first : M α) (rest : α → M β) :
+    heldStart false outer first rest = first >>= rest := rfl
+
 /-- Runs `m` and keeps only its diagnostics: the checker state is as before otherwise. -/
 def probe {α} (m : M α) : M α := do
   let s0 ← get
@@ -4387,6 +4459,7 @@ earlier ones aside (`earlier`). Returns the flow it leaves; the lexical context,
 recorded abort paths are put back, the nodes its run made kept. -/
 def runGuard (blk : Expr → M Info) (g : GuardFrame) (outer : List GuardFrame) (state : Flow) :
     M Flow := do
+  markRun g outer.length
   let s0 ← get
   let c := s0.ctx
   modifyCtx fun c =>
@@ -4432,7 +4505,8 @@ the guarded expression's blocks around the abort point have ended; then the loca
 are gone. With it, each local it ends still owed where it ends it (`ends_owing`): a guarded
 expression's block local where the crossing ends it, before that guard runs, and a local in scope
 (`inScope`) at the path's end, after every crossed guard ran (R-Edge clause 3). A path that leaves
-the code unit is not recorded, so its guard runs keep only their diagnostics (`probe`).
+the code unit is not recorded, so its guard's run keeps only its diagnostics (`probe`), but where it
+crosses another: that one finds what the first left, and the nodes the first made for it.
 `.error none`: a crossed guard names a moved value (W-GuardMoved);
 `.error (some rule)`: one names a value whose dependency is gone (`lostRule`). -/
 def unwind (blk : Expr → M Info) (t : Int) : M (Except (Option String) (Flow × List Nat)) := do
@@ -4441,8 +4515,9 @@ def unwind (blk : Expr → M Info) (t : Int) : M (Except (Option String) (Flow �
   let mut ended : List Nat := []
   let c ← getCtx
   let sc ← inScope
-  let recorded := c.withs.contains t
-  for (g, i) in c.guards.zipIdx.filter (·.1.level > t) do
+  let crossed := c.guards.zipIdx.filter (·.1.level > t)
+  let kept := c.withs.contains t || 1 < crossed.length
+  for (g, i) in crossed do
     let inner := (c.scopes.take (c.scopes.length - g.depth)).flatMap fun s => s.filterMap fun (_, b) =>
       match b with
       | .loc i => some i
@@ -4461,7 +4536,7 @@ def unwind (blk : Expr → M Info) (t : Int) : M (Except (Option String) (Flow �
       if let some o := (state.reach (state.orig id)).find? inner.contains then
         return .error (some (← lostRule o))
     let run := runGuard blk g (c.guards.drop (i + 1)) state
-    state ← if recorded then run else probe run
+    state ← if kept then run else probe run
   for id in List.range (← getCtx).locals.size do
     if ((← getCtx).locals.getD id default).level > t then
       if sc.contains id && state.get id && (← owes (← local_ id)) then ended := ended ++ [id]
@@ -6694,14 +6769,15 @@ def mutOperands (args : List Expr) (tys : List CTy) (pts : Option (List CTy)) (e
     let .read _ q := a | continue
     let some x := placeRoot q | continue
     let some r ← lookupLocal x | continue
-    let kept := (match t with | .refMut _ => true | _ => false) && keeps.getD i false
-    if kept then continue
+    -- The code runs once every operand is evaluated: what it changes through an `&mut` operand is
+    -- `handingCheck`'s, by where it writes (R-ShapeStable clause 14).
+    if t matches .refMut _ then continue
     let c ← getCtx
     let f ← getFlow
     let lt := (c.locals.getD r default).ty
     let atoms := valueWrites p c f lt (f.orig r)
     if !atoms.isEmpty && writesVariant p lt then
-      retireVariantsBut atoms ((← ownWriter a) ++ calleeKeeps p c t)
+      retireVariantsBut atoms (← ownWriter a)
       -- Each operand must still have what it depends on before the call ends what it ends
       -- (`check_args_footed`): a copy of a holder that keeps itself (R-Escape clause 4) reaches the
       -- shape its own `&mut` writes, which a moved one's end reports already.
@@ -10670,21 +10746,27 @@ def chkKind : Nat → Expr → M Info
       -- the abort reaches it in (`unwind`). Checked here, on a copy of the state before `x`, it
       -- gives what does not depend on where it runs: what it names and what it consumes. Weir
       -- counts this check's diagnostics only if no abort point runs the guard (`check_on_abort`);
-      -- the model counts them always, as `check₂`'s single check of the guard does (decisions.md
-      -- "Transcription choices"). The variants of payload borrows `x` takes are named first
+      -- the model too where `x` names a local the guard names (`heldStart`), and always where it
+      -- names none, as `check₂`'s single check of the guard does: what the guard finds is then as it
+      -- was here. The variants of payload borrows `x` takes are named first
       -- (`shapeNodes`; their nodes, fresh, are reached by nothing else, so where `x` takes none
       -- they change nothing).
       shapeNodesFor x
       let before ← getFlow
-      let savedAb := (← get).aborted
-      let inGuard := (← getCtx).inGuard
-      modifyCtx fun c => { c with inGuard := true }
-      let gi ← chkBlock n g
-      modifyCtx fun c => { c with inGuard := inGuard }
-      let after ← getFlow
-      modifyFlow fun _ => before
-      modify fun s => { s with aborted := savedAb }
-      guardBlockCheck gi g
+      let shares := sharesLocal x g
+      heldStart shares (← getCtx).guards.length (do
+        let savedAb := (← get).aborted
+        let inGuard := (← getCtx).inGuard
+        modifyCtx fun c => { c with inGuard := true }
+        let gi ← chkBlock n g
+        modifyCtx fun c => { c with inGuard := inGuard }
+        let after ← getFlow
+        modifyFlow fun _ => before
+        modify fun s => { s with aborted := savedAb }
+        guardBlockCheck gi g
+        return (gi, after)) fun r => do
+      let gi := r.1
+      let after := r.2
       let consumed := (List.range before.owned.size).filter fun id => before.get id && !after.get id
       let mut touched := consumed
       -- The locals it uses are those it takes from outside it (`free_names`); a copy local
@@ -10704,7 +10786,7 @@ def chkKind : Nat → Expr → M Info
       let frame : GuardFrame :=
         { level := c.level, consumed, touched, depth := c.scopes.length, body := g,
           withs := c.withs.length, pending := c.pending.length, later := c.later, block := c.block,
-          keepBlock := c.keepBlock }
+          keepBlock := c.keepBlock, shares }
       modifyCtx fun c => { c with guards := frame :: c.guards }
       let i ← withLater (exprNames g) (chkExpr n x)
       modifyCtx fun c => { c with guards := c.guards.drop 1 }

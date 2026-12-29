@@ -352,10 +352,11 @@ theorem frK_onAbort (hCB : CtlB p n) (hE : FrE p n) (l : Nat) (x g : Expr) :
   simp only [codeS1, guardSide, Bool.and_eq_true] at hw2
   have hw2' := hw2
   replace hw2 := And.intro hw2.1.1 hw2.1.2
-  simp only [Check.chkKind]
+  simp only [Check.chkKind, guard_apart hgs.syn hw2.1 hw2.2, Check.heldStart_apart, bind_assoc, pure_bind]
   qs_bindc; apply qs_prog; intro _ _
   rw [guard_shapeNodesFor (by simpa using hw2'.2.1.1.2), pure_bind]
   qs_bindc; apply qs_getFlow; intro _ _
+  qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_get; intro _ _
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_modifyCtx; intro _ _

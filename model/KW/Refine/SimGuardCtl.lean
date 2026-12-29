@@ -259,6 +259,113 @@ theorem guard_shapeNodesFor {x : Expr} (h : Check.takesPayload x = false) :
     Check.shapeNodesFor x = pure () := by
   simp [Check.shapeNodesFor, h]
 
+theorem placeVars_deref : ∀ {q : Place}, derefVar q = true → Check.placeVars q = [W2.placeName q]
+  | .var _, _ => rfl
+  | .deref q, h => by
+    simp only [derefVar] at h
+    simp only [Check.placeVars, W2.placeName, placeVars_deref h]
+  | .selfField _, h | .field .., h | .gen .., h => by simp [derefVar] at h
+
+mutual
+/-- Every local the check takes an S1 expression to name, `check₂` does (`W2.fv`). -/
+theorem freeVars_fv : ∀ e : Expr, codeS1 e = true → ∀ y ∈ Check.freeVars e, y ∈ W2.fv e
+  | .unit _, _ | .int .., _ | .bool .., _ | .str .., _ | .coin _, _ | .structLit .., _ => by
+    simp [Check.freeVars]
+  | .read _ (.var _), _ | .read _ (.selfField _), _ | .borrow _ (.var _), _ | .destroy .., _
+  | .discard .., _ | .forget .., _ => by
+    simp [Check.freeVars, Check.placeVars, W2.fv, W2.placeName]
+  | .read _ (.deref q), h => by
+    simp only [codeS1] at h
+    have hq : Check.placeVars (.deref q) = [W2.placeName (.deref q)] := placeVars_deref h
+    simp only [Check.freeVars, W2.fv, hq]
+    exact fun _ hy => hy
+  | .assign _ (.var x) e, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVars, Check.placeVars, List.mem_append, List.mem_singleton] at hy
+    simp only [W2.fv, W2.placeName, List.mem_cons]
+    exact hy.imp id (freeVars_fv e h.1.1.2 y)
+  | .let_ _ x _ a b, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVars, List.mem_append, List.mem_filter] at hy
+    simp only [W2.fv, List.mem_append, List.mem_filter]
+    exact hy.imp (freeVars_fv a h.1.1.2 y) fun ⟨h1, h2⟩ => ⟨freeVars_fv b h.1.2 y h1, h2⟩
+  | .seq _ a b, h | .bin _ _ a b, h | .onAbort _ a b, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVars, List.mem_append] at hy
+    simp only [W2.fv, List.mem_append]
+    exact hy.imp (freeVars_fv a h.1.1 y) (freeVars_fv b h.1.2 y)
+  | .if_ _ c t e, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVars, List.mem_append] at hy
+    simp only [W2.fv, List.mem_append]
+    exact hy.imp (Or.imp (freeVars_fv c h.1.1.1 y) (freeVars_fv t h.1.1.2 y)) (freeVars_fv e h.1.2 y)
+  | .event _ e, h | .abort _ e, h => by
+    simp only [codeS1] at h
+    simp only [Check.freeVars, W2.fv]
+    exact freeVars_fv e h
+  | .call _ _ _ _ args, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    simp only [Check.freeVars, W2.fv]
+    exact freeVarsList_fv args h.1.2
+  | .perform _ _ _ args, h | .variant _ _ _ args, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    simp only [Check.freeVars, W2.fv]
+    exact freeVarsList_fv args h.1
+  | .with_ _ c _ _ args body, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVars, List.mem_append, List.mem_filter] at hy
+    simp only [W2.fv, List.mem_append, List.mem_filter]
+    exact hy.imp (freeVarsList_fv args h.1.1.1.1 y) fun ⟨h1, h2⟩ => ⟨freeVars_fv body h.1.2 y h1, h2⟩
+  | .match_ _ none x pats bodies, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVars, List.mem_append] at hy
+    simp only [W2.fv, List.mem_append]
+    exact hy.imp (freeVars_fv x h.1.1.2 y) (freeVarsArms_fv pats bodies h.1.2 y)
+  | .match_ _ (some _) (.read _ (.var x)) pats bodies, h => by
+    simp only [codeS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVars, Check.placeVars, List.mem_append] at hy
+    simp only [W2.fv, List.mem_append]
+    exact hy.imp id (freeVarsArms_fv pats bodies h.1.1.2 y)
+  | e, h => by
+    cases e <;> first
+      | (simp [codeS1] at h; done)
+      | (rename_i q _; cases q <;> simp_all [codeS1, Check.freeVars, Check.placeVars, W2.fv, W2.placeName]; done)
+theorem freeVarsList_fv : ∀ es : List Expr, codesS1 es = true → ∀ y ∈ Check.freeVarsList es, y ∈ W2.fvs es
+  | [], _ => by simp [Check.freeVarsList]
+  | e :: es, h => by
+    simp only [codesS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVarsList, List.mem_append] at hy
+    simp only [W2.fvs, List.mem_append]
+    exact hy.imp (freeVars_fv e h.1 y) (freeVarsList_fv es h.2 y)
+theorem freeVarsArms_fv : ∀ (ps : List Pat) (es : List Expr), codesS1 es = true →
+    ∀ y ∈ Check.freeVarsArms ps es, y ∈ W2.armsFv ps es
+  | [], _, _ | _ :: _, [], _ => by simp [Check.freeVarsArms]
+  | p :: ps, e :: es, h => by
+    simp only [codesS1, Bool.and_eq_true] at h
+    intro y hy
+    simp only [Check.freeVarsArms, List.mem_append, List.mem_filter] at hy
+    simp only [W2.armsFv, List.mem_append, List.mem_filter]
+    exact hy.imp (fun ⟨h1, h2⟩ => ⟨freeVars_fv e h.1 y h1, by simp [h2]⟩) (freeVarsArms_fv ps es h.2 y)
+end
+
+/-- Where the refinement speaks, a guard's names are none of its guarded expression's (`synOK`):
+the guard's check where it is written always counts (`heldStart`). -/
+theorem guard_apart {l : Nat} {x g : Expr} (hs : synOK (.onAbort l x g) = true)
+    (hx : codeS1 x = true) (hg : codeS1 g = true) : Check.sharesLocal x g = false := by
+  simp only [synOK, Bool.and_eq_true, List.all_eq_true] at hs
+  simp only [Check.sharesLocal, List.any_eq_false, List.contains_iff_mem]
+  intro y hy hyg
+  have := hs.2 y (freeVars_fv x hx y hy)
+  simp [freeVars_fv g hg y hyg] at this
+
 /-- An `on_abort` a frame statement covers is checked with no guard in force, its guard `synOK`. -/
 theorem GSyn.oa {s : St} {l : Nat} {x g : Expr} (h : GSyn s (.onAbort l x g)) :
     s.ctx.guards = [] ∧ synOK g = true :=
@@ -278,10 +385,11 @@ theorem ctlK_onAbort {p : Program} {n : Nat} (hB : CtlB p n) (hE : CtlE p n) :
   intro l x g s hw2 hw hgs
   have hm0 := hw.mute
   simp only [codeT, codeS1, guardSide, Bool.and_eq_true] at hw2
-  simp only [Check.chkKind]
+  simp only [Check.chkKind, guard_apart hgs.syn hw2.1.1 hw2.1.2, Check.heldStart_apart, bind_assoc, pure_bind]
   qs_bindc; apply qs_prog; intro _ _
   rw [guard_shapeNodesFor (by simpa using hw2.2.1.1.2), pure_bind]
   qs_bindc; apply qs_getFlow; intro _ _
+  qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_get; intro _ _
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_modifyCtx; intro _ _
@@ -404,10 +512,11 @@ theorem goodK_onAbort {p : Program} {C : W2.Cert} {n : Nat} (hGB : GoodB p C n) 
   have hm0 := hw.mute
   simp only [codeS1, guardSide, Bool.and_eq_true] at hw2
   simp only [synOK, Bool.and_eq_true] at hsyn
-  simp only [Check.chkKind]
+  simp only [Check.chkKind, guard_apart hgs.syn hw2.1.1 hw2.1.2, Check.heldStart_apart, bind_assoc, pure_bind]
   qs_bindc; apply qs_prog; intro _ _
   rw [guard_shapeNodesFor (by simpa using hw2.2.1.1.2), pure_bind]
   qs_bindc; apply qs_getFlow; intro _ _
+  qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_get; intro _ _
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_modifyCtx; intro _ _

@@ -192,6 +192,20 @@ fr_register fr_lostRule
 theorem fr_probe {α} (m : M α) (fr_blk : Fr m) : Fr (probe m) := fun s =>
   ⟨(fr_blk s).diags, Nat.le_refl _, rfl, rfl, rfl, rfl, List.prefix_refl _⟩
 fr_register fr_probe
+theorem fr_markRun (g n) : Fr (markRun g n) := by unfold markRun; fr_tac
+fr_register fr_markRun
+theorem fr_heldStart {α β} (sh n) {first : M α} {rest : α → M β} (h1 : Fr first)
+    (h2 : ∀ a, Fr (rest a)) : Fr (heldStart sh n first rest) := by
+  unfold heldStart
+  split
+  · intro s
+    have k1 := h1 s
+    have k2 := h2 (first.run s).1 { (first.run s).2 with diags := s.diags }
+    exact ⟨List.prefix_append _ _, Nat.le_trans k1.uid k2.uid, k2.mute.trans k1.mute,
+      k2.prog.trans k1.prog, k2.known.trans k1.known, k2.diverging.trans k1.diverging,
+      k1.reached.trans k2.reached⟩
+  · exact fr_bind h1 h2
+fr_register fr_heldStart
 set_option hygiene false in
 theorem fr_runGuard (blk : Expr → M Info) (fr_blk : ∀ e, Fr (blk e)) (g o st) :
     Fr (runGuard blk g o st) := by
