@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-conditional-glue-waits ❌ a call destroys its argument on one path alone, by glue that pauses
+// corpus.md §5.J R-pause-conditional-glue-waits ❌ R-Residual: a call destroys its argument on one path alone, by glue that pauses
 // The fact is of every path: what the callee may do.
 //~ ERROR R-Residual @14
 //~ UNCHECKED violation effect-row

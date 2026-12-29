@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-clause-waits-on-its-installers ❌ a callee performs an op whose clause pauses through the capability its handler was given
+// corpus.md §5.J R-pause-clause-waits-on-its-installers ❌ R-Residual: a callee performs an op whose clause pauses through the capability its handler was given
 // The op itself suspends to the handler `g` installs, inside the limit; its clause then suspends to `y`, outside.
 //~ ERROR R-Residual @14
 //~ UNCHECKED violation effect-row

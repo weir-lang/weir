@@ -5190,7 +5190,13 @@ impl<'p> Checker<'p> {
         for x in eff.beyond(bound.edges) {
             let msg = format!("{x}, but this block promises not to");
             let notes = x.through(body).into_iter().chain(note()).collect();
-            self.err_blamed(Rule::Residual, x.at.unwrap_or(span), msg, notes, vec![x.why]);
+            self.err_blamed(
+                Rule::Residual,
+                x.at.unwrap_or(span),
+                msg,
+                notes,
+                vec![x.why],
+            );
         }
         // A capability from outside it uses, and one it runs as the backing of an owner from
         // outside (an allocation through it, a `gen_new`, a callee entering it: `eff.backs`),

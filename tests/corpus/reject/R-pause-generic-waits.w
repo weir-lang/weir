@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-generic-waits ❌ a generic function that pauses does so at each instance
+// corpus.md §5.J R-pause-generic-waits ❌ R-Residual: a generic function that pauses does so at each instance
 //~ ERROR R-Residual @11
 //~ UNCHECKED violation effect-row
 effect Y { tail op read() -> Int; once op wait() -> Unit; linear op rest() -> Unit; }

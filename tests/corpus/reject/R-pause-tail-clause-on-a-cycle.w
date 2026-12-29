@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-tail-clause-on-a-cycle ❌ a `tail` clause calls the function that installs its handler, which pauses: the rounds settle, and the clause lets an S edge out
+// corpus.md §5.J R-pause-tail-clause-on-a-cycle ❌ R-Conform, R-FrameAlloc: a `tail` clause calls the function that installs its handler, which pauses: the rounds settle, and the clause lets an S edge out
 // The round that learns the pause adds its scheduling cause and takes back none (decision 17011): the checker had ended in an internal error, found by generated programs.
 //~ ERROR R-Conform @9
 //~ ERROR R-FrameAlloc @9

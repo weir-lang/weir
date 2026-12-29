@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-lock-callback-calls-what-waits ❌ code under a lock calls a function that pauses
+// corpus.md §5.J R-pause-lock-callback-calls-what-waits ❌ R-Envelope: code under a lock calls a function that pauses
 //~ ERROR R-Envelope @11
 //~ UNCHECKED outcome
 effect Y { tail op read() -> Int; once op wait() -> Unit; linear op rest() -> Unit; }

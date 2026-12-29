@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-mutual-recursion-waits ❌ one of two functions that call each other pauses, so a call of the other does
+// corpus.md §5.J R-pause-mutual-recursion-waits ❌ R-Residual: one of two functions that call each other pauses, so a call of the other does
 // `pauses` grows round by round from nothing: `odd`'s fact reaches `even`'s, then the limited caller.
 //~ ERROR R-Residual @13
 //~ UNCHECKED violation effect-row

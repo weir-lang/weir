@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-finally-waits ❌ a callee installs a handler whose `finally` pauses
+// corpus.md §5.J R-pause-finally-waits ❌ R-Residual: a callee installs a handler whose `finally` pauses
 //~ ERROR R-Residual @13
 //~ UNCHECKED violation effect-row
 effect Y { tail op read() -> Int; once op wait() -> Unit; linear op rest() -> Unit; }

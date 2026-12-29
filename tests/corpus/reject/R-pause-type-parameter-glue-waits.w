@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-type-parameter-glue-waits ❌ a call destroys a value of a type parameter with a capability that may pause: glue that is not seen counts every op
+// corpus.md §5.J R-pause-type-parameter-glue-waits ❌ R-Residual: a call destroys a value of a type parameter with a capability that may pause: glue that is not seen counts every op
 // The callee's own `destroy` sees no glue, so its `pauses` fact holds each suspending op of what `drops` names (R-TypeBound clause 11).
 //~ ERROR R-Residual @13
 //~ UNCHECKED violation effect-row

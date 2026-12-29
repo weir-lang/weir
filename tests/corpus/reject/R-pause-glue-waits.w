@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-glue-waits ❌ a `destroy` runs glue that pauses
+// corpus.md §5.J R-pause-glue-waits ❌ R-Residual: a `destroy` runs glue that pauses
 //~ ERROR R-Residual @11
 //~ UNCHECKED violation effect-row
 effect Y { tail op read() -> Int; once op wait() -> Unit; linear op rest() -> Unit; }

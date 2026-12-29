@@ -1884,15 +1884,15 @@ Shared setup, unless stated otherwise:
 
 **A-pause-call-of-what-only-reads** ✅ a function within `edges {A}` calls one that is given a suspending op and performs a `tail` one
 
-**R-pause-call-of-what-waits** ❌ a function within `edges {A}` calls one that performs a `linear` op, which takes no A edge
+**R-pause-call-of-what-waits** ❌ R-Residual: a function within `edges {A}` calls one that performs a `linear` op, which takes no A edge
 
-**R-pause-callback-given-a-capability** ❌ a callee gives its callback a capability with a suspending op: the closure is not seen, so every op counts
+**R-pause-callback-given-a-capability** ❌ R-Residual: a callee gives its callback a capability with a suspending op: the closure is not seen, so every op counts
 
 **A-pause-clause-reads-its-installers** ✅ a callee performs a `once` op whose clause performs a `tail` one of what its handler was given
 
-**R-pause-clause-waits-on-its-installers** ❌ a callee performs an op whose clause pauses through the capability its handler was given
+**R-pause-clause-waits-on-its-installers** ❌ R-Residual: a callee performs an op whose clause pauses through the capability its handler was given
 
-**R-pause-conditional-glue-waits** ❌ a call destroys its argument on one path alone, by glue that pauses
+**R-pause-conditional-glue-waits** ❌ R-Residual: a call destroys its argument on one path alone, by glue that pauses
 
 **A-pause-excl-clause-calls-what-reads** ✅ a clause of an exclusive handler calls a function given a suspending op of an outer capability, which performs a `tail` one
 
@@ -1900,41 +1900,41 @@ Shared setup, unless stated otherwise:
 
 **A-pause-finally-reads** ✅ a callee installs a handler whose `finally` performs a `tail` op of an effect that has suspending ones
 
-**R-pause-finally-waits** ❌ a callee installs a handler whose `finally` pauses
+**R-pause-finally-waits** ❌ R-Residual: a callee installs a handler whose `finally` pauses
 
 **A-pause-generic-reads** ✅ a generic function that performs a `tail` op pauses at no instance
 
-**R-pause-generic-waits** ❌ a generic function that pauses does so at each instance
+**R-pause-generic-waits** ❌ R-Residual: a generic function that pauses does so at each instance
 
 **A-pause-glue-reads** ✅ a `destroy` runs glue that is given a suspending op and performs a `tail` one: no S edge
 
-**R-pause-glue-waits** ❌ a `destroy` runs glue that pauses
+**R-pause-glue-waits** ❌ R-Residual: a `destroy` runs glue that pauses
 
 **A-pause-included-effect-reads** ✅ a capability of an effect that includes another is given for the included one, which the callee only reads
 
-**R-pause-included-effect-waits** ❌ a capability of an effect that includes another is given for the included one, which the callee pauses through
+**R-pause-included-effect-waits** ❌ R-Residual: a capability of an effect that includes another is given for the included one, which the callee pauses through
 
 **A-pause-lock-callback-calls-what-reads** ✅ code under a lock calls a function given a suspending op, which performs a `tail` one
 
-**R-pause-lock-callback-calls-what-waits** ❌ code under a lock calls a function that pauses
+**R-pause-lock-callback-calls-what-waits** ❌ R-Envelope: code under a lock calls a function that pauses
 
 **A-pause-mutual-recursion-reads** ✅ two functions that call each other pause through nothing: the least fixpoint of `pauses`, and no frame of either is a chunk of an `Alloc`
 
-**R-pause-mutual-recursion-waits** ❌ one of two functions that call each other pauses, so a call of the other does
+**R-pause-mutual-recursion-waits** ❌ R-Residual: one of two functions that call each other pauses, so a call of the other does
 
-**R-pause-recursion-waits-without-alloc** ❌ a recursive function that pauses takes no `Alloc`: its frames nest without bound (R-FrameAlloc clause 5)
+**R-pause-recursion-waits-without-alloc** ❌ R-FrameAlloc: a recursive function that pauses takes no `Alloc`: its frames nest without bound (R-FrameAlloc clause 5)
 
 **A-pause-strict-handler-read-across-an-rc** ✅ a call given a `strict` handler's capability that performs only its `tail` op is no migration point: an `Rc` is live across it
 
-**R-pause-strict-handler-wait-across-an-rc** ❌ a call that pauses through a `strict` handler's capability moves the caller's frames: an `Rc` may not be live across it
+**R-pause-strict-handler-wait-across-an-rc** ❌ R-Migrate: a call that pauses through a `strict` handler's capability moves the caller's frames: an `Rc` may not be live across it
 
 **A-pause-tail-clause-destroys-what-reads** ✅ a `tail` clause ends a value whose glue performs only the `tail` op of what it is given
 
-**R-pause-tail-clause-on-a-cycle** ❌ a `tail` clause calls the function that installs its handler, which pauses: the rounds settle, and the clause lets an S edge out
+**R-pause-tail-clause-on-a-cycle** ❌ R-Conform, R-FrameAlloc: a `tail` clause calls the function that installs its handler, which pauses: the rounds settle, and the clause lets an S edge out
 
 **A-pause-tail-clause-on-a-cycle-reads** ✅ a `tail` clause calls the function that installs its handler with a capability that has a suspending op, which neither performs
 
-**R-pause-type-parameter-glue-waits** ❌ a call destroys a value of a type parameter with a capability that may pause: glue that is not seen counts every op
+**R-pause-type-parameter-glue-waits** ❌ R-Residual: a call destroys a value of a type parameter with a capability that may pause: glue that is not seen counts every op
 
 **A-residual-arena-box-destroy-bounded** ✅ R-Residual: a `dyn` box allocated in an arena is destroyed inside `within names only {} ground {halt}`, which charges nothing: a box carries no backing (decisions 10903, 11381; value 12)
 

@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-strict-handler-wait-across-an-rc ❌ a call that pauses through a `strict` handler's capability moves the caller's frames: an `Rc` may not be live across it
+// corpus.md §5.J R-pause-strict-handler-wait-across-an-rc ❌ R-Migrate: a call that pauses through a `strict` handler's capability moves the caller's frames: an `Rc` may not be live across it
 //~ ERROR R-Migrate @7
 //~ UNCHECKED violation migration
 effect Y { tail op read() -> Int; linear op rest() -> Unit; }

@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-included-effect-waits ❌ a capability of an effect that includes another is given for the included one, which the callee pauses through
+// corpus.md §5.J R-pause-included-effect-waits ❌ R-Residual: a capability of an effect that includes another is given for the included one, which the callee pauses through
 //~ ERROR R-Residual @8
 //~ UNCHECKED violation effect-row
 effect Y { tail op read() -> Int; linear op rest() -> Unit; }

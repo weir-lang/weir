@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-callback-given-a-capability ❌ a callee gives its callback a capability with a suspending op: the closure is not seen, so every op counts
+// corpus.md §5.J R-pause-callback-given-a-capability ❌ R-Residual: a callee gives its callback a capability with a suspending op: the closure is not seen, so every op counts
 // R-Call clause 2: a call with no summary. The closure here pauses.
 //~ ERROR R-Residual @12
 //~ UNCHECKED violation effect-row

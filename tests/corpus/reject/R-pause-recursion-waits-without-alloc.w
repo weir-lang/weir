@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-recursion-waits-without-alloc ❌ a recursive function that pauses takes no `Alloc`: its frames nest without bound (R-FrameAlloc clause 5)
+// corpus.md §5.J R-pause-recursion-waits-without-alloc ❌ R-FrameAlloc: a recursive function that pauses takes no `Alloc`: its frames nest without bound (R-FrameAlloc clause 5)
 // The twin A-pause-mutual-recursion-reads pauses through nothing and needs none.
 //~ ERROR R-FrameAlloc @11
 //~ UNCHECKED outcome

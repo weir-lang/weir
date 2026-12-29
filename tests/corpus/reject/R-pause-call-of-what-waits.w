@@ -1,4 +1,4 @@
-// corpus.md §5.J R-pause-call-of-what-waits ❌ a function within `edges {A}` calls one that performs a `linear` op, which takes no A edge
+// corpus.md §5.J R-pause-call-of-what-waits ❌ R-Residual: a function within `edges {A}` calls one that performs a `linear` op, which takes no A edge
 // The callee's `pauses` fact names `rest`; its `aborts` fact names nothing. The suspension captures the limited call's frame.
 //~ ERROR R-Residual @12
 //~ UNCHECKED violation effect-row
