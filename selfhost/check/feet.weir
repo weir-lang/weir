@@ -5,6 +5,7 @@ use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
+use std::set::{HashSet};
 use ast::{Mutability};
 use check::canon::{mentions};
 use check::cx::{Cx};
@@ -12,7 +13,7 @@ use check::decl::{FnId};
 use check::entry::{ELEMENTS};
 use check::excl::{At};
 use check::into;
-use check::types::{Inst, ParamId, Ty, TyId, UNIT};
+use check::types::{DataId, Inst, ParamId, Ty, TyId, UNIT};
 use table::{count, rows};
 
 // A write through parameter `param`: of the place at `path` in what it points to or, where `behind`,
@@ -39,7 +40,9 @@ pub struct Did {
     pub writes: Buf<Wrote>,
     // Those behind which it may change a shape that was there when it was called (clause 4).
     pub shapes: Buf<u32>,
-    // Those of plain data, and what each may come to borrow of others: `.0` of `.1` (R-Store clause 4).
+    // Those of plain data, and what each may come to borrow of others: `.0` of `.1` (R-Store clause 4), itself
+    // among them (clause 18). Of `OPENS`: an op is handed `.1`, or what of it is a type parameter's, whose
+    // clause may store within that.
     pub plain: Buf<u32>,
     pub gains: Buf<(u32, u32)>,
     // Those behind which it may leave a borrow of the state of a capability it is given: `.0` of `.1`.
@@ -50,8 +53,13 @@ pub struct Did {
 
 impl Clone for Did = DeriveClone;
 
+// What `Did::gains` says that an op's clause is to say of.
+pub const OPENS: u32 = 0xFFFF_FFFF;
+
 pub struct Feet {
     by: HashMap<u32, Did>,
+    // The declarations of which a handler's clause takes one, or an `&mut` of one, and stores within it.
+    within: HashSet<DataId>,
     // What the entries of std's say.
     read: HashMap<u32, Buf<Wrote>>,
 }
@@ -60,7 +68,25 @@ impl Clone for Feet = DeriveClone;
 
 impl Feet {
     pub fn new() -> Feet with Alloc {
-        Feet { by: HashMap::new(), read: HashMap::new() }
+        Feet { by: HashMap::new(), within: HashSet::new(), read: HashMap::new() }
+    }
+
+    // A clause stores within the `d` that it is handed; whether that was not known.
+    pub fn clause_stores(&mut self, d: DataId) -> Bool with Alloc, Panic {
+        self.within.insert(d)
+    }
+
+    // Whether a clause that is handed a value of type `t` may store within it, or within one of a type that
+    // it is made of. Of what is no declaration nothing is kept.
+    fn is_opened(&self, cx: &Cx, t: TyId) -> Bool with Panic {
+        match cx.ty(t) {
+            Ty::Named(d, _, ts) => {
+                self.within.contains(&d) || cx.types.tys(ts).iter().any(|u| self.is_opened(cx, *u))
+            },
+            Ty::Borrow(_, u) | Ty::Boxed(_, u) => self.is_opened(cx, u),
+            Ty::Array(_, _) | Ty::Slice(_) | Ty::Mutex(_) => true,
+            _ => false,
+        }
     }
 
     // What `f` writes, where its body was gone over.
@@ -212,6 +238,17 @@ pub fn stores_within(cx: &mut Cx, f: FnId, i: usize) -> Bool with Alloc, Panic {
     reads(cx, f);
     let ws = cx.feet.published(f) ?? return true;
     ws.iter().any(|w| usize::from(w.param) == i)
+}
+
+// Whether `f` hands an op argument `i`, or what of it is a type parameter's.
+pub fn opens(cx: &Cx, f: FnId, i: usize) -> Bool with Panic {
+    let d = cx.feet.did(f) ?? return false;
+    d.gains.contains(&(OPENS, count(i)))
+}
+
+// Whether the clause of such an op may store within one of type `t`.
+pub fn opened(cx: &Cx, t: TyId) -> Bool with Panic {
+    cx.feet.is_opened(cx, t)
 }
 
 // What `f` assigns by its text alone: all that is said of a body too long to be gone over.
