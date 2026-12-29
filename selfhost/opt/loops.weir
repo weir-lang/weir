@@ -16,23 +16,31 @@ use std::id::{BitSet, IdMap};
 use ast::{InlineHint};
 use native::mir::{Bin, Fun, FunId, Inst, Label, Mir, Reg, Rep, Slot, Test, Trap, Val, bytes, ends};
 use opt::body::{Body, each_operand};
-use opt::calls::{Calls, calls};
+use machine::live::{each_target};
+use opt::calls::{Calls};
 use opt::inline::{Counts, Inline};
 use opt::quiet::{Quiet};
 
 // How many blocks lead from a loop's head to the call it starts with.
 const LEAD: usize = 8;
 
-// The blocks of a body: where each starts and ends, and where it goes on.
+// The blocks of a body: where each starts and ends, where it goes on, and whether one after it goes back
+// to it, as to the head of a loop.
 struct Flow {
     spans: Buf<(usize, usize)>,
     block_of: IdMap<Label, usize>,
     next: Buf<Buf<usize>>,
+    is_head: Buf<Bool>,
 }
 
 impl Flow {
     fn new(a: &Body) -> Flow with Alloc, Panic {
-        let g = Flow { spans: Buf::new(), block_of: IdMap::new(), next: Buf::new() };
+        let g = Flow {
+            spans: Buf::new(),
+            block_of: IdMap::new(),
+            next: Buf::new(),
+            is_head: Buf::new(),
+        };
         let from = 0usize;
         for i in &a.code, k in 0usize.. {
             if let Inst::Label(l) = *i {
@@ -56,6 +64,8 @@ impl Flow {
             };
             g.next.push(to)
         };
+        g.is_head.resize(g.spans.len(), false);
+        for to in &g.next, b in 0usize.. { for &n in to { if n <= b { g.is_head[n] = true } } };
         g
     }
 
@@ -77,10 +87,6 @@ impl Flow {
             }
         };
         r
-    }
-
-    fn turns(&self, b: usize) -> Bool with Alloc, Panic {
-        self.past(&[b], &[])[b]
     }
 }
 
@@ -195,7 +201,7 @@ fn lead<F: Fn(usize) -> Bool>(
 
 // How the functions call each other, and what those count that are a loop from their start.
 struct Known {
-    calls: Calls,
+    calls: &Calls,
     skips: IdMap<FunId, Counts>,
 }
 
@@ -209,9 +215,11 @@ impl Known {
 }
 
 // Takes each function that is a loop from its start, and is always taken in, into the loops that
-// start by calling it, as one loop. `q`: which functions never unwind.
-pub fn joined(m: &mut Mir, q: &Quiet) with Alloc, Panic {
-    let known = Known { calls: calls(m), skips: IdMap::new() };
+// start by calling it, as one loop. `q`: which functions never unwind; `calls`: how they call each
+// other, whose order is one for what is made of them too.
+pub fn joined(m: &mut Mir, q: &Quiet, calls: &Calls) with Alloc, Panic {
+    let known = Known { calls, skips: IdMap::new() };
+    let seen: BitSet<Label> = BitSet::new();
     let (a, b, inline) = (Body::new(), Body::new(), Inline::new());
     for &f in &known.calls.order {
         let fun = *m.funs.at(f);
@@ -221,7 +229,7 @@ pub fn joined(m: &mut Mir, q: &Quiet) with Alloc, Panic {
             if let Inst::Call(_, _, h, _) = *i { asks |= known.taken(f, fun, h).is_some() }
         };
         let always = fun.inline is Some(InlineHint::Always) && !fun.inner && !fun.task;
-        if !asks && !always { continue };
+        if !asks && !always || !goes_back(m, fun, &mut seen) && !(asks && always) { continue };
         a.read(m, fun);
         if asks && starts(&a, always, |h| known.taken(f, fun, h).is_some()) {
             let labels = a.labels;
@@ -232,7 +240,7 @@ pub fn joined(m: &mut Mir, q: &Quiet) with Alloc, Panic {
         };
         if !always { continue };
         let g = Flow::new(&a);
-        let Lead { head, .. } = lead(&a, &g, &lent(&a), 0, |b| g.turns(b));
+        let Lead { head, .. } = lead(&a, &g, &lent(&a), 0, |b| g.is_head[b]);
         if head.is_none() { continue };
         // Without the notes that are for frames alone, which `Inline` does not know.
         a.write(m, f);
@@ -245,13 +253,27 @@ pub fn joined(m: &mut Mir, q: &Quiet) with Alloc, Panic {
     }
 }
 
+// Whether some code of `f` goes back to a label before it, as a loop does.
+fn goes_back(m: &Mir, f: Fun, seen: &mut BitSet<Label>) -> Bool with Alloc, Panic {
+    seen.clear();
+    let back = false;
+    for &i in f.code.of(&m.code) {
+        if let Inst::Label(l) = i {
+            seen.insert(l);
+        };
+        each_target(m, i, |l| { back |= seen.contains(l) });
+        if back { return true }
+    };
+    false
+}
+
 // Whether a loop of `a`, or with `always` its own start, comes to a call of a function `is` holds of
 // before anything else.
 fn starts<F: Fn(FunId) -> Bool>(a: &Body, always: Bool, is: F) -> Bool with F::E, Alloc, Panic {
     let g = Flow::new(a);
     let lent = lent(a);
     for b in 0..g.spans.len() {
-        if !(always && b == 0) && !g.turns(b) { continue };
+        if !(always && b == 0) && !g.is_head[b] { continue };
         let Lead { at, .. } = lead(a, &g, &lent, b, |_| false);
         if let Inst::Call(_, _, h, _) = a.code[at] { if is(h) { return true } }
     };
@@ -270,8 +292,8 @@ fn one(a: &mut Body, labels: u32) with Alloc, Panic {
     // The head of the loop, that of the one in it, and the blocks between.
     let found: Buf<(usize, usize, Buf<usize>)> = Buf::new();
     for b in 0..g.spans.len() {
-        if is_new(b) || !(a.code[g.spans[b].0] is Inst::Label(_)) || !g.turns(b) { continue };
-        let Lead { blocks, head, .. } = lead(a, &g, &lent, b, |n| is_new(n) && g.turns(n));
+        if is_new(b) || !(a.code[g.spans[b].0] is Inst::Label(_)) || !g.is_head[b] { continue };
+        let Lead { blocks, head, .. } = lead(a, &g, &lent, b, |n| is_new(n) && g.is_head[n]);
         if let Some(head) = head { found.push((b, head, blocks)) }
     };
     for (outer, head, between) in &found {
@@ -321,13 +343,13 @@ struct Counter {
 
 // Has each count that a loop's own counter keeps from overflowing be a sum that is not tested.
 pub fn bounded(m: &mut Mir) with Alloc, Panic {
-    let a = Body::new();
+    let (a, seen): (Body, BitSet<Label>) = (Body::new(), BitSet::new());
     for f in m.funs.ids() {
         let fun = *m.funs.at(f);
         let any = fun.code.of(&m.code).iter().any(|i| {
             *i is Inst::Trap(_, _, Trap::AddS | Trap::AddU, _, _, Val::Bits(1))
         });
-        if !any { continue };
+        if !any || !goes_back(m, fun, &mut seen) { continue };
         a.read(m, fun);
         let free = free_sums(m, &a);
         if free.is_empty() { continue };
