@@ -44,6 +44,8 @@ pub struct Strays {
     // gone over once more after, where an abort comes back into it.
     asked: BitSet<usize>,
     pub news: Bool,
+    // The lines of the calls by which drop glue has a borrow stored past its value.
+    fled: Buf<u32>,
 }
 
 impl Strays {
@@ -56,7 +58,14 @@ impl Strays {
             turns: Buf::new(),
             asked: BitSet::new(),
             news: false,
+            fled: Buf::new(),
         }
+    }
+
+    // A call in row `row` of drop glue may store what its value leads to where that leads.
+    pub fn flees(&mut self, cx: &Cx, row: u32) with Alloc, Panic {
+        let line = cx.here.trace.rows[row].line;
+        if !self.fled.contains(&line) { self.fled.push(line) }
     }
 
     // Closure `b` runs here.
@@ -297,6 +306,7 @@ fn takes(cx: &Cx, i: u32, b: u32) -> Bool {
 
 // Tells of the stores that keep what ends with a closure's body.
 pub fn tells_own(cx: &Cx, r: &Run) with Checking {
+    for &line in &r.strays.fled { tells(Rule::Store, line, || say_escape::unconfined()) };
     for &(line, d, own) in &r.strays.own {
         tells(Rule::ClosureBorrow, line, || {
             let names = say_loan::names(cx, &r.u, &only(d));

@@ -12,7 +12,7 @@ use check::cx::{Cx, Judged, Local, LocalId, Self_, Source};
 use check::decl::{Param};
 use check::feet;
 use check::conform;
-use check::feet::{Did};
+use check::feet::{Did, Within};
 use check::deferred;
 use check::drawn;
 use check::drawn::{Drawn};
@@ -24,7 +24,7 @@ use check::handing;
 use check::into;
 use check::into::{Pointing};
 use check::kind::{parts_of};
-use check::meets::{By, Hold, Meet, Whose};
+use check::meets::{By, Hold, Meet, Whose, clause_of};
 use check::origin;
 use check::origin::{Act, Callee, Covers, InstId, Loan, NONE, NodeId, Row, ValId};
 use check::path::{ANY_FIELD, Place, SELF, Step, is_inline};
@@ -275,17 +275,19 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
         let (puts, backs) = (r.u.put.clone(), r.u.backed.clone());
         let did = Did { writes, shapes, plain, gains, puts, backs };
         news |= cx.feet.learns(f, did)
-    } else if let Clause(h, k) = cx.here.is {
+    } else if let Some((h, k)) = clause_of(cx.here.is) {
+        let w = Within { params: Buf::new(), closure: None };
+        for &(p, q) in &r.u.gained { if p == q { w.params.push(p) } };
         for i in 0..cx.here.trace.params.len() {
             let l = cx.here.trace.params[i];
-            let p = number(param_at(cx, l));
-            if cx.local_of(l).depth != 0 || !r.u.gained.contains(&(p, p)) { continue };
+            if cx.local_of(l).depth != 0 { continue };
             let t = cx.types.stripped(cx.local_of(l).ty);
-            let Ty::Named(d, _, _) = cx.ty(t) else { continue };
-            if conform::is_closure(cx, t) && cx.feet.closure_stores(h, k, d) {
-                cx.meets.turns_all();
-                news = true
-            }
+            if !conform::is_closure(cx, t) || !w.params.contains(&number(param_at(cx, l))) { continue };
+            if let Ty::Named(d, _, _) = cx.ty(t) { w.closure = Some(d) }
+        };
+        if cx.feet.clause_learns(h, k, w) {
+            cx.meets.turns_all();
+            news = true
         }
     };
     if let Some(w) = meets {
@@ -1896,18 +1898,16 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
 // part of an argument leads to may come to borrow what another does (R-Store clause 18). One stand-in may be
 // both.
 fn stores_within(cx: &mut Cx, r: &mut Run, d: Dep, t: Option<TyId>, hs: &[Held]) with Alloc, Panic {
-    let l = r.u.param_of(d) ?? return;
-    if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return };
-    let i = number(param_at(cx, l));
+    let i = given_by(cx, r, d) ?? return;
     if r.u.gained.contains(&(i, i)) || stray::is_unnamed(cx, r) { return };
-    let own = r.dep(slot(l));
+    let own = if let Some(l) = r.u.param_of(d) && l != SELF { r.dep(slot(l)) } else { r.dep(What::Own) };
     for h in hs {
         if h.end != LIVE || !r.u.may_hold(cx, t, h.of) { continue };
         let of = r.u.reach(&only(h.of));
         if let Some(o) = r.u.loan(h.of) {
             of.union_with(&o.at.base);
         };
-        if of.iter().any(|x| x == own || r.u.param_of(x) == Some(l)) {
+        if of.iter().any(|x| x == own || given_by(cx, r, x) == Some(i)) {
             return r.u.gained.push((i, i))
         }
     }
@@ -1925,13 +1925,18 @@ fn held_in(r: &Run, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
 }
 
 // What storage `d` holds may be stored there by a callee: the same is said of the parameter that it came by.
+// No caller sees what drop glue does so to what its value leads to (clause 19).
 pub fn is_within(cx: &Cx, r: &mut Run, d: Dep) with Alloc, Panic {
-    if let Some(i) = given_by(cx, r, d) { says(cx, r, (i, i)) }
+    let i = given_by(cx, r, d) ?? return;
+    if i == feet::FIELDS && cx.here.self_ is Self_::Dropped(_) { r.strays.flees(cx, r.row) };
+    says(cx, r, (i, i))
 }
 
-// The parameter of the unit's that storage `d` came by.
+// The parameter of the unit's that storage `d` came by, `FIELDS` for what `self` holds.
 fn given_by(cx: &Cx, r: &Run, d: Dep) -> Option<u32> with Panic {
+    if r.u.web.what(d) is What::Fields { return Some(feet::FIELDS) };
     let l = r.u.param_of(d)?;
+    if l == SELF { return Some(feet::FIELDS) };
     if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return None };
     Some(number(param_at(cx, l)))
 }

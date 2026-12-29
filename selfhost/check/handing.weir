@@ -11,7 +11,6 @@ use check::beside;
 use check::canon::{answers_held};
 use check::drawn;
 use check::cx::{Cx, LocalId, OfCaps, Self_, Source};
-use check::conform;
 use check::decl;
 use check::decl::{ALL, FnId, Lends, Param, Shape};
 use check::deferred;
@@ -1166,7 +1165,8 @@ fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with A
     if a.v == NONE || !cx.has_mut(a.ty) { return };
     let stores = match c.what {
         Callee::Fn(f) => feet::stores_within(cx, f, i),
-        Op(_, _) | Unseen(_) => true,
+        Op(k, op) => clause_stores(cx, k, op, i),
+        Unseen(_) => true,
         _ => false,
     };
     if !stores || !feet::has_parts(cx, a.ty) { return };
@@ -1180,6 +1180,15 @@ fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with A
         }
     };
     stores_in_one(cx, r, a)
+}
+
+// Whether the clause that runs op `op` of `i` may store within its argument `n`: any may, where no `with`
+// here says which that is.
+fn clause_stores(cx: &Cx, i: InstId, op: Name, n: usize) -> Bool with Panic {
+    let Source::Installed(h) = cx.here.trace.insts[i.0].from else { return true };
+    let cs = cx.prog.handler(h).clauses;
+    let k = rows(&cx.prog.clauses, cs).iter().position(|c| c.op == op) ?? return true;
+    cx.feet.within(h, origin::number(k)).is_some_and(|w| w.params.contains(&origin::number(n)))
 }
 
 // Code that this one does not see is given `a`, and may store one part of it in another.
@@ -1970,12 +1979,11 @@ pub fn installs(cx: &mut Cx, r: &mut Run, i: InstId, vs: Span<ValId>, e: End) wi
     meets(cx, r, &args, &caps, e.line);
     clauses_store(cx, r, &handed_over(&args), &caps);
     // Its clauses and its `finally` may store one part of a field in another.
-    for a in &args {
-        if a.v == NONE || !cx.has_mut(a.ty) { continue };
-        if feet::has_parts(cx, a.ty) { stores_in_one(cx, r, a) };
-        // Of a closure's that is handed on, whatever lies there.
-        if cx.ty(a.ty) is Ty::Borrow(_, _) | Ty::Fn(_) { continue };
-        for d in &a.writes { stray::stores(cx, r, d) }
+    if let Source::Installed(h) = cx.here.trace.insts[i.0].from && cx.feet.is_state_stored(h) {
+        for a in &args {
+            if a.v == NONE || !cx.has_mut(a.ty) { continue };
+            if feet::has_parts(cx, a.ty) { stores_in_one(cx, r, a) }
+        }
     };
     for &j in &caps {
         let d = r.dep(inst(j));

@@ -68,32 +68,53 @@ impl Tells for Did = DeriveTells;
 
 pub struct Feet {
     by: HashMap<u32, Did>,
-    // The closures whose body, that clause of that handler, stores one part of what it captures in another.
-    within: HashMap<(u32, u32), DataId>,
+    // By handler and clause, `FINALLY` too, where it stores one part of what it is given in another.
+    within: HashMap<(u32, u32), Within>,
     // What the entries of std's say.
     read: HashMap<u32, Buf<Wrote>>,
 }
 
 impl Clone for Feet = DeriveClone;
 
+// Where a clause may store one part of what it is given in another (R-Store clause 18).
+pub struct Within {
+    // Its parameters, and `FIELDS` for the state.
+    pub params: Buf<u32>,
+    // The closure whose body it is, where that is one of them.
+    pub closure: Option<DataId>,
+}
+
+impl Clone for Within = DeriveClone;
+impl Tells for Within = DeriveTells;
+
+// The state of the handler that a clause is of, or the value that drop glue ends, beside the parameters.
+pub const FIELDS: u32 = 0xFFFF_FFFD;
+
 impl Feet {
     pub fn new() -> Feet with Alloc {
         Feet { by: HashMap::new(), within: HashMap::new(), read: HashMap::new() }
     }
 
-    // Clause `k` of `h`, the body of closure `d`, stores within it; whether that was not known.
-    pub fn closure_stores(&mut self, h: HandlerId, k: u32, d: DataId) -> Bool with Alloc {
-        self.within.insert((h.0, k), d).is_none()
+    // Clause `k` of `h` does `w`; whether that is more than was known.
+    pub fn clause_learns(&mut self, h: HandlerId, k: u32, w: Within) -> Bool with Alloc {
+        let had = |p: &u32| self.within.get(&(h.0, k)).is_some_and(|x| x.params.contains(p));
+        if w.params.iter().all(had) { return false };
+        self.within.insert((h.0, k), w);
+        true
     }
 
-    // The closure of which clause `k` of `h` is said to.
-    pub fn closure_of(&self, h: HandlerId, k: u32) -> Option<DataId> {
-        self.within.get(&(h.0, k)).copied()
+    pub fn within(&self, h: HandlerId, k: u32) -> Option<&{self} Within> {
+        self.within.get(&(h.0, k))
     }
 
-    // Whether the body of closure `d` does.
-    pub fn is_closed_over(&self, d: DataId) -> Bool {
-        self.within.values().any(|x| *x == d)
+    // Whether the body of closure `d` stores within that.
+    fn is_closed_over(&self, d: DataId) -> Bool {
+        self.within.values().any(|w| w.closure == Some(d))
+    }
+
+    // Whether a clause of `h`, or its `finally`, stores one part of its state in another.
+    pub fn is_state_stored(&self, h: HandlerId) -> Bool {
+        self.within.iter().any(|(k, w)| k.0 == h.0 && w.params.contains(&FIELDS))
     }
 
     // What `f` writes, where its body was gone over.
