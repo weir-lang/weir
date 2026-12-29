@@ -5851,6 +5851,12 @@ impl<'p> Checker<'p> {
             })
             .collect();
         for (i, ((a, t), o)) in args.iter().zip(&tys).zip(&per_arg).enumerate() {
+            // Through an `&mut` a closure only reads through, whoever runs it writes nothing.
+            let read = (closures.get(i).and_then(Option::as_ref)).map(|c| &c.read_only);
+            let o = match read.filter(|r| !r.is_disjoint(o)) {
+                Some(r) => &(o - r),
+                None => o,
+            };
             self.note_handed(
                 ctx,
                 flow,
