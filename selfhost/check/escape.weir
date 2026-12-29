@@ -17,7 +17,7 @@ use check::decl::{ALL, FnId, Held, Item, Op};
 use check::excl::{param_at};
 use check::feet;
 use check::deferred::{admits, learns, next_call};
-use check::holds::{may_be, pointees, positions, readers};
+use check::holds::{positions, readers};
 use check::kind::{Owns, parts_of};
 use check::gain::{Gain, carries_owner, class_of, gaining, names_lender};
 use check::beside::{owner_of};
@@ -42,7 +42,6 @@ use check::stray::{Literal};
 use check::supply::{Need, What};
 use check::types::{DataId, ERROR, Region, Ty, TyId};
 use check::unowned;
-use check::unowned::{Only};
 use elab::name::{Name};
 use place::{NOWHERE, either};
 use table::{Span, rows};
@@ -454,9 +453,7 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
             handed(cx, s, v, Way { is: Leaving::Resume, state: true, frame, ends: false });
             // It is the op's result, or another's of the only op.
             if let Some(h) = h {
-                if frame || is_only_op(cx) {
-                    declared(cx, s, v, Some(Hands { of_op: true, ..h }), Leaving::Resume)
-                }
+                declared(cx, s, v, Some(Hands { of_op: true, ..h }), Leaving::Resume)
             } else {
                 resumed(cx, s, v)
             }
@@ -493,11 +490,9 @@ fn judged(cx: &mut Cx, at: usize, s: &Nodes, h: Option<Hands>, told: &mut Buf<Re
         },
         Stores(_, _, _) | Keeps(_, _) | Calls(_) => {
             if let Act::Stores(p, v, _) = act {
-                // The state keeps no borrow that its handler was not made with, and what ends `self` leaves
-                // none in it (R-Store clause 2).
+                // The state keeps no borrow that its handler was not made with (R-Store clause 2).
                 let field = p.root == SELF || cx.here.fields.iter().any(|f| f.1 == p.root);
-                let there = ends_self(cx)
-                    || !p.past && is_inline(rows(&cx.here.trace.steps, p.steps));
+                let there = !p.past && is_inline(rows(&cx.here.trace.steps, p.steps));
                 if field && there && v != NONE && cx.here.trace.borrows(v) {
                     if !s.of(Node::Val(v)).is_empty() {
                         tells(Rule::Store, line, || say_escape::unconfined());
@@ -1073,13 +1068,6 @@ fn resumed(cx: &mut Cx, s: &Nodes, v: ValId) with Checking {
     }
 }
 
-// Whether the handler the code is of has one op to serve.
-fn is_only_op(cx: &Cx) -> Bool with Panic {
-    let Self_::State(h, _) = cx.here.self_ else { return false };
-    let e = cx.prog.handler(h).effect ?? return false;
-    cx.prog.effect(e.effect).ops.count() == 1
-}
-
 // Judges the result `v` of a clause of trait op `o`, which declares no origins: where the op's type shows
 // no borrow, what a type parameter of it stands for borrows neither the storage that the clause is
 // lent nor the state (R-HandOut clause 7).
@@ -1176,33 +1164,8 @@ fn lent_bytes(cx: &Cx, s: &Nodes, c: Called) with Checking {
         );
         if ends || served::sources(cx, v).is_empty() {
             tells(Rule::Store, cx.here.trace.val(v).1, || say_escape::short_bytes())
-        } else if is_named_apart(cx, v) {
-            tells(Rule::Store, cx.here.trace.val(v).1, || say_escape::short_bytes())
         }
     }
-}
-
-// Whether `v` is read from a local that the code uses but to make such storage: what it is bound to is
-// then no name of the state's.
-fn is_named_apart(cx: &Cx, v: ValId) -> Bool with Alloc, Panic {
-    let t = &cx.here.trace;
-    let p = origin::lent_place(t, v) ?? return false;
-    if !origin::is_local(p.root) || p.root == SELF || is_inline(rows(&t.steps, p.steps)) {
-        return false
-    };
-    let made: Buf<ValId> = Buf::new();
-    for c in &t.calls {
-        if c.what is Callee::Built(builtin::Op::Raw(Raw::BytesStorage)) {
-            made.extend_from_slice(rows(&t.lists, c.args))
-        }
-    };
-    t.rows.iter().any(
-        |r| match r.act {
-            Stores(q, _, _) => q.root == p.root,
-            Takes(u, l) => l.place.root == p.root && !made.contains(&u),
-            _ => false,
-        },
-    )
 }
 
 // Judges what storage gains: what outlives the unit may not hold what does not (R-Store clauses 3, 6
@@ -1617,7 +1580,6 @@ fn used(cx: &mut Cx, s: &Nodes, by: Node, on: (usize, u32), how: Use, told: &Buf
         } else {
             None
         };
-        let only = if o.node is Node::Local(_) { by_param(cx, by, o.line) } else { None };
         let line = line ?? on.1;
         // A loan that ended is the cause of what the same use lost with it (R-Loan), but of what a call's
         // own operands took.
@@ -1630,19 +1592,8 @@ fn used(cx: &mut Cx, s: &Nodes, by: Node, on: (usize, u32), how: Use, told: &Buf
         if !within && (0..reported()).iter().any(|i| nth_report(i) == Some((Rule::Loan, line))) {
             return
         };
-        tells(Rule::Escape, line, || unowned::because(cx, say_escape::gone(cx, how, o, anew), only))
+        tells(Rule::Escape, line, || say_escape::gone(cx, how, o, anew))
     }
-}
-
-// The type parameter by whose values alone `by` may hold a borrow it got at `line`.
-fn by_param(cx: &mut Cx, by: Node, line: u32) -> Option<Only> with Alloc, Panic {
-    let t = match by {
-        Local(l) => cx.local_of(l).ty,
-        Val(v) => cx.here.trace.val(v).0,
-        _ => return None,
-    };
-    if cx.ty(t) is Ty::Borrow(_, _) || cx.here.trace.elides.contains(&line) { return None };
-    unowned::only(cx, t).filter(|o| o is Only::Param(_))
 }
 
 // The first it reaches that is gone, how the use is told of then, and whether that was made anew.
@@ -1967,8 +1918,6 @@ fn lefts(cx: &mut Cx, found: &Buf<(Rule, Left)>, at: Option<usize>, end: u32) wi
             Left { task: say_escape::captor(cx, x.by, either(x.got, x.line)), ..x }
         } else if let Behind(p) = x.by {
             Left { only: unowned::only(cx, cx.local_of(p).ty), ..x }
-        } else if x.of is Node::Local(_) {
-            Left { only: by_param(cx, x.by, either(x.got, x.line)), ..x }
         } else {
             x
         };
@@ -2092,9 +2041,7 @@ fn outlived(cx: &mut Cx, s: &Nodes, ls: &Buf<LocalId>, v: ValId, guarded: Bool, 
                         && p.root == SELF
                         && is_inline(rows(&cx.here.trace.steps, p.steps))
                 });
-                if whole && o.node is Node::Local(_) && !ends_self(cx) {
-                    out.push((Rule::Store, x))
-                }
+                if whole && o.node is Node::Local(_) { out.push((Rule::Store, x)) }
             },
             // Of a guard that runs on the way out of the unit it is the unit's end that tells.
             // The unit's end tells of one for each parameter.
@@ -2152,11 +2099,6 @@ fn names_region(cx: &Cx, t: TyId, r: Region) -> Bool with Alloc, Panic {
     of.contains(&r)
 }
 
-// Whether the unit is a `finally` or drop glue.
-fn ends_self(cx: &Cx) -> Bool {
-    cx.here.self_ is Self_::Dropped(_) || cx.here.clause.is_some_and(|c| c.ends)
-}
-
 fn is_param(cx: &Cx, n: Node) -> Bool with Panic {
     let Node::Local(l) = n else { return false };
     cx.local_of(l).depth == 0 && cx.here.trace.params.contains(&l)
@@ -2190,9 +2132,9 @@ fn submitted(cx: &mut Cx, s: &Nodes, v: ValId, op: Name) with Checking {
 // Judges `v`, which leaves handler code by `w`.
 fn handed(cx: &mut Cx, s: &Nodes, v: ValId, w: Way) with Checking {
     if v == NONE { return };
-    let (t, line) = cx.here.trace.val(v);
+    let line = cx.here.trace.val(v).1;
     let found = s.reach(cx, Node::Val(v));
-    let state = w.state && (!lends_written(cx, t) || of_unwritten(cx, &found));
+    let state = w.state && of_unwritten(cx, &found);
     for &o in &found {
         let left = match o.node {
             Own => !state,
@@ -2247,55 +2189,4 @@ fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
         }
     };
     true
-}
-
-// Whether a value of type `ret` may borrow a place of the state that a clause may write.
-fn lends_written(cx: &mut Cx, ret: TyId) -> Bool with Alloc, Panic {
-    let Self_::State(h, _) = cx.here.self_ else { return false };
-    let written: Buf<TyId> = Buf::new();
-    for i in 0..cx.prog.handler(h).fields.count() {
-        let p = rows(&cx.prog.params, cx.prog.handler(h).fields)[i];
-        if p.mutable || !is_plain(cx, p.ty) { written.push(p.ty) }
-    };
-    lends(cx, &written, ret)
-}
-
-// Whether a value of type `ret` may borrow a place of a field of one of the types `fields`.
-fn lends(cx: &mut Cx, fields: &Buf<TyId>, ret: TyId) -> Bool with Alloc, Panic {
-    let to = pointees(cx, ret) ?? return !fields.is_empty();
-    let places: Buf<TyId> = Buf::new();
-    for &f in fields { if !placed(cx, f, &mut places) { return !cx.types.tys(to).is_empty() } };
-    for i in 0..cx.types.tys(to).len {
-        let t = cx.types.tys(to)[i];
-        for &p in &places { if may_be(cx, t, p) { return true } }
-    };
-    false
-}
-
-// Adds the types of the places of a value of `t` that are its own, or that its `&mut`s lead to; false
-// where one may be of any type.
-fn placed(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) -> Bool with Alloc, Panic {
-    if out.contains(&t) { return true };
-    out.push(t);
-    match cx.ty(t) {
-        Param(_) | Answer | Error => false,
-        Boxed(_, u) | Ref(_, u) | Gen(_, u) | Rc(_, _, u) | Mutex(u) | Atomic(u) => {
-            placed(cx, u, out)
-        },
-        Borrow(Mutability::Mut, u) => placed(cx, u, out),
-        Slice(u) => placed(cx, u, out),
-        // Lent as a view too.
-        Array(_, u) | Ptr(_, u) => {
-            out.push(cx.types.of(Ty::Slice(u)));
-            placed(cx, u, out)
-        },
-        Named(_, _, _) => {
-            let fs: Buf<TyId> = Buf::new();
-            parts_of(&cx.prog, &mut cx.types, t, &mut fs);
-            let known = true;
-            for &f in &fs { known &= placed(cx, f, out) };
-            known
-        },
-        _ => true,
-    }
 }

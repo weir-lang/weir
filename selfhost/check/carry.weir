@@ -348,12 +348,6 @@ fn push(cx: &mut Cx, from: usize, n: NodeId) with Alloc {
     s.push(n)
 }
 
-// Leaves of a block's values the last, its own where it has one.
-pub fn ends(cx: &mut Cx, from: usize, valued: Bool) with Alloc {
-    let n = if valued { cx.row.carry.top() } else { NOTHING };
-    push(cx, from, n)
-}
-
 // Local `l` holds the value `n` from here.
 pub fn holds(cx: &mut Cx, l: LocalId, n: NodeId) with Alloc, Panic {
     let t = cx.local_of(l).ty;
@@ -361,15 +355,9 @@ pub fn holds(cx: &mut Cx, l: LocalId, n: NodeId) with Alloc, Panic {
     let c = &mut cx.row.carry;
     let m = c.fresh(t);
     c.flow(n, m);
-    // What is stored through it is stored where it points.
-    if stores_through(cx, t) { cx.row.carry.flow(m, n) };
+    // What is stored through one that is a borrow is stored where it points.
+    c.flow(m, n);
     cx.row.carry.holders.push((Holder::Local(l), m))
-}
-
-// Whether what `t`, a borrow, leads to is stored through it: an owner is given values by any borrow of it.
-fn stores_through(cx: &mut Cx, t: TyId) -> Bool with Panic {
-    let Ty::Borrow(m, u) = cx.ty(t) else { return false };
-    m is Mutability::Mut || cx.ty(u) is Ty::Owner(_, _, _)
 }
 
 // Local `l`, a closure's own, holds what it moved out of `from`.
@@ -399,15 +387,6 @@ pub fn takes(cx: &mut Cx, l: LocalId, i: u32) with Alloc, Panic {
     c.bring(n, Carrier::Passed(code.0, i));
     c.holders.push((Holder::Local(l), n));
     c.codes.push((code, i, n))
-}
-
-// Instance `c` is made of the values `on`.
-pub fn installs(cx: &mut Cx, c: CapId, on: &[NodeId]) with Alloc, Panic {
-    if on.iter().all(|n| *n == NOTHING) { return };
-    let ns = &mut cx.row.carry;
-    let s = ns.fresh(UNIT);
-    for &n in on { ns.flow(n, s) };
-    ns.holders.push((Holder::State(c), s))
 }
 
 // `&p` or `&mut p` was made, of a `p` of type `t`, as an operand or by itself. What is stored through

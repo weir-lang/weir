@@ -85,13 +85,6 @@ impl Live {
         let t = &cx.here.trace;
         let act = t.rows[r].act;
         let lists = &t.lists;
-        // A lock whose callback ran where it is written uses nothing after that: no task moves under it.
-        let over = match act {
-            Hands(vs) | Enters(_, vs) => t.is_unlocked(vs),
-            Calls(k) => t.is_unlocked(t.calls[usize::from(k)].args),
-            _ => false,
-        };
-        if over { return };
         match act {
             Names(l) | Replaces(l, _) | Cancels(l) | Code(l) => self.uses(l),
             Misses(_) => (),
@@ -117,7 +110,7 @@ impl Live {
                 self.makes(v);
                 for &k in rows(lists, vs) { self.takes(k) }
             },
-            Answers(v, vs, _) | Inner(v, vs) => {
+            Answers(v, vs) | Inner(v, vs) => {
                 self.makes(v);
                 for &k in rows(lists, vs) { self.takes(k) }
             },
@@ -323,12 +316,7 @@ pub fn is_made(cx: &Cx, v: ValId, at: usize) -> Bool with Alloc, Panic {
     let (left, met): (Buf<usize>, BitSet<usize>) = (Buf::new(), BitSet::new());
     for r in &t.rows, k in 0usize.. {
         let made = match r.act {
-            Gone(_, w)
-            | Takes(w, _)
-            | Reads(w, _)
-            | Joins(w, _)
-            | Answers(w, _, _)
-            | Inner(w, _) => w,
+            Gone(_, w) | Takes(w, _) | Reads(w, _) | Joins(w, _) | Answers(w, _) | Inner(w, _) => w,
             Resumes(_, _, w) => w,
             Calls(c) => t.calls[c].out,
             _ => continue,
@@ -339,22 +327,6 @@ pub fn is_made(cx: &Cx, v: ValId, at: usize) -> Bool with Alloc, Panic {
         left.push(n)
     };
     if left.is_empty() { return true };
-    while let Some(n) = left.pop() {
-        for &(a, b) in &t.edges {
-            if usize::from(a.0) != n || !met.insert(usize::from(b.0)) { continue };
-            if usize::from(b.0) == to { return true };
-            left.push(usize::from(b.0))
-        }
-    };
-    false
-}
-
-// Whether row `at` may run again once it did.
-pub fn comes_back(cx: &Cx, at: usize) -> Bool with Alloc, Panic {
-    let t = &cx.here.trace;
-    let to = t.nodes.partition_point(|g| g.hi <= at);
-    let (left, met): (Buf<usize>, BitSet<usize>) = (Buf::new(), BitSet::new());
-    left.push(to);
     while let Some(n) = left.pop() {
         for &(a, b) in &t.edges {
             if usize::from(a.0) != n || !met.insert(usize::from(b.0)) { continue };

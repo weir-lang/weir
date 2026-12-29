@@ -237,16 +237,6 @@ fn read_all(cx: &mut Cx, s: &Use, l: List<TyId>) -> List<TyId> with Alloc, Panic
     cx.types.list(&out)
 }
 
-// Whether the handler of `c` has one clause that may answer its `with`.
-fn answers_once(cx: &Cx, c: CapId) -> Bool with Panic {
-    let Source::Installed(h) = cx.cap_of(c).from else { return false };
-    let n = 0;
-    for k in rows(&cx.prog.clauses, cx.prog.handler(h).clauses) {
-        if k.kind is Kind::Raise | Kind::Linear | Kind::Once { n += 1 }
-    };
-    n == 1
-}
-
 // The type of a `with` that installs `c` around `b`, whose clauses make `answer` of it.
 fn under(
     cx: &mut Cx,
@@ -277,7 +267,7 @@ fn under(
     let got = block(cx, b, if let Some(t) = fixed.or(want) { unless_group(cx, t) } else { None });
     // The acts that a clause of its own answers, whatever the body's effects are.
     let sure: Buf<usize> = Buf::new();
-    if fixed.is_some() && answers_once(cx, c) {
+    if fixed.is_some() {
         for &(on, act) in &cx.here.raised[before..] { if on == c { sure.push(act) } }
     };
     // One that goes further is the `with`'s that it goes to.
@@ -289,17 +279,14 @@ fn under(
     cx.at = end;
     let ended = cx.here.dead;
     edge::exits(cx, &sure);
-    let landed = if let Some(i) = inst {
-        origin::exits(cx, i, origin::top(cx, origin::START), ended, b.end)
-    } else {
-        None
+    if let Some(i) = inst {
+        origin::exits(cx, i, origin::top(cx, origin::START), ended, b.end);
     };
     cx.close(open);
     if answer is Open { return got };
     let Some(t) = fixed else {
         if got != NEVER { return got };
         flow::resumes(cx, start);
-        if let Some(n) = landed { origin::instead(cx, n) };
         return ERROR
     };
     // A clause may answer for the body. What comes next is not reached where none may.
@@ -581,7 +568,6 @@ pub fn guarded(cx: &mut Cx, o: &OnAbortExpr, want: Option<TyId>) -> TyId with Ch
         let i = to;
         while from < i {
             i -= 1;
-            if !turns_on(&cx.here.late[i], &bare) { continue };
             let f = cx.here.late.remove(i);
             to -= 1;
             for &of in &bares {
@@ -641,14 +627,6 @@ fn proves(g: &Guard) -> Bool with Panic {
     if let Some(e) = &b.tail { !(bare(e) is Expr::Destroy(_) | Expr::Discard(_)) } else { false }
 }
 
-// Whether `f` turns on how much of one of the locals `ls` is set.
-fn turns_on(f: &Late, ls: &Buf<LocalId>) -> Bool {
-    match f.why {
-        Unset(l, _) | Moved(l, _) | Halved(l) | Parted(l, _) | Partly(l) => ls.contains(&l),
-        _ => false,
-    }
-}
-
 // Judges what guard `g`, reached with `before`, proves at each of the aborts `met`, and what is known past
 // it there; where it is written it does not prove `there`.
 fn runs_at(cx: &mut Cx, before: Flow, g: &Guard, met: Buf<Met>, there: &[Late]) with Alloc, Panic {
@@ -692,14 +670,13 @@ fn unproved(cx: &mut Cx, at: Flow, g: &Guard) -> (Option<Truths>, Buf<Late>) wit
     let some: Buf<Late> = Buf::new();
     for &f in &out { if is_proof(f.rule) && !some.contains(&f) { some.push(f) } };
     let Some(Guarded { after, .. }) = does else { return (None, some) };
-    if let Some(t) = &mut after { t.undoes(&cx.here.terms, cx.locals.len()) };
     (after, some)
 }
 
 // Guard `g` as it runs on the path `at`, of which nothing is kept, and what is wrong there.
 fn tried(cx: &mut Cx, at: Flow, g: &Guard) -> (Option<Guarded>, Buf<Late>) with Alloc, Panic {
     let (m, late, recalls) = (cx.mark(), cx.here.late.len(), cx.here.recalls.len());
-    let (edged, locals) = (cx.here.edged.len(), cx.locals.len());
+    let locals = cx.locals.len();
     let (made, insts) = (origin::mark(cx), cx.here.trace.insts.len());
     let ended = cx.here.terms.ended.clone();
     cx.here.flow = at;
@@ -725,7 +702,6 @@ fn tried(cx: &mut Cx, at: Flow, g: &Guard) -> (Option<Guarded>, Buf<Late>) with 
         if let Some(Guarded { after: Some(t), .. }) = &mut does { t.leaves(&cx.here.terms, &kept) }
     };
     let out = Buf::from_slice(&cx.here.late[late..]);
-    out.extend_from_slice(&edge::broken_since(cx, edged));
     // The capabilities of the handlers it installed end with the walk, and so do they.
     origin::undoes(cx, made);
     cx.here.trace.insts.truncate(insts);
@@ -933,8 +909,6 @@ fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) 
     cx.row.begin(Unit_::Clause(id, count(i)));
     let (region, own) = instance(cx, h, at.effect);
     cx.here.self_ = Self_::State(id, if h.recv is Recv::Shared { Shared::Yes } else { Shared::No });
-    // Regions from here on are the clause's: none leaves it.
-    let first = cx.prog.regions.len();
     let sig = cx.prog.inst(&cx.types, cx.prog.effect(at.effect).tparams, at.args);
     sig.ambient = region;
     if row.params.len != op.params.len {
@@ -979,7 +953,7 @@ fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) 
         cx.at = p.line;
         let l = cx.local(p.name, t, code);
         carry::receives(cx, l, carry::ANY);
-        if k == 0 { descend::receives(cx, l, op) };
+        if k == 0 { descend::receives(cx, l) };
         cx.at = line
     };
     let ret = cx.types.at(op.ret, &sig);
@@ -1029,7 +1003,6 @@ fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) 
     };
     // One naming another region of the clause's own is R-Escape's. An owner takes its own along.
     let bare = unbranded(cx, t);
-    if names_from(cx, bare, first) { return ERROR };
     if !(row.kind is Terminal) {
         expect_at(cx, line, want, if bare == want { want } else { t })
     } else if (t != NEVER || cx.here.body.returned)
@@ -1039,14 +1012,6 @@ fn clause(cx: &mut Cx, id: HandlerId, i: usize, c: &ast::Clause, with_ty: TyId) 
         tells(Rule::Conform, cx.at, || say_conform::returns(cx, row.op))
     };
     t
-}
-
-// Whether `t` names a region made since there were `first`.
-fn names_from(cx: &Cx, t: TyId, first: usize) -> Bool with Alloc, Panic {
-    let rs: Buf<Region> = Buf::new();
-    cx.types.regions(t, &mut rs);
-    for r in &rs { if let Region::Of(r) = r && first <= usize::from(r.0) { return true } };
-    false
 }
 
 fn finally_(cx: &mut Cx, id: HandlerId, d: &HandlerDecl, b: &ast::Block, with_ty: TyId) with

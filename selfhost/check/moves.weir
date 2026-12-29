@@ -765,7 +765,7 @@ fn enters_again(cx: &Cx, cap: CapId, from: usize, end: usize) -> Bool with Alloc
         }
     };
     let at = once ?? return false;
-    t.ranges().iter().any(|b| from < b.0 && b.0 <= at && at < b.1) || live::comes_back(cx, at)
+    t.ranges().iter().any(|b| from < b.0 && b.0 <= at && at < b.1)
 }
 
 fn again(cx: &Cx) -> Buf<(usize, usize, Span<ValId>)> with Alloc, Panic {
@@ -1223,7 +1223,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                             wrote = put(&mut m.wrote, &ls)
                         }
                     }
-                } else if code.is_some() && may_hold(cx, f, c.what) {
+                } else if code.is_some() {
                     enters = put(&mut m.by, &ran(cx, f, s, v, c, w.row, k, known).0)
                 };
                 // A callback says what it is given by its type, but for a borrow of an element, which
@@ -1233,7 +1233,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                         && cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _)
                         && cx.here.trace.calls.iter().any(|c| c.out == v);
                 let held = if whole { value(cx, s, v) } else { lent(cx, s, v) };
-                if to is Taken::Runs && body.is_none() && may_hold(cx, f, c.what) {
+                if to is Taken::Runs && body.is_none() {
                     let entered: Buf<By> = Buf::new();
                     for &x in &made_from(cx, v, w.row) {
                         // What it is of its own the type of the whole says.
@@ -1646,7 +1646,7 @@ fn state(
         out.now.excl = cx.has_mut(t);
         // What one that stays borrows adds nothing.
         typed(cx, t, &mut out);
-        if is_code(cx, t) || cx.portable(t) { holder(cx, s, Node::Local(of), &mut out) };
+        if cx.portable(t) { holder(cx, s, Node::Local(of), &mut out) };
         // What a `portable` callback captured goes where the task does, as its caller has it.
         if let Ty::Fn(f) = cx.ty(t) && cx.types.fn_of(f).portable {
             if let Some(p) = place_of(cx, of) { out.add(Hold::Callback(p)) }
@@ -1685,7 +1685,7 @@ fn state(
             }
         };
         typed(cx, t, &mut out);
-        if is_code(cx, t) || cx.portable(t) { holder(cx, s, Node::Val(v), &mut out) }
+        if cx.portable(t) { holder(cx, s, Node::Val(v), &mut out) }
     };
     out.now = Whose::blank(Keeper::None);
     for i in l.released.iter() {
@@ -2045,11 +2045,6 @@ fn lent(cx: &mut Cx, s: &Nodes, v: ValId) -> Buf<(Hold, Whose)> with Alloc, Pani
     out.done()
 }
 
-// Whether what a value of type `t` holds is its own to say: a closure, or an answer.
-fn is_code(cx: &Cx, t: TyId) -> Bool with Panic {
-    cx.ty(t) is Ty::Fn(_) || is_answer(cx, t)
-}
-
 // What the fields of instance `i` hold, whatever its clauses are given.
 fn fielded(cx: &mut Cx, s: &Nodes, i: InstId) -> Buf<(Hold, Whose)> with Alloc, Panic {
     let out = Holding::new();
@@ -2177,25 +2172,6 @@ fn made_from(cx: &Cx, v: ValId, at: usize) -> Buf<ValId> with Alloc, Panic {
     };
     out.remove(0);
     out
-}
-
-// Whether what `c` runs may hold a closure it is given as something moves the task.
-fn may_hold(cx: &Cx, f: &Follow, c: Callee) -> Bool with Panic {
-    match c {
-        Callee::Op(i, _) => {
-            let By::Param(p) = by_of(cx, i) else { return false };
-            row::cap_at(cx, f.caps_of(cx, cx.here.row), p).is_some_and(
-                |t| row::may_move(cx, t, true),
-            )
-        },
-        Callee::Fn(g) => {
-            let open = !cx.prog.fun(g).public;
-            rows(&cx.prog.caps, cx.prog.fun(g).caps).iter().any(
-                |c| c.ty.is_some_and(|t| row::may_move(cx, t, open)),
-            )
-        },
-        _ => false,
-    }
 }
 
 // The capabilities whose clauses closure `v` may run, which call `c` at row `at` is handed as its
@@ -2326,22 +2302,9 @@ fn holder(cx: &mut Cx, s: &Nodes, n: Node, out: &mut Holding) with Alloc, Panic 
 }
 
 fn storages(cx: &mut Cx, s: &Nodes, n: Node, out: &mut Holding) with Alloc, Panic {
-    if is_locks(cx, n) { return };
     let from = shut(cx, n);
     if from != n { storage(cx, from, out) };
     for &o in &s.reach_open(cx, from) { if o.ended.is_none() { storage(cx, o.node, out) } }
-}
-
-// Whether `n` is what a lock lends its callback, or a borrow by that: the mutex is the lock's to hold.
-fn is_locks(cx: &Cx, n: Node) -> Bool with Panic {
-    let t = &cx.here.trace;
-    if t.locked.is_empty() { return false };
-    let l = match n {
-        Node::Local(l) => l,
-        Node::Val(v) if v != NONE => (origin::lent_place(t, v) ?? return false).root,
-        _ => return false,
-    };
-    t.locked.iter().any(|x| x.0 == l)
 }
 
 // The local of `Here::shut` that `n` is a borrow of; else `n`.

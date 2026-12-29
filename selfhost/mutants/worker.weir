@@ -7,6 +7,7 @@
 //   <program> run <mutants> <cases> <reach> <numbers> <from> <to> <steps> <table> <results>
 //   <program> show <mutant> <case>
 //   <program> shrink <mutant> <case>
+//   <program> several <numbers> <cases> <from> <to>
 //
 // `cases` is a file of paths, a line each, `numbers` one of mutants; `from` and `to` are lines of either.
 // `table` says of each mutant what it is and `results` what others came to (mutants::sweep).
@@ -18,7 +19,7 @@ use std::map::{HashMap};
 use std::string::{eprintln, println};
 use std::wire::{Cursor, put_u64_le};
 use mutants::shrink::{shrunk};
-use mutants::live::{MOST, alarm, begin, confine, is_met, left, record};
+use mutants::live::{MOST, alarm, begin, begin_several, confine, is_met, left, put_on, record};
 
 // What a case without an end is stopped after, and what every run may go past its case's own steps by.
 const MOST_STEPS: u64 = 400_000_000;
@@ -136,6 +137,7 @@ pub fn serve(judge: fn(&[u8], Buf<u8>, &mut Buf<u8>)) -> ExitCode with
             println(f"{&out[..]}")
         },
         b"shrink" if words.len() == 3 => shrink(&words, judge),
+        b"several" if words.len() == 5 => several(&words, judge),
         _ => {
             eprintln("usage: <program> record <mutants> <cases> <from> <to>");
             return ExitCode::from(2)
@@ -218,6 +220,36 @@ fn ran(words: &[Buf<u8>], judge: fn(&[u8], Buf<u8>, &mut Buf<u8>)) with
         println(f"m {id}");
         w.mutant(id, most, judge);
         alarm(0)
+    }
+}
+
+// Judges cases with none and with all of the mutants of a file on, and prints after `d` and a case's line
+// the two answers, where they differ, each after a line `=`. The line of each case comes before, after `k`:
+// a mutant may end the process.
+fn several(words: &[Buf<u8>], judge: fn(&[u8], Buf<u8>, &mut Buf<u8>)) with
+    Sys portable,
+    Alloc portable,
+    Panic,
+    Stdout,
+{
+    let numbers = lines(&read(&words[1]).expect("the mutants")[..]);
+    let cases = lines(&read(&words[2]).expect("the cases")[..]);
+    for i in 0..numbers.len() { put_on(number(&numbers, i)) };
+    let (own, other): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+    for k in number(words, 3)..min(number(words, 4), cases.len()) {
+        println(f"k {k}");
+        let text = read(&cases[k]).expect("a case");
+        own.clear();
+        begin(0, MOST_STEPS);
+        alarm(SECONDS);
+        judge(&cases[k], text.clone(), &mut own);
+        other.clear();
+        begin_several(MOST_STEPS);
+        alarm(SECONDS);
+        judge(&cases[k], text, &mut other);
+        alarm(0);
+        begin(0, MOST_STEPS);
+        if own.as_slice() != other.as_slice() { println(f"d {k}\n=\n{&own[..]}\n=\n{&other[..]}") }
     }
 }
 

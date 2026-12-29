@@ -12,7 +12,7 @@ use check::decl::{Shape};
 use check::kind::{parts_of};
 use check::raw::{is_raw};
 use check::same::{Arg, args_of, same_head};
-use check::types::{DataId, ParamId, Ty, TyId, U8};
+use check::types::{ParamId, Ty, TyId, U8};
 use elab::name::{Name};
 
 struct Asked: forget copy {
@@ -35,20 +35,17 @@ struct Stock {
     known: Bool,
     all: Buf<TyId>,
     set: HashSet<TyId>,
-    // Those of which a type parameter leaves something open.
-    open: Buf<TyId>,
 }
 
 impl Stock {
     fn new() -> Stock with Alloc {
-        Stock { known: true, all: Buf::new(), set: HashSet::new(), open: Buf::new() }
+        Stock { known: true, all: Buf::new(), set: HashSet::new() }
     }
 
     fn adds(&mut self, cx: &mut Cx, t: TyId) with Alloc, Panic {
         let t = cx.types.bare(t);
         if !self.set.insert(t) { return };
-        self.all.push(t);
-        if is_loose(cx, t) { self.open.push(t) }
+        self.all.push(t)
     }
 }
 
@@ -172,15 +169,11 @@ fn led(cx: &mut Cx, t: TyId, written: Bool) -> Stock with Alloc, Panic {
 fn meets(cx: &Cx, there: &Stock, to: &Stock) -> Bool with Alloc, Panic {
     if !there.known || !to.known { return true };
     to.all.iter().any(|u| {
-        // One that is known whole is there as it is, a view's elements aside.
-        let whole = !is_loose(cx, *u) && !(cx.ty(*u) is Ty::Slice(_) | Ty::Array(_, _));
+        // One is there as it is, a view's elements aside.
         there.set.contains(u)
-            || (if whole { &there.open } else { &there.all }).iter().any(|v| same(cx, *u, *v, &[]))
+            || cx.ty(*u) is Ty::Slice(_) | Ty::Array(_, _)
+                && there.all.iter().any(|v| same(cx, *u, *v, &[]))
     })
-}
-
-fn is_loose(cx: &Cx, t: TyId) -> Bool with Panic {
-    is_open(cx.ty(t)) || cx.types.has_params(t)
 }
 
 // Whether a value of type `t` may have a handle in it, past no borrow.
@@ -221,59 +214,6 @@ pub fn holds_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
         }
     };
     false
-}
-
-// Whether a value of type `t` reaches code, or storage around it that a store may land in.
-pub fn ways(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    let held: Buf<TyId> = Buf::new();
-    stores(cx, t, &mut held);
-    let i = 0usize;
-    while i < held.len() {
-        if i > MOST { return true };
-        match cx.ty(held[i]) {
-            Fn(_) | Dyn(_, _, _, _) | Owner(_, _, _) | Queue(_, _) | Slots(_, _) => return true,
-            Ref(_, _)
-            | Gen(_, _)
-            | Rc(_, _, _)
-            | Ptr(_, _)
-            | Borrow(Mutability::Mut, _) => return true,
-            Borrow(_, u) => {
-                stores(cx, u, &mut held);
-            },
-            _ => (),
-        };
-        i += 1
-    };
-    false
-}
-
-// Whether no part of a value of type `holder` can store what one of type `handed` borrows: every borrow
-// that this holds or leads to is shared, each of that is an `&mut`, which no code makes of a shared one,
-// and neither has an opaque part or a raw pointer (R-Store clause 16).
-pub fn unlike(cx: &mut Cx, handed: TyId, holder: TyId) -> Bool with Alloc, Panic {
-    cx.has_mut(holder)
-        && all_are(cx, handed, Mutability::Shared)
-        && all_are(cx, holder, Mutability::Mut)
-}
-
-// Whether a value of type `t` leads to borrows, all of mode `m`, and to nothing that could hide another.
-fn all_are(cx: &mut Cx, t: TyId, m: Mutability) -> Bool with Alloc, Panic {
-    let out: Buf<TyId> = Buf::new();
-    if !stores(cx, t, &mut out) { return false };
-    let some = false;
-    let i = 0usize;
-    while i < out.len() {
-        match cx.ty(out[i]) {
-            Ptr(_, _) => return false,
-            Borrow(n, u) => {
-                if n != m || !stores(cx, u, &mut out) { return false };
-                some = true
-            },
-            _ => (),
-        };
-        i += 1
-    };
-    some
 }
 
 // Whether storage of type `s` may hold a value of type `t`, whole or as a part.
@@ -396,36 +336,6 @@ pub fn reaches_raw(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     false
 }
 
-// Whether what a value of type `from` stores or leads to may be where a borrow that a value of type `to`
-// holds points, once code that sees both types stored it there.
-pub fn serves(cx: &mut Cx, from: TyId, to: TyId) -> Bool with Alloc, Panic {
-    // A type parameter's value is of any type.
-    if cx.types.has_params(from) || cx.types.has_params(to) { return true };
-    if let Some(&b) = cx.holds.serves.get(&(from, to)) { return b };
-    let b = may_serve(cx, from, to);
-    cx.holds.serves.insert((from, to), b);
-    b
-}
-
-fn may_serve(cx: &mut Cx, from: TyId, to: TyId) -> Bool with Alloc, Panic {
-    let borrows: Buf<TyId> = Buf::new();
-    positions(cx, to, &mut borrows);
-    // A write may go on past a borrow that lets it.
-    for &b in &borrows { if !(cx.ty(b) is Ty::Borrow(_, _)) || cx.has_mut(b) { return true } };
-    let there = laid(cx, from, &[], Past::All) ?? return true;
-    // Those lend bytes that no part of their type says.
-    if there.iter().any(|p| cx.ty(p.0) is Ty::Fd | Ty::Mem(_)) { return true };
-    for &b in &borrows {
-        let u = cx.types.pointee(b) ?? b;
-        let u = cx.types.bare(u);
-        for &(p, _) in &there {
-            let p = cx.types.bare(p);
-            if same(cx, u, p, &[]) { return true }
-        }
-    };
-    false
-}
-
 // Whether a value of `t` may have in it one of a type parameter that `u` names.
 pub fn shares(cx: &mut Cx, t: TyId, u: TyId) -> Bool with Alloc, Panic {
     let of = opened(cx, u);
@@ -448,9 +358,7 @@ fn opened(cx: &mut Cx, t: TyId) -> HashSet<ParamId> with Alloc, Panic {
             Fn(f) | Dyn(_, _, _, f) => {
                 let f = cx.types.fn_of(f);
                 left.push(f.ret);
-                for c in cx.types.caps.at(f.caps) { left.extend_from_slice(cx.types.tys(c.args)) };
-                let ps = Buf::from_slice(cx.types.tys(f.params));
-                for &u in &ps { if ways(cx, u) { left.push(u) } }
+                for c in cx.types.caps.at(f.caps) { left.extend_from_slice(cx.types.tys(c.args)) }
             },
             _ => {
                 let inner: Buf<Arg> = Buf::new();
@@ -596,11 +504,6 @@ pub fn holds_elements(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     in_place(cx, t, true, |_, t| t is Ty::Ptr(_, _) | Ty::Slice(_))
 }
 
-// Whether a value of type `t` holds one of `d`, itself.
-pub fn holds_data(cx: &mut Cx, t: TyId, d: DataId) -> Bool with Alloc, Panic {
-    in_place(cx, t, true, |_, t| if let Ty::Named(e, _, _) = t { e == d } else { false })
-}
-
 // Whether a write of a value of type `t` may change a shape: an enum's variant, or which elements a
 // struct with raw storage holds (R-ShapeStable clause 3). Those of a mutex are its own to change.
 pub fn holds_shape(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
@@ -647,15 +550,6 @@ pub fn reaches_written_shape(cx: &mut Cx, t: TyId, into: TyId, closed: &[ParamId
     let there = laid(cx, into, of, Past::Written);
     let b = points_there(cx, t, there, of);
     cx.holds.written_shapes.insert(asked, b);
-    b
-}
-
-// The same, of the shapes that such storage holds itself, not past the borrows that lie there.
-pub fn reaches_own_shape(cx: &mut Cx, t: TyId, into: TyId) -> Bool with Alloc, Panic {
-    if let Some(&b) = cx.holds.own_shapes.get(&(t, into)) { return b };
-    let there = laid(cx, into, &[], Past::None);
-    let b = points_there(cx, t, there, &[]);
-    cx.holds.own_shapes.insert((t, into), b);
     b
 }
 
