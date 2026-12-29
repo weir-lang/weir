@@ -334,6 +334,7 @@ impl Renumber for Did {
         fields(self, to);
         match self {
             Did::Exits(from) => *from += to.at.acts,
+            Did::Drives(_, _, at) => *at += to.at.acts,
             Did::Fits(_, _, _, own, _) => *own += count(to.at.owned),
             _ => (),
         }
@@ -927,6 +928,12 @@ pub struct Noted: forget copy {
 
 // What `e` is as code, its literal numbered `own`.
 fn code(cx: &mut Cx, e: &Expr, own: CodeId) -> Given_ with Alloc, Panic {
+    let line = line_of(cx, e);
+    code_from(cx, e, own, line)
+}
+
+// The same of one in what starts at `line`, where one that starts there too says no line of its own.
+fn code_from(cx: &mut Cx, e: &Expr, own: CodeId, line: u32) -> Given_ with Alloc, Panic {
     match bare(e) {
         Expr::Closure(_) => Given_::Literal(own),
         Expr::Var(n) => {
@@ -938,13 +945,14 @@ fn code(cx: &mut Cx, e: &Expr, own: CodeId) -> Given_ with Alloc, Panic {
         _ => {
             // A callback is passed on by its name alone.
             let e = within(e) ?? return Given_::None;
+            let line = if let Expr::At(l, _) = e { *l } else { line };
             if let (Expr::Closure(_), Some(c)) = (bare(e), cx.row.code_written(
                 cx.row.unit(),
-                line_of(cx, e),
+                line,
             )) {
                 return Given_::Literal(c)
             };
-            if let Given_::Literal(c) = code(cx, e, own) {
+            if let Given_::Literal(c) = code_from(cx, e, own, line) {
                 Given_::Literal(c)
             } else {
                 Given_::None
@@ -2642,6 +2650,9 @@ impl Follow {
         Panic,
     {
         let out = Aborts::new();
+        // What is asked up to the act after one that comes last in the unit is of no other's.
+        let at = (at.0, at.1.min(self.places(u).1));
+        if at.1 <= at.0 { return out };
         let tasks: Buf<CodeId> = Buf::new();
         if but.is_some() && but != Some(UNDRIVEN) {
             for a in &self.did[at.0..at.1] {
