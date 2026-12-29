@@ -9,6 +9,8 @@ use std::set::{HashSet};
 use std::string::{Display, Fmt, String, ToBuf, append_fmt, joined, put_str};
 use ast;
 use ast::{BoundAttr, BoundOptIn, CapParam, FnDecl, GroundAtom, Program};
+use check::aside;
+use check::aside::{Takes};
 use check::backings::{solved};
 use check::meets;
 use check::meets::{Whose};
@@ -603,6 +605,7 @@ fn cap_name(cx: &Cx, caps: Span<decl::CapParam>, i: u32) -> &{cx} [u8] with Pani
 fn moved(
     cx: &mut Cx,
     u: usize,
+    ts: Span<decl::TParam>,
     caps: Span<decl::CapParam>,
     ps: Span<decl::Param>,
     by: &Told,
@@ -641,6 +644,7 @@ fn moved(
         };
         because(f"carries an abort through {cap(i)} across a move", &mut whys, out)
     };
+    beside(cx, by, u, Takes { caps, params: ps, tparams: ts }, out);
     for &p in &Buf::from_slice(rows(&cx.prog.params, ps)), i in 0u32.. {
         if !cx.borrows(p.ty) && !(cx.ty(p.ty) is Ty::Fn(_)) { continue };
         let whys: Buf<String> = Buf::new();
@@ -676,6 +680,11 @@ fn moved(
         };
         because(f"holds {param_name(cx, p.name)} across a migration", &mut whys, out)
     }
+}
+
+// Which of the capabilities of unit `u` it enters beside what writes region storage.
+fn beside(cx: &mut Cx, by: &Told, u: usize, t: Takes, out: &mut Buf<u8>) with Alloc, Panic {
+    aside::lines(cx, t, by.besides.beside(u), &by.needs[u][..], out)
 }
 
 // Those of unit `u` by an op of a capability that it does not ask to move no task.
@@ -910,7 +919,7 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
     };
     if let Some((g, _)) = b.of {
         let ps = cx.prog.fun(g).params;
-        moved(cx, b.u, b.caps, ps, by, out);
+        moved(cx, b.u, b.tparams, b.caps, ps, by, out);
         let to: Buf<Name> = Buf::new();
         for p in 0u32..ps.len {
             let q = rows(&cx.prog.params, ps)[p];
@@ -921,6 +930,8 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
         names(cx, "enters the backing of ", &to, out);
         if !to.is_empty() { out.push(b'\n') };
         footprint(cx, g, by.prints.of(b.u), out)
+    } else {
+        beside(cx, by, b.u, Takes { caps: b.caps, params: Span::none(), tparams: b.tparams }, out)
     };
     destroys(cx, b.tparams, by, out);
     if let Some((g, d)) = b.of { callbacks(cx, g, d, b.u, by, out) };

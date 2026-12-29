@@ -397,8 +397,8 @@ impl<'p> Checker<'p> {
             let (c, f) = (r.split_once(" across a move: "))
                 .ok_or_else(|| format!("`{l}` is no interface line"))?;
             s.holds_aborts.insert(n.cap(c)?, fact(n, f)?);
-        } else if let Some((c, by)) = (l.strip_prefix(ifacetext::ENTERS))
-            .and_then(|r| r.split_once(ifacetext::BESIDE_TASKS))
+        } else if let Some((c, by)) =
+            (l.strip_prefix(ifacetext::ENTERS)).and_then(|r| r.split_once(ifacetext::BESIDE_TASKS))
         {
             let mut writers = BTreeSet::new();
             for w in split_list(by) {

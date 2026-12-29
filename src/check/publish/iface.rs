@@ -274,13 +274,24 @@ fn beside_lines<'a>(
     name: &'a dyn Fn(&usize) -> String,
 ) -> impl Iterator<Item = String> + 'a {
     beside.iter().map(move |(i, by)| {
-        let by = by.iter().map(|w| match w {
-            PutBy::Own(s) => s.to_string(),
-            PutBy::Cap(j) => format!("{THROUGH}{}", name(j)),
-            PutBy::Callback(g) => format!("{CALLING}{g}"),
-            PutBy::Backing => format!("{THROUGH}{A_BACKING}"),
+        // The storage in the order of its text, as in the other lines that list some.
+        let own: BTreeSet<String> = (by.iter())
+            .filter_map(|w| match w {
+                PutBy::Own(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        let others = by.iter().filter_map(|w| match w {
+            PutBy::Own(_) => None,
+            PutBy::Cap(j) => Some(format!("{THROUGH}{}", name(j))),
+            PutBy::Callback(g) => Some(format!("{CALLING}{g}")),
+            PutBy::Backing => Some(format!("{THROUGH}{A_BACKING}")),
         });
-        format!("{ENTERS}{}{BESIDE_TASKS}{}", name(i), list(by))
+        format!(
+            "{ENTERS}{}{BESIDE_TASKS}{}",
+            name(i),
+            list(own.into_iter().chain(others))
+        )
     })
 }
 

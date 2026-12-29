@@ -239,6 +239,33 @@ pub fn shared(cx: &Cx, c: Name, at: u32) -> Told with Alloc, Panic {
     t.note(at, "read here while the `with` body runs")
 }
 
+// Whose code enters a capability beside a task: a function, a handler, the box or callback that this local
+// is, or the glue of a value that ends here.
+pub enum Runs: forget copy {
+    Fn(FnId),
+    Handler(HandlerId),
+    Code(LocalId),
+    Glue,
+}
+
+// Such code enters `d` while it writes `w`, which the state of `d` reaches.
+pub fn enters(cx: &Cx, by: Runs, d: InstId, w: Storage) -> Told with Alloc, Panic {
+    let who = match by {
+        Fn(g) => String::from_fmt(f"`{show::text(cx, cx.prog.fun(g).name)}`"),
+        Handler(h) => String::from_fmt(f"`{show::text(cx, cx.prog.handler(h).name)}`"),
+        Code(l) => String::from_fmt(f"`{named(cx, l)}`"),
+        Glue => String::from_str("this"),
+    };
+    let name = say_loan::instance(cx, d);
+    let what = match w {
+        Storage::Of(r) => String::from_fmt(f"storage of region `{show::region(cx, r)}`"),
+        Past(t) => String::from_fmt(f"the storage behind `{show::ty(cx, t)}`'s values"),
+    };
+    told(
+        f"{who} enters `{name}` while it writes {what}, one of the two in a task that may run on another thread, and `{name}` reads that storage through its state: a data race (share it through `Atomic` or `Mutex`)",
+    )
+}
+
 fn named(cx: &Cx, l: LocalId) -> String with Alloc, Panic {
     if l == SELF { String::from_str("self") } else { show::local(cx, l) }
 }

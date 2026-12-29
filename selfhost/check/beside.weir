@@ -14,21 +14,27 @@ use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
 use std::set::{HashSet};
 use std::string::{String, joined};
-use ast::{BoundOptIn, Dispatch, Mutability, RegionClass};
+use ast::{Dispatch, Mutability, RegionClass};
 use builtin::{Generational, Op, Raw, Slot};
+use check::aside;
+use check::aside::{Aside};
 use check::backings;
 use check::canon;
 use check::carry::{carries};
+use check::cells;
+use check::cells::{Reached};
 use check::cx::{Cx, LocalId, Self_, Source};
 use check::decl;
 use check::decl::{CapParam, FnId, Handler, HandlerId};
 use check::excl::{param_at};
 use check::entering;
+use check::handled::{once};
 use check::holds::{lies, pointees};
 use check::kind::{MOST, parts_of};
 use check::meets;
 use check::meets::{MADE, Whose};
 use check::moves::{Taken, by_of, owns, place_of, taking};
+use check::nature;
 use check::nature::{Nature};
 use check::nodes::{Along, Followed, Node, Nodes, Origin, lands};
 use check::origin;
@@ -42,7 +48,7 @@ use check::row::{By, Did, Follow, UnitRow, Unit_};
 use check::say_bound::{because};
 use check::say_canon;
 use check::say_task;
-use check::say_task::{Doing, Taker};
+use check::say_task::{Doing, Runs, Taker};
 use check::show;
 use check::puts::{Put, given_said, said};
 use check::spawn::{crosses, undecided};
@@ -105,6 +111,10 @@ struct Puts {
     given: Buf<(u32, Storage)>,
     // The parameters that bring an owner whose backing it runs (R-Owner clause 9).
     draws: Buf<u32>,
+    // Those of its capability parameters that it enters beside what writes region storage.
+    beside: Buf<Aside>,
+    // Those that the tasks it leaves running on another enter: each with that one before it.
+    left: Buf<(u32, u32)>,
 }
 
 // A task on capability parameter `.0`, which reads or writes behind parameter `.1`.
@@ -144,6 +154,8 @@ impl Beside {
             && p.tasks.is_empty()
             && p.given.is_empty()
             && p.draws.is_empty()
+            && p.beside.is_empty()
+            && p.left.is_empty()
     }
 }
 
@@ -151,6 +163,10 @@ impl Besides {
     // What the capabilities that unit `u` gives its callback parameters write, each with that.
     pub fn given(&self, u: usize) -> &[(u32, Storage)] with Panic {
         &self.puts[u].given
+    }
+    // The capabilities that unit `u` enters beside what writes region storage.
+    pub fn beside(&self, u: usize) -> &[Aside] with Panic {
+        &self.puts[u].beside
     }
     // What judging `u` found of it, for the other twins (check::twin).
     pub fn of(&self, u: usize, is: Unit_) -> Beside with Alloc, Panic {
@@ -185,6 +201,8 @@ impl Besides {
                 tasks: Buf::new(),
                 given: Buf::new(),
                 draws: Buf::new(),
+                beside: Buf::new(),
+                left: Buf::new(),
             };
             puts.push(none)
         };
@@ -212,6 +230,9 @@ struct Task {
     ambient: Buf<Access>,
     // The capability whose handler it is, where it is one that runs beside its body.
     of: Option<Name>,
+    // The instances that it enters, where it is of a function that said no more of it: that told what it
+    // does beside it itself.
+    enters: Buf<InstId>,
 }
 
 impl Task {
@@ -231,6 +252,7 @@ impl Task {
             within: None,
             ambient: Buf::new(),
             of: None,
+            enters: Buf::new(),
         }
     }
 
@@ -388,6 +410,7 @@ pub fn beside(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Besides) with Check
     learns(cx, f, &does, &tasks, b);
     resumes(cx, &f.units[cx.here.row], &tasks, b);
     instances(cx, b, n, &mut tasks);
+    asides(cx, f, n, b, (&does, &olds), &mut tasks);
     if tasks.is_empty() { return };
     turns(cx, &tasks, &turned, &mut does);
     finds(cx, &mut tasks, &put);
@@ -802,6 +825,7 @@ fn handed(
                 within,
                 ambient,
                 of: None,
+                enters: Buf::new(),
             })
         }
     };
@@ -903,6 +927,21 @@ fn left(
         if its.is_empty() && ambient.is_empty() { continue };
         let made = cx.here.trace.rows[row].line;
         out.push(Task { ambient, ..Task::passed(row, on, its, is_cross(cx, on), made) })
+    };
+    enter(cx, &b.puts[v].left, row, caps, out)
+}
+
+// Adds the tasks that a call at row `row` with `caps` leaves entering some of those, by `left`.
+fn enter(cx: &Cx, left: &[(u32, u32)], row: usize, caps: Span<InstId>, out: &mut Buf<Task>) with
+    Alloc,
+    Panic,
+{
+    let caps = rows(&cx.here.trace.deps, caps);
+    for &(on, of) in left {
+        let on = caps.get(usize::from(on)).copied() ?? continue;
+        let enters = entering::reached(cx, caps.get(usize::from(of)).copied() ?? continue);
+        let made = cx.here.trace.rows[row].line;
+        out.push(Task { enters, ..Task::passed(row, on, Buf::new(), is_cross(cx, on), made) })
     }
 }
 
@@ -1010,39 +1049,7 @@ fn learns(cx: &mut Cx, f: &Follow, does: &Buf<Access>, tasks: &Buf<Task>, b: &mu
 fn entered(cx: &Cx, f: &Follow, b: &Besides) -> Buf<u32> with Alloc, Panic {
     let t = &cx.here.trace;
     let is: Buf<InstId> = Buf::new();
-    for r in &t.rows {
-        match r.act {
-            Raises(i, _, _) | Panics(i) => is.push(i),
-            Calls(k) => {
-                let c = t.calls[usize::from(k)];
-                if let Callee::Op(i, _) = c.what { is.push(i) };
-                is.extend_from_slice(rows(&t.deps, c.caps))
-            },
-            Finishes(i) => {
-                let at = t.insts[usize::from(i.0)];
-                let Source::Installed(h) = at.from else { continue };
-                let given = rows(&t.deps, at.given);
-                for &k in &b.puts[f.finally_of(h) ?? continue].caps {
-                    if let Some(&j) = given.get(usize::from(k)) { is.push(j) }
-                }
-            },
-            // The glue of a value that ends there.
-            Does(from, to) => for k in from..to {
-                for (u, caps) in f.supplied(cx, f.act(k)) {
-                    if !(f.units[u].is is Unit_::Glue(_)) { continue };
-                    for &k in &b.puts[u].caps {
-                        if let Some(i) = instance(
-                            cx,
-                            caps.get(usize::from(k)).copied() ?? continue,
-                        ) {
-                            is.push(i)
-                        }
-                    }
-                }
-            },
-            _ => (),
-        }
-    };
+    for r in 0..t.rows.len() { enters_at(cx, f, b, r, &mut is) };
     let out: Buf<u32> = Buf::new();
     let met: BitSet<u32> = BitSet::new();
     for &i in &is {
@@ -1054,6 +1061,368 @@ fn entered(cx: &Cx, f: &Follow, b: &Besides) -> Buf<u32> with Alloc, Panic {
         }
     };
     out
+}
+
+// Adds the instances whose clauses row `row` runs.
+fn enters_at(cx: &Cx, f: &Follow, b: &Besides, row: usize, is: &mut Buf<InstId>) with Alloc, Panic {
+    let t = &cx.here.trace;
+    match t.rows[row].act {
+        Raises(i, _, _) | Panics(i) => is.push(i),
+        Calls(k) => {
+            let c = t.calls[usize::from(k)];
+            if let Callee::Op(i, _) = c.what { is.push(i) };
+            is.extend_from_slice(rows(&t.deps, c.caps))
+        },
+        Finishes(i) => {
+            let at = t.insts[usize::from(i.0)];
+            let Source::Installed(h) = at.from else { return };
+            let given = rows(&t.deps, at.given);
+            for &k in &b.puts[f.finally_of(h) ?? return].caps {
+                if let Some(&j) = given.get(usize::from(k)) { is.push(j) }
+            }
+        },
+        // The glue of a value that ends there.
+        Does(from, to) => for k in from..to {
+            if let Did::Uses(c, _) | Did::Frees(c) = f.act(k).did && let Some(i) = instance(cx, c) {
+                is.push(i)
+            };
+            for (u, caps) in f.supplied(cx, f.act(k)) {
+                if !(f.units[u].is is Unit_::Glue(_)) { continue };
+                for &k in &b.puts[u].caps {
+                    if let Some(i) = instance(cx, caps.get(usize::from(k)).copied() ?? continue) {
+                        is.push(i)
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+// What a row does that a task beside it may meet (clause 25).
+struct Met {
+    // The storage that it writes, but by the parameters of the closure it is in.
+    puts: Buf<Storage>,
+    // The same by those.
+    given: Buf<Storage>,
+    // The capabilities that it enters of those that whoever runs the code supplies.
+    enters: Buf<InstId>,
+    // The callback parameters it calls that may write.
+    calls: Buf<u32>,
+    // Whether it runs the backing of an owner that the unit is handed.
+    backing: Bool,
+}
+
+impl Met {
+    fn new() -> Met with Alloc {
+        Met {
+            puts: Buf::new(),
+            given: Buf::new(),
+            enters: Buf::new(),
+            calls: Buf::new(),
+            backing: false,
+        }
+    }
+
+    fn joins(&mut self, by: &Met) with Alloc {
+        for &w in &by.puts { once(&mut self.puts, w) };
+        for &i in &by.enters { once(&mut self.enters, i) };
+        for &p in &by.calls { once(&mut self.calls, p) };
+        self.backing |= by.backing
+    }
+
+    // What of it writes, `Cap`s by their instances.
+    fn writers(&self, cx: &Cx, f: &Follow) -> Buf<aside::By> with Alloc, Panic {
+        let out: Buf<aside::By> = Buf::new();
+        for &w in &self.puts { out.push(aside::By::Own(w)) };
+        for &i in &self.enters { if writes_unseen(cx, f, i) { out.push(aside::By::Cap(i.0)) } };
+        for &p in &self.calls { out.push(aside::By::Callback(p)) };
+        if self.backing { out.push(aside::By::Backing) };
+        out
+    }
+}
+
+// Whether the clauses of capability `i`, which whoever runs the code supplies, may write storage it does not
+// see: not where its token may go to another thread (R-SharedState), as each of the root's may.
+fn writes_unseen(cx: &Cx, f: &Follow, i: InstId) -> Bool with Panic {
+    let Source::Param(k) = cx.here.trace.insts[i.0].from else { return true };
+    if f.is_root(cx, cx.here.row) { return false };
+    let t = row::cap_at(cx, f.caps_of(cx, cx.here.row), k) ?? return true;
+    !nature::says(cx, t, false, Nature::Portable)
+}
+
+// Whether the code is given `i` by whoever runs it, or a closure in it is.
+fn is_given(cx: &Cx, i: InstId) -> Bool with Panic {
+    cx.here.trace.insts[i.0].from is Source::Param(_) | Closure
+}
+
+// What a task does that code beside it may meet.
+struct Beside_ {
+    // Whether it may run on another thread, and by which parameter where that turns on its bound.
+    may: Bool,
+    on: Option<u32>,
+    enters: Buf<InstId>,
+    puts: Buf<Storage>,
+}
+
+// Code that a row runs, given capabilities, where one is known, and values, or that ends one of type `ty`.
+struct Ran {
+    by: Runs,
+    caps: Buf<Option<InstId>>,
+    args: Buf<ValId>,
+    ty: Option<TyId>,
+}
+
+impl Ran {
+    fn cap(&self, k: u32) -> Option<InstId> {
+        self.caps[..].get(usize::from(k)).copied()?
+    }
+}
+
+// What writes there: storage of the code here, and what only its callers see write.
+struct Written {
+    puts: Buf<Storage>,
+    unseen: Buf<aside::By>,
+    on: Option<u32>,
+}
+
+impl Written {
+    fn new() -> Written with Alloc {
+        Written { puts: Buf::new(), unseen: Buf::new(), on: None }
+    }
+}
+
+// Row `row` enters `of` by the code `by`, which writes meanwhile what the state of `of` reaches.
+struct Entry: forget copy {
+    row: usize,
+    by: Runs,
+    of: InstId,
+    writes: Storage,
+}
+
+// Finds what each row does beside a task, and what those of `tasks` do that only enter something.
+handler Meeting(
+    f: &Follow,
+    b: &Besides,
+    olds: &Buf<(Node, Node)>,
+    does: &Buf<Access>,
+    mut tasks: &mut Buf<Task>,
+    all: &mut Buf<Met>,
+    sees: &mut Buf<Beside_>,
+) for Along with Alloc, Panic {
+    fallible fn at(cx, act, s) {
+        let w = Walk { f: self.f, b: self.b, s, olds: self.olds, tasked: true };
+        self.all[act] = w.met(cx, act, self.does);
+        let (bodies, tasks) = (cx.here.trace.ranges(), replace(self.tasks, Buf::new()));
+        for x in &mut tasks, i in 0usize.. {
+            if x.row != act { continue };
+            // What the state of each reaches the task reads.
+            for &d in &x.enters {
+                for &w in &unnamed::hands_of(cx, s, d, true, &Buf::new()) {
+                    x.does.push(match w {
+                        Of(r) => access(Node::Region(r), None, false, Doing::None),
+                        Past(t) => behind_type(t, false, Doing::None),
+                    })
+                }
+            };
+            self.sees[i] = w.beside(cx, x, self.all, &bodies)
+        };
+        *self.tasks = tasks
+    }
+}
+
+// Finds what the code that each row runs enters beside a task: `out` is of the instances of the unit, and
+// `found` has those that meet what is written.
+handler Entering(
+    f: &Follow,
+    b: &Besides,
+    olds: &Buf<(Node, Node)>,
+    all: &Buf<Met>,
+    mut out: &mut Buf<Aside>,
+    mut found: &mut Buf<Entry>,
+) for Along with Alloc, Panic {
+    fallible fn at(cx, act, s) {
+        let (out, found) = (replace(self.out, Buf::new()), replace(self.found, Buf::new()));
+        let w = Walk { f: self.f, b: self.b, s, olds: self.olds, tasked: false };
+        w.asides(cx, act, self.all, &mut out, &mut found);
+        *self.out = out;
+        *self.found = found
+    }
+}
+
+// Judges that no code the unit runs enters a capability beside what its state reaches, one of the two in a
+// task that may run on another thread, and learns what the unit enters so of its own (clause 25).
+fn asides(
+    cx: &mut Cx,
+    f: &Follow,
+    n: &Followed,
+    b: &mut Besides,
+    of: (&Buf<Access>, &Buf<(Node, Node)>),
+    tasks: &mut Buf<Task>,
+) with Checking {
+    let (does, olds) = of;
+    let runs = runs_beside(cx, f, b);
+    if tasks.is_empty() && !runs { return };
+    let all: Buf<Met> = Buf::new();
+    for _ in &cx.here.trace.rows { all.push(Met::new()) };
+    let sees: Buf<Beside_> = Buf::new();
+    for _ in &*tasks {
+        sees.push(Beside_ { may: false, on: None, enters: Buf::new(), puts: Buf::new() })
+    };
+    {
+        with Meeting(f, b, olds, does, &mut *tasks, &mut all, &mut sees);
+        n.replay(cx)
+    };
+    let out = pairs(cx, f, tasks, &sees, &all);
+    let found: Buf<Entry> = Buf::new();
+    if runs || out.iter().any(|a| cx.here.trace.insts[a.of].from is Closure) {
+        with Entering(f, b, olds, &all, &mut out, &mut found);
+        n.replay(cx)
+    };
+    for &e in &found {
+        let line = cx.here.trace.rows[e.row].line;
+        tells(Rule::Spawn, line, || say_task::enters(cx, e.by, e.of, e.writes))
+    };
+    let param = |i: u32| {
+        if let Source::Param(k) = cx.here.trace.insts[i].from { Some(k) } else { None }
+    };
+    let (beside, left): (Buf<Aside>, Buf<(u32, u32)>) = (Buf::new(), Buf::new());
+    for a in &out {
+        let by = match a.by {
+            // One that the unit owns is gone where it returns.
+            Own(Storage::Of(r)) if owner_of(cx, r).is_some() => continue,
+            Cap(i) => aside::By::Cap(param(i) ?? continue),
+            by => by,
+        };
+        once(&mut beside, Aside { of: param(a.of) ?? continue, by, on: a.on })
+    };
+    for x in &*tasks, z in &sees {
+        let on = param(x.on.0) ?? continue;
+        for i in &z.enters { once(&mut left, (on, param(i.0) ?? continue)) }
+    };
+    let p = &mut b.puts[cx.here.row];
+    p.beside = beside;
+    p.left = left
+}
+
+// Whether the unit runs code that may enter a capability it is given beside a task.
+fn runs_beside(cx: &mut Cx, f: &Follow, b: &Besides) -> Bool with Alloc, Panic {
+    let of = |h: HandlerId| -> Bool {
+        let s = f.units_of(h);
+        (usize::from(s.at)..usize::from(s.at + s.len)).iter().any(|u| !b.beside(u).is_empty())
+    };
+    for r in 0..cx.here.trace.rows.len() {
+        let some = match cx.here.trace.rows[r].act {
+            Calls(k) => {
+                let c = cx.here.trace.calls[k];
+                c.caps.len != 0
+                    && match c.what {
+                        Callee::Fn(g) => match f.unit_of(g) {
+                            Some(u) => !b.beside(u).is_empty(),
+                            None => !aside::said(cx, g).is_empty(),
+                        },
+                        Unseen(l) => !is_own_callback(cx, l),
+                        _ => false,
+                    }
+            },
+            Installs(i, _) => if let Source::Installed(h) = cx.here.trace.insts[i.0].from {
+                of(h)
+            } else {
+                false
+            },
+            Does(from, to) => (from..to).iter().any(|k| {
+                let a = f.act(k);
+                a.did is Did::Ends(_, _) && f.supplied(cx, a).any(|u| !b.beside(u.0).is_empty())
+            }),
+            _ => false,
+        };
+        if some { return true }
+    };
+    false
+}
+
+// Whether `l` is a callback parameter of the function the code is, whose caller has the closure.
+fn is_own_callback(cx: &Cx, l: LocalId) -> Bool with Panic {
+    cx.here.is is Unit_::Fn(_) && row::callback(cx, l).is_some()
+}
+
+// The capabilities of the unit that are entered while something writes, one of the two in one of `tasks`
+// that may run elsewhere, and the other where that may still run. A row in a closure's body does it where
+// that is run, but beside a task that the same body hands over.
+fn pairs(
+    cx: &Cx,
+    f: &Follow,
+    tasks: &Buf<Task>,
+    sees: &Buf<Beside_>,
+    all: &Buf<Met>,
+) -> Buf<Aside> with Alloc, Panic {
+    let out: Buf<Aside> = Buf::new();
+    if !sees.iter().any(|x| x.may) { return out };
+    let bodies = cx.here.trace.ranges();
+    let pending = pending(cx, tasks);
+    for g in &cx.here.trace.nodes, n in 0usize.. {
+        let now = pending[n].clone();
+        for r in g.lo..g.hi {
+            if !now.is_empty() {
+                let does = Met::new();
+                runs_at(cx, all, &bodies, r, &mut BitSet::new(), &mut does);
+                for &w in &all[r].given { once(&mut does.puts, w) };
+                let by = does.writers(cx, f);
+                for i in now.iter() {
+                    let (x, z) = (&tasks[i], &sees[i]);
+                    let is_past = x.within.is_some_and(|w| r < w.0 || w.1 <= r);
+                    let elsewhere = |b: &(usize, usize)| {
+                        b.0 <= r && r < b.1 && !(b.0 <= x.row && x.row < b.1)
+                    };
+                    if !z.may || is_past || bodies.iter().any(elsewhere) { continue };
+                    let adds = |of: InstId, by: aside::By| {
+                        if by != aside::By::Cap(of.0) {
+                            once(&mut out, Aside { of: of.0, by, on: z.on })
+                        }
+                    };
+                    for &of in &z.enters { for &w in &by { adds(of, w) } };
+                    for &of in &does.enters { for &w in &z.puts { adds(of, aside::By::Own(w)) } }
+                }
+            };
+            steps(cx, tasks, &mut now, r)
+        }
+    };
+    out
+}
+
+// Adds what row `r` does, and the closures that a call there runs.
+fn runs_at(
+    cx: &Cx,
+    all: &Buf<Met>,
+    bodies: &[(usize, usize)],
+    r: usize,
+    seen: &mut BitSet<usize>,
+    out: &mut Met,
+) with Alloc, Panic {
+    out.joins(&all[r]);
+    let t = &cx.here.trace;
+    let Calls(k) = t.rows[r].act else { return };
+    let c = t.calls[k];
+    if let Closure(b) = c.what {
+        body_does(cx, all, bodies, usize::from(b), &mut *seen, &mut *out)
+    };
+    for &v in rows(&t.lists, c.args) {
+        if v == NONE { continue };
+        body_does(cx, all, bodies, t.code(v) ?? continue, &mut *seen, &mut *out)
+    }
+}
+
+// Adds what closure `b` does where it runs.
+fn body_does(
+    cx: &Cx,
+    all: &Buf<Met>,
+    bodies: &[(usize, usize)],
+    b: usize,
+    seen: &mut BitSet<usize>,
+    out: &mut Met,
+) with Alloc, Panic {
+    if !seen.insert(b) { return };
+    for r in bodies[b].0..bodies[b].1 { runs_at(cx, all, bodies, r, &mut *seen, &mut *out) }
 }
 
 // Whether a parameter of the unit borrows the owner of region `r`, or is a capability that serves it.
@@ -1072,12 +1441,13 @@ fn brings(cx: &Cx, f: &Follow, r: Region) -> Bool with Panic {
     })
 }
 
-// Whether the `k`th capability that closure `of` is given may run a task on another thread.
+// Whether the `k`th capability that closure `of` is given may run a task on another thread: whoever runs the
+// closure may give it any that its type does not bar.
 fn takes_crossing(cx: &Cx, of: usize, k: usize) -> Bool with Panic {
     let t = cx.here.trace.type_of(of) ?? return false;
     let Ty::Fn(g) = cx.ty(t) else { return false };
     let c = cx.types.caps.at(cx.types.fn_of(g).caps).get(k).copied() ?? return false;
-    cx.types.opt_ins.at(cx.types.bound_of(c.bound).opt_in).iter().any(|x| *x is BoundOptIn::Cross)
+    !nature::says(cx, c, false, Nature::Local)
 }
 
 // The parameters of the unit that lead to `n`.
@@ -2403,6 +2773,447 @@ impl Walk {
     }
 }
 
+// What code enters beside a task (clause 25).
+impl Walk {
+    // What row `row` does itself, of which `does` has the accesses.
+    fn met(&self, cx: &mut Cx, row: usize, does: &Buf<Access>) -> Met with Alloc, Panic {
+        let out = Met::new();
+        for a in &does[does.partition_point(|a| a.row < row)..] {
+            if a.row != row { break };
+            if !a.write || a.moved || is_passed(*a) { continue };
+            let w = stored(a) ?? continue;
+            let given = a.root.is_some_and(
+                |l| cx.here.trace.params.contains(&l) && cx.local_of(l).depth != 0,
+            );
+            once(if given { &mut out.given } else { &mut out.puts }, w)
+        };
+        let is: Buf<InstId> = Buf::new();
+        enters_at(cx, self.f, self.b, row, &mut is);
+        let from = self.draws(cx, row);
+        // An instance may use or end an owner that its state holds.
+        for i in 0..is.len() {
+            for &j in &entering::reached(cx, is[i]) {
+                let held: Buf<TyId> = Buf::new();
+                if !is_given(cx, j) { unnamed::made_of(cx, j, &mut held) };
+                if held.iter().any(|t| carries(cx, *t).any()) { once(&mut from, Node::State(j)) }
+            }
+        };
+        for &n in &from {
+            for &o in &self.s.reach(cx, n) {
+                match o.node {
+                    Inst(i) => is.push(i),
+                    Behind(l) => out.backing |= carries(cx, cx.local_of(l).ty).any(),
+                    Fields => out.backing |= !(n is Node::State(_)),
+                    _ => (),
+                }
+            }
+        };
+        for &i in &is {
+            for &j in &entering::reached(cx, i) { if is_given(cx, j) { once(&mut out.enters, j) } }
+        };
+        let ended: Buf<TyId> = Buf::new();
+        match cx.here.trace.rows[row].act {
+            Act::Draws(p, _) => if p.root == SELF { out.backing = true },
+            Does(from, to) => for k in from..to {
+                if let Did::Ends(t, _) = self.f.act(k).did {
+                    named(cx, t, &mut ended);
+                }
+            },
+            Calls(k) => match cx.here.trace.calls[k].what {
+                Unseen(l) => if let Some(p) = callback_of(cx, l) { out.calls.push(p) },
+                Fn(g) => {
+                    let of = match self.f.unit_of(g) {
+                        Some(u) => self.b.puts[u].ended.clone(),
+                        None => {
+                            let (_, ended) = published(cx, g);
+                            ended
+                        },
+                    };
+                    let at = cx.here.trace.inst_of_call(k);
+                    for &t in &of {
+                        let t = cx.types.at(t, &at);
+                        named(cx, t, &mut ended);
+                    }
+                },
+                _ => (),
+            },
+            _ => (),
+        };
+        // What the glue of such a value writes only the code that knows its type sees.
+        for &t in &ended { once(&mut out.puts, Storage::Past(t)) };
+        out
+    }
+
+    // What task `x` does, `all` having the rows of its body.
+    fn beside(
+        &self,
+        cx: &mut Cx,
+        x: &Task,
+        all: &Buf<Met>,
+        bodies: &[(usize, usize)],
+    ) -> Beside_ with Alloc, Panic {
+        let (may, on) = runs_elsewhere(cx, self.f, x);
+        let out = Beside_ { may, on, enters: Buf::new(), puts: Buf::new() };
+        for &i in &x.enters { if is_given(cx, i) { once(&mut out.enters, i) } };
+        for a in &x.does { if a.write && let Some(w) = stored(a) { once(&mut out.puts, w) } };
+        let b = bodies.iter().position(|b| x.body.0 != x.body.1 && *b == x.body) ?? return out;
+        let does = Met::new();
+        body_does(cx, all, bodies, b, &mut BitSet::new(), &mut does);
+        for &w in &does.puts { once(&mut out.puts, w) };
+        for &i in &does.enters { once(&mut out.enters, i) };
+        for &i in cx.here.trace.entered(b) {
+            for &j in &entering::reached(cx, i) { if is_given(cx, j) { once(&mut out.enters, j) } }
+        };
+        out
+    }
+
+    // Adds what the code that row `row` runs enters beside a task.
+    fn asides(
+        &self,
+        cx: &mut Cx,
+        row: usize,
+        all: &Buf<Met>,
+        out: &mut Buf<Aside>,
+        found: &mut Buf<Entry>,
+    ) with Alloc, Panic {
+        let caps = |cx: &Cx, is: Span<InstId>| -> Buf<Option<InstId>> {
+            rows(&cx.here.trace.deps, is).iter().map(|i| Some(*i)).collect()
+        };
+        match cx.here.trace.rows[row].act {
+            Calls(k) => {
+                let c = cx.here.trace.calls[k];
+                if c.caps.len == 0 { return };
+                let (caps, args) = (caps(cx, c.caps), Buf::from_slice(
+                    rows(&cx.here.trace.lists, c.args),
+                ));
+                match c.what {
+                    Fn(g) => {
+                        let ran = Ran { by: Runs::Fn(g), caps, args, ty: None };
+                        self.calls_beside(cx, (row, k), g, &ran, all, &mut *out, &mut *found)
+                    },
+                    Closure(b) => {
+                        let l = cx.here.trace.named(usize::from(b)) ?? return;
+                        let ran = Ran { by: Runs::Code(l), caps, args, ty: None };
+                        for j in 0..c.caps.len {
+                            let by = self.own_beside(
+                                cx,
+                                usize::from(b),
+                                j,
+                                &ran.caps,
+                                &*out,
+                            ) ?? continue;
+                            let d = ran.cap(j) ?? continue;
+                            self.enters_beside(cx, row, &ran, d, &by, &mut *out, &mut *found)
+                        }
+                    },
+                    Unseen(l) => {
+                        let ran = Ran { by: Runs::Code(l), caps, args, ty: None };
+                        self.unseen_beside(cx, row, l, &ran, &mut *out, &mut *found)
+                    },
+                    _ => (),
+                }
+            },
+            Installs(i, vs) => {
+                let Source::Installed(h) = cx.here.trace.insts[i.0].from else { return };
+                let s = self.f.units_of(h);
+                let told: Buf<Aside> = Buf::new();
+                for u in usize::from(s.at)..usize::from(s.at + s.len) {
+                    told.extend_from_slice(self.b.beside(u))
+                };
+                if told.is_empty() { return };
+                let caps = caps(cx, cx.here.trace.insts[i.0].given);
+                let args = Buf::from_slice(rows(&cx.here.trace.lists, vs));
+                let ran = Ran { by: Runs::Handler(h), caps, args, ty: None };
+                let (h, at) = (cx.prog.handler(h), cx.here.trace.inst_of_with(i));
+                let here = |cx: &mut Cx, w: Storage| -> Buf<Storage> {
+                    if let Of(r) = w && !unnamed::fixes(cx, h, r) { return Buf::new() };
+                    unnamed::here(cx, w, &at)
+                };
+                self.entered_beside(cx, row, &ran, &told, here, all, &mut *out, &mut *found)
+            },
+            Does(from, to) => for k in from..to {
+                let a = self.f.act(k);
+                let Did::Ends(t, _) = a.did else { continue };
+                for (u, caps) in &self.f.given(cx, a) {
+                    let told = Buf::from_slice(self.b.beside(*u));
+                    if told.is_empty() { continue };
+                    let caps = caps.iter().map(|c| instance(cx, *c)).collect();
+                    let ran = Ran { by: Runs::Glue, caps, args: Buf::new(), ty: Some(t) };
+                    // All that the value's glue writes.
+                    let here = |cx: &mut Cx, _: Storage| -> Buf<Storage> {
+                        let out: Buf<Storage> = Buf::new();
+                        for &r in &handled(cx, t) { out.push(Storage::Of(r)) };
+                        for &w in &unnamed::writable(cx, &[t]) { once(&mut out, w) };
+                        out
+                    };
+                    self.entered_beside(cx, row, &ran, &told, here, all, &mut *out, &mut *found)
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // The same of call `at.1` of `g`, and of the closures that it is handed.
+    fn calls_beside(
+        &self,
+        cx: &mut Cx,
+        at: (usize, u32),
+        g: FnId,
+        ran: &Ran,
+        all: &Buf<Met>,
+        out: &mut Buf<Aside>,
+        found: &mut Buf<Entry>,
+    ) with Alloc, Panic {
+        let (row, k) = at;
+        let at = cx.here.trace.inst_of_call(k);
+        let (told, writes) = match self.f.unit_of(g) {
+            Some(u) => (Buf::from_slice(self.b.beside(u)), self.b.puts[u].writes.clone()),
+            None => {
+                let (writes, _) = published(cx, g);
+                (aside::said(cx, g), writes)
+            },
+        };
+        if !told.is_empty() {
+            let here = |cx: &mut Cx, w: Storage| -> Buf<Storage> { unnamed::here(cx, w, &at) };
+            self.entered_beside(cx, row, ran, &told, here, all, &mut *out, &mut *found)
+        };
+        // One enters a capability of its own as that which the callee gives it, beside what that writes.
+        for m in &cx.meets.of(Whose::Fn(g)) {
+            let meets::By::Given(p, j) = m.by else { continue };
+            let v = ran.args[..].get(usize::from(p)).copied() ?? continue;
+            if m.of == MADE || v == NONE { continue };
+            let d = ran.cap(m.of) ?? continue;
+            let b = cx.here.trace.code(v) ?? continue;
+            let by = self.own_beside(cx, b, j, &Buf::new(), &*out) ?? continue;
+            for &w in &writes { for &w in &unnamed::here(cx, w, &at) { once(&mut by.puts, w) } };
+            for &e in &ran.caps {
+                if let Some(e) = e && e != d { self.clauses_write(cx, e, &mut by) }
+            };
+            self.enters_beside(cx, row, ran, d, &by, &mut *out, &mut *found)
+        }
+    }
+
+    // What closure `b` enters its own capability numbered `j` beside, where it is given `caps`.
+    fn own_beside(
+        &self,
+        cx: &mut Cx,
+        b: usize,
+        j: u32,
+        caps: &Buf<Option<InstId>>,
+        out: &Buf<Aside>,
+    ) -> Option<Written> with Alloc, Panic {
+        let own = Buf::from_slice(&cx.here.trace.inner);
+        let of = own.iter().find(|x| x.1 == b && x.2 == usize::from(j))?.0;
+        let w = Written::new();
+        let some = false;
+        for &a in &Buf::from_slice(&out[..]) {
+            if a.of != of.0 { continue };
+            some = true;
+            let given = if let Cap(i) = a.by {
+                own.iter().find(|x| x.0.0 == i && x.1 == b).map(|x| x.2)
+            } else {
+                None
+            };
+            match (a.by, given) {
+                (Own(s), _) => once(&mut w.puts, s),
+                (_, Some(k)) => if let Some(Some(d)) = caps[..].get(k).copied() {
+                    self.clauses_write(cx, d, &mut w)
+                },
+                (by, None) => once(&mut w.unseen, by),
+            }
+        };
+        if some { Some(w) } else { None }
+    }
+
+    // The same of a box, or of a callback that a clause is handed: it may enter each beside what the types
+    // it takes are handles into, and beside the clauses of the others where a task of its may enter that.
+    fn unseen_beside(
+        &self,
+        cx: &mut Cx,
+        row: usize,
+        l: LocalId,
+        ran: &Ran,
+        out: &mut Buf<Aside>,
+        found: &mut Buf<Entry>,
+    ) with Alloc, Panic {
+        if is_own_callback(cx, l) { return };
+        let of = cx.types.stripped(cx.local_of(l).ty);
+        let Ty::Fn(f) | Ty::Dyn(_, _, _, f) = cx.ty(of) else { return };
+        let ts = Buf::from_slice(cx.types.tys(cx.types.fn_of(f).params));
+        for &v in &ran.args { if v != NONE { ts.push(cx.here.trace.val(v).0) } };
+        let puts = unnamed::writable(cx, &ts);
+        for &c in &Buf::from_slice(cx.types.caps.at(cx.types.fn_of(f).caps)), j in 0u32.. {
+            let d = ran.cap(j) ?? continue;
+            let by = Written { puts: puts.clone(), ..Written::new() };
+            if nature::says(cx, c, false, Nature::Portable) {
+                for &e in &ran.caps {
+                    if let Some(e) = e && e != d { self.clauses_write(cx, e, &mut by) }
+                }
+            };
+            self.enters_beside(cx, row, ran, d, &by, &mut *out, &mut *found)
+        }
+    }
+
+    // Adds what `ran` enters beside a task by `told`, which is of its parameters: `here` says what storage of
+    // its is in this code.
+    fn entered_beside(
+        &self,
+        cx: &mut Cx,
+        row: usize,
+        ran: &Ran,
+        told: &Buf<Aside>,
+        here: fn(&mut Cx, Storage) -> Buf<Storage>,
+        all: &Buf<Met>,
+        out: &mut Buf<Aside>,
+        found: &mut Buf<Entry>,
+    ) with Alloc, Panic {
+        for i in 0..told.len() {
+            let of = told[i];
+            if told[..i].iter().any(|a| a.of == of.of && a.on == of.on) { continue };
+            let d = ran.cap(of.of) ?? continue;
+            let on = of.on.and_then(|k| ran.cap(k)).and_then(|e| {
+                if let Source::Param(k) = cx.here.trace.insts[e.0].from { Some(k) } else { None }
+            });
+            let w = Written { on, ..Written::new() };
+            for a in &told[i..] {
+                if a.of != of.of || a.on != of.on { continue };
+                match a.by {
+                    Own(s) => for &s in &here(cx, s) { once(&mut w.puts, s) },
+                    Cap(k) => if let Some(e) = ran.cap(k) { self.clauses_write(cx, e, &mut w) },
+                    Callback(p) => if let Some(&v) = ran.args[..].get(usize::from(p)) {
+                        self.closure_writes(cx, v, all, &mut w)
+                    },
+                    Backing => for &v in &ran.args { self.backing_writes(cx, v, &mut w) },
+                }
+            };
+            self.enters_beside(cx, row, ran, d, &w, &mut *out, &mut *found)
+        }
+    }
+
+    // Adds what the clauses of `d` write.
+    fn clauses_write(&self, cx: &mut Cx, d: InstId, w: &mut Written) with Alloc, Panic {
+        for &x in &self.writes_by(cx, &Buf::from_slice(&[d])) { once(&mut w.puts, x) };
+        for &j in &entering::reached(cx, d) {
+            if is_given(cx, j) && writes_unseen(cx, self.f, j) {
+                once(&mut w.unseen, aside::By::Cap(j.0))
+            }
+        }
+    }
+
+    // Adds what the closure that `v` is writes where it is called.
+    fn closure_writes(&self, cx: &mut Cx, v: ValId, all: &Buf<Met>, w: &mut Written) with
+        Alloc,
+        Panic,
+    {
+        if v == NONE { return };
+        if let Some(b) = cx.here.trace.code(v) {
+            let does = Met::new();
+            body_does(cx, all, &cx.here.trace.ranges(), b, &mut BitSet::new(), &mut does);
+            for &by in &does.writers(cx, self.f) {
+                if let Own(x) = by { once(&mut w.puts, x) } else { once(&mut w.unseen, by) }
+            };
+            return
+        };
+        for &o in &self.s.of(Node::Val(v)) {
+            let (Local(l) | Behind(l)) = o.node else { continue };
+            if let Some(p) = callback_of(cx, l) { once(&mut w.unseen, aside::By::Callback(p)) }
+        }
+    }
+
+    // Adds what the backings of the owners that `v` brings write.
+    fn backing_writes(&self, cx: &mut Cx, v: ValId, w: &mut Written) with Alloc, Panic {
+        if v == NONE || !carries(cx, cx.here.trace.val(v).0).any() { return };
+        for &b in &self.backs(cx, Node::Val(v)) { self.clauses_write(cx, b, &mut *w) };
+        for &o in &self.s.reach(cx, Node::Val(v)) {
+            let unseen = match o.node {
+                Behind(l) => carries(cx, cx.local_of(l).ty).any(),
+                Fields => true,
+                _ => false,
+            };
+            if unseen { once(&mut w.unseen, aside::By::Backing) }
+        }
+    }
+
+    // `ran` enters `d` beside a task while `w` writes: the state of `d` may reach nothing of that, and the
+    // unit enters what `d` does so.
+    fn enters_beside(
+        &self,
+        cx: &mut Cx,
+        row: usize,
+        ran: &Ran,
+        d: InstId,
+        w: &Written,
+        out: &mut Buf<Aside>,
+        found: &mut Buf<Entry>,
+    ) with Alloc, Panic {
+        for &j in &entering::reached(cx, d) {
+            if !is_given(cx, j) { continue };
+            let of = j.0;
+            for &x in &w.puts { once(&mut *out, Aside { of, by: aside::By::Own(x), on: w.on }) };
+            for &by in &w.unseen {
+                if by != aside::By::Cap(of) { once(&mut *out, Aside { of, by, on: w.on }) }
+            }
+        };
+        if w.puts.is_empty() { return };
+        for &j in &entering::reached(cx, d) {
+            let views = unnamed::hands_of(cx, self.s, j, true, &Buf::new());
+            for &x in &w.puts {
+                if views.contains(&x) && self.may_meet(cx, ran, j, x) {
+                    return found.push(Entry { row, by: ran.by, of: d, writes: x })
+                }
+            }
+        }
+    }
+
+    // Whether something that `ran` is handed, by which it may write `x`, may meet there what the state of
+    // `d` reaches: not where the types of all that is there keep them apart (clause 24).
+    fn may_meet(&self, cx: &mut Cx, ran: &Ran, d: InstId, x: Storage) -> Bool with Alloc, Panic {
+        let Storage::Of(r) = x else { return true };
+        let by: Buf<Reached> = Buf::new();
+        for &v in &ran.args {
+            if v == NONE || !unnamed::led_to(cx, self.s, v).contains(&x) { continue };
+            let enters = match cx.here.trace.code(v) {
+                Some(b) => Buf::from_slice(cx.here.trace.entered(b)),
+                None => self.backs(cx, Node::Val(v)),
+            };
+            let ty = cx.here.trace.val(v).0;
+            by.push(Reached { ty, node: Node::Val(v), enters, ..Reached::nothing() })
+        };
+        if let Some(ty) = ran.ty { by.push(Reached { ty, ..Reached::nothing() }) };
+        for &e in &ran.caps {
+            let e = e ?? continue;
+            // What its ops hand the code, that may write.
+            let is = unnamed::hands_of(cx, self.s, e, e != d, &Buf::new()).contains(&x)
+                || self.writes_by(cx, &Buf::from_slice(&[e])).contains(&x);
+            if is { by.push(Reached { node: Node::Inst(e), ..Reached::nothing() }) }
+        };
+        let to = Reached { node: Node::Inst(d), ..Reached::nothing() };
+        by.is_empty() || by.iter().any(|w| !cells::apart(cx, self.s, r, w, &to))
+    }
+}
+
+// Whether task `x` may run on another thread, and by which parameter of the unit where that turns on its
+// bound.
+fn runs_elsewhere(cx: &Cx, f: &Follow, x: &Task) -> (Bool, Option<u32>) with Panic {
+    let Source::Param(k) = cx.here.trace.insts[x.on.0].from else { return (x.crosses, None) };
+    let u = cx.here.row;
+    let t = row::cap_at(cx, f.caps_of(cx, u), k) ?? return (false, None);
+    let public = if let Unit_::Fn(g) = cx.here.is { cx.prog.fun(g).public } else { false };
+    let stays = nature::says(cx, t, public, Nature::Local)
+        || cx.asked.contains(&(u, Need { of: k, is: What::Is(Nature::Local) }));
+    (!stays, Some(k))
+}
+
+// The number of the callback parameter that `l` is, where what it captured may write: not of a `portable`
+// one (clause 7).
+fn callback_of(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
+    if !origin::is_local(l) { return None };
+    let of = row::callback(cx, l)?;
+    if !cx.here.trace.params.contains(&of) || cx.local_of(of).depth != 0 { return None };
+    let Ty::Fn(f) = cx.ty(cx.local_of(of).ty) else { return None };
+    if cx.types.fn_of(f).portable { None } else { Some(origin::number(param_at(cx, of))) }
+}
+
 // The number of the parameter that `l` is, where it is a callback of the unit's own that takes a capability.
 fn callback(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
     if !origin::is_local(l) || cx.local_of(l).depth != 0 { return None };
@@ -2584,10 +3395,15 @@ fn published(cx: &mut Cx, g: FnId) -> (Buf<Storage>, Buf<TyId>) with Alloc, Pani
     (writes, ended)
 }
 
-// The instance that `b` is, of a `with` here.
+// The instance that `b` is, of a `with` here or of a parameter.
 fn instance(cx: &Cx, b: By) -> Option<InstId> with Panic {
-    let By::Installed(_, c, _) = b else { return None };
-    let i = cx.here.trace.insts.position(|i| i.cap == Some(c))?;
+    let i = match b {
+        By::Installed(_, c, _) => cx.here.trace.insts.position(|i| i.cap == Some(c))?,
+        Param(k) => cx.here.trace.insts.position(
+            |i| if let Source::Param(j) = i.from { j == k } else { false },
+        )?,
+        _ => return None,
+    };
     Some(InstId(origin::number(i)))
 }
 
@@ -2800,7 +3616,7 @@ fn races(
             let all = now.clone();
             // One that a call leaves runs beside what that call writes (clause 13).
             for x in tasks {
-                if x.row == r && x.is_passed() && x.crosses {
+                if x.row == r && x.is_passed() && x.crosses && x.enters.is_empty() {
                     writes_beside(cx, x, &does[k..end], &mut said)
                 }
             };

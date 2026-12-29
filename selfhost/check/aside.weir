@@ -1,0 +1,151 @@
+// Which capabilities a unit enters beside what writes region storage, one of the two in a task that may run
+// on another thread, as its callers are told (docs/core.md R-Spawn clause 25): only whoever supplies one
+// sees whether its state reaches what is written.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::cmp::{DeriveEq, Eq};
+use std::string::{append_fmt};
+use check::cx::{Cx};
+use check::decl::{CapParam, FnId, Param, TParam};
+use check::handled::{outer, places};
+use check::nature::{Nature};
+use check::puts::{Put, listed};
+use check::supply::{Need, What};
+use check::types::{Region, Ty};
+use check::unnamed::{Storage};
+use table::{Span, count, rows};
+
+// What writes beside it.
+pub enum By: forget copy {
+    // The unit itself, this storage.
+    Own(Storage),
+    // The clauses of this capability, or the closure that this callback parameter is.
+    Cap(u32),
+    Callback(u32),
+    // Those of the backing of an owner that the unit is handed.
+    Backing,
+}
+
+// That capability `of` is entered beside `by`: of a unit by their places among its parameters, and in its
+// own code by their instances. `on`: the parameter that runs the task, where whether it may do so on
+// another thread turns on its bound.
+pub struct Aside: forget copy {
+    pub of: u32,
+    pub by: By,
+    pub on: Option<u32>,
+}
+
+impl Eq for By = DeriveEq;
+impl Eq for Aside = DeriveEq;
+impl Clone for Aside = DeriveClone;
+
+// How the line of one starts, what says its writers, and how each that is no storage starts.
+const ENTERS: &[u8] = b"enters ";
+const BESIDE: &[u8] = b" beside a task while writing ";
+const THROUGH: &[u8] = b"through ";
+const BACKING: &[u8] = b"a backing";
+const CALLING: &[u8] = b"by a call of ";
+
+// What a unit of these parameters takes.
+pub struct Takes: forget copy {
+    pub caps: Span<CapParam>,
+    pub params: Span<Param>,
+    pub tparams: Span<TParam>,
+}
+
+// The lines of `all`, of units that need `needs` of their capabilities.
+pub fn lines(cx: &mut Cx, t: Takes, all: &[Aside], needs: &[Need], out: &mut Buf<u8>) with
+    Alloc,
+    Panic,
+{
+    let needed = |of: u32, n: Nature| needs.iter().any(|x| x.of == of && x.is == What::Is(n));
+    for of in 0..t.caps.len {
+        let (puts, caps): (Buf<Put>, Buf<u32>) = (Buf::new(), Buf::new());
+        let home = false;
+        let calls: Buf<&[u8]> = Buf::new();
+        let backing = false;
+        for a in all {
+            if a.of != of || a.on.is_some_and(|k| needed(k, Nature::Local)) { continue };
+            match a.by {
+                Own(Storage::Of(Home)) => home = true,
+                Own(Storage::Of(r)) => puts.push(Put::In(r)),
+                Own(Past(u)) => if let Ty::Param(p) = cx.ty(u) { puts.push(Put::Behind(p)) },
+                // The clauses of one whose token may go to another thread write no state plainly.
+                Cap(k) => if !needed(k, Nature::Portable) && !caps.contains(&k) { caps.push(k) },
+                Callback(p) => {
+                    let n = cx.names.text(rows(&cx.prog.params, t.params)[p].name);
+                    if !calls.contains(&n) { calls.push(n) }
+                },
+                Backing => backing = true,
+            }
+        };
+        outer(cx, t.tparams, t.params, &mut puts);
+        // A struct's glue writes in its own home, which whoever ends one knows.
+        if home { puts.push(Put::In(Region::Home)) };
+        let some = false;
+        let next = |out: &mut Buf<u8>| {
+            let name = cx.names.text(rows(&cx.prog.caps, t.caps)[of].name);
+            if some { append_fmt(out, f", ") } else { append_fmt(out, f"{ENTERS}{name}{BESIDE}") };
+            some = true
+        };
+        if !puts.is_empty() {
+            next(out);
+            append_fmt(out, f"{places(cx, &puts)}")
+        };
+        caps.sort();
+        for &k in &caps {
+            next(out);
+            append_fmt(out, f"{THROUGH}{cx.names.text(rows(&cx.prog.caps, t.caps)[k].name)}")
+        };
+        calls.sort();
+        for &n in &calls {
+            next(out);
+            append_fmt(out, f"{CALLING}{n}")
+        };
+        if backing {
+            next(out);
+            append_fmt(out, f"{THROUGH}{BACKING}")
+        };
+        if some { out.push(b'\n') }
+    }
+}
+
+// What the entry of `f`, where it has one, says of it.
+pub fn said(cx: &mut Cx, f: FnId) -> Buf<Aside> with Alloc, Panic {
+    let out: Buf<Aside> = Buf::new();
+    let e = cx.prog.published(f) ?? return out;
+    let row = cx.prog.fun(f);
+    let (puts, all): (Buf<(u32, Put)>, Buf<(u32, By)>) = (Buf::new(), Buf::new());
+    for l in rows(&cx.prog.texts, e.lines).lines() {
+        let l = l.strip_prefix(ENTERS) ?? continue;
+        let (c, l) = l.split_once_str(BESIDE) ?? continue;
+        let cap = |n: &[u8]| -> Option<u32> {
+            let cs = rows(&cx.prog.caps, row.caps);
+            Some(count(cs.iter().position(|c| cx.names.text(c.name) == n)?))
+        };
+        let of = cap(c) ?? continue;
+        for w in l.split_str(b", ") {
+            if let Some(n) = w.strip_prefix(CALLING) {
+                for p in rows(&cx.prog.params, row.params), i in 0u32.. {
+                    if cx.names.text(p.name) == n { all.push((of, By::Callback(i))) }
+                };
+                continue
+            };
+            let Some(n) = w.strip_prefix(THROUGH) else {
+                for &p in &listed(cx, row, w) { puts.push((of, p)) };
+                continue
+            };
+            all.push((of, if n == BACKING { By::Backing } else { By::Cap(cap(n) ?? continue) }))
+        }
+    };
+    for &(of, p) in &puts {
+        let w = match p {
+            Behind(t) => Storage::Past(cx.types.of(Ty::Param(t))),
+            In(r) => Storage::Of(r),
+            Keeper(_) => continue,
+        };
+        all.push((of, By::Own(w)))
+    };
+    for &(of, by) in &all { out.push(Aside { of, by, on: None }) };
+    out
+}

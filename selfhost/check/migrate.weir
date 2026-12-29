@@ -965,8 +965,8 @@ impl Judge {
     }
 
     // Whether `h`, held where parameter `of` of `u` moves the task, may not go with it as far as the
-    // unit knows. Its own token, held across what it does itself, is its caller's to tell, but where a body
-    // that a clause `resumes` does it.
+    // unit knows, or asks already. Its own token, held across what it does itself, is its caller's to tell,
+    // but where a body that a clause `resumes` does it.
     fn is_held(&self, cx: &mut Cx, u: usize, of: u32, h: Hold, resumes: Bool) -> Bool with
         Alloc,
         Panic,
@@ -974,9 +974,18 @@ impl Judge {
         match h {
             Hold::Stays => true,
             Hold::Callback(g) => !is_portable(cx, &self.f, u, g),
-            Token(b) => (resumes || b != By::Param(of)) && !(self.stays(cx, u, b) is Stays::Never),
+            Token(b) => (resumes || b != By::Param(of)) && self.may_stay(cx, u, b),
             Hold::Frame(b) => !(b is By::Param(_)) && !(self.stays(cx, u, b) is Stays::Never),
             _ => false,
+        }
+    }
+
+    // Whether token `b` may stay on its thread, as far as `u` asks of its parameters already.
+    fn may_stay(&self, cx: &mut Cx, u: usize, b: By) -> Bool with Alloc, Panic {
+        match self.stays(cx, u, b) {
+            Always => true,
+            Unless(of) => !self.needs.contains(&(u, Need { of, is: What::Is(Nature::Portable) })),
+            Never => false,
         }
     }
 
@@ -1077,8 +1086,8 @@ impl Judge {
             if rows(&self.m.by, a.enters)[..k].iter().any(|x| is_one(*x, b)) { continue };
             // Its own is its caller's to tell.
             if let (Mover::Param(of), By::Param(j)) = (m, b) && of == j { continue };
+            if !self.may_stay(cx, u, b) { continue };
             let stays = self.stays(cx, u, b);
-            if stays is Stays::Never { continue };
             let t = self.says(cx, u, p, Kept {
                 how: Route::Arg(i),
                 ..Kept::plain(m, Hold::Token(b))

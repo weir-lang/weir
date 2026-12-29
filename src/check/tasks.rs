@@ -49,9 +49,7 @@ pub(super) fn export_beside(
     exported: impl Fn(&Storage) -> Option<Storage>,
     params: &[Param],
 ) -> BesideTasks {
-    let writes = |p: &Param, g: &String| {
-        p.name == *g && matches!(&p.ty, Ty::Fn(f) if !f.portable)
-    };
+    let writes = |p: &Param, g: &String| p.name == *g && matches!(&p.ty, Ty::Fn(f) if !f.portable);
     let mut out = BesideTasks::new();
     for (u, by) in beside {
         let Some(i) = index(&u) else { continue };
@@ -123,10 +121,17 @@ impl<'p> Checker<'p> {
                 continue;
             }
             if !by.is_empty() {
-                let reach = flow.reach(flow.origins(t));
-                let runs = (ctx.scope_caps())
-                    .filter(|(_, c)| c.node.is_some_and(|n| reach.contains(&n)))
-                    .map(|(_, c)| c.uid);
+                // One a callee left holds what its bounds name, and shows no body.
+                let runs: Vec<usize> = match l.closure.as_deref() {
+                    Some(c) => (c.eff.enters.iter().chain(&c.eff.backs).copied()).collect(),
+                    None => {
+                        let reach = flow.reach(flow.origins(t));
+                        (ctx.scope_caps())
+                            .filter(|(_, c)| c.node.is_some_and(|n| reach.contains(&n)))
+                            .map(|(_, c)| c.uid)
+                            .collect()
+                    }
+                };
                 for u in runs {
                     let others = by.iter().filter(|w| **w != PutBy::Cap(u)).cloned();
                     self.beside_tasks.entry(u).or_default().extend(others);
@@ -166,6 +171,41 @@ impl<'p> Checker<'p> {
             .chain(unseen.then_some(PutBy::Backing))
             .collect();
         self.note_beside_tasks(ctx, flow, &by, entered);
+    }
+
+    /// The code at the exits of a `with`, which enters `entry` and writes `puts`, runs while the
+    /// tasks `pending` its body handed over may still (R-Spawn clause 13).
+    pub(super) fn exits_beside(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (entry, puts): (&Eff, &BTreeSet<Storage>),
+        pending: &[usize],
+        span: Span,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let was: Vec<bool> = pending.iter().map(|&id| flow.get(id)).collect();
+        for &id in pending {
+            flow.set(id, true);
+        }
+        // The scope that had them is closed by now.
+        let held = |&id: &usize| ("<held task>".to_string(), Binding::Local(id));
+        ctx.scopes.push(pending.iter().map(held).collect());
+        let entered: VecSet<usize> = (entry.enters.iter().chain(&entry.backs).copied())
+            .filter(|&u| !ctx.is_stand_in(u))
+            .collect();
+        let unseen = self.stand_ins(ctx, &entry.backs, false);
+        let handed = (unseen.iter().flatten()).any(|&n| self.owner_handed(ctx, n));
+        self.entered_beside_tasks(ctx, flow, &entered, (&entry.calls, handed));
+        for r in puts {
+            self.region_write(ctx, flow, r.clone(), span);
+        }
+        ctx.scopes.pop();
+        for (&id, was) in pending.iter().zip(was) {
+            flow.set(id, was);
+        }
     }
 
     /// R-Spawn clause 25 at a point that runs the code `ran`, which enters capabilities beside a
@@ -222,7 +262,9 @@ impl<'p> Checker<'p> {
         let Some(i) = params.iter().position(|p| p.name == g) else {
             return;
         };
-        let passed = args.get(i).map(|x| ctx.callback_args(std::slice::from_ref(x)));
+        let passed = args
+            .get(i)
+            .map(|x| ctx.callback_args(std::slice::from_ref(x)));
         let passed = passed.unwrap_or_default();
         out.unseen.extend(passed.into_iter().map(PutBy::Callback));
         let Some(c) = closures.get(i).and_then(Option::as_deref) else {
@@ -240,18 +282,13 @@ impl<'p> Checker<'p> {
     }
 
     /// Adds to `out` what the backings of the owners a value holding `origins` brings write.
-    fn backings_put(
-        &self,
-        ctx: &Ctx,
-        flow: &Flow,
-        origins: &BTreeSet<usize>,
-        out: &mut Written,
-    ) {
+    fn backings_put(&self, ctx: &Ctx, flow: &Flow, origins: &BTreeSet<usize>, out: &mut Written) {
         let carried = self.carried(ctx, flow, origins);
         for b in &carried.known {
             self.clauses_write(ctx, b, out);
         }
-        if carried.unseen.is_some() {
+        let handed = |n| self.owner_handed(ctx, n);
+        if carried.unseen.is_some() && flow.reach(origins).into_iter().any(handed) {
             out.unseen.insert(PutBy::Backing);
         }
     }

@@ -1396,6 +1396,7 @@ impl<'p> Checker<'p> {
                 Binding::Cap(_) | Binding::Region(_) => None,
             })
             .collect();
+        let pending: Vec<usize> = (tasks.iter().copied()).filter(|&id| flow.get(id)).collect();
         self.run_held(ctx, flow, &tasks, body.end);
         let (bty, beff) = (&body_info.ty, &body_info.eff);
         // ω_body': edges to this handler are handled here, and so is the migration of its S
@@ -1710,6 +1711,7 @@ impl<'p> Checker<'p> {
         // Its fields' glue runs only in `finally`: state that needs destruction and has none is
         // W-ExplicitDrop.
         let writer = (h.finally.is_some() || drives_on).then_some(node);
+        self.exits_beside(ctx, flow, (&exit_entry, &exit_puts), &pending, span);
         let run = FinallyRun {
             handler,
             eff: &fin,
@@ -4527,6 +4529,8 @@ impl<'p> Checker<'p> {
                 .collect();
             let at = vals.first().map_or(end.span, |v| v.span);
             self.ended_state_loan(ctx, &ef, run, at);
+            let pending: Vec<usize> = tasks.iter().copied().filter(|&id| ef.get(id)).collect();
+            self.exits_beside(ctx, &mut ef, (run.entry, run.puts), &pending, end.span);
             let (e, after) =
                 self.run_finally(ctx, &mut ef, (run, tasks), &values, &label, end.span);
             out.join(e);
@@ -4567,6 +4571,8 @@ impl<'p> Checker<'p> {
                 if let Some(node) = run.reader {
                     c.state_lost(ctx, ab, (node, run.handler), "an abort", at);
                 }
+                let pending: Vec<usize> = tasks.iter().copied().filter(|&id| ab.get(id)).collect();
+                c.exits_beside(ctx, ab, (run.entry, run.puts), &pending, end.span);
                 out.join(
                     c.run_finally(ctx, ab, (run, tasks), &values, &carrying, end.span)
                         .0,

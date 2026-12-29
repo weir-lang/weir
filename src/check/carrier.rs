@@ -88,16 +88,18 @@ impl Checker<'_> {
     /// of a handed capability whose op lends out what may carry (`LocalInfo::lent`), each of a
     /// type that may carry (`may_carry`, any borrow deep).
     fn backing_handed(&self, ctx: &Ctx, flow: &Flow, origins: &BTreeSet<usize>) -> bool {
-        let handed = |n: usize| {
-            if ctx.self_deps == Some(n) {
-                return (ctx.self_ty.as_ref()).is_some_and(|t| self.idx.may_carry(t));
-            }
-            let l = &ctx.locals[n];
-            ctx.self_backs.contains(&Some(n))
-                || (l.kind == LocalKind::Referent && self.idx.may_carry(l.ty()))
-                || !l.lent().is_empty()
-        };
-        flow.reach(origins).into_iter().any(handed)
+        (flow.reach(origins).into_iter())
+            .any(|n| self.owner_handed(ctx, n) || !ctx.locals[n].lent().is_empty())
+    }
+
+    /// The same of node `n` by itself, but for what the op of a handed capability lent out.
+    pub(super) fn owner_handed(&self, ctx: &Ctx, n: usize) -> bool {
+        if ctx.self_deps == Some(n) {
+            return (ctx.self_ty.as_ref()).is_some_and(|t| self.idx.may_carry(t));
+        }
+        let l = &ctx.locals[n];
+        ctx.self_backs.contains(&Some(n))
+            || (l.kind == LocalKind::Referent && self.idx.may_carry(l.ty()))
     }
 
     /// What an extent whose code has effect `backs` runs that this code was handed and does not
