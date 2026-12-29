@@ -44,7 +44,7 @@ def binaries():
                            cwd=ROOT, env=env, capture_output=True, text=True, check=True)
         for line in filter(lambda l: l.startswith("{"), r.stdout.splitlines()):
             a = json.loads(line)
-            if a.get("executable"):
+            if a.get("executable") and a["profile"]["test"]:
                 kind, name = a["target"]["kind"][0], a["target"]["name"]
                 out[{"lib": "lib", "test": name}.get(kind, f"bin-{name}")] = a["executable"]
     return out

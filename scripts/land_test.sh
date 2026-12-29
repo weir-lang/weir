@@ -479,10 +479,10 @@ import sys; sys.path.insert(0, sys.argv[1] + "/scripts")
 from land_reads import embedded, reads_it
 compiled = embedded(sys.argv[1])
 again = lambda path, *names: [n for n in names if reads_it(n, path, compiled)]
-some = "spec native std corpus fmt selfhost_run mdiff mmd".split()
+some = "spec bless std corpus fmt selfhost_run mdiff mmd".split()
 assert again("selfhost/run.known", *some) == ["spec", "selfhost_run"], again("selfhost/run.known", *some)
 assert again("tests/cases/cli/a.case", *some, "cases") == ["spec", "cases"]
-assert again("tests/native.rs", *some) == ["spec", "native"]
+assert again("tests/std.rs", *some) == ["spec", "std"]
 for path in "docs/core.md", "src/lib.rs", "std/buf.weir", "tests/common/mod.rs", "justfile", "Cargo.lock":
     assert again(path, *some) == some, path
 assert reads_it("a_new_suite", "selfhost/run.known", compiled)
