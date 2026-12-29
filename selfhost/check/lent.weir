@@ -50,7 +50,6 @@ use check::shape::{Leaving};
 use check::say_loan::{Who};
 use check::stray;
 use check::stray::{Strays};
-use check::tied::{is_plain};
 use check::types::{Region, Ty, TyId, UNIT};
 use check::web::{Dep, End, Held, How, LIVE, Path, What, inst, made, slot};
 use place::{NOWHERE};
@@ -235,8 +234,7 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
     // A clause may draw storage from an owner in a field.
     let clause = cx.here.is is Clause(_, _) | Finally(_);
     let meets = Whose::of(cx.here.is).filter(|_| clause || may_meet(cx, all));
-    let asked = f.is_some_and(|f| is_plain(cx, f));
-    if meets.is_none() && (f.is_none() || !writes && !asked) { return false };
+    if meets.is_none() && (f.is_none() || !writes) { return false };
     if let Some(at) = cx.meets.goes(cx.here.row) && !is_stale(cx, at) { return false };
     let turn = cx.meets.now();
     let Some((r, before)) = follow(cx, all) else {
@@ -961,7 +959,6 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             } else {
                 shape::stays(cx, r);
                 gains(cx, r);
-                answers(cx, r, v);
                 stays(cx, r, ends);
                 drawn::leaves_fields(cx, r, ends)
             };
@@ -1672,28 +1669,6 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
     }
 }
 
-// The function answers `v`: where its type holds borrows through type parameters alone, the callers are told
-// which arguments' storage it may be of (R-Store clause 19).
-fn answers(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
-    let Unit_::Fn(f) = cx.here.is else { return };
-    if v == NONE || !is_plain(cx, f) { return };
-    let own = r.dep(made(v));
-    let there = r.u.reach(&only(own));
-    let of = there.clone();
-    for d in &there {
-        if let Some(l) = r.u.loan(d) {
-            of.union_with(&l.at.base);
-        }
-    };
-    for d in &of {
-        let What::Behind(k) = r.u.web.what(d) else { continue };
-        let s = r.u.stands[usize::from(k)];
-        if s.first && cx.ty(s.by) is Ty::Borrow(_, _) && let Some(i) = given_by(cx, r, d) {
-            says(cx, r, (feet::ANSWER, i))
-        }
-    }
-}
-
 // A guard that an abort on `line`, at row `at`, runs uses `l`: no loan that it holds may have ended.
 // `there`: the code is the guard's by now, or none's.
 fn guards(cx: &mut Cx, r: &mut Run, l: LocalId, at: usize, line: u32, there: Bool) with Checking {
@@ -1931,7 +1906,11 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
 fn stores_within(cx: &mut Cx, r: &mut Run, d: Dep, t: Option<TyId>, hs: &[Held]) with Alloc, Panic {
     let i = given_by(cx, r, d) ?? return;
     if r.u.gained.contains(&(i, i)) || stray::is_unnamed(cx, r) { return };
-    let own = if let Some(l) = r.u.param_of(d) && l != SELF { r.dep(slot(l)) } else { r.dep(What::Own) };
+    let own = if let Some(l) = r.u.param_of(d) && l != SELF {
+        r.dep(slot(l))
+    } else {
+        r.dep(What::Own)
+    };
     for h in hs {
         if h.end != LIVE || !r.u.may_hold(cx, t, h.of) { continue };
         // What another parameter brought is that one's, though it may have gained of this one's.

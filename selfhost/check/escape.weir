@@ -13,8 +13,9 @@ use check::branch;
 use check::canon::{is_trait};
 use check::cx::{Cx, LocalId, OfCaps, Self_, Source};
 use check::decl;
-use check::decl::{ALL, Held, Item, Op};
+use check::decl::{ALL, FnId, Held, Item, Op};
 use check::excl::{param_at};
+use check::feet;
 use check::deferred::{admits, learns, next_call};
 use check::holds::{may_be, pointees, positions, readers};
 use check::kind::{Owns, parts_of};
@@ -328,7 +329,21 @@ pub fn hands_on(cx: &mut Cx) -> Bool with Alloc, Panic {
     let ret = cx.here.body.ret;
     if let Some(c) = cx.here.clause { return !c.ends && !(c.kind is Kind::Tail | Kind::Terminal) };
     let lends = cx.here.self_ is Self_::None && (cx.borrows(ret) || is_owner(cx, ret));
-    lends && cx.here.is is Unit_::Fn(_) && !cx.caps.is_empty()
+    let Unit_::Fn(f) = cx.here.is else { return false };
+    lends && (!cx.caps.is_empty() || feet::is_result_told(cx, f))
+}
+
+// The unit is too long to be followed: what it answers may be of any argument's storage.
+pub fn answers_any(cx: &mut Cx) -> Bool with Alloc, Panic {
+    let Unit_::Fn(f) = cx.here.is else { return false };
+    if feet::is_result_told(cx, f) { notes_of(cx, f, OfCaps { args: !0 }) } else { false }
+}
+
+// What function `f` answers may have `of`; whether that was not known.
+fn notes_of(cx: &mut Cx, f: FnId, of: OfCaps) -> Bool with Alloc, Panic {
+    if let Some(k) = cx.lent.position(|a| a.0 == f) { return cx.lent[k].1.adds(of) };
+    cx.lent.push((f, of));
+    true
 }
 
 // Notes what the unit answers with (check::cx); whether that was not known.
@@ -341,7 +356,10 @@ pub fn answers(cx: &mut Cx, f: &Followed) -> Bool with Alloc, Panic {
         with Answering(&mut fields, &mut of, of_with);
         f.replay(cx)
     };
-    if !fields && of.is_none() { return false };
+    // That it may be of no argument's is said too.
+    let told = if let Unit_::Fn(f) = cx.here.is { feet::is_result_told(cx, f) } else { false };
+    if !told { of.args = 0 };
+    if !told && !fields && of.is_none() { return false };
     if let Self_::State(h, _) = cx.here.self_ {
         if let Some(k) = cx.answered.position(|a| a.0 == h) {
             let a = &mut cx.answered[k];
@@ -353,9 +371,7 @@ pub fn answers(cx: &mut Cx, f: &Followed) -> Bool with Alloc, Panic {
         return true
     };
     let Unit_::Fn(f) = cx.here.is else { return false };
-    if let Some(k) = cx.lent.position(|a| a.0 == f) { return cx.lent[k].1.adds(of) };
-    cx.lent.push((f, of));
-    true
+    notes_of(cx, f, of)
 }
 
 handler Answering(mut fields: &mut Bool, mut of: &mut OfCaps, of_with: Bool) for Along with
@@ -368,6 +384,7 @@ handler Answering(mut fields: &mut Bool, mut of: &mut OfCaps, of_with: Bool) for
             Aborts(v) => v,
             _ => NONE,
         };
+        let exits = cx.here.trace.rows[act].act is Act::Exits(_, _);
         if v != NONE {
             for o in &s.reach(cx, Node::Val(v)) {
                 match o.node {
@@ -382,6 +399,11 @@ handler Answering(mut fields: &mut Bool, mut of: &mut OfCaps, of_with: Bool) for
                                 (*self.of).insts |= bit
                             }
                         }
+                    },
+                    // A value read out of there is no borrow of it (`Origin::deep`).
+                    Behind(l) => if o.own && !o.deep && exits && is_param(cx, Node::Local(l)) {
+                        let i = param_at(cx, l);
+                        if i < 64 { (*self.of).args |= 1u64 << (origin::number(i) % 64) }
                     },
                     _ => (),
                 }
