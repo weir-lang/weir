@@ -1053,6 +1053,7 @@ impl<'p> Checker<'p> {
             settle: false,
             perform: None,
             apart: &[],
+            lockless: false,
         };
         let footed = (&fpts[..], &[][..], &[][..]);
         let types = (ArgTypes::Deferred, seed);

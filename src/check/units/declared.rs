@@ -260,7 +260,7 @@ impl<'p> Checker<'p> {
         let ret = f.ret.subst_ty(&owned);
         let asked = self.idx.carries_borrow(&ret)
             && !self.borrows_concretely(&ret)
-            && f.params.iter().any(|p| matches!(p.ty, Ty::Borrow(..)));
+            && f.params.iter().any(|p| self.lends(&p.ty));
         (gains, asked.then(|| s.returned.clone()))
     }
 
@@ -308,8 +308,7 @@ impl<'p> Checker<'p> {
         // (`told_stores`); a result with no line may borrow every one that is a borrow.
         let none = (0..f.params.len()).map(|i| (i, BTreeSet::new()));
         top.gains = none.collect();
-        let borrowed =
-            (f.params.iter().enumerate()).filter(|(_, p)| matches!(p.ty, Ty::Borrow(..)));
+        let borrowed = (f.params.iter().enumerate()).filter(|(_, p)| self.lends(&p.ty));
         top.returned = borrowed.map(|(i, _)| i).collect();
         (top.gains, top.returned) = read_stores(self.told_stores(f, &top));
         let mut callbacks = vec![false; f.params.len()];

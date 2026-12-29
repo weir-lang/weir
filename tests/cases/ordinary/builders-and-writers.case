@@ -1,0 +1,58 @@
+# An ordinary program is accepted: builders that hand themselves on, writers over a borrowed buffer, out-parameters.
+# Each runs clean under the monitors; one that is refused is a fault of the checker's, not of the case.
+-- file report.weir
+use std::buf::{Buf};
+use std::string::{String};
+struct Rep { title: Str, lines: &mut Buf<String>, n: &mut Int }
+fn line(r: &mut Rep, s: Str) with Alloc { let t = String::from_str(s); r.lines.push(t); *r.n = *r.n +% 1 }
+fn head(r: &mut Rep) with Alloc { let t = r.title; line(r, t) }
+fn main() -> Int with Alloc { let ls = Buf::new(); let n = 0; { let r = Rep { title: "x", lines: &mut ls, n: &mut n }; head(&mut r); line(&mut r, "b") }; n }
+-- run weir run report.weir
+-- out
+outcome: value 2
+trace: 
+-- file builder-child.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct B { buf: &mut Buf<u8>, depth: usize }
+fn child(b: &mut B) -> B with Panic { B { buf: &mut *b.buf, depth: b.depth + 1 } }
+fn emit(b: &mut B, n: usize) with Alloc, Panic { b.buf.push(b'0'); if n > 0 { let c = child(b); emit(&mut c, n - 1); c.buf.push(b'x') }; b.buf.push(b'1') }
+fn main() with Alloc, Panic, Stdout { let b = Buf::new(); emit(&mut B { buf: &mut b, depth: 0 }, 3); println(f"{b.len()}") }
+-- run weir run builder-child.weir
+-- out
+11
+outcome: value ()
+trace: 
+-- file builder.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct B { buf: &mut Buf<u8>, indent: usize }
+impl B { fn line(&mut self, s: &[u8]) -> &mut B with Alloc { for _i in 0..self.indent { self.buf.push(b' ') }; self.buf.extend_from_slice(s); self } fn inn(&mut self) -> &mut B with Panic { self.indent += 1; self } }
+fn main() with Alloc, Panic, Stdout { let b = Buf::new(); let w = B { buf: &mut b, indent: 0 }; w.line(b"a").inn().line(b"b").line(b"c"); println(f"{b.len()}") }
+-- run weir run builder.weir
+-- out
+5
+outcome: value ()
+trace: 
+-- file out-params.weir
+use std::string::{println};
+struct Out { min: &mut Int, max: &mut Int }
+fn mm(xs: &[Int], o: Out) { for x in xs { if *x < *o.min { *o.min = *x }; if *x > *o.max { *o.max = *x } } }
+fn main() with Stdout { let a = 9; let b = 0; mm(&[3, 4], Out { min: &mut a, max: &mut b }); println(f"{a} {b}") }
+-- run weir run out-params.weir
+-- out
+3 4
+outcome: value ()
+trace: 
+-- file writer-with-view.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Wr { buf: &mut Buf<u8>, pre: &[u8] }
+fn put(w: &mut Wr, s: &[u8]) with Alloc { w.buf.extend_from_slice(w.pre); w.buf.extend_from_slice(s) }
+fn nest(w: &mut Wr, pre: &[u8]) with Alloc { let k = Wr { buf: &mut *w.buf, pre }; put(&mut k, b"x"); put(w, b"y") }
+fn main() with Alloc, Stdout { let b = Buf::new(); let p: Buf<u8> = Buf::from_slice(b">>"); let w = Wr { buf: &mut b, pre: b">" }; nest(&mut w, &p); println(f"{b.len()}") }
+-- run weir run writer-with-view.weir
+-- out
+5
+outcome: value ()
+trace: 

@@ -2057,7 +2057,14 @@ impl<'p> Checker<'p> {
         self.forget_handed(ctx, flow, (&args[0], &pts[0]), &Footprint::All);
         // It returns what `p` pointed to: what the arguments reach here (R-Escape clause 1), but
         // not the borrow of that storage `p` itself is, nor a local it lies in, which held it.
-        let mut origins = ctx.reach_atoms(flow, &a.all_origins());
+        let mut origins = match self.borrows_concretely(&t) {
+            true => ctx.reach_atoms(flow, &a.all_origins()),
+            false => {
+                let mut held = self.past_borrow(ctx, flow, &flow.reach(&a.origins[0]));
+                held.extend(a.origins.iter().skip(1).flatten().copied());
+                ctx.reach_atoms(flow, &held)
+            }
+        };
         for l in ctx.own_loans(flow, &a.origins[0]) {
             origins.remove(&l);
             let loan = &ctx.nodes.loans[&l];
