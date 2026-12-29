@@ -5,7 +5,8 @@
 #
 # The cases are the corpus and what the surface's elaborate to. A mutant is known by what it does and by
 # the text of its function, so a pass runs those of the functions that changed since the last, whose
-# results are in <git common dir>/weir-background/self-mutants/<part>.record; `--all` runs every one.
+# results are in <git common dir>/weir-background/self-mutants/<part>.record; `--all` runs every one. A pass
+# that is stopped leaves there what it came to, and the next goes on from it.
 #
 # Exit: 0 where no mutant survives that the last pass did not know, 1 where one does, each a line of
 # mutants.land/self-<commit>.txt, 2 where it cannot run.
@@ -50,12 +51,22 @@ git ls-files -- 'tests/surface/accept/*.weir' 'tests/surface/reject/*.weir' | xa
     done' _
 { git ls-files -- 'tests/corpus/accept/*.w' 'tests/corpus/reject/*.w'; ls $dir/surface/*.w; } >$dir/cases
 
+# Writes what the part being run came to so far, `f` a survivor that no pass has listed.
+at="" record=""
+save() {
+    [ -n "$at" ] && [ -s "$at/results" ] || return 0
+    $dir/mutants tell $at --record >"$record.new" && mv "$record.new" "$record"
+}
+trap save EXIT
+trap 'exit 2' HUP INT TERM
+
 head=$(git rev-parse --short=8 HEAD)
 out=mutants.land/self-$head.txt
 : >"$out"
 for part in "${parts[@]}"; do
-    at=$dir/$part known=selfhost/mutants/$part.known record=$records/$part.record
-    rm -rf $at
+    known=selfhost/mutants/$part.known
+    rm -rf $dir/$part
+    at=$dir/$part record=$records/$part.record
     of=(--of selfhost/interp/)
     [ $part = interp ] || of=(--of selfhost/check/ --but selfhost/check/say_ --words Told)
     $dir/mutants build "${of[@]}" selfhost/mutants/of_$part.weir "${links[@]}" --out $at || cannot "$part does not build with its mutants"
@@ -73,7 +84,8 @@ for part in "${parts[@]}"; do
     $dir/mutants tell $at "${is_known[@]}" >$at.table || cannot "$part has no results"
     sed '/^$/q' $at.table
     $dir/mutants tell $at --fresh "${is_known[@]}" | cut -f1-6 >>"$out"
-    $dir/mutants tell $at --record >"$record.new" && mv "$record.new" "$record" || cannot "cannot write $record"
+    save && sed 's/^f /s /' "$record" >"$record.new" && mv "$record.new" "$record" || cannot "cannot write $record"
+    at=""
 done
 if [ -s "$out" ]; then
     echo "self-mutants: $(wc -l <"$out") survivors that no earlier pass knew, listed in $out; triage them (selfhost/mutants/check.known)" >&2

@@ -1,12 +1,15 @@
 // The checker as mutants::worker asks it: what it says of a `.w` file is the rules broken and their lines,
-// as a case's header writes them (docs/corpus.md), and how much of it is not judged.
+// as a case's header writes them (docs/corpus.md), how much of it is not judged, and, of one that breaks
+// none, what its items publish, as `weir interface` prints it (tests/selfhost_tool.d/interface.list holds
+// that to what the Rust checker says).
 //
 //   mutants build selfhost/mutants/of_check.weir … (selfhost/mutants.weir)
 use std::buf::{Buf};
 use std::string::{String, append_fmt};
 use ast::{Program};
+use check::entries::{Entries};
 use check::items::{rooted};
-use check::program::{check_knowing};
+use check::program::{publish};
 use check::report::{Found, Kept, Rule};
 use elab::cx;
 use elab::heads::{Heads, bodies_kept, heads};
@@ -24,6 +27,26 @@ handler Unparsed for Diag -> Bool {
     fallible fn error(_lo, _hi, _msg) {}
     fn stop() {
         false
+    }
+}
+
+// Keeps what the last round says.
+handler Lines(to: &mut Buf<u8>) for Entries with Alloc {
+    fallible fn asks_residuals() {
+        false
+    }
+    fallible fn asks_types(_to) {}
+    fallible fn typed(_at, _ty, _calls) {}
+    fn entry(_sort, _name, _public, header, lines, _at) {
+        self.to.extend_from_slice(header);
+        self.to.push(b'\n');
+        self.to.extend_from_slice(lines)
+    }
+    fn canonical(of, by, unending, _at) {
+        self.to.extend_from_slice(String::from_fmt(f"canon {of} {by} {unending}\n").as_bytes())
+    }
+    fallible fn lacking(what, name) {
+        self.to.extend_from_slice(String::from_fmt(f"{name} lacks {what}\n").as_bytes())
     }
 }
 
@@ -57,6 +80,7 @@ fn judged(path: &[u8], text: Buf<u8>, out: &mut Buf<u8>) with
     };
     let Some(prog) = whole else { return out.extend_from_slice(b"unread") };
     let left: usize = 0;
+    let lines: Buf<u8> = Buf::new();
     let told: Buf<Found> = Buf::new();
     with Unjudged(&mut left) {
         with Here("");
@@ -73,7 +97,11 @@ fn judged(path: &[u8], text: Buf<u8>, out: &mut Buf<u8>) with
             |p, lines| rounds::ran(p, lines, |p| {
                 bodies_kept(&mut cx::Cx::new(), &p.uses, &mut Buf::new())
             }),
-            |p, std, e| check_knowing(p, std, e),
+            |p, std, e| {
+                lines.clear();
+                with Lines(&mut lines);
+                publish(p, std, e)
+            },
         );
         with Kept(&mut told, 0, false) { rooted(&prog) };
         true
@@ -83,5 +111,6 @@ fn judged(path: &[u8], text: Buf<u8>, out: &mut Buf<u8>) with
     wrongs.sort_by_key(|w| (w.0, w.1.ordinal()));
     wrongs.dedup_by_key(|w| (w.0, w.1));
     for (line, rule) in &wrongs { append_fmt(&mut *out, f"{rule.name()} @{line}\n") };
-    if left != 0 { append_fmt(&mut *out, f"{left} not judged\n") }
+    if left != 0 { append_fmt(&mut *out, f"{left} not judged\n") };
+    if wrongs.is_empty() { out.extend_from_slice(&lines) }
 }

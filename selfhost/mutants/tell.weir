@@ -2,7 +2,7 @@
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::string::{String, eprintln, println};
-use mutants::sweep::{COVERED, number_of};
+use mutants::sweep::{COVERED, is_short, number_of};
 use mutants::worker::{lines};
 use tool::files::{Files, join, read_text};
 
@@ -53,13 +53,28 @@ fn speaks(k: &[u8], l: &[u8]) -> Bool {
 }
 
 // Of each mutant, of which `table` says what it is, how it ended by the last word of `results` on it,
-// `k` where it survived and `known` says why; and whether an earlier sweep came to that.
-fn ends(table: &[Buf<u8>], results: &[u8], known: &[u8]) -> Buf<(u8, Bool)> with Alloc, Panic {
+// `k` where it survived and `known` says why; and whether an earlier sweep came to that. `record` asks
+// how a later one is to know the survivors: `o` is one with cases left to run on, `f` one that no pass
+// has listed yet.
+fn ends(table: &[Buf<u8>], results: &[u8], known: &[u8], record: Bool) -> Buf<(u8, Bool)> with
+    Alloc,
+    Panic,
+{
     let how: Buf<(u8, Bool)> = Buf::new();
     how.resize(table.len() + 1, (b'-', false));
     for l in results.lines() {
         if let Some(id) = number_of(l) && id < how.len() {
-            how[id] = (l[0], l.ends_with(COVERED.as_bytes()))
+            let before = l.ends_with(COVERED.as_bytes());
+            let end = if !record || l[0] != b's' {
+                l[0]
+            } else if is_short(l) {
+                b'o'
+            } else if before {
+                b's'
+            } else {
+                b'f'
+            };
+            how[id] = (end, before)
         }
     };
     for l in table, id in 1.. {
@@ -78,7 +93,7 @@ pub enum Asked: forget copy {
     Only,
     // The survivors that no earlier sweep knew.
     Fresh,
-    // What a later sweep is not to run again, a line each: how it ended, and its key.
+    // What a later sweep is to know, a line each: how the mutant ended, and its key.
     Record,
 }
 
@@ -99,7 +114,8 @@ pub fn tell(dir: &[u8], what: Asked, only: &[u8], known: &[u8]) -> Bool with
             return false
         },
     };
-    let how = ends(&table, &results, known);
+    // Why a survivor is known is read again each time.
+    let how = ends(&table, &results, if what is Record { b"" } else { known }, what is Record);
     let total = Ends {};
     let modules: HashMap<Buf<u8>, Ends> = HashMap::new();
     let rules: HashMap<Buf<u8>, Ends> = HashMap::new();
@@ -117,8 +133,6 @@ pub fn tell(dir: &[u8], what: Asked, only: &[u8], known: &[u8]) -> Bool with
             Only => word(4) == only || word(3).starts_with(only) || module.ends_with(only),
             Fresh => !before,
             Record => {
-                // Why a survivor is known is read again each time.
-                let end = if end == b'k' { b's' } else { end };
                 if end != b'-' { println(f"{char::from_u32(u32::from(end)) ?? '-'} {word(6)}") };
                 continue
             },
