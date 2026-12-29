@@ -4099,9 +4099,9 @@ impl<'p> Checker<'p> {
         // shared borrows only, the frame's storage and the stand-ins below the referent
         // (R-HandOut clause 7): the loans the perform site's argument holds freeze it while the
         // result lives (W-Type clause 15).
-        // Nor is the shape of what a value parameter (`x: T` at `T = &B`) borrows, where nothing
-        // it reaches is written through a borrow: the perform site gives its result all that
-        // the argument holds, whose loans freeze it.
+        // It may borrow into the shape of what a value parameter (`x: T` at `T = &B`) borrows,
+        // where nothing that reaches is written through a borrow: the perform site gives its
+        // result all that the argument holds, whose loans freeze it (R-HandOut clause 9).
         let unlent = self.unlent_params(&h.effect, &op.name);
         let lent_whole = |i: usize| unlent.as_ref().is_some_and(|b| b.get(i) == Some(&false));
         let lends_from: BTreeSet<usize> = match (op.ret.declared_origins(), to_with) {

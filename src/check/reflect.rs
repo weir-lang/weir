@@ -1906,7 +1906,7 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// R-HandOut clause 7 where canonical handler `h` is instantiated at `targs`: its clauses may
+    /// R-HandOut clause 10 where handler `h` is instantiated at `targs`: its clauses may
     /// hand out a value of a type parameter `b` that a capability of a bound answered, and one
     /// whose bound writes an argument as a borrow (`F: Fn(&mut T) -> B`) was lent storage of the
     /// clause's or of the state. So `b` may not be at a type whose borrows may point into what
