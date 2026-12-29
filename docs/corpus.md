@@ -3348,6 +3348,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 `cargo mutants --in-diff` over decision 125: 218 mutants, 52 unviable. Before the cases below, 39 survived: the `with`'s site check (decision 125's safety net) re-checks the clauses under the concrete body type, so a weakened interface check in the body instance often left the reported (rule, line) set unchanged. After them, 147 are caught and 19 survive, none decision-changing in any program found: the `Display` of `HandlerIface` and `IfaceStep`, `iface_notes` and `IfaceStep::is_resume` (notes only, now in `exclude_re`); `AnswerDestruct`'s guard → `true` (it then widens a `forget` bound back to `destruct`, and a wider bound never removes a diagnostic, so inference never keeps it); `resume_check`'s `< level` → `<=` (the body's effect it reads already excludes edges to the `with`'s own level); `glue_summary`'s `mute` test (R-bound-glue-cycle); the step rank and group mutants of `Vec<CapBound>::steps` (as in decision 120), and `infer`'s `shrinks` (`<` → `>`: a key set that is a subset cannot be larger, and no step in the corpus shrinks the key set without shrinking the message set) and `one`'s `Rule::Bound` test (no step in the corpus moves messages within one (rule, span)); and six mutants of the facts `check_handler_body` gives the instance's own capability (migration, scheduling, receiver loan, own region): only `finally[c]` names it, where an S edge to it is R-Conform, and no corpus program frees a box through the own capability of a `region`-attributed allocator. The handler `Done[f: Fatal]` and its kin below resume once, use the `with`'s value `r` in the clause, then `f.fatal("done")`, so the clause value never fixes the answer type.
 
+**W-type-return-dereferenced** ❌ W-Type: `*(return 4).r` dereferences what has no value (decision 16992)
+
 **A-answer-copy** ✅ `let r = resume k(()); let s = r; let t = r;` reads the `with`'s value twice, so the answer bound is copy; the body type `Int` satisfies it
 
 **R-answer-copy-noncopy** ❌ R-Bound
@@ -3387,6 +3389,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **A-answer-portable** ✅ `let r = resume k(()); hop(); r`, where `fn hop() -> Unit { with w = WorkStealing { w.readable() } }` may migrate the task
 
 **A-bound-answer-portable-finally-hold** ✅ A clause's inner `with` has body type `R`, held while `G2`'s `finally` migrates
+
+**R-bound-clause-holds-a-value-over-a-task-that-is-let-go** ❌ R-Bound: a clause with a guard for its value resumes a task, whose executor may end it past the guard (decision 16992)
 
 **R-bound-glue-cycle** ❌ R-Bound
 
@@ -3428,11 +3432,25 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-bound-terminates-declared-row** ✅ `pr` declares a row with `diverge`; inference meets it with `terminates`, leaving the other atoms, which `Quit` satisfies: its clause row is `{Stderr, Process}` with the root rows they run, `{io, block}` and `{halt}`, so the declared row names those ground atoms
 
+**R-envelope-callback-handed-on-past-a-clause-that-holds** ❌ R-Envelope: a callback is run, or handed to a function, in the body of a `with` whose clause holds a value over its `resume`: it may not abort (decision 16992)
+
 **R-envelope-terminal-callback-suspends-narrows** ❌ R-Conform
+
+**R-escape-task-borrows-past-a-handle-of-a-clause** ❌ R-Escape: a clause spawns a task that borrows past a handle its state holds: no caller is told of the region (decision 16993)
+
+**R-escape-task-borrows-past-a-handle-of-an-ambient-region** ❌ R-Escape: a function spawns a task that borrows past a handle of the region its `Alloc` serves: no caller is told (decision 16993)
 
 **A-finally-throws-after-clause-abort** ✅ `handler H[t: Throw] for Try { fallible get() { abort(0) } finally { t.throw("fin") } }` inside `Catch`
 
 **A-glue-shadowed-region-destroy** ✅ Two `destroy[s.free]` of a tracked arena in two branches, the second `s` shadowing the first
+
+**R-guard-moved-by-a-clause-that-throws-past-its-resume** ❌ W-GuardMoved: the body of an `on_abort` answers an owner, and a clause of its `with` throws after the `resume`: the guard names what is gone (decision 16992)
+
+**R-linear-answer-of-any-type-is-left** ❌ R-Linear: what a `resume` answers in a clause is of a type that may be `linear`: a scope that ends with it leaks it (decision 16992)
+
+**R-loan-callee-locks-past-a-handle** ❌ R-Loan: a function stores a borrow in a mutex that it is lent past a handle: what leads to the region holds it (decision 16991)
+
+**R-loan-store-of-a-sibling-field-under-its-writer** ❌ R-Loan: a struct's `&mut` is pointed at its own field, and the struct is lent `&mut` (decision 16993)
 
 **A-migrate-root-free-later** ✅ A box made after a suspension on `WorkStealing` and freed through the root's portable `Free`
 
@@ -3448,7 +3466,21 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-migrate-strict-handler-fixed** ❌ R-Migrate
 
+**R-par-counter-written-in-a-nested-par** ❌ R-Par: a closure writes the counter of a `par` around the one whose branches call it (decision 16992)
+
+**A-region-active-by-another-name-in-a-closure** ✅ a closure allocates in a region by another name than the `with` around it says, and one in it does (decision 16996)
+
 **R-region-third-shadow-distinct** ❌ W-Type
+
+**R-shapestable-keep-store-past-a-struct-by-value** ❌ R-ShapeStable: an op that keeps its arguments is handed two elements of a buffer that a struct given by value borrows (decision 16994)
+
+**R-spawn-portable-callback-fills-an-owner** ❌ R-Spawn: the task of a callee runs a callback that has an owner around it draw storage, on two threads (decision 16993)
+
+**R-spawn-task-in-a-loop-writes-what-it-was-lent** ❌ R-Spawn: a `loop` spawns a task that writes past an `&mut`, twice (decision 16993)
+
+**R-spawn-task-locks-a-pool-of-a-regions-tasks** ❌ R-Spawn: a task locks a mutex of a pool that a handler of the code's own thread backs, by a copy of a borrow (decision 16993)
+
+**R-spawn-task-reads-what-a-mutex-came-to-hold** ❌ R-Spawn: a task reads past a borrow that the code stored in a mutex, and the code writes there (decision 16993)
 
 **A-with-tail-returns-queue** ✅ `handler T for P { tail a() { event("a") } }`; `let q = with h = T { let q: Queue[Int, once] = queue(); h.a(); q }; drop_empty(q); 1`
 
