@@ -11,7 +11,7 @@ use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
 use check::kind::{parts};
 use ast::{Closure, Expr, Mutability, Recv};
-use builtin::{Array, Count, Op, Sys};
+use builtin::{Count, Op, Sys};
 use check::cx::{Bound, CapId, Cx, LocalId, Source};
 use check::decl::{ALL, CapParam, EffectAt, Fn, FnId, Held, Item, Lends, Param};
 use check::deferred;
@@ -66,7 +66,7 @@ pub enum Act: forget copy {
     // `.0` is made of the others.
     Joins(ValId, Span<ValId>),
     // `.0` is what code given the others answers.
-    Answers(ValId, Span<ValId>, Answer),
+    Answers(ValId, Span<ValId>),
     // `.0` holds what the others point to held.
     Inner(ValId, Span<ValId>),
     // What `.0` points to is written, or field `.1` of it, by code given the others.
@@ -304,19 +304,6 @@ pub enum Covers: forget copy {
     Unknown,
 }
 
-// What a call's answer is of its operands' loans.
-pub enum Answer: forget copy {
-    // It holds no `&mut`: they are shared in it.
-    Shared,
-    SharedRange,
-    // It holds them, each `&mut` taken when the call ran.
-    Whole,
-    // It holds some of the elements they lend, which the facts may keep apart from others'.
-    Ranged,
-    // An operand passed on as another call's still waits for that one (clause 16).
-    Waiting,
-}
-
 // What running a closure does to what is around it.
 struct Body: forget copy {
     // The instances it may enter.
@@ -356,7 +343,6 @@ impl Eq for InstId = DeriveEq;
 impl Renumber for ValId = Same;
 impl Renumber for InstId = Same;
 impl Renumber for Covers = Same;
-impl Renumber for Answer = Same;
 impl Renumber for Lock = Same;
 impl Renumber for Loan = DeriveRenumber;
 impl Renumber for Row = DeriveRenumber;
@@ -547,13 +533,6 @@ pub fn count(cx: &Cx) -> u32 with Panic {
 // The path leaves the values from the `n`th on, but for `v`, to nothing.
 pub fn forsakes(cx: &mut Cx, n: u32, v: ValId) with Alloc {
     acts(cx, Act::Forsakes(n, v), cx.at)
-}
-
-// The path does not end by row `at`, if that says so.
-pub fn goes_on(cx: &mut Cx, at: usize) {
-    if cx.here.trace.rows.len() <= at { return };
-    let r = &mut cx.here.trace.rows[at];
-    if r.act is Act::Dies(_) { r.act = Act::Dies(Span::none()) }
 }
 
 // The path ends at `line` for good, while `ls` are still to be ended.
@@ -1163,12 +1142,6 @@ impl Trace {
     // The same, or the one whose body a lock ran where it is written.
     pub fn literal(&self, v: ValId) -> Option<usize> with Panic {
         self.code(v).or(self.unlocked.iter().find(|l| l.0 == v).map(|l| l.1))
-    }
-
-    // Whether one of `vs` is a callback whose body a lock ran where it is written.
-    pub fn is_unlocked(&self, vs: Span<ValId>) -> Bool with Panic {
-        if self.unlocked.is_empty() { return false };
-        rows(&self.lists, vs).iter().any(|v| self.unlocked.iter().any(|l| l.0 == *v))
     }
 
     // Whether the body that call `k`, at row `at`, runs by its closure's name is there again before it.
@@ -2070,14 +2043,6 @@ pub fn left_at(cx: &Cx, of: InstId, from: usize) -> Option<usize> with Panic {
     None
 }
 
-// The node the code is in, just begun, follows `from` alone.
-pub fn instead(cx: &mut Cx, from: NodeId) with Alloc, Panic {
-    if cx.here.tries != 0 { return };
-    let n = at(cx);
-    cx.here.trace.edges.retain(|e| e.1 != n);
-    links(cx, from, n)
-}
-
 // Where the `with` of instance `i` is.
 pub fn installed_at(cx: &Cx, i: InstId) -> Option<u32> with Panic {
     for r in &cx.here.trace.rows {
@@ -2786,7 +2751,7 @@ pub fn made_by(cx: &mut Cx) -> &Makers with Alloc, Panic {
         let t = &cx.here.trace;
         for r in &t.rows, i in 0u32.. {
             match r.act {
-                Joins(v, _) | Answers(v, _, _) | Inner(v, _) | Takes(v, _) | Reads(v, _) => {
+                Joins(v, _) | Answers(v, _) | Inner(v, _) | Takes(v, _) | Reads(v, _) => {
                     m.vals.push((v.0, i))
                 },
                 Calls(k) => m.vals.push((t.calls[usize::from(k)].out.0, i)),
@@ -2826,7 +2791,7 @@ pub fn handles_of(cx: &mut Cx, v: ValId) -> Buf<TyId> with Alloc, Panic {
                     continue
                 },
                 Joins(_, vs) => (vs, called),
-                Answers(_, vs, _) => (vs, true),
+                Answers(_, vs) => (vs, true),
                 _ => continue,
             };
             if called && locked.is_none() { continue };
@@ -3041,10 +3006,9 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                     };
                     // What it leaves there is not ended by what it writes.
                     if kept && called.is_some() { acts(cx, Act::Keeps(given, ALL.whole), line) };
-                    let how = answer(cx, t, if l.ranged { Answer::Ranged } else { Answer::Whole });
                     let whole = among(cx, kids, l.whole);
                     // A variant's payload is what it is made of.
-                    if !made { acts(cx, Act::Answers(v, whole, how), line) };
+                    if !made { acts(cx, Act::Answers(v, whole), line) };
                     if l.inner != 0 {
                         let inner = among(cx, kids, l.inner);
                         acts(cx, Act::Inner(v, inner), line)
@@ -3307,12 +3271,7 @@ fn lent_by(
 ) with Alloc, Panic {
     let writes = cx.has_mut(cx.here.trace.val(v).0);
     let whole = among(cx, kids, l.whole);
-    let how = answer(
-        cx,
-        cx.here.trace.val(v).0,
-        if l.ranged { Answer::Ranged } else { Answer::Whole },
-    );
-    acts(cx, Act::Answers(v, whole, how), line);
+    acts(cx, Act::Answers(v, whole), line);
     // What a type parameter stands for there was made where the operands were not in reach.
     let t = cx.here.trace.val(v).0;
     if l.inner != 0 && (!cx.types.has_params(t) || holds::has_borrow(cx, t)) {
@@ -3336,9 +3295,8 @@ fn element(cx: &mut Cx, k: ValId, f: Name, v: ValId, line: u32) with Alloc, Pani
     if !(cx.ty(t) is Ty::Array(_, _)) { return };
     // Of a borrow made elsewhere, it borrows what that does.
     let Some(p) = lent_place(&cx.here.trace, k) else {
-        let how = answer(cx, cx.here.trace.val(v).0, Answer::Ranged);
         let of = put(&mut cx.here.trace.lists, &[k]);
-        return acts(cx, Act::Answers(v, of, how), line)
+        return acts(cx, Act::Answers(v, of), line)
     };
     if p.past { return };
     let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
@@ -3362,12 +3320,6 @@ fn among(cx: &mut Cx, vs: Span<ValId>, bits: u64) -> Span<ValId> with Alloc, Pan
 fn last(cx: &Cx, vs: Span<ValId>, back: usize) -> ValId with Panic {
     let vs = rows(&cx.here.trace.lists, vs);
     if back == 0 || vs.len < back { NONE } else { vs[vs.len - back] }
-}
-
-// How an answer of type `t` holds its operands' loans, where one with an `&mut` does as `most` says.
-fn answer(cx: &mut Cx, t: TyId, most: Answer) -> Answer with Alloc, Panic {
-    if cx.has_mut(t) { return most };
-    if most is Answer::Ranged { Answer::SharedRange } else { Answer::Shared }
 }
 
 // `v` is one of the last `n` of `kids`.
@@ -3399,13 +3351,6 @@ fn built(cx: &mut Cx, o: Op, kids: Span<ValId>, v: ValId, line: u32) with Alloc,
             let first = Span { len: kids.len.min(1), ..kids };
             acts(cx, Act::Inner(v, first), line)
         },
-        _ => {
-            let most = match o {
-                Op::Array(Array::ViewMut) => Answer::Waiting,
-                Op::Array(_) | Op::View(_) => Answer::Ranged,
-                _ => Answer::Whole,
-            };
-            acts(cx, Act::Answers(v, kids, answer(cx, cx.here.trace.val(v).0, most)), line)
-        },
+        _ => acts(cx, Act::Answers(v, kids), line),
     }
 }

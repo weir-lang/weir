@@ -69,7 +69,6 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
     let seen = cleanups(cx, f, None);
     let wipes = wipes(f);
     let any = cleanups(cx, f, Some(&wipes));
-    let (unseen, boxed) = (lent(cx, f, true), lent(cx, f, false));
     let strict: Buf<(usize, u32)> = Buf::new();
     for u in 0..f.units.len() {
         for (i, &a) in f.placed(u) {
@@ -89,10 +88,7 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
             let nests = d.nests && !has_alloc(cx, row);
             if answers || nests { strict.push((u, c.0)) };
             let left = left(cx, f, u, c.0);
-            if answers
-                && (left || lends(cx, f, &unseen, u, c.0))
-                && suspended(cx, f, &any, Some(&wipes), u, h, c.0)
-            {
+            if answers && left && suspended(cx, f, &any, Some(&wipes), u, h, c.0) {
                 tells(
                     Rule::Type,
                     at,
@@ -105,10 +101,7 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
                     ),
                 )
             };
-            if nests
-                && (left || lends(cx, f, &boxed, u, c.0))
-                && suspended(cx, f, &seen, None, u, h, c.0)
-            {
+            if nests && left && suspended(cx, f, &seen, None, u, h, c.0) {
                 tells(Rule::FrameAlloc, a.line, || say_frame::nests(cx, h, d.at))
             }
         }
@@ -249,63 +242,6 @@ fn suspended(
         }
     };
     false
-}
-
-// Which of its capability parameters each unit gives to code that is not seen: boxes, and, where
-// `callbacks`, callbacks.
-struct Lent {
-    callbacks: Bool,
-    by: Buf<Buf<u32>>,
-}
-
-// What act `a` gives to such code.
-fn lent_by(cx: &Cx, f: &Follow, lent: &Lent, a: Act) -> Buf<By> with Alloc, Panic {
-    let out: Buf<By> = Buf::new();
-    if let Did::Supplies(to, caps, _) = a.did {
-        if to.is_some() && !lent.callbacks { return out };
-        for &b in supplies_of(cx, caps) {
-            if to.is_none() || !(b is By::Installed(_, _, _)) { out.push(b) }
-        };
-        return out
-    };
-    for (v, caps) in f.supplied(cx, a) {
-        for &i in &lent.by[v] {
-            let i = usize::from(i);
-            if i < caps.len() { out.push(caps[i]) }
-        }
-    };
-    out
-}
-
-fn lent(cx: &Cx, f: &Follow, callbacks: Bool) -> Lent with Alloc, Panic {
-    let out = Lent { callbacks, by: Buf::new() };
-    for _ in 0..f.units.len() { out.by.push(Buf::new()) };
-    let due = f.due();
-    while due.round() {
-        for u in 0..f.units.len() {
-            if !due.takes(u) { continue };
-            let more = false;
-            for &a in f.acts(u) {
-                for &b in &lent_by(cx, f, &out, a) {
-                    let By::Param(i) = b else { continue };
-                    if out.by[u].contains(&i) { continue };
-                    out.by[u].push(i);
-                    more = true
-                }
-            };
-            if more { f.again(&mut due, u) }
-        }
-    };
-    out
-}
-
-// Whether unit `u` gives the capability it installs as the `c`th to code that is not seen.
-fn lends(cx: &Cx, f: &Follow, lent: &Lent, u: usize, c: u32) -> Bool with Alloc, Panic {
-    f.acts(u).any(|a| {
-        lent_by(cx, f, lent, *a).iter().any(
-            |b| if let By::Installed(_, d, _) = b { d.0 == c } else { false },
-        )
-    })
 }
 
 // Whether each unit may run a callback as cleanup, itself or by handing it on.

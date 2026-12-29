@@ -7327,6 +7327,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-block-holds-a-with-whose-op-names-no-limit** ✅ R-Residual clause 6: a `within soft` block installs a handler whose clause runs its callback, which the op declares without a limit; the closure each perform supplies is charged there, one of the block's own and one its function's caller holds within `soft` (value 3)
 
+**R-bound-callback-writes-what-its-cap-allocates-in** ❌ R-Bound, R-Home: the closure is given the capability of an arena made inside `b1`, and reads a cell of the arena `a` through a handle on both sides of a call that allocates
+
 **A-bound-foreign-effect-at-the-root-of-shared-portable** ✅ R-Bound: `main`'s foreign `Get` is supplied where a `shared portable` one is asked, as its `link` and `model` handlers are both shared (value 9)
 
 **R-bound-inside-of-an-arena-the-group-outlives** ❌ R-Bound: `hand` spawns a task that reads `y`, and its bound wants `t` installed inside `al`; it is given the arena's `alloc` and an executor from outside the arena, whose tasks may run after `y` is gone
@@ -7335,11 +7337,19 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-bound-quiet-asked-through-a-wrapper** ❌ R-Bound: `hq` asks a quiet `Qg`; `Wrap` is as quiet as the one it wraps, and `Hq1` waits
 
+**R-bound-spawn-of-a-callback-the-callee-holds** ❌ R-Bound: `f` spawns a task that calls `g`, and is given a closure that borrows `a`, made inside the executor's `with`
+
 **R-bound-supply-of-a-reactor-past-a-limit** ❌ R-BoundSupply: `f` runs within a limit that names `Net3` alone, and the executor supplied parks on a `Reactor` and owns slots
 
 **R-bound-supply-of-two-capabilities-in-a-limit** ❌ R-BoundSupply: a block within `soft` builds a handler from `pr` and `al`, whose rows `soft` leaves out, and its value is a borrow of an arena declared outside it, which may leave the block
 
 **R-bound-unpinned-of-a-clause-that-holds-an-rc** ❌ R-Bound: `R`'s `run` holds an `Rc` across the call of `g`, so it pins the task, and `helper` asks a `Run` that does not
+
+**R-boundsupply-callback-allocates-each-time** ❌ R-BoundSupply: `g` allocates in an arena backed by `al` inside a limit that names it not, at each of its two calls
+
+**R-boundsupply-owner-dropped-as-a-statement** ❌ R-BoundSupply: `id(a);` ends the arena that `id` answers, which frees through `al` inside a limit that names no such effect
+
+**R-boundsupply-owner-made-by-a-closure** ❌ R-BoundSupply: the arena that `f` answers allocates through `al` where `alloc_ref(b, …)` runs inside a limit that names no such effect
 
 **A-canon-adapter-item-in-the-served-region** ✅ R-Canon: an adapter's canonical handler finds its item through its source's `canon` bound, installed at `Box[r] Int` with `r.alloc`, through one adapter and through two (value 2)
 
@@ -7370,6 +7380,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **R-canon-row-of-an-effect-with-a-terminal-op** ❌ R-Canon: an effect whose op declares a `row` is a trait, whose ops are `tail` or `fallible`: `terminal` is told at the op, beside the install that no canonical handler serves
 
 **R-canon-the-same-impl-declared-twice** ❌ R-Canon: `Consume<G>` has two canonical handlers, though both name the same one
+
+**R-cap-of-another-type-of-value** ❌ W-Cap: the clause of `C` hands on `gt`, a `Get<&mut Node>`, where `mid<&Node>` takes a `Get<&Node>`, and `main` gives `C` the latter
 
 **A-clause-destroys-an-arenas-buf** ✅ R-DropRow clause 9: a clause of a handler given no capability, and of one given the heap's allocator, destroys a `Buf<Int>[r]`, whose `Free[home]` is `r`'s owner's (value 0)
 
@@ -7423,6 +7435,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-drop-row-of-a-destructor-that-allocates-in-its-home** ❌ R-DropRow: the destructor of an `R[a]` takes an `Alloc` that serves `a`, and `main` has only the heap's `al`
 
+**R-dyn-box-captures-a-handle** ❌ R-Dyn: the boxed closure captures a handle into the arena that `mk` ends, and the box's type names no region
+
+**A-dyn-callback-asked-twice-of-an-op** ✅ `twice` hands one callback to an op that may move its task, twice, and its entry says what the callback has to be (value 0)
+
 **R-edge-owner-moved-into-a-task-with-its-region** ❌ R-Edge: the task takes the tracked region `r` by `move(r)` with no guard: a task cancelled before it starts drops nothing, so `r` is never released
 
 **R-ensures-of-a-field-no-return-proves** ❌ R-EnsureFact: `result.hi < 7` fails in both returns, one with `hi` below 8 and one with `hi` 7: the fact is of the field `hi`, the struct's second
@@ -7469,17 +7485,25 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-entry-fact-with-that-wrote-nothing** ❌ R-EntryFact: `x` was lent `&mut` to a `with` that ended before the fact is needed
 
+**R-entryfact-cleanup-frees-through-a-writer** ❌ R-EntryFact: the inner cleanup frees `o` through `Wr`, whose `free` writes `y.v`, before the outer one relies on what was known of `p.v`
+
+**R-entryfact-finally-writes-on-the-way-out** ❌ R-EntryFact: the abort passes `Fw`, whose `finally` writes `y.v`, before the cleanup relies on what was known of `p.v`
+
 **R-envelope-a-destructors-callback-that-waits-on-its-other-capability** ❌ R-Envelope: `o` runs its callback within no edges, and the destructor's closure waits on `d`; `destroy s` runs it again in `main`
 
 **R-envelope-callback-that-aborts-past-a-guard** ❌ R-Envelope: `d` and `h` take a callback whose envelope has no abort edge, and are handed one that throws: the box a guard destroys is destroyed again
 
 **R-envelope-callback-within-a-limit-with-no-edge** ❌ R-Envelope: `h` runs its callback within a limit that allows no edge, and is handed one that throws
 
+**A-envelope-cleanup-suspends-on-a-portable-cap** ✅ a callback's abort runs cleanup that suspends on `e`, and the code after it uses `e` again; `e` is `portable`, so its token may come back on another thread (value 0)
+
 **R-envelope-closure-promises-a-limit-its-callee-breaks** ❌ R-Envelope, R-BoundSupply: `g`'s type promises `within soft`, and its body grows the arena that it is handed; calling it is a fault too (R-BoundSupply)
 
 **R-envelope-lock-held-over-an-op-that-may-suspend** ❌ R-Envelope: the callback of `with_lock` calls a function that performs a `linear` op of `Y`, which may suspend, while the lock is held
 
 **R-envelope-no-edges-over-a-wait-and-a-throw** ❌ R-Envelope: `app` runs `g` within no edges; the closure waits on `p` and throws to `t`, both outside it
+
+**R-envelope-tail-clause-runs-a-held-callback** ❌ R-Envelope, R-Held: a `tail` clause runs the callback that the op's signature says is `held`
 
 **A-escape-a-borrow-given-to-the-boxed-closure-of-a-generic-struct** ✅ `apply` hands `x` to the closure in `h`, whose type keeps nothing of its argument, so `o` is free once `h` is destroyed
 
@@ -7499,6 +7523,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-escape-an-executor-installed-in-a-closure-called-twice** ✅ each call of the closure installs its own executor, which ends with it
 
+**R-escape-element-of-a-borrow-made-in-a-block** ❌ R-Escape: `get` answers with an element of the array in `p`; its operand is a block's value, and `eat(p)` ends what `r` borrows
+
 **R-escape-node-borrow-of-a-value-a-closure-took** ❌ R-Escape: `b2f` takes `w`, with the pool it owns, and gives it back: what was borrowed of `w` before is not good after the move
 
 **R-escape-node-left-in-a-struct-beside-its-arena** ❌ R-Escape: a struct literal moves the arena `a` in before it reads `r`, a node of it
@@ -7507,11 +7533,15 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-escape-of-what-an-operation-lends-from-the-handlers-state** ❌ R-Escape: `get` lends the field `n` of `h`, and it is stored in `b`, which outlives the `with`, and is its value
 
+**R-escape-op-stores-in-a-mutex-it-is-lent-a-pointer-to** ❌ R-Escape: `puts` is handed `&mut h` where `h` is `&m`, and its clause stores the handler's field `&n` in the mutex `m`, which outlives `n`
+
 **R-escape-origin-names-the-other-parameter** ❌ R-Escape: `g` declares that it lends out of `p` and lends out of `q`, so its caller writes `q` under the borrow
 
 **A-escape-pool-beside-a-node-of-a-struct-that-names-itself** ✅ R-Escape: a value that holds a pool and its own `Gen` goes through a generic identity into a box, beside an empty option of another instance, and the node is read (value 0)
 
 **A-escape-pool-inside-a-struct-inside-a-match** ✅ R-Escape: a value that holds a pool and its node goes into a struct, that into a generic one, and a match takes it apart and writes the node (value 0)
+
+**R-escape-pool-taken-out-of-an-option** ❌ R-Escape: the match takes the pool of `r` out of `b2` and puts another in: `b2q` is destroyed, and what `rx` reads was made of it
 
 **R-explicit-drop-by-a-guard-alone-told-where-it-joins** ❌ W-ExplicitDrop: the guard destroys `g` where `c.throw` leaves, and nothing does where the body ends: told where the two paths meet, and not a second time at the scope's end
 
@@ -7545,6 +7575,12 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-float-literals-round-once-to-their-type** ✅ a literal halfway between two `f32`s rounds up from its own digits, and 16777217 rounds to 16777216, which is not less than itself
 
+**A-footprint-callback-between-two-writes** ✅ `f1` calls a callback inside the value it writes through `x7`, then aborts, and its entry says both (value 0)
+
+**A-footprint-replace-of-a-param-in-a-loop** ✅ a loop leaves by `break` with what a `replace` of a parameter's own local gave, and the entry says what the body writes (value 0)
+
+**A-footprint-write-of-a-field-beside-by-a-call** ✅ the arm borrows the payload of `s.a` while `set`, whose body writes `s.b` alone, is called: what a callee writes says which variants may change (value 3)
+
 **R-forget-discarded-twice-is-one-fault-each** ❌ R-Forget, W-Move: `discard` is not for a `forget` value; the second is of a value already gone, and is told of that alone (W-Move)
 
 **R-forget-of-a-name-that-is-a-type** ❌ W-Name: `Ordering` is a type, and `forget` ends the owner in a place
@@ -7568,6 +7604,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **R-init-a-field-in-a-loop** ❌ R-Init: the loop sets one field of `s` in each turn and may take none, so `s` is made in part on one of the paths that meet at its head
 
 **R-init-a-field-set-in-one-branch** ❌ R-Init: `s.a` is set in one branch only and `s.b` after both, so `s.a` is read unset
+
+**R-init-abort-of-a-with-that-reads-no-value** ❌ R-Init: the `on_abort` of a `with` destroys `s`, which nothing gave a value; the handler's body aborts nowhere
 
 **R-init-an-out-field-set-by-a-guard-inside-a-handler** ❌ R-Init: the guard sets `p.g` only where `may` aborts, so past the `with` it is set on one path; and `init` ends with `p.g` unset
 
@@ -7649,6 +7687,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-loan-exclusive-borrow-beside-a-borrow-through-it** ❌ R-Loan: a struct that holds `&mut *t` beside `&**t`: told where it is made, where the pair is stored field by field, and where its two fields are handed on
 
+**R-loan-field-stored-into-itself-through-a-struct** ❌ R-Loan: `v1.p = v1.p` stores back what it read, and the loans that `v1` holds of `*a0.a.w` stay with it
+
 **R-loan-guard-ends-what-the-next-one-uses** ❌ R-Loan: `v11` borrows `v1` whole while `v3` lends a field of it, and a guard past both writes `v1` and goes on through `v11`
 
 **R-loan-kept-after-a-throw-and-a-branch** ❌ R-Loan: `x18` is read after `x16` was assigned; what follows an operation that never answers is judged as any code is
@@ -7665,11 +7705,21 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-loan-of-a-result-that-is-one-of-two** ✅ R-Loan: `w` is one of two parameters lent `&mut`, one field of it is lent and the other written (value 1)
 
+**R-loan-op-handed-what-the-state-reserves** ❌ R-Loan, R-Escape: `viaop` is handed a borrow through `h.t` and one through `h.w` in one struct, and hands it to an op that may keep both
+
 **R-loan-op-stores-its-argument-in-another** ❌ R-Loan: an op's clause stores its second argument in its first, and what the second lent is written afterwards
+
+**R-loan-operand-lent-while-a-read-may-panic** ❌ R-Loan: the second operand reads a generation-checked handle, whose fault enters the clause of `c`, which writes the `n` that the first borrows
+
+**R-loan-operand-taken-by-a-replace-waits-no-more** ❌ R-Loan: `replace(&mut l.m, &mut l.n)` puts a borrow of `l.n` in `l.m`; the loan is taken once the call has it, so the read of `l.n` ends it and the write through `l.m` is told of
 
 **R-loan-pool-whose-node-reads-its-borrow-at-the-end** ❌ R-Loan: a pool's node borrows `x` and its `drop` reads that borrow, so `x` is not written before the pool ends
 
 **R-loan-replace-leaves-the-loan-of-the-other-field** ❌ R-Loan: `replace` gives `s.r` another loan and `s.q` still holds the one of `a`
+
+**R-loan-result-of-the-same-borrow-re-assigned** ❌ R-Loan: `r = ids(r)` may hold what `r` held, and `fS` replaces the box that `q` borrows through it
+
+**A-loan-result-through-a-param-with-an-op-between** ✅ `f2` answers with a borrow of a field of what `x31` points to, taken after it wrote through another field and performed an op, and its entry says so (value 2)
 
 **A-loan-state-beside-what-a-box-lends** ✅ R-Loan: a handler is given a borrow of a field, a borrow into a box and one read out of the parameter, which it uses together (value 0)
 
@@ -7689,6 +7739,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-loan-two-fields-of-a-reborrow-handed-on-together** ❌ R-Loan: `s.w` and `s.p` hold two fields of one reborrow of `k`, and a literal takes the shared one before the other is used
 
+**R-loan-variant-read-through-one-of-two-pointers** ❌ R-Loan: the value stored through `s.b` holds a shared borrow through the `&mut` that `s.a` leads to
+
 **R-migrate-a-borrow-into-an-rc-that-nothing-destroys** ❌ R-Migrate, W-ExplicitDrop: `r22` borrows what the counted `c21` holds, and the task may wake on another thread; `c21` is never destroyed
 
 **R-migrate-a-callback-holds-an-rc-across-the-callees-wait** ❌ R-Migrate, R-Bound, W-ExplicitDrop: `h` waits before it calls `g`, whose capture `c` is an `Rc`: the suspension of `h` holds it
@@ -7700,6 +7752,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **R-migrate-a-with-answers-an-rc** ❌ R-Migrate, W-ExplicitDrop: the body waits under `WorkStealing`, so it may end in another thread than it began in, and what the `with` answers, an `Rc`, goes with it; `r` is owed its `destroy`
 
 **A-migrate-an-allocator-with-state-around-a-wait** ✅ `Count` has state of its own and is held across the wait; no clause of it is entered while the task may move
+
+**R-migrate-finally-of-a-with-the-abort-passes** ❌ R-Migrate: the throw carries a heap `Rc` out past `H`, whose `finally` suspends on an executor that may resume the task on another thread
+
+**R-migrate-rollback-of-what-the-abort-passes** ❌ R-Migrate: the same where what suspends on the way is the rollback of a linear value
 
 **A-migrate-with-of-a-spawner-in-the-branch-not-taken** ✅ R-Migrate: the branch that installs `WorkStealing` performs a `raise` op that destroys an `Rc` and never parks, so nothing it holds crosses a thread (value 0)
 
@@ -7718,6 +7774,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **R-move-of-a-box-destroyed-twice-around-a-borrow-of-what-it-held** ❌ W-Move: `b` is destroyed a second time; the borrow it held of `n` ended with the first
 
 **R-move-of-a-struct-that-holds-an-arena-and-its-ref** ❌ W-Move: `w.r` is read after `w` was destroyed
+
+**R-name-op-of-a-callback-bound-is-no-op** ❌ W-Name: the bound of the callback's capability names `got`, which is no op of `Get`
 
 **R-no-move-of-an-allocator-in-its-own-clause** ❌ R-NoMove, R-Linear: `free` hands on the allocator itself where the storage is asked, which is then left
 
@@ -7799,13 +7857,25 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-spawn-callback-that-empties-what-a-shared-writer-backs** ❌ R-Spawn: `em` is handed the option that owns an arena of `b`, whose `free` writes the node `y`, beside a closure that holds a borrow of that node over a perform that may empty the option
 
+**A-spawn-callee-leaves-a-task-beside-an-owner** ✅ `ask` writes `s` and leaves a task on the caller's executor that reads `p` alone; `serve` goes on writing `s`, which no task was given (value 0)
+
 **R-spawn-closure-box-that-reads-what-its-argument-frees** ❌ R-Spawn: a boxed closure reads a node, and is called with the option that owns an arena whose `free` writes that node
 
 **A-spawn-destructor-of-an-arena-beside-another-node** ✅ R-Spawn: a struct with a `drop` owns an arena whose `free` writes one node and borrows another, of another arena (value 0)
 
+**A-spawn-glue-of-a-type-param-beside-a-struct** ✅ the same where the borrow is a field of a struct handed beside the value (value 1)
+
+**A-spawn-glue-of-a-type-param-beside-an-int** ✅ `end` ends a value whose `drop` writes the arena's cell while it holds a borrow of `x`, an `Int` of a local, where no such write lands (value 1)
+
+**A-spawn-glue-of-a-type-param-beside-the-state** ✅ the same in a clause, where the borrow is of the handler's own field (value 5)
+
 **R-spawn-op-of-a-generic-trait-hands-on-its-writer** ❌ R-Spawn: a value made by one op is passed to another by a function generic in it: it owns an arena whose `free` writes the node that the second handler's state reads
 
+**A-spawn-pool-slot-freed-beside-another-arenas-cell** ✅ what `gen_free` ends in the callee frees through a handler that writes the cell of arena `c`; the mutex handed beside it holds one of arena `a` (value 0)
+
 **R-spawn-reads-what-a-closure-writes-past-a-loop** ❌ R-Spawn: the task reads `b.v`, and `w`, called after a loop that may take no turn, writes it while the task may run
+
+**A-store-entry-of-glue-that-enters-its-arena** ✅ the `drop` of `Cache` allocates in the arena it owns, and the entry of `kill`, which ends one, says what that enters (value ())
 
 **R-store-in-a-mutex-a-trait-op-hands-out** ❌ R-Store: three generic functions pass on a mutex by a trait's op, and the last stores a borrow of a local of the first in it
 
@@ -7815,9 +7885,13 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-store-swap-of-a-borrow-into-a-node** ❌ R-Store: `swap` puts a borrow of `x` in a field of a node, whose `drop` reads it after `x` was written
 
+**R-store-through-a-handle-of-a-moved-struct** ❌ R-Store, W-Move: `(*(*w).r).q = &y2` stores a borrow of a local behind a handle that the caller holds too
+
 **R-store-through-an-arc-read-out-of-an-array** ❌ R-Store, R-Escape: `put` stores `&x` in the mutex of an `Arc` reached by a borrow read out of an array of borrows, and `x` ends before the mutex does
 
 **A-terminal-clause-with-a-loop-that-breaks-at-once** ✅ R-Conform: `loop { break; }` ends, so the `terminal` clause comes to its `fatal`: a loop whose body always leaves it does not diverge
+
+**R-type-literal-of-a-parameter-is-no-constant** ❌ W-Type: `&[1, n]` borrows an array literal that holds a parameter, which is no constant's storage
 
 **R-type-of-an-array-operand-that-is-no-borrow-of-the-kind-asked** ❌ W-Type: `array_get` copies an element that is not `copy`, `array_ref` is given an `&mut` that is not lent again, and `array_mut` a `&`
 

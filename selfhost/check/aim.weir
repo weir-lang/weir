@@ -20,7 +20,7 @@ use check::path;
 use check::path::{SELF};
 use check::terms;
 use check::types::{Ty, TyId};
-use check::value::{Place, Step, Wrote, local, place, root, type_at};
+use check::value::{Place, Step, Wrote, local, place, root};
 use elab::name::{Name};
 use table::{List, rows};
 
@@ -101,20 +101,6 @@ fn own(cx: &mut Cx, e: &Expr) -> Option<Spot> with Alloc, Panic {
     // Its glue ends the whole of `self`.
     if steps.is_empty() { return None };
     Some(Spot { root: SELF, steps: cx.here.terms.steps.id(&steps), deref, handle: false })
-}
-
-// The place `p`, if a field of `self` or in one, was assigned what holds the borrows `to`.
-pub fn puts(cx: &mut Cx, p: &Expr, to: &[Aim]) with Alloc, Panic {
-    if to.is_empty() || own(cx, p).is_none() { return };
-    for &aim in to { join(&mut cx.here.flow.truths.aims, Held { by: SELF, aim }) }
-}
-
-// An `&mut` of the place `p` was taken: of a field of `self`, whoever has it may store a borrow there.
-pub fn opens(cx: &mut Cx, p: &Expr) with Alloc, Panic {
-    if own(cx, p).is_none() { return };
-    if let Some(t) = type_at(cx, p) && !cx.borrows(t) { return };
-    let aim = anywhere(cx);
-    join(&mut cx.here.flow.truths.aims, Held { by: SELF, aim })
 }
 
 fn add(out: &mut Buf<Aim>, a: Aim) with Alloc {
@@ -389,30 +375,6 @@ fn join(hs: &mut Buf<Held>, h: Held) with Alloc {
     if !hs.contains(&h) { hs.push(h) }
 }
 
-// Local `l` holds a borrow of a place that is not followed.
-pub fn loses(cx: &mut Cx, l: LocalId) with Alloc, Panic {
-    let any = anywhere(cx);
-    gives(cx, l, &[any])
-}
-
-// A part of the place `p` holds the borrows `to`, beside those there are.
-pub fn gains(cx: &mut Cx, p: &Place, to: &[Aim]) with Alloc, Panic {
-    if to.is_empty() || !cx.borrows(p.ty) { return };
-    let holders: Buf<LocalId> = Buf::new();
-    if p.deref {
-        for a in &behind(cx, p) { holders.push(a.to.root) }
-    } else {
-        holders.push(p.root)
-    };
-    let writes = may_write(cx, p.ty);
-    for &by in &holders {
-        for &a in to {
-            let aim = Aim { exclusive: a.exclusive && writes, ..a };
-            join(&mut cx.here.flow.truths.aims, Held { by, aim })
-        }
-    }
-}
-
 // Local `l` is new: nothing holds a borrow of it, and it holds none.
 pub fn fresh(cx: &mut Cx, l: LocalId) with Free {
     cx.here.flow.truths.aims.retain(|h| h.by != l && h.aim.to.root != l)
@@ -477,16 +439,6 @@ pub fn pierces(cx: &mut Cx, p: &Place) with Alloc, Panic {
     for &l in &holders { for a in &held(cx, l) { if a.writes() { strikes(cx, a.to, None) } } }
 }
 
-// Code was handed the value of `e`, which holds `&mut`s, and may have written by each.
-pub fn hands(cx: &mut Cx, e: &Expr) with Alloc, Panic {
-    for a in &within(cx, e) {
-        if a.writes() {
-            strikes(cx, a.to, None);
-            if !(a.to.root is SELF | ANYWHERE) { wields(cx, a.to.root, None) }
-        }
-    }
-}
-
 // Code wrote through what local `l` holds, at field `f`.
 pub fn wields(cx: &mut Cx, l: LocalId, f: Option<Name>) with Alloc, Panic {
     let steps = cx.here.terms.steps.id(&[]);
@@ -524,13 +476,6 @@ pub fn opened(cx: &mut Cx, e: &Expr) with Alloc, Panic {
         repeats(cx, a.to, None);
         if is_local(a.to.root) { wields(cx, a.to.root, None) }
     }
-}
-
-// What the mutex that `e` borrows is, as its lock's callback may write there.
-pub fn payload(cx: &mut Cx, e: &Expr) -> Buf<Aim> with Alloc, Panic {
-    let to = within(cx, e);
-    for a in &mut to { a.exclusive = true };
-    to
 }
 
 // Forgets the fields that lie at `s`, read there or through a borrow of it.
@@ -582,14 +527,6 @@ fn reads(cx: &mut Cx, i: u32, s: Spot) -> Bool with Alloc, Panic {
 fn is_number(cx: &Cx, l: LocalId) -> Bool with Panic {
     usize::from(l.0) < cx.locals.len()
         && cx.ty(cx.local_of(l).ty) is Ty::Int | Ty::Bool | Ty::Char | Ty::Fixed(_) | Ty::Float(_)
-}
-
-// Whether a store over all of the local `p` may change what `t` reads.
-pub fn changes(cx: &mut Cx, p: &Place, t: Term) -> Bool with Alloc, Panic {
-    let Term::Field(i) = t else { return false };
-    let q = cx.here.terms.paths[i];
-    if q.root == p.root { return true };
-    q.deref && reads(cx, i, spot(cx, p))
 }
 
 // Whether one of two places in the same storage is in the other.

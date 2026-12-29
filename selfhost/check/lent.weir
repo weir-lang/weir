@@ -868,7 +868,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             if v != NONE && !(cx.ty(t) is Ty::Borrow(_, _)) && cx.has_mut(t) {
                 let d = r.dep(slot(l));
                 let of = r.u.live(d);
-                r.u.used_whole(cx, &of, ends);
+                r.u.used_whole(&of, ends);
                 // A call judges its own operands (clause 16), and no copy is made of an `&mut` that only a
                 // type parameter holds.
                 let held: Buf<TyId> = Buf::new();
@@ -951,11 +951,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
                 // Where its body is gone over again, in the code that calls it, it was judged.
                 if cx.here.trace.is_first(at) {
                     again::leaves(cx, r, at);
-                    stray::answers(cx, r, v);
-                    if let Some((l, h)) = again::stored(cx, r, at) {
-                        let end = r.u.web.end_of(h.end);
-                        r.is_ended_at(cx, Who::Left(l), h.of, end, cx.local_of(l).line)
-                    }
+                    stray::answers(cx, r, v)
                 }
             } else {
                 shape::stays(cx, r);
@@ -1378,16 +1374,9 @@ fn origins(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, borrow: Bool) -> Buf<Hel
         if field && cx.ty(t) is Ty::Borrow(Mutability::Shared, _) {
             // One that lies in what a parameter points to is of that only where that holds a borrow of itself.
             // It came with none to what an `&mut` beside it leads to (clause 32).
-            let within = Buf::from_slice(&all);
             all.retain(|h| {
-                if let What::Behind(k) = r.u.web.what(h.of) {
-                    if cx.ty(r.u.stands[k].by) is Ty::Borrow(Mutability::Mut, _)
-                        && !r.u.is_first(h.of)
-                    {
-                        return false
-                    }
-                };
-                !r.u.is_first(h.of) || within.iter().any(|x| r.u.live(x.of).contains(h.of))
+                let What::Behind(k) = r.u.web.what(h.of) else { return true };
+                !(cx.ty(r.u.stands[k].by) is Ty::Borrow(Mutability::Mut, _))
             })
         };
         return kept(cx, r, t, &all)
