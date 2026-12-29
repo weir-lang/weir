@@ -6010,7 +6010,11 @@ impl<'p> Checker<'p> {
                                 .collect(),
                             _ => ao.clone(),
                         };
-                        let parts = (of, deps.clone());
+                        // The marks of the borrow go with the result, below: code that only moves
+                        // values out of the elements leaves them (`past_borrow`).
+                        let mut held = deps.clone();
+                        held.retain(|&x| ctx.locals[x].kind != LocalKind::Lent);
+                        let parts = (of, held);
                         // The node stands for the elements: the storage behind the result's
                         // declared borrow.
                         let ty = (ret_sub.declared_borrow())
@@ -6021,7 +6025,6 @@ impl<'p> Checker<'p> {
                     match lent {
                         Some(e) => {
                             set.insert(e);
-                            // Of whose storage they are, `past_borrow` asks of the borrow itself.
                             set.extend(ao.iter().filter(|&&x| ctx.locals[x].kind == LocalKind::Lent));
                             let excl = mutability == Mutability::Mut;
                             let shown: Vec<String> = args.iter().map(print::expr).collect();
