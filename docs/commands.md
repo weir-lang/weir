@@ -1110,7 +1110,7 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 While a landing runs, what else works in the repository's worktrees or their scratch under /var/tmp gives way to it (scripts/land_aside.py, decision 17065): the landing and they are put in two control groups of the user's own systemd, the first with a hundred times the weight of the second, so the others have the cpus as the landing leaves them.
 Nothing is ended or pinned, what stands in the checkout itself (a shell, an editor, its `weir lsp`) is left alone, and without a user's systemd the landing says that nothing holds the other work back. `WEIR_LAND_ASIDE=no` leaves all of it alone.
 
-The order they start in (decision 10610): the checks; `just model`, the release build and the test binaries' build; once the release build passed, the blessing beside model-diff;
+The order they start in (decision 10610): the checks; `just model`, the release build and the test binaries' build, then the self-hosted compiler and the programs its suites run; once the release build passed, the blessing beside model-diff;
 once the blessing ended, what it moved is read (the pin, in model/, once model-diff ended: no other step writes there) and every other step starts, `model-matrices-diff` once model-diff ended, each test binary once built.
 Of the test binaries the short ones start first, the cheapest before the others (decision 17067): those that spent at most 650 CPU-seconds at the last landing (`SHORT`, scripts/land_sched.py), 28 of 41 and 3 % of the work; a long one starts once each of them runs.
 The cpus are the caller's affinity mask, a core's two threads together (decision 10613):
@@ -1139,7 +1139,7 @@ The format, the lint, the two builds and `--test spec` always run, the builds ov
 The tables are what the suites do: `just land-reads [<suite>…]`, a step of `just background`, runs each test binary once under `strace` (scripts/land_trace.py) and fails for a file one opened that the tables say it does not read.
 
 `just rebless` regenerates what a change moves and no hand writes: the `.iface` files of std, selfhost/ and wgrep/, `src/stdlib/checked.txt`, docs/corpus.md and docs/rule-examples.md, tests/cli/'s cost-report, `weir doc` and inline-hint goldens, `model/inside.txt` and the numbers of docs/guarantees.md.
-Three programs' loads (selfhost/tests.weir, weir.weir and asm.weir), each in a copy of the sources, side by side, say the interfaces of selfhost/; seven, one after another, were 14 minutes of every landing.
+Six programs' loads, each in a copy of the sources, side by side, say the interfaces of selfhost/; one after another they were ten minutes of every landing.
 It lists the files that moved and fails, naming it, when `LAZY_STD_USES` (src/surface/lazy.rs), which is written by hand, is stale; `--but-model` leaves out the pin, the numbers and those two.
 
 Any failure exits 1 with the checkout untouched (its commit, clean), one `land: FAILED: <step> (exit N; log <path>)` line per failed step, last, in the steps' order;
