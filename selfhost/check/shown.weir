@@ -14,13 +14,15 @@ use check::envelope::{Envelope};
 use check::footprint::{Write};
 use check::migrate::{Sum};
 use check::prints::{Done};
-use check::row::{Runs, Unit_};
+use check::row::{Runs, Unit_, takes};
 use check::summary::{Wiped};
 use check::supply::{Need};
 use check::tasked::{Run};
 use check::told::{DeriveHears, DeriveTells, Hears, Tells, hear, kept};
 use check::twin::{Judged, Learnt};
 use check::types::{Region};
+use elab::name::{Name};
+use table::{rows};
 
 pub struct Shown {
     // What one unit's judgement tells the others' while they are judged, and the rest is what is found of
@@ -62,9 +64,37 @@ impl Shown {
     // check can name.
     pub fn says(&self, cx: &Cx, u: Unit_, out: &mut Buf<u8>) with Alloc {alloc: tail}, Panic {
         let from = out.len();
+        // Its capability parameters come first: all that follows has them by their places.
+        for n in &capabilities(cx, u) {
+            out.extend_from_slice(TAKES);
+            out.extend_from_slice(cx.names.text(*n));
+            out.push(b'\n')
+        };
         out.extend_from_slice(SHOWN);
         if kept(cx, self, u, out) { out.push(b'\n') } else { out.truncate(from) }
     }
+}
+
+// What starts a line for each capability parameter.
+const TAKES: &[u8] = b"takes ";
+
+fn capabilities(cx: &Cx, u: Unit_) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for c in rows(&cx.prog.caps, takes(cx, u)) { out.push(c.name) };
+    out
+}
+
+// Whether what `lines` have is of `u` as this check reads its declaration: the row of a bound, and so what
+// the item takes, may hang on bodies that are not here.
+pub fn is_of(cx: &Cx, u: Unit_, lines: &[u8]) -> Bool with Alloc, Panic {
+    let own = capabilities(cx, u);
+    let k = 0usize;
+    for l in lines.lines() {
+        let n = l.strip_prefix(TAKES) ?? continue;
+        if !own.as_slice().get(k).is_some_and(|x| cx.names.text(*x) == n) { return false };
+        k += 1
+    };
+    k == own.len()
 }
 
 // Whether `lines` have it.
