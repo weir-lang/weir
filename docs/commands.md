@@ -973,6 +973,7 @@ exit 9 4211.
 | `just selfhost [suite…]` | the suites of `selfhost/` (`selfhost_suites`, or the ones named), which a landing runs only where it changes `selfhost/` or those suites, each a sample where the whole takes over ten minutes ([below](#just-background)) |
 | `just selfhost-build <main.weir> <out> [flags]` | a program compiled by the compiler written in Weir (`selfhost/asm.weir`), in seconds: target/selfhost/asm, which `weir build` makes the first time and which makes itself again after a change |
 | `just bootstrap [word…]` | the toolchain written in Weir makes itself: `weir1`, then `weir2` by `weir1` and `weir3` by `weir2`, which must be one file, with no C toolchain ([below](#just-bootstrap)) |
+| `just rt-jitter [runs]` | the programs of tests/cases/native/woken.case, `runs` times each (12) on both native runtimes and devices, with a pause at every lock and step of a nap: one that hangs lost a wake (`scripts/rt_jitter.py`; a step of `just background`) |
 | `just install-self [dir]` | the `weir` written in Weir, one file, into `~/.local/bin` or `dir`; `just bootstrap` first where the last is older than its sources |
 | `just release-self`, `scripts/release.sh <weir> [dir]` | the self-hosted `weir` for Linux on x86-64 and aarch64, each in a `.tar.gz`, and SHA256SUMS, in target/release-weir; the same commit gives the same bytes; refuses a tree with changes |
 | `scripts/seed.sh <weir> [dir]` | this tree's self-hosted `weir` from an earlier one, with a POSIX shell alone; `SEED_CHECK=0` leaves out its check of its own source |
@@ -1167,6 +1168,7 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
 - AFL smoke;
 - playground smoke (the page's engine = `weir`, both of selfhost/);
+- `just rt-jitter 24` (a lost wake of either native scheduler);
 - native and model differentials.
 
 #### just background
