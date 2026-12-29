@@ -52,11 +52,12 @@ pub fn may_be_chosen() -> Bool {
 
 // Waits until what `kind`, `of` and `need` say holds, under the runtime's lock, left meanwhile.
 pub fn block_on(kind: i32, of: usize, need: i64) with Working {
-    block_giving(kind, of, need, At(0))
+    let _ = block_giving(kind, of, need, At(0));
 }
 
-// The same; with a thread `to`, which has this one's turn first, even where that holds already.
-pub fn block_giving(kind: i32, of: usize, need: i64, to: At<Serial>) with Working {
+// The same; with a thread `to`, which has this one's turn first, even where that holds already. The
+// choice made of it, or 0, which a thread that takes no turns has to take up (`shard::Duty`).
+pub fn block_giving(kind: i32, of: usize, need: i64, to: At<Serial>) -> u64 with Working {
     let me = mine();
     if 4 <= me.waits { halt("a thread waits within its waits") };
     let w = own_waits().nth(me.waits);
@@ -67,11 +68,11 @@ pub fn block_giving(kind: i32, of: usize, need: i64, to: At<Serial>) with Workin
         need,
         all: none,
         seat: me.seat,
-        chosen: atomic(0),
         also: none,
         signal: [0; 2],
+        choice: atomic(0),
     };
-    if to.is_none() && is_over(w.get()) { return };
+    if to.is_none() && is_over(w.get()) { return 0 };
     me.waits +%= 1;
     let outer = *my_waiter();
     *my_waiter() = w;
@@ -81,7 +82,8 @@ pub fn block_giving(kind: i32, of: usize, need: i64, to: At<Serial>) with Workin
     remove(w, ALSO);
     remove(w, ALL);
     *my_waiter() = outer;
-    me.waits -%= 1
+    me.waits -%= 1;
+    w.get().choice.load(SeqCst)
 }
 
 fn wait_out(w: At<Waiter>) with Working {
@@ -162,7 +164,7 @@ fn poll() with Working {
 
 // Whether the owner of `s`, which naps, has something to do.
 pub fn is_woken(s: &Shard) -> Bool {
-    s.chosen.load(SeqCst) != 0 || 0 < s.len.load(SeqCst) || is_asked()
+    s.choice.load(SeqCst) != 0 || 0 < s.len.load(SeqCst) || is_asked()
 }
 
 // Where a timer is loose, no nap is longer than it.

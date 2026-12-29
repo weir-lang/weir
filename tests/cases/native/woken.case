@@ -1,0 +1,247 @@
+# A task queued behind one that computes finds a worker, where one sleeps: whatever the one that was
+# chosen for it takes instead (`hang.weir`), and wherever a steal left the queue's first place
+# (`fan.weir`).
+-- file meet.weir
+use std::buf::{Buf};
+use std::net::{Evented};
+use std::sync::{Channel};
+use std::task::{Scope, Tasks};
+use std::time::{Duration, sleep};
+
+fn step(x: u64) -> u64 {
+    let a = x ^ (x << 13);
+    let b = a ^ (a >> 7);
+    b ^ (b << 17)
+}
+
+// Computes a while. What it finds is used: a loop that only spins, the self-hosted compiler takes out.
+fn dither(n: u64, from: u64) -> u64 {
+    let s = from;
+    for _ in 0..n { s = step(s) };
+    s
+}
+
+fn meet(here: &Atomic<Int>, all: Int) {
+    let _ = here.fetch_add(1, SeqCst);
+    while here.load(SeqCst) < all { spin_loop() }
+}
+
+// On twice as many workers as `pairs`, each pair passes a message to and fro a few times and falls
+// silent, and then both of all pairs compute until everyone is there, which takes every worker: a
+// task left queued behind one that computes, with a worker asleep, keeps them there for good.
+fn meetings(seed: u64, rounds: Int, pairs: usize) with Alloc, Lock, Panic, Tasks {
+    // Every worker has a device from here on, on which it sleeps. No op is left in flight: one whose
+    // worker computes waits for it.
+    with Scope(open()) {
+        for _ in 0..64 { fork(|| { for _ in 0..3 { sleep(Duration::from_millis(1)) } }) }
+    };
+    let there: Buf<Channel<Int>> = Buf::new();
+    let back: Buf<Channel<Int>> = Buf::new();
+    for _ in 0..pairs {
+        there.push(Channel::new(4));
+        back.push(Channel::new(4))
+    };
+    let here = atomic(0);
+    let each = 2 * pairs.wrap::<Int>();
+    with Scope(open()) {
+        for i in 0..pairs {
+            let (x, y, h) = (&there[i], &back[i], &here);
+            fork(|| {
+                let r = 0;
+                while let Some(v) = x.recv() {
+                    if v < 0 {
+                        r += 1;
+                        meet(h, r * each)
+                    } else {
+                        let _ = y.send(v);
+                    }
+                }
+            });
+            fork(|| {
+                let s = seed + i.wrap::<u64>() * 7919 | 1;
+                for r in 1..rounds + 1 {
+                    s = step(s);
+                    for _ in 0..(s >> 8) % 12 {
+                        let _ = x.send(1);
+                        let _ = y.recv();
+                    };
+                    match (s >> 20) % 8 {
+                        0 | 1 => s = dither((s >> 30) % 30000, s),
+                        2 | 3 | 4 => s = dither((s >> 30) % 3000, s),
+                        6 => yield_now(),
+                        _ => {},
+                    };
+                    let _ = x.send(-1);
+                    meet(h, r * each)
+                };
+                x.close()
+            })
+        }
+    };
+}
+
+fn main() with Alloc, Lock, Panic, Reactor, Sys, Threads {
+    for pairs in 1..5usize {
+        with Evented(slots(), 2 * pairs, atomic(false)) {
+            meetings(2654435761 * pairs.wrap::<u64>(), 1000, pairs)
+        }
+    }
+}
+-- file fan.weir
+// One task passes a message to and fro a few times, sends to every receiver and computes until all
+// have it, and each receiver computes until then too: <workers> <receivers> <timers> <rounds> <seed>
+// <hops>. A timer task sleeps, then computes until the round ends.
+use std::buf::{Buf};
+use std::env::{args};
+use std::net::{Evented};
+use std::string::{println};
+use std::sync::{Channel};
+use std::task::{Scope};
+use std::time::{Duration, sleep};
+
+fn step(x: u64) -> u64 {
+    let a = x ^ (x << 13);
+    let b = a ^ (a >> 7);
+    b ^ (b << 17)
+}
+
+fn main() with Alloc, Env, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    let a = args();
+    let n = |i: usize| a[i].parse_u64().ok().expect("args").wrap::<Int>();
+    let (workers, k, timers) = (n(0).wrap::<usize>(), n(1).wrap::<usize>(), n(2).wrap::<usize>());
+    let (rounds, seed, hops) = (n(3), n(4).wrap::<u64>() *% 2654435761 | 1, n(5).wrap::<u64>());
+    let to: Buf<Channel<Int>> = Buf::new();
+    for _ in 0..k { to.push(Channel::new(4)) };
+    let x: Channel<Int> = Channel::new(4);
+    let y: Channel<Int> = Channel::new(4);
+    let (here, over) = (atomic(0), atomic(0));
+    with Evented(slots(), workers, atomic(false)) {
+        with Scope(open()) {
+            let (h, o, xx, yy, tt) = (&here, &over, &x, &y, &to);
+            for i in 0..timers {
+                fork(|| {
+                    let s = seed +% i.wrap::<u64>() *% 104729 | 1;
+                    while o.load(SeqCst) < rounds {
+                        s = step(s);
+                        sleep(Duration::from_nanos(((s >> 20) % 200000).wrap::<Int>()));
+                        let r = o.load(SeqCst);
+                        while r < rounds && o.load(SeqCst) == r { spin_loop() }
+                    }
+                })
+            };
+            for i in 0..k {
+                let c = &to[i];
+                fork(|| {
+                    while let Some(r) = c.recv() {
+                        let _ = h.fetch_add(1, SeqCst);
+                        while h.load(SeqCst) < r { spin_loop() }
+                    }
+                })
+            };
+            fork(|| { while let Some(v) = xx.recv() { let _ = yy.send(v); } });
+            fork(|| {
+                let s = seed;
+                for r in 1..rounds + 1 {
+                    s = step(s);
+                    if hops > 0 { for _ in 0..(s >> 8) % hops { let _ = xx.send(1); let _ = yy.recv(); } };
+                    for _ in 0..(s >> 24) % 30000 { s = step(s) };
+                    let all = r * k.wrap::<Int>();
+                    for c in tt { let _ = c.send(all); };
+                    while h.load(SeqCst) < all { spin_loop() };
+                    o.store(r, SeqCst)
+                };
+                xx.close();
+                for c in tt { c.close() }
+            })
+        }
+    };
+    println("done")
+}
+-- file hang.weir
+// Two tasks compute until a third has run, one of them woken by its own timer just as the third is
+// readied: <workers> <rounds> <busy us> <jitter ns> <seed> <bound us>.
+use std::buf::{Buf};
+use std::env::{args};
+use std::net::{Evented};
+use std::string::{println};
+use std::sync::{Channel};
+use std::task::{Scope};
+use std::time::{Clock, Duration, Instant, sleep};
+
+fn step(x: u64) -> u64 {
+    let a = x ^ (x << 13);
+    let b = a ^ (a >> 7);
+    b ^ (b << 17)
+}
+
+fn until(t: Instant, ns: Int) with Clock {
+    while t.elapsed().as_nanos() < ns { spin_loop() }
+}
+
+fn main() with Alloc, Env, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    let a = args();
+    let n = |i: usize| a[i].parse_u64().ok().expect("args").wrap::<Int>();
+    let (workers, rounds, jit, seed, bound) = (n(0).wrap::<usize>(), n(1), n(3).wrap::<u64>(), n(4).wrap::<u64>() *% 2654435761 | 1, n(5) * 1000);
+    let go: Channel<Instant> = Channel::new(4);
+    let done: Channel<Int> = Channel::new(4);
+    let z: Channel<Instant> = Channel::new(4);
+    let (late, most, all) = (atomic(0), atomic(0), atomic(0));
+    with Evented(slots(), workers, atomic(false)) {
+        with Scope(open()) {
+            let (g, d, zz, lt, mo, al) = (&go, &done, &z, &late, &most, &all);
+            fork(|| {
+                let r = 0;
+                while let Some(t) = g.recv() {
+                    sleep(Duration::from_nanos(400000 - t.elapsed().as_nanos()));
+                    r += 1;
+                    while al.load(SeqCst) < r { spin_loop() };
+                    let _ = d.send(1);
+                }
+            });
+            fork(|| {
+                while let Some(t) = zz.recv() {
+                    let e = t.elapsed().as_nanos();
+                    let _ = al.fetch_add(1, SeqCst);
+                    let _ = mo.fetch_max(e, SeqCst);
+                    if e > bound { let _ = lt.fetch_add(1, SeqCst); }
+                }
+            });
+            fork(|| {
+                let s = seed;
+                for r in 1..rounds + 1 {
+                    s = step(s);
+                    let t = Instant::now();
+                    let _ = g.send(t);
+                    until(t, 400000 + ((s >> 20) % (jit | 1)).wrap::<Int>());
+                    let _ = zz.send(Instant::now());
+                    while al.load(SeqCst) < r { spin_loop() };
+                    let _ = d.recv();
+                };
+                g.close();
+                zz.close()
+            })
+        }
+    };
+    println(f"sends {all.load(SeqCst)} late {late.load(SeqCst)} most_us {most.load(SeqCst) / 1000}")
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+for p in meet fan hang; do weir build -O -o $p $p.weir || exit 1; done
+for d in uring epoll uring epoll; do
+    WEIR_DEVICE=$d timeout 60 ./meet >/dev/null 2>&1 && echo "$d: met"
+done
+for d in uring epoll; do
+    for i in 1 2 3 4 5 6 7 8; do WEIR_DEVICE=$d timeout 60 ./fan 8 4 0 100 $i 8 || echo "$d fan $i: hung"; done | sort | uniq -c | sed 's/^ */'$d' fan: /'
+    WEIR_DEVICE=$d timeout 60 ./hang 4 100 0 12000 1 3000 >/dev/null && echo "$d: woken"
+done
+-- run bash go.sh
+-- out
+uring: met
+epoll: met
+uring: met
+epoll: met
+uring fan: 8 done
+uring: woken
+epoll fan: 8 done
+epoll: woken

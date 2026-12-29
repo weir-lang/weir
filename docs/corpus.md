@@ -14115,6 +14115,14 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-weak-2-2w-seqcst** ✅ core.md §4 *Weak memory*: 2+2W with `SeqCst` stores never leaves both cells at their first branch's store: a `SeqCst` store goes last in its cell's order
 
+**A-weak-batch-choice** ✅ docs/state-machines.md R-Cont: no batch moves while another thread sleeps, so what a sleeper was chosen for keeps its place until it is taken to run
+
+**A-weak-batch-look** ✅ docs/state-machines.md R-Cont: a batch moves while nobody else sleeps, so one that falls asleep finds it, on one shard or the other or on its way
+
+**A-weak-choice-own** ✅ docs/state-machines.md R-Choice: a worker chosen while its own completion is queued takes its own and passes each choice on: at the loop's top, at the nap's end, or its giver takes it back
+
+**A-weak-choice-reap** ✅ docs/state-machines.md R-Choice: a reaper that lies down looks once at what was queued before, and keeps the choice made of it until it looks for work or reaps again
+
 **A-weak-corr-relaxed** ✅ core.md §4 *Weak memory*: read-read coherence with `Relaxed` loads: a strand that read a store never reads an older one of that cell after it, so 1 then 0 never shows
 
 **A-weak-dekker-rmw** ✅ core.md §4 *Weak memory*: Dekker's handshake through `fetch_add(0)` below `SeqCst` lets both branches read 0 (value 1): a read-modify-write may read an older store and go right after it, before a later store its thread does not know
