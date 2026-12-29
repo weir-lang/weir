@@ -6,7 +6,8 @@
 //! loop, whose inner one is left at every item that passes: nothing is vectorised and each item
 //! that passes is a branch the processor guesses. LLVM keeps the nest, and makes it again of one
 //! header with two ways back. Here such a function is inlined first, and its way back taken by
-//! way of the consuming loop's: one loop, an item each time round, whatever was skipped.
+//! way of the consuming loop's: one loop, an item each time round, whatever was skipped. What
+//! stands before the function's own loop is run again then, so the loop may change none of it.
 //!
 //! **A count of what a loop does stays within the loop's bound** (`count`). `n += 1`, at most once
 //! for each step of a counter that starts at 0 and is tested against a length, does not overflow
@@ -100,10 +101,12 @@ fn skips(f: &MirFn) -> Option<BlockId> {
     let lead = Lead::new(f);
     let mut at = BlockId(0);
     let mut writes = Vec::new();
+    let mut led = Vec::new();
     for _ in 0..LEAD {
         if cycles(f, at) {
-            return Some(at);
+            return stands(f, &lead, &led, &writes).then_some(at);
         }
+        led.push(at);
         let b = &f.blocks[at.0 as usize];
         if !b.stmts.iter().all(|s| lead.repeats(s, &mut writes)) {
             return None;
@@ -114,6 +117,42 @@ fn skips(f: &MirFn) -> Option<BlockId> {
         at = next;
     }
     None
+}
+
+/// Whether what a call of `f` sets before its loop, by the blocks `led`, the loop leaves as it is: its
+/// parameters, and the locals `seen` says are written there. A way back that goes by the start of
+/// the loop around the call sets them again.
+fn stands(f: &MirFn, lead: &Lead, led: &[BlockId], seen: &[(LocalId, bool)]) -> bool {
+    let mut set = vec![false; f.locals.len()];
+    for p in &f.params {
+        set[p.local.0 as usize] = true;
+    }
+    for &(l, written) in seen {
+        set[l.0 as usize] |= written;
+    }
+    if set.iter().zip(&lead.lent).any(|(&s, &lent)| s && lent) {
+        return false;
+    }
+    (f.blocks.iter().enumerate())
+        .filter(|(b, _)| !led.contains(&BlockId(*b as u32)))
+        .flat_map(|(_, b)| &b.stmts)
+        .all(|s| {
+            let mut ok = true;
+            // A part of a struct that is written is reported as read: only an assignment says
+            // which of the two it is.
+            let copy = matches!(s, Stmt::Assign(..));
+            let reached = addresses_through(s);
+            visit_stmt(s, &mut |l: LocalId, a: Access| {
+                let part = !copy && matches!(f.locals[l.0 as usize], MirTy::Struct(_));
+                let read = a == Access::Use || a == Access::Addr && reached;
+                ok &= !set[l.0 as usize] || read && !part;
+            });
+            if let Stmt::Assign(dst, _) = s {
+                let through = matches!(dst.proj.first(), Some(PlaceElem::Deref(_)));
+                ok &= through || !set[dst.local.0 as usize];
+            }
+            ok
+        })
 }
 
 /// Whether `f` comes back to `at`.
@@ -205,6 +244,12 @@ impl Lead {
     }
 }
 
+/// Whether `s` takes an address by way of a local's pointer, which is not the local's own.
+fn addresses_through(s: &Stmt) -> bool {
+    matches!(s, Stmt::Assign(_, Rvalue::AddrOf(p))
+        if matches!(p.proj.first(), Some(PlaceElem::Deref(_))))
+}
+
 /// Per local of `f`, whether a pointer to it is taken or lent.
 fn lent(f: &MirFn) -> Vec<bool> {
     let mut lent = vec![false; f.locals.len()];
@@ -215,10 +260,7 @@ fn lent(f: &MirFn) -> Vec<bool> {
     };
     for b in &f.blocks {
         for s in &b.stmts {
-            // An address reached through a local's pointer is not the local's.
-            if let Stmt::Assign(_, Rvalue::AddrOf(p)) = s
-                && matches!(p.proj.first(), Some(PlaceElem::Deref(_)))
-            {
+            if addresses_through(s) {
                 continue;
             }
             visit_stmt(s, &mut note);

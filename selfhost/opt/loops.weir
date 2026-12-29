@@ -5,7 +5,8 @@
 // in the place of its call in the loop that asks it, a `count` or a `for`, it is a loop in a loop,
 // and the inner one is left at each item that passes: a branch the processor guesses, and nothing
 // for vectors. Such a function is taken in here, and its way back is the one of the loop it is in:
-// one loop, one item each time round, whatever was skipped.
+// one loop, one item each time round, whatever was skipped. What stands before the function's own loop
+// is run again then, so the loop may change none of it.
 //
 // A count of what a loop does stays within the loop's bound (`bounded`): `n += 1`, at most once for
 // each step of a counter that is tested against a length, fits where that length's type holds no
@@ -139,6 +140,8 @@ fn lent(a: &Body) -> BitSet<Slot> with Alloc, Panic {
 // Where the code from the start of a block leads, that can be run again to the same end: it asks no
 // memory but slots of its own that it does not write after, and writes nothing else.
 struct Lead {
+    // The slots it writes.
+    writes: BitSet<Slot>,
     // The blocks it goes by, and the place of the first instruction that is none of it.
     blocks: Buf<usize>,
     at: usize,
@@ -154,8 +157,8 @@ fn lead<F: Fn(usize) -> Bool>(
     from: usize,
     to: F,
 ) -> Lead with F::E, Alloc, Panic {
-    let out = Lead { blocks: Buf::new(), at: g.spans[from].0, head: None };
-    let (reads, writes): (BitSet<Slot>, BitSet<Slot>) = (BitSet::new(), BitSet::new());
+    let out = Lead { writes: BitSet::new(), blocks: Buf::new(), at: g.spans[from].0, head: None };
+    let reads: BitSet<Slot> = BitSet::new();
     let b = from;
     while out.blocks.len() < LEAD {
         if to(b) {
@@ -170,13 +173,13 @@ fn lead<F: Fn(usize) -> Bool>(
             let again = match a.code[k] {
                 Inst::Label(_) => true,
                 Inst::Load(_, _, Val::Slot(s), _) => {
-                    if !writes.contains(s) {
+                    if !out.writes.contains(s) {
                         reads.insert(s);
                     };
                     !lent.contains(s)
                 },
                 Inst::Store(_, _, Val::Slot(s), _) => {
-                    writes.insert(s);
+                    out.writes.insert(s);
                     !lent.contains(s) && !reads.contains(s)
                 },
                 Inst::Within(_, _, _, _)
@@ -240,8 +243,8 @@ pub fn joined(m: &mut Mir, q: &Quiet, calls: &Calls) with Alloc, Panic {
         };
         if !always { continue };
         let g = Flow::new(&a);
-        let Lead { head, .. } = lead(&a, &g, &lent(&a), 0, |b| g.is_head[b]);
-        if head.is_none() { continue };
+        let Lead { head, blocks, writes, .. } = lead(&a, &g, &lent(&a), 0, |b| g.is_head[b]);
+        if head.is_none() || !stands(&a, &g, &blocks, &writes) { continue };
         // Without the notes that are for frames alone, which `Inline` does not know.
         a.write(m, f);
         known.skips.insert(f, Counts {
@@ -251,6 +254,18 @@ pub fn joined(m: &mut Mir, q: &Quiet, calls: &Calls) with Alloc, Panic {
             features: fun.features,
         });
     }
+}
+
+// Whether what `a` sets before its loop, the slots `set` in the blocks `led`, the loop leaves as it is: a way
+// back that goes by the start of the loop around the call sets them again.
+fn stands(a: &Body, g: &Flow, led: &[usize], set: &BitSet<Slot>) -> Bool with Panic {
+    for &(from, end) in &g.spans, b in 0usize.. {
+        if led.contains(&b) { continue };
+        for i in &a.code[from..end] {
+            if let Inst::Store(_, _, Val::Slot(s), _) = *i { if set.contains(s) { return false } }
+        }
+    };
+    true
 }
 
 // Whether some code of `f` goes back to a label before it, as a loop does.

@@ -98,6 +98,78 @@ fn main() with Alloc, Panic, Stdout {
     println(f"{v.iter().rev().filter(|x| **x > 50).any(|x| *x == 98)} {v.iter().chain(v.iter()).filter(|x| **x < 10).count()}");
     println(f"{v.iter().copied().filter(|x| *x > 1000).min().is_none()}")
 }
+-- file again.weir
+// What a pull, or a function always inlined, sets before its loop is set once for each call, not again at
+// each item it passes over.
+use std::iter::{Iterator};
+use std::string::{println};
+
+// Gives up after three items passed over in one pull.
+struct Patient<I> { inner: I }
+
+impl<I: Iterator<Item = &Int>> Iterator for Patient<I> {
+    type Item = Int;
+    fn next(&mut self) -> Option<Int> with I::E {
+        let missed = 0;
+        loop {
+            let x = *self.inner.next()?;
+            if x & 1 == 1 { return Some(x) };
+            missed +%= 1;
+            if missed == 3 { return Some(-1) }
+        }
+    }
+}
+
+// The first power of two past `least`, from a parameter it writes.
+#[inline(always)]
+fn past(least: Int, from: Int) -> Int {
+    let n = from;
+    loop {
+        if n > least { return n };
+        n = n *% 2
+    }
+}
+
+// Owns what it pulls from.
+#[inline(always)]
+fn left<I: Iterator<Item = Int>>(it: I) -> Int with I::E {
+    let it = it;
+    let n = 0;
+    loop {
+        match it.next() {
+            Some(_) => { n +%= 1 },
+            None => { return n },
+        }
+    }
+}
+
+#[inline(never)]
+fn doubled(most: Int) -> Int {
+    let (sum, k) = (0, 0);
+    loop {
+        let p = past(100, 3);
+        k +%= 1;
+        sum = sum +% p +% k;
+        if k >= most { return sum }
+    }
+}
+
+#[inline(never)]
+fn drained(most: Int) -> Int {
+    let (sum, k) = (0, 0);
+    loop {
+        let n = left((0..5).iter());
+        k +%= 1;
+        sum = sum +% n;
+        if k >= most { return sum }
+    }
+}
+
+fn main() with Stdout {
+    let v = [2, 4, 6, 8, 1, 3, 2, 2, 2, 2, 2, 2, 5, 4];
+    for x in (Patient { inner: v.iter() }) { println(f"{x}") };
+    println(f"{(Patient { inner: v.iter() }).filter(|x| *x > 0).count()} {doubled(4)} {drained(3)}")
+}
 -- file go.sh
 export WEIR_RT=--report WEIR_CHECK_CACHE=0
 weir() { env -u WEIR_RT "$WEIR" "$@"; }
@@ -105,6 +177,7 @@ for how in -O -Os "-O -g"; do
     weir build $how -o p pulls.weir && ./p > "$how.out" && cmp -- "$how.out" -O.out
 done
 cat -- -O.out
+weir build -O -o p again.weir && timeout 60 ./p
 # Halts: a count of more than its type holds, by the loop's length and by the loops around it.
 head='fn main() -> Int with Panic'
 echo "fn n(v: &[u8]) -> u8 with Panic { let n = 0u8; for x in v { if *x == 0 { n += 1 } }; n }
@@ -170,6 +243,15 @@ Some(91)
 Some(89)
 true 16
 true
+outcome: value ()
+trace: 
+-1
+1
+3
+-1
+-1
+5
+3 778 15
 outcome: value ()
 trace: 
 halt "integer overflow" at 1:74
