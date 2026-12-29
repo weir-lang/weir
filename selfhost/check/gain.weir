@@ -663,16 +663,42 @@ fn within(
     if !(parts is Parts::None) { between(cx, s, v, parts, line, out) }
 }
 
+// Whether a handle of type `t` leads to a value of type `u`.
+fn is_past(cx: &mut Cx, u: TyId, t: TyId) -> Bool with Alloc, Panic {
+    let w = match cx.ty(t) {
+        Rc(_, _, w) | Ref(_, w) | Gen(_, w) | Boxed(_, w) => w,
+        _ => return false,
+    };
+    may_lie(cx, u, w) || is_past(cx, u, w)
+}
+
 // What `v` leads to may come to hold the rest of what it brings, by its `parts`.
 fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut Buf<Gain>) with
     Alloc,
     Panic,
 {
     let own = s.reach(cx, Node::Val(v));
-    if cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _) {
+    let t = cx.here.trace.val(v).0;
+    // Where only values of type parameters may hold a borrow, one is made of what names those.
+    if cx.types.has_params(t) && !feet::names_borrow(cx, t) {
+        own.retain(|o| match o.node {
+            Node::Region(_) => false,
+            _ if o.ty != ERROR => shares_param(cx, t, o.ty),
+            Local(l) | Behind(l) => shares_param(cx, t, cx.local_of(l).ty),
+            _ => true,
+        })
+    };
+    if let Ty::Borrow(_, u) = cx.ty(cx.here.trace.val(v).0) {
         // The borrow itself is not stored where it leads.
-        let to = s.of(Node::Val(v));
-        own.retain(|o| !o.own || !to.iter().any(|x| x.node == o.node))
+        for x in &s.of(Node::Val(v)) {
+            let is_it = x.own || match x.node {
+                Local(l) => is_past(cx, u, cx.local_of(l).ty),
+                // What a parameter's own parts bring its callers are told.
+                Behind(_) => true,
+                _ => false,
+            };
+            if is_it { own.retain(|o| o.node != x.node) }
+        }
     };
     let n = out.len();
     spread(cx, s, v, &own, true, line, out);
