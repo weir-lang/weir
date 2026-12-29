@@ -290,31 +290,22 @@ error[R-EnsureFact]: `8` returns where the function ensures `result < 8`, and no
 
 ## R-EntryFact
 
-From tests/surface/reject/R-entry-fact-array-len-index.weir.
+From tests/surface/reject/R-entryfact-const-below-zero-that-is-run.weir.
 
 ```weir
-fn row(g: &[[Int; 3]; 2], i: usize) -> usize {
-    g[i].len()
-}
-
-fn main() -> usize {
-    row(&[[1; 3]; 2], 1)
-}
+const A: i32 = !3;
+fn above(x: i32) -> i32 requires x > 0 { x }
+fn main() -> Int { Int::from(above(A)) }
 ```
 
 ```text
-error[R-EntryFact]: `g[i]` needs `i < g.len`
- --> example.weir:2:5
+error[R-EntryFact]: `above(A)` needs `A > 0`
+ --> example.weir:3:30
   |
-2 |     g[i].len()
-  |     ^^^^
-  = `array_ref` requires `i < a.len` at entry, and no fact here proves it; no fact here names `i`
-    beyond its type; establish it with a dominating `if`, write `requires i < 2` on `row` so its
-    callers establish it, or call a checked form
-help: write `requires i < 2` on `row`
-  |
-1 | fn row(g: &[[Int; 3]; 2], i: usize) -> usize requires i < 2 {
-  |                                              +++++++++++++++
+3 | fn main() -> Int { Int::from(above(A)) }
+  |                              ^^^^^^^^
+  = `above` requires `x > 0` at entry, and no fact here proves it; it names only literals, and it is
+    false of them; establish it with a dominating `if`, or call a checked form
 ```
 
 ## R-Envelope

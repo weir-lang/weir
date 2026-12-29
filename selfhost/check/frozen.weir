@@ -10,8 +10,9 @@ use ast::{BinOp, ConstDecl, Expr, Program};
 use check::cx::{Cx};
 use check::decl::{Item};
 use check::expr::{bare};
+use elab::wide::{Wide};
 use print_expr::{Binders, Prec, expr_at};
-use token::{F32, IntTy};
+use token::{F32};
 
 // The initialisers of the `const`s of some programs.
 pub struct Consts {
@@ -21,7 +22,7 @@ pub struct Consts {
 
 // The integers of the `const`s that the one now stated names, or that they are none: a chain of them
 // names each many times over.
-struct Numbers(HashMap<usize, Option<(Bool, u64)>>);
+struct Numbers(HashMap<usize, Option<Wide>>);
 
 // A literal binds no name.
 handler Plain for Binders {
@@ -35,12 +36,13 @@ handler Plain for Binders {
 impl Consts {
     pub fn of(ps: &[&Program]) -> Consts with Alloc, Panic {
         let out = Consts { by_name: HashMap::new() };
+        let n = 0;
         for p in ps {
             for i in &p.items {
                 let ast::Item::Const(d) = i else { continue };
                 let Some(e) = init(d) else { continue };
-                let n = out.by_name.len();
                 out.by_name.insert(d.name.as_bytes(), (n, e, &d.ty));
+                n += 1
             }
         };
         out
@@ -62,7 +64,7 @@ impl Consts {
         };
         let n = cx.names.of(d.name.as_bytes());
         let Some(Item::Const(c)) = cx.item(n) else { return false };
-        let n = cx.prog.constant(c).length ?? return false;
+        let n = cx.prog.constant(c).number ?? return false;
         append_fmt(out, f"{n}");
         true
     }
@@ -77,7 +79,7 @@ impl Consts {
         out: &mut Buf<u8>,
     ) -> Bool with Alloc {alloc: tail}, Panic {
         let Some(n) = self.number(e, &mut *known) else { return self.write(cx, e, known, out) };
-        number(fitted(ty, n), out);
+        append_fmt(out, &fitted(ty, n));
         true
     }
 
@@ -141,7 +143,7 @@ impl Consts {
             },
             Expr::Call(c) if c.callee.eq_str("ffrom_bits") => {
                 let [a] = c.args.as_slice() else { return false };
-                let Some((false, n)) = self.number(a, known) else { return false };
+                let n = self.natural(a, known) ?? return false;
                 if c.targs.first() is Some(ast::Ty::Float(F32)) {
                     float(&f32::from_bits(n.wrap::<u32>()), out)
                 } else {
@@ -155,11 +157,13 @@ impl Consts {
                 out.push(b'-');
                 self.write(cx, a, known, out)
             },
-            _ => {
-                let Some(n) = self.number(e, known) else { return false };
-                number(n, out);
+            Expr::Int(_) | Expr::IntLit(_, _) => {
+                let n = self.number(e, known) ?? return false;
+                append_fmt(out, &n);
                 true
             },
+            // The type that a computed part of a value wraps at is not known here: its run has it.
+            _ => false,
         }
     }
 
@@ -174,17 +178,16 @@ impl Consts {
         true
     }
 
-    // The integer `e` is, by its sign and its magnitude.
-    fn number(&self, e: &Expr, known: &mut Numbers) -> Option<(Bool, u64)> with Alloc {
+    fn natural(&self, e: &Expr, known: &mut Numbers) -> Option<u64> with Alloc, Panic {
+        self.number(e, known)?.natural()
+    }
+
+    // The integer `e` is, before it wraps at the width of what holds it.
+    fn number(&self, e: &Expr, known: &mut Numbers) -> Option<Wide> with Alloc, Panic {
         match bare(e) {
-            Expr::Int(n) => Some(
-                (*n < 0, if *n < 0 { 0 -% n.wrap::<u64>() } else { n.wrap::<u64>() }),
-            ),
-            Expr::IntLit(n, t) => {
-                let signed = t is Some(IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64);
-                let negative = signed && 1 << 63 <= *n;
-                Some((negative, if negative { 0 -% *n } else { *n }))
-            },
+            Expr::Int(n) => Some(Wide::held(None, n.wrap::<u64>())),
+            Expr::IntLit(n, None) => Some(Wide::of(false, *n)),
+            Expr::IntLit(n, t) => Some(Wide::held(*t, *n)),
             Expr::Const(n) => {
                 let &(k, of, ty) = self.by_name.get(&n.as_bytes())?;
                 if let Some(is) = known.0.get(&k) { return *is };
@@ -193,47 +196,34 @@ impl Consts {
                 is
             },
             Expr::Binary(BinOp::WrapSub, a, b) => {
-                let (false, a) = self.number(a, &mut *known)? else { return None };
-                let (false, b) = self.number(b, known)? else { return None };
-                Some((a < b, a.abs_diff(b)))
+                let a = self.natural(a, &mut *known)?;
+                let b = self.natural(b, known)?;
+                Some(Wide::of(a < b, a.abs_diff(b)))
             },
             Expr::Call(c) => {
                 let [a, b] = c.args.as_slice() else { return None };
-                let (false, a) = self.number(a, &mut *known)? else { return None };
-                let (false, b) = self.number(b, known)? else { return None };
+                let a = self.natural(a, &mut *known)?;
+                let b = self.natural(b, known)?;
                 let n = match c.callee.as_bytes() {
                     b"bit_or" => a | b,
                     b"bit_and" => a & b,
                     b"bit_xor" => a ^ b,
                     // A negative literal is what is taken from 0.
-                    b"sub" | b"sub_proved" => return Some((a < b, a.abs_diff(b))),
+                    b"sub" | b"sub_proved" => return Some(Wide::of(a < b, a.abs_diff(b))),
                     b"add" | b"add_proved" => a.checked_add(b)?,
                     b"mul" | b"mul_proved" => a.checked_mul(b)?,
                     _ => return None,
                 };
-                Some((false, n))
+                Some(Wide::of(false, n))
             },
             _ => None,
         }
     }
 }
 
-// Appends the integer of this sign and magnitude.
-fn number((negative, n): (Bool, u64), out: &mut Buf<u8>) with Alloc {
-    append_fmt(out, f"{if negative { "-" } else { "" }}{n}")
-}
-
-// An integer by its sign and magnitude, as one of type `ty` that came to it holds it.
-fn fitted(ty: &ast::Ty, (negative, n): (Bool, u64)) -> (Bool, u64) {
-    let ast::Ty::Fixed(t) = ty else { return (negative, n) };
-    let above = 64 -% t.bits() & 63;
-    let bits = if negative { 0 -% n } else { n };
-    if t.is_signed() {
-        let x = (bits << above).wrap::<i64>() >> above;
-        (x < 0, x.unsigned_abs())
-    } else {
-        (false, bits << above >> above)
-    }
+// What one of type `ty` that came to `n` holds.
+fn fitted(ty: &ast::Ty, n: Wide) -> Wide {
+    if let ast::Ty::Fixed(t) = ty { n.wrapped(*t) } else { n }
 }
 
 // Appends the float `x` as an entry states it, with a `.0` where nothing else says it is no integer.

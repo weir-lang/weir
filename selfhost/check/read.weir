@@ -255,7 +255,7 @@ fn declare(cx: &mut Cx, p: &Program, given: Bool) -> Bool with Checking {
             },
             ast::Item::Const(_) => {
                 let id = ConstId(count(cx.prog.consts.len()));
-                cx.prog.consts.push(Const { name: n, site, ty: ERROR, length: None, bytes: None });
+                cx.prog.consts.push(Const { name: n, site, ty: ERROR, number: None, bytes: None });
                 Item::Const(id)
             },
             ast::Item::Limit(d) => {
@@ -392,7 +392,7 @@ fn tparams(cx: &mut Cx, ps: &Buf<TypeParam>) -> Span<TParam> with Alloc, Panic {
     put(&mut cx.prog.tparams, &out)
 }
 
-// Finds the values of `p`'s `const`s a length may name, each from those it names, in any order; `own`:
+// Finds the values of `p`'s `const`s that are numbers, each from those it names, in any order; `own`:
 // `p` is the program judged, of which what is worked out is told as a run would tell it.
 fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
     if !cx.evaluated.values.is_empty() {
@@ -401,7 +401,7 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
             let v = cx.evaluated.values.get(&d.line).copied() ?? continue;
             let n = cx.names.of(d.name.as_bytes());
             let Some(Item::Const(c)) = cx.item(n) else { continue };
-            cx.prog.consts[c.0].length = v;
+            cx.prog.consts[c.0].number = v;
             cx.prog.consts[c.0].bytes = cx.evaluated.lengths.get(&d.line).copied()
         }
     };
@@ -413,7 +413,7 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
             let n = cx.names.of(d.name.as_bytes());
             let Some(Item::Const(c)) = cx.item(n) else { continue };
             let row = cx.prog.constant(c);
-            if !d.body.stmts.is_empty() || row.length.is_some() || row.bytes.is_some() { continue };
+            if !d.body.stmts.is_empty() || row.number.is_some() || row.bytes.is_some() { continue };
             let Some(e) = &d.body.tail else { continue };
             let of = match &d.ty {
                 // One that a target does not hold is left to a run, as one that traps is.
@@ -422,15 +422,16 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
                 ast::Ty::Fixed(t) => *t,
                 _ => IntTy::I64,
             };
-            if let Some(v) = value(cx, e, greatest(of)) {
-                cx.prog.consts[c.0].length = Some(v);
+            let known = match value(cx, e, greatest(of)) {
+                Some(v) => Some(Wide::of(false, v)),
+                None => below(cx, e, of),
+            };
+            if known.is_some() {
+                cx.prog.consts[c.0].number = known;
                 more = true;
                 if own && bare(e) is ast::Expr::Call(_) {
-                    cx.evaluated.values.insert(d.line, Some(v));
+                    cx.evaluated.values.insert(d.line, known);
                 }
-            } else if own && below(cx, e, of) {
-                // None that a length, a fact or a width may be.
-                cx.evaluated.values.insert(d.line, None);
             } else if let Some(v) = viewed(cx, e) {
                 cx.prog.consts[c.0].bytes = Some(v);
                 more = true
@@ -439,15 +440,16 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
     }
 }
 
-// Whether `e` is a number below 0 of the type `of`, on every target.
-fn below(cx: &mut Cx, e: &ast::Expr, of: IntTy) -> Bool with Alloc, Panic {
-    if !(of is IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64) { return false };
+// The number below 0 that `e` is, where it is one of the type `of` on every target.
+fn below(cx: &mut Cx, e: &ast::Expr, of: IntTy) -> Option<Wide> with Alloc, Panic {
+    if !(of is IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64) { return None };
     let least = greatest(of);
-    let ast::Expr::Call(c) = bare(e) else { return false };
-    let [a, b] = c.args.as_slice() else { return false };
-    if c.callee.as_bytes() != b"sub_proved" || value(cx, a, least) != Some(0) { return false };
+    let ast::Expr::Call(c) = bare(e) else { return None };
+    let [a, b] = c.args.as_slice() else { return None };
+    if c.callee.as_bytes() != b"sub_proved" || value(cx, a, least) != Some(0) { return None };
+    let n = value(cx, b, u64::MAX)?;
     // One further than what is above 0.
-    value(cx, b, u64::MAX).is_some_and(|n| 0 < n && n - 1 <= least)
+    if 0 < n && n - 1 <= least { Some(Wide::of(true, n)) } else { None }
 }
 
 // The length of the text or the view `e` is, where it is a literal, a `const` or the bytes of one.
@@ -482,7 +484,7 @@ fn value(cx: &mut Cx, e: &ast::Expr, most: u64) -> Option<u64> with Alloc, Panic
         ast::Expr::Var(n) | ast::Expr::Const(n) => {
             let n = cx.names.of(n.as_bytes());
             let Some(Item::Const(c)) = cx.item(n) else { return None };
-            cx.prog.constant(c).length
+            cx.prog.constant(c).length()
         },
         ast::Expr::Binary(o, a, b) => {
             let a = value(cx, a, most)?;

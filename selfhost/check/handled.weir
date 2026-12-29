@@ -466,6 +466,19 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
     if f.diverges_at(v) { out.endless.always = true };
     let none: Buf<CapId> = Buf::new();
     let acts: Buf<Act> = f.acts(v).copied().collect();
+    // What a `finally` does by a clause of its own that resumes a body is that body's too: none of it
+    // is said, rather than a part.
+    let partly = if let Unit_::Finally(id) = f.units[v].is {
+        acts.iter().any(|a| {
+            let (Did::Perform(By::Own, op, _) | Did::Uses(By::Own, op)) = a.did else {
+                return false
+            };
+            let w = f.clause_of(cx, id, op) ?? return false;
+            f.acts(w).any(|a| a.did is Did::Resumes(_))
+        })
+    } else {
+        false
+    };
     for &a in &acts, i in 0.. {
         match a.did {
             // An owner asks for storage as it is filled, and gives it back.
@@ -474,7 +487,7 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
                     touches(cx, of, b, e, true, &mut out)
                 }
             },
-            Did::Perform(By::Own, _, _) | Did::Uses(By::Own, _) => {
+            Did::Perform(By::Own, _, _) | Did::Uses(By::Own, _) => if !partly {
                 // The handler's own, named last.
                 let own = of.caps.len.wrap::<u32>() + 1;
                 once(&mut out.uses, own);
