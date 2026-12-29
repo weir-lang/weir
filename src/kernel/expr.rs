@@ -26,6 +26,10 @@ fn bare_unit(e: &Expr) -> bool {
     }
 }
 
+/// The bytes of text past which a program is outside the fragment: an arm several variants share
+/// is written once for each, so a `match` a few lines long may write gigabytes.
+const MAX_TEXT: usize = 64 << 20;
+
 /// The model's name of `op`; `*%` is outside the fragment.
 fn binop(op: BinOp) -> Option<&'static str> {
     Some(match op {
@@ -307,6 +311,9 @@ impl<'p> W<'p> {
 
     pub(super) fn expr(&mut self, e: &Expr) -> Res {
         let span = e.span;
+        if self.out.len() > MAX_TEXT {
+            return self.reject("a program whose text passes 64 MiB", span);
+        }
         // W-Type clause 13's capability sentence reads the capability graph of the whole
         // program, which `KW.check` does not transcribe (decision 15430).
         if self.growing.contains(&span) {
@@ -761,7 +768,7 @@ impl<'p> W<'p> {
                     }
                 }
                 // Kernel W has one variant per arm: an arm with several (all `_`) is written once
-                // per variant.
+                // per variant, so nested ones double the text at each level (`MAX_TEXT`).
                 let alts: Vec<(&VariantPat, &Expr)> = (arms.iter())
                     .flat_map(
                         |MatchArm {

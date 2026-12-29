@@ -179,6 +179,17 @@ theorem wpk_bind {x : Check.M α} {f : α → Check.M β} {s : St} {Q : β → S
     (h : ∀ a s1, x.run s = (a, s1) → Keeps s s1 → WP (f a) s1 Q) : WP (x >>= f) s Q :=
   h _ _ rfl (hx s)
 
+/-- Taking what a handler's clauses may store within (`takeWithin`), then its summary: a run that
+reports nothing had reported nothing before. -/
+theorem wpk_takeWithin {p : Program} {f : List (Option (String × Nat)) → β} {s t : St}
+    {P : β → Prop} (h : ∀ w, Quiet s t → P (f w)) :
+    WP (Check.takeWithin p >>= fun w => pure (f w)) t fun a s' => Quiet s s' → P a := by
+  refine wpk_bind (fr_takeWithin _) fun w t' hw _ => wp_pure fun hq => h w ?_
+  have hd : t'.diags = t.diags := by
+    have e : t' = ((Check.takeWithin p).run t).2 := by rw [hw]
+    rw [e]; unfold Check.takeWithin; split <;> rfl
+  exact hd.symm.trans hq
+
 /-- One step that leaves the unit as it was. -/
 theorem wpi_bind {x : Check.M α} {f : α → Check.M β} {s : St} {Q : β → St → Prop} (hx : Inert x)
     (h : ∀ a s1, x.run s = (a, s1) → Same s s1 → WP (f a) s1 Q) : WP (x >>= f) s Q :=

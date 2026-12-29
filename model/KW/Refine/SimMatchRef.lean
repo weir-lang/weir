@@ -166,7 +166,7 @@ theorem qs_takeLoan_shared {q : Place} {l : Nat} {s : St} {P : Option Nat → St
   split
   · rename_i lp _
     dsimp only
-    have hk := (pushLoan_winv ⟨false, lp.base, lp.path, lp.through, lp.behind, lp.below⟩ l hw).loanK
+    have hk := (pushLoan_winv ⟨false, lp.base, lp.path, lp.through, lp.behind, lp.below, []⟩ l hw).loanK
     qs_bindc; exact asg_qs_newLocal fun _ _ => by
       qs_bindc; apply qs_modifyCtx; intro _ _
       simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
@@ -197,7 +197,7 @@ theorem qs_matchScrut_derefF {chk : Expr → Check.M Check.Info} {lx : Nat} {o :
   refine qs_bind' (fr_placeOrigins _) (fun _ => by fr_tac)
     (qs_mono (qs_noop_eq (noop_placeOrigins _)) fun os s1 hs1 _ _ => ?_)
   subst s1
-  refine qs_bind' (fr_takeLoan _ _ _ _ _) (fun _ => by fr_tac)
+  refine qs_bind' (fr_takeLoan _ _ _ _ _ _) (fun _ => by fr_tac)
     (qs_mono (qs_takeLoan_shared (l := lx) (P := fun r s1 => (r = none ∧ s1 = s) ∨
       ∃ L, r = some s.ctx.locals.size ∧ RenewSt (pushLoan s L lx) s1) hw
       (.inl ⟨rfl, rfl⟩) fun L _ hr => .inr ⟨L, rfl, hr⟩) fun r s1 hr _ _ => ?_)

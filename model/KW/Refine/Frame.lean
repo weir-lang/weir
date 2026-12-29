@@ -348,8 +348,6 @@ theorem fr_storedInAll (t) (rs : List String) : Fr (storedInAll t rs) := by
   | nil => rw [storedInAll]; fr_tac
   | cons r rs ih => rw [storedInAll]; fr_tac
 fr_register fr_storedInAll
-theorem fr_regionStore (r t os f l) : Fr (regionStore r t os f l) := by unfold regionStore; fr_tac
-fr_register fr_regionStore
 theorem fr_cellTarget (q) : Fr (cellTarget q) := by
   induction q with
   | deref r ih => rw [cellTarget]; fr_tac
@@ -391,6 +389,15 @@ theorem fr_renewLoan (l n) : Fr (renewLoan l n) := by unfold renewLoan; fr_tac
 fr_register fr_renewLoan
 theorem fr_endLoans (lp k n) : Fr (endLoans lp k n) := by unfold endLoans; fr_tac
 fr_register fr_endLoans
+theorem fr_gainOrigins (p h w k l) : Fr (gainOrigins p h w k l) := by
+  unfold gainOrigins; fr_tac
+fr_register fr_gainOrigins
+theorem fr_regionStore (r t os f l) : Fr (regionStore r t os f l) := by unfold regionStore; fr_tac
+fr_register fr_regionStore
+theorem fr_gainAll (p g w l) : Fr (gainAll p g w l) := by unfold gainAll; fr_tac
+fr_register fr_gainAll
+theorem fr_literalApart (p i l) : Fr (literalApart p i l) := by unfold literalApart; fr_tac
+fr_register fr_literalApart
 theorem fr_sharedEndsExclusive (lp l n) : Fr (sharedEndsExclusive lp l n) := by
   unfold sharedEndsExclusive; fr_tac
 fr_register fr_sharedEndsExclusive
@@ -412,8 +419,9 @@ fr_register fr_receivedEndsReborrows
 theorem fr_useEndsReborrows (p t os n) : Fr (useEndsReborrows p t os n) := by
   unfold useEndsReborrows; fr_tac
 fr_register fr_useEndsReborrows
-theorem fr_takeLoan (q e l r b) : Fr (takeLoan q e l r b) := by unfold takeLoan; fr_tac
+theorem fr_takeLoan (q e l r b ps) : Fr (takeLoan q e l r b ps) := by unfold takeLoan; fr_tac
 fr_register fr_takeLoan
+
 theorem fr_holderCopy (q r l) : Fr (holderCopy q r l) := by unfold holderCopy; fr_tac
 fr_register fr_holderCopy
 theorem fr_takeReservedArg : Fr takeReservedArg := by unfold takeReservedArg; fr_tac
@@ -423,6 +431,7 @@ theorem fr_copyReborrow (p q f i l) : Fr (copyReborrow p q f i l) := by
 fr_register fr_copyReborrow
 theorem fr_behindLoan (q o l) : Fr (behindLoan q o l) := by unfold behindLoan; fr_tac
 fr_register fr_behindLoan
+
 theorem fr_resultLoan (t os l) : Fr (resultLoan t os l) := by unfold resultLoan; fr_tac
 fr_register fr_resultLoan
 theorem fr_addOrigin (h n) : Fr (addOrigin h n) := by unfold addOrigin; fr_tac
@@ -511,6 +520,9 @@ fr_register fr_lentAt
 theorem fr_writeBack (ts hs oss ls hd ex l g) : Fr (writeBack ts hs oss ls hd ex l g) := by
   unfold writeBack; fr_tac
 fr_register fr_writeBack
+theorem fr_unseenStore (ts hs oss ls st l) : Fr (unseenStore ts hs oss ls st l) := by
+  unfold unseenStore; fr_tac
+fr_register fr_unseenStore
 theorem fr_handedBy (oss) : Fr (handedBy oss) := by unfold handedBy; fr_tac
 fr_register fr_handedBy
 theorem fr_operandTarget (a t os) : Fr (operandTarget a t os) := by unfold operandTarget; fr_tac
@@ -551,6 +563,12 @@ fr_register fr_storedThrough
 theorem fr_capsThrough (p) : Fr (capsThrough p) := by
   unfold capsThrough; fr_tac
 fr_register fr_capsThrough
+theorem fr_noteWithin (p o ps) : Fr (noteWithin p o ps) := by unfold noteWithin; fr_tac
+fr_register fr_noteWithin
+theorem fr_takeWithin (p) : Fr (takeWithin p) := by unfold takeWithin; fr_tac
+fr_register fr_takeWithin
+theorem fr_noteInstance (p u w) : Fr (noteInstance p u w) := by unfold noteInstance; fr_tac
+fr_register fr_noteInstance
 theorem fr_opDepsOf (ci r) : Fr (opDepsOf ci r) := by unfold opDepsOf; fr_tac
 fr_register fr_opDepsOf
 theorem fr_storeIntoLent (cs ts oss l) : Fr (storeIntoLent cs ts oss l) := by
@@ -577,7 +595,7 @@ theorem fr_callOperands (p f as ts pts es oss got l) :
     Fr (callOperands p f as ts pts es oss got l) := by
   unfold callOperands; fr_tac
 fr_register fr_callOperands
-theorem fr_withOperands (p as ts fts oss inst l) : Fr (withOperands p as ts fts oss inst l) := by
+theorem fr_withOperands (p as ts fts oss inst w l) : Fr (withOperands p as ts fts oss inst w l) := by
   unfold withOperands; fr_tac
 fr_register fr_withOperands
 theorem fr_performOperands (p as ts pts oss ci r l) : Fr (performOperands p as ts pts oss ci r l) := by

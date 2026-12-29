@@ -345,10 +345,12 @@ impl<'p> W<'p> {
         Ok(())
     }
 
-    /// The census's item becomes the one declared at `at` (none: the program's).
-    fn enter(&self, at: Option<Span>) {
+    /// The census's item becomes the one declared at `at` (none: the program's). Its text, which
+    /// nothing reads, starts anew, so that one too long (`MAX_TEXT`) puts itself alone outside.
+    fn enter(&mut self, at: Option<Span>) {
         if let Some(t) = &self.tally {
             t.borrow_mut().enter(at);
+            self.out.clear();
         }
     }
 

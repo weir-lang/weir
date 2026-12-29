@@ -20,7 +20,7 @@ unowned and with no origins, and its shared loan of the place `id` lends (`borro
 force. -/
 def loanStD (s : St) (x : String) (id l : Nat) : St :=
   let lp := Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }
-  pushLoan s ⟨false, lp.base, lp.path, lp.through, lp.behind, lp.below⟩ l
+  pushLoan s ⟨false, lp.base, lp.path, lp.through, lp.behind, lp.below, []⟩ l
 
 /-- One step of `shapeOf … false` at storage node `i` (`shapeSt`, accumulating). -/
 def shapeStep (s : St) (out : List Nat) (i : Nat) : List Nat × St :=
@@ -75,7 +75,7 @@ theorem qs_takeLoan_derefVar {p : Program} {x : String} {id l : Nat} {u : CTy} {
     (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).path,
     (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).through,
     (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).behind,
-    (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).below⟩ l hw).loanK
+    (Check.borrowTarget s.prog s.ctx s.flow (.var x) { base := [id] }).below, []⟩ l hw).loanK
   unfold Check.takeLoan
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_prog; intro _ _
@@ -172,7 +172,7 @@ theorem qs_matchScrut_deref {p : Program} {chk : Expr → Check.M Check.Info} {l
   simp only
   refine qs_bind' (fr_placeOrigins _) (fun _ => by fr_tac) (qs_placeOrigins_derefVar ho hb hu ?_)
   intro _ _
-  refine qs_bind' (fr_takeLoan _ _ _ _ _) (fun _ => by fr_tac) (qs_takeLoan_derefVar hw ho hb hu ?_)
+  refine qs_bind' (fr_takeLoan _ _ _ _ _ _) (fun _ => by fr_tac) (qs_takeLoan_derefVar hw ho hb hu ?_)
   intro s' hs' _ _
   dsimp only
   have hb' : ((binds s'.ctx).find? (·.1 == o)).map (·.2) = some (.loc id) := by
