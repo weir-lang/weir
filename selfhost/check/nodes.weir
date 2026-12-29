@@ -118,6 +118,8 @@ pub struct Nodes {
     away: Buf<(Region, usize)>,
     // The locals that some path moved or ended the value of.
     gone: Buf<LocalId>,
+    // Those of them that another path left theirs.
+    half: Buf<LocalId>,
     // The instances whose `with` ended, and the act it ended in.
     past: Buf<(InstId, usize)>,
 }
@@ -223,6 +225,7 @@ impl Nodes {
             carried: Buf::new(),
             away: Buf::new(),
             gone: Buf::new(),
+            half: Buf::new(),
             past: Buf::new(),
         }
     }
@@ -237,6 +240,7 @@ impl Nodes {
             carried: Buf::from_slice(&self.carried),
             away: Buf::from_slice(&self.away),
             gone: Buf::from_slice(&self.gone),
+            half: Buf::from_slice(&self.half),
             past: Buf::from_slice(&self.past),
         }
     }
@@ -253,6 +257,7 @@ impl Nodes {
             && &self.carried[..] == &o.carried[..]
             && &self.away[..] == &o.away[..]
             && &self.gone[..] == &o.gone[..]
+            && &self.half[..] == &o.half[..]
             && &self.past[..] == &o.past[..]
     }
 
@@ -261,8 +266,14 @@ impl Nodes {
         self.gone.contains(&l)
     }
 
+    // Whether `l` holds none on any path.
+    pub fn is_spent(&self, l: LocalId) -> Bool {
+        self.gone.contains(&l) && !self.half.contains(&l)
+    }
+
     fn holds_value(&mut self, l: LocalId) with Free {
-        self.gone.retain(|g| *g != l)
+        self.gone.retain(|g| *g != l);
+        self.half.retain(|g| *g != l)
     }
 
     // What `by` may borrow, itself or behind what it holds, as far as its own type goes.
@@ -574,9 +585,19 @@ impl Nodes {
                 news = true
             }
         };
+        for l in &self.gone {
+            if !(o.gone.contains(l) || self.half.contains(l)) {
+                self.half.push(*l);
+                news = true
+            }
+        };
         for l in &o.gone {
             if !self.gone.contains(l) {
                 self.gone.push(*l);
+                self.half.push(*l);
+                news = true
+            } else if o.half.contains(l) && !self.half.contains(l) {
+                self.half.push(*l);
                 news = true
             }
         };
@@ -1295,6 +1316,7 @@ fn gone(cx: &Cx, s: &mut Nodes, l: LocalId, v: ValId, at: usize) with Alloc, Pan
         return gives(cx, s, Node::Local(l), Node::Val(v), line)
     };
     if !s.gone.contains(&l) { s.gone.push(l) };
+    s.half.retain(|h| *h != l);
     if v != NONE { gives(cx, s, Node::Local(l), Node::Val(v), cx.here.trace.val(v).1) };
     let was = s.of(Node::Local(l));
     s.clears(Node::Local(l));
