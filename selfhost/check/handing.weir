@@ -1207,7 +1207,7 @@ fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with A
             continue
         };
         let of = r.u.reach(&only(d));
-        stores_between(cx, r, (&r.u.behind(cx, &only(d)), &of), &BitSet::new(), false)
+        stores_between(cx, r, (&r.u.behind(cx, &only(d)), &of), &BitSet::new(), (a.ty, false))
     }
 }
 
@@ -1246,7 +1246,8 @@ fn stores_in_one(cx: &mut Cx, r: &mut Run, a: &Arg) with Alloc, Panic {
         own.union_with(&there);
         there.union_with(&r.u.behind_handed(cx, &own));
     };
-    stores_between(cx, r, (&there, &a.reach), &own, direct)
+    let of = if let Borrow(_, u) = cx.ty(a.ty) { u } else { a.ty };
+    stores_between(cx, r, (&there, &a.reach), &own, (of, direct))
 }
 
 // The storage that code given `a` may write, with that which the elements lie in that `a` holds an `&mut` of.
@@ -1263,21 +1264,22 @@ fn all_written(cx: &mut Cx, r: &mut Run, a: &Arg) -> BitSet<Dep> with Alloc, Pan
 }
 
 // Each storage of `there` may come to hold what of `reach` it did not come with, `own` being what an `&mut`
-// handed on, where it is `direct`, is of.
+// handed on is of, where it is `direct`, and `given` what is given, or lent there.
 fn stores_between(
     cx: &mut Cx,
     r: &mut Run,
     (there, reach): (&BitSet<Dep>, &BitSet<Dep>),
     own: &BitSet<Dep>,
-    direct: Bool,
+    (given, direct): (TyId, Bool),
 ) with Alloc, Panic {
     for d in there {
         if !r.u.is_storage(d) { continue };
         let t = r.u.stood(cx, d);
         if t.is_some_and(|t| !cx.borrows(t)) { continue };
-        let is_seen = !t.is_some_and(|t| positions(cx, t).opaque);
+        let is_seen = !positions(cx, t ?? given).opaque;
         // Such a store is this code's own too, though it does not gain what it holds already.
-        if is_seen || direct || !(cx.here.is is Unit_::Fn(_)) { is_within(cx, r, d) };
+        let is_lent = direct && own.contains(d);
+        if is_seen || is_lent || !(cx.here.is is Unit_::Fn(_)) { is_within(cx, r, d) };
         stray::stores(cx, r, d);
         let held = r.u.live(d);
         let had = r.u.above(&held);
@@ -1296,7 +1298,7 @@ fn stores_between(
             hs.push(Held { of: o, end: LIVE })
         };
         // One stand-in may be both parts of what drop glue ends.
-        if t.is_some() && is_seen || !hs.is_empty() { is_past(cx, r, d) };
+        if is_seen || !hs.is_empty() { is_past(cx, r, d) };
         lands(cx, r, &only(d), t, &hs)
     }
 }
