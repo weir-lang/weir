@@ -702,7 +702,7 @@ impl<'p> Checker<'p> {
             };
             let taken = match m {
                 Mutability::Mut => Taken::Stored,
-                Mutability::Shared if self.idx.plain_through_shared(pointee) => continue,
+                Mutability::Shared if !self.idx.cell_in(pointee) => continue,
                 Mutability::Shared => Taken::Cell,
             };
             let through = Ty::Borrow(Mutability::Mut, pointee.clone(), None);
@@ -722,7 +722,8 @@ impl<'p> Checker<'p> {
     /// clause 14). Never past a shared borrow, whose referent is frozen (W-Type clause 15), but
     /// one to storage written through it. Past storage no type says, all it reaches. A place is
     /// entered once per type; once per declaration in a program with an expansive cycle, whose
-    /// types grow at each step (W-Type clause 13, `Index::once`).
+    /// types grow at each step (W-Type clause 13, `Index::once`). A range of elements is
+    /// storage of what lends it, which gains with it (clause 9), as at a store here (`landing`).
     pub(super) fn store_reach(&self, ctx: &Ctx, flow: &Flow, landed: &Landed) -> Landed {
         let key = |at: &Option<Ty>| at.as_ref().map(|t| self.idx.once(t));
         let entered = |seen: &Landed, (y, at): &(usize, Option<Ty>)| {
@@ -748,7 +749,10 @@ impl<'p> Checker<'p> {
                 }
                 None => (flow.reach(&held).into_iter()).map(|y| (y, None)).collect(),
             };
-            for y in past {
+            let lying: Vec<(usize, Option<Ty>)> = (past.iter())
+                .flat_map(|(y, at)| ctx.element_storage(*y).map(|s| (s, at.clone())))
+                .collect();
+            for y in past.into_iter().chain(lying) {
                 if !entered(&seen, &y) && seen.insert(y.clone()) {
                     work.push(y);
                 }

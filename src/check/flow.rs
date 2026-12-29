@@ -2559,6 +2559,33 @@ impl Ctx {
         seen
     }
 
+    /// What code handed `origins` may read and store on: `reach_atoms`, and what the storage
+    /// each `Element` node among them lies in holds, of which it reads some.
+    pub(super) fn reach_handed(&self, flow: &Flow, origins: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut seen = self.reach_atoms(flow, origins);
+        let mut work: Vec<usize> = (seen.iter().copied())
+            .filter(|&o| self.is_element(o))
+            .collect();
+        while let Some(e) = work.pop() {
+            for s in self.element_storage(e) {
+                for o in self.reach_atoms(flow, flow.origins(s)) {
+                    if seen.insert(o) && self.is_element(o) {
+                        work.push(o);
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    /// The storage element node `e` lies in, through each view it may be a range of.
+    pub(super) fn element_storage(&self, e: usize) -> impl Iterator<Item = usize> + '_ {
+        (self.element_ancestors(e).into_iter())
+            .flat_map(|x| &self.nodes.elements[&x].of)
+            .copied()
+            .filter(|&x| !self.loan_marker(x) && !self.is_element(x))
+    }
+
     /// Whether node `x` is the perform site's frame, or a clause parameter's referent in it.
     pub(super) fn is_frame(&self, x: usize) -> bool {
         Some(x) == self.frame

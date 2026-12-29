@@ -548,6 +548,8 @@ struct FinallyCheck {
     stores: BTreeMap<String, BTreeSet<String>>,
     /// What its destroyers' pools hold of the handler's capabilities (`Ctx::destroy_pools`).
     pools: BTreeMap<String, BTreeSet<String>>,
+    /// Whether it may store in what one field brings a borrow of what the fields bring.
+    within: bool,
 }
 
 /// What checking every clause of a handler tells (`Checker::check_clauses`).
@@ -568,6 +570,8 @@ struct ClausesCheck {
     /// The type parameters a value they destroy may hold (the summary's `destroys`, which
     /// R-Canon clause 11 reads).
     destroys: BTreeSet<String>,
+    /// The ops whose clauses may store within a parameter, with it (the summary's `within`).
+    within: BTreeSet<Option<(String, usize)>>,
     /// The regions they write values of each type parameter into as raw storage (the
     /// summary's `stores`, which R-Canon clause 11 reads).
     stores: BTreeMap<String, BTreeSet<String>>,
@@ -1055,7 +1059,13 @@ impl<'p> Checker<'p> {
         // An argument for a field of type `Group` may be one (R-Held clause 11).
         let groups = (h.fields.iter().zip(args)).filter(|(p, _)| p.ty == Ty::Group);
         self.group_spots.extend(groups.map(|(_, a)| a.id));
-        let ctor_args = self.check_args_footed(ctx, flow, footed, types, args, span, &what, &nodes);
+        let mut ctor_args =
+            self.check_args_footed(ctx, flow, footed, types, args, span, &what, &nodes);
+        if h.foreign.is_none() {
+            let of_its_own = iface.within.contains(&None);
+            let from = |i| (0..args.len()).filter(|&j| j != i || of_its_own).collect();
+            ctor_args.gains = (0..args.len()).map(|i| (i, from(i))).collect();
+        }
         // Its clauses may store what the fields borrow at a Δ_inst capability's holder
         // positions.
         self.cross_args(ctx, flow, &ctor_args, &inst, span);
@@ -2268,6 +2278,7 @@ impl<'p> Checker<'p> {
                 summary.destroys.extend(fin.destroys);
                 merge_stores(&mut summary.stores, fin.stores);
                 meet_pools(&mut summary.destroy_pools, fin.pools);
+                summary.within.extend(fin.within.then_some(None));
             }
             None => {
                 let handler = &h.name;
@@ -2297,10 +2308,12 @@ impl<'p> Checker<'p> {
             resumed,
             state,
             destroys,
+            within,
             stores,
             pools,
         } = self.check_clauses(&ctx, h, &cls, &with_ty, &clause_resume, &effs);
         summary.destroys.extend(destroys);
+        summary.within.extend(within);
         merge_stores(&mut summary.stores, stores);
         meet_pools(&mut summary.destroy_pools, pools);
         facts.own = effs;
@@ -2810,6 +2823,7 @@ impl<'p> Checker<'p> {
             .collect();
         let who = format!("the `finally` of `{}`", h.name);
         self.leave_self(&inner, &exits, &who, &cls.fields);
+        let within = inner.stores_within_self(&exits);
         let block_value = match &fb.tail {
             Some(t) => Point::At(t.id),
             None => Point::End(fb.id),
@@ -2880,6 +2894,7 @@ impl<'p> Checker<'p> {
                 .collect(),
             stores: inner.stored_tparams,
             pools: inner.destroy_pools.into_inner(),
+            within,
         }
     }
 
@@ -2901,6 +2916,7 @@ impl<'p> Checker<'p> {
             resumed: None,
             state: StateMarks::default(),
             destroys: BTreeSet::new(),
+            within: BTreeSet::new(),
             stores: BTreeMap::new(),
             pools: BTreeMap::new(),
         };
@@ -2926,6 +2942,8 @@ impl<'p> Checker<'p> {
             out.esc.join(c.eff);
             out.state.join(&c.state);
             out.destroys.extend(c.destroys);
+            let of = |i| (cl.op.clone(), i);
+            (out.within).extend(c.within.into_iter().map(|i| i.map(of)));
             merge_stores(&mut out.stores, c.stores);
             meet_pools(&mut out.pools, c.pools);
         }
@@ -4131,7 +4149,7 @@ impl<'p> Checker<'p> {
             ty = Ty::Error;
         }
         let fields = (&cls.fields[..], h.name.as_str());
-        let mut out = self.clause_escape(
+        let (mut out, within) = self.clause_escape(
             &inner,
             &iflow,
             (cl, op, fields),
@@ -4331,6 +4349,7 @@ impl<'p> Checker<'p> {
             pins_args,
             aborts_args,
             puts,
+            within,
             // A raw store hands the value to storage that destroys it (R-Canon clause 11).
             destroys: (inner.destroyed_tparams.into_iter())
                 .chain(inner.stored_tparams.keys().cloned())
@@ -4359,7 +4378,7 @@ impl<'p> Checker<'p> {
     /// fields borrow, never the clause's locals or the handler's state, and what it stores behind
     /// the fields of handler `fields.1`, `fields.0`, is judged as behind a parameter
     /// (`leave_self`). Its value is a hand-out, judged where it leaves (`handed_value`); this
-    /// returns what it borrows of the handler.
+    /// returns what it borrows of the handler, and the parameters it may store within.
     fn clause_escape(
         &mut self,
         ctx: &Ctx,
@@ -4368,7 +4387,7 @@ impl<'p> Checker<'p> {
         received: &[(usize, entry::Received, Span)],
         result: &BTreeSet<usize>,
         handed: Handed,
-    ) -> ClauseOut {
+    ) -> (ClauseOut, BTreeSet<Option<usize>>) {
         let reached = flow.reach(result);
         let out_result = ctx.borrowed_of(&reached);
         let mut stores = OpResult::default();
@@ -4426,11 +4445,17 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        ClauseOut {
+        let within = (received.iter().enumerate())
+            .filter(|(_, (x, r, _))| ctx.stores_within(&exits, *x, &r.nodes.clone().collect()))
+            .map(|(i, _)| Some(i))
+            .chain(ctx.stores_within_self(&exits).then_some(None))
+            .collect();
+        let out = ClauseOut {
             result: out_result,
             stores,
             handed,
-        }
+        };
+        (out, within)
     }
 
     /// R-Escape at the end of `with c = H(..)` (`end`), whose value has type `ty` and holds

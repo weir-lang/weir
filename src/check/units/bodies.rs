@@ -331,6 +331,10 @@ impl<'p> Checker<'p> {
             .chain((flow.aborted.get(&OUTER)).map(|st| (st, held(&st.abort_why))))
             .collect();
         let mut handed = flow.reach(&body.origins);
+        let returned = (received.iter().zip(f.params).enumerate())
+            .filter(|(_, (r, p))| matches!(p.ty, Ty::Borrow(..)) && handed.contains(&r.nodes.start))
+            .map(|(j, _)| j)
+            .collect();
         // `param_ids` ascends in parameter order, as `received` does.
         let left: Vec<(usize, &entry::Received, Span)> = (param_ids.iter().zip(&received))
             .zip(f.params)
@@ -340,21 +344,9 @@ impl<'p> Checker<'p> {
         // Unsafe code may have made a borrow no origin follows.
         let mut gains: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let nodes = || (param_ids.iter().zip(&received)).enumerate();
-        // Whether the body stores in what parameter `x` brings a borrow of what it brings: one
-        // stand-in may be both (`receive_below`), and one the body only reads gains nothing.
-        let within = |x: usize, r: &entry::Received| {
-            let mine = |n: &usize| *n == x || r.nodes.contains(n);
-            let of = |fl: &Flow, o: usize| {
-                let lent = ctx.nodes.loans.get(&o).map(|l| &l.base);
-                fl.reach(&BTreeSet::from([o])).iter().any(mine)
-                    || lent.is_some_and(|b| b.iter().any(mine))
-            };
-            (exits.iter()).any(|(fl, _)| {
-                (r.nodes.clone()).any(|h| {
-                    (fl.stores.range((h, 0)..=(h, usize::MAX))).any(|(&(_, o), _)| of(fl, o))
-                })
-            })
-        };
+        // A value of one of these is stored in by code this body hands it to, which it does not
+        // see (`unseen_store`).
+        let elsewhere = crate::check::facts::seen_tparams(&self.idx, &f);
         for (id, reached) in left.reached {
             let reached: BTreeSet<usize> = reached.into_iter().flatten().collect();
             let at = nodes().find(|(_, (x, _))| **x == id).map(|(i, _)| i);
@@ -364,14 +356,16 @@ impl<'p> Checker<'p> {
                 // Storage past a handle or in a mutex is not the parameter's own to record.
                 let seen = plain || {
                     let at = self.holder_positions(ty);
-                    !at.opaque
+                    let mut named = Vec::new();
+                    crate::check::tywalk::ty_params(ty, &mut named);
+                    !named.iter().any(|n| elsewhere.contains(n))
                         && (at.list.iter()).all(|h| h.kind == PosKind::Mut && h.handle.is_none())
                 };
                 let of = |(x, r): (&usize, &entry::Received)| {
                     reached.contains(x) || r.nodes.clone().any(|n| reached.contains(&n))
                 };
                 let from = nodes().filter(|&(j, p)| match j == i {
-                    true => !seen || within(*p.0, p.1),
+                    true => !seen || ctx.stores_within(&exits, *p.0, &p.1.nodes.clone().collect()),
                     false => !plain || of(p),
                 });
                 gains.insert(i, from.map(|(j, _)| j).collect());
@@ -579,6 +573,8 @@ impl<'p> Checker<'p> {
                 .map(|p| p.index)
                 .collect(),
             gains,
+            returned,
+            within: BTreeSet::new(),
             destroys: std::mem::take(&mut ctx.destroyed_tparams),
             // A region the body binds itself stays as its binder: no caller's region is it.
             stores: (std::mem::take(&mut ctx.stored_tparams).into_iter())
