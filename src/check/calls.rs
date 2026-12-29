@@ -1215,7 +1215,14 @@ impl<'p> Checker<'p> {
         what: &str,
         held: &[usize],
     ) -> Args {
-        let footed = (params, &[][..], &[][..]);
+        // It takes no lock, so it writes nothing it is lent shared.
+        let foots: Vec<&Footprint> = (params.iter())
+            .map(|t| match t {
+                Ty::Borrow(Mutability::Shared, ..) => Footprint::NONE,
+                _ => &Footprint::All,
+            })
+            .collect();
+        let footed = (params, &foots[..], &[][..]);
         let seed = (types, Seed::NONE);
         let mut out = self.check_args_footed(ctx, flow, footed, seed, args, span, what, held);
         // It stores through an `&mut` operand alone, never through a value it is handed, whose
@@ -5585,10 +5592,12 @@ impl<'p> Checker<'p> {
                 None => &Footprint::All,
             })
             .collect();
-        // What it writes under the lock of a mutex it is lent, its summary says too.
+        // What it writes under the lock of a mutex it is lent, its summary says too. One it is
+        // blind to it locks nowhere, and hands back at most: whoever locks that writes.
         let locks = |i: usize| {
             (f.params.get(i)).is_some_and(|p| {
-                matches!(p.ty, Ty::Borrow(Mutability::Shared, ..)) && self.locks_mut(&p.ty)
+                matches!(p.ty, Ty::Borrow(Mutability::Shared, ..))
+                    && (self.locks_mut(&p.ty) || unseen(i))
             })
         };
         let loan_foots: Vec<&Footprint> = (0..pts.len())
