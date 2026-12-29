@@ -109,6 +109,17 @@ fn captured(cc: &mut Cx, used: &HashSet<Name>, moved: &Buf<Name>, supply: Bool) 
     };
     out.reverse();
     out.sort_by(|a, b| cc.text(a.name) < cc.text(b.name));
+    // An owner that has another name than its `with` says is active by its region. What a local is may
+    // not be known.
+    let renamed = false;
+    for s in &out {
+        let Bind::Local(_, t) = s.is else { continue };
+        let owns = t == ERROR || cc.decls.types.get(t) is Ty::Owner(_, _, _);
+        renamed = renamed || owns && !cc.is_active(s.name)
+    };
+    if renamed {
+        for s in &cc.here.seen { if s.is is Bind::Active(Some(_)) { out.push(*s) } }
+    };
     for &n in moved {
         // A name of no local is met where the literal is evaluated.
         let is = cc.lookup(n) ?? Bind::Local(RESULT, ERROR);
@@ -146,7 +157,7 @@ fn enter(cc: &mut Cx, captures: &Buf<Seen>, b: &Block) -> Here with Alloc, Panic
                 Bind::Local(at, ty)
             },
             Bind::Cap(_, e) => Bind::Cap(at, e),
-            Bind::Active(_) => Bind::Active(None),
+            Bind::Active(r) => Bind::Active(r.map(|_| at)),
         };
         inner.seen.push(Seen { name: s.name, is });
         // An owner active where the literal is written is so wherever it is called.
@@ -218,7 +229,9 @@ fn row(
     caps: u32,
 ) -> Row<Lambda> with Alloc, Panic {
     let from: Buf<Reg> = Buf::new();
-    for s in captures { if let Bind::Local(r, _) | Bind::Cap(r, _) = s.is { from.push(r) } };
+    for s in captures {
+        if let Bind::Local(r, _) | Bind::Cap(r, _) | Bind::Active(Some(r)) = s.is { from.push(r) }
+    };
     let captures = put(&mut cc.out.regs, &from);
     let moves = put(&mut cc.out.moved, moves);
     cc.out.lambdas.push(Lambda { proc: p, captures, moves, caps, scope: Span::none() })
