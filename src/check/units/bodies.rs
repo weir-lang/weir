@@ -217,25 +217,23 @@ impl<'p> Checker<'p> {
                 let Some(&Binding::Local(local)) = ctx.lookup(&p.name) else {
                     return None;
                 };
-                let writer = match ctx.locals[local].ty() {
-                    Ty::Borrow(Mutability::Mut, ..) => true,
-                    t @ Ty::Borrow(Mutability::Shared, ..) => self.locks_mut(t),
-                    _ => false,
-                };
-                writer.then(|| {
-                    ParamFoot {
-                        index,
-                        local,
-                        referents: flow.origins(local).clone(),
-                        written: self.mut_reach(
-                            &ctx,
-                            &flow,
-                            flow.origins(local).clone(),
-                            Grain::Nodes,
-                        ),
-                        foot: Footprint::NONE.clone(),
-                        moves: false,
+                let entry = flow.origins(local);
+                let referents = match ctx.locals[local].ty() {
+                    Ty::Borrow(Mutability::Mut, ..) => Some(entry.clone()),
+                    // Written through the payload's `&mut`s alone, under the lock.
+                    t @ Ty::Borrow(Mutability::Shared, ..) if self.locks_mut(t) => {
+                        let holders = self.lock_holders(&ctx, &flow, entry);
+                        Some(entry | &self.behind_mut(&ctx, &flow, &holders))
                     }
+                    _ => None,
+                };
+                referents.map(|referents| ParamFoot {
+                    index,
+                    local,
+                    referents,
+                    written: self.mut_reach(&ctx, &flow, flow.origins(local).clone(), Grain::Nodes),
+                    foot: Footprint::NONE.clone(),
+                    moves: false,
                 })
             })
             .collect();

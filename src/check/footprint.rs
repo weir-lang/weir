@@ -148,6 +148,9 @@ impl Checker<'_> {
         }
         match lent(arg, ty) {
             Some(l) => self.note_write(ctx, flow, &l.place(), foot),
+            // A borrowed mutex a callee writes nothing through (R-Footprint clause 11).
+            None if matches!(ty, Ty::Borrow(Mutability::Shared, ..)) && foot == Footprint::NONE => {
+            }
             None => {
                 let reached = flow.reach(origins);
                 if matches!(ty, Ty::Borrow(Mutability::Mut, ..)) && ctx.raw_storage(&reached) {

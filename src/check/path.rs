@@ -184,7 +184,7 @@ impl Footprint {
 pub(super) struct ParamFoot {
     pub(super) index: usize,
     pub(super) local: usize,
-    /// What the argument pointed to at entry.
+    /// What the argument pointed to at entry; of a mutex, also what its payload's `&mut`s did.
     pub(super) referents: BTreeSet<usize>,
     /// `referents` and what the `&mut`s there pointed to at entry, transitively: storage a
     /// write through the parameter may land on.

@@ -1763,7 +1763,8 @@ impl<'p> Checker<'p> {
                 let cause = format!(
                     "handing on argument {arg}, whose mutex's payload it may write through"
                 );
-                self.lock_ends_loans(ctx, flow, (&holders, &keep), (cause, span));
+                let mutex = (&a.origins[i], &holders);
+                self.lock_ends_loans(ctx, flow, mutex, &keep, (cause, span));
                 continue;
             }
             match c {
@@ -4622,7 +4623,7 @@ impl<'p> Checker<'p> {
                     let o = args.get(i).cloned().unwrap_or_default();
                     flow.set_origins(&ctx.locals, id, o);
                 }
-                RunParams::Lent(holder, _) => {
+                RunParams::Lent((_, holder), _) => {
                     let region = binds_region(&ty).then(|| self.fresh_region(ctx, &p.name));
                     // A borrow of the payload depends on the backings its owners brought, as one
                     // of the lent storage would: they are in view in the body, so each use of
@@ -4648,11 +4649,12 @@ impl<'p> Checker<'p> {
                     lent.extend(first..ctx.locals.len());
                     // The lock is a call of the body on the payload: what it writes through its
                     // parameter is its footprint (`end_lock`).
-                    let referents = flow.origins(id).clone();
+                    let referents =
+                        self.mut_reach(ctx, flow, flow.origins(id).clone(), Grain::Nodes);
                     ctx.param_foots.push(ParamFoot {
                         index: usize::MAX,
                         local: id,
-                        written: self.mut_reach(ctx, flow, referents.clone(), Grain::Nodes),
+                        written: referents.clone(),
                         referents,
                         foot: Footprint::NONE.clone(),
                         moves: false,
@@ -4663,7 +4665,7 @@ impl<'p> Checker<'p> {
         // The payload's parts, and what each reaches before the body runs: one that reaches a
         // lent node only after it holds a borrow of the payload the body stored into it.
         let lock = match params {
-            RunParams::Lent(holder, landings) => Some(Rc::new(LockRun {
+            RunParams::Lent((mutex, holder), landings) => Some(Rc::new(LockRun {
                 scopes: depth,
                 level: ctx.level,
                 before: (lent.iter().copied())
@@ -4673,6 +4675,7 @@ impl<'p> Checker<'p> {
                 lent,
                 brought,
                 given,
+                mutex: mutex.clone(),
                 holder: holder.clone(),
                 landings: landings.to_vec(),
                 end: site.body.end,
@@ -4773,7 +4776,8 @@ impl<'p> Checker<'p> {
         if past {
             let cause = "the body run under the lock, which writes through what the payload holds";
             let none = BTreeSet::new();
-            self.lock_ends_loans(ctx, flow, (holder, &none), (cause.to_string(), *span));
+            let cause = (cause.to_string(), *span);
+            self.lock_ends_loans(ctx, flow, (&run.mutex, holder), &none, cause);
         }
         let gained: BTreeSet<usize> = (lent.iter())
             .flat_map(|&r| flow.reach(&(flow.origins(r) - brought)))
@@ -9467,7 +9471,7 @@ impl<'p> Checker<'p> {
             let cause =
                 format!("{what}'s callback, which may write through what the payload holds");
             let none = BTreeSet::new();
-            self.lock_ends_loans(ctx, flow, (&holders, &none), (cause, span));
+            self.lock_ends_loans(ctx, flow, (&a.origins[0], &holders), &none, (cause, span));
         }
         // A payload holding its home's owner lives in the mutex's own region (`home` in its
         // type): the callback binds it, `for<r: region> fn(&mut T[r]) -> U`, and `U` cannot
@@ -9694,7 +9698,7 @@ impl<'p> Checker<'p> {
             }
             let same = |r: &str| r.to_string();
             let args = (
-                RunParams::Lent(&payload[0], &landings),
+                RunParams::Lent((&a.origins[0], &payload[0]), &landings),
                 (&same as &dyn Fn(&str) -> String, span),
             );
             let (ran, _) = self.run_closure_here(ctx, flow, site, &[], args);
@@ -9776,8 +9780,9 @@ pub(super) enum RunParams<'a> {
     /// To storage the code running it lends and takes back (`with_lock`'s payload): borrows
     /// of it are the body's own parameters', and what it stores there that storage holds, a
     /// store into region storage, or into an `Rc` cell, where the storage lies past a handle:
-    /// one store for each place the payload may lie (`Landing`).
-    Lent(&'a BTreeSet<usize>, &'a [Landing]),
+    /// one store for each place the payload may lie (`Landing`). What the borrow of the mutex
+    /// holds, and the storage lent.
+    Lent((&'a BTreeSet<usize>, &'a BTreeSet<usize>), &'a [Landing]),
 }
 
 /// A closure body's run at a call: its parameters, and the call's instantiation of its region
