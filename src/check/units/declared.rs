@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use super::ifacetext::{self, Order};
+use super::holders::PosKind;
+use super::ifacetext::{self, EVERYTHING, HOLDS_BORROW, NOTHING_HELD, Order, STORES_IN};
 use super::sigtext::{abort_cause, cap_eff};
 use super::*;
 
@@ -202,7 +203,60 @@ fn footprint(n: &Names, s: &str) -> Result<Footprint, String> {
     Ok(Footprint::Paths(paths.map(path).collect::<Result<_, _>>()?))
 }
 
+/// What an interface says each parameter may come to hold (`InstSummary::gains`), and the
+/// parameters whose own borrow the result may (`InstSummary::returned`), `None` where the
+/// signature leaves it no such question.
+type Stores = (BTreeMap<usize, BTreeSet<usize>>, Option<BTreeSet<usize>>);
+
 impl<'p> Checker<'p> {
+    /// Whether a function's interface says what may come to be held by what a parameter of type
+    /// `t` points to: where an `&mut` in it leads to something that can hold a borrow.
+    fn told_of(&self, t: &Ty, tps: TParams<'_>) -> bool {
+        let at = self.holder_positions(t);
+        self.idx.has_mut_borrow_with(t, tps)
+            && (at.opaque
+                || (at.list.iter())
+                    .any(|p| p.kind == PosKind::Mut && self.idx.carries_borrow(&p.ty)))
+    }
+
+    /// `f`'s `gains` and `returned` in summary `s` as its interface states them (R-Interface): of
+    /// the parameters it says so of (`told_of`), each other whose type can carry a borrow, and
+    /// itself where it has parts to store between (`borrows_beside`). Any other comes to hold
+    /// nothing, but a callback, whose captures its own literal judges; one absent, anything. A
+    /// result that is no type parameter's value, or of a function with no borrowed parameter,
+    /// borrows what its type says. Judged on the
+    /// signature alone, so every reader of it agrees: a parameter bound `owned` holds no borrow, one
+    /// bound `copy` no `&mut` (R-TypeBound clause 3).
+    pub(in crate::check) fn told_stores(&self, f: &FnDecl, s: &InstSummary) -> Stores {
+        let tps = TParams::from(&f.tparams[..]);
+        let owned: Vec<(String, Ty)> = (f.tparams.iter())
+            .filter(|t| t.bound.owned)
+            .map(|t| (t.name.clone(), Ty::Unit))
+            .collect();
+        let tys: Vec<Ty> = f.params.iter().map(|p| p.ty.subst_ty(&owned)).collect();
+        let hands = |i: usize, j: &usize| {
+            tys.get(*j).is_some_and(|t| match *j == i {
+                true => self.borrows_beside(t),
+                false => !matches!(t, Ty::Fn(_)) && self.idx.carries_borrow(t),
+            })
+        };
+        let mut gains = BTreeMap::new();
+        for (i, t) in tys.iter().enumerate() {
+            let from = match (t, s.gains.get(&i)) {
+                (Ty::Fn(_), _) => continue,
+                (t, _) if !self.told_of(t, tps) => BTreeSet::new(),
+                (_, Some(from)) => from.iter().copied().filter(|j| hands(i, j)).collect(),
+                (_, None) => continue,
+            };
+            gains.insert(i, from);
+        }
+        let ret = f.ret.subst_ty(&owned);
+        let asked = self.idx.carries_borrow(&ret)
+            && !self.borrows_concretely(&ret)
+            && f.params.iter().any(|p| matches!(p.ty, Ty::Borrow(..)));
+        (gains, asked.then(|| s.returned.clone()))
+    }
+
     /// Function `n`'s declared summary (R-Interface): its committed `pub fn` entry read back,
     /// once per check. An entry that does not read back, or an import's of another signature, is
     /// reported (R-Interface), and its callers read the body's summary meanwhile, or assume the
@@ -242,11 +296,16 @@ impl<'p> Checker<'p> {
         // Every component starts at its bottom, the declared bounds at the signature's; each
         // callback parameter's is its `callback` line's, which it must have (below).
         let bounds = self.bounds_halting(Callee::of_fn(f), |p| states_halt(p, lines));
-        // A header states no `gains`: a parameter may come to hold anything.
-        let top = InstSummary {
-            gains: BTreeMap::new(),
-            ..optimistic(&self.idx, &f.params, bounds)
-        };
+        let mut top = optimistic(&self.idx, &f.params, bounds);
+        // A parameter with no line for it comes to hold nothing (`told_stores`); a result with
+        // none may borrow every one that is a borrow.
+        let none = (0..f.params.len()).map(|i| (i, BTreeSet::new()));
+        top.gains = none.collect();
+        let borrowed =
+            (f.params.iter().enumerate()).filter(|(_, p)| matches!(p.ty, Ty::Borrow(..)));
+        top.returned = borrowed.map(|(i, _)| i).collect();
+        let (gains, returned) = self.told_stores(f, &top);
+        (top.gains, top.returned) = (gains, returned.unwrap_or_default());
         let mut callbacks = vec![false; f.params.len()];
         let mut d = Declared {
             summary: top.clone(),
@@ -342,6 +401,19 @@ impl<'p> Checker<'p> {
                 None => f,
             };
             s.writes.insert(i, footprint(n, f)?);
+        } else if let Some(r) = l.strip_prefix(STORES_IN) {
+            let (p, from) =
+                (r.split_once(": ")).ok_or_else(|| format!("`{l}` is no interface line"))?;
+            let i = n.param(p)?;
+            match from {
+                EVERYTHING => s.gains.remove(&i),
+                from => s.gains.insert(i, n.params(from)?),
+            };
+        } else if let Some(r) = l.strip_prefix(HOLDS_BORROW) {
+            s.returned = match r {
+                NOTHING_HELD => BTreeSet::new(),
+                r => n.params(r)?,
+            };
         } else if let Some(r) = l.strip_prefix(DESTROYS_VALUES) {
             s.destroys = split_list(r).into_iter().map(str::to_string).collect();
         } else if let Some(r) = l.strip_prefix("stores ") {
@@ -518,9 +590,8 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         handler: _,
         writes,
         moves,
-        // An interface states none: a parameter may come to hold anything.
-        gains: _,
-        returned: _,
+        gains,
+        returned,
         // A function has none.
         within: _,
         destroys,
@@ -592,6 +663,8 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         }
     };
     let writes = (writes.iter()).all(|(k, f)| y.writes.get(k).is_some_and(|g| foot(f, g)));
+    // A parameter absent may come to hold anything.
+    let gains = (y.gains.iter()).all(|(k, from)| gains.get(k).is_some_and(|f| f.is_subset(from)));
     // A loan of a kind is covered by one of its kind that conflicts in every mode.
     let any_mode = |h: &Hold| Hold::new(h.of, true);
     let loan_caps = (loan_caps.iter()).all(|&(p, q, h)| {
@@ -632,6 +705,8 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         && puts.is_subset(&y.puts)
         && writes
         && moves.is_subset(&y.moves)
+        && gains
+        && returned.is_subset(&y.returned)
         && loan_caps
         && loan_calls
         && destroys.is_subset(&y.destroys)
@@ -756,7 +831,10 @@ mod tests {
                 let body = (report.summaries.iter())
                     .find_map(|(u, s)| (*u == unit).then_some(&s.0.summary))
                     .unwrap_or_else(|| panic!("`{name}`'s body was not checked"));
-                assert_eq!(stated(&got.summary), stated(body), "`{name}`'s summary");
+                let mut want = stated(body);
+                let (gains, returned) = c.told_stores(f, body);
+                (want.gains, want.returned) = (gains, returned.unwrap_or_default());
+                assert_eq!(stated(&got.summary), want, "`{name}`'s summary");
                 assert_eq!(
                     got.ambient,
                     *c.idx.body_reach(Unit::Fn(name)).ambient,
@@ -835,8 +913,8 @@ mod tests {
             handler,
             writes,
             moves,
-            gains: _,
-            returned: _,
+            gains,
+            returned,
             within: _,
             destroys,
             stores,
@@ -906,8 +984,8 @@ mod tests {
             handler,
             writes,
             moves,
-            gains: BTreeMap::new(),
-            returned: BTreeSet::new(),
+            gains,
+            returned,
             within: BTreeSet::new(),
             destroys,
             stores,
