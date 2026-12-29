@@ -9079,7 +9079,7 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-generic-replace** ❌ W-Type
 
-**R-owner-generic-replace-nested-mut** ❌ R-Escape, W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
+**R-owner-generic-replace-nested-mut** ❌ W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
 
 **A-owner-generic-replace-plain** ✅ R-Owner: a generic callee that overwrites its `T` in place, forwarded through another, at a type that is no owner (value 3)
 

@@ -186,6 +186,24 @@ impl<'p> Checker<'p> {
             }
             param_refs.push(id + 1..ctx.locals.len());
         }
+        // Whether a result a type parameter types holds a borrow a parameter is or a value read
+        // out of what it points to (R-Store clause 19).
+        let mut lent: Vec<(usize, usize)> = Vec::new();
+        if self.idx.carries_borrow(f.ret) && !self.borrows_concretely(f.ret) {
+            for (j, (p, r)) in f.params.iter().zip(&received).enumerate() {
+                let Some(&Binding::Local(id)) = ctx.lookup(&p.name) else {
+                    continue;
+                };
+                if self.lends(&p.ty) && !r.nodes.is_empty() {
+                    let n = ctx.locals.len();
+                    let mark = LocalInfo::node(p.name.clone(), LocalKind::Lent, ctx.level);
+                    ctx.locals.push(mark);
+                    flow.set(n, true);
+                    flow.add_origins(&ctx.locals, id, [n]);
+                    lent.push((j, n));
+                }
+            }
+        }
         ctx.bind_inside((f.caps, bounds, &cap_nodes), (f.params, &param_refs));
         // A result lending a parameter's owner carries its brand (R-Owner).
         if let Some(i) = super::calls::lent_owner(f.params, f.ret)
@@ -317,9 +335,9 @@ impl<'p> Checker<'p> {
             .chain((flow.aborted.get(&OUTER)).map(|st| (st, held(&st.abort_why))))
             .collect();
         let mut handed = flow.reach(&body.origins);
-        let returned = (received.iter().zip(f.params).enumerate())
-            .filter(|(_, (r, p))| matches!(p.ty, Ty::Borrow(..)) && handed.contains(&r.nodes.start))
-            .map(|(j, _)| j)
+        let returned = (lent.iter())
+            .filter(|(_, n)| handed.contains(n))
+            .map(|&(j, _)| j)
             .collect();
         // `param_ids` ascends in parameter order, as `received` does.
         let left: Vec<(usize, &entry::Received, Span)> = (param_ids.iter().zip(&received))

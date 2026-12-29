@@ -2390,7 +2390,8 @@ impl<'p> Checker<'p> {
     }
 
     /// `unseen_store` of a mutex's payload, of type `t`, that `holder` holds, at a lock whose
-    /// body may store in one part of it a borrow of another.
+    /// body may store in one part of it a borrow of another. Of a payload that is an `&mut`, the
+    /// parts are those of what it points to.
     fn payload_store(
         &mut self,
         ctx: &mut Ctx,
@@ -2398,9 +2399,16 @@ impl<'p> Checker<'p> {
         (t, holder): (&Ty, &BTreeSet<usize>),
         span: Span,
     ) {
-        let held: BTreeSet<usize> = (holder.iter())
+        let mut held: BTreeSet<usize> = (holder.iter())
             .flat_map(|&h| flow.origins(h).iter().copied())
             .collect();
+        let mut t = t;
+        while let Ty::Borrow(Mutability::Mut, to, _) = t {
+            held = (held.iter().filter(|&&x| !ctx.loan_marker(x)))
+                .flat_map(|&x| ctx.held_in(flow, x).into_owned())
+                .collect();
+            t = to;
+        }
         let lands = [self.landing_past(ctx, flow, t, &held)];
         let parts = (
             std::slice::from_ref(t),
@@ -2766,6 +2774,13 @@ impl<'p> Checker<'p> {
                     .collect();
                 if payloads.is_empty() {
                     continue;
+                }
+                // What the callee stores in one part of the payload of another, under the lock,
+                // as the code that locks here does.
+                if within[i] {
+                    for p in &positions {
+                        self.payload_store(ctx, flow, (p, &BTreeSet::from([h])), span);
+                    }
                 }
                 // What the payload already reaches it gains nothing from (decision 724).
                 let has = flow.reach(&BTreeSet::from([h]));
@@ -3268,6 +3283,7 @@ impl<'p> Checker<'p> {
                             | LocalKind::Loan
                             | LocalKind::Holder
                             | LocalKind::Home
+                            | LocalKind::Lent
                             | LocalKind::Child => false,
                         }
                 })
@@ -5787,11 +5803,9 @@ impl<'p> Checker<'p> {
             None if generic_ret => {
                 let mut held = BTreeSet::new();
                 for (j, (p, o)) in f.params.iter().zip(&a.origins).enumerate() {
-                    match p.ty {
-                        Ty::Borrow(..) if !summary.returned.contains(&j) => {
-                            held.extend(ctx.contents(flow, o))
-                        }
-                        _ => held.extend(o.iter().copied()),
+                    match self.lends(&p.ty) && !summary.returned.contains(&j) {
+                        true => held.extend(ctx.contents(flow, o)),
+                        false => held.extend(o.iter().copied()),
                     }
                 }
                 ctx.reach_handed(flow, &held)
@@ -5802,6 +5816,15 @@ impl<'p> Checker<'p> {
             .iter()
             .any(|c| RootEffect::from_name(&c.sig.effect).is_none_or(|r| r == RootEffect::Lock));
         a.gains.clone_from(&summary.gains);
+        // It stores there none of the borrows its parameters are, where it can only move values;
+        // one it is handed as a type parameter's value (`v: V`, `V = &Int`) moves whole.
+        let marked =
+            |o: &BTreeSet<usize>| (o.iter()).any(|&x| ctx.locals[x].kind == LocalKind::Lent);
+        if a.origins.iter().any(marked) && self.stores_values_only(&f) {
+            for (o, _) in (a.origins.iter_mut().zip(f.params)).filter(|(_, p)| self.lends(&p.ty)) {
+                *o = self.past_borrow(ctx, flow, o);
+            }
+        }
         self.cross_args(ctx, flow, &a, &got, span);
         let Args {
             mut eff,
@@ -9415,6 +9438,7 @@ impl<'p> Checker<'p> {
                     | LocalKind::Shared
                     | LocalKind::Child
                     | LocalKind::Home
+                    | LocalKind::Lent
                     | LocalKind::Loan => false,
                 }
             })

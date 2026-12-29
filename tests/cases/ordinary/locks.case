@@ -1,0 +1,260 @@
+# An ordinary program is accepted: counters, caches and logs behind a `Mutex`, some over an `&mut` lent to it.
+# Each runs clean under the monitors; one that is refused is a fault of the checker's, not of the case.
+-- file bare-read.weir
+struct S { w: &mut Box<Int> }
+fn main() -> Int with Alloc, Lock { let y = Box::new(2); let s = S { w: &mut y }; let m = mutex(&mut s); m.with_lock(|h| **h.w) }
+-- run weir run bare-read.weir
+-- out
+outcome: value 2
+trace: 
+-- file buf.weir
+struct S { w: &mut Box<Int> }
+fn main() -> Int with Alloc, Lock { let y = Box::new(2); let s = S { w: &mut y }; let b = std::buf::Buf::new(); b.push(&mut s); let m = mutex(b); m.with_lock(|h| h.len()); 1 }
+-- run weir run buf.weir
+-- out
+outcome: value 1
+trace: 
+-- file empty.weir
+struct S { w: &mut Box<Int> }
+struct D2 { s: &mut S, n: Int }
+fn main() -> Int with Alloc, Lock { let y = Box::new(2); let s = S { w: &mut y }; let m = mutex(D2 { s: &mut s, n: 0 }); m.with_lock(|_h| { () }); 1 }
+-- run weir run empty.weir
+-- out
+outcome: value 1
+trace: 
+-- file param.weir
+struct S { w: &mut Box<Int> }
+fn g(s: &mut S) -> Int with Alloc, Lock { let m = mutex(s); m.with_lock(|h| { *h.w = Box::new(9) }); 1 }
+fn main() -> Int with Alloc, Lock { let y = Box::new(2); let s = S { w: &mut y }; g(&mut s) }
+-- run weir run param.weir
+-- out
+outcome: value 1
+trace: 
+-- file mutex-byval-reads.weir
+use std::string::{println};
+struct F { a: &mut Int, b: &Int }
+fn lk(m: Mutex<F>) with Lock { m.with_lock(|f| { *f.a = *f.b }) }
+fn main() with Lock, Stdout { let p = 0; let x = 1; lk(mutex(F { a: &mut p, b: &x })); x = 9; println(f"{p} {x}") }
+-- run weir run mutex-byval-reads.weir
+-- out
+1 9
+outcome: value ()
+trace: 
+-- file lock-after.weir
+struct S { w: &mut Int }
+fn main() -> Int with Lock { let n = 4; let s = S { w: &mut n }; { let m = mutex(&mut s); m.with_lock(|t| { *t.w = 9 }) }; let p = &*s.w; *p }
+-- run weir run lock-after.weir
+-- out
+outcome: value 9
+trace: 
+-- file lock-kept-ap.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; let a = [mutex(Tv { z: &mut u })]; let b = &a; b[0].with_lock(|t| { *t.z = 4 }); b[0].with_lock(|t| { *t.z = 5 }); 0 }
+-- run weir run lock-kept-ap.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-h2.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wv(m: &Mutex<Tv>) with Lock { m.with_lock(|t| { *t.z = 2 }) }
+fn rv(h: &Hv) with Lock { wv(h.m) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; rv(&hv); rv(&hv); 0 }
+-- run weir run lock-kept-h2.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-hm.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wv(m: &Mutex<Tv>) with Lock { m.with_lock(|t| { *t.z = 2 }) }
+fn rv(h: &Hv) with Lock { wv(h.m) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; hv.m.with_lock(|t| { *t.z = 2 }); rv(&hv); 0 }
+-- run weir run lock-kept-hm.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-hold.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wv(m: &Mutex<Tv>) with Lock { m.with_lock(|t| { *t.z = 2 }) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; let g = || wv(s); g(); g(); wv(s); 0 }
+-- run weir run lock-kept-hold.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-loop.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wv(m: &Mutex<Tv>) with Lock { m.with_lock(|t| { *t.z = 2 }) }
+fn rv(h: &Hv) with Lock { wv(h.m) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; for _i in 0..3 { wv(s); rv(&hv) }; 0 }
+-- run weir run lock-kept-loop.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-qq.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wz(m: &Mutex<Tz>) with Lock { m.with_lock(|t| { **t.z = 2 }) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; wz(*q); wz(*q); wz(r); 0 }
+-- run weir run lock-kept-qq.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-r2.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wz(m: &Mutex<Tz>) with Lock { m.with_lock(|t| { **t.z = 2 }) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; wz(r); wz(r); 0 }
+-- run weir run lock-kept-r2.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-r2l.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wz(m: &Mutex<Tz>) with Lock { m.with_lock(|t| { **t.z = 2 }) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; r.with_lock(|t| { **t.z = 2 }); wz(r); 0 }
+-- run weir run lock-kept-r2l.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-s2.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; s.with_lock(|t| { *t.z = 2 }); s.with_lock(|t| { *t.z = 3 }); 0 }
+-- run weir run lock-kept-s2.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-two.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wz(m: &Mutex<Tz>) with Lock { m.with_lock(|t| { **t.z = 2 }) }
+fn wv(m: &Mutex<Tv>) with Lock { m.with_lock(|t| { *t.z = 2 }) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; s.with_lock(|t| { *t.z = 2 }); m.with_lock(|t| { **t.z = 2 }); wv(s); wz(r); 0 }
+-- run weir run lock-kept-two.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-kept-v2.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn wv(m: &Mutex<Tv>) with Lock { m.with_lock(|t| { *t.z = 2 }) }
+fn main() -> Int with Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; wv(s); wv(s); 0 }
+-- run weir run lock-kept-v2.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-before.weir
+fn main() -> Int with Lock { let n = 4; let w = &mut n; let p = *w; let m = mutex(&mut *w); m.with_lock(|q| { **q = **q +% p }); m.with_lock(|q| **q) }
+-- run weir run lock-before.weir
+-- out
+outcome: value 8
+trace: 
+-- file lock-cache.weir
+use std::map::{HashMap};
+struct Cache { m: Mutex<HashMap<Int, Int>> }
+fn get(c: &Cache, k: Int) -> Int with Lock { c.m.with_lock(|h| match h.get(&k) { Some(v) => *v, None => 0 }) }
+fn main() -> Int with Lock, Alloc, Free { let c = Cache { m: mutex(HashMap::new()) }; c.m.with_lock(|h| { let _o = h.insert(1, 5); }); get(&c, 1) }
+-- run weir run lock-cache.weir
+-- out
+outcome: value 5
+trace: 
+-- file lock-counter.weir
+fn main() -> Int with Lock { let m = mutex(0); for _i in 0..3 { m.with_lock(|n| { *n = *n +% 1 }) }; m.with_lock(|n| *n) }
+-- run weir run lock-counter.weir
+-- out
+outcome: value 3
+trace: 
+-- file lock-field.weir
+struct S { w: &mut Int, n: Int }
+fn main() -> Int with Lock { let k = 4; let m = mutex(S { w: &mut k, n: 0 }); m.with_lock(|t| { t.n = 3 }); m.with_lock(|t| *t.w +% t.n) }
+-- run weir run lock-field.weir
+-- out
+outcome: value 7
+trace: 
+-- file lock-handler.weir
+effect Count { fn tick(); fn read() -> Int; }
+handler Shared(m: &Mutex<Int>): shared for Count with Lock { fn tick() { self.m.with_lock(|n| { *n = *n +% 1 }) } fn read() { self.m.with_lock(|n| *n) } }
+fn main() -> Int with Lock { let m = mutex(0); with Shared(&m) { tick(); tick(); read() } }
+-- run weir run lock-handler.weir
+-- out
+outcome: value 2
+trace: 
+-- file lock-lent.weir
+fn main() -> Int with Lock { let n = 0; { let m = mutex(&mut n); m.with_lock(|p| { **p = 5 }); m.with_lock(|p| { **p = **p +% 1 }) }; n }
+-- run weir run lock-lent.weir
+-- out
+outcome: value 6
+trace: 
+-- file lock-lentfn.weir
+fn add(m: &Mutex<&mut Int>, k: Int) with Lock { m.with_lock(|p| { **p = **p +% k }) }
+fn main() -> Int with Lock { let n = 0; { let m = mutex(&mut n); add(&m, 2); add(&m, 3) }; n }
+-- run weir run lock-lentfn.weir
+-- out
+outcome: value 5
+trace: 
+-- file lock-lentother.weir
+struct S { w: &mut Int, tag: &Int }
+fn main() -> Int with Lock { let n = 0; let k = 7; let t = &k; { let m = mutex(S { w: &mut n, tag: &k }); m.with_lock(|s| { *s.w = *s.tag }) }; n +% *t }
+-- run weir run lock-lentother.weir
+-- out
+outcome: value 14
+trace: 
+-- file lock-log.weir
+use std::buf::{Buf};
+struct Log { out: &mut Buf<Int> }
+fn put(l: &Mutex<Log>, n: Int) with Alloc, Lock { l.with_lock(|t| t.out.push(n)) }
+fn main() -> Int with Alloc, Free, Lock { let b: Buf<Int> = Buf::new(); { let l = mutex(Log { out: &mut b }); put(&l, 1); put(&l, 2) }; b.len().wrap::<Int>() }
+-- run weir run lock-log.weir
+-- out
+outcome: value 2
+trace: 
+-- file lock-rc.weir
+fn main() -> Int with Alloc, Free, Lock { let m = rc(mutex(1)); let n = rc_clone(&m); n.with_lock(|k| { *k = 5 }); m.with_lock(|k| *k) }
+-- run weir run lock-rc.weir
+-- out
+outcome: value 5
+trace: 
+-- file lock-two.weir
+fn main() -> Int with Lock { let a = mutex(1); let b = mutex(2); let x = a.with_lock(|n| *n); b.with_lock(|n| { *n = *n +% x }); b.with_lock(|n| *n) }
+-- run weir run lock-two.weir
+-- out
+outcome: value 3
+trace: 

@@ -106,6 +106,11 @@ pub(super) enum LocalKind {
     /// its region: it depends on the received value and, where that may be emptied, on its
     /// variant, and takes no store (R-Escape clause 15, `Checker::receive_homes`).
     Home,
+    /// The borrow a parameter is, in a function whose result a type parameter types: in the
+    /// origins of the parameter and of every borrow made through it, and of no value read out
+    /// of what it points to (`Checker::past_borrow`), so the result says which of the two it
+    /// holds (R-Store clause 19). No storage.
+    Lent,
 }
 
 impl LocalKind {
@@ -334,6 +339,7 @@ impl LocalInfo {
             LocalKind::Shared => "non-unique storage".to_string(),
             LocalKind::Holder => format!("the payload of `{}`", self.name),
             LocalKind::Home => format!("the home in `{}`", self.name),
+            LocalKind::Lent => format!("the borrow `{}`", self.name),
             LocalKind::Pending | LocalKind::Child => format!("<{}>", self.name),
             LocalKind::Referent => format!("*{}", self.name),
             LocalKind::SelfField { .. } => format!("self.{}", self.name),
@@ -2396,7 +2402,8 @@ impl Ctx {
     /// Whether node `o` is a loan or a loan's dead generation: no storage, which no check of
     /// what a value may borrow counts (an ended loan is reported where it is used).
     pub(super) fn loan_marker(&self, o: usize) -> bool {
-        self.locals[o].kind == LocalKind::Loan || self.ended_loan(o).is_some()
+        matches!(self.locals[o].kind, LocalKind::Loan | LocalKind::Lent)
+            || self.ended_loan(o).is_some()
     }
 
     /// The loan `o` is the dead generation of, if it is one.
@@ -3897,6 +3904,7 @@ impl LocalInfo {
             | LocalKind::Shared
             | LocalKind::Holder
             | LocalKind::Home
+            | LocalKind::Lent
             | LocalKind::Loan => return Vec::new(),
         };
         (self.decl.into_iter())

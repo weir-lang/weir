@@ -1,0 +1,93 @@
+# An ordinary program is accepted: lexers and parsers that hold their input and their output.
+# Each runs clean under the monitors; one that is refused is a fault of the checker's, not of the case.
+-- file parser.weir
+use std::buf::{Buf};
+struct P { src: &[u8], at: &mut usize, errs: &mut Buf<usize> }
+fn peek(p: &P) -> u8 { let i = *p.at; if i < p.src.len() { p.src[i] } else { 0 } }
+fn bump(p: &mut P) { *p.at = *p.at +% 1 }
+fn num(p: &mut P) -> Int with Alloc { let n = 0; if peek(p) == 0 { let a = *p.at; p.errs.push(a) }; while peek(p) >= 48 && peek(p) <= 57 { n = n *% 10 +% 1; bump(p) }; n }
+fn sum(p: &mut P) -> Int with Alloc { let a = num(p); while peek(p) == 43 { bump(p); a = a +% num(p) }; a }
+fn main() -> Int with Alloc { let at = 0; let e = Buf::new(); let r = sum(&mut P { src: b"12+3+4", at: &mut at, errs: &mut e }); r +% 1 }
+-- run weir run parser.weir
+-- out
+outcome: value 14
+trace: 
+-- file tokens.weir
+use std::buf::{Buf};
+struct Lx { src: &[u8], at: usize, out: &mut Buf<usize> }
+fn skip(l: &mut Lx) { while l.at < l.src.len() && l.src[l.at] == 32 { l.at = l.at +% 1 } }
+fn word(l: &mut Lx) with Alloc { let from = l.at; while l.at < l.src.len() && l.src[l.at] != 32 { l.at = l.at +% 1 }; if from < l.at { l.out.push(from) } }
+fn main() -> usize with Alloc { let o = Buf::new(); { let l = Lx { src: b"ab cd e", at: 0, out: &mut o }; for _i in 0..4 { skip(&mut l); word(&mut l) } }; o.len() }
+-- run weir run tokens.weir
+-- out
+outcome: value 3
+trace: 
+-- file lexer-prev-out.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Tk: copy { text: &[u8], line: usize }
+struct Lx { src: &[u8], out: &mut Buf<usize>, cur: Tk, prev: Tk }
+impl Lx { fn bump(&mut self) with Alloc { self.prev = self.cur; self.cur = Tk { text: self.src, line: 2 }; self.out.push(self.prev.text.len()) } fn all(&mut self) with Alloc { self.bump(); self.bump(); self.bump() } }
+fn main() with Alloc, Stdout { let o = Buf::new(); let t = Tk { text: b"", line: 0 }; let l = Lx { src: b"ab c", out: &mut o, cur: t, prev: t }; l.all(); l.bump(); l.out.push(l.cur.line); println(f"{l.prev.text.len()} {o.len()}") }
+-- run weir run lexer-prev-out.weir
+-- out
+4 5
+outcome: value ()
+trace: 
+-- file lexer-prev.weir
+use std::string::{println};
+struct Tk: copy { text: &[u8], line: usize }
+struct Lx { src: &[u8], pos: usize, cur: Tk, prev: Tk }
+impl Lx { fn bump(&mut self) with Panic { self.prev = self.cur; let s = self.pos; self.pos = self.src.len(); self.cur = Tk { text: &self.src[s..], line: 2 } } }
+fn main() with Panic, Stdout { let t = Tk { text: b"", line: 0 }; let l = Lx { src: b"ab c", pos: 1, cur: t, prev: t }; l.bump(); l.bump(); println(f"{l.prev.text.len()} {l.cur.line}") }
+-- run weir run lexer-prev.weir
+-- out
+3 2
+outcome: value ()
+trace: 
+-- file parser-two-out.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Ps { toks: &[Int], cur: Option<&Int>, prev: Option<&Int>, errs: &mut Buf<Int>, i: usize }
+impl Ps { fn adv(&mut self) { self.prev = self.cur; self.cur = self.toks.get(self.i); self.i = self.i +% 1 } fn err(&mut self) with Alloc { match self.prev { Some(p) => self.errs.push(*p), None => () } } }
+fn main() with Alloc, Panic, Stdout { let e = Buf::new(); let ts = Buf::from_slice(&[1, 2, 3]); let p = Ps { toks: &ts[..], cur: None, prev: None, errs: &mut e, i: 0 }; p.adv(); p.adv(); p.err(); p.adv(); p.err(); println(f"{e.len()} {ts.len()}") }
+-- run weir run parser-two-out.weir
+-- out
+2 3
+outcome: value ()
+trace: 
+-- file lexer-shared-input.weir
+use std::string::{println};
+struct Input { pos: usize, line: usize }
+struct Lx { src: &[u8], at: &mut Input }
+fn bump(l: &mut Lx) -> Option<u8> with Panic { if l.at.pos < l.src.len() { let c = l.src[l.at.pos]; l.at.pos += 1; Some(c) } else { None } }
+fn word(l: &mut Lx) -> usize with Panic { let n = 0; while let Some(c) = bump(l) { if c == b' ' { break }; n += 1 }; n }
+fn main() with Panic, Stdout { let i = Input { pos: 0, line: 1 }; let l = Lx { src: b"ab cde", at: &mut i }; let a = word(&mut l); let b = word(&mut l); println(f"{a} {b} {i.pos} {i.line}") }
+-- run weir run lexer-shared-input.weir
+-- out
+2 3 6 1
+outcome: value ()
+trace: 
+-- file parser-current-token.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Tk: copy { text: &[u8], line: usize }
+struct P { toks: &[Tk], pos: usize, cur: Option<Tk>, out: &mut Buf<usize> }
+impl P { fn adv(&mut self) { self.cur = self.toks.get(self.pos).copied(); self.pos = self.pos +% 1 } fn go(&mut self) with Alloc, Panic { self.adv(); while let Some(t) = self.cur { self.out.push(t.text.len() + t.line); self.adv() } } }
+fn main() with Alloc, Panic, Stdout { let o = Buf::new(); let ts = [Tk { text: b"a", line: 1 }, Tk { text: b"bcd", line: 2 }]; let p = P { toks: &ts, pos: 0, cur: None, out: &mut o }; p.go(); println(f"{o[0]} {o[1]}") }
+-- run weir run parser-current-token.weir
+-- out
+2 5
+outcome: value ()
+trace: 
+-- file parser-two-muts.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct P { toks: &[Int], pos: usize, errs: &mut Buf<Int>, out: &mut Buf<Int> }
+impl P { fn peek(&self) -> Option<Int> { self.toks.get(self.pos).copied() } fn item(&mut self) with Alloc, Panic { match self.peek() { Some(t) if t > 0 => { self.out.push(t); self.pos += 1 }, Some(t) => { self.errs.push(t); self.pos += 1 }, None => () } } fn all(&mut self) with Alloc, Panic { while self.pos < self.toks.len() { self.item() } } }
+fn main() with Alloc, Panic, Stdout { let e = Buf::new(); let o = Buf::new(); let p = P { toks: &[1, -2, 3], pos: 0, errs: &mut e, out: &mut o }; p.all(); println(f"{e.len()} {o.len()}") }
+-- run weir run parser-two-muts.weir
+-- out
+1 2
+outcome: value ()
+trace: 

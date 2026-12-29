@@ -33,6 +33,7 @@ pub(in crate::check) enum Query {
     MayWriteHeld,
     MayWriteFrozen,
     MayWriteUntold,
+    HoldsParam,
     HoldsElements,
     DropRow,
     Opaque,
@@ -2161,6 +2162,43 @@ impl<'p> Index<'p> {
             | Ty::Fn(_)
             | Ty::Dyn(..)
             | Ty::Param(_) => false,
+        }
+    }
+    /// Whether storage of type `ty` may itself hold a value of a type parameter: behind no
+    /// borrow, though past a box, a handle or a raw pointer, and in what no type shows.
+    pub(in crate::check) fn holds_param(&self, ty: &Ty) -> bool {
+        self.asked_bool(Query::HoldsParam, ty, TParams::NONE, Self::holds_param_in)
+    }
+    fn holds_param_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        match ty {
+            plain_ty!()
+            | Ty::Fd
+            | Ty::Group
+            | Ty::Mem(_)
+            | Ty::Atomic(_)
+            | Ty::NewQueue
+            | Ty::NewSlots
+            | Ty::Borrow(..) => false,
+            Ty::Param(_)
+            | Ty::Answer(_)
+            | Ty::Fn(..)
+            | Ty::Dyn(..)
+            | Ty::Cont(..)
+            | Ty::Queue(..)
+            | Ty::Slots(..)
+            | Ty::Owner(..) => true,
+            Ty::Ptr(_, t)
+            | Ty::Slice(t)
+            | Ty::RRef(_, t)
+            | Ty::Rc(_, _, t)
+            | Ty::Gen(_, t)
+            | Ty::Boxed(_, t)
+            | Ty::Mutex(t)
+            | Ty::Array(_, t) => self.holds_param_in(t, tps, seen),
+            Ty::Named(n, ..) if self.declares(n) => {
+                self.named_any(Query::HoldsParam, ty, tps, seen, Self::holds_param_in)
+            }
+            Ty::Named(..) => true,
         }
     }
     /// Whether code handed a value of `ty` may write storage a field term reads through a

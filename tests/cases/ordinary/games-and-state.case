@@ -1,0 +1,160 @@
+# An ordinary program is accepted: a game's loop, undo, stacks of frames, visitors.
+# Each runs clean under the monitors; one that is refused is a fault of the checker's, not of the case.
+-- file game.weir
+use std::buf::{Buf};
+struct World { hp: Buf<Int>, tick: Int }
+struct Ctx { w: &mut World, log: &mut Buf<Int>, cfg: &Int }
+fn hurt(c: &mut Ctx, i: usize) with Alloc { if i < c.w.hp.len() { c.w.hp[i] = c.w.hp[i] -% *c.cfg; let v = c.w.hp[i]; c.log.push(v) } }
+fn step(c: &mut Ctx) with Alloc { let n = c.w.hp.len(); for i in 0..n { hurt(c, i) }; c.w.tick = c.w.tick +% 1 }
+fn main() -> Int with Alloc { let w = World { hp: Buf::from_slice(&[5, 6]), tick: 0 }; let log = Buf::new(); let cfg = 2; { let c = Ctx { w: &mut w, log: &mut log, cfg: &cfg }; step(&mut c); step(&mut c) }; w.tick +% cfg }
+-- run weir run game.weir
+-- out
+outcome: value 4
+trace: 
+-- file undo.weir
+use std::buf::{Buf};
+struct Ed { text: &mut Buf<u8>, undo: &mut Buf<u8> }
+fn del(e: &mut Ed) { let _c = e.text.pop(); }
+fn typ(e: &mut Ed, c: u8) with Alloc { e.text.push(c); e.undo.push(c) }
+fn main() -> usize with Alloc { let t = Buf::new(); let u = Buf::new(); { let e = Ed { text: &mut t, undo: &mut u }; typ(&mut e, 1); typ(&mut e, 2); del(&mut e) }; t.len() +% u.len() }
+-- run weir run undo.weir
+-- out
+outcome: value 3
+trace: 
+-- file visitor-val.weir
+trait Visit { fn on(self, x: &Int) -> Self; fn end(self); }
+struct Sum { s: &mut Int, k: &Int }
+impl Visit for Sum { fn on(self, x: &Int) -> Sum { *self.s = *self.s +% *x *% *self.k; self } fn end(self) { *self.s = *self.s +% 1 } }
+fn walk<V: Visit>(v: V) { let w = v.on(&1); w.end() }
+fn main() -> Int { let s = 0; let k = 2; walk(Sum { s: &mut s, k: &k }); s +% k }
+-- run weir run visitor-val.weir
+-- out
+outcome: value 5
+trace: 
+-- file visitor.weir
+trait Visit { fn on(&mut self, x: &Int); }
+struct Sum { s: &mut Int, k: &Int }
+impl Visit for Sum { fn on(&mut self, x: &Int) { *self.s = *self.s +% *x *% *self.k } }
+fn walk<V: Visit>(xs: &[Int], v: &mut V) { for x in xs { v.on(x) } }
+fn main() -> Int { let s = 0; let k = 2; let a = [1, 2, 3]; { let v = Sum { s: &mut s, k: &k }; walk(&a[..], &mut v) }; s +% k }
+-- run weir run visitor.weir
+-- out
+outcome: value 14
+trace: 
+-- file arena-current.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Nd { v: Int, kids: Buf<usize> }
+struct Ar { ns: &mut Buf<Nd>, cur: usize }
+impl Ar { fn add(&mut self, v: Int) -> usize with Alloc, Panic { let i = self.ns.len(); self.ns.push(Nd { v, kids: Buf::new() }); self.ns[self.cur].kids.push(i); i } }
+fn main() with Alloc, Panic, Stdout { let ns = Buf::new(); ns.push(Nd { v: 0, kids: Buf::new() }); let a = Ar { ns: &mut ns, cur: 0 }; let i = a.add(1); a.cur = i; a.add(2); println(f"{ns[0].kids.len()} {ns[1].v}") }
+-- run weir run arena-current.weir
+-- out
+1 1
+outcome: value ()
+trace: 
+-- file copy-out-fields.weir
+use std::string::{println};
+struct Slot { out: &mut &[u8], from: &[u8] }
+fn fill(s: Slot) { *s.out = s.from }
+fn main() with Stdout { let r: &[u8] = b""; fill(Slot { out: &mut r, from: b"abc" }); println(f"{r.len()}") }
+-- run weir run copy-out-fields.weir
+-- out
+3
+outcome: value ()
+trace: 
+-- file game-loop.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Ent { x: Int, hp: Int }
+struct World { es: Buf<Ent>, tick: Int }
+struct Ctx { w: &mut World, log: &mut Buf<Int>, name: &[u8] }
+fn upd(c: &mut Ctx) with Alloc, Panic { for e in &mut c.w.es { e.x += 1; if e.x > 2 { c.log.push(e.x) } }; c.w.tick += 1 }
+fn main() with Alloc, Panic, Stdout { let w = World { es: Buf::new(), tick: 0 }; w.es.push(Ent { x: 0, hp: 1 }); let l = Buf::new(); let c = Ctx { w: &mut w, log: &mut l, name: b"g" }; for _i in 0..4 { upd(&mut c) }; println(f"{l.len()} {w.tick} {w.es[0].hp}") }
+-- run weir run game-loop.weir
+-- out
+2 4 1
+outcome: value ()
+trace: 
+-- file split-fields-struct.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Pair { a: Buf<Int>, b: Buf<Int> }
+struct Own { p: &mut Pair }
+struct Hs { a: &mut Buf<Int>, b: &Buf<Int> }
+impl Own { fn view(&mut self) -> Hs { Hs { a: &mut self.p.a, b: &self.p.b } } }
+fn main() with Alloc, Panic, Stdout { let p = Pair { a: Buf::new(), b: Buf::from_slice(&[1, 2]) }; let o = Own { p: &mut p }; let h = o.view(); for x in h.b { h.a.push(*x) }; println(f"{p.a.len()}") }
+-- run weir run split-fields-struct.weir
+-- out
+2
+outcome: value ()
+trace: 
+-- file stack-frames-top.weir
+use std::string::{println};
+struct Fr { ip: usize, n: Int }
+struct Vm { top: &mut Fr, code: &[Int] }
+fn step(v: &mut Vm) with Panic { v.top.n += v.code[v.top.ip]; v.top.ip += 1 }
+fn main() with Panic, Stdout { let a = Fr { ip: 0, n: 0 }; let b = Fr { ip: 0, n: 0 }; let v = Vm { top: &mut a, code: &[5, 6] }; step(&mut v); v.top = &mut b; step(&mut v); println(f"{a.n} {b.n}") }
+-- run weir run stack-frames-top.weir
+-- out
+5 5
+outcome: value ()
+trace: 
+-- file stack-frames.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Fr { ip: usize, regs: Buf<Int> }
+struct Vm { fr: &mut Buf<Fr>, code: &[Int] }
+impl Vm { fn step(&mut self) with Alloc, Panic { let n = self.fr.len(); let f = &mut self.fr[n - 1]; f.regs.push(self.code[f.ip]); f.ip += 1 } }
+fn main() with Alloc, Panic, Stdout { let fr = Buf::new(); fr.push(Fr { ip: 0, regs: Buf::new() }); let v = Vm { fr: &mut fr, code: &[5, 6] }; v.step(); v.step(); println(f"{fr[0].regs[1]}") }
+-- run weir run stack-frames.weir
+-- out
+6
+outcome: value ()
+trace: 
+-- file undo-2.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Doc { t: Buf<Int> }
+struct Un { doc: &mut Doc, log: Buf<Int> }
+impl Un { fn set(&mut self, i: usize, v: Int) with Alloc, Panic { self.log.push(self.doc.t[i]); self.doc.t[i] = v } fn undo(&mut self, i: usize) with Panic { match self.log.pop() { Some(v) => { self.doc.t[i] = v }, None => () } } }
+fn main() with Alloc, Panic, Stdout { let d = Doc { t: Buf::from_slice(&[1, 2]) }; let u = Un { doc: &mut d, log: Buf::new() }; u.set(0, 5); u.set(0, 6); u.undo(0); println(f"{d.t[0]}") }
+-- run weir run undo-2.weir
+-- out
+5
+outcome: value ()
+trace: 
+-- file visitor-swap-scope.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Sc { name: Int }
+struct Cx { sc: &Sc, out: &mut Buf<Int> }
+fn walk(c: &mut Cx, a: &Sc) with Alloc { let old = c.sc; c.sc = a; c.out.push(c.sc.name); c.sc = old }
+fn main() with Alloc, Stdout { let o = Buf::new(); let r = Sc { name: 0 }; let q = Sc { name: 4 }; let c = Cx { sc: &r, out: &mut o }; walk(&mut c, &q); walk(&mut c, &q); println(f"{o.len()}") }
+-- run weir run visitor-swap-scope.weir
+-- out
+2
+outcome: value ()
+trace: 
+-- file state-machine.weir
+use std::buf::{Buf};
+use std::string::{println};
+enum St: copy { Start, In(&[u8]), Done }
+struct Mc { st: St, src: &[u8], out: &mut Buf<usize> }
+fn run(m: &mut Mc) with Alloc { loop { match m.st { Start => { m.st = In(m.src) }, In(s) => { m.out.push(s.len()); m.st = Done }, Done => return } } }
+fn main() with Alloc, Panic, Stdout { let o = Buf::new(); let m = Mc { st: Start, src: b"abc", out: &mut o }; run(&mut m); println(f"{o[0]}") }
+-- run weir run state-machine.weir
+-- out
+3
+outcome: value ()
+trace: 
+-- file undo-view.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Un { doc: &mut Buf<Int>, log: Buf<(usize, Int)>, top: Option<&(usize, Int)> }
+fn main() with Alloc, Panic, Stdout { let d = Buf::from_slice(&[1, 2]); let u = Un { doc: &mut d, log: Buf::new(), top: None }; u.log.push((0, 1)); u.top = Some(&u.log[0]); println(f"{u.top.unwrap().0} {u.doc.len()}") }
+-- run weir run undo-view.weir
+-- out
+0 2
+outcome: value ()
+trace: 
