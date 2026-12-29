@@ -20,6 +20,7 @@ use check::types::{DataId, Inst, ParamId, Ty, TyId, UNIT};
 use elab::name::{Name};
 use table::{count, rows};
 use check::told::{DeriveTells, Tells, Words, steps};
+use check::unowned;
 use std::string::{Display, Fmt, append_fmt, put_utf8_lossy};
 
 // A write through parameter `param`: of the place at `path` in what it points to or, where `behind`,
@@ -98,6 +99,9 @@ pub enum Parts: forget copy {
     // Within what each part of it leads to, not between them.
     Each,
 }
+
+// What `Did::gains` says, of itself, where `unsafe` code may have made a borrow that nothing follows.
+pub const UNSEEN: u32 = 0xFFFF_FFFB;
 
 // What `Did::gains` says that the result comes to borrow of (clause 19).
 pub const ANSWER: u32 = 0xFFFF_FFFE;
@@ -290,8 +294,11 @@ fn may_hand(cx: &mut Cx, i: usize, t: TyId, j: usize) -> Bool with Alloc, Panic 
 // given a borrow.
 fn is_result_told(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
     let f = cx.prog.fun(f);
+    let i = Inst::new();
+    for &p in &unowned::params(cx, f.ret) { i.types.push((p, UNIT)) };
+    let bare = cx.types.at(f.ret, &i);
     cx.borrows(f.ret)
-        && !holds::has_borrow(cx, f.ret)
+        && !cx.borrows(bare)
         && rows(&cx.prog.params, f.params).iter().any(|p| cx.ty(p.ty) is Ty::Borrow(_, _))
 }
 
@@ -312,15 +319,15 @@ pub fn stores(cx: &mut Cx, f: FnId, of: Stored, out: &mut Buf<u8>) with Alloc, P
         if cx.ty(t) is Ty::Fn(_) || !is_told(cx, t) { continue };
         let line: Buf<u8> = Buf::new();
         append_fmt(&mut line, f"{STORES_IN}{Bytes_(shown(cx, ps[i].name))}: ");
-        let some = if d.plain.contains(&count(i)) {
-            let from: Buf<usize> = Buf::new();
-            for j in 0..ps.len() {
-                if d.gains.contains(&(count(i), count(j))) && may_hand(cx, i, ps[j].ty, j) { from.push(j) }
-            };
-            listed(cx, &ps, |j| from.contains(&j), &mut line)
-        } else {
+        let some = if d.gains.contains(&(UNSEEN, UNSEEN)) {
             line.extend_from_slice(EVERYTHING);
             true
+        } else {
+            let from: Buf<usize> = Buf::new();
+            for j in 0..ps.len() {
+                if does_gain(cx, f, &d, i, j) && may_hand(cx, i, ps[j].ty, j) { from.push(j) }
+            };
+            listed(cx, &ps, |j| from.contains(&j), &mut line)
         };
         if !some { continue };
         out.extend_from_slice(&line);
@@ -380,18 +387,30 @@ fn told(cx: &mut Cx, f: FnId) -> Buf<(u32, u32)> with Alloc, Panic {
     out
 }
 
+// The same by `d`, what the body of `f` does. Of what lies past a lock or a handle, or in a value that other
+// code sees, no summary says what is stored there: anything handed.
+fn does_gain(cx: &mut Cx, f: FnId, d: &Did, to: usize, from: usize) -> Bool with Alloc, Panic {
+    if d.gains.contains(&(UNSEEN, UNSEEN)) || d.gains.contains(&(count(to), count(from))) {
+        return true
+    };
+    let t = rows(&cx.prog.params, cx.prog.fun(f).params)[to].ty;
+    if into::is_plain(cx, t) { return false };
+    if to != from { return true };
+    let blind = blind(cx, f);
+    if unowned::params(cx, t).iter().any(|p| !blind.contains(p)) { return true };
+    !holds::positions(cx, t).list.iter().all(|p| p.kind is holds::Kind::Mut && p.handle.is_none())
+}
+
 // Whether what argument `to` of a call of `f` points to may come to borrow what argument `from` hands: where
 // the body was gone over, as it leaves that.
 pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, Panic {
     let of = cx.prog.fun(f);
     if of.foreign.is_some() || of.params.count() <= to { return true };
-    if let Some(d) = cx.feet.did(f) {
-        let (to, from) = (count(to), count(from));
-        return !d.plain.contains(&to) || d.gains.contains(&(to, from))
-    };
-    if of.entry.is_some() { return told(cx, f).contains(&(count(to), count(from))) };
+    if let Some(d) = cx.feet.did(f).map(|d| d.clone()) { return does_gain(cx, f, &d, to, from) };
     let t = rows(&cx.prog.params, of.params)[to].ty;
-    !into::is_plain(cx, t)
+    if of.entry.is_none() { return !into::is_plain(cx, t) };
+    // Of a parameter that no line is ever about, anything.
+    !is_told(cx, t) || told(cx, f).contains(&(count(to), count(from)))
 }
 
 // Whether code that is given argument `i` of a call of `f` may store what one part of it leads to where
@@ -399,9 +418,8 @@ pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc
 pub fn stores_within(cx: &mut Cx, f: FnId, i: usize) -> Bool with Alloc, Panic {
     let of = cx.prog.fun(f);
     if of.foreign.is_some() { return true };
-    let g = (count(i), count(i));
-    if let Some(d) = cx.feet.did(f) { return d.gains.contains(&g) };
-    of.entry.is_some() && told(cx, f).contains(&g)
+    if let Some(d) = cx.feet.did(f).map(|d| d.clone()) { return does_gain(cx, f, &d, i, i) };
+    of.entry.is_some() && may_gain(cx, f, i, i)
 }
 
 // Where code that stores within an argument may store so in one of type `t`: where it has parts to store

@@ -25,7 +25,18 @@ use check::into;
 use check::into::{Pointing};
 use check::kind::{Owns};
 use check::feet::{Parts};
-use check::lent::{Run, all, is_within, is_within_each, kept, lands, naming, past_handle, used};
+use check::lent::{
+    Run,
+    all,
+    is_past,
+    is_within,
+    is_within_each,
+    kept,
+    lands,
+    naming,
+    past_handle,
+    used,
+};
 use check::loan;
 use check::meets::{FINALLY, Whose};
 use check::gain;
@@ -35,6 +46,7 @@ use check::origin;
 use check::origin::{Callee, Called, InstId, NONE, ValId, installed_at, number};
 use check::path::{SELF, is_inline};
 use check::report::{Checking, Rule};
+use check::row::{Unit_};
 use check::say_loan;
 use check::say_loan::{Who};
 use check::shape;
@@ -1182,7 +1194,10 @@ fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with A
         for d in &r.u.reach(&a.of) {
             let t = r.u.stood(cx, d);
             let is_unseen = r.u.is_opaque(cx, d) || t.is_some_and(|t| positions(cx, t).opaque);
-            if is_unseen { is_within_each(cx, r, d) }
+            if !is_unseen { continue };
+            // A function's own summary says of a value that other code sees by its type (`feet::does_gain`).
+            if !(cx.here.is is Unit_::Fn(_)) { is_within_each(cx, r, d) };
+            if !(c.what is Callee::Fn(_)) { is_past(cx, r, d) }
         }
     };
     if parts is Parts::All { return stores_in_one(cx, r, a) };
@@ -1259,8 +1274,9 @@ fn stores_between(
         if !r.u.is_storage(d) { continue };
         let t = r.u.stood(cx, d);
         if t.is_some_and(|t| !cx.borrows(t)) { continue };
+        let is_seen = !t.is_some_and(|t| positions(cx, t).opaque);
         // Such a store is this code's own too, though it does not gain what it holds already.
-        is_within(cx, r, d);
+        if is_seen || direct || !(cx.here.is is Unit_::Fn(_)) { is_within(cx, r, d) };
         stray::stores(cx, r, d);
         let held = r.u.live(d);
         let had = r.u.above(&held);
@@ -1268,6 +1284,8 @@ fn stores_between(
         for o in reach {
             if o == d || own.contains(o) || held.contains(o) || had.contains(o) { continue };
             if let What::Shape(k) = r.u.web.what(o) && own.contains(Dep(k)) { continue };
+            // Nor does storage that it was reached by.
+            if r.u.is_storage(o) && r.u.reach(&only(o)).contains(d) { continue };
             if let Some(l) = r.u.loan(o) {
                 if direct && excl::meets(&l.at.base, own) { continue };
                 // None moves into storage the `&mut` that reaches it.
@@ -1276,6 +1294,8 @@ fn stores_between(
             };
             hs.push(Held { of: o, end: LIVE })
         };
+        // One stand-in may be both parts of what drop glue ends.
+        if t.is_some() && is_seen || !hs.is_empty() { is_past(cx, r, d) };
         lands(cx, r, &only(d), t, &hs)
     }
 }
