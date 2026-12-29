@@ -7,13 +7,17 @@ use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
 use ast::{Mutability};
 use check::canon::{mentions};
-use check::cx::{Cx};
+use check::cx::{Cx, OfCaps};
+use check::deferred;
+use check::footprint::{Write};
 use check::decl::{FnId};
 use check::entry::{ELEMENTS};
 use check::excl::{At};
 use check::into;
 use check::types::{Inst, ParamId, Ty, TyId, UNIT};
 use table::{count, rows};
+use check::told::{DeriveTells, Tells, Words, steps};
+use std::string::{Display, Fmt, append_fmt, put_utf8_lossy};
 
 // A write through parameter `param`: of the place at `path` in what it points to or, where `behind`,
 // of what the `&mut`s held there lead to.
@@ -32,6 +36,15 @@ impl Wrote {
 }
 
 impl Clone for Wrote = DeriveClone;
+
+impl Tells for Wrote {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        let Wrote { param, path, behind, one } = self;
+        (param, behind, one).tells(cx);
+        steps(path, cx)
+    }
+}
+
 impl Eq for Wrote = DeriveEq;
 
 // What a function does through its parameters.
@@ -49,6 +62,7 @@ pub struct Did {
 }
 
 impl Clone for Did = DeriveClone;
+impl Tells for Did = DeriveTells;
 
 pub struct Feet {
     by: HashMap<u32, Did>,
@@ -188,11 +202,12 @@ fn is_unknown(cx: &Cx, t: TyId) -> Bool with Panic {
 // the body was gone over, as it leaves that.
 pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, Panic {
     let of = cx.prog.fun(f);
-    if of.entry.is_some() || of.foreign.is_some() || of.params.count() <= to { return true };
+    if of.foreign.is_some() || of.params.count() <= to { return true };
     if let Some(d) = cx.feet.did(f) {
         let (to, from) = (count(to), count(from));
         return !d.plain.contains(&to) || d.gains.contains(&(to, from))
     };
+    if of.entry.is_some() { return true };
     let t = rows(&cx.prog.params, of.params)[to].ty;
     !into::is_plain(cx, t)
 }
@@ -221,6 +236,174 @@ pub fn assigned(cx: &Cx, f: FnId) -> Did with Alloc, Panic {
         if !out.shapes.contains(&w.param) { out.shapes.push(w.param) }
     };
     out
+}
+
+// What starts the line by which a program that was accepted has what one of its functions does: no `.iface`
+// has it.
+const GOES: &[u8] = b"goes over ";
+
+// What starts that of what its result may have of its capabilities, and what its tasks may hold.
+const LENDS: &[u8] = b"lends of its own ";
+const TASKS: &[u8] = b"tasks hold ";
+// What starts one for each of its assignments.
+const SETS: &[u8] = b"assigns ";
+
+// Adds to `out` the lines by which `heard` knows of `g` what a check that goes over its code does.
+pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
+    if let Some(d) = cx.feet.did(g) { goes(cx, d, out) };
+    if let Some((_, OfCaps { states, insts })) = cx.lent.iter().find(|x| x.0 == g) {
+        out.extend_from_slice(LENDS);
+        append_fmt(out, f"{states},{insts}\n")
+    };
+    let tasks = deferred::found(cx, g);
+    if !tasks.is_empty() {
+        out.extend_from_slice(TASKS);
+        for t in &tasks { deferred::says(*t, out) };
+        out.push(b'\n')
+    };
+    for w in rows(&cx.prog.writes, cx.prog.fun(g).writes) {
+        let Write { param, field, whole, shape, at } = *w;
+        out.extend_from_slice(SETS);
+        append_fmt(out, f"{param} {whole} {shape} ");
+        if let Some(i) = at { append_fmt(out, &i) };
+        out.push(b' ');
+        if let Some(n) = field { out.extend_from_slice(cx.names.text(n)) } else { out.push(b'*') };
+        out.push(b'\n')
+    }
+}
+
+// The assignments that `lines` have, where they were said so.
+pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Option<Buf<Write>> with Alloc, Panic {
+    if !lines.lines().any(|l| l.starts_with(GOES)) { return None };
+    let out: Buf<Write> = Buf::new();
+    for l in lines.lines() {
+        let l = l.strip_prefix(SETS) ?? continue;
+        let parts: Buf<&[u8]> = l.split_str(b" ").collect();
+        let [param, whole, shape, at, field] = &parts[..] else { continue };
+        out.push(Write {
+            param: number(*param) ?? continue,
+            field: if *field == b"*" { None } else { Some(cx.names.of(*field)) },
+            whole: *whole == b"true",
+            shape: *shape == b"true",
+            at: number(*at),
+        })
+    };
+    Some(out)
+}
+
+fn goes(cx: &Cx, d: &Did, out: &mut Buf<u8>) with Alloc, Panic {
+    let Did { writes, shapes, plain, gains, puts, backs } = d;
+    out.extend_from_slice(GOES);
+    for Wrote { param, path, behind, one } in writes {
+        append_fmt(out, f"{param}{if *behind { "b" } else { "" }}{if *one { "o" } else { "" }}");
+        for a in path {
+            match a {
+                Field(n) => append_fmt(out, f"/f{Bytes_(cx.names.text(*n))}"),
+                Payload(v, i) => append_fmt(out, f"/p{i},{Bytes_(cx.names.text(*v))}"),
+                Elements => out.extend_from_str("/e"),
+                Any => out.extend_from_str("/a"),
+            }
+        };
+        out.push(b' ')
+    };
+    for ps in [shapes, plain] {
+        out.push(b'|');
+        for p in ps { append_fmt(out, f"{p} ") }
+    };
+    for ps in [gains, puts, backs] {
+        out.push(b'|');
+        for (p, q) in ps { append_fmt(out, f"{p},{q} ") }
+    };
+    out.push(b'\n')
+}
+
+struct Bytes_(&[u8]): copy;
+
+impl Display for Bytes_ {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.0)
+    }
+}
+
+// What the entry of `f` says so, if it does.
+pub fn heard(cx: &mut Cx, f: FnId) with Alloc, Panic {
+    let text = Buf::from_slice(cx.prog.lines(f));
+    for l in text.lines() {
+        if let Some(l) = l.strip_prefix(GOES) {
+            if let Some(d) = did_of(cx, l) {
+                cx.feet.learns(f, d);
+            }
+        } else if let Some(l) = l.strip_prefix(LENDS) {
+            let (s, i) = l.split_once(b',') ?? continue;
+            cx.lent.push((f, OfCaps { states: wide(s) ?? continue, insts: wide(i) ?? continue }))
+        } else if let Some(l) = l.strip_prefix(TASKS) {
+            deferred::heard(cx, f, l)
+        }
+    }
+}
+
+fn did_of(cx: &mut Cx, l: &[u8]) -> Option<Did> with Alloc, Panic {
+    let parts: Buf<&[u8]> = l.split_str(b"|").collect();
+    let [writes, shapes, plain, gains, puts, backs] = &parts[..] else { return None };
+    let d = Did {
+        writes: Buf::new(),
+        shapes: numbers(*shapes)?,
+        plain: numbers(*plain)?,
+        gains: pairs(*gains)?,
+        puts: pairs(*puts)?,
+        backs: pairs(*backs)?,
+    };
+    for w in writes.split_str(b" ") {
+        if w.is_empty() { continue };
+        let steps = w.split_str(b"/");
+        let head = steps.next()?;
+        let n = head.iter().take_while(|c| **c is b'0'..=b'9').count();
+        let (behind, one) = (head[n..].contains(&b'b'), head[n..].contains(&b'o'));
+        let path: Buf<At> = Buf::new();
+        for s in steps {
+            path.push(match *s.first()? {
+                b'f' => At::Field(cx.names.of(&s[1..])),
+                b'p' => {
+                    let (i, v) = s[1..].split_once(b',')?;
+                    At::Payload(cx.names.of(v), number(i)?)
+                },
+                b'e' => At::Elements,
+                _ => At::Any,
+            })
+        };
+        d.writes.push(Wrote { param: number(&head[..n])?, path, behind, one })
+    };
+    Some(d)
+}
+
+pub fn number(b: &[u8]) -> Option<u32> with Panic {
+    u32::try_from(wide(b)?)
+}
+
+fn wide(b: &[u8]) -> Option<u64> with Panic {
+    if b.is_empty() { return None };
+    let n = 0u64;
+    for &c in b {
+        if !(c is b'0'..=b'9') { return None };
+        n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?
+    };
+    Some(n)
+}
+
+fn numbers(b: &[u8]) -> Option<Buf<u32>> with Alloc, Panic {
+    let out: Buf<u32> = Buf::new();
+    for w in b.split_str(b" ") { if !w.is_empty() { out.push(number(w)?) } };
+    Some(out)
+}
+
+fn pairs(b: &[u8]) -> Option<Buf<(u32, u32)>> with Alloc, Panic {
+    let out: Buf<(u32, u32)> = Buf::new();
+    for w in b.split_str(b" ") {
+        if w.is_empty() { continue };
+        let (p, q) = w.split_once(b',')?;
+        out.push((number(p)?, number(q)?))
+    };
+    Some(out)
 }
 
 // Reads what the entry of `f` says that it writes, if it has one.

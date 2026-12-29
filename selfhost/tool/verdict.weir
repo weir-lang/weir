@@ -32,9 +32,8 @@ use tool::exit::{Exit};
 use tool::exposed::{exposed};
 use tool::files::{Entry, Files, absolute, join, read_text, unread};
 use tool::home::{root};
-use tool::iface_check::{iface_of};
+use tool::iface_check::{iface_of, unlike};
 use tool::iface_text;
-use tool::iface_text::{is_ambient};
 use tool::request::{Target};
 use tool::runtime::{user_cache};
 use tool::said::{Said};
@@ -43,7 +42,7 @@ use tool::toolchain::{Loaded, Reads as How, Toolchain, lacks, tell, unaccepted};
 use word::{first_word, is_name};
 
 // Another once what is kept, or how it is read, is.
-const FORMAT: Str = "verdict 4";
+const FORMAT: Str = "verdict 7";
 
 // How many bytes the files of all programs take in the cache.
 const MOST: u64 = 268_435_456;
@@ -662,9 +661,15 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
         let path = join(b"/", &l.paths[i]);
         if was.place(&path).is_none() { more.push(path) }
     };
+    for i in &unlike(&l) {
+        let path = join(b"/", &l.paths[*i]);
+        if !more.contains(&path) { more.push(path) }
+    };
     if !more.is_empty() { return Some((l, None, more)) };
     if refuses(&l.found) {
-        if guessed { return other("what a copy does is not known") };
+        if guessed && l.found.iter().any(|d| d.severity == Severity::Error && !is_of_places(d)) {
+            return other("what a copy does is not known")
+        };
         // An evaluation of what other modules have, whose bodies are lowered without the copies.
         let is_lost = |d: &Diagnostic| {
             d.code == "R-Comptime" && d.text.as_bytes().starts_with(b"internal error")
@@ -713,6 +718,28 @@ fn has_main(l: &Loaded) -> Bool {
         |i| if let ast::Item::Fn(d) = i { d.name.as_bytes() == b"main" } else { false },
     )
 }
+
+// Whether `d` breaks a rule of types, names, places or numbers: no code that may never end is at fault by
+// one of those, so what was guessed of a copy (`runs_on`) has no part in it.
+fn is_of_places(d: &Diagnostic) -> Bool {
+    let code = d.code.as_bytes();
+    code.starts_with(b"W-")
+        || code.starts_with(b"S-")
+        || PLACES.iter().any(|r| r.as_bytes() == code)
+}
+
+const PLACES: [Str; 10] = [
+    "R-EnsureFact",
+    "R-EntryFact",
+    "R-Escape",
+    "R-Init",
+    "R-IntLit",
+    "R-Linear",
+    "R-Loan",
+    "R-OverflowFact",
+    "R-RegionRef",
+    "R-Store",
+];
 
 // Whether `d` may show the type of an array whose length it has by a name.
 fn is_named_length(d: &Diagnostic) -> Bool {
@@ -852,23 +879,35 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
         // What a private function does its own module alone reads here.
         let own = !e.public && e.sort is iface_text::Sort::Fn | iface_text::Sort::Const;
         if own || e.lacks.is_some() { continue };
-        let Some(m) = made[e.at.file].as_mut() else { continue };
+        let Some(m) = made[e.at.file].as_mut() else {
+            if whole && e.sort is iface_text::Sort::Fn && !e.beyond.lines.is_empty() {
+                let lines = e.lines.clone();
+                lines.extend_from_slice(&e.beyond.lines);
+                to.does(&e.name, &lines)
+            };
+            continue
+        };
         let is = e.header.clone();
         for l in e.lines.lines() {
             is.extend_from_str("\n  ");
             is.extend_from_slice(l)
         };
+        let is_entry = to.by.sum(&is);
+        // What it says besides is another where a caller may be judged otherwise.
+        is.push(b'\n');
+        is.extend_from_slice(&e.beyond.all);
         let is = to.by.sum(&is);
         // One it has no entry of is a copy that the elaborator made, and named by how many there were.
         let said = m.entries.iter().find_map(|x| if x.0 == e.name { Some(x.1) } else { None });
         let is_function = e.sort is iface_text::Sort::Fn;
         if is_function && said.is_none() || contains(&e.name, b"__row_") { continue };
-        let is_found = is_function && said != Some(is);
+        let is_found = is_function && (said != Some(is_entry) || !e.beyond.lines.is_empty());
+        let lines = if is_found { e.lines.clone() } else { Buf::new() };
+        lines.extend_from_slice(&e.beyond.lines);
         m.facts.push(Fact {
             of: to.word(&e.name),
             is,
-            ambient: e.lines.lines().any(is_ambient),
-            lines: if is_found { Some(to.word(&e.lines)) } else { None },
+            lines: if is_found { Some(to.word(&lines)) } else { None },
         })
     };
     for m in made.into_iter() { if let Some(m) = m { to.adds(m) } };
