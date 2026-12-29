@@ -224,6 +224,14 @@ fn suspending(cx: &Cx, f: &Follow, u: usize, h: HandlerId, of: Kind) -> Option<(
         };
         if !f.lets_out(cx, u, a).iter().any(|b| *b is By::Param(_)) { continue };
         es.s = true;
+        // What a callee reserves, or is given where nothing says what it performs, may drop its continuation.
+        if let Did::Call(g, given) = a.did && of is Kind::Tail {
+            let g_ = cx.prog.fun(g);
+            let blind = g_.entry.is_none() && f.unit_of(g).is_none();
+            for c in rows(&cx.prog.caps, g_.caps), &b in supplies_of(cx, given) {
+                if (blind || c.reserve) && b is By::Param(_) && f.may_drop(cx, u, b) { es.a = true }
+            }
+        };
         if first.is_none() { first = Some(a) }
     };
     if es.s { first.map(|a| (a, es)) } else { None }
@@ -415,7 +423,7 @@ fn within_row(cx: &mut Cx, f: &Follow, d: Canon, needs: &Buf<Buf<Need>>) with Ch
 }
 
 // Whether `t` is the struct of a closure's captures.
-fn is_closure(cx: &Cx, t: TyId) -> Bool with Panic {
+pub fn is_closure(cx: &Cx, t: TyId) -> Bool with Panic {
     let Ty::Named(d, _, _) = cx.ty(t) else { return false };
     cx.names.text(cx.prog.data(d).name).starts_with(b"Clo__")
 }

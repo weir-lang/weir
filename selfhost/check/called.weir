@@ -4,15 +4,13 @@
 // lent storage of the clause's or of the state: `F: Fn(&mut T) -> B`.
 use std::buf::{Buf};
 use std::string::{String};
-use ast::{Mutability};
 use check::canon::{bound_at, is_trait, mentions, required};
 use check::cx::{Cx};
 use check::decl::{EffectAt, HandlerId, Param};
 use check::handled::{is_unlent};
-use check::holds::{may_borrow};
-use check::kind::{parts_of};
 use check::report::{Checking, Rule, told};
 use check::show;
+use check::tied::{may_borrow_lent, written};
 use check::types::{EffectId, Inst, ParamId, Ty, TyId};
 use table::{List, rows};
 
@@ -46,12 +44,17 @@ pub fn lent_in_result(cx: &mut Cx, h: HandlerId, args: List<TyId>) with Checking
     }
 }
 
-fn tell(cx: &Cx, of: EffectId, by: EffectId, (to, lent): (TyId, TyId)) with Checking {
+fn tell(cx: &mut Cx, of: EffectId, by: EffectId, (to, lent): (TyId, TyId)) with Checking {
+    let cure = if cx.has_mut(to) {
+        "write through it in the closure, or in a `for` loop over what the closure is given (`for x in xs.iter_mut() { x.id = 1 }`)"
+    } else {
+        "have that answer a value that borrows nothing of it (a copy: `x.id`, `*x`), or write a `for` loop"
+    };
     tells(
         Rule::HandOut,
         cx.at,
         || told(
-            f"this `{show::effect(cx, of)}` answers a `{show::ty(cx, to)}`, which may borrow the `{show::ty(cx, lent)}` it lends its `{show::effect(cx, by)}` for one call only; have that answer a value that borrows nothing of it (a copy: `x.id`, `*x`), or write a `for` loop",
+            f"this `{show::effect(cx, of)}` answers a `{show::ty(cx, to)}`, which may borrow the `{show::ty(cx, lent)}` it lends its `{show::effect(cx, by)}` for one call only; {cure}",
         ),
     )
 }
@@ -97,42 +100,9 @@ fn met(cx: &mut Cx, c: EffectAt, ps: &Buf<ParamId>, at: &Inst, out: &Buf<TyId>) 
             written(cx, cx.types.at(ty, &sig), false, &mut lent, &mut seen);
             for &t in &lent {
                 let t = cx.types.at(t, at);
-                // What an `&mut` there leads to is lent with it.
-                let (there, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
-                there.push(t);
-                written(cx, t, true, &mut there, &mut seen);
-                for &to in out {
-                    for &u in &there { if may_borrow(cx, to, u) { return Some((to, t)) } }
-                }
+                for &to in out { if may_borrow_lent(cx, to, t) { return Some((to, t)) } }
             }
         }
     };
     None
-}
-
-// Adds what the borrows written in `t` point at, only its `&mut`s where `muts`; what a type parameter
-// stands for is not written.
-fn written(cx: &mut Cx, t: TyId, muts: Bool, out: &mut Buf<TyId>, seen: &mut Buf<TyId>) with
-    Alloc,
-    Panic,
-{
-    if seen.contains(&t) { return };
-    seen.push(t);
-    match cx.ty(t) {
-        Borrow(m, u) => {
-            if muts && m == Mutability::Shared { return };
-            out.push(u);
-            written(cx, u, muts, out, seen)
-        },
-        Boxed(_, u) | Mutex(u) | Atomic(u) | Slice(u) | Array(_, u) | Ptr(_, u) => {
-            written(cx, u, muts, out, seen)
-        },
-        Ref(_, u) | Gen(_, u) | Rc(_, _, u) => written(cx, u, muts, out, seen),
-        Named(_, _, _) => {
-            let fs: Buf<TyId> = Buf::new();
-            parts_of(&cx.prog, &mut cx.types, t, &mut fs);
-            for &f in &fs { written(cx, f, muts, out, seen) }
-        },
-        _ => (),
-    }
 }

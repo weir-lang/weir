@@ -1906,6 +1906,14 @@ impl<'p> Checker<'p> {
         }
     }
 
+    /// Whether a value of type `held` may borrow into storage of type `storage` that is lent, or
+    /// into what the `&mut`s there lead to, which is lent with it.
+    pub(super) fn may_borrow_lent(&self, held: &Ty, storage: &Ty) -> bool {
+        let mut there = vec![storage.clone()];
+        self.written_borrows(storage, true, &mut there, &mut BTreeSet::new());
+        there.iter().any(|t| self.idx.may_borrow_into(held, t))
+    }
+
     /// R-HandOut clause 10 where handler `h` is instantiated at `targs`: its clauses may
     /// hand out a value of a type parameter `b` that a capability of a bound answered, and one
     /// whose bound writes an argument as a borrow (`F: Fn(&mut T) -> B`) was lent storage of the
@@ -1967,19 +1975,23 @@ impl<'p> Checker<'p> {
                     self.written_borrows(&p.ty, false, &mut lent, &mut BTreeSet::new());
                 }
                 let hit = (lent.iter()).map(|t| t.subst_ty(&sub)).find_map(|t| {
-                    // What an `&mut` there leads to is lent with it.
-                    let mut there = vec![t.clone()];
-                    self.written_borrows(&t, true, &mut there, &mut BTreeSet::new());
-                    let into = |to: &Ty| there.iter().any(|t| self.idx.may_borrow_into(to, t));
-                    let (_, to) = out.iter().find(|(_, to)| into(to))?;
+                    let (_, to) = (out.iter()).find(|(_, to)| self.may_borrow_lent(to, &t))?;
                     Some(((*to).clone(), t))
                 });
                 let Some((to, lent)) = hit else {
                     continue;
                 };
                 let msg = format!(
-                    "this `{}` answers a `{to}`, which may borrow the `{lent}` it lends its `{e}` for one call only; have that answer a value that borrows nothing of it (a copy: `x.id`, `*x`), or write a `for` loop",
-                    h.effect
+                    "this `{}` answers a `{to}`, which may borrow the `{lent}` it lends its `{e}` for one call only; {}",
+                    h.effect,
+                    match self.has_mut_borrow(&to) {
+                        true => {
+                            "write through it in the closure, or in a `for` loop over what the closure is given (`for x in xs.iter_mut() { x.id = 1 }`)"
+                        }
+                        false => {
+                            "have that answer a value that borrows nothing of it (a copy: `x.id`, `*x`), or write a `for` loop"
+                        }
+                    }
                 );
                 self.err(Rule::HandOut, at, msg);
                 return;

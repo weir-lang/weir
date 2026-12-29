@@ -178,6 +178,8 @@ pub struct Decls<'p> {
     fns: NameMap<'p, &'p FnDecl>,
     externs: NameMap<'p, &'p ExternDecl>,
     handlers: NameMap<'p, &'p HandlerDecl>,
+    /// Per closure struct (`CLOSURE_STRUCT`), the handler whose clause is its body.
+    closures: NameMap<'p, &'p HandlerDecl>,
     consts: NameMap<'p, &'p ConstDecl>,
     /// Per trait effect, its `canon` declarations, shared with `ConstGraph`.
     canons: CanonTable<'p>,
@@ -242,6 +244,14 @@ impl<'p> Decls<'p> {
             externs: prog.externs.iter().map(|x| (x.name.as_str(), x)).collect(),
             handlers: (prog.handlers.iter().chain(&prog.canon_bounds))
                 .map(|h| (h.name.as_str(), h))
+                .collect(),
+            closures: (prog.handlers.iter())
+                .filter_map(|h| match h.effect_args.first() {
+                    Some((Ty::Named(n, ..), _)) if n.starts_with(CLOSURE_STRUCT) => {
+                        Some((n.as_str(), h))
+                    }
+                    _ => None,
+                })
                 .collect(),
             consts: prog.consts.iter().map(|c| (c.name.as_str(), c)).collect(),
             canon_heads: canon_heads(&canons),
@@ -481,6 +491,10 @@ impl<'p> Decls<'p> {
     }
     pub fn handler(&self, n: &str) -> Option<&'p HandlerDecl> {
         self.reached(n, self.handlers.get(n).copied())
+    }
+    /// The handler whose clause is the body of closure struct `n`.
+    pub fn closure_handler(&self, n: &str) -> Option<&'p HandlerDecl> {
+        self.handler(&self.closures.get(n)?.name)
     }
     /// Effect `effect`'s `link` or `model` handler (W-Root clause 7), the first declared by
     /// source position, never by item order: a second one is the one W-Root blames.

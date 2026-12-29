@@ -62,6 +62,7 @@ use elab::name::{Innermost, Name, Names};
 use place::{either, nth};
 use refuse::{Refuse};
 use table::{List, Span, count, rows};
+use check::told::{DeriveTells, Tells};
 
 pub struct LocalId(pub u32): forget copy;
 
@@ -154,6 +155,8 @@ pub struct Judged {
     pub found: Buf<Found>,
     pub shares: Buf<(usize, u32)>,
     pub askings: Buf<Asking>,
+    // The rows whose stores put nothing there (R-Loan clause 32).
+    pub refused: BitSet<usize>,
 }
 
 // What gives a capability its handler.
@@ -575,23 +578,28 @@ pub struct Used: forget copy {
 
 impl Renumber for Used = DeriveRenumber;
 
-// What a result may have of the capabilities its code is given, a bit for each: a borrow of the state of
-// one, and an owner that one backs, which borrows nothing of that.
+// What a result may have of what its code is given, a bit for each: a borrow of the state of a capability,
+// an owner that one backs, which borrows nothing of that, and a borrow of the storage behind an argument,
+// where its type shows none (R-Store clause 19).
 pub struct OfCaps: forget copy {
     pub states: u64 = 0,
     pub insts: u64 = 0,
+    pub args: u64 = 0,
 }
+
+impl Tells for OfCaps = DeriveTells;
 
 impl OfCaps {
     pub fn is_none(&self) -> Bool {
-        self.states | self.insts == 0
+        self.states | self.insts | self.args == 0
     }
 
     // Whether `o` had any that was not there.
     pub fn adds(&mut self, o: OfCaps) -> Bool {
-        let more = o.states & !self.states | o.insts & !self.insts;
+        let more = o.states & !self.states | o.insts & !self.insts | o.args & !self.args;
         self.states |= o.states;
         self.insts |= o.insts;
+        self.args |= o.args;
         more != 0
     }
 }
@@ -605,6 +613,8 @@ pub struct Cx {
     pub at: u32,
     // The place of the first type argument while those of a use are judged (`place::nth`).
     pub targs: u32,
+    // Whether what is declared is read for a run, which asks no footprint.
+    pub runs: Bool,
     // Whether every row of `prog` is read: a type's kinds are known from then on.
     pub whole: Bool,
     // The units that reach a `const` without a value, whose faults are not reported (R-Comptime
@@ -812,6 +822,7 @@ impl Cx {
             here: nowhere(name::NONE),
             at: 0,
             targs: 0,
+            runs: self.runs,
             whole: self.whole,
             silent: self.silent.clone(),
             fills: Buf::new(),
@@ -873,12 +884,12 @@ impl Cx {
             askings: Buf::new(),
             asked: Buf::new(),
             moved: Buf::new(),
-            feet: Feet::new(),
+            feet: self.feet.clone(),
             meets: self.meets.copied(),
             served: Bytes::new(),
             pointing: Pointing::new(),
             loans: HashMap::new(),
-            lent: Buf::new(),
+            lent: self.lent.clone(),
             answered: Buf::new(),
             met: None,
             kinds: self.kinds.clone(),
@@ -899,15 +910,15 @@ impl Cx {
             evaluated: self.evaluated.clone(),
             rows: None,
             goes: self.goes.clone(),
+            fills: self.fills.clone(),
+            quiet: self.quiet.clone(),
             used: self.used.clone(),
             installs: self.installs.clone(),
             slots: self.slots.clone(),
             envelopes: self.envelopes.clone(),
             edged: self.edged.clone(),
-            feet: self.feet.clone(),
             meets: self.meets.clone(),
             served: self.served.clone(),
-            lent: self.lent.clone(),
             answered: self.answered.clone(),
             ..self.twin()
         }
@@ -921,6 +932,7 @@ impl Cx {
             here: nowhere(name::NONE),
             at: 0,
             targs: 0,
+            runs: false,
             whole: false,
             silent: HashSet::new(),
             fills: Buf::new(),
@@ -1395,6 +1407,10 @@ impl Cx {
 
     pub fn has_exclusive(&mut self, t: TyId) -> Bool with Alloc, Panic {
         self.kinds.has_exclusive(&self.prog, &mut self.types, t)
+    }
+
+    pub fn owns_mut(&mut self, t: TyId) -> Bool with Alloc, Panic {
+        self.kinds.owns_mut(&self.prog, &mut self.types, t)
     }
 
     pub fn synchronised(&mut self, t: TyId) -> Bool with Alloc, Panic {

@@ -1,6 +1,5 @@
-// corpus.md §5.K.34 R-closure-repoint-race ❌ R-Loan, W-ClosureBorrow: as R-closure-repoint-instance, the shared borrow read by a task while the instance writes
-//~ ERROR R-Loan @65
-//~ ERROR W-ClosureBorrow @66
+// corpus.md §5.K.34 R-closure-repoint-race ❌ R-Loan: as R-closure-repoint-instance, the shared borrow read by a task while the instance writes
+//~ ERROR R-Loan @64
 // The instance's borrow is one of `b` too, ended where `q` is taken, so its use beside the task is the report, as where no closure is.
 //~ UNCHECKED violation frozen-referent
 effect Tasks {

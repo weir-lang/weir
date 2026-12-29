@@ -31,6 +31,7 @@ use check::show;
 use check::stray::{Literal};
 use check::row::{Follow, Unit_, callback};
 use check::droprow::{takers};
+use check::tied::{answers_lent};
 use check::types::{EffectId, ERROR, Inst, Region, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
@@ -637,6 +638,8 @@ struct Val: forget copy {
     code: Option<usize>,
     // Whether a block has it as its value.
     blocked: Bool,
+    // Whether it is made of several, all in it.
+    whole: Bool,
 }
 
 pub struct Trace {
@@ -686,6 +689,8 @@ pub struct Trace {
     closed: Buf<u32>,
     // Whether a loan of the unit's was told of, or a closure that no loan follows since it lets one out.
     pub loaned: Bool,
+    // The rows whose stores put nothing there, as that was refused (R-Loan clause 32).
+    pub refused: BitSet<usize>,
     // The locals declared before they are set.
     pub unset: Buf<LocalId>,
     meets: Buf<Met>,
@@ -797,6 +802,7 @@ impl Trace {
             take: None,
             code: None,
             blocked: false,
+            whole: false,
         });
         Trace {
             rows: Buf::new(),
@@ -825,6 +831,7 @@ impl Trace {
             lands: BitSet::new(),
             closed: Buf::new(),
             loaned: false,
+            refused: BitSet::new(),
             unset: Buf::new(),
             meets: Buf::new(),
             breaches: Buf::new(),
@@ -964,6 +971,11 @@ impl Trace {
             if !(r.act is Lingers(_, _) | Finishes(_)) { return r.act is Quits(_) }
         };
         false
+    }
+
+    // Whether row `at` is in the code of a guard.
+    pub fn in_guard(&self, at: usize) -> Bool {
+        self.guarded.iter().any(|g| self.starts(g.0) <= at < self.starts(g.1))
     }
 
     // Whether row `at`, an exit of a closure's body, is the one of its literal.
@@ -1136,6 +1148,11 @@ impl Trace {
     // Whether `v` may hold a borrow.
     pub fn borrows(&self, v: ValId) -> Bool with Panic {
         self.vals[v.0].borrows
+    }
+
+    // Whether `v` is made of several, all in it.
+    pub fn is_whole(&self, v: ValId) -> Bool with Panic {
+        self.vals[v.0].whole
     }
 
     // The closure `v` is, a row of `bodies`.
@@ -1347,8 +1364,22 @@ fn acts(cx: &mut Cx, act: Act, line: u32) with Alloc {
 fn fresh(cx: &mut Cx, ty: TyId, line: u32) -> ValId with Alloc, Panic {
     let v = ValId(number(cx.here.trace.vals.len()));
     let borrows = cx.borrows(ty);
-    cx.here.trace.vals.push(Val { ty, borrows, line, take: None, code: None, blocked: false });
+    cx.here.trace.vals.push(Val {
+        ty,
+        borrows,
+        line,
+        take: None,
+        code: None,
+        blocked: false,
+        whole: false,
+    });
     v
+}
+
+// `v` is made of `of`, all of which it holds.
+fn makes(cx: &mut Cx, v: ValId, of: Span<ValId>, line: u32) with Alloc, Panic {
+    if v != NONE { cx.here.trace.vals[v.0].whole = 1 < of.len };
+    acts(cx, Act::Joins(v, of), line)
 }
 
 fn covers(cx: &mut Cx, p: Place) -> Covers with Alloc, Panic {
@@ -3006,11 +3037,13 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                 _ => None,
             };
             // What a type parameter stands for in the answer of a function was made where its operands were
-            // not in reach; what a callback makes of them may be of them.
+            // not in reach, but for what an op makes of what it is lent; what a callback makes of them may
+            // be of them.
             if v != NONE
-                && what is Some(Callee::Fn(_))
+                && let Some(Callee::Fn(f)) = what
                 && cx.types.has_params(t)
                 && !holds::has_borrow(cx, t)
+                && !answers_lent(cx, cx.prog.fun(f))
             {
                 cx.here.trace.vals[v.0].borrows = false
             };
@@ -3036,7 +3069,7 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                 if let Callee::Closure(b) = what { gives_back(cx, usize::from(b), &caps, line) }
             } else {
                 // A variant's payload is what it is made of.
-                acts(cx, Act::Joins(v, given), line)
+                makes(cx, v, given, line)
             }
         },
         Expr::Destroy(_) => {
@@ -3166,7 +3199,7 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
         },
         Expr::If(_) => passes(cx, v, kids, 2, line),
         Expr::Match(_, _, arms) => passes(cx, v, kids, arms.len(), line),
-        Expr::StructLit(_) | Expr::ArrayLit(_) => { acts(cx, Act::Joins(v, kids), line) },
+        Expr::StructLit(_) | Expr::ArrayLit(_) => makes(cx, v, kids, line),
         // Its code is handed the operands, or what becomes of them is not followed.
         _ => for i in 0..kids.count() { reserves(cx, rows(&cx.here.trace.lists, kids)[i]) },
     };

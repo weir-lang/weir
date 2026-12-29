@@ -31,6 +31,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use table::{Span, put, rows};
+use check::told::{DeriveTells, Tells};
 
 const NO_PART: Name = name::NONE;
 
@@ -57,6 +58,7 @@ pub enum Hold: forget copy {
 }
 
 impl Eq for Hold = DeriveEq;
+impl Tells for Hold = DeriveTells;
 
 // What keeps a hold there, and what storage of that is held, for what is told of it.
 pub struct Whose: forget copy {
@@ -643,10 +645,16 @@ fn task_bodies(cx: &Cx) -> Buf<(usize, usize)> with Alloc, Panic {
     out
 }
 
-// The owners around the closure of rows `lo..hi` whose storage it writes by the handles it is given.
+// The owners around the closure of rows `lo..hi` whose storage it writes by the handles it is given, and those
+// that it has draw storage.
 fn handled(cx: &Cx, lo: usize, hi: usize) -> Buf<LocalId> with Alloc, Panic {
     let out: Buf<LocalId> = Buf::new();
+    let depth = 0u32;
+    for x in &cx.here.trace.ranges() { if x.0 <= lo && lo < x.1 { depth += 1 } };
     for r in &cx.here.trace.rows[lo..hi] {
+        if let Act::Draws(p, _) = r.act && origin::is_local(p.root) {
+            if cx.local_of(p.root).depth < depth && !out.contains(&p.root) { out.push(p.root) }
+        };
         let (Stores(p, _, _) | Writes(p)) = r.act else { continue };
         if !p.past || !origin::is_local(p.root) { continue };
         let at = cx.local_of(p.root);
@@ -2239,7 +2247,13 @@ fn ran(cx: &Cx, f: &Follow, s: &Nodes, v: ValId, c: Called, at: usize, k: usize,
             if cx.local_of(l).depth < depth { break };
             let Act::Binds(m, v) = t.rows[r].act else { continue };
             if m != l || v == NONE { continue };
-            let p = origin::lent_place(t, v) ?? break;
+            let p = origin::lent_place(t, v) ?? {
+                // It is a copy of another borrow.
+                let from = t.rows[..r].iter().rev().find_map(
+                    |x| if let Act::Reads(w, p) = x.act && w == v { Some(p) } else { None },
+                );
+                from ?? break
+            };
             if !origin::is_local(p.root) { break };
             l = p.root
         };

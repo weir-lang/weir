@@ -1,0 +1,67 @@
+# `far` has `named` run what may diverge; a new caller in `b` shares that copy, which the check of `b` alone has not judged.
+-- file weir.pkg
+package pk
+-- file a.weir
+pub enum H<G>: copy { Zero, One(G) }
+
+impl<G: copy> H<G> {
+    pub fn named<K, F: Fn(G) -> K>(self, f: F) -> H<K> with F::E {
+        match self {
+            Zero => Zero,
+            One(g) => One(f(g)),
+        }
+    }
+}
+-- file b.weir
+use a::{H};
+
+pub fn home(h: H<u8>) -> H<u32> {
+    h.named(|g| u32::from(g))
+}
+-- file c.weir
+use a::{H};
+
+fn count(n: u32) -> u32 {
+    while n != 7 { n = n +% 1 };
+    n
+}
+
+pub fn far(h: H<u32>) -> H<u32> {
+    h.named(|g| count(g))
+}
+-- file main.weir
+use b::{home};
+use c::{far};
+use a::{H};
+
+fn main() {
+    let _ = far(home(H::One(1)));
+}
+-- run weir interface --bless main.weir
+-- out
+wrote b.iface
+wrote c.iface
+wrote a.iface
+-- run WEIR_CHECK_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir check --format short main.weir
+-- out
+ok
+-- file b.weir
+use a::{H};
+
+pub fn home(h: H<u8>) -> H<u32> {
+    h.named(|g| u32::from(g))
+}
+
+pub fn more(h: H<u8>) -> H<u16> {
+    h.named(|g| u16::from(g))
+}
+-- run weir interface --bless --lib b.weir
+-- out
+wrote b.iface
+-- run WEIR_CHECK_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir check --format short main.weir
+-- exit 1
+-- err
+b.weir:3:1: error[R-Interface]: `pk::b::home`'s body exceeds its declaration in `b.iface`, which its callers read: `+   may diverge`; widening it may break callers; `weir interface --bless main.weir` rewrites it
+b.iface:1:1: help: widen `pk::b::home`'s declaration in `b.iface`
+b.weir:7:1: error[R-Interface]: `pk::b::more`'s body exceeds its declaration in `b.iface`, which its callers read: `+   may diverge`; widening it may break callers; `weir interface --bless main.weir` rewrites it
+b.iface:1:1: help: widen `pk::b::more`'s declaration in `b.iface`

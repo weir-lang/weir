@@ -12,13 +12,15 @@ use check::decl::{ALL, EffectAt, Held, Item};
 use check::entering::{all_reached, lent_by, reached};
 use check::deferred;
 use check::feet;
+use check::feet::{Parts};
 use check::holds::{borrowed, may_be, may_borrow, pointees, positions};
+use check::handing::{stores_within};
 use check::into;
 use check::kind::{Owns};
 use check::nodes::{Node, Nodes, Origin, is_bound, is_installed, is_owner, keeps_any, lands};
 use check::nodes::{listed, may_lie, node_of, reads_own, shows_borrow, whole};
 use check::origin;
-use check::origin::{Act, InstId, NONE, REPLACED, ValId};
+use check::origin::{Act, Callee, InstId, NONE, REPLACED, ValId};
 use check::path::{Place, SELF, is_inline};
 use check::types::{ERROR, EffectId, Region, Ty, TyId};
 use check::unowned;
@@ -56,7 +58,11 @@ pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Al
     let out: Buf<Gain> = Buf::new();
     match act {
         Stores(p, v, _) => stored(cx, s, p, v, line, &mut out),
-        Raises(i, op, vs) => performed(cx, s, i, op, vs, (None, line), &mut out),
+        Raises(i, op, vs) => {
+            performed(cx, s, i, op, vs, (None, line), &mut out);
+            let vs = Buf::from_slice(rows(&cx.here.trace.lists, vs));
+            for &v in &vs, k in 0.. { within(cx, s, Callee::Op(i, op), (k, v), line, &mut out) }
+        },
         Keeps(vs, kept) => {
             let by: Option<(decl::FnId, Span<ValId>)> = None;
             for c in &cx.here.trace.calls {
@@ -101,15 +107,29 @@ pub fn gaining(cx: &mut Cx, s: &Nodes, act: Act, line: u32) -> Buf<Gain> with Al
                 Unseen(_) => {
                     let caps = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
                     let to = values(cx, s, &vs);
-                    clauses_store(cx, s, &to, &caps, line, &mut out)
+                    clauses_store(cx, s, &to, &caps, line, &mut out);
+                    // It stores none of what it is handed in another (R-Store clause 8).
+                    kept_by(cx, s, &vs, (0, None), true, line, &mut out)
                 },
                 _ => (),
-            }
+            };
+            let vs = Buf::from_slice(rows(&cx.here.trace.lists, c.args));
+            for &v in &vs, k in 0.. { within(cx, s, c.what, (k, v), line, &mut out) }
         },
         Installs(i, vs) => {
             let caps = Buf::from_slice(rows(&cx.here.trace.deps, cx.here.trace.insts[i.0].given));
-            let to = values(cx, s, &listed(cx, vs));
-            clauses_store(cx, s, &to, &caps, line, &mut out)
+            let vs = listed(cx, vs);
+            let to = values(cx, s, &vs);
+            clauses_store(cx, s, &to, &caps, line, &mut out);
+            // Its clauses and its `finally` may store one part of a field in another.
+            let Source::Installed(h) = cx.here.trace.insts[i.0].from else { return out };
+            if !cx.feet.is_state_stored(h) { return out };
+            for &v in &vs {
+                let t = cx.here.trace.val(v).0;
+                if cx.has_mut(t) && feet::parts(cx, t) is Parts::All {
+                    between(cx, s, v, Parts::All, line, &mut out)
+                }
+            }
         },
         // The glue has the value that it ends.
         Ends(l, caps) => {
@@ -130,6 +150,8 @@ struct Lands {
     found: Buf<Origin>,
     // The handles that the value was borrowed past: what holds one has none of the payload.
     keepers: Buf<TyId>,
+    // Where the one `&mut` that it is points, if it leads to no other.
+    near: Option<Buf<Node>> = None,
 }
 
 // Those of the values `vs`, but of the code among them.
@@ -412,7 +434,7 @@ fn performed(
         |p| cx.ty(p.ty) is Ty::Borrow(Mutability::Mut, _),
     );
     if crosses { kept = if kept != 0 { ALL.whole } else { 0 } };
-    if kept != 0 { kept_by(cx, s, &listed(cx, args), (kept, None), true, line, out) };
+    kept_by(cx, s, &listed(cx, args), (kept, None), true, line, out);
     let to = values(cx, s, &listed(cx, args));
     clauses_store(cx, s, &to, &Buf::from_slice(&[i]), line, out);
     // Its clause hands on what it has to the instances it is given.
@@ -602,19 +624,8 @@ fn kept_by(
     for &v in vs {
         let from: Buf<Origin> = Buf::new();
         for &w in vs, i in 0u32.. {
+            if w == v { continue };
             if i < 64 && kept >> (i % 64) & 1 == 0 { continue };
-            // A struct's own borrows may be stored where another of them leads.
-            if w == v {
-                if cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _) { continue };
-                let itself = if let Some((f, args)) = by {
-                    let at = rows(&cx.here.trace.lists, args).iter().position(|y| *y == v);
-                    at.is_some_and(|k| feet::gains_itself(cx, f, k))
-                } else {
-                    locks
-                };
-                if itself { from.extend_from_slice(&s.reach(cx, Node::Val(v))) };
-                continue
-            };
             if let Some((f, args)) = by {
                 let at = |x: ValId| rows(&cx.here.trace.lists, args).iter().position(|y| *y == x);
                 if let (Some(to), Some(from)) = (at(v), at(w)) && !feet::may_gain(cx, f, to, from) {
@@ -629,6 +640,77 @@ fn kept_by(
             from.extend_from_slice(&s.reach(cx, Node::Val(w)))
         };
         spread(cx, s, v, &from, locks, line, out)
+    }
+}
+
+// Code that `what` runs may store one part of its operand `v`, at `k` of those, where another leads (R-Store
+// clause 18).
+fn within(
+    cx: &mut Cx,
+    s: &Nodes,
+    what: Callee,
+    (k, v): (usize, ValId),
+    line: u32,
+    out: &mut Buf<Gain>,
+) with Alloc, Panic {
+    if v == NONE { return };
+    let t = cx.here.trace.val(v).0;
+    if !cx.has_mut(t) || !stores_within(cx, what, k) { return };
+    // This code sees no storage in what a type parameter stands for: its summary says of that value.
+    let u = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { t };
+    if cx.ty(u) is Ty::Param(_) { return };
+    let parts = feet::parts(cx, t);
+    if !(parts is Parts::None) { between(cx, s, v, parts, line, out) }
+}
+
+// Whether a handle of type `t` leads to a value of type `u`.
+fn is_past(cx: &mut Cx, u: TyId, t: TyId) -> Bool with Alloc, Panic {
+    let w = match cx.ty(t) {
+        Rc(_, _, w) | Ref(_, w) | Gen(_, w) | Boxed(_, w) => w,
+        _ => return false,
+    };
+    may_lie(cx, u, w) || is_past(cx, u, w)
+}
+
+// What `v` leads to may come to hold the rest of what it brings, by its `parts`.
+fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut Buf<Gain>) with
+    Alloc,
+    Panic,
+{
+    let own = s.reach(cx, Node::Val(v));
+    // A type names each region that its value lies in.
+    own.retain(|o| !(o.node is Node::Region(_)));
+    let t = cx.here.trace.val(v).0;
+    // Where only values of type parameters may hold a borrow, one is made of what names those.
+    if cx.types.has_params(t) && !feet::names_borrow(cx, t) {
+        own.retain(|o| match o.node {
+            _ if o.ty != ERROR => shares_param(cx, t, o.ty),
+            Local(l) | Behind(l) => shares_param(cx, t, cx.local_of(l).ty),
+            _ => true,
+        })
+    };
+    if let Ty::Borrow(_, u) = cx.ty(cx.here.trace.val(v).0) {
+        // The borrow itself is not stored where it leads.
+        for x in &s.of(Node::Val(v)) {
+            let is_it = x.own || match x.node {
+                Local(l) => is_past(cx, u, cx.local_of(l).ty),
+                // What a parameter's own parts bring its callers are told.
+                Behind(_) => true,
+                _ => false,
+            };
+            if is_it { own.retain(|o| o.node != x.node) }
+        }
+    };
+    let n = out.len();
+    spread(cx, s, v, &own, true, line, out);
+    // No callee leaves storage with the borrow by which it reached that.
+    for g in &mut out[n..] {
+        let to = g.to;
+        let leads = |n: Node, to: Node| s.reach(cx, n).iter().any(|x| x.node == to);
+        g.of.retain(|o| !o.own || o.node != to && !leads(o.node, to));
+        if parts is Parts::Each {
+            g.of.retain(|o| own.iter().any(|x| leads(x.node, to) && leads(x.node, o.node)))
+        }
     }
 }
 
@@ -801,11 +883,18 @@ fn spread(
         return
     };
     let found = s.reach(cx, Node::Val(v));
+    // One `&mut` that leads to no other is written through where it points, and past there nothing is.
+    let near: Option<Buf<Node>> = None;
+    if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) && !cx.has_mut(u) {
+        let to: Buf<Node> = Buf::new();
+        for o in &s.of(Node::Val(v)) { to.push(o.node) };
+        near = Some(to)
+    };
     // The `unsafe` code of what holds raw storage stores as the mutex beside that tells (R-UnsafeScope
     // clause 4).
     let locks = locks || into::reaches_raw(cx, t);
     let keepers = if found.is_empty() { Buf::new() } else { origin::handles_of(cx, v) };
-    let to = Lands { ty: t, found, keepers };
+    let to = Lands { ty: t, found, keepers, near };
     stores_in(cx, &to, from, if locks { Only::None } else { Only::Muts }, line, out)
 }
 
@@ -848,6 +937,9 @@ fn stores_in(
                 continue
             };
             if o.ty != ERROR && !may_lie(cx, p.ty, o.ty) { continue };
+            if p.kind is Mut && to.near.as_ref().is_some_and(|ns| !ns.contains(&o.node)) {
+                continue
+            };
             // Through a shared borrow nothing is stored but in a mutex.
             if !(p.kind is Lock) {
                 let shared = match o.node {

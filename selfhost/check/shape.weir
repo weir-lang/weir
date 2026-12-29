@@ -3,6 +3,7 @@
 // it is of, and with `Shared` where another alias may change it (clauses 1 and 3): such a borrow leaves
 // the code that sees the writes only where its caller ties it (clauses 6 to 8).
 use std::buf::{Buf};
+use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
 use std::string::{String};
 use ast::{Kind, Mutability, Recv};
@@ -17,7 +18,7 @@ use check::kind::{parts_of};
 use check::lent::{Run};
 use check::loan;
 use check::nodes::{is_given_whole};
-use check::origin::{Act, Callee, Called, NONE, ValId, is_local, is_written, lent_place};
+use check::origin::{Act, Callee, Called, NONE, ValId, is_local, lent_place};
 use check::path::{Place, SELF, Step, is_inline};
 use check::report::{Checking, Report, Rule, told};
 use check::row::{Unit_};
@@ -275,12 +276,12 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
     if !there && !past { return };
     let of = r.live(v);
     let s = handing::lent(cx, r, v, &of);
-    // It may change them all.
-    let holds = shows_borrow(cx, u);
+    // It may change them all, but past a shared borrow it writes nothing.
+    let holds = shows_borrow(cx, u) && cx.has_mut(u);
     let m = r.dep(made(v));
     let by = if holds { None } else { Some(m) };
-    // One that is written where it is handed on is there for this call alone.
-    let had = if is_written(&cx.here.trace, v) { Some(r.u.of(m)) } else { None };
+    // It is there for this call alone, and leads to no borrow of what it writes itself (R-Loan clause 32).
+    let had = r.u.of(m);
     if there { retires(cx, r, &s, by) };
     if there {
         let at: Buf<Spot> = Buf::new();
@@ -297,7 +298,7 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
         // it is a field beside a raw pointer, whose elements it may move.
         let written = if holds || lies_raw(cx, r, v) { None } else { Some(viewed(cx, u)) };
         ends(cx, r, &s.base, by, written, &at, e);
-        if let Some(hs) = &had { r.u.put(m, hs.clone()) }
+        r.u.put(m, had.clone())
     };
     if !past { return };
     let hit: BitSet<Dep> = BitSet::new();
@@ -319,7 +320,7 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
         };
         ends(cx, r, &hit, by, written, &Buf::new(), e)
     };
-    if let Some(hs) = had { r.u.put(m, hs) }
+    r.u.put(m, had)
 }
 
 // Whether `v` is a borrow of a field, or of what is in one, of a struct that holds a raw pointer.
@@ -751,13 +752,11 @@ pub enum Leaving: forget copy {
     Abort,
 }
 
-// Value `v` leaves the code: it may point into no shape but one that who receives it ties (clause 6).
-pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
-    if v == NONE { return };
-    let (t, line) = cx.here.trace.val(v);
-    if !cx.borrows(t) { return };
-    let hs = r.of(v);
-    let what = match (how, cx.here.is) {
+impl Eq for Leaving = DeriveEq;
+
+// What leaves the code so, as a message names it.
+pub fn leaving(cx: &Cx, how: Leaving) -> String with Alloc, Panic {
+    match (how, cx.here.is) {
         (Inner, _) => String::from_str("the result of the closure"),
         (Value, Unit_::Clause(_, _) | Unit_::Finally(_)) => say_escape::leaving(
             cx,
@@ -766,7 +765,16 @@ pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
         (Value, _) => String::from_fmt(f"the result of `{show::text(cx, cx.here.unit)}`"),
         (Resume, _) => say_escape::leaving(cx, say_escape::Leaving::Resume),
         (Abort, _) => say_escape::leaving(cx, say_escape::Leaving::Abort),
-    };
+    }
+}
+
+// Value `v` leaves the code: it may point into no shape but one that who receives it ties (clause 6).
+pub fn leaves(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
+    if v == NONE { return };
+    let (t, line) = cx.here.trace.val(v);
+    if !cx.borrows(t) { return };
+    let hs = r.of(v);
+    let what = leaving(cx, how);
     let l = declared(cx);
     let some = false;
     let found: Buf<Dep> = Buf::new();
