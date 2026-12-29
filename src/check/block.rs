@@ -611,7 +611,7 @@ impl<'p> Checker<'p> {
         }
         let rest: BTreeSet<usize> = origins.iter().copied().filter(|x| !mark(x)).collect();
         let held: BTreeSet<usize> = (flow.reach(&rest).into_iter())
-            .filter(|x| !mark(x) && !ctx.loan_marker(*x))
+            .filter(|x| !mark(x) && !ctx.loan_marker(*x) && !ctx.is_element(*x))
             .filter(|&x| (ctx.stood_ty(x)).is_none_or(|t| self.idx.holds_param(t)))
             .flat_map(|x| flow.origins(x).iter().copied().filter(mark))
             .collect();
@@ -639,24 +639,25 @@ impl<'p> Checker<'p> {
             .or_else(payload)
             .filter(|r| origins.contains(r) && ctx.through_root_borrow(place, id))
             .filter(|&r| !flow.reach(flow.origins(r)).contains(&r));
-        let Some(r) = held else {
-            // A value that borrows only inside a type parameter's holds what the storage held,
-            // not a borrow of it (R-Store clause 19).
-            let value = ctx.through_root_borrow(place, id)
-                && origins
-                    .iter()
-                    .any(|&x| ctx.locals[x].kind == LocalKind::Lent)
-                && (self.pure_place(ctx, place)).is_some_and(|p| !self.borrows_concretely(&p.ty));
-            return match value {
-                true => self.past_borrow(ctx, flow, &flow.reach(origins)),
-                false => flow.reach(origins),
-            };
+        let read = match held {
+            None => flow.reach(origins),
+            Some(r) => {
+                let read = (origins.iter().copied())
+                    .filter(|&x| x != r)
+                    .chain(flow.origins(r).iter().copied())
+                    .collect();
+                flow.reach(&read)
+            }
         };
-        let read = (origins.iter().copied())
-            .filter(|&x| x != r)
-            .chain(flow.origins(r).iter().copied())
-            .collect();
-        flow.reach(&read)
+        // A value that borrows only inside a type parameter's holds what the storage held, not
+        // a borrow of it (R-Store clause 19).
+        let value = ctx.through_root_borrow(place, id)
+            && read.iter().any(|&x| ctx.locals[x].kind == LocalKind::Lent)
+            && (self.pure_place(ctx, place)).is_some_and(|p| !self.borrows_concretely(&p.ty));
+        match value {
+            true => self.past_borrow(ctx, flow, &read),
+            false => read,
+        }
     }
 
     /// Joins two paths, component by component: `merge` names every field of `Flow`, so a

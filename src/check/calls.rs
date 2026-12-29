@@ -5717,6 +5717,17 @@ impl<'p> Checker<'p> {
             .iter()
             .any(|c| RootEffect::from_name(&c.sig.effect).is_none_or(|r| r == RootEffect::Lock));
         a.gains.clone_from(&summary.gains);
+        // Where no code the callee hands a type parameter's value to sees its type, and what its
+        // parameters point to borrows only in such values, it stores there none of the borrows
+        // its parameters are: only what they point to held.
+        let blind = named.is_empty()
+            && (f.params.iter())
+                .all(|p| !self.borrows_concretely(super::tywalk::strip_borrows(&p.ty)));
+        if blind {
+            for o in &mut a.origins {
+                *o = self.past_borrow(ctx, flow, o);
+            }
+        }
         self.cross_args(ctx, flow, &a, &got, span);
         let Args {
             mut eff,

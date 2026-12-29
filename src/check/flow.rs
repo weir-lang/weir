@@ -106,10 +106,10 @@ pub(super) enum LocalKind {
     /// its region: it depends on the received value and, where that may be emptied, on its
     /// variant, and takes no store (R-Escape clause 15, `Checker::receive_homes`).
     Home,
-    /// The borrow a parameter is, in a function whose result a type parameter types: in the
-    /// origins of the parameter and of every borrow made through it, and of no value read out
-    /// of what it points to (`Ctx::past_borrow`), so the result says which of the two it holds
-    /// (R-Store clause 19). No storage.
+    /// The borrow a parameter is, in a function or clause whose result a type parameter types:
+    /// in the origins of the parameter and of every borrow made through it, and of no value read
+    /// out of what it points to (`Checker::past_borrow`), so the result says which of the two it
+    /// holds (R-Store clause 19, R-HandOut clause 7). No storage.
     Lent,
 }
 
