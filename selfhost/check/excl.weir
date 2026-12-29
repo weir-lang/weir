@@ -202,6 +202,9 @@ pub struct Loan {
     // The same loan as a loop's pass before took it, and whether this is one.
     past: Option<u32>,
     before: Bool,
+    // The places of the `&mut`s that it was taken through (`w` of `&*w`), as they were (clause 32).
+    pub went: Buf<Spot>,
+    took: Bool,
 }
 
 // What takes a loan: a row of the trace, and which of those it takes.
@@ -243,9 +246,6 @@ pub struct Lending {
     pub pointing: Pointing,
     // The loans that the next shared one ends none of.
     pub spared: BitSet<Dep>,
-    // The locals that a store made depend on themselves, and the values they were moved to, each with the
-    // shared loan it was given that was taken through an `&mut` it held (R-Escape clause 4).
-    knots: Buf<(Dep, Dep)>,
     // The loans that the closure whose body the code is in came with: it may not hold them, so nothing
     // it does ends them (W-ClosureBorrow clause 8).
     pub captured: BitSet<Dep>,
@@ -294,7 +294,6 @@ impl Lending {
             spared: BitSet::new(),
             captured: BitSet::new(),
             below: None,
-            knots: Buf::new(),
             kept: Buf::new(),
             row: 0,
             news: false,
@@ -335,28 +334,6 @@ impl Lending {
         None
     }
 
-    // `hs` is to be stored in `d`, beside what that holds.
-    pub fn knots_in(&mut self, cx: &Cx, d: Dep, hs: &[Held]) with Alloc, Panic {
-        if !(self.web.what(d) is What::Slot(_)) { return };
-        let held = self.live(d);
-        let excl = self.exclusive(&held);
-        for h in hs {
-            let l = self.loan(h.of) ?? continue;
-            if l.excl || self.knots.contains(&(d, h.of)) { continue };
-            // What a parameter holds is no loan taken here: what it points to stands for it.
-            let received = l.at.base.iter().any(|b| held.contains(b) && self.is_received(cx, b));
-            if received || meets(&l.at.through, &excl) { self.knots.push((d, h.of)) }
-        }
-    }
-
-    // What `from` held is in `to` too.
-    pub fn knots_to(&mut self, from: Dep, to: Dep) with Alloc, Panic {
-        for i in 0..self.knots.len() {
-            let (d, x) = self.knots[i];
-            if d == from && !self.knots.contains(&(to, x)) { self.knots.push((to, x)) }
-        }
-    }
-
     // The exclusive loans that what holds `mine` holds itself, taken through no other there, and that one
     // of `theirs` was taken through.
     fn still(&self, mine: &BitSet<Dep>, theirs: &BitSet<Dep>) -> Buf<Dep> with Alloc, Panic {
@@ -368,22 +345,6 @@ impl Lending {
             if kept { out.push(d) }
         };
         out
-    }
-
-    // `hs` is stored in `d` beside what that holds: of an `&mut` taken through one there, it may hold that
-    // one still.
-    pub fn stays(&mut self, d: Dep, hs: &[Held]) with Alloc, Panic {
-        let mine = self.live(d);
-        if self.exclusive(&mine).is_empty() { return };
-        let more: BitSet<Dep> = BitSet::new();
-        for h in hs {
-            if h.end == LIVE && !mine.contains(h.of) {
-                more.insert(h.of);
-            }
-        };
-        for &x in &self.still(&mine, &self.exclusive(&more)) {
-            self.holds(d, self.dep(What::Past(x.0)))
-        }
     }
 
     // What each holder may hold still where the paths `a` and `b` join: where one made it lead below
@@ -422,18 +383,6 @@ impl Lending {
             if h.end == LIVE || !(self.web.end_of(h.end).how is How::Written) { continue };
             if let Some(l) = self.loan(h.of) && l.excl && l.at.part.is_some() {
                 out.insert(h.of);
-            }
-        };
-        out
-    }
-
-    // Of what a value reaches, the loans that code given it ends itself, by what it writes through
-    // beside them (R-Loan clause 15).
-    pub fn knotted(&self, reach: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
-        let out: BitSet<Dep> = BitSet::new();
-        for &(d, x) in &self.knots {
-            if reach.contains(d) && self.live(d).contains(x) {
-                out.insert(x);
             }
         };
         out
@@ -966,6 +915,10 @@ impl Lending {
         for d in &self.frontier(cx, any, how, &of) {
             let w = self.web.what(d);
             if w.is_mark() || w is What::Loan(_) { continue };
+            // What a shared borrow came with to is no `&mut`'s that came beside it (clause 32).
+            if mutable && let What::Behind(k) = w {
+                if cx.ty(self.stands[k].by) is Ty::Borrow(Mutability::Shared, _) { continue }
+            };
             // Beside its loans, only what none lends.
             if mine.is_empty() || w is What::Behind(_) | What::State(_) {
                 storage.insert(d);
@@ -996,7 +949,7 @@ impl Lending {
             }
         };
         let s = Spot { base: storage, through, also, by: mine.clone(), ..Spot::new() };
-        let all: BitSet<Dep> = BitSet::new();
+        let (all, there): (BitSet<Dep>, BitSet<Dep>) = (BitSet::new(), BitSet::new());
         for d in &mine {
             let l = self.loan(d) ?? continue;
             if all.is_empty() {
@@ -1005,7 +958,13 @@ impl Lending {
                 agrees(&mut s.path, &l.at.path)
             };
             all.union_with(&l.at.base);
+            let own = l.at.base.clone();
+            own.difference_with(&l.at.behind);
+            there.union_with(&own);
+            s.behind.union_with(&l.at.behind);
         };
+        // What one of them lends itself is written with the place.
+        s.behind.difference_with(&there);
         // No loan says where in the rest it is.
         if !all.is_empty() && !s.base.is_subset(&all) {
             s.path.clear();
@@ -1188,21 +1147,6 @@ impl Lending {
             }
         };
         if out.is_empty() { base.clone() } else { out }
-    }
-
-    // Whether loan `d`, which a use of the place `s` goes through or hands on, is one of a part of it that the
-    // storage of `s` itself holds: the use reaches that part beside the loan too (clause 15).
-    fn holds_part(&self, cx: &Cx, d: Dep, s: &Spot) -> Bool with Alloc, Panic {
-        if s.by.contains(d) { return false };
-        let l = self.loan(d) ?? return false;
-        if !self.overlaps(cx, &l.at, s) || s.path.starts_with(&l.at.path) { return false };
-        for x in &s.base {
-            if !l.at.base.contains(x) { continue };
-            let held = self.reach(&self.live(x));
-            // One that a held loan was only taken through is not held by it.
-            if held.remove(d) && !self.above(&held).contains(d) { return true }
-        };
-        false
     }
 
     // Whether a write through storage `d` may reach past it, by an `&mut` it holds.
@@ -1712,9 +1656,7 @@ impl Lending {
         let over: Buf<Dep> = Buf::new();
         let instead: Buf<(u32, Dep, Dep)> = Buf::new();
         for d in &self.web.held_loans(&self.now) {
-            if self.captured.contains(d) || keep.contains(d) && !self.holds_part(cx, d, &at) {
-                continue
-            };
+            if self.captured.contains(d) || keep.contains(d) { continue };
             let apart = self.beside(d);
             let l = self.loan(d) ?? continue;
             let frozen = !l.excl
@@ -1752,9 +1694,7 @@ impl Lending {
         let over: Buf<Dep> = Buf::new();
         let instead: Buf<(u32, Dep, Dep)> = Buf::new();
         for x in &self.web.held_loans(&self.now) {
-            if keep.contains(x) && (x == d || !self.holds_part(cx, x, s)) || self.beside(x) {
-                continue
-            };
+            if keep.contains(x) || self.beside(x) { continue };
             let l = self.loan(x) ?? continue;
             if !l.excl { continue };
             if self.overlaps(cx, &l.at, s) {
@@ -1830,6 +1770,7 @@ impl Lending {
         at.through.remove(to);
         if at.part == Some(d) { at.part = Some(NEW) };
         self.grows(j, &at, excl);
+        self.goes_past(to, &self.loans[i].went.clone());
         self.loans[j].holder = holder;
         // What was taken through it was through that one.
         for k in 0..self.loans.len() {
@@ -1898,6 +1839,7 @@ impl Lending {
             at.part = at.part.map(|x| if x == d { NEW } else { named(x, &self.loans) });
             at.within = at.within.map(|x| named(x, &self.loans));
             self.grows(j, &at, excl);
+            self.goes_past(self.loans[j].dep, &self.loans[self.index(d)].went.clone());
             self.loans[j].holder = holder
         };
         for &(d, j) in &to {
@@ -1936,8 +1878,36 @@ impl Lending {
             taken: 0xffff_ffff,
             past: None,
             before: false,
+            went: Buf::new(),
+            took: false,
         });
         i
+    }
+
+    // Loan `d` was taken through the `&mut`s at the places `of`.
+    pub fn goes_past(&mut self, d: Dep, of: &[Spot]) with Alloc, Panic {
+        let What::Loan(i) = self.web.what(d) else { return };
+        let l = &mut self.loans[i];
+        for s in of {
+            let known = l.went.iter().any(|w| w.base == s.base && w.path.as_slice() == &s.path[..]);
+            if known { continue };
+            l.went.push(s.clone());
+            // Nothing held the loan before it was taken first.
+            self.news = self.news || l.took
+        };
+        l.took = true
+    }
+
+    // The places of the `&mut`s that a borrow of the place `p` goes through.
+    pub fn passed(&mut self, cx: &mut Cx, p: Place) -> Buf<Spot> with Alloc, Panic {
+        let out: Buf<Spot> = Buf::new();
+        let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+        for i in 0..steps.len() {
+            if !(steps[i] is Star | Frozen) { continue };
+            let (s, t) = self.walks(cx, p.root, &steps[..i]) ?? continue;
+            if cx.ty(into::unboxed(cx, t)) is Ty::Borrow(Mutability::Mut, _) { out.push(s) }
+        };
+        out
     }
 
     // Loan `i` is of `s` too.
@@ -2115,6 +2085,13 @@ impl Lending {
                 if !self.is_excl(d) {
                     keep.insert(d);
                 }
+            }
+        };
+        // What the `&mut`s of another part of one place lead to is apart from what those here do (clause 32).
+        for d in &self.web.held_loans(&self.now) {
+            let l = self.loan(d) ?? continue;
+            if !l.excl && l.at.base == s.base && !meet(&l.at.path, &s.path) {
+                keep.insert(d);
             }
         };
         let around: BitSet<Dep> = BitSet::new();
