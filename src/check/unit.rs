@@ -404,6 +404,17 @@ impl<'p> Checker<'p> {
         self.idx.carries_borrow(&ty.subst_ty(&sub))
     }
 
+    /// Whether every value of a type parameter in a parameter of declared type `ty` lies behind
+    /// a borrow it brings (`&T`, `Option<&T>`), so a value of one read out of it is no borrow it
+    /// brought: `InstSummary::returned` says whether the result holds such a borrow all the same.
+    pub(super) fn lends(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Borrow(..) => true,
+            Ty::Fn(..) => false,
+            _ => self.borrows_concretely(ty) && !self.idx.holds_param(ty),
+        }
+    }
+
     /// The `SelfState` pseudo-local of a clause, `finally` or a closure inside one: borrows of
     /// handler state have it as their origin. It is in no scope, so nothing ends or moves it;
     /// like every dependency node it has no type of its own.

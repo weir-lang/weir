@@ -596,6 +596,30 @@ impl<'p> Checker<'p> {
         read
     }
 
+    /// Of a borrow holding `origins`, those of a value of a type parameter read out of what it
+    /// points to: all but the marks of the borrow itself (`LocalKind::Lent`), unless storage it
+    /// reaches that may hold such a value (`Index::holds_param`) came to hold one.
+    pub(super) fn past_borrow(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        origins: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        let mark = |x: &usize| ctx.locals[*x].kind == LocalKind::Lent;
+        if !origins.iter().any(mark) {
+            return origins.clone();
+        }
+        let rest: BTreeSet<usize> = origins.iter().copied().filter(|x| !mark(x)).collect();
+        let held: BTreeSet<usize> = (flow.reach(&rest).into_iter())
+            .filter(|x| !mark(x) && !ctx.loan_marker(*x))
+            .filter(|&x| (ctx.stood_ty(x)).is_none_or(|t| self.idx.holds_param(t)))
+            .flat_map(|x| flow.origins(x).iter().copied().filter(mark))
+            .collect();
+        (origins.iter().copied())
+            .filter(|x| !mark(x) || held.contains(x))
+            .collect()
+    }
+
     /// `read_origins` through the place's root alone.
     fn root_read(&self, ctx: &Ctx, flow: &Flow, place: &Expr) -> BTreeSet<usize> {
         if self_rooted(place) {
@@ -616,7 +640,17 @@ impl<'p> Checker<'p> {
             .filter(|r| origins.contains(r) && ctx.through_root_borrow(place, id))
             .filter(|&r| !flow.reach(flow.origins(r)).contains(&r));
         let Some(r) = held else {
-            return flow.reach(origins);
+            // A value that borrows only inside a type parameter's holds what the storage held,
+            // not a borrow of it (R-Store clause 19).
+            let value = ctx.through_root_borrow(place, id)
+                && origins
+                    .iter()
+                    .any(|&x| ctx.locals[x].kind == LocalKind::Lent)
+                && (self.pure_place(ctx, place)).is_some_and(|p| !self.borrows_concretely(&p.ty));
+            return match value {
+                true => self.past_borrow(ctx, flow, &flow.reach(origins)),
+                false => flow.reach(origins),
+            };
         };
         let read = (origins.iter().copied())
             .filter(|&x| x != r)

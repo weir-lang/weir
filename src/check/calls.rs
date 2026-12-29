@@ -3246,6 +3246,7 @@ impl<'p> Checker<'p> {
                             | LocalKind::Loan
                             | LocalKind::Holder
                             | LocalKind::Home
+                            | LocalKind::Lent
                             | LocalKind::Child => false,
                         }
                 })
@@ -5703,11 +5704,9 @@ impl<'p> Checker<'p> {
             None if generic_ret => {
                 let mut held = BTreeSet::new();
                 for (j, (p, o)) in f.params.iter().zip(&a.origins).enumerate() {
-                    match p.ty {
-                        Ty::Borrow(..) if !summary.returned.contains(&j) => {
-                            held.extend(ctx.contents(flow, o))
-                        }
-                        _ => held.extend(o.iter().copied()),
+                    match self.lends(&p.ty) && !summary.returned.contains(&j) {
+                        true => held.extend(ctx.contents(flow, o)),
+                        false => held.extend(o.iter().copied()),
                     }
                 }
                 ctx.reach_handed(flow, &held)
@@ -9333,6 +9332,7 @@ impl<'p> Checker<'p> {
                     | LocalKind::Shared
                     | LocalKind::Child
                     | LocalKind::Home
+                    | LocalKind::Lent
                     | LocalKind::Loan => false,
                 }
             })
