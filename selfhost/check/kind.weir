@@ -30,6 +30,8 @@ enum Part: forget copy {
     Inner,
     // An `&mut` past no shared borrow or handle.
     Exclusive,
+    // The same, a raw pointer's target its holder's own (`Buf<&mut T>`).
+    Owned,
     // An `Atomic` or a `Mutex` in place.
     Cell,
     // A handle or an owner, whose copies write one region.
@@ -48,6 +50,7 @@ impl Part {
             Exclusive => 64,
             Cell => 128,
             Writer => 256,
+            Owned => 512,
         }
     }
 }
@@ -280,6 +283,11 @@ impl Kinds {
         self.some(p, ts, t, Part::Exclusive)
     }
 
+    // The same, past raw pointers too.
+    pub fn owns_mut(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
+        self.some(p, ts, t, Part::Owned)
+    }
+
     // Whether a shared borrow of a value lends a cell code can write through.
     pub fn synchronised(&mut self, p: &Prog, ts: &mut Types, t: TyId) -> Bool with Alloc, Panic {
         self.some(p, ts, t, Part::Cell)
@@ -328,14 +336,14 @@ impl Kinds {
                 found
             },
             Ty::Error => false,
-            Ty::Answer => part is Moved | Mut | Inner | Exclusive | Local,
+            Ty::Answer => part is Moved | Mut | Inner | Exclusive | Owned | Local,
             Ty::Borrow(m, u) => match part {
                 Moved | Fixed | Cell => false,
                 Borrows => true,
                 Local | Writer => self.walk(p, ts, u, part, seen),
                 Mut => m is Mutability::Mut || self.walk(p, ts, u, Inner, seen),
                 Inner => self.walk(p, ts, u, Inner, seen),
-                Exclusive => m is Mutability::Mut,
+                Exclusive | Owned => m is Mutability::Mut,
             },
             Ty::Boxed(_, u) => match part {
                 Moved => true,
@@ -349,7 +357,7 @@ impl Kinds {
                 _ => self.walk(p, ts, u, part, seen),
             },
             Ty::Ref(_, u) | Ty::Gen(_, u) => match part {
-                Moved | Fixed | Cell | Exclusive => false,
+                Moved | Fixed | Cell | Exclusive | Owned => false,
                 Writer => true,
                 Inner => self.payload(p, ts, u, seen),
                 _ => self.walk(p, ts, u, part, seen),
@@ -361,7 +369,7 @@ impl Kinds {
             },
             Ty::Rc(c, _, u) => match part {
                 Moved | Writer => true,
-                Fixed | Cell | Exclusive => false,
+                Fixed | Cell | Exclusive | Owned => false,
                 Local => c is Count::Plain || self.walk(p, ts, u, part, seen),
                 Inner => if c is Count::Atomic {
                     self.walk(p, ts, u, part, seen)
@@ -372,7 +380,7 @@ impl Kinds {
             },
             Ty::Mutex(u) => match part {
                 Moved | Cell => true,
-                Fixed | Exclusive => false,
+                Fixed | Exclusive | Owned => false,
                 Inner => { self.walk(p, ts, u, Borrows, seen) || self.walk(p, ts, u, Mut, seen) },
                 _ => self.walk(p, ts, u, part, seen),
             },
@@ -422,7 +430,7 @@ fn param(p: TParam, part: Part) -> Bool {
         Fixed => p.fix,
         Local => !p.portable,
         Borrows => !p.owned,
-        Mut | Exclusive => !p.copy && !p.owned,
+        Mut | Exclusive | Owned => !p.copy && !p.owned,
         // Opaque to the code that holds it, which can write nothing of it but by a clause that sees more.
         Inner => p.kept && !p.copy && !p.owned,
         Writer => false,

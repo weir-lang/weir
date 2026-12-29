@@ -225,6 +225,10 @@ pub struct Table {
     // runtime's lock, each of which is in `sleeping` until it is chosen to look for work.
     pub sleepers: Atomic<i32>,
     pub locked_sleepers: Atomic<i32>,
+    // How many batches a steal took off a shard, and how many it queued on its own: a look that
+    // reads another count after it than before it may have missed one.
+    pub batches_off: Atomic<u32>,
+    pub batches_on: Atomic<u32>,
     // The newest first.
     pub shards: Atomic<usize>,
     pub nshards: usize,
@@ -364,15 +368,16 @@ pub struct Shard: forget {
     pub none_by: usize,
     pub table: At<Table>,
     pub index: usize,
-    // Whether its napping owner was chosen to look for work, and the device worker it naps on.
-    pub chosen: Atomic<i64>,
+    // What its napping owner was chosen for and has not taken up yet, one of shard.weir's choices,
+    // or 0: who swaps it for 0 has it. And the device worker it naps on.
+    pub choice: Atomic<u64>,
     pub worker: Atomic<i32>,
     pub next: Atomic<usize>,
     // The label its thread gives what it puts in the table.
     pub label: i64,
-    // Whether its last `slot_reap` ended with nothing completed, and it has not looked for work
-    // since: the next passes the choice on.
-    pub owes: Bool,
+    // The choice its last `slot_reap` left with, until it looks for work or reaps again, or 0
+    // (`Duty`).
+    pub owed: u64,
     // How many continuations its thread takes before the device has a turn, from `TURN` whenever it
     // finds the table quiet, pumps its worker or had one. Once threads that take turns give way
     // (`open`), 0 at a turn and one less at each taken, so that each `slot_next` asks; `gave` is
@@ -453,11 +458,11 @@ pub struct Waiter: forget {
     pub all: Link,
     // Its device worker + 1, or 0. One with a worker waits in the kernel, so a wake writes to that.
     pub seat: i32,
-    // Whether it was chosen to look for work.
-    pub chosen: Atomic<i32>,
     // Among those of its table, or of its lock's bucket.
     pub also: Link,
     pub signal: [u32; 2],
+    // What it was chosen for, to look for work, or 0.
+    pub choice: Atomic<u64>,
 }
 
 // Where in a `Waiter` those are.
