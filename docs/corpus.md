@@ -14215,6 +14215,14 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-weak-2-2w-seqcst** ✅ core.md §4 *Weak memory*: 2+2W with `SeqCst` stores never leaves both cells at their first branch's store: a `SeqCst` store goes last in its cell's order
 
+**A-weak-batch-choice** ✅ docs/state-machines.md R-Cont: no batch moves while another thread sleeps, so what a sleeper was chosen for keeps its place until it is taken to run
+
+**A-weak-batch-look** ✅ docs/state-machines.md R-Cont: a batch moves while nobody else sleeps, so one that falls asleep finds it, on one shard or the other or on its way
+
+**A-weak-choice-own** ✅ docs/state-machines.md R-Choice: where a worker's nap is and what it was chosen for are one word, which another changes from open alone: a worker that leaves its nap with its own completion passes on what it was chosen for, and one that sleeps can be chosen
+
+**A-weak-choice-reap** ✅ docs/state-machines.md R-Choice: a reaper that lies down looks once at what was queued before, and keeps the choice made of it until it looks for work or reaps again
+
 **A-weak-corr-relaxed** ✅ core.md §4 *Weak memory*: read-read coherence with `Relaxed` loads: a strand that read a store never reads an older one of that cell after it, so 1 then 0 never shows
 
 **A-weak-dekker-rmw** ✅ core.md §4 *Weak memory*: Dekker's handshake through `fetch_add(0)` below `SeqCst` lets both branches read 0 (value 1): a read-modify-write may read an older store and go right after it, before a later store its thread does not know
@@ -14226,6 +14234,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-weak-mp-relaxed** ✅ core.md §4 *Weak memory*: message passing through `Relaxed` stores and loads; `weir explore --weak` meets the reader seeing the flag set and the data unwritten (value 1), which the interleavings alone never show
 
 **A-weak-mp-release-acquire** ✅ core.md §4 *Weak memory*: message passing through a `Release` store of the flag and an `Acquire` load: a reader that sees the flag knows the data's store, so no path at two weak-memory deviations reads it unwritten
+
+**A-weak-pop-keep** ✅ docs/state-machines.md R-Nap: a thread that looks beside an idle owner's pop takes what that leaves behind, for it reads the queue's length before `idle`, and `idle` again under the queue's lock
 
 **A-weak-sb-relaxed** ✅ core.md §4 *Weak memory*: store buffering with `Relaxed` accesses; `weir explore --weak` meets both loads reading the initial 0 (value 1), as x86-64's store buffers show natively
 
