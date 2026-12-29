@@ -91,7 +91,6 @@ impl Runtime {
         Panic,
     {
         let own = is_own().map_err(|why| Unlinked(why))?;
-        let part = part_size().map_err(|why| Unlinked(why))?;
         let host = host();
         let t = of.machine ?? host ?? X86_64;
         let names = defined(core);
@@ -122,15 +121,7 @@ impl Runtime {
                 other => Err(other),
             }
         };
-        let Made { objects, facts, said } = self.compiled(
-            core,
-            texts,
-            options,
-            of,
-            (own, part),
-            t,
-            other,
-        )?;
+        let Made { objects, facts, said } = self.compiled(core, texts, options, of, own, t, other)?;
         let made = self.linked(&objects, t, options.is_small(), &of.libs).map_err(
             |why| Unlinked(why),
         )?;
@@ -138,15 +129,14 @@ impl Runtime {
     }
 
     // The objects of the program for `t`, which is `other` than the machine this one runs on or not;
-    // `own`: by this toolchain's own optimiser, and `part` how many instructions a part of it has where
-    // LLVM's does.
+    // `own`: by this toolchain's own optimiser.
     fn compiled(
         &mut self,
         core: &mut ast::Program,
         texts: &Sources,
         options: &Options,
         of: &BuildOptions,
-        (own, part): (Bool, Option<usize>),
+        own: Bool,
         t: Target,
         other: Option<Target>,
     ) -> Result<Made, Compiled> with Files, Exec, Env, Toolchain, Alloc {alloc: tail}, Panic {
@@ -157,7 +147,8 @@ impl Runtime {
             match self.clang(other) {
                 Ok(clang) => return match compile(core, texts, options) {
                     Compiled::Ir(program, facts) => {
-                        let parts = program.parts(if of.whole { Some(usize::MAX) } else { part });
+                        let parts = program.parts(of.cut);
+                        facts.parts = parts.len();
                         match clang.objects(&program, &parts, options, other, of) {
                             Ok((objects, said)) => Ok(Made { objects, facts, said }),
                             Err(why) => Err(Unlinked(why)),
@@ -172,6 +163,11 @@ impl Runtime {
                     )
                 },
             }
+        };
+        if let Some(flag) = of.cuts {
+            said.push_fmt(
+                f"note: `{flag}` has no effect: this toolchain's own backend makes the program in one piece\n",
+            )
         };
         match assemble(core, texts, options, t) {
             Compiled::Object(object, facts) => {
@@ -316,18 +312,6 @@ fn is_own() -> Result<Bool, String> with Env, Alloc {
         b"" => Ok(false),
         b"own" => Ok(true),
         _ => Err(String::from_fmt(f"WEIR_BACKEND is `own` or unset, not `{v}`")),
-    }
-}
-
-// The instructions WEIR_BUILD_PARTS asks a part of a program to have, however small the program is.
-fn part_size() -> Result<Option<usize>, String> with Env, Alloc {
-    let v = var_or(b"WEIR_BUILD_PARTS", b"");
-    if v.is_empty() { return Ok(None) };
-    match v.as_bytes().parse_usize() {
-        Ok(n) if n != 0 => Ok(Some(n)),
-        _ => Err(
-            String::from_fmt(f"WEIR_BUILD_PARTS is a number of instructions or unset, not `{v}`"),
-        ),
     }
 }
 
