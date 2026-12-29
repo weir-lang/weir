@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Runs programs that hang where a scheduler loses a wake, on both native runtimes with a pause at
+every lock and at every step of a nap (docs/state-machines.md R-Nap, R-Choice).
+
+    rt_jitter.py [runs]    each program of tests/cases/native/woken.case so often (default 12) on
+                           each device and runtime; exit 1 where one hangs
+
+A pause makes a window of a few instructions one of microseconds: a lost wake that no run of the
+plain runtime met hung one run in thirty here. The pauses are put into copies of src/native/rt.c and
+selfhost/rt under $TMPDIR; a place that the code no longer has ends the script, naming it.
+
+    WEIR     the compiler of the C runtime (default target/release/weir)
+    SELF     the self-hosted one (default target/selfhost/weir)
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CASE = "tests/cases/native/woken.case"
+PROGRAMS = {"meet": [], "fan": ["8", "4", "0", "100", "{seed}", "8"], "hang": ["4", "100", "0", "12000", "{seed}", "3000"]}
+TIMEOUT = 120
+
+C_JITTER = """
+#include <unistd.h>
+static _Thread_local unsigned jit_s;
+__attribute__((noinline)) static void jit(void) {
+    jit_s = jit_s * 1103515245u + 12345u + (unsigned)(uintptr_t)&jit_s;
+    unsigned r = jit_s >> 12;
+    if (r % 64 == 0) usleep((r >> 6) % 60);
+    else if (r % 4 == 0) for (volatile unsigned i = (r >> 6) % 600; i; i--) {}
+}
+static int jlock(pthread_mutex_t *m) { jit(); int r = pthread_mutex_lock(m); jit(); return r; }
+static int junlock(pthread_mutex_t *m) { int r = pthread_mutex_unlock(m); jit(); return r; }
+#undef pthread_mutex_lock
+#undef pthread_mutex_unlock
+#define pthread_mutex_lock(m) jlock(m)
+#define pthread_mutex_unlock(m) junlock(m)
+
+"""
+
+WEIR_LOCK = """pub fn lock(l: Word) with Futex {
+    jitter();
+    if !try_lock(l) { contended(l) };
+    jitter()
+}
+
+#[inline(never)]
+pub fn jitter() with Futex {
+    let t = now();
+    let r = (t >> 3) *% 40503;
+    let n = if r & 1008 == 0 {
+        r >> 10 & 65535
+    } else if r & 48 == 0 {
+        r >> 10 & 2047
+    } else {
+        0
+    };
+    if n != 0 { while now() < t +% n {} }
+}"""
+
+
+def replaced(s, old, new, where):
+    if s.count(old) != 1:
+        sys.exit(f"rt_jitter: {where} has {s.count(old)} of `{old.strip()[:70]}`, not 1: move the pause")
+    return s.replace(old, new)
+
+
+def in_fn(s, head, change, where):
+    """`s` with the body of the function whose definition starts with `head` changed."""
+    i = s.rfind(head)
+    if i < 0:
+        sys.exit(f"rt_jitter: {where} has no `{head}`: move the pause")
+    j = s.index("\n}\n", i)
+    body = change(s[i:j])
+    if body == s[i:j]:
+        sys.exit(f"rt_jitter: nothing to pause at in `{head}` of {where}")
+    return s[:i] + body + s[j:]
+
+
+def jitter_c(to):
+    shutil.copytree(ROOT / "src/native", to)
+    path = to / "rt.c"
+    s = replaced(path.read_text(), "// An arena chunk's header, before its first allocation.",
+                 C_JITTER + "// An arena chunk's header, before its first allocation.", "rt.c")
+    step = r"(?m)^(    )((?:duty_add|choice_held|__atomic_|if \(!?__atomic|uint64_t (?:duty|open) = |return __atomic).*;)$"
+    for head in ("nap_begin(", "nap_choice(", "nap_end(", "nap_claim(", "watch_end(", "duty_end("):
+        kind = "int" if head == "nap_claim(" else "void"
+        s = in_fn(s, f"static {kind} {head}", lambda b: re.sub(step, r"\1jit(); \2", b), "rt.c")
+    path.write_text(s)
+
+
+def jitter_weir(to):
+    for part in ("std", "selfhost"):
+        shutil.copytree(ROOT / part, to / part)
+    shutil.copy(ROOT / "Cargo.toml", to)
+    rt = to / "selfhost/rt"
+
+    def change(name, f):
+        (rt / name).write_text(f((rt / name).read_text()))
+
+    change("futex.weir", lambda s: replaced(
+        s, "pub fn lock(l: Word) with Futex {\n    if !try_lock(l) { contended(l) }\n}", WEIR_LOCK, "futex.weir"))
+    use = "use rt::futex::{Futex, Word, lock, unlock};"
+    with_jitter = "use rt::futex::{Futex, Word, jitter, lock, unlock};"
+    claim = "            let mine = if k.is_none()"
+    change("shard.weir", lambda s: replaced(
+        replaced(s, use, with_jitter, "shard.weir"), claim, "            jitter();\n" + claim, "shard.weir"))
+
+    def naps(s):
+        s = replaced(s, use, with_jitter, "sched.weir")
+        for head in ("fn lie_down(", "fn get_up("):
+            s = in_fn(s, head, lambda b: re.sub(
+                r"(?m)^    (s\.|t\.get|naps|let last)", r"    jitter();\n    \1",
+                re.sub(r"\) (-> Duty )?\{\n", lambda m: f") {m[1] or ''}with Futex {{\n", b, count=1)), "sched.weir")
+        after = "            s.due = TURN\n        };\n"
+        return replaced(s, after, after + "        jitter();\n", "sched.weir")
+
+    change("sched.weir", naps)
+
+
+def programs(to):
+    """The case's files, each written to `to`."""
+    for part in re.split(r"^-- file ", (ROOT / CASE).read_text(), flags=re.M)[1:]:
+        name, text = part.split("\n", 1)
+        if name.endswith(".weir"):
+            (to / name).write_text(text)
+
+
+def build(dir):
+    weir = Path(os.environ.get("WEIR") or ROOT / "target/release/weir").resolve()
+    self_ = Path(os.environ.get("SELF") or ROOT / "target/selfhost/weir").resolve()
+    env = {k: v for k, v in os.environ.items() if k not in ("WEIR_RT", "WEIR_DEVICE", "WEIR_CPU", "WEIR_ROOT")}
+    jitter_c(dir / "native")
+    jitter_weir(dir / "root")
+    programs(dir)
+    run = lambda args, **more: subprocess.run([str(a) for a in args], check=True, env={**env, **more})
+    out = []
+    for name in PROGRAMS:
+        src, ll = dir / f"{name}.weir", dir / f"{name}.ll"
+        run([weir, "build", "-O", "--emit-llvm", src, "-o", ll], WEIR_ROOT=str(ROOT))
+        native = dir / "native"
+        run(["clang", "-w", "-O2", f"-I{native}", "-o", dir / f"{name}.c", ll, native / "rt.c", native / "rt_dev.c",
+             "-lpthread", "-lm"])
+        run([self_, "build", "-O", src, "-o", dir / f"{name}.self"], WEIR_ROOT=str(dir / "root"))
+        out += [(name, "rt.c", dir / f"{name}.c"), (name, "selfhost/rt", dir / f"{name}.self")]
+    return out, env
+
+
+def main():
+    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 12
+    dir = Path(tempfile.mkdtemp(prefix="rt-jitter-"))
+    built, env = build(dir)
+    bad = 0
+    for name, runtime, program in built:
+        for device in ("uring", "epoll"):
+            hung = 0
+            for seed in range(1, runs + 1):
+                args = [a.format(seed=seed) for a in PROGRAMS[name]]
+                try:
+                    p = subprocess.run([program, *args], env={**env, "WEIR_DEVICE": device}, timeout=TIMEOUT,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    if p.returncode:
+                        sys.exit(f"rt_jitter: {name} on {runtime}, {device}: exit {p.returncode}: {p.stderr[-300:]!r}")
+                except subprocess.TimeoutExpired:
+                    hung += 1
+            bad += hung
+            print(f"{name} {runtime} {device}: {hung} of {runs} hung", flush=True)
+    if bad:
+        sys.exit(f"rt_jitter: {bad} hung: a wake was lost (docs/debugging.md); the programs are in {dir}")
+    shutil.rmtree(dir)
+
+
+if __name__ == "__main__":
+    main()

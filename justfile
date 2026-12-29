@@ -578,10 +578,13 @@ _deep-steps logs base seed jobs="" *flags:
     # The suites check on one thread (.cargo/config.toml): here on several, to the same verdicts.
     step "checks on 4 threads" env WEIR_CHECK_THREADS=4 CARGO_INCREMENTAL=0 XDG_CACHE_HOME={{test_cache}} cargo test -q --profile gate --test corpus --test std
     step "mutants-owed" just mutants-owed "{{base}}" "{{jobs}}" --no-defer {{flags}}
+    step "self-mutants" just self-mutants "{{jobs}}"
     step "gen 100000 6600" just gen 100000 6600
     step "mutate 600 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 600)" env WEIR_MUT_SEED=$seed just mutate 600
     step "fuzz-smoke" just fuzz-smoke
     step "playground-smoke" just playground-smoke
+    # A lost wake of the native schedulers, by pauses at every lock and step of a nap.
+    step "rt-jitter" just rt-jitter 24
     step "native differential" env WEIR_NATIVE_START=1000 WEIR_NATIVE_N=5000 cargo test -q --release --test native generated_programs_differential
     step "model-gen-diff 20000" just model-gen-diff 20000
     step "model-frag-diff 20000" just model-frag-diff 20000
@@ -648,6 +651,7 @@ background jobs="": _host-room
     # The report, written whole, then linked as the last.
     now=$(git rev-parse -q --verify refs/weir/mutated)
     owed=$tree/mutants.land/${from:0:8}-${head:0:8}.txt
+    selves=$tree/mutants.land/self-$(git rev-parse --short=8 "$head").txt
     {
         echo "# Background run at $short"
         echo
@@ -673,11 +677,23 @@ background jobs="": _host-room
             [ ! -f "${olog:-}" ] || grep -E '^(weir-mutants|mutants-owed): |^  entry ' "$olog" | head -n 10 | sed 's/^/    /'
         elif [ -s "$owed" ]; then sed 's/^/- /' "$owed"; else echo "none."; fi
         echo
+        echo "## Mutation survivors of the checker written in Weir"
+        echo
+        # The first pass of all knows no survivor and lists thousands: the report names a few.
+        IFS=$'\t' read -r sc slog < <(awk -F'\t' '$1 == "self-mutants" { print $2 "\t" $4 }' "$logs/steps.tsv") || true
+        case ${sc:-} in
+            0) echo "none that an earlier pass did not know." ;;
+            1) head -n 200 "$selves" | sed 's/^/- /'
+               [ "$(wc -l <"$selves")" -le 200 ] || echo "- and $(($(wc -l <"$selves") - 200)) more in $selves" ;;
+            *) echo "not judged: \`self-mutants\` exited ${sc:-?} before its pass ended (log ${slog:-?}):"
+               [ ! -f "${slog:-}" ] || grep '^self-mutants: ' "$slog" | head -n 10 | sed 's/^/    /' ;;
+        esac
+        echo
         echo "## Findings"
         echo
         found=0
         while IFS=$'\t' read -r name c secs log cmd; do
-            [ "$c" != 0 ] && [ "$name" != mutants-owed ] || continue
+            [ "$c" != 0 ] && [ "$name" != mutants-owed ] && [ "$name" != self-mutants ] || continue
             found=1
             case $name in check) mseed=1 mt="" ;; mutate*) mseed=$seed mt=" 600" ;; *) mseed="" ;; esac
             if [ -n "$mseed" ] && grep -q '^FINDING ' "$log"; then
@@ -699,6 +715,7 @@ background jobs="": _host-room
         echo
         echo "- $logs (each step's \`<nn>.log\`; \`steps.tsv\`)"
         [ ! -s "$owed" ] || echo "- $owed (the pass's survivors as \`mutants-owed\` listed them)"
+        [ ! -s "$selves" ] || echo "- $selves (those of the checker written in Weir)"
     } >"$dir/$short.md.new" && mv "$dir/$short.md.new" "$dir/$short.md" && ln -sfn "$short.md" "$dir/last.md" || { echo "background: cannot write the report $dir/$short.md" >&2; exit 1; }
     echo "background: report $dir/$short.md"
 
@@ -887,6 +904,15 @@ mutants-diff base="HEAD" jobs="" *flags: _tmpdir-on-disk
 # Every mutant (~20000 by `cargo mutants --list`; a milestone pass).
 mutants jobs="": _tmpdir-on-disk
     just weir-mutants {{ if jobs == "" { "" } else { "-j " + jobs } }}
+
+# The mutants of the checker written in Weir, selfhost/check/, and of the interpreter that monitors it,
+# selfhost/interp/, over the corpus and what the surface's cases elaborate to (selfhost/mutants.weir,
+# scripts/self_mutants.sh): those of the functions that changed since the last pass, whose results are in
+# <git common dir>/weir-background/self-mutants/; every one with `--all`, or where no pass has run. Fails
+# where one survives that the last pass did not know, listed in mutants.land/self-<commit>.txt. `jobs`
+# processes at once, every core by default; `check` or `interp` names one of the two.
+self-mutants jobs="" *flags:
+    scripts/self_mutants.sh {{jobs}} {{flags}}
 
 # The mutation driver (mutants/, decision 6101): cargo-mutants lists the mutants, one `gate` build
 # holds them all as mutant schemata, and each mutant runs only the tests that reach its function.
@@ -1108,6 +1134,11 @@ selfhost-build main out *flags:
 # and `diff <a> <b>`, are in scripts/bootstrap.py.
 bootstrap *words:
     @cd "{{invocation_directory()}}" && python3 "{{justfile_directory()}}/scripts/bootstrap.py" {{words}}
+
+# Programs that hang where a native scheduler loses a wake, `runs` times each on both runtimes and
+# devices, with pauses at every lock and step of a nap (scripts/rt_jitter.py).
+rt-jitter runs="12": bootstrap
+    @cd "{{justfile_directory()}}" && cargo build -q --release && python3 scripts/rt_jitter.py {{runs}}
 
 # The `weir` written in Weir, for every directory of yours: one file with std and the runtime in it,
 # which needs nothing beside it. `just bootstrap` makes it where the last is older than its sources.

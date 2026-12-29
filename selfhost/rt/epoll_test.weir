@@ -68,7 +68,8 @@ handler Wire(w: &World) for Sockets {
     fn name(_fd, _peer, _at) {
         0
     }
-    fn poll(_fds, _ns) {
+    fn poll(_fds, ns) {
+        self.w.now.fetch_add(ns ?? 0, SeqCst);
         0
     }
     fn seek(_fd) {
@@ -235,6 +236,26 @@ fn a_connection_refused_or_given_up_closes_its_socket() with Alloc, Panic {
     p.cancel(2, &mut landed);
     assert_eq(all(&mut landed), Buf::from_slice(&[cancelled(2)]));
     assert_eq(w.closes.load(SeqCst), 2);
+    p.close()
+}
+
+#[test]
+fn a_wait_of_less_than_a_millisecond_is_not_longer() with Alloc, Panic {
+    let w = world();
+    with Wire(&w);
+    with Kernel(&w);
+    with Clock(&w);
+    with NoFiles;
+    with NoBell;
+    let (p, landed) = (assert_ok(open(4)), Landed::new());
+    let began = w.now.load(SeqCst);
+    p.submit(Flight::new(1, Timer(200_000)), &mut landed);
+    p.turn(began + 50_000, &mut landed);
+    assert_eq(w.now.load(SeqCst) - began, 50_000);
+    assert_eq(all(&mut landed), Buf::new());
+    p.turn(i64::MAX, &mut landed);
+    assert_eq(w.now.load(SeqCst) - began, 200_000);
+    assert_eq(all(&mut landed), Buf::from_slice(&[ended(1, 0)]));
     p.close()
 }
 
