@@ -157,7 +157,7 @@ Of a body, another module's check may read no more than this (`tool/edited.weir`
 - the clauses and the `finally` of a handler are judged by their bodies, over functions that are known so. What they are at fault for is told, for it hangs on who installs them. An `impl` is used by its trait alone, which its own module holds it to, and has the lines of its entry;
 - one of which nothing is kept is judged with its module, or, where it is std's, the whole program is. Nothing is ever taken for doing nothing.
 
-No `.iface` is read for any of it. `weir check --lib` alone has the other modules' code by their entries, which name the ops that may abort and no other: of any capability that one takes besides, some op is taken to be performed.
+Nothing of it stands by an `.iface`. `weir check --lib` alone has the other modules' code by their entries, which name the ops that may abort and no other: of any capability that one takes besides, some op is taken to be performed.
 
 **How that is held.** After each whole check, `WEIR_CHECK_CACHE=verify` judges the program again with every unit remembered: with none of its modules judged but the entry, and, of a program of up to 8, with each in its turn; of a refused one those at fault are judged with them. It halts unless the faults are the whole's, unless what the judged modules publish is, and unless each remembered unit is told again as it was told (`recalled` in `tool/verdict.weir`, `retold` in `check/entries.weir`). A table of the checker's that remembered units are not put in fails there.
 
