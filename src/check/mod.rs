@@ -332,6 +332,9 @@ struct Checker<'p> {
     cb_abort_holds: Option<BTreeMap<String, Fact>>,
     /// The code unit whose body instance is being checked (R-FrameAlloc's cycle test).
     checking: Option<Unit<'p>>,
+    /// Where the code checked takes an edge through an op that nothing written there names, how
+    /// it comes to it: per place, each op and what tells of it (`record_way`, `record_inside`).
+    ways: HashMap<Span, Vec<(String, eff::Told)>>,
     /// What the declaration or body instance being checked has in scope.
     scope: UnitScope<'p>,
     /// The `comptime for` binders in scope, innermost last, and the variant views of the
@@ -1074,6 +1077,7 @@ impl<'p> Checker<'p> {
             abort_holds: None,
             cb_abort_holds: None,
             checking: None,
+            ways: HashMap::new(),
             scope: UnitScope::default(),
             reflect: reflect::ReflectScope::default(),
             loop_frames: Vec::new(),

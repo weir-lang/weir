@@ -19,8 +19,8 @@ use rt::group::{};
 use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, Working, is_timer};
 use rt::label::{is_killed, label_in, label_of, label_out};
 use rt::park::{cancel_named, group_of, plain, was_cancelled};
-use rt::shard::{free_slot, my_shard, naps, next, notify, notify_quiet, quiet, shards};
-use rt::shard::{ready_on, take_held, tell_progress};
+use rt::shard::{AWAKE, Duty, OPEN, any, choose_self, look, free_slot, my_shard, naps, next, notify, notify_quiet, quiet};
+use rt::shard::{ready_on, shards, take_held, tell_progress};
 use rt::slots::{Answer, CHUNKS, Completion, DONE, EMPTY, Frame, GROUP, INFLIGHT, JOINED, JOINING, MAPPED};
 use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Serial, Shard, Slot, Store, TABLE, TURN, Table};
 use rt::slots::{Ticket, alloc, chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
@@ -103,8 +103,9 @@ export "C" fn weir_rt_slot_drop(at: usize) with Alloc, Backed, Futex, Heap, Host
 
 // ── What is ready ──
 
-// Readies a new task. It goes to a thread that sleeps, where one does: this thread's own queue it
-// would take back before the sleeper could steal it.
+// Readies a new task, or one that puts itself back. A new one goes to a thread that sleeps, where
+// one does: this thread's own queue it would take back before the sleeper could steal it. One that
+// has run here stays, as a woken one does.
 export "C" fn weir_rt_slot_push_ready(t: usize, k: usize) with Working {
     let t = table(t);
     let k: At<Frame> = At(k);
@@ -113,7 +114,12 @@ export "C" fn weir_rt_slot_push_ready(t: usize, k: usize) with Working {
     // A task that has run puts itself back.
     if !is_real() && k.get().state != 0 { me.get().yields +%= 1 };
     // A sleeper this read misses finds the task by the notice of `ready`.
-    if 0 < t.get().sleepers.load(Relaxed) && notify(t, false, me, k) { return };
+    if 0 < t.get().sleepers.load(Relaxed)
+        && (k.get().state == 0 || !may_be_chosen())
+        && notify(t, me, k, 0)
+    {
+        return
+    };
     ready_on(t, me, k, 0)
 }
 
@@ -131,9 +137,11 @@ export "C" fn weir_rt_slot_next(t: usize) -> i64 with Working {
     let s = me.get();
     if s.hand.load(Relaxed) != 0 { halt("`slot_next` with a continuation in hand") };
     s.none_inflight = -1;
-    s.owes = false;
     let k = find(me);
-    if k.is_none() { found_none(t, me) } else { taken(s, k) }
+    if k.is_none() { return found_none(t, me) };
+    // As one that reaped last, before it looked for work.
+    if s.owed != 0 { Duty::kept(s).serve(t, me) };
+    taken(s, k)
 }
 
 // `k` is in the thread's hand.
@@ -189,13 +197,16 @@ fn find_at_turn(me: At<Shard>) -> At<Frame> with Working {
 }
 
 // Waits for a continuation, on a thread of a `par`, or, `Err`, until the table is quiet with so many
-// in flight. One that is to give way waits first, though a continuation is ready.
+// in flight. One that is to give way waits first, though a continuation is ready. What the thread was
+// chosen for meanwhile it serves before it leaves.
 #[inline(never)]
 fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working {
     if may_nap(me) { return nap_next(t, me) };
+    if may_be_chosen() { return lock_next(t, me) };
     let s = me.get();
     let table = t.get();
     let serial = mine().serial;
+    let duty = Duty::kept(s);
     loop {
         enter();
         table.locked_sleepers.fetch_add(1, SeqCst);
@@ -208,33 +219,137 @@ fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working
             At(0)
         };
         if !to.is_none() { s.gave = s.due };
+        let on = table.batches_on.load(SeqCst);
         let k = if to.is_none() { next(me) } else { At(0) };
         let rest = if k.is_none() && to.is_none() { quiet(t) } else { None };
         if k.is_none() && rest.is_none() {
-            block_giving(NEXT, me.0, 0, to);
-            if serial.is_none() {
-                k = next(me);
-                if k.is_none() { rest = quiet(t) }
+            if !serial.is_none() {
+                let _ = block_giving(NEXT, me.0, 0, to, i64::MAX);
+            } else {
+                let (left, again) = duty.looks_again(t, on);
+                duty = left;
+                if !again {
+                    duty = duty.and(Duty::new(block_giving(NEXT, me.0, 0, to, i64::MAX)), t);
+                    k = next(me);
+                    if k.is_none() { rest = quiet(t) }
+                }
             }
         };
         s.idle.store(0, SeqCst);
         table.sleepers.fetch_sub(1, SeqCst);
         table.locked_sleepers.fetch_sub(1, SeqCst);
         leave();
-        if !k.is_none() { return Ok(k) };
-        if let Some(inflight) = rest { return Err(inflight) };
         // One that takes turns begins again, as the interpreter does: the threads beside it took
         // continuations of the same row meanwhile.
-        k = find(me);
-        if !k.is_none() { return Ok(k) }
+        if k.is_none() && rest.is_none() { k = find(me) };
+        if k.is_none() && rest.is_none() { continue };
+        duty.serve(t, me);
+        return match rest {
+            Some(inflight) => Err(inflight),
+            None => Ok(k),
+        }
+    }
+}
+
+// `nap_next` for a thread with no worker, which waits for its signal under the runtime's lock. It
+// looks with a grace before it takes the lock, and again under it, counted, so that a push the
+// second look misses chooses it.
+fn lock_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working {
+    let table = t.get();
+    let s = me.get();
+    let duty = Duty::kept(s);
+    let watch = Watch { on: false, looks: 0 };
+    loop {
+        let (k, _left) = look(me, &duty, true);
+        let rest: Option<i64> = None;
+        if k.is_none() {
+            enter();
+            table.locked_sleepers.fetch_add(1, SeqCst);
+            table.sleepers.fetch_add(1, SeqCst);
+            s.idle.store(1, SeqCst);
+            let left = false;
+            (k, left) = look(me, &duty, false);
+            if k.is_none() { rest = quiet(t) };
+            if k.is_none() && rest.is_none() {
+                duty = duty.and(watch.goes_on(t, left), t);
+                let (kept, again) = duty.is_due(t);
+                duty = kept;
+                if !again {
+                    duty = duty.and(Duty::new(block_giving(NEXT, me.0, 0, At(0), watch.until())), t)
+                }
+            };
+            s.idle.store(0, SeqCst);
+            table.sleepers.fetch_sub(1, SeqCst);
+            table.locked_sleepers.fetch_sub(1, SeqCst);
+            leave()
+        };
+        if k.is_none() && rest.is_none() { continue };
+        duty.and(watch.end(t), t).serve(t, me);
+        return match rest {
+            Some(inflight) => Err(inflight),
+            None => Ok(k),
+        }
+    }
+}
+
+// ── The watch ──
+//
+// A push that leaves one continuation on the shard of the thread that runs its pusher wakes nobody
+// while one sleeper watches (docs/state-machines.md R-Watch): it looks at every shard again and
+// again, and takes what its owner did not.
+
+// The longest a watcher sleeps, in nanoseconds, and how many looks in a row that meet no lone
+// continuation end its watch.
+const WATCH: i64 = 50_000;
+
+const LOOKS: i32 = 16;
+
+// A thread's part in the watch, between its looks in one `slot_next`: whether it is the watcher, and
+// how many of its looks in a row left nothing. It cannot be dropped: a watch ends in a `Duty`, for
+// what a push told nobody of because it read `watch` 1.
+struct Watch: linear {
+    on: Bool,
+    looks: i32,
+}
+
+impl Watch {
+    // After a look that took nothing, and `left` a lone continuation or not. So a thread that leaves
+    // one finds `watch` set or sets it. What it owes where its watch is over.
+    fn goes_on(&mut self, t: At<Table>, left: Bool) -> Duty {
+        let watch = &t.get().watch;
+        if left {
+            self.looks = 0;
+            if !self.on { self.on = watch.compare_exchange(0, 1, SeqCst, SeqCst).is_ok() }
+        } else if self.on {
+            self.looks +%= 1;
+            if self.looks == LOOKS {
+                self.on = false;
+                watch.store(0, SeqCst);
+                return any()
+            }
+        };
+        Duty::new(0)
+    }
+
+    // Until when its thread sleeps: the watcher for `WATCH`, any other until it is chosen.
+    fn until(&self) -> i64 with Futex {
+        if self.on { now() +% WATCH } else { i64::MAX }
+    }
+
+    fn end(self, t: At<Table>) -> Duty {
+        let on = self.on;
+        discard self;
+        if !on { return Duty::new(0) };
+        t.get().watch.store(0, SeqCst);
+        any()
     }
 }
 
 // ── Naps ──
 //
-// A thread with a worker sleeps with no lock: its bit of `napping` is raised before each scan, and it
-// pumps its worker between them. Whoever chooses it lowers the bit, and it raises it again before
-// it scans again; one that chose it of an earlier nap costs a scan.
+// A thread with a worker sleeps with no lock and pumps its worker between scans. Its bit of `napping`
+// says no more than that it naps, for who looks for a sleeper; whether it may be chosen is in its
+// word alone (`Shard::choice`): `OPEN` before each scan, then what another chose it for.
 
 fn may_nap(me: At<Shard>) -> Bool {
     let own = mine();
@@ -245,54 +360,72 @@ fn lie_down(t: At<Table>, me: At<Shard>) {
     let s = me.get();
     s.idle.store(1, SeqCst);
     s.worker.store(mine().seat -% 1, Relaxed);
-    s.chosen.store(0, Relaxed);
     t.get().sleepers.fetch_add(1, SeqCst);
+    s.choice.store(OPEN, SeqCst);
     naps(t, me, true)
 }
 
-fn get_up(t: At<Table>, me: At<Shard>) {
+// The last choice made of it. From here on nobody may choose it.
+fn get_up(t: At<Table>, me: At<Shard>) -> Duty {
+    let s = me.get();
+    s.idle.store(0, SeqCst);
+    let last = Duty::new(s.choice.swap(AWAKE, SeqCst));
     naps(t, me, false);
     t.get().sleepers.fetch_sub(1, SeqCst);
-    me.get().idle.store(0, SeqCst)
+    last
 }
 
 fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working {
+    let s = me.get();
+    let duty = Duty::kept(s);
+    let watch = Watch { on: false, looks: 0 };
     lie_down(t, me);
     loop {
-        let k = next(me);
-        if !k.is_none() {
-            get_up(t, me);
-            return Ok(k)
+        let (k, left) = look(me, &duty, true);
+        // Asked though it left one, whose owner may have run it since: the finisher of a table gone
+        // quiet wakes every thread but itself, and a steal that found nothing makes this one that.
+        let rest = if k.is_none() { quiet(t) } else { None };
+        if !k.is_none() || rest.is_some() {
+            duty.and(get_up(t, me), t).and(watch.end(t), t).serve(t, me);
+            return match rest {
+                Some(inflight) => Err(inflight),
+                None => Ok(k),
+            }
         };
-        if let Some(inflight) = quiet(t) {
-            get_up(t, me);
-            return Err(inflight)
+        duty = duty.and(watch.goes_on(t, left), t);
+        let (kept, again) = duty.is_due(t);
+        duty = kept;
+        if !again {
+            pump_idle(s, watch.until());
+            s.due = TURN
         };
-        pump_idle(me.get());
-        me.get().due = TURN;
-        if me.get().chosen.swap(0, SeqCst) != 0 { naps(t, me, true) }
+        if s.choice.load(SeqCst) != OPEN {
+            duty = duty.and(Duty::new(s.choice.swap(OPEN, SeqCst)), t)
+        }
     }
 }
 
 // Until an op of the table completed since `reaped` was `need`, or there may be work for this thread.
-// Another thread's completions do not end it: what they ready is that thread's own.
-fn nap_reap(t: At<Table>, me: At<Shard>, need: i64) with Working {
+// Another thread's completions do not end it: what they ready is that thread's own. One that
+// `passed` a choice on does not look for what was queued before it lay down.
+fn nap_reap(t: At<Table>, me: At<Shard>, need: i64, passed: Bool) with Working {
     let s = me.get();
     let table = t.get();
     lie_down(t, me);
+    if !passed { choose_self(t, s) };
     // One woken at once pumps still: a loop that reaps before it takes would never apply its own
     // timers, while what is queued here is an idle owner's to take and no other's.
-    if is_woken(s) { pump_idle(s) };
+    if is_woken(s) { pump_idle(s, i64::MAX) };
     while table.reaped.load(SeqCst) == need
         && s.len.load(SeqCst) <= 0
-        && s.chosen.load(SeqCst) == 0
+        && s.choice.load(SeqCst) == OPEN
     {
-        pump_idle(s)
+        pump_idle(s, i64::MAX)
     };
-    get_up(t, me);
+    get_up(t, me).keep(s);
     if table.reaped.load(SeqCst) == need {
         enter();
-        s.owes = !reap_listed(t);
+        let _ = reap_listed(t);
         leave()
     }
 }
@@ -593,14 +726,11 @@ export "C" fn weir_rt_slot_reap(t: usize) -> i64 with Working {
     };
     let me: At<Shard> = if may_be_chosen() { my_shard(t) } else { At(0) };
     // Chosen for work and back here without a look for it: another is chosen, once.
-    let passed = !me.is_none() && me.get().owes;
-    if passed {
-        me.get().owes = false;
-        let _ = notify(t, false, me, At(0));
-    };
+    let passed = !me.is_none() && me.get().owed != 0;
+    if passed { Duty::kept(me.get()).serve(t, me) };
     if !me.is_none() && table.first.load(Relaxed) == 0 && may_nap(me) {
         leave();
-        nap_reap(t, me, need);
+        nap_reap(t, me, need, passed);
         return 1
     };
     if *in_par() == 0 && (!is_real() || is_all_simulated(t)) { deadlock() };
@@ -628,16 +758,16 @@ fn reap_asleep(t: At<Table>, me: At<Shard>, need: i64, passed: Bool) -> Bool wit
     table.locked_sleepers.fetch_add(1, SeqCst);
     table.sleepers.fetch_add(1, SeqCst);
     let queued = !passed && shards(t).any(|s| 0 < s.get().len.load(SeqCst));
-    if !queued {
+    if queued {
+        any().keep(me.get())
+    } else {
         shared().reapers.fetch_add(1, SeqCst);
-        block_on(REAP, t.0, need);
+        Duty::new(block_giving(REAP, t.0, need, At(0), i64::MAX)).keep(me.get());
         shared().reapers.fetch_sub(1, SeqCst);
     };
     table.sleepers.fetch_sub(1, SeqCst);
     table.locked_sleepers.fetch_sub(1, SeqCst);
-    let completed = table.reaped.load(SeqCst) != need || reap_listed(t);
-    if !completed { me.get().owes = true };
-    completed
+    table.reaped.load(SeqCst) != need || reap_listed(t)
 }
 
 // ── The loopback network's, completed as the program says ──

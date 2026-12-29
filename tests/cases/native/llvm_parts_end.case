@@ -12,7 +12,8 @@ fn main() -> Int { three(two(1)) }
 -- file waits
 #!/bin/sh
 # A clang that never ends, behind a script that waits for it as a wrapper may.
-[ "$1" = --version ] && exec clang "$@"
+[ "$1" = --version ] && [ ! -e early ] && exec clang "$@"
+[ -e through ] && case " $* " in *" -c "*) exec clang "$@";; esac
 sleep 86397
 exit
 -- file slow
@@ -24,17 +25,42 @@ export TMPDIR=$PWD/tmp; mkdir tmp; chmod +x waits slow
 # Those of this case alone: another may run beside it.
 clangs() { for d in /proc/[0-9]*; do [ "$(readlink $d/cwd)" = "$PWD" ] && tr '\0' ' ' < $d/cmdline 2> /dev/null | grep -x 'sleep 86397 '; done | wc -l; }
 # A shell has its background programs ignore SIGINT and SIGQUIT.
-build() { exec env --default-signal=HUP,INT,QUIT $1 WEIR_BACKEND= WEIR_BUILD_PARTS=4 WEIR_CLANG=./$2 "$WEIR" build -O -o p p.weir; }
+build() { exec env --default-signal=HUP,INT,QUIT $1 WEIR_BACKEND= WEIR_CLANG=./$2 "$WEIR" build -O ${3:---parts 99} -o p p.weir; }
+# Until it is so, or build $w is gone.
+until_so() { until "$@" || ! kill -0 $w 2> /dev/null; do sleep 0.05; done; }
+begun() { [ $(clangs) -ge 1 ]; }
+# What a `weir` that ends none of them left would sleep for a day, holding what this shell has open.
+clear() {
+    for d in /proc/[0-9]*
+    do
+        [ "$(readlink $d/cwd)" = "$PWD" ] && tr '\0' ' ' < $d/cmdline 2> /dev/null | grep -q '^/bin/sh ./waits\|^sleep 86397' && kill ${d#/proc/}
+    done 2> /dev/null
+}
 for s in HUP INT QUIT TERM
 do
     build "" waits & w=$!
-    until [ $(clangs) -ge 1 ]; do sleep 0.05; done
+    until_so begun
     kill -$s $w; wait $w 2> /dev/null; r=$?
     for i in 1 2 3 4 5 6 7 8 9; do [ $(clangs) = 0 ] || sleep 0.1; done
     echo "$s: ends $r, $(clangs) clangs and $(ls tmp | wc -l) files left"
+    clear
+done
+# The one that is asked for its version is a clang too.
+touch early; build "" waits & w=$!
+until_so begun
+kill -TERM $w; wait $w 2> /dev/null; r=$?; sleep 0.3; echo "early: ends $r, $(clangs) clangs and $(ls tmp | wc -l) files left"; clear
+# With `--tsan` one clang at a time compiles the runtime, into the cache, and then the program.
+rm early; export XDG_CACHE_HOME=$PWD/cache
+for at in runtime program
+do
+    build "" waits --tsan & w=$!
+    until_so begun
+    kill -TERM $w; wait $w 2> /dev/null; r=$?; sleep 0.3
+    echo "tsan, $at: ends $r, $(clangs) clangs, $(ls tmp | wc -l) files and $(find cache -name 'weir-rt-*' | wc -l) directories left"; clear
+    touch through
 done
 build --ignore-signal=HUP slow & w=$!
-until [ -e held ]; do sleep 0.05; done
+until_so [ -e held ]
 kill -HUP $w; wait $w; echo "ignored: ends $?, $(ls tmp | wc -l) files left"
 sort -u held; [ $(wc -l < held) -gt 1 ] && echo "in parts"
 WEIR_RT=--report ./p | head -1
@@ -44,6 +70,9 @@ HUP: ends 129, 0 clangs and 0 files left
 INT: ends 130, 0 clangs and 0 files left
 QUIT: ends 131, 0 clangs and 0 files left
 TERM: ends 143, 0 clangs and 0 files left
+early: ends 143, 0 clangs and 0 files left
+tsan, runtime: ends 143, 0 clangs, 0 files and 0 directories left
+tsan, program: ends 143, 0 clangs, 0 files and 0 directories left
 ignored: ends 0, 0 files left
 SigBlk:	0000000000000000
 in parts

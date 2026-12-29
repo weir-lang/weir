@@ -342,6 +342,7 @@ impl Regions<'_> {
             name: name.clone(),
             bound: TypeBoundDecl {
                 sort: ParamSort::Region,
+                span: Some(span),
                 ..TypeBoundDecl::default()
             },
             default: None,

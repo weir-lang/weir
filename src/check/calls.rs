@@ -3550,7 +3550,7 @@ impl<'p> Checker<'p> {
             eff.takes.retain(|t| t.cap != u);
             eff.settle(u);
         }
-        eff.unmigrate_through(&cap_param_uids);
+        eff.unmove_through(&cap_param_uids);
         // An unseen backing the body runs on what it captures runs wherever the closure runs (a
         // call, a perform or a child's start it is handed to): its stand-in names what that
         // reaches here. One of its own parameters' owners is the backing its caller hands it,
@@ -4417,6 +4417,7 @@ impl<'p> Checker<'p> {
             _ => here.cleanup_on = here.susp_on.clone(),
         }
         for c in a.closures.iter().flatten() {
+            self.record_inside(&c.eff, span);
             here.join_here(c.eff.clone());
         }
         here.calls.extend(ctx.callback_args(args));
@@ -4903,7 +4904,8 @@ impl<'p> Checker<'p> {
             for x in c.eff.beyond(allowed.edges) {
                 let msg = format!("{what}, but {x}");
                 let at = x.at.unwrap_or(arg.span);
-                self.err_blamed(rule, at, msg, Vec::new(), vec![x.why]);
+                let notes = self.way(&x, Some(at)).into_iter().collect();
+                self.err_blamed(rule, at, msg, notes, vec![x.why]);
             }
             // A closure carries the capabilities it captures (R-BoundSupply clause 2): one of an
             // effect the bound admits is handed to the callee; any other is in the residual.
@@ -5008,29 +5010,31 @@ impl<'p> Checker<'p> {
 
     /// R-Envelope clauses 1, 12: closure `c`, meeting a callback type where it is supplied for a
     /// parameter or bound to a typed `let` (`who` names it), takes edges within `env`, that
-    /// type's envelope there (a callee's `ε_f`, a declared limit; `whose` names it); only its
-    /// edges within `judged` are this check's, the others another rule's at the same site.
-    /// False when it takes others, reported at `span`.
+    /// type's envelope there (a callee's `ε_f`, a declared limit); only its edges within `judged`
+    /// are this check's, the others another rule's at the same site. False when it takes others,
+    /// reported at `span`.
     pub(super) fn supplied_within(
         &mut self,
         c: &ClosureSig,
         (env, judged): (Edges, Edges),
-        (who, whose): (impl FnOnce() -> String, impl FnOnce() -> String),
+        who: impl FnOnce() -> String,
         span: Span,
     ) -> bool {
         let edges = c.eff.edges().intersect(judged);
         if edges.subset(env) {
             return true;
         }
-        let extra = edges.minus(env);
-        self.err_blamed(
-            Rule::Envelope,
-            span,
-            format!("{} takes edges {edges}, outside {} {env}", who(), whose()),
-            Vec::new(),
-            vec![c.eff.edges_why(extra)],
-        );
+        self.breaks_envelope((&c.eff, edges.minus(env)), &who(), span);
         false
+    }
+
+    /// R-Envelope: code of effect `eff`, which `who` names, takes the edges `extra`, which it is
+    /// held to take none of: reported at `span`, with where and how it does.
+    fn breaks_envelope(&mut self, (eff, extra): (&Eff, Edges), who: &str, span: Span) {
+        if let Some(x) = eff.breach(extra) {
+            let notes = self.way(&x, Some(span)).into_iter().collect();
+            self.err_blamed(Rule::Envelope, span, x.against(who), notes, vec![x.why]);
+        }
     }
 
     /// A call of a `fn` value named `callee` whose type writes envelope `env` (if any) and
@@ -5217,7 +5221,7 @@ impl<'p> Checker<'p> {
     pub(super) fn within_check(
         &mut self,
         (ctx, flow): (&Ctx, &Flow),
-        (written, body): (&BoundExpr, &Block),
+        written: &BoundExpr,
         (eff, destroyed): (&Eff, &BTreeSet<String>),
         span: Span,
     ) {
@@ -5243,15 +5247,10 @@ impl<'p> Checker<'p> {
             }
         }
         for x in eff.beyond(bound.edges) {
-            let msg = format!("{x}, but this block promises not to");
-            let notes = x.through(body).into_iter().chain(note()).collect();
-            self.err_blamed(
-                Rule::Residual,
-                x.at.unwrap_or(span),
-                msg,
-                notes,
-                vec![x.why],
-            );
+            let at = x.at.unwrap_or(span);
+            let notes = self.way(&x, Some(at)).into_iter().chain(note()).collect();
+            let msg = x.against("this block");
+            self.err_blamed(Rule::Residual, at, msg, notes, vec![x.why]);
         }
         // A capability from outside it uses, and one it runs as the backing of an owner from
         // outside (an allocation through it, a `gen_new`, a callee entering it: `eff.backs`),
@@ -6472,6 +6471,11 @@ impl<'p> Checker<'p> {
                     s: false,
                 });
             }
+            // One it is given may do all that the capability can, seen here or not.
+            for c in (sum.given.iter()).filter_map(|&(_, j)| got.get(j?)) {
+                let takes = here.takes.iter().filter(|t| t.cap == c.uid);
+                self.record_way(takes, span, &eff::Taking::Hands(callee, c.sig.key()));
+            }
             // A callback passed on, or one the passed closure calls, takes the callee's envelope.
             let mut calls = ctx.callback_args(std::slice::from_ref(a));
             // What it does with the capabilities the callee calls it with, a callback of this
@@ -6613,9 +6617,8 @@ impl<'p> Checker<'p> {
                 pin.nodes.extend(flow.reach(o));
             }
             if let Some(c) = c {
-                let who = || format!("the callback passed for `{}`", p.name);
-                let whose = || format!("`{callee}`'s envelope");
-                let within = self.supplied_within(c, (sum.env, Edges::ALL), (who, whose), span);
+                let who = || format!("the callback passed for `{}` of `{callee}`", p.name);
+                let within = self.supplied_within(c, (sum.env, Edges::ALL), who, span);
                 if within && sum.locked && (c.eff.sched || c.eff.migrates()) {
                     // The callee runs it under a lock (R-Envelope clause 8).
                     let mut why = c.eff.sched_why();
@@ -6653,6 +6656,7 @@ impl<'p> Checker<'p> {
                         );
                     }
                 }
+                self.record_inside(&c.eff, span);
                 here.join_here(c.eff.clone());
                 calls.extend(c.eff.calls.iter().cloned());
             }
@@ -8232,7 +8236,7 @@ impl<'p> Checker<'p> {
                     held = held.handed_task(k.level);
                     held.settle(k.uid);
                 }
-                taken.join_here(held);
+                taken.join_inside(held);
                 // A callback parameter it calls runs in the task, whose edges this code cannot
                 // see: they may go only to the executor (R-Held clause 8). The caller checks the
                 // closure it supplies against the instance supplied for that capability
@@ -8251,7 +8255,7 @@ impl<'p> Checker<'p> {
                     false => ctx.pin_callbacks(&c.eff.calls, &pin),
                 }
             } else {
-                taken.join_here(c.eff.clone());
+                taken.join_inside(c.eff.clone());
                 inline.join_here(c.eff.clone());
             }
         }
@@ -8264,7 +8268,8 @@ impl<'p> Checker<'p> {
         let tasks = self.held_args(ctx, flow, &info, (&decl.params, &forwards), args, &a);
         let kind = info.sig.kinds.get(op).copied().unwrap_or(decl.kind);
         let mut here = self.op_eff(ctx, &info, op);
-        here.join(taken.clone());
+        self.record_inside(&taken, span);
+        here.join_here(taken.clone());
         // An exclusive clause runs its callback arguments under the receiver loan: one that
         // reaches a scheduling point leaves the loan held there (R-Loan).
         if info.sig.attrs.recv == Recv::Excl && taken.sched {
@@ -8352,10 +8357,15 @@ impl<'p> Checker<'p> {
                 );
                 self.err(Rule::Conform, span, halting(why));
             }
-            if edges != Edges::default() {
-                let why = format!("the callback takes edges {edges}");
-                let blame = vec![taken.edges_why(edges)];
-                self.err_blamed(Rule::Conform, span, halting(why), Vec::new(), blame);
+            if let Some(x) = taken.breach(edges) {
+                let notes = self.way(&x, Some(span)).into_iter().collect();
+                self.err_blamed(
+                    Rule::Conform,
+                    span,
+                    halting(x.to_string()),
+                    notes,
+                    vec![x.why],
+                );
             }
             if taken.diverge {
                 let notes = (taken.diverge_site().into_iter())
@@ -8412,14 +8422,9 @@ impl<'p> Checker<'p> {
                 vec![taken.susp_why(|_| true), recv],
             );
         } else if !edges.subset(arg_env) {
-            let extra = edges.minus(arg_env);
-            self.err_blamed(
-                Rule::Envelope,
-                span,
-                format!("`{cap}.{op}` is `{kind}`: its clause runs this callback argument where R-Edge admits only {arg_env}, and the callback takes edges {edges}"),
-                Vec::new(),
-                vec![taken.edges_why(extra)],
-            );
+            let who =
+                format!("the callback passed to `{cap}.{op}`, which its `{kind}` clause runs,");
+            self.breaks_envelope((&taken, edges.minus(arg_env)), &who, span);
         }
         ctx.restrict_callbacks(&taken.calls, arg_env);
         // Each argument meets its parameter's declared limit as a callee's envelope is met
@@ -8435,9 +8440,8 @@ impl<'p> Checker<'p> {
             let mut calls = ctx.callback_args(std::slice::from_ref(arg));
             if let Some(c) = c.as_deref() {
                 let judged = if p.held { Edges::ALL } else { arg_env };
-                let who = || format!("the callback passed for `{}`", p.name);
-                let whose = || format!("`{cap}.{op}`'s declared envelope");
-                self.supplied_within(c, (env, judged), (who, whose), span);
+                let who = || format!("the callback passed for `{}` of `{cap}.{op}`", p.name);
+                self.supplied_within(c, (env, judged), who, span);
                 calls.extend(c.eff.calls.iter().cloned());
             }
             ctx.restrict_callbacks(&calls, env);
@@ -9485,10 +9489,11 @@ impl<'p> Checker<'p> {
             (&format!("an argument of `{cap}.{op}`"), span),
         );
         if let Some(c) = &closure {
-            taken.join_here(c.eff.clone());
+            taken.join_inside(c.eff.clone());
         }
         let mut here = self.op_eff(ctx, info, op);
-        here.join(taken.clone());
+        self.record_inside(&taken, span);
+        here.join_here(taken.clone());
         // The lock calls the callback on the payload (R-Envelope clause 8), the call a call by
         // name makes (`fn_value_call`), its value argument the `&Mutex`: an envelope its type
         // writes is entered, handed what the payload carries, and a body this code does not see
@@ -9520,16 +9525,8 @@ impl<'p> Checker<'p> {
         }
         // R-LockEnvelope: the critical section may not suspend (envelope is at most `{A}`).
         if !taken.susp.is_empty() {
-            self.err_blamed(
-                Rule::Envelope,
-                span,
-                format!(
-                    "`{cap}.{op}` holds the lock across its callback, whose envelope is at most {{A}} (R-LockEnvelope), and the callback takes edges {}",
-                    taken.edges()
-                ),
-                Vec::new(),
-                vec![taken.susp_why(|_| true)],
-            );
+            let who = format!("the callback of `{cap}.{op}`, which runs under the lock,");
+            self.breaks_envelope((&taken, ONLY_S), &who, span);
         } else if taken.sched || taken.migrates() {
             // Inside the callback too: a suspension it handles itself is a scheduling point,
             // where another task may run and lock the mutex again, and a migration moves the

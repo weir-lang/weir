@@ -1821,6 +1821,8 @@ impl<'p> Checker<'p> {
             // Callbacks the body calls are crossed by the same cleanup: they must not abort.
             ctx.restrict_callbacks(&beff.calls, NO_ABORT);
         }
+        self.record_way(fin.takes.iter(), span, &eff::Taking::Finally(handler));
+        self.record_way(esc.takes.iter(), span, &eff::Taking::Clause(handler));
         eff.join_here(fin);
         eff.join(exit_eff);
         // A callback parameter a clause runs is no parameter of this code: its closure is a
@@ -4305,13 +4307,13 @@ impl<'p> Checker<'p> {
                 ),
                 _ => String::new(),
             };
-            self.err_blamed(
-                Rule::Conform,
-                eff.edge_site(extra).unwrap_or(cl.span),
-                format!("edges {extra} escape `{}` clause `{}`{fix}", cl.kind, cl.op),
-                Vec::new(),
-                vec![eff.edges_why(extra)],
-            );
+            let who = format!("`{}` clause `{}`", cl.kind, cl.op);
+            if let Some(x) = eff.breach(extra) {
+                let at = x.at.unwrap_or(cl.span);
+                let msg = format!("{}{fix}", x.against(&who));
+                let notes = self.way(&x, Some(at)).into_iter().collect();
+                self.err_blamed(Rule::Conform, at, msg, notes, vec![x.why]);
+            }
         }
         // What the clause holds across its calls of callback arguments: the perform site
         // knows neither the frame's portability nor another callback's captures.

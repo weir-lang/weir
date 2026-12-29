@@ -1,0 +1,43 @@
+// What passing a message between tasks costs: a token goes round a ring of tasks, each sending it on
+// to the next through a channel, so that one task is ready at any time. `ring <tasks> <workers>
+// <hops>` prints the nanoseconds a hop.
+use std::buf::{Buf};
+use std::env::{args};
+use std::string::{println};
+use std::sync::{Channel};
+use std::task::{Pool, Scope, Tasks};
+use std::time::{Instant};
+
+// The task that installs the pool is one of the ring's `tasks`.
+fn round(tasks: usize, hops: Int) -> Int with Alloc, Lock, Panic, Tasks {
+    let k = tasks - 1;
+    let n = hops / tasks.wrap::<Int>();
+    let links: Buf<Channel<u64>> = Buf::new();
+    for _ in 0..tasks { links.push(Channel::new(64)) };
+    let start = Instant::now();
+    with Scope(open()) {
+        for i in 0..k {
+            let (from, to) = (&links[i], &links[i + 1]);
+            fork(|| {
+                while let Some(v) = from.recv() {
+                    let _ = to.send(v);
+                }
+            })
+        };
+        for _ in 0..n {
+            let _ = links[0].send(1);
+            let _ = links[k].recv();
+        };
+        for l in &links { l.close() }
+    };
+    start.elapsed().as_nanos() / (n * tasks.wrap::<Int>())
+}
+
+fn main() with Alloc, Env, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    let a = args();
+    let n = |i: usize| a[i].parse_u64().ok().expect("ring <tasks> <workers> <hops>");
+    let (tasks, workers) = (n(0).wrap::<usize>(), n(1).wrap::<usize>());
+    let hops = n(2).wrap::<Int>();
+    with Pool(slots(), workers, atomic(false));
+    println(f"{round(tasks, hops)}")
+}

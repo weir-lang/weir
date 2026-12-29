@@ -666,6 +666,8 @@ impl<'p> Checker<'p> {
         }
         here.join(call_eff(&param_used, None, reach, ctx.shield));
         here.clear_aborts();
+        let pauses = here.takes.iter().filter(|t| t.susp);
+        self.record_way(pauses, span, &eff::Taking::Drop(ty));
         let given = [origins.clone()];
         let at = (span, what.as_str());
         self.glue_point(ctx, flow, glue, (&mut here, &eff), (ty, &origins), at);

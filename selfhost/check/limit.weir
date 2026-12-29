@@ -17,7 +17,7 @@ use check::report::{Checking, Rule};
 use check::row::{Act, Atom, By, CodeId, Did, Follow, GROUNDS, Given_, Passed, Taker, Unit_, aborts, charge, own_effect, pauses, root_aborts, supplies_of};
 use check::say_cap::{ground_name};
 use check::say_supply;
-use check::say_supply::{Breaks, Site};
+use check::say_supply::{Breaks, Broken, Site};
 use check::show;
 use check::types::{EffectId};
 use elab::name;
@@ -141,6 +141,24 @@ fn first(cx: &Cx, f: &Follow, x: &Extent, l: Admits, is: Breaks) -> Option<Leavi
     };
     let (a, _, op) = out?;
     Some(Leaving { line: a.line, event: true, what: What::Takes(is, op, a) })
+}
+
+// What `acts` of unit `u` do that takes an edge not among `by`, where that is one fault whatever does: the
+// first pause, else the first abort but one that a bound of the unit's parameters is to rule out.
+pub fn breaking(cx: &Cx, f: &Follow, u: usize, acts: Buf<Act>, by: Edges) -> Option<Broken> with
+    Alloc,
+    Panic,
+{
+    let aborts = acts.iter().find(|a| a.did is Did::Aborts).copied();
+    let x = Extent::new(f, u, acts, f.caps_of(cx, u), true, true);
+    let l = Admits { suspends: by.s, aborts: by.a, ..WHOLE };
+    for is in [Breaks::Pauses, Breaks::Aborts] {
+        if if is is Pauses { by.s } else { by.a } { continue };
+        if let Some(Leaving { what: What::Takes(_, op, a), .. }) = first(cx, f, &x, l, is) {
+            return Some(Broken { is, op: Some(op), by: Some(a) })
+        }
+    };
+    if by.a { None } else { Some(Broken { is: Breaks::Aborts, op: None, by: aborts }) }
 }
 
 // Where what `x` does leaves `l`, once for each atom, once for its pauses and once for its aborts.

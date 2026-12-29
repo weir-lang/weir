@@ -586,6 +586,14 @@ static int rd_register(Worker *w, int fd, uint32_t reg, uint32_t want) {
  * their count, each read by `rd_event`, or -1 and errno. */
 static int rd_wait(Worker *w, int64_t ns) {
 #if defined(__linux__)
+  /* `epoll_wait` counts milliseconds: a shorter wait is one for the epoll instance itself, which
+   * reads as ready while it has an event. */
+  if (ns > 0 && ns < 1000000) {
+    struct pollfd p = {w->epfd, POLLIN, 0};
+    struct timespec ts = ns_to_ts(ns);
+    if (ppoll(&p, 1, &ts, NULL) < 0) return -1;
+    ns = 0;
+  }
   return epoll_wait(w->epfd, w->ev, 64, ns < 0 ? -1 : ns == 0 ? 0 : ns_to_ms(ns));
 #else
   /* A day at most a wait: the caller waits again until its deadline. */

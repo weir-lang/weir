@@ -47,11 +47,11 @@ pub struct Clang {
 
 impl Clang {
     // `$WEIR_CLANG`, else `clang`, where it is one to build with.
-    pub fn usable() -> Result<Clang, Unusable> with Exec, Env, Alloc {
+    pub fn usable() -> Result<Clang, Unusable> with Exec, Env, Alloc {alloc: tail} {
         let name = var_or(b"WEIR_CLANG", b"clang");
         let p = Program::new(&name);
         p.args(&["--version"]);
-        let Ran { out: version, .. } = ran(&p).map_err(|why| {
+        let Ran { out: version, .. } = ran(&mut p).map_err(|why| {
             let line = why.as_bytes().lines().next() ?? b"";
             Unusable { found: String::from_utf8_lossy(line.strip_suffix(b":") ?? line), why }
         })?;
@@ -65,28 +65,32 @@ impl Clang {
         Files,
         Exec,
         Env,
-        Alloc,
+        Alloc {alloc: tail},
     {
-        let dir = match make_fresh_dir(&temp_path(b"weir-build-")) {
-            Ok(d) => d,
-            Err(e) => return Err(
-                String::from_fmt(f"cannot create a scratch directory: {Failure(e)}"),
-            ),
+        // A signal finds nothing to leave behind.
+        hold();
+        let stop: Option<i32> = None;
+        let r = match make_fresh_dir(&temp_path(b"weir-build-")) {
+            Ok(dir) => {
+                let r = self.within(&dir, ir, out, of, &mut stop);
+                remove_all(&dir);
+                r
+            },
+            Err(e) => Err(String::from_fmt(f"cannot create a scratch directory: {Failure(e)}")),
         };
-        let r = self.within(&dir, ir, out, of);
-        remove_all(&dir);
+        let_go(stop);
         r
     }
 
     // Whether it compiles for `t`, another machine than the one it runs on.
-    pub fn makes(&self, t: Target) -> Result<Unit, Unusable> with Exec, Alloc {
+    pub fn makes(&self, t: Target) -> Result<Unit, Unusable> with Exec, Alloc {alloc: tail} {
         let p = Program::new(&self.name);
         p.args(&["--print-targets"]);
         let of = match t {
             X86_64 => "x86-64",
             Aarch64 => "aarch64",
         };
-        if let Ok(Ran { out, .. }) = ran(&p)
+        if let Ok(Ran { out, .. }) = ran(&mut p)
             && out.lines().any(|l| l.split_ascii_whitespace().next() == Some(of.as_bytes()))
         {
             return Ok(())
@@ -244,14 +248,16 @@ impl Clang {
         Ok((object, said))
     }
 
+    // `stop`: the signal that ended the work, if one did.
     fn within(
         &self,
         dir: &[u8],
         ir: &[u8],
         out: &[u8],
         of: &BuildOptions,
+        stop: &mut Option<i32>,
     ) -> Result<String, String> with Files, Exec, Env, Alloc {
-        let rt = self.runtime(dir, of)?;
+        let rt = self.runtime(dir, of, &mut *stop)?;
         let at = join(dir, b"prog.ll");
         if let Err(e) = write_file(&at, ir) {
             return Err(String::from_fmt(f"cannot write {at}: {Failure(e)}"))
@@ -265,17 +271,17 @@ impl Clang {
         // libm only where something before it calls it, a library included.
         p.args(&["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed", "-o"]);
         p.arg(out);
-        Ok(String::from_utf8_lossy(&ran(&p)?.err))
+        Ok(String::from_utf8_lossy(&ran_until(&mut p, stop)?.err))
     }
 
     // The paths of the runtime's objects by the flags of `of`, from the cache or compiled into it.
     // `dir` is a directory just made, whose owner is the cache's.
-    fn runtime(&self, dir: &[u8], of: &BuildOptions) -> Result<Buf<Buf<u8>>, String> with
-        Files,
-        Exec,
-        Env,
-        Alloc,
-    {
+    fn runtime(
+        &self,
+        dir: &[u8],
+        of: &BuildOptions,
+        stop: &mut Option<i32>,
+    ) -> Result<Buf<Buf<u8>>, String> with Files, Exec, Env, Alloc {
         let src = on_disk("src/native");
         let key = {
             // A NUL ends each part.
@@ -311,7 +317,7 @@ impl Clang {
                     String::from_fmt(f"cannot create a scratch directory in {cache}: {Failure(e)}"),
                 ),
             };
-            let o = self.object(&src, unit, &made, of).and_then(
+            let o = self.object(&src, unit, &made, of, &mut *stop).and_then(
                 |at| store(&cache, unit, &key, &at),
             );
             remove_all(&made);
@@ -327,6 +333,7 @@ impl Clang {
         unit: Str,
         to: &[u8],
         of: &BuildOptions,
+        stop: &mut Option<i32>,
     ) -> Result<Buf<u8>, String> with Exec, Alloc {
         let at = join(to, String::from_fmt(f"{unit}.o").as_bytes());
         let p = self.with_flags(of);
@@ -334,7 +341,7 @@ impl Clang {
         p.arg(&join(src, String::from_fmt(f"{unit}.c").as_bytes()));
         p.args(&["-o"]);
         p.arg(&at);
-        ran(&p)?;
+        ran_until(&mut p, stop)?;
         Ok(at)
     }
 
@@ -385,9 +392,28 @@ fn told(p: &mut Program, of: &BuildOptions) with Alloc {
     }
 }
 
-// Runs `p`, clang; an `Err` is that it did not start, or what it said failing.
-fn ran(p: &Program) -> Result<Ran, String> with Exec, Alloc {
-    well(p.name(), execute(p))
+// Runs `p`, clang; an `Err` is that it did not start, or what it said failing. A signal ends it too, and
+// what it wrote.
+fn ran(p: &mut Program) -> Result<Ran, String> with Exec, Alloc {
+    hold();
+    let stop: Option<i32> = None;
+    let r = ran_until(p, &mut stop);
+    let_go(stop);
+    r
+}
+
+// The same between `hold` and `let_go`: `stop` is the signal that ended it, if one did.
+fn ran_until(p: &mut Program, stop: &mut Option<i32>) -> Result<Ran, String> with Exec, Alloc {
+    p.apart = true;
+    let r = start(p).and_then(|c| {
+        let going: Buf<Child> = Buf::new();
+        append(&mut going, c);
+        *stop = await_one(&mut going);
+        let r = Err(Interrupted);
+        going.drain(|c| if stop.is_none() { r = finish(c) } else { kill(c) });
+        r
+    });
+    well(p.name(), r)
 }
 
 // What `r`, clang by the name `name`, did, where that is well.

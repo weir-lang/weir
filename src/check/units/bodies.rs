@@ -881,9 +881,9 @@ impl<'p> Checker<'p> {
             self.err_noted(rule, at, msg, vec![note()]);
         }
         for x in eff.beyond(bound.edges) {
-            let msg = format!("{x}, but `{}` promises not to", f.name);
-            let notes = x.through(f.body).into_iter().chain([note()]).collect();
+            let msg = x.against(&format!("`{}`", f.name));
             let at = x.at.unwrap_or(f.span);
+            let notes = self.way(&x, Some(at)).into_iter().chain([note()]).collect();
             self.err_blamed(Rule::Residual, at, msg, notes, vec![x.why]);
         }
     }

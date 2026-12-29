@@ -17,7 +17,7 @@ use check::edge::{aborted};
 use check::foreign::{crosses};
 use check::answer::{answered};
 use check::envelope::{envelopes};
-use check::limit::{limited};
+use check::limit::{breaking, limited};
 use check::frames::{framed, nested, recurring};
 use check::nature::{Nature, matters, schedules_in};
 use check::puts::{Put, written};
@@ -241,8 +241,15 @@ fn clause(cx: &mut Cx, f: &Follow, u: usize, h: HandlerId, k: u32) with Checking
     if let Some((a, es)) = suspending(cx, f, u, h, c.kind) {
         // One that an allocator's takes is R-AllocNoSuspend's.
         if !allocates(cx, h) {
-            cx.at = a.line;
-            tells(Rule::Conform, a.line, || say_conform::escapes(cx, h, c.op, c.kind, es));
+            let by = Edges { a: !es.a, s: !es.s };
+            if let Some(x) = breaking(cx, f, u, f.acts(u).copied().collect(), by) {
+                let at = x.by.map(|a| a.line) ?? a.line;
+                cx.at = at;
+                tells(Rule::Conform, at, || {
+                    let t = say_conform::escapes(cx, h, c.op, c.kind, x.is, x.op);
+                    say_supply::stated(t, cx, f, u, x, at)
+                })
+            };
             // A clause beside one that forwards a task takes no edge (R-Held clause 8).
             if f.forwards(h) { tells(Rule::Held, c.line, || say_held::forwards(cx, h, c.op)) }
         }
@@ -345,7 +352,11 @@ fn unwell(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Buf<Unwell> with Allo
     };
     let out: Buf<Unwell> = Buf::new();
     if let Some(w) = calls { out.push(w) };
-    if es.a || es.s { out.push(Unwell::Takes(Edges { a: es.a || may, s: es.s })) };
+    if es.a || es.s {
+        let by = Edges { a: !(es.a || may), s: !es.s };
+        let acts: Buf<Act> = f.acts_of(u, c).copied().collect();
+        if let Some(x) = breaking(cx, f, u, acts, by) { out.push(Unwell::Takes(x)) }
+    };
     if let Some(w) = endless { out.push(w) };
     out
 }
@@ -414,7 +425,7 @@ fn within_row(cx: &mut Cx, f: &Follow, d: Canon, needs: &Buf<Buf<Need>>) with Ch
 }
 
 // Whether `t` is the struct of a closure's captures.
-fn is_closure(cx: &Cx, t: TyId) -> Bool with Panic {
+pub fn is_closure(cx: &Cx, t: TyId) -> Bool with Panic {
     let Ty::Named(d, _, _) = cx.ty(t) else { return false };
     cx.names.text(cx.prog.data(d).name).starts_with(b"Clo__")
 }
