@@ -1972,6 +1972,8 @@ Shared setup, unless stated otherwise:
 
 **R-rt-root-panic** ❌ R-BoundSupply
 
+**R-spawn-child-calls-a-named-closure-by-an-exclusive-token** ❌ R-Spawn: a `portable` closure calls another by its name and gives it a capability it captured, whose handler is exclusive
+
 **A-store-gen-node-assign-borrow** ✅ R-Store: a borrow stored by assignment into a field of a pool node, read back while the borrowed local lives (decision 11850; value 5)
 
 **R-store-gen-node-assign-borrow-escapes** ❌ R-Escape: A-store-gen-node-assign-borrow with the borrowed local ending before a copy of the handle reads the node (decision 11850)
