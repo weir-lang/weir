@@ -3424,8 +3424,10 @@ impl<'p> Checker<'p> {
                             l.excl && flow.reach(&lies.chain(l.base.iter().copied()).collect()).contains(&h)
                         })
             };
+            // Held again only where this very storage holds it: an array and what its element's
+            // `&mut` points to are both the argument's own.
             let held_again = |a: &Again<'_>, o: usize| {
-                a.holders.contains(&h) && a.origins.contains(&o)
+                a.holders.contains(&h) && a.origins.contains(&o) && flow.origins(h).contains(&o)
                     || a.within.contains(&o) && held_here(o)
             };
             let mut kept: BTreeSet<usize> = (origins.iter().copied())
