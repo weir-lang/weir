@@ -586,15 +586,17 @@ static int rd_register(Worker *w, int fd, uint32_t reg, uint32_t want) {
  * their count, each read by `rd_event`, or -1 and errno. */
 static int rd_wait(Worker *w, int64_t ns) {
 #if defined(__linux__)
-  /* `epoll_wait` counts milliseconds: a shorter wait is one for the epoll instance itself, which
+  /* `epoll_wait` counts milliseconds: a wait with an end is one for the epoll instance itself, which
    * reads as ready while it has an event. */
-  if (ns > 0 && ns < 1000000) {
+  if (ns > 0) {
     struct pollfd p = {w->epfd, POLLIN, 0};
     struct timespec ts = ns_to_ts(ns);
-    if (ppoll(&p, 1, &ts, NULL) < 0) return -1;
-    ns = 0;
+    if (ppoll(&p, 1, &ts, NULL) < 0) {
+      /* `ppoll` refuses even one descriptor under a limit of none (`RLIMIT_NOFILE` 0). */
+      return errno == EINVAL ? epoll_wait(w->epfd, w->ev, 64, ns_to_ms(ns)) : -1;
+    }
   }
-  return epoll_wait(w->epfd, w->ev, 64, ns < 0 ? -1 : ns == 0 ? 0 : ns_to_ms(ns));
+  return epoll_wait(w->epfd, w->ev, 64, ns < 0 ? -1 : 0);
 #else
   /* A day at most a wait: the caller waits again until its deadline. */
   const int64_t most = INT64_C(86400) * 1000000000;
