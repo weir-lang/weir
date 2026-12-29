@@ -463,6 +463,8 @@ holes! { |o, d|
     value_holds_both 30 [Loan] (o);
     callee_tells 30 [Loan, Store] (o);
     lock_writes_past 30 [Loan] (o);
+    lock_stores_past 30 [Loan] (o);
+    value_comes_out 30 [Loan] (o);
     glue_refill_loop 30 [ExplicitDrop] (o);
     delta_state_cap 30 [Loan] (o);
     state_handle_payload 30 [Loan, Spawn] (o);
@@ -17625,6 +17627,85 @@ impl<S: Source> Gen<S> {
             "fn {name}[l: Lock]() -> Int {{ let x = 1; let w = &mut x; let m = mutex({t} {{ z: &mut w, n: 0 }}); let p = &*w; {go}; let v = *p; destroy m; v }}"
         ));
         let call = Val::int(format!("{name}[{lk}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17043 (R-Store clause 18): under its lock, code stores a borrow of `n` that the
+    /// payload holds in the caller's `r` that it also points to, where the payload is an `&mut` or
+    /// the mutex an `Rc`'s, handed to a callee; then `n` is written and `r` read: R-Loan;
+    /// unchecked, frozen-referent. The twin, one draw in three, only reads there: accepted, quiet.
+    fn lock_stores_past(&mut self, out: &mut Vec<String>) {
+        let (Some(lk), Some(al)) = (self.root_cap(CapK::Lock), self.root_cap(CapK::Alloc)) else {
+            return;
+        };
+        let [g, f, name] = ["LsG", "ls_f", "lock_stores_past"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        self.items
+            .push(format!("struct {g}: forget {{ a: &mut &Int, b: &Int }}"));
+        let run = |t: &str, h: &str| {
+            let does = match twin {
+                true => format!("let k = *({h}).b; ()"),
+                false => format!("*({h}).a = ({h}).b"),
+            };
+            format!("|h: &mut {t}| -> Unit {{ {does} }}")
+        };
+        let val = format!("{g} {{ a: &mut r, b: &n }}");
+        let to_mut = format!("&mut {g}");
+        // A callee that locks what it is handed counts as one that stores: no twin.
+        let go = match self.rng.below(if twin { 2 } else { 4 }) {
+            0 => format!(
+                "let g = {val}; let k = mutex(&mut g); l.with_lock(&k, {}); destroy k",
+                run(&to_mut, "**h")
+            ),
+            1 => format!(
+                "let k = rc[al](mutex({val})); l.with_lock(&*k, {}); destroy[al] k",
+                run(&g, "*h")
+            ),
+            2 => {
+                self.items.push(format!(
+                    "fn {f}[l: Lock](m: &Mutex[{g}]) -> Unit {{ l.with_lock(m, {}) }}",
+                    run(&g, "*h")
+                ));
+                format!("let k = rc[al](mutex({val})); {f}[l](&*k); destroy[al] k")
+            }
+            _ => {
+                self.items.push(format!(
+                    "fn {f}[l: Lock](m: &Mutex[{to_mut}]) -> Unit {{ l.with_lock(m, {}) }}",
+                    run(&to_mut, "**h")
+                ));
+                format!("let g = {val}; let k = rc[al](mutex(&mut g)); {f}[l](&*k); destroy[al] k")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}[l: Lock, al: Alloc]() -> Int {{ let n = 1; let c = 3; let r = &c; {{ {go} }}; n = 22; *r }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}, {al}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17042 (R-Store clause 19): a generic callee hands back a value it moved or copied
+    /// out of the storage it was lent, which holds what that held: `c` written while it is read is
+    /// R-Loan; unchecked, frozen-referent. The twin, one draw in two, gives that storage, which the
+    /// value borrows nothing of, another value: accepted, quiet.
+    fn value_comes_out(&mut self, out: &mut Vec<String>) {
+        let [f, name] = ["vo_f", "value_comes_out"].map(|n| self.fresh(n));
+        let (def, go) = match self.rng.below(3) {
+            0 => (
+                "<T>(o: &mut T, v: T) -> T { replace(o, v) }",
+                "(&mut r, &k)",
+            ),
+            1 => ("<T: copy>(o: &T) -> T { *o }", "(&r)"),
+            _ => (
+                "<T: copy>(o: &mut T, v: T) -> T { let w = *o; *o = v; w }",
+                "(&mut r, &k)",
+            ),
+        };
+        let then = ["c = 22", "r = &k"][self.rng.below(2) as usize];
+        self.items.push(format!("fn {f}{def}"));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let k = 1; let c = 3; let r = &c; let was = {f}<&Int>{go}; {then}; *was }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

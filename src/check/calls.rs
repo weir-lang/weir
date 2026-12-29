@@ -2389,7 +2389,8 @@ impl<'p> Checker<'p> {
     }
 
     /// `unseen_store` of a mutex's payload, of type `t`, that `holder` holds, at a lock whose
-    /// body may store in one part of it a borrow of another.
+    /// body may store in one part of it a borrow of another. Of a payload that is an `&mut`, the
+    /// parts are those of what it points to.
     fn payload_store(
         &mut self,
         ctx: &mut Ctx,
@@ -2397,9 +2398,16 @@ impl<'p> Checker<'p> {
         (t, holder): (&Ty, &BTreeSet<usize>),
         span: Span,
     ) {
-        let held: BTreeSet<usize> = (holder.iter())
+        let mut held: BTreeSet<usize> = (holder.iter())
             .flat_map(|&h| flow.origins(h).iter().copied())
             .collect();
+        let mut t = t;
+        while let Ty::Borrow(Mutability::Mut, to, _) = t {
+            held = (held.iter().filter(|&&x| !ctx.loan_marker(x)))
+                .flat_map(|&x| ctx.held_in(flow, x).into_owned())
+                .collect();
+            t = to;
+        }
         let lands = [self.landing_past(ctx, flow, t, &held)];
         let parts = (
             std::slice::from_ref(t),
@@ -2765,6 +2773,13 @@ impl<'p> Checker<'p> {
                     .collect();
                 if payloads.is_empty() {
                     continue;
+                }
+                // What the callee stores in one part of the payload of another, under the lock,
+                // as the code that locks here does.
+                if within[i] {
+                    for p in &positions {
+                        self.payload_store(ctx, flow, (p, &BTreeSet::from([h])), span);
+                    }
                 }
                 // What the payload already reaches it gains nothing from (decision 724).
                 let has = flow.reach(&BTreeSet::from([h]));
