@@ -198,7 +198,8 @@ just bootstrap                                             # after a change to e
 - **The checker's quickest loop**: `weir build --unchecked -O selfhost/check.weir` by a self-hosted `weir` takes 12 s, and the program judges a `.w` file in milliseconds. A type error in it is then miscompiled, not told: `weir check selfhost/check.weir` comes first.
 - **`gate --only std` judges std by the checker the gate was built with**: build the gate again after a change to `selfhost/check/`.
 - **A halt of `selfhost/fuzz.weir` names its own handler**, not the program: `--loud`, then `--show <n>` with the last step's sixteen numbers, tells which.
-- **`weir build --unchecked`, `weir build --whole` and `weir pack`** exist only in the self-hosted `weir`, and its `--help` leaves them out. The first builds a program without judging it, which the bootstrap does to judge its source once and not at each step. The second is [below](#the-speed-of-what-it-builds). The last puts what a `weir` reads into the program: std, the runtime's objects for each machine, the C runtime for the flags that need clang, and the documents of `weir explain` and `weir doc`.
+- **`weir build --whole`, `--parts` and `--parts-copy`** exist only in the self-hosted `weir` ([below](#the-speed-of-what-it-builds)); the Rust one refuses them and says whose they are.
+- **`weir build --unchecked` and `weir pack`** exist only in the self-hosted `weir` too, and its `--help` leaves them out. The one builds a program without judging it, which the bootstrap does to judge its source once and not at each step. The other puts what a `weir` reads into the program: std, the runtime's objects for each machine, the C runtime for the flags that need clang, and the documents of `weir explain` and `weir doc`.
 - **Where a `weir` reads std from**: `$WEIR_ROOT`, else out of itself where it was packed, else the tree it lies in. Working on `std/` or `selfhost/rt/`, set `WEIR_ROOT` to your tree.
 - **`just by=self quick`**, `rebless` and `lint` (or `WEIR_BY=self` in your shell) do what those recipes do with `target/selfhost/weir`, and with no cargo and no clang. They name at the end what still needs the Rust crate and is not done. `quick` builds the tree's own gate and `weir`, whose command lines the gate runs. A case known to fail is a line of tests/cases/self.known, whichever part it is of: the gate fails on a failure that is not there and on a line that passes, and `target/by-self/gate --all` tells them all.
 
@@ -242,37 +243,55 @@ On 27 December 2026, x86-64, over 71 programs of `bench/` at `-O`, against the R
 
 Without clang the programs of the backend here took 1.15 times the instructions and 1.16 times the cycles of LLVM's in the mean; `utf8` took 2.6 times as many.
 
-**A large program is compiled in parts**, a clang each, since LLVM works on one at a time (`selfhost/native/parts.weir`). `weir build -O --whole` has one clang compile it, for a program that is to be shipped: on four to twelve hardware threads it takes two to seven times as long to build, and what it makes takes from 4% more cycles to 7% fewer.
+**A large program is compiled in parts**, a clang each, since LLVM works on one at a time (`selfhost/native/parts.weir`). How it is cut is yours to set:
+
+| flag, above `-O0` | what it does |
+|---|---|
+| none | parts by the program's size, one for each 45,000 instructions of `Mir`, some 2 MB of IR; a program under 225,000 is one |
+| `--parts <n>` | at most n parts, whatever the size. No function is cut, so a program has no more parts than functions |
+| `--whole` | one part: `--parts 1` |
+| `--parts-copy <percent>` | how large the copies are that a part gets of other parts' functions, to inline them, against its own size: 150 where nobody says, none with 0 |
+
+**Leave the flags out while you develop, `--parts-copy 0` where the build is what you wait for, and ship with `--whole`.** `-O0`, `--tsan` and `--emit-llvm` have one piece whatever is asked, so the flags are refused beside them (exit 2), as `--parts-copy` is where one part is asked for. With `WEIR_BACKEND=own`, or where there is no clang, the backend here makes one piece too, and a line says so. `weir test --native` optimises nothing and takes none of them.
+
+A count below what the size asks for is no quicker way to `--whole`: `weir` in 16 parts took more CPU time than in one, and more memory than any other setting.
 
 - **How it is cut is of the program alone**, not of the machine, and the objects are linked in the order of the parts; the processors and the memory there are say only how many clangs run at once. Those are the ones `weir` may use, by its affinity mask and its control groups.
-- **A part is some 45,000 instructions of `Mir`**, 2 MB of IR: functions that call each other, those with the fewest callers put with them first. For LLVM to inline as it would in the whole, a part has copies of the small and the `#[inline]` functions that it calls in others, the nearest first, until they are half as much again as the part.
+- **The program is the same, byte for byte, on any number of processors**, at each setting and with `-g`. Another setting makes another program, whose `--manifest` says how it was cut; no object is kept from one build to the next.
+- **A part holds functions that call each other**, those with the fewest callers put with them first. For LLVM to inline as it would in the whole, a part has copies of the small and the `#[inline]` functions that it calls in others, the nearest first, until they are as large as `--parts-copy` allows.
 - **A program under 225,000 instructions stays whole**, all of `bench/` among them. Cut in two or more, `serde` `twitter` took 4 to 6% more instructions and two patterns of `regex` 3% more, to save three seconds.
-- **Larger ones took 0.96 to 1.07 of the cycles** of what one clang makes, by program: LLVM learns less of a function whose callers it does not all see. The table has what was measured. Of the programs measured `wgrep`, `selfhost/compile.weir` and `weir` itself are cut.
+- **Larger ones are as fast or up to 6% slower** than what one clang makes: LLVM learns less of a function whose callers it does not all see. The table has what was measured.
 - **Any linker links them**: the one here, `ld` and `lld` make programs that do the same.
 - **`-g`, `--remarks`, `--confine` and `--target` are of the parts too.** `--remarks` then tells of the parts, a loop once for each way LLVM left it. `--tsan`, `--emit-llvm` and `weir test --native`, which is not optimised, have the program whole.
 - **When clang fails on a part, the build says which** and ends with exit 7; a clang the kernel ended for want of memory is told by its signal. One that cannot start because the host has no room for another process waits for one of the others to end.
 - **SIGHUP, SIGINT, SIGQUIT and SIGTERM end every clang**, one behind a script that waits for it too, and nothing is left in `$TMPDIR`. Each clang leads a process group of its own, so a terminal's Ctrl-C reaches `weir` alone, which ends them. A signal that `weir` was started to ignore, as under `nohup`, ends nothing.
 - **A release of `weir` is not made in parts**: `scripts/release.sh` and `scripts/seed.sh` use the backend here, and no clang.
 
-On 28 December 2026, in parts beside one clang, the programs at `-O` on one thread:
+On 28 and 29 December 2026, at `-O` on four hardware threads of a host that other work kept busy (a load of 55 to 95 on 32 threads), so that the wall times are long and tell only which setting is quicker. The builds of `wgrep` and `selfhost/compile.weir` are the least of three, those of `weir` one each. Memory is that of all processes at once. The last column is the cycles of the program made over those of the one by `--whole`, run just before it: the median of 21 to 25 pairs, for `wgrep`'s three searches, for `compile` compiling `wgrep`, and for `weir` building, formatting and checking.
 
-| program | IR | parts | instructions | cycles |
-|---|---:|---:|---:|---:|
-| `wgrep`, three searches | 13 MB | 6 | 0.94, 1.00, 1.01 | 0.96, 1.00, 1.00 |
-| `selfhost/compile.weir`, compiling `wgrep` | 36 MB | 16 | 1.05 | 1.02 to 1.05 |
-| `weir` itself: a build, a check, `weir fmt` | 454 MB | 199 | 1.06, 1.05, 1.05 | 1.05, 1.07, 1.05 |
+| program | setting | parts | wall | CPU | memory | binary | cycles |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `wgrep` | `--whole` | 1 | 14.2 s | 13.1 s | 365 MiB | 1.51 MB | 1 |
+| | none | 6 | 7.1 s | 19.2 s | 607 MiB | 1.57 MB | 1.02, 1.00, 1.00 |
+| | `--parts 4` | 4 | 7.7 s | 19.9 s | 658 MiB | 1.57 MB | 0.98, 1.00, 1.00 |
+| | `--parts 16` | 16 | 7.5 s | 19.4 s | 563 MiB | 1.56 MB | 1.04, 1.00, 1.02 |
+| | `--parts 64` | 64 | 7.7 s | 19.1 s | 514 MiB | 1.57 MB | 1.02, 1.00, 1.03 |
+| | `--parts-copy 0` | 6 | 6.4 s | 17.3 s | 595 MiB | 1.54 MB | 1.59, 1.38, 1.54 |
+| `compile` | `--whole` | 1 | 72 s | 61 s | 931 MiB | 2.91 MB | 1 |
+| | none | 19 | 34 s | 101 s | 1,141 MiB | 3.36 MB | 1.02 |
+| | `--parts 4` | 4 | 29 s | 80 s | 1,412 MiB | 3.28 MB | 1.04 |
+| | `--parts 16` | 16 | 41 s | 87 s | 1,165 MiB | 3.35 MB | 1.08 |
+| | `--parts 64` | 64 | 40 s | 103 s | 1,020 MiB | 3.34 MB | 1.09 |
+| | `--parts-copy 0` | 19 | 31 s | 41 s | 1,234 MiB | 2.62 MB | 1.62 |
+| `weir` | `--whole` | 1 | 177 min | 79 min | 8,132 MiB | 60.7 MB | 1 |
+| | none | 248 | 20 min | 39 min | 5,018 MiB | 50.4 MB | 1.03, 1.03, 1.06 |
+| | `--parts 16` | 16 | 60 min | 106 min | 9,766 MiB | 67.5 MB | 1.02, 1.03, 1.03 |
+| | `--parts 64` | 64 | 44 min | 81 min | 6,906 MiB | 66.3 MB | 1.04, 1.04, 1.05 |
+| | `--parts-copy 0` | 248 | 5 min | 10 min | 4,296 MiB | 32.8 MB | 1.62, 1.87, 2.10 |
 
-The second takes 0.89 of the instructions and 0.81 of the cycles of the one that the Rust `weir build -O` makes.
+Twice the copies, `--parts-copy 300`, made no program faster by more than its runs differ, and took 118 minutes of CPU time for `weir`.
 
-The median of five builds of `wgrep` at `-O` on four hardware threads, by turns:
-
-| | wall | CPU | memory, all processes | binary |
-|---|---:|---:|---:|---:|
-| in parts, six | 5.0 s | 17.6 s | 613 MiB | 1,567,672 bytes |
-| whole, as before | 11.3 s | 11.4 s | 347 MiB | 1,505,192 bytes |
-| the Rust `weir`, its cache empty | 9.2 s | 24.2 s | 783 MiB | 1,383,768 bytes |
-
-On one thread the parts take about half as long again as the whole. The backend here takes 0.6 s. `weir` itself, on twelve hardware threads, two of whose cores a pass at low priority shared: 5.3 minutes, 32 of CPU time, 49,881,264 bytes. By one clang it is 38.7 minutes, 6.3 GB in that clang, and 60,295,776 bytes.
+With little else on the host, a day before: `wgrep` took 5.0 s in parts, 11.3 s in one and 9.2 s by the Rust `weir` with its cache empty; `weir` took 5.3 minutes in parts on twelve hardware threads and 38.7 in one. The backend here takes 0.6 s for `wgrep`. `compile` in parts took 0.81 of the cycles of the one that the Rust `weir build -O` makes.
 
 ## What still asks for Rust
 
