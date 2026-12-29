@@ -5,6 +5,7 @@ use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
 use std::test::{assert_eq};
+use elab::surface_names::{CAPABILITY};
 use word::{is_number};
 
 pub struct Names {
@@ -200,8 +201,16 @@ impl Names {
                 rest = after.strip_prefix(b"#") ?? after;
                 continue
             };
-            if word == b"__self" {
-                out.extend_from_str("self");
+            // What elaboration names where the author writes `self`, the payload of an `ensures`, or a
+            // pattern.
+            let made = match word {
+                b"__self" => "self",
+                b"__payload" => "payload",
+                _ if word.strip_prefix(b"__p").is_some_and(|n| is_number(n)) => "_",
+                _ => "",
+            };
+            if !made.is_empty() {
+                out.extend_from_str(made);
                 continue
             };
             if let Some(n) = word.strip_prefix(b"_") {
@@ -221,62 +230,51 @@ impl Names {
                     continue
                 }
             };
-            // The row of a type parameter of an item.
-            if let Some(w) = word.strip_suffix(b"__E") {
+            // A capability that elaboration made: by its effect, but that of the row of a type
+            // parameter by itself.
+            if let Some(of) = word.strip_prefix(b"__row_").or(word.strip_prefix(CAPABILITY)) {
+                let its = match (self.taken(of), of.split_once_str(b"__")) {
+                    (None, Some((_, e))) => self.taken(e),
+                    (p, _) => p,
+                };
+                match its {
+                    Some(p) => out.extend_from_slice(&self.imported(file, p)),
+                    None => out.extend_from_slice(word),
+                };
+                continue
+            };
+            let word = if self.is_named(word) { word } else { written(word) };
+            // The row of a type parameter of an item that the program no longer has.
+            if self.paths.get_view(word).is_none() && let Some(w) = word.strip_suffix(b"__E") {
                 if let Some((_, p)) = w.rsplit_once_str(b"__") {
                     out.extend_from_slice(p);
                     out.extend_from_str("::E");
                     continue
                 }
             };
-            let word = if self.is_named(word) { word } else { written(word) };
             match self.path(word) {
-                Some(p) => match p.as_bytes().strip_prefix(b"impl ") {
-                    Some(of) => self.implemented(file, of, out),
-                    None => out.extend_from_slice(&self.imported(file, &p)),
-                },
+                Some(p) => out.extend_from_slice(&self.imported(file, &p)),
                 None => out.extend_from_slice(word),
             }
         }
     }
 
-    // `impl Tr for T`, `of` what is after its first word: the trait by its name, and each path of the
-    // type as file `file` writes it.
-    fn implemented(&self, file: u32, of: &[u8], out: &mut Buf<u8>) with Alloc {
-        let (name, ty) = of.split_once_str(b" for ") ?? (of, b"");
-        out.extend_from_str("impl ");
-        out.extend_from_slice(name);
-        out.extend_from_str(" for ");
-        let path: Buf<u8> = Buf::new();
-        for &c in ty {
-            if is_path(c) {
-                path.push(c);
-                continue
-            };
-            if !path.is_empty() { out.extend_from_slice(&self.imported(file, &path)) };
-            path.clear();
-            out.push(c)
-        };
-        if !path.is_empty() { out.extend_from_slice(&self.imported(file, &path)) }
+    // The path of the effect whose capability elaboration names by `of`.
+    fn taken(&self, of: &[u8]) -> Option<&Buf<u8>> with Alloc {
+        let core: Buf<u8> = Buf::from_slice(CAPABILITY);
+        core.extend_from_slice(&of.replace(b"__", b"_"));
+        self.paths.get(&core)
     }
 }
 
 // What the program writes for `word`: a local called as a built-in is `rc__` in Core W, an item
-// `arena__0`, a copy of `f` for a row `f__row_0`, and the capability of a row that names an effect
-// alone `__row_F__Log`.
+// `arena__0`, and a copy of `f` for a row `f__row_0`.
 fn written(word: &[u8]) -> &[u8] {
-    if let Some(e) = word.strip_prefix(b"__row_") {
-        return if let Some((_, of)) = e.split_once_str(b"__") { of } else { e }
-    };
     if let Some((of, _)) = word.split_once_str(b"__row_") { return of };
     if let Some((of, n)) = word.rsplit_once_str(b"__") {
         if is_number(n) && !of.is_empty() { return of }
     };
     word.strip_suffix(b"__").filter(|w| !w.is_empty()) ?? word
-}
-
-fn is_path(c: u8) -> Bool {
-    c in b'a'..=b'z' || c in b'A'..=b'Z' || c in b'0'..=b'9' || c == b'_' || c == b':'
 }
 
 // The word `s` starts with, or what comes before one.
