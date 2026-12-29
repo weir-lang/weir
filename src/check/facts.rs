@@ -1186,7 +1186,7 @@ impl<'p> Checker<'p> {
     pub(super) fn unsettle_writes(&self, ctx: &mut Ctx, flow: &mut Flow, places: Vec<&Expr>) {
         for p in places {
             self.forget_writes(ctx, flow, (p, &Footprint::All), WriteSpan::FromNow);
-            self.note_write(ctx, flow, p, &Footprint::All);
+            self.note_lent(ctx, flow, p, &Footprint::All);
         }
     }
 

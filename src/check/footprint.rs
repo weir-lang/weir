@@ -70,6 +70,27 @@ impl Checker<'_> {
         }
     }
 
+    /// `note_write` of a place lent to code that may write `foot` of it: it writes past the
+    /// `&mut`s the place holds too, which a parameter's own path covers and no name of the way
+    /// there has said (`let q = p.r; let m = &mut q; w(&mut m)`, clause 12).
+    pub(super) fn note_lent(&self, ctx: &mut Ctx, flow: &Flow, place: &Expr, foot: &Footprint) {
+        self.note_write(ctx, flow, place, foot);
+        if !ctx.records_writes()
+            || foot == Footprint::NONE
+            || ctx.param_foots.iter().all(|pf| pf.foot.is_all())
+        {
+            return;
+        }
+        let storage = self.place_storage(ctx, flow, place);
+        let past = self.mut_reach(ctx, flow, storage, Grain::Nodes);
+        let root = self.param_path(ctx, place).map(|(root, _)| root);
+        for pf in &mut ctx.param_foots {
+            if root != Some(pf.local) && !pf.referents.is_disjoint(&past) {
+                pf.foot = Footprint::All;
+            }
+        }
+    }
+
     /// R-Footprint clause 7: the body writes raw storage, which no node stands for (a `Ptr`
     /// built-in writing a slot, or a write through a borrow `ptr_mut` or `ptr_slice_mut`
     /// made): it may be the element storage behind each `&mut` parameter whose pointee holds
@@ -186,7 +207,7 @@ impl Checker<'_> {
             return;
         }
         match lent(arg, ty) {
-            Some(l) => self.note_write(ctx, flow, &l.place(), foot),
+            Some(l) => self.note_lent(ctx, flow, &l.place(), foot),
             None => {
                 let reached = flow.reach(origins);
                 if matches!(ty, Ty::Borrow(Mutability::Mut, ..)) && ctx.raw_storage(&reached) {

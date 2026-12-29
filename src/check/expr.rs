@@ -540,7 +540,7 @@ impl<'p> Checker<'p> {
                     // A call records what it writes through its argument (R-Footprint).
                     // One a `let` names writes where the name is used.
                     if !arg.footed && ctx.named != Some(e.id) {
-                        self.note_write(ctx, flow, place, &Footprint::All);
+                        self.note_lent(ctx, flow, place, &Footprint::All);
                     }
                 } else if self.idx.synchronised(&t) {
                     self.raw_field_share(ctx, place, span);

@@ -464,6 +464,7 @@ holes! { |o, d|
     callee_tells 30 [Loan, Store] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
+    lent_past_name 30 [Loan] (o);
     value_comes_out 30 [Loan] (o);
     glue_refill_loop 30 [ExplicitDrop] (o);
     delta_state_cap 30 [Loan] (o);
@@ -17680,6 +17681,47 @@ impl<S: Source> Gen<S> {
             "fn {name}[l: Lock, al: Alloc]() -> Int {{ let n = 1; let c = 3; let r = &c; {{ {go} }}; n = 22; *r }}"
         ));
         let call = Val::int(format!("{name}[{lk}, {al}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17072 (R-Footprint clause 12): a function lends the place that holds its `&mut`
+    /// (the parameter, a name for it, an `&mut` read out of it, a name for that place lent once
+    /// more) to one that writes through it, past a shared borrow its caller keeps: R-Loan;
+    /// unchecked, frozen-referent. The twin, one draw in three, lends it to one that reads:
+    /// accepted, quiet.
+    fn lent_past_name(&mut self, out: &mut Vec<String>) {
+        let [s, w, f, name] = ["LpS", "lp_w", "lp_f", "lent_past_name"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let whole = self.rng.below(2) == 0;
+        self.items
+            .push(format!("struct {s}: forget {{ r: &mut Int, n: Int }}"));
+        let (ty, at) = match whole {
+            true => (format!("&mut {s}"), "*(**m).r"),
+            false => ("&mut Int".to_string(), "**m"),
+        };
+        let does = match twin {
+            true => format!("let k = {at}; ()"),
+            false => format!("{at} = 22"),
+        };
+        self.items
+            .push(format!("fn {w}(m: &mut {ty}) -> Unit {{ {does} }}"));
+        let (first, held) = match (whole, self.rng.below(2)) {
+            (true, 0) => ("", "x"),
+            (true, _) => ("let q = x; ", "q"),
+            (false, 0) => ("let q = (*x).r; ", "q"),
+            (false, _) => ("let q = &mut *(*x).r; ", "q"),
+        };
+        let lend = match self.rng.below(3) {
+            0 => format!("{w}(&mut {held})"),
+            1 => format!("let m = &mut {held}; {w}(&mut *m)"),
+            _ => format!("let g = || -> Unit {{ {w}(&mut {held}) }}; g()"),
+        };
+        self.items
+            .push(format!("fn {f}(x: &mut {s}) -> Unit {{ {first}{lend} }}"));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let c = 3; let b = {s} {{ r: &mut c, n: 0 }}; let p = &*b.r; {f}(&mut b); *p }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
