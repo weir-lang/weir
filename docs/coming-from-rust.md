@@ -517,7 +517,7 @@ with Scope(open()) {
 
 **`#[inline(always)]` is bounded, and `-O0` drops every hint.** LLVM keeps a call to a function compiled with CPU features its caller lacks, or a recursive one (`weir build -O --remarks` lists them), and an `always` mark that would grow one function or the program past the build's budget, or that sits in a recursion through other code inlined at every call, is inlined as `#[inline]`, with a note on stderr; it is never a build error. rustc inlines an `#[inline(always)]` function even at `opt-level=0`; `weir build` without `-O` (and `weir test --native`) ignores every hint.
 
-**An impl cannot override a provided method, so the trait's hint is the only one.** A trait's provided method is the code every type's call runs (an impl writing a method of that name is `error[S-Name]`), so a hint written on it holds for every type, where in Rust an overriding impl writes its own.
+**An impl cannot override a provided method, so the trait's hint is the only one.** A trait's provided method is the code every type's call runs (an impl writing a method of that name is `error[S-Name]`), so a hint written on it holds for every type, where in Rust an overriding impl writes its own. Nothing is lost by it in a loop over what passes a filter: Rust's `Filter` overrides `count` and `fold` so that no loop is left in the middle at each item, while `weir build -O` makes one loop of the pull and what consumes it, for a `for`, every consumer and an iterator of yours alike.
 
 **No call-site form.** As in Rust, a hint is written on the function, never on a call: a caller cannot ask for one call of std's or a package's function to be inlined, and an `#[inline(always)]` wrapper of yours around the call inlines the wrapper, not the function it calls.
 

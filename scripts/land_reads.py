@@ -2,9 +2,10 @@
 """Which verdicts of an earlier landing `just land` keeps, and which suite reads what (decision 16345).
 
 `just land` records each step and test binary that passed, with the git tree it passed on. A later
-landing keeps that verdict where its own tree differs from that one only in paths `READS` lists
-or in a suite's own `tests/<suite>.rs`, none of them read by the suite in question. Any other path
-(Cargo.*, src/, std/, model/, tests/common/, tests/corpus/, a script, the recipe) keeps nothing.
+landing, or the same one begun again, keeps that verdict where its own tree differs from that one
+only in paths the suite does not read: `READS` lists the readers of some, `UNREAD` who does not read
+others, and a suite's `tests/<suite>.rs` is its own. Every suite reads the rest (Cargo.*, src/, std/,
+tests/common/, a script, the recipe), and what src/ compiles in (`embedded`).
 
   land_reads.py key <dir>                        what every kept verdict rests on besides the
                                                  tree: <dir>'s recipe and scripts, the compilers
@@ -28,9 +29,9 @@ import sys
 # that read it. A path is listed only while few suites read it: a changed one reruns its row.
 READS = {
     # A blessing writes it into the merge (scripts/land_generated.py).
-    "docs/corpus.md": "cli selfhost_fmt selfhost_tool std_base",
+    "docs/corpus.md": "bless cli selfhost_fmt selfhost_tool std_base",
     "tests/cases/": "cases selfhost_tool",
-    "tests/cli/": "cases cli fmt fmt_widths lsp selfhost_fmt selfhost_native surface",
+    "tests/cli/": "bless cases cli fmt fmt_widths lsp selfhost_fmt selfhost_native selfhost_tool surface",
     "tests/cli.rs": "",
     "tests/examples-extra/": "examples fmt fmt_widths generate metamorphic mutate native por roundtrip"
     " selfhost_check selfhost_elab selfhost_fmt selfhost_native steps",
@@ -39,16 +40,96 @@ READS = {
     "tests/incremental/": "incremental_sweep",
     "tests/lsp-sessions/": "lsp selfhost_tool",
     "tests/mutator/": "generate mutate",
-    "tests/native/": "cli fmt fmt_widths macos native selfhost_fmt selfhost_native",
-    "tests/readme/": "fmt fmt_widths macos selfhost_fmt",
+    "tests/native/": "cases cli fmt fmt_widths macos native selfhost_fmt selfhost_native selfhost_tool",
+    "tests/readme/": "cases examples fmt fmt_widths macos selfhost_fmt selfhost_tool",
     "tests/rt_dev/": "rt_dev",
-    "tests/rust-oracle/": "cli fmt fmt_widths rust_oracle selfhost_fmt selfhost_native",
+    "tests/rust-oracle/": "cases cli fmt fmt_widths rust_oracle selfhost_fmt selfhost_native",
     "tests/selfhost_check/": "selfhost_check",
     "tests/selfhost_elab/": "fmt fmt_widths selfhost_elab selfhost_fmt selfhost_native",
     "tests/selfhost_native/": "fmt fmt_widths selfhost_fmt selfhost_native selfhost_x86",
     "tests/selfhost_tool.d/": "selfhost_tool",
-    "tests/taste/": "fmt fmt_widths native selfhost_fmt",
+    "tests/taste/": "examples fmt fmt_widths native selfhost_fmt",
     "tests/unicode/": "unicode",
+}
+# A path, or a directory's paths, and who does not read it: each suite and step not named does.
+# As scripts/land_trace.py saw them run (decision 17066), `just land-reads` again on master; a step
+# as its recipe says. The first row that holds a path speaks for it, before `READS`.
+UNREAD = {
+    "selfhost/run.known": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "selfhost/roundtrip.known": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost_check selfhost_elab selfhost_fmt selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "selfhost/mutants/": "cli copies corpus examples explain fixes floats generate incremental lib lsp macos metamorphic "
+    "rt_dev rust_oracle std std_demand surface trace unicode stable mats mdiff mmd model play",
+    "selfhost/": "cli copies corpus examples explain fixes floats generate incremental lib lsp macos metamorphic "
+    "rt_dev rust_oracle std std_demand surface trace unicode stable mats mdiff mmd model",
+    "tests/corpus/": "copies examples floats fmt generate incremental rt_dev rust_oracle selfhost_elab selfhost_fmt "
+    "selfhost_wasm selfhost_x86 std std_demand unicode stable mats mmd model play",
+    "tests/surface/": "copies corpus explain floats generate macos rt_dev rust_oracle selfhost selfhost_rt selfhost_run "
+    "selfhost_x86 std trace unicode stable mats mmd model play",
+    "tests/std/": "cli copies corpus explain fixes generate incremental lib macos metamorphic rt_dev rust_oracle "
+    "selfhost selfhost_elab selfhost_rt selfhost_run selfhost_x86 surface trace stable mats mdiff mmd "
+    "model play",
+    "tests/matrices/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mdiff model play",
+    "examples/": "cli corpus explain fixes floats generate rt_dev rust_oracle selfhost_run selfhost_wasm "
+    "selfhost_x86 std surface trace unicode bless stable mats mdiff mmd model play",
+    "wgrep/": "cli copies corpus explain fixes floats generate incremental lib lsp macos metamorphic rt_dev "
+    "rust_oracle selfhost_check selfhost_elab selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std "
+    "std_demand surface trace unicode stable mats mdiff mmd model play",
+    "bench/": "cases cli copies corpus examples explain fixes floats generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "docs/": "cases cli copies corpus explain fixes floats generate incremental lib lsp macos metamorphic "
+    "rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt selfhost_rt selfhost_run "
+    "selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode stable mats mdiff "
+    "mmd model play",
+    "model/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats play",
+    "editors/": "cases cli copies corpus examples explain fixes floats generate incremental lib macos metamorphic "
+    "roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "playground/": "cases cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost selfhost_rt selfhost_run selfhost_tool selfhost_x86 std std_demand surface "
+    "trace unicode bless stable mats mdiff mmd model",
+    "skills/": "cases copies corpus examples explain fixes floats generate incremental lib lsp macos metamorphic "
+    "roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "fuzz/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
+    "mutants/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
+    ".github/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
+    "README.md": "cases cli copies corpus explain fixes floats fmt generate incremental lib lsp macos metamorphic "
+    "roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "CHANGELOG.md": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
+    "CONTRIBUTING.md": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
 }
 # Every landing runs it, in the blessing and as a test binary: it reads all of tests/ for its rules.
 ALWAYS = {"spec"}
@@ -69,9 +150,10 @@ MOD = re.compile(r'(?:#\[path = "([^"]+)"\]\s*(?:#\[[^\]]*\]\s*)*)?(?:pub(?:\([a
 
 
 def key(root):
-    """The recipe and scripts of the checkout at `root`, and the compilers, as one hash."""
+    """What runs a suite, the recipes and the dispatcher of the checkout at `root`, and the
+    compilers, as one hash. This table is none of it: a landing judges an old verdict by the new one."""
     h = hashlib.sha256()
-    for f in [root / "justfile", *sorted((root / "scripts").glob("land_*.*"))]:
+    for f in root / "justfile", root / "scripts/land_dispatch.sh":
         if f.is_file():
             h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
     for cmd in (["rustc", "-V"], [os.environ.get("WEIR_CLANG", "clang"), "--version"]):
@@ -82,14 +164,31 @@ def key(root):
     return h.hexdigest()
 
 
-def rerun(path):
-    """The suites a change of `path` reruns, or None when it leaves nothing kept."""
+def embedded(root):
+    """The files outside src/ that src/ compiles into the library, std's aside, which no row names."""
+    found = set()
+    for f in pathlib.Path(root, "src").rglob("*.rs"):
+        for p in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"', f.read_text()):
+            found.add(os.path.relpath(os.path.normpath(f.parent / p), root))
+    return found
+
+
+def row_of(path, table):
+    """The first row of `table` that holds `path`."""
+    return next((k for k in table if path == k or k.endswith("/") and path.startswith(k)), None)
+
+
+def reads_it(name, path, compiled=frozenset()):
+    """Whether a change of `path` can move the verdict of suite or step `name`."""
+    if name in ALWAYS or path in compiled:
+        return True
     own = re.fullmatch(r"tests/(\w+)\.rs", path)
-    names = {own[1]} if own else set()
-    row = next((v for k, v in READS.items() if path == k or k.endswith("/") and path.startswith(k)), None)
-    if row is None and not own:
-        return None
-    return names | ALWAYS | set((row or "").split())
+    unread, row = row_of(path, UNREAD), row_of(path, READS)
+    if unread:
+        return name not in UNREAD[unread].split()
+    if row or own:
+        return name in {own and own[1], *READS.get(row, "").split()}
+    return True
 
 
 def read_record(path):
@@ -101,7 +200,7 @@ def read_record(path):
 
 
 def keep(repo, record, now_key, tree, wanted):
-    passed, moved = read_record(record), {}
+    passed, moved, compiled = read_record(record), {}, embedded(repo)
     for line in wanted:
         id, _, what = line.rstrip("\n").partition("\t")
         name = id.removeprefix("t:")
@@ -114,9 +213,8 @@ def keep(repo, record, now_key, tree, wanted):
                 capture_output=True, text=True,
             )
             # A tree git no longer holds keeps nothing.
-            again = [rerun(p) for p in r.stdout.split("\0") if p] if r.returncode == 0 else [None]
-            moved[was] = None if None in again else set().union(*again)
-        if moved[was] is not None and name not in moved[was]:
+            moved[was] = [p for p in r.stdout.split("\0") if p] if r.returncode == 0 else None
+        if moved[was] is not None and not any(reads_it(name, p, compiled) for p in moved[was]):
             print(id, was)
 
 
@@ -197,7 +295,7 @@ def check(root):
         for f in sorted(root.glob(pattern)):
             for k in named(root, f):
                 bad.append(f"{k}: {f.relative_to(root)}, a step's, names a path of it; drop the row")
-    for k in READS:
+    for k in [*READS, *UNREAD]:
         if (root / "Cargo.toml").exists() and not (root / k).exists():
             bad.append(f"{k}: no such path; drop the row")
     for b in sorted(set(bad)):

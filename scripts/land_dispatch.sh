@@ -84,8 +84,7 @@ queue_bins() {
         tleft=$((tleft + 1))
     done
 }
-# `bin_ended`: test binary $ended's line in $tlog; when it failed its log in `tfail`, and said at once,
-# since the rest runs on for all failures of one landing to be known.
+# `bin_ended`: test binary $ended's line in $tlog; when it failed its log in `tfail`, and said at once.
 bin_ended() {
     tleft=$((tleft - 1))
     printf '%s: exit %s, %s s, %s CPU-s on cpus %s (log %s)\n' "${ended#t:}" "${rc[$ended]}" "$((SECONDS - began[$ended]))" "${spent[$ended]:-?}" "${held[$ended]}" "$cap/${ended#t:}.log" >>"$tlog"
@@ -93,6 +92,30 @@ bin_ended() {
         tfail+=("$cap/${ended#t:}.log")
         echo "land: ${ended#t:} failed, $tleft binaries to go (log $cap/${ended#t:}.log)" >&2
     }
+}
+
+# A short suite (scripts/land_sched.py `SHORT`), by what it spent last.
+most_short=$(python3 "$sched" short)
+short() { [ "${1#t:}" != "$1" ] && [ -n "${cost[$1]:-}" ] && [ "${cost[$1]}" -le "$most_short" ]; }
+halt() { local p; for p; do kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; done; }
+# `stop_at_failure`: after a job failed nothing long starts or runs on (`cut`); the short suites do,
+# whose own failures are minutes away and would each cost a landing more. What passed is on record.
+declare -A cut=()
+stop_at_failure() {
+    local id p short_ones=()
+    stopped=1 tleft=0
+    for id in "${queue[@]}"; do if short "$id"; then short_ones+=("$id"); tleft=$((tleft + 1)); else cut[$id]=1; fi; done
+    queue=("${short_ones[@]}")
+    for p in "${!running[@]}"; do
+        id=${id_of[$p]}
+        if short "$id"; then tleft=$((tleft + 1)); continue; fi
+        cut[$id]=1
+        halt "$p"
+        # One that finishes its work on SIGTERM is ended after ten seconds, by what holds no lock.
+        (exec 9>&-; sleep 10; kill -KILL -- "-$p") 2>/dev/null &
+        disown
+    done
+    echo "land: stopped at a failure${cut[*]:+; not run to their end: $(printf '%s\n' "${!cut[@]}" | grep -vx warm | sed 's/^t://' | sort | tr '\n' ' ')}" >&2
 }
 
 # `reap`: waits for a job to end; `ended` names it, `rc[<id>]` is its status, its cpus are free.
@@ -107,6 +130,8 @@ reap() {
     rc[$ended]=$c; unset "running[$p]" "planned[$ended]"
     [ -n "${held[$ended]:-}" ] || return 0
     give "${held[$ended]}"
+    # One stopped in the middle says nothing of what it costs.
+    [ -z "${cut[$ended]:-}" ] || return 0
     unset "long[$ended]"
     [ ! -s "$logs/cpu/$ended.longest" ] || long[$ended]=$(<"$logs/cpu/$ended.longest")
     { read -r _; read -r u s; } 2>/dev/null <"$logs/cpu/$ended" &&
