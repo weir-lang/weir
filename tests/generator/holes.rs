@@ -463,6 +463,7 @@ holes! { |o, d|
     value_holds_both 30 [Loan] (o);
     callee_tells 30 [Loan, Store] (o);
     glue_refill_loop 30 [ExplicitDrop] (o);
+    answer_lent 30 [Loan] (o);
     delta_state_cap 30 [Loan] (o);
     state_handle_payload 30 [Loan, Spawn] (o);
     state_owner_thread 90 [Migrate] (o);
@@ -17494,6 +17495,84 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}() -> Int {{\n    let n = 1; {def} {pre} with w = {inst} {{ let s = &*{slot}; {core} }}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17035 (R-Store clause 19): a generic function lends its bound's op the storage
+    /// behind an argument, `&` or `&mut`, and answers what the op answers, bare, in an `Option`
+    /// or in a struct, itself or through a second one; then `c` is written and the answer read:
+    /// R-Loan; unchecked, frozen-referent for `&`. The twin, one draw in three, answers a copy, or
+    /// reads the answer before the write: accepted, quiet.
+    fn answer_lent(&mut self, out: &mut Vec<String>) {
+        let [c, w, k, op, h, f, g, name] = [
+            "AlC",
+            "AlW",
+            "AlK",
+            "AlO",
+            "AlH",
+            "al_look",
+            "al_by",
+            "answer_lent",
+        ]
+        .map(|n| self.fresh(n));
+        let (copies, early) = match self.rng.below(6) {
+            0 => (true, false),
+            1 => (false, true),
+            _ => (false, false),
+        };
+        let b = ["&", "&mut "][self.rng.below(2) as usize];
+        let (r, clause) = match copies {
+            true => ("Int".to_string(), "(*x).n"),
+            false => (format!("{b}{c}"), "x"),
+        };
+        let read = |q: &str| match copies {
+            true => q.to_string(),
+            false => format!("(*{q}).n"),
+        };
+        let (ret, open, close, read) = match self.rng.below(3) {
+            0 => ("R".to_string(), String::new(), "", read("v")),
+            1 => {
+                let some = format!("match v {{ Some(q) => {}, None => 0 }}", read("q"));
+                ("Option<R>".to_string(), "Some<R>(".to_string(), ")", some)
+            }
+            _ => {
+                self.items
+                    .push(format!("struct {w}<R>: forget {{ r: R }}"));
+                let open = format!("{w}<R> {{ r: ");
+                (format!("{w}<R>"), open, " }", read("v.r"))
+            }
+        };
+        self.items
+            .push(format!("struct {c}: forget copy {{ n: Int }}"));
+        self.items.push(format!("struct {k}: forget copy {{}}"));
+        self.items.push(format!(
+            "effect {op}<Self_, A, R> {{ tail op ap(s: &mut Self_, x: A) -> R row {{}}; }}"
+        ));
+        self.items.push(format!(
+            "handler {h} for {op}<{k}, {b}{c}, {r}> {{ tail ap(s: &mut {k}, x: {b}{c}) {{ {clause} }} }}"
+        ));
+        self.items
+            .push(format!("canon {op}<{k}, {b}{c}, {r}> = {h};"));
+        let head = format!("<T, R, F: canon({op}<{b}T, R>) copy>(t: {b}T, f: F) -> {ret}");
+        self.items.push(format!(
+            "fn {f}{head} {{ with h = canon {op}<F, {b}T, R> {{ {open}h.ap(&mut f, t){close} }} }}"
+        ));
+        let by = match self.rng.below(2) {
+            0 => &f,
+            _ => {
+                self.items
+                    .push(format!("fn {g}{head} {{ {f}<T, R, F>(t, f) }}"));
+                &g
+            }
+        };
+        let last = match early {
+            true => format!("let q0 = {read}; c.n = 22; q0"),
+            false => format!("c.n = 22; {read}"),
+        };
+        self.items.push(format!(
+            "fn {name}() -> Int {{\n    let c = {c} {{ n: 1 }}; let v = {by}<{c}, {r}, {k}>({b}c, {k} {{}}); {last}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
