@@ -14379,6 +14379,10 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-weak-dekker-rmw-seqcst** ✅ core.md §4 *Weak memory*: Dekker's handshake through `fetch_add(0)` with `SeqCst` stores and read-modify-writes never lets both branches read 0: a `SeqCst` read-modify-write reads the latest store and goes last
 
+**A-weak-due-early-look** ✅ docs/state-machines.md R-Due: a sleeper that reads who computes before it takes back when it looks loses a timer (value 1): the owner between the two finds that somebody looks
+
+**A-weak-due-keep** ✅ docs/state-machines.md R-Due: a worker goes on with a task beside a timer of its own, as the sleeper that looked for timers gives that up and reads who computes: on no path does the owner count on a look that nobody makes
+
 **A-weak-lb-relaxed** ✅ core.md §4 *Weak memory*: load buffering with `Relaxed` accesses never reads 1 twice: a load reads only a store made before it, so the read-from and program orders make no cycle (RC11's choice, no out-of-thin-air value)
 
 **A-weak-mp-relaxed** ✅ core.md §4 *Weak memory*: message passing through `Relaxed` stores and loads; `weir explore --weak` meets the reader seeing the flag set and the data unwritten (value 1), which the interleavings alone never show

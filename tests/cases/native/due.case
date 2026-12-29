@@ -1,0 +1,91 @@
+# A task's sleep ends beside a task that computes on the same worker, where another worker sleeps.
+-- file timers.weir
+use std::env::{args};
+use std::net::{Evented};
+use std::string::{println};
+use std::sync::{Channel};
+use std::task::{Scope};
+use std::time::{Duration, sleep};
+
+// Computes until round `v` rang.
+fn compute(rung: &Atomic<Int>, v: Int) {
+    while rung.load(SeqCst) < v { spin_loop() }
+}
+
+// A fourth of the sleep that rings: in two rounds of four so long that no worker watches any more.
+fn unit(v: Int) -> Int {
+    if v & 2 == 0 { 100000 } else { 1000000 }
+}
+
+// Two tasks of one worker, of which one computes until the other's sleep is over: a timer that waits
+// for its own worker waits for good. In every other round the one that computes slept too, and its
+// timer ends first; in the rest it computes before the worker has told the kernel of the sleep. One
+// wait in three is a receive with a deadline.
+fn main() with Alloc, Env, Lock, Panic, Reactor, Stdout, Sys, Threads {
+    let rounds = args()[0].parse_u64().ok().expect("rounds").wrap::<Int>();
+    let start: Channel<Int> = Channel::new(4);
+    let lead: Channel<Int> = Channel::new(4);
+    let done: Channel<Int> = Channel::new(4);
+    let to: Channel<Int> = Channel::new(4);
+    let back: Channel<Int> = Channel::new(4);
+    let never: Channel<Int> = Channel::new(4);
+    let rung = atomic(0);
+    with Evented(slots(), 4, atomic(false)) {
+        with Scope(open()) {
+            let (start, lead, done, to, back) = (&start, &lead, &done, &to, &back);
+            let (never, rung) = (&never, &rung);
+            fork(|| {
+                while let Some(v) = start.recv() {
+                    // Messages to and fro first, so that a worker watches and the wake to come is
+                    // left to this one.
+                    for _ in 0..30 {
+                        let _ = to.send(v);
+                        let _ = back.recv();
+                    };
+                    let _ = lead.send(v);
+                    if v % 3 == 0 {
+                        let _ = never.recv_timeout(Duration::from_nanos(4 *% unit(v)));
+                    } else {
+                        sleep(Duration::from_nanos(4 *% unit(v)))
+                    };
+                    rung.store(v, SeqCst);
+                    let _ = done.send(v);
+                }
+            });
+            fork(|| {
+                while let Some(v) = lead.recv() {
+                    if v & 1 == 0 { sleep(Duration::from_nanos(3 *% unit(v))) };
+                    compute(rung, v);
+                    let _ = done.send(v);
+                }
+            });
+            fork(|| {
+                while let Some(v) = to.recv() {
+                    let _ = back.send(v);
+                }
+            });
+            fork(|| {
+                for v in 1..rounds + 1 {
+                    let _ = start.send(v);
+                    let _ = done.recv();
+                    let _ = done.recv();
+                };
+                start.close();
+                lead.close();
+                to.close()
+            })
+        }
+    };
+    println(f"{rung.load(SeqCst)} rounds")
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+weir build -O -o timers timers.weir || exit 1
+for d in uring epoll; do
+    WEIR_DEVICE=$d timeout 60 ./timers 200 >/dev/null 2>&1 && echo "$d: rang"
+done
+-- run bash go.sh
+-- out
+uring: rang
+epoll: rang
