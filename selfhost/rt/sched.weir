@@ -19,7 +19,7 @@ use rt::group::{};
 use rt::host::{Host, PARK_TIMEOUT, READ_AT, RECV, SEND, TIMEOUT, WRITE_AT, Working, is_timer};
 use rt::label::{is_killed, label_in, label_of, label_out};
 use rt::park::{cancel_named, group_of, plain, was_cancelled};
-use rt::shard::{Duty, choose_self, free_slot, my_shard, naps, next, notify, notify_quiet, quiet};
+use rt::shard::{AWAKE, Duty, OPEN, choose_self, free_slot, my_shard, naps, next, notify, notify_quiet, quiet};
 use rt::shard::{ready_on, sent_back, shards, take_held, tell_progress};
 use rt::slots::{Answer, CHUNKS, Completion, DONE, EMPTY, Frame, GROUP, INFLIGHT, JOINED, JOINING, MAPPED};
 use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Serial, Shard, Slot, Store, TABLE, TURN, Table};
@@ -246,9 +246,9 @@ fn wait_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working
 
 // ── Naps ──
 //
-// A thread with a worker sleeps with no lock: its bit of `napping` is raised before each scan, and it
-// pumps its worker between them. Whoever chooses it lowers the bit and gives it a choice, which it
-// takes up before it raises the bit again and scans.
+// A thread with a worker sleeps with no lock and pumps its worker between scans. Its bit of `napping`
+// says no more than that it naps, for who looks for a sleeper; whether it may be chosen is in its
+// word alone (`Shard::choice`): `OPEN` before each scan, then what another chose it for.
 
 fn may_nap(me: At<Shard>) -> Bool {
     let own = mine();
@@ -260,17 +260,18 @@ fn lie_down(t: At<Table>, me: At<Shard>) {
     s.idle.store(1, SeqCst);
     s.worker.store(mine().seat -% 1, Relaxed);
     t.get().sleepers.fetch_add(1, SeqCst);
+    s.choice.store(OPEN, SeqCst);
     naps(t, me, true)
 }
 
-// The last choice made of it. It is idle no more before it takes that up, and who gives one reads
-// `idle` after it (`shard::choose`): so one of the two takes it.
+// The last choice made of it. From here on nobody may choose it.
 fn get_up(t: At<Table>, me: At<Shard>) -> Duty {
     let s = me.get();
     s.idle.store(0, SeqCst);
+    let last = Duty::new(s.choice.swap(AWAKE, SeqCst));
     naps(t, me, false);
     t.get().sleepers.fetch_sub(1, SeqCst);
-    Duty::new(s.choice.swap(0, SeqCst))
+    last
 }
 
 fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working {
@@ -294,11 +295,7 @@ fn nap_next(t: At<Table>, me: At<Shard>) -> Result<At<Frame>, i64> with Working 
             pump_idle(s);
             s.due = TURN
         };
-        let choice = s.choice.swap(0, SeqCst);
-        if choice != 0 {
-            duty = duty.and(Duty::new(choice));
-            naps(t, me, true)
-        }
+        if s.choice.load(SeqCst) != OPEN { duty = duty.and(Duty::new(s.choice.swap(OPEN, SeqCst))) }
     }
 }
 
@@ -315,7 +312,7 @@ fn nap_reap(t: At<Table>, me: At<Shard>, need: i64, passed: Bool) with Working {
     if is_woken(s) { pump_idle(s) };
     while table.reaped.load(SeqCst) == need
         && s.len.load(SeqCst) <= 0
-        && s.choice.load(SeqCst) == 0
+        && s.choice.load(SeqCst) == OPEN
     {
         pump_idle(s)
     };
