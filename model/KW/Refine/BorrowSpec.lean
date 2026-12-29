@@ -18,7 +18,7 @@ open KW.Check (St Binding CapInfo CapSig Local LKind Flow CTy)
 
 /-- What `&x` of local `id` leaves (`takeLoan`, line `l`): a loan local pushed, unowned and with no
 origins, and its shared loan of `id` in force. -/
-def loanSt (s : St) (id l : Nat) : St := pushLoan s ⟨false, [id], [], [], [], []⟩ l
+def loanSt (s : St) (id l : Nat) : St := pushLoan s ⟨false, [id], [], [], [], [], []⟩ l
 
 /-- The binding weir's `lookup` finds is `localOf`'s. -/
 theorem localOf_of_binds {c : Check.Ctx} {x : String} {id : Nat}
@@ -62,7 +62,7 @@ theorem qs_takeLoan_var {p : Program} {x : String} {id l : Nat} {s : St} {P : Op
     (h : ∀ s', RenewSt (loanSt s id l) s' → P (some s.ctx.locals.size) s') :
     QS (Check.takeLoan (.var x) false l) s P := by
   have hxs : (x == "self") = false := by simpa using hx
-  have hk := (pushLoan_winv ⟨false, [id], [], [], [], []⟩ l hw).loanK
+  have hk := (pushLoan_winv ⟨false, [id], [], [], [], [], []⟩ l hw).loanK
   unfold Check.takeLoan
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_prog; intro _ _
@@ -111,7 +111,7 @@ theorem qs_borrowVar {p : Program} {n l : Nat} {x : String} {s : St} {P : Check.
   have hk : ∀ (k : Option Nat → Check.M Check.Info), (∀ r, Fr (k r)) →
       (∀ s', RenewSt (loanSt s id l) s' → QS (k (some s.ctx.locals.size)) s' P) →
       QS (Check.takeLoan (.var x) false l >>= k) s P := fun k hkf hq =>
-    qs_bind' (fr_takeLoan _ _ _ _ _) hkf (qs_takeLoan_var hw hx hb fun s' hs' _ _ => hq s' hs')
+    qs_bind' (fr_takeLoan _ _ _ _ _ _) hkf (qs_takeLoan_var hw hx hb fun s' hs' _ _ => hq s' hs')
   split
   · qs_bindc
     refine qs_nonUnique_var hsh ?_

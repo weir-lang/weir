@@ -824,7 +824,8 @@ impl BodyLowerer<'_> {
                     let row = self.row_of_ity(&tr, &ty, span).unwrap_or_default();
                     let mut out = Vec::new();
                     for e in row {
-                        let cp = ICapParam::from_cap_param(&row_cap_param(&e, span));
+                        let mut cp = ICapParam::from_cap_param(&row_cap_param(&e, span));
+                        cp.region = self.caps.served_apart(&e).map(|r| IRegion::Named(r.into()));
                         out.extend(self.resolve_callee_cap(&cp, inst, span, installed));
                     }
                     out

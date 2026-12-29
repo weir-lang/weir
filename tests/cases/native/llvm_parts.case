@@ -1,0 +1,64 @@
+# A large program goes to LLVM's clang in parts, a clang each and as many at once as there are
+# processors: the program is the same byte for byte on one, two and all of them, and once more. Its
+# objects are any linker's to link. A part that has no object is named, the first one on any number of
+# processors, and neither that nor a signal leaves a file or a clang behind.
+-- file text
+the first fn of it
+no such word
+fn last
+-- file keep
+#!/bin/sh
+# clang, which leaves a copy of each part's object in o/.
+clang "$@" || exit
+for a; do [ "$was" = -o ] && case $a in */part*.o) cp "$a" o/;; esac; was=$a; done
+-- file broken
+#!/bin/sh
+case "$*" in *part2.ll*|*part3.ll*) echo no such luck >&2; exit 3;; *part1.ll*) sleep 1;; esac
+exec clang "$@"
+-- file killed
+#!/bin/sh
+case "$*" in *part1.ll*) kill -9 $$;; esac
+exec clang "$@"
+-- file go.sh
+export TMPDIR=$PWD/tmp; mkdir tmp o; chmod +x keep broken killed
+build() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU WEIR_BACKEND= "$@" "$WEIR" build -O -o p «root»/wgrep/main.weir; }
+left() { echo "$(ls tmp | wc -l) left"; }
+cpus=$(taskset -cp $$ | sed 's/.*: //' | tr , '\n' | while IFS=- read a b; do seq $a ${b:-$a}; done)
+one=$(echo $cpus | cut -d' ' -f1)
+two=$(echo $cpus | cut -d' ' -f1,2 | tr ' ' ,)
+build WEIR_CLANG=$PWD/keep; mv p all
+[ $(ls o | wc -l) -gt 1 ] && echo "in parts"
+for on in "taskset -c $one" "taskset -c $two" ""; do build $on; cmp p all && echo same; done
+./p -N 'fn [a-z]+' text
+for u in rt rt_dev; do clang -O2 -pthread -c «root»/src/native/$u.c -o $u.o; done
+for l in ld lld
+do
+    clang -fuse-ld=$l -pthread -Wl,--gc-sections -o p $(ls -v o/*) rt.o rt_dev.o -lm && ./p -c 'fn' text
+done
+left
+for how in broken killed; do rm -f p; build WEIR_CLANG=./$how 2>&1 | head -2; ls p 2> /dev/null; left; done
+build WEIR_CLANG=./broken taskset -c $one 2>&1 | head -1
+WEIR_BACKEND= "$WEIR" build -O -o p «root»/wgrep/main.weir & w=$!
+until c=$(pgrep -P $w); do sleep 0.1; done
+kill -TERM $w; wait $w; echo "ends $?"; left
+for p in $c; do [ -d /proc/$p ] && echo "$p runs on"; done; true
+-- run bash go.sh
+-- out
+in parts
+same
+same
+same
+the first fn of it
+fn last
+2
+2
+0 left
+weir: part 3 of 6: `./broken` failed (exit status: 3):
+no such luck
+0 left
+weir: part 2 of 6: `./killed` failed (signal: 9 (SIGKILL)):
+
+0 left
+weir: part 3 of 6: `./broken` failed (exit status: 3):
+ends 143
+0 left

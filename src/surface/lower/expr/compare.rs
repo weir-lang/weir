@@ -16,7 +16,7 @@ const EQ: &str = "Eq__std__cmp";
 /// `std::cmp`'s functions over two slices of any element type (`std_compare`).
 const EQ_SLICES: &str = "eq_slices__std__cmp";
 const CMP_SLICES: &str = "cmp_slices__std__cmp";
-const ORD: &str = "Ord__std__cmp";
+pub(super) const ORD: &str = "Ord__std__cmp";
 const ORDER: &str = "Order__std__cmp";
 
 /// What two operands of one type compare as, `depth` the borrows above the compared type.

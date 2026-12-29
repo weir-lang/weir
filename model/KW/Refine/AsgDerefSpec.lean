@@ -2,7 +2,7 @@
 Weir's write `*b = v` through a local (S2b, decision 3522; `Check.chkKind`'s `.assign … (.deref r)`
 arm at `r = .var b`, after the value): `writeEndsLoans` renews the loans in force (`RenewSt`, as
 for `x = v`), `noteWrite` does nothing with no footprint in force (`MutFree`), the type checks
-change nothing quietly, `storePlace` only adds origins (`storeGain`), `retireVariantsBy` renames
+change nothing quietly, `storePlace` only adds origins (`gainOrigins`), `retireVariantsBy` renames
 variant nodes but in the writer's origins and those of holders that cannot borrow into the written
 type (`renameOriginBut`, `RenewSt`), and `ownsCont`'s `setOwner` only changes owners: the whole
 write is a renewal of the state after the value
@@ -130,41 +130,9 @@ theorem RenewSt.flow {s s1 : St} (h : RenewSt s s1) {f : Flow} (ho : f.owned = s
   · show f.owned.getD j false = _
     rw [ho]; exact h.fresh j hj hj'
 
-/-- An invariant of each step of a left fold holds of the fold. -/
-theorem asgD_foldl_inv {α β : Type} (P : α → Prop) (g : α → β → α)
-    (hg : ∀ a b, P a → P (g a b)) : ∀ (L : List β) (a : α), P a → P (L.foldl g a)
-  | [], _, h => h
-  | b :: L, a, h => asgD_foldl_inv P g hg L (g a b) (hg a b h)
 
-/-- `storeGain` keeps the ownership and the dead mark, and only grows origins. -/
-theorem storeGain_grows (p : Program) (c : Check.Ctx) (f : Flow) (hs : Check.Landed)
-    (os : List Nat) (line : Nat) (again : List Nat × List Nat) (selves : List Nat) :
-    (Check.storeGain p c f hs os line again selves).1.owned = f.owned ∧
-    (Check.storeGain p c f hs os line again selves).1.dead = f.dead ∧
-    ∀ j y, y ∈ f.orig j → y ∈ (Check.storeGain p c f hs os line again selves).1.orig j := by
-  unfold Check.storeGain
-  refine asgD_foldl_inv (fun (fb : Flow × Bool) => fb.1.owned = f.owned ∧ fb.1.dead = f.dead ∧
-    ∀ j y, y ∈ f.orig j → y ∈ fb.1.orig j) _ ?_ _ _ ⟨rfl, rfl, fun _ _ h => h⟩
-  rintro ⟨f1, bad⟩ ⟨h, ty⟩ ⟨h1, h2, h3⟩
-  dsimp only
-  repeat' split
-  all_goals first
-    | exact ⟨h1, h2, h3⟩
-    | refine ⟨h1, h2, fun j y hy => ?_⟩
-      show y ∈ (Flow.setOrig _ _ _).orig j
-      rw [Flow.orig_setOrig]
-      split
-      · rename_i hj; subst hj
-        simp only [Check.uniq, List.mem_eraseDups, List.mem_append]
-        exact Or.inl (h3 _ y hy)
-      · exact h3 j y hy
 
-theorem RenewSt.storeGain {s s1 : St} (h : RenewSt s s1) (p : Program) (c : Check.Ctx)
-    (hs : Check.Landed) (os : List Nat) (line : Nat) (again : List Nat × List Nat)
-    (selves : List Nat) :
-    RenewSt s { s1 with flow := (Check.storeGain p c s1.flow hs os line again selves).1 } :=
-  let g := storeGain_grows p c s1.flow hs os line again selves
-  h.flow g.1 g.2.1 g.2.2
+
 
 theorem RenewSt.setOwner {s s1 : St} (h : RenewSt s s1) (id : Nat) (o : Check.Owner) :
     RenewSt s { s1 with flow := s1.flow.setOwner id o } :=
@@ -241,11 +209,11 @@ theorem qs_retireVariantsBy_renew {ts keep : List Nat} {w : CTy} {q : Place} {s 
   qs_bindc; apply qs_getFlow; intro _ _
   exact qs_retireVariantsBut_renew h1 hf hv
 
-/-- `regionStore` only adds origins to the region's binder: a renewal stays one. -/
-theorem qs_regionStore_renew {r : String} {t : CTy} {os : List Nat} {fresh : Bool} {l : Nat}
-    {s s1 : St} (h1 : RenewSt s s1) :
-    QS (Check.regionStore r t os fresh l) s1 fun _ s' => RenewSt s s' := by
-  unfold Check.regionStore
+/-- `gainOrigins` only adds origins: a renewal stays one. -/
+theorem qs_gainOrigins_renew {p : Program} {h : Nat} {w : List Check.Spot} {told kept : List Nat}
+    {l : Nat} {s s1 : St} (h1 : RenewSt s s1) :
+    QS (Check.gainOrigins p h w told kept l) s1 fun _ s' => RenewSt s s' := by
+  unfold Check.gainOrigins
   repeat' (first | qs_bindc | qs_noopc | with_reducible (first | atom qs) |
     (with_reducible apply qs_pure) | (with_reducible intro _) | split | (dsimp only))
   all_goals first
@@ -259,15 +227,39 @@ theorem qs_regionStore_renew {r : String} {t : CTy} {os : List Nat} {fresh : Boo
         exact Or.inl hy
       · simpa only [Flow.orig_recordStores] using hy
 
-/-- `storePlace` only adds origins (`storeGain`, `regionStore`): a renewal stays one. -/
+/-- `gainAll` only adds origins: a renewal stays one. -/
+theorem qs_gainAll_renew {p : Program} {gains : List (Nat × List Nat)} {w : List Check.Spot}
+    {told : List Nat} {l : Nat} {s s1 : St} (h1 : RenewSt s s1) :
+    QS (Check.gainAll p gains w told l) s1 fun _ s' => RenewSt s s' := by
+  induction gains generalizing s1 with
+  | nil => exact qs_pure h1
+  | cons g gs ih =>
+    have e : Check.gainAll p (g :: gs) w told l =
+        Check.gainOrigins p g.1 w told g.2 l >>= fun _ => Check.gainAll p gs w told l := by
+      simp only [Check.gainAll, List.forIn_cons, bind_assoc, pure_bind]
+    rw [e]
+    exact qs_bind' (by fr_tac) (fun _ => by fr_tac)
+      (qs_mono (qs_gainOrigins_renew h1) fun _ _ h2 _ _ => ih h2)
+
+/-- `regionStore` only adds origins to the region's binder: a renewal stays one. -/
+theorem qs_regionStore_renew {r : String} {t : CTy} {os : List Nat} {fresh : Bool} {l : Nat}
+    {s s1 : St} (h1 : RenewSt s s1) :
+    QS (Check.regionStore r t os fresh l) s1 fun _ s' => RenewSt s s' := by
+  unfold Check.regionStore
+  repeat' (first | (exact qs_gainOrigins_renew h1) | qs_bindc | qs_noopc |
+    with_reducible (first | atom qs) |
+    (with_reducible apply qs_pure) | (with_reducible intro _) | split | (dsimp only))
+  all_goals exact h1
+
+/-- `storePlace` only adds origins (`gainAll`, `regionStore`): a renewal stays one. -/
 theorem qs_storePlace_renew {q r : Place} {t : CTy} {os : List Nat} {l : Nat} {s s1 : St}
     (h1 : RenewSt s s1) : QS (Check.storePlace q r t os l) s1 fun _ s' => RenewSt s s' := by
   have := noop_storageCells q
   unfold Check.storePlace Check.storeOrigins
-  repeat' (first | qs_bindc | qs_noopc | (exact qs_regionStore_renew h1) |
+  repeat' (first | qs_bindc | qs_noopc | (exact qs_regionStore_renew h1) | (exact qs_gainAll_renew h1) |
     with_reducible (first | atom qs) |
     (with_reducible apply qs_pure) | (with_reducible intro _) | split | (dsimp only))
-  all_goals first | exact h1 | exact h1.storeGain _ _ _ _ _ _ _
+  all_goals exact h1
 
 /-- A renewal keeps the dead frame node dead and in what older locals' origins hold of it: the
 frame node is no loan or variant node. -/

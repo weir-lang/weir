@@ -321,9 +321,12 @@ impl Cx {
         }
     }
 
-    // One that starts where this one is and lowers instances apart.
+    // One that starts where this one is and lowers instances apart, of the same program for the same
+    // machine.
     pub fn replica(&self) -> Cx with Alloc, Panic {
         let cx = Cx::new(self.types.copied());
+        cx.library = self.library;
+        cx.insts.base = self.insts.base;
         cx.insts.cites = self.insts.cites;
         cx.cited.resize(self.cited.len(), None);
         cx.replica = true;
@@ -439,33 +442,21 @@ impl Cx {
     }
 
     // Forgets the last function and starts one of `unit`, whose body numbers its binders as
-    // `body` counts them.
+    // `body` counts them. Which function was last depends on how many threads lower, and it may have
+    // been left halfway (`alone`): nothing of it is kept but the room of its longest lists.
     pub fn enter(&mut self, unit: Name, env: EnvId, body: Body, ret: TyId) with Alloc, Code {
+        let Here { locals, caps, loops, scopes, .. } = replace(&mut self.here, Here::new());
         self.here.unit = unit;
         self.here.env = env;
         self.here.named = body.named;
-        self.here.locals.clear();
-        self.here.caps.clear();
-        self.here.loops.clear();
-        self.here.scopes.clear();
+        self.here.ret = ret;
+        self.here.locals = emptied(locals);
+        self.here.caps = emptied(caps);
+        self.here.loops = emptied(loops);
+        self.here.scopes = emptied(scopes);
         for _ in 0..body.vars { self.here.locals.push(None) };
         for _ in 0..body.caps { self.here.caps.push(None) };
         for _ in 0..body.loops { self.here.loops.push(None) };
-        self.here.ret = ret;
-        self.here.frame = None;
-        self.here.made = None;
-        self.here.clause = None;
-        self.here.next = None;
-        self.here.covered = None;
-        self.here.in_branch = false;
-        self.here.held = None;
-        self.here.ways.clear();
-        self.here.waiting.clear();
-        self.here.over.clear();
-        self.here.outer.clear();
-        self.here.after = None;
-        self.here.whole.clear();
-        self.here.binders.clear();
         self.here.word = slot(8, 8);
         self.here.leave = Scope {
             part: Part::Owner(UNIT, Val::Undef),
@@ -685,6 +676,11 @@ impl Cx {
             put(Do::Return(u, Some(Val::Undef)))
         }
     }
+}
+
+fn emptied<T: forget>(b: Buf<T>) -> Buf<T> with Free {
+    b.clear();
+    b
 }
 
 // Notes where a function's `Memory` result goes: the number of the parameter after it.

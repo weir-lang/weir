@@ -2,6 +2,7 @@
 // backend. Every other module of a command is checked without it.
 use std::buf::{Buf};
 use std::bytes::{contains};
+use std::map::{HashMap};
 use std::string::{String};
 use ast;
 use check::entries;
@@ -32,6 +33,7 @@ use opt::program::{made_for};
 use refuse::{Refusal, Refusals, Refuse, refuse};
 use rounds;
 use rounds::{Beliefs, Held};
+use tool::edited::{Came};
 use tool::entered::{entered};
 use tool::extent;
 use tool::files::{Files, join, read_text, unread};
@@ -103,8 +105,8 @@ pub handler Whole for Toolchain with
     }
     fn compile(core, texts, of) {
         made(core, texts, |idx, types| {
-            let (ir, facts) = compiled(idx, types, of);
-            Compiled::Ir(ir, facts)
+            let (program, facts) = compiled(idx, types, of);
+            Compiled::Ir(program, facts)
         })
     }
     fn library(path, t, size) {
@@ -274,7 +276,7 @@ handler Keep(
     fallible fn typed(at, ty, calls) {
         self.types.push((at, ty.clone(), calls))
     }
-    fn entry(sort, name, public, header, lines, at) {
+    fn entry(sort, name, public, header, lines, beyond, at) {
         let sort = match sort {
             entries::Sort::Fn => Sort::Fn,
             entries::Sort::Const => Sort::Const,
@@ -287,6 +289,7 @@ handler Keep(
             name: Buf::from_slice(name),
             header: Buf::from_slice(header),
             lines: Buf::from_slice(lines),
+            beyond: beyond.clone(),
             at: Place { file: 0, lo: 0, hi: 0 },
             lacks: self.lacks.take(),
         };
@@ -481,6 +484,17 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
         let apart: Buf<usize> = Buf::new();
         for h in &l.headers { if let Some(i) = named.takes(&mut prog, h) { apart.push(i) } };
         let e = Evaluated::new();
+        let known = replace(&mut l.consts, HashMap::new());
+        if !known.is_empty() {
+            for i in &named.prog.items {
+                let ast::Item::Const(d) = i else { continue };
+                let Some(v) = known.get_view(d.name.as_bytes()) else { continue };
+                e.values.insert(d.line, v.number);
+                if let Some(n) = v.length {
+                    e.lengths.insert(d.line, n);
+                }
+            }
+        };
         found = rounds::believed(
             &mut prog,
             &mut named,
@@ -512,6 +526,12 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
                 }
             },
         );
+        for i in &prog.items {
+            let ast::Item::Const(d) = i else { continue };
+            let Some(&number) = e.values.get(&d.line) else { continue };
+            let came = Came { number, length: e.lengths.get(&d.line).copied() };
+            l.consts.insert(d.name.as_bytes().to_buf(), came);
+        };
         for t in &mut told { if let Some(v) = e.texts.get(&t.at) { t.entry.values(v) } };
         while let Some(i) = apart.pop() {
             let f = named.prog.items.pop() ?? break;

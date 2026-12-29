@@ -285,6 +285,8 @@ theorem noop_lossErr (r l) : NoOp (lossErr r l) := by unfold lossErr; no_tac
 no_register noop_lossErr
 theorem noop_valueDeps (os s l) : NoOp (valueDeps os s l) := by unfold valueDeps; no_tac
 no_register noop_valueDeps
+theorem noop_resultLoans (p r l) : NoOp (resultLoans p r l) := by unfold resultLoans; no_tac
+no_register noop_resultLoans
 theorem noop_regionDeps (t os o l b) : NoOp (regionDeps t os o l b) := by unfold regionDeps; no_tac
 no_register noop_regionDeps
 theorem noop_pathDiesOwed (p l) : NoOp (pathDiesOwed p l) := by unfold pathDiesOwed; no_tac

@@ -33,6 +33,7 @@ use elab::wide::{Wide};
 use place::{NOWHERE, either, nth};
 use table::{List, Span, count, put, rows};
 use token::{IntTy};
+use check::limits::{admits_of, limits};
 use check::unit::{begin};
 
 // Reads all three: whether every item of the program has a name of its own. A use of one two items
@@ -56,23 +57,36 @@ pub fn read(cx: &mut Cx, given: &Program, std: &mut Heads, prog: &Program) -> Bo
         }
     };
     let all = [given, &std.prog, prog];
-    measure(cx, given, false);
-    measure(cx, &std.prog, false);
-    measure(cx, prog, true);
+    let _ = measure(cx, given, false);
+    // Each may name the other's, where that is a module of the same program.
+    while measure(cx, &std.prog, false) | measure(cx, prog, true) {};
     // A length names a `const`, whose type says whether it may.
     for p in all { consts(cx, p, &mut at) };
     for p in all { effects(cx, p, &mut at) };
     for p in all { datas(cx, p, &mut at) };
     cx.prog.settle_owned(&cx.types);
     for p in [given, &std.prog] { coded(cx, p, true, &mut at) };
-    publishes(cx, std);
     coded(cx, prog, false, &mut at);
+    limits(cx, &all);
+    for p in [given, &std.prog] { held(cx, p) };
+    publishes(cx, std);
     spreads(cx);
     cx.prog.settle_kept(&cx.types);
     cx.enter(name::NONE);
     cx.whole = true;
     cx.types.settle();
     once
+}
+
+// Files the limit that each function of `p` declares.
+fn held(cx: &mut Cx, p: &Program) with Alloc, Panic {
+    for i in &p.items {
+        let ast::Item::Fn(d) = i else { continue };
+        let Some(b) = &d.limit else { continue };
+        let n = cx.names.of(d.name.as_bytes());
+        let Some(Item::Fn(f)) = cx.item(n) else { continue };
+        cx.prog.fns[f.0].limit = Some(admits_of(cx, b))
+    }
 }
 
 // Files what the functions of `std` that have no body stand by, telling in each entry whether it is of
@@ -393,14 +407,17 @@ fn tparams(cx: &mut Cx, ps: &Buf<TypeParam>) -> Span<TParam> with Alloc, Panic {
 }
 
 // Finds the values of `p`'s `const`s a length may name, each from those it names, in any order; `own`:
-// `p` is the program judged, of which what is worked out is told as a run would tell it.
-fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
+// `p` is the program judged, of which what is worked out is told as a run would tell it. Whether it found
+// any.
+fn measure(cx: &mut Cx, p: &Program, own: Bool) -> Bool with Alloc, Panic {
+    let found = false;
     if !cx.evaluated.values.is_empty() {
         for i in &p.items {
             let ast::Item::Const(d) = i else { continue };
             let v = cx.evaluated.values.get(&d.line).copied() ?? continue;
             let n = cx.names.of(d.name.as_bytes());
             let Some(Item::Const(c)) = cx.item(n) else { continue };
+            if cx.prog.constant(c).length.is_some() { continue };
             cx.prog.consts[c.0].length = v;
             cx.prog.consts[c.0].bytes = cx.evaluated.lengths.get(&d.line).copied()
         }
@@ -425,6 +442,7 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
             if let Some(v) = value(cx, e, greatest(of)) {
                 cx.prog.consts[c.0].length = Some(v);
                 more = true;
+                found = true;
                 if own && bare(e) is ast::Expr::Call(_) {
                     cx.evaluated.values.insert(d.line, Some(v));
                 }
@@ -433,10 +451,12 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
                 cx.evaluated.values.insert(d.line, None);
             } else if let Some(v) = viewed(cx, e) {
                 cx.prog.consts[c.0].bytes = Some(v);
-                more = true
+                more = true;
+                found = true
             }
         }
-    }
+    };
+    found
 }
 
 // Whether `e` is a number below 0 of the type `of`, on every target.
@@ -808,7 +828,11 @@ fn coded(cx: &mut Cx, p: &Program, given: Bool, at: &mut Next) with Checking {
                 let ret = result(cx, &d.ret, &d.params, params);
                 let requires = facts(cx, &d.requires);
                 let ensures = promises(cx, &d.ensures);
-                let writes = footprint(cx, id, params, &d.body);
+                let writes = if cx.runs {
+                    Span::none()
+                } else {
+                    footprint(cx, id, params, &d.body)
+                };
                 cx.prog.fns[id] = Fn {
                     public: d.public,
                     test: d.test,

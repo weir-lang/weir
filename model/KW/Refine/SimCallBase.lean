@@ -389,7 +389,6 @@ theorem ofx_sharedEndsExclusive (lp : Check.LoanPlace) (l n : Nat) :
   split
   · exact ofc_of (ofx_pure _)
   · dsimp only
-    refine ofc_bind (ofc_of (ofx_inert inert_getFlow)) fun _ => ?_
     refine ofc_forIn fun ⟨x, ln⟩ hm _ => ?_
     have hx : x ∈ s.ctx.loans.map (·.1) := List.mem_map_of_mem (f := (·.1)) hm
     ofc_tac
@@ -505,8 +504,8 @@ atom_register ofx ofx_heldMutStep
 /-- `takeLoan` (S1b): a fresh loan local, then the renewal of loans the state has, by an exclusive
 loan's ends or T1 (decision 7220), and clause 14's step through held `&mut`s, which `ORen` admits:
 only loans are renamed. -/
-theorem ofx_takeLoan (q : Place) (e : Bool) (l : Nat) (r b : Bool) :
-    OF (Check.takeLoan q e l r b) := by
+theorem ofx_takeLoan (q : Place) (e : Bool) (l : Nat) (r b : Bool) (ps : List Check.Spot) :
+    OF (Check.takeLoan q e l r b ps) := by
   unfold Check.takeLoan
   refine ofx_bind (ofx_inert inert_getCtx) fun _ => ?_
   refine ofx_bind (ofx_inert inert_prog) fun _ => ?_
@@ -516,6 +515,7 @@ theorem ofx_takeLoan (q : Place) (e : Bool) (l : Nat) (r b : Bool) :
     ofx_tac
   · exact ofx_pure _
 atom_register ofx ofx_takeLoan
+
 
 /-- The loan a copy of a value holding `&mut`s takes (`holderCopy`, decision 7962): a fresh loan
 local, then the ends of loans the state has. -/

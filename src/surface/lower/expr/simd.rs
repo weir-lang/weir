@@ -8,7 +8,7 @@ use super::BodyLowerer;
 use crate::surface::SRule;
 use crate::surface::lower::ity::ITy;
 use crate::surface::read::ast;
-use crate::syntax::{CapArg, Expr, IntTy, Lane, Len, SimdOp, Span};
+use crate::syntax::{Builtin, CapArg, Expr, ExprKind, FloatOp, IntTy, Lane, Len, SimdOp, Span};
 
 /// A comparison operator's text and the method it is written as on vectors (`!=` has no mask
 /// form: there is no mask negation).
@@ -53,6 +53,64 @@ impl BodyLowerer<'_> {
             _ => return,
         };
         self.err(SRule::Type, span, msg);
+    }
+
+    /// `v.max(w)` and `v.min(w)` on integer vectors, `[v, w]` the operands and `op` the comparison
+    /// (`lane_pick`): `simd_select(simd_gt(v, w), v, w)`, each operand evaluated once, in order.
+    /// Both backends make it the target's own instruction where it has one (systems.md §18.2).
+    /// Any other number of operands is told as the float built-in's is.
+    pub(super) fn lower_lane_pick(
+        &mut self,
+        op: SimdOp,
+        operands: &[ast::Expr],
+        targs: Option<&[ast::Ty]>,
+        span: Span,
+        expected: Option<&ITy>,
+    ) -> (Expr, ITy) {
+        let ([v, w], None) = (operands, targs) else {
+            let of = match op {
+                SimdOp::Gt => FloatOp::Max,
+                _ => FloatOp::Min,
+            };
+            return self.lower_builtin_call(
+                Builtin::Float(of),
+                targs,
+                None,
+                operands,
+                span,
+                expected,
+            );
+        };
+        let is_var = |e: &Expr| matches!(e.kind, ExprKind::Var(_));
+        let (l, ty) = self.lower_expr(v, None);
+        // Evaluating a name changes no other; anything else may change `v`.
+        let named = matches!(w.kind, ast::ExprKind::Name(_));
+        let l = match named && is_var(&l) {
+            true => l,
+            false => self.bind_value_temp(l, &ty, v.span),
+        };
+        let (r, r_ty) = self.lower_expr(w, Some(&ty));
+        self.infer.unify(&ty, &r_ty);
+        let r = match is_var(&r) {
+            true => r,
+            false => self.bind_value_temp(r, &r_ty, w.span),
+        };
+        let ITy::Simd(n, lane) = self.infer.resolve(&ty) else {
+            return self.error_node(span);
+        };
+        let call = |op: SimdOp, args| ExprKind::Call {
+            callee: Builtin::Simd(op).name().to_string(),
+            targs: Vec::new(),
+            caps: Vec::new(),
+            args,
+        };
+        let again = [
+            self.mk(l.kind.clone(), l.span, ty.clone()),
+            self.mk(r.kind.clone(), r.span, r_ty),
+        ];
+        let mask = self.mk(call(op, vec![l, r]), span, ITy::Mask(n, lane));
+        let [l, r] = again;
+        self.typed(call(SimdOp::Select, vec![mask, l, r]), span, ty)
     }
 
     /// A vector built-in's operands, each lowered against what the type argument and the

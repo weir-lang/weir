@@ -9,7 +9,7 @@ use std::set::{HashSet};
 use std::string::{Display, Fmt, String, ToBuf, append_fmt, joined, put_str};
 use ast;
 use ast::{BoundAttr, BoundOptIn, CapParam, FnDecl, GroundAtom, Program};
-use check::backings::{solved};
+use check::backings::{Back, solved};
 use check::meets;
 use check::meets::{Whose};
 use check::cancelled::{cleanups, waited};
@@ -17,6 +17,15 @@ use check::carry::{carries};
 use check::canon::{is_trait, row_of};
 use check::copies::{Copied, by_copies};
 use check::cx::{Cx};
+use check::deferred;
+use check::deferred::{Deferred};
+use check::envelope::{Envelope};
+use check::feet;
+use check::footprint::{Write};
+use check::told::{DeriveTells, Tells, text};
+use check::twin;
+use check::twin::{Judged};
+use std::clone::{Clone, DeriveClone};
 use check::decl;
 use check::decl::{Admits, FnId, HandlerId, Item, TParam};
 use check::edge::{broken};
@@ -31,7 +40,7 @@ use check::known;
 use check::limit::{residual};
 use check::limits;
 use check::limits::{ALL, bit};
-use check::migrate::{Cause, Cut, Cuts, Mover};
+use check::migrate::{Cause, Cut, Cuts, Mover, Sum};
 use check::moves::{Hold};
 use check::nature::{Nature};
 use check::pool::{destroyed};
@@ -41,7 +50,7 @@ use check::prints::{Done, Mark};
 use check::published;
 use check::puts;
 use check::puts::{Put, written};
-use check::row::{Atom, By, cap_at};
+use check::row::{Atom, By, Runs, Unit_, cap_at, kind_of};
 use check::show;
 use check::slots;
 use check::supply::{Need, What};
@@ -62,10 +71,35 @@ pub enum Sort: forget copy {
     Drop,
 }
 
+// What is read of an item's code beyond its entry.
+pub struct Beyond {
+    // All of it, each part by its name: another text is code that others may judge otherwise by.
+    pub all: Buf<u8>,
+    // Lines that say some of it, which `check::published` reads as it does an entry's.
+    pub lines: Buf<u8>,
+}
+
+impl Beyond {
+    pub fn none() -> Beyond with Alloc {
+        Beyond { all: Buf::new(), lines: Buf::new() }
+    }
+}
+
+impl Clone for Beyond = DeriveClone;
+
 // Whoever keeps the entries.
 pub effect Entries {
-    // `lines` each end in a newline; `at` is the number of the item's place.
-    fn entry(sort: Sort, name: &[u8], public: Bool, header: &[u8], lines: &[u8], at: u32);
+    // `lines` each end in a newline; `at` is the number of the item's place. `beyond`: what a check of the
+    // whole program reads of the item and no line says.
+    fn entry(
+        sort: Sort,
+        name: &[u8],
+        public: Bool,
+        header: &[u8],
+        lines: &[u8],
+        beyond: &Beyond,
+        at: u32,
+    );
     // Adds to `to` the places, ascending, whose expressions' types are asked for: `typed` tells each,
     // one after its parts, and whether it `calls`: what the borrows of the answer are of is not said.
     fallible fn asks_types(to: &mut Buf<u32>);
@@ -107,6 +141,7 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
         backs: &l.backs,
         prints: &l.prints,
         besides: &l.besides,
+        frees: &l.frees,
         reads: &reads,
         puts: &puts,
         ended: &ended,
@@ -141,7 +176,15 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
 
 // What is told of one item, for the checker that asked for it.
 enum Entry {
-    Whole { sort: Sort, name: Buf<u8>, public: Bool, header: Buf<u8>, lines: Buf<u8>, at: u32 },
+    Whole {
+        sort: Sort,
+        name: Buf<u8>,
+        public: Bool,
+        header: Buf<u8>,
+        lines: Buf<u8>,
+        beyond: Beyond,
+        at: u32,
+    },
     Lacking(Str, Buf<u8>),
 }
 
@@ -149,9 +192,10 @@ handler Kept(to: &mut Buf<Entry>, residuals: Bool) for Entries with Alloc {
     fallible fn asks_residuals() {
         self.residuals
     }
-    fn entry(sort, name, public, header, lines, at) {
+    fn entry(sort, name, public, header, lines, beyond, at) {
         let (name, header) = (Buf::from_slice(name), Buf::from_slice(header));
-        self.to.push(Entry::Whole { sort, name, public, header, lines: Buf::from_slice(lines), at })
+        let (lines, beyond) = (Buf::from_slice(lines), beyond.clone());
+        self.to.push(Entry::Whole { sort, name, public, header, lines, beyond, at })
     }
     fallible fn asks_types(_to) {}
     fallible fn typed(_at, _ty, _calls) {}
@@ -164,8 +208,8 @@ handler Kept(to: &mut Buf<Entry>, residuals: Bool) for Entries with Alloc {
 impl Entry {
     fn tell(&self) with Entries {
         match self {
-            Entry::Whole { sort, name, public, header, lines, at } => {
-                entry(*sort, name, *public, header, lines, *at)
+            Entry::Whole { sort, name, public, header, lines, beyond, at } => {
+                entry(*sort, name, *public, header, lines, beyond, *at)
             },
             Entry::Lacking(what, name) => lacking(*what, name),
         }
@@ -192,15 +236,22 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 header.truncate(end);
                 lacking("the value of a `const` that runs code", d.name.as_bytes())
             };
-            entry(Sort::Const, d.name.as_bytes(), d.public, &header, b"", d.line)
+            entry(Sort::Const, d.name.as_bytes(), d.public, &header, b"", &Beyond::none(), d.line)
         },
         ast::Item::Handler(d) => {
             let header: Buf<u8> = Buf::new();
             with ToBuf(&mut header) { handler_head(d) };
             let lines: Buf<u8> = Buf::new();
             let n = cx.names.of(d.name.as_bytes());
-            if let Some(Item::Handler(h)) = cx.item(n) { handler(cx, d, h, of, &mut lines) };
-            entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, d.line)
+            let beyond = Beyond::none();
+            if let Some(Item::Handler(h)) = cx.item(n) {
+                handler(cx, d, h, of, &mut lines);
+                let s = of.f.units_of(h);
+                for u in usize::from(s.at)..usize::from(s.at + s.len) {
+                    text(cx, &shown(cx, of, u), &mut beyond.all)
+                }
+            };
+            entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, &beyond, d.line)
         },
         // A trait's canonical handler of a type not known has an entry too.
         ast::Item::Effect(d) => {
@@ -223,7 +274,7 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
             if !d.tparams.is_empty() { header.push(b'>') };
             if d.ops.iter().any(|o| !o.terminates) { lines.extend_from_str("may diverge\n") };
             handled::canonical(cx, e, &mut lines);
-            entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, d.line)
+            entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, &Beyond::none(), d.line)
         },
         ast::Item::Struct(d) => {
             let Some(g) = &d.drop else { return };
@@ -233,7 +284,7 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 listed("<", &d.tparams, ">");
                 taken(&g.caps)
             };
-            let lines: Buf<u8> = Buf::new();
+            let (lines, beyond): (Buf<u8>, Beyond) = (Buf::new(), Beyond::none());
             let n = cx.names.of(d.name.as_bytes());
             let Some(Item::Data(id)) = cx.item(n) else { return };
             let u = of.f.glue_of(id);
@@ -242,11 +293,12 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 let own = (of.f.caps_of(cx, u), tparams);
                 bounds(cx, &g.caps, By_::Inferred(&of.needs[u]), None, own, &mut lines);
                 let b = Body { u, of: None, caps: of.f.caps_of(cx, u), tparams, name };
-                does(cx, &b, of, &mut lines)
+                does(cx, &b, of, &mut lines);
+                text(cx, &shown(cx, of, u), &mut beyond.all)
             } else {
                 lacking("what drop glue does", d.name.as_bytes())
             };
-            entry(Sort::Drop, d.name.as_bytes(), false, &header, &lines, d.line)
+            entry(Sort::Drop, d.name.as_bytes(), false, &header, &lines, &beyond, d.line)
         },
         _ => (),
     }
@@ -320,7 +372,7 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
     let lines: Buf<u8> = Buf::new();
     let Some(u) = of.f.unit_of(g) else {
         lacking("a function whose body is not judged", name);
-        return entry(Sort::Fn, name, d.public, &header, &lines, d.line)
+        return entry(Sort::Fn, name, d.public, &header, &lines, &Beyond::none(), d.line)
     };
     let by = if d.public {
         By_::Header(
@@ -347,7 +399,89 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
     if asks_residuals() {
         append_fmt(&mut lines, f"residual {{{residual(cx, of.f, u, row.caps)}}}\n")
     };
-    entry(Sort::Fn, name, d.public, &header, &lines, d.line)
+    let beyond = Beyond::none();
+    text(cx, &shown(cx, of, u), &mut beyond.all);
+    feet::says(cx, g, &mut beyond.lines);
+    entry(Sort::Fn, name, d.public, &header, &lines, &beyond, d.line)
+}
+
+// All that a check of the whole program reads of unit `u` where it judges another. What one unit's
+// judgement tells the others' while they are judged is in `learnt` and `judged`; the rest is what is
+// found of each once they are.
+struct Shown {
+    learnt: twin::Learnt,
+    judged: Judged,
+    moves: &Sum,
+    needs: Buf<Need>,
+    runs: Runs,
+    back: &Back,
+    done: &Done,
+    envelopes: Buf<Envelope>,
+    // Of its callback parameters, the capabilities on which each may not suspend as cleanup.
+    quiet: Buf<(u32, u32)>,
+    chunks: Buf<u32>,
+    stops: Bool,
+    writes: Buf<Write>,
+    fills: Buf<Region>,
+    crossed: Bool,
+}
+
+impl Tells for Shown = DeriveTells;
+
+// Whether `v`, of all that its parameter leads to, says what `w` does of a field of that.
+fn covers(v: Write, w: Write) -> Bool {
+    v.param == w.param
+        && v.field.is_none()
+        && w.field.is_some()
+        && (v.whole || !w.whole)
+        && (v.shape || !w.shape)
+}
+
+fn shown(cx: &Cx, of: &Told, u: usize) -> Shown with Alloc, Panic {
+    let is = of.f.units[u].is;
+    let (envelopes, quiet): (Buf<Envelope>, Buf<(u32, u32)>) = (Buf::new(), Buf::new());
+    for &e in &cx.envelopes { if e.unit == u { envelopes.push(e) } };
+    for &(v, i, c) in &cx.quiet { if v == u { quiet.push((i, c)) } };
+    let (writes, fills): (Buf<Write>, Buf<Region>) = (Buf::new(), Buf::new());
+    let (tasks, frees): (Buf<Deferred>, Buf<(HandlerId, By)>) = (Buf::new(), Buf::new());
+    let crossed = false;
+    if let Unit_::Fn(g) = is {
+        let g_ = cx.prog.fun(g);
+        let all = rows(&cx.prog.writes, g_.writes);
+        // Whether one is there that a wider one covers is by the order they were found in.
+        for &w in all { if !all.iter().any(|v| covers(*v, w)) { writes.push(w) } };
+        for &(n, r) in &cx.fills { if n == g_.name { fills.push(r) } };
+        crossed = cx.crossed.calls.contains(&g_.name);
+        tasks = deferred::found(cx, g)
+    };
+    if let Unit_::Finally(h) = is { for &f in of.frees { if f.0 == h { frees.push(f) } } };
+    // That an op is not to abort is asked by the kind that says so, as an entry has it.
+    let caps = of.f.caps_of(cx, u);
+    let needs: Buf<Need> = Buf::new();
+    for &n in &of.needs[u] {
+        let is = if let What::Steady(op) = n.is && let Some(k) = kind_of(cx, caps, n.of, op) {
+            What::Kind(op, handled::steady(k))
+        } else {
+            n.is
+        };
+        needs.push(Need { is, ..n })
+    };
+    Shown {
+        learnt: twin::Learnt::of(cx, is),
+        judged: Judged { did: of.besides.of(u, is), frees, tasks },
+        moves: &of.moves[u],
+        needs,
+        runs: of.f.told_of(u),
+        back: of.backs.of(u),
+        done: of.prints.of(u),
+        envelopes,
+        quiet,
+        chunks: cx.chunks.as_slice().get(u).cloned() ?? Buf::new(),
+        stops: cx.stops.as_slice().get(u).copied() ?? false,
+        writes,
+        fills,
+        crossed,
+    }
 }
 
 // A line for each of the capabilities `cs` that code within `limit` takes; `own`: as they are declared, and

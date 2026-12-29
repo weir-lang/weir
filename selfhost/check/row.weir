@@ -39,6 +39,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use table::{List, Span, count, put, rows};
+use check::told::{DeriveTells, Tells, Words};
 
 pub enum Unit_: forget copy {
     Fn(FnId),
@@ -95,6 +96,24 @@ impl Renumber for By {
     fn renumber(&mut self, to: To) with Panic {
         fields(self, to);
         if let By::Closure(k) = self { *k += count(to.at.owned) }
+    }
+}
+
+impl Tells for By {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        let (what, n) = match *self {
+            Param(i) => (b"param ", i),
+            Own => (b"own", 0u32),
+            Installed(h, c, outside) => return (h, c, outside).tells(cx),
+            Canonical(e) => return e.tells(cx),
+            // The node is one of the whole program's, and the local says which.
+            Token(_, l) => (b"token ", l.0),
+            Frees(l) => (b"free ", l.0),
+            Closure(k) => (b"closure ", cx.row.owned[k].code.0),
+            Other => (b"other", 0),
+        };
+        word(what);
+        n.tells(cx)
     }
 }
 
@@ -1490,6 +1509,18 @@ pub struct Reach: forget copy {
     pub op: Name,
 }
 
+// What `Follow` has of one unit that those which run it read. The ops it performs, the parameters it gives
+// built-ins and those whose backings it enters are not here: its entry says each of them, as std's do of
+// functions whose code no check of a program goes over.
+pub struct Runs {
+    endless: Bool,
+    pins: Bool,
+    clasps: Bool,
+    clasped: Buf<u32>,
+}
+
+impl Tells for Runs = DeriveTells;
+
 // The units followed.
 pub struct Follow {
     // By place in `Rows::units`.
@@ -1683,7 +1714,7 @@ impl Follow {
         f.callers = f.callers(cx);
         f.reaches(cx);
         f.entering(cx);
-        let named = Glued::new(cx);
+        let named = Glued::new(cx, &f);
         let runs = edges(cx, &f);
         f.ends_by_type(cx, &named, &mut runs);
         f.recurs = cycles(&runs);
@@ -2168,6 +2199,17 @@ impl Follow {
     }
 
     // Whether unit `u` may never end, whatever it is given.
+    pub fn told_of(&self, u: usize) -> Runs with Alloc, Panic {
+        let clasped: Buf<u32> = Buf::new();
+        for &(v, i) in &self.clasped { if v == u { clasped.push(i) } };
+        Runs {
+            endless: self.endless[u],
+            pins: self.pins.contains(u),
+            clasps: self.clasps.contains(u),
+            clasped,
+        }
+    }
+
     pub fn diverges_at(&self, u: usize) -> Bool with Panic {
         self.endless[u]
     }
@@ -3071,13 +3113,21 @@ impl Follow {
     }
 
     fn wait_of(&self, cx: &Cx, u: usize, b: By) -> Option<Name> with Panic {
+        self.op_of(cx, u, b, |k| k is Kind::Linear | Kind::Once)
+    }
+
+    // Whether an op of `b` that may suspend may drop what it suspends.
+    pub fn may_drop(&self, cx: &Cx, u: usize, b: By) -> Bool with Panic {
+        self.op_of(cx, u, b, |k| k is Kind::Once).is_some()
+    }
+
+    // The first op of `b`, as unit `u` has it, whose kind is one that `is` says.
+    fn op_of(&self, cx: &Cx, u: usize, b: By, is: fn(Kind) -> Bool) -> Option<Name> with Panic {
         let e = self.effect_of(cx, u, b)?;
         let caps = self.caps_of(cx, u);
         for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
             for o in rows(&cx.prog.ops, cx.prog.effect(i).ops) {
-                if self.kind_of(cx, caps, b, o.name) is Some(Kind::Linear | Kind::Once) {
-                    return Some(o.name)
-                }
+                if self.kind_of(cx, caps, b, o.name).is_some_and(|k| is(k)) { return Some(o.name) }
             }
         };
         None
