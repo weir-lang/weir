@@ -1900,6 +1900,8 @@ Shared setup, unless stated otherwise:
 
 **A-pause-finally-hands-its-own-op-on-that-reads** ✅ a `finally` gives its own capability to a function that performs only its `tail` op
 
+**A-pause-finally-hands-on-what-only-reads** ✅ as A-pause-finally-hands-its-own-op-on-that-reads, of a handler without state
+
 **A-pause-finally-reads** ✅ a callee installs a handler whose `finally` performs a `tail` op of an effect that has suspending ones
 
 **R-pause-finally-waits** ❌ R-Residual: a callee installs a handler whose `finally` pauses
