@@ -277,13 +277,18 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
         news |= cx.feet.learns(f, did)
     } else if let Some((h, k)) = clause_of(cx.here.is) {
         let w = Within { params: Buf::new(), closure: None };
-        for &(p, q) in &r.u.gained { if p == q { w.params.push(p) } };
+        for &(p, q) in &r.u.gained {
+            if (p == q || q == feet::EACH) && !w.params.contains(&p) { w.params.push(p) }
+        };
         for i in 0..cx.here.trace.params.len() {
             let l = cx.here.trace.params[i];
             if cx.local_of(l).depth != 0 { continue };
             let t = cx.types.stripped(cx.local_of(l).ty);
-            if !conform::is_closure(cx, t) || !w.params.contains(&number(param_at(cx, l))) { continue };
-            if let Ty::Named(d, _, _) = cx.ty(t) { w.closure = Some(d) }
+            let p = number(param_at(cx, l));
+            if !conform::is_closure(cx, t) || !w.params.contains(&p) { continue };
+            if let Ty::Named(d, _, _) = cx.ty(t) {
+                w.closure = Some((d, !r.u.gained.contains(&(p, p))))
+            }
         };
         if cx.feet.clause_learns(h, k, w) {
             cx.meets.turns_all();
@@ -1930,6 +1935,15 @@ pub fn is_within(cx: &Cx, r: &mut Run, d: Dep) with Alloc, Panic {
     let i = given_by(cx, r, d) ?? return;
     if i == feet::FIELDS && cx.here.self_ is Self_::Dropped(_) { r.strays.flees(cx, r.row) };
     says(cx, r, (i, i))
+}
+
+// The same where that is in a value of a type parameter: a closure's body says it of each capture by itself.
+pub fn is_within_each(cx: &mut Cx, r: &mut Run, d: Dep) with Alloc, Panic {
+    let i = given_by(cx, r, d) ?? return;
+    if clause_of(cx.here.is).is_none() || i == feet::FIELDS { return is_within(cx, r, d) };
+    let l = r.u.param_of(d) ?? return;
+    let t = cx.types.stripped(cx.local_of(l).ty);
+    if conform::is_closure(cx, t) { says(cx, r, (i, feet::EACH)) } else { is_within(cx, r, d) }
 }
 
 // The parameter of the unit's that storage `d` came by, `FIELDS` for what `self` holds.

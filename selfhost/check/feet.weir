@@ -80,15 +80,27 @@ impl Clone for Feet = DeriveClone;
 pub struct Within {
     // Its parameters, and `FIELDS` for the state.
     pub params: Buf<u32>,
-    // The closure whose body it is, where that is one of them.
-    pub closure: Option<DataId>,
+    // The closure whose body it is, where that is one of them, and whether what it captures is stored in
+    // only within what one of the captures leads to.
+    pub closure: Option<(DataId, Bool)>,
 }
 
 impl Clone for Within = DeriveClone;
 impl Tells for Within = DeriveTells;
 
+// Where code that stores within an argument may do so.
+pub enum Parts: forget copy {
+    None,
+    All,
+    // Within what each part of it leads to, not between them.
+    Each,
+}
+
 // The state of the handler that a clause is of, or the value that drop glue ends, beside the parameters.
 pub const FIELDS: u32 = 0xFFFF_FFFD;
+
+// What a parameter gains where that is within what one part of it leads to, a type parameter's value.
+pub const EACH: u32 = 0xFFFF_FFFC;
 
 impl Feet {
     pub fn new() -> Feet with Alloc {
@@ -98,7 +110,8 @@ impl Feet {
     // Clause `k` of `h` does `w`; whether that is more than was known.
     pub fn clause_learns(&mut self, h: HandlerId, k: u32, w: Within) -> Bool with Alloc {
         let had = |p: &u32| self.within.get(&(h.0, k)).is_some_and(|x| x.params.contains(p));
-        if w.params.iter().all(had) { return false };
+        let closure = self.within.get(&(h.0, k)).and_then(|x| x.closure);
+        if w.params.iter().all(had) && w.closure == closure { return false };
         self.within.insert((h.0, k), w);
         true
     }
@@ -107,9 +120,16 @@ impl Feet {
         self.within.get(&(h.0, k))
     }
 
-    // Whether the body of closure `d` stores within that.
-    fn is_closed_over(&self, d: DataId) -> Bool {
-        self.within.values().any(|w| w.closure == Some(d))
+    // Where the body of closure `d` stores within that.
+    fn closed_over(&self, d: DataId) -> Parts {
+        let some = false;
+        for w in self.within.values() {
+            let Some((x, each)) = w.closure else { continue };
+            if x != d { continue };
+            if !each { return Parts::All };
+            some = true
+        };
+        if some { Parts::Each } else { Parts::None }
     }
 
     // Whether a clause of `h`, or its `finally`, stores one part of its state in another.
@@ -269,14 +289,16 @@ pub fn stores_within(cx: &mut Cx, f: FnId, i: usize) -> Bool with Alloc, Panic {
     ws.iter().any(|w| usize::from(w.param) == i)
 }
 
-// Whether code that stores within an argument may store so in one of type `t`: it has parts to store between,
-// and a closure's captures are its own body's to store in.
-pub fn has_parts(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+// Where code that stores within an argument may store so in one of type `t`: where it has parts to store
+// between, and a closure's captures are its own body's to store in.
+pub fn parts(cx: &mut Cx, t: TyId) -> Parts with Alloc, Panic {
     let u = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { t };
-    if let Ty::Named(d, _, _) = cx.ty(u) && conform::is_closure(cx, u) {
-        if !cx.feet.is_closed_over(d) { return false }
+    let where_ = if let Ty::Named(d, _, _) = cx.ty(u) && conform::is_closure(cx, u) {
+        cx.feet.closed_over(d)
+    } else {
+        Parts::All
     };
-    into::borrows_beside(cx, t)
+    if where_ is Parts::None || !into::borrows_beside(cx, t) { Parts::None } else { where_ }
 }
 
 // What `f` assigns by its text alone: all that is said of a body too long to be gone over.

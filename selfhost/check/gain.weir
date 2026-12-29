@@ -12,6 +12,7 @@ use check::decl::{ALL, EffectAt, Held, Item};
 use check::entering::{all_reached, lent_by, reached};
 use check::deferred;
 use check::feet;
+use check::feet::{Parts};
 use check::holds::{borrowed, may_be, may_borrow, pointees, positions};
 use check::into;
 use check::kind::{Owns};
@@ -609,27 +610,27 @@ fn kept_by(
             // A struct's own borrows may be stored where another of them leads (R-Store clause 18).
             if w == v {
                 if cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _) { continue };
-                let itself = if let Some((f, args)) = by {
-                    let at = rows(&cx.here.trace.lists, args).iter().position(|y| *y == v);
-                    at.is_some_and(|k| feet::gains_itself(cx, f, k))
-                        && feet::has_parts(cx, cx.here.trace.val(v).0)
-                } else {
-                    locks
-                };
-                if !itself { continue };
-                let own = s.reach(cx, Node::Val(v));
-                if by.is_none() {
-                    from.extend_from_slice(&own);
+                let Some((f, args)) = by else {
+                    if locks { from.extend_from_slice(&s.reach(cx, Node::Val(v))) };
                     continue
                 };
+                let at = rows(&cx.here.trace.lists, args).iter().position(|y| *y == v);
+                if !at.is_some_and(|k| feet::gains_itself(cx, f, k)) { continue };
+                let parts = feet::parts(cx, cx.here.trace.val(v).0);
+                if parts is Parts::None { continue };
+                let own = s.reach(cx, Node::Val(v));
                 let n = out.len();
                 spread(cx, s, v, &own, locks, line, out);
                 // No callee leaves storage with the borrow by which it reached that.
                 for g in &mut out[n..] {
                     let to = g.to;
-                    g.of.retain(|o| {
-                        !o.own || o.node != to && !s.reach(cx, o.node).iter().any(|x| x.node == to)
-                    })
+                    let leads = |n: Node, to: Node| s.reach(cx, n).iter().any(|x| x.node == to);
+                    g.of.retain(|o| !o.own || o.node != to && !leads(o.node, to));
+                    if parts is Parts::Each {
+                        g.of.retain(
+                            |o| own.iter().any(|x| leads(x.node, to) && leads(x.node, o.node)),
+                        )
+                    }
                 };
                 continue
             };

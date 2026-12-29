@@ -24,7 +24,8 @@ use check::feet;
 use check::into;
 use check::into::{Pointing};
 use check::kind::{Owns};
-use check::lent::{Run, all, is_within, kept, lands, naming, past_handle, used};
+use check::feet::{Parts};
+use check::lent::{Run, all, is_within, is_within_each, kept, lands, naming, past_handle, used};
 use check::loan;
 use check::meets::{FINALLY, Whose};
 use check::gain;
@@ -1126,7 +1127,7 @@ fn stored(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) with Alloc, Pan
             let of = r.live(a.v);
             let s = lent(cx, r, a.v, &of);
             lands(cx, r, &s.base, Some(u), &gained);
-            r.u.behind(cx, &s.base)
+            r.u.behind_handed(cx, &s.base)
         } else {
             a.writes.clone()
         };
@@ -1169,17 +1170,26 @@ fn stored_within(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, a: &Arg) with A
         Unseen(_) => true,
         _ => false,
     };
-    if !stores || !feet::has_parts(cx, a.ty) { return };
+    if !stores { return };
+    let parts = feet::parts(cx, a.ty);
+    if parts is Parts::None { return };
     // Nor does this code see what lies in a value of its own type parameter: its callers are told of the
     // parameter that brought one.
     if cx.types.has_params(a.ty) {
         for d in &r.u.reach(&a.of) {
-            let is_seen = !r.u.is_opaque(cx, d)
-                && !r.u.stood(cx, d).is_some_and(|t| cx.ty(t) is Ty::Param(_));
-            if !is_seen { is_within(cx, r, d) }
+            let t = r.u.stood(cx, d);
+            let is_unseen = r.u.is_opaque(cx, d) || t.is_some_and(|t| positions(cx, t).opaque);
+            if is_unseen { is_within_each(cx, r, d) }
         }
     };
-    stores_in_one(cx, r, a)
+    if parts is Parts::All { return stores_in_one(cx, r, a) };
+    for d in &r.u.reach(&a.of) {
+        if !r.u.is_storage(d) || !r.u.stood(cx, d).is_some_and(|t| into::borrows_beside(cx, t)) {
+            continue
+        };
+        let of = r.u.reach(&only(d));
+        stores_between(cx, r, (&r.u.behind(cx, &only(d)), &of), &BitSet::new(), false)
+    }
 }
 
 // Whether the clause that runs op `op` of `i` may store within its argument `n`: any may, where no `with`
@@ -1217,7 +1227,19 @@ fn stores_in_one(cx: &mut Cx, r: &mut Run, a: &Arg) with Alloc, Panic {
         own.union_with(&there);
         there.union_with(&r.u.behind(cx, &own));
     };
-    for d in &there {
+    stores_between(cx, r, (&there, &a.reach), &own, direct)
+}
+
+// Each storage of `there` may come to hold what of `reach` it did not come with, `own` being what an `&mut`
+// handed on, where it is `direct`, is of.
+fn stores_between(
+    cx: &mut Cx,
+    r: &mut Run,
+    (there, reach): (&BitSet<Dep>, &BitSet<Dep>),
+    own: &BitSet<Dep>,
+    direct: Bool,
+) with Alloc, Panic {
+    for d in there {
         if !r.u.is_storage(d) { continue };
         let t = r.u.stood(cx, d);
         if t.is_some_and(|t| !cx.borrows(t)) { continue };
@@ -1227,11 +1249,11 @@ fn stores_in_one(cx: &mut Cx, r: &mut Run, a: &Arg) with Alloc, Panic {
         let held = r.u.live(d);
         let had = r.u.above(&held);
         let hs: Buf<Held> = Buf::new();
-        for o in &a.reach {
+        for o in reach {
             if o == d || own.contains(o) || held.contains(o) || had.contains(o) { continue };
             if let What::Shape(k) = r.u.web.what(o) && own.contains(Dep(k)) { continue };
             if let Some(l) = r.u.loan(o) {
-                if direct && excl::meets(&l.at.base, &own) { continue };
+                if direct && excl::meets(&l.at.base, own) { continue };
                 // None moves into storage the `&mut` that reaches it.
                 if l.excl && r.u.reach(&l.at.base).contains(d) { continue }
             };
@@ -1982,7 +2004,7 @@ pub fn installs(cx: &mut Cx, r: &mut Run, i: InstId, vs: Span<ValId>, e: End) wi
     if let Source::Installed(h) = cx.here.trace.insts[i.0].from && cx.feet.is_state_stored(h) {
         for a in &args {
             if a.v == NONE || !cx.has_mut(a.ty) { continue };
-            if feet::has_parts(cx, a.ty) { stores_in_one(cx, r, a) }
+            if feet::parts(cx, a.ty) is Parts::All { stores_in_one(cx, r, a) }
         }
     };
     for &j in &caps {
