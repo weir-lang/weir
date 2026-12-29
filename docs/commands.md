@@ -1216,7 +1216,7 @@ A mutant is known by what it does and by the text of its function, wherever that
 So a survivor whose function stays as it is runs again only with `--all`, a case that was added since or not.
 It prints how many mutants of each module were caught, survived, are known to change nothing (`selfhost/mutants/check.known`, which says why) or are reached by no case, and lists in `mutants.land/self-<commit>.txt` the survivors that no earlier pass knew: exit 1 where there is one, 2 where it could not run.
 It needs `target/selfhost/weir` of this tree, which it has `just bootstrap` make, and `clang` for the runtime's two objects. `jobs` is how many processes run at once, every core by default.
-`target/self-mutants/check/program show <number> <case.w>` prints what the checker says of a case with that mutant on, 0 for none, and `program shrink <number> <case.w>` the least of the case that still tells the two apart.
+`target/self-mutants/check/program show <number> <case.w>` prints what the checker says of a case with that mutant on, 0 for none, and `program shrink <number> <case.w>` the least of the case that still tells the two apart. `program several <numbers> <cases> <from> <to>` puts all the mutants of file `numbers` on at once and prints both answers of each of those cases that they change.
 
 #### just weir-mutants
 

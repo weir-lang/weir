@@ -614,8 +614,7 @@ fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Ch
             if j == i { continue };
             keep.union_with(&r.u.pointed_by(&args[j].reach));
         };
-        let by = r.u.own_exclusive(&writing(cx, r, a));
-        by.union_with(&lost_parts(cx, r, a.v, a.code));
+        let by = r.u.own_exclusive(&a.reach);
         r.u.writes(cx, &by, &a.writes, &keep, e);
         if let Some(b) = a.code {
             // What it captured beside the place it assigns, it ends itself.
@@ -773,37 +772,6 @@ fn written_by(cx: &mut Cx, r: &mut Run, i: InstId) -> BitSet<Dep> with Alloc, Pa
     r.u.mut_reach(cx, first)
 }
 
-// The loans of some elements that `v`, or what closure `code` writes through, came with and that a write
-// ended: it writes there still.
-fn lost_parts(cx: &mut Cx, r: &mut Run, v: ValId, code: Option<usize>) -> BitSet<Dep> with
-    Alloc,
-    Panic,
-{
-    let hs: Buf<Held> = Buf::new();
-    match code {
-        None => hs = r.of(v),
-        Some(b) => {
-            let roots: Buf<LocalId> = Buf::new();
-            let l = cx.here.trace.literals()[b];
-            for row in &cx.here.trace.rows[l.lo..l.hi] {
-                let p = match row.act {
-                    Takes(_, t) if t.mode is Mutability::Mut && !t.capture => t.place,
-                    Stores(p, _, _) => p,
-                    _ => continue,
-                };
-                if p.root != SELF && origin::is_local(p.root) && !roots.contains(&p.root) {
-                    roots.push(p.root)
-                }
-            };
-            for &l in &roots {
-                let d = r.dep(slot(l));
-                hs.extend_from_slice(&r.u.of(d))
-            }
-        },
-    };
-    r.u.lost_parts(&hs)
-}
-
 // Closure `b`, called as `l`, is handed `args`: what it writes is none of theirs to reach, nor the other
 // way.
 fn beside(cx: &mut Cx, r: &mut Run, l: LocalId, b: usize, args: &Buf<Arg>, e: End) with Checking {
@@ -940,22 +908,6 @@ fn code_enters(cx: &Cx, b: usize) -> Buf<InstId> with Alloc, Panic {
     let out: Buf<InstId> = Buf::new();
     for &i in cx.here.trace.entered(b) { out.extend_from_slice(&reached(cx, i)) };
     out
-}
-
-// What `a` reaches but by the `&mut`s that a closure only reads through: it writes nothing by those
-// (clause 13).
-fn writing(cx: &Cx, r: &mut Run, a: &Arg) -> BitSet<Dep> with Alloc, Panic {
-    let b = a.code ?? return a.reach.clone();
-    let of = a.of.clone();
-    let some = false;
-    for d in &a.of {
-        let What::Slot(l) = r.u.web.what(d) else { continue };
-        if cx.here.trace.peeks_at(b, LocalId(l)) {
-            of.remove(d);
-            some = true
-        }
-    };
-    if some { r.u.reach(&of) } else { a.reach.clone() }
 }
 
 // A loan among `held`, what closure `b` holds, of a local that it assigns.
