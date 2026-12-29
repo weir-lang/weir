@@ -4485,15 +4485,17 @@ static int timers_take(WeirSlotsRt *rt, WeirShard *me) {
             if (at + DUE_NS > now && at + DUE_NS > (now = weir_dev_now())) break;
             if (__atomic_load_n(&s->idle, __ATOMIC_SEQ_CST)) break;
             WeirDue d = {0, 0, 0};
+            // Read while the deadline is on the heap: once it is off, the slot may be another op's, which
+            // has no worker yet.
+            int w = -1;
             pthread_mutex_lock(&s->lock);
             if (s->ntimers && s->timers[0].at + DUE_NS <= now) {
-                int w = __atomic_load_n(&slot_at(rt, s->timers[0].idx)->dev_worker, __ATOMIC_ACQUIRE);
+                w = __atomic_load_n(&slot_at(rt, s->timers[0].idx)->dev_worker, __ATOMIC_ACQUIRE);
                 if (!__atomic_load_n(&dev_workers[w].pumps, __ATOMIC_RELAXED)) d = due_remove(rt, s, 0);
             }
             pthread_mutex_unlock(&s->lock);
             if (!d.at) break;
             WeirSlot *t = slot_at(rt, d.idx);
-            int w = __atomic_load_n(&t->dev_worker, __ATOMIC_ACQUIRE);
             DevWorker *dw = &dev_workers[w];
             pthread_mutex_lock(&dw->lock);
             if (slot_tag(t) == tag_of(d.gen, SLOT_INFLIGHT)) {

@@ -247,25 +247,27 @@ fn take_one(t: At<Table>, me: At<Shard>) -> Bool with Working {
                 if at_last < first +% LATE { break }
             };
             if s.idle.load(SeqCst) != 0 { break };
-            let due: Option<Due> = None;
+            let due: Option<(Due, i32)> = None;
             lock(Word::new(at.0));
-            if let Some(&d) = s.timers.as_slice().get(0)
-                && d.at +% LATE <= at_last
-                && !is_pumping(slot(t, d.slot).get().worker.load(Acquire) +% 1)
-            {
-                due = Some(d);
-                remove(t, s, 0)
+            if let Some(&d) = s.timers.as_slice().get(0) && d.at +% LATE <= at_last {
+                // Read while the timer is on the heap: once it is off, the slot may be another op's,
+                // which has no worker yet.
+                let seat = slot(t, d.slot).get().worker.load(Acquire) +% 1;
+                if !is_pumping(seat) {
+                    due = Some((d, seat));
+                    remove(t, s, 0)
+                }
             };
             unlock(Word::new(at.0));
-            let Some(d) = due else { break };
-            if complete(t, d) { return true }
+            let Some((d, seat)) = due else { break };
+            if complete(t, d, seat) { return true }
         }
     }
 }
 
-fn complete(t: At<Table>, d: Due) -> Bool with Working {
+// `seat` is its owner's worker.
+fn complete(t: At<Table>, d: Due, seat: i32) -> Bool with Working {
     let s = slot(t, d.slot).get();
-    let seat = s.worker.load(Acquire) +% 1;
     let k: At<Frame> = At(0);
     lock_worker(seat);
     if s.seen().is(Tag::of(d.gen, INFLIGHT)) {
