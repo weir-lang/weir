@@ -1810,6 +1810,8 @@ theorem mut_chkKind_na (hw : FragW4R p) (hd : DeclW3 p) (md e) (he : codeT e = t
         | (simp [Md.isArm] at harm; done)
     rw [chkKind]; dsimp only
     mut_tac
+    -- the guard's check where it is written, then the guarded expression (`heldStart`)
+    refine mut_heldStart _ _ ?_ fun _ => ?_ <;> mut_tac
   case with_ l c h cs args b =>
     have hc := codeS1_with.mp (by simpa [codeT] using he)
     rw [chkKind]; dsimp only

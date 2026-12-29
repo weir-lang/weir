@@ -1,4 +1,4 @@
-// corpus.md §5.K.17 R-explicit-drop-guard-before-the-code-gave-anew ❌ W-Move: A-explicit-drop-guard-destroys-what-the-code-gave-anew with an abort before the assignment too: there the guard finds the value the function destroyed
+// corpus.md §5.K.17 R-explicit-drop-guard-before-the-code-gave-anew ❌ W-Move, R-Bound: A-explicit-drop-guard-destroys-what-the-code-gave-anew with an abort before the assignment too: there the guard finds the value the function destroyed
 //~ ERROR W-Move @6
 //~ ERROR R-Bound @8
 //~ UNCHECKED violation object-liveness

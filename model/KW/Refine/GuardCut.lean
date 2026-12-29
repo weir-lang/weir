@@ -73,6 +73,7 @@ theorem qs_runGuard {blk : Expr → Check.M Check.Info} (fr_blk : ∀ e, Fr (blk
   split
   · exact qs_err hm
   apply qs_pure
+  intro _ _
   qs_bindc
   apply qs_get
   intro _ _
