@@ -1894,6 +1894,8 @@ Shared setup, unless stated otherwise:
 
 **R-pause-callback-given-a-capability** ❌ R-Residual: a callee gives its callback a capability with a suspending op: the closure is not seen, so every op counts
 
+**A-pause-clause-reads-after-its-resume** ✅ a clause that only reads the `strict` handler it is given, after its `resume`, moves no thread: an `Rc` lives across the `with`
+
 **A-pause-clause-reads-its-installers** ✅ a callee performs a `once` op whose clause performs a `tail` one of what its handler was given
 
 **R-pause-clause-waits-on-its-installers** ❌ R-Residual: a callee performs an op whose clause pauses through the capability its handler was given
@@ -1923,6 +1925,8 @@ Shared setup, unless stated otherwise:
 **A-pause-lock-callback-calls-what-reads** ✅ code under a lock calls a function given a suspending op, which performs a `tail` one
 
 **R-pause-lock-callback-calls-what-waits** ❌ R-Envelope: code under a lock calls a function that pauses
+
+**R-pause-lock-callee-schedules** ❌ R-Envelope: code under a lock calls a function that suspends to a handler of its own: no S edge leaves it, and it is a scheduling point
 
 **A-pause-mutual-recursion-reads** ✅ two functions that call each other pause through nothing: the least fixpoint of `pauses`, and no frame of either is a chunk of an `Alloc`
 
