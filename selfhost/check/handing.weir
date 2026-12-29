@@ -1295,6 +1295,10 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
 fn types_at(cx: &mut Cx, r: &Run, d: Dep) -> Buf<TyId> with Alloc, Panic {
     let out: Buf<TyId> = Buf::new();
     if let Some(t) = r.u.stood(cx, d) { out.push(t) };
+    // Behind the borrows of a value that is none itself.
+    if let What::Behind(k) = r.u.web.what(d) && out.is_empty() {
+        referents(cx, r.u.stands[k].by, &mut out)
+    };
     if !(r.u.web.what(d) is What::Fields) { return out };
     let fs = match cx.here.self_ {
         Self_::State(h, _) => cx.prog.handler(h).fields,
@@ -1307,9 +1311,16 @@ fn types_at(cx: &mut Cx, r: &Run, d: Dep) -> Buf<TyId> with Alloc, Panic {
     };
     for i in 0..fs.count() {
         let t = rows(&cx.prog.params, fs)[i].ty;
-        out.push(into::referent(cx, t) ?? continue)
+        referents(cx, t, &mut out)
     };
     out
+}
+
+// What each borrow points to that a value of type `t` is or holds.
+fn referents(cx: &mut Cx, t: TyId, out: &mut Buf<TyId>) with Alloc, Panic {
+    let bs: Buf<TyId> = Buf::new();
+    into::positions(cx, t, &mut bs);
+    for &b in &bs { if let Some(u) = into::referent(cx, b) { out.push(u) } }
 }
 
 // Raw built-in `o` writes slots of a region, or gives them back: those of one that no owner here has.
