@@ -11,11 +11,13 @@ use check::cx::{Cx, OfCaps};
 use check::conform;
 use check::deferred;
 use check::footprint::{Write};
-use check::decl::{FnId, HandlerId};
-use check::entry::{ELEMENTS};
+use check::decl::{FnId, HandlerId, Param};
+use check::entry::{ELEMENTS, EVERYTHING, HOLDS_BORROW, NOTHING, STORES_IN, param};
 use check::excl::{At};
+use check::holds;
 use check::into;
 use check::types::{DataId, Inst, ParamId, Ty, TyId, UNIT};
+use elab::name::{Name};
 use table::{count, rows};
 use check::told::{DeriveTells, Tells, Words, steps};
 use std::string::{Display, Fmt, append_fmt, put_utf8_lossy};
@@ -70,8 +72,9 @@ pub struct Feet {
     by: HashMap<u32, Did>,
     // By handler and clause, `FINALLY` too, where it stores one part of what it is given in another.
     within: HashMap<(u32, u32), Within>,
-    // What the entries of std's say.
+    // What the entries of std's say that is written, and stored.
     read: HashMap<u32, Buf<Wrote>>,
+    told: HashMap<u32, Buf<(u32, u32)>>,
 }
 
 impl Clone for Feet = DeriveClone;
@@ -96,6 +99,9 @@ pub enum Parts: forget copy {
     Each,
 }
 
+// What `Did::gains` says that the result comes to borrow of (clause 19).
+pub const ANSWER: u32 = 0xFFFF_FFFE;
+
 // The state of the handler that a clause is of, or the value that drop glue ends, beside the parameters.
 pub const FIELDS: u32 = 0xFFFF_FFFD;
 
@@ -104,7 +110,12 @@ pub const EACH: u32 = 0xFFFF_FFFC;
 
 impl Feet {
     pub fn new() -> Feet with Alloc {
-        Feet { by: HashMap::new(), within: HashMap::new(), read: HashMap::new() }
+        Feet {
+            by: HashMap::new(),
+            within: HashMap::new(),
+            read: HashMap::new(),
+            told: HashMap::new(),
+        }
     }
 
     // Clause `k` of `h` does `w`; whether that is more than was known.
@@ -258,6 +269,117 @@ fn is_unknown(cx: &Cx, t: TyId) -> Bool with Panic {
     }
 }
 
+// Whether an interface says of a parameter of type `t` what it may come to hold: an `&mut` in it leads to what
+// can hold a borrow (R-Store clause 20).
+fn is_told(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if !cx.has_mut(t) { return false };
+    let ps = holds::positions(cx, t);
+    let some = ps.opaque;
+    for p in &ps.list { some = some || p.kind is holds::Kind::Mut && cx.borrows(p.ty) };
+    some
+}
+
+// Whether parameter `j` may have what is stored in `i`, by their types: what one of its parts brings, of
+// itself.
+fn may_hand(cx: &mut Cx, i: usize, t: TyId, j: usize) -> Bool with Alloc, Panic {
+    if i == j { return into::borrows_beside(cx, t) };
+    !(cx.ty(t) is Ty::Fn(_)) && cx.borrows(t)
+}
+
+// Whether an interface says of `f` what its result borrows: one that borrows by its type parameters alone,
+// given a borrow.
+fn is_result_told(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
+    let f = cx.prog.fun(f);
+    cx.borrows(f.ret)
+        && !holds::has_borrow(cx, f.ret)
+        && rows(&cx.prog.params, f.params).iter().any(|p| cx.ty(p.ty) is Ty::Borrow(_, _))
+}
+
+// Adds to `out` the lines that say what the body of `f` stores, and at `at` which line that is: what its
+// parameters come to hold, or what its result does.
+pub fn stores(cx: &mut Cx, f: FnId, of: Stored, out: &mut Buf<u8>) with Alloc, Panic {
+    let ps = Buf::from_slice(rows(&cx.prog.params, cx.prog.fun(f).params));
+    let Some(d) = cx.feet.did(f).map(|d| d.clone()) else { return };
+    if of is Stored::Result {
+        if !is_result_told(cx, f) { return };
+        out.extend_from_slice(HOLDS_BORROW);
+        let some = listed(cx, &ps, |j| d.gains.contains(&(ANSWER, count(j))), out);
+        if !some { out.extend_from_slice(NOTHING) };
+        return out.push(b'\n')
+    };
+    for i in 0..ps.len() {
+        let t = ps[i].ty;
+        if cx.ty(t) is Ty::Fn(_) || !is_told(cx, t) { continue };
+        let line: Buf<u8> = Buf::new();
+        append_fmt(&mut line, f"{STORES_IN}{Bytes_(shown(cx, ps[i].name))}: ");
+        let some = if d.plain.contains(&count(i)) {
+            let from: Buf<usize> = Buf::new();
+            for j in 0..ps.len() {
+                if d.gains.contains(&(count(i), count(j))) && may_hand(cx, i, ps[j].ty, j) { from.push(j) }
+            };
+            listed(cx, &ps, |j| from.contains(&j), &mut line)
+        } else {
+            line.extend_from_slice(EVERYTHING);
+            true
+        };
+        if !some { continue };
+        out.extend_from_slice(&line);
+        out.push(b'\n')
+    }
+}
+
+pub enum Stored: forget copy {
+    Params,
+    Result,
+}
+
+// Adds the names of those of `ps` that `is` holds of; whether there are any.
+fn listed(cx: &Cx, ps: &Buf<Param>, is: fn(usize) -> Bool with Alloc, Panic, out: &mut Buf<u8>) -> Bool with
+    Alloc,
+    Panic,
+{
+    let some = false;
+    for j in 0..ps.len() {
+        if !is(j) { continue };
+        if some { out.extend_from_str(", ") };
+        out.extend_from_slice(shown(cx, ps[j].name));
+        some = true
+    };
+    some
+}
+
+fn shown(cx: &Cx, n: Name) -> &{cx} [u8] with Panic {
+    let n = cx.names.text(n);
+    if n == b"__self" { b"self" } else { n }
+}
+
+// What the entry of `f` says that is stored, as `Did::gains` has it.
+fn told(cx: &mut Cx, f: FnId) -> Buf<(u32, u32)> with Alloc, Panic {
+    if let Some(ps) = cx.feet.told.get(&f.0) { return ps.clone() };
+    let out: Buf<(u32, u32)> = Buf::new();
+    let ps = cx.prog.fun(f).params;
+    let lines = Buf::from_slice(cx.prog.lines(f));
+    let held = false;
+    for l in lines.lines() {
+        if let Some(l) = l.strip_prefix(STORES_IN) {
+            let (p, from) = l.split_once_str(b": ") ?? continue;
+            let to = param(cx, ps, p) ?? continue;
+            if from == EVERYTHING { for j in 0u32..ps.len { out.push((to, j)) } };
+            for x in from.split_str(b", ") { if let Some(j) = param(cx, ps, x) { out.push((to, j)) } }
+        } else if let Some(l) = l.strip_prefix(HOLDS_BORROW) {
+            held = true;
+            for x in l.split_str(b", ") { if let Some(j) = param(cx, ps, x) { out.push((ANSWER, j)) } }
+        }
+    };
+    if !held && is_result_told(cx, f) {
+        for p in rows(&cx.prog.params, ps), j in 0u32.. {
+            if cx.ty(p.ty) is Ty::Borrow(_, _) { out.push((ANSWER, j)) }
+        }
+    };
+    cx.feet.told.insert(f.0, out.clone());
+    out
+}
+
 // Whether what argument `to` of a call of `f` points to may come to borrow what argument `from` hands: where
 // the body was gone over, as it leaves that.
 pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, Panic {
@@ -267,26 +389,19 @@ pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc
         let (to, from) = (count(to), count(from));
         return !d.plain.contains(&to) || d.gains.contains(&(to, from))
     };
-    if of.entry.is_some() { return true };
+    if of.entry.is_some() { return told(cx, f).contains(&(count(to), count(from))) };
     let t = rows(&cx.prog.params, of.params)[to].ty;
     !into::is_plain(cx, t)
 }
 
-// Whether a borrow that argument `i` of a call of `f` holds may be stored where another that it holds leads.
-pub fn gains_itself(cx: &Cx, f: FnId, i: usize) -> Bool with Panic {
-    let d = cx.feet.did(f) ?? return false;
-    d.gains.contains(&(count(i), count(i)))
-}
-
 // Whether code that is given argument `i` of a call of `f` may store what one part of it leads to where
-// another does (R-Store clause 18): one whose body no code here sees may, where it writes there at all.
+// another does (R-Store clause 18).
 pub fn stores_within(cx: &mut Cx, f: FnId, i: usize) -> Bool with Alloc, Panic {
     let of = cx.prog.fun(f);
-    if of.foreign.is_some() || gains_itself(cx, f, i) { return true };
-    if of.entry.is_none() { return false };
-    reads(cx, f);
-    let ws = cx.feet.published(f) ?? return true;
-    ws.iter().any(|w| usize::from(w.param) == i)
+    if of.foreign.is_some() { return true };
+    let g = (count(i), count(i));
+    if let Some(d) = cx.feet.did(f) { return d.gains.contains(&g) };
+    of.entry.is_some() && told(cx, f).contains(&g)
 }
 
 // Where code that stores within an argument may store so in one of type `t`: where it has parts to store
