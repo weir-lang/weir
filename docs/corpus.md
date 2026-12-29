@@ -3530,6 +3530,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-envelope-terminal-callback-suspends-narrows** ❌ R-Conform
 
+**A-escape-outer-guard-reads-what-the-inner-pointed-elsewhere** ✅ R-Edge clause 3: an abort that leaves the function runs two guards: the outer one reads the local through the borrow the inner one stored
+
 **A-escape-owner-ended-on-one-path-before-its-backing** ✅ the same, where every path ends it before (decision 17064)
 
 **R-escape-owner-moved-on-one-path-released-after-its-backing** ❌ R-Escape: an owner is moved on one path and drew its storage from an owner that ends before it: on the other path it is released through that (R-Escape clause 9, decision 17064)
@@ -3542,11 +3544,9 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-escape-task-borrows-past-a-handle-of-an-ambient-region** ❌ R-Escape: a function spawns a task that borrows past a handle of the region its `Alloc` serves: no caller is told (decision 16993)
 
-**A-explicit-drop-guard-destroys-what-the-code-gave-anew** ✅ the same, with `destroy`
-
 **R-explicit-drop-guard-before-the-code-gave-anew** ❌ W-Move: A-explicit-drop-guard-destroys-what-the-code-gave-anew with an abort before the assignment too: there the guard finds the value the function destroyed
 
-**A-escape-outer-guard-reads-what-the-inner-pointed-elsewhere** ✅ R-Edge clause 3: an abort that leaves the function runs two guards: the outer one reads the local through the borrow the inner one stored
+**A-explicit-drop-guard-destroys-what-the-code-gave-anew** ✅ the same, with `destroy`
 
 **A-finally-throws-after-clause-abort** ✅ `handler H[t: Throw] for Try { fallible get() { abort(0) } finally { t.throw("fin") } }` inside `Catch`
 
