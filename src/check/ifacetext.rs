@@ -17,6 +17,16 @@ pub enum Order {
     Wider,
 }
 
+/// How a line says what a parameter's `&mut`s may come to hold (`InstSummary::gains`, R-Store
+/// clauses 4, 18): the parameters whose borrows the body may store there, itself where it may
+/// store in one part of it what another brings, or `EVERYTHING` handed. With no line, nothing.
+pub(super) const STORES_IN: &str = "stores in ";
+pub(super) const EVERYTHING: &str = "everything";
+/// How a line names the parameters whose own storage a result of a type parameter's type may
+/// borrow, or `NOTHING_HELD` (`InstSummary::returned`, R-Store clause 19). With no line, of each
+/// that is a borrow.
+pub(super) const HOLDS_BORROW: &str = "result holds a borrow of ";
+pub(super) const NOTHING_HELD: &str = "nothing";
 /// How a callback line says some call of the callback runs under a lock
 /// (`CallbackSummary::locked`, R-Envelope clause 8).
 pub(super) const LOCKED: &str = "runs under a lock";

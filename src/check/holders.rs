@@ -152,8 +152,9 @@ impl<'p> Checker<'p> {
     /// Whether some storage a value of type `t` is or reaches holds two borrows side by side, so
     /// that code may store in one part of the value a borrow another part brings (R-Store clause
     /// 18). Where each holds at most one (`&mut S`, `S { r: &mut Int }`), what a part may take is
-    /// what it holds already. A part no type shows counts as two; a collection's elements as one,
-    /// being one storage; a region owner's as none (clause 3).
+    /// what it holds already. A part no type shows counts as two; a collection's elements as one
+    /// (`&mut [&Int]`), being one storage, but where each leads to storage of its own that holds a
+    /// borrow (`&mut [&mut &Int]`); a region owner's as none (clause 3).
     pub(super) fn borrows_beside(&self, t: &Ty) -> bool {
         let mut seen: FxSet<Ty> = FxSet::default();
         let mut levels = vec![t.clone()];
@@ -163,28 +164,34 @@ impl<'p> Checker<'p> {
             }
             let mut borrows = 0;
             let mut inside: FxSet<Ty> = FxSet::default();
-            let mut work = vec![level];
-            while let Some(t) = work.pop() {
+            // Each type held by value, with whether it is one of a collection's elements.
+            let mut work = vec![(level, false)];
+            while let Some((t, many)) = work.pop() {
                 match &t {
+                    Ty::Borrow(_, i, _) | Ty::Rc(_, _, i) | Ty::RRef(_, i) | Ty::Gen(_, i)
+                        if many && self.carries_borrow(i) =>
+                    {
+                        return true;
+                    }
                     Ty::Borrow(_, i, _) => {
                         borrows += 1;
                         levels.push((**i).clone());
                     }
+                    Ty::Ptr(_, i) | Ty::Array(_, i) | Ty::Slice(i) => {
+                        work.push(((**i).clone(), true))
+                    }
                     Ty::Boxed(_, i)
-                    | Ty::Ptr(_, i)
-                    | Ty::Array(_, i)
-                    | Ty::Slice(i)
                     | Ty::Mutex(i)
                     | Ty::Atomic(i)
                     | Ty::Rc(_, _, i)
                     | Ty::RRef(_, i)
-                    | Ty::Gen(_, i) => work.push((**i).clone()),
+                    | Ty::Gen(_, i) => work.push(((**i).clone(), many)),
                     Ty::Named(n, _, args) => {
                         let Some(fields) = self.idx.fields_at(n, args) else {
                             return true;
                         };
                         if inside.insert(self.idx.once(&t)) {
-                            work.extend(fields);
+                            work.extend(fields.into_iter().map(|f| (f, many)));
                         } else if self.carries_borrow(&t) {
                             // A type met twice by value holds its borrows twice.
                             borrows += 1;
