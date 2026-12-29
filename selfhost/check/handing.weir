@@ -1042,10 +1042,28 @@ fn meet_any(cx: &mut Cx, r: &Run, args: &Buf<Arg>, insts: &Buf<Arg>) -> Option<(
     None
 }
 
+// Whether `p` and `q` were lent through the `&mut`s of two elements that are apart, each of which leads to
+// storage of its own, though one stand-in is for both (R-Loan clause 28).
+fn leads_apart(cx: &Cx, r: &Run, p: &Spot, q: &Spot) -> Bool with Alloc, Panic {
+    for d in &p.through {
+        let x = r.u.loan(d) ?? continue;
+        if !x.excl || x.at.part.is_none() || q.through.contains(d) { continue };
+        for e in &q.through {
+            let y = r.u.loan(e) ?? continue;
+            if !y.excl || y.at.part.is_none() || p.through.contains(e) { continue };
+            if x.at.base == y.at.base && !r.u.overlaps(cx, &x.at, &y.at) { return true }
+        }
+    };
+    false
+}
+
 // Whether code given `a` writes what is `b`'s to reach.
 fn met(cx: &mut Cx, r: &Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic {
     // Both are of elements that no storage here says, or more than one.
-    if let (Some(p), Some(q)) = (&a.at, &b.at) && r.u.overlaps(cx, p, q) { return true };
+    if let (Some(p), Some(q)) = (&a.at, &b.at) {
+        if leads_apart(cx, r, p, q) { return false };
+        if r.u.overlaps(cx, p, q) { return true }
+    };
     let out: BitSet<Dep> = BitSet::new();
     shared(cx, r, &a.at, &b.at, &mut out);
     shared(cx, r, &a.at, &b.inner, &mut out);
