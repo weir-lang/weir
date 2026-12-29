@@ -329,6 +329,8 @@ theorem tailK_resume {n : Nat} (hE : SimE p C n) (hCE : CtlE p n) (hGE : GoodE p
   have hrt1 : s1.ctx.resumeTy = none := hc1.resumeTy.trans hrt
   have hcl1 : ∀ cl, s1.ctx.clause = some cl → cl.withTy.hasErr = false ∧ cl.withTy ≠ .never :=
     fun cl h => (hcl cl (hc1.clause ▸ h)).2
+  qs_bindc; qs_noopc; intro _ _
+  qs_bindc; qs_noopc; intro _ _
   qs_bindc; apply qs_getCtx; intro _ _
   split
   qs_bindc; apply qs_getFlow; intro _ _

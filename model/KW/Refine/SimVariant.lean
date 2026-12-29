@@ -231,7 +231,9 @@ theorem ctlK_variant (hCE : CtlE p n) : ∀ (l : Nat) (v : String) (bare : Bool)
   simp only [codeT, codeS1, Bool.and_eq_true, List.isEmpty_iff] at hw
   obtain ⟨hw, hasg⟩ := hw
   simp only [Check.chkKind]
-  refine qs_bind' (by fr_tac) (fun _ => fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) (qs_prog fun _ _ => ?_)
+  refine qs_bind' (by fr_tac) (fun _ => fr_bind (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _)
+    fun _ => fr_literalApart _ _ _) (qs_prog fun _ _ => ?_)
+  refine qs_literalApart hm (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) ?_
   unfold Check.chkVariant
   qs_bindc; apply qs_prog; intro _ _
   split
@@ -293,7 +295,9 @@ theorem goodK_variant (hCE : CtlE p n) : ∀ (l : Nat) (v : String) (bare : Bool
   simp only [codeS1, Bool.and_eq_true, List.isEmpty_iff] at hw
   obtain ⟨hw, hasg⟩ := hw
   simp only [Check.chkKind]
-  refine qs_bind' (by fr_tac) (fun _ => fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) (qs_prog fun _ _ => ?_)
+  refine qs_bind' (by fr_tac) (fun _ => fr_bind (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _)
+    fun _ => fr_literalApart _ _ _) (qs_prog fun _ _ => ?_)
+  refine qs_literalApart hm (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) ?_
   unfold Check.chkVariant
   qs_bindc; apply qs_prog; intro _ _
   split
@@ -364,7 +368,9 @@ theorem simK_variant (hSE : SimE p C n) (hGE : GoodE p C n) (hCE : CtlE p n) (hF
   obtain ⟨hw, hasg⟩ := hw
   simp only [synOK] at hsyn
   simp only [Check.chkKind]
-  refine qs_bind' (by fr_tac) (fun _ => fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) (qs_prog fun _ _ => ?_)
+  refine qs_bind' (by fr_tac) (fun _ => fr_bind (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _)
+    fun _ => fr_literalApart _ _ _) (qs_prog fun _ _ => ?_)
+  refine qs_literalApart hm (fr_chkVariant _ (fr_chkExpr' n) _ _ _ _) ?_
   unfold Check.chkVariant
   qs_bindc; apply qs_prog; intro _ _
   split

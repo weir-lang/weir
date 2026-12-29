@@ -140,8 +140,7 @@ theorem qs_sharedEndsExclusive_renew {lp : Check.LoanPlace} {l n : Nat} {s : St}
   qs_bindc; apply qs_getCtx; intro _ _
   split
   · exact qs_pure (RenewSt.refl s)
-  · qs_bindc; apply qs_getFlow; intro _ _
-    refine qs_bind' (by fr_tac) (fun _ => fr_pure _) (qs_mono (qs_forIn_renew (RenewSt s)
+  · refine qs_bind' (by fr_tac) (fun _ => fr_pure _) (qs_mono (qs_forIn_renew (RenewSt s)
       (fun _ _ => by fr_tac) ?_ s (RenewSt.refl s)) fun _ s2 h2 _ _ => qs_pure h2)
     rintro ⟨x, ln⟩ hmem s1 h1
     dsimp only
