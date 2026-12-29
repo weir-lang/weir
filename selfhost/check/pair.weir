@@ -1,0 +1,251 @@
+// One storage holds no `&mut` beside a live borrow taken through it (docs/core.md R-Loan clause 32), asked
+// where a value is made and where storage gains a loan.
+use std::buf::{Buf};
+use std::clone::{Clone};
+use std::id::{BitSet};
+use check::cx::{Cx};
+use check::excl::{Spot, meets, only};
+use check::lent::{Run};
+use check::origin::{ValId};
+use check::report::{Report, Rule};
+use check::say_loan;
+use check::types::{Ty, TyId};
+use check::web::{Dep, Held, LIVE, What, made};
+
+// What was refused: told when the row is over.
+pub enum Pair: forget copy {
+    // One value or storage has loan `.0` beside `.1`.
+    Both(Dep, Dep),
+    // Storage `.0` came to have loan `.1`, taken through an `&mut` that it reaches.
+    Through(Dep, Dep),
+}
+
+// A loan that something gains, and the places of the `&mut`s that it was taken through.
+struct Passed {
+    of: Dep,
+    past: Buf<Spot>,
+}
+
+// Value `v` is made of several: it keeps none that is refused.
+pub fn makes(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
+    let d = r.dep(made(v));
+    let hs = r.u.of(d);
+    let not = refused(cx, r, None, &hs, &[]);
+    if not.is_empty() { return };
+    hs.retain(|h| !not.contains(h.of));
+    r.u.put(d, hs)
+}
+
+// Storage `d` is to gain `hs`: nothing, where one of them is refused, but for the shapes that a local `lent`
+// to code may lie in by then.
+pub fn gains(cx: &mut Cx, r: &mut Run, d: Dep, hs: &mut Buf<Held>, lent: Bool) with Alloc, Panic {
+    let written = replace(&mut r.over, Buf::new());
+    let not = refused(cx, r, Some(d), hs, &written);
+    r.over = written;
+    let local = lent && r.u.web.what(d) is What::Slot(_);
+    if !not.is_empty() { hs.retain(|h| local && r.u.web.what(h.of) is What::Shape(_)) }
+}
+
+// Of `hs`, what one storage would hold beside an `&mut` that it was taken through, or that `&mut`: the value
+// being made, or `into`, where a store replaces what lies at the places `over`
+// (`at.cur = &mut (*at.cur).next`).
+fn refused(
+    cx: &mut Cx,
+    r: &mut Run,
+    into: Option<Dep>,
+    hs: &[Held],
+    over: &[Spot],
+) -> BitSet<Dep> with Alloc, Panic {
+    let out: BitSet<Dep> = BitSet::new();
+    if !r.u.loans.iter().any(|l| !l.went.is_empty() || !l.excl && !l.at.behind.is_empty()) {
+        return out
+    };
+    let gained: BitSet<Dep> = BitSet::new();
+    // What it holds already was asked of when it came there: a lock hands back what it lent.
+    let had = match into {
+        Some(d) => r.u.live(d),
+        None => BitSet::new(),
+    };
+    for h in hs {
+        if had.contains(h.of) { continue };
+        if h.end == LIVE && is_taken(r, h.of) {
+            gained.insert(h.of);
+        }
+    };
+    // Most stores bring neither a borrow taken through an `&mut` nor one of a place that holds some.
+    let passed: Buf<Passed> = Buf::new();
+    let excl: Buf<Dep> = Buf::new();
+    for of in &gained {
+        let past = past(cx, r, &above(r, of));
+        past.retain(|s| !is_replaced(s, over));
+        if !past.is_empty() { passed.push(Passed { of, past }) };
+        if is_way(cx, r, of) { excl.push(of) }
+    };
+    if passed.is_empty() && excl.is_empty() { return out };
+    // Storage that gains, with each that reaches it.
+    let holders: Buf<(Dep, BitSet<Dep>)> = Buf::new();
+    if let Some(d) = into {
+        let all = r.u.web.holders(&r.u.now);
+        if !all.contains(&d) { all.push(d) };
+        for &x in &all {
+            let w = r.u.web.what(x);
+            if x != d && (w is What::Made(_) || !r.u.is_storage(x) || !r.u.holds_mut(cx, x)) {
+                continue
+            };
+            let to = behind(cx, r, &only(x));
+            if to.contains(d) { holders.push((x, to)) }
+        }
+    };
+    let beside = gained.clone();
+    for (_, to) in &holders { for x in to { beside.union_with(&taken(r, x)) } };
+    for &x in &excl {
+        if let Some(y) = met(cx, r, x, &beside) {
+            r.paired.push(Pair::Both(x, y));
+            out.insert(x);
+        }
+    };
+    for p in &passed {
+        for (h, to) in &holders {
+            // A pointer that is all its holder holds is beside nothing.
+            let alone = is_pointer(cx, r, *h);
+            let some = p.past.iter().any(
+                |s| meets(&s.base, to) && !(alone && s.path.is_empty() && s.base == only(*h)),
+            );
+            if !some { continue };
+            if out.is_empty() { r.paired.push(Pair::Through(*h, p.of)) };
+            out.insert(p.of);
+            return out
+        }
+    };
+    out
+}
+
+// The loan that is taken through an `&mut` which exclusive loan `x` leads to, of those `beside` it and those
+// held where it leads.
+fn met(cx: &mut Cx, r: &mut Run, x: Dep, beside: &BitSet<Dep>) -> Option<Dep> with Alloc, Panic {
+    let at = r.u.loan(x)?.at.clone();
+    let own = above(r, x);
+    let to = behind(cx, r, &at.base);
+    to.difference_with(&at.base);
+    let by = beside.clone();
+    for d in &to { by.union_with(&taken(r, d)) };
+    for y in &by {
+        let up = above(r, y);
+        if up.contains(x) { continue };
+        up.difference_with(&own);
+        for s in &past(cx, r, &up) {
+            // In one storage the paths say whether the two meet.
+            let lies = !meets(&s.base, &at.base) && meets(&s.base, &to);
+            if lies || r.u.overlaps(cx, &at, s) { return Some(y) }
+        }
+    };
+    None
+}
+
+fn is_taken(r: &Run, d: Dep) -> Bool with Panic {
+    r.u.loan(d).is_some_and(|l| !l.holder)
+}
+
+// The loans that `d` holds.
+fn taken(r: &Run, d: Dep) -> BitSet<Dep> with Alloc, Panic {
+    let out: BitSet<Dep> = BitSet::new();
+    for x in &r.u.live(d) {
+        if is_taken(r, x) {
+            out.insert(x);
+        }
+    };
+    out
+}
+
+// `d` and the loans that it was taken through.
+fn above(r: &Run, d: Dep) -> BitSet<Dep> with Alloc, Panic {
+    let out = r.u.above(&only(d));
+    out.insert(d);
+    out
+}
+
+// The places of the `&mut`s that the loans `of` were taken through. One that is shared, of a place holding
+// `&mut`s, freezes what those lead to: what has it may borrow through them.
+fn past(cx: &mut Cx, r: &Run, of: &BitSet<Dep>) -> Buf<Spot> with Alloc, Panic {
+    let out: Buf<Spot> = Buf::new();
+    for d in of {
+        let l = r.u.loan(d) ?? continue;
+        for s in &l.went { out.push(s.clone()) };
+        if l.excl || l.at.behind.is_empty() { continue };
+        if l.at.base.iter().any(|x| may_write(cx, r, x)) { out.push(l.at.clone()) }
+    };
+    out
+}
+
+// Whether `d` holds an `&mut` past no shared borrow and no handle.
+fn may_write(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
+    let t = r.u.stood(cx, d) ?? return true;
+    cx.owns_mut(t)
+}
+
+// Whether loan `d` is exclusive, and of a place that holds an `&mut` itself.
+fn is_way(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
+    if !r.u.is_excl(d) { return false };
+    let at = r.u.loan(d).expect("a loan").at.clone();
+    for x in &at.base {
+        if !may_write(cx, r, x) { continue };
+        let t = r.u.stood(cx, x) ?? return true;
+        let t = r.u.at_path(cx, t, &at.path) ?? return true;
+        if cx.owns_mut(t) { return true }
+    };
+    false
+}
+
+fn is_replaced(s: &Spot, over: &[Spot]) -> Bool {
+    over.iter().any(|w| { w.base.len() == 1 && w.base == s.base && s.path.starts_with(&w.path) })
+}
+
+fn is_pointer(cx: &Cx, r: &Run, d: Dep) -> Bool with Panic {
+    let t: TyId = match r.u.web.what(d) {
+        What::Behind(k) => r.u.stands[k].by,
+        _ => r.u.stood(cx, d) ?? return false,
+    };
+    cx.ty(t) is Ty::Borrow(_, _)
+}
+
+// What `from` reaches through the `&mut`s it holds: of the locals, those that a loan held on the way lends,
+// one that another there was taken through being that one's origin alone.
+fn behind(cx: &mut Cx, r: &mut Run, from: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+    let to = r.u.mut_reach(cx, from.clone());
+    let lent: BitSet<Dep> = BitSet::new();
+    for x in &to {
+        for d in &r.u.top(&taken(r, x)) {
+            if let Some(l) = r.u.loan(d) {
+                lent.union_with(&l.at.base);
+                lent.union_with(&l.at.behind);
+            }
+        }
+    };
+    let out: BitSet<Dep> = BitSet::new();
+    for x in &to {
+        let local = r.u.web.what(x) is What::Slot(_);
+        if !local || from.contains(x) || lent.contains(x) {
+            out.insert(x);
+        }
+    };
+    out
+}
+
+// Tells of what the row refused.
+pub fn judges(cx: &Cx, r: &mut Run) with Alloc, Panic, Report {
+    if r.paired.is_empty() { return };
+    r.refused.insert(usize::from(r.row));
+    let line = cx.here.trace.rows[r.row].line;
+    let u = &r.u;
+    for &p in &r.paired {
+        tells(
+            Rule::Loan,
+            line,
+            || match p {
+                Both(x, y) => say_loan::both(cx, u, x, y),
+                Through(h, y) => say_loan::through(cx, u, h, y),
+            },
+        )
+    };
+    r.paired.clear()
+}

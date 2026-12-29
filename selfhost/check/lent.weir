@@ -34,6 +34,8 @@ use check::report::{Checking, Found, Kept, Noticed, Quiet, Report, Rule, unsaid}
 use check::row;
 use check::row::{Follow, Unit_};
 use check::nodes;
+use check::pair;
+use check::pair::{Pair};
 use check::served;
 use check::served::{Serving};
 use check::say_bound::{because};
@@ -125,6 +127,10 @@ pub struct Run {
     pub draws: Bool,
     // What the fields of the instance that was left last held.
     pub left: Buf<Held>,
+    // The place that a store replaces, and the pairs that the row was refused for (R-Loan clause 32).
+    pub over: Buf<Spot>,
+    pub paired: Buf<Pair>,
+    pub refused: BitSet<usize>,
     // The states that aborts of the node took out of it, each to the `with` of the capability.
     exits: Buf<(InstId, Path)>,
     // By node: the loop that it is the head of.
@@ -159,7 +165,8 @@ pub fn judge(cx: &mut Cx, all: &Follow) with Alloc portable, Panic, Report {
     if let Some(j) = cx.loans.remove(&cx.here.row) {
         // What it runs is known no better by now.
         if !is_stale(cx, j.turn) && deferred::left(cx) == j.tasks {
-            let Judged { found, shares, askings, .. } = j;
+            let Judged { found, shares, askings, refused, .. } = j;
+            cx.here.trace.refused = refused;
             cx.shares.extend_from_slice(&shares);
             cx.askings.extend_from_slice(&askings);
             return retells(found)
@@ -167,6 +174,7 @@ pub fn judge(cx: &mut Cx, all: &Follow) with Alloc portable, Panic, Report {
     };
     let (r, before) = follow(cx, all) ?? return;
     judges(cx, &mut r, &before);
+    cx.here.trace.refused = replace(&mut r.refused, BitSet::new());
     cx.pointing = replace(&mut r.u.pointing, Pointing::new())
 }
 
@@ -243,6 +251,7 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
         found,
         shares: Buf::from_slice(&cx.shares[shares..]),
         askings: Buf::from_slice(&cx.askings[askings..]),
+        refused: replace(&mut r.refused, BitSet::new()),
     };
     cx.shares.truncate(shares);
     cx.askings.truncate(askings);
@@ -382,6 +391,9 @@ fn follow(cx: &mut Cx, all: &Follow) -> Option<(Run, Buf<Option<Path>>)> with Al
         unseen: Buf::new(),
         backed: Buf::new(),
         left: Buf::new(),
+        over: Buf::new(),
+        paired: Buf::new(),
+        refused: BitSet::new(),
         drawn: Drawn::new(cx, all),
         serving: Serving::new(),
         draws: false,
@@ -782,6 +794,7 @@ fn runs(cx: &mut Cx, i: usize, r: &mut Run) with Checking {
     if let Some(l) = r.loops[i] && !l.on_edge { r.u.turns(l.lo, l.hi) };
     for at in n.lo..n.hi {
         step(cx, at, r);
+        pair::judges(cx, r);
         served::judge(cx, r)
     }
 }
@@ -859,12 +872,11 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
                 let t = cx.here.trace.val(v).0;
                 if cx.borrows(t) || r.u.pointing.carries(cx, t) {
                     let hs = r.of(k);
-                    r.u.add(to, &hs);
-                    let from = r.dep(made(k));
-                    r.u.knots_to(from, to)
+                    r.u.add(to, &hs)
                 };
                 r.moved(cx, k)
-            }
+            };
+            if cx.here.trace.is_whole(v) { pair::makes(cx, r, v) }
         },
         Calls(i) => {
             handing::calls(cx, r, usize::from(i), ends);
@@ -894,10 +906,6 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             let to = r.dep(slot(l));
             let hs = r.of(v);
             r.u.put(to, kept(cx, r, cx.local_of(l).ty, &hs));
-            if v != NONE {
-                let from = r.dep(made(v));
-                r.u.knots_to(from, to)
-            };
             r.moved(cx, v)
         },
         Pays(l, v, n, i) => pays(cx, r, l, v, At::Payload(n, i), ends),
@@ -911,7 +919,9 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             leaves(cx, r, ls, ends)
         },
         Exits(v, inner) => {
-            shape::leaves(cx, r, v, if inner { Leaving::Inner } else { Leaving::Value });
+            let how = if inner { Leaving::Inner } else { Leaving::Value };
+            left_ended(cx, r, v, how);
+            shape::leaves(cx, r, v, how);
             if inner {
                 // Where its body is gone over again, in the code that calls it, it was judged.
                 if cx.here.trace.is_first(at) {
@@ -1016,6 +1026,7 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             r.exits.push((to, s))
         },
         Resumes(_, v, out) => {
+            left_ended(cx, r, v, Leaving::Resume);
             shape::leaves(cx, r, v, Leaving::Resume);
             entering::goes_on(cx, r, ends);
             // An owner that the `with` answers was handed there.
@@ -1227,6 +1238,16 @@ pub fn used(cx: &Cx, r: &mut Run, by: Who, from: &[Held], line: u32) with Checki
     r.lates.push(Late { row: r.row, line, by, of: h.of, end: e, later: Buf::new() })
 }
 
+// Value `v` leaves the code, which may have ended no loan it holds since it was made: who receives it would
+// read it after that.
+fn left_ended(cx: &mut Cx, r: &mut Run, v: ValId, how: Leaving) with Checking {
+    if v == NONE { return };
+    let (t, line) = cx.here.trace.val(v);
+    if !cx.borrows(t) { return };
+    let hs = r.of(v);
+    used(cx, r, Who::Result(how), &hs, line)
+}
+
 // Tells of the uses of loans that had ended, each with where what ended it is used after.
 fn tells_lates(cx: &Cx, r: &Run) with Checking {
     let u = &r.u;
@@ -1324,8 +1345,16 @@ fn origins(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, borrow: Bool) -> Buf<Hel
             && steps[1..].iter().all(|s| s is Step::Field(_));
         if field && cx.ty(t) is Ty::Borrow(Mutability::Shared, _) {
             // One that lies in what a parameter points to is of that only where that holds a borrow of itself.
+            // It came with none to what an `&mut` beside it leads to (clause 32).
             let within = Buf::from_slice(&all);
             all.retain(|h| {
+                if let What::Behind(k) = r.u.web.what(h.of) {
+                    if cx.ty(r.u.stands[k].by) is Ty::Borrow(Mutability::Mut, _)
+                        && !r.u.is_first(h.of)
+                    {
+                        return false
+                    }
+                };
                 !r.u.is_first(h.of) || within.iter().any(|x| r.u.live(x.of).contains(h.of))
             })
         };
@@ -1382,6 +1411,7 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     let excl = l.mode is Mutability::Mut && !(operand is Operand::Shared);
     let reserved = excl && operand is Operand::Reserved;
     let place = r.u.place(cx, p);
+    let went = r.u.passed(cx, p);
     let (s, u) = if let Some(at) = place {
         at
     } else {
@@ -1405,6 +1435,7 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
     r.u.below = below_cursor(cx, r, p);
     let d = r.u.takes(cx, Site { row: e.row, nth: 0 }, &s, u, excl, reserved, e);
     r.u.captured = was;
+    r.u.goes_past(d, &went);
     r.taken[v.0] = Some(d);
     // Where the pointer it was taken through may lead besides, its loan says.
     let also = r.u.loan(d).map(|l| l.at.also.clone()) ?? Buf::new();
@@ -1495,18 +1526,18 @@ fn reads(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, e: End) with Alloc, Panic
     if r.strays.captured(cx, e.row, p.root) { r.u.holds(to, r.dep(What::Captured)) };
     let lost = is_lost(r, &hs);
     r.u.add(to, &hs);
-    // A copy of a value that has a borrow taken through its own `&mut` has it so too.
-    if origin::is_local(p.root) && p.steps.len == 0 && cx.has_mut(t) {
-        r.u.knots_to(r.dep(slot(p.root)), to)
-    };
     if lost || r.is_operand(v) { return };
     // Every copy of a handle reaches what the others do, by no `&mut` of its own (W-Type clause 15).
     if cx.ty(t) is Ty::Borrow(_, _) | Ty::Ptr(_, _) | Ty::Ref(_, _) | Ty::Gen(_, _) { return };
     if !cx.has_mut(t) || !cx.is_copy(t) { return };
-    let Some((s, _)) = r.u.place(cx, p) else { return };
-    let s = r.u.reborrowed(cx, &s);
+    let Some((from, _)) = r.u.place(cx, p) else { return };
+    let went = r.u.passed(cx, p);
+    let s = r.u.reborrowed(cx, &from);
     if s.base.is_empty() { return };
+    // The copy's `&mut`s are those that the place holds still.
+    went.push(from);
     let d = r.u.takes(cx, Site { row: e.row, nth: 1 }, &s, UNIT, true, false, e);
+    r.u.goes_past(d, &went);
     r.u.holds(to, d)
 }
 
@@ -1587,14 +1618,6 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
             let d = r.dep(What::Behind(number(k)));
             there.union_with(&r.u.live(d));
         };
-        // One borrow that a struct came with, stored where another of it leads.
-        let own = r.u.stands.iter().position(|s| s.of == l && s.first);
-        if !(cx.ty(t) is Ty::Borrow(_, _)) && let Some(k) = own {
-            if there.contains(r.dep(What::Behind(number(k)))) {
-                let i = number(param_at(cx, l));
-                if !r.u.gained.contains(&(i, i)) { r.u.gained.push((i, i)) }
-            }
-        };
         for d in &r.u.reach(&there) {
             let of = match r.u.web.what(d) {
                 Slot(x) => LocalId(x),
@@ -1650,10 +1673,7 @@ fn guards(cx: &mut Cx, r: &mut Run, l: LocalId, at: usize, line: u32, there: Boo
 fn gone(r: &mut Run, l: LocalId, v: ValId, row: u32, line: u32) with Alloc, Panic {
     let from = r.dep(slot(l));
     let to = r.dep(made(v));
-    if v != NONE {
-        r.u.put(to, r.u.of(from));
-        r.u.knots_to(from, to)
-    };
+    if v != NONE { r.u.put(to, r.u.of(from)) };
     r.u.web.clears(&mut r.u.now, from);
     r.u.dies(from, End { how: How::Moved, row, line })
 }
@@ -1732,8 +1752,9 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         if steps.is_empty() || covers is Covers::All {
             r.u.put(root, hs)
         } else {
-            r.u.knots_in(cx, root, &hs);
-            r.u.stays(root, &hs);
+            r.over.push(s.clone());
+            pair::gains(cx, r, root, &mut hs, false);
+            r.over.clear();
             r.u.add(root, &hs)
         };
         return
@@ -1772,6 +1793,21 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             // It lies whole in what is written through: that is judged where it is read.
             own.retain(|h| !is_reshaped(r, *h) || r.u.web.end_of(h.end).row != e.row)
         };
+        // What lies beside the place stays there, as in a local.
+        if !s.path.is_empty() {
+            for d in &s.base {
+                for h in &r.u.of(d) {
+                    if h.end == LIVE || own.contains(h) { continue };
+                    let by = r.u.web.end_of(h.end);
+                    if !(by.how is How::Written) || by.row == e.row { continue };
+                    let stays = place.is_none();
+                    if let Some((_, beside)) = &place {
+                        for &u in beside { stays = stays || r.u.may_hold(cx, Some(u), h.of) }
+                    };
+                    if stays { own.push(*h) }
+                }
+            }
+        };
         used(cx, r, Who::Local(p.root), &own, at)
     };
     if let Some((d, beside)) = place {
@@ -1786,7 +1822,9 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
             r.u.web.clears(&mut r.u.now, d)
         }
     };
-    lands(cx, r, &s.base, Some(t), &hs)
+    r.over.push(s.clone());
+    lands(cx, r, &s.base, Some(t), &hs);
+    r.over.clear()
 }
 
 // Whether a write ended a loan by which local `l`, an `&mut`, leads where it does.
@@ -1827,13 +1865,42 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
     if hs.is_empty() { return };
     for d in into {
         if !r.u.is_storage(d) { continue };
+        stores_within(cx, r, d, t, hs);
         let out: Buf<Held> = Buf::new();
         for h in hs { if h.of != d && r.u.may_hold(cx, t, h.of) { out.push(*h) } };
         stray::gains(cx, r, d, false, &out);
-        r.u.knots_in(cx, d, &out);
-        r.u.stays(d, &out);
+        pair::gains(cx, r, d, &mut out, true);
         r.u.add(d, &out)
     }
+}
+
+// Of `hs`, some may be stored in `d`: where both came by one parameter, its callers are told that what one
+// part of an argument leads to may come to borrow what another does (R-Store clause 18). One stand-in may be
+// both.
+fn stores_within(cx: &mut Cx, r: &mut Run, d: Dep, t: Option<TyId>, hs: &[Held]) with Alloc, Panic {
+    let l = r.u.param_of(d) ?? return;
+    if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return };
+    let i = number(param_at(cx, l));
+    if r.u.gained.contains(&(i, i)) || stray::is_unnamed(cx, r) { return };
+    let own = r.dep(slot(l));
+    for h in hs {
+        if h.end != LIVE || !r.u.may_hold(cx, t, h.of) { continue };
+        let of = r.u.reach(&only(h.of));
+        if let Some(o) = r.u.loan(h.of) {
+            of.union_with(&o.at.base);
+        };
+        if of.iter().any(|x| x == own || r.u.param_of(x) == Some(l)) {
+            return r.u.gained.push((i, i))
+        }
+    }
+}
+
+// What storage `d` holds may be stored there by a callee: the same is said of the parameter that it came by.
+pub fn is_within(cx: &Cx, r: &mut Run, d: Dep) with Alloc, Panic {
+    let l = r.u.param_of(d) ?? return;
+    if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return };
+    let i = number(param_at(cx, l));
+    if !r.u.gained.contains(&(i, i)) && !stray::is_unnamed(cx, r) { r.u.gained.push((i, i)) }
 }
 
 // The scope of `ls` ends: what they held is over, and what borrows them borrows nothing.
