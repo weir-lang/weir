@@ -6881,6 +6881,10 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-entry-fact-write-by-lent-behind-param** ❌ R-EntryFact: a clause hands on, by a trait, what an instance it is given lends it, and that writes what a fact names
 
+**R-entryfact-const-that-wraps-at-its-width** ❌ R-EntryFact: a `u8` `const` of `250 +% 10` is 4, and a call that asks for more than 200 is refused it
+
+**A-entryfact-consts-that-wrap-at-their-width** ✅ R-EntryFact: a sum, a difference and a product of fixed-width `const`s, each past its type's range, are known at the value it wraps to
+
 **R-envelope-inner-canonical-row** ❌ R-Envelope: a function hands a `once` op a closure that performs on a canonical capability, whose clause aborts by what the installation was given, a handler inside the op's `with`
 
 **R-envelope-lock-runs-a-callback-past-an-owner** ❌ R-Envelope: a function hands its callback to a lock while it holds a box; its caller's closure throws
