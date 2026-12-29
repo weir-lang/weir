@@ -16,8 +16,6 @@ use std::set::{HashSet};
 use std::string::{String, joined};
 use ast::{BoundOptIn, Dispatch, Mutability, RegionClass};
 use builtin::{Generational, Op, Raw, Slot};
-use std::string::{append_fmt};
-use check::entry;
 use check::feet::{number};
 use check::backings;
 use check::canon;
@@ -59,7 +57,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use table::{Span, count, rows};
-use check::told::{DeriveTells, Tells};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 
 struct Access: forget copy {
     row: usize,
@@ -128,8 +126,11 @@ pub struct Besides {
 
 impl Clone for Puts = DeriveClone;
 impl Tells for Left = DeriveTells;
+impl Hears for Left = DeriveHears;
 impl Tells for Puts = DeriveTells;
+impl Hears for Puts = DeriveHears;
 impl Tells for Beside = DeriveTells;
+impl Hears for Beside = DeriveHears;
 
 // What `Besides` has of one unit.
 pub struct Beside {
@@ -178,7 +179,7 @@ impl Besides {
         }
     }
 
-    pub fn new(f: &Follow) -> Besides with Alloc {
+    pub fn new(f: &Follow) -> Besides with Alloc, Panic {
         let puts: Buf<Puts> = Buf::new();
         for _ in 0..f.units.len() {
             let none = Puts {
@@ -195,7 +196,9 @@ impl Besides {
             };
             puts.push(none)
         };
-        Besides { puts, around: Buf::new() }
+        let b = Besides { puts, around: Buf::new() };
+        for (&u, s) in f.all_shown().iter() { b.takes(&s.judged.did, u, f.code_at(u)) };
+        b
     }
 }
 
@@ -750,11 +753,7 @@ fn handed(
         let Act::Calls(c) = r.act else { continue };
         let c = t.calls[c];
         if let Callee::Fn(g) = c.what {
-            let ls = match f.unit_of(g) {
-                Some(u) => b.puts[u].tasks.clone(),
-                None => left_said(cx, g),
-            };
-            left(cx, &ls, does, k, c.caps, &mut out)
+            if let Some(u) = f.known(g) { left(cx, &b.puts[u].tasks, does, k, c.caps, &mut out) }
         };
         let Callee::Op(on, op) = c.what else { continue };
         let b = by_of(cx, on);
@@ -916,34 +915,6 @@ fn left(
     }
 }
 
-// What starts each line that says of a function whose code is not here which tasks it leaves running.
-const LEAVES: &[u8] = b"leaves a task ";
-
-impl Besides {
-    // Adds the lines that say so of `g`, unit `u`, to `out`.
-    pub fn says(&self, cx: &Cx, g: FnId, u: usize, out: &mut Buf<u8>) with Alloc, Panic {
-        for &Left { cap, param, write } in &self.puts[u].tasks {
-            let c = rows(&cx.prog.caps, cx.prog.fun(g).caps)[cap].name;
-            out.extend_from_slice(LEAVES);
-            append_fmt(
-                out,
-                f"{cx.names.text(c)} {param} {if write { "writes" } else { "reads" }}\n",
-            )
-        }
-    }
-}
-
-fn left_said(cx: &Cx, g: FnId) -> Buf<Left> with Alloc, Panic {
-    let out: Buf<Left> = Buf::new();
-    for l in cx.prog.lines(g).lines() {
-        let w: Buf<&[u8]> = (l.strip_prefix(LEAVES) ?? continue).split_str(b" ").collect();
-        let [c, param, how] = &w[..] else { continue };
-        let cap = entry::cap(cx, cx.prog.fun(g).caps, *c) ?? continue;
-        out.push(Left { cap, param: number(*param) ?? continue, write: *how == b"writes" })
-    };
-    out
-}
-
 // Whether instance `i` is of a handler here that may run a task on another thread.
 fn is_cross(cx: &Cx, i: InstId) -> Bool with Panic {
     let Source::Installed(h) = cx.here.trace.insts[i.0].from else { return false };
@@ -976,7 +947,7 @@ fn learns(cx: &mut Cx, f: &Follow, does: &Buf<Access>, tasks: &Buf<Task>, b: &mu
     // What a function it calls ends of a type parameter of its own.
     for k in 0..cx.here.trace.calls.len() {
         let Callee::Fn(g) = cx.here.trace.calls[k].what else { continue };
-        let of = match f.unit_of(g) {
+        let of = match f.known(g) {
             Some(u) => b.puts[u].ended.clone(),
             None => {
                 let (_, ended) = published(cx, g);
@@ -1322,7 +1293,7 @@ impl Walk {
                     Callee::Op(_, _) | Callee::Unseen(_) => {
                         ((0..count(args.len())).iter().collect(), Buf::new())
                     },
-                    Callee::Fn(g) => match self.f.unit_of(g) {
+                    Callee::Fn(g) => match self.f.known(g) {
                         Some(u) => (self.b.puts[u].draws.clone(), self.b.puts[u].ended.clone()),
                         None => {
                             let (_, ended) = published(cx, g);
@@ -1550,7 +1521,7 @@ impl Walk {
             let Act::Does(from, to) = cx.here.trace.rows[r].act else { continue };
             for a in from..to {
                 let Did::Call(g, _) = self.f.act(a).did else { continue };
-                let writes = match self.f.unit_of(g) {
+                let writes = match self.f.known(g) {
                     Some(u) => !self.b.puts[u].params.is_empty()
                         || !self.b.puts[u].writes.is_empty(),
                     None => {
@@ -1900,7 +1871,7 @@ impl Walk {
                 };
                 let given = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
                 self.together(cx, each(&ps), &args, &given, To::Fn(g), out);
-                let u = self.f.unit_of(g) ?? {
+                let u = self.f.known(g) ?? {
                     let (writes, ended) = published(cx, g);
                     self.destroys(cx, g, &ended, &args, out);
                     // An owner's own allocations are no write of what it holds.
@@ -2227,7 +2198,7 @@ impl Walk {
 
     // What `g` gives its callback parameters writes, as its own code or its entry says.
     fn given_by(&self, cx: &mut Cx, g: FnId) -> Buf<(u32, Storage)> with Alloc, Panic {
-        if let Some(u) = self.f.unit_of(g) { return self.b.puts[u].given.clone() };
+        if let Some(u) = self.f.known(g) { return self.b.puts[u].given.clone() };
         let out: Buf<(u32, Storage)> = Buf::new();
         for &(p, w) in &given_said(cx, g) { if let Some(w) = held_in(cx, w) { out.push((p, w)) } };
         out

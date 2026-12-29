@@ -32,7 +32,8 @@ use check::types::{Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use table::{Span, rows};
-use check::told::{DeriveTells, Tells};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
+use std::clone::{Clone, DeriveClone};
 
 // What moves the frames of a unit, as its callers see it.
 pub enum Mover: forget copy {
@@ -47,7 +48,10 @@ pub enum Mover: forget copy {
 
 impl Eq for Mover = DeriveEq;
 impl Tells for Mover = DeriveTells;
+impl Hears for Mover = DeriveHears;
 impl Tells for Sum = DeriveTells;
+impl Hears for Sum = DeriveHears;
+impl Clone for Sum = DeriveClone;
 
 pub struct Sum {
     pub movers: Buf<Mover>,
@@ -84,7 +88,9 @@ pub enum Cuts: forget copy {
 impl Eq for Cuts = DeriveEq;
 impl Eq for Cut = DeriveEq;
 impl Tells for Cuts = DeriveTells;
+impl Hears for Cuts = DeriveHears;
 impl Tells for Cut = DeriveTells;
+impl Hears for Cut = DeriveHears;
 
 // In place of a parameter's, in `Sum::whys`: what the fields of the unit's handler borrow.
 pub const FIELDS: u32 = 0xffff_ffff;
@@ -124,6 +130,7 @@ pub enum Cause: forget copy {
 
 impl Eq for Cause = DeriveEq;
 impl Tells for Cause = DeriveTells;
+impl Hears for Cause = DeriveHears;
 
 // What is held at a point as something there moves the task.
 struct Kept: forget copy {
@@ -152,10 +159,14 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
 ) with Checking {
     let sums: Buf<Sum> = Buf::new();
     let count = f.units.len();
-    for _ in 0..count { sums.push(Sum::new()) };
+    for u in 0..count {
+        sums.push(if let Some(s) = f.shown(u) { s.moves.clone() } else { Sum::new() })
+    };
     for i in 0..cx.prog.fns.len() {
         let at = usize::from(cx.prog.fns[i].entry ?? continue);
-        let one = entry_moves::moves(cx, FnId(origin::number(i)));
+        let g = FnId(origin::number(i));
+        if f.known(g).is_some() { continue };
+        let one = entry_moves::moves(cx, g);
         while sums.len() <= count + at { sums.push(Sum::new()) };
         if let Some(o) = sums.as_mut_slice().get_mut(count + at) { *o = one }
     };
@@ -905,6 +916,13 @@ impl Judge {
     // thread, by unit.
     fn sent(&self, cx: &Cx) -> HashSet<(usize, u32)> with Alloc, Panic {
         let out: HashSet<(usize, u32)> = HashSet::new();
+        for (&u, s) in self.f.all_shown().iter() {
+            for n in &s.needs {
+                if n.is == What::Is(Nature::Portable) {
+                    out.insert((u, n.of));
+                }
+            }
+        };
         for &(u, n) in &self.needs {
             if n.is == What::Is(Nature::Portable) {
                 out.insert((u, n.of));
@@ -916,7 +934,7 @@ impl Judge {
             for u in 0..self.m.points.len() {
                 for p in &self.m.points[u] {
                     let Runs::Fn(g, caps) = p.runs else { continue };
-                    let v = self.f.unit_of(g);
+                    let v = self.f.known(g);
                     for b in rows(&self.m.by, caps), i in 0u32.. {
                         let By::Param(j) = b else { continue };
                         let goes = match v {
@@ -936,7 +954,7 @@ impl Judge {
         Checking,
     {
         let Runs::Fn(g, _) = p.runs else { return };
-        let v = self.f.unit_of(g);
+        let v = self.f.known(g);
         let told: Buf<u32> = Buf::new();
         for &(i, is, w) in rows(&self.m.lent, p.lent) {
             if is != Hold::Stays { continue };
@@ -1781,7 +1799,7 @@ impl Judge {
         match p.runs {
             Runs::Fn(g, caps) => {
                 let entry = cx.prog.fun(g).entry.map(|e| self.f.units.len() + usize::from(e));
-                if let Some(v) = self.f.unit_of(g).or(entry) {
+                if let Some(v) = self.f.known(g).or(entry) {
                     out.push((v, Buf::from_slice(rows(&self.m.by, caps)), Buf::new()))
                 }
             },

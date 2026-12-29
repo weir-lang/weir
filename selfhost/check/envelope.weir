@@ -32,7 +32,7 @@ use check::say_supply::{Site};
 use check::supply::{Need, What, passed_as, passed_through};
 use elab::name::{Name};
 use table::{rows};
-use check::told::{Tells, Words};
+use check::told::{Hearing, Hears, Tells, Words, heard};
 
 const BOTH: Edges = Edges { a: true, s: true };
 const NONE: Edges = Edges { a: false, s: false };
@@ -150,7 +150,7 @@ impl Envelopes {
         let g_ = cx.prog.fun(g);
         // A call that gives more than it takes is W-Arity's.
         if g_.params.count() <= usize::from(i) { return FREE };
-        let a = if let Some(unit) = f.unit_of(g) {
+        let a = if let Some(unit) = f.known(g) {
             self.of(Callback { unit, at: i })
         } else {
             published(cx, g, i)
@@ -198,9 +198,21 @@ impl Tells for Envelope {
     }
 }
 
+impl Hears for Envelope {
+    fn hears() -> Option<Envelope> with Hearing, Alloc, Panic {
+        let (at, takes, (locked, tasked)) = heard::<(u32, Edges, (Bool, Bool))>()?;
+        Some(Envelope { unit: 0, at, takes, locked, tasked })
+    }
+}
+
 // Judges every unit; what the closures given need of the capabilities their units were given.
 pub fn envelopes(cx: &mut Cx, f: &Follow) -> Buf<(usize, Need)> with Checking {
     let all = Envelopes { by: HashMap::new(), unless: Buf::new() };
+    for (&unit, s) in f.all_shown().iter() {
+        for &Envelope { unit: _, at, takes, locked, tasked } in &s.envelopes {
+            all.by.insert(Callback { unit, at }, Admitted { takes, line: 0, locked, tasked });
+        }
+    };
     let points: Buf<Point> = Buf::new();
     for u in 0..f.units.len() { points_of(cx, f, u, &mut points) };
     faults(cx, f, &mut points, &mut all.unless);
@@ -462,7 +474,7 @@ fn hands_on(cx: &Cx, f: &Follow, out: &mut Buf<Point>, unless: &mut Buf<Unless>)
         for (at, a) in f.everywhere(u) {
             let Did::Hands(g, i, x) = a.did else { continue };
             if x is Given_::None { continue };
-            let to = Callback { unit: f.unit_of(g) ?? continue, at: i };
+            let to = Callback { unit: f.known(g) ?? continue, at: i };
             given.get_or_insert_with(to, || Buf::new()).push((u, at))
         }
     };
@@ -658,14 +670,14 @@ fn given(
             let by = all.param(cx, f, g, i);
             // What crosses C's frames is R-FFI-Unwind's.
             if let Some(x) = cx.prog.fun(g).foreign {
-                let own = if let Some(unit) = f.unit_of(g) {
+                let own = if let Some(unit) = f.known(g) {
                     all.of(Callback { unit, at: i }).takes
                 } else {
                     BOTH
                 };
                 by.takes = Edges { a: own.a || !x.unwinds, s: true }
             };
-            if let Some(unit) = f.unit_of(g) {
+            if let Some(unit) = f.known(g) {
                 let caps = supplies_of(cx, f.called_with(at));
                 for w in &all.unless {
                     if w.of != (Callback { unit, at: i }) { continue };

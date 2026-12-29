@@ -3,10 +3,13 @@
 // acts (check::row, check::supply, check::envelope, check::cancelled), so it is asked of such code by the same
 // code as of any other.
 //
-// What a check of a whole program finds is told exactly (`says`), and kept (tool::verdict). An entry of an
-// `.iface` says of an op only that it may abort: of a capability that it takes and names so for none, any other
-// op may be performed.
+// What a check of a whole program found is told exactly (`says`), and kept (tool::verdict), with all that the
+// other units read of this one (check::shown), which is put in their tables. A part of a program so has every
+// unit that it does not judge as the whole had it; one of which nothing is kept is judged with it. Only
+// `weir check --lib` has code by its entry in an `.iface`, which says of an op only that it may abort: of a
+// capability that it takes and names so for none, any other op may be performed.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use std::set::{HashSet};
 use std::string::{append_fmt};
 use ast::{GroundAtom, Kind};
@@ -18,11 +21,13 @@ use check::entry::{cap, param};
 use check::envelope::{Lent, To, lends_of};
 use check::known::{ground};
 use check::lines::{kind};
-use check::row::{Atom, By, Did, Down, Follow, Given_, Reach, Unit_, kind_in, takes};
+use check::shown;
+use check::row::{Atom, By, Did, Down, Follow, Given_, Reach, Taker, Unit_, kind_in, takes};
 use elab::name::{Name};
-use table::{Span, count, rows};
+use table::{Span, rows};
 use check::feet::{number};
 use check::limits::{bit};
+use check::origin::{Callee};
 
 // What starts each line of those that are told exactly; one that says no more comes first.
 const DOES: &[u8] = b"does ";
@@ -42,7 +47,6 @@ impl Found {
 
 // Adds the lines that say what unit `u` does as those that run it see it, in one order.
 pub fn says(cx: &Cx, f: &Follow, by: &Found, u: usize, out: &mut Buf<u8>) with Alloc, Panic {
-    // By name: a copy of a generic function has others in the place of one (check::entry_copy).
     let caps = rows(&cx.prog.caps, f.caps_of(cx, u));
     let named = |i: u32| cx.names.text(caps[i].name);
     let all: Buf<Buf<u8>> = Buf::new();
@@ -102,13 +106,34 @@ pub fn says(cx: &Cx, f: &Follow, by: &Found, u: usize, out: &mut Buf<u8>) with A
     }
 }
 
-// Notes each such function and each such glue as a unit, after all that were judged.
+// The functions without a body here that the code judged here may run, or hand anything to.
+fn named(cx: &Cx) -> BitSet<u32> with Alloc, Panic {
+    let out: BitSet<u32> = BitSet::new();
+    let adds = |g: FnId| if cx.prog.fun(g).entry.is_some() {
+        out.insert(g.0);
+    };
+    for a in cx.row.all() {
+        if let Did::Call(g, _) | Did::Hands(g, _, _) | Did::Passes(Taker::Fn(g, _), _, _) = a.did {
+            adds(g)
+        }
+    };
+    for k in &cx.kept {
+        for c in &k.here.trace.calls { if let Callee::Fn(g) = c.what { adds(g) } }
+    };
+    out
+}
+
+// Notes each of those, and each such glue, as a unit, after all that were judged.
 pub fn noted(cx: &mut Cx) with Alloc, Panic {
-    for i in 0..cx.prog.fns.len() {
-        if cx.prog.fns[i].entry.is_none() { continue };
-        let g = FnId(count(i));
+    for i in &named(cx) {
+        let g = FnId(i);
         let lines = Buf::from_slice(cx.prog.lines(g));
         cx.row.begin(Unit_::Fn(g));
+        let n = cx.prog.fun(g).name;
+        if let Some(s) = shown::heard(cx, Unit_::Fn(g), &lines) {
+            for &r in &s.fills { cx.fills.push((n, r)) };
+            cx.shown.insert(cx.row.unit(), s);
+        };
         unit(cx, Unit_::Fn(g), &lines)
     };
     let had: HashSet<DataId> = HashSet::new();
@@ -120,6 +145,9 @@ pub fn noted(cx: &mut Cx) with Alloc, Panic {
     for (d, lines) in &replace(&mut cx.prog.glues, Buf::new()) {
         if had.contains(d) { continue };
         cx.row.begin(Unit_::Glue(*d));
+        if let Some(s) = shown::heard(cx, Unit_::Glue(*d), lines) {
+            cx.shown.insert(cx.row.unit(), s);
+        };
         unit(cx, Unit_::Glue(*d), lines)
     }
 }
@@ -146,10 +174,8 @@ fn unit(cx: &mut Cx, u: Unit_, lines: &[u8]) with Alloc, Panic {
             },
             [b"lend", c, op, b"callback", j] => {
                 let (i, j) = (cap(cx, caps, *c) ?? continue, number(*j) ?? continue);
-                for &op in &ops(cx, caps, i, *op) {
-                    let to = Given_::Callback(LocalId(j));
-                    cx.row.says(Did::Lends(By::Param(i), op, to), false, false, at)
-                }
+                let (op, to) = (cx.names.of(*op), Given_::Callback(LocalId(j)));
+                cx.row.says(Did::Lends(By::Param(i), op, to), false, false, at)
             },
             [b"lend", c, op, b"cap", d, to] => {
                 let i = cap(cx, caps, *c) ?? continue;
@@ -158,9 +184,8 @@ fn unit(cx: &mut Cx, u: Unit_, lines: &[u8]) with Alloc, Panic {
                 performs(cx, caps, (*d, *to), (false, false), at);
                 let of = Given_::Literal(cx.row.code_at());
                 cx.row.leaves(outer);
-                for &op in &ops(cx, caps, i, *op) {
-                    cx.row.says(Did::Lends(By::Param(i), op, of), false, false, at)
-                }
+                let op = cx.names.of(*op);
+                cx.row.says(Did::Lends(By::Param(i), op, of), false, false, at)
             },
             [b"quiet", l, c] => {
                 let q = (cx.row.unit(), number(*l) ?? continue, number(*c) ?? continue);
@@ -185,29 +210,8 @@ fn performs(cx: &mut Cx, caps: Span<CapParam>, on: (&[u8], &[u8]), how: (Bool, B
 {
     let Some(i) = cap(cx, caps, on.0) else { return };
     let (shielded, cleans) = how;
-    for &op in &ops(cx, caps, i, on.1) {
-        cx.row.says(Did::Perform(By::Param(i), op, Down::No), shielded, cleans, at)
-    }
-}
-
-// What a generic function's code may do by whatever stands for the row of a type parameter of its.
-const ANY: &[u8] = b"__row";
-
-// The op of capability parameter `i` called `n`; each it has where that is any, and `i` in a copy of the
-// function has the effect that the row is there.
-fn ops(cx: &mut Cx, caps: Span<CapParam>, i: u32, n: &[u8]) -> Buf<Name> with Alloc, Panic {
-    let (one, all): (Buf<Name>, Buf<Name>) = (Buf::new(), Buf::new());
-    let name = cx.names.of(n);
-    one.push(name);
-    if n != ANY { return one };
-    let t = rows(&cx.prog.caps, caps)[i].ty ?? return one;
-    for &e in rows(&cx.prog.effect_ids, cx.prog.effect(t.effect).includes) {
-        for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
-            if o.name == name { return one };
-            all.push(o.name)
-        }
-    };
-    all
+    let op = cx.names.of(on.1);
+    cx.row.says(Did::Perform(By::Param(i), op, Down::No), shielded, cleans, at)
 }
 
 fn effect(cx: &mut Cx, n: &[u8], at: u32) with Alloc, Panic {

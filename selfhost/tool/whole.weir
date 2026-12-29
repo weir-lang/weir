@@ -248,7 +248,7 @@ struct Told {
 }
 
 // Keeps the entries of the items, what one lacks told before it, and the types of the expressions at
-// the places `near`, ascending. `residuals`: with each function's residual row.
+// the places `near`, ascending. `residuals`: with each function's residual row. `verified`: `Loaded::verified`.
 handler Keep(
     to: &mut Buf<Told>,
     mut lacks: Option<Buf<u8>>,
@@ -256,9 +256,13 @@ handler Keep(
     types: &mut Buf<(u32, String, Bool)>,
     canons: &mut Buf<(Canonical, u32)>,
     residuals: Bool,
+    verified: Bool,
 ) for Entries with Alloc {
     fallible fn asks_residuals() {
         self.residuals
+    }
+    fallible fn holds_known() {
+        self.verified
     }
     fn canonical(of, by, unending, at) {
         let c = Canonical {
@@ -449,7 +453,7 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
     Panic quiet,
 {
     let near = if let Asked::Types(at) = asked { near(l, at) } else { Buf::new() };
-    let residuals = l.residuals;
+    let (residuals, verified) = (l.residuals, l.verified);
     let (types, beliefs): (Buf<(u32, String, Bool)>, Buf<Belief>) = (Buf::new(), Buf::new());
     let steps: Buf<(u32, u32)> = Buf::new();
     let canons: Buf<Canonical> = Buf::new();
@@ -520,7 +524,15 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
                     Asked::Entries | Asked::Types(_) => {
                         told.clear();
                         served.clear();
-                        with Keep(&mut told, None, &near, &mut types, &mut served, residuals);
+                        with Keep(
+                            &mut told,
+                            None,
+                            &near,
+                            &mut types,
+                            &mut served,
+                            residuals,
+                            verified,
+                        );
                         publish(p, std, e)
                     },
                 }
@@ -567,8 +579,10 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
         let text = if whole { no_main(&prog) } else { "no `main` function" };
         l.found.push(Diagnostic::error("W-Name", at, text))
     };
-    // What is wrong in another module is found where that one is checked.
-    if module { found.retain(|f| prog.places.get(f.at).is_some_and(|p| l.own.contains(p.file))) };
+    // What is wrong in another module is found where that one is checked; a part of a program stands for all.
+    if module && !l.part {
+        found.retain(|f| prog.places.get(f.at).is_some_and(|p| l.own.contains(p.file)))
+    };
     let ds = if let Some(cx) = &mut l.elaborated {
         swap(&mut cx.hir.sources, &mut l.sources);
         let others = if let Some(h) = &l.imports { Some(&h.prog) } else { None };

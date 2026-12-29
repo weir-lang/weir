@@ -3,6 +3,7 @@
 // has the text its run left, where it has one.
 use std::buf::{Buf};
 use std::bytes::{parse_f32, parse_f64};
+use std::cell::{OnceCell};
 use std::map::{HashMap};
 use std::string::{Display, append_fmt};
 use ast;
@@ -15,7 +16,13 @@ use token::{F32, IntTy};
 
 // The initialisers of the `const`s of some programs.
 pub struct Consts {
-    by_name: HashMap<&[u8], &Expr>,
+    by_name: HashMap<&[u8], Init>,
+}
+
+struct Init {
+    of: &Expr,
+    // The integer it is, once that is asked: a `const` may be made of another many times over.
+    is: OnceCell<Option<(Bool, u64)>>,
 }
 
 // A literal binds no name.
@@ -33,8 +40,8 @@ impl Consts {
         for p in ps {
             for i in &p.items {
                 let ast::Item::Const(d) = i else { continue };
-                let Some(e) = init(d) else { continue };
-                out.by_name.insert(d.name.as_bytes(), e);
+                let Some(of) = init(d) else { continue };
+                out.by_name.insert(d.name.as_bytes(), Init { of, is: OnceCell::new() });
             }
         };
         out
@@ -75,7 +82,7 @@ impl Consts {
                 self.write(cx, of, out)
             },
             Expr::Const(n) => match self.by_name.get(&n.as_bytes()) {
-                Some(of) => self.write(cx, *of, out),
+                Some(i) => self.write(cx, i.of, out),
                 None => {
                     let known = is_variant(cx, n.as_bytes());
                     if known { out.extend_from_slice(n.as_bytes()) };
@@ -164,7 +171,13 @@ impl Consts {
                 let negative = signed && 1 << 63 <= *n;
                 Some((negative, if negative { 0 -% *n } else { *n }))
             },
-            Expr::Const(n) => self.number(*self.by_name.get(&n.as_bytes())?),
+            Expr::Const(n) => {
+                let i = self.by_name.get(&n.as_bytes())?;
+                if let Some(known) = i.is.get() { return *known };
+                let is = self.number(i.of);
+                let _ = i.is.try_set(is);
+                is
+            },
             Expr::Binary(BinOp::WrapSub, a, b) => {
                 let ((false, a), (false, b)) = (self.number(a)?, self.number(b)?) else {
                     return None

@@ -4,29 +4,34 @@
 // A check is a function of what it was answered of the files (tool::asked). So where every question of
 // a kept one has the answer it had, what that said is said again, though others were made since
 // (tool::history); and where only modules of a program that was accepted differ, those that it may
-// matter to (tool::edited) are judged again and no other. Where that finds what is wrong in the modules that were edited and nowhere else, it is told; where it
-// finds anything else, the whole program is judged, for only that says what follows from it elsewhere.
+// matter to (tool::edited) are judged again and no other: each other unit is as it was found to be, all of
+// it, and one of which nothing is kept is judged. Where that finds what is wrong in the modules that were
+// edited and nowhere else, it is told; where it finds anything else, the whole program is judged, for only that
+// says what follows from it elsewhere.
 //
 // `WEIR_CHECK_CACHE=0` keeps and reads nothing. `WEIR_CHECK_CACHE=verify` judges the whole program beside
-// each use of a kept one, and halts where the two differ.
+// each use of a kept one, and halts where the two differ, or where a part of a program judged whole does not
+// find of it what that did (`recalled`).
 use std::buf::{Buf};
-use std::bytes::{contains, find};
+use std::bytes::{contains};
 use std::codec::{from_bytes, to_bytes};
 use std::env::{var, var_or};
 use std::id::{BitSet};
+use std::map::{HashMap};
 use std::set::{HashSet};
-use std::string::{Display, String, ToBuf, eprintln};
+use std::string::{Display, Fmt, String, ToBuf, eprintln, put_utf8_lossy};
 use diag::{Diagnostic, Json, Severity, refuses, render};
 use ast;
 use diag;
 use elab::heads;
+use elab::heads::{Heads, Stands};
 use elab::reads::{Reads, Seen, reads};
 use elab::unused::{in_place};
 use place::{Sources};
 use tool::asked::{Asking, Log, Question, Sort, asks};
 use tool::cache::{hash};
 use tool::core::{judged};
-use tool::edited::{Fact, Item, Maker, Module, Program, Unending, affected, joined};
+use tool::edited::{Fact, Item, Maker, Module, Program, Unending, affected, joined, recast};
 use tool::history::{History, Of, Past};
 use tool::exit::{Exit};
 use tool::exposed::{exposed};
@@ -40,9 +45,12 @@ use tool::said::{Said};
 use tool::sum::{Key, Sum};
 use tool::toolchain::{Loaded, Reads as How, Toolchain, lacks, tell, unaccepted};
 use word::{first_word, is_name};
+use check::shown::{is_known};
+use elab::cx::{Cx};
+use check::lines::{kind};
 
 // Another once what is kept, or how it is read, is.
-const FORMAT: Str = "verdict 10";
+const FORMAT: Str = "verdict 12";
 
 // How many bytes the files of all programs take in the cache.
 const MOST: u64 = 268_435_456;
@@ -135,6 +143,7 @@ pub fn verdict(of: &Subject) -> Result<Verdict, Exit> with
 fn whole(of: &Subject, store: Option<Store>) -> Result<Verdict, Exit> with
     Files,
     Asking,
+    Env,
     Toolchain,
     Alloc {alloc: tail},
     Panic,
@@ -147,8 +156,115 @@ fn whole(of: &Subject, store: Option<Store>) -> Result<Verdict, Exit> with
     };
     if store.is_some() { listens(log) };
     judged(&mut l, of.lib);
+    if of.reads is How::Program && is_verified() { recalled(of, &mut l) };
     if let Some(s) = store { s.keeps(&mut l, of) };
     Ok(told(l))
+}
+
+// The most modules of a program each of which `recalled` judges by itself.
+const FEW: usize = 8;
+
+// Halts unless a part of the program `l`, judged whole, finds of it what that did, whichever modules it
+// judges: none but the entry, which every part does, and of a program of few modules each in its turn.
+// The others stand by what they were found to do, all of it, so no part leaves anything out. Of one that is
+// refused those at fault are judged with them, for what is wrong in code is not what that does.
+fn recalled(of: &Subject, l: &mut Loaded) with
+    Files,
+    Asking,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let by = Key(0, 0);
+    let log = heard();
+    let was = modules(l, by) ?? {
+        eprintln("not recalled: nothing is remembered of it");
+        return listens(log)
+    };
+    let faulty: HashSet<Buf<u8>> = HashSet::new();
+    for d in &l.found {
+        if d.severity == Severity::Error && !l.sources.at(d.at.file).library {
+            faulty.insert(join(b"/", &l.paths[d.at.file]));
+        }
+    };
+    let refused = refuses(&l.found);
+    let sets: Buf<HashSet<Buf<u8>>> = Buf::new();
+    sets.push(faulty.clone());
+    if was.modules.len() <= FEW {
+        for m in &was.modules {
+            let set = faulty.clone();
+            if set.insert(was.word(m.path).to_buf()) { sets.push(set) }
+        }
+    };
+    let is_said = |d: &Diagnostic| d.severity == Severity::Error && d.code != "R-Interface";
+    let whole = wrong(l, is_said);
+    for set in &mut sets {
+        let named = String::new();
+        for p in &set { named.push_fmt(f" {p}") };
+        loop {
+            let (part, now, more) = among(of, &was, &*set, &[], by) ?? {
+                eprintln(f"not recalled:{named}");
+                break
+            };
+            if !more.is_empty() {
+                // All that is remembered of an accepted one is what a part finds of what it judges.
+                if !refused {
+                    for m in &more { eprintln(f"judged with{named}: {m}") };
+                    if let Some(is) = &now { apart(&was, is) };
+                    Panic.panic("a part of a program is not as the whole is")
+                };
+                let grown = false;
+                for m in more.into_iter() { grown |= set.insert(m) };
+                if grown { continue };
+                eprintln(f"not recalled:{named}");
+                break
+            };
+            let is = wrong(&part, is_said);
+            if is != whole {
+                for x in &is { eprintln(f"part{named}: {x}") };
+                for x in &whole { eprintln(f"whole: {x}") };
+                Panic.panic("a part of a program is not as the whole is")
+            };
+            eprintln(f"recalled as the whole:{named}");
+            break
+        }
+    };
+    listens(log)
+}
+
+// Tells what of the code of `is` was found to do another thing than in `was`.
+fn apart(was: &Program, is: &Program) with Alloc, Panic, Stderr {
+    let then: HashMap<&[u8], &Fact> = HashMap::new();
+    for m in &was.modules {
+        for f in &m.facts {
+            then.insert(was.word(f.of), f);
+        }
+    };
+    for m in &is.modules {
+        for f in &m.facts {
+            if let Some(h) = then.get(&is.word(f.of)) {
+                if h.is == f.is { continue };
+                eprintln(f"{Name_(&was.text(&h.lines))}")
+            };
+            eprintln(f"{Name_(is.word(f.of))} does otherwise");
+            eprintln(f"now\n{Name_(&is.text(&f.lines))}")
+        }
+    }
+}
+
+// What of `l` that `of` holds of is wrong, each by itself, in the order of their texts.
+fn wrong(l: &Loaded, of: fn(&Diagnostic) -> Bool) -> Buf<Buf<u8>> with Alloc {alloc: tail}, Panic {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for k in 0..l.found.len() {
+        if !of(&l.found[k]) { continue };
+        let one: Buf<u8> = Buf::new();
+        { with ToBuf(&mut one) { render(&l.found[k..k + 1], Json, &l.sources) } };
+        out.push(one)
+    };
+    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out
 }
 
 fn told(l: Loaded) -> Verdict with Free {
@@ -170,7 +286,7 @@ fn listed(v: &Verdict) -> Buf<u8> with Alloc {alloc: tail}, Panic {
     out
 }
 
-// What `v` tells `of`, each by itself, in the order of their texts.
+// Of what `v` tells, that which `of` holds of, each by itself, in the order of their texts.
 fn each(v: &Verdict, of: fn(&Diagnostic) -> Bool) -> Buf<Buf<u8>> with Alloc {alloc: tail}, Panic {
     let out: Buf<Buf<u8>> = Buf::new();
     for k in 0..v.found.len() {
@@ -422,12 +538,13 @@ impl Store {
             };
             now.push((k, is))
         };
+        let recast = recast(was, &now);
         let set: HashSet<Buf<u8>> = HashSet::new();
         for m in &affected(was, &now)? {
             set.insert(was.word(was.modules[m].path).to_buf());
         };
         loop {
-            let (l, is, more) = among(of, was, &set, self.by)?;
+            let (l, is, more) = among(of, was, &set, &recast, self.by)?;
             if more.is_empty() {
                 let own = l.own.clone();
                 // What is told once the modules are judged is after all that is told of these.
@@ -463,10 +580,12 @@ impl Store {
                 if is_verified() { eprintln(f"judged again: {l.own.len()} modules") };
                 return Some(Whole(told(l)))
             };
+            let grown = false;
             for p in more.into_iter() {
                 if is_verified() { eprintln(f"judged with them: {p}") };
-                set.insert(p);
-            }
+                grown |= set.insert(p);
+            };
+            if !grown { return other("what is judged is not known") }
         }
     }
 
@@ -622,12 +741,23 @@ fn other<T, W: Display>(why: &W) -> Option<T> with Env, Alloc, Stderr {
 }
 
 // The program of `of` with the modules at `set` alone judged, and its modules with these as they are
-// now, which there are none of where anything is wrong; with those that are to be judged with them.
-fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option<(
-    Loaded,
-    Option<Program>,
-    Buf<Buf<u8>>,
-)> with Files, Asking, Env, Toolchain, Alloc {alloc: tail}, Panic, Stderr {
+// now, which there are none of where anything is wrong; with those that are to be judged with them. `recast`:
+// the effects that are declared otherwise now.
+fn among(
+    of: &Subject,
+    was: &Program,
+    set: &HashSet<Buf<u8>>,
+    recast: &[Buf<u8>],
+    by: Key,
+) -> Option<(Loaded, Option<Program>, Buf<Buf<u8>>)> with
+    Files,
+    Asking,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
     let path = &of.file.path;
     let text = if let Some(t) = &of.text { t.clone() } else { read_text(path).ok()? };
     let others: Buf<Buf<u8>> = Buf::new();
@@ -638,24 +768,17 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
     if let Some(h) = &mut l.imports {
         h.unending = Some(was.unending(|p| set.contains_view(p) || p == entry.as_bytes()));
         // A check of all of it has each function by what it was found to be.
-        let found = was.found();
-        for e in &mut h.entries {
-            // One copied for a row that the program had not stands by what the one that it is of was found
-            // to do (check::entry_copy).
-            let of = match find(&e.name, b"__row_") {
-                Some(i) if !found.contains_key(&e.name.as_bytes()) => &e.name[..i],
-                _ => &e.name[..],
-            };
-            if let Some(&lines) = found.get(&of) { e.lines = lines.to_buf() }
-        }
+        recalls(h, was, recast)
     };
+    let gone = unknown(&l)?;
+    if !gone.is_empty() { return Some((l, None, gone)) };
     for (n, v) in &was.known(|p| set.contains_view(p) || p == entry.as_bytes()) {
         l.consts.insert(n.to_buf(), *v);
     };
     // Of what the program had, the edited modules' too: one of theirs that is gone is found after.
     let heads::Unending { effects, .. } = was.unending(|_| false);
-    let guessed = runs_on(&mut l, &effects);
     if l.core.is_none() || l.imports.is_none() { return other("nothing is left of it") };
+    l.verified = is_verified();
     judged(&mut l, of.lib);
     if !l.outside.is_empty() { return other("some of it is not judged here") };
     let more: Buf<Buf<u8>> = Buf::new();
@@ -673,9 +796,6 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
     };
     if !more.is_empty() { return Some((l, None, more)) };
     if refuses(&l.found) {
-        if guessed && l.found.iter().any(|d| d.severity == Severity::Error && !is_of_places(d)) {
-            return other("what a copy does is not known")
-        };
         // An evaluation of what other modules have, whose bodies are lowered without the copies.
         let is_lost = |d: &Diagnostic| {
             d.code == "R-Comptime" && d.text.as_bytes().starts_with(b"internal error")
@@ -687,35 +807,127 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
         // The length of an array is shown by the name of the `const` it is where that was not run.
         if l.found.iter().any(is_named_length) { return other("a length is not evaluated here") };
         // What is said of that hangs on the modules there are.
-        if !of.lib && !has_main(&l) { return other("it has no `main`") };
-        return Some((l, None, Buf::new()))
+        if !of.lib && !has_main(&l) { return other("it has no `main`") }
     };
+    let refused = refuses(&l.found);
     let to = Maker::new(by);
     let judged: HashSet<Buf<u8>> = HashSet::new();
+    // Those of the judged that something is wrong in: what its callers make of an entry that differs is asked
+    // once that is committed.
+    let faulty: HashSet<Buf<u8>> = HashSet::new();
+    for d in &l.found {
+        if d.severity == Severity::Error && d.code != "R-Interface" {
+            faulty.insert(join(b"/", &l.paths[d.at.file]));
+        }
+    };
+    if refused && faulty.is_empty() { return Some((l, None, more)) };
     for i in 0..l.sources.count().wrap::<u32>() {
-        if l.sources.at(i).library { continue };
+        if l.sources.at(i).library || l.paths.len() <= usize::from(i) { continue };
         let path = join(b"/", &l.paths[i]);
         if l.own.contains(i) {
             judged.insert(path);
         } else if let Some(k) = was.place(&path) {
-            to.takes(was, &was.modules[k])
+            to.takes(was, &was.modules[k], was.kept[k])
         }
     };
     let (library, _) = adds(&mut l, &mut to)?;
     to.over_that_of(was);
     to.of_library(library);
     let is = to.done();
-    if is.whole() != was.whole() { return other("the program has another part of std") };
-    let own: BitSet<u32> = BitSet::new();
+    if !refused && is.whole() != was.whole() {
+        return other("the program has another part of std")
+    };
+    let (own, bad): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
     for m in &is.modules, k in 0u32.. {
         if judged.contains_view(is.word(m.path)) {
             own.insert(k);
+        };
+        if faulty.contains_view(is.word(m.path)) {
+            bad.insert(k);
         }
     };
-    for m in &joined(&is, was, &own) {
+    for m in &joined(&is, was, &own, &bad) {
         if !own.contains(m) { more.push(is.word(is.modules[m].path).to_buf()) }
     };
-    Some((l, Some(is), more))
+    if !refused { return Some((l, Some(is), more)) };
+    // What is wrong in one may hang on what another is no more, by those between that were not judged.
+    if 1 < bad.len() && !more.is_empty() { return other("what is wrong in one may be another's") };
+    Some((l, None, more))
+}
+
+// Has all code of `h`, none of which is judged now, stand by what it was found to do in `was`: that of which
+// there is nothing there stands by nothing.
+fn recalls(h: &mut Heads, was: &Program, recast: &[Buf<u8>]) with Alloc, Panic {
+    let (found, headers) = (was.found(recast), was.headers());
+    let had: HashSet<Buf<u8>> = HashSet::new();
+    for e in &h.entries {
+        had.insert(e.name.clone());
+    };
+    for i in &h.prog.items {
+        let ast::Item::Fn(d) = i else { continue };
+        let name = d.name.as_bytes();
+        if !had.contains_view(name) { h.entries.push(heads::Entry::bare(name, Published)) }
+    };
+    for e in &mut h.entries {
+        e.header = headers.get(&e.name.as_bytes()).map(|h| h.to_buf()) ?? Buf::new();
+        (e.lines, e.stands) = match found.get(&e.name.as_bytes()) {
+            Some(&l) => (was.text(l), Stands::Published),
+            None => (Buf::new(), Stands::Unpublished),
+        }
+    }
+}
+
+// The file that each function, handler and struct is declared in, by its name: of one copied for a row, that
+// of what it was copied from, though its place is that of who asked for it (elab::rows).
+fn homes(cx: &Cx) -> HashMap<&[u8], u32> with Alloc, Panic {
+    let out: HashMap<&[u8], u32> = HashMap::new();
+    for (_, f) in cx.prog.fns.enumerate() {
+        out.insert(cx.names.text(f.core), f.file.0);
+    };
+    for (_, h) in cx.prog.handlers.enumerate() {
+        out.insert(cx.names.text(h.core), h.file.0);
+    };
+    for (_, d) in cx.prog.datas.enumerate() {
+        out.insert(cx.names.text(d.core), d.file.0);
+    };
+    out
+}
+
+// The modules of the code that `recalls` found nothing of, which are to be judged; `None` where one is
+// std's.
+fn unknown(l: &Loaded) -> Option<Buf<Buf<u8>>> with Env, Alloc, Panic, Stderr {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let Some(h) = &l.imports else { return Some(out) };
+    let lacking: HashSet<&[u8]> = HashSet::new();
+    for e in &h.entries {
+        if e.stands is Stands::Unpublished {
+            lacking.insert(e.name.as_bytes());
+        }
+    };
+    if lacking.is_empty() { return Some(out) };
+    let homes = if let Some(cx) = &l.elaborated { homes(cx) } else { return Some(out) };
+    for i in &h.prog.items {
+        let name = (i.name() ?? continue).as_bytes();
+        if !lacking.contains(&name) { continue };
+        let Some(&file) = homes.get(&name) else {
+            return other(f"what {Name_(name)} does is not known")
+        };
+        // A header that a fault left of what is judged.
+        if l.own.contains(file) { continue };
+        if l.sources.at(file).library { return other(f"what {Name_(name)} does is not known") };
+        let path = join(b"/", &l.paths[file]);
+        if is_verified() { eprintln(f"what {Name_(name)} does is not known: {path}") };
+        if !out.contains(&path) { out.push(path) }
+    };
+    Some(out)
+}
+
+struct Name_(&[u8]);
+
+impl Display for Name_ {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.0)
+    }
 }
 
 fn has_main(l: &Loaded) -> Bool {
@@ -724,28 +936,6 @@ fn has_main(l: &Loaded) -> Bool {
         |i| if let ast::Item::Fn(d) = i { d.name.as_bytes() == b"main" } else { false },
     )
 }
-
-// Whether `d` breaks a rule of types, names, places or numbers: no code that may never end is at fault by
-// one of those, so what was guessed of a copy (`runs_on`) has no part in it.
-fn is_of_places(d: &Diagnostic) -> Bool {
-    let code = d.code.as_bytes();
-    code.starts_with(b"W-")
-        || code.starts_with(b"S-")
-        || PLACES.iter().any(|r| r.as_bytes() == code)
-}
-
-const PLACES: [Str; 10] = [
-    "R-EnsureFact",
-    "R-EntryFact",
-    "R-Escape",
-    "R-Init",
-    "R-IntLit",
-    "R-Linear",
-    "R-Loan",
-    "R-OverflowFact",
-    "R-RegionRef",
-    "R-Store",
-];
 
 // Whether `d` may show the type of an array whose length it has by a name.
 fn is_named_length(d: &Diagnostic) -> Bool {
@@ -759,50 +949,16 @@ fn is_named_length(d: &Diagnostic) -> Bool {
     is_named(&d.text) || d.notes.iter().any(|n| is_named(&n.text))
 }
 
-// Has each copy of a generic function that was made for a row and stands by what the function publishes
-// say that it need not end, where a trait it is generic over has a clause that need not: such a clause
-// may be any the program has, which a check of all of it finds in the copy's body. Whether there is one.
-fn runs_on(l: &mut Loaded, effects: &Buf<Buf<u8>>) -> Bool with Alloc, Panic {
-    let copies = unending_copies(l, effects);
-    let any = false;
-    let Some(h) = &mut l.imports else { return false };
-    for e in &mut h.entries {
-        let is_said = e.lines.lines().any(|x| x == b"may diverge");
-        if is_said || !copies.contains(&e.name) { continue };
-        e.lines.extend_from_str("may diverge\n");
-        any = true
-    };
-    any
-}
-
-// The names of those copies.
-fn unending_copies(l: &Loaded, effects: &Buf<Buf<u8>>) -> HashSet<Buf<u8>> with Alloc, Panic {
-    let out: HashSet<Buf<u8>> = HashSet::new();
-    let (Some(h), Some(prog)) = (&l.imports, &l.core) else { return out };
-    let of: HashSet<&[u8]> = HashSet::new();
-    for e in effects {
-        of.insert(e.as_bytes());
-    };
-    for i in &h.prog.items {
-        let ast::Item::Fn(d) = i else { continue };
-        let name = d.name.as_bytes();
-        let at = prog.places.get(d.line) ?? continue;
-        if !contains(name, b"__row_") || l.sources.at(at.file).library { continue };
-        for t in &d.tparams {
-            for b in &t.bound.canon {
-                if of.contains(&b.effect.as_bytes()) {
-                    out.insert(name.to_buf());
-                }
-            }
-        }
-    };
-    out
-}
-
 // The modules of an accepted program of one package; `None` where another check could not go on from
 // them.
 fn program(l: &mut Loaded, by: Key) -> Option<Program> with Files, Asking, Alloc, Panic {
-    if refuses(&l.found) || !l.outside.is_empty() { return None };
+    if refuses(&l.found) { return None };
+    modules(l, by)
+}
+
+// The same, whether or not it is accepted.
+fn modules(l: &mut Loaded, by: Key) -> Option<Program> with Files, Asking, Alloc, Panic {
+    if !l.outside.is_empty() { return None };
     let [n] = &l.graph.nodes[..] else { return None };
     if n.package.name.as_bytes() == b"std" { return None };
     let to = Maker::new(by);
@@ -849,6 +1005,7 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
             function: i.function,
             answers: i.answers,
             closure: i.closure,
+            data: i.data,
             read: i.seen is Seen::Read,
             run: i.seen is Seen::Run | Seen::Tested,
             within: i.seen is Seen::Within | Seen::Tested,
@@ -877,17 +1034,25 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
         let u = if let Some(m) = made[c.at.file].as_mut() { &mut m.unending } else { &mut std };
         u.effects.push(to.word(&c.of))
     };
+    let homes = homes(cx);
+    let impls: HashSet<&[u8]> = HashSet::new();
+    for i in &items {
+        if i.answers {
+            impls.insert(i.name.as_bytes());
+        }
+    };
     for e in &l.published {
+        let file = homes.get(&e.name.as_bytes()).copied() ?? e.at.file;
         if e.sort is iface_text::Sort::Handler && e.lines.lines().any(|x| x == b"may diverge") {
-            let u = if let Some(m) = made[e.at.file].as_mut() { &mut m.unending } else { &mut std };
+            let u = if let Some(m) = made[file].as_mut() { &mut m.unending } else { &mut std };
             u.handlers.push(to.word(&e.name))
         };
-        // What a private function does its own module alone reads here.
-        let own = !e.public && e.sort is iface_text::Sort::Fn | iface_text::Sort::Const;
-        if own || e.lacks.is_some() { continue };
-        let Some(m) = made[e.at.file].as_mut() else {
-            let is = e.sort is iface_text::Sort::Fn | iface_text::Sort::Drop;
-            if whole && is && !e.beyond.lines.is_empty() {
+        if e.sort is iface_text::Sort::Const && !e.public || e.lacks.is_some() { continue };
+        // What another check could not be told is judged there.
+        let is_unit = e.sort is iface_text::Sort::Fn | iface_text::Sort::Drop;
+        if is_unit && !is_known(&e.beyond.lines) { continue };
+        let Some(m) = made[file].as_mut() else {
+            if whole && !(e.sort is iface_text::Sort::Const) {
                 let lines = e.lines.clone();
                 lines.extend_from_slice(&e.beyond.lines);
                 to.does(&e.name, &lines)
@@ -895,37 +1060,39 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
             continue
         };
         let is = e.header.clone();
+        let is_impl = e.sort is iface_text::Sort::Handler && impls.contains(&e.name.as_bytes());
         for l in e.lines.lines() {
+            // Whoever uses one by its trait asks no more of it (check::installs `publish`).
+            if is_impl && !(kind(l) is Some((Destroys | Destroyers | Stores | Diverges, _))) {
+                continue
+            };
             is.extend_from_str("\n  ");
             is.extend_from_slice(l)
         };
-        let is_entry = to.by.sum(&is);
         // What it says besides is another where a caller may be judged otherwise.
         is.push(b'\n');
-        is.extend_from_slice(&e.beyond.all);
+        if !is_impl { is.extend_from_slice(&e.beyond.all) };
         let is = to.by.sum(&is);
-        // One it has no entry of is a copy that the elaborator made, and named by how many there were.
-        let said = m.entries.iter().find_map(|x| if x.0 == e.name { Some(x.1) } else { None });
-        let is_function = e.sort is iface_text::Sort::Fn;
         if contains(&e.name, b"__row_") {
-            if is_function && !e.beyond.lines.is_empty() {
+            if !(e.sort is iface_text::Sort::Const) {
                 let lines = e.lines.clone();
                 lines.extend_from_slice(&e.beyond.lines);
-                m.copies.push((to.word(&e.name), to.word(&lines)))
+                m.copies.push((to.word(&e.name), to.lines(&lines)))
             };
             continue
         };
-        if is_function && said.is_none() { continue };
-        // A part has nothing else of an `impl`, whose `.iface` has no entry unless its trait is `pub`.
-        let is_found = is_function && (said != Some(is_entry) || !e.beyond.lines.is_empty())
-            || e.sort is iface_text::Sort::Handler && !e.lines.is_empty()
-            || e.sort is iface_text::Sort::Drop && !e.beyond.lines.is_empty();
-        let lines = if is_found { e.lines.clone() } else { Buf::new() };
+        let lines = e.lines.clone();
         lines.extend_from_slice(&e.beyond.lines);
+        let is_code = !(e.sort is iface_text::Sort::Const);
         m.facts.push(Fact {
             of: to.word(&e.name),
             is,
-            lines: if is_found { Some(to.word(&lines)) } else { None },
+            lines: if is_code { to.lines(&lines) } else { Buf::new() },
+            header: if e.sort is iface_text::Sort::Fn && contains(&e.header, b"canon(") {
+                Some(to.word(&e.header))
+            } else {
+                None
+            },
         })
     };
     for m in made.into_iter() { if let Some(m) = m { to.adds(m) } };

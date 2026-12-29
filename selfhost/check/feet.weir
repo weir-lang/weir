@@ -7,9 +7,7 @@ use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
 use ast::{Mutability};
 use check::canon::{mentions};
-use check::cx::{Cx, OfCaps};
-use check::deferred;
-use check::entry::{cap};
+use check::cx::{Cx};
 use check::footprint::{Write};
 use check::decl::{FnId};
 use check::entry::{ELEMENTS};
@@ -17,8 +15,9 @@ use check::excl::{At};
 use check::into;
 use check::types::{Inst, ParamId, Ty, TyId, UNIT};
 use table::{count, rows};
-use check::told::{DeriveTells, Tells, Words, steps};
-use std::string::{Display, Fmt, append_fmt, put_utf8_lossy};
+use check::told::{DeriveHears, DeriveTells, Hearing, Hears, Tells, Words, heard, stepped, steps};
+use std::string::{append_fmt};
+use check::thrown;
 
 // A write through parameter `param`: of the place at `path` in what it points to or, where `behind`,
 // of what the `&mut`s held there lead to.
@@ -46,6 +45,13 @@ impl Tells for Wrote {
     }
 }
 
+impl Hears for Wrote {
+    fn hears() -> Option<Wrote> with Hearing, Alloc, Panic {
+        let (param, behind, one) = heard::<(u32, Bool, Bool)>()?;
+        Some(Wrote { param, path: stepped()?, behind, one })
+    }
+}
+
 impl Eq for Wrote = DeriveEq;
 
 // What a function does through its parameters.
@@ -64,6 +70,7 @@ pub struct Did {
 
 impl Clone for Did = DeriveClone;
 impl Tells for Did = DeriveTells;
+impl Hears for Did = DeriveHears;
 
 pub struct Feet {
     by: HashMap<u32, Did>,
@@ -224,7 +231,7 @@ pub fn gains_itself(cx: &Cx, f: FnId, i: usize) -> Bool with Panic {
 pub fn stores_within(cx: &mut Cx, f: FnId, i: usize) -> Bool with Alloc, Panic {
     let of = cx.prog.fun(f);
     if of.foreign.is_some() || gains_itself(cx, f, i) { return true };
-    if of.entry.is_none() { return false };
+    if of.entry.is_none() || cx.feet.did(f).is_some() { return false };
     reads(cx, f);
     let ws = cx.feet.published(f) ?? return true;
     ws.iter().any(|w| usize::from(w.param) == i)
@@ -251,37 +258,16 @@ pub fn assigned(cx: &Cx, f: FnId) -> Did with Alloc, Panic {
     out
 }
 
-// What starts the line by which a program that was accepted has what one of its functions does: no `.iface`
-// has it.
-const GOES: &[u8] = b"goes over ";
-
-// What starts that of what its result may have of its capabilities, and what its tasks may hold.
-const LENDS: &[u8] = b"lends of its own ";
-const TASKS: &[u8] = b"tasks hold ";
-// What starts one for each of its assignments.
+// What starts the lines by which a program that was accepted has what is asked of one of its functions as
+// other code is typed: one for each of its assignments, that a call of it may write behind a handle
+// (check::crossing), and the capability parameters it throws by (check::thrown). What else is known of it
+// check::shown has.
 const SETS: &[u8] = b"assigns ";
+const CROSSES: &[u8] = b"crosses";
+const THROWS: &[u8] = b"throws ";
 
-// Adds to `out` the lines by which `heard` knows of `g` what a check that goes over its code does.
+// Adds them to `out`, of `g`.
 pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
-    if let Some(d) = cx.feet.did(g) { goes(cx, d, out) };
-    if let Some((_, OfCaps { states, insts })) = cx.lent.iter().find(|x| x.0 == g) {
-        for c in rows(&cx.prog.caps, cx.prog.fun(g).caps), i in 0u32.. {
-            if 64 <= i { break };
-            for (bits, what) in [(*states, "state"), (*insts, "owner")] {
-                if bits >> i & 1 == 0 { continue };
-                out.extend_from_slice(LENDS);
-                append_fmt(out, f"{what} {cx.names.text(c.name)}\n")
-            }
-        }
-    };
-    let tasks = deferred::found(cx, g);
-    if !tasks.is_empty() {
-        for t in &tasks {
-            out.extend_from_slice(TASKS);
-            deferred::says(cx, g, *t, out);
-            out.push(b'\n')
-        }
-    };
     for w in rows(&cx.prog.writes, cx.prog.fun(g).writes) {
         let Write { param, field, whole, shape, at } = *w;
         out.extend_from_slice(SETS);
@@ -290,12 +276,31 @@ pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
         out.push(b' ');
         if let Some(n) = field { out.extend_from_slice(cx.names.text(n)) } else { out.push(b'*') };
         out.push(b'\n')
+    };
+    if cx.crossed.calls.contains(&cx.prog.fun(g).name) {
+        out.extend_from_slice(CROSSES);
+        out.push(b'\n')
+    };
+    for i in 0..cx.prog.fun(g).caps.len {
+        if !thrown::throws(cx, g, i) { continue };
+        out.extend_from_slice(THROWS);
+        append_fmt(out, f"{i}\n")
     }
 }
 
-// The assignments that `lines` have, where they were said so.
-pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Option<Buf<Write>> with Alloc, Panic {
-    if !lines.lines().any(|l| l.starts_with(GOES)) { return None };
+// Files the last two of `g`, which `lines` have.
+pub fn files(cx: &mut Cx, g: FnId, lines: &[u8]) with Alloc, Panic {
+    for l in lines.lines() {
+        if l == CROSSES {
+            cx.crossed.calls.insert(cx.prog.fun(g).name);
+        } else if let Some(i) = l.strip_prefix(THROWS).and_then(|n| number(n)) {
+            cx.thrown.insert((g, i));
+        }
+    }
+}
+
+// The assignments that `lines` have.
+pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Buf<Write> with Alloc, Panic {
     let out: Buf<Write> = Buf::new();
     for l in lines.lines() {
         let l = l.strip_prefix(SETS) ?? continue;
@@ -309,115 +314,14 @@ pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Option<Buf<Write>> with Alloc, Pani
             at: number(*at),
         })
     };
-    Some(out)
-}
-
-fn goes(cx: &Cx, d: &Did, out: &mut Buf<u8>) with Alloc, Panic {
-    let Did { writes, shapes, plain, gains, puts, backs } = d;
-    out.extend_from_slice(GOES);
-    for Wrote { param, path, behind, one } in writes {
-        append_fmt(out, f"{param}{if *behind { "b" } else { "" }}{if *one { "o" } else { "" }}");
-        for a in path {
-            match a {
-                Field(n) => append_fmt(out, f"/f{Bytes_(cx.names.text(*n))}"),
-                Payload(v, i) => append_fmt(out, f"/p{i},{Bytes_(cx.names.text(*v))}"),
-                Elements => out.extend_from_str("/e"),
-                Any => out.extend_from_str("/a"),
-            }
-        };
-        out.push(b' ')
-    };
-    for ps in [shapes, plain] {
-        out.push(b'|');
-        for p in ps { append_fmt(out, f"{p} ") }
-    };
-    for ps in [gains, puts, backs] {
-        out.push(b'|');
-        for (p, q) in ps { append_fmt(out, f"{p},{q} ") }
-    };
-    out.push(b'\n')
-}
-
-struct Bytes_(&[u8]): copy;
-
-impl Display for Bytes_ {
-    fn fmt(&self) with Fmt {
-        put_utf8_lossy(self.0)
-    }
-}
-
-// What the entry of `f` says so, if it does.
-pub fn heard(cx: &mut Cx, f: FnId) with Alloc, Panic {
-    let text = Buf::from_slice(cx.prog.lines(f));
-    for l in text.lines() {
-        if let Some(l) = l.strip_prefix(GOES) {
-            if let Some(d) = did_of(cx, l) {
-                cx.feet.learns(f, d);
-            }
-        } else if let Some(l) = l.strip_prefix(LENDS) {
-            let (what, c) = l.split_once(b' ') ?? continue;
-            let i = cap(cx, cx.prog.fun(f).caps, c).filter(|i| *i < 64) ?? continue;
-            let is = if what == b"state" {
-                OfCaps { states: 1 << i, insts: 0 }
-            } else {
-                OfCaps { states: 0, insts: 1 << i }
-            };
-            match cx.lent.position(|x| x.0 == f) {
-                Some(k) => {
-                    let had = cx.lent[k].1;
-                    let all = OfCaps {
-                        states: had.states | is.states,
-                        insts: had.insts | is.insts,
-                    };
-                    cx.lent[k] = (f, all)
-                },
-                None => cx.lent.push((f, is)),
-            }
-        } else if let Some(l) = l.strip_prefix(TASKS) {
-            deferred::heard(cx, f, l)
-        }
-    }
-}
-
-fn did_of(cx: &mut Cx, l: &[u8]) -> Option<Did> with Alloc, Panic {
-    let parts: Buf<&[u8]> = l.split_str(b"|").collect();
-    let [writes, shapes, plain, gains, puts, backs] = &parts[..] else { return None };
-    let d = Did {
-        writes: Buf::new(),
-        shapes: numbers(*shapes)?,
-        plain: numbers(*plain)?,
-        gains: pairs(*gains)?,
-        puts: pairs(*puts)?,
-        backs: pairs(*backs)?,
-    };
-    for w in writes.split_str(b" ") {
-        if w.is_empty() { continue };
-        let steps = w.split_str(b"/");
-        let head = steps.next()?;
-        let n = head.iter().take_while(|c| **c is b'0'..=b'9').count();
-        let (behind, one) = (head[n..].contains(&b'b'), head[n..].contains(&b'o'));
-        let path: Buf<At> = Buf::new();
-        for s in steps {
-            path.push(match *s.first()? {
-                b'f' => At::Field(cx.names.of(&s[1..])),
-                b'p' => {
-                    let (i, v) = s[1..].split_once(b',')?;
-                    At::Payload(cx.names.of(v), number(i)?)
-                },
-                b'e' => At::Elements,
-                _ => At::Any,
-            })
-        };
-        d.writes.push(Wrote { param: number(&head[..n])?, path, behind, one })
-    };
-    Some(d)
+    out
 }
 
 pub fn number(b: &[u8]) -> Option<u32> with Panic {
     u32::try_from(wide(b)?)
 }
 
-fn wide(b: &[u8]) -> Option<u64> with Panic {
+pub fn wide(b: &[u8]) -> Option<u64> with Panic {
     if b.is_empty() { return None };
     let n = 0u64;
     for &c in b {
@@ -425,22 +329,6 @@ fn wide(b: &[u8]) -> Option<u64> with Panic {
         n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?
     };
     Some(n)
-}
-
-fn numbers(b: &[u8]) -> Option<Buf<u32>> with Alloc, Panic {
-    let out: Buf<u32> = Buf::new();
-    for w in b.split_str(b" ") { if !w.is_empty() { out.push(number(w)?) } };
-    Some(out)
-}
-
-fn pairs(b: &[u8]) -> Option<Buf<(u32, u32)>> with Alloc, Panic {
-    let out: Buf<(u32, u32)> = Buf::new();
-    for w in b.split_str(b" ") {
-        if w.is_empty() { continue };
-        let (p, q) = w.split_once(b',')?;
-        out.push((number(p)?, number(q)?))
-    };
-    Some(out)
 }
 
 // Reads what the entry of `f` says that it writes, if it has one.

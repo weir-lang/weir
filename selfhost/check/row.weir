@@ -17,7 +17,7 @@ use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
 use ast::{BoundAttr, BoundOptIn, CapArg, Expr, GroundAtom, Kind};
-use check::heads;
+use check::shown::{Shown};
 use check::cx::{Bound, Boxed_, CapId, Code, Cx, LocalId, Source};
 use check::canon::{trait_cap};
 use check::carry;
@@ -40,7 +40,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use table::{List, Span, count, put, rows};
-use check::told::{DeriveTells, Tells, Words};
+use check::told::{DeriveHears, DeriveTells, Hearing, Hears, Tells, Words, heard};
 
 pub enum Unit_: forget copy {
     Fn(FnId),
@@ -105,8 +105,14 @@ impl Tells for By {
         let (what, n) = match *self {
             Param(i) => (b"param ", i),
             Own => (b"own", 0u32),
-            Installed(h, c, outside) => return (h, c, outside).tells(cx),
-            Canonical(e) => return e.tells(cx),
+            Installed(h, c, outside) => {
+                word(b"with ");
+                return (h, c.0, outside).tells(cx)
+            },
+            Canonical(e) => {
+                word(b"canon ");
+                return e.tells(cx)
+            },
             // The node is one of the whole program's, and the local says which.
             Token(_, l) => (b"token ", l.0),
             Frees(l) => (b"free ", l.0),
@@ -115,6 +121,29 @@ impl Tells for By {
         };
         word(what);
         n.tells(cx)
+    }
+}
+
+impl Hears for By {
+    fn hears() -> Option<By> with Hearing, Alloc, Panic {
+        if past(b"param ") { return Some(By::Param(u32::hears()?)) };
+        // To whoever runs the unit one of its own is that, whichever it is.
+        if past(b"with ") {
+            let (n, c, outside) = heard::<(Name, u32, Bool)>()?;
+            return Some(match item_of(n) {
+                Some(Item::Handler(h)) => By::Installed(h, CapId(c), outside),
+                _ => By::Other,
+            })
+        };
+        if past(b"canon ") {
+            return Some(match effect_of(named()?) {
+                Some(e) => By::Canonical(e),
+                None => By::Other,
+            })
+        };
+        let is = if past(b"own") { By::Own } else { By::Other };
+        if is is By::Other && named().is_none() || digits().is_none() { return None };
+        Some(is)
     }
 }
 
@@ -656,6 +685,11 @@ impl Rows {
     // Its effect and bound, where they are known.
     pub fn ty_of_own(&self, k: u32) -> Option<CapTy> with Panic {
         self.owned[k].ty
+    }
+
+    // Those noted so far.
+    pub fn all(&self) -> &[Act] {
+        &self.acts[..]
     }
 
     // The place of the next act.
@@ -1515,17 +1549,19 @@ pub struct Reach: forget copy {
     pub op: Name,
 }
 
-// What `Follow` has of one unit that those which run it read. The ops it performs, the parameters it gives
-// built-ins and those whose backings it enters are not here: its entry says each of them, as std's do of
-// functions whose code no check of a program goes over.
+// What `Follow` has of one unit that those which run it read, but for what the acts that stand for it say
+// (check::heads `says`).
 pub struct Runs {
     endless: Bool,
     pins: Bool,
     clasps: Bool,
     clasped: Buf<u32>,
+    // Those of its parameters whose owners it uses.
+    behind: Buf<u32>,
 }
 
 impl Tells for Runs = DeriveTells;
+impl Hears for Runs = DeriveHears;
 
 // The units followed.
 pub struct Follow {
@@ -1556,6 +1592,8 @@ pub struct Follow {
     fns: Buf<u32>,
     // The same of each whose code is not here (check::heads).
     heads: HashMap<FnId, usize>,
+    // What each of those, and each glue whose code is not here, was found to be where all was judged.
+    shown: HashMap<usize, Shown>,
     // Those of each handler, by its number.
     handlers: Buf<Span<UnitRow>>,
     // The function each type parameter is of, by its number, `u32::MAX` with none.
@@ -1631,7 +1669,7 @@ fn is_foreign(cx: &Cx, a: Act) -> Bool with Panic {
 
 impl Follow {
     pub fn new(cx: &mut Cx) -> Follow with Alloc, Panic {
-        heads::noted(cx);
+        let shown = replace(&mut cx.shown, HashMap::new());
         cx.row.settle();
         let f = Follow {
             units: replace(&mut cx.row.units, Buf::new()),
@@ -1648,6 +1686,7 @@ impl Follow {
             recurs: Buf::new(),
             fns: Buf::new(),
             heads: HashMap::new(),
+            shown,
             handlers: Buf::new(),
             givers: givers(cx),
             glues: HashMap::new(),
@@ -1669,7 +1708,9 @@ impl Follow {
             sticks: HashSet::new(),
         };
         for i in 0..f.units.len() {
-            f.behind.push(Buf::new());
+            f.behind.push(
+                if let Some(s) = f.shown(i) { s.runs.behind.clone() } else { Buf::new() },
+            );
             f.taken.push(Buf::new());
             let u = f.units[i];
             let codes: Buf<(u32, Buf<usize>)> = Buf::new();
@@ -1891,7 +1932,7 @@ impl Follow {
                     if ps.count() <= i { continue };
                     let t = rows(&cx.prog.params, ps)[i].ty;
                     let k = carries(cx, t);
-                    let used = if let Some(v) = self.unit_of(g) {
+                    let used = if let Some(v) = self.known(g) {
                         self.behind[v].contains(&count(i))
                     } else {
                         cx.prog.published(g).is_some_and(|p| {
@@ -2245,6 +2286,7 @@ impl Follow {
             pins: self.pins.contains(u),
             clasps: self.clasps.contains(u),
             clasped,
+            behind: self.behind[u].clone(),
         }
     }
 
@@ -2395,6 +2437,27 @@ impl Follow {
     // asks of this, and who has that of its judgement, or else of its entry, of `unit_of`.
     pub fn code_of(&self, f: FnId) -> Option<usize> {
         self.unit_of(f).or_else(|| self.heads.get(&f).copied())
+    }
+
+    // What unit `u`, whose code is not here, was found to be where all of the program was judged.
+    pub fn shown(&self, u: usize) -> Option<&{self} Shown> {
+        self.shown.get(&u)
+    }
+
+    pub fn shown_of(&self, f: FnId) -> Option<&{self} Shown> {
+        self.shown.get(self.heads.get(&f)?)
+    }
+
+    pub fn all_shown(&self) -> &HashMap<usize, Shown> {
+        &self.shown
+    }
+
+    // The unit of `f` that all is known of: one judged here, or one that was where all of the program was. Its
+    // row of a table of the units' is as its judgement has it.
+    pub fn known(&self, f: FnId) -> Option<usize> {
+        self.unit_of(f).or_else(
+            || self.heads.get(&f).copied().filter(|u| { self.shown.contains_key(u) }),
+        )
     }
 
     // Whether the code of unit `u` is not here.

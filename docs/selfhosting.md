@@ -137,7 +137,7 @@ The seams, for changing one part without the others:
 `weir check`, `build`, `run` and `test` keep what a check read and said, and what each module of an accepted program shows to the others (`tool/verdict.weir`; F-Verdicts in [state-machines.md](state-machines.md)).
 
 - **What it read is as at one of the last 64 checks**: what that one said is said again. An edit undone is answered so. For `selfhost/weir.weir` that is 0.13 G instructions, where a whole check takes 298.
-- **Texts have changed**: the modules that the change may matter to are judged in one run, the others stand by what they were judged to be in the accepted check that differs least. That is 15 to 18 G for most private edits, 11 of them to read the declarations of 780 files, and 14 where the edit is refused for a loan, a move or a type.
+- **Texts have changed**: a part of the program is judged. That is the whole program, in which the modules that the change may matter to are judged now and every other function, private or not, is as it was found to be in the accepted check that differs least. That is 16 to 18 G for most private edits, 11 of them to read the declarations of 780 files, and 15 where the edit is refused.
 - **Anything else**, or something wrong outside the edited modules: the whole program is judged.
 
 Of a body, another module's check may read no more than this (`tool/edited.weir`):
@@ -148,15 +148,24 @@ Of a body, another module's check may read no more than this (`tool/edited.weir`
 4. the value of a `const` that runs it;
 5. whether a clause of it may never end;
 6. which items of std it names;
-7. what its judgement told that of its callers past the lines of its entry: which of its parameters come to hold a borrow of which, what its tasks hold, what it needs. All of it is one type, `Shown` in `check/entries.weir`, and each of its types says itself by `Tells` (`check/told.weir`): a field with none does not compile.
+7. what its judgement told that of its callers past the lines of its entry: which of its parameters come to hold a borrow of which, what its tasks hold, what it needs. All of it is one type, `Shown` in `check/shown.weir`. Each of its types says itself by `Tells` and is read back by `Hears` (`check/told.weir`): a field with none does not compile.
 
-Code that is not in the run, a function or drop glue of a module that is not judged, is asked of like any other. `check/heads.weir` makes a unit of it whose acts are what it was found to do: the ops it performs, what it lends an op, what it runs as cleanup. The bounds of its header are taken apart by the one function that does so for a callee judged here (`asks_of` in `check/supply.weir`). An entry read off an `.iface`, as `weir check --lib` reads the other modules', names the ops that may abort alone: of any capability it takes besides, some op is taken to be performed.
+**A part leaves nothing out.** Those seven say which modules to judge, not what the others are known by. Each function that is not judged, a private one or a copy made for a row too, and each `drop`, is a unit like any other:
+
+- its acts are what it was found to do: the ops it performs, what it lends an op, what it runs as cleanup (`check/heads.weir`);
+- all of its `Shown` is put in the tables where the judgement of its body would have put it, so who reads one of these does not know the two apart;
+- the clauses and the `finally` of a handler are judged by their bodies, over functions that are known so. What they are at fault for is told, for it hangs on who installs them. An `impl` is used by its trait alone, which its own module holds it to, and has the lines of its entry;
+- one of which nothing is kept is judged with its module, or, where it is std's, the whole program is. Nothing is ever taken for doing nothing.
+
+No `.iface` is read for any of it. `weir check --lib` alone has the other modules' code by their entries, which name the ops that may abort and no other: of any capability that one takes besides, some op is taken to be performed.
+
+**How that is held.** After each whole check, `WEIR_CHECK_CACHE=verify` judges the program again with every unit remembered: with none of its modules judged but the entry, and, of a program of up to 8, with each in its turn; of a refused one those at fault are judged with them. It halts unless the faults are the whole's, unless what the judged modules publish is, and unless each remembered unit is told again as it was told (`recalled` in `tool/verdict.weir`, `retold` in `check/entries.weir`). A table of the checker's that remembered units are not put in fails there.
 
 The kinds of line that an entry has are the variants of `Line` in `check/lines.weir`. Who files a function's and who files a handler's (`check/entry.weir`, `check/installs.weir`) answers each, so a new one does not compile until both do. Nearly every line says what may go wrong at a call, so the more lines the more is refused. These allow something instead, and are worked out from the body each time it is judged: `clauses resume admitting …` and `finally resumes admitting {S}`, `destroyers of T hold only …`, and in a header a declared limit, envelope, `terminal` or `portable`, and what a `const` is known to be. Functions of several modules that call each other in a circle are judged together, from nothing, when the code of one changes.
 
 So an edit of a private body is judged with its own module, unless 3 or 4 reach it. A signature, a type or an import matters to those that use the file.
 
-`WEIR_CHECK_CACHE=0` keeps and reads nothing. `WEIR_CHECK_CACHE=verify` judges the whole program beside each reuse and halts where they differ; a change to `check/` or `elab/` that makes one module's judgement ask something new of another has to come with it in `tool/exposed.weir` or `tool/edited.weir`, and that is how it is found.
+`WEIR_CHECK_CACHE=0` keeps and reads nothing. `WEIR_CHECK_CACHE=verify` also judges the whole program beside each reuse and halts where they differ. A change to `check/` or `elab/` that makes one unit's judgement ask something new of another has to put that in `Shown`, with where it is read from (`Follow::shown`); one that asks something new of a module's text has to come with it in `tool/exposed.weir` or `tool/edited.weir`.
 
 ## How each part is judged
 
