@@ -5054,6 +5054,8 @@ A closure literal's body is shared by every check of the literal in its unit, fo
 
 A function's and a clause's `&mut` parameters are judged at every exit by one check: what they reach borrows only the unit's outer set, holds no loan a write in the unit ended, and no loan of the referent itself.
 
+**A-escape-read-out-of-a-type-parameter** ✅ R-Store clause 19: a generic function hands back the `T` its parameter pointed to, no borrow of that storage: the caller writes it, and uses what it got
+
 **R-escape-op-lends-into-a-type-parameter** ❌ R-Escape: a generic function stores its own `&Int` where an op lends a part of a `T`, and gives the `T` back: its summary says the result may borrow that argument, which no value handed as a `T` brought (decision 16978)
 
 **R-escape-op-lends-through-a-mutex-parameter** ❌ R-Escape: an op puts in the mutex it is handed an `&mut` its handler holds, so what the code then stores through the payload lies in what the capability lends, as through an out-parameter (R-Store clause 15; decision 16979)
