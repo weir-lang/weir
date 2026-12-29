@@ -5589,13 +5589,30 @@ impl<'p> Checker<'p> {
             self.instantiate(ctx, &what, tps, (f.caps, &got), destroys, span);
         let pool_glue = std::mem::take(ctx.pool_glue.get_mut());
         // Arguments are typed first; R-Home then fixes the ambient region of this call.
-        let (pts, ret_sub) = {
+        let named = facts::seen_tparams(&self.idx, &f);
+        // Whether behind a parameter declared as a borrow lies a value of a type parameter that
+        // code typed at the instantiation sees (`seen_tparams`) and that here leads to a mutex
+        // whose payload holds an `&mut`: that code may lock it and write through that, which the
+        // callee, lending a mere `&T`, cannot say (R-Footprint clause 5).
+        let (pts, ret_sub, hides) = {
             let sub = SubstIndex::new(&sub);
             let pts: Vec<Ty> = f.params.iter().map(|p| p.ty.subst_indexed(&sub)).collect();
-            (pts, f.ret.subst_indexed(&sub))
+            let hides: Vec<bool> = (f.params.iter())
+                .map(|p| {
+                    let mut seen = Vec::new();
+                    if matches!(p.ty, Ty::Borrow(..)) {
+                        super::tywalk::ty_params(&p.ty, &mut seen);
+                        seen.retain(|t| named.contains(t));
+                    }
+                    (seen.into_iter()).any(|t| {
+                        let given = Ty::Param(t).subst_indexed(&sub);
+                        self.locks_mut(&Ty::Borrow(Mutability::Shared, Box::new(given), None))
+                    })
+                })
+                .collect();
+            (pts, f.ret.subst_indexed(&sub), hides)
         };
         let cn: Vec<usize> = got.iter().filter_map(|c| c.node).collect();
-        let named = facts::seen_tparams(&self.idx, &f);
         // What the callee writes through each argument (R-Footprint): a parameter its summary
         // leaves out writes nothing, but one declared at a type parameter that code typed at
         // the instantiation sees (`seen_tparams`) is handed to that code, which may write
@@ -5612,6 +5629,7 @@ impl<'p> Checker<'p> {
             .collect();
         let foots: Vec<&Footprint> = (0..pts.len())
             .map(|i| match summary.writes.get(&i) {
+                _ if hides[i] => &Footprint::All,
                 Some(w) => w,
                 None if !back[i] && unseen(i) => Footprint::NONE,
                 None => &Footprint::All,
@@ -5626,15 +5644,18 @@ impl<'p> Checker<'p> {
             })
         };
         let loan_foots: Vec<&Footprint> = (0..pts.len())
-            .map(|i| match !summary.writes.contains_key(&i) && locks(i) {
-                true => Footprint::NONE,
-                false => foots[i],
-            })
+            .map(
+                |i| match !hides[i] && !summary.writes.contains_key(&i) && locks(i) {
+                    true => Footprint::NONE,
+                    false => foots[i],
+                },
+            )
             .collect();
         // One declared as a shared borrow it only reads, but where its type lets it write unsaid.
         let reads: Vec<bool> = (0..pts.len())
             .map(|i| {
-                !summary.writes.contains_key(&i)
+                !hides[i]
+                    && !summary.writes.contains_key(&i)
                     && (f.params.get(i)).is_some_and(|p| {
                         matches!(p.ty, Ty::Borrow(Mutability::Shared, ..))
                             && (unseen(i) || !self.idx.writes_untold(&p.ty))

@@ -1,0 +1,44 @@
+# A generic function's entry cannot say that a trait method, run on the type its caller gives, locks a mutex that
+# type hides and writes through the `&mut` in it: the caller asks the type it gives (R-Footprint clause 13, decision
+# 17073), in another module too, where a value that hides none keeps the borrow.
+-- file lib.weir
+pub trait Do { fn go(&self) with Lock; }
+pub fn twice<T: Do>(x: &mut T) with Lock { once(x); once(x) }
+fn once<T: Do>(x: &mut T) with Lock { x.go() }
+-- file hides.weir
+use lib::{Do, twice};
+struct S { w: &mut Int }
+struct V { m: &Mutex<&mut S>, k: Int }
+impl Do for V { fn go(&self) with Lock { self.m.with_lock(|t| { *t.w = 9 }) } }
+fn main() -> Int with Lock {
+    let x = 1;
+    let s = S { w: &mut x };
+    let m = mutex(&mut s);
+    let v = V { m: &m, k: 0 };
+    let p = &*s.w;
+    twice(&mut v);
+    *p
+}
+-- file plain.weir
+use lib::{Do, twice};
+struct V { m: Mutex<Int>, k: Int }
+impl Do for V { fn go(&self) with Lock { self.m.with_lock(|t| { *t = 9 }) } }
+fn main() -> Int with Lock {
+    let v = V { m: mutex(1), k: 4 };
+    let p = &v.k;
+    twice(&mut v);
+    *p
+}
+-- file weir.pkg
+package hides
+-- run weir interface --bless --lib lib.weir
+-- out
+wrote lib.iface
+-- run weir check --format short plain.weir
+-- out
+ok
+-- run weir check --format short hides.weir
+-- exit 1
+-- err
+hides.weir:11:6: error[R-Loan]: `p` holds the shared loan `&*s.w`, ended by the call of `twice`, which writes through argument 1: while a borrow is live, nothing else borrows its place `&mut` or writes it
+«...»

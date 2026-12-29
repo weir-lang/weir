@@ -346,6 +346,44 @@ pub(super) enum LoanAt {
 }
 
 impl Loan {
+    /// The loan without what it says of the nodes from `n0` on, which a loop pass made: what the
+    /// pass's undo leaves, and what the loop compares to be stable. Places that come to be the
+    /// same are one, or each pass would add to them.
+    pub(super) fn cut(mut self, n0: usize) -> Loan {
+        let Loan {
+            base,
+            behind,
+            via,
+            past,
+            may,
+            below,
+            excl: _,
+            path: _,
+            what: _,
+            span: _,
+            lent: _,
+            holder: _,
+            repoint: _,
+            recv: _,
+        } = &mut self;
+        for nodes in [base, behind, via] {
+            nodes.retain(|&x| x < n0);
+        }
+        may.retain(|&(g, by), _| g < n0 && by < n0);
+        for s in may.values_mut().chain(past.iter_mut()) {
+            s.base.retain(|&x| x < n0);
+        }
+        let mut kept: Vec<Spot> = Vec::with_capacity(past.len());
+        for s in std::mem::take(past) {
+            if !s.base.is_empty() && !kept.contains(&s) {
+                kept.push(s);
+            }
+        }
+        *past = kept;
+        below.retain(|b| b.of < n0);
+        self
+    }
+
     /// The borrows a place below that of this loan, `l`, lies below: `l`'s holder among them
     /// where the loan lends a place no path names, and no pointer on the way may hold another.
     pub(super) fn under(&self, l: usize) -> Vec<Below> {

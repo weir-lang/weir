@@ -465,6 +465,7 @@ holes! { |o, d|
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
     lent_past_name 30 [Loan] (o);
+    hidden_lock 30 [Loan] (o);
     value_comes_out 30 [Loan] (o);
     glue_refill_loop 30 [ExplicitDrop] (o);
     delta_state_cap 30 [Loan] (o);
@@ -17722,6 +17723,89 @@ impl<S: Source> Gen<S> {
             "fn {name}() -> Int {{ let c = 3; let b = {s} {{ r: &mut c, n: 0 }}; let p = &*b.r; {f}(&mut b); *p }}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17073 (R-Footprint clause 13): a generic function lends a value of its type
+    /// parameter, shared, to a trait's op, an op or a callback that knows the type and locks the
+    /// mutex it hides, past a shared borrow the caller keeps of what the payload's `&mut` points
+    /// to: straight, in a closure, through a name, or handed on: R-Loan; unchecked,
+    /// frozen-referent. The twin, one draw in three, has a mutex of an `Int`: accepted, quiet.
+    fn hidden_lock(&mut self, out: &mut Vec<String>) {
+        let Some(lk) = self.root_cap(CapK::Lock) else {
+            return;
+        };
+        let [s, v, e, h, f, g, name] =
+            ["HlS", "HlV", "HlE", "HlH", "hl_f", "hl_g", "hidden_lock"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let (pay, does) = match twin {
+            true => ("Int".to_string(), "*t = 22"),
+            false => (format!("&mut {s}"), "*(**t).w = 22"),
+        };
+        let locks = format!("l.with_lock((*v).m, |t: &mut {pay}| -> Unit {{ {does} }})");
+        self.items
+            .push(format!("struct {s}: forget {{ w: &mut Int, n: Int }}"));
+        self.items
+            .push(format!("struct {v}: forget {{ m: &Mutex[{pay}], k: Int }}"));
+        // How the function has code that knows the type: its parameters, what it does with `x`,
+        // what it is given.
+        let (tps, caps, more, does, given) = match self.rng.below(3) {
+            0 => {
+                self.items
+                    .push(format!("effect {e}<T> {{ tail op go(v: &T) -> Unit; }}"));
+                self.items.push(format!(
+                    "handler {h}[l: Lock]() for {e}<{v}> {{ tail go(v: &{v}) {{ {locks} }} }}"
+                ));
+                ("<T>", format!("[o: {e}<T>]"), "", "o.go(&*x)", "[o]")
+            }
+            1 => {
+                self.items.push(format!(
+                    "effect {e}<T> {{ tail op go(v: &T) -> Unit row {{Lock}}; }}"
+                ));
+                self.items.push(format!(
+                    "handler {h}[l: Lock]() for {e}<{v}> {{ tail go(v: &{v}) {{ {locks} }} }}"
+                ));
+                self.items.push(format!("canon {e}<{v}> = {h};"));
+                let does = "with o = canon E<T>[l] { o.go(&*x) }";
+                ("<T: canon(E)>", "[l: Lock]".to_string(), "", does, "[l]")
+            }
+            _ => ("<T>", String::new(), ", c: fn(&T) -> Unit", "c(&*x)", ""),
+        };
+        let (tps, does) = (
+            tps.replace("canon(E)", &format!("canon({e})")),
+            does.replace("canon E<T>", &format!("canon {e}<T>")),
+        );
+        let arg = if more.is_empty() { "" } else { ", c" };
+        let body = match self.rng.below(3) {
+            0 => does,
+            1 => format!("let q = x; {}", does.replace("&*x", "&*q")),
+            _ => format!("let q = || -> Unit {{ {does} }}; q()"),
+        };
+        self.items.push(format!(
+            "fn {f}{tps}{caps}(x: &mut T{more}) -> Unit {{ {body} }}"
+        ));
+        let to = match self.rng.below(2) {
+            0 => f,
+            _ => {
+                self.items.push(format!(
+                    "fn {g}{tps}{caps}(x: &mut T{more}) -> Unit {{ {f}<T>{given}(x{arg}) }}"
+                ));
+                g
+            }
+        };
+        let call = match more.is_empty() {
+            true => format!("{to}<{v}>{given}(&mut a)"),
+            false => format!("{to}<{v}>(&mut a, |v: &{v}| -> Unit {{ {locks} }})"),
+        };
+        let call = match given {
+            "[o]" => format!("with o = {h}[l]() {{ {call} }}"),
+            _ => call,
+        };
+        let held = if twin { "5" } else { "&mut b" };
+        self.items.push(format!(
+            "fn {name}[l: Lock]() -> Int {{ let c = 3; let b = {s} {{ w: &mut c, n: 0 }}; let m = mutex<{pay}>({held}); let a = {v} {{ m: &m, k: 0 }}; let p = &*b.w; {call}; let r = *p; destroy m; r }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
