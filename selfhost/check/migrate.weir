@@ -15,7 +15,7 @@ use check::decl::{FnId, HandlerId, Op};
 use check::entry_moves;
 use check::frames;
 use check::moves::{Arg, Hold, Keeper, Moves, Point, Runs, Taken, Whose, answers_pinned, is_answer};
-use check::nature::{Nature};
+use check::nature::{NATURES, Nature};
 use check::origin;
 use check::portable;
 use check::portable::{Stays};
@@ -32,7 +32,8 @@ use check::types::{Inst, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use table::{Span, rows};
-use check::told::{DeriveTells, Tells};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
+use std::clone::{Clone, DeriveClone};
 
 // What moves the frames of a unit, as its callers see it.
 pub enum Mover: forget copy {
@@ -47,7 +48,10 @@ pub enum Mover: forget copy {
 
 impl Eq for Mover = DeriveEq;
 impl Tells for Mover = DeriveTells;
+impl Hears for Mover = DeriveHears;
 impl Tells for Sum = DeriveTells;
+impl Hears for Sum = DeriveHears;
+impl Clone for Sum = DeriveClone;
 
 pub struct Sum {
     pub movers: Buf<Mover>,
@@ -84,7 +88,9 @@ pub enum Cuts: forget copy {
 impl Eq for Cuts = DeriveEq;
 impl Eq for Cut = DeriveEq;
 impl Tells for Cuts = DeriveTells;
+impl Hears for Cuts = DeriveHears;
 impl Tells for Cut = DeriveTells;
+impl Hears for Cut = DeriveHears;
 
 // In place of a parameter's, in `Sum::whys`: what the fields of the unit's handler borrow.
 pub const FIELDS: u32 = 0xffff_ffff;
@@ -124,6 +130,7 @@ pub enum Cause: forget copy {
 
 impl Eq for Cause = DeriveEq;
 impl Tells for Cause = DeriveTells;
+impl Hears for Cause = DeriveHears;
 
 // What is held at a point as something there moves the task.
 struct Kept: forget copy {
@@ -152,10 +159,14 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
 ) with Checking {
     let sums: Buf<Sum> = Buf::new();
     let count = f.units.len();
-    for _ in 0..count { sums.push(Sum::new()) };
+    for u in 0..count {
+        sums.push(if let Some(s) = f.shown(u) { s.moves.clone() } else { Sum::new() })
+    };
     for i in 0..cx.prog.fns.len() {
         let at = usize::from(cx.prog.fns[i].entry ?? continue);
-        let one = entry_moves::moves(cx, FnId(origin::number(i)));
+        let g = FnId(origin::number(i));
+        if f.known(g).is_some() { continue };
+        let one = entry_moves::moves(cx, g);
         while sums.len() <= count + at { sums.push(Sum::new()) };
         if let Some(o) = sums.as_mut_slice().get_mut(count + at) { *o = one }
     };
@@ -180,7 +191,7 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
         j.answers(cx, u);
         j.moves(cx, u)
     };
-    let sent = j.sent();
+    let sent = j.sent(cx);
     for u in 0..count {
         for i in 0..j.m.points[u].len() {
             let p = j.m.points[u][i];
@@ -272,6 +283,16 @@ fn takes_portable(cx: &Cx, g: FnId, i: u32) -> Bool with Panic {
     let t = cap_at(cx, cx.prog.fun(g).caps, i) ?? return false;
     let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
     attrs.iter().any(|x| *x is BoundAttr::Portable)
+}
+
+// Whether the code of `g`, which is not here, is said to ask that of it (check::entry).
+fn asks_portable(cx: &Cx, g: FnId, i: u32) -> Bool with Panic {
+    let p = cx.prog.published(g) ?? return false;
+    if 64 <= i { return false };
+    for &(n, _) in &NATURES, &on in &p.asks {
+        if n is Nature::Portable { return on >> i & 1 == 1 }
+    };
+    false
 }
 
 impl Kept {
@@ -894,8 +915,15 @@ impl Judge {
 
     // The capability parameters whose tokens the unit, or one that it gives them to, has go to another
     // thread, by unit.
-    fn sent(&self) -> HashSet<(usize, u32)> with Alloc, Panic {
+    fn sent(&self, cx: &Cx) -> HashSet<(usize, u32)> with Alloc, Panic {
         let out: HashSet<(usize, u32)> = HashSet::new();
+        for (&u, s) in self.f.all_shown().iter() {
+            for n in &s.needs {
+                if n.is == What::Is(Nature::Portable) {
+                    out.insert((u, n.of));
+                }
+            }
+        };
         for &(u, n) in &self.needs {
             if n.is == What::Is(Nature::Portable) {
                 out.insert((u, n.of));
@@ -907,10 +935,14 @@ impl Judge {
             for u in 0..self.m.points.len() {
                 for p in &self.m.points[u] {
                     let Runs::Fn(g, caps) = p.runs else { continue };
-                    let v = self.f.unit_of(g) ?? continue;
+                    let v = self.f.known(g);
                     for b in rows(&self.m.by, caps), i in 0u32.. {
                         let By::Param(j) = b else { continue };
-                        if out.contains(&(v, i)) { more |= out.insert((u, *j)) }
+                        let goes = match v {
+                            Some(v) => out.contains(&(v, i)),
+                            None => takes_portable(cx, g, i) || asks_portable(cx, g, i),
+                        };
+                        if goes { more |= out.insert((u, *j)) }
                     }
                 }
             }
@@ -923,11 +955,15 @@ impl Judge {
         Checking,
     {
         let Runs::Fn(g, _) = p.runs else { return };
-        let v = self.f.unit_of(g);
+        let v = self.f.known(g);
         let told: Buf<u32> = Buf::new();
         for &(i, is, w) in rows(&self.m.lent, p.lent) {
             if is != Hold::Stays { continue };
-            let goes = takes_portable(cx, g, i) || v.is_some_and(|v| sent.contains(&(v, i)));
+            let goes = takes_portable(cx, g, i)
+                || match v {
+                    Some(v) => sent.contains(&(v, i)),
+                    None => asks_portable(cx, g, i),
+                };
             if !goes || told.contains(&i) { continue };
             told.push(i);
             tells(Rule::Bound, p.line, || say_move::borrows(cx, &self.f, u, p, i, w))
@@ -1503,6 +1539,16 @@ impl Judge {
 
     // The `strict` handlers that the unit installs which may move the frames at `p`.
     fn roots(&self, cx: &Cx, u: usize, p: Point) -> Buf<CapId> with Alloc, Panic {
+        let out = self.itself(cx, u, p);
+        // What a `finally` in that body resumes is in it too, so what each of its points does itself is all:
+        // to follow those again would double with each `with` inside another.
+        let (again, of) = self.reran(u, p);
+        for &q in &again { for &c in &self.itself(cx, u, q) { if c.0 < of { out.push(c) } } };
+        out
+    }
+
+    // The same, but for what a `finally` that runs there resumes.
+    fn itself(&self, cx: &Cx, u: usize, p: Point) -> Buf<CapId> with Alloc, Panic {
         let used = self.used(cx, u, p);
         let out: Buf<CapId> = Buf::new();
         let seen: Buf<By> = Buf::new();
@@ -1513,8 +1559,6 @@ impl Judge {
                 if from <= q.row && q.row < to { out.extend_from_slice(&self.roots(cx, u, q)) }
             }
         };
-        let (again, of) = self.reran(u, p);
-        for &q in &again { for &c in &self.roots(cx, u, q) { if c.0 < of { out.push(c) } } };
         out
     }
 
@@ -1845,7 +1889,7 @@ impl Judge {
         match p.runs {
             Runs::Fn(g, caps) => {
                 let entry = cx.prog.fun(g).entry.map(|e| self.f.units.len() + usize::from(e));
-                if let Some(v) = self.f.unit_of(g).or(entry) {
+                if let Some(v) = self.f.known(g).or(entry) {
                     out.push((v, Buf::from_slice(rows(&self.m.by, caps)), Buf::new()))
                 }
             },

@@ -1,0 +1,123 @@
+# Judged whole, the program is judged again with none of its modules but the entry, and with each other one: every unit that is not judged is as it was found to be, private ones, clauses, glue and all, and what is wrong is what the whole finds.
+-- file weir.pkg
+package pk
+-- file a.weir
+use std::sched::{slot_done};
+use std::sched::{slot_drop};
+use std::sched::{slot_next};
+use std::sched::{slot_push_ready};
+use std::sched::{slot_take};
+use std::sched::{task};
+use b::{Exec};
+use b::{B};
+
+pub effect Clk {
+    fn tick();
+}
+
+pub handler Seq(s: Slots<Unit, once>): shared cross for Exec {
+    fn spawn(f: fn()) {
+        slot_push_ready(self.s, task(f))
+    }
+    finally {
+        loop {
+            if slot_next(self.s) {
+                let k = slot_take(self.s);
+                resume k(());
+                slot_done(self.s)
+            } else {
+                break
+            }
+        }
+        slot_drop(self.s)
+    }
+}
+
+pub fn start(l: &B) with Exec cross inside(l) {
+    spawn(|| {
+        let v = l.v;
+        event("read")
+    })
+}
+-- file b.weir
+
+
+pub effect Exec {
+    fn spawn(f: held fn());
+}
+
+pub struct B { 
+    pub v: Int,
+}
+-- file c.weir
+use a::{Clk};
+
+pub handler Ticker: shared for Clk {
+    fn tick() {
+        event("tick")
+    }
+}
+-- file main.weir
+use a::{Seq};
+use b::{B};
+use a::{start};
+
+fn main() -> Int with Alloc {
+    let b = B { v: 5 };
+    with Seq(slots()) {
+        start(&b);
+    };
+    b.v
+}
+-- run weir interface --bless main.weir
+-- out
+wrote a.iface
+-- err
+warning[S-UnusedVar]: unused variable `v`; if that is meant, write `_v`
+  --> a.weir:34:13
+   |
+34 |         let v = l.v;
+   |             ^
+help: write `_v`
+   |
+34 |         let _v = l.v;
+   |             +
+
+-- run WEIR_CHECK_CACHE=verify XDG_CACHE_HOME=«dir»/cache weir check --format short main.weir
+-- out
+ok
+-- err
+recalled as the whole:
+recalled as the whole: «dir»/main.weir
+recalled as the whole: «dir»/a.weir
+recalled as the whole: «dir»/b.weir
+a.weir:34:13: warning[S-UnusedVar]: unused variable `v`; if that is meant, write `_v`
+a.weir:34:13: help: write `_v`
+-- file main.weir
+use a::{Seq};
+use b::{B};
+use a::{start};
+
+fn main() -> Int with Alloc {
+    let b = B { v: 5 };
+    with Seq(slots()) {
+        start(&b);
+        b.v = 7
+    };
+    b.v
+}
+-- run WEIR_CHECK_CACHE=verify XDG_CACHE_HOME=«dir»/cache weir check --format short main.weir
+-- exit 1
+-- err
+refused, for of 1 modules
+recalled as the whole: «dir»/main.weir
+recalled as the whole: «dir»/main.weir «dir»/a.weir
+recalled as the whole: «dir»/main.weir «dir»/b.weir
+the part is refused, as the whole is
+main.weir:9:9: error[R-Spawn]: this writes, via `b`, what a cross-thread child captures
+main.weir:8:9: note: held from here until the `with` that runs it ends
+main.weir:10:5: error[R-Loan]: `<held task>` holds the shared loan `&b`, ended by the write to `b.v`: while a borrow is live, nothing else borrows its place `&mut` or writes it
+main.weir:8:15: note: the loan is taken here
+main.weir:9:9: note: and ended here
+a.weir:34:13: warning[S-UnusedVar]: unused variable `v`; if that is meant, write `_v`
+a.weir:34:13: help: write `_v`

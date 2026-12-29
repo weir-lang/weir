@@ -9,7 +9,7 @@ use std::string::{String};
 use ast;
 use ast::{Use};
 use many::{Many};
-use elab::core::{BlockId, FnId};
+use elab::core::{BlockId};
 use elab::cx::{Cx};
 use elab::drops::{all};
 use elab::emit::{emit};
@@ -274,15 +274,37 @@ pub fn closes(cx: &mut Cx, i: Item) with Panic {
     }
 }
 
-// The entries of the functions of `r` left without a body, each read off its module's `.iface`.
+// The entries of the functions, the handlers and the drop glue of `r` left without a body, each read off its module's
+// `.iface`.
 pub fn published(cx: &Cx, r: &Reached) -> Buf<Entry> with Alloc, Panic, Source {
-    let by_file: HashMap<u32, Buf<FnId>> = HashMap::new();
+    let by_file: HashMap<u32, Buf<Item>> = HashMap::new();
     for &i in &r.items {
-        let Item::Fn(g) = i else { continue };
         if cx.prog.is_lost(i) { continue };
-        let f = cx.prog.fn_of(g);
-        if f.body.is_some() || f.linkage.is_some() { continue };
-        by_file.get_or_insert_with(f.file.0, || Buf::new()).push(g)
+        let file = match i {
+            Item::Fn(g) => {
+                let f = cx.prog.fn_of(g);
+                if f.body.is_some() || f.linkage.is_some() { continue };
+                f.file
+            },
+            Item::Handler(h) => {
+                let h = cx.prog.handler(h);
+                let cs = &cx.prog.clauses[usize::from(h.clauses.at)..usize::from(
+                    h.clauses.at + h.clauses.len,
+                )];
+                if !(h.from is HandlerText::Impl(_)) || cs.iter().any(|c| c.body.is_some()) {
+                    continue
+                };
+                h.file
+            },
+            Item::Data(d) => {
+                let d = cx.prog.data(d);
+                // Its body may be read, and is judged with its own module alone.
+                if d.drop.is_none() { continue };
+                d.file
+            },
+            _ => continue,
+        };
+        by_file.get_or_insert_with(file.0, || Buf::new()).push(i)
     };
     let out: Buf<Entry> = Buf::new();
     for (&f, fns) in &by_file {
@@ -299,19 +321,34 @@ pub fn published(cx: &Cx, r: &Reached) -> Buf<Entry> with Alloc, Panic, Source {
         let before = out.len();
         if read(&path, &mut text) { entries(cx, &text, fns, !std, &mut out) };
         if std { continue };
-        for &g in fns {
-            let f = cx.prog.fn_of(g);
-            let name = cx.names.text(f.core);
-            if !f.public || out[before..].iter().any(|e| e.name.as_bytes() == name) { continue };
-            out.push(Entry::bare(name, Unpublished))
+        for &i in fns {
+            let name = core_of(cx, i);
+            if out[before..].iter().any(|e| e.name.as_bytes() == name) { continue };
+            match i {
+                Item::Fn(g) => if cx.prog.fn_of(g).public {
+                    out.push(Entry::bare(name, Unpublished))
+                },
+                // One that is not `pub` has none there.
+                _ => out.push(Entry::bare(name, Published)),
+            }
         }
     };
     out
 }
 
+// What Core W calls `i`, a function, a handler or a struct with glue.
+fn core_of(cx: &Cx, i: Item) -> &{cx} [u8] with Panic {
+    match i {
+        Item::Fn(g) => cx.names.text(cx.prog.fn_of(g).core),
+        Item::Handler(h) => cx.names.text(cx.prog.handler(h).core),
+        Item::Data(d) => cx.names.text(cx.prog.data(d).core),
+        _ => b"",
+    }
+}
+
 // Adds the entries that `text` has of `fns`, each with its header where it is `held` to it: of a
 // function copied for a row (elab::rows), that of the one it was copied from.
-fn entries(cx: &Cx, text: &[u8], fns: &Buf<FnId>, held: Bool, out: &mut Buf<Entry>) with
+fn entries(cx: &Cx, text: &[u8], fns: &Buf<Item>, held: Bool, out: &mut Buf<Entry>) with
     Alloc,
     Panic,
 {
@@ -327,10 +364,10 @@ fn entries(cx: &Cx, text: &[u8], fns: &Buf<FnId>, held: Bool, out: &mut Buf<Entr
         from = out.len();
         let name = declared(line) ?? continue;
         for &g in fns {
-            let n = cx.names.text(cx.prog.fn_of(g).core);
+            let n = core_of(cx, g);
             if n != name && copied(n) != Some(name) { continue };
             let e = Entry::bare(n, Published);
-            if held && n == name { e.header.extend_from_slice(line) };
+            if held && n == name && g is Item::Fn(_) { e.header.extend_from_slice(line) };
             out.push(e)
         }
     }
@@ -341,8 +378,11 @@ fn copied(name: &[u8]) -> Option<&[u8]> with Panic {
     Some(&name[..std::bytes::find(name, b"__row_")?])
 }
 
-// The name of the function whose header `line` is.
+// The name of what `line` is the header of.
 fn declared(line: &[u8]) -> Option<&[u8]> {
+    for sort in [b"handler ", b"drop "] {
+        if let Some(l) = line.strip_prefix(sort) { return Some(first_word(l)) }
+    };
     let l = line.strip_prefix(b"pub ")?;
     let l = l.strip_prefix(b"const ") ?? l;
     let l = (l.strip_prefix(b"unsafe ") ?? l).strip_prefix(b"fn ")?;

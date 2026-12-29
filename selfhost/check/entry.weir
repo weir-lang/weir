@@ -2,15 +2,17 @@
 // caller is judged against these (docs/core.md R-Interface): a function with an entry has no body
 // here, and none of its code is followed.
 //
-// A line this does not read is one no rule judged here asks for; `Prog::lines` has them all.
+// `Prog::lines` has them all, for those that others read.
 use std::buf::{Buf};
 use check::cx::{Cx};
 use check::decl::{CapParam, Fn, Param, Published, TParam};
 use check::entry_copy::{copied};
 use check::footprint::{Write};
+use check::lines::{kind};
 use check::gets;
 use check::nature::{NATURES};
 use check::puts;
+use check::shown::{is_known};
 use check::slots;
 use check::types::{ParamId};
 use elab::name::{Name};
@@ -39,46 +41,81 @@ pub fn publish(cx: &mut Cx, f: Fn, lines: &[u8]) -> Fn with Alloc, Panic {
     let (enters, halts): (u64, u64) = (0, 0);
     let asks = [0u64; 8];
     for l in lines.lines() {
-        if l == b"may diverge" {
-            diverges = true
-        } else if let Some(l) = l.strip_prefix(b"bound ") {
-            let (c, l) = l.split_once_str(b": ") ?? continue;
-            let i = cap(cx, f.caps, c).filter(|i| *i < 64) ?? continue;
-            // One that names other ops too was written so.
-            if l.split_once_str(b" { panic: terminal }").is_some() { halts |= 1 << i };
-            // Its attributes follow its type, and may a row.
-            for w in l.split_str(b" ") {
-                if w == b"row" { break };
-                for (_, word) in &NATURES, k in 0usize.. { if w == *word { asks[k] |= 1 << i } }
-            }
-        } else if let Some(l) = l.strip_prefix(b"writes through ") {
-            footprint(cx, f.params, l, &mut writes)
-        } else if let Some(l) = l.strip_prefix(b"aborts: ") {
-            for a in l.split_str(b", ") { if let Some(a) = op(cx, f, a) { aborts.push(a) } }
-        } else if let Some(l) = l.strip_prefix(b"pauses: ") {
-            for a in l.split_str(b", ") { if let Some(a) = op(cx, f, a) { pauses.push(a) } }
-        } else if let Some(l) = l.strip_prefix(b"enters the backing of ") {
-            for p in l.split_str(b", ") {
+        // What a part of a program is told besides is no line of an entry's (check::shown).
+        let (k, l) = kind(l) ?? continue;
+        match k {
+            Diverges => diverges = true,
+            Bound => {
+                let (c, l) = l.split_once_str(b": ") ?? continue;
+                let i = cap(cx, f.caps, c).filter(|i| *i < 64) ?? continue;
+                // One that names other ops too was written so.
+                if l.split_once_str(b" { panic: terminal }").is_some() { halts |= 1 << i };
+                // Its attributes follow its type, and may a row.
+                for w in l.split_str(b" ") {
+                    if w == b"row" { break };
+                    for (_, word) in &NATURES, k in 0usize.. { if w == *word { asks[k] |= 1 << i } }
+                }
+            },
+            WritesThrough => footprint(cx, f.params, l, &mut writes),
+            Aborts => for a in l.split_str(b", ") {
+                if let Some(a) = op(cx, f, a) { aborts.push(a) }
+            },
+            Pauses => for a in l.split_str(b", ") {
+                if let Some(a) = op(cx, f, a) { pauses.push(a) }
+            },
+            Enters => for p in l.split_str(b", ") {
                 if let Some(i) = param(cx, f.params, p) && i < 64 { enters |= 1 << i }
-            }
-        } else if l.starts_with(STORES_IN) {
+            },
+            Stores => slots::publish(cx, f, l),
             // Read where a call asks (check::feet).
-        } else if let Some(l) = l.strip_prefix(b"stores ") {
-            slots::publish(cx, f, l)
-        } else if let Some(l) = l.strip_prefix(b"reads regions ") {
-            gets::publish(cx, f, l)
-        } else if let Some(l) = l.strip_prefix(b"writes regions ") {
-            puts::publish(cx, f, l)
-        } else if let Some(l) = l.strip_prefix(b"destroys values of ") {
-            for t in l.split_str(b", ") { destroys(cx, f.tparams, t) }
+            StoresIn | HoldsBorrow => (),
+            ReadsRegions => gets::publish(cx, f, l),
+            WritesRegions => puts::publish(cx, f, l),
+            Destroys => for t in l.split_str(b", ") { destroys(cx, f.tparams, t) },
+            // check::summary reads both, by the text that `Prog::lines` has.
+            Schedules | HoldsLoan => (),
+            // check::entry_moves.
+            HoldsToken | HoldsFrame | Holds | CarriesAbort => (),
+            // check::published, check::backings and check::summary.
+            Loan | Receiver => (),
+            // Each of these has what it reads of one: check::envelope, check::published, check::tasked,
+            // check::entry_moves, check::puts, check::summary and check::backings.
+            Callback => (),
+            Cleans => (),
+            // What a result may borrow is in the signature (R-Escape clause 2).
+            ResultBorrows => (),
+            // Neither has a capability that a caller supplies: the root's audit reads the `.iface`.
+            Ambient | Foreign | Residual => (),
+            // No function's.
+            HoldsFields
+            | Destroyers
+            | Clause
+            | Clauses
+            | Finally
+            | Resume
+            | Answer
+            | OpBorrows
+            | WithBorrows
+            | Nested
+            | Cancels => (),
         }
     };
-    if let Some(ws) = assigns(cx, lines) { writes = ws };
+    let known = is_known(lines);
+    if known { writes = assigns(cx, lines) };
     let aborts = put(&mut cx.prog.aborts, &aborts);
     let pauses = put(&mut cx.prog.aborts, &pauses);
     let lines = put(&mut cx.prog.texts, lines);
     let entry = Some(count(cx.prog.published.len()));
-    cx.prog.published.push(Published { diverges, aborts, pauses, enters, halts, asks, lines });
+    cx.prog.published.push(Published {
+        diverges,
+        aborts,
+        pauses,
+        enters,
+        halts,
+        asks,
+        lines,
+        known,
+    });
     Fn { writes: put(&mut cx.prog.writes, &writes), entry, ..f }
 }
 

@@ -7,11 +7,10 @@ use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
 use ast::{Mutability};
 use check::canon::{bound_at, mentions};
-use check::cx::{Cx, OfCaps};
+use check::cx::{Cx};
 use check::conform;
-use check::deferred;
 use check::footprint::{Write};
-use check::decl::{CanonBound, FnId, HandlerId, Param};
+use check::decl::{CanonBound, FnId, HandlerId, Item, Param};
 use check::entry::{ELEMENTS, EVERYTHING, HOLDS_BORROW, NOTHING, STORES_IN, param};
 use check::excl::{At};
 use check::holds;
@@ -19,9 +18,10 @@ use check::into;
 use check::types::{DataId, Inst, ParamId, Ty, TyId, UNIT};
 use elab::name::{Name};
 use table::{count, rows};
-use check::told::{DeriveTells, Tells, Words, steps};
+use check::told::{DeriveHears, DeriveTells, Hearing, Hears, Tells, Words, heard, stepped, steps};
 use check::unowned;
 use std::string::{Display, Fmt, append_fmt, put_utf8_lossy};
+use check::thrown;
 
 // A write through parameter `param`: of the place at `path` in what it points to or, where `behind`,
 // of what the `&mut`s held there lead to.
@@ -49,6 +49,13 @@ impl Tells for Wrote {
     }
 }
 
+impl Hears for Wrote {
+    fn hears() -> Option<Wrote> with Hearing, Alloc, Panic {
+        let (param, behind, one) = heard::<(u32, Bool, Bool)>()?;
+        Some(Wrote { param, path: stepped()?, behind, one })
+    }
+}
+
 impl Eq for Wrote = DeriveEq;
 
 // What a function does through its parameters.
@@ -68,6 +75,7 @@ pub struct Did {
 
 impl Clone for Did = DeriveClone;
 impl Tells for Did = DeriveTells;
+impl Hears for Did = DeriveHears;
 
 pub struct Feet {
     by: HashMap<u32, Did>,
@@ -91,6 +99,7 @@ pub struct Within {
 
 impl Clone for Within = DeriveClone;
 impl Tells for Within = DeriveTells;
+impl Hears for Within = DeriveHears;
 
 // Where code that stores within an argument may do so.
 pub enum Parts: forget copy {
@@ -466,7 +475,7 @@ pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc
     let of = cx.prog.fun(f);
     if of.foreign.is_some() || of.params.count() <= to { return true };
     // What its interface says stands for its body, which is held to that where it is declared.
-    if of.entry.is_none() { return does_gain(cx, f, to, from) };
+    if !cx.prog.is_told(f) { return does_gain(cx, f, to, from) };
     let t = rows(&cx.prog.params, of.params)[to].ty;
     // Of a parameter that no line is ever about, anything.
     !is_told(cx, t) || told(cx, f).contains(&(count(to), count(from)))
@@ -500,7 +509,7 @@ fn does_answer(cx: &Cx, f: FnId, i: usize) -> Option<Bool> with Panic {
 // `None` where neither does.
 pub fn answers(cx: &mut Cx, f: FnId, i: usize) -> Option<Bool> with Alloc, Panic {
     if !is_result_told(cx, f) { return None };
-    if cx.prog.fun(f).entry.is_some() { return Some(told(cx, f).contains(&(ANSWER, count(i)))) };
+    if cx.prog.is_told(f) { return Some(told(cx, f).contains(&(ANSWER, count(i)))) };
     does_answer(cx, f, i)
 }
 
@@ -525,29 +534,16 @@ pub fn assigned(cx: &Cx, f: FnId) -> Did with Alloc, Panic {
     out
 }
 
-// What starts the line by which a program that was accepted has what one of its functions does: no `.iface`
-// has it.
-const GOES: &[u8] = b"goes over ";
-
-// What starts that of what its result may have of what it is given, and what its tasks may hold.
-const LENDS: &[u8] = b"lends of its own ";
-const TASKS: &[u8] = b"tasks hold ";
-// What starts one for each of its assignments.
+// What starts the lines by which a program that was accepted has what is asked of one of its functions as
+// other code is typed: one for each of its assignments, that a call of it may write behind a handle
+// (check::crossing), and the capability parameters it throws by (check::thrown). What else is known of it
+// check::shown has.
 const SETS: &[u8] = b"assigns ";
+const CROSSES: &[u8] = b"crosses";
+const THROWS: &[u8] = b"throws ";
 
-// Adds to `out` the lines by which `heard` knows of `g` what a check that goes over its code does.
+// Adds them to `out`, of `g`.
 pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
-    if let Some(d) = cx.feet.did(g) { goes(cx, d, out) };
-    if let Some((_, OfCaps { states, insts, args })) = cx.lent.iter().find(|x| x.0 == g) {
-        out.extend_from_slice(LENDS);
-        append_fmt(out, f"{states},{insts},{args}\n")
-    };
-    let tasks = deferred::found(cx, g);
-    if !tasks.is_empty() {
-        out.extend_from_slice(TASKS);
-        for t in &tasks { deferred::says(*t, out) };
-        out.push(b'\n')
-    };
     for w in rows(&cx.prog.writes, cx.prog.fun(g).writes) {
         let Write { param, field, whole, shape, at } = *w;
         out.extend_from_slice(SETS);
@@ -556,12 +552,31 @@ pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
         out.push(b' ');
         if let Some(n) = field { out.extend_from_slice(cx.names.text(n)) } else { out.push(b'*') };
         out.push(b'\n')
+    };
+    if cx.crossed.calls.contains(&cx.prog.fun(g).name) {
+        out.extend_from_slice(CROSSES);
+        out.push(b'\n')
+    };
+    for i in 0..cx.prog.fun(g).caps.len {
+        if !thrown::throws(cx, g, i) { continue };
+        out.extend_from_slice(THROWS);
+        append_fmt(out, f"{i}\n")
     }
 }
 
-// The assignments that `lines` have, where they were said so.
-pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Option<Buf<Write>> with Alloc, Panic {
-    if !lines.lines().any(|l| l.starts_with(GOES)) { return None };
+// Files the last two of `g`, which `lines` have.
+pub fn files(cx: &mut Cx, g: FnId, lines: &[u8]) with Alloc, Panic {
+    for l in lines.lines() {
+        if l == CROSSES {
+            cx.crossed.calls.insert(cx.prog.fun(g).name);
+        } else if let Some(i) = l.strip_prefix(THROWS).and_then(|n| number(n)) {
+            cx.thrown.insert((g, i));
+        }
+    }
+}
+
+// The assignments that `lines` have.
+pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Buf<Write> with Alloc, Panic {
     let out: Buf<Write> = Buf::new();
     for l in lines.lines() {
         let l = l.strip_prefix(SETS) ?? continue;
@@ -575,33 +590,7 @@ pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Option<Buf<Write>> with Alloc, Pani
             at: number(*at),
         })
     };
-    Some(out)
-}
-
-fn goes(cx: &Cx, d: &Did, out: &mut Buf<u8>) with Alloc, Panic {
-    let Did { writes, shapes, plain, gains, puts, backs } = d;
-    out.extend_from_slice(GOES);
-    for Wrote { param, path, behind, one } in writes {
-        append_fmt(out, f"{param}{if *behind { "b" } else { "" }}{if *one { "o" } else { "" }}");
-        for a in path {
-            match a {
-                Field(n) => append_fmt(out, f"/f{Bytes_(cx.names.text(*n))}"),
-                Payload(v, i) => append_fmt(out, f"/p{i},{Bytes_(cx.names.text(*v))}"),
-                Elements => out.extend_from_str("/e"),
-                Any => out.extend_from_str("/a"),
-            }
-        };
-        out.push(b' ')
-    };
-    for ps in [shapes, plain] {
-        out.push(b'|');
-        for p in ps { append_fmt(out, f"{p} ") }
-    };
-    for ps in [gains, puts, backs] {
-        out.push(b'|');
-        for (p, q) in ps { append_fmt(out, f"{p},{q} ") }
-    };
-    out.push(b'\n')
+    out
 }
 
 struct Bytes_(&[u8]): copy;
@@ -612,66 +601,53 @@ impl Display for Bytes_ {
     }
 }
 
-// What the entry of `f` says so, if it does.
-pub fn heard(cx: &mut Cx, f: FnId) with Alloc, Panic {
-    let text = Buf::from_slice(cx.prog.lines(f));
-    for l in text.lines() {
-        if let Some(l) = l.strip_prefix(GOES) {
-            if let Some(d) = did_of(cx, l) {
-                cx.feet.learns(f, d);
-            }
-        } else if let Some(l) = l.strip_prefix(LENDS) {
-            let of: Buf<&[u8]> = l.split_str(b",").collect();
-            let [s, i, a] = &of[..] else { continue };
-            let (Some(states), Some(insts), Some(args)) = (wide(*s), wide(*i), wide(*a)) else {
-                continue
-            };
-            cx.lent.push((f, OfCaps { states, insts, args }))
-        } else if let Some(l) = l.strip_prefix(TASKS) {
-            deferred::heard(cx, f, l)
-        }
+// What starts the line of a clause of a handler, by its number, that stores one part of what it is given in
+// another (R-Store clause 18): where, and the closure whose body it is. No `.iface` has it.
+const WITHIN: &[u8] = b"clause within ";
+
+// Adds to `out` those of the clauses of `h`.
+pub fn says_within(cx: &Cx, h: HandlerId, out: &mut Buf<u8>) with Alloc, Panic {
+    let all: Buf<(u32, &Within)> = Buf::new();
+    for (k, w) in &cx.feet.within { if k.0 == h.0 { all.push((k.1, w)) } };
+    all.sort_by(|a, b| a.0 < b.0);
+    for (k, Within { params, closure }) in &all {
+        if params.is_empty() && closure.is_none() { continue };
+        out.extend_from_slice(WITHIN);
+        append_fmt(out, f"{*k}");
+        match closure {
+            Some((d, each)) => {
+                append_fmt(out, f" {if *each { "each" } else { "all" }} ");
+                out.extend_from_slice(cx.names.text(cx.prog.data(*d).name))
+            },
+            None => out.extend_from_str(" none -"),
+        };
+        for p in params { append_fmt(out, f" {p}") };
+        out.push(b'\n')
     }
 }
 
-fn did_of(cx: &mut Cx, l: &[u8]) -> Option<Did> with Alloc, Panic {
-    let parts: Buf<&[u8]> = l.split_str(b"|").collect();
-    let [writes, shapes, plain, gains, puts, backs] = &parts[..] else { return None };
-    let d = Did {
-        writes: Buf::new(),
-        shapes: numbers(*shapes)?,
-        plain: numbers(*plain)?,
-        gains: pairs(*gains)?,
-        puts: pairs(*puts)?,
-        backs: pairs(*backs)?,
-    };
-    for w in writes.split_str(b" ") {
-        if w.is_empty() { continue };
-        let steps = w.split_str(b"/");
-        let head = steps.next()?;
-        let n = head.iter().take_while(|c| **c is b'0'..=b'9').count();
-        let (behind, one) = (head[n..].contains(&b'b'), head[n..].contains(&b'o'));
-        let path: Buf<At> = Buf::new();
-        for s in steps {
-            path.push(match *s.first()? {
-                b'f' => At::Field(cx.names.of(&s[1..])),
-                b'p' => {
-                    let (i, v) = s[1..].split_once(b',')?;
-                    At::Payload(cx.names.of(v), number(i)?)
-                },
-                b'e' => At::Elements,
-                _ => At::Any,
-            })
+// Files what `lines` have of that, of `h`.
+pub fn files_within(cx: &mut Cx, h: HandlerId, lines: &[u8]) with Alloc, Panic {
+    for l in lines.lines() {
+        let l = l.strip_prefix(WITHIN) ?? continue;
+        let of: Buf<&[u8]> = l.split_str(b" ").collect();
+        let [k, how, d, ps @ ..] = &of[..] else { continue };
+        let d = cx.names.of(*d);
+        let closure = match cx.item(d) {
+            Some(Item::Data(d)) => Some((d, *how == b"each")),
+            // None here has a value of it.
+            _ => None,
         };
-        d.writes.push(Wrote { param: number(&head[..n])?, path, behind, one })
-    };
-    Some(d)
+        let w = Within { params: ps.iter().filter_map(|p| number(*p)).collect(), closure };
+        cx.feet.clause_learns(h, number(*k) ?? continue, w);
+    }
 }
 
 pub fn number(b: &[u8]) -> Option<u32> with Panic {
     u32::try_from(wide(b)?)
 }
 
-fn wide(b: &[u8]) -> Option<u64> with Panic {
+pub fn wide(b: &[u8]) -> Option<u64> with Panic {
     if b.is_empty() { return None };
     let n = 0u64;
     for &c in b {
@@ -679,22 +655,6 @@ fn wide(b: &[u8]) -> Option<u64> with Panic {
         n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?
     };
     Some(n)
-}
-
-fn numbers(b: &[u8]) -> Option<Buf<u32>> with Alloc, Panic {
-    let out: Buf<u32> = Buf::new();
-    for w in b.split_str(b" ") { if !w.is_empty() { out.push(number(w)?) } };
-    Some(out)
-}
-
-fn pairs(b: &[u8]) -> Option<Buf<(u32, u32)>> with Alloc, Panic {
-    let out: Buf<(u32, u32)> = Buf::new();
-    for w in b.split_str(b" ") {
-        if w.is_empty() { continue };
-        let (p, q) = w.split_once(b',')?;
-        out.push((number(p)?, number(q)?))
-    };
-    Some(out)
 }
 
 // Reads what the entry of `f` says that it writes, if it has one.

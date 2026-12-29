@@ -88,22 +88,32 @@ pub enum Work {
 pub fn is_faulty(cx: &mut Cx, w: &Work) -> Bool with Checking, Refuse {
     let had = reported();
     match w {
-        Work::Std(d) => {
+        // Of a program that was accepted it is no less its own: what is found now is of what that came to be.
+        Work::Std(_) | Work::Drops(_, _) if cx.prog.unending.is_some() => other(cx, w),
+        Work::Std(_) | Work::Drops(_, _) => {
             with Quiet;
-            let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { return false };
-            if is_read(*d) { install::handler(cx, h, *d) };
-            forgets(cx)
-        },
-        Work::Drops(d, g) => {
-            with Quiet;
-            let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { return false };
-            glue(cx, s, *g);
+            other(cx, w);
             forgets(cx)
         },
         Work::Const(d, _) => constant(cx, *d),
         Work::Item(i) => written(cx, *i),
     };
     had < reported()
+}
+
+// Judges `w`, of a module that is not judged.
+fn other(cx: &mut Cx, w: &Work) with Checking, Refuse {
+    match w {
+        Work::Std(d) => {
+            let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { return };
+            if is_read(*d) { install::handler(cx, h, *d) }
+        },
+        Work::Drops(d, g) => {
+            let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { return };
+            glue(cx, s, *g)
+        },
+        Work::Const(_, _) | Work::Item(_) => (),
+    }
 }
 
 fn written(cx: &mut Cx, i: &ast::Item) with Checking, Refuse {
@@ -159,9 +169,10 @@ fn forgets(cx: &mut Cx) with Free {
     cx.endings.clear()
 }
 
-// Whether `d`, a handler of std's, has its clauses: an impl's are left out.
+// Whether `d`, a handler of another module's, has its code: an impl's is left out.
 pub fn is_read(d: &ast::HandlerDecl) -> Bool {
     d.clauses.iter().any(|c| is_written(&c.body))
+        || d.finally.as_ref().is_some_and(|b| is_written(b))
 }
 
 fn is_written(b: &Block) -> Bool {

@@ -11,7 +11,7 @@ use std::map::{HashMap};
 use ast::{BoundAttr, Foreign, GroundAtom, Kind};
 use check::conform::{allocates, halts_well};
 use check::cx::{CapId, Cx};
-use check::decl::{AdmitsId, CapParam, Const, HandlerId, Op};
+use check::decl::{AdmitsId, CapParam, Const, HandlerId, Op, Published};
 use check::droprow::{ended_in};
 use check::edge::{blamed};
 use check::ending::{ending};
@@ -34,12 +34,12 @@ use check::say_cap;
 use check::say_conform;
 use check::say_supply;
 use check::ties::{Tie};
-use check::types::{CapTy, DataId, EffectId, Inside, Ty, TyId};
+use check::types::{Bound, CapTy, DataId, EffectId, Inside, RowAtom, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use place::{Places};
-use table::{Span, count, rows};
-use check::told::{DeriveTells, Tells};
+use table::{List, Span, count, rows};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 
 pub enum What: forget copy {
     // The op does not abort.
@@ -68,7 +68,9 @@ pub struct Need: forget copy {
 impl Eq for What = DeriveEq;
 impl Eq for Need = DeriveEq;
 impl Tells for What = DeriveTells;
+impl Hears for What = DeriveHears;
 impl Tells for Need = DeriveTells;
+impl Hears for Need = DeriveHears;
 impl Renumber for What = DeriveRenumber;
 impl Renumber for Need = DeriveRenumber;
 
@@ -83,13 +85,21 @@ pub fn supplies(
     let late: Buf<Buf<Late>> = Buf::new();
     let vouched = vouched(cx, f, places);
     for u in 0..f.units.len() {
-        let ns = declared(cx, f, u, vouched[u]);
-        rows_of(cx, f.caps_of(cx, u), &mut ns);
+        let ns = if f.is_head(u) { headed(cx, f, u) } else { declared(cx, f, u, vouched[u]) };
         needed(cx, f, u, &mut ns);
         let (asked, stuck) = extents(cx, f, u);
         for &n in &asked { add(cx, f, u, n, &mut ns) };
         needs.push(ns);
         late.push(stuck)
+    };
+    // The handlers none of whose code is here come after the units (check::row `head`).
+    for _ in f.units.len()..f.count_at(cx) { needs.push(Buf::new()) };
+    for u in 0..f.units.len() {
+        for (_, &a) in f.everywhere(u) {
+            let (v, _) = f.head(cx, a) ?? continue;
+            let n = needs.as_mut_slice().get_mut(v) ?? continue;
+            if n.is_empty() { n.append(&mut headed(cx, f, v)) }
+        }
     };
     for &(u, n) in asked_ { add(cx, f, u, n, &mut needs[u]) };
     for &(u, of, op, i) in &blamed(cx, f) {
@@ -131,6 +141,8 @@ pub fn supplies(
         }
     };
     for u in 0..f.units.len() {
+        // What one needs that its module's check let it is no fault here.
+        if f.is_head(u) { continue };
         undeclared(cx, f, u, &needs[u]);
         rooted(cx, f, u, &needs[u]);
         for w in &late[u] { if !is_said(cx, w.need, &needs[u]) { w.tell(cx, f, u) } };
@@ -169,12 +181,16 @@ pub fn supplies(
         for (_, &a) in f.everywhere(u) {
             let told: Buf<u32> = Buf::new();
             for &(b, n, by) in &typed(cx, f, u, a) {
-                if gives(cx, f, u, b, n) || told.contains(&by.of) { continue };
+                let ok = if let What::Row(l) = n {
+                    let l = cx.prog.admitted[l.0];
+                    extent::supplies(cx, f, u, b, l, &needs[u])
+                } else {
+                    gives(cx, f, u, b, n)
+                };
+                if ok || told.contains(&by.of) { continue };
                 told.push(by.of);
-                let caps = match a.did {
-                    Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) => caps,
-                    Did::Call(_, caps) | Did::Install(_, _, caps) => caps,
-                    _ => continue,
+                let (Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _)) = a.did else {
+                    continue
                 };
                 let given = Buf::from_slice(supplies_of(cx, caps));
                 tells(
@@ -185,6 +201,7 @@ pub fn supplies(
             }
         }
     };
+    needs.truncate(f.units.len());
     needs
 }
 
@@ -244,65 +261,6 @@ fn lends_none(cx: &mut Cx, c: CapTy) -> Bool with Alloc, Panic {
 // writes ask something of it, and which of that it is (R-Bound clauses 14 and 21).
 fn typed(cx: &mut Cx, f: &Follow, u: usize, a: Act) -> Buf<(By, What, Need)> with Alloc, Panic {
     let out: Buf<(By, What, Need)> = Buf::new();
-    // What is declared where no code of it is seen: a function of another package, and a built-in handler.
-    let of = match a.did {
-        Did::Call(g, caps) if f.unit_of(g).is_none() => Some((cx.prog.fun(g).caps, caps)),
-        Did::Install(h, _, caps) if f.units_of(h).len == 0 => {
-            // A `terminal` clause ends, so all that it runs does (R-Conform clause 5).
-            let ends = rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().any(
-                |c| c.kind is Kind::Terminal,
-            );
-            if ends {
-                for &b in supplies_of(cx, caps), of in 0u32.. {
-                    out.push((b, What::Terminates, Need { of, is: What::Terminates }))
-                }
-            };
-            Some((cx.prog.handler(h).caps, caps))
-        },
-        _ => None,
-    };
-    if let Some((ps, caps)) = of {
-        let given = Buf::from_slice(supplies_of(cx, caps));
-        let (halts, asks) = if let Did::Call(g, _) = a.did {
-            cx.prog.published(g).map(|p| (p.halts, p.asks)) ?? (0, [0; 8])
-        } else {
-            (0, [0; 8])
-        };
-        for &b in &given, i in 0u32.. {
-            let t = cap_at(cx, ps, i) ?? continue;
-            let kind = cx.types.kinds.at(cx.types.bound_of(t.bound).kinds).iter().any(
-                |k| k.op == name::PANIC_OP,
-            );
-            if !kind && i < 64 && halts & 1 << i != 0 {
-                let is = What::Steady(name::PANIC_OP);
-                out.push((b, is, Need { of: i, is }))
-            };
-            // What its code asks, which its signature may leave unsaid.
-            for &(n, _) in &NATURES, &on in &asks {
-                if i < 64
-                    && on & 1 << i != 0
-                    && !says(cx, t, false, n)
-                    && matters(cx, t.effect, n)
-                {
-                    let is = What::Is(n);
-                    out.push((b, is, Need { of: i, is }))
-                }
-            };
-            for &n in &said_by(cx, t, i) {
-                let is = match n.is {
-                    Inside(j) => nested(
-                        cx,
-                        u,
-                        b,
-                        given[..].get(usize::from(j)).copied() ?? continue,
-                    ) ?? continue,
-                    is => is,
-                };
-                out.push((b, is, n))
-            }
-        };
-        return out
-    };
     let (caps, t, held) = match a.did {
         Did::Supplies(_, caps, Some(t)) => (caps, t, Tie::None),
         Did::Fits(caps, t, held, _, _) => (caps, t, held),
@@ -312,41 +270,62 @@ fn typed(cx: &mut Cx, f: &Follow, u: usize, a: Act) -> Buf<(By, What, Need)> wit
     for i in 0..caps.len {
         let c = cx.types.caps.at(ps).get(usize::from(i)).copied() ?? break;
         let b = supplies_of(cx, caps)[i];
-        for &n in &said_by(cx, c, i) {
-            let is = match n.is {
-                Inside(j) => {
-                    let x = supplies_of(cx, caps).get(usize::from(j)).copied() ?? continue;
-                    nested(cx, u, b, x) ?? continue
-                },
-                is => is,
-            };
-            out.push((b, is, n));
-            let What::Is(x) = is else { continue };
-            if b is By::Param(_) { continue };
-            let to: Buf<(u32, Nature)> = Buf::new();
-            is_so(cx, f, u, b, x, &mut to);
-            for &(j, x) in &to { out.push((By::Param(j), What::Is(x), n)) }
-        };
-        let captures = cx.types.insides.at(cx.types.bound_of(c.bound).inside).contains(
-            &Inside::Captures,
-        );
         let outlives = match (b, held) {
             // Its `with` is not in this code.
             (Param(_), _) => true,
             (Installed(_, c, _), Since(n, _)) => c.0 < n,
             _ => false,
         };
-        if captures && outlives { out.push((b, What::Never, Need { of: i, is: What::Never })) }
+        for &d in &asks_of(cx, c) {
+            let (n, is) = match d {
+                Is(What::Inside(j)) => {
+                    let x = supplies_of(cx, caps).get(usize::from(j)).copied() ?? continue;
+                    (What::Inside(j), nested(cx, u, b, x) ?? continue)
+                },
+                Is(n) => (n, n),
+                // A type names no parameter: one that it does not have is W-Name's.
+                Named(_) => continue,
+                Captures => {
+                    if !outlives { continue };
+                    (What::Never, What::Never)
+                },
+                Row(l) => {
+                    let l = row_of(cx, l);
+                    let n = What::Row(numbered(cx, l));
+                    (n, n)
+                },
+            };
+            let n = Need { of: i, is: n };
+            out.push((b, is, n));
+            let What::Is(x) = is else { continue };
+            if b is By::Param(_) { continue };
+            let to: Buf<(u32, Nature)> = Buf::new();
+            is_so(cx, f, u, b, x, &mut to);
+            for &(j, x) in &to { out.push((By::Param(j), What::Is(x), n)) }
+        }
     };
     out
 }
 
-// What the bound of `t`, the capability parameter numbered `of` of a list, says of it, but its row.
-fn said_by(cx: &Cx, t: CapTy, of: u32) -> Buf<Need> with Alloc, Panic {
-    let out: Buf<Need> = Buf::new();
-    let b = cx.types.bound_of(t.bound);
-    for k in cx.types.kinds.at(b.kinds) { out.push(Need { of, is: What::Kind(k.op, k.kind) }) };
-    for &x in cx.types.attrs.at(b.attrs) {
+// What a bound asks of whatever is given for the capability parameter it is of. Each clause that one may
+// have asks by one of these, and each who holds a callee's callers to its bounds, whether its code is
+// here or not (`declared`), or a closure's to those of its type (`typed`), answers all of them.
+enum Demand: forget copy {
+    Is(What),
+    // To be inside what the parameter of this name points to.
+    Named(Name),
+    // To be inside all that the closure captures.
+    Captures,
+    Row(List<RowAtom>),
+}
+
+// What the bound of `t` asks.
+fn asks_of(cx: &Cx, t: CapTy) -> Buf<Demand> with Alloc, Panic {
+    let out: Buf<Demand> = Buf::new();
+    // `migrates`, `cross` and the like allow the code that takes one more, and ask nothing.
+    let Bound { kinds, attrs, opt_in: _, row, inside } = cx.types.bound_of(t.bound);
+    for k in cx.types.kinds.at(kinds) { out.push(Demand::Is(What::Kind(k.op, k.kind))) };
+    for &x in cx.types.attrs.at(attrs) {
         let is = match x {
             Terminates => What::Terminates,
             Shared => What::Is(Nature::Shared),
@@ -362,11 +341,16 @@ fn said_by(cx: &Cx, t: CapTy, of: u32) -> Buf<Need> with Alloc, Panic {
             Unpinned => What::Is(Nature::Unpinned),
             Movable => What::Is(Nature::Movable),
         };
-        out.push(Need { of, is })
+        out.push(Demand::Is(is))
     };
-    for &x in cx.types.insides.at(b.inside) {
-        if let Inside::Cap(j) = x { out.push(Need { of, is: What::Inside(j) }) }
+    for &x in cx.types.insides.at(inside) {
+        out.push(match x {
+            Inside::Cap(j) => Demand::Is(What::Inside(j)),
+            Inside::Other(n) => Demand::Named(n),
+            Inside::Captures => Demand::Captures,
+        })
     };
+    if let Some(l) = row { out.push(Demand::Row(l)) };
     out
 }
 
@@ -493,6 +477,7 @@ fn wants(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Buf<Need>>) -> Buf<Asks>
     let out: Buf<Asks> = Buf::new();
     for (at, &act) in f.everywhere(u) {
         let given = f.given(cx, act);
+        if let Some(h) = f.head(cx, act) { given.push(h) };
         if given.is_empty() { continue };
         let all = asked(cx, f, u, at, &given, needs);
         out.push(Asks { at, act, given, all, line: None })
@@ -698,44 +683,74 @@ fn initialised(cx: &Cx, at: u32) -> Option<Const> {
 
 // The number of the value parameter `n` of the function that unit `u` is.
 fn value_named(cx: &Cx, f: &Follow, u: usize, n: Name) -> Option<u32> with Panic {
-    let Unit_::Fn(g) = f.units[u].is else { return None };
+    let Unit_::Fn(g) = f.code_at(u) else { return None };
     let i = rows(&cx.prog.params, cx.prog.fun(g).params).iter().position(|p| p.name == n)?;
     Some(count(i))
 }
 
-// What the bounds of unit `u`'s parameters declare; the `Panic` of a `pub` function that is `vouched`
-// for is `terminal` where it does not say.
-pub fn declared(cx: &Cx, f: &Follow, u: usize, vouched: Bool) -> Buf<Need> with Alloc, Panic {
+// What the bounds of the parameters of the code at place `u` declare, whether that is here or not; the
+// `Panic` of a `pub` function that is `vouched` for is `terminal` where it does not say.
+pub fn declared(cx: &mut Cx, f: &Follow, u: usize, vouched: Bool) -> Buf<Need> with Alloc, Panic {
     let out: Buf<Need> = Buf::new();
-    let public = if let Unit_::Fn(g) = f.units[u].is { cx.prog.fun(g).public } else { false };
-    for c in rows(&cx.prog.caps, f.caps_of(cx, u)), of in 0u32.. {
-        let Some(t) = c.ty else { continue };
-        let b = cx.types.bound_of(t.bound);
+    let public = if let Unit_::Fn(g) = f.code_at(u) { cx.prog.fun(g).public } else { false };
+    for of in 0..f.caps_of(cx, u).len {
+        let Some(t) = cap_at(cx, f.caps_of(cx, u), of) else { continue };
         if vouched && infers_halt(cx, f, u, of) {
             out.push(Need { of, is: What::Steady(name::PANIC_OP) })
         };
-        out.extend_from_slice(&said_by(cx, t, of));
+        for &d in &asks_of(cx, t) {
+            let is = match d {
+                Is(is) => is,
+                Named(n) => What::Within(value_named(cx, f, u, n) ?? continue),
+                // A closure's type alone has any.
+                Captures => continue,
+                Row(l) => {
+                    let l = row_of(cx, l);
+                    What::Row(numbered(cx, l))
+                },
+            };
+            out.push(Need { of, is })
+        };
         for &n in &[Nature::Stays, Nature::Local] {
             let is = What::Is(n);
             if !public || !matters(cx, t.effect, n) || !says(cx, t, true, n) { continue };
             if !out.contains(&(Need { of, is })) { out.push(Need { of, is }) }
-        };
-        for &x in cx.types.insides.at(b.inside) {
-            let Inside::Other(n) = x else { continue };
-            out.push(Need { of, is: What::Within(value_named(cx, f, u, n) ?? continue) })
         }
     };
     out
 }
 
-// The rows that the bounds of `caps` declare, in `out`.
-pub fn rows_of(cx: &mut Cx, caps: Span<CapParam>, out: &mut Buf<Need>) with Alloc, Panic {
-    for of in 0..caps.len {
-        let Some(t) = cap_at(cx, caps, of) else { continue };
-        let Some(row) = cx.types.bound_of(t.bound).row else { continue };
-        let row = row_of(cx, row);
-        out.push(Need { of, is: What::Row(numbered(cx, row)) })
-    }
+// What the code at place `u`, of which there is none here, asks of its callers besides what it does
+// (check::heads): what its parameters declare, and what the entry of a function says that its code needs.
+fn headed(cx: &mut Cx, f: &Follow, u: usize) -> Buf<Need> with Alloc, Panic {
+    if let Some(s) = f.shown(u) { return s.needs.clone() };
+    let out = declared(cx, f, u, false);
+    let caps = f.caps_of(cx, u);
+    match f.code_at(u) {
+        Fn(g) => {
+            let Published { halts, asks, .. } = cx.prog.published(g) ?? return out;
+            for of in 0..caps.len.min(64) {
+                let t = cap_at(cx, caps, of) ?? continue;
+                let is = What::Steady(name::PANIC_OP);
+                if halts & 1 << of != 0 && infers_halt(cx, f, u, of) { out.push(Need { of, is }) };
+                // Its signature may leave them unsaid.
+                for &(n, _) in &NATURES, &on in &asks {
+                    let is = What::Is(n);
+                    if on & 1 << of == 0 || !matters(cx, t.effect, n) { continue };
+                    if !out.contains(&(Need { of, is })) { out.push(Need { of, is }) }
+                }
+            }
+        },
+        Clause(h, _) | Finally(h) => {
+            // A `terminal` clause ends, so all that it runs does (R-Conform clause 5).
+            let ends = rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().any(
+                |c| c.kind is Kind::Terminal,
+            );
+            if ends { for of in 0..caps.len { out.push(Need { of, is: What::Terminates }) } }
+        },
+        Glue(_) | Other => (),
+    };
+    out
 }
 
 // What the code of unit `u` needs of its own parameters: no abort leaves a `tail` or a `terminal`
@@ -837,7 +852,7 @@ fn pools(cx: &mut Cx, f: &Follow, u: usize, t: TyId, out: &mut Buf<Need>) with A
 // Whether parameter `of` of unit `u` is a `pub` function's `Panic` that leaves it to inference whether
 // it halts (R-Bound clause 4).
 fn infers_halt(cx: &Cx, f: &Follow, u: usize, of: u32) -> Bool with Panic {
-    let Unit_::Fn(g) = f.units[u].is else { return false };
+    let Unit_::Fn(g) = f.code_at(u) else { return false };
     let g = cx.prog.fun(g);
     if !g.public { return false };
     let t = cap_at(cx, g.caps, of) ?? return false;
@@ -985,7 +1000,6 @@ fn undeclared(cx: &mut Cx, f: &Follow, u: usize, needs: &Buf<Need>) with Checkin
     let g = cx.prog.fun(g);
     if !g.public { return };
     let own = declared(cx, f, u, false);
-    rows_of(cx, g.caps, &mut own);
     for i in 0..count(g.caps.count()) {
         let more: Buf<Need> = Buf::new();
         for &n in needs {
