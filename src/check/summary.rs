@@ -208,6 +208,30 @@ pub(super) fn abort_facts(e: &Eff, uids: &[usize]) -> BTreeMap<usize, Fact> {
     out
 }
 
+/// The S edges of effect `e` over capability parameters `uids`, bounded by `bounds`, as a summary
+/// states them (`InstSummary::pauses`). Every S edge is through an op of the capability it is
+/// taken to (`Eff::take`), so none is left out; an op its bound has at a kind with none pauses
+/// under no supply.
+pub(super) fn pause_ops(
+    e: &Eff,
+    uids: &[usize],
+    bounds: &[CapBound],
+) -> BTreeMap<usize, BTreeSet<String>> {
+    // Not each of `Eff::resumes`: a task handed over keeps its own there (`Eff::handed_task`).
+    debug_assert!(
+        !e.edges().s || uids.iter().any(|&u| !e.pauses(u).is_empty()),
+        "an S edge through no op"
+    );
+    (uids.iter().zip(bounds).enumerate())
+        .map(|(i, (&u, b))| {
+            let mut ops = e.pauses(u);
+            ops.retain(|op| b.assumed().kinds.get(op).is_some_and(|k| k.suspends()));
+            (i, ops)
+        })
+        .filter(|(_, ops)| !ops.is_empty())
+        .collect()
+}
+
 /// What a function does with one callback parameter. Equality ignores where each pin is: a
 /// position names the note a caller's R-Migrate prints, and a pin passed on from a callee
 /// names a position in the callee, which an edit there moves (decision 325).
@@ -305,6 +329,10 @@ pub(super) struct InstSummary {
     /// names no op). A call takes an A edge through a capability only if one of these ops is
     /// supplied at an aborting kind (R-Edge). Absent when it never does.
     pub(super) aborts: BTreeMap<usize, Fact>,
+    /// Capability parameters, by index, the body may pause through, each with the ops it may do
+    /// so by (`Eff::pauses`): a call or `destroy` takes an S edge through a capability only if one
+    /// of these ops is supplied at a kind with one (R-Call clause 2). Absent when it never does.
+    pub(super) pauses: BTreeMap<usize, BTreeSet<String>>,
     /// Parameters, by index, whose referent the body may hold across a migration point, with
     /// its fact: the caller's argument must be portable (R-Migrate).
     pub(super) holds_params: BTreeMap<usize, Fact>,
@@ -399,6 +427,7 @@ impl PartialEq for InstSummary {
             callbacks,
             migrates,
             aborts,
+            pauses,
             holds_params,
             enters_backings,
             borrows_caps,
@@ -427,6 +456,7 @@ impl PartialEq for InstSummary {
         } = self;
         *callbacks == o.callbacks
             && *migrates == o.migrates
+            && *pauses == o.pauses
             && *aborts == o.aborts
             && *holds_params == o.holds_params
             && *enters_backings == o.enters_backings
@@ -762,6 +792,7 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
             .collect(),
         migrates: Fact::new(),
         aborts: BTreeMap::new(),
+        pauses: BTreeMap::new(),
         holds_params: BTreeMap::new(),
         enters_backings: BTreeSet::new(),
         borrows_caps: BTreeSet::new(),

@@ -1,0 +1,49 @@
+// surface-only A-closure-names-an-arenas-region ✅ R-Canon: closures handed to iterator adapters over an arena's vectors, in the function that makes the arena, each name its region: inside `with pool { … }` and after it, by an item's type, by a capture, by a type the body writes, one in another, in a `for`'s source and through a `let`
+//~ OUTCOME value 151
+use std::buf::{Buf};
+use std::map::{HashMap};
+
+fn inside() -> usize with Alloc, Panic {
+    let pool = arena();
+    with pool {
+        let live: Buf<Buf<u8>> = Buf::new();
+        live.push(Buf::from_slice(b"abcd"));
+        live.push(Buf::from_slice(b"xy"));
+        let k: Buf<u8> = Buf::from_slice(b"z");
+        let n = live.iter().map(|v| v.len()).sum();
+        n += live.iter().filter(|v| v.len() == 2).count();
+        live.iter().for_each(|v| { n += v.len() });
+        n += live.iter().fold(0usize, |acc, v| { *acc += v.len() });
+        n += live.iter().find_map(|v| if v.len() == 2 { Some(v.len()) } else { None }) ?? 0;
+        n += live.iter().map(|v| v.len() + k.len()).sum();
+        n += live.iter().map(|v| live.iter().filter(|w| w.len() < v.len()).count()).sum();
+        for m in live.iter().map(|v| v.len()) { n += m };
+        let long = |v: &Buf<u8>| 2 < v.len();
+        if live.iter().any(long) { n += 1 };
+        n += live.iter().map(|v| {
+            let o: Option<&Buf<u8> in pool> = Some(v);
+            let w: &Buf<u8> = o ?? v;
+            w.len()
+        }).sum();
+        live.sort_by_key(|v| v.len());
+        n += live[0].len();
+        live.retain(|v| v.len() == 4);
+        let by: HashMap<usize, Buf<u8>> = HashMap::new();
+        by.insert(1, Buf::from_slice(b"ab"));
+        n + live.len() + by.iter().map(|(i, v)| *i + v.len()).sum()
+    }
+}
+
+fn after() -> usize with Alloc, Panic {
+    let pool = arena();
+    let live: Buf<Buf<u8> in pool> in pool = with pool { Buf::new() };
+    with pool { live.push(Buf::from_slice(b"abc")) };
+    let sizes: Buf<usize> = Buf::new();
+    live.iter().for_each(|v| sizes.push(v.len()));
+    live.iter().filter(|v| v.len() == 3).count() + sizes[0]
+}
+
+fn main() -> usize with Alloc, Panic {
+    let n = inside();
+    n * 3 + after()
+}

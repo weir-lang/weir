@@ -1848,6 +1848,49 @@ Try it: delete `audio_bad` and its call. The program runs.
 
 A limit is written in three parts, each optional: `names` (which effects may be performed: `names only { Log }`, `names except { Stdout }`), `ground` (what may happen underneath, from `heap`, `block`, `io`, `halt`, `thread`, `diverge` and `foreign`) and `edges` (whether the code may abort or suspend). `limit steady = realtime + names only { Signal, Panic, Process };` narrows `realtime` further. A limit can also be put on a callback's type, `f: fn(Int) -> Int within names only {}`, which no closure that performs an effect on a capability it captures can be passed for (R-Envelope), and on a block, `within realtime { … }`. `examples/bounds.weir` uses all three: a `within realtime` function that allocates through a `FixedBuffer`, a callback typed `within names only {}` and a `within realtime` block.
 
+`edges { A }` is the promise not to pause: an audio callback that waits misses its deadline. The compiler holds a function to what it may do, so real-time code may read a clock with `Instant::now()`, which never pauses, and is refused as soon as something it calls may sleep:
+
+```weir
+use std::sim::{SimClock};
+use std::time::{Clock, Duration, sleep};
+
+fn settle() with Clock {
+    sleep(Duration::from_millis(1))
+}
+
+fn mix(out: &mut [i16]) within realtime with Clock {
+    for x in out { *x = 0 };
+    settle()
+}
+
+fn main() -> Int {
+    with SimClock(0);
+    let out = [1i16; 4];
+    mix(&mut out);
+    Int::from(out[0])
+}
+```
+
+```text
+error[R-Residual]: `sleep` may pause, but `mix` promises not to
+  --> main.weir:10:5
+   |
+10 |     settle()
+   |     ^^^^^^^^
+note: `settle`, called here, may pause through `sleep`
+  --> main.weir:10:5
+   |
+10 |     settle()
+   |     ^^^^^^^^
+note: `mix` runs within `realtime` here
+  --> main.weir:8:32
+   |
+ 8 | fn mix(out: &mut [i16]) within realtime with Clock {
+   |                                ^^^^^^^^
+```
+
+Try it: write `with Clock {sleep: tail}` in both rows. `mix` then accepts only a clock whose `sleep` answers at once, as `SimClock`'s does, and the program gives 0. For code that must not pause but may allocate or do I/O, the prelude has `limit nopause = edges { A };`.
+
 An allocator is a handler like any other, so a program can watch its heap. `Counted` passes every request on to the root heap and logs it; `main` runs under it, and only its own `new` shows in the trace:
 
 ```weir

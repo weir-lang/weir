@@ -21,7 +21,7 @@ The property is `NeverStuck p` (`KW/Soundness/Defs.lean:92`): no state reachable
 
 1. **Soundness of `check₂` on W₂ ∪ W₃ ∪ W₄.** `w4_sound` (`KW/Soundness/Step.lean:1002`): if `check₂ p C = true` for some certificate `C` and `p` is in the fragment `W4.inW4`, then `NeverStuck p`. `w2_sound` (`Step.lean:607`) and `w3_sound` (`Step.lean:620`) are the same statement on W₂ and W₃. All are instances of `frag_sound` (`Step.lean:568`).
 2. **Progress and preservation in one step.** `wf_step_loan` (`Step.lean:995`): on a W₄ program, a well-typed machine state (`WfState p C s`) does not step to a stuck state, and whatever it steps to is well typed again. This is the lemma the soundness theorems iterate.
-3. **The shipped checker's transcription is sound on W₂ ∪ W₃.** `kw_check_sound_W3` (`KW/Refine/Top.lean:54`): if `KW.check p = []` (the transcription accepts `p`), `p` is in W₂ or W₃, and the side conditions below hold, then `NeverStuck p`. It is obtained from the refinement `check_refines_check₂_W3` (`Top.lean:25`: whatever `KW.check` accepts, `check₂` accepts under some certificate) and theorem 1. `kw_check_sound` (`Top.lean:45`) is the W₂ case.
+3. **The shipped checker's transcription is sound on W₂ ∪ W₃.** `kw_check_sound_W3` (`KW/Refine/Top.lean:58`): if `KW.check p = []` (the transcription accepts `p`), `p` is in W₂ or W₃, and the side conditions below hold, then `NeverStuck p`. It is obtained from the refinement `check_refines_check₂_W3` (`Top.lean:27`: whatever `KW.check` accepts, `check₂` accepts under some certificate) and theorem 1. `kw_check_sound` (`Top.lean:48`) is the W₂ case.
 
 ### The hypotheses of theorem 3
 
@@ -32,12 +32,13 @@ The property is `NeverStuck p` (`KW/Soundness/Defs.lean:92`): no state reachable
 | `W3.CancelLive p` | `KW/W3.lean:191` | a clause that contains `cancel` can reach it: nothing of type `!` (a call, a `with`, a perform, `abort`) comes before it. `check₂` asks a cancelling clause's `with` for a `()` answer syntactically; `weir check` asks only where the `cancel` is live |
 | `FuelOK p` | `KW/Refine/SimDefs.lean:1669` | every function, clause and glue body is shallow enough that the model's checker, which recurses on fuel to stay total, does not run out (`3 · depth + 20 < Check.fuel`) |
 | `∃ K, Converged p K` | `KW/Refine/Bridge.lean:385` | the checker's rounds of summary inference, from the declared bounds, reach a fixpoint within its round limit; where they repeat a state, the model starts them over from narrower bounds (`settle`), and the theorem says nothing of what it then accepts |
-| `(rootsOf p).length ≤ Check.maxInsts` | `Top.lean:57` | the program has no more code units than the model's instance limit |
+| `(rootsOf p).length ≤ Check.maxInsts` | `Top.lean:61` | the program has no more code units than the model's instance limit |
+| `∀ K, Converged p K → CallsPause p K` | `KW/Refine/ConsSDefs.lean:33` | every function may pause through each op of its capabilities that its settled bounds let suspend. `KW.check`, as `weir check`, counts a call's S edge only through the ops the callee pauses through (R-Call clause 2); `check₂` counts one for every such op of the callee's bounds, so it refuses programs where the two differ |
 | `SynOK p` | `KW/Refine/SimDefs.lean:701` | no binder is named `self`, and in `x on_abort { g }` the guarded `x` names no local `g` names and carries no `on_abort` of its own: the model does not simulate a guard run after another guard |
 | `FnNames p`, `HandlerSelf p` | `KW/Refine/UnitsSide.lean:21`, `KW/Refine/UnitsBounds.lean:25` | no parameter or capability is named `self`, which `weir`'s parser reserves |
 | `RootStd p` | `KW/Refine/UnitsBounds.lean:18` | the program declares the root effects `main` takes as `weir`'s prelude does |
 
-`ContSyn`, `CancelLive` and `SynOK`'s guard condition exclude programs `weir check` accepts; the first two hold vacuously on W₂. The others are bounds of the model's total functions or facts the real parser and prelude establish.
+`ContSyn`, `CancelLive`, `CallsPause` and `SynOK`'s guard condition exclude programs `weir check` accepts; the first two hold vacuously on W₂. The others are bounds of the model's total functions or facts the real parser and prelude establish.
 
 ## What is not proved
 

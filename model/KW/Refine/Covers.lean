@@ -430,7 +430,7 @@ def ConfK (K : List (Check.Inst × Summary)) (hn : String) (j : Nat) (kinds : Li
 through its index (`ok`); a `with` supplied it also serves its suspending ops suspending. -/
 def SCovH (K : List (Check.Inst × Summary)) (ok : Bool) (bd : Bound) : SK → Prop
   | .op o => (bd.sig.kinds.lookup o).any W2.kindS = true → ok = true
-  | .call => bd.sig.edges.s = true → ok = true
+  | .call => ∀ o, (bd.sig.kinds.lookup o).any W2.kindS = true → ok = true
   | .with_ hn j => (suspK K hn j = true → ok = true) ∧ ConfK K hn j bd.sig.kinds
 
 /-- What a clause or `finally` may suspend through of the handler's capabilities (names not
@@ -478,35 +478,6 @@ theorem HandlerCovers.body {p : Program} {K : List (Check.Inst × Summary)} (hc 
       obtain ⟨rfl, rfl⟩ := hb
       exact (hfin _ hfb).1
 
-/-- A signature with a suspending op has an S edge. -/
-theorem edges_s_of {s : CapSig} {o : String} {k : Kind} (hl : s.kinds.lookup o = some k)
-    (hk : W2.kindS k = true) : s.edges.s = true := by
-  have hm := W2.lookup_mem hl
-  unfold CapSig.edges
-  generalize Check.Edges.none = acc
-  generalize s.kinds = l at hm ⊢
-  suffices key : ∀ (l : List (String × Kind)) (acc : Check.Edges),
-      (acc.s = true ∨ ∃ x ∈ l, W2.kindS x.2 = true) →
-      (l.foldl (fun e (x : String × Kind) => match x with
-        | (_, k) => let f := Check.kindEdges k; (⟨e.a || f.a, e.s || f.s⟩ : Check.Edges)) acc).s = true from
-    key l acc (.inr ⟨(o, k), hm, hk⟩)
-  intro l
-  induction l with
-  | nil => intro acc h; rcases h with h | ⟨x, hx, -⟩; exact h; cases hx
-  | cons y l ih =>
-    intro acc h
-    obtain ⟨a, b⟩ := y
-    rw [List.foldl_cons]
-    apply ih
-    rcases h with h | ⟨x, hx, hxk⟩
-    · left; simp [h]
-    · rcases List.mem_cons.mp hx with rfl | hx
-      · left
-        have : (Check.kindEdges b).s = true := by
-          revert hxk; cases b <;> simp [W2.kindS, Check.kindEdges]
-        simp [this]
-      · right; exact ⟨x, hx, hxk⟩
-
 /-- **A consulted op that suspends where it is consulted** is one the handler's facts suspend
 through there: a clause performs it or passes the capability to a call (an S-use), or supplies
 the capability to a `with` whose handler, by the same, suspends through it there (the bound
@@ -524,10 +495,7 @@ theorem consulted_susp {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summ
     have hsc := hcov.body hh hsm hhi hb
     rcases uses_suses_op e hu with hm | hm
     · exact hsc _ hm hx j cp bd hcp rfl hbd hs
-    · refine hsc _ hm hx j cp bd hcp rfl hbd ?_
-      cases hl : bd.sig.kinds.lookup o with
-      | none => rw [hl] at hs; cases hs
-      | some k => rw [hl] at hs; exact edges_s_of hl (by simpa using hs)
+    · exact hsc _ hm hx j cp bd hcp rfl hbd o hs
   | @pass h bdn e j cp hn' j' o hh hb hcp hx hs _ ih =>
     intro sm hi hsm hhi bd hbd hso
     have hsc := hcov.body hh hsm hhi hb

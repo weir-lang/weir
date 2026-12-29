@@ -3,10 +3,10 @@ What weir's effect says of the capabilities an expression may suspend through: e
 the expression checker has, for each S-use (`suses`: a perform, a call, a `with` supplying it) of
 a capability in scope, a `fixed` cause of an S edge to that capability's level wherever weir's
 check of that use may suspend through it (`SCov`) — a perform at a suspending kind of its
-signature, a call given it with a suspending op (`callEff` reads `sig.edges.s`), a `with` whose
-handler's known facts suspend through that index for a `fixed` cause (`suspK`: the causes
-`siteEff` keeps at every site); a `with` supplying it also checked it against the handler's bound
-there (`ConfW`, R-Bound). The statements per fuel (`SCovE` … `SCovA`), over the code a W₃ unit
+signature, a call given it with a suspending op (the callee pauses through it, `CallsPause`), a
+`with` whose handler's known facts suspend through that index for a `fixed` cause (`suspK`: the
+causes `siteEff` keeps at every site); a `with` supplying it also checked it against the
+handler's bound there (`ConfW`, R-Bound). The statements per fuel (`SCovE` … `SCovA`), over the code a W₃ unit
 body holds (`codeT`); the effect algebra on S causes (`SLe`, read through `swapE` off the A
 edges' `EffLe`); the cases are in `ConsSCases.lean`, `ConsSCall.lean` and `ConsSWith.lean`, the
 induction in `ConsSAll.lean`.
@@ -26,10 +26,21 @@ open KW.Check (St Binding CapInfo CapSig Eff Cause Summary HandlerIface)
 def CapsLt (bs : List (String × Binding)) (lv : Int) : Prop :=
   ∀ x ci, (bs.find? (·.1 == x)).map (·.2) = some (.cap ci) → ci.level < lv
 
+/-- Every function pauses through each op of its capability parameters that its settled bound
+lets suspend. `check₂` counts an S edge for each such op of a callee's bound (`W2.Sig.edges`),
+`KW.check` only for those the callee's summary pauses through (`callPauses`, decision 17005), so
+the refinement is proved where the two are the same. -/
+def CallsPause (p : Program) (K : List (Check.Inst × Summary)) : Prop :=
+  ∀ fd ∈ p.fns, ∃ sm, K.lookup (.body fd.name) = some sm ∧
+    ∀ (j : Nat) cp, fd.caps[j]? = some cp → ∀ o ∈ (W2.effOps p cp.effect).map (·.name),
+      (j, o) ∈ sm.pauses ∨
+        ∃ b bk, sm.bounds[j]? = some b ∧ b.sig.kinds.lookup o = some bk ∧ W2.kindS bk = false
+
 /-- What the covering lemma reads of the program and the known summaries: a handler's facts have
 a `finally` only when it has one, every handler's effect is declared, and a handler's known
 bounds are of its capability parameters' effects, listing exactly their ops. -/
 structure CovP (p : Program) (K : List (Check.Inst × Summary)) : Prop where
+  calls : CallsPause p K
   fin : ∀ h ∈ p.handlers, ∀ sm hi, K.lookup (.handler h.name) = some sm → sm.handler = some hi →
     hi.facts.fin.isSome = true → h.finBody.isSome = true
   effs : ∀ h ∈ p.handlers, (W2.findEffect p h.effect).isSome = true
@@ -114,7 +125,8 @@ theorem ConfW.confK {p : Program} {K : List (Check.Inst × Summary)} {hn : Strin
 level wherever the use may suspend through it; a `with` supplying it also checked it there. -/
 def SCovC (p : Program) (K : List (Check.Inst × Summary)) (ci : CapInfo) : SK → Eff → Prop
   | .op o, e => (ci.sig.kinds.lookup o).any W2.kindS = true → Cause.fixed ∈ e.suspWhy (· == ci.level)
-  | .call, e => ci.sig.edges.s = true → Cause.fixed ∈ e.suspWhy (· == ci.level)
+  | .call, e => (∃ o ∈ (W2.effOps p ci.sig.effect).map (·.name),
+      (ci.sig.kinds.lookup o).any W2.kindS = true) → Cause.fixed ∈ e.suspWhy (· == ci.level)
   | .with_ hn j, e => (suspK K hn j = true → Cause.fixed ∈ e.suspWhy (· == ci.level)) ∧
       ConfW p K hn j ci.sig
 

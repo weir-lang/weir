@@ -21,44 +21,49 @@ theorem tailB_fuel {p : Program} (C : W2.Cert) : ∀ m ≤ Check.fuel, TailB p C
 /-- `KW.check` refines `check₂` on W₂ ∪ W₃ under W₃'s side conditions (`W3.ContSyn`,
 `W3.CancelLive`, each vacuous on W₂): the expression simulation holds at every fuel up to weir's
 (`all_fuel`), and so does the simulation of suspending clauses' tails (`tails_fuel`); the
-converged answers are concrete (`mut_answersOK`) and not `!` (`mut_answersLive`). -/
+converged answers are concrete (`mut_answersOK`) and not `!` (`mut_answersLive`). `hps`: where
+some function never pauses through an op its bounds let suspend, `check₂` still counts the edge
+that `KW.check` leaves out, and nothing is claimed. -/
 theorem check_refines_check₂_W3 {p : Program} (hfr : FragW3 p) (hcs : W3.ContSyn p)
     (hcl : W3.CancelLive p)
     (hc : check p = []) (hf : FuelOK p) (hs : SynOK p) (hconv : ∃ K, Converged p K)
-    (hlen : (rootsOf p).length ≤ Check.maxInsts) (hfn : FnNames p)
-    (hhn : HandlerSelf p) (hroot : RootStd p) :
+    (hlen : (rootsOf p).length ≤ Check.maxInsts) (hps : ∀ K, Converged p K → CallsPause p K)
+    (hfn : FnNames p) (hhn : HandlerSelf p) (hroot : RootStd p) :
     ∃ C, W2.check₂ p C = true :=
   let hn := (unit_declsOK (checkProgram_parts (checkProgram_nil hc)).1).names
   check_refines_check₂ (fun _ => all_fuel) tailB_fuel hfr ⟨hcs, hcl⟩ hc hf hs hconv hlen
-    (mut_answersOK (.inl hfr) (.of hfr) hn) (mut_answersLive (.inl hfr) (.of hfr) hn) hfn hhn hroot
+    (mut_answersOK (.inl hfr) (.of hfr) hn) (mut_answersLive (.inl hfr) (.of hfr) hn) hps hfn hhn
+    hroot
 
 /-- `KW.check` refines `check₂` on W₂, under the W₂ side conditions only. -/
 theorem check_refines_check₂_W2 {p : Program} (hw : W2.inW2 p = true)
     (hc : check p = []) (hf : FuelOK p) (hs : SynOK p) (hconv : ∃ K, Converged p K)
-    (hlen : (rootsOf p).length ≤ Check.maxInsts) (hfn : FnNames p)
-    (hhn : HandlerSelf p) (hroot : RootStd p) :
+    (hlen : (rootsOf p).length ≤ Check.maxInsts) (hps : ∀ K, Converged p K → CallsPause p K)
+    (hfn : FnNames p) (hhn : HandlerSelf p) (hroot : RootStd p) :
     ∃ C, W2.check₂ p C = true :=
   check_refines_check₂_W3 (.inl hw) (W3.w3Side_of_inW2 hw).1 (W3.w3Side_of_inW2 hw).2 hc hf hs hconv
-    hlen hfn hhn hroot
+    hlen hps hfn hhn hroot
 
 /-- `KernelSound` restricted to W₂, about `KW.check`, under the same side conditions. -/
 theorem kw_check_sound {p : Program} (hw : W2.inW2 p = true)
     (hc : check p = []) (hf : FuelOK p) (hs : SynOK p) (hconv : ∃ K, Converged p K)
-    (hlen : (rootsOf p).length ≤ Check.maxInsts) (hfn : FnNames p)
-    (hhn : HandlerSelf p) (hroot : RootStd p) :
+    (hlen : (rootsOf p).length ≤ Check.maxInsts) (hps : ∀ K, Converged p K → CallsPause p K)
+    (hfn : FnNames p) (hhn : HandlerSelf p) (hroot : RootStd p) :
     Soundness.NeverStuck p :=
-  Soundness.w2_sound (check_refines_check₂_W2 hw hc hf hs hconv hlen hfn hhn hroot).choose_spec hw
+  Soundness.w2_sound (check_refines_check₂_W2 hw hc hf hs hconv hlen hps hfn hhn hroot).choose_spec
+    hw
 
 /-- `KernelSound` on W₂ ∪ W₃, about `KW.check`, under W₃'s side conditions (`W3.ContSyn`,
 `W3.CancelLive`) and W₂'s. -/
 theorem kw_check_sound_W3 {p : Program} (hfr : FragW3 p) (hcs : W3.ContSyn p)
     (hcl : W3.CancelLive p)
     (hc : check p = []) (hf : FuelOK p) (hs : SynOK p) (hconv : ∃ K, Converged p K)
-    (hlen : (rootsOf p).length ≤ Check.maxInsts) (hfn : FnNames p)
-    (hhn : HandlerSelf p) (hroot : RootStd p) :
+    (hlen : (rootsOf p).length ≤ Check.maxInsts) (hps : ∀ K, Converged p K → CallsPause p K)
+    (hfn : FnNames p) (hhn : HandlerSelf p) (hroot : RootStd p) :
     Soundness.NeverStuck p :=
   Soundness.frag_sound
-    (check_refines_check₂_W3 hfr hcs hcl hc hf hs hconv hlen hfn hhn hroot).choose_spec hfr.frag
+    (check_refines_check₂_W3 hfr hcs hcl hc hf hs hconv hlen hps hfn hhn hroot).choose_spec
+    hfr.frag
 
 end KW.Refine
 

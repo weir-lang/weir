@@ -694,7 +694,7 @@ impl<'p> Checker<'p> {
                 let inner = std::mem::replace(&mut ctx.destroyed_tparams, outer);
                 ctx.destroyed_tparams.extend(inner.iter().cloned());
                 if self.check_bound_names(bound, span) {
-                    self.within_check((ctx, flow), bound, (&info.eff, &inner), span);
+                    self.within_check((ctx, flow), (bound, b), (&info.eff, &inner), span);
                     self.callback_edges_within(
                         ctx,
                         &info.eff.calls,

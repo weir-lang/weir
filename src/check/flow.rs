@@ -3093,7 +3093,7 @@ impl GlueUse {
         sum.hold_loans_at(&got, &mut self.held);
         self.loans
             .push((sum.loans.clone(), got.clone(), s.name.clone()));
-        self.used.extend(got);
+        self.runs.push((sum, got));
     }
 
     /// What glue of the type arguments one of these glues destroys does over the capabilities
@@ -3105,14 +3105,14 @@ impl GlueUse {
 }
 
 /// What the drop glue a destruction runs tells the destroy site, as a callee's summary tells a
-/// call: the capabilities it uses, why it may migrate (R-Migrate) or reach a scheduling point
+/// call: each glue with the capabilities it uses, why it may migrate (R-Migrate) or reach a scheduling point
 /// (R-Loan), empty if it may not (R-Bound), the receiver loans it may hold at one (`held`), and
 /// per glue the loans it holds on its capability parameters with what was supplied for them
 /// (R-Loan). `own`: per glue, what it does by itself (`Acts::own`). `kept`: the R-Envelope
 /// records it could not judge, which the code around it exports.
 #[derive(Default)]
 pub(super) struct GlueUse {
-    pub(super) used: Vec<CapInfo>,
+    pub(super) runs: Vec<(std::sync::Arc<InstSummary>, Vec<CapInfo>)>,
     pub(super) migrates: Fact,
     pub(super) sched: Fact,
     pub(super) held: Eff,

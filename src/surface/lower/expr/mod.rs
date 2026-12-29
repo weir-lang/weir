@@ -1353,6 +1353,44 @@ impl<'a> BodyLowerer<'a> {
         Some(caps?.iter().map(|c| self.written_cap(c)).collect())
     }
 
+    /// Reports each of `caps`, written at the call or `new` at `at`, that names a local owning a
+    /// region, which is no capability: it gives one by `with`, as a borrow of it does not
+    /// (R-Owner). Alone, its help writes that.
+    fn owner_as_cap(&mut self, caps: &[CapArg], at: Span) {
+        for c in caps {
+            let CapArgKind::Name(n) = &c.kind else {
+                continue;
+            };
+            let owns = (self.lookup_local(n))
+                .is_some_and(|t| matches!(self.infer.shallow_resolve(&t), ITy::Owner(..)));
+            if self.caps.lookup_by_name(n).is_some() || !owns {
+                continue;
+            }
+            let msg = format!(
+                "`{n}` owns a region and is no capability: inside `with {n} {{ … }}` the `Alloc` in scope serves it"
+            );
+            let mut e = SurfaceError::new(SRule::Cap, c.span, msg);
+            if let [_] = caps {
+                let point = |p: u32| Span { lo: p, hi: p, ..at };
+                let brackets = Span {
+                    lo: c.span.lo - 1,
+                    hi: c.span.hi + 1,
+                    ..c.span
+                };
+                e.fix = Some(Box::new(EditFix {
+                    title: format!("write `with {n} {{ … }}` around it, and no `[{n}]`"),
+                    applicable: true,
+                    edits: vec![
+                        (point(at.lo), format!("with {n} {{ ")),
+                        (brackets, String::new()),
+                        (point(at.hi), " }".to_string()),
+                    ],
+                }));
+            }
+            self.errors.push(e);
+        }
+    }
+
     /// The local `id` names; the use is recorded against its binder.
     pub fn use_local(&mut self, id: &ast::Ident) -> Option<Local> {
         let local = self.local(&id.name)?.clone();
@@ -2141,6 +2179,7 @@ impl<'a> BodyLowerer<'a> {
                 targs,
                 init,
             } => {
+                self.owner_as_cap(cap.as_slice(), span);
                 let cap = cap.as_ref().map(|c| self.written_cap(c));
                 self.lower_new(cap.as_ref(), path, targs.as_deref(), init, span, expected)
             }
@@ -2150,6 +2189,7 @@ impl<'a> BodyLowerer<'a> {
                 caps,
                 args,
             } => {
+                self.owner_as_cap(caps.as_deref().unwrap_or_default(), span);
                 let caps = self.written_caps(caps.as_deref());
                 self.lower_call(
                     callee,

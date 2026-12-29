@@ -4900,11 +4900,10 @@ impl<'p> Checker<'p> {
             }
             // It runs inside the bounded extent, so its edges are the extent's (R-Residual
             // clause 5); an envelope's edges are R-Envelope's `ε_f` comparison (unconstrained here).
-            let extra = c.eff.edges().minus(allowed.edges);
-            if extra != Edges::default() {
-                let msg = format!("{what}, but it takes edges {extra}, which `{a}` excludes");
-                let at = c.eff.edge_site(extra).unwrap_or(arg.span);
-                self.err_blamed(rule, at, msg, Vec::new(), vec![c.eff.edges_why(extra)]);
+            for x in c.eff.beyond(allowed.edges) {
+                let msg = format!("{what}, but {x}");
+                let at = x.at.unwrap_or(arg.span);
+                self.err_blamed(rule, at, msg, Vec::new(), vec![x.why]);
             }
             // A closure carries the capabilities it captures (R-BoundSupply clause 2): one of an
             // effect the bound admits is handed to the callee; any other is in the residual.
@@ -5218,7 +5217,7 @@ impl<'p> Checker<'p> {
     pub(super) fn within_check(
         &mut self,
         (ctx, flow): (&Ctx, &Flow),
-        written: &BoundExpr,
+        (written, body): (&BoundExpr, &Block),
         (eff, destroyed): (&Eff, &BTreeSet<String>),
         span: Span,
     ) {
@@ -5243,15 +5242,16 @@ impl<'p> Checker<'p> {
                 self.err_noted(rule, at, msg, note());
             }
         }
-        let edges = eff.edges();
-        if !edges.subset(bound.edges) {
-            let extra = edges.minus(bound.edges);
-            let msg = format!(
-                "this block takes edges {edges}, but `{a}` admits only edges {}",
-                bound.edges
+        for x in eff.beyond(bound.edges) {
+            let msg = format!("{x}, but this block promises not to");
+            let notes = x.through(body).into_iter().chain(note()).collect();
+            self.err_blamed(
+                Rule::Residual,
+                x.at.unwrap_or(span),
+                msg,
+                notes,
+                vec![x.why],
             );
-            let at = eff.edge_site(extra).unwrap_or(span);
-            self.err_blamed(Rule::Residual, at, msg, note(), vec![eff.edges_why(extra)]);
         }
         // A capability from outside it uses, and one it runs as the backing of an owner from
         // outside (an allocation through it, a `gen_new`, a callee entering it: `eff.backs`),
@@ -9879,9 +9879,9 @@ impl Ctx {
     }
 }
 
-/// R-Call: a call's edges come from the declared kinds of the capabilities passed; its A
-/// edge through capability `i` only from the ops `callee`'s summary may abort through
-/// (`InstSummary::aborts`), or from any op without one.
+/// R-Call: a call's edges come from the declared kinds of the capabilities passed; through
+/// capability `i` only from the ops `callee`'s summary may abort or pause through
+/// (`InstSummary::aborts`, `InstSummary::pauses`), or from any op without one.
 pub(super) fn call_eff(
     caps: &[CapInfo],
     callee: Option<&InstSummary>,
@@ -9902,13 +9902,23 @@ pub(super) fn call_eff(
         let sh = shields(shield, c.level);
         let ops = callee.and_then(|s| s.abort_ops(i));
         let a_why = c.kinds_cause(ops.as_ref(), ONLY_A, sh);
-        let mut ed = c.sig.edges(sh);
-        ed.a = !a_why.is_empty();
+        let pauses =
+            |op: &str| callee.is_none_or(|s| s.pauses.get(&i).is_some_and(|o| o.contains(op)));
+        let ed = Edges {
+            a: !a_why.is_empty(),
+            s: (c.sig.kinds.iter()).any(|(op, k)| op_edges(*k, sh).s && pauses(op)),
+        };
         let raise = c.raises_through(ops.as_ref());
         enter_cap(&mut e, c, (ed, raise), || a_why, None);
+        // Beside the pause, which `enter_cap` tells alone: a round that learns the callee pauses
+        // takes back no cause of an earlier one.
+        if ed.s && c.sig.sched {
+            e.schedule(c.cause(Narrowing::Attr(BoundAttr::Quiet)));
+        }
         for (op, k) in &c.sig.kinds {
             let mut ed = op_edges(*k, sh);
             ed.a &= ops.as_ref().is_none_or(|o| o.contains(op.as_str()));
+            ed.s &= pauses(op);
             e.take(c, op, ed);
         }
         // The ops the callee may abort through run their clauses there, escapes and all.

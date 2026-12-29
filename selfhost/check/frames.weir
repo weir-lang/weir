@@ -63,7 +63,7 @@ pub fn framed(cx: &mut Cx, f: &Follow, asked: &mut Buf<(usize, Need)>) with Chec
                         continue
                     };
                     let caps = supplies_of(cx, caps);
-                    if !suspends(cx, f, u, caps) { continue };
+                    if f.call_waits(cx, u, g, caps).is_empty() { continue };
                     match first_alloc(cx, cx.prog.fun(g).caps) {
                         Some(i) => if i < caps.len() {
                             let b = caps[i];
@@ -133,12 +133,16 @@ fn guards(cx: &Cx, f: &Follow, u: usize, h: HandlerId, k: u32) -> Bool with Allo
 
 // The place among what a call of `g`, given `caps` in unit `u`, supplies of the allocator that its frame is
 // a chunk of (clause 5).
-pub fn taken_from(cx: &Cx, f: &Follow, u: usize, g: FnId, caps: &[By]) -> Option<usize> with Panic {
+pub fn taken_from(cx: &Cx, f: &Follow, u: usize, g: FnId, caps: &[By]) -> Option<usize> with
+    Alloc,
+    Panic,
+{
     let v = f.unit_of(g)?;
     if cx.cycles.is_empty() || cx.cycles[u] != cx.cycles[v] || cx.prog.fun(g).foreign.is_some() {
         return None
     };
-    if suspends(cx, f, u, caps) { first_alloc(cx, cx.prog.fun(g).caps) } else { None }
+    if f.call_waits(cx, u, g, caps).is_empty() { return None };
+    first_alloc(cx, cx.prog.fun(g).caps)
 }
 
 // What the frame of a boxed closure that is called in unit `u`, given `caps`, is a chunk of (clause 12).
@@ -210,7 +214,7 @@ fn calls(f: &Follow) -> Buf<Edge> with Alloc, Panic {
     out
 }
 
-// Whether a call given `caps` in unit `u` may suspend through one.
+// Whether a box called in unit `u` with `caps` may suspend through one.
 fn suspends(cx: &Cx, f: &Follow, u: usize, caps: &[By]) -> Bool with Panic {
     caps.iter().any(|b| f.waits(cx, u, *b))
 }

@@ -543,6 +543,10 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-loan-closure-with-a-loop-ends-its-own-capture** ❌ R-Loan: `twice` runs `c` again, and the loop in `c` ends the box that the `&mut` it came with points into
 
+**A-loan-closures-own-capability-is-left-a-live-borrow** ✅ the closure stores its parameter where its own capability lends, twice, and nothing writes what it borrows
+
+**R-loan-closures-own-capability-is-left-an-ended-borrow** ❌ R-Loan: the closure stores `&*p` where its own capability lends, then writes `*p`, and is called with `e`
+
 **A-loan-kept-operand** ✅ value 9: R-loan-kept-operand's neighbours: a result that holds no loan of the operand ends none, and one that does ends none of another field, nor what is read before (decision 16735)
 
 **R-loan-kept-operand** ❌ R-Loan: `ro(&mut a)`, whose result keeps the operand's loan, takes it as `&a` would, ending the `&mut a` held beside it: in a literal, in a store, in a `let` (clause 16; decision 16735)
@@ -574,6 +578,10 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 **R-loan-throw-leaves-a-borrow-stored-through-a-parameter** ❌ R-Loan: `f` stores `&*o` in `*q`, writes `*o` and throws: the caller has `q` past the abort
 
 **R-loan-throw-leaves-a-borrow-stored-where-an-op-lends** ❌ R-Loan: `f` stores `&*o` in what `e` lends, writes `*o` and throws: the borrow is there past the abort
+
+**A-loan-tracked-arena-ended-before-what-its-glue-wrote-is-read** ✅ the glue that ending `t` runs writes `x`, which is read once `t` has ended
+
+**R-loan-tracked-arena-holds-what-its-glue-writes** ❌ R-Loan: the glue that ending `t` runs writes `x` by the `&mut` that a value in it holds, which `&x` ended
 
 **R-loan-value-set-in-a-once-cell** ❌ R-Loan: the cell keeps the borrow that `try_set` was handed, of `o` through `s.w`, which the write to `*s.w` ends
 
@@ -1095,7 +1103,7 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 
 **A-spawn-child-captures-arena-over-excl** ✅ R-Spawn: as R-spawn-child-arena-over-excl with the task only borrowing the arena: it allocates nothing, so its identity set holds no backing (value 1)
 
-**R-spawn-child-installs-nursery-callee-spawns** ❌ R-Spawn, R-FrameAlloc, R-Migrate: as R-spawn-child-installs-nursery-over-excl with the inner hand-over in a callee given `k`: the call enters `k` and its table's `t`
+**R-spawn-child-installs-nursery-callee-spawns** ❌ R-Spawn, R-FrameAlloc: as R-spawn-child-installs-nursery-over-excl with the inner hand-over in a callee given `k`: the call enters `k` and its table's `t`
 
 **R-spawn-child-installs-nursery-in-clause** ❌ R-Spawn, R-Bound: a task installs `Run[th, t]`, whose clause installs an executor whose table allocates over its Δ_inst and hands a task to it: performing on `w` enters `t` on the task's thread
 
@@ -1143,7 +1151,17 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 
 **R-ambient-glue-element-arg** ❌ R-Residual: a function within `{ Alloc, diverge }` destroys a `Buf<Noisy>`, whose glue destroys its elements with `destroy_raw`, and `Noisy`'s glue calls an extern (decision 680)
 
+**A-bound-canonical-handler-beside-an-unsafe-one** ✅ `put` performs on `canon Put<K2>`, whose clause has no `unsafe` code, whatever that of `Put<K>` has
+
+**R-bound-closures-own-capability-is-no-terminal-one** ❌ R-Bound: `held` asks that its `Panic` halts, and the closure hands it its own, whose type says that it may unwind
+
+**R-bound-fallible-clause-aborts-past-a-resume** ❌ R-Bound: the body that `a` resumes may perform `go`, whose clause aborts by `q` past the `resume`, where `l` is held
+
+**A-bound-fallible-clause-aborts-past-a-resume-in-its-tail** ✅ the body that `a` resumes may perform `go`, whose clause aborts by `q`, and `a` holds nothing across the `resume`
+
 **R-bound-groundcharge-par** ❌ R-GroundCharge, R-Bound: a `par` inside `within realtime { … }` in a handler's `finally`
+
+**R-bound-panic-past-the-unsafe-code-of-a-canonical-handler** ❌ R-Bound: `put` performs on `canon Put<K>`, whose clause leaves `c.p` out of bounds while `idx` may panic, in `unsafe` code
 
 **R-bound-resume-answer-held-across-a-throw** ❌ R-Bound: the clause throws while it holds what the `resume` answered, an `Arena` of the continuation, with no guard
 
@@ -1196,6 +1214,8 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 **R-glue-recursive-field-diverges** ❌ R-Residual: destroying a `Buf<List>` runs `List`'s glue, which destroys the `List` its field boxes: a call-graph cycle, `diverge` (decision 871)
 
 **A-glue-recursive-through-buf** ✅ R-NoAmbient clause 2: destroying a `Tree` whose children are a `Buf<Tree>` performs no `diverge`, as destroying a recursive enum through `Box` never did (decision 871)
+
+**R-guard-moved-set-by-the-outer-guard-and-ended-by-the-inner** ❌ W-GuardMoved: the guard sets `b`, which is gone by then, and only a guard within it would end the new one
 
 **R-guard-reads-ended-state** ❌ R-Bound: an `on_abort` guard outside a `with` reads a borrow of its state, which an abort crossing the `with` ended first
 
@@ -1864,6 +1884,60 @@ Shared setup, unless stated otherwise:
 
 **R-panic-unwind-linear** ❌ R-Edge(A)
 
+**A-pause-call-of-what-only-reads** ✅ a function within `edges {A}` calls one that is given a suspending op and performs a `tail` one
+
+**R-pause-call-of-what-waits** ❌ R-Residual: a function within `edges {A}` calls one that performs a `linear` op, which takes no A edge
+
+**R-pause-callback-given-a-capability** ❌ R-Residual: a callee gives its callback a capability with a suspending op: the closure is not seen, so every op counts
+
+**A-pause-clause-reads-its-installers** ✅ a callee performs a `once` op whose clause performs a `tail` one of what its handler was given
+
+**R-pause-clause-waits-on-its-installers** ❌ R-Residual: a callee performs an op whose clause pauses through the capability its handler was given
+
+**R-pause-conditional-glue-waits** ❌ R-Residual: a call destroys its argument on one path alone, by glue that pauses
+
+**A-pause-excl-clause-calls-what-reads** ✅ a clause of an exclusive handler calls a function given a suspending op of an outer capability, which performs a `tail` one
+
+**A-pause-finally-hands-its-own-op-on-that-reads** ✅ a `finally` gives its own capability to a function that performs only its `tail` op
+
+**A-pause-finally-reads** ✅ a callee installs a handler whose `finally` performs a `tail` op of an effect that has suspending ones
+
+**R-pause-finally-waits** ❌ R-Residual: a callee installs a handler whose `finally` pauses
+
+**A-pause-generic-reads** ✅ a generic function that performs a `tail` op pauses at no instance
+
+**R-pause-generic-waits** ❌ R-Residual: a generic function that pauses does so at each instance
+
+**A-pause-glue-reads** ✅ a `destroy` runs glue that is given a suspending op and performs a `tail` one: no S edge
+
+**R-pause-glue-waits** ❌ R-Residual: a `destroy` runs glue that pauses
+
+**A-pause-included-effect-reads** ✅ a capability of an effect that includes another is given for the included one, which the callee only reads
+
+**R-pause-included-effect-waits** ❌ R-Residual: a capability of an effect that includes another is given for the included one, which the callee pauses through
+
+**A-pause-lock-callback-calls-what-reads** ✅ code under a lock calls a function given a suspending op, which performs a `tail` one
+
+**R-pause-lock-callback-calls-what-waits** ❌ R-Envelope: code under a lock calls a function that pauses
+
+**A-pause-mutual-recursion-reads** ✅ two functions that call each other pause through nothing: the least fixpoint of `pauses`, and no frame of either is a chunk of an `Alloc`
+
+**R-pause-mutual-recursion-waits** ❌ R-Residual: one of two functions that call each other pauses, so a call of the other does
+
+**R-pause-recursion-waits-without-alloc** ❌ R-FrameAlloc: a recursive function that pauses takes no `Alloc`: its frames nest without bound (R-FrameAlloc clause 5)
+
+**A-pause-strict-handler-read-across-an-rc** ✅ a call given a `strict` handler's capability that performs only its `tail` op is no migration point: an `Rc` is live across it
+
+**R-pause-strict-handler-wait-across-an-rc** ❌ R-Migrate: a call that pauses through a `strict` handler's capability moves the caller's frames: an `Rc` may not be live across it
+
+**A-pause-tail-clause-destroys-what-reads** ✅ a `tail` clause ends a value whose glue performs only the `tail` op of what it is given
+
+**R-pause-tail-clause-on-a-cycle** ❌ R-Conform, R-FrameAlloc: a `tail` clause calls the function that installs its handler, which pauses: the rounds settle, and the clause lets an S edge out
+
+**A-pause-tail-clause-on-a-cycle-reads** ✅ a `tail` clause calls the function that installs its handler with a capability that has a suspending op, which neither performs
+
+**R-pause-type-parameter-glue-waits** ❌ R-Residual: a call destroys a value of a type parameter with a capability that may pause: glue that is not seen counts every op
+
 **A-residual-arena-box-destroy-bounded** ✅ R-Residual: a `dyn` box allocated in an arena is destroyed inside `within names only {} ground {halt}`, which charges nothing: a box carries no backing (decisions 10903, 11381; value 12)
 
 **R-residual-state-owner-installed** ❌ R-Residual: a function within an alias excluding `Alloc` installs a handler over an arena it was handed, whose clause allocates through it
@@ -1906,13 +1980,21 @@ Shared setup, unless stated otherwise:
 
 A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J left 240 surviving mutants. Each case below kills at least one survivor that changes a rule or monitor decision (§7). They are part of M0's exit criterion.
 
+**R-closure-borrow-region-borrow-handed-beside-an-owner** ❌ W-ClosureBorrow: the closure hands `opy` a borrow of the storage of the region of `y` beside an owner of its caller, whose release may run any code
+
 **R-closure-borrow-store-in-a-mutex-its-capability-lends** ❌ W-ClosureBorrow: the closure handed to `app` stores its parameter in a mutex that an op of its own capability lends
+
+**R-closure-borrow-stores-what-a-resume-answered** ❌ W-ClosureBorrow: the closure stores in what the state borrows a borrow that the `resume` answered, read by a borrow of `g`
 
 **A-const-canon-other-type** ✅ each `const` resolves `canon Eq` at a type whose handler reads none, while `Eq`'s handler for `U` reads them all
 
 **R-const-cycle-through-canon** ❌ W-Const: each `const`'s initialiser resolves `canon Eq` to a handler that reads it: at a type it names, through a bound, a nested capability, a derived handler's field
 
 **A-ensure-fact-value-of-canon-with** ✅ R-EnsureFact clause 4: the value of a call that ensures it, answered past the `with` of a canonical handler or of a handler around that, in a payload, an integer or a field
+
+**A-escape-borrow-out-of-a-region-of-what-outlives-it** ✅ `(*w.r).q` borrows `z`, which is there past `destroy w`
+
+**R-escape-borrow-out-of-a-region-that-holds-its-own** ❌ R-Escape: `(*w.r).q` was made a borrow of `*w.s`, which lies in the region that `w` owns, so `b` is one of it past `destroy w`
 
 **R-escape-closure-stores-where-its-own-capability-lends** ❌ R-Escape: the closure stores `&x` in what an op of its own capability lends, and is called with `h`, whose state leads to `r`
 
@@ -1962,6 +2044,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-handout-state-store-resume** ❌ R-HandOut: R-handout-state-store-op-result through a `once` clause's `resume` value, `&mut self.r` handed to the resumed body, which stores `&x` into the state (R-HandOut clause 8)
 
+**R-handout-trait-clause-fills-an-argument-from-its-state** ❌ R-HandOut: the clause of a trait op puts in `*o` what a field of its handler borrows, and the row of the op names no effect that lends
+
 **R-handout-trait-fielded-lends-field** ❌ R-HandOut: a user handler with a field for a trait effect hands out, from an op declaring no origins, the `&mut` its `Box` field holds; `g`, handed it as a capability parameter, stores a borrow of its own local through the result
 
 **R-handout-trait-op-answers-a-struct-that-borrows-its-argument** ❌ R-HandOut: `make` declares that it answers with a value of the type parameter, and its clause answers with a struct that holds its argument's borrow
@@ -1969,6 +2053,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 **R-loan-lock-cap-op-self-loan** ❌ R-Escape: a function locks the `&Mutex` its capability's op hands out and stores a borrow of the payload into the payload; `main` destroys the mutex, whose glue reads it
 
 **A-lock-runs-a-named-closure-that-keeps-nothing** ✅ the lock runs `f`, a closure bound before, which writes the payload and keeps no borrow of it
+
+**R-owner-tracked-arena-assigned-back-to-itself** ❌ R-Owner: `t` was moved out and assigned back, and the region that `alloc_ref` names went with the value that left
 
 **R-residual-block-dyn-alloc** ❌ R-Residual: boxing a closure asks its `Alloc` for storage, which a `within` block that excludes `Alloc` does not admit
 
@@ -1979,6 +2065,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 **R-spawn-delta-holder-param-referent** ❌ R-Spawn: R-spawn-delta-holder-later with the instance built inside a helper over a parameter's `&Mutex[&Node]`, so the holder is reached through the parameter's referent
 
 **R-spawn-delta-holder-relay** ❌ R-Spawn: R-spawn-delta-holder-later with a fieldless relay `S2` over the instance holding the mutex, serving a copy `Vis0` of the effect, handed to `C`
+
+**R-store-by-a-relay-installed-here** ❌ R-Store: `put` stores `&y` where `w` lends, and `w` lends on what `e` does, which this code was given
 
 **A-store-canon-nested-declared-origins** ✅ value 7: a canonical handler's clause hands `put` a borrow of its own local and an `&mut` of another, which `put` stores through the result of its nested trait capability's `mk`, an op declaring that result borrows only its parameter
 
@@ -2059,6 +2147,8 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 **R-store-clause-parameter-in-the-mutex-its-field-borrows** ❌ R-Store: the clause stores its parameter, a borrow of the perform site, in the mutex that a field of its state borrows
 
 **R-store-in-a-mutex-that-an-op-lent** ❌ R-Store: `f` stores `&x` in the mutex that `e.get` lends, which is there after `x` has ended
+
+**R-store-in-what-a-trait-op-put-in-an-argument** ❌ R-Store: `t.fill` may put in `o` what `E` lends, by its row, so `*q = &y` is a store there
 
 **R-store-iter-param-held-element** ❌ R-Store: `nx` stores a borrow of its by-value parameter `u` into the iterator it is handed, beside returning an element borrow of the list the iterator holds
 
@@ -2918,9 +3008,9 @@ The generator's concurrency and retirement areas (decisions 49-53) found these.
 
 **A-retire-outer-region** ✅ R-Escape
 
-**R-spawn-callback-arg** ❌ R-Held, R-Bound, R-Migrate
+**R-spawn-callback-arg** ❌ R-Held, R-Bound
 
-**R-spawn-callback-capture** ❌ R-Bound, R-Escape, R-Migrate (R-Spawn in the body before decision 120)
+**R-spawn-callback-capture** ❌ R-Bound, R-Escape (R-Spawn in the body before decision 120)
 
 #### K.13 Mutation pass over decisions 49-54 (decision 55)
 
@@ -3102,7 +3192,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-migrate-closure-portable** ✅ A closure capturing only portable values may be live across a `strict` suspension (R-Migrate)
 
-**R-migrate-declared-edge** ❌ R-Migrate, R-UnusedCap
+**R-migrate-declared-edge** ❌ R-Migrate
 
 **R-migrate-loop-cap-arg** ❌ R-Migrate
 
@@ -6767,9 +6857,9 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-conform-raise-clause-destroys-what-may-suspend** ❌ R-Loan, R-Conform: a `raise` clause destroys a value whose glue performs a `once` op of an outer capability: an S edge no `raise` clause may have, which resumes no body that could take it
 
-**R-conform-tail-clause-calls-with-a-suspending-capability** ❌ R-Conform, R-Loan: `f` performs only the `tail` op of `c`, but a call takes the S edges of all it is given (R-Call), and a `tail` clause lets none out
+**R-conform-tail-clause-calls-with-a-suspending-capability** ❌ R-Conform, R-Loan: `f` performs the `once` op of `c`, so a call of it takes that S edge (R-Call), and a `tail` clause lets none out
 
-**R-conform-tail-clause-destroys-with-a-suspending-capability** ❌ R-Conform, R-Loan: the glue of `S` performs only the `tail` op of `c`, but ending a value takes the S edges of what its glue is given, as a call does
+**R-conform-tail-clause-destroys-with-a-suspending-capability** ❌ R-Conform, R-Loan: the glue of `S` performs the `once` op of `c`, so ending a value takes that S edge, as a call does
 
 **R-const-length-of-another-type-silences-the-unit** ❌ W-Const, R-UnusedCap: `f` and `g` name `K`, a `u32`, as a length, so neither is judged further: the `Bool` that is a number and the unused `t` go unsaid; `h`, which does not, is judged
 
@@ -6941,7 +7031,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-loan-call-given-a-suspending-capability** ❌ R-Loan, R-Conform: a `tail` clause of an exclusive handler calls `g` with a capability that has a `once` op, which `g` only reserves: a call takes the S edges of what it is given, not of what it performs
 
-**R-loan-clause-destroys-glue-that-may-suspend** ❌ R-Loan, R-Conform: a `tail` clause of an exclusive handler destroys a value whose glue declares a capability with a `once` op: the declaration counts, though the glue performs nothing on it
+**R-loan-clause-destroys-glue-that-may-suspend** ❌ R-Loan, R-Conform: a `tail` clause of an exclusive handler destroys a value whose glue performs a `once` op
 
 **R-loan-closure-repointed-first-closure** ❌ R-Loan: a closure whose body begins with another one writes through a pointer that was made to lead elsewhere since
 
@@ -9681,7 +9771,7 @@ Every function is checked once, reachable or not, under bounds on its capability
 
 **R-bound-once-result-deps** ❌ R-Escape, R-Escape
 
-**R-bound-spawn-dispatch** ❌ R-Bound, R-Migrate
+**R-bound-spawn-dispatch** ❌ R-Bound
 
 **A-bound-tail-result-local** ✅ One check of `get` serves `handler F(r: &Int) for Rd { tail peek() { self.r } }` and `handler T(n: Int) for Rd { tail peek() { &self.n } }`
 
@@ -11027,6 +11117,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-bound-inside-held-task-of-a-parameters-field** ❌ R-Bound: a task captures a local that borrows a field of what parameter `l` points to, so the parameter must be there until the executor ends
 
+**R-bound-task-aborts-by-a-canonical-handlers-clause** ❌ R-Bound: the task calls the clause of `canon Go<Int>`, which was given `p` and may abort by it
+
 **R-bound-task-calls-a-callback-by-another-name** ❌ R-Bound: the task calls `g`, a local that `f` bound to its callback, so what the callback captures must be there until the executor ends
 
 **R-bound-task-performs-on-a-capability-inside-its-executor** ❌ R-Bound: `f` starts on `t` a task that runs a boxed closure on `p`, whose `with` is inside that of `t`: `p` ends first
@@ -11038,6 +11130,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **A-closure-handed-received-rc-reborrow** ✅ R-Store clause 18: `f` reborrows its `& &Rc[heap] S2` parameter, `hh = &*x`, and hands `run0` a closure calling `r1(hh)`, which only reads through the `&mut` the payload holds, the one borrow there, so nothing is stored in it (refused from decision 7774 to decision 16981)
 
 **R-closure-repoint-captured-holder** ❌ W-ClosureBorrow, R-Escape: a closure re-points its captured holder's `&mut` field at a local of its body; a capture is no local of this code, so the store is no strong update and `h` keeps `k`'s loan past the body (decision 9393)
+
+**R-escape-clause-hands-on-a-handle-of-its-state** ❌ R-Escape: the task reads `p`, a handle that a field of the state holds, and who installs the handler is told of no task, though `al` serves the region
 
 **R-escape-rc-handle-ends-borrow** ❌ R-Escape: a borrow of what an `Rc` holds, taken in place, is over where the handle is destroyed or moved
 
@@ -14850,6 +14944,8 @@ Each fact form of the M3 fragment (R-OverflowFact clauses 2–16, R-EntryFact, R
 **A-fact-borrow-kept-callback-alloc** ✅ R-EntryFact: `len` read through a borrowed `Buf` keeps its fact across a callback call and an allocating `buf_push` on another buffer
 
 **A-fact-ensured-ghost-of-a-signed-type** ✅ `b` is an `Int`, and the test says that it is at least 1
+
+**R-name-assigned-in-a-loop-over-a-struct-of-structs** ❌ W-Name: the prover ends on a loop that gives `x.a` a value of no known type and then reads a field of it, whose path it had made longer at each turn
 
 **R-overflow-fact-closure-writes-by-a-copy** ❌ R-OverflowFact: a closure writes `p.b` by a local of its own that is a copy of `p`
 

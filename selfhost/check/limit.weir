@@ -7,20 +7,21 @@
 // not reported here.
 use std::buf::{Buf};
 use std::string::{String};
-use ast::{Edges, GroundAtom, Kind};
+use ast::{Edges, GroundAtom};
 use check::cx::{CapId, Cx};
 use check::decl::{Admits, CapParam, EffectAt, FnId};
 use check::frames::{gives_back};
 use check::limits;
 use check::limits::{WHOLE, admits_all, bit, is_within, owners, row_of};
 use check::report::{Checking, Rule};
-use check::row::{Act, Atom, By, CodeId, Did, Follow, GROUNDS, Given_, Passed, Taker, Unit_, aborts, charge, own_effect, supplies_of};
+use check::row::{Act, Atom, By, CodeId, Did, Follow, GROUNDS, Given_, Passed, Taker, Unit_, aborts, charge, own_effect, pauses, root_aborts, supplies_of};
 use check::say_cap::{ground_name};
 use check::say_supply;
-use check::say_supply::{Site};
+use check::say_supply::{Breaks, Site};
 use check::show;
 use check::types::{EffectId};
 use elab::name;
+use elab::name::{Name};
 use table::{Span, rows};
 
 pub fn admits(cx: &Cx, l: Admits, a: Atom) -> Bool with Panic {
@@ -73,8 +74,13 @@ struct Leaving: forget copy {
     line: u32,
     // Whether the act itself is to blame, not the code it is in (clause 4).
     event: Bool,
-    // What it does; `None`: it takes an edge.
-    what: Option<Atom>,
+    what: What,
+}
+
+enum What: forget copy {
+    Does(Atom),
+    // It takes an edge through an op.
+    Takes(Breaks, Name, Act),
 }
 
 // The effects that `a` is charged for with no op of a capability in view: a built-in's use of one it
@@ -109,12 +115,39 @@ fn charged(cx: &mut Cx, f: &Follow, x: &Extent, a: Act) -> Buf<EffectId> with Al
     out
 }
 
-// Where what `x` does leaves `l`, once for each atom, once for its suspensions.
+// The first act of `x` that may pause, or that may abort whatever the unit is given, and the op: one that
+// may pause is told of as that where `l` excludes both.
+fn first(cx: &Cx, f: &Follow, x: &Extent, l: Admits, is: Breaks) -> Option<Leaving> with
+    Alloc,
+    Panic,
+{
+    let out: Option<(Act, usize, Name)> = None;
+    for &a in &x.acts[..x.own], at in 0usize.. {
+        let ops = if is is Pauses { f.pauses_at(cx, x.unit, a) } else { f.ops_of(cx, a, true) };
+        for &(b, op) in &ops {
+            if is_inside(x, b) { continue };
+            let k = f.kind_of(cx, x.caps, b, op) ?? continue;
+            // The caller answers for what a parameter's op does, but the root is as it is.
+            let asked = b is By::Param(_) && !(f.is_root(cx, x.unit) && root_aborts(k, op));
+            let kept = asked || pauses(k) && (a.shielded || !l.suspends);
+            if is is Breaks::Aborts && (!aborts(k) || kept) { continue };
+            let earlier = match out {
+                Some((c, j, o)) => a.line < c.line
+                    || at == j && cx.names.text(op) < cx.names.text(o),
+                None => true,
+            };
+            if earlier { out = Some((a, at, op)) }
+        }
+    };
+    let (a, _, op) = out?;
+    Some(Leaving { line: a.line, event: true, what: What::Takes(is, op, a) })
+}
+
+// Where what `x` does leaves `l`, once for each atom, once for its pauses and once for its aborts.
 fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with Alloc, Panic {
     let out: Buf<Leaving> = Buf::new();
     let met: Buf<Atom> = Buf::new();
-    let suspends = !l.suspends;
-    for &a in &x.acts, at in 0usize.. {
+    for &a in &x.acts {
         // Where the limit is written around it, one is R-GroundCharge's (check::limits `charges`).
         if a.did is Did::Grounds(_) && !x.alone { continue };
         let atoms = f.atoms_of(cx, a, Some(&x.inside));
@@ -147,17 +180,11 @@ fn leaves(cx: &mut Cx, f: &Follow, x: &Extent, l: Admits) -> Buf<Leaving> with A
             if fits || met.contains(&m) { continue };
             met.push(m);
             let itself = m is Atom::Ground(GroundAtom::Diverge);
-            out.push(Leaving { line: a.line, event: itself, what: Some(m) })
-        };
-        for &(b, op) in &f.ops_of(cx, a, true) {
-            if !suspends || x.own <= at { break };
-            if is_inside(x, b) { continue };
-            if let Some(Kind::Linear | Kind::Once) = f.kind_of(cx, x.caps, b, op) {
-                suspends = false;
-                out.push(Leaving { line: a.line, event: true, what: None })
-            }
+            out.push(Leaving { line: a.line, event: itself, what: What::Does(m) })
         }
     };
+    if !l.suspends { if let Some(w) = first(cx, f, x, l, Breaks::Pauses) { out.push(w) } };
+    if !l.aborts { if let Some(w) = first(cx, f, x, l, Breaks::Aborts) { out.push(w) } };
     out
 }
 
@@ -171,9 +198,9 @@ pub fn residual(cx: &mut Cx, f: &Follow, u: usize, caps: Span<CapParam>) -> Stri
     let (ground, named): (u8, Buf<EffectId>) = (0, Buf::new());
     for &w in &leaves(cx, f, &x, Admits { only: true, ground: 0, ..WHOLE }) {
         match w.what {
-            Some(Ground(g)) => ground |= bit(g),
-            Some(Effect(e)) => named.push(e),
-            None => (),
+            Does(Ground(g)) => ground |= bit(g),
+            Does(Effect(e)) => named.push(e),
+            Takes(_, _, _) => (),
         }
     };
     for a in &x.acts {
@@ -230,24 +257,9 @@ fn left(
 ) with Checking {
     cx.at = line;
     match w.what {
-        Some(m) => tells(r, line, || say_supply::does(cx, f, x.unit, s, l, m)),
-        None => tells(r, line, || say_supply::takes(cx, f, x.unit, s, l, edges(cx, f, x))),
+        Does(m) => tells(r, line, || say_supply::does(cx, f, x.unit, s, l, m)),
+        Takes(is, op, a) => tells(r, line, || say_supply::breaks(cx, f, x.unit, s, l, a, op, is)),
     }
-}
-
-// The edges that `x` takes to what is outside it.
-fn edges(cx: &Cx, f: &Follow, x: &Extent) -> Edges with Alloc, Panic {
-    let out = Edges { a: false, s: false };
-    for &a in &x.acts[..x.own] {
-        out.a |= a.did is Did::Aborts;
-        for &(b, op) in &f.ops_of(cx, a, true) {
-            if is_inside(x, b) { continue };
-            let k = f.kind_of(cx, x.caps, b, op) ?? continue;
-            out.a |= aborts(k);
-            out.s |= k is Kind::Linear | Kind::Once
-        }
-    };
-    out
 }
 
 // Judges unit `u`: its body where it has a limit, its `within` blocks, and the closures it gives to
@@ -421,7 +433,7 @@ fn given_leaves(
     let x = Extent::new(f, u, f.acts_of(u, c).copied().collect(), f.caps_of(cx, u), true, true);
     for &w in &leaves(cx, f, &x, l) {
         // A type's edges are what check::envelope holds it to.
-        if w.what.is_some() || r is Rule::Residual { left(cx, f, &x, l, w, s, r, w.line) }
+        if w.what is Does(_) || r is Rule::Residual { left(cx, f, &x, l, w, s, r, w.line) }
     };
     for &(k, _) in &callbacks(cx, f, u, &x.acts) {
         if !is_held(cx, f, u, k, l) && !is_bounded(cx, f, u, l) {

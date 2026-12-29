@@ -55,7 +55,7 @@ theorem scovK_succ (hP : CovP p K) {n : Nat} (hcs : ∀ m ≤ n, All p C m) (h :
   | abort l v => exact scovK_abort hn.e l v hd
   | let_ l x ann a b => exact scovK_let hc.ctlE hc.ctlC hn.e hn.c l x ann a b hd
   | if_ l c t e => exact scovK_if hc.ctlE hn.e hc.ctlB hn.b l c t e hd
-  | call l f ts cs args => exact scovK_call hc.ctlA hn.a l f ts cs args hd
+  | call l f ts cs args => exact scovK_call hP hc.ctlA hn.a l f ts cs args hd
   | perform l c op args => exact scovK_perform hc.ctlA hn.a l c op args hd
   | with_ l c hn' cs args body =>
     exact scovK_with hP n (fun m hm => (hcs m hm).ctlA) (fun m hm => (h m hm).a) (fun m hm => (h m hm).b)

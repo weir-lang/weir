@@ -2,13 +2,12 @@
 // limit (docs/core.md R-Residual, R-Envelope clause 12, R-BoundSupply). check::limit and check::extent
 // find what does; each keeps by number what the words here spell.
 use std::string::{String};
-use ast::{Edges};
 use check::cx::{Cx};
 use check::decl::{Admits, CapParam, Fn, FnId};
 use check::limits::{admits_all};
 use check::numbers::{DeriveRenumber, Renumber};
 use check::report::{Told, told};
-use check::row::{Atom, By, Follow, Unit_};
+use check::row::{Act, Atom, By, Did, Follow, Unit_};
 use check::say_cap;
 use check::say_cap::{Row, cap, ground_name, key, limit, row};
 use check::show;
@@ -16,7 +15,6 @@ use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use check::types::{EffectId, ParamId, Ty, TyId};
 use elab::name::{Name};
-use print_ty::{edges};
 use table::{rows};
 
 // The code that a limit holds.
@@ -138,25 +136,41 @@ pub fn does(cx: &Cx, f: &Follow, u: usize, s: Site, l: Admits, m: Atom) -> Told 
     noted(t, cx, s, l)
 }
 
-// It takes the edges `es`, not all of which its limit admits.
-pub fn takes(cx: &Cx, f: &Follow, u: usize, s: Site, l: Admits, es: Edges) -> Told with
-    Alloc,
-    Panic,
-{
-    let a = limit(cx, l);
-    let only = edges(Edges { a: l.aborts, s: l.suspends });
-    let of = edges(es);
+// The edge that an op takes, which a limit excludes.
+pub enum Breaks: copy {
+    Pauses,
+    Aborts,
+}
+
+// Its act `by` takes the edge `is`, through `op`, that its limit excludes.
+pub fn breaks(
+    cx: &Cx,
+    f: &Follow,
+    u: usize,
+    s: Site,
+    l: Admits,
+    by: Act,
+    op: Name,
+    is: Breaks,
+) -> Told with Alloc, Panic {
+    let does = if is is Pauses { "pause" } else { "abort" };
+    let o = show::text(cx, op);
     let t = match s {
-        Body(g) => told(
-            f"the body of `{function(cx, g)}` takes edges {of}, but `{a}` admits only edges {only}",
-        ),
-        Block(_) => told(f"this block takes edges {of}, but `{a}` admits only edges {only}"),
-        _ => {
-            let extra = edges(Edges { a: es.a && !l.aborts, s: es.s && !l.suspends });
-            told(f"{head(cx, f, u, s, l)}, but it takes edges {extra}, which `{a}` excludes")
-        },
+        Body(g) => told(f"`{o}` may {does}, but `{function(cx, g)}` promises not to"),
+        Block(_) => told(f"`{o}` may {does}, but this block promises not to"),
+        _ => return told(f"{head(cx, f, u, s, l)}, but `{o}` may {does}"),
+    };
+    // The callee's name may say it.
+    if let Did::Call(g, _) = by.did && !is_called(cx, g, op) {
+        t = t.note(by.line, f"`{function(cx, g)}`, called here, may {does} through `{o}`")
     };
     noted(t, cx, s, l)
+}
+
+// Whether `f` is a function called `op`, of whichever module.
+fn is_called(cx: &Cx, f: FnId, op: Name) -> Bool with Panic {
+    let rest = cx.names.text(cx.prog.fun(f).name).strip_prefix(cx.names.text(op)) ?? return false;
+    rest.is_empty() || rest.starts_with(b"__")
 }
 
 // It runs callback parameter `g` of unit `u`, which nothing holds to the limit.

@@ -1,10 +1,10 @@
 // corpus.md §5.K.207 R-conform-finally-hands-its-own-op-on ❌ R-Conform: `finally[c]` calls a function that performs on `c` while it matches on its state and `cancel`s after: an edge to `c` once its delimiter is gone
 // The call is made in one arm of a `match`, the `cancel` in tail position after it.
 //~ ERROR R-Conform @13
-//~ UNCHECKED outcome
+//~ UNCHECKED violation ambient
 enum Opt: forget copy { S(Int), N }
 effect E { once op park() -> Unit; tail op clear() -> Unit; }
-fn f[c: E]() -> Unit { c.clear() }
+fn f[c: E]() -> Unit { c.clear(); shield { c.park() } }
 handler H(mut e: Opt, mut q: Queue[Unit, once]) for E shared {
     once park() cont k { push(self.q, k) }
     tail clear() { self.e = N }

@@ -468,7 +468,7 @@ theorem h_suseOK {h : HandlerDecl} {sm : Summary} {hi : HandlerIface} {K : List 
       show KeepsLin sigs[j] s
       intro op k hl hks _
       obtain ⟨kw, hkw, hlk⟩ := hle'.2.1 op k hl
-      have := hc (edges_s_of hkw (kindLe_s hlk hks))
+      have := hc op (by simp [hkw, kindLe_s hlk hks])
       rw [hsa] at this; cases this
     | with_ hn i =>
       intro hns

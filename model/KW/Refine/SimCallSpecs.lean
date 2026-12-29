@@ -507,6 +507,27 @@ theorem call_qs_instSummary {u : Check.Inst} {s : St} :
       rfl, rfl, rfl⟩
   · exact Same.refl s
 
+/-- The callee's summary pauses through what the known one does. -/
+theorem call_qs_calleePauses {fd : FnDecl} {s : St} :
+    QS (Check.calleeSummary fd) s fun sm _ =>
+      ∀ smk, s.known.lookup (.body fd.name) = some smk →
+        sm.bounds = smk.bounds ∧ sm.pauses = smk.pauses := by
+  unfold Check.calleeSummary
+  refine qs_bind' (fr_instSummary _) (fun _ => by fr_tac)
+    (qs_mono call_qs_instSummary fun body s1 ⟨hs1, hb⟩ _ _ => ?_)
+  qs_bindc
+  apply qs_prog
+  intro _ _
+  qs_bindc
+  apply qs_get
+  intro _ _
+  dsimp only
+  have hk : s1.known = s.known := hs1.keeps.known
+  refine qs_pure fun smk hsk => ⟨?_, ?_⟩
+  · simp only [hk, hsk, Option.isSome_some, ite_true]; rw [hb, hsk]; rfl
+  · show body.pauses = smk.pauses
+    rw [hb, hsk]; rfl
+
 theorem call_qs_calleeSummary {fd : FnDecl} {s : St} :
     QS (Check.calleeSummary fd) s fun sm s' => Same s s' ∧
       ∀ smk, s.known.lookup (.body fd.name) = some smk → sm.bounds = smk.bounds ∧ sm.aborts = smk.aborts := by

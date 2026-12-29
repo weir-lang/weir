@@ -1,0 +1,41 @@
+# Decision 17009: a pause that a limit rules out names the op and the promise it breaks, with the
+# call it comes through and the limit as notes; an abort is told the same way. A function that
+# only reads the clock is within `nopause`, and `Clock {sleep: tail}` admits only a clock whose
+# `sleep` never pauses.
+-- file main.weir
+use std::sim::{SimClock};
+use std::time::{Clock, Duration, Instant, sleep};
+
+fn wait() with Clock { sleep(Duration::from_millis(1)) }
+
+fn reads() -> Instant within nopause with Clock { Instant::now() }
+
+fn waits() within nopause with Clock { wait() }
+
+fn steady() within nopause with Clock {sleep: tail} { sleep(Duration::from_millis(1)) }
+
+fn half(n: Int) -> Int with Throw { if n % 2 != 0 { throw("odd") }; n / 2 }
+
+fn main() -> Int {
+    with SimClock(0);
+    let from = reads();
+    waits();
+    steady();
+    from.elapsed().as_nanos()
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:8:40: error[R-Residual]: `sleep` may pause, but `waits` promises not to
+main.weir:8:40: note: `wait`, called here, may pause through `sleep`
+main.weir:8:19: note: `waits` runs within `nopause` here
+-- file aborts.weir
+fn half(n: Int) -> Int with Throw { if n % 2 != 0 { throw("odd") }; n / 2 }
+
+fn main() -> Int within edges {} with Throw { half(3) }
+-- run weir check --format short aborts.weir
+-- exit 1
+-- err
+aborts.weir:3:47: error[R-Residual]: `throw` may abort, but `main` promises not to
+aborts.weir:3:47: note: `half`, called here, may abort through `throw`
+aborts.weir:3:25: note: `main` runs within `edges {}` here

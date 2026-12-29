@@ -507,7 +507,8 @@ def perfHere (ci : CapInfo) (op : String) (kind : Kind) : Eff :=
                       diverge := dv, whyDiv := if dv then ci.cause (.attr .terminates) else [],
                       sched := ed.s || ci.sig.sched, whySched := ci.entrySched ed.s,
                       enters := Check.uniq ci.entered,
-                      suspOn := if ed.s then Check.uniq ci.entered else [] }
+                      suspOn := if ed.s then Check.uniq ci.entered else [],
+                      pauses := if ed.s then [(ci.uid, op)] else [] }
   if ed.a then ci.escapeInto (some [op]) here else here
 
 theorem perfHere_lvl {ci : CapInfo} {op : String} {k : Kind} (hed : (Check.kindEdges k).a = true) :

@@ -81,6 +81,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `eval(&**a)` with `a: &Box<Expr>`, `size(&*m)` with `m: &mut T`, at a call | `eval(a)`, `size(m)`: a call weakens the reference to the one it declares | 14 |
 | `Neg(b) => match &**b { Neg(inner) => …, _ => … }`, `match &**t { … }` with `t: &Box<Ty>` | `Neg(Neg(inner)) => …`, `match t { … }`: through a borrow a pattern reaches what a box holds | 14 |
 | `destroy old` (or an implicit drop, or a discarded `Some(v)`) of a value that frees, inside code within `realtime` | `dead.retire_or_abort(old)` into a `std::retire::Reclaimer` made before the limited code; `dead.reclaim()` after it | 15 |
+| `with Clock` on a function within `realtime` or `nopause` that calls `sleep` | `with Clock {sleep: tail}`: only a clock whose `sleep` never pauses is accepted; a function that only calls `Instant::now()` keeps `with Clock` | 15 |
 | `r.unwrap()` or `r.expect("m")` on a `Result` inside code within `realtime` or in a `terminal` clause | `r.ok().unwrap()`, `r.ok().expect("m")` or a `match`: `Result`'s own run the error's `Debug` to show it, which may diverge (`R-Residual`, `R-Conform`) | 15 |
 | `f: Box<dyn Fn(&[T]) -> T>` built with `Box::new(\|xs\| …)` | `f: Box<dyn Fn(&[T]) -> T>` built with `f: \|xs: &[T]\| …` | 16 |
 | `(*b).clone()` then dropping `b`, or `replace(&mut *b, placeholder)`, to take a value out of an owned box | `Box::into_inner(b)` | 18 |
@@ -111,6 +112,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `#[inline]` or `#[inline(always)]` written by habit on small functions, `always` on every helper of a kernel | no hint where LLVM already inlines; `#[inline]` on a hot helper a profile shows as a call of its own, kept when `perf stat` says it pays; `always` only where `#[inline]` is not enough | 30 |
 | `struct RectOf { w: Int, h: Int }` whose one use is the payload of `Rect(RectOf)`; `Rect(Int, Int)` whose arms must know which is the width | `enum Shape { Rect { w: Int, h: Int }, … }`, built `Shape::Rect { w, h }` and matched `Rect { w, .. }` | 31 |
 | `Opts { a: o.a, b: o.b, depth: 3 }`, or `let S { b, c, .. } = s; S { a: x, b, c }`, to change one field | `Opts { depth: 3, ..o }`, `S { a: x, ..s }`; `o.depth = 3` where `o` itself is to change | 31 |
+| `with Tally(&mut n) { … }` around some of the code that uses a value, to count what the value holds; `Buf::with_capacity[a](n)`; a search for `reset` on an arena | the work in an arena of its own, made under the handler: `with Tally(&mut n); let own = arena(); with own { … }`; a new arena for the next round | 33 |
 
 ## 1. One case: `let … else`, `if let`, `?`, `??`, a method
 
@@ -1007,6 +1009,8 @@ fn main() -> Int with Alloc, Free, Process {
 ```
 
 A limited section unwraps a `Result` through `Option`: `r.ok().unwrap()` or `r.ok().expect("m")`, or a `match`. `Result`'s own `unwrap` and `expect` run the error's `Debug` impl to show it in the halt, which may diverge, so in `realtime` code they are `R-Residual`, and in a `terminal` clause `R-Conform`.
+
+Code within `realtime` or `nopause` must not pause, and only what it may do counts: reading `Instant::now()` under a plain `with Clock` is fine, though the effect also has `sleep`. A limited function that does sleep asks for a clock that answers at once, `with Clock {sleep: tail}`, which `SimClock` is.
 
 ## 16. A struct holds a closure as `Box<dyn Fn(…)>`, built from the closure
 
@@ -2070,5 +2074,59 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
 }
 
 //> outcome: exit 0
+//> trace:
+```
+
+## 33. A value belongs to a region, not to the handler that allocated it
+
+A `Buf` names the region it is in, and any `Alloc` that serves this region may grow it or free it. A handler written `for Alloc in up` serves `up`'s region. So a `Buf` allocated under one such handler may grow under another and be freed by a third. That is safe: each hands the block on to `up`. But a quota or an account kept in the handler counts what passes through it, not what it handed out. Below, `first` counts a block that is given back elsewhere, and never returns to 0.
+
+An account that must balance needs one of two things: the handler in scope for the value's whole life, or a region of its own for the work. An arena made under the handler takes its storage through it, and gives all of it back when the arena ends.
+
+An arena has no `reset`. Ending it and making another is the reset: `round` makes one at each call. The end is what lets R-Escape refuse a value kept from an earlier round.
+
+```weir
+use std::buf::{Buf};
+use std::string::{println};
+
+// Counts the blocks taken through it, less those given back through it.
+handler Tally(mut live: &mut Int) for Alloc in up with up: Alloc, Panic {
+    tail fn alloc(layout) {
+        *self.live += 1;
+        up.alloc(layout)
+    }
+    fn free(m) {
+        *self.live -= 1;
+        up.free(m)
+    }
+    ..up
+}
+
+// The work in a region of its own: what it takes comes through the tally, and goes back at the end.
+fn round(live: &mut Int, n: usize) -> usize with Alloc {alloc: tail}, Panic {
+    with Tally(live);
+    let own = arena();
+    with own {
+        let xs: Buf<Buf<usize>> = Buf::new();
+        for i in 0..n { xs.push(Buf::from_slice(&[i, i + 1])) };
+        xs.iter().map(|x| x.len()).sum()
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let (first, second) = (0, 0);
+    let v: Buf<Int> = with Tally(&mut first) { Buf::from_slice(&[1]) };
+    with Tally(&mut second) { v.push(2) };
+    destroy v;
+    println(f"made under one: {first}, grown under another: {second}");
+    let live = 0;
+    for n in 1..4 { println(f"{round(&mut live, n)} numbers, {live} blocks left") }
+}
+
+//> made under one: 1, grown under another: 0
+//> 2 numbers, 0 blocks left
+//> 4 numbers, 0 blocks left
+//> 6 numbers, 0 blocks left
+//> outcome: value ()
 //> trace:
 ```

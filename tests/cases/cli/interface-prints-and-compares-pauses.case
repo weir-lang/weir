@@ -1,0 +1,67 @@
+# Decision 17008: a committed entry's `pauses:` line names the ops a `pub fn` may pause through, a
+# caller's limits read it, and a body that pauses where its entry has no such line is refused:
+# without the line a caller would be told of no pause.
+-- file nap/weir.pkg
+package nap
+-- file nap/nap.weir
+use std::time::{Clock, Duration, Instant, sleep};
+
+pub fn stamp() -> Instant with Clock { Instant::now() }
+
+pub fn nap() with Clock { sleep(Duration::from_millis(1)) }
+-- file nap/main.weir
+use nap;
+use std::sim::{SimClock};
+use std::time::{Clock};
+
+fn quick() within nopause with Clock {
+    nap::stamp();
+    nap::nap()
+}
+
+fn main() -> Int {
+    with SimClock(0);
+    quick();
+    1
+}
+-- run cd nap; weir interface --format short --bless nap.weir
+-- out
+wrote nap.iface
+-- then nap/nap.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn nap__nap__nap[Clock: Clock__std__time]() -> Unit
+  bound Clock: Clock__std__time
+  aborts: Clock.sleep
+  pauses: Clock.sleep
+  scheduling point: always
+
+pub fn stamp__nap__nap[Clock: Clock__std__time]() -> Instant__std__time
+  bound Clock: Clock__std__time
+  scheduling point: Clock not quiet
+-- run cd nap; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:7:5: error[R-Residual]: `sleep` may pause, but `quick` promises not to
+main.weir:7:5: note: `nap::nap`, called here, may pause through `sleep`
+main.weir:5:19: note: `quick` runs within `nopause` here
+-- file nap/nap.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn nap__nap__nap[Clock: Clock__std__time]() -> Unit
+  bound Clock: Clock__std__time
+  aborts: Clock.sleep
+  scheduling point: always
+
+pub fn stamp__nap__nap[Clock: Clock__std__time]() -> Instant__std__time
+  bound Clock: Clock__std__time
+  scheduling point: Clock not quiet
+-- run cd nap; weir check --format short --lib nap.weir
+-- exit 1
+-- err
+nap.weir:5:1: error[R-Interface]: `nap`'s body exceeds its declaration in `nap.iface`, which its callers read: `+   pauses: Clock.sleep`; widening it may break callers; `weir interface --bless nap.weir` rewrites it
+nap.iface:1:1: help: widen `nap`'s declaration in `nap.iface`
