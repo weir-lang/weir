@@ -30,20 +30,20 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.9 | `receiver-loan` | 196 | 78 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
 | 8.10 | `borrow-liveness` | 319 | 126 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.11 | `cont-capture` | 47 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.12 | `migration` | 219 | 0 | no | none |
-| 8.14 | `ambient` | 176 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.12 | `migration` | 220 | 0 | no | none |
+| 8.14 | `ambient` | 177 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.16 | `data-race` | 273 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
 | 8.18 | `shape` | 90 | 51 | yes | `w4_sound` |
 | 8.19 | `fact` | 261 | 0 | no | none |
 | 8.20 | `raw` | 100 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
-| 8.22 | `effect-row` | 224 | 0 | no | none |
+| 8.22 | `effect-row` | 234 | 0 | no | none |
 | 8.23 | `frozen-referent` | 568 | 227 | yes | `w4_sound` |
 | 8.24 | `noalias` | 81 | 15 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 75 | 9 | no | none |
 
-Corpus: 7996 cases, 5093 of them reject cases; 3452 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1713 cases, 1145 of them reject cases, 829 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 8023 cases, 5107 of them reject cases; 3464 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1715 cases, 1144 of them reject cases, 829 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 
