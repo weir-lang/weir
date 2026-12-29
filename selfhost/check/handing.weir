@@ -35,7 +35,7 @@ use check::origin;
 use check::origin::{Callee, Called, InstId, NONE, ValId, installed_at, number};
 use check::path::{SELF, is_inline};
 use check::report::{Checking, Rule};
-use check::row::{Unit_};
+use check::row::{Unit_, may_end};
 use check::say_loan;
 use check::say_loan::{Who};
 use check::shape;
@@ -454,7 +454,7 @@ fn foot(cx: &mut Cx, c: &Called, i: usize, v: ValId) -> Foot with Alloc, Panic {
                     if w.behind { behind = true } else { paths.push(w.path.clone()) }
                 }
             };
-            Foot::Paths(paths, behind, one)
+            Foot::Paths(paths, behind || runs_glue(cx, f, i, cx.here.trace.val(v).0), one)
         },
         // A view of the storage, or a borrow of an element of it.
         Built(op) => if lends_on(op) {
@@ -468,6 +468,16 @@ fn foot(cx: &mut Cx, c: &Called, i: usize, v: ValId) -> Foot with Alloc, Panic {
         Closure(_) => Foot::None,
         _ => Foot::All,
     }
+}
+
+// Whether `f` may end a value that its argument `i`, of type `t`, holds or leads to, whose glue writes by
+// what that has.
+fn runs_glue(cx: &mut Cx, f: FnId, i: usize, t: TyId) -> Bool with Alloc, Panic {
+    let of = rows(&cx.prog.params, cx.prog.fun(f).params).get(i).map(|p| p.ty) ?? return false;
+    if !may_end(cx, of) { return false };
+    let runs = |cx: &mut Cx, u: TyId| -> Bool { cx.has_mut(u) && cx.owns(u).any(Owns::RUNS) };
+    if let Borrow(Mutability::Mut, u) = cx.ty(t) && runs(cx, u) { return true };
+    positions(cx, t).list.iter().any(|p| p.kind is Lock && runs(cx, p.ty))
 }
 
 // What the callee writes behind the operands may change shapes there.
@@ -565,7 +575,7 @@ fn writes_locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) 
     for i in 0..args.len() {
         let a = &args[i];
         if a.v == NONE || a.code.is_some() || !holds_locked(cx, a.ty) { continue };
-        if !may_lock_through(cx, c, i) { continue };
+        if !may_lock_through(cx, c, (i, a.ty)) { continue };
         let there: BitSet<Dep> = BitSet::new();
         for d in &a.reach {
             if !r.u.is_storage(d) { continue };
@@ -587,10 +597,10 @@ fn holds_locked(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 }
 
 // Whether what is called may write so by its operand `i`. No line of an interface says that one does.
-fn may_lock_through(cx: &mut Cx, c: &Called, i: usize) -> Bool with Alloc, Panic {
+fn may_lock_through(cx: &mut Cx, c: &Called, (i, t): (usize, TyId)) -> Bool with Alloc, Panic {
     match c.what {
         // What the ops that see a type parameter's value do with it shows to no summary.
-        Fn(f) if feet::is_shown(cx, f, i) => true,
+        Fn(f) if feet::is_shown(cx, f, i) || runs_glue(cx, f, i, t) => true,
         Fn(f) => match cx.feet.of(f) {
             Some(ws) => ws.iter().any(|w| usize::from(w.param) == i),
             None => cx.prog.fun(f).entry.is_some() && c.caps.len != 0,
@@ -645,7 +655,11 @@ fn operands(cx: &mut Cx, r: &mut Run, vs: &Buf<ValId>) -> Buf<Arg> with Alloc, P
             let had = r.of(v);
             to.union_with(&r.u.lost_parts(&had));
         };
-        let writes = written(cx, r, ty, code, &to);
+        let writes = if let Some(fields) = made_of(cx, r, v) {
+            written_by_fields(cx, r, &fields, &to)
+        } else {
+            written(cx, r, ty, code, &to)
+        };
         // What a generic handler's clause has of a parameter's type is by the one place it is of.
         let named = cx.here.clause.is_some() && cx.types.has_params(ty);
         let at = if named || borrow { lent_at(r, &to) } else { None };
@@ -655,6 +669,44 @@ fn operands(cx: &mut Cx, r: &mut Run, vs: &Buf<ValId>) -> Buf<Arg> with Alloc, P
         args.push(Arg { v, ty, reach, writes, cells, at, inner, code, of, kept: None })
     };
     args
+}
+
+// The values that `v` was made of in this code, where that is a struct or a tuple that holds an `&mut`.
+fn made_of(cx: &Cx, r: &Run, v: ValId) -> Option<Buf<ValId>> with Alloc, Panic {
+    if v == NONE || !cx.here.trace.is_whole(v) { return None };
+    for k in (0..usize::from(r.row)).iter().rev() {
+        let Act::Joins(to, vs) = cx.here.trace.rows[k].act else { continue };
+        if to == v { return Some(Buf::from_slice(rows(&cx.here.trace.lists, vs))) }
+    };
+    None
+}
+
+// The storage that code given a value made of `fields`, which holds `of`, may write: an `&mut` taken for it
+// leads where that was taken, whatever the storage there holds.
+fn written_by_fields(
+    cx: &mut Cx,
+    r: &mut Run,
+    fields: &Buf<ValId>,
+    of: &BitSet<Dep>,
+) -> BitSet<Dep> with Alloc, Panic {
+    let out: BitSet<Dep> = BitSet::new();
+    for &v in fields {
+        if v == NONE { continue };
+        let t = cx.here.trace.val(v).0;
+        let base: Option<BitSet<Dep>> = None;
+        if let (Some(d), Borrow(Mutability::Mut, _)) = (r.taken[v.0], cx.ty(t)) && of.contains(d) {
+            if let Some(l) = r.u.loan(d) && l.excl && !l.at.base.is_empty() {
+                base = Some(l.at.storage())
+            }
+        };
+        let there = if let Some(b) = base {
+            r.u.mut_reach(cx, b)
+        } else {
+            written(cx, r, t, cx.here.trace.code(v), of)
+        };
+        out.union_with(&there)
+    };
+    out
 }
 
 // Judges the values handed on together (clause 25): what code given one may write is no other's to
