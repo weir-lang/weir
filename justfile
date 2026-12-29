@@ -278,7 +278,7 @@ land branch: _host-room
     # The landing tree: made once (its target/ and model/.lake then serve every landing), reset here.
     if [ -e "$tree" ]; then
         [ "$(cd "$(git -C "$tree" rev-parse --git-common-dir 2>/dev/null || echo /nonexistent)" 2>/dev/null && pwd)" = "$common" ] || { rm -f "$state"; echo "land: $tree is not this repository's landing tree; move it away" >&2; exit 1; }
-        git -C "$tree" reset -q --hard && git -C "$tree" clean -fdq && git -C "$tree" checkout -q --detach "$start" || { rm -f "$state"; echo "land: cannot reset the landing tree $tree" >&2; exit 1; }
+        git -C "$tree" reset -q --hard && git -C "$tree" clean -fdq || { rm -f "$state"; echo "land: cannot reset the landing tree $tree" >&2; exit 1; }
     else
         git worktree prune && git worktree add -q --detach "$tree" "$start" || { rm -f "$state"; echo "land: cannot create the landing tree $tree" >&2; exit 1; }
     fi
@@ -288,7 +288,15 @@ land branch: _host-room
     case $cur in master|main|"") ;; *) msg="$msg into $cur" ;; esac
     # A conflict in generated text alone is settled, and the merge gets that text as computed: the
     # counts here, before the lint reads them, the rest from the blessing (scripts/land_generated.py).
-    git -C "$tree" merge -q --no-ff -m "$msg" "{{branch}}" >"$logs/merge.log" 2>&1 || {
+    # A clean one is made beside the tree, whose files it then moves only where they differ from the
+    # last landing's: cargo builds again what a file's new time says changed.
+    clean() {
+        local made
+        made=$(git merge-tree --write-tree "$start" "{{branch}}" 2>>"$logs/merge.log") || return
+        made=$(git commit-tree -p "$start" -p "$(git rev-parse "{{branch}}^{commit}")" -m "$msg" "$made") || return
+        git -C "$tree" checkout -q --detach "$made"
+    }
+    clean || { git -C "$tree" checkout -q --detach "$start" && git -C "$tree" merge -q --no-ff -m "$msg" "{{branch}}" >"$logs/merge.log" 2>&1; } || {
         python3 "{{justfile_directory()}}/scripts/land_generated.py" resolve "$tree" >>"$logs/merge.log" 2>&1 && git -C "$tree" commit -q --no-verify -m "$msg" >>"$logs/merge.log" 2>&1
     } || { git -C "$tree" merge --abort 2>/dev/null; rm -f "$state"; echo "land: {{branch}} does not merge cleanly here; merge master into the branch in its own worktree, gate it there, then land" >&2; exit 1; }
     # `settle`: what the generated files moved by becomes part of the merge, `m`.
@@ -431,7 +439,7 @@ land branch: _host-room
     # The seconds-long checks first; a failure there stops before the build.
     for id in fmt lint reads; do start "$id" "$all"; reap; judged; done
     if [ ${#fail[@]} = 0 ]; then
-        keeps "$merged" ${num[model]:+model} mdiff ${num[mmd]:+mmd}
+        keeps "$merged" bless ${num[model]:+model} mdiff ${num[mmd]:+mmd}
         # The proofs of a joined model no tree proved are the landing's longest chain, one module
         # after another (landing 18 ended 83 minutes after every other step), so they start first,
         # and in a copy of the merge's model/, since two `lake` builds in one directory race and
@@ -457,10 +465,31 @@ land branch: _host-room
             mkdir -p "$cap/run"
             runner "$logs/runner"
         fi
-        start bless "$(loose)"
+        # What the blessing moved, read before a step that writes in the tree starts: the generated
+        # files join the merge, the rest refuses it. `gated` is the tree every later step reads,
+        # moved files in it, the model's pin aside: once the branch commits what moved, its merge is
+        # this tree.
+        blessed() {
+            settle
+            moved=$(git -C "$tree" status --short | grep -v '^.. model/')
+            gated=$(export GIT_INDEX_FILE="$logs/index"; cd "$tree" && git read-tree HEAD && git add -A -- . ':!model' && git write-tree)
+            # One that moved a file is no pass, though it exits 0.
+            [ -z "$moved" ] || rc[bless]=1
+            [ -n "${kept[bless]:-}" ] || verdict "$gated" bless
+            keeps "$gated" ${num[play]:+play} ${num[stable]:+stable} ${num[mats]:+mats} $(reads ids "$verdicts" | grep '^t:')
+            suites_cost
+            if [ -n "$moved" ]; then moved_fails "$moved"; elif [ ${#fail[@]} = 0 ]; then
+                [ -z "${num[play]:-}" ] || skip play || start play "$(loose)"
+                [ -z "${num[stable]:-}" ] || skip stable || start stable "$(loose)"
+                [ -z "${num[tests]:-}" ] || start tests "$(loose)"
+                [ -z "${num[mats]:-}" ] || skip mats || queue+=(mats)
+            fi
+        }
+        if skip bless; then blessed; else start bless "$(loose)"; fi
         # As model-diff ends, or at once where that is kept.
         after_mdiff() { [ -z "${num[mmd]:-}" ] || skip mmd || queue+=(mmd); }
         if skip mdiff; then after_mdiff; else start mdiff "$(loose)"; fi
+        dispatch
         while gating; do
             reap
             # What a failure stopped has no verdict.
@@ -486,23 +515,7 @@ land branch: _host-room
                 *) judged ;;
             esac
             case $ended in
-                bless)
-                    # What the blessing moved, read before a step that writes in the tree starts:
-                    # the generated files join the merge, the rest refuses it. `gated` is the tree
-                    # every later step reads, moved files in it, the model's pin aside: once the
-                    # branch commits what moved, its merge is this tree.
-                    settle
-                    moved=$(git -C "$tree" status --short | grep -v '^.. model/')
-                    gated=$(export GIT_INDEX_FILE="$logs/index"; cd "$tree" && git read-tree HEAD && git add -A -- . ':!model' && git write-tree)
-                    keeps "$gated" ${num[play]:+play} ${num[stable]:+stable} ${num[mats]:+mats} $(reads ids "$verdicts" | grep '^t:')
-                    suites_cost
-                    if [ -n "$moved" ]; then moved_fails "$moved"; elif [ ${#fail[@]} = 0 ]; then
-                        [ -z "${num[play]:-}" ] || skip play || start play "$(loose)"
-                        [ -z "${num[stable]:-}" ] || skip stable || start stable "$(loose)"
-                        [ -z "${num[tests]:-}" ] || start tests "$(loose)"
-                        [ -z "${num[mats]:-}" ] || skip mats || queue+=(mats)
-                    fi
-                    ;;
+                bless) blessed ;;
                 mdiff) after_mdiff ;;
             esac
             # Once the blessing and model-diff have both ended: the pin's move, in model/, where no
@@ -1010,12 +1023,32 @@ rebless but-model="": _host-room
     [ "{{by}}" != self ] || exec scripts/by_self.sh rebless
     export RUSTC_WRAPPER= CARGO_INCREMENTAL=0 WEIR_BLESS=1
     suite() { cargo test -q --profile gate "$@" >"$log" 2>&1 || { cat "$log" >&2; exit 1; }; }
+    # `entries <entry>…`: the interfaces each program's load reaches, the loads side by side, each in
+    # a copy of what they read, and taken over in the order named: the last says a module's text.
+    entries() {
+        local e k=0 line pids=()
+        copies=$(mktemp -d "$PWD/target/bless.XXXXXX")
+        for e in "$@"; do
+            k=$((k + 1)); mkdir "$copies/$k"; cp -a --reflink=auto std selfhost wgrep "$copies/$k/"
+            (cd "$copies/$k" && exec "$OLDPWD/target/release/weir" interface --bless "$e") >"$copies/$k.log" 2>&1 &
+            pids+=($!)
+        done
+        for k in "${!pids[@]}"; do wait "${pids[k]}" || { cat "$copies/$((k + 1)).log" >&2; exit 1; }; done
+        for ((k = 1; k <= $#; k++)); do
+            while IFS= read -r line; do
+                case $line in "wrote "*) line=${line#wrote } ;; *" is current") line=${line% is current} ;; *) continue ;; esac
+                seen[$line]=1
+                cmp -s "$copies/$k/$line" "$line" || cp "$copies/$k/$line" "$line"
+            done <"$copies/$k.log"
+        done
+        rm -rf "$copies"
+    }
     # `ifaces <pattern> [<entry>…]`: every tracked interface of the pattern, in as few loads as
-    # reach them: a load blesses each module it reaches, an entry's nearly all (204 of selfhost/'s
-    # 208 in one check, where one a module took ten minutes).
+    # reach them: a load blesses each module it reaches, the entries' nearly all.
     ifaces() {
         local f line; declare -A seen=()
         moved=0
+        [ $# = 1 ] || entries "${@:2}"
         while IFS= read -r f; do
             [ -z "${seen[$f]:-}" ] || continue
             # A library whose exports a program without a `main` cannot hold is blessed alone.
@@ -1025,9 +1058,10 @@ rebless but-model="": _host-room
                 case $line in "wrote "*) line=${line#wrote } moved=1 ;; *" is current") line=${line% is current} ;; *) continue ;; esac
                 seen[$line]=1
             done <"$log"
-        done < <([ $# = 1 ] || printf '%s\n' "${@:2}"; git ls-files -- "$1")
+        done < <(git ls-files -- "$1")
     }
-    log=$(mktemp) && trap 'rm -f "$log"' EXIT
+    copies=
+    log=$(mktemp) && trap 'rm -rf "$log" ${copies:+"$copies"}' EXIT
     for round in 1 2 3 4 5; do
         cargo build -q --release
         ifaces 'std/*.iface'
@@ -1040,9 +1074,9 @@ rebless but-model="": _host-room
     [ "$facts" = "$(git hash-object src/stdlib/checked.txt)" ] || cargo build -q --release
     # The effects and types of std that the front end written in Weir knows by name.
     suite --test selfhost -- std_names_are_current
-    # The programs last, `asm` the very last: a module's `may diverge` depends on what else is
-    # loaded, and what a program sees is the widest.
-    ifaces 'selfhost/*.iface' selfhost/tests.weir selfhost/gate.weir selfhost/fuzz.weir selfhost/mutants.weir selfhost/weir.weir selfhost/wasm.weir selfhost/asm.weir
+    # A module's `may diverge` depends on what else is loaded: `asm` has the last word, then `weir`,
+    # then the tests, which between them reach every module but the runtime's.
+    ifaces 'selfhost/*.iface' selfhost/tests.weir selfhost/weir.weir selfhost/asm.weir
     ifaces 'wgrep/*.iface' wgrep/main.weir
     target/release/weir elaborate tests/surface/accept/A-inline-hints.weir >"$log"
     cmp -s "$log" tests/cli/inline-hints.elab || cat "$log" >tests/cli/inline-hints.elab

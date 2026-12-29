@@ -236,6 +236,7 @@ EOF
 cp "$here"/scripts/land_{dispatch.sh,sched.py,reads.py,generated.py,aside.py} scripts/
 printf '%s\n' /target >.gitignore
 echo 'fn f() {}' >src/lib.rs
+echo 'the blessing copies it' | tee selfhost/kept >wgrep/kept
 mkdir -p std/net && echo m >std/net/m.weir
 echo facts >src/stdlib/checked.txt
 : >tests/cli/inline-hints.elab
@@ -393,9 +394,12 @@ expect_refused half 1 'failed: '
 [ "$(ran)" = "a b " ] || fail "half: a changed binary did not run"
 [ ! -e "$LAND_TEST_MDIFF" ] && [ "$(kept 'MODEL_DIFF_PIN=1 just model-diff')" = "$(git rev-parse --short=12 'HEAD^{tree}')" ] || fail "half: model-diff was not kept from the last landing's tree"
 gated=$(git -C "$repo-landing" rev-parse --short=12 'HEAD^{tree}')
+made=$(stat -c %y "$repo-landing/tests/b.rs")
 expect_refused half 1 'failed: '
 [ "$(ran)" = "a " ] || fail "half again: the binary that failed, and it alone, was to run"
 [ "$(kept b)" = "$gated" ] || fail "half again: b is not kept from $gated"
+[ -n "$(kept 'the blessing (just rebless)')" ] || fail "half again: the blessing, which passed, ran again"
+[ "$(stat -c %y "$repo-landing/tests/b.rs")" = "$made" ] || fail "half again: the landing wrote a file again that had not changed, so cargo builds it again"
 git checkout -q half && echo '// a, mended' >tests/a.rs && git commit -qam mend && git checkout -q master
 c=$(land half)
 [ "$c" = 0 ] && [ "$(tail -n1 "$work/out")" = "land: ok" ] || fail "half mended: exit $c"
@@ -475,10 +479,10 @@ import sys; sys.path.insert(0, sys.argv[1] + "/scripts")
 from land_reads import embedded, reads_it
 compiled = embedded(sys.argv[1])
 again = lambda path, *names: [n for n in names if reads_it(n, path, compiled)]
-some = "spec native std corpus fmt selfhost_run mdiff mmd".split()
+some = "spec bless std corpus fmt selfhost_run mdiff mmd".split()
 assert again("selfhost/run.known", *some) == ["spec", "selfhost_run"], again("selfhost/run.known", *some)
 assert again("tests/cases/cli/a.case", *some, "cases") == ["spec", "cases"]
-assert again("tests/native.rs", *some) == ["spec", "native"]
+assert again("tests/std.rs", *some) == ["spec", "std"]
 for path in "docs/core.md", "src/lib.rs", "std/buf.weir", "tests/common/mod.rs", "justfile", "Cargo.lock":
     assert again(path, *some) == some, path
 assert reads_it("a_new_suite", "selfhost/run.known", compiled)

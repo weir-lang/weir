@@ -454,7 +454,10 @@ fn compared(rt: &Path, programs: &[(&Program, &String)]) -> Vec<Verdict> {
         args.push("-lsqlite3".into());
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    clang(dir.path(), &args).expect("link a batch");
+    clang(dir.path(), &args).unwrap_or_else(|e| {
+        let of: Vec<&str> = programs.iter().map(|(p, _)| p.name.as_str()).collect();
+        panic!("link a batch of {of:?}: {e}")
+    });
     let exe = dir.join("all");
     for (k, built) in objects {
         let p = programs[k].0;
@@ -653,11 +656,14 @@ fn programs() -> Vec<PathBuf> {
     files
 }
 
-/// The programs of selfhost/ whose IR takes clang minutes each: `stage_compiler_compiles_itself` and
+/// The programs of selfhost/ whose IR takes clang minutes each, or that both compilers' builds of
+/// make a binary past 2 GiB (`cases` and `gate`, as large as `weir`): `stage_compiler_compiles_itself` and
 /// tests/selfhost_x86.rs compile what they are made of, and the other suites run them.
-const WHOLE_TOOLS: [&str; 10] = [
+const WHOLE_TOOLS: [&str; 12] = [
     "selfhost/asm.weir",
+    "selfhost/cases.weir",
     "selfhost/check.weir",
+    "selfhost/gate.weir",
     "selfhost/lsp.weir",
     "selfhost/play.weir",
     "selfhost/run.weir",
