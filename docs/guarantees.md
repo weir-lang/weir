@@ -22,7 +22,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.1 | `region-liveness` | 153 | 45 | yes | none |
 | 8.2 | `object-liveness` | 317 | 97 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.3 | `linear` | 145 | 57 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.4 | `explicit-drop` | 115 | 38 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.4 | `explicit-drop` | 115 | 39 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.5 | `resume` | 23 | 14 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.6 | `cleanup-escape` | 49 | 21 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.7 | `terminal-return` | 13 | 6 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
@@ -39,11 +39,11 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.20 | `raw` | 100 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 242 | 0 | no | none |
-| 8.23 | `frozen-referent` | 586 | 235 | yes | `w4_sound` |
+| 8.23 | `frozen-referent` | 586 | 237 | yes | `w4_sound` |
 | 8.24 | `noalias` | 85 | 16 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 77 | 9 | no | none |
 
-Corpus: 8235 cases, 5251 of them reject cases; 3548 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1738 cases, 1160 of them reject cases, 840 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 8235 cases, 5251 of them reject cases; 3548 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1749 cases, 1165 of them reject cases, 843 with an `UNCHECKED violation` line; 353 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 
