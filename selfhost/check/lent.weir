@@ -1840,6 +1840,8 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
                 }
             }
         };
+        // So is it of what each pointer on the way holds, wherever else that may lead by now.
+        for h in &ended_on(cx, r, p) { if !own.contains(h) { own.push(*h) } };
         used(cx, r, Who::Local(p.root), &own, at)
     };
     if let Some((d, beside)) = place {
@@ -1857,6 +1859,25 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
     r.over.push(s.clone());
     lands(cx, r, &s.base, Some(t), &hs);
     r.over.clear()
+}
+
+// The loans that a write ended by which the pointers that the way of `p` goes through, past the first, lead
+// where they do.
+fn ended_on(cx: &mut Cx, r: &mut Run, p: Place) -> Buf<Held> with Alloc, Panic {
+    let out: Buf<Held> = Buf::new();
+    let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
+    let first = steps.iter().position(|s| *s is Star | Frozen) ?? return out;
+    for i in first + 1..steps.len() {
+        if !(steps[i] is Star | Frozen) { continue };
+        let (s, t) = r.u.walks(cx, p.root, &steps[..i]) ?? return out;
+        for d in &s.base {
+            for h in &r.u.of(d) {
+                if h.end == LIVE || !(r.u.web.end_of(h.end).how is How::Written) { continue };
+                if r.u.lies(cx, h.of, Some(t)) && !out.contains(h) { out.push(*h) }
+            }
+        }
+    };
+    out
 }
 
 // Whether a write ended a loan by which local `l`, an `&mut`, leads where it does.

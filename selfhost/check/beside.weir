@@ -1240,7 +1240,10 @@ impl Walk {
                 self.handed(cx, u, &vs, out)
             },
             Panics(i) => self.clauses(cx, i, HOPS, &mut Buf::new(), out),
-            Calls(k) => self.calls(cx, k, out),
+            Calls(k) => {
+                self.calls(cx, k, out);
+                if self.tasked { self.states(cx, k, out) }
+            },
             Does(a, b) => self.does(cx, a, b, out),
             Installs(i, vs) => self.installs(cx, i, vs, out),
             _ => if out.len() == from { return },
@@ -1364,6 +1367,29 @@ impl Walk {
         for a in &mut out[from..] {
             a.row = row;
             a.at = if at == NOWHERE { r.line } else { at }
+        }
+    }
+
+    // Call `k` may run the clauses of what it is on or given, which read their state, and with that the
+    // storage of a region that a field borrows.
+    fn states(&self, cx: &mut Cx, k: u32, out: &mut Buf<Access>) with Alloc, Panic {
+        let c = cx.here.trace.calls[k];
+        let is = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
+        if let Callee::Op(i, _) = c.what { is.push(i) };
+        let n = 0usize;
+        while n < is.len() {
+            let i = is[n];
+            n += 1;
+            for &d in rows(&cx.here.trace.deps, cx.here.trace.insts[i.0].given) {
+                if !is.contains(&d) { is.push(d) }
+            };
+            let cap = cx.here.trace.insts[i.0].cap ?? continue;
+            let by = Doing::Clause(cx.cap_of(cap).name);
+            for &o in &self.s.reach(cx, Node::State(i)) {
+                if o.node is Node::Region(_) && o.ended.is_none() {
+                    out.push(access(o.node, o.first, false, by))
+                }
+            }
         }
     }
 

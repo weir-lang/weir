@@ -3470,6 +3470,10 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-loan-store-of-a-sibling-field-under-its-writer** ❌ R-Loan: a struct's `&mut` is pointed at its own field, and the struct is lent `&mut` (decision 16993)
 
+**A-loan-with-answers-nothing-of-a-given-capability** ✅ the same, but the clause answers a borrow of a constant: it holds nothing of what the capability lends (decision 17061)
+
+**R-loan-with-answers-what-a-given-capability-lends** ❌ R-Loan: a `with` answers by its `raise` clause what a capability that the handler was given lends, and a write of that place ends it (R-Loan clause 3, decision 17061)
+
 **R-migrate-abort-before-suspend-in-loop** ❌ R-Migrate: an abort written before the only op that suspends, in a loop: the next turn takes it after (R-Migrate clause 4, decision 17056)
 
 **R-migrate-callee-abort-past-strict-with** ❌ R-Migrate: a function called in a `with` of a `strict` handler aborts past it, with a value that may not go to another thread (R-Migrate clause 4, decision 17056)
@@ -3501,6 +3505,12 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-shapestable-keep-store-past-a-struct-by-value** ❌ R-ShapeStable: an op that keeps its arguments is handed two elements of a buffer that a struct given by value borrows (decision 16994)
 
 **R-spawn-portable-callback-fills-an-owner** ❌ R-Spawn: the task of a callee runs a callback that has an owner around it draw storage, on two threads (decision 16993)
+
+**R-spawn-task-calls-by-a-capability-that-views-region-storage** ❌ R-Spawn: the same, where the task hands the capability to a function that performs on it (decision 17063)
+
+**A-spawn-task-enters-a-capability-that-views-another-region** ✅ the same, but the parent writes a node of another region (decision 17063)
+
+**R-spawn-task-enters-a-capability-that-views-region-storage** ❌ R-Spawn: a cross-thread task performs on a `shared` capability whose instance borrows the node that the parent writes beside it (R-Spawn clause 1, decision 17063)
 
 **R-spawn-task-in-a-loop-writes-what-it-was-lent** ❌ R-Spawn: a `loop` spawns a task that writes past an `&mut`, twice (decision 16993)
 
