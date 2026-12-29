@@ -203,6 +203,8 @@ struct Task {
     also: Buf<usize>,
     // Whether it may run on another thread, as far as the unit says.
     crosses: Bool,
+    // The same, or the unit leaves it to its callers, which are the program's own.
+    may: Bool,
     // The place of its literal, and whether that was bound to a name before.
     made: u32,
     named: Bool,
@@ -226,6 +228,7 @@ impl Task {
             does,
             also: Buf::new(),
             crosses,
+            may: crosses,
             made,
             named: false,
             within: None,
@@ -755,6 +758,8 @@ fn handed(
             None => crosses(cx, f, cx.here.row, b, op),
         };
         if !crosses && !(b is By::Param(_)) { continue };
+        let private = if let Unit_::Fn(g) = cx.here.is { !cx.prog.fun(g).public } else { false };
+        let may = crosses || private && !undecided(cx, f, cx.here.row, b, op).is_empty();
         for &v in rows(&t.lists, c.args), i in 0usize.. {
             if v == NONE || !(taking(cx, c.what, i) is Taken::Task) { continue };
             let body = bodies[t.code(v) ?? continue];
@@ -797,6 +802,7 @@ fn handed(
                 does: its,
                 also: Buf::new(),
                 crosses,
+                may,
                 made,
                 named: body.0 < usize::from(c.from),
                 within,
@@ -2821,7 +2827,7 @@ fn races(
             };
             for i in all.iter() {
                 let on = &tasks[i];
-                if !on.crosses { continue };
+                if !on.may { continue };
                 if let Some((lo, hi)) = on.within && (r < lo || hi <= r) { continue };
                 let near = now.contains(i) && !(on.body.0 <= r && r < on.body.1);
                 if clashed.contains(&line) { continue };
