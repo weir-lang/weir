@@ -1,4 +1,4 @@
-//! What a unit enters beside a task (R-Spawn clause 25). Code that starts a task on another
+//! What a unit enters beside a task (R-Spawn clause 28). Code that starts a task on another
 //! thread takes its capabilities for storage apart from what it writes: whether an instance
 //! supplied for one views that storage only the code supplying it knows. So a unit publishes the
 //! capabilities it enters while what it runs beside them writes, each with what writes
@@ -174,7 +174,7 @@ impl<'p> Checker<'p> {
     }
 
     /// The code at the exits of a `with`, which enters `entry` and writes `puts`, runs while the
-    /// tasks `pending` its body handed over may still (R-Spawn clause 13).
+    /// tasks `pending` its body handed over may still (R-Spawn clause 28).
     pub(super) fn exits_beside(
         &mut self,
         ctx: &mut Ctx,
@@ -208,7 +208,7 @@ impl<'p> Checker<'p> {
         }
     }
 
-    /// R-Spawn clause 25 at a point that runs the code `ran`, which enters capabilities beside a
+    /// R-Spawn clause 28 at a point that runs the code `ran`, which enters capabilities beside a
     /// task as `beside` says, in this code's terms but for its indices (`beside_at`).
     pub(super) fn entered_beside(
         &mut self,

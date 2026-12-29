@@ -1,0 +1,26 @@
+// surface-only A-spawn-callee-writes-another-arena-surface ✅ R-Spawn: a function writes a node beside its forked task, which performs an effect whose handler views a node of another arena
+// Control of R-spawn-callee-writes-what-instance-reads-surface (R-Spawn clause 28).
+//~ OUTCOME value 9
+use std::task::{Pool, Scope, Tasks};
+effect Peek { fn peek() -> u32; }
+handler Views(v: &[u32; 2]): shared for Peek { fn peek() { self.v[0] } }
+fn writes<r>(y: Ref<[u32; 2]> in r) with Peek, Tasks {
+    with Scope(open()) {
+        fork(|| { let _ = peek(); });
+        yield_now();
+        (*y)[0] = 9;
+    }
+}
+fn body() -> u32 with Alloc, Tasks {
+    let a = arena();
+    let b = arena();
+    let y: Ref<[u32; 2]> in a = alloc_ref(a, [1, 2]);
+    let z: Ref<[u32; 2]> in b = alloc_ref(b, [3, 4]);
+    with Views(&*z) { writes(y) };
+    (*y)[0]
+}
+fn main() -> Int with Alloc, Reactor, Sys, Threads {
+    let n = atomic(0u32);
+    with Pool(slots(), 2, atomic(false)) { with Scope(open()) { fork(|| { n.store(body(), SeqCst); }) } };
+    if n.load(SeqCst) == 9 { 9 } else { 0 }
+}

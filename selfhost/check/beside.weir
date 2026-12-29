@@ -1,4 +1,4 @@
-// What runs beside a task (docs/core.md R-Spawn clauses 12 to 14, 19 and 22). From where a task is handed
+// What runs beside a task (docs/core.md R-Spawn clauses 12 to 14, 19, 22 and 28). From where a task is handed
 // to an executor that may run it on another thread, to the end of that executor's `with`, no code may
 // write storage that the task reads, nor read what it writes; another task is such code too.
 //
@@ -12,6 +12,7 @@ use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
+use std::iter::{Range};
 use std::set::{HashSet};
 use std::string::{String, joined};
 use ast::{Dispatch, Mutability, RegionClass};
@@ -810,7 +811,22 @@ fn handed(
                 } else {
                     false
                 };
-                its.push(if shared { Access { via: None, ..a } } else { a })
+                // The glue of a value that was moved into it writes by that, not by what it captured.
+                let moved = if let (Region(r), true, None) = (a.node, a.write, a.via) {
+                    let ends = t.rows[a.row].act is Act::Ends(_, _) | Does(_, _);
+                    ends && !captures(cx, r, own, made..body.0, body)
+                } else {
+                    false
+                };
+                its.push(
+                    if shared {
+                        Access { via: None, ..a }
+                    } else if moved {
+                        Access { via: Some(SELF), ..a }
+                    } else {
+                        a
+                    },
+                )
             };
             let made = literal(cx, f, usize::from(c.from), k);
             out.push(Task {
@@ -849,6 +865,32 @@ fn handed(
         }
     };
     out
+}
+
+// Whether the code of rows `body`, `depth` closures deep, names a local around it by which it reaches
+// region `r`, but one that was moved into it in the rows `taken`; a handle brings the owner of that.
+fn captures(cx: &Cx, r: Region, depth: u32, taken: Range<usize>, body: (usize, usize)) -> Bool with
+    Alloc,
+    Panic,
+{
+    let t = &cx.here.trace;
+    if owner_of(cx, r).is_some() { return true };
+    for x in &t.rows[body.0..body.1] {
+        let l = match x.act {
+            Names(l) => l,
+            Reads(_, p) | Stores(p, _, _) => p.root,
+            Takes(_, l) => l.place.root,
+            _ => continue,
+        };
+        if !origin::is_local(l) || depth <= cx.local_of(l).depth { continue };
+        let of = cx.local_of(l);
+        if of.region != Some(r) && !regions(cx, of.ty).contains(&r) { continue };
+        let moved = t.rows[taken.start..taken.end].iter().any(
+            |x| if let Act::Gone(m, _) = x.act { m == l } else { false },
+        );
+        if !moved { return true }
+    };
+    false
 }
 
 // The place of the literal that the perform whose operands start at row `from` hands over at `row`.
@@ -1099,7 +1141,7 @@ fn enters_at(cx: &Cx, f: &Follow, b: &Besides, row: usize, is: &mut Buf<InstId>)
     }
 }
 
-// What a row does that a task beside it may meet (clause 25).
+// What a row does that a task beside it may meet (clause 28).
 struct Met {
     // The storage that it writes, but by the parameters of the closure it is in.
     puts: Buf<Storage>,
@@ -1212,7 +1254,8 @@ handler Meeting(
 ) for Along with Alloc, Panic {
     fallible fn at(cx, act, s) {
         let w = Walk { f: self.f, b: self.b, s, olds: self.olds, tasked: true };
-        self.all[act] = w.met(cx, act, self.does);
+        let does = w.met(cx, act, self.does);
+        if let Some(m) = self.all.as_mut_slice().get_mut(act) { *m = does };
         let (bodies, tasks) = (cx.here.trace.ranges(), replace(self.tasks, Buf::new()));
         for x in &mut tasks, i in 0usize.. {
             if x.row != act { continue };
@@ -1225,7 +1268,8 @@ handler Meeting(
                     })
                 }
             };
-            self.sees[i] = w.beside(cx, x, self.all, &bodies)
+            let does = w.beside(cx, x, self.all, &bodies);
+            if let Some(z) = self.sees.as_mut_slice().get_mut(i) { *z = does }
         };
         *self.tasks = tasks
     }
@@ -1251,7 +1295,7 @@ handler Entering(
 }
 
 // Judges that no code the unit runs enters a capability beside what its state reaches, one of the two in a
-// task that may run on another thread, and learns what the unit enters so of its own (clause 25).
+// task that may run on another thread, and learns what the unit enters so of its own (clause 28).
 fn asides(
     cx: &mut Cx,
     f: &Follow,
@@ -2773,7 +2817,7 @@ impl Walk {
     }
 }
 
-// What code enters beside a task (clause 25).
+// What code enters beside a task (clause 28).
 impl Walk {
     // What row `row` does itself, of which `does` has the accesses.
     fn met(&self, cx: &mut Cx, row: usize, does: &Buf<Access>) -> Met with Alloc, Panic {

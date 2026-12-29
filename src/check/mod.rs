@@ -328,7 +328,7 @@ struct Checker<'p> {
     abort_holds: Option<BTreeMap<usize, Fact>>,
     /// The capabilities (by uid) the unit being checked enters beside what writes region storage,
     /// one of the two in a task that may run on another thread, a closure's own parameters among
-    /// them (`note_beside_tasks`, R-Spawn clause 25).
+    /// them (`note_beside_tasks`, R-Spawn clause 28).
     beside_tasks: BesideTasks,
     /// In a function's body instance, or a clause's check (`check_clause`): each callback
     /// parameter (by name) an abort out of whose closure code on its path carries across a move

@@ -379,7 +379,7 @@ pub(super) struct InstSummary {
     pub(super) holds_aborts: BTreeMap<usize, Fact>,
     /// Capability parameters, by index, the body enters beside what writes region storage, one of
     /// the two in a task that may run on another thread: a call checks that the state of what it
-    /// supplies for each reaches nothing those write (R-Spawn clause 25).
+    /// supplies for each reaches nothing those write (R-Spawn clause 28).
     pub(super) beside_tasks: BesideTasks,
     pub(super) loans: Loans,
     /// The bound each supplied capability must satisfy (R-Bound), and the constraints that

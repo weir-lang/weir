@@ -1,6 +1,7 @@
 // corpus.md §5.S.1 R-spawn-capability-hands-type-param ❌ R-Spawn: two tasks each write behind the `S` a received capability's op hands them
 // No local of `two` has a type naming `S`: `v` does, whose `view` may answer one value to both tasks (R-Spawn clause 25, decision 16502). Unchecked: violation data-race.
 //~ ERROR R-Spawn @38
+//~ ERROR R-Spawn @45
 //~ UNCHECKED violation data-race
 // --- shared setup ---
 effect Tasks {
