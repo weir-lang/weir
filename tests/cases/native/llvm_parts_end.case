@@ -28,6 +28,13 @@ build() { exec env --default-signal=HUP,INT,QUIT $1 WEIR_BACKEND= WEIR_CLANG=./$
 # Until it is so, or build $w is gone.
 until_so() { until "$@" || ! kill -0 $w 2> /dev/null; do sleep 0.05; done; }
 begun() { [ $(clangs) -ge 1 ]; }
+# What a `weir` that ends none of them left would sleep for a day, holding what this shell has open.
+clear() {
+    for d in /proc/[0-9]*
+    do
+        [ "$(readlink $d/cwd)" = "$PWD" ] && tr '\0' ' ' < $d/cmdline 2> /dev/null | grep -q '^/bin/sh ./waits\|^sleep 86397' && kill ${d#/proc/}
+    done 2> /dev/null
+}
 for s in HUP INT QUIT TERM
 do
     build "" waits & w=$!
@@ -35,16 +42,12 @@ do
     kill -$s $w; wait $w 2> /dev/null; r=$?
     for i in 1 2 3 4 5 6 7 8 9; do [ $(clangs) = 0 ] || sleep 0.1; done
     echo "$s: ends $r, $(clangs) clangs and $(ls tmp | wc -l) files left"
-    # What a `weir` that ends none of them left would sleep for a day, holding what this shell has open.
-    for d in /proc/[0-9]*
-    do
-        [ "$(readlink $d/cwd)" = "$PWD" ] && tr '\0' ' ' < $d/cmdline 2> /dev/null | grep -q '^/bin/sh ./waits\|^sleep 86397' && kill ${d#/proc/}
-    done 2> /dev/null
+    clear
 done
 # The one that is asked for its version is a clang too.
 touch early; build "" waits & w=$!
 until_so begun
-kill -TERM $w; wait $w 2> /dev/null; r=$?; sleep 0.3; echo "early: ends $r, $(clangs) clangs and $(ls tmp | wc -l) files left"
+kill -TERM $w; wait $w 2> /dev/null; r=$?; sleep 0.3; echo "early: ends $r, $(clangs) clangs and $(ls tmp | wc -l) files left"; clear
 build --ignore-signal=HUP slow & w=$!
 until_so [ -e held ]
 kill -HUP $w; wait $w; echo "ignored: ends $?, $(ls tmp | wc -l) files left"
