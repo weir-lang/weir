@@ -395,8 +395,9 @@ land branch: _host-room
             build) set -- env RUSTC_WRAPPER= cargo build -q --release ;;
             # The test binaries, beside the release build (each profile has its own lock) and not
             # after the blessing: the first suite started 18 minutes into a landing. The blessing
-            # and the test step find them made; what fails to compile is theirs to tell.
-            warm) log=$logs/warm.log; set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 SELFHOST_SUITES="$selfhost" bash -c 'cargo test -q --profile gate --no-run; [ -z "$SELFHOST_SUITES" ] || cargo test -q --profile gate --no-run $SELFHOST_SUITES' ;;
+            # and the test step find them made; what fails to compile is theirs to tell. Then the
+            # self-hosted compiler and what it builds, which a dozen suites waited four minutes for.
+            warm) log=$logs/warm.log; set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 SELFHOST_SUITES="$selfhost" bash -c 'cargo test -q --profile gate --no-run; [ -z "$SELFHOST_SUITES" ] || { cargo test -q --profile gate --no-run $SELFHOST_SUITES && cargo test -q --profile gate --test selfhost_run -- --ignored makes_what_the_suites_run; }' ;;
             reads) set -- python3 scripts/land_reads.py check ;;
             # The model's pin is `mdiff`'s, beside it.
             bless) set -- env XDG_CACHE_HOME="$tree/target/test-cache" just rebless --but-model ;;
@@ -1074,9 +1075,10 @@ rebless but-model="": _host-room
     [ "$facts" = "$(git hash-object src/stdlib/checked.txt)" ] || cargo build -q --release
     # The effects and types of std that the front end written in Weir knows by name.
     suite --test selfhost -- std_names_are_current
-    # A module's `may diverge` depends on what else is loaded: `asm` has the last word, then `weir`,
-    # then the tests, which between them reach every module but the runtime's.
-    ifaces 'selfhost/*.iface' selfhost/tests.weir selfhost/weir.weir selfhost/asm.weir
+    # A module's `may diverge` depends on what else is loaded: `asm` has the last word, then `weir`.
+    # Between them they reach every module but the runtime's, a second each; one of fuzz/ or gate/
+    # that none reaches is a whole tool's load.
+    ifaces 'selfhost/*.iface' selfhost/tests.weir selfhost/gate.weir selfhost/fuzz.weir selfhost/mutants.weir selfhost/weir.weir selfhost/asm.weir
     ifaces 'wgrep/*.iface' wgrep/main.weir
     target/release/weir elaborate tests/surface/accept/A-inline-hints.weir >"$log"
     cmp -s "$log" tests/cli/inline-hints.elab || cat "$log" >tests/cli/inline-hints.elab
