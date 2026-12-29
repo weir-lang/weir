@@ -377,6 +377,10 @@ pub(super) struct InstSummary {
     /// capability sees (a `fallible` clause's `abort` value), with the move's fact: a call where
     /// it moves checks what an abort through the capability it supplies carries (R-Migrate).
     pub(super) holds_aborts: BTreeMap<usize, Fact>,
+    /// Capability parameters, by index, the body enters beside what writes region storage, one of
+    /// the two in a task that may run on another thread: a call checks that the state of what it
+    /// supplies for each reaches nothing those write (R-Spawn clause 25).
+    pub(super) beside_tasks: BesideTasks,
     pub(super) loans: Loans,
     /// The bound each supplied capability must satisfy (R-Bound), and the constraints that
     /// narrowed them.
@@ -441,6 +445,7 @@ impl PartialEq for InstSummary {
             holds_tokens,
             holds_frames,
             holds_aborts,
+            beside_tasks,
             loans,
             bounds,
             why: _,
@@ -471,6 +476,7 @@ impl PartialEq for InstSummary {
             && *holds_tokens == o.holds_tokens
             && *holds_frames == o.holds_frames
             && *holds_aborts == o.holds_aborts
+            && *beside_tasks == o.beside_tasks
             && *loans == o.loans
             && *bounds == o.bounds
             && *handler == o.handler
@@ -637,6 +643,9 @@ pub(super) struct WithFacts {
     /// move's fact: a `with` where it moves checks what an abort through the capability it
     /// supplies carries.
     pub(super) holds_aborts: BTreeMap<usize, Fact>,
+    /// Δ_inst capabilities, by index, the clauses or `finally` enter beside a task
+    /// (`InstSummary::beside_tasks`).
+    pub(super) beside_tasks: BesideTasks,
     /// Per op whose clause may move the task on the path of an abort out of its callback
     /// argument, whose value only the perform site sees: its fact (`OpMigration::aborts_args`,
     /// R-Migrate clause 10).
@@ -806,6 +815,7 @@ pub(super) fn optimistic(idx: &Index<'_>, params: &[Param], bounds: Vec<CapBound
         holds_tokens: BTreeMap::new(),
         holds_frames: BTreeMap::new(),
         holds_aborts: BTreeMap::new(),
+        beside_tasks: BesideTasks::new(),
         loans: Loans::default(),
         bounds,
         why: Vec::new(),

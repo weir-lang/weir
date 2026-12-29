@@ -141,6 +141,7 @@ fn with_facts(h: &HandlerDecl, w: &WithFacts) -> Vec<String> {
             fact(why)
         ));
     }
+    out.extend(beside_lines(&w.beside_tasks, &|i| name(*i)));
     if w.cancel_nests.is_some() {
         out.push(
             "a clause cancels outside its tail position, with no `Alloc` for a nested frame"
@@ -264,6 +265,22 @@ fn eff(
     }
     parts.extend(loan_lines(&e.loans, name));
     parts.join("; ")
+}
+
+/// The lines of the capabilities a unit enters beside a task (`BesideTasks`), each with what
+/// writes there.
+fn beside_lines<'a>(
+    beside: &'a BesideTasks,
+    name: &'a dyn Fn(&usize) -> String,
+) -> impl Iterator<Item = String> + 'a {
+    beside.iter().map(move |(i, by)| {
+        let by = by.iter().map(|w| match w {
+            PutBy::Own(s) => s.to_string(),
+            PutBy::Cap(j) => format!("{THROUGH}{}", name(j)),
+            PutBy::Backing => format!("{THROUGH}{A_BACKING}"),
+        });
+        format!("{ENTERS}{}{BESIDE_TASKS}{}", name(i), list(by))
+    })
 }
 
 /// The lines of `loans`, instances named by `name` (by index).
@@ -478,6 +495,9 @@ impl<'p> Checker<'p> {
                     fact(why, caps)
                 ),
             );
+        }
+        for l in beside_lines(&s.beside_tasks, &name) {
+            push(Part::Fact, l);
         }
         for (i, why) in &s.holds_params {
             push(

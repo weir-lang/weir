@@ -4454,6 +4454,29 @@ impl<'p> Checker<'p> {
             }
             _ => here.cleanup_on = here.susp_on.clone(),
         }
+        // Nor which of them it enters beside a task.
+        let unseen = closure.is_none() && (callback.is_none() || ctx.clause.is_some());
+        if unseen && !got.is_empty() {
+            let ran = Ran {
+                who: callee,
+                got: &got,
+                tys: &a.tys,
+                origins: &a.origins,
+            };
+            let declared: Vec<Ty> = pts.iter().map(|t| t.map_regions(&cb_region)).collect();
+            let declared = self.declared_puts(&declared, self.scope.tparams.tps());
+            for (c, b) in got.iter().zip(&sum.bounds) {
+                let (mut puts, mut unseen) = (declared.clone(), BTreeSet::new());
+                // No task enters one whose token may stay on this thread, and what another's
+                // clauses write no task does.
+                if b.assumed().portable_token() {
+                    for d in got.iter().filter(|d| d.uid != c.uid) {
+                        self.clauses_write(ctx, d, &mut puts, &mut unseen);
+                    }
+                }
+                self.enters_beside((ctx, flow), ran, c, (puts, unseen), span);
+            }
+        }
         // A closure passed here may run during this call: its edges are taken here.
         for c in a.closures.iter().flatten() {
             self.record_inside(&c.eff, span);
@@ -6258,7 +6281,7 @@ impl<'p> Checker<'p> {
         let lent = ((f.params, &per_arg[..]), &tys[..]);
         let bounds = (f.caps, &got[..], &summary.bounds[..]);
         let enters = &summary.enters_backings;
-        self.hold_inside_args((ctx, flow), bounds, lent, enters, span);
+        self.hold_inside_args((ctx, flow), bounds, lent, (enters, false), span);
         // The callee's facts, with the capabilities supplied here (R-Migrate, R-Loan).
         let moves = supplied(&summary.migrates, &got);
         if !moves.is_empty() {
@@ -6298,7 +6321,48 @@ impl<'p> Checker<'p> {
             .filter(|(p, _)| names_destroyed(&p.ty, &summary.destroys))
             .map(|(p, _)| &p.ty)
             .collect();
-        puts.extend(self.lent_glue_puts(&lent, (&summary.destroys, &sub)));
+        puts.extend(self.lent_glue_puts((ctx, flow), &lent, (&summary.destroys, &sub)));
+        let ran = Ran {
+            who: callee,
+            got: &got,
+            tys: &tys,
+            origins: &per_arg,
+        };
+        if !summary.beside_tasks.is_empty() {
+            let beside = beside_at(&summary.beside_tasks, |s| match s {
+                Storage::Param(t) => self.param_storage(&sub, t),
+                Storage::Region(_) | Storage::Allocator(_) => {
+                    BTreeSet::from([s.map_region(|r| inst_region(&inst, r))])
+                }
+            });
+            self.entered_beside((ctx, flow), ran, beside, span);
+        }
+        // A closure handed on enters its own capability parameters beside a task as those the
+        // callee gives it, beside what the callee writes too.
+        for (c, sum) in closures.iter().zip(&summary.callbacks) {
+            let (Some(c), Some(sum)) = (c, sum) else {
+                continue;
+            };
+            for (j, i) in sum.given.iter().filter_map(|&(j, i)| Some((j, i?))) {
+                let its = (c.cap_param_uids.get(j)).and_then(|u| self.beside_tasks.get(u));
+                let (Some(by), Some(g)) = (its.cloned(), got.get(i)) else {
+                    continue;
+                };
+                let mut written: BTreeSet<Storage> =
+                    puts.iter().flat_map(|(_, at)| at).cloned().collect();
+                let mut unseen = BTreeSet::new();
+                for d in got.iter().filter(|d| d.uid != g.uid) {
+                    self.clauses_write(ctx, d, &mut written, &mut unseen);
+                }
+                for w in by {
+                    match w {
+                        PutBy::Own(s) => _ = written.insert(s),
+                        w => _ = unseen.insert(w),
+                    }
+                }
+                self.enters_beside((ctx, flow), ran, g, (written, unseen), span);
+            }
+        }
         if !puts.is_empty() {
             // A position's storage as the arguments hand it here: a type parameter's is what
             // its type argument reaches.
@@ -6464,6 +6528,9 @@ impl<'p> Checker<'p> {
         entry.calls.extend(ctx.callback_args(args));
         let loans = self.entry_check(ctx, flow, &entry, &per_arg, false, (span, &what));
         here.loans.join(loans);
+        // What the callee itself did beside those tasks its summary says (`beside_tasks`).
+        let lent = ((f.params, &per_arg[..]), &tys[..]);
+        self.hold_inside_args((ctx, flow), bounds, lent, (enters, true), span);
         // What only the supplied capabilities and closures tell: loans the callee holds on its
         // capability parameters (R-Loan, R-NoReentry), a receiver loan at a scheduling point as
         // far as this call holds it (`entry`).
@@ -7570,7 +7637,7 @@ impl<'p> Checker<'p> {
     /// and all its state reaches where a part hides a borrow or its clauses run code they are
     /// handed (`run_positions`). A perform hands it to its own clause alone, which `runs`
     /// answers for by the arguments. Nothing is reached through a node of `past`.
-    fn instance_hands(
+    pub(super) fn instance_hands(
         &self,
         ctx: &Ctx,
         flow: &Flow,
@@ -7677,10 +7744,11 @@ impl<'p> Checker<'p> {
         glue: Vec<(Storage, BTreeSet<Storage>)>,
         span: Span,
     ) {
+        let ambient = self.ambient_reg().to_string();
         let here = |r: &str| match regions.get(r) {
             Some(here) => here.clone(),
             // Nothing fixed the instance's `_`: it is this code's (R-Home clause 8).
-            None if r == AMBIENT => self.ambient_reg().to_string(),
+            None if r == AMBIENT => ambient.clone(),
             None => r.to_string(),
         };
         let published = facts.fin.iter().flat_map(|(_, _, puts)| puts);
@@ -7700,6 +7768,19 @@ impl<'p> Checker<'p> {
             .chain(glue)
             .filter(|(_, at)| !at.is_empty())
             .collect();
+        if !facts.beside_tasks.is_empty() {
+            let ran = Ran {
+                who: &h.name,
+                got: inst,
+                tys: &args.tys,
+                origins: &args.origins,
+            };
+            let beside = beside_at(&facts.beside_tasks, |s| match s {
+                Storage::Param(t) => self.param_storage(sub, t),
+                Storage::Region(_) | Storage::Allocator(_) => BTreeSet::from([s.map_region(here)]),
+            });
+            self.entered_beside((ctx, flow), ran, beside, span);
+        }
         if puts.is_empty() {
             return;
         }
@@ -9235,18 +9316,27 @@ impl<'p> Checker<'p> {
     /// `i` (`hold_task`): for a borrow parameter `l`, a copy of the argument for it (of type
     /// `tys[l]`), and for a capability parameter, an entry of the instance supplied for it. A
     /// task holding argument `l` whose backings the callee enters (`enters`, its summary's
-    /// `enters_backings`) may run them where its `with` drives it.
+    /// `enters_backings`) may run them where its `with` drives it. Those that enter a capability
+    /// serving no region are the ones held where `late`.
     fn hold_inside_args(
         &mut self,
         (ctx, flow): (&mut Ctx, &mut Flow),
         (caps, got, bounds): (&[CapParam], &[CapInfo], &[CapBound]),
         ((params, args), tys): (ValueArgs, &[Ty]),
-        enters: &BTreeSet<usize>,
+        (enters, late): (&BTreeSet<usize>, bool),
         span: Span,
     ) {
         for (i, (c, b)) in got.iter().zip(bounds).enumerate() {
             for x in b.inside() {
                 let Inside::Name(n) = x else { continue };
+                // A capability serving a region holds the region's storage for the callee's tasks
+                // (`region_held`).
+                let entered = caps.iter().position(|p| p.name == *n);
+                let clauses = (entered.and_then(|j| got.get(j)))
+                    .is_some_and(|d| !self.idx.carries_region(&d.sig.effect));
+                if clauses != late {
+                    continue;
+                }
                 let met = Supplied {
                     token_moves: &|ctx: &Ctx, flow: &Flow, c: &CapInfo| {
                         self.token_moves(ctx, flow, c, &fixed())
@@ -9272,7 +9362,7 @@ impl<'p> Checker<'p> {
                     body: None,
                     span,
                 };
-                let task = match caps.iter().position(|p| p.name == *n) {
+                let task = match entered {
                     Some(j) => match got.get(j) {
                         // A forwarding instance's tasks run under its executors: one the callee
                         // hands it may perform on `n`'s instance, judged as theirs would be (R-Held
@@ -9286,10 +9376,9 @@ impl<'p> Checker<'p> {
                                 };
                                 self.hold_task(ctx, flow, &held);
                             }
-                            // A capability serving a region holds the region's storage for
-                            // the callee's tasks (`region_held`): the record holds its owner.
-                            let serves = self.idx.carries_region(&d.sig.effect);
-                            let deps = d.node.filter(|_| serves).into_iter().collect();
+                            // The task runs its clauses beside this code: the record holds the
+                            // instance, and so what its state reaches.
+                            let deps = d.node.into_iter().collect();
                             task(deps, Vec::new(), VecSet::from([d.uid]))
                         }
                         None => continue,

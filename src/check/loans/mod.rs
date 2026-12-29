@@ -2017,6 +2017,9 @@ impl Checker<'_> {
         };
         let alloc = matches!(r, Storage::Allocator(_));
         self.storage_write(ctx, flow, (&holders, alloc, behind), span, msg);
+        if !alloc {
+            self.note_beside_tasks(ctx, flow, &[PutBy::Own(r.clone())], &VecSet::new());
+        }
         ctx.region_writes.insert(r);
     }
 

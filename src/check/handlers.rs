@@ -1167,7 +1167,7 @@ impl<'p> Checker<'p> {
         }
         // The glue of what the clauses and `finally` destroy at a type parameter runs in them,
         // which see none of the region storage it writes, as in a callee (R-Spawn clause 13).
-        let glue = self.glue_puts((destroyed, &sub));
+        let glue = self.glue_puts((ctx, flow), (destroyed, &sub));
         let glue_puts: BTreeSet<Storage> =
             glue.iter().flat_map(|(_, puts)| puts).cloned().collect();
         // What the arguments and Δ_inst hand the handler's code, generic in its parameters
@@ -2336,6 +2336,7 @@ impl<'p> Checker<'p> {
         }
         facts.holds_frames = self.frame_holds.take().unwrap_or_default();
         facts.holds_aborts = self.abort_holds.take().unwrap_or_default();
+        facts.beside_tasks = std::mem::take(&mut self.beside_tasks);
         hi.facts = std::sync::Arc::new(self.export_with_facts(
             facts,
             &inst,

@@ -589,6 +589,7 @@ impl<'p> Checker<'p> {
             let reached = flow.reach(origins);
             self.unseen_backing(ctx, flow, (&reached, handed), span);
             backs.insert(self.stand_in(ctx, reached, true));
+            self.note_beside_tasks(ctx, flow, &[PutBy::Backing], &VecSet::new());
         }
         let used = ctx.owner_tokens(flow, origins);
         self.stale_use(ctx, flow, used, span, how);
