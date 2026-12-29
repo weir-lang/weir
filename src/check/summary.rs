@@ -217,9 +217,9 @@ pub(super) fn pause_ops(
     uids: &[usize],
     bounds: &[CapBound],
 ) -> BTreeMap<usize, BTreeSet<String>> {
+    // Not each of `Eff::resumes`: a task handed over keeps its own there (`Eff::handed_task`).
     debug_assert!(
-        uids.iter()
-            .all(|u| !e.resumes.contains(u) || !e.pauses(*u).is_empty()),
+        !e.edges().s || uids.iter().any(|&u| !e.pauses(u).is_empty()),
         "an S edge through no op"
     );
     (uids.iter().zip(bounds).enumerate())

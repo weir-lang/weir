@@ -3046,7 +3046,23 @@ impl Follow {
         Panic,
     {
         let caps = self.caps_of(cx, u);
-        let out = self.ops_in(cx, a, true, waiting);
+        let out = match a.did {
+            // An entry says so by itself; one that is missing is told of, and its body read.
+            Did::Call(g, given) if cx.prog.fun(g).entry.is_some() => {
+                let out: Buf<(By, Name)> = Buf::new();
+                let given = rows(&cx.row.by, given);
+                let add = |i: u32, op: Name| {
+                    if let Some(&b) = given.get(usize::from(i)) { out.push((b, op)) }
+                };
+                if let Some(p) = cx.prog.published(g) {
+                    for &(i, op) in rows(&cx.prog.aborts, p.pauses) { add(i, op) }
+                } else if let Some(v) = self.unit_of(g) {
+                    for r in &waiting[v] { if let Some(i) = r.of { add(i, r.op) } }
+                };
+                out
+            },
+            _ => self.ops_in(cx, a, true, waiting),
+        };
         out.retain(|x| self.kind_of(cx, caps, x.0, x.1).is_some_and(|k| pauses(k)));
         let Did::Ends(t, _) = a.did else { return out };
         let ps = self.unseen.get(&t) ?? return out;
