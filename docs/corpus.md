@@ -533,11 +533,15 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 
 **R-identity-variant-fields-two-regions** ❌ R-Home: a variant `V(Box[home] P, Box[home] P)` made of a heap box and an arena box
 
+**R-loan-answer-ended-by-what-it-is-made-with** ❌ R-Loan: `w: w` ends the borrow that `ro(w)` took, and both leave in the value that `mk` answers
+
 **R-loan-bare-destroy-enters-the-innermost-allocator** ❌ R-Loan: a `destroy` that names no capability gives the box back by the innermost allocator in scope, whose `free` writes `n`
 
 **R-loan-borrow-of-a-local-whose-own-borrow-ended** ❌ R-Loan: `z` borrows `p` itself, which is there whether or not what `p` holds has ended, so the write to `p` ends it
 
 **R-loan-callee-stores-past-a-mutex-payload** ❌ R-Loan: a callee handed `&m` stores its other argument behind the `&mut S` that the payload of `m` holds, so `s` holds the borrow of `t` after the call
+
+**R-loan-callee-writes-back-into-the-place-that-lends** ❌ R-Loan: `s.q` leads to `s.x`, and `poke` has `*v.q` and `v.x` as two places
 
 **R-loan-closure-with-a-loop-ends-its-own-capture** ❌ R-Loan: `twice` runs `c` again, and the loop in `c` ends the box that the `&mut` it came with points into
 
@@ -570,6 +574,8 @@ Region parameters `<r: region, …>` on `fn` and `handler` items, capability reg
 **R-loan-received-mut-beside** ❌ R-Loan: a received holder stores a shared borrow taken through its `&mut`, then writes through that, hands the two on, or performs on it: the `&mut` still points there, whatever else the holder holds (clauses 11, 15, 17; decision 16737)
 
 **R-loan-sig-origin-hides-state** ❌ R-HandOut, R-Escape
+
+**R-loan-store-beside-an-ended-one-through-a-pointer** ❌ R-Loan: `ro(m)` ends the `&mut` that `s.a` holds, and the store in `s.b`, which leaves it there, uses it
 
 **A-loan-throw-after-a-store-of-what-was-written-before** ✅ `*o` is written before the borrow of it is stored in `*q`, so the borrow is good past the abort
 
@@ -1940,7 +1946,13 @@ A `cargo mutants` run over `src/check.rs` and `src/interp.rs` against §5 A-J le
 
 **R-escape-borrow-out-of-a-region-that-holds-its-own** ❌ R-Escape: `(*w.r).q` was made a borrow of `*w.s`, which lies in the region that `w` owns, so `b` is one of it past `destroy w`
 
+**A-escape-builder-that-answers-its-receiver** ✅ a push through `s.out` changes the elements of `b`, and `s`, which `put` answers, holds no borrow of one: a chain of calls goes on
+
 **R-escape-closure-stores-where-its-own-capability-lends** ❌ R-Escape: the closure stores `&x` in what an op of its own capability lends, and is called with `h`, whose state leads to `r`
+
+**A-escape-cursor-handed-beside-an-exclusive-borrow** ✅ `run` writes through `it` where it points, in the local, and nothing past there: `out`, which it is handed too, is stored in no value of `pool`
+
+**A-escape-element-that-holds-a-shared-borrow-replaced** ✅ `replace` changes `*e`, an `Option<&Int>`: nothing is written past a shared borrow, so `s`, which `e` came out of, stays
 
 **R-escape-lock-runs-a-closure-by-its-name** ❌ R-Escape: the lock runs `f`, a closure bound before, which stores a borrow of the payload outside the lock
 
@@ -14163,6 +14175,14 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-weak-2-2w-seqcst** ✅ core.md §4 *Weak memory*: 2+2W with `SeqCst` stores never leaves both cells at their first branch's store: a `SeqCst` store goes last in its cell's order
 
+**A-weak-batch-choice** ✅ docs/state-machines.md R-Cont: no batch moves while another thread sleeps, so what a sleeper was chosen for keeps its place until it is taken to run
+
+**A-weak-batch-look** ✅ docs/state-machines.md R-Cont: a batch moves while nobody else sleeps, so one that falls asleep finds it, on one shard or the other or on its way
+
+**A-weak-choice-own** ✅ docs/state-machines.md R-Choice: a worker chosen while its own completion is queued takes its own and passes each choice on: at the loop's top, at the nap's end, or its giver takes it back
+
+**A-weak-choice-reap** ✅ docs/state-machines.md R-Choice: a reaper that lies down looks once at what was queued before, and keeps the choice made of it until it looks for work or reaps again
+
 **A-weak-corr-relaxed** ✅ core.md §4 *Weak memory*: read-read coherence with `Relaxed` loads: a strand that read a store never reads an older one of that cell after it, so 1 then 0 never shows
 
 **A-weak-dekker-rmw** ✅ core.md §4 *Weak memory*: Dekker's handshake through `fetch_add(0)` below `SeqCst` lets both branches read 0 (value 1): a read-modify-write may read an older store and go right after it, before a later store its thread does not know
@@ -14174,6 +14194,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-weak-mp-relaxed** ✅ core.md §4 *Weak memory*: message passing through `Relaxed` stores and loads; `weir explore --weak` meets the reader seeing the flag set and the data unwritten (value 1), which the interleavings alone never show
 
 **A-weak-mp-release-acquire** ✅ core.md §4 *Weak memory*: message passing through a `Release` store of the flag and an `Acquire` load: a reader that sees the flag knows the data's store, so no path at two weak-memory deviations reads it unwritten
+
+**A-weak-pop-keep** ✅ docs/state-machines.md R-Nap: a thread that looks beside an idle owner's pop takes what that leaves behind, for it reads the queue's length before `idle`, and `idle` again under the queue's lock
 
 **A-weak-sb-relaxed** ✅ core.md §4 *Weak memory*: store buffering with `Relaxed` accesses; `weir explore --weak` meets both loads reading the initial 0 (value 1), as x86-64's store buffers show natively
 

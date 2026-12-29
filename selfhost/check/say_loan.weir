@@ -17,6 +17,7 @@ use check::path::{SELF};
 use check::quote::{AT_CALL, ByForm, Operand, Part, Quoted, Site, lent, operand, quote, quote_at};
 use check::report::{Told, told};
 use check::shape;
+use check::shape::{Leaving};
 use check::show;
 use check::types::{Ty};
 use check::web::{Dep, End, What};
@@ -45,6 +46,8 @@ pub enum Who: forget copy {
     Captured(LocalId),
     // The boxed closure that a call found.
     Callee,
+    // What the code answers, or a `resume` in it hands on.
+    Result(Leaving),
 }
 
 impl Eq for Who = DeriveEq;
@@ -74,6 +77,7 @@ pub fn who(cx: &Cx, w: Who) -> String with Alloc, Panic {
         Task => String::from_str("`<held task>`"),
         Captured(l) => String::from_fmt(f"`{show::local(cx, l)}`, which this closure captures,"),
         Callee => String::from_str("the callee of this call"),
+        Who::Result(how) => shape::leaving(cx, how),
     }
 }
 
@@ -999,6 +1003,23 @@ pub fn kept(cx: &Cx, l: LocalId) -> Told with Alloc, Panic {
     told(
         f"{shape::unit(cx)} may leave a borrow of what parameter `{show::local(cx, l)}` points to stored in it: a later `&mut` of that place outside it could not end the loan",
     )
+}
+
+// One storage would hold loan `x` beside `y`, taken through an `&mut` that `x` reaches.
+pub fn both(cx: &Cx, u: &Lending, x: Dep, y: Dep) -> Told with Alloc, Panic {
+    let (a, b) = (borrowed(cx, u, x), borrowed(cx, u, y));
+    told(
+        f"this holds `{a.text}` beside `{b.text}`, which borrows what that `&mut` reaches too: keep the two apart (an index in place of the borrow, or the borrow in a local), and borrow through the `&mut` where the borrow is needed",
+    ).note(a.at, f"the `&mut` borrow is taken here").note(b.at, f"and the other here")
+}
+
+// Storage `h` came to hold loan `y`, taken through an `&mut` that it reaches.
+pub fn through(cx: &Cx, u: &Lending, h: Dep, y: Dep) -> Told with Alloc, Panic {
+    let b = borrowed(cx, u, y);
+    let h = node(cx, u, h) ?? String::from_str("this storage");
+    told(
+        f"`{h}` comes to hold `{b.text}`, borrowed through an `&mut` it reaches itself: keep the two apart (an index in place of the borrow, or the borrow in a local), and borrow through the `&mut` where the borrow is needed",
+    ).note(b.at, f"the borrow is taken here")
 }
 
 // What the code at `at` is handed, `.0` operands and then `.1`: the one of number `i` may write what the
