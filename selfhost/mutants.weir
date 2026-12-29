@@ -18,6 +18,7 @@
 // does not have the form of.
 use std::buf::{Buf};
 use std::cli::{Args, DeriveArgs, DeriveCommands, Opt, Options, arg, cmd, flag, from_env, opt};
+use std::map::{HashMap};
 use std::string::{String, append_fmt, eprintln, println};
 use cores::{threads};
 use entry;
@@ -28,10 +29,11 @@ use machine::target::{Target};
 use many::{Many, Threaded};
 use mutants::schema::{Chosen, Mutants, mutate};
 use mutants::sweep::{Sweep, sweep};
-use mutants::tell::{tell};
+use mutants::tell::{Asked, tell};
+use mutants::worker::{hash};
 use native::options;
 use native::program::{index};
-use place::{Sources};
+use place::{Place, Sources};
 use tool::exec::{OnHost};
 use tool::files::{Failure, Files, OnDisk, join, read_text, unread};
 use tool::os::{Os};
@@ -52,6 +54,8 @@ struct Build {
 struct Tell {
     // What a survivor's rule or function must hold.
     only: Option<Buf<u8>>,
+    fresh: Bool,
+    record: Bool,
     // The survivors that are known to change nothing (selfhost/mutants/check.known).
     known: Option<Buf<u8>>,
     dir: Buf<u8>,
@@ -84,8 +88,10 @@ impl Options for Build {
 
 impl Options for Tell {
     fn options() -> &[Opt] {
-        const OPTS: [Opt; 3] = [
+        const OPTS: [Opt; 5] = [
             opt("only", "TEXT", "list the survivors of this rule, function or module"),
+            flag("fresh", "list the survivors that `sweep --covered` was not told of"),
+            flag("record", "print what a later `sweep --covered` is to know"),
             opt("known", "FILE", "count apart the survivors that FILE says change nothing"),
             arg("dir", "DIR", "the directory of a sweep"),
         ];
@@ -121,7 +127,12 @@ fn main() -> ExitCode with Os, Sys, Threads, Lock, Env, Exit, Alloc, Panic, Stdo
             if sweep(&s) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         },
         Tell(t) => {
-            let only = if let Some(o) = &t.only { Some(&o[..]) } else { None };
+            let (what, only): (Asked, &[u8]) = match &t.only {
+                Some(o) => (Asked::Only, &o[..]),
+                None if t.fresh => (Asked::Fresh, b""),
+                None if t.record => (Asked::Record, b""),
+                None => (Asked::Counts, b""),
+            };
             let known = match &t.known {
                 Some(path) => match read_text(path) {
                     Ok(k) => k,
@@ -132,7 +143,7 @@ fn main() -> ExitCode with Os, Sys, Threads, Lock, Env, Exit, Alloc, Panic, Stdo
                 },
                 None => Buf::new(),
             };
-            if tell(&t.dir, only, &known) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+            if tell(&t.dir, what, only, &known) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         },
     }
 }
@@ -201,9 +212,45 @@ fn built(b: &Build) -> Result<(), ExitCode> with
     Ok(())
 }
 
-// The mutants, a line each.
+// Of each function that has mutants, a number for its text from the first of them to the last, the same
+// however far in its lines stand.
+fn codes(m: &Mutants, texts: &Sources) -> Buf<u64> with Alloc, Panic {
+    let all: Buf<Option<Place>> = Buf::new();
+    all.resize(m.units.len(), None);
+    for x in &m.all {
+        let p = all[x.unit] ?? x.at;
+        all[x.unit] = Some(Place { lo: p.lo.min(x.at.lo), hi: p.hi.max(x.at.hi), ..p })
+    };
+    let out: Buf<u64> = Buf::new();
+    let code: Buf<u8> = Buf::new();
+    for p in &all {
+        code.clear();
+        if let Some(p) = p {
+            for l in texts.at(p.file).text[p.lo..p.hi.max(p.lo)].lines() {
+                code.extend_from_slice(l.trim());
+                code.push(b'\n')
+            }
+        };
+        out.push(hash(&code))
+    };
+    out
+}
+
+// The mutants, a line each. The last word is a mutant's key, the same in another build as long as the
+// text of its function is, wherever that is by then.
 fn listed(m: &Mutants, texts: &Sources) -> Buf<u8> with Alloc, Panic {
     let out: Buf<u8> = Buf::new();
+    let key: Buf<u8> = Buf::new();
+    let codes = codes(m, texts);
+    // How many mutants were alike before one, by their keys.
+    let alike: HashMap<u64, usize> = HashMap::new();
+    // Their functions' names, less the numbers that a closure's has, which any edit moves.
+    let names: Buf<Buf<u8>> = Buf::new();
+    for u in &m.units {
+        let name = Buf::from_slice(u.as_bytes());
+        name.retain(|&c| !(c is b'0'..=b'9'));
+        names.push(name)
+    };
     for x in &m.all, n in 1.. {
         let of = texts.at(x.at.file);
         let text = &of.text[x.at.lo..x.at.hi.max(x.at.lo)];
@@ -211,9 +258,17 @@ fn listed(m: &Mutants, texts: &Sources) -> Buf<u8> with Alloc, Panic {
         let line = &line[..line.len().min(90)];
         let at = texts.loc(x.at);
         let rule = rule_of(&of.text[..x.at.lo]);
+        key.clear();
+        append_fmt(
+            &mut key,
+            f"{x.what.name()}\t{of.name}\t{names[x.unit]}\t{codes[x.unit]}\t{String::from_utf8_lossy(text)}",
+        );
+        let nth = alike.get_or_insert(hash(&key), 0);
+        *nth += 1;
+        append_fmt(&mut key, f"\t{*nth}");
         append_fmt(
             &mut out,
-            f"{n}\t{x.what.name()}\t{of.name}:{at.line}:{at.col}\t{m.units[x.unit]}\t{rule}\t{String::from_utf8_lossy(line)}\n",
+            f"{n}\t{x.what.name()}\t{of.name}:{at.line}:{at.col}\t{m.units[x.unit]}\t{rule}\t{String::from_utf8_lossy(line)}\t{hash(&key):x}\n",
         )
     };
     out

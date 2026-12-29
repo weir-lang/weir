@@ -314,8 +314,7 @@ fn may_hand(cx: &mut Cx, i: usize, t: TyId, j: usize) -> Bool with Alloc, Panic 
 // given a borrow.
 pub fn is_result_told(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
     let f = cx.prog.fun(f);
-    cx.borrows(f.ret)
-        && !names_borrow(cx, f.ret)
+    is_plain(cx, f.ret)
         && rows(&cx.prog.params, f.params).iter().any(|p| cx.ty(p.ty) is Ty::Borrow(_, _))
 }
 
@@ -323,9 +322,19 @@ pub fn is_result_told(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
 // brings.
 pub fn names_borrow(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let u = if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) { u } else { t };
+    borrows_bare(cx, u)
+}
+
+// Whether what a value of type `t` borrows, it borrows by its type parameters alone.
+pub fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    cx.borrows(t) && !borrows_bare(cx, t)
+}
+
+// Whether a value of type `t` may hold a borrow where those of its type parameters hold none.
+fn borrows_bare(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let i = Inst::new();
-    for &p in &unowned::params(cx, u) { i.types.push((p, UNIT)) };
-    let bare = cx.types.at(u, &i);
+    for &p in &unowned::params(cx, t) { i.types.push((p, UNIT)) };
+    let bare = cx.types.at(t, &i);
     cx.borrows(bare)
 }
 
@@ -337,7 +346,7 @@ pub fn stores(cx: &mut Cx, f: FnId, of: Stored, out: &mut Buf<u8>) with Alloc, P
         if !is_result_told(cx, f) { return };
         let held: Buf<usize> = Buf::new();
         for j in 0..ps.len() {
-            let may = answers(cx, f, j) ?? return;
+            let may = does_answer(cx, f, j) ?? return;
             if may && cx.ty(ps[j].ty) is Ty::Borrow(_, _) { held.push(j) }
         };
         out.extend_from_slice(HOLDS_BORROW);
@@ -450,7 +459,8 @@ fn does_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, P
 pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, Panic {
     let of = cx.prog.fun(f);
     if of.foreign.is_some() || of.params.count() <= to { return true };
-    if of.entry.is_none() || cx.feet.did(f).is_some() { return does_gain(cx, f, to, from) };
+    // What its interface says stands for its body, which is held to that where it is declared.
+    if of.entry.is_none() { return does_gain(cx, f, to, from) };
     let t = rows(&cx.prog.params, of.params)[to].ty;
     // Of a parameter that no line is ever about, anything.
     !is_told(cx, t) || told(cx, f).contains(&(count(to), count(from)))
@@ -474,15 +484,18 @@ pub fn parts(cx: &mut Cx, t: TyId) -> Parts with Alloc, Panic {
     if where_ is Parts::None || !into::borrows_beside(cx, t) { Parts::None } else { where_ }
 }
 
+// The same by the body of `f` alone, where that was gone over.
+fn does_answer(cx: &Cx, f: FnId, i: usize) -> Option<Bool> with Panic {
+    let (_, of) = cx.lent.iter().find(|x| x.0 == f)?;
+    Some(i >= 64 || of.args >> (count(i) % 64) & 1 != 0)
+}
+
 // Whether the result of `f` may borrow what argument `i` points to, by its body or by what its interface says;
 // `None` where neither does.
 pub fn answers(cx: &mut Cx, f: FnId, i: usize) -> Option<Bool> with Alloc, Panic {
     if !is_result_told(cx, f) { return None };
-    if let Some((_, of)) = cx.lent.iter().find(|x| x.0 == f) {
-        return Some(i >= 64 || of.args >> (count(i) % 64) & 1 != 0)
-    };
-    if cx.prog.fun(f).entry.is_none() { return None };
-    Some(told(cx, f).contains(&(ANSWER, count(i))))
+    if cx.prog.fun(f).entry.is_some() { return Some(told(cx, f).contains(&(ANSWER, count(i)))) };
+    does_answer(cx, f, i)
 }
 
 // What `f` assigns by its text alone: all that is said of a body too long to be gone over.

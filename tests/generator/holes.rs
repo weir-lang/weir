@@ -17522,7 +17522,7 @@ impl<S: Source> Gen<S> {
             1 => (false, true),
             _ => (false, false),
         };
-        let b = ["&", "&mut "][self.rng.below(2) as usize];
+        let b = ["&", "&mut "][self.rng.below(2)];
         let (r, clause) = match copies {
             true => ("Int".to_string(), "(*x).n"),
             false => (format!("{b}{c}"), "x"),
