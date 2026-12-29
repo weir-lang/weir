@@ -328,12 +328,12 @@ fn exchanges(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, 
     let (a, was) = taken_out(cx, r, p);
     if swaps {
         let (b, there) = taken_out(cx, r, x);
-        put_in(cx, r, &a, p, &there);
-        put_in(cx, r, &b, x, &was);
+        put_in(cx, r, &a, p, &there, true);
+        put_in(cx, r, &b, x, &was, true);
         return
     };
     let hs = r.of(x);
-    put_in(cx, r, &a, p, &hs);
+    put_in(cx, r, &a, p, &hs, !(c.what is Built(Op::Array(Array::Replace))));
     if c.out == NONE { return };
     let t = cx.here.trace.val(c.out).0;
     let hs = kept(cx, r, t, &was);
@@ -349,10 +349,13 @@ fn taken_out(cx: &mut Cx, r: &mut Run, p: ValId) -> (Spot, Buf<Held>) with Alloc
     (s, was)
 }
 
-// `hs` is in place `s`, where the borrow `p` leads.
-fn put_in(cx: &mut Cx, r: &mut Run, s: &Spot, p: ValId, hs: &[Held]) with Alloc, Panic {
+// `hs` is in place `s`, where the borrow `p` leads: all that lies there, if `whole`, or one element of it.
+fn put_in(cx: &mut Cx, r: &mut Run, s: &Spot, p: ValId, hs: &[Held], whole: Bool) with
+    Alloc,
+    Panic,
+{
     let u = into::referent(cx, cx.here.trace.val(p).0);
-    if let Some(t) = u && let Some((d, beside)) = r.u.sole(cx, s, t) && beside.is_empty() {
+    if whole && let Some(t) = u && let Some((d, beside)) = r.u.sole(cx, s, t) && beside.is_empty() {
         r.u.web.clears(&mut r.u.now, d)
     };
     lands(cx, r, &s.base, u, hs)
@@ -537,6 +540,8 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
         };
         // What the `&mut`s held there lead to: no loan ends that is held there (clause 15).
         let behind = r.u.behind(cx, &s.base);
+        // What a call answered may lead there itself, and its loan has that in its base.
+        behind.union_with(&s.behind);
         keep.union_with(&r.u.loans_of(&of));
         keep.union_with(&r.u.loans_of(&r.u.contents(&s.base)));
         keep.union_with(&others);
