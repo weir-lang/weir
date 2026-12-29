@@ -959,6 +959,7 @@ exit 9 4211.
 | `just mutants-diff [base] [jobs] [--iterate]` | the mutants the working tree's src/ has that base did not, through `just weir-mutants --since` (timeouts rerun once at a quarter of the jobs, [below](#just-weir-mutants)); `--iterate` reruns only what the last run did not catch, by key, so an edit above a mutant does not rerun it; `--re <regex>` (repeatable) narrows to mutants whose names match; first refuses a `TMPDIR` on tmpfs. It reads no `model/` file: the model's pass is `just model-mutants` |
 | `just mutants [jobs]` | every mutant (~20000 by `cargo mutants --list`; put TMPDIR on disk, or it is refused first; `just weir-mutants --iterate` resumes) |
 | `just weir-mutants [flags]` | the mutation driver (mutants/, decision 6101; [below](#just-weir-mutants)) |
+| `just self-mutants [jobs] [check\|interp] [--all]` | the mutants of the checker written in Weir and of the interpreter that monitors it, those of the functions that changed since the last pass; exit 1 where one survives that no earlier pass knew ([below](#just-self-mutants)) |
 | `just matrices [--gate] [name…]` | the route matrices (`tests/matrices/list.txt`; `scripts/matrices.py oracle`; [below](#just-matrices)) |
 | `just matrices-diff <base> <new> [name…]` | both binaries check every matrix program, the new one's monitors run wherever either accepts ([below](#just-matrices-diff)) |
 | `just rule19-test` | the tests of the agent-tool extensions in the maintainers' records (decision 7903; [below](#just-rule19-test)) |
@@ -1165,6 +1166,7 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
   at 21e13b48c 172,686 programs, 2,934 CPU-s past the samples' 268, 1,592 s on 2 hyperthreads; decision 7902);
 - what is written in Weir against the Rust it mirrors (`cargo test --profile gate --test selfhost`, `--test selfhost_fmt`, `--test selfhost_elab` and `--test selfhost_native`, [below](#just-background));
 - `mutants-owed` (what no earlier pass covered, from base on), with `--no-defer`: every mutant judged;
+- [`self-mutants`](#just-self-mutants): the same of the checker written in Weir and its interpreter;
 - 100000-program sweep;
 - 10-minute fuzzer on seed (fresh from /dev/urandom unless given, printed);
 - AFL smoke;
@@ -1180,6 +1182,7 @@ The mutation pass and the long sweeps and fuzzers, off the critical path: run on
 `TMPDIR` unset or on tmpfs becomes `<repo>-background-tmp`, outside every repository; the main checkout's refusal does not apply (the tree is a worktree).
 The report is one file outside every worktree, `<git common dir>/weir-background/<commit>.md`, with `last.md` linking to the last, and the logs beside it in `<commit>/` (`<nn>.log` a step, `steps.tsv`):
 the commit, the base, the seed, whether `refs/weir/mutated` moved, a table of each step's exit status, wall seconds and log, every mutation survivor as `weir-mutants` names it (`mutants.land/<from>-<to>.txt`), or, when the pass stopped before its end (a stale `mutants/exclude.toml` entry, a failing baseline), `not judged` with `mutants-owed`'s exit and the driver's reason lines, never `none.`,
+under a heading of their own the survivors of `self-mutants` that no earlier pass knew (the first 200, then their file), or `not judged` with its exit,
 every finding with its replay (a fuzzer `FINDING` as `WEIR_MUT_SEED=<seed> WEIR_MUT_REPLAY=<i> just mutate 600`, `check`'s fixed set with seed 1, any other failed step as its command at the commit, with its `FINDING`, `HOLE`, `FAILED` and `panicked` lines), and the logs' paths.
 Its `selfhost` step is `cargo test --profile gate --test selfhost`, the front end written in Weir (`selfhost/`) against the Rust one, which no `just check` or plain `cargo test` runs, and a landing only where it changes `selfhost/` (`test = false` in Cargo.toml):
 syntax the Weir one lacks is that step's finding, never a landing's failure, and the report names every file on which the two differ, with the first difference.
@@ -1203,6 +1206,17 @@ Started detached, from the checkout (a user unit starts in the home directory an
 `just background-report` prints `last.md`, or says no run has ended and exits 1.
 `scripts/background_test.sh` (in `quick` and `check`) runs both over a scratch repository with stubbed steps and driver:
 the ref unset and the lock held each exit 1 with no report; a run whose driver reports a stale exclusion exits 0, leaves the ref and reports its mutants not judged with the entry; a run with a failing `check`, a surviving mutant and a fuzzer finding runs every step in the background tree at nice 19 and exits 0, its report naming the survivor and the finding with its replay; the ref moves to master; the checkout it started from keeps its HEAD, index and files; last line `background_test: ok`.
+
+#### just self-mutants
+
+`just self-mutants [jobs] [check|interp] [--all]` (`scripts/self_mutants.sh`) says which line of the checker written in Weir no case holds: `selfhost/mutants.weir` builds one program that holds every mutant of `selfhost/check/` (part `check`), another of `selfhost/interp/` (part `interp`), and runs each mutant, in process, on the cases that reach it until one answers otherwise.
+The cases are `tests/corpus/` and what the programs of `tests/surface/` elaborate to. It compares the rules and lines told and, of a case that is accepted, what `weir interface` publishes of it, so a mutant that changes only words of a message survives; `interp` compares what a run and a short exploration print.
+A mutant first has the shortest of its cases, 2,000,000 steps' worth, then, where all let it pass, every one.
+A mutant is known by what it does and by the text of its function, wherever that stands. What a pass comes to is kept in `<git common dir>/weir-background/self-mutants/<part>.record`, shared by every worktree, and the next runs only mutants that are not there: those of functions that changed. `--all` runs every one. A pass that is stopped keeps there what it came to, and the next goes on from it.
+So a survivor whose function stays as it is runs again only with `--all`, a case that was added since or not.
+It prints how many mutants of each module were caught, survived, are known to change nothing (`selfhost/mutants/check.known`, which says why) or are reached by no case, and lists in `mutants.land/self-<commit>.txt` the survivors that no earlier pass knew: exit 1 where there is one, 2 where it could not run.
+It needs `target/selfhost/weir` of this tree, which it has `just bootstrap` make, and `clang` for the runtime's two objects. `jobs` is how many processes run at once, every core by default.
+`target/self-mutants/check/program show <number> <case.w>` prints what the checker says of a case with that mutant on, 0 for none, and `program shrink <number> <case.w>` the least of the case that still tells the two apart.
 
 #### just weir-mutants
 

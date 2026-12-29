@@ -1,7 +1,8 @@
 // Runs the program built with its mutants (mutants::worker), a process for a few cases or mutants on each
 // thread: one that a mutant ends is started again at the mutant after it.
 use std::buf::{Buf};
-use std::cli::{Args, DeriveArgs, Opt, Options, arg, opt};
+use std::cli::{Args, DeriveArgs, Opt, Options, arg, flag, opt};
+use std::map::{HashMap};
 use std::string::{String, eprintln, println};
 use many::{Many};
 use mutants::worker::{lines, width};
@@ -16,6 +17,10 @@ pub struct Sweep {
     pub numbers: Option<Buf<u8>>,
     // How many of those that have no result to pass by after each that is run.
     pub every: usize,
+    // Whether to run those that survived fewer cases than reach them, on the whole of these.
+    pub rest: Bool,
+    // What an earlier sweep came to (mutants::tell `record`): a mutant that it names is not run.
+    pub covered: Option<Buf<u8>>,
     pub dir: Buf<u8>,
     // A file of paths, a line each.
     pub cases: Buf<u8>,
@@ -25,11 +30,13 @@ impl Args for Sweep = DeriveArgs;
 
 impl Options for Sweep {
     fn options() -> &[Opt] {
-        const OPTS: [Opt; 6] = [
+        const OPTS: [Opt; 8] = [
             opt("jobs", "N", "run N processes at once").short('j').or("2"),
             opt("steps", "N", "stop a mutant after cases of N steps").or("20000000"),
             opt("numbers", "FILE", "run only the mutants whose numbers FILE holds"),
             opt("every", "N", "run one of N mutants").or("1"),
+            flag("rest", "run, on every case, those that were left before the last of theirs"),
+            opt("covered", "FILE", "take from FILE, which `tell --record` wrote, what it knows"),
             arg("dir", "DIR", "what `mutants build` made"),
             arg("cases", "FILE", "the paths of the cases, a line each"),
         ];
@@ -40,6 +47,8 @@ impl Options for Sweep {
 // How many cases, or mutants, a process is started for.
 const CASES: usize = 32;
 const RUN: usize = 48;
+// Of those that run on all their cases, which take seconds each.
+const RUN_REST: usize = 8;
 
 // What several threads write.
 struct Results {
@@ -82,10 +91,29 @@ pub fn sweep(s: &Sweep) -> Bool with
     let at = join(&s.dir, b"results");
     let was: Buf<u8> = Buf::new();
     let _ = read_file(&at, &mut was);
+    if let Some(path) = &s.covered {
+        let Ok(t) = read_text(path) else { return told(String::from_fmt(f"cannot read `{path}`")) };
+        covered(&mutants, &t, &mut was);
+        if write_file(&at, &was).is_err() {
+            return told(String::from_str("cannot write `results`"))
+        }
+    };
     let ids: Buf<Buf<u8>> = Buf::new();
+    let most = &s.steps;
+    let whole = Buf::from_slice(b"18446744073709551615");
     if let Some(path) = &s.numbers {
         let Ok(t) = read_text(path) else { return told(String::from_fmt(f"cannot read `{path}`")) };
         ids = lines(&t)
+    } else if s.rest {
+        most = &whole;
+        let short: Buf<Bool> = Buf::new();
+        short.resize(n + 1, false);
+        for l in was.as_slice().lines() {
+            if let Some(id) = number_of(l) && id <= n { short[id] = is_short(l) }
+        };
+        for id in 1..=n {
+            if short[id] { ids.push(Buf::from_slice(String::from_fmt(f"{id}").as_bytes())) }
+        }
     } else {
         let has: Buf<Bool> = Buf::new();
         has.resize(n + 1, false);
@@ -110,21 +138,29 @@ pub fn sweep(s: &Sweep) -> Bool with
     };
     let to = mutex(Results { text: was, done: 0 });
     let total = ids.len();
-    run(total.div_ceil(RUN), |k| {
-        let (from, end) = (k * RUN, (k * RUN + RUN).min(total));
+    let each = if s.rest { RUN_REST } else { RUN };
+    run(total.div_ceil(each), |k| {
+        let (from, end) = (k * each, (k * each + each).min(total));
         while from < end {
             let p = asked(s, b"run", n);
             p.arg(&reach);
             p.arg(&numbers);
             for w in [from, end] { p.arg(String::from_fmt(f"{w}").as_bytes()) };
-            p.arg(&s.steps);
+            p.arg(most);
             p.arg(&table);
             p.arg(&at);
             let r = execute(&p).expect("the program starts");
             let last = kept(&r, &to);
-            // It ended at the last that it began.
-            from = if r.end.ok() { end } else { from + last };
-            if last == 0 && !r.end.ok() { from = end }
+            from = if r.end.ok() {
+                end
+            } else if last == 0 {
+                eprintln(f"mutants: {end - from} mutants are left out: {r.end}");
+                end
+            } else {
+                // It ended at the last that it began, which is asked again by itself: what the ones
+                // before it left may have ended it.
+                from + if last == 1 { 1 } else { last - 1 }
+            }
         };
         to.with_lock(|t| {
             t.done += 1;
@@ -135,7 +171,40 @@ pub fn sweep(s: &Sweep) -> Bool with
     true
 }
 
-// Adds what a process wrote to the results, and answers how many mutants it began.
+// Whether result `l` is of a mutant that survived and was not run on every case that reaches it.
+pub fn is_short(l: &[u8]) -> Bool {
+    let words = l.split(b' ');
+    if words.next() != Some(b"s") { return false };
+    let _ = words.next();
+    words.next() != words.next()
+}
+
+// Adds to the results `was` those that `record` has of the mutants in `table`: mutants::tell says what a
+// survivor stands by there.
+fn covered(table: &[u8], record: &[u8], was: &mut Buf<u8>) with Alloc, Panic {
+    let known: HashMap<Buf<u8>, u8> = HashMap::new();
+    for l in record.lines() {
+        if let [how, b' ', key @ ..] = l {
+            known.insert(Buf::from_slice(key), *how);
+        }
+    };
+    for l in table.lines(), id in 1.. {
+        let how = l.split(b'\t').last().and_then(|key| known.get_view(key).copied()) ?? continue;
+        let (how, all, by) = match how {
+            b'o' => (b's', 1, "unfinished"),
+            b'f' => (b's', 0, "unlisted"),
+            _ => (how, 0, COVERED),
+        };
+        was.push(how);
+        was.extend_from_slice(String::from_fmt(f" {id} 0 {all} {by}\n").as_bytes())
+    }
+}
+
+// The last word of a result that an earlier sweep came to.
+pub const COVERED: Str = "before";
+
+// Adds what a process wrote to the results, and answers how many mutants it began. The last is not
+// told of if it ended the process and was not the first.
 fn kept(r: &Ran, to: &Mutex<Results>) -> usize with Alloc, Lock, Panic {
     let begun = 0usize;
     let open: Option<Buf<u8>> = None;
@@ -150,7 +219,7 @@ fn kept(r: &Ran, to: &Mutex<Results>) -> usize with Alloc, Lock, Panic {
                 t.text.push(b'\n')
             }
         };
-        if let Some(id) = &open {
+        if let Some(id) = &open && begun == 1 {
             t.text.extend_from_slice(b"h ");
             t.text.extend_from_slice(id);
             t.text.extend_from_slice(String::from_fmt(f" {r.end}\n").as_bytes())

@@ -301,7 +301,7 @@ With little else on the host, a day before: `wgrep` took 5.0 s in parts, 11.3 s 
 |---|---|---|
 | `cargo test` over the cases | `just quick`, `check`, `handoff`, `land`, `background`, CI | whether every case has the verdict its header states. `selfhost/gate.weir` judges the same cases but for those of tests/cases/self.known; `just by=self quick` runs it, the other recipes do not yet |
 | the generators and mutators of programs | `just gen`, `mutate`, `mutate-set`, `model-gen-diff`, `model-frag-diff`, `fuzz`, `fuzz-smoke` | programs nobody wrote. `selfhost/fuzz.weir` makes some and no recipe runs it yet; AFL's search by coverage has nothing in its place |
-| mutants of `src/` | `just mutants`, `mutants-diff`, `mutants-owed`, `weir-mutants` | which line of the Rust checker no case holds. `selfhost/mutants.weir` asks that of the self-hosted one |
+| mutants of `src/` | `just mutants`, `mutants-diff`, `mutants-owed`, `weir-mutants` | which line of the Rust checker no case holds. `just self-mutants` asks that of the self-hosted one |
 | clippy, `just stable`, `just coverage`, `just metrics --compile`, `tests/selfhost*.rs` | `just lint`, `check`, `selfhost`, `land`, CI | the Rust crate itself, and the self-hosted parts against it: they go where it goes |
 | `src/stdlib/checked.txt`, docs/corpus.md, docs/rule-examples.md, the goldens of tests/cli | `just rebless` | files written by the Rust checker or its suites |
 | the tables of std::bytes for reading floats | `cargo test --test floats` | powers of five, and cases from Rust's `str::parse` |
