@@ -1,0 +1,60 @@
+// surface-only R-loan-lock-writes-behind-payload ❌ R-Loan: a lock's body writes through the `&mut` its payload holds, as a callee handed the payload would, and ends the shared borrow taken through it: written in the body, by a function it calls, by a callback not seen, and by a function or an op handed the mutex (R-Footprint clause 11, decision 17040; found by review)
+//~ ERROR R-Loan @21
+//~ ERROR R-Loan @30
+//~ ERROR R-Loan @39
+//~ ERROR R-Loan @48
+//~ ERROR R-Loan @57
+//~ UNCHECKED violation object-liveness
+struct S { w: &mut Box<Int>, n: Int }
+fn set(s: &mut S) with Alloc { *s.w = Box::new(9) }
+fn through(m: &Mutex<&mut S>) with Alloc, Lock { m.with_lock(|t| { *t.w = Box::new(9) }) }
+fn unseen(m: &Mutex<&mut S>, f: fn(&mut &mut S)) with Lock { m.with_lock(f) }
+effect Hit { fn hit(m: &Mutex<&mut S>); }
+handler Hits for Hit with Alloc, Lock { fn hit(m) { through(m) } }
+
+fn body() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    m.with_lock(|t| { *t.w = Box::new(9) });
+    *p
+}
+
+fn called() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    m.with_lock(|t| set(*t));
+    *p
+}
+
+fn callee() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    through(&m);
+    *p
+}
+
+fn callback() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    unseen(&m, |t| { *t.w = Box::new(9) });
+    *p
+}
+
+fn op() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    with Hits { hit(&m) };
+    *p
+}
+
+fn main() -> Int with Alloc, Lock { body() +% called() +% callee() +% callback() +% op() }

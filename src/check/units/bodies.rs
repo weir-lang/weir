@@ -217,7 +217,12 @@ impl<'p> Checker<'p> {
                 let Some(&Binding::Local(local)) = ctx.lookup(&p.name) else {
                     return None;
                 };
-                matches!(ctx.locals[local].ty(), Ty::Borrow(Mutability::Mut, ..)).then(|| {
+                let writer = match ctx.locals[local].ty() {
+                    Ty::Borrow(Mutability::Mut, ..) => true,
+                    t @ Ty::Borrow(Mutability::Shared, ..) => self.locks_mut(t),
+                    _ => false,
+                };
+                writer.then(|| {
                     ParamFoot {
                         index,
                         local,

@@ -149,6 +149,13 @@ impl<'p> Checker<'p> {
         })
     }
 
+    /// Whether code handed a value of type `t` may, under a lock, write through an `&mut` a
+    /// `Mutex` payload there holds: what a shared borrow of the mutex writes (R-Loan clause 17).
+    pub(super) fn locks_mut(&self, t: &Ty) -> bool {
+        let at = self.holder_positions(t);
+        (at.list.iter()).any(|p| p.kind == PosKind::Lock && self.has_mut_borrow(&p.ty))
+    }
+
     /// Whether some storage a value of type `t` is or reaches holds two borrows side by side, so
     /// that code may store in one part of the value a borrow another part brings (R-Store clause
     /// 18). Where each holds at most one (`&mut S`, `S { r: &mut Int }`), what a part may take is

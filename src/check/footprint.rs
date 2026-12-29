@@ -42,7 +42,7 @@ impl Checker<'_> {
         ctx.raw_writes = true;
         let elems = Footprint::Paths(BTreeSet::from([vec![Step::Elems]]));
         for pf in &mut ctx.param_foots {
-            if let Ty::Borrow(_, p, _) = ctx.locals[pf.local].ty()
+            if let Ty::Borrow(Mutability::Mut, p, _) = ctx.locals[pf.local].ty()
                 && self.idx.holds_elements(p)
             {
                 pf.foot.add_under(&[], &elems);

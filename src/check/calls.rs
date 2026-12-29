@@ -1741,12 +1741,16 @@ impl<'p> Checker<'p> {
         {
             // A borrow writes nothing it is handed: an `&mut` operand is `activate_operands`'s,
             // and a shared borrow freezes what it reaches, an `&mut` held past a handle there
-            // included (W-Type clause 15).
+            // included (W-Type clause 15), but through the `&mut`s a `Mutex` payload there holds,
+            // which code it is handed to writes under the lock (R-Loan clause 17).
+            let locked = matches!(t, Ty::Borrow(Mutability::Shared, ..))
+                && foots.get(i).is_none_or(|f| **f != *Footprint::NONE)
+                && self.locks_mut(t);
             let writer = match t {
                 Ty::Borrow(..) | Ty::Fn(..) => false,
                 _ => glued[i] || self.has_mut_borrow(t),
             };
-            if c.is_none() && !writer {
+            if c.is_none() && !writer && !locked {
                 continue;
             }
             let others: Vec<BTreeSet<usize>> = (a.origins.iter().enumerate())
@@ -1754,6 +1758,14 @@ impl<'p> Checker<'p> {
                 .map(|(_, o)| o.clone())
                 .collect();
             let keep = ctx.operand_loans(flow, &others);
+            if locked {
+                let holders = self.lock_holders(ctx, flow, &a.origins[i]);
+                let cause = format!(
+                    "handing on argument {arg}, whose mutex's payload it may write through"
+                );
+                self.lock_ends_loans(ctx, flow, (&holders, &keep), (cause, span));
+                continue;
+            }
             match c {
                 Some(_) => {
                     let cause =
@@ -4593,6 +4605,7 @@ impl<'p> Checker<'p> {
             .collect();
         ctx.scopes.push(caps);
         ctx.scopes.push(Scope::default());
+        let feet = ctx.param_foots.len();
         let (mut lent, mut brought) = (Vec::new(), BTreeSet::new());
         let mut given: BTreeSet<usize> = BTreeSet::new();
         for (i, p) in site.params.iter().enumerate() {
@@ -4633,6 +4646,17 @@ impl<'p> Checker<'p> {
                         }
                     }
                     lent.extend(first..ctx.locals.len());
+                    // The lock is a call of the body on the payload: what it writes through its
+                    // parameter is its footprint (`end_lock`).
+                    let referents = flow.origins(id).clone();
+                    ctx.param_foots.push(ParamFoot {
+                        index: usize::MAX,
+                        local: id,
+                        written: self.mut_reach(ctx, flow, referents.clone(), Grain::Nodes),
+                        referents,
+                        foot: Footprint::NONE.clone(),
+                        moves: false,
+                    });
                 }
             }
         }
@@ -4684,6 +4708,7 @@ impl<'p> Checker<'p> {
         if let Some(run) = lock {
             ctx.locks.pop();
             self.end_lock(ctx, flow, &run);
+            ctx.param_foots.truncate(feet);
             // An unseen backing the body ran through the payload runs, for the code here, on
             // what the holder reaches: its stand-in names that from here on, as a closure's
             // export renames one onto its captures (R-Unseen clause 1).
@@ -4736,6 +4761,20 @@ impl<'p> Checker<'p> {
             span,
             ..
         } = run;
+        // What the body wrote through the `&mut`s the payload holds, it wrote of what the mutex
+        // reaches, as a callee handed the payload would.
+        let past = (lent.first()).is_some_and(|&p| {
+            let foot = ctx.param_foots.iter().find(|pf| pf.local == p);
+            foot.is_some_and(|pf| match ctx.locals[p].ty() {
+                Ty::Borrow(_, payload, _) => self.writes_past(payload, &pf.foot),
+                _ => false,
+            })
+        });
+        if past {
+            let cause = "the body run under the lock, which writes through what the payload holds";
+            let none = BTreeSet::new();
+            self.lock_ends_loans(ctx, flow, (holder, &none), (cause.to_string(), *span));
+        }
         let gained: BTreeSet<usize> = (lent.iter())
             .flat_map(|&r| flow.reach(&(flow.origins(r) - brought)))
             .filter(|o| !lent.contains(o) && !given.contains(o))
@@ -5542,6 +5581,18 @@ impl<'p> Checker<'p> {
                 None => &Footprint::All,
             })
             .collect();
+        // What it writes under the lock of a mutex it is lent, its summary says too.
+        let locks = |i: usize| {
+            (f.params.get(i)).is_some_and(|p| {
+                matches!(p.ty, Ty::Borrow(Mutability::Shared, ..)) && self.locks_mut(&p.ty)
+            })
+        };
+        let loan_foots: Vec<&Footprint> = (0..pts.len())
+            .map(|i| match !summary.writes.contains_key(&i) && locks(i) {
+                true => Footprint::NONE,
+                false => foots[i],
+            })
+            .collect();
         let keeps: Vec<bool> = (0..pts.len())
             .map(|i| !summary.moves.contains(&i) && unseen(i))
             .collect();
@@ -5629,7 +5680,7 @@ impl<'p> Checker<'p> {
         let mut a = self.check_args_footed(
             ctx,
             flow,
-            (&pts, &foots, &keeps),
+            (&pts, &loan_foots, &keeps),
             (ArgTypes::Deferred, seed),
             args,
             span,
@@ -5738,7 +5789,7 @@ impl<'p> Checker<'p> {
         };
         let handed_foots: Vec<Footprint> = (0..args.len())
             .map(|i| {
-                foots
+                loan_foots
                     .get(i)
                     .copied()
                     .unwrap_or(&Footprint::All)
@@ -9371,8 +9422,10 @@ impl<'p> Checker<'p> {
         // The callback's parameter type is the cell's: both are typed once evaluated.
         let held = info.node.as_slice();
         let what = format!("`{op}`");
+        // What its callback writes through the payload is said where it runs, below.
         let unknown = [Ty::Error, Ty::Error];
-        let footed = (&unknown[..], &[][..], &[][..]);
+        let foots = [Footprint::NONE, &Footprint::All];
+        let footed = (&unknown[..], &foots[..], &[][..]);
         let mut a = self.check_args_footed(
             ctx,
             flow,
@@ -9411,6 +9464,10 @@ impl<'p> Checker<'p> {
         // clause 9); a closure literal's forgets what it writes where it runs.
         if a.closures[1].is_none() && self.has_mut_borrow(&elem) {
             self.forget_reached(ctx, flow, &ctx.past_lock(flow, &holders));
+            let cause =
+                format!("{what}'s callback, which may write through what the payload holds");
+            let none = BTreeSet::new();
+            self.lock_ends_loans(ctx, flow, (&holders, &none), (cause, span));
         }
         // A payload holding its home's owner lives in the mutex's own region (`home` in its
         // type): the callback binds it, `for<r: region> fn(&mut T[r]) -> U`, and `U` cannot

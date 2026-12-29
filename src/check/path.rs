@@ -178,7 +178,8 @@ impl Footprint {
     }
 }
 
-/// An `&mut` parameter of the code unit being checked, and what its body writes through it.
+/// An `&mut` parameter of the code unit being checked, or of the body a lock runs in it, or a
+/// parameter borrowing a mutex whose payload holds an `&mut`, and what the body writes through it.
 #[derive(Clone, Debug)]
 pub(super) struct ParamFoot {
     pub(super) index: usize,

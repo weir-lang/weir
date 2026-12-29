@@ -297,6 +297,40 @@ impl Checker<'_> {
         Some(t)
     }
 
+    /// Whether code of footprint `foot` on a value of type `pointee` may write through an `&mut`
+    /// held there: where a path it writes leads to one.
+    pub(in crate::check) fn writes_past(&self, pointee: &Ty, foot: &Footprint) -> bool {
+        match foot {
+            Footprint::All => self.has_mut_borrow(pointee),
+            Footprint::Paths(ps) => (ps.iter()).any(|p| {
+                (self.foot_ty(pointee, p)).is_none_or(|t| self.has_mut_borrow(&t))
+            }),
+        }
+    }
+
+    /// Code run under the lock of the mutexes `holders` hold writes through the `&mut`s their
+    /// payloads hold, as a callee handed the payload `&mut` does (`write_behind`): it ends every
+    /// loan of what those point to but those in `keep` and those the payloads hold, and is a
+    /// write of each parameter that reaches it (R-Footprint).
+    pub(in crate::check) fn lock_ends_loans(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (holders, keep): (&BTreeSet<usize>, &BTreeSet<usize>),
+        cause: (String, Span),
+    ) {
+        let behind = self.behind_mut(ctx, flow, holders);
+        ctx.note_reaches_all(&behind);
+        if ctx.nodes.loans.is_empty() {
+            return;
+        }
+        let target = LoanPlace {
+            base: holders.clone(),
+            ..LoanPlace::default()
+        };
+        self.write_behind(ctx, flow, &target, keep, cause);
+    }
+
     /// Code writing below a place of `target`'s storage unseen (a callee, by its footprint)
     /// may go on through the `&mut`s held there: it writes the storage behind them
     /// (`behind_mut`) whole, ending every loan of it but those in `keep` and those the storage
