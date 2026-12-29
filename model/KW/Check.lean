@@ -12302,8 +12302,9 @@ def summaries (p : Program) : List (Inst × Summary) :=
   (settle p roots maxStarts []).map fun (u, s, _) => (u, s)
 
 /-- Each function's capability bounds as its body instance settled them (R-Bound), as (effect,
-kinds, kinds without the aborting ops its A edges never come from: `Summary.abortOps`, decision
-341; a call through it then takes no A edge from them): what `KW.W2.certify` hands the proved
+kinds without the suspending ops it never pauses through: `Summary.pauses`, decision 16956; those
+without the aborting ops its A edges never come from either: `Summary.abortOps`, decision 341; a
+call through it then takes no A edge from them): what `KW.W2.certify` hands the proved
 checker, which checks the body at the first and its calls at the second. -/
 def bodyBounds (p : Program) :
     List (String × List (String × List (String × Kind) × List (String × Kind))) :=
@@ -12312,8 +12313,8 @@ def bodyBounds (p : Program) :
     match u with
     | .body f => some (f, s.bounds.zipIdx.map fun (b, i) =>
         let ops := s.abortOps i
-        (b.sig.effect, b.sig.kinds,
-          b.sig.kinds.filter fun (op, k) => !(kindEdges k).a || ops.all (·.contains op)))
+        let ks := b.sig.kinds.filter fun (op, k) => !(kindEdges k).s || s.pauses.contains (i, op)
+        (b.sig.effect, ks, ks.filter fun (op, k) => !(kindEdges k).a || ops.all (·.contains op)))
     | _ => none
 
 /-- The (kind, line) points `KW.check`'s `Release(o)` nodes visit (research s6-kernel-regions
