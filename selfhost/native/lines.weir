@@ -9,8 +9,10 @@ use std::buf::{Buf};
 use std::map::{HashMap};
 use std::string::{ToBuf, append_fmt};
 use native::emit::{MAIN, RARE, before, closing, entry, head, inst, opening};
+use native::library::{exported};
 use native::mir::{Fun, FunId, Mir};
 use native::options::{Lines, Options, Purpose};
+use native::parts::{Part};
 use place::{Places, Sources};
 
 // `!0` is the weights of an unwind.
@@ -37,23 +39,31 @@ struct Meta {
     places: HashMap<(u32, u32, u32), u32>,
 }
 
-// The IR of the program `m`, started at `start`, whose places are `places`.
-pub fn located(m: &Mir, start: FunId, of: &Options, how: Lines, places: &Places) -> Buf<u8> with
-    Alloc {alloc: tail},
-    Panic,
-{
+// The IR of the part `p` of the program `m`, started at `start`, whose places are `places`.
+pub fn located(
+    m: &Mir,
+    p: &Part,
+    start: FunId,
+    of: &Options,
+    how: Lines,
+    places: &Places,
+) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+    let starts = p.defines(start);
     let texts = how.texts;
     let out: Buf<u8> = Buf::new();
     let meta = Meta::new(how, texts);
-    with ToBuf(&mut out) { before(m, true, of) };
+    with ToBuf(&mut out) { before(m, p, starts, of) };
     // One instruction's lines.
     let lines: Buf<u8> = Buf::new();
-    let main = Sub { id: 0, file: 0, line: 0 };
-    for f in m.funs.iter(), i in 0.. {
+    for &(i, holds) in &p.funs {
+        let f = m.funs.at(i);
+        if holds is Named {
+            with ToBuf(&mut out) { head(m, *f, i, holds, of) };
+            continue
+        };
         let sub = meta.function(m, *f, places, texts, how);
-        if of.entries.first().is_some_and(|n| *n == m.texts.at(f.label).as_bytes()) { main = sub };
         with ToBuf(&mut out) {
-            head(m, *f, i, of);
+            head(m, *f, i, holds, of);
             f" !dbg !{sub.id}".fmt();
             opening(m, *f)
         };
@@ -69,7 +79,20 @@ pub fn located(m: &Mir, start: FunId, of: &Options, how: Lines, places: &Places)
         marked(&lines, first, &mut out);
         out.extend_from_str("}\n")
     };
+    // What C calls has no line of the program's.
+    for &e in &m.exports { if p.defines(e.fun) { with ToBuf(&mut out) { exported(m, e) } } };
+    if !starts {
+        out.extend_from_str(RARE);
+        meta.finish(&mut out);
+        return out
+    };
     // Around the call of the program's own `main`, at whose first line it reads as being.
+    let main = Sub { id: 0, file: 0, line: 0 };
+    for f in m.funs.iter() {
+        if of.entries.first().is_some_and(|n| *n == m.texts.at(f.label).as_bytes()) {
+            main = starting(m, *f, places, texts)
+        }
+    };
     let wrapper = meta.subprogram(b"main", main, "flags: DIFlagArtificial, ", "", texts, how);
     let at = meta.line(wrapper, main.line, 0);
     append_fmt(&mut out, f"{MAIN} !dbg !{wrapper} {{\n");
@@ -90,6 +113,15 @@ fn marked(lines: &[u8], at: u32, out: &mut Buf<u8>) with Alloc {
         if l.starts_with(b"  ") { append_fmt(out, f", !dbg !{at}") };
         out.push(b'\n')
     }
+}
+
+// Where `f` is, by the first of its places.
+fn starting(m: &Mir, f: Fun, places: &Places, texts: &Sources) -> Sub with Panic {
+    for k in f.code.at..f.code.at + f.code.len {
+        let Some(p) = places.get(m.place_of(k)) else { continue };
+        return Sub { id: 0, file: p.file, line: texts.loc(p).line }
+    };
+    Sub { id: 0, file: 0, line: 0 }
 }
 
 impl Meta {
@@ -158,12 +190,7 @@ impl Meta {
         texts: &Sources,
         how: Lines,
     ) -> Sub with Alloc, Panic {
-        let at = Sub { id: 0, file: 0, line: 0 };
-        for k in f.code.at..f.code.at + f.code.len {
-            let Some(p) = places.get(m.place_of(k)) else { continue };
-            at = Sub { id: 0, file: p.file, line: texts.loc(p).line };
-            break
-        };
+        let at = starting(m, f, places, texts);
         let id = self.subprogram(m.texts.at(f.label), at, "", "DISPFlagLocalToUnit | ", texts, how);
         Sub { id, ..at }
     }

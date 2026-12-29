@@ -1440,6 +1440,15 @@ theorem mut_renewLoan (l n) : PS p md (renewLoan l n) fun _ => True := by unfold
 mut_register mut_renewLoan
 theorem mut_endLoans (lp k n) : PS p md (endLoans lp k n) fun _ => True := by unfold endLoans; mut_tac
 mut_register mut_endLoans
+theorem mut_gainOrigins (q h w o k n) : PS p md (gainOrigins q h w o k n) fun _ => True := by
+  unfold gainOrigins; mut_tac
+mut_register mut_gainOrigins
+theorem mut_gainAll (q g w o n) : PS p md (gainAll q g w o n) fun _ => True := by
+  unfold gainAll; mut_tac
+mut_register mut_gainAll
+theorem mut_literalApart (q i n) : PS p md (literalApart q i n) fun j => j.ty = i.ty := by
+  unfold literalApart; mut_tac
+mut_register mut_literalApart
 theorem mut_sharedEndsExclusive (lp l n) : PS p md (sharedEndsExclusive lp l n) fun _ => True := by
   unfold sharedEndsExclusive; mut_tac
 mut_register mut_sharedEndsExclusive
@@ -1480,9 +1489,10 @@ mut_register mut_takeFooted
 theorem mut_takeReservedArg : PS p md takeReservedArg fun _ => True := by
   unfold takeReservedArg; mut_tac
 mut_register mut_takeReservedArg
-theorem mut_takeLoan (q e l r b) : PS p md (takeLoan q e l r b) fun _ => True := by
+theorem mut_takeLoan (q e l r b ps) : PS p md (takeLoan q e l r b ps) fun _ => True := by
   unfold takeLoan; mut_tac
 mut_register mut_takeLoan
+
 theorem mut_holderCopy (q r l) : PS p md (holderCopy q r l) fun _ => True := by
   unfold holderCopy; mut_tac
 mut_register mut_holderCopy
@@ -1516,6 +1526,7 @@ mut_register mut_placeOrigins
 theorem mut_noteMutRead (q a i) : PS p md (noteMutRead q a i) fun _ => True := by
   unfold noteMutRead; mut_tac
 mut_register mut_noteMutRead
+
 theorem mut_resultLoan (t os l) : PS p md (resultLoan t os l) fun _ => True := by
   unfold resultLoan; mut_tac
 mut_register mut_resultLoan
@@ -1531,6 +1542,9 @@ theorem mut_writeBack (ts hs oss ls hd ex l g) :
     PS p md (writeBack ts hs oss ls hd ex l g) fun _ => True := by
   unfold writeBack; mut_tac
 mut_register mut_writeBack
+theorem mut_unseenStore (ts hs oss ls l) : PS p md (unseenStore ts hs oss ls l) fun _ => True := by
+  unfold unseenStore; mut_tac
+mut_register mut_unseenStore
 theorem mut_handedBy (oss) : PS p md (handedBy oss) fun _ => True := by unfold handedBy; mut_tac
 mut_register mut_handedBy
 theorem mut_operandTarget (a t os) : PS p md (operandTarget a t os) fun _ => True := by

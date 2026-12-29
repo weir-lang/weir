@@ -9,6 +9,7 @@ use elab::cx::{Cx};
 use elab::fault::{Rule};
 use elab::hir;
 use elab::hir::{Expr, ExprId};
+use elab::lower::{expr};
 use elab::name::{Name, SIMD};
 use elab::naming;
 use elab::op::{lane, lane_ty};
@@ -249,6 +250,24 @@ pub fn operands(cx: &mut Cx, m: &mut Made, o: Lanes, es: &[ExprId], want: Option
             USIZE
         },
     }
+}
+
+// `max` or `min` of the integer vectors `l` and `e`, `o` the comparison: `simd_select(simd_gt(l, e),
+// l, e)`, each operand evaluated once, in order. Both backends make it the target's own instruction
+// where it has one (docs/systems.md §18.2).
+pub fn pick(cx: &mut Cx, o: Lanes, l: NodeId, e: ExprId) -> NodeId with Refusing {
+    let t = cx.ty(l);
+    // Evaluating a name changes no other; anything else may change `l`.
+    let named = cx.hir.get(e) is Expr::Name(_) && cx.core.get(l) is Node::Var(_);
+    let l = if named { l } else { cx.temporary(l) };
+    let r = expr(cx, e, Some(t));
+    cx.unify(t, cx.ty(r));
+    let r = if cx.core.get(r) is Node::Var(_) { r } else { cx.temporary(r) };
+    let Some((n, lane)) = vector(cx, t) else { return cx.nothing() };
+    let mask = cx.types.of(Ty::Mask(n, lane));
+    let mask = cx.op(Op::Lanes(o), &[l, r], mask);
+    let (l, r) = (cx.mk(cx.core.get(l), t), cx.mk(cx.core.get(r), cx.ty(r)));
+    cx.op(Op::Lanes(Lanes::Select), &[mask, l, r], t)
 }
 
 // The operand of a `Fold` of a vector's lanes; one lane's type.

@@ -269,6 +269,9 @@ impl BodyLowerer<'_> {
             self.finalize_block_ast(&mut p.body);
             self.note_closure_errors(errors);
             let (captures, home) = self.settle_captures(&p.captures, p.home.as_ref());
+            if let Some(freed) = self.region_freed(&p) {
+                p.outside.served = Some(freed);
+            }
             let params = (p.params.into_iter())
                 .map(|(param, t)| Param {
                     ty: self.infer.zonk_lossy(&t),
@@ -278,6 +281,8 @@ impl BodyLowerer<'_> {
             out.push(Closure {
                 name: p.name,
                 home,
+                shows: p.shows.map(|r| self.infer.finalize_reg(&r)),
+                outside: p.outside,
                 trait_core: p.trait_core,
                 tparams: p.tparams,
                 captures,

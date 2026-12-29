@@ -744,6 +744,7 @@ impl<'p> Checker<'p> {
             origins,
             ..
         } = self.check_expr(ctx, flow, v);
+        self.result_loans(ctx, flow, (&vt, &origins), "the `resume`", v.span);
         // The value becomes the result of the op that captured `k`, in a body that may outlive
         // this code (R-HandOut). It borrows the perform site's frame only for the clause's own
         // continuation, which runs on that frame: a copy of it is the same continuation.
@@ -4098,7 +4099,9 @@ impl<'p> Checker<'p> {
             )
         };
         let mut left = false;
+        let named = format!("clause `{}`", cl.op);
         if !iflow.dead {
+            self.result_loans(&inner, &iflow, (&ty, &origins), &named, tail_at);
             let o = before_body(&origins);
             let refused = declared(self, &inner, &iflow, &origins, tail_at);
             let tied = &inner.reach_shapes(&iflow, &lends_from) | &refused;
@@ -4110,6 +4113,7 @@ impl<'p> Checker<'p> {
             self.release_at_returns(&mut inner, &rf, &vals);
             let lent = inner.reach_shapes(&rf, &lends_from);
             for v in &vals {
+                self.result_loans(&inner, &rf, (&v.ty, &v.origins), &named, v.val_span);
                 let o = before_body(&v.origins);
                 let refused = declared(self, &inner, &rf, &v.origins, v.val_span);
                 let tied = &lent | &refused;

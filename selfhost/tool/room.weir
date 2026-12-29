@@ -1,0 +1,125 @@
+// How many clangs the host has room for at once: by the processors this process may use, its affinity
+// mask and its control groups' limits, and by the memory that is free.
+use std::buf::{Buf};
+use std::cmp::{max, min};
+use std::test::{assert, assert_eq};
+use tool::files::{Files, InMemory, Tree, join, parent};
+
+const GROUPS: &[u8] = b"/sys/fs/cgroup";
+
+// What a clang takes of a part, in bytes: so much for itself, and so much for each instruction it reads.
+// That is some 300 MiB for most parts; of the 200 of `weir` itself clang 23 took 129 MiB for the middle
+// one and under 400 for all but a few.
+const ITSELF: u64 = 80 << 20;
+const EACH: u64 = 2_000;
+
+pub struct Room {
+    // How many more run, and in how much memory.
+    places: usize,
+    free: u64,
+    going: usize,
+}
+
+impl Room {
+    // Of a process that may use so many `processors`.
+    pub fn of_host(processors: usize) -> Room with Files, Alloc {
+        let r = Room { places: processors, free: u64::MAX, going: 0 };
+        if let Some(n) = field(&text(b"/proc/meminfo"), b"MemAvailable:") { r.free = n *| 1024 };
+        // The group's limits are its parents' too.
+        let own = text(b"/proc/self/cgroup");
+        let found: Option<&[u8]> = None;
+        for l in own.lines() {
+            if let Some(p) = l.strip_prefix(b"0::/") {
+                found = Some(p);
+                break
+            }
+        };
+        let Some(path) = found else { return r };
+        let dir = join(GROUPS, path);
+        loop {
+            r.within(&dir);
+            if dir.len() <= GROUPS.len() { return r };
+            dir = parent(&dir).to_buf()
+        }
+    }
+
+    // No more than the group at `dir` may have.
+    fn within(&mut self, dir: &[u8]) with Files, Alloc {
+        let cpu = text(&join(dir, b"cpu.max"));
+        let words = cpu.split_ascii_whitespace();
+        if let (Some(most), Some(span)) = (words.next().and_then(
+            |w| number(w),
+        ), words.next().and_then(|w| number(w))) {
+            let whole = most.checked_div(span) ?? u64::MAX;
+            self.places = min(self.places, max(usize::try_from(whole) ?? usize::MAX, 1))
+        };
+        let Some(most) = number(text(&join(dir, b"memory.max")).trim()) else { return };
+        // What of its files it has in memory it can do without.
+        let has = field(&text(&join(dir, b"memory.stat")), b"anon") ?? 0;
+        self.free = min(self.free, most -| has)
+    }
+
+    // Whether another may begin, of so many instructions. One may always.
+    pub fn takes(&self, size: usize) -> Bool {
+        self.going == 0 || 0 < self.places && need(size) <= self.free
+    }
+
+    pub fn take(&mut self, size: usize) {
+        self.going +|= 1;
+        self.places -|= 1;
+        self.free -|= need(size)
+    }
+
+    // One has ended.
+    pub fn give(&mut self, size: usize) {
+        self.going -|= 1;
+        self.places +|= 1;
+        self.free +|= need(size)
+    }
+}
+
+fn need(size: usize) -> u64 {
+    ITSELF +| u64::from(size) *| EACH
+}
+
+// All the file at `path` holds; nothing where there is none.
+fn text(path: &[u8]) -> Buf<u8> with Files, Alloc {
+    let out: Buf<u8> = Buf::new();
+    let _ = read_file(path, &mut out);
+    out
+}
+
+fn number(b: &[u8]) -> Option<u64> {
+    b.parse_u64().ok()
+}
+
+#[test]
+fn a_group_and_its_parents_leave_so_much() with Alloc, Panic {
+    let t = Tree::new();
+    t.put(b"/proc/meminfo", b"MemTotal: 99 kB\nMemAvailable: 4194304 kB\n");
+    t.put(b"/proc/self/cgroup", b"0::/a/b\n");
+    t.put(b"/sys/fs/cgroup/a/b/cpu.max", b"max 100000\n");
+    t.put(b"/sys/fs/cgroup/a/cpu.max", b"350000 100000\n");
+    t.put(b"/sys/fs/cgroup/a/memory.max", b"400000000\n");
+    t.put(b"/sys/fs/cgroup/a/memory.stat", b"anon 100000000\nfile 300000000\n");
+    with InMemory(&mut t);
+    let r = Room::of_host(8);
+    assert_eq(r.places, 3);
+    assert_eq(r.free, 300_000_000);
+    r.take(30_000);
+    r.take(30_000);
+    assert(!r.takes(30_000), "a third has a processor and no memory");
+    r.give(30_000);
+    assert(r.takes(30_000), "it has once one ended");
+    r.give(30_000);
+    assert(r.takes(1_000_000), "one alone may always begin")
+}
+
+// The number after `name`, the first word of a line of `b`.
+fn field(b: &[u8], name: &[u8]) -> Option<u64> {
+    for l in b.lines() {
+        let words = l.split_ascii_whitespace();
+        if words.next() == Some(name) { return number(words.next()?) }
+    };
+    None
+}

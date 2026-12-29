@@ -111,6 +111,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `#[inline]` or `#[inline(always)]` written by habit on small functions, `always` on every helper of a kernel | no hint where LLVM already inlines; `#[inline]` on a hot helper a profile shows as a call of its own, kept when `perf stat` says it pays; `always` only where `#[inline]` is not enough | 30 |
 | `struct RectOf { w: Int, h: Int }` whose one use is the payload of `Rect(RectOf)`; `Rect(Int, Int)` whose arms must know which is the width | `enum Shape { Rect { w: Int, h: Int }, … }`, built `Shape::Rect { w, h }` and matched `Rect { w, .. }` | 31 |
 | `Opts { a: o.a, b: o.b, depth: 3 }`, or `let S { b, c, .. } = s; S { a: x, b, c }`, to change one field | `Opts { depth: 3, ..o }`, `S { a: x, ..s }`; `o.depth = 3` where `o` itself is to change | 31 |
+| `with Tally(&mut n) { … }` around some of the code that uses a value, to count what the value holds; `Buf::with_capacity[a](n)`; a search for `reset` on an arena | the work in an arena of its own, made under the handler: `with Tally(&mut n); let own = arena(); with own { … }`; a new arena for the next round | 33 |
 
 ## 1. One case: `let … else`, `if let`, `?`, `??`, a method
 
@@ -2070,5 +2071,59 @@ fn main() -> ExitCode with Sys, Env, Alloc, Stdout, Stderr {
 }
 
 //> outcome: exit 0
+//> trace:
+```
+
+## 33. A value belongs to a region, not to the handler that allocated it
+
+A `Buf` names the region it is in, and any `Alloc` that serves this region may grow it or free it. A handler written `for Alloc in up` serves `up`'s region. So a `Buf` allocated under one such handler may grow under another and be freed by a third. That is safe: each hands the block on to `up`. But a quota or an account kept in the handler counts what passes through it, not what it handed out. Below, `first` counts a block that is given back elsewhere, and never returns to 0.
+
+An account that must balance needs one of two things: the handler in scope for the value's whole life, or a region of its own for the work. An arena made under the handler takes its storage through it, and gives all of it back when the arena ends.
+
+An arena has no `reset`. Ending it and making another is the reset: `round` makes one at each call. The end is what lets R-Escape refuse a value kept from an earlier round.
+
+```weir
+use std::buf::{Buf};
+use std::string::{println};
+
+// Counts the blocks taken through it, less those given back through it.
+handler Tally(mut live: &mut Int) for Alloc in up with up: Alloc, Panic {
+    tail fn alloc(layout) {
+        *self.live += 1;
+        up.alloc(layout)
+    }
+    fn free(m) {
+        *self.live -= 1;
+        up.free(m)
+    }
+    ..up
+}
+
+// The work in a region of its own: what it takes comes through the tally, and goes back at the end.
+fn round(live: &mut Int, n: usize) -> usize with Alloc {alloc: tail}, Panic {
+    with Tally(live);
+    let own = arena();
+    with own {
+        let xs: Buf<Buf<usize>> = Buf::new();
+        for i in 0..n { xs.push(Buf::from_slice(&[i, i + 1])) };
+        xs.iter().map(|x| x.len()).sum()
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let (first, second) = (0, 0);
+    let v: Buf<Int> = with Tally(&mut first) { Buf::from_slice(&[1]) };
+    with Tally(&mut second) { v.push(2) };
+    destroy v;
+    println(f"made under one: {first}, grown under another: {second}");
+    let live = 0;
+    for n in 1..4 { println(f"{round(&mut live, n)} numbers, {live} blocks left") }
+}
+
+//> made under one: 1, grown under another: 0
+//> 2 numbers, 0 blocks left
+//> 4 numbers, 0 blocks left
+//> 6 numbers, 0 blocks left
+//> outcome: value ()
 //> trace:
 ```

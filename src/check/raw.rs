@@ -2,6 +2,7 @@
 //! R-UnsafeOpaque, R-RawRegion).
 
 use super::builtins::alloc_region;
+use super::expr::Asked;
 use super::*;
 use crate::syntax::RawOp;
 
@@ -740,7 +741,7 @@ impl<'p> Checker<'p> {
             return;
         }
         match (ctx.region_binder(r)).filter(|&id| ctx.received_home(id).is_none()) {
-            Some(id) => self.gain_origins(ctx, flow, id, origins, span),
+            Some(id) => self.gain_origins(ctx, flow, (id, Asked::default()), origins, span),
             // Storage of a region no owner here holds outlives the call: it may keep only what
             // the arguments referred to, as a store through an `&mut` parameter may.
             _ if flow.reach(origins).is_subset(&ctx.referents) => {}

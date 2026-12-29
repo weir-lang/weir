@@ -1,6 +1,6 @@
 // corpus.md §5.S.4 R-loan-for-self-borrow-call ❌ R-Loan: `s.p = &(*s.w).x` in a `for`, then a call handed `&mut s` writes `(*s.w).x` and reads `s.p`
-// The loop's head joined what `s` depends on, itself among it, and not where a store made it so, which is what a call reads to end that loan too (R-Loan clause 15, decision 16572).
-//~ ERROR R-Loan @10
+// The loop's head joined what `s` depends on, itself among it, and not where a store made it so, which is what a call reads to end that loan too (R-Loan clause 15, decision 16572). Since decision 16910 the store itself is refused (R-Loan clause 32).
+//~ ERROR R-Loan @9
 //~ UNCHECKED violation frozen-referent
 struct Pt: forget copy { x: Int, y: Int }
 struct S: forget { p: &Int, w: &mut Pt }

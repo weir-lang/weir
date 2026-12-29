@@ -7,7 +7,7 @@ use std::string::{Display, String};
 use ast::{Lane};
 use diag::{Diagnostic, Fix};
 use elab::fault::{Rule};
-use elab::types::{CapParam, Leaves, Region, Ty, TyId, Types, Len, INT, U8, F64, VARS, FnTyId};
+use elab::types::{CapParam, FnTyId, Leaves, Region, Ty, TyId, Types, Len, INT, U8, F64, VARS};
 use elab::types::{WRONG};
 use place::{Place};
 use table::{List};
@@ -195,7 +195,13 @@ impl Infer {
                 out.push(self.region(r));
                 self.regions(ts, u, out)
             },
-            Ty::Mem(r) | Ty::Dyn(r, _, _, _) => out.push(self.region(r)),
+            Ty::Mem(r) => out.push(self.region(r)),
+            Ty::Dyn(r, _, _, f) => {
+                out.push(self.region(r));
+                self.fn_regions(ts, f, out)
+            },
+            Ty::Fn(f) => self.fn_regions(ts, f, out),
+            Ty::Owner(_, us) => for &u in ts.tys(us) { self.regions(ts, u, out) },
             Ty::Borrow(_, u, _) | Ty::Atomic(u) | Ty::Mutex(u) | Ty::Cont(u, _) => {
                 self.regions(ts, u, out)
             },
@@ -203,6 +209,22 @@ impl Infer {
                 self.regions(ts, u, out)
             },
             _ => (),
+        }
+    }
+
+    // Those a function type names and does not bind.
+    fn fn_regions(&self, ts: &Types, f: FnTyId, out: &mut Buf<Region>) with Alloc, Panic {
+        let f = ts.fn_of(f);
+        let inner: Buf<Region> = Buf::new();
+        for c in ts.caps.at(f.caps) {
+            if let Some(r) = c.region { inner.push(self.region(r)) };
+            for &a in ts.tys(c.args) { self.regions(ts, a, &mut inner) }
+        };
+        for &p in ts.tys(f.params) { self.regions(ts, p, &mut inner) };
+        self.regions(ts, f.ret, &mut inner);
+        for &r in &inner {
+            if let Region::Named(n) = r && ts.names.at(f.regions).contains(&n) { continue };
+            out.push(r)
         }
     }
 

@@ -19,11 +19,12 @@ use native::lines::{located};
 use native::lower;
 use native::mir::{FunId, Mir};
 use native::options::{Options};
+use native::parts::{Part, parted, whole};
 use native::start::{start};
 use native::step::{split};
 use native::told::{tell};
 use native::types::{Types};
-use place::{Sources};
+use place::{Places, Sources};
 use refuse::{Refuse, refuse};
 
 // The prelude's and the program's declarations and bodies as lowering reads them; `texts`: those its
@@ -87,14 +88,29 @@ pub fn lowered(idx: &Index, types: Types, of: &Options) -> (Mir, FunId, Facts) w
     (mir, first, facts)
 }
 
-// The IR of the program `mir` of `idx`, which starts at `first`.
-pub fn shown(mir: &Mir, first: FunId, of: &Options, idx: &Index) -> Buf<u8> with
-    Alloc {alloc: tail},
-    Panic,
-{
-    match of.lines {
-        Some(l) => located(mir, first, of, l, &idx.places),
-        None => written(mir, Some(first), of),
+// A program that LLVM is to compile, before any of its IR is written: `first` is where it starts.
+pub struct Unwritten {
+    pub mir: Mir,
+    pub first: FunId,
+    pub places: Places,
+}
+
+impl Unwritten {
+    // Its parts, or itself as the one there is; each of some `size` instructions, where that is said.
+    pub fn parts(&self, size: Option<usize>) -> Buf<Part> with Alloc, Panic {
+        parted(&self.mir, size)
+    }
+
+    pub fn whole(&self) -> Part with Alloc, Panic {
+        whole(&self.mir)
+    }
+
+    // The IR of its part `p`.
+    pub fn ir(&self, p: &Part, of: &Options) -> Buf<u8> with Alloc {alloc: tail}, Panic {
+        match of.lines {
+            Some(l) => located(&self.mir, p, self.first, of, l, &self.places),
+            None => written(&self.mir, p, Some(self.first), of),
+        }
     }
 }
 
@@ -134,13 +150,14 @@ pub fn library(idx: &Index, types: Types, checked: Bool) -> Buf<u8> with
     Refuse,
     Fault,
 {
-    written(&lowered_library(idx, types, checked), None, &Options::plain(checked))
+    let mir = lowered_library(idx, types, checked);
+    written(&mir, &whole(&mir), None, &Options::plain(checked))
 }
 
-fn written(mir: &Mir, first: Option<FunId>, of: &Options) -> Buf<u8> with Alloc, Panic {
+fn written(mir: &Mir, p: &Part, first: Option<FunId>, of: &Options) -> Buf<u8> with Alloc, Panic {
     // The IR text, whole before any of it is written.
     let out: Buf<u8> = Buf::new();
     with ToBuf(&mut out);
-    module(mir, first, of);
+    module(mir, p, first, of);
     out
 }

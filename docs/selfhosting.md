@@ -198,7 +198,7 @@ just bootstrap                                             # after a change to e
 - **The checker's quickest loop**: `weir build --unchecked -O selfhost/check.weir` by a self-hosted `weir` takes 12 s, and the program judges a `.w` file in milliseconds. A type error in it is then miscompiled, not told: `weir check selfhost/check.weir` comes first.
 - **`gate --only std` judges std by the checker the gate was built with**: build the gate again after a change to `selfhost/check/`.
 - **A halt of `selfhost/fuzz.weir` names its own handler**, not the program: `--loud`, then `--show <n>` with the last step's sixteen numbers, tells which.
-- **`weir build --unchecked` and `weir pack`** exist only in the self-hosted `weir`, and its `--help` leaves them out. The one builds a program without judging it, which the bootstrap does to judge its source once and not at each step. The other puts what a `weir` reads into the program: std, the runtime's objects for each machine, the C runtime for the flags that need clang, and the documents of `weir explain` and `weir doc`.
+- **`weir build --unchecked`, `weir build --whole` and `weir pack`** exist only in the self-hosted `weir`, and its `--help` leaves them out. The first builds a program without judging it, which the bootstrap does to judge its source once and not at each step. The second is [below](#the-speed-of-what-it-builds). The last puts what a `weir` reads into the program: std, the runtime's objects for each machine, the C runtime for the flags that need clang, and the documents of `weir explain` and `weir doc`.
 - **Where a `weir` reads std from**: `$WEIR_ROOT`, else out of itself where it was packed, else the tree it lies in. Working on `std/` or `selfhost/rt/`, set `WEIR_ROOT` to your tree.
 - **`just by=self quick`**, `rebless` and `lint` (or `WEIR_BY=self` in your shell) do what those recipes do with `target/selfhost/weir`, and with no cargo and no clang. They name at the end what still needs the Rust crate and is not done. `quick` builds the tree's own gate and `weir`, whose command lines the gate runs. A case known to fail is a line of tests/cases/self.known, whichever part it is of: the gate fails on a failure that is not there and on a line that passes, and `target/by-self/gate --all` tells them all.
 
@@ -242,7 +242,37 @@ On 27 December 2026, x86-64, over 71 programs of `bench/` at `-O`, against the R
 
 Without clang the programs of the backend here took 1.15 times the instructions and 1.16 times the cycles of LLVM's in the mean; `utf8` took 2.6 times as many.
 
-A build by clang takes longer: `wgrep` 10.2 s where the backend here takes 0.5 s, on four hardware threads. The Rust `weir` has clang compile a large program in parts, at once: 11.4 s and 2.6 times the CPU time there.
+**A large program is compiled in parts**, a clang each, since LLVM works on one at a time (`selfhost/native/parts.weir`). `weir build -O --whole` has one clang compile it, for a program that is to be shipped: on four to twelve hardware threads it takes two to seven times as long to build, and what it makes takes from 4% more cycles to 7% fewer.
+
+- **How it is cut is of the program alone**, not of the machine, and the objects are linked in the order of the parts; the processors and the memory there are say only how many clangs run at once. Those are the ones `weir` may use, by its affinity mask and its control groups.
+- **A part is some 45,000 instructions of `Mir`**, 2 MB of IR: functions that call each other, those with the fewest callers put with them first. For LLVM to inline as it would in the whole, a part has copies of the small and the `#[inline]` functions that it calls in others, the nearest first, until they are half as much again as the part.
+- **A program under 225,000 instructions stays whole**, all of `bench/` among them. Cut in two or more, `serde` `twitter` took 4 to 6% more instructions and two patterns of `regex` 3% more, to save three seconds.
+- **Larger ones took 0.96 to 1.07 of the cycles** of what one clang makes, by program: LLVM learns less of a function whose callers it does not all see. The table has what was measured. Of the programs measured `wgrep`, `selfhost/compile.weir` and `weir` itself are cut.
+- **Any linker links them**: the one here, `ld` and `lld` make programs that do the same.
+- **`-g`, `--remarks`, `--confine` and `--target` are of the parts too.** `--remarks` then tells of the parts, a loop once for each way LLVM left it. `--tsan`, `--emit-llvm` and `weir test --native`, which is not optimised, have the program whole.
+- **When clang fails on a part, the build says which** and ends with exit 7; a clang the kernel ended for want of memory is told by its signal. One that cannot start because the host has no room for another process waits for one of the others to end.
+- **SIGHUP, SIGINT, SIGQUIT and SIGTERM end every clang**, one behind a script that waits for it too, and nothing is left in `$TMPDIR`. Each clang leads a process group of its own, so a terminal's Ctrl-C reaches `weir` alone, which ends them. A signal that `weir` was started to ignore, as under `nohup`, ends nothing.
+- **A release of `weir` is not made in parts**: `scripts/release.sh` and `scripts/seed.sh` use the backend here, and no clang.
+
+On 28 December 2026, in parts beside one clang, the programs at `-O` on one thread:
+
+| program | IR | parts | instructions | cycles |
+|---|---:|---:|---:|---:|
+| `wgrep`, three searches | 13 MB | 6 | 0.94, 1.00, 1.01 | 0.96, 1.00, 1.00 |
+| `selfhost/compile.weir`, compiling `wgrep` | 36 MB | 16 | 1.05 | 1.02 to 1.05 |
+| `weir` itself: a build, a check, `weir fmt` | 454 MB | 199 | 1.06, 1.05, 1.05 | 1.05, 1.07, 1.05 |
+
+The second takes 0.89 of the instructions and 0.81 of the cycles of the one that the Rust `weir build -O` makes.
+
+The median of five builds of `wgrep` at `-O` on four hardware threads, by turns:
+
+| | wall | CPU | memory, all processes | binary |
+|---|---:|---:|---:|---:|
+| in parts, six | 5.0 s | 17.6 s | 613 MiB | 1,567,672 bytes |
+| whole, as before | 11.3 s | 11.4 s | 347 MiB | 1,505,192 bytes |
+| the Rust `weir`, its cache empty | 9.2 s | 24.2 s | 783 MiB | 1,383,768 bytes |
+
+On one thread the parts take about half as long again as the whole. The backend here takes 0.6 s. `weir` itself, on twelve hardware threads, two of whose cores a pass at low priority shared: 5.3 minutes, 32 of CPU time, 49,881,264 bytes. By one clang it is 38.7 minutes, 6.3 GB in that clang, and 60,295,776 bytes.
 
 ## What still asks for Rust
 
@@ -268,6 +298,6 @@ With no Rust and no clang: `just bootstrap`, `install-self`, `release-self`, `un
 - **Make native code without clang for anything but Linux on x86-64 and aarch64.** `weir build --target aarch64-linux` makes a static program from either; what it was made on is the default. aarch64 runs on every push on an aarch64 machine (`scripts/arm64.py`, CI's `arm64`): 5,740 programs, each threaded one a hundred times, and the compiler making itself there to the same bytes.
 - **`weir build --remarks` or `--tsan` without clang.** `--remarks` prints what LLVM did, so it has nothing to say of another optimiser. `--tsan` needs a runtime that keeps each thread's clock and what last touched each word. Every other flag works without clang ("What `weir build` makes", above), an optimised build with a line that says it may be slower.
 - **Hand clang what the checker proved.** The Rust `weir` tells LLVM the range of an integer parameter and of a result; the IR here says which parameters nothing else reaches, and no ranges. Over the programs above the ranges change nothing.
-- **Name a program's functions where clang compiled it.** A profile of a `weir build -O` program shows `f33` and not `lemire`; `-g` gives each instruction its line, and without `-O`, or with `WEIR_BACKEND=own`, the names are there.
+- **Name a program's functions where clang compiled it.** A profile of a `weir build -O` program shows `weir.f33` and not `lemire`; `-g` gives each instruction its line, and without `-O`, or with `WEIR_BACKEND=own`, the names are there.
 - **Everything `weir` can.** `weir explore --conform`, `weir query residual` and a few forms are refused by name (`not in this toolchain yet`) and not answered. The lines that differ are in tests/selfhost_tool.d/known.
 - **Run on macOS.** A program is made for Linux; the Rust `weir` is the one for a Mac.

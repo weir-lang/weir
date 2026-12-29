@@ -1,6 +1,7 @@
-// corpus.md §5.L.4 R-store-handler-mut-field-finally-shape ❌ R-Store: R-store-handler-field-finally-mutex with the handler holding `&mut Buf<W>`: the `finally`'s store reaches handler storage through an `&mut` field, which R-Store clause 2 refuses where it lands
-// The exit check of what handler code leaves behind its fields judges only fields that reach a `Mutex` through `&` alone (decision 13031): through an `&mut` field the store is clause 2's, reported once, not again as a shape at the exit (a mutant dropping that filter adds R-ShapeStable here; Kernel W has `&mut` fields and is left as it was). Unchecked, `raw` fires at the read.
-//~ ERROR R-Store @11
+// corpus.md §5.L.4 R-store-handler-mut-field-finally-shape ❌ R-Store, R-Loan: R-store-handler-field-finally-mutex with the handler holding `&mut Buf<W>`: the `finally`'s store reaches handler storage through an `&mut` field, which R-Store clause 2 refuses where it lands
+// The exit check of what handler code leaves behind its fields judges only fields that reach a `Mutex` through `&` alone (decision 13031): through an `&mut` field the store is clause 2's, reported once, not again as a shape at the exit (a mutant dropping that filter adds R-ShapeStable here; Kernel W has `&mut` fields and is left as it was). Unchecked, `raw` fires at the read. The borrow stored goes through the `&mut` field it is stored behind: R-Loan clause 32 too (decision 16910).
+//~ ERROR R-Loan @12
+//~ ERROR R-Store @12
 //~ UNCHECKED violation raw
 use std::buf::{Buf, Buf::new as buf_new, Buf::push as buf_push, Buf::get_ref_checked as buf_at};
 struct W: destruct { i: Int, m: Mutex[Option<&W>] }

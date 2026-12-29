@@ -1,0 +1,110 @@
+// surface-only A-closure-names-several-regions ✅ R-Canon: a closure passed for an `Fn` bound names two arenas, one by a capture and one by an item, a region parameter, a borrowed owner's region, a tracked arena's by its handles, an owned struct's home, an owner's that a `match` binds, one its enclosing closure makes, one a lock's callback binds, and, in a chain, the one its result alone hands on
+//~ OUTCOME value 62
+use std::buf::{Buf};
+
+struct Node {
+    n: usize,
+    next: Option<Ref<Node>>,
+}
+
+struct File {
+    fd: usize,
+}
+
+struct World {
+    a: Ref<File>,
+    b: Ref<File>,
+    own: Arena,
+}
+
+impl World {
+    fn total(&self) -> usize with Panic {
+        [self.a, self.b].iter().map(|r| r.fd).sum()
+    }
+}
+
+effect Twice {
+    fn twice(f: fn());
+}
+
+handler Again for Twice {
+    fn twice(f) {
+        f();
+        f()
+    }
+}
+
+fn lens<r>(live: &Buf<Buf<u8> in r> in r) -> usize with Panic {
+    live.iter().map(|v| v.len()).sum()
+}
+
+fn of(t: &Arena, rs: &Buf<Ref<File> in t>) -> usize with Panic {
+    rs.iter().map(|r| r.fd).sum()
+}
+
+fn two() -> usize with Alloc, Panic {
+    let (a, b) = (arena(), arena());
+    let k: Buf<usize> in a = with a { Buf::from_slice(&[7]) };
+    let x: Buf<u8> in b = with b { Buf::from_slice(b"abc") };
+    let ys: Buf<(Buf<u8> in a, Buf<u8> in b)> = Buf::new();
+    ys.push((with a { Buf::from_slice(b"ab") }, x));
+    ys.iter().map(|p| p.0.len() + p.1.len() + k.len()).sum() + with a {
+        let live: Buf<Buf<u8>> = Buf::new();
+        live.push(Buf::from_slice(b"abc"));
+        lens(&live)
+    }
+}
+
+fn handles() -> usize with Alloc, Panic {
+    let t = tracked_arena();
+    let fs: Buf<Ref<File> in t> = Buf::new();
+    fs.push(alloc_ref(t, File { fd: 3 }));
+    let c = arena();
+    let first = alloc_ref(c, Node { n: 1, next: None });
+    let nodes: Buf<Ref<Node> in c> = Buf::new();
+    nodes.push(alloc_ref(c, Node { n: 2, next: Some(first) }));
+    let cs: Buf<Ref<File> in c> = Buf::new();
+    cs.push(alloc_ref(c, File { fd: 4 }));
+    let last = nodes.iter().map(|r| r.next).filter(|o| o.is_some()).map(
+        |o| match o {
+            Some(r) => r.n,
+            None => 0,
+        },
+    ).sum();
+    fs.iter().map(|r| r.fd).sum() + of(&c, &cs) + last
+}
+
+fn owned() -> usize with Alloc, Lock, Panic {
+    let own = arena();
+    let w = World { a: alloc_ref(own, File { fd: 1 }), b: alloc_ref(own, File { fd: 2 }), own };
+    let n = w.total();
+    let m = mutex(w);
+    n + m.with_lock(|w| [w.a, w.b].iter().map(|r| r.fd).sum())
+}
+
+fn bound(o: Option<Arena>) -> usize with Alloc, Panic {
+    let n = match o {
+        Some(p) => with p {
+            let live: Buf<Buf<u8>> = Buf::new();
+            live.push(Buf::from_slice(b"abc"));
+            let m = 0usize;
+            with Again { twice(|| { m = m +% live.iter().filter(|v| v.len() == 3).count() }) };
+            m
+        },
+        None => 0,
+    };
+    let xs: Buf<usize> = Buf::from_slice(&[2, 1]);
+    xs.sort_by(|a, b| {
+        let s = arena();
+        with s {
+            let v: Buf<Buf<u8>> = Buf::new();
+            v.push(Buf::with_capacity(*a));
+            v.iter().map(|q| q.len() + *a).sum() < *b
+        }
+    });
+    n + xs[0]
+}
+
+fn main() -> usize with Alloc, Lock, Panic {
+    two() * 5 + handles() + owned() + bound(Some(arena()))
+}

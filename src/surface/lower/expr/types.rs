@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use super::BodyLowerer;
 use crate::surface::lower::env::methods::{
-    BYTE_VIEW_METHODS, atomic_method, float_method, int_method, int_receiver_method,
+    BYTE_VIEW_METHODS, atomic_method, float_method, int_method, int_receiver_method, lane_pick,
     receiver_builtin, vector_method,
 };
 use crate::surface::lower::env::subst_for;
@@ -15,7 +15,8 @@ use crate::surface::lower::infer::subst_regions;
 use crate::surface::lower::ity::{IRegion, ISubst, ITy, Subst};
 use crate::surface::read::ast;
 use crate::syntax::{
-    AMBIENT, AtomicOp, Builtin, BytesOp, Lane, Len, Mutability, ParamSort, Span, Ty, TypeParam,
+    AMBIENT, AtomicOp, Builtin, BytesOp, Lane, Len, Mutability, ParamSort, SimdOp, Span, Ty,
+    TypeParam,
 };
 
 /// What a peeked operand is: its shape behind at most one borrow (`borrow`: the borrow's
@@ -105,6 +106,8 @@ impl Inst {
 /// What a built-in method call `x.m(…)` lowers to, `x` first (surface.md §10).
 pub(super) enum MethodBuiltin {
     Call(Builtin),
+    /// `max` or `min` of integer vectors, by this comparison of their lanes.
+    Pick(SimdOp),
     /// `std::buf`'s method `m` on a `Buf`, or the field `len` of a `Buf` or `Slice`.
     Buf,
     /// `l.with_lock(&m, f)` on a `Mutex`.
@@ -314,6 +317,11 @@ impl BodyLowerer<'_> {
             && let Some(op) = vector_method(m, matches!(base, ITy::Mask(..)))
         {
             return read(Builtin::Simd(op));
+        }
+        if let ITy::Simd(_, Lane::Int(_)) = base
+            && let Some(op) = lane_pick(m)
+        {
+            return Some((MethodBuiltin::Pick(op), Some(ast::RecvKind::Value)));
         }
         if let Some(op) = float_method(m)
             && self.is_float_lanes(base)
