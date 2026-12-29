@@ -1755,8 +1755,9 @@ theorem mut_chkKind_na (hw : FragW4R p) (hd : DeclW3 p) (md e) (he : codeT e = t
     refine mut_bind mut_prog fun q hq => ?_
     have hq' : q = p := hq
     subst q
-    exact mut_chkVariant hw (fun e he hb => i1 md e (codeT_of_code e he) hb) he.1
-      (MC_variant hbf)
+    refine mut_bind (mut_chkVariant hw (fun e he hb => i1 md e (codeT_of_code e he) hb) he.1
+      (MC_variant hbf)) fun i hi => ?_
+    exact mut_mono (mut_literalApart _ _ _) fun j hj => by rw [hj]; exact hi
   case call l f targs caps args =>
     -- a refined program instantiates no generic `fn` (decision 2760)
     simp only [codeT, codeS1, Bool.and_eq_true] at he

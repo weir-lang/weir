@@ -132,7 +132,7 @@ theorem qs_matchScrut_var {p : Program} {chk : Expr → Check.M Check.Info} {lx 
   simp only
   refine qs_bind' (fr_placeOrigins _) (fun _ => by fr_tac) (qs_placeOrigins_var hx hb ?_)
   intro _ _
-  refine qs_bind' (fr_takeLoan _ _ _ _ _) (fun _ => by fr_tac) (qs_takeLoan_var hw hx hb ?_)
+  refine qs_bind' (fr_takeLoan _ _ _ _ _ _) (fun _ => by fr_tac) (qs_takeLoan_var hw hx hb ?_)
   intro s' hs' _ _
   dsimp only
   have hc' := hs'.ctx_eq

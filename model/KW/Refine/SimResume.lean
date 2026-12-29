@@ -140,6 +140,8 @@ theorem ctlK_resume {p : Program} {n : Nat} (hE : CtlE p n) (hB : CtlB p n) :
     (qs_mono (call_later_ctl (fr_chkExpr' n v) (hE v) (codeS1_of_w2 _ hv) hw (hgs.sub rfl (by gpart) (by gpart)))
       fun i s1 ⟨hc1, hw1, hk1, hst1⟩ hm1 _ => ?_)
   have hm1' : s1.mute = 0 := hm1.trans hm
+  qs_bindc; qs_noopc; intro _ _
+  qs_bindc; qs_noopc; intro _ _
   qs_bindc; apply qs_getCtx; intro _ _
   split
   qs_bindc; apply qs_getFlow; intro _ _
