@@ -7377,7 +7377,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-envelope-closure-promises-a-limit-its-callee-breaks** ❌ R-Envelope, R-BoundSupply: `g`'s type promises `within soft`, and its body grows the arena that it is handed; calling it is a fault too (R-BoundSupply)
 
-**R-envelope-lock-held-over-an-op-that-may-suspend** ❌ R-Envelope: the callback of `with_lock` performs on a `Y` whose `linear` op may suspend, while the lock is held
+**R-envelope-lock-held-over-an-op-that-may-suspend** ❌ R-Envelope: the callback of `with_lock` calls a function that performs a `linear` op of `Y`, which may suspend, while the lock is held
 
 **R-envelope-no-edges-over-a-wait-and-a-throw** ❌ R-Envelope: `app` runs `g` within no edges; the closure waits on `p` and throws to `t`, both outside it
 
