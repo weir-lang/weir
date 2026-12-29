@@ -684,12 +684,40 @@ fn between(cx: &mut Cx, s: &Nodes, v: ValId, parts: Parts, line: u32, out: &mut 
     // No callee leaves storage with the borrow by which it reached that.
     for g in &mut out[n..] {
         let to = g.to;
+        if let Some(h) = g.handle && cx.ty(h) is Rc(_, _, _) {
+            let had = in_cells(cx, s, v, h);
+            g.of.retain(|o| !had.contains(&o.node))
+        };
         let leads = |n: Node, to: Node| s.reach(cx, n).iter().any(|x| x.node == to);
         g.of.retain(|o| !o.own || o.node != to && !leads(o.node, to));
         if parts is Parts::Each {
             g.of.retain(|o| own.iter().any(|x| leads(x.node, to) && leads(x.node, o.node)))
         }
     }
+}
+
+// What every cell reaches already whose handle, of type `h`, lies behind the borrows that `v` holds. Where one
+// lies in `v` itself nothing says what it reaches.
+fn in_cells(cx: &mut Cx, s: &Nodes, v: ValId, h: TyId) -> Buf<Node> with Alloc, Panic {
+    let out: Buf<Node> = Buf::new();
+    let t = cx.here.trace.val(v).0;
+    let has = |cx: &mut Cx, t: TyId| -> Bool {
+        positions(cx, t).list.iter().any(|p| p.kind is Lock && p.handle == Some(h) && !p.lent)
+    };
+    if has(cx, t) { return out };
+    let first = true;
+    for o in &s.reach(cx, Node::Val(v)) {
+        let Node::Local(l) = o.node else { continue };
+        if !has(cx, cx.local_of(l).ty) { continue };
+        let there = s.reach(cx, o.node);
+        if first {
+            for x in &there { out.push(x.node) }
+        } else {
+            out.retain(|n| there.iter().any(|x| x.node == *n))
+        };
+        first = false
+    };
+    out
 }
 
 // Code handed `vs` and `caps` may store what one of them reaches in a mutex that an op of a trait hands

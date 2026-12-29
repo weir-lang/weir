@@ -25,7 +25,7 @@ use check::into;
 use check::into::{Pointing};
 use check::kind::{Owns};
 use check::feet::{Parts};
-use check::lent::{Run, all, is_past, is_within, is_within_each, kept, lands, naming, past_handle, used};
+use check::lent::{Run, all, is_past, is_within, is_within_each, kept, lands, leads, names_borrow, naming, past_handle, used};
 use check::loan;
 use check::meets::{FINALLY, Whose};
 use check::gain;
@@ -168,6 +168,7 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
     // What the callee does ends none of what it was handed for it.
     let args = operands(cx, r, &vs);
     writes(cx, r, &c, &vs, &feet, e);
+    writes_locked(cx, r, &c, &args, e);
     handed(cx, r, &c, &args, e);
     outlasts(cx, r, &args, e.row);
     // A body that is known ran by now, and may have ended what it was handed.
@@ -296,7 +297,9 @@ pub fn calls(cx: &mut Cx, r: &mut Run, i: usize, e: End) with Checking {
             h.end == LIVE
                 && r.u.loan(h.of).is_some_and(|l| l.excl && excl::meets(&l.at.through, &own))
         });
-    if !taken { result(cx, r, &c, &args, own, e) };
+    // A mutex and a cell are made of what they are given, as a struct is.
+    let made = c.what is Callee::Built(Op::Mutex | Op::Counted(_));
+    if !taken && !made { result(cx, r, &c, &args, own, e) };
     shape::ties(cx, r, &c, &vs)
 }
 
@@ -310,6 +313,7 @@ pub fn raises(cx: &mut Cx, r: &mut Run, i: InstId, op: Name, args: Span<ValId>, 
     for k in 0..vs.len() { feet.push(foot(cx, &c, k, vs[k])) };
     let args = operands(cx, r, &vs);
     writes(cx, r, &c, &vs, &feet, e);
+    writes_locked(cx, r, &c, &args, e);
     handed(cx, r, &c, &args, e);
     outlasts(cx, r, &args, e.row);
     uses(cx, r, &vs, e.line);
@@ -533,7 +537,7 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
         for d in &s.base {
             for x in &r.u.exclusive(&r.u.live(d)) {
                 let at = r.u.loan(x).expect("a loan").at.clone();
-                if keep.contains(x) || !excl::meets(&at.base, &s.base) { continue };
+                if keep.contains(x) || !r.u.overlaps(cx, &at, &s) { continue };
                 r.u.written(cx, &at, &keep, e)
             }
         };
@@ -550,6 +554,47 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
     // The answer of a view waits with it.
     let waits = if let Built(op) = c.what { lends_on(op) } else { false };
     if !waits { has_taken(r, vs) }
+}
+
+// The callee writes under the lock of a mutex that it is lent, by the `&mut`s that the payload holds: that
+// ends the loans of what those lead to but the payload's own, and none of the mutex (R-Footprint).
+fn writes_locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Alloc, Panic {
+    for i in 0..args.len() {
+        let a = &args[i];
+        if a.v == NONE || a.code.is_some() || !holds_locked(cx, a.ty) { continue };
+        if !may_lock_through(cx, c, i) { continue };
+        let there: BitSet<Dep> = BitSet::new();
+        for d in &a.reach {
+            if !r.u.is_storage(d) { continue };
+            if types_at(cx, r, d).iter().any(|t| holds_locked(cx, *t)) {
+                there.insert(d);
+            }
+        };
+        let keep = r.u.loans_of(&a.of);
+        keep.union_with(&r.u.loans_of(&r.u.contents(&there)));
+        for b in args { keep.union_with(&r.u.pointed_by(&b.of)) };
+        let behind = r.u.behind(cx, &there);
+        r.u.writes(cx, &BitSet::new(), &behind, &keep, e)
+    }
+}
+
+// Whether a value of type `t` is or leads to a mutex whose payload holds an `&mut`.
+fn holds_locked(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    positions(cx, t).list.iter().any(|p| p.kind is Lock && cx.has_mut(p.ty))
+}
+
+// Whether what is called may write so by its operand `i`. No line of an interface says that one does.
+fn may_lock_through(cx: &mut Cx, c: &Called, i: usize) -> Bool with Alloc, Panic {
+    match c.what {
+        // What the ops that see a type parameter's value do with it shows to no summary.
+        Fn(f) if feet::is_shown(cx, f, i) => true,
+        Fn(f) => match cx.feet.of(f) {
+            Some(ws) => ws.iter().any(|w| usize::from(w.param) == i),
+            None => cx.prog.fun(f).entry.is_some() && c.caps.len != 0,
+        },
+        Op(_, _) | Unseen(_) | Callee::Lock => true,
+        _ => false,
+    }
 }
 
 // The loans that the operands `vs` were taken with wait no longer (clause 16).
@@ -1230,7 +1275,9 @@ fn stores_between(
         let is_seen = !is_opaque(cx, t ?? given);
         // Such a store is this code's own too, though it does not gain what it holds already.
         let is_lent = direct && (own.contains(d) || reach.contains(d));
-        if is_seen || is_lent || !(cx.here.is is Unit_::Fn(_)) { is_within(cx, r, d) };
+        if is_seen || is_lent || !(cx.here.is is Unit_::Fn(_)) || names_borrow(cx, r, d) {
+            is_within(cx, r, d)
+        };
         stray::stores(cx, r, d);
         let held = r.u.live(d);
         let had = r.u.above(&held);
@@ -1291,10 +1338,28 @@ fn locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, i: usize) with 
             if !within { continue };
             let brought = b.reach.clone();
             if cx.ty(b.ty) is Ty::Borrow(_, _) {
-                // The borrow itself is not stored where it leads.
+                // The borrow itself is not stored where it leads, nor what the payload was borrowed through.
                 let own = r.live(b.v);
-                brought.difference_with(&own);
-                brought.difference_with(&r.u.above(&own))
+                brought.difference_with(&r.u.above(&own));
+                // Of one that a type parameter's value has, nothing says what else it brings.
+                if to.is_empty() { brought.difference_with(&own) };
+                let its: BitSet<Dep> = BitSet::new();
+                for d in &there {
+                    for &u in &types_at(cx, r, d) {
+                        for &t in &to {
+                            if nodes::may_lie(cx, t, u) {
+                                its.insert(d);
+                            }
+                        }
+                    }
+                };
+                for d in &b.reach {
+                    if its.contains(d)
+                        || r.u.loan(d).is_some_and(|l| excl::meets(&l.at.base, &its))
+                    {
+                        brought.remove(d);
+                    }
+                }
             };
             gained.extend_from_slice(&all(&brought));
             continue
@@ -1608,6 +1673,8 @@ fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> 
     let own = r.u.top(&r.u.exclusive(&r.u.own(&a.of)));
     let at: Option<Spot> = None;
     for l in &own {
+        // An `&mut` that a borrow in it was taken through is another's.
+        if !leads(cx, r, Some(a.ty), l) { continue };
         let s = r.u.below_loan(cx, l, false, None);
         at = Some(
             if let Some(was) = at {
@@ -1869,8 +1936,11 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
     let writes: BitSet<Dep> = BitSet::new();
     if into::lends_mut(cx, t) {
         for a in args {
-            if into::lends_mut(cx, a.ty) {
-                writes.union_with(&r.u.exclusive(&a.of));
+            if !into::lends_mut(cx, a.ty) { continue };
+            for l in &r.u.exclusive(&a.of) {
+                if leads(cx, r, Some(a.ty), l) {
+                    writes.insert(l);
+                }
             }
         };
         if let Op(i, _) = c.what {
