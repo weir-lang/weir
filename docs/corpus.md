@@ -3544,7 +3544,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-escape-task-borrows-past-a-handle-of-an-ambient-region** ❌ R-Escape: a function spawns a task that borrows past a handle of the region its `Alloc` serves: no caller is told (decision 16993)
 
-**R-explicit-drop-guard-before-the-code-gave-anew** ❌ W-Move: A-explicit-drop-guard-destroys-what-the-code-gave-anew with an abort before the assignment too: there the guard finds the value the function destroyed
+**R-explicit-drop-guard-before-the-code-gave-anew** ❌ W-Move, R-Bound: A-explicit-drop-guard-destroys-what-the-code-gave-anew with an abort before the assignment too: there the guard finds the value the function destroyed
 
 **A-explicit-drop-guard-destroys-what-the-code-gave-anew** ✅ the same, with `destroy`
 
