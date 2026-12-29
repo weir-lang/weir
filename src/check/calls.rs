@@ -2556,6 +2556,16 @@ impl<'p> Checker<'p> {
         let any_handed = !extra.is_empty()
             || !handed.iter().all(BTreeSet::is_empty)
             || !owners.iter().all(BTreeSet::is_empty);
+        // Whether the callee may store in one part of what each argument brings a borrow of
+        // another: where its summary says, or nothing does, and it has parts to store between
+        // (`borrows_beside`).
+        let within: Vec<bool> = (tys.iter().enumerate())
+            .map(|(i, t)| {
+                any_handed
+                    && gains.get(&i).is_none_or(|from| from.contains(&i))
+                    && self.borrows_beside(t)
+            })
+            .collect();
         // An argument's `&mut` pointees.
         for (i, ((t, h), o)) in
             (tys.iter().zip(holders).zip(origins).enumerate()).filter(|_| any_handed)
@@ -2567,13 +2577,9 @@ impl<'p> Checker<'p> {
                 Ty::Borrow(_, p, _) => &**p,
                 t => t,
             };
-            // Whether the callee may store in one part of what this argument brings a borrow of
-            // another: where its summary says, or nothing does, and it has parts to store between
-            // (`borrows_beside`). Of a closure, whose captures no code but its body sees, only
-            // where that does.
-            let within = gains.get(&i).is_none_or(|from| from.contains(&i))
-                && self.borrows_beside(t)
-                && self.closure_stores_within(into) != Some(false);
+            // Of a closure, whose captures no code but its body sees, only where that does; of a
+            // mutex among them it does not say (below).
+            let within = within[i] && self.closure_stores_within(into) != Some(false);
             // An argument whose borrows are all shared hands an `&mut`'s storage none.
             let holds = self.has_mut_borrow(into);
             let unlike = |j: usize| {
@@ -2754,6 +2760,7 @@ impl<'p> Checker<'p> {
                     |x: usize| !elided.is_empty() || self.may_hold(ctx, flow, ctx.stood_ty(h), x);
                 let held: BTreeSet<usize> = (all.iter().copied())
                     .filter(|&x| !has.contains(&x) && !on_way(x) && typed(x))
+                    .filter(|&x| within[i] || !only_here(x))
                     .collect();
                 let kept: BTreeSet<usize> = (payloads.iter())
                     .flat_map(|p| takes(self, p, &held, sources))

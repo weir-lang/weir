@@ -73,6 +73,8 @@ Annotations:
 
 **R-drop-glue-refill-branch** ❌ W-ExplicitDrop: in drop glue, a store over a field moved on only one path drops the old value on the other; it was judged only where every path still owned the field, and the run stopped at explicit-drop
 
+**R-drop-glue-refill-loop** ❌ W-ExplicitDrop: drop glue that moves a field out before a loop and stores to it in the loop, on every path or on one, leaves the first store's value to the second; of a local the same is refused
+
 **R-edge-call-helper-queries** ❌ R-Edge a linear `Tx` unguarded across `audit[db]`, which performs `db.query`
 
 **A-edge-call-tail-only-helper** ✅ a linear `Tx` unguarded across `audit[db]`, which performs only `db.log`, `db` supplied as `query: fallible`
@@ -5764,6 +5766,8 @@ The callback's body runs on the payload, and a borrow of it depends on the backi
 
 **R-store-resume-value-two-hops** ❌ R-Store: a clause stores what `resume` gives it, a borrow the `with` body took, two dereferences past the state: where the store or the write lands is the walk of R-Store clause 9 (decision 16260)
 
+**A-store-unseen-one-borrow** ✅ R-Store clause 18: code not seen here (a `fn` parameter, a callback's body) handed on an `&mut` to a value that holds one borrow at each level (`&mut S`, `Mutex[S]`, `&mut &mut S`) stores in no part of it what another part brings, so the closure that hands it on stores nothing (W-ClosureBorrow), nor does drop glue (R-Store)
+
 #### K.156 A borrow of an owned `self` field points to the field's own node (decision 1590)
 
 In drop glue and `finally` a non-copy field of `self` is a node of its own, which a borrow of a path into it points to: a call's write-back stores no borrow of it into `self`.
@@ -9075,7 +9079,7 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-owner-generic-replace** ❌ W-Type
 
-**R-owner-generic-replace-nested-mut** ❌ W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
+**R-owner-generic-replace-nested-mut** ❌ R-Escape, W-Type: a generic callee `replace`s `**p` of an `&mut &mut T`, at `T = Pool`
 
 **A-owner-generic-replace-plain** ✅ R-Owner: a generic callee that overwrites its `T` in place, forwarded through another, at a type that is no owner (value 3)
 
@@ -11031,7 +11035,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-closure-borrow-guard-stores-before-handing** ❌ W-ClosureBorrow: a closure whose `on_abort` guard stores a borrow of the code around it is handed on, past the end of what it borrows
 
-**R-closure-handed-received-rc-reb-precision** ❌ W-ClosureBorrow: a known over-refusal (decision 7774): `f` reborrows its `& &Rc[heap] S2` parameter, `hh = &*x`, and hands `run0` a closure calling `r1(hh)`, which only reads through the `&mut` the payload holds
+**A-closure-handed-received-rc-reborrow** ✅ R-Store clause 18: `f` reborrows its `& &Rc[heap] S2` parameter, `hh = &*x`, and hands `run0` a closure calling `r1(hh)`, which only reads through the `&mut` the payload holds, the one borrow there, so nothing is stored in it (refused from decision 7774 to decision 16981)
 
 **R-closure-repoint-captured-holder** ❌ W-ClosureBorrow, R-Escape: a closure re-points its captured holder's `&mut` field at a local of its body; a capture is no local of this code, so the store is no strong update and `h` keeps `k`'s loan past the body (decision 9393)
 
