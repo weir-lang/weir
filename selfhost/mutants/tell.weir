@@ -2,7 +2,7 @@
 use std::buf::{Buf};
 use std::map::{HashMap};
 use std::string::{String, eprintln, println};
-use mutants::sweep::{number_of};
+use mutants::sweep::{COVERED, number_of};
 use mutants::worker::{lines};
 use tool::files::{Files, join, read_text};
 
@@ -52,8 +52,38 @@ fn speaks(k: &[u8], l: &[u8]) -> Bool {
     true
 }
 
+// Of each mutant, of which `table` says what it is, how it ended by the last word of `results` on it,
+// `k` where it survived and `known` says why; and whether an earlier sweep came to that.
+fn ends(table: &[Buf<u8>], results: &[u8], known: &[u8]) -> Buf<(u8, Bool)> with Alloc, Panic {
+    let how: Buf<(u8, Bool)> = Buf::new();
+    how.resize(table.len() + 1, (b'-', false));
+    for l in results.lines() {
+        if let Some(id) = number_of(l) && id < how.len() {
+            how[id] = (l[0], l.ends_with(COVERED.as_bytes()))
+        }
+    };
+    for l in table, id in 1.. {
+        if how[id].0 == b's' && known.lines().any(|k| !k.starts_with(b"#") && speaks(k, l)) {
+            how[id].0 = b'k'
+        }
+    };
+    how
+}
+
+// What `tell` prints.
+pub enum Asked: forget copy {
+    // How many mutants came to each end, by module and by rule.
+    Counts,
+    // The survivors whose rule, function or module is this.
+    Only,
+    // The survivors that no earlier sweep knew.
+    Fresh,
+    // What a later sweep is not to run again, a line each: how it ended, and its key.
+    Record,
+}
+
 // `known`: the text of such a file.
-pub fn tell(dir: &[u8], only: Option<&[u8]>, known: &[u8]) -> Bool with
+pub fn tell(dir: &[u8], what: Asked, only: &[u8], known: &[u8]) -> Bool with
     Files,
     Alloc,
     Panic,
@@ -69,33 +99,33 @@ pub fn tell(dir: &[u8], only: Option<&[u8]>, known: &[u8]) -> Bool with
             return false
         },
     };
-    // The last word on each.
-    let how: Buf<u8> = Buf::new();
-    how.resize(table.len() + 1, b'-');
-    for l in results.as_slice().lines() {
-        if let Some(id) = number_of(l) && id < how.len() { how[id] = l[0] }
-    };
-    for l in &table, id in 1.. {
-        if how[id] == b's' && known.lines().any(|k| !k.starts_with(b"#") && speaks(k, l)) {
-            how[id] = b'k'
-        }
-    };
+    let how = ends(&table, &results, known);
     let total = Ends {};
     let modules: HashMap<Buf<u8>, Ends> = HashMap::new();
     let rules: HashMap<Buf<u8>, Ends> = HashMap::new();
     for l in &table, id in 1.. {
         let word = |i: usize| l.as_slice().split(b'\t').nth(i) ?? b"";
         let module = word(2).split(b':').next() ?? b"";
-        if let Some(t) = only {
-            let is_of = word(4) == t || word(3).starts_with(t) || module.ends_with(t);
-            if is_of && how[id] == b's' { println(f"{String::from_utf8_lossy(l)}") };
-            continue
+        let (end, before) = how[id];
+        let shown = match what {
+            Counts => {
+                total.add(end);
+                modules.get_or_insert(Buf::from_slice(module), Ends {}).add(end);
+                rules.get_or_insert(Buf::from_slice(word(4)), Ends {}).add(end);
+                continue
+            },
+            Only => word(4) == only || word(3).starts_with(only) || module.ends_with(only),
+            Fresh => !before,
+            Record => {
+                // Why a survivor is known is read again each time.
+                let end = if end == b'k' { b's' } else { end };
+                if end != b'-' { println(f"{char::from_u32(u32::from(end)) ?? '-'} {word(6)}") };
+                continue
+            },
         };
-        total.add(how[id]);
-        modules.get_or_insert(Buf::from_slice(module), Ends {}).add(how[id]);
-        rules.get_or_insert(Buf::from_slice(word(4)), Ends {}).add(how[id])
+        if shown && end == b's' { println(f"{String::from_utf8_lossy(l)}") }
     };
-    if only.is_some() { return true };
+    if !(what is Counts) { return true };
     for (name, all) in [("module", &modules), ("rule", &rules)] {
         println(f"{name:<40} mutants  caught (halted) survived  known  never   left");
         let rows: Buf<(&Buf<u8>, Ends)> = Buf::new();
