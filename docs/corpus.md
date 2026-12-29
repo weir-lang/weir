@@ -3530,11 +3530,23 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-envelope-terminal-callback-suspends-narrows** ❌ R-Conform
 
+**A-escape-owner-ended-on-one-path-before-its-backing** ✅ the same, where every path ends it before (decision 17064)
+
+**R-escape-owner-moved-on-one-path-released-after-its-backing** ❌ R-Escape: an owner is moved on one path and drew its storage from an owner that ends before it: on the other path it is released through that (R-Escape clause 9, decision 17064)
+
+**A-escape-owner-that-an-abort-to-a-guard-releases** ✅ the same, where the backing is there still (decision 17064)
+
+**R-escape-owner-that-an-abort-to-a-guard-releases-late** ❌ R-Bound: an abort leaves the scope of an owner whose backing is gone, and a guard around it answers (R-Escape clause 10, decision 17064)
+
 **R-escape-task-borrows-past-a-handle-of-a-clause** ❌ R-Escape: a clause spawns a task that borrows past a handle its state holds: no caller is told of the region (decision 16993)
 
 **R-escape-task-borrows-past-a-handle-of-an-ambient-region** ❌ R-Escape: a function spawns a task that borrows past a handle of the region its `Alloc` serves: no caller is told (decision 16993)
 
+**A-explicit-drop-guard-destroys-what-the-code-gave-anew** ✅ the same, with `destroy`
+
 **A-finally-throws-after-clause-abort** ✅ `handler H[t: Throw] for Try { fallible get() { abort(0) } finally { t.throw("fin") } }` inside `Catch`
+
+**R-forget-guard-discards-what-the-code-gave-anew** ❌ R-Forget: the guard of an `on_abort` discards a value that was gone where the code around it starts, which gives one of a type that `discard` does not take (R-Forget)
 
 **A-glue-shadowed-region-destroy** ✅ Two `destroy[s.free]` of a tracked arena in two branches, the second `s` shadowing the first
 
@@ -3544,7 +3556,13 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-linear-clause-resumes-in-a-guard-that-loops** ✅ a `with` in drop glue whose clause goes on past its `resume` into a guard: what is asked of the acts up to the last of a unit is of no other unit's; found by the mutate fuzz (decision 16992)
 
+**R-linear-with-that-never-ends-past-one-that-an-abort-answers** ❌ R-Linear: the body of a `with` ends by its own abort, past an inner `with` that another ended: what a guard consumed on that path is gone, and is owed on the other (R-Linear)
+
 **R-loan-callee-locks-past-a-handle** ❌ R-Loan: a function stores a borrow in a mutex that it is lent past a handle: what leads to the region holds it (decision 16991)
+
+**A-loan-guard-writes-beside-what-a-with-answers** ✅ the same, where the guard writes another place (decision 17061)
+
+**R-loan-guard-writes-what-a-with-answers** ❌ R-Loan: the `raise` clause of a `with` answers what a field borrows, and the guard that its abort runs writes that place (R-Loan clause 3, decision 17061)
 
 **R-loan-store-of-a-sibling-field-under-its-writer** ❌ R-Loan: a struct's `&mut` is pointed at its own field, and the struct is lent `&mut` (decision 16993)
 
@@ -3574,11 +3592,15 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-migrate-strict-handler-fixed** ❌ R-Migrate
 
+**R-move-past-a-with-that-never-ends** ❌ W-Move: the same, and the value is used after (W-Move)
+
 **R-par-counter-written-in-a-nested-par** ❌ R-Par: a closure writes the counter of a `par` around the one whose branches call it (decision 16992)
 
 **A-region-active-by-another-name-in-a-closure** ✅ a closure allocates in a region by another name than the `with` around it says, and one in it does (decision 16996)
 
 **R-region-third-shadow-distinct** ❌ W-Type
+
+**R-rt-panic-is-fatal-supplied** ❌ R-BoundSupply: code within `realtime` is given the prelude's `PanicIsFatal`, whose clause formats and writes (R-BoundSupply)
 
 **R-shapestable-keep-store-past-a-struct-by-value** ❌ R-ShapeStable: an op that keeps its arguments is handed two elements of a buffer that a struct given by value borrows (decision 16994)
 
@@ -3593,6 +3615,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-spawn-task-in-a-loop-writes-what-it-was-lent** ❌ R-Spawn: a `loop` spawns a task that writes past an `&mut`, twice (decision 16993)
 
 **R-spawn-task-locks-a-pool-of-a-regions-tasks** ❌ R-Spawn: a task locks a mutex of a pool that a handler of the code's own thread backs, by a copy of a borrow (decision 16993)
+
+**R-spawn-task-reads-by-a-borrow-of-what-a-mutex-came-to-hold** ❌ R-Spawn: a task names a borrow of a mutex that came to hold a borrow of the node which the parent writes (R-Spawn clause 1)
 
 **R-spawn-task-reads-what-a-mutex-came-to-hold** ❌ R-Spawn: a task reads past a borrow that the code stored in a mutex, and the code writes there (decision 16993)
 

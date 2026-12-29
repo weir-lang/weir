@@ -2257,6 +2257,21 @@ fn ends_with(cx: &mut Cx, r: &mut Run, i: InstId, en: Entry, e: End) with Checki
     enters(cx, r, &en, &none, End { line, ..e })
 }
 
+// Adds to `out` the loans among `hs` that live, and to `ended` those that a write ended.
+fn lent_on(r: &Run, hs: &Buf<Held>, out: &mut BitSet<Dep>, ended: &mut Buf<Held>) with
+    Alloc,
+    Panic,
+{
+    for &h in hs {
+        if r.u.web.what(h.of).is_mark() { continue };
+        if h.end == LIVE {
+            out.insert(h.of);
+        } else if r.u.web.end_of(h.end).how is How::Written && !ended.contains(&h) {
+            ended.push(h)
+        }
+    }
+}
+
 // `v`, what the `with` of instance `i` is, may be what a clause of it answered (check::cx `answered`).
 pub fn settles(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, e: End) with Checking {
     let at = cx.here.trace.insts[i.0];
@@ -2265,13 +2280,9 @@ pub fn settles(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, e: End) with Check
     let k = cx.answered.position(|a| a.0 == h) ?? return;
     let (_, fields, has) = cx.answered[k];
     let out: BitSet<Dep> = BitSet::new();
-    if fields {
-        for h in &r.left {
-            if h.end == LIVE && !r.u.web.what(h.of).is_mark() {
-                out.insert(h.of);
-            }
-        }
-    };
+    // The write of a guard that the abort ran may have ended what the answer holds.
+    let ended: Buf<Held> = Buf::new();
+    if fields { lent_on(r, &r.left, &mut out, &mut ended) };
     let caps = Buf::from_slice(rows(&cx.here.trace.deps, at.given));
     for &j in &caps, k in 0u64.. {
         if k >= 64 || has.states >> k & 1 == 0 { continue };
@@ -2282,14 +2293,12 @@ pub fn settles(cx: &mut Cx, r: &mut Run, i: InstId, v: ValId, e: End) with Check
     // And what the fields of those borrow, which their ops lend on.
     for &j in &passed_on(cx, has.states, at.given) {
         let d = r.dep(inst(j));
-        for x in &r.u.live(d) {
-            if !r.u.web.what(x).is_mark() {
-                out.insert(x);
-            }
-        }
+        lent_on(r, &r.u.of(d), &mut out, &mut ended)
     };
+    let hs = all(&out);
+    hs.append(&mut ended);
     let t = cx.here.trace.val(v).0;
-    let hs = kept(cx, r, t, &all(&out));
+    let hs = kept(cx, r, t, &hs);
     r.u.add(r.dep(made(v)), &hs)
 }
 
