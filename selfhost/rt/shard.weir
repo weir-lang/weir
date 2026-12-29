@@ -106,7 +106,7 @@ fn new_shard(t: At<Table>) -> At<Shard> with Heap {
     let table = t.get();
     let made = s.get();
     made.table = t;
-    made.index = table.nshards;
+    made.index = table.nshards.wrap();
     table.nshards +%= 1;
     made.next.store(table.shards.load(Relaxed), Relaxed);
     if made.index < MAPPED { table.by_index[made.index & 1023].store(at, Release) };
@@ -148,8 +148,7 @@ fn grow(s: &mut Shard, need: usize) with Heap {
     while room < need { room = room *% 2 };
     let at = realloc(s.ring.0, room *% 8);
     if at == 0 { out_of_memory() };
-    // Each keeps its place, for a choice names it by that; one whose index changes goes past the old
-    // end.
+    // Each keeps its place; one whose index changes goes past the old end.
     let ring: At<At<Frame>> = At(at);
     for i in 0..s.len.load(Relaxed).wrap::<usize>() {
         let p = s.head +% i;
@@ -172,22 +171,21 @@ pub fn tell_progress() {
 }
 
 // `push` with the lock held.
-fn put(s: &mut Shard, k: At<Frame>, done: i32) -> (i64, usize) with Heap {
+fn put(s: &mut Shard, k: At<Frame>, done: i32) -> i64 with Heap {
     let f = k.get();
     if done != 0 || 0 < f.slot { f.slot = done };
     let was = s.len.load(Relaxed);
     reserve(s, 1);
     *place(s, was.wrap()).get() = k;
-    let to = s.head +% was.wrap();
     s.len.store(was +% 1, SeqCst);
     note_change(s);
     if was == 0 && s.index < MAPPED { raise(&s.table.get().ready, s.index) };
-    (was, to)
+    was
 }
 
 // Queues `k` last on `at`, with `done` its completion's slot, index + 1, or 0. How many are before
-// it, and its place in the ring. One with no such slot keeps the completion it holds.
-pub fn push(at: At<Shard>, k: At<Frame>, done: i32) -> (i64, usize) with Futex, Heap {
+// it. One with no such slot keeps the completion it holds.
+pub fn push(at: At<Shard>, k: At<Frame>, done: i32) -> i64 with Futex, Heap {
     lock(Word::new(at.0));
     let was = put(at.get(), k, done);
     unlock(Word::new(at.0));
@@ -195,17 +193,41 @@ pub fn push(at: At<Shard>, k: At<Frame>, done: i32) -> (i64, usize) with Futex, 
     was
 }
 
-// Queues `k` on this thread's shard, and chooses a sleeper unless an idle owner takes it next.
+// What `Shard::late` counts down from. Few: a wake takes its caller longer than a thief's grace
+// where system calls are slow, so that a thief takes the next one too, and the count starts again.
+const LATE: i32 = 2;
+
+// Whether the one continuation on this thread's shard `me`, pushed by the task the thread runs,
+// needs no wake: the thread takes it once that task suspends, and where the task computes on
+// instead, the watcher finds it (`sched::keep_watch`). Woken for it, a sleeper would race the
+// owner, and a message passed round a ring of tasks would cost a wake a hop. The caller's fence
+// orders the push before the load: a watcher that stops watching does so before the look it makes
+// next, so either `watch` reads 0 here or that look sees the push. A thread whose lone continuation
+// a thief had to take tells of the next `LATE` at once.
+#[inline(never)]
+fn is_watched(t: At<Table>, me: At<Shard>) -> Bool {
+    let own = me.get();
+    let late = own.late.load(Relaxed);
+    if 0 < late {
+        own.late.store(late -% 1, Relaxed)
+    } else if t.get().watch.load(SeqCst) != 0 && 0 < own.running.load(SeqCst) {
+        return true
+    };
+    false
+}
+
+// Queues `k` on this thread's shard, and chooses a sleeper unless an idle owner takes it next, or a
+// busy one does under a watcher's eye.
 pub fn ready(t: At<Table>, k: At<Frame>, done: i32) with Working {
     ready_on(t, my_shard(t), k, done)
 }
 
 #[inline]
 pub fn ready_on(t: At<Table>, me: At<Shard>, k: At<Frame>, done: i32) with Futex, Heap, Host {
-    let (was, to) = push(me, k, done);
+    let was = push(me, k, done);
     if was == 0 && me.get().idle.load(Relaxed) != 0 { return };
-    if is_slept(t) {
-        let _ = choose(t, me, At(0), choice_of(me, to));
+    if is_slept(t) && (was != 0 || !is_watched(t, me)) {
+        let _ = choose(t, me, At(0), choice_of(me));
     }
 }
 
@@ -259,6 +281,7 @@ fn steal(from: At<Shard>, me: At<Shard>, most: i64) -> At<Frame> with Futex, Hea
     let keep = s.idle.load(SeqCst);
     if keep < n {
         k = *place(s, 0).get();
+        if n == 1 { s.late.store(LATE, Relaxed) };
         let left = n -% 1;
         let extra = (left -% keep) / 2;
         if most -% 1 < extra { extra = most -% 1 };
@@ -379,6 +402,74 @@ fn others(me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
     At(0)
 }
 
+// How long, in nanoseconds, a lone continuation keeps its place on a busy shard before a thief takes
+// it: longer than a task that sends and then waits needs to reach its thread's `slot_next`, shorter
+// than the wake that brought the thief. bench/ring/results.md measures it.
+const GRACE: i64 = 500;
+
+// The lone continuations one look tells apart; it takes the next at once.
+const LONE: usize = 16;
+
+// `next` for a thread about to sleep, on a real device's threaded `par`. With none of its own it goes
+// first where it was chosen for, so that two that were chosen do not take each other's: what it was
+// woken for has kept its place for as long as the wake took. Else the only continuation of a shard
+// whose owner runs a task is the owner's next, and taking it moves a chain of messages from cache to
+// cache: such a one is taken only where it keeps its place for `GRACE` (with `grace`), and else
+// left. What it took, or none, and whether it left one, or a batch may have gone past it.
+#[inline(never)]
+pub fn look(me: At<Shard>, duty: &Duty, grace: Bool) -> (At<Frame>, Bool) with Futex, Heap, Host {
+    if 0 < me.get().len.load(SeqCst) {
+        let k = pop(me);
+        if !k.is_none() { return (k, false) }
+    };
+    let t = me.get().table;
+    if duty.of & SHARD != 0 && is_waiting(t, duty.of) {
+        let k = steal_from(shard_of(t, duty.of), me, STEAL);
+        if !k.is_none() { return (k, false) }
+    };
+    let on = t.get().batches_on.load(SeqCst);
+    let nothing: (At<Shard>, Option<usize>) = (At(0), None);
+    let lone = [nothing; LONE];
+    let n = 0usize;
+    let left = false;
+    let try_one = |s: At<Shard>| {
+        let len = s.get().len.load(SeqCst);
+        if s.0 == me.0 || len <= s.get().idle.load(SeqCst) { return At(0) };
+        if len == 1 && n < LONE {
+            lone[n & 15] = (At(s.0), if grace { oldest(s) } else { None });
+            n +%= 1;
+            left = true;
+            return At(0)
+        };
+        steal_from(s, me, STEAL)
+    };
+    // The newest come first, and those past the bitmaps are.
+    for s in shards(t) {
+        if s.get().index < MAPPED { break };
+        let k = try_one(s);
+        if !k.is_none() { return (k, false) }
+    };
+    for ready in &t.get().ready, w in 0.. {
+        let bits = ready.load(SeqCst);
+        while bits != 0 {
+            let k = try_one(by_index(t, w *% 64 +% bits.trailing_zeros().wrap()));
+            if !k.is_none() { return (k, false) };
+            bits &= bits -% 1
+        }
+    };
+    if grace && left {
+        let end = now() +% GRACE;
+        while now() < end { for _ in 0..8 { spin_loop() } };
+        for (s, at) in &lone {
+            let s: At<Shard> = At(s.0);
+            if at.is_none() || oldest(s) != *at { continue };
+            let k = steal_from(s, me, STEAL);
+            if !k.is_none() { return (k, false) }
+        }
+    };
+    (At(0), left || t.get().batches_off.load(SeqCst) != on)
+}
+
 fn by_index(t: At<Table>, i: usize) -> At<Shard> {
     At(t.get().by_index[i & 1023].load(Acquire))
 }
@@ -433,12 +524,11 @@ pub fn notify_quiet(t: At<Table>, me: At<Shard>) with Futex, Heap, Host {
 // ── Choices ──
 //
 // What a sleeper was woken for: a word that one thread has at a time, from `choose` until it is
-// spent. It names one continuation by its shard and its place there (`ONE`), or is for whatever a
-// look finds (`ANY`), or says that the table went quiet (`QUIET`), for which nobody owes anything;
-// 0 is none. Who takes one up serves it or passes it on: it is a `Duty` in its hands, which the
-// compiler lets nobody drop.
+// spent. It names a shard by its index (`SHARD`), or is for whatever a look finds (`ANY`), or says
+// that the table went quiet (`QUIET`), for which nobody owes anything; 0 is none. Who takes one up
+// serves it or passes it on: it is a `Duty` in its hands, which the compiler lets nobody drop.
 
-const ONE: u64 = 1u64 << 63;
+const SHARD: u64 = 1u64 << 63;
 
 const ANY: u64 = 1;
 
@@ -450,25 +540,48 @@ pub const AWAKE: u64 = 0;
 
 pub const OPEN: u64 = 4;
 
-// A place counts on modulo that much: a stolen batch goes in before the first, at one below 0.
-const PLACES: u64 = (1u64 << 47) - 1;
-
-fn choice_of(s: At<Shard>, at: usize) -> u64 {
-    let i: u64 = s.get().index.wrap();
-    if i >> 16 != 0 { return ANY };
-    ONE | i << 47 | at.wrap::<u64>() & PLACES
+fn choice_of(s: At<Shard>) -> u64 {
+    SHARD | s.get().index.wrap::<u64>()
 }
 
-// Two as one: each names what it names, and only both together are for anything.
+// The shard that `choice` names, or none.
+fn shard_of(t: At<Table>, choice: u64) -> At<Shard> {
+    if choice & SHARD == 0 { return At(0) };
+    let i: usize = (choice & !SHARD).wrap();
+    if i < MAPPED { return by_index(t, i) };
+    shards(t).find(|s| s.get().index == i) ?? At(0)
+}
+
+// One more holds `choice`.
+fn hold(t: At<Table>, choice: u64) {
+    let s = shard_of(t, choice);
+    if !s.is_none() {
+        s.get().holders.fetch_add(1, SeqCst);
+    }
+}
+
+// One fewer holds `choice`. Whether it was the last for its shard, or for a shard at all.
+fn let_go(t: At<Table>, choice: u64) -> Bool {
+    let s = shard_of(t, choice);
+    s.is_none() || s.get().holders.fetch_sub(1, SeqCst) <= 1
+}
+
+// Two as one: for either's shard where that is one, else for anything.
 fn both(a: u64, b: u64) -> u64 {
     if a == 0 || a == QUIET { return if b == 0 { a } else { b } };
     if b == 0 || b == QUIET || a == b { a } else { ANY }
 }
 
-fn shard_of(t: At<Table>, choice: u64) -> At<Shard> {
-    let i: usize = (choice >> 47 & 0xffff).wrap();
-    if i < MAPPED { return by_index(t, i) };
-    shards(t).find(|s| s.get().index == i) ?? At(0)
+// The same of two that were held, which one holds from here on.
+fn joined(t: At<Table>, a: u64, b: u64) -> u64 {
+    let c = both(a, b);
+    if a != c || a == b {
+        let _ = let_go(t, a);
+    };
+    if b != c {
+        let _ = let_go(t, b);
+    };
+    c
 }
 
 // Whether `s` holds one that another thread may take: any but an idle owner's next. An owner is
@@ -482,16 +595,13 @@ fn has_spare(s: &Shard) -> Bool {
 // Whether what `choice` was made for is queued yet, for others than an idle owner to take. For
 // `ANY`, whether anything is, or a batch is on its way between two shards.
 fn is_waiting(t: At<Table>, choice: u64) -> Bool with Futex {
-    if choice & ONE == 0 {
+    let at = shard_of(t, choice);
+    if at.is_none() {
         let on = t.get().batches_on.load(SeqCst);
         return shards(t).any(|s| has_spare(s.get())) || t.get().batches_off.load(SeqCst) != on
     };
-    let at = shard_of(t, choice);
-    let s = at.get();
     lock(Word::new(at.0));
-    let before = choice -% s.head.wrap::<u64>() & PLACES;
-    let waits = before < s.len.load(Relaxed).wrap::<u64>()
-        && (before != 0 || s.idle.load(SeqCst) == 0);
+    let waits = has_spare(at.get());
     unlock(Word::new(at.0));
     waits
 }
@@ -514,55 +624,53 @@ impl Duty {
     }
 
     pub fn keep(self, s: &mut Shard) {
-        s.owed = both(s.owed, self.of);
+        s.owed = joined(s.table, s.owed, self.of);
         discard self
     }
 
-    pub fn is_some(&self) -> Bool {
-        self.of != 0
-    }
-
-    pub fn and(self, other: Duty) -> Duty {
-        let of = both(self.of, other.of);
+    pub fn and(self, other: Duty, t: At<Table>) -> Duty {
+        let of = joined(t, self.of, other.of);
         discard self;
         discard other;
         Duty { of }
     }
 
-    // Leaves: it is served where what it was made for is queued no more, and else another sleeper
-    // is chosen for that.
+    // Leaves. Of those that hold a choice for one shard the last to spend it passes it on, where
+    // something is queued there yet: it counts itself out before it looks, so it sees what each
+    // before it left. It is served as well where another watches, who looks at every shard before the
+    // watch ends and once it has.
     pub fn serve(self, t: At<Table>, me: At<Shard>) with Futex, Heap, Host {
         let of = self.of;
         discard self;
-        if of != 0 { pass_on(t, me, of) }
+        if of != 0 { spend(t, me, of) }
     }
 
     // What is left of it after a look that found nothing, for a thread about to sleep, and whether
     // that has to look again: a batch may have gone past it (`on` is `batches_on` from before it),
-    // or what it was chosen for is queued yet; else that is served.
+    // or it `is_due`.
     pub fn looks_again(self, t: At<Table>, on: u32) -> (Duty, Bool) with Futex {
+        if t.get().batches_off.load(SeqCst) != on { return (self, true) };
+        self.is_due(t)
+    }
+
+    // The same without the batches: what it was chosen for is queued yet and nobody watches; else it
+    // is served.
+    pub fn is_due(self, t: At<Table>) -> (Duty, Bool) with Futex {
         let of = self.of;
-        if t.get().batches_off.load(SeqCst) != on || of != 0 && is_waiting(t, of) {
+        if of == 0 { return (self, false) };
+        let _ = let_go(t, of);
+        if t.get().watch.load(SeqCst) == 0 && is_waiting(t, of) {
+            hold(t, of);
             return (self, true)
         };
         discard self;
         (Duty { of: 0 }, false)
     }
-
-    // `next` for its thread: with none of its own it goes first where it was chosen for, so that
-    // two that were chosen do not take each other's and choose two more.
-    pub fn next(&self, me: At<Shard>) -> At<Frame> with Futex, Heap, Host {
-        if self.of & ONE != 0 && me.get().len.load(SeqCst) == 0 {
-            let k = steal_from(shard_of(me.get().table, self.of), me, STEAL);
-            if !k.is_none() { return k }
-        };
-        next(me)
-    }
 }
 
 #[inline(never)]
-fn pass_on(t: At<Table>, me: At<Shard>, choice: u64) with Futex, Heap, Host {
-    if is_waiting(t, choice) {
+fn spend(t: At<Table>, me: At<Shard>, choice: u64) with Futex, Heap, Host {
+    if let_go(t, choice) && t.get().watch.load(SeqCst) == 0 && is_waiting(t, choice) {
         let _ = notify(t, me, At(0), choice);
     }
 }
@@ -570,13 +678,13 @@ fn pass_on(t: At<Table>, me: At<Shard>, choice: u64) with Futex, Heap, Host {
 // Sends the thread of `s`, which reaps and just lay down, to look for what was queued before that,
 // which it was not chosen for.
 pub fn choose_self(t: At<Table>, s: &Shard) with Futex {
-    if is_waiting(t, ANY) {
-        let _ = claim_nap(s, ANY);
+    if t.get().watch.load(SeqCst) == 0 && is_waiting(t, ANY) {
+        let _ = claim_nap(t, s, ANY);
     }
 }
 
-// The choice of a thread that leaves its wait because something is queued.
-pub fn sent_back() -> Duty {
+// The choice of a thread that owes a look at every shard, though none chose it.
+pub fn any() -> Duty {
     Duty { of: ANY }
 }
 
@@ -612,7 +720,7 @@ fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with F
             if !me.is_none() && i == me.get().index { continue };
             // Another chose it, or it got up: not this one's to wake.
             let s = by_index(t, i);
-            let mine = if k.is_none() { claim_nap(s.get(), choice) } else { hand(s, k) };
+            let mine = if k.is_none() { claim_nap(t, s.get(), choice) } else { hand(t, s, k) };
             if !mine { continue };
             rouse(s.get().worker.load(Relaxed));
             if all { continue };
@@ -629,10 +737,11 @@ fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with F
         remove(w, ALSO);
         if !k.is_none() {
             let s: At<Shard> = At(w.get().of);
-            let (_, to) = push(s, k, 0);
-            choice = choice_of(s, to);
+            let _ = push(s, k, 0);
+            choice = choice_of(s);
             handed = true
         };
+        hold(t, choice);
         w.get().choice.store(choice, SeqCst);
         wake_waiter(w);
         if !all { break }
@@ -643,16 +752,19 @@ fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with F
 
 // Chooses the napping owner of `s` for `choice`, if nobody has: whether it did. The one place where
 // another thread writes the word, so a nap has one choice at a time, and it is that nap's.
-fn claim_nap(s: &Shard, choice: u64) -> Bool {
-    s.choice.compare_exchange(OPEN, choice, SeqCst, SeqCst).is_ok()
+fn claim_nap(t: At<Table>, s: &Shard, choice: u64) -> Bool {
+    let mine = s.choice.compare_exchange(OPEN, choice, SeqCst, SeqCst).is_ok();
+    // Late is safe: one that spends it before this passes on too much, never too little.
+    if mine { hold(t, choice) };
+    mine
 }
 
 // `claim_nap`, handing it `k`, for which it is chosen: under its shard's lock, which who takes up the
 // choice takes before it says that `k` is not there (`is_waiting`).
-fn hand(at: At<Shard>, k: At<Frame>) -> Bool with Futex, Heap {
+fn hand(t: At<Table>, at: At<Shard>, k: At<Frame>) -> Bool with Futex, Heap {
     let s = at.get();
     lock(Word::new(at.0));
-    let mine = claim_nap(s, choice_of(at, s.head +% s.len.load(Relaxed).wrap::<usize>()));
+    let mine = claim_nap(t, s, choice_of(at));
     if mine {
         let _ = put(s, k, 0);
     };

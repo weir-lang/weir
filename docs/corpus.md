@@ -14179,6 +14179,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-weak-batch-look** ✅ docs/state-machines.md R-Cont: a batch moves while nobody else sleeps, so one that falls asleep finds it, on one shard or the other or on its way
 
+**A-weak-choice-last** ✅ docs/state-machines.md R-Choice: of two workers chosen for one shard the last to spend its choice passes it on where something is queued there yet, and the first leaves that to it
+
 **A-weak-choice-own** ✅ docs/state-machines.md R-Choice: where a worker's nap is and what it was chosen for are one word, which another changes from open alone: a worker that leaves its nap with its own completion passes on what it was chosen for, and one that sleeps can be chosen
 
 **A-weak-choice-reap** ✅ docs/state-machines.md R-Choice: a reaper that lies down looks once at what was queued before, and keeps the choice made of it until it looks for work or reaps again
@@ -14206,6 +14208,12 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 **A-weak-sb-seqcst-fence** ✅ core.md §4 *Weak memory*: store buffering with `Relaxed` accesses and a `SeqCst` fence between each store and load never reads 0 twice: the second fence's strand learns every store the first fence's knew
 
 **A-weak-seqlock-fenced** ✅ core.md §4 *Weak memory*: a seqlock with Boehm's fences, data in `Relaxed` atomics, never validates a torn snapshot under `weir explore --weak`: the reader's acquire fence makes it know the writer's odd version once it read data written after it
+
+**A-weak-watch-chain** ✅ docs/state-machines.md R-Watch: the scheduler's push that wakes nobody while a sleeper watches, two workers' at once beside the watcher's last look: on no path is a continuation left queued with nobody told and nobody watching
+
+**A-weak-watch-choice** ✅ docs/state-machines.md R-Watch: a choice counts as served while another watches, whose watch ends with a choice for whatever is queued: on no path is what a worker was chosen for left with nobody told and nobody watching
+
+**A-weak-watch-early-look** ✅ docs/state-machines.md R-Watch: a watcher that looks before it stops watching, and not after, loses a wake (value 1): a push between the two reads `watch` 1 and tells nobody
 
 ### W. Fixed-width integers and panic sites (M1 WP2b, core.md R-IntLit, R-Convert, R-PanicSite; decisions 190-192)
 

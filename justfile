@@ -582,6 +582,8 @@ _deep-steps logs base seed jobs="" *flags:
     step "mutate 600 WEIR_MUT_SEED=$seed (replay: WEIR_MUT_SEED=$seed WEIR_MUT_REPLAY=<i> just mutate 600)" env WEIR_MUT_SEED=$seed just mutate 600
     step "fuzz-smoke" just fuzz-smoke
     step "playground-smoke" just playground-smoke
+    # A lost wake of the native schedulers, by pauses at every lock and step of a nap.
+    step "rt-jitter" just rt-jitter 24
     step "native differential" env WEIR_NATIVE_START=1000 WEIR_NATIVE_N=5000 cargo test -q --release --test native generated_programs_differential
     step "model-gen-diff 20000" just model-gen-diff 20000
     step "model-frag-diff 20000" just model-frag-diff 20000
@@ -1108,6 +1110,11 @@ selfhost-build main out *flags:
 # and `diff <a> <b>`, are in scripts/bootstrap.py.
 bootstrap *words:
     @cd "{{invocation_directory()}}" && python3 "{{justfile_directory()}}/scripts/bootstrap.py" {{words}}
+
+# Programs that hang where a native scheduler loses a wake, `runs` times each on both runtimes and
+# devices, with pauses at every lock and step of a nap (scripts/rt_jitter.py).
+rt-jitter runs="12": bootstrap
+    @cd "{{justfile_directory()}}" && cargo build -q --release && python3 scripts/rt_jitter.py {{runs}}
 
 # The `weir` written in Weir, for every directory of yours: one file with std and the runtime in it,
 # which needs nothing beside it. `just bootstrap` makes it where the last is older than its sources.
