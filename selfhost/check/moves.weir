@@ -101,6 +101,8 @@ pub enum Keeper: forget copy {
     // One that is only released there.
     Freed(LocalId),
     Value(TyId),
+    // The value whose glue runs there.
+    Ended(TyId),
     // A capability that later code names, and one that it uses unnamed.
     Cap(By),
     Used(By),
@@ -271,6 +273,7 @@ impl Carry for Whose {
         let ty = self.ty.carried(by, of, to);
         let keeper = match self.by {
             Keeper::Value(t) => Keeper::Value(t.carried(by, of, to)),
+            Ended(t) => Keeper::Ended(t.carried(by, of, to)),
             None | Local(_) | Freed(_) | Cap(_) | Used(_) | Glue(_, _) | Frees(_, _) => self.by,
             Guard(_) | Finally(_) | Uses(_, _) | State | Task(_) => self.by,
         };
@@ -1346,6 +1349,15 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
     // Where the body of a closure called by name is there again, its own locals are there.
     for c in &cx.here.trace.copies { if c.0 <= w.row && w.row < c.1 { inside = inside.max(c.3) } };
     let held = state(cx, f, s, known, of, w.row, inside, own, m);
+    // The glue holds what it ends wherever it may move the task (R-Migrate clause 2); that of a counted
+    // handle, which has let go of it, what is behind it.
+    if let Runs::Glue(a) = runs && let Did::Ends(t, _) = f.act(a).did {
+        let t = if let Ty::Rc(_, _, u) = cx.ty(t) { u } else { t };
+        let ends = Holding::new();
+        ends.now.by = Keeper::Ended(t);
+        typed(cx, t, &mut ends);
+        held.extend_from_slice(&ends.done())
+    };
     let withs: Buf<By> = Buf::new();
     let over = if let Wanted::Done(_, Some(i)) = w.what {
         cx.here.trace.insts[i.0].cap
