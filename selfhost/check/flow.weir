@@ -360,7 +360,7 @@ pub fn sets(cx: &mut Cx, l: LocalId, i: usize, n: usize) with Alloc, Panic {
 }
 
 // The guard around names `l`; `anew`: to give it a value.
-fn names(cx: &mut Cx, l: LocalId, anew: Bool) with Alloc {
+pub fn names(cx: &mut Cx, l: LocalId, anew: Bool) with Alloc {
     if let Some(ls) = &mut cx.here.named { if !ls.iter().any(|x| x.0 == l) { ls.push((l, anew)) } }
 }
 
@@ -609,7 +609,11 @@ pub fn dropped(cx: &mut Cx, t: TyId, line: u32, why: Why) with Alloc, Panic {
 
 // Nothing takes local `l`, which holds its value, at `line`, as `why` says.
 fn lost(cx: &mut Cx, l: LocalId, line: u32, why: Why) with Alloc, Panic {
-    if is_abstract(cx, l) { cx.row.note(Did::Forgets, line) };
+    if is_abstract(cx, l) {
+        // One left to its scope's end is `linear` (R-Clause clause 12): the others imply that it is not.
+        if why is Why::Left(_, _) { return faults(cx, Rule::Linear, line, why) };
+        cx.row.note(Did::Forgets, line)
+    };
     if let Some(r) = owed(cx, l) { faults(cx, r, line, why) }
 }
 
@@ -1006,6 +1010,14 @@ pub fn again(cx: &mut Cx, head: &mut Flow, outside: usize, line: u32) with Alloc
             let out = head.is_out(l) || is_out(cx, l);
             let t = storage(cx, l, out);
             if how is Partly || owes(cx, t) { faults(cx, Rule::Init, line, Why::Parted(l, out)) };
+            continue
+        };
+        // Drop glue ends the field it is left with after the loop: the next turn's store comes first.
+        let comes = !(head.holds(l) || head.halved.contains(l))
+            && (cx.here.flow.holds(l) || cx.here.flow.halved.contains(l));
+        let t = cx.local_of(l).ty;
+        if comes && cx.here.self_ is Self_::Dropped(_) && owed(cx, l).is_none() && owes(cx, t) {
+            faults(cx, Rule::ExplicitDrop, line, Why::Reowned(l));
             continue
         };
         match (head.holds(l), cx.here.flow.holds(l)) {

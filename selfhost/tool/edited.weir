@@ -2,11 +2,26 @@
 // be accepted as a check of all of it would (docs/state-machines.md F-Verdicts).
 //
 // A module is judged against its own text, what the modules it uses expose (tool::exposed) and what
-// their `.iface` files publish, so one of which none of these differs is as it was. Three things reach
-// further: a `const` runs code whose entry says nothing of its value; code that others read by its
-// text, a handler's clauses, hands on what it reads itself; and functions that call each other across
-// modules publish what holds of them all at once, so they are judged together, or a stale line of one
-// could stand on another's.
+// their items publish, so one of which none of these differs is as it was. What of a body another
+// module's check may read is no more than this:
+//
+// 1. What is published of it: a `pub` function's entry, a handler's, a `drop`'s (`Fact`). What it was
+//    found to be is compared, not what the `.iface` says, which may say more.
+// 2. All of it, where it is a `pub` handler's clause or a trait's provided method.
+// 3. All of it, where it is a private function's or handler's that one of these names, or a type or
+//    another that is read so.
+// 4. The value of a `const` that runs it, where that is `pub` or is named as in 3. A `pub` one's is
+//    published.
+// 5. Whether a clause of it may never end, of a trait or a handler (`Unending`).
+// 6. Which items of std it names (`Module::outer`).
+// 7. What the judgement of it told that of its callers past its entry's lines: `check::entries::Shown`, all
+//    of which is in `Fact::is`. A check of part of a program is handed what of that the lines have not, or
+//    have coarser (`check::feet::says`): it judges as a check of all of it does.
+//
+// So what each module was found to publish is what a check of all of it finds, and an edit keeps it so:
+// where the code of a function is another, or what one that it names publishes, the modules of all that
+// call each other in a circle with it are judged together, from nothing. By themselves they would read of
+// the others what these only did by the code that is gone.
 use std::buf::{Buf};
 use std::clone::{Clone};
 use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
@@ -14,9 +29,11 @@ use std::id::{BitSet};
 use std::map::{HashMap};
 use std::set::{HashSet};
 use std::string::{String};
-use std::test::{assert, assert_eq};
+use std::test::{assert_eq};
 use check::cycles::{Edge, components};
 use elab::heads;
+use elab::rows::{COPY};
+use elab::wide::{Wide};
 use tool::exposed::{Code, Exposed};
 use tool::sum::{Key, Sum};
 
@@ -33,22 +50,53 @@ pub struct Module {
     // Of its `.iface`, and of each entry there, by the item's name.
     pub iface: Sum,
     pub entries: Buf<(Buf<u8>, Sum)>,
+    // What a check of it found that its items publish.
+    pub facts: Buf<Fact>,
     // The paths of the modules it uses, and the items of std that its own name.
     pub uses: Buf<Word>,
     pub outer: Buf<Word>,
+    // What it imports that its code may read unnamed (elab::reads).
+    pub brings: Buf<Word>,
     pub unending: Unending,
     pub items: Buf<Item>,
 }
 
+pub struct Fact: forget copy {
+    pub of: Word,
+    pub is: Sum,
+    // Its lines, where the `.iface` has others.
+    pub lines: Option<Word>,
+}
+
 pub struct Item {
     pub name: Word,
+    // The item of the source it is of, as `Code::item` counts them; past them all for one that the
+    // elaborator copied.
+    pub place: u32,
     pub function: Bool,
+    // Whether it is an `impl`'s for a trait, or comes of a closure, whose code is its item's.
+    pub answers: Bool,
+    pub closure: Bool,
     // Whether the checks of other modules read its code, whether that is run as the program is compiled,
-    // and whether its own module alone names it.
+    // and whether its own module alone names it: a private function, handler or `const`.
     pub read: Bool,
     pub run: Bool,
     pub within: Bool,
+    // Whether it names what code is run by, a function or an effect of anybody's.
+    pub calls: Bool,
     pub names: Buf<Word>,
+    // What it comes to, where it is a `const` that was run.
+    pub value: Option<Came>,
+    // Of an `impl`'s for a trait, the types of the program it is for, or the trait where there is none:
+    // what runs it has a value of one of them.
+    pub impls: Buf<Word>,
+}
+
+// What a run `const` comes to of what a check of another module asks: its number, where it is a whole one
+// no less than 0, and its length, where it is text or a view of bytes.
+pub struct Came: forget copy {
+    pub number: Option<Wide>,
+    pub length: Option<u64>,
 }
 
 // Clauses that need not end: the traits a canonical handler of which has one, and the handlers. A trait's
@@ -66,14 +114,22 @@ pub struct Program {
     // What of std is loaded, and of its clauses.
     pub library: Sum,
     pub std: Unending,
+    // What std's `const`s come to that were run, and the lines of its functions, with what no `.iface`
+    // has of them.
+    pub values: Buf<(Word, Came)>,
+    pub lines: Buf<(Word, Word)>,
 }
 
 impl Encode for Word = DeriveEncode;
 impl Decode for Word = DeriveDecode;
 impl Encode for Module = DeriveEncode;
 impl Decode for Module = DeriveDecode;
+impl Encode for Fact = DeriveEncode;
+impl Decode for Fact = DeriveDecode;
 impl Encode for Item = DeriveEncode;
 impl Decode for Item = DeriveDecode;
+impl Encode for Came = DeriveEncode;
+impl Decode for Came = DeriveDecode;
 impl Encode for Unending = DeriveEncode;
 impl Decode for Unending = DeriveDecode;
 impl Encode for Program = DeriveEncode;
@@ -98,6 +154,61 @@ impl Program {
         out
     }
 
+    // What the `const`s come to that no code of the modules `aside` holds may be run for: std's, and
+    // those of the modules that use none of these, through however many.
+    pub fn known(&self, aside: fn(&[u8]) -> Bool) -> HashMap<&[u8], Came> with Alloc, Panic {
+        let judged: BitSet<u32> = BitSet::new();
+        for m in &self.modules, k in 0u32.. {
+            if aside(self.word(m.path)) {
+                judged.insert(k);
+            }
+        };
+        let not = self.users(&judged);
+        let out: HashMap<&[u8], Came> = HashMap::new();
+        for &(n, v) in &self.values {
+            out.insert(self.word(n), v);
+        };
+        for m in &self.modules, k in 0u32.. {
+            if not.contains(k) { continue };
+            for i in &m.items {
+                if let Some(v) = i.value {
+                    out.insert(self.word(i.name), v);
+                }
+            }
+        };
+        out
+    }
+
+    // `of`, and the modules that use one of them, through however many.
+    fn users(&self, of: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
+        let places: HashMap<u32, u32> = HashMap::new();
+        for m in &self.modules, k in 0u32.. {
+            places.insert(m.path.0, k);
+        };
+        let by: Buf<Buf<u32>> = Buf::new();
+        by.resize_with(self.modules.len(), || Buf::new());
+        for m in &self.modules, k in 0u32.. {
+            for u in &m.uses { if let Some(&to) = places.get(&u.0) { by[to].push(k) } }
+        };
+        reaching(&by, of, |_| true)
+    }
+
+    // What the function `name` was found to do, where its `.iface` says otherwise or less.
+    pub fn found(&self) -> HashMap<&[u8], &[u8]> with Alloc, Panic {
+        let out: HashMap<&[u8], &[u8]> = HashMap::new();
+        for &(n, l) in &self.lines {
+            out.insert(self.word(n), self.word(l));
+        };
+        for m in &self.modules {
+            for f in &m.facts {
+                if let Some(l) = f.lines {
+                    out.insert(self.word(f.of), self.word(l));
+                }
+            }
+        };
+        out
+    }
+
     // What is of the whole program and of no module: what is loaded of std and which of its items are
     // named, which say what of it the program has; and the traits a clause of which need not end.
     pub fn whole(&self) -> (Sum, Buf<Buf<u8>>) with Alloc, Panic {
@@ -119,7 +230,14 @@ impl Program {
     }
 
     pub fn new() -> Program with Alloc {
-        Program { words: Buf::new(), modules: Buf::new(), library: Sum::NONE, std: Unending::new() }
+        Program {
+            words: Buf::new(),
+            modules: Buf::new(),
+            library: Sum::NONE,
+            std: Unending::new(),
+            values: Buf::new(),
+            lines: Buf::new(),
+        }
     }
 
     pub fn word(&self, w: Word) -> &[u8] with Panic {
@@ -163,16 +281,25 @@ impl Maker {
         for i in &m.items {
             let names: Buf<Word> = Buf::with_capacity(i.names.len());
             for &n in &i.names { names.push(self.word(from.word(n))) };
-            items.push(Item { name: self.word(from.word(i.name)), names, ..*i })
+            let impls: Buf<Word> = Buf::with_capacity(i.impls.len());
+            for &n in &i.impls { impls.push(self.word(from.word(n))) };
+            items.push(Item { name: self.word(from.word(i.name)), names, impls, ..*i })
         };
         let uses: Buf<Word> = Buf::with_capacity(m.uses.len());
         for &u in &m.uses { uses.push(self.word(from.word(u))) };
         let outer: Buf<Word> = Buf::with_capacity(m.outer.len());
         for &u in &m.outer { outer.push(self.word(from.word(u))) };
+        let brings: Buf<Word> = Buf::with_capacity(m.brings.len());
+        for &b in &m.brings { brings.push(self.word(from.word(b))) };
+        let facts: Buf<Fact> = Buf::with_capacity(m.facts.len());
+        for f in &m.facts {
+            let lines = if let Some(l) = f.lines { Some(self.word(from.word(l))) } else { None };
+            facts.push(Fact { of: self.word(from.word(f.of)), lines, ..*f })
+        };
         let path = self.word(from.word(m.path));
         let unending = self.unending(from, &m.unending);
         let (code, entries) = (m.code.clone(), m.entries.clone());
-        self.adds(Module { path, code, entries, uses, outer, unending, items, ..*m })
+        self.adds(Module { path, code, entries, facts, uses, outer, brings, unending, items, ..*m })
     }
 
     pub fn unending(&mut self, from: &Program, u: &Unending) -> Unending with Alloc, Panic {
@@ -188,6 +315,31 @@ impl Maker {
         self.of.std = std
     }
 
+    // Says what is loaded of std.
+    pub fn of_library(&mut self, library: Sum) {
+        self.of.library = library
+    }
+
+    // Says of std what `from` does.
+    pub fn over_that_of(&mut self, from: &Program) with Alloc, Panic {
+        let std = self.unending(from, &from.std);
+        self.over(from.library, std);
+        for &(n, v) in &from.values { self.comes(from.word(n), v) };
+        for &(n, l) in &from.lines { self.does(from.word(n), from.word(l)) }
+    }
+
+    // Says that std's function `name` was found to do what `lines` say.
+    pub fn does(&mut self, name: &[u8], lines: &[u8]) with Alloc, Panic {
+        let (name, lines) = (self.word(name), self.word(lines));
+        self.of.lines.push((name, lines))
+    }
+
+    // Says that std's `const` `name` comes to `value`.
+    pub fn comes(&mut self, name: &[u8], value: Came) with Alloc, Panic {
+        let name = self.word(name);
+        self.of.values.push((name, value))
+    }
+
     pub fn done(self) -> Program with Free {
         let Maker { of, .. } = self;
         of
@@ -196,51 +348,56 @@ impl Maker {
 
 // What of a module is another than it was.
 struct Changed {
-    // The functions, by their names in the source, and whether an `impl`'s of a trait is among them,
-    // which no name of its item says.
-    code: HashSet<Buf<u8>>,
-    clause: Bool,
+    // Those of its functions that are not there any more as they were.
+    code: Buf<usize>,
     // The items whose entries are.
     entries: HashSet<Buf<u8>>,
 }
 
 fn changed(was: &Module, is: &Module) -> Changed with Alloc, Panic {
-    let out = Changed { code: HashSet::new(), clause: false, entries: HashSet::new() };
+    let entries: HashSet<Buf<u8>> = HashSet::new();
     for (a, b) in [(was, is), (is, was)] {
-        // How often each is there.
-        let there: HashMap<(Buf<u8>, Sum), usize> = HashMap::new();
-        for c in &b.code { *there.get_or_insert((c.name.clone(), c.sum), 0) += 1 };
-        for c in &a.code {
-            if let Some(n) = there.get_mut(&(c.name.clone(), c.sum)) {
-                if 0 < *n {
-                    *n -= 1;
-                    continue
-                }
-            };
-            out.clause |= c.clause;
-            out.code.insert(c.name.clone());
-        };
         let there: HashSet<(Buf<u8>, Sum)> = HashSet::new();
         for e in &b.entries {
             there.insert(e.clone());
         };
         for e in &a.entries {
             if !there.contains(e) {
-                out.entries.insert(e.0.clone());
+                entries.insert(e.0.clone());
             }
         }
+    };
+    Changed { code: apart(&was.code, &is.code), entries }
+}
+
+// The places of those of `a` that `b` has not, or not as often.
+fn apart(a: &Buf<Code>, b: &Buf<Code>) -> Buf<usize> with Alloc, Panic {
+    let there: HashMap<(Buf<u8>, Sum), usize> = HashMap::new();
+    for c in b { *there.get_or_insert((c.name.clone(), c.sum), 0) += 1 };
+    let out: Buf<usize> = Buf::new();
+    for c in a, k in 0usize.. {
+        if let Some(n) = there.get_mut(&(c.name.clone(), c.sum)) {
+            if 0 < *n {
+                *n -= 1;
+                continue
+            }
+        };
+        out.push(k)
     };
     out
 }
 
-impl Changed {
-    // Whether an item, `name`, is or may be one of the functions: `f__m` is one of module `m`, `T__m__f`
-    // one of its type `T`.
-    fn has(&self, name: &[u8], function: Bool) -> Bool with Panic {
-        if self.clause && !function { return true };
-        let (first, _) = name.split_once_str(b"__") ?? (name, b"");
-        let last = if let Some(at) = name.rfind(b"__") { &name[at + 2..] } else { name };
-        self.code.contains_view(first) || self.code.contains_view(last)
+impl Item {
+    // Whether it, called `name`, is or comes of function `c` of its module: `f__m` is one of module `m`,
+    // `T__m__f` one of its type `T`. A clause is the item of its `impl`.
+    fn is_of(&self, c: &Code, name: &[u8]) -> Bool with Panic {
+        if self.closure { return false };
+        if !self.function { return c.clause && (self.place == c.item || COPY <= self.place) };
+        let f = c.name.as_bytes();
+        if COPY <= self.place { return name.split_str(b"__").any(|n| n == f) };
+        self.place == c.item
+            && (name.starts_with(f) && name[f.len()..].starts_with(b"__")
+                || name.ends_with(f) && name[..name.len() - f.len()].ends_with(b"__"))
     }
 }
 
@@ -248,8 +405,8 @@ impl Changed {
 struct Web {
     of: &Program,
     items: Buf<(u32, &Item)>,
-    at: HashMap<u32, u32>,
-    // Those that name each.
+    // Those that each names, and that name each; a type or a trait names the `impl`s for it.
+    to: Buf<Buf<u32>>,
     by: Buf<Buf<u32>>,
 }
 
@@ -263,44 +420,179 @@ impl Web {
                 items.push((k, i))
             }
         };
-        let by: Buf<Buf<u32>> = Buf::new();
+        let (to, by): (Buf<Buf<u32>>, Buf<Buf<u32>>) = (Buf::new(), Buf::new());
+        to.resize_with(items.len(), || Buf::new());
         by.resize_with(items.len(), || Buf::new());
         for (_, i) in &items, k in 0u32.. {
-            for n in &i.names { if let Some(&to) = at.get(&n.0) { by[to].push(k) } }
+            for n in &i.names {
+                let Some(&n) = at.get(&n.0) else { continue };
+                to[k].push(n);
+                by[n].push(k)
+            };
+            for n in &i.impls {
+                let Some(&n) = at.get(&n.0) else { continue };
+                to[n].push(k);
+                by[k].push(n)
+            }
         };
-        Web { of, items, at, by }
+        Web { of, items, to, by }
     }
 
-    // The modules of the functions that call one of `moved` and that it calls, through however many.
-    fn circles(&self, moved: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
+    // Whether evaluating `const` `c` may run one of `moved`: it has a type whose `impl`s that are, and
+    // calls something, or names it through what it calls.
+    fn runs(&self, c: u32, moved: &BitSet<u32>) -> Bool with Alloc, Panic {
+        let seen: BitSet<u32> = BitSet::new();
+        // Those that run only where something is called at all.
+        let (left, later): (Buf<u32>, Buf<u32>) = (Buf::new(), Buf::new());
+        let calls = false;
+        left.push(c);
+        loop {
+            let k = left.pop() ?? {
+                if !calls || later.is_empty() { return false };
+                left.append(&mut later);
+                continue
+            };
+            if !seen.insert(k) { continue };
+            if moved.contains(k) { return true };
+            let (_, i) = &self.items[k];
+            calls |= i.function || i.run && i.calls;
+            for &n in &self.to[k] {
+                let (_, to) = &self.items[n];
+                if to.answers { later.push(n) } else { left.push(n) }
+            }
+        }
+    }
+
+    // Those that may do something else where `g` does: who names it, or has a type that it is for.
+    fn users_of(&self, g: u32) -> BitSet<u32> with Alloc, Panic {
+        let out: BitSet<u32> = BitSet::new();
+        for &k in &self.by[g] {
+            out.insert(k);
+        };
+        let (_, i) = &self.items[g];
+        if i.answers {
+            for &t in &self.by[g] {
+                for &k in &self.by[t] {
+                    out.insert(k);
+                }
+            }
+        };
+        out
+    }
+
+    // The modules of the items that name each other in a circle with one of `of`.
+    fn circles(&self, of: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
+        let out: BitSet<u32> = BitSet::new();
+        if of.is_empty() { return out };
         let edges: Buf<Edge> = Buf::new();
         for all in &self.by, to in 0u32.. { for &from in all { edges.push(Edge { from, to }) } };
-        let of = components(self.items.len(), &edges);
-        let some: HashSet<u32> = HashSet::new();
-        for i in moved {
-            some.insert(of[i]);
+        let at = components(self.items.len(), &edges);
+        let met: BitSet<u32> = BitSet::new();
+        for k in of {
+            met.insert(at[k]);
         };
-        let out: BitSet<u32> = BitSet::new();
-        for (m, _) in &self.items, c in &of {
-            if some.contains(c) {
+        for (m, _) in &self.items, &c in &at {
+            if met.contains(c) {
                 out.insert(*m);
             }
         };
         out
     }
 
-    // `of`, and the modules that use one of them, through however many.
-    fn users(&self, of: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
-        let places: HashMap<u32, u32> = HashMap::new();
-        for m in &self.of.modules, k in 0u32.. {
-            places.insert(m.path.0, k);
+    // The items of module `m`.
+    fn own(&self, m: u32) -> BitSet<u32> with Alloc, Panic {
+        let out: BitSet<u32> = BitSet::new();
+        for (of, _) in &self.items, k in 0u32.. {
+            if *of == m {
+                out.insert(k);
+            }
         };
-        let by: Buf<Buf<u32>> = Buf::new();
-        by.resize_with(self.of.modules.len(), || Buf::new());
-        for m in &self.of.modules, k in 0u32.. {
-            for u in &m.uses { if let Some(&to) = places.get(&u.0) { by[to].push(k) } }
+        out
+    }
+
+    // The private items of module `m` that the checks of others read, and what of it names them.
+    fn read(&self, m: u32) -> BitSet<u32> with Alloc, Panic {
+        let own = self.own(m);
+        let left: Buf<u32> = Buf::new();
+        for k in &own {
+            let (_, i) = &self.items[k];
+            let is_read = if i.within {
+                self.by[k].iter().any(|&by| {
+                    let (of, _) = &self.items[by];
+                    *of != m
+                })
+            } else {
+                // A `const` is read by its value, and an `impl` by what it declares.
+                i.read || !(i.function || i.run || i.answers || i.closure)
+            };
+            if is_read { left.push(k) }
         };
-        reaching(&by, of, |_| true)
+        let out: BitSet<u32> = BitSet::new();
+        while let Some(k) = left.pop() {
+            if !out.insert(k) { continue };
+            for &n in &self.to[k] {
+                let (of, i) = &self.items[n];
+                if *of == m && i.within { left.push(n) }
+            }
+        };
+        out
+    }
+
+    // Adds to `out` the modules to judge where items `moved` may do something else than they did, what
+    // the items `told` publish is another, and the modules `wide` look otherwise to their users.
+    fn spreads(
+        &self,
+        moved: &BitSet<u32>,
+        told: &BitSet<u32>,
+        wide: &mut BitSet<u32>,
+        out: &mut BitSet<u32>,
+    ) with Alloc, Panic {
+        // What one of these does, and what the others of its circle do by it, is worked out together, from
+        // nothing: what they were found to do may be of each other alone by now.
+        let anew = moved.clone();
+        for g in told {
+            let (m, i) = &self.items[g];
+            // It has another value.
+            if i.run {
+                wide.insert(*m);
+            };
+            for k in &self.users_of(g) {
+                let (m, _) = &self.items[k];
+                out.insert(*m);
+                anew.insert(k);
+                // Whoever reads the code that names it reads what it publishes.
+                let one: BitSet<u32> = BitSet::new();
+                one.insert(k);
+                for r in &reaching(
+                    &self.by,
+                    &one,
+                    |i| self.items.as_slice().get(usize::from(i)).is_some_and(|n| n.1.within),
+                ) {
+                    let (m, i) = &self.items[r];
+                    if i.read || i.run && !i.within {
+                        wide.insert(*m);
+                    }
+                }
+            }
+        };
+        out.union_with(&self.circles(&anew));
+        // A `const` whose code runs one of them may have another value.
+        let read: HashMap<u32, BitSet<u32>> = HashMap::new();
+        for k in &reaching(&self.by, moved, |_| true) {
+            let (m, i) = &self.items[k];
+            if !i.run || !self.runs(k, moved) { continue };
+            out.insert(*m);
+            let is_seen = if i.within {
+                read.get_or_insert_with(*m, || self.read(*m)).contains(k)
+            } else {
+                // That of one that is published is compared once its module is judged.
+                !self.of.modules[*m].facts.iter().any(|f| f.of.0 == i.name.0)
+            };
+            if is_seen {
+                wide.insert(*m);
+            }
+        };
+        out.union_with(&self.of.users(&*wide));
     }
 }
 
@@ -323,8 +615,8 @@ fn reaching(by: &Buf<Buf<u32>>, from: &BitSet<u32>, goes_on: fn(u32) -> Bool) ->
 // has them; `None` where what C links may differ, which is told of a whole program alone.
 pub fn affected(was: &Program, now: &[(usize, Module)]) -> Option<BitSet<u32>> with Alloc, Panic {
     let web = Web::new(was);
-    // The modules; those whose users are to be judged too; the items that may publish another entry
-    // than they did; and those whose entries differ.
+    // The modules; those whose users are to be judged too; the items that are not what they were; and
+    // those whose entries are not.
     let (out, wide): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
     let (moved, told): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
     for (m, is) in now {
@@ -336,82 +628,104 @@ pub fn affected(was: &Program, now: &[(usize, Module)]) -> Option<BitSet<u32>> w
             if then.exposed.links || is.exposed.links { return None };
             wide.insert(m);
         };
-        for (of, i) in &web.items, k in 0u32.. {
-            if *of != m { continue };
-            let name = was.word(i.name);
-            if c.has(name, i.function) {
+        let own = web.own(m);
+        for k in &own {
+            let (_, i) = &web.items[k];
+            if c.entries.contains_view(was.word(i.name)) {
+                told.insert(k);
+            }
+        };
+        let read = web.read(m);
+        for &at in &c.code {
+            let f = &then.code[at];
+            let any = false;
+            for k in &own {
+                let (_, i) = &web.items[k];
+                if !i.is_of(f, was.word(i.name)) { continue };
+                any = true;
                 moved.insert(k);
+                if read.contains(k) {
+                    wide.insert(m);
+                }
             };
-            if c.entries.contains_view(name) {
+            // One that something may name and that the program did not say more of.
+            if f.open && !any {
+                wide.insert(m);
+            }
+        }
+    };
+    web.spreads(&moved, &told, &mut wide, &mut out);
+    Some(out)
+}
+
+// The modules of `is`, by their places there, that are to be judged with those of `judged`, once these
+// are found to publish what `is` has and to import what they do.
+pub fn joined(is: &Program, was: &Program, judged: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
+    let web = Web::new(is);
+    let (moved, told): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
+    let (out, wide): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
+    // The items whose code is new: they may be in a circle that was none.
+    let recast: BitSet<u32> = BitSet::new();
+    for m in judged {
+        let now = &is.modules[m];
+        let own = web.own(m);
+        let Some(then) = was.place(is.word(now.path)) else {
+            // Whoever names one that was not there was edited.
+            recast.union_with(&own);
+            continue
+        };
+        let then = &was.modules[then];
+        for &at in &apart(&now.code, &then.code) {
+            for k in &own {
+                let (_, i) = &web.items[k];
+                if i.is_of(&now.code[at], is.word(i.name)) {
+                    recast.insert(k);
+                }
+            }
+        };
+        if brings(was, then) != brings(is, now) {
+            if now.exposed.runs {
+                wide.insert(m);
+            };
+            moved.union_with(&own);
+        };
+        let (before, after) = (published(was, then), published(is, now));
+        for k in &own {
+            let (_, i) = &web.items[k];
+            let name = is.word(i.name);
+            if before.get(&name).copied() != after.get(&name).copied() {
                 told.insert(k);
             }
         }
     };
-    // A `const` whose code runs one of them may have another value, which any module may read.
-    for k in &reaching(&web.by, &moved, |_| true) {
-        let (m, i) = &web.items[k];
-        if i.run {
-            out.insert(*m);
-            // Nobody reads that of a `const _`.
-            if !i.within {
-                wide.insert(*m);
-            }
-        }
-    };
-    for g in &told {
-        for &k in &web.by[g] {
-            moved.insert(k);
-            let (m, _) = &web.items[k];
-            out.insert(*m);
-            // Whoever reads the code that names it reads its entry.
-            let one: BitSet<u32> = BitSet::new();
-            one.insert(k);
-            for r in &reaching(
-                &web.by,
-                &one,
-                |i| web.items.as_slice().get(usize::from(i)).is_some_and(|n| n.1.within),
-            ) {
-                let (m, i) = &web.items[r];
-                if i.read || i.run && !i.within {
-                    wide.insert(*m);
-                }
-            }
-        }
-    };
-    let users = web.users(&wide);
-    for (m, _) in &web.items, k in 0u32.. {
-        if users.contains(*m) {
-            moved.insert(k);
-        }
-    };
-    out.union_with(&users);
-    out.union_with(&web.circles(&moved));
-    Some(out)
+    web.spreads(&moved, &told, &mut wide, &mut out);
+    out.union_with(&web.circles(&recast));
+    out
 }
 
-// The modules of `is`, by their places there, that were to be judged together with those of `judged`,
-// whose code was that of `was` before: what they call now may be in a circle that it was not.
-pub fn joined(is: &Program, was: &Program, judged: &BitSet<u32>) -> BitSet<u32> with Alloc, Panic {
-    let web = Web::new(is);
-    let moved: BitSet<u32> = BitSet::new();
-    for m in judged {
-        let now = &is.modules[m];
-        let c = was.place(is.word(now.path)).map(|k| changed(&was.modules[k], now));
-        for (of, i) in &web.items, k in 0u32.. {
-            if *of != m { continue };
-            if c.as_ref().is_none_or(|c| c.has(is.word(i.name), i.function)) {
-                moved.insert(k);
-            }
-        }
+// What `m` publishes, by the items' names.
+fn published(of: &Program, m: &Module) -> HashMap<&{of} [u8], Sum> with Alloc, Panic {
+    let out: HashMap<&[u8], Sum> = HashMap::new();
+    for f in &m.facts {
+        out.insert(of.word(f.of), f.is);
     };
-    web.circles(&moved)
+    out
+}
+
+// What `m` imports that its code may read unnamed, in one order.
+fn brings(of: &Program, m: &Module) -> Buf<Buf<u8>> with Alloc, Panic {
+    let out: Buf<Buf<u8>> = Buf::with_capacity(m.brings.len());
+    for &b in &m.brings { out.push(of.word(b).to_buf()) };
+    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out
 }
 
 #[test]
 fn an_edit_reaches_who_reads_it() with Alloc, Panic {
     let sum = |t: &[u8]| Key(1, 2).sum(t);
     // `a` calls `b`, whose `const` runs `c`; `d` uses `b`; `e` and `a` call each other.
-    let program = |text: &[u8], entry: &[u8]| {
+    // `value` is what `N__b` is published to be, where it is, and `said` what `f__e` is.
+    let program = |text: &[u8], value: &[u8], said: &[u8]| {
         let to = Maker::new(Key(1, 2));
         let all: [(&[u8], &[u8], &[&[u8]], &[&[u8]]); 5] = [
             (b"a", b"f", &[b"b", b"e"], &[b"f__b", b"f__e"]),
@@ -426,68 +740,96 @@ fn an_edit_reaches_who_reads_it() with Alloc, Panic {
             let m = Module {
                 path: to.word(*path),
                 text: sum(if is { text } else { b"" }),
-                exposed: Exposed { sum: sum(b""), links: false },
+                exposed: Exposed { sum: sum(b""), runs: false, links: false },
                 code: Buf::new(),
-                iface: sum(if is { entry } else { b"" }),
+                iface: Sum::NONE,
                 entries: Buf::new(),
+                facts: Buf::new(),
                 uses: Buf::new(),
                 outer: Buf::new(),
+                brings: Buf::new(),
                 unending: Unending::new(),
                 items: Buf::new(),
             };
-            m.code.push(Code { name: name.to_buf(), sum: m.text, clause: false });
-            m.entries.push((own.as_bytes().to_buf(), m.iface));
+            m.code.push(Code {
+                name: name.to_buf(),
+                item: 0,
+                sum: m.text,
+                clause: false,
+                open: false,
+            });
             for &u in *uses { m.uses.push(to.word(u)) };
+            m.facts.push(Fact {
+                of: to.word(own.as_bytes()),
+                is: sum(if *path == b"e" { said } else { b"" }),
+                lines: None,
+            });
             let i = Item {
                 name: to.word(own.as_bytes()),
+                place: 0,
                 function: true,
+                answers: false,
+                closure: false,
                 read: false,
                 run: false,
                 within: false,
+                calls: false,
+                value: None,
                 names: Buf::new(),
+                impls: Buf::new(),
             };
             for &n in *names { i.names.push(to.word(n)) };
             m.items.push(i);
             if *path == b"b" {
+                if !value.is_empty() {
+                    m.facts.push(Fact { of: to.word(b"N__b"), is: sum(value), lines: None })
+                };
                 let n = Buf::new();
                 n.push(to.word(b"f__c"));
                 m.items.push(Item {
                     name: to.word(b"N__b"),
+                    place: 1,
                     function: false,
+                    answers: false,
+                    closure: false,
                     read: false,
                     run: true,
                     within: false,
+                    calls: true,
+                    value: None,
                     names: n,
+                    impls: Buf::new(),
                 })
             };
             to.adds(m)
         };
         to.done()
     };
-    let was = program(b"1", b"1");
-    let after = |text: &[u8], entry: &[u8], at: usize| {
-        let Program { modules, .. } = program(text, entry);
-        let all = Buf::new();
-        all.push((at, modules.swap_remove(at)));
+    let listed = |ms: &BitSet<u32>| {
         let out = 0u32;
-        for m in &affected(&was, &all).expect("nothing is linked") { out = out * 10 + m + 1 };
+        for m in ms { out = out * 10 + m + 1 };
         out
     };
+    let after = |value: &[u8], text: &[u8], at: usize| {
+        let Program { modules, .. } = program(text, value, b"");
+        let all = Buf::new();
+        all.push((at, modules.swap_remove(at)));
+        listed(&affected(&program(b"1", value, b""), &all).expect("nothing is linked"))
+    };
     // The body of `f__c`: the value of `N__b` may differ, which `a`, `b` and `d` read, and `e` by `a`.
-    assert_eq(after(b"2", b"1", 2), 12345);
+    assert_eq(after(b"", b"2", 2), 12345);
+    // Where that is published, whether it does is known once `b` is judged.
+    assert_eq(after(b"1", b"2", 2), 23);
     // Nothing of `b` differs but that it is said to: itself alone.
-    assert_eq(after(b"1", b"1", 1), 2);
-    // `a` and `e` are a circle.
-    assert(
-        joined(
-            &was,
-            &Program::new(),
-            &{
-                let s: BitSet<u32> = BitSet::new();
-                s.insert(0);
-                s
-            },
-        ).contains(4),
-        "`e` is judged with `a`",
-    )
+    assert_eq(after(b"", b"1", 1), 2);
+    let then = |value: &[u8], said: &[u8], at: u32| {
+        let judged: BitSet<u32> = BitSet::new();
+        judged.insert(at);
+        listed(&joined(&program(b"1", value, said), &program(b"1", b"1", b""), &judged))
+    };
+    assert_eq(then(b"1", b"", 1), 0);
+    assert_eq(then(b"2", b"", 1), 1245);
+    // `a` and `e` are a circle: what one publishes is worked out with the other.
+    assert_eq(then(b"1", b"", 4), 0);
+    assert_eq(then(b"1", b"2", 4), 15)
 }

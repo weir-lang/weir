@@ -499,6 +499,89 @@ fn held_borrows(cx: &mut Cx, t: TyId) -> Buf<TyId> with Alloc, Panic {
     out
 }
 
+// Whether a value of type `t` holds more than one borrow that may be of type `b`, beside each other.
+pub fn holds_several(cx: &mut Cx, t: TyId, b: TyId) -> Bool with Alloc, Panic {
+    let n = 0;
+    let steps = 0usize;
+    let left: Buf<TyId> = Buf::new();
+    left.push(t);
+    while let Some(t) = left.pop() {
+        steps += 1;
+        if steps == MOST { return true };
+        match cx.ty(t) {
+            Borrow(_, _) => if may_be(cx, t, b) {
+                n += 1;
+                if n == 2 { return true }
+            },
+            Boxed(_, u) | Slice(u) | Array(_, u) => left.push(u),
+            Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
+            _ => (),
+        }
+    };
+    false
+}
+
+// Whether some storage that a value of type `t` is or reaches holds two borrows side by side, so that code may
+// store in one part of it what another brings (R-Store clause 18). Where each holds one at most (`&mut S`,
+// `S { r: &mut Int }`), what a part may take is what it holds. What no type shows counts as two, and the
+// elements of a collection as one, but where each leads to storage of its own that holds a borrow.
+pub fn borrows_beside(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.beside.get(t) { return b };
+    let b = are_beside(cx, t);
+    cx.holds.beside.insert(t, b);
+    b
+}
+
+fn are_beside(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let met: HashSet<TyId> = HashSet::new();
+    let levels = Buf::from_slice(&[t]);
+    while let Some(t) = levels.pop() {
+        if !met.insert(t) { continue };
+        if met.len() > MOST { return true };
+        let borrows = 0;
+        let inside: HashSet<TyId> = HashSet::new();
+        // What is held by value there, and whether as one of the elements of a collection.
+        let left: Buf<(TyId, Bool)> = Buf::new();
+        left.push((t, false));
+        while let Some((t, many)) = left.pop() {
+            match cx.ty(t) {
+                Borrow(_, u) | Rc(_, _, u) | Ref(_, u) | Gen(_, u) if many && cx.borrows(u) => {
+                    return true
+                },
+                Borrow(_, u) => {
+                    borrows += 1;
+                    levels.push(u)
+                },
+                Ptr(_, u) | Array(_, u) | Slice(u) => left.push((u, true)),
+                Boxed(_, u) | Mutex(u) | Atomic(u) | Rc(_, _, u) | Ref(_, u) | Gen(_, u) => {
+                    left.push((u, many))
+                },
+                Named(_, _, _) => if inside.insert(t) {
+                    if inside.len() > MOST { return true };
+                    let held: Buf<TyId> = Buf::new();
+                    parts_of(&cx.prog, &mut cx.types, t, &mut held);
+                    for &u in &held { left.push((u, many)) }
+                } else if cx.borrows(t) {
+                    // One met twice by value holds its borrows twice.
+                    borrows += 1
+                },
+                Param(_)
+                | Answer
+                | Dyn(_, _, _, _)
+                | Slots(_, _)
+                | NewSlots
+                | Cont(_, _)
+                | Queue(_, _)
+                | NewQueue
+                | Mem(_) => return true,
+                _ => (),
+            };
+            if borrows > 1 { return true }
+        }
+    };
+    false
+}
+
 // Whether a value of type `t` holds an `&mut`, or may, and not shared borrows alone.
 pub fn lends_mut(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     if !cx.has_mut(t) { return false };

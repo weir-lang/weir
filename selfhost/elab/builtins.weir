@@ -971,6 +971,16 @@ pub fn method(cx: &mut Cx, t: TyId, m: hir::Method, recv: NodeId, want: Option<T
     Refusing,
 {
     let (of, _) = method_of(cx, t, cx.names.text(m.name)).expect("the caller asked `receiver`");
+    let whole = m.args.count() != 1 && cx.form_of(call::peeled(cx, t).0) is Ty::Simd(_, _);
+    if whole && cx.names.text(m.name) is b"max" | b"min" {
+        let name = show::name(cx, m.name);
+        cx.fault(
+            Rule::Type,
+            naming::stepped(cx, m.recv, m.name),
+            f"`{name}` of a vector takes one other vector, lane by lane: `v.{name}(w)`; one vector's own is `v.reduce_{name}()`",
+        );
+        return misused(cx, m.args)
+    };
     let args: Buf<ExprId> = Buf::new();
     let take = |cx: &mut Cx, n: NodeId| cx.hir.made(Expr::Lowered(n.0));
     if let Method::Buf = of {
@@ -997,7 +1007,7 @@ pub fn method(cx: &mut Cx, t: TyId, m: hir::Method, recv: NodeId, want: Option<T
         if m.targs.is_none() && m.args.count() == 1 {
             return lanes::pick(cx, o, recv, cx.hir.nth(m.args, 0))
         };
-        // Any other number of operands is told as the float built-in's is.
+        // A type argument is told as the float built-in's is.
         of = Method::Op(Op::Float(if o is Lanes::Gt { Float::Max } else { Float::Min }))
     };
     args.push(take(cx, recv));

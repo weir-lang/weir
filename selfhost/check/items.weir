@@ -14,7 +14,7 @@ use check::formed::{Declared, cap_formed, is_layout, settle, stores_layout};
 use check::growth::{finite};
 use check::kind::{at_forget};
 use check::known::{is_atom, is_ground};
-use check::limits::{admits_of, charges, declares, limits, supplies};
+use check::limits::{admits_of, charges, declares, supplies};
 use check::raw::{PAGE};
 use check::reach::{named_by, reach};
 use check::report::{Checking, Report, Rule, told};
@@ -34,7 +34,7 @@ use place::{NOWHERE, either, nth};
 use table::{Span, count, rows};
 
 // Judges every declaration of `prog`; the prelude's and `std`'s stand.
-pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with
+pub fn items(cx: &mut Cx, std: &Program, prog: &Program) with
     Many,
     Lock portable,
     Alloc portable,
@@ -42,7 +42,6 @@ pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with
     Report,
 {
     let next = first(&cx.prog);
-    limits(cx, &[given, std, prog]);
     for i in &prog.items {
         let n = named_by(cx, i);
         unit(cx.names.text(n));
@@ -105,6 +104,20 @@ pub fn items(cx: &mut Cx, given: &Program, std: &Program, prog: &Program) with
         charges(cx, i)
     };
     unit(b"");
+    // The places of the modules a part of a program is judged against are the program's, and what their
+    // `const`s come to is read here as in a check of all of it.
+    if std.places.is_empty() {
+        for i in &std.items {
+            let ast::Item::Const(d) = i else { continue };
+            let n = cx.names.of(d.name.as_bytes());
+            let Some(Item::Const(c)) = cx.item(n) else { continue };
+            // No type or fact names one of another type.
+            let t = cx.prog.constant(c).ty;
+            if t == INT || t == STR || t == BYTES || cx.ty(t) is Ty::Fixed(_) {
+                wants(cx, c, d.line)
+            }
+        }
+    };
     for i in 0..cx.prog.canons.len() {
         let c = cx.prog.canons[i];
         if !c.site.given { tparams(cx, c.tparams, Of::Effect, Whom::Item(name::NONE)) }
@@ -745,12 +758,17 @@ fn constant(cx: &mut Cx, id: ConstId, d: &ast::ConstDecl) with Checking {
                 ),
             )
         },
-        None => if !cx.evaluated.knows(d.line) {
-            let number = c.ty == INT || cx.ty(c.ty) is Ty::Fixed(_);
-            let view = c.bytes.is_none() && (c.ty == STR || c.ty == BYTES);
-            cx.evaluated.wanted.push(Wanted { line: d.line, number, view })
-        },
+        None => wants(cx, id, d.line),
     }
+}
+
+// Asks what the `const` `id`, declared at `line`, comes to, where that is not known.
+fn wants(cx: &mut Cx, id: ConstId, line: u32) with Alloc, Panic {
+    let c = cx.prog.constant(id);
+    if c.number.is_some() || cx.evaluated.knows(line) { return };
+    let number = c.ty == INT || cx.ty(c.ty) is Ty::Fixed(_);
+    let view = c.bytes.is_none() && (c.ty == STR || c.ty == BYTES);
+    cx.evaluated.wanted.push(Wanted { line, number, view })
 }
 
 // The greatest `usize` of a target of 32 bits.

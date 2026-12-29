@@ -1908,6 +1908,16 @@ impl<'p> Checker<'p> {
                     apart.extend(ctx.places_apart(flow, p, q));
                 }
             }
+            // An argument that neither is, holds nor borrows an owner writes no owner: one it
+            // depends on lends the storage it writes, which the owner's own `Alloc` handles as
+            // a region's (`puts`), as where the argument is a borrow taken here.
+            if j >= a.tys.len()
+                && let (Some(t), Some(None)) = (a.tys.get(i), a.closures.get(i))
+                && !self.idx.may_carry(t)
+            {
+                let owner = |x: &&usize| matches!(ctx.locals[**x].ty(), Ty::Owner(..));
+                apart.extend(g.reach.intersection(&w.writes).filter(owner).copied());
+            }
             let meets = |apart: &BTreeSet<usize>| {
                 if apart.is_empty() {
                     return self.atoms_meet(ctx, flow, &g.reach, &w.writes);
@@ -5776,8 +5786,9 @@ impl<'p> Checker<'p> {
         // holder only what the arguments reach here and the owners of their regions, which the
         // result gains only where it may hide them (`hides`, below). A result that holds
         // borrows only through the callee's type parameters is a value the callee was given or
-        // read out of what it was given: never a borrow it made of an argument's own storage,
-        // so it reaches what that storage holds. Nor does what that storage holds borrow the
+        // read out of what it was given, so it reaches what an argument's storage holds, and that
+        // storage only where the body stored a borrow of it in such a value or had one of code it
+        // lent it to (`returned`, R-Store clause 19). Nor does what that storage holds borrow the
         // storage itself: the `&mut` the caller took of it ended every such loan (R-Loan,
         // *Exclusivity*), so `buf_pop(v)` of a parameter `v: &mut Buf<T>` holds nothing of `*v`.
         let generic_ret = self.idx.carries_borrow(f.ret) && !self.borrows_concretely(f.ret);
@@ -5786,7 +5797,10 @@ impl<'p> Checker<'p> {
             None if generic_ret => {
                 let mut held = BTreeSet::new();
                 for (j, (p, o)) in f.params.iter().zip(&a.origins).enumerate() {
-                    match self.lends(&p.ty) && !summary.returned.contains(&j) {
+                    // One it holds is held only where the result's type here may borrow into it.
+                    let returned = summary.returned.contains(&j)
+                        && !matches!(&pts[j], Ty::Borrow(_, t, _) if !self.may_borrow_lent(&ret_sub, t));
+                    match self.lends(&p.ty) && !returned {
                         true => held.extend(ctx.contents(flow, o)),
                         false => held.extend(o.iter().copied()),
                     }

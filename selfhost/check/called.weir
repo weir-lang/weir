@@ -1,0 +1,108 @@
+// What the result of a trait's impl may borrow of what the impl lends the closures it calls
+// (docs/core.md R-HandOut clause 10), asked where a handler is instantiated. Its clauses
+// answer a value of a type parameter as it is, and such a value may come of a bound's op that was
+// lent storage of the clause's or of the state: `F: Fn(&mut T) -> B`.
+use std::buf::{Buf};
+use std::string::{String};
+use check::canon::{bound_at, is_trait, mentions, required};
+use check::cx::{Cx};
+use check::decl::{EffectAt, HandlerId, Param};
+use check::handled::{is_unlent};
+use check::report::{Checking, Rule, told};
+use check::show;
+use check::tied::{may_borrow_lent, written};
+use check::types::{EffectId, Inst, ParamId, Ty, TyId};
+use table::{List, rows};
+
+// Judges the instance of handler `h` at `args`: what its ops answer of a type parameter's
+// value may borrow nothing of what a bound's op is lent.
+pub fn lent_in_result(cx: &mut Cx, h: HandlerId, args: List<TyId>) with Checking {
+    let row = cx.prog.handler(h);
+    let of = row.effect ?? return;
+    let ps: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(row.tparams, &mut ps);
+    if ps.is_empty() { return };
+    for &t in cx.types.tys(args) { if cx.types.has_error(t) { return } };
+    let at = cx.prog.inst(&cx.types, row.tparams, args);
+    let own: Buf<TyId> = Buf::new();
+    for &p in &ps { own.push(cx.types.of(Ty::Param(p))) };
+    let own = cx.types.list(&own);
+    let own = cx.prog.inst(&cx.types, row.tparams, own);
+    let out = answered(cx, of, &at);
+    if out.is_empty() { return };
+    for i in 0..row.caps.count() {
+        let c = rows(&cx.prog.caps, row.caps)[i].ty ?? continue;
+        let c = EffectAt { effect: c.effect, args: c.args };
+        if let Some(b) = met(cx, c, &ps, &at, &out) { return tell(cx, of.effect, c.effect, b) }
+    };
+    for k in 0..ps.len() {
+        let bs = cx.prog.tparam(ps[k]).canon;
+        for j in 0..bs.count() {
+            let c = required(cx, bound_at(cx, bs, j), own.types[k].1, &own);
+            if let Some(b) = met(cx, c, &ps, &at, &out) { return tell(cx, of.effect, c.effect, b) }
+        }
+    }
+}
+
+fn tell(cx: &mut Cx, of: EffectId, by: EffectId, (to, lent): (TyId, TyId)) with Checking {
+    let cure = if cx.has_mut(to) {
+        "write through it in the closure, or in a `for` loop over what the closure is given (`for x in xs.iter_mut() { x.id = 1 }`)"
+    } else {
+        "have that answer a value that borrows nothing of it (a copy: `x.id`, `*x`), or write a `for` loop"
+    };
+    tells(
+        Rule::HandOut,
+        cx.at,
+        || told(
+            f"this `{show::effect(cx, of)}` answers a `{show::ty(cx, to)}`, which may borrow the `{show::ty(cx, lent)}` it lends its `{show::effect(cx, by)}` for one call only; {cure}",
+        ),
+    )
+}
+
+// What the type parameters that the unlent ops of `of` answer stand for at `at`, where it may hold a
+// borrow.
+fn answered(cx: &mut Cx, of: EffectAt, at: &Inst) -> Buf<TyId> with Alloc, Panic {
+    let sig = cx.prog.inst(&cx.types, cx.prog.effect(of.effect).tparams, of.args);
+    let out: Buf<TyId> = Buf::new();
+    for k in 0..cx.prog.effect(of.effect).ops.count() {
+        let o = rows(&cx.prog.ops, cx.prog.effect(of.effect).ops)[k];
+        if !is_unlent(cx, of.effect, o) { continue };
+        let ret = cx.types.at(o.ret, &sig);
+        let ret = cx.types.list(&[ret]);
+        for &(p, t) in &at.types {
+            if mentions(cx, ret, p) && cx.borrows(t) && !out.contains(&t) { out.push(t) }
+        }
+    };
+    out
+}
+
+// One of `out` that may borrow what an op of bound `c` is lent as a borrow that the bound writes, and
+// that; `ps`: the handler's type parameters, which are `at` here.
+fn met(cx: &mut Cx, c: EffectAt, ps: &Buf<ParamId>, at: &Inst, out: &Buf<TyId>) -> Option<(
+    TyId,
+    TyId,
+)> with Alloc, Panic {
+    if !is_trait(cx, c.effect) { return None };
+    let sig = cx.prog.inst(&cx.types, cx.prog.effect(c.effect).tparams, c.args);
+    for k in 0..cx.prog.effect(c.effect).ops.count() {
+        let o = rows(&cx.prog.ops, cx.prog.effect(c.effect).ops)[k];
+        if !is_unlent(cx, c.effect, o) { continue };
+        let ret = cx.types.at(o.ret, &sig);
+        let ret = cx.types.list(&[ret]);
+        let open = false;
+        for &p in ps { open |= mentions(cx, ret, p) };
+        if !open { continue };
+        for i in 0..o.params.count() {
+            let Param { ty, .. } = rows(&cx.prog.params, o.params)[i];
+            // Declared a borrow, it lends the result nothing.
+            if cx.ty(ty) is Ty::Borrow(_, _) { continue };
+            let (lent, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+            written(cx, cx.types.at(ty, &sig), false, &mut lent, &mut seen);
+            for &t in &lent {
+                let t = cx.types.at(t, at);
+                for &to in out { if may_borrow_lent(cx, to, t) { return Some((to, t)) } }
+            }
+        }
+    };
+    None
+}

@@ -11,7 +11,8 @@ use ast::{Mutability};
 use check::cx::{Cx, Judged, Local, LocalId, Self_, Source};
 use check::decl::{Param};
 use check::feet;
-use check::feet::{Did};
+use check::conform;
+use check::feet::{Did, Within};
 use check::deferred;
 use check::drawn;
 use check::drawn::{Drawn};
@@ -23,7 +24,7 @@ use check::handing;
 use check::into;
 use check::into::{Pointing};
 use check::kind::{parts_of};
-use check::meets::{By, Hold, Meet, Whose};
+use check::meets::{By, Hold, Meet, Whose, clause_of};
 use check::origin;
 use check::origin::{Act, Callee, Covers, InstId, Loan, NONE, NodeId, Row, ValId};
 use check::path::{ANY_FIELD, Place, SELF, Step, is_inline};
@@ -41,6 +42,8 @@ use check::served::{Serving};
 use check::say_bound::{because};
 use check::supply;
 use check::supply::{Need};
+use check::say_escape;
+use check::say_escape::{Left};
 use check::say_loan;
 use check::shape;
 use check::shape::{Leaving};
@@ -257,7 +260,8 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
     cx.askings.truncate(askings);
     cx.loans.insert(cx.here.row, j);
     let news = false;
-    if let Some(f) = f {
+    // One that is handed nothing to write through does nothing by it.
+    if let Some(f) = f.filter(|_| writes) {
         let (writes, shapes) = (r.u.wrote.clone(), r.u.reshaped.clone());
         // Unsafe code may have made a borrow that nothing here follows.
         let vouches = all.written(cx.here.row).iter().any(|a| a.did is row::Did::Vouches);
@@ -268,9 +272,29 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
             if !vouches && into::is_plain(cx, t) { plain.push(number(param_at(cx, l))) }
         };
         let gains = r.u.gained.clone();
+        if vouches { gains.push((feet::UNSEEN, feet::UNSEEN)) };
         let (puts, backs) = (r.u.put.clone(), r.u.backed.clone());
         let did = Did { writes, shapes, plain, gains, puts, backs };
         news |= cx.feet.learns(f, did)
+    } else if let Some((h, k)) = clause_of(cx.here.is) {
+        let w = Within { params: Buf::new(), closure: None };
+        for &(p, q) in &r.u.gained {
+            if (p == q || q == feet::EACH) && !w.params.contains(&p) { w.params.push(p) }
+        };
+        for i in 0..cx.here.trace.params.len() {
+            let l = cx.here.trace.params[i];
+            if cx.local_of(l).depth != 0 { continue };
+            let t = cx.types.stripped(cx.local_of(l).ty);
+            let p = number(param_at(cx, l));
+            if !conform::is_closure(cx, t) || !w.params.contains(&p) { continue };
+            if let Ty::Named(d, _, _) = cx.ty(t) {
+                w.closure = Some((d, !r.u.gained.contains(&(p, p))))
+            }
+        };
+        if cx.feet.clause_learns(h, k, w) {
+            cx.meets.turns_all();
+            news = true
+        }
     };
     if let Some(w) = meets {
         if r.draws { news |= cx.meets.drawn(cx.here.is) };
@@ -955,6 +979,8 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             let m = r.live(v);
             let holds = r.u.contents(&m);
             holds.difference_with(&r.u.above(&holds));
+            // The mutex's own among them, which what they lend was not taken through.
+            holds.union_with(&held_in(r, &m));
             for x in &m {
                 if r.u.web.what(x).is_owner() {
                     holds.insert(x);
@@ -1878,29 +1904,74 @@ pub fn lands(cx: &mut Cx, r: &mut Run, into: &BitSet<Dep>, t: Option<TyId>, hs: 
 // part of an argument leads to may come to borrow what another does (R-Store clause 18). One stand-in may be
 // both.
 fn stores_within(cx: &mut Cx, r: &mut Run, d: Dep, t: Option<TyId>, hs: &[Held]) with Alloc, Panic {
-    let l = r.u.param_of(d) ?? return;
-    if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return };
-    let i = number(param_at(cx, l));
+    let i = given_by(cx, r, d) ?? return;
     if r.u.gained.contains(&(i, i)) || stray::is_unnamed(cx, r) { return };
-    let own = r.dep(slot(l));
+    let own = if let Some(l) = r.u.param_of(d) && l != SELF {
+        // This code tells no parts of a type parameter's value.
+        if cx.ty(cx.local_of(l).ty) is Ty::Param(_) { return };
+        r.dep(slot(l))
+    } else {
+        r.dep(What::Own)
+    };
     for h in hs {
         if h.end != LIVE || !r.u.may_hold(cx, t, h.of) { continue };
+        // What another parameter brought is that one's, though it may have gained of this one's.
+        if given_by(cx, r, h.of).is_some_and(|j| j != i) { continue };
         let of = r.u.reach(&only(h.of));
         if let Some(o) = r.u.loan(h.of) {
+            if o.at.base.iter().any(|b| given_by(cx, r, b).is_some_and(|j| j != i)) { continue };
             of.union_with(&o.at.base);
         };
-        if of.iter().any(|x| x == own || r.u.param_of(x) == Some(l)) {
+        if of.iter().any(|x| x == own || given_by(cx, r, x) == Some(i)) {
             return r.u.gained.push((i, i))
         }
     }
 }
 
+// What the storage among `of` holds itself.
+fn held_in(r: &Run, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+    let out: BitSet<Dep> = BitSet::new();
+    for d in of {
+        if r.u.is_storage(d) {
+            out.union_with(&r.u.live(d));
+        }
+    };
+    out
+}
+
 // What storage `d` holds may be stored there by a callee: the same is said of the parameter that it came by.
 pub fn is_within(cx: &Cx, r: &mut Run, d: Dep) with Alloc, Panic {
+    let i = given_by(cx, r, d) ?? return;
+    says(cx, r, (i, i))
+}
+
+// The same of drop glue, whose caller sees no call: what it stores in what its value leads to is told there
+// (clause 19).
+pub fn is_past(cx: &Cx, r: &mut Run, d: Dep) with Alloc, Panic {
+    if !(cx.here.self_ is Self_::Dropped(_)) { return };
+    if given_by(cx, r, d) == Some(feet::FIELDS) { r.strays.flees(cx, r.row) }
+}
+
+// The same where that is in a value of a type parameter: a closure's body says it of each capture by itself.
+pub fn is_within_each(cx: &mut Cx, r: &mut Run, d: Dep) with Alloc, Panic {
+    let i = given_by(cx, r, d) ?? return;
+    if clause_of(cx.here.is).is_none() || i == feet::FIELDS { return is_within(cx, r, d) };
     let l = r.u.param_of(d) ?? return;
-    if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return };
-    let i = number(param_at(cx, l));
-    if !r.u.gained.contains(&(i, i)) && !stray::is_unnamed(cx, r) { r.u.gained.push((i, i)) }
+    let t = cx.types.stripped(cx.local_of(l).ty);
+    if conform::is_closure(cx, t) { says(cx, r, (i, feet::EACH)) } else { is_within(cx, r, d) }
+}
+
+// The parameter of the unit's that storage `d` came by, `FIELDS` for what `self` holds.
+fn given_by(cx: &Cx, r: &Run, d: Dep) -> Option<u32> with Panic {
+    if r.u.web.what(d) is What::Fields { return Some(feet::FIELDS) };
+    let l = r.u.param_of(d)?;
+    if l == SELF { return Some(feet::FIELDS) };
+    if !cx.here.trace.params.contains(&l) || cx.local_of(l).depth != 0 { return None };
+    Some(number(param_at(cx, l)))
+}
+
+fn says(cx: &Cx, r: &mut Run, g: (u32, u32)) with Alloc, Panic {
+    if !r.u.gained.contains(&g) && !stray::is_unnamed(cx, r) { r.u.gained.push(g) }
 }
 
 // The scope of `ls` ends: what they held is over, and what borrows them borrows nothing.
@@ -1942,12 +2013,15 @@ fn leaves(cx: &mut Cx, r: &mut Run, ls: Span<LocalId>, at: End) with Checking {
 // block does, and with it what was taken through its `&mut`s (W-ClosureBorrow clause 9). What it holds
 // by then the mutex does.
 fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, line: u32) with
-    Alloc,
-    Panic,
+    Checking,
 {
     let lent = r.dep(What::Payload(l.0));
-    // What was taken through its `&mut`s ends with it.
-    let within = r.u.exclusive(&r.u.live(lent));
+    // What was taken through its `&mut`s ends with it: what the mutex holds beside it is another's.
+    let of_payload = into::referent(cx, cx.here.trace.val(of.mutex).0);
+    let within = match of_payload.map(|t| cx.ty(t)) {
+        Some(Ty::Mutex(u)) if !cx.has_mut(u) => BitSet::new(),
+        _ => r.u.exclusive(&r.u.live(lent)),
+    };
     let over = only(lent);
     for d in &r.u.web.held_loans(&r.u.now) {
         if meets(&r.u.above(&only(d)), &within) {
@@ -1955,6 +2029,7 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
         }
     };
     over.difference_with(&within);
+    kept_past(cx, r, l, &over, line);
     let gained = r.u.of(lent);
     gained.retain(|h| !over.contains(h.of));
     r.u.web.clears(&mut r.u.now, lent);
@@ -1964,10 +2039,10 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
     let t = into::referent(cx, cx.here.trace.val(of.mutex).0) ?? return;
     let into: BitSet<Dep> = BitSet::new();
     for d in &m {
-        let s = r.u.stood(cx, d) ?? continue;
-        if r.u.is_storage(d) && nodes::may_lie(cx, t, s) {
-            into.insert(d);
-        }
+        if !r.u.is_storage(d) || !r.u.stood(cx, d).is_none_or(|s| nodes::may_lie(cx, t, s)) {
+            continue
+        };
+        into.insert(d);
     };
     if !gained.is_empty() {
         into.union_with(&past_handle(cx, r, of.mutex));
@@ -1975,9 +2050,37 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
     lands(cx, r, &into, None, &gained)
 }
 
+// Judges what the storage around the callback whose parameter is `l` holds of the loans `over`, taken there
+// through the `&mut`s of the payload, which end with the lock that ends on `line`: no type tells what a call
+// answered from a borrow of the payload.
+fn kept_past(cx: &mut Cx, r: &mut Run, l: LocalId, over: &BitSet<Dep>, line: u32) with Checking {
+    if over.is_empty() { return };
+    let rs = &cx.here.trace.rows;
+    let from = (0..usize::from(r.row)).iter().rfind(|i| {
+        if let Act::Locks(x, _) = rs[*i].act { x == l } else { false }
+    }) ?? return;
+    let found: Buf<Left> = Buf::new();
+    for &d in &r.u.web.holders(&r.u.now) {
+        let What::Slot(h) = r.u.web.what(d) else { continue };
+        if l.0 <= h { continue };
+        for x in &r.u.live(d) {
+            if !over.contains(x) { continue };
+            let row = usize::from((r.u.loan(x) ?? continue).row);
+            if row < from { continue };
+            let line = cx.here.trace.rows[row].line;
+            let (by, of) = (nodes::Node::Local(LocalId(h)), nodes::Node::Behind(l));
+            found.push(Left { by, of, line, task: None })
+        }
+    };
+    let at = usize::from(r.row);
+    for &x in &found {
+        tells(Rule::Escape, x.line, || say_escape::left(cx, x, &found, Some(at), line))
+    }
+}
+
 // The locals that lead to what lies past the handles of `v`, a borrow: those of its region, the region's
 // owner among them, since no name says which node of it is meant.
-fn past_handle(cx: &mut Cx, r: &mut Run, v: ValId) -> BitSet<Dep> with Alloc, Panic {
+pub fn past_handle(cx: &mut Cx, r: &mut Run, v: ValId) -> BitSet<Dep> with Alloc, Panic {
     let homes: Buf<Region> = Buf::new();
     for &h in &origin::handles_of(cx, v) {
         if let Ref(home, _) | Gen(home, _) = cx.ty(h) { homes.push(home) }

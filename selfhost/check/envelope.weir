@@ -34,6 +34,7 @@ use check::say_supply::{Breaks, Broken, Site};
 use check::supply::{Need, What, passed_as, passed_through};
 use elab::name::{Name};
 use table::{rows};
+use check::told::{Tells, Words};
 
 const BOTH: Edges = Edges { a: true, s: true };
 const NONE: Edges = Edges { a: false, s: false };
@@ -187,6 +188,14 @@ pub struct Envelope: forget copy {
     // Whether some point runs it under a lock, and in a task.
     pub locked: Bool,
     pub tasked: Bool,
+}
+
+impl Tells for Envelope {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        // The unit is the one it is told of.
+        let Envelope { unit: _, at, takes, locked, tasked } = self;
+        (at, takes, (locked, tasked)).tells(cx)
+    }
 }
 
 // Judges every unit; what the closures given need of the capabilities their units were given.
@@ -417,11 +426,24 @@ fn faults(cx: &Cx, f: &Follow, out: &mut Buf<Point>, unless: &mut Buf<Unless>) w
                 if f.abort_in_finally(cx, b.unit, w).is_some() {
                     out.push(Point { of, by, line: a.line })
                 };
-                for &(by, op) in &f.finally_asks(cx, b.unit, w) {
-                    unless.push(Unless { of, by, op })
-                }
+                let asks = f.finally_asks(cx, b.unit, w);
+                if !asks.is_empty() && is_apart(cx, f, b.unit) {
+                    out.push(Point { of, by, line: a.line });
+                    continue
+                };
+                for &(by, op) in &asks { unless.push(Unless { of, by, op }) }
             }
         }
+    }
+}
+
+// Whether what supplies unit `u` its callbacks knows no more of it than what it says of them: a `pub`
+// function's callers, and whoever performs the op that a clause is for.
+fn is_apart(cx: &Cx, f: &Follow, u: usize) -> Bool with Panic {
+    match f.units[u].is {
+        Unit_::Fn(g) => cx.prog.fun(g).public,
+        Unit_::Clause(_, _) => true,
+        _ => false,
     }
 }
 
@@ -457,6 +479,7 @@ fn clause(cx: &Cx, f: &Follow, u: usize, all: &Envelopes) with Checking {
         // Nothing here sees which executor a task of the callback's would reach.
         let takes = if had.tasked { NONE } else { had.takes };
         if !is_in(may, takes) {
+            let takes = Edges { a: takes.a && may.a, s: takes.s && may.s };
             tells(Rule::Envelope, line, || say_envelope::clause(cx, op.name, p, takes, may))
         }
     }

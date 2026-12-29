@@ -39,6 +39,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use table::{List, Span, count, put, rows};
+use check::told::{DeriveTells, Tells, Words};
 
 pub enum Unit_: forget copy {
     Fn(FnId),
@@ -95,6 +96,24 @@ impl Renumber for By {
     fn renumber(&mut self, to: To) with Panic {
         fields(self, to);
         if let By::Closure(k) = self { *k += count(to.at.owned) }
+    }
+}
+
+impl Tells for By {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        let (what, n) = match *self {
+            Param(i) => (b"param ", i),
+            Own => (b"own", 0u32),
+            Installed(h, c, outside) => return (h, c, outside).tells(cx),
+            Canonical(e) => return e.tells(cx),
+            // The node is one of the whole program's, and the local says which.
+            Token(_, l) => (b"token ", l.0),
+            Frees(l) => (b"free ", l.0),
+            Closure(k) => (b"closure ", cx.row.owned[k].code.0),
+            Other => (b"other", 0),
+        };
+        word(what);
+        n.tells(cx)
     }
 }
 
@@ -268,6 +287,9 @@ pub enum Did: forget copy {
     Exits(usize),
     // Ends the `with` of a handler with a `finally`, given these capabilities.
     Leaves(HandlerId, Span<By>),
+    // The clauses of handler `.0`, which act `.2` installed as `.1`, go on past their `resume`s, if they do
+    // more there (Cx::lingers).
+    Drives(HandlerId, CapId, usize),
     // Calls callback parameter `.0`, or a box, given these capabilities.
     Supplies(Option<LocalId>, Span<By>, Option<FnTyId>),
     // Calls a closure of the unit's by its name, `.4`, given these; what it captured depends on `.2`.
@@ -312,6 +334,7 @@ impl Renumber for Did {
         fields(self, to);
         match self {
             Did::Exits(from) => *from += to.at.acts,
+            Did::Drives(_, _, at) => *at += to.at.acts,
             Did::Fits(_, _, _, own, _) => *own += count(to.at.owned),
             _ => (),
         }
@@ -910,6 +933,12 @@ pub struct Noted: forget copy {
 
 // What `e` is as code, its literal numbered `own`.
 fn code(cx: &mut Cx, e: &Expr, own: CodeId) -> Given_ with Alloc, Panic {
+    let line = line_of(cx, e);
+    code_from(cx, e, own, line)
+}
+
+// The same of one in what starts at `line`, where one that starts there too says no line of its own.
+fn code_from(cx: &mut Cx, e: &Expr, own: CodeId, line: u32) -> Given_ with Alloc, Panic {
     match bare(e) {
         Expr::Closure(_) => Given_::Literal(own),
         Expr::Var(n) => {
@@ -921,13 +950,14 @@ fn code(cx: &mut Cx, e: &Expr, own: CodeId) -> Given_ with Alloc, Panic {
         _ => {
             // A callback is passed on by its name alone.
             let e = within(e) ?? return Given_::None;
+            let line = if let Expr::At(l, _) = e { *l } else { line };
             if let (Expr::Closure(_), Some(c)) = (bare(e), cx.row.code_written(
                 cx.row.unit(),
-                line_of(cx, e),
+                line,
             )) {
                 return Given_::Literal(c)
             };
-            if let Given_::Literal(c) = code(cx, e, own) {
+            if let Given_::Literal(c) = code_from(cx, e, own, line) {
                 Given_::Literal(c)
             } else {
                 Given_::None
@@ -1402,6 +1432,13 @@ pub fn leaves(cx: &mut Cx, h: HandlerId, cs: &Buf<CapArg>) with Alloc, Panic {
     over(cx, h, caps)
 }
 
+// Notes that the body ends of the `with` that act `at` installs, whose clauses go on past it.
+pub fn drives(cx: &mut Cx, at: usize) with Alloc, Panic {
+    let Did::Install(h, c, _) = cx.row.act(at).did else { return };
+    let line = cx.at;
+    cx.row.note(Did::Drives(h, c, at), line)
+}
+
 // Notes the same of a `with` that was given `caps`.
 pub fn over(cx: &mut Cx, h: HandlerId, caps: Span<By>) with Alloc, Panic {
     let line = cx.at;
@@ -1495,6 +1532,18 @@ pub struct Reach: forget copy {
     pub of: Option<u32>,
     pub op: Name,
 }
+
+// What `Follow` has of one unit that those which run it read. The ops it performs, the parameters it gives
+// built-ins and those whose backings it enters are not here: its entry says each of them, as std's do of
+// functions whose code no check of a program goes over.
+pub struct Runs {
+    endless: Bool,
+    pins: Bool,
+    clasps: Bool,
+    clasped: Buf<u32>,
+}
+
+impl Tells for Runs = DeriveTells;
 
 // The units followed.
 pub struct Follow {
@@ -1600,6 +1649,9 @@ fn is_foreign(cx: &Cx, a: Act) -> Bool with Panic {
     if let Did::Call(f, _) = a.did { cx.prog.fun(f).foreign.is_some() } else { false }
 }
 
+// No capability: the code asked of is a clause's own past its `resume`, whose handler that may install.
+const UNDRIVEN: CapId = CapId(0xFFFF_FFFF);
+
 impl Follow {
     pub fn new(cx: &mut Cx) -> Follow with Alloc, Panic {
         cx.row.settle();
@@ -1697,7 +1749,7 @@ impl Follow {
         f.callers = f.callers(cx);
         f.reaches(cx);
         f.entering(cx);
-        let named = Glued::new(cx);
+        let named = Glued::new(cx, &f);
         let runs = edges(cx, &f);
         f.ends_by_type(cx, &named, &mut runs);
         f.recurs = cycles(&runs);
@@ -1875,7 +1927,8 @@ impl Follow {
                         && !k.generic)
                 },
                 Did::Install(h, _, _) => (self.state_uses(cx, h, i, false), Role::Alloc, true),
-                Did::Answers(h, _) => (self.uses_field(h, ANSWER), Role::Free, true),
+                Did::Answers(h, _) => (self.uses_field(h, ANSWER)
+                    || self.ends_answer(cx, h), Role::Free, true),
                 _ => (false, Role::Alloc, false),
             };
             if enters { out.push(Entry { on, role, held, seen }) };
@@ -1928,12 +1981,16 @@ impl Follow {
         false
     }
 
-    // Whether a clause of `h` ends the value of its `with`'s body.
+    // Whether a clause of `h` ends the value of its `with`'s body, or drops it, which releases an owner.
     fn ends_answer(&self, cx: &Cx, h: HandlerId) -> Bool with Panic {
         let s = self.units_of(h);
         for v in usize::from(s.at)..usize::from(s.at + s.len) {
             for &a in self.acts(v) {
-                if let Did::Ends(t, _) = a.did && cx.ty(t) is Ty::Answer { return true }
+                match a.did {
+                    Did::Ends(t, _) => if cx.ty(t) is Ty::Answer { return true },
+                    Did::Forgets => return true,
+                    _ => (),
+                }
             }
         };
         false
@@ -2177,6 +2234,17 @@ impl Follow {
     }
 
     // Whether unit `u` may never end, whatever it is given.
+    pub fn told_of(&self, u: usize) -> Runs with Alloc, Panic {
+        let clasped: Buf<u32> = Buf::new();
+        for &(v, i) in &self.clasped { if v == u { clasped.push(i) } };
+        Runs {
+            endless: self.endless[u],
+            pins: self.pins.contains(u),
+            clasps: self.clasps.contains(u),
+            clasped,
+        }
+    }
+
     pub fn diverges_at(&self, u: usize) -> Bool with Panic {
         self.endless[u]
     }
@@ -2598,6 +2666,14 @@ impl Follow {
         self.aborts_but(cx, u, (from, to), None)
     }
 
+    // The same but for what clauses take past their `resume`s, which is asked with this.
+    pub fn aborts_undriven(&self, cx: &Cx, u: usize, from: usize, to: usize) -> Aborts with
+        Alloc,
+        Panic,
+    {
+        self.aborts_but(cx, u, (from, to), Some(UNDRIVEN))
+    }
+
     // The same of the body of the `with` that installs `c`, by itself: what the clauses of `c` take is
     // theirs, and a task's edges are its executor's.
     pub fn aborts_in(&self, cx: &Cx, u: usize, body: (usize, usize), c: CapId) -> Aborts with
@@ -2612,8 +2688,11 @@ impl Follow {
         Panic,
     {
         let out = Aborts::new();
+        // What is asked up to the act after one that comes last in the unit is of no other's.
+        let at = (at.0, at.1.min(self.places(u).1));
+        if at.1 <= at.0 { return out };
         let tasks: Buf<CodeId> = Buf::new();
-        if but.is_some() {
+        if but.is_some() && but != Some(UNDRIVEN) {
             for a in &self.did[at.0..at.1] {
                 if let Did::Task(c, _, _, _) = a.did { tasks.push(c) }
             }
@@ -2838,6 +2917,32 @@ impl Follow {
                 for r in &self.open[self.finally_of(h) ?? return] {
                     let i = usize::from(r.of ?? continue);
                     if i < caps.len() { self.goes(cx, u, caps[i], r.op, out) }
+                };
+                return
+            },
+            Did::Drives(h, c, at) => {
+                if but == Some(UNDRIVEN) || !cx.lingers.contains(&h) { return };
+                let had: Buf<Name> = Buf::new();
+                // Where such an abort comes is told of the `with` itself.
+                let given = if let Did::Install(_, _, bs) = self.did[at].did { bs } else { return };
+                let unborne: Buf<(By, Name)> = Buf::new();
+                for &(i, op) in &edge::unborne(cx, self, h) {
+                    if i < given.len { unborne.push((rows(&cx.row.by, given)[i], op)) }
+                };
+                for &b in &self.did[at + 1..self.places(u).1] {
+                    if let Did::Drives(_, d, _) = b.did && d == c { break };
+                    for &(by, op) in &self.entered(cx, u, b) {
+                        let By::Installed(_, d, _) = by else { continue };
+                        if d != c || had.contains(&op) { continue };
+                        had.push(op);
+                        let v = self.clause_of(cx, h, op) ?? continue;
+                        if !self.runs_past(cx, v) { continue };
+                        let runs = Act { did: Did::Perform(by, op, Down::No), ..a };
+                        for &(b, op) in &self.unshielded(cx, u, runs) {
+                            if unborne.iter().any(|x| is_one(x.0, b) && x.1 == op) { continue };
+                            self.goes(cx, u, b, op, out)
+                        }
+                    }
                 };
                 return
             },
@@ -3145,13 +3250,21 @@ impl Follow {
     }
 
     fn wait_of(&self, cx: &Cx, u: usize, b: By) -> Option<Name> with Panic {
+        self.op_of(cx, u, b, |k| k is Kind::Linear | Kind::Once)
+    }
+
+    // Whether an op of `b` that may suspend may drop what it suspends.
+    pub fn may_drop(&self, cx: &Cx, u: usize, b: By) -> Bool with Panic {
+        self.op_of(cx, u, b, |k| k is Kind::Once).is_some()
+    }
+
+    // The first op of `b`, as unit `u` has it, whose kind is one that `is` says.
+    fn op_of(&self, cx: &Cx, u: usize, b: By, is: fn(Kind) -> Bool) -> Option<Name> with Panic {
         let e = self.effect_of(cx, u, b)?;
         let caps = self.caps_of(cx, u);
         for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
             for o in rows(&cx.prog.ops, cx.prog.effect(i).ops) {
-                if self.kind_of(cx, caps, b, o.name) is Some(Kind::Linear | Kind::Once) {
-                    return Some(o.name)
-                }
+                if self.kind_of(cx, caps, b, o.name).is_some_and(|k| is(k)) { return Some(o.name) }
             }
         };
         None

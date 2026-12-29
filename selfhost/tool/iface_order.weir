@@ -9,6 +9,7 @@ use std::cmp::{DeriveEq, Eq};
 use std::debug::{Debug, DeriveDebug};
 use std::string::{String};
 use std::test::{assert_eq};
+use check::entry::{EVERYTHING, HOLDS_BORROW, NOTHING, STORES_IN};
 use tool::iface_text::{is_word};
 
 pub enum Order: forget copy {
@@ -37,6 +38,7 @@ pub struct Signature {
 
 struct Param {
     name: Buf<u8>,
+    borrowed: Bool,
     // The capabilities its type takes, of a callback.
     caps: Option<Buf<Buf<u8>>>,
 }
@@ -66,6 +68,8 @@ struct Claims {
     // The `bound` lines, which the signature decides but for whether a `Panic` must halt.
     bounds: Buf<Buf<u8>>,
     halts: Buf<Buf<u8>>,
+    // Whether a line says what the result holds a borrow of.
+    says_held: Bool,
 }
 
 const HALTS: &[u8] = b" { panic: terminal }";
@@ -97,7 +101,8 @@ impl Signature {
         if !rest.starts_with(b"(") { return out };
         for p in &items(rest) {
             let (name, ty) = p.split_once_str(b": ") ?? continue;
-            out.params.push(Param { name: Buf::from_slice(name), caps: callback(ty) })
+            let borrowed = ty.starts_with(b"&");
+            out.params.push(Param { name: Buf::from_slice(name), borrowed, caps: callback(ty) })
         };
         out
     }
@@ -210,7 +215,7 @@ fn callback(ty: &[u8]) -> Option<Buf<Buf<u8>>> with Alloc {
 
 impl Claims {
     fn new() -> Claims with Alloc {
-        Claims { all: Buf::new(), bounds: Buf::new(), halts: Buf::new() }
+        Claims { all: Buf::new(), bounds: Buf::new(), halts: Buf::new(), says_held: false }
     }
 
     fn add(&mut self, on: String, what: &[u8], by: Covered) with Alloc {
@@ -268,6 +273,25 @@ impl Claims {
             let (p, foot) = r.split_once_str(b": ") ?? return Err(no_line(l));
             of.param(p)?;
             return self.footprint(p, foot)
+        };
+        if let Some(r) = l.strip_prefix(STORES_IN) {
+            let (p, from) = r.split_once_str(b": ") ?? return Err(no_line(l));
+            of.param(p)?;
+            let on = String::from_fmt(f"{STORES_IN}{p}");
+            if from == EVERYTHING {
+                self.add(on, b"", Covered::ByPrefix)
+            } else {
+                of.params_in(from)?;
+                for x in from.split_str(b", ") { self.add(on.clone(), x, Covered::ByPrefix) }
+            };
+            return Ok(())
+        };
+        if let Some(r) = l.strip_prefix(HOLDS_BORROW) {
+            self.says_held = true;
+            if r == NOTHING { return Ok(()) };
+            of.params_in(r)?;
+            self.each(HOLDS_BORROW, r);
+            return Ok(())
         };
         if let Some(r) = l.strip_prefix(b"holds ") {
             let (p, f) = r.split_once_str(b" across a migration: ") ?? return Err(no_line(l));
@@ -595,6 +619,10 @@ fn read(of: &Signature, lines: &[&[u8]]) -> Result<Claims, Unread> with Alloc {
         };
         return Err(Unread { line: lines.len(), why })
     };
+    // With no line, of every parameter that is a borrow.
+    if !out.says_held {
+        for p in &of.params { if p.borrowed { out.each(HOLDS_BORROW, shown(&p.name)) } }
+    };
     Ok(out)
 }
 
@@ -653,6 +681,12 @@ fn orders() with Alloc, Panic {
             b"loan of Alloc across the backing of self",
             b"loan of Alloc (exclusive) across the backing of self",
         ),
+        Order::Narrower,
+    );
+    assert_eq(check(b"stores in self: self", b"stores in self: everything"), Order::Narrower);
+    assert_eq(check(b"stores in self: self, g", b"stores in self: self"), Order::Wider);
+    assert_eq(
+        check(b"result holds a borrow of nothing", b"writes through self: everything"),
         Order::Narrower,
     );
     let halts: &[u8] = b"bound Panic: Panic { panic: terminal } any";

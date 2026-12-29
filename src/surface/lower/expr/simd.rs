@@ -58,7 +58,7 @@ impl BodyLowerer<'_> {
     /// `v.max(w)` and `v.min(w)` on integer vectors, `[v, w]` the operands and `op` the comparison
     /// (`lane_pick`): `simd_select(simd_gt(v, w), v, w)`, each operand evaluated once, in order.
     /// Both backends make it the target's own instruction where it has one (systems.md §18.2).
-    /// Any other number of operands is told as the float built-in's is.
+    /// A type argument is told as the float built-in's is.
     pub(super) fn lower_lane_pick(
         &mut self,
         op: SimdOp,

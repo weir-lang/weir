@@ -16,6 +16,7 @@ use check::types::{ERROR, Ty, TyId};
 use check::web::{Dep, End, Held, How, LIVE, Path, Web, What, slot};
 use elab::name::{Name};
 use table::{rows};
+use check::told::{DeriveTells, Tells};
 
 // A step below the storage a loan is of. A `Box` adds none.
 pub enum At: forget copy {
@@ -29,6 +30,7 @@ pub enum At: forget copy {
 }
 
 impl Eq for At = DeriveEq;
+impl Tells for At = DeriveTells;
 
 // How many steps a footprint tells of a place (R-Footprint clause 1), and how many places of one
 // parameter: past either it says that more is written.
@@ -930,7 +932,14 @@ impl Lending {
             }
         };
         let also = self.elsewhere(cx, origins, from, &mine, written);
-        if let Some(d) = self.direct(&mine) {
+        // Of several pointers in storage that was received, a loan stored there says where one leads.
+        let several = false;
+        for d in from {
+            if !self.is_received(cx, d) { continue };
+            let u = self.stood(cx, d) ?? continue;
+            several = several || into::holds_several(cx, u, t)
+        };
+        if !several && let Some(d) = self.direct(&mine) {
             let at = self.loan(d).expect("one of its loans").at.clone();
             let rest = storage.clone();
             rest.difference_with(&at.base);
@@ -966,7 +975,7 @@ impl Lending {
         // What one of them lends itself is written with the place.
         s.behind.difference_with(&there);
         // No loan says where in the rest it is.
-        if !all.is_empty() && !s.base.is_subset(&all) {
+        if !all.is_empty() && (several || !s.base.is_subset(&all)) {
             s.path.clear();
             s.path.push(At::Any)
         };
@@ -1223,6 +1232,31 @@ impl Lending {
             }
         };
         out
+    }
+
+    // The same for code that `base` is handed to, which writes the elements that an `&mut` there is of: the
+    // storage they lie in with it (R-Store clause 19).
+    pub fn behind_handed(&mut self, cx: &mut Cx, base: &BitSet<Dep>) -> BitSet<Dep> with
+        Alloc,
+        Panic,
+    {
+        let from = base.clone();
+        loop {
+            let there = self.behind(cx, &from);
+            there.union_with(&from);
+            let more = false;
+            for d in &there {
+                for x in &self.pointed_by(&self.live(d)) {
+                    let l = self.loan(x) ?? continue;
+                    if !l.excl || l.at.part.is_none() { continue };
+                    for b in &l.at.base { more |= !there.contains(b) && from.insert(b) }
+                }
+            };
+            if !more {
+                there.difference_with(base);
+                return there
+            }
+        }
     }
 
     // What a copy of the value at `s` reborrows: where the `&mut`s held there lead, a local only as one
@@ -1529,6 +1563,8 @@ impl Lending {
         for (d, holds) in &self.payloads {
             if !meets(&l.at.base, holds) { continue };
             let lent = self.live(*d);
+            // One that the payload holds is of what that borrows, not of the mutex.
+            if lent.contains(l.dep) { continue };
             left.remove(*d);
             left.difference_with(&lent);
             left.difference_with(&self.above(&lent))

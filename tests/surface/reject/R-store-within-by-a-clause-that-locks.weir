@@ -1,0 +1,38 @@
+// surface-only R-store-within-by-a-clause-that-locks ❌ R-Loan: an op's clause stores one part of a struct it is handed in the mutex that another part leads to (R-Store clauses 14, 18, decision 16999)
+//~ ERROR R-Loan @22
+//~ ERROR R-Loan @32
+//~ UNCHECKED violation object-liveness
+struct P {
+    m: &Mutex<Option<&Int>>,
+    v: &Int,
+}
+
+fn set(m: &Mutex<Option<&Int>>, v: &Int) with Lock {
+    m.with_lock(|o| {
+        *o = Some(v);
+    })
+}
+
+effect E {
+    fn put(p: P);
+}
+
+handler H for E with Lock {
+    fn put(p: P) {
+        set(p.m, p.v)
+    }
+}
+
+fn main() -> Int with Alloc, Lock {
+    let z = 0;
+    let x = Box::new(1);
+    let m: Mutex<Option<&Int>> = mutex(Some(&z));
+    with H { put(P { m: &m, v: &*x }) };
+    x = Box::new(9);
+    m.with_lock(
+        |o| match *o {
+            Some(r) => *r,
+            None => 0,
+        },
+    )
+}

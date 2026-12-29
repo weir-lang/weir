@@ -1,0 +1,241 @@
+// What the judgement of one unit tells that of another, as text: what a check of a program is made of
+// that is kept of a module knows by it whether another may judge otherwise (tool::edited).
+//
+// The text says each part of a value by its name, and never by a number of the checker's, so that it is
+// the same in any check of the same code. A derived `Tells` says every field: one that a type gets later
+// is in the text, or its type has no `Tells` and nothing compiles.
+use std::buf::{Buf};
+use std::string::{append_fmt};
+use ast::{Edges, Kind};
+use check::cx::{CapId, Cx, LocalId};
+use check::decl::{Admits, AdmitsId, FnId, HandlerId};
+use check::header::{admitted};
+use check::nature::{Nature};
+use check::show;
+use check::types::{DataId, EffectId, ParamId, Region, TyId};
+use elab::name::{Name};
+
+// Whoever writes it.
+pub effect Words {
+    fn word(text: &[u8]);
+    fn number(n: u64);
+    fallible fn ty(t: TyId);
+    fallible fn region(r: Region);
+    fallible fn limit(l: Admits);
+    // A set: each of its members is after a `member`, and they are written in one order.
+    fallible fn opens();
+    fallible fn member();
+    fallible fn closes();
+}
+
+pub trait Tells {
+    fn tells(&self, cx: &Cx) with Words, Panic;
+}
+
+impl DeriveTells<T: reflect(Tells)> Tells for T {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        comptime match self { [v](a) => {
+            word(v.name.as_bytes());
+            word(b"(");
+            comptime for f in v.fields() {
+                a.[f].tells(cx);
+                word(b",")
+            };
+            word(b")")
+        }, }
+    }
+}
+
+// Appends what `x` tells to `out`.
+pub fn text<T: Tells>(cx: &Cx, x: &T, out: &mut Buf<u8>) with Alloc {alloc: tail}, Panic {
+    with Text(cx, out, Buf::new());
+    x.tells(cx)
+}
+
+// `open`: of each set being written, where each of its members starts.
+handler Text(cx: &Cx, out: &mut Buf<u8>, mut open: Buf<Buf<usize>>) for Words with
+    Alloc {alloc: tail},
+    Panic,
+{
+    fn word(text) {
+        self.out.extend_from_slice(text)
+    }
+    fn number(n) {
+        append_fmt(self.out, &n)
+    }
+    fallible fn ty(t) {
+        self.out.extend_from_slice(show::ty(self.cx, t).as_bytes())
+    }
+    fallible fn region(r) {
+        self.out.extend_from_slice(show::region(self.cx, r).as_bytes())
+    }
+    fallible fn limit(l) {
+        let text: Buf<u8> = Buf::new();
+        admitted(self.cx, l, &mut text);
+        self.out.extend_from_slice(&text)
+    }
+    fallible fn opens() {
+        self.out.push(b'[');
+        self.open.push(Buf::new())
+    }
+    fallible fn member() {
+        let at = self.out.len();
+        if let Some(s) = self.open.last_mut() { s.push(at) }
+    }
+    fallible fn closes() {
+        let starts = self.open.pop() ?? return;
+        let from = starts.first().copied() ?? self.out.len();
+        let all: Buf<Buf<u8>> = Buf::with_capacity(starts.len());
+        for &at in &starts, k in 1usize.. {
+            let to = starts.as_slice().get(k).copied() ?? self.out.len();
+            all.push(Buf::from_slice(&self.out[at..to]))
+        };
+        all.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+        all.dedup();
+        self.out.truncate(from);
+        for x in &all {
+            self.out.extend_from_slice(x);
+            self.out.push(b';')
+        };
+        self.out.push(b']')
+    }
+}
+
+impl Tells for Bool {
+    fn tells(&self, _cx: &Cx) with Words {
+        word(if *self { b"y" } else { b"n" })
+    }
+}
+
+impl Tells for u32 {
+    fn tells(&self, _cx: &Cx) with Words {
+        number(u64::from(*self))
+    }
+}
+
+impl Tells for u64 {
+    fn tells(&self, _cx: &Cx) with Words {
+        number(*self)
+    }
+}
+
+impl Tells for Name {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        word(cx.names.text(*self))
+    }
+}
+
+impl Tells for TyId {
+    fn tells(&self, _cx: &Cx) with Words {
+        ty(*self)
+    }
+}
+
+impl Tells for Region {
+    fn tells(&self, _cx: &Cx) with Words {
+        region(*self)
+    }
+}
+
+impl Tells for ParamId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.tparam(*self).name.tells(cx)
+    }
+}
+
+impl Tells for FnId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.fun(*self).name.tells(cx)
+    }
+}
+
+impl Tells for HandlerId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.handler(*self).name.tells(cx)
+    }
+}
+
+impl Tells for DataId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.data(*self).name.tells(cx)
+    }
+}
+
+impl Tells for EffectId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.effect(*self).name.tells(cx)
+    }
+}
+
+impl Tells for AdmitsId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        limit(cx.prog.admitted[self.0])
+    }
+}
+
+// These a unit counts from its own first.
+impl Tells for LocalId {
+    fn tells(&self, _cx: &Cx) with Words {
+        number(u64::from(self.0))
+    }
+}
+
+impl Tells for CapId {
+    fn tells(&self, _cx: &Cx) with Words {
+        number(u64::from(self.0))
+    }
+}
+
+impl Tells for Kind = DeriveTells;
+impl Tells for Edges = DeriveTells;
+impl Tells for Nature = DeriveTells;
+
+impl<T: Tells> Tells for Option<T> {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        if let Some(x) = self { x.tells(cx) } else { word(b"-") }
+    }
+}
+
+// The steps `xs` of a path, whose order says something.
+pub fn steps<T: Tells>(xs: &[T], cx: &Cx) with Words, Panic {
+    for x in xs {
+        word(b"/");
+        x.tells(cx)
+    }
+}
+
+// Any other list is as its members were found, and said as a set.
+impl<T: Tells> Tells for Buf<T> {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        opens();
+        for x in self {
+            member();
+            x.tells(cx)
+        };
+        closes()
+    }
+}
+
+impl<T: Tells> Tells for &T {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        (**self).tells(cx)
+    }
+}
+
+impl<A: Tells, B: Tells> Tells for (A, B) {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        self.0.tells(cx);
+        word(b":");
+        self.1.tells(cx)
+    }
+}
+
+impl<A: Tells, B: Tells, C: Tells> Tells for (A, B, C) {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        self.0.tells(cx);
+        word(b":");
+        self.1.tells(cx);
+        word(b":");
+        self.2.tells(cx)
+    }
+}

@@ -15,9 +15,19 @@ use check::slots;
 use check::types::{ParamId};
 use elab::name::{Name};
 use table::{Span, count, put, rows};
+use check::feet::{assigns};
 
 // The field of a write of elements: none a struct declares, so no fact is of it.
 pub const ELEMENTS: &[u8] = b"[..]";
+
+// How a line says what a parameter's `&mut`s may come to hold: the parameters whose borrows the body may
+// store there, itself where that is of one part of it in another, or `EVERYTHING` handed (R-Store clause 20).
+pub const STORES_IN: &[u8] = b"stores in ";
+pub const EVERYTHING: &[u8] = b"everything";
+// How one names those that a result of a type parameter's type may borrow, or `NOTHING`: with no line, each
+// that is a borrow.
+pub const HOLDS_BORROW: &[u8] = b"result holds a borrow of ";
+pub const NOTHING: &[u8] = b"nothing";
 
 // Files what `lines` publish of `f`, whose signature is read.
 pub fn publish(cx: &mut Cx, f: Fn, lines: &[u8]) -> Fn with Alloc, Panic {
@@ -51,6 +61,8 @@ pub fn publish(cx: &mut Cx, f: Fn, lines: &[u8]) -> Fn with Alloc, Panic {
             for p in l.split_str(b", ") {
                 if let Some(i) = param(cx, f.params, p) && i < 64 { enters |= 1 << i }
             }
+        } else if l.starts_with(STORES_IN) {
+            // Read where a call asks (check::feet).
         } else if let Some(l) = l.strip_prefix(b"stores ") {
             slots::publish(cx, f, l)
         } else if let Some(l) = l.strip_prefix(b"reads regions ") {
@@ -61,6 +73,7 @@ pub fn publish(cx: &mut Cx, f: Fn, lines: &[u8]) -> Fn with Alloc, Panic {
             for t in l.split_str(b", ") { destroys(cx, f.tparams, t) }
         }
     };
+    if let Some(ws) = assigns(cx, lines) { writes = ws };
     let aborts = put(&mut cx.prog.aborts, &aborts);
     let pauses = put(&mut cx.prog.aborts, &pauses);
     let lines = put(&mut cx.prog.texts, lines);

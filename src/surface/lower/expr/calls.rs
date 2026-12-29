@@ -2040,6 +2040,16 @@ impl BodyLowerer<'_> {
         };
         if let Some((target, mut pass)) = self.builtin_method(&lowered.ty, mname) {
             self.check_reduce_name(&base_ty, mname, method.span);
+            if matches!((&base_ty, mname), (ITy::Simd(..), "max" | "min")) && args.len() != 1 {
+                let msg = format!(
+                    "`{mname}` of a vector takes one other vector, lane by lane: `v.{mname}(w)`; one vector's own is `v.reduce_{mname}()`"
+                );
+                self.err(SRule::Type, method.span, msg);
+                for a in args {
+                    let _ = self.lower_expr(a, None);
+                }
+                return self.error_node(span);
+            }
             // `len` reads the field `len` of its receiver: one that is no place (`mk().len()`,
             // `f(&v).len()`, the `&w[1..]` of `w[1..].len()`) is bound first, as
             // `lower_field_base` binds a reference.
@@ -2229,7 +2239,12 @@ impl BodyLowerer<'_> {
                     _ => "smaller",
                 };
                 let rest = match self.trait_resolves(ORD, &self_ty, method.span) {
-                    true => format!("; the {of} of two values is `std::cmp::{mname}(a, b)`"),
+                    true => {
+                        let than = if mname == "max" { '>' } else { '<' };
+                        format!(
+                            "; the {of} of two values is `std::cmp::{mname}(a, b)`, and of a type that is not `forget` `if a {than} b {{ a }} else {{ b }}`"
+                        )
+                    }
                     false => {
                         format!(", and no `Ord`, by which `std::cmp::{mname}(a, b)` would pick one")
                     }

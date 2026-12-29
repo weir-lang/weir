@@ -1671,7 +1671,12 @@ impl<'p> Checker<'p> {
     pub(super) fn op_subst(&self, effect: &str, args: &[Ty], op: &str) -> Option<OpDecl> {
         let e = self.idx.effect_decl(effect)?;
         let decl = self.idx.op(effect, op)?;
-        let sub = subst_for(&e.tparams, args);
+        // An origin names a parameter of the signature it is written in, not of this op: what
+        // an instance's argument brings of one (`B = &{self[i]} u8`) says nothing here.
+        let mut sub = subst_for(&e.tparams, args);
+        for (_, t) in sub.iter_mut().filter(|(_, t)| t.names_origins()) {
+            *t = t.without_origins();
+        }
         let params = decl
             .params
             .iter()
