@@ -1900,6 +1900,10 @@ Shared setup, unless stated otherwise:
 
 **R-pause-clause-waits-on-its-installers** ❌ R-Residual: a callee performs an op whose clause pauses through the capability its handler was given
 
+**R-pause-closure-token-across-a-closure-it-hands-on** ❌ R-Migrate: a closure hands on one that pauses through the capability it was given, a `strict` handler that is exclusive, and performs on it after
+
+**R-pause-closure-token-across-another-pause** ❌ R-Migrate: a closure pauses through a `strict` handler it captured, then performs on the capability it is given, whose handler is exclusive and stays on its thread
+
 **R-pause-conditional-glue-waits** ❌ R-Residual: a call destroys its argument on one path alone, by glue that pauses
 
 **A-pause-excl-clause-calls-what-reads** ✅ a clause of an exclusive handler calls a function given a suspending op of an outer capability, which performs a `tail` one
@@ -1931,6 +1935,18 @@ Shared setup, unless stated otherwise:
 **A-pause-mutual-recursion-reads** ✅ two functions that call each other pause through nothing: the least fixpoint of `pauses`, and no frame of either is a chunk of an `Alloc`
 
 **R-pause-mutual-recursion-waits** ❌ R-Residual: one of two functions that call each other pauses, so a call of the other does
+
+**A-pause-named-closure-called-twice** ✅ each call of a closure by name gives it its capability anew: one that pauses through a `strict` handler, itself or by a closure inside it, holds none for the next call
+
+**A-pause-named-closure-reads-across-an-rc** ✅ a closure called by name that only reads the `strict` handler it is given moves no thread: an `Rc` is live across the call
+
+**A-pause-named-closure-reads-under-a-lock** ✅ a closure called by name under a lock goes by its body: given a suspending op, it performs a `tail` one
+
+**R-pause-named-closure-waits-in-a-tail-clause** ❌ R-Conform: a `tail` clause calls a closure by name that pauses through what it is given
+
+**R-pause-named-closure-waits-under-a-lock** ❌ R-Envelope: a closure called by name under a lock pauses through what it is given
+
+**R-pause-named-closure-waits-within-a-limit** ❌ R-Residual: a function within `edges {A}` calls a closure by name that pauses through what it is given
 
 **R-pause-recursion-waits-without-alloc** ❌ R-FrameAlloc: a recursive function that pauses takes no `Alloc`: its frames nest without bound (R-FrameAlloc clause 5)
 
