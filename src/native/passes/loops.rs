@@ -210,7 +210,9 @@ impl Lead {
             Rvalue::Aggregate(os) => os.iter().all(plain),
             _ => false,
         };
-        if !pure || !direct(dst) || self.lent[dst.local.0 as usize] {
+        // A part written is reported as a read of the local, so a read of the part before it would
+        // go unseen: the second time it would read what this writes.
+        if !pure || !dst.proj.is_empty() || self.lent[dst.local.0 as usize] {
             return false;
         }
         let mut ok = true;
@@ -239,7 +241,6 @@ impl Lead {
             }
             Access::Lend => ok = false,
         });
-        // A part written of a local is reported as read: the rest of it stays.
         ok
     }
 }
@@ -614,9 +615,11 @@ impl Counter {
         {
             return false;
         }
-        // The first is where the counter is below what it is tested against, or past a step.
+        // The first is where the counter is below what it is tested against, or past a step made
+        // since both started, whichever did last.
         none(&untested, adds) && none(&entered, adds)
             || none(&past(starts, false, &[zeros, steps]), adds)
+                && none(&past(zeros, false, &[steps]), adds)
                 && none(&past(&[], true, &[zeros, steps]), adds)
     }
 }
@@ -698,7 +701,10 @@ fn counters(f: &MirFn, lent: &[bool], elems: &Elems) -> Vec<Counter> {
                 }
                 Rvalue::Binary(BinOp::WrapAdd, x, one)
                 | Rvalue::Proved(OverflowOp::Add, x, one)
-                    if constant(one) == Some(1) && copied(&f.blocks[block], k, x) == Some(i) =>
+                    // Two in a block would follow one test.
+                    if constant(one) == Some(1)
+                        && copied(&f.blocks[block], k, x) == Some(i)
+                        && !steps.contains(&block) =>
                 {
                     steps.push(block);
                 }

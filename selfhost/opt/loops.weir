@@ -490,9 +490,11 @@ fn holds(g: &Flow, c: &Counter, most: u64, adds: &[usize], zeros: &[usize]) -> B
     if !none(&g.past(adds, &stop), adds) { return false };
     if !none(&g.past(adds, zeros), &c.starts) { return false };
     if adds.iter().any(|b| c.starts.contains(b)) { return false };
-    // The first is past a step, or where the counter is below what it is tested against.
+    // The first is past a step made since both started, whichever did last, or where the counter is
+    // below what it is tested against.
     let below = none(&untested, adds) && none(&entered, adds) && !adds.contains(&0usize);
     let stepped = none(&g.past(&c.starts, &stop), adds)
+        && none(&g.past(zeros, &c.steps), adds)
         && none(&g.past(&[0], &stop), adds)
         && !adds.iter().any(|b| *b == 0 || c.steps.contains(b));
     below && !adds.iter().any(|b| c.steps.contains(b)) || stepped
@@ -560,7 +562,8 @@ fn counters(m: &Mir, a: &Body, r: &Read) -> Buf<Counter> with Alloc, Panic {
         let ok = true;
         for &(b, k) in &r.stores(a, i) {
             let Inst::Store(_, v, _, _) = a.code[k] else { continue };
-            if is_step(a, r, v, i, r.g.spans[b].0, k) {
+            // Two in a block would follow one test.
+            if is_step(a, r, v, i, r.g.spans[b].0, k) && !out_of.steps.contains(&b) {
                 out_of.steps.push(b)
             } else if is_unsigned || v is Val::Bits(0..=0x7FFF_FFFF) {
                 out_of.starts.push(b)
