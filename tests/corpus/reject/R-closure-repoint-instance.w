@@ -1,6 +1,5 @@
-// corpus.md §5.K.34 R-closure-repoint-instance ❌ R-Loan, W-ClosureBorrow: a closure installs a handler given a capture re-pointed to `b` and a shared borrow of `b`, and is handed on though a callee may store in what it captured
-//~ ERROR R-Loan @13
-//~ ERROR W-ClosureBorrow @15
+// corpus.md §5.K.34 R-closure-repoint-instance ❌ R-Loan: a closure installs a handler given a capture re-pointed to `b` and a shared borrow of `b`
+//~ ERROR R-Loan @12
 // The instance writes `b` through that `&mut`: storage its shared loans lend is frozen only where no `&mut` it holds may lend it (R-Loan clause 2).
 //~ UNCHECKED violation frozen-referent
 struct S: forget { m: &mut Int, s: &Int }

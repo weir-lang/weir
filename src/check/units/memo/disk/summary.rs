@@ -43,6 +43,8 @@ function!(
     writes,
     moves,
     gains,
+    returned,
+    within,
     destroys,
     stores,
     destroy_pools,
