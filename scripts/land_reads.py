@@ -29,9 +29,9 @@ import sys
 # that read it. A path is listed only while few suites read it: a changed one reruns its row.
 READS = {
     # A blessing writes it into the merge (scripts/land_generated.py).
-    "docs/corpus.md": "cli selfhost_fmt selfhost_tool std_base",
+    "docs/corpus.md": "bless cli selfhost_fmt selfhost_tool std_base",
     "tests/cases/": "cases selfhost_tool",
-    "tests/cli/": "cases cli fmt fmt_widths lsp selfhost_fmt selfhost_native surface",
+    "tests/cli/": "bless cases cli fmt fmt_widths lsp selfhost_fmt selfhost_native selfhost_tool surface",
     "tests/cli.rs": "",
     "tests/examples-extra/": "examples fmt fmt_widths generate metamorphic mutate native por roundtrip"
     " selfhost_check selfhost_elab selfhost_fmt selfhost_native steps",
@@ -40,81 +40,96 @@ READS = {
     "tests/incremental/": "incremental_sweep",
     "tests/lsp-sessions/": "lsp selfhost_tool",
     "tests/mutator/": "generate mutate",
-    "tests/native/": "cli fmt fmt_widths macos native selfhost_fmt selfhost_native",
-    "tests/readme/": "fmt fmt_widths macos selfhost_fmt",
+    "tests/native/": "cases cli fmt fmt_widths macos native selfhost_fmt selfhost_native selfhost_tool",
+    "tests/readme/": "cases examples fmt fmt_widths macos selfhost_fmt selfhost_tool",
     "tests/rt_dev/": "rt_dev",
-    "tests/rust-oracle/": "cli fmt fmt_widths rust_oracle selfhost_fmt selfhost_native",
+    "tests/rust-oracle/": "cases cli fmt fmt_widths rust_oracle selfhost_fmt selfhost_native",
     "tests/selfhost_check/": "selfhost_check",
     "tests/selfhost_elab/": "fmt fmt_widths selfhost_elab selfhost_fmt selfhost_native",
     "tests/selfhost_native/": "fmt fmt_widths selfhost_fmt selfhost_native selfhost_x86",
     "tests/selfhost_tool.d/": "selfhost_tool",
-    "tests/taste/": "fmt fmt_widths native selfhost_fmt",
+    "tests/taste/": "examples fmt fmt_widths native selfhost_fmt",
     "tests/unicode/": "unicode",
 }
 # A path, or a directory's paths, and who does not read it: each suite and step not named does.
 # As scripts/land_trace.py saw them run (decision 17066), `just land-reads` again on master; a step
 # as its recipe says. The first row that holds a path speaks for it, before `READS`.
 UNREAD = {
-    "selfhost/run.known": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_wasm selfhost_x86 std_demand surface trace unicode "
+    "selfhost/run.known": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
     "stable mats mdiff mmd model play",
-    "selfhost/roundtrip.known": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    "selfhost/mutants/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
-    "rust_oracle std_demand surface trace unicode stable mats mdiff mmd model play",
-    "selfhost/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
-    "rust_oracle std_demand surface trace unicode stable mats mdiff mmd model",
-    "tests/corpus/": "bin-weir copies floats fmt generate incremental rt_dev rust_oracle selfhost_fmt selfhost_wasm "
-    "selfhost_x86 std_demand unicode stable mats mmd model play",
-    "tests/surface/": "bin-weir copies corpus explain floats generate lib macos rt_dev rust_oracle selfhost_rt "
-    "selfhost_run selfhost_x86 trace unicode stable mats mmd model play",
-    "tests/std/": "bin-weir cli copies corpus explain fixes generate incremental lib macos rt_dev rust_oracle "
-    "selfhost_rt selfhost_run selfhost_x86 surface trace stable mats mdiff mmd model play",
-    "tests/matrices/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mdiff model play",
-    "examples/": "bin-weir cli corpus explain fixes floats generate rt_dev rust_oracle selfhost_run selfhost_wasm "
-    "selfhost_x86 surface trace unicode stable mats mdiff mmd model play",
-    "wgrep/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface trace unicode "
+    "selfhost/roundtrip.known": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost_check selfhost_elab selfhost_fmt selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
     "stable mats mdiff mmd model play",
-    "bench/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface trace unicode "
+    "selfhost/mutants/": "cli copies corpus examples explain fixes floats generate incremental lib lsp macos metamorphic "
+    "rt_dev rust_oracle std std_demand surface trace unicode stable mats mdiff mmd model play",
+    "selfhost/": "cli copies corpus examples explain fixes floats generate incremental lib lsp macos metamorphic "
+    "rt_dev rust_oracle std std_demand surface trace unicode stable mats mdiff mmd model",
+    "tests/corpus/": "copies examples floats fmt generate incremental rt_dev rust_oracle selfhost_elab selfhost_fmt "
+    "selfhost_wasm selfhost_x86 std std_demand unicode stable mats mmd model play",
+    "tests/surface/": "copies corpus explain floats generate macos rt_dev rust_oracle selfhost selfhost_rt selfhost_run "
+    "selfhost_x86 std trace unicode stable mats mmd model play",
+    "tests/std/": "cli copies corpus explain fixes generate incremental lib macos metamorphic rt_dev rust_oracle "
+    "selfhost selfhost_elab selfhost_rt selfhost_run selfhost_x86 surface trace stable mats mdiff mmd "
+    "model play",
+    "tests/matrices/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mdiff model play",
+    "examples/": "cli corpus explain fixes floats generate rt_dev rust_oracle selfhost_run selfhost_wasm "
+    "selfhost_x86 std surface trace unicode bless stable mats mdiff mmd model play",
+    "wgrep/": "cli copies corpus explain fixes floats generate incremental lib lsp macos metamorphic rt_dev "
+    "rust_oracle selfhost_check selfhost_elab selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std "
+    "std_demand surface trace unicode stable mats mdiff mmd model play",
+    "bench/": "cases cli copies corpus examples explain fixes floats generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
     "stable mats mdiff mmd model play",
-    "docs/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    "model/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats play",
-    "editors/": "bin-weir cli copies corpus explain fixes floats generate incremental lib macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    "playground/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_rt selfhost_run selfhost_x86 std_demand surface trace unicode stable mats "
-    "mdiff mmd model",
-    "skills/": "bin-weir copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    "fuzz/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    "mutants/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    ".github/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    "README.md": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    "CHANGELOG.md": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
-    "CONTRIBUTING.md": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
-    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
-    "trace unicode stable mats mdiff mmd model play",
+    "docs/": "cases cli copies corpus explain fixes floats generate incremental lib lsp macos metamorphic "
+    "rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt selfhost_rt selfhost_run "
+    "selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode stable mats mdiff "
+    "mmd model play",
+    "model/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats play",
+    "editors/": "cases cli copies corpus examples explain fixes floats generate incremental lib macos metamorphic "
+    "roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "playground/": "cases cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost selfhost_rt selfhost_run selfhost_tool selfhost_x86 std std_demand surface "
+    "trace unicode bless stable mats mdiff mmd model",
+    "skills/": "cases copies corpus examples explain fixes floats generate incremental lib lsp macos metamorphic "
+    "roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "fuzz/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
+    "mutants/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
+    ".github/": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
+    "README.md": "cases cli copies corpus explain fixes floats fmt generate incremental lib lsp macos metamorphic "
+    "roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt selfhost_rt "
+    "selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace unicode bless "
+    "stable mats mdiff mmd model play",
+    "CHANGELOG.md": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
+    "CONTRIBUTING.md": "cases cli copies corpus examples explain fixes floats fmt generate incremental lib lsp macos "
+    "metamorphic roundtrip rt_dev rust_oracle selfhost selfhost_check selfhost_elab selfhost_fmt "
+    "selfhost_rt selfhost_run selfhost_tool selfhost_wasm selfhost_x86 std std_demand surface trace "
+    "unicode bless stable mats mdiff mmd model play",
 }
 # Every landing runs it, in the blessing and as a test binary: it reads all of tests/ for its rules.
 ALWAYS = {"spec"}

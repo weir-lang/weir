@@ -93,11 +93,13 @@ def run(out, names):
                 elif p in dirs:
                     read.add(p + "/")
         status = child.wait()
-        # One that did not run to its end opened less than it reads.
+        # One that did not run to its end opened less than it reads. A test that fails here did: a few
+        # look at their own descriptors or their speed, which strace moves.
+        ended = status in (0, 1, 101)
         (out / name).unlink(missing_ok=True)
-        if status == 0:
+        if ended:
             (out / name).write_text("".join(f"{p}\n" for p in sorted(read)))
-        failed |= status != 0
+        failed |= not ended
         print(f"land_trace: {name}: exit {status}, {len(read)} paths", flush=True)
     return failed
 

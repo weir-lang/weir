@@ -1134,11 +1134,12 @@ A landing keeps what passed before (decision 16345). `.git/weir-land-verdicts` h
 a verdict is kept, `land: <step> kept from <tree>`, where that step or binary reads none of the paths in which the tree now gated differs from that one, by the two tables of `scripts/land_reads.py`: `READS`, who reads a path (`tests/cli/`, `tests/native/`, …), and `UNREAD`, who does not (`selfhost/`, `tests/corpus/`, `docs/`, …; decision 17066); a `tests/<suite>.rs` is its suite's.
 So a landing refused or stopped, mended in what one suite reads, runs that one, what it had not judged, and nothing else: a line of selfhost/run.known is `selfhost_run`'s and `spec`'s.
 A path in neither table is every suite's: `Cargo.*`, `src/`, `std/`, `tests/common/`, a script, the recipe; so is a file outside src/ that src/ compiles in (docs/core.md); a suite the tables do not name reads everything. Another compiler, or an edited recipe or dispatcher in the checkout, keeps nothing.
-The format, the lint, the release build, the blessing, the build of the test binaries and `--test spec` always run.
+The format, the lint, the two builds and `--test spec` always run, the builds over what changed alone: the merge is made beside the landing tree, whose files move only where they differ from the last landing's.
 `land_reads.py check` fails when a suite, a module of it, or `src/` names a path of `READS` its row does not list it for: a new reader adds itself to the row.
 The tables are what the suites do: `just land-reads [<suite>…]`, a step of `just background`, runs each test binary once under `strace` (scripts/land_trace.py) and fails for a file one opened that the tables say it does not read.
 
 `just rebless` regenerates what a change moves and no hand writes: the `.iface` files of std, selfhost/ and wgrep/, `src/stdlib/checked.txt`, docs/corpus.md and docs/rule-examples.md, tests/cli/'s cost-report, `weir doc` and inline-hint goldens, `model/inside.txt` and the numbers of docs/guarantees.md.
+Three programs' loads (selfhost/tests.weir, weir.weir and asm.weir), each in a copy of the sources, side by side, say the interfaces of selfhost/; seven, one after another, were 14 minutes of every landing.
 It lists the files that moved and fails, naming it, when `LAZY_STD_USES` (src/surface/lazy.rs), which is written by hand, is stale; `--but-model` leaves out the pin, the numbers and those two.
 
 Any failure exits 1 with the checkout untouched (its commit, clean), one `land: FAILED: <step> (exit N; log <path>)` line per failed step, last, in the steps' order;
