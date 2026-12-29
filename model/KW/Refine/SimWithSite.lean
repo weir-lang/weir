@@ -204,6 +204,7 @@ theorem site_walk {p : Program} {C : W2.Cert} {m : Nat} {h : HandlerDecl} {ed : 
   wp_let
   simp -zeta only [hum, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
     Check.brandOwner_free hum, Check.clauseExit_free hum, Check.capsThrough_free hum,
+    Check.noteWithin_free hum,
     Check.resultLoans_free hum, pure_bind]
   refine site_wq_bind (fr_forIn fun _ _ => by fr_tac)
     (P := fun prs s4 => ∀ sc, s1.ctx.level = s.ctx.level + 1 → s1.ctx.scopes = [] :: [sc] →

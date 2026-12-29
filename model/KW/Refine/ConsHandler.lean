@@ -348,7 +348,8 @@ theorem cov_clause_walk {p : Program} {K : List (Check.Inst × Summary)} {m : Na
   wp_let
   wp_let
   simp -zeta only [hum, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
-    Check.brandOwner_free hum, Check.clauseExit_free hum, Check.capsThrough_free hum, pure_bind]
+    Check.brandOwner_free hum, Check.clauseExit_free hum, Check.capsThrough_free hum,
+    Check.noteWithin_free hum, pure_bind]
   refine site_wq_bind (fr_forIn fun _ _ => by fr_tac)
     (P := fun _ s4 => ∀ sc, s1.ctx.level = s.ctx.level + 1 → s1.ctx.scopes = [] :: [sc] →
       s1.ctx.frame = some sE.ctx.locals.size →
@@ -816,7 +817,8 @@ theorem cov_fin {p : Program} {K : List (Check.Inst × Summary)} {m : Nat} {t : 
   split
   · exact qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_errBlamed hm0)
   next hmd =>
-  rw [Check.finRelease_free (hp ▸ usesMut_false hfR hw), pure_bind]
+  rw [Check.finRelease_free (hp ▸ usesMut_false hfR hw), pure_bind,
+    Check.noteWithin_free (hp ▸ usesMut_false hfR hw), pure_bind]
   refine fin_qs_getFlow_bind ?_
   split
   · refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (unit_qs_forIn fs

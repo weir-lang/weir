@@ -389,12 +389,12 @@ theorem fr_renewLoan (l n) : Fr (renewLoan l n) := by unfold renewLoan; fr_tac
 fr_register fr_renewLoan
 theorem fr_endLoans (lp k n) : Fr (endLoans lp k n) := by unfold endLoans; fr_tac
 fr_register fr_endLoans
-theorem fr_gainOrigins (p h w o k l) : Fr (gainOrigins p h w o k l) := by
+theorem fr_gainOrigins (p h w k l) : Fr (gainOrigins p h w k l) := by
   unfold gainOrigins; fr_tac
 fr_register fr_gainOrigins
 theorem fr_regionStore (r t os f l) : Fr (regionStore r t os f l) := by unfold regionStore; fr_tac
 fr_register fr_regionStore
-theorem fr_gainAll (p g w o l) : Fr (gainAll p g w o l) := by unfold gainAll; fr_tac
+theorem fr_gainAll (p g w l) : Fr (gainAll p g w l) := by unfold gainAll; fr_tac
 fr_register fr_gainAll
 theorem fr_literalApart (p i l) : Fr (literalApart p i l) := by unfold literalApart; fr_tac
 fr_register fr_literalApart
@@ -520,7 +520,7 @@ fr_register fr_lentAt
 theorem fr_writeBack (ts hs oss ls hd ex l g) : Fr (writeBack ts hs oss ls hd ex l g) := by
   unfold writeBack; fr_tac
 fr_register fr_writeBack
-theorem fr_unseenStore (ts hs oss ls l) : Fr (unseenStore ts hs oss ls l) := by
+theorem fr_unseenStore (ts hs oss ls st l) : Fr (unseenStore ts hs oss ls st l) := by
   unfold unseenStore; fr_tac
 fr_register fr_unseenStore
 theorem fr_handedBy (oss) : Fr (handedBy oss) := by unfold handedBy; fr_tac
@@ -563,6 +563,12 @@ fr_register fr_storedThrough
 theorem fr_capsThrough (p) : Fr (capsThrough p) := by
   unfold capsThrough; fr_tac
 fr_register fr_capsThrough
+theorem fr_noteWithin (p o ps) : Fr (noteWithin p o ps) := by unfold noteWithin; fr_tac
+fr_register fr_noteWithin
+theorem fr_takeWithin (p) : Fr (takeWithin p) := by unfold takeWithin; fr_tac
+fr_register fr_takeWithin
+theorem fr_noteInstance (p u w) : Fr (noteInstance p u w) := by unfold noteInstance; fr_tac
+fr_register fr_noteInstance
 theorem fr_opDepsOf (ci r) : Fr (opDepsOf ci r) := by unfold opDepsOf; fr_tac
 fr_register fr_opDepsOf
 theorem fr_storeIntoLent (cs ts oss l) : Fr (storeIntoLent cs ts oss l) := by
@@ -589,7 +595,7 @@ theorem fr_callOperands (p f as ts pts es oss got l) :
     Fr (callOperands p f as ts pts es oss got l) := by
   unfold callOperands; fr_tac
 fr_register fr_callOperands
-theorem fr_withOperands (p as ts fts oss inst l) : Fr (withOperands p as ts fts oss inst l) := by
+theorem fr_withOperands (p as ts fts oss inst w l) : Fr (withOperands p as ts fts oss inst w l) := by
   unfold withOperands; fr_tac
 fr_register fr_withOperands
 theorem fr_performOperands (p as ts pts oss ci r l) : Fr (performOperands p as ts pts oss ci r l) := by

@@ -1092,6 +1092,32 @@ fn kernel_and_interface_drop_inline_hints() {
     }
 }
 
+/// An arm the variants no pattern names share is one in Core W and one a variant in the model's
+/// syntax, so the text of a `match` over 24 payloads doubles 24 times: `weir kernel` gives up at
+/// a bound, on that function alone.
+#[test]
+fn kernel_gives_up_on_a_text_that_doubles() {
+    const N: usize = 24;
+    let arms: String = (0..N)
+        .map(|j| {
+            let pats: Vec<&str> = (0..N).map(|i| if i == j { "A(x)" } else { "_" }).collect();
+            format!("V({}) => x, ", pats.join(", "))
+        })
+        .collect();
+    let src = format!(
+        "enum E: copy {{ A(Int), B, C }}\nenum T: copy {{ V({}) }}\n\
+         fn first(t: T) -> Int {{ match t {{ {arms}_ => 0 }} }}\n\
+         fn main() -> Int {{ 0 }}\n",
+        ["E"; N].join(", ")
+    );
+    let (_, out, err) = run("wide.weir", &src, &["kernel", "--coverage"]);
+    assert!(
+        out.contains("a program whose text passes 64 MiB"),
+        "{out}{err}"
+    );
+    assert!(out.contains("fn main (wide.weir:4): inside"), "{out}{err}");
+}
+
 /// Tests reaching rejected code, each blocked by its own: a function called directly or through
 /// two calls, a handler's clause run through the capability the test installs, a trait `impl`
 /// resolved canonically in a generic function, and a struct's drop body; a test reaching none of
