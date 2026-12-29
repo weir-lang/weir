@@ -498,7 +498,23 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
     let chooses = executes || p.core.contains("coin()") || p.core.contains("choice(");
     let name = p.name.as_str();
     let mut ended = false;
-    for coins in &COINS[..if chooses { COINS.len() } else { 1 }] {
+    let coins = &COINS[..if chooses { COINS.len() } else { 1 }];
+    let dir = exe.parent().expect("a directory");
+    // A program of selfhost/ is three minutes' loading for each of its runs, so they go at once: one
+    // after another, a sample that drew selfhost/fuzz.weir held a landing for 40 minutes.
+    let apart = p.name.starts_with("selfhost/");
+    let mut said: Vec<Option<String>> = Vec::new();
+    if apart {
+        said = std::thread::scope(|s| {
+            let runs: Vec<_> = (coins.iter())
+                .map(|coins| s.spawn(|| interpreted(dir, p, coins)))
+                .collect();
+            (runs.into_iter())
+                .map(|r| r.join().expect("run weir"))
+                .collect()
+        });
+    }
+    for (i, coins) in coins.iter().enumerate() {
         let Some(want) = ran(exe, &format!("t{k}"), coins, Branches::Turns) else {
             continue;
         };
@@ -519,7 +535,12 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
         }
         // `weir run` has the say: a fault both compilers share is one of the backend's too, and one
         // of `weir build` alone is not the backend's.
-        if let Some(said) = interpreted(exe.parent().expect("a directory"), p, coins) {
+        let said = if apart {
+            said[i].take()
+        } else {
+            interpreted(dir, p, coins)
+        };
+        if let Some(said) = said {
             if got.as_ref().is_none_or(|g| g.said != said) {
                 return Verdict::Wrong(format!("{at}: got {got:?}, `weir run` {said:?}"));
             }

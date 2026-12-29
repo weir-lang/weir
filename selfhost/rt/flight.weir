@@ -6,6 +6,7 @@
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
+use rt::due::{applied};
 use rt::flags::{at_once, in_par, is_real};
 use rt::futex::{Futex};
 use rt::host::{ACCEPT, CLOSE, CONNECT, ECANCELED, ETIME, Host, LISTEN, PARK_TIMEOUT, POLL, READ_AT, Working};
@@ -25,7 +26,7 @@ use rt::worker::{unlock_worker};
 
 // Slot `i` of `t`, in flight, is done: its op did what it was asked, with `val`, or failed with it.
 // Its continuation, to be readied. Under its worker's lock, or the runtime's for a loose one.
-fn finish(t: At<Table>, i: usize, ok: Bool, val: i64) -> At<Frame> with Alloc, Futex {
+pub fn finish(t: At<Table>, i: usize, ok: Bool, val: i64) -> At<Frame> with Alloc, Futex {
     let s = slot(t, i).get();
     if ok { did_run(&s.pend, val) };
     let cancelled = !ok && val == ECANCELED && s.cancel.load(Relaxed) != 0;
@@ -49,7 +50,7 @@ fn finish(t: At<Table>, i: usize, ok: Bool, val: i64) -> At<Frame> with Alloc, F
 
 // Readies `k`, whose op slot `i` holds done, and only then counts the op out of flight: until it is
 // queued the table is not quiet and the count has it, so no thread leaves its loop past it.
-fn land(t: At<Table>, i: usize, k: At<Frame>) with Working {
+pub fn land(t: At<Table>, i: usize, k: At<Frame>) with Working {
     ready(t, k, (i +% 1).wrap());
     let was = t.get().inflight.fetch_sub(1, SeqCst);
     t.get().reaped.fetch_add(1, SeqCst);
@@ -78,6 +79,8 @@ pub fn apply(n: usize, locked: Bool) with Working {
     for j in 0..n {
         let c = *own_cqes().nth(j).get();
         let (t, i, r) = take_key(c.key);
+        // A timer that another thread completed (`due::take`).
+        if r.is_none() && t.is_none() { continue };
         if r.is_none() {
             let k = finish(t, i, c.ok != 0, c.val);
             *own_finished().nth(landed).get() = Finished { table: t, slot: i, k };
@@ -93,6 +96,7 @@ pub fn apply(n: usize, locked: Bool) with Working {
     unlock_worker(seat);
     for j in 0..landed {
         let f = *own_finished().nth(j).get();
+        if is_timer(slot(f.table, f.slot).get().pend.op) { applied(f.table, f.slot) };
         land(f.table, f.slot, f.k)
     };
     batch_turns(seat);

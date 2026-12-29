@@ -81,13 +81,61 @@ rust_oracle 119
 fmt 101
 generate 90
 EOF
+# The eighth landing of r16610 (156 minutes on 14 cpus beside ten streams), its 46-minute case in groups
+# (decision 17067): the short suites first, and still within the bound.
+python3 "$here/scripts/land_sched.py" replay <<'EOF' || { echo "land_test: the short suites first miss the bound" >&2; exit 1; }
+t:native 12965 801.4
+mmd 9682 0.8
+t:selfhost_programs 7600 700
+t:std 3408 306.2
+t:cases 2233
+t:examples 1802 111.4
+t:roundtrip 1704 122.2
+t:selfhost_tool 1645
+t:metamorphic 1574 7.9
+t:selfhost 1480 123.4
+mats 1411 1.1
+t:selfhost_elab 997 138.5
+t:selfhost_check 865 367.1
+t:lib 616
+t:selfhost_native 559 147.3
+t:selfhost_fmt 388 31.7
+t:explain 329 3.1
+t:fixes 294 1.5
+t:surface 248 4.6
+t:selfhost_wasm 198
+t:corpus 178 7.1
+t:trace 162 9.0
+t:lsp 161
+t:fmt 124 3.2
+t:rust_oracle 118
+t:generate 83 1.8
+t:selfhost_run 36 1.4
+t:cli 34
+t:spec 4 1.4
+EOF
+# A long suite waits for each short one to start, whatever order they were queued in.
+plan=$(printf '%s\n' 'mask 8 2' 'free 0,1 2,3 4,5 6,7' 'pending 0' 'queue t:native 13000 800 grow' 'queue t:lib 600 - grow' 'queue t:std 3000 300 grow' 'queue t:lsp 160 - grow' | python3 "$here/scripts/land_sched.py" plan)
+[ "$(cut -d' ' -f2 <<<"$plan" | head -2 | sort | tr '\n' ' ')" = "t:lib t:lsp " ] || { echo "land_test: a long suite starts before a short one: $plan" >&2; exit 1; }
+# What a landing holds back (decision 17065), over plain data.
+python3 - "$here/scripts" <<'EOF' || { echo "land_test: land_aside picks the wrong work" >&2; exit 1; }
+import sys; sys.path.insert(0, sys.argv[1])
+from land_aside import ASIDE, moves
+trees = ["/r/weir", "/r/weir-a"]
+proc = lambda **k: {"uid": 1, "parents": [9, 1], "cwd": "/home/u", "exe": "/usr/bin/x", "group": "0::/session"} | k
+moved = lambda **k: moves(proc(**k), 7, trees, 1)
+assert moved(cwd="/r/weir-a/tests") and moved(cwd="/var/tmp/s/d") and moved(exe="/r/weir-a/target/gate/weir")
+assert not moved(cwd="/r/weir") and not moved(cwd="/r/weir-abc") and not moved(exe="/r/weir/target/release/weir")
+assert not moved(cwd="/r/weir-a", parents=[9, 7, 1]) and not moved(cwd="/r/weir-a", uid=2)
+assert not moved(cwd="/r/weir-a", group=f"0::/app.slice/{ASIDE}")
+EOF
 # On disk, under the checkout's target/: `land` refuses a `TMPDIR` on tmpfs (rule 21).
 mkdir -p "$here/target"
 work=$(mktemp -d "$here/target/land-test.XXXXXX")
 mkdir "$work/tmp" && export TMPDIR="$work/tmp"
 repo=$work/repo
 trap 'git -C "$repo" worktree remove --force "$repo-landing" >/dev/null 2>&1; rm -rf "$work" "$repo-landing"' EXIT
-fail() { echo "land_test: $*" >&2; echo "--- output:" >&2; cat "$work/out" >&2; exit 1; }
+fail() { echo "land_test: $*" >&2; echo "--- output:" >&2; cat "$work/out" >&2; tail -vn5 "$repo-landing"/target/land/*.log >&2; exit 1; }
 
 # cargo: `build` makes a weir that blesses nothing; `fmt --check` fails on a src/ file holding
 # BADFMT; `test` under WEIR_BLESS writes docs/corpus.md as the list of cases; `test --no-run`
@@ -132,6 +180,7 @@ if [ "${0##*/}" = a ]; then
     if grep -rqs MOVEME tests; then b=$(git -C "$LAND_TEST_REPO" rev-parse moving); git -C "$LAND_TEST_REPO" update-ref refs/heads/moving "$(git -C "$LAND_TEST_REPO" commit-tree "$b^{tree}" -p "$b" -m later)"; fi
     ! grep -rqs BADCASE tests && ! grep -rqs BINFAIL tests || exit 101
 else
+    if grep -rqs LINGER tests; then echo $$ >"$LAND_TEST_SLOW"; sleep 60; fi
     if grep -rqs BINDELAY tests; then sleep 2; echo "$(nproc) of $WEIR_TEST_WIDEST" >"$LAND_TEST_B_DONE"; fi
 fi
 EOF
@@ -141,6 +190,8 @@ printf '#!/bin/sh\necho "$WEIR_STD_DEMAND_SINCE" >>"$LAND_TEST_DEMAND"\n' >"$wor
 chmod +x "$work/bin/cargo" "$work/bin/node" "$work/bin/rustc" "$work"/bins/*
 # `WEIR` set here: the landing must run the matrices on its own build, so the stub fails if it sees it.
 export PATH="$work/bin:$PATH" LAND_TEST_SLOW="$work/slow.pid" LAND_TEST_MATRICES="$work/matrices" LAND_TEST_MUTATION="$work/mutation" LAND_TEST_MODEL="$work/model" LAND_TEST_MMD="$work/mmd" LAND_TEST_PLAY="$work/play" LAND_TEST_REPO="$repo" WEIR=/nonexistent
+# These landings hold back nobody's work.
+export WEIR_LAND_ASIDE=no
 export LAND_TEST_BINS="$work/bins" LAND_TEST_PLAYPID="$work/play.pid" LAND_TEST_B_DONE="$work/b.done" LAND_TEST_RAN="$work/ran" LAND_TEST_MDIFF="$work/mdiff" LAND_TEST_DEMAND="$work/demand"
 
 cd "$repo"
@@ -182,7 +233,7 @@ n = len(list(pathlib.Path("tests/corpus/accept").glob("*.w")))
 page = pathlib.Path("README.md")
 page.write_text(re.sub("-->.*?<!--", f"-->{n}<!--", page.read_text()))
 EOF
-cp "$here/scripts/land_dispatch.sh" "$here/scripts/land_sched.py" "$here/scripts/land_reads.py" "$here/scripts/land_generated.py" scripts/
+cp "$here"/scripts/land_{dispatch.sh,sched.py,reads.py,generated.py,aside.py} scripts/
 printf '%s\n' /target >.gitignore
 echo 'fn f() {}' >src/lib.rs
 mkdir -p std/net && echo m >std/net/m.weir
@@ -246,8 +297,7 @@ rm -f "$LAND_TEST_MMD"
 expect_refused bad-proof 1 'FAILED: just model (exit 1; log'
 [ -s "$LAND_TEST_MODEL" ] || fail "bad-proof: a merge changing model/ did not run \`just model\`"
 rm -f "$LAND_TEST_MATRICES" "$LAND_TEST_MODEL"
-[ "$(cat "$LAND_TEST_MMD")" = "run:" ] || fail "bad-proof: a merge changing model/ did not run \`just model-matrices-diff\` whole"
-rm -f "$LAND_TEST_MMD"
+[ ! -e "$LAND_TEST_MMD" ] || fail "bad-proof: the landing ran on after its proofs failed"
 c=$(land checker)
 [ "$c" = 0 ] || fail "checker: exit $c"
 [ "$(cat "$LAND_TEST_MATRICES")" = "depth handle-copy state-handle op-result op-result-field loan-lent loan-hunt loan-handle-field holder-write entry-identity entry-hunt entry-child entry-exit product" ] || fail "checker: matrices ran as \`$(cat "$LAND_TEST_MATRICES")\`"
@@ -350,15 +400,31 @@ git checkout -q half && echo '// a, mended' >tests/a.rs && git commit -qam mend 
 c=$(land half)
 [ "$c" = 0 ] && [ "$(tail -n1 "$work/out")" = "land: ok" ] || fail "half mended: exit $c"
 [ "$(ran)" = "a " ] && [ "$(kept b)" = "$gated" ] || fail "half mended: b, which reads nothing of the mend, was to be kept from $gated and a run"
+# A failure ends a long suite in the middle and says so; the short one, which was running, ran on.
+# What passed is kept: the mended branch runs what failed and what was stopped, nothing else.
+costs=$repo/.git/weir-land-costs
+branch long 'echo BINFAIL >tests/a.rs; echo LINGER >tests/b.rs'
+{ grep -v '^t:b ' "$costs"; echo 't:b 9000 '; } >"$work/costs" && cp "$work/costs" "$costs"
+rm -f "$LAND_TEST_SLOW"
+from=$SECONDS
+expect_refused long 1 'failed: '
+[ $((SECONDS - from)) -lt 40 ] || fail "long: a failure waited for a long suite ($((SECONDS - from)) s)"
+grep -q '^land: stopped at a failure; not run to their end: b *$' "$work/out" || fail "long: no line says b was stopped"
+[ ! -s "$LAND_TEST_SLOW" ] || ! kill -0 "$(cat "$LAND_TEST_SLOW")" 2>/dev/null || fail "long: b still runs"
+grep -q '^t:b 9000' "$costs" || fail "long: a suite stopped in the middle left its cost"
+ran >/dev/null
+git checkout -q long && echo '// a, long' >tests/a.rs && echo '// b, long' >tests/b.rs && git commit -qam mend && git checkout -q master
+c=$(land long)
+[ "$c" = 0 ] && [ "$(ran)" = "a b " ] || fail "long mended: exit $c, or not the two run"
 branch next 'echo "// b, again" >tests/b.rs'
 c=$(land next)
 [ "$c" = 0 ] && [ "$(ran)" = "b " ] && [ -n "$(kept a)" ] || fail "next: the landing after one kept did not keep a and run b (exit $c)"
 branch corpus 'echo "case c" >tests/corpus/accept/c.w; echo stale >tests/cli/inline-hints.elab'
 expect_refused corpus 1 'tests/cli/inline-hints.elab'
-[ "$(ran)" = "a b " ] || fail "corpus: a merge changing the corpus kept a binary"
+[ -z "$(ran)" ] || fail "corpus: the suites ran though the blessing had moved a file"
 git checkout -q corpus && : >tests/cli/inline-hints.elab && git commit -qam rebless && git checkout -q master
 c=$(land corpus)
-[ "$c" = 0 ] && [ -z "$(ran)" ] && [ -n "$(kept a)" ] && [ -n "$(kept b)" ] || fail "corpus blessed: the tree the last landing gated, its moved file committed, ran a binary again (exit $c)"
+[ "$c" = 0 ] && [ "$(ran)" = "a b " ] || fail "corpus blessed: a merge changing the corpus kept a binary (exit $c)"
 [ -n "$(kept 'MODEL_DIFF_PIN=1 just model-diff')" ] || fail "corpus blessed: model-diff ran again"
 # Generated text joins the merge.
 generated() { grep -qF "**tests/corpus/accept/$1.w** ✅" docs/corpus.md && grep -q -- "-->$2<!--" README.md && [ -z "$(git status --porcelain)" ] && [ "$(git log -1 --format=%P | wc -w)" = 2 ]; }
@@ -402,5 +468,20 @@ for reader in 'const S: &str = include_str!("native/a.w");' 'fn f() { read("test
     printf '%s\n' "$reader" >"$work/reads/tests/new.rs"; : >"$work/reads/tests/native/a.weir"
     ! python3 "$here/scripts/land_reads.py" check "$work/reads" >"$work/out" 2>&1 && grep -q 'tests/native/: tests/new.rs' "$work/out" || fail "land_reads: a new reader of tests/native is let by: $reader"
 done
+# Whose verdict a change leaves (decision 17066): one suite reads selfhost/run.known, a compiled-in
+# document is every suite's, and one nobody has traced reads all.
+python3 - "$here" <<'EOF' || fail "land_reads: a changed path is another suite's than it is"
+import sys; sys.path.insert(0, sys.argv[1] + "/scripts")
+from land_reads import embedded, reads_it
+compiled = embedded(sys.argv[1])
+again = lambda path, *names: [n for n in names if reads_it(n, path, compiled)]
+some = "spec native std corpus fmt selfhost_run mdiff mmd".split()
+assert again("selfhost/run.known", *some) == ["spec", "selfhost_run"], again("selfhost/run.known", *some)
+assert again("tests/cases/cli/a.case", *some, "cases") == ["spec", "cases"]
+assert again("tests/native.rs", *some) == ["spec", "native"]
+for path in "docs/core.md", "src/lib.rs", "std/buf.weir", "tests/common/mod.rs", "justfile", "Cargo.lock":
+    assert again(path, *some) == some, path
+assert reads_it("a_new_suite", "selfhost/run.known", compiled)
+EOF
 [ ! -e "$LAND_TEST_MUTATION" ] || fail "a landing ran $(tr '\n' ' ' <"$LAND_TEST_MUTATION")"
 echo "land_test: ok"

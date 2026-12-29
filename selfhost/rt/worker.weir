@@ -41,6 +41,8 @@ struct Worker {
     // The keys whose cancel others queued. How many, which its owner reads with no lock.
     cancels: Buf<usize>,
     queued: Atomic<usize>,
+    // Whether its owner waits in the kernel for its completions, with the runtime's lock left.
+    pumps: Atomic<i32>,
 }
 
 static SEATS: [Worker; 256];
@@ -158,7 +160,6 @@ fn more_keys(seat: i32) with Futex, Heap {
     let room = if old == 0 { 16usize } else { old *% 2 };
     let keys: At<Key> = At(malloc(room *% size_of::<Key>()));
     if keys.is_none() { out_of_memory() };
-    if old != 0 { copy(w.keys.0, keys.0, old *% size_of::<Key>()) };
     for i in old..room {
         *keys.nth(i).get() = Key {
             table: At(0),
@@ -170,12 +171,33 @@ fn more_keys(seat: i32) with Futex, Heap {
         }
     };
     let was = w.keys.0;
+    // Copied under the lock: another thread asks for a cancel there, or takes a timer over.
     lock_worker(seat);
+    if old != 0 { copy(was, keys.0, old *% size_of::<Key>()) };
     w.keys = keys;
     unlock_worker(seat);
     if was != 0 { free(was) };
     w.free = old +% 1;
     w.room = room
+}
+
+pub fn is_pumping(seat: i32) -> Bool {
+    worker(seat).get().pumps.load(Relaxed) != 0
+}
+
+pub fn pumping(on: Bool) {
+    worker(mine().seat).get().pumps.store(if on { 1 } else { 0 }, Relaxed)
+}
+
+// Key `i` on the worker of `seat` names nothing any more: another thread completed its timer. It is
+// free once its own completion comes. With the worker's lock held.
+pub fn forget_key(seat: i32, i: usize) {
+    worker(seat).get().keys.nth(i).get().table = At(0)
+}
+
+// Whether another thread completed the op of key `i` of this thread's worker. With its lock held.
+pub fn is_forgotten(i: usize) -> Bool {
+    worker(mine().seat).get().keys.nth(i).get().table.is_none()
 }
 
 // The entry of the completion with key `i`, which is free from here on. A cancel queued for it dies

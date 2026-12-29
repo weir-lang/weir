@@ -9,6 +9,7 @@ use rt::flags::{at_once};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
+use rt::due::{is_unkept, untell};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{Host, Working};
 use rt::slots::{ALSO, FREE, Frame, MAPPED, Mapped, NEXT, Shard, Table, Waiter, a_row, mine};
@@ -199,7 +200,7 @@ const LATE: i32 = 2;
 
 // Whether the one continuation on this thread's shard `me`, pushed by the task the thread runs,
 // needs no wake: the thread takes it once that task suspends, and where the task computes on
-// instead, the watcher finds it (`sched::keep_watch`). Woken for it, a sleeper would race the
+// instead, the watcher finds it (`sched::Watch`). Woken for it, a sleeper would race the
 // owner, and a message passed round a ring of tasks would cost a wake a hop. The caller's fence
 // orders the push before the load: a watcher that stops watching does so before the look it makes
 // next, so either `watch` reads 0 here or that look sees the push. A thread whose lone continuation
@@ -470,7 +471,7 @@ pub fn look(me: At<Shard>, duty: &Duty, grace: Bool) -> (At<Frame>, Bool) with F
     (At(0), left || t.get().batches_off.load(SeqCst) != on)
 }
 
-fn by_index(t: At<Table>, i: usize) -> At<Shard> {
+pub fn by_index(t: At<Table>, i: usize) -> At<Shard> {
     At(t.get().by_index[i & 1023].load(Acquire))
 }
 
@@ -530,7 +531,7 @@ pub fn notify_quiet(t: At<Table>, me: At<Shard>) with Futex, Heap, Host {
 
 const SHARD: u64 = 1u64 << 63;
 
-const ANY: u64 = 1;
+pub const ANY: u64 = 1;
 
 pub const QUIET: u64 = 2;
 
@@ -593,12 +594,15 @@ fn has_spare(s: &Shard) -> Bool {
 }
 
 // Whether what `choice` was made for is queued yet, for others than an idle owner to take. For
-// `ANY`, whether anything is, or a batch is on its way between two shards.
+// `ANY`, whether anything is, or a batch is on its way between two shards, or a timer has nobody that
+// looks for it.
 fn is_waiting(t: At<Table>, choice: u64) -> Bool with Futex {
     let at = shard_of(t, choice);
     if at.is_none() {
         let on = t.get().batches_on.load(SeqCst);
-        return shards(t).any(|s| has_spare(s.get())) || t.get().batches_off.load(SeqCst) != on
+        return shards(t).any(|s| has_spare(s.get()))
+            || t.get().batches_off.load(SeqCst) != on
+            || is_unkept(t)
     };
     lock(Word::new(at.0));
     let waits = has_spare(at.get());
@@ -670,7 +674,11 @@ impl Duty {
 
 #[inline(never)]
 fn spend(t: At<Table>, me: At<Shard>, choice: u64) with Futex, Heap, Host {
-    if let_go(t, choice) && t.get().watch.load(SeqCst) == 0 && is_waiting(t, choice) {
+    if !let_go(t, choice) || t.get().watch.load(SeqCst) != 0 { return };
+    // It may have been chosen to look for overdue timers. What an owner left to it before this,
+    // `is_waiting` sees.
+    if choice & SHARD == 0 { untell(t) };
+    if is_waiting(t, choice) {
         let _ = notify(t, me, At(0), choice);
     }
 }
@@ -690,7 +698,7 @@ pub fn any() -> Duty {
 
 // Whether a thread sleeps in `t` that has to be told of what this one published.
 #[inline]
-fn is_slept(t: At<Table>) -> Bool {
+pub fn is_slept(t: At<Table>) -> Bool {
     fence(SeqCst);
     t.get().sleepers.load(SeqCst) != 0
 }
@@ -709,7 +717,11 @@ pub fn notify(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool wi
 }
 
 #[inline(never)]
-fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with Futex, Heap, Host {
+pub fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with
+    Futex,
+    Heap,
+    Host,
+{
     let all = choice == QUIET;
     let choice = choice;
     for word in &t.get().napping, w in 0.. {
@@ -724,13 +736,13 @@ fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with F
             if !mine { continue };
             rouse(s.get().worker.load(Relaxed));
             if all { continue };
-            return !k.is_none()
+            return true
         }
     };
     if t.get().locked_sleepers.load(SeqCst) == 0 { return false };
     // Such a one has the lock from before its scan until it waits, so this waits for it to sleep.
     enter();
-    let handed = false;
+    let chosen = false;
     for w in waiters_from(t.get().sleeping) {
         if w.0 == my_waiter().0 || !k.is_none() && w.get().kind != NEXT { continue };
         let w = if all { w } else { looking(w) };
@@ -738,16 +750,16 @@ fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with F
         if !k.is_none() {
             let s: At<Shard> = At(w.get().of);
             let _ = push(s, k, 0);
-            choice = choice_of(s);
-            handed = true
+            choice = choice_of(s)
         };
         hold(t, choice);
         w.get().choice.store(choice, SeqCst);
         wake_waiter(w);
+        chosen = true;
         if !all { break }
     };
     leave();
-    handed
+    chosen
 }
 
 // Chooses the napping owner of `s` for `choice`, if nobody has: whether it did. The one place where
