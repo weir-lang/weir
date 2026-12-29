@@ -3394,6 +3394,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-bound-clause-holds-a-value-over-a-task-that-is-let-go** ❌ R-Bound: a clause with a guard for its value resumes a task, whose executor may end it past the guard (decision 16992)
 
+**R-bound-clause-installs-its-own-handler-in-a-closure** ❌ R-Bound: a clause that aborts past its `resume` installs its own handler in a closure it runs while it holds a value: what the inner one lets past is asked once (decision 16992)
+
 **R-bound-glue-cycle** ❌ R-Bound
 
 **A-bound-glue-unused-raise** ✅ R-Bound
@@ -3434,6 +3436,10 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-bound-terminates-declared-row** ✅ `pr` declares a row with `diverge`; inference meets it with `terminates`, leaving the other atoms, which `Quit` satisfies: its clause row is `{Stderr, Process}` with the root rows they run, `{io, block}` and `{halt}`, so the declared row names those ground atoms
 
+**A-clause-resumes-past-its-hop-and-its-finally** ✅ a clause that goes on past its `resume`, and a `finally` that resumes what is queued and guards that by a `par`; found by the mutate fuzz (decision 16992)
+
+**R-entryfact-written-past-an-exclusive-of-a-parameter** ❌ R-EntryFact, R-UnusedCap: a write of all that a parameter leads to, by an `&mut` of the parameter, ends what is known of its fields; found by the mutate fuzz (decision 16999)
+
 **R-envelope-callback-handed-on-past-a-clause-that-holds** ❌ R-Envelope: a callback is run, or handed to a function, in the body of a `with` whose clause holds a value over its `resume`: it may not abort (decision 16992)
 
 **R-envelope-terminal-callback-suspends-narrows** ❌ R-Conform
@@ -3450,9 +3456,13 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-linear-answer-of-any-type-is-left** ❌ R-Linear: what a `resume` answers in a clause is of a type that may be `linear`: a scope that ends with it leaks it (decision 16992)
 
+**A-linear-clause-resumes-in-a-guard-that-loops** ✅ a `with` in drop glue whose clause goes on past its `resume` into a guard: what is asked of the acts up to the last of a unit is of no other unit's; found by the mutate fuzz (decision 16992)
+
 **R-loan-callee-locks-past-a-handle** ❌ R-Loan: a function stores a borrow in a mutex that it is lent past a handle: what leads to the region holds it (decision 16991)
 
 **R-loan-store-of-a-sibling-field-under-its-writer** ❌ R-Loan: a struct's `&mut` is pointed at its own field, and the struct is lent `&mut` (decision 16993)
+
+**R-migrate-closure-beside-a-guards-closure** ❌ R-Migrate: a closure bound where an `on_abort` guards the literal, whose guard writes a closure too: the call runs the literal, and not the guard's; found by the mutate fuzz (decision 16992)
 
 **A-migrate-root-free-later** ✅ A box made after a suspension on `WorkStealing` and freed through the root's portable `Free`
 
