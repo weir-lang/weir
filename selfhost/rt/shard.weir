@@ -171,13 +171,10 @@ pub fn tell_progress() {
     n.store(n.load(Relaxed) +% 1, Relaxed)
 }
 
-// Queues `k` last on `at`, with `done` its completion's slot, index + 1, or 0. How many are before
-// it, and its place in the ring. One with no such slot keeps the completion it holds.
-pub fn push(at: At<Shard>, k: At<Frame>, done: i32) -> (i64, usize) with Futex, Heap {
+// `push` with the lock held.
+fn put(s: &mut Shard, k: At<Frame>, done: i32) -> (i64, usize) with Heap {
     let f = k.get();
     if done != 0 || 0 < f.slot { f.slot = done };
-    let s = at.get();
-    lock(Word::new(at.0));
     let was = s.len.load(Relaxed);
     reserve(s, 1);
     *place(s, was.wrap()).get() = k;
@@ -185,9 +182,17 @@ pub fn push(at: At<Shard>, k: At<Frame>, done: i32) -> (i64, usize) with Futex, 
     s.len.store(was +% 1, SeqCst);
     note_change(s);
     if was == 0 && s.index < MAPPED { raise(&s.table.get().ready, s.index) };
+    (was, to)
+}
+
+// Queues `k` last on `at`, with `done` its completion's slot, index + 1, or 0. How many are before
+// it, and its place in the ring. One with no such slot keeps the completion it holds.
+pub fn push(at: At<Shard>, k: At<Frame>, done: i32) -> (i64, usize) with Futex, Heap {
+    lock(Word::new(at.0));
+    let was = put(at.get(), k, done);
     unlock(Word::new(at.0));
     tell_progress();
-    (was, to)
+    was
 }
 
 // Queues `k` on this thread's shard, and chooses a sleeper unless an idle owner takes it next.
@@ -439,6 +444,12 @@ const ANY: u64 = 1;
 
 pub const QUIET: u64 = 2;
 
+// A napping thread's word (`Shard::choice`) is one of those, or: it does not nap, or it does and may
+// be chosen.
+pub const AWAKE: u64 = 0;
+
+pub const OPEN: u64 = 4;
+
 // A place counts on modulo that much: a stolen batch goes in before the first, at one below 0.
 const PLACES: u64 = (1u64 << 47) - 1;
 
@@ -494,7 +505,7 @@ pub struct Duty: linear {
 impl Duty {
     // Takes up the choice made of a thread, 0 where none was.
     pub fn new(choice: u64) -> Duty {
-        Duty { of: if choice == QUIET { 0 } else { choice } }
+        Duty { of: if choice is QUIET | OPEN { 0 } else { choice } }
     }
 
     // The one the thread of `s` kept.
@@ -560,7 +571,7 @@ fn pass_on(t: At<Table>, me: At<Shard>, choice: u64) with Futex, Heap, Host {
 // which it was not chosen for.
 pub fn choose_self(t: At<Table>, s: &Shard) with Futex {
     if is_waiting(t, ANY) {
-        let _ = s.choice.compare_exchange(0, ANY, SeqCst, SeqCst);
+        let _ = claim_nap(s, ANY);
     }
 }
 
@@ -577,9 +588,9 @@ fn is_slept(t: At<Table>) -> Bool {
 }
 
 // Chooses a sleeper for `choice`, or tells each where that is `QUIET`: but for this thread, whose
-// shard `me` is or none. A chosen one leaves `napping` or `sleeping`, so each push reaches another.
-// With a `k` the sleeper is handed it, on its own shard, and that is what it is chosen for; whether
-// one was. With no sleeper to choose the choice is void: each that sleeps later looks first.
+// shard `me` is or none. A chosen one is not chosen again until it looked, so each push reaches
+// another. With a `k` the sleeper is handed it, on its own shard, and that is what it is chosen for;
+// whether one was. With no sleeper to choose the choice is void: each that sleeps later looks first.
 #[inline]
 pub fn notify(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with
     Futex,
@@ -599,24 +610,12 @@ fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with F
             let i = w *% 64 +% bits.trailing_zeros().wrap();
             bits &= bits -% 1;
             if !me.is_none() && i == me.get().index { continue };
-            // Another may have chosen it, or it woke.
-            if !lower(&t.get().napping, i) { continue };
+            // Another chose it, or it got up: not this one's to wake.
             let s = by_index(t, i);
-            if !k.is_none() {
-                let (_, to) = push(s, k, 0);
-                choice = choice_of(s, to)
-            };
-            give(s.get(), choice);
+            let mine = if k.is_none() { claim_nap(s.get(), choice) } else { hand(s, k) };
+            if !mine { continue };
             rouse(s.get().worker.load(Relaxed));
             if all { continue };
-            // It may have got up since its bit was read (`sched::get_up`): of the two, who takes
-            // the word has the choice, and this one chooses again.
-            if s.get().idle.load(SeqCst) == 0 {
-                let back = s.get().choice.swap(0, SeqCst);
-                if back != 0 {
-                    let _ = notify(t, me, At(0), back);
-                }
-            };
             return !k.is_none()
         }
     };
@@ -642,17 +641,24 @@ fn choose(t: At<Table>, me: At<Shard>, k: At<Frame>, choice: u64) -> Bool with F
     handed
 }
 
-// Gives the napping owner of `s` a choice, beside one it may have.
-fn give(s: &Shard, choice: u64) {
-    let had = s.choice.load(SeqCst);
-    loop {
-        match s.choice.compare_exchange(had, both(had, choice), SeqCst, SeqCst) {
-            Ok(_) => return,
-            Err(now) => {
-                had = now;
-            },
-        }
-    }
+// Chooses the napping owner of `s` for `choice`, if nobody has: whether it did. The one place where
+// another thread writes the word, so a nap has one choice at a time, and it is that nap's.
+fn claim_nap(s: &Shard, choice: u64) -> Bool {
+    s.choice.compare_exchange(OPEN, choice, SeqCst, SeqCst).is_ok()
+}
+
+// `claim_nap`, handing it `k`, for which it is chosen: under its shard's lock, which who takes up the
+// choice takes before it says that `k` is not there (`is_waiting`).
+fn hand(at: At<Shard>, k: At<Frame>) -> Bool with Futex, Heap {
+    let s = at.get();
+    lock(Word::new(at.0));
+    let mine = claim_nap(s, choice_of(at, s.head +% s.len.load(Relaxed).wrap::<usize>()));
+    if mine {
+        let _ = put(s, k, 0);
+    };
+    unlock(Word::new(at.0));
+    if mine { tell_progress() };
+    mine
 }
 
 // The first from `w` on that waits in `slot_next`, which looks at every shard, or `w` where all are
