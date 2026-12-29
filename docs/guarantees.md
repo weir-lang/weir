@@ -19,7 +19,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 
 | § | monitor | reject cases with its `UNCHECKED` line (*monitored*) | of them inside Kernel W (*model-diffed*) | in the Lean machine | theorems the row cites, each found under model/KW |
 |---|---|---|---|---|---|
-| 8.1 | `region-liveness` | 148 | 44 | yes | none |
+| 8.1 | `region-liveness` | 148 | 45 | yes | none |
 | 8.2 | `object-liveness` | 309 | 96 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.3 | `linear` | 140 | 57 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.4 | `explicit-drop` | 112 | 38 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
@@ -39,11 +39,11 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.20 | `raw` | 99 | 0 | no | none |
 | 8.21 | `lock-thread` | 4 | 0 | no | none |
 | 8.22 | `effect-row` | 224 | 0 | no | none |
-| 8.23 | `frozen-referent` | 566 | 223 | yes | `w4_sound` |
+| 8.23 | `frozen-referent` | 566 | 226 | yes | `w4_sound` |
 | 8.24 | `noalias` | 80 | 15 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 75 | 9 | no | none |
 
-Corpus: 7979 cases, 5079 of them reject cases; 3440 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1701 cases, 1137 of them reject cases, 824 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 7979 cases, 5079 of them reject cases; 3440 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1710 cases, 1144 of them reject cases, 828 with an `UNCHECKED violation` line; 349 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 
