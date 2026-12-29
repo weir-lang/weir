@@ -4300,17 +4300,22 @@ impl<'p> Checker<'p> {
         let allowed = cl.kind.edges();
         if !esc.subset(allowed) {
             let extra = esc.minus(allowed);
-            // The kind is the op's declaration, the library's choice: say which one admits it.
-            let fix = match cl.kind {
-                Kind::Tail if extra.a && !extra.s => format!(
-                    " (an op declared without a kind is `tail`; to let its clauses abort, declare `{}` `fallible` in `{}`)",
-                    cl.op, h.effect
-                ),
-                _ => String::new(),
-            };
             let who = format!("`{}` clause `{}`", cl.kind, cl.op);
-            if let Some(x) = eff.breach(extra) {
+            // What a body it resumes takes is no op's of its own, and each edge that body's to drop.
+            let faults = match eff.breach(extra) {
+                Some(x) if x.op.is_none() => eff.beyond(Edges::ALL.minus(extra)),
+                x => x.into_iter().collect(),
+            };
+            for x in faults {
                 let at = x.at.unwrap_or(cl.span);
+                // The kind is the op's declaration, the library's choice: say which one admits it.
+                let fix = match cl.kind {
+                    Kind::Tail if x.verb == "abort" => format!(
+                        " (an op declared without a kind is `tail`; to let its clauses abort, declare `{}` `fallible` in `{}`)",
+                        cl.op, h.effect
+                    ),
+                    _ => String::new(),
+                };
                 let msg = format!("{}{fix}", x.against(&who));
                 let notes = self.way(&x, Some(at)).into_iter().collect();
                 self.err_blamed(Rule::Conform, at, msg, notes, vec![x.why]);

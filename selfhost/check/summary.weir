@@ -222,15 +222,13 @@ impl Summaries {
             match a.did {
                 Did::Call(_, caps) => called = caps,
                 Did::Lends(b, _, Given_::Literal(c)) | Did::Task(c, b, _, _) => {
-                    self.lent(cx, f, u, b, c, false, &mut out)
+                    self.lent(cx, f, u, b, c, &mut out)
                 },
                 // What a callee is handed comes after its call.
                 Did::Hands(g, at, Given_::Literal(c)) => {
-                    let own = enters_own(cx, f, u, c);
-                    out.sched.always |= own;
                     for &j in &handed_to(cx, f, g, at) {
                         let b = supplies_of(cx, called).get(usize::from(j)).copied() ?? continue;
-                        self.lent(cx, f, u, b, c, own, &mut out)
+                        self.lent(cx, f, u, b, c, &mut out)
                     }
                 },
                 _ => (),
@@ -336,24 +334,17 @@ impl Summaries {
         }
     }
 
-    // Code `c` of unit `u` runs in a clause of `b`, which holds its receiver meanwhile; `own`:
-    // whether a capability that `c` takes schedules.
-    fn lent(
-        &self,
-        cx: &mut Cx,
-        f: &Follow,
-        u: usize,
-        b: By,
-        c: CodeId,
-        own: Bool,
-        out: &mut Summary,
-    ) with Alloc, Panic {
+    // Code `c` of unit `u` runs in a clause of `b`, which holds its receiver meanwhile. What it does by a
+    // capability it takes is for who gives it that (R-Call clause 3).
+    fn lent(&self, cx: &mut Cx, f: &Follow, u: usize, b: By, c: CodeId, out: &mut Summary) with
+        Alloc,
+        Panic,
+    {
         let By::Param(of) = b else { return };
         let why = Fact::new();
         self.component(cx, f, u, b, Component::Shared, &mut why);
         if !why.holds() { return };
         let runs = Fact::new();
-        runs.always = own;
         for &a in f.acts_of(u, c) { self.scheduled(cx, f, u, a, &mut runs) };
         if runs.holds() { out.holds(of, &why) }
     }
@@ -578,18 +569,6 @@ fn taken(cx: &Cx, g: FnId, at: u32) -> &{cx} [CapTy] with Panic {
     let p = ps.get(usize::from(at)).copied() ?? return &[];
     let Ty::Fn(t) = cx.ty(p.ty) else { return &[] };
     cx.types.caps.at(cx.types.fn_of(t).caps)
-}
-
-// Whether the code of closure `c` of unit `u` enters a capability it takes, a clause of which may schedule.
-fn enters_own(cx: &Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, Panic {
-    f.enters(cx, u, c).iter().any(|b| {
-        let By::Closure(k) = *b else { return false };
-        f.owner(cx, k).0 == c.0
-            && f.owned_ty(cx, k).is_some_and(|t| {
-                let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
-                !is_calm(cx, t.effect) && !attrs.iter().any(|a| *a is BoundAttr::Quiet)
-            })
-    })
 }
 
 // Adds the capability parameters of unit `on.0` that its callback parameter `on.1` is run with, here or

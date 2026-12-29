@@ -483,9 +483,10 @@ impl Judge {
     fn entered(&self, u: usize, p: Point) -> Buf<By> with Alloc, Panic {
         let out: Buf<By> = Buf::new();
         let one = |p: Point| match p.runs {
-            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps, _) | Finally(_, caps, _) => {
+            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Finally(_, caps, _) => {
                 out.extend_from_slice(rows(&self.m.by, caps))
             },
+            Boxed(caps) | Named(caps, _) => out.extend_from_slice(rows(&self.m.by, caps)),
             Runs::Op(b, _, _) => out.push(b),
             _ => (),
         };
@@ -946,7 +947,7 @@ impl Judge {
                 if q.row < from || to <= q.row { continue };
                 for &m in &self.movers(cx, u, q) {
                     // What a `with` in the closure moves is none of the clause's frame.
-                    if m is Mover::Itself && from <= q.since { continue };
+                    if m is Mover::Itself && from < q.since { continue };
                     let n = match m {
                         Mover::Param(j) if !self.is_fixed(cx, u, m) => {
                             Need { of: j, is: What::Is(Nature::Stays) }
@@ -1178,10 +1179,11 @@ impl Judge {
                         if !out.admits.contains(&(i, says)) { out.admits.push((i, says)) }
                     },
                     Itself => {
-                        let strict = if let By::Installed(h, _, _) = b {
-                            cx.prog.handler(h).policy is Policy::Strict
-                        } else {
-                            false
+                        let strict = match b {
+                            By::Installed(h, _, _) => cx.prog.handler(h).policy is Policy::Strict,
+                            // Any that its bound admits may be.
+                            By::Closure(_) => true,
+                            _ => false,
                         };
                         let to = if strict { &mut out.strict } else { &mut out.others };
                         if !to.contains(&b) { to.push(b) }
@@ -1200,7 +1202,7 @@ impl Judge {
             Runs::Fn(g, caps) => {
                 used.append(&mut self.f.call_waits(cx, u, g, rows(&self.m.by, caps)))
             },
-            Runs::Callback(_, caps) | Boxed(caps, _) | Finally(_, caps, _) => {
+            Runs::Callback(_, caps) | Boxed(caps) | Named(_, caps) | Finally(_, caps, _) => {
                 for &b in rows(&self.m.by, caps) { if self.f.waits(cx, u, b) { used.push(b) } }
             },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { used.push(b) },
@@ -1592,7 +1594,7 @@ impl Judge {
                 out.push(Kept { how: Route::Nested(n.of), ..Kept::plain(by, Hold::Frame(n.from)) })
             }
         };
-        if let Runs::Boxed(caps, true) = p.runs {
+        if let Runs::Boxed(caps) = p.runs {
             if let Some(b) = frames::boxed_from(cx, &self.f, u, rows(&self.m.by, caps)) {
                 for &by in movers {
                     if b is By::Token(_, _) | By::Frees(_) { break };
@@ -1812,7 +1814,9 @@ impl Judge {
                 out.push(Mover::Callback(g));
                 for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) }
             },
-            Boxed(caps, _) => for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) },
+            Boxed(caps) | Named(_, caps) => {
+                for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) }
+            },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { self.by_cap(cx, u, b, &mut out) },
             // Glue out of view may do what the capabilities that end the value there may.
             Glue(_) => for &b in rows(&self.m.by, p.views) {
@@ -1863,7 +1867,7 @@ impl Judge {
                         if p.row < from || to <= p.row { continue };
                         for &m in &self.movers(cx, u, p) {
                             // A `with` in the closure moves none of the frames around it.
-                            if !(m is Mover::Itself) || p.since < from { add(&mut out, m) }
+                            if !(m is Mover::Itself) || p.since <= from { add(&mut out, m) }
                         }
                     }
                 }

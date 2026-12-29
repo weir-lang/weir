@@ -1103,8 +1103,8 @@ impl Eff {
 /// An edge some code takes that a limit on it excludes (`Eff::beyond`).
 pub(super) struct Beyond<'e> {
     /// The op it is through; `None` for an `abort(v)` or an exit out of a `with`.
-    op: Option<&'e str>,
-    verb: &'static str,
+    pub(super) op: Option<&'e str>,
+    pub(super) verb: &'static str,
     /// Where it arose.
     pub(super) at: Option<Span>,
     pub(super) why: Fact,

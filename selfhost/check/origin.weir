@@ -155,9 +155,9 @@ pub enum Act: forget copy {
     Fields(Name),
     // The callback ends there, with `.1` its value, and what it was lent with it.
     Unlocks(Lock, ValId),
-    // The body of a closure runs: one handed on, whose literal was made after row `.0`, or one called
+    // The body of closure `.1` runs: one handed on, whose literal was made after row `.0`, or one called
     // by name.
-    Runs(Option<usize>),
+    Runs(Option<usize>, u32),
     // Parameter `.0` of a closure called by name is `.1`.
     Passes(LocalId, ValId),
     // Nothing waits for the value, a `match`'s, whose binders have what it holds.
@@ -1163,6 +1163,34 @@ impl Trace {
     pub fn is_unlocked(&self, vs: Span<ValId>) -> Bool with Panic {
         if self.unlocked.is_empty() { return false };
         rows(&self.lists, vs).iter().any(|v| self.unlocked.iter().any(|l| l.0 == *v))
+    }
+
+    // Whether the body that call `k`, at row `at`, runs by its closure's name is there again before it.
+    pub fn ran(&self, k: u32, at: usize) -> Bool with Panic {
+        self.rows[usize::from(self.calls[k].from)..at].iter().any(|r| r.act is Act::Runs(None, _))
+    }
+
+    // Whether closure `a` is written in the body of closure `b`.
+    pub fn is_in(&self, a: usize, b: usize) -> Bool with Panic {
+        let (x, y) = (self.bodies[a].code, self.bodies[b].code);
+        // One that no path reaches has no nodes.
+        a != b && x.hi.0 != 0 && y.lo.0 <= x.lo.0 && x.hi.0 <= y.hi.0
+    }
+
+    // Whether closure `b` is only called by its name, and its body is there again at each call.
+    pub fn is_only_called(&self, b: usize) -> Bool with Panic {
+        let l = self.named(b) ?? return false;
+        self.rows.iter().enumerate().all(
+            |(at, r)| match r.act {
+                Act::Names(x) | Act::Gone(x, _) => x != l,
+                Act::Calls(k) => {
+                    let c = self.calls[k].what;
+                    !(if let Callee::Closure(d) = c { usize::from(d) == b } else { false })
+                        || self.ran(k, at)
+                },
+                _ => true,
+            },
+        )
     }
 
     // Where the literal of closure `b` is written.
@@ -2579,6 +2607,7 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
             if let Some(&j) = caps[..].get(k) { own.push((i, j)) }
         }
     };
+    let of = number(b);
     let b = cx.here.trace.bodies[b];
     if args.is_none() && !b.through && !b.tasks || b.code.hi.0 == 0 { return };
     let (lo, hi) = (usize::from(b.code.lo.0), usize::from(b.code.hi.0));
@@ -2586,7 +2615,7 @@ fn reruns(cx: &mut Cx, b: usize, given: Option<(Span<ValId>, &Buf<InstId>)>, lin
     if t.rows.len() + (t.nodes[hi].hi - t.nodes[lo].lo) > MOST { return };
     let from = at(cx);
     follows(cx, from);
-    acts(cx, Act::Runs(if args.is_some() { None } else { Some(b.row) }), line);
+    acts(cx, Act::Runs(if args.is_some() { None } else { Some(b.row) }, of), line);
     for &(i, j) in &own { acts(cx, Act::Given(i, j), line) };
     if let Some(vs) = args {
         for i in 0..b.code.params.count() {
