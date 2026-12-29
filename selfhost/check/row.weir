@@ -268,6 +268,9 @@ pub enum Did: forget copy {
     Exits(usize),
     // Ends the `with` of a handler with a `finally`, given these capabilities.
     Leaves(HandlerId, Span<By>),
+    // The clauses of handler `.0`, which act `.2` installed as `.1`, go on past their `resume`s, if they do
+    // more there (Cx::lingers).
+    Drives(HandlerId, CapId, usize),
     // Calls callback parameter `.0`, or a box, given these capabilities.
     Supplies(Option<LocalId>, Span<By>, Option<FnTyId>),
     // Calls a closure of the unit's by its name, `.4`, given these; what it captured depends on `.2`.
@@ -1386,6 +1389,13 @@ pub fn leaves(cx: &mut Cx, h: HandlerId, cs: &Buf<CapArg>) with Alloc, Panic {
     over(cx, h, caps)
 }
 
+// Notes that the body ends of the `with` that act `at` installs, whose clauses go on past it.
+pub fn drives(cx: &mut Cx, at: usize) with Alloc, Panic {
+    let Did::Install(h, c, _) = cx.row.act(at).did else { return };
+    let line = cx.at;
+    cx.row.note(Did::Drives(h, c, at), line)
+}
+
 // Notes the same of a `with` that was given `caps`.
 pub fn over(cx: &mut Cx, h: HandlerId, caps: Span<By>) with Alloc, Panic {
     let line = cx.at;
@@ -1848,7 +1858,11 @@ impl Follow {
                         && !k.generic)
                 },
                 Did::Install(h, _, _) => (self.state_uses(cx, h, i, false), Role::Alloc, true),
-                Did::Answers(h, _) => (self.uses_field(h, ANSWER), Role::Free, true),
+                Did::Answers(h, _) => (
+                    self.uses_field(h, ANSWER) || self.ends_answer(cx, h),
+                    Role::Free,
+                    true,
+                ),
                 _ => (false, Role::Alloc, false),
             };
             if enters { out.push(Entry { on, role, held, seen }) };
@@ -1901,12 +1915,16 @@ impl Follow {
         false
     }
 
-    // Whether a clause of `h` ends the value of its `with`'s body.
+    // Whether a clause of `h` ends the value of its `with`'s body, or drops it, which releases an owner.
     fn ends_answer(&self, cx: &Cx, h: HandlerId) -> Bool with Panic {
         let s = self.units_of(h);
         for v in usize::from(s.at)..usize::from(s.at + s.len) {
             for &a in self.acts(v) {
-                if let Did::Ends(t, _) = a.did && cx.ty(t) is Ty::Answer { return true }
+                match a.did {
+                    Did::Ends(t, _) => if cx.ty(t) is Ty::Answer { return true },
+                    Did::Forgets => return true,
+                    _ => (),
+                }
             }
         };
         false
@@ -2800,6 +2818,23 @@ impl Follow {
                 for r in &self.open[self.finally_of(h) ?? return] {
                     let i = usize::from(r.of ?? continue);
                     if i < caps.len() { self.goes(cx, u, caps[i], r.op, out) }
+                };
+                return
+            },
+            Did::Drives(h, c, at) => {
+                if !cx.lingers.contains(&h) { return };
+                let had: Buf<Name> = Buf::new();
+                for &b in &self.did[at + 1..self.places(u).1] {
+                    if let Did::Drives(_, d, _) = b.did && d == c { break };
+                    for &(by, op) in &self.entered(cx, u, b) {
+                        let By::Installed(_, d, _) = by else { continue };
+                        if d != c || had.contains(&op) { continue };
+                        had.push(op);
+                        let v = self.clause_of(cx, h, op) ?? continue;
+                        if !self.runs_past(cx, v) { continue };
+                        let runs = Act { did: Did::Perform(by, op, Down::No), ..a };
+                        for &(b, op) in &self.unshielded(cx, u, runs) { self.goes(cx, u, b, op, out) }
+                    }
                 };
                 return
             },
