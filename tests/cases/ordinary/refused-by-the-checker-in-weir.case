@@ -1,0 +1,71 @@
+# An ordinary program is accepted: the ones the checker in Weir refuses yet (tests/cases/self.known), which move
+# to their theme's file once it takes them. Each runs clean under the monitors.
+-- file lock-twice.weir
+struct S { w: &mut Box<Int>, p: &Int }
+fn wS(s: &mut S) with Alloc { *s.w = Box::new(4) }
+fn main() -> Int with Alloc, Lock { let y = Box::new(2); let z = 0; let m = mutex(S { w: &mut y, p: &z }); m.with_lock(|h| { wS(h) }); m.with_lock(|h| { wS(h) }); *y }
+-- run weir run lock-twice.weir
+-- out
+outcome: value 4
+trace: 
+-- file lock-kept-rc.weir
+struct Tz { z: &mut &mut Int }
+struct Tv { z: &mut Int }
+struct Hv { m: &Mutex<Tv> }
+fn main() -> Int with Alloc, Free, Lock { let x = 1; let u = 0; let w = &mut x; let y = 1; let n = mutex(Tv { z: &mut y }); let m = mutex(Tz { z: &mut w }); let r = &m; let q = &r; let s = &n; let hv = Hv { m: &n }; let k = rc(mutex(Tv { z: &mut u })); let j = &k; j.with_lock(|t| { *t.z = 4 }); j.with_lock(|t| { *t.z = 5 }); let i = rc_clone(j); i.with_lock(|t| { *t.z = 6 }); j.with_lock(|t| { *t.z = 5 }); 0 }
+-- run weir run lock-kept-rc.weir
+-- out
+outcome: value 0
+trace: 
+-- err
+«...»
+-- file lock-callee.weir
+struct S { w: &mut Int, n: Int }
+fn bump(s: &mut S) { *s.w = *s.w +% 1; s.n = s.n +% 1 }
+fn main() -> Int with Lock { let k = 4; { let m = mutex(S { w: &mut k, n: 0 }); m.with_lock(|t| bump(t)); m.with_lock(|t| bump(t)) }; k }
+-- run weir run lock-callee.weir
+-- out
+outcome: value 6
+trace: 
+-- file lock-readfn.weir
+struct S { w: &mut Int, n: Int }
+fn peek(m: &Mutex<&mut S>) -> Int with Lock { m.with_lock(|t| *t.w +% t.n) }
+fn main() -> Int with Lock { let n = 4; let s = S { w: &mut n, n: 1 }; let m = mutex(&mut s); let p = &*s.w; let k = peek(&m); *p +% k }
+-- run weir run lock-readfn.weir
+-- out
+outcome: value 9
+trace: 
+-- file lock-readlock.weir
+struct S { w: &mut Int }
+fn main() -> Int with Lock { let n = 4; let s = S { w: &mut n }; let m = mutex(&mut s); let p = &*s.w; let k = m.with_lock(|t| *t.w); *p +% k }
+-- run weir run lock-readlock.weir
+-- out
+outcome: value 8
+trace: 
+-- file m03-selfloan-mut-callee-via-ref.weir
+struct S { x: Int, y: Int, q: &mut Int }
+fn poke(v: &mut &mut Int) { **v = 7 }
+fn main() -> Int {
+    let z = 0;
+    let s = S { x: 41, y: 0, q: &mut z };
+    s.q = &mut s.x;
+    let a = *s.q;
+    poke(&mut s.q);
+    a +% *s.q
+}
+-- run weir run m03-selfloan-mut-callee-via-ref.weir
+-- out
+outcome: value 48
+trace: 
+-- file q-reads.weir
+enum E { Own(&mut Box<Int>), See(&Int), Off }
+struct V { a: E, b: E }
+struct Q { v: &mut V, p: &Int }
+struct X { a: &mut &Int, b: &Int }
+fn eo(e: &E) -> &Int { match e { See(p) => *p, Own(m) => &***m, Off => &0 } }
+fn x1(g: X) { *g.a = g.b }
+fn main() -> Int { let z = 0; let h0: V = V { b: See(&z), a: Off }; let h: Q = Q { v: &mut h0, p: &z }; x1(X { b: eo(&h.v.b), a: &mut h.p }); *h.p }
+-- run weir run q-reads.weir
+-- out
+outcome: value 0
+trace: 
