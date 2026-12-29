@@ -462,6 +462,7 @@ holes! { |o, d|
     state_slot_loan 30 [Loan] (o);
     value_holds_both 30 [Loan] (o);
     callee_tells 30 [Loan, Store] (o);
+    glue_refill_loop 30 [ExplicitDrop] (o);
     delta_state_cap 30 [Loan] (o);
     state_handle_payload 30 [Loan, Spawn] (o);
     state_owner_thread 90 [Migrate] (o);
@@ -17574,6 +17575,33 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}() -> Int {{\n    let n = 1; let m = 2; let c = 3; {def} {main}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Drop glue stores to a field it moved out before a loop, inside it (W-ExplicitDrop, decision
+    /// 16982). The twins: glue that still has the field and destroys it first each time, a loop
+    /// left at its first store, and a store after the loop.
+    fn glue_refill_loop(&mut self, out: &mut Vec<String>) {
+        let [s, q, name] = ["GrS", "GrQ", "glue_refill_loop"].map(|n| self.fresh(n));
+        let new = format!("self.a = {s} {{ k: i }}");
+        let gone = "let x = self.a; destroy x;";
+        let body = match self.rng.below(6) {
+            0 | 1 => format!("{gone} for i in 0..self.n {{ {new} }}"),
+            2 => format!("{gone} for i in 0..self.n {{ if i < 5 {{ {new} }} else {{ () }} }}"),
+            3 => format!("for i in 0..self.n {{ {gone} {new} }}"),
+            4 => format!("{gone} for i in 0..self.n {{ {new}; break }}"),
+            _ => format!("{gone} let i = 7; {new}"),
+        };
+        self.items.push(format!(
+            "struct {s}: destruct {{ k: Int }} drop {{ event(\"s\") }}"
+        ));
+        self.items.push(format!(
+            "struct {q}: destruct {{ a: {s}, n: Int }} drop {{ {body} }}"
+        ));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let q = {q} {{ a: {s} {{ k: 0 }}, n: 2 }}; destroy q; 1 }}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);

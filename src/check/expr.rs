@@ -2300,15 +2300,23 @@ impl<'p> Checker<'p> {
     }
 
     /// Ownership must be the same at a loop's entry and at its back edge, a `held` parameter's
-    /// too, owed though its `fn` type is a copy's (R-Held clause 1).
+    /// too, owed though its `fn` type is a copy's (R-Held clause 1). Drop glue's field, which the
+    /// field glue after the body destroys, is owed here all the same: the next iteration's store
+    /// comes before that.
     fn loop_head_owned(&mut self, ctx: &Ctx, entry: &Flow, back: &Flow, n0: usize, span: Span) {
         for id in ctx.in_scope().filter(|&id| id < n0) {
             let l = &ctx.locals[id];
             let (before, after) = (entry.get(id), back.get(id));
+            let refilled = || {
+                matches!(l.kind, LocalKind::SelfField { glue: true, .. })
+                    && !entry.may_own(id)
+                    && back.may_own(id)
+                    && self.local_must_destroy(l)
+            };
             let (rule, what) = if before && !after && (l.held_param || !self.local_is_copy(l)) {
                 let what = "declared outside the loop and moved inside it: the next iteration would use it again";
                 (Rule::Move, what)
-            } else if !before && after && self.owes(l) {
+            } else if !before && after && self.owes(l) || refilled() {
                 let what =
                     "owned again when the loop repeats: the next iteration overwrites or leaks it";
                 let linear = self.local_is_linear(l);
