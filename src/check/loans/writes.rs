@@ -312,6 +312,8 @@ impl Checker<'_> {
     /// `&mut` does (`write_behind`): it ends every loan of what those point to but those in
     /// `keep` and those the payloads hold, and is a write of each parameter the borrow reaches,
     /// a handle's payload being no holder here, or that reaches what it writes (R-Footprint).
+    /// A shared borrow of the mutex, or of what leads to it, freezes nothing past the lock, so
+    /// it lives on: what is written is reached through the mutex alone.
     pub(in crate::check) fn lock_ends_loans(
         &mut self,
         ctx: &mut Ctx,
@@ -320,17 +322,26 @@ impl Checker<'_> {
         keep: &BTreeSet<usize>,
         cause: (String, Span),
     ) {
-        let mut written = self.behind_mut(ctx, flow, holders);
-        written.extend(flow.reach(mutex));
-        ctx.note_reaches_all(&written);
-        if ctx.nodes.loans.is_empty() {
+        let behind = self.behind_mut(ctx, flow, holders);
+        ctx.note_reaches_all(&(&behind | &flow.reach(mutex)));
+        if behind.is_empty() || ctx.nodes.loans.is_empty() {
             return;
         }
+        let leads = |l: &usize| {
+            (ctx.nodes.loans.get(l)).is_some_and(|loan| {
+                !loan.excl
+                    && loan.base.is_disjoint(&behind)
+                    && !flow.reach(&loan.base).is_disjoint(holders)
+            })
+        };
+        let keep: BTreeSet<usize> = (flow.origins.held_loans().filter(leads))
+            .chain(keep.iter().copied())
+            .collect();
         let target = LoanPlace {
             base: holders.clone(),
             ..LoanPlace::default()
         };
-        self.write_behind(ctx, flow, &target, keep, cause);
+        self.write_behind(ctx, flow, &target, &keep, cause);
     }
 
     /// Code writing below a place of `target`'s storage unseen (a callee, by its footprint)
