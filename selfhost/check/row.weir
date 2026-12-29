@@ -386,6 +386,11 @@ pub fn aborts(k: Kind) -> Bool {
     k is Kind::Fallible | Kind::Raise | Kind::Once
 }
 
+// Whether an op of kind `k` may pause.
+pub fn pauses(k: Kind) -> Bool {
+    k is Kind::Linear | Kind::Once
+}
+
 // A `within` block, and the acts noted while it was judged.
 pub struct Block_: forget copy {
     pub limit: Admits,
@@ -2439,6 +2444,11 @@ impl Follow {
                 let Some(p) = cx.prog.published(f) else { return out };
                 for &(i, op) in rows(&cx.prog.aborts, p.aborts) {
                     if usize::from(i) < caps.len() { out.push((caps[i], op)) }
+                };
+                // One that waits may be cancelled there, and is among those.
+                for &(i, op) in rows(&cx.prog.aborts, p.pauses) {
+                    let b = caps.get(usize::from(i)).copied() ?? continue;
+                    if !out.contains(&(b, op)) { out.push((b, op)) }
                 }
             },
             // It may be any closure of that type.
@@ -2447,7 +2457,7 @@ impl Follow {
                     let b = rows(&cx.row.by, caps).get(k).copied() ?? break;
                     for &i in rows(&cx.prog.effect_ids, cx.prog.effect(c.effect).includes) {
                         for o in rows(&cx.prog.ops, cx.prog.effect(i).ops) {
-                            if kind_in(cx, *c, o.name).is_some_and(|k| aborts(k)) {
+                            if kind_in(cx, *c, o.name).is_some_and(|k| aborts(k) || pauses(k)) {
                                 out.push((b, o.name))
                             }
                         }
@@ -2986,30 +2996,48 @@ impl Follow {
     }
 
     // The capabilities of unit `u` that act `a` may suspend through as it gives them to the code it
-    // calls, each with an op that does.
+    // calls or that ends a value, each with an op that does: by what that code does with them, or
+    // whatever they have where it is not seen (R-Call clause 2).
     pub fn waited(&self, cx: &Cx, u: usize, a: Act) -> Buf<(By, Name)> with Alloc, Panic {
         let out: Buf<(By, Name)> = Buf::new();
-        for &b in &self.lets_out(cx, u, a) {
-            if let Some(op) = self.wait_of(cx, u, b) { out.push((b, op)) }
+        match a.did {
+            Did::Call(_, _) | Did::Ends(_, _) => {
+                let caps = self.caps_of(cx, u);
+                for &(b, op) in &self.ops_of(cx, a, true) {
+                    if self.kind_of(cx, caps, b, op).is_some_and(|k| pauses(k)) { out.push((b, op)) }
+                }
+            },
+            Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) => {
+                for &b in supplies_of(cx, caps) {
+                    if let Some(op) = self.wait_of(cx, u, b) { out.push((b, op)) }
+                }
+            },
+            _ => (),
         };
         out
     }
 
-    // The capabilities of unit `u` that act `a` may suspend through as it gives them to the code it
-    // calls or that ends a value: whatever that does with them (R-Call).
+    // Those capabilities, each once.
     pub fn lets_out(&self, cx: &Cx, u: usize, a: Act) -> Buf<By> with Alloc, Panic {
         let out: Buf<By> = Buf::new();
-        match a.did {
-            Did::Call(_, caps)
-            | Did::Unboxes(caps, _)
-            | Did::Supplies(_, caps, _)
-            | Did::Fits(caps, _, _, _, _) => { out.extend_from_slice(supplies_of(cx, caps)) },
-            Did::Ends(_, _) => {
-                for (_, caps) in self.supplied(cx, a) { out.extend_from_slice(caps) }
-            },
-            _ => (),
+        for &(b, _) in &self.waited(cx, u, a) { if !out.contains(&b) { out.push(b) } };
+        out
+    }
+
+    // Those of `caps`, given to a call of `g` in unit `u`, that it may suspend through.
+    pub fn call_waits(&self, cx: &Cx, u: usize, g: FnId, caps: &[By]) -> Buf<By> with Alloc, Panic {
+        let own = self.caps_of(cx, u);
+        let out: Buf<By> = Buf::new();
+        let add = |i: u32, op: Name| {
+            let b = caps.get(usize::from(i)).copied() ?? return;
+            if out.contains(&b) { return };
+            if self.kind_of(cx, own, b, op).is_some_and(|k| pauses(k)) { out.push(b) }
         };
-        out.retain(|b| self.waits(cx, u, *b));
+        if let Some(p) = cx.prog.published(g) {
+            for &(i, op) in rows(&cx.prog.aborts, p.pauses) { add(i, op) }
+        } else if let Some(v) = self.unit_of(g) {
+            for r in &self.reach[v] { if let Some(i) = r.of { add(i, r.op) } }
+        };
         out
     }
 

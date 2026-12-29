@@ -41,7 +41,8 @@ use check::prints::{Done, Mark};
 use check::published;
 use check::puts;
 use check::puts::{Put, written};
-use check::row::{Atom, By, cap_at};
+use check::row;
+use check::row::{Atom, By, Follow, cap_at};
 use check::show;
 use check::slots;
 use check::supply::{Need, What};
@@ -862,6 +863,22 @@ fn given(cx: &Cx, g: FnId, d: &FnDecl, p: u32, out: &mut Buf<u8>) with Alloc, Pa
     }
 }
 
+// The ops of its capabilities `caps` by which unit `u` may pause, in the order of those and by name.
+fn paused(cx: &Cx, f: &Follow, u: usize, caps: Span<decl::CapParam>) -> Buf<(u32, String)> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<(u32, String)> = Buf::new();
+    for r in f.reach_of(u) {
+        let i = r.of ?? continue;
+        if !f.kind_of(cx, caps, By::Param(i), r.op).is_some_and(|k| row::pauses(k)) { continue };
+        out.push((i, show::text(cx, r.op)))
+    };
+    out.sort();
+    out.dedup();
+    out
+}
+
 // What the code of `b` does.
 fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
     if by.f.diverges_at(b.u) { out.extend_from_str("may diverge\n") };
@@ -876,6 +893,12 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
         )
     };
     if !asks.is_empty() { out.push(b'\n') };
+    let pauses = paused(cx, by.f, b.u, b.caps);
+    for (of, op) in &pauses, i in 0.. {
+        let c = rows(&cx.prog.caps, b.caps)[*of].name;
+        append_fmt(out, f"{if i == 0 { "pauses: " } else { ", " }}{cx.names.text(c)}.{op}")
+    };
+    if !pauses.is_empty() { out.push(b'\n') };
     if sum.sched.holds() {
         out.extend_from_str("scheduling point: ");
         fact(cx, b.caps, &sum.sched, out)

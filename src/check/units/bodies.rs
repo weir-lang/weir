@@ -507,6 +507,7 @@ impl<'p> Checker<'p> {
             }
         }
         let aborts = abort_facts(&eff, &cap_uids);
+        let pauses = pause_ops(&eff, &cap_uids, bounds);
         let sched = param_fact(&eff.sched_why(), &cap_uids);
         let holds_loans = param_holds(&eff, &cap_uids);
         // An S edge on a capability parameter is the call's own (`call_eff`), with the
@@ -535,6 +536,7 @@ impl<'p> Checker<'p> {
             callbacks: envs,
             migrates: param_fact(&moves.strict_why(), &cap_uids),
             aborts,
+            pauses,
             holds_params: (ctx.held_params(&param_refs).into_iter())
                 .map(|(i, why)| (i, param_fact(&why, &cap_uids)))
                 .collect(),
@@ -882,21 +884,11 @@ impl<'p> Checker<'p> {
             let rule = self.ground_rule(a, at);
             self.err_noted(rule, at, msg, vec![note()]);
         }
-        let edges = eff.edges();
-        if !edges.subset(bound.edges) {
-            let extra = edges.minus(bound.edges);
-            let msg = format!(
-                "the body of `{}` takes edges {edges}, but `{alias}` admits only edges {}",
-                f.name, bound.edges
-            );
-            let at = eff.edge_site(extra).unwrap_or(f.span);
-            self.err_blamed(
-                Rule::Residual,
-                at,
-                msg,
-                vec![note()],
-                vec![eff.edges_why(extra)],
-            );
+        for x in eff.beyond(bound.edges) {
+            let msg = format!("{x}, but `{}` promises not to", f.name);
+            let notes = x.through(f.body).into_iter().chain([note()]).collect();
+            let at = x.at.unwrap_or(f.span);
+            self.err_blamed(Rule::Residual, at, msg, notes, vec![x.why]);
         }
     }
 
@@ -1026,6 +1018,7 @@ impl<'p> Checker<'p> {
         let kept = export_kept(&eff.kept, |u| cap_uids.iter().position(|c| c == u));
         InstSummary {
             migrates: param_fact(&moves.strict_why(), &cap_uids),
+            pauses: pause_ops(&eff, &cap_uids, bounds),
             sched: param_fact(&eff.sched_why(), &cap_uids),
             holds_loans: param_holds(&eff, &cap_uids),
             loans,

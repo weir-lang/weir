@@ -755,10 +755,15 @@ fn needed(cx: &mut Cx, f: &Follow, u: usize, out: &mut Buf<Need>) with Alloc, Pa
                 },
                 _ => (),
             };
+            let paused = if a.did is Did::Call(_, _) { Some(f.lets_out(cx, u, a)) } else { None };
             for &b in &used {
                 let By::Param(of) = b else { continue };
                 // One that suspends is told of by itself.
-                if f.waits(cx, u, b) { continue };
+                let told = match &paused {
+                    Some(p) => p.contains(&b),
+                    None => f.waits(cx, u, b),
+                };
+                if told { continue };
                 let n = Need { of, is: What::Is(Nature::Quiet) };
                 if out.contains(&n) || declares(cx, f, u, n) { continue };
                 out.push(n);
@@ -866,11 +871,14 @@ fn needs_of(cx: &mut Cx, f: &Follow, u: usize, a: Act, ends: Bool, out: &mut Buf
     let caps = f.caps_of(cx, u);
     let ops = f.entered(cx, u, a);
     // One that may not suspend is told of both edges there (R-Conform).
-    let settled = if let Unit_::Clause(h, i) = f.units[u].is {
-        let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[i];
-        c.kind is Kind::Tail | Kind::Fallible | Kind::Terminal && !allocates(cx, h)
-    } else {
-        false
+    let settled = match f.units[u].is {
+        Clause(h, i) => {
+            let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[i];
+            c.kind is Kind::Tail | Kind::Fallible | Kind::Terminal && !allocates(cx, h)
+        },
+        // Nor one that its limit lets neither pause nor abort (R-Residual clause 4).
+        Fn(g) => cx.prog.fun(g).limit.is_some_and(|l| !l.aborts && !l.suspends),
+        _ => false,
     };
     for &(b, op) in &ops {
         let By::Param(of) = b else { continue };

@@ -200,13 +200,15 @@ impl EffWhy {
 }
 
 /// The innermost expression that first contributed each atom and edge of an `Eff`, by span
-/// (and by node for an A edge, whose message names its op or callee). Entries outlive what
-/// `without_level` removes; lookups go through the `Eff`'s sets.
+/// (and by node for an A edge, whose message names its op or callee), and of each op an edge is
+/// taken through. Entries outlive what `without_level` removes; lookups go through the `Eff`'s
+/// sets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Sites {
     atoms: VecMap<(Atom, Level), Span>,
     aborts: VecMap<Level, (Span, ExprId)>,
     susp: VecMap<Level, Span>,
+    takes: VecMap<Take, Span>,
     diverge: Option<Span>,
 }
 
@@ -215,6 +217,7 @@ impl Sites {
         self.atoms.first_wins(o.atoms);
         self.aborts.first_wins(o.aborts);
         self.susp.first_wins(o.susp);
+        self.takes.first_wins(o.takes);
         self.diverge = self.diverge.or(o.diverge);
     }
 }
@@ -501,12 +504,14 @@ impl Eff {
         e.given = (given.iter())
             .map(|(g, i, u)| (g.clone(), *i, u.and_then(|u| (r.uid)(u))))
             .collect();
-        e.takes = (takes.iter())
-            .filter_map(|t| {
-                let cap = (r.uid)(t.cap)?;
-                Some(Take { cap, ..t.clone() })
-            })
-            .collect();
+        for t in takes {
+            let Some(cap) = (r.uid)(t.cap) else { continue };
+            let to = Take { cap, ..t.clone() };
+            if let Some(at) = sites.takes.get(t) {
+                e.sites.takes.or_insert_with(to.clone(), || *at);
+            }
+            e.takes.insert(to);
+        }
         for (who, u, op) in kept {
             let Some(u) = (r.uid)(*u) else { continue };
             let mut add = |who| _ = e.kept.insert((who, u, op.clone()));
@@ -622,6 +627,7 @@ impl Eff {
                     atoms: site_atoms,
                     aborts: site_aborts,
                     susp: site_susp,
+                    takes: site_takes,
                     diverge: site_diverge,
                 },
             why: _,
@@ -650,6 +656,7 @@ impl Eff {
             && site_atoms.is_empty()
             && site_aborts.is_empty()
             && site_susp.is_empty()
+            && site_takes.is_empty()
     }
     pub(super) fn join(&mut self, o: Eff) {
         if o.adds_nothing() {
@@ -964,6 +971,11 @@ impl Eff {
         for &l in &self.susp {
             s.susp.or_insert_with(l, || span);
         }
+        for t in &self.takes {
+            if !s.takes.contains_key(t) {
+                s.takes.or_insert_with(t.clone(), || span);
+            }
+        }
         if self.diverge {
             s.diverge.get_or_insert(span);
         }
@@ -1002,6 +1014,55 @@ impl Eff {
             .filter_map(|l| self.sites.aborts.get(l).copied())
             .min()
     }
+    /// The ops of instance `uid` this code may pause through (`takes`): its own performs', and
+    /// those a call, a `destroy` or a handler installed over it takes S edges by.
+    pub(super) fn pauses(&self, uid: usize) -> BTreeSet<String> {
+        (self.takes.iter())
+            .filter(|t| t.susp && t.cap == uid)
+            .map(|t| t.op.clone())
+            .collect()
+    }
+    /// The op the first of the `takes` that `pick` selects is through, and where.
+    fn first_take(&self, pick: impl Fn(&Take) -> bool) -> Option<(&str, Span)> {
+        (self.takes.iter())
+            .filter(|t| pick(t))
+            .filter_map(|t| Some((t.op.as_str(), *self.sites.takes.get(t)?)))
+            .min_by_key(|&(op, at)| (at, op))
+    }
+    /// What this code does that a limit admitting only edges `admitted` excludes (R-Residual
+    /// clause 5): the first op it may pause through, then the first other one it may abort
+    /// through. An op's cancellation is of its pause, so where that is excluded it is no second
+    /// fault.
+    pub(super) fn beyond(&self, admitted: Edges) -> Vec<Beyond<'_>> {
+        let mut out = Vec::new();
+        let paused = !admitted.s && !self.susp.is_empty();
+        if paused {
+            let first = self.first_take(|t| t.susp);
+            out.push(Beyond {
+                op: first.map(|(op, _)| op),
+                verb: "pause",
+                at: first.map(|(_, at)| at).or(self.edge_site(ONLY_S)),
+                why: self.susp_why(|_| true),
+            });
+        }
+        if !admitted.a {
+            let of = |c: &Cause, t: &Take| matches!(c, Cause::Cap(u, Narrowing::Kind(op, _)) if t.cap == *u && t.op == *op);
+            let mut why = self.aborts_why(|_| true);
+            if paused {
+                why.retain(|c| !self.takes.iter().any(|t| t.susp && of(c, t)));
+            }
+            if !why.is_empty() {
+                let first = self.first_take(|t| why.iter().any(|c| of(c, t)));
+                out.push(Beyond {
+                    op: first.map(|(op, _)| op),
+                    verb: "abort",
+                    at: first.map(|(_, at)| at).or(self.edge_site(ONLY_A)),
+                    why,
+                });
+            }
+        }
+        out
+    }
     pub(super) fn diverge_site(&self) -> Option<Span> {
         self.sites.diverge.filter(|_| self.diverge)
     }
@@ -1017,6 +1078,45 @@ impl Eff {
             s.insert(Atom::Ground(GroundAtom::Diverge));
         }
         s
+    }
+}
+
+/// An edge some code takes that a limit on it excludes (`Eff::beyond`).
+pub(super) struct Beyond<'e> {
+    /// The op it is through; `None` for an `abort(v)` or an exit out of a `with`.
+    op: Option<&'e str>,
+    verb: &'static str,
+    /// Where it arose.
+    pub(super) at: Option<Span>,
+    pub(super) why: Fact,
+}
+
+/// `` `sleep` may pause ``.
+impl fmt::Display for Beyond<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.op {
+            Some(op) => write!(f, "`{op}` may {}", self.verb),
+            None => write!(f, "this code may {}", self.verb),
+        }
+    }
+}
+
+impl Beyond<'_> {
+    /// Where `body` takes it in a call, by a callee whose name does not say the op.
+    pub(super) fn through(&self, body: &Block) -> Option<Note> {
+        let (op, at) = (self.op?, self.at?);
+        let call = find_expr(body, |e| {
+            e.span == at && matches!(e.kind, ExprKind::Call { .. })
+        })?;
+        let ExprKind::Call { callee, .. } = &call.kind else {
+            return None;
+        };
+        // An item is `name__its__module` in Core W.
+        (callee.split("__").next() != Some(op)).then(|| Note {
+            span: at,
+            msg: format!("`{callee}`, called here, may {} through `{op}`", self.verb),
+            surface: None,
+        })
     }
 }
 

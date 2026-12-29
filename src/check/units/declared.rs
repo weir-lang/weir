@@ -308,6 +308,15 @@ impl<'p> Checker<'p> {
                 };
                 s.aborts.entry(i).or_default().insert(cause);
             }
+        } else if let Some(r) = l.strip_prefix("pauses: ") {
+            for c in split_list(r) {
+                let (i, op) = cap_op(n, c)?;
+                let k = top.bounds.get(i).and_then(|b| b.assumed().kinds.get(op));
+                if !k.is_some_and(|k| k.suspends()) {
+                    return Err(format!("`{c}` cannot pause"));
+                }
+                s.pauses.entry(i).or_default().insert(op.to_string());
+            }
         } else if let Some(r) = l.strip_prefix("holds the loan of ") {
             let (c, f) = (r.split_once(" at a scheduling point: "))
                 .ok_or_else(|| format!("`{l}` is no interface line"))?;
@@ -495,6 +504,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         callbacks,
         migrates,
         aborts,
+        pauses,
         holds_params,
         enters_backings,
         borrows_caps,
@@ -614,6 +624,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         && fact(migrates, &y.migrates)
         && fact(sched, &y.sched)
         && facts(aborts, &y.aborts)
+        && (pauses.iter()).all(|(i, f)| y.pauses.get(i).is_some_and(|g| f.is_subset(g)))
         && facts(holds_params, &y.holds_params)
         && enters_backings.is_subset(&y.enters_backings)
         && facts(holds_loans, &y.holds_loans)
@@ -813,6 +824,7 @@ mod tests {
             callbacks,
             migrates,
             aborts,
+            pauses,
             holds_params,
             enters_backings,
             borrows_caps,
@@ -882,6 +894,7 @@ mod tests {
                     None => (i, fixed()),
                 })
                 .collect(),
+            pauses,
             holds_params: each(&holds_params),
             enters_backings,
             borrows_caps,

@@ -24,6 +24,7 @@ function!(
     callbacks,
     migrates,
     aborts,
+    pauses,
     holds_params,
     enters_backings,
     borrows_caps,

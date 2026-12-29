@@ -640,28 +640,31 @@ impl<'p> Checker<'p> {
         let frees = self.supply_frees(Some(ctx), &dr.frees, site, blame);
         let mut eff = call_eff(&frees, None, Reach::default(), None);
         let reach = self.glue_reach(ty);
-        let mut glue = self.supply_glue(Some(ctx), &dr.glue, site, blame);
+        let glue = self.supply_glue(Some(ctx), &dr.glue, site, blame);
         // The glue at a type parameter is unseen: this point does what its pool may (R-Unseen).
         let mut here = Eff::default();
         Unseen::Glue(&param_used).run(&mut here);
-        glue.used.extend(param_used);
-        let used = std::mem::take(&mut glue.used);
+        let used = || (glue.runs.iter().flat_map(|(_, got)| got)).chain(&param_used);
         // The glue performs through these capabilities, and a box's reclaim through its
         // `Free`s: their instances must still be alive, and their clauses write here what they
         // write at a perform (`enter_op`; R-Spawn clause 13).
-        for c in &used {
+        for c in used() {
             self.cap_use(ctx, flow, c, &c.sig.key(), span);
         }
-        for c in used.iter().chain(&frees) {
+        for c in used().chain(&frees) {
             if c.level != OPAQUE
                 && let Some(h) = c.node
             {
                 self.run_writes(ctx, flow, h, Some((&[], None)), span);
             }
         }
-        let resolved = used.iter().chain(&frees).map(|c| c.uid);
+        let resolved = used().chain(&frees).map(|c| c.uid);
         self.stale_use(ctx, flow, resolved.collect::<Vec<_>>(), span, &what);
-        here.join(call_eff(&used, None, reach, ctx.shield));
+        // Each glue pauses as its summary says; one at a type parameter, by all its pool may do.
+        for (sum, got) in &glue.runs {
+            here.join(call_eff(got, Some(sum), Reach::default(), ctx.shield));
+        }
+        here.join(call_eff(&param_used, None, reach, ctx.shield));
         here.clear_aborts();
         let given = [origins.clone()];
         let at = (span, what.as_str());

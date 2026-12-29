@@ -430,6 +430,9 @@ impl<'p> Checker<'p> {
         if !s.aborts.is_empty() {
             push(Part::Fact, format!("aborts: {}", list(aborts(s, caps))));
         }
+        if !s.pauses.is_empty() {
+            push(Part::Fact, format!("pauses: {}", list(pauses(s, caps))));
+        }
         if !s.sched.is_empty() {
             push(
                 Part::Fact,

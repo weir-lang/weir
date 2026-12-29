@@ -35,6 +35,15 @@ pub(super) fn aborts(s: &InstSummary, caps: &[CapParam]) -> Vec<String> {
         .collect()
 }
 
+/// A summary's `pauses` over capability parameters `caps`: `c.op` for each op the body may
+/// pause through.
+pub(super) fn pauses(s: &InstSummary, caps: &[CapParam]) -> Vec<String> {
+    let name = |i: &usize| nth(caps.get(*i).map(|c| c.name.as_str()), *i);
+    (s.pauses.iter())
+        .flat_map(|(i, ops)| ops.iter().map(move |op| format!("{}.{op}", name(i))))
+        .collect()
+}
+
 /// The narrowing that removes an abort through `op` of a capability bounded by `b`: its
 /// kind under `b` without the `A` edge (`CapInfo::kind_cause`).
 pub(super) fn abort_cause(b: Option<&CapBound>, op: &str) -> Option<Kind> {
