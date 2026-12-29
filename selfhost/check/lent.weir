@@ -21,6 +21,7 @@ use check::again::{Again};
 use check::entering;
 use check::excl::{At, Below, Lending, Site, Spot, Stand, meets, only, own_field, param_at};
 use check::handing;
+use check::holds;
 use check::into;
 use check::into::{Pointing};
 use check::kind::{parts_of};
@@ -979,8 +980,15 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             let m = r.live(v);
             let holds = r.u.contents(&m);
             holds.difference_with(&r.u.above(&holds));
-            // The mutex's own among them, which what they lend was not taken through.
-            holds.union_with(&held_in(r, &m));
+            let of = into::referent(cx, cx.here.trace.val(v).0);
+            let of = if let Some(Ty::Mutex(u)) = of.map(|t| cx.ty(t)) { Some(u) } else { None };
+            // The mutex's own among them, which what they lend was not taken through. An `&mut` of what the
+            // payload has none of is another's, that a borrow in it was taken through.
+            for h in &held_in(r, &m) {
+                if !r.u.is_excl(h) || leads(cx, r, of, h) {
+                    holds.insert(h);
+                }
+            };
             for x in &m {
                 if r.u.web.what(x).is_owner() {
                     holds.insert(x);
@@ -992,8 +1000,6 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
                 holds.insert(fields);
             };
             // What was stored in one past a handle, each that leads to its region has (`unlocks`).
-            let of = into::referent(cx, cx.here.trace.val(v).0);
-            let of = if let Some(Ty::Mutex(u)) = of.map(|t| cx.ty(t)) { Some(u) } else { None };
             for x in &past_handle(cx, r, v) {
                 for h in &r.u.live(x) {
                     if r.u.is_loan(h) && r.u.may_hold(cx, of, h) {
@@ -1939,10 +1945,30 @@ fn held_in(r: &Run, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
     out
 }
 
+// Whether an `&mut` that a value of type `t` holds, or one behind it, may be exclusive loan `d`; `None` where
+// nothing says that type. One that a shared borrow in it was taken through is another's.
+pub fn leads(cx: &mut Cx, r: &mut Run, t: Option<TyId>, d: Dep) -> Bool with Alloc, Panic {
+    let ps = holds::positions(cx, t ?? return true);
+    if ps.opaque { return true };
+    for p in &ps.list {
+        if !(p.kind is holds::Kind::Mut) { continue };
+        let by = cx.types.borrow(Mutability::Mut, p.ty);
+        if r.u.lies(cx, d, Some(by)) { return true }
+    };
+    false
+}
+
 // What storage `d` holds may be stored there by a callee: the same is said of the parameter that it came by.
 pub fn is_within(cx: &Cx, r: &mut Run, d: Dep) with Alloc, Panic {
     let i = given_by(cx, r, d) ?? return;
     says(cx, r, (i, i))
+}
+
+// Whether the parameter of the unit's that storage `d` came by holds a borrow that no type parameter brings,
+// so that what a callee stores within it no type tells (`feet::does_gain`).
+pub fn names_borrow(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
+    let l = r.u.param_of(d) ?? return false;
+    given_by(cx, r, d).is_some() && feet::names_borrow(cx, cx.local_of(l).ty)
 }
 
 // The same of drop glue, whose caller sees no call: what it stores in what its value leads to is told there
@@ -2023,13 +2049,16 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
         _ => r.u.exclusive(&r.u.live(lent)),
     };
     let over = only(lent);
+    let from = locked_at(cx, r, l) ?? return;
     for d in &r.u.web.held_loans(&r.u.now) {
-        if meets(&r.u.above(&only(d)), &within) {
+        // One that the payload came with may be taken through an `&mut` that it holds too.
+        let row = usize::from((r.u.loan(d) ?? continue).row);
+        if from <= row && meets(&r.u.above(&only(d)), &within) {
             over.insert(d);
         }
     };
     over.difference_with(&within);
-    kept_past(cx, r, l, &over, line);
+    kept_past(cx, r, from, l, &over, line);
     let gained = r.u.of(lent);
     gained.retain(|h| !over.contains(h.of));
     r.u.web.clears(&mut r.u.now, lent);
@@ -2050,15 +2079,21 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
     lands(cx, r, &into, None, &gained)
 }
 
-// Judges what the storage around the callback whose parameter is `l` holds of the loans `over`, taken there
-// through the `&mut`s of the payload, which end with the lock that ends on `line`: no type tells what a call
-// answered from a borrow of the payload.
-fn kept_past(cx: &mut Cx, r: &mut Run, l: LocalId, over: &BitSet<Dep>, line: u32) with Checking {
-    if over.is_empty() { return };
+// The row of the lock whose callback's parameter is `l`, the last before this one.
+fn locked_at(cx: &Cx, r: &Run, l: LocalId) -> Option<usize> with Panic {
     let rs = &cx.here.trace.rows;
-    let from = (0..usize::from(r.row)).iter().rfind(|i| {
+    (0..usize::from(r.row)).iter().rfind(|i| {
         if let Act::Locks(x, _) = rs[*i].act { x == l } else { false }
-    }) ?? return;
+    })
+}
+
+// Judges what the storage around the callback whose parameter is `l` holds of the loans `over`, taken there,
+// since row `from`, through the `&mut`s of the payload, which end with the lock that ends on `line`: no type
+// tells what a call answered from a borrow of the payload.
+fn kept_past(cx: &mut Cx, r: &mut Run, from: usize, l: LocalId, over: &BitSet<Dep>, line: u32) with
+    Checking,
+{
+    if over.is_empty() { return };
     let found: Buf<Left> = Buf::new();
     for &d in &r.u.web.holders(&r.u.now) {
         let What::Slot(h) = r.u.web.what(d) else { continue };
