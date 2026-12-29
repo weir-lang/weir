@@ -246,6 +246,12 @@ land branch: _host-room
     # The lock's descriptor passes to every step, so a step that outlived a killed landing holds it.
     exec 9>"$common/weir-land.lock"
     flock -n 9 || { echo "land: another landing holds $common/weir-land.lock (\`fuser -v\` on it names its processes); land once it ends" >&2; exit 1; }
+    # What else runs in this repository's worktrees gives way until this shell ends, so that no
+    # suite of the landing misses a deadline by it (scripts/land_aside.py, decision 17065).
+    if [ "${WEIR_LAND_ASIDE:-yes}" != no ]; then
+        (cd "$top" && exec 9>&- && exec setsid python3 "{{justfile_directory()}}/scripts/land_aside.py" hold $$) &
+        disown
+    fi
     # The cpus and the jobs: started, reaped, handed cpus (`running` holds them by process group).
     source "{{justfile_directory()}}/scripts/land_dispatch.sh"
     if [ -s "$state" ]; then
@@ -253,7 +259,6 @@ land branch: _host-room
         echo "land: the landing of $pb onto ${ps:0:8} was interrupted before its merge reached the checkout; nothing of it was committed here, and its landing tree is reset now" >&2
     fi
     start=$(git rev-parse HEAD) cur=$(git symbolic-ref --short -q HEAD || true)
-    halt() { local p; for p; do kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; done; }
     interrupted() {
         # With `jobs -p`, a step forked as the signal came, before `running` names it.
         local p g=("${!running[@]}" $(jobs -p))
@@ -380,6 +385,10 @@ land branch: _host-room
             fmt) set -- cargo fmt --check ;;
             lint) set -- python3 scripts/harness.py lint ;;
             build) set -- env RUSTC_WRAPPER= cargo build -q --release ;;
+            # The test binaries, beside the release build (each profile has its own lock) and not
+            # after the blessing: the first suite started 18 minutes into a landing. The blessing
+            # and the test step find them made; what fails to compile is theirs to tell.
+            warm) log=$logs/warm.log; set -- env RUSTC_WRAPPER= CARGO_INCREMENTAL=0 SELFHOST_SUITES="$selfhost" bash -c 'cargo test -q --profile gate --no-run; [ -z "$SELFHOST_SUITES" ] || cargo test -q --profile gate --no-run $SELFHOST_SUITES' ;;
             reads) set -- python3 scripts/land_reads.py check ;;
             # The model's pin is `mdiff`'s, beside it.
             bless) set -- env XDG_CACHE_HOME="$tree/target/test-cache" just rebless --but-model ;;
@@ -408,9 +417,13 @@ land branch: _host-room
     # `failed <key> <text>`: a failure, listed in its key's order (a step's number, tenfold).
     failed() { fail+=("$(printf '%05d' "$1") $2"); }
     judged() { [ "${rc[$ended]}" = 0 ] || failed $((num[$ended] * 10)) "${what[$ended]} (exit ${rc[$ended]}; log $logs/${num[$ended]}.log)"; }
+    # What the blessing or the re-pin moved: `moved_fails <files>`.
+    moved_fails() { failed $((num[mdiff] * 10 + 5)) "the blessing or the model's pin moved files (a branch blessed against an older master; merge master and \`just rebless\` in its worktree): $(echo $1)"; }
     # The test step's end, once its last binary's: failed if its build or any binary did.
     tested() {
         local r=${rc[tests]}
+        [ -z "${told:-}" ] || return 0
+        told=1
         [ "$r" != 0 ] || [ ${#tfail[@]} = 0 ] || r=101
         [ "$r" = 0 ] || failed $((num[tests] * 10)) "${what[tests]} (exit $r; log $logs/${num[tests]}.log${tfail[*]:+; failed: ${tfail[*]}})"
     }
@@ -430,6 +443,7 @@ land branch: _host-room
             start model "$(loose)"
         fi
         start build "$(loose)"
+        [ -z "${num[tests]:-}" ] || start warm "$(loose)"
         until [ -n "${rc[build]+x}" ]; do
             reap
             [ "$ended" != model ] || { verdict "$merged" model; judged; }
@@ -437,7 +451,7 @@ land branch: _host-room
         ended=build; judged
         [ "${rc[build]}" = 0 ] || halt "${!running[@]}"
     fi
-    if [ "${rc[build]:-1}" = 0 ]; then
+    if [ "${rc[build]:-1}" = 0 ] && [ ${#fail[@]} = 0 ]; then
         if [ -n "${num[tests]:-}" ]; then
             host=$(cd "$tree" && rustc -vV | sed -n 's/^host: //p')
             mkdir -p "$cap/run"
@@ -449,10 +463,12 @@ land branch: _host-room
         if skip mdiff; then after_mdiff; else start mdiff "$(loose)"; fi
         while gating; do
             reap
+            # What a failure stopped has no verdict.
+            [ -z "$ended" ] || [ -z "${cut[$ended]:-}" ] || { dispatch; continue; }
             # The re-pin's verdict waits for what it moved, below.
-            case $ended in ""|bless|tests|mdiff) ;; model|mmd) verdict "$merged" "$ended" ;; *) verdict "$gated" "$ended" ;; esac
+            case $ended in ""|warm|bless|tests|mdiff) ;; model|mmd) verdict "$merged" "$ended" ;; *) verdict "$gated" "$ended" ;; esac
             case $ended in
-                "") ;;
+                ""|warm) ;;
                 tests)
                     # Every binary cargo would have run, run as cargo would have, each on cpus of
                     # its own; the doc tests ran in the step itself.
@@ -476,26 +492,33 @@ land branch: _host-room
                     # every later step reads, moved files in it, the model's pin aside: once the
                     # branch commits what moved, its merge is this tree.
                     settle
-                    moved=$(git -C "$tree" status --short)
+                    moved=$(git -C "$tree" status --short | grep -v '^.. model/')
                     gated=$(export GIT_INDEX_FILE="$logs/index"; cd "$tree" && git read-tree HEAD && git add -A -- . ':!model' && git write-tree)
                     keeps "$gated" ${num[play]:+play} ${num[stable]:+stable} ${num[mats]:+mats} $(reads ids "$verdicts" | grep '^t:')
                     suites_cost
-                    [ -z "${num[play]:-}" ] || skip play || start play "$(loose)"
-                    [ -z "${num[stable]:-}" ] || skip stable || start stable "$(loose)"
-                    [ -z "${num[tests]:-}" ] || start tests "$(loose)"
-                    [ -z "${num[mats]:-}" ] || skip mats || queue+=(mats)
+                    if [ -n "$moved" ]; then moved_fails "$moved"; elif [ ${#fail[@]} = 0 ]; then
+                        [ -z "${num[play]:-}" ] || skip play || start play "$(loose)"
+                        [ -z "${num[stable]:-}" ] || skip stable || start stable "$(loose)"
+                        [ -z "${num[tests]:-}" ] || start tests "$(loose)"
+                        [ -z "${num[mats]:-}" ] || skip mats || queue+=(mats)
+                    fi
                     ;;
                 mdiff) after_mdiff ;;
             esac
-            # Once the blessing and model-diff have both ended: what they moved, the blessing's
-            # as read when it ended, the pin's in model/, where no other step writes.
+            # Once the blessing and model-diff have both ended: the pin's move, in model/, where no
+            # other step writes.
             if [ -z "${checked:-}" ] && [ -n "${rc[bless]+x}" ] && [ -n "${rc[mdiff]+x}" ]; then
                 checked=1
-                moved=$(git -C "$tree" status --short | while IFS= read -r l; do case ${l:3} in model/*) echo "$l" ;; *) ! grep -qxF -- "$l" <<<"$moved" || echo "$l" ;; esac; done)
-                [ -z "$moved" ] || failed $((num[mdiff] * 10 + 5)) "the blessing or the model's pin moved files (a branch blessed against an older master; merge master and \`just rebless\` in its worktree): $(echo $moved)"
+                pin=$(git -C "$tree" status --short -- model)
+                [ -z "$pin" ] || moved_fails "$pin"
                 # A pin that moved is no pass, though the re-pin exits 0.
-                ! grep -q ' model/' <<<"$moved" || rc[mdiff]=1
+                [ -z "$pin" ] || rc[mdiff]=1
                 [ -n "${kept[mdiff]:-}" ] || verdict "$merged" mdiff
+            fi
+            # A failure ends what is long; the short suites run on, for all of theirs to be known.
+            if [ -z "${stopped:-}" ] && [ $((${#fail[@]} + ${#tfail[@]})) != 0 ]; then
+                stop_at_failure
+                [ "$tleft" != 0 ] || [ ${#tfail[@]} = 0 ] || tested
             fi
             dispatch
         done
@@ -519,6 +542,13 @@ land branch: _host-room
     gated=$(git rev-parse "$m^2") now=$(git rev-parse "{{branch}}")
     [ "$gated" = "$now" ] || { echo "land: FAILED: {{branch}} is merged as it was when gating began (${gated:0:8}), but it moved to ${now:0:8} meanwhile; land it again for the commits after (a branch under \`just land\` takes no commits)" >&2; exit 1; }
     echo "land: ok"
+
+# The suites' reads as they run, against the table by which a landing keeps their verdicts: every test
+# binary once under strace (scripts/land_trace.py, decision 17066), or those named. A step of `background`.
+land-reads *suites:
+    rm -rf target/land-reads
+    PYTHONPATH=scripts python3 scripts/land_trace.py run target/land-reads {{suites}}
+    python3 scripts/land_trace.py check target/land-reads
 
 # Tier 3, off the critical path (hours): what `just background` runs on master, and what a person
 # may run in a worktree; no landing waits for it. `check`, every
@@ -585,6 +615,8 @@ _deep-steps logs base seed jobs="" *flags:
     step "playground-smoke" just playground-smoke
     # A lost wake of the native schedulers, by pauses at every lock and step of a nap.
     step "rt-jitter" just rt-jitter 24
+    # What `just land` keeps a verdict by (scripts/land_reads.py), held to what the suites open.
+    step "land-reads" just land-reads
     step "native differential" env WEIR_NATIVE_START=1000 WEIR_NATIVE_N=5000 cargo test -q --release --test native generated_programs_differential
     step "model-gen-diff 20000" just model-gen-diff 20000
     step "model-frag-diff 20000" just model-frag-diff 20000

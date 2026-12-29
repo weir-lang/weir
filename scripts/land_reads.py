@@ -2,9 +2,10 @@
 """Which verdicts of an earlier landing `just land` keeps, and which suite reads what (decision 16345).
 
 `just land` records each step and test binary that passed, with the git tree it passed on. A later
-landing keeps that verdict where its own tree differs from that one only in paths `READS` lists
-or in a suite's own `tests/<suite>.rs`, none of them read by the suite in question. Any other path
-(Cargo.*, src/, std/, model/, tests/common/, tests/corpus/, a script, the recipe) keeps nothing.
+landing, or the same one begun again, keeps that verdict where its own tree differs from that one
+only in paths the suite does not read: `READS` lists the readers of some, `UNREAD` who does not read
+others, and a suite's `tests/<suite>.rs` is its own. Every suite reads the rest (Cargo.*, src/, std/,
+tests/common/, a script, the recipe), and what src/ compiles in (`embedded`).
 
   land_reads.py key <dir>                        what every kept verdict rests on besides the
                                                  tree: <dir>'s recipe and scripts, the compilers
@@ -50,6 +51,71 @@ READS = {
     "tests/taste/": "fmt fmt_widths native selfhost_fmt",
     "tests/unicode/": "unicode",
 }
+# A path, or a directory's paths, and who does not read it: each suite and step not named does.
+# As scripts/land_trace.py saw them run (decision 17066), `just land-reads` again on master; a step
+# as its recipe says. The first row that holds a path speaks for it, before `READS`.
+UNREAD = {
+    "selfhost/run.known": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_wasm selfhost_x86 std_demand surface trace unicode "
+    "stable mats mdiff mmd model play",
+    "selfhost/roundtrip.known": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    "selfhost/mutants/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle std_demand surface trace unicode stable mats mdiff mmd model play",
+    "selfhost/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle std_demand surface trace unicode stable mats mdiff mmd model",
+    "tests/corpus/": "bin-weir copies floats fmt generate incremental rt_dev rust_oracle selfhost_fmt selfhost_wasm "
+    "selfhost_x86 std_demand unicode stable mats mmd model play",
+    "tests/surface/": "bin-weir copies corpus explain floats generate lib macos rt_dev rust_oracle selfhost_rt "
+    "selfhost_run selfhost_x86 trace unicode stable mats mmd model play",
+    "tests/std/": "bin-weir cli copies corpus explain fixes generate incremental lib macos rt_dev rust_oracle "
+    "selfhost_rt selfhost_run selfhost_x86 surface trace stable mats mdiff mmd model play",
+    "tests/matrices/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mdiff model play",
+    "examples/": "bin-weir cli corpus explain fixes floats generate rt_dev rust_oracle selfhost_run selfhost_wasm "
+    "selfhost_x86 surface trace unicode stable mats mdiff mmd model play",
+    "wgrep/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface trace unicode "
+    "stable mats mdiff mmd model play",
+    "bench/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface trace unicode "
+    "stable mats mdiff mmd model play",
+    "docs/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    "model/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats play",
+    "editors/": "bin-weir cli copies corpus explain fixes floats generate incremental lib macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    "playground/": "bin-weir cli copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_rt selfhost_run selfhost_x86 std_demand surface trace unicode stable mats "
+    "mdiff mmd model",
+    "skills/": "bin-weir copies corpus explain fixes floats generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    "fuzz/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    "mutants/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    ".github/": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    "README.md": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    "CHANGELOG.md": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+    "CONTRIBUTING.md": "bin-weir cli copies corpus explain fixes floats fmt generate incremental lib lsp macos rt_dev "
+    "rust_oracle selfhost_fmt selfhost_rt selfhost_run selfhost_wasm selfhost_x86 std_demand surface "
+    "trace unicode stable mats mdiff mmd model play",
+}
 # Every landing runs it, in the blessing and as a test binary: it reads all of tests/ for its rules.
 ALWAYS = {"spec"}
 # Functions of tests/common/ that read paths of `READS` for the suite calling them: the files each
@@ -69,9 +135,10 @@ MOD = re.compile(r'(?:#\[path = "([^"]+)"\]\s*(?:#\[[^\]]*\]\s*)*)?(?:pub(?:\([a
 
 
 def key(root):
-    """The recipe and scripts of the checkout at `root`, and the compilers, as one hash."""
+    """What runs a suite, the recipes and the dispatcher of the checkout at `root`, and the
+    compilers, as one hash. This table is none of it: a landing judges an old verdict by the new one."""
     h = hashlib.sha256()
-    for f in [root / "justfile", *sorted((root / "scripts").glob("land_*.*"))]:
+    for f in root / "justfile", root / "scripts/land_dispatch.sh":
         if f.is_file():
             h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
     for cmd in (["rustc", "-V"], [os.environ.get("WEIR_CLANG", "clang"), "--version"]):
@@ -82,14 +149,31 @@ def key(root):
     return h.hexdigest()
 
 
-def rerun(path):
-    """The suites a change of `path` reruns, or None when it leaves nothing kept."""
+def embedded(root):
+    """The files outside src/ that src/ compiles into the library, std's aside, which no row names."""
+    found = set()
+    for f in pathlib.Path(root, "src").rglob("*.rs"):
+        for p in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"', f.read_text()):
+            found.add(os.path.relpath(os.path.normpath(f.parent / p), root))
+    return found
+
+
+def row_of(path, table):
+    """The first row of `table` that holds `path`."""
+    return next((k for k in table if path == k or k.endswith("/") and path.startswith(k)), None)
+
+
+def reads_it(name, path, compiled=frozenset()):
+    """Whether a change of `path` can move the verdict of suite or step `name`."""
+    if name in ALWAYS or path in compiled:
+        return True
     own = re.fullmatch(r"tests/(\w+)\.rs", path)
-    names = {own[1]} if own else set()
-    row = next((v for k, v in READS.items() if path == k or k.endswith("/") and path.startswith(k)), None)
-    if row is None and not own:
-        return None
-    return names | ALWAYS | set((row or "").split())
+    unread, row = row_of(path, UNREAD), row_of(path, READS)
+    if unread:
+        return name not in UNREAD[unread].split()
+    if row or own:
+        return name in {own and own[1], *READS.get(row, "").split()}
+    return True
 
 
 def read_record(path):
@@ -101,7 +185,7 @@ def read_record(path):
 
 
 def keep(repo, record, now_key, tree, wanted):
-    passed, moved = read_record(record), {}
+    passed, moved, compiled = read_record(record), {}, embedded(repo)
     for line in wanted:
         id, _, what = line.rstrip("\n").partition("\t")
         name = id.removeprefix("t:")
@@ -114,9 +198,8 @@ def keep(repo, record, now_key, tree, wanted):
                 capture_output=True, text=True,
             )
             # A tree git no longer holds keeps nothing.
-            again = [rerun(p) for p in r.stdout.split("\0") if p] if r.returncode == 0 else [None]
-            moved[was] = None if None in again else set().union(*again)
-        if moved[was] is not None and name not in moved[was]:
+            moved[was] = [p for p in r.stdout.split("\0") if p] if r.returncode == 0 else None
+        if moved[was] is not None and not any(reads_it(name, p, compiled) for p in moved[was]):
             print(id, was)
 
 
@@ -197,7 +280,7 @@ def check(root):
         for f in sorted(root.glob(pattern)):
             for k in named(root, f):
                 bad.append(f"{k}: {f.relative_to(root)}, a step's, names a path of it; drop the row")
-    for k in READS:
+    for k in [*READS, *UNREAD]:
         if (root / "Cargo.toml").exists() and not (root / k).exists():
             bad.append(f"{k}: no such path; drop the row")
     for b in sorted(set(bad)):
