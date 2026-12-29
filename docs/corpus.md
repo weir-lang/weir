@@ -1101,7 +1101,7 @@ Shared setup: `let mut budget = engine.reclaimer.reserve(4)?;` runs outside the 
 
 **A-spawn-child-captures-arena-over-excl** ✅ R-Spawn: as R-spawn-child-arena-over-excl with the task only borrowing the arena: it allocates nothing, so its identity set holds no backing (value 1)
 
-**R-spawn-child-installs-nursery-callee-spawns** ❌ R-Spawn, R-FrameAlloc, R-Migrate: as R-spawn-child-installs-nursery-over-excl with the inner hand-over in a callee given `k`: the call enters `k` and its table's `t`
+**R-spawn-child-installs-nursery-callee-spawns** ❌ R-Spawn, R-FrameAlloc: as R-spawn-child-installs-nursery-over-excl with the inner hand-over in a callee given `k`: the call enters `k` and its table's `t`
 
 **R-spawn-child-installs-nursery-in-clause** ❌ R-Spawn, R-Bound: a task installs `Run[th, t]`, whose clause installs an executor whose table allocates over its Δ_inst and hands a task to it: performing on `w` enters `t` on the task's thread
 
@@ -1881,6 +1881,60 @@ Shared setup, unless stated otherwise:
 **A-panic-terminal-linear** ✅ R-Terminal
 
 **R-panic-unwind-linear** ❌ R-Edge(A)
+
+**A-pause-call-of-what-only-reads** ✅ a function within `edges {A}` calls one that is given a suspending op and performs a `tail` one
+
+**R-pause-call-of-what-waits** ❌ a function within `edges {A}` calls one that performs a `linear` op, which takes no A edge
+
+**R-pause-callback-given-a-capability** ❌ a callee gives its callback a capability with a suspending op: the closure is not seen, so every op counts
+
+**A-pause-clause-reads-its-installers** ✅ a callee performs a `once` op whose clause performs a `tail` one of what its handler was given
+
+**R-pause-clause-waits-on-its-installers** ❌ a callee performs an op whose clause pauses through the capability its handler was given
+
+**R-pause-conditional-glue-waits** ❌ a call destroys its argument on one path alone, by glue that pauses
+
+**A-pause-excl-clause-calls-what-reads** ✅ a clause of an exclusive handler calls a function given a suspending op of an outer capability, which performs a `tail` one
+
+**A-pause-finally-hands-its-own-op-on-that-reads** ✅ a `finally` gives its own capability to a function that performs only its `tail` op
+
+**A-pause-finally-reads** ✅ a callee installs a handler whose `finally` performs a `tail` op of an effect that has suspending ones
+
+**R-pause-finally-waits** ❌ a callee installs a handler whose `finally` pauses
+
+**A-pause-generic-reads** ✅ a generic function that performs a `tail` op pauses at no instance
+
+**R-pause-generic-waits** ❌ a generic function that pauses does so at each instance
+
+**A-pause-glue-reads** ✅ a `destroy` runs glue that is given a suspending op and performs a `tail` one: no S edge
+
+**R-pause-glue-waits** ❌ a `destroy` runs glue that pauses
+
+**A-pause-included-effect-reads** ✅ a capability of an effect that includes another is given for the included one, which the callee only reads
+
+**R-pause-included-effect-waits** ❌ a capability of an effect that includes another is given for the included one, which the callee pauses through
+
+**A-pause-lock-callback-calls-what-reads** ✅ code under a lock calls a function given a suspending op, which performs a `tail` one
+
+**R-pause-lock-callback-calls-what-waits** ❌ code under a lock calls a function that pauses
+
+**A-pause-mutual-recursion-reads** ✅ two functions that call each other pause through nothing: the least fixpoint of `pauses`, and no frame of either is a chunk of an `Alloc`
+
+**R-pause-mutual-recursion-waits** ❌ one of two functions that call each other pauses, so a call of the other does
+
+**R-pause-recursion-waits-without-alloc** ❌ a recursive function that pauses takes no `Alloc`: its frames nest without bound (R-FrameAlloc clause 5)
+
+**A-pause-strict-handler-read-across-an-rc** ✅ a call given a `strict` handler's capability that performs only its `tail` op is no migration point: an `Rc` is live across it
+
+**R-pause-strict-handler-wait-across-an-rc** ❌ a call that pauses through a `strict` handler's capability moves the caller's frames: an `Rc` may not be live across it
+
+**A-pause-tail-clause-destroys-what-reads** ✅ a `tail` clause ends a value whose glue performs only the `tail` op of what it is given
+
+**R-pause-tail-clause-on-a-cycle** ❌ a `tail` clause calls the function that installs its handler, which pauses: the rounds settle, and the clause lets an S edge out
+
+**A-pause-tail-clause-on-a-cycle-reads** ✅ a `tail` clause calls the function that installs its handler with a capability that has a suspending op, which neither performs
+
+**R-pause-type-parameter-glue-waits** ❌ a call destroys a value of a type parameter with a capability that may pause: glue that is not seen counts every op
 
 **A-residual-arena-box-destroy-bounded** ✅ R-Residual: a `dyn` box allocated in an arena is destroyed inside `within names only {} ground {halt}`, which charges nothing: a box carries no backing (decisions 10903, 11381; value 12)
 
@@ -2952,9 +3006,9 @@ The generator's concurrency and retirement areas (decisions 49-53) found these.
 
 **A-retire-outer-region** ✅ R-Escape
 
-**R-spawn-callback-arg** ❌ R-Held, R-Bound, R-Migrate
+**R-spawn-callback-arg** ❌ R-Held, R-Bound
 
-**R-spawn-callback-capture** ❌ R-Bound, R-Escape, R-Migrate (R-Spawn in the body before decision 120)
+**R-spawn-callback-capture** ❌ R-Bound, R-Escape (R-Spawn in the body before decision 120)
 
 #### K.13 Mutation pass over decisions 49-54 (decision 55)
 
@@ -3136,7 +3190,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-migrate-closure-portable** ✅ A closure capturing only portable values may be live across a `strict` suspension (R-Migrate)
 
-**R-migrate-declared-edge** ❌ R-Migrate, R-UnusedCap
+**R-migrate-declared-edge** ❌ R-Migrate
 
 **R-migrate-loop-cap-arg** ❌ R-Migrate
 
@@ -6795,9 +6849,9 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-conform-raise-clause-destroys-what-may-suspend** ❌ R-Loan, R-Conform: a `raise` clause destroys a value whose glue performs a `once` op of an outer capability: an S edge no `raise` clause may have, which resumes no body that could take it
 
-**R-conform-tail-clause-calls-with-a-suspending-capability** ❌ R-Conform, R-Loan: `f` performs only the `tail` op of `c`, but a call takes the S edges of all it is given (R-Call), and a `tail` clause lets none out
+**R-conform-tail-clause-calls-with-a-suspending-capability** ❌ R-Conform, R-Loan: `f` performs the `once` op of `c`, so a call of it takes that S edge (R-Call), and a `tail` clause lets none out
 
-**R-conform-tail-clause-destroys-with-a-suspending-capability** ❌ R-Conform, R-Loan: the glue of `S` performs only the `tail` op of `c`, but ending a value takes the S edges of what its glue is given, as a call does
+**R-conform-tail-clause-destroys-with-a-suspending-capability** ❌ R-Conform, R-Loan: the glue of `S` performs the `once` op of `c`, so ending a value takes that S edge, as a call does
 
 **R-const-length-of-another-type-silences-the-unit** ❌ W-Const, R-UnusedCap: `f` and `g` name `K`, a `u32`, as a length, so neither is judged further: the `Bool` that is a number and the unused `t` go unsaid; `h`, which does not, is judged
 
@@ -6969,7 +7023,7 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-loan-call-given-a-suspending-capability** ❌ R-Loan, R-Conform: a `tail` clause of an exclusive handler calls `g` with a capability that has a `once` op, which `g` only reserves: a call takes the S edges of what it is given, not of what it performs
 
-**R-loan-clause-destroys-glue-that-may-suspend** ❌ R-Loan, R-Conform: a `tail` clause of an exclusive handler destroys a value whose glue declares a capability with a `once` op: the declaration counts, though the glue performs nothing on it
+**R-loan-clause-destroys-glue-that-may-suspend** ❌ R-Loan, R-Conform: a `tail` clause of an exclusive handler destroys a value whose glue performs a `once` op
 
 **R-loan-closure-repointed-first-closure** ❌ R-Loan: a closure whose body begins with another one writes through a pointer that was made to lead elsewhere since
 
@@ -9709,7 +9763,7 @@ Every function is checked once, reachable or not, under bounds on its capability
 
 **R-bound-once-result-deps** ❌ R-Escape, R-Escape
 
-**R-bound-spawn-dispatch** ❌ R-Bound, R-Migrate
+**R-bound-spawn-dispatch** ❌ R-Bound
 
 **A-bound-tail-result-local** ✅ One check of `get` serves `handler F(r: &Int) for Rd { tail peek() { self.r } }` and `handler T(n: Int) for Rd { tail peek() { &self.n } }`
 
