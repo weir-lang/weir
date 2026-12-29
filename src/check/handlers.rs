@@ -3985,22 +3985,6 @@ impl<'p> Checker<'p> {
             && clause_param_refs.len() == 1
             && self.holds_shared_only(op);
         let shared_held = contents_read && !self.parametric_result(h, op);
-        // Whether a result a type parameter types holds a borrow a parameter is: one an op or
-        // closure the clause handed it to answered in such a value.
-        let mut lent = BTreeSet::new();
-        if self.parametric_result(h, op)
-            && let Some(borrows) = self.unlent_params(&h.effect, &op.name)
-        {
-            for (&id, _) in params.iter().zip(&borrows).filter(|(_, b)| **b) {
-                let n = inner.locals.len();
-                let name = inner.locals[id].name.clone();
-                (inner.locals).push(LocalInfo::node(name, LocalKind::Lent, OUTER));
-                iflow.set(n, true);
-                iflow.add_origins(&inner.locals, id, [n]);
-                inner.referents.insert(n);
-                lent.insert(n);
-            }
-        }
         if let Some(c) = &mut inner.clause {
             let c = Rc::make_mut(c);
             c.clause_param_refs = clause_param_refs.clone();
@@ -4176,7 +4160,7 @@ impl<'p> Checker<'p> {
         );
         if parametric {
             out.result.state = false;
-            out.result.frame = !iflow.reach(&origins).is_disjoint(&lent);
+            out.result.frame = false;
         } else if let Some(borrows) = self.unlent_params(&h.effect, &op.name) {
             // R-HandOut clause 7: what a value parameter (`x: T`) borrows the perform site gets
             // back as that argument's, and, where the one borrow-carrying parameter holds what it

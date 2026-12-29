@@ -596,6 +596,95 @@ impl<'p> Checker<'p> {
         read
     }
 
+    /// Whether callee `f` can leave none of the borrows its parameters are in what they point
+    /// to, but only values that storage held: what each points to borrows inside type
+    /// parameters' values alone, and in none of a type parameter that other code `f` runs may
+    /// put a borrow in (`lent_tparams`).
+    pub(super) fn stores_values_only(&self, f: &Callee<'_>) -> bool {
+        let lent = self.lent_tparams(f);
+        f.params.iter().all(|p| {
+            let mut named = Vec::new();
+            super::tywalk::ty_params(&p.ty, &mut named);
+            !self.borrows_concretely(super::tywalk::strip_borrows(&p.ty))
+                && (self.idx.plain_through_shared(&p.ty) || !named.iter().any(|n| lent.contains(n)))
+        })
+    }
+
+    /// The type parameters of callee `f` in whose values an op or callback `f` runs may put a
+    /// borrow `f` lends it, by what each is declared to take and answer: one it is handed
+    /// `&mut` beside another borrow, one it answers an `&mut` or a declared borrow into, one it
+    /// answers when a type of its own stands for a borrow it is handed. An op handed `&T`s that
+    /// answers a number (`Eq`, `Ord`, `Hash`) puts none anywhere, nor one that answers a `T` of
+    /// a written borrow alone (`Clone`), which hands out no borrow of it (R-HandOut).
+    fn lent_tparams(&self, f: &Callee<'_>) -> Vec<String> {
+        let names = |t: &Ty, out: &mut Vec<String>| super::tywalk::ty_params(t, out);
+        // An `&mut` it writes, not one a type parameter may stand for.
+        let lends_mut = |t: &Ty| {
+            let mut named = Vec::new();
+            names(t, &mut named);
+            let sub: Vec<(String, Ty)> = named.into_iter().map(|n| (n, Ty::Unit)).collect();
+            self.idx
+                .has_mut_borrow_with(&t.subst_ty(&sub), TParams::NONE)
+        };
+        // Per parameter its type here and whether the declaration writes it as a type of its
+        // own; the answer's type here and whether it declares what it borrows.
+        let code = |params: &[(Ty, bool)], ret: &Ty, declared: bool, lent: &mut Vec<String>| {
+            let borrows = |t: &Ty| matches!(t, Ty::Borrow(..)) || self.borrows_concretely(t);
+            let handed = params.iter().filter(|(t, _)| borrows(t)).count();
+            if declared || lends_mut(ret) || params.iter().any(|(t, own)| *own && borrows(t)) {
+                names(ret, lent);
+                if lends_mut(ret) {
+                    params.iter().for_each(|(t, _)| names(t, lent));
+                }
+            }
+            if handed > 1 {
+                (params.iter().filter(|(t, _)| lends_mut(t))).for_each(|(t, _)| names(t, lent));
+            }
+        };
+        let ops = |effect: &str, args: Vec<Ty>, lent: &mut Vec<String>| {
+            let Some(e) = self.idx.effect_decl(effect) else {
+                return;
+            };
+            let sub = subst_for(&e.tparams, &self.effect_args(effect, args));
+            for op in &e.ops {
+                let params: Vec<(Ty, bool)> = (op.params.iter())
+                    .map(|p| (p.ty.subst_ty(&sub), matches!(p.ty, Ty::Param(_))))
+                    .collect();
+                let declared = op.ret.declared_origins().is_some();
+                code(&params, &op.ret.subst_ty(&sub), declared, lent);
+            }
+        };
+        let mut lent = Vec::new();
+        for c in f.caps {
+            let args = c.effect_args.iter().map(|(t, _)| t.clone()).collect();
+            ops(&c.effect, args, &mut lent);
+        }
+        for p in f.tparams {
+            for b in &p.bound.canon {
+                let args = std::iter::once(Ty::Param(p.name.clone()))
+                    .chain(b.args.iter().map(|(t, _)| t.clone()))
+                    .collect();
+                ops(&b.effect, args, &mut lent);
+            }
+        }
+        for p in f.params.iter().filter(|p| self.idx.holds_code(&p.ty)) {
+            match &p.ty {
+                Ty::Fn(g) => {
+                    let params: Vec<(Ty, bool)> =
+                        g.params.iter().map(|t| (t.clone(), true)).collect();
+                    code(&params, &g.ret, false, &mut lent);
+                }
+                t => names(t, &mut lent),
+            }
+        }
+        lent.extend(
+            (f.tparams.iter())
+                .filter(|p| p.bound.reflect.is_some())
+                .map(|p| p.name.clone()),
+        );
+        lent
+    }
+
     /// Of a borrow holding `origins`, those of a value of a type parameter read out of what it
     /// points to: all but the marks of the borrow itself (`LocalKind::Lent`), unless storage it
     /// reaches that may hold such a value (`Index::holds_param`) came to hold one.
