@@ -17607,15 +17607,47 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
-    /// Decisions 16975 and 16976 (R-Store clauses 4, 18): a callee stores a borrow of `n` in the
-    /// caller's `r`: out of an element of a range it is handed, into an element of a range
-    /// behind an `&mut`, or, handed a field by drop glue, past that field; then `n` is written
+    /// Decisions 16975, 16976 and 16984 (R-Store clauses 4, 18): a callee stores a borrow of `n`
+    /// in the caller's `r`: out of an element of a range it is handed, into an element of a range
+    /// behind an `&mut`, out of one field of an array's element into what another points to, out of
+    /// what one element leads to into what another does, or, handed a field by drop glue, past that
+    /// field; then `n` is written
     /// and `r` read: R-Loan at the write, or R-Store in the glue; unchecked, frozen-referent. The
     /// twin, one draw in three, has a callee that only reads the same parts: accepted, quiet.
     fn callee_tells(&mut self, out: &mut Vec<String>) {
         let [p, d, f, name] = ["CtP", "CtD", "ct_f", "callee_tells"].map(|n| self.fresh(n));
         let twin = self.rng.below(3) == 0;
-        let (store, body) = match self.rng.below(3) {
+        let (store, body) = match self.rng.below(5) {
+            3 => {
+                self.items
+                    .push(format!("struct {p}: forget {{ o: &mut &Int, w: &Int }}"));
+                let put = if twin {
+                    "let k = *(*p).w; ()"
+                } else {
+                    "*(*p).o = (*p).w"
+                };
+                (
+                    format!("fn {f}(p: &mut {p}) -> Unit {{ {put} }}"),
+                    format!(
+                        "let r = &c; {{ let a = [{p} {{ o: &mut r, w: &n }}]; {f}(array_mut(&mut a, 0usize)) }}; n = 22; *r"
+                    ),
+                )
+            }
+            4 => {
+                let put = if twin {
+                    "()"
+                } else {
+                    "**array_mut(&mut *v, 0usize) = k"
+                };
+                (
+                    format!(
+                        "fn {f}(v: &mut Array[2] &mut &Int) -> Unit {{ let k = **array_ref(&*v, 1usize); {put} }}"
+                    ),
+                    format!(
+                        "let r = &c; let q = &n; {{ let a = [&mut r, &mut q]; {f}(&mut a) }}; n = 22; *r"
+                    ),
+                )
+            }
             0 => {
                 let put = if twin {
                     "let k = slice_get<&Int>(v, 0usize); ()"

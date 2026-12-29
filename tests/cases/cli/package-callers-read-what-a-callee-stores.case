@@ -1,0 +1,119 @@
+# An entry says what a body stores in what its parameters point to (R-Store clause 20, decision
+# 16983). `put` only reads `x`, so `near` may end, in a package as outside one; a body that starts to
+# store it widens the entry (R-Interface) until blessed, and then `main` is refused. A looser line
+# written by hand stays, and callers read it.
+-- file sink.weir
+pub struct Sink { pub last: &Int, pub sum: Int }
+pub struct Two { pub out: &mut &Int, pub from: &Int }
+pub fn put(s: &mut Sink, x: &Int) { s.sum = s.sum +% *x }
+pub fn keep(s: &mut Sink, x: &Int) { s.last = x }
+pub fn fill(t: Two) { *t.out = t.from }
+-- file main.weir
+use sink::{Sink, Two, put, keep, fill};
+fn main() -> Int {
+    let far = 1;
+    let s = Sink { last: &far, sum: 0 };
+    { let near = 2; put(&mut s, &near); };
+    let r = &far;
+    fill(Two { out: &mut r, from: &far });
+    keep(&mut s, r);
+    *s.last +% s.sum
+}
+-- run weir check --format short main.weir
+-- out
+ok
+-- file weir.pkg
+package lib
+-- run weir interface --format short --bless main.weir
+-- out
+wrote sink.iface
+-- then sink.iface
+«...»
+
+pub fn fill__lib__sink(t: Two__lib__sink) -> Unit
+  stores in t: t
+
+pub fn keep__lib__sink(s: &mut Sink__lib__sink, x: &Int) -> Unit
+  writes through s: {last}
+  stores in s: x
+
+pub fn put__lib__sink(s: &mut Sink__lib__sink, x: &Int) -> Unit
+  writes through s: {sum}
+-- run weir check --format short main.weir
+-- out
+ok
+-- edit sink.iface
+   writes through s: {sum}
++  stores in s: everything
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:5:21: error[R-Escape]: `s` holds a borrow of `near`, which ends with this block
+main.weir:5:41: note: `near` ends here
+-- edit sink.iface
+   writes through s: {sum}
+-  stores in s: everything
+-- edit sink.weir
+-pub fn put(s: &mut Sink, x: &Int) { s.sum = s.sum +% *x }
++pub fn put(s: &mut Sink, x: &Int) { s.last = x }
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+sink.weir:3:1: error[R-Interface]: `lib::sink::put`'s body exceeds its declaration in `sink.iface`, which its callers read: `-   writes through s: {sum}`, `+   writes through s: {last}`, `+   stores in s: x`; widening it may break callers; `weir interface --bless main.weir` rewrites it
+sink.iface:1:1: help: widen `lib::sink::put`'s declaration in `sink.iface`
+-- file li/weir.pkg
+package li
+-- file li/lib.weir
+pub effect Slot<T> { fn slot(s: &mut T) -> &mut Option<&Int>; }
+pub handler Own for Slot<Option<&Int>> { fn slot(s) { s } }
+pub fn filled<T>(t: T, v: &Int) -> T with Slot<T> { *slot(&mut t) = Some(v); t }
+pub fn passed<T>(t: T, v: &Int) -> T { let _n = *v; t }
+-- file app/weir.pkg
+package app
+dep li path ../li
+-- file app/main.weir
+use li::lib::{Own, filled, passed};
+fn main() -> Int {
+    let far = 1;
+    with Own {
+        let k: Option<&Int> = None;
+        { let near = 2; k = passed(k, &near) };
+        { let near = 3; k = filled(k, &near) };
+        match k { Some(r) => *r, None => far }
+    }
+}
+-- run cd li; weir interface --format short --bless --lib lib.weir
+-- out
+wrote lib.iface
+-- then li/lib.iface
+# The committed interface of this module (R-Interface): each `pub fn` and `pub const` entry is
+# what every caller outside the module is checked against. `weir interface --bless` rewrites it;
+# review its diff with the code's, and a dependency's on every upgrade.
+
+pub fn filled__li__lib<T>[Slot: Slot__li__lib<T>](t: T, v: &Int) -> T
+  bound Slot: Slot__li__lib<T> any
+  scheduling point: Slot not quiet
+  enters the backing of t
+  stores in t: t, v
+  result borrows the state of Slot
+  result holds a borrow of v
+  writes regions type T
+  loan of Slot across the backing of t
+
+pub fn passed__li__lib<T>(t: T, v: &Int) -> T
+  stores in t: v
+  result holds a borrow of nothing
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:7:25: error[R-Escape]: `k` holds a borrow of `near`, which ends with this block
+main.weir:7:46: note: `near` ends here
+-- edit li/lib.iface
+-  result holds a borrow of nothing
+-- run cd app; weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:6:25: error[R-Escape]: `k` holds a borrow of `near`, which ends with this block
+main.weir:6:46: note: `near` ends here
+main.weir:7:25: error[R-Escape]: `k` holds a borrow of `near`, which ends with this block
+main.weir:7:46: note: `near` ends here
