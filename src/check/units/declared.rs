@@ -203,10 +203,19 @@ fn footprint(n: &Names, s: &str) -> Result<Footprint, String> {
     Ok(Footprint::Paths(paths.map(path).collect::<Result<_, _>>()?))
 }
 
-/// What an interface says each parameter may come to hold (`InstSummary::gains`), and the
-/// parameters whose own borrow the result may (`InstSummary::returned`), `None` where the
-/// signature leaves it no such question.
-type Stores = (BTreeMap<usize, BTreeSet<usize>>, Option<BTreeSet<usize>>);
+/// What an interface says each parameter it speaks of may come to hold (`InstSummary::gains`;
+/// `None`, anything), and the parameters whose own borrow the result may
+/// (`InstSummary::returned`), `None` where the signature leaves it no such question.
+type Stores = (
+    BTreeMap<usize, Option<BTreeSet<usize>>>,
+    Option<BTreeSet<usize>>,
+);
+
+/// `Stores` as a caller's summary has them: a parameter absent may come to hold anything.
+fn read_stores((gains, returned): Stores) -> (BTreeMap<usize, BTreeSet<usize>>, BTreeSet<usize>) {
+    let gains = (gains.into_iter()).filter_map(|(i, from)| Some((i, from?)));
+    (gains.collect(), returned.unwrap_or_default())
+}
 
 impl<'p> Checker<'p> {
     /// Whether a function's interface says what may come to be held by what a parameter of type
@@ -221,12 +230,12 @@ impl<'p> Checker<'p> {
 
     /// `f`'s `gains` and `returned` in summary `s` as its interface states them (R-Interface): of
     /// the parameters it says so of (`told_of`), each other whose type can carry a borrow, and
-    /// itself where it has parts to store between (`borrows_beside`). Any other comes to hold
-    /// nothing, but a callback, whose captures its own literal judges; one absent, anything. A
-    /// result that is no type parameter's value, or of a function with no borrowed parameter,
-    /// borrows what its type says. Judged on the
-    /// signature alone, so every reader of it agrees: a parameter bound `owned` holds no borrow, one
-    /// bound `copy` no `&mut` (R-TypeBound clause 3).
+    /// itself where it has parts to store between (`borrows_beside`). It never speaks of any other
+    /// (a cell behind a shared borrow, a callback), which may come to hold anything, as to a
+    /// caller here. A result that is no type parameter's value, or of a function with no borrowed
+    /// parameter, borrows what its type says. Judged on the signature alone, so every reader of it
+    /// agrees: a parameter bound `owned` holds no borrow, one bound `copy` no `&mut` (R-TypeBound
+    /// clause 3).
     pub(in crate::check) fn told_stores(&self, f: &FnDecl, s: &InstSummary) -> Stores {
         let tps = TParams::from(&f.tparams[..]);
         let owned: Vec<(String, Ty)> = (f.tparams.iter())
@@ -240,16 +249,14 @@ impl<'p> Checker<'p> {
                 false => !matches!(t, Ty::Fn(_)) && self.idx.carries_borrow(t),
             })
         };
-        let mut gains = BTreeMap::new();
-        for (i, t) in tys.iter().enumerate() {
-            let from = match (t, s.gains.get(&i)) {
-                (Ty::Fn(_), _) => continue,
-                (t, _) if !self.told_of(t, tps) => BTreeSet::new(),
-                (_, Some(from)) => from.iter().copied().filter(|j| hands(i, j)).collect(),
-                (_, None) => continue,
-            };
-            gains.insert(i, from);
-        }
+        let gains = (tys.iter().enumerate())
+            .filter(|(_, t)| !matches!(t, Ty::Fn(_)) && self.told_of(t, tps))
+            .map(|(i, _)| {
+                let from = (s.gains.get(&i))
+                    .map(|from| from.iter().copied().filter(|j| hands(i, j)).collect());
+                (i, from)
+            })
+            .collect();
         let ret = f.ret.subst_ty(&owned);
         let asked = self.idx.carries_borrow(&ret)
             && !self.borrows_concretely(&ret)
@@ -297,15 +304,14 @@ impl<'p> Checker<'p> {
         // callback parameter's is its `callback` line's, which it must have (below).
         let bounds = self.bounds_halting(Callee::of_fn(f), |p| states_halt(p, lines));
         let mut top = optimistic(&self.idx, &f.params, bounds);
-        // A parameter with no line for it comes to hold nothing (`told_stores`); a result with
-        // none may borrow every one that is a borrow.
+        // A parameter the interface may say so of, but does not, comes to hold nothing
+        // (`told_stores`); a result with no line may borrow every one that is a borrow.
         let none = (0..f.params.len()).map(|i| (i, BTreeSet::new()));
         top.gains = none.collect();
         let borrowed =
             (f.params.iter().enumerate()).filter(|(_, p)| matches!(p.ty, Ty::Borrow(..)));
         top.returned = borrowed.map(|(i, _)| i).collect();
-        let (gains, returned) = self.told_stores(f, &top);
-        (top.gains, top.returned) = (gains, returned.unwrap_or_default());
+        (top.gains, top.returned) = read_stores(self.told_stores(f, &top));
         let mut callbacks = vec![false; f.params.len()];
         let mut d = Declared {
             summary: top.clone(),
@@ -832,8 +838,7 @@ mod tests {
                     .find_map(|(u, s)| (*u == unit).then_some(&s.0.summary))
                     .unwrap_or_else(|| panic!("`{name}`'s body was not checked"));
                 let mut want = stated(body);
-                let (gains, returned) = c.told_stores(f, body);
-                (want.gains, want.returned) = (gains, returned.unwrap_or_default());
+                (want.gains, want.returned) = read_stores(c.told_stores(f, body));
                 assert_eq!(stated(&got.summary), want, "`{name}`'s summary");
                 assert_eq!(
                     got.ambient,

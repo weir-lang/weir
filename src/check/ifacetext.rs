@@ -19,7 +19,8 @@ pub enum Order {
 
 /// How a line says what a parameter's `&mut`s may come to hold (`InstSummary::gains`, R-Store
 /// clauses 4, 18): the parameters whose borrows the body may store there, itself where it may
-/// store in one part of it what another brings, or `EVERYTHING` handed. With no line, nothing.
+/// store in one part of it what another brings, or `EVERYTHING` handed. With no line, nothing where
+/// it may have one (`Checker::told_of`), else anything.
 pub(super) const STORES_IN: &str = "stores in ";
 pub(super) const EVERYTHING: &str = "everything";
 /// How a line names the parameters whose own storage a result of a type parameter's type may
