@@ -366,14 +366,19 @@ impl Poller {
     }
 
     // How long a wait until `until` may be, in milliseconds: until the next timer, for ever as -1.
-    // Rounded up, so that a timer is never early.
-    fn patience(&self, until: i64) -> i32 with Futex {
+    // Rounded up, so that a timer is never early; but one of less than a millisecond is waited here,
+    // for the epoll itself, which reads as ready while it has an event.
+    fn patience(&self, until: i64) -> i32 with Futex, Sockets {
         if until == 0 { return 0 };
         let due = self.timers.as_slice().get(0).map(|t| t.due) ?? i64::MAX;
         let until = if due < until { due } else { until };
         if until == i64::MAX { return -1 };
         let ns = until -| now();
         if ns <= 0 { return 0 };
+        if ns < 1_000_000 {
+            let _ = poll(&mut [self.epoll, IN.wrap(), -1, 0], Some(ns));
+            return 0
+        };
         let ms = (ns -% 1) / 1_000_000 +% 1;
         if ms < i64::from(i32::MAX) { ms.wrap() } else { i32::MAX }
     }

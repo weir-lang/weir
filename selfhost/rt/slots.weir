@@ -231,7 +231,10 @@ pub struct Table {
     pub batches_on: Atomic<u32>,
     // The newest first.
     pub shards: Atomic<usize>,
-    pub nshards: usize,
+    pub nshards: u32,
+    // 1 while a sleeper looks again at the latest `sched::WATCH` from now, for the lone
+    // continuations no push wakes a sleeper for (`shard::is_watched`).
+    pub watch: Atomic<i32>,
     // By shard: whether its queue has a continuation, and whether its owner naps and was not
     // chosen yet.
     pub ready: [Atomic<u64>; 16],
@@ -373,12 +376,17 @@ pub struct Shard: forget {
     // it naps on.
     pub choice: Atomic<u64>,
     pub worker: Atomic<i32>,
+    // How many more lone continuations its owner pushes wake a sleeper though one watches, since a
+    // thief took one from behind a running task (`shard::is_watched`).
+    pub late: Atomic<i32>,
     pub next: Atomic<usize>,
     // The label its thread gives what it puts in the table.
     pub label: i64,
     // The choice its last `slot_reap` left with, until it looks for work or reaps again, or 0
     // (`Duty`).
     pub owed: u64,
+    // The choices that name this shard, given and not spent (`shard::hold`).
+    pub holders: Atomic<i32>,
     // How many continuations its thread takes before the device has a turn, from `TURN` whenever it
     // finds the table quiet, pumps its worker or had one. Once threads that take turns give way
     // (`open`), 0 at a turn and one less at each taken, so that each `slot_next` asks; `gave` is
