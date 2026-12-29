@@ -17703,7 +17703,7 @@ impl<S: Source> Gen<S> {
         let then = ["c = 22", "r = &k"][self.rng.below(2) as usize];
         self.items.push(format!("fn {f}{def}"));
         self.items.push(format!(
-            "fn {name}() -> Int {{ let k = 1; let c = 3; let r = &c; let was = {f}{go}; {then}; *was }}"
+            "fn {name}() -> Int {{ let k = 1; let c = 3; let r = &c; let was = {f}<&Int>{go}; {then}; *was }}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
