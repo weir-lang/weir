@@ -661,6 +661,10 @@ pub fn emit_llvm(prog: &Index<'_>, opts: EmitOpts<'_>) -> Result<Emitted, Outsid
         let file = opts.sources.name(FileId::USER);
         cost::report(&mir, &c, (opts.sources, opts.isa.cpu_features()), file)
     });
+    if opts.opt.optimising() {
+        passes::loops::merge(&mut mir.fns, &mir.layouts);
+        passes::loops::count(&mut mir.fns, &mir.layouts);
+    }
     let pars = std::mem::take(&mut mir.pars);
     let instances = std::mem::take(&mut mir.instances);
     let reached = std::mem::take(&mut mir.reached);

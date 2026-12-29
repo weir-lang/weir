@@ -2295,6 +2295,16 @@ impl<'a> Emitter<'a> {
         self.args = call_args;
     }
 
+    /// Whether `dst` is the pointer of an enum that is told null by it (`Tag::Null`): one written
+    /// is not, which LLVM would otherwise have to test at each item an iterator of borrows answers.
+    fn tells(&self, b: &Body<'a>, dst: &Place) -> bool {
+        matches!(
+            (b.f.locals[dst.local.0 as usize], &dst.proj[..]),
+            (MirTy::Struct(e), [PlaceElem::EnumPayload(..)])
+                if matches!(self.layouts[e].kind, LayoutKind::Enum { tag: Tag::Null { .. }, .. })
+        )
+    }
+
     fn emit_assign(&mut self, b: &mut Body<'a>, dst: &Place, rv: &'a Rvalue) {
         let dst_addr = self.emit_place_addr(b, dst);
         let dst_ty = self.ir(dst.ty);
@@ -2303,6 +2313,18 @@ impl<'a> Emitter<'a> {
                 let src = self.emit_bytes_addr(b, op);
                 let n = self.copy_size(b, dst.ty);
                 self.emit_block_move(b, &dst_addr.ptr, &src, n);
+            }
+            // The pointer of the variant that has one is what tells it from the other.
+            Rvalue::Use(op @ Operand::Place(p)) if self.tells(b, dst) => {
+                let from = self.emit_place_addr(b, p);
+                let v = b.tmp();
+                ir!(
+                    b,
+                    "  {v} = load ptr, ptr {}, align {}, !nonnull !{{}}, !noundef !{{}}",
+                    from.ptr,
+                    from.align
+                );
+                Self::store(b, dst_ty, v, &dst_addr);
             }
             Rvalue::Use(op) => {
                 let v = self.emit_operand(b, op);
