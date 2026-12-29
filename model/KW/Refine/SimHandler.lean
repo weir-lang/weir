@@ -233,8 +233,7 @@ theorem handler_qs {p : Program} {C : W2.Cert} {h : HandlerDecl} {b : Check.Unit
         wp_leq; intro hiF hhiF
         wp_jpi (fun _ t2 => t2 = t1 ∨ (Keeps t1 t2 ∧ t1.diags.length < t2.diags.length))
         · intro _ t2 ht2
-          apply wp_pure
-          intro hq
+          refine wpk_takeWithin (P := HPost p C h b s) fun _ hq => ?_
           subst e12
           -- every step reported nothing
           have hl0 : ({ s with ctx := {}, flow := {}, aborted := [], handed := [] } : St).diags = s.diags := rfl

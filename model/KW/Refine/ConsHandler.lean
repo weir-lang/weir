@@ -917,8 +917,8 @@ theorem handler_cov {p : Program} {K : List (Check.Inst × Summary)}
         wp_leq; intro hiF hhiF
         wp_jpi (fun _ t2 => t2 = t1 ∨ (Keeps t1 t2 ∧ t1.diags.length < t2.diags.length))
         · intro _ t2 ht2
-          apply wp_pure
-          intro hq
+          apply wpk_takeWithin
+          intro _ hq
           subst e12
           -- every step reported nothing
           have hl0 : ({ s with ctx := {}, flow := {}, aborted := [], handed := [] } : St).diags = s.diags := rfl
