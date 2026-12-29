@@ -30,6 +30,9 @@ pub(in crate::check) enum Query {
     HoldsVariant,
     WritesVariant,
     MayWrite,
+    MayWriteHeld,
+    MayWriteFrozen,
+    MayWriteUntold,
     HoldsElements,
     DropRow,
     Opaque,
@@ -2167,8 +2170,47 @@ impl<'p> Index<'p> {
     pub(in crate::check) fn may_write_through(&self, ty: &Ty) -> bool {
         self.asked_bool(Query::MayWrite, ty, TParams::NONE, Self::may_write_in)
     }
+    /// Whether code handed a value of `ty` may write through it (R-Footprint clause 2):
+    /// `may_write_through`, but an `&mut` behind a shared borrow is frozen (W-Type clause 15),
+    /// up to a `Mutex` payload there.
+    pub(in crate::check) fn writes_through(&self, ty: &Ty) -> bool {
+        self.asked_bool(Query::MayWriteHeld, ty, TParams::NONE, Self::writes_held_in)
+    }
+    /// Whether a function whose parameter is declared as the shared borrow `ty` may write
+    /// through it what its summary does not say: through a handle, code it is lent or a type
+    /// parameter; what it writes under a `Mutex`, the summary does (R-Footprint clause 11).
+    pub(in crate::check) fn writes_untold(&self, ty: &Ty) -> bool {
+        self.asked_bool(
+            Query::MayWriteUntold,
+            ty,
+            TParams::NONE,
+            Self::writes_untold_in,
+        )
+    }
     fn may_write_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.may_write_as(Query::MayWrite, ty, tps, seen)
+    }
+    fn writes_held_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.may_write_as(Query::MayWriteHeld, ty, tps, seen)
+    }
+    fn writes_frozen_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.may_write_as(Query::MayWriteFrozen, ty, tps, seen)
+    }
+    fn writes_untold_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.may_write_as(Query::MayWriteUntold, ty, tps, seen)
+    }
+    /// `may_write_through`, `writes_through`, that behind a shared borrow, or `writes_untold`,
+    /// by `query`. One question asks another afresh, never back, so a type that recurs ends.
+    fn may_write_as(&self, query: Query, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        let frozen = matches!(query, Query::MayWriteFrozen | Query::MayWriteUntold);
         match ty {
+            Ty::Borrow(Mutability::Mut, t, _) if frozen => self.may_write_as(query, t, tps, seen),
+            Ty::Borrow(Mutability::Shared, t, _) if query == Query::MayWriteHeld => {
+                self.asked_bool(Query::MayWriteFrozen, t, tps, Self::writes_frozen_in)
+            }
+            Ty::Mutex(t) if query == Query::MayWriteFrozen => {
+                self.asked_bool(Query::MayWrite, t, tps, Self::may_write_in)
+            }
             plain_ty!()
             | Ty::Fd
             | Ty::Group
@@ -2194,13 +2236,13 @@ impl<'p> Index<'p> {
             Ty::Borrow(Mutability::Shared, t, _)
             | Ty::Boxed(_, t)
             | Ty::Mutex(t)
-            | Ty::Array(_, t) => {
-                self.may_write_in(t, tps, seen)
-            }
+            | Ty::Array(_, t) => self.may_write_as(query, t, tps, seen),
             // A type argument counts where the fields hold it: under a raw pointer it is
             // element storage, no field.
             Ty::Named(n, ..) if self.declares(n) => {
-                self.named_any(Query::MayWrite, ty, tps, seen, Self::may_write_in)
+                self.named_any(query, ty, tps, seen, |i, t, tps, seen| {
+                    i.may_write_as(query, t, tps, seen)
+                })
             }
             Ty::Named(..) => true,
         }

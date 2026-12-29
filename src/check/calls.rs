@@ -413,6 +413,7 @@ impl Captures {
             unit_caps: ctx.unit_caps.clone(),
             seats: ctx.seats.clone(),
             param_foots: Vec::new(),
+            named: None,
             fixed_params: BTreeMap::new(),
             reentry: BTreeSet::new(),
             resume_ty: None,
@@ -3484,6 +3485,14 @@ impl<'p> Checker<'p> {
         // on must have none to leave by (W-ClosureBorrow clause 6): its stores outside it are
         // counted for that.
         inner.closure_stores = Some(std::cell::Cell::new(0));
+        // What it writes through each `&mut` it captures is gathered as a function's of its
+        // parameters.
+        inner.param_foots = (0..cap.len())
+            .filter(|&n| {
+                inner.locals[n].captured && matches!(inner.locals[n].kind, LocalKind::Var(_))
+            })
+            .filter_map(|n| self.param_foot(&inner, &iflow, (usize::MAX, n)))
+            .collect();
         let body_info = self.check_block_typed(&mut inner, &mut iflow, body, Some(ret));
         let (mut ty, mut eff, mut origins) = (body_info.ty, body_info.eff, body_info.origins);
         // A cancellation before the body runs its start guards (R-Held clause 9).
@@ -3628,10 +3637,8 @@ impl<'p> Checker<'p> {
             let Binding::Local(id) = b else { continue };
             let l = &inner.locals[*id];
             captured_locals.push((n.clone(), l.ty().clone()));
-            if let Ty::Borrow(Mutability::Mut, t, _) = l.ty()
-                && !self.has_mut_borrow(t)
-                && walk::reads_through(params.iter().map(|p| p.name.as_str()), body, n)
-            {
+            let foot = inner.param_foots.iter().find(|pf| pf.local == *id);
+            if foot.is_some_and(|pf| !pf.moves && pf.foot == *Footprint::NONE) {
                 read_only.extend(cap.outer(*id));
             }
             match &l.closure {
@@ -4782,7 +4789,8 @@ impl<'p> Checker<'p> {
             })
         });
         if past {
-            let cause = "the body run under the lock, which writes through what the payload holds";
+            let cause =
+                "the body run under the lock, which may write through what the payload holds";
             let none = BTreeSet::new();
             let cause = (cause.to_string(), *span);
             self.lock_ends_loans(ctx, flow, (&run.mutex, holder), &none, cause);
@@ -5607,6 +5615,16 @@ impl<'p> Checker<'p> {
                 false => foots[i],
             })
             .collect();
+        // One declared as a shared borrow it only reads, but where its type lets it write unsaid.
+        let reads: Vec<bool> = (0..pts.len())
+            .map(|i| {
+                !summary.writes.contains_key(&i)
+                    && (f.params.get(i)).is_some_and(|p| {
+                        matches!(p.ty, Ty::Borrow(Mutability::Shared, ..))
+                            && (unseen(i) || !self.idx.writes_untold(&p.ty))
+                    })
+            })
+            .collect();
         let keeps: Vec<bool> = (0..pts.len())
             .map(|i| !summary.moves.contains(&i) && unseen(i))
             .collect();
@@ -5803,12 +5821,10 @@ impl<'p> Checker<'p> {
             Some(Step::Slot(*index, name.clone()))
         };
         let handed_foots: Vec<Footprint> = (0..args.len())
-            .map(|i| {
-                loan_foots
-                    .get(i)
-                    .copied()
-                    .unwrap_or(&Footprint::All)
-                    .at_call(slot_of)
+            .map(|i| match foots.get(i) {
+                Some(_) if reads[i] => Footprint::NONE.clone(),
+                Some(f) => f.at_call(slot_of),
+                None => Footprint::All,
             })
             .collect();
         for (i, ((a, t), o)) in args.iter().zip(&tys).zip(&per_arg).enumerate() {

@@ -538,7 +538,8 @@ impl<'p> Checker<'p> {
                         self.forget_writes(ctx, flow, all, facts::WriteSpan::FromNow);
                     }
                     // A call records what it writes through its argument (R-Footprint).
-                    if !arg.footed {
+                    // One a `let` names writes where the name is used.
+                    if !arg.footed && ctx.named != Some(e.id) {
                         self.note_write(ctx, flow, place, &Footprint::All);
                     }
                 } else if self.idx.synchronised(&t) {
@@ -862,11 +863,12 @@ impl<'p> Checker<'p> {
                     false,
                     (e.id, &moved),
                 );
-                // A captured writer may be written through, or aliased, inside the body, where
-                // the outer footprints cannot follow it (R-Footprint clause 2).
+                // A captured writer the body writes through or aliases is written wherever the
+                // closure runs (R-Footprint clause 2).
                 for (n, t) in &sig.captured {
                     if let Some(&Binding::Local(id)) = ctx.lookup(n)
-                        && self.idx.may_write_through(t)
+                        && !sig.read_only.contains(&id)
+                        && self.idx.writes_through(t)
                     {
                         let reached = flow.reach(flow.origins(id));
                         ctx.note_reaches_all(&reached);

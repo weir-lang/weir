@@ -1717,6 +1717,9 @@ pub(super) struct Ctx {
     /// In a function body: its `&mut` parameters and the fields it may write through each
     /// (R-Footprint).
     pub(super) param_foots: Vec<ParamFoot>,
+    /// The initialiser of the `let` being checked, a place or a borrow of one: an `&mut` it
+    /// names writes nothing until the name is used (R-Footprint clause 2).
+    pub(super) named: Option<ExprId>,
     /// In a function body: each integer parameter the body never writes (no assignment, no
     /// `&mut` of it), so it holds its entry value throughout, by local, with its position and
     /// name; a raw write at such an index is one slot (R-Footprint clause 7).
@@ -2209,6 +2212,7 @@ impl Ctx {
             uninit_captures: _,
             closure_stores: _,
             param_foots: _,
+            named: _,
             fixed_params: _,
             reentry: _,
             out_params: _,
@@ -2796,6 +2800,7 @@ impl Ctx {
             seats: _,
             uninit_captures: _,
             param_foots: _,
+            named: _,
             fixed_params: _,
             reentry: _,
             out_params: _,
@@ -3634,8 +3639,8 @@ pub(super) struct ClosureSig {
     /// Storage of the enclosing code the body writes, transitively through captured closures
     /// (R-Spawn).
     pub(super) writes: BTreeSet<CapWrite>,
-    /// Captured `&mut` locals the body only reads through, whose referents hold no `&mut`: it
-    /// writes nothing by them (R-Loan clause 13).
+    /// Captured `&mut` locals, and borrows of a mutex, the body only reads through
+    /// (R-Footprint clause 2): it writes nothing by them (R-Loan clause 13).
     pub(super) read_only: BTreeSet<usize>,
     /// Regions whose storage the body writes, transitively through captured closures, and
     /// through its parameters, in what a call hands it (R-Spawn).
