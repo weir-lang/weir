@@ -14119,7 +14119,7 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-weak-batch-look** ✅ docs/state-machines.md R-Cont: a batch moves while nobody else sleeps, so one that falls asleep finds it, on one shard or the other or on its way
 
-**A-weak-choice-own** ✅ docs/state-machines.md R-Choice: a worker chosen while its own completion is queued takes its own and passes each choice on: at the loop's top, at the nap's end, or its giver takes it back
+**A-weak-choice-own** ✅ docs/state-machines.md R-Choice: where a worker's nap is and what it was chosen for are one word, which another changes from open alone: a worker that leaves its nap with its own completion passes on what it was chosen for, and one that sleeps can be chosen
 
 **A-weak-choice-reap** ✅ docs/state-machines.md R-Choice: a reaper that lies down looks once at what was queued before, and keeps the choice made of it until it looks for work or reaps again
 
