@@ -1590,6 +1590,9 @@ fn is_foreign(cx: &Cx, a: Act) -> Bool with Panic {
     if let Did::Call(f, _) = a.did { cx.prog.fun(f).foreign.is_some() } else { false }
 }
 
+// No capability: the code asked of is a clause's own past its `resume`, whose handler that may install.
+const UNDRIVEN: CapId = CapId(0xFFFF_FFFF);
+
 impl Follow {
     pub fn new(cx: &mut Cx) -> Follow with Alloc, Panic {
         cx.row.settle();
@@ -2575,6 +2578,14 @@ impl Follow {
         self.aborts_but(cx, u, (from, to), None)
     }
 
+    // The same but for what clauses take past their `resume`s, which is asked with this.
+    pub fn aborts_undriven(&self, cx: &Cx, u: usize, from: usize, to: usize) -> Aborts with
+        Alloc,
+        Panic,
+    {
+        self.aborts_but(cx, u, (from, to), Some(UNDRIVEN))
+    }
+
     // The same of the body of the `with` that installs `c`, by itself: what the clauses of `c` take is
     // theirs, and a task's edges are its executor's.
     pub fn aborts_in(&self, cx: &Cx, u: usize, body: (usize, usize), c: CapId) -> Aborts with
@@ -2590,7 +2601,7 @@ impl Follow {
     {
         let out = Aborts::new();
         let tasks: Buf<CodeId> = Buf::new();
-        if but.is_some() {
+        if but.is_some() && but != Some(UNDRIVEN) {
             for a in &self.did[at.0..at.1] {
                 if let Did::Task(c, _, _, _) = a.did { tasks.push(c) }
             }
@@ -2819,7 +2830,7 @@ impl Follow {
                 return
             },
             Did::Drives(h, c, at) => {
-                if !cx.lingers.contains(&h) { return };
+                if but == Some(UNDRIVEN) || !cx.lingers.contains(&h) { return };
                 let had: Buf<Name> = Buf::new();
                 // Where such an abort comes is told of the `with` itself.
                 let given = if let Did::Install(_, _, bs) = self.did[at].did { bs } else { return };
