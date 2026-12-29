@@ -364,7 +364,7 @@ pub(super) fn compile(
     let dir = cache::cache_dir(tmp.owner())?;
     let link_flags = flags(clang, opts);
     let mut compile_flags = link_flags.clone();
-    compile_flags.push("-falign-loops=64".into());
+    compile_flags.extend(super::LOOPS.map(Into::into));
     let count = (ir.len() / UNIT_BYTES).min(MAX_UNITS);
     let units = Module::partition(ir, count).units(count);
     let mut results: Vec<_> = units.iter().map(|_| None).collect();

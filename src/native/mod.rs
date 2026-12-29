@@ -918,6 +918,16 @@ fn refuse_confine(opts: BuildOpts<'_>) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// What clang is told of a program's loops where it optimises for speed.
+const LOOPS: [&str; 3] = [
+    "-falign-loops=64",
+    // The turns an unrolled loop leaves over are taken before it. After it, LLVM's strength
+    // reduction keeps what the last of them asks up to date in every turn: bench/iter's chain took
+    // 5% more instructions for its last square, its `yield`s 10% (decision 17031).
+    "-mllvm",
+    "-unroll-runtime-epilog=false",
+];
+
 fn compile_with(
     clang: &Clang,
     ir: &str,
@@ -938,7 +948,7 @@ fn compile_with(
         // The runtime's cached objects keep the default: aligning theirs too added 8–9% to a
         // binary's text.
         OptLevel::O1 | OptLevel::O2 | OptLevel::O3 => {
-            cmd.arg("-falign-loops=64");
+            cmd.args(LOOPS);
         }
         // A level that asks for size pads no loop, and `-O0` lays none out.
         OptLevel::O0 | OptLevel::Os | OptLevel::Oz => {}
