@@ -57,8 +57,7 @@ pub struct Did {
     // Those behind which it may change a shape that was there when it was called (clause 4).
     pub shapes: Buf<u32>,
     // Those of plain data, and what each may come to borrow of others: `.0` of `.1` (R-Store clause 4), itself
-    // among them (clause 18). Of `ANSWER`: its result, though a type parameter's, may borrow what `.1` points
-    // to (clause 19).
+    // among them (clause 18).
     pub plain: Buf<u32>,
     pub gains: Buf<(u32, u32)>,
     // Those behind which it may leave a borrow of the state of a capability it is given: `.0` of `.1`.
@@ -104,7 +103,7 @@ pub enum Parts: forget copy {
 // What `Did::gains` says, of itself, where `unsafe` code may have made a borrow that nothing follows.
 pub const UNSEEN: u32 = 0xFFFF_FFFB;
 
-// What `Did::gains` says that the result comes to borrow of (clause 19).
+// What `Feet::told` says that the result comes to borrow of (clause 19).
 pub const ANSWER: u32 = 0xFFFF_FFFE;
 
 // The state of the handler that a clause is of, or the value that drop glue ends, beside the parameters.
@@ -313,7 +312,7 @@ fn may_hand(cx: &mut Cx, i: usize, t: TyId, j: usize) -> Bool with Alloc, Panic 
 
 // Whether an interface says of `f` what its result borrows: one that borrows by its type parameters alone,
 // given a borrow.
-fn is_result_told(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
+pub fn is_result_told(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
     let f = cx.prog.fun(f);
     cx.borrows(f.ret)
         && !names_borrow(cx, f.ret)
@@ -334,14 +333,19 @@ pub fn names_borrow(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 // parameters come to hold, or what its result does.
 pub fn stores(cx: &mut Cx, f: FnId, of: Stored, out: &mut Buf<u8>) with Alloc, Panic {
     let ps = Buf::from_slice(rows(&cx.prog.params, cx.prog.fun(f).params));
-    let Some(d) = cx.feet.did(f).map(|d| d.clone()) else { return };
     if of is Stored::Result {
         if !is_result_told(cx, f) { return };
+        let held: Buf<usize> = Buf::new();
+        for j in 0..ps.len() {
+            let may = answers(cx, f, j) ?? return;
+            if may && cx.ty(ps[j].ty) is Ty::Borrow(_, _) { held.push(j) }
+        };
         out.extend_from_slice(HOLDS_BORROW);
-        let some = listed(cx, &ps, |j| d.gains.contains(&(ANSWER, count(j))), out);
+        let some = listed(cx, &ps, |j| held.contains(&j), out);
         if !some { out.extend_from_slice(NOTHING) };
         return out.push(b'\n')
     };
+    let Some(d) = cx.feet.did(f).map(|d| d.clone()) else { return };
     for i in 0..ps.len() {
         let t = ps[i].ty;
         if cx.ty(t) is Ty::Fn(_) || !is_told(cx, t) { continue };
@@ -369,10 +373,12 @@ pub enum Stored: forget copy {
 }
 
 // Adds the names of those of `ps` that `is` holds of; whether there are any.
-fn listed(cx: &Cx, ps: &Buf<Param>, is: fn(usize) -> Bool with Alloc, Panic, out: &mut Buf<u8>) -> Bool with
-    Alloc,
-    Panic,
-{
+fn listed(
+    cx: &Cx,
+    ps: &Buf<Param>,
+    is: fn(usize) -> Bool with Alloc, Panic,
+    out: &mut Buf<u8>,
+) -> Bool with Alloc, Panic {
     let some = false;
     for j in 0..ps.len() {
         if !is(j) { continue };
@@ -400,10 +406,14 @@ fn told(cx: &mut Cx, f: FnId) -> Buf<(u32, u32)> with Alloc, Panic {
             let (p, from) = l.split_once_str(b": ") ?? continue;
             let to = param(cx, ps, p) ?? continue;
             if from == EVERYTHING { for j in 0u32..ps.len { out.push((to, j)) } };
-            for x in from.split_str(b", ") { if let Some(j) = param(cx, ps, x) { out.push((to, j)) } }
+            for x in from.split_str(b", ") {
+                if let Some(j) = param(cx, ps, x) { out.push((to, j)) }
+            }
         } else if let Some(l) = l.strip_prefix(HOLDS_BORROW) {
             held = true;
-            for x in l.split_str(b", ") { if let Some(j) = param(cx, ps, x) { out.push((ANSWER, j)) } }
+            for x in l.split_str(b", ") {
+                if let Some(j) = param(cx, ps, x) { out.push((ANSWER, j)) }
+            }
         }
     };
     if !held && is_result_told(cx, f) {
@@ -467,10 +477,12 @@ pub fn parts(cx: &mut Cx, t: TyId) -> Parts with Alloc, Panic {
 // Whether the result of `f` may borrow what argument `i` points to, by its body or by what its interface says;
 // `None` where neither does.
 pub fn answers(cx: &mut Cx, f: FnId, i: usize) -> Option<Bool> with Alloc, Panic {
-    let g = (ANSWER, count(i));
-    if let Some(d) = cx.feet.did(f) { return Some(d.gains.contains(&g)) };
-    if cx.prog.fun(f).entry.is_none() || !is_result_told(cx, f) { return None };
-    Some(told(cx, f).contains(&g))
+    if !is_result_told(cx, f) { return None };
+    if let Some((_, of)) = cx.lent.iter().find(|x| x.0 == f) {
+        return Some(i >= 64 || of.args >> (count(i) % 64) & 1 != 0)
+    };
+    if cx.prog.fun(f).entry.is_none() { return None };
+    Some(told(cx, f).contains(&(ANSWER, count(i))))
 }
 
 // What `f` assigns by its text alone: all that is said of a body too long to be gone over.
@@ -491,7 +503,6 @@ pub fn assigned(cx: &Cx, f: FnId) -> Did with Alloc, Panic {
         if !out.shapes.contains(&w.param) { out.shapes.push(w.param) };
         if !out.gains.contains(&(w.param, w.param)) { out.gains.push((w.param, w.param)) }
     };
-    for i in 0..cx.prog.fun(f).params.count() { out.gains.push((ANSWER, count(i))) };
     out
 }
 
@@ -499,7 +510,7 @@ pub fn assigned(cx: &Cx, f: FnId) -> Did with Alloc, Panic {
 // has it.
 const GOES: &[u8] = b"goes over ";
 
-// What starts that of what its result may have of its capabilities, and what its tasks may hold.
+// What starts that of what its result may have of what it is given, and what its tasks may hold.
 const LENDS: &[u8] = b"lends of its own ";
 const TASKS: &[u8] = b"tasks hold ";
 // What starts one for each of its assignments.
@@ -508,9 +519,9 @@ const SETS: &[u8] = b"assigns ";
 // Adds to `out` the lines by which `heard` knows of `g` what a check that goes over its code does.
 pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
     if let Some(d) = cx.feet.did(g) { goes(cx, d, out) };
-    if let Some((_, OfCaps { states, insts })) = cx.lent.iter().find(|x| x.0 == g) {
+    if let Some((_, OfCaps { states, insts, args })) = cx.lent.iter().find(|x| x.0 == g) {
         out.extend_from_slice(LENDS);
-        append_fmt(out, f"{states},{insts}\n")
+        append_fmt(out, f"{states},{insts},{args}\n")
     };
     let tasks = deferred::found(cx, g);
     if !tasks.is_empty() {
@@ -591,8 +602,12 @@ pub fn heard(cx: &mut Cx, f: FnId) with Alloc, Panic {
                 cx.feet.learns(f, d);
             }
         } else if let Some(l) = l.strip_prefix(LENDS) {
-            let (s, i) = l.split_once(b',') ?? continue;
-            cx.lent.push((f, OfCaps { states: wide(s) ?? continue, insts: wide(i) ?? continue }))
+            let of: Buf<&[u8]> = l.split_str(b",").collect();
+            let [s, i, a] = &of[..] else { continue };
+            let (Some(states), Some(insts), Some(args)) = (wide(*s), wide(*i), wide(*a)) else {
+                continue
+            };
+            cx.lent.push((f, OfCaps { states, insts, args }))
         } else if let Some(l) = l.strip_prefix(TASKS) {
             deferred::heard(cx, f, l)
         }
