@@ -177,7 +177,8 @@ simulation `htail` at every fuel up to weir's:
 clause's `cont` used only by `resume`/`cancel`, a cancelling clause without code of type `!`);
 `hf` weir's fuel suffices (`FuelOK`);
 `hs` the syntactic conditions (`SynOK`); `hconv` the rounds converge; `hlen` the roots fit in one
-round; `hans` the converged answers are concrete (`AnswersOKAt`) and `hlive` not `!`;
+round; `hans` the converged answers are concrete (`AnswersOKAt`) and `hlive` not `!`; `hps` every
+function pauses through each op its settled bounds let suspend (`CallsPause`);
 `hfn`/`hhn` no binder is named `self` (`FnNames`, `HandlerSelf`); `hroot` the root effects are
 the prelude's (`RootStd`). -/
 theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel, All p C m)
@@ -187,6 +188,7 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
     (hans : AnswersOKAt p)
     (hlive : ∀ K, Converged p K → ∀ hn sm, K.lookup (Check.Inst.handler hn) = some sm →
       ∀ hi, sm.handler = some hi → ∀ t, hi.answer = .fixed t → t ≠ .never)
+    (hps : ∀ K, Converged p K → CallsPause p K)
     (hfn : FnNames p) (hhn : HandlerSelf p) (hroot : RootStd p) : ∃ C, W2.check₂ p C = true := by
   obtain ⟨hdecl, -, -⟩ := checkProgram_parts (checkProgram_nil hc)
   have hdec := unit_declsOK hdecl
@@ -283,7 +285,7 @@ theorem check_refines_check₂ {p : Program} (hall : ∀ C, ∀ m ≤ Check.fuel
       simp only [Option.map_some, Option.some.injEq] at hhi
       subst hhi
       exact handler_fin h b s hi0 hr hfs
-  have hcovP : CovP p K := ⟨hfinK, hdec.effs, fun h hh sm hsm => by
+  have hcovP : CovP p K := ⟨hps K hK, hfinK, hdec.effs, fun h hh sm hsm => by
     obtain ⟨sm0, -, hl0, -, -, hz⟩ := hknownH h hh
     rw [hsm] at hl0; cases hl0
     exact hz⟩
@@ -484,8 +486,9 @@ theorem check_refines_check₂_inW2 {p : Program} (hall : ∀ C, ∀ m ≤ Check
     (hans : AnswersOKAt p)
     (hlive : ∀ K, Converged p K → ∀ hn sm, K.lookup (Check.Inst.handler hn) = some sm →
       ∀ hi, sm.handler = some hi → ∀ t, hi.answer = .fixed t → t ≠ .never)
+    (hps : ∀ K, Converged p K → CallsPause p K)
     (hfn : FnNames p) (hhn : HandlerSelf p) (hroot : RootStd p) : ∃ C, W2.check₂ p C = true :=
   check_refines_check₂ hall htail (.inl hw) (W3.w3Side_of_inW2 hw) hc hf hs hconv hlen hans hlive
-    hfn hhn hroot
+    hps hfn hhn hroot
 
 end KW.Refine

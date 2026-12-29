@@ -2,11 +2,13 @@
 The S covering lemma's operands, performs, calls, variant literals and by-value matches: a
 perform at a suspending kind of its capability's signature takes an S edge to its level; a call
 takes one to the level of each capability it is given whose signature has a suspending op
-(`callEff` reads `sig.edges.s`); operands and arms join their effects.
+(`callEff` reads the callee's `pauses`, which name it: `CallsPause`); operands and arms join
+their effects.
 -/
 module
 
 public import KW.Refine.ConsSCases
+public import KW.Refine.SimWithFacts
 
 @[expose] public section
 
@@ -20,6 +22,11 @@ variable {p : Program} {K : List (Check.Inst × Summary)} {n : Nat}
 
 theorem kindEdges_s {k : Kind} (h : W2.kindS k = true) : (Check.kindEdges k).s = true := by
   cases k <;> simp_all [W2.kindS, Check.kindEdges]
+
+/-- `kindConforms` keeps a suspending clause kind's bound suspending. -/
+theorem kindS_of_conforms {bk k : Kind} (hc : Check.kindConforms bk k = true) (hk : W2.kindS k = true) :
+    W2.kindS bk = true := by
+  revert hc hk; cases bk <;> cases k <;> simp [Check.kindConforms, W2.kindS]
 
 /-- A perform of `op`, at a suspending kind of `ci`'s signature, suspends through `ci` (`fixed`). -/
 theorem scov_perform_here {ci : CapInfo} {op : String} {d : Kind} {here : Eff}
@@ -51,14 +58,25 @@ theorem scov_perform_esc {ci : CapInfo} {op : String} {d : Kind} {c : Bool} {O :
 
 /-- A call suspends through each capability it is given whose signature has a suspending op
 (`fixed`). -/
-theorem callEff_susp {got : List CapInfo} {sm : Option Summary} {dv : Bool} {j : Nat} {ci : CapInfo}
-    (hj : got[j]? = some ci) (hs : ci.sig.edges.s = true) :
-    Cause.fixed ∈ (Check.callEff got sm dv).suspWhy (· == ci.level) := by
+theorem callEff_susp {got : List CapInfo} {sm : Summary} {dv : Bool} {j : Nat} {ci : CapInfo}
+    {o : String} {k : Kind} (hj : got[j]? = some ci) (hl : ci.sig.kinds.lookup o = some k)
+    (hk : W2.kindS k = true) (hp : (j, o) ∈ sm.pauses) :
+    Cause.fixed ∈ (Check.callEff got (some sm) dv).suspWhy (· == ci.level) := by
+  have hs : (Check.callPauses ci (some sm) j).isEmpty = false := by
+    have hm : o ∈ Check.callPauses ci (some sm) j := by
+      unfold Check.callPauses
+      refine List.mem_map.mpr ⟨(o, k), List.mem_filter.mpr ⟨W2.lookup_mem hl, ?_⟩, rfl⟩
+      have : (Check.kindEdges k).s = true := by
+        revert hk; cases k <;> simp [W2.kindS, Check.kindEdges]
+      simp [this, hp]
+    cases h : Check.callPauses ci (some sm) j with
+    | nil => rw [h] at hm; cases hm
+    | cons => rfl
   have hmem : (ci, j) ∈ got.zipIdx := by
     rw [List.mem_zipIdx_iff_getElem?]; simpa using hj
-  have hle : SLe (callEffOne sm (ci, j))
-      (got.zipIdx.foldl (fun e x => e.join (callEffOne sm x)) (callInit dv)) :=
-    (sle_foldl_join _ (callEffOne sm) (fun e x => by obtain ⟨c, i⟩ := x; rfl) _ _).2 _ hmem
+  have hle : SLe (callEffOne (some sm) (ci, j))
+      (got.zipIdx.foldl (fun e x => e.join (callEffOne (some sm) x)) (callInit dv)) :=
+    (sle_foldl_join _ (callEffOne (some sm)) (fun e x => by obtain ⟨c, i⟩ := x; rfl) _ _).2 _ hmem
   rw [callEff_suspWhy]
   exact hle _ _ (suspWhy_single (by simp [callEffOne, hs]) (by simp [callEffOne, hs])
     (List.mem_singleton_self _))
@@ -189,7 +207,7 @@ theorem scovK_perform (hCA : CtlA p n) (hA : SCovA p K n) :
 /-! ## Calls -/
 
 set_option maxHeartbeats 4000000 in
-theorem scovK_call (hCA : CtlA p n) (hA : SCovA p K n) :
+theorem scovK_call (hP : CovP p K) (hCA : CtlA p n) (hA : SCovA p K n) :
     ∀ l f ts caps args, 3 * wd (.call l f ts caps args) < n + 2 →
       SCovAt p K (Check.chkKind (n + 1)) (.call l f ts caps args) := by
   intro l f ts caps args hd s hin hw hgs hkn hlt
@@ -217,7 +235,7 @@ theorem scovK_call (hCA : CtlA p n) (hA : SCovA p K n) :
   subst hs1 hr
   dsimp only
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (call_qs_matchCapParams hm)
-    fun ok s1 ⟨hs1, hok, _, _⟩ _ _ => ?_)
+    fun ok s1 ⟨hs1, hok, hcl, hce⟩ _ _ => ?_)
   subst hs1 hok
   have hprog : Check.usesMut s1.prog = false := hw.prog ▸ hw.mutFree.prog
   simp only [Check.callFooting_free hprog, Check.keptOperands_free hprog, Check.callOperands_free hprog, Check.callInst_free hprog,
@@ -242,8 +260,9 @@ theorem scovK_call (hCA : CtlA p n) (hA : SCovA p K n) :
   · exact qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (qs_expectTy_eq hm3)
       fun _ s4 h4 _ _ => qs_pure ⟨h4, rfl, trivial⟩)
   subst hs3
-  refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono call_qs_calleeSummary
-    fun sm s3 ⟨hs3, _⟩ _ _ => ?_)
+  refine qs_bind' (by fr_tac) (fun _ => by fr_tac)
+    (qs_mono (qs_and call_qs_calleeSummary call_qs_calleePauses)
+    fun sm s3 ⟨⟨hs3, _⟩, hsm⟩ _ _ => ?_)
   qs_bindc
   qs_noopc
   intro _ _
@@ -252,7 +271,7 @@ theorem scovK_call (hCA : CtlA p n) (hA : SCovA p K n) :
     fun _ s4 hs4 _ _ => ?_)
   subst s4
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (call_qs_supplyCheck hw3.mute)
-    fun _ s4 ⟨hs4, _⟩ _ _ => ?_)
+    fun _ s4 ⟨hs4, hv⟩ _ _ => ?_)
   subst hs4
   qs_bindc
   qs_noopc
@@ -269,7 +288,7 @@ theorem scovK_call (hCA : CtlA p n) (hA : SCovA p K n) :
     qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_of fun _ _ =>
     qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_of fun _ _ => qs_pure ?_)))
   refine SCov.append (hcx.mono ((sle_join_left _ _).trans (sle_join_left _ _))) ?_
-  -- every capability given: `callEff` suspends through it if its signature has a suspending op
+  -- every capability given: the callee pauses through each op its signature lets suspend
   intro u hu ci hci
   obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hu
   obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hx
@@ -282,8 +301,32 @@ theorem scovK_call (hCA : CtlA p n) (hA : SCovA p K n) :
   rw [hf] at hci
   simp only [Option.some.injEq, Binding.cap.injEq] at hci
   subst hci
-  exact fun hs => (sle_join_right _ _).trans (sle_join_left _ _) _ _
-    (callEff_susp (List.getElem?_eq_getElem hjg) hs)
+  rintro ⟨o, ho, hs⟩
+  have hfm : fd ∈ p.fns := by
+    have hf' : Check.fnDecl s1.prog f = some fd := hfd
+    rw [hw.prog] at hf'
+    exact List.mem_of_find?_eq_some hf'
+  obtain ⟨smk, hl, hpa⟩ := hP.calls fd hfm
+  obtain ⟨hbd, hps⟩ := hsm smk (by rw [hc2.keeps.known, hkn]; exact hl)
+  have hjc : j < fd.caps.length := by omega
+  have he := hce _ _ (call_idx_zip hjc hjg)
+  cases hk : got[j].sig.kinds.lookup o with
+  | none => rw [hk] at hs; cases hs
+  | some k =>
+    have hks : W2.kindS k = true := by rw [hk] at hs; simpa using hs
+    rcases hpa j _ (List.getElem?_eq_getElem hjc) o (by rw [he]; exact ho) with hp | ⟨b, bk, hb, hbk, hnk⟩
+    · exact (sle_join_right _ _).trans (sle_join_left _ _) _ _
+        (callEff_susp (List.getElem?_eq_getElem hjg) hk hks (by rw [hps]; exact hp))
+    · -- a bound that does not let it suspend admits no supply that does
+      exfalso
+      rw [← hbd] at hb
+      have hbj : j < sm.bounds.length := (List.getElem?_eq_some_iff.mp hb).1
+      have hz : j < (fd.caps.zip got).length := by simp; omega
+      have hvj := hv _ (call_idx_zip hz hbj)
+      rw [(List.getElem?_eq_some_iff.mp hb).2] at hvj
+      simp only [List.getElem_zip] at hvj
+      have hbs := kindS_of_conforms (fx_conforms hvj hbk hk) hks
+      rw [hnk] at hbs; cases hbs
 
 /-! ## Variant literals -/
 

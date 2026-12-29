@@ -1,9 +1,8 @@
-// corpus.md §5.K.12 R-spawn-callback-arg ❌ R-Held, R-Bound, R-Migrate
+// corpus.md §5.K.12 R-spawn-callback-arg ❌ R-Held, R-Bound
 
-// Decision 120: the R-Spawn failure in `run_child`'s body makes `t`'s bound `local`, which the call supplying the two-worker `Exec` does not satisfy (R-Bound): `run_child` hands its callback parameter over as it stands, `t.spawn(g)`, whose captures are unknown there. A `held` argument is a closure literal (R-Held clause 4), and `main` holds the `Rc` `c` across a call that may move it (R-Migrate). Migration monitor.
-//~ ERROR R-Held @32
-//~ ERROR R-Bound @33
-//~ ERROR R-Migrate @33
+// Decision 120: the R-Spawn failure in `run_child`'s body makes `t`'s bound `local`, which the call supplying the two-worker `Exec` does not satisfy (R-Bound): `run_child` hands its callback parameter over as it stands, `t.spawn(g)`, whose captures are unknown there. A `held` argument is a closure literal (R-Held clause 4). `run_child` pauses through nothing, so its call moves no frame of `main` (decision 17005). Migration monitor.
+//~ ERROR R-Held @31
+//~ ERROR R-Bound @32
 //~ UNCHECKED violation migration
 // --- shared setup ---
 effect Tasks {

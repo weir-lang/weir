@@ -445,6 +445,7 @@ handler HasAvx2[c: Cpu] for Avx2 {}
 handler HasBmi2[c: Cpu] for Bmi2 {}
 handler HasAvx512[c: Cpu] for Avx512 {}
 limit realtime = ground { halt } edges { A };
+limit nopause = edges { A };
 enum Ordering: forget copy { Relaxed, Acquire, Release, AcqRel, SeqCst }
 enum Option<T: linear>: forget copy { Some(T), None }
 enum Result<T: linear, E: linear>: forget copy { Ok(T), Err(E) }

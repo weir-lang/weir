@@ -1503,6 +1503,8 @@ pub struct Follow {
     reach: Buf<Buf<Reach>>,
     // Of those, what it may outside every `shield`, where a cancellation goes on.
     open: Buf<Buf<Reach>>,
+    // Those of its capability parameters that each may suspend by.
+    waiting: Buf<Buf<Reach>>,
     endless: Buf<Bool>,
     atoms: Buf<Buf<Atom>>,
     // Of each unit that ends a value, the glue of the structs its item names, any of which that may run
@@ -1526,6 +1528,8 @@ pub struct Follow {
     taken: Buf<Buf<u32>>,
     // The glue of each struct that a value of a type some act ends holds.
     ended: HashMap<TyId, Buf<usize>>,
+    // The type parameters whose glue ending a value of each runs too, which is not seen.
+    unseen: HashMap<TyId, Buf<ParamId>>,
     // By unit, the acts of each of its closures, by its number, and of those it runs, by their place.
     codes: Buf<Buf<(u32, Buf<usize>)>>,
     // By unit, its `within` blocks.
@@ -1597,6 +1601,7 @@ impl Follow {
             live: Buf::new(),
             reach: Buf::new(),
             open: Buf::new(),
+            waiting: Buf::new(),
             endless: Buf::new(),
             atoms: Buf::new(),
             glue_named: Buf::new(),
@@ -1606,6 +1611,7 @@ impl Follow {
             givers: givers(cx),
             glues: HashMap::new(),
             ended: HashMap::new(),
+            unseen: HashMap::new(),
             codes: Buf::new(),
             blocks: Buf::new(),
             backed: Buf::new(),
@@ -1655,6 +1661,7 @@ impl Follow {
             };
             f.reach.push(Buf::new());
             f.open.push(Buf::new());
+            f.waiting.push(Buf::new());
             f.endless.push(false);
             f.atoms.push(Buf::new());
             lives(&cx.row.acts, u.acts, &mut f.live)
@@ -1664,7 +1671,9 @@ impl Follow {
                 continue
             };
             if f.ended.contains_key(&t) { continue };
-            f.ended.insert(t, glued(cx, &f.glues, t));
+            let ps: Buf<ParamId> = Buf::new();
+            f.ended.insert(t, glued(cx, &f.glues, t, &mut ps));
+            if !ps.is_empty() { f.unseen.insert(t, ps); };
         };
         f.finds_blocks(cx);
         f.did = replace(&mut cx.row.acts, Buf::new());
@@ -2410,7 +2419,7 @@ impl Follow {
 
     // The glue that ending a value of `t`, whether or not some act ends one, runs.
     pub fn glues(&self, cx: &mut Cx, t: TyId) -> Buf<usize> with Alloc, Panic {
-        glued(cx, &self.glues, t)
+        glued(cx, &self.glues, t, &mut Buf::new())
     }
 
     // The clauses and the `finally` of `h`.
@@ -3001,12 +3010,7 @@ impl Follow {
     pub fn waited(&self, cx: &Cx, u: usize, a: Act) -> Buf<(By, Name)> with Alloc, Panic {
         let out: Buf<(By, Name)> = Buf::new();
         match a.did {
-            Did::Call(_, _) | Did::Ends(_, _) => {
-                let caps = self.caps_of(cx, u);
-                for &(b, op) in &self.ops_of(cx, a, true) {
-                    if self.kind_of(cx, caps, b, op).is_some_and(|k| pauses(k)) { out.push((b, op)) }
-                }
-            },
+            Did::Call(_, _) | Did::Ends(_, _) => return self.pauses_at(cx, u, a),
             Did::Unboxes(caps, _) | Did::Supplies(_, caps, _) | Did::Fits(caps, _, _, _, _) => {
                 for &b in supplies_of(cx, caps) {
                     if let Some(op) = self.wait_of(cx, u, b) { out.push((b, op)) }
@@ -3015,6 +3019,45 @@ impl Follow {
             _ => (),
         };
         out
+    }
+
+    // The ops by which act `a` of unit `u` may suspend that.
+    pub fn pauses_at(&self, cx: &Cx, u: usize, a: Act) -> Buf<(By, Name)> with Alloc, Panic {
+        self.waits_in(cx, u, a, &self.waiting)
+    }
+
+    // The same, where `waiting` says by which each unit may. A canonical handler's clauses never do
+    // (R-Canon clause 4), and glue that is not seen may by all that its `drops` names.
+    fn waits_in(&self, cx: &Cx, u: usize, a: Act, waiting: &Buf<Buf<Reach>>) -> Buf<(By, Name)> with
+        Alloc,
+        Panic,
+    {
+        let caps = self.caps_of(cx, u);
+        let out = self.ops_in(cx, a, true, waiting);
+        out.retain(|x| self.kind_of(cx, caps, x.0, x.1).is_some_and(|k| pauses(k)));
+        let Did::Ends(t, _) = a.did else { return out };
+        let ps = self.unseen.get(&t) ?? return out;
+        for &p in ps {
+            let ns = cx.prog.tparam(p).drops ?? continue;
+            for i in 0..caps.len {
+                let c = rows(&cx.prog.caps, caps)[i];
+                let is = c.ty ?? continue;
+                if !rows(&cx.prog.names, ns).contains(&c.name) { continue };
+                for &e in rows(&cx.prog.effect_ids, cx.prog.effect(is.effect).includes) {
+                    for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+                        if kind_of(cx, caps, i, o.name).is_some_and(|k| pauses(k)) {
+                            out.push((By::Param(i), o.name))
+                        }
+                    }
+                }
+            }
+        };
+        out
+    }
+
+    // The ops of its capability parameters by which unit `u` may suspend its caller.
+    pub fn waits_of(&self, u: usize) -> &[Reach] with Panic {
+        &self.waiting[u][..]
     }
 
     // Those capabilities, each once.
@@ -3036,7 +3079,7 @@ impl Follow {
         if let Some(p) = cx.prog.published(g) {
             for &(i, op) in rows(&cx.prog.aborts, p.pauses) { add(i, op) }
         } else if let Some(v) = self.unit_of(g) {
-            for r in &self.reach[v] { if let Some(i) = r.of { add(i, r.op) } }
+            for r in &self.waiting[v] { if let Some(i) = r.of { add(i, r.op) } }
         };
         out
     }
@@ -3128,6 +3171,16 @@ impl Follow {
                         let r = Reach { of: Some(i), op };
                         if self.open[u].iter().any(|q| is_same(q, &r)) { continue };
                         self.open[u].push(r);
+                        more = true
+                    }
+                };
+                for i in self.places(u).0..self.places(u).1 {
+                    if !self.live[i] { continue };
+                    for &(b, op) in &self.waits_in(cx, u, self.did[i], &self.waiting) {
+                        let By::Param(i) = b else { continue };
+                        let r = Reach { of: Some(i), op };
+                        if self.waiting[u].iter().any(|q| is_same(q, &r)) { continue };
+                        self.waiting[u].push(r);
                         more = true
                     }
                 };
@@ -3683,7 +3736,13 @@ fn ends_owner(cx: &mut Cx, t: TyId, s: TyId) -> Bool with Alloc, Panic {
 }
 
 // The units among `glues`, by struct, of what a value of `t` holds.
-fn glued(cx: &mut Cx, glues: &HashMap<DataId, usize>, t: TyId) -> Buf<usize> with Alloc, Panic {
+// Adds to `params` the type parameters whose values it ends, whose glue is not seen.
+fn glued(
+    cx: &mut Cx,
+    glues: &HashMap<DataId, usize>,
+    t: TyId,
+    params: &mut Buf<ParamId>,
+) -> Buf<usize> with Alloc, Panic {
     let out: Buf<usize> = Buf::new();
     let left: Buf<TyId> = Buf::new();
     let seen: HashSet<TyId> = HashSet::new();
@@ -3700,6 +3759,7 @@ fn glued(cx: &mut Cx, glues: &HashMap<DataId, usize>, t: TyId) -> Buf<usize> wit
             Ty::Boxed(_, u) | Ty::Rc(_, _, u) | Ty::Mutex(u) | Ty::Array(_, u) => left.push(u),
             // It ends what its release list holds.
             Ty::Owner(_, _, us) => left.extend_from_slice(cx.types.tys(us)),
+            Ty::Param(p) => if !params.contains(&p) { params.push(p) },
             _ => (),
         }
     };

@@ -1,8 +1,7 @@
-// corpus.md §5.F R-spawn-child-installs-nursery-callee-spawns ❌ R-Spawn, R-FrameAlloc, R-Migrate: as R-spawn-child-installs-nursery-over-excl with the inner hand-over in a callee given `k`: the call enters `k` and its table's `t`
-// Decision 7610: the callee's summary enters its `Tasks` parameter, instantiated at `k` with what `k` reaches, `t` among it (R-Loan clause 2). `sp` may suspend under `k`, whose `finally` the outer task holds (R-Migrate). Migration monitor.
-//~ ERROR R-Spawn @36
-//~ ERROR R-FrameAlloc @36
-//~ ERROR R-Migrate @36
+// corpus.md §5.F R-spawn-child-installs-nursery-callee-spawns ❌ R-Spawn, R-FrameAlloc: as R-spawn-child-installs-nursery-over-excl with the inner hand-over in a callee given `k`: the call enters `k` and its table's `t`
+// Decision 7610: the callee's summary enters its `Tasks` parameter, instantiated at `k` with what `k` reaches, `t` among it (R-Loan clause 2). `sp` only hands the task over, so its call moves nothing (decision 17005). Migration monitor.
+//~ ERROR R-Spawn @35
+//~ ERROR R-FrameAlloc @35
 //~ UNCHECKED violation migration
 // --- shared setup ---
 effect Tasks {

@@ -65,6 +65,13 @@ theorem suspAt_of {hi : HandlerIface} {j : Nat}
   unfold suspAt
   rcases h with h | h <;> simp [h]
 
+/-- An op looked up at some kind is listed. -/
+theorem key_of_any {l : List (String × Kind)} {o : String} {f : Kind → Bool}
+    (h : (l.lookup o).any f = true) : o ∈ l.map (·.1) := by
+  cases hl : l.lookup o with
+  | none => rw [hl] at h; cases h
+  | some k => exact List.mem_map.mpr ⟨_, W2.lookup_mem hl, rfl⟩
+
 /-- An S covering by an effect whose `fixed` S causes at `j` the facts publish at index `j`, of
 a capability at bound `bd` listing only its effect's ops. -/
 theorem scovH_of {p : Program} {K : List (Check.Inst × Summary)} {hi : HandlerIface} {j : Nat}
@@ -78,7 +85,11 @@ theorem scovH_of {p : Program} {K : List (Check.Inst × Summary)} {hi : HandlerI
     rw [hl] at h1
     rw [hsig] at h2
     exact ⟨fun hp => hfx (h1 hp), h2.confK hops⟩
-  | _ => simp only [SCovC, SCovH, hl, hsig] at hc ⊢; exact fun hp => hfx (hc hp)
+  | call =>
+    intro o ho
+    simp only [SCovC, hl, hsig] at hc
+    exact hfx (hc ⟨o, hops o (key_of_any ho), ho⟩)
+  | op o => simp only [SCovC, SCovH, hl, hsig] at hc ⊢; exact fun hp => hfx (hc hp)
 
 /-! ## Δ_inst in a clause or `finally` -/
 
@@ -619,7 +630,10 @@ theorem fin_own {p : Program} {K : List (Check.Inst × Summary)} {bs : List (Str
       intro o k hl
       cases hk : W2.kindS k
       · rfl
-      · exact absurd (h1 (edges_s_of hl hk)) (hS _)
+      · have ha : (ci.sig.kinds.lookup o).any W2.kindS = true := by
+          have hl' : ci.sig.kinds.lookup o = some k := hl
+          simp [hl', hk]
+        exact absurd (h1 ⟨o, hops o (key_of_any ha), ha⟩) (hS _)
     | with_ hn j =>
       rw [hu2] at h1
       refine ⟨?_, h1.2.confK hops⟩

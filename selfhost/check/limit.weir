@@ -14,13 +14,14 @@ use check::frames::{gives_back};
 use check::limits;
 use check::limits::{WHOLE, admits_all, bit, is_within, owners, row_of};
 use check::report::{Checking, Rule};
-use check::row::{Act, Atom, By, CodeId, Did, Follow, GROUNDS, Given_, Passed, Taker, Unit_, aborts, charge, own_effect, pauses, supplies_of};
+use check::row::{Act, Atom, By, CodeId, Did, Follow, GROUNDS, Given_, Passed, Taker, Unit_, aborts, charge, own_effect, pauses, root_aborts, supplies_of};
 use check::say_cap::{ground_name};
 use check::say_supply;
 use check::say_supply::{Breaks, Site};
 use check::show;
 use check::types::{EffectId};
 use elab::name;
+use elab::name::{Name};
 use table::{Span, rows};
 
 pub fn admits(cx: &Cx, l: Admits, a: Atom) -> Bool with Panic {
@@ -122,16 +123,14 @@ fn first(cx: &Cx, f: &Follow, x: &Extent, l: Admits, is: Breaks) -> Option<Leavi
 {
     let out: Option<(Act, usize, Name)> = None;
     for &a in &x.acts[..x.own], at in 0usize.. {
-        for &(b, op) in &f.ops_of(cx, a, true) {
+        let ops = if is is Pauses { f.pauses_at(cx, x.unit, a) } else { f.ops_of(cx, a, true) };
+        for &(b, op) in &ops {
             if is_inside(x, b) { continue };
             let k = f.kind_of(cx, x.caps, b, op) ?? continue;
-            let takes = match is {
-                Pauses => pauses(k),
-                Aborts => aborts(k)
-                    && !(b is By::Param(_))
-                    && !(pauses(k) && (a.shielded || !l.suspends)),
-            };
-            if !takes { continue };
+            // The caller answers for what a parameter's op does, but the root is as it is.
+            let asked = b is By::Param(_) && !(f.is_root(cx, x.unit) && root_aborts(k, op));
+            let kept = asked || pauses(k) && (a.shielded || !l.suspends);
+            if is is Breaks::Aborts && (!aborts(k) || kept) { continue };
             let earlier = match out {
                 Some((c, j, o)) => a.line < c.line
                     || at == j && cx.names.text(op) < cx.names.text(o),

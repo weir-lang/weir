@@ -1668,6 +1668,9 @@ structure Eff where
   it), so a `with` whose body suspends on its own handler stays one past the `with`. -/
   sched : Bool := false
   whySched : Fact := []
+  /-- The ops this code takes an S edge through, each with its instance (`Eff::takes`): what a
+  summary's `pauses` are read off. -/
+  pauses : List (Nat × String) := []
   deriving Repr, BEq, Inhabited
 
 def addLevel (xs : List (Int × Option Nat)) (l : Int) (s : Option Nat) : List (Int × Option Nat) :=
@@ -1702,7 +1705,8 @@ def Eff.join (e o : Eff) : Eff :=
     whyS := joinWhy e.susp o.susp e.whyS o.whyS
     whyDiv := if o.diverge then joinFact e.diverge e.whyDiv o.whyDiv else e.whyDiv
     sched := e.sched || o.sched
-    whySched := if o.sched then joinFact e.sched e.whySched o.whySched else e.whySched }
+    whySched := if o.sched then joinFact e.sched e.whySched o.whySched else e.whySched
+    pauses := uniq (e.pauses ++ o.pauses) }
 
 /-- `join` for code checked elsewhere (clauses, `finally`): its edges arise here. -/
 def Eff.joinHere (e o : Eff) : Eff :=
@@ -1829,7 +1833,8 @@ def Eff.rename (e : Eff) (r : Renaming) : Eff := Id.run do
         | some a', some b' => some (a', b', x)
         | _, _ => none)
     else []
-  return { out with enters, loans, suspOn := insts e.suspOn, cleanupOn := insts e.cleanupOn }
+  let pauses := uniq (e.pauses.filterMap fun (u, op) => (r.uid u).map (·, op))
+  return { out with enters, loans, suspOn := insts e.suspOn, cleanupOn := insts e.cleanupOn, pauses }
 
 /-- What a clause's result or handed value may borrow of its handler (R-Escape, R-Loan). -/
 structure OpRes where
@@ -3491,6 +3496,9 @@ structure Summary where
   loans : List (Nat × Nat × Bool) := []
   bounds : List Bound := []
   aborts : List (Nat × Fact) := []
+  /-- The ops of its capability parameters the body may pause through (`InstSummary::pauses`,
+  R-Call clause 2). -/
+  pauses : List (Nat × String) := []
   /-- Capability parameters whose suspending clauses the body's cleanup may run. -/
   cleanupOn : List Nat := []
   handler : Option HandlerIface := none
@@ -3521,6 +3529,12 @@ def Summary.abortOps (s : Summary) (i : Nat) : Option (List String) :=
   ((s.aborts.lookup i).getD []).mapM fun c => match c with
     | .cap _ (.kind op _) => some op
     | _ => none
+
+/-- `pause_ops`: the ops of the capability parameters `uids`, by index, that `e` takes an S edge
+through, in a fixed order: they are a set. -/
+def pauseOps (e : Eff) (uids : List Nat) : List (Nat × String) :=
+  (e.pauses.filterMap fun (u, op) => (uids.idxOf? u).map (·, op)).mergeSort fun a b =>
+    a.1 < b.1 || (a.1 == b.1 && decide (a.2 ≤ b.2))
 
 /-- `abort_facts`: per capability parameter (uids `uids`), the op components that cause `e`'s A
 edges; every parameter `[.fixed]` when some cause is not an op of one. -/
@@ -3560,6 +3574,8 @@ handler that installs itself with its Δ_inst permuted reach their fixpoint. -/
 def Eff.canon (e : Eff) : Eff :=
   { e with enters := e.enters.mergeSort (· ≤ ·), suspOn := e.suspOn.mergeSort (· ≤ ·),
            cleanupOn := e.cleanupOn.mergeSort (· ≤ ·),
+           pauses := e.pauses.mergeSort fun a b =>
+             a.1 < b.1 || (a.1 == b.1 && decide (a.2 ≤ b.2)),
            whyA := e.whyA.map fun (l, f) => (l, canonFact f),
            whyS := e.whyS.map fun (l, f) => (l, canonFact f),
            whyDiv := canonFact e.whyDiv, whySched := canonFact e.whySched }
@@ -7127,14 +7143,23 @@ def matchCapParams (ps : List CapParam) (got : List CapInfo) (line : Nat) : M Bo
       return false
   return true
 
+/-- The ops of argument `i`, supplied as `c`, that a call takes an S edge through: those at a
+suspending kind that the callee's summary says it pauses through (R-Call clause 2, decision
+17005), or every one of them without a summary. -/
+def callPauses (c : CapInfo) (callee : Option Summary) (i : Nat) : List String :=
+  (c.sig.kinds.filter fun (op, k) =>
+    (kindEdges k).s && callee.all (·.pauses.contains (i, op))).map (·.1)
+
 /-- R-Call: a call takes the edges of the capabilities it is given, each caused by the kinds of
-that capability's ops that take it (an S edge is fixed); its A edge through argument `i` only
+that capability's ops that take it (an S edge is fixed); its edges through argument `i` only
 from the ops the callee's summary says it aborts through (`Summary.abortOps`, decision
-341; without a summary, every op); `diverge` by each one's row (`terminates`), and by the
-callee itself (fixed); a scheduling point by each one's entry (`CapInfo.entrySched`). -/
+341; without a summary, every op) or pauses through (`callPauses`); `diverge` by each one's row
+(`terminates`), and by the callee itself (fixed); a scheduling point by each one's entry
+(`CapInfo.entrySched`). -/
 def callEff (got : List CapInfo) (callee : Option Summary) (diverges : Bool) : Eff :=
   got.zipIdx.foldl (fun e (c, i) =>
-    let ed := c.sig.edges
+    let ps := callPauses c callee i
+    let s := !ps.isEmpty
     let ops := callee.bind (·.abortOps i)
     let aWhy := c.kindsCause ONLY_A ops
     let a := !aWhy.isEmpty
@@ -7142,14 +7167,15 @@ def callEff (got : List CapInfo) (callee : Option Summary) (diverges : Bool) : E
     let e := e.join
       { aborts := if a then [(c.level, none)] else []
         whyA := if a then [(c.level, aWhy)] else []
-        susp := if ed.s then [(c.level, none)] else []
-        whyS := if ed.s then [(c.level, [.fixed])] else []
+        susp := if s then [(c.level, none)] else []
+        whyS := if s then [(c.level, [.fixed])] else []
         diverge := dv
         whyDiv := if dv then c.cause (.attr .terminates) else []
-        sched := ed.s || c.sig.sched
-        whySched := c.entrySched ed.s
+        sched := s || c.sig.sched
+        whySched := c.entrySched s
         enters := c.entered
-        suspOn := if ed.s then c.entered else []
+        suspOn := if s then c.entered else []
+        pauses := ps.map (c.uid, ·)
         cleanupOn := if (callee.map (·.cleanupOn.contains i)).getD false then c.entered else [] }
     -- The ops the callee may abort through run their clauses there, escapes and all.
     if a then c.escapeInto ops e else e)
@@ -8241,7 +8267,8 @@ def opEff (ci : CapInfo) (op : String) (dflt : Kind) : Eff :=
                       diverge := dv, whyDiv := if dv then ci.cause (.attr .terminates) else [],
                       sched := ed.s || ci.sig.sched, whySched := ci.entrySched ed.s,
                       enters := uniq ci.entered,
-                      suspOn := if ed.s then uniq ci.entered else [] }
+                      suspOn := if ed.s then uniq ci.entered else [],
+                      pauses := if ed.s then [(ci.uid, op)] else [] }
   if ed.a then ci.escapeInto (some [op]) here else here
 
 /-- `arena[c]()`, `tracked_arena[c]()`, `pool[c]()` (`check_owner_new`): a new, unbranded owner of
@@ -8600,6 +8627,8 @@ def destroyValue (blk : Expr → M Info) (l : Nat) (caps? : Option (List String)
     | some sd => diverges ("drop:" ++ sd.name)
     | none => pure false
   let mut used : List CapInfo := []
+  -- What each glue does through what it is supplied, by its summary (`GlueUse::runs`).
+  let mut runs : Eff := {}
   let mut glueLoans : List (Nat × Nat × Bool) := []
   -- Why the glue run may reach a scheduling point, as its summaries say with what is supplied
   -- (`GlueUse::sched`).
@@ -8619,6 +8648,7 @@ def destroyValue (blk : Expr → M Info) (l : Nat) (caps? : Option (List String)
       glueLoans := s.loans
       glueSched := uniq (glueSched ++ suppliedFact s.sched got)
       used := got
+      runs := callEff got (some s) false
   | some _, none => pure ()
   | none, some sd =>
     let mut got := []
@@ -8631,6 +8661,7 @@ def destroyValue (blk : Expr → M Info) (l : Nat) (caps? : Option (List String)
       glueLoans := s.loans
       glueSched := uniq (glueSched ++ suppliedFact s.sched got)
       used := got
+      runs := callEff got (some s) false
   | none, none => pure ()
   let tpool ← destroyParam p tc caps? supplied l
   used := used ++ tpool
@@ -8659,12 +8690,13 @@ def destroyValue (blk : Expr → M Info) (l : Nat) (caps? : Option (List String)
     if got.length == g.dropCaps.length then
       let s ← glueInstance g got l
       used := used ++ got
+      runs := runs.join (callEff got (some s) false)
       glueSched := uniq (glueSched ++ suppliedFact s.sched got)
       loans2 := loans2 ++ (← summaryLoans s.loans got l)
     div := div || (← diverges ("drop:" ++ g.name))
   -- The reclaim's `Free` is only R-Migrate's (`stale_use`), not a use of its instance's node.
   for c in used do capUse c l
-  let here := { callEff used none div with aborts := [] }
+  let here := { runs.join (callEff tpool none div) with aborts := [] }
   let here := here.addSched glueSched
   -- The reclaim is entered beside the glue (`glue_point`'s `beside`), not run at the point; in
   -- `finally` its `free` may run the own capability's clauses there (`freesEnter`).
@@ -10354,7 +10386,8 @@ def chkKind : Nat → Expr → M Info
                           diverge := dv, whyDiv := if dv then ci.cause (.attr .terminates) else [],
                           sched := ed.s || ci.sig.sched, whySched := ci.entrySched ed.s,
                           enters := uniq ci.entered,
-                          suspOn := if ed.s then uniq ci.entered else [] }
+                          suspOn := if ed.s then uniq ci.entered else [],
+                          pauses := if ed.s then [(ci.uid, op)] else [] }
       -- The op's clause, run inline, aborts through what its instance was given from here.
       let here := if ed.a then ci.escapeInto (some [op]) here else here
       entryEnds p here (pure oss) l
@@ -11344,6 +11377,7 @@ def chkFnInst (fuel : Nat) (f : FnDecl) (sigs : List CapSig) : M Summary := do
   let destroys ← unitDestroys p
   return { borrowsCaps := borrows, loans := exportLoans body.eff capNodes, writes, moves, gains,
            bounds := sigs.map Bound.exact, aborts := abortFacts body.eff (capNodes.map (·.1)),
+           pauses := pauseOps body.eff (capNodes.map (·.1)),
            cleanupOn := body.eff.cleanupOn.filterMap (capNodes.map (·.1)).idxOf?, destroys,
            sched := paramFact body.eff.schedWhy (capNodes.map (·.1)) }
 
@@ -11394,7 +11428,7 @@ def chkDropInst (fuel : Nat) (s : StructDecl) (body : Expr) (sigs : List CapSig)
     errBlamed "R-DropRow" ((b.eff.edgeSite ONLY_A).getD s.line) "glue aborts" [b.eff.abortsWhy fun _ => true]
   glueUnconsumed s
   endScope
-  return { loans := exportLoans b.eff capNodes,
+  return { loans := exportLoans b.eff capNodes, pauses := pauseOps b.eff (capNodes.map (·.1)),
            sched := paramFact b.eff.schedWhy (capNodes.map (·.1)) }
 
 /-- A handler's body instance (`check_handler_body`): its clauses and `finally` checked once,

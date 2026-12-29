@@ -87,11 +87,6 @@ theorem suspK_hi {s : St} {K : List (Check.Inst × Summary)} {h : HandlerDecl} (
 section
 variable {p : Program} {K : List (Check.Inst × Summary)}
 
-/-- `kindConforms` keeps a suspending clause kind's bound suspending. -/
-theorem kindS_of_conforms {bk k : Kind} (hc : Check.kindConforms bk k = true) (hk : W2.kindS k = true) :
-    W2.kindS bk = true := by
-  revert hc hk; cases bk <;> cases k <;> simp [Check.kindConforms, W2.kindS]
-
 set_option maxHeartbeats 16000000 in
 theorem scovK_with (hP : CovP p K) (n : Nat) (hCA : ∀ m ≤ n, CtlA p m) (hA : ∀ m ≤ n, SCovA p K m)
     (hB : ∀ m ≤ n, SCovB p K m)
