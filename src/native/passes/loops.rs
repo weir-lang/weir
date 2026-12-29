@@ -32,7 +32,7 @@ const LEAD: usize = 8;
 /// as one loop, callees first.
 pub fn merge(fns: &mut [MirFn], layouts: &Layouts) {
     let index = index(fns);
-    // Callees first; a function on a cycle meets the others of it as they are.
+    // Callees first.
     let mut order = Vec::with_capacity(fns.len());
     let mut seen = vec![false; fns.len()];
     for root in 0..fns.len() {
@@ -53,12 +53,20 @@ pub fn merge(fns: &mut [MirFn], layouts: &Layouts) {
     }
     // Per function, where its loop starts, for one that may be merged into a caller's.
     let mut head: Vec<Option<BlockId>> = vec![None; fns.len()];
+    let mut done = vec![false; fns.len()];
     for i in order {
         while let Some((site, j)) = site(&fns[i], i, &index, &head) {
             let g = fns[j].clone();
             inline(&mut fns[i], &g, head[j].expect("a loop"), &site, layouts);
         }
-        head[i] = skips(&fns[i]);
+        // One that may come to be inlined into itself is not: a caller would never be done with it.
+        let again = (fns[i].blocks.iter().flat_map(|b| &b.stmts))
+            .filter_map(|s| callee(s, &index))
+            .any(|j| !done[j] && fns[j].inline == Inline::Always);
+        done[i] = true;
+        if !again {
+            head[i] = skips(&fns[i]);
+        }
     }
 }
 
@@ -502,12 +510,11 @@ fn sums(f: &MirFn) -> Vec<Sum> {
                 continue;
             };
             // Nothing between reads or writes `n` but the store of the sum.
-            let stored = (f.blocks[else_bb.0 as usize].stmts.iter())
-                .find(|s| !matches!(s, Stmt::Loc(_)))
-                .is_some_and(|s| {
-                    matches!(s, Stmt::Assign(d, Rvalue::Use(Operand::Place(p)))
+            let next = &f.blocks[else_bb.0 as usize];
+            let stored = first(next).is_some_and(|k| {
+                matches!(&next.stmts[k], Stmt::Assign(d, Rvalue::Use(Operand::Place(p)))
                         if whole(d) == Some(n) && whole(p) == Some(v))
-                });
+            });
             if stored {
                 found.push(Sum {
                     n,
@@ -526,9 +533,60 @@ fn sums(f: &MirFn) -> Vec<Sum> {
 struct Counter {
     /// The most it is, by its type or by what it is tested against.
     most: i128,
-    /// The blocks that step it, and those that start it.
+    /// The block that follows where it was tested to be below that, the blocks that step it, and
+    /// those that start it.
+    under: usize,
     steps: Vec<usize>,
     starts: Vec<usize>,
+}
+
+impl Counter {
+    /// Whether what is added to in the blocks `adds` and set to 0 in `zeros` is never more than
+    /// `most`: the count is at most the steps made since it was 0.
+    fn holds(&self, f: &MirFn, most: i128, adds: &[usize], zeros: &[usize]) -> bool {
+        let past = |from: &[usize], entry: bool, stop: &[&[usize]]| {
+            let mut out = vec![false; f.blocks.len()];
+            for &b in stop.iter().copied().flatten() {
+                out[b] = true;
+            }
+            if entry {
+                beyond_entry(f, &out)
+            } else {
+                beyond(f, from, &out)
+            }
+        };
+        let none = |reached: &[bool], of: &[usize]| !of.iter().any(|&b| reached[b]);
+        let (starts, steps) = (&self.starts[..], &self.steps[..]);
+        // It steps where it is tested alone, so it does not wrap.
+        let moved = [starts, steps].concat();
+        let untested = past(&moved, false, &[&[self.under]]);
+        let entered = past(&[], true, &[&[self.under]]);
+        // From one sum to the next there is a step, or the count starts anew; and the counter
+        // does so where the count does.
+        if self.most > most
+            || !none(&untested, steps)
+            || !none(&entered, steps)
+            || !none(&past(adds, false, &[zeros, steps]), adds)
+            || !none(&past(adds, false, &[zeros]), starts)
+            || adds.iter().any(|b| starts.contains(b) || steps.contains(b))
+        {
+            return false;
+        }
+        // The first is where the counter is below what it is tested against, or past a step.
+        none(&untested, adds) && none(&entered, adds)
+            || none(&past(starts, false, &[zeros, steps]), adds)
+                && none(&past(&[], true, &[zeros, steps]), adds)
+    }
+}
+
+/// Whether `l` has a value from outside the function.
+fn param(f: &MirFn, l: LocalId) -> bool {
+    f.cancel == Some(l) || f.params.iter().any(|p| p.local == l)
+}
+
+/// The place of the first statement of `b` that does something.
+fn first(b: &BasicBlock) -> Option<usize> {
+    b.stmts.iter().position(|s| !matches!(s, Stmt::Loc(_)))
 }
 
 fn most(ty: IntTy) -> i128 {
@@ -565,7 +623,7 @@ fn counters(f: &MirFn, lent: &[bool], elems: &Elems) -> Vec<Counter> {
     }
     let mut found = Vec::new();
     for b in &f.blocks {
-        // `c = i < len; if c`, the step in the block that follows.
+        // `c = i < len; if c`.
         let Terminator::Branch {
             cond: Operand::Place(c),
             then_bb,
@@ -582,8 +640,8 @@ fn counters(f: &MirFn, lent: &[bool], elems: &Elems) -> Vec<Counter> {
         let (Some(i), Some(ty)) = (whole(i), int(i.ty)) else {
             continue;
         };
-        let step = then_bb.0 as usize;
-        if d != c || whole(d).is_none() || lent[i.0 as usize] || preds[step] != 1 {
+        let under = then_bb.0 as usize;
+        if d != c || whole(d).is_none() || lent[i.0 as usize] || preds[under] != 1 || param(f, i) {
             continue;
         }
         let Some(at) = writes(f, i) else { continue };
@@ -593,22 +651,21 @@ fn counters(f: &MirFn, lent: &[bool], elems: &Elems) -> Vec<Counter> {
                 unreachable!("`writes` answers assignments");
             };
             match rv {
-                Rvalue::Use(o) if constant(o).is_some_and(|n| n >= 0) => starts.push(block),
+                Rvalue::Use(o) if !ty.signed() || constant(o).is_some_and(|n| n >= 0) => {
+                    starts.push(block);
+                }
                 Rvalue::Binary(BinOp::WrapAdd, x, one)
                 | Rvalue::Proved(OverflowOp::Add, x, one)
-                    if block == step
-                        && steps.is_empty()
-                        && constant(one) == Some(1)
-                        && copied(&f.blocks[block], k, x) == Some(i) =>
+                    if constant(one) == Some(1) && copied(&f.blocks[block], k, x) == Some(i) =>
                 {
                     steps.push(block);
                 }
                 _ => ok = false,
             }
         }
-        if ok && steps.len() == 1 && !starts.contains(&step) {
+        if ok && !steps.is_empty() && !steps.iter().any(|b| starts.contains(b)) {
             let most = if view_of(f, lent, len, elems.layouts)
-                .is_some_and(|v| elems.sized(&f.blocks[step], v))
+                .is_some_and(|v| elems.sized(&f.blocks[under], v))
             {
                 most(IntTy::I64)
             } else {
@@ -616,6 +673,7 @@ fn counters(f: &MirFn, lent: &[bool], elems: &Elems) -> Vec<Counter> {
             };
             found.push(Counter {
                 most,
+                under,
                 steps,
                 starts,
             });
@@ -655,10 +713,9 @@ fn bounded(f: &MirFn, elems: &Elems) -> Vec<Sum> {
     }
     let lent = lent(f);
     let counters = counters(f, &lent, elems);
-    let params: Vec<LocalId> = f.params.iter().map(|p| p.local).chain(f.cancel).collect();
     let mut free = Vec::new();
     for s in &sums {
-        if lent[s.n.0 as usize] || params.contains(&s.n) {
+        if lent[s.n.0 as usize] || param(f, s.n) {
             continue;
         }
         // Each write of it is a start at 0 or the store of one of its sums.
@@ -675,7 +732,7 @@ fn bounded(f: &MirFn, elems: &Elems) -> Vec<Sum> {
         for (b, k) in at {
             match &f.blocks[b].stmts[k] {
                 Stmt::Assign(_, Rvalue::Use(o)) if constant(o) == Some(0) => zeros.push(b),
-                _ => ok &= stores.contains(&b),
+                _ => ok &= stores.contains(&b) && Some(k) == first(&f.blocks[b]),
             }
         }
         let adds: Vec<usize> = mine.iter().map(|o| o.block).collect();
@@ -687,30 +744,11 @@ fn bounded(f: &MirFn, elems: &Elems) -> Vec<Sum> {
                 == 1
         });
         ok &= !zeros.iter().any(|z| adds.contains(z) || stores.contains(z));
-        let bounded = |c: &Counter| {
-            let stop = |also: &[usize]| {
-                let mut stop = vec![false; f.blocks.len()];
-                for &b in zeros.iter().chain(also) {
-                    stop[b] = true;
-                }
-                stop
-            };
-            // From a start of the counter, and from one sum to the next, the way goes by a step
-            // or a start of the count; from a sum to a start of the counter, by one of the count.
-            let from_start = beyond(f, &c.starts, &stop(&c.steps));
-            let from_sum = beyond(f, &adds, &stop(&c.steps));
-            let again = beyond(f, &adds, &stop(&[]));
-            let entry = beyond_entry(f, &stop(&c.steps));
-            c.most <= most(s.ty)
-                && !adds
-                    .iter()
-                    .any(|&a| from_start[a] || from_sum[a] || entry[a])
-                && !adds
-                    .iter()
-                    .any(|a| c.steps.contains(a) || c.starts.contains(a))
-                && !c.starts.iter().any(|&b| again[b])
-        };
-        if ok && counters.iter().any(bounded) {
+        if ok
+            && counters
+                .iter()
+                .any(|c| c.holds(f, most(s.ty), &adds, &zeros))
+        {
             free.push(*s);
         }
     }

@@ -1,0 +1,582 @@
+// What is made of loops before a program is optimised, by LLVM or here, that takes knowing more of
+// it than either does (src/native/passes/loops.rs is the Rust compiler's).
+//
+// A pull that skips is no loop of its own (`joined`). `Filter::next` pulls until an item passes, so
+// in the place of its call in the loop that asks it, a `count` or a `for`, it is a loop in a loop,
+// and the inner one is left at each item that passes: a branch the processor guesses, and nothing
+// for vectors. Such a function is taken in here, and its way back is the one of the loop it is in:
+// one loop, one item each time round, whatever was skipped.
+//
+// A count of what a loop does stays within the loop's bound (`bounded`): `n += 1`, at most once for
+// each step of a counter that is tested against a length, fits where that length's type holds no
+// more than `n`'s. The test of it goes.
+use std::buf::{Buf};
+use std::cmp::{min};
+use std::id::{BitSet, IdMap};
+use ast::{InlineHint};
+use native::mir::{Bin, Fun, FunId, Inst, Label, Mir, Reg, Rep, Slot, Test, Trap, Val, bytes, ends};
+use opt::body::{Body, each_operand};
+use opt::calls::{Calls, calls};
+use opt::inline::{Counts, Inline};
+use opt::quiet::{Quiet};
+
+// How many blocks lead from a loop's head to the call it starts with.
+const LEAD: usize = 8;
+
+// The blocks of a body: where each starts and ends, and where it goes on.
+struct Flow {
+    spans: Buf<(usize, usize)>,
+    block_of: IdMap<Label, usize>,
+    next: Buf<Buf<usize>>,
+}
+
+impl Flow {
+    fn new(a: &Body) -> Flow with Alloc, Panic {
+        let g = Flow { spans: Buf::new(), block_of: IdMap::new(), next: Buf::new() };
+        let from = 0usize;
+        for i in &a.code, k in 0usize.. {
+            if let Inst::Label(l) = *i {
+                if from < k {
+                    g.spans.push((from, k));
+                    from = k
+                };
+                g.block_of.insert(l, g.spans.len());
+            }
+        };
+        g.spans.push((from, a.code.len()));
+        for &(from, end) in &g.spans, n in 1usize.. {
+            let to: Buf<usize> = Buf::new();
+            if from < end {
+                let i = a.code[end - 1];
+                if ends(&i) {
+                    each_way(a, i, |l| if let Some(&b) = g.block_of.get(l) { to.push(b) })
+                } else if n < g.spans.len() {
+                    to.push(n)
+                }
+            };
+            g.next.push(to)
+        };
+        g
+    }
+
+    fn end(&self, b: usize) -> usize with Panic {
+        self.spans[b].1 - 1
+    }
+
+    // The blocks reached past the end of one of `from`, those of `stop` neither gone into nor among
+    // them.
+    fn past(&self, from: &[usize], stop: &[usize]) -> Buf<Bool> with Alloc, Panic {
+        let r: Buf<Bool> = Buf::new();
+        r.resize(self.spans.len(), false);
+        let left: Buf<usize> = Buf::from_slice(from);
+        while let Some(b) = left.pop() {
+            for &n in &self.next[b] {
+                if r[n] || stop.contains(&n) { continue };
+                r[n] = true;
+                left.push(n)
+            }
+        };
+        r
+    }
+
+    fn turns(&self, b: usize) -> Bool with Alloc, Panic {
+        self.past(&[b], &[])[b]
+    }
+}
+
+// Hands `f` each label `i` goes on at.
+fn each_way<F: Fn(Label)>(a: &Body, i: Inst, f: F) with F::E, Panic {
+    match i {
+        Inst::Jump(l) => f(l),
+        Inst::Branch(_, x, y) | Inst::Unwinds(_, x, y) => {
+            f(x);
+            f(y)
+        },
+        Inst::Switch(_, _, run, l) => {
+            for c in run.of(&a.cases) { f(c.to) };
+            f(l)
+        },
+        _ => (),
+    }
+}
+
+// The slots an address of which goes anywhere but to a load or a store of it.
+fn lent(a: &Body) -> BitSet<Slot> with Alloc, Panic {
+    let out: BitSet<Slot> = BitSet::new();
+    let part: IdMap<Reg, Slot> = IdMap::new();
+    for i in &a.code {
+        let whose = |v: Val| match v {
+            Val::Slot(s) => Some(s),
+            Val::Reg(r) => part.get(r).copied(),
+            _ => None,
+        };
+        match *i {
+            Inst::Load(_, _, _, _) => (),
+            Inst::Store(_, v, _, _) => if let Some(s) = whose(v) {
+                out.insert(s);
+            },
+            Inst::Within(d, p, Val::Bits(_), _) => if let Some(s) = whose(p) {
+                part.insert(d, s);
+            },
+            _ => each_operand(
+                i,
+                &a.args,
+                |v| if let Some(s) = whose(v) {
+                    out.insert(s);
+                },
+            ),
+        }
+    };
+    out
+}
+
+// Where the code from the start of a block leads, that can be run again to the same end: it asks no
+// memory but slots of its own that it does not write after, and writes nothing else.
+struct Lead {
+    // The blocks it goes by, and the place of the first instruction that is none of it.
+    blocks: Buf<usize>,
+    at: usize,
+    // The head of a loop it comes to before that.
+    head: Option<usize>,
+}
+
+// `to`: whether a block is one to stop at.
+fn lead<F: Fn(usize) -> Bool>(
+    a: &Body,
+    g: &Flow,
+    lent: &BitSet<Slot>,
+    from: usize,
+    to: F,
+) -> Lead with F::E, Alloc, Panic {
+    let out = Lead { blocks: Buf::new(), at: g.spans[from].0, head: None };
+    let (reads, writes): (BitSet<Slot>, BitSet<Slot>) = (BitSet::new(), BitSet::new());
+    let b = from;
+    while out.blocks.len() < LEAD {
+        if to(b) {
+            out.head = Some(b);
+            return out
+        };
+        out.blocks.push(b);
+        let (start, end) = g.spans[b];
+        let next: Option<usize> = None;
+        for k in start..end {
+            out.at = k;
+            let again = match a.code[k] {
+                Inst::Label(_) => true,
+                Inst::Load(_, _, Val::Slot(s), _) => {
+                    if !writes.contains(s) {
+                        reads.insert(s);
+                    };
+                    !lent.contains(s)
+                },
+                Inst::Store(_, _, Val::Slot(s), _) => {
+                    writes.insert(s);
+                    !lent.contains(s) && !reads.contains(s)
+                },
+                Inst::Within(_, _, _, _)
+                | Inst::Offset(_, _, _, _)
+                | Inst::Cast(_, _, _, _, _)
+                | Inst::Test(_, _, _, _, _)
+                | Inst::Pair(_, _, _)
+                | Inst::First(_, _)
+                | Inst::Second(_, _) => true,
+                Inst::Jump(l) => {
+                    next = g.block_of.get(l).copied();
+                    next.is_some()
+                },
+                _ => false,
+            };
+            if !again { return out }
+        };
+        b = next ?? return out
+    };
+    out
+}
+
+// How the functions call each other, and what those count that are a loop from their start.
+struct Known {
+    calls: Calls,
+    skips: IdMap<FunId, Counts>,
+}
+
+impl Known {
+    // What `h` counts where it is to be taken into `f`.
+    fn taken(&self, f: FunId, of: Fun, h: FunId) -> Option<Counts> with Panic {
+        let c = *self.skips.get(h)?;
+        if self.calls.is_cycle(f, h) || !of.features.includes(c.features) { return None };
+        Some(c)
+    }
+}
+
+// Takes each function that is a loop from its start, and is always taken in, into the loops that
+// start by calling it, as one loop. `q`: which functions never unwind.
+pub fn joined(m: &mut Mir, q: &Quiet) with Alloc, Panic {
+    let known = Known { calls: calls(m), skips: IdMap::new() };
+    let (a, b, inline) = (Body::new(), Body::new(), Inline::new());
+    for &f in &known.calls.order {
+        let fun = *m.funs.at(f);
+        if fun.code.len == 0 { continue };
+        let asks = false;
+        for i in fun.code.of(&m.code) {
+            if let Inst::Call(_, _, h, _) = *i { asks |= known.taken(f, fun, h).is_some() }
+        };
+        let always = fun.inline is Some(InlineHint::Always) && !fun.inner && !fun.task;
+        if !asks && !always { continue };
+        a.read(m, fun);
+        if asks && starts(&a, always, |h| known.taken(f, fun, h).is_some()) {
+            let labels = a.labels;
+            inline.write(m, q, fun, &mut b, |h| known.taken(f, fun, h));
+            one(&mut b, labels);
+            b.write(m, f);
+            a.read(m, *m.funs.at(f))
+        };
+        if !always { continue };
+        let g = Flow::new(&a);
+        let Lead { head, .. } = lead(&a, &g, &lent(&a), 0, |b| g.turns(b));
+        if head.is_none() { continue };
+        // Without the notes that are for frames alone, which `Inline` does not know.
+        a.write(m, f);
+        known.skips.insert(f, Counts {
+            regs: a.regs,
+            labels: a.labels,
+            frame: a.frame(),
+            features: fun.features,
+        });
+    }
+}
+
+// Whether a loop of `a`, or with `always` its own start, comes to a call of a function `is` holds of
+// before anything else.
+fn starts<F: Fn(FunId) -> Bool>(a: &Body, always: Bool, is: F) -> Bool with F::E, Alloc, Panic {
+    let g = Flow::new(a);
+    let lent = lent(a);
+    for b in 0..g.spans.len() {
+        if !(always && b == 0) && !g.turns(b) { continue };
+        let Lead { at, .. } = lead(a, &g, &lent, b, |_| false);
+        if let Inst::Call(_, _, h, _) = a.code[at] { if is(h) { return true } }
+    };
+    false
+}
+
+// Has each loop of `a` whose head has a label from `labels` on, one taken in, and that a loop of the
+// function's own starts with, go back by way of that one, and that one have one way back.
+fn one(a: &mut Body, labels: u32) with Alloc, Panic {
+    let g = Flow::new(a);
+    let lent = lent(a);
+    let is_new = |b: usize| match a.code[g.spans[b].0] {
+        Inst::Label(l) => labels <= l.0,
+        _ => false,
+    };
+    // The head of the loop, that of the one in it, and the blocks between.
+    let found: Buf<(usize, usize, Buf<usize>)> = Buf::new();
+    for b in 0..g.spans.len() {
+        if is_new(b) || !(a.code[g.spans[b].0] is Inst::Label(_)) || !g.turns(b) { continue };
+        let Lead { blocks, head, .. } = lead(a, &g, &lent, b, |n| is_new(n) && g.turns(n));
+        if let Some(head) = head { found.push((b, head, blocks)) }
+    };
+    for (outer, head, between) in &found {
+        let back = a.label();
+        let (x, y) = (a.label_at(g.spans[*outer].0), a.label_at(g.spans[*head].0));
+        let around = g.past(&[*outer], &[]);
+        for n in 0..g.spans.len() {
+            if !around[n] || between.contains(&n) && !g.next[n].contains(outer) { continue };
+            let k = g.end(n);
+            let to = |l: Label| if l == x || l == y { back } else { l };
+            match &mut a.code[k] {
+                Inst::Jump(l) => *l = to(*l),
+                Inst::Branch(_, p, q) | Inst::Unwinds(_, p, q) => {
+                    *p = to(*p);
+                    *q = to(*q)
+                },
+                Inst::Switch(_, _, run, l) => {
+                    *l = to(*l);
+                    for c in run.at..run.at + run.len { a.cases[c].to = to(a.cases[c].to) }
+                },
+                _ => (),
+            }
+        };
+        a.put(Inst::Label(back));
+        a.put(Inst::Jump(x))
+    }
+}
+
+// A checked `n + 1` that becomes the slot `n`.
+struct Sum: forget copy {
+    n: Slot,
+    // The most it holds, and where the sum is made, tested and stored.
+    most: u64,
+    at: usize,
+    block: usize,
+    stored: usize,
+}
+
+// A loop's counter: what it is tested to be below in a block that goes on at `under` where it is, the
+// blocks that step it by one, and those that start it.
+struct Counter {
+    most: u64,
+    under: usize,
+    steps: Buf<usize>,
+    starts: Buf<usize>,
+}
+
+// Has each count that a loop's own counter keeps from overflowing be a sum that is not tested.
+pub fn bounded(m: &mut Mir) with Alloc, Panic {
+    let a = Body::new();
+    for f in m.funs.ids() {
+        let fun = *m.funs.at(f);
+        let any = fun.code.of(&m.code).iter().any(|i| {
+            *i is Inst::Trap(_, _, Trap::AddS | Trap::AddU, _, _, Val::Bits(1))
+        });
+        if !any { continue };
+        a.read(m, fun);
+        let free = free_sums(m, &a);
+        if free.is_empty() { continue };
+        for s in &free {
+            if let Inst::Trap(d, _, _, r, x, y) = a.code[s.at] {
+                a.code[s.at] = Inst::Bin(d, Bin::Add, r, x, y)
+            };
+            let k = Flow::new(&a).end(s.block);
+            if let Inst::Branch(_, _, good) = a.code[k] { a.code[k] = Inst::Jump(good) }
+        };
+        a.write(m, f)
+    }
+}
+
+// Where each register is written.
+fn defs(a: &Body) -> IdMap<Reg, usize> with Alloc, Panic {
+    let out: IdMap<Reg, usize> = IdMap::new();
+    for i in &a.code, k in 0usize.. {
+        let (x, y) = native::mir::written(i);
+        if let Some(r) = x {
+            out.insert(r, k);
+        };
+        if let Some(r) = y {
+            out.insert(r, k);
+        }
+    };
+    out
+}
+
+struct Read {
+    g: Flow,
+    lent: BitSet<Slot>,
+    defs: IdMap<Reg, usize>,
+}
+
+impl Read {
+    // The instruction that writes `v`, and its place.
+    fn def(&self, a: &Body, v: Val) -> Option<(usize, Inst)> with Panic {
+        let Val::Reg(r) = v else { return None };
+        let k = *self.defs.get(r)?;
+        Some((k, a.code[k]))
+    }
+
+    // The slot `v` was read of between `from` and `k`, which nothing wrote since.
+    fn read_of(&self, a: &Body, v: Val, from: usize, k: usize) -> Option<Slot> with Panic {
+        let (at, i) = self.def(a, v)?;
+        let Inst::Load(_, _, Val::Slot(s), _) = i else { return None };
+        if at < from || k <= at || self.lent.contains(s) { return None };
+        for i in &a.code[at..k] {
+            if let Inst::Store(_, _, Val::Slot(t), _) = *i { if s == t { return None } }
+        };
+        Some(s)
+    }
+
+    // The places of the stores to `s`, which is reached by nothing else.
+    fn stores(&self, a: &Body, s: Slot) -> Buf<(usize, usize)> with Alloc, Panic {
+        let out: Buf<(usize, usize)> = Buf::new();
+        for &(from, end) in &self.g.spans, b in 0usize.. {
+            for k in from..end {
+                if let Inst::Store(_, _, Val::Slot(t), _) = a.code[k] {
+                    if s == t { out.push((b, k)) }
+                }
+            }
+        };
+        out
+    }
+}
+
+fn free_sums(m: &Mir, a: &Body) -> Buf<Sum> with Alloc, Panic {
+    let g = Flow::new(a);
+    let r = Read { g, lent: lent(a), defs: defs(a) };
+    let sums = sums(a, &r);
+    let out: Buf<Sum> = Buf::new();
+    if sums.is_empty() { return out };
+    let counters = counters(m, a, &r);
+    for s in &sums {
+        // Each store of it is of 0 or of one of its sums.
+        let (adds, zeros, stored): (
+            Buf<usize>,
+            Buf<usize>,
+            Buf<usize>,
+        ) = (Buf::new(), Buf::new(), Buf::new());
+        for o in &sums {
+            if o.n == s.n {
+                adds.push(o.block);
+                stored.push(o.stored)
+            }
+        };
+        let fits = true;
+        for &(b, k) in &r.stores(a, s.n) {
+            match a.code[k] {
+                Inst::Store(_, Val::Bits(0), _, _) => zeros.push(b),
+                _ => fits &= stored.contains(&k),
+            }
+        };
+        fits &= !adds.iter().any(|b| zeros.contains(b));
+        if fits && counters.iter().any(|c| holds(&r.g, c, s.most, &adds, &zeros)) { out.push(*s) }
+    };
+    out
+}
+
+// Whether what is added to in the blocks `adds` and set to 0 in `zeros` is never more than `most`,
+// by `c`: the count is at most the steps `c` has made since the count was 0.
+fn holds(g: &Flow, c: &Counter, most: u64, adds: &[usize], zeros: &[usize]) -> Bool with
+    Alloc,
+    Panic,
+{
+    if most < c.most { return false };
+    let both = |xs: &[usize], ys: &[usize]| {
+        let all: Buf<usize> = Buf::from_slice(xs);
+        all.extend_from_slice(ys);
+        all
+    };
+    let none = |reached: &[Bool], of: &[usize]| !of.iter().any(|b| reached[*b]);
+    // It steps where it is tested alone, so it does not wrap.
+    let moved = both(&c.starts, &c.steps);
+    let untested = g.past(&moved, &[c.under]);
+    let entered = g.past(&[0], &[c.under]);
+    if !none(&untested, &c.steps) || !none(&entered, &c.steps) { return false };
+    // From one sum to the next there is a step, or the count starts anew; and the counter does so
+    // where the count does.
+    let stop = both(zeros, &c.steps);
+    if !none(&g.past(adds, &stop), adds) { return false };
+    if !none(&g.past(adds, zeros), &c.starts) { return false };
+    if adds.iter().any(|b| c.starts.contains(b)) { return false };
+    // The first is past a step, or where the counter is below what it is tested against.
+    let below = none(&untested, adds) && none(&entered, adds) && !adds.contains(&0usize);
+    let stepped = none(&g.past(&c.starts, &stop), adds)
+        && none(&g.past(&[0], &stop), adds)
+        && !adds.iter().any(|b| *b == 0 || c.steps.contains(b));
+    below && !adds.iter().any(|b| c.steps.contains(b)) || stepped
+}
+
+fn sums(a: &Body, r: &Read) -> Buf<Sum> with Alloc, Panic {
+    let out: Buf<Sum> = Buf::new();
+    for &(from, end) in &r.g.spans, block in 0usize.. {
+        if end <= from { continue };
+        let Inst::Branch(Val::Reg(c), _, good) = a.code[end - 1] else { continue };
+        let Some((at, Inst::Trap(d, o, t, rep, x, Val::Bits(1)))) = r.def(a, Val::Reg(c)) else {
+            continue
+        };
+        if o != c || at < from || end <= at { continue };
+        let most = match t {
+            Trap::AddU => ones(rep),
+            Trap::AddS => ones(rep) >> 1,
+            _ => continue,
+        };
+        let Some(n) = r.read_of(a, x, from, end) else { continue };
+        let Some(&next) = r.g.block_of.get(good) else { continue };
+        // It is stored first thing, where nothing else leads.
+        let stored = r.g.spans[next].0 + 1;
+        let ways = 0usize;
+        for to in &r.g.next { for b in to { if *b == next { ways += 1 } } };
+        if ways != 1 || r.g.spans[next].1 <= stored { continue };
+        match a.code[stored] {
+            Inst::Store(_, Val::Reg(v), Val::Slot(s), _) if v == d && s == n => {
+                out.push(Sum { n, most, at, block, stored })
+            },
+            _ => (),
+        }
+    };
+    out
+}
+
+// The most an integer of `r` holds.
+fn ones(r: Rep) -> u64 {
+    match bytes(r) {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        4 => 0xFFFF_FFFF,
+        _ => 0xFFFF_FFFF_FFFF_FFFF,
+    }
+}
+
+fn counters(m: &Mir, a: &Body, r: &Read) -> Buf<Counter> with Alloc, Panic {
+    let out: Buf<Counter> = Buf::new();
+    for &(from, end) in &r.g.spans {
+        if end <= from { continue };
+        let Inst::Branch(c, yes, no) = a.code[end - 1] else { continue };
+        let Some((at, Inst::Test(_, t @ (Test::LtU | Test::LtS), rep, x, len))) = r.def(a, c) else {
+            continue
+        };
+        if at < from || yes == no { continue };
+        let Some(i) = r.read_of(a, x, from, end) else { continue };
+        let Some(&under) = r.g.block_of.get(yes) else { continue };
+        let ways = 0usize;
+        for to in &r.g.next { for b in to { if *b == under { ways += 1 } } };
+        if ways != 1 { continue };
+        let is_unsigned = t is Test::LtU;
+        let most = if is_unsigned { ones(rep) } else { ones(rep) >> 1 };
+        if is_sized(m, a, r, len, under) { most = min(most, ones(Rep::I64) >> 1) };
+        let out_of = Counter { most, under, steps: Buf::new(), starts: Buf::new() };
+        let ok = true;
+        for &(b, k) in &r.stores(a, i) {
+            let Inst::Store(_, v, _, _) = a.code[k] else { continue };
+            if is_step(a, r, v, i, r.g.spans[b].0, k) {
+                out_of.steps.push(b)
+            } else if is_unsigned || v is Val::Bits(0..=0x7FFF_FFFF) {
+                out_of.starts.push(b)
+            } else {
+                ok = false
+            }
+        };
+        ok = ok
+            && !out_of.steps.is_empty()
+            && !out_of.steps.iter().any(|b| out_of.starts.contains(b));
+        if ok { out.push(out_of) }
+    };
+    out
+}
+
+// Whether `v`, stored at `k`, is one more than the slot `i` holds there.
+fn is_step(a: &Body, r: &Read, v: Val, i: Slot, from: usize, k: usize) -> Bool with Panic {
+    let Some((at, Inst::Bin(_, Bin::Add | Bin::FitAddS | Bin::FitAddU, _, x, Val::Bits(1)))) = r.def(
+        a,
+        v,
+    ) else { return false };
+    from <= at && at < k && r.read_of(a, x, from, k) == Some(i)
+}
+
+// Whether `len` is the length of a view whose elements take room, one of which is taken in the block
+// `under`: it is then no more than an address can go, half of what a `usize` holds.
+fn is_sized(m: &Mir, a: &Body, r: &Read, len: Val, under: usize) -> Bool with Panic {
+    let Some((_, Inst::Load(_, _, p, _))) = r.def(a, len) else { return false };
+    let Some((_, Inst::Within(_, Val::Slot(view), Val::Bits(8), 1))) = r.def(a, p) else {
+        return false
+    };
+    if r.lent.contains(view) { return false };
+    let (from, end) = r.g.spans[under];
+    for i in &a.code[from..end] {
+        let Inst::Call(_, _, f, run) = *i else { continue };
+        if !m.texts.at(m.funs.at(f).label).as_bytes().starts_with(b"index_ref") { continue };
+        for &v in run.of(&a.args) {
+            if let Some((_, Inst::Load(_, _, Val::Slot(s), _))) = r.def(a, v) {
+                if s == view && steps_by(m, f, 2) { return true }
+            }
+        }
+    };
+    false
+}
+
+// Whether `f`, which takes an element of a view, steps by one's size.
+fn steps_by(m: &Mir, f: FunId, deep: usize) -> Bool with Panic {
+    for i in m.funs.at(f).code.of(&m.code) {
+        match *i {
+            Inst::Offset(_, _, _, n) => if 0 < n { return true },
+            Inst::Call(_, _, g, _) => if 0 < deep && steps_by(m, g, deep - 1) { return true },
+            _ => (),
+        }
+    };
+    false
+}

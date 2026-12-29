@@ -1,0 +1,181 @@
+# A loop over what passes a filter is one loop, whose items are tested, mapped and used one at a time in
+# the order they come, whatever passes them over; and a count that a loop's own bound keeps from
+# overflowing is not tested, where one that may overflow still halts.
+-- file pulls.weir
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::result::{catch};
+use std::string::{String, println};
+
+struct Every<I> { inner: I, seen: Int }
+
+impl<I: Iterator<Item = &Int>> Iterator for Every<I> {
+    type Item = Int;
+    fn next(&mut self) -> Option<Int> with I::E {
+        while let Some(x) = self.inner.next() {
+            self.seen +%= 1;
+            if *x % 3 == 0 { continue };
+            if *x == 77 { return None };
+            return Some(*x)
+        };
+        None
+    }
+}
+
+fn odd_sum(v: &[Int]) -> Int with Panic {
+    let sum = 0;
+    for x in v.iter().filter(|x| **x & 1 == 1) {
+        if *x == 13 { continue };
+        if *x > 90 { break };
+        sum += *x
+    };
+    sum
+}
+
+fn nested(v: &[Int]) -> Int with Panic {
+    let n = 0;
+    for x in v.iter().filter(|x| **x & 1 == 1) {
+        for y in v.iter().filter(|y| **y & 3 == 3) { if *x == *y { n += 1 } }
+    };
+    n
+}
+
+fn pulled(v: &[Int]) with Panic, Stdout {
+    let it = v.iter().copied().filter(|x| { println(f"test {*x}"); *x % 5 == 0 }).map(|x| { println(f"map {x}"); x * 2 });
+    while let Some(x) = it.next() { println(f"got {x}"); if x > 20 { break } };
+    println(f"then {it.next():?}");
+    println(f"{it.count()}")
+}
+
+fn first_bad(v: &[Int]) -> Int with Throw<Int> {
+    let s = 0;
+    for x in v.iter().filter_map(|x| { if *x & 1 == 1 { Some(*x) } else { None } }) { if x == 91 { throw(x) }; s = s +% x };
+    s
+}
+
+fn counts(v: &[Int]) -> (usize, Int, u8) with Panic {
+    let (a, b, c) = (0usize, 0, 0u8);
+    for x in v { if *x & 1 == 1 { a += 1 }; b += 1 };
+    for i in 0..v.len() { if v[i] > 40 { a += 1; c += 1 } };
+    let i = 0usize;
+    while i < v.len() { if v[i] == 2 { b += 1 } else { c += 1 }; i += 1 };
+    (a, b, c)
+}
+
+fn resets(v: &[Int]) -> Int with Panic {
+    let best = 0;
+    for x in v {
+        let n = 0;
+        for y in v { if *x == *y { n += 1 } };
+        if n > best { best = n }
+    };
+    best
+}
+
+fn runs(v: &[Int]) -> Int with Panic {
+    let (n, best) = (0, 0);
+    for x in v { if *x & 1 == 0 { n += 1; if n > best { best = n } } else { n = 0 } };
+    best
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let v: Buf<Int> = Buf::new();
+    for i in 0..60 { v.push(i * 7 % 101) };
+    println(f"{odd_sum(&v[..])} {nested(&v[..])} {counts(&v[..]):?} {resets(&v[..])} {runs(&v[..])}");
+    pulled(&v[..12]);
+    println(f"{catch(|| first_bad(&v[..])):?} {catch(|| first_bad(&v[..5])):?}");
+    let e = Every { inner: v.iter(), seen: 0 };
+    println(f"{e.sum()}");
+    println(f"{e.seen}");
+    println(f"{e.next():?}");
+    println(f"{e.seen}");
+    let words: Buf<String> = Buf::new();
+    for i in 0..20 { words.push(String::from_fmt(f"w{i}")) };
+    let kept: Buf<String> = words.into_iter().filter(|w| w.byte_len() > 2).collect();
+    println(f"{kept:?}");
+    println(f"{v.iter().flat_map(|x| (0..*x % 4).iter()).filter(|y| *y != 1).count()}");
+    println(f"{v.iter().skip_while(|x| **x < 50).step_by(3).filter_map(|x| if *x > 9 { Some(*x -% 9) } else { None }).max():?}");
+    println(f"{v.iter().rev().filter(|x| **x > 50).any(|x| *x == 98)} {v.iter().chain(v.iter()).filter(|x| **x < 10).count()}");
+    println(f"{v.iter().copied().filter(|x| *x > 1000).min().is_none()}")
+}
+-- file go.sh
+export WEIR_RT=--report WEIR_CHECK_CACHE=0
+weir() { env -u WEIR_RT "$WEIR" "$@"; }
+for how in -O -Os "-O -g"; do
+    weir build $how -o p pulls.weir && ./p > "$how.out" && cmp -- "$how.out" -O.out
+done
+cat -- -O.out
+# Halts: a count of more than its type holds, by the loop's length and by the loops around it.
+head='fn main() -> Int with Panic'
+echo "fn n(v: &[u8]) -> u8 with Panic { let n = 0u8; for x in v { if *x == 0 { n += 1 } }; n }
+$head { Int::from(n(&[0u8; 300])) }" > narrow.weir
+echo "fn n(k: u64) -> Int with Panic { let n = 0; for _i in 0..k { n += 1 }; n }
+$head { n(1u64 << 63) }" > signed.weir
+echo "fn n(k: u64) -> u64 with Panic { let n = 0u64; for _i in 0..k { for _j in 0..4u64 { n += 1 } }; n }
+$head { n(1u64 << 63).wrap::<Int>() }" > nested.weir
+for f in narrow signed nested; do
+    WEIR_BACKEND= weir build -O -o p $f.weir && env -u WEIR_RT ./p 2>&1 | head -1
+done
+# What clang makes vectors of, which it does of one loop alone, and where nothing in it halts.
+body() {
+    cat <<W
+use std::buf::{Buf};
+fn a(v: &[u64]) -> usize$2 { $1 }
+fn main() -> Int with Alloc, Panic {
+    let v: Buf<u64> = Buf::with_capacity(32768);
+    let x = 88172645463325252u64;
+    for _ in 0..32768 { x = x *% 6364136223846793005 +% 1442695040888963407; v.push(x >> 33) };
+    a(&v[..]).wrap::<Int>()
+}
+W
+}
+vectors() {
+    body "$2" "$3" > v.weir
+    WEIR_BACKEND= weir build -O --emit-llvm -o v.ll v.weir
+    clang -O2 -S -emit-llvm -Wno-override-module -o - v.ll | grep -q vector.body && echo "$1: vectors"
+}
+vectors count 'v.iter().filter(|x| **x & 1 == 1).count()'
+vectors fold 'v.iter().map(|x| *x & 7).filter(|x| *x > 2).fold(0usize, |s, x| { *s = *s +% x.wrap::<usize>() })'
+vectors for 'let n = 0usize; for x in v.iter().filter_map(|x| if *x & 1 == 1 { Some(*x) } else { None }) { n = n +% x.wrap::<usize>() }; n'
+vectors checked 'let n = 0usize; for x in v { if *x & 1 == 1 { n += 1 } }; n' ' with Panic'
+-- run bash go.sh
+-- out
+252 15 (64, 61, 93) 1 2
+test 0
+map 0
+got 0
+test 7
+test 14
+test 21
+test 28
+test 35
+map 35
+got 70
+test 42
+test 49
+test 56
+test 63
+test 70
+map 70
+then Some(140)
+test 77
+0
+Err(91) Ok(28)
+259
+12
+Some(91)
+14
+["w10", "w11", "w12", "w13", "w14", "w15", "w16", "w17", "w18", "w19"]
+59
+Some(89)
+true 16
+true
+outcome: value ()
+trace: 
+halt "integer overflow" at 1:74
+halt "integer overflow" at 1:62
+halt "integer overflow" at 1:85
+count: vectors
+fold: vectors
+for: vectors
+checked: vectors
