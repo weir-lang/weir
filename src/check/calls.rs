@@ -9839,6 +9839,11 @@ pub(super) fn call_eff(
         };
         let raise = c.raises_through(ops.as_ref());
         enter_cap(&mut e, c, (ed, raise), || a_why, None);
+        // Beside the pause, which `enter_cap` tells alone: a round that learns the callee pauses
+        // takes back no cause of an earlier one.
+        if ed.s && c.sig.sched {
+            e.schedule(c.cause(Narrowing::Attr(BoundAttr::Quiet)));
+        }
         for (op, k) in &c.sig.kinds {
             let mut ed = op_edges(*k, sh);
             ed.a &= ops.as_ref().is_none_or(|o| o.contains(op.as_str()));

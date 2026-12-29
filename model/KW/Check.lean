@@ -7172,7 +7172,8 @@ def callEff (got : List CapInfo) (callee : Option Summary) (diverges : Bool) : E
         diverge := dv
         whyDiv := if dv then c.cause (.attr .terminates) else []
         sched := s || c.sig.sched
-        whySched := c.entrySched s
+        -- Beside the pause: a round that learns the callee pauses takes back no cause.
+        whySched := uniq (c.entrySched s ++ c.entrySched false)
         enters := c.entered
         suspOn := if s then c.entered else []
         pauses := ps.map (c.uid, ·)

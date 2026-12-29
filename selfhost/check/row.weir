@@ -1061,6 +1061,17 @@ fn acts_in(codes: &[(u32, Buf<usize>)], c: u32) -> &[usize] {
     }
 }
 
+// The ops of the capability parameter `i` of `caps`, of effect `e`, that may suspend.
+fn waits_on(cx: &Cx, caps: Span<CapParam>, i: u32, e: EffectId) -> Buf<Name> with Alloc, Panic {
+    let out: Buf<Name> = Buf::new();
+    for &e in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+        for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+            if kind_of(cx, caps, i, o.name).is_some_and(|k| pauses(k)) { out.push(o.name) }
+        }
+    };
+    out
+}
+
 // Whose capability `n` names.
 fn by(cx: &Cx, n: Name) -> By with Panic {
     let Some(Bound::Cap(c)) = cx.lookup(n) else { return By::Other };
@@ -1673,7 +1684,9 @@ impl Follow {
             if f.ended.contains_key(&t) { continue };
             let ps: Buf<ParamId> = Buf::new();
             f.ended.insert(t, glued(cx, &f.glues, t, &mut ps));
-            if !ps.is_empty() { f.unseen.insert(t, ps); };
+            if !ps.is_empty() {
+                f.unseen.insert(t, ps);
+            };
         };
         f.finds_blocks(cx);
         f.did = replace(&mut cx.row.acts, Buf::new());
@@ -3043,13 +3056,7 @@ impl Follow {
                 let c = rows(&cx.prog.caps, caps)[i];
                 let is = c.ty ?? continue;
                 if !rows(&cx.prog.names, ns).contains(&c.name) { continue };
-                for &e in rows(&cx.prog.effect_ids, cx.prog.effect(is.effect).includes) {
-                    for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
-                        if kind_of(cx, caps, i, o.name).is_some_and(|k| pauses(k)) {
-                            out.push((By::Param(i), o.name))
-                        }
-                    }
-                }
+                for &op in &waits_on(cx, caps, i, is.effect) { out.push((By::Param(i), op)) }
             }
         };
         out
@@ -3147,6 +3154,18 @@ impl Follow {
     }
 
     fn reaches(&mut self, cx: &Cx) with Alloc, Panic {
+        // One that is only reserved pauses by all it has, for a later use to change nothing (R-UnusedCap).
+        for u in 0..self.units.len() {
+            let caps = self.caps_of(cx, u);
+            for i in 0..caps.len {
+                let c = rows(&cx.prog.caps, caps)[i];
+                let is = c.ty ?? continue;
+                if !c.reserve { continue };
+                for &op in &waits_on(cx, caps, i, is.effect) {
+                    self.waiting[u].push(Reach { of: Some(i), op })
+                }
+            }
+        };
         let due = self.due();
         while due.round() {
             for u in 0..self.units.len() {
