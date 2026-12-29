@@ -42,6 +42,7 @@ use check::stray::{Literal};
 use check::supply::{Need, What};
 use check::types::{DataId, ERROR, Region, Ty, TyId};
 use check::unowned;
+use check::unowned::{Only};
 use elab::name::{Name};
 use place::{NOWHERE, either};
 use table::{Span, rows};
@@ -1589,6 +1590,7 @@ fn used(cx: &mut Cx, s: &Nodes, by: Node, on: (usize, u32), how: Use, told: &Buf
         // A loan that ended is the cause of what the same use lost with it (R-Loan), but of what a call's
         // own operands took.
         let calls = &cx.here.trace.calls;
+        let only = if o.node is Node::Local(_) { by_param(cx, by, o.line) } else { None };
         let within = o.ended.is_some_and(|at| {
             rows[on.0..].iter().any(
                 |r| if let Calls(c) = r.act { usize::from(calls[c].from) <= at } else { false },
@@ -1597,8 +1599,19 @@ fn used(cx: &mut Cx, s: &Nodes, by: Node, on: (usize, u32), how: Use, told: &Buf
         if !within && (0..reported()).iter().any(|i| nth_report(i) == Some((Rule::Loan, line))) {
             return
         };
-        tells(Rule::Escape, line, || say_escape::gone(cx, how, o, anew))
+        tells(Rule::Escape, line, || unowned::because(cx, say_escape::gone(cx, how, o, anew), only))
     }
+}
+
+// The type parameter by whose values alone `by` may hold a borrow it got at `line`.
+fn by_param(cx: &mut Cx, by: Node, line: u32) -> Option<Only> with Alloc, Panic {
+    let t = match by {
+        Local(l) => cx.local_of(l).ty,
+        Val(v) => cx.here.trace.val(v).0,
+        _ => return None,
+    };
+    if cx.ty(t) is Ty::Borrow(_, _) || cx.here.trace.elides.contains(&line) { return None };
+    unowned::only(cx, t).filter(|o| o is Only::Param(_))
 }
 
 // The first it reaches that is gone, how the use is told of then, and whether that was made anew.
@@ -1923,6 +1936,8 @@ fn lefts(cx: &mut Cx, found: &Buf<(Rule, Left)>, at: Option<usize>, end: u32) wi
             Left { task: say_escape::captor(cx, x.by, either(x.got, x.line)), ..x }
         } else if let Behind(p) = x.by {
             Left { only: unowned::only(cx, cx.local_of(p).ty), ..x }
+        } else if x.of is Node::Local(_) {
+            Left { only: by_param(cx, x.by, either(x.got, x.line)), ..x }
         } else {
             x
         };

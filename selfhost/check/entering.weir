@@ -10,6 +10,7 @@ use builtin::{Op};
 use check::canon::{is_trait};
 use check::cx::{Cx, LocalId, Source};
 use check::decl;
+use check::decl::{FnId};
 use check::excl::{only};
 use check::holds::{positions};
 use check::into;
@@ -27,7 +28,7 @@ use check::say_conform;
 use check::say_loan;
 use check::say_loan::{Who};
 use check::shape;
-use check::types::{Ty, TyId};
+use check::types::{EffectId, ParamId, Ty, TyId};
 use elab::name::{Name};
 use check::web::{Dep, End, How, What, inst, slot};
 use elab::name;
@@ -704,6 +705,8 @@ pub fn held_by_holder(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, j: 
             })
         }
     };
+    // One it neither makes nor was handed, an op of a capability lends it.
+    if let Fn(f) = c.what && !makes_owner(cx, r, f, j) { caps.retain(|i| lends_owner(cx, r, *i)) };
     let (had, lent) = (Entry::new(), Entry::of(&caps));
     for &v in vs {
         if v == NONE || cx.here.trace.code(v).is_some() { continue };
@@ -744,6 +747,68 @@ fn called_with(cx: &Cx, c: &Called, caps: &[InstId], j: usize, n: usize) -> Buf<
         if usize::from(p) == j { out.push((usize::from(k), caps.get(usize::from(m.of)).copied())) }
     };
     out
+}
+
+// Whether function `f` may make a value for its callback `j` that is, holds or borrows an owner: one that
+// the type says is, or of a type parameter that a canonical handler may make.
+fn makes_owner(cx: &mut Cx, r: &mut Run, f: FnId, j: usize) -> Bool with Alloc, Panic {
+    let ps = rows(&cx.prog.params, cx.prog.fun(f).params);
+    if ps.len <= j { return true };
+    let Ty::Fn(g) = cx.ty(ps[j].ty) else { return true };
+    for &t in &Buf::from_slice(cx.types.tys(cx.types.fn_of(g).params)) {
+        if carries(cx, t).held { return true };
+        for &p in &params_in(cx, t) {
+            let q = cx.prog.tparam(p);
+            if q.reflect.is_some() { return true };
+            for k in 0..q.canon.count() {
+                let e = rows(&cx.prog.canon_bounds, q.canon)[k].effect;
+                if lends_carrier(cx, r, e) { return true }
+            }
+        }
+    };
+    false
+}
+
+// The type parameters that `t` names.
+fn params_in(cx: &Cx, t: TyId) -> Buf<ParamId> with Alloc, Panic {
+    let (out, left): (Buf<ParamId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    left.push(t);
+    while let Some(t) = left.pop() {
+        if !cx.types.has_params(t) { continue };
+        if let Ty::Param(p) = cx.ty(t) { out.push(p) };
+        cx.types.inside(t, &mut left)
+    };
+    out
+}
+
+// Whether code given instance `i` may be lent an owner by it.
+fn lends_owner(cx: &mut Cx, r: &mut Run, i: InstId) -> Bool with Alloc, Panic {
+    let of = cx.here.trace.insts[i.0].of ?? return true;
+    for &t in &Buf::from_slice(cx.types.tys(of.args)) {
+        if r.u.pointing.carries(cx, t) { return true }
+    };
+    lends_carrier(cx, r, of.effect)
+}
+
+// Whether an op of effect `e` may hand code what brings an owner: its result, or what it hands a callback,
+// of a capability among that too.
+fn lends_carrier(cx: &mut Cx, r: &mut Run, e: EffectId) -> Bool with Alloc, Panic {
+    let ops: Buf<decl::Op> = Buf::new();
+    for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+        ops.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(i).ops))
+    };
+    for o in &ops {
+        let ts: Buf<TyId> = Buf::new();
+        ts.push(o.ret);
+        for p in rows(&cx.prog.params, o.params) {
+            let Ty::Fn(g) = cx.ty(p.ty) else { continue };
+            let g = cx.types.fn_of(g);
+            ts.extend_from_slice(cx.types.tys(g.params));
+            for c in cx.types.caps.at(g.caps) { ts.extend_from_slice(cx.types.tys(c.args)) }
+        };
+        for &t in &ts { if r.u.pointing.carries(cx, t) { return true } }
+    };
+    false
 }
 
 // Those that entering any of `is` may enter, but what a backing does.
