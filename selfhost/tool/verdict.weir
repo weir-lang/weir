@@ -10,7 +10,7 @@
 // `WEIR_CHECK_CACHE=0` keeps and reads nothing. `WEIR_CHECK_CACHE=verify` judges the whole program beside
 // each use of a kept one, and halts where the two differ.
 use std::buf::{Buf};
-use std::bytes::{contains};
+use std::bytes::{contains, find};
 use std::codec::{from_bytes, to_bytes};
 use std::env::{var, var_or};
 use std::id::{BitSet};
@@ -42,7 +42,7 @@ use tool::toolchain::{Loaded, Reads as How, Toolchain, lacks, tell, unaccepted};
 use word::{first_word, is_name};
 
 // Another once what is kept, or how it is read, is.
-const FORMAT: Str = "verdict 7";
+const FORMAT: Str = "verdict 10";
 
 // How many bytes the files of all programs take in the cache.
 const MOST: u64 = 268_435_456;
@@ -640,7 +640,13 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
         // A check of all of it has each function by what it was found to be.
         let found = was.found();
         for e in &mut h.entries {
-            if let Some(&lines) = found.get(&e.name.as_bytes()) { e.lines = lines.to_buf() }
+            // One copied for a row that the program had not stands by what the one that it is of was found
+            // to do (check::entry_copy).
+            let of = match find(&e.name, b"__row_") {
+                Some(i) if !found.contains_key(&e.name.as_bytes()) => &e.name[..i],
+                _ => &e.name[..],
+            };
+            if let Some(&lines) = found.get(&of) { e.lines = lines.to_buf() }
         }
     };
     for (n, v) in &was.known(|p| set.contains_view(p) || p == entry.as_bytes()) {
@@ -880,7 +886,8 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
         let own = !e.public && e.sort is iface_text::Sort::Fn | iface_text::Sort::Const;
         if own || e.lacks.is_some() { continue };
         let Some(m) = made[e.at.file].as_mut() else {
-            if whole && e.sort is iface_text::Sort::Fn && !e.beyond.lines.is_empty() {
+            let is = e.sort is iface_text::Sort::Fn | iface_text::Sort::Drop;
+            if whole && is && !e.beyond.lines.is_empty() {
                 let lines = e.lines.clone();
                 lines.extend_from_slice(&e.beyond.lines);
                 to.does(&e.name, &lines)
@@ -900,8 +907,19 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
         // One it has no entry of is a copy that the elaborator made, and named by how many there were.
         let said = m.entries.iter().find_map(|x| if x.0 == e.name { Some(x.1) } else { None });
         let is_function = e.sort is iface_text::Sort::Fn;
-        if is_function && said.is_none() || contains(&e.name, b"__row_") { continue };
-        let is_found = is_function && (said != Some(is_entry) || !e.beyond.lines.is_empty());
+        if contains(&e.name, b"__row_") {
+            if is_function && !e.beyond.lines.is_empty() {
+                let lines = e.lines.clone();
+                lines.extend_from_slice(&e.beyond.lines);
+                m.copies.push((to.word(&e.name), to.word(&lines)))
+            };
+            continue
+        };
+        if is_function && said.is_none() { continue };
+        // A part has nothing else of an `impl`, whose `.iface` has no entry unless its trait is `pub`.
+        let is_found = is_function && (said != Some(is_entry) || !e.beyond.lines.is_empty())
+            || e.sort is iface_text::Sort::Handler && !e.lines.is_empty()
+            || e.sort is iface_text::Sort::Drop && !e.beyond.lines.is_empty();
         let lines = if is_found { e.lines.clone() } else { Buf::new() };
         lines.extend_from_slice(&e.beyond.lines);
         m.facts.push(Fact {
@@ -951,6 +969,7 @@ fn module(to: &mut Maker, path: &[u8], text: &[u8]) -> Option<Module> with
         iface: summed(&committed, &iface, to.by),
         entries,
         facts: Buf::new(),
+        copies: Buf::new(),
         uses: Buf::new(),
         outer: Buf::new(),
         brings: Buf::new(),

@@ -9,6 +9,7 @@ use ast::{Mutability};
 use check::canon::{mentions};
 use check::cx::{Cx, OfCaps};
 use check::deferred;
+use check::entry::{cap};
 use check::footprint::{Write};
 use check::decl::{FnId};
 use check::entry::{ELEMENTS};
@@ -264,14 +265,22 @@ const SETS: &[u8] = b"assigns ";
 pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
     if let Some(d) = cx.feet.did(g) { goes(cx, d, out) };
     if let Some((_, OfCaps { states, insts })) = cx.lent.iter().find(|x| x.0 == g) {
-        out.extend_from_slice(LENDS);
-        append_fmt(out, f"{states},{insts}\n")
+        for c in rows(&cx.prog.caps, cx.prog.fun(g).caps), i in 0u32.. {
+            if 64 <= i { break };
+            for (bits, what) in [(*states, "state"), (*insts, "owner")] {
+                if bits >> i & 1 == 0 { continue };
+                out.extend_from_slice(LENDS);
+                append_fmt(out, f"{what} {cx.names.text(c.name)}\n")
+            }
+        }
     };
     let tasks = deferred::found(cx, g);
     if !tasks.is_empty() {
-        out.extend_from_slice(TASKS);
-        for t in &tasks { deferred::says(*t, out) };
-        out.push(b'\n')
+        for t in &tasks {
+            out.extend_from_slice(TASKS);
+            deferred::says(cx, g, *t, out);
+            out.push(b'\n')
+        }
     };
     for w in rows(&cx.prog.writes, cx.prog.fun(g).writes) {
         let Write { param, field, whole, shape, at } = *w;
@@ -346,8 +355,24 @@ pub fn heard(cx: &mut Cx, f: FnId) with Alloc, Panic {
                 cx.feet.learns(f, d);
             }
         } else if let Some(l) = l.strip_prefix(LENDS) {
-            let (s, i) = l.split_once(b',') ?? continue;
-            cx.lent.push((f, OfCaps { states: wide(s) ?? continue, insts: wide(i) ?? continue }))
+            let (what, c) = l.split_once(b' ') ?? continue;
+            let i = cap(cx, cx.prog.fun(f).caps, c).filter(|i| *i < 64) ?? continue;
+            let is = if what == b"state" {
+                OfCaps { states: 1 << i, insts: 0 }
+            } else {
+                OfCaps { states: 0, insts: 1 << i }
+            };
+            match cx.lent.position(|x| x.0 == f) {
+                Some(k) => {
+                    let had = cx.lent[k].1;
+                    let all = OfCaps {
+                        states: had.states | is.states,
+                        insts: had.insts | is.insts,
+                    };
+                    cx.lent[k] = (f, all)
+                },
+                None => cx.lent.push((f, is)),
+            }
         } else if let Some(l) = l.strip_prefix(TASKS) {
             deferred::heard(cx, f, l)
         }

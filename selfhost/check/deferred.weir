@@ -16,6 +16,7 @@ use elab::name;
 use table::{count, rows};
 use check::told::{DeriveTells, Tells};
 use std::string::{append_fmt};
+use check::entry::{cap};
 use check::feet::{number};
 
 // What a function's tasks may hold of what it is given.
@@ -38,28 +39,30 @@ impl Eq for Deferred = DeriveEq;
 impl Tells for On = DeriveTells;
 impl Tells for Deferred = DeriveTells;
 
-// Adds `d` to `out` as `heard` reads it.
-pub fn says(d: Deferred, out: &mut Buf<u8>) with Alloc {
+// Adds `d`, of the tasks of `g`, to `out` as `heard` reads it.
+pub fn says(cx: &Cx, g: FnId, d: Deferred, out: &mut Buf<u8>) with Alloc, Panic {
     let Deferred { by: _, to, on } = d;
+    let caps = rows(&cx.prog.caps, cx.prog.fun(g).caps);
+    out.extend_from_slice(cx.names.text(caps[to].name));
     match on {
-        Cap(i) => append_fmt(out, f"{to}c{i} "),
-        Value(i) => append_fmt(out, f"{to}v{i} "),
+        Cap(i) => append_fmt(out, f" cap {cx.names.text(caps[i].name)}"),
+        Value(i) => append_fmt(out, f" value {i}"),
     }
 }
 
-// Notes what the tasks of `f` hold, by what `says` said of it.
+// Notes what a task of `f` holds, by what `says` said of it.
 pub fn heard(cx: &mut Cx, f: FnId, l: &[u8]) with Alloc, Panic {
-    for w in l.split_str(b" ") {
-        let (to, on) = if let Some((a, b)) = w.split_once(b'c') {
-            (a, On::Cap(number(b) ?? continue))
-        } else if let Some((a, b)) = w.split_once(b'v') {
-            (a, On::Value(number(b) ?? continue))
-        } else {
-            continue
-        };
-        let d = Deferred { by: f, to: number(to) ?? continue, on };
-        if !cx.deferred.contains(&d) { cx.deferred.push(d) }
-    }
+    let caps = cx.prog.fun(f).caps;
+    let w: Buf<&[u8]> = l.split_str(b" ").collect();
+    let [to, sort, on] = &w[..] else { return };
+    let Some(to) = cap(cx, caps, *to) else { return };
+    let on = if *sort == b"cap" {
+        On::Cap(cap(cx, caps, *on) ?? return)
+    } else {
+        On::Value(number(*on) ?? return)
+    };
+    let d = Deferred { by: f, to, on };
+    if !cx.deferred.contains(&d) { cx.deferred.push(d) }
 }
 
 // Notes on the unit's trace which instances its installed forwarders hand tasks on to, and which each

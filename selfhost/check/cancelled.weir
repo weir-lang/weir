@@ -52,18 +52,20 @@ fn valueless(cx: &Cx, h: Handler, t: TyId, held: Str, at: u32) -> Told with Allo
 }
 
 // Judges each `with` once every unit is known.
-pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
+pub fn cancelled(cx: &mut Cx, f: &Follow, ps: &[&Program]) with Checking {
     cx.quiet.clear();
     let drives: Buf<Drives> = Buf::new();
     drives.resize(cx.prog.handlers.len(), IDLE);
     let any = false;
-    for i in &p.items {
-        let ast::Item::Handler(d) = i else { continue };
-        let n = cx.names.of(d.name.as_bytes());
-        let Some(Item::Handler(h)) = cx.item(n) else { continue };
-        let s = driven(d);
-        any |= s.cancels || s.nests;
-        drives[h.0] = s
+    for p in ps {
+        for i in &p.items {
+            let ast::Item::Handler(d) = i else { continue };
+            let n = cx.names.of(d.name.as_bytes());
+            let Some(Item::Handler(h)) = cx.item(n) else { continue };
+            let s = driven(d);
+            any |= s.cancels || s.nests;
+            drives[h.0] = s
+        }
     };
     if !any { return };
     let seen = cleanups(cx, f, None);
@@ -113,14 +115,14 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
             }
         }
     };
-    if strict.is_empty() { return };
+    if strict.is_empty() && cx.held_quiet.is_empty() { return };
     let quiet = quiet(cx, f, &strict);
     for q in &quiet { cx.quiet.push((q.unit, q.callback, q.cap)) };
     for u in 0..f.units.len() {
         for &a in f.acts(u) {
             let Did::Hands(g, i, Given_::Literal(c)) = a.did else { continue };
             let id = g;
-            let g = f.unit_of(g) ?? continue;
+            let g = f.code_of(g) ?? continue;
             let q = quiet.iter().find(|q| q.unit == g && q.callback == i).copied() ?? continue;
             if cleans_own(cx, f, &seen, u, c) {
                 tells(Rule::Envelope, a.line, || say_envelope::cleans(cx, id, i, q.cap))
@@ -154,13 +156,14 @@ fn quiet(cx: &Cx, f: &Follow, strict: &Buf<(usize, u32)>) -> Buf<Quiet> with All
             }
         }
     };
+    for &(unit, callback, cap) in &cx.held_quiet { adds(&mut out, Quiet { unit, callback, cap }) };
     let more = !out.is_empty();
     while more {
         let had = out.len();
         for unit in 0..f.units.len() {
             for &a in f.acts(unit) {
                 let Did::Hands(g, i, x) = a.did else { continue };
-                let g = f.unit_of(g) ?? continue;
+                let g = f.code_of(g) ?? continue;
                 for k in 0..had {
                     let q = out[k];
                     if q.unit != g || q.callback != i { continue };
@@ -309,7 +312,7 @@ fn lends(cx: &Cx, f: &Follow, lent: &Lent, u: usize, c: u32) -> Bool with Alloc,
 }
 
 // Whether each unit may run a callback as cleanup, itself or by handing it on.
-fn wipes(f: &Follow) -> Buf<Bool> with Alloc, Panic {
+pub fn wipes(f: &Follow) -> Buf<Bool> with Alloc, Panic {
     let out: Buf<Bool> = Buf::new();
     out.resize(f.units.len(), false);
     let more = true;
@@ -320,9 +323,9 @@ fn wipes(f: &Follow) -> Buf<Bool> with Alloc, Panic {
             out[u] = f.acts(u).any(
                 |&a| match a.did {
                     Did::Callback(_) => a.cleans,
-                    Did::Hands(g, _, Given_::Callback(_)) => f.unit_of(g).is_some_and(|v| out[v]),
+                    Did::Hands(g, _, Given_::Callback(_)) => f.code_of(g).is_some_and(|v| out[v]),
                     Did::Hands(g, _, Given_::Literal(c)) => {
-                        f.unit_of(g).is_some_and(|v| out[v])
+                        f.code_of(g).is_some_and(|v| out[v])
                             && f.acts_of(u, c).any(|b| b.did is Did::Callback(_))
                     },
                     _ => false,
@@ -514,7 +517,7 @@ fn cleaned(
         },
         Did::Hands(g, _, Given_::Literal(c)) => {
             let wipes = wipes ?? return out;
-            if f.unit_of(g).is_some_and(|v| wipes[v]) { ran(cx, f, u, c, &mut out) };
+            if f.code_of(g).is_some_and(|v| wipes[v]) { ran(cx, f, u, c, &mut out) };
             return out
         },
         Did::Wipes(c) => {

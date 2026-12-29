@@ -15,7 +15,7 @@ use check::decl::{FnId, HandlerId, Op};
 use check::entry_moves;
 use check::frames;
 use check::moves::{Arg, Hold, Keeper, Moves, Point, Runs, Taken, Whose, answers_pinned, is_answer};
-use check::nature::{Nature};
+use check::nature::{NATURES, Nature};
 use check::origin;
 use check::portable;
 use check::portable::{Stays};
@@ -180,7 +180,7 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
         j.answers(cx, u);
         j.moves(cx, u)
     };
-    let sent = j.sent();
+    let sent = j.sent(cx);
     for u in 0..count {
         for i in 0..j.m.points[u].len() {
             let p = j.m.points[u][i];
@@ -272,6 +272,16 @@ fn takes_portable(cx: &Cx, g: FnId, i: u32) -> Bool with Panic {
     let t = cap_at(cx, cx.prog.fun(g).caps, i) ?? return false;
     let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
     attrs.iter().any(|x| *x is BoundAttr::Portable)
+}
+
+// Whether the code of `g`, which is not here, is said to ask that of it (check::entry).
+fn asks_portable(cx: &Cx, g: FnId, i: u32) -> Bool with Panic {
+    let p = cx.prog.published(g) ?? return false;
+    if 64 <= i { return false };
+    for &(n, _) in &NATURES, &on in &p.asks {
+        if n is Nature::Portable { return on >> i & 1 == 1 }
+    };
+    false
 }
 
 impl Kept {
@@ -893,7 +903,7 @@ impl Judge {
 
     // The capability parameters whose tokens the unit, or one that it gives them to, has go to another
     // thread, by unit.
-    fn sent(&self) -> HashSet<(usize, u32)> with Alloc, Panic {
+    fn sent(&self, cx: &Cx) -> HashSet<(usize, u32)> with Alloc, Panic {
         let out: HashSet<(usize, u32)> = HashSet::new();
         for &(u, n) in &self.needs {
             if n.is == What::Is(Nature::Portable) {
@@ -906,10 +916,14 @@ impl Judge {
             for u in 0..self.m.points.len() {
                 for p in &self.m.points[u] {
                     let Runs::Fn(g, caps) = p.runs else { continue };
-                    let v = self.f.unit_of(g) ?? continue;
+                    let v = self.f.unit_of(g);
                     for b in rows(&self.m.by, caps), i in 0u32.. {
                         let By::Param(j) = b else { continue };
-                        if out.contains(&(v, i)) { more |= out.insert((u, *j)) }
+                        let goes = match v {
+                            Some(v) => out.contains(&(v, i)),
+                            None => takes_portable(cx, g, i) || asks_portable(cx, g, i),
+                        };
+                        if goes { more |= out.insert((u, *j)) }
                     }
                 }
             }
@@ -926,7 +940,11 @@ impl Judge {
         let told: Buf<u32> = Buf::new();
         for &(i, is, w) in rows(&self.m.lent, p.lent) {
             if is != Hold::Stays { continue };
-            let goes = takes_portable(cx, g, i) || v.is_some_and(|v| sent.contains(&(v, i)));
+            let goes = takes_portable(cx, g, i)
+                || match v {
+                    Some(v) => sent.contains(&(v, i)),
+                    None => asks_portable(cx, g, i),
+                };
             if !goes || told.contains(&i) { continue };
             told.push(i);
             tells(Rule::Bound, p.line, || say_move::borrows(cx, &self.f, u, p, i, w))

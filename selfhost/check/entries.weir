@@ -22,7 +22,7 @@ use check::deferred::{Deferred};
 use check::envelope::{Envelope};
 use check::feet;
 use check::footprint::{Write};
-use check::told::{DeriveTells, Tells, text};
+use check::told::{DeriveTells, Tells, Words, text};
 use check::twin;
 use check::twin::{Judged};
 use std::clone::{Clone, DeriveClone};
@@ -31,6 +31,8 @@ use check::decl::{Admits, FnId, HandlerId, Item, TParam};
 use check::edge::{broken};
 use check::frozen::{Consts};
 use check::gets::{reached};
+use check::heads;
+use check::heads::{Found};
 use check::handled;
 use check::handled::{Told};
 use check::header::{Of, admitted, of_fn, public, taken};
@@ -38,6 +40,7 @@ use check::installs::{pool_of};
 use check::judge::{Learnt};
 use check::known;
 use check::limit::{residual};
+use check::lines;
 use check::limits;
 use check::limits::{ALL, bit};
 use check::migrate::{Cause, Cut, Cuts, Mover, Sum};
@@ -131,6 +134,7 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
     let s = summaries(cx, f, needs);
     let cleans = waited(cx, f, &cleanups(cx, f, None));
     let atoms = f.declared(cx);
+    let found = Found::of(cx, f);
     let reads = reached(cx);
     let puts = written(cx);
     let of = Told {
@@ -146,6 +150,7 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
         puts: &puts,
         ended: &ended,
         cleans: &cleans,
+        found: &found,
         tasks: &tasks(cx, f),
         atoms: &atoms,
         broken: &broken(cx),
@@ -248,9 +253,10 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 handler(cx, d, h, of, &mut lines);
                 let s = of.f.units_of(h);
                 for u in usize::from(s.at)..usize::from(s.at + s.len) {
-                    text(cx, &shown(cx, of, u), &mut beyond.all)
+                    text(cx, &shown(cx, of, u, b""), &mut beyond.all)
                 }
             };
+            lines::hold(&lines);
             entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, &beyond, d.line)
         },
         // A trait's canonical handler of a type not known has an entry too.
@@ -294,10 +300,12 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 bounds(cx, &g.caps, By_::Inferred(&of.needs[u]), None, own, &mut lines);
                 let b = Body { u, of: None, caps: of.f.caps_of(cx, u), tparams, name };
                 does(cx, &b, of, &mut lines);
-                text(cx, &shown(cx, of, u), &mut beyond.all)
+                heads::says(cx, of.f, of.found, u, &mut beyond.lines);
+                text(cx, &shown(cx, of, u, &beyond.lines), &mut beyond.all)
             } else {
                 lacking("what drop glue does", d.name.as_bytes())
             };
+            lines::hold(&lines);
             entry(Sort::Drop, d.name.as_bytes(), false, &header, &lines, &beyond, d.line)
         },
         _ => (),
@@ -399,9 +407,17 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
     if asks_residuals() {
         append_fmt(&mut lines, f"residual {{{residual(cx, of.f, u, row.caps)}}}\n")
     };
+    lines::hold(&lines);
     let beyond = Beyond::none();
-    text(cx, &shown(cx, of, u), &mut beyond.all);
+    let does: Buf<u8> = Buf::new();
+    heads::says(cx, of.f, of.found, u, &mut does);
+    {
+        let is = shown(cx, of, u, &does);
+        text(cx, &is, &mut beyond.all)
+    };
+    beyond.lines = does;
     feet::says(cx, g, &mut beyond.lines);
+    of.besides.says(cx, g, u, &mut beyond.lines);
     entry(Sort::Fn, name, d.public, &header, &lines, &beyond, d.line)
 }
 
@@ -424,9 +440,20 @@ struct Shown {
     writes: Buf<Write>,
     fills: Buf<Region>,
     crossed: Bool,
+    // The lines of what it does (check::heads).
+    does: Said,
 }
 
 impl Tells for Shown = DeriveTells;
+
+// Lines that say all by names, in one order.
+struct Said(&[u8]);
+
+impl Tells for Said {
+    fn tells(&self, _cx: &Cx) with Words, Panic {
+        word(self.0)
+    }
+}
 
 // Whether `v`, of all that its parameter leads to, says what `w` does of a field of that.
 fn covers(v: Write, w: Write) -> Bool {
@@ -437,7 +464,7 @@ fn covers(v: Write, w: Write) -> Bool {
         && (v.shape || !w.shape)
 }
 
-fn shown(cx: &Cx, of: &Told, u: usize) -> Shown with Alloc, Panic {
+fn shown(cx: &Cx, of: &Told, u: usize, does: &[u8]) -> Shown with Alloc, Panic {
     let is = of.f.units[u].is;
     let (envelopes, quiet): (Buf<Envelope>, Buf<(u32, u32)>) = (Buf::new(), Buf::new());
     for &e in &cx.envelopes { if e.unit == u { envelopes.push(e) } };
@@ -481,6 +508,7 @@ fn shown(cx: &Cx, of: &Told, u: usize) -> Shown with Alloc, Panic {
         writes,
         fills,
         crossed,
+        does: Said(does),
     }
 }
 

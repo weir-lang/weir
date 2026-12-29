@@ -2,12 +2,13 @@
 // caller is judged against these (docs/core.md R-Interface): a function with an entry has no body
 // here, and none of its code is followed.
 //
-// A line this does not read is one no rule judged here asks for; `Prog::lines` has them all.
+// `Prog::lines` has them all, for those that others read.
 use std::buf::{Buf};
 use check::cx::{Cx};
 use check::decl::{CapParam, Fn, Param, Published, TParam};
 use check::entry_copy::{copied};
 use check::footprint::{Write};
+use check::lines::{kind};
 use check::gets;
 use check::nature::{NATURES};
 use check::puts;
@@ -30,34 +31,59 @@ pub fn publish(cx: &mut Cx, f: Fn, lines: &[u8]) -> Fn with Alloc, Panic {
     let (enters, halts): (u64, u64) = (0, 0);
     let asks = [0u64; 7];
     for l in lines.lines() {
-        if l == b"may diverge" {
-            diverges = true
-        } else if let Some(l) = l.strip_prefix(b"bound ") {
-            let (c, l) = l.split_once_str(b": ") ?? continue;
-            let i = cap(cx, f.caps, c).filter(|i| *i < 64) ?? continue;
-            // One that names other ops too was written so.
-            if l.split_once_str(b" { panic: terminal }").is_some() { halts |= 1 << i };
-            // Its attributes follow its type, and may a row.
-            for w in l.split_str(b" ") {
-                if w == b"row" { break };
-                for (_, word) in &NATURES, k in 0usize.. { if w == *word { asks[k] |= 1 << i } }
-            }
-        } else if let Some(l) = l.strip_prefix(b"writes through ") {
-            footprint(cx, f.params, l, &mut writes)
-        } else if let Some(l) = l.strip_prefix(b"aborts: ") {
-            for a in l.split_str(b", ") { if let Some(a) = op(cx, f, a) { aborts.push(a) } }
-        } else if let Some(l) = l.strip_prefix(b"enters the backing of ") {
-            for p in l.split_str(b", ") {
+        // What a kept check adds is no line of an entry's (check::feet `says`).
+        let (k, l) = kind(l) ?? continue;
+        match k {
+            Diverges => diverges = true,
+            Bound => {
+                let (c, l) = l.split_once_str(b": ") ?? continue;
+                let i = cap(cx, f.caps, c).filter(|i| *i < 64) ?? continue;
+                // One that names other ops too was written so.
+                if l.split_once_str(b" { panic: terminal }").is_some() { halts |= 1 << i };
+                // Its attributes follow its type, and may a row.
+                for w in l.split_str(b" ") {
+                    if w == b"row" { break };
+                    for (_, word) in &NATURES, k in 0usize.. { if w == *word { asks[k] |= 1 << i } }
+                }
+            },
+            WritesThrough => footprint(cx, f.params, l, &mut writes),
+            Aborts => for a in l.split_str(b", ") {
+                if let Some(a) = op(cx, f, a) { aborts.push(a) }
+            },
+            Enters => for p in l.split_str(b", ") {
                 if let Some(i) = param(cx, f.params, p) && i < 64 { enters |= 1 << i }
-            }
-        } else if let Some(l) = l.strip_prefix(b"stores ") {
-            slots::publish(cx, f, l)
-        } else if let Some(l) = l.strip_prefix(b"reads regions ") {
-            gets::publish(cx, f, l)
-        } else if let Some(l) = l.strip_prefix(b"writes regions ") {
-            puts::publish(cx, f, l)
-        } else if let Some(l) = l.strip_prefix(b"destroys values of ") {
-            for t in l.split_str(b", ") { destroys(cx, f.tparams, t) }
+            },
+            Stores => slots::publish(cx, f, l),
+            ReadsRegions => gets::publish(cx, f, l),
+            WritesRegions => puts::publish(cx, f, l),
+            Destroys => for t in l.split_str(b", ") { destroys(cx, f.tparams, t) },
+            // check::summary reads both, by the text that `Prog::lines` has.
+            Schedules | HoldsLoan => (),
+            // check::entry_moves.
+            HoldsToken | HoldsFrame | Holds | CarriesAbort => (),
+            // check::published, check::backings and check::summary.
+            Loan | Receiver => (),
+            // Each of these has what it reads of one: check::envelope, check::published, check::tasked,
+            // check::entry_moves, check::puts, check::summary and check::backings.
+            Callback => (),
+            Cleans => (),
+            // What a result may borrow is in the signature (R-Escape clause 2), and of a capability's
+            // state in what a kept check adds.
+            ResultBorrows => (),
+            // Neither has a capability that a caller supplies: the root's audit reads the `.iface`.
+            Ambient | Foreign | Residual => (),
+            // No function's.
+            HoldsFields
+            | Destroyers
+            | Clause
+            | Clauses
+            | Finally
+            | Resume
+            | Answer
+            | OpBorrows
+            | WithBorrows
+            | Nested
+            | Cancels => (),
         }
     };
     if let Some(ws) = assigns(cx, lines) { writes = ws };

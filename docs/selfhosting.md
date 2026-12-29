@@ -137,7 +137,7 @@ The seams, for changing one part without the others:
 `weir check`, `build`, `run` and `test` keep what a check read and said, and what each module of an accepted program shows to the others (`tool/verdict.weir`; F-Verdicts in [state-machines.md](state-machines.md)).
 
 - **What it read is as at one of the last 64 checks**: what that one said is said again. An edit undone is answered so. For `selfhost/weir.weir` that is 0.13 G instructions, where a whole check takes 298.
-- **Texts have changed**: the modules that the change may matter to are judged in one run, the others stand by what they were judged to be in the accepted check that differs least. That is 13 to 16 G for most private edits, 11 of them to read the declarations of 780 files, and 12 where the edit is refused for a loan, a move or a type.
+- **Texts have changed**: the modules that the change may matter to are judged in one run, the others stand by what they were judged to be in the accepted check that differs least. That is 15 to 18 G for most private edits, 11 of them to read the declarations of 780 files, and 14 where the edit is refused for a loan, a move or a type.
 - **Anything else**, or something wrong outside the edited modules: the whole program is judged.
 
 Of a body, another module's check may read no more than this (`tool/edited.weir`):
@@ -150,7 +150,9 @@ Of a body, another module's check may read no more than this (`tool/edited.weir`
 6. which items of std it names;
 7. what its judgement told that of its callers past the lines of its entry: which of its parameters come to hold a borrow of which, what its tasks hold, what it needs. All of it is one type, `Shown` in `check/entries.weir`, and each of its types says itself by `Tells` (`check/told.weir`): a field with none does not compile.
 
-Nearly every line of an entry says what may go wrong at a call, so the more lines the more is refused. These allow something instead, and are worked out from the body each time it is judged: `clauses resume admitting …` and `finally resumes admitting {S}`, `destroyers of T hold only …`, and in a header a declared limit, envelope, `terminal` or `portable`, and what a `const` is known to be. Functions of several modules that call each other in a circle are judged together, from nothing, when the code of one changes.
+Code that is not in the run, a function or drop glue of a module that is not judged, is asked of like any other. `check/heads.weir` makes a unit of it whose acts are what it was found to do: the ops it performs, what it lends an op, what it runs as cleanup. The bounds of its header are taken apart by the one function that does so for a callee judged here (`asks_of` in `check/supply.weir`). An entry read off an `.iface`, as `weir check --lib` reads the other modules', names the ops that may abort alone: of any capability it takes besides, some op is taken to be performed.
+
+The kinds of line that an entry has are the variants of `Line` in `check/lines.weir`. Who files a function's and who files a handler's (`check/entry.weir`, `check/installs.weir`) answers each, so a new one does not compile until both do. Nearly every line says what may go wrong at a call, so the more lines the more is refused. These allow something instead, and are worked out from the body each time it is judged: `clauses resume admitting …` and `finally resumes admitting {S}`, `destroyers of T hold only …`, and in a header a declared limit, envelope, `terminal` or `portable`, and what a `const` is known to be. Functions of several modules that call each other in a circle are judged together, from nothing, when the code of one changes.
 
 So an edit of a private body is judged with its own module, unless 3 or 4 reach it. A signature, a type or an import matters to those that use the file.
 

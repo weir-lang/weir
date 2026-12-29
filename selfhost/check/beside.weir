@@ -16,6 +16,9 @@ use std::set::{HashSet};
 use std::string::{String, joined};
 use ast::{BoundOptIn, Dispatch, Mutability, RegionClass};
 use builtin::{Generational, Op, Raw, Slot};
+use std::string::{append_fmt};
+use check::entry;
+use check::feet::{number};
 use check::backings;
 use check::canon;
 use check::carry::{carries};
@@ -747,7 +750,11 @@ fn handed(
         let Act::Calls(c) = r.act else { continue };
         let c = t.calls[c];
         if let Callee::Fn(g) = c.what {
-            left(cx, b, does, k, f.unit_of(g) ?? continue, c.caps, &mut out)
+            let ls = match f.unit_of(g) {
+                Some(u) => b.puts[u].tasks.clone(),
+                None => left_said(cx, g),
+            };
+            left(cx, &ls, does, k, c.caps, &mut out)
         };
         let Callee::Op(on, op) = c.what else { continue };
         let b = by_of(cx, on);
@@ -875,14 +882,13 @@ fn lender(cx: &Cx, v: ValId) -> Option<LocalId> with Panic {
 // Adds what unit `v`, called at row `row` with `caps`, leaves running.
 fn left(
     cx: &Cx,
-    b: &Besides,
+    tasks: &[Left],
     does: &Buf<Access>,
     row: usize,
-    v: usize,
     caps: Span<InstId>,
     out: &mut Buf<Task>,
 ) with Alloc, Panic {
-    for &l in &b.puts[v].tasks {
+    for &l in tasks {
         let on = rows(&cx.here.trace.deps, caps).get(usize::from(l.cap)).copied() ?? continue;
         let (its, ambient): (Buf<Access>, Buf<Access>) = (Buf::new(), Buf::new());
         // The `&mut` it was handed is apart from others of the same place as that is.
@@ -908,6 +914,34 @@ fn left(
         let made = cx.here.trace.rows[row].line;
         out.push(Task { ambient, ..Task::passed(row, on, its, is_cross(cx, on), made) })
     }
+}
+
+// What starts each line that says of a function whose code is not here which tasks it leaves running.
+const LEAVES: &[u8] = b"leaves a task ";
+
+impl Besides {
+    // Adds the lines that say so of `g`, unit `u`, to `out`.
+    pub fn says(&self, cx: &Cx, g: FnId, u: usize, out: &mut Buf<u8>) with Alloc, Panic {
+        for &Left { cap, param, write } in &self.puts[u].tasks {
+            let c = rows(&cx.prog.caps, cx.prog.fun(g).caps)[cap].name;
+            out.extend_from_slice(LEAVES);
+            append_fmt(
+                out,
+                f"{cx.names.text(c)} {param} {if write { "writes" } else { "reads" }}\n",
+            )
+        }
+    }
+}
+
+fn left_said(cx: &Cx, g: FnId) -> Buf<Left> with Alloc, Panic {
+    let out: Buf<Left> = Buf::new();
+    for l in cx.prog.lines(g).lines() {
+        let w: Buf<&[u8]> = (l.strip_prefix(LEAVES) ?? continue).split_str(b" ").collect();
+        let [c, param, how] = &w[..] else { continue };
+        let cap = entry::cap(cx, cx.prog.fun(g).caps, *c) ?? continue;
+        out.push(Left { cap, param: number(*param) ?? continue, write: *how == b"writes" })
+    };
+    out
 }
 
 // Whether instance `i` is of a handler here that may run a task on another thread.
@@ -942,7 +976,13 @@ fn learns(cx: &mut Cx, f: &Follow, does: &Buf<Access>, tasks: &Buf<Task>, b: &mu
     // What a function it calls ends of a type parameter of its own.
     for k in 0..cx.here.trace.calls.len() {
         let Callee::Fn(g) = cx.here.trace.calls[k].what else { continue };
-        let of = Buf::from_slice(&b.puts[f.unit_of(g) ?? continue].ended);
+        let of = match f.unit_of(g) {
+            Some(u) => b.puts[u].ended.clone(),
+            None => {
+                let (_, ended) = published(cx, g);
+                ended
+            },
+        };
         if of.is_empty() { continue };
         let at = cx.here.trace.inst_of_call(origin::number(k));
         for &t in &of {
@@ -1510,8 +1550,15 @@ impl Walk {
             let Act::Does(from, to) = cx.here.trace.rows[r].act else { continue };
             for a in from..to {
                 let Did::Call(g, _) = self.f.act(a).did else { continue };
-                let p = &self.b.puts[self.f.unit_of(g) ?? continue];
-                if p.params.is_empty() && p.writes.is_empty() { continue };
+                let writes = match self.f.unit_of(g) {
+                    Some(u) => !self.b.puts[u].params.is_empty()
+                        || !self.b.puts[u].writes.is_empty(),
+                    None => {
+                        let (writes, _) = published(cx, g);
+                        cx.prog.fun(g).writes.count() != 0 || !writes.is_empty()
+                    },
+                };
+                if !writes { continue };
                 for &o in of {
                     if o.exclusive && o.ended.is_none() {
                         out.push(access(o.node, o.first, true, Doing::Via(l)))

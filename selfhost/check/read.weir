@@ -9,6 +9,7 @@ use std::string::{String};
 use ast;
 use ast::{Ensure, Program, Require, TypeParam};
 use builtin;
+use check::installs;
 use check::cx::{Bound, Cx, Instance, Pending, Place};
 use check::decl::{Canon, CanonBound, CapParam, Clause, Const, Data, Effect, EffectAt, Extern, Fact};
 use check::decl::{FactConst, FactTerm, Fn, Guarded};
@@ -62,7 +63,7 @@ pub fn read(cx: &mut Cx, given: &Program, std: &mut Heads, prog: &Program) -> Bo
     while measure(cx, &std.prog, false) | measure(cx, prog, true) {};
     // A length names a `const`, whose type says whether it may.
     for p in all { consts(cx, p, &mut at) };
-    for p in all { effects(cx, p, &mut at) };
+    effects(cx, &all, &mut at);
     for p in all { datas(cx, p, &mut at) };
     cx.prog.settle_owned(&cx.types);
     for p in [given, &std.prog] { coded(cx, p, true, &mut at) };
@@ -118,7 +119,18 @@ fn publishes(cx: &mut Cx, std: &mut Heads) with Alloc {alloc: tail}, Panic {
     };
     for e in &mut std.entries {
         let n = cx.names.of(&e.name);
-        let Some(Item::Fn(f)) = cx.item(n) else { continue };
+        let f = match cx.item(n) {
+            Some(Item::Fn(f)) => f,
+            Some(Item::Handler(h)) => {
+                installs::publish(cx, h, &e.lines);
+                continue
+            },
+            Some(Item::Data(d)) => {
+                cx.prog.glues.push((d, e.lines.clone()));
+                continue
+            },
+            _ => continue,
+        };
         if !e.header.is_empty() && let Some(&k) = of.get(&n) {
             let ast::Item::Fn(d) = &std.prog.items[k] else { continue };
             if of_fn(cx, d, f) != e.header { e.stands = Stands::Stale }
@@ -610,75 +622,100 @@ fn effect_of(cx: &mut Cx, n: &String) -> Option<EffectId> with Checking {
     e
 }
 
-fn effects(cx: &mut Cx, p: &Program, at: &mut Next) with Checking {
-    for i in &p.items {
-        let ast::Item::Effect(d) = i else { continue };
-        let id = EffectId(at.effects);
-        at.effects += 1;
-        let e = cx.prog.effect(id);
-        begin(cx, e.name, d.line, e.tparams);
-        cx.here.place = Place::Effect;
-        bounds(cx, &d.tparams, e.tparams);
-        // A parent is declared earlier (the parser's), so what it includes is known.
-        let parents: Buf<EffectId> = Buf::new();
-        let includes: Buf<EffectId> = Buf::new();
-        includes.push(id);
-        for q in &d.parents, k in 0usize.. {
-            // A tree no source was read for has none.
-            cx.at = if k < d.parent_lines.len() { d.parent_lines[k] } else { d.line };
-            let Some(q) = effect_of(cx, q) else { continue };
-            parents.push(q);
-            for &x in rows(&cx.prog.effect_ids, cx.prog.effect(q).includes) {
-                if !includes.contains(&x) { includes.push(x) }
-            }
-        };
-        let ops: Buf<Op> = Buf::new();
-        for o in &d.ops {
-            cx.at = o.line;
-            let name = cx.names.of(o.name.as_bytes());
-            let params = params(cx, &o.params);
-            cx.at = either(o.ret_line, o.line);
-            let ret = written(cx, &o.ret);
-            cx.at = o.line;
-            let row = if let Some(ns) = &o.row { Some(names(cx, ns)) } else { None };
-            let terminates = o.terminates;
-            // Only a clause that returns the result may promise something of it.
-            let returns = o.kind is Kind::Tail | Kind::Fallible;
-            let ensures = if returns { promises(cx, &o.ensures) } else { Span::none() };
-            let state = if let Some(os) = origins(&o.ret) {
-                let own = false;
-                for p in os {
-                    own |= !p.path.is_empty() && cx.names.of(p.path[0].as_bytes()) == name::SELF
-                };
-                Some(own)
-            } else {
-                None
+// Files the effects of `all`, each after its parents, by which what it includes is known: a program has them
+// in that order, and of two modules of one, read apart, either may have the other's.
+fn effects(cx: &mut Cx, all: &[&Program], at: &mut Next) with Checking {
+    let left: Buf<(EffectId, &ast::EffectDecl)> = Buf::new();
+    for p in all {
+        for i in &p.items {
+            let ast::Item::Effect(d) = i else { continue };
+            left.push((EffectId(at.effects), d));
+            at.effects += 1
+        }
+    };
+    while !left.is_empty() {
+        let had = left.len();
+        let next: Buf<(EffectId, &ast::EffectDecl)> = Buf::new();
+        for &(id, d) in &left {
+            let waits = false;
+            for q in &d.parents {
+                let q = cx.names.of(q.as_bytes());
+                let q = cx.effect_named(q) ?? continue;
+                waits |= q != id && cx.prog.effect(q).includes.count() == 0
             };
-            ops.push(Op {
-                name,
-                kind: o.kind,
-                params,
-                ret,
-                lends: op_lends(cx, &o.ret, &o.params),
-                state,
-                row,
-                row_line: o.row_line,
-                terminates,
-                ensures,
-                line: o.line,
-            })
+            if waits { next.push((id, d)) } else { effect(cx, d, id) }
         };
-        let regional = false;
-        for o in &ops {
-            regional |= serves(cx, o.ret);
-            for q in rows(&cx.prog.params, o.params) { regional |= serves(cx, q.ty) }
+        if next.len() == had {
+            for &(id, d) in &next { effect(cx, d, id) };
+            return
         };
-        for &q in &parents { regional |= cx.prog.effect(q).regional };
-        let parents = put(&mut cx.prog.effect_ids, &parents);
-        let includes = put(&mut cx.prog.effect_ids, &includes);
-        let ops = put(&mut cx.prog.ops, &ops);
-        cx.prog.effects[id.0] = Effect { parents, ops, includes, regional, ..e }
+        left = next
     }
+}
+
+fn effect(cx: &mut Cx, d: &ast::EffectDecl, id: EffectId) with Checking {
+    let e = cx.prog.effect(id);
+    begin(cx, e.name, d.line, e.tparams);
+    cx.here.place = Place::Effect;
+    bounds(cx, &d.tparams, e.tparams);
+    let parents: Buf<EffectId> = Buf::new();
+    let includes: Buf<EffectId> = Buf::new();
+    includes.push(id);
+    for q in &d.parents, k in 0usize.. {
+        // A tree no source was read for has none.
+        cx.at = if k < d.parent_lines.len() { d.parent_lines[k] } else { d.line };
+        let Some(q) = effect_of(cx, q) else { continue };
+        parents.push(q);
+        for &x in rows(&cx.prog.effect_ids, cx.prog.effect(q).includes) {
+            if !includes.contains(&x) { includes.push(x) }
+        }
+    };
+    let ops: Buf<Op> = Buf::new();
+    for o in &d.ops {
+        cx.at = o.line;
+        let name = cx.names.of(o.name.as_bytes());
+        let params = params(cx, &o.params);
+        cx.at = either(o.ret_line, o.line);
+        let ret = written(cx, &o.ret);
+        cx.at = o.line;
+        let row = if let Some(ns) = &o.row { Some(names(cx, ns)) } else { None };
+        let terminates = o.terminates;
+        // Only a clause that returns the result may promise something of it.
+        let returns = o.kind is Kind::Tail | Kind::Fallible;
+        let ensures = if returns { promises(cx, &o.ensures) } else { Span::none() };
+        let state = if let Some(os) = origins(&o.ret) {
+            let own = false;
+            for p in os {
+                own |= !p.path.is_empty() && cx.names.of(p.path[0].as_bytes()) == name::SELF
+            };
+            Some(own)
+        } else {
+            None
+        };
+        ops.push(Op {
+            name,
+            kind: o.kind,
+            params,
+            ret,
+            lends: op_lends(cx, &o.ret, &o.params),
+            state,
+            row,
+            row_line: o.row_line,
+            terminates,
+            ensures,
+            line: o.line,
+        })
+    };
+    let regional = false;
+    for o in &ops {
+        regional |= serves(cx, o.ret);
+        for q in rows(&cx.prog.params, o.params) { regional |= serves(cx, q.ty) }
+    };
+    for &q in &parents { regional |= cx.prog.effect(q).regional };
+    let parents = put(&mut cx.prog.effect_ids, &parents);
+    let includes = put(&mut cx.prog.effect_ids, &includes);
+    let ops = put(&mut cx.prog.ops, &ops);
+    cx.prog.effects[id.0] = Effect { parents, ops, includes, regional, ..e }
 }
 
 // Whether `t`, of an op's signature, is of the region its capability serves.
