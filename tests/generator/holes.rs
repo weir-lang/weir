@@ -462,6 +462,7 @@ holes! { |o, d|
     state_slot_loan 30 [Loan] (o);
     value_holds_both 30 [Loan] (o);
     callee_tells 30 [Loan, Store] (o);
+    lock_writes_past 30 [Loan] (o);
     glue_refill_loop 30 [ExplicitDrop] (o);
     delta_state_cap 30 [Loan] (o);
     state_handle_payload 30 [Loan, Spawn] (o);
@@ -17577,6 +17578,53 @@ impl<S: Source> Gen<S> {
             "fn {name}() -> Int {{\n    let n = 1; let m = 2; let c = 3; {def} {main}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17040 (R-Footprint clause 11): under its lock, code writes through the `&mut` a
+    /// mutex's payload holds, past a shared borrow taken through it that is read after: in the
+    /// body, in a function it calls, in one lent the mutex, or in a callback a function runs
+    /// unseen: R-Loan at the read; unchecked, frozen-referent. The twins, one draw
+    /// in three, read there or write what the payload holds beside it: accepted, quiet.
+    fn lock_writes_past(&mut self, out: &mut Vec<String>) {
+        let Some(lk) = self.root_cap(CapK::Lock) else {
+            return;
+        };
+        let [t, h, f, name] = ["LwT", "lw_h", "lw_f", "lock_writes_past"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let does = match (twin, self.rng.below(2)) {
+            (false, _) => "**(*t).z = 22",
+            (true, 0) => "let k = **(*t).z; ()",
+            (true, _) => "(*t).n = 3",
+        };
+        let body = format!("|t: &mut {t}| -> Unit {{ {does} }}");
+        self.items
+            .push(format!("struct {t}: forget {{ z: &mut &mut Int, n: Int }}"));
+        // A callback not seen counts as a writer, so it has no twin.
+        let (code, go) = match self.rng.below(if twin { 3 } else { 4 }) {
+            0 => (None, format!("l.with_lock(&m, {body})")),
+            1 => (
+                Some(format!("fn {h}(t: &mut {t}) -> Unit {{ {does} }}")),
+                format!("l.with_lock(&m, |t: &mut {t}| -> Unit {{ {h}(t) }})"),
+            ),
+            2 => (
+                Some(format!(
+                    "fn {f}[l: Lock](m: &Mutex[{t}]) -> Unit {{ l.with_lock(m, {body}) }}"
+                )),
+                format!("{f}[l](&m)"),
+            ),
+            _ => (
+                Some(format!(
+                    "fn {f}[l: Lock](m: &Mutex[{t}], g: fn(&mut {t}) -> Unit) -> Unit {{ l.with_lock(m, g) }}"
+                )),
+                format!("{f}[l](&m, {body})"),
+            ),
+        };
+        self.items.extend(code);
+        self.items.push(format!(
+            "fn {name}[l: Lock]() -> Int {{ let x = 1; let w = &mut x; let m = mutex({t} {{ z: &mut w, n: 0 }}); let p = &*w; {go}; let v = *p; destroy m; v }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

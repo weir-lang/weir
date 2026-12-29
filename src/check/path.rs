@@ -178,12 +178,13 @@ impl Footprint {
     }
 }
 
-/// An `&mut` parameter of the code unit being checked, and what its body writes through it.
+/// An `&mut` parameter of the code unit being checked, or of the body a lock runs in it, or a
+/// parameter borrowing a mutex whose payload holds an `&mut`, and what the body writes through it.
 #[derive(Clone, Debug)]
 pub(super) struct ParamFoot {
     pub(super) index: usize,
     pub(super) local: usize,
-    /// What the argument pointed to at entry.
+    /// What the argument pointed to at entry; of a mutex, also what its payload's `&mut`s did.
     pub(super) referents: BTreeSet<usize>,
     /// `referents` and what the `&mut`s there pointed to at entry, transitively: storage a
     /// write through the parameter may land on.

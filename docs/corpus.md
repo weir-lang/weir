@@ -12017,7 +12017,7 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-loan-received-handle-store-le** ❌ W-Type: `store_le` writes through the `&mut Slice u8` an `&Rc[heap] V` parameter's payload holds, spelled through the handle (`(*w).v`), and the function loads through the parameter after (found by mutation: `write_through_operand` → `()` survived, decision 7333)
 
-**R-loan-received-lock-payload-exit** ❌ W-Type: a `with_lock` callback writes through the `&mut` the `Rc` its mutex's payload borrows holds; `main` reads through `rb` after (decision 7263)
+**R-loan-received-lock-payload-exit** ❌ W-Type, R-Loan: a `with_lock` callback writes through the `&mut` the `Rc` its mutex's payload borrows holds; `main` reads through `rb` after (decision 7263)
 
 **A-loan-received-lock-payload-read** ✅ value 0: R-loan-received-lock-payload-exit's neighbour whose callback only reads (decision 7263)
 

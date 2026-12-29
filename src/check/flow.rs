@@ -2100,6 +2100,8 @@ pub(super) struct LockRun {
     /// The loans a capture may have been given that the holder's `&mut`s may hold, and where
     /// there are any those it does: the lent parts hold them in the body, which stored none.
     pub(super) given: BTreeSet<usize>,
+    /// What the borrow of the mutex holds.
+    pub(super) mutex: BTreeSet<usize>,
     /// The storage lent, and where it may lie past a handle.
     pub(super) holder: BTreeSet<usize>,
     pub(super) landings: Vec<super::places::Landing>,
