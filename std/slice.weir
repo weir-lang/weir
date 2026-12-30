@@ -12,6 +12,7 @@
 
 use buf::{Buf};
 use cmp::{Eq, Ord, Order, Less, Equal, Greater};
+use fun::{Fn2};
 use iter::{Iterator, DoubleEndedIterator, ExactSizeIterator};
 use raw::{ptr_copy, ptr_move, ptr_mut, ptr_offset, ptr_read, ptr_ref, ptr_slice, ptr_slice_mut, ptr_write, slice_ptr};
 
@@ -414,6 +415,39 @@ pub fn try_split_at_mut<T>(s: &mut [T], mid: usize) -> Option<(&{s} mut [T], &mu
     if mid <= s.len { Some(split_at_mut(&mut *s, mid)) } else { None }
 }
 
+/// Elements `i` and `j`, both mutable at once, or `None` when `i == j` or either is out of
+/// bounds: for a step that reads one and writes the other, or changes both, where two `&mut s[i]`
+/// are refused. O(1). To exchange them, [`swap`]; two whole parts, [`split_at_mut`]. Rust's
+/// `get_disjoint_mut` takes any number of places and answers a `Result`.
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let accounts = [50, 20, 0];
+///     if let Some(p) = accounts.get_pair_mut(0, 2) {
+///         *p.0 -%= 30;
+///         *p.1 +%= 30
+///     };
+///     println(f"{&accounts[..]:?}")
+/// }
+///
+/// //> [20, 20, 30]
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn get_pair_mut<T>(s: &mut [T], i: usize, j: usize) -> Option<(&{s} mut T, &mut T)> {
+    if i < s.len && j < s.len && i != j {
+        // Two slots, as `i != j`.
+        unsafe {
+            let p = slice_ptr(&*s);
+            Some((ptr_mut(ptr_offset(p, i)), ptr_mut(ptr_offset(p, j))))
+        }
+    } else {
+        None
+    }
+}
+
 /// Exchanges elements `i` and `j` (equal indices are fine); both must be below `s.len`. O(1).
 pub fn swap<T>(s: &mut [T], i: usize, j: usize) requires i < s.len, j < s.len {
     exchange(&mut *s, i, j)
@@ -559,6 +593,19 @@ pub fn ends_with<T: Eq>(s: &[T], p: &[T]) -> Bool {
     true
 }
 
+/// How many elements the two slices have in common from the front, compared by `Eq`: `s` and `o`
+/// first differ at that index, or one of them ends there. O(the answer) comparisons.
+pub fn common_prefix_len<T: Eq>(
+    s: &[T],
+    o: &[T],
+) -> usize ensures result <= s.len, result <= o.len {
+    let n = if s.len <= o.len { s.len } else { o.len };
+    for i in 0..n {
+        if i < s.len && i < o.len && !index_ref(s, i).eq(index_ref(o, i)) { return i }
+    };
+    n
+}
+
 /// On a slice sorted as `f` sees it, where `f(e)` answers how element `e` stands to the target:
 /// `Ok` with an index where `f` answers `Equal`, else `Err` with the index where the target would
 /// go (Rust's `binary_search_by`). O(log n) calls of `f`.
@@ -621,6 +668,68 @@ pub fn partition_point<T>(s: &[T], p: fn(&T) -> Bool) -> usize ensures result <=
         }
     };
     if lo <= s.len { lo } else { s.len }
+}
+
+// The first of the run by `partition_point`, then the run's end by doubling steps from there: a
+// run is short beside the slice, and a search of the rest would cost `log n` again.
+/// On a slice sorted as `f` sees it, where `f(e)` answers how element `e` stands to the target:
+/// the view of the elements `f` answers `Equal` for, all beside each other, empty when there are
+/// none (C++'s `equal_range`). O(log n) calls of `f`, and O(log m) more for `m` answered. Where
+/// one is as good as another, [`binary_search_by`] answers its index; the index the view starts
+/// at, or would, is [`partition_point`]'s.
+///
+/// The rows of one owner, in a table sorted by owner:
+///
+/// ```weir
+/// use std::cmp::{Ord};
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let rows = [(1, "a"), (3, "b"), (3, "c"), (3, "d"), (7, "e")];
+///     for &(_, name) in rows.equal_range_by(|r| r.0.cmp(&3)) { println(name) };
+///     println(&rows.equal_range_by(|r| r.0.cmp(&4)).len())
+/// }
+///
+/// //> b
+/// //> c
+/// //> d
+/// //> 0
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn equal_range_by<T>(s: &[T], f: fn(&T) -> Order) -> &{s} [T] {
+    let from = partition_point(s, |e: &T| f(e).is_lt());
+    // The run's length is at least `lo` and at most `hi`.
+    let left = s.len -% from;
+    let lo = 0usize;
+    let hi = left;
+    let step = 1usize;
+    for _step in 0..64usize {
+        let k = lo +% step;
+        if k > left { break };
+        let at = from +% k -% 1;
+        if at < s.len && f(index_ref(s, at)).is_eq() {
+            lo = k;
+            step = step.saturating_mul(2usize)
+        } else {
+            hi = k -% 1;
+            break
+        }
+    };
+    for _step in 0..64usize {
+        if lo >= hi { break };
+        let k = lo +% (hi -% lo +% 1) / 2usize;
+        let at = from +% k -% 1;
+        if at < s.len && f(index_ref(s, at)).is_eq() { lo = k } else { hi = k -% 1 }
+    };
+    let end = from +% lo;
+    if from <= end <= s.len { range(s, from, end) } else { range(s, 0usize, 0usize) }
+}
+
+/// The view of the elements equal to `x` in a sorted slice, empty when there are none:
+/// [`equal_range_by`] with `Ord`. O(log n) comparisons.
+pub fn equal_range<T: Ord>(s: &[T], x: &T) -> &{s} [T] {
+    equal_range_by(s, |e: &T| e.cmp(x))
 }
 
 /// Whether each element is at most the next by `le`, `le(a, b)` answering `a <= b` (Rust's
@@ -1378,9 +1487,10 @@ impl<T> ChunksExactMut<T> {
     /// The elements after the last whole chunk, fewer than `n` (Rust's `into_remainder`), pulled
     /// to its end or not: `while let Some(c) = it.next() { … }`, then `it.into_remainder()`.
     pub fn into_remainder(self) -> &mut [T] {
-        let ChunksExactMut { s, end, .. } = self;
-        let n = s.len;
-        if end <= n { range_mut(s, end, n) } else { range_mut(s, n, n) }
+        let at = self.end;
+        let n = self.s.len -% at;
+        // No chunk reaches past `end`, so what is handed out here was not before.
+        unsafe { ptr_slice_mut(ptr_offset(slice_ptr(&*self.s), at), n) }
     }
 }
 
@@ -1396,6 +1506,93 @@ impl<T> Iterator for ChunksExactMut<T> {
         } else {
             None
         }
+    }
+}
+
+/// An iterator over the runs of elements that go together: `same(a, b)` is asked of each element
+/// and the next, and a view ends where it answers `false` (Rust's `chunk_by`). Every element is
+/// in one view and none is empty. O(n) calls of `same`, one fewer than the elements. On a slice
+/// sorted by a key, the elements of each key; of one key alone, [`equal_range_by`].
+///
+/// ```weir
+/// use std::iter::{Iterator};
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let rows = [(1, "a"), (1, "b"), (2, "c"), (5, "d"), (5, "e")];
+///     for run in rows.chunk_by(|a, b| a.0 == b.0) { println(f"{run:?}") }
+/// }
+///
+/// //> [(1, "a"), (1, "b")]
+/// //> [(2, "c")]
+/// //> [(5, "d"), (5, "e")]
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn chunk_by<T, F: Fn(&T, &T) -> Bool>(s: &[T], same: F) -> ChunkBy<SliceRuns<T>, F> {
+    ChunkBy { left: SliceRuns { s, lo: 0usize }, same }
+}
+
+// `ChunkBy` asks its closure about items of a type parameter, `Runs`' `One`, and not about `&T`s
+// of a slice it holds beside the closure: the checker takes those for storage the closure may
+// write (R-Spawn).
+trait Runs {
+    type One;
+    type Many;
+
+    // The elements `i - 1` and `i` of what is left, or `None` past its end.
+    fn pair(&self, i: usize) -> Option<(Self::One, Self::One)>;
+
+    // Takes the first `n` elements off what is left, `None` when nothing is.
+    fn cut(&mut self, n: usize) -> Option<Self::Many>;
+}
+
+/// What a `chunk_by` over a slice has left: the elements from `lo` on.
+pub struct SliceRuns<T>: forget {
+    s: &[T],
+    lo: usize,
+}
+
+impl<T> Runs for SliceRuns<T> {
+    type One = &T;
+    type Many = &[T];
+
+    fn pair(&self, i: usize) -> Option<(&T, &T)> {
+        let s = self.s;
+        let k = self.lo +% i;
+        let j = k -% 1;
+        if j < s.len && k < s.len { Some((index_ref(s, j), index_ref(s, k))) } else { None }
+    }
+
+    fn cut(&mut self, n: usize) -> Option<&[T]> {
+        let lo = self.lo;
+        let end = lo +% n;
+        if lo < self.s.len && lo <= end <= self.s.len {
+            self.lo = end;
+            Some(range(self.s, lo, end))
+        } else {
+            None
+        }
+    }
+}
+
+/// The iterator `chunk_by` returns: views of neighbours that go together.
+pub struct ChunkBy<I, F> {
+    left: I,
+    same: F,
+}
+
+impl<I: Runs<One = A, Many = V>, A, V, F: Fn(A, A) -> Bool> Iterator for ChunkBy<I, F> {
+    type Item = V;
+
+    fn next(&mut self) -> Option<V> with F::E {
+        let n = 1usize;
+        loop {
+            let Some((a, b)) = self.left.pair(n) else { break };
+            if !(self.same)(a, b) { break };
+            n +%= 1
+        };
+        self.left.cut(n)
     }
 }
 
