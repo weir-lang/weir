@@ -15,7 +15,10 @@ use check::expr::{bare, line_of};
 use check::entry::{ELEMENTS};
 use check::fact::{Atom, Range, Term, Value};
 use check::flow;
+use check::canon::{mentions};
+use check::conform;
 use check::hands;
+use check::hands::{Met};
 use check::holds::{positions};
 use check::into::{holds_code};
 use check::kind::{Owns};
@@ -1221,8 +1224,9 @@ pub fn passes(cx: &mut Cx, f: Fn, ps: &[TyId], i: &Inst) with Alloc, Panic {
 }
 
 // Code whose body is not read ran on `args`, of types `ts`: it writes what each `&mut` leads to, what a
-// closure among them does, and behind what else it is given that may lead there (clauses 7 and 8).
-pub fn calls(cx: &mut Cx, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
+// closure among them does, and behind what else it is given that may lead there (clauses 7 and 8). Its result
+// is of type `ret`.
+pub fn calls(cx: &mut Cx, args: &[Expr], ts: &[TyId], ret: TyId) with Alloc, Panic {
     for a in args, &t in ts {
         if !(cx.ty(t) is Ty::Borrow(Mutability::Mut, _)) { continue };
         if let Some(p) = lent(cx, a, None) { ran_on(cx, &p) }
@@ -1231,7 +1235,10 @@ pub fn calls(cx: &mut Cx, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
     let unknown = false;
     for a in args, &t in ts { unknown |= is_unknown(cx, a, t) };
     if unknown { hidden(cx) };
-    codes_run(cx, args)
+    codes_run(cx, args);
+    let one = waits(cx, ts, None);
+    let one = one.filter(|i| !cx.borrows(ret) || lends_elements(cx, ret, ts[*i]));
+    keeps_all(cx, args, one)
 }
 
 // The code handed `args` runs the closures among them: one that writes behind a handle does whatever
@@ -1440,7 +1447,7 @@ fn leaves(cx: &mut Cx, m: Made) -> usize with Alloc, Panic {
 
 // A call of `f` ran on `args`, of types `ts`: what its body writes through its `&mut` arguments is not what
 // it was, and an argument it may keep may change from here on (clauses 9 and 10).
-pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
+pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId], ret: TyId) with Alloc, Panic {
     early(cx, value::of_fn(cx, f), args);
     for i in 0..usize::from(f.writes.len) {
         let w = rows(&cx.prog.writes, f.writes)[i];
@@ -1453,13 +1460,13 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
         if let Some(p) = lent(cx, &args[k], w.field) { ran_on(cx, &p) }
     };
     for &t in ts { brings(cx, t) };
-    let seen = hands::seen(cx, f);
+    let met = hands::met(cx, f);
     let unknown = false;
     for a in args, &t in ts, i in 0usize.. {
         if f.params.count() <= i { break };
         let p = rows(&cx.prog.params, f.params)[i].ty;
         // Only the callee's own code sees one it declares at its type parameters alone.
-        if !hands::is_opaque(cx, p, &seen) {
+        if !hands::is_opaque(cx, p, &met.seen) {
             unknown |= is_unknown(cx, a, t);
             // What it is handed at a type parameter, that code writes by.
             let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
@@ -1471,16 +1478,38 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
     if unknown { hidden(cx) };
     codes_run(cx, args);
     if cx.crossed.calls.contains(&f.name) { unseen(cx) };
-    let writers = 0usize;
-    for i in 0..args.len().min(f.params.count()) {
-        let t = rows(&cx.prog.params, f.params)[i].ty;
-        let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
-        // A capability whose effect names the type may write through its values (clause 7).
-        let lent = bare(&args[i]) is Expr::Borrow(Mutability::Mut, _) && serves(cx, f, t);
-        if is_mut || lent { writers += 1 }
+    let one = waits(cx, ts, Some((f, &met)));
+    let one = one.filter(|i| !(cx.borrows(ret) && keeps(cx, f, &met, ts[*i])));
+    keeps_all(cx, args, one)
+}
+
+// The operand of types `ts`, an `&mut`, that a callee has nowhere to store (clause 10): the one that it writes
+// by, to what holds no `&mut` itself. One that is function `f` writes by none that its own code alone sees.
+fn waits(cx: &mut Cx, ts: &[TyId], f: Option<(Fn, &Met)>) -> Option<usize> with Alloc, Panic {
+    let one = None;
+    for &t in ts, i in 0usize.. {
+        // No code handed on stores a borrow (R-Escape clause 8).
+        if cx.ty(t) is Ty::Fn(_) || conform::is_closure(cx, t) || !hands::may_write(cx, t) {
+            continue
+        };
+        if let Some((f, met)) = f {
+            if f.params.count() <= i { break };
+            let p = rows(&cx.prog.params, f.params)[i].ty;
+            if hands::is_opaque(cx, p, &met.answered) { continue }
+        };
+        if one.is_some() { return None };
+        one = Some(i)
     };
-    if 1 < writers || writers == 1 && keeps(cx, f) {
-        for a in args { if let Expr::Borrow(Mutability::Mut, p) = bare(a) { lends(cx, p) } }
+    let at = one?;
+    let Ty::Borrow(Mutability::Mut, u) = cx.ty(ts[at]) else { return None };
+    if hands::may_write(cx, u) { None } else { one }
+}
+
+// Each `&mut` of a place among `args` is kept, but operand `one`.
+fn keeps_all(cx: &mut Cx, args: &[Expr], one: Option<usize>) with Alloc, Panic {
+    for a in args, i in 0usize.. {
+        if one == Some(i) { continue };
+        if let Expr::Borrow(Mutability::Mut, p) = bare(a) { lends(cx, p) }
     }
 }
 
@@ -1500,34 +1529,21 @@ fn ran_on(cx: &mut Cx, p: &Place) with Alloc, Panic {
     if w is Wrote::Behind(_) { reaches(cx, w, None) }
 }
 
-// Whether `t` is a type parameter that the effect of one of `f`'s capabilities is at.
-fn serves(cx: &Cx, f: Fn, t: TyId) -> Bool with Panic {
-    if !(cx.ty(t) is Ty::Param(_)) { return false };
-    for c in rows(&cx.prog.caps, f.caps) {
-        if let Some(e) = c.ty && cx.types.tys(e.args).contains(&t) { return true }
-    };
-    false
+// Whether the result of `f`, which borrows, may hold the `&mut` of type `t` that it is given: as its signature
+// says, or as what code it is given answers, which may be what that was handed.
+fn keeps(cx: &mut Cx, f: Fn, met: &Met, t: TyId) -> Bool with Alloc, Panic {
+    let ret = cx.types.list(&[f.ret]);
+    if !unowned::borrows(cx, f.ret) { return met.answered.iter().any(|p| mentions(cx, ret, *p)) };
+    !lends_elements(cx, f.ret, t)
 }
 
-// Whether the result of `f` may hold the `&mut` it is given: it holds a borrow, and is not one of the
-// elements of a struct whose storage is raw, which no fact names, but one of that struct itself may be.
-fn keeps(cx: &mut Cx, f: Fn) -> Bool with Alloc, Panic {
-    if !unowned::borrows(cx, f.ret) { return false };
-    let one = cx.ty(f.ret) is Ty::Borrow(_, _);
-    for p in rows(&cx.prog.params, f.params) {
-        let Ty::Borrow(Mutability::Mut, t) = cx.ty(p.ty) else { continue };
-        let raw = if let Ty::Named(d, _, _) = cx.ty(t) {
-            let same = match cx.types.pointee(f.ret).map(|u| cx.ty(u)) {
-                Some(Ty::Named(e, _, _)) => e == d,
-                _ => false,
-            };
-            !same && cx.prog.fields(d).iter().any(|q| cx.ty(q.ty) is Ty::Ptr(_, _))
-        } else {
-            false
-        };
-        return !(one && raw)
-    };
-    false
+// Whether a result of type `ret` that borrows of an operand of type `t`, an `&mut`, is of the elements of a
+// struct whose storage is raw, which no fact names. It may be of that struct itself.
+fn lends_elements(cx: &Cx, ret: TyId, t: TyId) -> Bool with Panic {
+    let (Ty::Borrow(_, r), Ty::Borrow(_, u)) = (cx.ty(ret), cx.ty(t)) else { return false };
+    let Ty::Named(d, _, _) = cx.ty(u) else { return false };
+    if let Ty::Named(e, _, _) = cx.ty(r) && e == d { return false };
+    cx.prog.fields(d).iter().any(|q| cx.ty(q.ty) is Ty::Ptr(_, _))
 }
 
 // Leaves what is known at a loop's head as it is where its turns end too; whether that is less.

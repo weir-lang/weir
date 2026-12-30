@@ -28,6 +28,9 @@ use check::lent::{Run, all, is_past, is_within, is_within_each, kept, lands, lea
 use check::loan;
 use check::meets::{FINALLY, Whose};
 use check::gain;
+use check::hands;
+use check::hands::{Met};
+use check::holds;
 use check::holds::{positions};
 use check::nodes;
 use check::origin;
@@ -450,6 +453,17 @@ fn foot(cx: &mut Cx, c: &Called, i: usize, v: ValId) -> Foot with Alloc, Panic {
                     if w.behind { behind = true } else { paths.push(w.path.clone()) }
                 }
             };
+            // What sees a type parameter's value may write by what that holds, which the body cannot tell.
+            let t = rows(&cx.prog.params, cx.prog.fun(f).params).get(i).and_then(
+                |p| into::referent(cx, p.ty),
+            );
+            if !behind && !paths.is_empty() && let Some(t) = t && cx.types.has_params(t) {
+                let Met { seen, .. } = hands::met(cx, cx.prog.fun(f));
+                for p in &paths {
+                    let u = lent_part(cx, t, p) ?? t;
+                    behind = behind || hands::names(cx, u, &seen)
+                }
+            };
             Foot::Paths(paths, behind || runs_glue(cx, f, i, cx.here.trace.val(v).0), one)
         },
         // A view of the storage, or a borrow of an element of it.
@@ -464,6 +478,13 @@ fn foot(cx: &mut Cx, c: &Called, i: usize, v: ValId) -> Foot with Alloc, Panic {
         Closure(_) => Foot::None,
         _ => Foot::All,
     }
+}
+
+// The type of what lies at `path` in a value of type `t`, as far as names say.
+fn lent_part(cx: &mut Cx, t: TyId, path: &[At]) -> Option<TyId> with Alloc, Panic {
+    let t = t;
+    for a in path { t = into::field(cx, t, if let At::Field(f) = a { *f } else { return None })? };
+    Some(t)
 }
 
 // Whether `f` may end a value that its argument `i`, of type `t`, holds or leads to, whose glue writes by
@@ -572,6 +593,7 @@ fn writes_locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) 
         let a = &args[i];
         if a.v == NONE || a.code.is_some() || !holds_locked(cx, a.ty) { continue };
         if !may_lock_through(cx, c, (i, a.ty)) { continue };
+        r.u.lockers.push((e.line, number(i)));
         let there: BitSet<Dep> = BitSet::new();
         for d in &a.reach {
             if !r.u.is_storage(d) { continue };
@@ -588,7 +610,7 @@ fn writes_locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) 
 }
 
 // Whether a value of type `t` is or leads to a mutex whose payload holds an `&mut`.
-fn holds_locked(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+pub fn holds_locked(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     positions(cx, t).list.iter().any(|p| p.kind is Lock && cx.has_mut(p.ty))
 }
 
@@ -1809,6 +1831,38 @@ fn gives(cx: &Cx, c: &Called, j: usize) -> Bool with Panic {
     }
 }
 
+// Whether all that `s`, storage of locals, leads to is what shared borrows held there do.
+fn is_shared_only(cx: &mut Cx, r: &Run, s: &Spot) -> Bool with Alloc, Panic {
+    for d in &s.base {
+        if !(r.u.web.what(d) is What::Slot(_)) { return false };
+        // The storage there, and each of the loans that lend it.
+        let (to, lent): (BitSet<Dep>, BitSet<Dep>) = (BitSet::new(), BitSet::new());
+        for h in &r.u.of(d) {
+            if r.u.web.what(h.of) is What::Shape(_) { continue };
+            if let Some(l) = r.u.loan(h.of) {
+                if l.excl || l.holder { return false };
+                lent.union_with(&l.at.base);
+            } else {
+                to.insert(h.of);
+            }
+        };
+        if !to.is_subset(&lent) { return false };
+        let made: Buf<TyId> = Buf::new();
+        let t = r.u.stood(cx, d) ?? return false;
+        if !holds::made_of(cx, t, &mut made) { return false };
+        for &t in &made {
+            if cx.ty(t) is Ty::Rc(_, _, _)
+                | Ty::Ref(_, _)
+                | Ty::Gen(_, _)
+                | Ty::Ptr(_, _)
+                | Ty::Mutex(_) {
+                return false
+            }
+        }
+    };
+    true
+}
+
 // What the call's result borrows.
 fn answer(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Buf<Held> with Alloc, Panic {
     let out: BitSet<Dep> = BitSet::new();
@@ -2067,6 +2121,8 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
         let s = if ranged || r.u.lent_as(cx, &there, t) {
             r.u.below_loan(cx, l, ranged, field)
         } else {
+            // It is one of the shared borrows there, and holds that itself.
+            if !excl && is_shared_only(cx, r, &there) { continue };
             r.u.past_loan(cx, l, t, excl)
         };
         if s.base.is_empty() { continue };

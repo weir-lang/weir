@@ -1,0 +1,119 @@
+// surface-only R-loan-callee-writes-behind-a-type-parameter ❌ R-Loan: a function writes what its parameter leads to by code that knows the type its type parameter stands for: a trait's op on it, in a field, through a `let` and in a closure, an op of another parameter's, and a callback; that writes through the `&mut` the type holds, so a borrow of what that leads to ends (R-Footprint clause 5, decision 17098)
+//~ ERROR R-Loan @74
+//~ ERROR R-Loan @82
+//~ ERROR R-Loan @90
+//~ ERROR R-Loan @98
+//~ ERROR R-Loan @106
+//~ ERROR R-Loan @114
+//~ UNCHECKED violation object-liveness
+struct S {
+    w: &mut Box<Int>,
+    n: Int,
+}
+
+struct Two<T> {
+    t: T,
+    n: Int,
+}
+
+trait Sets {
+    fn sets(&mut self) with Alloc;
+}
+
+impl Sets for S {
+    fn sets(&mut self) with Alloc {
+        *self.w = Box::new(9)
+    }
+}
+
+trait SetsIn<T> {
+    fn sets_in(&self, t: &mut T) with Alloc;
+}
+
+struct U {
+    n: Int,
+}
+
+impl SetsIn<S> for U {
+    fn sets_in(&self, t: &mut S) with Alloc {
+        *t.w = Box::new(9)
+    }
+}
+
+fn direct<T: Sets>(t: &mut T) with Alloc {
+    t.sets()
+}
+
+fn field<T: Sets>(t: &mut Two<T>) with Alloc {
+    t.t.sets()
+}
+
+fn bound<T: Sets>(t: &mut T) with Alloc {
+    let u = t;
+    u.sets()
+}
+
+fn closed<T: Sets>(t: &mut T) with Alloc {
+    let g = || t.sets();
+    g()
+}
+
+fn other<T, M: SetsIn<T>>(t: &mut T, m: &M) with Alloc {
+    m.sets_in(t)
+}
+
+fn passed<T>(t: &mut T, f: fn(&mut T) with Alloc) with Alloc {
+    f(t)
+}
+
+fn by_direct() -> Int with Alloc {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let p = &**s.w;
+    direct(&mut s);
+    *p
+}
+
+fn by_field() -> Int with Alloc {
+    let x = Box::new(1);
+    let s = Two { t: S { w: &mut x, n: 0 }, n: 0 };
+    let p = &**s.t.w;
+    field(&mut s);
+    *p
+}
+
+fn by_let() -> Int with Alloc {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let p = &**s.w;
+    bound(&mut s);
+    *p
+}
+
+fn by_closure() -> Int with Alloc {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let p = &**s.w;
+    closed(&mut s);
+    *p
+}
+
+fn by_other() -> Int with Alloc {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let p = &**s.w;
+    other(&mut s, &U { n: 0 });
+    *p
+}
+
+fn by_callback() -> Int with Alloc {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let p = &**s.w;
+    passed(&mut s, |t| { *t.w = Box::new(9) });
+    *p
+}
+
+fn main() -> Int with Alloc {
+    by_direct() +% by_field() +% by_let() +% by_closure() +% by_other() +% by_callback()
+}
