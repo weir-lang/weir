@@ -2694,6 +2694,7 @@ impl<'p> Checker<'p> {
         for r in &dr.puts {
             self.region_write(ctx, flow, r.clone(), span);
         }
+        self.note_opaque_glue(ctx, flow, dr);
         if !self.glue_sees_borrows(dr) {
             return BTreeSet::new();
         }
@@ -2715,6 +2716,14 @@ impl<'p> Checker<'p> {
         written
     }
 
+    /// Glue run at a type parameter writes what the handles its values hold reach, which only
+    /// the code instantiating it sees (`note_beside_tasks`).
+    fn note_opaque_glue(&mut self, ctx: &Ctx, flow: &Flow, dr: &super::droprow::DropRow) {
+        let at = |t: &String| PutBy::Own(Storage::Param(t.clone()));
+        let by: Vec<PutBy> = dr.params.iter().map(at).collect();
+        self.note_beside_tasks(ctx, flow, &by, None);
+    }
+
     /// The region storage a callee writes through the glue of values it destroys, at a type
     /// parameter of `destroys`, behind its `&mut` parameters of declared types `lent`: the
     /// glue runs in the callee, which sees none of it. Per such parameter instantiated (`sub`)
@@ -2723,6 +2732,7 @@ impl<'p> Checker<'p> {
     /// `&mut` argument writes already (`write_access`).
     pub(super) fn lent_glue_puts(
         &mut self,
+        at: (&Ctx, &Flow),
         lent: &[&Ty],
         (destroys, sub): (&BTreeSet<String>, &[(String, Ty)]),
     ) -> Vec<(Storage, BTreeSet<Storage>)> {
@@ -2733,18 +2743,20 @@ impl<'p> Checker<'p> {
             })
             .cloned()
             .collect();
-        self.glue_puts((&behind, sub))
+        self.glue_puts(at, (&behind, sub))
     }
 
     /// The region storage the glue of values at a type parameter of `destroys` writes, per such
     /// parameter instantiated (`sub`) at a type whose glue writes some.
     pub(super) fn glue_puts(
         &mut self,
+        (ctx, flow): (&Ctx, &Flow),
         (destroys, sub): (&BTreeSet<String>, &[(String, Ty)]),
     ) -> Vec<(Storage, BTreeSet<Storage>)> {
         let mut puts = Vec::new();
         for (n, t) in sub.iter().filter(|(n, _)| destroys.contains(n)) {
             let dr = self.drop_row(t);
+            self.note_opaque_glue(ctx, flow, &dr);
             if !dr.puts.is_empty() {
                 puts.push((Storage::Param(n.clone()), dr.puts));
             }

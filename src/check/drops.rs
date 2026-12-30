@@ -719,6 +719,7 @@ impl<'p> Checker<'p> {
         for (_, got, _) in &glue.loans {
             self.clauses_store(ctx, flow, (std::slice::from_ref(ty), given), got, span);
         }
+        self.glue_beside(ctx, flow, &glue.runs, (ty, given), span);
         let loans = self.entry_check(ctx, flow, &entry, given, false, (span, what));
         here.loans.join(loans);
         // What only the supplied capabilities tell: loans the glue holds on its capability
@@ -780,7 +781,32 @@ impl<'p> Checker<'p> {
             let given = [BTreeSet::new()];
             let loans = self.glue_loans(ctx, flow, &glue.loans, (&ty, &given), at);
             eff.loans.join(loans);
+            self.glue_beside(ctx, flow, &glue.runs, (&ty, &given), at);
             eff.kept.union(glue.kept);
+        }
+    }
+
+    /// What the glue `runs` of a value of type `ty` holding `origins` enters beside a task
+    /// (`entered_beside`), against the region storage that value's glue writes.
+    fn glue_beside(
+        &mut self,
+        ctx: &Ctx,
+        flow: &Flow,
+        runs: &[(std::sync::Arc<InstSummary>, Vec<CapInfo>)],
+        (ty, origins): (&Ty, &[BTreeSet<usize>]),
+        span: Span,
+    ) {
+        for (sum, got) in runs.iter().filter(|(s, _)| !s.beside_tasks.is_empty()) {
+            let puts = self.drop_row(ty).puts;
+            let ran = Ran {
+                who: HERE,
+                got,
+                tys: std::slice::from_ref(ty),
+                origins,
+                code: CodeArgs::default(),
+            };
+            let beside = beside_at(&sum.beside_tasks, |_| puts.clone());
+            self.entered_beside((ctx, flow), ran, beside, span);
         }
     }
 

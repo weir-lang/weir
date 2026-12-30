@@ -12,6 +12,7 @@
 use std::buf::{Buf};
 use std::cell::{OnceCell};
 use std::clone::{Clone};
+use std::id::{BitSet};
 use check::backings;
 use check::backings::{Backs};
 use check::beside::{Beside, Besides, beside};
@@ -33,7 +34,7 @@ use check::prints::{Prints};
 use check::report;
 use check::report::{Checking, Found, Report, unsaid};
 use check::say_bound::{Asking, Because};
-use check::schedule::{Order};
+use check::schedule::{Order, circling};
 use check::row::{By, Follow, Unit_};
 use check::served;
 use check::served::{Lent};
@@ -50,6 +51,8 @@ use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 pub enum Pass: forget copy {
     Answers,
     Learns,
+    // What those that run each other do beside a task, which the judgement of each reads of the others.
+    Circles,
     Judges,
 }
 
@@ -87,6 +90,8 @@ struct Twin {
     mine: Buf<Mine>,
     // How much of the last pass's `Log` it was told.
     heard: usize,
+    // The units that `Pass::Circles` goes over.
+    circles: BitSet<usize>,
 }
 
 // What the twins found, but for the faults.
@@ -184,16 +189,17 @@ impl Twins {
             if let Some(o) = of.as_mut_slice().get_mut(u) { *o = Some(k) }
         };
         all.retain(|&u| weights[u] != 0);
+        let circles = circling(cx, f);
         let n = if acts < WORTH { 1 } else { width() };
         let copies = if n < 2 {
             Buf::new()
         } else {
-            let (cx, moves) = (&*cx, &moves);
-            each_or(n - 1, |_| Twin::new(cx.twin(), moves.before(), f))
+            let (cx, moves, circles) = (&*cx, &moves, &circles);
+            each_or(n - 1, |_| Twin::new(cx.twin(), moves.before(), f, circles.clone()))
         };
         let order = Order::new(cx, f, all, &weights);
         let twins: Buf<Twin> = Buf::with_capacity(n);
-        twins.push(Twin::new(replace(cx, Cx::new()), moves, f));
+        twins.push(Twin::new(replace(cx, Cx::new()), moves, f, circles));
         for t in copies.into_iter() { twins.push(t) };
         let dealt: Buf<Option<(usize, usize)>> = Buf::new();
         dealt.resize(f.units.len(), None);
@@ -225,6 +231,11 @@ impl Twins {
             }
         };
         Twins { all: twins, order, log: Log::new(0), of: dealt }
+    }
+
+    // Whether some units that hand tasks over run each other.
+    pub fn circles(&self) -> Bool {
+        self.all.iter().any(|t| !t.circles.is_empty())
     }
 
     // Goes over every unit once; whether anything was learnt. `pass` is told of as the work goes on, for
@@ -378,6 +389,11 @@ impl Twin {
     fn news(&self, all: &Follow, i: usize, how: Pass, by: usize) -> Option<News> with Alloc, Panic {
         let m = &self.mine[i];
         let is = all.units[m.u].is;
+        if how is Pass::Circles {
+            if !m.news { return None };
+            let j = Judged { did: self.besides.of(m.u, is), frees: Buf::new(), tasks: Buf::new() };
+            return Some(News { by, is, what: What::Judged(j) })
+        };
         if !(how is Pass::Judges) {
             if !m.news { return None };
             return Some(News { by, is, what: What::Learnt(Learnt::of(&self.cx, is)) })
@@ -391,7 +407,7 @@ impl Twin {
         Some(News { by, is, what: What::Judged(j) })
     }
 
-    fn new(cx: Cx, moves: Moves, all: &Follow) -> Twin with Alloc, Panic {
+    fn new(cx: Cx, moves: Moves, all: &Follow, circles: BitSet<usize>) -> Twin with Alloc, Panic {
         Twin {
             way: Way::new(&cx.names, &cx.types),
             cx,
@@ -401,11 +417,14 @@ impl Twin {
             prints: Prints::new(all),
             mine: Buf::new(),
             heard: 0,
+            circles,
         }
     }
 
     // Goes over its `i`th unit.
     fn goes(&mut self, all: &Follow, i: usize, how: Pass) with Checking {
+        self.mine[i].news = false;
+        if how is Pass::Circles && !self.circles.contains(self.mine[i].u) { return };
         let k = self.mine[i].kept.take() ?? return;
         pass();
         let cx = &mut self.cx;
@@ -421,6 +440,14 @@ impl Twin {
                 served::notes(cx) || news
             },
             Learns => lent::learns(cx, all),
+            Circles => {
+                with report::Quiet;
+                let (u, is) = (cx.here.row, cx.here.is);
+                let before = self.besides.of(u, is);
+                origin::leads(cx, all);
+                if let Some(f) = follow(cx) { beside(cx, all, &f, &mut self.besides) };
+                self.besides.of(u, is) != before
+            },
             Judges => {
                 let from = (self.backs.met(), self.prints.met());
                 {

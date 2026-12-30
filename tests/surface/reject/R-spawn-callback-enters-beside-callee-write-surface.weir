@@ -1,0 +1,23 @@
+// surface-only R-spawn-callback-enters-beside-callee-write-surface ❌ R-Spawn: a closure that performs an effect is handed to a function that forks it beside its own write, which the handler views
+// R-spawn-callback-enters-beside-callee-write over std's `Pool` and `Scope` (R-Spawn clause 28, decision 17100).
+//~ ERROR R-Spawn @19
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope, Tasks};
+effect Peek { fn peek() -> u32; }
+handler Views(v: &[u32; 2]): shared for Peek { fn peek() { self.v[0] } }
+fn beside<r>(y: Ref<[u32; 2]> in r, f: fn() portable) with Tasks {
+    with Scope(open()) {
+        fork(|| f());
+        yield_now();
+        (*y)[0] = 9;
+    }
+}
+fn views<r>(y: Ref<[u32; 2]> in r) with Peek, Tasks { beside(y, || { let _ = peek(); }) }
+fn body() with Alloc, Tasks {
+    let a = arena();
+    let y: Ref<[u32; 2]> in a = alloc_ref(a, [1, 2]);
+    with Views(&*y) { views(y) };
+}
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) { with Scope(open()) { fork(|| body()) } }
+}

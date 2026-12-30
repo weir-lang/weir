@@ -1171,7 +1171,7 @@ impl<'p> Checker<'p> {
         }
         // The glue of what the clauses and `finally` destroy at a type parameter runs in them,
         // which see none of the region storage it writes, as in a callee (R-Spawn clause 13).
-        let glue = self.glue_puts((destroyed, &sub));
+        let glue = self.glue_puts((ctx, flow), (destroyed, &sub));
         let glue_puts: BTreeSet<Storage> =
             glue.iter().flat_map(|(_, puts)| puts).cloned().collect();
         // What the arguments and Δ_inst hand the handler's code, generic in its parameters
@@ -1338,9 +1338,9 @@ impl<'p> Checker<'p> {
         }
         // The instance reads what its fields borrow on another strand while the body runs: the
         // body is a parent writing beside a cross-thread child (R-Spawn clause 21).
-        if let Some(at) = both.fields.beside {
-            ctx.beside.withs.push((node, at));
-        }
+        let beside = (both.fields.beside.map(|at| (node, at, false)))
+            .or(both.fields.branched.map(|at| (node, at, true)));
+        ctx.beside.withs.extend(beside);
         let fixed_ty = match &hi.answer {
             Answer::Fixed(t, _) => Some(answer_at(t, &regions, &sub)),
             Answer::Open(_) => None,
@@ -1370,7 +1370,7 @@ impl<'p> Checker<'p> {
         if h.finally.is_some() {
             ctx.cleanups.pop();
         }
-        if both.fields.beside.is_some() {
+        if beside.is_some() {
             ctx.beside.withs.pop();
         }
         ctx.withs.pop();
@@ -1400,6 +1400,7 @@ impl<'p> Checker<'p> {
                 Binding::Cap(_) | Binding::Region(_) => None,
             })
             .collect();
+        let pending: Vec<usize> = (tasks.iter().copied()).filter(|&id| flow.get(id)).collect();
         self.run_held(ctx, flow, &tasks, body.end);
         let (bty, beff) = (&body_info.ty, &body_info.eff);
         // ω_body': edges to this handler are handled here, and so is the migration of its S
@@ -1714,6 +1715,7 @@ impl<'p> Checker<'p> {
         // Its fields' glue runs only in `finally`: state that needs destruction and has none is
         // W-ExplicitDrop.
         let writer = (h.finally.is_some() || drives_on).then_some(node);
+        self.exits_beside(ctx, flow, (&exit_entry, &exit_puts), &pending, span);
         let run = FinallyRun {
             handler,
             eff: &fin,
@@ -2340,6 +2342,7 @@ impl<'p> Checker<'p> {
         }
         facts.holds_frames = self.frame_holds.take().unwrap_or_default();
         facts.holds_aborts = self.abort_holds.take().unwrap_or_default();
+        facts.beside_tasks = std::mem::take(&mut self.beside_tasks);
         hi.facts = std::sync::Arc::new(self.export_with_facts(
             facts,
             &inst,
@@ -4270,6 +4273,7 @@ impl<'p> Checker<'p> {
             &mut iflow,
             (Point::End(cl.body.id), cl.body.end),
         ));
+        self.clause_callbacks_beside(&inner, cl);
         if returns_to_with(cl.kind) {
             let what = format!(
                 "the value of `{}` clause `{}`, the `with`'s,",
@@ -4572,6 +4576,8 @@ impl<'p> Checker<'p> {
                 .collect();
             let at = vals.first().map_or(end.span, |v| v.span);
             self.ended_state_loan(ctx, &ef, run, at);
+            let pending: Vec<usize> = tasks.iter().copied().filter(|&id| ef.get(id)).collect();
+            self.exits_beside(ctx, &mut ef, (run.entry, run.puts), &pending, end.span);
             let (e, after) =
                 self.run_finally(ctx, &mut ef, (run, tasks), &values, &label, end.span);
             out.join(e);
@@ -4612,6 +4618,8 @@ impl<'p> Checker<'p> {
                 if let Some(node) = run.reader {
                     c.state_lost(ctx, ab, (node, run.handler), "an abort", at);
                 }
+                let pending: Vec<usize> = tasks.iter().copied().filter(|&id| ab.get(id)).collect();
+                c.exits_beside(ctx, ab, (run.entry, run.puts), &pending, end.span);
                 out.join(
                     c.run_finally(ctx, ab, (run, tasks), &values, &carrying, end.span)
                         .0,
