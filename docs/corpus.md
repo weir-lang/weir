@@ -14715,6 +14715,8 @@ Type parameters `<T: bounds, …>` on `fn`, `struct`, `enum`, `effect` and `hand
 
 **A-shape-callee-other-type** ✅ R-ShapeStable clause 14: a callee handed an `&mut` of storage holding no borrow changes the shapes inside it alone: a borrow of the payload beside it, of a type that lies in no shape of it, stands, where a call's result says no path of either
 
+**A-shape-element-handed-to-a-callback** ✅ R-Disjoint clause 2 × R-ShapeStable: a callback handed an element of a list may change a variant behind the `&mut` it holds, not the element (decision 17131)
+
 **A-shape-fields-apart** ✅ R-ShapeStable clause 11: a borrow of a payload of one field stands while another field of the same storage is written, whole, through a box's own local, or by a callee through its `&mut`: a parameter, a local, a field two levels down
 
 **R-shape-fields-meet** ❌ R-Loan: A-shape-fields-apart's neighbour: the write is of the field borrowed from, whole or through a callee, or of what encloses both

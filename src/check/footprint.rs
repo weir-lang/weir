@@ -17,8 +17,7 @@ impl Checker<'_> {
         (index, local): (usize, usize),
     ) -> Option<ParamFoot> {
         let entry = flow.origins(local);
-        let written =
-            |from: &BTreeSet<usize>| self.mut_reach(ctx, flow, from.clone(), Grain::Nodes);
+        let written = |from: &BTreeSet<usize>| self.mut_reach(ctx, flow, from.clone());
         let (referents, written) = match ctx.locals[local].ty() {
             Ty::Borrow(Mutability::Mut, ..) => {
                 let w = written(entry);
@@ -82,7 +81,7 @@ impl Checker<'_> {
             return;
         }
         let storage = self.place_storage(ctx, flow, place);
-        let past = self.mut_reach(ctx, flow, storage, Grain::Nodes);
+        let past = self.mut_reach(ctx, flow, storage);
         let root = self.param_path(ctx, place).map(|(root, _)| root);
         for pf in &mut ctx.param_foots {
             if root != Some(pf.local) && !pf.referents.is_disjoint(&past) {

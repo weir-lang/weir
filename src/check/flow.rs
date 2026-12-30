@@ -2321,9 +2321,22 @@ impl Ctx {
     }
 
     /// What storage node `x` holds, which a write through it reaches (`mut_reach`): its
-    /// origins, and of the handler's state, which in a clause or `finally` holds none of what
+    /// origins, of an element range what the storage it lies in holds (its origins say what it
+    /// depends on), and of the handler's state, which in a clause or `finally` holds none of what
     /// its fields borrow but the loan of it (decision 1460), `*self`, what they borrow.
     pub(super) fn held_in<'f>(&self, flow: &'f Flow, x: usize) -> Cow<'f, BTreeSet<usize>> {
+        if self.is_element(x) {
+            // Not through the mark of a storage that depends on itself (R-Escape clause 4), one
+            // node standing for it and for what it holds; of several it may lie in, one may hold
+            // another.
+            let mut held = self.held_directly(flow, &BTreeSet::from([x]));
+            for s in self.element_storage(x) {
+                if flow.origins(s).contains(&s) {
+                    held.remove(&s);
+                }
+            }
+            return Cow::Owned(held);
+        }
         match (self.self_state == Some(x), self.self_deps) {
             (true, Some(d)) if !flow.origins(x).contains(&d) => {
                 Cow::Owned(flow.origins(x).iter().copied().chain([d]).collect())
@@ -3088,7 +3101,9 @@ pub(super) type GlueRegions = (BTreeSet<String>, BTreeSet<Storage>);
 pub(super) enum Grain {
     /// Every node reached, the storage behind an `Element` node included.
     Nodes,
-    /// An `Element` node stands for its elements alone (R-Disjoint).
+    /// An `Element` node stands for its elements and all reached through them alone, so that two
+    /// ranges apart are apart at every depth (R-Disjoint). Whoever asks of other storage asks
+    /// what the elements hold (`held_in`, `contents`).
     Atoms,
 }
 

@@ -2672,7 +2672,7 @@ impl<'p> Checker<'p> {
             t.insert(root);
             t
         } else if lends {
-            self.mut_reach(ctx, flow, BTreeSet::from([root]), Grain::Atoms)
+            self.mut_reach(ctx, flow, BTreeSet::from([root]))
         } else {
             BTreeSet::from([root])
         };
@@ -3458,7 +3458,17 @@ impl<'p> Checker<'p> {
                 }
                 _ => {
                     let typed = at.or(ctx.stood_ty(h));
-                    kept.retain(|&o| self.may_hold(ctx, flow, typed, o));
+                    // A range of elements stands for all reached through them alone (R-Disjoint):
+                    // where no borrow of an element can be held, what is held is one of that.
+                    let (mut held, past): (BTreeSet<usize>, BTreeSet<usize>) =
+                        (kept.into_iter()).partition(|&o| self.may_hold(ctx, flow, typed, o));
+                    let ranges = past.into_iter().filter(|&o| ctx.is_element(o)).collect();
+                    let below = ctx.contents(flow, &ranges).into_iter();
+                    held.extend(
+                        below
+                            .filter(|&o| !ctx.loan_marker(o) && self.may_hold(ctx, flow, typed, o)),
+                    );
+                    kept = held;
                 }
             }
             gains.entry(h).or_default().extend(kept);
