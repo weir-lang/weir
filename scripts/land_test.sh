@@ -176,7 +176,7 @@ cat >"$work/bins/a" <<'EOF'
 echo "${0##*/}" >>"$LAND_TEST_RAN"
 [ -n "${LAND_TEST_CARGO_ENV:-}" ] && [ -e justfile ] || { echo "not run as cargo runs it"; exit 1; }
 if [ "${0##*/}" = a ]; then
-    if grep -rqs SLOW tests; then echo $$ >"$LAND_TEST_SLOW"; sleep 60; fi
+    if grep -rqs SLOW tests; then setsid sleep 60 & echo $! >"$LAND_TEST_SLOW.apart"; echo $$ >"$LAND_TEST_SLOW"; sleep 60; fi
     if grep -rqs MOVEME tests; then b=$(git -C "$LAND_TEST_REPO" rev-parse moving); git -C "$LAND_TEST_REPO" update-ref refs/heads/moving "$(git -C "$LAND_TEST_REPO" commit-tree "$b^{tree}" -p "$b" -m later)"; fi
     ! grep -rqs BADCASE tests && ! grep -rqs BINFAIL tests || exit 101
 else
@@ -318,6 +318,7 @@ wait "$jpid" && fail "slow: a killed landing exited 0" || true
 grep -q 'land: interrupted; the checkout stays at' "$work/out" || fail "slow: no interruption report"
 sleep 0.2
 ! kill -0 "$(cat "$LAND_TEST_SLOW")" 2>/dev/null || fail "slow: the killed step still runs"
+! kill -0 "$(cat "$LAND_TEST_SLOW.apart")" 2>/dev/null || fail "slow: what the killed step ran in a group of its own still runs, and holds the lock"
 [ "$(git rev-parse HEAD)" = "$start" ] && [ -z "$(git status --porcelain)" ] || fail "slow: the checkout moved or is not clean"
 
 rm -f "$LAND_TEST_PLAY"

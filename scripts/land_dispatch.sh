@@ -97,7 +97,17 @@ bin_ended() {
 # A short suite (scripts/land_sched.py `SHORT`), by what it spent last.
 most_short=$(python3 "$sched" short)
 short() { [ "${1#t:}" != "$1" ] && [ -n "${cost[$1]:-}" ] && [ "${cost[$1]}" -le "$most_short" ]; }
-halt() { local p; for p; do kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; done; }
+# `below <pid>…`: every process they started, however deep and in whatever group.
+below() { ps -eo pid=,ppid= | awk -v of="$*" 'BEGIN { n = split(of, q, " "); for (i = 1; i <= n; i++) in_[q[i]] = 1 } { p[NR] = $1; pp[NR] = $2 } END { do { more = 0; for (i = 1; i <= NR; i++) if (!(p[i] in in_) && (pp[i] in in_)) { in_[p[i]] = 1; print p[i]; more = 1 } } while (more) }'; }
+# Ends each job and what it started: a case runs its programs in groups of their own, and one that
+# outlived a stopped landing kept the lock from the next.
+strays=()
+halt() {
+    local p
+    [ $# = 0 ] || strays+=($(below "$@"))
+    for p; do kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; done
+    [ ${#strays[@]} = 0 ] || kill -TERM "${strays[@]}" 2>/dev/null
+}
 # `stop_at_failure`: after a job failed nothing long starts or runs on (`cut`); the short suites do,
 # whose own failures are minutes away and would each cost a landing more. What passed is on record.
 declare -A cut=()
@@ -110,9 +120,10 @@ stop_at_failure() {
         id=${id_of[$p]}
         if short "$id"; then tleft=$((tleft + 1)); continue; fi
         cut[$id]=1
+        strays=()
         halt "$p"
         # One that finishes its work on SIGTERM is ended after ten seconds, by what holds no lock.
-        (exec 9>&-; sleep 10; kill -KILL -- "-$p") 2>/dev/null &
+        (exec 9>&-; sleep 10; kill -KILL -- "-$p"; kill -KILL "${strays[@]}") 2>/dev/null &
         disown
     done
     echo "land: stopped at a failure${cut[*]:+; not run to their end: $(printf '%s\n' "${!cut[@]}" | grep -vx warm | sed 's/^t://' | sort | tr '\n' ' ')}" >&2
