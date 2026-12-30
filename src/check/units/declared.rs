@@ -245,7 +245,7 @@ impl<'p> Checker<'p> {
         let tys: Vec<Ty> = f.params.iter().map(|p| p.ty.subst_ty(&owned)).collect();
         let hands = |i: usize, j: &usize| {
             tys.get(*j).is_some_and(|t| match *j == i {
-                true => self.borrows_beside(t),
+                true => self.idx.borrows_beside(t),
                 false => !matches!(t, Ty::Fn(_)) && self.idx.carries_borrow(t),
             })
         };
