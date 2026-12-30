@@ -1,0 +1,60 @@
+// How many threads `std::parallel::Threaded` lets run at once: what it was given, for loops inside
+// loops together too, and all of them back once a loop has ended.
+use std::parallel::{Parallel, Sequential, Threaded, for_each, map};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+// Runs `f` and says in `most` how many run at once.
+fn counted(now: &Atomic<usize>, most: &Atomic<usize>, f: fn()) {
+    let n = now.fetch_add(1, SeqCst) +% 1;
+    let _ = most.fetch_max(n, SeqCst);
+    f();
+    let _ = now.fetch_sub(1, SeqCst);
+}
+
+fn nested(outer: usize, inner: usize) -> usize with Free, Lock portable, Panic, Parallel {
+    let (now, most, ran) = (atomic(0), atomic(0), atomic(0));
+    for_each(
+        outer,
+        |_| for_each(
+            inner,
+            |_| counted(&now, &most, || {
+                let _ = ran.fetch_add(1, Relaxed);
+            }),
+        ),
+    );
+    assert_eq(ran.load(Relaxed), outer * inner);
+    most.load(SeqCst)
+}
+
+#[test]
+fn never_more_than_given() with Free, Lock, Panic, Threads {
+    for jobs in 0..5 {
+        with Threaded(atomic(jobs));
+        let start = Parallel.width();
+        assert_eq(start, jobs.max(1));
+        for (outer, inner) in [(1, 6), (2, 5), (6, 1), (5, 5), (0, 3), (3, 0)] {
+            assert(nested(outer, inner) <= start, "too many threads");
+            assert_eq(Parallel.width(), start)
+        }
+    }
+}
+
+// What an outer loop of two items leaves is the inner ones'.
+#[test]
+fn an_inner_loop_takes_what_is_left() with Alloc, Lock, Panic, Threads {
+    with Threaded(atomic(4));
+    let widths = map(2, |_| Parallel.width());
+    for w in &widths { assert_eq(*w, 3) }
+    with Sequential;
+    for w in &map(2, |_| Parallel.width()) { assert_eq(*w, 1) }
+}
+
+fn main() with Free, Lock, Panic, Stdout, Threads {
+    with Threaded(atomic(3));
+    println(f"{nested(4, 4) <= 3} {Parallel.width()}")
+}
+
+//> true 3
+//> outcome: value ()
+//> trace:

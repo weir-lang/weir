@@ -1801,6 +1801,36 @@ fn main() -> Int with Alloc, Reactor, Sys, Threads {
 //> trace: all added
 ```
 
+A loop that only computes needs no executor: the loops of `std::parallel` cut the work, wait for it and keep its order, where a hand-made one forks a task an item or counts through an `Atomic`. The function has `Parallel` in its row, and its caller chooses the threads, `with Threaded(atomic(8));` or `with Sequential;`:
+
+```weir
+use std::buf::{Buf};
+use std::parallel::{Parallel, Threaded, map};
+
+// How many steps `n` takes to reach 1 under the Collatz rule.
+fn steps(n: usize) -> usize with Panic {
+    let k = 0;
+    while n > 1 {
+        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 };
+        k += 1
+    };
+    k
+}
+
+// The steps of each number below `n`.
+fn all_steps(n: usize) -> Buf<usize> with Alloc portable, Lock portable, Panic, Parallel {
+    map(n, |i| steps(i))
+}
+
+fn main() -> usize with Alloc, Lock, Panic, Threads {
+    with Threaded(atomic(4));
+    all_steps(28)[27]
+}
+
+//> outcome: value 111
+//> trace:
+```
+
 ## 28. A doc example is a whole program, written where a run says more than the sentence
 
 A ` ```weir ` block in a doc comment is a program `weir test` runs (`cargo test --test std` for std's; surface.md §15), so it is written whole, as a reader would save it to `main.weir`: nothing is added to it. First its `use` lines, the documented item's module among them (a prelude type's methods need none). Then `fn main() -> T`, `T` a type the outcome line prints in full (`Int`, `usize`, `Bool`; an `Option` prints as `Some(..)`), with the row its body uses, exactly: none for pure code, since rows are written, never inferred, and `R-UnusedCap` refuses one capability too many. Then a blank line and the `//> ` lines `weir run` prints for it, `outcome:` and `trace:`. Its run is `weir test`'s, whose wall clock reads one fixed instant on every run, so an example does not print the time it reads: `weir run` would print another.

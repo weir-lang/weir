@@ -1,0 +1,83 @@
+// What `std::parallel` allocates: nothing for `for_each`, `for_each_mut`, `for_each_chunk_mut` and
+// `find`, two blocks for `map` and `fold` however many items there are; and each of those refused in
+// turn, which leaves nothing behind.
+use std::parallel::{Parallel, Sequential, Threaded, find, fold, for_each, for_each_chunk_mut, for_each_mut, map};
+use std::string::{println};
+use std::test::{assert_eq, assert_no_alloc};
+
+fn free_loops() with Free, Lock portable, Panic, Parallel {
+    let sum = atomic(0);
+    for_each(100, |i| {
+        let _ = sum.fetch_add(i, Relaxed);
+    });
+    let v = [0; 100];
+    for_each_mut(&mut v, |i, x| { *x = i });
+    for_each_chunk_mut(&mut v, 9, |k, c| { for x in c { *x += k } });
+    assert_eq(find(100, |i| v[i] == 110), Some(99));
+    assert_eq(sum.load(Relaxed), 4950)
+}
+
+#[test]
+fn loops_allocate_nothing() with Alloc, Lock, Panic, Threads {
+    with Sequential { assert_no_alloc(|| free_loops()) };
+    with Threaded(atomic(3)) { assert_no_alloc(|| free_loops()) }
+}
+
+// Grants `left` blocks and refuses the next; the memory of every other is `up`'s. It counts in an
+// `Atomic`, as an allocator that threads share must.
+handler Refusing<T>(left: &Atomic<usize>): shared for Alloc in up -> Option<T> with
+    up: Alloc portable,
+{
+    fallible fn alloc(l: Layout) {
+        if self.left.load(Relaxed) == 0 { abort(None) };
+        let _ = self.left.fetch_sub(1, Relaxed);
+        up.alloc(l)
+    }
+    fn free(m: Mem) {
+        up.free(m)
+    }
+    fn resize(_m: &mut Mem, _l: Layout) {}
+}
+
+// How many blocks `f` takes, having been refused each of them once.
+fn blocks(f: fn() with Alloc portable) -> usize with Alloc portable {
+    let k = 0;
+    loop {
+        let left = atomic(k);
+        let done = with Refusing(&left) { Some(f()) };
+        if done.is_some() { return k };
+        k +%= 1
+    }
+}
+
+fn two_each() with Alloc portable, Free, Lock portable, Panic, Parallel {
+    for n in [1, 10, 1500] {
+        assert_eq(
+            blocks(|| {
+                let _ = map(n, |i| i);
+            }),
+            2,
+        );
+        assert_eq(
+            blocks(|| {
+                let _ = fold(n, || 0, |a, i| { *a += i }, |a, b| { *a += b });
+            }),
+            2,
+        )
+    }
+}
+
+#[test]
+fn map_and_fold_take_two_blocks() with Alloc, Lock, Panic, Threads {
+    with Sequential { two_each() };
+    with Threaded(atomic(2)) { two_each() }
+}
+
+fn main() with Alloc, Lock, Panic, Stdout {
+    with Sequential;
+    println(f"{blocks(|| { let _ = map(20, |i| i); })}")
+}
+
+//> 2
+//> outcome: value ()
+//> trace:

@@ -1,0 +1,186 @@
+// The loops of `std::parallel` against the plain loops they stand for, over lengths about the number of
+// pieces they are cut into (1,024) and below, on one thread and on several. A test runs each length
+// under every handler here; `main` prints one of each.
+use std::buf::{Buf};
+use std::parallel::{Parallel, Sequential, Threaded, find, fold, for_each, for_each_chunk_mut, for_each_mut, map};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// Loops on one thread cut as for several, each piece by a call of its own, and none by the handler.
+handler Idle: shared cross for Parallel {
+    fn width() {
+        3
+    }
+    fn run(_most, _f) {}
+}
+
+// The work called again when nothing is left of it, inside a call among others.
+handler Eager: shared cross for Parallel {
+    fn width() {
+        3
+    }
+    fn run(_most, f) {
+        f();
+        f()
+    }
+}
+
+fn under_each(f: fn() with Parallel) with Threads {
+    with Sequential { f() };
+    with Idle { f() };
+    with Eager { f() };
+    with Threaded(atomic(1)) { f() };
+    with Threaded(atomic(3)) { f() }
+}
+
+fn counts(n: usize) with Alloc portable, Lock portable, Panic, Parallel {
+    // Each number once.
+    let seen: Buf<Atomic<u8>> = Buf::new();
+    seen.resize_with(n, || atomic(0));
+    for_each(n, |i| {
+        let _ = seen[i].fetch_add(1, Relaxed);
+    });
+    for s in &seen { assert_eq(s.load(Relaxed), 1) }
+}
+
+fn places(n: usize) with Alloc portable, Lock portable, Panic, Parallel {
+    let made = map(n, |i| i * 3);
+    assert_eq(made.len(), n);
+    for_each_mut(&mut made, |i, x| { *x += i });
+    for x in &made, i in 0.. { assert_eq(*x, i * 4) }
+}
+
+fn chunks(n: usize, size: usize) with Alloc portable, Lock portable, Panic, Parallel {
+    let v: Buf<usize> = Buf::new();
+    v.resize(n, 0);
+    if size == 0 { return };
+    for_each_chunk_mut(&mut v, size, |k, c| {
+        assert(0 < c.len() && c.len() <= size, "a chunk's size");
+        // The number of the chunk and of the element in it.
+        for x in c, i in 0.. { *x += k * size + i + 1 }
+    });
+    for x in &v, i in 0.. { assert_eq(*x, i + 1) }
+}
+
+#[test]
+fn each_number_once() with Alloc, Lock, Panic, Threads {
+    under_each(|| { for n in [0, 1, 2, 3, 50] { counts(n) } })
+}
+
+#[test]
+fn each_number_once_past_the_pieces() with Alloc, Lock, Panic, Threads {
+    with Threaded(atomic(3));
+    for n in [1023, 1024, 1025, 2050] { counts(n) }
+}
+
+#[test]
+fn results_in_their_places() with Alloc, Lock, Panic, Threads {
+    under_each(|| { for n in [0, 1, 2, 7, 40] { places(n) } })
+}
+
+#[test]
+fn results_in_their_places_past_the_pieces() with Alloc, Lock, Panic, Threads {
+    with Threaded(atomic(2));
+    for n in [1024, 1025] { places(n) }
+}
+
+#[test]
+fn chunks_cover_a_slice() with Alloc, Lock, Panic, Threads {
+    under_each(|| { for n in 0..9 { for size in 1..=n + 1 { chunks(n, size) } } })
+}
+
+#[test]
+fn chunks_past_the_pieces() with Alloc, Lock, Panic, Threads {
+    with Threaded(atomic(3));
+    chunks(2051, 2);
+    chunks(1025, 1);
+    chunks(3000, usize::MAX)
+}
+
+#[test]
+fn owned_results_and_elements() with Alloc, Lock, Panic, Threads {
+    under_each(|| {
+        let names = map(30, |i| String::from_fmt(f"n{i}"));
+        for_each_mut(&mut names, |i, s| {
+            if i % 3 == 0 { *s = String::from_str("third") } else { s.push_fmt(&i) }
+        });
+        for s in &names, i in 0.. {
+            let want = if i % 3 == 0 {
+                String::from_str("third")
+            } else {
+                String::from_fmt(f"n{i}{i}")
+            };
+            assert(*s == want, "a name")
+        }
+    })
+}
+
+#[test]
+fn values_of_no_size() with Alloc, Lock, Panic, Threads {
+    under_each(|| {
+        let v = map(50, |_| ());
+        for_each_chunk_mut(&mut v, 7, |_, c| assert(c.len() <= 7, "a chunk's size"));
+        assert_eq(v.len(), 50)
+    })
+}
+
+// `join` tells its sides apart: the parts come in their order.
+#[test]
+fn folds_in_order() with Alloc, Lock, Panic, Threads {
+    under_each(|| {
+        for n in [0, 1, 2, 60] {
+            let all = fold(
+                n,
+                || String::new(),
+                |s, i| { if i % 7 == 0 { s.push_fmt(f"{i},") } },
+                |s, more| s.push_string(&more),
+            );
+            let want = String::new();
+            for i in 0..n { if i % 7 == 0 { want.push_fmt(f"{i},") } };
+            assert_eq(all, want)
+        }
+    })
+}
+
+// The bits of a sum that rounds.
+fn harmonic() -> u64 with Alloc portable, Lock portable, Panic, Parallel {
+    let sum = fold(1500, || 0.0, |a, i| { *a += 1.0 / (i + 1).nearest::<f64>() }, |a, b| {
+        *a += b
+    });
+    sum.to_bits()
+}
+
+#[test]
+fn float_sum_is_one_sum() with Alloc, Lock, Panic, Threads {
+    let alone = with Sequential { harmonic() };
+    assert_eq(with Idle { harmonic() }, alone);
+    assert_eq(with Threaded(atomic(2)) { harmonic() }, alone);
+    assert_eq(with Threaded(atomic(4)) { harmonic() }, alone)
+}
+
+#[test]
+fn finds_the_lowest() with Alloc, Lock, Panic, Threads {
+    under_each(|| {
+        for n in [0, 1, 5, 40] {
+            for from in 0..=n {
+                let got = find(n, |i| from <= i && i % 2 == from % 2);
+                assert_eq(got, if from < n { Some(from) } else { None })
+            }
+        }
+    })
+}
+
+fn main() with Alloc, Lock, Panic, Stdout, Threads {
+    with Threaded(atomic(3));
+    let v = map(12, |i| i * i);
+    for_each_chunk_mut(&mut v, 5, |k, c| { for x in c { *x += 1000 * k } });
+    println(f"{&v[..]:?}");
+    println(f"{fold(v.len(), || 0, |a, i| { *a += v[i] }, |a, b| { *a += b })}");
+    println(f"{find(v.len(), |i| v[i] > 1000):?}")
+}
+
+//> [0, 1, 4, 9, 16, 1025, 1036, 1049, 1064, 1081, 2100, 2121]
+//> 9506
+//> Some(5)
+//> outcome: value ()
+//> trace:
