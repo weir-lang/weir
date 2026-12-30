@@ -19,7 +19,8 @@ A program chooses one executor in `main` and installs it once. The code under it
 - `std::sync::Channel` hands values from task to task: `ch.recv()` answers `None` once it is closed, `recv_timeout(d)` waits at most `d`.
 - A handler installed around tasks is shared by them: declare it `: shared` and let it hold `&Atomic<…>` or `&Mutex<…>`, never a `mut` field.
 - `accept` waits until a connection comes. `listener.shutdown()` ends it with an error, and the server's loop with it. `stop()` cancels every task where it waits.
-- `recv` answers 0 at the end of the stream and has no time limit: a second task sleeps, then calls `socket.shutdown(Read)`.
+- `recv` answers 0 at the end of the stream. `accept`, `connect`, `recv`, `send`, `recv_exact` and `send_all` take the instant they end at last, `until: Option<Instant>`, and answer `Err(TimedOut)` there: `None` for a test or an acceptor, `Some(Instant::now().saturating_add(LIMIT))`, bound to a local before the call, for a peer that may stop. Make one for a whole request, not one for each `recv`.
+- Addresses are in `std::ip`: `SocketAddr::loopback(port)`, `SocketAddr::any(port)`, `SocketAddr::parse(text)`; `Socket::connect_host(name, port, until)` looks a name up.
 - A map whose keys a client chooses is made with secret randomness, or one client can slow it for all. Make it in `main`, before the executor, and pass it in, `let map = with OsRandom([0; 256], 0) { HashMap::new_randomized() };`: `Random` in a row beside `Net` is refused. A test passes `HashMap::new()`.
 - What the server has to say goes to `info` and `warn` with `Log` in the row; `main` installs `ToStderr(Info)`.
 - `weir run` serves a simulated network. To talk to the program from outside, build it.
@@ -76,12 +77,16 @@ use std::buf::{Buf};
 use std::error::{ErrorKind};
 use std::io::{LineReader};
 use std::log::{Discard, Info, Log, ToStderr, info};
-use std::net::{Addr, Evented, Listener, Net, Shutdown, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Evented, Listener, Net, Shutdown, Socket};
 use std::sim::{Draws, Network, net_world};
 use std::string::{String, eprintln};
 use std::task::{Join, Scope};
 use std::test::{assert_eq};
-use std::time::{Duration, sleep};
+use std::time::{Duration, Instant};
+
+// How long a client has to send a line and take its answer.
+const LIMIT: Duration = Duration::from_secs(60);
 
 // What every task of the server shares, by `&`.
 struct Server {
@@ -90,47 +95,34 @@ struct Server {
 }
 
 impl Server {
-    fn bind(addr: Addr) -> Result<Server, ErrorKind> with Net {
+    fn bind(addr: SocketAddr) -> Result<Server, ErrorKind> with Net {
         Ok(Server { listener: Listener::bind(addr, 128)?, words: atomic(0) })
     }
 
     // One task a connection. Ends once the listener is shut down and every task has ended.
     fn serve(&self) with Alloc, Log, Net {
         with Scope(open());
-        while let Ok(socket) = self.listener.accept() {
+        while let Ok(socket) = self.listener.accept(None) {
             fork(move(socket) || {
-                if let Err(e) = self.attend(&socket) { info(f"connection: {e}") }
+                if let Err(e) = self.answer(&socket) { info(f"connection: {e}") }
             })
         }
-    }
-
-    // `recv` takes no time limit: a second task ends the reading of a client that stays silent.
-    fn attend(&self, socket: &Socket) -> Result<Unit, ErrorKind> with Alloc, Net {
-        let r = Ok(());
-        with Scope(open()) {
-            fork(|| {
-                sleep(Duration::from_secs(60));
-                let _ = socket.shutdown(Read);
-            });
-            r = self.answer(socket);
-            cancel_scope()
-        };
-        r
     }
 
     // A `recv` may bring half a line or several; `LineReader` keeps what is not yet read.
     fn answer(&self, socket: &Socket) -> Result<Unit, ErrorKind> with Alloc, Net {
         let reader = LineReader::new();
         let line: Buf<u8> = Buf::new();
-        while reader.read_line(&mut line, |b| socket.recv(b))? {
+        loop {
+            let until = Some(Instant::now().saturating_add(LIMIT));
+            if !reader.read_line(&mut line, |b| socket.recv(b, until))? { return Ok(()) };
             let text = line.as_slice().trim();
             if text == b"quit" { return self.listener.shutdown() };
             let count = text.split(b' ').filter(|w| !w.is_empty()).count();
             let _ = self.words.fetch_add(u64::from(count), SeqCst);
-            socket.send_all(String::from_fmt(f"{count}\n").as_bytes())?;
+            socket.send_all(String::from_fmt(f"{count}\n").as_bytes(), until)?;
             line.clear()
         }
-        Ok(())
     }
 }
 
@@ -138,7 +130,7 @@ impl Server {
 fn main() -> ExitCode with Alloc, Panic, Reactor, Stderr, Sys, Threads {
     with ToStderr(Info);
     let served = with Evented(slots(), 2, atomic(false)) {
-        match Server::bind(Addr::loopback(7000)) {
+        match Server::bind(SocketAddr::loopback(7000)) {
             Ok(server) => {
                 server.serve();
                 Ok(())
@@ -154,14 +146,14 @@ fn main() -> ExitCode with Alloc, Panic, Reactor, Stderr, Sys, Threads {
 }
 
 // What a client that sends `text` is answered, its writing end closed after it.
-fn talk(addr: Addr, text: &[u8]) -> Buf<u8> with Alloc, Net, Panic {
-    let socket = Socket::connect(addr).expect("a connection");
-    socket.send_all(text).expect("the text sent");
+fn talk(addr: SocketAddr, text: &[u8]) -> Buf<u8> with Alloc, Net, Panic {
+    let socket = Socket::connect(addr, None).expect("a connection");
+    socket.send_all(text, None).expect("the text sent");
     socket.shutdown(Write).expect("the end sent");
     let got: Buf<u8> = Buf::new();
     let b = [0u8; 64];
     loop {
-        let n = socket.recv(&mut b).expect("an answer");
+        let n = socket.recv(&mut b, None).expect("an answer");
         if n == 0 { return got };
         got.extend_from_slice(&b[..n])
     }
@@ -175,7 +167,7 @@ fn answers_two_clients_and_quits() with Alloc, Lock, Loopback, Panic {
         let net = Network { fail: 0, short: 50, latency: 1000, cut: 0 };
         net_world(0, Draws::Seed(seed), net, || {
             with Discard;
-            let addr = Addr::loopback(7000);
+            let addr = SocketAddr::loopback(7000);
             let server = Server::bind(addr).expect("a listener");
             let (one, two) = (Join::new(), Join::new());
             with Scope(open());

@@ -1,0 +1,84 @@
+// What a network does to datagrams, as searched faults: `lose`, `twice` and `swap`. Two are sent,
+// then the receiver takes what there is. Under `Search(1)` `weir explore` meets every history of
+// one fault: 12 with none, 2 and 1 with either lost, 112 and 122 with either doubled, 21 with the
+// second put before the first; every send answers `Ok`.
+//
+// `exactly_once` is a protocol that must not care: each message is numbered and sent again until
+// its number comes back, and a number seen before is answered and not taken. Under two faults the
+// receiver takes 1, 2, 3 on every path.
+use std::ip::{SocketAddr};
+use std::net::{Net, UdpSocket};
+use std::sim::{Draws, Network, net_world};
+use std::test::{assert_eq};
+use std::time::{Duration, Instant, sleep};
+
+const HERE: SocketAddr = SocketAddr::loopback(7460);
+
+const LOSSY: Network = Network {
+    fail: 0,
+    short: 0,
+    latency: 0,
+    cut: 0,
+    lose: 1,
+    twice: 1,
+    swap: 1,
+};
+
+fn after(ns: Int) -> Option<Instant> with Net {
+    Some(Instant::now().saturating_add(Duration::from_nanos(ns)))
+}
+
+fn main() -> Int with Alloc, Loopback, Panic {
+    net_world(0, Draws::Search(1), LOSSY, || {
+        let to = UdpSocket::bind(HERE).expect("a socket");
+        let from = UdpSocket::bind(SocketAddr::loopback(0)).expect("a socket");
+        from.send_to(&[1], HERE, None).expect("sent");
+        from.send_to(&[2], HERE, None).expect("sent");
+        let got = 0;
+        let b = [0u8; 1];
+        while let Ok(d) = to.recv_from(&mut b, after(5)) {
+            assert_eq(d.len, 1);
+            got = got *% 10 +% Int::from(b[0])
+        };
+        got
+    })
+}
+
+// Takes each number once, in order, and answers every one it has.
+fn receive(s: &UdpSocket, taken: &Atomic<Int>) with Net {
+    let b = [0u8; 1];
+    let last = 0u8;
+    while let Ok(d) = s.recv_from(&mut b, None) {
+        if b[0] == last +% 1 {
+            last = b[0];
+            taken.store(taken.load(SeqCst) *% 10 +% Int::from(last), SeqCst)
+        };
+        let _ = s.send_to(&[last], d.from, None);
+    }
+}
+
+fn send(s: &UdpSocket, n: u8) with Net {
+    let b = [0u8; 1];
+    loop {
+        let _ = s.send_to(&[n], HERE, None);
+        let until = after(10);
+        while let Ok(_) = s.recv_from(&mut b, until) { if b[0] == n { return } }
+    }
+}
+
+#[test]
+fn exactly_once() with Alloc, Loopback, Panic {
+    let taken = atomic(0);
+    net_world(0, Draws::Scope(2, 4), LOSSY, || {
+        let to = UdpSocket::bind(HERE).expect("a socket");
+        spawn(move(to) || receive(&to, &taken));
+        let from = UdpSocket::bind(SocketAddr::loopback(0)).expect("a socket");
+        for n in 1..=3 { send(&from, n) };
+        sleep(Duration::from_nanos(50));
+        stop()
+    });
+    assert_eq(taken.load(SeqCst), 123)
+}
+
+//> outcome: value 12
+//> trace:

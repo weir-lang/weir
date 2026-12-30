@@ -1,0 +1,79 @@
+// What each operation of `std::net` leaves when its deadline comes, under both executors, the
+// same calls in the same order: `TimedOut`, nothing moved, and the operation good to be made
+// again. The waits take real time natively, 30 ms each.
+use std::buf::{Buf};
+use std::ip::{SocketAddr};
+use std::net::{Blocking, Evented, Listener, Net, Socket};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant};
+
+const PORT: u16 = 18671;
+
+const WAIT: Duration = Duration::from_millis(30);
+
+fn soon() -> Option<Instant> with Net {
+    Some(Instant::now().saturating_add(WAIT))
+}
+
+fn waits(l: &Listener) with Alloc, Net, Panic {
+    let addr = SocketAddr::loopback(PORT);
+    // Nobody connects. The wait is not cut short, and the next connection is not lost.
+    let start = Instant::now();
+    assert(l.accept(soon()) is Err(TimedOut), "TimedOut");
+    assert(start.elapsed() >= WAIT, "accept ended early");
+    let c = Socket::connect(addr, soon()).expect("a connection");
+    let s = l.accept(soon()).expect("the connection");
+    event("accept");
+    // Nothing comes, then something does.
+    let b = [0u8; 8];
+    assert_eq(s.recv(&mut b, soon()), Err(TimedOut));
+    c.send_all(b"abc", None).expect("sent");
+    assert_eq(s.recv(&mut b, soon()), Ok(3));
+    event("recv");
+    // An instant long past still takes what is there, and does not wait for what is not.
+    let past = Some(Instant::now().saturating_sub(Duration::HOUR));
+    c.send_all(b"de", past).expect("sent");
+    // Loopback delivers before the send returns.
+    assert_eq(s.recv(&mut b, past), Ok(2));
+    assert_eq(s.recv(&mut b, past), Err(TimedOut));
+    assert(l.accept(past) is Err(TimedOut), "TimedOut");
+    event("past");
+    // One instant bounds all of a `recv_exact`, however often a byte comes.
+    c.send_all(b"xy", None).expect("sent");
+    assert_eq(s.recv_exact(&mut b, soon()), Err(TimedOut));
+    assert_eq(&b[..2], b"xy");
+    event("recv_exact");
+    // A peer that reads nothing: the sends fill what the system holds, then one waits.
+    let block: Buf<u8> = Buf::new();
+    block.resize(65536, 0);
+    let until = soon();
+    let sent = 0;
+    loop {
+        match c.send(&block, until) {
+            Ok(n) => sent += n,
+            Err(e) => {
+                assert_eq(e, TimedOut);
+                break
+            },
+        }
+    };
+    assert_eq(c.send_all(&block, soon()), Err(TimedOut));
+    assert(sent > 0, "nothing sent");
+    event("send")
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        let l = Listener::bind(SocketAddr::loopback(PORT), 8).expect("a listener");
+        waits(&l);
+        event("evented done")
+    };
+    with Blocking(slots(), atomic(false)) {
+        let l = Listener::bind(SocketAddr::loopback(PORT), 8).expect("a listener");
+        waits(&l);
+        event("blocking done")
+    }
+}
+
+//> outcome: value ()
+//> trace: accept, recv, past, recv_exact, send, evented done, accept, recv, past, recv_exact, send, blocking done

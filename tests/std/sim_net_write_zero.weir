@@ -3,7 +3,8 @@
 // answers a send with 0, so `ZeroSend` forwards every op of `Net` to the world's but answers
 // each send so; an empty view sends nothing and is `Ok` under it all the same. One path.
 use std::error::{WriteZero};
-use std::net::{Addr, Net, Shutdown, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Shutdown, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 use std::time::{Duration};
 use std::sched::{slot_drop, slot_group, slot_group_cancel, slot_group_close, slot_group_join, slot_new, slot_park, slot_parked, slot_take_parked, task, task_in};
@@ -77,31 +78,31 @@ handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net por
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    once fn listen_errno(addr: Addr, backlog: Int) cont k {
-        let r = listen_errno(addr, backlog) on_abort {
+    once fn listen_errno(addr: &[u8], backlog: Int, flags: Int) cont k {
+        let r = listen_errno(addr, backlog, flags) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn accept_errno(l: &Fd) cont k {
-        let r = accept_errno(l) on_abort {
+    once fn accept_errno(l: &Fd, until: Int) cont k {
+        let r = accept_errno(l, until) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn connect_errno(addr: Addr) cont k {
-        let r = connect_errno(addr) on_abort {
+    once fn connect_errno(addr: &[u8], until: Int) cont k {
+        let r = connect_errno(addr, until) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k {
-        let r = recv_errno(fd, b) on_abort {
+    once fn recv_errno(fd: &Fd, b: &mut [u8], until: Int) cont k {
+        let r = recv_errno(fd, b, until) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn send_errno(_fd: &Fd, _b: &[u8]) cont k {
+    once fn send_errno(_fd: &Fd, _b: &[u8], _until: Int) cont k {
         resume k(Ok(0usize))
     }
     once fn shutdown_errno(s: &Fd, how: Shutdown) cont k {
@@ -110,14 +111,44 @@ handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net por
         };
         resume k(r)
     }
-    once fn local_addr_errno(s: &Fd, b: &mut [u8]) cont k {
-        let r = local_addr_errno(s, b) on_abort {
+    once fn addr_errno(s: &Fd, peer: Bool, b: &mut [u8]) cont k {
+        let r = addr_errno(s, peer, b) on_abort {
             cancel k;
         };
         resume k(r)
     }
-    once fn peer_addr_errno(s: &Fd, b: &mut [u8]) cont k {
-        let r = peer_addr_errno(s, b) on_abort {
+    once fn set_option_errno(s: &Fd, opt: Int, v: Int) cont k {
+        let r = set_option_errno(s, opt, v) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn option_errno(s: &Fd, opt: Int) cont k {
+        let r = option_errno(s, opt) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn bind_errno(addr: &[u8]) cont k {
+        let r = bind_errno(addr) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn send_to_errno(s: &Fd, b: &[u8], to: &[u8], until: Int) cont k {
+        let r = send_to_errno(s, b, to, until) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn recv_from_errno(s: &Fd, b: &mut [u8], from: &mut [u8], until: Int) cont k {
+        let r = recv_from_errno(s, b, from, until) on_abort {
+            cancel k;
+        };
+        resume k(r)
+    }
+    once fn resolve_errno(name: &[u8], b: &mut [u8]) cont k {
+        let r = resolve_errno(name, b) on_abort {
             cancel k;
         };
         resume k(r)
@@ -220,10 +251,10 @@ handler ZeroSend(s: Slots<Unit, once>): shared strict cross for Net with Net por
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        let Ok(_l) = Listener::bind(Addr::loopback(PORT), 8) else { return -1 };
-        let Ok(s) = Socket::connect(Addr::loopback(PORT)) else { return -2 };
-        let r = with ZeroSend(slots()) { s.send_all(b"ping") };
-        let e = with ZeroSend(slots()) { s.send_all(b"") };
+        let Ok(_l) = Listener::bind(SocketAddr::loopback(PORT), 8) else { return -1 };
+        let Ok(s) = Socket::connect(SocketAddr::loopback(PORT), None) else { return -2 };
+        let r = with ZeroSend(slots()) { s.send_all(b"ping", None) };
+        let e = with ZeroSend(slots()) { s.send_all(b"", None) };
         match (r, e) {
             (Err(WriteZero), Ok(_)) => if WriteZero.errno().is_none() { 1 } else { 2 },
             _ => 0,

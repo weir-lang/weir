@@ -1,10 +1,11 @@
 // `std::net::Addr` under `std::sim::net_world`: the simulated network is one host whose
-// addresses are loopback's. A listener bound with `Addr::any` takes the connection made to
-// `Addr::loopback` on its port and holds the port against a listener on loopback (`AddrInUse`).
+// addresses are loopback's. A listener bound with `SocketAddr::any` takes the connection made to
+// `SocketAddr::loopback` on its port and holds the port against a listener on loopback (`AddrInUse`).
 // A connection to an address no listener has, `10.0.0.1` here, is refused (`ConnectionRefused`),
 // as one to a loopback port with no listener is.
 use std::error::{ErrorKind};
-use std::net::{Addr, Net, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Net, Socket, Listener};
 use std::sim::{net_world, Network, Draws};
 
 const PORT: u16 = 18461;
@@ -12,12 +13,12 @@ const UNUSED: u16 = 18462;
 
 // Accepts one connection on `l`, which it owns, echoes one byte, then closes both.
 fn server(l: Listener) with Net portable {
-    match l.accept() {
+    match l.accept(None) {
         Ok(s) => {
             let b = [0u8; 1];
-            match s.recv(&mut b) {
+            match s.recv(&mut b, None) {
                 Ok(_) => {
-                    let _ = s.send(&b);
+                    let _ = s.send(&b, None);
                 },
                 Err(_) => event("recv failed"),
             }
@@ -27,20 +28,20 @@ fn server(l: Listener) with Net portable {
 }
 
 // The error of a connection to `addr`, `Ok` when it is made.
-fn reach(addr: Addr) -> Result<Unit, ErrorKind> with Net portable {
-    let _s = Socket::connect(addr)?;
+fn reach(addr: SocketAddr) -> Result<Unit, ErrorKind> with Net portable {
+    let _s = Socket::connect(addr, None)?;
     Ok(())
 }
 
 // Sends 7 to the server at `addr` and answers the byte that comes back, -1 without one.
-fn echo(addr: Addr) -> Int with Net portable {
-    match Socket::connect(addr) {
+fn echo(addr: SocketAddr) -> Int with Net portable {
+    match Socket::connect(addr, None) {
         Ok(s) => {
             let b = [7u8; 1];
-            match s.send(&b) {
+            match s.send(&b, None) {
                 Ok(_) => {
                     b[0] = 0;
-                    match s.recv(&mut b) {
+                    match s.recv(&mut b, None) {
                         Ok(_) => b[0].wrap::<Int>(),
                         Err(_) => -1,
                     }
@@ -54,21 +55,21 @@ fn echo(addr: Addr) -> Int with Net portable {
 
 fn main() -> Int with Alloc, Loopback, Panic {
     net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
-        match Listener::bind(Addr::any(PORT), 8) {
+        match Listener::bind(SocketAddr::any(PORT), 8) {
             Ok(l) => {
                 spawn(move(l) || server(l));
-                match Listener::bind(Addr::loopback(PORT), 8) {
+                match Listener::bind(SocketAddr::loopback(PORT), 8) {
                     Ok(_x) => (),
                     Err(AddrInUse) => event("loopback port held"),
                     Err(_) => (),
                 };
-                if let Err(ConnectionRefused) = reach(Addr::v4(10, 0, 0, 1, PORT)) {
+                if let Err(ConnectionRefused) = reach(SocketAddr::v4(10, 0, 0, 1, PORT)) {
                     event("10.0.0.1 refused")
                 };
-                if let Err(ConnectionRefused) = reach(Addr::loopback(UNUSED)) {
+                if let Err(ConnectionRefused) = reach(SocketAddr::loopback(UNUSED)) {
                     event("unused port refused")
                 };
-                echo(Addr::loopback(PORT))
+                echo(SocketAddr::loopback(PORT))
             },
             Err(e) => e.errno().unwrap_or(0),
         }

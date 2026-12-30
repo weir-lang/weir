@@ -1,0 +1,61 @@
+// Datagrams under both executors: whole, empty, cut, from several senders, over both families, and
+// none in time.
+use std::buf::{Buf};
+use std::ip::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{Blocking, Datagram, Evented, Net, UdpSocket};
+use std::test::{assert, assert_eq};
+use std::time::{Duration, Instant};
+
+const PORT: u16 = 18673;
+
+fn exchange(server: &UdpSocket, client: &UdpSocket) with Alloc, Net, Panic {
+    let (to, from) = (server.local_addr().expect("an address"), client.local_addr().expect(
+        "an address",
+    ));
+    let b = [0u8; 8];
+    client.send_to(b"ping", to, None).expect("sent");
+    client.send_to(b"", to, None).expect("sent");
+    client.send_to(b"0123456789", to, None).expect("sent");
+    client.send_to(b"last", to, None).expect("sent");
+    let got = |b: &mut [u8]| server.recv_from(b, None).expect("a datagram");
+    let d = got(&mut b);
+    assert_eq((d.from, d.len, d.cut), (from, 4, false));
+    assert_eq(&b[..d.len], b"ping");
+    let d = got(&mut b);
+    assert_eq((d.len, d.cut), (0, false));
+    // Its last two bytes are gone, and the next datagram is not touched.
+    let d = got(&mut b);
+    assert_eq((d.len, d.cut), (8, true));
+    assert_eq(&b[..], b"01234567");
+    let d = got(&mut b);
+    assert_eq(&b[..d.len], b"last");
+    server.send_to(b"pong", d.from, None).expect("sent");
+    let d = client.recv_from(&mut b, None).expect("an answer");
+    assert_eq((d.from, d.len), (to, 4));
+    let until = Some(Instant::now().saturating_add(Duration::from_millis(20)));
+    assert_eq(server.recv_from(&mut b, until).err(), Some(TimedOut))
+}
+
+fn both_families() with Alloc, Net, Panic {
+    let any = SocketAddr::loopback(0);
+    let server = UdpSocket::bind(SocketAddr::loopback(PORT)).expect("a socket");
+    exchange(&server, &UdpSocket::bind(any).expect("a socket"));
+    assert(UdpSocket::bind(SocketAddr::loopback(PORT)) is Err(AddrInUse), "AddrInUse");
+    let any = SocketAddr::new(V6(Ipv6Addr::LOCALHOST), 0);
+    let (a, b) = (UdpSocket::bind(any).expect("a socket"), UdpSocket::bind(any).expect("a socket"));
+    exchange(&a, &b)
+}
+
+fn main() with Alloc, Panic, Reactor, Sys, Threads {
+    with Evented(slots(), 2, atomic(false)) {
+        both_families();
+        event("evented done")
+    };
+    with Blocking(slots(), atomic(false)) {
+        both_families();
+        event("blocking done")
+    }
+}
+
+//> outcome: value ()
+//> trace: evented done, blocking done

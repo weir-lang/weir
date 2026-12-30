@@ -1,0 +1,90 @@
+// Deadlines in `net_world` are the world's instants: a wait ends exactly at its own, sleepers and
+// completions keep their order around it, and nothing is lost by one that ends.
+use std::ip::{SocketAddr};
+use std::net::{Listener, Net, Socket};
+use std::sim::{Draws, Network, net_world};
+use std::string::{println};
+use std::test::{assert_eq};
+use std::time::{Duration, Instant, sleep};
+
+const PORT: u16 = 18672;
+
+fn after(ns: Int) -> Option<Instant> with Net {
+    Some(Instant::now().saturating_add(Duration::from_nanos(ns)))
+}
+
+// A client that connects at 100, then sends a byte at 200, 300, 400, ….
+fn drip(bytes: Int) with Net {
+    sleep(Duration::from_nanos(100));
+    let Ok(c) = Socket::connect(SocketAddr::loopback(PORT), None) else { return };
+    for _ in 0..bytes {
+        sleep(Duration::from_nanos(100));
+        if c.send_all(b"x", None).is_err() { return }
+    };
+    sleep(Duration::from_nanos(1000))
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let l = Listener::bind(SocketAddr::loopback(PORT), 8).expect("a listener");
+        spawn(|| drip(6));
+        let b = [0u8; 8];
+        println(f"{l.accept(after(40)) is Err(TimedOut)} at {now()}");
+        // The connection comes at 100, the very instant the wait would end.
+        let s = l.accept(after(60)).expect("the connection");
+        println(f"accepted at {now()}");
+        println(f"{s.recv(&mut b, after(50)):?} at {now()}");
+        println(f"{s.recv(&mut b, None):?} at {now()}");
+        // Each byte is in time and the eight are not.
+        println(f"{s.recv_exact(&mut b, after(250)):?} at {now()}");
+        sleep(Duration::from_nanos(50));
+        println(f"{s.recv(&mut b, after(-1)):?} at {now()}");
+        println(f"{s.recv(&mut b, after(-1)):?} at {now()}");
+        stop()
+    })
+}
+
+// A completion takes `latency`: one that would come after the deadline has not come, and what it
+// carried is there for the next wait.
+#[test]
+fn a_late_completion_is_kept() with Alloc, Loopback, Panic {
+    let late = 0;
+    for seed in 0..40 {
+        late += net_world(
+            0,
+            Draws::Seed(seed),
+            Network { fail: 0, short: 0, latency: 100, cut: 0 },
+            || -> Int {
+                let l = Listener::bind(SocketAddr::loopback(PORT), 8).expect("a listener");
+                let c = Socket::connect(SocketAddr::loopback(PORT), None).expect("a connection");
+                let s = l.accept(None).expect("the connection");
+                c.send_all(b"abc", None).expect("sent");
+                let b = [0u8; 8];
+                let start = now();
+                match s.recv(&mut b, after(50)) {
+                    Ok(n) => {
+                        assert_eq((n, now() - start <= 50), (3, true));
+                        0
+                    },
+                    Err(e) => {
+                        assert_eq((e, now() - start), (TimedOut, 50));
+                        assert_eq(s.recv(&mut b, None), Ok(3));
+                        1
+                    },
+                }
+            },
+        )
+    };
+    // About half of the seeds.
+    assert_eq(10 < late < 30, true)
+}
+
+//> true at 40
+//> accepted at 100
+//> Err(TimedOut) at 150
+//> Ok(1) at 200
+//> Err(TimedOut) at 450
+//> Err(TimedOut) at 500
+//> Ok(1) at 550
+//> outcome: value ()
+//> trace:

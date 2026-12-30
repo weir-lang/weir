@@ -10,7 +10,8 @@
 // `weir run examples/echo.weir` has no arguments to read a port from, and prints the usage.
 use std::test::{assert};
 use std::env::{arg};
-use std::net::{Addr, Net, Blocking, Listener, Socket};
+use std::ip::{SocketAddr};
+use std::net::{Net, Blocking, Listener, Socket};
 use std::string::{println};
 
 // One connection: sends back what it receives until the client closes or a call fails. The
@@ -18,8 +19,8 @@ use std::string::{println};
 fn echo(s: Socket) with Net {
     let b = [0u8; 4096];
     loop {
-        let Ok(n) = s.recv(&mut b) else { break };
-        if n == 0 || s.send_all(&b[..n]).is_err() { break }
+        let Ok(n) = s.recv(&mut b, None) else { break };
+        if n == 0 || s.send_all(&b[..n], None).is_err() { break }
     }
 }
 
@@ -27,7 +28,7 @@ fn echo(s: Socket) with Net {
 // stops (`accept` then answers an error).
 fn serve(l: &Listener) with Net {
     loop {
-        let Ok(s) = l.accept() else { break };
+        let Ok(s) = l.accept(None) else { break };
         spawn(move(s) || echo(s))
     }
 }
@@ -46,7 +47,7 @@ fn main() -> ExitCode with Alloc, Env, Panic, Stderr, Stdout, Reactor, Sys, Thre
         return ExitCode::from(2)
     };
     let listened = with Blocking(slots(), atomic(false)) {
-        match Listener::bind(Addr::loopback(port), 128) {
+        match Listener::bind(SocketAddr::loopback(port), 128) {
             Ok(l) => {
                 println(f"listening on 127.0.0.1:{port}");
                 spawn(move(l) || serve(&l));
@@ -65,9 +66,11 @@ fn main() -> ExitCode with Alloc, Env, Panic, Stderr, Stdout, Reactor, Sys, Thre
 
 // Connects, sends `hello\n`, and reads it back: whether the six bytes came back.
 fn client(port: u16) -> Bool with Net {
-    let Ok(s) = Socket::connect(Addr::loopback(port)) else { return false };
+    let Ok(s) = Socket::connect(SocketAddr::loopback(port), None) else { return false };
     let b = [0u8; 6];
-    if s.send_all(b"hello\n").is_err() || s.recv_exact(&mut b).is_err() { return false };
+    if s.send_all(b"hello\n", None).is_err() || s.recv_exact(&mut b, None).is_err() {
+        return false
+    };
     &b[..] == b"hello\n"
 }
 
@@ -76,7 +79,7 @@ fn client(port: u16) -> Bool with Net {
 fn echoes_a_line() with Alloc, Panic, Reactor, Sys, Threads {
     let echoed = atomic(false);
     with Blocking(slots(), atomic(false)) {
-        if let Ok(l) = Listener::bind(Addr::loopback(7007), 8) {
+        if let Ok(l) = Listener::bind(SocketAddr::loopback(7007), 8) {
             spawn(move(l) || serve(&l));
             spawn(|| -> Unit {
                 echoed.store(client(7007), SeqCst);

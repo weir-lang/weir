@@ -1583,22 +1583,20 @@ Design decision 60 and §11.2 put `Net`, `Fs` and `Clock` effects and their exec
 ### 16.1 The effect (decision 1261)
 
 ```weir
-// std/net.weir (as implemented, abridged: comments, `Addr`'s methods and the handlers omitted)
+// std/net.weir (as implemented, abridged: comments, datagrams, options, names and the handlers omitted;
+// an address is its device record, `until` an instant of the clock, `Int::MAX` none)
 use task::{Tasks};
 use fs::{Fs};
+use ip::{SocketAddr};
+use time::{Instant};
 use error::{ErrorKind, kinded};
 
-pub struct Addr: copy {
-    pub ip: u32,
-    pub port: u16,
-}
-
 pub effect Net : Tasks + Fs default portable migrates cross {
-    once fn listen_errno(addr: Addr, backlog: Int) -> Result<Fd, Int>;
-    once fn accept_errno(l: &Fd) -> Result<Fd, Int>;
-    once fn connect_errno(addr: Addr) -> Result<Fd, Int>;
-    once fn recv_errno(fd: &Fd, b: &mut [u8]) -> Result<usize, Int>;
-    once fn send_errno(fd: &Fd, b: &[u8]) -> Result<usize, Int>;
+    once fn listen_errno(addr: &[u8], backlog: Int, flags: Int) -> Result<Fd, Int>;
+    once fn accept_errno(l: &Fd, until: Int) -> Result<Fd, Int>;
+    once fn connect_errno(addr: &[u8], until: Int) -> Result<Fd, Int>;
+    once fn recv_errno(fd: &Fd, b: &mut [u8], until: Int) -> Result<usize, Int>;
+    once fn send_errno(fd: &Fd, b: &[u8], until: Int) -> Result<usize, Int>;
 }
 
 // A listener and a connection, each owning its descriptor and closing it when dropped
@@ -1619,9 +1617,10 @@ pub struct Socket {
 // One method over each op, the errno made a kind (§11.13); `Listener::bind`, `Listener::accept`,
 // `Socket::connect` and `Socket::send` likewise.
 impl Socket {
-    pub fn recv(&self, b: &mut [u8]) -> Result<usize, ErrorKind> with
+    pub fn recv(&self, b: &mut [u8], until: Option<Instant>) -> Result<usize, ErrorKind> with
         Net ensures Ok(n) => n <= b.len {
-        kinded_count(recv_errno(&self.fd, b), b.len())
+        let r = recv_errno(&self.fd, b, instant(until));
+        kinded_count(r, b.len())
     }
 }
 ```

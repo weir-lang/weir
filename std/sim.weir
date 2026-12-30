@@ -9,15 +9,16 @@ use time::{Clock, Duration, WallClock};
 use calendar::{Timestamp};
 use rand::{Random, Draw};
 use task::{Tasks};
-use net::{Net, Addr, Shutdown};
+use net::{Net, Shutdown};
+use ip::{IpAddr, SocketAddr};
 use fs::{Fs, Dir};
 use memfs::{MemTree, MemFs, root};
 use error::{ErrorKind, InputOutputError, AlreadyExists, DirectoryNotEmpty};
 use buf::{Buf};
 // `clear`'s `Dir::names` needs `std::scan`, which `std::fs` loads only for a program naming it.
 use scan::{};
-use device::{disk_lose, disk_settle, disk_unsynced, op_accept, op_close, op_connect, op_fstat, op_list, op_listen, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_write_at};
-use sched::{slot_bytes_at, slot_cancel_all, slot_done, slot_drop, slot_enabled, slot_fail_at, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_kill, slot_killed, slot_label, slot_label_at, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_reap_at, slot_short_at, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
+use device::{disk_lose, disk_settle, disk_unsynced, op_accept, op_bind, op_close, op_connect, op_fstat, op_get_option, op_list, op_listen, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_recv_from, op_removeat, op_renameat, op_resolve, op_send, op_send_to, op_set_option, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_write_at};
+use sched::{slot_bytes_at, slot_cancel_all, slot_done, slot_drop, slot_enabled, slot_end_at, slot_fail_at, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_kill, slot_killed, slot_label, slot_label_at, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_reap_at, slot_short_at, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_timed, slot_until_at, slot_wake, task, task_in};
 
 /// A clock stopped at `t` that runs no tasks: `sleep` moves it forward and returns at once.
 /// Install it as `with SimClock(0) { … }`.
@@ -364,6 +365,10 @@ fn severs(cut: Int, own: Int, far: Int) -> Bool {
     (own == cut && far > 0 && far != cut) || (far == cut && own > 0 && own != cut)
 }
 
+// What `slot_bytes_at` answers of an `op_send_to`, whose datagram `slot_short_at` loses (0),
+// delivers twice (1) or puts before those that wait (2).
+const DATAGRAM: Int = -2;
+
 // Puts each preempted task of `behind` back among those due at time `t`, oldest first, once
 // nothing else is due at `t` (no task, and no completion when `busy`), so it runs after every
 // other task, and every completion, that could come at that time.
@@ -679,11 +684,46 @@ pub fn world<T: drops {Alloc}>(
 /// `send` delivers the first bytes of its buffer, a short `recv` takes the first of those waiting.
 /// The `EIO` of a failed `sync` comes at its completion, so the tasks that run while it is in
 /// flight see the writes it was to make durable, as on a machine whose disk failed under it.
+///
+/// Of a hundred datagrams ([`std::net::UdpSocket`]), `lose` never arrive, `twice` arrive twice
+/// and `swap` are put before those that wait to be received already; `fail` is not about them,
+/// and `cut` loses each one sent across the cut link. The sender hears `Ok` of them all, as from a
+/// real network.
+///
+/// `hosts` are the names [`std::net::resolve`] knows beside `localhost`, as `/etc/hosts` writes
+/// them, an address and its names to a line: `hosts: "127.0.0.2 db\n127.0.0.3 db cache"`. Of a
+/// hundred lookups of one of them `fail` find no server to ask (`WouldBlock`).
 pub struct Network: copy {
     pub fail: Int,
     pub short: Int,
     pub latency: Int,
     pub cut: Int,
+    pub lose: Int = 0,
+    pub twice: Int = 0,
+    pub swap: Int = 0,
+    pub hosts: Str = "",
+}
+
+// The records of `name`'s addresses in `hosts`, written into `b`: how many, 34 (`ERANGE`) when
+// they do not fit, `None` for a name that is not there.
+fn listed(hosts: Str, name: &[u8], b: &mut [u8]) -> Option<Result<usize, Int>> {
+    let n = 0usize;
+    for line in hosts.as_bytes().lines() {
+        let words = line.split_ascii_whitespace();
+        let Some(ip) = IpAddr::parse(words.next() ?? continue) else { continue };
+        let found = false;
+        while let Some(w) = words.next() { if w == name { found = true } };
+        if found {
+            let r = SocketAddr::new(ip, 0).to_record();
+            for i in 0usize..24 {
+                let j = n *% 24 +% i;
+                if j >= b.len() { return Some(Err(34)) };
+                b[j] = r[i]
+            };
+            n +%= 1
+        }
+    };
+    if n == 0 { None } else { Some(Ok(n)) }
 }
 
 /// [`std::net::Net`] for a simulated network of nodes (systems.md §21.12): the ops of `Net`, and
@@ -847,44 +887,44 @@ handler NetWorld(
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    once fn listen_errno(addr: Addr, backlog: Int) cont k {
+    once fn listen_errno(addr: &[u8], backlog: Int, flags: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_listen(addr.ip, addr.port, backlog))
+            slot_submit(self.s, w, k, op_listen(addr, backlog, flags))
         }
     }
-    once fn accept_errno(l: &Fd) cont k {
+    once fn accept_errno(l: &Fd, until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_accept(l))
+            slot_submit(self.s, w, k, op_accept(l, until))
         }
     }
-    once fn connect_errno(addr: Addr) cont k {
+    once fn connect_errno(addr: &[u8], until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_connect(addr.ip, addr.port))
+            slot_submit(self.s, w, k, op_connect(addr, until))
         }
     }
-    once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k {
+    once fn recv_errno(fd: &Fd, b: &mut [u8], until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_recv(fd, b))
+            slot_submit(self.s, w, k, op_recv(fd, b, until))
         }
     }
-    once fn send_errno(fd: &Fd, b: &[u8]) cont k {
+    once fn send_errno(fd: &Fd, b: &[u8], until: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_send(fd, b))
+            slot_submit(self.s, w, k, op_send(fd, b, until))
         }
     }
     once fn shutdown_errno(s: &Fd, how: Shutdown) cont k {
@@ -895,20 +935,67 @@ handler NetWorld(
             slot_submit(self.s, w, k, op_shutdown(s, how.how()))
         }
     }
-    once fn local_addr_errno(s: &Fd, b: &mut [u8]) cont k {
+    once fn addr_errno(s: &Fd, peer: Bool, b: &mut [u8]) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_sockname(s, 0, b))
+            slot_submit(self.s, w, k, op_sockname(s, if peer { 1 } else { 0 }, b))
         }
     }
-    once fn peer_addr_errno(s: &Fd, b: &mut [u8]) cont k {
+    once fn set_option_errno(s: &Fd, opt: Int, v: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_sockname(s, 1, b))
+            slot_submit(self.s, w, k, op_set_option(s, opt, v))
+        }
+    }
+    once fn option_errno(s: &Fd, opt: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_get_option(s, opt))
+        }
+    }
+    once fn bind_errno(addr: &[u8]) cont k {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_bind(addr, 0))
+        }
+    }
+    once fn send_to_errno(s: &Fd, b: &[u8], to: &[u8], until: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_send_to(s, b, to, until))
+        }
+    }
+    once fn recv_from_errno(s: &Fd, b: &mut [u8], from: &mut [u8], until: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_recv_from(s, b, from, until))
+        }
+    }
+    // The world's own names first, one in `net.fail` lookups of a hundred with no answer.
+    once fn resolve_errno(name: &[u8], b: &mut [u8]) cont k {
+        if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            match listed(self.net.hosts, name, b) {
+                Some(r) => resume k(if Draw.fault(self.net.fail) { Err(11) } else { r }),
+                None => {
+                    let w = slot_new(self.s);
+                    slot_submit(self.s, w, k, op_resolve(name, b));
+                    ()
+                },
+            }
         }
     }
     once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
@@ -1165,20 +1252,41 @@ handler NetWorld(
                 let i = 0;
                 m = 0;
                 while i < all {
-                    if !severs(
-                        cut,
-                        slot_label_at(self.s, i, false),
-                        slot_label_at(self.s, i, true),
-                    ) {
+                    if slot_bytes_at(self.s, i) == DATAGRAM
+                        || !severs(
+                            cut,
+                            slot_label_at(self.s, i, false),
+                            slot_label_at(self.s, i, true),
+                        )
+                    {
                         m +%= 1
                     };
                     i +%= 1
                 }
             };
             if m == 0 { next = -1 } else if next < 0 { next = t +% Draw.delay(self.net.latency) };
-            release(&mut q, &mut behind, t, m > 0 && next <= t);
+            // The wait with the first deadline, enabled or not (a completion takes time, and a cut
+            // stalls it): when it ends, never before now.
+            let late = -1;
+            let end = Int::MAX;
+            let timed = slot_timed(self.s);
+            let i = 0;
+            while i < timed {
+                let u = slot_until_at(self.s, i);
+                if u < end {
+                    late = i;
+                    end = u
+                };
+                i +%= 1
+            };
+            if end < t { end = t };
+            release(&mut q, &mut behind, t, m > 0 && next <= t || late >= 0 && end <= t);
             let d = due(&q);
-            if cut > 0 && (d.n == 0 || healed <= d.at) && (m == 0 || healed <= next) {
+            if cut > 0
+                && (d.n == 0 || healed <= d.at)
+                && (m == 0 || healed <= next)
+                && healed <= end
+            {
                 // The cut heals before anything else is due: time passes to it, and each op it
                 // stalled fails, as both ends of a connection reset: one a round, oldest first,
                 // so that a round readies one completion, which its end hands out (`slot_take`
@@ -1193,11 +1301,13 @@ handler NetWorld(
                 let i = 0;
                 let failed = false;
                 while !failed && i < all {
-                    if severs(
-                        cut,
-                        slot_label_at(self.s, i, false),
-                        slot_label_at(self.s, i, true),
-                    ) {
+                    if slot_bytes_at(self.s, i) != DATAGRAM
+                        && severs(
+                            cut,
+                            slot_label_at(self.s, i, false),
+                            slot_label_at(self.s, i, true),
+                        )
+                    {
                         let _ = slot_fail_at(self.s, i, 104);
                         failed = true
                     };
@@ -1208,7 +1318,7 @@ handler NetWorld(
                     cut = 0;
                     stalled = -1
                 }
-            } else if d.n > 0 && (m == 0 || d.at <= next) {
+            } else if d.n > 0 && (m == 0 || d.at <= next) && d.at <= end {
                 // A sleeper is due no later than the next completion: time passes to its
                 // deadline and one of the tasks due then runs, the seed's pick.
                 if let Some(e) = take(&mut q, Draw.pick(d.n)) {
@@ -1220,6 +1330,17 @@ handler NetWorld(
                     self.others.store(d.n -% 1 +% n +% behind.len().wrap::<Int>(), SeqCst);
                     let _b = slot_wake(self.s, e.w);
                 }
+            } else if late >= 0 && (m == 0 || end < next) {
+                // A wait meets its deadline before anything else is due: time passes to it, and
+                // the wait ends with nothing moved. What the next completion's time was drawn for
+                // is still to come.
+                if end > t {
+                    yields = 0;
+                    self.now.store(end, SeqCst)
+                };
+                self.others.store(m +% behind.len().wrap::<Int>(), SeqCst);
+                let _b = slot_end_at(self.s, late, 110);
+                ()
             } else if m > 0 {
                 // The next completion is due: time passes to it, an enabled op completes, the
                 // seed's pick, failed or short as the seed says, and the task it readies runs at
@@ -1235,11 +1356,13 @@ handler NetWorld(
                     let i = 0;
                     let seen = 0;
                     while i < all {
-                        if !severs(
-                            cut,
-                            slot_label_at(self.s, i, false),
-                            slot_label_at(self.s, i, true),
-                        ) {
+                        if slot_bytes_at(self.s, i) == DATAGRAM
+                            || !severs(
+                                cut,
+                                slot_label_at(self.s, i, false),
+                                slot_label_at(self.s, i, true),
+                            )
+                        {
                             if seen == j { r = i };
                             seen +%= 1
                         };
@@ -1253,7 +1376,20 @@ handler NetWorld(
                 // the link instead when `net.cut` says so and no cut holds: the op's process is
                 // isolated until `healed`, and the op stalls with the others across the cut.
                 let full = slot_bytes_at(self.s, r);
-                let _b = if full >= 0 && Draw.fault(self.net.fail) {
+                let _b = if full == DATAGRAM {
+                    // A datagram sent across a cut is lost, where a connection's op stalls.
+                    let own = slot_label_at(self.s, r, false);
+                    let far = slot_label_at(self.s, r, true);
+                    if cut > 0 && severs(cut, own, far) || Draw.fault(self.net.lose) {
+                        slot_short_at(self.s, r, 0)
+                    } else if Draw.fault(self.net.twice) {
+                        slot_short_at(self.s, r, 1)
+                    } else if Draw.fault(self.net.swap) {
+                        slot_short_at(self.s, r, 2)
+                    } else {
+                        slot_reap_at(self.s, r)
+                    }
+                } else if full >= 0 && Draw.fault(self.net.fail) {
                     let own = slot_label_at(self.s, r, false);
                     let far = slot_label_at(self.s, r, true);
                     if self.net.cut > 0 && cut == 0 && own > 0 && far > 0 && own != far {

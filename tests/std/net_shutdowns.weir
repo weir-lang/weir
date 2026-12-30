@@ -10,12 +10,13 @@
 //   `ConnectionRefused`, its port is free to a new listener, its own address still answers, and
 //   a second shutdown is `NotConnected`.
 use std::error::{ErrorKind};
-use std::net::{Addr, Blocking, Evented, Net, Shutdown, Socket, Listener};
+use std::ip::{SocketAddr};
+use std::net::{Blocking, Evented, Net, Shutdown, Socket, Listener};
 
 // A connection to the listener `l` and its accepted end, or `None`.
 fn pair(l: &Listener, port: u16) -> Option<(Socket, Socket)> with Net {
-    let Ok(c) = Socket::connect(Addr::loopback(port)) else { return None };
-    let Ok(a) = l.accept() else { return None };
+    let Ok(c) = Socket::connect(SocketAddr::loopback(port), None) else { return None };
+    let Ok(a) = l.accept(None) else { return None };
     Some((c, a))
 }
 
@@ -30,22 +31,22 @@ fn failed(r: Result<Socket, ErrorKind>) -> Option<ErrorKind> with Net {
 // Receives into an 8-byte buffer: the count, or the error.
 fn take(s: &Socket) -> Result<usize, ErrorKind> with Net {
     let b = [0u8; 8];
-    s.recv(&mut b)
+    s.recv(&mut b, None)
 }
 
 // Each pair is dropped, so closed, at the end of its block.
 fn connections(l: &Listener, port: u16) with Net {
     {
         let Some((c, a)) = pair(l, port) else { return event("no first pair") };
-        if c.shutdown(Shutdown::Read).is_ok() && a.send_all(b"late").is_ok() {
+        if c.shutdown(Shutdown::Read).is_ok() && a.send_all(b"late", None).is_ok() {
             if take(&c) == Ok(4) && take(&c) == Ok(0) { event("read shutdown keeps later bytes") }
         }
     };
     {
         let Some((c, a)) = pair(l, port) else { return event("no second pair") };
-        if c.shutdown(Shutdown::Both).is_ok() && a.send(b"x") == Ok(1) {
+        if c.shutdown(Shutdown::Both).is_ok() && a.send(b"x", None) == Ok(1) {
             if take(&c) == Err(ConnectionReset) && take(&c) == Ok(0) { event("reset once") };
-            if a.send(b"y") == Err(BrokenPipe) { event("then a broken pipe") };
+            if a.send(b"y", None) == Err(BrokenPipe) { event("then a broken pipe") };
             let mine = c.local_addr();
             let peer = c.peer_addr();
             if peer == Err(NotConnected) && c.shutdown(Shutdown::Write) == Err(NotConnected) {
@@ -63,20 +64,24 @@ fn connections(l: &Listener, port: u16) with Net {
 
 fn listener(l: &Listener, port: u16) with Net {
     if l.shutdown().is_ok() {
-        if failed(l.accept()) == Some(InvalidInput) { event("a stopped listener accepts nothing") };
-        if failed(Socket::connect(Addr::loopback(port))) == Some(ConnectionRefused) {
+        if failed(l.accept(None)) == Some(InvalidInput) {
+            event("a stopped listener accepts nothing")
+        };
+        if failed(Socket::connect(SocketAddr::loopback(port), None)) == Some(ConnectionRefused) {
             event("and refuses")
         };
         if l.local_addr().is_ok() && l.shutdown() == Err(NotConnected) {
             event("its address stays, a second shutdown does not")
         };
-        if let Ok(_again) = Listener::bind(Addr::loopback(port), 8) { event("its port is free") }
+        if let Ok(_again) = Listener::bind(SocketAddr::loopback(port), 8) {
+            event("its port is free")
+        }
     }
 }
 
 // The listener closes however the task ends.
 fn start() with Net {
-    let Ok(l) = Listener::bind(Addr::loopback(0), 8) else { return event("listen failed") };
+    let Ok(l) = Listener::bind(SocketAddr::loopback(0), 8) else { return event("listen failed") };
     let Ok(a) = l.local_addr() else { return event("no local address") };
     connections(&l, a.port);
     listener(&l, a.port)
