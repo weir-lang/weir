@@ -43,16 +43,17 @@ fn take_until_passes_one_end() with Alloc, Panic {
     }
 }
 
-#[test]
-fn sub_bounds_its_reads() with Alloc, Panic {
-    for p in 0..=TEXT.len() {
-        for n in 0..TEXT.len() + 2 {
-            let c = at(p);
+fn sub_bounds(text: &[u8]) with Alloc, Panic {
+    for p in 0..=text.len() {
+        for n in 0..text.len() + 2 {
+            let c = Cursor::new(text);
+            c.take(p).expect("a position inside");
             match c.sub(n) {
-                Some(s) => {
-                    assert(p + n <= TEXT.len(), "a record past the input");
+                Some((bytes, s)) => {
+                    assert(p + n <= text.len(), "a record past the input");
+                    assert_eq(bytes, &text[p..p + n]);
                     assert_eq(c.position(), p + n);
-                    assert_eq(s.rest(), &TEXT[p..p + n]);
+                    assert_eq(s.rest(), &text[p..p + n]);
                     // Its places are the whole input's, and it ends where the record does.
                     assert_eq(s.position(), p);
                     assert(s.take(n + 1).is_none(), "a read past the record");
@@ -60,13 +61,18 @@ fn sub_bounds_its_reads() with Alloc, Panic {
                     assert_eq(s.position(), p + n)
                 },
                 None => {
-                    assert(p + n > TEXT.len(), "a record inside refused");
+                    assert(p + n > text.len(), "a record inside refused");
                     assert_eq(c.position(), p)
                 },
             }
         }
     };
-    assert(at(3).sub(usize::MAX).is_none(), "a length that wraps")
+    assert(Cursor::new(text).sub(usize::MAX).is_none(), "a length that wraps")
+}
+
+#[test]
+fn sub_bounds_its_reads() with Alloc, Panic {
+    sub_bounds(TEXT)
 }
 
 // A length inside a record that says more than the record holds is `Short`, though the input goes
@@ -78,7 +84,7 @@ fn a_nested_length_stays_in_its_record() with Alloc, Panic {
     b.extend_from_slice(b"\x05hi after");
     let c = Cursor::new(&b[..]);
     let n = c.get_varint().expect("a length");
-    let s = c.sub(n.wrap::<usize>()).expect("a record");
+    let (_, s) = c.sub(n.wrap::<usize>()).expect("a record");
     assert_eq(s.get_bytes(), Err(Short));
     assert_eq(c.get_u8(), Some(b' '));
     assert_eq(s.get_u8(), Some(5));
