@@ -1,0 +1,156 @@
+// `std::percent` without a `Buf`, and in pieces: over every text of up to three bytes of a
+// small alphabet, well-formed or not, and longer ones, `decode_slice`, `decode_in_place` and a `Decoder` fed the text cut
+// at every place answer what `decode` answers, bytes and error; a slice too short is refused with
+// the length that would do.
+use std::buf::{Buf};
+use std::percent::{AsciiSet, BufferTooShort, DecodeError, FORM, NOTHING, PATH_SEGMENT};
+use std::test::{assert, assert_eq};
+
+const BYTES: &[u8] = b"%4fg+";
+
+fn whole(s: AsciiSet, t: &[u8]) -> Result<Buf<u8>, DecodeError> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    s.decode(t, &mut out)?;
+    Ok(out)
+}
+
+// `t` in the pieces before `lo`, between it and `hi`, and after.
+fn pieces(s: AsciiSet, t: &[u8], lo: usize, hi: usize) -> Result<Buf<u8>, DecodeError> with
+    Alloc,
+    Panic,
+{
+    let out: Buf<u8> = Buf::new();
+    let d = s.decoder();
+    d.update(&t[..lo], &mut out)?;
+    d.update(&t[lo..hi], &mut out)?;
+    d.update(&t[hi..], &mut out)?;
+    d.finish()?;
+    Ok(out)
+}
+
+fn slices(s: AsciiSet, t: &[u8], cut: usize) -> Result<Buf<u8>, DecodeError> with Alloc, Panic {
+    let room = [0u8; 8];
+    let d = s.decoder();
+    let n = d.update_slice(&t[..cut], &mut room)?;
+    let m = d.update_slice(&t[cut..], &mut room[n..])?;
+    d.finish()?;
+    Ok(Buf::from_slice(&room[..n + m]))
+}
+
+fn check(s: AsciiSet, t: &[u8]) with Alloc, Panic {
+    let want = whole(s, t);
+    let room = [0u8; 8];
+    let r = s.decode_slice(t, &mut room);
+    let b = Buf::from_slice(t);
+    let q = s.decode_in_place(b.as_bytes_mut());
+    match &want {
+        Ok(w) => {
+            assert_eq(r, Ok(w.len()));
+            assert_eq(&room[..w.len()], &w[..]);
+            assert_eq(q, Ok(w.len()));
+            assert_eq(&b[..w.len()], &w[..]);
+            if 0 < w.len() {
+                let short = &mut room[..w.len() - 1];
+                assert_eq(s.decode_slice(t, short), Err(BufferTooShort(w.len())))
+            }
+        },
+        Err(e) => {
+            assert_eq(r, Err(*e));
+            assert_eq(q, Err(*e));
+            assert_eq(&b[..], t)
+        },
+    };
+    for hi in 0..=t.len() {
+        assert(slices(s, t, hi) == want, "two pieces into a slice");
+        for lo in 0..=hi { assert(pieces(s, t, lo, hi) == want, "three pieces") }
+    }
+}
+
+// Every text of `n` bytes of `BYTES` whose first is `BYTES[first]`.
+fn all(n: usize, first: usize) with Alloc, Panic {
+    let t = [0u8; 3];
+    t[0] = BYTES[first];
+    let count = 1usize;
+    for _ in 1..n { count *= BYTES.len() };
+    for k in 0..count {
+        let q = k;
+        for i in 1..n {
+            t[i] = BYTES[q % BYTES.len()];
+            q /= BYTES.len()
+        };
+        check(FORM, &t[..n])
+    }
+}
+
+#[test]
+fn short_texts() with Alloc, Panic {
+    check(FORM, b"");
+    for n in 1..3usize { for f in 0..BYTES.len() { all(n, f) } }
+}
+
+#[test]
+fn three_bytes_after_a_percent() with Alloc, Panic {
+    all(3, 0)
+}
+
+#[test]
+fn three_bytes_after_another() with Alloc, Panic {
+    all(3, 1)
+}
+
+#[test]
+fn an_escape_among_others() with Alloc, Panic {
+    for t in [
+        &b"%41%"[..],
+        b"%4%1",
+        b"%%41",
+        b"f%41",
+        b"%41f%f4",
+        b"%f4%4",
+        b"%f4%4g",
+        b"%ff+%4f",
+    ] { check(FORM, t) }
+}
+
+#[test]
+fn a_plus_is_a_space_in_a_form_alone() with Alloc, Panic {
+    for t in [&b"+%2b+"[..], b"a+", b"+%"] {
+        check(PATH_SEGMENT, t);
+        check(FORM, t)
+    };
+    assert_eq(whole(PATH_SEGMENT, b"+%2b"), Ok(Buf::from_slice(b"++")));
+    assert_eq(whole(FORM, b"+%2b"), Ok(Buf::from_slice(b" +")))
+}
+
+// A decoder refused a piece takes the right one after it.
+#[test]
+fn a_refused_piece_is_not_taken() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let d = FORM.decoder();
+    assert_eq(d.update(b"x%4", &mut out), Ok(()));
+    assert(d.update(b"zz", &mut out).is_err(), "a bad digit");
+    assert_eq(d.update_slice(b"1yz", &mut []), Err(BufferTooShort(3)));
+    assert_eq(d.update(b"1yz", &mut out), Ok(()));
+    assert_eq(d.finish(), Ok(()));
+    assert_eq(&out[..], b"xAyz")
+}
+
+#[test]
+fn encoding_into_a_slice() with Alloc, Panic {
+    let t = b"a b%\xff/";
+    for s in [NOTHING, PATH_SEGMENT, FORM] {
+        let want: Buf<u8> = Buf::new();
+        s.encode(t, &mut want);
+        let room = [7u8; 32];
+        for n in 0..room.len() {
+            let r = s.encode_slice(t, &mut room[..n]);
+            if n < want.len() {
+                assert_eq(r, None);
+                assert_eq(room[0], 7)
+            } else {
+                assert_eq(r, Some(want.len()));
+                assert_eq(&room[..want.len()], &want[..])
+            }
+        }
+    }
+}
