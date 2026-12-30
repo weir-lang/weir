@@ -94,6 +94,10 @@ struct Access: forget copy {
     past: Option<TyId>,
     // The backing of an owner drawn from there, by whose clauses it is written.
     drawn: Option<InstId>,
+    // What the code has that leads there, where `by` names another.
+    of: Option<LocalId>,
+    // The storage of the mutex under whose lock alone the code gets there (clause 21).
+    under: Option<Node>,
 }
 
 // What running a unit writes that its callers have.
@@ -1003,6 +1007,31 @@ fn is_inside(cx: &Cx, n: Node, depth: u32) -> Bool with Panic {
         },
         _ => false,
     }
+}
+
+// Whether each borrow that a value of type `t` holds lies in a mutex, and it has one.
+fn locks_all(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let (left, met, any): (Buf<TyId>, Buf<TyId>, Bool) = (Buf::from_slice(&[t]), Buf::new(), false);
+    while let Some(t) = left.pop() {
+        if met.contains(&t) { continue };
+        met.push(t);
+        if MOST < met.len() { return false };
+        match cx.ty(t) {
+            Ty::Mutex(_) => any = true,
+            _ if !cx.borrows(t) => (),
+            Ty::Boxed(_, u) | Ty::Array(_, u) => left.push(u),
+            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
+            _ => return false,
+        }
+    };
+    any
+}
+
+// Whether local `l` lends nothing but under a lock: a borrow of what `locks_all`.
+pub fn lends_locked(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
+    let t = cx.local_of(l).ty;
+    while let Ty::Borrow(Mutability::Shared, u) = cx.ty(t) { t = u };
+    locks_all(cx, t)
 }
 
 // Whether code that has the borrow `o` may write there by it.
@@ -1941,11 +1970,76 @@ impl Walk {
         } else {
             r.line
         };
+        self.gated(cx, row, &mut out[from..]);
         for a in &mut out[from..] {
             a.row = row;
             if a.at == NOWHERE { a.at = line };
             if let (Some(l), Doing::Via(_)) = (by, a.by) { a.by = Doing::Via(l) }
         }
+    }
+
+    // Says of each of `as_`, of row `row`, under which lock the local it goes by gets there.
+    fn gated(&self, cx: &mut Cx, row: usize, as_: &mut [Access]) with Alloc, Panic {
+        if !self.tasked { return };
+        for a in as_ {
+            if a.node is Node::Region(_) { continue };
+            let l = a.of ?? match a.by {
+                Doing::Names(l) | Doing::Via(l) => l,
+                _ => a.via ?? continue,
+            };
+            if origin::is_local(l) && l.0 < PASSED { a.under = self.gate(cx, row, l, a.node) }
+        }
+    }
+
+    // The mutex under whose lock alone the code of row `row` gets to `n` by local `l`: none where some way
+    // there is past no lock, past others, or not known.
+    fn gate(&self, cx: &mut Cx, row: usize, l: LocalId, n: Node) -> Option<Node> with Alloc, Panic {
+        let work: Buf<(Node, Option<Node>)> = Buf::new();
+        work.push((Node::Local(l), None));
+        let seen: Buf<(Node, Option<Node>)> = Buf::new();
+        let found: Option<Node> = None;
+        while let Some((x, by)) = work.pop() {
+            if seen.iter().any(|s| s.0 == x && s.1 == by) { continue };
+            if MOST < seen.len() { return None };
+            seen.push((x, by));
+            if x == n {
+                if by.is_none() || found.is_some() && found != by { return None };
+                found = by
+            };
+            let next = self.passes(cx, row, x, by);
+            for &o in &self.s.of(x) {
+                if o.node == x || o.node is Node::Region(_) { continue };
+                // One that lies past what `x` borrows is a way of its own, where no other says so.
+                if !o.own && next.is_none() && o.node == n { return None };
+                if !o.own { continue };
+                // Behind a parameter that lends nothing but by a lock, the mutex and its payload are one.
+                let to = if let Node::Behind(p) = o.node && next.is_none() && lends_locked(cx, p) {
+                    Some(o.node)
+                } else {
+                    next
+                };
+                work.push((o.node, to))
+            }
+        };
+        found
+    }
+
+    // Under which lock the code of row `row` gets at what `x` holds, where it has `x` under `by`.
+    fn passes(&self, cx: &mut Cx, row: usize, x: Node, by: Option<Node>) -> Option<Node> with
+        Alloc,
+        Panic,
+    {
+        let Node::Local(l) = x else { return by };
+        // What a lock lends its callback, whose own code alone is known to run under it: a closure there may
+        // be a task that outlasts it.
+        if let Some(m) = cx.here.trace.lock_of(l) {
+            if cx.local_of(l).depth != depth(&cx.here.trace.ranges(), row) { return None };
+            let of = self.s.of(Node::Val(m.mutex));
+            of.retain(|o| o.own);
+            let first = of[..].get(0).copied() ?? return None;
+            return if of.iter().all(|o| o.node == first.node) { Some(first.node) } else { None }
+        };
+        if locks_all(cx, cx.local_of(l).ty) { Some(x) } else { by }
     }
 
     // What brings the owners that row `row` has draw storage or give some back, by itself or by the code it
@@ -2045,6 +2139,7 @@ impl Walk {
             }
         };
         self.names(cx, l, out);
+        self.gated(cx, row, &mut out[from..]);
         for a in &mut out[from..] {
             a.row = row;
             a.at = if at == NOWHERE { r.line } else { at }
@@ -2500,7 +2595,13 @@ impl Walk {
             if !holds_mut(cx, t) { return };
             self.s.of(Node::Val(v))
         };
-        self.led(cx, to, true, cx.here.trace.val(v).1, out)
+        let from = out.len();
+        self.led(cx, to, true, cx.here.trace.val(v).1, out);
+        // It has what lends it that, whichever local the `&mut` is of.
+        if !self.tasked { return };
+        let p = origin::lent_place(&cx.here.trace, v) ?? return;
+        if !origin::is_local(p.root) || PASSED <= p.root.0 { return };
+        for a in &mut out[from..] { a.of = Some(p.root) }
     }
 
     // Adds a write of all that the payloads lead to of the mutexes that `n`, of values of types `ts`, does:
@@ -3939,6 +4040,8 @@ fn access(node: Node, first: Option<Name>, write: Bool, by: Doing) -> Access {
         root: None,
         past: None,
         drawn: None,
+        of: None,
+        under: None,
     }
 }
 
@@ -4048,7 +4151,7 @@ fn stays(cx: &mut Cx, f: &Follow, tasks: &Buf<Task>, does: &Buf<Access>) with Al
 // Whether a task writes what it captured, but through a borrow that it alone has: it is wrong by
 // itself, whatever runs beside it (clause 14).
 fn is_own(a: Access) -> Bool {
-    a.write && a.via.is_none()
+    a.write && a.via.is_none() && a.under.is_none()
 }
 
 // Reports each task that reads the state of the handler whose code hands it over, which that code holds and
@@ -4343,7 +4446,9 @@ fn is_met(cx: &Cx, a: Access, b: Access, on: &Task) -> Bool with Alloc, Panic {
         false
     };
     let alone = is_own(b) && on.body.0 != on.body.1;
-    same && !alone && !apart
+    // Two that get there under one lock alone are apart there.
+    let locked = a.under.is_some() && a.under == b.under;
+    same && !alone && !apart && !locked
 }
 
 // The tasks that may run as each node of the unit's graph starts.
