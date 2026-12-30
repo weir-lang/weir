@@ -3636,6 +3636,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-spawn-task-reads-what-a-mutex-came-to-hold** ❌ R-Spawn: a task reads past a borrow that the code stored in a mutex, and the code writes there (decision 16993)
 
+**R-unused-cap-beside-anothers-glue** ❌ R-UnusedCap: the `Free` of a function that destroys a value whose glue takes a `Tick` alone is unused, whatever the glue of another type takes (R-UnusedCap clause 2, decision 17144; found by the fuzzer)
+
 **A-with-tail-returns-queue** ✅ `handler T for P { tail a() { event("a") } }`; `let q = with h = T { let q: Queue[Int, once] = queue(); h.a(); q }; drop_empty(q); 1`
 
 #### K.18 Mutation pass over the executor (decisions 131-138): checker

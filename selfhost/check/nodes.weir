@@ -27,7 +27,7 @@ use check::path::{Place, SELF, Step, is_frozen, is_inline};
 use check::tied::{ties};
 use check::types::{ERROR, Region, Ty, TyId};
 use elab::name::{Name};
-use table::{Span, rows};
+use table::{List, Span, rows};
 
 pub enum Node: forget copy {
     Local(LocalId),
@@ -1216,9 +1216,11 @@ fn given(cx: &mut Cx, s: &mut Nodes, v: ValId, os: &Buf<Origin>, line: u32) with
         let fits = through
             || o.ty == ERROR
             || if let Some(to) = &all { lies(cx, *to, o.ty) } else { true };
-        if !fits { continue };
+        // Nor of what lies behind a borrow of some of it.
+        let past = !fits && is_deep(cx, o.node) && leads_to(cx, o.ty, all);
+        if !fits && !past { continue };
         // It is of what lies behind them, which that node stands for too.
-        let o = if through && o.node is Node::Fields {
+        let o = if past || through && o.node is Node::Fields {
             Origin { first: None, ty: ERROR, ..o }
         } else {
             o
@@ -1228,6 +1230,14 @@ fn given(cx: &mut Cx, s: &mut Nodes, v: ValId, os: &Buf<Origin>, line: u32) with
         let exclusive = o.exclusive && writes;
         s.holds(Node::Val(v), Origin { own, exclusive, line, ..o });
     }
+}
+
+// Whether what the borrows in one of type `t` lead to may be of one of the types `to`.
+fn leads_to(cx: &mut Cx, t: TyId, to: Option<List<TyId>>) -> Bool with Alloc, Panic {
+    let to = to ?? return true;
+    let there = pointees(cx, t) ?? return true;
+    let us = Buf::from_slice(cx.types.tys(there));
+    us.iter().any(|u| lies(cx, to, *u))
 }
 
 // What the storage at `o` holds, and that storage where it stands for more behind it.
@@ -1690,6 +1700,20 @@ fn locks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with Alloc
     let to = Origin { own: true, exclusive: true, ..whole(Node::Behind(l), ty, line) };
     s.holds(Node::Local(l), to);
     s.clears(Node::Behind(l));
+    // Past a handle no node is of the payload, and the borrow holds what it does: the payload's own borrows
+    // point there.
+    if cx.has_mut(ty) && !origin::handles_of(cx, v).is_empty() {
+        let to = borrowed(cx, ty);
+        for &o in &s.of(Node::Val(v)) {
+            let (Node::Local(x) | Node::Behind(x)) = o.node else { continue };
+            // Who has the handle holds the same.
+            let t = cx.local_of(x).ty;
+            if o.own || positions(cx, t).list.iter().any(|p| p.handle.is_some()) { continue };
+            let any = o.ty == ERROR || if let Some(to) = &to { lies(cx, *to, o.ty) } else { true };
+            if !any { continue };
+            s.holds(Node::Behind(l), Origin { own: true, exclusive: true, ..o });
+        }
+    };
     for &m in &s.of(Node::Val(v)) {
         if !m.own { continue };
         gives(cx, s, m.node, Node::Behind(l), line);
@@ -2090,11 +2114,23 @@ fn calls(cx: &mut Cx, s: &mut Nodes, k: u32, line: u32, at: usize) with Alloc, P
                 let o = cx.prog.op(e.effect, op) ?? return;
                 if is_trait(cx, e.effect) && !names_lender(cx, o) {
                     // It holds what the storage that it was lent does (R-HandOut clause 7).
+                    let mutex = positions(cx, cx.here.trace.val(out).0).list.iter().any(
+                        |p| p.kind is Lock && p.lent && cx.borrows(p.ty),
+                    );
                     for &v in &listed(cx, args) {
-                        if v == NONE || !(cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _)) {
-                            continue
-                        };
+                        if v == NONE { continue };
+                        let Ty::Borrow(_, u) = cx.ty(cx.here.trace.val(v).0) else { continue };
                         for o in &s.of(Node::Val(v)) {
+                            // What lies behind a parameter is one node, at any depth: a mutex that the answer
+                            // leads to may be past a borrow there.
+                            if mutex && o.node is Node::Behind(_) && cx.borrows(u) {
+                                let deep = whole(o.node, ERROR, o.line);
+                                s.holds(Node::Val(out), Origin {
+                                    ended: o.ended,
+                                    own: true,
+                                    ..deep
+                                });
+                            };
                             for &p in &s.of(o.node) {
                                 s.holds(Node::Val(out), Origin { own: false, ..p })
                             }

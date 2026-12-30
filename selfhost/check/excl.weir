@@ -611,10 +611,46 @@ impl Lending {
         out
     }
 
-    // `of`, and the storage of each loan among them that is of some elements: who holds one has no other sign
-    // of that (R-Disjoint clause 1).
+    // All that a value holding `from` comes to, what ended included: what lies among elements that it has a
+    // loan of too.
+    pub fn whole(&self, from: &[Held]) -> Buf<Held> with Alloc, Panic {
+        let out = self.web.whole(&self.now, from);
+        let seen: BitSet<Dep> = BitSet::new();
+        let i = 0usize;
+        while i < out.len() {
+            let h = out[i];
+            i += 1;
+            if h.end != LIVE { continue };
+            let l = self.loan(h.of) ?? continue;
+            if l.at.part.is_none() { continue };
+            for d in &l.at.storage() {
+                if !seen.insert(d) { continue };
+                for k in &self.web.whole(&self.now, &self.of(d)) {
+                    if !out.contains(k) { out.push(*k) }
+                }
+            }
+        };
+        out
+    }
+
+    // `of`, all that a value leads to, and what it leads to past each loan among them that is of some elements:
+    // who holds one has no other sign of that (R-Disjoint clause 1).
     pub fn with_elements(&self, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
         let out = of.clone();
+        let left = self.elements(of);
+        while !left.is_empty() {
+            left.difference_with(&out);
+            let more = self.reach(&left);
+            more.difference_with(&out);
+            out.union_with(&more);
+            left = self.elements(&more)
+        };
+        out
+    }
+
+    // The storage of each loan of elements among `of`.
+    fn elements(&self, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let out: BitSet<Dep> = BitSet::new();
         for d in of {
             if let Some(l) = self.loan(d) && l.at.part.is_some() {
                 out.union_with(&l.at.storage());
