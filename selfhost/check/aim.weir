@@ -7,14 +7,13 @@
 use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, Eq, max};
-use ast::{Expr, Mutability};
+use ast::{Expr, Mutability, NewInit};
 use builtin::{Op};
 use check::cx::{CapId, Cx, LocalId, Self_};
 use check::decl::{Item};
 use check::excl;
 use check::expr::{bare};
 use check::fact::{Term};
-use check::feet;
 use check::hands;
 use check::origin::{is_local};
 use check::path;
@@ -42,7 +41,7 @@ const ANYWHERE: LocalId = LocalId(0xffff_fffd);
 fn anywhere(cx: &mut Cx) -> Aim with Alloc, Panic {
     let steps = cx.here.terms.steps.id(&[]);
     let to = Spot { root: ANYWHERE, steps, deref: false, handle: false };
-    Aim { to, exclusive: true, element: false }
+    Aim { to, exclusive: true, element: false, below: true }
 }
 
 // What a borrow may point to, and whether it may write there.
@@ -51,6 +50,9 @@ pub struct Aim: forget copy {
     exclusive: Bool,
     // Whether it is an element below that storage, which no fact is of, and not the storage.
     element: Bool,
+    // Whether it is that storage or some of it, as code that is called may answer: which fields come next
+    // is not known.
+    below: Bool,
 }
 
 impl Aim {
@@ -108,14 +110,26 @@ fn add(out: &mut Buf<Aim>, a: Aim) with Alloc {
     if !out.contains(&a) { out.push(a) }
 }
 
-// How many borrows lie between a value of type `t` and what is no borrow.
+// How many borrows lie between a value of type `t` and what leads no further, in a box or not.
 fn layers(cx: &Cx, t: TyId) -> u32 with Panic {
     let (n, t) = (0u32, t);
-    while let Ty::Borrow(_, u) = cx.ty(t) {
-        n += 1;
+    while let Some(u) = cx.types.pointee(t) {
+        if cx.ty(t) is Ty::Borrow(_, _) { n += 1 };
         t = u
     };
     n
+}
+
+// The type of the storage at `s`, where its fields are known.
+fn type_at(cx: &mut Cx, s: Spot) -> Option<TyId> with Alloc, Panic {
+    if !is_local(s.root) || !cx.has_local(s.root) { return None };
+    let t = cx.local_of(s.root).ty;
+    for &s in &Buf::from_slice(cx.here.terms.steps.at(s.steps)) {
+        let Step::Field(f) = s else { return None };
+        while let Some(u) = cx.types.pointee(t) { t = u };
+        t = terms::field_type(cx, t, f)?
+    };
+    Some(t)
 }
 
 // What the borrows that local `l` holds point to.
@@ -133,23 +147,23 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
     let n = layers(cx, of);
     if !p.steps.is_empty() {
         let at = held(cx, p.root);
-        let within = fields_past(cx, p);
+        let (within, last) = fields_past(cx, p);
+        // Past the last borrow, the fields go on from where that points.
+        let rest = Buf::from_slice(&p.steps[last..]);
         for _ in 1..n + within {
             let next: Buf<Aim> = Buf::new();
             for a in &at { past(cx, *a, &mut next) };
             at = next
         };
         for a in &at {
-            // Past the borrows, the fields go on from where the last points; the fields to a borrow that a
-            // struct holds are not in what it points to.
-            let to = if n != 0 && within == 0 { further(cx, a.to, &p.steps) } else { a.to };
+            let to = if a.below { a.to } else { further(cx, a.to, &rest) };
             add(&mut out, Aim { to, ..*a })
         };
         return out
     };
     let steps = cx.here.terms.steps.id(&[]);
     let to = Spot { root: p.root, steps, deref: false, handle: false };
-    out.push(Aim { to, exclusive: true, element: false });
+    out.push(Aim { to, exclusive: true, element: false, below: false });
     let kept = layers(cx, p.ty);
     for k in kept..n {
         let next: Buf<Aim> = Buf::new();
@@ -162,15 +176,20 @@ fn behind(cx: &mut Cx, p: &Place) -> Buf<Aim> with Alloc, Panic {
     out
 }
 
-// How many borrows that fields hold `p` goes past.
-fn fields_past(cx: &mut Cx, p: &Place) -> u32 with Alloc, Panic {
-    let (at, n) = (local(cx, p.root), 0u32);
+// How many borrows that fields hold `p` goes past, and how many of its fields lead to the last of them.
+fn fields_past(cx: &mut Cx, p: &Place) -> (u32, usize) with Alloc, Panic {
+    let (at, n, last) = (local(cx, p.root), 0u32, 0usize);
     for s in &p.steps, i in 0usize.. {
-        let Step::Field(f) = *s else { return n };
-        if i != 0 { n += layers(cx, at.ty) };
-        if !at.step(cx, f) { return n }
+        let Step::Field(f) = *s else { return (n, last) };
+        let k = layers(cx, at.ty);
+        if i != 0 && k != 0 {
+            n += k;
+            last = i
+        };
+        if !at.step(cx, f) { return (n, last) }
     };
-    n + layers(cx, at.ty) - layers(cx, p.ty).min(layers(cx, at.ty))
+    let k = layers(cx, at.ty) - layers(cx, p.ty).min(layers(cx, at.ty));
+    (n + k, if k != 0 { p.steps.len() } else { last })
 }
 
 // The same, and that storage as the local at `a`, a borrow, names it.
@@ -180,13 +199,33 @@ fn past(cx: &mut Cx, a: Aim, out: &mut Buf<Aim>) with Alloc, Panic {
         let any = anywhere(cx);
         return add(out, any)
     };
-    let whole = !a.to.deref && cx.here.terms.steps.at(a.to.steps).is_empty();
-    if whole && !(a.to.root is SELF | ANYWHERE) && layers(cx, cx.local_of(a.to.root).ty) != 0 {
+    // What a borrow in a field leads to is known by the path through that field too.
+    if let Some(t) = type_at(cx, a.to)
+        && (layers(cx, t) != 0 || a.below && hands::may_write(cx, t))
+    {
         add(out, Aim { to: Spot { deref: true, ..a.to }, ..a })
     };
     // Further on it is known by no other name either.
     if a.to.deref && is_local(a.to.root) && held(cx, a.to.root).is_empty() { add(out, a) };
     leads(cx, a, out)
+}
+
+// Adds to `all` what the borrows there lead to, one after another: code that has them may go as far.
+fn onward(cx: &mut Cx, all: &mut Buf<Aim>) with Alloc, Panic {
+    let i = 0usize;
+    while i < all.len() {
+        let a = all[i];
+        i += 1;
+        let next: Buf<Aim> = Buf::new();
+        past(cx, a, &mut next);
+        // Below a struct, the borrows that its fields hold.
+        let more = type_at(cx, a.to) ?? continue;
+        if !a.to.deref && hands::may_write(cx, more) {
+            add(&mut next, Aim { to: Spot { deref: true, ..a.to }, ..a })
+        };
+        // A lock goes on past a shared borrow of its mutex.
+        for &b in &next { add(all, b) }
+    }
 }
 
 // What the borrows in the storage at `a` point to: of a field of `self`, nothing says.
@@ -285,7 +324,7 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
             let exclusive = *m is Mutability::Mut;
             let Some(at) = place(cx, p) else {
                 if let Some(to) = own(cx, p) {
-                    add(out, Aim { to, exclusive, element: false });
+                    add(out, Aim { to, exclusive, element: false, below: false });
                     // A borrow that the code stored in `self` leads there by its other names too.
                     if to.deref { for a in &held(cx, SELF) { add(out, *a) } };
                     return
@@ -294,7 +333,7 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
                 return gather(cx, root(p), out)
             };
             let to = spot(cx, &at);
-            add(out, Aim { to, exclusive, element: false });
+            add(out, Aim { to, exclusive, element: false, below: false });
             for a in &behind(cx, &at) {
                 add(out, Aim { exclusive: exclusive && a.exclusive, ..*a })
             }
@@ -308,7 +347,7 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
             };
             if let Ty::Borrow(m, _) = cx.ty(at.ty) {
                 let to = Spot { deref: true, ..spot(cx, &at) };
-                add(out, Aim { to, exclusive: m is Mutability::Mut, element: false })
+                add(out, Aim { to, exclusive: m is Mutability::Mut, element: false, below: false })
             };
             if at.deref {
                 for a in &behind(cx, &at) { past(cx, *a, out) }
@@ -318,6 +357,12 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
         },
         Expr::StructLit(s) => for f in &s.fields { gather(cx, &f.value, out) },
         Expr::ArrayLit(es) => for x in es { gather(cx, x, out) },
+        Expr::New(n) => match &n.init {
+            NewInit::Struct(fs) => for f in fs { gather(cx, &f.value, out) },
+            NewInit::Variant(Some(es)) => for x in es { gather(cx, x, out) },
+            NewInit::Variant(None) => (),
+            NewInit::Value(x) => gather(cx, x, out),
+        },
         Expr::OnAbort(o) => gather(cx, &o.body, out),
         Expr::Call(c) => {
             let n = cx.names.of(c.callee.as_bytes());
@@ -334,14 +379,18 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
                         let f = cx.prog.fun(f);
                         if !cx.borrows(f.ret) { return };
                         let bits = f.lends.whole | f.lends.inner;
-                        // What it answers of a type parameter may be a borrow that lay there, moved out.
-                        let is_moved = feet::holds_param(cx, f.ret);
                         for x in &c.args, i in 0u64.. {
                             if i < 64 && bits >> i & 1 == 0 { continue };
-                            for a in &within(cx, x) {
-                                add(out, Aim { element: a.element || f.lends.ranged, ..*a });
-                                // It may be what lies there.
-                                if is_moved || f.lends.inner >> i & 1 != 0 { leads(cx, *a, out) }
+                            let all = within(cx, x);
+                            // It may answer what lies behind a borrow that it was handed, or one that lay
+                            // there, moved out.
+                            onward(cx, &mut all);
+                            for a in &all {
+                                add(out, Aim {
+                                    element: a.element || f.lends.ranged,
+                                    below: true,
+                                    ..*a
+                                })
                             }
                         }
                     },
@@ -356,11 +405,57 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
                 },
             }
         },
-        e if is_parted(e) || e is Expr::Perform(_) | Expr::Resume(_, _) => {
+        // What some code in it answers, or code that is not here.
+        Expr::Block(_)
+        | Expr::Unsafe(_)
+        | Expr::Shield(_)
+        | Expr::Within(_)
+        | Expr::If(_)
+        | Expr::Match(_, _, _)
+        | Expr::VariantMatch(_)
+        | Expr::ReflectMatch(_)
+        | Expr::Loop(_)
+        | Expr::With(_)
+        | Expr::WithCanon(_)
+        | Expr::Activate(_)
+        | Expr::Perform(_)
+        | Expr::Resume(_, _)
+        | Expr::ReflectField(_, _)
+        | Expr::ReflectLit(_)
+        | Expr::Hole(_, _) => {
             let any = anywhere(cx);
             add(out, any)
         },
-        _ => (),
+        // What code captured is told of where that runs.
+        Expr::Closure(_) | Expr::Dyn(_) => (),
+        Expr::At(_, e) => gather(cx, e, out),
+        // These answer what holds no `&mut`, or nothing.
+        Expr::Unit
+        | Expr::Int(_)
+        | Expr::Bool(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::ByteStr(_)
+        | Expr::IntLit(_, _)
+        | Expr::FloatLit(_, _)
+        | Expr::Const(_)
+        | Expr::Uninit
+        | Expr::Binary(_, _, _)
+        | Expr::Reflect(_)
+        | Expr::VariantLit(_)
+        | Expr::Assign(_, _)
+        | Expr::Discard(_)
+        | Expr::Forget(_)
+        | Expr::Destroy(_)
+        | Expr::Event(_)
+        | Expr::For(_)
+        | Expr::Par(_)
+        | Expr::FieldLoop(_)
+        | Expr::Cancel(_)
+        | Expr::Abort(_)
+        | Expr::Return(_)
+        | Expr::Break(_, _)
+        | Expr::Continue(_) => (),
     }
 }
 
@@ -435,7 +530,7 @@ pub fn sweeps(cx: &mut Cx, p: &Place) with Alloc, Panic {
     let all = behind(cx, p);
     all.retain(|a| a.writes());
     let to = spot(cx, p);
-    all.push(Aim { to, exclusive: true, element: false });
+    all.push(Aim { to, exclusive: true, element: false, below: false });
     for &t in &cx.here.flow.truths.facts.named() {
         let Term::Field(i) = t else { continue };
         let q = cx.here.terms.paths[i];
@@ -456,13 +551,12 @@ pub fn sweeps(cx: &mut Cx, p: &Place) with Alloc, Panic {
 pub fn pierces(cx: &mut Cx, p: &Place) with Alloc, Panic {
     // One that holds none lies beside those that `behind` finds.
     if !hands::may_write(cx, p.ty) { return };
-    let holders: Buf<LocalId> = Buf::new();
-    if p.deref {
-        for a in &behind(cx, p) { holders.push(a.to.root) }
-    } else {
-        holders.push(p.root)
-    };
-    for &l in &holders { for a in &held(cx, l) { if a.writes() { strikes(cx, a.to, None) } } }
+    let all = if p.deref { behind(cx, p) } else { Buf::new() };
+    let to = spot(cx, p);
+    add(&mut all, Aim { to, exclusive: true, element: false, below: false });
+    let own = all.len();
+    onward(cx, &mut all);
+    for a in &all[own..] { if a.writes() { strikes(cx, a.to, None) } }
 }
 
 // Code wrote through what local `l` holds, at field `f`.
@@ -539,7 +633,7 @@ fn reads(cx: &mut Cx, i: u32, s: Spot) -> Bool with Alloc, Panic {
             return true
         };
         if a.element || a.to.root != s.root || a.to.deref != s.deref { continue };
-        let at = if one {
+        let at = if one && !a.below {
             let steps: Buf<Step> = Buf::from_slice(cx.here.terms.steps.at(q.steps));
             further(cx, a.to, &steps).steps
         } else {
