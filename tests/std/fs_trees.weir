@@ -291,6 +291,55 @@ fn a_temporary_directory_removes_itself() with Alloc, Loopback, Panic {
     assert_eq(dir.names().expect("names").len(), 2)
 }
 
+// Refuses the allocation after the first `left`, then grants the rest.
+handler Refuse(left: &Atomic<Int>): shared cross for Alloc in up -> Option<Bool> with
+    up: Alloc portable,
+{
+    fallible fn alloc(l: Layout) {
+        if self.left.fetch_add(-1, SeqCst) == 0 { abort(None) } else { up.alloc(l) }
+    }
+    fn free(m: Mem) {
+        up.free(m)
+    }
+    fn resize(m: &mut Mem, l: Layout) {
+        up.resize(m, l)
+    }
+}
+
+#[test]
+fn a_walk_an_allocation_ended_goes_on() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.create_dir_all(b"t/a/b").expect("a tree");
+    dir.write_all(b"t/a/b/f", b"").expect("a file");
+    dir.write_all(b"t/c", b"").expect("another");
+    let refused = 0;
+    for n in 0..12 {
+        let left = atomic(n);
+        let out: Buf<u8> = Buf::new();
+        let w = Walk::new(b"t");
+        loop {
+            let more = with Refuse(&left) {
+                match w.next(&dir) {
+                    Ok(None) => Some(false),
+                    Ok(Some(_)) => Some(true),
+                    Err(_) => Some(false),
+                }
+            };
+            match more {
+                Some(true) => {
+                    out.extend_from_slice(w.path());
+                    out.push(b' ')
+                },
+                Some(false) => break,
+                None => refused += 1,
+            }
+        };
+        assert(&out[..] == b"t/a t/a/b t/a/b/f t/c ", "every entry once")
+    };
+    assert(2 < refused, "some were refused")
+}
+
 //> t/a:d1 t/a/b:d2 t/a/b/c:d3 t/a/b/f:f3 t/a/g:f2 t/a/out:l2 t/a/up:l2 t/dangling:l1 t/e:d1 t/h:f1 t/z:d1 t/z/y:d2 t/z/y/f:f3
 //> 160
 //> kept:d1 kept/in:d2 kept/in/f:f3 t:d1 t/dangling:l2 t/e:d2 t/h:f2 t/z:d2 t/z/y:d3 t/z/y/f:f4
