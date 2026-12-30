@@ -25,6 +25,34 @@
 //! //> outcome: value 255
 //! //> trace:
 //! ```
+//!
+//! A consumer that drops items (`count`, `find`, `last`, `nth`, `min`, `max` and their `_by`
+//! forms) takes items that free no memory: a number, a `Str`, a borrow. An adapter drops what it
+//! passes over by its source's row, and a closure what it is handed by its caller's, so over
+//! items that own memory, the `String`s of a `Buf`'s `into_iter()`, each has another spelling:
+//! `filter(p).next()` for `find(p)`, `skip(n).next()` for `nth(n)`, `map(|x| destroy x).count()`
+//! for `count()`, and `reduce` for the others:
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::string::{String, println};
+//!
+//! fn names() -> Buf<String> with Alloc {
+//!     ["cleo", "ada", "bob"].iter().map(|s| String::from_str(*s)).collect()
+//! }
+//!
+//! fn main() with Alloc, Stdout {
+//!     println(&names().into_iter().filter(|s| s.byte_len() == 3).next());
+//!     println(&names().into_iter().reduce(|least, s| if s < *least { *least = s }));
+//!     println(&names().into_iter().reduce(|last, s| { *last = s }));
+//! }
+//!
+//! //> Some(ada)
+//! //> Some(ada)
+//! //> Some(bob)
+//! //> outcome: value ()
+//! //> trace:
+//! ```
 // One pull trait, its adapters and consumers, and range values (roadmap 6.3,
 // docs/research/iterators.md §2.2). `Iterator`'s `Item` is Core W's trailing effect argument,
 // determined by `Self` (decision 4065). Its row is associated (design decision 74): each impl
@@ -353,7 +381,8 @@ pub trait Iterator {
     }
 
     // Drops every item, so they are `forget` (G6).
-    /// The number of items left, each pulled and dropped.
+    /// The number of items left, each pulled and dropped. O(n), where an [`ExactSizeIterator`]'s
+    /// `len()` is O(1).
     fn count(&mut self) -> usize with Self::E where Self::Item: forget {
         let n = 0usize;
         loop {
@@ -1102,11 +1131,10 @@ impl<I: Iterator<Item = A>, A> Iterator for Peekable<I, A> {
     }
 }
 
-// `peek` stores the source's next answer over the `None` in `peeked`: that destroys a value of
-// `Option<Option<A>>` (W-ExplicitDrop wants it written as `replace`), whose glue an inherent
-// method charges its caller at `A`, so the items peeked at are `forget`, as a consumer's are
-// (G6). Pulling a `Peekable` of owned items is `Iterator`'s, so it takes any.
-impl<I: Iterator<Item = A>, A: forget> Peekable<I, A> {
+// `peek` stores the source's next answer over the `None` in `peeked`. Written as an assignment
+// that would destroy an `Option<Option<A>>`, whose glue a method charges its caller at `A`; what
+// `replace` hands back holds no item, and the arm that says so loops.
+impl<I: Iterator<Item = A>, A> Peekable<I, A> {
     /// The next item, left in place for `next` to take, or `None` at the end: pulls the source
     /// at most once however often it is called.
     ///
@@ -1127,7 +1155,10 @@ impl<I: Iterator<Item = A>, A: forget> Peekable<I, A> {
     pub fn peek(&mut self) -> Option<&{self} A> with I::E {
         if let None = &self.peeked {
             let x = self.inner.next();
-            self.peeked = Some(x);
+            match replace(&mut self.peeked, Some(x)) {
+                None => (),
+                Some(_old) => loop {},
+            }
         };
         match &self.peeked {
             Some(Some(x)) => Some(x),
