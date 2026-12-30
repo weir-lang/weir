@@ -25,6 +25,17 @@
 //! skips or defaults fields (serde's `rename`, `skip`, `default`) implements [`Fields`] and
 //! takes [`DeriveEncodeFields`] and [`DeriveDecodeFields`] instead.
 //!
+//! Decoding takes input from anyone: with no option set, its time and memory are at most in
+//! proportion to the input's length, whatever the input says. A string's length is checked against
+//! the bytes that remain; [`Limits`] bounds how deep values nest, which the stack pays for, and how
+//! many elements may take no bytes, a `Buf<Unit>`'s, which would let eight bytes ask for 2^60 of
+//! them; [`JsonOptions`] bounds the same depth in JSON, whose every element is written. A limit on
+//! the size of one collection or string is the program's own, tested on what was decoded; a limit
+//! on all of them is the input's length, tested before. One time is not bounded so: a `HashMap`
+//! hashes alike on every run, so who writes the input may choose keys that collide, and inserting
+//! `n` of them takes `n²` steps. Input that is not trusted is read into [`Entries`], its keys then
+//! put in a `HashMap::new_randomized`.
+//!
 //! A decode that fails part-way drops what it decoded so far, with the `Alloc` the decode was
 //! given, so a decoded type may own memory (`String`, `Buf`, `Box` fields, tuples and buffers
 //! of them); its drop may need no capability beyond that (R-Canon clause 11).
@@ -36,6 +47,7 @@ use debug::{Debug, DeriveDebug};
 use error::{ErrorKind};
 use string::{String, Display, Fmt, Utf8View, put_f32, put_f64, put_str, utf8_prefix};
 use tuple::{Tuple2, Tuple3, Tuple4, Tuple5, Tuple6};
+use wire::{Cursor, WriteCursor, WriteError, Full};
 
 /// The sink of the data model: [`Encode`] impls describe a value by performing these, and the
 /// handler writes them in its format. Each op is `fallible`, so a sink that can fail (a socket)
@@ -212,6 +224,12 @@ pub effect Decoder {
     fallible fn read_value();
     /// A map ends.
     fn read_map_end();
+    /// The contents of a value held behind an allocation of its own follow, a box's or a buffer's:
+    /// the one way a type holds itself, so a format whose values may nest with no bytes to show for
+    /// it counts these and refuses too many. [`Decoder::unnest`] ends them.
+    fallible fn nest();
+    /// The contents [`Decoder::nest`] began end.
+    fn unnest();
     /// Where the reader stands, to come back to with [`Decoder::reset`]: a look ahead (read a
     /// tag, reset, decode the value it names) without buffering.
     fn mark() -> Mark;
@@ -297,6 +315,9 @@ pub struct DecodeError: copy {
 /// Every field, as the derive writes a struct: `DecodeError { at: 3, what: "a digit", … }`.
 impl Debug for DecodeError = DeriveDebug;
 
+/// The same fault at the same place.
+impl Eq for DecodeError = DeriveEq;
+
 // `expected X at byte N`, then the field and line when known, as serde_json words it.
 impl Display for DecodeError {
     fn fmt(&self) with Fmt {
@@ -337,6 +358,35 @@ pub trait Decode {
     fn decode() -> Self with Decoder, Alloc;
 }
 
+/// What a binary decode allows the input to ask for beyond its own length
+/// ([`from_cursor`]). [`from_bytes`] takes the defaults.
+pub struct Limits: copy {
+    /// How many boxes, buffers and maps may be open at once, one within another: a list of boxes
+    /// is as deep as it is long. Each level is a call or more on the stack.
+    pub depth: usize = 128,
+    /// How many elements all sequences and maps together may have beyond one a byte of input.
+    /// Only elements that take no bytes need it, a `Unit`'s or a struct's with no fields.
+    pub empty: usize = 1024,
+}
+
+/// `Limits { depth: 128, empty: 1024 }`.
+impl Debug for Limits = DeriveDebug;
+
+/// What a JSON decode allows ([`from_json_with`]). [`from_json`] takes the defaults.
+pub struct JsonOptions: copy {
+    /// How deep arrays, objects and variants may nest.
+    pub depth: usize = 128,
+    /// Whether an object that has a key twice is an error, anywhere in the text, skipped values
+    /// included. When it is not, a struct reads the first of them, where a map, `std::json` and
+    /// JavaScript keep the last: two readers of one text may so disagree about it, which a check
+    /// of a signed or filtered message must not allow. The check sorts each object's keys once the
+    /// value is read: O(n log n) in the text's length.
+    pub unique_keys: Bool = false,
+}
+
+/// `JsonOptions { depth: 128, unique_keys: false }`.
+impl Debug for JsonOptions = DeriveDebug;
+
 // Appends `n` zero bytes to `out`.
 fn push_zeros(out: &mut Buf<u8>, n: usize) with Alloc {
     let z = [0u8; 256];
@@ -359,9 +409,9 @@ fn string_bytes(n: usize) -> Buf<u8> with Decoder, Alloc {
     b
 }
 
-// The exact length of `x`'s binary encoding: a pass that adds up each op's width and the
-// strings' lengths, writing nothing (bincode's `serialized_size`).
-fn binary_len<T: Encode>(x: &T) -> usize {
+/// The length of `x`'s binary encoding, which [`to_bytes`] writes: a pass that adds up each
+/// value's width and the strings' lengths, writing nothing (bincode's `serialized_size`).
+pub fn encoded_len<T: Encode>(x: &T) -> usize {
     let n = 0usize;
     with BinaryLen(&mut n) { x.encode() };
     n
@@ -380,7 +430,7 @@ fn binary_append<T: Encode>(out: &mut Buf<u8>, x: &T) -> usize {
 /// writes it. (Its write pass appends to a local buffer the compiler keeps in registers; one
 /// growing as it goes is slower, docs/research/serde.md §5 gap 7.)
 pub fn to_bytes<T: Encode>(x: &T) -> Buf<u8> with Alloc {
-    let out: Buf<u8> = Buf::with_capacity(binary_len(x));
+    let out: Buf<u8> = Buf::with_capacity(encoded_len(x));
     binary_append(&mut out, x);
     out
 }
@@ -399,35 +449,96 @@ pub fn to_bytes_in<T: Encode>(out: &mut Buf<u8>, x: &T) with Alloc {
     binary_append(out, x);
 }
 
+/// Writes the binary encoding of `x` at `w`, into a caller's bytes and with no `Alloc`: one pass.
+/// `Err(Full)` when it does not fit, `w` then where it was.
+pub fn to_cursor<T: Encode>(w: &mut WriteCursor, x: &T) -> Result<Unit, WriteError> {
+    let start = w.position();
+    let full = false;
+    with BinaryInto(w, &mut full) { x.encode() };
+    if full {
+        w.truncate(start);
+        Err(Full)
+    } else {
+        Ok(())
+    }
+}
+
 /// The value `b` encodes in the binary format: `Err` says where and why unless `b` is
-/// exactly one encoding of a `T`, nothing left over.
+/// exactly one encoding of a `T`, nothing left over. It costs O(`b.len()`) at most, whatever `b`
+/// holds: a value nested past 128 boxes, buffers and maps, or with more than 1,024 elements beyond
+/// one a byte, is refused; [`from_cursor`] takes other [`Limits`], and input that goes on.
 pub fn from_bytes<T: Decode + drops {Alloc}>(b: &[u8]) -> Result<T, DecodeError> with Alloc {
     let at = 0usize;
-    let r = with BinaryReader::<T>(b, &mut at, 0) { Ok(T::decode()) };
-    let x = r?;
-    if at == b.len() {
-        Ok(x)
-    } else {
-        Err(DecodeError { at: at, what: "the end of input", field: "", line: 0, column: 0 })
+    let x = binary_read(b, &mut at, Limits {})?;
+    if at == b.len() { Ok(x) } else { Err(berr(at, "the end of input")) }
+}
+
+/// The value whose binary encoding is next at `c`, which moves past it: one of several in a row, a
+/// record of a format read by hand, or the start of input whose rest `c.rest()` then is. On an
+/// error `c` is where it was, and the error's `at` counts from where `c`'s positions do.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::codec::{Limits, from_cursor, to_bytes_in};
+/// use std::string::{String, println};
+/// use std::wire::{Cursor};
+///
+/// fn main() with Alloc, Stdout {
+///     let log: Buf<u8> = Buf::new();
+///     to_bytes_in(&mut log, &(1u16, "one"));
+///     to_bytes_in(&mut log, &(2u16, "two"));
+///     log.pop();
+///     let c = Cursor::new(&log[..]);
+///     while !c.is_empty() {
+///         match from_cursor::<(u16, String)>(&mut c, Limits {}) {
+///             Ok((n, name)) => println(f"{n} {name}"),
+///             Err(e) => {
+///                 println(f"{e}, {c.remaining()} bytes left");
+///                 break
+///             },
+///         }
+///     }
+/// }
+///
+/// //> 1 one
+/// //> expected a length the input holds at byte 15, 12 bytes left
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn from_cursor<T: Decode + drops {Alloc}>(
+    c: &mut Cursor,
+    limits: Limits,
+) -> Result<T, DecodeError> with Alloc {
+    let at = 0usize;
+    let start = c.position();
+    match binary_read(c.rest(), &mut at, limits) {
+        Ok(x) => {
+            let _ = c.take(at);
+            Ok(x)
+        },
+        Err(e) => Err(DecodeError { at: start +% e.at, ..e }),
     }
+}
+
+// The value at `*at` of `b`, which moves past what was read.
+fn binary_read<T: Decode + drops {Alloc}>(
+    b: &[u8],
+    at: &mut usize,
+    limits: Limits,
+) -> Result<T, DecodeError> with Alloc {
+    let spare = b.len().saturating_add(limits.empty);
+    with BinaryReader::<T>(b, at, 0, limits.depth, spare) { Ok(T::decode()) }
 }
 
 /// The value the JSON text `b` holds, read strictly (RFC 8259): an object's keys in any order,
 /// a key the type does not name skipped, a duplicate key read the first time it occurs, a
-/// missing `Option` field `None`; `Err` says where and why, with its line and column. Nesting past
-/// 128 levels fails; [`from_json_limit`] sets another depth. It indexes `b` into a fresh
-/// [`JsonIndex`]: a program reading many documents keeps one and calls [`from_json_in`].
+/// missing `Option` field `None`, a number past its type's range an error, a float's too; `Err` says where and why, with its line and column. Nesting past
+/// 128 levels fails; [`from_json_with`] sets another depth, and refuses duplicate keys if asked. It
+/// indexes `b` into a fresh [`JsonIndex`]: a program reading many documents keeps one and calls
+/// [`from_json_in`].
 pub fn from_json<T: Decode + drops {Alloc}>(b: &[u8]) -> Result<T, DecodeError> with Alloc {
-    from_json_limit(b, 128)
-}
-
-/// As [`from_json`], with arrays, objects and variants nested at most `limit` deep.
-pub fn from_json_limit<T: Decode + drops {Alloc}>(
-    b: &[u8],
-    limit: usize,
-) -> Result<T, DecodeError> with Alloc {
     let ix = JsonIndex::new();
-    json_with(&mut ix, b, limit)
+    json_with(&mut ix, b, 128)
 }
 
 /// As [`from_json`], indexing `b` into `ix`, whose buffer is reused: a server or a benchmark
@@ -438,6 +549,46 @@ pub fn from_json_in<T: Decode + drops {Alloc}>(
     b: &[u8],
 ) -> Result<T, DecodeError> with Alloc {
     json_with(ix, b, 128)
+}
+
+/// As [`from_json_in`], with other [`JsonOptions`] than the defaults.
+///
+/// ```weir
+/// use std::codec::{Decode, DeriveDecode, JsonIndex, JsonOptions, from_json_with};
+/// use std::string::{println};
+///
+/// struct Order { id: u32, to: Option<u8> }
+///
+/// impl Decode for Order = DeriveDecode;
+///
+/// fn main() with Alloc, Stdout {
+///     let ix = JsonIndex::new();
+///     let text = b"{\"id\": 7, \"to\": 1, \"t\\u006f\": 2}";
+///     for unique_keys in [false, true] {
+///         match from_json_with::<Order>(&mut ix, text, JsonOptions { unique_keys }) {
+///             Ok(o) => println(f"{o.id} to {o.to:?}"),
+///             Err(e) => println(f"{e}"),
+///         }
+///     }
+/// }
+///
+/// //> 7 to Some(1)
+/// //> expected a key its object does not hold yet at line 1 column 20
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn from_json_with<T: Decode + drops {Alloc}>(
+    ix: &mut JsonIndex,
+    b: &[u8],
+    options: JsonOptions,
+) -> Result<T, DecodeError> with Alloc {
+    let x = json_with(ix, b, options.depth)?;
+    if options.unique_keys {
+        if let Some(at) = repeated_key(b, ix) {
+            return Err(located(b, at, "a key its object does not hold yet", ""))
+        }
+    };
+    Ok(x)
 }
 
 // Indexes `b` into `ix`, then reads a `T` from it nested at most `limit` deep. It does what
@@ -726,6 +877,79 @@ handler BinaryLen(mut n: &mut usize) for Encoder {
     tail fn end_map() {}
 }
 
+// The binary format into a caller's bytes: `*full` once an op's bytes did not fit.
+handler BinaryInto(w: &mut WriteCursor, mut full: &mut Bool) for Encoder {
+    tail fn write_unit() {}
+    tail fn write_bool(v) {
+        if self.w.put_u8(if v { 1 } else { 0 }).is_err() { *self.full = true }
+    }
+    tail fn write_u8(v) {
+        if self.w.put_u8(v).is_err() { *self.full = true }
+    }
+    tail fn write_u16(v) {
+        if self.w.put_u16_le(v).is_err() { *self.full = true }
+    }
+    tail fn write_u32(v) {
+        if self.w.put_u32_le(v).is_err() { *self.full = true }
+    }
+    tail fn write_u64(v) {
+        if self.w.put_u64_le(v).is_err() { *self.full = true }
+    }
+    tail fn write_i8(v) {
+        if self.w.put_i8(v).is_err() { *self.full = true }
+    }
+    tail fn write_i16(v) {
+        if self.w.put_i16_le(v).is_err() { *self.full = true }
+    }
+    tail fn write_i32(v) {
+        if self.w.put_i32_le(v).is_err() { *self.full = true }
+    }
+    tail fn write_i64(v) {
+        if self.w.put_i64_le(v).is_err() { *self.full = true }
+    }
+    tail fn write_f32(v) {
+        if self.w.put_f32_le(v).is_err() { *self.full = true }
+    }
+    tail fn write_f64(v) {
+        if self.w.put_f64_le(v).is_err() { *self.full = true }
+    }
+    tail fn write_char(v) {
+        if self.w.put_u32_le(u32::from(v)).is_err() { *self.full = true }
+    }
+    tail fn write_str(v) {
+        if self.w.put_prefixed(U64Le, |w| w.put_slice(v)).is_err() { *self.full = true }
+    }
+    tail fn write_bytes(v) {
+        if self.w.put_prefixed(U64Le, |w| w.put_slice(v)).is_err() { *self.full = true }
+    }
+    tail fn write_none() {
+        if self.w.put_u8(0).is_err() { *self.full = true }
+    }
+    tail fn write_some() {
+        if self.w.put_u8(1).is_err() { *self.full = true }
+    }
+    tail fn begin_seq(len) {
+        if self.w.put_u64_le(u64::from(len)).is_err() { *self.full = true }
+    }
+    tail fn element() {}
+    tail fn end_seq() {}
+    tail fn begin_tuple(_len) {}
+    tail fn end_tuple() {}
+    tail fn begin_struct(_name, _len) {}
+    tail fn field(_name) {}
+    tail fn end_struct() {}
+    tail fn begin_variant(_ty, _name, index, _len) {
+        if self.w.put_u32_le(index.wrap::<u32>()).is_err() { *self.full = true }
+    }
+    tail fn end_variant(_len) {}
+    tail fn begin_map(len) {
+        if self.w.put_u64_le(u64::from(len)).is_err() { *self.full = true }
+    }
+    tail fn key() {}
+    tail fn value() {}
+    tail fn end_map() {}
+}
+
 // The readers: each answers the value at `i` of `b`, or `None` when `b` is too short.
 fn get1(b: &[u8], i: usize) -> Option<u8> {
     if i < b.len() { Some(b[i]) } else { None }
@@ -757,14 +981,19 @@ fn counted(b: &[u8], i: usize) -> Option<usize> {
     if n <= b.len().saturating_sub(i +% 8) { Some(n) } else { None }
 }
 
-/// The binary format's reader, over `b` from `*at`, which each op advances past what it read.
-/// Input that is short or malformed ends the `with` with `Err`; install it as
-/// `with BinaryReader::<T>(b, &mut at, 0usize) { Ok(T::decode()) }`, [`from_bytes`]'s body.
-/// `tag` holds the variant index [`Decoder::read_variant`] read.
+/// The binary format's reader, over `b` from `*at`, which each op advances past what it read, for
+/// a format built around it: [`from_cursor`] installs it for any other use. Input that is short or
+/// malformed, or asks for too much, ends the `with` with `Err`; install it as
+/// `with BinaryReader::<T>(b, &mut at, 0, depth, spare) { Ok(T::decode()) }`. `tag` holds the
+/// variant index [`Decoder::read_variant`] read, `depth` how many more boxes, buffers and maps may
+/// open one within another, and `spare` how many elements the lengths still to come may promise,
+/// `b.len()` and those that may take no bytes.
 pub handler BinaryReader<T>(
     b: &[u8],
     mut at: &mut usize,
     mut tag: usize,
+    mut depth: usize,
+    mut spare: usize,
 ) for Decoder -> Result<T, DecodeError> {
     tail fn read_unit() {}
     fallible fn read_bool() {
@@ -903,10 +1132,14 @@ pub handler BinaryReader<T>(
             _ => abort(Err(berr(i, "an option tag"))),
         }
     }
+    // An element that takes a byte or more has one that is no part of an element within it, so the
+    // lengths of such elements, all of them added up, promise no more than the input's bytes.
     fallible fn read_seq() {
         let i = *self.at;
         let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
-        let Some(n) = usize::try_from(v) else { abort(Err(berr(i, "a length"))) };
+        if v > u64::from(self.spare) { abort(Err(berr(i, "a length the input holds"))) };
+        let n = v.wrap::<usize>();
+        self.spare -%= n;
         *self.at = i +% 8;
         Some(n)
     }
@@ -935,8 +1168,12 @@ pub handler BinaryReader<T>(
     tail fn read_variant_end(_len) {}
     fallible fn read_map() {
         let i = *self.at;
+        if self.depth == 0 { abort(Err(berr(i, "less nesting"))) };
         let Some(v) = get8(self.b, i) else { abort(Err(berr(i, "8 bytes"))) };
-        let Some(n) = usize::try_from(v) else { abort(Err(berr(i, "a length"))) };
+        if v > u64::from(self.spare) { abort(Err(berr(i, "a length the input holds"))) };
+        let n = v.wrap::<usize>();
+        self.spare -%= n;
+        self.depth -%= 1;
         *self.at = i +% 8;
         Some(n)
     }
@@ -945,12 +1182,23 @@ pub handler BinaryReader<T>(
     }
     tail fn read_key() {}
     tail fn read_value() {}
-    tail fn read_map_end() {}
+    tail fn read_map_end() {
+        self.depth +%= 1
+    }
+    fallible fn nest() {
+        if self.depth == 0 { abort(Err(berr(*self.at, "less nesting"))) };
+        self.depth -%= 1
+    }
+    tail fn unnest() {
+        self.depth +%= 1
+    }
     tail fn mark() {
-        Mark { at: *self.at, tok: 0, depth: 0, first: false, state: 0, start: 0 }
+        Mark { at: *self.at, tok: self.spare, depth: self.depth, first: false, state: 0, start: 0 }
     }
     tail fn reset(m) {
-        *self.at = m.at
+        *self.at = m.at;
+        self.spare = m.tok;
+        self.depth = m.depth
     }
     fallible fn skip() {
         abort(Err(berr(*self.at, "a type: the binary format does not describe its values")))
@@ -2190,6 +2438,62 @@ fn jump(b: &[u8], ix: &JsonIndex, k: usize) -> usize {
     n
 }
 
+// A key of an object: its `"`, and where its text is, in the input or, escaped, unescaped into a
+// buffer of its own.
+struct Key: copy {
+    quote: usize,
+    lo: usize,
+    len: usize,
+    esc: Bool,
+}
+
+fn key_text(b: &[u8], unescaped: &[u8], k: &Key) -> &[u8] {
+    part(if k.esc { unescaped } else { b }, k.lo, k.lo +% k.len)
+}
+
+// The `"` of the first key, in the order objects end, that its object holds already, in the text
+// `b` that `ix` indexes and a decode has read whole. Each object's keys are sorted when it ends,
+// so a hostile text costs what sorting its keys does, and no hash of them is there to collide.
+fn repeated_key(b: &[u8], ix: &JsonIndex) -> Option<usize> with Alloc {
+    let keys: Buf<Key> = Buf::new();
+    let unescaped: Buf<u8> = Buf::new();
+    // Where the keys of each open object or array start.
+    let open: Buf<usize> = Buf::new();
+    for k in 0..ix.len() {
+        let o = ix.offset(k);
+        let c = at(b, o);
+        if c == 34 && at(b, ix.offset(k +% 1)) == 58 {
+            let Ok(t) = str_at(b, o) else { return None };
+            let lo = if t.esc { unescaped.len() } else { o +% 1 };
+            if t.esc { unescape(b, o +% 1, unescaped.extend_zeroed(t.len)) };
+            keys.push(Key { quote: o, lo, len: t.len, esc: t.esc })
+        } else if c == 123 || c == 91 {
+            open.push(keys.len())
+        } else if c == 125 || c == 93 {
+            let from = open.pop() ?? 0;
+            if from < keys.len() {
+                let mine = &mut keys[from..];
+                mine.sort_by(
+                    |x, y| key_text(b, &unescaped[..], x) < key_text(b, &unescaped[..], y),
+                );
+                let again = usize::MAX;
+                for i in 1..mine.len() {
+                    let (x, y) = (&mine[i - 1], &mine[i]);
+                    let later = if x.quote < y.quote { y.quote } else { x.quote };
+                    if later < again
+                        && key_text(b, &unescaped[..], x) == key_text(b, &unescaped[..], y)
+                    {
+                        again = later
+                    }
+                };
+                if again != usize::MAX { return Some(again) }
+            };
+            keys.truncate(from)
+        }
+    };
+    None
+}
+
 // A position as a person counts it: 1-based line, and byte column within it.
 fn located(b: &[u8], pos: usize, what: Str, field: Str) -> DecodeError {
     let line = 1usize;
@@ -2373,6 +2677,18 @@ fn j_int(c: &mut JsonCursor, max: u64) -> Result<i64, Fail> {
     Ok(if t.neg { 0 -% v } else { v })
 }
 
+// The number `t` when it is not too large for an `f32`, from its text.
+fn far_f32(t: &[u8]) -> Option<f32> {
+    let v = parse_f32(t).ok()?;
+    if v - v == 0.0f32 { Some(v) } else { None }
+}
+
+// As `far_f32`, an `f64`.
+fn far_f64(t: &[u8]) -> Option<f64> {
+    let v = parse_f64(t).ok()?;
+    if v - v == 0.0 { Some(v) } else { None }
+}
+
 // The RFC 8259 number at `c.at`, correctly rounded to an `f32` (rounded once, from the digits):
 // from its significand and exponent as read, or past 19 digits from its text.
 fn j_f32(c: &mut JsonCursor) -> Result<f32, Fail> {
@@ -2380,12 +2696,13 @@ fn j_f32(c: &mut JsonCursor) -> Result<f32, Fail> {
     let i = c.at;
     let t = num_at(b, i);
     if t.end == i { return Err(fail(i, "a number")) };
-    let v = if t.nd <= 19 {
+    // An infinity is no number JSON can say, and would be written back as `null`: up to 19 digits
+    // give one only with an exponent past 19.
+    let v = if t.nd <= 19 && t.q <= 19 {
         let v = f32_from_decimal(t.w, t.q);
         if t.neg { -v } else { v }
     } else {
-        let Ok(v) = parse_f32(part(b, i, t.end)) else { return Err(fail(i, "a number")) };
-        v
+        far_f32(part(b, i, t.end)) ?? return Err(fail(i, "a number in range"))
     };
     after(c, t.end);
     Ok(v)
@@ -2396,12 +2713,13 @@ fn j_f64(c: &mut JsonCursor) -> Result<f64, Fail> {
     let i = c.at;
     let t = num_at(b, i);
     if t.end == i { return Err(fail(i, "a number")) };
-    let v = if t.nd <= 19 {
+    // An infinity is no number JSON can say, and would be written back as `null`: up to 19 digits
+    // give one only with an exponent past 288.
+    let v = if t.nd <= 19 && t.q <= 288 {
         let v = f64_from_decimal(t.w, t.q);
         if t.neg { -v } else { v }
     } else {
-        let Ok(v) = parse_f64(part(b, i, t.end)) else { return Err(fail(i, "a number")) };
-        v
+        far_f64(part(b, i, t.end)) ?? return Err(fail(i, "a number in range"))
     };
     after(c, t.end);
     Ok(v)
@@ -2996,7 +3314,7 @@ fn j_kind(c: &JsonCursor) -> Result<Kind, Fail> {
 /// read in one pass), unknown keys skipped, a missing `Option` field `None`. Malformed input
 /// ends the `with` with `Err`; install it as
 /// `with JsonReader::<T>(&mut c) { Ok(T::decode()) }`, then check that only whitespace
-/// follows, as [`from_json_limit`] does.
+/// follows, as [`from_json`] does.
 pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, DecodeError> {
     fallible fn read_unit() {
         let b = self.c.b;
@@ -3195,6 +3513,9 @@ pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, Decod
         if let Err(f) = j_value(self.c) { abort(Err(jfail(self.c, f))) }
     }
     tail fn read_map_end() {}
+    // A box or a buffer within itself opens an object, an array or a variant, which are counted.
+    tail fn nest() {}
+    tail fn unnest() {}
     tail fn mark() {
         Mark {
             at: self.c.at,
@@ -3482,6 +3803,71 @@ impl Decode for ByteBuf {
     }
 }
 
+/// A map as its entries in the order the input has them, a key written twice there twice: what
+/// reads a map whose keys own memory, a JSON object's by name, which `HashMap` does not decode. It
+/// encodes as a map.
+///
+/// ```weir
+/// use std::codec::{Entries, from_json, to_json};
+/// use std::map::{HashMap};
+/// use std::string::{String, println};
+///
+/// fn main() with Alloc, Panic, Stdout {
+///     let r = from_json::<Entries<String, u16>>(b"{\"http\": 80, \"https\": 443}");
+///     let e = r.expect("an object of numbers");
+///     println(f"{to_json(&e)}");
+///     let ports: HashMap<String, u16> = HashMap::new();
+///     let Entries { entries } = e;
+///     for (name, port) in entries.into_iter() { ports.insert(name, port); };
+///     println(f"{ports.get_view(b"https").copied():?}");
+/// }
+///
+/// //> {"http":80,"https":443}
+/// //> Some(443)
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Entries<K, V> {
+    pub entries: Buf<(K, V)>,
+}
+
+/// `Entries { entries: [("http", 80)] }`, as the derive writes a struct.
+impl<K: Debug, V: Debug> Debug for Entries<K, V> = DeriveDebug;
+
+impl<K: Encode, V: Encode> Encode for Entries<K, V> {
+    fn encode(&self) with Encoder {
+        begin_map(self.entries.len());
+        for e in &self.entries {
+            key();
+            e.0.encode();
+            value();
+            e.1.encode()
+        };
+        end_map()
+    }
+}
+
+impl<K: Decode + owned, V: Decode + owned> Decode for Entries<K, V> {
+    fn decode() -> Entries<K, V> with Decoder, Alloc {
+        let entries: Buf<(K, V)> = Buf::new();
+        match read_map() {
+            Some(n) => for _ in 0..n {
+                read_key();
+                let k = K::decode();
+                read_value();
+                entries.push((k, V::decode()))
+            },
+            None => while next_key() {
+                let k = K::decode();
+                read_value();
+                entries.push((k, V::decode()))
+            },
+        };
+        read_map_end();
+        Entries { entries }
+    }
+}
+
 /// Any one value, passed over: a field a decode reads only to discard, or a check that text is
 /// JSON (`from_json::<Ignored>(b)`) [from serde's `IgnoredAny`]. It encodes as `Unit`.
 pub struct Ignored: copy {}
@@ -3515,6 +3901,7 @@ impl<T: Encode> Encode for Buf<T> {
 
 impl<T: Decode + owned> Decode for Buf<T> {
     fn decode() -> Buf<T> with Decoder, Alloc {
+        nest();
         let v: Buf<T> = Buf::new();
         match read_seq() {
             Some(n) => for _k in 0..n {
@@ -3523,6 +3910,7 @@ impl<T: Decode + owned> Decode for Buf<T> {
             },
             None => while next_element() { v.push(T::decode()) },
         };
+        unnest();
         v
     }
 }
@@ -3548,7 +3936,10 @@ impl<T: Encode> Encode for Box<T> {
 
 impl<T: Decode> Decode for Box<T> {
     fn decode() -> Box<T> with Decoder, Alloc {
-        Box::new(T::decode())
+        nest();
+        let x = T::decode();
+        unnest();
+        Box::new(x)
     }
 }
 
@@ -3821,6 +4212,8 @@ pub handler ZeroReader<T> for Decoder -> Option<T> {
     tail fn read_key() {}
     tail fn read_value() {}
     tail fn read_map_end() {}
+    tail fn nest() {}
+    tail fn unnest() {}
     tail fn mark() {
         Mark { at: 0, tok: 0, depth: 0, first: false, state: 0, start: 0 }
     }

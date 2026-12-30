@@ -867,77 +867,19 @@ impl ErrorCode {
             ErrorCode::RecursionLimitExceeded => "recursion limit exceeded",
         }
     }
-
-    // serde_json's `Error::classify` of the code.
-    fn category(self) -> Category {
-        match self {
-            ErrorCode::EofWhileParsingList
-            | ErrorCode::EofWhileParsingObject
-            | ErrorCode::EofWhileParsingString
-            | ErrorCode::EofWhileParsingValue => Category::Eof,
-            _ => Category::Syntax,
-        }
-    }
 }
 
-// An error's message: a syntax error's code, or a data error's text.
-enum Code {
-    Syntax(ErrorCode),
-    Message(String),
-}
-
-/// Why reading or writing failed: serde_json's `Error`, its message in serde_json's words and,
-/// for a fault in text, where it is. `Display` writes `<message> at line L column C`, or the
-/// message alone when there is no position (an error from [`to_value`], [`from_value`] or a
-/// writer). An `Error in r` owns its message in region `r`; a syntax error allocates nothing.
-pub struct Error {
-    code: Code,
+/// Why a text is not JSON, and where, or why a value cannot be written as JSON: serde_json's
+/// `Error` for a fault of its syntax, in its words. `Display` writes `<message> at line L column
+/// C`, or the message alone when there is no position (an error of [`to_value`] or
+/// [`to_string`]). It owns nothing, so a result of it is taken by `expect` or `ok`.
+pub struct SyntaxError: copy forget {
+    code: ErrorCode,
     line: usize,
     column: usize,
 }
 
-/// The kind of an [`Error`]: serde_json's `Category`.
-pub enum Category: copy {
-    /// Reading or writing the underlying bytes failed: never, over a view or a `String`.
-    Io,
-    /// The text is not JSON.
-    Syntax,
-    /// The text is JSON, but not of the type asked for.
-    Data,
-    /// The text ended before the value did.
-    Eof,
-}
-
-/// As written: `Syntax`.
-impl Debug for Category {
-    fn debug(&self) with Fmt {
-        put_str(match self {
-            Category::Io => "Io",
-            Category::Syntax => "Syntax",
-            Category::Data => "Data",
-            Category::Eof => "Eof",
-        })
-    }
-}
-
-impl<r> Error in r {
-    /// A data error with no position, worded as serde_json's `Error` words what a decoder
-    /// raises (serde's `de::Error::invalid_type`, `missing_field`, `custom`, ...): as
-    /// `DataError`'s `Display`, but a unit is `null` and a float is in serde_json's layout.
-    pub fn data(d: &DataError) -> Error in r with Alloc in r {
-        let x = JsonData { d: *d };
-        let m: String in r = String::new();
-        m.push_fmt(&x);
-        Error { code: Code::Message(m), line: 0, column: 0 }
-    }
-
-    // A syntax error at `line` and `column` (0 and 0: no position).
-    fn syntax(c: ErrorCode, line: usize, column: usize) -> Error in r {
-        Error { code: Code::Syntax(c), line, column }
-    }
-}
-
-impl Error {
+impl SyntaxError {
     /// The line of the fault, from 1; 0 when the error has no position.
     pub fn line(&self) -> usize {
         self.line
@@ -949,57 +891,19 @@ impl Error {
         self.column
     }
 
-    /// Which kind of error it is (serde_json's `classify`).
-    pub fn classify(&self) -> Category {
-        match &self.code {
-            Code::Syntax(c) => c.category(),
-            Code::Message(_) => Category::Data,
-        }
-    }
-
-    /// Whether reading the bytes failed: never here.
-    pub fn is_io(&self) -> Bool {
-        false
-    }
-
-    /// Whether the text is not JSON.
-    pub fn is_syntax(&self) -> Bool {
-        match self.classify() {
-            Category::Syntax => true,
-            _ => false,
-        }
-    }
-
-    /// Whether the text is JSON of another type than asked.
-    pub fn is_data(&self) -> Bool {
-        match self.classify() {
-            Category::Data => true,
-            _ => false,
-        }
-    }
-
-    /// Whether the text ended too early.
+    /// Whether the text ended before the value did: a reader of a stream may wait for more.
     pub fn is_eof(&self) -> Bool {
-        match self.classify() {
-            Category::Eof => true,
-            _ => false,
-        }
-    }
-
-    // The message alone.
-    fn put_message(&self) with Fmt {
-        match &self.code {
-            Code::Syntax(c) => put_str(c.text()),
-            Code::Message(m) => m.fmt(),
-        }
+        self.code is ErrorCode::EofWhileParsingList
+            | ErrorCode::EofWhileParsingObject
+            | ErrorCode::EofWhileParsingString
+            | ErrorCode::EofWhileParsingValue
     }
 }
 
-/// serde_json's `Display for Error`: the message, then ` at line L column C` when the error has
-/// a position.
-impl Display for Error {
+/// The message, then ` at line L column C` when the error has a position.
+impl Display for SyntaxError {
     fn fmt(&self) with Fmt {
-        self.put_message();
+        put_str(self.code.text());
         if self.line != 0 {
             put_str(" at line ");
             self.line.fmt();
@@ -1010,18 +914,60 @@ impl Display for Error {
 }
 
 /// serde_json's `Debug for Error`: `Error("expected value", line: 1, column: 1)`.
-impl Debug for Error {
+impl Debug for SyntaxError {
     fn debug(&self) with Fmt {
         put_str("Error(");
-        match &self.code {
-            Code::Syntax(c) => c.text().debug(),
-            Code::Message(m) => m.debug(),
-        };
+        self.code.text().debug();
         put_str(", line: ");
         self.line.fmt();
         put_str(", column: ");
         self.column.fmt();
         put_str(")")
+    }
+}
+
+/// Why reading a type from JSON failed: serde_json's whole `Error`, for a function that both reads
+/// a text and takes a value from it, where a `?` on a [`SyntaxError`] makes one. `Display` is the
+/// message, and an `Error in r` owns a data error's in region `r`.
+pub enum Error {
+    /// The text is not JSON, or a value cannot be written as JSON.
+    from Syntax(SyntaxError),
+    /// The value is JSON, but not of the type asked for: the message ([`Error::data`]).
+    Data(String),
+}
+
+impl<r> Error in r {
+    /// A data error, worded as serde_json's `Error` words what a decoder raises (serde's
+    /// `de::Error::invalid_type`, `missing_field`, `custom`, ...): as `DataError`'s `Display`, but
+    /// a unit is `null` and a float is in serde_json's layout.
+    pub fn data(d: &DataError) -> Error in r with Alloc in r {
+        let x = JsonData { d: *d };
+        let m: String in r = String::new();
+        m.push_fmt(&x);
+        Error::Data(m)
+    }
+}
+
+impl Display for Error {
+    fn fmt(&self) with Fmt {
+        match self {
+            Error::Syntax(e) => e.fmt(),
+            Error::Data(m) => m.fmt(),
+        }
+    }
+}
+
+/// serde_json's `Debug for Error`: `Error("missing field `id`", line: 0, column: 0)`.
+impl Debug for Error {
+    fn debug(&self) with Fmt {
+        match self {
+            Error::Syntax(e) => e.debug(),
+            Error::Data(m) => {
+                put_str("Error(");
+                m.debug();
+                put_str(", line: 0, column: 0)")
+            },
+        }
     }
 }
 
@@ -1628,7 +1574,7 @@ impl Display for Pretty {
 
 // The text of `x`, compact or pretty: a pass that measures it and finds a key that cannot be
 // one, then one allocation and the pass that writes it.
-fn text_of<T: Encode, r>(x: &T, pretty: Bool) -> Result<String in r, Error in r> with Alloc in r {
+fn text_of<T: Encode, r>(x: &T, pretty: Bool) -> Result<String in r, SyntaxError> with Alloc in r {
     let n: usize = 0;
     let s = Layout::new(pretty);
     let res = with Measure(&mut n) {
@@ -1636,7 +1582,7 @@ fn text_of<T: Encode, r>(x: &T, pretty: Bool) -> Result<String in r, Error in r>
         x.encode();
         Ok(())
     };
-    if let Err(c) = res { return Err(Error::syntax(c, 0, 0)) };
+    if let Err(code) = res { return Err(SyntaxError { code, line: 0, column: 0 }) };
     let out: String in r = String::with_capacity(n);
     out.push_fmt(&Encoded { x, pretty });
     Ok(out)
@@ -1647,14 +1593,14 @@ fn text_of<T: Encode, r>(x: &T, pretty: Bool) -> Result<String in r, Error in r>
 /// fails only for a map key that is not a string, an integer, a float, a `Bool`, a `char` or a
 /// variant without payload (`key must be a string`), or a key that is an infinite or NaN float.
 /// The text is measured first, so the `String` is allocated once at its length.
-pub fn to_string<T: Encode, r>(x: &T) -> Result<String in r, Error in r> with Alloc in r {
+pub fn to_string<T: Encode, r>(x: &T) -> Result<String in r, SyntaxError> with Alloc in r {
     text_of(x, false)
 }
 
 /// `x` as pretty JSON text: serde_json's `to_string_pretty` (its `PrettyFormatter`): each element
 /// and member on a line of its own, indented two spaces a level, `": "` after a key, and `[]` and
 /// `{}` for empty containers. Fails as [`to_string`] does.
-pub fn to_string_pretty<T: Encode, r>(x: &T) -> Result<String in r, Error in r> with Alloc in r {
+pub fn to_string_pretty<T: Encode, r>(x: &T) -> Result<String in r, SyntaxError> with Alloc in r {
     text_of(x, true)
 }
 
@@ -2059,7 +2005,7 @@ impl<r> Reader in r {
     /// The next value (serde_json's `Value::deserialize`), in region `r`: on a fault, the first
     /// in input order, as serde_json reports it, at its line and column. The value read so far is
     /// dropped and the reader is left where the fault is.
-    pub fn value(&mut self) -> Result<Json in r, Error in r> with Alloc in r {
+    pub fn value(&mut self) -> Result<Json in r, SyntaxError> with Alloc in r {
         let res: Result<Json in r, Fault> = self.parse_value();
         match res {
             Ok(v) => Ok(v),
@@ -2069,7 +2015,7 @@ impl<r> Reader in r {
 
     /// Only whitespace follows (serde_json's `Deserializer::end`): else `trailing characters`
     /// at the first byte that is not.
-    pub fn end(&mut self) -> Result<Unit, Error in r> {
+    pub fn end(&mut self) -> Result<Unit, SyntaxError> {
         match self.ws() {
             Some(_) => Err(located(self.b, self.peek_error(ErrorCode::TrailingCharacters))),
             None => Ok(()),
@@ -2602,7 +2548,7 @@ impl<r> Reader in r {
 
 // The error a fault in `b` becomes: its line (from 1) and column (bytes from its line's start)
 // as serde_json's `position_of_index` counts them.
-fn located<r>(b: &[u8], f: Fault) -> Error in r {
+fn located(b: &[u8], f: Fault) -> SyntaxError {
     let i = if f.at < b.len() { f.at } else { b.len() };
     let head = &b[..i];
     let start = match rfind_byte(head, b'\n') {
@@ -2615,14 +2561,14 @@ fn located<r>(b: &[u8], f: Fault) -> Error in r {
         line +%= 1;
         k = find(head, k +% 1, b'\n')
     }
-    Error::syntax(f.code, line, (i -% start).saturating_sub(f.back))
+    SyntaxError { code: f.code, line, column: (i -% start).saturating_sub(f.back) }
 }
 
 /// The JSON text `b` as a value in region `r`: serde_json's `from_slice::<Value>` (and
 /// `from_str`). Strict RFC 8259; an object's later duplicate key replaces the earlier; at most
 /// 128 levels deep; only whitespace may follow the value. A fault is the first in input order,
 /// in serde_json's words at its line and column: `expected value at line 1 column 1`.
-pub fn from_slice<r>(b: &[u8]) -> Result<Json in r, Error in r> with Alloc in r {
+pub fn from_slice<r>(b: &[u8]) -> Result<Json in r, SyntaxError> with Alloc in r {
     let rd: Reader in r = Reader::new(b);
     let v: Json in r = rd.value()?;
     rd.end()?;
@@ -2868,7 +2814,7 @@ impl<r> Builder in r {
 /// an object (its members then in key order, as a `Map` keeps them), a sequence or tuple an
 /// array, `None` and `Unit` `Null`, a variant as `to_string` writes it, and a non-finite float
 /// `Null`. Fails as [`to_string`] does, for a map key that cannot be a string.
-pub fn to_value<T: Encode, r>(x: &T) -> Result<Json in r, Error in r> with
+pub fn to_value<T: Encode, r>(x: &T) -> Result<Json in r, SyntaxError> with
     Alloc in r {alloc: tail},
 {
     let b: Builder in r = Builder { stack: Buf::new(), done: Json::Null, key: false };
@@ -2880,9 +2826,9 @@ pub fn to_value<T: Encode, r>(x: &T) -> Result<Json in r, Error in r> with
     destroy stack;
     match res {
         Ok(_) => Ok(done),
-        Err(c) => {
+        Err(code) => {
             destroy done;
-            Err(Error::syntax(c, 0, 0))
+            Err(SyntaxError { code, line: 0, column: 0 })
         },
     }
 }
@@ -3551,6 +3497,9 @@ handler ValueReader<T>(mut w: &mut Walk) for Decoder -> Result<T, Error> with Al
     tail fn read_map_end() {
         self.w.leave()
     }
+    // The value read holds itself no deeper than the `Json` it is read from does.
+    tail fn nest() {}
+    tail fn unnest() {}
     tail fn mark() {
         Mark::at(self.w.at)
     }
