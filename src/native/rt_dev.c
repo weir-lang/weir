@@ -703,7 +703,9 @@ static int conn_socket(Entry *e) {
   int fd = dev_socket();
   if (fd < 0) return errno;
   e->fd = fd;
-  uint32_t ip = weir_dev_addr_ip(e->op.x);
+  int64_t to = 0;
+  weir_dev_addr_read(e->op.buf, e->op.len, &to); /* `weir_dev_operand_err` admitted it */
+  uint32_t ip = weir_dev_addr_ip(to);
 #if defined(__APPLE__)
   /* Linux connects a destination of 0.0.0.0 to loopback (systems.md §11.5); BSD to the primary
    * interface's address, where a loopback listener is not. */
@@ -711,7 +713,7 @@ static int conn_socket(Entry *e) {
 #endif
   memset(&e->sa, 0, sizeof e->sa);
   e->sa.sin_family = AF_INET;
-  e->sa.sin_port = htons(weir_dev_addr_port(e->op.x));
+  e->sa.sin_port = htons(weir_dev_addr_port(to));
   e->sa.sin_addr.s_addr = htonl(ip);
   return 0;
 }
@@ -765,11 +767,14 @@ static int sync_step(Entry *e, int64_t *val) {
     *val = err;
     return err ? -1 : 1;
   }
-  case WEIR_DEV_LISTEN:
+  case WEIR_DEV_LISTEN: {
     /* `weir_dev_operand_err` admitted the address and a backlog of at least 1; the kernel caps a
      * backlog at somaxconn, so one past INT_MAX is the same request. */
-    r = listen_on(op->x, op->y > INT_MAX ? INT_MAX : (int)op->y);
+    int64_t at = 0;
+    weir_dev_addr_read(op->buf, op->len, &at);
+    r = listen_on(at, op->x > INT_MAX ? INT_MAX : (int)op->x);
     break;
+  }
   case WEIR_DEV_SHUTDOWN:
     /* `how` is 0, 1 or 2 (`weir_dev_operand_err`), SHUT_RD, SHUT_WR and SHUT_RDWR. */
     r = shutdown((int)op->fd, (int)op->x);
@@ -3428,7 +3433,7 @@ void weir_dev_submit(int worker, uint64_t key, const WeirDevOp *op) {
     cq_push(w, key, 0, EINVAL);
     return;
   }
-  err = weir_dev_operand_err(op->op, op->x, op->y);
+  err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
   if (err) {
     cq_push(w, key, 0, err);
     return;
@@ -3526,7 +3531,7 @@ static void run_abandon(Entry *e) {
 }
 
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y);
+  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
   if (err) {
     *val = err;
     return 0;
@@ -3576,7 +3581,7 @@ void weir_dev_cancel_fd_signal(int fd) { wake_post(fd); }
 void weir_dev_cancel_fd_close(int fd) { wake_close(fd); }
 
 int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y);
+  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
   if (err) {
     *val = err;
     return 0;
@@ -3635,6 +3640,11 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
 }
 
 int weir_dev_try(const WeirDevOp *op, int64_t *val) {
+  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  if (err) {
+    *val = err;
+    return -1;
+  }
   int fd = (int)op->fd;
   for (;;) {
     ssize_t n;

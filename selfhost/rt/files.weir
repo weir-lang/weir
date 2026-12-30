@@ -9,10 +9,10 @@ use rt::confine::{};
 use rt::futex::{Futex, Word, lock, unlock};
 use rt::handed::{preopen};
 use rt::maps::{Leases, Memory, hold, let_go};
-use rt::op::{CLOSE, CWD, FSTAT, LIST, MKDIRAT, OPENAT, Op, PREOPEN, READLINKAT, READ_AT, REMOVEAT};
-use rt::op::{RENAMEAT, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
+use rt::op::{CLOSE, CWD, FSTAT, LINKAT, LIST, LOCK, MKDIRAT, OPENAT, Op, PREOPEN, READLINKAT, READ_AT, REMOVEAT};
+use rt::op::{RENAMEAT, SET_SIZE, SIZE, STATAT, SYMLINKAT, SYNC, WRITE_AT};
 use rt::paths::{CLOEXEC, CREAT, EXCL, Errno, FOLDER, Files, HERE, INTR, INVAL, ISDIR};
-use rt::paths::{Moment, NOCTTY, NOENT, NONBLOCK, Name, Opened, PATH, Path, RANGE, RDWR, REMOVEDIR};
+use rt::paths::{Moment, NOCTTY, NOENT, NONBLOCK, NOSYS, Name, Opened, PATH, Path, RANGE, RDWR, REMOVEDIR};
 use rt::paths::{SOCKET, SPIPE, Stat, TRUNC, WRONLY, directory, failure, nofollow};
 use rt::sys::{At, bytes, bytes_mut, halt};
 
@@ -53,16 +53,27 @@ const O_DIR: i64 = 32;
 
 const O_MAP: i64 = 64;
 
+const O_APPEND: i64 = 128;
+
+const O_NOFOLLOW: i64 = 256;
+
+// The permissions a creation may ask for.
+const MODES: i64 = 0o777;
+
 // `flags` as the kernel takes them, where they are in OPENAT's domain (R-Path clause 2).
 fn asked(flags: i64) -> Option<i32> {
     let has = |f: i64| flags & f != 0;
     let base = CLOEXEC | NOCTTY;
-    if flags & !127 != 0 { return None };
+    if flags & !511 != 0 { return None };
     if has(O_DIR) {
-        return if flags & !(O_DIR | O_READ) == 0 { Some(base | directory()) } else { None }
+        return if flags & !(O_DIR | O_READ | O_NOFOLLOW) == 0 {
+            Some(base | directory())
+        } else {
+            None
+        }
     };
     let writes = has(O_WRITE);
-    if !writes && (!has(O_READ) || has(O_CREATE | O_TRUNC)) { return None };
+    if !writes && (!has(O_READ) || has(O_CREATE | O_TRUNC | O_APPEND)) { return None };
     if writes && has(O_MAP) || has(O_EXCL) && !has(O_CREATE) { return None };
     let f = base;
     if writes { f |= if has(O_READ) { RDWR } else { WRONLY } };
@@ -76,6 +87,8 @@ fn asked(flags: i64) -> Option<i32> {
 
 fn open(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Leases, Memory {
     let flags = asked(op.x).ok_or(INVAL)?;
+    if op.y & !MODES != 0 { return Err(INVAL) };
+    if op.x & (O_APPEND | O_NOFOLLOW) != 0 || op.y != 0o644 { return Err(NOSYS) };
     let mode = if flags & CREAT != 0 { 0o644 } else { 0 };
     let fd = Path::of(op.buf, op.len)?.open(op.fd.wrap(), flags, mode)?;
     if op.x & O_MAP != 0 && let Err(e) = hold(fd) {
@@ -94,6 +107,8 @@ fn entry(at: usize, len: usize) -> Result<Path, Errno> {
 }
 
 fn make(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
+    if op.x & !MODES != 0 { return Err(INVAL) };
+    if op.x != 0o755 { return Err(NOSYS) };
     let p = entry(op.buf, op.len)?;
     let d = p.parent(op.fd.wrap())?;
     mkdirat(d.fd, p.last(), 0o755)
@@ -110,6 +125,8 @@ fn remove(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
 }
 
 fn rename(op: &Op) -> Result<Unit, Errno> with Alloc, Files {
+    if !(0 <= op.x <= 2) { return Err(INVAL) };
+    if op.x != 0 { return Err(NOSYS) };
     let from_ = Path::of(op.buf, op.len)?;
     let to = Path::of(op.buf2, op.len2)?;
     if from_.is_dots() || to.is_dots() { return Err(INVAL) };
@@ -462,6 +479,7 @@ fn run(op: &Op) -> Result<i64, Errno> with Alloc, Device, Files, Futex, Leases, 
         FSTAT => stat(fd, op.buf, op.len),
         READLINKAT => read_link(op),
         CLOSE => nothing(closed(fd, op.y != 0)),
+        LINKAT | SET_SIZE | LOCK => Err(NOSYS),
         READ_AT | WRITE_AT => loop {
             let r = positioned(op);
             if r != Err(INTR) { return r }

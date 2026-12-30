@@ -617,10 +617,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 };
                 let ready = self.enabled_loopback(t);
                 match usize::try_from(i).ok().and_then(|i| ready.get(i).copied()) {
-                    Some(j) => Value::Int(self.loopback_label(t, j, peer)),
+                    Some(j) => Value::Int(self.loopback_label(t, j, peer)?),
                     None => Value::Int(-1),
                 }
             }
+            // No simulated wait has a deadline yet (`ENOSYS`), so there is none to count or end.
+            SlotOp::Timed | SlotOp::EndAt => Value::Int(0),
+            SlotOp::UntilAt => Value::Int(i64::MAX),
             SlotOp::ReapAt | SlotOp::FailAt | SlotOp::ShortAt => {
                 let mut int = || match vals.pop() {
                     Some(Value::Int(x)) => Ok(x),

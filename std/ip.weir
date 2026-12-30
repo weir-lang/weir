@@ -397,16 +397,17 @@ impl Ord for SocketAddr = DeriveOrd;
 
 impl Hash for SocketAddr = DeriveHash;
 
-// The device's address record (std/device.weir `op_sockname`): the family, a zero, the port
-// little-endian, the octets in order, then an IPv6 address's scope little-endian.
-const FAMILY: usize = 0;
-const PORT: usize = 2;
-const OCTETS: usize = 4;
-const SCOPE: usize = 20;
-const RECORD_V4: usize = 8;
-const RECORD: usize = 24;
-const IPV4: u8 = 4;
-const IPV6: u8 = 6;
+// The device's address record (std/device.weir `op_sockname`), one `const` a field of the
+// compiler's `AddrField`: the family, a zero, the port little-endian, the octets in order, then an
+// IPv6 address's scope little-endian.
+const ADDR_FAMILY: usize = 0;
+const ADDR_PORT: usize = 2;
+const ADDR_IP: usize = 4;
+const ADDR_SCOPE: usize = 20;
+const ADDR_LEN: usize = 8;
+const ADDR_LEN_V6: usize = 24;
+const ADDR_IPV4: u8 = 4;
+const ADDR_IPV6: u8 = 6;
 
 impl SocketAddr {
     /// `ip` at `port`.
@@ -469,18 +470,18 @@ impl SocketAddr {
     /// The record the device operations take for this address (`std::device`'s `op_connect`,
     /// `op_listen`): for the author of an executor of `std::net::Net`.
     pub fn to_record(self) -> [u8; 24] {
-        let b = [0u8; RECORD];
-        store_le::<u16>(&mut b, PORT, self.port);
+        let b = [0u8; ADDR_LEN_V6];
+        store_le::<u16>(&mut b, ADDR_PORT, self.port);
         match self.ip {
             V4(a) => {
-                b[FAMILY] = IPV4;
-                store_be::<u32>(&mut b, OCTETS, a.bits)
+                b[ADDR_FAMILY] = ADDR_IPV4;
+                store_be::<u32>(&mut b, ADDR_IP, a.bits)
             },
             V6(a) => {
-                b[FAMILY] = IPV6;
-                store_be::<u64>(&mut b, OCTETS, a.hi);
-                store_be::<u64>(&mut b, OCTETS + 8, a.lo);
-                store_le::<u32>(&mut b, SCOPE, self.scope)
+                b[ADDR_FAMILY] = ADDR_IPV6;
+                store_be::<u64>(&mut b, ADDR_IP, a.hi);
+                store_be::<u64>(&mut b, ADDR_IP + 8, a.lo);
+                store_le::<u32>(&mut b, ADDR_SCOPE, self.scope)
             },
         };
         b
@@ -489,15 +490,18 @@ impl SocketAddr {
     /// The address of a record the device wrote (`op_sockname`), `None` for one that is too short
     /// for its family or of another.
     pub fn from_record(b: &[u8]) -> Option<SocketAddr> {
-        if b.len() < RECORD_V4 { return None };
-        let port = load_le::<u16>(b, PORT);
-        if b[FAMILY] == IPV4 {
-            let ip = V4(Ipv4Addr { bits: load_be::<u32>(b, OCTETS) });
+        if b.len() < ADDR_LEN { return None };
+        let port = load_le::<u16>(b, ADDR_PORT);
+        if b[ADDR_FAMILY] == ADDR_IPV4 {
+            let ip = V4(Ipv4Addr { bits: load_be::<u32>(b, ADDR_IP) });
             return Some(SocketAddr::new(ip, port))
         };
-        if b[FAMILY] != IPV6 || b.len() < RECORD { return None };
-        let ip = V6(Ipv6Addr { hi: load_be::<u64>(b, OCTETS), lo: load_be::<u64>(b, OCTETS + 8) });
-        Some(SocketAddr { ip, port, scope: load_le::<u32>(b, SCOPE) })
+        if b[ADDR_FAMILY] != ADDR_IPV6 || b.len() < ADDR_LEN_V6 { return None };
+        let ip = V6(Ipv6Addr {
+            hi: load_be::<u64>(b, ADDR_IP),
+            lo: load_be::<u64>(b, ADDR_IP + 8),
+        });
+        Some(SocketAddr { ip, port, scope: load_le::<u32>(b, ADDR_SCOPE) })
     }
 }
 

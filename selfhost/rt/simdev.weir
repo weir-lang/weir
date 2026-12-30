@@ -11,7 +11,7 @@ use std::deque::{Deque};
 use std::id::{DeriveId, Id, Table};
 use std::result::{catch};
 use rt::simfs::{Access, NodeId, Opened, Refused, Stat, Told, Tree};
-use rt::simfs::{EBADF, EINVAL, EIO, EISDIR, ERANGE};
+use rt::simfs::{EBADF, EINVAL, EIO, EISDIR, ENOSYS, ERANGE};
 
 const ESPIPE: Refused = Refused::Errno(29);
 const EPIPE: Refused = Refused::Errno(32);
@@ -33,6 +33,11 @@ impl Eq for Handle = DeriveEq;
 
 // ── Addresses ──
 
+// A wait's deadline, which no simulated wait has yet.
+pub fn forever(until: i64) with Throw<Refused> {
+    if until != i64::MAX { throw(ENOSYS) }
+}
+
 pub struct Addr: forget copy {
     pub ip: u32,
     pub port: u16,
@@ -44,6 +49,15 @@ const ANY: u32 = 0;
 const LOOPBACK: u32 = 0x7f00_0001;
 
 impl Addr {
+    // Of the record `b` starts with (docs/systems.md §27.2).
+    pub fn of_record(b: &[u8]) -> Addr with Throw<Refused> {
+        match b {
+            [4, 0, ..] if 8 <= b.len() => Addr { ip: load_be(b, 4), port: load_le(b, 2) },
+            [6, 0, ..] if 24 <= b.len() => throw(ENOSYS),
+            _ => throw(EINVAL),
+        }
+    }
+
     // Whether two sockets, one at each, would share an address.
     fn overlaps(self, o: Addr) -> Bool {
         self.port == o.port && (self.ip == o.ip || self.ip == ANY || o.ip == ANY)
@@ -419,9 +433,15 @@ impl Sim {
     }
 
     // Port 0 is one the device picks.
-    pub fn listen(&mut self, addr: Addr, backlog: i64) -> Handle with Alloc, Panic, Throw<Refused> {
+    pub fn listen(&mut self, addr: Addr, backlog: i64, flags: i64) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !(flags is 0 | 1) { throw(EINVAL) };
         let backlog = usize::try_from(backlog) ?? 0;
         if backlog == 0 { throw(EINVAL) };
+        if flags != 0 { throw(ENOSYS) };
         if addr.port == 0 { addr.port = self.ports.free() ?? throw(EADDRINUSE) };
         if self.is_taken(addr) { throw(EADDRINUSE) };
         self.ports.hold(addr.port);
@@ -588,13 +608,15 @@ impl Sim {
         self.add(Desc::Dir(n), owes)
     }
 
-    pub fn open(&mut self, dir: Handle, path: &[u8], flags: i64) -> Handle with
+    pub fn open(&mut self, dir: Handle, path: &[u8], flags: i64, mode: i64) -> Handle with
         Alloc,
         Panic,
         Throw<Refused>,
     {
         let dir = self.dir(dir);
         let how = Access::of(flags) ?? throw(EINVAL);
+        if mode & !0o777 != 0 { throw(EINVAL) };
+        if mode != 0o644 { throw(ENOSYS) };
         match self.tree.open(dir, path, how) {
             Dir(n) => self.open_dir(n),
             File(n) => {
@@ -611,7 +633,9 @@ impl Sim {
         }
     }
 
-    pub fn mkdir(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
+    pub fn mkdir(&mut self, dir: Handle, path: &[u8], mode: i64) with Alloc, Panic, Throw<Refused> {
+        if mode & !0o777 != 0 { throw(EINVAL) };
+        if mode != 0o755 { throw(ENOSYS) };
         self.tree.mkdir(self.dir(dir), path)
     }
 
@@ -619,11 +643,13 @@ impl Sim {
         self.tree.remove(self.dir(dir), path)
     }
 
-    pub fn rename(&mut self, dir: Handle, from: &[u8], to: &[u8]) with
+    pub fn rename(&mut self, dir: Handle, from: &[u8], to: &[u8], how: i64) with
         Alloc,
         Panic,
         Throw<Refused>,
     {
+        if !(how is 0 | 1 | 2) { throw(EINVAL) };
+        if how != 0 { throw(ENOSYS) };
         self.tree.rename(self.dir(dir), from, to)
     }
 
