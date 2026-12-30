@@ -34,14 +34,14 @@
 // points (`get`, `None` elsewhere). No row here has `Panic`: an index the facts cannot prove is
 // re-tested.
 use buf::{Buf};
-use bytes::{ParseIntError, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, rfind};
+use bytes::{Lines, ParseIntError, Split, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, lines, rfind, splitn_utf8};
 use clone::{Clone};
 use cmp::{Eq, Ord, Hash, Hasher, KeyView};
 use default::{Default};
 use iter::{Iterator, FromIterator};
 use option::{};
 use result::{};
-use str::{Lines, Split, lines_text, split_text, trim_text, trim_text_end, trim_text_start};
+use str::{text_word, trim_text, trim_text_end, trim_text_start};
 use tuple::{};
 use unicode::{to_lowercase, to_uppercase};
 use utf8::{ceil_char_boundary, floor_char_boundary, seq_at, seq_len, subpart_at, valid_up_to};
@@ -316,20 +316,27 @@ impl Utf8View {
     }
 
     /// The pieces between occurrences of `sep`, empty pieces included (Rust's `str::split`;
-    /// `std::str::split_text` says how an empty `sep` splits), each a view.
+    /// an empty `sep` is between each two characters and at both ends), each a view.
     pub fn split(self, sep: Utf8View) -> Utf8Split {
-        Utf8Split { pieces: split_text(self.b, usize::MAX, sep.b) }
+        Utf8Split { pieces: splitn_utf8(self.b, usize::MAX, sep.b) }
     }
 
     /// At most `n` pieces between occurrences of `sep`, the last all of what remains (Rust's
     /// `str::splitn`).
     pub fn splitn(self, n: usize, sep: Utf8View) -> Utf8Split {
-        Utf8Split { pieces: split_text(self.b, n, sep.b) }
+        Utf8Split { pieces: splitn_utf8(self.b, n, sep.b) }
     }
 
     /// Its lines ([`Utf8Lines`]), each a view.
     pub fn lines(self) -> Utf8Lines {
-        Utf8Lines { lines: lines_text(self.b) }
+        Utf8Lines { lines: lines(self.b) }
+    }
+
+    /// Its words: the runs between Unicode white space, none of them empty (Rust's
+    /// `split_whitespace`), each a view. Bytes whose words are apart by ASCII white space alone
+    /// have the quicker [`std::bytes::split_ascii_whitespace`].
+    pub fn split_whitespace(self) -> Utf8Words {
+        Utf8Words { rest: self }
     }
 
     /// It without leading and trailing Unicode white space (Rust's `str::trim`).
@@ -399,6 +406,24 @@ impl Iterator for Utf8Split {
 
     fn next(&mut self) -> Option<Utf8View> {
         Some(Utf8View { b: self.pieces.next()? })
+    }
+}
+
+/// The words of a [`Utf8View`], from [`Utf8View::split_whitespace`], each a view.
+pub struct Utf8Words: copy {
+    rest: Utf8View,
+}
+
+impl Iterator for Utf8Words {
+    type Item = Utf8View;
+
+    fn next(&mut self) -> Option<Utf8View> {
+        let text = self.rest.trim_start();
+        let end = text_word(text.b);
+        if end == 0 { return None };
+        let (word, rest) = text.split_at(end)?;
+        self.rest = rest;
+        Some(word)
     }
 }
 
@@ -1196,15 +1221,15 @@ impl<r> String in r {
         if m <= n && &b[n - m..] == p { Some(&b[..n - m]) } else { None }
     }
 
-    /// The pieces of its text between occurrences of `sep` (`std::str::split_text`): views
+    /// The pieces of its text between occurrences of `sep` ([`std::bytes::splitn_utf8`]): views
     /// borrowing the string, which may be kept side by side while it is unchanged.
     pub fn split(&self, sep: &[u8]) -> Split {
-        split_text(self.as_bytes(), usize::MAX, sep)
+        splitn_utf8(self.as_bytes(), usize::MAX, sep)
     }
 
     /// At most `n` pieces between occurrences of `sep`, the last all of what remains.
     pub fn splitn(&self, n: usize, sep: &[u8]) -> Split {
-        split_text(self.as_bytes(), n, sep)
+        splitn_utf8(self.as_bytes(), n, sep)
     }
 
     /// Its text before the first `sep` and after it, or `None` (Rust's `split_once`).
@@ -1240,9 +1265,9 @@ impl<r> String in r {
         if i <= j <= b.len() { Some((&b[..i], &b[j..])) } else { None }
     }
 
-    /// Its lines (`std::str::lines_text`), views borrowing the string.
+    /// Its lines ([`std::bytes::lines`]), views borrowing the string.
     pub fn lines(&self) -> Lines {
-        lines_text(self.as_bytes())
+        lines(self.as_bytes())
     }
 
     /// Its text without leading and trailing Unicode white space; a view.
