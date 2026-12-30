@@ -1,0 +1,295 @@
+//! Directed graphs whose nodes are the numbers `0..n`, or ids of a [`Table`](std::id::Table)
+//! (`std::id`). [`Edges`] keeps the edges of every node in one buffer, made of `(from, to)` pairs in
+//! any order. Of it: the nodes that reach each other, as [`Components`]; an order in which each node
+//! follows all it leads to, or a cycle that rules one out; and all that some nodes reach. Each is
+//! O(nodes + edges), with no recursion, so a long chain needs no deep stack.
+//!
+//! What to build first, where an edge leads from a target to one it needs:
+//!
+//! ```weir
+//! use std::graph::{Edges};
+//! use std::string::{println};
+//!
+//! fn main() with Alloc, Panic, Stdout {
+//!     let names = ["app", "net", "log", "std"];
+//!     let needs = [(0u32, 1u32), (0, 2), (1, 2), (2, 3), (1, 3)];
+//!     match Edges::from_pairs(names.len(), &needs).order() {
+//!         Ok(all) => for &t in &all { println(names[t]) },
+//!         Err(cycle) => println(f"{names[usize::from(cycle[0])]} needs itself"),
+//!     }
+//! }
+//!
+//! //> std
+//! //> log
+//! //> net
+//! //> app
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+use buf::{Buf};
+use id::{BitSet, Id};
+use option::{};
+use slice::{};
+
+/// The edges of a directed graph, those that leave a node beside each other. Nodes are named by `I`
+/// (`std::id`'s `Id`: an integer, or a type of the program's own over one); an edge is what it leads
+/// to, a node, or a `T` that says more, such as a node and a weight. It does not change: it is made
+/// anew of other pairs.
+pub struct Edges<I, T> {
+    // Those of node `n` are `to[at[n]..at[n + 1]]`.
+    at: Buf<usize>,
+    to: Buf<T>,
+}
+
+impl<I: Id + copy, T: copy + owned, r> Edges<I, T> in r {
+    /// The graph of the nodes numbered `0..nodes` with an edge for each pair `(from, to)`, the edges
+    /// of a node in the order of their pairs; a pair that comes twice is two edges. A `panic` where a
+    /// `from` is no node. Two passes over the pairs, two allocations.
+    pub fn from_pairs(nodes: usize, pairs: &[(I, T)]) -> Edges<I, T> in r with
+        Alloc in r,
+        Panic {panic: raise},
+    {
+        // `at[n + 2]` counts the edges of `n`; summed, `at[n + 1]` is where they start, and once
+        // each edge has moved it by one it is where they end, so where those of `n + 1` start.
+        let at: Buf<usize> in r = Buf::new();
+        at.resize_with(nodes +| 2, || 0);
+        for (from, _) in pairs {
+            let n = &mut at[from.index() + 2];
+            *n += 1
+        };
+        let sum = 0;
+        for n in &mut at {
+            sum += *n;
+            *n = sum
+        };
+        let to: Buf<T> in r = Buf::new();
+        let Some(&(_, any)) = pairs.first() else {
+            at.pop();
+            return Edges { at, to }
+        };
+        to.resize_with(pairs.len(), || any);
+        for &(from, x) in pairs {
+            let next = &mut at[from.index() + 1];
+            let place = &mut to[*next];
+            *place = x;
+            *next += 1
+        };
+        at.pop();
+        Edges { at, to }
+    }
+}
+
+impl<I, T> Edges<I, T> {
+    /// How many nodes there are.
+    pub fn nodes(&self) -> usize {
+        self.at.len() -% 1
+    }
+
+    /// How many edges there are.
+    pub fn len(&self) -> usize {
+        self.to.len()
+    }
+}
+
+impl<I: Id, T> Edges<I, T> {
+    /// The edges that leave `n`, in the order of their pairs, or a `panic` when there is no such node.
+    pub fn of(&self, n: I) -> &{self} [T] with Panic {panic: raise} {
+        let k = n.index();
+        &self.to[self.at[k]..self.at[k + 1]]
+    }
+}
+
+// A node being visited.
+struct Visit: forget copy {
+    node: usize,
+    // The next of its edges to follow, by its place among all.
+    next: usize,
+    // When it was met, counted from 1.
+    met: u32,
+    // Whether an edge of it leads to itself.
+    looped: Bool,
+}
+
+const FULL: Str = "a graph has fewer than 2^31 nodes";
+
+impl<I: Id + copy + forget + owned, r> Edges<I, I> in r {
+    /// The graph with every edge turned round: who leads to a node.
+    pub fn reversed(&self) -> Edges<I, I> in r with Alloc in r, Panic {panic: raise} {
+        let pairs: Buf<(I, I)> in r = Buf::with_capacity(self.to.len());
+        for n in 0..self.nodes() {
+            let from = I::of(n).expect(FULL);
+            for &to in self.of(from) { pairs.push((to, from)) }
+        };
+        Edges::from_pairs(self.nodes(), &pairs)
+    }
+
+    /// The nodes of `from` and all that edges lead to from them, at any distance.
+    pub fn reached(&self, from: &[I]) -> BitSet<I> in r with Alloc in r, Panic {panic: raise} {
+        let met: BitSet<I> in r = BitSet::new();
+        let left: Buf<I> in r = Buf::new();
+        left.extend_from_slice(from);
+        while let Some(n) = left.pop() { if met.insert(n) { left.extend_from_slice(self.of(n)) } };
+        met
+    }
+
+    /// The strongly connected components: two nodes are of one where each reaches the other, so
+    /// every node is of one, often alone. They are numbered so that an edge never leads to a
+    /// greater number: of calls, each function comes after those it calls. A `panic` where an edge
+    /// leads to no node, or at 2^31 nodes.
+    ///
+    /// ```weir
+    /// use std::graph::{Edges};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Panic, Stdout {
+    ///     let calls = Edges::from_pairs(4, &[(0u32, 1u32), (1, 2), (2, 1), (2, 3)]);
+    ///     let groups = calls.components();
+    ///     for g in 0..groups.len() { println(f"{groups.members(g):?}") };
+    ///     println(f"1 calls itself: {groups.on_cycle(1)}, 3: {groups.on_cycle(3)}")
+    /// }
+    ///
+    /// //> [3]
+    /// //> [1, 2]
+    /// //> [0]
+    /// //> 1 calls itself: true, 3: false
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn components(&self) -> Components<I> in r with Alloc in r, Panic {panic: raise} {
+        let nodes = self.nodes();
+        if nodes >> 31 != 0 { panic(FULL) };
+        // Tarjan's algorithm, its stack of calls a buffer. A node's `low` is 0 until it is met, then
+        // the least `met` of what it is known to reach that has no component yet, and once it has one,
+        // number `g`, `u32::MAX - g`, which is more than any `met`: no test tells the two apart.
+        let low: Buf<u32> in r = Buf::new();
+        low.resize_with(nodes, || 0);
+        let calls: Buf<Visit> in r = Buf::new();
+        // Those met that have no component yet, as they were met.
+        let open: Buf<I> in r = Buf::new();
+        let members: Buf<I> in r = Buf::with_capacity(nodes);
+        let starts: Buf<u32> in r = Buf::new();
+        let cyclic: Buf<Bool> in r = Buf::new();
+        let count = 0u32;
+        for root in 0..nodes {
+            if low[root] != 0 { continue };
+            count += 1;
+            let v = Visit { node: root, next: self.at[root], met: count, looped: false };
+            low[root] = count;
+            open.push(I::of(root).expect(FULL));
+            let least = count;
+            loop {
+                if v.next < self.at[v.node + 1] {
+                    let to = self.to[v.next];
+                    let w = to.index();
+                    v.next += 1;
+                    let its = low[w];
+                    if its != 0 {
+                        if its < least { least = its };
+                        v.looped |= w == v.node;
+                        continue
+                    };
+                    low[v.node] = least;
+                    calls.push(v);
+                    count += 1;
+                    v = Visit { node: w, next: self.at[w], met: count, looped: false };
+                    low[w] = count;
+                    open.push(to);
+                    least = count;
+                    continue
+                };
+                if least == v.met {
+                    // All that was met since is of its component.
+                    let from = open.len();
+                    let g = u32::MAX - u32::try_from(starts.len()).expect(FULL);
+                    loop {
+                        from -= 1;
+                        let w = open[from].index();
+                        low[w] = g;
+                        if w == v.node { break }
+                    };
+                    cyclic.push(v.looped || from + 1 < open.len());
+                    starts.push(u32::try_from(members.len()).expect(FULL));
+                    members.extend_from_slice(&open[from..]);
+                    open.truncate(from)
+                } else {
+                    low[v.node] = least
+                };
+                let Some(up) = calls.pop() else { break };
+                // What the node left is known to reach, unless it has a component.
+                let its = low[v.node];
+                v = up;
+                least = low[v.node];
+                if its < least { least = its }
+            }
+        };
+        for g in &mut low { *g = u32::MAX - *g };
+        starts.push(u32::try_from(nodes).expect(FULL));
+        Components { of: low, members, starts, cyclic }
+    }
+
+    /// Every node, each after all that its edges lead to (a topological order, `rev()` for the
+    /// other way round), or, where a node leads back to itself, the nodes of one such cycle: each
+    /// has an edge to the next, and the last to the first.
+    pub fn order(&self) -> Result<Buf<I> in r, Buf<I> in r> with Alloc in r, Panic {panic: raise} {
+        let all = self.components();
+        // Within its component each node leads on to another, so a walk that stays there comes
+        // back to one it has been at.
+        let Some(group) = all.cyclic.position(|c| *c) else {
+            let Components { members, .. } = all;
+            return Ok(members)
+        };
+        let n = all.members(group)[0];
+        let path: Buf<I> in r = Buf::new();
+        let met: BitSet<I> in r = BitSet::new();
+        while met.insert(n) {
+            path.push(n);
+            for &to in self.of(n) {
+                if all.of(to) == group {
+                    n = to;
+                    break
+                }
+            }
+        };
+        let from = path.position(|m| m.index() == n.index()) ?? 0;
+        if from <= path.len() { path.rotate_left(from) };
+        path.truncate(path.len() -% from);
+        Err(path)
+    }
+}
+
+/// The strongly connected components of a graph, numbered from 0, what a node leads to before it:
+/// what [`Edges::components`] answers.
+pub struct Components<I> {
+    of: Buf<u32>,
+    // The nodes by component, those of number `g` being `members[starts[g]..starts[g + 1]]`.
+    members: Buf<I>,
+    starts: Buf<u32>,
+    // Of each component whether it has an edge in it.
+    cyclic: Buf<Bool>,
+}
+
+impl<I> Components<I> {
+    /// How many components there are.
+    pub fn len(&self) -> usize {
+        self.starts.len() -% 1
+    }
+
+    /// The nodes of component `g`, or a `panic` when there are not so many.
+    pub fn members(&self, g: usize) -> &{self} [I] with Panic {panic: raise} {
+        &self.members[usize::from(self.starts[g])..usize::from(self.starts[g + 1])]
+    }
+}
+
+impl<I: Id> Components<I> {
+    /// The number of `n`'s component, or a `panic` when there is no such node. Two nodes of one
+    /// number reach each other; else what is reached has the lesser one.
+    pub fn of(&self, n: I) -> usize with Panic {panic: raise} {
+        usize::from(self.of[n.index()])
+    }
+
+    /// Whether `n` leads back to itself, by an edge of its own or through others, or a `panic`
+    /// when there is no such node.
+    pub fn on_cycle(&self, n: I) -> Bool with Panic {panic: raise} {
+        self.cyclic[self.of(n)]
+    }
+}
