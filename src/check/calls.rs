@@ -6025,7 +6025,10 @@ impl<'p> Checker<'p> {
                     match lent {
                         Some(e) => {
                             set.insert(e);
-                            set.extend(ao.iter().filter(|&&x| ctx.locals[x].kind == LocalKind::Lent));
+                            set.extend(
+                                ao.iter()
+                                    .filter(|&&x| ctx.locals[x].kind == LocalKind::Lent),
+                            );
                             let excl = mutability == Mutability::Mut;
                             let shown: Vec<String> = args.iter().map(print::expr).collect();
                             let elaborated = format!("{callee}({})", shown.join(", "));
