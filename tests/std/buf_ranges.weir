@@ -1,0 +1,173 @@
+// The range edits of `Buf` over every range of small buffers, each against the buffer built by
+// pushes: `swap_range` and `remove_range` of elements that own storage, `replace_range`,
+// `try_replace_range` and `extend_from_within` of `copy` ones, and `swap_range` of `Unit`, whose
+// slots have no size. Those that allocate run under `FailAfter(k)` for each `k` that refuses them,
+// and a refusal leaves both buffers as they were.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::panic::{catch_panic};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// Appends the texts of `from`, `from + 1`, …, `n` of them.
+fn put(v: &mut Buf<String>, from: usize, n: usize) with Alloc {
+    for i in 0..n { v.push(String::from_fmt(&(from +% i))) }
+}
+
+// The same in a buffer with no spare slot.
+fn texts(from: usize, n: usize) -> Buf<String> with Alloc {
+    let v = Buf::with_capacity(n);
+    put(&mut v, from, n);
+    v
+}
+
+fn swapped(n: usize, m: usize) -> usize with Alloc, Panic {
+    let refused = 0;
+    for lo in 0..n + 1 {
+        for hi in lo..n + 1 {
+            let (v, by) = (texts(0, n), texts(90, m));
+            let k = 0;
+            while (with FailAfter(k) { Some(v.swap_range_checked(lo, hi, &mut by)) }).is_none() {
+                assert(v == texts(0, n), "the buffer changed");
+                assert(by == texts(90, m), "the other changed");
+                k += 1
+            };
+            refused += k;
+            let want = texts(0, lo);
+            put(&mut want, 90, m);
+            put(&mut want, hi, n - hi);
+            assert_eq(v, want);
+            assert_eq(by, texts(lo, hi - lo))
+        }
+    }
+    refused
+}
+
+fn removed(n: usize) with Alloc, Panic {
+    for lo in 0..n + 1 {
+        for hi in lo..n + 1 {
+            let v = texts(0, n);
+            v.remove_range_checked(lo, hi);
+            assert_eq(v.capacity(), n);
+            let want = texts(0, lo);
+            put(&mut want, hi, n - hi);
+            assert_eq(v, want)
+        }
+    }
+}
+
+fn numbers(from: usize, n: usize, spare: usize) -> Buf<usize> with Alloc {
+    let v = Buf::with_capacity(n +% spare);
+    for i in 0..n { v.push(from +% i) };
+    v
+}
+
+fn replaced(n: usize, m: usize, spare: usize) -> usize with Alloc, Panic {
+    let refused = 0;
+    let by = numbers(90, m, 0);
+    for lo in 0..n + 1 {
+        for hi in lo..n + 1 {
+            let v = numbers(0, n, spare);
+            let want = numbers(0, lo, 0);
+            want.extend_from_slice(&by);
+            want.extend_from_slice(&numbers(hi, n - hi, 0));
+            let fits = want.len() <= v.capacity();
+            let k = 0;
+            while (with FailAfter(k) { Some(v.replace_range_checked(lo, hi, &by)) }).is_none() {
+                assert(v == numbers(0, n, 0), "the buffer changed");
+                k += 1
+            };
+            assert_eq(k == 0, fits);
+            refused += k;
+            assert(v == want, "replaced otherwise");
+            let v = numbers(0, n, spare);
+            if lo <= hi && hi <= v.len { assert_eq(v.try_replace_range(lo, hi, &by), fits) };
+            assert_eq(v, if fits { want } else { numbers(0, n, 0) })
+        }
+    }
+    refused
+}
+
+fn doubled(n: usize, spare: usize) with Alloc, Panic {
+    for lo in 0..n + 1 {
+        for hi in lo..n + 1 {
+            let v = numbers(0, n, spare);
+            if (with FailAfter(0) { Some(v.extend_from_within_checked(lo, hi)) }).is_none() {
+                assert(spare < hi - lo, "refused where it had room");
+                assert(v == numbers(0, n, 0), "the buffer changed");
+                v.extend_from_within_checked(lo, hi)
+            };
+            let want = numbers(0, n, 0);
+            want.extend_from_slice(&numbers(lo, hi - lo, 0));
+            assert_eq(v, want)
+        }
+    }
+}
+
+fn units(n: usize) -> Buf<Unit> with Alloc {
+    let v = Buf::new();
+    for _ in 0..n { v.push(()) };
+    v
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let refused = 0;
+    for m in 0..4 { refused += swapped(3, m) };
+    println(f"{refused} refused");
+    let (v, by) = (units(5), units(3));
+    v.swap_range_checked(1, 2, &mut by);
+    println(f"{v.len()} {by.len()}");
+    v.remove_range_checked(2, 7);
+    println(&v.len());
+}
+
+#[test]
+fn a_swap_with_nothing_on_one_side() with Alloc, Panic {
+    for n in 0..3 {
+        for m in 0..3 {
+            swapped(n, m);
+        }
+    }
+}
+
+#[test]
+fn a_removed_range_closes_up() with Alloc, Panic {
+    for n in 0..5 { removed(n) }
+}
+
+#[test]
+fn a_replaced_range() with Alloc, Panic {
+    for n in 0..4 {
+        for m in 0..4 {
+            for spare in 0..3 {
+                replaced(n, m, spare);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_range_doubled() with Alloc, Panic {
+    for n in 0..5 { for spare in 0..4 { doubled(n, spare) } }
+}
+
+#[test]
+fn a_range_out_of_bounds_changes_nothing() with Alloc, Panic {
+    let (v, by) = (texts(0, 3), texts(9, 2));
+    let w = numbers(0, 3, 0);
+    for (lo, hi) in [(2usize, 1usize), (0, 4), (4, 4), (usize::MAX, 0)] {
+        assert(catch_panic(|| v.swap_range_checked(lo, hi, &mut by)).is_err(), "swapped");
+        assert(catch_panic(|| v.remove_range_checked(lo, hi)).is_err(), "removed");
+        assert(catch_panic(|| w.replace_range_checked(lo, hi, &[1])).is_err(), "replaced");
+        assert(catch_panic(|| w.extend_from_within_checked(lo, hi)).is_err(), "extended")
+    };
+    assert_eq(v, texts(0, 3));
+    assert_eq(by, texts(9, 2));
+    assert_eq(w, numbers(0, 3, 0))
+}
+
+//> 30 refused
+//> 7 1
+//> 2
+//> outcome: value ()
+//> trace:
