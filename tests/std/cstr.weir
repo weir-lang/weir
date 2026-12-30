@@ -1,0 +1,77 @@
+// `std::cstr` over every run of up to five bytes, each a NUL or not: `CStr::new` takes those whose
+// last byte is their one NUL and says where another stands first, `CStr::until_nul` cuts at the
+// first, `CString` refuses any and gives a buffer back as it came. Then a refused allocation, and
+// one buffer that serves text after text.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::cstr::{CStr, CString, NulError};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+fn main() with Alloc, Panic, Stdout {
+    let taken = 0;
+    for n in 0..6usize {
+        for k in 0..1usize << n {
+            let b: Buf<u8> = Buf::new();
+            for i in 0..n { b.push(if k >> i & 1 == 0 { 0 } else { b'a' }) };
+            let nul = b.position(|x| *x == 0);
+            match CStr::new(&b) {
+                Ok(c) => {
+                    taken += 1;
+                    assert_eq(nul, Some(n - 1));
+                    assert_eq(c.bytes(), &b[..n - 1]);
+                    assert_eq(c.with_nul(), &b[..]);
+                    assert_eq(*c.start(), b[0])
+                },
+                Err(NulError::Inner(at)) => {
+                    assert_eq(nul, Some(at));
+                    assert(at + 1 < n, "before the end")
+                },
+                Err(NulError::Missing) => assert_eq(nul, None),
+            };
+            match CStr::until_nul(&b) {
+                Some(c) => assert_eq(Some(c.bytes().len()), nul),
+                None => assert_eq(nul, None),
+            };
+            match CString::new(&b) {
+                Ok(s) => {
+                    assert_eq(nul, None);
+                    assert_eq(s.as_cstr().bytes(), &b[..]);
+                    assert_eq(CStr::new(s.as_cstr().with_nul()).is_ok(), true)
+                },
+                Err(e) => assert_eq(Some(e), nul.map(|at| NulError::Inner(at))),
+            };
+            let whole = b.clone();
+            match CString::from_buf(b) {
+                Ok(s) => assert_eq(s.into_buf(), whole),
+                Err((back, _)) => assert_eq(back, whole),
+            }
+        }
+    };
+    println(f"{taken} {NulError::Inner(3)}; {NulError::Missing}")
+}
+
+#[test]
+fn allocates_once_or_not_at_all() with Alloc, Panic {
+    assert((with FailAfter(0) { Some(CString::new(b"a").is_ok()) }).is_none(), "one is needed");
+    assert_eq(with FailAfter(1) { Some(CString::new(b"a").is_ok()) }, Some(true));
+    assert_eq(with FailAfter(0) { Some(CString::new(b"a\0b").is_err()) }, Some(true))
+}
+
+#[test]
+fn one_buffer_for_many() with Alloc, Panic {
+    let room: Buf<u8> = Buf::with_capacity(16);
+    for text in [&b"/tmp"[..], &b""[..], &b"fifteen letters"[..]] {
+        room.clear();
+        room.extend_from_slice(text);
+        let made = (with FailAfter(0) { Some(CString::from_buf(room)) }).expect("no allocation");
+        let Ok(c) = made else { panic("no NUL in it") };
+        assert_eq(c.as_cstr().bytes(), text);
+        room = c.into_buf();
+        assert_eq(room.capacity(), 16)
+    }
+}
+
+//> 5 a NUL byte at index 3, inside the text; no NUL byte at the end
+//> outcome: value ()
+//> trace:
