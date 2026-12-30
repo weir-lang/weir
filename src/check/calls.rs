@@ -2603,7 +2603,7 @@ impl<'p> Checker<'p> {
             .map(|(i, t)| {
                 any_handed
                     && gains.get(&i).is_none_or(|from| from.contains(&i))
-                    && self.borrows_beside(t)
+                    && self.idx.borrows_beside(t)
             })
             .collect();
         // An argument's `&mut` pointees.
