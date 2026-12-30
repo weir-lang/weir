@@ -803,7 +803,7 @@ impl<'p> Checker<'p> {
                 got,
                 tys: std::slice::from_ref(ty),
                 origins,
-                code: (&[], &[], &[]),
+                code: CodeArgs::default(),
             };
             let beside = beside_at(&sum.beside_tasks, |_| puts.clone());
             self.entered_beside((ctx, flow), ran, beside, span);

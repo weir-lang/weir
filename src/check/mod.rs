@@ -145,7 +145,7 @@ pub use explain::{Explanation, explain, explain_types};
 pub use probe::TypedExpr;
 use probe::{LineProbe, Probe, Records, SiteProbe};
 use summary::*;
-use tasks::{BesideTasks, PutBy, Ran, Written, beside_at, export_beside};
+use tasks::{BesideTasks, CodeArgs, PutBy, Ran, Written, beside_at, export_beside};
 use tywalk::*;
 use value::*;
 

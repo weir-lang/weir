@@ -70,16 +70,24 @@ pub(super) fn export_beside(
     out
 }
 
+/// The parameters of a function called, with the closure and the argument for each.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CodeArgs<'a> {
+    pub(super) params: &'a [Param],
+    pub(super) closures: &'a [Option<Rc<ClosureSig>>],
+    pub(super) args: &'a [Expr],
+}
+
 /// The code a point runs, for `Checker::entered_beside`: its name in a message, the capabilities
 /// it is supplied, the types and origins of the values it is handed, and, where a summary may
-/// name a callback of its own, its parameters with the closure and argument for each.
+/// name a callback of its own, what it is handed for each parameter.
 #[derive(Clone, Copy)]
 pub(super) struct Ran<'a> {
     pub(super) who: &'a str,
     pub(super) got: &'a [CapInfo],
     pub(super) tys: &'a [Ty],
     pub(super) origins: &'a [BTreeSet<usize>],
-    pub(super) code: (&'a [Param], &'a [Option<Rc<ClosureSig>>], &'a [Expr]),
+    pub(super) code: CodeArgs<'a>,
 }
 
 /// What writes beside code that enters a capability, at a point that runs it: the storage, and
@@ -258,7 +266,11 @@ impl<'p> Checker<'p> {
     /// what it captured, by the capabilities and callbacks of this code it uses, or, where it is
     /// a callback of this code passed on, as that is.
     fn closure_writes(&self, ctx: &Ctx, ran: Ran<'_>, g: &str, out: &mut Written) {
-        let (params, closures, args) = ran.code;
+        let CodeArgs {
+            params,
+            closures,
+            args,
+        } = ran.code;
         let Some(i) = params.iter().position(|p| p.name == g) else {
             return;
         };

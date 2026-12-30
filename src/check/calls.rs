@@ -4462,7 +4462,7 @@ impl<'p> Checker<'p> {
                 got: &got,
                 tys: &a.tys,
                 origins: &a.origins,
-                code: (&[], &[], &[]),
+                code: CodeArgs::default(),
             };
             let declared: Vec<Ty> = pts.iter().map(|t| t.map_regions(&cb_region)).collect();
             let declared = self.declared_puts(&declared, self.scope.tparams.tps());
@@ -6331,7 +6331,11 @@ impl<'p> Checker<'p> {
             got: &got,
             tys: &tys,
             origins: &per_arg,
-            code: (f.params, &closures, args),
+            code: CodeArgs {
+                params: f.params,
+                closures: &closures,
+                args,
+            },
         };
         if !summary.beside_tasks.is_empty() {
             let beside = beside_at(&summary.beside_tasks, |s| match s {
@@ -7780,7 +7784,7 @@ impl<'p> Checker<'p> {
                 got: inst,
                 tys: &args.tys,
                 origins: &args.origins,
-                code: (&[], &[], &[]),
+                code: CodeArgs::default(),
             };
             let beside = beside_at(&facts.beside_tasks, |s| match s {
                 Storage::Param(t) => self.param_storage(sub, t),
