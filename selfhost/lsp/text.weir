@@ -9,6 +9,7 @@ use std::cmp::{DeriveEq, DeriveOrd, Eq, Ord, min};
 use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode};
 use std::debug::{Debug, DeriveDebug};
 use std::test::{assert_eq, assert_eq_ref};
+use std::utf16::{utf16_len, utf16_offset};
 use std::utf8::{floor_char_boundary};
 
 pub struct Position: copy {
@@ -102,15 +103,8 @@ impl Text {
     // The byte `at` names, held to its line where its column is past it; `None` past the last line.
     pub fn offset(&self, at: Position) -> Option<u32> {
         let (start, text) = self.line(usize::from(at.line))?;
-        let (units, bytes): (u32, u32) = (0, 0);
-        for &b in text {
-            if !is_inside(b) {
-                if at.character <= units { break };
-                units +|= units_of(b)
-            }
-            bytes +|= 1
-        };
-        Some(start +| bytes)
+        let past = utf16_offset(text, usize::from(at.character)) ?? text.len();
+        Some(start +| past.wrap::<u32>())
     }
 
     // As `offset`, a line past the last being the end of the text, as an edit's end may be.
@@ -125,14 +119,11 @@ impl Text {
     // Where byte `at` is, moved back to the start of the character holding it.
     pub fn position(&self, at: u32) -> Position {
         let line = self.line_at(at);
-        let units: u32 = 0;
         let all = self.bytes.as_bytes();
         let start = usize::from(self.starts.as_slice().get(line).copied() ?? 0);
         let end = floor_char_boundary(all, usize::from(at));
-        if start <= end {
-            for &b in &all[start..end] { if !is_inside(b) { units +|= units_of(b) } }
-        }
-        Position { line: u32::try_from(line) ?? u32::MAX, character: units }
+        let units = if start <= end { utf16_len(&all[start..end]) } else { 0 };
+        Position { line: u32::try_from(line) ?? u32::MAX, character: units.wrap() }
     }
 
     pub fn range(&self, lo: u32, hi: u32) -> Range {
@@ -184,11 +175,6 @@ fn starts_in(out: &mut Buf<u32>, b: &[u8], base: u32) with Alloc {
 // Whether `b` goes on a character another byte began.
 fn is_inside(b: u8) -> Bool {
     b & 0xc0 == 0x80
-}
-
-// The UTF-16 units of the character `lead` begins: two where UTF-8 takes four bytes.
-fn units_of(lead: u8) -> u32 {
-    if 0xf0 <= lead { 2 } else { 1 }
 }
 
 // The one change between two texts of a document: what they share at their start and at their end.
