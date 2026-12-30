@@ -1747,14 +1747,20 @@ fn instances(cx: &mut Cx, i: Instance) -> InstId with Alloc, Panic {
     id
 }
 
-// The instances that the glue of a value of type `t` is given: those named, and for each capability that
-// the `drop` of any value in it takes the one of these, or else the innermost in scope, of its effect
-// (R-DropRow clause 9).
+// The instances that the glue of a value of type `t` is given: for each capability that its own `drop` takes,
+// in the order of that, and then for each that the `drop` of a value in it takes, the one of `named`, or else
+// the innermost in scope, of its effect (R-DropRow clause 9). The others named come last.
 fn of_glue(cx: &mut Cx, t: TyId, named: &[InstId]) -> Buf<InstId> with Alloc, Panic {
     let out: Buf<InstId> = Buf::new();
     let around: Buf<CapId> = Buf::new();
     cx.caps_in(&mut around);
-    for &want in &wants(cx, t) {
+    let asked: Buf<EffectId> = Buf::new();
+    if let Ty::Named(d, _, _) = cx.ty(t) && let Some(takes) = cx.prog.data(d).drop {
+        for p in rows(&cx.prog.caps, takes) { if let Some(t) = p.ty { asked.push(t.effect) } }
+    };
+    let own = asked.len();
+    asked.extend_from_slice(&wants(cx, t));
+    for &want in &asked, k in 0usize.. {
         let given: Option<InstId> = None;
         for &i in named {
             let of = cx.here.trace.insts[i.0].of;
@@ -1766,7 +1772,7 @@ fn of_glue(cx: &mut Cx, t: TyId, named: &[InstId]) -> Buf<InstId> with Alloc, Pa
             }
         };
         let i = given ?? continue;
-        if !out.contains(&i) { out.push(i) }
+        if k < own || !out.contains(&i) { out.push(i) }
     };
     for i in named { if !out.contains(i) { out.push(*i) } };
     out
