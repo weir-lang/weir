@@ -4,8 +4,9 @@
 //! message (`assert_eq failed`), and the root's halt reads it with the detail, the values
 //! formatted by their `std::debug::Debug` impls as Rust's `{:?}` writes them:
 //! `assert_eq failed: left "a b", right "a\n"`. The detail is formatted into a 4 KiB buffer on
-//! the stack, the most `panic_detail` keeps, so no assertion allocates; a value whose text is
-//! longer shows its first 4 KiB.
+//! the stack, the most `panic_detail` keeps, so no assertion allocates. Two values whose texts do
+//! not fit in it together are shown from a little before the place where they part:
+//! `assert_eq failed: line 120, byte 5012: left …`, both counted in the `Debug` text.
 //!
 //! Which form to call. `assert_eq(got, want)` takes the two values, as a call takes its
 //! arguments: a scalar, a `Str`, a byte view `&[u8]` or an `Option` or tuple of those is copied,
@@ -20,13 +21,19 @@
 //! states the shape and goes on with the value: `let n = assert_ok(parse(b"42"));`.
 //! `assert_contains` checks that a byte view holds another and `assert_not_contains` that it
 //! does not, `assert_near` that two floats are within a stated tolerance (`==` on floats is
-//! exact). Rust's `#[should_panic]` is a test that calls `expect_panic`.
+//! exact). Rust's `#[should_panic]` is a test that calls `expect_panic`, and
+//! `assert_eq(expect_panic(f), "the message")` one that names the message.
+//!
+//! What code does with its allocator is checked by running it: `assert_no_alloc(f)` runs `f` where
+//! every allocation is refused, and `each_alloc_refused(make, op, check)` runs `op` once for each
+//! allocation it makes, that one refused.
 //!
 //! `assert` and `assert_some` are `const fn`s, so a `const` checks at compile time, and a
 //! failure stops the build:
 //! `const _: Unit = assert(size_of::<Token>() == 12, "a token is 12 bytes");`. The others are
 //! not: a `const fn`'s body is part of every check of a program that calls it, and theirs hold
 //! the formatting of a failure's detail.
+use alloc::{FailAfter};
 use bytes::{contains};
 use cmp::{Eq};
 use debug::{Debug, debugged};
@@ -45,7 +52,7 @@ pub const fn assert(c: Bool, m: Str) with Panic {panic: raise} {
 /// their [`Debug`] text. The values are dropped (`Free`); compare borrows with
 /// [`assert_eq_ref`] to keep them.
 pub fn assert_eq<T: Eq + Debug + drops {Free}>(left: T, right: T) with Panic {panic: raise}, Free {
-    if left != right { fail_sides("assert_eq failed", &left, &right) }
+    if left != right { fail_apart("assert_eq failed", &left, &right) }
 }
 
 /// Panics with `assert_ne failed` if `left` equals `right`; the root's halt names both.
@@ -56,7 +63,7 @@ pub fn assert_ne<T: Eq + Debug + drops {Free}>(left: T, right: T) with Panic {pa
 /// [`assert_eq`] of two borrows: drops nothing, so it serves values in any region and leaves
 /// them usable.
 pub fn assert_eq_ref<T: Eq + Debug>(left: &T, right: &T) with Panic {panic: raise} {
-    if left != right { fail_sides("assert_eq failed", left, right) }
+    if left != right { fail_apart("assert_eq failed", left, right) }
 }
 
 /// [`assert_ne`] of two borrows: drops nothing.
@@ -100,17 +107,10 @@ pub fn assert_err<T: Debug + drops {Free}, E>(r: Result<T, E>) -> E with
 }
 
 /// Panics with `assert_contains failed` unless `needle` occurs in `haystack` (the empty needle
-/// occurs in every view); the halt shows both as byte strings. O(`haystack.len()` ·
+/// occurs in every view); the halt shows both as byte strings, the needle first. O(`haystack.len()` ·
 /// `needle.len()`) byte compares at worst, no allocation.
 pub fn assert_contains(haystack: &[u8], needle: &[u8]) with Panic {panic: raise} {
-    if !contains(haystack, needle) {
-        let w = [0u8; DETAIL];
-        let at = put(&mut w, 0, "haystack ");
-        at = put(&mut w, at, &debugged(&haystack));
-        at = put(&mut w, at, ", needle ");
-        at = put(&mut w, at, &debugged(&needle));
-        panic_detail("assert_contains failed", &w[..at])
-    }
+    if !contains(haystack, needle) { fail_search("assert_contains failed", haystack, needle) }
 }
 
 /// Panics with `assert_not_contains failed` when `needle` occurs in `haystack` (the empty
@@ -118,14 +118,7 @@ pub fn assert_contains(haystack: &[u8], needle: &[u8]) with Panic {panic: raise}
 /// [`assert_contains`]'s. O(`haystack.len()` · `needle.len()`) byte compares at worst, no
 /// allocation.
 pub fn assert_not_contains(haystack: &[u8], needle: &[u8]) with Panic {panic: raise} {
-    if contains(haystack, needle) {
-        let w = [0u8; DETAIL];
-        let at = put(&mut w, 0, "haystack ");
-        at = put(&mut w, at, &debugged(&haystack));
-        at = put(&mut w, at, ", needle ");
-        at = put(&mut w, at, &debugged(&needle));
-        panic_detail("assert_not_contains failed", &w[..at])
-    }
+    if contains(haystack, needle) { fail_search("assert_not_contains failed", haystack, needle) }
 }
 
 /// Panics with `assert_near failed` unless `left` and `right` differ by at most `tolerance`
@@ -151,6 +144,71 @@ pub fn expect_panic<T>(f: fn() -> T with Panic) -> Str with Panic {panic: raise}
     m
 }
 
+// Refuses every allocation, and grows no block in place, which would hide one. A request for no
+// bytes, which an empty buffer makes, takes no memory from anywhere.
+handler NoAlloc<T> for Alloc in up -> Option<T> with up: Alloc {
+    fallible fn alloc(l: Layout) {
+        if l.size == 0 { up.alloc(l) } else { abort(None) }
+    }
+    fn free(m: Mem) {
+        up.free(m)
+    }
+    fn resize(_m: &mut Mem, _l: Layout) {}
+}
+
+/// What `f` answers, run where every allocation is refused; panics with `assert_no_alloc failed`
+/// at its first one. A buffer that grows in place has allocated too. It says of a hit in a map or
+/// a push within capacity what no result shows; `f` may give memory back. Allocations that the
+/// closure makes from a region of its own (an arena opened outside) are not the ones refused.
+pub fn assert_no_alloc<T>(f: fn() -> T with Alloc) -> T with Alloc, Panic {panic: raise} {
+    match with NoAlloc { Some(f()) } {
+        Some(x) => x,
+        None => Panic.panic("assert_no_alloc failed"),
+    }
+}
+
+/// Runs `op` on a fresh `make()` again and again, its first allocation refused, then its second,
+/// and so on until it completes: what an allocator that runs out does, at each place where it can.
+/// After each refusal, which leaves `op` where it stands, `check` sees what was left; it may
+/// change it, so also run `op` once more to show the value still works. Answers how many
+/// allocations were refused, for a test to state that there were some.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::string::{println};
+/// use std::test::{assert, each_alloc_refused};
+///
+/// fn main() with Alloc, Panic, Stdout {
+///     let n = each_alloc_refused(
+///         || Buf::from_slice(&[1, 2]),
+///         |v| v.extend_from_slice(&[3, 4, 5, 6, 7]),
+///         |v| assert(v.len() == 2, "a refused call left elements"),
+///     );
+///     println(f"{n} refused")
+/// }
+///
+/// //> 1 refused
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn each_alloc_refused<S: owned + drops {Alloc}>(
+    make: fn() -> S with Alloc,
+    op: fn(&mut S) with Alloc,
+    check: fn(&mut S) within edges {A},
+) -> usize with Alloc {
+    let k = 0usize;
+    loop {
+        let s = make();
+        let done = with FailAfter(k) {
+            op(&mut s);
+            Some(())
+        };
+        if done.is_some() { return k };
+        check(&mut s);
+        k +%= 1
+    }
+}
+
 // Formats `x` into `w` from `at` and answers where its text ends there, `w`'s end when it
 // does not fit.
 fn put<T: Display>(w: &mut [u8; DETAIL], at: usize, x: &T) -> usize ensures result <= DETAIL {
@@ -158,6 +216,35 @@ fn put<T: Display>(w: &mut [u8; DETAIL], at: usize, x: &T) -> usize ensures resu
     let n = render(x, &mut w[at..], 0);
     let end = at +% n;
     if n < DETAIL - at && end <= DETAIL { end } else { DETAIL }
+}
+
+// Copies to `w` from `at` the part of a text that `part` is, `…` where the text goes on `before` it
+// and `after`. A character cut at either end is left out.
+fn put_part(
+    w: &mut [u8; DETAIL],
+    at: usize,
+    part: &[u8],
+    before: Bool,
+    after: Bool,
+) -> usize ensures result <= DETAIL {
+    while let [0x80..=0xbf, rest @ ..] = part { part = rest };
+    if after {
+        while let [rest @ .., 0x80..=0xbf] = part { part = rest };
+        if let [rest @ .., 0xc0..=0xff] = part { part = rest }
+    };
+    if before { at = put(w, at, "…") };
+    for &b in part {
+        if at < DETAIL {
+            w[at] = b;
+            at += 1
+        }
+    };
+    put(w, at, if after { "…" } else { "" })
+}
+
+// The first of `len` bytes that `b` holds.
+fn first(b: &[u8], len: usize) -> &[u8] {
+    if len < b.len() { &b[..len] } else { b }
 }
 
 // Panics with `what`, its detail `left <left>, right <right>`.
@@ -168,6 +255,93 @@ fn fail_sides<T: Debug>(what: Str, left: &T, right: &T) -> ! with Panic {panic: 
     at = put(&mut w, at, ", right ");
     at = put(&mut w, at, &debugged(right));
     panic_detail(what, &w[..at])
+}
+
+// Panics with `what`, its detail `needle <needle>, haystack <haystack>`: the long one last, which
+// is cut where the two do not fit.
+fn fail_search(what: Str, haystack: &[u8], needle: &[u8]) -> ! with Panic {panic: raise} {
+    let w = [0u8; DETAIL];
+    let at = put(&mut w, 0, "needle ");
+    at = put(&mut w, at, &debugged(&needle));
+    at = put(&mut w, at, ", haystack ");
+    at = put(&mut w, at, &debugged(&haystack));
+    panic_detail(what, &w[..at])
+}
+
+// What `fail_apart` holds of each long text at a time, and what it shows of it: `SHOWN` bytes, from
+// `BEFORE` bytes before the difference. Windows overlap by both, so all it shows is in one.
+const WINDOW: usize = 16384;
+const SHOWN: usize = 320;
+const BEFORE: usize = 60;
+
+// `fail_sides`, but of two texts that do not fit only what is about the first place they differ
+// in, with its line and byte. Each window formats both texts anew: time quadratic in the length
+// past `WINDOW`, for no allocation.
+fn fail_apart<T: Debug>(what: Str, left: &T, right: &T) -> ! with Panic {panic: raise} {
+    let (x, y) = ([0u8; WINDOW], [0u8; WINDOW]);
+    let s = Search { skip: 0, line: 1, escaped: false };
+    loop {
+        let m = render(&debugged(left), &mut x, s.skip);
+        let n = render(&debugged(right), &mut y, s.skip);
+        // Texts that fit are shown whole.
+        if m +| n < DETAIL -% 32 || !s.goes_on(what, &x, m, &y, n) { break }
+    };
+    fail_sides(what, left, right)
+}
+
+// How far `fail_apart` is: the window's first byte, the line of the next one to compare, and whether
+// it is after a `\` that begins an escape.
+struct Search: copy {
+    skip: usize,
+    line: usize,
+    escaped: Bool,
+}
+
+impl Search {
+    // Panics where the windows `x` and `y`, of texts of `m` and `n` bytes, differ; else goes to the
+    // next, or answers `false` at the end of a text. Apart from `fail_apart`, whose code every
+    // type compared has a copy of.
+    fn goes_on(
+        &mut self,
+        what: Str,
+        x: &[u8; WINDOW],
+        m: usize,
+        y: &[u8; WINDOW],
+        n: usize,
+    ) -> Bool with Panic {panic: raise} {
+        let left = (if m < n { m } else { n }) -| self.skip;
+        let last = left <= WINDOW -% SHOWN;
+        let end = if last { left } else { WINDOW -% SHOWN };
+        for i in (if self.skip == 0 { 0 } else { BEFORE })..end {
+            if x[i] != y[i] {
+                let w = [0u8; DETAIL];
+                let from = i -| BEFORE;
+                let at = put(&mut w, 0, f"line {self.line}, byte {self.skip +% i}: left ");
+                at = put_shown(&mut w, at, x, self.skip, from, m);
+                at = put(&mut w, at, ", right ");
+                at = put_shown(&mut w, at, y, self.skip, from, n);
+                panic_detail(what, &w[..at])
+            };
+            if self.escaped && x[i] == b'n' { self.line +%= 1 };
+            self.escaped = x[i] == b'\\' && !self.escaped
+        };
+        self.skip +%= WINDOW -% SHOWN -% BEFORE;
+        !last
+    }
+}
+
+// Puts what is shown of a text of `len` bytes from `from` in its window at `skip`.
+fn put_shown(
+    w: &mut [u8; DETAIL],
+    at: usize,
+    window: &[u8; WINDOW],
+    skip: usize,
+    from: usize,
+    len: usize,
+) -> usize with Panic {panic: raise} ensures result <= DETAIL {
+    let part = first(&window[from..], len -| skip -| from);
+    let part = first(part, SHOWN);
+    put_part(w, at, part, skip +% from != 0, skip +% from +% part.len() < len)
 }
 
 // Panics with `what`, its detail `<open><x>)` (`Some(3)`, `Err("bad")`), `x` dropped first.
