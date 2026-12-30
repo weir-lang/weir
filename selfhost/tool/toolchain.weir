@@ -3,6 +3,7 @@
 // answers with the elaborator, the checker and the backend.
 use std::buf::{Buf};
 use std::id::{BitSet};
+use std::map::{HashMap};
 use std::string::{String, ToBuf, eprintln};
 use ast;
 use native::cpu::{Features};
@@ -15,6 +16,7 @@ use elab::heads::{Heads};
 use machine::link::{Input};
 use machine::target;
 use place::{Place, Sources};
+use tool::edited::{Came};
 use tool::request::{CoinPath, ExploreOptions, Target};
 use tool::exit::{Exit};
 use tool::files::{Files, read_text, unread};
@@ -42,14 +44,19 @@ pub struct Loaded {
     pub paths: Buf<Buf<u8>>,
     // Errors and warnings, in the order they are shown.
     pub found: Buf<Diagnostic>,
+    // How many of these its own check told, before what its packages and interfaces have to say.
+    pub judged: usize,
     // The functions of `core` whose bodies are left out, a rule being broken there: their callers are
     // checked against their signatures alone.
     pub headers: Buf<Buf<u8>>,
     // The declarations a broken rule leaves nothing of in `core`.
     pub gone: Buf<Gone>,
-    // Its canonical handlers, once `publish` judged it, and those handlers a clause of which need not end.
+    // Its canonical handlers, once `publish` judged it, and what its items publish.
     pub canons: Buf<Canonical>,
-    pub unending: Buf<(Buf<u8>, Place)>,
+    pub published: Buf<Entry>,
+    // What the `const`s that were run come to, by their names: of a part, before it is judged, those of
+    // the other modules that are known.
+    pub consts: HashMap<Buf<u8>, Came>,
     // The packages of the files, and what their graph breaks.
     pub graph: Graph,
     // What this toolchain does not do yet that the program needs, each item's.
@@ -58,6 +65,8 @@ pub struct Loaded {
     pub names: Names,
     // Whether `publish` is to tell each function's residual row too.
     pub residuals: Bool,
+    // Whether it is to hold what it knows of code that is not judged to what was told of that.
+    pub verified: Bool,
 }
 
 // How much of a program is read.
@@ -230,10 +239,15 @@ pub fn tell(ds: &[Diagnostic], layout: Layout, of: &Sources) with
     Stderr.write_bytes(&out)
 }
 
+// Whether only a program that is accepted is told `d`.
+pub fn is_accepted_only(d: &Diagnostic) -> Bool {
+    d.code == "S-UnusedItem" || d.code == "S-ManualMap"
+}
+
 // Takes back what only an accepted program is told: an item nothing reaches may be what mending an
 // error calls (docs/surface.md §12).
 pub fn unaccepted(l: &mut Loaded) with Free {
-    l.found.retain(|d| d.code != "S-UnusedItem" && d.code != "S-ManualMap")
+    l.found.retain(|d| !is_accepted_only(d))
 }
 
 // Reads the program of `file`; where nothing of it can be checked, says why and answers the status

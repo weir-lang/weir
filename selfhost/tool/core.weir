@@ -1,6 +1,8 @@
 // `weir elaborate`: a program's Core W; and what is wrong with one, for every command that judges it
 // (tool/verdict.weir says when one does).
 use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
 use std::string::{String, ToBuf, eprintln};
 use ast::{ExternLink, Item};
 use diag::{Diagnostic, Json, Severity, refuses, render};
@@ -12,11 +14,12 @@ use tool::exit::{Exit};
 use tool::files::{Files, parent, read_text, unread};
 use tool::iface_ceiling::{ceilings};
 use tool::iface_check::{Member, iface_of, imports, interfaces, members};
-use tool::iface_text::{Entry, Sort, stated};
+use tool::iface_text::{Entry, stated};
 use tool::package::{site};
 use tool::reach::{reached};
 use token::{Token};
-use tool::toolchain::{Loaded, Reads, Toolchain, lacks, read_unchecked, unaccepted};
+use tool::toolchain::{Loaded, Reads, Toolchain, is_accepted_only, lacks, read_unchecked};
+use tool::toolchain::{unaccepted};
 
 // Prints the Core W of the program, or with `only` what of it `main` reaches; with `json` what is
 // wrong with it, and none.
@@ -53,13 +56,13 @@ pub fn judged(l: &mut Loaded, lib: Bool) with Files, Toolchain, Alloc, Panic {
     let es: Buf<Entry> = Buf::new();
     unpublished(&mut *l, &ms);
     if ms.is_empty() { judge(&mut *l, lib) } else { es = publish(&mut *l, lib) };
-    for e in &es {
-        if e.sort is Sort::Handler && e.lines.lines().any(|x| x == b"may diverge") {
-            l.unending.push((e.name.clone(), e.at))
-        }
-    };
+    let told = l.found.len();
+    let accepted = l.found.iter().filter(|d| is_accepted_only(*d)).count();
     with_packages(&mut *l);
-    committed(l, &ms, &es)
+    committed(&mut *l, &ms, &es);
+    // Of a program that is refused those are taken back.
+    l.judged = if refuses(&l.found) { told -| accepted } else { told };
+    l.published = es
 }
 
 // Notes in the program of `l` which `pub` functions of the files `ms` their committed interfaces have no
@@ -67,14 +70,26 @@ pub fn judged(l: &mut Loaded, lib: Bool) with Files, Toolchain, Alloc, Panic {
 fn unpublished(l: &mut Loaded, ms: &[Member]) with Files, Alloc, Panic {
     let Some(core) = &mut l.core else { return };
     let out: Buf<(String, String)> = Buf::new();
+    // The functions of each file.
+    let of: HashMap<u32, Buf<usize>> = HashMap::new();
+    for i in &core.items, k in 0usize.. {
+        let Item::Fn(d) = i else { continue };
+        if !d.public { continue };
+        if let Some(p) = core.places.get(d.line) {
+            of.get_or_insert_with(p.file, || Buf::new()).push(k)
+        }
+    };
     for m in ms {
+        let own = of.get(&m.file) ?? continue;
         let iface = iface_of(&m.path);
         let Ok(text) = read_text(&iface) else { continue };
-        let has = stated(&text);
-        for i in &core.items {
-            let Item::Fn(d) = i else { continue };
-            if !d.public || !core.places.get(d.line).is_some_and(|p| p.file == m.file) { continue };
-            if has.iter().any(|e| e.name.as_bytes() == d.name.as_bytes()) { continue };
+        let has: HashSet<Buf<u8>> = HashSet::new();
+        for e in &stated(&text) {
+            has.insert(e.name.clone());
+        };
+        for &k in own {
+            let Item::Fn(d) = &core.items[k] else { continue };
+            if has.contains_view(d.name.as_bytes()) { continue };
             out.push((d.name.clone(), String::from_utf8_lossy(&iface)))
         }
     };

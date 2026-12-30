@@ -1,0 +1,283 @@
+// What the checks of one program said before, each with what it asked of the files and was answered
+// (tool::asked): one of the answers there are now is still what a check says, however many edits ago it
+// was made. And of those that accepted it the program's modules (tool::edited), for an edit to go on from
+// the one that is nearest to it.
+//
+// The two are files of their own, since a check that nothing was edited for reads the first alone. What
+// checks have in common is there once: a check of a program after an edit adds little more than the
+// modules that were judged. The oldest goes where there are more than `CHECKS`, or its modules where all
+// of them take more than `BYTES`.
+use std::buf::{Buf};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode, from_bytes, to_bytes};
+use std::map::{HashMap};
+use std::test::{assert, assert_eq};
+use tool::asked::{Question, Sort};
+use tool::edited::{Maker, Module, Program};
+use tool::said::{Said};
+use tool::sum::{Key, Sum};
+
+pub const CHECKS: usize = 64;
+const BYTES: usize = 50_331_648;
+
+pub enum Of: forget copy {
+    // A whole check, or as much as one says.
+    Whole,
+    // The same, which accepted the program.
+    Accepted,
+    // One of the modules that an edit may matter to, which are refused.
+    Part,
+}
+
+pub struct Check {
+    // What it asked and was answered, by places among `History::answers`.
+    asked: Buf<u32>,
+    pub of: Of,
+    pub said: Said,
+    // The hash of what it was answered.
+    pub id: Sum,
+}
+
+pub struct History {
+    // Its own key, for a file that has another's name.
+    pub key: Buf<u8>,
+    // Every answer that one of the checks was given, once.
+    pub answers: Buf<(Question, Sum)>,
+    // The newest last.
+    pub checks: Buf<Check>,
+}
+
+// The modules of accepted programs, each program by its check.
+pub struct Past {
+    programs: Buf<Kept>,
+    // Each module that one of them has, a program of itself, by its hash.
+    modules: Buf<(Sum, Buf<u8>)>,
+}
+
+struct Kept {
+    id: Sum,
+    modules: Buf<u32>,
+    // The program without its modules.
+    rest: Buf<u8>,
+}
+
+impl Encode for Of = DeriveEncode;
+impl Decode for Of = DeriveDecode;
+impl Encode for Check = DeriveEncode;
+impl Decode for Check = DeriveDecode;
+impl Encode for History = DeriveEncode;
+impl Decode for History = DeriveDecode;
+impl Encode for Kept = DeriveEncode;
+impl Decode for Kept = DeriveDecode;
+impl Encode for Past = DeriveEncode;
+impl Decode for Past = DeriveDecode;
+
+impl History {
+    pub fn new(key: Buf<u8>) -> History with Alloc {
+        History { key, answers: Buf::new(), checks: Buf::new() }
+    }
+
+    // The places among `answers` of those of `c` that are not among the `same`.
+    pub fn differs(&self, c: &Check, same: &[Bool]) -> Buf<u32> with Alloc, Panic {
+        let out: Buf<u32> = Buf::new();
+        for &a in &c.asked { if !same[a] { out.push(a) } };
+        out
+    }
+
+    // What `c` was answered.
+    pub fn asked(&self, c: &Check) -> Buf<(Question, Sum)> with Alloc, Panic {
+        let out: Buf<(Question, Sum)> = Buf::with_capacity(c.asked.len());
+        for &a in &c.asked {
+            let (q, is) = &self.answers[a];
+            out.push((Question { sort: q.sort, path: q.path.clone() }, *is))
+        };
+        out
+    }
+
+    // Adds what a check that was answered `all` said, in place of what it said before; answers its hash.
+    pub fn adds(&mut self, all: &Buf<(Question, Sum)>, of: Of, said: Said, by: Key) -> Sum with
+        Alloc,
+        Panic,
+    {
+        let at: HashMap<Sum, u32> = HashMap::new();
+        for a in &self.answers, k in 0u32.. {
+            at.insert(by.sum(&to_bytes(a)), k);
+        };
+        let asked: Buf<u32> = Buf::with_capacity(all.len());
+        for a in all {
+            let is = by.sum(&to_bytes(a));
+            let k = at.get(&is).copied() ?? {
+                let k = self.answers.len().wrap::<u32>();
+                self.answers.push((Question { sort: a.0.sort, path: a.0.path.clone() }, a.1));
+                at.insert(is, k);
+                k
+            };
+            asked.push(k)
+        };
+        let id = by.sum(&to_bytes(all));
+        self.checks.retain(|c| c.id != id);
+        self.checks.push(Check { asked, of, said, id });
+        self.ages(CHECKS);
+        id
+    }
+
+    // Leaves the newest `most` checks, and the answers that one of them has.
+    fn ages(&mut self, most: usize) with Alloc, Panic {
+        while most < self.checks.len() {
+            let _ = self.checks.remove(0);
+        };
+        let to: Buf<Option<u32>> = Buf::new();
+        to.resize(self.answers.len(), None);
+        for c in &self.checks { for &a in &c.asked { to[a] = Some(0) } };
+        let n = 0u32;
+        for t in &mut to {
+            if t.is_some() {
+                *t = Some(n);
+                n += 1
+            }
+        };
+        if usize::from(n) == to.len() { return };
+        for c in &mut self.checks { for a in &mut c.asked { *a = to[*a] ?? 0 } };
+        let k = 0usize;
+        self.answers.retain(|_| {
+            k += 1;
+            to[k - 1].is_some()
+        })
+    }
+}
+
+impl Past {
+    pub fn new() -> Past with Alloc {
+        Past { programs: Buf::new(), modules: Buf::new() }
+    }
+
+    pub fn has(&self, id: Sum) -> Bool {
+        self.programs.iter().any(|p| p.id == id)
+    }
+
+    // The program that check `id` accepted.
+    pub fn program(&self, id: Sum, by: Key) -> Option<Program> with Alloc, Panic {
+        let at = self.programs.iter().position(|p| p.id == id)?;
+        let p = &self.programs[at];
+        let to = Maker::new(by);
+        for &m in &p.modules {
+            let (is, bytes) = &self.modules[m];
+            let one: Program = from_bytes(bytes).ok()?;
+            to.turns();
+            to.takes(&one, one.modules.as_slice().get(0)?, Some(*is))
+        };
+        let rest: Program = from_bytes(&p.rest).ok()?;
+        to.turns();
+        to.over_that_of(&rest);
+        Some(to.done())
+    }
+
+    // Adds `p`, which check `id` accepted, and drops those of no check in `h`.
+    pub fn adds(&mut self, id: Sum, p: &Program, h: &History, by: Key) with Alloc, Panic {
+        let at: HashMap<Sum, u32> = HashMap::new();
+        for (is, _) in &self.modules, k in 0u32.. {
+            at.insert(*is, k);
+        };
+        let modules: Buf<u32> = Buf::with_capacity(p.modules.len());
+        for m in &p.modules, had in &p.kept {
+            if let Some(is) = had && let Some(&k) = at.get(is) {
+                modules.push(k);
+                continue
+            };
+            let one = to_bytes(&alone(p, Some(m), by));
+            let is = by.sum(&one);
+            let k = at.get(&is).copied() ?? {
+                let k = self.modules.len().wrap::<u32>();
+                self.modules.push((is, one));
+                at.insert(is, k);
+                k
+            };
+            modules.push(k)
+        };
+        self.programs.retain(|k| k.id != id && h.checks.iter().any(|c| c.id == k.id));
+        self.programs.push(Kept { id, modules, rest: to_bytes(&alone(p, None, by)) });
+        while self.drops() > BYTES && 1 < self.programs.len() {
+            let _ = self.programs.remove(0);
+        }
+    }
+
+    // Drops the modules that no program has; how many bytes the others take.
+    fn drops(&mut self) -> usize with Alloc, Panic {
+        let to: Buf<Option<u32>> = Buf::new();
+        to.resize(self.modules.len(), None);
+        for p in &self.programs { for &m in &p.modules { to[m] = Some(0) } };
+        let n = 0u32;
+        for t in &mut to {
+            if t.is_some() {
+                *t = Some(n);
+                n += 1
+            }
+        };
+        if usize::from(n) != to.len() {
+            for p in &mut self.programs { for m in &mut p.modules { *m = to[*m] ?? 0 } };
+            let k = 0usize;
+            self.modules.retain(|_| {
+                k += 1;
+                to[k - 1].is_some()
+            })
+        };
+        let size = 0usize;
+        for (_, m) in &self.modules { size += m.len() };
+        size
+    }
+}
+
+// The program that is module `m` of `p` alone, or what `p` is without its modules.
+fn alone(p: &Program, m: Option<&Module>, by: Key) -> Program with Alloc, Panic {
+    let to = Maker::new(by);
+    if let Some(m) = m { to.takes(p, m, None) } else { to.over_that_of(p) };
+    to.done()
+}
+
+#[test]
+fn an_old_answer_is_an_answer() with Alloc, Panic {
+    let by = Key(1, 2);
+    let ask = |a: &[u8], b: &[u8]| {
+        let out: Buf<(Question, Sum)> = Buf::new();
+        out.push((Question { sort: Sort::Text, path: b"a".to_buf() }, by.sum(a)));
+        out.push((Question { sort: Sort::Text, path: b"b".to_buf() }, by.sum(b)));
+        out
+    };
+    let h = History::new(Buf::new());
+    let said = || Said::nothing();
+    let one = h.adds(&ask(b"1", b"1"), Of::Accepted, said(), by);
+    let two = h.adds(&ask(b"2", b"1"), Of::Accepted, said(), by);
+    assert(one != two, "two texts are one");
+    // What `b` holds is there once.
+    assert_eq(h.answers.len(), 3);
+    let same: [Bool; 3] = [true, true, false];
+    assert(h.differs(&h.checks[0], &same).is_empty(), "the first is not what it was");
+    assert_eq(h.differs(&h.checks[1], &same).len(), 1);
+    // One said again is the newest, and there once.
+    assert(h.adds(&ask(b"1", b"1"), Of::Accepted, said(), by) == one, "one text is two");
+    assert_eq(h.checks.len(), 2);
+    assert(h.checks[1].id == one, "it is not the newest")
+}
+
+#[test]
+fn the_oldest_goes() with Alloc, Panic {
+    let by = Key(1, 2);
+    let h = History::new(Buf::new());
+    let p = Past::new();
+    let program = |n: usize| {
+        let to = Maker::new(by);
+        let _ = to.word(&to_bytes(&n));
+        to.done()
+    };
+    let ids: Buf<Sum> = Buf::new();
+    for n in 0..3usize {
+        let all: Buf<(Question, Sum)> = Buf::new();
+        all.push((Question { sort: Sort::Text, path: Buf::new() }, by.sum(&to_bytes(&n))));
+        ids.push(h.adds(&all, Of::Accepted, Said::nothing(), by));
+        h.ages(2);
+        p.adds(ids[n], &program(n), &h, by)
+    };
+    assert_eq(h.checks.len(), 2);
+    assert_eq(h.answers.len(), 2);
+    assert(!p.has(ids[0]), "the first is there still");
+    assert(p.has(ids[1]) && p.has(ids[2]), "a later one is not")
+}

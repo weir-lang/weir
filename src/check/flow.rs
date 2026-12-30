@@ -106,6 +106,11 @@ pub(super) enum LocalKind {
     /// its region: it depends on the received value and, where that may be emptied, on its
     /// variant, and takes no store (R-Escape clause 15, `Checker::receive_homes`).
     Home,
+    /// The borrow a parameter is, in a function whose result a type parameter types: in the
+    /// origins of the parameter and of every borrow made through it, and of no value read out
+    /// of what it points to (`Checker::past_borrow`), so the result says which of the two it
+    /// holds (R-Store clause 19). No storage.
+    Lent,
 }
 
 impl LocalKind {
@@ -334,6 +339,7 @@ impl LocalInfo {
             LocalKind::Shared => "non-unique storage".to_string(),
             LocalKind::Holder => format!("the payload of `{}`", self.name),
             LocalKind::Home => format!("the home in `{}`", self.name),
+            LocalKind::Lent => format!("the borrow `{}`", self.name),
             LocalKind::Pending | LocalKind::Child => format!("<{}>", self.name),
             LocalKind::Referent => format!("*{}", self.name),
             LocalKind::SelfField { .. } => format!("self.{}", self.name),
@@ -2094,6 +2100,8 @@ pub(super) struct LockRun {
     /// The loans a capture may have been given that the holder's `&mut`s may hold, and where
     /// there are any those it does: the lent parts hold them in the body, which stored none.
     pub(super) given: BTreeSet<usize>,
+    /// What the borrow of the mutex holds.
+    pub(super) mutex: BTreeSet<usize>,
     /// The storage lent, and where it may lie past a handle.
     pub(super) holder: BTreeSet<usize>,
     pub(super) landings: Vec<super::places::Landing>,
@@ -2390,7 +2398,8 @@ impl Ctx {
     /// Whether node `o` is a loan or a loan's dead generation: no storage, which no check of
     /// what a value may borrow counts (an ended loan is reported where it is used).
     pub(super) fn loan_marker(&self, o: usize) -> bool {
-        self.locals[o].kind == LocalKind::Loan || self.ended_loan(o).is_some()
+        matches!(self.locals[o].kind, LocalKind::Loan | LocalKind::Lent)
+            || self.ended_loan(o).is_some()
     }
 
     /// The loan `o` is the dead generation of, if it is one.
@@ -2557,6 +2566,33 @@ impl Ctx {
             }
         }
         seen
+    }
+
+    /// What code handed `origins` may read and store on: `reach_atoms`, and what the storage
+    /// each `Element` node among them lies in holds, of which it reads some.
+    pub(super) fn reach_handed(&self, flow: &Flow, origins: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut seen = self.reach_atoms(flow, origins);
+        let mut work: Vec<usize> = (seen.iter().copied())
+            .filter(|&o| self.is_element(o))
+            .collect();
+        while let Some(e) = work.pop() {
+            for s in self.element_storage(e) {
+                for o in self.reach_atoms(flow, flow.origins(s)) {
+                    if seen.insert(o) && self.is_element(o) {
+                        work.push(o);
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    /// The storage element node `e` lies in, through each view it may be a range of.
+    pub(super) fn element_storage(&self, e: usize) -> impl Iterator<Item = usize> + '_ {
+        (self.element_ancestors(e).into_iter())
+            .flat_map(|x| &self.nodes.elements[&x].of)
+            .copied()
+            .filter(|&x| !self.loan_marker(x) && !self.is_element(x))
     }
 
     /// Whether node `x` is the perform site's frame, or a clause parameter's referent in it.
@@ -3066,7 +3102,7 @@ impl GlueUse {
         sum.hold_loans_at(&got, &mut self.held);
         self.loans
             .push((sum.loans.clone(), got.clone(), s.name.clone()));
-        self.used.extend(got);
+        self.runs.push((sum, got));
     }
 
     /// What glue of the type arguments one of these glues destroys does over the capabilities
@@ -3078,14 +3114,14 @@ impl GlueUse {
 }
 
 /// What the drop glue a destruction runs tells the destroy site, as a callee's summary tells a
-/// call: the capabilities it uses, why it may migrate (R-Migrate) or reach a scheduling point
+/// call: each glue with the capabilities it uses, why it may migrate (R-Migrate) or reach a scheduling point
 /// (R-Loan), empty if it may not (R-Bound), the receiver loans it may hold at one (`held`), and
 /// per glue the loans it holds on its capability parameters with what was supplied for them
 /// (R-Loan). `own`: per glue, what it does by itself (`Acts::own`). `kept`: the R-Envelope
 /// records it could not judge, which the code around it exports.
 #[derive(Default)]
 pub(super) struct GlueUse {
-    pub(super) used: Vec<CapInfo>,
+    pub(super) runs: Vec<(std::sync::Arc<InstSummary>, Vec<CapInfo>)>,
     pub(super) migrates: Fact,
     pub(super) sched: Fact,
     pub(super) held: Eff,
@@ -3863,6 +3899,7 @@ impl LocalInfo {
             | LocalKind::Shared
             | LocalKind::Holder
             | LocalKind::Home
+            | LocalKind::Lent
             | LocalKind::Loan => return Vec::new(),
         };
         (self.decl.into_iter())

@@ -356,6 +356,10 @@ theorem noop_storedInAll (t) (rs : List String) : NoOp (Check.storedInAll t rs) 
   | cons r rs ih => rw [Check.storedInAll]; no_tac
 no_register noop_storedInAll
 
+theorem noop_valueRead (q os) : NoOp (Check.valueRead q os) := by
+  unfold Check.valueRead; no_tac
+no_register noop_valueRead
+
 theorem noop_readOrigins (q) : NoOp (Check.readOrigins q) := by
   unfold Check.readOrigins; no_tac
 

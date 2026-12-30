@@ -1,4 +1,4 @@
-// corpus.md §5.P.1 R-bound-spawn-dispatch ❌ R-Bound, R-Migrate
+// corpus.md §5.P.1 R-bound-spawn-dispatch ❌ R-Bound
 
 // --- shared setup ---
 effect Tasks {
@@ -56,10 +56,9 @@ handler Scope[t: Tasks portable migrates cross](g: Group) for Fork shared cross 
     finally { t.join(&self.g); t.close(self.g) }
 }
 // --- case ---
-// `pub fn go[t: Tasks any](c: &Rc[_] Int)` hands `t` a task reading `**c`; it declares `any` and leaves dispatch undeclared, which a `pub` bound reads as `local` (decision 140), so the body checks. `Exec` (`cross`) does not satisfy that bound (R-Bound at the capability argument; `go`'s body also needs `t: inside(c)` for the task's borrow, R-Bound at its parameter), and `main` holds `c` across the executor's run (R-Migrate, decision 12713). Unchecked, the task reads `c` on another thread (migration monitor, §8.12). (Port from the review's probe pP1.)
+// `pub fn go[t: Tasks any](c: &Rc[_] Int)` hands `t` a task reading `**c`; it declares `any` and leaves dispatch undeclared, which a `pub` bound reads as `local` (decision 140), so the body checks. `Exec` (`cross`) does not satisfy that bound (R-Bound at the capability argument; `go`'s body also needs `t: inside(c)` for the task's borrow, R-Bound at its parameter). `go` pauses through nothing, so its call moves no frame of `main` (decision 17005). Unchecked, the task reads `c` on another thread (migration monitor, §8.12). (Port from the review's probe pP1.)
+//~ ERROR R-Bound @63
 //~ ERROR R-Bound @64
-//~ ERROR R-Bound @65
-//~ ERROR R-Migrate @65
 //~ UNCHECKED violation migration
 pub fn go[t: Tasks any](c: &Rc[_] Int) -> Unit { t.spawn(|| -> Unit { let x = **c; () }) }
 fn main[th: Threads, al: Alloc, fr: Free]() -> Int { let c = rc[al](1); with t = Exec[th](slots[al]()) { go[t](&c) }; destroy c; 1 }

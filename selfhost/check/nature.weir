@@ -32,12 +32,14 @@ pub enum Nature: forget copy {
     Portable,
     // No clause of it holds what stays on its thread while it runs a callback.
     Unpinned,
+    // Its instance may lie elsewhere from one use to the next.
+    Movable,
 }
 
 impl Eq for Nature = DeriveEq;
 
 // Each with the word that a bound says it by.
-pub const NATURES: [(Nature, &[u8]); 7] = [
+pub const NATURES: [(Nature, &[u8]); 8] = [
     (Nature::Stays, b"any"),
     (Nature::Quiet, b"quiet"),
     (Nature::Local, b"local"),
@@ -45,6 +47,7 @@ pub const NATURES: [(Nature, &[u8]); 7] = [
     (Nature::Forget, b"forget"),
     (Nature::Portable, b"portable"),
     (Nature::Unpinned, b"unpinned"),
+    (Nature::Movable, b"movable"),
 ];
 
 // Whether `e` is a device of the root's, no op of which says what a capability of it does.
@@ -63,7 +66,7 @@ pub fn matters(cx: &Cx, e: EffectId, n: Nature) -> Bool with Panic {
             let found = match n {
                 Local => { rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No)) },
                 Stays | Quiet => !calm,
-                Shared | Forget | Portable | Unpinned => true,
+                Shared | Forget | Portable | Unpinned | Movable => true,
             };
             if found { return true }
         }
@@ -108,6 +111,7 @@ pub fn says(cx: &Cx, t: CapTy, public: Bool, n: Nature) -> Bool with Panic {
         Portable => attrs.iter().any(|x| *x is BoundAttr::Portable),
         Forget => attrs.iter().any(|x| *x is BoundAttr::Forget),
         Unpinned => attrs.iter().any(|x| *x is BoundAttr::Unpinned),
+        Movable => attrs.iter().any(|x| *x is BoundAttr::Movable),
     }
 }
 
@@ -151,7 +155,7 @@ pub fn is_so(
                         if !is_so(cx, f, u, next, Nature::Portable, &mut *asks) { return false }
                     }
                 };
-                if n is Local | Forget { continue };
+                if n is Local | Forget | Movable { continue };
                 for &i in &given(cx, f, h, n) {
                     let next = supplies_of(cx, caps).get(usize::from(i)).copied() ?? continue;
                     // One that suspends lets others run whatever is behind it.
@@ -185,6 +189,7 @@ pub fn declares(cx: &Cx, h: HandlerId, n: Nature) -> Bool with Panic {
         Local => !(h.dispatch is Dispatch::Cross),
         Shared => h.recv is Recv::Shared,
         Forget => h.destr is Destr::Forget,
+        Movable => !h.fix,
     }
 }
 
@@ -205,7 +210,7 @@ fn given(cx: &Cx, f: &Follow, h: HandlerId, n: Nature) -> Buf<u32> with Alloc, P
     for v in usize::from(s.at)..usize::from(s.at + s.len) {
         if n is Stays && !parks && f.units[v].is is Unit_::Finally(_) { continue };
         for &a in f.acts(v) {
-            // A call may let others run by all it is given (R-Call).
+            // A call may let others run by what it suspends on (R-Call).
             if n is Quiet {
                 for &b in &f.lets_out(cx, v, a) {
                     let By::Param(i) = b else { continue };
@@ -260,7 +265,7 @@ pub fn schedules_in(cx: &mut Cx, f: &Follow, u: usize) -> Bool with Alloc, Panic
                 let By::Installed(g, _, _) = b else { continue };
                 if f.clause_kind(cx, g, op).is_some_and(|k| suspends(k)) { return true }
             };
-            // Code that is called may suspend on all it is given (R-Call).
+            // Code that is called may suspend on what it is given (R-Call).
             if f.lets_out(cx, v, a).iter().any(|b| b is By::Installed(_, _, _)) { return true };
             for &w in &f.sets_off(cx, a) { if !left.contains(&w) { left.push(w) } }
         }

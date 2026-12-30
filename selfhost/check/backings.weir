@@ -32,6 +32,7 @@ use check::supply::{Need, What};
 use check::types::{EffectId, ParamId, Ty, TyId, UNIT};
 use elab::name::{Name};
 use table::{Span, put, rows};
+use check::told::{Hearing, Hears, Tells, Words, heard};
 
 const CLOSURE: u32 = 0x8000_0000;
 
@@ -48,9 +49,30 @@ pub struct Back {
     pub lends: Buf<u32>,
     // In code handed on as `.0` says, the backing of parameter `.1` runs.
     inside: Buf<(Through, u32)>,
+    // `enters` and `loans` as its callers' are found by: with those that a destruction, or the type, says
+    // too.
+    seen: (Buf<u32>, Buf<(u32, u32)>),
 }
 
 impl Clone for Back = DeriveClone;
+
+impl Tells for Back {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        // What the code handed on enters is in `under` by the time that a callee's is read.
+        let Back { enters, loans, under, hands, lends, inside: _, seen } = self;
+        (enters, loans, under).tells(cx);
+        (hands, lends, seen).tells(cx)
+    }
+}
+
+impl Hears for Back {
+    fn hears() -> Option<Back> with Hearing, Alloc, Panic {
+        let (enters, loans, under) = heard::<(Buf<u32>, Buf<(u32, u32)>, Buf<(u32, u32)>)>()?;
+        let (hands, lends) = heard::<(Buf<(u32, u32)>, Buf<u32>)>()?;
+        let seen = heard::<(Buf<u32>, Buf<(u32, u32)>)>()?;
+        Some(Back { enters, loans, under, hands, lends, inside: Buf::new(), seen })
+    }
+}
 
 // A closure is argument `.at` of a call of `.to`, whose capability parameter `.cap` is given `.of`, one of
 // the unit's: that one's receiver is held as the closure runs where the callee hands it to an op of it.
@@ -70,6 +92,7 @@ impl Back {
             hands: Buf::new(),
             lends: Buf::new(),
             inside: Buf::new(),
+            seen: (Buf::new(), Buf::new()),
         }
     }
 }
@@ -120,7 +143,14 @@ pub struct Backs {
 impl Backs {
     pub fn new(f: &Follow) -> Backs with Alloc {
         let units: Buf<Back> = Buf::new();
-        for _ in 0..f.units.len() { units.push(Back::new()) };
+        for u in 0..f.units.len() {
+            let is = Back::new();
+            if let Some(s) = f.shown(u) {
+                is = s.back.clone();
+                (is.enters, is.loans) = is.seen.clone()
+            };
+            units.push(is)
+        };
         Backs {
             units,
             ran: Buf::new(),
@@ -289,7 +319,7 @@ fn follows(cx: &mut Cx, i: usize, of: &mut Buf<(Node, u32)>) -> Bool with Alloc,
         Stores(p, v, _) => (Node::Local(p.root), vals(&[v])),
         Binds(l, v) => (Node::Local(l), vals(&[v])),
         Gone(l, v) => (Node::Val(v), one(l)),
-        Joins(v, vs) | Inner(v, vs) | Answers(v, vs, _) => (Node::Val(v), vals(rows(&t.lists, vs))),
+        Joins(v, vs) | Inner(v, vs) | Answers(v, vs) => (Node::Val(v), vals(rows(&t.lists, vs))),
         _ => return false,
     };
     if to == Node::Val(NONE) { return false };
@@ -575,7 +605,7 @@ pub fn handed(cx: &mut Cx, f: &Follow, b: &Backs) -> Buf<(usize, Need)> with All
     // Those that a function without a body here is published to hold.
     let given: HashMap<FnId, Buf<(u32, u32)>> = HashMap::new();
     let held = |loans: &Buf<Buf<(u32, u32)>>, g: FnId| -> Buf<(u32, u32)> with Alloc, Panic {
-        match f.unit_of(g) {
+        match f.known(g) {
             Some(u) => loans[u].clone(),
             None => given.get_or_insert_with(g, || {
                 let Back { loans, .. } = done(cx, f, b, g);
@@ -707,7 +737,8 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Backs, destroyed: &HashSet<ParamI
         u.enters.retain(|p| *p < CLOSURE);
         u.loans.retain(|p| p.1 < CLOSURE);
         u.under.retain(|p| p.1 < CLOSURE);
-        u.hands.retain(|p| p.1 < CLOSURE)
+        u.hands.retain(|p| p.1 < CLOSURE);
+        u.seen = (u.enters.clone(), u.loans.clone())
     };
     // A destruction says it already.
     known.clear();
@@ -753,7 +784,7 @@ fn tells(
     destroyed: &HashSet<ParamId>,
     known: &mut HashMap<TyId, Bool>,
 ) -> Bool with Alloc, Panic {
-    if f.unit_of(g).is_none() { return true };
+    if f.known(g).is_none() { return true };
     // What a closure's parameter reaches is the unit's to say, by those that `stands` has for it.
     if p >= CLOSURE { return false };
     let t = rows(&cx.prog.params, cx.prog.fun(g).params)[p].ty;
@@ -777,7 +808,7 @@ fn is_code(cx: &Cx, g: FnId, p: u32) -> Bool with Panic {
 
 // What function `g` does behind its parameters: as its unit does, or as its entry says.
 fn done(cx: &Cx, f: &Follow, b: &Backs, g: FnId) -> Back with Alloc, Panic {
-    if let Some(u) = f.unit_of(g) { b.units[u].clone() } else { said(cx, g) }
+    if let Some(u) = f.known(g) { b.units[u].clone() } else { said(cx, g) }
 }
 
 // The parameters whose owners' backings `g` enters, a function without a body here.
@@ -787,7 +818,7 @@ pub fn entered(cx: &Cx, g: FnId) -> Buf<u32> with Alloc, Panic {
 }
 
 fn said(cx: &Cx, g: FnId) -> Back with Alloc, Panic {
-    let Back { enters, loans, under, hands, lends, inside } = Back::new();
+    let Back { enters, loans, under, hands, lends, inside, seen } = Back::new();
     let row = cx.prog.fun(g);
     let param = |n: &[u8]| -> Option<u32> {
         let n: &[u8] = if n == b"self" { b"__self" } else { n };
@@ -818,5 +849,5 @@ fn said(cx: &Cx, g: FnId) -> Back with Alloc, Panic {
             }
         }
     };
-    Back { enters, loans, under, hands, lends, inside }
+    Back { enters, loans, under, hands, lends, inside, seen }
 }

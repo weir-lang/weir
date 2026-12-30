@@ -15,7 +15,7 @@ use check::decl::{FnId, HandlerId, Op};
 use check::entry_moves;
 use check::frames;
 use check::moves::{Arg, Hold, Keeper, Moves, Point, Runs, Taken, Whose, answers_pinned, is_answer};
-use check::nature::{Nature};
+use check::nature::{NATURES, Nature};
 use check::origin;
 use check::portable;
 use check::portable::{Stays};
@@ -28,10 +28,12 @@ use check::say_move;
 use check::say_move::{Past, Route, Under};
 use check::spawn::{crosses, is_portable};
 use check::supply::{Need, What};
-use check::types::{Ty, TyId};
+use check::types::{Inst, Ty, TyId};
 use elab::name;
 use elab::name::{Name};
 use table::{Span, rows};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
+use std::clone::{Clone, DeriveClone};
 
 // What moves the frames of a unit, as its callers see it.
 pub enum Mover: forget copy {
@@ -45,6 +47,11 @@ pub enum Mover: forget copy {
 }
 
 impl Eq for Mover = DeriveEq;
+impl Tells for Mover = DeriveTells;
+impl Hears for Mover = DeriveHears;
+impl Tells for Sum = DeriveTells;
+impl Hears for Sum = DeriveHears;
+impl Clone for Sum = DeriveClone;
 
 pub struct Sum {
     pub movers: Buf<Mover>,
@@ -80,6 +87,10 @@ pub enum Cuts: forget copy {
 
 impl Eq for Cuts = DeriveEq;
 impl Eq for Cut = DeriveEq;
+impl Tells for Cuts = DeriveTells;
+impl Hears for Cuts = DeriveHears;
+impl Tells for Cut = DeriveTells;
+impl Hears for Cut = DeriveHears;
 
 // In place of a parameter's, in `Sum::whys`: what the fields of the unit's handler borrow.
 pub const FIELDS: u32 = 0xffff_ffff;
@@ -117,7 +128,13 @@ pub enum Cause: forget copy {
     Lent(Bool),
 }
 
+// What a fault says in place of what is to be read in the code of a function that is not here: who judges a
+// part of a program has that code read too, and tells none that says so.
+pub const UNREAD: Str = "the code of this function says what it holds as it runs it";
+
 impl Eq for Cause = DeriveEq;
+impl Tells for Cause = DeriveTells;
+impl Hears for Cause = DeriveHears;
 
 // What is held at a point as something there moves the task.
 struct Kept: forget copy {
@@ -146,10 +163,14 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
 ) with Checking {
     let sums: Buf<Sum> = Buf::new();
     let count = f.units.len();
-    for _ in 0..count { sums.push(Sum::new()) };
+    for u in 0..count {
+        sums.push(if let Some(s) = f.shown(u) { s.moves.clone() } else { Sum::new() })
+    };
     for i in 0..cx.prog.fns.len() {
         let at = usize::from(cx.prog.fns[i].entry ?? continue);
-        let one = entry_moves::moves(cx, FnId(origin::number(i)));
+        let g = FnId(origin::number(i));
+        if f.known(g).is_some() { continue };
+        let one = entry_moves::moves(cx, g);
         while sums.len() <= count + at { sums.push(Sum::new()) };
         if let Some(o) = sums.as_mut_slice().get_mut(count + at) { *o = one }
     };
@@ -174,7 +195,7 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
         j.answers(cx, u);
         j.moves(cx, u)
     };
-    let sent = j.sent();
+    let sent = j.sent(cx);
     for u in 0..count {
         for i in 0..j.m.points[u].len() {
             let p = j.m.points[u][i];
@@ -266,6 +287,16 @@ fn takes_portable(cx: &Cx, g: FnId, i: u32) -> Bool with Panic {
     let t = cap_at(cx, cx.prog.fun(g).caps, i) ?? return false;
     let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
     attrs.iter().any(|x| *x is BoundAttr::Portable)
+}
+
+// Whether the code of `g`, which is not here, is said to ask that of it (check::entry).
+fn asks_portable(cx: &Cx, g: FnId, i: u32) -> Bool with Panic {
+    let p = cx.prog.published(g) ?? return false;
+    if 64 <= i { return false };
+    for &(n, _) in &NATURES, &on in &p.asks {
+        if n is Nature::Portable { return on >> i & 1 == 1 }
+    };
+    false
 }
 
 impl Kept {
@@ -483,9 +514,10 @@ impl Judge {
     fn entered(&self, u: usize, p: Point) -> Buf<By> with Alloc, Panic {
         let out: Buf<By> = Buf::new();
         let one = |p: Point| match p.runs {
-            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps, _) | Finally(_, caps, _) => {
+            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Finally(_, caps, _) => {
                 out.extend_from_slice(rows(&self.m.by, caps))
             },
+            Boxed(caps) | Named(caps, _) => out.extend_from_slice(rows(&self.m.by, caps)),
             Runs::Op(b, _, _) => out.push(b),
             _ => (),
         };
@@ -887,8 +919,15 @@ impl Judge {
 
     // The capability parameters whose tokens the unit, or one that it gives them to, has go to another
     // thread, by unit.
-    fn sent(&self) -> HashSet<(usize, u32)> with Alloc, Panic {
+    fn sent(&self, cx: &Cx) -> HashSet<(usize, u32)> with Alloc, Panic {
         let out: HashSet<(usize, u32)> = HashSet::new();
+        for (&u, s) in self.f.all_shown().iter() {
+            for n in &s.needs {
+                if n.is == What::Is(Nature::Portable) {
+                    out.insert((u, n.of));
+                }
+            }
+        };
         for &(u, n) in &self.needs {
             if n.is == What::Is(Nature::Portable) {
                 out.insert((u, n.of));
@@ -900,10 +939,14 @@ impl Judge {
             for u in 0..self.m.points.len() {
                 for p in &self.m.points[u] {
                     let Runs::Fn(g, caps) = p.runs else { continue };
-                    let v = self.f.unit_of(g) ?? continue;
+                    let v = self.f.known(g);
                     for b in rows(&self.m.by, caps), i in 0u32.. {
                         let By::Param(j) = b else { continue };
-                        if out.contains(&(v, i)) { more |= out.insert((u, *j)) }
+                        let goes = match v {
+                            Some(v) => out.contains(&(v, i)),
+                            None => takes_portable(cx, g, i) || asks_portable(cx, g, i),
+                        };
+                        if goes { more |= out.insert((u, *j)) }
                     }
                 }
             }
@@ -916,11 +959,15 @@ impl Judge {
         Checking,
     {
         let Runs::Fn(g, _) = p.runs else { return };
-        let v = self.f.unit_of(g);
+        let v = self.f.known(g);
         let told: Buf<u32> = Buf::new();
         for &(i, is, w) in rows(&self.m.lent, p.lent) {
             if is != Hold::Stays { continue };
-            let goes = takes_portable(cx, g, i) || v.is_some_and(|v| sent.contains(&(v, i)));
+            let goes = takes_portable(cx, g, i)
+                || match v {
+                    Some(v) => sent.contains(&(v, i)),
+                    None => asks_portable(cx, g, i),
+                };
             if !goes || told.contains(&i) { continue };
             told.push(i);
             tells(Rule::Bound, p.line, || say_move::borrows(cx, &self.f, u, p, i, w))
@@ -946,7 +993,7 @@ impl Judge {
                 if q.row < from || to <= q.row { continue };
                 for &m in &self.movers(cx, u, q) {
                     // What a `with` in the closure moves is none of the clause's frame.
-                    if m is Mover::Itself && from <= q.since { continue };
+                    if m is Mover::Itself && from < q.since { continue };
                     let n = match m {
                         Mover::Param(j) if !self.is_fixed(cx, u, m) => {
                             Need { of: j, is: What::Is(Nature::Stays) }
@@ -1104,7 +1151,8 @@ impl Judge {
         let t = self.narrowed(cx, u, &by, t);
         let Route::Beside(g) = k.how else { return t };
         for (v, _, _) in &self.callees(cx, u, p) {
-            if !(p.runs is Runs::Fn(_, _)) { break };
+            let Runs::Fn(id, _) = p.runs else { break };
+            if self.f.shown(*v).is_some() { return t.note(cx.prog.fun(id).site.line, UNREAD) };
             if let Some((at, s)) = self.runs_beside(cx, *v, g) { return t.note(at, &s) };
             for &(m, h) in &self.sums[*v].holds {
                 let (true, Hold::Callback(i)) = (m == Mover::Callback(g), h) else { continue };
@@ -1178,10 +1226,11 @@ impl Judge {
                         if !out.admits.contains(&(i, says)) { out.admits.push((i, says)) }
                     },
                     Itself => {
-                        let strict = if let By::Installed(h, _, _) = b {
-                            cx.prog.handler(h).policy is Policy::Strict
-                        } else {
-                            false
+                        let strict = match b {
+                            By::Installed(h, _, _) => cx.prog.handler(h).policy is Policy::Strict,
+                            // Any that its bound admits may be.
+                            By::Closure(_) => true,
+                            _ => false,
                         };
                         let to = if strict { &mut out.strict } else { &mut out.others };
                         if !to.contains(&b) { to.push(b) }
@@ -1197,10 +1246,14 @@ impl Judge {
     fn used(&self, cx: &Cx, u: usize, p: Point) -> Buf<By> with Alloc, Panic {
         let used: Buf<By> = Buf::new();
         match p.runs {
-            Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps, _) | Finally(_, caps, _) => {
+            Runs::Fn(g, caps) => {
+                used.append(&mut self.f.call_waits(cx, u, g, rows(&self.m.by, caps)))
+            },
+            Runs::Callback(_, caps) | Boxed(caps) | Named(_, caps) | Finally(_, caps, _) => {
                 for &b in rows(&self.m.by, caps) { if self.f.waits(cx, u, b) { used.push(b) } }
             },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { used.push(b) },
+            Glue(a) => used.append(&mut self.f.lets_out(cx, u, self.f.act(a))),
             _ => (),
         };
         used
@@ -1297,21 +1350,92 @@ impl Judge {
         self.tells(cx, u, at, t)
     }
 
-    // What a `raise` op hands its clause past a `strict` handler's `with`, whose body was suspended
-    // (clause 4).
+    // What a `raise` op hands its clause past a `strict` handler's `with`, whose body may be suspended
+    // (clause 4): one performed there, or by what is called there.
     fn leaves(&mut self, cx: &mut Cx, u: usize, p: Point) with Checking {
-        let Runs::Op(b, op, _) = p.runs else { return };
-        if !(self.f.kind_of(cx, self.f.caps_of(cx, u), b, op) is Some(Kind::Raise)) { return };
-        let v = self.stayed(p) ?? return;
-        for &w in &Buf::from_slice(rows(&self.m.by, p.withs)) {
-            let By::Installed(h, c, _) = w else { continue };
-            let outside = if let By::Installed(_, d, _) = b { d.0 < c.0 } else { true };
-            if !outside || !(cx.prog.handler(h).policy is Policy::Strict) { continue };
-            if self.suspends(cx, u, c, p.row) {
-                let t = say_move::between(cx, "the value the abort carries", Some(h), v);
-                return self.tells(cx, u, p.line, t)
+        let withs = Buf::from_slice(rows(&self.m.by, p.withs));
+        withs.retain(|w| {
+            if let By::Installed(h, _, _) = *w {
+                cx.prog.handler(h).policy is Policy::Strict
+            } else {
+                false
+            }
+        });
+        if withs.is_empty() { return };
+        for &(b, v) in &self.carried(cx, u, p) {
+            for &w in &withs {
+                let By::Installed(h, c, _) = w else { continue };
+                let outside = if let By::Installed(_, d, _) = b { d.0 < c.0 } else { true };
+                if outside && self.suspends(cx, u, c) {
+                    let t = say_move::between(cx, "the value the abort carries", Some(h), v);
+                    return self.tells(cx, u, p.line, t)
+                }
             }
         }
+    }
+
+    // What the aborts taken at `p` carry that may not go to another thread, each with the capability
+    // that it is through. What a callee's does is known by the type of its op alone.
+    fn carried(&self, cx: &mut Cx, u: usize, p: Point) -> Buf<(By, Whose)> with Alloc, Panic {
+        let out: Buf<(By, Whose)> = Buf::new();
+        if let Runs::Op(b, op, _) = p.runs && self.raises(cx, u, b, op) {
+            if let Some(v) = self.stayed(p) { out.push((b, v)) }
+        };
+        let ops: Buf<(By, Name)> = Buf::new();
+        for (v, caps, _) in &self.callees(cx, u, p) {
+            if *v < self.f.units.len() { ops.extend_from_slice(&self.f.ops_through(*v, caps)) }
+        };
+        match p.runs {
+            Runs::Fn(g, caps) => if let Some(e) = cx.prog.published(g) {
+                let caps = rows(&self.m.by, caps);
+                for &(i, op) in rows(&cx.prog.aborts, e.aborts) {
+                    ops.push((caps.get(usize::from(i)).copied() ?? continue, op))
+                }
+            },
+            // It may be any closure of that type.
+            Runs::Callback(_, caps) | Runs::Boxed(caps) => {
+                for &b in rows(&self.m.by, caps) {
+                    for o in &self.ops_at(cx, u, b).0 { ops.push((b, o.name)) }
+                }
+            },
+            _ => (),
+        };
+        for &(b, op) in &ops {
+            if !self.raises(cx, u, b, op) { continue };
+            let (all, at) = self.ops_at(cx, u, b);
+            for o in &all {
+                if o.name != op { continue };
+                for i in 0..o.params.count() {
+                    let ty = cx.types.at(rows(&cx.prog.params, o.params)[i].ty, &at);
+                    if pins(cx, ty) { out.push((b, Whose { ty, ..Whose::blank(Keeper::None) })) }
+                }
+            }
+        };
+        out
+    }
+
+    fn raises(&self, cx: &Cx, u: usize, b: By, op: Name) -> Bool with Panic {
+        self.f.kind_of(cx, self.f.caps_of(cx, u), b, op) is Some(Kind::Raise)
+    }
+
+    // The ops of `b`, as unit `u` sees it, and what its effect is given there.
+    fn ops_at(&self, cx: &Cx, u: usize, b: By) -> (Buf<Op>, Inst) with Alloc, Panic {
+        let ops: Buf<Op> = Buf::new();
+        let e = self.f.effect_of(cx, u, b) ?? return (ops, Inst::new());
+        for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
+            ops.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(i).ops))
+        };
+        let args = match b {
+            By::Param(i) => cap_at(cx, self.f.caps_of(cx, u), i).map(|t| t.args),
+            By::Installed(_, c, _) => self.f.args_of(cx, u, c),
+            By::Closure(k) => cx.row.ty_of_own(k).map(|t| t.args),
+            _ => None,
+        };
+        let at = match args {
+            Some(a) => cx.prog.inst(&cx.types, cx.prog.effect(e).tparams, a),
+            None => Inst::new(),
+        };
+        (ops, at)
     }
 
     // What a `with` of a `strict` handler, whose body may be suspended, answers (clause 4).
@@ -1321,7 +1445,7 @@ impl Judge {
             if !self.f.is_live(at) || !(cx.prog.handler(h).policy is Policy::Strict) { continue };
             let t = cx.row.answer_of(at) ?? continue;
             if is_answer(cx, t) || cx.types.has_error(t) || cx.portable(t) { continue };
-            if self.suspends(cx, u, c, ALL) {
+            if self.suspends(cx, u, c) {
                 let w = Whose { ty: t, ..Whose::blank(Keeper::None) };
                 let t = say_move::between(cx, "the `with`'s value", Some(h), w);
                 self.tells(cx, u, cx.row.body_of(at), t)
@@ -1331,7 +1455,7 @@ impl Judge {
         for (at, &a) in self.f.placed(u) {
             let Did::Crosses(h, c, t) = a.did else { continue };
             if !self.f.is_live(at) || cx.types.has_error(t) || cx.portable(t) { continue };
-            if self.suspends(cx, u, c, ALL) {
+            if self.suspends(cx, u, c) {
                 let w = Whose { ty: t, ..Whose::blank(Keeper::None) };
                 let t = say_move::between(cx, "the exit value", Some(h), w);
                 self.tells(cx, u, a.line, t)
@@ -1339,9 +1463,10 @@ impl Judge {
         }
     }
 
-    // Notes the `with`s of unit `u` whose bodies are resumed by what holds something of its thread's.
+    // Notes the `with`s of unit `u`, those of the code that it hands on among them, whose bodies are resumed by
+    // what holds something of its thread's.
     fn moves(&mut self, cx: &mut Cx, u: usize) with Alloc, Panic {
-        for (at, &a) in self.f.placed(u) {
+        for (at, &a) in self.f.everywhere(u) {
             let Did::Install(h, c, _) = a.did else { continue };
             let (moves, cleans) = (false, false);
             for &p in &self.m.points[u] {
@@ -1412,33 +1537,57 @@ impl Judge {
         out
     }
 
-    // Whether a point of unit `u` before row `at` may be suspended by `c`.
-    fn suspends(&self, cx: &Cx, u: usize, c: CapId, at: usize) -> Bool with Alloc, Panic {
-        for &p in &self.m.points[u] {
-            if p.row < at && self.roots(cx, u, p).contains(&c) { return true }
-        };
-        false
+    // Whether a point of unit `u` may be suspended by `c`.
+    fn suspends(&self, cx: &Cx, u: usize, c: CapId) -> Bool with Alloc, Panic {
+        self.m.points[u].iter().any(|p| self.roots(cx, u, *p).contains(&c))
     }
 
     // The `strict` handlers that the unit installs which may move the frames at `p`.
     fn roots(&self, cx: &Cx, u: usize, p: Point) -> Buf<CapId> with Alloc, Panic {
+        let out = self.itself(cx, u, p);
+        // What a `finally` in that body resumes is in it too, so what each of its points does itself is all:
+        // to follow those again would double with each `with` inside another.
+        let (again, of) = self.reran(u, p);
+        for &q in &again { for &c in &self.itself(cx, u, q) { if c.0 < of { out.push(c) } } };
+        out
+    }
+
+    // The same, but for what a `finally` that runs there resumes.
+    fn itself(&self, cx: &Cx, u: usize, p: Point) -> Buf<CapId> with Alloc, Panic {
         let used = self.used(cx, u, p);
         let out: Buf<CapId> = Buf::new();
-        for &b in &used {
-            for &d in &self.f.reached(cx, u, b) {
-                let By::Installed(h, c, _) = d else { continue };
-                if cx.prog.handler(h).policy is Policy::Strict { out.push(c) }
-            }
-        };
+        let seen: Buf<By> = Buf::new();
+        for &b in &used { self.rooted(cx, u, b, &mut seen, &mut out) };
         for a in rows(&self.m.args, p.args) {
             let Some((from, to)) = a.code else { continue };
             for &q in &self.m.points[u] {
                 if from <= q.row && q.row < to { out.extend_from_slice(&self.roots(cx, u, q)) }
             }
         };
-        let (again, of) = self.reran(u, p);
-        for &q in &again { for &c in &self.roots(cx, u, q) { if c.0 < of { out.push(c) } } };
         out
+    }
+
+    // The `strict` handlers of the unit's `with`s that move a task which `b` suspended: its own, and
+    // those that its clauses suspend on in turn.
+    fn rooted(&self, cx: &Cx, u: usize, b: By, seen: &mut Buf<By>, out: &mut Buf<CapId>) with
+        Alloc,
+        Panic,
+    {
+        if seen.iter().any(|x| is_one(*x, b)) { return };
+        seen.push(b);
+        if let By::Installed(h, c, _) = b {
+            if cx.prog.handler(h).policy is Policy::Strict { out.push(c) };
+            let given = check::row::supplies_of(cx, self.f.given_to(u, c));
+            for &m in &self.clauses(cx, h) {
+                let Mover::Param(i) = m else { continue };
+                if let Some(&d) = given.get(usize::from(i)) { self.rooted(cx, u, d, seen, out) }
+            };
+            return
+        };
+        for &d in &self.f.reached(cx, u, b) {
+            let By::Installed(h, c, _) = d else { continue };
+            if cx.prog.handler(h).policy is Policy::Strict { out.push(c) }
+        }
     }
 
     // The points of the body that the `finally` which runs at `p` may resume, and the capability of its
@@ -1476,28 +1625,16 @@ impl Judge {
         (Name, Option<Name>, TyId),
     )> with Alloc, Panic {
         for &b in &self.f.reached(cx, u, b) {
-            let e = self.f.effect_of(cx, u, b) ?? continue;
-            // What the effect it is of is given.
-            let args = match b {
-                By::Param(i) => cap_at(cx, self.f.caps_of(cx, u), i).map(|t| t.args),
-                By::Installed(h, _, _) => cx.prog.handler(h).effect.map(|t| t.args),
-                By::Closure(k) => cx.row.ty_of_own(k).map(|t| t.args),
-                _ => None,
-            };
-            let at = args.map(|a| cx.prog.inst(&cx.types, cx.prog.effect(e).tparams, a));
-            let ops: Buf<Op> = Buf::new();
-            for &i in rows(&cx.prog.effect_ids, cx.prog.effect(e).includes) {
-                ops.extend_from_slice(rows(&cx.prog.ops, cx.prog.effect(i).ops))
-            };
+            let (ops, at) = self.ops_at(cx, u, b);
             for o in &ops {
                 let k = self.f.kind_of(cx, self.f.caps_of(cx, u), b, o.name) ?? o.kind;
                 if !(k is Kind::Linear | Kind::Once) { continue };
                 for i in 0..o.params.count() {
                     let p = rows(&cx.prog.params, o.params)[i];
-                    let t = if let Some(at) = &at { cx.types.at(p.ty, at) } else { p.ty };
+                    let t = cx.types.at(p.ty, &at);
                     if pins(cx, t) { return Some((b, (o.name, Some(p.name), t))) }
                 };
-                let t = if let Some(at) = &at { cx.types.at(o.ret, at) } else { o.ret };
+                let t = cx.types.at(o.ret, &at);
                 if pins(cx, t) { return Some((b, (o.name, None, t))) }
             }
         };
@@ -1569,7 +1706,7 @@ impl Judge {
                 out.push(Kept { how: Route::Nested(n.of), ..Kept::plain(by, Hold::Frame(n.from)) })
             }
         };
-        if let Runs::Boxed(caps, true) = p.runs {
+        if let Runs::Boxed(caps) = p.runs {
             if let Some(b) = frames::boxed_from(cx, &self.f, u, rows(&self.m.by, caps)) {
                 for &by in movers {
                     if b is By::Token(_, _) | By::Frees(_) { break };
@@ -1757,7 +1894,7 @@ impl Judge {
         match p.runs {
             Runs::Fn(g, caps) => {
                 let entry = cx.prog.fun(g).entry.map(|e| self.f.units.len() + usize::from(e));
-                if let Some(v) = self.f.unit_of(g).or(entry) {
+                if let Some(v) = self.f.known(g).or(entry) {
                     out.push((v, Buf::from_slice(rows(&self.m.by, caps)), Buf::new()))
                 }
             },
@@ -1789,7 +1926,9 @@ impl Judge {
                 out.push(Mover::Callback(g));
                 for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) }
             },
-            Boxed(caps, _) => for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) },
+            Boxed(caps) | Named(_, caps) => {
+                for &b in rows(&self.m.by, caps) { self.through(cx, u, b, &mut out) }
+            },
             Runs::Op(b, op, _) => if self.is_edge(cx, u, b, op) { self.by_cap(cx, u, b, &mut out) },
             // Glue out of view may do what the capabilities that end the value there may.
             Glue(_) => for &b in rows(&self.m.by, p.views) {
@@ -1806,8 +1945,9 @@ impl Judge {
         };
         let args = rows(&self.m.args, p.args);
         for (v, caps, _) in &self.callees(cx, u, p) {
-            // An `extern` is given what its declaration says.
-            if p.runs is Runs::Fn(_, _) { for &b in caps { self.through(cx, u, b, &mut out) } };
+            if let Runs::Fn(g, _) = p.runs {
+                for &b in &self.f.call_waits(cx, u, g, caps) { self.by_cap(cx, u, b, &mut out) }
+            };
             for &m in &self.sums[*v].movers {
                 for &m in &self.mover(cx, u, m, caps, args) { add(&mut out, m) }
             }
@@ -1839,7 +1979,7 @@ impl Judge {
                         if p.row < from || to <= p.row { continue };
                         for &m in &self.movers(cx, u, p) {
                             // A `with` in the closure moves none of the frames around it.
-                            if !(m is Mover::Itself) || p.since < from { add(&mut out, m) }
+                            if !(m is Mover::Itself) || p.since <= from { add(&mut out, m) }
                         }
                     }
                 }
@@ -1959,9 +2099,6 @@ fn rank(k: Kept) -> u8 {
         _ => 0,
     }
 }
-
-// The last row of a unit, and past it.
-const ALL: usize = 4_294_967_295;
 
 // Whether a value of type `t`, which an op declares, stays on its thread.
 fn pins(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {

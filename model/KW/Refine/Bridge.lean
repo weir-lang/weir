@@ -200,7 +200,8 @@ def BodyOK (p : Program) (K : List (Inst × Summary)) (fd : FnDecl) (sm : Summar
   (fd.name = "main" → sm.bounds = (fd.caps.filterMap (rootSig ·.effect)).map Bound.exact) ∧
   (fd.name ≠ "main" → ∃ b, MeetOf { caps := declaredBounds p fd } b ∧ sm.bounds = b.caps) ∧
   ∃ s, StartOK p K s ∧ Quiet s ((chkFnInst fuel fd (sm.bounds.map (·.sig))).run s).2 ∧
-    sm.aborts = ((chkFnInst fuel fd (sm.bounds.map (·.sig))).run s).1.aborts
+    sm.aborts = ((chkFnInst fuel fd (sm.bounds.map (·.sig))).run s).1.aborts ∧
+    sm.pauses = ((chkFnInst fuel fd (sm.bounds.map (·.sig))).run s).1.pauses
 
 theorem sil_body {p : Program} {K : List (Inst × Summary)} {t : St} {fd : FnDecl}
     (hs : StartOK p K t) (hfd : fnDecl p fd.name = some fd) :
@@ -216,7 +217,7 @@ theorem sil_body {p : Program} {K : List (Inst × Summary)} {t : St} {fd : FnDec
     have hb := chkFnInst_bounds fuel fd (fd.caps.filterMap (rootSig ·.effect)) t
     refine ⟨fun _ => hb, fun h => absurd (by simpa using hm) h, t, hs, ?_⟩
     rw [hb, map_sig_exact]
-    exact ⟨hs.quiet hq, rfl⟩
+    exact ⟨hs.quiet hq, rfl, rfl⟩
   · rename_i hm
     have hm' : fd.name ≠ "main" := by simpa using hm
     split
@@ -226,7 +227,7 @@ theorem sil_body {p : Program} {K : List (Inst × Summary)} {t : St} {fd : FnDec
       have hc' : fd.caps = [] := List.isEmpty_iff.mp hc
       refine ⟨fun e => absurd e hm', fun _ => ⟨_, .base, ?_⟩, t, hs, ?_⟩
       · rw [hb]; simp [declaredBounds, startBounds, hc']
-      · rw [hb]; exact ⟨hs.quiet hq, rfl⟩
+      · rw [hb]; exact ⟨hs.quiet hq, rfl, rfl⟩
     · rw [show UnitBounds.start (declaredBounds p fd) [] = { caps := declaredBounds p fd } from rfl]
       refine sil_bind (fun _ => by fr_tac) ?_
       intro hq
@@ -239,7 +240,8 @@ theorem sil_body {p : Program} {K : List (Inst × Summary)} {t : St} {fd : FnDec
       have key : BodyOK p K fd { R.1.2 with bounds := R.1.1.caps } := by
         refine ⟨fun e => absurd e hm', fun _ => ⟨_, hI, rfl⟩, s1,
           ⟨hs.prog ▸ k1.prog, hs.mute ▸ k1.mute, hs.known ▸ k1.known, hd1⟩, ?_⟩
-        exact ⟨((hq.of_keeps hk).1).trans hd1.symm, by have := congrArg Summary.aborts he; exact this⟩
+        exact ⟨((hq.of_keeps hk).1).trans hd1.symm, by have := congrArg Summary.aborts he; exact this,
+          by have := congrArg Summary.pauses he; exact this⟩
       split
       · exact sil_bind (fun _ => fr_pure _) (sil_const fun _ _ _ => key)
       · exact fun _ => key

@@ -81,6 +81,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `eval(&**a)` with `a: &Box<Expr>`, `size(&*m)` with `m: &mut T`, at a call | `eval(a)`, `size(m)`: a call weakens the reference to the one it declares | 14 |
 | `Neg(b) => match &**b { Neg(inner) => …, _ => … }`, `match &**t { … }` with `t: &Box<Ty>` | `Neg(Neg(inner)) => …`, `match t { … }`: through a borrow a pattern reaches what a box holds | 14 |
 | `destroy old` (or an implicit drop, or a discarded `Some(v)`) of a value that frees, inside code within `realtime` | `dead.retire_or_abort(old)` into a `std::retire::Reclaimer` made before the limited code; `dead.reclaim()` after it | 15 |
+| `with Clock` on a function within `realtime` or `nopause` that calls `sleep` | `with Clock {sleep: tail}`: only a clock whose `sleep` never pauses is accepted; a function that only calls `Instant::now()` keeps `with Clock` | 15 |
 | `r.unwrap()` or `r.expect("m")` on a `Result` inside code within `realtime` or in a `terminal` clause | `r.ok().unwrap()`, `r.ok().expect("m")` or a `match`: `Result`'s own run the error's `Debug` to show it, which may diverge (`R-Residual`, `R-Conform`) | 15 |
 | `f: Box<dyn Fn(&[T]) -> T>` built with `Box::new(\|xs\| …)` | `f: Box<dyn Fn(&[T]) -> T>` built with `f: \|xs: &[T]\| …` | 16 |
 | `(*b).clone()` then dropping `b`, or `replace(&mut *b, placeholder)`, to take a value out of an owned box | `Box::into_inner(b)` | 18 |
@@ -1008,6 +1009,8 @@ fn main() -> Int with Alloc, Free, Process {
 ```
 
 A limited section unwraps a `Result` through `Option`: `r.ok().unwrap()` or `r.ok().expect("m")`, or a `match`. `Result`'s own `unwrap` and `expect` run the error's `Debug` impl to show it in the halt, which may diverge, so in `realtime` code they are `R-Residual`, and in a `terminal` clause `R-Conform`.
+
+Code within `realtime` or `nopause` must not pause, and only what it may do counts: reading `Instant::now()` under a plain `with Clock` is fine, though the effect also has `sleep`. A limited function that does sleep asks for a clock that answers at once, `with Clock {sleep: tail}`, which `SimClock` is.
 
 ## 16. A struct holds a closure as `Box<dyn Fn(…)>`, built from the closure
 

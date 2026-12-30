@@ -9,6 +9,7 @@ use std::string::{String};
 use ast;
 use ast::{Ensure, Program, Require, TypeParam};
 use builtin;
+use check::installs;
 use check::cx::{Bound, Cx, Instance, Pending, Place};
 use check::decl::{Canon, CanonBound, CapParam, Clause, Const, Data, Effect, EffectAt, Extern, Fact};
 use check::decl::{FactConst, FactTerm, Fn, Guarded};
@@ -33,7 +34,11 @@ use elab::wide::{Wide};
 use place::{NOWHERE, either, nth};
 use table::{List, Span, count, put, rows};
 use token::{IntTy};
+use check::limits::{admits_of, limits};
 use check::unit::{begin};
+use check::feet;
+use check::row::{Unit_};
+use check::shown::{is_known, is_of};
 
 // Reads all three: whether every item of the program has a name of its own. A use of one two items
 // have would be ambiguous, so no body is judged then (W-Name clause 1).
@@ -56,23 +61,36 @@ pub fn read(cx: &mut Cx, given: &Program, std: &mut Heads, prog: &Program) -> Bo
         }
     };
     let all = [given, &std.prog, prog];
-    measure(cx, given, false);
-    measure(cx, &std.prog, false);
-    measure(cx, prog, true);
+    let _ = measure(cx, given, false);
+    // Each may name the other's, where that is a module of the same program.
+    while measure(cx, &std.prog, false) | measure(cx, prog, true) {};
     // A length names a `const`, whose type says whether it may.
     for p in all { consts(cx, p, &mut at) };
-    for p in all { effects(cx, p, &mut at) };
+    effects(cx, &all, &mut at);
     for p in all { datas(cx, p, &mut at) };
     cx.prog.settle_owned(&cx.types);
     for p in [given, &std.prog] { coded(cx, p, true, &mut at) };
-    publishes(cx, std);
     coded(cx, prog, false, &mut at);
+    limits(cx, &all);
+    for p in [given, &std.prog] { held(cx, p) };
+    publishes(cx, std);
     spreads(cx);
     cx.prog.settle_kept(&cx.types);
     cx.enter(name::NONE);
     cx.whole = true;
     cx.types.settle();
     once
+}
+
+// Files the limit that each function of `p` declares.
+fn held(cx: &mut Cx, p: &Program) with Alloc, Panic {
+    for i in &p.items {
+        let ast::Item::Fn(d) = i else { continue };
+        let Some(b) = &d.limit else { continue };
+        let n = cx.names.of(d.name.as_bytes());
+        let Some(Item::Fn(f)) = cx.item(n) else { continue };
+        cx.prog.fns[f.0].limit = Some(admits_of(cx, b))
+    }
 }
 
 // Files what the functions of `std` that have no body stand by, telling in each entry whether it is of
@@ -104,12 +122,27 @@ fn publishes(cx: &mut Cx, std: &mut Heads) with Alloc {alloc: tail}, Panic {
     };
     for e in &mut std.entries {
         let n = cx.names.of(&e.name);
-        let Some(Item::Fn(f)) = cx.item(n) else { continue };
+        let f = match cx.item(n) {
+            Some(Item::Fn(f)) => f,
+            Some(Item::Handler(h)) => {
+                installs::publish(cx, h, &e.lines);
+                feet::files_within(cx, h, &e.lines);
+                continue
+            },
+            Some(Item::Data(d)) => {
+                if is_known(&e.lines) && !is_of(cx, Unit_::Glue(d), &e.lines) { e.stands = Stale };
+                cx.prog.glues.push((d, e.lines.clone()));
+                continue
+            },
+            _ => continue,
+        };
         if !e.header.is_empty() && let Some(&k) = of.get(&n) {
             let ast::Item::Fn(d) = &std.prog.items[k] else { continue };
             if of_fn(cx, d, f) != e.header { e.stands = Stands::Stale }
         };
+        if is_known(&e.lines) && !is_of(cx, Unit_::Fn(f), &e.lines) { e.stands = Stands::Stale };
         let lines = if e.stands is Stands::Published { &e.lines[..] } else { b"" };
+        feet::files(cx, f, lines);
         let row = publish(cx, cx.prog.fun(f), lines);
         cx.prog.fns[f.0] = row
     }
@@ -393,14 +426,17 @@ fn tparams(cx: &mut Cx, ps: &Buf<TypeParam>) -> Span<TParam> with Alloc, Panic {
 }
 
 // Finds the values of `p`'s `const`s that are numbers, each from those it names, in any order; `own`:
-// `p` is the program judged, of which what is worked out is told as a run would tell it.
-fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
+// `p` is the program judged, of which what is worked out is told as a run would tell it. Whether it found
+// any.
+fn measure(cx: &mut Cx, p: &Program, own: Bool) -> Bool with Alloc, Panic {
+    let found = false;
     if !cx.evaluated.values.is_empty() {
         for i in &p.items {
             let ast::Item::Const(d) = i else { continue };
             let v = cx.evaluated.values.get(&d.line).copied() ?? continue;
             let n = cx.names.of(d.name.as_bytes());
             let Some(Item::Const(c)) = cx.item(n) else { continue };
+            if cx.prog.constant(c).number.is_some() { continue };
             cx.prog.consts[c.0].number = v;
             cx.prog.consts[c.0].bytes = cx.evaluated.lengths.get(&d.line).copied()
         }
@@ -429,15 +465,18 @@ fn measure(cx: &mut Cx, p: &Program, own: Bool) with Alloc, Panic {
             if known.is_some() {
                 cx.prog.consts[c.0].number = known;
                 more = true;
+                found = true;
                 if own && bare(e) is ast::Expr::Call(_) {
                     cx.evaluated.values.insert(d.line, known);
                 }
             } else if let Some(v) = viewed(cx, e) {
                 cx.prog.consts[c.0].bytes = Some(v);
-                more = true
+                more = true;
+                found = true
             }
         }
-    }
+    };
+    found
 }
 
 // The number below 0 that `e` is, where it is one of the type `of` on every target.
@@ -594,75 +633,100 @@ fn effect_of(cx: &mut Cx, n: &String) -> Option<EffectId> with Checking {
     e
 }
 
-fn effects(cx: &mut Cx, p: &Program, at: &mut Next) with Checking {
-    for i in &p.items {
-        let ast::Item::Effect(d) = i else { continue };
-        let id = EffectId(at.effects);
-        at.effects += 1;
-        let e = cx.prog.effect(id);
-        begin(cx, e.name, d.line, e.tparams);
-        cx.here.place = Place::Effect;
-        bounds(cx, &d.tparams, e.tparams);
-        // A parent is declared earlier (the parser's), so what it includes is known.
-        let parents: Buf<EffectId> = Buf::new();
-        let includes: Buf<EffectId> = Buf::new();
-        includes.push(id);
-        for q in &d.parents, k in 0usize.. {
-            // A tree no source was read for has none.
-            cx.at = if k < d.parent_lines.len() { d.parent_lines[k] } else { d.line };
-            let Some(q) = effect_of(cx, q) else { continue };
-            parents.push(q);
-            for &x in rows(&cx.prog.effect_ids, cx.prog.effect(q).includes) {
-                if !includes.contains(&x) { includes.push(x) }
-            }
-        };
-        let ops: Buf<Op> = Buf::new();
-        for o in &d.ops {
-            cx.at = o.line;
-            let name = cx.names.of(o.name.as_bytes());
-            let params = params(cx, &o.params);
-            cx.at = either(o.ret_line, o.line);
-            let ret = written(cx, &o.ret);
-            cx.at = o.line;
-            let row = if let Some(ns) = &o.row { Some(names(cx, ns)) } else { None };
-            let terminates = o.terminates;
-            // Only a clause that returns the result may promise something of it.
-            let returns = o.kind is Kind::Tail | Kind::Fallible;
-            let ensures = if returns { promises(cx, &o.ensures) } else { Span::none() };
-            let state = if let Some(os) = origins(&o.ret) {
-                let own = false;
-                for p in os {
-                    own |= !p.path.is_empty() && cx.names.of(p.path[0].as_bytes()) == name::SELF
-                };
-                Some(own)
-            } else {
-                None
+// Files the effects of `all`, each after its parents, by which what it includes is known: a program has them
+// in that order, and of two modules of one, read apart, either may have the other's.
+fn effects(cx: &mut Cx, all: &[&Program], at: &mut Next) with Checking {
+    let left: Buf<(EffectId, &ast::EffectDecl)> = Buf::new();
+    for p in all {
+        for i in &p.items {
+            let ast::Item::Effect(d) = i else { continue };
+            left.push((EffectId(at.effects), d));
+            at.effects += 1
+        }
+    };
+    while !left.is_empty() {
+        let had = left.len();
+        let next: Buf<(EffectId, &ast::EffectDecl)> = Buf::new();
+        for &(id, d) in &left {
+            let waits = false;
+            for q in &d.parents {
+                let q = cx.names.of(q.as_bytes());
+                let q = cx.effect_named(q) ?? continue;
+                waits |= q != id && cx.prog.effect(q).includes.count() == 0
             };
-            ops.push(Op {
-                name,
-                kind: o.kind,
-                params,
-                ret,
-                lends: op_lends(cx, &o.ret, &o.params),
-                state,
-                row,
-                row_line: o.row_line,
-                terminates,
-                ensures,
-                line: o.line,
-            })
+            if waits { next.push((id, d)) } else { effect(cx, d, id) }
         };
-        let regional = false;
-        for o in &ops {
-            regional |= serves(cx, o.ret);
-            for q in rows(&cx.prog.params, o.params) { regional |= serves(cx, q.ty) }
+        if next.len() == had {
+            for &(id, d) in &next { effect(cx, d, id) };
+            return
         };
-        for &q in &parents { regional |= cx.prog.effect(q).regional };
-        let parents = put(&mut cx.prog.effect_ids, &parents);
-        let includes = put(&mut cx.prog.effect_ids, &includes);
-        let ops = put(&mut cx.prog.ops, &ops);
-        cx.prog.effects[id.0] = Effect { parents, ops, includes, regional, ..e }
+        left = next
     }
+}
+
+fn effect(cx: &mut Cx, d: &ast::EffectDecl, id: EffectId) with Checking {
+    let e = cx.prog.effect(id);
+    begin(cx, e.name, d.line, e.tparams);
+    cx.here.place = Place::Effect;
+    bounds(cx, &d.tparams, e.tparams);
+    let parents: Buf<EffectId> = Buf::new();
+    let includes: Buf<EffectId> = Buf::new();
+    includes.push(id);
+    for q in &d.parents, k in 0usize.. {
+        // A tree no source was read for has none.
+        cx.at = if k < d.parent_lines.len() { d.parent_lines[k] } else { d.line };
+        let Some(q) = effect_of(cx, q) else { continue };
+        parents.push(q);
+        for &x in rows(&cx.prog.effect_ids, cx.prog.effect(q).includes) {
+            if !includes.contains(&x) { includes.push(x) }
+        }
+    };
+    let ops: Buf<Op> = Buf::new();
+    for o in &d.ops {
+        cx.at = o.line;
+        let name = cx.names.of(o.name.as_bytes());
+        let params = params(cx, &o.params);
+        cx.at = either(o.ret_line, o.line);
+        let ret = written(cx, &o.ret);
+        cx.at = o.line;
+        let row = if let Some(ns) = &o.row { Some(names(cx, ns)) } else { None };
+        let terminates = o.terminates;
+        // Only a clause that returns the result may promise something of it.
+        let returns = o.kind is Kind::Tail | Kind::Fallible;
+        let ensures = if returns { promises(cx, &o.ensures) } else { Span::none() };
+        let state = if let Some(os) = origins(&o.ret) {
+            let own = false;
+            for p in os {
+                own |= !p.path.is_empty() && cx.names.of(p.path[0].as_bytes()) == name::SELF
+            };
+            Some(own)
+        } else {
+            None
+        };
+        ops.push(Op {
+            name,
+            kind: o.kind,
+            params,
+            ret,
+            lends: op_lends(cx, &o.ret, &o.params),
+            state,
+            row,
+            row_line: o.row_line,
+            terminates,
+            ensures,
+            line: o.line,
+        })
+    };
+    let regional = false;
+    for o in &ops {
+        regional |= serves(cx, o.ret);
+        for q in rows(&cx.prog.params, o.params) { regional |= serves(cx, q.ty) }
+    };
+    for &q in &parents { regional |= cx.prog.effect(q).regional };
+    let parents = put(&mut cx.prog.effect_ids, &parents);
+    let includes = put(&mut cx.prog.effect_ids, &includes);
+    let ops = put(&mut cx.prog.ops, &ops);
+    cx.prog.effects[id.0] = Effect { parents, ops, includes, regional, ..e }
 }
 
 // Whether `t`, of an op's signature, is of the region its capability serves.
@@ -812,7 +876,11 @@ fn coded(cx: &mut Cx, p: &Program, given: Bool, at: &mut Next) with Checking {
                 let ret = result(cx, &d.ret, &d.params, params);
                 let requires = facts(cx, &d.requires);
                 let ensures = promises(cx, &d.ensures);
-                let writes = footprint(cx, id, params, &d.body);
+                let writes = if cx.runs {
+                    Span::none()
+                } else {
+                    footprint(cx, id, params, &d.body)
+                };
                 cx.prog.fns[id] = Fn {
                     public: d.public,
                     test: d.test,

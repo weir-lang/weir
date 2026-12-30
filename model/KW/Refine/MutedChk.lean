@@ -128,6 +128,9 @@ theorem mut_regionStore {p : Program} {md : Md} (r t os f l) :
   unfold regionStore; mut_tac
 mut_register mut_regionStore
 
+theorem mut_valueRead {p : Program} {md : Md} (q os) : PS p md (valueRead q os) fun _ => True := by
+  unfold valueRead; mut_tac
+mut_register mut_valueRead
 theorem mut_readOrigins {p : Program} {md : Md} (q) : PS p md (readOrigins q) fun _ => True := by
   unfold readOrigins; mut_tac
 mut_register mut_readOrigins
@@ -1807,6 +1810,8 @@ theorem mut_chkKind_na (hw : FragW4R p) (hd : DeclW3 p) (md e) (he : codeT e = t
         | (simp [Md.isArm] at harm; done)
     rw [chkKind]; dsimp only
     mut_tac
+    -- the guard's check where it is written, then the guarded expression (`heldStart`)
+    refine mut_heldStart _ _ ?_ fun _ => ?_ <;> mut_tac
   case with_ l c h cs args b =>
     have hc := codeS1_with.mp (by simpa [codeT] using he)
     rw [chkKind]; dsimp only

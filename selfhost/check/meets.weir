@@ -7,6 +7,7 @@ use std::map::{HashMap};
 use check::decl::{FnId, HandlerId};
 use check::row::{Unit_};
 use check::types::{DataId};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 
 // What may enter it, by its place among the unit's parameters.
 pub enum By: forget copy {
@@ -63,6 +64,12 @@ impl Clone for Meet = DeriveClone;
 impl Eq for By = DeriveEq;
 impl Hash for By = DeriveHash;
 impl Eq for Meet = DeriveEq;
+impl Tells for By = DeriveTells;
+impl Hears for By = DeriveHears;
+impl Tells for Hold = DeriveTells;
+impl Hears for Hold = DeriveHears;
+impl Tells for Meet = DeriveTells;
+impl Hears for Meet = DeriveHears;
 impl Hash for Meet = DeriveHash;
 
 // The declaration whose parameters they are of: a handler's clauses share its own.
@@ -89,6 +96,15 @@ impl Whose {
 // The place of a handler's `finally` among its clauses.
 pub const FINALLY: u32 = 0xFFFF_FFFF;
 
+// The handler and the place of the clause that unit `u` is, if one.
+pub fn clause_of(u: Unit_) -> Option<(HandlerId, u32)> {
+    match u {
+        Clause(h, k) => Some((h, k)),
+        Finally(h) => Some((h, FINALLY)),
+        _ => None,
+    }
+}
+
 pub struct Meets {
     by: HashMap<Whose, Buf<Meet>>,
     // By handler: its clauses that may draw storage from an owner in a field, or end one.
@@ -98,6 +114,9 @@ pub struct Meets {
     turn: u32,
     at: HashMap<Whose, u32>,
     glue: u32,
+    // The same of the bodies of closures, of any and of each.
+    closed: u32,
+    closures: HashMap<DataId, u32>,
     // The turn at which a unit, by its place in the program, was gone over last.
     over: HashMap<usize, u32>,
 }
@@ -112,6 +131,8 @@ impl Meets {
             turn: 0,
             at: HashMap::new(),
             glue: 0,
+            closed: 0,
+            closures: HashMap::new(),
             over: HashMap::new(),
         }
     }
@@ -126,6 +147,21 @@ impl Meets {
         self.turn += 1;
         if w is Whose::Glue(_) { self.glue = self.turn };
         self.at.insert(w, self.turn);
+    }
+
+    // Something was learnt of the body of closure `d`, which who has a value of it asks of.
+    pub fn turns_closure(&mut self, d: DataId) with Alloc, Panic {
+        self.turn += 1;
+        self.closed = self.turn;
+        self.closures.insert(d, self.turn);
+    }
+
+    // Whether something was after turn `at`, of any and of `d`.
+    pub fn is_closure_newer(&self, d: Option<DataId>, at: u32) -> Bool {
+        match d {
+            None => self.closed > at,
+            Some(d) => self.closures.get(&d).is_some_and(|t| *t > at),
+        }
     }
 
     pub fn now(&self) -> u32 {

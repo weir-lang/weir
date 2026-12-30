@@ -2,6 +2,7 @@
 // backend. Every other module of a command is checked without it.
 use std::buf::{Buf};
 use std::bytes::{contains};
+use std::map::{HashMap};
 use std::string::{String};
 use ast;
 use check::entries;
@@ -32,6 +33,7 @@ use opt::program::{made_for};
 use refuse::{Refusal, Refusals, Refuse, refuse};
 use rounds;
 use rounds::{Beliefs, Held};
+use tool::edited::{Came};
 use tool::entered::{entered};
 use tool::extent;
 use tool::files::{Files, join, read_text, unread};
@@ -247,7 +249,7 @@ struct Told {
 }
 
 // Keeps the entries of the items, what one lacks told before it, and the types of the expressions at
-// the places `near`, ascending. `residuals`: with each function's residual row.
+// the places `near`, ascending. `residuals`: with each function's residual row. `verified`: `Loaded::verified`.
 handler Keep(
     to: &mut Buf<Told>,
     mut lacks: Option<Buf<u8>>,
@@ -255,9 +257,13 @@ handler Keep(
     types: &mut Buf<(u32, String, Bool)>,
     canons: &mut Buf<(Canonical, u32)>,
     residuals: Bool,
+    verified: Bool,
 ) for Entries with Alloc {
     fallible fn asks_residuals() {
         self.residuals
+    }
+    fallible fn holds_known() {
+        self.verified
     }
     fn canonical(of, by, unending, at) {
         let c = Canonical {
@@ -275,7 +281,7 @@ handler Keep(
     fallible fn typed(at, ty, calls) {
         self.types.push((at, ty.clone(), calls))
     }
-    fn entry(sort, name, public, header, lines, at) {
+    fn entry(sort, name, public, header, lines, beyond, at) {
         let sort = match sort {
             entries::Sort::Fn => Sort::Fn,
             entries::Sort::Const => Sort::Const,
@@ -288,6 +294,7 @@ handler Keep(
             name: Buf::from_slice(name),
             header: Buf::from_slice(header),
             lines: Buf::from_slice(lines),
+            beyond: beyond.clone(),
             at: Place { file: 0, lo: 0, hi: 0 },
             lacks: self.lacks.take(),
         };
@@ -447,7 +454,7 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
     Panic quiet,
 {
     let near = if let Asked::Types(at) = asked { near(l, at) } else { Buf::new() };
-    let residuals = l.residuals;
+    let (residuals, verified) = (l.residuals, l.verified);
     let (types, beliefs): (Buf<(u32, String, Bool)>, Buf<Belief>) = (Buf::new(), Buf::new());
     let steps: Buf<(u32, u32)> = Buf::new();
     let canons: Buf<Canonical> = Buf::new();
@@ -482,6 +489,17 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
         let apart: Buf<usize> = Buf::new();
         for h in &l.headers { if let Some(i) = named.takes(&mut prog, h) { apart.push(i) } };
         let e = Evaluated::new();
+        let known = replace(&mut l.consts, HashMap::new());
+        if !known.is_empty() {
+            for i in &named.prog.items {
+                let ast::Item::Const(d) = i else { continue };
+                let Some(v) = known.get_view(d.name.as_bytes()) else { continue };
+                e.values.insert(d.line, v.number);
+                if let Some(n) = v.length {
+                    e.lengths.insert(d.line, n);
+                }
+            }
+        };
         found = rounds::believed(
             &mut prog,
             &mut named,
@@ -507,12 +525,26 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
                     Asked::Entries | Asked::Types(_) => {
                         told.clear();
                         served.clear();
-                        with Keep(&mut told, None, &near, &mut types, &mut served, residuals);
+                        with Keep(
+                            &mut told,
+                            None,
+                            &near,
+                            &mut types,
+                            &mut served,
+                            residuals,
+                            verified,
+                        );
                         publish(p, std, e)
                     },
                 }
             },
         );
+        for i in &prog.items {
+            let ast::Item::Const(d) = i else { continue };
+            let Some(&number) = e.values.get(&d.line) else { continue };
+            let came = Came { number, length: e.lengths.get(&d.line).copied() };
+            l.consts.insert(d.name.as_bytes().to_buf(), came);
+        };
         for t in &mut told { if let Some(v) = e.texts.get(&t.at) { t.entry.values(v) } };
         while let Some(i) = apart.pop() {
             let f = named.prog.items.pop() ?? break;
@@ -548,15 +580,18 @@ fn judged(l: &mut Loaded, lib: Bool, std: &[u8], asked: Asked) -> Learnt with
         let text = if whole { no_main(&prog) } else { "no `main` function" };
         l.found.push(Diagnostic::error("W-Name", at, text))
     };
-    // What is wrong in another module is found where that one is checked.
-    if module { found.retain(|f| prog.places.get(f.at).is_some_and(|p| l.own.contains(p.file))) };
+    // What is wrong in another module is found where that one is checked; a part of a program stands for all.
+    if module && !l.part {
+        found.retain(|f| prog.places.get(f.at).is_some_and(|p| l.own.contains(p.file)))
+    };
     let ds = if let Some(cx) = &mut l.elaborated {
         swap(&mut cx.hir.sources, &mut l.sources);
-        let ds = reported(cx, &prog, found);
+        let others = if let Some(h) = &l.imports { Some(&h.prog) } else { None };
+        let ds = reported(cx, &prog, others, found);
         swap(&mut cx.hir.sources, &mut l.sources);
         ds
     } else {
-        diagnostics(found, &prog, &l.sources, false)
+        diagnostics(found, &prog, None, &l.sources, false)
     };
     l.found.append(&mut ds);
     accepted_only(&mut l.found);

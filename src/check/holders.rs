@@ -149,9 +149,84 @@ impl<'p> Checker<'p> {
         })
     }
 
+    /// Whether code handed a value of type `t` may, under a lock, write through an `&mut` a
+    /// `Mutex` payload there holds: what a shared borrow of the mutex writes (R-Loan clause 17).
+    pub(super) fn locks_mut(&self, t: &Ty) -> bool {
+        let at = self.holder_positions(t);
+        (at.list.iter()).any(|p| p.kind == PosKind::Lock && self.has_mut_borrow(&p.ty))
+    }
+
+    /// Whether some storage a value of type `t` is or reaches holds two borrows side by side, so
+    /// that code may store in one part of the value a borrow another part brings (R-Store clause
+    /// 18). Where each holds at most one (`&mut S`, `S { r: &mut Int }`), what a part may take is
+    /// what it holds already. A part no type shows counts as two; a collection's elements as one
+    /// (`&mut [&Int]`), being one storage, but where each leads to storage of its own that holds a
+    /// borrow (`&mut [&mut &Int]`); a region owner's as none (clause 3).
+    pub(super) fn borrows_beside(&self, t: &Ty) -> bool {
+        let mut seen: FxSet<Ty> = FxSet::default();
+        let mut levels = vec![t.clone()];
+        while let Some(level) = levels.pop() {
+            if !seen.insert(self.idx.once(&level)) {
+                continue;
+            }
+            let mut borrows = 0;
+            let mut inside: FxSet<Ty> = FxSet::default();
+            // Each type held by value, with whether it is one of a collection's elements.
+            let mut work = vec![(level, false)];
+            while let Some((t, many)) = work.pop() {
+                match &t {
+                    Ty::Borrow(_, i, _) | Ty::Rc(_, _, i) | Ty::RRef(_, i) | Ty::Gen(_, i)
+                        if many && self.carries_borrow(i) =>
+                    {
+                        return true;
+                    }
+                    Ty::Borrow(_, i, _) => {
+                        borrows += 1;
+                        levels.push((**i).clone());
+                    }
+                    Ty::Ptr(_, i) | Ty::Array(_, i) | Ty::Slice(i) => {
+                        work.push(((**i).clone(), true))
+                    }
+                    Ty::Boxed(_, i)
+                    | Ty::Mutex(i)
+                    | Ty::Atomic(i)
+                    | Ty::Rc(_, _, i)
+                    | Ty::RRef(_, i)
+                    | Ty::Gen(_, i) => work.push(((**i).clone(), many)),
+                    Ty::Named(n, _, args) => {
+                        let Some(fields) = self.idx.fields_at(n, args) else {
+                            return true;
+                        };
+                        if inside.insert(self.idx.once(&t)) {
+                            work.extend(fields.into_iter().map(|f| (f, many)));
+                        } else if self.carries_borrow(&t) {
+                            // A type met twice by value holds its borrows twice.
+                            borrows += 1;
+                        }
+                    }
+                    Ty::Fn(_) | Ty::Owner(..) | Ty::Fd | Ty::Group | plain_ty!() => {}
+                    Ty::Param(_)
+                    | Ty::Answer(_)
+                    | Ty::Dyn(..)
+                    | Ty::Slots(..)
+                    | Ty::NewSlots
+                    | Ty::Cont(..)
+                    | Ty::Queue(..)
+                    | Ty::NewQueue
+                    | Ty::Mem(_) => return true,
+                }
+                if borrows > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Per op of capability `c`, as its effect's arguments fix it, each type it hands out that
     /// lends storage (`lends_position`): its result, and the pointee of each `&mut` parameter
-    /// its clause may store through (an out-parameter; R-HandOut clause 4). Its positions are
+    /// and the payload of each mutex one borrows, which its clause may store through (an
+    /// out-parameter; R-HandOut clause 4). Its positions are
     /// the capability's (R-Store clauses 14, 15), which its state stands for. A value of a type
     /// parameter is opaque to this code and to the code it is handed (R-OverflowFact clause
     /// 7), so nothing is stored through it.
@@ -186,13 +261,18 @@ impl<'p> Checker<'p> {
             if elided(&d) {
                 continue;
             }
-            let outs = (d.params.iter()).filter_map(|p| match &p.ty {
-                Ty::Borrow(Mutability::Mut, t, _) => Some(&**t),
-                _ => None,
+            let outs = d.params.iter().flat_map(|p| {
+                let past = match &p.ty {
+                    Ty::Borrow(Mutability::Mut, t, _) => Some((**t).clone()),
+                    _ => None,
+                };
+                let at = self.holder_positions(&p.ty);
+                let locks = (at.list.iter()).filter(|h| h.kind == PosKind::Lock && h.lent);
+                let payloads: Vec<Ty> = locks.map(|h| h.ty.clone()).collect();
+                past.into_iter().chain(payloads)
             });
-            let handed: Vec<Ty> = (std::iter::once(&d.ret).chain(outs))
+            let handed: Vec<Ty> = (std::iter::once(d.ret.clone()).chain(outs))
                 .filter(|t| shown(t))
-                .cloned()
                 .collect();
             out.extend(handed.into_iter().map(|t| (d.clone(), t)));
         }

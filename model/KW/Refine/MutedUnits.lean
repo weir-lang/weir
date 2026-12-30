@@ -284,6 +284,11 @@ theorem mut_receiveParam {p : Program} {md : Md} {t : CTy} (q x l r) (hid : Held
   rw [receiveParam_free hum]; exact mut_pointeeReferent x l r hid h
 atom_register ps mut_receiveParam
 
+theorem mut_markLent {p : Program} {md : Md} (q f ps) (hum : Check.usesMut q = false) :
+    PS p md (markLent q f ps) fun _ => True := by
+  rw [markLent_free hum]; exact mut_pure trivial
+atom_register ps mut_markLent
+
 /-- A function unit runs in mode `weak` from its fresh context on (S1b). -/
 theorem mut_chkFnInst {p : Program} {n : Nat} (hc : MutChk p n) (hid : HeldId p)
     (hum : Check.usesMut p = false) (f : FnDecl) (hf : mut_fnOK f) (sigs) :

@@ -5,6 +5,7 @@
 //
 // A function with a published entry is read off it, every other unit followed to a fixpoint.
 use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, Eq};
 use ast::{BoundAttr, Kind, Recv, suspends};
 use check::cx::{CapId, Cx};
@@ -15,6 +16,7 @@ use check::rerun::{Rerun};
 use check::nature::{Nature};
 use check::row::{Act, By, CodeId, Did, Follow, Given_, Passed, Taker, Unit_, aborts, cap_at, root_aborts, supplies_of};
 use check::supply::{Need, What};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 use check::types::{CapTy, EffectId, Ty};
 use elab::name;
 use elab::name::{Name};
@@ -38,6 +40,9 @@ pub struct Cause: forget copy {
     pub by: Component,
 }
 
+impl Tells for Wiped = DeriveTells;
+impl Hears for Wiped = DeriveHears;
+impl Clone for Wiped = DeriveClone;
 impl Eq for Component = DeriveEq;
 impl Eq for Cause = DeriveEq;
 
@@ -222,15 +227,13 @@ impl Summaries {
             match a.did {
                 Did::Call(_, caps) => called = caps,
                 Did::Lends(b, _, Given_::Literal(c)) | Did::Task(c, b, _, _) => {
-                    self.lent(cx, f, u, b, c, false, &mut out)
+                    self.lent(cx, f, u, b, c, &mut out)
                 },
                 // What a callee is handed comes after its call.
                 Did::Hands(g, at, Given_::Literal(c)) => {
-                    let own = enters_own(cx, f, u, c);
-                    out.sched.always |= own;
                     for &j in &handed_to(cx, f, g, at) {
                         let b = supplies_of(cx, called).get(usize::from(j)).copied() ?? continue;
-                        self.lent(cx, f, u, b, c, own, &mut out)
+                        self.lent(cx, f, u, b, c, &mut out)
                     }
                 },
                 _ => (),
@@ -336,24 +339,17 @@ impl Summaries {
         }
     }
 
-    // Code `c` of unit `u` runs in a clause of `b`, which holds its receiver meanwhile; `own`:
-    // whether a capability that `c` takes schedules.
-    fn lent(
-        &self,
-        cx: &mut Cx,
-        f: &Follow,
-        u: usize,
-        b: By,
-        c: CodeId,
-        own: Bool,
-        out: &mut Summary,
-    ) with Alloc, Panic {
+    // Code `c` of unit `u` runs in a clause of `b`, which holds its receiver meanwhile. What it does by a
+    // capability it takes is for who gives it that (R-Call clause 3).
+    fn lent(&self, cx: &mut Cx, f: &Follow, u: usize, b: By, c: CodeId, out: &mut Summary) with
+        Alloc,
+        Panic,
+    {
         let By::Param(of) = b else { return };
         let why = Fact::new();
         self.component(cx, f, u, b, Component::Shared, &mut why);
         if !why.holds() { return };
         let runs = Fact::new();
-        runs.always = own;
         for &a in f.acts_of(u, c) { self.scheduled(cx, f, u, a, &mut runs) };
         if runs.holds() { out.holds(of, &why) }
     }
@@ -373,7 +369,8 @@ impl Summaries {
             Did::Uses(b, _) | Did::Takes(b) => self.enters(cx, f, u, b, None, out),
             Did::Call(g, caps) => {
                 let caps = Buf::from_slice(supplies_of(cx, caps));
-                for &b in &caps { self.enters(cx, f, u, b, None, out) };
+                out.always |= !f.lets_out(cx, u, a).is_empty();
+                for &b in &caps { self.component(cx, f, u, b, Component::Quiet, out) };
                 if let Some(at) = cx.prog.fun(g).entry {
                     self.supplied(cx, f, u, &self.published[at].sched, &caps, out)
                 }
@@ -579,18 +576,6 @@ fn taken(cx: &Cx, g: FnId, at: u32) -> &{cx} [CapTy] with Panic {
     cx.types.caps.at(cx.types.fn_of(t).caps)
 }
 
-// Whether the code of closure `c` of unit `u` enters a capability it takes, a clause of which may schedule.
-fn enters_own(cx: &Cx, f: &Follow, u: usize, c: CodeId) -> Bool with Alloc, Panic {
-    f.enters(cx, u, c).iter().any(|b| {
-        let By::Closure(k) = *b else { return false };
-        f.owner(cx, k).0 == c.0
-            && f.owned_ty(cx, k).is_some_and(|t| {
-                let attrs = cx.types.attrs.at(cx.types.bound_of(t.bound).attrs);
-                !is_calm(cx, t.effect) && !attrs.iter().any(|a| *a is BoundAttr::Quiet)
-            })
-    })
-}
-
 // Adds the capability parameters of unit `on.0` that its callback parameter `on.1` is run with, here or
 // by a function it is passed on to.
 fn lent_to(cx: &Cx, f: &Follow, on: (usize, u32), to: &mut Buf<u32>) with Alloc, Panic {
@@ -732,6 +717,10 @@ pub fn wiped_by(cx: &Cx, f: &Follow, g: FnId, at: u32, met: &mut Buf<(usize, u32
     Alloc,
     Panic,
 {
+    if let Some(s) = f.shown_of(g) {
+        let w = s.wiped.iter().find_map(|x| if x.0 == at { Some(x.1.clone()) } else { None });
+        return w ?? Wiped { on: Buf::new(), called: false }
+    };
     if let Some(u) = f.unit_of(g) { return wiped(cx, f, u, at, met) };
     let out = Wiped { on: Buf::new(), called: false };
     let row = cx.prog.fun(g);
@@ -755,8 +744,12 @@ pub fn wiped_by(cx: &Cx, f: &Follow, g: FnId, at: u32, met: &mut Buf<(usize, u32
 }
 
 // The capability parameters of `g` that its body hands the callback given as its `at`th argument.
-fn handed_to(cx: &Cx, all: &Follow, g: FnId, at: u32) -> Buf<u32> with Alloc, Panic {
+pub fn handed_to(cx: &Cx, all: &Follow, g: FnId, at: u32) -> Buf<u32> with Alloc, Panic {
     let out: Buf<u32> = Buf::new();
+    if let Some(s) = all.shown_of(g) {
+        for &(p, i) in &s.given { if p == at { out.push(i) } };
+        return out
+    };
     if let Some(u) = all.unit_of(g) {
         for a in all.written(u) {
             let Did::Passes(Taker::Op(By::Param(i), _), _, Passed::Param(p)) = a.did else {

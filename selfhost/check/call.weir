@@ -21,6 +21,7 @@ use check::held;
 use check::kind::{Owns, parts_of};
 use check::literal;
 use check::loan;
+use check::tied;
 use check::origin;
 use check::par;
 use check::owner;
@@ -35,8 +36,9 @@ use check::row;
 use check::nature::{Nature};
 use check::say_bound::{asks};
 use check::say_escape;
+use check::say_fact::{says};
 use check::supply::{Need, What};
-use check::report::{Checking, Rule, told};
+use check::report::{Checking, Rule, Told, told};
 use check::same::{Variance, admits_at};
 use check::show;
 use check::show::{Whom};
@@ -105,7 +107,7 @@ fn function(cx: &mut Cx, c: &Call, id: FnId, want: Option<TyId>) -> TyId with Ch
     reused(cx, &c.caps);
     let t = cx.types.at(f.ret, u.at());
     let lends = field_lends(cx, t, &ts, f.lends);
-    lends = loan::result_lends(cx, f.ret, f.params, lends);
+    lends = tied::read_lends(cx, f, lends);
     origin::called(cx, f, lends);
     note_ints(cx, &c.args);
     prove::needs(cx, f.params, f.requires, &c.args);
@@ -500,38 +502,36 @@ pub fn consumed(cx: &mut Cx, x: &String) -> TyId with Checking {
     let raw = cx.here.unsafe_ && holds_raw(cx, t);
     let linear = cx.is_linear(t);
     if lost.any(Owns::RESUMED) {
-        tells(
-            Rule::Linear,
-            cx.at,
-            || told(
-                f"`discard` would abandon the continuations `{x}: {show::ty(cx, t)}` may hold; a `Cont` is consumed only by `resume`/`cancel`, a `Queue` only by `drop_empty`",
-            ),
-        )
+        let t = told(
+            f"`discard` would abandon the continuations `{x}: {show::ty(cx, t)}` may hold; a `Cont` is consumed only by `resume`/`cancel`, a `Queue` only by `drop_empty`",
+        );
+        unfit(cx, Rule::Linear, &t)
     } else if linear && lost.any(Owns::ENDED) && !raw {
-        tells(
-            Rule::Linear,
-            cx.at,
-            || told(
-                f"`discard` runs nothing, and `{x}: {show::ty(cx, t)}` owns drop glue, a box or a tracked owner it would abandon without its destructor, storage reclaim or release; consume it with a method that destroys them",
-            ),
-        )
+        let t = told(
+            f"`discard` runs nothing, and `{x}: {show::ty(cx, t)}` owns drop glue, a box or a tracked owner it would abandon without its destructor, storage reclaim or release; consume it with a method that destroys them",
+        );
+        unfit(cx, Rule::Linear, &t)
     } else if !linear && !cx.types.has_error(t) {
         let destructs = cx.destr(t) is Destr::Destruct;
-        tells(
-            Rule::Forget,
-            cx.at,
-            || if destructs {
-                told(
-                    f"`discard` would skip the destructor of destruct type `{show::ty(cx, t)}`; use `destroy`",
-                )
-            } else {
-                told(
-                    f"`discard` consumes only a linear value; `{show::ty(cx, t)}` is not linear: use `destroy`, or `forget` for a `forget` type",
-                )
-            },
-        )
+        let t = show::ty(cx, t);
+        let t = if destructs {
+            told(f"`discard` would skip the destructor of destruct type `{t}`; use `destroy`")
+        } else {
+            told(
+                f"`discard` consumes only a linear value; `{t}` is not linear: use `destroy`, or `forget` for a `forget` type",
+            )
+        };
+        unfit(cx, Rule::Forget, &t)
     };
     UNIT
+}
+
+// Reports `t`, which the type of what is ended here breaks: with the faults of a guard gone over on what an
+// abort finds, which has a value there that the code before had moved.
+fn unfit(cx: &mut Cx, rule: Rule, t: &Told) with Checking {
+    if cx.here.tries == 0 { return tells(rule, cx.at, || told(&t.text)) };
+    let why = says(cx, &t.text);
+    flow::faults(cx, rule, cx.at, why)
 }
 
 // The type of the local `x`, whose value ends here; `None` where it holds none this code may end.
@@ -543,7 +543,9 @@ fn ended(cx: &mut Cx, x: &String) -> Option<TyId> with Checking {
     };
     held::named(cx, l);
     par::names(cx, l);
-    if flow::consumes(cx, l) { Some(cx.local_of(l).ty) } else { None }
+    // What it holds is not known past some code that may have ended it; its type is.
+    let vague = cx.here.flow.is_vague(l);
+    if flow::consumes(cx, l) || vague { Some(cx.local_of(l).ty) } else { None }
 }
 
 // What a value of type `t` owns below the struct or enum it is.
@@ -570,13 +572,10 @@ pub fn forgotten(cx: &mut Cx, x: &String) -> TyId with Checking {
     };
     let Some(t) = ended(cx, x) else { return UNIT };
     if !cx.types.has_error(t) && !(cx.destr(t) is Destr::Forget) {
-        tells(
-            Rule::Forget,
-            cx.at,
-            || told(
-                f"`forget` requires a `forget` type; `{show::ty(cx, t)}` must be destroyed or consumed",
-            ),
-        )
+        let t = told(
+            f"`forget` requires a `forget` type; `{show::ty(cx, t)}` must be destroyed or consumed",
+        );
+        unfit(cx, Rule::Forget, &t)
     };
     UNIT
 }
@@ -616,16 +615,14 @@ pub fn destroy(cx: &mut Cx, d: &DestroyExpr) -> TyId with Checking {
     par::names(cx, l);
     // What a path never reached holds is not known; its type is.
     let gone = !cx.here.dead && cx.here.flow.at(l) is At::Gone;
-    let held = flow::consumes(cx, l);
+    let vague = cx.here.flow.is_vague(l);
+    let held = flow::consumes(cx, l) || vague;
     let t = cx.local_of(l).ty;
     if (held || cx.here.dead) && cx.is_linear(t) {
-        tells(
-            Rule::Linear,
-            cx.at,
-            || told(
-                f"linear `{show::ty(cx, t)}` has no destructor; consume it with one of its consuming functions",
-            ),
-        )
+        let t = told(
+            f"linear `{show::ty(cx, t)}` has no destructor; consume it with one of its consuming functions",
+        );
+        unfit(cx, Rule::Linear, &t)
     };
     let act = cx.row.next_act();
     if let Some(cs) = &d.caps { note_end(cx, t, cs) } else { note_end(cx, t, &Buf::new()) };

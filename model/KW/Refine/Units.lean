@@ -1306,11 +1306,11 @@ theorem ArrCap.capSig {Γ : W2.Ctx} {r : W2.Arr} {s : W2.Sig}
   rcases h with h | ⟨i, h, rfl⟩ <;> rw [h] <;> rfl
 
 /-- `fnOk`'s check of a body's abort point against the narrowed bounds (`fnCalls = narrowB sm`):
-through a capability parameter of the full bounds the body is checked at, by ops the summary
-keeps. -/
+through a capability parameter of the bounds the body is checked at (`pauseB sm`), by ops the
+summary keeps. -/
 theorem unit_fnArrOk {p : Program} {fd : FnDecl} {sm : Summary} (hnd : (fd.caps.map (·.name)).Nodup)
     (hlen : sm.bounds.length = fd.caps.length) {r : W2.Arr}
-    (hc : ArrCap (fnCtxW p fd (sm.bounds.map fun b => toSig b.sig)) r) (hs : r.cap ≠ "self")
+    (hc : ArrCap (fnCtxW p fd (pauseB sm)) r) (hs : r.cap ≠ "self")
     (hk : ∀ (j : Nat) cp, fd.caps[j]? = some cp → cp.name = r.cap → ∀ op ∈ r.ops,
       keepOf sm j op = true) :
     W2.fnArrOk fd (narrowB sm) r = true := by
@@ -1319,15 +1319,15 @@ theorem unit_fnArrOk {p : Program} {fd : FnDecl} {sm : Summary} (hnd : (fd.caps.
   · have hfc := unit_fnCtx_capsCtx (ArrCap.capSig hf)
     have hfc' := hfc
     unfold W2.capsCtx at hfc'
-    obtain ⟨cb, hcb, hcb1, hcb2⟩ := unit_find_map_cap (L := (fd.caps.zip
-      (sm.bounds.map fun b => toSig b.sig)).reverse) hfc'
+    obtain ⟨cb, hcb, hcb1, hcb2⟩ := unit_find_map_cap (L := (fd.caps.zip (pauseB sm)).reverse) hfc'
     obtain ⟨j0, h1, h2, e1, e2⟩ := call_zip_idx' (List.mem_reverse.mp hcb)
     unfold W2.fnArrOk
     simp only [Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true, List.all_eq_true,
       Bool.or_eq_true, bne_iff_ne, ne_eq, beq_iff_eq]
     refine ⟨⟨hv, ?_⟩, ?_⟩
-    · refine ⟨(fd.caps[j0], (narrowB sm)[j0]'(by rw [narrowB_length]; simpa using h2)),
-        List.mem_iff_getElem.mpr ⟨j0, by simp [narrowB_length]; simp at h2; omega, by simp⟩, ?_⟩
+    · refine ⟨(fd.caps[j0], (narrowB sm)[j0]'(by rw [narrowB_length]; rwa [pauseB_length] at h2)),
+        List.mem_iff_getElem.mpr ⟨j0, by
+          rw [pauseB_length] at h2; simp only [List.length_zip, narrowB_length]; omega, by simp⟩, ?_⟩
       rw [e1]; exact hcb1
     · intro ⟨cp, b⟩ hz
       by_cases hn : cp.name = r.cap
@@ -1338,14 +1338,14 @@ theorem unit_fnArrOk {p : Program} {fd : FnDecl} {sm : Summary} (hnd : (fd.caps.
           have hcpj : fd.caps[j]? = some cp := by rw [List.getElem?_eq_getElem hj1', ej1]
           obtain ⟨bd, hbd, hb⟩ := narrowB_get (List.getElem?_eq_some_iff.mpr ⟨hj2, ej2⟩)
           have hjl : j < sm.bounds.length := (List.getElem?_eq_some_iff.mp hbd).1
-          have hsg : (sm.bounds.map fun b => toSig b.sig)[j]? = some (toSig bd.sig) := by
-            simp [hbd]
+          have hsg : (pauseB sm)[j]? = some (sigPause (toSig bd.sig) (pauseOf sm j)) := by
+            simp [pauseB, hbd]
           have hf' := unit_find_capsCtx hnd hcpj hsg
           rw [hn, hfc] at hf'
           cases hf'
         · obtain ⟨op, hop⟩ := List.exists_mem_of_ne_nil _ hne
           have hl := hops op hop
-          cases hl' : (toSig bd.sig).kinds.lookup op with
+          cases hl' : (sigPause (toSig bd.sig) (pauseOf sm j)).kinds.lookup op with
           | none => rw [hl'] at hl; cases hl
           | some ks =>
             rw [hl', Option.any_some] at hl
@@ -1353,7 +1353,7 @@ theorem unit_fnArrOk {p : Program} {fd : FnDecl} {sm : Summary} (hnd : (fd.caps.
             rw [hb]
             exact unit_ab_of_lookup (by rw [this]; exact hl)
         · have hl := hops op hop
-          cases hl' : (toSig bd.sig).kinds.lookup op with
+          cases hl' : (sigPause (toSig bd.sig) (pauseOf sm j)).kinds.lookup op with
           | none => rw [hl'] at hl; cases hl
           | some ks =>
             rw [hl', Option.any_some] at hl
@@ -1410,6 +1410,19 @@ theorem unit_paramFoots_nil {p : Program} {c : Check.Ctx} {fl : Flow} (ids : Lis
     simp only [List.zipIdx_cons, List.filterMap_cons]
     exact ih (fun y hy => hl y (by simp [hy])) _
 
+/-- What a quiet run of a function's body establishes of its result and the uids of its capability
+parameters (`Q`), from the state its preamble leaves: each parameter's name bound to a capability at
+its signature and uid. -/
+def BodyClaim (p : Program) (K : List (Check.Inst × Summary)) (fd : FnDecl) (sigs : List CapSig)
+    (Q : Check.Info → List Nat → Prop) : Prop :=
+  ∀ (s : St) (uids : List Nat), WInv p s → s.known = K → s.ctx.guards = [] →
+    (∀ x ci, ((binds s.ctx).find? (·.1 == x)).map (·.2) = some (.cap ci) → ci.level < s.ctx.level) →
+    uids.Nodup →
+    (∀ (j : Nat) cp sg, fd.caps[j]? = some cp → sigs[j]? = some sg →
+      ∃ ci, ((binds s.ctx).find? (·.1 == cp.name)).map (·.2) = some (.cap ci) ∧ ci.sig = sg ∧
+        uids[j]? = some ci.uid) →
+    QS (Check.chkBlock Check.fuel fd.body) s fun i _ => Q i uids
+
 set_option maxHeartbeats 2000000 in
 theorem unit_fn_qs {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)} {fd : FnDecl}
     {sigs : List CapSig} {s : St} (hsim : SimB p C Check.fuel) (hfd : fd ∈ p.fns)
@@ -1418,9 +1431,10 @@ theorem unit_fn_qs {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)
     (hdec : DeclsOK p) (hcert : CertOK p C K) (hknown : KnownOK p C K) (hans : AnswersOK K)
     (hhn : HandlerNames p) (hops : ClauseOps p)
     (hU : ∀ sg ∈ sigs.map toSig, sg ∈ SigU p C) (hok : ∀ sg ∈ sigs, CapOK p sg)
-    (hs : StartOK p K s) :
+    (hs : StartOK p K s) {Q : Check.Info → List Nat → Prop} (hQ : BodyClaim p K fd sigs Q) :
     QS (Check.chkFnInst Check.fuel fd sigs) s fun sm _ =>
-      FnPostW p C fd (sigs.map toSig) (keepOf sm) := by
+      FnPostW p C fd (sigs.map toSig) (keepOf sm) ∧
+        ∃ i uids, Q i uids ∧ sm.pauses = Check.pauseOps i.eff uids := by
   unfold Check.chkFnInst
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_modify fun _ _ => ?_)
   qs_bindc; apply qs_prog; intro _ _
@@ -1428,7 +1442,7 @@ theorem unit_fn_qs {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)
   have hp : Check.usesMut s.prog = false := hs.prog ▸ usesMut_false hw hd
   simp only [Check.paramTy_free hp, Check.sigTy_free hp, Check.ownerRegionEscape_free hp,
     Check.paramRelease_free hp, Check.resultLoans_free hp, Check.capsThrough_free hp,
-    Check.receiveParam_free hp, pure_bind]
+    Check.receiveParam_free hp, Check.markLent_free hp, pure_bind]
   refine qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_mono (unit_qs_bindCaps' _ _ _)
     fun r s2 ⟨hcaps, hg2, hsc2, hesc0, hnodes, huids, hcnames, _⟩ _ _ => ?_)
   have hF1 : Fresh p K { s with ctx := {}, flow := {}, aborted := [], handed := [] } :=
@@ -1499,12 +1513,67 @@ theorem unit_fn_qs {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)
     ⟨MaskCl.of_false fun b hb => by obtain ⟨_, _, rfl⟩ := List.mem_map.mp hb; rfl,
       fun hq => absurd hF4.clause hq.2, fun hq => absurd hF4.guards hq,
       fun _ => hinv.corr.noSelfFin hF4.clause⟩
-  refine qs_bind' (fr_chkBlock _ _) (fun _ => by fr_tac) (qs_mono
+  -- the name of each capability parameter finds it: no value parameter has it
+  have hbindC : ∀ (j : Nat) cp sg, fd.caps[j]? = some cp → sigs[j]? = some sg →
+      ∃ ci, ((binds s4.ctx).find? (·.1 == cp.name)).map (·.2) = some (.cap ci) ∧ ci.sig = sg ∧
+        (capNodes.map (·.1))[j]? = some ci.uid := by
+    intro j cp sg hcp hsg
+    have hb4 : binds s4.ctx = ps.reverse ++ scope0.reverse := by simp [binds, hps4]
+    have hnd0 := List.nodup_append.mp (hdec.fnCaps fd hfd)
+    have hidx : ∀ {i k : Nat} {a b : CapParam}, fd.caps[i]? = some a → fd.caps[k]? = some b →
+        a.name = b.name → i = k := fun {i k a b} ha hb hab => by
+      have hl1 : (fd.caps.map (·.name))[i]? = some b.name := by simp [ha, hab]
+      have hl2 : (fd.caps.map (·.name))[k]? = some b.name := by simp [hb]
+      exact (List.Nodup.getElem?_inj (List.getElem?_eq_some_iff.mp hl1).1 hnd0.1).mp (hl1.trans hl2.symm)
+    have hzq : (fd.caps.zip sigs)[j]? = some (cp, sg) := List.getElem?_zip_eq_some.mpr ⟨hcp, hsg⟩
+    have hlen : scope0.length = (fd.caps.zip sigs).length := by
+      simpa using congrArg List.length huids
+    have hjl : j < scope0.length := by rw [hlen]; exact (List.getElem?_eq_some_iff.mp hzq).1
+    have hsome : ((binds s4.ctx).find? (·.1 == cp.name)).isSome := by
+      rw [List.find?_isSome]
+      obtain ⟨q, hq, hn⟩ := hcnames j scope0[j] (List.getElem?_eq_getElem hjl)
+      rw [hzq] at hq; cases hq
+      have hm : scope0[j] ∈ ps.reverse ++ scope0.reverse :=
+        List.mem_append_right _ (List.mem_reverse.mpr (List.getElem_mem _))
+      exact ⟨scope0[j], by rw [hb4]; exact hm, by simp [hn]⟩
+    obtain ⟨e, he⟩ := Option.isSome_iff_exists.mp hsome
+    have hem := List.mem_of_find?_eq_some he
+    have hen : e.1 = cp.name := by simpa using List.find?_some he
+    rw [hb4] at hem
+    rcases List.mem_append.mp hem with hem | hem
+    · obtain ⟨q, hq, h1, -⟩ := hpars.mem_right _ hem
+      exact absurd (hen.symm.trans h1) (hnd0.2.2 _ (List.mem_map_of_mem (List.mem_of_getElem? hcp)) _
+        (List.mem_map_of_mem (List.mem_reverse.mp hq)))
+    · obtain ⟨⟨cq, sq⟩, hq, h1, ci, h2, h3, -⟩ := hcaps.mem_right _ hem
+      obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp (List.mem_reverse.mp hq)
+      obtain ⟨hi1, hi2⟩ := List.getElem?_zip_eq_some.mp hi
+      have hij : i = j := hidx hi1 hcp (h1.symm.trans hen)
+      subst hij
+      rw [hsg] at hi2; cases hi2
+      obtain ⟨j', hj'⟩ := List.mem_iff_getElem?.mp (List.mem_reverse.mp hem)
+      obtain ⟨⟨cq', sq'⟩, hq', hn'⟩ := hcnames j' e hj'
+      have hjj : j' = i := hidx (List.getElem?_zip_eq_some.mp hq').1 hcp (hn'.symm.trans hen)
+      subst hjj
+      exact ⟨ci, by rw [he]; simp [h2], h3, by
+        rw [hnodes, List.getElem?_map, hj']; simp [unitCapUid, h2]⟩
+  have hbody := hQ s4 (capNodes.map (·.1)) hinv.winv hF4.known hF4.guards
+    (fun x ci hx => by
+      obtain ⟨e, he, -, he2⟩ := unit_find_mem hx
+      have hb4 : binds s4.ctx = ps.reverse ++ scope0.reverse := by simp [binds, hps4]
+      rw [hb4] at he
+      rcases List.mem_append.mp he with he | he
+      · obtain ⟨q, -, -, id, h2, -⟩ := hpars.mem_right _ he
+        rw [he2] at h2; cases h2
+      · obtain ⟨q, -, -, ci', h2, -, h4⟩ := hcaps.mem_right _ he
+        rw [he2] at h2; cases h2
+        rw [h4, hF4.level]; decide)
+    (by rw [hnodes, huids]; exact List.nodup_range') hbindC
+  refine qs_bind' (fr_chkBlock _ _) (fun _ => by fr_tac) (qs_mono (qs_and
     (hsim fd.body hdepth s4 _ _ _ hex
       (hsyn fd.body (by simp [unitBodies]; exact Or.inl ⟨fd, hfd, rfl⟩))
       (Soundness.frag_fn_argsIn hw.frag hfd) hvis
       (asgOK_owned (unit_fnCtx_owned p fd _) (unit_fnCtx_noLoc p fd _))
-      hgi hinv (GH.nil hF4.guards)) fun i s5 ⟨o, hchk, hpost, _⟩ _ _ => ?_)
+      hgi hinv (GH.nil hF4.guards)) hbody) fun i s5 ⟨⟨o, hchk, hpost, _⟩, hQi⟩ _ _ => ?_)
   have hm5 : s5.mute = 0 := hpost.winv.mute
   have hsc5 : s5.ctx.scopes = ps :: [scope0] := hpost.ctl.scopes.trans hps4
   -- the epilogue
@@ -1619,6 +1688,6 @@ theorem unit_fn_qs {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)
       fun _ _ hend _ _ => ?_)
     qs_bindc; apply qs_getCtx; intro _ _
     simp only [Check.unitDestroys_free (usesMut_false hw hd), pure_bind]
-    exact qs_pure (post (by simpa using hq) hend _ rfl)
+    exact qs_pure ⟨post (by simpa using hq) hend _ rfl, i, _, hQi, rfl⟩
 
 end KW.Refine

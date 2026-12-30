@@ -1,0 +1,59 @@
+// surface-only R-adapter-of-the-programs-lends-its-closure-its-state ❌ R-HandOut: an adapter of the program's own lends its closure a field, as its bound writes, and the closure answers it; nothing in the impl is wrong, whose closure may answer a copy; the same where an associated type writes the borrow, and where a second bound makes the answer of what the first one answered (R-HandOut clause 10, decision 16985)
+//~ ERROR R-HandOut @50
+//~ ERROR R-HandOut @51
+//~ ERROR R-HandOut @53
+//~ ERROR R-HandOut @54
+//~ ERROR R-HandOut @56
+//~ ERROR R-HandOut @57
+//~ UNCHECKED violation frozen-referent
+use std::iter::{Iterator};
+struct Seen<S, F> { last: S, f: F, n: u64 }
+fn seen<S, B, F: Fn(&mut S, u64) -> B>(last: S, f: F) -> Seen<S, F> { Seen { last, f, n: 0 } }
+impl<S, B, F: Fn(&mut S, u64) -> B> Iterator for Seen<S, F> {
+    type Item = B;
+    fn next(&mut self) -> Option<B> with F::E {
+        if self.n == 2 { return None };
+        self.n = self.n +% 1;
+        Some((self.f)(&mut self.last, self.n))
+    }
+}
+fn read(p: Option<&u64>) -> u64 {
+    match p { Some(p) => *p, None => 0 }
+}
+trait Go {
+    type In;
+    type Out;
+    fn go(&self, a: Self::In) -> Self::Out;
+}
+struct Same {}
+impl Go for Same {
+    type In = &u64;
+    type Out = &u64;
+    fn go(&self, a: &u64) -> &u64 { a }
+}
+struct Goes<S, F> { s: S, f: F }
+impl<S, F: Go<In = &S>> Iterator for Goes<S, F> {
+    type Item = F::Out;
+    fn next(&mut self) -> Option<F::Out> { Some(self.f.go(&self.s)) }
+}
+struct Both<S, F, G> { s: S, f: F, g: G }
+fn both<S, B, C, F: Fn(&S) -> B, G: Fn(B) -> C>(s: S, f: F, g: G) -> Both<S, F, G> { Both { s, f, g } }
+impl<S, B, C, F: Fn(&S) -> B, G: Fn(B) -> C> Iterator for Both<S, F, G> {
+    type Item = C;
+    fn next(&mut self) -> Option<C> with F::E, G::E {
+        let b = (self.f)(&self.s);
+        Some((self.g)(b))
+    }
+}
+fn main() -> u64 {
+    let it = seen(0u64, |s, n| { *s = n; &*s });
+    let p = it.next();
+    let q = it.next();
+    let goes = Goes { s: 1u64, f: Same {} };
+    let a = goes.next();
+    let b = goes.next();
+    let two = both([1u64, 2], |s| s, |b| &b[0]);
+    let c = two.next();
+    let d = two.next();
+    read(p) +% read(q) +% read(a) +% read(b) +% read(c) +% read(d)
+}

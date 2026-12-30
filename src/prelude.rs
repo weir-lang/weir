@@ -116,6 +116,8 @@ effect Avx512 : Avx2 {}
 // No heap, no blocking, no I/O, no thread, no divergence, no foreign code; may halt and abort
 // (effect-bounds.md §4.5).
 limit realtime = ground { halt } edges { A };
+// May abort, never pauses: anything else goes.
+limit nopause = edges { A };
 enum Option<T: linear>: forget copy { Some(T), None }
 enum Result<T: linear, E: linear>: forget copy { Ok(T), Err(E) }
 enum Ordering: forget copy { Relaxed, Acquire, Release, AcqRel, SeqCst }

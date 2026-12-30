@@ -20,10 +20,10 @@ use check::decl::{FnId, HandlerId};
 use check::deferred;
 use check::deferred::{Deferred};
 use check::escape;
-use check::feet::{Did};
+use check::feet::{Did, Within};
 use check::judge::{answers};
 use check::lent;
-use check::meets::{Meet, Whose};
+use check::meets::{Meet, Whose, clause_of};
 use check::moves::{Moves, notes};
 use check::nodes::{follow};
 use check::numbers::{Way};
@@ -44,6 +44,7 @@ use cores::{rest};
 use elab::name;
 use elab::name::{Name};
 use many::{Ended, Many, apart, each_or, taken};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 
 // What a pass over the units does with each.
 pub enum Pass: forget copy {
@@ -150,11 +151,14 @@ enum What {
     Judged(Judged),
 }
 
-struct Judged {
-    did: Beside,
-    frees: Buf<(HandlerId, By)>,
-    tasks: Buf<Deferred>,
+pub struct Judged {
+    pub did: Beside,
+    pub frees: Buf<(HandlerId, By)>,
+    pub tasks: Buf<Deferred>,
 }
+
+impl Tells for Judged = DeriveTells;
+impl Hears for Judged = DeriveHears;
 
 // The acts below which a program is judged by one: a twin takes its time to make.
 const WORTH: usize = 20_000;
@@ -387,7 +391,7 @@ impl Twin {
         Some(News { by, is, what: What::Judged(j) })
     }
 
-    fn new(cx: Cx, moves: Moves, all: &Follow) -> Twin with Alloc {
+    fn new(cx: Cx, moves: Moves, all: &Follow) -> Twin with Alloc, Panic {
         Twin {
             way: Way::new(&cx.names, &cx.types),
             cx,
@@ -465,17 +469,22 @@ impl Twin {
 }
 
 // What the units that run a unit ask of it.
-struct Learnt {
+pub struct Learnt {
     lent: Option<(FnId, OfCaps)>,
     answered: Option<(HandlerId, Bool, OfCaps)>,
     did: Option<(FnId, Did)>,
     served: Option<(HandlerId, Buf<Lent>)>,
     meets: Buf<Meet>,
     draws: Bool,
+    // Where a clause stores within what it is given (R-Store clause 18).
+    within: Option<Within>,
 }
 
+impl Tells for Learnt = DeriveTells;
+impl Hears for Learnt = DeriveHears;
+
 impl Learnt {
-    fn of(cx: &Cx, is: Unit_) -> Learnt with Alloc {
+    pub fn of(cx: &Cx, is: Unit_) -> Learnt with Alloc {
         let l = Learnt {
             lent: None,
             answered: None,
@@ -483,6 +492,7 @@ impl Learnt {
             served: None,
             meets: Buf::new(),
             draws: cx.meets.is_drawn(is),
+            within: clause_of(is).and_then(|c| cx.feet.within(c.0, c.1).cloned()),
         };
         match is {
             Unit_::Fn(f) => {
@@ -499,7 +509,7 @@ impl Learnt {
         l
     }
 
-    fn told(&self, cx: &mut Cx, is: Unit_) with Alloc, Panic {
+    pub fn told(&self, cx: &mut Cx, is: Unit_) with Alloc, Panic {
         if let Some((f, of)) = self.lent {
             match cx.lent.position(|x| x.0 == f) {
                 Some(k) => {
@@ -523,6 +533,12 @@ impl Learnt {
         };
         let news = if let Some((f, d)) = &self.did { cx.feet.learns(*f, d.clone()) } else { false };
         if self.draws { news |= cx.meets.drawn(is) };
+        if let (Some(w), Some((h, k))) = (&self.within, clause_of(is)) {
+            if cx.feet.clause_learns(h, k, w.clone()) {
+                if let Some((d, _)) = w.closure { cx.meets.turns_closure(d) };
+                news = true
+            }
+        };
         let w = Whose::of(is) ?? return;
         news |= cx.meets.learns(w, &self.meets);
         if news { cx.meets.turns(w) }

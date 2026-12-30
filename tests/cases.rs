@@ -35,6 +35,11 @@ fn main() -> ExitCode {
     for n in &names {
         match drift.get(n) {
             None => println!("ok   {n}"),
+            // tests/cases/ordinary/ holds right programs, what people write: its verdicts are the
+            // checker's to keep, never the case's to follow.
+            Some(why) if n.starts_with("tests/cases/ordinary/") => {
+                println!("FAIL {n}\n     an ordinary program is refused, or runs otherwise: {why}");
+            }
             Some(why) => println!("FAIL {n}\n     {why}"),
         }
     }

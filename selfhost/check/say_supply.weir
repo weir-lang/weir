@@ -2,13 +2,12 @@
 // limit (docs/core.md R-Residual, R-Envelope clause 12, R-BoundSupply). check::limit and check::extent
 // find what does; each keeps by number what the words here spell.
 use std::string::{String};
-use ast::{Edges};
 use check::cx::{Cx};
 use check::decl::{Admits, CapParam, Fn, FnId};
 use check::limits::{admits_all};
 use check::numbers::{DeriveRenumber, Renumber};
 use check::report::{Told, told};
-use check::row::{Atom, By, Follow, Unit_};
+use check::row::{Act, Atom, By, Did, Follow, Unit_, is_one, supplies_of};
 use check::say_cap;
 use check::say_cap::{Row, cap, ground_name, key, limit, row};
 use check::show;
@@ -16,7 +15,6 @@ use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use check::types::{EffectId, ParamId, Ty, TyId};
 use elab::name::{Name};
-use print_ty::{edges};
 use table::{rows};
 
 // The code that a limit holds.
@@ -138,25 +136,169 @@ pub fn does(cx: &Cx, f: &Follow, u: usize, s: Site, l: Admits, m: Atom) -> Told 
     noted(t, cx, s, l)
 }
 
-// It takes the edges `es`, not all of which its limit admits.
-pub fn takes(cx: &Cx, f: &Follow, u: usize, s: Site, l: Admits, es: Edges) -> Told with
+// The edge that an op takes, which a limit excludes.
+pub enum Breaks: copy {
+    Pauses,
+    Aborts,
+}
+
+// An edge that code takes and promises not to: by its act `.by` through `.op`; neither is there for an
+// abort by no op.
+pub struct Broken: copy {
+    pub is: Breaks,
+    pub op: Option<Name>,
+    pub by: Option<Act>,
+}
+
+fn verb(is: Breaks) -> Str {
+    if is is Pauses { "pause" } else { "abort" }
+}
+
+// `` `sleep` may pause ``.
+pub fn does_so(cx: &Cx, is: Breaks, op: Option<Name>) -> String with Alloc, Panic {
+    match op {
+        Some(op) => String::from_fmt(f"`{show::text(cx, op)}` may {verb(is)}"),
+        None => String::from_fmt(f"this code may {verb(is)}"),
+    }
+}
+
+// `who`, code of unit `u`, promises not to do `x`, told at `at`: with how it comes to, and where.
+pub fn against(cx: &Cx, f: &Follow, u: usize, x: Broken, who: &String, at: u32) -> Told with
     Alloc,
     Panic,
 {
-    let a = limit(cx, l);
-    let only = edges(Edges { a: l.aborts, s: l.suspends });
-    let of = edges(es);
-    let t = match s {
-        Body(g) => told(
-            f"the body of `{function(cx, g)}` takes edges {of}, but `{a}` admits only edges {only}",
+    let t = told(f"{does_so(cx, x.is, x.op)}, but {who} promises not to");
+    stated(t, cx, f, u, x, at)
+}
+
+// `t`, told at `at`, with how unit `u` comes to do `x`, and where.
+pub fn stated(t: Told, cx: &Cx, f: &Follow, u: usize, x: Broken, at: u32) -> Told with
+    Alloc,
+    Panic,
+{
+    let by = x.by ?? return t;
+    if let Some(op) = x.op && let Some(s) = way(cx, f, u, by, op, x.is) {
+        return t.note(by.line, &s)
+    };
+    if by.line == at { t } else { t.note(by.line, f"{does_so(cx, x.is, x.op)} here") }
+}
+
+// How act `by` of unit `u` comes to take the edge `is` through `op`, where nothing written there says it.
+fn way(cx: &Cx, f: &Follow, u: usize, by: Act, op: Name, is: Breaks) -> Option<String> with
+    Alloc,
+    Panic,
+{
+    let (o, does) = (show::text(cx, op), verb(is));
+    match by.did {
+        Did::Ends(t, _) => Some(
+            String::from_fmt(
+                f"a value of type `{show::ty(cx, t)}` ends here, and its drop may {does} through `{o}`",
+            ),
         ),
-        Block(_) => told(f"this block takes edges {of}, but `{a}` admits only edges {only}"),
+        Did::Install(h, _, _) | Did::Leaves(h, _) => {
+            let last = f.finally_of(h).is_some_and(|v| {
+                let ops = if is is Pauses { f.waits_of(v) } else { f.reach_of(v) };
+                ops.iter().any(|r| r.op == op)
+            });
+            let n = show::text(cx, cx.prog.handler(h).name);
+            Some(
+                if last {
+                    String::from_fmt(
+                        f"the `finally` of `{n}`, installed here, may {does} through `{o}`",
+                    )
+                } else {
+                    String::from_fmt(f"a clause of `{n}`, installed here, may {does} through `{o}`")
+                },
+            )
+        },
+        Did::Call(g, caps) => {
+            let caps = supplies_of(cx, caps);
+            let by = if is is Pauses { f.pauses_at(cx, u, by) } else { f.ops_of(cx, by, true) };
+            for &(b, x) in &by {
+                if x != op { continue };
+                for &c in caps, j in 0u32.. {
+                    if !is_one(c, b) || !hands(cx, f, g, j, &mut Buf::new()) { continue };
+                    let k = key(cx, f, u, b);
+                    return Some(
+                        String::from_fmt(
+                            f"`{function(cx, g)}`, called here, may {does} through `{o}`: it hands `{k}` to a callback, which may do all that `{k}` can",
+                        ),
+                    )
+                }
+            };
+            // The callee's name may say it.
+            if is_called(cx, g, op) { return None };
+            Some(String::from_fmt(f"`{function(cx, g)}`, called here, may {does} through `{o}`"))
+        },
+        _ => None,
+    }
+}
+
+// Whether `g` gives a callback its capability parameter `j`; `met`: those asked of already.
+fn hands(cx: &Cx, f: &Follow, g: FnId, j: u32, met: &mut Buf<(FnId, u32)>) -> Bool with
+    Alloc,
+    Panic,
+{
+    if met.contains(&(g, j)) { return false };
+    met.push((g, j));
+    let of = |b: &By| if let By::Param(i) = *b { i == j } else { false };
+    let Some(v) = f.unit_of(g) else {
+        let c = rows(&cx.prog.caps, cx.prog.fun(g).caps).get(
+            usize::from(j),
+        ).copied() ?? return false;
+        let given = String::from_fmt(f" {show::text(cx, c.name)} as ");
+        for l in cx.prog.lines(g).split(b'\n') {
+            if !l.trim().starts_with(b"callback ") { continue };
+            for s in l.split_str(b"; ") {
+                if s.starts_with(b"given ") && s.find(given.as_bytes()).is_some() { return true }
+            }
+        };
+        return false
+    };
+    for &a in f.acts(v) {
+        match a.did {
+            Did::Supplies(Some(_), caps, _) => {
+                if supplies_of(cx, caps).iter().any(of) { return true }
+            },
+            Did::Call(h, caps) => for b in supplies_of(cx, caps), k in 0u32.. {
+                if of(b) && hands(cx, f, h, k, met) { return true }
+            },
+            _ => (),
+        }
+    };
+    false
+}
+
+// Its act `by` takes the edge `is`, through `op`, that its limit excludes.
+pub fn breaks(
+    cx: &Cx,
+    f: &Follow,
+    u: usize,
+    s: Site,
+    l: Admits,
+    by: Act,
+    op: Name,
+    is: Breaks,
+) -> Told with Alloc, Panic {
+    let x = Broken { is, op: Some(op), by: Some(by) };
+    let t = match s {
+        Body(g) => {
+            let who = String::from_fmt(f"`{function(cx, g)}`");
+            against(cx, f, u, x, &who, by.line)
+        },
+        Block(_) => against(cx, f, u, x, &String::from_str("this block"), by.line),
         _ => {
-            let extra = edges(Edges { a: es.a && !l.aborts, s: es.s && !l.suspends });
-            told(f"{head(cx, f, u, s, l)}, but it takes edges {extra}, which `{a}` excludes")
+            let t = told(f"{head(cx, f, u, s, l)}, but {does_so(cx, is, Some(op))}");
+            return stated(t, cx, f, u, x, by.line)
         },
     };
     noted(t, cx, s, l)
+}
+
+// Whether `f` is a function called `op`, of whichever module.
+fn is_called(cx: &Cx, f: FnId, op: Name) -> Bool with Panic {
+    let rest = cx.names.text(cx.prog.fun(f).name).strip_prefix(cx.names.text(op)) ?? return false;
+    rest.is_empty() || rest.starts_with(b"__")
 }
 
 // It runs callback parameter `g` of unit `u`, which nothing holds to the limit.

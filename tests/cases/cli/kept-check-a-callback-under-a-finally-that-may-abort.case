@@ -1,0 +1,108 @@
+# The `finally` of `H` may abort through `t`, so what runs under it may not (R-Envelope clause 5): `helper` is refused, whoever calls it.
+-- file weir.pkg
+package pk
+-- file c.weir
+pub effect Nop {
+    fn nop();
+}
+
+pub handler Catch for Throw {
+    raise fn throw(m: Str) {
+        event(m)
+    }
+}
+
+pub handler H for Nop with t: Throw {
+    fn nop() {}
+    finally {
+        t.throw("fin")
+    }
+}
+
+pub fn helper(g: fn()) with t: Throw {
+    if false { t.throw("no") };
+    g()
+}
+-- file main.weir
+use c::{Catch, helper};
+
+fn main() {
+    with t = Catch {
+        with u = Catch {
+            helper[t](|| { event("a") });
+            u.throw("y")
+        }
+    }
+}
+-- run weir interface --bless main.weir
+-- out
+wrote c.iface
+-- run WEIR_CHECK_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir check --format short main.weir
+-- out
+ok
+-- file c.weir
+pub effect Nop {
+    fn nop();
+}
+
+pub handler Catch for Throw {
+    raise fn throw(m: Str) {
+        event(m)
+    }
+}
+
+pub handler H for Nop with t: Throw {
+    fn nop() {}
+    finally {
+        t.throw("fin")
+    }
+}
+
+pub fn helper(g: fn()) with t: Throw {
+    with h = H[t] { g() }
+}
+-- run WEIR_CHECK_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir check --format short main.weir
+-- exit 1
+-- err
+c.weir:18:15: error[R-Envelope-Decl]: pub `helper` must declare the envelope of `g`: its inferred envelope {S} does not include {A, S}
+c.weir:18:1: error[R-Interface]: `pk::c::helper`'s body exceeds its declaration in `c.iface`, which its callers read: `-   callback g: envelope edges {A, S}`, `+   callback g: envelope edges {S}; pinned: t not portable`; widening it may break callers; `weir interface --bless main.weir` rewrites it
+c.iface:1:1: help: widen `pk::c::helper`'s declaration in `c.iface`
+-- file c.weir
+pub effect Nop {
+    fn nop();
+}
+
+pub handler Catch for Throw {
+    raise fn throw(m: Str) {
+        event(m)
+    }
+}
+
+pub handler H for Nop with t: Throw {
+    fn nop() {}
+    finally {
+        t.throw("fin")
+    }
+}
+
+pub fn helper(g: fn()) with t: Throw {
+    if false { t.throw("no") };
+    g()
+}
+-- run WEIR_CHECK_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir check --format short main.weir
+-- out
+ok
+-- file main.weir
+use c::{Catch, helper};
+
+fn main() {
+    with t = Catch {
+        with u = Catch {
+            helper[t](|| { u.throw("x") });
+            u.throw("y")
+        }
+    }
+}
+-- run WEIR_CHECK_CACHE=1 XDG_CACHE_HOME=«dir»/cache weir check --format short main.weir
+-- out
+ok

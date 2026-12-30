@@ -42,7 +42,7 @@ impl Checker<'_> {
         ctx.raw_writes = true;
         let elems = Footprint::Paths(BTreeSet::from([vec![Step::Elems]]));
         for pf in &mut ctx.param_foots {
-            if let Ty::Borrow(_, p, _) = ctx.locals[pf.local].ty()
+            if let Ty::Borrow(Mutability::Mut, p, _) = ctx.locals[pf.local].ty()
                 && self.idx.holds_elements(p)
             {
                 pf.foot.add_under(&[], &elems);
@@ -148,6 +148,9 @@ impl Checker<'_> {
         }
         match lent(arg, ty) {
             Some(l) => self.note_write(ctx, flow, &l.place(), foot),
+            // A borrowed mutex a callee writes nothing through (R-Footprint clause 11).
+            None if matches!(ty, Ty::Borrow(Mutability::Shared, ..)) && foot == Footprint::NONE => {
+            }
             None => {
                 let reached = flow.reach(origins);
                 if matches!(ty, Ty::Borrow(Mutability::Mut, ..)) && ctx.raw_storage(&reached) {

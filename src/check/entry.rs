@@ -568,6 +568,35 @@ struct Found {
 }
 
 impl Ctx {
+    /// Whether this unit stores in `own`, the storage value `x` it received brings, a borrow of
+    /// more of it (R-Store clause 18): one stand-in may be both (`receive_below`), and one the
+    /// body only reads gains nothing.
+    pub(super) fn stores_within(
+        &self,
+        exits: &[(&Flow, Fact)],
+        x: usize,
+        own: &BTreeSet<usize>,
+    ) -> bool {
+        let mine = |n: &usize| *n == x || own.contains(n);
+        let of = |fl: &Flow, o: usize| {
+            let lent = self.nodes.loans.get(&o).map(|l| &l.base);
+            fl.reach(&BTreeSet::from([o])).iter().any(mine)
+                || lent.is_some_and(|b| b.iter().any(mine))
+        };
+        (exits.iter()).any(|(fl, _)| {
+            (own.iter())
+                .any(|&h| (fl.stores.range((h, 0)..=(h, usize::MAX))).any(|(&(_, o), _)| of(fl, o)))
+        })
+    }
+
+    /// `stores_within` for what this handler code's fields borrow.
+    pub(super) fn stores_within_self(&self, exits: &[(&Flow, Fact)]) -> bool {
+        let (Some(s), Some(d)) = (self.self_state, self.self_deps) else {
+            return false;
+        };
+        self.stores_within(exits, s, &self.self_stands.clone().chain([d]).collect())
+    }
+
     /// `leave_unit`'s findings for value `id`, whose storage outliving the unit is `own`.
     fn left_in(&self, exits: &[(&Flow, Fact)], id: usize, own: &BTreeSet<usize>) -> Found {
         let mut found = Found::default();

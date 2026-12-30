@@ -206,14 +206,20 @@ theorem unit_meetOf {p : Program} {cps : List CapParam} {isPub : Bool}
     exact ⟨by simp [startBounds], fun i h1 h2 => unit_start cps isPub i h1 h2⟩
   | step ns _ ih => exact unit_meet _ ns ih
 
-/-- The certificate's bounds: each function's in full, as its body instance settled them in `K`
-(a body is checked at them). -/
-def unitBounds (p : Program) (K : List (Check.Inst × Summary)) : List (String × List W2.Sig) :=
+/-- A function's bounds in full, as its body instance settled them in `K`. -/
+def fullBounds (p : Program) (K : List (Check.Inst × Summary)) : List (String × List W2.Sig) :=
   p.fns.map fun fd => (fd.name,
     ((K.lookup (.body fd.name)).map fun sm => sm.bounds.map fun b => toSig b.sig).getD [])
 
+/-- The certificate's bounds: each function's without the suspending ops its summary never pauses
+through (`pauseB`; a body is checked at them). After them, where no lookup reaches, the full ones:
+the signatures `KW.check`'s own run of a body names, at which the certificate lists pairs too
+(`SigU`). -/
+def unitBounds (p : Program) (K : List (Check.Inst × Summary)) : List (String × List W2.Sig) :=
+  p.fns.map (fun fd => (fd.name, ((K.lookup (.body fd.name)).map pauseB).getD [])) ++ fullBounds p K
+
 /-- The bounds a call takes abort points by: each function's without the aborting ops its summary
-never aborts through (`narrowB`, decision 341). -/
+never aborts through either (`narrowB`, decision 341). -/
 def unitCalls (p : Program) (K : List (Check.Inst × Summary)) : List (String × List W2.Sig) :=
   p.fns.map fun fd => (fd.name, ((K.lookup (.body fd.name)).map narrowB).getD [])
 
@@ -230,6 +236,20 @@ theorem unit_lookup_map {α β} (k : α → String) (v : α → β) :
       have hb : (k x == k a) = false := by simp [Ne.symm hne]
       simp only [hb]
       exact unit_lookup_map k v hn.2 hx'
+
+theorem unit_lookup_map_left {α β} (k : α → String) (v : α → β) {l : List α} (hn : (l.map k).Nodup)
+    (r : List (String × β)) {x : α} (hx : x ∈ l) :
+    ((l.map fun a => (k a, v a)) ++ r).lookup (k x) = some (v x) := by
+  have h := unit_lookup_map k v hn hx
+  generalize l.map (fun a => (k a, v a)) = m at h ⊢
+  induction m with
+  | nil => cases h
+  | cons a m ih =>
+    obtain ⟨y, b⟩ := a
+    simp only [List.cons_append, List.lookup] at h ⊢
+    split
+    · rename_i he; simpa only [he] using h
+    · rename_i he; simp only [he] at h; exact ih h
 
 theorem unit_lookup_some {l : List (String × Kind)} {x : String} {k : Kind} (h : (x, k) ∈ l) :
     (l.lookup x).isSome = true := by
@@ -340,30 +360,40 @@ theorem unit_knownOK {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summar
   refine ⟨fun fd hfd => ?_, fun e he sg hsg op hop => ?_⟩
   · obtain ⟨sm, hl, hbody⟩ := hfns fd hfd
     obtain ⟨h1, h2, -⟩ := unit_fd_facts hn hmain hroot hfd hbody
-    have hsig : W2.fnSigs p C fd = sm.bounds.map (fun b => toSig b.sig) := by
+    have hsig : W2.fnSigs p C fd = pauseB sm := by
       simp only [W2.fnSigs, hb, unitBounds]
-      rw [unit_lookup_map FnDecl.name _ hn.1 hfd, hl]
+      rw [unit_lookup_map_left FnDecl.name _ hn.1 _ hfd, hl]
       rfl
     refine ⟨sm, hl, hsig, ?_, h1, h2⟩
     simp only [W2.fnCalls, hc, unitCalls]
     rw [unit_lookup_map FnDecl.name _ hn.1 hfd, hl]
     rfl
-  · rw [hb, unitBounds] at he
-    obtain ⟨fd, hfd, rfl⟩ := List.mem_map.mp he
-    cases hl : K.lookup (.body fd.name) with
-    | none => rw [hl] at hsg; cases hsg
-    | some sm =>
-      rw [hl] at hsg
-      obtain ⟨sm', hl', hbody⟩ := hfns fd hfd
-      rw [hl] at hl'; cases hl'
-      obtain ⟨h1, h2, -⟩ := unit_fd_facts hn hmain hroot hfd hbody
-      obtain ⟨b, hb', rfl⟩ := List.mem_map.mp hsg
-      obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hb'
-      have hz : (fd.caps[i]'(by omega), sm.bounds[i]) ∈ fd.caps.zip sm.bounds :=
-        List.mem_iff_getElem.mpr ⟨i, by simp; omega, by simp⟩
-      obtain ⟨he1, -, hops⟩ := h2 _ hz
-      simp only [toSig] at hop ⊢
-      rw [he1]; exact hops op hop
+  · -- each is a bound's signature, or one without some of its ops
+    have hkey : ∃ fd ∈ p.fns, ∃ sm, K.lookup (.body fd.name) = some sm ∧ ∃ b ∈ sm.bounds,
+        sg.effect = b.sig.effect ∧ ∀ x ∈ sg.kinds, x ∈ b.sig.kinds := by
+      rw [hb, unitBounds] at he
+      rcases List.mem_append.mp he with he | he
+      · obtain ⟨fd, hfd, rfl⟩ := List.mem_map.mp he
+        obtain ⟨sm, hl, -⟩ := hfns fd hfd
+        simp only [hl, Option.map_some, Option.getD_some] at hsg
+        obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hsg
+        obtain ⟨b, hb', rfl⟩ := pauseB_get hj
+        exact ⟨fd, hfd, sm, hl, b, List.mem_of_getElem? hb', rfl, fun x hx => (mem_sigPause.mp hx).1⟩
+      · obtain ⟨fd, hfd, rfl⟩ := List.mem_map.mp he
+        obtain ⟨sm, hl, -⟩ := hfns fd hfd
+        simp only [hl, Option.map_some, Option.getD_some] at hsg
+        obtain ⟨b, hb', rfl⟩ := List.mem_map.mp hsg
+        exact ⟨fd, hfd, sm, hl, b, hb', rfl, fun _ h => h⟩
+    obtain ⟨fd, hfd, sm, hl, b, hb', he1, hk1⟩ := hkey
+    obtain ⟨sm', hl', hbody⟩ := hfns fd hfd
+    rw [hl] at hl'; cases hl'
+    obtain ⟨h1, h2, -⟩ := unit_fd_facts hn hmain hroot hfd hbody
+    obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hb'
+    have hz : (fd.caps[i]'(by omega), sm.bounds[i]) ∈ fd.caps.zip sm.bounds :=
+      List.mem_iff_getElem.mpr ⟨i, by simp; omega, by simp⟩
+    obtain ⟨he2, -, hops⟩ := h2 _ hz
+    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hop
+    rw [he1, he2]; exact hops x.1 (List.mem_map_of_mem (hk1 x hx))
 
 /-- `W2.mainOk` from weir's W-Root checks and the root effects as the prelude declares them:
 `main`'s certificate signatures are the root's. -/
@@ -379,8 +409,30 @@ theorem unit_mainOk {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary
   obtain ⟨-, -, h3⟩ := unit_fd_facts hn ⟨m, hmd, hp, hcaps⟩ hroot hmm hbody
   have hsig : W2.fnSigs p C m = m.caps.map (W2.rootSig p ·.effect) := by
     simp only [W2.fnSigs, hb, unitBounds]
-    rw [unit_lookup_map FnDecl.name _ hn.1 hmm, hl]
-    exact h3 hname
+    rw [unit_lookup_map_left FnDecl.name _ hn.1 _ hmm, hl]
+    rw [← h3 hname]
+    -- no root op may suspend, so none is left out
+    refine List.ext_getElem? fun j => ?_
+    show (pauseB sm)[j]? = _
+    cases hj : (pauseB sm)[j]? with
+    | none =>
+      rw [List.getElem?_eq_none_iff, pauseB_length] at hj
+      exact (List.getElem?_eq_none (by simpa using hj)).symm
+    | some b =>
+      obtain ⟨bd, hbd, rfl⟩ := pauseB_get hj
+      have hr : (sm.bounds.map (fun b => toSig b.sig))[j]? = some (toSig bd.sig) := by simp [hbd]
+      rw [hr, sigPause_none]
+      intro x hx
+      have hm := List.mem_of_getElem? hr
+      rw [h3 hname] at hm
+      obtain ⟨cp, hcp, he⟩ := List.mem_map.mp hm
+      obtain ⟨sgr, hsgr⟩ := Option.isSome_iff_exists.mp (hcaps cp hcp)
+      obtain ⟨k, hk⟩ := unit_rootKind hsgr
+      rw [← he] at hx
+      simp only [W2.rootSig, hk, Option.getD_some, List.mem_map] at hx
+      obtain ⟨od, -, rfl⟩ := hx
+      unfold W2.rootKind at hk
+      split at hk <;> cases hk <;> rfl
   unfold W2.mainOk
   simp only [hf, hp, List.isEmpty_nil, Bool.true_and, Bool.and_eq_true, beq_iff_eq, List.all_eq_true]
   refine ⟨by rw [hsig, List.length_map], ?_⟩

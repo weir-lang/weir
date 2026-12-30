@@ -1,0 +1,53 @@
+# An entry says of a borrowed mutex that a body writes through the `&mut` its payload holds
+# (R-Footprint clause 11, decision 17041), so a caller in another module ends the borrows taken
+# through it; `get` only reads under the lock and its entry has no such line.
+-- file lib.weir
+pub struct Tz { pub z: &mut &mut Box<Int> }
+pub fn set(m: &Mutex<Tz>) with Alloc, Lock { m.with_lock(|t| { **t.z = Box::new(9) }) }
+pub fn get(m: &Mutex<Tz>) -> Int with Lock { m.with_lock(|t| ***t.z) }
+-- file set.weir
+use lib::{Tz, set};
+fn main() -> Int with Alloc, Free, Lock {
+    let x = Box::new(1);
+    let w = &mut x;
+    let m = mutex(Tz { z: &mut w });
+    let p = &**w;
+    set(&m);
+    *p
+}
+-- file get.weir
+use lib::{Tz, get};
+fn main() -> Int with Alloc, Free, Lock {
+    let x = Box::new(1);
+    let w = &mut x;
+    let m = mutex(Tz { z: &mut w });
+    let p = &**w;
+    let n = get(&m);
+    *p +% n
+}
+-- file weir.pkg
+package locky
+-- run weir interface --bless --lib lib.weir
+-- out
+wrote lib.iface
+-- then lib.iface
+«...»
+pub fn get__locky__lib[Lock: Lock](m: &Mutex[Tz__locky__lib[_]]) -> Int
+  bound Lock: Lock any
+  scheduling point: Lock not quiet
+
+pub fn set__locky__lib[Alloc: Alloc, Lock: Lock](m: &Mutex[Tz__locky__lib[_]]) -> Unit
+  bound Alloc: Alloc any
+  bound Lock: Lock any
+  aborts: Alloc.alloc
+  scheduling point: Lock not quiet
+  writes through m: everything
+  receiver of Lock (exclusive) where Alloc is entered
+-- run weir check --format short get.weir
+-- out
+ok
+-- run weir check --format short set.weir
+-- exit 1
+-- err
+set.weir:8:6: error[R-Loan]: `p` holds the shared loan `&**w`, ended by handing on argument 1, whose mutex's payload it may write through: while a borrow is live, nothing else borrows its place `&mut` or writes it
+«...»

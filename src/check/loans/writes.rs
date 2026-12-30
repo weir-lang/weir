@@ -297,6 +297,62 @@ impl Checker<'_> {
         Some(t)
     }
 
+    /// Whether code of footprint `foot` on a value of type `pointee` may write through an `&mut`
+    /// held there: where a path it writes leads to one.
+    pub(in crate::check) fn writes_past(&self, pointee: &Ty, foot: &Footprint) -> bool {
+        match foot {
+            Footprint::All => self.has_mut_borrow(pointee),
+            Footprint::Paths(ps) => (ps.iter())
+                .any(|p| (self.foot_ty(pointee, p)).is_none_or(|t| self.has_mut_borrow(&t))),
+        }
+    }
+
+    /// Code run under the lock of the mutexes `holders` hold, reached through a borrow holding
+    /// `mutex`, writes through the `&mut`s their payloads hold, as a callee handed the payload
+    /// `&mut` does (`writer_ends_loans`): it ends every loan of what those point to but those in
+    /// `keep` and those the payloads hold, and is a write of each parameter the borrow reaches,
+    /// a handle's payload being no holder here, or that reaches what it writes (R-Footprint).
+    /// A shared borrow of the mutex, or of what leads to it, freezes nothing past the lock, so
+    /// it lives on: what is written is reached through the mutex alone.
+    pub(in crate::check) fn lock_ends_loans(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (mutex, holders): (&BTreeSet<usize>, &BTreeSet<usize>),
+        keep: &BTreeSet<usize>,
+        cause: (String, Span),
+    ) {
+        let behind = self.behind_mut(ctx, flow, holders);
+        ctx.note_reaches_all(&(&behind | &flow.reach(mutex)));
+        if behind.is_empty() || ctx.nodes.loans.is_empty() {
+            return;
+        }
+        let leads = |l: &usize| {
+            (ctx.nodes.loans.get(l)).is_some_and(|loan| {
+                !loan.excl
+                    && loan.base.is_disjoint(&behind)
+                    && !flow.reach(&loan.base).is_disjoint(holders)
+            })
+        };
+        let keep: BTreeSet<usize> = (flow.origins.held_loans().filter(leads))
+            .chain(keep.iter().copied())
+            .collect();
+        let held: BTreeSet<usize> = (holders.iter())
+            .flat_map(|&h| ctx.held_in(flow, h).into_owned())
+            .collect();
+        // Not what only its shared borrows lend, which they freeze.
+        let loans = ctx.handed_loans(flow, std::slice::from_ref(&held));
+        let behind: BTreeSet<usize> = behind
+            .difference(&ctx.frozen_storage(&loans))
+            .copied()
+            .collect();
+        let mut excl = ctx.exclusive_loans(flow, &held);
+        excl.retain(|l| !ctx.nodes.loans[l].base.is_disjoint(&behind));
+        let (cause, span) = cause;
+        let end = || LoanEnd::Write(cause.clone());
+        self.writer_ends_loans_as(ctx, flow, (excl, &behind, &keep), (end, span));
+    }
+
     /// Code writing below a place of `target`'s storage unseen (a callee, by its footprint)
     /// may go on through the `&mut`s held there: it writes the storage behind them
     /// (`behind_mut`) whole, ending every loan of it but those in `keep` and those the storage

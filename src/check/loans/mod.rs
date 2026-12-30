@@ -10,7 +10,6 @@
 mod report;
 mod writes;
 
-use super::expr::Asked;
 use super::loanstate::*;
 use super::path::is_elements;
 use super::*;
@@ -589,14 +588,13 @@ impl Checker<'_> {
     /// holds: code handed the storage writes by the one what the other borrows, and nothing says
     /// which part a write goes by. Asked of a value being made (`into` is `None`; `what` names
     /// it), whose `gained` are its parts' origins, and of storage `into` gains `gained`, but for
-    /// the `&mut`s the store replaces (`at.cur = &mut (*at.cur).next`) and what the code storing
-    /// it is `asked` of itself.
+    /// the `&mut`s in the places it replaces, `written` (`at.cur = &mut (*at.cur).next`).
     /// Answers what it refuses, none where it reports nothing: a value made of this one is not
     /// asked of those loans again, and storage does not gain them.
     pub(super) fn held_beside(
         &mut self,
         (ctx, flow): (&Ctx, &Flow),
-        (into, asked): (Option<usize>, Asked<'_>),
+        (into, written): (Option<usize>, &[Spot]),
         gained: &BTreeSet<usize>,
         what: impl FnOnce() -> String,
         span: Span,
@@ -652,7 +650,7 @@ impl Checker<'_> {
             reached
         };
         let replaced = |s: &Spot| {
-            (asked.written.iter())
+            (written.iter())
                 .any(|w| w.base.len() == 1 && w.base == s.base && s.path.starts_with(&w.path))
         };
         // An element lies in what lends it.
@@ -664,8 +662,7 @@ impl Checker<'_> {
             }
             !seen.is_disjoint(reached)
         };
-        let mut gained = taken(gained);
-        gained.retain(|l| asked.told.is_none_or(|told| !told.contains(l)));
+        let gained = taken(gained);
         // Most stores bring neither a borrow taken through an `&mut` nor one of a place holding
         // some: only then is any reach walked.
         let passed: Vec<(usize, Vec<Spot>)> = (gained.iter())

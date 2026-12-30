@@ -1,13 +1,12 @@
 /-
 Leaving ops out of a unit's capability signatures (core.md §9 "Refinement", decisions 341, 747):
 if `chk` types an expression with its unit's capabilities at signatures `B`, it types it the same
-way with them at `B'`, each the same signature without some of its aborting ops and, for
-`finally`'s own capability, without its suspending ones (`sigOm`), as long as the expression
-consults none of the aborting ops left out (`uses`: the ops it performs, the aborting ops of a
-callee's bounds it passes the capability for, the ops `N` says a `with` it supplies the
-capability to consults at that index) and loses no `linear` op where one matters (`suses`: an op
-it performs, a capability it passes to a call, or to a `with` whose handler suspends through it,
-`NS`). `B` may hold `.other` entries (`self` without fields), the same in `B'`. The outcome is the
+way with them at `B'`, each the same signature without some of its aborting and some of its
+suspending ops (`sigOm`), as long as the expression consults none of the aborting ops left out
+(`uses`: the ops it performs, the aborting ops of a callee's bounds it passes the capability for,
+the ops `N` says a `with` it supplies the capability to consults at that index) and loses no
+`linear` op where one matters (`suses`: an op it performs, one of a callee's bounds it passes the
+capability for, one the handler of a `with` it supplies pauses through there, `NS`). `B` may hold `.other` entries (`self` without fields), the same in `B'`. The outcome is the
 same but for the abort points: one through a capability keeps only the ops its signature at `B'`
 still lists at an aborting kind, and goes when that leaves none (`swO`: a `with`'s escapes by an
 op the narrowed pair no longer lists). A pure fact about `W2.chk`, given that every pair's escapes
@@ -27,29 +26,29 @@ open KW.W2
 
 /-! ## The unit's capabilities, with and without the ops -/
 
-/-- `s` without the aborting ops `keep` rejects and, if `fin`, without every suspending op. -/
-def sigOm (s : Sig) (keep : String → Bool) (fin : Bool) : Sig :=
-  ⟨s.effect, s.kinds.filter fun x => (!kindAb x.2 || keep x.1) && (!fin || !kindS x.2)⟩
+/-- `s` without the aborting ops `keep` rejects and without the ops `fin` (ones `s` lets suspend,
+`FinOK`). -/
+def sigOm (s : Sig) (keep : String → Bool) (fin : String → Bool) : Sig :=
+  ⟨s.effect, s.kinds.filter fun x => (!kindAb x.2 || keep x.1) && !fin x.1⟩
 
 /-- `s'`'s aborting lookups are `s`'s. -/
 def AbOf (s' s : Sig) : Prop :=
   ∀ o ks, s'.kinds.lookup o = some ks → kindAb ks = true → s.kinds.lookup o = some ks
 
-/-- Every op `s` lists, it lists at one kind (a handler's signature, `handlerSig_same`): leaving
-out its suspending ops then keys on the op alone. Leaving out ops keeps it. -/
-def KeyOK (s : Sig) : Prop := ∀ x ∈ s.kinds, ∀ y ∈ s.kinds, x.1 = y.1 → x.2 = y.2
+/-- No op `fin` leaves out is one `s` serves at a kind with neither edge. -/
+def FinOK (s : Sig) (fin : String → Bool) : Prop :=
+  ∀ o k, s.kinds.lookup o = some k → fin o = true → kindS k = true ∨ kindAb k = true
 
 /-- `B'` is `B`, capabilities, instances and `.other` entries only, each signature without some of
-its aborting ops and possibly its suspending ones (then one kind per op of what is left without
-them), its aborting lookups unchanged; an instance keeps everything but its signature (decision
+its aborting and some of its suspending ops, its aborting lookups unchanged; an instance keeps everything but its signature (decision
 2483). -/
 def BOm : Ctx → Ctx → Prop
   | [], [] => True
   | (x', e') :: B', (x, e) :: B => x' = x ∧
       ((∃ s keep fin, e = .cap s ∧ e' = .cap (sigOm s keep fin) ∧ AbOf (sigOm s keep fin) s ∧
-          (fin = true → KeyOK (sigOm s keep false))) ∨
+          FinOK s fin) ∨
         (∃ i keep fin, e = .inst i ∧ e' = .inst { i with sig := sigOm i.sig keep fin } ∧
-          AbOf (sigOm i.sig keep fin) i.sig ∧ (fin = true → KeyOK (sigOm i.sig keep false))) ∨
+          AbOf (sigOm i.sig keep fin) i.sig ∧ FinOK i.sig fin) ∨
         (e = .other ∧ e' = .other)) ∧ BOm B' B
   | _, _ => False
 
@@ -78,10 +77,10 @@ theorem BOm.caps : ∀ {B' B : Ctx}, BOm B' B → CapsOnly B ∧ CapsOnly B'
 theorem BOm.find : ∀ {B' B : Ctx}, BOm B' B → ∀ x,
     (B.find x = none ∧ B'.find x = none) ∨ (B.find x = some .other ∧ B'.find x = some .other) ∨
       (∃ s keep fin, B.find x = some (.cap s) ∧ B'.find x = some (.cap (sigOm s keep fin)) ∧
-        AbOf (sigOm s keep fin) s ∧ (fin = true → KeyOK (sigOm s keep false))) ∨
+        AbOf (sigOm s keep fin) s ∧ FinOK s fin) ∨
       ∃ i keep fin, B.find x = some (.inst i) ∧
         B'.find x = some (.inst { i with sig := sigOm i.sig keep fin }) ∧
-        AbOf (sigOm i.sig keep fin) i.sig ∧ (fin = true → KeyOK (sigOm i.sig keep false))
+        AbOf (sigOm i.sig keep fin) i.sig ∧ FinOK i.sig fin
   | [], [], _, _ => .inl ⟨rfl, rfl⟩
   | (x', e') :: B', (y, e) :: B, ⟨hn, he, h⟩, x => by
     subst hn
@@ -120,10 +119,10 @@ theorem find_om {B' B : Ctx} (hB : BOm B' B) (c : Ctx) (x : String) :
         ((c ++ B).find x = some .other ∧ (c ++ B').find x = some .other) ∨
         (∃ s keep fin, (c ++ B).find x = some (.cap s) ∧
           (c ++ B').find x = some (.cap (sigOm s keep fin)) ∧ AbOf (sigOm s keep fin) s ∧
-          (fin = true → KeyOK (sigOm s keep false))) ∨
+          FinOK s fin) ∨
         ∃ i keep fin, (c ++ B).find x = some (.inst i) ∧
           (c ++ B').find x = some (.inst { i with sig := sigOm i.sig keep fin }) ∧
-          AbOf (sigOm i.sig keep fin) i.sig ∧ (fin = true → KeyOK (sigOm i.sig keep false)))) := by
+          AbOf (sigOm i.sig keep fin) i.sig ∧ FinOK i.sig fin)) := by
   cases hc : c.find x with
   | some e => exact .inl ⟨e, rfl, find_append_some hc, find_append_some hc⟩
   | none =>
@@ -355,10 +354,11 @@ def usesArms (p : Program) (C : Cert) (N : String → Nat → List String) :
 end
 
 /-- What an expression does with a capability whose suspending ops matter: performs op `o`
-through it, passes it to a call, supplies it to a `with` of handler `hn` at index `j`. -/
+through it, passes it to a call of `f` at index `j`, supplies it to a `with` of handler `hn` at
+index `j`. -/
 inductive SK where
   | op (o : String)
-  | call
+  | call (f : String) (j : Nat)
   | with_ (hn : String) (j : Nat)
 
 abbrev SUse := String × SK
@@ -370,7 +370,7 @@ def suses : Expr → List SUse
   | .seq _ a b | .bin _ _ a b | .onAbort _ a b => suses a ++ suses b
   | .if_ _ c t e => suses c ++ suses t ++ suses e
   | .event _ e | .abort _ e | .resume _ _ e => suses e
-  | .call _ _ _ caps args => susesL args ++ caps.map (·, .call)
+  | .call _ f _ caps args => susesL args ++ caps.zipIdx.map fun x => (x.1, .call f x.2)
   | .perform _ c op args => (c, .op op) :: susesL args
   | .with_ _ c hn caps args body =>
     susesL args ++ (suses body).filter (·.1 != c) ++ caps.zipIdx.map fun x => (x.1, .with_ hn x.2)
@@ -393,47 +393,49 @@ def susesArms : List Pat → List Expr → List SUse
   | _, _ => []
 end
 
-/-- `s'` keeps every non-aborting suspending op of `s` (a `linear` one) at its kind. -/
-def KeepsLin (s' s : Sig) : Prop :=
-  ∀ op k, s.kinds.lookup op = some k → kindS k = true → kindAb k = false → s'.kinds.lookup op = some k
-
 /-- `B'` serves what the expression does with a capability (or an instance, decision 2483) as `B`
-does, where its suspending ops matter: a perform of a `linear` op, a call (the callee's bound may
-name a `linear` op), a `with` whose handler suspends through the index (`NS`). -/
-def SUseOK (NS : String → Nat → Bool) (B' B : Ctx) (u : SUse) : Prop :=
+does, where its suspending ops matter: `NS` says which ops each use may pause through (a perform,
+its op; a call, those the callee's bound there lets suspend; a `with`, those its handler pauses
+through at the index), and a `linear` one of them is kept. -/
+def SUseOK (NS : SK → String → Prop) (B' B : Ctx) (u : SUse) : Prop :=
   ∀ s s', capSig (B.find u.1) = some s → capSig (B'.find u.1) = some s' →
-    match u.2 with
-    | .op o => ∀ k, s.kinds.lookup o = some k → kindS k = true → kindAb k = false →
-        s'.kinds.lookup o = some k
-    | .call => KeepsLin s' s
-    | .with_ hn j => NS hn j = true → KeepsLin s' s
+    ∀ o k, NS u.2 o → s.kinds.lookup o = some k → kindS k = true → kindAb k = false →
+      s'.kinds.lookup o = some k
 
-theorem sigOm_true (s : Sig) : sigOm s (fun _ => true) false = s := by
+/-- What `NS` must say of a perform and of a call: the op; every op the callee's bound there lets
+suspend. The bounds a call takes abort points by list no op those the body is checked at do not. -/
+def FnNS (p : Program) (C : Cert) (NS : SK → String → Prop) : Prop :=
+  (∀ o, NS (.op o) o) ∧ ∀ f fd, findFn p f = some fd →
+    (∀ (i : Nat) b, (fnSigs p C fd)[i]? = some b → ∀ o kb, b.kinds.lookup o = some kb →
+      kindS kb = true → NS (.call f i) o) ∧
+    ∀ (i : Nat) b, (fnCalls p C fd)[i]? = some b → ∃ b', (fnSigs p C fd)[i]? = some b' ∧
+      b.effect = b'.effect ∧ ∀ x ∈ b.kinds, x ∈ b'.kinds
+
+theorem sigOm_true (s : Sig) : sigOm s (fun _ => true) (fun _ => false) = s := by
   cases s; simp [sigOm]
 
-theorem sigDrop_eq_sigOm (s : Sig) (keep : String → Bool) : sigDrop s keep = sigOm s keep false := by
-  simp [sigDrop, sigOm]
-
-theorem sigOm_sigOm (s : Sig) (k1 k2 : String → Bool) (f1 f2 : Bool) :
-    sigOm (sigOm s k1 f1) k2 f2 = sigOm s (fun o => k1 o && k2 o) (f1 || f2) := by
+theorem sigOm_sigOm (s : Sig) (k1 k2 : String → Bool) (f1 f2 : String → Bool) :
+    sigOm (sigOm s k1 f1) k2 f2 = sigOm s (fun o => k1 o && k2 o) (fun o => f1 o || f2 o) := by
   obtain ⟨e, ks⟩ := s
   simp only [sigOm, List.filter_filter, Sig.mk.injEq, true_and]
   refine List.filter_congr fun x _ => ?_
-  cases kindAb x.2 <;> cases kindS x.2 <;> cases k1 x.1 <;> cases k2 x.1 <;> cases f1 <;> cases f2 <;> rfl
-
-theorem KeepsLin.refl (s : Sig) : KeepsLin s s := fun _ _ h _ _ => h
-
-theorem KeepsLin.trans {s2 s1 s0 : Sig} (h21 : KeepsLin s2 s1) (h10 : KeepsLin s1 s0) : KeepsLin s2 s0 :=
-  fun op k h hs ha => h21 op k (h10 op k h hs ha) hs ha
+  cases kindAb x.2 <;> cases k1 x.1 <;> cases k2 x.1 <;> cases f1 x.1 <;> cases f2 x.1 <;> rfl
 
 theorem AbOf.refl (s : Sig) : AbOf s s := fun _ _ h _ => h
 
 theorem AbOf.trans {s2 s1 s0 : Sig} (h21 : AbOf s2 s1) (h10 : AbOf s1 s0) : AbOf s2 s0 :=
   fun o ks h ha => h10 o ks (h21 o ks h ha) ha
 
-/-- Without `fin`, every non-aborting op is kept. -/
-theorem sigOm_keepsLin_false (s : Sig) (keep : String → Bool) : KeepsLin (sigOm s keep false) s :=
-  fun _ _ h _ ha => lookup_filter_of h (by simp [ha])
+theorem lookup_ne_none {α : Type} {op : String} {k : α} :
+    ∀ {l : List (String × α)}, (op, k) ∈ l → l.lookup op ≠ none
+  | (z, _) :: l, h => by
+    simp only [List.lookup]
+    split
+    · simp
+    · rename_i hne
+      rcases List.mem_cons.mp h with h | h
+      · cases h; simp at hne
+      · exact lookup_ne_none h
 
 theorem lookup_filter_all {α : Type} {P : String × α → Bool} {op : String}
     (hP : ∀ k, P (op, k) = true) : ∀ (l : List (String × α)), (l.filter P).lookup op = l.lookup op
@@ -448,41 +450,40 @@ theorem lookup_filter_all {α : Type} {P : String × α → Bool} {op : String}
       · simp only [List.lookup, hne]; exact lookup_filter_all hP l
       · simp only [List.lookup, hne]; exact lookup_filter_all hP l
 
-/-- Without `fin`, an aborting lookup is the original's. -/
-theorem sigOm_abOf_false (s : Sig) (keep : String → Bool) : AbOf (sigOm s keep false) s := by
-  intro o ks h hab
-  have hm := lookup_mem h
-  have hk : keep o = true := by
-    simp only [sigOm, List.mem_filter] at hm
-    simpa [hab] using hm.2
-  rw [← h]; unfold sigOm
-  exact (lookup_filter_all (fun k => by simp [hk]) s.kinds).symm
+/-- An op `sigOm` lists at an aborting kind it leaves out no entry of. -/
+theorem sigOm_abKey {s : Sig} {keep : String → Bool} {fin : String → Bool} {y : String × Kind}
+    (hy : y ∈ (sigOm s keep fin).kinds) (hab : kindAb y.2 = true) :
+    keep y.1 = true ∧ fin y.1 = false := by
+  simp only [sigOm, List.mem_filter] at hy
+  simpa [hab] using hy.2
 
-/-- `finally`'s own capability: its handler's signature without the suspending ops. -/
-theorem finSig_eq_sigOm (p : Program) (h : HandlerDecl) :
-    finSig p h = sigOm (handlerSig p h) (fun _ => true) true := by
-  unfold finSig sigOm
-  simp [handlerSig]
+/-- An op `sigOm` lists at an aborting kind it serves as the original does. -/
+theorem sigOm_abLookup {s : Sig} {keep : String → Bool} {fin : String → Bool} {y : String × Kind}
+    (hy : y ∈ (sigOm s keep fin).kinds) (hab : kindAb y.2 = true) :
+    (sigOm s keep fin).kinds.lookup y.1 = s.kinds.lookup y.1 := by
+  obtain ⟨hk, hf⟩ := sigOm_abKey hy hab
+  unfold sigOm
+  exact lookup_filter_all (fun k => by simp [hk, hf]) s.kinds
 
-/-- A non-aborting lookup `sigOm` keeps: a `linear` one by `KeepsLin`, any other always. -/
-theorem sigOm_lookup_nab {s : Sig} {keep : String → Bool} {fin : Bool} {o : String} {ks : Kind}
-    (h : s.kinds.lookup o = some ks) (ha : kindAb ks = false) (hk : KeepsLin (sigOm s keep fin) s) :
+/-- An aborting lookup of `sigOm` is the original's. -/
+theorem sigOm_abOf (s : Sig) (keep : String → Bool) (fin : String → Bool) :
+    AbOf (sigOm s keep fin) s := fun _ _ h hab => by
+  rw [← h]; exact (sigOm_abLookup (lookup_mem h) hab).symm
+
+/-- A non-aborting lookup `sigOm` keeps: a `linear` one where it is said to, any other always. -/
+theorem sigOm_lookup_nab {s : Sig} {keep : String → Bool} {fin : String → Bool} {o : String} {ks : Kind}
+    (h : s.kinds.lookup o = some ks) (ha : kindAb ks = false) (hf : FinOK s fin)
+    (hk : kindS ks = true → (sigOm s keep fin).kinds.lookup o = some ks) :
     (sigOm s keep fin).kinds.lookup o = some ks := by
   cases hs : kindS ks
-  · exact lookup_filter_of h (by simp [ha, hs])
-  · exact hk o ks h hs ha
-
-/-- `SUseOK` from `KeepsLin` wherever the name finds capabilities or instances. -/
-theorem SUseOK.of_keeps {NS : String → Nat → Bool} {B' B : Ctx} {u : SUse}
-    (h : ∀ s s', capSig (B.find u.1) = some s → capSig (B'.find u.1) = some s' → KeepsLin s' s) :
-    SUseOK NS B' B u := by
-  intro s s' h1 h2
-  have hk := h s s' h1 h2
-  obtain ⟨x, k⟩ := u
-  cases k with
-  | op _ => exact fun k hl hs ha => hk _ k hl hs ha
-  | call => exact hk
-  | with_ _ _ => exact fun _ => hk
+  · have : fin o = false := by
+      cases hfo : fin o
+      · rfl
+      · rcases hf o ks h hfo with h' | h'
+        · rw [hs] at h'; cases h'
+        · rw [ha] at h'; cases h'
+    exact lookup_filter_of h (by simp [ha, this])
+  · exact hk hs
 
 /-- `B'` serves the op at the aborting kind `B` serves it at, if any (through a capability or an
 instance, decision 2483). -/
@@ -490,13 +491,12 @@ def UseOK (B' B : Ctx) (u : Use) : Prop :=
   ∀ s s', capSig (B.find u.1) = some s → capSig (B'.find u.1) = some s' →
     ∀ ks, s.kinds.lookup u.2 = some ks → kindAb ks = true → s'.kinds.lookup u.2 = some ks
 
-/-- `s'` is `s` without some aborting ops and possibly every suspending one (then what is left
-without the suspending ones lists one kind per op), its aborting lookups `s`'s. -/
+/-- `s'` is `s` without some aborting and some suspending ops, its aborting lookups `s`'s. -/
 def NarrowSig (s' s : Sig) : Prop :=
-  (∃ keep fin, s' = sigOm s keep fin ∧ (fin = true → KeyOK (sigOm s keep false))) ∧ AbOf s' s
+  (∃ keep fin, s' = sigOm s keep fin ∧ FinOK s fin) ∧ AbOf s' s
 
 theorem NarrowSig.refl (s : Sig) : NarrowSig s s :=
-  ⟨⟨fun _ => true, false, (sigOm_true s).symm, fun h => nomatch h⟩, AbOf.refl s⟩
+  ⟨⟨fun _ => true, fun _ => false, (sigOm_true s).symm, fun _ _ _ h => nomatch h⟩, AbOf.refl s⟩
 
 /-- `s` lists `o` at an aborting kind. -/
 def abIn (s : Sig) (o : String) : Bool := s.kinds.any fun y => y.1 == o && kindAb y.2
@@ -504,17 +504,18 @@ def abIn (s : Sig) (o : String) : Bool := s.kinds.any fun y => y.1 == o && kindA
 /-- Capability `j` of `sigs` lists `o` at an aborting kind. -/
 def abAt (sigs : List Sig) (j : Nat) (o : String) : Bool := (sigs[j]?).any (abIn · o)
 
-/-- What the certificate gives a `with` whose capabilities lose aborting ops its clauses and
-`finally` do not consult there (`N`), and no `linear` op where the handler suspends through them
-(`NS`): a pair of the same type, its escapes those by ops the narrowed signatures still list at
+/-- What `NS` says of performs and calls (`FnNS`), and what the certificate gives a `with` whose
+capabilities lose aborting ops its clauses and `finally` do not consult there (`N`), and no
+`linear` op the handler pauses through there (`NS`): a pair of the same type, its escapes those by ops the narrowed signatures still list at
 aborting kinds, `finally` aborting only if one is left, and (W₄) the same op results, loan pairs
 and modes. -/
-def PairOm (C : Cert) (N : String → Nat → List String) (NS : String → Nat → Bool)
+def PairOm (p : Program) (C : Cert) (N : String → Nat → List String) (NS : SK → String → Prop)
     (U : Sig → Prop) : Prop :=
-  ∀ hn sigs sigs' ce, findCert C hn sigs = some ce →
+  FnNS p C NS ∧ ∀ hn sigs sigs' ce, findCert C hn sigs = some ce →
     sigs'.length = sigs.length →
     (∀ (j : Nat) s s', sigs[j]? = some s → sigs'[j]? = some s' → NarrowSig s' s) →
-    (∀ (j : Nat) s s', sigs[j]? = some s → sigs'[j]? = some s' → NS hn j = true → KeepsLin s' s) →
+    (∀ (j : Nat) s s', sigs[j]? = some s → sigs'[j]? = some s' → ∀ o k, NS (.with_ hn j) o →
+      s.kinds.lookup o = some k → kindS k = true → kindAb k = false → s'.kinds.lookup o = some k) →
     (∀ s ∈ sigs', U s) →
     (∀ (j : Nat) s s', sigs[j]? = some s → sigs'[j]? = some s' → ∀ o ∈ N hn j, ∀ ks,
       s.kinds.lookup o = some ks → kindAb ks = true → s'.kinds.lookup o = some ks) →
@@ -725,23 +726,22 @@ theorem lookup_filter_none {α : Type} {P : String × α → Bool} {op : String}
 /-- A performed op through what `B` binds at `s` and `B'` at the narrowed `s'`: `B'` serves it as
 `B` does (an aborting one by `UseOK`, a `linear` one by `SUseOK`, any other always; decision 2483:
 a capability or an instance alike). -/
-theorem use_lookup_sig {NS : String → Nat → Bool} {x op : String} {s s' : Sig}
+theorem use_lookup_sig {NS : SK → String → Prop} {x op : String} (hop : NS (.op op) op) {s s' : Sig}
     (hu : UseOK B' B (x, op)) (hsu : SUseOK NS B' B (x, .op op))
     (hb : capSig (B.find x) = some s) (hb' : capSig (B'.find x) = some s') (hn : NarrowSig s' s) :
     s'.kinds.lookup op = s.kinds.lookup op := by
-  obtain ⟨⟨keep, fin, rfl, -⟩, -⟩ := hn
+  obtain ⟨⟨keep, fin, rfl, hfo⟩, -⟩ := hn
   cases hl : s.kinds.lookup op with
   | none => exact lookup_filter_none hl
   | some k =>
     cases hab : kindAb k
-    · cases hS : kindS k
-      · exact lookup_filter_of hl (by simp [hab, hS])
-      · exact hsu s _ hb hb' k hl hS hab
+    · exact sigOm_lookup_nab hl hab hfo fun hS => hsu s _ hb hb' op k hop hl hS hab
     · exact hu s _ hb hb' k hl hab
 
 /-- A performed op: `B'` serves it as `B` does (an aborting one by `UseOK`, a `linear` one by
 `SUseOK`, any other always). -/
-theorem use_lookup {NS : String → Nat → Bool} (hB : BOm B' B) {c : Ctx} {x op : String} {s : Sig}
+theorem use_lookup {NS : SK → String → Prop} (hop : ∀ o, NS (.op o) o) (hB : BOm B' B) {c : Ctx}
+    {x op : String} {s : Sig}
     (hu : c.find x = none → UseOK B' B (x, op)) (hsu : c.find x = none → SUseOK NS B' B (x, .op op))
     (h : (c ++ B).find x = some (.cap s)) :
     ∃ s', (c ++ B').find x = some (.cap s') ∧ s'.effect = s.effect ∧
@@ -750,11 +750,11 @@ theorem use_lookup {NS : String → Nat → Bool} (hB : BOm B' B) {c : Ctx} {x o
   refine ⟨s', h1, h2, ?_, hn⟩
   by_cases hc : c.find x = none
   · obtain ⟨hb, hb'⟩ := h3 hc
-    exact use_lookup_sig (hu hc) (hsu hc) (by rw [hb]; rfl) (by rw [hb']; rfl) hn
+    exact use_lookup_sig (hop op) (hu hc) (hsu hc) (by rw [hb]; rfl) (by rw [hb']; rfl) hn
   · rw [h4 hc]
 
 /-- A perform through an instance: `B'` serves the op as `B` does (decision 2483). -/
-theorem use_lookup_inst {NS : String → Nat → Bool} (hB : BOm B' B) {c : Ctx} {x op : String}
+theorem use_lookup_inst {NS : SK → String → Prop} (hop : ∀ o, NS (.op o) o) (hB : BOm B' B) {c : Ctx} {x op : String}
     {i : InstE} (hu : c.find x = none → UseOK B' B (x, op))
     (hsu : c.find x = none → SUseOK NS B' B (x, .op op)) (h : (c ++ B).find x = some (.inst i)) :
     ∃ s', (c ++ B').find x = some (.inst { i with sig := s' }) ∧ s'.effect = i.sig.effect ∧
@@ -763,7 +763,7 @@ theorem use_lookup_inst {NS : String → Nat → Bool} (hB : BOm B' B) {c : Ctx}
   refine ⟨s', h1, h2, ?_, hn⟩
   by_cases hc : c.find x = none
   · obtain ⟨hb, hb'⟩ := h3 hc
-    exact use_lookup_sig (hu hc) (hsu hc) (by rw [hb]; rfl) (by rw [hb']; rfl) hn
+    exact use_lookup_sig (hop op) (hu hc) (hsu hc) (by rw [hb]; rfl) (by rw [hb']; rfl) hn
   · rw [h4 hc]
 
 /-! ## Shapes: every context `chk` passes through is a prefix on `B` -/
@@ -1771,9 +1771,11 @@ theorem opOrigins_om (hB : BOm B' B) (d : Ctx) (i : InstE) (l : Nat) (op : Strin
 
 /-- A capability argument still satisfies the callee's bound: the aborting ops it consults are
 kept, and so is every non-aborting one (a `linear` one by `SUseOK`). -/
-theorem capArgSat_om {NS : String → Nat → Bool} (hB : BOm B' B) {c : Ctx} {x : String} {b : Sig}
+theorem capArgSat_om (hB : BOm B' B) {c : Ctx} {x : String} {b : Sig}
     (hu : ∀ y ∈ b.kinds, kindAb y.2 = true → c.find x = none → UseOK B' B (x, y.1))
-    (hsu : c.find x = none → SUseOK NS B' B (x, .call))
+    (hsu : c.find x = none → ∀ s s', capSig (B.find x) = some s → capSig (B'.find x) = some s' →
+      ∀ o kb k, b.kinds.lookup o = some kb → kindS kb = true → s.kinds.lookup o = some k →
+        kindS k = true → kindAb k = false → s'.kinds.lookup o = some k)
     (h : capArgSat (c ++ B) x b = true) : capArgSat (c ++ B') x b = true := by
   -- the bound's ops through the narrowed signature, of a capability or an instance alike
   have key : ∀ {s s' : Sig}, s'.effect = s.effect → NarrowSig s' s →
@@ -1794,9 +1796,16 @@ theorem capArgSat_om {NS : String → Nat → Bool} (hB : BOm B' B) {c : Ctx} {x
       have : s'.kinds.lookup op = some ks := by
         by_cases hc : c.find x = none
         · cases hab : kindAb ks
-          · have hkl : KeepsLin s' s := hsu hc s s' (h3 hc).1 (h3 hc).2
-            obtain ⟨⟨keep, fin, rfl, -⟩, -⟩ := hn
-            exact sigOm_lookup_nab hl hab hkl
+          · have hkl := hsu hc s s' (h3 hc).1 (h3 hc).2
+            obtain ⟨⟨keep, fin, rfl, hfo⟩, -⟩ := hn
+            refine sigOm_lookup_nab hl hab hfo fun hS => ?_
+            -- the kind the bound serves the op at: one a suspending kind conforms to
+            cases hlb : b.kinds.lookup op with
+            | none => exact absurd hlb (lookup_ne_none hy)
+            | some kb0 =>
+              have h0 := h.2 (op, kb0) (lookup_mem hlb)
+              simp only [hl, Option.any_some] at h0
+              exact hkl op kb0 ks hlb (kindLe_s h0 hS) hl hS hab
           · have hkb : kindAb kb = true := by
               cases hkb : kindAb kb
               · rw [kindLe_nab hy' hkb] at hab; cases hab
@@ -2297,7 +2306,7 @@ theorem capSig_view_app (H : List String) (X : Ctx) (x : String) (c : Ctx) :
 /-! ## The omission lemma -/
 
 section om
-variable {p : Program} {C : Cert} {N : String → Nat → List String} {NS : String → Nat → Bool}
+variable {p : Program} {C : Cert} {N : String → Nat → List String} {NS : SK → String → Prop}
 
 theorem pushBinds_app (bs : List (String × Ty)) (c X : Ctx) :
     pushBinds bs (c ++ X) = pushBinds bs c ++ X := by
@@ -2736,7 +2745,7 @@ mutual
 abort points' ops their capabilities no longer list (`swO`), given that `e` consults none of the
 aborting ops left out, loses no `linear` op where one matters, and the certificate has the
 pairs that leaving them out needs. -/
-theorem chk_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers, U (handlerSig p h)) :
+theorem chk_om (hB : BOm B' B) (hP : PairOm p C N NS U) (hH : ∀ h ∈ p.handlers, U (handlerSig p h)) :
     ∀ (e : Expr) (c : Ctx) (o : Out), chk p C (c ++ B) e = some o →
       (∀ u ∈ uses p C N e, c.find u.1 = none → UseOK B' B u) →
       (∀ u ∈ suses e, c.find u.1 = none → SUseOK NS B' B u) →
@@ -3424,7 +3433,7 @@ theorem chk_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers
       rw [hf] at h
       cases e with
       | cap s =>
-        obtain ⟨s', h1, h2, h3, -⟩ := use_lookup hB (op := op)
+        obtain ⟨s', h1, h2, h3, -⟩ := use_lookup hP.1.1 hB (op := op)
           (fun hn => hub (cp, op) (by simp [uses]) hn)
           (fun hn => hsb (cp, .op op) (by simp [suses]) hn) hf
         rw [h1]
@@ -3471,7 +3480,7 @@ theorem chk_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers
                   simp [swO, hd, sw_app, reach_om hB d]
               · simp only [ite_true, Option.some.injEq] at h ⊢; subst h; rfl
       | inst i =>
-        obtain ⟨s', h1, h2, h3, -⟩ := use_lookup_inst hB (op := op)
+        obtain ⟨s', h1, h2, h3, -⟩ := use_lookup_inst hP.1.1 hB (op := op)
           (fun hn => hub (cp, op) (by simp [uses]) hn)
           (fun hn => hsb (cp, .op op) (by simp [suses]) hn) hf
         have hoi : ∀ (Γ : Ctx) (l : Nat) (k : Kind),
@@ -3544,21 +3553,39 @@ theorem chk_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers
         refine .inr ?_
         simp only [callUses, hfd, List.mem_flatMap, List.mem_map, List.mem_filter, List.mem_append]
         exact ⟨(x, b), hxb, y, ⟨hy, hab⟩, rfl⟩
-      have hcs : ∀ x, x ∈ caps → c.find x = none → SUseOK NS B' B (x, .call) := fun x hx hn =>
-        hsb (x, .call) (by
+      obtain ⟨hNS, hCS⟩ := hP.1.2 f fd hfd
+      have hcs : ∀ x b, (x, b) ∈ caps.zip (fnSigs p C fd) → c.find x = none →
+          ∀ s s', capSig (B.find x) = some s → capSig (B'.find x) = some s' → ∀ o kb k,
+            b.kinds.lookup o = some kb → kindS kb = true → s.kinds.lookup o = some k →
+              kindS k = true → kindAb k = false → s'.kinds.lookup o = some k := by
+        intro x b hxb hn s s' h1 h2 o kb k hb hkb
+        obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hxb
+        obtain ⟨hi1, hi2⟩ := List.getElem?_zip_eq_some.mp hi
+        exact hsb (x, .call f i) (by
           simp only [suses, List.mem_append, List.mem_map]
-          exact .inr ⟨x, hx, rfl⟩) hn
+          exact .inr ⟨(x, i), List.mem_zipIdx_iff_getElem?.mpr (by simpa using hi1), rfl⟩) hn
+          s s' h1 h2 o k (hNS i b hi2 o kb hb hkb)
       split at h
       · rename_i hcond
+        have hsat1 : ∀ x b, (x, b) ∈ caps.zip (fnSigs p C fd) → capArgSat (c ++ B') x b = true :=
+          fun x b hxb => capArgSat_om hB (fun y hy hab hn => hcu x b (.inl hxb) y hy hab hn)
+            (hcs x b hxb) (List.all_eq_true.mp hcond.2.1 (x, b) hxb)
         have hcond' : fd.caps.length = caps.length ∧
             ((caps.zip (fnSigs p C fd)).all fun x => capArgSat (c ++ B') x.1 x.2) = true ∧
             ((caps.zip (fnCalls p C fd)).all fun x => capArgSat (c ++ B') x.1 x.2) = true := by
-          refine ⟨hcond.1, List.all_eq_true.mpr fun ⟨x, b⟩ hxb => ?_,
+          refine ⟨hcond.1, List.all_eq_true.mpr fun ⟨x, b⟩ hxb => hsat1 x b hxb,
             List.all_eq_true.mpr fun ⟨x, b⟩ hxb => ?_⟩
-          · exact capArgSat_om hB (fun y hy hab hn => hcu x b (.inl hxb) y hy hab hn)
-              (hcs x (List.of_mem_zip hxb).1) (List.all_eq_true.mp hcond.2.1 (x, b) hxb)
-          · exact capArgSat_om hB (fun y hy hab hn => hcu x b (.inr hxb) y hy hab hn)
-              (hcs x (List.of_mem_zip hxb).1) (List.all_eq_true.mp hcond.2.2 (x, b) hxb)
+          -- a bound the call takes abort points by lists no op the body's does not
+          obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hxb
+          obtain ⟨hi1, hi2⟩ := List.getElem?_zip_eq_some.mp hi
+          obtain ⟨b', hb', he, hsub⟩ := hCS i b hi2
+          have h1 := hsat1 x b' (List.mem_of_getElem? (List.getElem?_zip_eq_some.mpr ⟨hi1, hb'⟩))
+          unfold capArgSat at h1 ⊢
+          simp only
+          split at h1
+          · exact sat_sub h1 he hsub
+          · exact sat_sub h1 he hsub
+          · cases h1
         rw [ite_eq_left hcond']
         cases hA : chkArgs p C (c ++ B) [] (fd.params.map (·.ty)) args with
         | none => rw [hA] at h; cases h
@@ -3617,16 +3644,16 @@ theorem chk_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers
           simp only at h
           have hwu : ∀ u ∈ withUses N hn caps, c.find u.1 = none → UseOK B' B u := fun u hu' =>
             hub u (by simp only [uses, List.mem_append]; exact .inr hu')
-          obtain ⟨ce', hce', hw, he, hf, ha, hrs, hlo, hmo⟩ := hP hn sigs sigs' ce hce hl'
+          obtain ⟨ce', hce', hw, he, hf, ha, hrs, hlo, hmo⟩ := hP.2 hn sigs sigs' ce hce hl'
             (fun j s s' h1 h2 => by obtain ⟨x, -, -, hk, -⟩ := hrel j s s' h1 h2; exact hk)
-            (fun j s s' h1 h2 hns => by
+            (fun j s s' h1 h2 o k hns hlo hS hA => by
               obtain ⟨x, hx, -, -, h6, h7⟩ := hrel j s s' h1 h2
               by_cases hc : c.find x = none
               · exact hsb (x, .with_ hn j) (by
                   simp only [suses, List.mem_append, List.mem_map]
                   exact .inr ⟨(x, j), List.mem_zipIdx_iff_getElem?.mpr (by simpa using hx), rfl⟩)
-                  hc s s' (h6 hc).1 (h6 hc).2 hns
-              · rw [h7 hc]; exact KeepsLin.refl s)
+                  hc s s' (h6 hc).1 (h6 hc).2 o k hns hlo hS hA
+              · rw [h7 hc]; exact hlo)
             (fun s' hs => by
               obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hs
               have hj' : j < sigs.length := by
@@ -4006,7 +4033,7 @@ theorem chk_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers
               exact joinArms_OB_sw hB os o0 o (hOB o0 (by simp)) (fun o' hm => hOB o' (by simp [hm])) h
     | _ => simp [chk] at h
 
-theorem armOuts_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers, U (handlerSig p h)) :
+theorem armOuts_om (hB : BOm B' B) (hP : PairOm p C N NS U) (hH : ∀ h ∈ p.handlers, U (handlerSig p h)) :
     ∀ (en : EnumDecl) (pats : List Pat) (bodies : List Expr) (c : Ctx) (outs : List Out),
       armOuts p C (c ++ B) en pats bodies = some outs →
       (∀ u ∈ usesArms p C N pats bodies, c.find u.1 = none → UseOK B' B u) →
@@ -4102,7 +4129,7 @@ theorem armOuts_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.hand
   | _, [], _ :: _, _, _, h, _, _, _ => by simp [armOuts] at h
   | _, _ :: _, [], _, _, h, _, _, _ => by simp [armOuts] at h
 
-theorem armRefs_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers, U (handlerSig p h)) :
+theorem armRefs_om (hB : BOm B' B) (hP : PairOm p C N NS U) (hH : ∀ h ∈ p.handlers, U (handlerSig p h)) :
     ∀ (en : EnumDecl) (mt : Bool) (sos : List Node) (pats : List Pat) (bodies : List Expr) (c : Ctx)
       (outs : List Out),
       armRefs p C (c ++ B) en mt sos pats bodies = some outs →
@@ -4200,7 +4227,7 @@ theorem armRefs_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.hand
   | _, _, _, [], _ :: _, _, _, h, _, _, _ => by simp [armRefs] at h
   | _, _, _, _ :: _, [], _, _, h, _, _, _ => by simp [armRefs] at h
 
-theorem chkArgs_om (hB : BOm B' B) (hP : PairOm C N NS U) (hH : ∀ h ∈ p.handlers, U (handlerSig p h)) :
+theorem chkArgs_om (hB : BOm B' B) (hP : PairOm p C N NS U) (hH : ∀ h ∈ p.handlers, U (handlerSig p h)) :
     ∀ (es : List Expr) (c : Ctx) (done ts : List Ty) (r : Ctx × List Arr × Bool × List Node),
       chkArgs p C (c ++ B) done ts es = some r →
       (∀ u ∈ usesL p C N es, c.find u.1 = none → UseOK B' B u) →

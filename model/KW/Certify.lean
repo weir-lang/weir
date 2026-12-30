@@ -18,8 +18,9 @@ namespace KW.Certify
 
 open KW W2
 
-/-- The certificate `kw` hands `check₂`: function bodies at the bounds `KW.check` inferred, calls
-at them without the aborting ops the function's A edges never come from (`Check.bodyBounds`), and
+/-- The certificate `kw` hands `check₂`: function bodies at the bounds `KW.check` inferred without
+the suspending ops the function never pauses through, calls at them without the aborting ops its A
+edges never come from (`Check.bodyBounds`), and
 the handler pairs `W2.certify` grows from them. -/
 def cert (p : Program) : Cert :=
   let bb := Check.bodyBounds p

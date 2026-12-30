@@ -331,11 +331,16 @@ fn main() -> Int { with F { op() } }
 ```
 
 ```text
-error[R-Envelope]: the callback passed for `f` takes edges {A}, outside `run`'s envelope {S}
+error[R-Envelope]: this code may abort, but the callback passed for `f` of `run` promises not to
  --> example.weir:5:63
   |
 5 | handler F for E { fallible fn op() { let f = || { abort(5) }; run(f) } }
   |                                                               ^^^^^^
+note: this code may abort here
+ --> example.weir:5:51
+  |
+5 | handler F for E { fallible fn op() { let f = || { abort(5) }; run(f) } }
+  |                                                   ^^^^^^^^
 ```
 
 ## R-Envelope-Decl

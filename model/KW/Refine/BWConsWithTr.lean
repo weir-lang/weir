@@ -263,7 +263,7 @@ theorem with_traceA {m l : Nat} {c hn : String} {caps : List String} {a : Expr} 
             intro r s4' hr4 hk4'
             obtain ⟨aeff, tys, oss, ows⟩ := r
             dsimp -zeta only
-            simp -zeta only [Check.withOperands_free hum, Check.withHomeExit_free hum, Check.withFieldFix_free hum, Check.recheckCapsG_free hum, Check.withRegion_free hum, Check.withRegionEnd_free hum, Check.exitEnds_free hum, Check.entryEnds_free hum, Check.heldAfter_free hum, hum, Bool.false_and, Bool.false_eq_true, ↓reduceIte, pure_bind, bind_assoc]
+            simp -zeta only [Check.withOperands_free hum, Check.withHomeExit_free hum, Check.noteInstance_free hum, Check.withFieldFix_free hum, Check.recheckCapsG_free hum, Check.withRegion_free hum, Check.withRegionEnd_free hum, Check.exitEnds_free hum, Check.entryEnds_free hum, Check.heldAfter_free hum, hum, Bool.false_and, Bool.false_eq_true, ↓reduceIte, pure_bind, bind_assoc]
             apply wpk_bind (fr_forIn fun _ _ => by fr_tac)
             intro _ s5e hex5 hk5e
             apply wpi_bind (inert_forIn fun _ _ => by in_tac)

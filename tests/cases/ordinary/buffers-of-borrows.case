@@ -1,0 +1,126 @@
+# An ordinary program is accepted: buffers and slices whose elements are borrows.
+# Each runs clean under the monitors; one that is refused is a fault of the checker's, not of the case.
+-- file best.weir
+struct Best { items: &[Int], best: &mut Option<Int> }
+fn see(b: &mut Best, i: usize) { if i < b.items.len() { let v = b.items[i]; let more = match &*b.best { Some(x) => *x < v, None => true }; if more { *b.best = Some(v) } } }
+fn main() -> Int { let a = [3, 9, 4]; let m = None; { let b = Best { items: &a[..], best: &mut m }; for i in 0usize..3 { see(&mut b, i) } }; match m { Some(x) => x, None => 0 } }
+-- run weir run best.weir
+-- out
+outcome: value 9
+trace: 
+-- file bufs.weir
+use std::buf::{Buf};
+struct Two { a: &mut Buf<Int>, b: &Buf<Int> }
+fn app(t: Two) with Alloc { let bs = t.b; for x in bs { t.a.push(*x) } }
+fn main() -> usize with Alloc { let a = Buf::new(); let b = Buf::from_slice(&[1, 2]); app(Two { a: &mut a, b: &b }); app(Two { a: &mut a, b: &b }); a.len() +% b.len() }
+-- run weir run bufs.weir
+-- out
+outcome: value 6
+trace: 
+-- file chunks.weir
+struct Ch { src: &[Int], dst: &mut [Int] }
+fn copy(c: Ch) { let n = if c.src.len() < c.dst.len() { c.src.len() } else { c.dst.len() }; for i in 0..n { if i < c.src.len() && i < c.dst.len() { c.dst[i] = c.src[i] } } }
+fn main() -> Int with Panic { let a = [1, 2]; let b = [0, 0]; copy(Ch { src: &a[..], dst: &mut b[..] }); b[1] +% a[0] }
+-- run weir run chunks.weir
+-- out
+outcome: value 3
+trace: 
+-- file sortby.weir
+use std::buf::{Buf};
+struct By { keys: &[Int], ix: &mut Buf<usize> }
+fn fillix(b: &mut By) with Alloc { for i in 0..b.keys.len() { b.ix.push(i) } }
+fn main() -> usize with Alloc { let k = [3, 1, 2]; let ix = Buf::new(); { let b = By { keys: &k[..], ix: &mut ix }; fillix(&mut b) }; ix.len() }
+-- run weir run sortby.weir
+-- out
+outcome: value 3
+trace: 
+-- file stats.weir
+struct St { lo: &mut Int, hi: &mut Int, n: &mut Int }
+fn put(s: &mut St, x: Int) { if x < *s.lo { *s.lo = x }; if x > *s.hi { *s.hi = x }; *s.n = *s.n +% 1 }
+fn all(s: St, xs: &[Int]) { for x in xs { put(&mut s, *x) } }
+fn main() -> Int { let lo = 99; let hi = 0; let n = 0; let a = [4, 8, 2]; all(St { lo: &mut lo, hi: &mut hi, n: &mut n }, &a[..]); lo +% hi +% n }
+-- run weir run stats.weir
+-- out
+outcome: value 13
+trace: 
+-- file strs.weir
+fn first(v: &mut [Str]) { if v.len() > 1 { let t = v[1]; v[0] = t } }
+fn main() -> usize with Panic { let a = "ab"; let v = ["x", a]; first(&mut v[..]); v[0].len() }
+-- run weir run strs.weir
+-- out
+outcome: value 2
+trace: 
+-- file swapslices.weir
+fn rot(v: &mut [&mut Int]) { if v.len() > 1 { let e = &mut *v[0]; let t = *e; *e = 4; let d = &mut *v[1]; *d = t } }
+fn main() -> Int with Panic { let a = 1; let b = 2; { let v = [&mut a, &mut b]; rot(&mut v[..]) }; a +% b }
+-- run weir run swapslices.weir
+-- out
+outcome: value 5
+trace: 
+-- file views.weir
+struct V { rows: &mut [&[Int]], pad: &[Int] }
+fn fix(v: &mut V) { for r in &mut *v.rows { if r.len() < 2 { *r = v.pad } } }
+fn main() -> usize with Panic { let p = [0, 0, 0]; let a = [1]; let b = [1, 2]; let rs = [&a[..], &b[..]]; { let v = V { rows: &mut rs[..], pad: &p[..] }; fix(&mut v) }; rs[0].len() }
+-- run weir run views.weir
+-- out
+outcome: value 3
+trace: 
+-- file concat-outer.weir
+use std::slice::{concat_views};
+fn main() -> Int with Alloc { let x = Box::new(1); let a = [&*x]; let b = { let c = [&a[..]]; concat_views(&c[..]) }; match b.first() { Some(r) => **r, None => 0 } }
+-- run weir run concat-outer.weir
+-- out
+outcome: value 1
+trace: 
+-- file at0-loop.weir
+use std::buf::{Buf};
+fn at0<T: copy>(s: &[T]) -> Option<T> { s.first().copied() }
+fn main() -> Int with Alloc { let x = 3; let y = 4; let m = Buf::new(); m.push(&x); let t = 0; for _i in 0..3 { let o = at0(&m[..]); m.push(&y); m.clear(); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run at0-loop.weir
+-- out
+outcome: value 3
+trace: 
+-- file at0-then.weir
+use std::buf::{Buf};
+fn at0<T: copy>(s: &[T]) -> Option<T> { s.first().copied() }
+fn main() -> Int with Alloc { let x = 3; let y = 4; let m = Buf::new(); m.push(&x); let o = at0(&m[..]); m.push(&y); m.clear(); match o { Some(r) => *r, None => 0 } }
+-- run weir run at0-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file best-loop.weir
+use std::buf::{Buf};
+fn best<T: copy>(b: &Buf<T>, f: fn(&T) -> Int) -> Option<T> { let o: Option<T> = None; let m = 0; for x in b { if f(x) > m { m = f(x); o = Some(*x) } }; o }
+fn main() -> Int with Alloc { let x = 3; let y = 4; let m = Buf::new(); m.push(&x); let t = 0; for _i in 0..3 { let o = best(&m, |r| **r); m.push(&y); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run best-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file best-then.weir
+use std::buf::{Buf};
+fn best<T: copy>(b: &Buf<T>, f: fn(&T) -> Int) -> Option<T> { let o: Option<T> = None; let m = 0; for x in b { if f(x) > m { m = f(x); o = Some(*x) } }; o }
+fn main() -> Int with Alloc { let x = 3; let y = 4; let m = Buf::new(); m.push(&x); let o = best(&m, |r| **r); m.push(&y); match o { Some(r) => *r, None => 0 } }
+-- run weir run best-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file bpop-loop.weir
+use std::buf::{Buf};
+fn pop<T>(b: &mut Buf<T>) -> Option<T> { b.pop() }
+fn main() -> Int with Alloc { let x = 3; let y = 4; let m = Buf::new(); m.push(&x); let t = 0; for _i in 0..3 { let o = m.pop(); m.push(&y); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run bpop-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- err
+«...»
+-- file bpop-then.weir
+use std::buf::{Buf};
+fn pop<T>(b: &mut Buf<T>) -> Option<T> { b.pop() }
+fn main() -> Int with Alloc { let x = 3; let y = 4; let m = Buf::new(); m.push(&x); let o = m.pop(); m.push(&y); match o { Some(r) => *r, None => 0 } }
+-- run weir run bpop-then.weir
+-- out
+outcome: value 3
+trace: 
+-- err
+«...»

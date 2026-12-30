@@ -223,6 +223,7 @@ impl<'p> Checker<'p> {
             | LocalKind::Shared
             | LocalKind::Holder
             | LocalKind::Home
+            | LocalKind::Lent
             | LocalKind::Loan => false,
         }
     }
@@ -1288,6 +1289,7 @@ impl Ctx {
             | LocalKind::Shared
             | LocalKind::Loan
             | LocalKind::Home
+            | LocalKind::Lent
             | LocalKind::Child => format!("non-portable `{}: {}`", l.label(), l.ty()),
         }
     }

@@ -1,0 +1,1570 @@
+// Which calls may suspend (docs/core.md R-Call's S edge, R-FrameAlloc clauses 5 and 12): those the
+// backend and the interpreter give a frame out of the allocator that they supply.
+//
+// A call may suspend where its callee pauses through a capability it is given: performs an op of it
+// that takes its continuation, or hands it on to code that does. So this reads, of every function,
+// handler and drop glue, the ops it pauses through each of its capability parameters, to a fixpoint
+// over the program. A callback and a `dyn` box show no body: each may perform every op of what it is
+// given. A task runs in none of the code that hands it over.
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use ast::{Block, Call, CapArg, CapParam, Clause, Closure, Expr, FieldInit, Guard, Held, Item, Kind};
+use ast::{MatchArm, Moved, NewInit, OnAbortExpr, OpDecl, Param, Program, Stmt, Ty, TypeParam};
+use ast::{WithExpr, bare};
+use check::cycles::{Edge, components};
+use check::parts::{Naming, names_of};
+use elab::name::{Name, Names};
+
+// The trees of a program: the prelude's, what it reaches of std, and its own.
+struct Trees {
+    given: &Program,
+    std: &Program,
+    own: &Program,
+}
+
+// Item `.item` of tree `.tree`.
+struct At: forget copy {
+    tree: u32,
+    item: u32,
+}
+
+impl Trees {
+    fn of(&self, tree: u32) -> &Program {
+        match tree {
+            0 => self.given,
+            1 => self.std,
+            _ => self.own,
+        }
+    }
+
+    fn at(&self, a: At) -> &Item with Panic {
+        &self.of(a.tree).items[usize::from(a.item)]
+    }
+}
+
+// What a name of an item is. Code is by its unit, a type by its row in `Cx::datas`.
+enum Decl: forget copy {
+    Fn(u32),
+    Extern(u32),
+    Handler(u32),
+    Effect(u32),
+    Data(u32),
+    // A variant of an enum, by its place.
+    Variant(u32, u32),
+    Other,
+}
+
+// Code with a body: a function, an extern's model, a handler, the glue of a struct, a `const`.
+struct Unit: forget copy {
+    at: At,
+    // The first of its capability parameters' rows in `Cx::nodes`.
+    caps: u32,
+    count: u32,
+}
+
+struct Effect {
+    at: At,
+    // It and those it includes.
+    names: Buf<Name>,
+    // The set of its ops that take their continuation.
+    waits: u32,
+}
+
+struct Data: forget copy {
+    at: At,
+    // The unit of its glue.
+    glue: Option<u32>,
+}
+
+// A capability parameter of a unit or a closure.
+struct Node {
+    // The set of the ops that its bound lets suspend.
+    waits: u32,
+    // Those that the code may pause at.
+    found: Buf<Name>,
+    // The parameters it is handed on as: each may pause here where it does there.
+    from: Buf<u32>,
+}
+
+// Something code does to a capability parameter.
+enum Act: forget copy {
+    Pauses(u32, Name),
+    // Every op of it.
+    All(u32),
+    // `.0` is given what `.1` is: a pause at the first is one at the second.
+    Hands(u32, u32),
+    // Runs the closure whose body is this one.
+    Runs(u32),
+}
+
+// What a value may hold that runs glue where it is destroyed.
+enum Has: forget copy {
+    Data(u32),
+    // A value of a type parameter of this code.
+    Param(Name),
+    // Of a type this does not follow.
+    Any,
+}
+
+struct Cap: forget copy {
+    // The parameter it is, of this code or of a closure around it.
+    node: Option<u32>,
+    // The row of its effect.
+    effect: Option<u32>,
+    waits: u32,
+    // Whether its `alloc` may abort.
+    fails: Bool,
+    // What its effect's type arguments hold.
+    holds: u32,
+}
+
+enum What: forget copy {
+    Cap(Cap),
+    // A value, by what it holds, and the closure it is.
+    Value(u32, Option<u32>),
+}
+
+struct Bind: forget copy {
+    name: Name,
+    what: What,
+}
+
+// A closure of the code being read.
+struct Literal: forget copy {
+    // The first of its capability parameters' rows in `Cx::nodes`, and its body's in `Cx::bodies`.
+    caps: u32,
+    count: u32,
+    body: u32,
+    ret: u32,
+    // What it moved in.
+    holds: u32,
+}
+
+// A call of a function: that of number `nth` in the item of `unit`, in the order `Marks` meets them.
+struct Site {
+    unit: u32,
+    nth: u32,
+    callee: u32,
+    // Of each capability it gives: the callee's parameter, and the set of what may suspend here.
+    given: Buf<(u32, u32)>,
+}
+
+// A call that a unit writes, or a handler it installs. `held`: in a task, whose frames are its own.
+struct Ran: forget copy {
+    from: u32,
+    to: u32,
+    held: Bool,
+}
+
+// What a unit ends by the type of what it ends, in all its code and outside its tasks.
+struct Ends {
+    glue: Bool = false,
+    consumers: Bool = false,
+    free_glue: Bool = false,
+    free_consumers: Bool = false,
+    resumes: Bool = false,
+}
+
+struct Cx {
+    names: Names,
+    decls: HashMap<Name, Decl>,
+    // The handlers that `canon` declarations give each trait.
+    canons: HashMap<Name, Buf<Name>>,
+    units: Buf<Unit>,
+    effects: Buf<Effect>,
+    datas: Buf<Data>,
+    nodes: Buf<Node>,
+    // Sets of ops; the first is empty.
+    waits: Buf<Buf<Name>>,
+    // What values hold; the first holds nothing.
+    holds: Buf<Buf<Has>>,
+    sites: Buf<Site>,
+    ran: Buf<Ran>,
+    ends: Buf<Ends>,
+    // The calls of a box that may suspend, by their unit and number.
+    boxed: Buf<(u32, u32)>,
+    // How many calls each unit's item has had.
+    calls: Buf<u32>,
+    // Whether some glue is given a capability that suspends.
+    glued: Bool,
+
+    // Of the unit being read.
+    unit: u32,
+    scope: Buf<Bind>,
+    bodies: Buf<Buf<Act>>,
+    body: u32,
+    literals: Buf<Literal>,
+    held: Bool,
+    // Whether what its values hold is followed.
+    typed: Bool,
+    // What the loops around leave with.
+    broken: Buf<u32>,
+}
+
+const NOTHING: u32 = 0;
+const ANY: u32 = 1;
+
+// Marks the calls of `std` and `prog` that take a frame where they may suspend (`Call::framed`).
+pub fn mark(given: &Program, std: &mut Program, prog: &mut Program) with Alloc, Panic {
+    let found = {
+        let t = Trees { given, std: &*std, own: &*prog };
+        if !suspends(&t) { return };
+        read(&t)
+    };
+    for m in found.into_iter() {
+        let Marked { at, count, calls } = m;
+        let left = Marks { nth: 0, wanted: calls };
+        let i = usize::from(at.item);
+        if at.tree == 1 { left.item(&mut std.items[i]) } else { left.item(&mut prog.items[i]) };
+        Some(()).filter(|_| left.nth == count).expect("both walks of an item meet its calls")
+    }
+}
+
+// The calls to mark in an item of `count` of them.
+struct Marked {
+    at: At,
+    count: u32,
+    calls: Buf<u32>,
+}
+
+// Whether an op of `t` takes its continuation: with none, no call suspends.
+fn suspends(t: &Trees) -> Bool {
+    for n in 0u32..3 {
+        for i in &t.of(n).items {
+            let Item::Effect(e) = i else { continue };
+            for o in &e.ops { if waits(o.kind) { return true } }
+        }
+    };
+    false
+}
+
+fn waits(k: Kind) -> Bool {
+    k is Kind::Linear | Kind::Once
+}
+
+fn read(t: &Trees) -> Buf<Marked> with Alloc, Panic {
+    let cx = Cx {
+        names: Names::new(),
+        decls: HashMap::new(),
+        canons: HashMap::new(),
+        units: Buf::new(),
+        effects: Buf::new(),
+        datas: Buf::new(),
+        nodes: Buf::new(),
+        waits: Buf::new(),
+        holds: Buf::new(),
+        sites: Buf::new(),
+        ran: Buf::new(),
+        ends: Buf::new(),
+        boxed: Buf::new(),
+        calls: Buf::new(),
+        glued: false,
+        unit: 0,
+        scope: Buf::new(),
+        bodies: Buf::new(),
+        body: 0,
+        literals: Buf::new(),
+        held: false,
+        typed: false,
+        broken: Buf::new(),
+    };
+    cx.waits.push(Buf::new());
+    cx.holds.push(Buf::new());
+    let any: Buf<Has> = Buf::new();
+    any.push(Has::Any);
+    cx.holds.push(any);
+    declare(&mut cx, t);
+    for u in 0..count(cx.units.len()) { unit(&mut cx, t, u) };
+    settle(&mut cx);
+    decided(&mut cx, t)
+}
+
+fn count(n: usize) -> u32 with Panic {
+    u32::try_from(n).expect("a program has fewer than 2^32 parts")
+}
+
+// ---- what is declared ----
+
+fn declare(cx: &mut Cx, t: &Trees) with Alloc, Panic {
+    for tree in 0u32..3 {
+        for i in &t.of(tree).items, n in 0usize.. { named(cx, i, At { tree, item: count(n) }) }
+    };
+    for e in 0..cx.effects.len() { effect(cx, t, e) };
+    for u in 0..cx.units.len() {
+        let caps = params(t, cx.units[u].at);
+        cx.units[u].caps = count(cx.nodes.len());
+        cx.units[u].count = count(caps.len());
+        for c in caps {
+            let waits = bound(cx, c);
+            cx.nodes.push(Node { waits, found: Buf::new(), from: Buf::new() });
+            if waits != 0 && t.at(cx.units[u].at) is Item::Struct(_) { cx.glued = true }
+        }
+    }
+}
+
+fn named(cx: &mut Cx, i: &Item, at: At) with Alloc, Panic {
+    let runs = match i {
+        Item::Fn(_) | Item::Extern(_) | Item::Handler(_) | Item::Const(_) => true,
+        Item::Struct(s) => s.drop.is_some(),
+        _ => false,
+    };
+    let u = count(cx.units.len());
+    if runs {
+        cx.units.push(Unit { at, caps: 0, count: 0 });
+        cx.ends.push(Ends {});
+        cx.calls.push(0)
+    };
+    if let Item::Canon(c) = i {
+        let (e, h) = (cx.names.of(c.effect.as_bytes()), cx.names.of(c.handler.as_bytes()));
+        cx.canons.get_or_insert(e, Buf::new()).push(h)
+    };
+    let Some(n) = i.name() else { return };
+    let n = cx.names.of(n.as_bytes());
+    let d = match i {
+        Item::Fn(_) => Decl::Fn(u),
+        Item::Extern(_) => Decl::Extern(u),
+        Item::Handler(_) => Decl::Handler(u),
+        Item::Effect(_) => {
+            cx.effects.push(Effect { at, names: Buf::new(), waits: 0 });
+            Decl::Effect(count(cx.effects.len() - 1))
+        },
+        Item::Struct(_) => {
+            cx.datas.push(Data { at, glue: if runs { Some(u) } else { None } });
+            Decl::Data(count(cx.datas.len() - 1))
+        },
+        Item::Enum(e) => {
+            cx.datas.push(Data { at, glue: None });
+            let d = count(cx.datas.len() - 1);
+            for v in &e.variants, k in 0u32.. {
+                let v = cx.names.of(v.name.as_bytes());
+                cx.decls.insert(v, Decl::Variant(d, k));
+            };
+            Decl::Data(d)
+        },
+        _ => Decl::Other,
+    };
+    cx.decls.insert(n, d);
+}
+
+// Reads the ops of effect `e` and of those it includes.
+fn effect(cx: &mut Cx, t: &Trees, e: usize) with Alloc, Panic {
+    let (names, ops): (Buf<Name>, Buf<Name>) = (Buf::new(), Buf::new());
+    let left: Buf<At> = Buf::new();
+    left.push(cx.effects[e].at);
+    while let Some(at) = left.pop() {
+        let Item::Effect(d) = t.at(at) else { continue };
+        let n = cx.names.of(d.name.as_bytes());
+        if names.contains(&n) { continue };
+        names.push(n);
+        for o in &d.ops { if waits(o.kind) { ops.push(cx.names.of(o.name.as_bytes())) } };
+        for p in &d.parents {
+            let p = cx.names.of(p.as_bytes());
+            if let Some(&Decl::Effect(p)) = cx.decls.get(&p) { left.push(cx.effects[p].at) }
+        }
+    };
+    cx.effects[e].names = names;
+    cx.effects[e].waits = set(cx, ops)
+}
+
+// The number of the set `ops`.
+fn set(cx: &mut Cx, ops: Buf<Name>) -> u32 with Alloc, Panic {
+    if ops.is_empty() { return 0 };
+    cx.waits.push(ops);
+    count(cx.waits.len() - 1)
+}
+
+// The capability parameters of the code of `at`.
+fn params(t: &Trees, at: At) -> &[CapParam] with Panic {
+    match t.at(at) {
+        Item::Fn(f) => &f.caps[..],
+        Item::Handler(h) => &h.caps[..],
+        Item::Struct(s) => match &s.drop {
+            Some(d) => &d.caps[..],
+            None => &[],
+        },
+        _ => &[],
+    }
+}
+
+fn effect_of(cx: &mut Cx, n: &String) -> Option<u32> with Alloc, Panic {
+    effect_named(cx, n.as_bytes())
+}
+
+fn effect_named(cx: &mut Cx, n: &[u8]) -> Option<u32> with Alloc, Panic {
+    let n = cx.names.of(n);
+    if let Some(&Decl::Effect(e)) = cx.decls.get(&n) { Some(e) } else { None }
+}
+
+// The set of the ops that the bound of `c` lets suspend.
+fn bound(cx: &mut Cx, c: &CapParam) -> u32 with Alloc, Panic {
+    let Some(e) = effect_of(cx, &c.effect) else { return 0 };
+    let all = cx.effects[e].waits;
+    if all == 0 || c.bound.kinds.is_empty() { return all };
+    let ops: Buf<Name> = Buf::new();
+    for o in &cx.waits[all] {
+        let text = cx.names.text(*o);
+        let own = c.bound.kinds.iter().find(|k| k.op.as_bytes() == text);
+        if own.is_none_or(|k| waits(k.kind)) { ops.push(*o) }
+    };
+    set(cx, ops)
+}
+
+fn capability(cx: &mut Cx, c: &CapParam, node: Option<u32>, waits: u32) -> Cap with Alloc, Panic {
+    let own = c.bound.kinds.iter().find(|k| k.op.eq_str("alloc"));
+    let effect = effect_of(cx, &c.effect);
+    let holds = if cx.typed { all_held(cx, &c.effect_args) } else { NOTHING };
+    Cap { node, effect, waits, fails: own.is_none_or(|k| !(k.kind is Kind::Tail)), holds }
+}
+
+// ---- what a unit does ----
+
+fn unit(cx: &mut Cx, t: &Trees, u: u32) with Alloc, Panic {
+    let Unit { at, caps, .. } = cx.units[u];
+    let item = t.at(at);
+    cx.unit = u;
+    cx.scope.truncate(0);
+    cx.literals.truncate(0);
+    cx.bodies.truncate(0);
+    cx.bodies.push(Buf::new());
+    cx.body = 0;
+    cx.typed = cx.glued || ends_params(cx, item, params(t, at), caps);
+    for c in params(t, at), i in caps.. {
+        let waits = cx.nodes[i].waits;
+        let cap = capability(cx, c, Some(i), waits);
+        bind(cx, &c.name, What::Cap(cap))
+    };
+    match item {
+        Item::Fn(f) => {
+            takes(cx, &f.params);
+            block(cx, t, &f.body);
+        },
+        Item::Extern(x) => if let Some(b) = &x.body {
+            takes(cx, &x.params);
+            block(cx, t, b);
+        },
+        Item::Const(c) => {
+            block(cx, t, &c.body);
+        },
+        Item::Struct(s) => if let Some(d) = &s.drop {
+            let own = fields_of(cx, &s.fields);
+            whole(cx, "self", own);
+            block(cx, t, &d.body);
+        },
+        Item::Handler(h) => {
+            let own = fields_of(cx, &h.fields);
+            whole(cx, "self", own);
+            let outer = cx.scope.len();
+            for c in &h.clauses {
+                takes(cx, &c.params);
+                if let Some(k) = &c.cont { value(cx, k, NOTHING) };
+                block(cx, t, &c.body);
+                cx.scope.truncate(outer)
+            };
+            if let Some(b) = &h.finally {
+                if let Some(n) = &h.finally_cap {
+                    let c = installed(cx, t, u, NOTHING);
+                    bind(cx, n, What::Cap(c))
+                };
+                block(cx, t, b);
+            }
+        },
+        _ => (),
+    };
+    done(cx)
+}
+
+// Whether `i` may destroy a value of a type parameter through a capability that suspends.
+fn ends_params(cx: &Cx, i: &Item, caps: &[CapParam], at: u32) -> Bool with Panic {
+    for p in tparams(i) {
+        let Some(ds) = &p.bound.drops else { continue };
+        for c in caps, n in at.. {
+            if cx.nodes[n].waits != 0 && ds.contains(&c.name) { return true }
+        }
+    };
+    false
+}
+
+fn tparams(i: &Item) -> &[TypeParam] with Panic {
+    match i {
+        Item::Fn(d) => &d.tparams[..],
+        Item::Handler(d) => &d.tparams[..],
+        Item::Struct(d) => &d.tparams[..],
+        Item::Enum(d) => &d.tparams[..],
+        _ => &[],
+    }
+}
+
+// Gives the parameters of the unit just read what its body does, each closure's it runs once.
+fn done(cx: &mut Cx) with Alloc, Panic {
+    let (seen, left): (HashSet<u32>, Buf<u32>) = (HashSet::new(), Buf::new());
+    left.push(0);
+    while let Some(b) = left.pop() {
+        if !seen.insert(b) { continue };
+        for i in 0..cx.bodies[b].len() {
+            match cx.bodies[b][i] {
+                Act::Runs(c) => left.push(c),
+                Act::Pauses(n, op) => {
+                    let w = cx.nodes[n].waits;
+                    if cx.waits[w].contains(&op) { finds(cx, n, op) }
+                },
+                Act::All(n) => {
+                    let w = cx.nodes[n].waits;
+                    for k in 0..cx.waits[w].len() { finds(cx, n, cx.waits[w][k]) }
+                },
+                Act::Hands(a, b) => cx.nodes[a].from.push(b),
+            }
+        }
+    }
+}
+
+fn finds(cx: &mut Cx, n: u32, op: Name) with Alloc, Panic {
+    let node = &mut cx.nodes[n];
+    if !node.found.contains(&op) { node.found.push(op) }
+}
+
+fn bind(cx: &mut Cx, n: &String, what: What) with Alloc, Panic {
+    let name = cx.names.of(n.as_bytes());
+    cx.scope.push(Bind { name, what })
+}
+
+fn value(cx: &mut Cx, n: &String, holds: u32) with Alloc, Panic {
+    bind(cx, n, What::Value(holds, None))
+}
+
+fn whole(cx: &mut Cx, n: Str, holds: u32) with Alloc, Panic {
+    let name = cx.names.of(n.as_bytes());
+    cx.scope.push(Bind { name, what: What::Value(holds, None) })
+}
+
+fn takes(cx: &mut Cx, ps: &Buf<Param>) with Alloc, Panic {
+    for p in ps {
+        let h = held(cx, &p.ty);
+        value(cx, &p.name, h)
+    }
+}
+
+fn lookup(cx: &mut Cx, n: &String) -> Option<What> with Alloc, Panic {
+    let n = cx.names.of(n.as_bytes());
+    for b in cx.scope[..].iter().rev() { if b.name == n { return Some(b.what) } };
+    None
+}
+
+fn act(cx: &mut Cx, a: Act) with Alloc, Panic {
+    cx.bodies[cx.body].push(a)
+}
+
+fn given(cx: &mut Cx, c: &CapArg) -> Option<Cap> with Alloc, Panic {
+    let CapArg::Name(n, _) = c else { return None };
+    if let Some(What::Cap(c)) = lookup(cx, n) { Some(c) } else { None }
+}
+
+// Code that no body shows is given `caps`: whether it may suspend.
+fn unseen(cx: &mut Cx, caps: &Buf<CapArg>) -> Bool with Alloc, Panic {
+    let may = false;
+    for c in caps {
+        let Some(c) = given(cx, c) else { continue };
+        if c.waits == 0 { continue };
+        may = true;
+        if let Some(n) = c.node { act(cx, Act::All(n)) }
+    };
+    may
+}
+
+// The capability parameters from `to` on, `most` of them, are given `caps`.
+fn hands(cx: &mut Cx, to: u32, most: u32, caps: &Buf<CapArg>) -> Buf<(u32, u32)> with Alloc, Panic {
+    let out: Buf<(u32, u32)> = Buf::new();
+    for c in caps, i in 0u32.. {
+        if i >= most { break };
+        let Some(c) = given(cx, c) else { continue };
+        if c.waits == 0 { continue };
+        out.push((to + i, c.waits));
+        if let Some(n) = c.node { act(cx, Act::Hands(to + i, n)) }
+    };
+    out
+}
+
+// What the capability of a handler `u` is, installed or in its own `finally`.
+fn installed(cx: &mut Cx, t: &Trees, u: u32, holds: u32) -> Cap with Alloc, Panic {
+    let none = Cap { node: None, effect: None, waits: 0, fails: false, holds };
+    let Item::Handler(h) = t.at(cx.units[u].at) else { return none };
+    let ops: Buf<Name> = Buf::new();
+    let fails = false;
+    for c in &h.clauses {
+        if waits(c.kind) { ops.push(cx.names.of(c.op.as_bytes())) };
+        if c.op.eq_str("alloc") && !(c.kind is Kind::Tail) { fails = true }
+    };
+    let waits = set(cx, ops);
+    Cap { node: None, effect: effect_of(cx, &h.effect), waits, fails, holds }
+}
+
+fn runs(cx: &mut Cx, to: u32) with Alloc {
+    cx.ran.push(Ran { from: cx.unit, to, held: cx.held })
+}
+
+// ---- a body, and what its value holds ----
+
+fn block(cx: &mut Cx, t: &Trees, b: &Block) -> u32 with Alloc, Panic {
+    let outer = cx.scope.len();
+    for s in &b.stmts {
+        match s {
+            Stmt::Let(l) => {
+                let what = local(cx, t, &l.init);
+                if let (Some(ty), What::Value(_, f)) = (&l.ty, what) {
+                    what = What::Value(held(cx, &**ty), f)
+                };
+                bind(cx, &l.name, what)
+            },
+            Stmt::Expr(e) => {
+                expr(cx, t, e);
+            },
+        }
+    };
+    let holds = match &b.tail {
+        Some(e) => expr(cx, t, &**e),
+        None => NOTHING,
+    };
+    cx.scope.truncate(outer);
+    holds
+}
+
+// The value that a local is made: a closure by its name runs only where it is called or handed on.
+fn local(cx: &mut Cx, t: &Trees, e: &Expr) -> What with Alloc, Panic {
+    match bare(e) {
+        Expr::Closure(c) => {
+            let l = closure(cx, t, &**c, false);
+            What::Value(cx.literals[l].holds, Some(l))
+        },
+        Expr::Var(n) => lookup(cx, n) ?? What::Value(expr(cx, t, e), None),
+        _ => What::Value(expr(cx, t, e), None),
+    }
+}
+
+// Reads closure `c`, a body of its own, which runs where something calls it.
+fn closure(cx: &mut Cx, t: &Trees, c: &Closure, task: Bool) -> u32 with Alloc, Panic {
+    let holds = NOTHING;
+    for m in &c.moves {
+        match &m.guard {
+            Some(Guard::Block(b)) => {
+                block(cx, t, b);
+            },
+            Some(Guard::Canonical(_)) => consumers(cx),
+            None => (),
+        };
+        if let Some(What::Value(h, _)) = lookup(cx, &m.name) { holds = join(cx, holds, h) }
+    };
+    let (outer, around, was) = (cx.scope.len(), cx.body, cx.held);
+    let caps = count(cx.nodes.len());
+    cx.body = count(cx.bodies.len());
+    cx.bodies.push(Buf::new());
+    cx.held |= task;
+    for p in &c.caps {
+        let waits = bound(cx, p);
+        let node = count(cx.nodes.len());
+        cx.nodes.push(Node { waits, found: Buf::new(), from: Buf::new() });
+        let cap = capability(cx, p, Some(node), waits);
+        bind(cx, &p.name, What::Cap(cap))
+    };
+    takes(cx, &c.params);
+    block(cx, t, &c.body);
+    let ret = held(cx, &c.ret);
+    let l = Literal { caps, count: count(c.caps.len()), body: cx.body, ret, holds };
+    cx.literals.push(l);
+    cx.scope.truncate(outer);
+    cx.body = around;
+    cx.held = was;
+    count(cx.literals.len() - 1)
+}
+
+fn exprs(cx: &mut Cx, t: &Trees, es: &Buf<Expr>) -> u32 with Alloc, Panic {
+    let holds = NOTHING;
+    for e in es { holds = join(cx, holds, expr(cx, t, e)) };
+    holds
+}
+
+fn inits(cx: &mut Cx, t: &Trees, fs: &Buf<FieldInit>) -> u32 with Alloc, Panic {
+    let holds = NOTHING;
+    for f in fs { holds = join(cx, holds, expr(cx, t, &f.value)) };
+    holds
+}
+
+// Reads `e`, in the order that `Marks` does: what its value holds.
+fn expr(cx: &mut Cx, t: &Trees, e: &Expr) -> u32 with Alloc, Panic {
+    match e {
+        Expr::At(_, x) => expr(cx, t, &**x),
+        Expr::Var(n) => match lookup(cx, n) {
+            Some(What::Value(h, f)) => {
+                if let Some(f) = f { act(cx, Act::Runs(cx.literals[f].body)) };
+                h
+            },
+            Some(What::Cap(_)) => NOTHING,
+            None => ANY,
+        },
+        Expr::Const(_) => ANY,
+        Expr::Closure(c) => {
+            let l = closure(cx, t, &**c, false);
+            act(cx, Act::Runs(cx.literals[l].body));
+            cx.literals[l].holds
+        },
+        Expr::Field(x, f) => {
+            let h = expr(cx, t, &**x);
+            if cx.typed { field(cx, t, h, f) } else { NOTHING }
+        },
+        Expr::ReflectField(x, _) | Expr::Borrow(_, x) | Expr::Deref(x, _) | Expr::Event(x) => {
+            expr(cx, t, &**x)
+        },
+        Expr::Resume(_, x) => {
+            expr(cx, t, &**x);
+            cx.ends[cx.unit].resumes = true;
+            ANY
+        },
+        Expr::Abort(x) | Expr::Return(Some(x)) => {
+            expr(cx, t, &**x);
+            NOTHING
+        },
+        Expr::Break(_, Some(x)) => {
+            let h = expr(cx, t, &**x);
+            for i in 0..cx.broken.len() { cx.broken[i] = join(cx, cx.broken[i], h) };
+            NOTHING
+        },
+        Expr::Assign(a, b) | Expr::Binary(_, a, b) => {
+            expr(cx, t, &**a);
+            expr(cx, t, &**b);
+            NOTHING
+        },
+        Expr::ArrayLit(es) => exprs(cx, t, es),
+        Expr::StructLit(s) => {
+            let h = inits(cx, t, &s.fields);
+            made(cx, &s.name, &s.targs, h)
+        },
+        Expr::New(n) => {
+            let h = match &n.init {
+                NewInit::Struct(fs) => made(cx, &n.name, &n.targs, inits(cx, t, fs)),
+                NewInit::Variant(Some(es)) => made(cx, &n.name, &n.targs, exprs(cx, t, es)),
+                NewInit::Variant(None) => made(cx, &n.name, &n.targs, NOTHING),
+                NewInit::Value(x) => expr(cx, t, &**x),
+            };
+            glue(cx);
+            // One that aborts destroys what it was given.
+            if given(cx, &n.cap).is_some_and(|c| c.fails) { ends(cx, t, h, None) };
+            h
+        },
+        Expr::Call(c) => call(cx, t, &**c),
+        Expr::Perform(p) => perform(cx, t, &p.cap, &p.op, &p.args),
+        Expr::With(w) => with_handler(cx, t, &**w),
+        Expr::WithCanon(w) => {
+            let effect = effect_of(cx, &w.effect);
+            canonical(cx, &w.effect);
+            let holds = if cx.typed { all_held(cx, &w.targs) } else { NOTHING };
+            // A canonical handler never suspends (R-Canon clause 4).
+            let c = Cap { node: None, effect, waits: 0, fails: false, holds };
+            under(cx, t, &w.cap, What::Cap(c), &w.body)
+        },
+        Expr::Activate(a) => {
+            let alloc = effect_named(cx, b"Alloc");
+            let c = Cap { node: None, effect: alloc, waits: 0, fails: false, holds: NOTHING };
+            under(cx, t, &a.region, What::Cap(c), &a.body)
+        },
+        Expr::If(i) => {
+            expr(cx, t, &i.cond);
+            let h = block(cx, t, &i.then);
+            join(cx, h, block(cx, t, &i.otherwise))
+        },
+        Expr::Loop(l) => {
+            cx.broken.push(NOTHING);
+            block(cx, t, &l.body);
+            cx.broken.pop() ?? NOTHING
+        },
+        Expr::For(l) => {
+            expr(cx, t, &*l.lo);
+            expr(cx, t, &*l.hi);
+            under(cx, t, &l.var, What::Value(NOTHING, None), &l.body);
+            NOTHING
+        },
+        Expr::Par(l) => {
+            expr(cx, t, &l.n);
+            under(cx, t, &l.var, What::Value(NOTHING, None), &l.body);
+            NOTHING
+        },
+        Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => block(cx, t, b),
+        Expr::Within(w) => block(cx, t, &w.body),
+        Expr::OnAbort(o) => guarded(cx, t, &**o),
+        // A box holds no capability, so making it runs nothing it is of.
+        Expr::Dyn(d) => {
+            expr(cx, t, &d.closure);
+            NOTHING
+        },
+        Expr::Match(_, x, arms) => {
+            let of = expr(cx, t, &**x);
+            matched(cx, t, of, arms)
+        },
+        Expr::VariantMatch(v) | Expr::ReflectMatch(v) => {
+            let of = expr(cx, t, &*v.scrutinee);
+            let outer = cx.scope.len();
+            if let Some(b) = &v.binder { value(cx, b, of) };
+            let h = expr(cx, t, &*v.then);
+            cx.scope.truncate(outer);
+            match &v.otherwise {
+                Some(x) => join(cx, h, expr(cx, t, &**x)),
+                None => h,
+            }
+        },
+        Expr::FieldLoop(l) => {
+            under(cx, t, &l.var, What::Value(ANY, None), &l.body);
+            NOTHING
+        },
+        Expr::ReflectLit(l) => {
+            glue(cx);
+            under(cx, t, &l.field, What::Value(ANY, None), &l.value);
+            ANY
+        },
+        Expr::Destroy(d) => {
+            glue(cx);
+            match lookup(cx, &d.var) {
+                Some(What::Value(h, _)) => ends(cx, t, h, d.caps.as_ref()),
+                _ => (),
+            };
+            NOTHING
+        },
+        Expr::Unit | Expr::Int(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_) => NOTHING,
+        Expr::ByteStr(_) | Expr::IntLit(_, _) | Expr::FloatLit(_, _) | Expr::Hole(_, _) => NOTHING,
+        Expr::Uninit | Expr::Discard(_) | Expr::Forget(_) | Expr::Cancel(_) => NOTHING,
+        Expr::Continue(_) | Expr::Return(None) | Expr::Break(_, None) => NOTHING,
+        Expr::Reflect(_) | Expr::VariantLit(_) => NOTHING,
+    }
+}
+
+// Reads `b` with `n` in scope.
+fn under(cx: &mut Cx, t: &Trees, n: &String, what: What, b: &Block) -> u32 with Alloc, Panic {
+    let outer = cx.scope.len();
+    bind(cx, n, what);
+    let h = block(cx, t, b);
+    cx.scope.truncate(outer);
+    h
+}
+
+fn call(cx: &mut Cx, t: &Trees, c: &Call) -> u32 with Alloc, Panic {
+    let nth = cx.calls[cx.unit];
+    cx.calls[cx.unit] += 1;
+    let n = cx.names.of(c.callee.as_bytes());
+    if cx.names.op(n).is_none() {
+        if let Some(What::Value(h, f)) = lookup(cx, &c.callee) {
+            exprs(cx, t, &c.args);
+            if let Some(f) = f {
+                let l = cx.literals[f];
+                act(cx, Act::Runs(l.body));
+                hands(cx, l.caps, l.count, &c.caps);
+                return l.ret
+            };
+            if unseen(cx, &c.caps) { cx.boxed.push((cx.unit, nth)) };
+            return h
+        };
+        match cx.decls.get(&n).copied() {
+            Some(Decl::Fn(f)) => {
+                let h = exprs(cx, t, &c.args);
+                runs(cx, f);
+                let Unit { at, caps, count } = cx.units[f];
+                let given = hands(cx, caps, count, &c.caps);
+                if !given.is_empty() {
+                    cx.sites.push(Site { unit: cx.unit, nth, callee: f, given })
+                };
+                if !cx.typed { return NOTHING };
+                let Item::Fn(d) = t.at(at) else { return ANY };
+                return answered(cx, &d.ret, &c.targs, h)
+            },
+            Some(Decl::Extern(x)) => {
+                exprs(cx, t, &c.args);
+                runs(cx, x);
+                return NOTHING
+            },
+            Some(Decl::Variant(_, _) | Decl::Data(_)) => {
+                let h = exprs(cx, t, &c.args);
+                return made(cx, &c.callee, &c.targs, h)
+            },
+            _ => (),
+        }
+    };
+    // A built-in.
+    let task = c.callee.eq_str("task") || c.callee.eq_str("task_in");
+    let h = NOTHING;
+    for a in &c.args { h = join(cx, h, if task { kept(cx, t, a) } else { expr(cx, t, a) }) };
+    if cx.typed { h = join(cx, h, all_held(cx, &c.targs)) };
+    unseen(cx, &c.caps);
+    if c.callee.eq_str("destroy_raw") {
+        glue(cx);
+        ends(cx, t, h, Some(&c.caps))
+    } else if c.callee.as_bytes().starts_with(b"rc") || c.callee.eq_str("gen_new") {
+        glue(cx)
+    };
+    h
+}
+
+// What a call that answers `ret` gives, given type arguments `targs` and arguments that hold `args`.
+fn answered(cx: &mut Cx, ret: &Ty, targs: &Buf<Ty>, args: u32) -> u32 with Alloc, Panic {
+    let h = outside(cx, ret);
+    if !open(ret) { return h };
+    let more = if targs.is_empty() { args } else { all_held(cx, targs) };
+    join(cx, h, more)
+}
+
+// An argument that is kept past the call: a closure there runs in a task.
+fn kept(cx: &mut Cx, t: &Trees, e: &Expr) -> u32 with Alloc, Panic {
+    match bare(e) {
+        Expr::Closure(c) => {
+            let l = closure(cx, t, &**c, true);
+            cx.literals[l].holds
+        },
+        Expr::Var(n) => match lookup(cx, n) {
+            Some(What::Value(h, _)) => h,
+            _ => NOTHING,
+        },
+        _ => expr(cx, t, e),
+    }
+}
+
+fn perform(cx: &mut Cx, t: &Trees, cap: &String, op: &String, args: &Buf<Expr>) -> u32 with
+    Alloc,
+    Panic,
+{
+    let c = if let Some(What::Cap(c)) = lookup(cx, cap) { Some(c) } else { None };
+    let name = cx.names.of(op.as_bytes());
+    if let Some(Cap { node: Some(n), .. }) = c { act(cx, Act::Pauses(n, name)) };
+    let d = match c {
+        Some(Cap { effect: Some(e), .. }) => op_of(cx, t, e, op),
+        _ => None,
+    };
+    let h = NOTHING;
+    for a in args, i in 0usize.. {
+        let keeps = d.is_some_and(|d| i < d.params.len() && !(d.params[i].held is Held::No));
+        h = join(cx, h, if keeps { kept(cx, t, a) } else { expr(cx, t, a) })
+    };
+    let (Some(d), Some(c), true) = (d, c, cx.typed) else { return if cx.typed { ANY } else { h } };
+    let out = outside(cx, &d.ret);
+    if !open(&d.ret) { return out };
+    let h = join(cx, h, c.holds);
+    join(cx, out, h)
+}
+
+// Op `op` of effect `e`, its own or one an effect it includes declares.
+fn op_of(cx: &Cx, t: &Trees, e: u32, op: &String) -> Option<&{t.given, t.std, t.own} OpDecl> with
+    Panic,
+{
+    for n in &cx.effects[e].names {
+        let Some(&Decl::Effect(x)) = cx.decls.get(n) else { continue };
+        let Item::Effect(d) = t.at(cx.effects[x].at) else { continue };
+        for o in &d.ops { if o.name == *op { return Some(o) } }
+    };
+    None
+}
+
+fn with_handler(cx: &mut Cx, t: &Trees, w: &WithExpr) -> u32 with Alloc, Panic {
+    let h = exprs(cx, t, &w.args);
+    let n = cx.names.of(w.handler.as_bytes());
+    let Some(&Decl::Handler(u)) = cx.decls.get(&n) else { return block(cx, t, &w.body) };
+    runs(cx, u);
+    let Unit { caps, count, .. } = cx.units[u];
+    hands(cx, caps, count, &w.caps);
+    if cx.typed { h = join(cx, h, all_held(cx, &w.targs)) };
+    let c = installed(cx, t, u, h);
+    let body = under(cx, t, &w.cap, What::Cap(c), &w.body);
+    // A clause's `abort` answers in its place.
+    join(cx, h, body)
+}
+
+// Notes that this code may run any canonical handler of trait `effect`: which is its type's to say.
+fn canonical(cx: &mut Cx, effect: &String) with Alloc, Panic {
+    let n = cx.names.of(effect.as_bytes());
+    let Some(hs) = cx.canons.get(&n) else { return };
+    for h in hs {
+        if let Some(&Decl::Handler(to)) = cx.decls.get(h) {
+            cx.ran.push(Ran { from: cx.unit, to, held: cx.held })
+        }
+    }
+}
+
+fn guarded(cx: &mut Cx, t: &Trees, o: &OnAbortExpr) -> u32 with Alloc, Panic {
+    let h = expr(cx, t, &o.body);
+    match &o.guard {
+        Guard::Block(b) => {
+            block(cx, t, b);
+        },
+        Guard::Canonical(_) => consumers(cx),
+    };
+    h
+}
+
+fn matched(cx: &mut Cx, t: &Trees, of: u32, arms: &Buf<MatchArm>) -> u32 with Alloc, Panic {
+    let h = NOTHING;
+    for a in arms {
+        let outer = cx.scope.len();
+        for p in &a.pats {
+            let n = cx.names.of(p.variant.as_bytes());
+            let d = cx.decls.get(&n).copied();
+            for b in &p.binders, i in 0usize.. {
+                let part = match d {
+                    Some(Decl::Variant(d, v)) if cx.typed => {
+                        let Item::Enum(e) = t.at(cx.datas[d].at) else { continue };
+                        let fs = &e.variants[usize::from(v)].fields;
+                        if i < fs.len() { part(cx, &fs[i], of, d) } else { of }
+                    },
+                    Some(Decl::Data(d)) if cx.typed => {
+                        let Item::Struct(s) = t.at(cx.datas[d].at) else { continue };
+                        if i < s.fields.len() { part(cx, &s.fields[i].ty, of, d) } else { of }
+                    },
+                    _ => of,
+                };
+                value(cx, b, part)
+            }
+        };
+        h = join(cx, h, expr(cx, t, &a.body));
+        cx.scope.truncate(outer)
+    };
+    h
+}
+
+// ---- what a value holds ----
+
+// The union of `a` and `b`.
+fn join(cx: &mut Cx, a: u32, b: u32) -> u32 with Alloc, Panic {
+    if a == b || b == NOTHING || a == ANY { return a };
+    if a == NOTHING || b == ANY { return b };
+    let out = cx.holds[a].clone();
+    for &x in &cx.holds[b] { if !has(&out, x) { out.push(x) } };
+    if out.len() == cx.holds[a].len() { return a };
+    cx.holds.push(out);
+    count(cx.holds.len() - 1)
+}
+
+fn has(all: &[Has], x: Has) -> Bool {
+    all.iter().any(
+        |y| match (*y, x) {
+            (Has::Data(a), Has::Data(b)) => a == b,
+            (Has::Param(a), Has::Param(b)) => a == b,
+            (Has::Any, Has::Any) => true,
+            _ => false,
+        },
+    )
+}
+
+fn one(cx: &mut Cx, x: Has) -> u32 with Alloc, Panic {
+    let out: Buf<Has> = Buf::new();
+    out.push(x);
+    cx.holds.push(out);
+    count(cx.holds.len() - 1)
+}
+
+// What a value of type `t` holds, written in the code being read.
+fn held(cx: &mut Cx, t: &Ty) -> u32 with Alloc, Panic {
+    if !cx.typed { return NOTHING };
+    let out: Buf<Has> = Buf::new();
+    of_type(cx, t, true, &mut out);
+    kept_set(cx, out)
+}
+
+// The same of a type written elsewhere, whose type parameters are no name of this code.
+fn outside(cx: &mut Cx, t: &Ty) -> u32 with Alloc, Panic {
+    let out: Buf<Has> = Buf::new();
+    of_type(cx, t, false, &mut out);
+    kept_set(cx, out)
+}
+
+fn all_held(cx: &mut Cx, ts: &Buf<Ty>) -> u32 with Alloc, Panic {
+    let out: Buf<Has> = Buf::new();
+    for t in ts { of_type(cx, t, true, &mut out) };
+    kept_set(cx, out)
+}
+
+fn fields_of(cx: &mut Cx, fs: &Buf<Param>) -> u32 with Alloc, Panic {
+    if !cx.typed { return NOTHING };
+    let out: Buf<Has> = Buf::new();
+    for f in fs { of_type(cx, &f.ty, true, &mut out) };
+    kept_set(cx, out)
+}
+
+fn kept_set(cx: &mut Cx, out: Buf<Has>) -> u32 with Alloc, Panic {
+    if out.is_empty() { return NOTHING };
+    cx.holds.push(out);
+    count(cx.holds.len() - 1)
+}
+
+fn of_type(cx: &mut Cx, t: &Ty, own: Bool, out: &mut Buf<Has>) with Alloc, Panic {
+    let x = match t {
+        Ty::Param(p) => {
+            if !own { return };
+            Has::Param(cx.names.of(p.as_bytes()))
+        },
+        Ty::Named(n, _, args) => {
+            for a in args { of_type(cx, a, own, out) };
+            let n = cx.names.of(n.as_bytes());
+            let Some(&Decl::Data(d)) = cx.decls.get(&n) else { return };
+            Has::Data(d)
+        },
+        Ty::Boxed(_, x)
+        | Ty::Borrow(_, x, _)
+        | Ty::RRef(_, x)
+        | Ty::Ptr(_, x)
+        | Ty::Slice(x)
+        | Ty::Gen(_, x)
+        | Ty::Rc(_, _, x)
+        | Ty::Cont(x, _)
+        | Ty::Queue(x, _)
+        | Ty::Slots(x, _)
+        | Ty::Atomic(x)
+        | Ty::Mutex(x)
+        | Ty::Array(_, x) => return of_type(cx, &**x, own, out),
+        Ty::Owner(_, _, ts) => {
+            for x in ts { of_type(cx, x, own, out) };
+            return
+        },
+        _ => return,
+    };
+    if !has(out, x) { out.push(x) }
+}
+
+// Whether `t` names a type parameter.
+fn open(t: &Ty) -> Bool {
+    match t {
+        Ty::Param(_) => true,
+        Ty::Named(_, _, ts) | Ty::Owner(_, _, ts) => ts.iter().any(|t| open(t)),
+        Ty::Boxed(_, x)
+        | Ty::Borrow(_, x, _)
+        | Ty::RRef(_, x)
+        | Ty::Ptr(_, x)
+        | Ty::Slice(x)
+        | Ty::Gen(_, x)
+        | Ty::Rc(_, _, x)
+        | Ty::Cont(x, _)
+        | Ty::Queue(x, _)
+        | Ty::Slots(x, _)
+        | Ty::Atomic(x)
+        | Ty::Mutex(x)
+        | Ty::Array(_, x) => open(&**x),
+        _ => false,
+    }
+}
+
+// What a value of struct or variant `n` holds, made of parts that hold `of`.
+fn made(cx: &mut Cx, n: &String, targs: &Buf<Ty>, of: u32) -> u32 with Alloc, Panic {
+    if !cx.typed { return NOTHING };
+    let n = cx.names.of(n.as_bytes());
+    let Some(&(Decl::Data(d) | Decl::Variant(d, _))) = cx.decls.get(&n) else { return of };
+    let h = one(cx, Has::Data(d));
+    let args = if targs.is_empty() { of } else { all_held(cx, targs) };
+    join(cx, h, args)
+}
+
+// What field `f` of a value that holds `of` does.
+fn field(cx: &mut Cx, t: &Trees, of: u32, f: &String) -> u32 with Alloc, Panic {
+    let out = NOTHING;
+    let found = false;
+    for i in 0..cx.holds[of].len() {
+        let Has::Data(d) = cx.holds[of][i] else { continue };
+        let Item::Struct(s) = t.at(cx.datas[d].at) else { continue };
+        let Some(p) = s.fields.iter().find(|p| p.name == *f) else { continue };
+        found = true;
+        let h = part(cx, &p.ty, of, d);
+        out = join(cx, out, h)
+    };
+    if found { out } else { of }
+}
+
+// What a part of type `t` of a value that holds `of` does, of its struct or enum `d`.
+fn part(cx: &mut Cx, t: &Ty, of: u32, d: u32) -> u32 with Alloc, Panic {
+    let h = outside(cx, t);
+    if !open(t) { return h };
+    let rest: Buf<Has> = Buf::new();
+    for &x in &cx.holds[of] { if !has(&[Has::Data(d)], x) { rest.push(x) } };
+    let rest = kept_set(cx, rest);
+    join(cx, h, rest)
+}
+
+// ---- where a value ends ----
+
+fn glue(cx: &mut Cx) with Panic {
+    let held = cx.held;
+    let e = &mut cx.ends[cx.unit];
+    e.glue = true;
+    if !held { e.free_glue = true }
+}
+
+fn consumers(cx: &mut Cx) with Panic {
+    let held = cx.held;
+    let e = &mut cx.ends[cx.unit];
+    e.consumers = true;
+    if !held { e.free_consumers = true }
+}
+
+// A value that holds `of` ends here: each glue it runs takes of `caps`, then of those in scope, the
+// innermost first, one that serves each effect it asks for (R-DropRow clause 9).
+fn ends(cx: &mut Cx, t: &Trees, of: u32, caps: Option<&Buf<CapArg>>) with Alloc, Panic {
+    if !cx.typed || of == NOTHING { return };
+    let have: Buf<(Option<Name>, Cap)> = Buf::new();
+    if let Some(cs) = caps {
+        for c in cs {
+            let CapArg::Name(n, _) = c else { continue };
+            let Some(c) = given(cx, c) else { continue };
+            have.push((Some(cx.names.of(n.as_bytes())), c))
+        }
+    };
+    for b in cx.scope[..].iter().rev() {
+        if let What::Cap(c) = b.what { have.push((Some(b.name), c)) }
+    };
+    if !have.iter().any(|(_, c)| c.waits != 0) { return };
+    let (seen, left): (HashSet<u32>, Buf<u32>) = (HashSet::new(), Buf::new());
+    for i in 0..cx.holds[of].len() {
+        match cx.holds[of][i] {
+            Has::Data(d) => left.push(d),
+            Has::Any => for d in 0..count(cx.datas.len()) { left.push(d) },
+            Has::Param(p) => dropped(cx, t, p, &have),
+        }
+    };
+    while let Some(d) = left.pop() {
+        if !seen.insert(d) { continue };
+        let Data { at, glue } = cx.datas[d];
+        if let Some(g) = glue { supplied(cx, t, g, &have) };
+        let inside: Buf<Has> = Buf::new();
+        match t.at(at) {
+            Item::Struct(s) => for f in &s.fields { of_type(cx, &f.ty, false, &mut inside) },
+            Item::Enum(e) => {
+                for v in &e.variants { for f in &v.fields { of_type(cx, f, false, &mut inside) } }
+            },
+            _ => (),
+        };
+        for x in &inside { if let Has::Data(d) = *x { left.push(d) } }
+    }
+}
+
+// A value of type parameter `p` ends: what its glue does is unseen, through what its bound names.
+fn dropped(cx: &mut Cx, t: &Trees, p: Name, have: &Buf<(Option<Name>, Cap)>) with Alloc, Panic {
+    for q in tparams(t.at(cx.units[cx.unit].at)) {
+        if cx.names.of(q.name.as_bytes()) != p { continue };
+        let Some(ds) = &q.bound.drops else { continue };
+        for d in ds {
+            let d = cx.names.of(d.as_bytes());
+            let Some((_, c)) = have.iter().find(|h| h.0 == Some(d)) else { continue };
+            if let Some(n) = c.node { act(cx, Act::All(n)) }
+        }
+    }
+}
+
+// Glue `g` takes its capabilities out of `have`.
+fn supplied(cx: &mut Cx, t: &Trees, g: u32, have: &Buf<(Option<Name>, Cap)>) with Alloc, Panic {
+    let Unit { at, caps, .. } = cx.units[g];
+    for p in params(t, at), i in caps.. {
+        let want = cx.names.of(p.effect.as_bytes());
+        let serves = |c: &Cap| c.effect.is_some_and(|e| cx.effects[e].names.contains(&want));
+        let c = have.iter().find(|(_, c)| serves(c));
+        let Some((_, c)) = c else { continue };
+        if let Some(n) = c.node && c.waits != 0 { act(cx, Act::Hands(i, n)) }
+    }
+}
+
+// ---- the fixpoint, and the calls it decides ----
+
+// Gives each parameter what the ones it is handed on as pause at.
+fn settle(cx: &mut Cx) with Alloc, Panic {
+    let left: Buf<(u32, Name)> = Buf::new();
+    for n in 0..count(cx.nodes.len()) { for &op in &cx.nodes[n].found { left.push((n, op)) } };
+    while let Some((n, op)) = left.pop() {
+        for i in 0..cx.nodes[n].from.len() {
+            let to = cx.nodes[n].from[i];
+            let w = cx.nodes[to].waits;
+            if !cx.waits[w].contains(&op) || cx.nodes[to].found.contains(&op) { continue };
+            cx.nodes[to].found.push(op);
+            left.push((to, op))
+        }
+    }
+}
+
+// The calls to mark, by their items.
+fn decided(cx: &mut Cx, t: &Trees) -> Buf<Marked> with Alloc, Panic {
+    let all: Buf<(u32, u32)> = cx.boxed.clone();
+    let may: Buf<usize> = Buf::new();
+    for s in &cx.sites, i in 0usize.. {
+        let pauses = s.given.iter().any(
+            |&(n, w)| cx.nodes[n].found.iter().any(|op| cx.waits[w].contains(op)),
+        );
+        if pauses { may.push(i) }
+    };
+    if !may.is_empty() {
+        let of = cycles(cx, t);
+        for &i in &may {
+            let s = &cx.sites[i];
+            if of[s.unit] == of[s.callee] { all.push((s.unit, s.nth)) }
+        }
+    };
+    let out: Buf<Marked> = Buf::new();
+    let rows: HashMap<u32, usize> = HashMap::new();
+    for &(u, nth) in &all {
+        let i = match rows.get(&u) {
+            Some(&i) => i,
+            None => {
+                let i = out.len();
+                rows.insert(u, i);
+                out.push(Marked { at: cx.units[u].at, count: cx.calls[u], calls: Buf::new() });
+                i
+            },
+        };
+        out[i].calls.push(nth)
+    };
+    out
+}
+
+// The component each unit is in, of the calls outside tasks: a `destroy` runs the glue of any struct
+// that its item names, as those it names do in turn.
+fn cycles(cx: &mut Cx, t: &Trees) -> Buf<u32> with Alloc, Panic {
+    let units = count(cx.units.len());
+    spread(cx, t);
+    let edges: Buf<Edge> = Buf::new();
+    for r in &cx.ran { if !r.held { edges.push(Edge { from: r.from, to: r.to }) } };
+    // Two nodes for each item follow the units: what it names has glue, and has a consumer.
+    let first: Buf<u32> = Buf::new();
+    let nodes = units;
+    for tree in 0u32..3 {
+        first.push(nodes);
+        nodes += 2 * count(t.of(tree).items.len())
+    };
+    let node = |a: At| first[usize::from(a.tree)] + 2 * a.item;
+    // Where the edges of each struct are.
+    let ranges: HashMap<u32, (usize, usize)> = HashMap::new();
+    for tree in 0u32..3 {
+        for i in &t.of(tree).items, n in 0usize.. {
+            if i is Item::Canon(_) { continue };
+            let from = node(At { tree, item: count(n) });
+            let start = edges.len();
+            let of: Buf<Name> = Buf::new();
+            with Mentioned(&mut cx.names, &mut of) { names_of(i) };
+            for x in &of {
+                let Some(a) = place(cx, cx.decls.get(x).copied()) else { continue };
+                edges.push(Edge { from, to: node(a) });
+                edges.push(Edge { from: from + 1, to: node(a) + 1 })
+            };
+            let Item::Struct(s) = i else { continue };
+            ranges.insert(from, (start, edges.len()));
+            let own = cx.names.of(s.name.as_bytes());
+            if let Some(&Decl::Data(d)) = cx.decls.get(&own) && let Some(g) = cx.datas[d].glue {
+                edges.push(Edge { from, to: g })
+            };
+            if let Some(f) = &s.on_abort {
+                let f = cx.names.of(f.as_bytes());
+                if let Some(&Decl::Fn(f)) = cx.decls.get(&f) {
+                    edges.push(Edge { from: from + 1, to: f })
+                }
+            }
+        }
+    };
+    for u in 0..units {
+        let (at, e) = (cx.units[u].at, &cx.ends[u]);
+        let from = node(at);
+        // Glue is run for `self`: it ends what that is made of, and one like it only by naming it.
+        let within: Buf<u32> = Buf::new();
+        match ranges.get(&from) {
+            Some(&(a, b)) => for x in &edges[a..b] { if x.from == from { within.push(x.to) } },
+            None => within.push(from),
+        };
+        for &to in &within {
+            if e.free_glue { edges.push(Edge { from: u, to }) };
+            if e.free_consumers { edges.push(Edge { from: u, to: to + 1 }) }
+        }
+    };
+    components(usize::from(nodes), &edges[..])
+}
+
+// Where `d` is declared.
+fn place(cx: &Cx, d: Option<Decl>) -> Option<At> with Panic {
+    match d? {
+        Decl::Fn(u) | Decl::Extern(u) | Decl::Handler(u) => Some(cx.units[u].at),
+        Decl::Effect(e) => Some(cx.effects[e].at),
+        Decl::Data(d) | Decl::Variant(d, _) => Some(cx.datas[d].at),
+        Decl::Other => None,
+    }
+}
+
+// The names of the items that code names.
+handler Mentioned(names: &mut Names, out: &mut Buf<Name>) for Naming with Alloc, Panic {
+    fallible fn at(_line) {}
+    fallible fn item(n, _args) {
+        self.out.push(self.names.of(n.as_bytes()))
+    }
+    fallible fn installed(_n, _args) {}
+    fallible fn instance(_n, _args) {}
+    fallible fn bare(n) {
+        self.out.push(self.names.of(n.as_bytes()))
+    }
+    fallible fn cap(c) {
+        self.out.push(self.names.of(c.effect.as_bytes()))
+    }
+    fallible fn param(_n) {}
+    fallible fn value(n) {
+        self.out.push(self.names.of(n.as_bytes()))
+    }
+    fallible fn constant(n) {
+        self.out.push(self.names.of(n.as_bytes()))
+    }
+    fallible fn length(n) {
+        self.out.push(self.names.of(n.as_bytes()))
+    }
+    fallible fn term(n) {
+        self.out.push(self.names.of(n.as_bytes()))
+    }
+    fallible fn limit(_n) {}
+    fallible fn listed(_n) {}
+}
+
+// Notes of each unit whether it ends values of its type parameters' types for what calls it: the
+// caller, whose they are, ends them too.
+fn spread(cx: &mut Cx, t: &Trees) with Panic {
+    let grew = true;
+    while grew {
+        grew = false;
+        for i in 0..cx.ran.len() {
+            let r = cx.ran[i];
+            if !cx.ends[r.to].glue || !generic(cx, t, r.to) { continue };
+            let e = &mut cx.ends[r.from];
+            if !e.glue || (!r.held && !e.free_glue) {
+                e.glue = true;
+                if !r.held { e.free_glue = true };
+                grew = true
+            }
+        }
+    }
+}
+
+fn generic(cx: &Cx, t: &Trees, u: u32) -> Bool with Panic {
+    let i = t.at(cx.units[u].at);
+    (i is Item::Handler(_) && cx.ends[u].resumes)
+        || tparams(i).iter().any(|p| p.bound.sort is ast::ParamSort::Type)
+}
+
+// ---- the marks ----
+
+// Marks the calls of an item that `wanted` numbers, in the order that `expr` meets them.
+struct Marks {
+    nth: u32,
+    wanted: Buf<u32>,
+}
+
+impl Marks {
+    fn item(&mut self, i: &mut Item) {
+        match i {
+            Item::Fn(f) => self.block(&mut f.body),
+            Item::Extern(x) => if let Some(b) = &mut x.body { self.block(b) },
+            Item::Const(c) => self.block(&mut c.body),
+            Item::Struct(s) => if let Some(d) = &mut s.drop { self.block(&mut d.body) },
+            Item::Handler(h) => {
+                self.clauses(&mut h.clauses);
+                if let Some(b) = &mut h.finally { self.block(b) }
+            },
+            _ => (),
+        }
+    }
+
+    fn block(&mut self, b: &mut Block) {
+        for s in &mut b.stmts {
+            match s {
+                Stmt::Let(l) => self.expr(&mut l.init),
+                Stmt::Expr(e) => self.expr(e),
+            }
+        };
+        if let Some(e) = &mut b.tail { self.expr(&mut **e) }
+    }
+
+    fn clauses(&mut self, cs: &mut Buf<Clause>) {
+        for c in cs { self.block(&mut c.body) }
+    }
+
+    fn arms(&mut self, arms: &mut Buf<MatchArm>) {
+        for a in arms { self.expr(&mut a.body) }
+    }
+
+    fn guards(&mut self, ms: &mut Buf<Moved>) {
+        for m in ms { if let Some(Guard::Block(b)) = &mut m.guard { self.block(b) } }
+    }
+
+    fn exprs(&mut self, es: &mut Buf<Expr>) {
+        for e in es { self.expr(e) }
+    }
+
+    fn inits(&mut self, fs: &mut Buf<FieldInit>) {
+        for f in fs { self.expr(&mut f.value) }
+    }
+
+    fn expr(&mut self, e: &mut Expr) {
+        match e {
+            Expr::At(_, x)
+            | Expr::Field(x, _)
+            | Expr::ReflectField(x, _)
+            | Expr::Borrow(_, x)
+            | Expr::Deref(x, _)
+            | Expr::Event(x)
+            | Expr::Resume(_, x)
+            | Expr::Abort(x)
+            | Expr::Return(Some(x))
+            | Expr::Break(_, Some(x))
+            | Expr::Assign(x, _)
+            | Expr::Binary(_, x, _)
+            | Expr::Match(_, x, _) => self.expr(&mut **x),
+            Expr::StructLit(s) => self.inits(&mut s.fields),
+            Expr::New(n) => match &mut n.init {
+                NewInit::Struct(fs) => self.inits(fs),
+                NewInit::Variant(Some(es)) => self.exprs(es),
+                NewInit::Value(x) => self.expr(&mut **x),
+                NewInit::Variant(None) => (),
+            },
+            Expr::ArrayLit(es) => self.exprs(es),
+            Expr::Call(c) => {
+                if self.wanted.contains(&self.nth) { c.framed = true };
+                self.nth +%= 1;
+                self.exprs(&mut c.args)
+            },
+            Expr::Perform(p) => self.exprs(&mut p.args),
+            Expr::With(w) => {
+                self.exprs(&mut w.args);
+                self.block(&mut w.body)
+            },
+            Expr::WithCanon(w) => self.block(&mut w.body),
+            Expr::Activate(a) => self.block(&mut a.body),
+            Expr::If(i) => {
+                self.expr(&mut i.cond);
+                self.block(&mut i.then);
+                self.block(&mut i.otherwise)
+            },
+            Expr::Loop(l) => self.block(&mut l.body),
+            Expr::For(l) => {
+                self.expr(&mut *l.lo);
+                self.expr(&mut *l.hi);
+                self.block(&mut l.body)
+            },
+            Expr::Par(l) => {
+                self.expr(&mut l.n);
+                self.block(&mut l.body)
+            },
+            Expr::Block(b) | Expr::Shield(b) | Expr::Unsafe(b) => self.block(b),
+            Expr::Within(w) => self.block(&mut w.body),
+            Expr::OnAbort(o) => {
+                self.expr(&mut o.body);
+                if let Guard::Block(b) = &mut o.guard { self.block(b) }
+            },
+            Expr::Closure(c) => {
+                self.guards(&mut c.moves);
+                self.block(&mut c.body)
+            },
+            Expr::Dyn(d) => self.expr(&mut d.closure),
+            Expr::VariantMatch(v) | Expr::ReflectMatch(v) => {
+                self.expr(&mut *v.scrutinee);
+                self.expr(&mut *v.then);
+                if let Some(x) = &mut v.otherwise { self.expr(&mut **x) }
+            },
+            Expr::FieldLoop(l) => self.block(&mut l.body),
+            Expr::ReflectLit(l) => self.block(&mut l.value),
+            _ => (),
+        };
+        // The second part of a form that holds two in its own payload.
+        match e {
+            Expr::Assign(_, x) | Expr::Binary(_, _, x) => self.expr(&mut **x),
+            Expr::Match(_, _, arms) => self.arms(arms),
+            _ => (),
+        }
+    }
+}

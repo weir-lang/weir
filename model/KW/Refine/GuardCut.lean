@@ -68,7 +68,12 @@ theorem qs_runGuard {blk : Expr → Check.M Check.Info} (fr_blk : ∀ e, Fr (blk
     (h : QS (blk g.body) (cutSt s g o st) P) :
     QS (Check.runGuard blk g o st) s fun out s' =>
       ∃ i s1, P i s1 ∧ GuardTy i ∧ s' = restSt s s1 ∧ out = s1.flow := by
-  unfold Check.runGuard
+  unfold Check.runGuard Check.markRun
+  qs_bindc
+  split
+  · exact qs_err hm
+  apply qs_pure
+  intro _ _
   qs_bindc
   apply qs_get
   intro _ _
@@ -375,7 +380,8 @@ theorem qs_unwind_one {blk : Expr → Check.M Check.Info} (fr_blk : ∀ e, Fr (b
   qs_bindc
   qs_noopc
   intro _ _
-  simp only [hf, List.forIn_cons, List.forIn_nil, bind_assoc]
+  have h1 : decide (1 < [(g, i)].length) = false := rfl
+  simp only [hf, h1, Bool.or_false, List.forIn_cons, List.forIn_nil, bind_assoc]
   qs_bind0
   · fr_tac
   · intro _; fr_tac
