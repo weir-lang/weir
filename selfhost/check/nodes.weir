@@ -1695,9 +1695,30 @@ fn locks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with Alloc
         gives(cx, s, m.node, Node::Behind(l), line);
         let own = if let Node::State(i) = m.node { Some(Node::Inst(i)) } else { None };
         s.held.retain(|h| h.0 != Node::Behind(l) || h.1.ended.is_none() && Some(h.1.node) != own);
-        if is_outer(m.node) {
-            s.holds(Node::Behind(l), Origin { first: None, ty: ERROR, ..m });
+        if let Some(node) = outside(m.node) {
+            s.holds(Node::Behind(l), Origin { node, first: None, ty: ERROR, ..m });
         }
+    };
+    handled(cx, s, l, v, line)
+}
+
+// The storage outside the unit that a mutex in `n` leads to: one in the state itself, what lies behind the
+// fields.
+fn outside(n: Node) -> Option<Node> {
+    match n {
+        Node::Own => Some(Node::Fields),
+        n => if is_outer(n) { Some(n) } else { None },
+    }
+}
+
+// Past a handle, the payload `l` is lent holds the `&mut`s that the handle was made with.
+fn handled(cx: &Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with Alloc, Panic {
+    let Some(p) = origin::lent_place(&cx.here.trace, v) else { return };
+    if p.handle.is_none() || !origin::is_local(p.root) { return };
+    let of = s.of(Node::Local(p.root));
+    for &o in &of {
+        if !o.own || !o.exclusive || o.node is Node::Region(_) { continue };
+        s.holds(Node::Behind(l), Origin { line, ..o })
     }
 }
 

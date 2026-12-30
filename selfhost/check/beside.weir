@@ -2379,6 +2379,9 @@ impl Walk {
                 if of.iter().any(|x| x.own && x.node == o.node && !x.exclusive) { continue };
                 out.push(access(o.node, o.first, true, by))
             };
+            let fields: Buf<TyId> = Buf::new();
+            unnamed::made_of(cx, i, &mut fields);
+            self.locked(cx, Node::State(i), &fields, by, out);
             if let Some(ts) = self.f.fields_of(cx, cx.here.row, cap) {
                 for k in 0..cx.types.tys(ts).len() {
                     let t = cx.types.tys(ts)[k];
@@ -2429,6 +2432,7 @@ impl Walk {
                 out.push(access(o.node, o.first, true, Doing::Ends))
             }
         };
+        self.locked(cx, Node::Local(l), &Buf::from_slice(&[t]), Doing::Ends, out);
         for &r in &handled(cx, t) { out.push(stores(r)) };
         // Behind the unit's own type parameters, its callers have it.
         for &w in &unnamed::writable(cx, &[t]) { if w is Storage::Past(_) { out.push(puts(w)) } }
@@ -2497,6 +2501,18 @@ impl Walk {
             self.s.of(Node::Val(v))
         };
         self.led(cx, to, true, cx.here.trace.val(v).1, out)
+    }
+
+    // Adds a write of all that the payloads lead to of the mutexes that `n`, of values of types `ts`, does:
+    // code that has it may lock them.
+    fn locked(&self, cx: &mut Cx, n: Node, ts: &Buf<TyId>, by: Doing, out: &mut Buf<Access>) with
+        Alloc,
+        Panic,
+    {
+        if !ts.iter().any(|t| handing::holds_locked(cx, *t)) { return };
+        for &o in &self.s.reach(cx, n) {
+            if leads(o) { out.push(access(o.node, o.first, true, by)) }
+        }
     }
 
     // Adds, at `at`, a write of all that the `&mut`s `to` lead to, one after another: of the storage they
