@@ -47,10 +47,10 @@ use string::{Fmt, put_str};
 /// A double-ended queue over a growable ring buffer, in region `r`.
 ///
 /// Elements are indexed from the front (`0` is [`Deque::front`]). Pushing at either end is
-/// amortised O(1): full storage doubles (4 slots at first, always a power of two), in place
-/// where the allocator can, and at most one of the two runs of elements moves. It owns its elements: dropping it destroys
-/// them, front to back, and frees the storage; one of linear elements is itself linear, filled
-/// by [`Deque::try_push_back`] and consumed by [`Deque::drain`].
+/// amortised O(1): full storage doubles (4 slots at first, always a power of two), in place where
+/// the allocator can, and at most one of the two runs of elements moves. It owns its elements:
+/// dropping it destroys them, front to back, and frees the storage; one of linear elements is
+/// itself linear, filled by [`Deque::try_push_back`] and consumed by [`Deque::drain`].
 pub struct Deque<T: linear>: destruct unsafe portable(T) {
     data: Ptr<T>,
     cap: usize,
@@ -73,12 +73,14 @@ fn least(a: usize, b: usize) -> usize {
     if a < b { a } else { b }
 }
 
-// The slots a ring of `n` elements has: the least power of two that is no less, and none for
-// none. A number past the last power of two is itself, which no allocator grants.
+// The slots a ring of `n` elements has: the least power of two that is no less, and none for none.
+// For a number past the greatest power of two it is that one: no allocator grants so many slots of
+// any size, and of none, which it does grant, no program counts so many elements in.
 fn slots(n: usize) -> usize {
     if n < 2 { return n };
-    let spare = (n -% 1).wrap::<u64>().leading_zeros();
-    if spare == 0 { n } else { (1u64 << ((0 -% spare) & 63)).wrap::<usize>() }
+    let most = usize::MAX / 2 +% 1;
+    if most < n { return most };
+    (1u64 << ((0 -% (n -% 1).wrap::<u64>().leading_zeros()) & 63)).wrap::<usize>()
 }
 
 impl<T: linear> Deque<T> {
@@ -204,8 +206,10 @@ impl<T: linear> Deque<T> {
     }
 
     /// Puts `x` at the back where there is a free slot, or hands it back as `Err(x)` when the
-    /// storage is full; it never allocates. After [`Deque::reserve`] it is how a deque of linear
-    /// elements is filled, and on its own how one is kept to the size it was made with.
+    /// storage is full, at [`Deque::capacity`] elements; it never allocates. After
+    /// [`Deque::reserve`] it is how a deque of linear elements is filled. It keeps a deque to a
+    /// bound only where that is a power of two, as every capacity is one: `with_capacity(5)` makes
+    /// 8 slots. For any other bound test `d.len()`.
     ///
     /// The last four of a stream, in storage for four:
     ///
@@ -428,7 +432,8 @@ impl<T: linear, r> Deque<T> in r {
     }
 
     /// Grows the storage to hold at least `extra` more elements (to a power of two, so at least
-    /// twice the old one). A failing allocation leaves the deque as it was, so it serves linear elements too.
+    /// twice the old one). A failing allocation leaves the deque as it was, so it serves linear
+    /// elements too.
     pub fn reserve(&mut self, extra: usize) with Alloc in r {
         let need = self.len.saturating_add(extra);
         let old = self.cap;
@@ -871,7 +876,8 @@ impl<T: drops {Alloc}> Default for Deque<T> {
     }
 }
 
-/// The elements cloned in order into a fresh deque with room for them alone, in `self`'s region.
+/// The elements cloned in order into a fresh deque in `self`'s region, whose capacity is the least
+/// power of two that holds them.
 impl<T: Clone> Clone for Deque<T> {
     fn clone(&self) -> Deque<T> with Alloc {
         let out = Deque::with_capacity(self.len);

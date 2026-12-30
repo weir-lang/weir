@@ -68,7 +68,7 @@ use buf::{Buf, BufIter};
 use clone::{Clone};
 use cmp::{Eq, Hash, Hasher, KeyView};
 use debug::{Debug};
-use iter::{ExactSizeIterator, Iterator};
+use iter::{ExactSizeIterator, Iterator, RangeInclusive};
 use map::{HashMap, MapKeys};
 use option::{};
 use scan::{bits};
@@ -220,6 +220,12 @@ impl<I: Id, T> Table<I, T> {
     /// The row `i` names, to change in place, or `None`.
     pub fn get_mut(&mut self, i: I) -> Option<&{self} mut T> {
         self.rows[..].get_mut(i.index())
+    }
+
+    /// The rows `i` and `j` name, in that order, to change one by what the other holds, or both;
+    /// `None` when they are one row or either names none. Keep the pair whole, `p.0` and `p.1`.
+    pub fn get_pair_mut(&mut self, i: I, j: I) -> Option<(&{self} mut T, &mut T)> {
+        self.rows[..].get_pair_mut(i.index(), j.index())
     }
 
     /// The id the next [`Table::push`] answers, for a row that names itself or one made before
@@ -504,12 +510,11 @@ fn bit(k: usize) -> u64 {
     1u64 << s
 }
 
-// The bits of the `w`th word that stand for the numbers `lo..hi`.
+// The bits of the `w`th word that stand for the numbers `lo..=hi`.
 fn span(w: usize, lo: usize, hi: usize) -> u64 {
-    let at = w *% 64;
-    if hi <= lo || hi <= at || at +| 64 <= lo { return 0 };
-    let from = if at < lo { !0u64 << ((lo -% at).wrap::<u32>() & 63) } else { !0 };
-    let to = if hi -% at < 64 { !(!0u64 << ((hi -% at).wrap::<u32>() & 63)) } else { !0 };
+    if hi < lo || hi / 64 < w || w < lo / 64 { return 0 };
+    let from = if w == lo / 64 { !0u64 << (lo.wrap::<u32>() & 63) } else { !0 };
+    let to = if w == hi / 64 { !0u64 >> (63 -% (hi.wrap::<u32>() & 63) & 63) } else { !0 };
     from & to
 }
 
@@ -542,15 +547,6 @@ impl<I> BitSet<I> {
         true
     }
 
-    /// How many members it has that `o` has too, with no set made of them.
-    pub fn intersection_len(&self, o: &BitSet<I>) -> usize {
-        let n = (self.first & o.first).count_ones().wrap::<usize>();
-        for i in 0..self.rest.len() {
-            if i < o.rest.len() { n +%= (self.rest[i] & o.rest[i]).count_ones().wrap::<usize>() }
-        };
-        n
-    }
-
     /// Keeps the members that `o` has too.
     pub fn intersect_with(&mut self, o: &BitSet<I>) {
         self.first &= o.first;
@@ -565,16 +561,6 @@ impl<I> BitSet<I> {
     pub fn difference_with(&mut self, o: &BitSet<I>) {
         self.first &= !o.first;
         for i in 0..self.rest.len() { if i < o.rest.len() { self.rest[i] &= !o.rest[i] } }
-        self.trim()
-    }
-
-    /// Takes out the members numbered `lo` up to `hi`, `hi` not among them, 64 a step.
-    pub fn remove_range(&mut self, lo: usize, hi: usize) {
-        self.first &= !span(0, lo, hi);
-        for w in lo / 64..self.rest.len() +% 1 {
-            if hi <= w *% 64 { break };
-            if 0 < w && w - 1 < self.rest.len() { self.rest[w - 1] &= !span(w, lo, hi) }
-        };
         self.trim()
     }
 
@@ -613,49 +599,6 @@ impl<I: Id> BitSet<I> {
         self.rest[w] ^= bit(k);
         self.trim();
         true
-    }
-
-    /// The greatest member, or `None`. O(1).
-    pub fn last(&self) -> Option<I> {
-        let (w, bits) = match self.rest.last() {
-            Some(&bits) => (self.rest.len(), bits),
-            None => (0, self.first),
-        };
-        if bits == 0 { return None };
-        I::of(w *% 64 +% 63 -% bits.leading_zeros().wrap::<usize>())
-    }
-
-    /// The least member that is `i` or after it, or `None`: to go on from a place, or to go over
-    /// a set that changes meanwhile, where [`BitSet::iter`] would hold it.
-    pub fn next_member(&self, i: I) -> Option<I> {
-        let k = i.index();
-        let mask = !0u64 << (k.wrap::<u32>() & 63);
-        for w in k / 64..self.rest.len() +% 1 {
-            let bits = self.word(w) & mask;
-            if bits != 0 { return I::of(w *% 64 +% bits.trailing_zeros().wrap::<usize>()) };
-            mask = !0
-        };
-        None
-    }
-
-    /// The least id that is `i` or after it and no member: the next free number of those given
-    /// out. `None` where `I` has no more.
-    pub fn next_absent(&self, i: I) -> Option<I> {
-        let k = i.index();
-        let mask = !0u64 << (k.wrap::<u32>() & 63);
-        for w in k / 64..self.rest.len() +% 1 {
-            let bits = !self.word(w) & mask;
-            if bits != 0 { return I::of(w *% 64 +% bits.trailing_zeros().wrap::<usize>()) };
-            mask = !0
-        };
-        let past = (self.rest.len() +% 1) *% 64;
-        I::of(if k < past { past } else { k })
-    }
-
-    // The bits of the members from `64 * w` on, none past the last word.
-    fn word(&self, w: usize) -> u64 {
-        if w == 0 { return self.first };
-        if w - 1 < self.rest.len() { self.rest[w - 1] } else { 0 }
     }
 
     /// The members, least first.
@@ -711,29 +654,33 @@ impl<I: Id, r> BitSet<I> in r {
         };
         grew != 0
     }
+}
 
-    /// Keeps the members that one of the two sets has and the other has not (Rust's `^`).
-    pub fn symmetric_difference_with(&mut self, o: &BitSet<I>) with Alloc in r {
-        let old = self.rest.len();
-        if old < o.rest.len() { self.rest.reserve(o.rest.len() - old) };
-        self.first ^= o.first;
-        for i in 0..old {
-            if i < self.rest.len() && i < o.rest.len() { self.rest[i] ^= o.rest[i] }
-        };
-        if old < o.rest.len() { self.rest.extend_from_slice(&o.rest[old..]) };
-        self.trim()
-    }
-
-    /// Adds the ids numbered `lo` up to `hi`, `hi` not among them, 64 a step.
-    pub fn insert_range(&mut self, lo: usize, hi: usize) with Alloc in r {
-        if hi <= lo { return };
-        let last = (hi - 1) / 64;
-        let old = self.rest.len();
-        if old < last { self.rest.resize_with(last, || 0) };
+impl<I: Id + copy + forget, r> BitSet<I> in r {
+    /// Adds every id from the range's start to its end, both among them, 64 a step:
+    /// `s.insert_range(b'a'..=b'z')`. A range whose end is before its start adds none. As the ends
+    /// are ids, there is none to add that `I` cannot name.
+    pub fn insert_range(&mut self, ids: RangeInclusive<I>) with Alloc in r {
+        let (lo, hi) = (ids.start.index(), ids.end.index());
+        if hi < lo { return };
+        let last = hi / 64;
+        if self.rest.len() < last { self.rest.resize_with(last, || 0) };
         self.first |= span(0, lo, hi);
         for w in lo / 64..last +% 1 {
             if 0 < w && w - 1 < self.rest.len() { self.rest[w - 1] |= span(w, lo, hi) }
         }
+    }
+
+    /// Takes out every id from the range's start to its end, both among them, 64 a step. A range
+    /// whose end is before its start takes out none.
+    pub fn remove_range(&mut self, ids: RangeInclusive<I>) {
+        let (lo, hi) = (ids.start.index(), ids.end.index());
+        self.first &= !span(0, lo, hi);
+        for w in lo / 64..self.rest.len() +% 1 {
+            if hi / 64 < w { break };
+            if 0 < w && w - 1 < self.rest.len() { self.rest[w - 1] &= !span(w, lo, hi) }
+        };
+        self.trim()
     }
 }
 
