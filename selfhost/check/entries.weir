@@ -8,7 +8,7 @@ use std::buf::{Buf};
 use std::set::{HashSet};
 use std::string::{Display, Fmt, String, ToBuf, append_fmt, joined, put_str};
 use ast;
-use ast::{BoundAttr, BoundOptIn, CapParam, FnDecl, GroundAtom, Program};
+use ast::{BoundAttr, BoundOptIn, CapParam, FnDecl, GroundAtom, Mutability, Program};
 use check::backings::{solved};
 use check::meets;
 use check::meets::{Whose};
@@ -1312,10 +1312,10 @@ fn param_name(cx: &Cx, n: Name) -> &{cx} [u8] with Panic {
     if n == b"__self" { b"self" } else { n }
 }
 
-// What it writes through each `&mut` parameter.
-fn footprint(cx: &Cx, g: FnId, by: &Done, out: &mut Buf<u8>) with Alloc, Panic {
-    let ps = rows(&cx.prog.params, cx.prog.fun(g).params);
-    for p in ps, i in 0u32.. {
+// What it writes through each `&mut` parameter, and under the lock of a mutex that one leads to.
+fn footprint(cx: &mut Cx, g: FnId, by: &Done, out: &mut Buf<u8>) with Alloc, Panic {
+    let ps = Buf::from_slice(rows(&cx.prog.params, cx.prog.fun(g).params));
+    for &p in &ps, i in 0u32.. {
         let shape = by.shapes.contains(&i);
         let texts: Buf<String> = Buf::new();
         // A shape that changes behind it alone is said of everything.
@@ -1340,7 +1340,12 @@ fn footprint(cx: &Cx, g: FnId, by: &Done, out: &mut Buf<u8>) with Alloc, Panic {
             };
             texts.push(t)
         };
-        if none && !shape { continue };
+        if none
+            && !shape
+            && !(cx.ty(p.ty) is Ty::Borrow(Mutability::Shared, _) && feet::locks(cx, g, i))
+        {
+            continue
+        };
         append_fmt(out, f"writes through {param_name(cx, p.name)}: ");
         if all || none {
             out.extend_from_str("everything")
