@@ -1,0 +1,199 @@
+// `Deque` against a plain `Buf` of the same numbers under random operations from a fixed-seed
+// generator, each one that may allocate under an allocator that refuses at once (`FailAfter(0)`)
+// and grows no block in place, or after one block, half the time. One that is refused must leave
+// the deque as it was, its capacity too, and has dropped the element it was given. The elements
+// are texts, which own memory, so the monitors see one lost or freed twice. The value is how many
+// operations were refused.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::iter::{Iterator};
+use std::string::{String};
+use std::test::{assert, assert_eq, expect_panic};
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    // A draw below `n` (`n > 0`).
+    fn below(&mut self, n: usize) -> usize with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33).wrap::<usize>() % n
+    }
+
+    fn quota(&mut self) -> usize with Panic {
+        match self.below(4) {
+            0 | 1 => 0,
+            2 => 1,
+            _ => 1000,
+        }
+    }
+}
+
+fn text(n: usize) -> String with Alloc {
+    let s = String::new();
+    s.push(char::from(b'0' +% (n / 10).wrap::<u8>()));
+    s.push(char::from(b'0' +% (n % 10).wrap::<u8>()));
+    s
+}
+
+fn is_model(d: &Deque<String>, model: &Buf<usize>) with Alloc, Panic {
+    assert_eq(d.len(), model.len());
+    for x in d.iter(), i in 0.. { assert(*x == text(model[i]), "another element") }
+}
+
+// `steps` operations on a deque of at most about 12.
+fn run(g: &mut Lcg, steps: usize) -> usize with Alloc, Panic {
+    let refused = 0;
+    let d: Deque<String> = Deque::new();
+    let model: Buf<usize> = Buf::new();
+    for step in 0..steps {
+        let n = d.len();
+        let was = d.capacity();
+        let quota = g.quota();
+        let done = match g.below(if n < 10 { 14 } else { 10 }) {
+            0 | 1 => {
+                assert_eq(d.pop_front().is_some(), !model.is_empty());
+                if !model.is_empty() {
+                    model.remove(0);
+                };
+                true
+            },
+            2 => {
+                assert_eq(d.pop_back(), model.pop().map(text));
+                true
+            },
+            3 => {
+                let at = g.below(n + 1);
+                let tail = with FailAfter(quota) { Some(d.split_off_checked(at)) };
+                if let Some(tail) = tail {
+                    is_model(&tail, &model.split_off_checked(at));
+                    true
+                } else {
+                    false
+                }
+            },
+            4 => {
+                let (lo, hi) = (g.below(n + 1), g.below(n + 1));
+                if lo <= hi {
+                    d.remove_range_checked(lo, hi);
+                    for _ in lo..hi {
+                        model.remove(lo);
+                    }
+                };
+                true
+            },
+            5 => {
+                let keep = g.below(3);
+                d.retain(|x| x.as_bytes()[1] % 3 != keep.wrap::<u8>());
+                model.retain(|m| (*m % 10).wrap::<u8>() % 3 != keep.wrap::<u8>());
+                true
+            },
+            6 => (with FailAfter(quota) {
+                d.shrink_to_fit();
+                Some(())
+            }).is_some(),
+            7 => (with FailAfter(quota) {
+                d.reserve(5);
+                Some(())
+            }).is_some(),
+            8 => {
+                let x = text(step);
+                match if step % 2 == 0 { d.try_push_back(x) } else { d.try_push_front(x) } {
+                    Ok(_) => {
+                        assert(n < was, "there was room");
+                        model.insert(if step % 2 == 0 { n } else { 0 }, step)
+                    },
+                    Err(x) => {
+                        assert_eq(n, was);
+                        assert(x == text(step), "another one handed back")
+                    },
+                };
+                true
+            },
+            9 => {
+                let more: Deque<String> = Deque::new();
+                for k in 0..g.below(4) { more.push_front(text(k)) };
+                let k = more.len();
+                let done = (with FailAfter(quota) {
+                    d.append(&mut more);
+                    Some(())
+                }).is_some();
+                assert_eq(more.len(), if done { 0 } else { k });
+                if done { for i in 0..k { model.push(k - 1 - i) } };
+                done
+            },
+            10 => {
+                let x = text(step);
+                let done = (with FailAfter(quota) {
+                    d.push_front(x);
+                    Some(())
+                }).is_some();
+                if done { model.insert(0, step) };
+                done
+            },
+            11 => {
+                let (x, at) = (text(step), g.below(n + 1));
+                let done = with FailAfter(quota) {
+                    d.insert_checked(at, x);
+                    Some(())
+                };
+                if done.is_some() { model.insert(at, step) };
+                done.is_some()
+            },
+            _ => {
+                let x = text(step);
+                let done = (with FailAfter(quota) {
+                    d.push_back(x);
+                    Some(())
+                }).is_some();
+                if done { model.push(step) };
+                done
+            },
+        };
+        if !done {
+            refused += 1;
+            assert_eq(d.capacity(), was)
+        };
+        is_model(&d, &model)
+    };
+    assert(d.clone() == d, "a clone differs");
+    refused
+}
+
+fn main() -> usize with Alloc, Panic {
+    let g = Lcg { s: 5 };
+    let refused = 0;
+    for _ in 0..4 { refused += run(&mut g, 60) };
+    refused
+}
+
+#[test]
+fn more_seeds() with Alloc, Panic {
+    for s in 1..5 {
+        run(&mut Lcg { s }, 60);
+    }
+}
+
+// What a checked form refuses changes nothing.
+#[test]
+fn past_the_end() with Alloc, Panic {
+    let d: Deque<String> = Deque::from_iter([4, 5, 6].iter().map(|n| text(*n)));
+    expect_panic(|| d.insert_checked(4, text(9)));
+    expect_panic(|| {
+        d.split_off_checked(4);
+    });
+    expect_panic(|| d.remove_range_checked(1, 4));
+    expect_panic(|| d.remove_range_checked(2, 1));
+    expect_panic(|| d.range_checked(0, 4).count());
+    expect_panic(|| d.swap_checked(3, 0));
+    expect_panic(|| d.swap_checked(0, 3));
+    expect_panic(|| d.rotate_left_checked(4));
+    expect_panic(|| d.rotate_right_checked(4));
+    assert(d.remove(3).is_none() && d.get(3).is_none(), "an answer, not a panic");
+    is_model(&d, &Buf::from_slice(&[4, 5, 6]))
+}
+
+//> outcome: value 30
+//> trace:

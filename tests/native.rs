@@ -1245,9 +1245,9 @@ fn iterator_differential() {
 }
 
 /// Mutable iteration (research/lending-iteration.md): `iter_mut()`'s lending cursor over a
-/// `Buf`, a slice and an array, the counted `for x in &d` / `&mut d` over an indexable `Deque`
-/// with its `for_each_mut`, and the `Deque` and `HashMap` cursors with `for (k, v) in &mut m`
-/// match the interpreter at both opt levels.
+/// `Buf`, a slice and an array, the counted `for x in &d` / `&mut d` over an indexable `Deque`,
+/// and the `Deque` and `HashMap` cursors with `for (k, v) in &mut m` match the interpreter at
+/// both opt levels.
 #[test]
 fn iter_mut_differential() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface/accept");
