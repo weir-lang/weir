@@ -62,7 +62,8 @@
 //!
 //! An id is a number and carries no proof: a table cannot know that an id it is handed is one of
 //! its own, and not another table's of the same type or one from before a [`Table::truncate`]. So
-//! what reads a row by an id asks for `Panic`, as `v[i]` does.
+//! [`Table::at`] asks for `Panic`, as `v[i]` does; [`Table::get`] answers an `Option`, for an id
+//! that came from outside, out of a file or a request.
 use buf::{Buf, BufIter};
 use clone::{Clone};
 use cmp::{Eq, Hash, Hasher, KeyView};
@@ -71,7 +72,7 @@ use iter::{Iterator};
 use map::{HashMap, MapKeys};
 use option::{};
 use scan::{bits};
-use slice::{};
+use slice::{IterMut};
 use string::{Fmt, put_str};
 
 /// A type whose values are numbered from 0: an integer, or a type over one that names the rows of
@@ -183,6 +184,11 @@ impl<I, T> Table<I, T> {
         self.rows.iter()
     }
 
+    /// A cursor over the rows, each to change in place, in the order of their ids.
+    pub fn iter_mut(&mut self) -> IterMut<T> {
+        self.rows[..].iter_mut()
+    }
+
     /// The rows as a slice, where a range of them is wanted.
     pub fn as_slice(&self) -> &[T] {
         &self.rows[..]
@@ -204,6 +210,16 @@ impl<I: Id, T> Table<I, T> {
     /// The row `i` names, to change in place, or a `panic` when there is none.
     pub fn at_mut(&mut self, i: I) -> &{self} mut T with Panic {panic: raise} {
         &mut self.rows[i.index()]
+    }
+
+    /// The row `i` names, or `None`: for an id read from outside, which may be anything.
+    pub fn get(&self, i: I) -> Option<&{self} T> {
+        self.rows[..].get(i.index())
+    }
+
+    /// The row `i` names, to change in place, or `None`.
+    pub fn get_mut(&mut self, i: I) -> Option<&{self} mut T> {
+        self.rows[..].get_mut(i.index())
     }
 
     /// The id the next [`Table::push`] answers, for a row that names itself or one made before
@@ -228,6 +244,17 @@ impl<I: Id, T: drops {Alloc}, r> Table<I, T> in r {
     /// An empty table; it allocates nothing until the first [`Table::push`].
     pub fn new() -> Table<I, T> in r with Alloc in r {
         Table { rows: Buf::new() }
+    }
+
+    /// An empty table with room for `n` rows, allocated now.
+    pub fn with_capacity(n: usize) -> Table<I, T> in r with Alloc in r {
+        Table { rows: Buf::with_capacity(n) }
+    }
+
+    /// Makes room for `n` rows more, so that many [`Table::push`]es allocate nothing. Refused the
+    /// memory, the table is as it was.
+    pub fn reserve(&mut self, n: usize) with Alloc in r {
+        self.rows.reserve(n)
     }
 
     /// Adds `x` and answers its id. A `panic` when `I` has no more: at 2^32 rows for one over a
@@ -295,6 +322,20 @@ impl<I: Id> Iterator for Ids<I> {
 /// a [`Table`]'s are. It takes room for every id up to the greatest it has held.
 pub struct IdMap<I, V> {
     at: Buf<Option<V>>,
+    // How many of them are `Some`.
+    held: usize,
+}
+
+impl<I, V> IdMap<I, V> {
+    /// How many ids map to something. O(1).
+    pub fn len(&self) -> usize {
+        self.held
+    }
+
+    /// `true` when no id maps to anything. O(1).
+    pub fn is_empty(&self) -> Bool {
+        self.held == 0
+    }
 }
 
 impl<I: Id, V> IdMap<I, V> {
@@ -318,7 +359,10 @@ impl<I: Id, V> IdMap<I, V> {
     /// Takes out what `i` maps to, or answers `None`.
     pub fn remove(&mut self, i: I) -> Option<V> {
         let k = i.index();
-        if k < self.at.len() { replace(&mut self.at[k], None) } else { None }
+        if self.at.len() <= k { return None };
+        let v = replace(&mut self.at[k], None);
+        if v.is_some() { self.held -%= 1 };
+        v
     }
 
     /// Each id that maps to something, with it, in the order of the ids. O(the greatest id).
@@ -330,7 +374,7 @@ impl<I: Id, V> IdMap<I, V> {
 impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
     /// An empty map; it allocates nothing until the first [`IdMap::insert`].
     pub fn new() -> IdMap<I, V> in r with Alloc in r {
-        IdMap { at: Buf::new() }
+        IdMap { at: Buf::new(), held: 0 }
     }
 
     /// Maps `i` to `v` and answers what it mapped to before, or `None`. Amortised O(1), and O(n)
@@ -341,9 +385,12 @@ impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
             self.at.reserve((k - self.at.len()).saturating_add(1)) on_abort { destroy v };
             for _ in self.at.len()..k { self.at.push(None) };
             self.at.push(Some(v));
+            self.held +%= 1;
             return None
         };
-        replace(&mut self.at[k], Some(v))
+        let old = replace(&mut self.at[k], Some(v));
+        if old.is_none() { self.held +%= 1 };
+        old
     }
 }
 
@@ -352,14 +399,32 @@ impl<I, V: copy + owned, r> IdMap<I, V> in r {
     /// room for.
     pub fn copy_from(&mut self, o: &IdMap<I, V>) with Alloc in r {
         self.at.clear();
-        self.at.extend_from_slice(&o.at)
+        self.held = 0;
+        self.at.extend_from_slice(&o.at);
+        self.held = o.held
     }
 }
 
 impl<I, V: drops {Free}, r> IdMap<I, V> in r {
     /// Destroys every value and keeps the memory.
     pub fn clear(&mut self) with Free in r {
-        self.at.clear()
+        self.at.clear();
+        self.held = 0
+    }
+}
+
+impl<I: Id, V: drops {Free}, r> IdMap<I, V> in r {
+    /// Keeps the ids `keep` accepts with what they map to, and destroys the other values, in the
+    /// order of the ids. O(the greatest id).
+    pub fn retain(&mut self, keep: fn(I, &V) -> Bool) with Free in r {
+        for k in 0..self.at.len() {
+            if k >= self.at.len() { return };
+            let Some(v) = &self.at[k] else { continue };
+            let Some(i) = I::of(k) else { return };
+            if keep(i, v) { continue };
+            self.held -%= 1;
+            self.at[k] = None
+        }
     }
 }
 
@@ -427,6 +492,15 @@ fn bit(k: usize) -> u64 {
     1u64 << s
 }
 
+// The bits of the `w`th word that stand for the numbers `lo..hi`.
+fn span(w: usize, lo: usize, hi: usize) -> u64 {
+    let at = w *% 64;
+    if hi <= lo || hi <= at || at +| 64 <= lo { return 0 };
+    let from = if at < lo { !0u64 << ((lo -% at).wrap::<u32>() & 63) } else { !0 };
+    let to = if hi -% at < 64 { !(!0u64 << ((hi -% at).wrap::<u32>() & 63)) } else { !0 };
+    from & to
+}
+
 impl<I> BitSet<I> {
     /// `true` when it has no members. O(1).
     pub fn is_empty(&self) -> Bool {
@@ -447,6 +521,24 @@ impl<I> BitSet<I> {
         true
     }
 
+    /// Whether no member of this set is one of `o`. It stops at the first word they share.
+    pub fn is_disjoint(&self, o: &BitSet<I>) -> Bool {
+        if self.first & o.first != 0 { return false };
+        for i in 0..self.rest.len() {
+            if i < o.rest.len() && self.rest[i] & o.rest[i] != 0 { return false }
+        };
+        true
+    }
+
+    /// How many members it has that `o` has too, with no set made of them.
+    pub fn intersection_len(&self, o: &BitSet<I>) -> usize {
+        let n = (self.first & o.first).count_ones().wrap::<usize>();
+        for i in 0..self.rest.len() {
+            if i < o.rest.len() { n +%= (self.rest[i] & o.rest[i]).count_ones().wrap::<usize>() }
+        };
+        n
+    }
+
     /// Keeps the members that `o` has too.
     pub fn intersect_with(&mut self, o: &BitSet<I>) {
         self.first &= o.first;
@@ -461,6 +553,16 @@ impl<I> BitSet<I> {
     pub fn difference_with(&mut self, o: &BitSet<I>) {
         self.first &= !o.first;
         for i in 0..self.rest.len() { if i < o.rest.len() { self.rest[i] &= !o.rest[i] } }
+        self.trim()
+    }
+
+    /// Takes out the members numbered `lo` up to `hi`, `hi` not among them, 64 a step.
+    pub fn remove_range(&mut self, lo: usize, hi: usize) {
+        self.first &= !span(0, lo, hi);
+        for w in lo / 64..self.rest.len() +% 1 {
+            if hi <= w *% 64 { break };
+            if 0 < w && w - 1 < self.rest.len() { self.rest[w - 1] &= !span(w, lo, hi) }
+        };
         self.trim()
     }
 
@@ -499,6 +601,49 @@ impl<I: Id> BitSet<I> {
         self.rest[w] ^= bit(k);
         self.trim();
         true
+    }
+
+    /// The greatest member, or `None`. O(1).
+    pub fn last(&self) -> Option<I> {
+        let (w, bits) = match self.rest.last() {
+            Some(&bits) => (self.rest.len(), bits),
+            None => (0, self.first),
+        };
+        if bits == 0 { return None };
+        I::of(w *% 64 +% 63 -% bits.leading_zeros().wrap::<usize>())
+    }
+
+    /// The least member that is `i` or after it, or `None`: to go on from a place, or to go over
+    /// a set that changes meanwhile, where [`BitSet::iter`] would hold it.
+    pub fn next_member(&self, i: I) -> Option<I> {
+        let k = i.index();
+        let mask = !0u64 << (k.wrap::<u32>() & 63);
+        for w in k / 64..self.rest.len() +% 1 {
+            let bits = self.word(w) & mask;
+            if bits != 0 { return I::of(w *% 64 +% bits.trailing_zeros().wrap::<usize>()) };
+            mask = !0
+        };
+        None
+    }
+
+    /// The least id that is `i` or after it and no member: the next free number of those given
+    /// out. `None` where `I` has no more.
+    pub fn next_absent(&self, i: I) -> Option<I> {
+        let k = i.index();
+        let mask = !0u64 << (k.wrap::<u32>() & 63);
+        for w in k / 64..self.rest.len() +% 1 {
+            let bits = !self.word(w) & mask;
+            if bits != 0 { return I::of(w *% 64 +% bits.trailing_zeros().wrap::<usize>()) };
+            mask = !0
+        };
+        let past = (self.rest.len() +% 1) *% 64;
+        I::of(if k < past { past } else { k })
+    }
+
+    // The bits of the members from `64 * w` on, none past the last word.
+    fn word(&self, w: usize) -> u64 {
+        if w == 0 { return self.first };
+        if w - 1 < self.rest.len() { self.rest[w - 1] } else { 0 }
     }
 
     /// The members, least first.
@@ -553,6 +698,30 @@ impl<I: Id, r> BitSet<I> in r {
             return true
         };
         grew != 0
+    }
+
+    /// Keeps the members that one of the two sets has and the other has not (Rust's `^`).
+    pub fn symmetric_difference_with(&mut self, o: &BitSet<I>) with Alloc in r {
+        let old = self.rest.len();
+        if old < o.rest.len() { self.rest.reserve(o.rest.len() - old) };
+        self.first ^= o.first;
+        for i in 0..old {
+            if i < self.rest.len() && i < o.rest.len() { self.rest[i] ^= o.rest[i] }
+        };
+        if old < o.rest.len() { self.rest.extend_from_slice(&o.rest[old..]) };
+        self.trim()
+    }
+
+    /// Adds the ids numbered `lo` up to `hi`, `hi` not among them, 64 a step.
+    pub fn insert_range(&mut self, lo: usize, hi: usize) with Alloc in r {
+        if hi <= lo { return };
+        let last = (hi - 1) / 64;
+        let old = self.rest.len();
+        if old < last { self.rest.resize_with(last, || 0) };
+        self.first |= span(0, lo, hi);
+        for w in lo / 64..last +% 1 {
+            if 0 < w && w - 1 < self.rest.len() { self.rest[w - 1] |= span(w, lo, hi) }
+        }
     }
 }
 
@@ -636,6 +805,11 @@ impl<I: Id + copy, T: Hash + Eq + drops {Alloc}, r> Interner<I, T> in r {
     /// secrets, as [`HashMap::new`]'s.
     pub fn new() -> Interner<I, T> in r with Alloc in r {
         Interner { ids: HashMap::new() }
+    }
+
+    /// One with room for `n` values, allocated now.
+    pub fn with_capacity(n: usize) -> Interner<I, T> in r with Alloc in r {
+        Interner { ids: HashMap::with_capacity(n) }
     }
 
     /// The id of `v`: the one its equal was given, and `v` is destroyed, else the next. One hash
@@ -782,7 +956,7 @@ impl<I, T: Clone> Clone for Table<I, T> {
 
 impl<I, V: Clone> Clone for IdMap<I, V> {
     fn clone(&self) -> IdMap<I, V> with Alloc {
-        IdMap { at: self.at.clone() }
+        IdMap { at: self.at.clone(), held: self.held }
     }
 }
 

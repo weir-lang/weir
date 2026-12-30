@@ -1,10 +1,13 @@
 //! Base64 (RFC 4648): bytes to text of 64 letters and back, in the standard alphabet with `=`
 //! padding (`Standard`, §4) or the URL- and filename-safe one without (`UrlSafe`, §5).
-//! `Standard.encode(b, &mut out)` appends the encoding of `b` to a `Buf<u8>`;
+//! `Standard.encode(b, &mut out)` appends the encoding of `b` to a `Buf<u8>` in any region;
 //! `Standard.decode(t, &mut out)` appends the bytes `t` encodes, or answers a [`DecodeError`]
-//! saying where the first byte that cannot stand is, and why. Decoding is strict (§3.5): a byte
-//! outside the alphabet, padding before the end, a length no encoding has and nonzero bits past
-//! the last byte are errors, so each byte string has one encoding. Nothing here panics.
+//! saying where the first byte that cannot stand is, and why. `encode_slice` and `decode_slice`
+//! write into a caller's bytes and `decode_in_place` over the text itself, with no `Alloc`; an
+//! [`Encoder`] and a [`Decoder`] take their input in pieces cut anywhere, a socket's reads or the
+//! lines of a PEM file, and give what the whole would. Decoding is strict (§3.5): a byte outside
+//! the alphabet, padding before the end, a length no encoding has and nonzero bits past the last
+//! byte are errors, so each byte string has one encoding. Nothing here panics.
 // Decisions 7485–7489. The vector method of Muła and Lemire ("Faster Base64 Encoding and
 // Decoding using AVX2 Instructions", ACM TWEB 2018), in 32-lane steps on `Simd<u8, 32>`: one
 // source for both x86 levels (two `pshufb` per lookup at x86-64-v2, one `vpshufb ymm` at v3).
@@ -38,6 +41,9 @@ pub enum DecodeError: copy forget {
     /// The last letter, at this index, has a bit set that no decoded byte holds (§3.5): the
     /// text is not the encoding of any byte string.
     TrailingBits(usize),
+    /// The caller's bytes are fewer than this many, which the text decodes to (the forms that
+    /// write into a slice only).
+    BufferTooShort(usize),
 }
 
 impl Eq for DecodeError = DeriveEq;
@@ -67,9 +73,25 @@ impl Display for DecodeError {
                 put_str("nonzero trailing bits in base64 letter");
                 i
             },
+            BufferTooShort(n) => {
+                put_str("base64 output needs bytes: ");
+                return n.fmt()
+            },
         };
         put_str(" at ");
         at.fmt()
+    }
+}
+
+impl DecodeError {
+    // The error of a text whose first `by` bytes came before the part it was found in.
+    fn after(self, by: usize) -> DecodeError {
+        match self {
+            InvalidByte(i) => InvalidByte(i +% by),
+            InvalidPadding(i) => InvalidPadding(i +% by),
+            TrailingBits(i) => TrailingBits(i +% by),
+            InvalidLength(_) | BufferTooShort(_) => self,
+        }
     }
 }
 
@@ -114,23 +136,85 @@ impl Alphabet {
         if ok { Some(held(n)) } else { None }
     }
 
-    /// Appends the encoding of `src` to `out`: 24 bytes per vector step, the rest a byte at a
-    /// time. The only effect is growing `out` (`Alloc` aborts where no memory holds the text).
-    pub fn encode(self, src: &[u8], out: &mut Buf<u8>) with Alloc {
+    /// Appends the encoding of `src` to `out`, in any region: 24 bytes per vector step, the rest a
+    /// byte at a time. The only effect is growing `out`, once.
+    pub fn encode<r>(self, src: &[u8], out: &mut Buf<u8> in r) with Alloc in r {
         let m = self.encoded_len(src.len()) ?? usize::MAX;
         encode_into(src, out.extend_zeroed(m), self)
     }
 
-    /// Appends the bytes `src` encodes to `out`, or answers why `src` is no encoding: the
-    /// [`DecodeError`] of the first byte that cannot stand, else of the length, else of the
-    /// trailing bits; `out` is then as it was. 32 letters per vector step, the rest a byte at a
-    /// time.
-    pub fn decode(self, src: &[u8], out: &mut Buf<u8>) -> Result<Unit, DecodeError> with Alloc {
+    /// Writes the encoding of `src` at the start of `dst`, answering how many letters, or `None`,
+    /// writing nothing, when `dst` is shorter ([`Alphabet::encoded_len`]). No allocation.
+    pub fn encode_slice(self, src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        let m = self.encoded_len(src.len())?;
+        if dst.len() < m { return None };
+        encode_into(src, &mut dst[..m], self);
+        Some(m)
+    }
+
+    /// Appends the bytes `src` encodes to `out`, in any region, or answers why `src` is no
+    /// encoding: the [`DecodeError`] of the first byte that cannot stand, else of the length, else
+    /// of the trailing bits; `out` is then as it was. 32 letters per vector step, the rest a byte
+    /// at a time.
+    pub fn decode<r>(self, src: &[u8], out: &mut Buf<u8> in r) -> Result<Unit, DecodeError> with
+        Alloc in r,
+    {
         let letters = unpadded(src, self);
         let start = out.len();
         let r = decode_into(letters, src.len(), out.extend_zeroed(held(letters.len())), self);
         if r.is_err() { out.truncate(start) };
         r
+    }
+
+    /// Writes the bytes `src` encodes at the start of `dst`, answering how many, or why not:
+    /// `BufferTooShort` when `dst` cannot hold them, nothing written, else as
+    /// [`Alphabet::decode`], bytes before the fault then written. No allocation.
+    pub fn decode_slice(self, src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError> {
+        let letters = unpadded(src, self);
+        let m = held(letters.len());
+        if dst.len() < m { return Err(BufferTooShort(m)) };
+        decode_into(letters, src.len(), &mut dst[..m], self)?;
+        Ok(m)
+    }
+
+    /// Decodes the text `b` over itself: the bytes it encodes are then the first of `b`, as many
+    /// as the answer says, with no second buffer. A failure is [`Alphabet::decode`]'s, and leaves
+    /// in `b` neither the text nor its bytes.
+    pub fn decode_in_place(self, b: &mut [u8]) -> Result<usize, DecodeError> {
+        let n = b.len();
+        let m = unpadded(b, self).len();
+        // A piece of the text is copied out before the bytes of it are written, which start where
+        // the piece does or before and are fewer: every letter still to read is past them.
+        let piece = [0u8; 1024];
+        let i: usize = 0;
+        let j: usize = 0;
+        loop {
+            let left = m -| i;
+            let k = if left < piece.len() { left } else { piece.len() };
+            let t = &mut piece[..k];
+            if i <= b.len() {
+                let from = &b[i..];
+                if k <= from.len() { t.copy_from_slice(&from[..k]) }
+            };
+            if j <= b.len() {
+                let last = left <= k;
+                let r = decode_into(t, if last { n } else { k }, &mut b[j..], self);
+                if let Err(e) = r { return Err(e.after(i)) }
+            };
+            i +%= k;
+            j +%= held(k);
+            if m <= i { return Ok(j) }
+        }
+    }
+
+    /// An encoder of input that comes in pieces, before its first.
+    pub fn encoder(self) -> Encoder {
+        Encoder { alphabet: self, held: [0; 2], n: 0 }
+    }
+
+    /// A decoder of a text that comes in pieces, before its first.
+    pub fn decoder(self) -> Decoder {
+        Decoder { alphabet: self, held: [0; 3], n: 0, at: 0, pads: 0 }
     }
 
     // The vector steps' tables: each value range's offset to its letter, which bytes are no
@@ -405,4 +489,261 @@ fn decode_rest(
         };
     };
     Ok(())
+}
+
+/// The encoding of bytes that come in pieces ([`Alphabet::encoder`]): `update` for each piece,
+/// then `finish` for the bytes held back, and the text is what [`Alphabet::encode`] writes for
+/// the pieces together, however they are cut. It holds two bytes at most, and is `copy`.
+///
+/// ```weir
+/// use std::base64::{Standard};
+/// use std::buf::{Buf};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let text: Buf<u8> = Buf::new();
+///     let e = Standard.encoder();
+///     for piece in [&b"any"[..], b"thing", b"", b" goes"] { e.update(piece, &mut text) };
+///     e.finish(&mut text);
+///     println(f"{text}");
+/// }
+///
+/// //> YW55dGhpbmcgZ29lcw==
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Encoder: copy {
+    alphabet: Alphabet,
+    // The bytes of a group not whole yet, the first `n` of them.
+    held: [u8; 2],
+    n: usize,
+}
+
+impl Encoder {
+    /// Appends the letters of every group of three bytes `src` completes to `out`, in any region,
+    /// and keeps the bytes past the last.
+    pub fn update<r>(&mut self, src: &[u8], out: &mut Buf<u8> in r) with Alloc in r {
+        self.fill(src, out.extend_zeroed(self.letters(src)))
+    }
+
+    /// As [`Encoder::update`], at the start of `dst`, answering how many letters; `None`, nothing
+    /// written and nothing taken, when `dst` is shorter. No allocation.
+    pub fn update_slice(&mut self, src: &[u8], dst: &mut [u8]) -> Option<usize> {
+        let m = self.letters(src);
+        if dst.len() < m { return None };
+        self.fill(src, &mut dst[..m]);
+        Some(m)
+    }
+
+    /// Appends the letters of the bytes held, padded as the alphabet pads: the end of the text.
+    pub fn finish<r>(&self, out: &mut Buf<u8> in r) with Alloc in r {
+        let last = self.held();
+        self.alphabet.encode(last, out)
+    }
+
+    /// As [`Encoder::finish`], at the start of `dst`, answering how many letters: at most four.
+    /// `None`, nothing written, when `dst` is shorter.
+    pub fn finish_slice(&self, dst: &mut [u8]) -> Option<usize> {
+        let last = self.held();
+        self.alphabet.encode_slice(last, dst)
+    }
+
+    fn held(&self) -> &{self} [u8] {
+        if self.n <= 2 { &self.held[..self.n] } else { &self.held[..] }
+    }
+
+    // How many letters the groups `src` completes take.
+    fn letters(&self, src: &[u8]) -> usize {
+        ((src.len() +| self.n) / 3).saturating_mul(4)
+    }
+
+    // The letters of every whole group into `dst`, which is their length.
+    fn fill(&mut self, src: &[u8], dst: &mut [u8]) {
+        let i: usize = 0;
+        let j: usize = 0;
+        if self.n != 0 {
+            let group = [0u8; 3];
+            let have = self.n;
+            while have < 3 && i < src.len() {
+                if have < 2 { self.held[have] = src[i] } else { group[2] = src[i] };
+                have +%= 1;
+                i +%= 1
+            };
+            self.n = have;
+            if have < 3 { return };
+            group[0] = self.held[0];
+            group[1] = self.held[1];
+            if 4 <= dst.len() { encode_into(&group, &mut dst[..4], self.alphabet) };
+            j = 4;
+            self.n = 0
+        };
+        if src.len() < i || dst.len() < j { return };
+        let rest = &src[i..];
+        let odd = rest.len() % 3;
+        let whole = rest.len() -% odd;
+        if whole <= rest.len() {
+            encode_into(&rest[..whole], &mut dst[j..], self.alphabet);
+            for k in 0.., &c in &rest[whole..] { if k < 2 { self.held[k] = c } }
+        };
+        self.n = odd
+    }
+}
+
+/// The decoding of a text that comes in pieces ([`Alphabet::decoder`]): `update` for each piece,
+/// then `finish`, whose `Ok` says the pieces together were an encoding. The bytes, and the error
+/// with its index in the whole text, are what [`Alphabet::decode`] gives for the pieces together,
+/// however they are cut; a fault is reported by the first call that sees it. It holds three
+/// letters at most, and is `copy`. A format that breaks its lines gives each without its end.
+///
+/// ```weir
+/// use std::base64::{Standard};
+/// use std::buf::{Buf};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let out: Buf<u8> = Buf::new();
+///     let d = Standard.decoder();
+///     for line in b"YW55dGhp\r\nbmcgZ29l\r\ncw==\r\n".lines() {
+///         if let Err(e) = d.update(line, &mut out) { println(f"{e}") }
+///     };
+///     println(f"{d.finish(&mut out):?} {out}");
+///     let d = Standard.decoder();
+///     println(f"{d.update(b"YW5", &mut out):?} {d.update(b"5d!", &mut out):?}");
+/// }
+///
+/// //> Ok(()) anything goes
+/// //> Ok(()) Err(InvalidByte(5))
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Decoder: copy {
+    alphabet: Alphabet,
+    // The letters of a group not whole yet, the first `n` of them; the bytes of the text taken,
+    // and how many of them, the last, were `=`.
+    held: [u8; 3],
+    n: usize,
+    at: usize,
+    pads: usize,
+}
+
+impl Decoder {
+    /// Appends the bytes of every group of four letters `src` completes to `out`, in any region.
+    /// On an error `out` and the decoder are as they were.
+    pub fn update<r>(
+        &mut self,
+        src: &[u8],
+        out: &mut Buf<u8> in r,
+    ) -> Result<Unit, DecodeError> with Alloc in r {
+        let start = out.len();
+        let r = self.fill(src, out.extend_zeroed(self.room(src)));
+        match r {
+            Ok(next) => {
+                *self = next;
+                Ok(())
+            },
+            Err(e) => {
+                out.truncate(start);
+                Err(e)
+            },
+        }
+    }
+
+    /// As [`Decoder::update`], at the start of `dst`, answering how many bytes; `BufferTooShort`
+    /// when `dst` cannot hold them. On an error the decoder is as it was, and bytes before the
+    /// fault may be written. No allocation.
+    pub fn update_slice(&mut self, src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError> {
+        let m = self.room(src);
+        if dst.len() < m { return Err(BufferTooShort(m)) };
+        *self = self.fill(src, &mut dst[..m])?;
+        Ok(m)
+    }
+
+    /// Appends the bytes of the last letters to `out`, or answers why the text is no encoding: its
+    /// length, or its trailing bits; `out` is then as it was.
+    pub fn finish<r>(&self, out: &mut Buf<u8> in r) -> Result<Unit, DecodeError> with Alloc in r {
+        let last = [0u8; 2];
+        let n = self.finish_slice(&mut last)?;
+        if n <= last.len() { out.extend_from_slice(&last[..n]) };
+        Ok(())
+    }
+
+    /// As [`Decoder::finish`], at the start of `dst`, answering how many bytes: at most two.
+    pub fn finish_slice(&self, dst: &mut [u8]) -> Result<usize, DecodeError> {
+        let last = if self.n <= 3 { &self.held[..self.n] } else { &self.held[..] };
+        let m = held(self.n);
+        if dst.len() < m { return Err(BufferTooShort(m)) };
+        match decode_rest(last, 0, self.at, &mut dst[..m], 0, self.alphabet) {
+            Ok(_) => Ok(m),
+            Err(e) => Err(e.after(self.at -% self.pads -% self.n)),
+        }
+    }
+
+    // How many bytes the groups `src` completes hold.
+    fn room(&self, src: &[u8]) -> usize {
+        (src.len() -% self.padding(src) +| self.n) / 4 *% 3
+    }
+
+    // How many `=` end `src`, where the alphabet has them.
+    fn padding(&self, src: &[u8]) -> usize {
+        let m = src.len();
+        if self.alphabet is Standard { while 0 < m && src[m - 1] == b'=' { m -= 1 } };
+        src.len() -% m
+    }
+
+    // Decodes every whole group into `dst`, which is their length: the decoder past `src`.
+    fn fill(&self, src: &[u8], dst: &mut [u8]) -> Result<Decoder, DecodeError> {
+        let d = *self;
+        let a = d.alphabet;
+        let pads = d.padding(src);
+        let m = src.len() -% pads;
+        if src.len() < m { return Ok(d) };
+        let letters = &src[..m];
+        // A `=` that something follows is misplaced, as is the first of more than two.
+        if 0 < d.pads && 0 < m { return Err(InvalidPadding(d.at -% d.pads)) };
+        let i: usize = 0;
+        let j: usize = 0;
+        if d.n != 0 {
+            let group = [0u8; 4];
+            for k in 0..3usize { group[k] = d.held[k] };
+            while d.n < 4 && i < m {
+                group[d.n] = letters[i];
+                d.n +%= 1;
+                i +%= 1
+            };
+            if d.n < 4 {
+                i = 0;
+                d.n = self.n
+            } else {
+                let part = if 3 <= dst.len() { &mut dst[..3] } else { &mut dst[..] };
+                if let Err(e) = decode_into(&group, 4, part, a) {
+                    return Err(e.after(d.at -% self.n))
+                };
+                j = 3;
+                d.n = 0
+            }
+        };
+        let rest = if i <= letters.len() { &letters[i..] } else { &letters[..0] };
+        let n = d.n;
+        let whole = if n == 0 { rest.len() -% rest.len() % 4 } else { 0 };
+        if whole <= rest.len() && j <= dst.len() {
+            if let Err(e) = decode_into(&rest[..whole], whole, &mut dst[j..], a) {
+                return Err(e.after(d.at +% i))
+            };
+            let not = a.not_letter();
+            let to = a.to_value();
+            for k in 0.., &c in &rest[whole..] {
+                if value(c, &not, &to, a.letter63()) == 64 {
+                    let at = d.at +% i +% whole +% k;
+                    return Err(if c == b'=' { InvalidPadding(at) } else { InvalidByte(at) })
+                };
+                if n < 3 { d.held[n] = c };
+                n +%= 1
+            };
+            d.n = n
+        };
+        if 2 < d.pads +| pads { return Err(InvalidPadding(d.at +% m -% d.pads)) };
+        d.pads +%= pads;
+        d.at +%= src.len();
+        Ok(d)
+    }
 }

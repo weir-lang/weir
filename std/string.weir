@@ -34,14 +34,14 @@
 // points (`get`, `None` elsewhere). No row here has `Panic`: an index the facts cannot prove is
 // re-tested.
 use buf::{Buf};
-use bytes::{ParseIntError, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, rfind};
+use bytes::{Lines, ParseIntError, Split, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, lines, rfind, splitn_utf8};
 use clone::{Clone};
 use cmp::{Eq, Ord, Hash, Hasher, KeyView};
 use default::{Default};
 use iter::{Iterator, FromIterator};
 use option::{};
 use result::{};
-use str::{Lines, Split, lines_text, split_text, trim_text, trim_text_end, trim_text_start};
+use str::{text_word, trim_text, trim_text_end, trim_text_start};
 use tuple::{};
 use unicode::{to_lowercase, to_uppercase};
 use utf8::{ceil_char_boundary, floor_char_boundary, seq_at, seq_len, subpart_at, valid_up_to};
@@ -54,6 +54,22 @@ pub struct Utf8Error: copy {
     valid_up_to: usize,
     // The invalid sequence's length, 0 when the bytes end inside a sequence (Rust's `None`).
     error_len: usize,
+}
+
+/// What [`String::from_utf8`] gives back when its bytes are not UTF-8: the buffer as it was given,
+/// and why. Its `Display` text is the [`Utf8Error`]'s; `r.map_err(|e| e.error)` keeps the reason
+/// and drops the buffer, and `Err(FromUtf8Error { bytes, error })` takes both.
+pub struct FromUtf8Error {
+    /// The buffer, unchanged.
+    pub bytes: Buf<u8>,
+    /// Where its bytes stop being UTF-8.
+    pub error: Utf8Error,
+}
+
+impl Display for FromUtf8Error {
+    fn fmt(&self) with Fmt {
+        self.error.fmt()
+    }
 }
 
 // The error for `b`, whose bytes before `at` are UTF-8 and the sequence at `at` is not. Rust's
@@ -300,20 +316,27 @@ impl Utf8View {
     }
 
     /// The pieces between occurrences of `sep`, empty pieces included (Rust's `str::split`;
-    /// `std::str::split_text` says how an empty `sep` splits), each a view.
+    /// an empty `sep` is between each two characters and at both ends), each a view.
     pub fn split(self, sep: Utf8View) -> Utf8Split {
-        Utf8Split { pieces: split_text(self.b, usize::MAX, sep.b) }
+        Utf8Split { pieces: splitn_utf8(self.b, usize::MAX, sep.b) }
     }
 
     /// At most `n` pieces between occurrences of `sep`, the last all of what remains (Rust's
     /// `str::splitn`).
     pub fn splitn(self, n: usize, sep: Utf8View) -> Utf8Split {
-        Utf8Split { pieces: split_text(self.b, n, sep.b) }
+        Utf8Split { pieces: splitn_utf8(self.b, n, sep.b) }
     }
 
     /// Its lines ([`Utf8Lines`]), each a view.
     pub fn lines(self) -> Utf8Lines {
-        Utf8Lines { lines: lines_text(self.b) }
+        Utf8Lines { lines: lines(self.b) }
+    }
+
+    /// Its words: the runs between Unicode white space, none of them empty (Rust's
+    /// `split_whitespace`), each a view. Bytes whose words are apart by ASCII white space alone
+    /// have the quicker [`std::bytes::split_ascii_whitespace`].
+    pub fn split_whitespace(self) -> Utf8Words {
+        Utf8Words { rest: self }
     }
 
     /// It without leading and trailing Unicode white space (Rust's `str::trim`).
@@ -383,6 +406,24 @@ impl Iterator for Utf8Split {
 
     fn next(&mut self) -> Option<Utf8View> {
         Some(Utf8View { b: self.pieces.next()? })
+    }
+}
+
+/// The words of a [`Utf8View`], from [`Utf8View::split_whitespace`], each a view.
+pub struct Utf8Words: copy {
+    rest: Utf8View,
+}
+
+impl Iterator for Utf8Words {
+    type Item = Utf8View;
+
+    fn next(&mut self) -> Option<Utf8View> {
+        let text = self.rest.trim_start();
+        let end = text_word(text.b);
+        if end == 0 { return None };
+        let (word, rest) = text.split_at(end)?;
+        self.rest = rest;
+        Some(word)
     }
 }
 
@@ -537,17 +578,43 @@ impl<r> String in r {
         out
     }
 
-    /// Takes `b` without copying when its bytes are UTF-8; else frees it (`with Free`) and
-    /// returns `Err` with where they stop being UTF-8.
-    pub fn from_utf8(b: Buf<u8> in r) -> Result<String in r, Utf8Error> with Free in r {
+    /// The text of `b`, which becomes the string's storage with no copy, when its bytes are UTF-8;
+    /// else `Err` with where they stop being UTF-8 and `b` itself, so its bytes may be read
+    /// another way or its storage used again. O(n), the check alone. For bytes that are borrowed
+    /// or in another region, [`String::from_utf8_bytes`] copies them.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let raw: Buf<u8> = Buf::from_slice(b"caf\xe9");
+    ///     match String::from_utf8(raw) {
+    ///         Ok(s) => s.println(),
+    ///         Err(e) => println(f"{e}: {e.bytes.len} bytes kept"),
+    ///     }
+    /// }
+    ///
+    /// //> incomplete utf-8 byte sequence from index 3: 4 bytes kept
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn from_utf8(b: Buf<u8> in r) -> Result<String in r, FromUtf8Error in r> {
         let ok = utf8_prefix(&b[..]);
         if ok == b.len() {
             Ok(String { bytes: b })
         } else {
-            let e = utf8_error(&b[..], ok);
-            destroy b;
-            Err(e)
+            let error = utf8_error(&b[..], ok);
+            Err(FromUtf8Error { bytes: b, error })
         }
+    }
+
+    /// Its bytes in the buffer that held them, with no copy (Rust's `into_bytes`): a text built
+    /// here and kept as bytes. [`String::from_utf8`] is the way back, [`String::as_bytes`] the
+    /// borrow.
+    pub fn into_bytes(self) -> Buf<u8> in r {
+        let String { bytes } = self;
+        bytes
     }
 
     /// A copy of `b` when its bytes are UTF-8, else `Err` with where they stop being.
@@ -749,6 +816,12 @@ impl<r> String in r {
         self.bytes.try_extend_from_slice(run)
     }
 
+    /// Appends `v`'s text within the spare capacity: never allocates, and answers `false`, the
+    /// string unchanged, when it does not fit. A literal goes in as `"…".as_view()`.
+    pub fn try_push_utf8(&mut self, v: Utf8View) -> Bool {
+        self.bytes.try_extend_from_slice(v.b)
+    }
+
     /// Appends `b` where it is UTF-8 and U+FFFD for each maximal invalid subpart (Unicode's
     /// "substitution of maximal subparts"), so any bytes can be shown as text. Each sequence
     /// is appended whole, so an allocation that aborts leaves the text of a prefix of `b`.
@@ -835,6 +908,62 @@ impl<r> String in r {
         } else {
             false
         }
+    }
+
+    /// Puts `by` in the place of the bytes `lo..hi` and answers `true` when `lo <= hi <=
+    /// byte_len()` and both are character boundaries; else answers `false`, the string unchanged
+    /// (Rust's `replace_range`, which panics there). An empty range inserts, an empty `by`
+    /// removes. The text after `hi` moves once, O(n); it allocates only to grow, before anything
+    /// moves, so an allocation that aborts leaves the string as it was.
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::from_str("let naïve = 1;");
+    ///     println(&s.replace_range(4, 10, "wise".as_view()));
+    ///     println(&s.replace_range(8, 8, ": Int".as_view()));
+    ///     s.println();
+    /// }
+    ///
+    /// //> true
+    /// //> true
+    /// //> let wise: Int = 1;
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn replace_range(&mut self, lo: usize, hi: usize, by: Utf8View) -> Bool with Alloc in r {
+        if self.get(lo, hi).is_none() { return false };
+        let by = by.b;
+        let room = hi -% lo;
+        let (over, more) = if by.len() <= room { (by, b"") } else { (&by[..room], &by[room..]) };
+        // What the range has no room for goes in at its end: the one step that may abort, and it
+        // aborts before it writes.
+        if hi <= self.bytes.len() { self.bytes.insert_bytes(hi, more) };
+        for &x in over, i in 0.. {
+            let at = lo +% i;
+            if at < self.bytes.len() { self.bytes[at] = x }
+        };
+        self.cut(lo +% over.len(), hi);
+        true
+    }
+
+    /// Cuts it at byte offset `at` and answers the text from there on as a new string of its
+    /// region, or `None`, the string unchanged, unless `at` is a character boundary at most
+    /// `byte_len()` (Rust's `split_off`, which panics there). It keeps its capacity. O(what is
+    /// cut off), one allocation, made first.
+    pub fn split_off(&mut self, at: usize) -> Option<String in r> with Alloc in r {
+        if at <= self.bytes.len() && self.is_char_boundary(at) {
+            Some(String { bytes: self.bytes.split_off(at) })
+        } else {
+            None
+        }
+    }
+
+    /// Gives back the storage past its length ([`Buf::shrink_to_fit`]), for a text built once and
+    /// then kept.
+    pub fn shrink_to_fit(&mut self) with Alloc in r {
+        self.bytes.shrink_to_fit()
     }
 
     /// Removes and returns its last `char`, `None` when it is empty.
@@ -941,6 +1070,31 @@ impl<r> String in r {
     /// ```
     pub fn push_fmt<T: Display>(&mut self, x: &T) with Alloc in r {
         append_fmt(&mut self.bytes, x)
+    }
+
+    /// Appends `x`'s text whole within the spare capacity, or answers `false` with the string
+    /// unchanged: [`String::push_fmt`] where nothing may allocate, `x` formatted once. For a
+    /// string reused line after line, sized once.
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::with_capacity(8);
+    ///     for n in [7, 1234, 56] {
+    ///         let took = s.try_push_fmt(f"<{n}>");
+    ///         println(f"{took} {s}");
+    ///     }
+    /// }
+    ///
+    /// //> true <7>
+    /// //> false <7>
+    /// //> true <7><56>
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn try_push_fmt<T: Display>(&mut self, x: &T) -> Bool {
+        try_append_fmt(&mut self.bytes, x)
     }
 
     /// Appends `x` right-aligned: after as many `fill` `char`s as bring it to `width` code
@@ -1067,15 +1221,15 @@ impl<r> String in r {
         if m <= n && &b[n - m..] == p { Some(&b[..n - m]) } else { None }
     }
 
-    /// The pieces of its text between occurrences of `sep` (`std::str::split_text`): views
+    /// The pieces of its text between occurrences of `sep` ([`std::bytes::splitn_utf8`]): views
     /// borrowing the string, which may be kept side by side while it is unchanged.
     pub fn split(&self, sep: &[u8]) -> Split {
-        split_text(self.as_bytes(), usize::MAX, sep)
+        splitn_utf8(self.as_bytes(), usize::MAX, sep)
     }
 
     /// At most `n` pieces between occurrences of `sep`, the last all of what remains.
     pub fn splitn(&self, n: usize, sep: &[u8]) -> Split {
-        split_text(self.as_bytes(), n, sep)
+        splitn_utf8(self.as_bytes(), n, sep)
     }
 
     /// Its text before the first `sep` and after it, or `None` (Rust's `split_once`).
@@ -1111,9 +1265,9 @@ impl<r> String in r {
         if i <= j <= b.len() { Some((&b[..i], &b[j..])) } else { None }
     }
 
-    /// Its lines (`std::str::lines_text`), views borrowing the string.
+    /// Its lines ([`std::bytes::lines`]), views borrowing the string.
     pub fn lines(&self) -> Lines {
-        lines_text(self.as_bytes())
+        lines(self.as_bytes())
     }
 
     /// Its text without leading and trailing Unicode white space; a view.
@@ -2026,6 +2180,20 @@ pub fn append_fmt<T: Display, r>(out: &mut Buf<u8> in r, x: &T) with Alloc in r 
         out.reserve(n);
         lost = 0
     }
+}
+
+/// As [`append_fmt`], within the spare capacity: appends `x`'s whole text, or answers `false` with
+/// `out` unchanged. It never allocates, so it formats into a buffer inside code whose row has no
+/// `Alloc`.
+pub fn try_append_fmt<T: Display, r>(out: &mut Buf<u8> in r, x: &T) -> Bool {
+    let lost = 0usize;
+    let start = out.len();
+    with Spare(out, &mut lost) { x.fmt() };
+    if lost == 0 { return true };
+    while start < out.len() {
+        let _ = out.pop();
+    };
+    false
 }
 
 /// Appends each text put to `out`: `with ToBuf(&mut out) { … }` serves [`Fmt`], so what is written

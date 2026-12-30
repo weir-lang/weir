@@ -1,0 +1,110 @@
+// `to_cursor`, `from_cursor` and `encoded_len` beside `to_bytes` and `from_bytes`: one value of
+// every op into every length of a caller's bytes, whole and the same bytes or `Full` and nothing;
+// values in a row read back one at a time, a fault leaving the cursor before the value it is in.
+use std::buf::{Buf};
+use std::codec::{ByteBuf, Decode, DeriveDecode, DeriveEncode, Encode, Limits, encoded_len, from_cursor, to_bytes, to_bytes_in, to_cursor};
+use std::map::{HashMap};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, Full, WriteCursor, put_prefixed, U16Be};
+
+enum Shape {
+    Dot,
+    Line(i16, i8),
+}
+
+impl Encode for Shape = DeriveEncode;
+
+impl Decode for Shape = DeriveDecode;
+
+struct All {
+    a: (Unit, Bool, u8, u16, u32, u64),
+    b: (i8, i16, i32, i64, f32, f64),
+    c: (char, String, ByteBuf),
+    d: (Option<u8>, Option<u8>),
+    e: Buf<Shape>,
+    f: HashMap<u8, Bool>,
+}
+
+impl Encode for All = DeriveEncode;
+
+impl Decode for All = DeriveDecode;
+
+fn all() -> All with Alloc {
+    let e: Buf<Shape> = Buf::new();
+    e.push(Dot);
+    e.push(Line(-2, 3));
+    let f: HashMap<u8, Bool> = HashMap::new();
+    f.insert(3, true);
+    All {
+        a: ((), true, 2, 3, 4, 5),
+        b: (-1, -2, -3, -4, 0.5f32, -0.25),
+        c: ('é', String::from_str("text"), ByteBuf { bytes: Buf::from_slice(b"\xff\0") }),
+        d: (None, Some(7)),
+        e,
+        f,
+    }
+}
+
+#[test]
+fn into_every_length() with Alloc, Panic {
+    let x = all();
+    let want = to_bytes(&x);
+    let room = [0u8; 200];
+    assert(want.len() + 2 < room.len(), "room for the longest");
+    for n in 1..want.len() + 3 {
+        let w = WriteCursor::new(&mut room[..n]);
+        assert_eq(w.put_u8(9), Ok(()));
+        let r = to_cursor(&mut w, &x);
+        if want.len() + 1 <= n {
+            assert_eq(r, Ok(()));
+            assert(&w.written()[1..] == &want[..], "to_bytes's bytes")
+        } else {
+            assert_eq(r, Err(Full));
+            assert_eq(w.written(), b"\x09")
+        }
+    }
+}
+
+#[test]
+fn the_length_without_the_bytes() with Alloc, Panic {
+    let x = all();
+    assert_eq(encoded_len(&x), to_bytes(&x).len());
+    assert_eq(encoded_len(&()), 0);
+    assert_eq(encoded_len(&"four"), 12)
+}
+
+#[test]
+fn values_in_a_row() with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    for i in 0..4u16 { to_bytes_in(&mut b, &(i, all())) };
+    let c = Cursor::new(&b[..]);
+    for i in 0..4u16 {
+        let (n, x) = from_cursor::<(u16, All)>(&mut c, Limits {}).expect("a value");
+        assert_eq(n, i);
+        assert_eq(to_bytes(&x), to_bytes(&all()))
+    };
+    assert(c.is_empty(), "four values");
+    assert_eq(from_cursor::<Unit>(&mut c, Limits {}), Ok(()));
+    assert(from_cursor::<Bool>(&mut c, Limits {}).is_err(), "a fifth")
+}
+
+// Within a format read by hand: a header, a record of a stated length, and what follows it. The
+// fault's place is the whole input's, and the record's end is not read past.
+#[test]
+fn a_record_within_a_format() with Alloc, Panic {
+    let b: Buf<u8> = Buf::from_slice(b"hd");
+    assert_eq(put_prefixed(&mut b, U16Be, |b| to_bytes_in(b, &(1u8, 515u16))), Ok(()));
+    b.extend_from_slice(b"tail");
+    let c = Cursor::new(&b[..]);
+    assert_eq(c.take(2).expect("a header"), b"hd");
+    let n = usize::from(c.get_u16_be().expect("a length"));
+    let r = c.sub(n).expect("a record");
+    assert_eq(from_cursor::<(u8, u16)>(&mut r, Limits {}), Ok((1, 515)));
+    assert(r.is_empty() && c.rest() == b"tail", "the record alone");
+    r = Cursor::new(&b[..]);
+    r.take(4).expect("the record's start");
+    let e = from_cursor::<(u8, Bool)>(&mut r, Limits {}).expect_err("no Bool");
+    assert_eq((e.at, e.what), (5, "a Bool"));
+    assert_eq(r.position(), 4)
+}

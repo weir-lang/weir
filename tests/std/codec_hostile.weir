@@ -1,0 +1,256 @@
+// The binary format's reader on input made to cost: a length that promises more than the input
+// holds, elements that take no bytes, types nested in themselves with few bytes or none to show for
+// it, and every cut and many one-byte changes of a good encoding. Each decode ends within a test's
+// steps, asks its `Alloc` for no more than a constant times the input's length, and gives a value
+// only for bytes that are its encoding.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::codec::{ByteBuf, Decode, DecodeError, DeriveDecode, DeriveEncode, Encode, Limits, from_bytes, from_cursor, to_bytes};
+use std::map::{HashMap};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+use std::wire::{Cursor, put_u32_le, put_u64_le};
+
+fn read<T: Decode + drops {Alloc}>(b: &[u8], limits: Limits) -> Result<T, DecodeError> with Alloc {
+    let c = Cursor::new(b);
+    from_cursor(&mut c, limits)
+}
+
+// Where and why `b` is no `T`; the empty text when it is one.
+fn fault<T: Decode + drops {Alloc}>(b: &[u8]) -> (usize, Str) with Alloc {
+    match from_bytes::<T>(b) {
+        Ok(_) => (0, ""),
+        Err(e) => (e.at, e.what),
+    }
+}
+
+fn length(n: u64) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    put_u64_le(&mut b, n);
+    b
+}
+
+struct Nothing {}
+
+impl Decode for Nothing = DeriveDecode;
+
+const LONG: Str = "a length the input holds";
+
+#[test]
+fn a_length_no_input_holds() with Alloc, Panic {
+    for n in [1u64 << 60, u64::MAX, 1033] {
+        let b = length(n);
+        assert_eq(fault::<Buf<Unit>>(&b[..]), (0, LONG));
+        assert_eq(fault::<Buf<Nothing>>(&b[..]), (0, LONG));
+        assert_eq(fault::<Buf<Box<Unit>>>(&b[..]), (0, LONG));
+        assert_eq(fault::<HashMap<Unit, Unit>>(&b[..]), (0, LONG));
+        assert_eq(fault::<Buf<u64>>(&b[..]), (0, LONG));
+        assert_eq(fault::<String>(&b[..]), (0, LONG))
+    };
+    // One element a byte, and `Limits::empty` more.
+    let b = length(1032);
+    assert_eq(from_bytes::<Buf<Unit>>(&b[..]).expect("1024 past the bytes").len(), 1032);
+    let none = Limits { empty: 0 };
+    let b = length(8);
+    assert_eq(read::<Buf<Unit>>(&b[..], none).expect("one a byte").len(), 8);
+    let b = length(9);
+    assert(read::<Buf<Unit>>(&b[..], none).is_err(), "one more")
+}
+
+// Many lengths, each within the input's: their sum is what is bounded.
+#[test]
+fn lengths_add_up() with Alloc, Panic {
+    let b = length(100);
+    for _ in 0..100 { put_u64_le(&mut b, 800) };
+    assert_eq(fault::<Buf<Buf<Unit>>>(&b[..]), (24, LONG));
+    // Every element that takes a byte is allowed for: rows within rows.
+    let rows: Buf<Buf<Buf<u8>>> = Buf::new();
+    for i in 0..5usize {
+        let row: Buf<Buf<u8>> = Buf::new();
+        for j in 0..i { row.push(Buf::from_slice(&b"abcd"[..j])) };
+        rows.push(row)
+    };
+    let b = to_bytes(&rows);
+    let r: Result<Buf<Buf<Buf<u8>>>, DecodeError> = read(&b[..], Limits { empty: 0 });
+    assert_eq(r.expect("no element is empty"), rows)
+}
+
+enum Chain {
+    End,
+    Link(Box<Chain>),
+}
+
+impl Decode for Chain = DeriveDecode;
+
+impl Encode for Chain = DeriveEncode;
+
+struct Endless {
+    next: Box<Endless>,
+}
+
+impl Decode for Endless = DeriveDecode;
+
+struct Tree {
+    kids: Buf<Tree>,
+}
+
+impl Decode for Tree = DeriveDecode;
+
+fn chain(n: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for _ in 0..n { put_u32_le(&mut b, 1) };
+    put_u32_le(&mut b, 0);
+    b
+}
+
+#[test]
+fn nesting_is_bounded() with Alloc, Panic {
+    let b = chain(128);
+    let x = from_bytes::<Chain>(&b[..]).expect("128 levels");
+    assert_eq(to_bytes(&x), b);
+    let b = chain(129);
+    assert_eq(fault::<Chain>(&b[..]), (129 * 4, "less nesting"));
+    assert(read::<Chain>(&b[..], Limits { depth: 129 }).is_ok(), "129 allowed");
+    // A type with no bytes of its own between a value and the one inside it.
+    assert_eq(fault::<Endless>(b""), (0, "less nesting"));
+    let b: Buf<u8> = Buf::new();
+    for _ in 0..500 { put_u64_le(&mut b, 1) };
+    assert_eq(fault::<Tree>(&b[..]), (128 * 8, "less nesting"))
+}
+
+// Side by side is not nested: the depth comes back down.
+#[test]
+fn breadth_is_not_depth() with Alloc, Panic {
+    let b = length(300);
+    for _ in 0..300 { b.extend_from_slice(b"\x01\x07") };
+    assert_eq(from_bytes::<Buf<Option<Box<u8>>>>(&b[..]).expect("300 boxes").len(), 300);
+    let maps: Buf<HashMap<u8, u8>> = Buf::new();
+    for _ in 0..200 { maps.push(HashMap::new()) };
+    let b = to_bytes(&maps);
+    assert_eq(from_bytes::<Buf<HashMap<u8, u8>>>(&b[..]).expect("200 maps").len(), 200)
+}
+
+struct Record {
+    id: u16,
+    on: Bool,
+    name: String,
+    raw: ByteBuf,
+    tags: Buf<(u8, Unit)>,
+    at: Option<Box<i32>>,
+    far: HashMap<u8, char>,
+    end: Chain,
+}
+
+impl Encode for Record = DeriveEncode;
+
+impl Decode for Record = DeriveDecode;
+
+fn record() -> Buf<u8> with Alloc {
+    let far: HashMap<u8, char> = HashMap::new();
+    far.insert(1, 'x');
+    far.insert(9, 'é');
+    to_bytes(
+        &Record {
+            id: 300,
+            on: true,
+            name: String::from_str("näme"),
+            raw: ByteBuf { bytes: Buf::from_slice(b"\x00\xff") },
+            tags: Buf::from_slice(&[(1, ()), (2, ())]),
+            at: Some(Box::new(-5)),
+            far,
+            end: Link(Box::new(Link(Box::new(End)))),
+        },
+    )
+}
+
+// Counts the bytes asked for.
+handler Counting(mut n: &mut usize) for Alloc in up with up: Alloc {
+    fn alloc(l) {
+        *self.n +%= l.size;
+        up.alloc(l)
+    }
+    fn free(m) {
+        up.free(m)
+    }
+    fn resize(m, l) {
+        *self.n +%= l.size;
+        up.resize(m, l)
+    }
+}
+
+// Decodes `b`, checks what it cost, and answers whether it is a record's encoding.
+fn sound(b: &[u8]) -> Bool with Alloc, Panic {
+    let asked = 0usize;
+    let ok = with Counting(&mut asked) {
+        match from_bytes::<Record>(b) {
+            // A map's repeated key keeps one entry, so an encoding may come back shorter.
+            Ok(r) => {
+                assert(to_bytes(&r).len() <= b.len(), "a value longer than its bytes");
+                true
+            },
+            Err(e) => {
+                assert(e.at <= b.len(), "a fault past the input");
+                false
+            },
+        }
+    };
+    assert(asked <= 2000, "more memory than a constant times the input");
+    ok
+}
+
+#[test]
+fn every_cut_is_refused() with Alloc, Panic {
+    let b = record();
+    assert(sound(&b[..]), "the whole decodes");
+    for n in 0..b.len() { assert(!sound(&b[..n]), "a cut decodes") };
+    b.push(0);
+    assert(!sound(&b[..]), "a byte more")
+}
+
+fn changed(from: usize, to: usize) with Alloc, Panic {
+    let b = record();
+    for i in from..to.min(b.len()) {
+        let was = b[i];
+        for x in [0u8, 1, 2, 0x7f, 0xff] {
+            b[i] = x;
+            sound(&b[..])
+        };
+        b[i] = was
+    }
+}
+
+#[test]
+fn every_byte_changed_in_the_head() with Alloc, Panic {
+    changed(0, 40)
+}
+
+#[test]
+fn every_byte_changed_in_the_middle() with Alloc, Panic {
+    changed(40, 70)
+}
+
+#[test]
+fn every_byte_changed_in_the_tail() with Alloc, Panic {
+    changed(70, usize::MAX)
+}
+
+// Each allocation of a decode refused in turn: what was decoded is dropped, and the next decode of
+// the same cursor is whole.
+#[test]
+fn a_refused_allocation_leaves_the_cursor() with Alloc, Panic {
+    let b = record();
+    let c = Cursor::new(&b[..]);
+    let n = 0usize;
+    loop {
+        let r = with FailAfter(n) { Some(from_cursor::<Record>(&mut c, Limits {}).is_ok()) };
+        match r {
+            None => assert_eq(c.position(), 0),
+            Some(ok) => {
+                assert(ok, "a decode with memory enough");
+                break
+            },
+        };
+        n += 1
+    };
+    assert(n > 5 && c.is_empty(), "it allocates, and reads all")
+}
