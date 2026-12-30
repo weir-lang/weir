@@ -1,36 +1,39 @@
 //! The float types' methods beyond the built-in ones (`abs`, `sqrt`, `floor`, `ceil`, `trunc`,
 //! `round`, `mul_add`, `min`, `max`, `is_nan`, `to_bits`): the constants (`f64::PI`, `E`,
-//! `INFINITY`, `NAN`, `EPSILON`, `MAX`, `MIN_POSITIVE`, …), the elementary functions (`sin`,
-//! `cos`, `sin_cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `exp`, `exp2`,
-//! `exp_m1`, `ln`, `log2`, `log10`, `ln_1p`, `powf`, `powi`, `hypot`, `cbrt`) and the small ones
-//! (`fract`, `signum`, `copysign`, `clamp`, `is_finite`, `is_infinite`, `to_degrees`,
-//! `to_radians`, `rem_euclid`), for `f64` and `f32`. The floats are core scalars; their inherent
-//! items are this module's, which a program loads when it names one, so `x.sin()` and `f64::PI`
-//! need no `use` (decision 8700). Names and results are Rust's; none panics but `clamp` (Rust's).
+//! `INFINITY`, `NAN`, `EPSILON`, `MAX`, `MIN_POSITIVE`, …), the elementary functions (`sin`, `cos`,
+//! `sin_cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`,
+//! `atanh`, `exp`, `exp2`, `exp_m1`, `ln`, `log2`, `log10`, `ln_1p`, `powf`, `powi`, `hypot`,
+//! `cbrt`) and the small ones (`total_cmp`, by which floats are sorted, `fract`, `round_ties_even`,
+//! `next_up`, `next_down`, `signum`, `is_sign_negative`, `copysign`, `clamp`, `is_finite`,
+//! `is_infinite`, `to_degrees`, `to_radians`, `div_euclid`, `rem_euclid`), for `f64` and `f32`. The
+//! floats are core scalars; their inherent items are this module's, which a program loads when it
+//! names one, so `x.sin()` and `f64::PI` need no `use` (decision 8700). Names and results are
+//! Rust's; none panics but `clamp` (Rust's).
 //!
 //! Every function is written in Weir over the correctly rounded built-ins, ported from FreeBSD
 //! msun, the fdlibm lineage musl and Rust's `libm` crate carry (credits below and in
 //! THIRD-PARTY.md), never bound to the platform's libm or to LLVM's intrinsics, whose results
 //! differ between platforms and versions: the interpreter, native code on every target and the
 //! simulator give one result, bit for bit, musl's. Each has musl's error, not correctly rounded:
-//! below 1 ULP but `atan2`, `sinh`, `cosh` (below 2) and `tanh` (just past 2), measured against
-//! 300-bit references; CORE-MATH's correctly rounded functions are the upgrade path. The `f32`
-//! functions compute in `f64` and round once, so each is within 0.5 + 2^-28 ULP, correctly
-//! rounded but where the exact value lies that close to a rounding boundary. `powi` is `powf`
-//! at an integer, below 1 ULP, where repeated multiplication drifts (Rust's docs call its
+//! below 1 ULP but `atan2`, `sinh`, `cosh`, `asinh`, `atanh` (below 2), `tanh` and `acosh` (just
+//! past 2), measured against 300-bit references; CORE-MATH's correctly rounded functions are the
+//! upgrade path. The `f32` functions compute in `f64` and round once, so each is within 0.5 + 2^-28
+//! ULP, correctly rounded but where the exact value lies that close to a rounding boundary. `powi`
+//! is `powf` at an integer, below 1 ULP, where repeated multiplication drifts (Rust's docs call its
 //! `powi`'s precision unspecified). There is no `pow` on a float: Rust's `powf` and `powi` say
 //! which exponent.
 // The kernels below are ports of FreeBSD msun (the fdlibm lineage, Copyright (C) 1993-2004 Sun
-// Microsystems, Inc.; s_exp2.c Copyright (c) 2005 David Schultz) and of musl's own `sinh`,
-// `cosh`, `tanh`, `hypot` and `__expo2` (MIT, Copyright © 2005-2020 Rich Felker, et al.), as
-// the Rust `libm` crate 0.2.16 carries them and musl's src/math does (`exp`, `exp2`, `log`,
-// `log2` and `pow` as musl had them before 1.1.20 took ARM's table-driven ones), under their
+// Microsystems, Inc.; s_exp2.c Copyright (c) 2005 David Schultz) and of musl's own `sinh`, `cosh`,
+// `tanh`, `asinh`, `acosh`, `atanh`, `hypot` and `__expo2` (MIT, Copyright © 2005-2020 Rich Felker,
+// et al.), as the Rust `libm` crate 0.2.16 carries them and musl's src/math does (`exp`, `exp2`,
+// `log`, `log2` and `pow` as musl had them before 1.1.20 took ARM's table-driven ones), under their
 // notices: "Permission to use, copy, modify, and distribute this software is freely granted,
-// provided that this notice is preserved", the two-clause BSD licence of s_exp2.c and musl's
-// MIT licence (THIRD-PARTY.md has them). Each keeps its C source's order of operations: no
-// `mul_add` (the sources use no `fma`), every product and sum rounded where the C rounds it, so
-// the interpreter and native code on every target give the same bits. Names are the C ones'
-// (`hx` the high word, `k` the power of two).
+// provided that this notice is preserved", the two-clause BSD licence of s_exp2.c and musl's MIT
+// licence (THIRD-PARTY.md has them). Each keeps its C source's order of operations: no `mul_add`
+// (the sources use no `fma`), every product and sum rounded where the C rounds it, so the
+// interpreter and native code on every target give the same bits. Names are the C ones' (`hx` the
+// high word, `k` the power of two).
+use cmp::{Order};
 use tuple::{};
 
 // 2^1023, the largest power of two, and 2^-1022 times 2^53: the factors `scalbn` steps by.
@@ -1330,6 +1333,49 @@ fn square(x: f64) -> (f64, f64) {
     (hi, xh * xh - hi + 2.0 * xh * xl + xl * xl)
 }
 
+// asinh.c: `sign(x) ln(|x| + sqrt(x² + 1))`, near 0 through `ln_1p`.
+fn asinh64(x: f64) -> f64 {
+    let a = x.abs();
+    let hx = high(a);
+    let y = if hx >= 0x41900000 {
+        // 2^26 up, infinities and NaN: the 1 is lost.
+        ln64(a) + f64::LN_2
+    } else if hx >= 0x40000000 {
+        ln64(2.0 * a + 1.0 / ((a * a + 1.0).sqrt() + a))
+    } else if hx >= 0x3e500000 {
+        ln_1p64(a + a * a / ((a * a + 1.0).sqrt() + 1.0))
+    } else {
+        a
+    };
+    y.copysign(x)
+}
+
+// acosh.c: `ln(x + sqrt(x² - 1))`, near 1 through `ln_1p`. The C leaves a value below 1 to the
+// functions it calls, whose rounding makes some large negative ones a number.
+fn acosh64(x: f64) -> f64 {
+    if x < 1.0 { return f64::NAN };
+    if x < 2.0 {
+        let t = x - 1.0;
+        return ln_1p64(t + (t * t + 2.0 * t).sqrt());
+    }
+    if x < 67108864.0 { return ln64(2.0 * x - 1.0 / (x + (x * x - 1.0).sqrt())) };
+    ln64(x) + f64::LN_2
+}
+
+// atanh.c: `ln((1 + x) / (1 - x)) / 2` through `ln_1p`.
+fn atanh64(x: f64) -> f64 {
+    let a = x.abs();
+    let hx = high(a);
+    let y = if hx < 0x3df00000 {
+        a
+    } else if hx < 0x3fe00000 {
+        0.5 * ln_1p64(2.0 * a + 2.0 * a * a / (1.0 - a))
+    } else {
+        0.5 * ln_1p64(2.0 * (a / (1.0 - a)))
+    };
+    y.copysign(x)
+}
+
 // musl's hypot.c: the squares exact by `square`, scaled by 2^±700 away from overflow and
 // underflow (error below 1 ULP).
 fn hypot64(x: f64, y: f64) -> f64 {
@@ -1504,6 +1550,24 @@ impl f64 {
         tanh64(self)
     }
 
+    /// The inverse hyperbolic sine, accurate near 0 too, where the textbook logarithm cancels. Below
+    /// 2 ULP; O(1).
+    pub fn asinh(self) -> f64 {
+        asinh64(self)
+    }
+
+    /// The inverse hyperbolic cosine, at least 0; NaN below 1. About 2 ULP (musl's: 2.06 the
+    /// largest measured); O(1).
+    pub fn acosh(self) -> f64 {
+        acosh64(self)
+    }
+
+    /// The inverse hyperbolic tangent: an infinity at ±1, NaN outside `[-1, 1]`. Below 2
+    /// ULP; O(1).
+    pub fn atanh(self) -> f64 {
+        atanh64(self)
+    }
+
     /// `e^self`: infinity past about 709.78, 0 below about -745.13. Below 1 ULP; O(1).
     pub fn exp(self) -> f64 {
         exp64(self)
@@ -1567,6 +1631,64 @@ impl f64 {
         self - self.trunc()
     }
 
+    /// Whether the sign bit is set: true of `-0.0` and of a NaN that has it, where `self < 0.0`
+    /// is not.
+    pub fn is_sign_negative(self) -> Bool {
+        self.to_bits() >> 63 == 1
+    }
+
+    /// How `self` stands to `other` in IEEE 754's `totalOrder`, which every value has a place in:
+    /// the negative NaNs, `-inf`, the finite values with `-0.0` before `0.0`, `inf`, the positive
+    /// NaNs. It is `Equal` exactly for equal bits, so unlike `<` and `==` it tells the zeros apart
+    /// and finds a NaN equal to itself. A few integer instructions; Rust's `total_cmp`.
+    ///
+    /// A float has no `Ord`, as a NaN is neither below nor above another value. Sort by this:
+    ///
+    /// ```weir
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let v: Buf<f64> = Buf::from_slice(&[2.5, f64::NAN, -1.0, 0.0, -0.0]);
+    ///     v.sort_by(|a, b| a.total_cmp(b).is_lt());
+    ///     println(f"{v:?}")
+    /// }
+    ///
+    /// //> [-1.0, -0.0, 0.0, 2.5, NaN]
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn total_cmp(&self, other: &f64) -> Order {
+        // A negative value's magnitude bits are flipped, so that a larger one is a lesser integer.
+        let (a, b) = (self.to_bits().wrap::<i64>(), other.to_bits().wrap::<i64>());
+        let a = a ^ ((a >> 63) & 0x7fffffffffffffff);
+        let b = b ^ ((b >> 63) & 0x7fffffffffffffff);
+        if a < b { Less } else if a == b { Equal } else { Greater }
+    }
+
+    /// The least value above `self`: from either zero the least subnormal, from `MAX` infinity.
+    /// A NaN and infinity are their own.
+    pub fn next_up(self) -> f64 {
+        if self == 0.0 { return f64::from_bits(1) };
+        if self.is_nan() || self == Self::INFINITY { return self };
+        let b = self.to_bits();
+        f64::from_bits(if self > 0.0 { b +% 1 } else { b -% 1 })
+    }
+
+    /// The greatest value below `self`: `-(-self).next_up()`.
+    pub fn next_down(self) -> f64 {
+        -(-self).next_up()
+    }
+
+    /// `self` rounded to the nearest integer value, a tie to the even one (`2.5` to 2, `3.5` to
+    /// 4), which adds no bias over many values where [`f64::round`], a tie away from zero, does.
+    /// Keeps the sign of a result of zero.
+    pub fn round_ties_even(self) -> f64 {
+        let x = self.abs();
+        // From 2^52 up every value is an integer; below, the sum's own rounding drops the fraction.
+        if !(x < 4503599627370496.0) { return self };
+        ((x + 4503599627370496.0) - 4503599627370496.0).copysign(self)
+    }
+
     /// 1.0 for a positive `self` (+0.0 included), -1.0 for a negative one (-0.0 included), NaN
     /// for a NaN.
     pub fn signum(self) -> f64 {
@@ -1608,6 +1730,14 @@ impl f64 {
     /// Degrees to radians: `self * (pi / 180)`, Rust's rounding.
     pub fn to_radians(self) -> f64 {
         self * (Self::PI / 180.0)
+    }
+
+    /// The quotient that goes with [`f64::rem_euclid`]: the integer `n` with `self = n * rhs + r`
+    /// and `0 <= r < |rhs|`, `self / rhs` rounded before it is cut to an integer, as Rust's.
+    pub fn div_euclid(self, rhs: f64) -> f64 {
+        let q = (self / rhs).trunc();
+        if !(self % rhs < 0.0) { return q };
+        if rhs > 0.0 { q - 1.0 } else { q + 1.0 }
     }
 
     /// The least non-negative `r` with `self = n * rhs + r` for an integer `n`: `self % rhs`
@@ -1796,6 +1926,22 @@ impl f32 {
         tanh64(f64::from(self)).nearest::<f32>()
     }
 
+    /// The inverse hyperbolic sine, accurate near 0 too, where the textbook logarithm cancels.
+    /// O(1).
+    pub fn asinh(self) -> f32 {
+        asinh64(f64::from(self)).nearest::<f32>()
+    }
+
+    /// The inverse hyperbolic cosine, at least 0; NaN below 1. O(1).
+    pub fn acosh(self) -> f32 {
+        acosh64(f64::from(self)).nearest::<f32>()
+    }
+
+    /// The inverse hyperbolic tangent: an infinity at ±1, NaN outside `[-1, 1]`. O(1).
+    pub fn atanh(self) -> f32 {
+        atanh64(f64::from(self)).nearest::<f32>()
+    }
+
     /// `e^self`: infinity past about 88.72. O(1).
     pub fn exp(self) -> f32 {
         exp64(f64::from(self)).nearest::<f32>()
@@ -1856,6 +2002,48 @@ impl f32 {
         self - self.trunc()
     }
 
+    /// Whether the sign bit is set: true of `-0.0` and of a NaN that has it, where `self < 0.0`
+    /// is not.
+    pub fn is_sign_negative(self) -> Bool {
+        self.to_bits() >> 31 == 1
+    }
+
+    /// How `self` stands to `other` in IEEE 754's `totalOrder`, which every value has a place in:
+    /// the negative NaNs, `-inf`, the finite values with `-0.0` before `0.0`, `inf`, the positive
+    /// NaNs. It is `Equal` exactly for equal bits, so unlike `<` and `==` it tells the zeros apart
+    /// and finds a NaN equal to itself. A few integer instructions; Rust's `total_cmp`.
+    pub fn total_cmp(&self, other: &f32) -> Order {
+        // A negative value's magnitude bits are flipped, so that a larger one is a lesser integer.
+        let (a, b) = (self.to_bits().wrap::<i32>(), other.to_bits().wrap::<i32>());
+        let a = a ^ ((a >> 31) & 0x7fffffff);
+        let b = b ^ ((b >> 31) & 0x7fffffff);
+        if a < b { Less } else if a == b { Equal } else { Greater }
+    }
+
+    /// The least value above `self`: from either zero the least subnormal, from `MAX` infinity.
+    /// A NaN and infinity are their own.
+    pub fn next_up(self) -> f32 {
+        if self == 0.0 { return f32::from_bits(1) };
+        if self.is_nan() || self == Self::INFINITY { return self };
+        let b = self.to_bits();
+        f32::from_bits(if self > 0.0 { b +% 1 } else { b -% 1 })
+    }
+
+    /// The greatest value below `self`: `-(-self).next_up()`.
+    pub fn next_down(self) -> f32 {
+        -(-self).next_up()
+    }
+
+    /// `self` rounded to the nearest integer value, a tie to the even one (`2.5` to 2, `3.5` to
+    /// 4), which adds no bias over many values where [`f32::round`], a tie away from zero, does.
+    /// Keeps the sign of a result of zero.
+    pub fn round_ties_even(self) -> f32 {
+        let x = self.abs();
+        // From 2^23 up every value is an integer; below it, the sum's own rounding drops the fraction.
+        if !(x < 8388608.0f32) { return self };
+        ((x + 8388608.0f32) - 8388608.0f32).copysign(self)
+    }
+
     /// 1.0 for a positive `self` (+0.0 included), -1.0 for a negative one (-0.0 included), NaN
     /// for a NaN.
     pub fn signum(self) -> f32 {
@@ -1895,6 +2083,14 @@ impl f32 {
     /// Degrees to radians: `self * (pi / 180)` in `f32`, as Rust's.
     pub fn to_radians(self) -> f32 {
         self * (Self::PI / 180.0)
+    }
+
+    /// The quotient that goes with [`f32::rem_euclid`]: the integer `n` with `self = n * rhs + r`
+    /// and `0 <= r < |rhs|`, `self / rhs` rounded before it is cut to an integer, as Rust's.
+    pub fn div_euclid(self, rhs: f32) -> f32 {
+        let q = (self / rhs).trunc();
+        if !(self % rhs < 0.0) { return q };
+        if rhs > 0.0 { q - 1.0 } else { q + 1.0 }
     }
 
     /// The least non-negative `r` with `self = n * rhs + r` for an integer `n`, as
