@@ -11337,6 +11337,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-spawn-callback-given-writer** ❌ R-Spawn: a function gives the callback it is handed a capability whose clause writes the region its other parameter names, and the closure relies on a fact it read there
 
+**R-spawn-callback-leaves-task-by-an-included-op** ❌ R-Spawn: a callback given an executor whose effect includes the one with `spawn` leaves a task that reads what the callee then writes
+
 **R-spawn-callback-leaves-task-callee-writes** ❌ R-Spawn: a callback given an executor leaves a task that reads a node, and the callee then writes it
 
 **A-spawn-callback-leaves-task-callee-writes-after** ✅ R-Spawn: a callback given an executor leaves a task that reads a node, which the callee writes once the executor ended (value 9)
@@ -11586,6 +11588,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **A-spawn-payload-borrow-of-local** ✅ R-Spawn: a borrow held in a handle's payload that points at a local is not handed at the written region (value 9)
 
 **R-spawn-recursion-beside-the-task-of-a-helper** ❌ R-Spawn: a function runs itself from a closure that a helper calls beside a task of its own, which enters a capability that views what the function writes
+
+**R-spawn-recursion-by-an-executor-that-includes** ❌ R-Spawn: a function given an executor whose effect includes the one with `spawn` runs itself beside its task, whose capability views what it writes
 
 **R-spawn-recursion-by-closure-with-its-executor** ❌ R-Spawn: a function runs itself from a closure given the executor that a helper installs, beside a task whose capability views what it writes
 

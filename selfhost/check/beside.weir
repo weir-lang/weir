@@ -16,7 +16,7 @@ use std::iter::{Range};
 use std::set::{HashSet};
 use std::string::{String, joined};
 use ast::{Dispatch, Mutability, RegionClass};
-use builtin::{Generational, Op, Raw, Slot};
+use builtin::{Generational, Op, Raw};
 use check::aside;
 use check::aside::{Aside, Of};
 use check::backings;
@@ -26,7 +26,7 @@ use check::cells;
 use check::cells::{Reached};
 use check::cx::{Cx, LocalId, Self_, Source};
 use check::decl;
-use check::decl::{CapParam, FnId, Handler, HandlerId, Held};
+use check::decl::{CapParam, FnId, Handler, HandlerId};
 use check::excl::{param_at};
 use check::entering;
 use check::handled::{once};
@@ -49,6 +49,7 @@ use check::row::{By, Did, Follow, UnitRow, Unit_};
 use check::say_bound::{because};
 use check::say_canon;
 use check::say_task;
+use check::schedule::{hands_over};
 use check::say_task::{Doing, Enters, Runs, Taker};
 use check::show;
 use check::puts::{Put, given_said, said};
@@ -666,11 +667,8 @@ fn nested(cx: &mut Cx, h: Handler, named: &mut Buf<Storage>) with Alloc, Panic {
 // Learns whether the clause or `finally` the unit is resumes a body while such a task may run.
 fn resumes(cx: &mut Cx, u: &UnitRow, tasks: &Buf<Task>, b: &mut Besides) with Alloc, Panic {
     let (Unit_::Clause(h, _) | Unit_::Finally(h)) = u.is else { return };
-    // A device reads what it was handed of the state while the body goes on.
-    let submits = cx.here.trace.calls.iter().any(
-        |c| c.what is Callee::Built(Op::Slot(Slot::Submit)),
-    );
-    if submits { return once(&mut b.around, h) };
+    // A device reads what a field borrows while the body goes on (clause 21).
+    if cx.here.trace.field_lent { return once(&mut b.around, h) };
     if cx.here.trace.pars.iter().any(|p| reads_around(cx, p)) { once(&mut b.branched, h) };
     if tasks.is_empty() { return };
     let t = &cx.here.trace;
@@ -1039,14 +1037,10 @@ fn enter(
 // Adds the tasks that `l`, a callback parameter or a box called at row `row` with `caps`, may leave with
 // each: one runs what the closure captured, or enters another of them, as the bound of that one in the
 // type says (R-Held clause 10).
-fn leaves(
-    cx: &Cx,
-    f: &Follow,
-    l: LocalId,
-    row: usize,
-    caps: Span<InstId>,
-    out: &mut Buf<Task>,
-) with Alloc, Panic {
+fn leaves(cx: &Cx, f: &Follow, l: LocalId, row: usize, caps: Span<InstId>, out: &mut Buf<Task>) with
+    Alloc,
+    Panic,
+{
     let p = callback_of(cx, l);
     let of = called_ty(cx, cx.local_of(l).ty) ?? return;
     for &c in cx.types.caps.at(cx.types.fn_of(of).caps), i in 0usize.. {
@@ -1054,12 +1048,13 @@ fn leaves(
         let on = rows(&cx.here.trace.deps, caps).get(i).copied() ?? return;
         let inside = cx.types.insides.at(cx.types.bound_of(c.bound).inside);
         if inside.is_empty() { continue };
-        // Whichever op takes a task.
-        let ops = rows(&cx.prog.ops, cx.prog.effect(c.effect).ops);
-        let cross = ops.iter().any(|o| {
-            rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No))
-                && crosses(cx, f, cx.here.row, by_of(cx, on), o.name)
-        });
+        // Whichever op takes a task, of the effect or of one that it includes.
+        let its = rows(&cx.prog.effect_ids, cx.prog.effect(c.effect).includes);
+        let cross = its.iter().any(
+            |e| rows(&cx.prog.ops, cx.prog.effect(*e).ops).iter().any(
+                |o| hands_over(cx, *o) && crosses(cx, f, cx.here.row, by_of(cx, on), o.name),
+            ),
+        );
         let made = cx.here.trace.rows[row].line;
         for &x in inside {
             let task = Task::passed(row, on, Buf::new(), cross, made);
@@ -1405,6 +1400,16 @@ handler Meeting(
         let (bodies, tasks) = (cx.here.trace.ranges(), replace(self.tasks, Buf::new()));
         for x in &mut tasks, i in 0usize.. {
             if x.row != act { continue };
+            // One that runs beside its body holds the owners in its state, whose backings it may run.
+            if x.of.is_some() && let Act::Installs(_, vs) = cx.here.trace.rows[act].act {
+                for &v in rows(&cx.here.trace.lists, vs) {
+                    if v == NONE { continue };
+                    for &o in &s.reach(cx, Node::Val(v)) {
+                        let Inst(j) = o.node else { continue };
+                        for &d in &entering::reached(cx, j) { once(&mut x.enters, d) }
+                    }
+                }
+            };
             // What the state of each reaches the task reads.
             for &d in &x.enters {
                 for &w in &unnamed::hands_of(cx, s, d, true, &Buf::new()) {
@@ -3028,7 +3033,8 @@ impl Walk {
             let w = stored(a) ?? continue;
             // What a lock hands its code is the mutex's, which that captured.
             let given = a.root.is_some_and(
-                |l| cx.here.trace.params.contains(&l) && cx.local_of(l).depth != 0
+                |l| cx.here.trace.params.contains(&l)
+                    && cx.local_of(l).depth != 0
                     && !cx.here.trace.is_locked(l),
             );
             once(if given { &mut out.given } else { &mut out.puts }, w)
@@ -3104,9 +3110,7 @@ impl Walk {
         for &p in &x.calls { once(&mut out.calls, p) };
         for a in &x.does { if a.write && let Some(w) = stored(a) { once(&mut out.puts, w) } };
         let runs = x.codes.clone();
-        for b in bodies, i in 0usize.. {
-            if x.body.0 != x.body.1 && *b == x.body { runs.push(i) }
-        };
+        for b in bodies, i in 0usize.. { if x.body.0 != x.body.1 && *b == x.body { runs.push(i) } };
         for &b in &runs {
             let does = code_does(cx, all, bodies, b);
             for &w in &does.puts { once(&mut out.puts, w) };
@@ -3236,7 +3240,11 @@ impl Walk {
         if code.is_none() || found.len() != before || w.puts.is_empty() { return };
         let views = unnamed::led_to(cx, self.s, v);
         for &x in &w.puts {
-            let to = Reached { ty: cx.here.trace.val(v).0, node: Node::Val(v), ..Reached::nothing() };
+            let to = Reached {
+                ty: cx.here.trace.val(v).0,
+                node: Node::Val(v),
+                ..Reached::nothing()
+            };
             if views.contains(&x) && self.may_meet(cx, ran, (&to, None), (x, w)) {
                 return found.push(Entry { row, by: ran.by, of: Enters::Arg(i), writes: x })
             }
@@ -3544,7 +3552,11 @@ fn callback_of(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
     if !origin::is_local(l) { return None };
     let of = row::callback(cx, l)?;
     if !cx.here.trace.params.contains(&of) || cx.local_of(of).depth != 0 { return None };
-    if cx.ty(cx.local_of(of).ty) is Ty::Fn(_) { Some(origin::number(param_at(cx, of))) } else { None }
+    if cx.ty(cx.local_of(of).ty) is Ty::Fn(_) {
+        Some(origin::number(param_at(cx, of)))
+    } else {
+        None
+    }
 }
 
 // The number of the parameter that `l` is, where it is a callback of the unit's own that takes a capability.
