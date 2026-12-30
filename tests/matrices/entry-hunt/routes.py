@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The stream's hunt (docs/agent/rules.md rule 42; docs/research/entry-kernel.md §5).
 
-Subject rules: R-Dyn R-Escape R-Loan R-Migrate R-Par W-ClosureBorrow W-Type
+Subject rules: R-Dyn R-Escape R-Loan R-Migrate R-Par R-Store W-ClosureBorrow W-Type
 
 usage: routes.py --emit DIR (writes `DIR/entry-hunt-<row>.w`). `just matrices entry-hunt` checks every program
 and runs the monitors over the accepted ones (scripts/matrices.py, tests/matrices/list.txt); the results history

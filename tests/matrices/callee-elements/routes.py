@@ -55,12 +55,12 @@ fn two(e: &mut &Int, f: &mut &Int) { *e = *f }
 fn mv(b: &mut [&mut &Int]) { if b.len() > 1 { two(&mut *b[0], &mut *b[1]) } }
 fn mvd(b: &mut [&mut &Int]) { if b.len() > 1 { let q = &0; { let e = &mut b[1]; q = **e }; let d = &mut b[0]; **d = q } }
 fn mvp(b: &mut [&mut &Int]) { match b { [e, f] => two(&mut **e, &mut **f), _ => () } }
-fn mvb(b: &mut Buf<&mut &Int>) { if b.len() > 1 { two(&mut *b[0], &mut *b[1]) } }
+fn mvb(b: &mut Buf<&mut &Int>) with Panic { if b.len() > 1 { two(&mut *b[0], &mut *b[1]) } }
 fn mvbs(b: &mut Buf<&mut &Int>) { mv(&mut b[..]) }
 fn mvt(b: &mut [&mut T]) { if b.len() > 1 { two(&mut b[0].p, &mut b[1].p) } }
 fn mvs(b: Sl) { mv(&mut *b.v) }
 fn mvsm(b: &mut Sl) { mv(&mut *b.v) }
-fn mvh(b: &mut Bh) { mvb(&mut b.v) }
+fn mvh(b: &mut Bh) with Panic { mvb(&mut b.v) }
 fn mvl(b: Lt) { mvsm(b.r) }
 fn mve(b: Es) { match b { V(s) => mv(s), N => () } }
 fn deep(b: &mut [&mut &Int]) { mv(&mut *b) }
@@ -83,7 +83,7 @@ handler Hf(mut s: Sl) for Ev { fn hit() { } finally { mvsm(&mut self.s) } }
 fn lk(b: Sl) with Lock { let m = mutex(b); m.with_lock(|s| { mvsm(s) }) }
 fn lkm(m: &Mutex<Sl>) with Lock { m.with_lock(|s| { mvsm(s) }) }
 fn tup(b: &mut [(Int, &mut &Int)]) { if b.len() > 1 { two(&mut *b[0].1, &mut *b[1].1) } }
-fn nest(b: &mut Buf<Buf<&mut &Int>>) { for e in &mut *b { mvb(e) } }
+fn nest(b: &mut Buf<Buf<&mut &Int>>) with Panic { for e in &mut *b { mvb(e) } }
 fn opts(b: &mut Buf<Option<&mut &Int>>) { let l: Option<&Int> = None; for e in &mut *b { if let Some(r) = e { if let Some(q) = l { **r = q } else { l = Some(**r) } } } }
 fn vals(m: &mut HashMap<Int, &mut &Int>) { let l: Option<&Int> = None; for e in m.values_mut() { if let Some(q) = l { **e = q } else { l = Some(**e) } } }
 """
@@ -128,7 +128,7 @@ ONE = {
     'fldb': ('Alloc, Panic',
         'let z = 0; let p = &z; { let k = Buf::new(); k.push(G { a: &mut p, b: &*x }); let s = Bs { v: k }; for e in &mut s.v { put(e) } }',
         '*p'),
-    'pop': ('Alloc, Panic',
+    'pop': ('Alloc',
         'let z = 0; let p = &z; { let k = Buf::new(); k.push(G { a: &mut p, b: &*x }); if let Some(e) = k.pop() { putv(e) } }',
         '*p'),
     'all': ('Alloc, Panic',
@@ -137,10 +137,10 @@ ONE = {
     'alld': ('Alloc, Panic',
         'let z = 0; let p = &z; { let k = [G { a: &mut p, b: &*x }]; alld(&mut k[..]) }',
         '*p'),
-    'opt': ('Alloc, Panic',
+    'opt': ('Alloc',
         'let z = 0; let p = &z; { let k = Some(G { a: &mut p, b: &*x }); if let Some(e) = &mut k { put(e) } }',
         '*p'),
-    'box': ('Alloc, Panic',
+    'box': ('Alloc',
         'let z = 0; let p = &z; { let k = Box::new(G { a: &mut p, b: &*x }); put(&mut *k) }',
         '*p'),
     'get': ('Alloc, Panic',
@@ -190,7 +190,7 @@ TWO = {
     'mvb': ('Alloc, Panic',
         'let z = 0; let p = &z; let q = &*x; { let v = Buf::new(); v.push(&mut p); v.push(&mut q); mvb(&mut v) }',
         '*p'),
-    'mvbs': ('Alloc, Panic',
+    'mvbs': ('Alloc',
         'let z = 0; let p = &z; let q = &*x; { let v = Buf::new(); v.push(&mut p); v.push(&mut q); mvbs(&mut v) }',
         '*p'),
     'mvh': ('Alloc, Panic',
