@@ -6,7 +6,8 @@
 //! `assert_eq failed: left "a b", right "a\n"`. The detail is formatted into a 4 KiB buffer on
 //! the stack, the most `panic_detail` keeps, so no assertion allocates. Two values whose texts do
 //! not fit in it together are shown from a little before the place where they part:
-//! `assert_eq failed: line 120, byte 5012: left …`, both counted in the `Debug` text.
+//! `assert_eq failed: line 120, byte 5012: left …`, both counted in the `Debug` text. That place is
+//! looked for in the first 16 KiB of each; two that agree so far are shown by how they begin.
 //!
 //! Which form to call. `assert_eq(got, want)` takes the two values, as a call takes its
 //! arguments: a scalar, a `Str`, a byte view `&[u8]` or an `Option` or tuple of those is copied,
@@ -37,7 +38,7 @@ use alloc::{FailAfter};
 use bytes::{contains};
 use cmp::{Eq};
 use debug::{Debug, debugged};
-use string::{Display, render};
+use string::{Display, Utf8View, render};
 use panic::{catch_panic};
 
 // The room for a failure's detail: what `panic_detail` copies at most.
@@ -52,7 +53,7 @@ pub const fn assert(c: Bool, m: Str) with Panic {panic: raise} {
 /// their [`Debug`] text. The values are dropped (`Free`); compare borrows with
 /// [`assert_eq_ref`] to keep them.
 pub fn assert_eq<T: Eq + Debug + drops {Free}>(left: T, right: T) with Panic {panic: raise}, Free {
-    if left != right { fail_apart("assert_eq failed", &left, &right) }
+    if left != right { fail_sides("assert_eq failed", &left, &right) }
 }
 
 /// Panics with `assert_ne failed` if `left` equals `right`; the root's halt names both.
@@ -63,7 +64,7 @@ pub fn assert_ne<T: Eq + Debug + drops {Free}>(left: T, right: T) with Panic {pa
 /// [`assert_eq`] of two borrows: drops nothing, so it serves values in any region and leaves
 /// them usable.
 pub fn assert_eq_ref<T: Eq + Debug>(left: &T, right: &T) with Panic {panic: raise} {
-    if left != right { fail_apart("assert_eq failed", left, right) }
+    if left != right { fail_sides("assert_eq failed", left, right) }
 }
 
 /// [`assert_ne`] of two borrows: drops nothing.
@@ -218,27 +219,22 @@ fn put<T: Display>(w: &mut [u8; DETAIL], at: usize, x: &T) -> usize ensures resu
     if n < DETAIL - at && end <= DETAIL { end } else { DETAIL }
 }
 
-// Copies to `w` from `at` the part of a text that `part` is, `…` where the text goes on `before` it
-// and `after`. A character cut at either end is left out.
+// Copies to `w` from `at` what the text of `len` bytes that `text` begins has from `from` on, at
+// most `most` bytes, with `…` where it goes on before and after. A character cut at either end is
+// left out.
 fn put_part(
     w: &mut [u8; DETAIL],
     at: usize,
-    part: &[u8],
-    before: Bool,
-    after: Bool,
-) -> usize ensures result <= DETAIL {
+    text: &[u8],
+    from: usize,
+    most: usize,
+    len: usize,
+) -> usize with Panic {panic: raise} ensures result <= DETAIL {
+    let part = first(&text[from..], most);
+    let after = from +% part.len() < len;
     while let [0x80..=0xbf, rest @ ..] = part { part = rest };
-    if after {
-        while let [rest @ .., 0x80..=0xbf] = part { part = rest };
-        if let [rest @ .., 0xc0..=0xff] = part { part = rest }
-    };
-    if before { at = put(w, at, "…") };
-    for &b in part {
-        if at < DETAIL {
-            w[at] = b;
-            at += 1
-        }
-    };
+    if from != 0 { at = put(w, at, "…") };
+    at = put(w, at, &Utf8View::prefix(part));
     put(w, at, if after { "…" } else { "" })
 }
 
@@ -247,13 +243,46 @@ fn first(b: &[u8], len: usize) -> &[u8] {
     if len < b.len() { &b[..len] } else { b }
 }
 
-// Panics with `what`, its detail `left <left>, right <right>`.
+// How much of each side's text a failure holds, and what it shows of a longer one: `SHOWN` bytes,
+// from `BEFORE` bytes before the first difference.
+const WINDOW: usize = 16384;
+const SHOWN: usize = 320;
+const BEFORE: usize = 60;
+
+// Panics with `what`, its detail both values, each formatted once.
 fn fail_sides<T: Debug>(what: Str, left: &T, right: &T) -> ! with Panic {panic: raise} {
+    let (x, y) = ([0u8; WINDOW], [0u8; WINDOW]);
+    let m = render(&debugged(left), &mut x, 0);
+    let n = render(&debugged(right), &mut y, 0);
+    fail_texts(what, first(&x, m), m, first(&y, n), n)
+}
+
+// `fail_sides` of the texts of `m` and `n` bytes that `a` and `b` begin. Apart from it, as every
+// type compared has a copy of that one.
+fn fail_texts(what: Str, a: &[u8], m: usize, b: &[u8], n: usize) -> ! with Panic {panic: raise} {
     let w = [0u8; DETAIL];
-    let at = put(&mut w, 0, "left ");
-    at = put(&mut w, at, &debugged(left));
+    let (at, from, most) = (0usize, 0usize, DETAIL);
+    // What stands between the two takes less than 32 bytes.
+    if m +| n > DETAIL -% 32 {
+        // A line's end is an escape in the text, `\n`, whose `\` is not itself escaped.
+        let (i, line, escaped) = (0usize, 1usize, false);
+        while i < a.len() && i < b.len() && a[i] == b[i] {
+            if escaped && a[i] == b'n' { line += 1 };
+            escaped = a[i] == b'\\' && !escaped;
+            i += 1
+        };
+        if i == a.len() && i == b.len() {
+            most = DETAIL / 2 - 64
+        } else {
+            at = put(&mut w, 0, f"line {line}, byte {i}: ");
+            from = i -| BEFORE;
+            most = SHOWN
+        }
+    };
+    at = put(&mut w, at, "left ");
+    at = put_part(&mut w, at, a, from, most, m);
     at = put(&mut w, at, ", right ");
-    at = put(&mut w, at, &debugged(right));
+    at = put_part(&mut w, at, b, from, most, n);
     panic_detail(what, &w[..at])
 }
 
@@ -266,82 +295,6 @@ fn fail_search(what: Str, haystack: &[u8], needle: &[u8]) -> ! with Panic {panic
     at = put(&mut w, at, ", haystack ");
     at = put(&mut w, at, &debugged(&haystack));
     panic_detail(what, &w[..at])
-}
-
-// What `fail_apart` holds of each long text at a time, and what it shows of it: `SHOWN` bytes, from
-// `BEFORE` bytes before the difference. Windows overlap by both, so all it shows is in one.
-const WINDOW: usize = 16384;
-const SHOWN: usize = 320;
-const BEFORE: usize = 60;
-
-// `fail_sides`, but of two texts that do not fit only what is about the first place they differ
-// in, with its line and byte. Each window formats both texts anew: time quadratic in the length
-// past `WINDOW`, for no allocation.
-fn fail_apart<T: Debug>(what: Str, left: &T, right: &T) -> ! with Panic {panic: raise} {
-    let (x, y) = ([0u8; WINDOW], [0u8; WINDOW]);
-    let s = Search { skip: 0, line: 1, escaped: false };
-    loop {
-        let m = render(&debugged(left), &mut x, s.skip);
-        let n = render(&debugged(right), &mut y, s.skip);
-        // Texts that fit are shown whole.
-        if m +| n < DETAIL -% 32 || !s.goes_on(what, &x, m, &y, n) { break }
-    };
-    fail_sides(what, left, right)
-}
-
-// How far `fail_apart` is: the window's first byte, the line of the next one to compare, and whether
-// it is after a `\` that begins an escape.
-struct Search: copy {
-    skip: usize,
-    line: usize,
-    escaped: Bool,
-}
-
-impl Search {
-    // Panics where the windows `x` and `y`, of texts of `m` and `n` bytes, differ; else goes to the
-    // next, or answers `false` at the end of a text. Apart from `fail_apart`, whose code every
-    // type compared has a copy of.
-    fn goes_on(
-        &mut self,
-        what: Str,
-        x: &[u8; WINDOW],
-        m: usize,
-        y: &[u8; WINDOW],
-        n: usize,
-    ) -> Bool with Panic {panic: raise} {
-        let left = (if m < n { m } else { n }) -| self.skip;
-        let last = left <= WINDOW -% SHOWN;
-        let end = if last { left } else { WINDOW -% SHOWN };
-        for i in (if self.skip == 0 { 0 } else { BEFORE })..end {
-            if x[i] != y[i] {
-                let w = [0u8; DETAIL];
-                let from = i -| BEFORE;
-                let at = put(&mut w, 0, f"line {self.line}, byte {self.skip +% i}: left ");
-                at = put_shown(&mut w, at, x, self.skip, from, m);
-                at = put(&mut w, at, ", right ");
-                at = put_shown(&mut w, at, y, self.skip, from, n);
-                panic_detail(what, &w[..at])
-            };
-            if self.escaped && x[i] == b'n' { self.line +%= 1 };
-            self.escaped = x[i] == b'\\' && !self.escaped
-        };
-        self.skip +%= WINDOW -% SHOWN -% BEFORE;
-        !last
-    }
-}
-
-// Puts what is shown of a text of `len` bytes from `from` in its window at `skip`.
-fn put_shown(
-    w: &mut [u8; DETAIL],
-    at: usize,
-    window: &[u8; WINDOW],
-    skip: usize,
-    from: usize,
-    len: usize,
-) -> usize with Panic {panic: raise} ensures result <= DETAIL {
-    let part = first(&window[from..], len -| skip -| from);
-    let part = first(part, SHOWN);
-    put_part(w, at, part, skip +% from != 0, skip +% from +% part.len() < len)
 }
 
 // Panics with `what`, its detail `<open><x>)` (`Some(3)`, `Err("bad")`), `x` dropped first.

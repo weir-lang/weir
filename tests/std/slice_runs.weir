@@ -1,0 +1,142 @@
+// `common_prefix_len`, `equal_range`, `equal_range_by` and `chunk_by` against element-by-element
+// references: every array of up to 6 elements over 3 values (sorted for the ranges), then sorted
+// ones of up to 40 elements with runs of every length, whose searches also take few comparisons.
+use std::buf::{Buf};
+use std::cmp::{Ord};
+use std::iter::{Iterator};
+use std::slice::{common_prefix_len};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// Array `k` of the `3^n` of `n` elements.
+fn nth(n: usize, k: usize) -> Buf<usize> with Alloc {
+    let v = Buf::with_capacity(n);
+    let k = k;
+    for _i in 0..n {
+        v.push(k % 3);
+        k /= 3
+    };
+    v
+}
+
+// The view of the elements equal to `x` begins after the smaller ones and holds them all; where
+// there are none it is empty.
+fn ranges(v: &Buf<usize>, x: usize) -> usize with Free, Panic {
+    let run = v.equal_range(&x);
+    let below = v.iter().filter(|e| **e < x).count();
+    assert_eq(run.len(), v.iter().filter(|e| **e == x).count());
+    for &e in run { assert_eq(e, x) };
+    let calls = 0;
+    let by = v.equal_range_by(|e| {
+        calls += 1;
+        e.cmp(&x)
+    });
+    assert_eq(by.len(), run.len());
+    assert_eq(below, v.partition_point(|e| *e < x));
+    calls
+}
+
+// Each run is neighbours that `same` accepts, and between two runs it does not.
+fn runs(v: &Buf<usize>) with Free, Panic {
+    let at = 0;
+    for run in v.chunk_by(|a, b| a == b) {
+        assert(!run.is_empty(), "an empty run");
+        assert(at == 0 || v[at - 1] != run[0], "a run cut short");
+        for &x in run {
+            assert_eq(x, run[0]);
+            assert_eq(x, v[at]);
+            at += 1
+        }
+    };
+    assert_eq(at, v.len())
+}
+
+fn prefix(a: &[usize], b: &[usize]) with Panic {
+    let n = common_prefix_len(a, b);
+    assert(n <= a.len() && n <= b.len(), "past an end");
+    assert(&a[..n] == &b[..n], "a difference inside");
+    if n < a.len() && n < b.len() { assert(a[n] != b[n], "short") }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    // Every array to 4 elements here, those of 5 and 6 in the tests.
+    let count = 1;
+    for n in 0..5usize {
+        for k in 0..count {
+            let v = nth(n, k);
+            runs(&v);
+            v.sort();
+            for x in 0..4usize {
+                ranges(&v, x);
+            }
+        };
+        count *= 3
+    };
+    // Neighbours compared, not first and last: ascents.
+    let steps = [1, 2, 3, 3, 1, 5, 4];
+    for up in steps.chunk_by(|a, b| a < b) { println(f"{up:?}") };
+    // A closure that writes what it captures, and one that reads a table beside the slice.
+    let calls = 0;
+    let group = [0, 0, 1, 1, 0];
+    let runs = [0usize, 1, 2, 3, 4].chunk_by(|a, b| {
+        calls += 1;
+        group[*a] == group[*b]
+    }).count();
+    println(f"{runs} runs, {calls} calls");
+    // Elements that own storage.
+    let names = [String::from_str("ann"), String::from_str("bob"), String::from_str("bob")];
+    println(f"{names.equal_range(&String::from_str("bob")).len()}");
+    println(f"{names[1..].common_prefix_len(&names[2..])}");
+    let units = [(), (), ()];
+    println(f"{units.chunk_by(|_a, _b| true).count()} {units.chunk_by(|_a, _b| false).count()}")
+}
+
+#[test]
+fn arrays_of_five() with Alloc, Panic {
+    for k in 0..243usize { runs(&nth(5, k)) }
+}
+
+#[test]
+fn arrays_of_six() with Alloc, Panic {
+    for k in 0..729usize { if k % 3 != k / 3 % 3 { runs(&nth(6, k)) } }
+}
+
+#[test]
+fn arrays_of_six_with_equal_starts() with Alloc, Panic {
+    for k in 0..729usize { if k % 3 == k / 3 % 3 { runs(&nth(6, k)) } }
+}
+
+#[test]
+fn prefixes() with Alloc, Panic {
+    for n in 0..4usize {
+        for m in 0..4usize {
+            for i in 0..27usize {
+                for j in 0..27usize { if i < 3 || j == i { prefix(&nth(n, i), &nth(m, j)) } }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_runs() with Alloc, Panic {
+    for n in [0, 1, 2, 5, 8, 13, 24, 40] {
+        for w in [1, 2, 7, 40] {
+            let v: Buf<usize> = Buf::new();
+            for i in 0..n { v.push(i / w * 2) };
+            let x = n / 2 / w * 2;
+            assert(ranges(&v, x) <= 16, "more than 2 log2 n and 2 log2 m calls");
+            ranges(&v, x + 1);
+        }
+    }
+}
+
+//> [1, 2, 3]
+//> [3]
+//> [1, 5]
+//> [4]
+//> 3 runs, 4 calls
+//> 2
+//> 1
+//> 1 3
+//> outcome: value ()
+//> trace:

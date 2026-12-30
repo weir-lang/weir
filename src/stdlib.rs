@@ -142,6 +142,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("sync.iface", include_str!("../std/sync.iface")),
     ("task.weir", include_str!("../std/task.weir")),
     ("task.iface", include_str!("../std/task.iface")),
+    ("tempdir.weir", include_str!("../std/tempdir.weir")),
+    ("tempdir.iface", include_str!("../std/tempdir.iface")),
     ("test.weir", include_str!("../std/test.weir")),
     ("test.iface", include_str!("../std/test.iface")),
     ("text.weir", include_str!("../std/text.weir")),

@@ -32,28 +32,42 @@ use option::{};
 use slice::{};
 
 /// The edges of a directed graph, those that leave a node beside each other. Nodes are named by `I`
-/// (`std::id`'s `Id`: an integer, or a type of the program's own over one); an edge is what it leads
-/// to, a node, or a `T` that says more, such as a node and a weight. It does not change: it is made
-/// anew of other pairs.
-pub struct Edges<I, T> {
-    // Those of node `n` are `to[at[n]..at[n + 1]]`.
+/// (`std::id`'s `Id`: an integer, or a type of the program's own over one), and an edge is the node
+/// it leads to: what else is known of it, a weight or a reason, stays in the caller's list of
+/// pairs. A graph does not change: it is made anew of other pairs.
+pub struct Edges<I> {
+    // Those of node `n` are `to[at[n]..at[n + 1]]`. Every one is a node, and `I` names each node.
     at: Buf<usize>,
-    to: Buf<T>,
+    to: Buf<I>,
 }
 
-impl<I: Id + copy, T: copy + owned, r> Edges<I, T> in r {
+const MANY: Str = "a graph has fewer than 2^31 nodes, and no more than its id type has numbers";
+const NOWHERE: Str = "an edge of a graph is from one of its nodes to another";
+
+// The id of node `n`: `Edges::from_pairs` has asked for that of the last.
+fn node<I: Id>(n: usize) -> I with Panic {panic: raise} {
+    I::of(n).expect(MANY)
+}
+
+impl<I: Id + copy + owned, r> Edges<I> in r {
     /// The graph of the nodes numbered `0..nodes` with an edge for each pair `(from, to)`, the edges
-    /// of a node in the order of their pairs; a pair that comes twice is two edges. A `panic` where a
-    /// `from` is no node. Two passes over the pairs, two allocations.
-    pub fn from_pairs(nodes: usize, pairs: &[(I, T)]) -> Edges<I, T> in r with
+    /// of a node in the order of their pairs; a pair that comes twice is two edges. Two passes over
+    /// the pairs, two allocations.
+    ///
+    /// All that can be wrong with a graph is a `panic` here: a pair of which either is no node, 2^31
+    /// nodes, or more than `I` has numbers. The others below panic only at a node they are handed
+    /// that is none, or for an `Id` that breaks its contract.
+    pub fn from_pairs(nodes: usize, pairs: &[(I, I)]) -> Edges<I> in r with
         Alloc in r,
         Panic {panic: raise},
     {
+        if nodes >> 31 != 0 || 0 < nodes && I::of(nodes - 1).is_none() { panic(MANY) };
         // `at[n + 2]` counts the edges of `n`; summed, `at[n + 1]` is where they start, and once
         // each edge has moved it by one it is where they end, so where those of `n + 1` start.
         let at: Buf<usize> in r = Buf::new();
-        at.resize_with(nodes +| 2, || 0);
-        for (from, _) in pairs {
+        at.resize_with(nodes + 2, || 0);
+        for (from, to) in pairs {
+            if nodes <= from.index() || nodes <= to.index() { panic(NOWHERE) };
             let n = &mut at[from.index() + 2];
             *n += 1
         };
@@ -62,12 +76,8 @@ impl<I: Id + copy, T: copy + owned, r> Edges<I, T> in r {
             sum += *n;
             *n = sum
         };
-        let to: Buf<T> in r = Buf::new();
-        let Some(&(_, any)) = pairs.first() else {
-            at.pop();
-            return Edges { at, to }
-        };
-        to.resize_with(pairs.len(), || any);
+        let to: Buf<I> in r = Buf::new();
+        if let Some(&(_, any)) = pairs.first() { to.resize_with(pairs.len(), || any) };
         for &(from, x) in pairs {
             let next = &mut at[from.index() + 1];
             let place = &mut to[*next];
@@ -79,7 +89,7 @@ impl<I: Id + copy, T: copy + owned, r> Edges<I, T> in r {
     }
 }
 
-impl<I, T> Edges<I, T> {
+impl<I> Edges<I> {
     /// How many nodes there are.
     pub fn nodes(&self) -> usize {
         self.at.len() -% 1
@@ -91,9 +101,9 @@ impl<I, T> Edges<I, T> {
     }
 }
 
-impl<I: Id, T> Edges<I, T> {
+impl<I: Id> Edges<I> {
     /// The edges that leave `n`, in the order of their pairs, or a `panic` when there is no such node.
-    pub fn of(&self, n: I) -> &{self} [T] with Panic {panic: raise} {
+    pub fn of(&self, n: I) -> &{self} [I] with Panic {panic: raise} {
         let k = n.index();
         &self.to[self.at[k]..self.at[k + 1]]
     }
@@ -110,20 +120,19 @@ struct Visit: forget copy {
     looped: Bool,
 }
 
-const FULL: Str = "a graph has fewer than 2^31 nodes";
-
-impl<I: Id + copy + forget + owned, r> Edges<I, I> in r {
+impl<I: Id + copy + forget + owned, r> Edges<I> in r {
     /// The graph with every edge turned round: who leads to a node.
-    pub fn reversed(&self) -> Edges<I, I> in r with Alloc in r, Panic {panic: raise} {
+    pub fn reversed(&self) -> Edges<I> in r with Alloc in r, Panic {panic: raise} {
         let pairs: Buf<(I, I)> in r = Buf::with_capacity(self.to.len());
         for n in 0..self.nodes() {
-            let from = I::of(n).expect(FULL);
+            let from = node(n);
             for &to in self.of(from) { pairs.push((to, from)) }
         };
         Edges::from_pairs(self.nodes(), &pairs)
     }
 
-    /// The nodes of `from` and all that edges lead to from them, at any distance.
+    /// The nodes of `from` and all that edges lead to from them, at any distance, or a `panic` where
+    /// one of `from` is no node.
     pub fn reached(&self, from: &[I]) -> BitSet<I> in r with Alloc in r, Panic {panic: raise} {
         let met: BitSet<I> in r = BitSet::new();
         let left: Buf<I> in r = Buf::new();
@@ -134,8 +143,7 @@ impl<I: Id + copy + forget + owned, r> Edges<I, I> in r {
 
     /// The strongly connected components: two nodes are of one where each reaches the other, so
     /// every node is of one, often alone. They are numbered so that an edge never leads to a
-    /// greater number: of calls, each function comes after those it calls. A `panic` where an edge
-    /// leads to no node, or at 2^31 nodes.
+    /// greater number: of calls, each function comes after those it calls.
     ///
     /// ```weir
     /// use std::graph::{Edges};
@@ -157,7 +165,6 @@ impl<I: Id + copy + forget + owned, r> Edges<I, I> in r {
     /// ```
     pub fn components(&self) -> Components<I> in r with Alloc in r, Panic {panic: raise} {
         let nodes = self.nodes();
-        if nodes >> 31 != 0 { panic(FULL) };
         // Tarjan's algorithm, its stack of calls a buffer. A node's `low` is 0 until it is met, then
         // the least `met` of what it is known to reach that has no component yet, and once it has one,
         // number `g`, `u32::MAX - g`, which is more than any `met`: no test tells the two apart.
@@ -175,7 +182,7 @@ impl<I: Id + copy + forget + owned, r> Edges<I, I> in r {
             count += 1;
             let v = Visit { node: root, next: self.at[root], met: count, looped: false };
             low[root] = count;
-            open.push(I::of(root).expect(FULL));
+            open.push(node(root));
             let least = count;
             loop {
                 if v.next < self.at[v.node + 1] {
@@ -200,7 +207,7 @@ impl<I: Id + copy + forget + owned, r> Edges<I, I> in r {
                 if least == v.met {
                     // All that was met since is of its component.
                     let from = open.len();
-                    let g = u32::MAX - u32::try_from(starts.len()).expect(FULL);
+                    let g = u32::MAX - starts.len().wrap::<u32>();
                     loop {
                         from -= 1;
                         let w = open[from].index();
@@ -208,7 +215,7 @@ impl<I: Id + copy + forget + owned, r> Edges<I, I> in r {
                         if w == v.node { break }
                     };
                     cyclic.push(v.looped || from + 1 < open.len());
-                    starts.push(u32::try_from(members.len()).expect(FULL));
+                    starts.push(members.len().wrap::<u32>());
                     members.extend_from_slice(&open[from..]);
                     open.truncate(from)
                 } else {
@@ -223,7 +230,7 @@ impl<I: Id + copy + forget + owned, r> Edges<I, I> in r {
             }
         };
         for g in &mut low { *g = u32::MAX - *g };
-        starts.push(u32::try_from(nodes).expect(FULL));
+        starts.push(nodes.wrap::<u32>());
         Components { of: low, members, starts, cyclic }
     }
 

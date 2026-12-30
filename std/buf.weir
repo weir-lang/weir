@@ -101,6 +101,13 @@ fn grown<T: linear>(cap: usize) -> usize {
     if more < least { least } else { more }
 }
 
+// What a length past `usize::MAX`, which only elements of no size can reach, ends in: a request no
+// allocator grants, so it fails as an exhausted one does.
+fn too_long<T: linear, r>(_of: Ptr<T> in r) with Alloc in r {
+    let p: Ptr<u8> in r = alloc_raw::<u8>(usize::MAX);
+    unsafe { free_raw(p, usize::MAX) }
+}
+
 impl<T: linear, r> Buf<T> in r {
     /// An empty buffer with storage for `cap` elements, allocated now (`Alloc`).
     pub fn with_capacity(cap: usize) -> Buf<T> in r with Alloc in r {
@@ -126,6 +133,7 @@ impl<T: linear, r> Buf<T> in r {
     /// Grows the storage to hold at least `extra` more elements (at least doubling). A failing
     /// allocation leaves the buffer as it was, so it serves linear elements too.
     pub fn reserve(&mut self, extra: usize) with Alloc in r {
+        if size_of::<T>() == 0 && extra > usize::MAX -% self.len { too_long(self.data) };
         let need = self.len.saturating_add(extra);
         if self.cap < need {
             let doubled = grown::<T>(self.cap);
@@ -142,6 +150,7 @@ impl<T: linear, r> Buf<T> in r {
     /// for the last growth of a buffer that is then kept. Repeated, each call moves every element,
     /// where [`Buf::reserve`] is amortised. A failing allocation leaves the buffer as it was.
     pub fn reserve_exact(&mut self, extra: usize) with Alloc in r {
+        if size_of::<T>() == 0 && extra > usize::MAX -% self.len { too_long(self.data) };
         let need = self.len.saturating_add(extra);
         if self.cap < need {
             unsafe {
@@ -212,7 +221,8 @@ impl<T: linear, r> Buf<T> in r {
     /// Exchanges the elements `lo..hi` with all of `other`'s, each run keeping its order: `other`
     /// ends up holding what the range held. With `other` empty it takes a range out; with
     /// `lo == hi` it moves elements in; else it replaces and hands back what it replaced. Nothing
-    /// is destroyed and both keep their storage, so one buffer serves many calls. `lo` must be at
+    /// is destroyed and both keep their storage, so one buffer serves many calls
+    /// ([`Buf::swap_range_checked`], as a call ends what was known of both lengths). `lo` must be at
     /// most `hi`, `hi` at most `self.len`. The elements after the range move once. Room is made
     /// first, so a failing allocation leaves both as they were.
     ///
@@ -242,19 +252,18 @@ impl<T: linear, r> Buf<T> in r {
         // into the slots the tail left, which moves up before them and down after. Each length
         // covers its slots again before anything else runs.
         unsafe {
-            let (a, b) = (ptr_offset(self.data, lo), other.data);
             for k in 0..both {
-                let x = ptr_read(ptr_offset(a, k));
-                ptr_write(ptr_offset(a, k), ptr_read(ptr_offset(b, k)));
-                ptr_write(ptr_offset(b, k), x)
+                let x = ptr_read(ptr_offset(self.data, lo +% k));
+                ptr_write(ptr_offset(self.data, lo +% k), ptr_read(ptr_offset(other.data, k)));
+                ptr_write(ptr_offset(other.data, k), x)
             }
-            let (from, rest) = (ptr_offset(self.data, hi), ptr_offset(a, into));
             if out < into {
-                ptr_move(from, rest, left);
-                ptr_copy(ptr_offset(b, both), ptr_offset(a, both), into -% out)
+                ptr_move(ptr_offset(self.data, hi), ptr_offset(self.data, lo +% into), left);
+                ptr_copy(ptr_offset(other.data, both), ptr_offset(self.data, hi), into -% out)
             } else if into < out {
-                ptr_copy(ptr_offset(a, both), ptr_offset(b, both), out -% into);
-                ptr_move(from, rest, left)
+                let gap = lo +% into;
+                ptr_copy(ptr_offset(self.data, gap), ptr_offset(other.data, both), out -% into);
+                ptr_move(ptr_offset(self.data, hi), ptr_offset(self.data, gap), left)
             };
             self.len = lo +% into +% left;
             other.len = out;
@@ -1038,6 +1047,9 @@ impl<T: drops {Alloc}, r> Buf<T> in r {
     /// ```
     pub fn push(&mut self, x: T) with Alloc in r {
         if self.len == self.cap {
+            if size_of::<T>() == 0 && self.cap == usize::MAX {
+                too_long(self.data) on_abort { destroy x }
+            };
             let cap = grown::<T>(self.cap);
             // Grown in place where the allocator can, else moved (decision 1241). A failing
             // allocation (a fallible `Alloc`, design §1.4) leaves the buffer as it was and drops
@@ -1380,12 +1392,12 @@ impl<T: drops {Free}, r> Buf<T> in r {
     /// one pass, O(n) calls of `keep`. A `keep` that aborts leaves the element it was judging and
     /// those after it in the buffer.
     pub fn retain(&mut self, keep: fn(&T) -> Bool) with Free in r {
-        let (n, p) = (self.len, self.data);
+        let n = self.len;
         let kept = 0usize;
         for i in 0..n {
             if i < self.len {
                 let yes = keep(self.get_ref(i)) on_abort { self.close_gap(kept, i) };
-                kept = settle(p, kept, i, yes)
+                kept = settle(self.data, kept, i, yes)
             }
         }
         self.close_gap(kept, n)
@@ -1393,24 +1405,26 @@ impl<T: drops {Free}, r> Buf<T> in r {
 
     /// [`Buf::retain`] whose `keep` may change the element it judges (Rust's `retain_mut`).
     pub fn retain_mut(&mut self, keep: fn(&mut T) -> Bool) with Free in r {
-        let (n, p) = (self.len, self.data);
+        let n = self.len;
         let kept = 0usize;
         for i in 0..n {
             if i < self.len {
                 let yes = keep(self.get_mut(i)) on_abort { self.close_gap(kept, i) };
-                kept = settle(p, kept, i, yes)
+                kept = settle(self.data, kept, i, yes)
             }
         }
         self.close_gap(kept, n)
     }
 }
 
-impl<T: owned, r> Buf<T> in r {
-    /// An iterator that takes out the elements `p` accepts and leaves the others, in order (Rust's
-    /// `extract_if` over the whole buffer). Each pull goes on to the next element `p` accepts;
-    /// dropping the iterator early keeps those `p` was not asked about. The elements kept move
-    /// down once each. The elements hold no borrow (`T: owned`), as `p` is asked again while the
-    /// iterator holds the buffer. To destroy what is removed, use [`Buf::retain_mut`].
+impl<T: owned + drops {Alloc}, r> Buf<T> in r {
+    /// Takes the elements `gone` accepts out into an iterator that owns them, in order, and leaves
+    /// the others, in order (Rust's `extract_if`, which asks as it is pulled). `gone` runs on every
+    /// element in the call itself and may change it; the iterator holds nothing of the buffer, so a
+    /// loop over it may push an element back, and what an early `break` leaves is destroyed. O(n)
+    /// moves, and room for the elements removed is allocated as they are met. If `gone` aborts, or
+    /// an allocation does, every element is still in the buffer, those accepted so far after those
+    /// kept. To destroy what is removed, [`Buf::retain_mut`] allocates nothing.
     ///
     /// ```weir
     /// use std::buf::{Buf};
@@ -1418,7 +1432,7 @@ impl<T: owned, r> Buf<T> in r {
     ///
     /// fn main() with Alloc, Stdout {
     ///     let jobs = Buf::from_slice(&[4, 7, 1, 8, 6]);
-    ///     for x in jobs.extract_if(|x| *x > 5) { println(&x) };
+    ///     for x in jobs.drain_if(|x| *x > 5) { println(&x) };
     ///     println(&joined(&jobs, " "));
     /// }
     ///
@@ -1429,49 +1443,49 @@ impl<T: owned, r> Buf<T> in r {
     /// //> outcome: value ()
     /// //> trace:
     /// ```
-    pub fn extract_if<P: Fn(&mut T) -> Bool>(&mut self, p: P) -> BufExtractIf<T, P> in r {
-        unsafe {
-            BufExtractIf { data: self.data, n: self.len, len: &mut self.len, i: 0, kept: 0, p }
-        }
-    }
-}
-
-// The slots `..kept` and `i..n` hold elements, those between none, between any two steps: the glue
-// closes the gap, an abort in `p` included, which leaves `i` at the element it judged. It holds the
-// buffer by its length, `&mut` for as long as it lives, so nothing else reads or grows the storage;
-// through a `&mut Buf` each pull would count as a change of the buffer's shape and end the loan.
-/// The iterator `Buf::extract_if` returns: the elements its closure accepts, by value.
-pub struct BufExtractIf<T, P>: destruct unsafe portable(T, P) {
-    data: Ptr<T>,
-    len: &mut usize,
-    n: usize,
-    i: usize,
-    kept: usize,
-    p: P,
-} drop {
-    unsafe {
-        let left = self.n -% self.i;
-        ptr_move(ptr_offset(self.data, self.i), ptr_offset(self.data, self.kept), left);
-        *self.len = self.kept +% left;
-    }
-}
-
-impl<T: owned, P: Fn(&mut T) -> Bool> Iterator for BufExtractIf<T, P> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<T> with P::E {
-        let data = self.data;
-        while self.i < self.n {
-            let i = self.i;
-            unsafe {
-                let taken = (self.p)(ptr_mut(ptr_offset(data, i)));
-                self.i = i +% 1;
-                if taken { return Some(ptr_read(ptr_offset(data, i))) };
-                if self.kept < i { ptr_copy(ptr_offset(data, i), ptr_offset(data, self.kept), 1) };
-                self.kept +%= 1
+    pub fn drain_if(&mut self, gone: fn(&mut T) -> Bool) -> BufIntoIter<T> in r with Alloc in r {
+        let out: Buf<T> in r = Buf::new();
+        let n = self.len;
+        let kept = 0usize;
+        for i in 0..n {
+            if i < self.len {
+                let taken = gone(self.get_mut(i)) on_abort { self.put_back(&mut out, kept) };
+                if taken {
+                    out.reserve(1) on_abort { self.put_back(&mut out, kept) };
+                    self.move_out(i, &mut out)
+                } else {
+                    self.move_down(kept, i);
+                    kept +%= 1
+                }
             }
         }
-        None
+        self.close_gap(kept, n);
+        out.into_iter()
+    }
+
+    // The steps of `drain_if`. Safety: before each the slots `..kept` and `i..len` hold elements,
+    // and the `i - kept` between none, their elements being `out`'s.
+    fn move_out(&mut self, i: usize, out: &mut Buf<T> in r) {
+        if out.len < out.cap {
+            unsafe {
+                ptr_copy(ptr_offset(self.data, i), ptr_offset(out.data, out.len), 1);
+                out.len +%= 1;
+            }
+        }
+    }
+
+    fn move_down(&mut self, kept: usize, i: usize) {
+        if kept < i {
+            unsafe { ptr_copy(ptr_offset(self.data, i), ptr_offset(self.data, kept), 1) }
+        }
+    }
+
+    // Fills the gap at `kept` with the elements that left it.
+    fn put_back(&mut self, out: &mut Buf<T> in r, kept: usize) {
+        unsafe {
+            ptr_copy(out.data, ptr_offset(self.data, kept), out.len);
+            out.len = 0;
+        }
     }
 }
 
@@ -1480,7 +1494,7 @@ impl<T: drops {Free}, r> Buf<T> in r {
     /// before it, and destroys it: consecutive runs `same` joins keep their first element
     /// (Rust's `dedup_by`, the later element first). One pass, O(n) calls of `same`.
     pub fn dedup_by(&mut self, same: fn(&T, &T) -> Bool) with Free in r {
-        let (n, p) = (self.len, self.data);
+        let n = self.len;
         if n == 0 { return };
         let kept = 1usize;
         for i in 1..n {
@@ -1489,7 +1503,7 @@ impl<T: drops {Free}, r> Buf<T> in r {
                 let joined = same(self.get_ref(i), self.get_ref(last)) on_abort {
                     self.close_gap(kept, i)
                 };
-                kept = settle(p, kept, i, !joined)
+                kept = settle(self.data, kept, i, !joined)
             }
         }
         self.close_gap(kept, n)

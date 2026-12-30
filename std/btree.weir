@@ -839,6 +839,14 @@ fn find_by<K, V>(m: &BTreeMap<K, V>, f: fn(&K) -> Order) -> usize {
     MAX_LEN
 }
 
+// What `f` answers of an entry, which it may write. A function, since the match in `pop_first_if`
+// itself, which goes on to move an entry out, is R-Loan.
+fn asked<K, V>(x: &mut Entry<K, V>, f: fn(&K, &mut V) -> Bool) -> Bool {
+    match x {
+        E(k, v) => f(&*k, v),
+    }
+}
+
 impl<K, V> BTreeMap<K, V> {
     /// The number of entries. O(1).
     pub fn len(&self) -> usize {
@@ -1113,10 +1121,7 @@ impl<K: Ord, V> BTreeMap<K, V> {
         let p = first_path(self);
         let e = front(self, &p);
         if e >= self.entries.len() { return None };
-        let goes = match &mut self.entries[e] {
-            E(k, v) => gone(&*k, v),
-        };
-        if goes { take_at(self, p) } else { None }
+        if asked(&mut self.entries[e], gone) { take_at(self, p) } else { None }
     }
 
     /// Removes and answers the entry with the greatest key, or `None` when the map is empty.
@@ -1392,23 +1397,34 @@ impl<K: Ord + drops {Alloc}, V: drops {Alloc}, r> BTreeMap<K, V> in r {
     pub fn append(&mut self, other: &mut BTreeMap<K, V> in r) with Alloc in r {
         self.make_room(other.entries.len());
         fell(other);
-        while let Some(E(k, v)) = other.entries.pop() {
-            match locate(self, &k) {
-                Ok(e) => {
-                    destroy k;
-                    let _ = self.replace_value(e, v);
-                },
-                Err(p) => {
-                    let _ = self.add(p, E(k, v));
-                },
+        while let Some(x) = other.entries.pop() {
+            self.entries.push(x);
+            self.name_last()
+        }
+    }
+
+    // Names the last entry, which the tree does not name yet, in it; where the map has its key,
+    // that key takes its value and it is gone.
+    fn name_last(&mut self) with Alloc in r {
+        let at = self.entries.len() -% 1;
+        let (p, hit) = match key_at(self, at) {
+            Some(k) => seek(self, k),
+            None => return,
+        };
+        if !hit { return self.place(p, at.wrap::<u32>()) };
+        let e = front(self, &p);
+        if let Some(E(k, v)) = self.entries.pop() {
+            destroy k;
+            if e < self.entries.len() {
+                let _ = self.replace_value(e, v);
             }
         }
     }
 
     /// Moves the entries whose keys are `k` or greater into a new map, in the same region (Rust's
     /// `split_off`). Room for them is taken first, so a refused allocation leaves the map as it
-    /// was. O(m log n) comparisons for the `m` entries moved; to give up the front of a map, or
-    /// a part between two keys, [`BTreeMap::extract_if`].
+    /// was. O(m log n) comparisons for the `m` entries moved. To give up the front of a map,
+    /// [`BTreeMap::pop_first_if`] in a loop.
     pub fn split_off(&mut self, k: &K) -> BTreeMap<K, V> in r with Alloc in r {
         let tail: BTreeMap<K, V> in r = BTreeMap::new();
         let n = 0usize;
