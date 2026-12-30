@@ -1351,6 +1351,15 @@ impl<'p> Checker<'p> {
                 apart.extend(holders.map(|h| (v, h)));
             }
         }
+        // A range of elements depends on the shape of the storage it lies in; one behind that
+        // storage's `&mut`s changes no element (R-Disjoint clause 2).
+        for &t in targets {
+            if let Some(&v) = ctx.nodes.variants.get(&t) {
+                let behind = (ctx.nodes.elements.keys().copied())
+                    .filter(|&e| ctx.element_storage(e).all(|s| s != t));
+                apart.extend(behind.map(|e| (v, e)));
+            }
+        }
         for v in hit {
             let n = keep.len();
             keep.extend(apart.iter().filter(|&&(w, _)| w == v).map(|&(_, h)| h));
