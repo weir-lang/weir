@@ -56,6 +56,22 @@ pub struct Utf8Error: copy {
     error_len: usize,
 }
 
+/// What [`String::from_utf8`] gives back when its bytes are not UTF-8: the buffer as it was given,
+/// and why. Its `Display` text is the [`Utf8Error`]'s; `r.map_err(|e| e.error)` keeps the reason
+/// and drops the buffer, and `Err(FromUtf8Error { bytes, error })` takes both.
+pub struct FromUtf8Error {
+    /// The buffer, unchanged.
+    pub bytes: Buf<u8>,
+    /// Where its bytes stop being UTF-8.
+    pub error: Utf8Error,
+}
+
+impl Display for FromUtf8Error {
+    fn fmt(&self) with Fmt {
+        self.error.fmt()
+    }
+}
+
 // The error for `b`, whose bytes before `at` are UTF-8 and the sequence at `at` is not. Rust's
 // `error_len` is the maximal subpart's length, `None` when that subpart is a sequence the end of
 // `b` cut short (its lead wants more bytes than reach the end).
@@ -537,17 +553,43 @@ impl<r> String in r {
         out
     }
 
-    /// Takes `b` without copying when its bytes are UTF-8; else frees it (`with Free`) and
-    /// returns `Err` with where they stop being UTF-8.
-    pub fn from_utf8(b: Buf<u8> in r) -> Result<String in r, Utf8Error> with Free in r {
+    /// The text of `b`, which becomes the string's storage with no copy, when its bytes are UTF-8;
+    /// else `Err` with where they stop being UTF-8 and `b` itself, so its bytes may be read
+    /// another way or its storage used again. O(n), the check alone. For bytes that are borrowed
+    /// or in another region, [`String::from_utf8_bytes`] copies them.
+    ///
+    /// ```weir
+    /// use std::buf::{Buf};
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let raw: Buf<u8> = Buf::from_slice(b"caf\xe9");
+    ///     match String::from_utf8(raw) {
+    ///         Ok(s) => s.println(),
+    ///         Err(e) => println(f"{e}: {e.bytes.len} bytes kept"),
+    ///     }
+    /// }
+    ///
+    /// //> incomplete utf-8 byte sequence from index 3: 4 bytes kept
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn from_utf8(b: Buf<u8> in r) -> Result<String in r, FromUtf8Error in r> {
         let ok = utf8_prefix(&b[..]);
         if ok == b.len() {
             Ok(String { bytes: b })
         } else {
-            let e = utf8_error(&b[..], ok);
-            destroy b;
-            Err(e)
+            let error = utf8_error(&b[..], ok);
+            Err(FromUtf8Error { bytes: b, error })
         }
+    }
+
+    /// Its bytes in the buffer that held them, with no copy (Rust's `into_bytes`): a text built
+    /// here and kept as bytes. [`String::from_utf8`] is the way back, [`String::as_bytes`] the
+    /// borrow.
+    pub fn into_bytes(self) -> Buf<u8> in r {
+        let String { bytes } = self;
+        bytes
     }
 
     /// A copy of `b` when its bytes are UTF-8, else `Err` with where they stop being.
