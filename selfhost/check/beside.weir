@@ -1005,6 +1005,11 @@ fn is_inside(cx: &Cx, n: Node, depth: u32) -> Bool with Panic {
     }
 }
 
+// Whether code that has the borrow `o` may write there by it.
+fn leads(o: Origin) -> Bool {
+    o.own && o.exclusive && o.ended.is_none() && !(o.node is Node::Region(_))
+}
+
 // Whether a value of type `t`, which is no borrow, holds an `&mut` that who has it may write by.
 fn holds_mut(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     !(cx.ty(t) is Ty::Borrow(_, _) | Ty::Fn(_)) && cx.has_mut(t)
@@ -2092,6 +2097,24 @@ impl Walk {
                 out.push(Access { via: Some(l), exclusive, ..access(o.node, o.first, false, by) })
             }
         };
+        // It may be read as far as its borrows go: no row says how far.
+        if self.tasked && cx.borrows(t) {
+            let to = self.s.of(Node::Local(l));
+            to.retain(|o| o.own && o.ended.is_none() && !(o.node is Node::Region(_)));
+            let n = 0usize;
+            while n < to.len() {
+                let o = to[n];
+                n += 1;
+                for &b in &self.s.of(o.node) {
+                    if !b.own || b.ended.is_some() || b.node is Node::Region(_) { continue };
+                    if to.iter().any(|x| x.node == b.node && x.first == b.first) { continue };
+                    to.push(b);
+                    let via = if let Node::Local(m) = o.node { Some(m) } else { Some(l) };
+                    let exclusive = b.exclusive && writes;
+                    out.push(Access { via, exclusive, ..access(b.node, b.first, false, by) })
+                }
+            }
+        };
         if owns(cx, t) {
             // Who has an owner has the state it allocates by, and every handle into its storage.
             if let Some(r) = cx.local_of(l).region {
@@ -2179,15 +2202,9 @@ impl Walk {
             };
             let of = access(o.node, o.first.or(f), true, by);
             out.push(Access { via, exclusive: !direct, at, ..of });
-            // What the `&mut`s there point to as well (clause 22).
-            for &b in &self.s.of(o.node) {
-                if !b.own || !b.exclusive || b.ended.is_some() || b.node is Node::Region(_) {
-                    continue
-                };
-                let via = if let Node::Local(l) = o.node { Some(l) } else { via };
-                out.push(Access { via, exclusive: true, at, ..access(b.node, b.first, true, by) })
-            }
-        }
+        };
+        // What the `&mut`s there point to as well (clause 22).
+        self.led(cx, self.s.of(Node::Val(v)), false, at, out)
     }
 
     // What nothing names: the clauses that an allocation, and the glue of a value that ends, run.
@@ -2479,18 +2496,23 @@ impl Walk {
             if !holds_mut(cx, t) { return };
             self.s.of(Node::Val(v))
         };
-        to.retain(|o| o.own && o.exclusive && o.ended.is_none() && !(o.node is Node::Region(_)));
+        self.led(cx, to, true, cx.here.trace.val(v).1, out)
+    }
+
+    // Adds, at `at`, a write of all that the `&mut`s `to` lead to, one after another: of the storage they
+    // are of themselves where `own`.
+    fn led(&self, cx: &Cx, to: Buf<Origin>, own: Bool, at: u32, out: &mut Buf<Access>) with
+        Alloc,
+        Panic,
+    {
+        to.retain(|o| leads(*o));
+        let first = to.len();
         let n = 0usize;
         while n < to.len() {
             let o = to[n];
             n += 1;
-            // What the `&mut`s there lead to it writes as well.
-            for &b in &self.s.of(o.node) {
-                if !b.own || !b.exclusive || b.ended.is_some() || b.node is Node::Region(_) {
-                    continue
-                };
-                if !to.iter().any(|x| x.node == b.node && x.first == b.first) { to.push(b) }
-            };
+            self.follows(o, &mut to);
+            if n <= first && !own { continue };
             // The local whose `&mut` it is.
             let via = self.s.all().iter().find_map(
                 |(n, h)| match *n {
@@ -2500,7 +2522,14 @@ impl Walk {
             );
             let by = if let Some(l) = via { Doing::Via(l) } else { Doing::None };
             let of = access(o.node, o.first, true, by);
-            out.push(Access { via, exclusive: via.is_some(), at: cx.here.trace.val(v).1, ..of })
+            out.push(Access { via, exclusive: via.is_some(), at, ..of })
+        }
+    }
+
+    // Adds to `to` the `&mut`s in the storage that `o` is of.
+    fn follows(&self, o: Origin, to: &mut Buf<Origin>) with Alloc {
+        for &b in &self.s.of(o.node) {
+            if leads(b) && !to.iter().any(|x| x.node == b.node && x.first == b.first) { to.push(b) }
         }
     }
 
@@ -2514,22 +2543,8 @@ impl Walk {
             if v == NONE { continue };
             self.wielded(cx, Callee::Fn(g), i, v, out);
             let Ty::Borrow(Mutability::Mut, u) = cx.ty(cx.here.trace.val(v).0) else { continue };
-            if !cx.has_mut(u) { continue };
-            for &o in &self.s.of(Node::Val(v)) {
-                if !o.own || o.ended.is_some() { continue };
-                for &b in &self.s.of(o.node) {
-                    if !b.own || !b.exclusive || b.ended.is_some() || b.node is Node::Region(_) {
-                        continue
-                    };
-                    let Node::Local(l) = o.node else { continue };
-                    let of = access(b.node, b.first, true, Doing::Via(l));
-                    out.push(Access {
-                        via: Some(l),
-                        exclusive: true,
-                        at: cx.here.trace.val(v).1,
-                        ..of
-                    })
-                }
+            if cx.has_mut(u) {
+                self.led(cx, self.s.of(Node::Val(v)), false, cx.here.trace.val(v).1, out)
             }
         }
     }
@@ -3950,6 +3965,23 @@ fn is_through(cx: &Cx, x: LocalId, y: LocalId) -> Bool with Alloc, Panic {
         let given: Buf<ValId> = Buf::new();
         for r in &t.rows {
             if let Act::Binds(m, v) = r.act && m == l && v != NONE { given.push(v) }
+        };
+        // What a value was made of, it holds.
+        let more = true;
+        while more {
+            more = false;
+            for r in &t.rows {
+                let (v, of) = match r.act {
+                    Act::Joins(v, of) | Act::Answers(v, of) | Act::Inner(v, of) => (v, of),
+                    _ => continue,
+                };
+                if !given.contains(&v) { continue };
+                for &w in rows(&t.lists, of) {
+                    if w == NONE || given.contains(&w) { continue };
+                    given.push(w);
+                    more = true
+                }
+            }
         };
         for r in &t.rows {
             let (v, p) = match r.act {
