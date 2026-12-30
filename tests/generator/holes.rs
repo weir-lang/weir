@@ -495,6 +495,7 @@ holes! { |o, d|
     generic_hand_back 30 [Loan] (o);
     glue_write_beside 40 [Spawn] (o);
     with_beside_ref_write 30 [Spawn, Escape] (o);
+    task_enters_view 30 [Spawn] (o);
     variant_view_loan 30 [Loan] (o);
     generic_owner_bounded 30 [BoundSupply] (o);
     supplied_narrower_param 30 [BoundSupply] (o);
@@ -2680,6 +2681,132 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}[al: Alloc, th: Threads]() -> Int {{ let a = arena[al](); let r = alloc_ref(a, {n} {{ v: 1 }}); let r2 = r; with ex = TExec[th](slots[al]()) {{ ex.yield_now(); with s = {far}[ex]({arg}) {{ s.go(); {during} () }} }}; {after} r.v }}"
+        ));
+        let call = Val::int(format!("{name}[{al}, {th}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// A callee hands a task that enters a capability it received, whose instance views a node,
+    /// and writes a node of its argument's region beside the task: itself, by a callee or by the
+    /// glue of a value it ends. The neighbours write before the task's executor or after it, or
+    /// view a node of another arena. The code that enters it may be a closure handed to one more
+    /// callee, which runs it in its task or gives it the executor to leave a task with, and a node
+    /// of another type of the region may be written beside (R-Spawn clause 28,
+    /// R-spawn-callee-writes-what-instance-reads, R-spawn-callback-enters-beside-callee-write,
+    /// R-spawn-callback-leaves-task-entering, data-race; decisions 17080, 17100).
+    fn task_enters_view(&mut self, out: &mut Vec<String>) {
+        let (Some(al), Some(th)) = (self.cap(CapK::Alloc), self.root_cap(CapK::Threads)) else {
+            return;
+        };
+        self.need("TExec");
+        let (n, peek, see) = (self.fresh("Vn"), self.fresh("Peek"), self.fresh("See"));
+        let (callee, name) = (self.fresh("beside"), self.fresh("enters_view"));
+        self.items
+            .push(format!("struct {n}: forget copy {{ v: Int }}"));
+        self.items
+            .push(format!("effect {peek} {{ tail op peek() -> Int; }}"));
+        self.items.push(format!(
+            "handler {see}(v: &{n}) for {peek} shared {{ tail peek() {{ (*self.v).v }} }}"
+        ));
+        let read = match self.rng.below(3) {
+            0 => "f.peek()".to_string(),
+            1 => {
+                let look = self.fresh("look");
+                self.items
+                    .push(format!("fn {look}[f: {peek}]() -> Int {{ f.peek() }}"));
+                format!("{look}[f]()")
+            }
+            _ => {
+                let via = self.fresh("Via");
+                self.items.push(format!(
+                    "handler {via}[f: {peek}]() for {peek} shared {{ tail peek() {{ f.peek() }} }}"
+                ));
+                format!("with g = {via}[f]() {{ g.peek() }}")
+            }
+        };
+        let write = match self.rng.below(3) {
+            0 => "y.v = 5;".to_string(),
+            1 => {
+                let put = self.fresh("put");
+                self.items.push(format!(
+                    "fn {put}<q: region>(y: Ref[q] {n}) -> Unit {{ y.v = 5 }}"
+                ));
+                format!("{put}(y);")
+            }
+            _ => {
+                let ends = self.fresh("Ends");
+                self.items.push(format!(
+                    "struct {ends}: destruct {{ r: Ref[home] {n} }} drop {{ let r = self.r; r.v = 5 }}"
+                ));
+                format!("let d = {ends} {{ r: y }}; destroy d;")
+            }
+        };
+        let (before, during, after) = match self.rng.below(5) {
+            0 => (write.as_str(), "", ""),
+            1 => ("", "", write.as_str()),
+            _ => ("", write.as_str(), ""),
+        };
+        let (op, oa, during) = if self.chance(0.4) {
+            let other = self.fresh("Vo");
+            (self.items).push(format!("struct {other}: forget copy {{ o: Bool }}"));
+            (
+                format!(", o: Ref[q] {other}"),
+                (
+                    format!("let o = alloc_ref(a, {other} {{ o: false }});"),
+                    ", o",
+                ),
+                format!("o.o = true; {during}"),
+            )
+        } else {
+            (String::new(), (String::new(), ""), during.to_string())
+        };
+        let enters =
+            format!("let x = {read}; if x == 5 {{ event(\"v5\") }} else {{ event(\"v1\") }}");
+        let sig = format!("y: Ref[q] {n}{op}");
+        let body = |spawn: &str| {
+            format!(
+                "{{ {before} with ex = TExec[th](slots[al]()) {{ ex.yield_now(); {spawn}; {during} () }}; {after} () }}"
+            )
+        };
+        let given = match self.rng.below(4) {
+            0 => Some((
+                "fn() -> Unit portable",
+                "ex.spawn(|| -> Unit { cb() })",
+                format!("|| -> Unit {{ {enters} }}"),
+            )),
+            1 => Some((
+                "fn[t: Tasks inside(captures)]() -> Unit portable",
+                "cb[ex]()",
+                format!(
+                    "fn[t: Tasks inside(captures)] || -> Unit {{ t.spawn(|| -> Unit {{ {enters} }}) }}"
+                ),
+            )),
+            _ => None,
+        };
+        let entering = match given {
+            Some((ty, spawn, closure)) => {
+                let runs = self.fresh("runs");
+                let body = body(spawn);
+                self.items.push(format!(
+                    "fn {runs}<q: region>[al: Alloc, th: Threads]({sig}, cb: {ty}) -> Unit {body}"
+                ));
+                format!(
+                    "fn {callee}<q: region>[f: {peek}, al: Alloc, th: Threads]({sig}) -> Unit {{ {runs}[al, th](y{}, {closure}) }}",
+                    oa.1
+                )
+            }
+            None => {
+                let body = body(&format!("ex.spawn(|| -> Unit {{ {enters} }})"));
+                format!(
+                    "fn {callee}<q: region>[f: {peek}, al: Alloc, th: Threads]({sig}) -> Unit {body}"
+                )
+            }
+        };
+        self.items.push(entering);
+        let seen = if self.chance(0.7) { "y" } else { "z" };
+        self.items.push(format!(
+            "fn {name}[al: Alloc, th: Threads]() -> Int {{ let a = arena[al](); let b = arena[al](); let y = alloc_ref(a, {n} {{ v: 1 }}); let z = alloc_ref(b, {n} {{ v: 1 }}); {} with s = {see}(&*{seen}) {{ {callee}[s, al, th](y{}) }}; y.v }}",
+            oa.0, oa.1
         ));
         let call = Val::int(format!("{name}[{al}, {th}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);

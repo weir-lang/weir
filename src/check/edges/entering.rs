@@ -244,6 +244,8 @@ impl<'p> Checker<'p> {
             .filter(|&u| !ctx.is_stand_in(u))
             .collect();
         let unseen = self.stand_ins(ctx, &at.backs, true);
+        let handed = (unseen.iter().flatten()).any(|&n| self.owner_handed(ctx, n));
+        self.entered_beside_tasks(ctx, flow, &entered, (&at.calls, handed));
         // The clauses write through the `&mut`s each state holds: every loan of what those point
         // to ends here but theirs and those handed to the use, which the handing check meets
         // (R-Loan clause 15). A block's value is held past its end, not handed.

@@ -2017,6 +2017,22 @@ impl Checker<'_> {
         };
         let alloc = matches!(r, Storage::Allocator(_));
         self.storage_write(ctx, flow, (&holders, alloc, behind), span, msg);
+        if !alloc {
+            // No loan holds the body off a region's storage, which a handle reaches.
+            let around: Vec<(usize, Span)> = (ctx.beside.withs.iter())
+                .filter(|&&(n, _, branched)| branched && flow.get(n))
+                .filter(|&&(n, ..)| {
+                    let mut c = ctx.scope_caps().map(|(_, c)| c);
+                    c.find(|c| c.node == Some(n))
+                        .is_some_and(|c| self.cap_reach(ctx, flow, c, &NO_NODES).contains(&r))
+                })
+                .map(|&(n, at, _)| (n, at))
+                .collect();
+            for with in around {
+                self.written_around(ctx, with, span);
+            }
+            self.note_beside_tasks(ctx, flow, &[PutBy::Own(r.clone())], None);
+        }
         ctx.region_writes.insert(r);
     }
 
@@ -2141,21 +2157,26 @@ impl Checker<'_> {
                 self.err_noted(Rule::Spawn, span, msg(), LocalInfo::held_note(l));
             }
         }
-        for &(node, at) in &ctx.beside.withs {
+        for &(node, at, branched) in &ctx.beside.withs {
             let read = ctx.reach_atoms(flow, flow.origins(node));
-            if flow.get(node) && self.atoms_meet(ctx, flow, &read, targets) {
-                let msg = format!(
-                    "this writes what the fields of `{}` borrow, which its clauses or `finally` read on another strand until its `with` ends: a data race (share it through `Atomic` or `Mutex`)",
-                    ctx.locals[node].name
-                );
-                let note = Note {
-                    span: at,
-                    msg: "read here while the `with` body runs".into(),
-                    surface: None,
-                };
-                self.err_noted(Rule::Spawn, span, msg, vec![note]);
+            if !branched && flow.get(node) && self.atoms_meet(ctx, flow, &read, targets) {
+                self.written_around(ctx, (node, at), span);
             }
         }
+    }
+
+    /// R-Spawn clause 21's report of a write at `span` of what instance `node` reads at `at`.
+    fn written_around(&mut self, ctx: &Ctx, (node, at): (usize, Span), span: Span) {
+        let msg = format!(
+            "this writes what the fields of `{}` borrow, which its clauses or `finally` read on another strand until its `with` ends: a data race (share it through `Atomic` or `Mutex`)",
+            ctx.locals[node].name
+        );
+        let note = Note {
+            span: at,
+            msg: "read here while the `with` body runs".into(),
+            surface: None,
+        };
+        self.err_noted(Rule::Spawn, span, msg, vec![note]);
     }
 }
 

@@ -101,6 +101,7 @@ mod sigtext;
 mod simd;
 mod summary;
 mod targets;
+mod tasks;
 mod types;
 mod unit;
 mod unseen;
@@ -144,6 +145,7 @@ pub use explain::{Explanation, explain, explain_types};
 pub use probe::TypedExpr;
 use probe::{LineProbe, Probe, Records, SiteProbe};
 use summary::*;
+use tasks::{BesideTasks, CodeArgs, Entered, PutBy, Ran, Written, beside_at, export_beside};
 use tywalk::*;
 use value::*;
 
@@ -324,6 +326,10 @@ struct Checker<'p> {
     /// `abort` value), with the move's fact (`defer_abort_hold`). Whether that value may move is
     /// the caller's or `with`'s to check, with the capability it supplies (R-Migrate).
     abort_holds: Option<BTreeMap<usize, Fact>>,
+    /// The capabilities (by uid) the unit being checked enters, and the callback parameters it
+    /// calls, beside what writes region storage, one of the two in a task that may run on another
+    /// thread, a closure's own parameters among them (`note_beside_tasks`, R-Spawn clause 28).
+    beside_tasks: BesideTasks,
     /// In a function's body instance, or a clause's check (`check_clause`): each callback
     /// parameter (by name) an abort out of whose closure code on its path carries across a move
     /// of the task, with the move's fact (`defer_callback_abort`). What that abort carries is the
@@ -1075,6 +1081,7 @@ impl<'p> Checker<'p> {
             token_holds: None,
             frame_holds: None,
             abort_holds: None,
+            beside_tasks: BesideTasks::new(),
             cb_abort_holds: None,
             checking: None,
             ways: HashMap::new(),

@@ -141,6 +141,7 @@ fn with_facts(h: &HandlerDecl, w: &WithFacts) -> Vec<String> {
             fact(why)
         ));
     }
+    out.extend(beside_lines(&w.beside_tasks, &|i| name(*i)));
     if w.cancel_nests.is_some() {
         out.push(
             "a clause cancels outside its tail position, with no `Alloc` for a nested frame"
@@ -264,6 +265,37 @@ fn eff(
     }
     parts.extend(loan_lines(&e.loans, name));
     parts.join("; ")
+}
+
+/// The lines of the capabilities a unit enters and the callbacks it calls beside a task
+/// (`BesideTasks`), each with what writes there.
+fn beside_lines<'a>(
+    beside: &'a BesideTasks,
+    name: &'a dyn Fn(&usize) -> String,
+) -> impl Iterator<Item = String> + 'a {
+    beside.iter().map(move |(e, by)| {
+        // The storage in the order of its text, as in the other lines that list some.
+        let own: BTreeSet<String> = (by.iter())
+            .filter_map(|w| match w {
+                PutBy::Own(s) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        let others = by.iter().filter_map(|w| match w {
+            PutBy::Own(_) => None,
+            PutBy::Cap(j) => Some(format!("{THROUGH}{}", name(j))),
+            PutBy::Callback(g) => Some(format!("{CALLING}{g}")),
+            PutBy::Backing => Some(format!("{THROUGH}{A_BACKING}")),
+        });
+        let entered = match e {
+            Entered::Cap(i) => format!("{ENTERS}{}", name(i)),
+            Entered::Callback(g) => format!("{CALLS}{g}"),
+        };
+        format!(
+            "{entered}{BESIDE_TASKS}{}",
+            list(own.into_iter().chain(others))
+        )
+    })
 }
 
 /// The lines of `loans`, instances named by `name` (by index).
@@ -478,6 +510,9 @@ impl<'p> Checker<'p> {
                     fact(why, caps)
                 ),
             );
+        }
+        for l in beside_lines(&s.beside_tasks, &name) {
+            push(Part::Fact, l);
         }
         for (i, why) in &s.holds_params {
             push(

@@ -29,10 +29,10 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.8 | `foreign-unwind` | 17 | 0 | no | none |
 | 8.9 | `receiver-loan` | 196 | 78 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `wf_step_loan`, `w4_sound` |
 | 8.10 | `borrow-liveness` | 324 | 126 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.11 | `cont-capture` | 47 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
+| 8.11 | `cont-capture` | 48 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.12 | `migration` | 228 | 0 | no | none |
 | 8.14 | `ambient` | 177 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.16 | `data-race` | 282 | 0 | no | none |
+| 8.16 | `data-race` | 319 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
 | 8.18 | `shape` | 90 | 51 | yes | `w4_sound` |
 | 8.19 | `fact` | 273 | 0 | no | none |
@@ -43,7 +43,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.24 | `noalias` | 85 | 16 | yes | `w4_sound` |
 | 8.25 | `region-identity` | 77 | 9 | no | none |
 
-Corpus: 8240 cases, 5253 of them reject cases; 3549 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1752 cases, 1167 of them reject cases, 844 with an `UNCHECKED violation` line; 353 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
+Corpus: 8297 cases, 5291 of them reject cases; 3587 reject cases carry an `UNCHECKED violation` line. Kernel W (model/inside.txt): 1752 cases, 1167 of them reject cases, 844 with an `UNCHECKED violation` line; 353 surface programs, model-diffed through their Core W elaboration. Monitors of core.md §8: 23; in the Lean machine: 15.
 
 <!-- guarantees.py: end generated block -->
 

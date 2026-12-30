@@ -1,0 +1,22 @@
+// surface-only R-spawn-callee-writes-array-viewed-as-slice-surface ❌ R-Spawn: a function writes an array beside its forked task, whose handler views it as a slice
+// A view is of the elements of an array in place: the self-hosted checker kept `[u8]` apart from `[u8; 4]` (R-Spawn clause 24, decision 17104).
+//~ ERROR R-Spawn @18
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope, Tasks};
+effect Table { fn at(i: usize) -> u8; }
+handler Bytes(v: &[u8]): shared for Table { fn at(i) { let v = self.v; if i < v.len() { v[i] } else { 0 } } }
+fn writes<r>(out: Ref<[u8; 4]> in r) with Table, Tasks {
+    with Scope(open()) {
+        fork(|| { let _ = at(0); });
+        yield_now();
+        (*out)[0] = 1
+    }
+}
+fn body() with Alloc, Tasks {
+    let a = arena();
+    let y = alloc_ref(a, [1u8, 2, 3, 4]);
+    with Bytes(&(*y)[..]) { writes(y) };
+}
+fn main() with Alloc, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) { with Scope(open()) { fork(|| body()) } }
+}
