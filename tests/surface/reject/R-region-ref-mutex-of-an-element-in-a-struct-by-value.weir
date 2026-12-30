@@ -1,0 +1,37 @@
+// surface-only R-region-ref-mutex-of-an-element-in-a-struct-by-value ❌ R-RegionRef: a callee takes by value a struct that holds a borrow of an element, which borrows a mutex in a tracked region, and stores in it a borrow of that region (R-RegionRef clause 3, decision 17181)
+//~ ERROR R-RegionRef @31
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct {
+    d: u8,
+} drop {
+    event("leaf")
+}
+
+struct Node: destruct {
+    peer: Option<&Leaf>,
+} drop {
+    if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } }
+}
+
+struct W<T> {
+    t: T,
+}
+
+fn go(m: Wz<&W<&Mutex<Node>>>, l: &Leaf) with Lock {
+    m.t.t.with_lock(|p| {
+        p.peer = Some(l);
+    })
+}
+
+fn main() with Panic, Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    let k = [W { t: &*o }];
+    go(Wz { t: &k[0] }, &*b);
+    destroy t
+}
+
+struct Wz<T> {
+    t: T,
+}
