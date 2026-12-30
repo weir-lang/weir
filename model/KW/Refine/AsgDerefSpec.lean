@@ -210,9 +210,9 @@ theorem qs_retireVariantsBy_renew {ts keep : List Nat} {w : CTy} {q : Place} {s 
   exact qs_retireVariantsBut_renew h1 hf hv
 
 /-- `gainOrigins` only adds origins: a renewal stays one. -/
-theorem qs_gainOrigins_renew {p : Program} {h : Nat} {w : List Check.Spot} {told kept : List Nat}
+theorem qs_gainOrigins_renew {p : Program} {h : Nat} {w : List Check.Spot} {kept : List Nat}
     {l : Nat} {s s1 : St} (h1 : RenewSt s s1) :
-    QS (Check.gainOrigins p h w told kept l) s1 fun _ s' => RenewSt s s' := by
+    QS (Check.gainOrigins p h w kept l) s1 fun _ s' => RenewSt s s' := by
   unfold Check.gainOrigins
   repeat' (first | qs_bindc | qs_noopc | with_reducible (first | atom qs) |
     (with_reducible apply qs_pure) | (with_reducible intro _) | split | (dsimp only))
@@ -229,13 +229,13 @@ theorem qs_gainOrigins_renew {p : Program} {h : Nat} {w : List Check.Spot} {told
 
 /-- `gainAll` only adds origins: a renewal stays one. -/
 theorem qs_gainAll_renew {p : Program} {gains : List (Nat × List Nat)} {w : List Check.Spot}
-    {told : List Nat} {l : Nat} {s s1 : St} (h1 : RenewSt s s1) :
-    QS (Check.gainAll p gains w told l) s1 fun _ s' => RenewSt s s' := by
+    {l : Nat} {s s1 : St} (h1 : RenewSt s s1) :
+    QS (Check.gainAll p gains w l) s1 fun _ s' => RenewSt s s' := by
   induction gains generalizing s1 with
   | nil => exact qs_pure h1
   | cons g gs ih =>
-    have e : Check.gainAll p (g :: gs) w told l =
-        Check.gainOrigins p g.1 w told g.2 l >>= fun _ => Check.gainAll p gs w told l := by
+    have e : Check.gainAll p (g :: gs) w l =
+        Check.gainOrigins p g.1 w g.2 l >>= fun _ => Check.gainAll p gs w l := by
       simp only [Check.gainAll, List.forIn_cons, bind_assoc, pure_bind]
     rw [e]
     exact qs_bind' (by fr_tac) (fun _ => by fr_tac)

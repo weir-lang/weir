@@ -461,6 +461,12 @@ holes! { |o, d|
     two_phase_repoint 30 [Loan] (o);
     state_slot_loan 30 [Loan] (o);
     value_holds_both 30 [Loan] (o);
+    callee_tells 30 [Loan, Store] (o);
+    lock_writes_past 30 [Loan] (o);
+    lock_stores_past 30 [Loan] (o);
+    value_comes_out 30 [Loan] (o);
+    glue_refill_loop 30 [ExplicitDrop] (o);
+    answer_lent 30 [Loan] (o);
     delta_state_cap 30 [Loan] (o);
     state_handle_payload 30 [Loan, Spawn] (o);
     state_owner_thread 90 [Migrate] (o);
@@ -17497,6 +17503,83 @@ impl<S: Source> Gen<S> {
         self.let_val(out, Ty::Int, call, 0.0);
     }
 
+    /// Decision 17035 (R-Store clause 19): a generic function lends its bound's op the storage
+    /// behind an argument, `&` or `&mut`, and answers what the op answers, bare, in an `Option`
+    /// or in a struct, itself or through a second one; then `c` is written and the answer read:
+    /// R-Loan; unchecked, frozen-referent for `&`. The twin, one draw in three, answers a copy, or
+    /// reads the answer before the write: accepted, quiet.
+    fn answer_lent(&mut self, out: &mut Vec<String>) {
+        let [c, w, k, op, h, f, g, name] = [
+            "AlC",
+            "AlW",
+            "AlK",
+            "AlO",
+            "AlH",
+            "al_look",
+            "al_by",
+            "answer_lent",
+        ]
+        .map(|n| self.fresh(n));
+        let (copies, early) = match self.rng.below(6) {
+            0 => (true, false),
+            1 => (false, true),
+            _ => (false, false),
+        };
+        let b = ["&", "&mut "][self.rng.below(2)];
+        let (r, clause) = match copies {
+            true => ("Int".to_string(), "(*x).n"),
+            false => (format!("{b}{c}"), "x"),
+        };
+        let read = |q: &str| match copies {
+            true => q.to_string(),
+            false => format!("(*{q}).n"),
+        };
+        let (ret, open, close, read) = match self.rng.below(3) {
+            0 => ("R".to_string(), String::new(), "", read("v")),
+            1 => {
+                let some = format!("match v {{ Some(q) => {}, None => 0 }}", read("q"));
+                ("Option<R>".to_string(), "Some<R>(".to_string(), ")", some)
+            }
+            _ => {
+                self.items.push(format!("struct {w}<R>: forget {{ r: R }}"));
+                let open = format!("{w}<R> {{ r: ");
+                (format!("{w}<R>"), open, " }", read("v.r"))
+            }
+        };
+        self.items
+            .push(format!("struct {c}: forget copy {{ n: Int }}"));
+        self.items.push(format!("struct {k}: forget copy {{}}"));
+        self.items.push(format!(
+            "effect {op}<Self_, A, R> {{ tail op ap(s: &mut Self_, x: A) -> R row {{}}; }}"
+        ));
+        self.items.push(format!(
+            "handler {h} for {op}<{k}, {b}{c}, {r}> {{ tail ap(s: &mut {k}, x: {b}{c}) {{ {clause} }} }}"
+        ));
+        self.items
+            .push(format!("canon {op}<{k}, {b}{c}, {r}> = {h};"));
+        let head = format!("<T, R, F: canon({op}<{b}T, R>) copy>(t: {b}T, f: F) -> {ret}");
+        self.items.push(format!(
+            "fn {f}{head} {{ with h = canon {op}<F, {b}T, R> {{ {open}h.ap(&mut f, t){close} }} }}"
+        ));
+        let by = match self.rng.below(2) {
+            0 => &f,
+            _ => {
+                self.items
+                    .push(format!("fn {g}{head} {{ {f}<T, R, F>(t, f) }}"));
+                &g
+            }
+        };
+        let last = match early {
+            true => format!("let q0 = {read}; c.n = 22; q0"),
+            false => format!("c.n = 22; {read}"),
+        };
+        self.items.push(format!(
+            "fn {name}() -> Int {{\n    let c = {c} {{ n: 1 }}; let v = {by}<{c}, {r}, {k}>({b}c, {k} {{}}); {last}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
     /// Decision 16892 (R-Loan clause 32): one value holds `&mut t0`, `t0` a place holding an
     /// `&mut` (a local's or a struct's field), beside a borrow taken through that `&mut`, and is
     /// handed to a function, bare or in another struct, that writes through the first and reads the
@@ -17573,6 +17656,257 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}() -> Int {{\n    let n = 1; let m = 2; let c = 3; {def} {main}\n}}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17040 (R-Footprint clause 11): under its lock, code writes through the `&mut` a
+    /// mutex's payload holds, past a shared borrow taken through it that is read after: in the
+    /// body, in a function it calls, in one lent the mutex, or in a callback a function runs
+    /// unseen: R-Loan at the read; unchecked, frozen-referent. The twins, one draw
+    /// in three, read there or write what the payload holds beside it: accepted, quiet.
+    fn lock_writes_past(&mut self, out: &mut Vec<String>) {
+        let Some(lk) = self.root_cap(CapK::Lock) else {
+            return;
+        };
+        let [t, h, f, name] = ["LwT", "lw_h", "lw_f", "lock_writes_past"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let does = match (twin, self.rng.below(2)) {
+            (false, _) => "**(*t).z = 22",
+            (true, 0) => "let k = **(*t).z; ()",
+            (true, _) => "(*t).n = 3",
+        };
+        let body = format!("|t: &mut {t}| -> Unit {{ {does} }}");
+        self.items
+            .push(format!("struct {t}: forget {{ z: &mut &mut Int, n: Int }}"));
+        // A callback not seen counts as a writer, so it has no twin.
+        let (code, go) = match self.rng.below(if twin { 3 } else { 4 }) {
+            0 => (None, format!("l.with_lock(&m, {body})")),
+            1 => (
+                Some(format!("fn {h}(t: &mut {t}) -> Unit {{ {does} }}")),
+                format!("l.with_lock(&m, |t: &mut {t}| -> Unit {{ {h}(t) }})"),
+            ),
+            2 => (
+                Some(format!(
+                    "fn {f}[l: Lock](m: &Mutex[{t}]) -> Unit {{ l.with_lock(m, {body}) }}"
+                )),
+                format!("{f}[l](&m)"),
+            ),
+            _ => (
+                Some(format!(
+                    "fn {f}[l: Lock](m: &Mutex[{t}], g: fn(&mut {t}) -> Unit) -> Unit {{ l.with_lock(m, g) }}"
+                )),
+                format!("{f}[l](&m, {body})"),
+            ),
+        };
+        self.items.extend(code);
+        self.items.push(format!(
+            "fn {name}[l: Lock]() -> Int {{ let x = 1; let w = &mut x; let m = mutex({t} {{ z: &mut w, n: 0 }}); let p = &*w; {go}; let v = *p; destroy m; v }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17043 (R-Store clause 18): under its lock, code stores a borrow of `n` that the
+    /// payload holds in the caller's `r` that it also points to, where the payload is an `&mut` or
+    /// the mutex an `Rc`'s, handed to a callee; then `n` is written and `r` read: R-Loan;
+    /// unchecked, frozen-referent. The twin, one draw in three, only reads there: accepted, quiet.
+    fn lock_stores_past(&mut self, out: &mut Vec<String>) {
+        let (Some(lk), Some(al)) = (self.root_cap(CapK::Lock), self.root_cap(CapK::Alloc)) else {
+            return;
+        };
+        let [g, f, name] = ["LsG", "ls_f", "lock_stores_past"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        self.items
+            .push(format!("struct {g}: forget {{ a: &mut &Int, b: &Int }}"));
+        let run = |t: &str, h: &str| {
+            let does = match twin {
+                true => format!("let k = *({h}).b; ()"),
+                false => format!("*({h}).a = ({h}).b"),
+            };
+            format!("|h: &mut {t}| -> Unit {{ {does} }}")
+        };
+        let val = format!("{g} {{ a: &mut r, b: &n }}");
+        let to_mut = format!("&mut {g}");
+        // A callee that locks what it is handed counts as one that stores: no twin.
+        let go = match self.rng.below(if twin { 2 } else { 4 }) {
+            0 => format!(
+                "let g = {val}; let k = mutex(&mut g); l.with_lock(&k, {}); destroy k",
+                run(&to_mut, "**h")
+            ),
+            1 => format!(
+                "let k = rc[al](mutex({val})); l.with_lock(&*k, {}); destroy[al] k",
+                run(&g, "*h")
+            ),
+            2 => {
+                self.items.push(format!(
+                    "fn {f}[l: Lock](m: &Mutex[{g}]) -> Unit {{ l.with_lock(m, {}) }}",
+                    run(&g, "*h")
+                ));
+                format!("let k = rc[al](mutex({val})); {f}[l](&*k); destroy[al] k")
+            }
+            _ => {
+                self.items.push(format!(
+                    "fn {f}[l: Lock](m: &Mutex[{to_mut}]) -> Unit {{ l.with_lock(m, {}) }}",
+                    run(&to_mut, "**h")
+                ));
+                format!("let g = {val}; let k = rc[al](mutex(&mut g)); {f}[l](&*k); destroy[al] k")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}[l: Lock, al: Alloc]() -> Int {{ let n = 1; let c = 3; let r = &c; {{ {go} }}; n = 22; *r }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}, {al}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17042 (R-Store clause 19): a generic callee hands back a value it moved or copied
+    /// out of the storage it was lent, which holds what that held: `c` written while it is read is
+    /// R-Loan; unchecked, frozen-referent. The twin, one draw in two, gives that storage, which the
+    /// value borrows nothing of, another value: accepted, quiet.
+    fn value_comes_out(&mut self, out: &mut Vec<String>) {
+        let [f, name] = ["vo_f", "value_comes_out"].map(|n| self.fresh(n));
+        let (def, go) = match self.rng.below(3) {
+            0 => (
+                "<T>(o: &mut T, v: T) -> T { replace(o, v) }",
+                "(&mut r, &k)",
+            ),
+            1 => ("<T: copy>(o: &T) -> T { *o }", "(&r)"),
+            _ => (
+                "<T: copy>(o: &mut T, v: T) -> T { let w = *o; *o = v; w }",
+                "(&mut r, &k)",
+            ),
+        };
+        let then = ["c = 22", "r = &k"][self.rng.below(2)];
+        self.items.push(format!("fn {f}{def}"));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let k = 1; let c = 3; let r = &c; let was = {f}<&Int>{go}; {then}; *was }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Drop glue stores to a field it moved out before a loop, inside it (W-ExplicitDrop, decision
+    /// 16982). The twins: glue that still has the field and destroys it first each time, a loop
+    /// left at its first store, and a store after the loop.
+    fn glue_refill_loop(&mut self, out: &mut Vec<String>) {
+        let [s, q, name] = ["GrS", "GrQ", "glue_refill_loop"].map(|n| self.fresh(n));
+        let new = format!("self.a = {s} {{ k: i }}");
+        let gone = "let x = self.a; destroy x;";
+        let body = match self.rng.below(6) {
+            0 | 1 => format!("{gone} for i in 0..self.n {{ {new} }}"),
+            2 => format!("{gone} for i in 0..self.n {{ if i < 5 {{ {new} }} else {{ () }} }}"),
+            3 => format!("for i in 0..self.n {{ {gone} {new} }}"),
+            4 => format!("{gone} for i in 0..self.n {{ {new}; break }}"),
+            _ => format!("{gone} let i = 7; {new}"),
+        };
+        self.items.push(format!(
+            "struct {s}: destruct {{ k: Int }} drop {{ event(\"s\") }}"
+        ));
+        self.items.push(format!(
+            "struct {q}: destruct {{ a: {s}, n: Int }} drop {{ {body} }}"
+        ));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let q = {q} {{ a: {s} {{ k: 0 }}, n: 2 }}; destroy q; 1 }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decisions 16975, 16976 and 16984 (R-Store clauses 4, 18): a callee stores a borrow of `n`
+    /// in the caller's `r`: out of an element of a range it is handed, into an element of a range
+    /// behind an `&mut`, out of one field of an array's element into what another points to, out of
+    /// what one element leads to into what another does, or, handed a field by drop glue, past that
+    /// field; then `n` is written
+    /// and `r` read: R-Loan at the write, or R-Store in the glue; unchecked, frozen-referent. The
+    /// twin, one draw in three, has a callee that only reads the same parts: accepted, quiet.
+    fn callee_tells(&mut self, out: &mut Vec<String>) {
+        let [p, d, f, name] = ["CtP", "CtD", "ct_f", "callee_tells"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let (store, body) = match self.rng.below(5) {
+            3 => {
+                self.items
+                    .push(format!("struct {p}: forget {{ o: &mut &Int, w: &Int }}"));
+                let put = if twin {
+                    "let k = *(*p).w; ()"
+                } else {
+                    "*(*p).o = (*p).w"
+                };
+                (
+                    format!("fn {f}(p: &mut {p}) -> Unit {{ {put} }}"),
+                    format!(
+                        "let r = &c; {{ let a = [{p} {{ o: &mut r, w: &n }}]; {f}(array_mut(&mut a, 0usize)) }}; n = 22; *r"
+                    ),
+                )
+            }
+            4 => {
+                let put = if twin {
+                    "()"
+                } else {
+                    "**array_mut(&mut *v, 0usize) = k"
+                };
+                (
+                    format!(
+                        "fn {f}(v: &mut Array[2] &mut &Int) -> Unit {{ let k = **array_ref(&*v, 1usize); {put} }}"
+                    ),
+                    format!(
+                        "let r = &c; let q = &n; {{ let a = [&mut r, &mut q]; {f}(&mut a) }}; n = 22; *r"
+                    ),
+                )
+            }
+            0 => {
+                let put = if twin {
+                    "let k = slice_get<&Int>(v, 0usize); ()"
+                } else {
+                    "*o = slice_get<&Int>(v, 0usize)"
+                };
+                (
+                    format!(
+                        "fn {f}(o: &mut &Int, v: &Slice &Int) -> Unit {{ if 0usize < v.len {{ {put} }} else {{ () }} }}"
+                    ),
+                    format!(
+                        "let a = [&n, &n]; let r = &c; {f}(&mut r, slice_sub<&Int>(array_view(&a), 0usize, 1usize)); n = 22; *r"
+                    ),
+                )
+            }
+            1 => {
+                let put = if twin {
+                    "let k = *b; ()"
+                } else {
+                    "let k = slice_replace<&Int>(&mut **q, 0usize, b); ()"
+                };
+                (
+                    format!(
+                        "fn {f}(q: &mut &mut Slice &Int, b: &Int) -> Unit {{ if 0usize < (**q).len {{ {put} }} else {{ () }} }}"
+                    ),
+                    format!(
+                        "let a = [&c, &c]; {{ let q = slice_sub_mut<&Int>(array_view_mut(&mut a), 0usize, 1usize); {f}(&mut q, &n) }}; n = 22; let e = array_ref(&a, 0usize); **e"
+                    ),
+                )
+            }
+            _ => {
+                self.items
+                    .push(format!("struct {p}: forget {{ o: &mut &Int, w: &Int }}"));
+                self.items.push(format!(
+                    "struct {d}: destruct {{ p: {p} }} drop {{ {f}(&mut self.p) }}"
+                ));
+                let put = if twin {
+                    "let k = *(*p).w; ()"
+                } else {
+                    "*(*p).o = (*p).w"
+                };
+                (
+                    format!("fn {f}(p: &mut {p}) -> Unit {{ {put} }}"),
+                    format!(
+                        "let r = &c; {{ let g = {d} {{ p: {p} {{ o: &mut r, w: &n }} }}; destroy g }}; n = 22; *r"
+                    ),
+                )
+            }
+        };
+        self.items.push(store);
+        self.items.push(format!(
+            "fn {name}() -> Int {{\n    let n = 1; let c = 3; {body}\n}}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);

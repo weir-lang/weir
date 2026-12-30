@@ -123,9 +123,18 @@ reap() {
     local p c u s
     ended=""
     until [ -n "$ended" ]; do
-        p=""; wait -n -p p; c=$?
-        [ -n "${p:-}" ] || return 0
-        ended=${id_of[$p]:-}
+        p=""
+        # The `wait -n` of bash 5.2 never names a job that ended while the shell did something else,
+        # which keeps its status: a landing there waited for one for ever.
+        for u in "${!running[@]}"; do kill -0 "$u" 2>/dev/null || { p=$u; break; }; done
+        if [ -n "$p" ]; then wait "$p"; c=$?; else wait -n -p p; c=$?; fi
+        if [ -z "${p:-}" ]; then
+            # No child is left: each that runs still, by our count, has ended.
+            [ ${#running[@]} != 0 ] || return 0
+            for p in "${!running[@]}"; do break; done
+            wait "$p"; c=$?
+        fi
+        [ -z "${running[$p]:-}" ] || ended=${id_of[$p]}
     done
     rc[$ended]=$c; unset "running[$p]" "planned[$ended]"
     [ -n "${held[$ended]:-}" ] || return 0

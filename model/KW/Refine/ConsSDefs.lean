@@ -1,12 +1,12 @@
 /-
 What weir's effect says of the capabilities an expression may suspend through: every quiet run of
 the expression checker has, for each S-use (`suses`: a perform, a call, a `with` supplying it) of
-a capability in scope, a `fixed` cause of an S edge to that capability's level wherever weir's
-check of that use may suspend through it (`SCov`) — a perform at a suspending kind of its
-signature, a call given it with a suspending op (`callEff` reads `sig.edges.s`), a `with` whose
-handler's known facts suspend through that index for a `fixed` cause (`suspK`: the causes
-`siteEff` keeps at every site); a `with` supplying it also checked it against the handler's bound
-there (`ConfW`, R-Bound). The statements per fuel (`SCovE` … `SCovA`), over the code a W₃ unit
+a capability in scope, a `fixed` cause of an S edge to that capability's level, and the op among
+those it pauses through, wherever weir's check of that use may pause by the op (`SCov`,
+`PauseBy`) — a perform at a suspending kind of its signature; a call or a `with` given it, by an op
+it serves at one, that the callee's known summary or the handler's known facts pause through at
+that index (`pausesK`); a call or a `with` also checked it against the known bound there (`ConfW`,
+R-Bound). The statements per fuel (`SCovE` … `SCovA`), over the code a W₃ unit
 body holds (`codeT`); the effect algebra on S causes (`SLe`, read through `swapE` off the A
 edges' `EffLe`); the cases are in `ConsSCases.lean`, `ConsSCall.lean` and `ConsSWith.lean`, the
 induction in `ConsSAll.lean`.
@@ -26,15 +26,20 @@ open KW.Check (St Binding CapInfo CapSig Eff Cause Summary HandlerIface)
 def CapsLt (bs : List (String × Binding)) (lv : Int) : Prop :=
   ∀ x ci, (bs.find? (·.1 == x)).map (·.2) = some (.cap ci) → ci.level < lv
 
+
 /-- What the covering lemma reads of the program and the known summaries: a handler's facts have
-a `finally` only when it has one, every handler's effect is declared, and a handler's known
-bounds are of its capability parameters' effects, listing exactly their ops. -/
+a `finally` only when it has one, every handler's effect is declared, and a handler's or function's
+known bounds are of its capability parameters' effects, listing exactly their ops. -/
 structure CovP (p : Program) (K : List (Check.Inst × Summary)) : Prop where
   fin : ∀ h ∈ p.handlers, ∀ sm hi, K.lookup (.handler h.name) = some sm → sm.handler = some hi →
     hi.facts.fin.isSome = true → h.finBody.isSome = true
   effs : ∀ h ∈ p.handlers, (W2.findEffect p h.effect).isSome = true
   bnds : ∀ h ∈ p.handlers, ∀ sm, K.lookup (.handler h.name) = some sm →
     ∀ cb ∈ h.caps.zip sm.bounds, cb.2.sig.effect = cb.1.effect ∧
+      (∀ op ∈ cb.2.sig.kinds.map (·.1), op ∈ (W2.effOps p cb.1.effect).map (·.name)) ∧
+      ∀ od ∈ W2.effOps p cb.1.effect, (cb.2.sig.kinds.lookup od.name).isSome = true
+  fns : ∀ fd ∈ p.fns, ∀ sm, K.lookup (.body fd.name) = some sm →
+    ∀ cb ∈ fd.caps.zip sm.bounds, cb.2.sig.effect = cb.1.effect ∧
       (∀ op ∈ cb.2.sig.kinds.map (·.1), op ∈ (W2.effOps p cb.1.effect).map (·.name)) ∧
       ∀ od ∈ W2.effOps p cb.1.effect, (cb.2.sig.kinds.lookup od.name).isSome = true
 
@@ -81,24 +86,32 @@ end
 theorem cov_ret {α} {m : Check.M α} {s : St} {P : α → Prop} {Q : α → Prop} (hr : Ret m P)
     (h : ∀ a, P a → Q a) : QS m s fun a _ => Q a := fun _ => h _ (hr s)
 
-/-- What a `with` of `hn` checked of the capability (signature `sig`) it supplies at index `j`
-(`matchCapParams`, R-Bound): the handler's known bound there is of `sig`'s effect, lists all of
-that effect's ops (`CovP.bnds`), and serves suspending every op `sig` serves suspending. -/
-def ConfW (p : Program) (K : List (Check.Inst × Summary)) (hn : String) (j : Nat) (sig : CapSig) :
-    Prop :=
-  ∀ sm, K.lookup (.handler hn) = some sm → ∀ bd, sm.bounds[j]? = some bd →
+/-- What a call or a `with` checked of the capability (signature `sig`) it supplies
+(`matchCapParams`, R-Bound): the known bound there is of `sig`'s effect, lists all of that effect's
+ops (`CovP.bnds`, `CovP.fns`), and serves suspending every op `sig` serves suspending. -/
+def ConfW (p : Program) (K : List (Check.Inst × Summary)) (u : SK) (sig : CapSig) : Prop :=
+  ∀ bd, boundK K u = some bd →
     bd.sig.effect = sig.effect ∧
     (∀ od ∈ W2.effOps p bd.sig.effect, (bd.sig.kinds.lookup od.name).isSome = true) ∧
     ∀ o k bk, sig.kinds.lookup o = some k → W2.kindS k = true →
       bd.sig.kinds.lookup o = some bk → W2.kindS bk = true
 
+theorem boundK_call {K : List (Check.Inst × Summary)} {f : String} {j : Nat} {bd : Check.Bound}
+    (h : boundK K (.call f j) = some bd) : ∃ sm, K.lookup (.body f) = some sm ∧ sm.bounds[j]? = some bd :=
+  Option.bind_eq_some_iff.mp h
+
+theorem boundK_with {K : List (Check.Inst × Summary)} {hn : String} {j : Nat} {bd : Check.Bound}
+    (h : boundK K (.with_ hn j) = some bd) :
+    ∃ sm, K.lookup (.handler hn) = some sm ∧ sm.bounds[j]? = some bd :=
+  Option.bind_eq_some_iff.mp h
+
 /-- `ConfW` of a signature listing only its effect's ops is `ConfK`. -/
-theorem ConfW.confK {p : Program} {K : List (Check.Inst × Summary)} {hn : String} {j : Nat}
-    {sig : CapSig} (hc : ConfW p K hn j sig)
+theorem ConfW.confK {p : Program} {K : List (Check.Inst × Summary)} {u : SK}
+    {sig : CapSig} (hc : ConfW p K u sig)
     (hops : ∀ op ∈ sig.kinds.map (·.1), op ∈ (W2.effOps p sig.effect).map (·.name)) :
-    ConfK K hn j sig.kinds := by
-  intro sm hsm bd hbd o hs
-  obtain ⟨he, hall, hk⟩ := hc sm hsm bd hbd
+    ConfK K u sig.kinds := by
+  intro bd hbd o hs
+  obtain ⟨he, hall, hk⟩ := hc bd hbd
   cases hl : sig.kinds.lookup o with
   | none => rw [hl] at hs; cases hs
   | some k =>
@@ -110,13 +123,17 @@ theorem ConfW.confK {p : Program} {K : List (Check.Inst × Summary)} {hn : Strin
     rw [hbk]
     simpa using hk _ k bk hl hks hbk
 
-/-- What effect `e` says of S-use `u` of capability `ci`: a `fixed` cause of an S edge to `ci`'s
-level wherever the use may suspend through it; a `with` supplying it also checked it there. -/
-def SCovC (p : Program) (K : List (Check.Inst × Summary)) (ci : CapInfo) : SK → Eff → Prop
-  | .op o, e => (ci.sig.kinds.lookup o).any W2.kindS = true → Cause.fixed ∈ e.suspWhy (· == ci.level)
-  | .call, e => ci.sig.edges.s = true → Cause.fixed ∈ e.suspWhy (· == ci.level)
-  | .with_ hn j, e => (suspK K hn j = true → Cause.fixed ∈ e.suspWhy (· == ci.level)) ∧
-      ConfW p K hn j ci.sig
+/-- Effect `e` says code pauses through op `o` of capability `ci`: a `fixed` cause of an S edge to
+`ci`'s level, and the op among those it takes one through (`Eff.pauses`). -/
+def PauseBy (e : Eff) (ci : CapInfo) (o : String) : Prop :=
+  Cause.fixed ∈ e.suspWhy (· == ci.level) ∧ (ci.uid, o) ∈ e.pauses
+
+/-- What effect `e` says of S-use `u` of capability `ci`: it pauses through each op `ci` serves at a
+suspending kind that the use may pause through; a call or `with` supplying it also checked it
+there. -/
+def SCovC (p : Program) (K : List (Check.Inst × Summary)) (ci : CapInfo) (u : SK) (e : Eff) : Prop :=
+  (∀ o, pausesK K u o → (ci.sig.kinds.lookup o).any W2.kindS = true → PauseBy e ci o) ∧
+    ConfW p K u ci.sig
 
 /-- Every S-use of a capability the bindings `bs` bind is covered by `e`. -/
 def SCov (p : Program) (K : List (Check.Inst × Summary)) (bs : List (String × Binding)) (L : List SUse)
@@ -150,31 +167,46 @@ effect algebra (`join`, `joinHere`, `mark`, `withoutLevel`, `addSusp`) commutes 
 def swapE (e : Eff) : Eff :=
   { e with aborts := e.susp, whyA := e.whyS, susp := e.aborts, whyS := e.whyA }
 
-/-- Every cause of an S edge of `a` is a cause of `b`'s S edge to the same level. -/
-def SLe (a b : Eff) : Prop := ∀ (t : Int) (c : Cause), c ∈ a.suspWhy (· == t) → c ∈ b.suspWhy (· == t)
+/-- Every cause of an S edge of `a` is a cause of `b`'s S edge to the same level, and every op `a`
+pauses through one `b` does. -/
+def SLe (a b : Eff) : Prop :=
+  (∀ (t : Int) (c : Cause), c ∈ a.suspWhy (· == t) → c ∈ b.suspWhy (· == t)) ∧
+    ∀ x ∈ a.pauses, x ∈ b.pauses
 
-theorem SLe.of_swap {a b : Eff} (h : EffLe (swapE a) (swapE b)) : SLe a b := h
-
-theorem SLe.refl (a : Eff) : SLe a a := fun _ _ h => h
+theorem SLe.refl (a : Eff) : SLe a a := ⟨fun _ _ h => h, fun _ h => h⟩
 
 theorem SLe.trans {a b c : Eff} (h1 : SLe a b) (h2 : SLe b c) : SLe a c :=
-  fun t x h => h2 t x (h1 t x h)
+  ⟨fun t x h => h2.1 t x (h1.1 t x h), fun x h => h2.2 x (h1.2 x h)⟩
 
-theorem sle_join_left (e o : Eff) : SLe e (e.join o) := effLe_join_left (swapE e) (swapE o)
+theorem PauseBy.mono {a b : Eff} {ci : CapInfo} {o : String} (h : SLe a b) (hp : PauseBy a ci o) :
+    PauseBy b ci o := ⟨h.1 _ _ hp.1, h.2 _ hp.2⟩
 
-theorem sle_join_right (e o : Eff) : SLe o (e.join o) := effLe_join_right (swapE e) (swapE o)
+theorem mem_uniq {α : Type} [BEq α] [LawfulBEq α] {x : α} {xs : List α} :
+    x ∈ Check.uniq xs ↔ x ∈ xs := by
+  simp [Check.uniq]
+
+theorem sle_join_left (e o : Eff) : SLe e (e.join o) :=
+  ⟨effLe_join_left (swapE e) (swapE o), fun _ h => mem_uniq.mpr (List.mem_append_left _ h)⟩
+
+theorem sle_join_right (e o : Eff) : SLe o (e.join o) :=
+  ⟨effLe_join_right (swapE e) (swapE o), fun _ h => mem_uniq.mpr (List.mem_append_right _ h)⟩
 
 theorem sle_joinHere_left (e o : Eff) : SLe e (e.joinHere o) := sle_join_left _ _
 
 theorem sle_joinHere_right (e o : Eff) : SLe o (e.joinHere o) :=
-  effLe_joinHere_right (swapE e) (swapE o)
+  ⟨effLe_joinHere_right (swapE e) (swapE o), fun _ h => mem_uniq.mpr (List.mem_append_right _ h)⟩
 
-theorem sle_mark (e : Eff) (l : Nat) : SLe e (e.mark l) := effLe_mark (swapE e) l
+theorem sle_mark (e : Eff) (l : Nat) : SLe e (e.mark l) := ⟨effLe_mark (swapE e) l, fun _ h => h⟩
 
 /-- `withoutLevel` keeps the S causes of every other level. -/
 theorem suspWhy_withoutLevel {e : Eff} {l t : Int} {c : Cause} (hne : t ≠ l)
     (h : c ∈ e.suspWhy (· == t)) : c ∈ (e.withoutLevel l).suspWhy (· == t) :=
   withoutLevel_why (e := swapE e) hne h
+
+/-- `withoutLevel` keeps the pauses through a capability of every other level. -/
+theorem PauseBy.without {e : Eff} {ci : CapInfo} {o : String} {l : Int} (hne : ci.level ≠ l)
+    (h : PauseBy e ci o) : PauseBy (e.withoutLevel l) ci o :=
+  ⟨suspWhy_withoutLevel hne h.1, h.2⟩
 
 /-- A `fixed` S cause names a level with an S edge. -/
 theorem level_of_suspWhy {e : Eff} {t : Int} {c : Cause} (h : c ∈ e.suspWhy (· == t)) :
@@ -329,17 +361,46 @@ theorem rename_suspWhy {e : Eff} {r : Check.Renaming} {l t : Int} {c : Cause}
   simp only [Id.run, bind, pure, forIn_id_yield', forIn_id_ite_yield]
   split <;> (try split) <;> (try split) <;> (try split) <;> exact k
 
+/-- A renaming keeps the ops an effect pauses through of an instance whose uid it maps. -/
+theorem rename_pauses {e : Eff} {r : Check.Renaming} {u v : Nat} {o : String}
+    (h : (u, o) ∈ e.pauses) (hu : r.uid u = some v) : (v, o) ∈ (e.rename r).pauses := by
+  have k : (v, o) ∈ Check.uniq (e.pauses.filterMap fun (u, op) => (r.uid u).map (·, op)) :=
+    mem_uniq.mpr (List.mem_filterMap.mpr ⟨(u, o), h, by simp [hu]⟩)
+  unfold Eff.rename
+  simp only [Id.run, bind, pure, forIn_id_yield', forIn_id_ite_yield]
+  split <;> (try split) <;> (try split) <;> (try split) <;> exact k
+
+/-- Escapes are A edges: they leave the ops paused through alone. -/
+theorem escapeInto_pauses (c : CapInfo) (ops : Option (List String)) (e : Eff) :
+    (c.escapeInto ops e).pauses = e.pauses := by
+  unfold CapInfo.escapeInto
+  generalize ((c.escapes.filter fun (op, _) => ops.all (·.contains op)).flatMap (·.2)) = l
+  induction l generalizing e with
+  | nil => rfl
+  | cons x l ih => exact ih _
+
+theorem siteEscapes_pauses (inst : List CapInfo) (e out : Eff) :
+    (Check.siteEscapes inst e out).pauses = out.pauses := by
+  rw [siteEscapes_eq]
+  generalize inst.zipIdx = l
+  induction l generalizing out with
+  | nil => rfl
+  | cons x l ih =>
+    rw [List.foldl_cons, ih]
+    unfold seStep
+    split
+    · rfl
+    · exact escapeInto_pauses _ _ _
+
 /-! ## The covering relation -/
 
 theorem SCovC.mono_at {p : Program} {K : List (Check.Inst × Summary)} {ci : CapInfo} {u : SK} {e e' : Eff}
-    (h : Cause.fixed ∈ e.suspWhy (· == ci.level) → Cause.fixed ∈ e'.suspWhy (· == ci.level))
-    (hc : SCovC p K ci u e) : SCovC p K ci u e' := by
-  cases u with
-  | with_ hn j => exact ⟨fun hp => h (hc.1 hp), hc.2⟩
-  | _ => exact fun hp => h (hc hp)
+    (h : ∀ o, PauseBy e ci o → PauseBy e' ci o) (hc : SCovC p K ci u e) : SCovC p K ci u e' :=
+  ⟨fun o hp hs => h o (hc.1 o hp hs), hc.2⟩
 
 theorem SCovC.mono {p : Program} {K : List (Check.Inst × Summary)} {ci : CapInfo} {u : SK} {e e' : Eff}
-    (h : SLe e e') (hc : SCovC p K ci u e) : SCovC p K ci u e' := hc.mono_at (h _ _)
+    (h : SLe e e') (hc : SCovC p K ci u e) : SCovC p K ci u e' :=
+  hc.mono_at fun _ => PauseBy.mono h
 
 section
 variable {p : Program} {K : List (Check.Inst × Summary)} {bs : List (String × Binding)}

@@ -5,7 +5,7 @@ handler's clauses and `finally` consult there, directly or through the `with`s t
 each handler says of what its clauses and `finally` may suspend through (`HandlerCovers`, proved
 from the quiet runs in `ConsHandler.lean`), and the narrowed lists of signatures a handler's pair
 may be at (`NarrowOK`). A consulted op that suspends where it is consulted is one the handler's
-facts suspend through (`consulted_susp`).
+facts pause through (`consulted_susp`).
 -/
 module
 
@@ -262,89 +262,87 @@ theorem usesArms_split {p : Program} {C : W2.Cert} {N : String → Nat → List 
   | _ :: _, [], h => by simp [usesArms] at h
 end
 
+/-- Call `f` lists op `o` in one of the bounds of its capability parameter `i`. -/
+def CallLists (p : Program) (C : W2.Cert) (f : String) (i : Nat) (o : String) : Prop :=
+  ∃ fd b, findFn p f = some fd ∧ ((W2.fnSigs p C fd)[i]? = some b ∨ (W2.fnCalls p C fd)[i]? = some b) ∧
+    ∃ k, (o, k) ∈ b.kinds
+
+/-- Among the S-uses `L`, `x` is performed `o` through or passed to a call that lists `o`. -/
+def SOpIn (p : Program) (C : W2.Cert) (L : List SUse) (x o : String) : Prop :=
+  (x, SK.op o) ∈ L ∨ ∃ f i, (x, SK.call f i) ∈ L ∧ CallLists p C f i o
+
+theorem SOpIn.mono {p : Program} {C : W2.Cert} {L M : List SUse} {x o : String}
+    (h : SOpIn p C L x o) (hs : ∀ k, (x, k) ∈ L → (x, k) ∈ M) : SOpIn p C M x o := by
+  rcases h with h | ⟨f, i, h, hl⟩
+  · exact .inl (hs _ h)
+  · exact .inr ⟨f, i, hs _ h, hl⟩
+
 mutual
 /-- An op consulted directly is performed, or comes from a callee's bounds the capability is
 passed for. -/
 theorem uses_suses_op {p : Program} {C : W2.Cert} {x o : String} :
-    ∀ (e : Expr), (x, o) ∈ uses p C (fun _ _ => []) e → (x, SK.op o) ∈ suses e ∨ (x, SK.call) ∈ suses e
+    ∀ (e : Expr), (x, o) ∈ uses p C (fun _ _ => []) e → SOpIn p C (suses e) x o
   | .let_ _ y _ a b, h => by
     simp only [uses, suses, List.mem_append, List.mem_filter] at h ⊢
     rcases h with h | ⟨h, hy⟩
-    · rcases uses_suses_op a h with h | h
-      · exact .inl (.inl h)
-      · exact .inr (.inl h)
-    · rcases uses_suses_op b h with h | h
-      · exact .inl (.inr ⟨h, hy⟩)
-      · exact .inr (.inr ⟨h, hy⟩)
+    · exact (uses_suses_op a h).mono fun k hk => List.mem_append_left _ hk
+    · exact (uses_suses_op b h).mono fun k hk =>
+        List.mem_append_right _ (List.mem_filter.mpr ⟨hk, hy⟩)
   | .seq _ a b, h | .bin _ _ a b, h | .onAbort _ a b, h => by
     simp only [uses, suses, List.mem_append] at h ⊢
     rcases h with h | h
-    · rcases uses_suses_op a h with h | h
-      · exact .inl (.inl h)
-      · exact .inr (.inl h)
-    · rcases uses_suses_op b h with h | h
-      · exact .inl (.inr h)
-      · exact .inr (.inr h)
+    · exact (uses_suses_op a h).mono fun k hk => List.mem_append_left _ hk
+    · exact (uses_suses_op b h).mono fun k hk => List.mem_append_right _ hk
   | .if_ _ c t f, h => by
     simp only [uses, suses, List.mem_append] at h ⊢
     rcases h with (h | h) | h
-    · rcases uses_suses_op c h with h | h
-      · exact .inl (.inl (.inl h))
-      · exact .inr (.inl (.inl h))
-    · rcases uses_suses_op t h with h | h
-      · exact .inl (.inl (.inr h))
-      · exact .inr (.inl (.inr h))
-    · rcases uses_suses_op f h with h | h
-      · exact .inl (.inr h)
-      · exact .inr (.inr h)
+    · exact (uses_suses_op c h).mono fun k hk =>
+        List.mem_append_left _ (List.mem_append_left _ hk)
+    · exact (uses_suses_op t h).mono fun k hk =>
+        List.mem_append_left _ (List.mem_append_right _ hk)
+    · exact (uses_suses_op f h).mono fun k hk => List.mem_append_right _ hk
   | .event _ a, h | .abort _ a, h | .resume _ _ a, h | .assign _ _ a, h => by
     simp only [uses, suses] at h ⊢
     exact uses_suses_op a h
   | .call _ f _ cs args, h => by
     simp only [uses, suses, List.mem_append] at h ⊢
     rcases h with h | h
-    · rcases usesL_suses_op args h with h | h
-      · exact .inl (.inl h)
-      · exact .inr (.inl h)
-    · refine .inr (.inr (List.mem_map.mpr ⟨x, ?_, rfl⟩))
-      unfold callUses at h
+    · exact (usesL_suses_op args h).mono fun k hk => List.mem_append_left _ hk
+    · unfold callUses at h
       split at h
-      · obtain ⟨y, hy, hm⟩ := List.mem_flatMap.mp h
-        obtain ⟨z, -, hz⟩ := List.mem_map.mp hm
-        simp only [Prod.mk.injEq] at hz
-        rw [← hz.1]
-        rcases List.mem_append.mp hy with hy | hy
-        · exact (List.of_mem_zip hy).1
-        · exact (List.of_mem_zip hy).1
+      · rename_i fd hfd
+        obtain ⟨⟨y, b⟩, hy, hm⟩ := List.mem_flatMap.mp h
+        obtain ⟨⟨o', k⟩, hz, he⟩ := List.mem_map.mp hm
+        simp only [Prod.mk.injEq] at he
+        obtain ⟨rfl, rfl⟩ := he
+        have hz' := (List.mem_filter.mp hz).1
+        rcases List.mem_append.mp hy with hy | hy <;>
+        · obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp hy
+          obtain ⟨hi1, hi2⟩ := List.getElem?_zip_eq_some.mp hi
+          refine .inr ⟨f, i, List.mem_append_right _ (List.mem_map.mpr
+            ⟨(y, i), List.mem_zipIdx_iff_getElem?.mpr (by simpa using hi1), rfl⟩), fd, b, hfd, ?_, k, hz'⟩
+          first | exact .inl hi2 | exact .inr hi2
       · cases h
   | .perform _ c op args, h => by
     simp only [uses, suses, List.mem_cons] at h ⊢
     rcases h with h | h
     · simp only [Prod.mk.injEq] at h
       obtain ⟨rfl, rfl⟩ := h
-      exact .inl (.inl rfl)
-    · rcases usesL_suses_op args h with h | h
-      · exact .inl (.inr h)
-      · exact .inr (.inr h)
+      exact .inl List.mem_cons_self
+    · exact (usesL_suses_op args h).mono fun k hk => List.mem_cons_of_mem _ hk
   | .with_ _ c hn cs args body, h => by
     simp only [uses, suses, List.mem_append, List.mem_filter] at h ⊢
     rcases h with (h | ⟨h, hc⟩) | h
-    · rcases usesL_suses_op args h with h | h
-      · exact .inl (.inl (.inl h))
-      · exact .inr (.inl (.inl h))
-    · rcases uses_suses_op body h with h | h
-      · exact .inl (.inl (.inr ⟨h, hc⟩))
-      · exact .inr (.inl (.inr ⟨h, hc⟩))
+    · exact (usesL_suses_op args h).mono fun k hk =>
+        List.mem_append_left _ (List.mem_append_left _ hk)
+    · exact (uses_suses_op body h).mono fun k hk =>
+        List.mem_append_left _ (List.mem_append_right _ (List.mem_filter.mpr ⟨hk, hc⟩))
     · simp [withUses] at h
   | .match_ _ none a pats bodies, h => by
     simp only [uses, suses, List.mem_append] at h ⊢
     rcases h with h | h
-    · rcases uses_suses_op a h with h | h
-      · exact .inl (.inl h)
-      · exact .inr (.inl h)
-    · rcases usesArms_suses_op pats bodies h with h | h
-      · exact .inl (.inr h)
-      · exact .inr (.inr h)
+    · exact (uses_suses_op a h).mono fun k hk => List.mem_append_left _ hk
+    · exact (usesArms_suses_op pats bodies h).mono fun k hk => List.mem_append_right _ hk
   | .match_ _ (some _) _ pats bodies, h => by
     simp only [uses, suses] at h ⊢
     exact usesArms_suses_op pats bodies h
@@ -363,29 +361,22 @@ theorem uses_suses_op {p : Program} {C : W2.Cert} {x o : String} :
   | .genLive .., h => by
     simp [uses] at h
 theorem usesL_suses_op {p : Program} {C : W2.Cert} {x o : String} : ∀ (es : List Expr),
-    (x, o) ∈ usesL p C (fun _ _ => []) es → (x, SK.op o) ∈ susesL es ∨ (x, SK.call) ∈ susesL es
+    (x, o) ∈ usesL p C (fun _ _ => []) es → SOpIn p C (susesL es) x o
   | [], h => by simp [usesL] at h
   | a :: es, h => by
     simp only [usesL, susesL, List.mem_append] at h ⊢
     rcases h with h | h
-    · rcases uses_suses_op a h with h | h
-      · exact .inl (.inl h)
-      · exact .inr (.inl h)
-    · rcases usesL_suses_op es h with h | h
-      · exact .inl (.inr h)
-      · exact .inr (.inr h)
+    · exact (uses_suses_op a h).mono fun k hk => List.mem_append_left _ hk
+    · exact (usesL_suses_op es h).mono fun k hk => List.mem_append_right _ hk
 theorem usesArms_suses_op {p : Program} {C : W2.Cert} {x o : String} :
     ∀ (pats : List Pat) (bodies : List Expr), (x, o) ∈ usesArms p C (fun _ _ => []) pats bodies →
-      (x, SK.op o) ∈ susesArms pats bodies ∨ (x, SK.call) ∈ susesArms pats bodies
+      SOpIn p C (susesArms pats bodies) x o
   | pat :: pats, body :: bodies, h => by
     simp only [usesArms, susesArms, List.mem_append, List.mem_filter] at h ⊢
     rcases h with ⟨h, hf⟩ | h
-    · rcases uses_suses_op body h with h | h
-      · exact .inl (.inl ⟨h, hf⟩)
-      · exact .inr (.inl ⟨h, hf⟩)
-    · rcases usesArms_suses_op pats bodies h with h | h
-      · exact .inl (.inr h)
-      · exact .inr (.inr h)
+    · exact (uses_suses_op body h).mono fun k hk =>
+        List.mem_append_left _ (List.mem_filter.mpr ⟨hk, hf⟩)
+    · exact (usesArms_suses_op pats bodies h).mono fun k hk => List.mem_append_right _ hk
   | [], _, h => by simp [usesArms] at h
   | _ :: _, [], h => by simp [usesArms] at h
 end
@@ -411,50 +402,56 @@ def suspAt (hi : HandlerIface) (j : Nat) : Bool :=
   (hi.facts.esc.suspWhy (· == (j : Int))).contains .fixed ||
     ((hi.facts.fin.getD {}).suspWhy (· == (j : Int))).contains .fixed
 
-/-- `suspAt` of the handler's known summary (nothing without one: `chkWith` reads no facts). -/
-def suspK (K : List (Check.Inst × Summary)) (hn : String) (j : Nat) : Bool :=
-  match K.lookup (.handler hn) with
-  | some sm => match sm.handler with
-    | some hi => suspAt hi j
-    | none => false
-  | none => false
+/-- Whether handler facts `hi` pause through op `o` of capability `j` (`siteEff` keeps the op,
+decision 17005). -/
+def pauseAt (hi : HandlerIface) (j : Nat) (o : String) : Bool :=
+  suspAt hi j && (hi.facts.esc.pauses.contains (j, o) || (hi.facts.fin.getD {}).pauses.contains (j, o))
 
-/-- A capability whose ops are at `kinds`, supplied to a `with` of `hn` at index `j`: what it
-serves at a suspending kind, `hn`'s bound there serves at one too (R-Bound). -/
-def ConfK (K : List (Check.Inst × Summary)) (hn : String) (j : Nat) (kinds : List (String × Kind)) :
-    Prop :=
-  ∀ sm, K.lookup (.handler hn) = some sm → ∀ bd, sm.bounds[j]? = some bd → ∀ o,
+/-- The ops an S-use of a capability pauses through by the known summaries: a perform's own; those
+the callee's body, or the handler's facts, pause through at the index. -/
+def pausesK (K : List (Check.Inst × Summary)) : SK → String → Prop
+  | .op o', o => o = o'
+  | .call f j, o => ∃ sm, K.lookup (.body f) = some sm ∧ (j, o) ∈ sm.pauses
+  | .with_ hn j, o => ∃ sm hi, K.lookup (.handler hn) = some sm ∧ sm.handler = some hi ∧
+      pauseAt hi j o = true
+
+/-- The bound an S-use supplies a capability at, by the known summaries. -/
+def boundK (K : List (Check.Inst × Summary)) : SK → Option Bound
+  | .op _ => none
+  | .call f j => (K.lookup (.body f)).bind (·.bounds[j]?)
+  | .with_ hn j => (K.lookup (.handler hn)).bind (·.bounds[j]?)
+
+/-- A capability whose ops are at `kinds`, supplied by S-use `u`: what it serves at a suspending
+kind, the bound there serves at one too (R-Bound). -/
+def ConfK (K : List (Check.Inst × Summary)) (u : SK) (kinds : List (String × Kind)) : Prop :=
+  ∀ bd, boundK K u = some bd → ∀ o,
     (kinds.lookup o).any W2.kindS = true → (bd.sig.kinds.lookup o).any W2.kindS = true
 
-/-- An S-use of a Δ_inst capability (bound `bd`) that may suspend through it: the facts suspend
-through its index (`ok`); a `with` supplied it also serves its suspending ops suspending. -/
-def SCovH (K : List (Check.Inst × Summary)) (ok : Bool) (bd : Bound) : SK → Prop
-  | .op o => (bd.sig.kinds.lookup o).any W2.kindS = true → ok = true
-  | .call => bd.sig.edges.s = true → ok = true
-  | .with_ hn j => (suspK K hn j = true → ok = true) ∧ ConfK K hn j bd.sig.kinds
+/-- An S-use of a Δ_inst capability (bound `bd`): the facts pause through each op it may pause
+through (`ok`); a bound it is supplied at serves its suspending ops suspending. -/
+def SCovH (K : List (Check.Inst × Summary)) (ok : String → Bool) (bd : Bound) (u : SK) : Prop :=
+  (∀ o, pausesK K u o → (bd.sig.kinds.lookup o).any W2.kindS = true → ok o = true) ∧
+    ConfK K u bd.sig.kinds
 
-/-- What a clause or `finally` may suspend through of the handler's capabilities (names not
-bound by `bound`), the facts suspend through. -/
+/-- What a clause or `finally` may pause through of the handler's capabilities (names not bound by
+`bound`), the facts pause through. -/
 def SBodyCov (K : List (Check.Inst × Summary)) (h : HandlerDecl) (sm : Summary) (hi : HandlerIface)
     (bound : List String) (e : Expr) : Prop :=
   ∀ u ∈ suses e, u.1 ∉ bound → ∀ (j : Nat) cp bd, h.caps[j]? = some cp → cp.name = u.1 →
-    sm.bounds[j]? = some bd → SCovH K (suspAt hi j) bd u.2
+    sm.bounds[j]? = some bd → SCovH K (pauseAt hi j) bd u.2
 
-/-- An S-use of `finally`'s own capability (at signature `s`) gives no S edge to it: no
-suspending op performed, no call given it while `s` has one, no `with` suspending through it,
-which serves `s`'s suspending ops suspending. -/
-def OwnSUse (K : List (Check.Inst × Summary)) (s : W2.Sig) : SK → Prop
-  | .op o => (s.kinds.lookup o).any W2.kindS = false
-  | .call => ∀ o k, s.kinds.lookup o = some k → W2.kindS k = false
-  | .with_ hn j => suspK K hn j = false ∧ ConfK K hn j s.kinds
+/-- An S-use of `finally`'s own capability (at signature `s`) gives no S edge to it: it pauses
+through no op `s` lets suspend, and a bound it is supplied at serves `s`'s suspending ops
+suspending. -/
+def OwnSUse (K : List (Check.Inst × Summary)) (s : W2.Sig) (u : SK) : Prop :=
+  (∀ o, pausesK K u o → (s.kinds.lookup o).any W2.kindS = false) ∧ ConfK K u s.kinds
 
 /-- `finally` does not suspend through its own capability (R-Conform: the delimiter is gone),
 read off what it S-uses of it. -/
 def FinOwn (p : Program) (K : List (Check.Inst × Summary)) (h : HandlerDecl) (fb : Expr) : Prop :=
   ∀ c, h.finallyCap = some c → ∀ u ∈ suses fb, u.1 = c → OwnSUse K (W2.handlerSig p h) u.2
 
-/-- Every clause and `finally` suspends through its handler's capabilities only where its facts
-do (a suspending clause's `cont k` binds `k` before them); `finally` does not suspend through its
+/-- Every clause and `finally` pauses through its handler's capabilities only by ops its facts do (a suspending clause's `cont k` binds `k` before them); `finally` does not suspend through its
 own capability. -/
 def HandlerCovers (p : Program) (K : List (Check.Inst × Summary)) : Prop :=
   ∀ h ∈ p.handlers, ∀ sm hi, K.lookup (.handler h.name) = some sm → sm.handler = some hi →
@@ -478,56 +475,49 @@ theorem HandlerCovers.body {p : Program} {K : List (Check.Inst × Summary)} (hc 
       obtain ⟨rfl, rfl⟩ := hb
       exact (hfin _ hfb).1
 
-/-- A signature with a suspending op has an S edge. -/
-theorem edges_s_of {s : CapSig} {o : String} {k : Kind} (hl : s.kinds.lookup o = some k)
-    (hk : W2.kindS k = true) : s.edges.s = true := by
-  have hm := W2.lookup_mem hl
-  unfold CapSig.edges
-  generalize Check.Edges.none = acc
-  generalize s.kinds = l at hm ⊢
-  suffices key : ∀ (l : List (String × Kind)) (acc : Check.Edges),
-      (acc.s = true ∨ ∃ x ∈ l, W2.kindS x.2 = true) →
-      (l.foldl (fun e (x : String × Kind) => match x with
-        | (_, k) => let f := Check.kindEdges k; (⟨e.a || f.a, e.s || f.s⟩ : Check.Edges)) acc).s = true from
-    key l acc (.inr ⟨(o, k), hm, hk⟩)
-  intro l
-  induction l with
-  | nil => intro acc h; rcases h with h | ⟨x, hx, -⟩; exact h; cases hx
-  | cons y l ih =>
-    intro acc h
-    obtain ⟨a, b⟩ := y
-    rw [List.foldl_cons]
-    apply ih
-    rcases h with h | ⟨x, hx, hxk⟩
-    · left; simp [h]
-    · rcases List.mem_cons.mp hx with rfl | hx
-      · left
-        have : (Check.kindEdges b).s = true := by
-          revert hxk; cases b <;> simp [W2.kindS, Check.kindEdges]
-        simp [this]
-      · right; exact ⟨x, hx, hxk⟩
+/-- The certificate's bounds of a function against its known summary: an op they list, if the
+summary's bound lets it suspend, is one the summary pauses through (`pauseB`). -/
+def FnNarrow (p : Program) (C : W2.Cert) (K : List (Check.Inst × Summary)) : Prop :=
+  ∀ fd ∈ p.fns, ∃ sm, K.lookup (.body fd.name) = some sm ∧ ∀ (i : Nat) b,
+    ((W2.fnSigs p C fd)[i]? = some b ∨ (W2.fnCalls p C fd)[i]? = some b) →
+      ∃ bd, sm.bounds[i]? = some bd ∧ ∀ o k, (o, k) ∈ b.kinds →
+        (bd.sig.kinds.lookup o).any W2.kindS = true → (i, o) ∈ sm.pauses
 
-/-- **A consulted op that suspends where it is consulted** is one the handler's facts suspend
-through there: a clause performs it or passes the capability to a call (an S-use), or supplies
-the capability to a `with` whose handler, by the same, suspends through it there (the bound
-there serves it suspending, R-Bound). -/
+theorem findFn_mem {p : Program} {f : String} {fd : FnDecl} (h : findFn p f = some fd) :
+    fd ∈ p.fns ∧ fd.name = f :=
+  ⟨List.mem_of_find?_eq_some h, by simpa using List.find?_some h⟩
+
+/-- An op a call lists, of a capability that serves it suspending, is one the call pauses
+through. -/
+theorem callLists_pauses {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)}
+    (hF : FnNarrow p C K) {f o : String} {i : Nat} (hl : CallLists p C f i o)
+    {kinds : List (String × Kind)} (hc : ConfK K (.call f i) kinds)
+    (hs : (kinds.lookup o).any W2.kindS = true) : pausesK K (.call f i) o := by
+  obtain ⟨fd, b, hfd, hb, k, hk⟩ := hl
+  obtain ⟨hm, rfl⟩ := findFn_mem hfd
+  obtain ⟨sm, hsm, hn⟩ := hF fd hm
+  obtain ⟨bd, hbd, hall⟩ := hn i b hb
+  exact ⟨sm, hsm, hall o k hk (hc bd (by simp [boundK, hsm, hbd]) o hs)⟩
+
+/-- **A consulted op that suspends where it is consulted** is one the handler's facts pause
+through there: a clause performs it or passes the capability to a call that lists it (an S-use),
+or supplies the capability to a `with` whose handler, by the same, pauses through it there (the
+bound there serves it suspending, R-Bound). -/
 theorem consulted_susp {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)}
-    (hcov : HandlerCovers p K)
+    (hcov : HandlerCovers p K) (hF : FnNarrow p C K)
     (hkn : ∀ h ∈ p.handlers, ∃ sm hi, K.lookup (.handler h.name) = some sm ∧ sm.handler = some hi ∧
       sm.bounds.length = h.caps.length)
     {hn : String} {j : Nat} {o : String} (hc : Consulted p C hn j o) :
     ∀ sm hi, K.lookup (.handler hn) = some sm → sm.handler = some hi → ∀ bd, sm.bounds[j]? = some bd →
-      (bd.sig.kinds.lookup o).any W2.kindS = true → suspAt hi j = true := by
+      (bd.sig.kinds.lookup o).any W2.kindS = true → pauseAt hi j o = true := by
   induction hc with
   | @use h bdn e j cp o hh hb hcp hx hu =>
     intro sm hi hsm hhi bd hbd hs
     have hsc := hcov.body hh hsm hhi hb
-    rcases uses_suses_op e hu with hm | hm
-    · exact hsc _ hm hx j cp bd hcp rfl hbd hs
-    · refine hsc _ hm hx j cp bd hcp rfl hbd ?_
-      cases hl : bd.sig.kinds.lookup o with
-      | none => rw [hl] at hs; cases hs
-      | some k => rw [hl] at hs; exact edges_s_of hl (by simpa using hs)
+    rcases uses_suses_op e hu with hm | ⟨f, i, hm, hl⟩
+    · exact (hsc _ hm hx j cp bd hcp rfl hbd).1 o rfl hs
+    · have h1 := hsc _ hm hx j cp bd hcp rfl hbd
+      exact h1.1 o (callLists_pauses hF hl h1.2 hs) hs
   | @pass h bdn e j cp hn' j' o hh hb hcp hx hs _ ih =>
     intro sm hi hsm hhi bd hbd hso
     have hsc := hcov.body hh hsm hhi hb
@@ -537,53 +527,52 @@ theorem consulted_susp {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summ
     rw [hn'e] at hsm'
     have hj'' : j' < sm'.bounds.length := by rw [hl']; exact hj'
     have hbd' := List.getElem?_eq_getElem hj''
-    have hs' := hconf sm' hsm' _ hbd' o hso
-    have hsa := ih sm' hi' hsm' hhi' _ hbd' hs'
-    apply hsk
-    simp [suspK, hsm', hhi', hsa]
+    have hs' := hconf _ (Option.bind_eq_some_iff.mpr ⟨sm', hsm', hbd'⟩) o hso
+    exact hsk o ⟨sm', hi', hsm', hhi', ih sm' hi' hsm' hhi' _ hbd' hs'⟩ hso
 
 /-! ## Narrowed pairs -/
 
 /-- `sigs` is `full` without aborting ops the handler does not consult at their index, keeping
 the aborting kinds of those it does, possibly without suspending ones (keeping every `linear` op
-where the facts suspend through the index), and every aborting lookup. -/
+the facts pause through there), and every aborting lookup. -/
 def NarrowOK (N : String → Nat → List String) (hn : String) (hi : HandlerIface)
     (sigs full : List W2.Sig) : Prop :=
   sigs.length = full.length ∧ ∀ (j : Nat) s0 s, full[j]? = some s0 → sigs[j]? = some s →
-    NarrowSig s s0 ∧ (KeepsLin s s0 ∨ suspAt hi j = false) ∧
+    NarrowSig s s0 ∧ (∀ o k, pauseAt hi j o = true → s0.kinds.lookup o = some k →
+      W2.kindS k = true → W2.kindAb k = false → s.kinds.lookup o = some k) ∧
     ∀ o ∈ N hn j, ∀ ks, s0.kinds.lookup o = some ks → W2.kindAb ks = true → s.kinds.lookup o = some ks
 
 theorem NarrowOK.refl (N : String → Nat → List String) (hn : String) (hi : HandlerIface)
     (sigs : List W2.Sig) : NarrowOK N hn hi sigs sigs := by
   refine ⟨rfl, fun j s0 s h1 h2 => ?_⟩
   rw [h1] at h2; cases h2
-  exact ⟨NarrowSig.refl _, .inl (KeepsLin.refl _), fun _ _ _ h _ => h⟩
-
-theorem KeyOK.sub {s s' : W2.Sig} (h : KeyOK s) (hs : ∀ x ∈ s'.kinds, x ∈ s.kinds) : KeyOK s' :=
-  fun x hx y hy hxy => h x (hs x hx) y (hs y hy) hxy
+  exact ⟨NarrowSig.refl _, fun _ _ _ h _ _ => h, fun _ _ _ h _ => h⟩
 
 theorem NarrowSig.trans {s2 s1 s0 : W2.Sig} (h21 : NarrowSig s2 s1) (h10 : NarrowSig s1 s0) :
     NarrowSig s2 s0 := by
   obtain ⟨⟨k2, f2, rfl, hk2⟩, a21⟩ := h21
   obtain ⟨⟨k1, f1, rfl, hk1⟩, a10⟩ := h10
-  refine ⟨⟨fun o => k1 o && k2 o, f1 || f2, sigOm_sigOm _ _ _ _ _, fun hf => ?_⟩, a21.trans a10⟩
-  cases f1
-  · have := hk2 (by simpa using hf)
-    rwa [sigOm_sigOm] at this
-  · refine (hk1 rfl).sub fun x hx => ?_
-    simp only [sigOm, List.mem_filter, Bool.and_eq_true] at hx ⊢
-    obtain ⟨hx, h1⟩ := hx
-    refine ⟨hx, ?_⟩
-    cases hab : W2.kindAb x.2 <;> simp_all
+  refine ⟨⟨fun o => k1 o && k2 o, fun o => f1 o || f2 o, sigOm_sigOm _ _ _ _ _, fun o k hl hf => ?_⟩,
+    a21.trans a10⟩
+  cases h1 : f1 o
+  · cases hab : W2.kindAb k
+    · left
+      have hf2 : f2 o = true := by simpa [h1] using hf
+      rcases hk2 o k (lookup_filter_of hl (by simp [hab, h1])) hf2 with h | h
+      · exact h
+      · rw [hab] at h; cases h
+    · exact .inr rfl
+  · exact hk1 o k hl h1
 
-/-- Leaving out more ops the handler does not consult, and no `linear` op where its facts suspend
+/-- Leaving out more ops the handler does not consult, and no `linear` op its facts pause through
 or aborting lookup, keeps a pair narrowed from the same full one. -/
 theorem NarrowOK.drop {N : String → Nat → List String} {hn : String} {hi : HandlerIface}
     {sigs sigs' full : List W2.Sig} (h : NarrowOK N hn hi sigs full)
     (hl : sigs'.length = sigs.length)
     (hk : ∀ (j : Nat) s s', sigs[j]? = some s → sigs'[j]? = some s' → NarrowSig s' s)
-    (hkl : ∀ (j : Nat) s s', sigs[j]? = some s → sigs'[j]? = some s' →
-      KeepsLin s' s ∨ suspAt hi j = false)
+    (hkl : ∀ (j : Nat) s s', sigs[j]? = some s → sigs'[j]? = some s' → ∀ o k,
+      pauseAt hi j o = true → s.kinds.lookup o = some k → W2.kindS k = true → W2.kindAb k = false →
+        s'.kinds.lookup o = some k)
     (hn' : ∀ (j : Nat) s s', sigs[j]? = some s → sigs'[j]? = some s' → ∀ o ∈ N hn j, ∀ ks,
       s.kinds.lookup o = some ks → W2.kindAb ks = true → s'.kinds.lookup o = some ks) :
     NarrowOK N hn hi sigs' full := by
@@ -592,12 +581,8 @@ theorem NarrowOK.drop {N : String → Nat → List String} {hn : String} {hi : H
     have := (List.getElem?_eq_some_iff.mp h').1; omega
   have hs := List.getElem?_eq_getElem hj
   obtain ⟨n1, kl1, c1⟩ := h.2 j s0 _ h0 hs
-  refine ⟨(hk j _ s' hs h').trans n1, ?_, fun o ho ks hl0 hab => hn' j _ s' hs h' o ho ks
-    (c1 o ho ks hl0 hab) hab⟩
-  rcases hkl j _ s' hs h' with kl2 | kl2
-  · rcases kl1 with kl1 | kl1
-    · exact .inl (kl2.trans kl1)
-    · exact .inr kl1
-  · exact .inr kl2
+  exact ⟨(hk j _ s' hs h').trans n1,
+    fun o k hp hl0 hS hA => hkl j _ s' hs h' o k hp (kl1 o k hp hl0 hS hA) hS hA,
+    fun o ho ks hl0 hab => hn' j _ s' hs h' o ho ks (c1 o ho ks hl0 hab) hab⟩
 
 end KW.Refine

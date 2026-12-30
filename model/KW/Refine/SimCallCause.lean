@@ -162,17 +162,20 @@ def callEffOne (sm : Option Summary) (x : CapInfo × Nat) : Eff :=
   let c := x.1
   let aWhy := c.kindsCause Check.ONLY_A (sm.bind (·.abortOps x.2))
   let a := !aWhy.isEmpty
+  let ps := Check.callPauses c sm x.2
+  let s := !ps.isEmpty
   let dv := c.sig.diverge
   { aborts := if a then [(c.level, none)] else []
     whyA := if a then [(c.level, aWhy)] else []
-    susp := if c.sig.edges.s then [(c.level, none)] else []
-    whyS := if c.sig.edges.s then [(c.level, [.fixed])] else []
+    susp := if s then [(c.level, none)] else []
+    whyS := if s then [(c.level, [.fixed])] else []
     diverge := dv
     whyDiv := if dv then c.cause (.attr .terminates) else []
-    sched := c.sig.edges.s || c.sig.sched
-    whySched := c.entrySched c.sig.edges.s
+    sched := s || c.sig.sched
+    whySched := Check.uniq (c.entrySched s ++ c.entrySched false)
     enters := c.entered
-    suspOn := if c.sig.edges.s then c.entered else []
+    suspOn := if s then c.entered else []
+    pauses := ps.map (c.uid, ·)
     cleanupOn := if (sm.map (·.cleanupOn.contains x.2)).getD false then c.entered else [] }
 
 /-- One step of `callEff`: capability argument `x`'s edge, and where it has an A edge, the escapes

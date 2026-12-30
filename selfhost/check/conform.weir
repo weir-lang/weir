@@ -17,11 +17,11 @@ use check::edge::{aborted};
 use check::foreign::{crosses};
 use check::answer::{answered};
 use check::envelope::{envelopes};
-use check::limit::{limited};
+use check::limit::{breaking, limited};
 use check::frames::{framed, nested, recurring};
 use check::nature::{Nature, matters, schedules_in};
 use check::puts::{Put, written};
-use check::report::{Checking, Rule};
+use check::report::{Quiet, Checking, Rule};
 use check::say_bound;
 use check::say_bound::{because};
 use check::say_canon;
@@ -43,7 +43,9 @@ use elab::name::{Name};
 use table::{count, rows};
 
 // Judges every unit once each is known; what each does, and what it needs of its parameters.
-pub fn conform(cx: &mut Cx, p: &Program) -> (Follow, Buf<(usize, Need)>) with Checking {
+pub fn conform(cx: &mut Cx, std: &Program, p: &Program) -> (Follow, Buf<(usize, Need)>) with
+    Checking,
+{
     let f = Follow::new(cx);
     if cx.prog.handlers.iter().any(|h| h.tparams.len != 0 && h.fields.len != 0) {
         for &(n, p) in &written(cx) {
@@ -53,6 +55,11 @@ pub fn conform(cx: &mut Cx, p: &Program) -> (Follow, Buf<(usize, Need)>) with Ch
         }
     };
     pass();
+    {
+        // What they do is told of their own module.
+        with Quiet;
+        nested(cx, std)
+    };
     nested(cx, p);
     recurring(cx, &f);
     for u in 0..f.units.len() {
@@ -97,6 +104,7 @@ pub fn conform(cx: &mut Cx, p: &Program) -> (Follow, Buf<(usize, Need)>) with Ch
 pub fn supplied(
     cx: &mut Cx,
     f: &Follow,
+    std: &Program,
     p: &Program,
     asked: &Buf<(usize, Need)>,
 ) -> Buf<Buf<Need>> with Checking {
@@ -106,7 +114,7 @@ pub fn supplied(
     all.extend_from_slice(&calm(cx, f));
     let needs = supplies(cx, f, &all, &p.places);
     for i in 0..cx.prog.canons.len() { within_row(cx, f, cx.prog.canons[i], &needs) };
-    cancelled(cx, f, p);
+    cancelled(cx, f, &[std, p]);
     aborted(cx, f);
     needs
 }
@@ -224,6 +232,14 @@ fn suspending(cx: &Cx, f: &Follow, u: usize, h: HandlerId, of: Kind) -> Option<(
         };
         if !f.lets_out(cx, u, a).iter().any(|b| *b is By::Param(_)) { continue };
         es.s = true;
+        // What a callee reserves, or is given where nothing says what it performs, may drop its continuation.
+        if let Did::Call(g, given) = a.did && of is Kind::Tail {
+            let g_ = cx.prog.fun(g);
+            let blind = g_.entry.is_none() && f.unit_of(g).is_none();
+            for c in rows(&cx.prog.caps, g_.caps), &b in supplies_of(cx, given) {
+                if (blind || c.reserve) && b is By::Param(_) && f.may_drop(cx, u, b) { es.a = true }
+            }
+        };
         if first.is_none() { first = Some(a) }
     };
     if es.s { first.map(|a| (a, es)) } else { None }
@@ -241,8 +257,13 @@ fn clause(cx: &mut Cx, f: &Follow, u: usize, h: HandlerId, k: u32) with Checking
     if let Some((a, es)) = suspending(cx, f, u, h, c.kind) {
         // One that an allocator's takes is R-AllocNoSuspend's.
         if !allocates(cx, h) {
-            cx.at = a.line;
-            tells(Rule::Conform, a.line, || say_conform::escapes(cx, h, c.op, c.kind, es));
+            let x = breaking(cx, f, u, f.acts(u).copied().collect(), es);
+            let at = x.by.map(|a| a.line) ?? a.line;
+            cx.at = at;
+            tells(Rule::Conform, at, || {
+                let t = say_conform::escapes(cx, h, c.op, c.kind, x.is, x.op);
+                say_supply::stated(t, cx, f, u, x, at)
+            });
             // A clause beside one that forwards a task takes no edge (R-Held clause 8).
             if f.forwards(h) { tells(Rule::Held, c.line, || say_held::forwards(cx, h, c.op)) }
         }
@@ -261,12 +282,11 @@ fn clause(cx: &mut Cx, f: &Follow, u: usize, h: HandlerId, k: u32) with Checking
 // The `with`'s delimiter is gone where its `finally` runs, so an op of its own that aborts or
 // suspends has nowhere to go.
 fn finally_(cx: &mut Cx, f: &Follow, u: usize, h: HandlerId) with Checking {
-    // A call may suspend by any op of what it is given, whether or not its callee performs that
-    // (R-Call).
+    // A box may suspend by any op of what it is given (R-Call).
     let waits = rows(&cx.prog.clauses, cx.prog.handler(h).clauses).iter().any(|c| suspends(c.kind));
     for &a in f.acts(u) {
         let given = match a.did {
-            Did::Call(_, caps) | Did::Unboxes(caps, _) => supplies_of(cx, caps).contains(&By::Own),
+            Did::Unboxes(caps, _) => supplies_of(cx, caps).contains(&By::Own),
             _ => false,
         };
         let lost = given && waits
@@ -346,7 +366,10 @@ fn unwell(cx: &mut Cx, f: &Follow, u: usize, c: CodeId) -> Buf<Unwell> with Allo
     };
     let out: Buf<Unwell> = Buf::new();
     if let Some(w) = calls { out.push(w) };
-    if es.a || es.s { out.push(Unwell::Takes(Edges { a: es.a || may, s: es.s })) };
+    if es.a || es.s {
+        let acts: Buf<Act> = f.acts_of(u, c).copied().collect();
+        out.push(Unwell::Takes(breaking(cx, f, u, acts, Edges { a: es.a || may, s: es.s })))
+    };
     if let Some(w) = endless { out.push(w) };
     out
 }

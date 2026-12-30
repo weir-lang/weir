@@ -1198,6 +1198,25 @@ mut_register mut_lostRule
 theorem mut_probe {α} (m : Check.M α) : PS p md (probe m) fun _ => True := fun _ hs =>
   ⟨⟨hs.prog, hs.known, hs.reached, hs.locals, hs.clause, hs.hint, hs.abortTys⟩, trivial⟩
 mut_register mut_probe
+theorem mut_markRun (g n) : PS p md (markRun g n) fun _ => True := by unfold markRun; mut_tac
+mut_register mut_markRun
+/-- A guard's check where it is written, whose diagnostics may count later (`heldStart`). -/
+theorem mut_heldStart {α β} (sh n) {first : Check.M α} {rest : α → Check.M β} {Q : β → Prop}
+    (h1 : PS p md first fun _ => True) (h2 : ∀ a, PS p md (rest a) Q) :
+    PS p md (heldStart sh n first rest) Q := by
+  unfold heldStart
+  split
+  · refine mut_bind mut_get fun _ _ => ?_
+    refine mut_bind h1 fun a _ => ?_
+    refine mut_bind mut_get fun _ _ => ?_
+    refine mut_bind (mut_modify fun s hs => ⟨hs.prog, hs.known, hs.reached, hs.locals, hs.clause,
+      hs.hint, hs.abortTys⟩) fun _ _ => ?_
+    refine mut_bind (h2 a) fun b hb => ?_
+    refine mut_bind (mut_modify fun s hs => ⟨hs.prog, hs.known, hs.reached, hs.locals, hs.clause,
+      hs.hint, hs.abortTys⟩) fun _ _ => ?_
+    exact mut_pure hb
+  · exact mut_bind h1 fun a _ => h2 a
+mut_register mut_heldStart
 
 theorem ScpOK_gok {md : Md} (h : md.gok = true) (scs : List (List (String × Binding))) (ls : Array Local) :
     ScpOK' md scs ls := by
@@ -1213,6 +1232,7 @@ theorem mut_runGuard (blk : Expr → Check.M Info)
       md.gok = true) :
     PS p md (runGuard blk g o st) fun _ => True := by
   unfold runGuard
+  refine mut_bind (mut_markRun g _) fun _ _ => ?_
   refine mut_bind mut_get fun s0 hs0 => ?_
   have hnc : md.isCl = true → ∀ c : Ctx, varScopes c := fun h =>
     absurd hg.2.2 (by cases md <;> simp_all [Md.isCl, Md.gok])
@@ -1440,10 +1460,10 @@ theorem mut_renewLoan (l n) : PS p md (renewLoan l n) fun _ => True := by unfold
 mut_register mut_renewLoan
 theorem mut_endLoans (lp k n) : PS p md (endLoans lp k n) fun _ => True := by unfold endLoans; mut_tac
 mut_register mut_endLoans
-theorem mut_gainOrigins (q h w o k n) : PS p md (gainOrigins q h w o k n) fun _ => True := by
+theorem mut_gainOrigins (q h w k n) : PS p md (gainOrigins q h w k n) fun _ => True := by
   unfold gainOrigins; mut_tac
 mut_register mut_gainOrigins
-theorem mut_gainAll (q g w o n) : PS p md (gainAll q g w o n) fun _ => True := by
+theorem mut_gainAll (q g w n) : PS p md (gainAll q g w n) fun _ => True := by
   unfold gainAll; mut_tac
 mut_register mut_gainAll
 theorem mut_literalApart (q i n) : PS p md (literalApart q i n) fun j => j.ty = i.ty := by
@@ -1542,7 +1562,7 @@ theorem mut_writeBack (ts hs oss ls hd ex l g) :
     PS p md (writeBack ts hs oss ls hd ex l g) fun _ => True := by
   unfold writeBack; mut_tac
 mut_register mut_writeBack
-theorem mut_unseenStore (ts hs oss ls l) : PS p md (unseenStore ts hs oss ls l) fun _ => True := by
+theorem mut_unseenStore (ts hs oss ls st l) : PS p md (unseenStore ts hs oss ls st l) fun _ => True := by
   unfold unseenStore; mut_tac
 mut_register mut_unseenStore
 theorem mut_handedBy (oss) : PS p md (handedBy oss) fun _ => True := by unfold handedBy; mut_tac
@@ -1609,6 +1629,14 @@ mut_register mut_storedThrough
 theorem mut_capsThrough (q) : PS p md (capsThrough q) fun _ => True := by
   unfold capsThrough; mut_tac
 mut_register mut_capsThrough
+theorem mut_noteWithin (q o ps) : PS p md (noteWithin q o ps) fun _ => True := by
+  unfold noteWithin; mut_tac
+mut_register mut_noteWithin
+theorem mut_takeWithin (q) : PS p md (takeWithin q) fun _ => True := by unfold takeWithin; mut_tac
+mut_register mut_takeWithin
+theorem mut_noteInstance (q u w) : PS p md (noteInstance q u w) fun _ => True := by
+  unfold noteInstance; mut_tac
+mut_register mut_noteInstance
 theorem mut_callFooting (q as) : PS p md (callFooting q as) fun _ => True := by
   unfold callFooting; mut_tac
 mut_register mut_callFooting
@@ -1621,12 +1649,15 @@ mut_register mut_endArgs
 theorem mut_opsChecked (as oss) : PS p md (opsChecked as oss) fun _ => True := by
   unfold opsChecked; mut_tac
 mut_register mut_opsChecked
+theorem mut_valueOperands (q fd oss) : PS p md (valueOperands q fd oss) fun _ => True := by
+  unfold valueOperands; mut_tac
+mut_register mut_valueOperands
 theorem mut_callOperands (q f as ts pts es oss got l) :
     PS p md (callOperands q f as ts pts es oss got l) fun _ => True := by
   unfold callOperands; mut_tac
 mut_register mut_callOperands
-theorem mut_withOperands (q as ts fts oss inst l) :
-    PS p md (withOperands q as ts fts oss inst l) fun _ => True := by
+theorem mut_withOperands (q as ts fts oss inst w l) :
+    PS p md (withOperands q as ts fts oss inst w l) fun _ => True := by
   unfold withOperands; mut_tac
 mut_register mut_withOperands
 theorem mut_performOperands (q as ts pts oss ci r l) :

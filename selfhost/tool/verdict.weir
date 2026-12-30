@@ -2,45 +2,59 @@
 // kept for the next (docs/state-machines.md F-Verdicts).
 //
 // A check is a function of what it was answered of the files (tool::asked). So where every question of
-// a kept one has the answer it had, what that said is said again; and where only modules of a program
-// that was accepted differ, those that it may matter to (tool::edited) are judged again and no other.
-// Where that finds what is wrong in the modules that were edited and nowhere else, it is told; where it
-// finds anything else, the whole program is judged, for only that says what follows from it elsewhere.
+// a kept one has the answer it had, what that said is said again, though others were made since
+// (tool::history); and where only modules of a program that was accepted differ, those that it may
+// matter to (tool::edited) are judged again and no other: each other unit is as it was found to be, all of
+// it, and one of which nothing is kept is judged. Where that finds what is wrong in the modules that were
+// edited and nowhere else, it is told; where it finds anything else, the whole program is judged, for only that
+// says what follows from it elsewhere.
 //
 // `WEIR_CHECK_CACHE=0` keeps and reads nothing. `WEIR_CHECK_CACHE=verify` judges the whole program beside
-// each use of a kept one, and halts where the two differ.
+// each use of a kept one, and halts where the two differ, or where a part of a program judged whole does not
+// find of it what that did (`recalled`).
 use std::buf::{Buf};
-use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode, from_bytes, to_bytes};
+use std::bytes::{contains};
+use std::codec::{from_bytes, to_bytes};
 use std::env::{var, var_or};
 use std::id::{BitSet};
+use std::map::{HashMap};
 use std::set::{HashSet};
-use std::string::{Display, String, ToBuf, eprintln};
+use std::string::{Display, Fmt, String, ToBuf, eprintln, put_utf8_lossy};
 use diag::{Diagnostic, Json, Severity, refuses, render};
+use ast;
 use diag;
+use elab::heads;
+use elab::heads::{Heads, Stands};
 use elab::reads::{Reads, Seen, reads};
 use elab::unused::{in_place};
 use place::{Sources};
 use tool::asked::{Asking, Log, Question, Sort, asks};
 use tool::cache::{hash};
 use tool::core::{judged};
-use tool::edited::{Item, Maker, Module, Program, Unending, affected, joined};
+use tool::edited::{Fact, Item, Maker, Module, Program, Unending, affected, joined, recast};
+use tool::history::{History, Of, Past};
 use tool::exit::{Exit};
 use tool::exposed::{exposed};
 use tool::files::{Entry, Files, absolute, join, read_text, unread};
 use tool::home::{root};
 use tool::iface_check::{iface_of};
+use tool::iface_text;
 use tool::request::{Target};
 use tool::runtime::{user_cache};
 use tool::said::{Said};
 use tool::sum::{Key, Sum};
 use tool::toolchain::{Loaded, Reads as How, Toolchain, lacks, tell, unaccepted};
-use word::{first_word};
+use word::{first_word, is_name};
+use check::shown::{is_known};
+use elab::cx::{Cx};
+use check::lines::{kind};
+use check::migrate::{UNREAD};
 
 // Another once what is kept, or how it is read, is.
-const FORMAT: Str = "verdict 1";
+const FORMAT: Str = "verdict 14";
 
-// How many of each sort of file stay in the cache.
-const MOST: usize = 64;
+// How many bytes the files of all programs take in the cache.
+const MOST: u64 = 268_435_456;
 
 // What a check found.
 pub struct Verdict {
@@ -59,18 +73,6 @@ pub struct Subject {
     // Whether it needs no `main`.
     pub lib: Bool,
 }
-
-struct Kept {
-    // Its own key, for a file that has another's name.
-    key: Buf<u8>,
-    asked: Buf<(Question, Sum)>,
-    said: Said,
-    // Of an accepted program, the hash of its modules, which are kept beside it.
-    modules: Sum,
-}
-
-impl Encode for Kept = DeriveEncode;
-impl Decode for Kept = DeriveDecode;
 
 // What a kept check comes to.
 enum Last {
@@ -142,6 +144,7 @@ pub fn verdict(of: &Subject) -> Result<Verdict, Exit> with
 fn whole(of: &Subject, store: Option<Store>) -> Result<Verdict, Exit> with
     Files,
     Asking,
+    Env,
     Toolchain,
     Alloc {alloc: tail},
     Panic,
@@ -154,8 +157,115 @@ fn whole(of: &Subject, store: Option<Store>) -> Result<Verdict, Exit> with
     };
     if store.is_some() { listens(log) };
     judged(&mut l, of.lib);
+    if of.reads is How::Program && is_verified() { recalled(of, &mut l) };
     if let Some(s) = store { s.keeps(&mut l, of) };
     Ok(told(l))
+}
+
+// The most modules of a program each of which `recalled` judges by itself.
+const FEW: usize = 8;
+
+// Halts unless a part of the program `l`, judged whole, finds of it what that did, whichever modules it
+// judges: none but the entry, which every part does, and of a program of few modules each in its turn.
+// The others stand by what they were found to do, all of it, so no part leaves anything out. Of one that is
+// refused those at fault are judged with them, for what is wrong in code is not what that does.
+fn recalled(of: &Subject, l: &mut Loaded) with
+    Files,
+    Asking,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
+    let by = Key(0, 0);
+    let log = heard();
+    let was = modules(l, by) ?? {
+        eprintln("not recalled: nothing is remembered of it");
+        return listens(log)
+    };
+    let faulty: HashSet<Buf<u8>> = HashSet::new();
+    for d in &l.found {
+        if d.severity == Severity::Error && !l.sources.at(d.at.file).library {
+            faulty.insert(join(b"/", &l.paths[d.at.file]));
+        }
+    };
+    let refused = refuses(&l.found);
+    let sets: Buf<HashSet<Buf<u8>>> = Buf::new();
+    sets.push(faulty.clone());
+    if was.modules.len() <= FEW {
+        for m in &was.modules {
+            let set = faulty.clone();
+            if set.insert(was.word(m.path).to_buf()) { sets.push(set) }
+        }
+    };
+    let is_said = |d: &Diagnostic| d.severity == Severity::Error && d.code != "R-Interface";
+    let whole = wrong(l, is_said);
+    for set in &mut sets {
+        let named = String::new();
+        for p in &set { named.push_fmt(f" {p}") };
+        loop {
+            let (part, now, more) = among(of, &was, &*set, &[], by) ?? {
+                eprintln(f"not recalled:{named}");
+                break
+            };
+            if !more.is_empty() {
+                // All that is remembered of an accepted one is what a part finds of what it judges.
+                if !refused && let Some(is) = &now {
+                    for m in &more { eprintln(f"judged with{named}: {m}") };
+                    apart(&was, is);
+                    Panic.panic("a part of a program is not as the whole is")
+                };
+                let grown = false;
+                for m in more.into_iter() { grown |= set.insert(m) };
+                if grown { continue };
+                eprintln(f"not recalled:{named}");
+                break
+            };
+            let is = wrong(&part, is_said);
+            if is != whole {
+                for x in &is { eprintln(f"part{named}: {x}") };
+                for x in &whole { eprintln(f"whole: {x}") };
+                Panic.panic("a part of a program is not as the whole is")
+            };
+            eprintln(f"recalled as the whole:{named}");
+            break
+        }
+    };
+    listens(log)
+}
+
+// Tells what of the code of `is` was found to do another thing than in `was`.
+fn apart(was: &Program, is: &Program) with Alloc, Panic, Stderr {
+    let then: HashMap<&[u8], &Fact> = HashMap::new();
+    for m in &was.modules {
+        for f in &m.facts {
+            then.insert(was.word(f.of), f);
+        }
+    };
+    for m in &is.modules {
+        for f in &m.facts {
+            if let Some(h) = then.get(&is.word(f.of)) {
+                if h.is == f.is { continue };
+                eprintln(f"{Name_(&was.text(&h.lines))}")
+            };
+            eprintln(f"{Name_(is.word(f.of))} does otherwise");
+            eprintln(f"now\n{Name_(&is.text(&f.lines))}")
+        }
+    }
+}
+
+// What of `l` that `of` holds of is wrong, each by itself, in the order of their texts.
+fn wrong(l: &Loaded, of: fn(&Diagnostic) -> Bool) -> Buf<Buf<u8>> with Alloc {alloc: tail}, Panic {
+    let out: Buf<Buf<u8>> = Buf::new();
+    for k in 0..l.found.len() {
+        if !of(&l.found[k]) { continue };
+        let one: Buf<u8> = Buf::new();
+        { with ToBuf(&mut one) { render(&l.found[k..k + 1], Json, &l.sources) } };
+        out.push(one)
+    };
+    out.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out
 }
 
 fn told(l: Loaded) -> Verdict with Free {
@@ -177,7 +287,7 @@ fn listed(v: &Verdict) -> Buf<u8> with Alloc {alloc: tail}, Panic {
     out
 }
 
-// What `v` tells `of`, each by itself, in the order of their texts.
+// Of what `v` tells, that which `of` holds of, each by itself, in the order of their texts.
 fn each(v: &Verdict, of: fn(&Diagnostic) -> Bool) -> Buf<Buf<u8>> with Alloc {alloc: tail}, Panic {
     let out: Buf<Buf<u8>> = Buf::new();
     for k in 0..v.found.len() {
@@ -279,6 +389,7 @@ pub fn vouches(l: &mut Loaded, r: Reading, of: &Subject) with
 {
     let Reading { store, log } = r;
     let Some(store) = store else { return judged(l, of.lib) };
+    let own = log.all.len();
     listens(log);
     if l.found.is_empty() && l.outside.is_empty() && l.graph.problems.is_empty() {
         let v = store.last(of);
@@ -297,6 +408,7 @@ pub fn vouches(l: &mut Loaded, r: Reading, of: &Subject) with
             };
             return
         };
+        log.goes_on(own, Buf::new());
         listens(log)
     };
     judged(&mut *l, of.lib);
@@ -327,7 +439,8 @@ impl Store {
         Some(Store { dir, key: hash(&[key.as_bytes()]), here, by })
     }
 
-    // What a check would say now, as far as what is kept tells. What it asks is written down.
+    // What a check would say now, as far as what is kept tells. What it asks is written down, after what
+    // was.
     fn last(&self, of: &Subject) -> Option<Last> with
         Files,
         Asking,
@@ -337,50 +450,74 @@ impl Store {
         Panic,
         Stderr,
     {
-        let kept: Kept = from_bytes(&self.read("check")?).ok()?;
-        if kept.key != self.key { return None };
-        if self.differs(&kept).is_empty() { return Some(Whole(back(&kept.said)?)) };
-        if of.reads is How::Program { self.after_edit(of) } else { None }
+        let h = self.history()?;
+        let log = heard();
+        let first = log.all.len();
+        listens(log);
+        let same = self.same(&h);
+        for c in h.checks.iter().rev() {
+            if !h.differs(c, &same).is_empty() { continue };
+            let v = back(&c.said)?;
+            return Some(if c.of is Of::Part { Part(v, true) } else { Whole(v) })
+        };
+        if !(of.reads is How::Program) { return None };
+        let past: Past = from_bytes(&self.read("modules")?).ok()?;
+        // The accepted one that the fewest edits are away from, the newest of those.
+        let near: Option<(usize, usize)> = None;
+        for k in (0..h.checks.len()).iter().rev() {
+            let c = &h.checks[k];
+            if !(c.of is Of::Accepted) || !past.has(c.id) { continue };
+            let n = h.differs(c, &same).len();
+            if near.is_none_or(|b| n < b.0) { near = Some((n, k)) }
+        };
+        let (_, k) = near?;
+        let c = &h.checks[k];
+        let was = past.program(c.id, self.by)?;
+        // What the others were asked is no question of a check that goes on from this one.
+        let log = heard();
+        let asked: Buf<(Question, Sum)> = Buf::new();
+        for (q, _) in h.asked(c).into_iter() {
+            let is = log.answer(&q)?;
+            asked.push((q, is))
+        };
+        log.goes_on(first, asked);
+        listens(log);
+        let edited: Buf<&Question> = Buf::new();
+        for a in &h.differs(c, &same) { edited.push(&h.answers[*a].0) };
+        self.after_edit(of, &was, &c.said, &edited)
     }
 
-    // The questions of `k` that are answered otherwise now.
-    fn differs(&self, k: &Kept) -> Buf<usize> with Files, Asking, Alloc, Panic {
+    // What of the answers in `h` is as it was.
+    fn same(&self, h: &History) -> Buf<Bool> with Files, Asking, Alloc, Panic {
         let log = heard();
         // What was read of a file is compared, not what it holds by now.
         let left: Buf<usize> = Buf::new();
-        for (q, _) in &k.asked, i in 0.. { if log.answer(q).is_none() { left.push(i) } };
+        for (q, _) in &h.answers, i in 0.. { if log.answer(q).is_none() { left.push(i) } };
         listens(log);
-        for &i in &left { asks(&k.asked[i].0) };
+        let known: HashSet<Buf<u8>> = HashSet::new();
+        for &i in &left {
+            let q = &h.answers[i].0;
+            if known.insert(to_bytes(q)) { asks(q) }
+        };
         let log = heard();
-        let out: Buf<usize> = Buf::new();
-        for (q, is) in &k.asked, i in 0.. { if log.answer(q) != Some(*is) { out.push(i) } };
+        let out: Buf<Bool> = Buf::with_capacity(h.answers.len());
+        for (q, is) in &h.answers { out.push(log.answer(q) == Some(*is)) };
         listens(log);
         out
     }
 
-    // Judges again what an edit of an accepted program may matter to; `None` where that is not known, or
-    // anything is wrong.
-    fn after_edit(&self, of: &Subject) -> Option<Last> with
-        Files,
-        Asking,
-        Env,
-        Toolchain,
-        Alloc {alloc: tail},
-        Panic,
-        Stderr,
-    {
-        let kept: Kept = from_bytes(&self.read("accepted")?).ok()?;
-        if kept.key != self.key { return None };
-        let differs = self.differs(&kept);
-        // The edits since are undone.
-        if differs.is_empty() { return Some(Whole(back(&kept.said)?)) };
-        let modules = self.read("modules")?;
-        // Those of another check, which ended at once with this one.
-        if self.by.sum(&modules) != kept.modules { return None };
-        let was: Program = from_bytes(&modules).ok()?;
+    // Judges again what an edit of `was`, an accepted program of which that was said, may matter to: the
+    // files that `edited` ask for are not what they were. `None` where that is not known, or anything is
+    // wrong.
+    fn after_edit(
+        &self,
+        of: &Subject,
+        was: &Program,
+        said: &Said,
+        edited: &[&Question],
+    ) -> Option<Last> with Files, Asking, Env, Toolchain, Alloc {alloc: tail}, Panic, Stderr {
         let places: BitSet<usize> = BitSet::new();
-        for &i in &differs {
-            let (q, _) = &kept.asked[i];
+        for q in edited {
             if !(q.sort is Sort::Text) { return other(f"{q.path} is another") };
             let path = absolute(&join(&self.here, &q.path));
             if let Some(stem) = path.as_bytes().strip_suffix(b".iface") {
@@ -402,18 +539,32 @@ impl Store {
             };
             now.push((k, is))
         };
+        let recast = recast(was, &now);
         let set: HashSet<Buf<u8>> = HashSet::new();
-        for m in &affected(&was, &now)? {
+        for m in &affected(was, &now)? {
             set.insert(was.word(was.modules[m].path).to_buf());
         };
         loop {
-            let (l, is, more) = among(of, &was, &set, self.by)?;
+            let (l, is, more) = among(of, was, &set, &recast, self.by)?;
             if more.is_empty() {
                 let own = l.own.clone();
+                // What is told once the modules are judged is after all that is told of these.
+                let last = l.found.split_off_checked(l.judged.min(l.found.len()));
                 l.found.retain(|d| d.severity == Severity::Error || own.contains(d.at.file));
-                l.found.append(&mut warnings(&kept.said, &l)?);
-                if refuses(&l.found) { unaccepted(&mut l) };
+                let others = warnings(said, &l)?;
+                // Of a program that breaks a rule of the surface no import is said to be unused.
+                let is_surface = |d: &Diagnostic| {
+                    d.severity == Severity::Error && d.code.as_bytes().starts_with(b"S-")
+                };
+                if l.found.iter().any(is_surface)
+                    || l.elaborated.as_ref().is_some_and(|cx| cx.prog.lacks())
+                {
+                    others.retain(|d| d.code != "S-UnusedImport")
+                };
+                l.found.append(&mut others);
                 in_place(&mut l.found);
+                l.found.append(&mut last);
+                if refuses(&l.found) { unaccepted(&mut l) };
                 let Some(is) = is else {
                     let sure = is_sure(
                         &l,
@@ -423,41 +574,51 @@ impl Store {
                         let how = if sure { "refused" } else { "judged whole" };
                         eprintln(f"{how}, for of {l.own.len()} modules")
                     };
+                    if sure { self.writes(&l, Of::Part, None) };
                     return Some(Part(told(l), sure))
                 };
-                self.writes(&l, Some(is));
+                self.writes(&l, Of::Accepted, Some(&is));
                 if is_verified() { eprintln(f"judged again: {l.own.len()} modules") };
                 return Some(Whole(told(l)))
             };
+            let grown = false;
             for p in more.into_iter() {
-                set.insert(p);
-            }
+                if is_verified() { eprintln(f"judged with them: {p}") };
+                grown |= set.insert(p);
+            };
+            if !grown { return other("what is judged is not known") }
         }
     }
 
     // Keeps what is said of `l`, judged whole, and its modules where it is accepted.
     fn keeps(&self, l: &mut Loaded, of: &Subject) with Files, Asking, Alloc, Panic {
         let is = if of.reads is How::Program { program(&mut *l, self.by) } else { None };
-        self.writes(l, is);
+        self.writes(l, if is.is_some() { Of::Accepted } else { Of::Whole }, is.as_ref());
         heard();
     }
 
-    // Keeps what is said of `l`, whose modules are those of `of` where it is accepted.
-    fn writes(&self, l: &Loaded, of: Option<Program>) with Files, Asking, Alloc, Panic {
+    // Keeps what is said of `l`, whose modules are those of `is` where it is accepted.
+    fn writes(&self, l: &Loaded, of: Of, is: Option<&Program>) with Files, Asking, Alloc, Panic {
         let log = heard();
         if log.torn { return };
-        let Log { all: asked, .. } = log;
         let Some(said) = Said::of(&l.found, &l.outside, &l.sources) else { return };
-        let kept = Kept { key: self.key.clone(), asked, said, modules: Sum::NONE };
-        if let Some(of) = of {
-            let modules = to_bytes(&of);
-            kept.modules = self.by.sum(&modules);
-            self.write("modules", &modules);
-            self.write("accepted", &to_bytes(&kept))
+        // As others may have left it since it was read.
+        let h = self.history() ?? History::new(self.key.clone());
+        let id = h.adds(&log.all, of, said, self.by);
+        if let Some(is) = is {
+            let past = self.read("modules").and_then(
+                |b| from_bytes::<Past>(&b).ok(),
+            ) ?? Past::new();
+            past.adds(id, is, &h, self.by);
+            self.write("modules", &to_bytes(&past))
         };
-        let b = to_bytes(&kept);
-        self.write("check", &b);
+        self.write("check", &to_bytes(&h));
         self.tidies()
+    }
+
+    fn history(&self) -> Option<History> with Files, Asking, Alloc {
+        let h: History = from_bytes(&self.read("check")?).ok()?;
+        if h.key == self.key { Some(h) } else { None }
     }
 
     fn path(&self, sort: Str) -> Buf<u8> with Alloc {
@@ -482,21 +643,25 @@ impl Store {
         let _ = replace_file(&self.path(sort), &out);
     }
 
-    // Leaves the newest files of each sort.
+    // Leaves the newest files, as many as there is room for.
     fn tidies(&self) with Files, Alloc, Panic {
         let all: Buf<Entry> = Buf::new();
         if list_dir(&self.dir, &mut all).is_err() { return };
-        for sort in ["check-", "accepted-", "modules-", "self-"] {
-            let own: Buf<(u64, Buf<u8>)> = Buf::new();
-            for e in &all {
-                let n = e.name.as_bytes();
-                if !n.starts_with(sort.as_bytes()) || !n.ends_with(b".kept") { continue };
-                let path = join(&self.dir, n);
-                if let Ok(s) = status(&path, true) { own.push((s.changed, path)) }
-            };
-            if own.len() <= MOST { continue };
-            own.sort_by(|a, b| a.0 > b.0);
-            for (_, path) in own.iter().skip(MOST) {
+        let own: Buf<(u64, u64, Buf<u8>)> = Buf::new();
+        for e in &all {
+            let n = e.name.as_bytes();
+            let is_own = n.starts_with(b"check-")
+                || n.starts_with(b"modules-")
+                || n.starts_with(b"self-");
+            if !is_own || !n.ends_with(b".kept") { continue };
+            let path = join(&self.dir, n);
+            if let Ok(s) = status(&path, true) { own.push((s.changed, s.size, path)) }
+        };
+        own.sort_by(|a, b| a.0 > b.0);
+        let taken = 0u64;
+        for (_, size, path) in &own {
+            taken += *size;
+            if MOST < taken {
                 let _ = remove_file(path);
             }
         }
@@ -577,12 +742,23 @@ fn other<T, W: Display>(why: &W) -> Option<T> with Env, Alloc, Stderr {
 }
 
 // The program of `of` with the modules at `set` alone judged, and its modules with these as they are
-// now, which there are none of where anything is wrong; with those that are to be judged with them.
-fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option<(
-    Loaded,
-    Option<Program>,
-    Buf<Buf<u8>>,
-)> with Files, Asking, Env, Toolchain, Alloc {alloc: tail}, Panic, Stderr {
+// now, which there are none of where anything is wrong; with those that are to be judged with them. `recast`:
+// the effects that are declared otherwise now.
+fn among(
+    of: &Subject,
+    was: &Program,
+    set: &HashSet<Buf<u8>>,
+    recast: &[Buf<u8>],
+    by: Key,
+) -> Option<(Loaded, Option<Program>, Buf<Buf<u8>>)> with
+    Files,
+    Asking,
+    Env,
+    Toolchain,
+    Alloc {alloc: tail},
+    Panic,
+    Stderr,
+{
     let path = &of.file.path;
     let text = if let Some(t) = &of.text { t.clone() } else { read_text(path).ok()? };
     let others: Buf<Buf<u8>> = Buf::new();
@@ -591,48 +767,208 @@ fn among(of: &Subject, was: &Program, set: &HashSet<Buf<u8>>, by: Key) -> Option
     // It is judged too.
     let entry = join(b"/", &l.paths[0]);
     if let Some(h) = &mut l.imports {
-        h.unending = Some(was.unending(|p| set.contains_view(p) || p == entry.as_bytes()))
+        h.unending = Some(was.unending(|p| set.contains_view(p) || p == entry.as_bytes()));
+        // A check of all of it has each function by what it was found to be.
+        recalls(h, was, recast)
     };
+    let gone = unknown(&l)?;
+    if !gone.is_empty() { return Some((l, None, gone)) };
+    for (n, v) in &was.known(|p| set.contains_view(p) || p == entry.as_bytes()) {
+        l.consts.insert(n.to_buf(), *v);
+    };
+    // Of what the program had, the edited modules' too: one of theirs that is gone is found after.
+    let heads::Unending { effects, .. } = was.unending(|_| false);
     if l.core.is_none() || l.imports.is_none() { return other("nothing is left of it") };
+    l.verified = is_verified();
     judged(&mut l, of.lib);
     if !l.outside.is_empty() { return other("some of it is not judged here") };
-    if refuses(&l.found) { return Some((l, None, Buf::new())) };
     let more: Buf<Buf<u8>> = Buf::new();
+    for i in 0..l.sources.count().wrap::<u32>() {
+        if l.sources.at(i).library || l.own.contains(i) || l.paths.len() <= usize::from(i) {
+            continue
+        };
+        // One that the program had not is judged whatever is wrong with the others.
+        let path = join(b"/", &l.paths[i]);
+        if was.place(&path).is_none() { more.push(path) }
+    };
+    // Of one whose declaration is not read here as it was, for it hangs on bodies that are not here.
+    for path in unknown(&l)?.into_iter() { if !more.contains(&path) { more.push(path) } };
+    // Of one whose code a fault is to say something of.
+    for d in &l.found {
+        for n in &d.notes {
+            if n.text.as_bytes() != UNREAD.as_bytes() { continue };
+            if l.sources.at(n.at.file).library {
+                return other("a fault says something of std's code")
+            };
+            let path = join(b"/", &l.paths[n.at.file]);
+            if !more.contains(&path) { more.push(path) }
+        }
+    };
+    if !more.is_empty() { return Some((l, None, more)) };
+    if refuses(&l.found) {
+        // An evaluation of what other modules have, whose bodies are lowered without the copies.
+        let is_lost = |d: &Diagnostic| {
+            d.code == "R-Comptime" && d.text.as_bytes().starts_with(b"internal error")
+        };
+        if l.found.iter().any(is_lost) { return other("a `const` is not evaluated here") };
+        if l.canons.iter().any(|c| c.unending && !effects.contains(&c.of)) {
+            return other("a clause need not end that did")
+        };
+        // The length of an array is shown by the name of the `const` it is where that was not run.
+        if l.found.iter().any(is_named_length) { return other("a length is not evaluated here") };
+        // What is said of that hangs on the modules there are.
+        if !of.lib && !has_main(&l) { return other("it has no `main`") }
+    };
+    let refused = refuses(&l.found);
     let to = Maker::new(by);
     let judged: HashSet<Buf<u8>> = HashSet::new();
+    // Those of the judged that something is wrong in: what its callers make of an entry that differs is asked
+    // once that is committed.
+    let faulty: HashSet<Buf<u8>> = HashSet::new();
+    for d in &l.found {
+        if d.severity == Severity::Error && d.code != "R-Interface" {
+            faulty.insert(join(b"/", &l.paths[d.at.file]));
+        }
+    };
+    if refused && faulty.is_empty() { return Some((l, None, more)) };
     for i in 0..l.sources.count().wrap::<u32>() {
-        if l.sources.at(i).library { continue };
+        if l.sources.at(i).library || l.paths.len() <= usize::from(i) { continue };
         let path = join(b"/", &l.paths[i]);
         if l.own.contains(i) {
             judged.insert(path);
         } else if let Some(k) = was.place(&path) {
-            to.takes(was, &was.modules[k])
-        } else {
-            more.push(path)
+            to.takes(was, &was.modules[k], was.kept[k])
         }
     };
-    if !more.is_empty() { return Some((l, None, more)) };
     let (library, _) = adds(&mut l, &mut to)?;
-    let std = to.unending(was, &was.std);
-    to.over(library, std);
+    to.over_that_of(was);
+    to.of_library(library);
     let is = to.done();
-    if is.whole() != was.whole() { return other("the program has another part of std") };
-    let own: BitSet<u32> = BitSet::new();
+    if !refused && is.whole() != was.whole() {
+        return other("the program has another part of std")
+    };
+    let (own, bad): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
     for m in &is.modules, k in 0u32.. {
         if judged.contains_view(is.word(m.path)) {
             own.insert(k);
+        };
+        if faulty.contains_view(is.word(m.path)) {
+            bad.insert(k);
         }
     };
-    for m in &joined(&is, was, &own) {
+    for m in &joined(&is, was, &own, &bad) {
         if !own.contains(m) { more.push(is.word(is.modules[m].path).to_buf()) }
     };
-    Some((l, Some(is), more))
+    if !refused { return Some((l, Some(is), more)) };
+    // What is wrong in one may hang on what another is no more, by those between that were not judged.
+    if 1 < bad.len() && !more.is_empty() { return other("what is wrong in one may be another's") };
+    Some((l, None, more))
+}
+
+// Has all code of `h`, none of which is judged now, stand by what it was found to do in `was`: that of which
+// there is nothing there stands by nothing.
+fn recalls(h: &mut Heads, was: &Program, recast: &[Buf<u8>]) with Alloc, Panic {
+    let (found, headers) = (was.found(recast), was.headers());
+    let had: HashSet<Buf<u8>> = HashSet::new();
+    for e in &h.entries {
+        had.insert(e.name.clone());
+    };
+    for i in &h.prog.items {
+        let ast::Item::Fn(d) = i else { continue };
+        let name = d.name.as_bytes();
+        if !had.contains_view(name) { h.entries.push(heads::Entry::bare(name, Stands::Published)) }
+    };
+    for e in &mut h.entries {
+        e.header = headers.get(&e.name.as_bytes()).map(|h| h.to_buf()) ?? Buf::new();
+        (e.lines, e.stands) = match found.get(&e.name.as_bytes()) {
+            Some(&l) => (was.text(l), Stands::Published),
+            None => (Buf::new(), Stands::Unpublished),
+        }
+    }
+}
+
+// The file that each function, handler and struct is declared in, by its name: of one copied for a row, that
+// of what it was copied from, though its place is that of who asked for it (elab::rows).
+fn homes(cx: &Cx) -> HashMap<&[u8], u32> with Alloc, Panic {
+    let out: HashMap<&[u8], u32> = HashMap::new();
+    for (_, f) in cx.prog.fns.enumerate() {
+        out.insert(cx.names.text(f.core), f.file.0);
+    };
+    for (_, h) in cx.prog.handlers.enumerate() {
+        out.insert(cx.names.text(h.core), h.file.0);
+    };
+    for (_, d) in cx.prog.datas.enumerate() {
+        out.insert(cx.names.text(d.core), d.file.0);
+    };
+    out
+}
+
+// The modules of the code that `recalls` found nothing of, or that what it found is not of, which are to be
+// judged; `None` where one is std's.
+fn unknown(l: &Loaded) -> Option<Buf<Buf<u8>>> with Env, Alloc, Panic, Stderr {
+    let out: Buf<Buf<u8>> = Buf::new();
+    let Some(h) = &l.imports else { return Some(out) };
+    let lacking: HashSet<&[u8]> = HashSet::new();
+    for e in &h.entries {
+        if !(e.stands is Stands::Published) {
+            lacking.insert(e.name.as_bytes());
+        }
+    };
+    if lacking.is_empty() { return Some(out) };
+    let homes = if let Some(cx) = &l.elaborated { homes(cx) } else { return Some(out) };
+    for i in &h.prog.items {
+        let name = (i.name() ?? continue).as_bytes();
+        if !lacking.contains(&name) { continue };
+        let Some(&file) = homes.get(&name) else {
+            return other(f"what {Name_(name)} does is not known")
+        };
+        // A header that a fault left of what is judged.
+        if l.own.contains(file) { continue };
+        if l.sources.at(file).library { return other(f"what {Name_(name)} does is not known") };
+        let path = join(b"/", &l.paths[file]);
+        if is_verified() { eprintln(f"what {Name_(name)} does is not known: {path}") };
+        if !out.contains(&path) { out.push(path) }
+    };
+    Some(out)
+}
+
+struct Name_(&[u8]);
+
+impl Display for Name_ {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.0)
+    }
+}
+
+fn has_main(l: &Loaded) -> Bool {
+    let Some(core) = &l.core else { return false };
+    core.items.iter().any(
+        |i| if let ast::Item::Fn(d) = i { d.name.as_bytes() == b"main" } else { false },
+    )
+}
+
+// Whether `d` may show the type of an array whose length it has by a name.
+fn is_named_length(d: &Diagnostic) -> Bool {
+    let is_named = |t: &String| {
+        t.as_bytes().split_str(b"; ").skip(1).any(|t| {
+            let (n, _) = t.split_once(b']') ?? return false;
+            // Of another module it has a path.
+            n.split_str(b"::").all(|w| is_name(w))
+        })
+    };
+    is_named(&d.text) || d.notes.iter().any(|n| is_named(&n.text))
 }
 
 // The modules of an accepted program of one package; `None` where another check could not go on from
 // them.
 fn program(l: &mut Loaded, by: Key) -> Option<Program> with Files, Asking, Alloc, Panic {
-    if refuses(&l.found) || !l.outside.is_empty() { return None };
+    if refuses(&l.found) { return None };
+    modules(l, by)
+}
+
+// The same, whether or not it is accepted.
+fn modules(l: &mut Loaded, by: Key) -> Option<Program> with Files, Asking, Alloc, Panic {
+    if !l.outside.is_empty() { return None };
     let [n] = &l.graph.nodes[..] else { return None };
     if n.package.name.as_bytes() == b"std" { return None };
     let to = Maker::new(by);
@@ -662,20 +998,31 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
     for m in &modules {
         let of = made[m.file].as_mut()?;
         for &u in &m.uses { of.uses.push(to.word(&join(b"/", &l.paths[u]))) };
-        for n in &m.outer { of.outer.push(to.word(n)) }
+        for n in &m.outer { of.outer.push(to.word(n)) };
+        for n in &m.brings { of.brings.push(to.word(n)) }
     };
+
     for i in &items {
         // One of a module that was not judged is named here, and is there from before.
         let Some(of) = made[i.file].as_mut() else { continue };
         let names = Buf::with_capacity(i.names.len());
         for &n in &i.names { names.push(to.word(&items[n].name)) };
+        let impls = Buf::with_capacity(i.impls.len());
+        for &n in &i.impls { impls.push(to.word(&items[n].name)) };
         of.items.push(Item {
             name: to.word(&i.name),
+            place: i.item,
             function: i.function,
+            answers: i.answers,
+            closure: i.closure,
+            data: i.data,
             read: i.seen is Seen::Read,
             run: i.seen is Seen::Run | Seen::Tested,
             within: i.seen is Seen::Within | Seen::Tested,
+            calls: i.calls,
+            value: l.consts.get(&i.name).copied(),
             names,
+            impls,
         })
     };
     let library = String::new();
@@ -684,14 +1031,79 @@ fn adds(l: &mut Loaded, to: &mut Maker) -> Option<(Sum, Unending)> with
         let s = l.sources.at(i);
         if s.library { library.push_fmt(f"{s.name}\n") }
     };
+    if let (true, Some(core)) = (whole, &l.core) {
+        for i in &core.items {
+            let ast::Item::Const(d) = i else { continue };
+            let Some(&v) = l.consts.get_view(d.name.as_bytes()) else { continue };
+            let at = core.places.get(d.line) ?? continue;
+            if l.sources.at(at.file).library { to.comes(d.name.as_bytes(), v) }
+        }
+    };
     for c in &l.canons {
         if !c.unending { continue };
         let u = if let Some(m) = made[c.at.file].as_mut() { &mut m.unending } else { &mut std };
         u.effects.push(to.word(&c.of))
     };
-    for (n, at) in &l.unending {
-        let u = if let Some(m) = made[at.file].as_mut() { &mut m.unending } else { &mut std };
-        u.handlers.push(to.word(n))
+    let homes = homes(cx);
+    let impls: HashSet<&[u8]> = HashSet::new();
+    for i in &items {
+        if i.answers {
+            impls.insert(i.name.as_bytes());
+        }
+    };
+    for e in &l.published {
+        let file = homes.get(&e.name.as_bytes()).copied() ?? e.at.file;
+        if e.sort is iface_text::Sort::Handler && e.lines.lines().any(|x| x == b"may diverge") {
+            let u = if let Some(m) = made[file].as_mut() { &mut m.unending } else { &mut std };
+            u.handlers.push(to.word(&e.name))
+        };
+        if e.sort is iface_text::Sort::Const && !e.public || e.lacks.is_some() { continue };
+        // What another check could not be told is judged there.
+        let is_unit = e.sort is iface_text::Sort::Fn | iface_text::Sort::Drop;
+        if is_unit && !is_known(&e.beyond.lines) { continue };
+        let Some(m) = made[file].as_mut() else {
+            if whole && !(e.sort is iface_text::Sort::Const) {
+                let lines = e.lines.clone();
+                lines.extend_from_slice(&e.beyond.lines);
+                to.does(&e.name, &lines)
+            };
+            continue
+        };
+        let is = e.header.clone();
+        let is_impl = e.sort is iface_text::Sort::Handler && impls.contains(&e.name.as_bytes());
+        for l in e.lines.lines() {
+            // Whoever uses one by its trait asks no more of it (check::installs `publish`).
+            if is_impl && !(kind(l) is Some((Destroys | Destroyers | Stores | Diverges, _))) {
+                continue
+            };
+            is.extend_from_str("\n  ");
+            is.extend_from_slice(l)
+        };
+        // What it says besides is another where a caller may be judged otherwise.
+        is.push(b'\n');
+        is.extend_from_slice(if is_impl { &e.beyond.lines } else { &e.beyond.all });
+        let is = to.by.sum(&is);
+        if contains(&e.name, b"__row_") {
+            if !(e.sort is iface_text::Sort::Const) {
+                let lines = e.lines.clone();
+                lines.extend_from_slice(&e.beyond.lines);
+                m.copies.push((to.word(&e.name), to.lines(&lines)))
+            };
+            continue
+        };
+        let lines = e.lines.clone();
+        lines.extend_from_slice(&e.beyond.lines);
+        let is_code = !(e.sort is iface_text::Sort::Const);
+        m.facts.push(Fact {
+            of: to.word(&e.name),
+            is,
+            lines: if is_code { to.lines(&lines) } else { Buf::new() },
+            header: if e.sort is iface_text::Sort::Fn && contains(&e.header, b"canon(") {
+                Some(to.word(&e.header))
+            } else {
+                None
+            },
+        })
     };
     for m in made.into_iter() { if let Some(m) = m { to.adds(m) } };
     Some((to.by.sum(library.as_bytes()), std))
@@ -717,14 +1129,14 @@ fn module(to: &mut Maker, path: &[u8], text: &[u8]) -> Option<Module> with
         at += line.len() + 1;
         let Some(l) = line.strip_prefix(b"pub ") else { continue };
         if let Some((n, from)) = from.take() {
-            entries.push((n, to.by.sum(iface.slice_checked(from, lo))))
+            entries.push((n, to.by.sum(iface.slice_checked(from, lo).trim_end())))
         };
         let l = l.strip_prefix(b"const fn ") ?? l.strip_prefix(b"const ") ?? l;
         let l = l.strip_prefix(b"unsafe ") ?? l;
         from = Some((first_word(l.strip_prefix(b"fn ") ?? l).to_buf(), lo))
     };
     if let Some((n, from)) = from {
-        entries.push((n, to.by.sum(iface.slice_checked(from, iface.len()))))
+        entries.push((n, to.by.sum(iface.slice_checked(from, iface.len()).trim_end())))
     };
     Some(Module {
         path: to.word(path),
@@ -733,8 +1145,11 @@ fn module(to: &mut Maker, path: &[u8], text: &[u8]) -> Option<Module> with
         code,
         iface: summed(&committed, &iface, to.by),
         entries,
+        facts: Buf::new(),
+        copies: Buf::new(),
         uses: Buf::new(),
         outer: Buf::new(),
+        brings: Buf::new(),
         unending: Unending::new(),
         items: Buf::new(),
     })

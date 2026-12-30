@@ -1,0 +1,613 @@
+// What the judgement of one unit tells that of another, as text (check::shown): what a check of a program
+// that is kept of a module knows by it whether another may judge otherwise, and what a check of a part of the
+// program has of a unit that it does not judge (tool::edited).
+//
+// The text says each part of a value by its name, and never by a number of the checker's, so that it is
+// the same in any check of the same code. A derived `Tells` says every field, and a derived `Hears` reads it
+// back: a field that a type gets later is in the text and is had again, or its type has none of the two and
+// nothing compiles.
+use std::buf::{Buf};
+use std::string::{append_fmt};
+use ast::{Edges, Kind};
+use check::cx::{CapId, Cx, LocalId};
+use check::decl::{Admits, AdmitsId, FnId, HandlerId, Item, Sort, TParam};
+use check::feet::{wide};
+use check::limits::{numbered};
+use check::nature::{Nature};
+use check::row::{Unit_, takes};
+use check::show;
+use check::types::{DataId, EffectId, ParamId, Region, Ty, TyId};
+use elab::name::{Name};
+use table::{Span, count, put, rows};
+
+// Whoever writes it.
+pub effect Words {
+    fn word(text: &[u8]);
+    // What parts the words, or shows how they belong together, for who compares or reads the text.
+    fn mark(text: &[u8]);
+    // The `i`th variant of a type of `n`.
+    fn variant(name: Str, i: usize, n: usize);
+    fn number(n: u64);
+    fallible fn ty(t: TyId);
+    fallible fn region(r: Region);
+    // A set: each of its members is after a `member`, and they are written in one order.
+    fallible fn opens();
+    fallible fn member();
+    fallible fn closes();
+}
+
+pub trait Tells {
+    fn tells(&self, cx: &Cx) with Words, Panic;
+}
+
+impl DeriveTells<T: reflect(Tells)> Tells for T {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        comptime match self { [v](a) => {
+            variant(v.name, v.index, count_of::<T>());
+            mark(b"(");
+            comptime for f in v.fields() {
+                a.[f].tells(cx);
+                mark(b",")
+            };
+            mark(b")")
+        }, }
+    }
+}
+
+// How many variants a type has.
+fn count_of<T: reflect>() -> usize {
+    let n = 0usize;
+    comptime for v in variants::<T>() { n = v.index +% 1 };
+    n
+}
+
+// Appends what `x` tells to `out`.
+pub fn text<T: Tells>(cx: &Cx, x: &T, out: &mut Buf<u8>) with Alloc {alloc: tail}, Panic {
+    with Text(cx, out, Buf::new());
+    x.tells(cx)
+}
+
+// `open`: of each set being written, where each of its members starts.
+handler Text(cx: &Cx, out: &mut Buf<u8>, mut open: Buf<Buf<usize>>) for Words with
+    Alloc {alloc: tail},
+    Panic,
+{
+    fn word(text) {
+        self.out.extend_from_slice(text)
+    }
+    fn mark(text) {
+        self.out.extend_from_slice(text)
+    }
+    fn variant(name, _i, _n) {
+        self.out.extend_from_slice(name.as_bytes())
+    }
+    fn number(n) {
+        append_fmt(self.out, &n)
+    }
+    fallible fn ty(t) {
+        self.out.extend_from_slice(show::ty(self.cx, t).as_bytes())
+    }
+    fallible fn region(r) {
+        self.out.extend_from_slice(show::region(self.cx, r).as_bytes())
+    }
+    fallible fn opens() {
+        self.out.push(b'[');
+        self.open.push(Buf::new())
+    }
+    fallible fn member() {
+        let at = self.out.len();
+        if let Some(s) = self.open.last_mut() { s.push(at) }
+    }
+    fallible fn closes() {
+        let starts = self.open.pop() ?? return;
+        let from = starts.first().copied() ?? self.out.len();
+        let all: Buf<Buf<u8>> = Buf::with_capacity(starts.len());
+        for &at in &starts, k in 1usize.. {
+            let to = starts.as_slice().get(k).copied() ?? self.out.len();
+            all.push(Buf::from_slice(&self.out[at..to]))
+        };
+        all.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+        all.dedup();
+        self.out.truncate(from);
+        for x in &all {
+            self.out.extend_from_slice(x);
+            self.out.push(b';')
+        };
+        self.out.push(b']')
+    }
+}
+
+// Ends each word that `kept` writes: none has it in it.
+const END: u8 = 0x1f;
+
+// The regions that the signature of `u` has, in the order it does: those that whoever runs it may name.
+fn regions(cx: &Cx, u: Unit_) -> Buf<Region> with Alloc, Panic {
+    let out: Buf<Region> = Buf::new();
+    for p in rows(&cx.prog.tparams, generics(cx, u)) {
+        if let Sort::Region(r) = p.sort { out.push(Region::Of(r)) }
+    };
+    let ps = match u {
+        Unit_::Fn(g) => {
+            cx.types.regions(cx.prog.fun(g).ret, &mut out);
+            cx.prog.fun(g).params
+        },
+        Unit_::Clause(h, _) | Unit_::Finally(h) => cx.prog.handler(h).fields,
+        Unit_::Glue(_) | Unit_::Other => Span::none(),
+    };
+    for p in rows(&cx.prog.params, ps) {
+        cx.types.regions(p.ty, &mut out);
+        if let Some(r) = cx.types.brand(p.ty) { out.push(r) }
+    };
+    for c in rows(&cx.prog.caps, takes(cx, u)) {
+        let t = c.ty ?? continue;
+        if let Some(r) = t.region { out.push(r) };
+        for &t in cx.types.tys(t.args) { cx.types.regions(t, &mut out) }
+    };
+    out
+}
+
+// The type parameters of `u`.
+fn generics(cx: &Cx, u: Unit_) -> Span<TParam> with Panic {
+    match u {
+        Fn(g) => cx.prog.fun(g).tparams,
+        Clause(h, _) | Finally(h) => cx.prog.handler(h).tparams,
+        Glue(d) => cx.prog.data(d).tparams,
+        Other => Span::none(),
+    }
+}
+
+// Appends to `out` what `x`, of unit `u`, tells as `Hears` reads it; whether all of it can be read: a type that
+// is no parameter of the unit's, or a region that its signature has not, has no name in another check.
+pub fn kept<T: Tells>(cx: &Cx, x: &T, u: Unit_, out: &mut Buf<u8>) -> Bool with
+    Alloc {alloc: tail},
+    Panic,
+{
+    let is_lost = false;
+    {
+        with Kept(cx, u, out, &mut is_lost);
+        x.tells(cx)
+    };
+    !is_lost
+}
+
+handler Kept(cx: &Cx, u: Unit_, out: &mut Buf<u8>, mut lost: &mut Bool) for Words with
+    Alloc {alloc: tail},
+    Panic,
+{
+    fn word(text) {
+        self.out.extend_from_slice(text);
+        self.out.push(END)
+    }
+    fn mark(_text) {}
+    fn variant(_name, i, n) {
+        // One that is the only one goes without saying.
+        if n == 1 { return };
+        append_fmt(self.out, &i);
+        self.out.push(END)
+    }
+    fn number(n) {
+        append_fmt(self.out, &n);
+        self.out.push(END)
+    }
+    fallible fn ty(t) {
+        let ps = generics(self.cx, self.u);
+        if let Ty::Param(p) = self.cx.ty(t) && ps.at <= p.0 && p.0 < ps.at + ps.len {
+            let n = show::text(self.cx, self.cx.prog.tparam(p).name);
+            self.out.extend_from_slice(n.as_bytes())
+        } else {
+            *self.lost = true
+        };
+        self.out.push(END)
+    }
+    fallible fn region(r) {
+        match r {
+            Ambient => self.out.push(b'_'),
+            Home => self.out.extend_from_str(".home"),
+            Heap => self.out.extend_from_str(".heap"),
+            Ct => self.out.extend_from_str(".ct"),
+            Foreign => self.out.extend_from_str(".foreign"),
+            Of(_) => match regions(self.cx, self.u).position(|q| *q == r) {
+                Some(k) => append_fmt(self.out, &k),
+                None => *self.lost = true,
+            },
+            Bound(_, _) | Lost(_) => *self.lost = true,
+        };
+        self.out.push(END)
+    }
+    fallible fn opens() {
+        self.out.push(b'[');
+        self.out.push(END)
+    }
+    fallible fn member() {
+        self.out.push(b';');
+        self.out.push(END)
+    }
+    fallible fn closes() {
+        self.out.push(b']');
+        self.out.push(END)
+    }
+}
+
+// Whoever has a text that `kept` wrote of a unit, the words of it one after the other: `None` where the next is
+// not what is asked for.
+pub effect Hearing {
+    // Whether the next word is `w`, which it is then past.
+    fallible fn past(w: &[u8]) -> Bool;
+    fallible fn digits() -> Option<u64>;
+    fallible fn named() -> Option<Name>;
+    // The unit's type parameter of that name.
+    fallible fn owned() -> Option<ParamId>;
+    fallible fn typed_by(p: ParamId) -> TyId;
+    fallible fn placed() -> Option<Region>;
+    fallible fn item_of(n: Name) -> Option<Item>;
+    fallible fn effect_of(n: Name) -> Option<EffectId>;
+    fallible fn limited(l: Admits, names: &[Name]) -> Option<AdmitsId>;
+}
+
+// What reads back what a value told: `None` where it is not that.
+pub trait Hears {
+    fn hears() -> Option<Self> with Hearing, Alloc, Panic;
+}
+
+// The same, of a type that no name of it says, as a tuple's.
+pub fn heard<T: Hears>() -> Option<T> with Hearing, Alloc, Panic {
+    T::hears()
+}
+
+impl DeriveHears<T: reflect(Hears)> Hears for T {
+    fn hears() -> Option<T> with Hearing, Alloc, Panic {
+        let n = count_of::<T>();
+        let is: u64 = if n == 1 { 0 } else { digits()? };
+        comptime for v in variants::<T>() {
+            if v.index.wrap::<u64>() == is { return Some([v] { [f]: f::hears()? }) }
+        };
+        None
+    }
+}
+
+// What `text`, which `kept` wrote of unit `u`, tells.
+pub fn hear<T: Hears + drops {Alloc}>(cx: &mut Cx, text: &[u8], u: Unit_) -> Option<T> with
+    Alloc,
+    Panic,
+{
+    with Hearer(cx, Buf::from_slice(text), u, 0);
+    let x = T::hears()?;
+    // Nothing is after it.
+    let more = named() on_abort { destroy x };
+    if more.is_some() { None } else { Some(x) }
+}
+
+handler Hearer(mut cx: &mut Cx, text: Buf<u8>, u: Unit_, mut at: usize) for Hearing with
+    Alloc,
+    Panic,
+{
+    fallible fn past(w) {
+        let is = self.text[self.at..].strip_prefix(w).is_some_and(|l| l.starts_with(&[END]));
+        if is { self.at += w.len() + 1 };
+        is
+    }
+    fallible fn digits() {
+        let (n, to) = next(&self.text, self.at)?;
+        self.at = to;
+        wide(n)
+    }
+    fallible fn named() {
+        let (n, to) = next(&self.text, self.at)?;
+        self.at = to;
+        let n = Buf::from_slice(n);
+        Some(self.cx.names.of(&n))
+    }
+    fallible fn owned() {
+        let (n, to) = next(&self.text, self.at)?;
+        self.at = to;
+        let ps = generics(self.cx, self.u);
+        let i = place(self.cx, ps, n)?;
+        Some(ParamId(ps.at + count(i)))
+    }
+    fallible fn typed_by(p) {
+        self.cx.types.of(Ty::Param(p))
+    }
+    fallible fn placed() {
+        let (n, to) = next(&self.text, self.at)?;
+        self.at = to;
+        for (w, r) in [
+            (b"_", Region::Ambient),
+            (b".home", Region::Home),
+            (b".heap", Region::Heap),
+            (b".ct", Region::Ct),
+            (b".foreign", Region::Foreign),
+        ] { if n == w { return Some(r) } };
+        let rs = regions(self.cx, self.u);
+        let i: usize = wide(n)?.wrap();
+        rs.as_slice().get(i).copied()
+    }
+    fallible fn item_of(n) {
+        self.cx.item(n)
+    }
+    fallible fn effect_of(n) {
+        self.cx.effect_named(n)
+    }
+    fallible fn limited(l, names) {
+        let all: Buf<EffectId> = Buf::with_capacity(names.len());
+        for &n in names { all.push(self.cx.effect_named(n)?) };
+        let listed = put(&mut self.cx.prog.effect_ids, &all);
+        Some(numbered(self.cx, Admits { listed, ..l }))
+    }
+}
+
+// The next word of `text` from `at` on, and where the one after it is.
+fn next(text: &[u8], at: usize) -> Option<(&{text} [u8], usize)> with Panic {
+    let left = &text[at..];
+    let n = left.iter().position(|c| *c == END)?;
+    Some((&left[..n], at + n + 1))
+}
+
+// The place among `ps` of the one called `n`.
+fn place(cx: &Cx, ps: Span<TParam>, n: &[u8]) -> Option<usize> with Panic {
+    rows(&cx.prog.tparams, ps).iter().position(|p| cx.names.text(p.name) == n)
+}
+
+impl Hears for Bool {
+    fn hears() -> Option<Bool> with Hearing {
+        if past(b"y") { Some(true) } else if past(b"n") { Some(false) } else { None }
+    }
+}
+
+impl Hears for u32 {
+    fn hears() -> Option<u32> with Hearing {
+        u32::try_from(digits()?)
+    }
+}
+
+impl Hears for u64 {
+    fn hears() -> Option<u64> with Hearing {
+        digits()
+    }
+}
+
+impl Hears for Name {
+    fn hears() -> Option<Name> with Hearing {
+        named()
+    }
+}
+
+impl Hears for TyId {
+    fn hears() -> Option<TyId> with Hearing {
+        Some(typed_by(owned()?))
+    }
+}
+
+impl Hears for ParamId {
+    fn hears() -> Option<ParamId> with Hearing {
+        owned()
+    }
+}
+
+impl Hears for Region {
+    fn hears() -> Option<Region> with Hearing {
+        placed()
+    }
+}
+
+impl Hears for FnId {
+    fn hears() -> Option<FnId> with Hearing {
+        if let Item::Fn(f) = item_of(named()?)? { Some(f) } else { None }
+    }
+}
+
+impl Hears for HandlerId {
+    fn hears() -> Option<HandlerId> with Hearing {
+        if let Item::Handler(h) = item_of(named()?)? { Some(h) } else { None }
+    }
+}
+
+impl Hears for DataId {
+    fn hears() -> Option<DataId> with Hearing {
+        if let Item::Data(d) = item_of(named()?)? { Some(d) } else { None }
+    }
+}
+
+impl Hears for AdmitsId {
+    fn hears() -> Option<AdmitsId> with Hearing, Alloc, Panic {
+        let ground: u8 = digits()?.wrap();
+        let (only, aborts, suspends) = heard::<(Bool, Bool, Bool)>()?;
+        let names = heard::<Buf<Name>>()?;
+        limited(Admits { listed: Span::none(), only, ground, aborts, suspends }, &names)
+    }
+}
+
+impl Hears for LocalId {
+    fn hears() -> Option<LocalId> with Hearing, Alloc, Panic {
+        Some(LocalId(u32::hears()?))
+    }
+}
+
+impl Hears for Kind = DeriveHears;
+impl Hears for Edges = DeriveHears;
+impl Hears for Nature = DeriveHears;
+
+impl<T: Hears> Hears for Option<T> {
+    fn hears() -> Option<Option<T>> with Hearing, Alloc, Panic {
+        if past(b"-") { return Some(None) };
+        Some(Some(T::hears()?))
+    }
+}
+
+impl<T: Hears> Hears for Buf<T> {
+    fn hears() -> Option<Buf<T>> with Hearing, Alloc, Panic {
+        if !past(b"[") { return None };
+        let out: Buf<T> = Buf::new();
+        while past(b";") { out.push(T::hears()?) };
+        if past(b"]") { Some(out) } else { None }
+    }
+}
+
+// The steps of a path (`steps`).
+pub fn stepped<T: Hears>() -> Option<Buf<T>> with Hearing, Alloc, Panic {
+    let out: Buf<T> = Buf::new();
+    while past(b"/") { out.push(T::hears()?) };
+    Some(out)
+}
+
+impl<A: Hears, B: Hears> Hears for (A, B) {
+    fn hears() -> Option<(A, B)> with Hearing, Alloc, Panic {
+        let a = A::hears()?;
+        Some((a, B::hears()?))
+    }
+}
+
+impl<A: Hears, B: Hears, C: Hears> Hears for (A, B, C) {
+    fn hears() -> Option<(A, B, C)> with Hearing, Alloc, Panic {
+        let a = A::hears()?;
+        let b = B::hears()?;
+        Some((a, b, C::hears()?))
+    }
+}
+
+impl Tells for Bool {
+    fn tells(&self, _cx: &Cx) with Words {
+        word(if *self { b"y" } else { b"n" })
+    }
+}
+
+impl Tells for u32 {
+    fn tells(&self, _cx: &Cx) with Words {
+        number(u64::from(*self))
+    }
+}
+
+impl Tells for u64 {
+    fn tells(&self, _cx: &Cx) with Words {
+        number(*self)
+    }
+}
+
+impl Tells for Name {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        word(cx.names.text(*self))
+    }
+}
+
+impl Tells for TyId {
+    fn tells(&self, _cx: &Cx) with Words {
+        ty(*self)
+    }
+}
+
+impl Tells for Region {
+    fn tells(&self, _cx: &Cx) with Words {
+        region(*self)
+    }
+}
+
+impl Tells for ParamId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.tparam(*self).name.tells(cx)
+    }
+}
+
+impl Tells for FnId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.fun(*self).name.tells(cx)
+    }
+}
+
+impl Tells for HandlerId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.handler(*self).name.tells(cx)
+    }
+}
+
+impl Tells for DataId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.data(*self).name.tells(cx)
+    }
+}
+
+impl Tells for EffectId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        cx.prog.effect(*self).name.tells(cx)
+    }
+}
+
+impl Tells for AdmitsId {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        // How its source writes it says nothing of what it admits.
+        let Admits { listed, only, ground, aborts, suspends, written: _ } = cx.prog.admitted[self.0];
+        number(u64::from(ground));
+        (only, aborts, suspends).tells(cx);
+        opens();
+        for e in rows(&cx.prog.effect_ids, listed) {
+            member();
+            e.tells(cx)
+        };
+        closes()
+    }
+}
+
+// These a unit counts from its own first.
+impl Tells for LocalId {
+    fn tells(&self, _cx: &Cx) with Words {
+        number(u64::from(self.0))
+    }
+}
+
+impl Tells for CapId {
+    fn tells(&self, _cx: &Cx) with Words {
+        number(u64::from(self.0))
+    }
+}
+
+impl Tells for Kind = DeriveTells;
+impl Tells for Edges = DeriveTells;
+impl Tells for Nature = DeriveTells;
+
+impl<T: Tells> Tells for Option<T> {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        if let Some(x) = self { x.tells(cx) } else { word(b"-") }
+    }
+}
+
+// The steps `xs` of a path, whose order says something.
+pub fn steps<T: Tells>(xs: &[T], cx: &Cx) with Words, Panic {
+    for x in xs {
+        word(b"/");
+        x.tells(cx)
+    }
+}
+
+// Any other list is as its members were found, and said as a set.
+impl<T: Tells> Tells for Buf<T> {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        opens();
+        for x in self {
+            member();
+            x.tells(cx)
+        };
+        closes()
+    }
+}
+
+impl<T: Tells> Tells for &T {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        (**self).tells(cx)
+    }
+}
+
+impl<A: Tells, B: Tells> Tells for (A, B) {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        self.0.tells(cx);
+        mark(b":");
+        self.1.tells(cx)
+    }
+}
+
+impl<A: Tells, B: Tells, C: Tells> Tells for (A, B, C) {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        self.0.tells(cx);
+        mark(b":");
+        self.1.tells(cx);
+        mark(b":");
+        self.2.tells(cx)
+    }
+}

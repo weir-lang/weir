@@ -2,7 +2,6 @@
 // the result (docs/core.md W-ClosureBorrow clause 5). Each body is gone over where its literal is written;
 // one that lets a borrow out is called by name alone, and no store of it keeps a borrow of its own locals.
 use std::buf::{Buf};
-use std::clone::{Clone};
 use std::id::{BitSet};
 use std::string::{String};
 use check::carry;
@@ -36,14 +35,14 @@ pub struct Strays {
     // The lines of the stores that make a local around the closure hold a borrow, or, where `.2`, what
     // `.1` is one of the closure's own storage.
     own: Buf<(u32, Dep, Bool)>,
-    // What the tasks that one leaves running hold, each with the closure and the instance they run on.
-    tasks: Buf<(usize, Dep, Buf<Held>)>,
     // The storage whose shapes a closure may change, each with the closure and the `&mut` it writes by.
     turns: Buf<(usize, Dep, Option<Dep>)>,
     // The closures asked of where they run, and whether one was found to do more since: its body may be
     // gone over once more after, where an abort comes back into it.
     asked: BitSet<usize>,
     pub news: Bool,
+    // The lines of the calls by which drop glue has a borrow stored past its value.
+    fled: Buf<u32>,
 }
 
 impl Strays {
@@ -52,11 +51,17 @@ impl Strays {
             literals,
             out: BitSet::new(),
             own: Buf::new(),
-            tasks: Buf::new(),
             turns: Buf::new(),
             asked: BitSet::new(),
             news: false,
+            fled: Buf::new(),
         }
+    }
+
+    // A call in row `row` of drop glue may store what its value leads to where that leads.
+    pub fn flees(&mut self, cx: &Cx, row: u32) with Alloc, Panic {
+        let line = cx.here.trace.rows[row].line;
+        if !self.fled.contains(&line) { self.fled.push(line) }
     }
 
     // Closure `b` runs here.
@@ -79,26 +84,6 @@ impl Strays {
         self.asks(b);
         let out: Buf<(Dep, Option<Dep>)> = Buf::new();
         for &(of, d, by) in &self.turns { if of == b { out.push((d, by)) } };
-        out
-    }
-
-    // Row `row` hands the instance whose tasks are `to` one that holds `hs`.
-    pub fn leaves(&mut self, row: u32, to: Dep, hs: &Buf<Held>) with Alloc, Panic {
-        let row = usize::from(row);
-        for l in &self.literals, b in 0.. {
-            if row < l.lo || row >= l.hi { continue };
-            if !self.tasks.iter().any(|t| t.0 == b && t.1 == to && t.2 == *hs) {
-                self.tasks.push((b, to, hs.clone()));
-                self.news |= self.asked.contains(b)
-            }
-        }
-    }
-
-    // What the tasks closure `b` leaves hold, by the instance they run on.
-    pub fn left_by(&mut self, b: usize) -> Buf<(Dep, Buf<Held>)> with Alloc, Panic {
-        self.asks(b);
-        let out: Buf<(Dep, Buf<Held>)> = Buf::new();
-        for (of, to, hs) in &self.tasks { if *of == b { out.push((*to, hs.clone())) } };
         out
     }
 
@@ -156,7 +141,9 @@ pub fn is_unnamed(cx: &Cx, r: &Run) -> Bool with Panic {
     let row = usize::from(r.row);
     for b in 0..r.strays.literals.len() {
         let l = r.strays.literals[b];
-        if l.lo <= row && row < l.hi && cx.here.trace.named(b).is_none() { return true }
+        if row < l.lo || l.hi <= row || cx.here.trace.named(b).is_some() { continue };
+        // One that a lock runs is not handed on.
+        if !(cx.here.trace.rows[l.lo].act is Act::Locks(_, _)) { return true }
     };
     false
 }
@@ -193,7 +180,7 @@ pub fn gains(cx: &Cx, r: &mut Run, d: Dep, whole: Bool, hs: &[Held]) with Alloc,
         frozen |= !hs.iter().any(|h| r.u.loan(h.of).is_some_and(|l| l.at.base.contains(state)));
         for h in hs {
             let w = r.u.web.what(h.of);
-            if !leaves_with(cx, w, b, l.depth) || had.contains(h.of) { continue };
+            if had.contains(h.of) { continue };
             // What parameter `d` is of came with its own.
             if let (What::Backed(p), Behind(q) | Slot(q) | Payload(q)) = (w, r.u.web.what(d)) {
                 if p == q { continue }
@@ -211,17 +198,6 @@ pub fn gains(cx: &Cx, r: &mut Run, d: Dep, whole: Bool, hs: &[Held]) with Alloc,
     }
 }
 
-// Whether what holds `w` takes something of the code around closure `b`, of `depth`, along where it
-// leaves that: an owner does what backs it, which its holder's code enters unseen.
-fn leaves_with(cx: &Cx, w: What, b: usize, depth: u32) -> Bool with Panic {
-    match w {
-        What::Captured => true,
-        What::Backing(i) => !cx.here.trace.inner.iter().any(|x| x.0.0 == i && x.1 == b),
-        What::Backed(l) => LocalId(l) == SELF || cx.local_of(LocalId(l)).depth < depth,
-        _ => !w.is_mark(),
-    }
-}
-
 // The closure the code is in answers with `v`.
 pub fn answers(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
     if v == NONE { return };
@@ -232,13 +208,9 @@ pub fn answers(cx: &mut Cx, r: &mut Run, v: ValId) with Alloc, Panic {
     // The innermost: the literals are kept as they end.
     let row = usize::from(r.row);
     let b = r.strays.literals.iter().position(|l| l.lo <= row && row < l.hi) ?? return;
-    let depth = r.strays.literals[b].depth;
     let d = r.dep(made(v));
-    let some = r.u.of(d).iter().any(|h| {
-        let w = r.u.web.what(h.of);
-        // An owner that holds no borrow has what frees it alone.
-        (borrows || w is What::Backing(_)) && leaves_with(cx, w, b, depth)
-    });
+    // An owner that holds no borrow has what frees it alone.
+    let some = r.u.of(d).iter().any(|h| borrows || r.u.web.what(h.of) is What::Backing(_));
     if some { r.strays.marks(b) }
 }
 
@@ -295,6 +267,7 @@ fn takes(cx: &Cx, i: u32, b: u32) -> Bool {
 
 // Tells of the stores that keep what ends with a closure's body.
 pub fn tells_own(cx: &Cx, r: &Run) with Checking {
+    for &line in &r.strays.fled { tells(Rule::Store, line, || say_escape::unconfined()) };
     for &(line, d, own) in &r.strays.own {
         tells(Rule::ClosureBorrow, line, || {
             let names = say_loan::names(cx, &r.u, &only(d));

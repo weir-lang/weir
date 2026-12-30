@@ -199,14 +199,14 @@ theorem sigU_ops {p : Program} {C : W2.Cert} {K : List (Check.Inst × Summary)} 
     obtain ⟨sm, -, hfs, -, hlen, hcb⟩ := hk.fns fd hfd
     rw [hfs] at hsg
     obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hsg
-    rw [List.getElem?_map] at hj
-    obtain ⟨b, hb, rfl⟩ := Option.map_eq_some_iff.mp hj
+    obtain ⟨b, hb, rfl⟩ := pauseB_get hj
     have hjl : j < fd.caps.length := by rw [← hlen]; exact (List.getElem?_eq_some_iff.mp hb).1
     have hz : (fd.caps[j], b) ∈ fd.caps.zip sm.bounds :=
       List.mem_iff_getElem?.mpr ⟨j, List.getElem?_zip_eq_some.mpr ⟨List.getElem?_eq_getElem hjl, hb⟩⟩
     obtain ⟨he, -, hops⟩ := hcb _ hz
     obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hop
-    simp only [toSig] at hx ⊢
+    replace hx := (mem_sigPause.mp hx).1
+    show x.1 ∈ (W2.effOps p b.sig.effect).map (·.name)
     rw [he]; exact hops x.1 (List.mem_map_of_mem hx)
   · rcases List.mem_append.mp hs with hs | hs
     · obtain ⟨h, -, rfl⟩ := List.mem_map.mp hs

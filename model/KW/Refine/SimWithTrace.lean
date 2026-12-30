@@ -319,7 +319,7 @@ theorem with_trace {m l : Nat} {c hn : String} {caps : List String} {body : Expr
               (by rw [hs4.ctx, hs3.ctx, hs2.ctx, hs1.ctx]; exact hft)) fun r s4' ⟨hr5, hs4', har5⟩ => ?_
             subst hr5
             dsimp -zeta only
-            simp -zeta only [List.zip_nil_right, Check.withOperands_free hum, Check.withHomeExit_free hum, Check.withFieldFix_free hum, Check.recheckCapsG_free hum, Check.withRegion_free hum, Check.withRegionEnd_free hum, Check.exitEnds_free hum, Check.entryEnds_free hum, Check.heldAfter_free hum, hum, List.any_nil, Bool.and_false, Bool.false_eq_true, ↓reduceIte, pure_bind, bind_assoc]
+            simp -zeta only [List.zip_nil_right, Check.withOperands_free hum, Check.withHomeExit_free hum, Check.noteInstance_free hum, Check.withFieldFix_free hum, Check.recheckCapsG_free hum, Check.withRegion_free hum, Check.withRegionEnd_free hum, Check.exitEnds_free hum, Check.entryEnds_free hum, Check.heldAfter_free hum, hum, List.any_nil, Bool.and_false, Bool.false_eq_true, ↓reduceIte, pure_bind, bind_assoc]
             apply wp_forIn_nil_bind
             apply wpi_bind (inert_forIn fun _ _ => by in_tac)
             intro _ s5 hcu hs5

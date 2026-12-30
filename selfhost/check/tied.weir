@@ -1,0 +1,175 @@
+// What the result of a function, a type parameter's value, may borrow of an argument's storage (docs/core.md
+// R-Store clause 19): its body stored a borrow of that in such a value, or had one of an op that was lent
+// it: `fn look<T, R, F: Fn(&T) -> R>(t: &T, f: F) -> R { f(t) }`. Where the body was gone over, it says so
+// (check::feet); else the bounds of the function do.
+use std::buf::{Buf};
+use ast::{Mutability};
+use check::canon::{bound_at, is_trait, mentions, required};
+use check::cx::{Cx};
+use check::decl::{ALL, EffectAt, Fn, FnId, Lends};
+use check::feet;
+use check::handled::{is_unlent};
+use check::holds::{may_borrow};
+use check::kind::{parts_of};
+use check::loan::{result_lends};
+use check::types::{ParamId, Ty, TyId};
+use table::{rows};
+
+// What the result `ret` of a call of `id` may borrow of its arguments, of the types `ts`, where `l` is what
+// `id` declares: `result_lends`, and the storage of those of `ties`.
+pub fn fn_lends(cx: &mut Cx, id: FnId, ret: TyId, ts: &[TyId], l: Lends) -> Lends with
+    Alloc,
+    Panic,
+{
+    let f = cx.prog.fun(id);
+    let ties = ties(cx, id, ret, ts, l);
+    let out = read_lends(cx, f, l);
+    out.whole |= ties;
+    out.inner &= !ties;
+    out
+}
+
+// `result_lends` of a function: a value read out of an `Option<&T>` too was in what that lends.
+pub fn read_lends(cx: &mut Cx, f: Fn, l: Lends) -> Lends with Alloc, Panic {
+    let out = result_lends(cx, f.ret, f.params, l);
+    if l.whole != ALL.whole || !feet::is_plain(cx, f.ret) { return out };
+    for i in 0..f.params.count().min(64) {
+        let t = rows(&cx.prog.params, f.params)[i].ty;
+        let bit = 1u64 << (i.wrap::<u32>() % 64);
+        if out.whole & bit != 0 && feet::lends(cx, t) {
+            out.whole &= !bit;
+            out.inner |= bit
+        }
+    };
+    out
+}
+
+// The arguments whose storage that result may borrow, though its type says that it was in what they lend.
+pub fn ties(cx: &mut Cx, id: FnId, ret: TyId, ts: &[TyId], l: Lends) -> u64 with Alloc, Panic {
+    let f = cx.prog.fun(id);
+    let fresh = l.whole & !read_lends(cx, f, l).whole;
+    if fresh == 0 || !cx.borrows(ret) { return 0 };
+    // What one that is no borrow itself brings is known by what is said of it alone.
+    let (ties, brings, unseen) = (0u64, 0u64, false);
+    for &t in ts, i in 0u32.. {
+        if i >= 64 { break };
+        let bit = 1u64 << i;
+        if fresh & bit == 0 { continue };
+        let Ty::Borrow(_, u) = cx.ty(t) else {
+            if feet::answers(cx, id, usize::from(i)) != Some(false) { brings |= bit };
+            continue
+        };
+        match feet::answers(cx, id, usize::from(i)) {
+            Some(false) => continue,
+            Some(true) => (),
+            None => unseen = true,
+        };
+        if may_borrow_lent(cx, ret, u) { ties |= bit }
+    };
+    brings | if unseen && ties != 0 && !answers_lent(cx, f) { 0 } else { ties }
+}
+
+// Whether a value of type `t` may borrow into storage of type `of` that is lent, or into what the `&mut`s
+// there lead to, which is lent with it.
+pub fn may_borrow_lent(cx: &mut Cx, t: TyId, of: TyId) -> Bool with Alloc, Panic {
+    let (there, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    there.push(of);
+    written(cx, of, true, &mut there, &mut seen);
+    for &u in &there { if may_borrow(cx, t, u) { return true } };
+    false
+}
+
+// Whether a type parameter that the result of `f` names is what an op of its bounds answers of a borrow it
+// is lent, or of what such an op answered.
+pub fn answers_lent(cx: &mut Cx, f: Fn) -> Bool with Alloc, Panic {
+    let ps: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(f.tparams, &mut ps);
+    if ps.is_empty() { return false };
+    let of = bounds(cx, f, &ps);
+    let wanted: Buf<ParamId> = Buf::new();
+    names(cx, f.ret, &ps, &mut wanted);
+    let known = 0usize;
+    while known < wanted.len() {
+        known = wanted.len();
+        for &c in &of { if lent(cx, c, &ps, &mut wanted) { return true } }
+    };
+    false
+}
+
+// What the capabilities of `f` and the bounds of its type parameters `ps` supply.
+fn bounds(cx: &mut Cx, f: Fn, ps: &Buf<ParamId>) -> Buf<EffectAt> with Alloc, Panic {
+    let out: Buf<EffectAt> = Buf::new();
+    let own: Buf<TyId> = Buf::new();
+    for &p in ps { own.push(cx.types.of(Ty::Param(p))) };
+    let args = cx.types.list(&own);
+    let at = cx.prog.inst(&cx.types, f.tparams, args);
+    for i in 0..f.caps.count() {
+        let c = rows(&cx.prog.caps, f.caps)[i].ty ?? continue;
+        out.push(EffectAt { effect: c.effect, args: c.args })
+    };
+    for &p in ps, &t in &own {
+        let bs = cx.prog.tparam(p).canon;
+        for j in 0..bs.count() { out.push(required(cx, bound_at(cx, bs, j), t, &at)) }
+    };
+    out
+}
+
+// Whether an op of `c` that answers one of `wanted` is lent a borrow; what else it answers that of is added.
+fn lent(cx: &mut Cx, c: EffectAt, ps: &Buf<ParamId>, wanted: &mut Buf<ParamId>) -> Bool with
+    Alloc,
+    Panic,
+{
+    let is_trait = is_trait(cx, c.effect);
+    let sig = cx.prog.inst(&cx.types, cx.prog.effect(c.effect).tparams, c.args);
+    for k in 0..cx.prog.effect(c.effect).ops.count() {
+        let o = rows(&cx.prog.ops, cx.prog.effect(c.effect).ops)[k];
+        if is_trait && !is_unlent(cx, c.effect, o) || cx.ty(o.ret) is Ty::Borrow(_, _) { continue };
+        let ret = cx.types.at(o.ret, &sig);
+        let ret = cx.types.list(&[ret]);
+        if !wanted.iter().any(|p| mentions(cx, ret, *p)) { continue };
+        for i in 0..o.params.count() {
+            let t = rows(&cx.prog.params, o.params)[i].ty;
+            // Declared a borrow, it lends the answer of a trait's op nothing (R-HandOut clause 7).
+            if is_trait && cx.ty(t) is Ty::Borrow(_, _) { continue };
+            let t = cx.types.at(t, &sig);
+            let (to, seen): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+            written(cx, t, false, &mut to, &mut seen);
+            if !to.is_empty() { return true };
+            names(cx, t, ps, wanted)
+        }
+    };
+    false
+}
+
+// Adds to `out` those of `ps` that `t` names.
+fn names(cx: &mut Cx, t: TyId, ps: &Buf<ParamId>, out: &mut Buf<ParamId>) with Alloc, Panic {
+    let l = cx.types.list(&[t]);
+    for &p in ps { if !out.contains(&p) && mentions(cx, l, p) { out.push(p) } }
+}
+
+// Adds what the borrows written in `t` point at, only its `&mut`s where `muts`; what a type parameter
+// stands for is not written.
+pub fn written(cx: &mut Cx, t: TyId, muts: Bool, out: &mut Buf<TyId>, seen: &mut Buf<TyId>) with
+    Alloc,
+    Panic,
+{
+    if seen.contains(&t) { return };
+    seen.push(t);
+    match cx.ty(t) {
+        Borrow(m, u) => {
+            if muts && m == Mutability::Shared { return };
+            out.push(u);
+            written(cx, u, muts, out, seen)
+        },
+        Boxed(_, u) | Mutex(u) | Atomic(u) | Slice(u) | Array(_, u) | Ptr(_, u) => {
+            written(cx, u, muts, out, seen)
+        },
+        Ref(_, u) | Gen(_, u) | Rc(_, _, u) => written(cx, u, muts, out, seen),
+        Named(_, _, _) => {
+            let fs: Buf<TyId> = Buf::new();
+            parts_of(&cx.prog, &mut cx.types, t, &mut fs);
+            for &f in &fs { written(cx, f, muts, out, seen) }
+        },
+        _ => (),
+    }
+}

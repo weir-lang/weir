@@ -11,10 +11,11 @@ use std::string::{String};
 use ast::{GroundAtom};
 use check::canon::{row_of};
 use check::cx::{Bound, Cx};
-use check::decl::{Canon, EffectAt, Handler, HandlerId, Item};
+use check::decl::{Canon, EffectAt, Handler, HandlerId, Item, Sort};
 use check::droprow::{ended_in, glues, row};
 use check::ending::{End, end, ending, judge};
 use check::fix::{Given, serves_as};
+use check::lines::{kind};
 use check::numbers::{DeriveRenumber, Renumber, Shifts};
 use check::report::{Checking, Rule};
 use check::row::{Atom, Follow, rank};
@@ -23,7 +24,7 @@ use check::say_drop::{Held, Install, Stock};
 use check::show;
 use check::types::{EffectId, NO_TYS, ParamId, Region, TyId};
 use elab::name;
-use table::{Span, put, rows};
+use table::{Span, count, put, rows};
 
 // Who destroys a value of a handler's type parameter, by what it has to do it with.
 pub enum By: forget copy {
@@ -146,6 +147,102 @@ pub fn note_pool(cx: &mut Cx, t: TyId, got: &[Given], p: Option<ParamId>) with A
 // Notes that a handler's code puts values of its parameter `of` in raw storage in `r`.
 pub fn note_stored(cx: &mut Cx, of: ParamId, r: Region) with Alloc {
     cx.installs.hands.push(Hand { of, by: By::Raw(r) })
+}
+
+// Files what `lines`, the entry of a handler none of whose code is here, say of it. Who installs it, or finds
+// it by a trait, sees its header and its effect's declaration, which its own module holds it to: only what
+// ends a value of its type parameters is asked of them besides.
+pub fn publish(cx: &mut Cx, h: HandlerId, lines: &[u8]) with Alloc, Panic {
+    let ps = cx.prog.handler(h).tparams;
+    let named = |t: &[u8]| -> Option<ParamId> {
+        let i = rows(&cx.prog.tparams, ps).iter().position(|p| cx.names.text(p.name) == t)?;
+        Some(ParamId(ps.at + count(i)))
+    };
+    let (ends, held): (Buf<ParamId>, Buf<(ParamId, Span<Held>)>) = (Buf::new(), Buf::new());
+    let raw: Buf<(ParamId, Region)> = Buf::new();
+    for l in lines.lines() {
+        let (k, l) = kind(l) ?? continue;
+        match k {
+            Destroys => for t in l.split_str(b", ") { if let Some(p) = named(t) { ends.push(p) } },
+            Destroyers => {
+                let (t, l) = l.split_once_str(b" hold only {") ?? continue;
+                let p = named(t) ?? continue;
+                let all: Buf<Held> = Buf::new();
+                for c in (l.strip_suffix(b"}") ?? l).split_str(b", ") {
+                    let (c, free) = match c.strip_suffix(b" as Free") {
+                        Some(c) => (c, true),
+                        None => (c, false),
+                    };
+                    let is = rows(&cx.prog.caps, cx.prog.handler(h).caps).iter().find(
+                        |x| cx.names.text(x.name) == c,
+                    ) ?? continue;
+                    let effect = (is.ty ?? continue).effect;
+                    let effect = if free { ending(cx, effect) } else { effect };
+                    all.push(Held { cap: is.name, effect, free })
+                };
+                held.push((p, put(&mut cx.installs.held, &all)))
+            },
+            Stores => {
+                let (t, l) = l.split_once_str(b" in regions ") ?? continue;
+                let p = named(t) ?? continue;
+                for r in l.split_str(b", ") {
+                    if r == b"_" { raw.push((p, Region::Ambient)) };
+                    for q in rows(&cx.prog.tparams, ps) {
+                        if let Sort::Region(n) = q.sort && cx.names.text(q.name) == r {
+                            raw.push((p, Region::Of(n)))
+                        }
+                    }
+                }
+            },
+            // Its header says what it asks of what it is given (check::supply `headed`).
+            Bound => (),
+            // elab::heads `Unending` has it, of the trait and of the handler.
+            Diverges => (),
+            // Its module holds them to its effect's declaration: the kind of each op, what one says it
+            // keeps, holds and hands out, and a trait's row (R-Conform, R-HandOut, R-Canon clause 7).
+            Aborts
+            | Pauses
+            | Schedules
+            | HoldsLoan
+            | HoldsToken
+            | HoldsFrame
+            | HoldsFields
+            | Holds
+            | CarriesAbort
+            | Loan
+            | Receiver
+            | Callback
+            | WritesThrough
+            | ReadsRegions
+            | WritesRegions
+            | StoresIn
+            | Enters
+            | Cleans
+            | ResultBorrows
+            | HoldsBorrow
+            | Ambient
+            | Foreign
+            | Residual
+            | Clause
+            | Clauses
+            | Finally
+            | Resume
+            | Answer
+            | OpBorrows
+            | WithBorrows
+            | Nested
+            | Cancels => (),
+        }
+    };
+    for &of in &ends {
+        // What one bound names, that says (`bounded`).
+        let by = match held.iter().find(|x| x.0 == of) {
+            Some(&(_, s)) => By::Handed(None, s),
+            None => By::Clause,
+        };
+        cx.installs.hands.push(Hand { of, by })
+    };
+    for &(of, r) in &raw { cx.installs.hands.push(Hand { of, by: By::Raw(r) }) }
 }
 
 // Keeps that glue given `got` holds a `ty` for its struct's parameter `of`.

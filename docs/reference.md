@@ -2803,6 +2803,31 @@ fn main() -> Int with Signal, Process {
 
 Limited code unwraps a `Result` without showing its error: `Result::unwrap` and `expect` run the error's `Debug` impl to put it in the halt (§2.6), which may diverge, so `r.unwrap()` in `gain` is ``R-Residual: the residual row of `gain` contains `diverge`, which `steady` excludes``. `r.ok().unwrap()`, `r.ok().expect("m")` and a `match` run nothing of the error's and stay inside `realtime`; the same holds in a `terminal` clause, which performs no `diverge` (`R-Conform`).
 
+The prelude's other limit, `nopause`, is `edges { A }`: code within it may allocate, block and abort, but never pauses, so no other task runs before it returns. What counts is what the code may do, not what its row could: a function that only reads a clock, `Instant::now()`, is within `nopause` and `realtime`, though `Clock` also has `sleep`. A function `nap` that sleeps is refused with a plain `Clock` in its row: ``R-Residual: `sleep` may pause, but `nap` promises not to``. Written `Clock {sleep: tail}`, the row accepts only a clock whose `sleep` answers without pausing, and the caller supplies one:
+
+```weir
+use std::sim::{SimClock};
+use std::time::{Clock, Duration, Instant, sleep};
+
+fn stamp() -> Instant within nopause with Clock {
+    Instant::now()
+}
+
+fn nap() within nopause with Clock {sleep: tail} {
+    sleep(Duration::from_millis(1))
+}
+
+fn main() -> Int {
+    with SimClock(0);
+    let from = stamp();
+    nap();
+    from.elapsed().as_nanos()
+}
+
+//> outcome: value 1000000
+//> trace:
+```
+
 A function type limits the closures it takes the same way, after its result type: `f: fn(i16) -> i16 within realtime`, or `within edges { A }` for a callback that may abort but not suspend. What the function hands such a closure for its own `with` row (`f: fn() within realtime with Alloc`, called `f()`) is held to the envelope as a handler handed to a limited function is. `within B { … }` limits a block: it is checked as the body of a function within `B`, and its value is the block's.
 
 ### 6.8 Effect-generic handlers

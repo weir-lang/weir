@@ -673,6 +673,17 @@ impl Ty {
             t => t,
         }
     }
+    /// Whether a borrow in it writes what it borrows from (`&{v} T`).
+    pub fn names_origins(&self) -> bool {
+        matches!(self, Ty::Borrow(_, _, Some(_))) || self.children().any(Ty::names_origins)
+    }
+    /// `self` with no borrow in it saying what it borrows from.
+    pub fn without_origins(&self) -> Ty {
+        match self.map_children(Ty::without_origins, str::to_string) {
+            Ty::Borrow(m, t, _) => Ty::Borrow(m, t, None),
+            t => t,
+        }
+    }
     pub fn subst_region(&self, from: &str, to: &str) -> Ty {
         self.map_regions(&|r| if r == from { to } else { r }.to_string())
     }

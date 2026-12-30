@@ -94,12 +94,14 @@ impl Inst {
         self.ity(&ITy::from_ty(ty))
     }
 
-    /// `ty`, a type in the callee's terms, at this instance.
+    /// `ty`, a type in the callee's terms, at this instance: its own regions first, since a type
+    /// argument is in the caller's terms, whose `r` is not the callee's.
     pub(super) fn ity(&self, ty: &ITy) -> ITy {
-        if self.sub.is_empty() {
-            return subst_regions(ty, &self.rmap);
+        let ty = subst_regions(ty, &self.rmap);
+        match self.sub.is_empty() {
+            true => ty,
+            false => ty.subst_ty(&self.sub),
         }
-        subst_regions(&ty.subst_ty(&self.sub), &self.rmap)
     }
 }
 

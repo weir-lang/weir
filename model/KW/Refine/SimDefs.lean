@@ -182,11 +182,12 @@ def SigU (p : Program) (C : W2.Cert) : List W2.Sig :=
 
 /-- The bounds a function body is checked at are the certificate's: one per capability
 parameter, as the body instance settled them (`calleeSummary`, from the known summaries), of
-its effect and at W₂ kinds; those a call takes abort points by are the same without the aborting
-ops the summary never aborts through (`narrowB`, decision 341). -/
+its effect and at W₂ kinds, without the suspending ops the summary never pauses through
+(`pauseB`); those a call takes abort points by are the same without the aborting ops the summary
+never aborts through (`narrowB`, decision 341). -/
 structure KnownOK (p : Program) (C : W2.Cert) (K : List (Check.Inst × Summary)) : Prop where
   fns : ∀ fd ∈ p.fns, ∃ sm, K.lookup (Check.Inst.body fd.name) = some sm ∧
-    W2.fnSigs p C fd = sm.bounds.map (fun b => toSig b.sig) ∧ W2.fnCalls p C fd = narrowB sm ∧
+    W2.fnSigs p C fd = pauseB sm ∧ W2.fnCalls p C fd = narrowB sm ∧
     sm.bounds.length = fd.caps.length ∧
     (∀ cb ∈ fd.caps.zip sm.bounds, cb.2.sig.effect = cb.1.effect ∧ CapOK p cb.2.sig ∧
       ∀ op ∈ cb.2.sig.kinds.map (·.1), op ∈ (W2.effOps p cb.1.effect).map (·.name))

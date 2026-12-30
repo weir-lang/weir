@@ -430,6 +430,9 @@ impl<'p> Checker<'p> {
         if !s.aborts.is_empty() {
             push(Part::Fact, format!("aborts: {}", list(aborts(s, caps))));
         }
+        if !s.pauses.is_empty() {
+            push(Part::Fact, format!("pauses: {}", list(pauses(s, caps))));
+        }
         if !s.sched.is_empty() {
             push(
                 Part::Fact,
@@ -498,6 +501,23 @@ impl<'p> Checker<'p> {
                 format!("writes through {}: {}{shape}", param(i), foot.show()),
             );
         }
+        // What a caller keeps borrowed after the call (R-Store clause 19).
+        let returned = match unit {
+            Unit::Fn(n) => {
+                let f = self.idx.fn_decl(n)?;
+                let (gains, returned) = self.told_stores(f, s);
+                for (i, from) in &gains {
+                    let from = match from {
+                        Some(from) if from.is_empty() => continue,
+                        Some(from) => list(from.iter().map(param)),
+                        None => EVERYTHING.to_string(),
+                    };
+                    push(Part::Fact, format!("{STORES_IN}{}: {from}", param(i)));
+                }
+                returned
+            }
+            _ => None,
+        };
         // Callers check an undeclared `drops` bound only for these (R-TypeBound clause 9).
         if !s.destroys.is_empty() {
             push(
@@ -589,6 +609,13 @@ impl<'p> Checker<'p> {
                     list(s.holds_caps.iter().map(name))
                 ),
             );
+        }
+        if let Some(returned) = returned {
+            let of = match returned.is_empty() {
+                true => NOTHING_HELD.to_string(),
+                false => list(returned.iter().map(param)),
+            };
+            push(Part::Fact, format!("{HOLDS_BORROW}{of}"));
         }
         for k in &s.kept {
             push(Part::Fact, kept_line(k, |i| name(&i)));

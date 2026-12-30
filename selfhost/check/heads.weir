@@ -1,0 +1,304 @@
+// Code that is not in this run, a function or the drop glue of a struct that another module has, as a unit
+// whose acts are what its judgement found it to do. All that is asked of whoever runs a unit is found of the
+// acts (check::row, check::supply, check::envelope, check::cancelled), so it is asked of such code by the same
+// code as of any other.
+//
+// What a check of a whole program found is told exactly (`says`), and kept (tool::verdict), with all that the
+// other units read of this one (check::shown), which is put in their tables. A part of a program so has every
+// unit that it does not judge as the whole had it; one of which nothing is kept is judged with it. Only
+// `weir check --lib` has code by its entry in an `.iface`, which says of an op only that it may abort: of a
+// capability that it takes and names so for none, any other op may be performed.
+use std::buf::{Buf};
+use std::id::{BitSet};
+use std::set::{HashSet};
+use std::string::{append_fmt};
+use ast::{GroundAtom, Kind};
+use check::cancelled::{cleanups, wipes};
+use check::cx::{Cx, LocalId};
+use check::decl::{CapParam, FnId};
+use check::types::{DataId, Ty};
+use check::entry::{cap, param};
+use check::envelope::{Lent, To, lends_of};
+use check::known::{ground};
+use check::lines::{kind};
+use check::shown;
+use check::row::{Atom, By, Did, Down, Follow, Given_, Reach, Taker, Unit_, kind_in, takes};
+use elab::name::{Name};
+use table::{Span, rows};
+use check::feet::{number};
+use check::limits::{bit};
+use check::origin::{Callee};
+
+// What starts each line of those that are told exactly; one that says no more comes first.
+const DOES: &[u8] = b"does ";
+
+// What is found of every unit for this, once.
+pub struct Found {
+    cleans: Buf<Buf<Reach>>,
+    lent: Buf<Buf<Lent>>,
+    wipes: Buf<Bool>,
+}
+
+impl Found {
+    pub fn of(cx: &mut Cx, f: &Follow) -> Found with Alloc, Panic {
+        Found { cleans: cleanups(cx, f, None), lent: lends_of(cx, f), wipes: wipes(f) }
+    }
+}
+
+// Adds the lines that say what unit `u` does as those that run it see it, in one order.
+pub fn says(cx: &Cx, f: &Follow, by: &Found, u: usize, out: &mut Buf<u8>) with Alloc, Panic {
+    let caps = rows(&cx.prog.caps, f.caps_of(cx, u));
+    let named = |i: u32| cx.names.text(caps[i].name);
+    let all: Buf<Buf<u8>> = Buf::new();
+    let say = |l: &Buf<u8>| if !all.contains(l) { all.push(l.clone()) };
+    for r in f.reach_of(u) {
+        let i = r.of ?? continue;
+        let l: Buf<u8> = Buf::new();
+        append_fmt(&mut l, f"perform {named(i)} {cx.names.text(r.op)}");
+        if !f.is_open(u, *r) { l.extend_from_str(" shielded") };
+        say(&l)
+    };
+    for r in &by.cleans[u] {
+        let i = r.of ?? continue;
+        let l: Buf<u8> = Buf::new();
+        append_fmt(&mut l, f"clean {named(i)} {cx.names.text(r.op)}");
+        say(&l)
+    };
+    for &i in f.taken_of(u) {
+        let l: Buf<u8> = Buf::new();
+        append_fmt(&mut l, f"take {named(i)}");
+        say(&l)
+    };
+    for &Lent { on, op, to } in &by.lent[u] {
+        let By::Param(i) = on else { continue };
+        let l: Buf<u8> = Buf::new();
+        append_fmt(&mut l, f"lend {named(i)} {cx.names.text(op)} ");
+        match to {
+            Cap(By::Param(j), op) => append_fmt(&mut l, f"cap {named(j)} {cx.names.text(op)}"),
+            Callback(j) => append_fmt(&mut l, f"callback {j}"),
+            Cap(_, _) => continue,
+        };
+        say(&l)
+    };
+    for &(v, callback, c) in &cx.quiet {
+        if v != u { continue };
+        let l: Buf<u8> = Buf::new();
+        append_fmt(&mut l, f"quiet {callback} {c}");
+        say(&l)
+    };
+    for &a in f.atoms_in(u) {
+        let l: Buf<u8> = Buf::new();
+        match a {
+            Ground(g) => append_fmt(&mut l, f"ground {bit(g)}"),
+            Effect(e) => append_fmt(&mut l, f"effect {cx.names.text(cx.prog.effect(e).name)}"),
+        };
+        say(&l)
+    };
+    if by.wipes[u] { all.push(Buf::from_slice(b"wipe")) };
+    if f.is_unending(u) { all.push(Buf::from_slice(b"loop")) };
+    all.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out.extend_from_slice(DOES);
+    out.push(b'\n');
+    for l in &all {
+        out.extend_from_slice(DOES);
+        out.extend_from_slice(l);
+        out.push(b'\n')
+    }
+}
+
+// The functions without a body here that the code judged here may run, or hand anything to.
+fn named(cx: &Cx) -> BitSet<u32> with Alloc, Panic {
+    let out: BitSet<u32> = BitSet::new();
+    let adds = |g: FnId| if cx.prog.fun(g).entry.is_some() {
+        out.insert(g.0);
+    };
+    for a in cx.row.all() {
+        if let Did::Call(g, _) | Did::Hands(g, _, _) | Did::Passes(Taker::Fn(g, _), _, _) = a.did {
+            adds(g)
+        }
+    };
+    for k in &cx.kept {
+        for c in &k.here.trace.calls { if let Callee::Fn(g) = c.what { adds(g) } }
+    };
+    out
+}
+
+// Notes each of those, and each such glue, as a unit, after all that were judged.
+pub fn noted(cx: &mut Cx) with Alloc, Panic {
+    for i in &named(cx) {
+        let g = FnId(i);
+        let lines = Buf::from_slice(cx.prog.lines(g));
+        cx.row.begin(Unit_::Fn(g));
+        let n = cx.prog.fun(g).name;
+        if let Some(s) = shown::heard(cx, Unit_::Fn(g), &lines) {
+            for &r in &s.fills { cx.fills.push((n, r)) };
+            cx.shown.insert(cx.row.unit(), s);
+        };
+        unit(cx, Unit_::Fn(g), &lines)
+    };
+    let had: HashSet<DataId> = HashSet::new();
+    for u in cx.row.judged() {
+        if let Unit_::Glue(d) = u.is {
+            had.insert(d);
+        }
+    };
+    for (d, lines) in &replace(&mut cx.prog.glues, Buf::new()) {
+        if had.contains(d) { continue };
+        cx.row.begin(Unit_::Glue(*d));
+        if let Some(s) = shown::heard(cx, Unit_::Glue(*d), lines) {
+            cx.shown.insert(cx.row.unit(), s);
+        };
+        unit(cx, Unit_::Glue(*d), lines)
+    }
+}
+
+fn unit(cx: &mut Cx, u: Unit_, lines: &[u8]) with Alloc, Panic {
+    let caps = takes(cx, u);
+    let at = match u {
+        Fn(g) => cx.prog.fun(g).site.line,
+        Glue(d) => cx.prog.data(d).site.line,
+        _ => return,
+    };
+    let exact = lines.lines().any(|l| l.starts_with(DOES));
+    if !exact { return read(cx, u, caps, lines, at) };
+    for l in lines.lines() {
+        let l = l.strip_prefix(DOES) ?? continue;
+        let w: Buf<&[u8]> = l.split_str(b" ").collect();
+        match &w[..] {
+            [b"perform", c, op] => performs(cx, caps, (*c, *op), (false, false), at),
+            [b"perform", c, op, b"shielded"] => performs(cx, caps, (*c, *op), (true, false), at),
+            [b"clean", c, op] => performs(cx, caps, (*c, *op), (false, true), at),
+            [b"take", c] => {
+                let i = cap(cx, caps, *c) ?? continue;
+                cx.row.says(Did::Takes(By::Param(i)), false, false, at)
+            },
+            [b"lend", c, op, b"callback", j] => {
+                let (i, j) = (cap(cx, caps, *c) ?? continue, number(*j) ?? continue);
+                let (op, to) = (cx.names.of(*op), Given_::Callback(LocalId(j)));
+                cx.row.says(Did::Lends(By::Param(i), op, to), false, false, at)
+            },
+            [b"lend", c, op, b"cap", d, to] => {
+                let i = cap(cx, caps, *c) ?? continue;
+                // Of its own it lends a closure that performs that.
+                let outer = cx.row.enters(at);
+                performs(cx, caps, (*d, *to), (false, false), at);
+                let of = Given_::Literal(cx.row.code_at());
+                cx.row.leaves(outer);
+                let op = cx.names.of(*op);
+                cx.row.says(Did::Lends(By::Param(i), op, of), false, false, at)
+            },
+            [b"quiet", l, c] => {
+                let q = (cx.row.unit(), number(*l) ?? continue, number(*c) ?? continue);
+                cx.held_quiet.push(q)
+            },
+            [b"ground", bits] => {
+                let bits = number(*bits) ?? continue;
+                cx.row.says(Did::Grounds(bits.wrap()), false, false, at)
+            },
+            [b"effect", n] => effect(cx, *n, at),
+            [b"wipe"] => wipe(cx, u, at),
+            [b"loop"] => cx.row.says(Did::Loop, false, false, at),
+            _ => (),
+        }
+    }
+}
+
+// Notes a perform of op `on.1` of capability `on.0`, in a `shield` or as cleanup.
+fn performs(cx: &mut Cx, caps: Span<CapParam>, on: (&[u8], &[u8]), how: (Bool, Bool), at: u32) with
+    Alloc,
+    Panic,
+{
+    let Some(i) = cap(cx, caps, on.0) else { return };
+    let (shielded, cleans) = how;
+    let op = cx.names.of(on.1);
+    cx.row.says(Did::Perform(By::Param(i), op, Down::No), shielded, cleans, at)
+}
+
+fn effect(cx: &mut Cx, n: &[u8], at: u32) with Alloc, Panic {
+    let n = cx.names.of(n);
+    if let Some(e) = cx.effect_named(n) { cx.row.says(Did::Does(e), false, false, at) }
+}
+
+// Some callback of its own runs as cleanup.
+fn wipe(cx: &mut Cx, u: Unit_, at: u32) with Alloc, Panic {
+    let Unit_::Fn(g) = u else { return };
+    for i in 0..cx.prog.fun(g).params.len {
+        let t = rows(&cx.prog.params, cx.prog.fun(g).params)[i].ty;
+        if cx.ty(t) is Ty::Fn(_) { return cx.row.says(Did::Callback(LocalId(i)), false, true, at) }
+    }
+}
+
+// The same of an entry that no check of this program told: the lines of its `.iface`.
+fn read(cx: &mut Cx, u: Unit_, caps: Span<CapParam>, lines: &[u8], at: u32) with Alloc, Panic {
+    let said: Buf<(u32, Name)> = Buf::new();
+    for l in lines.lines() {
+        let (k, l) = kind(l) ?? continue;
+        match k {
+            Aborts => for a in l.split_str(b", ") {
+                let (c, op) = a.split_once(b'.') ?? continue;
+                let i = cap(cx, caps, c) ?? continue;
+                said.push((i, cx.names.of(op)))
+            },
+            Pauses => for a in l.split_str(b", ") {
+                let (c, op) = a.split_once(b'.') ?? continue;
+                let i = cap(cx, caps, c) ?? continue;
+                let it = (i, cx.names.of(op));
+                if !said.contains(&it) { said.push(it) }
+            },
+            Diverges => cx.row.says(Did::Loop, false, false, at),
+            Foreign => cx.row.says(Did::Grounds(bit(GroundAtom::Foreign)), false, false, at),
+            Ambient => for n in l.split_str(b", ") {
+                let word = cx.names.of(n);
+                match ground(cx, word) {
+                    Some(g) => cx.row.says(Did::Grounds(bit(g)), false, false, at),
+                    None => effect(cx, n, at),
+                }
+            },
+            Callback => {
+                let (p, l) = l.split_once_str(b": ") ?? continue;
+                let Unit_::Fn(g) = u else { continue };
+                let p = param(cx, cx.prog.fun(g).params, p) ?? continue;
+                for part in l.split_str(b"; ") {
+                    if part == b"called as cleanup" {
+                        cx.row.says(Did::Callback(LocalId(p)), false, true, at)
+                    };
+                    let on = part.strip_prefix(b"its cleanup may not suspend on ") ?? continue;
+                    let Ty::Fn(f) = cx.ty(rows(&cx.prog.params, cx.prog.fun(g).params)[p].ty) else {
+                        continue
+                    };
+                    for n in on.split_str(b", ") {
+                        for t in cx.types.caps.at(cx.types.fn_of(f).caps), k in 0u32.. {
+                            let e = cx.names.text(cx.prog.effect(t.effect).name).strip_prefix(
+                                n,
+                            ) ?? continue;
+                            if !e.is_empty() && !e.starts_with(b"__") { continue };
+                            cx.held_quiet.push((cx.row.unit(), p, k))
+                        }
+                    }
+                }
+            },
+            // What each says is read off it by another (check::entry `publish`), or is no function's.
+            _ => (),
+        }
+    };
+    for &(i, op) in &said {
+        cx.row.says(Did::Perform(By::Param(i), op, Down::No), false, false, at)
+    };
+    for i in 0..caps.len {
+        let c = rows(&cx.prog.caps, caps)[i];
+        let t = c.ty ?? continue;
+        if c.reserve { continue };
+        let plain: Option<Name> = None;
+        for &e in rows(&cx.prog.effect_ids, cx.prog.effect(t.effect).includes) {
+            for o in rows(&cx.prog.ops, cx.prog.effect(e).ops) {
+                match kind_in(cx, t, o.name) ?? continue {
+                    Tail | Terminal => if plain.is_none() { plain = Some(o.name) },
+                    _ => (),
+                }
+            }
+        };
+        if let Some(op) = plain {
+            cx.row.says(Did::Perform(By::Param(i), op, Down::No), false, false, at)
+        }
+    }
+}

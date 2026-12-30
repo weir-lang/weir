@@ -1,0 +1,98 @@
+# Decision 17009: a pause that a limit rules out names the op and the promise it breaks, with the
+# call it comes through and the limit as notes; an abort is told the same way. A function that
+# only reads the clock is within `nopause`, and `Clock {sleep: tail}` admits only a clock whose
+# `sleep` never pauses. Where nothing written says it, a note tells what ends there, which handler's
+# `finally` or clause runs, or which capability a callback is handed; a callback, code under a
+# lock and a `tail` clause that break a promise are told so too.
+-- file main.weir
+use std::sim::{SimClock};
+use std::time::{Clock, Duration, Instant, sleep};
+
+fn wait() with Clock { sleep(Duration::from_millis(1)) }
+
+fn reads() -> Instant within nopause with Clock { Instant::now() }
+
+fn waits() within nopause with Clock { wait() }
+
+fn steady() within nopause with Clock {sleep: tail} { sleep(Duration::from_millis(1)) }
+
+fn half(n: Int) -> Int with Throw { if n % 2 != 0 { throw("odd") }; n / 2 }
+
+fn main() -> Int {
+    with SimClock(0);
+    let from = reads();
+    waits();
+    steady();
+    from.elapsed().as_nanos()
+}
+-- run weir check --format short main.weir
+-- exit 1
+-- err
+main.weir:8:40: error[R-Residual]: `sleep` may pause, but `waits` promises not to
+main.weir:8:40: note: `wait`, called here, may pause through `sleep`
+main.weir:8:19: note: `waits` runs within `nopause` here
+-- file aborts.weir
+fn half(n: Int) -> Int with Throw { if n % 2 != 0 { throw("odd") }; n / 2 }
+
+fn main() -> Int within edges {} with Throw { half(3) }
+-- run weir check --format short aborts.weir
+-- exit 1
+-- err
+aborts.weir:3:47: error[R-Residual]: `throw` may abort, but `main` promises not to
+aborts.weir:3:47: note: `half`, called here, may abort through `throw`
+aborts.weir:3:25: note: `main` runs within `edges {}` here
+-- file unwritten.weir
+use std::net::{Net, Socket};
+use std::task::{Scope, Tasks};
+use std::time::{Clock, Instant};
+
+fn ends(s: Socket) within nopause with Net { let _t = s; }
+
+fn joins() within nopause with Tasks { with Scope(open()) { fork(|| ()) } }
+
+fn run(f: fn() with Clock) with Clock { f() }
+
+fn hands() within nopause with Clock { run(|| { let _ = Instant::now(); }) }
+
+fn main() { }
+-- run weir check --format short unwritten.weir
+-- exit 1
+-- err
+unwritten.weir:5:58: error[R-Residual]: `close_errno` may pause, but `ends` promises not to
+unwritten.weir:5:58: note: a value of type `Socket` ends here, and its drop may pause through `close_errno`
+unwritten.weir:5:27: note: `ends` runs within `nopause` here
+unwritten.weir:7:40: error[R-Residual]: `join` may pause, but `joins` promises not to
+unwritten.weir:7:40: note: the `finally` of `Scope`, installed here, may pause through `join`
+unwritten.weir:7:19: note: `joins` runs within `nopause` here
+unwritten.weir:11:40: error[R-Residual]: `sleep` may pause, but `hands` promises not to
+unwritten.weir:11:40: note: `run`, called here, may pause through `sleep`: it hands `Clock` to a callback, which may do all that `Clock` can
+unwritten.weir:11:19: note: `hands` runs within `nopause` here
+-- file promised.weir
+use std::sync::{Channel};
+use std::task::{Tasks};
+use std::time::{Clock, Duration, sleep};
+
+fn each(f: fn(Int) within nopause) { f(1) }
+
+fn callback() with Clock { each(|x| sleep(Duration::from_millis(x))) }
+
+fn locked(m: &Mutex<Int>, c: &Channel<Int>) with Alloc, Lock, Tasks {
+    m.with_lock(|v| { let _ = c.send(*v); })
+}
+
+effect Log { fn line(m: Str); }
+
+handler Slow(): shared for Log with Clock {
+    fn line(m) { sleep(Duration::from_millis(1)); event(m) }
+}
+
+fn main() { }
+-- run weir check --format short promised.weir
+-- exit 1
+-- err
+promised.weir:7:28: error[R-Envelope]: `sleep` may pause, but the callback passed for `f` of `each` promises not to
+promised.weir:7:37: note: `sleep` may pause here
+promised.weir:10:5: error[R-NoReentry]: an argument of `Lock.with_lock` runs inside that op's clause, which holds its receiver, and may enter that instance
+promised.weir:10:5: error[R-Envelope]: `park` may pause, but the callback of `Lock.with_lock`, which runs under the lock, promises not to
+promised.weir:10:31: note: `Channel::send`, called here, may pause through `park`
+promised.weir:16:18: error[R-Conform]: `sleep` may pause, but `tail` clause `line` promises not to

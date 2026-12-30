@@ -5,15 +5,25 @@ use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::cmp::{DeriveEq, Eq};
 use std::map::{HashMap};
+use std::set::{HashSet};
 use ast::{Mutability};
-use check::canon::{mentions};
+use check::canon::{bound_at, mentions};
 use check::cx::{Cx};
-use check::decl::{FnId};
-use check::entry::{ELEMENTS};
+use check::conform;
+use check::footprint::{Write};
+use check::decl::{ALL, CanonBound, Fn, FnId, HandlerId, Item, Param};
+use check::kind::{parts_of};
+use check::entry::{ELEMENTS, EVERYTHING, HOLDS_BORROW, NOTHING, STORES_IN, param};
 use check::excl::{At};
+use check::holds;
 use check::into;
-use check::types::{Inst, ParamId, Ty, TyId, UNIT};
-use table::{count, rows};
+use check::types::{DataId, EffectId, Inst, ParamId, Ty, TyId, UNIT};
+use elab::name::{Name};
+use table::{List, count, rows};
+use check::told::{DeriveHears, DeriveTells, Hearing, Hears, Tells, Words, heard, stepped, steps};
+use check::unowned;
+use std::string::{Display, Fmt, append_fmt, put_utf8_lossy};
+use check::thrown;
 
 // A write through parameter `param`: of the place at `path` in what it points to or, where `behind`,
 // of what the `&mut`s held there lead to.
@@ -32,6 +42,22 @@ impl Wrote {
 }
 
 impl Clone for Wrote = DeriveClone;
+
+impl Tells for Wrote {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        let Wrote { param, path, behind, one } = self;
+        (param, behind, one).tells(cx);
+        steps(path, cx)
+    }
+}
+
+impl Hears for Wrote {
+    fn hears() -> Option<Wrote> with Hearing, Alloc, Panic {
+        let (param, behind, one) = heard::<(u32, Bool, Bool)>()?;
+        Some(Wrote { param, path: stepped()?, behind, one })
+    }
+}
+
 impl Eq for Wrote = DeriveEq;
 
 // What a function does through its parameters.
@@ -39,7 +65,8 @@ pub struct Did {
     pub writes: Buf<Wrote>,
     // Those behind which it may change a shape that was there when it was called (clause 4).
     pub shapes: Buf<u32>,
-    // Those of plain data, and what each may come to borrow of others: `.0` of `.1` (R-Store clause 4).
+    // Those of plain data, and what each may come to borrow of others: `.0` of `.1` (R-Store clause 4), itself
+    // among them (clause 18).
     pub plain: Buf<u32>,
     pub gains: Buf<(u32, u32)>,
     // Those behind which it may leave a borrow of the state of a capability it is given: `.0` of `.1`.
@@ -49,18 +76,91 @@ pub struct Did {
 }
 
 impl Clone for Did = DeriveClone;
+impl Tells for Did = DeriveTells;
+impl Hears for Did = DeriveHears;
 
 pub struct Feet {
     by: HashMap<u32, Did>,
-    // What the entries of std's say.
+    // By handler and clause, `FINALLY` too, where it stores one part of what it is given in another.
+    within: HashMap<(u32, u32), Within>,
+    // What the entries of std's say that is written, and stored.
     read: HashMap<u32, Buf<Wrote>>,
+    told: HashMap<u32, Buf<(u32, u32)>>,
 }
 
 impl Clone for Feet = DeriveClone;
 
+// Where a clause may store one part of what it is given in another (R-Store clause 18).
+pub struct Within {
+    // Its parameters, and `FIELDS` for the state.
+    pub params: Buf<u32>,
+    // The closure whose body it is, where that is one of them, and whether what it captures is stored in
+    // only within what one of the captures leads to.
+    pub closure: Option<(DataId, Bool)>,
+}
+
+impl Clone for Within = DeriveClone;
+impl Tells for Within = DeriveTells;
+impl Hears for Within = DeriveHears;
+
+// Where code that stores within an argument may do so.
+pub enum Parts: forget copy {
+    None,
+    All,
+    // Within what each part of it leads to, not between them.
+    Each,
+}
+
+// What `Did::gains` says, of itself, where `unsafe` code may have made a borrow that nothing follows.
+pub const UNSEEN: u32 = 0xFFFF_FFFB;
+
+// What `Feet::told` says that the result comes to borrow of (clause 19).
+pub const ANSWER: u32 = 0xFFFF_FFFE;
+
+// The state of the handler that a clause is of, or the value that drop glue ends, beside the parameters.
+pub const FIELDS: u32 = 0xFFFF_FFFD;
+
+// What a parameter gains where that is within what one part of it leads to, a type parameter's value.
+pub const EACH: u32 = 0xFFFF_FFFC;
+
 impl Feet {
     pub fn new() -> Feet with Alloc {
-        Feet { by: HashMap::new(), read: HashMap::new() }
+        Feet {
+            by: HashMap::new(),
+            within: HashMap::new(),
+            read: HashMap::new(),
+            told: HashMap::new(),
+        }
+    }
+
+    // Clause `k` of `h` does `w`; whether that is more than was known.
+    pub fn clause_learns(&mut self, h: HandlerId, k: u32, w: Within) -> Bool with Alloc {
+        let had = |p: &u32| self.within.get(&(h.0, k)).is_some_and(|x| x.params.contains(p));
+        let closure = self.within.get(&(h.0, k)).and_then(|x| x.closure);
+        if w.params.iter().all(had) && w.closure == closure { return false };
+        self.within.insert((h.0, k), w);
+        true
+    }
+
+    pub fn within(&self, h: HandlerId, k: u32) -> Option<&{self} Within> {
+        self.within.get(&(h.0, k))
+    }
+
+    // Where the body of closure `d` stores within that.
+    fn closed_over(&self, d: DataId) -> Parts {
+        let some = false;
+        for w in self.within.values() {
+            let Some((x, each)) = w.closure else { continue };
+            if x != d { continue };
+            if !each { return Parts::All };
+            some = true
+        };
+        if some { Parts::Each } else { Parts::None }
+    }
+
+    // Whether a clause of `h`, or its `finally`, stores one part of its state in another.
+    pub fn is_state_stored(&self, h: HandlerId) -> Bool {
+        self.within.iter().any(|(k, w)| k.0 == h.0 && w.params.contains(&FIELDS))
     }
 
     // What `f` writes, where its body was gone over.
@@ -109,6 +209,13 @@ pub fn seen_as(cx: &mut Cx, f: FnId, t: TyId) -> TyId with Alloc, Panic {
 
 // The type parameters of `f` whose values its code alone sees.
 fn blind(cx: &mut Cx, f: FnId) -> Buf<ParamId> with Alloc, Panic {
+    if let Some(ps) = cx.holds.blind.get(&f) { return ps.clone() };
+    let ps = blind_to(cx, f);
+    cx.holds.blind.insert(f, ps.clone());
+    ps
+}
+
+fn blind_to(cx: &mut Cx, f: FnId) -> Buf<ParamId> with Alloc, Panic {
     let f = cx.prog.fun(f);
     let named: Buf<TyId> = Buf::new();
     for c in rows(&cx.prog.caps, f.caps) {
@@ -118,15 +225,35 @@ fn blind(cx: &mut Cx, f: FnId) -> Buf<ParamId> with Alloc, Panic {
         let t = rows(&cx.prog.params, f.params)[k].ty;
         if cx.types.has_params(t) && into::holds_code(cx, t) { named.push(t) }
     };
-    let named = cx.types.list(&named);
     let out: Buf<ParamId> = Buf::new();
     let of: Buf<ParamId> = Buf::new();
     cx.prog.types_of(f.tparams, &mut of);
+    for &p in &of {
+        let bs = cx.prog.tparam(p).canon;
+        for k in 0..bs.count() { taken(cx, bound_at(cx, bs, k), &mut named) }
+    };
+    let named = cx.types.list(&named);
     for &p in &of {
         let q = cx.prog.tparam(p);
         if q.canon.len == 0 && q.reflect.is_none() && !mentions(cx, named, p) { out.push(p) }
     };
     out
+}
+
+// Adds to `out` the types of the values that the ops which bound `c` asks for are handed, of those it names.
+fn taken(cx: &mut Cx, c: CanonBound, out: &mut Buf<TyId>) with Alloc, Panic {
+    let e = cx.prog.effect(c.effect);
+    let ps: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(e.tparams, &mut ps);
+    let handed: Buf<TyId> = Buf::new();
+    for o in rows(&cx.prog.ops, e.ops) {
+        for p in rows(&cx.prog.params, o.params) { handed.push(p.ty) }
+    };
+    let handed = cx.types.list(&handed);
+    // Its first is what the bound is on.
+    for k in 0..cx.types.tys(c.args).len() {
+        if k + 1 < ps.len() && mentions(cx, handed, ps[k + 1]) { out.push(cx.types.tys(c.args)[k]) }
+    }
 }
 
 // `t` with the parameters `ps` standing for a type whose values are copied, and may hold borrows.
@@ -184,34 +311,376 @@ fn is_unknown(cx: &Cx, t: TyId) -> Bool with Panic {
     }
 }
 
+// Whether an interface says of a parameter of type `t` what it may come to hold: an `&mut` in it leads to what
+// can hold a borrow (R-Store clause 20).
+fn is_told(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if !cx.has_mut(t) { return false };
+    let ps = holds::positions(cx, t);
+    let some = ps.opaque;
+    for p in &ps.list { some = some || p.kind is holds::Kind::Mut && cx.borrows(p.ty) };
+    some
+}
+
+// Whether parameter `j` may have what is stored in `i`, by their types: what one of its parts brings, of
+// itself.
+fn may_hand(cx: &mut Cx, i: usize, t: TyId, j: usize) -> Bool with Alloc, Panic {
+    if i == j { return into::borrows_beside(cx, t) };
+    !(cx.ty(t) is Ty::Fn(_)) && cx.borrows(t)
+}
+
+// Whether every value of a type parameter in a parameter of type `t` lies behind a borrow that it brings
+// (`&T`, `Option<&T>`), so that one read out of it is no borrow it brought (R-Store clause 19).
+pub fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    match cx.ty(t) {
+        Ty::Borrow(_, _) => true,
+        Ty::Fn(_) => false,
+        _ => {
+            if let Some(&b) = cx.holds.lending.get(t) { return b };
+            let b = cx.borrows(t) && borrows_bare(cx, t) && !holds_param(cx, t);
+            cx.holds.lending.insert(t, b);
+            b
+        },
+    }
+}
+
+// Whether storage of type `t` may itself hold a value of a type parameter: behind no borrow, though past a
+// box, a handle or a raw pointer, and in what no type shows.
+fn holds_param(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let met: HashSet<TyId> = HashSet::new();
+    let left: Buf<TyId> = Buf::from_slice(&[t]);
+    while let Some(t) = left.pop() {
+        if !met.insert(t) { continue };
+        if met.len() > MOST { return true };
+        match cx.ty(t) {
+            Unit | Int | Bool | Char | Str | Never | Waker | Fd | Group | NewQueue | NewSlots => (),
+            Fixed(_) | Float(_) | Simd(_, _) | Mask(_, _) | Atomic(_) | Borrow(_, _) => (),
+            Ptr(_, u) | Slice(u) | Ref(_, u) | Rc(_, _, u) | Gen(_, u) | Boxed(_, u) => left.push(
+                u,
+            ),
+            Mutex(u) | Array(_, u) => left.push(u),
+            Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
+            _ => return true,
+        }
+    };
+    false
+}
+
+// How many types a walk of one goes over before it is taken to hold what is looked for.
+const MOST: usize = 256;
+
+// Whether `f` can leave none of the borrows that its parameters are in what they point to, but only values
+// that storage held: what each points to borrows by its type parameters alone, and other code that `f` runs
+// may put a borrow in no value of one of those (clause 19).
+pub fn moves_values(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.moving.get(&f) { return b };
+    let b = moves_only(cx, f);
+    cx.holds.moving.insert(f, b);
+    b
+}
+
+fn moves_only(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
+    let f = cx.prog.fun(f);
+    let lent = lent_params(cx, f);
+    for i in 0..f.params.count() {
+        let t = rows(&cx.prog.params, f.params)[i].ty;
+        let u = t;
+        while let Ty::Borrow(_, v) = cx.ty(u) { u = v };
+        if borrows_bare(cx, u) { return false };
+        if into::is_plain(cx, t) { continue };
+        if unowned::params(cx, t).iter().any(|p| lent.contains(p)) { return false }
+    };
+    true
+}
+
+// The type parameters of `f` in whose values an op or a callback that it runs may put a borrow which it lends
+// that, by what each is declared to take and to answer: one it is handed `&mut` beside another borrow, one it
+// answers an `&mut` or a declared borrow into, one it answers when a type of its own stands for a borrow it is
+// handed. One handed `&T`s that answers a number (`Eq`, `Hash`) puts none anywhere, nor one that answers a `T`
+// of a written borrow alone (`Clone`), which hands out no borrow of it (R-HandOut).
+fn lent_params(cx: &mut Cx, f: Fn) -> Buf<ParamId> with Alloc, Panic {
+    let out: Buf<ParamId> = Buf::new();
+    let all: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(f.tparams, &mut all);
+    for i in 0..f.caps.count() {
+        let c = rows(&cx.prog.caps, f.caps)[i].ty ?? continue;
+        ops(cx, c.effect, c.args, &mut out)
+    };
+    for &p in &all {
+        let q = cx.prog.tparam(p);
+        if q.reflect.is_some() { out.push(p) };
+        for k in 0..q.canon.count() {
+            let c = bound_at(cx, q.canon, k);
+            ops(cx, c.effect, c.args, &mut out)
+        }
+    };
+    for i in 0..f.params.count() {
+        let t = rows(&cx.prog.params, f.params)[i].ty;
+        if !into::holds_code(cx, t) { continue };
+        let Ty::Fn(g) = cx.ty(t) else {
+            out.append(&mut unowned::params(cx, t));
+            continue
+        };
+        let g = cx.types.fn_of(g);
+        let ps: Buf<(TyId, Bool)> = Buf::new();
+        for &p in cx.types.tys(g.params) { ps.push((p, true)) };
+        code(cx, &ps, g.ret, false, &mut out)
+    };
+    out
+}
+
+// Adds to `out` those of the ops of effect `e` over `args`.
+fn ops(cx: &mut Cx, e: EffectId, args: List<TyId>, out: &mut Buf<ParamId>) with Alloc, Panic {
+    let sig = cx.prog.inst(&cx.types, cx.prog.effect(e).tparams, args);
+    for &e in &Buf::from_slice(rows(&cx.prog.effect_ids, cx.prog.effect(e).includes)) {
+        for k in 0..cx.prog.effect(e).ops.count() {
+            let o = rows(&cx.prog.ops, cx.prog.effect(e).ops)[k];
+            let ps: Buf<(TyId, Bool)> = Buf::new();
+            for i in 0..o.params.count() {
+                let t = rows(&cx.prog.params, o.params)[i].ty;
+                ps.push((cx.types.at(t, &sig), cx.ty(t) is Ty::Param(_)))
+            };
+            let ret = cx.types.at(o.ret, &sig);
+            code(cx, &ps, ret, o.lends.whole != ALL.whole, out)
+        }
+    }
+}
+
+// The same of code that takes `ps`, each with whether it is written as a type of its own, and answers `ret`,
+// which says what it borrows where `declared`.
+fn code(cx: &mut Cx, ps: &Buf<(TyId, Bool)>, ret: TyId, declared: Bool, out: &mut Buf<ParamId>) with
+    Alloc,
+    Panic,
+{
+    let (handed, own) = (0usize, false);
+    for &(t, is_own) in ps {
+        if !(cx.ty(t) is Ty::Borrow(_, _)) && !borrows_bare(cx, t) { continue };
+        handed += 1;
+        own = own || is_own
+    };
+    let muts = mut_bare(cx, ret);
+    if declared || muts || own {
+        out.append(&mut unowned::params(cx, ret));
+        if muts { for &(t, _) in ps { out.append(&mut unowned::params(cx, t)) } }
+    };
+    if handed < 2 { return };
+    for &(t, _) in ps { if mut_bare(cx, t) { out.append(&mut unowned::params(cx, t)) } }
+}
+
+// Whether `t` writes an `&mut`, not one that a type parameter may stand for.
+fn mut_bare(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let bare = bare(cx, t);
+    cx.has_mut(bare)
+}
+
+// Whether an interface says of `f` what its result borrows: one that borrows by its type parameters alone,
+// given what lends such values.
+pub fn is_result_told(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.answers.get(&f) { return b };
+    let b = is_told_of(cx, cx.prog.fun(f));
+    cx.holds.answers.insert(f, b);
+    b
+}
+
+fn is_told_of(cx: &mut Cx, f: Fn) -> Bool with Alloc, Panic {
+    if !is_plain(cx, f.ret) { return false };
+    for i in 0..f.params.count() {
+        if lends(cx, rows(&cx.prog.params, f.params)[i].ty) { return true }
+    };
+    false
+}
+
+// Whether a value of type `t`, or what the `&mut`s of one lead to, may hold a borrow that no type parameter
+// brings.
+pub fn names_borrow(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let u = if let Ty::Borrow(Mutability::Mut, u) = cx.ty(t) { u } else { t };
+    borrows_bare(cx, u)
+}
+
+// Whether what a value of type `t` borrows, it borrows by its type parameters alone.
+pub fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    cx.borrows(t) && !borrows_bare(cx, t)
+}
+
+// Whether a value of type `t` may hold a borrow where those of its type parameters hold none.
+fn borrows_bare(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.bare.get(t) { return b };
+    let bare = bare(cx, t);
+    let b = cx.borrows(bare);
+    cx.holds.bare.insert(t, b);
+    b
+}
+
+// `t` where a type parameter stands for nothing.
+fn bare(cx: &mut Cx, t: TyId) -> TyId with Alloc, Panic {
+    let i = Inst::new();
+    for &p in &unowned::params(cx, t) { i.types.push((p, UNIT)) };
+    cx.types.at(t, &i)
+}
+
+// Adds to `out` the lines that say what the body of `f` stores, and at `at` which line that is: what its
+// parameters come to hold, or what its result does.
+pub fn stores(cx: &mut Cx, f: FnId, of: Stored, out: &mut Buf<u8>) with Alloc, Panic {
+    let ps = Buf::from_slice(rows(&cx.prog.params, cx.prog.fun(f).params));
+    if of is Stored::Result {
+        if !is_result_told(cx, f) { return };
+        let held: Buf<usize> = Buf::new();
+        for j in 0..ps.len() {
+            let may = does_answer(cx, f, j) ?? return;
+            if may && lends(cx, ps[j].ty) { held.push(j) }
+        };
+        out.extend_from_slice(HOLDS_BORROW);
+        let some = listed(cx, &ps, |j| held.contains(&j), out);
+        if !some { out.extend_from_slice(NOTHING) };
+        return out.push(b'\n')
+    };
+    let Some(d) = cx.feet.did(f).map(|d| d.clone()) else { return };
+    for i in 0..ps.len() {
+        let t = ps[i].ty;
+        if cx.ty(t) is Ty::Fn(_) || !is_told(cx, t) { continue };
+        let line: Buf<u8> = Buf::new();
+        append_fmt(&mut line, f"{STORES_IN}{Bytes_(shown(cx, ps[i].name))}: ");
+        let some = if d.gains.contains(&(UNSEEN, UNSEEN)) {
+            line.extend_from_slice(EVERYTHING);
+            true
+        } else {
+            let from: Buf<usize> = Buf::new();
+            for j in 0..ps.len() {
+                if does_gain(cx, f, i, j) && may_hand(cx, i, ps[j].ty, j) { from.push(j) }
+            };
+            listed(cx, &ps, |j| from.contains(&j), &mut line)
+        };
+        if !some { continue };
+        out.extend_from_slice(&line);
+        out.push(b'\n')
+    }
+}
+
+pub enum Stored: forget copy {
+    Params,
+    Result,
+}
+
+// Adds the names of those of `ps` that `is` holds of; whether there are any.
+fn listed(
+    cx: &Cx,
+    ps: &Buf<Param>,
+    is: fn(usize) -> Bool with Alloc, Panic,
+    out: &mut Buf<u8>,
+) -> Bool with Alloc, Panic {
+    let some = false;
+    for j in 0..ps.len() {
+        if !is(j) { continue };
+        if some { out.extend_from_str(", ") };
+        out.extend_from_slice(shown(cx, ps[j].name));
+        some = true
+    };
+    some
+}
+
+fn shown(cx: &Cx, n: Name) -> &{cx} [u8] with Panic {
+    let n = cx.names.text(n);
+    if n == b"__self" { b"self" } else { n }
+}
+
+// What the entry of `f` says that is stored, as `Did::gains` has it.
+fn told(cx: &mut Cx, f: FnId) -> Buf<(u32, u32)> with Alloc, Panic {
+    if let Some(ps) = cx.feet.told.get(&f.0) { return ps.clone() };
+    let out: Buf<(u32, u32)> = Buf::new();
+    let ps = cx.prog.fun(f).params;
+    let lines = Buf::from_slice(cx.prog.lines(f));
+    let held = false;
+    for l in lines.lines() {
+        if let Some(l) = l.strip_prefix(STORES_IN) {
+            let (p, from) = l.split_once_str(b": ") ?? continue;
+            let to = param(cx, ps, p) ?? continue;
+            if from == EVERYTHING { for j in 0u32..ps.len { out.push((to, j)) } };
+            for x in from.split_str(b", ") {
+                if let Some(j) = param(cx, ps, x) { out.push((to, j)) }
+            }
+        } else if let Some(l) = l.strip_prefix(HOLDS_BORROW) {
+            held = true;
+            for x in l.split_str(b", ") {
+                if let Some(j) = param(cx, ps, x) { out.push((ANSWER, j)) }
+            }
+        }
+    };
+    if !held && is_result_told(cx, f) {
+        for j in 0..ps.len {
+            if lends(cx, rows(&cx.prog.params, ps)[j].ty) { out.push((ANSWER, j)) }
+        }
+    };
+    cx.feet.told.insert(f.0, out.clone());
+    out
+}
+
+// Whether the body of `f`, no interface's, may leave what parameter `to` leads to with what `from` hands. Of
+// what lies past a lock or a handle, or in a value that other code sees, no summary says what is stored there:
+// anything handed.
+fn does_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, Panic {
+    let g = (count(to), count(from));
+    let does = cx.feet.did(f).is_some_and(
+        |d| d.gains.contains(&(UNSEEN, UNSEEN)) || d.gains.contains(&g),
+    );
+    if does { return true };
+    let t = rows(&cx.prog.params, cx.prog.fun(f).params)[to].ty;
+    if into::is_plain(cx, t) { return false };
+    if to != from || is_shown(cx, f, to) { return true };
+    !holds::positions(cx, t).list.iter().all(|p| p.kind is holds::Kind::Mut && p.handle.is_none())
+}
+
+// Whether parameter `i` of `f` has in its type a type parameter whose values other code sees.
+pub fn is_shown(cx: &mut Cx, f: FnId, i: usize) -> Bool with Alloc, Panic {
+    let t = rows(&cx.prog.params, cx.prog.fun(f).params).get(i).map(|p| p.ty) ?? return false;
+    if !cx.types.has_params(t) { return false };
+    let blind = blind(cx, f);
+    let named = cx.types.list(&[t]);
+    let all: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(cx.prog.fun(f).tparams, &mut all);
+    all.iter().any(|p| !blind.contains(p) && mentions(cx, named, *p))
+}
+
 // Whether what argument `to` of a call of `f` points to may come to borrow what argument `from` hands: where
 // the body was gone over, as it leaves that.
 pub fn may_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, Panic {
     let of = cx.prog.fun(f);
-    if of.entry.is_some() || of.foreign.is_some() || of.params.count() <= to { return true };
-    if let Some(d) = cx.feet.did(f) {
-        let (to, from) = (count(to), count(from));
-        return !d.plain.contains(&to) || d.gains.contains(&(to, from))
-    };
+    if of.foreign.is_some() || of.params.count() <= to { return true };
+    // What its interface says stands for its body, which is held to that where it is declared.
+    if !cx.prog.is_told(f) { return does_gain(cx, f, to, from) };
     let t = rows(&cx.prog.params, of.params)[to].ty;
-    !into::is_plain(cx, t)
-}
-
-// Whether a borrow that argument `i` of a call of `f` holds may be stored where another that it holds leads.
-pub fn gains_itself(cx: &Cx, f: FnId, i: usize) -> Bool with Panic {
-    let d = cx.feet.did(f) ?? return false;
-    d.gains.contains(&(count(i), count(i)))
+    // Of a parameter that no line is ever about, anything.
+    !is_told(cx, t) || told(cx, f).contains(&(count(to), count(from)))
 }
 
 // Whether code that is given argument `i` of a call of `f` may store what one part of it leads to where
-// another does (R-Store clause 18): one whose body no code here sees may, where it writes there at all.
+// another does (R-Store clause 18).
 pub fn stores_within(cx: &mut Cx, f: FnId, i: usize) -> Bool with Alloc, Panic {
-    let of = cx.prog.fun(f);
-    if of.foreign.is_some() || gains_itself(cx, f, i) { return true };
-    if of.entry.is_none() { return false };
-    reads(cx, f);
-    let ws = cx.feet.published(f) ?? return true;
-    ws.iter().any(|w| usize::from(w.param) == i)
+    may_gain(cx, f, i, i)
+}
+
+// Where code that stores within an argument may store so in one of type `t`: where it has parts to store
+// between, and a closure's captures are its own body's to store in.
+pub fn parts(cx: &mut Cx, t: TyId) -> Parts with Alloc, Panic {
+    let u = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { t };
+    let where_ = if let Ty::Named(d, _, _) = cx.ty(u) && conform::is_closure(cx, u) {
+        cx.feet.closed_over(d)
+    } else {
+        Parts::All
+    };
+    if where_ is Parts::None || !into::borrows_beside(cx, t) { Parts::None } else { where_ }
+}
+
+// The same by the body of `f` alone, where that was gone over.
+fn does_answer(cx: &Cx, f: FnId, i: usize) -> Option<Bool> with Panic {
+    let (_, of) = cx.lent.iter().find(|x| x.0 == f)?;
+    Some(i >= 64 || of.args >> (count(i) % 64) & 1 != 0)
+}
+
+// Whether the result of `f` may borrow what argument `i` points to, by its body or by what its interface says;
+// `None` where neither does.
+pub fn answers(cx: &mut Cx, f: FnId, i: usize) -> Option<Bool> with Alloc, Panic {
+    if !is_result_told(cx, f) { return None };
+    if cx.prog.is_told(f) { return Some(told(cx, f).contains(&(ANSWER, count(i)))) };
+    does_answer(cx, f, i)
 }
 
 // What `f` assigns by its text alone: all that is said of a body too long to be gone over.
@@ -233,6 +702,129 @@ pub fn assigned(cx: &Cx, f: FnId) -> Did with Alloc, Panic {
         if !out.gains.contains(&(w.param, w.param)) { out.gains.push((w.param, w.param)) }
     };
     out
+}
+
+// What starts the lines by which a program that was accepted has what is asked of one of its functions as
+// other code is typed: one for each of its assignments, that a call of it may write behind a handle
+// (check::crossing), and the capability parameters it throws by (check::thrown). What else is known of it
+// check::shown has.
+const SETS: &[u8] = b"assigns ";
+const CROSSES: &[u8] = b"crosses";
+const THROWS: &[u8] = b"throws ";
+
+// Adds them to `out`, of `g`.
+pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
+    for w in rows(&cx.prog.writes, cx.prog.fun(g).writes) {
+        let Write { param, field, whole, shape, at } = *w;
+        out.extend_from_slice(SETS);
+        append_fmt(out, f"{param} {whole} {shape} ");
+        if let Some(i) = at { append_fmt(out, &i) };
+        out.push(b' ');
+        if let Some(n) = field { out.extend_from_slice(cx.names.text(n)) } else { out.push(b'*') };
+        out.push(b'\n')
+    };
+    if cx.crossed.calls.contains(&cx.prog.fun(g).name) {
+        out.extend_from_slice(CROSSES);
+        out.push(b'\n')
+    };
+    for i in 0..cx.prog.fun(g).caps.len {
+        if !thrown::throws(cx, g, i) { continue };
+        out.extend_from_slice(THROWS);
+        append_fmt(out, f"{i}\n")
+    }
+}
+
+// Files the last two of `g`, which `lines` have.
+pub fn files(cx: &mut Cx, g: FnId, lines: &[u8]) with Alloc, Panic {
+    for l in lines.lines() {
+        if l == CROSSES {
+            cx.crossed.calls.insert(cx.prog.fun(g).name);
+        } else if let Some(i) = l.strip_prefix(THROWS).and_then(|n| number(n)) {
+            cx.thrown.insert((g, i));
+        }
+    }
+}
+
+// The assignments that `lines` have.
+pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Buf<Write> with Alloc, Panic {
+    let out: Buf<Write> = Buf::new();
+    for l in lines.lines() {
+        let l = l.strip_prefix(SETS) ?? continue;
+        let parts: Buf<&[u8]> = l.split_str(b" ").collect();
+        let [param, whole, shape, at, field] = &parts[..] else { continue };
+        out.push(Write {
+            param: number(*param) ?? continue,
+            field: if *field == b"*" { None } else { Some(cx.names.of(*field)) },
+            whole: *whole == b"true",
+            shape: *shape == b"true",
+            at: number(*at),
+        })
+    };
+    out
+}
+
+struct Bytes_(&[u8]): copy;
+
+impl Display for Bytes_ {
+    fn fmt(&self) with Fmt {
+        put_utf8_lossy(self.0)
+    }
+}
+
+// What starts the line of a clause of a handler, by its number, that stores one part of what it is given in
+// another (R-Store clause 18): where, and the closure whose body it is. No `.iface` has it.
+const WITHIN: &[u8] = b"clause within ";
+
+// Adds to `out` those of the clauses of `h`.
+pub fn says_within(cx: &Cx, h: HandlerId, out: &mut Buf<u8>) with Alloc, Panic {
+    let all: Buf<(u32, &Within)> = Buf::new();
+    for (k, w) in &cx.feet.within { if k.0 == h.0 { all.push((k.1, w)) } };
+    all.sort_by(|a, b| a.0 < b.0);
+    for (k, Within { params, closure }) in &all {
+        if params.is_empty() && closure.is_none() { continue };
+        out.extend_from_slice(WITHIN);
+        append_fmt(out, f"{*k}");
+        match closure {
+            Some((d, each)) => {
+                append_fmt(out, f" {if *each { "each" } else { "all" }} ");
+                out.extend_from_slice(cx.names.text(cx.prog.data(*d).name))
+            },
+            None => out.extend_from_str(" none -"),
+        };
+        for p in params { append_fmt(out, f" {p}") };
+        out.push(b'\n')
+    }
+}
+
+// Files what `lines` have of that, of `h`.
+pub fn files_within(cx: &mut Cx, h: HandlerId, lines: &[u8]) with Alloc, Panic {
+    for l in lines.lines() {
+        let l = l.strip_prefix(WITHIN) ?? continue;
+        let of: Buf<&[u8]> = l.split_str(b" ").collect();
+        let [k, how, d, ps @ ..] = &of[..] else { continue };
+        let d = cx.names.of(*d);
+        let closure = match cx.item(d) {
+            Some(Item::Data(d)) => Some((d, *how == b"each")),
+            // None here has a value of it.
+            _ => None,
+        };
+        let w = Within { params: ps.iter().filter_map(|p| number(*p)).collect(), closure };
+        cx.feet.clause_learns(h, number(*k) ?? continue, w);
+    }
+}
+
+pub fn number(b: &[u8]) -> Option<u32> with Panic {
+    u32::try_from(wide(b)?)
+}
+
+pub fn wide(b: &[u8]) -> Option<u64> with Panic {
+    if b.is_empty() { return None };
+    let n = 0u64;
+    for &c in b {
+        if !(c is b'0'..=b'9') { return None };
+        n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?
+    };
+    Some(n)
 }
 
 // Reads what the entry of `f` says that it writes, if it has one.

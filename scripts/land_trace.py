@@ -68,6 +68,8 @@ def run(out, names):
     config = tomllib.loads((ROOT / ".cargo/config.toml").read_text()).get("env", {})
     given = {k: v if isinstance(v, str) else v["value"] for k, v in config.items()}
     failed = 0
+    # `git diff`, which tests/native.rs runs, opens each file younger than the index.
+    subprocess.run(["git", "-C", ROOT, "update-index", "-q", "--refresh", "--force-write-index"])
     for name in names or sorted(found):
         env = {k: v for k, v in os.environ.items() if not k.startswith("WEIR_")} | given
         env |= {"CARGO_MANIFEST_DIR": str(ROOT), "XDG_CACHE_HOME": str(ROOT / "target/test-cache")}
@@ -113,7 +115,7 @@ def check(out):
             if not p or p.endswith("/"):
                 continue
             if not land_reads.reads_it(f.name, p, compiled):
-                row = land_reads.row_of(p, land_reads.UNREAD) or land_reads.row_of(p, land_reads.READS)
+                row = land_reads.row_of(p, land_reads.UNREAD) or land_reads.row_of(p, land_reads.READS) or p
                 bad.setdefault((f.name, row), []).append(p)
     for (suite, row), files in sorted(bad.items()):
         print(f"land_trace: `{suite}` opens {len(files)} of {row} ({files[0]}); list it there in READS, or no more in UNREAD", file=sys.stderr)

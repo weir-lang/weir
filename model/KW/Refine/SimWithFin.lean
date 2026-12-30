@@ -436,7 +436,8 @@ theorem fin_site {p : Program} {C : W2.Cert} {m : Nat} {t : St} {h : HandlerDecl
   split
   · exact qs_bind' (by fr_tac) (fun _ => by fr_tac) (qs_errBlamed hm0)
   next hmd =>
-  rw [Check.finRelease_free (hp ▸ usesMut_false hg.frag hg.decl), pure_bind]
+  rw [Check.finRelease_free (hp ▸ usesMut_false hg.frag hg.decl), pure_bind,
+    Check.noteWithin_free (hp ▸ usesMut_false hg.frag hg.decl), pure_bind]
   refine fin_qs_getFlow_bind ?_
   split
   · -- `self`'s field locals: read, an error where one is owed (none here: quiet)

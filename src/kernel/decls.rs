@@ -265,7 +265,10 @@ impl<'p> W<'p> {
                 self.reject(format_args!("a repeated or built-in item name `{n}`"), span)?;
             }
         }
-        for e in user_enums().filter(|e| self.recursive_enum(&e.name)) {
+        let recursive: Vec<&EnumDecl> = (user_enums())
+            .filter(|e| self.recursive_enum(&e.name))
+            .collect();
+        for e in recursive {
             self.enter(Some(e.span));
             self.reject("recursive `enum`", e.span)?;
         }

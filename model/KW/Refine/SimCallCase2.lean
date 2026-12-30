@@ -507,7 +507,8 @@ def perfHere (ci : CapInfo) (op : String) (kind : Kind) : Eff :=
                       diverge := dv, whyDiv := if dv then ci.cause (.attr .terminates) else [],
                       sched := ed.s || ci.sig.sched, whySched := ci.entrySched ed.s,
                       enters := Check.uniq ci.entered,
-                      suspOn := if ed.s then Check.uniq ci.entered else [] }
+                      suspOn := if ed.s then Check.uniq ci.entered else [],
+                      pauses := if ed.s then [(ci.uid, op)] else [] }
   if ed.a then ci.escapeInto (some [op]) here else here
 
 theorem perfHere_lvl {ci : CapInfo} {op : String} {k : Kind} (hed : (Check.kindEdges k).a = true) :
@@ -850,18 +851,24 @@ theorem call_capArgSat {p : Program} {C : W2.Cert} {s : St} {Γ : W2.Ctx} {cm : 
   · rw [hsig, List.all_eq_true]
     rintro ⟨c, b⟩ hcb'
     obtain ⟨j, h1, h2, rfl, rfl⟩ := call_zip_idx hcb'
-    obtain ⟨sg, hΓ, hsat⟩ := core j h1 (by simpa using h2)
+    have h2' : j < smk.bounds.length := by simpa [pauseB_length] using h2
+    obtain ⟨sg, hΓ, hsat⟩ := core j h1 h2'
+    have hbj : (pauseB smk)[j] = sigPause (toSig smk.bounds[j].sig) (pauseOf smk j) := by
+      simp [pauseB]
     rcases capSig_cases hΓ with he | ⟨i, he, rfl⟩ <;>
-      simp only [W2.capArgSat, he, List.getElem_map] <;> exact hsat
+      simp only [W2.capArgSat, he, hbj] <;>
+      exact sat_sub hsat rfl fun x hx => (mem_sigPause.mp hx).1
   · rw [hcalls, List.all_eq_true]
     rintro ⟨c, b⟩ hcb'
     obtain ⟨j, h1, h2, rfl, rfl⟩ := call_zip_idx hcb'
     have h2' : j < smk.bounds.length := by simpa [narrowB_length] using h2
     obtain ⟨sg, hΓ, hsat⟩ := core j h1 h2'
-    have hbj : (narrowB smk)[j] = sigDrop (toSig smk.bounds[j].sig) (keepOf smk j) := by
+    have hbj : (narrowB smk)[j] =
+        sigDrop (sigPause (toSig smk.bounds[j].sig) (pauseOf smk j)) (keepOf smk j) := by
       simp [narrowB]
     rcases capSig_cases hΓ with he | ⟨i, he, rfl⟩ <;>
-      simp only [W2.capArgSat, he, hbj] <;> exact sat_drop _ hsat
+      simp only [W2.capArgSat, he, hbj] <;>
+      exact sat_drop _ (sat_sub hsat rfl fun x hx => (mem_sigPause.mp hx).1)
 
 /-- A call's abort point through a capability is by some op (`abOn`'s witnesses). -/
 theorem call_abOps_ne {s b : W2.Sig} (h : s.abOn b = true) : s.abOps b ≠ [] := by

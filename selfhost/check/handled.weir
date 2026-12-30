@@ -12,6 +12,7 @@ use std::set::{HashSet};
 use std::string::{String, append_fmt, joined};
 use ast::{CapArg, Expr, GroundAtom, HandlerDecl, Kind, suspends};
 use ast;
+use check::heads::{Found};
 use check::answer::{Assumed, assumed};
 use check::backings::{Backs};
 use check::beside::{Besides};
@@ -54,11 +55,15 @@ pub struct Told {
     pub backs: &Backs,
     pub prints: &Prints,
     pub besides: &Besides,
+    // By handler, what its `finally` frees.
+    pub frees: &Buf<(HandlerId, By)>,
     pub reads: &Buf<(Name, Region)>,
     pub puts: &HashSet<(Name, Put)>,
     pub ended: &HashSet<ParamId>,
     // The capability parameters that each unit's cleanup may wait on.
     pub cleans: &Buf<Buf<u32>>,
+    // What those that run each see it do.
+    pub found: &Found,
     pub tasks: &Tasks,
     // Where an abort breaks a rule.
     pub broken: &Buf<Broken>,
@@ -565,12 +570,14 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
                 out.waits_on(i + 1, &Why::sure())
             }
         };
-        if let Did::Call(_, caps) | Did::Unboxes(caps, _) | Did::Canon(_, caps) = a.did {
-            for &b in supplies_of(cx, caps) {
-                let By::Param(i) = b else { continue };
-                if f.waits(cx, v, b) { out.waits_on(i + 1, &Why::sure()) }
-            }
+        let waits: Buf<By> = match a.did {
+            Did::Call(_, _) => f.lets_out(cx, v, a),
+            Did::Unboxes(caps, _) | Did::Canon(_, caps) => {
+                supplies_of(cx, caps).iter().copied().filter(|b| f.waits(cx, v, *b)).collect()
+            },
+            _ => Buf::new(),
         };
+        for &b in &waits { if let By::Param(i) = b { out.waits_on(i + 1, &Why::sure()) } };
         if !(a.did is Did::Install(_, _, _)) {
             for &m in &f.atoms_of(cx, a, Some(&none)) {
                 once(&mut out.atoms, String::from_fmt(f"{atom(cx, m)} of outer"))

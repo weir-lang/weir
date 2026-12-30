@@ -2,6 +2,7 @@
 // then each declaration's, kind by kind, then each unit's by where its code is. The checker goes over
 // a unit in several passes, so what it finds first there is not what comes first in the program.
 use std::buf::{Buf};
+use std::bytes::{contains};
 use std::cmp::{DeriveEq, DeriveHash, DeriveOrd, Eq, Hash, Ord};
 use std::map::{HashMap};
 use ast::{HandlerDecl, Item, Program};
@@ -194,15 +195,28 @@ fn rank(r: Rule, late: Bool) -> usize {
     RANKS.iter().position(|&(q, l)| q == r && l == late) ?? RANKS.len()
 }
 
-// The item that `at` is in: the last named before it.
+// The item that `at` is in: the last of those named from the declaration around it on, what the
+// elaborator made there among them. What it made of an earlier one of the file may stand after all that.
 fn item_at(p: &Program, at: Place) -> Option<usize> with Panic {
-    let last: Option<usize> = None;
-    for i in &p.items, k in 0.. {
-        if let Some(l) = p.places.get(line(i)) && l.file == at.file && l.lo <= at.lo {
-            last = Some(k)
-        }
+    let before = |i: &Item| {
+        p.places.get(line(i)).filter(|l| l.file == at.file && l.lo <= at.lo).map(|l| l.lo)
     };
-    last
+    let from = 0u32;
+    for i in &p.items { if let Some(l) = before(i) && from < l && !is_made(i) { from = l } };
+    p.items.iter().rposition(|i| before(i).is_some_and(|l| from <= l))
+}
+
+// Whether the elaborator made `i` of a closure, or for a row where it is used.
+fn is_made(i: &Item) -> Bool {
+    let name = match i {
+        Item::Fn(d) => &d.name,
+        Item::Struct(d) => &d.name,
+        Item::Effect(d) => &d.name,
+        Item::Handler(d) => &d.name,
+        Item::Canon(d) => &d.handler,
+        _ => return false,
+    };
+    contains(name.as_bytes(), b"Clo__") || contains(name.as_bytes(), b"__row_")
 }
 
 // The unit whose code is at `at`. A `canon` declaration is judged with the handler it names.

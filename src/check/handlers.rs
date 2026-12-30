@@ -548,6 +548,8 @@ struct FinallyCheck {
     stores: BTreeMap<String, BTreeSet<String>>,
     /// What its destroyers' pools hold of the handler's capabilities (`Ctx::destroy_pools`).
     pools: BTreeMap<String, BTreeSet<String>>,
+    /// Whether it may store in what one field brings a borrow of what the fields bring.
+    within: bool,
 }
 
 /// What checking every clause of a handler tells (`Checker::check_clauses`).
@@ -568,6 +570,8 @@ struct ClausesCheck {
     /// The type parameters a value they destroy may hold (the summary's `destroys`, which
     /// R-Canon clause 11 reads).
     destroys: BTreeSet<String>,
+    /// The ops whose clauses may store within a parameter, with it (the summary's `within`).
+    within: BTreeSet<Option<(String, usize)>>,
     /// The regions they write values of each type parameter into as raw storage (the
     /// summary's `stores`, which R-Canon clause 11 reads).
     stores: BTreeMap<String, BTreeSet<String>>,
@@ -970,6 +974,10 @@ impl<'p> Checker<'p> {
         if !ok {
             return none();
         }
+        if !self.idx.is_canon_bound(handler) {
+            let at: Vec<Ty> = targs.iter().map(|(t, _)| t.clone()).collect();
+            self.lent_in_result(h, &at, span);
+        }
         // R-FrameAlloc clauses 6 and 8: the frames the handler's clauses nest are chunks of its
         // first Δ_inst `Alloc`, taken where no A edge is charged.
         let frames = self.idx.handler_frames(h).taken();
@@ -1049,13 +1057,20 @@ impl<'p> Checker<'p> {
             settle: false,
             perform: None,
             apart: &[],
+            lockless: false,
         };
         let footed = (&fpts[..], &[][..], &[][..]);
         let types = (ArgTypes::Deferred, seed);
         // An argument for a field of type `Group` may be one (R-Held clause 11).
         let groups = (h.fields.iter().zip(args)).filter(|(p, _)| p.ty == Ty::Group);
         self.group_spots.extend(groups.map(|(_, a)| a.id));
-        let ctor_args = self.check_args_footed(ctx, flow, footed, types, args, span, &what, &nodes);
+        let mut ctor_args =
+            self.check_args_footed(ctx, flow, footed, types, args, span, &what, &nodes);
+        if h.foreign.is_none() {
+            let of_its_own = iface.within.contains(&None);
+            let from = |i| (0..args.len()).filter(|&j| j != i || of_its_own).collect();
+            ctor_args.gains = (0..args.len()).map(|i| (i, from(i))).collect();
+        }
         // Its clauses may store what the fields borrow at a Δ_inst capability's holder
         // positions.
         self.cross_args(ctx, flow, &ctor_args, &inst, span);
@@ -1811,6 +1826,8 @@ impl<'p> Checker<'p> {
             // Callbacks the body calls are crossed by the same cleanup: they must not abort.
             ctx.restrict_callbacks(&beff.calls, NO_ABORT);
         }
+        self.record_way(fin.takes.iter(), span, &eff::Taking::Finally(handler));
+        self.record_way(esc.takes.iter(), span, &eff::Taking::Clause(handler));
         eff.join_here(fin);
         eff.join(exit_eff);
         // A callback parameter a clause runs is no parameter of this code: its closure is a
@@ -2268,6 +2285,7 @@ impl<'p> Checker<'p> {
                 summary.destroys.extend(fin.destroys);
                 merge_stores(&mut summary.stores, fin.stores);
                 meet_pools(&mut summary.destroy_pools, fin.pools);
+                summary.within.extend(fin.within.then_some(None));
             }
             None => {
                 let handler = &h.name;
@@ -2297,10 +2315,12 @@ impl<'p> Checker<'p> {
             resumed,
             state,
             destroys,
+            within,
             stores,
             pools,
         } = self.check_clauses(&ctx, h, &cls, &with_ty, &clause_resume, &effs);
         summary.destroys.extend(destroys);
+        summary.within.extend(within);
         merge_stores(&mut summary.stores, stores);
         meet_pools(&mut summary.destroy_pools, pools);
         facts.own = effs;
@@ -2810,6 +2830,7 @@ impl<'p> Checker<'p> {
             .collect();
         let who = format!("the `finally` of `{}`", h.name);
         self.leave_self(&inner, &exits, &who, &cls.fields);
+        let within = inner.stores_within_self(&exits);
         let block_value = match &fb.tail {
             Some(t) => Point::At(t.id),
             None => Point::End(fb.id),
@@ -2880,6 +2901,7 @@ impl<'p> Checker<'p> {
                 .collect(),
             stores: inner.stored_tparams,
             pools: inner.destroy_pools.into_inner(),
+            within,
         }
     }
 
@@ -2901,6 +2923,7 @@ impl<'p> Checker<'p> {
             resumed: None,
             state: StateMarks::default(),
             destroys: BTreeSet::new(),
+            within: BTreeSet::new(),
             stores: BTreeMap::new(),
             pools: BTreeMap::new(),
         };
@@ -2926,6 +2949,8 @@ impl<'p> Checker<'p> {
             out.esc.join(c.eff);
             out.state.join(&c.state);
             out.destroys.extend(c.destroys);
+            let of = |i| (cl.op.clone(), i);
+            (out.within).extend(c.within.into_iter().map(|i| i.map(of)));
             merge_stores(&mut out.stores, c.stores);
             meet_pools(&mut out.pools, c.pools);
         }
@@ -3267,6 +3292,28 @@ impl<'p> Checker<'p> {
             }
         }
         (targets.iter()).any(|t| places.iter().any(|p| same_shape(t, p)))
+    }
+
+    /// The types that the borrows `ty` writes point at, only the `&mut`s where `muts`, into
+    /// `out`; what a type parameter of it stands for is not written.
+    pub(super) fn written_borrows(
+        &self,
+        ty: &Ty,
+        muts: bool,
+        out: &mut Vec<Ty>,
+        seen: &mut BTreeSet<String>,
+    ) {
+        match ty {
+            Ty::Borrow(m, t, _) => {
+                if !muts || *m == Mutability::Mut {
+                    out.push((**t).clone());
+                    self.written_borrows(t, muts, out, seen);
+                }
+            }
+            Ty::Named(..) => (self.named_parts(ty, seen).iter())
+                .for_each(|t| self.written_borrows(t, muts, out, seen)),
+            _ => (ty.children()).for_each(|t| self.written_borrows(t, muts, out, seen)),
+        }
     }
 
     /// The types the borrows a value of `ty` may hold point at, into `out`; `false` when one
@@ -4073,11 +4120,26 @@ impl<'p> Checker<'p> {
         // shared borrows only, the frame's storage and the stand-ins below the referent
         // (R-HandOut clause 7): the loans the perform site's argument holds freeze it while the
         // result lives (W-Type clause 15).
+        // It may borrow into the shape of what a value parameter (`x: T` at `T = &B`) borrows,
+        // where nothing that reaches is written through a borrow: the perform site gives its
+        // result all that the argument holds, whose loans freeze it (R-HandOut clause 9).
+        let unlent = self.unlent_params(&h.effect, &op.name);
+        let lent_whole = |i: usize| unlent.as_ref().is_some_and(|b| b.get(i) == Some(&false));
         let lends_from: BTreeSet<usize> = match (op.ret.declared_origins(), to_with) {
             (Some(declared), false) => (declared.iter())
                 .filter_map(|p| clause_param_refs.get(p.path.first()?).copied())
                 .collect(),
-            (None, false) if shared_held => [frame].into_iter().chain(held_in_frame).collect(),
+            (None, false) => (received.iter().enumerate())
+                .filter(|&(i, (id, ..))| {
+                    lent_whole(i) && !self.has_mut_borrow(inner.locals[*id].ty())
+                })
+                .flat_map(|(_, (_, r, _))| r.nodes.clone().chain(r.behind.iter().copied()))
+                .chain(
+                    (shared_held.then_some(frame).into_iter())
+                        .chain(held_in_frame)
+                        .filter(|_| shared_held),
+                )
+                .collect(),
             _ => BTreeSet::new(),
         };
         // An op result's declared origins, at each exit; the shapes of what they refuse are told
@@ -4131,7 +4193,7 @@ impl<'p> Checker<'p> {
             ty = Ty::Error;
         }
         let fields = (&cls.fields[..], h.name.as_str());
-        let mut out = self.clause_escape(
+        let (mut out, within) = self.clause_escape(
             &inner,
             &iflow,
             (cl, op, fields),
@@ -4142,16 +4204,16 @@ impl<'p> Checker<'p> {
         if parametric {
             out.result.state = false;
             out.result.frame = false;
-        } else if let Some(borrows) = self.unlent_params(&h.effect, &op.name) {
+        } else if unlent.is_some() {
             // R-HandOut clause 7: what a value parameter (`x: T`) borrows the perform site gets
             // back as that argument's, and, where the one borrow-carrying parameter holds what it
             // holds through shared borrows only (`shared_held`), what its referent holds, the
             // frame, as what that argument's referent holds; a declared borrow's referent itself
             // is refused. A value read through the referent holds what it holds (`read_origins`);
             // one borrowed of it, the referent.
-            let values: BTreeSet<usize> = (op.params.iter().zip(&borrows))
-                .filter(|&(_, &b)| !b)
-                .filter_map(|(p, _)| clause_param_refs.get(&p.name).copied())
+            let values: BTreeSet<usize> = (op.params.iter().enumerate())
+                .filter(|&(i, _)| lent_whole(i))
+                .filter_map(|(_, p)| clause_param_refs.get(&p.name).copied())
                 .collect();
             let mut seen = BTreeSet::new();
             let mut work: Vec<usize> = origins.iter().copied().collect();
@@ -4160,7 +4222,12 @@ impl<'p> Checker<'p> {
                     work.extend(iflow.origins(o).iter().copied());
                 }
             }
-            let held = |x: usize| shared_held && x == frame;
+            // A borrow of what a value parameter borrows (`&x.id`) carries all that lies there,
+            // the frame its referent depends on among it. What is read out of a declared
+            // borrow's referent beside a value parameter carries that referent (`contents_read`).
+            let through_value = (seen.intersection(&values))
+                .any(|&v| iflow.reach(iflow.origins(v)).contains(&frame));
+            let held = |x: usize| (shared_held || through_value) && x == frame;
             out.result.frame =
                 (seen.iter()).any(|&x| !values.contains(&x) && !held(x) && inner.is_frame(x));
         }
@@ -4279,21 +4346,26 @@ impl<'p> Checker<'p> {
         let allowed = cl.kind.edges();
         if !esc.subset(allowed) {
             let extra = esc.minus(allowed);
-            // The kind is the op's declaration, the library's choice: say which one admits it.
-            let fix = match cl.kind {
-                Kind::Tail if extra.a && !extra.s => format!(
-                    " (an op declared without a kind is `tail`; to let its clauses abort, declare `{}` `fallible` in `{}`)",
-                    cl.op, h.effect
-                ),
-                _ => String::new(),
+            let who = format!("`{}` clause `{}`", cl.kind, cl.op);
+            // What a body it resumes takes is no op's of its own, and each edge that body's to drop.
+            let faults = match eff.breach(extra) {
+                Some(x) if x.op.is_none() => eff.beyond(Edges::ALL.minus(extra)),
+                x => x.into_iter().collect(),
             };
-            self.err_blamed(
-                Rule::Conform,
-                eff.edge_site(extra).unwrap_or(cl.span),
-                format!("edges {extra} escape `{}` clause `{}`{fix}", cl.kind, cl.op),
-                Vec::new(),
-                vec![eff.edges_why(extra)],
-            );
+            for x in faults {
+                let at = x.at.unwrap_or(cl.span);
+                // The kind is the op's declaration, the library's choice: say which one admits it.
+                let fix = match cl.kind {
+                    Kind::Tail if x.verb == "abort" => format!(
+                        " (an op declared without a kind is `tail`; to let its clauses abort, declare `{}` `fallible` in `{}`)",
+                        cl.op, h.effect
+                    ),
+                    _ => String::new(),
+                };
+                let msg = format!("{}{fix}", x.against(&who));
+                let notes = self.way(&x, Some(at)).into_iter().collect();
+                self.err_blamed(Rule::Conform, at, msg, notes, vec![x.why]);
+            }
         }
         // What the clause holds across its calls of callback arguments: the perform site
         // knows neither the frame's portability nor another callback's captures.
@@ -4331,6 +4403,7 @@ impl<'p> Checker<'p> {
             pins_args,
             aborts_args,
             puts,
+            within,
             // A raw store hands the value to storage that destroys it (R-Canon clause 11).
             destroys: (inner.destroyed_tparams.into_iter())
                 .chain(inner.stored_tparams.keys().cloned())
@@ -4359,7 +4432,7 @@ impl<'p> Checker<'p> {
     /// fields borrow, never the clause's locals or the handler's state, and what it stores behind
     /// the fields of handler `fields.1`, `fields.0`, is judged as behind a parameter
     /// (`leave_self`). Its value is a hand-out, judged where it leaves (`handed_value`); this
-    /// returns what it borrows of the handler.
+    /// returns what it borrows of the handler, and the parameters it may store within.
     fn clause_escape(
         &mut self,
         ctx: &Ctx,
@@ -4368,7 +4441,7 @@ impl<'p> Checker<'p> {
         received: &[(usize, entry::Received, Span)],
         result: &BTreeSet<usize>,
         handed: Handed,
-    ) -> ClauseOut {
+    ) -> (ClauseOut, BTreeSet<Option<usize>>) {
         let reached = flow.reach(result);
         let out_result = ctx.borrowed_of(&reached);
         let mut stores = OpResult::default();
@@ -4426,11 +4499,17 @@ impl<'p> Checker<'p> {
                 }
             }
         }
-        ClauseOut {
+        let within = (received.iter().enumerate())
+            .filter(|(_, (x, r, _))| ctx.stores_within(&exits, *x, &r.nodes.clone().collect()))
+            .map(|(i, _)| Some(i))
+            .chain(ctx.stores_within_self(&exits).then_some(None))
+            .collect();
+        let out = ClauseOut {
             result: out_result,
             stores,
             handed,
-        }
+        };
+        (out, within)
     }
 
     /// R-Escape at the end of `with c = H(..)` (`end`), whose value has type `ty` and holds

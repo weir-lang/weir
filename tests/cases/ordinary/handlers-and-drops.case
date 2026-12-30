@@ -1,0 +1,66 @@
+# An ordinary program is accepted: handlers over borrowed state, structs whose `drop` writes.
+# Each runs clean under the monitors; one that is refused is a fault of the checker's, not of the case.
+-- file drop-callee2.weir
+struct Gi { n: &mut Int, by: &Int }
+struct Gd { g: Gi } drop { leave(&mut self.g) }
+fn leave(g: &mut Gi) { *g.n = *g.n -% *g.by }
+fn main() -> Int { let n = 0; let by = 2; { let _g = Gd { g: Gi { n: &mut n, by: &by } }; () }; n +% by }
+-- run weir run drop-callee2.weir
+-- out
+outcome: value 0
+trace: 
+-- file drop-guard.weir
+struct Gd { n: &mut Int, by: &Int } drop { *self.n = *self.n -% *self.by }
+fn enter(g: &mut Gd) { *g.n = *g.n +% 5 }
+fn main() -> Int { let n = 0; let by = 2; { let g = Gd { n: &mut n, by: &by }; enter(&mut g) }; n +% by }
+-- run weir run drop-guard.weir
+-- out
+outcome: value 5
+trace: 
+-- file handler-callee.weir
+use std::buf::{Buf};
+struct Lg { out: &mut Buf<Int>, lvl: &Int }
+effect Log { fn say(x: Int); }
+fn put(l: &mut Lg, x: Int) with Alloc { if x > *l.lvl { l.out.push(x) } }
+handler Hl(mut l: Lg) for Log with Alloc { fn say(x) { put(&mut self.l, x) } }
+fn work() with Log { say(1); say(7) }
+fn main() -> usize with Alloc { let b = Buf::new(); let v = 3; with Hl(Lg { out: &mut b, lvl: &v }) { work() }; b.len() }
+-- run weir run handler-callee.weir
+-- out
+outcome: value 1
+trace: 
+-- file handler-state.weir
+use std::buf::{Buf};
+struct Lg { out: &mut Buf<Int>, lvl: &Int }
+effect Log { fn say(x: Int); }
+handler Hl(mut l: Lg) for Log with Alloc { fn say(x) { if x > *self.l.lvl { self.l.out.push(x) } } }
+fn work() with Log { say(1); say(7) }
+fn main() -> usize with Alloc { let b = Buf::new(); let v = 3; with Hl(Lg { out: &mut b, lvl: &v }) { work() }; b.len() }
+-- run weir run handler-state.weir
+-- out
+outcome: value 1
+trace: 
+-- err
+«...»
+-- file nested.weir
+struct In1 { a: &mut Int, b: &Int }
+struct Out1 { i: In1, c: &mut Int }
+fn f1(i: &mut In1) { *i.a = *i.a +% *i.b }
+fn f2(o: &mut Out1) { f1(&mut o.i); *o.c = *o.c +% *o.i.a }
+fn f3(o: Out1) { f2(&mut o); f2(&mut o) }
+fn main() -> Int { let a = 1; let b = 2; let c = 0; f3(Out1 { i: In1 { a: &mut a, b: &b }, c: &mut c }); a +% b +% c }
+-- run weir run nested.weir
+-- out
+outcome: value 15
+trace: 
+-- file handler-ctx.weir
+use std::buf::{Buf};
+use std::string::{println};
+effect Emit { fn emit(n: Int); }
+handler To(out: &mut Buf<Int>, tag: &Int) for Emit with Alloc { fn emit(n) { self.out.push(n +% *self.tag) } }
+fn main() with Alloc, Panic, Stdout { let o = Buf::new(); let t = 3; { with To(&mut o, &t); emit(1); emit(2) }; println(f"{o[1]}") }
+-- run weir run handler-ctx.weir
+-- out
+5
+outcome: value ()
+trace: 

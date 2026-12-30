@@ -501,20 +501,7 @@ fn standing(s: Read, small: Bool, ordered: Bool) -> Option<Buf<Value>> with Allo
 
 // Argument `i` of a built-in, where it is what the built-in receives.
 fn operand(cx: &mut Cx, args: &[Expr], i: usize) -> Read with Alloc, Panic {
-    if i < settled(cx, args) && writes_after(cx, args, i) {
-        Read::Within(Bounds::none())
-    } else {
-        read(cx, &args[i])
-    }
-}
-
-fn writes_after(cx: &mut Cx, args: &[Expr], i: usize) -> Bool with Alloc, Panic {
-    let e = bare(&args[i]);
-    !(e is Expr::Int(_) | Expr::IntLit(_, _) | Expr::Const(_))
-        && {
-            for a in &args[i..] { if writes(cx, a) { return true } };
-            false
-        }
+    if i < settled(cx, args) { Read::Within(Bounds::none()) } else { read(cx, &args[i]) }
 }
 
 // Judges a proved form of result type `t`, its operands of types `got` (R-OverflowFact clause 13).
@@ -901,10 +888,7 @@ fn names(v: Value, x: Term) -> Bool {
 // The place `p` was assigned `v`.
 pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
     let to = aim::aims(cx, v);
-    let Some(at) = place(cx, p) else {
-        stores(cx, v);
-        return aim::puts(cx, p, &to)
-    };
+    let Some(at) = place(cx, p) else { return stores(cx, v) };
     let l = at.root;
     let w = wrote(&at);
     cx.here.terms.wrote.push(w);
@@ -916,18 +900,11 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
             Pays(_) => Taken::Plain,
             v => v,
         };
-        // The new length may be told by the old one, which the store shifts, but by nothing else that
-        // the store changes: that would speak of the new value.
+        // The new length may be told by the old one, which the store shifts.
         let own = None;
         if let Long(Exactly(n)) = &v {
             let n = *n;
-            if let (Exactly(Of(x, _)), Of(t, _)) = (extent_of(cx, l), n) {
-                if x == t {
-                    own = Some(t)
-                } else if aim::changes(cx, &at, t) {
-                    v = Taken::Long(Read::Within(Bounds::none()))
-                }
-            }
+            if let (Exactly(Of(x, _)), Of(t, _)) = (extent_of(cx, l), n) && x == t { own = Some(t) }
         };
         if !(v is Integer(_) | Picked(_, _, _)) { written(cx, &at, own) };
         aim::lands(cx, &at, None);
@@ -936,7 +913,6 @@ pub fn assigns(cx: &mut Cx, p: &Expr, v: &Expr) with Alloc, Panic {
         return
     };
     stores(cx, v);
-    aim::gains(cx, &at, &to);
     let got = read(cx, v);
     let to = if bare(p) is Expr::Field(_, _) { read(cx, p) } else { Read::Unknown };
     let Exactly(Of(x, _)) = to else {
@@ -1121,12 +1097,6 @@ fn holds_lock(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     positions(cx, t).list.iter().any(|p| p.kind is Lock && cx.has_mut(p.ty))
 }
 
-// Code was given the value `a`, of type `t`, which writes by each `&mut` in it as it likes: of one that is
-// an `&mut`, what it writes is told.
-fn hands_value(cx: &mut Cx, a: &Expr, t: TyId) with Alloc, Panic {
-    if !(cx.ty(t) is Ty::Borrow(_, _)) && cx.has_mut(t) { aim::hands(cx, a) }
-}
-
 // Code that was not followed wrote behind a handle: a closure around it does so where it runs.
 fn unseen(cx: &mut Cx) with Alloc, Panic {
     notes(cx, Wrote::Behind(None))
@@ -1259,10 +1229,7 @@ pub fn calls(cx: &mut Cx, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
     };
     for &t in ts { brings(cx, t) };
     let unknown = false;
-    for a in args, &t in ts {
-        unknown |= is_unknown(cx, a, t);
-        hands_value(cx, a, t)
-    };
+    for a in args, &t in ts { unknown |= is_unknown(cx, a, t) };
     if unknown { hidden(cx) };
     codes_run(cx, args)
 }
@@ -1295,7 +1262,7 @@ fn codes_run(cx: &mut Cx, args: &[Expr]) with Alloc, Panic {
 // A lock's callback, a literal, is judged next, which runs as it is made: its parameter leads to the mutex
 // that `m` borrows. Answers what the callback of a lock around it wrote so far.
 pub fn enters_lock(cx: &mut Cx, m: &Expr) -> Option<Buf<(Spot, Option<Name>)>> with Alloc, Panic {
-    let to = aim::payload(cx, m);
+    let to = aim::within(cx, m);
     cx.here.terms.payload = Some(to);
     replace(&mut cx.here.terms.struck, None)
 }
@@ -1330,7 +1297,7 @@ pub fn locks(
 
 // `&mut p` was taken: a closure or a `par` around it lends `p` where it is made (clause 11).
 pub fn touches(cx: &mut Cx, p: &Expr) with Alloc, Panic {
-    let Some(at) = place(cx, p) else { return aim::opens(cx, p) };
+    let Some(at) = place(cx, p) else { return };
     let w = wrote(&at);
     cx.here.terms.wrote.push(w)
 }
@@ -1462,10 +1429,7 @@ fn leaves(cx: &mut Cx, m: Made) -> usize with Alloc, Panic {
     let Made { truths, wrote, locals, literals } = m;
     cx.here.terms.literals.truncate(literals);
     // What it stores in `self` it may store from here on.
-    let body = replace(&mut cx.here.flow.truths, truths);
-    cx.here.flow.truths.stored(&body);
-    // A lock's callback ran.
-    if cx.here.terms.struck.is_some() { cx.here.flow.truths.gained(&body, locals) };
+    cx.here.flow.truths = truths;
     for i in wrote..cx.here.terms.wrote.len() {
         if let Wrote::Under(l, _) = cx.here.terms.wrote[i] && usize::from(l.0) < locals {
             unsettles(cx, l)
@@ -1497,7 +1461,6 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
         // Only the callee's own code sees one it declares at its type parameters alone.
         if !hands::is_opaque(cx, p, &seen) {
             unknown |= is_unknown(cx, a, t);
-            hands_value(cx, a, t);
             // What it is handed at a type parameter, that code writes by.
             let is_mut = cx.ty(t) is Ty::Borrow(Mutability::Mut, _);
             if is_mut && cx.ty(p) is Ty::Param(_) && let Some(at) = lent(cx, a, None) {
@@ -1523,7 +1486,7 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
 
 // A `match` takes an `&mut` of the place `p`, which its arms may write by what they bind.
 pub fn opens(cx: &mut Cx, p: &Expr) with Alloc, Panic {
-    if let Some(at) = place(cx, p) { ran_on(cx, &at) } else { aim::opens(cx, p) }
+    if let Some(at) = place(cx, p) { ran_on(cx, &at) }
 }
 
 // Code that was lent `p` wrote it.

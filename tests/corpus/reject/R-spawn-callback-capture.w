@@ -1,9 +1,8 @@
-// corpus.md §5.K.12 R-spawn-callback-capture ❌ R-Bound, R-Escape, R-Migrate (R-Spawn in the body before decision 120)
+// corpus.md §5.K.12 R-spawn-callback-capture ❌ R-Bound, R-Escape (R-Spawn in the body before decision 120)
 
-// As R-spawn-callback-arg with `t.spawn(|| -> Unit { g() })`: a task capturing a callback is no more portable than the callback, whose captures (`c: Rc[Int]`) are unknown in `run_child`, so `t`'s bound becomes `local` (R-Bound at the call supplying `Exec`). The task also captures `g`, which ends when `run_child` returns (R-Escape), and `main` holds `c` across a call that may move it (R-Migrate). Migration monitor.
-//~ ERROR R-Escape @32
-//~ ERROR R-Bound @33
-//~ ERROR R-Migrate @33
+// As R-spawn-callback-arg with `t.spawn(|| -> Unit { g() })`: a task capturing a callback is no more portable than the callback, whose captures (`c: Rc[Int]`) are unknown in `run_child`, so `t`'s bound becomes `local` (R-Bound at the call supplying `Exec`). The task also captures `g`, which ends when `run_child` returns (R-Escape). `run_child` pauses through nothing, so its call moves no frame of `main` (decision 17005). Migration monitor.
+//~ ERROR R-Escape @31
+//~ ERROR R-Bound @32
 //~ UNCHECKED violation migration
 // --- shared setup ---
 effect Tasks {

@@ -31,6 +31,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use table::{Span, put, rows};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 
 const NO_PART: Name = name::NONE;
 
@@ -57,6 +58,8 @@ pub enum Hold: forget copy {
 }
 
 impl Eq for Hold = DeriveEq;
+impl Tells for Hold = DeriveTells;
+impl Hears for Hold = DeriveHears;
 
 // What keeps a hold there, and what storage of that is held, for what is told of it.
 pub struct Whose: forget copy {
@@ -101,6 +104,8 @@ pub enum Keeper: forget copy {
     // One that is only released there.
     Freed(LocalId),
     Value(TyId),
+    // The value whose glue runs there.
+    Ended(TyId),
     // A capability that later code names, and one that it uses unnamed.
     Cap(By),
     Used(By),
@@ -166,8 +171,10 @@ pub enum Runs: forget copy {
     Op(By, Name, Span<(Hold, Whose)>),
     // The unit's callback parameter, given these.
     Callback(u32, Span<By>),
-    // A boxed closure, or, where not `.1`, one of the unit's called by its name.
-    Boxed(Span<By>, Bool),
+    // A boxed closure, given these.
+    Boxed(Span<By>),
+    // One of the unit's called by its name, given `.0`; its body pauses through `.1` of them.
+    Named(Span<By>, Span<By>),
     // Glue, by the act that ends the value.
     Glue(usize),
     // The `finally` of an instance, whose fields hold `.2`.
@@ -228,8 +235,8 @@ pub struct Point: forget copy {
     pub line: u32,
     // Whether it is in a closure's body, which runs where the closure is called.
     pub inner: Bool,
-    // The row from which on the first is there of the capabilities used at it that a `with` installs, or
-    // that a closure is given: what is suspended there is all the code in that.
+    // Past the row from which on the first is there of the capabilities used at it that a `with` installs,
+    // or that a closure is given: what is suspended there is all the code in that.
     pub since: usize,
     // The handlers of the unit's `with`s around it, the outermost first.
     pub withs: Span<By>,
@@ -271,6 +278,7 @@ impl Carry for Whose {
         let ty = self.ty.carried(by, of, to);
         let keeper = match self.by {
             Keeper::Value(t) => Keeper::Value(t.carried(by, of, to)),
+            Ended(t) => Keeper::Ended(t.carried(by, of, to)),
             None | Local(_) | Freed(_) | Cap(_) | Used(_) | Glue(_, _) | Frees(_, _) => self.by,
             Guard(_) | Finally(_) | Uses(_, _) | State | Task(_) => self.by,
         };
@@ -350,7 +358,11 @@ impl Moves {
         match r {
             Runs::Fn(f, s) => Runs::Fn(f, put(&mut self.by, rows(&from.by, s))),
             Runs::Op(b, n, s) => Runs::Op(b, n, put(&mut self.holds, rows(&from.holds, s))),
-            Runs::Boxed(s, own) => Runs::Boxed(put(&mut self.by, rows(&from.by, s)), own),
+            Runs::Boxed(s) => Runs::Boxed(put(&mut self.by, rows(&from.by, s))),
+            Runs::Named(s, t) => {
+                let s = put(&mut self.by, rows(&from.by, s));
+                Runs::Named(s, put(&mut self.by, rows(&from.by, t)))
+            },
             Runs::Finally(h, s, t) => {
                 let s = put(&mut self.by, rows(&from.by, s));
                 Runs::Finally(h, s, put(&mut self.holds, rows(&from.holds, t)))
@@ -436,6 +448,8 @@ struct Known {
     runs: Buf<(usize, usize, Span<ValId>)>,
     // The rows that may use each instance, in their order.
     named: Buf<Buf<usize>>,
+    // The locals that a row ends.
+    ended: BitSet<u32>,
 }
 
 // `rows`: that of each of `wants`, by which it is found.
@@ -552,6 +566,12 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
     };
     let nests = nesting(cx, f, &withs);
     let Uses { caps, .. } = uses;
+    let ended: BitSet<u32> = BitSet::new();
+    for r in &cx.here.trace.rows {
+        if let Act::Ends(l, _) = r.act && origin::is_local(l) {
+            ended.insert(l.0);
+        }
+    };
     let known = Known {
         lives,
         frees,
@@ -562,6 +582,7 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
         at: wants.iter().map(|w| w.row).collect(),
         runs: again(cx),
         named: named(cx, &caps),
+        ended,
         uses: caps,
     };
     let rows: Buf<(usize, usize)> = Buf::with_capacity(wants.len());
@@ -643,10 +664,16 @@ fn task_bodies(cx: &Cx) -> Buf<(usize, usize)> with Alloc, Panic {
     out
 }
 
-// The owners around the closure of rows `lo..hi` whose storage it writes by the handles it is given.
+// The owners around the closure of rows `lo..hi` whose storage it writes by the handles it is given, and those
+// that it has draw storage.
 fn handled(cx: &Cx, lo: usize, hi: usize) -> Buf<LocalId> with Alloc, Panic {
     let out: Buf<LocalId> = Buf::new();
+    let depth = 0u32;
+    for x in &cx.here.trace.ranges() { if x.0 <= lo && lo < x.1 { depth += 1 } };
     for r in &cx.here.trace.rows[lo..hi] {
+        if let Act::Draws(p, _) = r.act && origin::is_local(p.root) {
+            if cx.local_of(p.root).depth < depth && !out.contains(&p.root) { out.push(p.root) }
+        };
         let (Stores(p, _, _) | Writes(p)) = r.act else { continue };
         if !p.past || !origin::is_local(p.root) { continue };
         let at = cx.local_of(p.root);
@@ -757,7 +784,7 @@ fn enters_again(cx: &Cx, cap: CapId, from: usize, end: usize) -> Bool with Alloc
         }
     };
     let at = once ?? return false;
-    t.ranges().iter().any(|b| from < b.0 && b.0 <= at && at < b.1) || live::comes_back(cx, at)
+    t.ranges().iter().any(|b| from < b.0 && b.0 <= at && at < b.1)
 }
 
 fn again(cx: &Cx) -> Buf<(usize, usize, Span<ValId>)> with Alloc, Panic {
@@ -768,7 +795,7 @@ fn again(cx: &Cx) -> Buf<(usize, usize, Span<ValId>)> with Alloc, Panic {
         let c = t.calls[c];
         if !(c.what is Callee::Closure(_)) { continue };
         for i in usize::from(c.from)..k {
-            if t.rows[i].act is Act::Runs(None) {
+            if t.rows[i].act is Act::Runs(None, _) {
                 out.push((i, k, c.args));
                 break
             }
@@ -1171,14 +1198,22 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                     if let Some(p) = callback(cx, s, l) {
                         Runs::Callback(p, caps)
                     } else {
-                        Runs::Boxed(caps, true)
+                        Runs::Boxed(caps)
                     }
                 },
                 Closure(b) => {
                     lends(cx, s, c, usize::from(b), known, m);
                     // What it does by the capabilities it is given is this call's (R-Call clause 3).
                     if c.caps.len == 0 { return };
-                    Runs::Boxed(put(&mut m.by, &listed(cx, c.caps)), false)
+                    let caps = listed(cx, c.caps);
+                    let waits: Buf<By> = Buf::new();
+                    for x in &cx.here.trace.inner {
+                        if x.1 != usize::from(b) { continue };
+                        let By::Closure(k) = by_of(cx, x.0) else { continue };
+                        if !f.pauses_by(cx, cx.here.row, k) { continue };
+                        if let Some(&b) = caps[..].get(x.2) { waits.push(b) }
+                    };
+                    Runs::Named(put(&mut m.by, &caps), put(&mut m.by, &waits))
                 },
                 Built(_) | Lock => return,
             };
@@ -1215,7 +1250,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                             wrote = put(&mut m.wrote, &ls)
                         }
                     }
-                } else if code.is_some() && may_hold(cx, f, c.what) {
+                } else if code.is_some() {
                     enters = put(&mut m.by, &ran(cx, f, s, v, c, w.row, k, known).0)
                 };
                 // A callback says what it is given by its type, but for a borrow of an element, which
@@ -1225,7 +1260,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
                         && cx.ty(cx.here.trace.val(v).0) is Ty::Borrow(_, _)
                         && cx.here.trace.calls.iter().any(|c| c.out == v);
                 let held = if whole { value(cx, s, v) } else { lent(cx, s, v) };
-                if to is Taken::Runs && body.is_none() && may_hold(cx, f, c.what) {
+                if to is Taken::Runs && body.is_none() {
                     let entered: Buf<By> = Buf::new();
                     for &x in &made_from(cx, v, w.row) {
                         // What it is of its own the type of the whole says.
@@ -1346,6 +1381,16 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
     // Where the body of a closure called by name is there again, its own locals are there.
     for c in &cx.here.trace.copies { if c.0 <= w.row && w.row < c.1 { inside = inside.max(c.3) } };
     let held = state(cx, f, s, known, of, w.row, inside, own, m);
+    // The glue holds what it ends wherever it may move the task (R-Migrate clause 2); that of a counted
+    // handle, which has let go of it, what is behind it.
+    if let Runs::Glue(a) = runs && let Did::Ends(t, _) = f.act(a).did {
+        let t = if let Ty::Rc(_, _, u) = cx.ty(t) { u } else { t };
+        let ends = Holding::new();
+        ends.now.by = Keeper::Ended(t);
+        ends.now.made = cx.here.trace.rows[w.row].line;
+        typed(cx, t, &mut ends);
+        held.extend_from_slice(&ends.done())
+    };
     let withs: Buf<By> = Buf::new();
     let over = if let Wanted::Done(_, Some(i)) = w.what {
         cx.here.trace.insts[i.0].cap
@@ -1384,13 +1429,19 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
         if there && over != Some(n.cap) { nests.push(n) }
     };
     let used = match runs {
-        Runs::Fn(_, caps) | Runs::Callback(_, caps) | Boxed(caps, _) | Finally(_, caps, _) => {
+        Runs::Fn(_, caps) | Runs::Callback(_, caps) | Finally(_, caps, _) => {
             Buf::from_slice(rows(&m.by, caps))
         },
+        Boxed(caps) | Named(caps, _) => Buf::from_slice(rows(&m.by, caps)),
         Runs::Op(b, _, _) => {
             let one: Buf<By> = Buf::new();
             one.push(b);
             one
+        },
+        Runs::Glue(a) => {
+            let given: Buf<By> = Buf::new();
+            for (_, caps) in f.supplied(cx, f.act(a)) { given.extend_from_slice(caps) };
+            given
         },
         _ => Buf::new(),
     };
@@ -1427,7 +1478,7 @@ fn noted(cx: &mut Cx, f: &Follow, w: Want, of: usize, known: &Known, s: &Nodes, 
         carried: put(&mut m.holds, &carried.done()),
         row: w.row,
         line: whole ?? cx.here.trace.rows[w.row].line,
-        since: since(cx, &used, bodies),
+        since: since(cx, &used, bodies, w.row),
         inner: bodies.iter().any(|b| b.0 <= w.row && w.row < b.1),
         withs: put(&mut m.by, &withs),
         nests: put(&mut m.nests, &nests),
@@ -1484,21 +1535,25 @@ fn lends(cx: &mut Cx, s: &Nodes, c: Called, b: usize, known: &Known, m: &mut Mov
     }
 }
 
-// The first row of the code that one of `used` is there for: from where a `with` installs it on, or of the
-// body of the closure that is given it.
-fn since(cx: &Cx, used: &Buf<By>, bodies: &[(usize, usize)]) -> usize with Panic {
+// Past the first row of the code that one of `used`, at `row`, is there for: from where a `with` installs
+// it on, or of the body of the closure that is given it. Not past it where a closure inside that one, which
+// `row` is in, begins there too.
+fn since(cx: &Cx, used: &Buf<By>, bodies: &[(usize, usize)], row: usize) -> usize with Panic {
     let out = usize::MAX;
     for x in &cx.here.trace.inner {
         let By::Closure(k) = by_of(cx, x.0) else { continue };
         let own = |b: &By| if let By::Closure(j) = *b { j == k } else { false };
-        if used.iter().any(own) { out = out.min(bodies[x.1].0) }
+        if !used.iter().any(own) { continue };
+        let of = bodies[x.1];
+        let inside = bodies.iter().any(|b| b.0 == of.0 && b.1 < of.1 && b.0 <= row && row < b.1);
+        out = out.min(if inside { of.0 } else { of.0 + 1 })
     };
     for r in &cx.here.trace.rows, k in 0.. {
         if out <= k { break };
         let Act::Installs(i, _) = r.act else { continue };
         let c = cx.here.trace.insts[i.0].cap ?? continue;
         if used.iter().any(|b| if let By::Installed(_, d, _) = *b { d == c } else { false }) {
-            out = k
+            out = k + 1
         }
     };
     out
@@ -1638,7 +1693,7 @@ fn state(
         out.now.excl = cx.has_mut(t);
         // What one that stays borrows adds nothing.
         typed(cx, t, &mut out);
-        if is_code(cx, t) || cx.portable(t) { holder(cx, s, Node::Local(of), &mut out) };
+        if cx.portable(t) { holder(cx, s, Node::Local(of), &mut out) };
         // What a `portable` callback captured goes where the task does, as its caller has it.
         if let Ty::Fn(f) = cx.ty(t) && cx.types.fn_of(f).portable {
             if let Some(p) = place_of(cx, of) { out.add(Hold::Callback(p)) }
@@ -1677,7 +1732,7 @@ fn state(
             }
         };
         typed(cx, t, &mut out);
-        if is_code(cx, t) || cx.portable(t) { holder(cx, s, Node::Val(v), &mut out) }
+        if cx.portable(t) { holder(cx, s, Node::Val(v), &mut out) }
     };
     out.now = Whose::blank(Keeper::None);
     for i in l.released.iter() {
@@ -1698,6 +1753,20 @@ fn state(
             }
         };
         let b = by_of(cx, i);
+        // What a closure inside another does beside that one's own is told of where the inner one runs,
+        // if that is only by its name.
+        if let Some(x) = cx.here.trace.inner.iter().find(|x| x.0 == i) {
+            let of = known.bodies[x.1];
+            let inner = known.bodies.iter().enumerate().any(|(j, b)| {
+                *b != of
+                    && of.0 <= b.0
+                    && b.1 <= of.1
+                    && b.0 <= row
+                    && row < b.1
+                    && cx.here.trace.is_only_called(j)
+            });
+            if inner { continue }
+        };
         out.now.by = if is_named(cx, known, i, row, false) {
             Keeper::Cap(b)
         } else if let Some(c) = cx.here.trace.insts[i.0].cap {
@@ -1794,7 +1863,7 @@ fn glue_of(cx: &Cx, f: &Follow, known: &Known, of: LocalId, row: usize) -> Buf<B
     let Ty::Named(d, _, _) = cx.ty(cx.local_of(of).ty) else { return out };
     let takes = cx.prog.data(d).drop ?? return out;
     if takes.len == 0 { return out };
-    for r in &cx.here.trace.rows { if let Act::Ends(l, _) = r.act && l == of { return out } };
+    if known.ended.contains(of.0) { return out };
     let own = Buf::from_slice(rows(&cx.prog.caps, f.caps_of(cx, cx.here.row)));
     for c in rows(&cx.prog.caps, takes) {
         let want = (c.ty ?? continue).effect;
@@ -2037,11 +2106,6 @@ fn lent(cx: &mut Cx, s: &Nodes, v: ValId) -> Buf<(Hold, Whose)> with Alloc, Pani
     out.done()
 }
 
-// Whether what a value of type `t` holds is its own to say: a closure, or an answer.
-fn is_code(cx: &Cx, t: TyId) -> Bool with Panic {
-    cx.ty(t) is Ty::Fn(_) || is_answer(cx, t)
-}
-
 // What the fields of instance `i` hold, whatever its clauses are given.
 fn fielded(cx: &mut Cx, s: &Nodes, i: InstId) -> Buf<(Hold, Whose)> with Alloc, Panic {
     let out = Holding::new();
@@ -2171,25 +2235,6 @@ fn made_from(cx: &Cx, v: ValId, at: usize) -> Buf<ValId> with Alloc, Panic {
     out
 }
 
-// Whether what `c` runs may hold a closure it is given as something moves the task.
-fn may_hold(cx: &Cx, f: &Follow, c: Callee) -> Bool with Panic {
-    match c {
-        Callee::Op(i, _) => {
-            let By::Param(p) = by_of(cx, i) else { return false };
-            row::cap_at(cx, f.caps_of(cx, cx.here.row), p).is_some_and(
-                |t| row::may_move(cx, t, true),
-            )
-        },
-        Callee::Fn(g) => {
-            let open = !cx.prog.fun(g).public;
-            rows(&cx.prog.caps, cx.prog.fun(g).caps).iter().any(
-                |c| c.ty.is_some_and(|t| row::may_move(cx, t, open)),
-            )
-        },
-        _ => false,
-    }
-}
-
 // The capabilities whose clauses closure `v` may run, which call `c` at row `at` is handed as its
 // argument `k`: those from outside it, and apart those that owners from there run.
 fn ran(cx: &Cx, f: &Follow, s: &Nodes, v: ValId, c: Called, at: usize, k: usize, known: &Known) -> (
@@ -2218,6 +2263,15 @@ fn ran(cx: &Cx, f: &Follow, s: &Nodes, v: ValId, c: Called, at: usize, k: usize,
     for b in bodies { if b.0 <= own.0 && own.0 < b.1 { depth += 1 } };
     let used = f.enters(cx, cx.here.row, code);
     for &(r, c) in &known.uses { if own.0 <= r && r < own.1 { used.push(row::whose(cx, c)) } };
+    // Of what closures are given only one's around it comes from outside: its own its caller gives it, and
+    // one that it calls by name it gives that itself.
+    used.retain(|b| {
+        let By::Closure(k) = *b else { return true };
+        t.inner.iter().any(|x| {
+            let same = if let By::Closure(j) = by_of(cx, x.0) { j == k } else { false };
+            same && t.is_in(body, x.1)
+        })
+    });
     // One moved into it is released there.
     for r in t.made_at(body)..own.0 {
         let Act::Gone(l, w) = t.rows[r].act else { continue };
@@ -2239,7 +2293,13 @@ fn ran(cx: &Cx, f: &Follow, s: &Nodes, v: ValId, c: Called, at: usize, k: usize,
             if cx.local_of(l).depth < depth { break };
             let Act::Binds(m, v) = t.rows[r].act else { continue };
             if m != l || v == NONE { continue };
-            let p = origin::lent_place(t, v) ?? break;
+            let p = origin::lent_place(t, v) ?? {
+                // It is a copy of another borrow.
+                let from = t.rows[..r].iter().rev().find_map(
+                    |x| if let Act::Reads(w, p) = x.act && w == v { Some(p) } else { None },
+                );
+                from ?? break
+            };
             if !origin::is_local(p.root) { break };
             l = p.root
         };
@@ -2312,22 +2372,9 @@ fn holder(cx: &mut Cx, s: &Nodes, n: Node, out: &mut Holding) with Alloc, Panic 
 }
 
 fn storages(cx: &mut Cx, s: &Nodes, n: Node, out: &mut Holding) with Alloc, Panic {
-    if is_locks(cx, n) { return };
     let from = shut(cx, n);
     if from != n { storage(cx, from, out) };
     for &o in &s.reach_open(cx, from) { if o.ended.is_none() { storage(cx, o.node, out) } }
-}
-
-// Whether `n` is what a lock lends its callback, or a borrow by that: the mutex is the lock's to hold.
-fn is_locks(cx: &Cx, n: Node) -> Bool with Panic {
-    let t = &cx.here.trace;
-    if t.locked.is_empty() { return false };
-    let l = match n {
-        Node::Local(l) => l,
-        Node::Val(v) if v != NONE => (origin::lent_place(t, v) ?? return false).root,
-        _ => return false,
-    };
-    t.locked.iter().any(|x| x.0 == l)
 }
 
 // The local of `Here::shut` that `n` is a borrow of; else `n`.

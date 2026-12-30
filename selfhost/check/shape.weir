@@ -6,7 +6,7 @@ use std::buf::{Buf};
 use std::cmp::{DeriveEq, Eq};
 use std::id::{BitSet};
 use std::string::{String};
-use ast::{Kind, Mutability, Recv};
+use ast::{Mutability, Recv};
 use check::canon::{mentions};
 use check::cx::{Cx, LocalId, Self_, Source};
 use check::decl::{ALL, CapParam, FnId, Lends, Shape, TParam};
@@ -16,8 +16,9 @@ use check::handing::{Foot};
 use check::into;
 use check::kind::{parts_of};
 use check::lent::{Run};
-use check::loan;
-use check::origin::{Act, Callee, Called, NONE, ValId, is_local, lent_place};
+use check::tied::{read_lends};
+use check::nodes::{is_given_whole};
+use check::origin::{Act, Callee, Called, NONE, ValId, is_local};
 use check::path::{Place, SELF, Step, is_inline};
 use check::report::{Checking, Report, Rule, told};
 use check::row::{Unit_};
@@ -38,7 +39,7 @@ fn is_shaped(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
         Own | Fields | State(_) => true,
         Behind(_) => {
             let t = r.u.stood(cx, d) ?? return true;
-            into::holds_shape(cx, t) || leads_to_shape(cx, t)
+            into::holds_shape(cx, t)
         },
         Slot(_) | Made(_) | Payload(_) => {
             let t = r.u.stood(cx, d) ?? return false;
@@ -46,16 +47,6 @@ fn is_shaped(cx: &mut Cx, r: &Run, d: Dep) -> Bool with Alloc, Panic {
         },
         _ => false,
     }
-}
-
-// Whether a value of type `t` holds a borrow of what holds a shape.
-fn leads_to_shape(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    let bs: Buf<TyId> = Buf::new();
-    into::positions(cx, t, &mut bs);
-    for &b in &bs {
-        if let Some(u) = into::referent(cx, b) && into::holds_shape(cx, u) { return true }
-    };
-    false
 }
 
 // `to` borrows into a shape that one of the storages `of` holds.
@@ -123,9 +114,15 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
     for &v in vs { if v != NONE { inherits(r, to, v, at) } };
     // A built-in that answers no borrow puts what it was given in a mutex, a box or a handle.
     if c.what is Callee::Built(_) && !(cx.ty(t) is Ty::Borrow(_, _)) { return };
-    // What it borrows itself, and what lies there: not what that was reached through.
+    // What it borrows itself, and what lies there: not what that was reached through, nor what a type
+    // parameter's value leads to, which is no storage that the code sees a shape of.
     let live = r.u.live(to);
-    let there = around(r, &live);
+    let there: BitSet<Dep> = BitSet::new();
+    for d in &around(r, &live) {
+        if !r.u.is_opaque(cx, d) && !leads_on(cx, r, d, t) {
+            there.insert(d);
+        }
+    };
     let of: BitSet<Dep> = BitSet::new();
     let plain = Buf::new();
     if let Fn(f) = c.what {
@@ -142,7 +139,7 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
                 if cx.ty(p) is Ty::Borrow(_, _) { from = r.u.contents(&from) };
                 for h in &from {
                     let Shape(d) = r.u.web.what(h) else { continue };
-                    if there.contains(Dep(d)) && !leads_on(cx, r, Dep(d), t) {
+                    if there.contains(Dep(d)) {
                         of.insert(Dep(d));
                     }
                 }
@@ -157,7 +154,7 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
         for h in &r.live(v) {
             let Shape(d) = r.u.web.what(h) else { continue };
             let d = Dep(d);
-            if there.contains(d) && !leads_on(cx, r, d, t) {
+            if there.contains(d) {
                 of.insert(d);
             }
         };
@@ -167,7 +164,7 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
         let live = r.live(v);
         let at = handing::lent(cx, r, v, &live);
         for d in &around(r, if at.base.is_empty() { &live } else { &at.base }) {
-            if there.contains(d) && !leads_on(cx, r, d, t) {
+            if there.contains(d) {
                 of.insert(d);
             }
         }
@@ -188,8 +185,7 @@ pub fn ties(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>) with Alloc, P
 
 // Whether storage `d` holds no shape that a value of type `t` can point into, but leads to others.
 fn leads_on(cx: &mut Cx, r: &mut Run, d: Dep, t: TyId) -> Bool with Alloc, Panic {
-    // What a type parameter's value leads to is no storage that the code sees a shape of.
-    let s = r.u.stood(cx, d) ?? return r.u.is_opaque(cx, d);
+    let s = r.u.stood(cx, d) ?? return false;
     !into::reaches_own_shape(cx, t, s) && r.u.live(d).iter().any(|x| r.u.is_storage(x))
 }
 
@@ -293,9 +289,8 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
             }
         };
         if at.is_empty() { at.push(s.clone()) };
-        // It changes the shapes inside that storage alone where that holds no borrow (clause 14), but where
-        // it is a field beside a raw pointer, whose elements it may move.
-        let written = if holds || lies_raw(cx, r, v) { None } else { Some(viewed(cx, u)) };
+        // It changes the shapes inside that storage alone where that holds no borrow (clause 14).
+        let written = if holds { None } else { Some(viewed(cx, u)) };
         ends(cx, r, &s.base, by, written, &at, e);
         r.u.put(m, had.clone())
     };
@@ -320,18 +315,6 @@ pub fn given(cx: &mut Cx, r: &mut Run, c: &Called, i: usize, v: ValId, foot: &Fo
         ends(cx, r, &hit, by, written, &Buf::new(), e)
     };
     r.u.put(m, had)
-}
-
-// Whether `v` is a borrow of a field, or of what is in one, of a struct that holds a raw pointer.
-fn lies_raw(cx: &mut Cx, r: &mut Run, v: ValId) -> Bool with Alloc, Panic {
-    let p = lent_place(&cx.here.trace, v) ?? return false;
-    let steps = Buf::from_slice(rows(&cx.here.trace.steps, p.steps));
-    for i in 0..steps.len() {
-        if !(steps[i] is Step::Field(_)) { continue };
-        let Some((_, t)) = r.u.walks(cx, p.root, &steps[..i]) else { continue };
-        if raw(cx, t).is_some() { return true }
-    };
-    false
 }
 
 // The type of the values that a write of one of type `t` may change: of a view, not which elements it has.
@@ -588,15 +571,12 @@ fn lies_apart(cx: &mut Cx, r: &mut Run, d: Dep, h: Dep, at: &Buf<Spot>) -> Bool 
         if above.contains(x) && r.u.is_excl(x) { continue };
         let l = r.u.loan(x).expect("a loan").at.clone();
         if !l.base.contains(d) { continue };
-        for s in &r.u.spots_of(cx, &l) {
-            if !s.base.contains(d) { continue };
-            some = true;
-            let path = above_raw(cx, r, d, &s.path);
-            for (w, at) in &written {
-                // Of the same element, what lies there is told apart.
-                let beside = l.part.is_some() && l.part == at.part && !meet(&l.path, &at.path);
-                if !beside && meet(w, &path) { return false }
-            }
+        some = true;
+        let path = above_raw(cx, r, d, &l.path);
+        for (w, at) in &written {
+            // Of the same element, what lies there is told apart.
+            let beside = l.part.is_some() && l.part == at.part && !meet(&l.path, &at.path);
+            if !beside && meet(w, &path) { return false }
         }
     };
     some
@@ -827,7 +807,7 @@ fn declared(cx: &mut Cx) -> Option<Lends> with Alloc, Panic {
     match cx.here.is {
         Fn(f) => {
             let f = cx.prog.fun(f);
-            Some(loan::result_lends(cx, f.ret, f.params, f.lends))
+            Some(read_lends(cx, f, f.lends))
         },
         Clause(h, k) => {
             let of = cx.prog.handler(h).effect?.effect;
@@ -838,17 +818,8 @@ fn declared(cx: &mut Cx) -> Option<Lends> with Alloc, Panic {
     }
 }
 
-// Whether the unit's result is declared to borrow of some parameters, and of no other.
-fn is_declared(cx: &Cx) -> Bool with Panic {
-    match cx.here.is {
-        Fn(f) => cx.prog.fun(f).lends.whole != ALL.whole,
-        Clause(_, _) => cx.here.clause.is_some_and(|c| c.kind is Kind::Tail | Kind::Fallible),
-        _ => false,
-    }
-}
-
 // Whether who receives a value that points into a shape of `d` knows to end it where that changes.
-fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool with Panic {
+fn is_tied(cx: &mut Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool with Alloc, Panic {
     match r.u.web.what(d) {
         // What a closure is lent or captures is told where it is called; that a value outlives a local is
         // told of as it is (R-Escape).
@@ -859,10 +830,13 @@ fn is_tied(cx: &Cx, r: &Run, d: Dep, l: Option<Lends>, how: Leaving) -> Bool wit
             let s = r.u.stands[k];
             if s.of == SELF || how is Leaving::Abort { return false };
             let i = param_at(cx, s.of);
-            // One that says nothing has what lies behind a shared borrow, which the perform freezes.
-            let l = l ?? return !s.first;
+            // One that says nothing has what lies behind a shared borrow, which the perform freezes, and
+            // what it was given whole, whose loans the perform's result holds.
+            let l = l ?? {
+                return !s.first || is_given_whole(cx, i) && !cx.has_mut(cx.local_of(s.of).ty)
+            };
             // Of what the result is declared not to borrow it is told as that (R-Escape clause 12).
-            i >= 64 || (l.whole | l.inner) >> i & 1 != 0 || how is Leaving::Value && is_declared(cx)
+            i >= 64 || (l.whole | l.inner) >> i & 1 != 0 || how is Leaving::Value
         },
         _ => how is Leaving::Inner,
     }

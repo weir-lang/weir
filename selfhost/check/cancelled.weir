@@ -52,24 +52,25 @@ fn valueless(cx: &Cx, h: Handler, t: TyId, held: Str, at: u32) -> Told with Allo
 }
 
 // Judges each `with` once every unit is known.
-pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
+pub fn cancelled(cx: &mut Cx, f: &Follow, ps: &[&Program]) with Checking {
     cx.quiet.clear();
     let drives: Buf<Drives> = Buf::new();
     drives.resize(cx.prog.handlers.len(), IDLE);
     let any = false;
-    for i in &p.items {
-        let ast::Item::Handler(d) = i else { continue };
-        let n = cx.names.of(d.name.as_bytes());
-        let Some(Item::Handler(h)) = cx.item(n) else { continue };
-        let s = driven(d);
-        any |= s.cancels || s.nests;
-        drives[h.0] = s
+    for p in ps {
+        for i in &p.items {
+            let ast::Item::Handler(d) = i else { continue };
+            let n = cx.names.of(d.name.as_bytes());
+            let Some(Item::Handler(h)) = cx.item(n) else { continue };
+            let s = driven(d);
+            any |= s.cancels || s.nests;
+            drives[h.0] = s
+        }
     };
     if !any { return };
     let seen = cleanups(cx, f, None);
     let wipes = wipes(f);
     let any = cleanups(cx, f, Some(&wipes));
-    let (unseen, boxed) = (lent(cx, f, true), lent(cx, f, false));
     let strict: Buf<(usize, u32)> = Buf::new();
     for u in 0..f.units.len() {
         for (i, &a) in f.placed(u) {
@@ -89,10 +90,7 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
             let nests = d.nests && !has_alloc(cx, row);
             if answers || nests { strict.push((u, c.0)) };
             let left = left(cx, f, u, c.0);
-            if answers
-                && (left || lends(cx, f, &unseen, u, c.0))
-                && suspended(cx, f, &any, Some(&wipes), u, h, c.0)
-            {
+            if answers && left && suspended(cx, f, &any, Some(&wipes), u, h, c.0) {
                 tells(
                     Rule::Type,
                     at,
@@ -105,22 +103,19 @@ pub fn cancelled(cx: &mut Cx, f: &Follow, p: &Program) with Checking {
                     ),
                 )
             };
-            if nests
-                && (left || lends(cx, f, &boxed, u, c.0))
-                && suspended(cx, f, &seen, None, u, h, c.0)
-            {
+            if nests && left && suspended(cx, f, &seen, None, u, h, c.0) {
                 tells(Rule::FrameAlloc, a.line, || say_frame::nests(cx, h, d.at))
             }
         }
     };
-    if strict.is_empty() { return };
+    if strict.is_empty() && cx.held_quiet.is_empty() { return };
     let quiet = quiet(cx, f, &strict);
     for q in &quiet { cx.quiet.push((q.unit, q.callback, q.cap)) };
     for u in 0..f.units.len() {
         for &a in f.acts(u) {
             let Did::Hands(g, i, Given_::Literal(c)) = a.did else { continue };
             let id = g;
-            let g = f.unit_of(g) ?? continue;
+            let g = f.code_of(g) ?? continue;
             let q = quiet.iter().find(|q| q.unit == g && q.callback == i).copied() ?? continue;
             if cleans_own(cx, f, &seen, u, c) {
                 tells(Rule::Envelope, a.line, || say_envelope::cleans(cx, id, i, q.cap))
@@ -154,13 +149,14 @@ fn quiet(cx: &Cx, f: &Follow, strict: &Buf<(usize, u32)>) -> Buf<Quiet> with All
             }
         }
     };
+    for &(unit, callback, cap) in &cx.held_quiet { adds(&mut out, Quiet { unit, callback, cap }) };
     let more = !out.is_empty();
     while more {
         let had = out.len();
         for unit in 0..f.units.len() {
             for &a in f.acts(unit) {
                 let Did::Hands(g, i, x) = a.did else { continue };
-                let g = f.unit_of(g) ?? continue;
+                let g = f.code_of(g) ?? continue;
                 for k in 0..had {
                     let q = out[k];
                     if q.unit != g || q.callback != i { continue };
@@ -251,65 +247,8 @@ fn suspended(
     false
 }
 
-// Which of its capability parameters each unit gives to code that is not seen: boxes, and, where
-// `callbacks`, callbacks.
-struct Lent {
-    callbacks: Bool,
-    by: Buf<Buf<u32>>,
-}
-
-// What act `a` gives to such code.
-fn lent_by(cx: &Cx, f: &Follow, lent: &Lent, a: Act) -> Buf<By> with Alloc, Panic {
-    let out: Buf<By> = Buf::new();
-    if let Did::Supplies(to, caps, _) = a.did {
-        if to.is_some() && !lent.callbacks { return out };
-        for &b in supplies_of(cx, caps) {
-            if to.is_none() || !(b is By::Installed(_, _, _)) { out.push(b) }
-        };
-        return out
-    };
-    for (v, caps) in f.supplied(cx, a) {
-        for &i in &lent.by[v] {
-            let i = usize::from(i);
-            if i < caps.len() { out.push(caps[i]) }
-        }
-    };
-    out
-}
-
-fn lent(cx: &Cx, f: &Follow, callbacks: Bool) -> Lent with Alloc, Panic {
-    let out = Lent { callbacks, by: Buf::new() };
-    for _ in 0..f.units.len() { out.by.push(Buf::new()) };
-    let due = f.due();
-    while due.round() {
-        for u in 0..f.units.len() {
-            if !due.takes(u) { continue };
-            let more = false;
-            for &a in f.acts(u) {
-                for &b in &lent_by(cx, f, &out, a) {
-                    let By::Param(i) = b else { continue };
-                    if out.by[u].contains(&i) { continue };
-                    out.by[u].push(i);
-                    more = true
-                }
-            };
-            if more { f.again(&mut due, u) }
-        }
-    };
-    out
-}
-
-// Whether unit `u` gives the capability it installs as the `c`th to code that is not seen.
-fn lends(cx: &Cx, f: &Follow, lent: &Lent, u: usize, c: u32) -> Bool with Alloc, Panic {
-    f.acts(u).any(|a| {
-        lent_by(cx, f, lent, *a).iter().any(
-            |b| if let By::Installed(_, d, _) = b { d.0 == c } else { false },
-        )
-    })
-}
-
 // Whether each unit may run a callback as cleanup, itself or by handing it on.
-fn wipes(f: &Follow) -> Buf<Bool> with Alloc, Panic {
+pub fn wipes(f: &Follow) -> Buf<Bool> with Alloc, Panic {
     let out: Buf<Bool> = Buf::new();
     out.resize(f.units.len(), false);
     let more = true;
@@ -320,9 +259,9 @@ fn wipes(f: &Follow) -> Buf<Bool> with Alloc, Panic {
             out[u] = f.acts(u).any(
                 |&a| match a.did {
                     Did::Callback(_) => a.cleans,
-                    Did::Hands(g, _, Given_::Callback(_)) => f.unit_of(g).is_some_and(|v| out[v]),
+                    Did::Hands(g, _, Given_::Callback(_)) => f.code_of(g).is_some_and(|v| out[v]),
                     Did::Hands(g, _, Given_::Literal(c)) => {
-                        f.unit_of(g).is_some_and(|v| out[v])
+                        f.code_of(g).is_some_and(|v| out[v])
                             && f.acts_of(u, c).any(|b| b.did is Did::Callback(_))
                     },
                     _ => false,
@@ -380,9 +319,8 @@ pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> wi
                     let k = f.kind_of(cx, f.caps_of(cx, u), b, op) ?? continue;
                     if k is Kind::Linear | Kind::Once { on.push(b) }
                 };
-                // A call may do all it can with what it is given (R-Call).
-                if let (true, Did::Call(_, caps)) = (a.cleans, a.did) {
-                    for &b in supplies_of(cx, caps) { if f.waits(cx, u, b) { on.push(b) } }
+                if let (true, Did::Call(_, _)) = (a.cleans, a.did) {
+                    on.append(&mut f.lets_out(cx, u, a))
                 };
                 let ran = if let Did::Perform(By::Installed(h, c, _), op, _) = a.did {
                     let one: Buf<(usize, Buf<By>)> = Buf::new();
@@ -402,6 +340,10 @@ pub fn waited(cx: &Cx, f: &Follow, cleans: &Buf<Buf<Reach>>) -> Buf<Buf<u32>> wi
                 if let Did::Call(g, caps) = a.did {
                     for &i in &said(cx, g) {
                         on.push(supplies_of(cx, caps).get(usize::from(i)).copied() ?? continue)
+                    };
+                    // One that is private, a type's `on_abort`, has an entry that says nothing of it.
+                    if a.cleans && is_untold(cx, f, g) {
+                        for &b in supplies_of(cx, caps) { if f.waits(cx, u, b) { on.push(b) } }
                     }
                 };
                 if let Did::Passes(Taker::Fn(g, caps), i, Passed::Literal(c)) = a.did {
@@ -455,6 +397,13 @@ fn passed(
             if k is Kind::Linear | Kind::Once { on.push(b) }
         }
     }
+}
+
+// Whether what `g` does is not known: no code of it is here, and its entry in an `.iface` is its header, or it
+// has none.
+fn is_untold(cx: &Cx, f: &Follow, g: FnId) -> Bool with Panic {
+    if cx.prog.fun(g).entry.is_none() { return f.code_of(g).is_none() };
+    cx.prog.is_told(g) && !cx.prog.lines(g).lines().any(|l| l.starts_with(b"bound "))
 }
 
 // Those that the entry of `g` says.
@@ -514,7 +463,7 @@ fn cleaned(
         },
         Did::Hands(g, _, Given_::Literal(c)) => {
             let wipes = wipes ?? return out;
-            if f.unit_of(g).is_some_and(|v| wipes[v]) { ran(cx, f, u, c, &mut out) };
+            if f.code_of(g).is_some_and(|v| wipes[v]) { ran(cx, f, u, c, &mut out) };
             return out
         },
         Did::Wipes(c) => {

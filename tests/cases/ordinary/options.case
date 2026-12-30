@@ -1,0 +1,239 @@
+# An ordinary program is accepted: an `Option` or a field taken, replaced, copied out and filled again, by std and by a function of the program's own.
+# Each runs clean under the monitors; one that is refused is a fault of the checker's, not of the case.
+-- file optctx.weir
+use std::buf::{Buf};
+struct Opt { dbg: Option<&mut Buf<Int>>, lim: &Int }
+fn note(o: &mut Opt, x: Int) with Alloc { if x < *o.lim { match &mut o.dbg { Some(b) => b.push(x), None => () } } }
+fn main() -> usize with Alloc { let b = Buf::new(); let l = 5; { let o = Opt { dbg: Some(&mut b), lim: &l }; note(&mut o, 1); note(&mut o, 9) }; b.len() }
+-- run weir run optctx.weir
+-- out
+outcome: value 1
+trace: 
+-- file replace-reuse.weir
+fn main() -> Int { let x = 1; let z = 0; let m = Some(&x); let o = m.replace(&z); m = Some(&z); match o { Some(r) => *r, None => 0 } }
+-- run weir run replace-reuse.weir
+-- out
+outcome: value 1
+trace: 
+-- file take-if.weir
+fn main() -> Int { let x = 1; let m = Some(&x); let o = m.take_if(|_v| true); m = Some(&x); match o { Some(r) => *r, None => 0 } }
+-- run weir run take-if.weir
+-- out
+outcome: value 1
+trace: 
+-- file take-int.weir
+fn main() -> Int { let m = Some(1); let o = m.take(); m = Some(2); match o { Some(r) => r, None => 0 } }
+-- run weir run take-int.weir
+-- out
+outcome: value 1
+trace: 
+-- file take-shared.weir
+fn main() -> Int { let x = 1; let m = Some(&x); let o = m.take(); m = Some(&x); match o { Some(r) => *r, None => 0 } }
+-- run weir run take-shared.weir
+-- out
+outcome: value 1
+trace: 
+-- file buf-pop.weir
+use std::buf::{Buf};
+fn main() -> Int with Alloc { let x = 1; let v = Buf::new(); v.push(&x); let o = v.pop(); v.push(&x); match o { Some(r) => *r, None => 0 } }
+-- run weir run buf-pop.weir
+-- out
+outcome: value 1
+trace: 
+-- file cursor.weir
+struct N { v: Int, next: Option<&{} N> }
+fn main() -> Int { let a = N { v: 1, next: None }; let b = N { v: 2, next: Some(&a) }; let cur = Some(&b); let s = 0; loop { match cur.take() { Some(n) => { cur = n.next; s = s +% n.v }, None => break } }; s }
+-- run weir run cursor.weir
+-- out
+outcome: value 3
+trace: 
+-- file cursor2.weir
+fn main() -> Int { let x = 1; let y = 2; let cur = Some(&x); let last = 0; while true { let Some(n) = cur.take() else { break }; if *n == 1 { cur = Some(&y) }; last = *n }; last }
+-- run weir run cursor2.weir
+-- out
+outcome: value 2
+trace: 
+-- file deref-in-struct.weir
+struct L { cur: Option<&Int>, n: Int }
+fn main() -> Int { let x = 1; let l = L { cur: Some(&x), n: 0 }; let o = l.cur.take(); l.cur = Some(&x); l.n = 1; match o { Some(r) => *r, None => 0 } }
+-- run weir run deref-in-struct.weir
+-- out
+outcome: value 1
+trace: 
+-- file own-cp.weir
+fn cp<T: copy>(m: &Option<T>) -> Option<T> { *m }
+fn main() -> Int { let x = 1; let m = Some(&x); let o = cp(&m); m = Some(&x); match o { Some(r) => *r, None => 0 } }
+-- run weir run own-cp.weir
+-- out
+outcome: value 1
+trace: 
+-- file own-sw.weir
+fn sw<T>(m: &mut T, v: T) -> T { replace(m, v) }
+fn main() -> Int { let x = 1; let m = &x; let o = sw(&mut m, &x); m = &x; *o }
+-- run weir run own-sw.weir
+-- out
+outcome: value 1
+trace: 
+-- file own-take.weir
+fn tk<T>(m: &mut Option<T>) -> Option<T> { replace(m, None) }
+fn main() -> Int { let x = 1; let m = Some(&x); let o = tk(&mut m); m = Some(&x); match o { Some(r) => *r, None => 0 } }
+-- run weir run own-take.weir
+-- out
+outcome: value 1
+trace: 
+-- file replace.weir
+fn main() -> Int { let x = 1; let m = Some(&x); let o = replace(&mut m, None); m = Some(&x); match o { Some(r) => *r, None => 0 } }
+-- run weir run replace.weir
+-- out
+outcome: value 1
+trace: 
+-- file swap-best.weir
+fn main() -> Int { let x = 1; let y = 2; let best = Some(&x); let prev = best.replace(&y); let now = best; let t = match now { Some(r) => *r, None => 0 }; best = None; match prev { Some(r) => *r +% t, None => t } }
+-- run weir run swap-best.weir
+-- out
+outcome: value 3
+trace: 
+-- file get-or-make.weir
+use std::buf::{Buf};
+use std::string::{println};
+struct Pool { b: &mut Buf<Int>, spare: Option<&mut Int> }
+fn main() with Alloc, Panic, Stdout { let b = Buf::from_slice(&[1]); let e = 5; let p = Pool { b: &mut b, spare: Some(&mut e) }; let r = p.spare.take() ?? &mut p.b[0]; *r = 6; println(f"{e}") }
+-- run weir run get-or-make.weir
+-- out
+6
+outcome: value ()
+trace: 
+-- file cp-loop.weir
+fn cp<T: copy>(m: &T) -> T { *m }
+fn main() -> Int { let x = 3; let y = 4; let m = &x; let t = 0; for _i in 0..3 { let o = Some(cp(&m)); m = &y; match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run cp-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file cp-then.weir
+fn cp<T: copy>(m: &T) -> T { *m }
+fn main() -> Int { let x = 3; let y = 4; let m = &x; let o = Some(cp(&m)); m = &y; match o { Some(r) => *r, None => 0 } }
+-- run weir run cp-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file cpo-loop.weir
+fn cpo<T: copy>(m: &Option<T>) -> Option<T> { *m }
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let t = 0; for _i in 0..3 { let o = cpo(&m); m = Some(&y); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run cpo-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file cpo-then.weir
+fn cpo<T: copy>(m: &Option<T>) -> Option<T> { *m }
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let o = cpo(&m); m = Some(&y); match o { Some(r) => *r, None => 0 } }
+-- run weir run cpo-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file elem-loop.weir
+fn main() -> Int { let x = 3; let y = 4; let m = [Some(&x), None]; let t = 0; for _i in 0..3 { let o = m[0].take(); m[0] = Some(&y); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run elem-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file elem-then.weir
+fn main() -> Int { let x = 3; let y = 4; let m = [Some(&x), None]; let o = m[0].take(); m[0] = Some(&y); match o { Some(r) => *r, None => 0 } }
+-- run weir run elem-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file fld-loop.weir
+struct P<T> { v: T, n: Int }
+fn fld<T: copy>(p: &P<T>) -> T { p.v }
+fn main() -> Int { let x = 3; let y = 4; let m = P { v: &x, n: 1 }; let t = 0; for _i in 0..3 { let o = Some(fld(&m)); m.v = &y; m.n = 2; match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run fld-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file fld-then.weir
+struct P<T> { v: T, n: Int }
+fn fld<T: copy>(p: &P<T>) -> T { p.v }
+fn main() -> Int { let x = 3; let y = 4; let m = P { v: &x, n: 1 }; let o = Some(fld(&m)); m.v = &y; m.n = 2; match o { Some(r) => *r, None => 0 } }
+-- run weir run fld-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file fldtake-loop.weir
+struct L { cur: Option<&Int>, n: Int }
+fn main() -> Int { let x = 3; let y = 4; let m = L { cur: Some(&x), n: 0 }; let t = 0; for _i in 0..3 { let o = m.cur.take(); m.n = 2; m.cur = Some(&y); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run fldtake-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file fldtake-then.weir
+struct L { cur: Option<&Int>, n: Int }
+fn main() -> Int { let x = 3; let y = 4; let m = L { cur: Some(&x), n: 0 }; let o = m.cur.take(); m.n = 2; m.cur = Some(&y); match o { Some(r) => *r, None => 0 } }
+-- run weir run fldtake-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file replace-loop.weir
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let t = 0; for _i in 0..3 { let o = m.replace(&y); m = None; match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run replace-loop.weir
+-- out
+outcome: value 3
+trace: 
+-- file replace-then.weir
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let o = m.replace(&y); m = None; match o { Some(r) => *r, None => 0 } }
+-- run weir run replace-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file rp-loop.weir
+fn rp<T>(m: &mut T, v: T) -> T { replace(m, v) }
+fn main() -> Int { let x = 3; let y = 4; let m = &x; let t = 0; for _i in 0..3 { let o = Some(rp(&mut m, &y)); m = &y; match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run rp-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file rp-then.weir
+fn rp<T>(m: &mut T, v: T) -> T { replace(m, v) }
+fn main() -> Int { let x = 3; let y = 4; let m = &x; let o = Some(rp(&mut m, &y)); m = &y; match o { Some(r) => *r, None => 0 } }
+-- run weir run rp-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file take-loop.weir
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let t = 0; for _i in 0..3 { let o = m.take(); m = Some(&y); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run take-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file take-then.weir
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let o = m.take(); m = Some(&y); match o { Some(r) => *r, None => 0 } }
+-- run weir run take-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file takeif-loop.weir
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let t = 0; for _i in 0..3 { let o = m.take_if(|_v| true); m = Some(&y); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run takeif-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file takeif-then.weir
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let o = m.take_if(|_v| true); m = Some(&y); match o { Some(r) => *r, None => 0 } }
+-- run weir run takeif-then.weir
+-- out
+outcome: value 3
+trace: 
+-- file tk-loop.weir
+fn tk<T>(m: &mut Option<T>) -> Option<T> { replace(m, None) }
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let t = 0; for _i in 0..3 { let o = tk(&mut m); m = Some(&y); match o { Some(r) => { t = t +% *r }, None => () } }; t }
+-- run weir run tk-loop.weir
+-- out
+outcome: value 11
+trace: 
+-- file tk-then.weir
+fn tk<T>(m: &mut Option<T>) -> Option<T> { replace(m, None) }
+fn main() -> Int { let x = 3; let y = 4; let m = Some(&x); let o = tk(&mut m); m = Some(&y); match o { Some(r) => *r, None => 0 } }
+-- run weir run tk-then.weir
+-- out
+outcome: value 3
+trace: 

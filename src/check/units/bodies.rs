@@ -186,6 +186,24 @@ impl<'p> Checker<'p> {
             }
             param_refs.push(id + 1..ctx.locals.len());
         }
+        // Whether a result a type parameter types holds a borrow a parameter is or a value read
+        // out of what it points to (R-Store clause 19).
+        let mut lent: Vec<(usize, usize)> = Vec::new();
+        if self.idx.carries_borrow(f.ret) && !self.borrows_concretely(f.ret) {
+            for (j, (p, r)) in f.params.iter().zip(&received).enumerate() {
+                let Some(&Binding::Local(id)) = ctx.lookup(&p.name) else {
+                    continue;
+                };
+                if self.lends(&p.ty) && !r.nodes.is_empty() {
+                    let n = ctx.locals.len();
+                    let mark = LocalInfo::node(p.name.clone(), LocalKind::Lent, ctx.level);
+                    ctx.locals.push(mark);
+                    flow.set(n, true);
+                    flow.add_origins(&ctx.locals, id, [n]);
+                    lent.push((j, n));
+                }
+            }
+        }
         ctx.bind_inside((f.caps, bounds, &cap_nodes), (f.params, &param_refs));
         // A result lending a parameter's owner carries its brand (R-Owner).
         if let Some(i) = super::calls::lent_owner(f.params, f.ret)
@@ -217,20 +235,23 @@ impl<'p> Checker<'p> {
                 let Some(&Binding::Local(local)) = ctx.lookup(&p.name) else {
                     return None;
                 };
-                matches!(ctx.locals[local].ty(), Ty::Borrow(Mutability::Mut, ..)).then(|| {
-                    ParamFoot {
-                        index,
-                        local,
-                        referents: flow.origins(local).clone(),
-                        written: self.mut_reach(
-                            &ctx,
-                            &flow,
-                            flow.origins(local).clone(),
-                            Grain::Nodes,
-                        ),
-                        foot: Footprint::NONE.clone(),
-                        moves: false,
+                let entry = flow.origins(local);
+                let referents = match ctx.locals[local].ty() {
+                    Ty::Borrow(Mutability::Mut, ..) => Some(entry.clone()),
+                    // Written through the payload's `&mut`s alone, under the lock.
+                    t @ Ty::Borrow(Mutability::Shared, ..) if self.locks_mut(t) => {
+                        let holders = self.lock_holders(&ctx, &flow, entry);
+                        Some(entry | &self.behind_mut(&ctx, &flow, &holders))
                     }
+                    _ => None,
+                };
+                referents.map(|referents| ParamFoot {
+                    index,
+                    local,
+                    referents,
+                    written: self.mut_reach(&ctx, &flow, flow.origins(local).clone(), Grain::Nodes),
+                    foot: Footprint::NONE.clone(),
+                    moves: false,
                 })
             })
             .collect();
@@ -331,6 +352,10 @@ impl<'p> Checker<'p> {
             .chain((flow.aborted.get(&OUTER)).map(|st| (st, held(&st.abort_why))))
             .collect();
         let mut handed = flow.reach(&body.origins);
+        let returned = (lent.iter())
+            .filter(|(_, n)| handed.contains(n))
+            .map(|&(j, _)| j)
+            .collect();
         // `param_ids` ascends in parameter order, as `received` does.
         let left: Vec<(usize, &entry::Received, Span)> = (param_ids.iter().zip(&received))
             .zip(f.params)
@@ -340,21 +365,9 @@ impl<'p> Checker<'p> {
         // Unsafe code may have made a borrow no origin follows.
         let mut gains: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let nodes = || (param_ids.iter().zip(&received)).enumerate();
-        // Whether the body stores in what parameter `x` brings a borrow of what it brings: one
-        // stand-in may be both (`receive_below`), and one the body only reads gains nothing.
-        let within = |x: usize, r: &entry::Received| {
-            let mine = |n: &usize| *n == x || r.nodes.contains(n);
-            let of = |fl: &Flow, o: usize| {
-                let lent = ctx.nodes.loans.get(&o).map(|l| &l.base);
-                fl.reach(&BTreeSet::from([o])).iter().any(mine)
-                    || lent.is_some_and(|b| b.iter().any(mine))
-            };
-            (exits.iter()).any(|(fl, _)| {
-                (r.nodes.clone()).any(|h| {
-                    (fl.stores.range((h, 0)..=(h, usize::MAX))).any(|(&(_, o), _)| of(fl, o))
-                })
-            })
-        };
+        // A value of one of these is stored in by code this body hands it to, which it does not
+        // see (`unseen_store`).
+        let elsewhere = crate::check::facts::seen_tparams(&self.idx, &f);
         for (id, reached) in left.reached {
             let reached: BTreeSet<usize> = reached.into_iter().flatten().collect();
             let at = nodes().find(|(_, (x, _))| **x == id).map(|(i, _)| i);
@@ -364,14 +377,16 @@ impl<'p> Checker<'p> {
                 // Storage past a handle or in a mutex is not the parameter's own to record.
                 let seen = plain || {
                     let at = self.holder_positions(ty);
-                    !at.opaque
+                    let mut named = Vec::new();
+                    crate::check::tywalk::ty_params(ty, &mut named);
+                    !named.iter().any(|n| elsewhere.contains(n))
                         && (at.list.iter()).all(|h| h.kind == PosKind::Mut && h.handle.is_none())
                 };
                 let of = |(x, r): (&usize, &entry::Received)| {
                     reached.contains(x) || r.nodes.clone().any(|n| reached.contains(&n))
                 };
                 let from = nodes().filter(|&(j, p)| match j == i {
-                    true => !seen || within(*p.0, p.1),
+                    true => !seen || ctx.stores_within(&exits, *p.0, &p.1.nodes.clone().collect()),
                     false => !plain || of(p),
                 });
                 gains.insert(i, from.map(|(j, _)| j).collect());
@@ -507,6 +522,7 @@ impl<'p> Checker<'p> {
             }
         }
         let aborts = abort_facts(&eff, &cap_uids);
+        let pauses = pause_ops(&eff, &cap_uids, bounds);
         let sched = param_fact(&eff.sched_why(), &cap_uids);
         let holds_loans = param_holds(&eff, &cap_uids);
         // An S edge on a capability parameter is the call's own (`call_eff`), with the
@@ -535,6 +551,7 @@ impl<'p> Checker<'p> {
             callbacks: envs,
             migrates: param_fact(&moves.strict_why(), &cap_uids),
             aborts,
+            pauses,
             holds_params: (ctx.held_params(&param_refs).into_iter())
                 .map(|(i, why)| (i, param_fact(&why, &cap_uids)))
                 .collect(),
@@ -579,6 +596,8 @@ impl<'p> Checker<'p> {
                 .map(|p| p.index)
                 .collect(),
             gains,
+            returned,
+            within: BTreeSet::new(),
             destroys: std::mem::take(&mut ctx.destroyed_tparams),
             // A region the body binds itself stays as its binder: no caller's region is it.
             stores: (std::mem::take(&mut ctx.stored_tparams).into_iter())
@@ -882,21 +901,11 @@ impl<'p> Checker<'p> {
             let rule = self.ground_rule(a, at);
             self.err_noted(rule, at, msg, vec![note()]);
         }
-        let edges = eff.edges();
-        if !edges.subset(bound.edges) {
-            let extra = edges.minus(bound.edges);
-            let msg = format!(
-                "the body of `{}` takes edges {edges}, but `{alias}` admits only edges {}",
-                f.name, bound.edges
-            );
-            let at = eff.edge_site(extra).unwrap_or(f.span);
-            self.err_blamed(
-                Rule::Residual,
-                at,
-                msg,
-                vec![note()],
-                vec![eff.edges_why(extra)],
-            );
+        for x in eff.beyond(bound.edges) {
+            let msg = x.against(&format!("`{}`", f.name));
+            let at = x.at.unwrap_or(f.span);
+            let notes = self.way(&x, Some(at)).into_iter().chain([note()]).collect();
+            self.err_blamed(Rule::Residual, at, msg, notes, vec![x.why]);
         }
     }
 
@@ -1026,6 +1035,7 @@ impl<'p> Checker<'p> {
         let kept = export_kept(&eff.kept, |u| cap_uids.iter().position(|c| c == u));
         InstSummary {
             migrates: param_fact(&moves.strict_why(), &cap_uids),
+            pauses: pause_ops(&eff, &cap_uids, bounds),
             sched: param_fact(&eff.sched_why(), &cap_uids),
             holds_loans: param_holds(&eff, &cap_uids),
             loans,

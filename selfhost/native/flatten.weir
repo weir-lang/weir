@@ -10,7 +10,7 @@
 use std::buf::{Buf};
 use std::string::{String, append_fmt};
 use std::cmp::{Order};
-use ast::{BoundDecl, Program, Item as Tree, FnDecl, StructDecl, EnumDecl, EffectDecl, HandlerDecl, CanonDecl};
+use ast::{Program, Item as Tree, FnDecl, StructDecl, EnumDecl, EffectDecl, HandlerDecl, CanonDecl};
 use ast::{ConstDecl, DropDecl, TypeParam, ParamSort, CapParam as TreeCap, CapArg};
 use ast::{Call as TreeCall, Closure as TreeClosure, MatchArm, MatchMode, VariantMatch, LoopDomain};
 use ast::{Mutability, Len, BinOp, Param, Lane, NewExpr, NewInit, FieldInit, Guard, ReflectQuery};
@@ -619,21 +619,10 @@ impl Flat {
                 Some(r) => self.region(r.as_bytes()),
                 None => Region::Ambient,
             };
-            let suspends = self.suspends(effect.effect, &c.bound);
-            out.push(CapParam { effect, region, suspends });
+            out.push(CapParam { effect, region });
             self.bind_cap(c.name.as_bytes());
         };
         put(&mut self.idx.cap_params, &out)
-    }
-
-    // Whether an op of effect `e` may suspend within bound `b`.
-    fn suspends(&self, e: EffectId, b: &BoundDecl) -> Bool with Panic {
-        for o in rows(&self.idx.op_decls, self.idx.effect(e).ops) {
-            let kind = o.kind;
-            for k in &b.kinds { if self.idx.text(o.name) == k.op.as_bytes() { kind = k.kind } };
-            if kind is Kind::Linear | Kind::Once { return true }
-        };
-        false
     }
 
     fn body(&mut self, b: &ast::Block) -> Body with Alloc, Panic {
@@ -1288,7 +1277,8 @@ impl Flat {
             _ => self.cap_uses(&c.caps),
         };
         let args = self.exprs(&c.args);
-        Expr::Call(one(&mut self.idx.calls, Call { callee, types, caps, args }))
+        let framed = c.framed;
+        Expr::Call(one(&mut self.idx.calls, Call { callee, types, caps, args, framed }))
     }
 
     fn name(&mut self, n: &[u8]) -> Expr with Alloc, Panic {
