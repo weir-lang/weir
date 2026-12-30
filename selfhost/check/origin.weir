@@ -29,7 +29,7 @@ use check::ranges;
 use check::ranges::{Ranged};
 use check::stray::{Literal};
 use check::row::{Follow, Unit_, callback};
-use check::droprow::{takers};
+use check::droprow::{takers, wants};
 use check::tied::{answers_lent};
 use check::types::{EffectId, ERROR, Inst, Region, Ty, TyId};
 use elab::name;
@@ -1747,19 +1747,14 @@ fn instances(cx: &mut Cx, i: Instance) -> InstId with Alloc, Panic {
     id
 }
 
-// The instances that the glue of a value of type `t` is given: for each capability it takes the one of
-// `named`, or else the innermost in scope, of its effect (R-DropRow clause 9). Those named, where it
-// takes none or one is not found.
+// The instances that the glue of a value of type `t` is given: those named, and for each capability that
+// the `drop` of any value in it takes the one of these, or else the innermost in scope, of its effect
+// (R-DropRow clause 9).
 fn of_glue(cx: &mut Cx, t: TyId, named: &[InstId]) -> Buf<InstId> with Alloc, Panic {
     let out: Buf<InstId> = Buf::new();
-    let all = Buf::from_slice(named);
-    let Ty::Named(d, _, _) = cx.ty(t) else { return all };
-    let takes = cx.prog.data(d).drop ?? return all;
-    if takes.count() == 0 { return all };
     let around: Buf<CapId> = Buf::new();
     cx.caps_in(&mut around);
-    for k in 0..takes.count() {
-        let want = (rows(&cx.prog.caps, takes)[k].ty ?? return all).effect;
+    for &want in &wants(cx, t) {
         let given: Option<InstId> = None;
         for &i in named {
             let of = cx.here.trace.insts[i.0].of;
@@ -1770,7 +1765,8 @@ fn of_glue(cx: &mut Cx, t: TyId, named: &[InstId]) -> Buf<InstId> with Alloc, Pa
                 given = Some(instance_of_cap(cx, c))
             }
         };
-        out.push(given ?? return all)
+        let i = given ?? continue;
+        if !out.contains(&i) { out.push(i) }
     };
     for i in named { if !out.contains(i) { out.push(*i) } };
     out
@@ -2432,6 +2428,12 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
         if let Draws(p, _) = cx.here.trace.rows[i].act {
             let field = cx.here.fields.iter().any(|f| f.1 == p.root);
             if field && !named.contains(&p.root) { named.push(p.root) }
+        };
+        // The glue of what it ends runs in it.
+        if let Act::Ends(_, caps) = cx.here.trace.rows[i].act && is_own {
+            for &k in rows(&cx.here.trace.deps, caps) {
+                if !entered.contains(&k) { entered.push(k) }
+            }
         };
         match cx.here.trace.rows[i].act {
             Names(l) | Gone(l, _) | Ends(l, _) | Owns(l, _) | Code(l) => {
