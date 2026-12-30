@@ -1416,6 +1416,8 @@ fn made_at(cx: &Cx, i: InstId) -> Option<usize> {
 fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) with Checking {
     // A closure's own capability is its caller's, who sees what the closure captures.
     let inner = cx.here.trace.insts[i.0].from is Source::Closure;
+    // How many closures deep that one's own locals are: what lies outside it captured.
+    let own = cx.here.trace.insts[i.0].cap.map(|c| cx.cap_of(c).depth) ?? 0;
     let found = s.reached(cx, of, ERROR);
     // What it takes along but for the capabilities it is given, which their `with`s outlive.
     let taken = Buf::from_slice(of);
@@ -1427,7 +1429,7 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
             // lead to.
             Own => !inner,
             Fields => fields,
-            Local(l) => !inner || cx.local_of(l).depth != 0 || !admits(cx, i, o.node),
+            Local(l) => !inner || cx.local_of(l).depth >= own || !admits(cx, i, o.node),
             State(j) | Inst(j) => if inner {
                 j != i && !admits(cx, i, o.node)
             } else {
@@ -1436,10 +1438,12 @@ fn handed_task(cx: &mut Cx, s: &Nodes, i: InstId, g: &Gain, of: &Buf<Origin>) wi
                 j != i && given && cx.here.self_ is Self_::State(_, _)
                     || is_installed(cx, j) && cx.here.trace.insts[j.0].owner.is_none()
             },
-            // No bound can name what a parameter that is no borrow itself leads to.
-            Behind(l) => {
-                let t = cx.local_of(l).ty;
-                !inner && !(cx.ty(t) is Ty::Borrow(_, _) | Ty::Fn(_))
+            // No bound can name what a parameter that is no borrow itself leads to, nor a closure's what its
+            // own leads to.
+            Behind(l) => if inner {
+                cx.local_of(l).depth >= own || !admits(cx, i, o.node)
+            } else {
+                !(cx.ty(cx.local_of(l).ty) is Ty::Borrow(_, _) | Ty::Fn(_))
             },
             // One that a value here owns ends with that.
             Region(r) => {

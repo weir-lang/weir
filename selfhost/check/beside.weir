@@ -1036,8 +1036,9 @@ fn enter(
     }
 }
 
-// Adds the task that callback parameter `l`, called at row `row` with `caps`, may leave with each that its
-// type has inside what the closure captures (R-Held clause 10).
+// Adds the tasks that `l`, a callback parameter or a box called at row `row` with `caps`, may leave with
+// each: one runs what the closure captured, or enters another of them, as the bound of that one in the
+// type says (R-Held clause 10).
 fn leaves(
     cx: &Cx,
     f: &Follow,
@@ -1046,13 +1047,13 @@ fn leaves(
     caps: Span<InstId>,
     out: &mut Buf<Task>,
 ) with Alloc, Panic {
-    let p = callback_of(cx, l) ?? return;
-    let Ty::Fn(of) = cx.ty(cx.local_of(l).ty) else { return };
+    let p = callback_of(cx, l);
+    let of = called_ty(cx, cx.local_of(l).ty) ?? return;
     for &c in cx.types.caps.at(cx.types.fn_of(of).caps), i in 0usize.. {
         // One not supplied is W-Arity's.
         let on = rows(&cx.here.trace.deps, caps).get(i).copied() ?? return;
         let inside = cx.types.insides.at(cx.types.bound_of(c.bound).inside);
-        if !inside.contains(&Inside::Captures) { continue };
+        if inside.is_empty() { continue };
         // Whichever op takes a task.
         let ops = rows(&cx.prog.ops, cx.prog.effect(c.effect).ops);
         let cross = ops.iter().any(|o| {
@@ -1060,9 +1061,30 @@ fn leaves(
                 && crosses(cx, f, cx.here.row, by_of(cx, on), o.name)
         });
         let made = cx.here.trace.rows[row].line;
-        let task = Task::passed(row, on, Buf::new(), cross, made);
-        task.calls.push(p);
-        out.push(task)
+        for &x in inside {
+            let task = Task::passed(row, on, Buf::new(), cross, made);
+            match x {
+                // What a box captured, the call that leaves the task holds.
+                Inside::Captures => task.calls.push(p ?? continue),
+                Inside::Cap(k) => {
+                    let given = rows(&cx.here.trace.deps, caps).get(usize::from(k)).copied();
+                    task.enters = entering::reached(cx, given ?? continue)
+                },
+                // `formed` refuses it in a callback's type.
+                Inside::Other(_) => continue,
+            };
+            out.push(task)
+        }
+    }
+}
+
+// The type of the closure that a call of a value of type `t` runs: a callback's, or that in a box or a
+// borrow of one.
+fn called_ty(cx: &Cx, t: TyId) -> Option<FnTyId> with Panic {
+    match cx.ty(t) {
+        Ty::Fn(f) | Ty::Dyn(_, _, _, f) => Some(f),
+        Ty::Borrow(_, t) => called_ty(cx, t),
+        _ => None,
     }
 }
 

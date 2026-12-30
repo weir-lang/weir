@@ -4589,7 +4589,7 @@ impl<'p> Checker<'p> {
         self.bound_calls(ctx, flow, &here.calls, span);
         eff.join(here);
         if leaves {
-            self.left_by_callback(ctx, flow, (callee, &sum.bounds, &got), span);
+            self.left_by_callback(ctx, flow, (callee, cb_caps, &sum.bounds, &got), span);
         }
         let cb_ret = ret.map_regions(&cb_region);
         // The body reads through the borrows it is given as they are here (R-Escape clause 1).
@@ -9353,6 +9353,30 @@ impl<'p> Checker<'p> {
         Some(id)
     }
 
+    /// Whether the `with` of `got[i]`, supplied for `caps[i]` at a call of a callback or box, is
+    /// inside what `x` names among them.
+    pub(super) fn is_inside(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (caps, got): (&[CapParam], &[CapInfo]),
+        i: usize,
+        x: &Inside,
+    ) -> bool {
+        Supplied {
+            token_moves: &|ctx: &Ctx, flow: &Flow, c: &CapInfo| {
+                self.token_moves(ctx, flow, c, &fixed())
+            },
+            ctx,
+            flow,
+            unit: (caps, got, (&[], &[])),
+            captures: &BTreeSet::new(),
+            i,
+        }
+        .outside(x)
+        .is_none()
+    }
+
     /// A callee's tasks at a call (R-Held clause 10): a bound `inside(x)` on its capability
     /// parameter `i` says a task through it may depend on what `x` names until that `with`'s
     /// `finally` (R-Bound's lifetime row; a private function infers it from such a task). Where
@@ -9414,8 +9438,7 @@ impl<'p> Checker<'p> {
                         // hands it may perform on `n`'s instance, judged as theirs would be (R-Held
                         // clause 8).
                         Some(d) => {
-                            for &x in c.forwards.iter() {
-                                let deps = d.node.into_iter().collect();
+                            for (x, deps) in forwarded_edges(ctx, c, d) {
                                 let held = Task {
                                     uid: x,
                                     ..task(deps, Vec::new(), VecSet::new())
@@ -10231,6 +10254,23 @@ fn unguarded_across(why: &[&Constraint]) -> Option<Vec<(&'static str, String)>> 
         }
     }
     Some(vals).filter(|v| !v.is_empty())
+}
+
+/// The executors that `c` forwards to, each with what a task entering `d` depends on for an S or
+/// A edge there: all that such a task holds once the `with` of `c` ended (R-Held clause 8).
+pub(super) fn forwarded_edges(
+    ctx: &Ctx,
+    c: &CapInfo,
+    d: &CapInfo,
+) -> Vec<(usize, BTreeSet<usize>)> {
+    if c.forwards.is_empty() {
+        return Vec::new();
+    }
+    let e = call_eff(std::slice::from_ref(d), None, Reach::default(), None);
+    (c.forwards.iter())
+        .map(|&on| (on, edge_nodes(ctx, &e, on)))
+        .filter(|(_, deps)| !deps.is_empty())
+        .collect()
 }
 
 /// The instance nodes of the capabilities in view through which a task's body `e` may take an

@@ -7,6 +7,7 @@
 //! what those write.
 
 use super::apart::Reached;
+use super::calls::forwarded_edges;
 use super::*;
 
 /// What writes region storage beside code that enters a capability, one of the two in a task that
@@ -247,36 +248,55 @@ impl<'p> Checker<'p> {
         (caps, calls.into_iter().collect())
     }
 
-    /// Callback parameter `callee`, whose closure this code does not see, is called with `got`: it
-    /// may leave a task that holds what it captured with each executor whose bound says so (R-Held
-    /// clause 10, `inside(captures)`).
+    /// `callee`, a callback parameter or a `dyn` box, whose closure this code does not see, is
+    /// called with `got`: it may leave with each executor a task that holds what the executor's
+    /// bound names (R-Held clause 10): what the closure captured, or another of `got`, which the
+    /// task enters. What a forwarder is handed is held until its own `with` ends (clause 8).
     pub(super) fn left_by_callback(
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
-        (callee, bounds, got): (&str, &[CapBound], &[CapInfo]),
+        (callee, caps, bounds, got): (&str, &[CapParam], &[CapBound], &[CapInfo]),
         span: Span,
     ) {
-        let Some(of) = ctx.callback_of(callee).map(str::to_string) else {
-            return;
-        };
-        for (c, b) in got.iter().zip(bounds) {
-            if !b.inside().contains(&Inside::Captures) {
-                continue;
-            }
-            for uid in std::iter::once(c.uid).chain(c.forwards.iter().copied()) {
-                let task = Task {
+        let callback = ctx.callback_of(callee).map(str::to_string);
+        for (i, (c, b)) in got.iter().zip(bounds).enumerate() {
+            for x in b.inside() {
+                let task = |uid, deps, enters, of| Task {
                     uid,
-                    deps: BTreeSet::new(),
+                    deps,
                     copies: Vec::new(),
                     values: Vec::new(),
-                    enters: VecSet::new(),
+                    enters,
                     backs: VecSet::new(),
                     body: None,
-                    of: Some(of.clone()),
+                    of,
                     span,
                 };
-                self.hold_task(ctx, flow, &task);
+                match x {
+                    Inside::Captures => {
+                        // One that a box captured is R-Dyn's.
+                        let task = task(c.uid, BTreeSet::new(), VecSet::new(), callback.clone());
+                        self.hold_task(ctx, flow, &task);
+                    }
+                    Inside::Name(n) => {
+                        let j = caps.iter().position(|p| p.name == *n);
+                        let Some(d) = j.and_then(|j| got.get(j)) else {
+                            continue;
+                        };
+                        // Where it is not so, R-Bound has reported the call.
+                        if !self.is_inside(ctx, flow, (caps, got), i, x) {
+                            continue;
+                        }
+                        for (on, deps) in forwarded_edges(ctx, c, d) {
+                            let task = task(on, deps, VecSet::new(), None);
+                            self.hold_task(ctx, flow, &task);
+                        }
+                        let deps = d.node.into_iter().collect();
+                        let task = task(c.uid, deps, VecSet::from([d.uid]), None);
+                        self.hold_task(ctx, flow, &task);
+                    }
+                }
             }
         }
     }
