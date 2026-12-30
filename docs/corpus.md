@@ -9997,6 +9997,8 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-migrate-callback-held-self-token** ❌ R-Migrate
 
+**R-migrate-callback-held-where-the-bound-migrates** ❌ R-Migrate: a function whose bound says `migrates` waits and then calls its callback, whose closure uses what its caller cannot let move
+
 **R-migrate-callee-holds-closure-given-token** ❌ R-Migrate: `both` holds its closure argument `c` across its call of `f`, which migrates; `c` captures `g`, whose handler was given `h`, and `h`'s `once` op takes an `Rc` (R-Migrate clauses 11 and 12, decision 13691)
 
 **A-migrate-closure-uncaptured-token** ✅ R-Migrate: R-migrate-callee-holds-closure-given-token's neighbour: the closure `both` holds names no token, so `h`, used before the call and in scope at the closure, is no capture of it (decision 13692)
