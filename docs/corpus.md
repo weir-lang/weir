@@ -7723,6 +7723,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **A-loan-lending-terminal-throw-inside-a-guard** ✅ R-Loan: a guard reads a loan that the code it guards ended, and the only abort it could answer is a `terminal` one, which runs no guard (value 4)
 
+**R-loan-lent-beside-the-field-of-a-replaced-record** ❌ R-Loan, R-Store: `*s` is given a struct that holds `m`, and a call is handed `m` beside `s.p`
+
 **A-loan-mutex-of-a-struct-that-holds-a-borrow** ✅ R-Loan: a mutex over a struct with a `&mut` field is locked through a borrow of a borrow (value 0)
 
 **A-loan-node-given-a-borrow-its-arena-never-reads** ✅ R-Loan: a borrow of `x` is assigned to a field of a node of an `arena`, which runs no `drop`: `x` is written, then the arena destroyed (value 9)
@@ -7877,6 +7879,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 
 **R-shape-changed-at-the-call** ❌ R-Loan: A-shape-changed-at-the-call's neighbour: `*p` is read again after the call that changed the variant
 
+**A-shape-lent-on-from-a-payload-to-a-closure** ✅ R-ShapeStable: what an `&mut` in a payload leads to goes to a callback in a struct, which points past the enum and not into it
+
 **A-shape-stable-borrow-out-of-a-payload-beside-a-lock** ✅ R-ShapeStable: a closure hands out a borrow of a payload by a function that may lend its other argument, a local, and nothing changes the enum's shape (value 0)
 
 **R-shared-state-atomic-borrowed-mut-in-a-par** ❌ R-SharedState, R-Par: `fetch_add(&mut self.out, …)` borrows `&mut` a field that `Fanout` does not declare `mut`; the branches of the `par` share what it writes besides (R-Par)
@@ -7896,6 +7900,8 @@ Found by running generated, mutated and crossed programs through the toolchain i
 **A-spawn-glue-of-a-type-param-beside-an-int** ✅ `end` ends a value whose `drop` writes the arena's cell while it holds a borrow of `x`, an `Int` of a local, where no such write lands (value 1)
 
 **A-spawn-glue-of-a-type-param-beside-the-state** ✅ the same in a clause, where the borrow is of the handler's own field (value 5)
+
+**A-spawn-lock-behind-the-type-of-an-outer-handler** ✅ R-Spawn clause 13: `go` writes under its lock what the `Rc` it is handed holds, and `Hg` reaches that only by what a perform hands it
 
 **R-spawn-op-of-a-generic-trait-hands-on-its-writer** ❌ R-Spawn: a value made by one op is passed to another by a function generic in it: it owns an arena whose `free` writes the node that the second handler's state reads
 

@@ -1178,7 +1178,7 @@ impl Walk {
             )].from {
                 if let Some(u) = self.f.finally_of(h) {
                     self.enters(cx, i, u, HOPS, &mut Buf::new(), out);
-                    for &(_, x) in &self.published(cx, i, &[u]) { out.push(puts(x)) }
+                    for &(_, x) in &self.published(cx, i, &[u], false) { out.push(puts(x)) }
                 }
             },
             // What a clause does after its `resume` it does where its `with` is left, with what its op
@@ -1189,7 +1189,7 @@ impl Walk {
                 if !cx.lingers.contains(&h) { return };
                 self.clauses(cx, i, HOPS, &mut Buf::new(), out);
                 let us = self.clauses_of(h);
-                for &(_, x) in &self.published(cx, i, &us) { out.push(puts(x)) }
+                for &(_, x) in &self.published(cx, i, &us, false) { out.push(puts(x)) }
             },
             Ends(l, caps) => {
                 // What gives its storage back runs there.
@@ -1214,7 +1214,7 @@ impl Walk {
                 let Source::Installed(h) = cx.here.trace.insts[i.0].from else { return };
                 let u = self.f.clause_of(cx, h, op) ?? return;
                 self.enters(cx, i, u, HOPS, &mut Buf::new(), out);
-                for &(_, x) in &self.published(cx, i, &[u]) { out.push(puts(x)) };
+                for &(_, x) in &self.published(cx, i, &[u], false) { out.push(puts(x)) };
                 let vs = Buf::from_slice(rows(&cx.here.trace.lists, vs));
                 self.handed(cx, u, &vs, out)
             },
@@ -1604,11 +1604,12 @@ impl Walk {
     }
 
     // The storage that units `us` of instance `i` write of what its handler's parameters name, each with
-    // one that it is here, and what the glue of the values that its code ends does.
-    fn published(&self, cx: &mut Cx, i: InstId, us: &[usize]) -> Buf<(Storage, Storage)> with
-        Alloc,
-        Panic,
-    {
+    // one that it is here, and what the glue of the values that its code ends does. Where `held`, only
+    // what the instance reaches by itself: the rest a perform hands a clause, and tells of (clause 13).
+    fn published(&self, cx: &mut Cx, i: InstId, us: &[usize], held: Bool) -> Buf<(
+        Storage,
+        Storage,
+    )> with Alloc, Panic {
         let out: Buf<(Storage, Storage)> = Buf::new();
         let Source::Installed(h) = cx.here.trace.insts[i.0].from else { return out };
         let s = self.f.units_of(h);
@@ -1617,11 +1618,12 @@ impl Walk {
         if !ends && us.iter().all(|u| self.b.puts[*u].writes.is_empty()) { return out };
         let h = cx.prog.handler(h);
         let at = cx.here.trace.inst_of_with(i);
+        let by_itself = !held || unnamed::reaches_params(cx, h, &at);
         for &u in us {
             for &w in &self.b.puts[u].writes {
                 // A region that nothing fixed is no storage of this code's.
                 let counts = match w {
-                    Storage::Past(_) => true,
+                    Storage::Past(_) => by_itself,
                     Of(r) => unnamed::fixes(cx, h, r),
                 };
                 if !counts { continue };
@@ -1670,7 +1672,7 @@ impl Walk {
                 }
             }
         };
-        for &(_, x) in &self.published(cx, i, &[u]) { out.push(puts(x)) };
+        for &(_, x) in &self.published(cx, i, &[u], true) { out.push(puts(x)) };
         if let Source::Installed(h) = cx.here.trace.insts[i.0].from {
             let (h, made) = (cx.prog.handler(h), cx.here.trace.inst_of_with(i));
             for &r in &self.b.puts[u].fills {
@@ -1939,7 +1941,7 @@ impl Walk {
                 let u = self.f.clause_of(cx, h, op) ?? return;
                 self.enters(cx, i, u, HOPS, &mut Buf::new(), out);
                 // What it writes behind its type parameters, by what it is handed here.
-                for &(_, x) in &self.published(cx, i, &[u]) { out.push(puts(x)) };
+                for &(_, x) in &self.published(cx, i, &[u], false) { out.push(puts(x)) };
                 self.handed(cx, u, &args, out)
             },
         }
@@ -2024,7 +2026,7 @@ impl Walk {
         let us: Buf<usize> = Buf::new();
         for u in usize::from(s.at)..usize::from(s.at + s.len) { us.push(u) };
         let writes: Buf<(Storage, Buf<Storage>)> = Buf::new();
-        for &(w, x) in &self.published(cx, i, &us) {
+        for &(w, x) in &self.published(cx, i, &us, false) {
             if let Some(k) = writes.iter().position(|p| p.0 == w) {
                 writes[k].1.push(x)
             } else {
@@ -2235,7 +2237,7 @@ impl Walk {
         let at = cx.here.trace.insts[i.0];
         let Source::Installed(h) = at.from else { return out };
         let us = self.clauses_of(h);
-        for &(_, x) in &self.published(cx, i, &us) { out.push(x) };
+        for &(_, x) in &self.published(cx, i, &us, true) { out.push(x) };
         if us.iter().any(|u| self.b.puts[*u].fields) {
             let held: Buf<TyId> = Buf::new();
             unnamed::made_of(cx, i, &mut held);
