@@ -791,6 +791,12 @@ impl<r> String in r {
         self.bytes.try_extend_from_slice(run)
     }
 
+    /// Appends `v`'s text within the spare capacity: never allocates, and answers `false`, the
+    /// string unchanged, when it does not fit. A literal goes in as `"…".as_view()`.
+    pub fn try_push_utf8(&mut self, v: Utf8View) -> Bool {
+        self.bytes.try_extend_from_slice(v.b)
+    }
+
     /// Appends `b` where it is UTF-8 and U+FFFD for each maximal invalid subpart (Unicode's
     /// "substitution of maximal subparts"), so any bytes can be shown as text. Each sequence
     /// is appended whole, so an allocation that aborts leaves the text of a prefix of `b`.
@@ -877,6 +883,62 @@ impl<r> String in r {
         } else {
             false
         }
+    }
+
+    /// Puts `by` in the place of the bytes `lo..hi` and answers `true` when `lo <= hi <=
+    /// byte_len()` and both are character boundaries; else answers `false`, the string unchanged
+    /// (Rust's `replace_range`, which panics there). An empty range inserts, an empty `by`
+    /// removes. The text after `hi` moves once, O(n); it allocates only to grow, before anything
+    /// moves, so an allocation that aborts leaves the string as it was.
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::from_str("let naïve = 1;");
+    ///     println(&s.replace_range(4, 10, "wise".as_view()));
+    ///     println(&s.replace_range(8, 8, ": Int".as_view()));
+    ///     s.println();
+    /// }
+    ///
+    /// //> true
+    /// //> true
+    /// //> let wise: Int = 1;
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn replace_range(&mut self, lo: usize, hi: usize, by: Utf8View) -> Bool with Alloc in r {
+        if self.get(lo, hi).is_none() { return false };
+        let by = by.b;
+        let room = hi -% lo;
+        let (over, more) = if by.len() <= room { (by, b"") } else { (&by[..room], &by[room..]) };
+        // What the range has no room for goes in at its end: the one step that may abort, and it
+        // aborts before it writes.
+        if hi <= self.bytes.len() { self.bytes.insert_bytes(hi, more) };
+        for &x in over, i in 0.. {
+            let at = lo +% i;
+            if at < self.bytes.len() { self.bytes[at] = x }
+        };
+        self.cut(lo +% over.len(), hi);
+        true
+    }
+
+    /// Cuts it at byte offset `at` and answers the text from there on as a new string of its
+    /// region, or `None`, the string unchanged, unless `at` is a character boundary at most
+    /// `byte_len()` (Rust's `split_off`, which panics there). It keeps its capacity. O(what is
+    /// cut off), one allocation, made first.
+    pub fn split_off(&mut self, at: usize) -> Option<String in r> with Alloc in r {
+        if at <= self.bytes.len() && self.is_char_boundary(at) {
+            Some(String { bytes: self.bytes.split_off(at) })
+        } else {
+            None
+        }
+    }
+
+    /// Gives back the storage past its length ([`Buf::shrink_to_fit`]), for a text built once and
+    /// then kept.
+    pub fn shrink_to_fit(&mut self) with Alloc in r {
+        self.bytes.shrink_to_fit()
     }
 
     /// Removes and returns its last `char`, `None` when it is empty.
@@ -983,6 +1045,31 @@ impl<r> String in r {
     /// ```
     pub fn push_fmt<T: Display>(&mut self, x: &T) with Alloc in r {
         append_fmt(&mut self.bytes, x)
+    }
+
+    /// Appends `x`'s text whole within the spare capacity, or answers `false` with the string
+    /// unchanged: [`String::push_fmt`] where nothing may allocate, `x` formatted once. For a
+    /// string reused line after line, sized once.
+    ///
+    /// ```weir
+    /// use std::string::{String, println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let s = String::with_capacity(8);
+    ///     for n in [7, 1234, 56] {
+    ///         let took = s.try_push_fmt(f"<{n}>");
+    ///         println(f"{took} {s}");
+    ///     }
+    /// }
+    ///
+    /// //> true <7>
+    /// //> false <7>
+    /// //> true <7><56>
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn try_push_fmt<T: Display>(&mut self, x: &T) -> Bool {
+        try_append_fmt(&mut self.bytes, x)
     }
 
     /// Appends `x` right-aligned: after as many `fill` `char`s as bring it to `width` code
@@ -2068,6 +2155,20 @@ pub fn append_fmt<T: Display, r>(out: &mut Buf<u8> in r, x: &T) with Alloc in r 
         out.reserve(n);
         lost = 0
     }
+}
+
+/// As [`append_fmt`], within the spare capacity: appends `x`'s whole text, or answers `false` with
+/// `out` unchanged. It never allocates, so it formats into a buffer inside code whose row has no
+/// `Alloc`.
+pub fn try_append_fmt<T: Display, r>(out: &mut Buf<u8> in r, x: &T) -> Bool {
+    let lost = 0usize;
+    let start = out.len();
+    with Spare(out, &mut lost) { x.fmt() };
+    if lost == 0 { return true };
+    while start < out.len() {
+        let _ = out.pop();
+    };
+    false
 }
 
 /// Appends each text put to `out`: `with ToBuf(&mut out) { … }` serves [`Fmt`], so what is written
