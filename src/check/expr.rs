@@ -2708,6 +2708,8 @@ impl<'p> Checker<'p> {
             }
         }
         if !written.is_empty() {
+            // Its body is not followed here: it may write whatever a parameter lent the value.
+            ctx.note_reaches_all(&flow.reach(origins));
             let msg = || {
                 "this runs drop glue that writes, through the `&mut`s the destroyed value holds, what a cross-thread child captures".to_string()
             };
