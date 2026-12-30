@@ -1,0 +1,150 @@
+// Entries moved in and out of a `BTreeMap<String, String>` against sorted lists of numbers:
+// `append`, `split_off`, `into_iter` from both ends and left early, `pop_first_if`, and the set's
+// `symmetric_difference`, over random sets of keys. After every step `check` proves the tree. A
+// refused allocation (`FailAfter`) leaves both maps of an `append` and the map of a `split_off` as
+// they were. With an argument, larger maps and more of them (a native run's).
+use std::alloc::{FailAfter};
+use std::btree::{BTreeMap, BTreeSet};
+use std::buf::{Buf};
+use std::env::{args_len};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_ok};
+
+fn draw(s: &mut u64, n: u64) -> u64 with Panic {
+    *s = *s *% 6364136223846793005 +% 1442695040888963407;
+    (*s >> 33) % n
+}
+
+fn key(i: u64) -> String with Alloc {
+    String::from_fmt(f"k{1000000 +% i}")
+}
+
+// About `n` keys below `max`, each with `tag` for value, and the same ascending.
+fn some(s: &mut u64, n: u64, max: u64, tag: Str) -> (BTreeMap<String, String>, Buf<u64>) with
+    Alloc,
+    Panic,
+{
+    let m: BTreeMap<String, String> = BTreeMap::new();
+    let has: Buf<u64> = Buf::new();
+    for _ in 0..n {
+        let i = draw(s, max);
+        if m.insert(key(i), String::from_str(tag)).is_none() { has.push(i) }
+    };
+    has.sort();
+    (m, has)
+}
+
+fn holds(m: &BTreeMap<String, String>, has: &Buf<u64>) with Alloc, Panic {
+    assert_ok(m.check());
+    assert_eq(m.len(), has.len());
+    for (k, _) in m, i in 0.. { assert(k == &key(has[i]), "another key") }
+}
+
+fn union(a: &Buf<u64>, b: &Buf<u64>) -> Buf<u64> with Alloc {
+    let all = a.clone();
+    all.extend_from_slice(b);
+    all.sort();
+    all.dedup();
+    all
+}
+
+fn append(s: &mut u64, n: u64, k: u64) -> usize with Alloc, Panic {
+    let (m, a) = some(s, n, 2 * n + 1, "old");
+    let (o, b) = some(s, k, 2 * n + 1, "new");
+    let refused = 0;
+    let all = union(&a, &b);
+    loop {
+        let done = with FailAfter(refused) {
+            m.append(&mut o);
+            Some(())
+        };
+        if done.is_some() { break };
+        refused += 1;
+        holds(&m, &a);
+        holds(&o, &b)
+    };
+    holds(&m, &all);
+    holds(&o, &Buf::new());
+    for (k, v) in &m {
+        let of_other = b.iter().any(|i| &key(*i) == k);
+        assert(v.as_bytes() == if of_other { b"new" } else { b"old" }, "whose value")
+    };
+    // The emptied map serves on.
+    let _ = o.insert(key(3), String::new());
+    assert_ok(o.check());
+    refused
+}
+
+fn split(s: &mut u64, n: u64) -> usize with Alloc, Panic {
+    let (m, a) = some(s, n, 2 * n + 1, "v");
+    let at = draw(s, 2 * n + 2);
+    let refused = 0;
+    let tail = loop {
+        let got = with FailAfter(1 + refused) { Some(m.split_off(&key(at))) };
+        if let Some(t) = got { break t };
+        refused += 1;
+        holds(&m, &a)
+    };
+    let from = a.iter().filter(|i| **i < at).count();
+    holds(&tail, &a.split_off_checked(from));
+    holds(&m, &a);
+    refused
+}
+
+fn taken(s: &mut u64, n: u64) with Alloc, Panic {
+    let (m, a) = some(s, n, 2 * n + 1, "v");
+    let below = draw(s, n + 1);
+    let least = key(below);
+    let i = 0;
+    while let Some((k, _)) = m.pop_first_if(|k, _| k.cmp(&least) is Less) {
+        assert(k == key(a[i]), "the least comes first");
+        i += 1
+    };
+    let a = a.split_off_checked(i);
+    assert(a.first().is_none_or(|x| *x >= below), "all below are taken");
+    holds(&m, &a);
+    let leave = draw(s, 4).wrap::<usize>();
+    let it = m.into_iter();
+    assert_eq(it.len(), a.len());
+    let (lo, hi) = (0, a.len());
+    while hi -| lo > leave {
+        assert(it.next().is_some_and(|(k, _)| k == key(a[lo])), "a key from the front");
+        lo += 1;
+        if lo == hi { break };
+        hi -= 1;
+        assert(it.next_back().is_some_and(|(k, _)| k == key(a[hi])), "a key from the back")
+    }
+}
+
+fn apart(s: &mut u64, n: u64) with Alloc, Panic {
+    let (_m, a) = some(s, n, 2 * n + 1, "");
+    let (_o, b) = some(s, draw(s, n + 1), 2 * n + 1, "");
+    let x: BTreeSet<u64> = BTreeSet::from_iter(a.iter().copied());
+    let y: BTreeSet<u64> = BTreeSet::from_iter(b.iter().copied());
+    let want: BTreeSet<u64> = BTreeSet::from_iter(x.difference(&y).copied());
+    let back: BTreeSet<u64> = BTreeSet::from_iter(y.difference(&x).copied());
+    want.append(&mut back);
+    assert_ok(want.check());
+    assert(x.symmetric_difference(&y).copied().eq(want.iter().copied()), "in exactly one");
+    assert(
+        y.symmetric_difference(&x).copied().eq(want.iter().copied()),
+        "in exactly one, asked the other way",
+    )
+}
+
+fn main() -> usize with Alloc, Env, Panic {
+    let s = 77u64;
+    let refused = 0;
+    let (rounds, most) = if args_len() == 0 { (5u64, 22u64) } else { (3000, 400) };
+    for r in 0..rounds {
+        let n = if r < 2 { r } else { draw(&mut s, most) };
+        refused += append(&mut s, n, draw(&mut s, n + 9));
+        refused += split(&mut s, n);
+        taken(&mut s, n);
+        apart(&mut s, n)
+    };
+    refused
+}
+
+//> outcome: value 30
+//> trace:
