@@ -41,8 +41,8 @@
 //!   ([`Dir::metadata`], [`Dir::symlink_metadata`], [`Dir::try_exists`]), syncs its names,
 //!   reads, writes or copies a whole file at once ([`Dir::read_all`], [`Dir::read_all_within`] of a
 //!   bounded size, [`Dir::read_to_string`], [`Dir::write_all`], [`Dir::copy`]), removes a whole
-//!   tree ([`Dir::remove_dir_all`]; a [`Walk`] goes through one), and makes a [`TempDir`], which
-//!   removes itself.
+//!   tree ([`Dir::remove_dir_all`]; a [`Walk`] goes through one). A [`std::tempdir::TempDir`] is a
+//!   directory that removes itself.
 //! - [`Reader`], a file opened only to read: [`Reader::read_at`], [`Reader::read_exact_at`],
 //!   [`Reader::size`], [`Reader::read_to_end`], [`Reader::metadata`], and [`Reader::read_next`],
 //!   which makes it a source for `std::io`'s readers, by the line or by the record.
@@ -1235,8 +1235,8 @@ impl Dir {
         beneath(symlink_errno(&self.fd, original, link))
     }
 
-    /// The whole of the file `path`, in the region the caller names. A FIFO is read as Rust's
-    /// `fs::read` reads one: it waits for a writer and then for its end, so a walk keeps what
+    /// The whole of the file `path`, in the region the caller names. A FIFO is no file with
+    /// offsets, and `NotSeekable`; opening one waits for a writer all the same, so a walk keeps what
     /// `metadata(path)` or [`std::glob::Paths::next_file`] says is a file. A file another program
     /// writes may be of any size: [`Dir::read_all_within`].
     pub fn read_all<r>(&self, path: &[u8]) -> Result<Buf<u8> in r, ErrorKind> with
@@ -1355,32 +1355,39 @@ impl Dir {
     /// cap-std's `Dir::copy`), created if missing and emptied, and answers their count. 64 KiB at a
     /// time on the stack, with no allocation. `to` naming the file `from` is, through a link or
     /// another name of it, is `InvalidInput`, where Rust's `fs::copy` empties the file it was to
-    /// read. The copy has the default permissions, not `from`'s, as [`Dir::write_atomic`]'s has; on
-    /// an error `to` holds what was written before it.
+    /// read. The copy has the default permissions, not `from`'s, as [`Dir::write_atomic`]'s has. A
+    /// `from` that cannot be read, a FIFO among them (`NotSeekable`), fails before `to` is touched; a
+    /// later error leaves in `to` what was written before it.
     pub fn copy(&self, from: &[u8], to_dir: &Dir, to: &[u8]) -> Result<usize, ErrorKind> with Fs {
         let r = self.open(from)?;
         let m = r.metadata()?;
         if m.is_dir() { return Err(IsADirectory) };
+        let chunk = Pages { b: [0u8; READ_BYTES] };
+        // Before the target is touched: what cannot be read empties nothing.
+        let n = read_some(&r.fd, &mut chunk.b, 0)?;
         if let Ok(t) = to_dir.metadata(to) { if m.same_file(t) { return Err(InvalidInput) } };
         let w = to_dir.create(to)?;
-        let chunk = Pages { b: [0u8; READ_BYTES] };
-        loop {
-            let n = r.read_at(&mut chunk.b, w.position())?;
-            if n == 0 { break };
-            w.write_all(&chunk.b[..n])?
+        while 0 < n <= READ_BYTES {
+            w.write_all(&chunk.b[..n])?;
+            n = read_some(&r.fd, &mut chunk.b, w.position())?
         };
-        let n = w.position();
+        let done = w.position();
         w.close()?;
-        Ok(n)
+        Ok(done)
     }
 
     /// Removes the directory `path` and everything beneath it (Rust's `fs::remove_dir_all`). A
     /// symbolic link is removed and never followed: one at `path`, one beneath it, and one that takes
     /// the place of a directory while this runs, since each directory entered is checked to be the
     /// one that was listed. A file at `path` is `NotADirectory`, nothing there `NotFound`, and a path
-    /// that names no entry (``, `.`, `a/..`) `InvalidInput`, before anything is removed. Any depth
-    /// is walked with at most three descriptors open, the names yet to be removed held in memory. On
-    /// an error it stops, and what was removed is gone.
+    /// that names no entry (``, `.`, `a/..`) `InvalidInput`, before anything is removed. On an error
+    /// it stops, and what was removed is gone. A directory another program fills again after it was
+    /// emptied is `DirectoryNotEmpty`, tried once.
+    ///
+    /// The names yet to be removed are held in memory, a listing for each directory it is inside of,
+    /// and at most [`NEAR_DIRS`] descriptors and three more are open: a directory it comes back to is
+    /// opened from the nearest one kept, so depth adds little to the cost of an entry (an open a
+    /// directory, each of a path that is mostly short).
     ///
     /// ```weir
     /// use std::error::{ErrorKind};
@@ -1416,49 +1423,47 @@ impl Dir {
         let inside = Levels::new();
         // What each directory of `inside` is, to know it again.
         let are: Buf<Metadata> = Buf::new();
-        let below = Some(m);
-        let here = None;
-        loop {
-            if let Some(m) = below {
-                let d = self.enter(&at, m)?;
-                inside.enter(&d, at.len())?;
-                are.push(m);
-                here = Some(d);
-                below = None
-            };
-            let (Some(d), Some(l)) = (&here, inside.top()) else { break };
-            while let Some((name, _)) = l.listing.get(l.next) {
-                match d.remove(name) {
+        let near = Near::new();
+        let here = same_dir(self.open_deep(top)?, m)?;
+        inside.enter(&here, at.len())?;
+        are.push(m);
+        while let Some(l) = inside.top() {
+            let below = None;
+            while let Some((name, _)) = l.listing.get(l.done) {
+                match here.remove(name) {
                     Ok(()) | Err(NotFound) => (),
-                    // Entered only as what stands there now, a link not followed.
-                    Err(DirectoryNotEmpty) => {
-                        below = Some(d.symlink_metadata(name)?);
+                    Err(DirectoryNotEmpty) if !l.tried => {
+                        // Entered only as what stands there now, a link not followed.
+                        let m = here.symlink_metadata(name)?;
+                        below = Some((same_dir(here.open_dir(name)?, m)?, m));
                         at.push(b'/');
                         at.extend_from_slice(name);
                         break
                     },
                     Err(e) => return Err(e),
                 };
-                l.next +%= 1
+                l.done +%= 1;
+                l.tried = false
             };
-            if below.is_some() { continue };
+            if let Some((d, m)) = below {
+                l.tried = true;
+                inside.enter(&d, at.len())?;
+                are.push(m);
+                here = d;
+                continue
+            };
             // Empty: back in the directory that holds it, whose turn removes it, this time empty.
             inside.leave();
             let _ = are.pop();
-            let (Some(up), Some(&m)) = (inside.top(), are.last()) else { break };
-            at.truncate(up.len);
-            here = Some(self.enter(&at, m)?)
+            let len = match inside.top() {
+                Some(up) => up.len,
+                None => break,
+            };
+            let Some(&m) = are.last() else { break };
+            at.truncate(len);
+            here = same_dir(near.reach(self, &at, len)?, m)?
         };
         self.remove(top)
-    }
-
-    // The directory `path`, opened, which must be the one `m` was read of: `NotADirectory` when a
-    // link or another directory has taken its name since.
-    fn enter(&self, path: &[u8], m: Metadata) -> Result<Dir, ErrorKind> with Fs {
-        if !m.is_dir() { return Err(NotADirectory) };
-        let d = self.open_deep(path)?;
-        if !m.same_file(d.dir_metadata()?) { return Err(NotADirectory) };
-        Ok(d)
     }
 
     // The directory `path`, which may be longer than `PATH_MAX`, the longest the kernel takes: a
@@ -1481,29 +1486,6 @@ impl Dir {
             None => self.open_dir(rest),
             Some(d) => d.open_dir(rest),
         }
-    }
-
-    /// Makes a directory of its own beneath this one, for files that are to go when the work ends:
-    /// see [`TempDir`]. Its name is `.tmp-` and 4 hexadecimal digits, the first not taken, so making
-    /// one costs a call for each that stands there already; when all 65536 are, `AlreadyExists`.
-    pub fn temp_dir(&self) -> Result<TempDir, ErrorKind> with Fs {
-        let name = [0u8; TEMP_NAME];
-        put_at(&mut name, 0, b".tmp-");
-        for n in 0..ATOMIC_TRIES {
-            put_hex(&mut name, 5, n, 4);
-            match self.mkdir(&name) {
-                Ok(()) => match self.open_dir(&name) {
-                    Ok(dir) => return Ok(TempDir { parent: self, name, dir, there: true }),
-                    Err(e) => {
-                        let _ = self.remove(&name);
-                        return Err(e)
-                    },
-                },
-                Err(AlreadyExists) => (),
-                Err(e) => return Err(e),
-            }
-        };
-        Err(AlreadyExists)
     }
 
     /// Replaces the file `path` with exactly `data` so that a reader, or the disk after a crash,
@@ -1636,9 +1618,6 @@ impl Dir {
     }
 }
 
-// `.tmp-` and four digits.
-const TEMP_NAME: usize = 9;
-
 // The directories a walk is inside of, the outermost first: `all[..depth]`, those past it keeping
 // their buffers for the next ones entered.
 struct Levels {
@@ -1646,11 +1625,110 @@ struct Levels {
     depth: usize,
 }
 
-// A directory of a walk: its entries, the next to take, and the length of its path.
+// A directory of a walk: its entries, how many were taken, whether the next was entered before
+// (`remove_dir_all`), and the length of its path. Its field names, as those of every type here, are
+// no function's that reaches a `use` of LAZY_STD_USES (src/surface/lazy.rs).
 struct Level {
     listing: Listing,
-    next: usize,
+    done: usize,
+    tried: Bool,
     len: usize,
+}
+
+/// The directories [`Dir::remove_dir_all`] and a [`Walk`] keep open on the way to a deep one.
+pub const NEAR_DIRS: usize = 8;
+
+// Below this many bytes of path nothing is kept open on the way.
+const NEAR_SPAN: usize = 256;
+
+// Directories kept open above the one a walk is in, `dirs[..count]`, each at the first `lens[i]`
+// bytes of its path, so that coming back up a tree of depth n does not open n paths from its top.
+// They are placed halfway, again and again, from the last one kept to the directory wanted: going up
+// from there meets each in turn, and places the ones between.
+struct Near {
+    dirs: [Option<Dir>; NEAR_DIRS],
+    lens: [usize; NEAR_DIRS],
+    count: usize,
+}
+
+impl Near {
+    fn new() -> Near {
+        Near {
+            dirs: [None, None, None, None, None, None, None, None],
+            lens: [0; NEAR_DIRS],
+            count: 0,
+        }
+    }
+
+    // The directory `path` beneath `top`, of whose path the walk is still inside of the first `known`
+    // bytes: what is kept below that is of another branch, and closed.
+    fn reach(&mut self, top: &Dir, path: &[u8], known: usize) -> Result<Dir, ErrorKind> with Fs {
+        while known < self.last_len() {
+            let _ = self.pop();
+        };
+        if 0 < path.len() && self.last_len() == path.len() {
+            if let Some(d) = self.pop() { return Ok(d) }
+        };
+        // Full, and far: placed anew.
+        if self.count == NEAR_DIRS && path.len() / 16 < path.len() -| self.last_len() {
+            while 0 < self.count {
+                let _ = self.pop();
+            }
+        };
+        loop {
+            let from = self.last_len();
+            let start = if 0 < from { from +% 1 } else { 0 };
+            if path.len() < start { return Err(InputOutputError) };
+            let rest = &path[start..];
+            let n = self.count;
+            let cut = if n < NEAR_DIRS && NEAR_SPAN <= rest.len() { halfway(rest) } else { None };
+            let to = cut ?? rest.len();
+            if rest.len() < to { return Err(InputOutputError) };
+            let part = &rest[..to];
+            let d = match self.last_dir() {
+                Some(near) => near.open_deep(part)?,
+                None => top.open_deep(part)?,
+            };
+            if cut.is_none() { return Ok(d) };
+            if n < NEAR_DIRS {
+                self.dirs[n] = Some(d);
+                self.lens[n] = start +% to;
+                self.count = n + 1
+            }
+        }
+    }
+
+    fn last_len(&self) -> usize {
+        let n = self.count;
+        if 0 < n <= NEAR_DIRS { self.lens[n - 1] } else { 0 }
+    }
+
+    fn last_dir(&self) -> Option<&Dir> {
+        let n = self.count;
+        if 0 < n <= NEAR_DIRS { self.dirs[n - 1].as_ref() } else { None }
+    }
+
+    fn pop(&mut self) -> Option<Dir> {
+        let n = self.count;
+        if 0 < n <= NEAR_DIRS {
+            self.count = n - 1;
+            self.dirs[n - 1].take()
+        } else {
+            None
+        }
+    }
+}
+
+// Where a `/` past the middle of `path` stands, none when its last name is as long as that.
+fn halfway(path: &[u8]) -> Option<usize> {
+    let i = find(path, path.len() / 2, b'/');
+    if i < path.len() { Some(i) } else { None }
+}
+
+// `d` when it is the directory `m` was read of: `NotADirectory` when a link or another directory
+// has taken its name since.
+fn same_dir(d: Dir, m: Metadata) -> Result<Dir, ErrorKind> with Fs {
+    if m.is_dir() && m.same_file(d.dir_metadata()?) { Ok(d) } else { Err(NotADirectory) }
 }
 
 impl<r> Levels in r {
@@ -1664,13 +1742,14 @@ impl<r> Levels in r {
         Alloc in r portable,
     {
         if self.all.len() <= self.depth {
-            self.all.push(Level { listing: Listing::new(), next: 0, len: 0 })
+            self.all.push(Level { listing: Listing::new(), done: 0, tried: false, len: 0 })
         };
         let depth = self.depth;
         if self.all.len() <= depth { return Err(InputOutputError) };
         let l = self.all.get_mut(depth);
         d.list(&mut l.listing)?;
-        l.next = 0;
+        l.done = 0;
+        l.tried = false;
         l.len = len;
         self.depth = depth +% 1;
         Ok(())
@@ -1686,95 +1765,14 @@ impl<r> Levels in r {
     }
 }
 
-/// A directory that removes itself, with all that is in it, when it is dropped: at the end of its
-/// scope, by a `?` past it, or when its task is cancelled. Made by [`Dir::temp_dir`] beneath a
-/// directory it borrows; [`TempDir::dir`] is where its files go. A single temporary file is a file in
-/// one. The removal waits for the file system even in a cancelled task, and its error is dropped:
-/// [`TempDir::close`] answers it. It allocates as [`Dir::remove_dir_all`] does, where nothing may
-/// fail, so a function that holds one has an `Alloc {alloc: tail} portable` in its row, as the
-/// root's is. A killed process leaves its directory behind, and others on the host may read it, as
-/// they may any new directory: std sets no mode.
-///
-/// A result made whole beside its place, then given its name; the scratch file goes on both paths:
-///
-/// ```weir
-/// use std::error::{ErrorKind};
-/// use std::fs::{Dir, Fs};
-/// use std::memfs::{MemFs, root};
-/// use std::string::{println};
-///
-/// fn build(dir: &Dir, broken: Bool) -> Result<Unit, ErrorKind> with
-///     Fs,
-///     Alloc {alloc: tail} portable,
-/// {
-///     let t = dir.temp_dir()?;
-///     t.dir().write_all(b"part", b"half")?;
-///     if broken { return Err(InvalidData) };
-///     t.persist(b"out")
-/// }
-///
-/// fn main() with Alloc, Loopback, Panic, Stdout {
-///     with MemFs(slots());
-///     let dir = root().expect("a root");
-///     println(f"{build(&dir, true):?} {dir.names().expect("names").len()}");
-///     println(f"{build(&dir, false):?} {dir.read_all(b"out/part").is_ok()}")
-/// }
-///
-/// //> Err(InvalidData) 0
-/// //> Ok(()) true
-/// //> outcome: value ()
-/// //> trace:
-/// ```
-pub struct TempDir {
-    parent: &Dir,
-    name: [u8; TEMP_NAME],
-    dir: Dir,
-    // Whether `name` is still this directory's.
-    there: Bool,
-} drop with Fs portable, Alloc {alloc: tail} portable {
-    if self.there {
-        shield {
-            let _ = self.parent.remove_dir_all(&self.name);
-        }
-    }
-}
-
-impl TempDir {
-    /// The directory.
-    pub fn dir(&self) -> &Dir {
-        &self.dir
-    }
-
-    /// Its name beneath the directory it was made in, for a program given a path.
-    pub fn name(&self) -> &[u8] {
-        &self.name
-    }
-
-    /// Renames it to `to`, beneath the directory it was made in, to stay: an empty directory at `to`
-    /// is replaced, one that is not is `DirectoryNotEmpty`. On an error it is still temporary, and
-    /// another name may be tried. The files in it and the new name are durable once each was synced
-    /// ([`Writer::sync`], [`Dir::sync`]).
-    pub fn persist(&mut self, to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
-        if !self.there { return Err(NotFound) };
-        self.parent.rename(&self.name, to)?;
-        self.there = false;
-        Ok(())
-    }
-
-    /// Removes it, answering the first error, which the drop does not. One that was persisted stays.
-    pub fn close(self) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} portable {
-        if !self.there { return Ok(()) };
-        self.there = false;
-        self.parent.remove_dir_all(&self.name)
-    }
-}
-
 /// A walk of all that is beneath a directory, a name at a time, in the order of the names, each
 /// directory before what is in it: [`Walk::next`] answers a [`WalkEntry`], its path and kind. A
 /// symbolic link is answered as one and not followed, so a walk ends whatever the links say (a name
 /// that turns from a directory into a link between its listing and its turn is followed, to
-/// somewhere beneath the same [`Dir`]). It keeps a listing for each directory it is inside of and no
-/// descriptor between two calls, at any depth, and its buffers serve one directory after another.
+/// somewhere beneath the same [`Dir`]). It keeps a listing for each directory it is inside of, its buffers
+/// serving one directory after another, and at most [`NEAR_DIRS`] descriptors and one more, at any
+/// depth: a directory it comes back to is opened from the nearest one kept. They close with it, so it
+/// is dropped where there is an `Fs`.
 /// `**` patterns are [`std::glob::glob_in`]'s, one directory's entries [`Dir::list`]'s.
 ///
 /// The files of a tree, a directory of build outputs passed over:
@@ -1815,8 +1813,13 @@ pub struct Walk {
     inside: Levels,
     // The path of the entry answered last, or of the directory to be entered.
     path: Buf<u8>,
-    // Whether `path` is a directory to enter first.
-    enter: Bool,
+    // Whether `path` is a directory whose entries come next.
+    pending: Bool,
+    // The directory listed last, open, and the length of its path: what is entered next is mostly in
+    // it.
+    here: Option<Dir>,
+    here_len: usize,
+    near: Near,
 }
 
 /// What [`Walk::next`] answers.
@@ -1835,7 +1838,14 @@ impl<r> Walk in r {
     /// path answered starts with it. Nothing is read before the first [`Walk::next`].
     pub fn new(path: &[u8]) -> Walk in r with Alloc in r {
         let at: Buf<u8> in r = Buf::from_slice(path);
-        Walk { inside: Levels::new(), path: at, enter: true }
+        Walk {
+            inside: Levels::new(),
+            path: at,
+            pending: true,
+            here: None,
+            here_len: 0,
+            near: Near::new(),
+        }
     }
 
     /// The next entry beneath `dir`, the same at every call. The walk holds its path until the next
@@ -1845,25 +1855,22 @@ impl<r> Walk in r {
         Fs,
         Alloc in r portable,
     {
-        if self.enter {
-            let r = match dir.open_deep(&self.path) {
-                Ok(d) => self.inside.enter(&d, self.path.len()),
-                Err(e) => Err(e),
-            };
+        if self.pending {
+            let r = self.descend(dir);
             // Only now, so that a call an allocation ended is made again.
-            self.enter = false;
+            self.pending = false;
             r?
         };
         loop {
             let Some(l) = self.inside.top() else { return Ok(None) };
-            if let Some((name, kind)) = l.listing.get(l.next) {
+            if let Some((name, kind)) = l.listing.get(l.done) {
                 while l.len < self.path.len() {
                     let _ = self.path.pop();
                 };
                 if 0 < l.len && !self.path.ends_with(b"/") { self.path.push(b'/') };
                 self.path.extend_from_slice(name);
-                l.next +%= 1;
-                self.enter = kind.is_dir();
+                l.done +%= 1;
+                self.pending = kind.is_dir();
                 let depth = self.inside.depth;
                 return Ok(Some(WalkEntry { path: self.path.as_bytes(), kind, depth }))
             };
@@ -1871,9 +1878,31 @@ impl<r> Walk in r {
         }
     }
 
+    // Opens the directory `path` and lists it.
+    fn descend(&mut self, dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc in r portable {
+        let up = match self.inside.top() {
+            Some(l) => l.len,
+            None => 0,
+        };
+        let len = self.path.len();
+        // The walk leaves a directory only once all in it is done, so the one listed last, when its
+        // path is as long as that of the directory `path` is in, is that directory.
+        let start = if 0 < up < len && self.path[up - 1] != b'/' { up +% 1 } else { up };
+        let d = match &self.here {
+            Some(h) if self.here_len == up && 0 < up && start <= len => {
+                h.open_dir(&self.path[start..])?
+            },
+            _ => self.near.reach(dir, &self.path, up)?,
+        };
+        self.inside.enter(&d, len)?;
+        self.here = Some(d);
+        self.here_len = len;
+        Ok(())
+    }
+
     /// Passes over what is in the directory [`Walk::next`] answered last.
     pub fn skip_dir(&mut self) {
-        self.enter = false
+        self.pending = false
     }
 
     /// The path of the entry answered last, or of the directory that could not be read.
@@ -2030,7 +2059,7 @@ struct Pages: align(4096) {
 // Appends the bytes of `fd` from offset 0 to `out` until end of file, reserving its size first:
 // each read into a chunk on a page boundary, then appended in one copy. The count appended. A file
 // of more than `max` bytes is `TooLong`: by its size before a byte is read or room made, by what it
-// gives where its size does not say (a FIFO, a file that grows).
+// gives where its size does not say (`/proc`, a file that grows).
 fn read_rest<r>(fd: &Fd, out: &mut Buf<u8> in r, max: usize) -> Result<usize, ErrorKind> with
     Fs,
     Alloc in r portable,
@@ -2047,7 +2076,21 @@ fn read_rest<r>(fd: &Fd, out: &mut Buf<u8> in r, max: usize) -> Result<usize, Er
     }
 }
 
-// `read_rest` through `chunk`; a count past the chunk is `InputOutputError`.
+// One read of `fd` into `b` from `off`, asked again when a signal interrupted it; a count past `b` is
+// `InputOutputError`.
+fn read_some(fd: &Fd, b: &mut [u8], off: usize) -> Result<usize, ErrorKind> with
+    Fs ensures Ok(n) => n <= b.len {
+    loop {
+        let r = read_at_errno(fd, b, off);
+        match kinded_count(r, b.len()) {
+            Err(Interrupted) => (),
+            Ok(n) => return Ok(n),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// `read_rest` through `chunk`.
 fn read_through<r>(
     fd: &Fd,
     out: &mut Buf<u8> in r,
@@ -2056,8 +2099,7 @@ fn read_through<r>(
 ) -> Result<usize, ErrorKind> with Fs, Alloc in r portable {
     let at = 0usize;
     loop {
-        let r = read_at_errno(fd, chunk, at);
-        let n = kinded_count(r, chunk.len())?;
+        let n = read_some(fd, chunk, at)?;
         if n == 0 { return Ok(at) };
         let left = max -| at;
         if left < n {
@@ -2073,14 +2115,9 @@ fn read_through<r>(
 fn read_whole(fd: &Fd, b: &mut [u8], off: usize) -> Result<Unit, ErrorKind> with Fs {
     let done = 0usize;
     while done < b.len() {
-        let rest = &mut b[done..];
-        let r = read_at_errno(fd, rest, off +% done);
-        match kinded_count(r, rest.len()) {
-            Ok(0) => return Err(UnexpectedEof),
-            Ok(n) => done +%= n,
-            Err(Interrupted) => (),
-            Err(e) => return Err(e),
-        }
+        let n = read_some(fd, &mut b[done..], off +% done)?;
+        if n == 0 { return Err(UnexpectedEof) };
+        done +%= n
     };
     Ok(())
 }
@@ -2157,7 +2194,7 @@ impl Reader {
 
     /// [`Reader::read_to_end`] of a file of at most `max` bytes, for one another program writes. A
     /// longer one is `Err(TooLong)`: its size says so before anything is read or allocated, and
-    /// where it does not (a FIFO, `/proc`), `out` has grown by its first `max` bytes.
+    /// where it does not (a file of `/proc`, one that grows), `out` has grown by its first `max` bytes.
     pub fn read_to_end_within<r>(
         &self,
         out: &mut Buf<u8> in r,

@@ -506,7 +506,10 @@ fn pull(
 ) -> Result<usize, ErrorKind> ensures Ok(n) => n <= b.len {
     loop {
         match from(b) {
-            Ok(n) => return if n <= b.len() { Ok(n) } else { Err(InputOutputError) },
+            Ok(n) => {
+                if b.len() < n { return Err(InputOutputError) };
+                return Ok(n)
+            },
             Err(Interrupted) => (),
             Err(e) => return Err(e),
         }
@@ -522,7 +525,10 @@ fn push(
     loop {
         match to(b) {
             Ok(0) => return Err(WriteZero),
-            Ok(n) => return if n <= b.len() { Ok(n) } else { Err(InputOutputError) },
+            Ok(n) => {
+                if b.len() < n { return Err(InputOutputError) };
+                return Ok(n)
+            },
             Err(Interrupted) => (),
             Err(e) => return Err(e),
         }
@@ -647,10 +653,10 @@ pub fn read_rest<r>(
 ///     with StdoutWrite;
 ///     let at = 0usize;
 ///     let n = copy(
-///         &mut [0u8; 8],
 ///         1024,
 ///         |b| read_slice(b"longer than the scratch\n", &mut at, b),
 ///         |b| Write.write(b),
+///         &mut [0u8; 8],
 ///     );
 ///     n.unwrap_or(0)
 /// }
@@ -660,10 +666,10 @@ pub fn read_rest<r>(
 /// //> trace:
 /// ```
 pub fn copy(
-    scratch: &mut [u8],
     max: usize,
     from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
     to: fn(&[u8]) -> Result<usize, ErrorKind>,
+    scratch: &mut [u8],
 ) -> Result<usize, ErrorKind> requires 0 < scratch.len {
     let left = max;
     loop {
@@ -676,7 +682,8 @@ pub fn copy(
     }
 }
 
-/// The bytes a [`ReadBuffer`] holds: the longest line [`ReadBuffer::next_line`] answers.
+/// The bytes a [`ReadBuffer`] holds: the longest line [`ReadBuffer::next_line`] answers, its `\n`
+/// included.
 pub const READ_BUFFER: usize = 4096;
 
 // Decision 4847. The source is a callback of each call and not a field or a type parameter: a
@@ -834,7 +841,17 @@ impl ReadBuffer {
         from: fn(&mut [u8]) -> Result<usize, ErrorKind>,
     ) -> Result<Bool, ErrorKind> {
         let n = b.len();
-        if READ_BUFFER < n { return read_record(b, |c| self.read(c, from)) };
+        if READ_BUFFER < n {
+            // Not `read_record` over `|c| self.read(c, from)`: a closure that holds `from` pins the
+            // task to its thread, and a socket's `recv` may move it.
+            let done = 0usize;
+            while done < b.len() {
+                let k = self.read(&mut b[done..], from)?;
+                if k == 0 { return if done == 0 { Ok(false) } else { Err(UnexpectedEof) } };
+                done +%= k
+            };
+            return Ok(true)
+        };
         let held = self.peek(n, from)?;
         if held.len() != n { return if held.is_empty() { Ok(false) } else { Err(UnexpectedEof) } };
         b.copy_from_slice(held);
@@ -844,7 +861,8 @@ impl ReadBuffer {
 
     /// The source's next line, its `\n` included (the last line of an input that does not end in
     /// one has none), viewed where it was read: no copy and no allocation. `Ok(None)` at the end. A
-    /// line longer than [`READ_BUFFER`] is `Err(TooLong)` with none of it taken: every call answers
+    /// line with no `\n` in its first [`READ_BUFFER`] bytes, a last one of just that many too, is
+    /// `Err(TooLong)` with none of it taken: every call answers
     /// so until [`ReadBuffer::skip_until`] has passed it, or [`ReadBuffer::read_line`] read it. The
     /// view is of the buffer, so it is used, or copied, before the next call.
     pub fn next_line(
@@ -947,6 +965,7 @@ impl ReadBuffer {
                 };
                 // A record longer than what is held goes on in the next read.
                 out.extend_from_slice(held);
+                self.at = end;
                 left -= len;
                 some = true
             };
@@ -987,7 +1006,7 @@ pub const WRITE_BUFFER: usize = 4096;
 /// failed; code that writes through the effect [`Write`] needs none over a [`BufWrite`].
 ///
 /// `linear`: [`WriteBuffer::finish`] consumes one, so that the last bytes are not left behind, and
-/// `discard w;` gives them up. An abort past a live one drops them. A sink's error loses nothing
+/// [`WriteBuffer::abandon`] gives them up. An abort past a live one drops them. A sink's error loses nothing
 /// that is held: [`WriteBuffer::flush`] may be called until it answers `Ok`, and `finish` after it
 /// writes nothing.
 ///
@@ -1109,6 +1128,12 @@ impl WriteBuffer {
         self.at = 0;
         self.end = 0;
         Ok(())
+    }
+
+    /// Ends the buffer with what it holds given up, for a sink that is gone: how many bytes that was.
+    pub fn abandon(self) -> usize {
+        let WriteBuffer { buf: _buf, at, end } = self;
+        end -| at
     }
 
     /// Gives what it holds to the sink and ends the buffer: the last call of each.

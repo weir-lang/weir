@@ -122,6 +122,21 @@ fn a_last_failure_is_finishs_answer() with Alloc, Panic {
     assert_eq(w.finish(|_b| Ok(0)), Err(WriteZero))
 }
 
+#[test]
+fn a_buffer_for_a_sink_that_is_gone_is_given_up() with Alloc, Panic {
+    let w = WriteBuffer::new();
+    assert_eq(w.write_all(b"abc", |_b| Err(Other)), Ok(()));
+    let taken = false;
+    assert_eq(
+        w.flush(|_b| {
+            taken = !taken;
+            if taken { Ok(1) } else { Err(BrokenPipe) }
+        }),
+        Err(BrokenPipe),
+    );
+    assert_eq(w.abandon(), 2)
+}
+
 fn left(to: fn(&[u8]) -> Result<usize, ErrorKind>) -> Result<Unit, ErrorKind> {
     let w = WriteBuffer::new();
     w.write_all(b"held", to)?;
@@ -149,10 +164,15 @@ fn a_buffer_is_a_source() with Alloc, Panic {
     let r = ReadBuffer::new();
     assert(r.next_line(from) == Ok(Some(b"one\n")), "the line");
     let out: Buf<u8> = Buf::new();
-    let n = copy(&mut [0u8; 3], 100, |b| r.read(b, from), |b| {
-        out.extend_from_slice(b);
-        Ok(b.len())
-    });
+    let n = copy(
+        100,
+        |b| r.read(b, from),
+        |b| {
+            out.extend_from_slice(b);
+            Ok(b.len())
+        },
+        &mut [0u8; 3],
+    );
     assert_eq(n, Ok(8));
     assert(&out[..] == b"the rest", "what the line left")
 }
