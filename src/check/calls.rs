@@ -3300,6 +3300,10 @@ impl<'p> Checker<'p> {
                     let t = &inner.locals[m];
                     m != nid
                         && match t.kind {
+                            // No borrow of a closure leads into what it captured.
+                            LocalKind::Var(_) if matches!(t.ty(), Ty::Fn(..)) => {
+                                self.idx.may_point_at_code(l.ty())
+                            }
                             LocalKind::Var(_) | LocalKind::SelfField { .. } => {
                                 self.idx.may_borrow_into(l.ty(), t.ty())
                             }
@@ -4750,8 +4754,7 @@ impl<'p> Checker<'p> {
                     lent.extend(first..ctx.locals.len());
                     // The lock is a call of the body on the payload: what it writes through its
                     // parameter is its footprint (`end_lock`).
-                    let referents =
-                        self.mut_reach(ctx, flow, flow.origins(id).clone(), Grain::Nodes);
+                    let referents = self.mut_reach(ctx, flow, flow.origins(id).clone());
                     ctx.param_foots.push(ParamFoot {
                         index: usize::MAX,
                         local: id,
@@ -9895,10 +9898,8 @@ impl<'p> Checker<'p> {
             // storage (R-Store clause 3, R-RegionRef clause 3), as an assignment through the
             // handle is (decision 12634). Written `&p`, the payload lies where an assignment to
             // `p` would land (`store_cell`): an `Rc` cell, which takes no borrow, or a region's
-            // storage. Else it lies past a handle the argument reaches whose payload holds a
-            // mutex in place (`mx = &*o` names `o`), or that storage it reaches holds in place
-            // with a `Mutex` of the argument's type in its payload (its handled `Lock` positions: `mx =
-            // &*h.r` names `h`). Each such landing is judged: the `&Mutex` may be the mutex in
+            // storage. Else it lies past a handle in storage the argument reaches (`mx = &*h.r`
+            // names `h`) whose payload holds a `Mutex` of the argument's type, or may. Each such landing is judged: the `&Mutex` may be the mutex in
             // any of them, which no field order decides.
             let binder = |r: &str| ctx.region_binder(r).ok_or_else(|| r.to_string());
             let cell = match &a.tys[0] {
@@ -9924,36 +9925,28 @@ impl<'p> Checker<'p> {
                     });
                     let mut found: Vec<Landing> = Vec::new();
                     for x in storage {
-                        match super::init::storage_ty(&ctx.locals[x]) {
-                            Ty::RRef(r, i) | Ty::Gen(r, i)
-                                if self.holder_positions(i).holds_lock() =>
-                            {
-                                found.push(Landing::Region(binder(r), Some((**i).clone())));
-                            }
-                            Ty::Rc(_, _, i) if self.holder_positions(i).holds_lock() => {
-                                found.push(Landing::Rc)
-                            }
-                            t => {
-                                let positions = self.holder_positions(t);
-                                let cells = (positions.list.iter())
-                                    .filter(|p| {
-                                        p.kind == PosKind::Lock
-                                            && !p.lent
-                                            && self.carries_borrow(&p.ty)
-                                            && self.idx.may_write_into(
-                                                &a.tys[0],
-                                                &Ty::Mutex(Box::new(p.ty.clone())),
-                                            )
-                                    })
-                                    .filter_map(|p| p.handle.clone());
-                                found.extend(cells.map(|c| match c {
-                                    Ty::RRef(r, i) | Ty::Gen(r, i) => {
-                                        Landing::Region(binder(&r), Some(*i))
-                                    }
-                                    _ => Landing::Rc,
-                                }));
-                            }
-                        }
+                        let l = &ctx.locals[x];
+                        // A by-value parameter's referent stands for what its borrows point to.
+                        let by_value =
+                            l.kind == LocalKind::Referent && !matches!(l.ty(), Ty::Borrow(..));
+                        let positions = self.holder_positions(super::init::storage_ty(l));
+                        let cells = (positions.list.iter())
+                            .filter(|p| !p.lent || by_value)
+                            .filter(|p| match p.kind {
+                                PosKind::Lock => {
+                                    let mutex = Ty::Mutex(Box::new(p.ty.clone()));
+                                    self.carries_borrow(&p.ty)
+                                        && self.idx.may_write_into(&a.tys[0], &mutex)
+                                }
+                                // A type parameter's value may hold one it does not show.
+                                PosKind::Cell => self.holder_positions(&p.ty).opaque,
+                                PosKind::Mut => false,
+                            })
+                            .filter_map(|p| p.handle.clone());
+                        found.extend(cells.map(|c| match c {
+                            Ty::RRef(r, i) | Ty::Gen(r, i) => Landing::Region(binder(&r), Some(*i)),
+                            _ => Landing::Rc,
+                        }));
                     }
                     found
                 }

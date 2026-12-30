@@ -626,14 +626,13 @@ impl<'p> Checker<'p> {
     /// that storage holds (`holds_mut`): each holder's frontier (R-Store clause 9) of what it
     /// holds (`held_in`), judged by the holder's storage type. The one walk of where a write
     /// through an `&mut` lands, however reached (R-Loan clause 15): a call's `write_behind` and
-    /// code handed a value (`value_writes`). With `Grain::Atoms` an element range is not walked
-    /// past: it stands for its elements alone (R-Disjoint).
+    /// code handed a value (`value_writes`). An element range is walked past through what its
+    /// elements hold, never through the storage they lie in (R-Disjoint).
     pub(super) fn mut_reach(
         &self,
         ctx: &Ctx,
         flow: &Flow,
         mut seen: BTreeSet<usize>,
-        grain: Grain,
     ) -> BTreeSet<usize> {
         let mutable = |x: usize| self.holds_mut(ctx, flow, x);
         let mut work: Vec<usize> = seen.iter().copied().filter(|&x| mutable(x)).collect();
@@ -693,7 +692,7 @@ impl<'p> Checker<'p> {
     fn lent_by_state(&self, ctx: &Ctx, flow: &Flow, s: usize) -> BTreeSet<usize> {
         let held = self.held_by_state(ctx, flow, s);
         let first = self.frontier(ctx, flow, (None, Taken::Stored), &held);
-        let mut out = self.mut_reach(ctx, flow, first, Grain::Nodes);
+        let mut out = self.mut_reach(ctx, flow, first);
         out.retain(|&x| !ctx.loan_marker(x));
         out
     }
@@ -855,7 +854,7 @@ impl<'p> Checker<'p> {
             None if matches!(ty, Ty::Param(_)) && self.is_copy(ty) => BTreeSet::new(),
             None => reach(origins).into_iter().filter(mutable).collect(),
         };
-        self.mut_reach(ctx, flow, seen, grain)
+        self.mut_reach(ctx, flow, seen)
     }
 
     /// What local `id` may write when the code holding it runs. A Δ_inst instance in handler

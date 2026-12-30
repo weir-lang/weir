@@ -2672,7 +2672,7 @@ impl<'p> Checker<'p> {
             t.insert(root);
             t
         } else if lends {
-            self.mut_reach(ctx, flow, BTreeSet::from([root]), Grain::Atoms)
+            self.mut_reach(ctx, flow, BTreeSet::from([root]))
         } else {
             BTreeSet::from([root])
         };

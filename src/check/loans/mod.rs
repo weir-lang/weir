@@ -634,7 +634,7 @@ impl Checker<'_> {
         // another there was taken through being that one's origin alone (`q = &mut *(*x).r`
         // reaches no `*x`).
         let behind = |from: BTreeSet<usize>| {
-            let mut reached = self.mut_reach(ctx, flow, from.clone(), Grain::Nodes);
+            let mut reached = self.mut_reach(ctx, flow, from.clone());
             let lent: BTreeSet<usize> = (reached.iter())
                 .flat_map(|&x| {
                     let own = Vec::from_iter(taken(flow.origins(x)));
@@ -1953,7 +1953,7 @@ impl Checker<'_> {
         base: &BTreeSet<usize>,
     ) -> BTreeSet<usize> {
         let storage = |x: usize| !ctx.loan_marker(x) && ctx.locals[x].kind != LocalKind::Frame;
-        let reached = self.mut_reach(ctx, flow, base.clone(), Grain::Nodes);
+        let reached = self.mut_reach(ctx, flow, base.clone());
         (reached.into_iter())
             .filter(|&x| !base.contains(&x) && storage(x))
             .collect()
