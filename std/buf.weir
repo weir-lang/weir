@@ -556,9 +556,10 @@ impl<T> ExactSizeIterator for BufIter<T> {
 
 impl<T, r> Buf<T> in r {
     /// Consumes the buffer into an iterator over its elements, first to last, by value: `for s
-    /// in xs.into_iter()` takes each element out. A pull is `with Free`, so an adapter that
+    /// in xs.into_iter()` takes each element out, and `rev()` takes them last to first. O(1): the
+    /// elements stay where they are until pulled. A pull is `with Free`, so an adapter that
     /// drops items (`filter`, `skip`) may drop owned ones, a `String`. Dropping the iterator
-    /// destroys the elements left and frees the storage.
+    /// destroys the elements left, first to last, and frees the storage.
     ///
     /// ```weir
     /// use std::buf::{Buf};
@@ -577,26 +578,63 @@ impl<T, r> Buf<T> in r {
     /// //> trace:
     /// ```
     pub fn into_iter(self) -> BufIntoIter<T> in r {
-        self.reverse();
-        BufIntoIter { b: self }
+        let n = self.len;
+        // Safety: the elements are the iterator's from here, whose glue destroys them.
+        unsafe { self.len = 0 };
+        BufIntoIter { b: self, i: 0, j: n }
     }
 }
 
-// The consumed buffer reversed in place, so each pull is a `pop` (no `unsafe`), and the
-// iterator's glue is the buffer's: it destroys the elements left and frees the storage. The
-// buffer is a field, never moved out for a pull, so an item may hold a borrow (decision 7041;
-// it was `Option<Buf<T>>` under `T: owned`, 5351). A pull performs nothing; its row is `Free`
-// so that an adapter over it may destroy owned items with it (decision 5352).
-/// The iterator `Buf::into_iter` returns: the buffer's elements by value, owning those left.
+// The slots `i..j` of `b`'s storage hold the elements left, and `b` counts none, so its glue only
+// frees the storage. A pull moves its element out of the slot and the cursor past it at once: the
+// glue here destroys exactly what no pull took, and nothing in it runs between a slot's two
+// states. The buffer stays a field, so an item may hold a borrow (decision 7041). A pull performs
+// nothing; its row is `Free` so that an adapter over it may destroy owned items with it (decision
+// 5352).
+/// The iterator `Buf::into_iter` returns: the buffer's elements by value, from either end,
+/// owning those left.
 pub struct BufIntoIter<T> {
     b: Buf<T>,
+    i: usize,
+    j: usize,
+} drop with Free in home {
+    unsafe { for k in self.i..self.j { destroy_raw(ptr_offset(self.b.data, k)) } }
 }
 
 impl<T> Iterator for BufIntoIter<T> {
     type Item = T;
 
     fn next(&mut self) -> Option<T> with Free {
-        self.b.pop()
+        let i = self.i;
+        if i < self.j {
+            unsafe {
+                self.i = i +% 1;
+                Some(ptr_read(ptr_offset(self.b.data, i)))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DoubleEndedIterator for BufIntoIter<T> {
+    type Item = T;
+
+    fn next_back(&mut self) -> Option<T> with Free {
+        if self.i < self.j {
+            unsafe {
+                self.j -%= 1;
+                Some(ptr_read(ptr_offset(self.b.data, self.j)))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> ExactSizeIterator for BufIntoIter<T> {
+    fn len(&self) -> usize {
+        self.j -% self.i
     }
 }
 
