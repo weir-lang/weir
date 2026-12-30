@@ -1,0 +1,76 @@
+// `chunks_mut` and `chunks_exact_mut` with its `into_remainder`, against the shared `chunks`,
+// `chunks_exact` and `remainder` over every length to 9 and every chunk to 10: the same lengths,
+// and each element written once, by the chunk that holds it. Then the adapters, `collect` of all
+// chunks at once, elements that own storage, and a chunk of 0.
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::panic::{catch_panic};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+fn main() with Alloc, Panic, Stdout {
+    for n in 0..10usize {
+        for w in 1..11usize {
+            let v: Buf<usize> = Buf::new();
+            for i in 0..n { v.push(i) };
+            let whole = v.clone();
+            for (k, c) in v.chunks_mut(w).enumerate() {
+                assert_eq(c.len(), whole.chunks(w).nth(k).unwrap().len());
+                for x in c { *x += 100 * (k + 1) }
+            };
+            for i in 0..n { assert_eq(v[i], i + 100 * (i / w + 1)) };
+
+            let v = whole.clone();
+            let it = v.chunks_exact_mut(w);
+            let k = 0usize;
+            while let Some(c) = it.next() {
+                assert_eq(c.len(), w);
+                for x in c { *x += 100 * (k + 1) };
+                k += 1
+            };
+            assert(it.next() is None, "ended");
+            let rest = it.into_remainder();
+            assert_eq(rest.len(), whole.chunks_exact(w).remainder().len());
+            rest.fill(7);
+            assert_eq(k, n / w);
+            for i in 0..n { assert_eq(v[i], if i < n / w * w { i + 100 * (i / w + 1) } else { 7 }) }
+        }
+    };
+
+    let v: Buf<Int> = Buf::from_slice(&[1, 2, 3, 4, 5]);
+    v.chunks_mut(2).take(2).for_each(|c| c.reverse());
+    println(f"{v:?}");
+    let firsts: Int = v.chunks_mut(2).map(|c| {
+        c.fill(0);
+        c.len().wrap::<Int>()
+    }).sum();
+    println(f"{firsts} {v:?}");
+    let all: Buf<&mut [Int]> = v.chunks_mut(2).collect();
+    for c in &mut all, i in 1.. { c.fill(i.wrap::<Int>()) };
+    destroy all;
+    println(f"{v:?}");
+    let names = [String::from_str("a"), String::from_str("b"), String::from_str("c")];
+    for c in names.chunks_mut(2) { for s in c { *s = String::from_str("d") } };
+    println(f"{names[0]}{names[1]}{names[2]}");
+    println(f"{*v.chunks_exact_mut(2).into_remainder().first().unwrap()}");
+    assert(
+        catch_panic(|| {
+            v.chunks_mut(0).count();
+        }).is_err(),
+        "chunks of 0",
+    );
+    assert(
+        catch_panic(|| {
+            v.chunks_exact_mut(0).count();
+        }).is_err(),
+        "exact chunks of 0",
+    )
+}
+
+//> [2, 1, 4, 3, 5]
+//> 5 [0, 0, 0, 0, 0]
+//> [1, 1, 2, 2, 3]
+//> ddd
+//> 3
+//> outcome: value ()
+//> trace:

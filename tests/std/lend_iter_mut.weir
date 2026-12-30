@@ -1,43 +1,54 @@
-// `std::lend::LendMut` over `iter_mut()`'s cursor on a `Buf`, a slice and an array: `filter`
-// and `take` lend `&mut` elements on, each written in place; `map` makes a value of each
-// (bumping it as it reads) and is a `std::iter::Iterator`; `for_each` visits each. An empty
-// view lends nothing, and `take(0)` pulls nothing.
+// `std::lend::LendMut` over a cursor of the program's own, which lends one slot again and again: a
+// buffer it refills at each pull, as a reader of records does, so an item cannot outlive the next
+// pull. `filter` and `take` lend it on, `map` makes a value of each and is a
+// `std::iter::Iterator`, `for_each` visits each; `take(0)` pulls nothing.
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::lend::{LendMut};
-use std::slice::{iter_mut};
 use std::string::{println};
 
-fn main() -> Int with Alloc, Panic, Stdout {
-    let v: Buf<Int> = Buf::new();
-    for i in 1..9 { v.push(i) };
-    // `filter`: the even elements, doubled in place.
-    for x in v.iter_mut().filter(|x| *x % 2 == 0) { *x = *x *% 2 };
-    // `take`: the first three, plus 100.
-    for x in v.iter_mut().take(3) { *x = *x +% 100 };
-    // `filter`, then `take`, then `for_each`: the first two above 10, negated.
-    v.iter_mut().filter(|x| *x > 10).take(2).for_each(|x| { *x = 0 -% *x });
-    // `map`: each element read and set to 1, the old values summed as an `Iterator`.
-    let a = [5, 6, 7];
-    let old = a.iter_mut().map(|x| {
-        let o = *x;
-        *x = 1;
-        o
-    }).sum();
-    // A slice of the buffer, `take(0)`, and an empty array.
-    let pulls = 0;
-    if 6 <= v.len() { iter_mut(&mut v[4..6]).for_each(|x| { *x = *x *% 10 }) };
-    for _x in v.iter_mut().take(0) { pulls = pulls +% 1 };
-    let e: [Int; 0] = [0; 0];
-    for _x in e.iter_mut().filter(|_x| true) { pulls = pulls +% 1 };
-    let s = 0;
-    for x in &v { s = s +% *x };
-    println(f"{v[0]} {v[1]} {v[2]} {v[3]} {v[4]} {v[5]} {v[6]} {v[7]}");
-    println(f"old {old}, a {a[0]} {a[1]} {a[2]}, pulls {pulls}");
-    s
+// The first `left` runs of a row that doubles: `[1]`, `[2, 2]`, `[3, 3, 3]`, ….
+struct Rows {
+    row: Buf<Int>,
+    left: usize,
+    pulls: usize,
 }
 
-//> -101 -104 103 8 50 120 7 16
-//> old 18, a 1 1 1, pulls 0
-//> outcome: value 99
+impl Rows {
+    fn new(left: usize) -> Rows with Alloc {
+        Rows { row: Buf::new(), left, pulls: 0 }
+    }
+}
+
+impl LendMut<Buf<Int>> for Rows {
+    fn next(&mut self) -> Option<&{self} mut Buf<Int>> with Alloc {
+        if self.left == self.pulls { return None };
+        self.pulls +%= 1;
+        let n = self.pulls;
+        self.row.clear();
+        self.row.resize(n, n.wrap::<Int>());
+        Some(&mut self.row)
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    for r in Rows::new(3) {
+        r.push(0);
+        println(f"{*r:?}")
+    };
+    for r in Rows::new(6).filter(|r| r.len() % 2 == 0).take(2) { println(f"even {*r:?}") };
+    println(f"{Rows::new(4).map(|r| r.len()).sum()}");
+    Rows::new(2).for_each(|r| println(f"visit {*r:?}"));
+    for r in Rows::new(2).take(0) { println(f"{*r:?}") }
+}
+
+//> [1, 0]
+//> [2, 2, 0]
+//> [3, 3, 3, 0]
+//> even [2, 2]
+//> even [4, 4, 4, 4]
+//> 10
+//> visit [1]
+//> visit [2, 2]
+//> outcome: value ()
 //> trace:
