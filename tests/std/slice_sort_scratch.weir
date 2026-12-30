@@ -1,0 +1,212 @@
+// `sort_by_with_scratch` against the stable `sort_by`: every array of up to 6 elements over 3
+// keys, and random and shaped ones of 0 to 100 elements with every kind of room (one slot, too
+// little for the longer merges, half), each element carrying its place, so
+// an order that is not stable shows. The scratch keeps its elements and its length. Elements that
+// own storage are each there once afterwards, also when a comparison panics part way.
+use std::buf::{Buf};
+use std::panic::{catch_panic};
+use std::string::{String, joined, println};
+use std::test::{assert, assert_eq};
+
+struct Lcg: copy forget {
+    s: u64,
+}
+
+impl Lcg {
+    fn next(&mut self, m: u64) -> usize requires 0 < m {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        ((self.s >> 33) % m).wrap::<usize>()
+    }
+}
+
+fn check(v: &Buf<(usize, usize)>, room: usize) with Alloc, Panic {
+    let want = v.clone();
+    want.sort_by(|a, b| a.0 < b.0);
+    let got = v.clone();
+    let scratch: Buf<(usize, usize)> = Buf::with_capacity(room + 1);
+    scratch.push((7, 7));
+    got.sort_by_with_scratch(&mut scratch, |a, b| a.0 < b.0);
+    assert(got == want, "not the stable order");
+    assert(scratch == Buf::from_slice(&[(7, 7)]), "the scratch's own element")
+}
+
+// Array `k` of the `3^n` of `n` keys, each beside its place.
+fn nth(n: usize, k: usize) -> Buf<(usize, usize)> with Alloc {
+    let v = Buf::with_capacity(n);
+    let k = k;
+    for i in 0..n {
+        v.push((k % 3, i));
+        k /= 3
+    };
+    v
+}
+
+fn small(n: usize, from: usize, to: usize) with Alloc, Panic {
+    for k in from..to { check(&nth(n, k), 1) }
+}
+
+// `n` elements of shape `k`: few keys, many keys, ascending, descending, a sawtooth, two runs.
+fn shape(g: &mut Lcg, n: usize, k: usize) -> Buf<(usize, usize)> with Alloc {
+    let v = Buf::with_capacity(n);
+    for i in 0..n {
+        let key = match k {
+            0 => g.next(4),
+            1 => g.next(1000),
+            2 => i / 2,
+            3 => n -% i,
+            4 => i % 10,
+            _ => if i < n / 2 { i *% 2 } else { (i -% n / 2) *% 2 +% 1 },
+        };
+        v.push((key, i))
+    };
+    v
+}
+
+fn shapes(n: usize, from: usize, to: usize) with Alloc, Panic {
+    let g = Lcg { s: 5 };
+    for k in from..to { for room in [0, 5, n / 2] { check(&shape(&mut g, n, k), room) } }
+}
+
+// Sorts 40 names with a comparison that panics at call `at`, for each `at`: the elements are the
+// same ones, each once. Answers how many sorts were stopped.
+fn stops(ats: &[usize]) -> usize with Alloc, Panic {
+    let stopped = 0;
+    for &at in ats {
+        let g = Lcg { s: 9 };
+        let names: Buf<String> = Buf::new();
+        for _i in 0..40usize { names.push(String::from_fmt(&(100 + g.next(900)))) };
+        let was = names.clone();
+        was.sort();
+        let room: Buf<String> = Buf::with_capacity(20);
+        let calls = 0;
+        if catch_panic(|| {
+            names.sort_by_with_scratch(&mut room, |a, b| {
+                calls += 1;
+                if calls == at { panic("enough") };
+                a < b
+            })
+        }).is_err() {
+            stopped += 1
+        };
+        names.sort();
+        assert_eq(String::from_fmt(&joined(&names, " ")), String::from_fmt(&joined(&was, " ")));
+    };
+    stopped
+}
+
+fn main() with Alloc, Panic, Stdout {
+    small(0, 0, 1);
+    small(1, 0, 3);
+    small(2, 0, 9);
+    small(3, 0, 27);
+    let v = [30, 10, 20];
+    v.sort_with_scratch(&mut Buf::with_capacity(1));
+    println(f"{&v[..]:?}");
+
+    println(f"{stops(&[1, 2, 40, 90])} stopped")
+}
+
+#[test]
+fn arrays_of_four() with Alloc, Panic {
+    small(4, 0, 81)
+}
+
+#[test]
+fn arrays_of_five() with Alloc, Panic {
+    small(5, 0, 243)
+}
+
+#[test]
+fn arrays_of_six_a() with Alloc, Panic {
+    small(6, 0, 183)
+}
+
+#[test]
+fn arrays_of_six_b() with Alloc, Panic {
+    small(6, 183, 365)
+}
+
+#[test]
+fn arrays_of_six_c() with Alloc, Panic {
+    small(6, 365, 547)
+}
+
+#[test]
+fn arrays_of_six_d() with Alloc, Panic {
+    small(6, 547, 729)
+}
+
+#[test]
+fn shapes_of_a_run_a() with Alloc, Panic {
+    for n in [15, 16, 17, 18] { shapes(n, 0, 3) }
+}
+
+#[test]
+fn shapes_of_a_run_b() with Alloc, Panic {
+    for n in [15, 16, 17, 18] { shapes(n, 3, 6) }
+}
+
+#[test]
+fn shapes_of_two_runs_a() with Alloc, Panic {
+    for n in [31, 33] { shapes(n, 0, 3) }
+}
+
+#[test]
+fn shapes_of_two_runs_b() with Alloc, Panic {
+    for n in [31, 33] { shapes(n, 3, 6) }
+}
+
+#[test]
+fn shapes_of_three_runs_a() with Alloc, Panic {
+    for n in [47] { shapes(n, 0, 3) }
+}
+
+#[test]
+fn shapes_of_three_runs_b() with Alloc, Panic {
+    for n in [47] { shapes(n, 3, 6) }
+}
+
+#[test]
+fn shape_0_of_100() with Alloc, Panic {
+    shapes(100, 0, 1)
+}
+
+#[test]
+fn shape_1_of_100() with Alloc, Panic {
+    shapes(100, 1, 2)
+}
+
+#[test]
+fn shape_2_of_100() with Alloc, Panic {
+    shapes(100, 2, 3)
+}
+
+#[test]
+fn shape_3_of_100() with Alloc, Panic {
+    shapes(100, 3, 4)
+}
+
+#[test]
+fn shape_4_of_100() with Alloc, Panic {
+    shapes(100, 4, 5)
+}
+
+#[test]
+fn shape_5_of_100() with Alloc, Panic {
+    shapes(100, 5, 6)
+}
+
+#[test]
+fn stopped_in_the_runs() with Alloc, Panic {
+    assert_eq(stops(&[3, 5, 8, 20, 60, 110]), 6)
+}
+
+#[test]
+fn stopped_in_the_merges() with Alloc, Panic {
+    assert_eq(stops(&[150, 180, 200, 215, 225, 235]), 6)
+}
+
+//> [10, 20, 30]
+//> 4 stopped
+//> outcome: value ()
+//> trace:
