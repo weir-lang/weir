@@ -273,6 +273,8 @@ pub struct Lending {
     pub instead: Buf<(u32, Dep, Dep)>,
     // What the callback of each lock was lent, and what holds the mutex.
     pub payloads: Buf<(Dep, BitSet<Dep>)>,
+    // The locals that lead to an `&mut` under a lock alone.
+    pub locked: BitSet<Dep>,
 }
 
 pub fn meets(a: &BitSet<Dep>, b: &BitSet<Dep>) -> Bool {
@@ -307,6 +309,7 @@ impl Lending {
             backed: Buf::new(),
             instead: Buf::new(),
             payloads: Buf::new(),
+            locked: BitSet::new(),
         }
     }
 
@@ -1474,10 +1477,13 @@ impl Lending {
         out
     }
 
-    // Whether the storage that loan `l`, shared, lends holds one of the `&mut`s `through`.
+    // Whether the storage that loan `l`, shared, lends holds one of the `&mut`s `through`, which that keeps
+    // from being written through: not those that a lock lends, whatever other borrow or handle leads there.
     fn freezes(&self, l: &Loan, through: &BitSet<Dep>) -> Bool with Alloc, Panic {
         if l.holder || through.is_empty() { return false };
-        meets(&self.contents(&l.at.base), through)
+        let base = l.at.base.clone();
+        base.difference_with(&self.locked);
+        !base.is_empty() && meets(&self.contents(&base), through)
     }
 
     // Whether `l`, shared, is of what holds a mutex, and all of `through` that it freezes is what a lock

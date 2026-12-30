@@ -1,0 +1,49 @@
+// surface-only A-loan-lock-writes-beside-borrows-of-the-mutex ✅ what a lock writes through the `&mut` its payload holds ends no borrow of the mutex, whatever leads to it: another `Rc`, a callee, a struct that holds one, a borrow of such a struct (R-Footprint clause 11, decision 17094)
+//~ OUTCOME value 6724
+struct S {
+    w: &mut Int,
+    n: Int,
+}
+
+struct Held {
+    m: &Mutex<S>,
+}
+
+fn sets(m: &Mutex<S>, k: Int) with Lock {
+    m.with_lock(|t| { *t.w = k })
+}
+
+fn through(h: &Held, k: Int) with Lock {
+    sets(h.m, k)
+}
+
+fn gets(m: &Mutex<S>) -> Int with Lock {
+    m.with_lock(|t| *t.w)
+}
+
+fn counted() -> Int with Alloc, Free, Lock {
+    let x = 1;
+    let k = rc(mutex(S { w: &mut x, n: 0 }));
+    let j = &k;
+    let i = rc_clone(j);
+    i.with_lock(|t| { *t.w = 6 });
+    let a = gets(&**j);
+    k.with_lock(|t| { *t.w = 7 });
+    a *% 10 +% gets(&*i)
+}
+
+fn main() -> Int with Alloc, Free, Lock {
+    let x = 1;
+    let m = mutex(S { w: &mut x, n: 0 });
+    let r = &m;
+    let h = Held { m: &m };
+    let q = &h;
+    let rr = &r;
+    let sum = 0;
+    for i in 1..3 {
+        sets(r, i);
+        through(&h, i +% gets(*rr));
+        sum = sum *% 10 +% gets(q.m)
+    };
+    counted() *% 100 +% sum
+}

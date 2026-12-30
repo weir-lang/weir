@@ -28,6 +28,7 @@ use check::lent::{Run, all, is_past, is_within, is_within_each, kept, lands, lea
 use check::loan;
 use check::meets::{FINALLY, Whose};
 use check::gain;
+use check::holds;
 use check::holds::{positions};
 use check::nodes;
 use check::origin;
@@ -1809,6 +1810,38 @@ fn gives(cx: &Cx, c: &Called, j: usize) -> Bool with Panic {
     }
 }
 
+// Whether all that `s`, storage of locals, leads to is what shared borrows held there do.
+fn is_shared_only(cx: &mut Cx, r: &Run, s: &Spot) -> Bool with Alloc, Panic {
+    for d in &s.base {
+        if !(r.u.web.what(d) is What::Slot(_)) { return false };
+        // The storage there, and each of the loans that lend it.
+        let (to, lent): (BitSet<Dep>, BitSet<Dep>) = (BitSet::new(), BitSet::new());
+        for h in &r.u.of(d) {
+            if r.u.web.what(h.of) is What::Shape(_) { continue };
+            if let Some(l) = r.u.loan(h.of) {
+                if l.excl || l.holder { return false };
+                lent.union_with(&l.at.base);
+            } else {
+                to.insert(h.of);
+            }
+        };
+        if !to.is_subset(&lent) { return false };
+        let made: Buf<TyId> = Buf::new();
+        let t = r.u.stood(cx, d) ?? return false;
+        if !holds::made_of(cx, t, &mut made) { return false };
+        for &t in &made {
+            if cx.ty(t) is Ty::Rc(_, _, _)
+                | Ty::Ref(_, _)
+                | Ty::Gen(_, _)
+                | Ty::Ptr(_, _)
+                | Ty::Mutex(_) {
+                return false
+            }
+        }
+    };
+    true
+}
+
 // What the call's result borrows.
 fn answer(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>) -> Buf<Held> with Alloc, Panic {
     let out: BitSet<Dep> = BitSet::new();
@@ -2067,6 +2100,8 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
         let s = if ranged || r.u.lent_as(cx, &there, t) {
             r.u.below_loan(cx, l, ranged, field)
         } else {
+            // It is one of the shared borrows there, and holds that itself.
+            if !excl && is_shared_only(cx, r, &there) { continue };
             r.u.past_loan(cx, l, t, excl)
         };
         if s.base.is_empty() { continue };

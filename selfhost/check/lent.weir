@@ -705,12 +705,40 @@ impl Run {
     }
 }
 
+// Whether each `&mut` that storage of type `t` leads to lies under a lock.
+fn is_all_locked(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let (left, met): (Buf<TyId>, Buf<TyId>) = (Buf::from_slice(&[t]), Buf::new());
+    while let Some(t) = left.pop() {
+        if met.contains(&t) { continue };
+        met.push(t);
+        if met.len() > MOST { return false };
+        match cx.ty(t) {
+            Ty::Mutex(_) => (),
+            _ if !cx.has_mut(t) => (),
+            Ty::Boxed(_, u)
+            | Ty::Array(_, u)
+            | Ty::Rc(_, _, u)
+            | Ty::Borrow(Mutability::Shared, u) => left.push(u),
+            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
+            _ => return false,
+        }
+    };
+    true
+}
+
 fn is_shared(cx: &Cx, ps: &[Param], i: usize) -> Bool with Panic {
     i < ps.len && cx.ty(ps[i].ty) is Ty::Borrow(Mutability::Shared, _)
 }
 
 // What the unit received holds stand-ins for storage around it (R-Loan clauses 9 and 11).
 fn enters(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
+    for l in 0..cx.locals.len() {
+        let l = LocalId(origin::number(l));
+        let t = cx.local_of(l).ty;
+        if cx.has_mut(t) && is_all_locked(cx, t) {
+            r.u.locked.insert(r.dep(slot(l)));
+        }
+    };
     for i in 0..cx.here.trace.params.len() {
         let l = cx.here.trace.params[i];
         let t = cx.local_of(l).ty;
@@ -1711,6 +1739,16 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         // No loan is of what a handle leads to, but what holds that is used, and has what is put there.
         if p.root != SELF {
             used(cx, r, Who::Local(p.root), &r.u.of(root), at);
+            // Under a lock one through an `&mut` there, which no type lets, ends what freezes where that leads.
+            let steps = rows(&cx.here.trace.steps, p.steps);
+            let past = steps.iter().position(|s| *s is Step::Handle(_));
+            let had = r.u.live(root);
+            if had.iter().any(|d| r.u.web.what(d) is What::Payload(_))
+                && past.is_some_and(|k| steps[k..].iter().any(|s| *s is Step::Star))
+            {
+                let by = r.u.exclusive(&r.u.reach(&had));
+                r.u.writes(cx, &by, &BitSet::new(), &BitSet::new(), e)
+            };
             let hs = r.of(v);
             let hs = kept(cx, r, cx.here.trace.val(v).0, &hs);
             r.u.add(root, &hs);
