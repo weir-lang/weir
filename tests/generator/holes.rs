@@ -466,6 +466,7 @@ holes! { |o, d|
     lock_stores_past 30 [Loan] (o);
     lent_past_name 30 [Loan] (o);
     hidden_lock 30 [Loan] (o);
+    fact_past_answer 30 [EntryFact] (o);
     value_comes_out 30 [Loan] (o);
     glue_refill_loop 30 [ExplicitDrop] (o);
     delta_state_cap 30 [Loan] (o);
@@ -17847,6 +17848,68 @@ impl<S: Source> Gen<S> {
             "fn {name}[l: Lock, al: Alloc]() -> Int {{ let c = 3; let b = {s} {{ w: &mut c, n: 0 }}; let m = mutex<{pay}>({held}); let a = {v} {{ m: &m, k: 0 }}; let p = &*b.w; {call}; let r = *p; destroy m; r }}"
         ));
         let call = Val::int(format!("{name}[{lk}, {al}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17077 (R-OverflowFact clause 10): a function hands its `&mut` to a trait's op and
+    /// gives back what that answers, typed by a type parameter, which is the `&mut` itself: straight,
+    /// through a second function, or in an `Option`. A write through it changes what a fact tested
+    /// after the call says: R-EntryFact; unchecked, fact. The twin, one draw in three, answers the
+    /// `Int`, and the fact holds: accepted, quiet.
+    fn fact_past_answer(&mut self, out: &mut Vec<String>) {
+        let [need, i, e, h, f, g, name] = [
+            "fa_need",
+            "FaI",
+            "FaE",
+            "FaH",
+            "fa_f",
+            "fa_g",
+            "fact_past_answer",
+        ]
+        .map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let (ret, answers, after) = match twin {
+            true => ("Int", "*x", format!("{need}(b) +% c")),
+            false => ("&mut Int", "x", format!("*c = 5; {need}(b)")),
+        };
+        self.items
+            .push(format!("fn {need}(n: Int) -> Int requires n < 4 {{ n }}"));
+        self.items
+            .push(format!("struct {i}: forget copy {{ n: Int }}"));
+        self.items.push(format!(
+            "effect {e}<S_, A, R> {{ tail op go(i: &mut S_, x: A) -> R; }}"
+        ));
+        self.items.push(format!(
+            "handler {h} for {e}<{i}, &mut Int, {ret}> shared {{ tail go(i: &mut {i}, x: &mut Int) {{ {answers} }} }}"
+        ));
+        self.items
+            .push(format!("canon {e}<{i}, &mut Int, {ret}> = {h};"));
+        let tps = format!("<T, R, I: canon({e}<&mut T, R>)>");
+        let run =
+            format!("let r = with o = canon {e}<I, &mut T, R> {{ o.go(&mut i, t) }}; destroy i;");
+        let args = format!("<Int, {ret}, {i}>(&mut b, i)");
+        let shape = self.rng.below(3);
+        let (to, made) = match shape {
+            2 => ("Option<R>", "Some<R>(r)"),
+            _ => ("R", "r"),
+        };
+        self.items.push(format!(
+            "fn {f}{tps}(t: &mut T, i: I) -> {to} {{ {run} {made} }}"
+        ));
+        let call = match shape {
+            0 => format!("{f}{args}"),
+            1 => {
+                self.items.push(format!(
+                    "fn {g}{tps}(t: &mut T, i: I) -> R {{ {f}<T, R, I>(t, i) }}"
+                ));
+                format!("{g}{args}")
+            }
+            _ => format!("match {f}{args} {{ Some(q) => q, None => return 0 }}"),
+        };
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let b = 2; let i = {i} {{ n: 0 }}; let c = {call}; if b < 4 {{ {after} }} else {{ 0 }} }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

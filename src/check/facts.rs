@@ -681,7 +681,8 @@ impl<'p> Checker<'p> {
     /// result the callee sees only at its own type parameters (`opaque`, for the result its
     /// declared type `declared`) is neither a writer nor a keeper, and neither is a callback:
     /// code handed on stores no borrow (R-Escape clause 8), and what it writes of the caller's
-    /// was forgotten where its closure was made.
+    /// was forgotten where its closure was made. But what such code answers may be the borrow it
+    /// was lent (`F: Fn(&mut T) -> R`, `f(t)`), so `named` are those too (`Met::answered`).
     pub(super) fn transient_mut_arg<'e>(
         &self,
         (decl, params): (&[Param], &[Ty]),
@@ -713,7 +714,7 @@ impl<'p> Checker<'p> {
     }
 
     /// Whether a callee sees a value of declared type `declared` only at its own type
-    /// parameters that no code other than its own sees (`named`, `seen_tparams`): `declared`,
+    /// parameters that no code other than its own sees (`named`, `met_tparams`): `declared`,
     /// erased of the others, holds nothing to write through. An op receives or returns values
     /// only of the types its effect's arguments name, and a callback or `dyn` box only of the
     /// types its signature names, so with no such op or code the callee can neither write
@@ -3251,7 +3252,7 @@ impl<'p> Checker<'p> {
         let Some(summary) = self.summary_read(f.unit) else {
             return false;
         };
-        let named = seen_tparams(&self.idx, &f);
+        let named = met_tparams(&self.idx, &f).seen;
         let blind = |ty: &Ty| matches!(ty, Ty::Borrow(..)) && self.opaque(ty, &named);
         caps.is_empty()
             && args.len() == f.params.len()
@@ -3427,49 +3428,65 @@ pub(super) fn erase_params_but(t: &Ty, keep: &[String]) -> Ty {
     t.subst_ty(&sub)
 }
 
-/// The type parameters of callee `f` that code other than its own may see concretely: those
-/// the effect arguments of its capabilities name, the only ones an op may be handed or return
-/// a value of; those bounded `canon(…)` or `reflect(…)`, whose canonical handlers it may
-/// install and hand values of them; those an argument of such a trait names that an op of it
-/// takes (`F: Fn(A)`; an iterator's items it only gives) or answers in a value that holds code
-/// (`M: Mk<T>`, `mk() -> Box<dyn Fn(&T)>`; an iterator of such boxes, a closure answering one),
-/// an associated type and const among them; and those a parameter holding code names
+/// What of its type parameters callee `f` meets code typed at (`met_tparams`).
+pub(super) struct Met {
+    /// Those whose values that code may be handed, so writes through, or puts a borrow in.
+    pub(super) seen: Vec<String>,
+    /// Those and the ones whose values that code only answers (an iterator's items, `R` of
+    /// `F: Fn(&mut T) -> R`): what holds one may hold what the code was lent.
+    pub(super) answered: Vec<String>,
+}
+
+/// The type parameters of callee `f` that code other than its own knows, by all of `f`'s
+/// signature, the one way such code reaches `f`: what else `f` calls is given it by one of these.
+/// Seen are those the effect arguments of its capabilities name, the only ones an op may be
+/// handed or return a value of; those bounded `canon(…)` or `reflect(…)`, whose canonical
+/// handlers it may install and hand values of them; those an argument of such a trait names that
+/// an op of it takes (`F: Fn(A)`) or answers in a value that holds code as the bound gives it
+/// (`M: Mk<T>`, `mk() -> Box<dyn Fn(&T)>`; an iterator of such boxes, a closure answering one;
+/// an associated type is one more argument); and those a parameter holding code names
 /// (`holds_code`: a callback, a `dyn` box, a value holding one), which `f` may hand a value of
-/// them. Code that knows a type parameter reaches `f` by no other way: what else `f` calls is
-/// given it by one of these.
-pub(super) fn seen_tparams(idx: &Index<'_>, f: &Callee<'_>) -> Vec<String> {
-    let mut names = Vec::new();
+/// them. An argument an op otherwise answers is only answered.
+pub(super) fn met_tparams(idx: &Index<'_>, f: &Callee<'_>) -> Met {
+    let mut seen = Vec::new();
     for (t, _) in f.caps.iter().flat_map(|c| &c.effect_args) {
-        super::tywalk::ty_params(t, &mut names);
+        super::tywalk::ty_params(t, &mut seen);
     }
     for p in f.params.iter().filter(|p| idx.holds_code(&p.ty)) {
-        super::tywalk::ty_params(&p.ty, &mut names);
+        super::tywalk::ty_params(&p.ty, &mut seen);
     }
     let handled = |p: &&TypeParam| !p.bound.canon.is_empty() || p.bound.reflect.is_some();
-    names.extend(f.tparams.iter().filter(handled).map(|p| p.name.clone()));
+    seen.extend(f.tparams.iter().filter(handled).map(|p| p.name.clone()));
+    let mut only_answered = Vec::new();
     for b in f.tparams.iter().flat_map(|p| &p.bound.canon) {
         let Some(e) = idx.effect_decl(&b.effect) else {
             continue;
         };
         // Its first type parameter is the one bounded.
-        let given = || e.tparams.iter().skip(1).zip(&b.args);
-        let args: Vec<(String, Ty)> = given()
+        let args: Vec<(String, Ty)> = (e.tparams.iter().skip(1).zip(&b.args))
             .map(|(p, (t, _))| (p.name.clone(), t.clone()))
             .collect();
-        let mut met = Vec::new();
+        let (mut met, mut given) = (Vec::new(), Vec::new());
         for o in &e.ops {
             for p in &o.params {
                 super::tywalk::ty_params(&p.ty, &mut met);
             }
-            if idx.holds_code(&o.ret.subst_ty(&args)) {
-                super::tywalk::ty_params(&o.ret, &mut met);
+            let to = match idx.holds_code(&o.ret.subst_ty(&args)) {
+                true => &mut met,
+                false => &mut given,
+            };
+            super::tywalk::ty_params(&o.ret, to);
+        }
+        for (p, t) in &args {
+            if met.contains(p) {
+                super::tywalk::ty_params(t, &mut seen);
+            } else if given.contains(p) {
+                super::tywalk::ty_params(t, &mut only_answered);
             }
         }
-        for (_, (t, _)) in given().filter(|(p, _)| met.contains(&p.name)) {
-            super::tywalk::ty_params(t, &mut names);
-        }
     }
-    names
+    let answered = seen.iter().cloned().chain(only_answered).collect();
+    Met { seen, answered }
 }
 
 /// The type parameters of a unit (`tparams`, its capabilities `caps`) whose values it may hand
@@ -3517,7 +3534,7 @@ pub(super) fn mark_kept<'a>(tparams: &'a [TypeParam], kept: &[String]) -> Cow<'a
 }
 
 /// A callee's type parameters `tparams` as its write-back reads them (R-Store clause 5): one
-/// not in `named` (`seen_tparams`) is bounded `copy`, as its code writes through no value of
+/// not in `named` (`met_tparams`) is bounded `copy`, as its code writes through no value of
 /// it; a value of it may still be stored whole into storage of its type. One among `kept`
 /// (`kept_tparams`) is marked so: an op's clause may write behind an `&` of it.
 pub(super) fn opaque_bounds<'a>(

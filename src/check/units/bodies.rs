@@ -350,7 +350,7 @@ impl<'p> Checker<'p> {
         let nodes = || (param_ids.iter().zip(&received)).enumerate();
         // A value of one of these is stored in by code this body hands it to, which it does not
         // see (`unseen_store`).
-        let elsewhere = crate::check::facts::seen_tparams(&self.idx, &f);
+        let elsewhere = crate::check::facts::met_tparams(&self.idx, &f).seen;
         for (id, reached) in left.reached {
             let reached: BTreeSet<usize> = reached.into_iter().flatten().collect();
             let at = nodes().find(|(_, (x, _))| **x == id).map(|(i, _)| i);

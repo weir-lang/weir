@@ -1958,7 +1958,7 @@ impl<'p> Index<'p> {
     }
     /// Whether a value of `ty` holds code typed at its own type: a callback, a `dyn` box or a
     /// continuation, through fields, payloads and pointers. A callee handed one may hand it
-    /// a value of its type parameters, which that code sees at the instantiation (`seen_tparams`).
+    /// a value of its type parameters, which that code sees at the instantiation (`met_tparams`).
     pub(in crate::check) fn holds_code(&self, ty: &Ty) -> bool {
         self.asked_bool(Query::HoldsCode, ty, TParams::NONE, Self::holds_code_in)
     }

@@ -5589,9 +5589,12 @@ impl<'p> Checker<'p> {
             self.instantiate(ctx, &what, tps, (f.caps, &got), destroys, span);
         let pool_glue = std::mem::take(ctx.pool_glue.get_mut());
         // Arguments are typed first; R-Home then fixes the ambient region of this call.
-        let named = facts::seen_tparams(&self.idx, &f);
+        let facts::Met {
+            seen: named,
+            answered,
+        } = facts::met_tparams(&self.idx, &f);
         // Whether behind a parameter declared as a borrow lies a value of a type parameter that
-        // code typed at the instantiation sees (`seen_tparams`) and that here leads to a mutex
+        // code typed at the instantiation sees (`met_tparams`) and that here leads to a mutex
         // whose payload holds an `&mut`: that code may lock it and write through that, which the
         // callee, lending a mere `&T`, cannot say (R-Footprint clause 5).
         let (pts, ret_sub, hides) = {
@@ -5615,7 +5618,7 @@ impl<'p> Checker<'p> {
         let cn: Vec<usize> = got.iter().filter_map(|c| c.node).collect();
         // What the callee writes through each argument (R-Footprint): a parameter its summary
         // leaves out writes nothing, but one declared at a type parameter that code typed at
-        // the instantiation sees (`seen_tparams`) is handed to that code, which may write
+        // the instantiation sees (`met_tparams`) is handed to that code, which may write
         // through it and change a shape behind it however this call instantiates it.
         // One the callee may hand back (`hands_back`) writes everything: what it is given
         // leaves the call in a value this code holds, as a copy of an `&mut` does.
@@ -5667,7 +5670,7 @@ impl<'p> Checker<'p> {
             .map(|i| !summary.moves.contains(&i) && unseen(i))
             .collect();
         let transient = self
-            .transient_mut_arg((f.params, &pts), (&ret_sub, f.ret, &named), args)
+            .transient_mut_arg((f.params, &pts), (&ret_sub, f.ret, &answered), args)
             .map(|a| a.id);
         let outs = self.out_args(ctx, &f, args);
         for (i, a) in args.iter().enumerate() {
@@ -5760,7 +5763,7 @@ impl<'p> Checker<'p> {
         );
         let entry = a.settled.take();
         // R-Store write-back: the callee's code is abstract in its own type parameters no code
-        // other than its own sees (`opaque`, `seen_tparams`), so it writes through no value of
+        // other than its own sees (`opaque`, `met_tparams`), so it writes through no value of
         // one, as through no value of a `copy` one, and hands one to no op or callback. It may
         // still store such a value whole where its parameter's type reaches storage of that
         // type through an `&mut` or a `Mutex` payload, which then holds what the call hands,
