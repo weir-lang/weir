@@ -462,6 +462,7 @@ holes! { |o, d|
     state_slot_loan 30 [Loan] (o);
     value_holds_both 30 [Loan] (o);
     callee_tells 30 [Loan, Store] (o);
+    getter_past_row 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
     lent_past_name 30 [Loan] (o);
@@ -18166,6 +18167,42 @@ impl<S: Source> Gen<S> {
         ));
         self.items.push(format!(
             "fn {name}() -> Int {{ let q = {q} {{ a: {s} {{ k: 0 }}, n: 2 }}; destroy q; 1 }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17130 (R-Loan clause 15): a getter answers the `&mut` of an `Int` behind a range
+    /// each row of a table holds, the table a range too, and that `Int` is written while a borrow
+    /// of it is read: R-Loan; unchecked, frozen-referent. The row holds an `Int` beside the range,
+    /// before or behind it, or none. The twin, one draw in three, reads the borrow first:
+    /// accepted, quiet.
+    fn getter_past_row(&mut self, out: &mut Vec<String>) {
+        let [row, grid, cell, name] =
+            ["GpR", "GpG", "gp_cell", "getter_past_row"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let (fields, made) = match self.rng.below(3) {
+            0 => ("cells: &mut Slice Int, spare: Int", "cells: q, spare: 0"),
+            1 => ("spare: Int, cells: &mut Slice Int", "spare: 0, cells: q"),
+            _ => ("cells: &mut Slice Int", "cells: q"),
+        };
+        self.items
+            .push(format!("struct {row}: forget {{ {fields} }}"));
+        self.items.push(format!(
+            "struct {grid}: forget {{ rows: &mut Slice {row} }}"
+        ));
+        self.items.push(format!(
+            "fn {cell}(g: &mut {grid}) -> Option<&mut Int> {{ if 0usize < (*g).rows.len {{ let r = slice_ref_mut<{row}>(&mut *(*g).rows, 0usize); if 0usize < (*r).cells.len {{ Some<&mut Int>(slice_ref_mut<Int>(&mut *(*r).cells, 0usize)) }} else {{ None<&mut Int>() }} }} else {{ None<&mut Int>() }} }}"
+        ));
+        let (first, last) = match twin {
+            true => ("let k = *a;", "k"),
+            false => ("", "*a"),
+        };
+        let write = format!(
+            "{first} match {cell}(&mut g) {{ Some(t) => {{ *t = 2; () }}, None => () }}; {last}"
+        );
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let c = [1]; let q = slice_sub_mut<Int>(array_view_mut(&mut c), 0usize, 1usize); let v = [{row} {{ {made} }}]; let g = {grid} {{ rows: slice_sub_mut<{row}>(array_view_mut(&mut v), 0usize, 1usize) }}; if 0usize < g.rows.len {{ let r = slice_ref<{row}>(&*g.rows, 0usize); if 0usize < (*r).cells.len {{ let a = slice_ref<Int>(&*(*r).cells, 0usize); {write} }} else {{ 0 }} }} else {{ 0 }} }}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
