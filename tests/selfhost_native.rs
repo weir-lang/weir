@@ -28,7 +28,7 @@ use weir::Analysis;
 use weir::native::{self, BuildOpts, EmitOpts, OptLevel, compile_llvm};
 
 /// How many of `surface_programs` the whole compiler, `selfhost/weirc.weir`, compiles.
-const COMPILED_WHOLE: usize = 2149;
+const COMPILED_WHOLE: usize = 2152;
 
 /// The programs whose arena, in a struct a `with`'s state holds over a user allocator, the backend
 /// releases as R-Owner clause 10 says and `weir run` and `weir build` do not: a block fewer is left.

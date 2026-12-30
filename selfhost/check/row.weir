@@ -2652,10 +2652,19 @@ impl Follow {
     }
 
     // The ops of the unit's own capabilities that act `a` may perform. `past`: of a `with`, only what
-    // its handler's clauses take past it: those that run at its delimiter, and its `finally`.
-    pub fn performed(&self, cx: &Cx, a: Act, past: Bool) -> Buf<Reach> with Alloc, Panic {
+    // its handler's clauses take past it: those that run at its delimiter, and its `finally`. By a trait's
+    // op it does by what serves that is given in unit `u`, which `a` is of.
+    pub fn performed(&self, cx: &Cx, u: usize, a: Act, past: Bool) -> Buf<Reach> with Alloc, Panic {
+        self.reaching(cx, u, &self.ops_of(cx, a, past))
+    }
+
+    // What `ops`, which an act of unit `u` may perform, come to of the unit's own capabilities.
+    fn reaching(&self, cx: &Cx, u: usize, ops: &Buf<(By, Name)>) -> Buf<Reach> with Alloc, Panic {
         let out: Buf<Reach> = Buf::new();
-        for &(b, op) in &self.ops_of(cx, a, past) { add(&mut out, b, op) };
+        for &(b, op) in ops {
+            add(&mut out, b, op);
+            for &(b, op) in &self.passed_on(cx, u, b) { add(&mut out, b, op) }
+        };
         out
     }
 
@@ -2890,14 +2899,12 @@ impl Follow {
     pub fn abort_in_finally(&self, cx: &Cx, u: usize, at: usize) -> Option<u32> with Alloc, Panic {
         let Did::Install(h, _, caps) = self.did[at].did else { return None };
         let v = self.finally_of(h)?;
-        for &a in self.acts(v) {
+        let (from, to) = self.places(v);
+        for k in from..to {
+            let a = self.did[k];
             if a.did is Did::Resumes(true) { return Some(a.line) };
             let out = Aborts::new();
-            for &(b, op) in &self.unshielded(cx, v, a) {
-                let By::Param(i) = b else { continue };
-                let given = rows(&cx.row.by, caps).get(usize::from(i)).copied() ?? continue;
-                self.goes(cx, u, given, op, &mut out)
-            };
+            self.leaves_by(cx, u, caps, v, (k, k + 1), &mut out);
             if out.is_taken() { return Some(a.line) }
         };
         None
@@ -2909,15 +2916,26 @@ impl Follow {
         let Did::Install(h, _, caps) = self.did[at].did else { return Buf::new() };
         let Some(v) = self.finally_of(h) else { return Buf::new() };
         let out = Aborts::new();
-        for &a in self.acts(v) {
-            for &(b, op) in &self.unshielded(cx, v, a) {
-                let By::Param(i) = b else { continue };
-                let given = rows(&cx.row.by, caps).get(usize::from(i)).copied() ?? continue;
-                self.goes(cx, u, given, op, &mut out)
-            }
-        };
+        self.leaves_by(cx, u, caps, v, self.places(v), &mut out);
         let Aborts { by, .. } = out;
         by
+    }
+
+    // Where the aborts that acts `at` of unit `v` take out of it go from unit `u`, which gives it `caps`:
+    // those by an op of its own parameters, performed there, by a trait's method or in a closure it runs.
+    fn leaves_by(
+        &self,
+        cx: &Cx,
+        u: usize,
+        caps: Span<By>,
+        v: usize,
+        at: (usize, usize),
+        out: &mut Aborts,
+    ) with Alloc, Panic {
+        for &(i, op) in &self.aborts_of(cx, v, at.0, at.1).by {
+            let given = rows(&cx.row.by, caps).get(usize::from(i)).copied() ?? continue;
+            self.goes(cx, u, given, op, &mut *out)
+        }
     }
 
     // Whether op `op` of `b` aborts whatever unit `u` is given, and the ops of its parameters by which it
@@ -2972,15 +2990,11 @@ impl Follow {
         None
     }
 
-    // The ops that the clause for `op` of a canonical instance `b` may take an edge by, of what its
-    // installation in unit `u` gives it (R-Canon clause 4).
-    pub fn passed_on(&self, cx: &Cx, u: usize, b: By, op: Name) -> Buf<(By, Name)> with
-        Alloc,
-        Panic,
-    {
+    // The ops that a clause of a canonical instance `b` may perform, of what its installation in unit `u`
+    // gives it (R-Canon clause 4).
+    fn passed_on(&self, cx: &Cx, u: usize, b: By) -> Buf<(By, Name)> with Alloc, Panic {
         let out: Buf<(By, Name)> = Buf::new();
         let By::Canonical(e) = b else { return out };
-        if (cx.prog.op(e, op) ?? return out).kind is Kind::Tail { return out };
         for &b in supplies_of(cx, self.given_canon(u, e)) {
             if b is By::Canonical(_) { continue };
             let e = self.effect_of(cx, u, b) ?? continue;
@@ -2995,7 +3009,7 @@ impl Follow {
     fn goes(&self, cx: &Cx, u: usize, b: By, op: Name, out: &mut Aborts) with Alloc, Panic {
         if let By::Canonical(e) = b {
             if !aborts((cx.prog.op(e, op) ?? return).kind) { return };
-            for &(b, op) in &self.passed_on(cx, u, b, op) { self.goes(cx, u, b, op, out) };
+            for &(b, op) in &self.passed_on(cx, u, b) { self.goes(cx, u, b, op, out) };
             return
         };
         let kind = self.kind_of(cx, self.caps_of(cx, u), b, op) ?? return;
@@ -3436,6 +3450,8 @@ impl Follow {
         while k < ops.len() {
             let (b, op) = ops[k];
             k += 1;
+            // Whichever canonical handler serves it, its clause may go on by what that was given.
+            for &next in &self.passed_on(cx, u, b) { if !ops.contains(&next) { ops.push(next) } };
             let By::Installed(h, c, _) = b else { continue };
             if but == Some(c) { continue };
             let Some(v) = self.clause_of(cx, h, op) else { continue };
@@ -3475,21 +3491,16 @@ impl Follow {
                 for i in self.places(u).0..self.places(u).1 {
                     if !self.live[i] { continue };
                     let a = self.did[i];
-                    let on: Buf<Reach> = Buf::new();
-                    for &(b, op) in &self.ops_of(cx, a, false) {
-                        add(&mut on, b, op);
-                        for &(b, op) in &self.passed_on(cx, u, b, op) { add(&mut on, b, op) }
-                    };
-                    for &r in &on {
+                    for &r in &self.performed(cx, u, a, false) {
                         if self.reach[u].iter().any(|q| is_same(q, &r)) { continue };
                         self.reach[u].push(r);
                         more = true
                     };
                     if a.shielded { continue };
-                    for &(b, op) in &self.ops_in(cx, a, false, &self.open) {
-                        let By::Param(i) = b else { continue };
-                        let r = Reach { of: Some(i), op };
-                        if self.open[u].iter().any(|q| is_same(q, &r)) { continue };
+                    for &r in &self.reaching(cx, u, &self.ops_in(cx, a, false, &self.open)) {
+                        if r.of.is_none() || self.open[u].iter().any(|q| is_same(q, &r)) {
+                            continue
+                        };
                         self.open[u].push(r);
                         more = true
                     }
@@ -3778,7 +3789,7 @@ impl Follow {
     // does not say that its ops end.
     pub fn asks_endless(&self, cx: &Cx, u: usize, h: Handler) -> Option<Act> with Alloc, Panic {
         for &a in self.acts(u) {
-            for &r in &self.performed(cx, a, false) {
+            for &r in &self.performed(cx, u, a, false) {
                 let Some(c) = trait_cap(cx, h, usize::from(r.of ?? continue)) else { continue };
                 if may_diverge(cx, c.effect) { return Some(a) }
             }
