@@ -2,8 +2,9 @@
 //! `Buf::slice_mut`), always behind `&` or `&mut`. The forms `s[i]`, `&mut s[i]`, `s[i] = x`,
 //! `&s[lo..hi]` and `for x in s` call these: the plain ones require the index fact, the
 //! `_checked` ones raise `Panic` instead. `s.get(i)` and `s.get_mut(i)` are Rust's, `None` past
-//! the end. A byte view `&[u8]` is a slice of `u8`: these are its methods too, and
-//! `std::bytes`' take the names this module does not declare.
+//! the end, and `s.get_range(lo, hi)` and `s.try_split_at(mid)` answer `None` there too. A byte
+//! view `&[u8]` is a slice of `u8`: these are its methods too, and `std::bytes`' take the names
+//! this module does not declare.
 
 // Decision 429. A bare `[T]` is unsized, so it has no inherent `impl`. Each function reads
 // or writes the slots through the view's pointer, so this module is listed in std's manifest
@@ -109,6 +110,32 @@ pub fn range_mut_checked<T>(s: &mut [T], lo: usize, hi: usize) -> &{s[lo..hi]} m
     } else {
         panic("slice out of bounds")
     }
+}
+
+/// The subview `s[lo..hi]`, or `None` when `lo > hi` or `hi > s.len` (what Rust writes
+/// `s.get(lo..hi)`): for bounds read from outside, such as a field's place and length in a
+/// file. A constant count from the front is a pattern's work, `let [a, b, rest @ ..] = s else
+/// …`, and a header then a body [`try_split_at`]'s.
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let b = b"id=17;";
+///     println(f"{b.get_range(3, 5):?} {b.get_range(3, 9):?} {b.get_range(5, 3):?}")
+/// }
+///
+/// //> Some(b"17") None None
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn get_range<T>(s: &[T], lo: usize, hi: usize) -> Option<&{s} [T]> {
+    if lo <= hi <= s.len { Some(range(s, lo, hi)) } else { None }
+}
+
+/// The mutable subview `s[lo..hi]`, or `None` when `lo > hi` or `hi > s.len`.
+pub fn get_range_mut<T>(s: &mut [T], lo: usize, hi: usize) -> Option<&{s} mut [T]> {
+    if lo <= hi <= s.len { Some(range_mut(&mut *s, lo, hi)) } else { None }
 }
 
 // One `ptr_move`. No proved form: the bound `dst + (hi - lo) <= s.len` relates four terms, and an
@@ -299,6 +326,43 @@ pub fn split_at_mut_checked<T>(s: &mut [T], mid: usize) -> (&{s} mut [T], &mut [
     Panic {panic: raise},
 {
     if mid <= s.len { split_at_mut(&mut *s, mid) } else { panic_bounds(mid, s.len) }
+}
+
+/// The views `s[..mid]` and `s[mid..]`, or `None` when `mid` is above `s.len` (Rust's
+/// `split_at_checked`): a reader's step past a header or a length it was sent, where a short
+/// input is an answer and not a bug. O(1).
+///
+/// A list of byte strings, each after its length, read until the input ends or lies:
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let left = &b"\x02hi\x05there\x09cut"[..];
+///     while let [n, rest @ ..] = left {
+///         let Some((word, next)) = rest.try_split_at(usize::from(*n)) else {
+///             println(f"{n} promised, {rest.len()} left");
+///             break
+///         };
+///         println(f"{word:?}");
+///         left = next
+///     }
+/// }
+///
+/// //> b"hi"
+/// //> b"there"
+/// //> 9 promised, 3 left
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn try_split_at<T>(s: &[T], mid: usize) -> Option<(&{s} [T], &[T])> {
+    if mid <= s.len { Some(split_at(s, mid)) } else { None }
+}
+
+/// The mutable views `s[..mid]` and `s[mid..]`, which may be written at once, or `None` when
+/// `mid` is above `s.len` (Rust's `split_at_mut_checked`). O(1).
+pub fn try_split_at_mut<T>(s: &mut [T], mid: usize) -> Option<(&{s} mut [T], &mut [T])> {
+    if mid <= s.len { Some(split_at_mut(&mut *s, mid)) } else { None }
 }
 
 /// Exchanges elements `i` and `j` (equal indices are fine); both must be below `s.len`. O(1).

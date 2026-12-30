@@ -1,0 +1,64 @@
+// `get_range`, `get_range_mut`, `try_split_at` and `try_split_at_mut` for every pair of bounds
+// around views of 0 to 4 elements, and bounds at the top of `usize`: `Some` of the elements
+// counted out one at a time exactly where the bounds are in order and inside, `None` otherwise.
+// The views are of a slice, an array and a `Buf` whose elements own storage; a write through a
+// mutable one lands in its place.
+use std::buf::{Buf};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn main() -> usize with Alloc, Panic {
+    let found = 0;
+    for n in 0..5usize {
+        let v: Buf<usize> = Buf::new();
+        for i in 0..n { v.push(i) };
+        let ends = [0, 1, 2, 3, 4, 5, usize::MAX];
+        for &lo in &ends {
+            for &hi in &ends {
+                let inside = lo <= hi && hi <= n;
+                match v[..].get_range(lo, hi) {
+                    Some(r) => {
+                        found += 1;
+                        assert(inside, "out of bounds");
+                        assert_eq(r.len(), hi - lo);
+                        for &x in r, i in 0.. { assert_eq(x, lo + i) }
+                    },
+                    None => assert(!inside, "inside"),
+                };
+                let w = v.clone();
+                match w.get_range_mut(lo, hi) {
+                    Some(r) => for x in r { *x += 10 },
+                    None => assert(!inside, "inside, mutably"),
+                };
+                for i in 0..n { assert_eq(w[i], if inside && lo <= i < hi { i + 10 } else { i }) }
+            };
+            match v.try_split_at(lo) {
+                Some((a, b)) => {
+                    assert(lo <= n && a.len() == lo && b.len() == n - lo, "the halves");
+                    assert(a == &v[..lo] && b == &v[lo..], "the halves' elements")
+                },
+                None => assert(lo > n, "a half refused"),
+            };
+            let w = v.clone();
+            match w.try_split_at_mut(lo) {
+                Some(p) => {
+                    assert_eq(p.0.len(), lo);
+                    p.0.fill(100);
+                    p.1.fill(200)
+                },
+                None => assert(lo > n, "a half refused, mutably"),
+            };
+            for i in 0..n { assert_eq(w[i], if lo > n { i } else if i < lo { 100 } else { 200 }) }
+        }
+    };
+    let names = [String::from_str("a"), String::from_str("b"), String::from_str("c")];
+    if let Some(r) = names.get_range_mut(1, 3) { for x in r { x.push('!') } };
+    let first = names.get_range(0, 2) ?? &[];
+    assert_eq(first.len(), 2);
+    assert_eq(first[1].as_bytes(), b"b!");
+    assert_eq(names[2].as_bytes(), b"c!");
+    found
+}
+
+//> outcome: value 35
+//> trace:
