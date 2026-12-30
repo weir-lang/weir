@@ -12,6 +12,7 @@ use std::set::{HashSet};
 use std::string::{String, append_fmt, joined};
 use ast::{CapArg, Expr, GroundAtom, HandlerDecl, Kind, suspends};
 use ast;
+use check::heads::{Found};
 use check::answer::{Assumed, assumed};
 use check::aside;
 use check::aside::{Aside, Takes};
@@ -56,11 +57,15 @@ pub struct Told {
     pub backs: &Backs,
     pub prints: &Prints,
     pub besides: &Besides,
+    // By handler, what its `finally` frees.
+    pub frees: &Buf<(HandlerId, By)>,
     pub reads: &Buf<(Name, Region)>,
     pub puts: &HashSet<(Name, Put)>,
     pub ended: &HashSet<ParamId>,
     // The capability parameters that each unit's cleanup may wait on.
     pub cleans: &Buf<Buf<u32>>,
+    // What those that run each see it do.
+    pub found: &Found,
     pub tasks: &Tasks,
     // Where an abort breaks a rule.
     pub broken: &Buf<Broken>,
@@ -476,6 +481,19 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
     if f.diverges_at(v) { out.endless.always = true };
     let none: Buf<CapId> = Buf::new();
     let acts: Buf<Act> = f.acts(v).copied().collect();
+    // What a `finally` does by a clause of its own that resumes a body is that body's too: none of it
+    // is said, rather than a part.
+    let partly = if let Unit_::Finally(id) = f.units[v].is {
+        acts.iter().any(|a| {
+            let (Did::Perform(By::Own, op, _) | Did::Uses(By::Own, op)) = a.did else {
+                return false
+            };
+            let w = f.clause_of(cx, id, op) ?? return false;
+            f.acts(w).any(|a| a.did is Did::Resumes(_))
+        })
+    } else {
+        false
+    };
     for &a in &acts, i in 0.. {
         match a.did {
             // An owner asks for storage as it is filled, and gives it back.
@@ -483,6 +501,12 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
                 if let Some(e) = cx.effect_named(name::FREE) {
                     touches(cx, of, b, e, true, &mut out)
                 }
+            },
+            Did::Perform(By::Own, _, _) | Did::Uses(By::Own, _) => if !partly {
+                // The handler's own, named last.
+                let own = of.caps.len.wrap::<u32>() + 1;
+                once(&mut out.uses, own);
+                once(&mut out.enters, own)
             },
             Did::Perform(b, op, _) | Did::Uses(b, op) => {
                 if let Some(e) = own_effect(cx, h.caps, b, op) {
@@ -527,7 +551,10 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
                         touches(cx, of, b, e, true, &mut out)
                     };
                     for &m in f.atoms_at(*w) { once(&mut out.atoms, atom(cx, m)) };
-                    if f.diverges_at(*w) { once(&mut out.atoms, String::from_str("diverge")) }
+                    if f.diverges_at(*w) {
+                        out.endless.always = true;
+                        once(&mut out.atoms, String::from_str("diverge"))
+                    }
                 }
             },
             Did::Canon(e, caps) => {
@@ -536,7 +563,10 @@ fn done(cx: &mut Cx, by: &Told, of: &Of, h: Handler, v: usize) -> Does with Allo
                     once(&mut out.atoms, show::effect(cx, e));
                     touches(cx, of, b, e, true, &mut out)
                 };
-                if may_diverge(cx, e) { once(&mut out.atoms, String::from_str("diverge")) }
+                if may_diverge(cx, e) {
+                    out.endless.always = true;
+                    once(&mut out.atoms, String::from_str("diverge"))
+                }
             },
             Did::Callback(l) => {
                 let l = f.param_of(cx, v, l.0) ?? continue;

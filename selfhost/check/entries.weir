@@ -19,11 +19,23 @@ use check::carry::{carries};
 use check::canon::{is_trait, row_of};
 use check::copies::{Copied, by_copies};
 use check::cx::{Cx};
+use check::deferred;
+use check::deferred::{Deferred};
+use check::envelope::{Envelope};
+use check::feet;
+use check::feet::{Stored};
+use check::footprint::{Write};
+use check::told::{text};
+use check::twin;
+use check::twin::{Judged};
+use std::clone::{Clone, DeriveClone};
 use check::decl;
 use check::decl::{Admits, FnId, HandlerId, Item, TParam};
 use check::edge::{broken};
 use check::frozen::{Consts};
 use check::gets::{reached};
+use check::heads;
+use check::heads::{Found};
 use check::handled;
 use check::handled::{Told};
 use check::header::{Of, admitted, of_fn, public, taken};
@@ -31,6 +43,7 @@ use check::installs::{pool_of};
 use check::judge::{Learnt};
 use check::known;
 use check::limit::{residual};
+use check::lines;
 use check::limits;
 use check::limits::{ALL, bit};
 use check::migrate::{Cause, Cut, Cuts, Mover};
@@ -44,12 +57,13 @@ use check::published;
 use check::puts;
 use check::puts::{Put, written};
 use check::row;
-use check::row::{Atom, By, Follow, cap_at};
+use check::row::{Atom, By, Follow, Unit_, cap_at};
 use check::show;
 use check::slots;
+use check::supply;
 use check::supply::{Need, What};
 use check::summary;
-use check::summary::{Component, summaries};
+use check::summary::{Component, Wiped, summaries};
 use check::tasked::{tasks};
 use check::types::{ParamId, Region, Ty};
 use many::{Many};
@@ -57,6 +71,9 @@ use elab::name;
 use elab::name::{Name};
 use print_ty::{In, kind_name, listed, type_args};
 use table::{Span, put, rows};
+use check::shown::{Shown};
+use check::limit;
+use check::thrown;
 
 pub enum Sort: forget copy {
     Fn,
@@ -65,15 +82,43 @@ pub enum Sort: forget copy {
     Drop,
 }
 
+// What is read of an item's code beyond its entry.
+pub struct Beyond {
+    // All of it, each part by its name: another text is code that others may judge otherwise by.
+    pub all: Buf<u8>,
+    // Lines that say it to another check, which reads them back (check::heads, check::shown).
+    pub lines: Buf<u8>,
+}
+
+impl Beyond {
+    pub fn none() -> Beyond with Alloc {
+        Beyond { all: Buf::new(), lines: Buf::new() }
+    }
+}
+
+impl Clone for Beyond = DeriveClone;
+
 // Whoever keeps the entries.
 pub effect Entries {
-    // `lines` each end in a newline; `at` is the number of the item's place.
-    fn entry(sort: Sort, name: &[u8], public: Bool, header: &[u8], lines: &[u8], at: u32);
+    // `lines` each end in a newline; `at` is the number of the item's place. `beyond`: what a check of the
+    // whole program reads of the item and no line says.
+    fn entry(
+        sort: Sort,
+        name: &[u8],
+        public: Bool,
+        header: &[u8],
+        lines: &[u8],
+        beyond: &Beyond,
+        at: u32,
+    );
     // Adds to `to` the places, ascending, whose expressions' types are asked for: `typed` tells each,
     // one after its parts, and whether it `calls`: what the borrows of the answer are of is not said.
     fallible fn asks_types(to: &mut Buf<u32>);
     // Whether the last line of each function is to be its residual row, which no `.iface` holds.
     fallible fn asks_residuals() -> Bool;
+    // Whether what is known of each unit whose code is not here is to be held to what a check that judged it
+    // told.
+    fallible fn holds_known() -> Bool;
     fallible fn typed(at: u32, ty: &String, calls: Bool);
     // A canonical handler of trait `of` is `by`, whether or not its clauses need not end; `at` as of an
     // entry.
@@ -100,6 +145,7 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
     let s = summaries(cx, f, needs);
     let cleans = waited(cx, f, &cleanups(cx, f, None));
     let atoms = f.declared(cx);
+    let found = Found::of(cx, f);
     let reads = reached(cx);
     let puts = written(cx);
     let of = Told {
@@ -110,14 +156,17 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
         backs: &l.backs,
         prints: &l.prints,
         besides: &l.besides,
+        frees: &l.frees,
         reads: &reads,
         puts: &puts,
         ended: &ended,
         cleans: &cleans,
+        found: &found,
         tasks: &tasks(cx, f),
         atoms: &atoms,
         broken: &broken(cx),
     };
+    if holds_known() { retold(cx, &of) };
     let consts = Consts::of(&[std, p]);
     for d in &cx.prog.canons {
         if d.site.given { continue };
@@ -144,7 +193,15 @@ pub fn entries(cx: &mut Cx, std: &Program, p: &Program, l: &mut Learnt, needs: &
 
 // What is told of one item, for the checker that asked for it.
 enum Entry {
-    Whole { sort: Sort, name: Buf<u8>, public: Bool, header: Buf<u8>, lines: Buf<u8>, at: u32 },
+    Whole {
+        sort: Sort,
+        name: Buf<u8>,
+        public: Bool,
+        header: Buf<u8>,
+        lines: Buf<u8>,
+        beyond: Beyond,
+        at: u32,
+    },
     Lacking(Str, Buf<u8>),
 }
 
@@ -152,9 +209,13 @@ handler Kept(to: &mut Buf<Entry>, residuals: Bool) for Entries with Alloc {
     fallible fn asks_residuals() {
         self.residuals
     }
-    fn entry(sort, name, public, header, lines, at) {
+    fallible fn holds_known() {
+        false
+    }
+    fn entry(sort, name, public, header, lines, beyond, at) {
         let (name, header) = (Buf::from_slice(name), Buf::from_slice(header));
-        self.to.push(Entry::Whole { sort, name, public, header, lines: Buf::from_slice(lines), at })
+        let (lines, beyond) = (Buf::from_slice(lines), beyond.clone());
+        self.to.push(Entry::Whole { sort, name, public, header, lines, beyond, at })
     }
     fallible fn asks_types(_to) {}
     fallible fn typed(_at, _ty, _calls) {}
@@ -167,8 +228,8 @@ handler Kept(to: &mut Buf<Entry>, residuals: Bool) for Entries with Alloc {
 impl Entry {
     fn tell(&self) with Entries {
         match self {
-            Entry::Whole { sort, name, public, header, lines, at } => {
-                entry(*sort, name, *public, header, lines, *at)
+            Entry::Whole { sort, name, public, header, lines, beyond, at } => {
+                entry(*sort, name, *public, header, lines, beyond, *at)
             },
             Entry::Lacking(what, name) => lacking(*what, name),
         }
@@ -195,15 +256,24 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 header.truncate(end);
                 lacking("the value of a `const` that runs code", d.name.as_bytes())
             };
-            entry(Sort::Const, d.name.as_bytes(), d.public, &header, b"", d.line)
+            entry(Sort::Const, d.name.as_bytes(), d.public, &header, b"", &Beyond::none(), d.line)
         },
         ast::Item::Handler(d) => {
             let header: Buf<u8> = Buf::new();
             with ToBuf(&mut header) { handler_head(d) };
             let lines: Buf<u8> = Buf::new();
             let n = cx.names.of(d.name.as_bytes());
-            if let Some(Item::Handler(h)) = cx.item(n) { handler(cx, d, h, of, &mut lines) };
-            entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, d.line)
+            let beyond = Beyond::none();
+            if let Some(Item::Handler(h)) = cx.item(n) {
+                handler(cx, d, h, of, &mut lines);
+                let s = of.f.units_of(h);
+                for u in usize::from(s.at)..usize::from(s.at + s.len) {
+                    text(cx, &shown(cx, of, u), &mut beyond.all)
+                };
+                feet::says_within(cx, h, &mut beyond.lines)
+            };
+            lines::hold(&lines);
+            entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, &beyond, d.line)
         },
         // A trait's canonical handler of a type not known has an entry too.
         ast::Item::Effect(d) => {
@@ -226,7 +296,7 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
             if !d.tparams.is_empty() { header.push(b'>') };
             if d.ops.iter().any(|o| !o.terminates) { lines.extend_from_str("may diverge\n") };
             handled::canonical(cx, e, &mut lines);
-            entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, d.line)
+            entry(Sort::Handler, d.name.as_bytes(), false, &header, &lines, &Beyond::none(), d.line)
         },
         ast::Item::Struct(d) => {
             let Some(g) = &d.drop else { return };
@@ -236,7 +306,7 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 listed("<", &d.tparams, ">");
                 taken(&g.caps)
             };
-            let lines: Buf<u8> = Buf::new();
+            let (lines, more): (Buf<u8>, Beyond) = (Buf::new(), Beyond::none());
             let n = cx.names.of(d.name.as_bytes());
             let Some(Item::Data(id)) = cx.item(n) else { return };
             let u = of.f.glue_of(id);
@@ -245,11 +315,13 @@ fn item(cx: &mut Cx, i: &ast::Item, of: &Told, consts: &Consts) with
                 let own = (of.f.caps_of(cx, u), tparams);
                 bounds(cx, &g.caps, By_::Inferred(&of.needs[u]), None, own, &mut lines);
                 let b = Body { u, of: None, caps: of.f.caps_of(cx, u), tparams, name };
-                does(cx, &b, of, &mut lines)
+                does(cx, &b, of, &mut lines);
+                beyond(cx, of, u, &mut more)
             } else {
                 lacking("what drop glue does", d.name.as_bytes())
             };
-            entry(Sort::Drop, d.name.as_bytes(), false, &header, &lines, d.line)
+            lines::hold(&lines);
+            entry(Sort::Drop, d.name.as_bytes(), false, &header, &lines, &more, d.line)
         },
         _ => (),
     }
@@ -269,8 +341,8 @@ struct Body: forget copy {
 enum By_: copy {
     // The header, a `pub fn`'s; whether a `Panic` that says nothing must halt.
     Header(Bool),
-    // The root, which supplies `main`.
-    Root,
+    // The root, which supplies `main`, as is known of the program.
+    Root(&Told),
     // The header, and what the body needs.
     Inferred(&Buf<Need>),
 }
@@ -323,9 +395,11 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
     let lines: Buf<u8> = Buf::new();
     let Some(u) = of.f.unit_of(g) else {
         lacking("a function whose body is not judged", name);
-        return entry(Sort::Fn, name, d.public, &header, &lines, d.line)
+        return entry(Sort::Fn, name, d.public, &header, &lines, &Beyond::none(), d.line)
     };
-    let by = if d.public {
+    let by = if of.f.is_root(cx, u) {
+        By_::Root(of)
+    } else if d.public {
         By_::Header(
             of.needs[u].iter().any(
                 |n| match n.is {
@@ -335,8 +409,6 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
                 },
             ),
         )
-    } else if of.f.is_root(cx, u) {
-        By_::Root
     } else {
         By_::Inferred(&of.needs[u])
     };
@@ -350,7 +422,142 @@ fn function(cx: &mut Cx, d: &FnDecl, g: FnId, of: &Told) with Alloc {alloc: tail
     if asks_residuals() {
         append_fmt(&mut lines, f"residual {{{residual(cx, of.f, u, row.caps)}}}\n")
     };
-    entry(Sort::Fn, name, d.public, &header, &lines, d.line)
+    lines::hold(&lines);
+    let more = Beyond::none();
+    beyond(cx, of, u, &mut more);
+    feet::says(cx, g, &mut more.lines);
+    entry(Sort::Fn, name, d.public, &header, &lines, &more, d.line)
+}
+
+// What unit `u` is known by to the others.
+fn shown(cx: &Cx, of: &Told, u: usize) -> Shown with Alloc, Panic {
+    let is = of.f.units[u].is;
+    let (envelopes, quiet): (Buf<Envelope>, Buf<(u32, u32)>) = (Buf::new(), Buf::new());
+    for &e in &cx.envelopes { if e.unit == u { envelopes.push(e) } };
+    for &(v, i, c) in &cx.quiet { if v == u { quiet.push((i, c)) } };
+    let (writes, fills): (Buf<Write>, Buf<Region>) = (Buf::new(), Buf::new());
+    let (tasks, frees): (Buf<Deferred>, Buf<(HandlerId, By)>) = (Buf::new(), Buf::new());
+    let throws: Buf<u32> = Buf::new();
+    let (runs, wiped, given): (
+        Buf<u32>,
+        Buf<(u32, Wiped)>,
+        Buf<(u32, u32)>,
+    ) = (Buf::new(), Buf::new(), Buf::new());
+    let crossed = false;
+    if let Unit_::Fn(g) = is {
+        let g_ = cx.prog.fun(g);
+        let all = rows(&cx.prog.writes, g_.writes);
+        // Whether one is there that a wider one covers is by the order they were found in.
+        for &w in all { if !all.iter().any(|v| covers(*v, w)) { writes.push(w) } };
+        for &(n, r) in &cx.fills { if n == g_.name { fills.push(r) } };
+        crossed = cx.crossed.calls.contains(&g_.name);
+        tasks = deferred::found(cx, g);
+        for i in 0..g_.caps.len { if thrown::throws(cx, g, i) { throws.push(i) } };
+        for i in 0..g_.params.len {
+            if !(cx.ty(rows(&cx.prog.params, g_.params)[i].ty) is Ty::Fn(_)) { continue };
+            if limit::calls(cx, of.f, (g, i), &mut Buf::new()) { runs.push(i) };
+            wiped.push((i, summary::wiped_by(cx, of.f, g, i, &mut Buf::new())));
+            for &c in &summary::handed_to(cx, of.f, g, i) { given.push((i, c)) }
+        }
+    };
+    if let Unit_::Finally(h) = is { for &f in of.frees { if f.0 == h { frees.push(f) } } };
+    Shown {
+        learnt: twin::Learnt::of(cx, is),
+        judged: Judged { did: of.besides.of(u, is), frees, tasks },
+        moves: of.moves[u].clone(),
+        needs: of.needs[u].clone(),
+        runs: of.f.told_of(u),
+        back: of.backs.of(u).clone(),
+        done: of.prints.of(u).clone(),
+        envelopes,
+        quiet,
+        chunks: cx.chunks.as_slice().get(u).cloned() ?? Buf::new(),
+        stops: cx.stops.as_slice().get(u).copied() ?? false,
+        writes,
+        fills,
+        crossed,
+        throws,
+        runs_code: runs,
+        wiped,
+        given,
+        tasked: of.tasks.of(u).clone(),
+    }
+}
+
+// Halts where what is known of a unit whose code is not here is not all that it was told by: a table that it
+// is not in, though a judged one is, would have it do nothing.
+fn retold(cx: &Cx, of: &Told) with Alloc {alloc: tail}, Panic {
+    for (&u, was) in of.f.all_shown().iter() {
+        let (a, b): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
+        text(cx, was, &mut a);
+        text(cx, &shown(cx, of, u), &mut b);
+        if a != b { Panic.panic("a unit is not known by all that it was told by") }
+    }
+}
+
+// Whether `v`, of all that its parameter leads to, says what `w` does of a field of that.
+fn covers(v: Write, w: Write) -> Bool {
+    v.param == w.param
+        && v.field.is_none()
+        && w.field.is_some()
+        && (v.whole || !w.whole)
+        && (v.shape || !w.shape)
+}
+
+// Has `out` say what is known of unit `u`: to be compared, and the lines by which another check has it, where these
+// can say all.
+fn beyond(cx: &Cx, of: &Told, u: usize, out: &mut Beyond) with Alloc {alloc: tail}, Panic {
+    heads::says(cx, of.f, of.found, u, &mut out.lines);
+    let is = shown(cx, of, u);
+    text(cx, &is, &mut out.all);
+    out.all.extend_from_slice(&out.lines);
+    is.says(cx, of.f.units[u].is, &mut out.lines)
+}
+
+// What the root gives of an effect: the ground atoms of its clauses, the effects that those are given, by
+// their names, and how it may be used.
+struct Supplied {
+    ground: u8,
+    of: Buf<Buf<u8>>,
+    shared: Bool,
+    portable: Bool,
+}
+
+// The same of the foreign effect of capability `i` of `caps`: by the handler that the program links
+// (W-Root clause 6).
+fn linked(cx: &mut Cx, caps: Span<decl::CapParam>, i: u32, of: &Told) -> Option<Supplied> with
+    Alloc,
+    Panic,
+{
+    let e = cap_at(cx, caps, i)?.effect;
+    let h = cx.prog.handlers.position(
+        |h| h.foreign == Some(ast::Foreign::Link) && h.effect.is_some_and(|x| x.effect == e),
+    )?;
+    let h = HandlerId(h.wrap::<u32>());
+    let gives = |cx: &mut Cx, n| supply::foreign_is(cx, caps, i, What::Is(n));
+    let (shared, portable) = (gives(cx, Nature::Shared), gives(cx, Nature::Portable));
+    let out = Supplied { ground: 0, of: Buf::new(), shared, portable };
+    let its = cx.prog.handler(h).caps;
+    for k in 0..its.len {
+        let n = cx.prog.effect((cap_at(cx, its, k) ?? continue).effect).name;
+        if let Some(r) = known::root(cx, n) { out.ground |= r.ground };
+        out.of.push(Buf::from_slice(cx.names.text(n)))
+    };
+    let units = of.f.units_of(h);
+    for u in usize::from(units.at)..usize::from(units.at + units.len) {
+        for &a in &of.atoms[u] {
+            match a {
+                Atom::Ground(GroundAtom::Foreign | GroundAtom::Diverge) => (),
+                Atom::Ground(g) => out.ground |= bit(g),
+                Atom::Effect(e) => {
+                    out.of.push(Buf::from_slice(cx.names.text(cx.prog.effect(e).name)))
+                },
+            }
+        }
+    };
+    out.of.sort_by(|a, b| a.as_bytes() < b.as_bytes());
+    out.of.dedup();
+    Some(out)
 }
 
 // A line for each of the capabilities `cs` that code within `limit` takes; `own`: as they are declared, and
@@ -370,9 +577,17 @@ fn bounds(
     };
     for c in cs, i in 0u32.. {
         append_fmt(out, f"bound {c.name}: {In(&Of(c))}");
-        let root = if by is By_::Root {
+        let root = if let By_::Root(of) = by {
             let n = cx.names.of(c.effect.as_bytes());
-            let r = known::root(cx, n);
+            let r = match known::root(cx, n) {
+                Some(r) => Some(Supplied {
+                    ground: r.ground,
+                    of: Buf::new(),
+                    shared: true,
+                    portable: true,
+                }),
+                None => linked(cx, own.0, i, of),
+            };
             if r.is_none() {
                 lacking("what the root supplies of a foreign effect", c.effect.as_bytes())
             };
@@ -384,12 +599,21 @@ fn bounds(
         if let By_::Inferred(ns) = by { for n in ns { if n.of == i { needs.push(n.is) } } };
         let public = by is By_::Header(_);
         let b = &c.bound;
-        let halts = by is By_::Header(true) | By_::Root;
+        let halts = by is By_::Header(true) | By_::Root(_);
         kinds(cx, c, &needs, (halts, root.is_some()), out);
         let calm = c.effect.eq_str("Alloc") || c.effect.eq_str("Free");
+        let gives = |a: Str| match &root {
+            None => false,
+            Some(r) => match a {
+                "quiet" => !calm,
+                "shared" => r.shared,
+                "portable" => r.portable,
+                _ => true,
+            },
+        };
         let has = |a: Str| {
             b.attrs.iter().any(|x| attr(*x) == a)
-                || root.is_some() && !(a == "quiet" && calm)
+                || gives(a)
                 || needs.iter().any(
                     |n| match *n {
                         What::Is(n) => nature(n) == a,
@@ -421,12 +645,16 @@ fn bounds(
         while let (Some(a), Some(b)) = (within, rows_.pop()) { within = Some(both(cx, a, b)) };
         if ends && let Some(w) = &mut within { w.ground &= ALL ^ bit(GroundAtom::Diverge) };
         if root.is_none() && ends && within.is_none() { out.extend_from_str(" terminates") };
-        if let Some(r) = root {
+        if let Some(r) = &root {
             out.extend_from_str(" row {");
             let sep = "";
             for &(g, n) in &GROUND {
                 if r.ground & bit(g) == 0 { continue };
                 append_fmt(out, f"{sep}{n}");
+                sep = ", "
+            };
+            for n in &r.of {
+                append_fmt(out, f"{sep}{*n}");
                 sep = ", "
             };
             out.push(b'}')
@@ -562,6 +790,7 @@ fn nature(n: Nature) -> Str {
         Portable => "portable",
         Forget => "forget",
         Unpinned => "unpinned",
+        Movable => "movable",
     }
 }
 
@@ -929,7 +1158,8 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
         };
         names(cx, "enters the backing of ", &to, out);
         if !to.is_empty() { out.push(b'\n') };
-        footprint(cx, g, by.prints.of(b.u), out)
+        footprint(cx, g, by.prints.of(b.u), out);
+        feet::stores(cx, g, Stored::Params, out)
     } else {
         beside(cx, by, b.u, Takes { caps: b.caps, params: Span::none(), tparams: b.tparams }, out)
     };
@@ -942,6 +1172,7 @@ fn does(cx: &mut Cx, b: &Body, by: &Told, out: &mut Buf<u8>) with Alloc, Panic {
         append_fmt(out, f"{head}{cap_name(cx, b.caps, i)}")
     };
     if !lends.is_empty() { out.push(b'\n') };
+    if let Some((g, _)) = b.of { feet::stores(cx, g, Stored::Result, out) };
     let cleans = by.cleans[b.u].clone();
     cleans.sort();
     for &i in &cleans, k in 0.. {

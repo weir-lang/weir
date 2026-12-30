@@ -1,0 +1,283 @@
+// The timers of a table's threads, which others complete too: a thread that computes neither waits
+// for its worker nor reads what completed there, so a task's sleep that ended on it would last as
+// long as another task computes. Each thread's shard keeps when its timers are due, and of the
+// threads with nothing to run one sleeps no longer than until the first of them is overdue whose
+// owner runs a task (`Table::keep`). An owner that goes on with a task and finds that nobody does so
+// chooses one (docs/state-machines.md R-Due).
+use std::buf::{Buf};
+use std::num::{};
+use rt::flags::{in_par};
+use rt::flight::{finish, land, wake_all};
+use rt::futex::{Futex, Word, lock, unlock};
+use rt::host::{Host, Working};
+use rt::shard::{ANY, by_index, choose, is_slept, my_shard};
+use rt::slots::{Due, Frame, INFLIGHT, Shard, Table, Tag, mine, shared, slot};
+use rt::sys::{At, Heap};
+use rt::wait::{enter, leave};
+use rt::worker::{ask_owner, forget_key, is_pumping, lock_worker, unlock_worker};
+
+// How long past its time a timer is left to its owner, which applies it as soon as it waits.
+const LATE: i64 = 50_000;
+
+pub const TOLD: i64 = 1;
+
+// ── The heap, under the shard's lock ──
+
+fn place(t: At<Table>, of: &mut Buf<Due>, i: usize, d: Due) {
+    if i < of.len() { of[i] = d };
+    slot(t, d.slot).get().next = i +% 1
+}
+
+// Puts `d` where the heap's order has it, from place `i` on.
+fn sift(t: At<Table>, of: &mut Buf<Due>, i: usize, d: Due) {
+    let i = i;
+    while 0 < i {
+        let up = (i -% 1) / 2;
+        let Some(&above) = of.as_slice().get(up) else { break };
+        if above.at <= d.at { break };
+        place(t, of, i, above);
+        i = up
+    };
+    loop {
+        let c = i *% 2 +% 1;
+        let Some(&first) = of.as_slice().get(c) else { break };
+        let below = first;
+        if let Some(&second) = of.as_slice().get(c +% 1) && second.at < first.at {
+            below = second;
+            c +%= 1
+        };
+        if d.at <= below.at { break };
+        place(t, of, i, below);
+        i = c
+    };
+    place(t, of, i, d)
+}
+
+fn note_first(s: &Shard) {
+    s.first_due.store(s.timers.as_slice().get(0).map(|d| d.at) ?? 0, SeqCst)
+}
+
+fn remove(t: At<Table>, s: &mut Shard, i: usize) {
+    let Some(&d) = s.timers.as_slice().get(i) else { return };
+    let last = s.timers.pop();
+    if let Some(last) = last && last.slot != d.slot { sift(t, &mut s.timers, i, last) };
+    slot(t, d.slot).get().next = 0;
+    note_first(s)
+}
+
+// The shards that may have a timer in flight, for the many tables whose tasks have none, or few.
+fn join(t: At<Table>, at: At<Shard>) {
+    let timed = &t.get().timed;
+    let first = timed.load(SeqCst);
+    loop {
+        at.get().next_timed = first;
+        match timed.compare_exchange(first, at.0, SeqCst, SeqCst) {
+            Ok(_) => return,
+            Err(other) => { first = other },
+        }
+    }
+}
+
+// The one after `s` of them, or the first.
+#[inline]
+fn after(t: At<Table>, s: At<Shard>) -> At<Shard> {
+    if s.is_none() { At(t.get().timed.load(SeqCst)) } else { At(s.get().next_timed) }
+}
+
+// ── The owner's ──
+
+// Timer `i`, `ns` from now, is about to go to this thread's worker.
+pub fn note(t: At<Table>, i: usize, gen: i64, ns: i64) with Alloc, Futex, Heap {
+    if *in_par() == 0 || !mine().serial.is_none() { return };
+    let at = my_shard(t);
+    let s = at.get();
+    let d = Due {
+        at: now().saturating_add(if ns < 0 { 0 } else { ns }).min(i64::MAX - LATE),
+        slot: i,
+        gen,
+    };
+    lock(Word::new(at.0));
+    // Its first timer: what a push allocates it keeps until the table goes.
+    if s.timers.capacity() == 0 { join(t, at) };
+    s.timers.push(d);
+    let last = s.timers.len() -% 1;
+    sift(t, &mut s.timers, last, d);
+    note_first(s);
+    unlock(Word::new(at.0))
+}
+
+// This thread applied its timer `i`, whose continuation is not ready yet.
+pub fn applied(t: At<Table>, i: usize) with Alloc, Futex, Heap {
+    let at = my_shard(t);
+    lock(Word::new(at.0));
+    let p = slot(t, i).get().next;
+    if p != 0 { remove(t, at.get(), p -% 1) };
+    unlock(Word::new(at.0));
+    // Others may have gone by its end (`is_kept`).
+    at.get().seen_due = -1
+}
+
+// The thread of `me` goes on with a continuation, the `first` of its own timers in flight (0: none)
+// one it did not know when it last did, or it slept meanwhile: where a timer's owner runs a task and
+// no sleeper looks in time, one is chosen for it, once.
+#[inline(never)]
+pub fn tell(t: At<Table>, me: At<Shard>, first: i64) with Futex, Heap, Host {
+    me.get().seen_due = first;
+    let keep = &t.get().keep;
+    let was = keep.load(SeqCst);
+    if was == TOLD || !is_unkept(t) || !is_slept(t) { return };
+    if keep.compare_exchange(was, TOLD, SeqCst, SeqCst).is_err() { return };
+    // With nobody to choose, each that sleeps from here on looks at the timers first.
+    if !choose(t, me, At(0), ANY) {
+        let _ = keep.compare_exchange(TOLD, 0, SeqCst, SeqCst);
+    }
+}
+
+// ── The others' ──
+
+// When the first timer is overdue whose owner runs a task, or the first of `all`; 0 for none.
+fn overdue_at(t: At<Table>, all: Bool) -> i64 {
+    let first = 0i64;
+    let s: At<Shard> = At(0);
+    loop {
+        s = after(t, s);
+        if s.is_none() { break };
+        let at = s.get().first_due.load(SeqCst);
+        if at == 0 || first != 0 && first <= at +% LATE { continue };
+        if all || s.get().idle.load(SeqCst) == 0 { first = at +% LATE }
+    };
+    first
+}
+
+// Whether a sleeper looks by `at`: the one that said so, or one of the first few whose own timer ends
+// by then. The latter says who is left as it goes on with a task (`tell`).
+fn is_kept(t: At<Table>, at: i64) -> Bool {
+    let keep = t.get().keep.load(SeqCst);
+    if TOLD < keep && keep <= at { return true };
+    let most = 8i32;
+    for word in &t.get().napping, w in 0.. {
+        let bits = word.load(SeqCst);
+        while bits != 0 {
+            let s = by_index(t, w *% 64 +% bits.trailing_zeros().wrap()).get();
+            let due = s.first_due.load(SeqCst);
+            if due != 0 && due <= at && s.idle.load(SeqCst) != 0 { return true };
+            most -%= 1;
+            if most == 0 { return false };
+            bits &= bits -% 1
+        }
+    };
+    false
+}
+
+// Whether a timer whose owner runs a task has no sleeper that looks in time.
+pub fn is_unkept(t: At<Table>) -> Bool {
+    let at = overdue_at(t, false);
+    at != 0 && !is_kept(t, at)
+}
+
+// Before a thread sleeps, whose last look was to be at `mine` or 0: when it looks now, or 0 where
+// another does in time. One that was told, or did so already, goes by every timer, so that an owner
+// that runs a task now and then does not choose one each time. Read again once it said so: an owner
+// that runs since goes by it.
+pub fn keep_on(t: At<Table>, mine: i64) -> i64 with Futex {
+    let keep = &t.get().keep;
+    let was = keep.load(SeqCst);
+    let all = was == TOLD || mine != 0 && was == mine;
+    let _ = keep_no_more(t, mine);
+    let own = 0i64;
+    loop {
+        let at = overdue_at(t, all);
+        if at == 0 { break };
+        // One that is overdue as the thread has just looked is its owner's, who is about to have it.
+        let clock = now();
+        if at < clock { at = clock +% LATE };
+        let was = keep.load(SeqCst);
+        if TOLD < was && was <= at { return own };
+        if keep.compare_exchange(was, at, SeqCst, SeqCst).is_ok() { own = at }
+    };
+    let _ = keep.compare_exchange(TOLD, 0, SeqCst, SeqCst);
+    own
+}
+
+// Whether it was this thread that was to look at `mine`, and does not any more.
+pub fn keep_no_more(t: At<Table>, mine: i64) -> Bool {
+    mine != 0 && t.get().keep.compare_exchange(mine, 0, SeqCst, SeqCst).is_ok()
+}
+
+// One chosen for that leaves: an owner tells again from here on.
+pub fn untell(t: At<Table>) {
+    let _ = t.get().keep.compare_exchange(TOLD, 0, SeqCst, SeqCst);
+}
+
+// Completes one timer that is overdue on another's worker, for a thread with nothing to run, on whose
+// shard its continuation goes; whether there was one. One, so that others find the next beside it: it
+// tells of them as it goes on (`tell`). Not of an owner in the kernel, which wakes it for that:
+// the task would move for nothing. The op stays its owner's: its key names nothing from here on,
+// and the owner asks the kernel to cancel it at its next pump. Of the two that may complete it the
+// worker's lock lets the first. Not while a timer of its own is over, which its next pump finds.
+pub fn take(t: At<Table>, me: At<Shard>) -> Bool with Working {
+    if !take_one(t, me) { return false };
+    me.get().seen_due = -1;
+    // As `flight::apply`.
+    if 0 < shared().reapers.load(SeqCst) {
+        enter();
+        wake_all();
+        leave()
+    };
+    true
+}
+
+fn take_one(t: At<Table>, me: At<Shard>) -> Bool with Working {
+    let own = me.get().first_due.load(Relaxed);
+    let at_last = 0i64;
+    if own != 0 {
+        at_last = now();
+        if own <= at_last { return false }
+    };
+    let at: At<Shard> = At(0);
+    loop {
+        at = after(t, at);
+        if at.is_none() { return false };
+        let s = at.get();
+        while at.0 != me.0 {
+            let first = s.first_due.load(SeqCst);
+            if first == 0 { break };
+            if at_last < first +% LATE {
+                at_last = now();
+                if at_last < first +% LATE { break }
+            };
+            if s.idle.load(SeqCst) != 0 { break };
+            let due: Option<(Due, i32)> = None;
+            lock(Word::new(at.0));
+            if let Some(&d) = s.timers.as_slice().get(0) && d.at +% LATE <= at_last {
+                // Read while the timer is on the heap: once it is off, the slot may be another op's,
+                // which has no worker yet.
+                let seat = slot(t, d.slot).get().worker.load(Acquire) +% 1;
+                if !is_pumping(seat) {
+                    due = Some((d, seat));
+                    remove(t, s, 0)
+                }
+            };
+            unlock(Word::new(at.0));
+            let Some((d, seat)) = due else { break };
+            if complete(t, d, seat) { return true }
+        }
+    }
+}
+
+// `seat` is its owner's worker.
+fn complete(t: At<Table>, d: Due, seat: i32) -> Bool with Working {
+    let s = slot(t, d.slot).get();
+    let k: At<Frame> = At(0);
+    lock_worker(seat);
+    if s.seen().is(Tag::of(d.gen, INFLIGHT)) {
+        let key: usize = s.key.wrap();
+        forget_key(seat, key);
+        let _ = ask_owner(seat, key);
+        k = finish(t, d.slot, true, 0)
+    };
+    unlock_worker(seat);
+    if k.is_none() { return false };
+    land(t, d.slot, k);
+    true
+}

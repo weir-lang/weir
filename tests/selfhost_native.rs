@@ -454,7 +454,10 @@ fn compared(rt: &Path, programs: &[(&Program, &String)]) -> Vec<Verdict> {
         args.push("-lsqlite3".into());
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    clang(dir.path(), &args).expect("link a batch");
+    clang(dir.path(), &args).unwrap_or_else(|e| {
+        let of: Vec<&str> = programs.iter().map(|(p, _)| p.name.as_str()).collect();
+        panic!("link a batch of {of:?}: {e}")
+    });
     let exe = dir.join("all");
     for (k, built) in objects {
         let p = programs[k].0;
@@ -498,7 +501,23 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
     let chooses = executes || p.core.contains("coin()") || p.core.contains("choice(");
     let name = p.name.as_str();
     let mut ended = false;
-    for coins in &COINS[..if chooses { COINS.len() } else { 1 }] {
+    let coins = &COINS[..if chooses { COINS.len() } else { 1 }];
+    let dir = exe.parent().expect("a directory");
+    // A program of selfhost/ is three minutes' loading for each of its runs, so they go at once: one
+    // after another, a sample that drew selfhost/fuzz.weir held a landing for 40 minutes.
+    let apart = p.name.starts_with("selfhost/");
+    let mut said: Vec<Option<String>> = Vec::new();
+    if apart {
+        said = std::thread::scope(|s| {
+            let runs: Vec<_> = (coins.iter())
+                .map(|coins| s.spawn(|| interpreted(dir, p, coins)))
+                .collect();
+            (runs.into_iter())
+                .map(|r| r.join().expect("run weir"))
+                .collect()
+        });
+    }
+    for (i, coins) in coins.iter().enumerate() {
         let Some(want) = ran(exe, &format!("t{k}"), coins, Branches::Turns) else {
             continue;
         };
@@ -519,7 +538,12 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
         }
         // `weir run` has the say: a fault both compilers share is one of the backend's too, and one
         // of `weir build` alone is not the backend's.
-        if let Some(said) = interpreted(exe.parent().expect("a directory"), p, coins) {
+        let said = if apart {
+            said[i].take()
+        } else {
+            interpreted(dir, p, coins)
+        };
+        if let Some(said) = said {
             if got.as_ref().is_none_or(|g| g.said != said) {
                 return Verdict::Wrong(format!("{at}: got {got:?}, `weir run` {said:?}"));
             }
@@ -632,11 +656,14 @@ fn programs() -> Vec<PathBuf> {
     files
 }
 
-/// The programs of selfhost/ whose IR takes clang minutes each: `stage_compiler_compiles_itself` and
+/// The programs of selfhost/ whose IR takes clang minutes each, or that both compilers' builds of
+/// make a binary past 2 GiB (`cases` and `gate`, as large as `weir`): `stage_compiler_compiles_itself` and
 /// tests/selfhost_x86.rs compile what they are made of, and the other suites run them.
-const WHOLE_TOOLS: [&str; 10] = [
+const WHOLE_TOOLS: [&str; 12] = [
     "selfhost/asm.weir",
+    "selfhost/cases.weir",
     "selfhost/check.weir",
+    "selfhost/gate.weir",
     "selfhost/lsp.weir",
     "selfhost/play.weir",
     "selfhost/run.weir",

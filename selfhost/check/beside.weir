@@ -63,6 +63,7 @@ use elab::name;
 use elab::name::{Name};
 use place::{NOWHERE};
 use table::{Span, count, rows};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 
 struct Access: forget copy {
     row: usize,
@@ -134,6 +135,12 @@ pub struct Besides {
 }
 
 impl Clone for Puts = DeriveClone;
+impl Tells for Left = DeriveTells;
+impl Hears for Left = DeriveHears;
+impl Tells for Puts = DeriveTells;
+impl Hears for Puts = DeriveHears;
+impl Tells for Beside = DeriveTells;
+impl Hears for Beside = DeriveHears;
 
 // What `Besides` has of one unit.
 pub struct Beside {
@@ -188,7 +195,7 @@ impl Besides {
         }
     }
 
-    pub fn new(f: &Follow) -> Besides with Alloc {
+    pub fn new(f: &Follow) -> Besides with Alloc, Panic {
         let puts: Buf<Puts> = Buf::new();
         for _ in 0..f.units.len() {
             let none = Puts {
@@ -207,7 +214,9 @@ impl Besides {
             };
             puts.push(none)
         };
-        Besides { puts, around: Buf::new() }
+        let b = Besides { puts, around: Buf::new() };
+        for (&u, s) in f.all_shown().iter() { b.takes(&s.judged.did, u, f.code_at(u)) };
+        b
     }
 }
 
@@ -222,6 +231,8 @@ struct Task {
     also: Buf<usize>,
     // Whether it may run on another thread, as far as the unit says.
     crosses: Bool,
+    // The same, or the unit leaves it to its callers, which are the program's own.
+    may: Bool,
     // The place of its literal, and whether that was bound to a name before.
     made: u32,
     named: Bool,
@@ -248,6 +259,7 @@ impl Task {
             does,
             also: Buf::new(),
             crosses,
+            may: crosses,
             made,
             named: false,
             within: None,
@@ -414,7 +426,7 @@ pub fn beside(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Besides) with Check
     asides(cx, f, n, b, (&does, &olds), &mut tasks);
     if tasks.is_empty() { return };
     turns(cx, &tasks, &turned, &mut does);
-    finds(cx, &mut tasks, &put);
+    finds(&mut tasks, &put);
     stays(cx, f, &tasks, &does);
     reads_state(cx, &tasks);
     races(cx, &tasks, &does, &uses, &told)
@@ -495,13 +507,10 @@ fn turns(cx: &mut Cx, tasks: &Buf<Task>, turned: &Buf<Turned>, does: &mut Buf<Ac
     Panic,
 {
     if turned.is_empty() { return };
-    let pending = pending(cx, tasks);
     let n = does.len();
-    for x in tasks, i in 0usize.. {
+    for x in tasks {
         for z in turned {
-            if x.body.0 <= z.row && z.row < x.body.1 || !is_pending(cx, tasks, &pending, i, z.row) {
-                continue
-            };
+            if x.body.0 <= z.row && z.row < x.body.1 { continue };
             // One that is copied is the task's own.
             let t = cx.local_of(z.of).ty;
             let named = (x.body.0..x.body.1).iter().any(
@@ -528,13 +537,12 @@ fn turns(cx: &mut Cx, tasks: &Buf<Task>, turned: &Buf<Turned>, does: &mut Buf<Ac
 }
 
 // A task that locks a mutex reads by what is put there while it may run: adds that to what it does.
-fn finds(cx: &mut Cx, tasks: &mut Buf<Task>, put: &Buf<Turned>) with Alloc, Panic {
+fn finds(tasks: &mut Buf<Task>, put: &Buf<Turned>) with Alloc, Panic {
     if put.is_empty() { return };
-    let pending = pending(cx, tasks);
     for i in 0..tasks.len() {
         for z in put {
             let (lo, hi) = tasks[i].body;
-            if lo <= z.row && z.row < hi || !is_pending(cx, tasks, &pending, i, z.row) { continue };
+            if lo <= z.row && z.row < hi { continue };
             if !tasks[i].does.iter().any(|a| z.was.iter().any(|o| o.node == a.node)) { continue };
             let row = tasks[i].row;
             for &o in &z.is {
@@ -543,21 +551,6 @@ fn finds(cx: &mut Cx, tasks: &mut Buf<Task>, put: &Buf<Turned>) with Alloc, Pani
             }
         }
     }
-}
-
-// Whether task `i` may still run where row `r` starts.
-fn is_pending(
-    cx: &Cx,
-    tasks: &Buf<Task>,
-    pending: &Buf<BitSet<usize>>,
-    i: usize,
-    r: usize,
-) -> Bool with Alloc, Panic {
-    let t = &cx.here.trace;
-    let n = t.nodes.partition_point(|g| g.hi <= r);
-    let now = pending[n].clone();
-    for k in t.nodes[n].lo..r { steps(cx, tasks, &mut now, k) };
-    now.contains(i)
 }
 
 // Judges that the clauses of each canonical handler write no storage that no parameter of their op names:
@@ -654,18 +647,10 @@ fn nested(cx: &mut Cx, h: Handler, named: &mut Buf<Storage>) with Alloc, Panic {
 fn resumes(cx: &mut Cx, u: &UnitRow, tasks: &Buf<Task>, b: &mut Besides) with Alloc, Panic {
     let (Unit_::Clause(h, _) | Unit_::Finally(h)) = u.is else { return };
     // A device reads what it was handed of the state while the body goes on.
-    let read: Buf<ValId> = Buf::new();
-    for c in &cx.here.trace.calls {
-        if c.what is Callee::Built(Op::Slot(Slot::Submit)) {
-            read.extend_from_slice(rows(&cx.here.trace.lists, c.args))
-        }
-    };
-    for &v in &read {
-        if unnamed::is_stated(cx, v) {
-            b.around.push(h);
-            return
-        }
-    };
+    let submits = cx.here.trace.calls.iter().any(
+        |c| c.what is Callee::Built(Op::Slot(Slot::Submit)),
+    );
+    if submits { return b.around.push(h) };
     if tasks.is_empty() { return };
     let t = &cx.here.trace;
     let pending = pending(cx, tasks);
@@ -767,7 +752,7 @@ fn handed(
         let Act::Calls(c) = r.act else { continue };
         let c = t.calls[c];
         if let Callee::Fn(g) = c.what {
-            left(cx, b, does, k, f.unit_of(g) ?? continue, c.caps, &mut out)
+            if let Some(u) = f.known(g) { left(cx, &b.puts[u].tasks, does, k, c.caps, &mut out) }
         };
         let Callee::Op(on, op) = c.what else { continue };
         let b = by_of(cx, on);
@@ -779,6 +764,8 @@ fn handed(
             None => crosses(cx, f, cx.here.row, b, op),
         };
         if !crosses && !(b is By::Param(_)) { continue };
+        let private = if let Unit_::Fn(g) = cx.here.is { !cx.prog.fun(g).public } else { false };
+        let may = crosses || private && !undecided(cx, f, cx.here.row, b, op).is_empty();
         for &v in rows(&t.lists, c.args), i in 0usize.. {
             if v == NONE || !(taking(cx, c.what, i) is Taken::Task) { continue };
             let body = bodies[t.code(v) ?? continue];
@@ -836,6 +823,7 @@ fn handed(
                 does: its,
                 also: Buf::new(),
                 crosses,
+                may,
                 made,
                 named: body.0 < usize::from(c.from),
                 within,
@@ -937,14 +925,13 @@ fn lender(cx: &Cx, v: ValId) -> Option<LocalId> with Panic {
 // Adds what unit `v`, called at row `row` with `caps`, leaves running.
 fn left(
     cx: &Cx,
-    b: &Besides,
+    tasks: &[Left],
     does: &Buf<Access>,
     row: usize,
-    v: usize,
     caps: Span<InstId>,
     out: &mut Buf<Task>,
 ) with Alloc, Panic {
-    for &l in &b.puts[v].tasks {
+    for &l in tasks {
         let on = rows(&cx.here.trace.deps, caps).get(usize::from(l.cap)).copied() ?? continue;
         let (its, ambient): (Buf<Access>, Buf<Access>) = (Buf::new(), Buf::new());
         // The `&mut` it was handed is apart from others of the same place as that is.
@@ -996,10 +983,6 @@ fn is_cross(cx: &Cx, i: InstId) -> Bool with Panic {
 // The root that marks what a call is handed for a parameter, whose place is added.
 const PASSED: u32 = 1u32 << 30;
 
-fn is_passed(a: Access) -> Bool {
-    if let Some(l) = a.via { PASSED <= l.0 && origin::is_local(l) } else { false }
-}
-
 fn depth(bodies: &[(usize, usize)], row: usize) -> u32 with Panic {
     let n = 0u32;
     for b in bodies { if b.0 <= row && row < b.1 { n += 1 } };
@@ -1019,7 +1002,13 @@ fn learns(cx: &mut Cx, f: &Follow, does: &Buf<Access>, tasks: &Buf<Task>, b: &mu
     // What a function it calls ends of a type parameter of its own.
     for k in 0..cx.here.trace.calls.len() {
         let Callee::Fn(g) = cx.here.trace.calls[k].what else { continue };
-        let of = Buf::from_slice(&b.puts[f.unit_of(g) ?? continue].ended);
+        let of = match f.known(g) {
+            Some(u) => b.puts[u].ended.clone(),
+            None => {
+                let (_, ended) = published(cx, g);
+                ended
+            },
+        };
         if of.is_empty() { continue };
         let at = cx.here.trace.inst_of_call(origin::number(k));
         for &t in &of {
@@ -1043,7 +1032,7 @@ fn learns(cx: &mut Cx, f: &Follow, does: &Buf<Access>, tasks: &Buf<Task>, b: &mu
     let p = &mut b.puts[cx.here.row];
     p.ended = ended;
     for &a in does {
-        if !a.write || a.moved || is_passed(a) { continue };
+        if !a.write || a.moved { continue };
         if tasks.iter().any(|t| t.body.0 <= a.row && a.row < t.body.1) {
             // Its callers judge what they hand it beside that all the same (clause 15).
             if let Some(t) = a.past && !p.writes.contains(&Storage::Past(t)) {
@@ -1603,7 +1592,7 @@ impl Walk {
             )].from {
                 if let Some(u) = self.f.finally_of(h) {
                     self.enters(cx, i, u, HOPS, &mut Buf::new(), out);
-                    for &(_, x) in &self.published(cx, i, &[u], false) { out.push(puts(x)) }
+                    for &(_, x) in &self.published(cx, i, &[u]) { out.push(puts(x)) }
                 }
             },
             // What a clause does after its `resume` it does where its `with` is left, with what its op
@@ -1614,7 +1603,7 @@ impl Walk {
                 if !cx.lingers.contains(&h) { return };
                 self.clauses(cx, i, HOPS, &mut Buf::new(), out);
                 let us = self.clauses_of(h);
-                for &(_, x) in &self.published(cx, i, &us, false) { out.push(puts(x)) }
+                for &(_, x) in &self.published(cx, i, &us) { out.push(puts(x)) }
             },
             Ends(l, caps) => {
                 // What gives its storage back runs there.
@@ -1639,12 +1628,15 @@ impl Walk {
                 let Source::Installed(h) = cx.here.trace.insts[i.0].from else { return };
                 let u = self.f.clause_of(cx, h, op) ?? return;
                 self.enters(cx, i, u, HOPS, &mut Buf::new(), out);
-                for &(_, x) in &self.published(cx, i, &[u], false) { out.push(puts(x)) };
+                for &(_, x) in &self.published(cx, i, &[u]) { out.push(puts(x)) };
                 let vs = Buf::from_slice(rows(&cx.here.trace.lists, vs));
                 self.handed(cx, u, &vs, out)
             },
             Panics(i) => self.clauses(cx, i, HOPS, &mut Buf::new(), out),
-            Calls(k) => self.calls(cx, k, out),
+            Calls(k) => {
+                self.calls(cx, k, out);
+                if self.tasked { self.states(cx, k, out) }
+            },
             Does(a, b) => self.does(cx, a, b, out),
             Installs(i, vs) => self.installs(cx, i, vs, out),
             _ => if out.len() == from { return },
@@ -1692,7 +1684,7 @@ impl Walk {
                     Callee::Op(_, _) | Callee::Unseen(_) => {
                         ((0..count(args.len())).iter().collect(), Buf::new())
                     },
-                    Callee::Fn(g) => match self.f.unit_of(g) {
+                    Callee::Fn(g) => match self.f.known(g) {
                         Some(u) => (self.b.puts[u].draws.clone(), self.b.puts[u].ended.clone()),
                         None => {
                             let (_, ended) = published(cx, g);
@@ -1771,6 +1763,29 @@ impl Walk {
         }
     }
 
+    // Call `k` may run the clauses of what it is on or given, which read their state, and with that the
+    // storage of a region that a field borrows.
+    fn states(&self, cx: &mut Cx, k: u32, out: &mut Buf<Access>) with Alloc, Panic {
+        let c = cx.here.trace.calls[k];
+        let is = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
+        if let Callee::Op(i, _) = c.what { is.push(i) };
+        let n = 0usize;
+        while n < is.len() {
+            let i = is[n];
+            n += 1;
+            for &d in rows(&cx.here.trace.deps, cx.here.trace.insts[i.0].given) {
+                if !is.contains(&d) { is.push(d) }
+            };
+            let cap = cx.here.trace.insts[i.0].cap ?? continue;
+            let by = Doing::Clause(cx.cap_of(cap).name);
+            for &o in &self.s.reach(cx, Node::State(i)) {
+                if o.node is Node::Region(_) && o.ended.is_none() {
+                    out.push(access(o.node, o.first, false, by))
+                }
+            }
+        }
+    }
+
     // Local `l` is named: it is read, and what it borrows or is a handle of.
     fn names(&self, cx: &mut Cx, l: LocalId, out: &mut Buf<Access>) with Alloc, Panic {
         if !origin::is_local(l) { return };
@@ -1813,6 +1828,21 @@ impl Walk {
                     if r is Region::Of(_) && !rs.contains(&r) {
                         out.push(access(Node::Region(r), None, false, by))
                     }
+                }
+            };
+            // So is one of a local that came to hold such a borrow.
+            for &o in &self.s.reach(cx, Node::Local(l)) {
+                let Region(r) = o.node else { continue };
+                if o.ended.is_none() && r is Region::Of(_) && !rs.contains(&r) {
+                    out.push(access(o.node, None, false, by))
+                }
+            }
+        } else if self.tasked && cx.borrows(t) {
+            // So has what holds such a borrow, a mutex that one was stored in among them.
+            for &o in &self.s.of(Node::Local(l)) {
+                let Region(r) = o.node else { continue };
+                if o.own && o.ended.is_none() && r is Region::Of(_) && !rs.contains(&r) {
+                    out.push(access(o.node, None, false, by))
                 }
             }
         };
@@ -1920,8 +1950,15 @@ impl Walk {
             let Act::Does(from, to) = cx.here.trace.rows[r].act else { continue };
             for a in from..to {
                 let Did::Call(g, _) = self.f.act(a).did else { continue };
-                let p = &self.b.puts[self.f.unit_of(g) ?? continue];
-                if p.params.is_empty() && p.writes.is_empty() { continue };
+                let writes = match self.f.known(g) {
+                    Some(u) => !self.b.puts[u].params.is_empty()
+                        || !self.b.puts[u].writes.is_empty(),
+                    None => {
+                        let (writes, _) = published(cx, g);
+                        cx.prog.fun(g).writes.count() != 0 || !writes.is_empty()
+                    },
+                };
+                if !writes { continue };
                 for &o in of {
                     if o.exclusive && o.ended.is_none() {
                         out.push(access(o.node, o.first, true, Doing::Via(l)))
@@ -1981,12 +2018,11 @@ impl Walk {
     }
 
     // The storage that units `us` of instance `i` write of what its handler's parameters name, each with
-    // one that it is here, and what the glue of the values that its code ends does. Where `held`, only
-    // what the instance reaches by itself: the rest a perform hands a clause, and tells of (clause 13).
-    fn published(&self, cx: &mut Cx, i: InstId, us: &[usize], held: Bool) -> Buf<(
-        Storage,
-        Storage,
-    )> with Alloc, Panic {
+    // one that it is here, and what the glue of the values that its code ends does.
+    fn published(&self, cx: &mut Cx, i: InstId, us: &[usize]) -> Buf<(Storage, Storage)> with
+        Alloc,
+        Panic,
+    {
         let out: Buf<(Storage, Storage)> = Buf::new();
         let Source::Installed(h) = cx.here.trace.insts[i.0].from else { return out };
         let s = self.f.units_of(h);
@@ -1995,12 +2031,11 @@ impl Walk {
         if !ends && us.iter().all(|u| self.b.puts[*u].writes.is_empty()) { return out };
         let h = cx.prog.handler(h);
         let at = cx.here.trace.inst_of_with(i);
-        let by_itself = !held || unnamed::reaches_params(cx, h, &at);
         for &u in us {
             for &w in &self.b.puts[u].writes {
                 // A region that nothing fixed is no storage of this code's.
                 let counts = match w {
-                    Storage::Past(_) => by_itself,
+                    Storage::Past(_) => true,
                     Of(r) => unnamed::fixes(cx, h, r),
                 };
                 if !counts { continue };
@@ -2049,7 +2084,7 @@ impl Walk {
                 }
             }
         };
-        for &(_, x) in &self.published(cx, i, &[u], true) { out.push(puts(x)) };
+        for &(_, x) in &self.published(cx, i, &[u]) { out.push(puts(x)) };
         if let Source::Installed(h) = cx.here.trace.insts[i.0].from {
             let (h, made) = (cx.prog.handler(h), cx.here.trace.inst_of_with(i));
             for &r in &self.b.puts[u].fills {
@@ -2156,7 +2191,9 @@ impl Walk {
             for &o in &self.s.of(Node::Val(v)) {
                 if !o.own || o.ended.is_some() { continue };
                 for &b in &self.s.of(o.node) {
-                    if !b.own || !b.exclusive || b.ended.is_some() { continue };
+                    if !b.own || !b.exclusive || b.ended.is_some() || b.node is Node::Region(_) {
+                        continue
+                    };
                     let Node::Local(l) = o.node else { continue };
                     let of = access(b.node, b.first, true, Doing::Via(l));
                     out.push(Access {
@@ -2237,14 +2274,6 @@ impl Walk {
                     if let Ty::Fn(f) = cx.ty(cx.local_of(l).ty) {
                         self.together(cx, taken(cx, f), &args, &given, To::Other, out)
                     }
-                };
-                // Its parameters are handles here as there.
-                if !self.writes_past(cx, b) { return };
-                for &v in &args {
-                    if v == NONE { continue };
-                    let t = cx.here.trace.val(v).0;
-                    let hs = handles(cx, t);
-                    for &(r, _) in cx.holds.handles.rows(hs) { out.push(stores(r)) }
                 }
             },
             Callee::Fn(g) => {
@@ -2263,7 +2292,7 @@ impl Walk {
                 };
                 let given = Buf::from_slice(rows(&cx.here.trace.deps, c.caps));
                 self.together(cx, each(&ps), &args, &given, To::Fn(g), out);
-                let u = self.f.unit_of(g) ?? {
+                let u = self.f.known(g) ?? {
                     let (writes, ended) = published(cx, g);
                     self.destroys(cx, g, &ended, &args, out);
                     // An owner's own allocations are no write of what it holds.
@@ -2324,7 +2353,7 @@ impl Walk {
                 let u = self.f.clause_of(cx, h, op) ?? return;
                 self.enters(cx, i, u, HOPS, &mut Buf::new(), out);
                 // What it writes behind its type parameters, by what it is handed here.
-                for &(_, x) in &self.published(cx, i, &[u], false) { out.push(puts(x)) };
+                for &(_, x) in &self.published(cx, i, &[u]) { out.push(puts(x)) };
                 self.handed(cx, u, &args, out)
             },
         }
@@ -2394,23 +2423,6 @@ impl Walk {
         }
     }
 
-    // Whether closure `b` writes through a handle that it is handed.
-    fn writes_past(&self, cx: &Cx, b: u32) -> Bool with Alloc, Panic {
-        let t = &cx.here.trace;
-        let (from, to) = t.ranges()[b];
-        (from..to).iter().any(
-            |r| match t.rows[r].act {
-                Stores(p, _, _) => {
-                    p.past
-                        && origin::is_local(p.root)
-                        && t.params.contains(&p.root)
-                        && cx.local_of(p.root).depth != 0
-                },
-                _ => false,
-            },
-        )
-    }
-
     // A `with` hands its handler's clauses the fields and the capabilities (clause 25).
     fn installs(&self, cx: &mut Cx, i: InstId, vs: Span<ValId>, out: &mut Buf<Access>) with
         Alloc,
@@ -2426,7 +2438,7 @@ impl Walk {
         let us: Buf<usize> = Buf::new();
         for u in usize::from(s.at)..usize::from(s.at + s.len) { us.push(u) };
         let writes: Buf<(Storage, Buf<Storage>)> = Buf::new();
-        for &(w, x) in &self.published(cx, i, &us, false) {
+        for &(w, x) in &self.published(cx, i, &us) {
             if let Some(k) = writes.iter().position(|p| p.0 == w) {
                 writes[k].1.push(x)
             } else {
@@ -2590,7 +2602,7 @@ impl Walk {
 
     // What `g` gives its callback parameters writes, as its own code or its entry says.
     fn given_by(&self, cx: &mut Cx, g: FnId) -> Buf<(u32, Storage)> with Alloc, Panic {
-        if let Some(u) = self.f.unit_of(g) { return self.b.puts[u].given.clone() };
+        if let Some(u) = self.f.known(g) { return self.b.puts[u].given.clone() };
         let out: Buf<(u32, Storage)> = Buf::new();
         for &(p, w) in &given_said(cx, g) { if let Some(w) = held_in(cx, w) { out.push((p, w)) } };
         out
@@ -2637,7 +2649,7 @@ impl Walk {
         let at = cx.here.trace.insts[i.0];
         let Source::Installed(h) = at.from else { return out };
         let us = self.clauses_of(h);
-        for &(_, x) in &self.published(cx, i, &us, true) { out.push(x) };
+        for &(_, x) in &self.published(cx, i, &us) { out.push(x) };
         if us.iter().any(|u| self.b.puts[*u].fields) {
             let held: Buf<TyId> = Buf::new();
             unnamed::made_of(cx, i, &mut held);
@@ -2735,20 +2747,14 @@ impl Walk {
         };
         let held: Buf<TyId> = Buf::new();
         // A borrow of a payload is of no storage here: what it was made through holds the handle.
-        if let Some(l) = lender(cx, v) {
-            if l == SELF {
-                self.stated(cx, &mut held)
-            } else if origin::is_local(l) {
-                held.push(cx.local_of(l).ty)
-            }
+        if let Some(l) = lender(cx, v) && l != SELF && origin::is_local(l) {
+            held.push(cx.local_of(l).ty)
         };
         for &o in &self.s.reach(cx, Node::Val(v)) {
             if o.ended.is_some() { continue };
-            if o.own && is_of(o, to) { return true };
             match o.node {
                 Local(l) | Behind(l) => held.push(cx.local_of(l).ty),
                 Val(w) => if w != NONE { held.push(cx.here.trace.val(w).0) },
-                Own | Fields => self.stated(cx, &mut held),
                 _ => (),
             }
         };
@@ -2759,17 +2765,6 @@ impl Walk {
             }
         };
         false
-    }
-
-    // The types that the unit's own state is of.
-    fn stated(&self, cx: &Cx, out: &mut Buf<TyId>) with Alloc, Panic {
-        match cx.here.self_ {
-            State(h, _) => for p in rows(&cx.prog.params, cx.prog.handler(h).fields) {
-                out.push(p.ty)
-            },
-            Dropped(t) => out.push(t),
-            _ => (),
-        }
     }
 
     // What unit `u` writes behind what it is handed, and what a task that it leaves may reach there.
@@ -3324,10 +3319,6 @@ fn stored(a: &Access) -> Option<Storage> {
     }
 }
 
-fn is_of(o: Origin, to: &Buf<Region>) -> Bool {
-    if let Node::Region(r) = o.node { o.ended.is_none() && to.contains(&r) } else { false }
-}
-
 // The regions that a value of type `t` holds handles into: what an owner in it holds is no other's.
 fn handled(cx: &mut Cx, t: TyId) -> Buf<Region> with Alloc, Panic {
     let out: Buf<Region> = Buf::new();
@@ -3673,7 +3664,7 @@ fn races(
             };
             for i in all.iter() {
                 let on = &tasks[i];
-                if !on.crosses { continue };
+                if !on.may { continue };
                 if let Some((lo, hi)) = on.within && (r < lo || hi <= r) { continue };
                 let near = now.contains(i) && !(on.body.0 <= r && r < on.body.1);
                 if clashed.contains(&line) { continue };
@@ -3750,9 +3741,7 @@ fn used(cx: &Cx, tasks: &Buf<Task>, a: Access, on: &Task, said: &mut Buf<(Doing,
     Checking,
 {
     // What it holds an `&mut` of it may write.
-    if is_passed(a) || !on.does.iter().any(|b| (b.write || b.exclusive) && is_met(cx, a, *b, on)) {
-        return
-    };
+    if !on.does.iter().any(|b| (b.write || b.exclusive) && is_met(cx, a, *b, on)) { return };
     if a.copied && tasks.iter().any(|t| t.body.0 <= a.row && a.row < t.body.1) { return };
     let by = (a.by, a.write, a.at);
     if said.contains(&by) { return };
@@ -3848,7 +3837,7 @@ fn inside(cx: &Cx, x: &Task) -> u32 with Alloc, Panic {
 
 // Whether `a` may touch what task `on` writes, or write what it reads.
 fn meets(cx: &Cx, tasks: &Buf<Task>, a: Access, on: &Task) -> Bool with Alloc, Panic {
-    if is_passed(a) || a.moved { return false };
+    if a.moved { return false };
     if is_own(a) {
         // That a task writes what it captured is told of where it is handed over, and here where another
         // that was handed over by then reads it.

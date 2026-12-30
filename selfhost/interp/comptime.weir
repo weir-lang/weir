@@ -5,6 +5,7 @@ use std::buf::{Buf};
 use std::string::{String, append_fmt};
 use elab::lose::{Lose};
 use elab::name;
+use elab::wide::{Wide};
 use interp::compile::{constants};
 use lex::{encode_bytes, encode_char, encode_str};
 use ast::{Mutability};
@@ -31,10 +32,10 @@ use interp::value::{ObjId, TextId, Value};
 use interp::watch::{Watching};
 use interp::world::{Choose, Nowhere, World};
 use table::{Row, rows};
-use token::{F32, F64, I8, I16, I32, I64, Isize};
+use token::{F32, F64};
 
 // The steps of one constant's evaluation (R-Comptime clause 5).
-const FUEL: u64 = 10_000_000;
+pub const FUEL: u64 = 10_000_000;
 
 // A constant's value out of the run that made it: its rows, whose texts are those of `.texts`.
 pub struct Frozen {
@@ -51,9 +52,9 @@ pub fn settle(c: &mut Code) with Alloc, Lock, Panic quiet {
 
 // What a `const` comes to.
 pub enum Outcome {
-    // A value: its number, where it is a whole one no less than 0, its length, where it is text or a
-    // view of bytes, and its text, as `written` has it.
-    Value(Option<u64>, Option<u64>, Option<Buf<u8>>),
+    // A value: its number, where it is a whole one, its length, where it is text or a view of bytes,
+    // and its text, as `written` has it.
+    Value(Option<Wide>, Option<u64>, Option<Buf<u8>>),
     // None, its evaluation having stopped so (R-Comptime clause 5), at this line.
     Stopped(Stopped, u32),
     // None a 32-bit target could hold: a part of it, of this type, is this number (clause 4).
@@ -62,8 +63,17 @@ pub enum Outcome {
     Without,
 }
 
+// The number that `is` is, by its type, if it is one.
+fn integer(is: Fixed) -> Option<Wide> {
+    match is {
+        Fixed::Scalar(Value::Num(t, n)) => Some(Wide::held(Some(t), n)),
+        Fixed::Scalar(Value::Int(n)) => Some(Wide::held(None, n.wrap::<u64>())),
+        _ => None,
+    }
+}
+
 // The number that the one of `rows` comes to, in `c`, if it comes to one.
-pub fn number(c: Code, rows: &Buf<(u32, Row<Constant>)>) -> Option<u64> with
+pub fn number(c: Code, rows: &Buf<(u32, Row<Constant>)>) -> Option<Wide> with
     Alloc,
     Lock,
     Panic quiet,
@@ -73,10 +83,7 @@ pub fn number(c: Code, rows: &Buf<(u32, Row<Constant>)>) -> Option<u64> with
     with Wanted;
     evaluate(&mut c, k, &mut lost);
     let Known::At(row) = c.consts.at(k).is else { return None };
-    match c.fixed[usize::from(row)] {
-        Fixed::Scalar(Value::Num(_, n)) => Some(n),
-        _ => None,
-    }
+    integer(c.fixed[usize::from(row)])
 }
 
 // What the `const`s come to that the program of `t` writes at the lines `wanted`, in the order they
@@ -95,11 +102,7 @@ pub fn outcomes(t: &mut Trees, wanted: &[u32]) -> Buf<(u32, Outcome)> with
     for &(_, k) in &at { evaluate(&mut c, k, &mut lost) };
     for &(line, k) in &at {
         let is = if let Known::At(row) = c.consts.at(k).is {
-            let number = match c.fixed[row] {
-                Fixed::Scalar(Value::Num(_, n)) => Some(n),
-                Fixed::Scalar(Value::Int(n)) => u64::try_from(n),
-                _ => None,
-            };
+            let number = integer(c.fixed[row]);
             let length = match c.fixed[row] {
                 Fixed::Scalar(Value::Str(t)) | Fixed::View(t) => Some(u64::from(c.text(t).len())),
                 _ => None,
@@ -130,9 +133,7 @@ fn written(c: &Code, at: &mut usize, out: &mut Buf<u8>) -> Bool with Alloc, Pani
     match row {
         Fixed::Scalar(v) => match v {
             Value::Unit => out.extend_from_str("()"),
-            Value::Int(n) => append_fmt(out, &n),
-            Value::Num(I8 | I16 | I32 | I64 | Isize, n) => append_fmt(out, &n.wrap::<i64>()),
-            Value::Num(_, n) => append_fmt(out, &n),
+            Value::Int(_) | Value::Num(_, _) => append_fmt(out, &(integer(row) ?? return false)),
             Value::Bool(b) => out.extend_from_str(if b { "true" } else { "false" }),
             Value::Float(F32, n) => return float(&f32::from_bits(n.wrap::<u32>()), out),
             Value::Float(F64, n) => return float(&f64::from_bits(n), out),
@@ -307,7 +308,7 @@ const STRETCH: u64 = 20_000;
 // A run of constant `k`, which makes no choice and has no host.
 fn once(c: &Code, k: Row<Constant>) -> Ran with Alloc, Lock, Lose, Panic quiet {
     let path = mutex(Path::new(Coins { yes: Buf::new() }, Rarely {}));
-    let m = Machine::new(c, FUEL);
+    let m = Machine::new(c, c.fuel);
     m.constant = Some(k);
     with Nowhere;
     let seen = Seen::new();

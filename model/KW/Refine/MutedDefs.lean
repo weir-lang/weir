@@ -1198,6 +1198,25 @@ mut_register mut_lostRule
 theorem mut_probe {α} (m : Check.M α) : PS p md (probe m) fun _ => True := fun _ hs =>
   ⟨⟨hs.prog, hs.known, hs.reached, hs.locals, hs.clause, hs.hint, hs.abortTys⟩, trivial⟩
 mut_register mut_probe
+theorem mut_markRun (g n) : PS p md (markRun g n) fun _ => True := by unfold markRun; mut_tac
+mut_register mut_markRun
+/-- A guard's check where it is written, whose diagnostics may count later (`heldStart`). -/
+theorem mut_heldStart {α β} (sh n) {first : Check.M α} {rest : α → Check.M β} {Q : β → Prop}
+    (h1 : PS p md first fun _ => True) (h2 : ∀ a, PS p md (rest a) Q) :
+    PS p md (heldStart sh n first rest) Q := by
+  unfold heldStart
+  split
+  · refine mut_bind mut_get fun _ _ => ?_
+    refine mut_bind h1 fun a _ => ?_
+    refine mut_bind mut_get fun _ _ => ?_
+    refine mut_bind (mut_modify fun s hs => ⟨hs.prog, hs.known, hs.reached, hs.locals, hs.clause,
+      hs.hint, hs.abortTys⟩) fun _ _ => ?_
+    refine mut_bind (h2 a) fun b hb => ?_
+    refine mut_bind (mut_modify fun s hs => ⟨hs.prog, hs.known, hs.reached, hs.locals, hs.clause,
+      hs.hint, hs.abortTys⟩) fun _ _ => ?_
+    exact mut_pure hb
+  · exact mut_bind h1 fun a _ => h2 a
+mut_register mut_heldStart
 
 theorem ScpOK_gok {md : Md} (h : md.gok = true) (scs : List (List (String × Binding))) (ls : Array Local) :
     ScpOK' md scs ls := by
@@ -1213,6 +1232,7 @@ theorem mut_runGuard (blk : Expr → Check.M Info)
       md.gok = true) :
     PS p md (runGuard blk g o st) fun _ => True := by
   unfold runGuard
+  refine mut_bind (mut_markRun g _) fun _ _ => ?_
   refine mut_bind mut_get fun s0 hs0 => ?_
   have hnc : md.isCl = true → ∀ c : Ctx, varScopes c := fun h =>
     absurd hg.2.2 (by cases md <;> simp_all [Md.isCl, Md.gok])

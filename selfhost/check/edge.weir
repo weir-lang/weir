@@ -440,15 +440,6 @@ fn inside(cx: &mut Cx, needs: Needs, late: Late) with Alloc, Panic {
     cx.here.edged.push(Edged { needs, unit: cx.row.unit(), late, inside: true })
 }
 
-// The faults of the guards judged since `m`, wherever they run.
-pub fn broken_since(cx: &Cx, m: usize) -> Buf<Late> with Alloc, Panic {
-    let out: Buf<Late> = Buf::new();
-    for e in &cx.here.edged[m..] {
-        if e.inside && !(e.needs is Needs::Idle(_, _)) { out.push(e.late) }
-    };
-    out
-}
-
 // A path followed out of the code: where it is, and what it broke so far.
 struct Path {
     at: Flow,
@@ -901,13 +892,14 @@ fn lands_on(cx: &mut Cx, to: CapId, sure: &[usize], ls: &Buf<LocalId>, exits: &B
             cx.here.flow.truths.meet(&there)
         }
     };
-    // What two paths differ on is told where they join, and whether any other is taken is not known.
+    // What two paths differ on is told where they join, if both are taken: of one that is, what it holds stays
+    // known beside another that may not be.
     for e in exits {
         let on = !seen || sure.contains(&e.of.from) || lands(cx, e.of, to);
         for &l in ls {
             let (here, there) = (cx.here.flow.at(l), e.at.at(l));
             if flow::differs(cx, l, &here, &there).is_some() {
-                flow::forgets(cx, l)
+                if on { flow::forgets(cx, l) }
             } else if on {
                 flow::meets(cx, l, &there)
             } else if here is At::Whole {
@@ -1120,6 +1112,21 @@ pub fn blamed(cx: &Cx, f: &Follow) -> Buf<(usize, u32, Name, usize)> with Alloc,
     out
 }
 
+// The ops of the capabilities of `h`, by their places, whose aborts its clauses do not bear, which each
+// `with` of it is held to (R-Bound).
+pub fn unborne(cx: &Cx, f: &Follow, h: HandlerId) -> Buf<(u32, Name)> with Alloc, Panic {
+    let out: Buf<(u32, Name)> = Buf::new();
+    for e in &cx.edged {
+        if e.inside || is_proof(e.late.rule) { continue };
+        let Past(of, _) = e.needs else { continue };
+        let row::Unit_::Clause(g, _) = f.units[of.unit].is else { continue };
+        if g != h || f.act(of.from).did is row::Did::Drives(_, _, _) { continue };
+        let Aborts { by, .. } = f.aborts_undriven(cx, of.unit, of.from, of.to);
+        out.extend_from_slice(&by)
+    };
+    out
+}
+
 // Fault `i` of an abort that a parameter's op takes, and how it is told.
 pub fn fault(cx: &Cx, f: &Follow, i: usize) -> (Late, Told) with Alloc, Panic {
     let e = cx.edged[i];
@@ -1235,9 +1242,7 @@ pub fn aborted(cx: &mut Cx, f: &Follow) with Checking {
         if !a.is_out() && !a.to.iter().any(|c| usize::from(c.0) < n) { continue };
         if let Needs::Meets(_, _, i) = e.needs {
             // Its own clauses' aborts ask that of its bound.
-            if let Did::Install(h, _, _) = f.act(i).did {
-                if f.is_crossed(cx, h) && !f.finally_asks_none(cx, h) { continue }
-            };
+            if let Did::Install(h, _, _) = f.act(i).did { if f.is_crossed(cx, h) { continue } };
             if let Some(at) = f.abort_in_finally(cx, of.unit, i) {
                 let across = *line ?? e.late.at;
                 Late { at, ..e.late }.told(cx, locals(cx, e.unit), doer(cx, f, i, across))
@@ -1269,6 +1274,7 @@ fn doer(cx: &Cx, f: &Follow, i: usize, across: u32) -> Doer with Panic {
         Install(h, _, _) | Leaves(h, _) => {
             Doer::Finally(cx.prog.handler(h).name, f.act(i).line, across)
         },
+        Drives(h, _, _) => Doer::Clause(cx.prog.handler(h).name),
         Resumes(_) => Doer::Resumed,
         _ => Doer::Call,
     }

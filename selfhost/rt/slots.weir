@@ -95,7 +95,8 @@ pub struct Slot: forget {
     // The generation, shifted left by 8, and the state. A free slot's generation is 0.
     pub tag: Atomic<i64>,
     pub cont: At<Frame>,
-    // Index + 1 of the next free slot, or the next in flight that the table lists.
+    // Index + 1 of the next free slot, or the next in flight that the table lists; of a timer on a
+    // worker its place + 1 in its shard's `timers`, under the shard's lock.
     pub next: usize,
     // A group's slot has `members` here.
     pub pend: Pending,
@@ -250,12 +251,17 @@ pub struct Table {
     // How many ops in flight completed.
     pub reaped: Atomic<i64>,
     // Whether every op and blocking call was asked to cancel; then each later call is.
-    pub cancelled: Atomic<i64>,
+    pub cancelled: Atomic<i32>,
+    pub blocking: Atomic<i32>,
     // What that signals, a descriptor + 1, 0 before the first blocking call.
-    pub signal: Atomic<i64>,
-    pub blocking: Atomic<i64>,
+    pub signal: Atomic<i32>,
     // How many `labels` has, which a table that never labels reads instead of taking the lock.
-    pub labelled: Atomic<usize>,
+    pub labelled: Atomic<u32>,
+    // When a sleeper looks again for timers whose owners compute past them, 0 for never, and
+    // `due::TOLD` while one that was chosen for that is on its way.
+    pub keep: Atomic<i64>,
+    // The shards that ever had a timer in flight, the newest first (`Shard::next_timed`).
+    pub timed: Atomic<usize>,
     // The continuations in the table whose label is not 0, and the labels that were killed.
     pub labels: Buf<Labelled>,
     pub killed: Buf<i64>,
@@ -342,8 +348,15 @@ pub fn named(t: At<Table>, w: Ticket) -> Option<At<Slot>> {
 
 // ── Shards ──
 
+// A timer in flight, due at `at` on the monotonic clock.
+pub struct Due: copy {
+    pub at: i64,
+    pub slot: usize,
+    pub gen: i64,
+}
+
 // One thread's part of a table. Its queue is its owner's, and others steal from it under the lock.
-pub struct Shard: forget {
+pub struct Shard {
     // Its lock, the first word.
     _held: Atomic<u32>,
     // Whether a live thread uses it. Under the runtime's lock.
@@ -385,6 +398,15 @@ pub struct Shard: forget {
     // The choice its last `slot_reap` left with, until it looks for work or reaps again, or 0
     // (`Duty`).
     pub owed: u64,
+    // Its owner's timers in flight on its device worker, a heap by their time, under the lock, and
+    // when the first is due, 0 for none: another thread completes one whose owner computes past it
+    // (`due::take`).
+    pub timers: Buf<Due>,
+    pub first_due: Atomic<i64>,
+    // On the table's `timed`, from its first timer on.
+    pub next_timed: usize,
+    // The owner's: the `first_due` it last made sure somebody looks for (`due::tell`), -1 for none.
+    pub seen_due: i64,
     // The choices that name this shard, given and not spent (`shard::hold`).
     pub holders: Atomic<i32>,
     // How many continuations its thread takes before the device has a turn, from `TURN` whenever it

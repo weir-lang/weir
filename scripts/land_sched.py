@@ -22,12 +22,18 @@ at their cpus between cases; what else a binary runs, it runs on `workers` threa
 `replay` reads `<job> <recorded CPU-s> [<its longest case, s>|- [<CPU-s it takes>]]` lines and
 prints, for widths fixed at the start and for this hand-out, the makespan and idle cpu-seconds of
 those jobs on 12, 24 and 32 cpus and on 24 of which other steps hold 8 for the first 300 s; it
-exits 1 when this one misses its bound.
+exits 1 when this one misses its bound. `short` prints the CPU-s up to which a suite is a short one.
 """
 
 import math
 import sys
 from dataclasses import dataclass
+
+
+# What a suite spent and is yet a short one, in CPU-seconds: 28 of 41 test binaries, 3 % of the work,
+# most of what a change breaks. They run before any long one starts, so the cheap failures of a
+# landing are known in its first minutes.
+SHORT = 650.0
 
 
 @dataclass(frozen=True)
@@ -36,6 +42,10 @@ class Job:
     cost: float | None
     longest: float | None
     grows: bool
+
+    @property
+    def short(self) -> bool:
+        return self.id.startswith("t:") and self.cost is not None and self.cost <= SHORT
 
 
 @dataclass(frozen=True)
@@ -63,7 +73,8 @@ def plan(s: State, widen: bool = True) -> list[tuple]:
     binaries short of their width are topped up first (the most work left a cpu first); then queued
     jobs start, first those a single case outlasts the rest of, the longest first (no width
     shortens it), then the costliest, each once half its width is free, and behind one that
-    cannot, only on its whole width, so no cpu idles while a job waits. With none queued or
+    cannot, only on its whole width, so no cpu idles while a job waits. While a short suite is
+    queued only short ones start, their widths shares of the short ones' work. With none queued or
     pending, cpus still free go a core at a time to the running job with the most work left a
     cpu: a recorded cost can be several times the real one, and the width it gave is then wrong
     until the job ends."""
@@ -75,8 +86,9 @@ def plan(s: State, widen: bool = True) -> list[tuple]:
 
     left = {h.job.id: max(0.0, cost(h.job) - h.used) for h in s.running}
     cores = s.mask // s.per_core
-    # A width planned to end the work in under a minute is startup, not speed: tiny jobs get a core.
-    work = max(cores * 60.0, s.pending + sum(cost(j) for j in s.queued) + sum(left.values()))
+    # The short ones, then, once each of them runs, what else is queued.
+    first = tuple(j for j in s.queued if j.short) if widen else ()
+    rest = tuple(j for j in s.queued if j not in first)
     free = list(s.free)
     out = []
 
@@ -93,6 +105,7 @@ def plan(s: State, widen: bool = True) -> list[tuple]:
         out.append(("grow", h.job.id, claim(h.workers - h.cpus)))
     blocked = False
     started = set()
+    ending = widen and any(h.job.short for h in s.running)
 
     def width_of(j: Job) -> int:
         return s.per_core * max(1, math.ceil(cores * cost(j) / work - 1e-9))
@@ -102,14 +115,24 @@ def plan(s: State, widen: bool = True) -> list[tuple]:
         case = j.longest or 0.0
         return case if widen and case > cost(j) / width_of(j) else 0.0
 
-    for j in sorted(s.queued, key=lambda j: (-alone(j), -cost(j))):
-        width = width_of(j)
-        if sum(map(len, free)) < (width if blocked else s.per_core * math.ceil(width / 2 / s.per_core)):
-            blocked = True
-            continue
-        got = claim(width)
-        out.append(("start", j.id, got, width if j.grows else len(got)))
-        started.add(j.id)
+    for jobs, pending in ((first, 0.0), (rest, s.pending)):
+        if len(started) < len(first) and jobs is rest:
+            break
+        # A width planned to end the work in under a minute is startup, not speed: tiny jobs get a core.
+        work = max(cores * 60.0, pending + sum(cost(j) for j in jobs) + sum(left.values()))
+        # The short ones cheapest first: what they find is known soonest.
+        for j in sorted(jobs, key=cost if jobs is first else lambda j: (-alone(j), -cost(j))):
+            width = width_of(j)
+            # A short one starts on what there is: it ends before a wait for its width would. So does
+            # a long one as the short ones end, a few cpus at a time: it takes the next ones.
+            half = s.per_core * math.ceil(width / 2 / s.per_core)
+            enough = s.per_core if jobs is first or ending and j.grows else width if blocked else half
+            if sum(map(len, free)) < enough:
+                blocked = True
+                continue
+            got = claim(width)
+            out.append(("start", j.id, got, width if j.grows else len(got)))
+            started.add(j.id)
     if not widen or s.pending or len(started) < len(s.queued):
         return out
     # One whose cases follow its cpus before one that has not said so.
@@ -263,7 +286,10 @@ def main(argv) -> int:
         return 0
     if argv == ["replay"]:
         return replay(sys.stdin)
-    print("usage: land_sched.py plan|replay <state or jobs on standard input>", file=sys.stderr)
+    if argv == ["short"]:
+        print(int(SHORT))
+        return 0
+    print("usage: land_sched.py plan|replay <state or jobs on standard input>, or short", file=sys.stderr)
     return 2
 
 

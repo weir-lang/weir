@@ -27,7 +27,7 @@ use check::say_move;
 use check::say_supply::{Breaks, Broken, Miss, Site};
 use check::say_token;
 use check::show;
-use check::supply::{Need, What, declared, rows_of};
+use check::supply::{Need, What, declared};
 use check::ties::{Tie};
 use check::types::{EffectId, Ty};
 use elab::name;
@@ -114,7 +114,7 @@ pub fn is_same(a: Need, b: Need) -> Bool {
 
 // The code that `a` gives something to.
 fn callee(cx: &Cx, f: &Follow, v: usize) -> String with Alloc, Panic {
-    match f.units[v].is {
+    match f.code_at(v) {
         Fn(g) => String::from_fmt(f"`{show::text(cx, cx.prog.fun(g).name)}`"),
         Clause(h, _) | Finally(h) => {
             String::from_fmt(f"handler `{show::text(cx, cx.prog.handler(h).name)}`")
@@ -168,6 +168,7 @@ fn nature(n: Nature) -> Str {
         Forget => "forget",
         Portable => "portable",
         Unpinned => "unpinned",
+        Movable => "movable",
     }
 }
 
@@ -197,7 +198,7 @@ fn attribute(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> String with Alloc, P
 }
 
 fn value(cx: &Cx, f: &Follow, v: usize, j: u32) -> String with Alloc, Panic {
-    let Unit_::Fn(g) = f.units[v].is else { return String::from_str("captures") };
+    let Unit_::Fn(g) = f.code_at(v) else { return String::from_str("captures") };
     match rows(&cx.prog.params, cx.prog.fun(g).params).get(usize::from(j)) {
         Some(p) => show::text(cx, p.name),
         None => String::new(),
@@ -295,7 +296,7 @@ fn halting(cx: &Cx, f: &Follow, v: usize, n: Need, b: By, given: &[By]) -> Strin
     Alloc,
     Panic,
 {
-    let (What::Inside(j), Unit_::Fn(g)) = (n.is, f.units[v].is) else { return String::new() };
+    let (What::Inside(j), Unit_::Fn(g)) = (n.is, f.code_at(v)) else { return String::new() };
     let Some(p) = given.get(usize::from(j)).copied() else { return String::new() };
     if cx.prog.fun(g).public { return String::new() };
     let t = cap_at(cx, f.caps_of(cx, v), j) ?? return String::new();
@@ -311,28 +312,25 @@ fn halting(cx: &Cx, f: &Follow, v: usize, n: Need, b: By, given: &[By]) -> Strin
     )
 }
 
-// Act `at.1` of unit `at.0`, which gives code whose type or declaration is all that is seen of it `given`,
-// gives `b`, among `given`, where its type asks `n`.
-pub fn called(cx: &Cx, f: &Follow, (u, a): (usize, Act), b: By, n: Need, given: &[By]) -> Told with
-    Alloc,
-    Panic,
-{
+// Act `at.1` of unit `at.0`, which gives a closure, of which its type alone is seen, `given`, gives `b`,
+// among them, where that type asks `n`.
+pub fn called(
+    cx: &mut Cx,
+    f: &Follow,
+    (u, a): (usize, Act),
+    b: By,
+    n: Need,
+    given: &[By],
+) -> Told with Alloc, Panic {
     let (l, tie) = match a.did {
         Did::Supplies(l, _, _) => (l, Tie::None),
         Did::Fits(_, _, tie, _, l) => (Some(l), tie),
         _ => (None, Tie::None),
     };
-    let (name, own) = match a.did {
-        Did::Call(g, _) => (show::text(cx, cx.prog.fun(g).name), cx.prog.fun(g).caps),
-        Did::Install(h, _, _) => (show::text(cx, cx.prog.handler(h).name), cx.prog.handler(h).caps),
-        _ => (l.map(|l| say_cap::local(cx, u, l)) ?? String::from_str("<value>"), Span::none()),
-    };
+    let name = l.map(|l| say_cap::local(cx, u, l)) ?? String::from_str("<value>");
     let takes = f.param_of(cx, u, l.map(|l| l.0) ?? NONE).map(|p| p.takes) ?? Span::none();
     // What it calls the capability numbered `i` of those it takes.
     let named = |i: u32| -> String {
-        if let Some(x) = rows(&cx.prog.caps, own).get(usize::from(i)) {
-            return show::text(cx, x.name)
-        };
         if let Some(x) = rows(&cx.prog.names, takes).get(usize::from(i)) {
             return show::text(cx, *x)
         };
@@ -358,7 +356,13 @@ pub fn called(cx: &Cx, f: &Follow, (u, a): (usize, Act), b: By, n: Need, given: 
         } else {
             String::new()
         }, String::from_fmt(f"{c}.{show::text(cx, op)}: {kind_name(k)}")),
-        _ => (String::new(), String::from_fmt(f"{c}: terminates")),
+        Row(l) => {
+            let l = cx.prog.admitted[l.0];
+            (String::new(), String::from_fmt(f"{c}: row {{{say_cap::admitted(cx, l).text(cx)}}}"))
+        },
+        Terminates | Steady(_) | Within(_) => {
+            (String::new(), String::from_fmt(f"{c}: terminates"))
+        },
     };
     told(
         f"the `{key(cx, f, u, b)}` capability supplied for `{c}` does not satisfy `{name}`'s bound: {why}`{is}`, as declared",
@@ -480,7 +484,7 @@ fn guarded(cx: &mut Cx, f: &Follow, whys: &Buf<Why>, t: Told) -> Told with Alloc
 pub fn undeclared(cx: &mut Cx, f: &Follow, v: usize, ns: &Buf<Need>) -> Told with Alloc, Panic {
     let caps = f.caps_of(cx, v);
     let of = ns[0].of;
-    let Unit_::Fn(g) = f.units[v].is else { return told("") };
+    let Unit_::Fn(g) = f.code_at(v) else { return told("") };
     let own = rows(&cx.prog.caps, caps)[of];
     let whole = show::cap_decl(cx, own) ?? return told("");
     let needs: Buf<String> = Buf::new();
@@ -589,6 +593,7 @@ fn word_of(is: Nature) -> BoundAttr {
         Forget => BoundAttr::Forget,
         Portable => BoundAttr::Portable,
         Unpinned => BoundAttr::Unpinned,
+        Movable => BoundAttr::Movable,
     }
 }
 
@@ -636,13 +641,13 @@ fn unsaid(
 }
 
 fn vouches(cx: &Cx, f: &Follow, v: usize) -> Bool with Panic {
-    let Unit_::Fn(g) = f.units[v].is else { return false };
+    let Unit_::Fn(g) = f.code_at(v) else { return false };
     cx.prog.fun(g).public
 }
 
 // Whether a `pub` function's bound gives `n` for what it does not say.
 fn is_default(cx: &Cx, f: &Follow, v: usize, n: Need) -> Bool with Panic {
-    let (Unit_::Fn(g), What::Is(is)) = (f.units[v].is, n.is) else { return false };
+    let (Unit_::Fn(g), What::Is(is)) = (f.code_at(v), n.is) else { return false };
     let Some(t) = cap_at(cx, f.caps_of(cx, v), n.of) else { return false };
     cx.prog.fun(g).public && is is Nature::Stays | Nature::Local && says(cx, t, true, is)
 }
@@ -651,7 +656,7 @@ fn is_default(cx: &Cx, f: &Follow, v: usize, n: Need) -> Bool with Panic {
 // `n`: the parameter's place.
 pub fn unpublished(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Option<u32> with Alloc, Panic {
     if is_declared(cx, f, v, n) || !is_default(cx, f, v, n) { return None };
-    let Unit_::Fn(g) = f.units[v].is else { return None };
+    let Unit_::Fn(g) = f.code_at(v) else { return None };
     let name = cx.prog.fun(g).name;
     if !cx.prog.unpublished.iter().any(|u| u.0 == name) { return None };
     Some(rows(&cx.prog.caps, cx.prog.fun(g).caps)[n.of].line)
@@ -659,7 +664,7 @@ pub fn unpublished(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Option<u32> wi
 
 // That the author of such a one may declare what its callers had while it was private.
 pub fn unsaid_yet(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Told with Alloc, Panic {
-    let (Unit_::Fn(g), What::Is(is)) = (f.units[v].is, n.is) else { return told("") };
+    let (Unit_::Fn(g), What::Is(is)) = (f.code_at(v), n.is) else { return told("") };
     let name = cx.prog.fun(g).name;
     let iface = cx.prog.unpublished.iter().find(|u| u.0 == name).map(|u| u.1.clone()) ?? {
         return told("")
@@ -693,7 +698,6 @@ fn is_declared(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Bool with Alloc, P
         return cx.types.attrs.at(b.attrs).iter().any(|x| *x == said)
     };
     let own = declared(cx, f, v, false);
-    rows_of(cx, f.caps_of(cx, v), &mut own);
     own.contains(&n)
 }
 
@@ -785,7 +789,7 @@ fn lacks(
                 String::new()
             };
             let p = value(cx, f, v, j);
-            let code = if let Unit_::Fn(g) = f.units[v].is {
+            let code = if let Unit_::Fn(g) = f.code_at(v) {
                 let t = rows(&cx.prog.params, cx.prog.fun(g).params)[j].ty;
                 cx.ty(t) is Ty::Fn(_)
             } else {
@@ -825,7 +829,7 @@ fn causes(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Why> with Alloc, Pa
         // One need of a parameter hides what its callees need of it too.
         if a.by is Because::Through(_, _, _) && !out.is_empty() { continue };
         // What a `finally` does as cleanup is asked past its `with`, once it is judged itself.
-        let late = f.units[v].is is Unit_::Finally(_)
+        let late = f.code_at(v) is Unit_::Finally(_)
             && match a.by {
                 Edge(i) => {
                     let (why, _) = edge::fault(cx, f, i);
@@ -846,7 +850,7 @@ fn causes(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Why> with Alloc, Pa
 // What asks `n` of the parameter again, by the kind of code that unit `v` is.
 fn beside(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Option<Cause> with Alloc, Panic {
     if !(n.is is What::Steady(_)) { return None };
-    match f.units[v].is {
+    match f.code_at(v) {
         Clause(h, k) => {
             let c = rows(&cx.prog.clauses, cx.prog.handler(h).clauses)[k];
             if !(c.kind is Kind::Linear) { return None };
@@ -937,7 +941,7 @@ fn root(cx: &mut Cx, f: &Follow, v: usize, n: Need, w: Why, hops: &mut Buf<(u32,
 // what kind of code it is (check::supply `needed`).
 fn own(cx: &mut Cx, f: &Follow, v: usize, n: Need) -> Buf<Cause> with Alloc, Panic {
     let out: Buf<Cause> = Buf::new();
-    let is = f.units[v].is;
+    let is = f.code_at(v);
     for &a in f.acts(v) {
         if needs(cx, f, v, a, n) {
             match (is, n.is) {
@@ -1048,7 +1052,7 @@ fn tasks(cx: &mut Cx, f: &Follow, v: usize, n: Need, out: &mut Buf<Cause>) with 
             (Did::Keeps(By::Param(of), j), What::Within(i)) if of == n.of && i == j => {
                 let g = value(cx, f, v, j);
                 let ends = until(cx, f, v, By::Param(of));
-                let is = if let Unit_::Fn(g) = f.units[v].is {
+                let is = if let Unit_::Fn(g) = f.code_at(v) {
                     Some(cx.ty(rows(&cx.prog.params, cx.prog.fun(g).params)[j].ty))
                 } else {
                     None

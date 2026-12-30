@@ -148,6 +148,31 @@ pub fn is_buf(cx: &Cx, d: elab::types::DataId) -> Bool with Panic {
     cx.prog.data(d).core == BUF
 }
 
+// The place `e` to look at the type of, which no index says: `0` in place of each that is lowered with
+// others under it, so that a nest of them is not lowered anew at every level.
+pub fn unread(cx: &mut Cx, e: ExprId) -> ExprId with Alloc, Panic {
+    match cx.hir.get(e) {
+        Expr::Index(b, Index::At(i)) => {
+            let to = unread(cx, b);
+            let written = if let Expr::AsIndex(w) = cx.hir.get(i) { w } else { i };
+            if cx.hir.get(written) is Expr::Name(_) | Expr::Int(_, _) {
+                return if to == b { e } else { row(cx, Expr::Index(to, Index::At(i))) }
+            };
+            let zero = row(cx, Expr::Int(0, Some(IntTy::Usize)));
+            row(cx, Expr::Index(to, Index::At(zero)))
+        },
+        Expr::Field(b, f) => {
+            let to = unread(cx, b);
+            if to == b { e } else { row(cx, Expr::Field(to, f)) }
+        },
+        Expr::Unary(UnOp::Deref, b) => {
+            let to = unread(cx, b);
+            if to == b { e } else { row(cx, Expr::Unary(UnOp::Deref, to)) }
+        },
+        _ => e,
+    }
+}
+
 // What `f` answers of the type of the place `e`, which is lowered for it to look at and forgotten.
 // A range is a place of type `[T]`, which only its borrow lowers to.
 fn look<R: owned + drops {Alloc}>(
@@ -155,6 +180,7 @@ fn look<R: owned + drops {Alloc}>(
     e: ExprId,
     f: fn(&mut Cx, TyId) -> R with Alloc, Panic,
 ) -> R with Refusing {
+    let e = unread(cx, e);
     cx.tried(|cx: &mut Cx| {
         let t = if ranged(cx, e).is_some() {
             let n = expr(cx, borrowed(cx, Mutability::Shared, e), None);

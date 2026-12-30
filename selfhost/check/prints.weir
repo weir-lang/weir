@@ -27,6 +27,7 @@ use check::row::{Follow, Unit_};
 use check::types::{Region, Ty, TyId};
 use elab::name::{Name};
 use table::{rows};
+use check::told::{DeriveHears, DeriveTells, Hearing, Hears, Tells, Words, stepped, steps};
 
 pub enum Mark: forget copy {
     Field(Name),
@@ -37,6 +38,8 @@ pub enum Mark: forget copy {
 }
 
 impl Eq for Mark = DeriveEq;
+impl Tells for Mark = DeriveTells;
+impl Hears for Mark = DeriveHears;
 
 impl Renumber for RawWrite {
     fn renumber(&mut self, to: To) with Panic {
@@ -56,6 +59,23 @@ impl Clone for Done = DeriveClone;
 impl Clone for Aim = DeriveClone;
 impl Clone for Ran = DeriveClone;
 impl Eq for Print = DeriveEq;
+impl Tells for Done = DeriveTells;
+impl Hears for Done = DeriveHears;
+
+impl Tells for Print {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        let Print { param, at } = self;
+        param.tells(cx);
+        steps(at, cx)
+    }
+}
+
+impl Hears for Print {
+    fn hears() -> Option<Print> with Hearing, Alloc, Panic {
+        let param = u32::hears()?;
+        Some(Print { param, at: stepped()? })
+    }
+}
 
 pub struct Done {
     pub prints: Buf<Print>,
@@ -114,6 +134,9 @@ impl Prints {
         for _ in 0..f.units.len() {
             units.push(Done { prints: Buf::new(), shapes: Buf::new() });
             holding.push(Buf::new())
+        };
+        for (&u, s) in f.all_shown().iter() {
+            if let Some(d) = units.as_mut_slice().get_mut(u) { *d = s.done.clone() }
         };
         Prints { units, ran: Buf::new(), holding, footed: Buf::new(), given: Buf::new() }
     }
@@ -688,7 +711,7 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Prints) with Alloc, Panic {
     let ran = replace(&mut b.ran, Buf::new());
     let known: HashMap<u32, Done> = HashMap::new();
     for r in &ran {
-        if f.unit_of(r.to).is_none() && !known.contains_key(&r.to.0) {
+        if f.known(r.to).is_none() && !known.contains_key(&r.to.0) {
             known.insert(r.to.0, said(cx, r.to));
         }
     };
@@ -703,7 +726,7 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Prints) with Alloc, Panic {
     while more {
         more = false;
         for r in &ran, was in &mut last {
-            let of = f.unit_of(r.to);
+            let of = f.known(r.to);
             let now = if let Some(v) = of { news[v] } else { 0 };
             if replace(was, now) == now { continue };
             let found = match of {
@@ -734,7 +757,7 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Prints) with Alloc, Panic {
     for _ in 0..DEEPEST {
         let was = replace(&mut b.units, own.clone());
         for r in &ran {
-            let done = if let Some(v) = f.unit_of(r.to) {
+            let done = if let Some(v) = f.known(r.to) {
                 &was[v]
             } else {
                 known.get(&r.to.0) ?? continue

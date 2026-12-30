@@ -744,10 +744,11 @@ theorem simK_onAbort {p : Program} {C : W2.Cert} {n : Nat} (hB : SimB p C n) (hE
     obtain ⟨h1, h2⟩ := view_named (Γ := Γ) (mk := mk) (G := W2.fv g) (x := y) hy
     rw [h1, h2]; exact hvg0 y hy
   have hasx : ∀ y ∈ asgs x, NoMv Γ y ∧ NoBr Γ y := fun y hy => hasg y (by simp [asgs, hy])
-  simp only [Check.chkKind]
+  simp only [Check.chkKind, guard_apart hgsA.syn hcx hcg, Check.heldStart_apart, bind_assoc, pure_bind]
   qs_bindc; apply qs_prog; intro _ _
   rw [guard_shapeNodesFor htk, pure_bind]
   qs_bindc; apply qs_getFlow; intro _ _
+  qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_get; intro _ _
   qs_bindc; apply qs_getCtx; intro _ _
   qs_bindc; apply qs_modifyCtx; intro _ _

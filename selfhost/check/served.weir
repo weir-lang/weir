@@ -6,7 +6,7 @@ use std::buf::{Buf};
 use std::clone::{Clone, DeriveClone};
 use std::map::{HashMap};
 use builtin::{Op, Raw};
-use check::cx::{Cx, LocalId, Self_};
+use check::cx::{Cx, Self_};
 use check::decl::{HandlerId};
 use check::excl::{Spot};
 use check::lent::{Run};
@@ -18,6 +18,7 @@ use check::say_loan;
 use check::web::{Dep, How, LIVE, What};
 use elab::name::{Name};
 use table::{rows};
+use check::told::{Hearing, Hears, Tells, Words, stepped, steps};
 
 // Such a place, from the field on, and where the borrow of it is taken.
 pub struct Lent {
@@ -37,6 +38,21 @@ pub struct Bytes {
 }
 
 impl Clone for Bytes = DeriveClone;
+
+impl Tells for Lent {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        let Lent { steps: path, at } = self;
+        at.tells(cx);
+        steps(path, cx)
+    }
+}
+
+impl Hears for Lent {
+    fn hears() -> Option<Lent> with Hearing, Alloc, Panic {
+        let at = u32::hears()?;
+        Some(Lent { steps: stepped()?, at })
+    }
+}
 
 impl Bytes {
     pub fn new() -> Bytes with Alloc {
@@ -160,12 +176,7 @@ pub fn enters(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
     let ls: Buf<Lent> = if let Some(ls) = cx.served.by.get(&h) { ls.clone() } else { return };
     let to = r.dep(What::Region);
     for l in &ls {
-        let own = if let Some(Field(f)) = l.steps.first() { field_of(cx, *f) } else { None };
-        let place = match own {
-            Some(x) => r.u.walks(cx, x, &l.steps[1..]),
-            None => r.u.walks(cx, SELF, &l.steps),
-        };
-        let Some((s, _)) = place else { continue };
+        let Some((s, _)) = r.u.walks(cx, SELF, &l.steps) else { continue };
         let d = r.u.rests(&s);
         r.serving.loans.push((d, l.clone()));
         r.u.holds(to, d)
@@ -174,10 +185,6 @@ pub fn enters(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
         r.serving.again.push(v);
         for &u in &sources(cx, v) { r.serving.again.push(u) }
     }
-}
-
-fn field_of(cx: &Cx, f: Name) -> Option<LocalId> {
-    cx.here.fields.iter().find(|x| x.0 == f).map(|x| x.1)
 }
 
 // The loans that `v` takes again, where it is a borrow that does.

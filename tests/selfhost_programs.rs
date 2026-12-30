@@ -58,6 +58,13 @@ fn used(src: &str) -> impl Iterator<Item = &str> {
         })
 }
 
+/// The path a `use` names the module of `file` by.
+fn module(file: &str) -> String {
+    file.trim_start_matches("selfhost/")
+        .trim_end_matches(".weir")
+        .replace('/', "::")
+}
+
 fn no_faults(what: &str, bad: Vec<String>) {
     for b in &bad {
         eprintln!("DRIFT {b}");
@@ -99,19 +106,27 @@ fn every_program_checks_clean() {
 /// every program and the Rust one does not.
 const TESTS: &str = "selfhost/tests.weir";
 
-/// `--filter`s for the tests of `all` a run judges (`selfhost::sample`), none for each: a test is a
-/// build of its own, and all of `TESTS` take four CPU hours.
-fn sample(all: &[(String, String)]) -> Vec<String> {
+/// The tests of `TESTS` a run judges (`selfhost::sample`), as `--filter`s, a run of `weir test` for
+/// each group: a test is a build of its own, one after another in a run (four CPU hours for all), and
+/// a load of the program is half a build, so three in a run. One run of a landing's thirteen was 46
+/// minutes, the shortest a landing could be.
+fn samples(all: &[(String, String)], named: &BTreeSet<&str>) -> Vec<Vec<String>> {
     let (first, step) = selfhost::sample();
-    if step == 1 {
-        return Vec::new();
-    }
-    (all.iter().filter(|(f, _)| !f.starts_with("selfhost/rt/")))
-        .flat_map(|(_, src)| src.split("\n#[test]\n").skip(1))
-        .filter_map(|after| after.split_once("fn ")?.1.split(['(', '[']).next())
-        .skip(first)
-        .step_by(step)
-        .flat_map(|name| ["--filter".to_string(), format!("::{name}")])
+    let names: Vec<&str> = (all
+        .iter()
+        .filter(|(f, _)| named.contains(module(f).as_str())))
+    .flat_map(|(_, src)| src.split("\n#[test]\n").skip(1))
+    .filter_map(|after| after.split_once("fn ")?.1.split(['(', '[']).next())
+    .skip(if step == 1 { 0 } else { first })
+    .step_by(step)
+    .collect();
+    assert!(!names.is_empty(), "no test of {TESTS} to judge");
+    (names.chunks(names.len().div_ceil(16).max(3)))
+        .map(|group| {
+            (group.iter())
+                .flat_map(|name| ["--filter".to_string(), format!("::{name}")])
+                .collect()
+        })
         .collect()
 }
 
@@ -121,23 +136,22 @@ fn every_test_passes() {
     let (_, program) = all.iter().find(|(f, _)| f == TESTS).expect(TESTS);
     let named: BTreeSet<&str> = used(program).collect();
     let ours = selfhost::ASM.program("weir");
-    let mut runs = vec![(TESTS, Path::new(env!("CARGO_BIN_EXE_weir")))];
+    let rust = Path::new(env!("CARGO_BIN_EXE_weir"));
+    let mut runs: Vec<(&str, &Path, Vec<String>)> = (samples(&all, &named).into_iter())
+        .map(|filters| (TESTS, rust, filters))
+        .collect();
     for (file, src) in &all {
-        let path = file
-            .trim_start_matches("selfhost/")
-            .trim_end_matches(".weir");
-        let path = path.replace('/', "::");
+        let path = module(file);
         if src.lines().any(|l| l == "#[test]") && !named.contains(path.as_str()) {
             assert!(path.starts_with("rt::"), "{TESTS} does not name {path}");
-            runs.push((file, &ours));
+            runs.push((file, &ours, Vec::new()));
         }
     }
-    let sample = sample(&all);
-    let bad = par_map(&runs, |(file, weir)| {
+    let bad = par_map(&runs, |(file, weir, filters)| {
         let out = Command::new(weir)
             .current_dir(root())
             .args(["test", "--native", file])
-            .args(sample.iter().filter(|_| *file == TESTS))
+            .args(filters)
             .output()
             .expect("run a weir");
         if out.status.success() {

@@ -1908,6 +1908,16 @@ impl<'p> Checker<'p> {
                     apart.extend(ctx.places_apart(flow, p, q));
                 }
             }
+            // An argument that neither is, holds nor borrows an owner writes no owner: one it
+            // depends on lends the storage it writes, which the owner's own `Alloc` handles as
+            // a region's (`puts`), as where the argument is a borrow taken here.
+            if j >= a.tys.len()
+                && let (Some(t), Some(None)) = (a.tys.get(i), a.closures.get(i))
+                && !self.idx.may_carry(t)
+            {
+                let owner = |x: &&usize| matches!(ctx.locals[**x].ty(), Ty::Owner(..));
+                apart.extend(g.reach.intersection(&w.writes).filter(owner).copied());
+            }
             let meets = |apart: &BTreeSet<usize>| {
                 if apart.is_empty() {
                     return self.atoms_meet(ctx, flow, &g.reach, &w.writes);
@@ -5803,8 +5813,9 @@ impl<'p> Checker<'p> {
         // holder only what the arguments reach here and the owners of their regions, which the
         // result gains only where it may hide them (`hides`, below). A result that holds
         // borrows only through the callee's type parameters is a value the callee was given or
-        // read out of what it was given: never a borrow it made of an argument's own storage,
-        // so it reaches what that storage holds. Nor does what that storage holds borrow the
+        // read out of what it was given, so it reaches what an argument's storage holds, and that
+        // storage only where the body stored a borrow of it in such a value or had one of code it
+        // lent it to (`returned`, R-Store clause 19). Nor does what that storage holds borrow the
         // storage itself: the `&mut` the caller took of it ended every such loan (R-Loan,
         // *Exclusivity*), so `buf_pop(v)` of a parameter `v: &mut Buf<T>` holds nothing of `*v`.
         let generic_ret = self.idx.carries_borrow(f.ret) && !self.borrows_concretely(f.ret);
@@ -5813,7 +5824,10 @@ impl<'p> Checker<'p> {
             None if generic_ret => {
                 let mut held = BTreeSet::new();
                 for (j, (p, o)) in f.params.iter().zip(&a.origins).enumerate() {
-                    match self.lends(&p.ty) && !summary.returned.contains(&j) {
+                    // One it holds is held only where the result's type here may borrow into it.
+                    let returned = summary.returned.contains(&j)
+                        && !matches!(&pts[j], Ty::Borrow(_, t, _) if !self.may_borrow_lent(&ret_sub, t));
+                    match self.lends(&p.ty) && !returned {
                         true => held.extend(ctx.contents(flow, o)),
                         false => held.extend(o.iter().copied()),
                     }
@@ -5830,7 +5844,10 @@ impl<'p> Checker<'p> {
         // one it is handed as a type parameter's value (`v: V`, `V = &Int`) moves whole.
         let marked =
             |o: &BTreeSet<usize>| (o.iter()).any(|&x| ctx.locals[x].kind == LocalKind::Lent);
+        // What it answers may be one all the same.
+        let mut brought = None;
         if a.origins.iter().any(marked) && self.stores_values_only(&f) {
+            brought = Some(a.origins.clone());
             for (o, _) in (a.origins.iter_mut().zip(f.params)).filter(|(_, p)| self.lends(&p.ty)) {
                 *o = self.past_borrow(ctx, flow, o);
             }
@@ -5977,10 +5994,11 @@ impl<'p> Checker<'p> {
             })
             .collect();
         let mut lent_loan = None;
+        let brought = brought.as_ref().unwrap_or(&per_arg);
         let mut origins: BTreeSet<usize> = match f.ret.declared_borrow() {
             Some((mutability, _, declared)) => {
                 let mut set = BTreeSet::new();
-                for (path, i, arg, ao) in declared_args(declared, f.params, args, &per_arg) {
+                for (path, i, arg, ao) in declared_args(declared, f.params, args, brought) {
                     let held = self.lends_held_only(&ret_sub, pts.get(i));
                     let at = (arg, tys.get(i));
                     // A range is its elements' node, which has the argument's loans apart.
@@ -6019,7 +6037,11 @@ impl<'p> Checker<'p> {
                                 .collect(),
                             _ => ao.clone(),
                         };
-                        let parts = (of, deps.clone());
+                        // The marks of the borrow go with the result, below: code that only moves
+                        // values out of the elements leaves them (`past_borrow`).
+                        let mut held = deps.clone();
+                        held.retain(|&x| ctx.locals[x].kind != LocalKind::Lent);
+                        let parts = (of, held);
                         // The node stands for the elements: the storage behind the result's
                         // declared borrow.
                         let ty = (ret_sub.declared_borrow())
@@ -6030,6 +6052,10 @@ impl<'p> Checker<'p> {
                     match lent {
                         Some(e) => {
                             set.insert(e);
+                            set.extend(
+                                ao.iter()
+                                    .filter(|&&x| ctx.locals[x].kind == LocalKind::Lent),
+                            );
                             let excl = mutability == Mutability::Mut;
                             let shown: Vec<String> = args.iter().map(print::expr).collect();
                             let elaborated = format!("{callee}({})", shown.join(", "));

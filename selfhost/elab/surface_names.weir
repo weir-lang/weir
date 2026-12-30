@@ -6,7 +6,9 @@ use elab::hir;
 use elab::hir::{FileId};
 use elab::name::{Name, NONE};
 use elab::prog::{Handler, HandlerText, Item, Order, PRELUDE, Shape};
+use elab::reading::{installed};
 use elab::show;
+use elab::show::{is_closure};
 use elab::types::{Ty};
 use table::{rows};
 
@@ -25,6 +27,10 @@ pub effect Paths {
     fn given(core: &[u8], effect: &[u8]);
 }
 
+// What the name of a capability that generated code takes starts with; its effect's follows, each `__` of
+// that a `_` (`elab::capture`).
+pub const CAPABILITY: &[u8] = b"__cr_";
+
 // Tells the paths of the program's items: a method's and an associated `const`'s are read off its
 // type's.
 pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
@@ -32,9 +38,13 @@ pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
     cx.here.file = FileId(PRELUDE.file);
     let cx = &*cx;
     // The prelude's are called by their names alone, which is what the Core W calls them.
-    for d in cx.prog.datas.iter() {
+    for (id, d) in cx.prog.datas.enumerate() {
         if d.order.file == PRELUDE.file { continue };
-        told(cx, d.core, d.file, d.name);
+        if is_closure(cx, id) {
+            name(cx.names.text(d.core), b"{closure}")
+        } else {
+            told(cx, d.core, d.file, d.name)
+        };
         // A closure's struct is in the item the closure is written in.
         if d.public && is_public(cx, d.order) { exposed(cx.names.text(d.core)) };
         let Shape::Struct(fs) = d.shape else { continue };
@@ -42,9 +52,21 @@ pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
             if !f.public { hidden(cx.names.text(d.core), cx.names.text(f.param.name)) }
         }
     };
-    for e in cx.prog.effects.iter() {
-        if e.order.file == PRELUDE.file { continue };
-        told(cx, e.core, e.file, e.name);
+    for (id, e) in cx.prog.effects.enumerate() {
+        let core = cx.names.text(e.core);
+        let ours = e.order.file != PRELUDE.file;
+        let path = if cx.rowful.slot(id).is_some() {
+            show::item(cx, Item::Effect(id)).as_bytes().to_buf()
+        } else if ours {
+            joined(cx, e.file, e.name)
+        } else {
+            Buf::from_slice(core)
+        };
+        let taken: Buf<u8> = Buf::from_slice(CAPABILITY);
+        taken.extend_from_slice(&core.replace(b"__", b"_"));
+        name(&taken, &path);
+        if !ours { continue };
+        name(core, &path);
         if is_public(cx, e.order) { exposed(cx.names.text(e.core)) }
     };
     for h in cx.prog.handlers.iter() {
@@ -55,6 +77,12 @@ pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
         };
         let written = !(h.from is HandlerText::None);
         if written && is_public(cx, h.order) { exposed(cx.names.text(h.core)) }
+    };
+    // What an effect-generic handler is installed as.
+    for i in &cx.prog.installs {
+        if let Some(n) = installed(cx, i.handler) {
+            name(cx.names.text(cx.prog.handler(i.handler).core), n.as_bytes())
+        }
     };
     for l in cx.prog.limits.iter() { if is_public(cx, l.order) { exposed(cx.names.text(l.core)) } };
     for c in cx.prog.consts.iter() { suffixed(cx, c.core, c.file) };
@@ -108,14 +136,18 @@ pub fn paths(cx: &mut Cx) with Alloc, Panic, Paths {
     }
 }
 
-// `impl Tr for T`, of the handler of an `impl` that the program gives no name.
+// `impl Tr for T`, of the handler of an `impl` that the program gives no name, or of a closure.
 fn implemented(cx: &Cx, h: &Handler) -> Option<Buf<u8>> with Alloc, Panic {
-    let HandlerText::Impl(m) = h.from else { return None };
-    if cx.hir.impls[usize::from(m)].name.is_some() { return None };
-    let t = cx.types.tys(h.args).first().copied()?;
-    if let Ty::Named(d, _, _) = cx.types.get(t) {
-        if cx.names.text(cx.prog.data(d).core).starts_with(b"Clo__") { return None }
+    match h.from {
+        HandlerText::Impl(m) => if cx.hir.impls[usize::from(m)].name.is_some() { return None },
+        HandlerText::Handler(_) => return None,
+        HandlerText::None => {
+            let Some(&t) = cx.types.tys(h.args).first() else { return None };
+            let Ty::Named(d, _, _) = cx.types.get(t) else { return None };
+            if !is_closure(cx, d) { return None }
+        },
     };
+    let t = cx.types.tys(h.args).first().copied()?;
     let of = cx.prog.effect(h.effect);
     let out: Buf<u8> = Buf::from_slice(b"impl ");
     out.extend_from_slice(cx.names.text(of.name));

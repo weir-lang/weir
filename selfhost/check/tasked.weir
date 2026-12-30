@@ -10,10 +10,11 @@ use check::report::{Checking, Quiet, Rule};
 use check::row::{By, CodeId, Did, Follow, Passed, Taker, supplies_of};
 use check::say_held;
 use check::say_held::{Callback};
+use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 use table::{Span, rows};
 
 // An executor, as the caller of the unit sees it.
-enum Runner: forget copy {
+pub enum Runner: forget copy {
     // The unit's own.
     Inside,
     // Its capability parameter `.0`, as its op's name has it.
@@ -21,13 +22,17 @@ enum Runner: forget copy {
 }
 
 // A task of `by` runs callback parameter `of`.
-struct Run: forget copy {
-    of: u32,
-    by: Runner,
+pub struct Run: forget copy {
+    pub of: u32,
+    pub by: Runner,
 }
 
 impl Eq for Runner = DeriveEq;
 impl Eq for Run = DeriveEq;
+impl Tells for Runner = DeriveTells;
+impl Hears for Runner = DeriveHears;
+impl Tells for Run = DeriveTells;
+impl Hears for Run = DeriveHears;
 
 // Of each unit, its callback parameters that a task runs.
 pub struct Tasks {
@@ -38,6 +43,11 @@ const OF: &[u8] = b"called in tasks of ";
 const INSIDE: &[u8] = b"called in a task of its own executor";
 
 impl Tasks {
+    // Those of unit `u`.
+    pub fn of(&self, u: usize) -> &Buf<Run> with Panic {
+        &self.of[u]
+    }
+
     // Adds to `out`, the line of callback parameter `p` of unit `u`, whose tasks run it: `caps` are the
     // unit's.
     pub fn tells(&self, cx: &Cx, u: usize, p: u32, caps: Span<CapParam>, out: &mut Buf<u8>) with
@@ -88,7 +98,9 @@ pub fn tasked(cx: &Cx, f: &Follow) with Checking {
 
 pub fn tasks(cx: &Cx, f: &Follow) -> Tasks with Alloc, Panic {
     let t = Tasks { of: Buf::new() };
-    for _ in 0..f.units.len() { t.of.push(Buf::new()) };
+    for u in 0..f.units.len() {
+        t.of.push(if let Some(s) = f.shown(u) { s.tasked.clone() } else { Buf::new() })
+    };
     let more = true;
     while more {
         more = false;
@@ -118,7 +130,7 @@ fn judged(cx: &Cx, f: &Follow, t: &Tasks, u: usize) -> Buf<Run> with Checking {
                 }
             },
             Did::Passes(Taker::Fn(g, caps), i, is) => {
-                let known = if let Some(v) = f.unit_of(g) { t.of[v].clone() } else { said(cx, g) };
+                let known = if let Some(v) = f.known(g) { t.of[v].clone() } else { said(cx, g) };
                 for r in &known {
                     if r.of != i { continue };
                     let by = match r.by {

@@ -1101,14 +1101,18 @@ Its steps, each in its own process group, numbered (logs, failures) in this orde
 - when it touches `src/`, `std/` or `tests/`, the test binaries (the suites no stream's own gate named, `--test metamorphic` among them; decision 10611) but the seven `later` names in scripts/land_dispatch.sh, sweeps `just background`'s `check` runs on master (decision 16340);
   of those, `std_demand` runs where the merge moves a `std/` module, over the programs naming it (`WEIR_STD_DEMAND_SINCE=<the commit landed on>`, decision 16407);
   `cargo test --profile gate --no-fail-fast` builds them and runs the doc tests, its runner recording how cargo runs each binary (directory, environment, arguments) and running none;
-  then each binary runs as recorded, on cpus of its own (below), every one whatever another did, and the step fails when its build or any binary failed, ``(exit 101; log <n>.log; failed: <n>/<binary>.log …)``;
+  then each binary runs as recorded, on cpus of its own (below), and the step fails when its build or any binary failed, ``(exit 101; log <n>.log; failed: <n>/<binary>.log …)``;
   `--test native` runs under `WEIR_NATIVE_SINCE=<the commit landed on>`: its differentials build at -O0 alone, and, unless the merge touches the backend, the interpreter, the prelude or `std/` (`RUNS_ON`), those over whole sets (the corpus, tests/std, the surface cases, the generated seeds) cover the programs it changes and a tenth of the rest, another tenth each landing; `just background`'s `check` runs all of it at -O0 and -O2;
   `WEIR_TEST_SMALL_HOST=1` leaves the self-hosted toolchain out of its `contract::checked_programs_lower`, which lowers it in more memory than a 16 GB host has (GitHub's runner);
   `bash scripts/land_dispatch.sh <tree> <logs dir>` runs the binaries of a built tree the same way, alone;
   `<n>.log` ends with a line a binary: its exit status, seconds, CPU-seconds, cpus and log.
 
-The order they start in (decision 10610): the checks; `just model` and the release build; once the build passed, the blessing beside model-diff;
+While a landing runs, what else works in the repository's worktrees or their scratch under /var/tmp gives way to it (scripts/land_aside.py, decision 17065): the landing and they are put in two control groups of the user's own systemd, the first with a hundred times the weight of the second, so the others have the cpus as the landing leaves them.
+Nothing is ended or pinned, what stands in the checkout itself (a shell, an editor, its `weir lsp`) is left alone, and without a user's systemd the landing says that nothing holds the other work back. `WEIR_LAND_ASIDE=no` leaves all of it alone.
+
+The order they start in (decision 10610): the checks; `just model`, the release build and the test binaries' build, then the self-hosted compiler and the programs its suites run; once the release build passed, the blessing beside model-diff;
 once the blessing ended, what it moved is read (the pin, in model/, once model-diff ended: no other step writes there) and every other step starts, `model-matrices-diff` once model-diff ended, each test binary once built.
+Of the test binaries the short ones start first, the cheapest before the others (decision 17067): those that spent at most 650 CPU-seconds at the last landing (`SHORT`, scripts/land_sched.py), 28 of 41 and 3 % of the work; a long one starts once each of them runs.
 The cpus are the caller's affinity mask, a core's two threads together (decision 10613):
 each test binary, the matrices and `model-matrices-diff` hold whole cores of their own, as `scripts/land_sched.py plan` decides (decision 12350): its width is its share of the mask in proportion to the CPU-seconds it spent at the last landing among all the work left, the binaries still building and what the running jobs have left counted;
 the costs are in `.git/weir-land-costs` (read from `times`, so a new landing tree plans with the old one's; a job never recorded is taken as the costliest), and no job is planned to end the work in under a minute;
@@ -1123,19 +1127,23 @@ Generated text never refuses a landing (decision 16346): the marked counts of th
 `scripts/land_generated.py` settles a conflict there, unless a hand-written part conflicts too; the landing computes the text on the merge, the counts before the lint and the rest in the blessing, and amends the merge with it, `land: the merge holds what was generated on it: <files>`.
 Goldens, `model/inside.txt` and an interface item with a text neither merged commit has still refuse.
 
+A landing stops at a failure (decision 17067): what failed is said at once (`land: <suite> failed, <n> binaries to go`), nothing long starts any more and what is long and running is ended (`land: stopped at a failure; not run to their end: <steps and suites>`), as is all the rest when a step before the suites failed or the blessing moved a file. The short suites run on, for the cheap failures to be known together.
+Landed again, the branch runs what failed, what was stopped and what its mend is read by.
+
 A landing keeps what passed before (decision 16345). `.git/weir-land-verdicts` holds, for each step and test binary, the git tree it last passed on, the files the blessing moved included, a failure forgetting it;
-a verdict is kept, `land: <step> kept from <tree>`, where the tree now gated differs from that one only in paths the table of `scripts/land_reads.py` lists (`tests/cli/`, `tests/native/`, …) or in a `tests/<suite>.rs`, none read by that step or binary.
-So a landing refused by one binary, mended in what that one reads, runs it again and keeps the rest, and a branch that commits what the blessing moved runs no binary twice.
-Any other path keeps nothing: `Cargo.*`, `src/`, `std/`, `model/`, `tests/common/`, `tests/corpus/`, `tests/std/`, `tests/surface/`, a script, the recipe; neither does another compiler or an edited recipe in the checkout.
-The format, the lint, the release build, the blessing, the build of the test binaries and `--test spec` always run.
-`land_reads.py check` fails when a suite, a module of it, or `src/` names a path of the table its row does not list it for: a new reader adds itself to the row.
+a verdict is kept, `land: <step> kept from <tree>`, where that step or binary reads none of the paths in which the tree now gated differs from that one, by the two tables of `scripts/land_reads.py`: `READS`, who reads a path (`tests/cli/`, `tests/native/`, …), and `UNREAD`, who does not (`selfhost/`, `tests/corpus/`, `docs/`, …; decision 17066); a `tests/<suite>.rs` is its suite's.
+So a landing refused or stopped, mended in what one suite reads, runs that one, what it had not judged, and nothing else: a line of selfhost/run.known is `selfhost_run`'s and `spec`'s.
+A path in neither table is every suite's: `Cargo.*`, `src/`, `std/`, `tests/common/`, a script, the recipe; so is a file outside src/ that src/ compiles in (docs/core.md); a suite the tables do not name reads everything. Another compiler, or an edited recipe or dispatcher in the checkout, keeps nothing.
+The format, the lint, the two builds and `--test spec` always run, the builds over what changed alone: the merge is made beside the landing tree, whose files move only where they differ from the last landing's.
+`land_reads.py check` fails when a suite, a module of it, or `src/` names a path of `READS` its row does not list it for: a new reader adds itself to the row.
+The tables are what the suites do: `just land-reads [<suite>…]`, a step of `just background`, runs each test binary once under `strace` (scripts/land_trace.py) and fails for a file one opened that the tables say it does not read.
 
 `just rebless` regenerates what a change moves and no hand writes: the `.iface` files of std, selfhost/ and wgrep/, `src/stdlib/checked.txt`, docs/corpus.md and docs/rule-examples.md, tests/cli/'s cost-report, `weir doc` and inline-hint goldens, `model/inside.txt` and the numbers of docs/guarantees.md.
+Six programs' loads, each in a copy of the sources, side by side, say the interfaces of selfhost/; one after another they were ten minutes of every landing.
 It lists the files that moved and fails, naming it, when `LAZY_STD_USES` (src/surface/lazy.rs), which is written by hand, is stale; `--but-model` leaves out the pin, the numbers and those two.
 
 Any failure exits 1 with the checkout untouched (its commit, clean), one `land: FAILED: <step> (exit N; log <path>)` line per failed step, last, in the steps' order;
-every step runs to its end.
-Only then is the checkout fast-forwarded to the gated merge (refused if it moved meanwhile), `land: <branch> merged as <sha>`;
+Only after every step passed is the checkout fast-forwarded to the gated merge (refused if it moved meanwhile), `land: <branch> merged as <sha>`;
 a branch that moved while it was gated is merged as it was when gating began, and the landing fails with ``land: FAILED: <branch> is merged as it was when gating began (<sha>), but it moved to <sha> meanwhile; land it again for the commits after``;
 last line `land: ok`.
 A SIGTERM or SIGINT stops every running step's process group, waits up to ten seconds for its processes to end (`weir explore` ends the path it is on, holding the lock meanwhile), kills what remains, and exits 143 with `land: interrupted; the checkout stays at <sha>`;
@@ -1172,6 +1180,7 @@ Refuses the main checkout (rule 34; `WEIR_GATE_HERE=1` overrides), then check (s
 - AFL smoke;
 - playground smoke (the page's engine = `weir`, both of selfhost/);
 - `just rt-jitter 24` (a lost wake of either native scheduler);
+- `just land-reads` (what the suites open, against the tables by which a landing keeps their verdicts);
 - native and model differentials.
 
 #### just background
@@ -1216,7 +1225,7 @@ A mutant is known by what it does and by the text of its function, wherever that
 So a survivor whose function stays as it is runs again only with `--all`, a case that was added since or not.
 It prints how many mutants of each module were caught, survived, are known to change nothing (`selfhost/mutants/check.known`, which says why) or are reached by no case, and lists in `mutants.land/self-<commit>.txt` the survivors that no earlier pass knew: exit 1 where there is one, 2 where it could not run.
 It needs `target/selfhost/weir` of this tree, which it has `just bootstrap` make, and `clang` for the runtime's two objects. `jobs` is how many processes run at once, every core by default.
-`target/self-mutants/check/program show <number> <case.w>` prints what the checker says of a case with that mutant on, 0 for none, and `program shrink <number> <case.w>` the least of the case that still tells the two apart.
+`target/self-mutants/check/program show <number> <case.w>` prints what the checker says of a case with that mutant on, 0 for none, and `program shrink <number> <case.w>` the least of the case that still tells the two apart. `program several <numbers> <cases> <from> <to>` puts all the mutants of file `numbers` on at once and prints both answers of each of those cases that they change.
 
 #### just weir-mutants
 

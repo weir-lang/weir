@@ -974,6 +974,10 @@ impl<'p> Checker<'p> {
         if !ok {
             return none();
         }
+        if !self.idx.is_canon_bound(handler) {
+            let at: Vec<Ty> = targs.iter().map(|(t, _)| t.clone()).collect();
+            self.lent_in_result(h, &at, span);
+        }
         // R-FrameAlloc clauses 6 and 8: the frames the handler's clauses nest are chunks of its
         // first Δ_inst `Alloc`, taken where no A edge is charged.
         let frames = self.idx.handler_frames(h).taken();
@@ -3293,6 +3297,28 @@ impl<'p> Checker<'p> {
         (targets.iter()).any(|t| places.iter().any(|p| same_shape(t, p)))
     }
 
+    /// The types that the borrows `ty` writes point at, only the `&mut`s where `muts`, into
+    /// `out`; what a type parameter of it stands for is not written.
+    pub(super) fn written_borrows(
+        &self,
+        ty: &Ty,
+        muts: bool,
+        out: &mut Vec<Ty>,
+        seen: &mut BTreeSet<String>,
+    ) {
+        match ty {
+            Ty::Borrow(m, t, _) => {
+                if !muts || *m == Mutability::Mut {
+                    out.push((**t).clone());
+                    self.written_borrows(t, muts, out, seen);
+                }
+            }
+            Ty::Named(..) => (self.named_parts(ty, seen).iter())
+                .for_each(|t| self.written_borrows(t, muts, out, seen)),
+            _ => (ty.children()).for_each(|t| self.written_borrows(t, muts, out, seen)),
+        }
+    }
+
     /// The types the borrows a value of `ty` may hold point at, into `out`; `false` when one
     /// may point at anything (a type parameter, a callback's captures).
     fn borrow_targets(&self, ty: &Ty, out: &mut Vec<Ty>, seen: &mut BTreeSet<String>) -> bool {
@@ -4097,11 +4123,26 @@ impl<'p> Checker<'p> {
         // shared borrows only, the frame's storage and the stand-ins below the referent
         // (R-HandOut clause 7): the loans the perform site's argument holds freeze it while the
         // result lives (W-Type clause 15).
+        // It may borrow into the shape of what a value parameter (`x: T` at `T = &B`) borrows,
+        // where nothing that reaches is written through a borrow: the perform site gives its
+        // result all that the argument holds, whose loans freeze it (R-HandOut clause 9).
+        let unlent = self.unlent_params(&h.effect, &op.name);
+        let lent_whole = |i: usize| unlent.as_ref().is_some_and(|b| b.get(i) == Some(&false));
         let lends_from: BTreeSet<usize> = match (op.ret.declared_origins(), to_with) {
             (Some(declared), false) => (declared.iter())
                 .filter_map(|p| clause_param_refs.get(p.path.first()?).copied())
                 .collect(),
-            (None, false) if shared_held => [frame].into_iter().chain(held_in_frame).collect(),
+            (None, false) => (received.iter().enumerate())
+                .filter(|&(i, (id, ..))| {
+                    lent_whole(i) && !self.has_mut_borrow(inner.locals[*id].ty())
+                })
+                .flat_map(|(_, (_, r, _))| r.nodes.clone().chain(r.behind.iter().copied()))
+                .chain(
+                    (shared_held.then_some(frame).into_iter())
+                        .chain(held_in_frame)
+                        .filter(|_| shared_held),
+                )
+                .collect(),
             _ => BTreeSet::new(),
         };
         // An op result's declared origins, at each exit; the shapes of what they refuse are told
@@ -4166,16 +4207,16 @@ impl<'p> Checker<'p> {
         if parametric {
             out.result.state = false;
             out.result.frame = false;
-        } else if let Some(borrows) = self.unlent_params(&h.effect, &op.name) {
+        } else if unlent.is_some() {
             // R-HandOut clause 7: what a value parameter (`x: T`) borrows the perform site gets
             // back as that argument's, and, where the one borrow-carrying parameter holds what it
             // holds through shared borrows only (`shared_held`), what its referent holds, the
             // frame, as what that argument's referent holds; a declared borrow's referent itself
             // is refused. A value read through the referent holds what it holds (`read_origins`);
             // one borrowed of it, the referent.
-            let values: BTreeSet<usize> = (op.params.iter().zip(&borrows))
-                .filter(|&(_, &b)| !b)
-                .filter_map(|(p, _)| clause_param_refs.get(&p.name).copied())
+            let values: BTreeSet<usize> = (op.params.iter().enumerate())
+                .filter(|&(i, _)| lent_whole(i))
+                .filter_map(|(_, p)| clause_param_refs.get(&p.name).copied())
                 .collect();
             let mut seen = BTreeSet::new();
             let mut work: Vec<usize> = origins.iter().copied().collect();
@@ -4184,7 +4225,12 @@ impl<'p> Checker<'p> {
                     work.extend(iflow.origins(o).iter().copied());
                 }
             }
-            let held = |x: usize| shared_held && x == frame;
+            // A borrow of what a value parameter borrows (`&x.id`) carries all that lies there,
+            // the frame its referent depends on among it. What is read out of a declared
+            // borrow's referent beside a value parameter carries that referent (`contents_read`).
+            let through_value = (seen.intersection(&values))
+                .any(|&v| iflow.reach(iflow.origins(v)).contains(&frame));
+            let held = |x: usize| (shared_held || through_value) && x == frame;
             out.result.frame =
                 (seen.iter()).any(|&x| !values.contains(&x) && !held(x) && inner.is_frame(x));
         }

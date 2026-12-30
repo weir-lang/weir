@@ -19,10 +19,8 @@ use check::decl;
 use check::expr::{bare};
 use check::fact::{Atom, Facts, Range, Term, Value};
 use check::footprint::{Write};
-use check::origin::{is_local};
 use check::parts;
 use check::parts::{Visit, walk};
-use check::path::{SELF};
 use check::prove;
 use check::prove::{Taken};
 use check::terms;
@@ -172,7 +170,6 @@ impl Truths {
     // What is known where this path meets `o`.
     pub fn meet(&mut self, o: &Truths) with Alloc, Panic {
         self.facts = Facts::join(&self.facts, &o.facts);
-        self.hold(&o.aims);
         self.keeps(&o.paid);
     }
 
@@ -205,26 +202,6 @@ impl Truths {
         out
     }
 
-    // Adds what fields of `self` hold in `o`.
-    pub fn stored(&mut self, o: &Truths) with Alloc {
-        for h in &o.aims { if h.by == SELF && !self.aims.contains(h) { self.aims.push(*h) } }
-    }
-
-    // Adds what those of the first `n` locals hold in `o`, a body that ran.
-    pub fn gained(&mut self, o: &Truths, n: usize) with Alloc {
-        let kept = |l: LocalId| !is_local(l) || usize::from(l.0) < n;
-        for h in &o.aims {
-            if kept(h.by) && kept(h.aim.to.root) && !self.aims.contains(h) { self.aims.push(*h) }
-        }
-    }
-
-    // Adds the aims `hs`; whether one is new.
-    fn hold(&mut self, hs: &[Held]) -> Bool with Alloc {
-        let n = self.aims.len();
-        for h in hs { if !self.aims.contains(h) { self.aims.push(*h) } };
-        n < self.aims.len()
-    }
-
     // Keeps what `back` entails, where a loop's turns end; whether that is less.
     pub fn widen(&mut self, back: &Truths) -> Bool with Alloc, Panic {
         let head = Facts::widen(&self.facts, &back.facts);
@@ -232,8 +209,7 @@ impl Truths {
         self.facts = head;
         let paid = self.paid.len();
         self.keeps(&back.paid);
-        less |= self.paid.len() < paid;
-        self.hold(&back.aims) || less
+        less || self.paid.len() < paid
     }
 
     // A path no run reaches.
@@ -250,21 +226,6 @@ impl Truths {
                 Ghost(_) => true,
             },
         )
-    }
-
-    // Forgets what names a local that a walk since taken back declared, there being `n` before it: others
-    // have their numbers from here on.
-    pub fn undoes(&mut self, ts: &Terms, n: usize) with Alloc, Panic {
-        let kept = |l: LocalId| !is_local(l) || usize::from(l.0) < n;
-        self.facts.retain(
-            |t| match t {
-                Local(l) => kept(LocalId(l)),
-                Field(i) => kept(ts.paths[i].root),
-                Ghost(_) => true,
-            },
-        );
-        self.aims.retain(|h| kept(h.by) && kept(h.aim.to.root));
-        self.paid.retain(|p| kept(p.of))
     }
 }
 
@@ -371,13 +332,6 @@ pub fn type_of(cx: &Cx, t: Term) -> TyId with Panic {
         Field(i) => cx.here.terms.paths[i].ty,
         Ghost(g) => cx.here.terms.ghosts[g],
     }
-}
-
-// The local field term `t` is read from, unless it is read through a borrow.
-pub fn owner(cx: &Cx, t: Term) -> Option<LocalId> with Panic {
-    let Field(i) = t else { return None };
-    let p = cx.here.terms.paths[i];
-    if p.deref { None } else { Some(p.root) }
 }
 
 // A fresh value of type `t` that no code changes.
@@ -532,7 +486,7 @@ pub fn constant(cx: &Cx, t: FactTerm) -> Option<Wide> with Panic {
     let c = t.c;
     for k in rows(&cx.prog.fact_consts, t.consts) {
         let Some(Item::Const(n)) = cx.item(k.name) else { return None };
-        let n = Wide::of(false, cx.prog.constant(n).length?);
+        let n = cx.prog.constant(n).number?;
         c = c.plus(if k.negative { n.neg() } else { n })
     };
     Some(c)
@@ -716,8 +670,8 @@ pub fn read(cx: &mut Cx, e: &Expr) -> Read with Alloc, Panic {
         Expr::Const(n) => {
             let n = cx.names.of(n.as_bytes());
             let Some(Item::Const(c)) = cx.item(n) else { return Read::Unknown };
-            if let Some(v) = cx.prog.constant(c).length {
-                Read::Exactly(number(v))
+            if let Some(v) = cx.prog.constant(c).number {
+                Read::Exactly(Value::Const(v))
             } else {
                 nothing()
             }
@@ -1048,9 +1002,6 @@ pub fn type_at(cx: &mut Cx, e: &Expr) -> Option<TyId> with Alloc, Panic {
 // No fact names `p` from here on, which other code may write.
 pub fn bars(cx: &mut Cx, p: &Place) with Alloc, Panic {
     let t = if p.steps.is_empty() || !p.deref { Term::Local(p.root.0) } else { field(cx, p) };
-    for &u in &cx.here.flow.truths.facts.named() {
-        if t is Local(_) && owner(cx, u) == Some(p.root) { cx.here.flow.truths.facts.forget(u) }
-    };
     cx.here.flow.truths.facts.unsettle(t)
 }
 

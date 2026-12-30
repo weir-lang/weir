@@ -34,6 +34,7 @@ use check::say_supply::{Breaks, Broken, Site};
 use check::supply::{Need, What, passed_as, passed_through};
 use elab::name::{Name};
 use table::{rows};
+use check::told::{Hearing, Hears, Tells, Words, heard};
 
 const BOTH: Edges = Edges { a: true, s: true };
 const NONE: Edges = Edges { a: false, s: false };
@@ -77,13 +78,13 @@ struct Point: forget copy {
 
 // An op whose clause runs where its `with` is, holding what is inside that (clause 13), and what an
 // argument of it may take an edge to.
-struct Lent: forget copy {
-    on: By,
-    op: Name,
-    to: To,
+pub struct Lent: forget copy {
+    pub on: By,
+    pub op: Name,
+    pub to: To,
 }
 
-enum To: forget copy {
+pub enum To: forget copy {
     Cap(By, Name),
     // What the callback of this number does.
     Callback(u32),
@@ -99,6 +100,8 @@ struct Unless: forget copy {
     by: u32,
     op: Name,
 }
+
+impl Eq for Unless = DeriveEq;
 
 struct Envelopes {
     by: HashMap<Callback, Admitted>,
@@ -149,7 +152,7 @@ impl Envelopes {
         let g_ = cx.prog.fun(g);
         // A call that gives more than it takes is W-Arity's.
         if g_.params.count() <= usize::from(i) { return FREE };
-        let a = if let Some(unit) = f.unit_of(g) {
+        let a = if let Some(unit) = f.known(g) {
             self.of(Callback { unit, at: i })
         } else {
             published(cx, g, i)
@@ -189,9 +192,29 @@ pub struct Envelope: forget copy {
     pub tasked: Bool,
 }
 
+impl Tells for Envelope {
+    fn tells(&self, cx: &Cx) with Words, Panic {
+        // The unit is the one it is told of.
+        let Envelope { unit: _, at, takes, locked, tasked } = self;
+        (at, takes, (locked, tasked)).tells(cx)
+    }
+}
+
+impl Hears for Envelope {
+    fn hears() -> Option<Envelope> with Hearing, Alloc, Panic {
+        let (at, takes, (locked, tasked)) = heard::<(u32, Edges, (Bool, Bool))>()?;
+        Some(Envelope { unit: 0, at, takes, locked, tasked })
+    }
+}
+
 // Judges every unit; what the closures given need of the capabilities their units were given.
 pub fn envelopes(cx: &mut Cx, f: &Follow) -> Buf<(usize, Need)> with Checking {
     let all = Envelopes { by: HashMap::new(), unless: Buf::new() };
+    for (&unit, s) in f.all_shown().iter() {
+        for &Envelope { unit: _, at, takes, locked, tasked } in &s.envelopes {
+            all.by.insert(Callback { unit, at }, Admitted { takes, line: 0, locked, tasked });
+        }
+    };
     let points: Buf<Point> = Buf::new();
     for u in 0..f.units.len() { points_of(cx, f, u, &mut points) };
     faults(cx, f, &mut points, &mut all.unless);
@@ -417,11 +440,76 @@ fn faults(cx: &Cx, f: &Follow, out: &mut Buf<Point>, unless: &mut Buf<Unless>) w
                 if f.abort_in_finally(cx, b.unit, w).is_some() {
                     out.push(Point { of, by, line: a.line })
                 };
-                for &(by, op) in &f.finally_asks(cx, b.unit, w) {
-                    unless.push(Unless { of, by, op })
-                }
+                asks(cx, f, of, a.line, &f.finally_asks(cx, b.unit, w), out, unless)
             }
         }
+    };
+    if !unless.is_empty() { hands_on(cx, f, out, unless) }
+}
+
+// The callback `of` may not abort where one of `by`, ops of its unit's parameters, does: what gives the
+// unit both decides it, where that sees them.
+fn asks(
+    cx: &Cx,
+    f: &Follow,
+    of: Callback,
+    line: u32,
+    by: &[(u32, Name)],
+    out: &mut Buf<Point>,
+    unless: &mut Buf<Unless>,
+) with Alloc, Panic {
+    if by.is_empty() { return };
+    if is_apart(cx, f, of.unit) {
+        return out.push(Point { of, by: Limit::Edges(Edges { a: false, s: true }), line })
+    };
+    for &(by, op) in by {
+        let u = Unless { of, by, op };
+        if !unless.contains(&u) { unless.push(u) }
+    }
+}
+
+// Has a unit that gives a function of `unless` its own callback, and the capability that decides, asked in
+// its turn; `unless` has all that are.
+fn hands_on(cx: &Cx, f: &Follow, out: &mut Buf<Point>, unless: &mut Buf<Unless>) with Alloc, Panic {
+    let given: HashMap<Callback, Buf<(usize, usize)>> = HashMap::new();
+    for u in 0..f.units.len() {
+        for (at, a) in f.everywhere(u) {
+            let Did::Hands(g, i, x) = a.did else { continue };
+            if x is Given_::None { continue };
+            let to = Callback { unit: f.known(g) ?? continue, at: i };
+            given.get_or_insert_with(to, || Buf::new()).push((u, at))
+        }
+    };
+    let k = 0usize;
+    while k < unless.len() {
+        let w = unless[k];
+        k += 1;
+        for &(u, at) in given.get(&w.of) ?? continue {
+            let a = f.act(at);
+            let Did::Hands(_, _, x) = a.did else { continue };
+            let b = supplies_of(cx, f.called_with(at)).get(usize::from(w.by)).copied() ?? continue;
+            let (taken, by) = f.aborts_on(cx, u, b, w.op);
+            for &of in &runs(f, u, x) {
+                if taken {
+                    out.push(Point {
+                        of,
+                        by: Limit::Edges(Edges { a: false, s: true }),
+                        line: a.line,
+                    })
+                };
+                asks(cx, f, of, a.line, &by, out, unless)
+            }
+        }
+    }
+}
+
+// Whether what supplies unit `u` its callbacks knows no more of it than what it says of them: a `pub`
+// function's callers, and whoever performs the op that a clause is for.
+fn is_apart(cx: &Cx, f: &Follow, u: usize) -> Bool with Panic {
+    match f.units[u].is {
+        Unit_::Fn(g) => cx.prog.fun(g).public,
+        Unit_::Clause(_, _) => true,
+        _ => false,
     }
 }
 
@@ -457,6 +545,7 @@ fn clause(cx: &Cx, f: &Follow, u: usize, all: &Envelopes) with Checking {
         // Nothing here sees which executor a task of the callback's would reach.
         let takes = if had.tasked { NONE } else { had.takes };
         if !is_in(may, takes) {
+            let takes = Edges { a: takes.a && may.a, s: takes.s && may.s };
             tells(Rule::Envelope, line, || say_envelope::clause(cx, op.name, p, takes, may))
         }
     }
@@ -593,14 +682,14 @@ fn given(
             let by = all.param(cx, f, g, i);
             // What crosses C's frames is R-FFI-Unwind's.
             if let Some(x) = cx.prog.fun(g).foreign {
-                let own = if let Some(unit) = f.unit_of(g) {
+                let own = if let Some(unit) = f.known(g) {
                     all.of(Callback { unit, at: i }).takes
                 } else {
                     BOTH
                 };
                 by.takes = Edges { a: own.a || !x.unwinds, s: true }
             };
-            if let Some(unit) = f.unit_of(g) {
+            if let Some(unit) = f.known(g) {
                 let caps = supplies_of(cx, f.called_with(at));
                 for w in &all.unless {
                     if w.of != (Callback { unit, at: i }) { continue };
@@ -714,6 +803,30 @@ fn awake(
 // Judges what ops whose clauses hold their caller are lent (clauses 13 and 14): each unit's, by what
 // its callers supply.
 fn lent(cx: &Cx, f: &Follow) with Checking {
+    let (by, lending) = lending(cx, f);
+    for u in 0..f.units.len() {
+        if lending.contains(u) { borrowed(cx, f, u, &by) };
+        for &a in f.written(u) {
+            let (of, own) = is_blind(cx, f, u, a) ?? continue;
+            if own {
+                tells(Rule::Envelope, a.line, || say_envelope::blind());
+                continue
+            };
+            // It is the closure that is handed on.
+            let by = f.written(u).iter().find(|h| {
+                if let Did::Hands(_, _, Given_::Literal(c)) | Did::Lends(_, _, Given_::Literal(c)) = h.did {
+                    c.0 == of.0
+                } else {
+                    false
+                }
+            }).copied();
+            tells(Rule::Envelope, by.map(|h| h.line) ?? a.line, || say_envelope::blind())
+        }
+    }
+}
+
+// What each unit lends so, as those that run it see it, and which do.
+fn lending(cx: &Cx, f: &Follow) -> (Buf<Buf<Lent>>, BitSet<usize>) with Alloc, Panic {
     let by: Buf<Buf<Lent>> = Buf::new();
     for _ in &f.units { by.push(Buf::new()) };
     // The units that are lent to, or run one that is.
@@ -735,25 +848,12 @@ fn lent(cx: &Cx, f: &Follow) with Checking {
             if had < by[u].len() { rerun.learnt(u) }
         }
     };
-    for u in 0..f.units.len() {
-        if lending.contains(u) { borrowed(cx, f, u, &by) };
-        for &a in f.written(u) {
-            let (of, own) = is_blind(cx, f, u, a) ?? continue;
-            if own {
-                tells(Rule::Envelope, a.line, || say_envelope::blind());
-                continue
-            };
-            // It is the closure that is handed on.
-            let by = f.written(u).iter().find(|h| {
-                if let Did::Hands(_, _, Given_::Literal(c)) | Did::Lends(_, _, Given_::Literal(c)) = h.did {
-                    c.0 == of.0
-                } else {
-                    false
-                }
-            }).copied();
-            tells(Rule::Envelope, by.map(|h| h.line) ?? a.line, || say_envelope::blind())
-        }
-    }
+    (by, lending)
+}
+
+pub fn lends_of(cx: &Cx, f: &Follow) -> Buf<Buf<Lent>> with Alloc, Panic {
+    let (by, _) = lending(cx, f);
+    by
 }
 
 // Judges what unit `u` lends ops whose clauses hold their caller, itself or by what it runs.
@@ -864,10 +964,6 @@ fn edges_to(cx: &Cx, f: &Follow, u: usize, g: Given_) -> Buf<To> with Alloc, Pan
                 if let By::Installed(_, c, _) = b { if installs_as(&run, c) { continue } };
                 if !out.contains(&To::Cap(b, op)) { out.push(To::Cap(b, op)) }
             }
-        };
-        for &(b, op) in &f.waited(cx, u, a) {
-            if let By::Installed(_, c, _) = b && installs_as(&run, c) { continue };
-            if !out.contains(&To::Cap(b, op)) { out.push(To::Cap(b, op)) }
         }
     };
     out
