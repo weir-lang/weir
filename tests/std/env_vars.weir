@@ -1,56 +1,35 @@
-// `std::env::vars` and `program` under an `Env` handler that supplies a fixed environment, as a
+// `std::env::vars` and `program` under `GivenEnv`, as a
 // process's `environ` and `argv[0]` would hold it: entries in their order, a name that begins with
 // `=` (split at the next `=`), an empty value, a value of 300 bytes (past the first read's 256,
 // so read again), bytes that are not UTF-8 (kept as they are, where Rust's `env::vars` panics),
 // and an entry with no `=`, which is left out; a program name of 300 bytes, read again too.
 use std::buf::{Buf};
 use std::debug::{debug_str};
-use std::env::{program, vars};
-use std::test::{assert_eq, assert_some};
-
-// Copies `s` into `b` as far as it fits: `Env`'s contract, which answers the whole length.
-fn put(b: &mut [u8], s: &[u8]) -> Result<usize, Int> {
-    for j in 0..s.len() {
-        let _x = b.set(j, s[j]);
-    };
-    Ok(s.len())
-}
-
-handler Fixed for Env {
-    tail fn arg(_i: usize, _b: &mut [u8]) {
-        Err(2)
-    }
-    tail fn var(_name: &[u8], _b: &mut [u8]) {
-        Err(2)
-    }
-    tail fn var_at(i: usize, b: &mut [u8]) {
-        if i == 0 {
-            put(b, b"HOME=/home/ada")
-        } else if i == 1 {
-            put(b, b"=C:=C:\\work")
-        } else if i == 2 {
-            put(b, b"NOEQUALS")
-        } else if i == 3 {
-            put(b, b"EMPTY=")
-        } else if i == 4 {
-            let long = [b'x'; 305];
-            let _k = long.set(0, b'L') && long.set(1, b'=');
-            put(b, &long[..302])
-        } else if i == 5 {
-            put(b, b"RAW=\xff\xfe")
-        } else {
-            Err(2)
-        }
-    }
-    tail fn program(b: &mut [u8]) {
-        let long = [b't'; 300];
-        let _k = long.set(0, b'/') && long.set(1, b'b') && long.set(2, b'/');
-        put(b, &long)
-    }
-}
+use std::env::{GivenEnv, program, var, vars};
+use std::test::{assert_eq, assert_none, assert_some};
 
 fn main() -> usize with Alloc, Panic {
-    with Fixed;
+    let (l, t) = ([b'x'; 302], [b't'; 300]);
+    l[0] = b'L';
+    l[1] = b'=';
+    t[0] = b'/';
+    t[1] = b'b';
+    t[2] = b'/';
+    let entries: [&[u8]; 6] = [
+        b"HOME=/home/ada",
+        b"=C:=C:\\work",
+        b"NOEQUALS",
+        b"EMPTY=",
+        &l[..],
+        b"RAW=\xff\xfe",
+    ];
+    with GivenEnv(&t, &[], &entries);
+    // `var` finds by name what `vars` lists.
+    assert_eq(assert_some(var(b"=C:")).as_bytes(), b"C:\\work");
+    assert_eq(assert_some(var(b"L")).len(), 300);
+    assert_eq(assert_some(var(b"EMPTY")).len(), 0);
+    let absent: [&[u8]; 4] = [b"NOEQUALS", b"HOM", b"HOME=", b""];
+    for none in absent { assert_none(var(none)) };
     let vs = vars();
     assert_eq(vs.len(), 5);
     assert_eq(debug_str(vs[0].0.as_bytes()), debug_str(b"HOME"));
