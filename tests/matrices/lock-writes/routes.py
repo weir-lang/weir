@@ -47,7 +47,7 @@ fn om(o: &Option<Mutex<Tz>>) with Alloc, Lock { match o { Some(m) => wz(m), None
 fn pm(o: &Op2) with Alloc, Lock { om(&o.o) }
 fn mb(m: &mut Mutex<Tz>) with Alloc, Lock { wz(&*m) }
 fn ig<X>(x: &X) { }
-fn hv(m: Mutex<Tz>) with Alloc, Free, Lock { wz(&m) }
+fn hv(m: Mutex<Tz>) with Alloc, Lock { wz(&m) }
 fn ab(m: &Mutex<Tz>) with Alloc, Lock, Fail<Int> { m.with_lock(|t| { { W }; fail(1) }) }
 fn pick<X>(a: &X, b: &X) -> &{a, b} X { if true { a } else { b } }
 fn sam<X>(a: &X) -> &X { a }
@@ -147,7 +147,7 @@ ROUTES = {
     'alias': ('let m = mutex(Tz { z: &mut w, n: 0 });',
         'm.with_lock(|t| { let q = &mut *t.z; **q = Box::new(9) })'),
     'match': ('let m = mutex(Tz { z: &mut w, n: 0 });',
-        'm.with_lock(|t| { let Tz { z, n: _ } = t; **z = Box::new(9) })'),
+        'm.with_lock(|t| { let Tz { z, n: _ } = t; ***z = Box::new(9) })'),
     'ret': ('let m = mutex(Tz { z: &mut w, n: 0 });',
         'let _z = m.with_lock(|t| { { W }; return 3; })'),
     'reborrow': ('let m = mutex(Tz { z: &mut w, n: 0 });',
@@ -161,7 +161,8 @@ ROUTES = {
     'ign': ('let m = mutex(Tz { z: &mut w, n: 0 });',
         'm.with_lock(|t| { t.n = 3 })'),
 }
-DOES = {"write": "**t.z = Box::new(9)", "read": "let _k = ***t.z;", "beside": "t.n = 3"}
+# Each takes `Alloc`, which the functions around it declare.
+DOES = {"write": "**t.z = Box::new(9)", "read": "let _k = Box::new(***t.z);", "beside": "t.n = *Box::new(3)"}
 
 
 def used(main):
@@ -186,7 +187,8 @@ def programs():
         for does, code in DOES.items():
             for end, read in (("use", "*p"), ("over", "0")):
                 other = "let x2 = Box::new(1); let w2 = &mut x2; " if "w2" in make else ""
-                main = (f"fn main() -> Int with Alloc, Free, Lock {{ let x = Box::new(1); let w = &mut x; "
+                lock = "" if route == "ig" else ", Lock"
+                main = (f"fn main() -> Int with Alloc, Free{lock} {{ let x = Box::new(1); let w = &mut x; "
                         f"{other}{make} let p = &**w; {go}; {read} }}\n")
                 text = re.sub(r"\bW\b", lambda _: code, used(main) + main)
                 yield f"lock-writes-{route}-{does}-{end}.weir", text

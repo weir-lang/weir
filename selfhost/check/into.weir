@@ -35,17 +35,20 @@ struct Stock {
     known: Bool,
     all: Buf<TyId>,
     set: HashSet<TyId>,
+    // Those of which a type parameter leaves something open.
+    open: Buf<TyId>,
 }
 
 impl Stock {
     fn new() -> Stock with Alloc {
-        Stock { known: true, all: Buf::new(), set: HashSet::new() }
+        Stock { known: true, all: Buf::new(), set: HashSet::new(), open: Buf::new() }
     }
 
     fn adds(&mut self, cx: &mut Cx, t: TyId) with Alloc, Panic {
         let t = cx.types.bare(t);
         if !self.set.insert(t) { return };
-        self.all.push(t)
+        self.all.push(t);
+        if is_loose(cx, t) { self.open.push(t) }
     }
 }
 
@@ -169,11 +172,15 @@ fn led(cx: &mut Cx, t: TyId, written: Bool) -> Stock with Alloc, Panic {
 fn meets(cx: &Cx, there: &Stock, to: &Stock) -> Bool with Alloc, Panic {
     if !there.known || !to.known { return true };
     to.all.iter().any(|u| {
-        // One is there as it is, a view's elements aside.
+        // One that is known whole is there as it is, a view's elements aside.
+        let whole = !is_loose(cx, *u) && !(cx.ty(*u) is Ty::Slice(_) | Ty::Array(_, _));
         there.set.contains(u)
-            || cx.ty(*u) is Ty::Slice(_) | Ty::Array(_, _)
-                && there.all.iter().any(|v| same(cx, *u, *v, &[]))
+            || (if whole { &there.open } else { &there.all }).iter().any(|v| same(cx, *u, *v, &[]))
     })
+}
+
+fn is_loose(cx: &Cx, t: TyId) -> Bool with Panic {
+    is_open(cx.ty(t)) || cx.types.has_params(t)
 }
 
 // Whether a value of type `t` may have a handle in it, past no borrow.
@@ -196,6 +203,13 @@ pub fn holds_handle(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 
 // Whether a value of type `t` holds code that may be handed a value of a type it names.
 pub fn holds_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.code.get(t) { return b };
+    let b = has_code(cx, t);
+    cx.holds.code.insert(t, b);
+    b
+}
+
+fn has_code(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let met: HashSet<TyId> = HashSet::new();
     let left: Buf<TyId> = Buf::new();
     left.push(t);
@@ -550,6 +564,15 @@ pub fn reaches_written_shape(cx: &mut Cx, t: TyId, into: TyId, closed: &[ParamId
     let there = laid(cx, into, of, Past::Written);
     let b = points_there(cx, t, there, of);
     cx.holds.written_shapes.insert(asked, b);
+    b
+}
+
+// The same, of the shapes that such storage holds itself, not past the borrows that lie there.
+pub fn reaches_own_shape(cx: &mut Cx, t: TyId, into: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.own_shapes.get(&(t, into)) { return b };
+    let there = laid(cx, into, &[], Past::None);
+    let b = points_there(cx, t, there, &[]);
+    cx.holds.own_shapes.insert((t, into), b);
     b
 }
 

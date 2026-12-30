@@ -689,6 +689,8 @@ pub struct Trace {
     // The nodes of each guard's code, and the guards around the code, each with how many instances
     // are around it.
     guarded: Buf<(NodeId, NodeId)>,
+    // What `guard_uses` answered, by guard.
+    guard_used: Buf<(usize, Buf<LocalId>)>,
     // The nodes of `meets` that only callbacks may take the path to, with each and the line of its call.
     trials: Buf<(NodeId, LocalId, u32)>,
     guarding: Buf<(usize, usize)>,
@@ -820,6 +822,7 @@ impl Trace {
             went: None,
             locked: Buf::new(),
             guarded: Buf::new(),
+            guard_used: Buf::new(),
             trials: Buf::new(),
             guarding: Buf::new(),
             bodies: Buf::new(),
@@ -954,6 +957,11 @@ impl Trace {
         false
     }
 
+    // The type of each value.
+    pub fn val_types(&self) -> Buf<TyId> with Alloc {
+        self.vals.iter().map(|v| v.ty).collect()
+    }
+
     // Whether row `at` is in the code of a guard.
     pub fn in_guard(&self, at: usize) -> Bool {
         self.guarded.iter().any(|g| self.starts(g.0) <= at < self.starts(g.1))
@@ -1036,15 +1044,24 @@ impl Trace {
         out
     }
 
-    // The locals around it that the guard uses which the abort of row `r` runs, as it finds them.
-    pub fn guard_uses(&self, r: usize) -> Buf<LocalId> with Alloc, Panic {
-        let out: Buf<LocalId> = Buf::new();
+    // The locals around it that the guard uses which the abort of row `r` runs, as it finds them. The edges
+    // are all there by the first call.
+    pub fn guard_uses(&mut self, r: usize) -> Buf<LocalId> with Alloc, Panic {
         let guard: Option<usize> = None;
         for m in &self.meets {
             let n = self.nodes[m.node.0];
             if n.lo <= r && r < n.hi { guard = Some(m.guard) }
         };
-        let (lo, hi) = self.guarded[guard ?? return out];
+        let g = guard ?? return Buf::new();
+        if let Some(u) = self.guard_used.iter().find(|u| u.0 == g) { return u.1.clone() };
+        let ls = self.uses_of(g);
+        self.guard_used.push((g, ls.clone()));
+        ls
+    }
+
+    fn uses_of(&self, g: usize) -> Buf<LocalId> with Alloc, Panic {
+        let out: Buf<LocalId> = Buf::new();
+        let (lo, hi) = self.guarded[g];
         // What it declares or sets is its own from there, on every path to the row.
         let own: Buf<LocalId> = Buf::new();
         let (first, last) = (usize::from(lo.0), usize::from(hi.0).min(self.nodes.len()));
@@ -1858,6 +1875,9 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
     closes(cx);
     let ms = replace(&mut cx.here.trace.meets, Buf::new());
     let run: BitSet<usize> = BitSet::new();
+    // By node: of how many of the edges, from the first, none goes to it.
+    let cut: Buf<usize> = Buf::new();
+    cut.resize(cx.here.trace.nodes.len() + 1, 0);
     for m in &ms {
         let a = all.aborts_of(cx, cx.here.row, m.from, m.to);
         let runs = a.may_leave() || a.to.iter().any(|c| usize::from(c.0) < m.around);
@@ -1872,10 +1892,7 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
             // One that a callback may take is followed as far as the guard, to know whether it may.
             let to = m.to.min(all.next_act());
             let by = envelope::called(all, cx.here.row, m.from, to);
-            if by.is_empty() {
-                let first = m.first;
-                cx.here.trace.edges.retain(|e| e.1 != first)
-            };
+            if by.is_empty() { cut[usize::from(m.first.0)] = cx.here.trace.edges.len() };
             for &(l, line) in &by { cx.here.trace.trials.push((m.node, l, line)) }
         }
     };
@@ -1883,15 +1900,29 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
         let b = cx.here.trace.breaches[i];
         let a = all.aborts_of(cx, cx.here.row, b.from, b.to.min(all.next_act()));
         let runs = a.may_leave() || a.to.iter().any(|c| usize::from(c.0) < b.around);
-        if !runs { cx.here.trace.edges.retain(|e| e.1 != b.node) }
+        if !runs { cut[usize::from(b.node.0)] = cx.here.trace.edges.len() }
     };
+    let at = 0usize;
+    cx.here.trace.edges.retain(|e| {
+        at += 1;
+        cut[usize::from(e.1.0)] < at
+    });
     // Not from where the expression starts.
+    let (starts, aborts): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
+    let guards: Buf<(NodeId, NodeId)> = Buf::new();
     for g in &run {
-        let (lo, hi) = cx.here.trace.guarded[g];
-        let aborts = |n: NodeId| ms.iter().any(|m| m.node == n);
-        let within = |n: NodeId| lo.0 <= n.0 && n.0 < hi.0;
-        cx.here.trace.edges.retain(|e| e.1 != lo || within(e.0) || aborts(e.0))
+        let g = cx.here.trace.guarded[g];
+        starts.insert(g.0.0);
+        guards.push(g)
     };
+    for m in &ms {
+        aborts.insert(m.node.0);
+    };
+    cx.here.trace.edges.retain(|e| {
+        !starts.contains(e.1.0)
+            || aborts.contains(e.0.0)
+            || guards.iter().all(|g| e.1 != g.0 || g.0.0 <= e.0.0 < g.1.0)
+    });
     cx.here.trace.meets = ms;
     for i in 0..cx.here.trace.unwinds.len() {
         let u = cx.here.trace.unwinds[i];
