@@ -857,9 +857,10 @@ pub trait DoubleEndedIterator {
 }
 
 /// An iterator that knows how many items are left (Rust's `ExactSizeIterator`): what
-/// `enumerate().rev()` and [`rposition`] need to number items from the back.
+/// `enumerate().rev()` and [`rposition`] need to number items from the back, and
+/// [`collect_exact`] to reserve once.
 pub trait ExactSizeIterator {
-    /// The number of items left. O(1).
+    /// The number of items left, or `usize::MAX` where there are more. O(1).
     fn len(&self) -> usize;
 }
 
@@ -924,6 +925,12 @@ impl<I: Iterator<Item = &T>, T: Clone> Iterator for Cloned<I> {
     fn next(&mut self) -> Option<T> with I::E, Alloc {
         let x = self.inner.next()?;
         Some(x.clone())
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for Cloned<I> {
+    fn len(&self) -> usize {
+        self.inner.len()
     }
 }
 
@@ -1221,6 +1228,49 @@ pub fn try_collect<r, I: Iterator<Item = Result<T, E>>, T: drops {Alloc}, E>(
         match it.next() {
             Some(x) => out.push(x?),
             None => { return Ok(out) },
+        }
+    }
+}
+
+// What `collect_exact` takes at first, in bytes: a length read from input, `(0..n).iter()`, is
+// then no larger an allocation than this before the items that fill it have come.
+const FIRST_ROOM: usize = 1 << 20;
+
+// A free function for `rposition`'s reason. `collect` cannot ask for the length itself: a
+// provided method is one body for every iterator, and a required one would be each program's
+// to write.
+/// The items in order in a new buffer in region `r`, as [`Iterator::collect`]'s, its storage
+/// taken once: the iterator knows how many are left ([`ExactSizeIterator`]), where `collect`
+/// grows as they come, moving what it holds at each step. For the `iter()` of a slice, a `Buf`,
+/// a `Deque` or a range `a..b` of `Int`, `usize` or `u32`, and what `map`, `copied`, `cloned`,
+/// `inspect`, `enumerate`, `zip`, `take`, `skip`, `chain` and `rev` make of one; `filter` and its
+/// like know no length.
+///
+/// At most 1 MiB is reserved ahead of the items, and past that the buffer grows, so a length
+/// an input names allocates no more than its items come to.
+///
+/// ```weir
+/// use std::buf::{Buf};
+///
+/// fn main() -> usize with Alloc {
+///     let squares: Buf<Int> = (0..5).iter().map(|x| x *% x).collect_exact();
+///     squares.capacity()
+/// }
+///
+/// //> outcome: value 5
+/// //> trace:
+/// ```
+pub fn collect_exact<r, I: Iterator<Item = A> + ExactSizeIterator, A: drops {Alloc}>(
+    it: &mut I,
+) -> Buf<A> in r with I::E, Alloc in r {
+    let n = it.len();
+    let size = size_of::<A>();
+    let most = if size == 0 { n } else { FIRST_ROOM / size };
+    let out: Buf<A> in r = Buf::with_capacity(if n < most { n } else { most });
+    loop {
+        match it.next() {
+            Some(x) => out.push(x),
+            None => { return out },
         }
     }
 }
@@ -1555,6 +1605,13 @@ impl<I: ExactSizeIterator> ExactSizeIterator for Take<I> {
 impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {
     fn len(&self) -> usize {
         self.inner.len().saturating_sub(self.n)
+    }
+}
+
+impl<A: ExactSizeIterator, B: ExactSizeIterator> ExactSizeIterator for Chain<A, B> {
+    fn len(&self) -> usize {
+        let b = self.b.len();
+        if self.first { self.a.len() +| b } else { b }
     }
 }
 
@@ -2140,6 +2197,39 @@ impl<T: Step + copy> Iterator for RangeInclusiveIter<T> {
             if self.end.before(&x) { return None }
         };
         Some(x)
+    }
+}
+
+// Apart from `Step`, for the types ranges are mostly made over alone: every program reads this
+// module, and a method of `Step` would be eleven more bodies.
+/// Integer types whose ranges `a..b` know their length ([`ExactSizeIterator`]).
+pub trait Distance {
+    /// How many steps `end` is above `self`: 0 where it is not, `usize::MAX` where that is more.
+    fn distance(self, end: Self) -> usize;
+}
+
+impl Distance for Int {
+    fn distance(self, end: Int) -> usize {
+        if end <= self { return 0 };
+        usize::try_from(end.wrap::<u64>() -% self.wrap::<u64>()) ?? usize::MAX
+    }
+}
+
+impl Distance for usize {
+    fn distance(self, end: usize) -> usize {
+        end.saturating_sub(self)
+    }
+}
+
+impl Distance for u32 {
+    fn distance(self, end: u32) -> usize {
+        end.saturating_sub(self).wrap::<usize>()
+    }
+}
+
+impl<T: Distance + copy> ExactSizeIterator for RangeIter<T> {
+    fn len(&self) -> usize {
+        self.cur.distance(self.end)
     }
 }
 
