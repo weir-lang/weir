@@ -1,7 +1,11 @@
 // Decision 389 B2 (c). R-Sys × R-Par: two `par` branches of one handler run device ops in `sys_run`. The server's `accept` and `recv` and the client's `recv` block until the other branch's op enables them (the rt.c condvar, the interpreter's `DeviceWait`); the client is spawned after `listen`, so its `connect` finds the listener on every path. Under `--sequential-par` the branches' serialised threads hand the run token over where one blocks (decision 2540), so the program is in the deterministic differential too.
+// The address record (systems.md §27.2) of port `port` of `127.0.0.1`.
+fn at(port: u16) -> Array[8] u8 {
+    [4u8, 0u8, wrap<u16, u8>(port), wrap<u16, u8>(shr_proved(port, 8u16)), 127u8, 0u8, 0u8, 1u8]
+}
 effect Exec {
-    once op listen(port: u16, backlog: Int) -> Result<Fd, Int>;
-    once op connect(port: u16) -> Result<Fd, Int>;
+    once op listen(at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
+    once op connect(at: &Slice u8) -> Result<Fd, Int>;
     once op accept(l: &Fd) -> Result<Fd, Int>;
     linear op recv(fd: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
     linear op send(fd: &Fd, b: &Slice u8) -> Result<usize, Int>;
@@ -9,11 +13,11 @@ effect Exec {
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
 handler Par[sy: Sys, th: Threads](s: Slots[Unit, once]) for Exec shared strict cross {
-    tail listen(port: u16, backlog: Int) { sys_run[sy](op_listen(0x7f000001u32, port, backlog)) }
-    tail connect(port: u16) { sys_run[sy](op_connect(0x7f000001u32, port)) }
-    tail accept(l: &Fd) { sys_run[sy](op_accept(l)) }
-    tail recv(fd: &Fd, b: &mut Slice u8) { sys_run[sy](op_recv(fd, b)) }
-    tail send(fd: &Fd, b: &Slice u8) { sys_run[sy](op_send(fd, b)) }
+    tail listen(at: &Slice u8, backlog: Int) { sys_run[sy](op_listen(at, backlog, 0)) }
+    tail connect(at: &Slice u8) { sys_run[sy](op_connect(at, 9223372036854775807)) }
+    tail accept(l: &Fd) { sys_run[sy](op_accept(l, 9223372036854775807)) }
+    tail recv(fd: &Fd, b: &mut Slice u8) { sys_run[sy](op_recv(fd, b, 9223372036854775807)) }
+    tail send(fd: &Fd, b: &Slice u8) { sys_run[sy](op_send(fd, b, 9223372036854775807)) }
     tail close(fd: Fd) { sys_run[sy](op_close(fd)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
@@ -35,10 +39,12 @@ fn main[sy: Sys, th: Threads, al: Alloc]() -> Int {
     let got = atomic(0);
     with ex = Par[sy, th](slots[al]()) {
         ex.spawn(|| -> Unit {
-            match ex.listen(8080, 4) {
+            let a = at(8080u16);
+            match ex.listen(array_view(&a), 4) {
                 Ok(l) => {
                     ex.spawn(|| -> Unit {
-                        match ex.connect(8080) {
+                        let a = at(8080u16);
+                        match ex.connect(array_view(&a)) {
                             Ok(cl) => {
                                 let out = array_repeat(0u8, 1);
                                 let _ = byte_put(array_view_mut(&mut out), 0, 7u8);

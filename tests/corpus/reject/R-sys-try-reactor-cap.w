@@ -6,9 +6,9 @@ effect Net3 {
 }
 handler H[rx: Reactor](s: Slots[Unit, once]) for Net3 shared strict cross {
     once send(c: &Fd, b: &Slice u8) cont k {
-        match sys_try[rx](op_send(c, b)) {
+        match sys_try[rx](op_send(c, b, 9223372036854775807)) {
             Some(r) => resume k(r),
-            None => { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_send(c, b)) }
+            None => { let w = slot_new(self.s); slot_submit[rx](self.s, w, k, op_send(c, b, 9223372036854775807)) }
         }
     }
     finally { slot_drop(self.s) }

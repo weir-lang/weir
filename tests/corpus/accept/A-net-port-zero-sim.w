@@ -23,29 +23,29 @@ fn first_octet[sy: Sys](f: &Fd, peer: Int) -> Int {
     }
 }
 fn main[sy: Sys, p: Panic]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 0u16, 4)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x00\x00\x7f\x00\x00\x01", 4, 0)) {
         Ok(l1) => {
             check(port[p, sy](&l1, 0) == 32768, "first 32768");
-            match sys_run[sy](op_listen(0x7f000001u32, 0u16, 4)) {
+            match sys_run[sy](op_listen(b"\x04\x00\x00\x00\x7f\x00\x00\x01", 4, 0)) {
                 Ok(l2) => {
                     check(port[p, sy](&l2, 0) == 32769, "second 32769");
-                    match sys_run[sy](op_connect(0x7f000001u32, 32769u16)) {
+                    match sys_run[sy](op_connect(b"\x04\x00\x01\x80\x7f\x00\x00\x01", 9223372036854775807)) {
                         Ok(c) => {
                             check(port[p, sy](&c, 0) == 32770, "client end 32770");
-                            match sys_run[sy](op_accept(&l2)) {
+                            match sys_run[sy](op_accept(&l2, 9223372036854775807)) {
                                 Ok(s) => {
                                     check(both(port[p, sy](&s, 0) == 32769, port[p, sy](&s, 1) == 32770), "server end 32769 facing 32770");
-                                    let t = match sys_run[sy](op_listen(0x7f000001u32, 0u16, 4)) {
+                                    let t = match sys_run[sy](op_listen(b"\x04\x00\x00\x00\x7f\x00\x00\x01", 4, 0)) {
                                         Ok(l3) => { let q = port[p, sy](&l3, 0); sys_run[sy](op_close(l3)); q },
                                         Err(e) => 0 -% e
                                     };
                                     check(t == 32771, "third 32771 past the client's");
-                                    let z = match sys_run[sy](op_listen(0x7f000001u32, 0u16, 0)) {
+                                    let z = match sys_run[sy](op_listen(b"\x04\x00\x00\x00\x7f\x00\x00\x01", 0, 0)) {
                                         Ok(l4) => { sys_run[sy](op_close(l4)); 0 },
                                         Err(e) => e
                                     };
                                     check(z == 22, "backlog 0: EINVAL");
-                                    let a = match sys_run[sy](op_connect(0u32, 32769u16)) {
+                                    let a = match sys_run[sy](op_connect(b"\x04\x00\x01\x80\x00\x00\x00\x00", 9223372036854775807)) {
                                         Ok(c2) => { let ip = first_octet[sy](&c2, 1); sys_run[sy](op_close(c2)); ip },
                                         Err(e) => 0 -% e
                                     };

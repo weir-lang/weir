@@ -3932,7 +3932,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-io-write-at-zero-grows** ✅ a zero-length `write_at` changes nothing, even past the end: a read after a zero-length write at 3 finds an empty file (value 0)
 
-**R-sys-local-like-op-result** ❌ R-Linear: a local named like a device op hides it from no call (decision 3913), so `sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4))` runs the device op, and its `Result<Fd, Int>` holds a descriptor nothing closes (R-Sys before, when the local shadowed the op in the checker alone)
+**R-sys-local-like-op-result** ❌ R-Linear: a local named like a device op hides it from no call (decision 3913), so `sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0))` runs the device op, and its `Result<Fd, Int>` holds a descriptor nothing closes (R-Sys before, when the local shadowed the op in the checker alone)
 
 **R-sys-op-arity** ❌ W-Arity: `sys_run` takes its device op with every argument the op declares, so `op_close` with none is refused, and an unchecked run refuses it too
 
@@ -10779,7 +10779,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-io-listen-any-serves-loopback** ✅ A listener on `0.0.0.0:p` takes the connections to every address of the simulated host, `127.0.0.0/8`: a connect to `127.0.0.1:p`, to `127.0.0.2:p` and to `0.0.0.0:p` (the host itself, as on Linux) each queues on it, and it accepts all three
 
-**R-io-listen-port-int** ❌ W-Type: `op_listen`'s port is a `u16` and its address a `u32` (R-Device clause 9), so an `Int` port, which could name none, is no operand; unchecked, the device refuses the operands as ill-formed
+**R-io-listen-port-int** ❌ W-Type: `op_listen`'s address is a record of bytes (R-Device clause 9), so an `Int` port, which names no address, is no operand; unchecked, the device refuses the operands as ill-formed
 
 **A-io-listen-port-range** ✅ `op_listen` on port 0 binds the lowest free port from 32768, which `op_sockname` reads back, on a loopback address and on `0.0.0.0` (systems.md §27.7, superseding decision 560's `EINVAL`); a port past 65535 is no `u16`
 
@@ -11003,7 +11003,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-choice-operand** ❌ W-Type, W-Arity: `choice` takes one `Int`, the number of answers; a `Bool` count and a call with two counts are rejected
 
-**A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `u16`, `u32` or `usize` operand has that type, as for every other built-in's parameter
+**A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
 
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 

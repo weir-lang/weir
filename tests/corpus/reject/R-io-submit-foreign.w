@@ -5,11 +5,11 @@
 effect Net2 {
     tail op waker() -> Waker;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
-    once op socket(w: Waker, dom: u16, ty: Int) -> Result<Fd, Int>;
+    once op socket(w: Waker, at: &Slice u8, ty: Int) -> Result<Fd, Int>;
     once op nap(w: Waker, ns: Int) -> Unit;
 }
 handler Q[rx: Reactor](s: Slots[Unit, once], mut q: Queue[Result<Fd, Int>, once]) for Net2 shared strict cross {
-    once socket(w: Waker, dom: u16, ty: Int) cont k { push(self.q, k); slot_submit[rx](self.s, w, pop(self.q), op_listen(0x7f000001u32, dom, ty)) }
+    once socket(w: Waker, at: &Slice u8, ty: Int) cont k { push(self.q, k); slot_submit[rx](self.s, w, pop(self.q), op_listen(at, ty, 0)) }
     tail waker() { slot_new(self.s) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[rx](self.s, w, k, op_close(fd)) }
     once nap(w: Waker, ns: Int) cont k { slot_submit[rx](self.s, w, k, op_timeout(ns)) }
@@ -23,7 +23,7 @@ handler Q[rx: Reactor](s: Slots[Unit, once], mut q: Queue[Result<Fd, Int>, once]
 //~ ERROR R-Migrate @26
 fn main[rx: Reactor, al: Alloc]() -> Unit {
     with ex = Q[rx](slots[al](), queue()) {
-        match ex.socket(ex.waker(), 2, 1) {
+        match ex.socket(ex.waker(), b"\x04\x00\x02\x00\x7f\x00\x00\x01", 1) {
             Ok(l) => { ex.close(ex.waker(), l); () },
             Err(e) => ()
         }
