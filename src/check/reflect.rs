@@ -1344,6 +1344,9 @@ impl<'p> Checker<'p> {
             fin_moves: _,
             holds_frames,
             holds_aborts,
+            // It starts no task: its Δ_inst holds no `Alloc` for a table's frames whose token is
+            // portable, and an executor among them outlives what a clause binds.
+            beside_tasks: _,
             // Compared as `pins_args` is, through the signature's `op_migration`.
             aborts_args: _,
             fin: _,

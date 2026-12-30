@@ -63,6 +63,9 @@ pub enum Operand: forget copy {
     Reserved,
     // The callee has it as a shared borrow.
     Shared,
+    // It is the `&mut` that a local is, or that a `match` is on: the uses of that or of the binders say what
+    // they write (R-Footprint clause 12).
+    Named,
 }
 
 // A mistake reported: what ended, and the row that ended it (R-Loan clause 22).
@@ -629,6 +632,11 @@ impl Run {
             match r.act {
                 Resumes(_, v, _) => self.operands[v.0] = Operand::Reserved,
                 Locks(_, m) => self.locked.push(m),
+                Binds(l, v) if cx.ty(cx.local_of(l).ty) is Ty::Borrow(Mutability::Mut, _) => {
+                    self.names(v)
+                },
+                // What a `match` is on.
+                Over(v) => self.names(v),
                 Installs(_, vs) => for &v in rows(&t.lists, vs) {
                     // What an instance has of a holder's `&mut`s it takes as it is made.
                     if cx.ty(t.val(v).0) is Ty::Borrow(_, _) {
@@ -638,6 +646,10 @@ impl Run {
                 _ => (),
             }
         }
+    }
+
+    fn names(&mut self, v: ValId) with Panic {
+        if v != NONE && self.operands[v.0] is Operand::No { self.operands[v.0] = Operand::Named }
     }
 
     pub fn dep(&mut self, w: What) -> Dep with Alloc, Panic {
@@ -709,7 +721,7 @@ impl Run {
     }
 
     pub fn is_operand(&self, v: ValId) -> Bool with Panic {
-        !(self.operands[v.0] is Operand::No)
+        !(self.operands[v.0] is Operand::No | Operand::Named)
     }
 
     // Value `v` is over.
@@ -718,12 +730,40 @@ impl Run {
     }
 }
 
+// Whether each `&mut` that storage of type `t` leads to lies under a lock.
+fn is_all_locked(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let (left, met): (Buf<TyId>, Buf<TyId>) = (Buf::from_slice(&[t]), Buf::new());
+    while let Some(t) = left.pop() {
+        if met.contains(&t) { continue };
+        met.push(t);
+        if met.len() > MOST { return false };
+        match cx.ty(t) {
+            Ty::Mutex(_) => (),
+            _ if !cx.has_mut(t) => (),
+            Ty::Boxed(_, u)
+            | Ty::Array(_, u)
+            | Ty::Rc(_, _, u)
+            | Ty::Borrow(Mutability::Shared, u) => left.push(u),
+            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
+            _ => return false,
+        }
+    };
+    true
+}
+
 fn is_shared(cx: &Cx, ps: &[Param], i: usize) -> Bool with Panic {
     i < ps.len && cx.ty(ps[i].ty) is Ty::Borrow(Mutability::Shared, _)
 }
 
 // What the unit received holds stand-ins for storage around it (R-Loan clauses 9 and 11).
 fn enters(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
+    for l in 0..cx.locals.len() {
+        let l = LocalId(origin::number(l));
+        let t = cx.local_of(l).ty;
+        if cx.has_mut(t) && is_all_locked(cx, t) {
+            r.u.locked.insert(r.dep(slot(l)));
+        }
+    };
     for i in 0..cx.here.trace.params.len() {
         let l = cx.here.trace.params[i];
         let t = cx.local_of(l).ty;
@@ -1467,7 +1507,9 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
         return
     };
     // One for no call may be written through by whoever has it (R-Footprint clause 2).
-    if excl && !reserved { r.u.hands(cx, &s, u) };
+    let named = operand is Operand::Named;
+    if excl && !reserved && !named { r.u.hands(cx, &s, u) };
+    let u = if excl && named && is_lent_payload(r, &s) { UNIT } else { u };
     // One that serves the allocator's region takes the loan it has of the place again.
     let was = r.u.captured.clone();
     for d in &served::retaken(cx, r, v) {
@@ -1582,6 +1624,12 @@ fn reads(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, e: End) with Alloc, Panic
     r.u.holds(to, d)
 }
 
+// Whether `s` is in the payload of a mutex: a name for that writes nothing behind it, and what is written under
+// the lock by that name ends the loans there where it is.
+fn is_lent_payload(r: &Run, s: &Spot) -> Bool with Panic {
+    s.base.iter().any(|d| r.u.web.what(d) is What::Payload(_))
+}
+
 // `l`, a binder of a `match` on what `v` lends, borrows the payload `at` there alone.
 fn pays(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, at: At, e: End) with Checking {
     let of = r.live(v);
@@ -1604,6 +1652,7 @@ fn pays(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, at: At, e: End) with Che
             hs.push(*h)
         }
     };
+    let u = if excl && is_lent_payload(r, &s) { UNIT } else { u };
     let p = r.u.takes(cx, Site { row: e.row, nth: 0 }, &s, u, excl, false, e);
     r.u.put(to, hs);
     r.u.holds(to, p);
@@ -1731,6 +1780,16 @@ fn stores(cx: &mut Cx, r: &mut Run, p: Place, v: ValId, covers: Covers, e: End) 
         // No loan is of what a handle leads to, but what holds that is used, and has what is put there.
         if p.root != SELF {
             used(cx, r, Who::Local(p.root), &r.u.of(root), at);
+            // Under a lock one through an `&mut` there, which no type lets, ends what freezes where that leads.
+            let steps = rows(&cx.here.trace.steps, p.steps);
+            let past = steps.iter().position(|s| *s is Step::Handle(_));
+            let had = r.u.live(root);
+            if had.iter().any(|d| r.u.web.what(d) is What::Payload(_))
+                && past.is_some_and(|k| steps[k..].iter().any(|s| *s is Step::Star))
+            {
+                let by = r.u.exclusive(&r.u.reach(&had));
+                r.u.writes(cx, &by, &BitSet::new(), &BitSet::new(), e)
+            };
             let hs = r.of(v);
             let hs = kept(cx, r, cx.here.trace.val(v).0, &hs);
             r.u.add(root, &hs);

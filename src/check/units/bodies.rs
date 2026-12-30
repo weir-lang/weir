@@ -29,6 +29,7 @@ impl<'p> Checker<'p> {
         self.frame_holds = None;
         self.abort_holds = None;
         self.cb_abort_holds = None;
+        self.beside_tasks.clear();
         self.scope = UnitScope::default();
         self.reflect = reflect::ReflectScope::default();
         self.loop_frames.clear();
@@ -235,24 +236,7 @@ impl<'p> Checker<'p> {
                 let Some(&Binding::Local(local)) = ctx.lookup(&p.name) else {
                     return None;
                 };
-                let entry = flow.origins(local);
-                let referents = match ctx.locals[local].ty() {
-                    Ty::Borrow(Mutability::Mut, ..) => Some(entry.clone()),
-                    // Written through the payload's `&mut`s alone, under the lock.
-                    t @ Ty::Borrow(Mutability::Shared, ..) if self.locks_mut(t) => {
-                        let holders = self.lock_holders(&ctx, &flow, entry);
-                        Some(entry | &self.behind_mut(&ctx, &flow, &holders))
-                    }
-                    _ => None,
-                };
-                referents.map(|referents| ParamFoot {
-                    index,
-                    local,
-                    referents,
-                    written: self.mut_reach(&ctx, &flow, flow.origins(local).clone(), Grain::Nodes),
-                    foot: Footprint::NONE.clone(),
-                    moves: false,
-                })
+                self.param_foot(&ctx, &flow, (index, local))
             })
             .collect();
         // Only a body with `&mut` parameters has footprints to name a slot in.
@@ -367,7 +351,7 @@ impl<'p> Checker<'p> {
         let nodes = || (param_ids.iter().zip(&received)).enumerate();
         // A value of one of these is stored in by code this body hands it to, which it does not
         // see (`unseen_store`).
-        let elsewhere = crate::check::facts::seen_tparams(&self.idx, &f);
+        let elsewhere = crate::check::facts::met_tparams(&self.idx, &f).seen;
         for (id, reached) in left.reached {
             let reached: BTreeSet<usize> = reached.into_iter().flatten().collect();
             let at = nodes().find(|(_, (x, _))| **x == id).map(|(i, _)| i);
@@ -579,6 +563,12 @@ impl<'p> Checker<'p> {
             holds_aborts: (self.abort_holds.take().into_iter().flatten())
                 .filter_map(|(u, why)| Some((index(&u)?, param_fact(&why, &cap_uids))))
                 .collect(),
+            beside_tasks: export_beside(
+                std::mem::take(&mut self.beside_tasks),
+                index,
+                exported,
+                f.params,
+            ),
             loans,
             bounds: bounds.to_vec(),
             why: Vec::new(),
@@ -1038,6 +1028,16 @@ impl<'p> Checker<'p> {
             pauses: pause_ops(&eff, &cap_uids, bounds),
             sched: param_fact(&eff.sched_why(), &cap_uids),
             holds_loans: param_holds(&eff, &cap_uids),
+            // The destruction reads the storage named here as all its value's glue writes.
+            beside_tasks: export_beside(
+                std::mem::take(&mut self.beside_tasks),
+                |u| cap_uids.iter().position(|c| c == u),
+                |s| match s {
+                    Storage::Region(r) if r != HOME => None,
+                    s => Some(s.clone()),
+                },
+                &[],
+            ),
             loans,
             kept,
             // The type parameters the glue destroys, which each instance checks against the

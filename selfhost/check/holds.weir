@@ -395,9 +395,21 @@ pub fn borrowed(cx: &mut Cx, t: TyId) -> Option<List<TyId>> with Alloc, Panic {
     l
 }
 
-// Whether two types may be one, their regions aside: a type parameter may stand for any.
+// Whether a place of one type may be one of the other, their regions aside: a type parameter may stand for
+// any, a vector is over any elements, a view's elements are an array's, and an atomic cell has its integer.
 pub fn may_be(cx: &mut Cx, a: TyId, b: TyId) -> Bool with Alloc, Panic {
     if a == b { return true };
+    match (cx.ty(a), cx.ty(b)) {
+        (Ty::Simd(_, _) | Ty::Mask(_, _), _) | (_, Ty::Simd(_, _) | Ty::Mask(_, _)) => return true,
+        (Ty::Slice(u), Ty::Array(_, v)) | (Ty::Array(_, u), Ty::Slice(v)) => return may_be(
+            cx,
+            u,
+            v,
+        ),
+        (Ty::Atomic(u), _) => if may_be(cx, u, b) { return true },
+        (_, Ty::Atomic(v)) => if may_be(cx, a, v) { return true },
+        _ => (),
+    };
     if cx.ty(a) is Ty::Param(_) | Ty::Answer | Ty::Error { return true };
     if cx.ty(b) is Ty::Param(_) | Ty::Answer | Ty::Error { return true };
     if !cx.types.has_params(a) && !cx.types.has_params(b) { return alike(&mut cx.types, a, b) };

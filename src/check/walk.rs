@@ -625,34 +625,6 @@ pub(super) fn free_writes<'a>(
     f.writes
 }
 
-/// Whether block `b` (`binders` in scope over it) names the outer local `x` only as the base of
-/// a place it reads or lends shared: never whole, never written or lent `&mut` below. A binder of
-/// its own of that name counts as `x`.
-pub(super) fn reads_through<'a>(
-    binders: impl IntoIterator<Item = &'a str>,
-    b: &'a Block,
-    x: &str,
-) -> bool {
-    let (mut based, mut named) = (0usize, 0usize);
-    let mut at = HashSet::new();
-    walk_block(b, &mut |e| {
-        match &e.kind {
-            ExprKind::Var(n) => named += usize::from(n == x),
-            ExprKind::Field(i, _) | ExprKind::Deref(i, _) => {
-                based += usize::from(matches!(&i.kind, ExprKind::Var(n) if n == x));
-            }
-            // A `move(…)` list, a guard: any other mention is a whole one.
-            _ => {}
-        }
-        if !matches!(e.kind, ExprKind::Var(_)) {
-            at.clear();
-            names_at(e, &mut at);
-            named += usize::from(at.contains(x));
-        }
-    });
-    based == named && !(free_writes(binders, b).into_iter()).any(|p| place_root(p) == Some(x))
-}
-
 /// `free_writes` of expression `e` (`free_names_of`).
 pub(super) fn free_writes_of(e: &Expr) -> Vec<&Expr> {
     let mut f = Free::new(None);

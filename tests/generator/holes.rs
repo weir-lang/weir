@@ -464,6 +464,9 @@ holes! { |o, d|
     callee_tells 30 [Loan, Store] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
+    lent_past_name 30 [Loan] (o);
+    hidden_lock 30 [Loan] (o);
+    fact_past_answer 30 [EntryFact] (o);
     value_comes_out 30 [Loan] (o);
     glue_refill_loop 30 [ExplicitDrop] (o);
     answer_lent 30 [Loan] (o);
@@ -492,6 +495,7 @@ holes! { |o, d|
     generic_hand_back 30 [Loan] (o);
     glue_write_beside 40 [Spawn] (o);
     with_beside_ref_write 30 [Spawn, Escape] (o);
+    task_enters_view 30 [Spawn] (o);
     variant_view_loan 30 [Loan] (o);
     generic_owner_bounded 30 [BoundSupply] (o);
     supplied_narrower_param 30 [BoundSupply] (o);
@@ -2677,6 +2681,132 @@ impl<S: Source> Gen<S> {
         };
         self.items.push(format!(
             "fn {name}[al: Alloc, th: Threads]() -> Int {{ let a = arena[al](); let r = alloc_ref(a, {n} {{ v: 1 }}); let r2 = r; with ex = TExec[th](slots[al]()) {{ ex.yield_now(); with s = {far}[ex]({arg}) {{ s.go(); {during} () }} }}; {after} r.v }}"
+        ));
+        let call = Val::int(format!("{name}[{al}, {th}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// A callee hands a task that enters a capability it received, whose instance views a node,
+    /// and writes a node of its argument's region beside the task: itself, by a callee or by the
+    /// glue of a value it ends. The neighbours write before the task's executor or after it, or
+    /// view a node of another arena. The code that enters it may be a closure handed to one more
+    /// callee, which runs it in its task or gives it the executor to leave a task with, and a node
+    /// of another type of the region may be written beside (R-Spawn clause 28,
+    /// R-spawn-callee-writes-what-instance-reads, R-spawn-callback-enters-beside-callee-write,
+    /// R-spawn-callback-leaves-task-entering, data-race; decisions 17080, 17100).
+    fn task_enters_view(&mut self, out: &mut Vec<String>) {
+        let (Some(al), Some(th)) = (self.cap(CapK::Alloc), self.root_cap(CapK::Threads)) else {
+            return;
+        };
+        self.need("TExec");
+        let (n, peek, see) = (self.fresh("Vn"), self.fresh("Peek"), self.fresh("See"));
+        let (callee, name) = (self.fresh("beside"), self.fresh("enters_view"));
+        self.items
+            .push(format!("struct {n}: forget copy {{ v: Int }}"));
+        self.items
+            .push(format!("effect {peek} {{ tail op peek() -> Int; }}"));
+        self.items.push(format!(
+            "handler {see}(v: &{n}) for {peek} shared {{ tail peek() {{ (*self.v).v }} }}"
+        ));
+        let read = match self.rng.below(3) {
+            0 => "f.peek()".to_string(),
+            1 => {
+                let look = self.fresh("look");
+                self.items
+                    .push(format!("fn {look}[f: {peek}]() -> Int {{ f.peek() }}"));
+                format!("{look}[f]()")
+            }
+            _ => {
+                let via = self.fresh("Via");
+                self.items.push(format!(
+                    "handler {via}[f: {peek}]() for {peek} shared {{ tail peek() {{ f.peek() }} }}"
+                ));
+                format!("with g = {via}[f]() {{ g.peek() }}")
+            }
+        };
+        let write = match self.rng.below(3) {
+            0 => "y.v = 5;".to_string(),
+            1 => {
+                let put = self.fresh("put");
+                self.items.push(format!(
+                    "fn {put}<q: region>(y: Ref[q] {n}) -> Unit {{ y.v = 5 }}"
+                ));
+                format!("{put}(y);")
+            }
+            _ => {
+                let ends = self.fresh("Ends");
+                self.items.push(format!(
+                    "struct {ends}: destruct {{ r: Ref[home] {n} }} drop {{ let r = self.r; r.v = 5 }}"
+                ));
+                format!("let d = {ends} {{ r: y }}; destroy d;")
+            }
+        };
+        let (before, during, after) = match self.rng.below(5) {
+            0 => (write.as_str(), "", ""),
+            1 => ("", "", write.as_str()),
+            _ => ("", write.as_str(), ""),
+        };
+        let (op, oa, during) = if self.chance(0.4) {
+            let other = self.fresh("Vo");
+            (self.items).push(format!("struct {other}: forget copy {{ o: Bool }}"));
+            (
+                format!(", o: Ref[q] {other}"),
+                (
+                    format!("let o = alloc_ref(a, {other} {{ o: false }});"),
+                    ", o",
+                ),
+                format!("o.o = true; {during}"),
+            )
+        } else {
+            (String::new(), (String::new(), ""), during.to_string())
+        };
+        let enters =
+            format!("let x = {read}; if x == 5 {{ event(\"v5\") }} else {{ event(\"v1\") }}");
+        let sig = format!("y: Ref[q] {n}{op}");
+        let body = |spawn: &str| {
+            format!(
+                "{{ {before} with ex = TExec[th](slots[al]()) {{ ex.yield_now(); {spawn}; {during} () }}; {after} () }}"
+            )
+        };
+        let given = match self.rng.below(4) {
+            0 => Some((
+                "fn() -> Unit portable",
+                "ex.spawn(|| -> Unit { cb() })",
+                format!("|| -> Unit {{ {enters} }}"),
+            )),
+            1 => Some((
+                "fn[t: Tasks inside(captures)]() -> Unit portable",
+                "cb[ex]()",
+                format!(
+                    "fn[t: Tasks inside(captures)] || -> Unit {{ t.spawn(|| -> Unit {{ {enters} }}) }}"
+                ),
+            )),
+            _ => None,
+        };
+        let entering = match given {
+            Some((ty, spawn, closure)) => {
+                let runs = self.fresh("runs");
+                let body = body(spawn);
+                self.items.push(format!(
+                    "fn {runs}<q: region>[al: Alloc, th: Threads]({sig}, cb: {ty}) -> Unit {body}"
+                ));
+                format!(
+                    "fn {callee}<q: region>[f: {peek}, al: Alloc, th: Threads]({sig}) -> Unit {{ {runs}[al, th](y{}, {closure}) }}",
+                    oa.1
+                )
+            }
+            None => {
+                let body = body(&format!("ex.spawn(|| -> Unit {{ {enters} }})"));
+                format!(
+                    "fn {callee}<q: region>[f: {peek}, al: Alloc, th: Threads]({sig}) -> Unit {body}"
+                )
+            }
+        };
+        self.items.push(entering);
+        let seen = if self.chance(0.7) { "y" } else { "z" };
+        self.items.push(format!(
+            "fn {name}[al: Alloc, th: Threads]() -> Int {{ let a = arena[al](); let b = arena[al](); let y = alloc_ref(a, {n} {{ v: 1 }}); let z = alloc_ref(b, {n} {{ v: 1 }}); {} with s = {see}(&*{seen}) {{ {callee}[s, al, th](y{}) }}; y.v }}",
+            oa.0, oa.1
         ));
         let call = Val::int(format!("{name}[{al}, {th}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
@@ -17758,6 +17888,233 @@ impl<S: Source> Gen<S> {
             "fn {name}[l: Lock, al: Alloc]() -> Int {{ let n = 1; let c = 3; let r = &c; {{ {go} }}; n = 22; *r }}"
         ));
         let call = Val::int(format!("{name}[{lk}, {al}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17072 (R-Footprint clause 12): a function lends the place that holds its `&mut`
+    /// (the parameter, a name for it, an `&mut` read out of it, a name for that place lent once
+    /// more) to one that writes through it, past a shared borrow its caller keeps: R-Loan;
+    /// unchecked, frozen-referent. The twin, one draw in three, lends it to one that reads:
+    /// accepted, quiet.
+    fn lent_past_name(&mut self, out: &mut Vec<String>) {
+        let [s, w, f, name] = ["LpS", "lp_w", "lp_f", "lent_past_name"].map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let whole = self.rng.below(2) == 0;
+        self.items
+            .push(format!("struct {s}: forget {{ r: &mut Int, n: Int }}"));
+        let (ty, at) = match whole {
+            true => (format!("&mut {s}"), "*(**m).r"),
+            false => ("&mut Int".to_string(), "**m"),
+        };
+        let does = match twin {
+            true => format!("let k = {at}; ()"),
+            false => format!("{at} = 22"),
+        };
+        self.items
+            .push(format!("fn {w}(m: &mut {ty}) -> Unit {{ {does} }}"));
+        let (first, held) = match (whole, self.rng.below(2)) {
+            (true, 0) => ("", "x"),
+            (true, _) => ("let q = x; ", "q"),
+            (false, 0) => ("let q = (*x).r; ", "q"),
+            (false, _) => ("let q = &mut *(*x).r; ", "q"),
+        };
+        let lend = match self.rng.below(3) {
+            0 => format!("{w}(&mut {held})"),
+            1 => format!("let m = &mut {held}; {w}(&mut *m)"),
+            _ => format!("let g = || -> Unit {{ {w}(&mut {held}) }}; g()"),
+        };
+        self.items
+            .push(format!("fn {f}(x: &mut {s}) -> Unit {{ {first}{lend} }}"));
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let c = 3; let b = {s} {{ r: &mut c, n: 0 }}; let p = &*b.r; {f}(&mut b); *p }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17073 (R-Footprint clause 13): a generic function lends a value of its type
+    /// parameter, shared, to a trait's op, an op, a callback or code an op answers (decision 17075),
+    /// which knows the type and locks the mutex it hides, past a shared borrow the caller keeps of what the payload's `&mut` points
+    /// to: straight, in a closure, through a name, or handed on: R-Loan; unchecked,
+    /// frozen-referent. The twin, one draw in three, has a mutex of an `Int`: accepted, quiet.
+    fn hidden_lock(&mut self, out: &mut Vec<String>) {
+        let (Some(lk), Some(al)) = (self.root_cap(CapK::Lock), self.root_cap(CapK::Alloc)) else {
+            return;
+        };
+        let [s, v, e, h, k, i, f, g, name] = [
+            "HlS",
+            "HlV",
+            "HlE",
+            "HlH",
+            "HlK",
+            "HlI",
+            "hl_f",
+            "hl_g",
+            "hidden_lock",
+        ]
+        .map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let (pay, does) = match twin {
+            true => ("Int".to_string(), "*t = 22"),
+            false => (format!("&mut {s}"), "*(**t).w = 22"),
+        };
+        let locks = format!("l.with_lock((*v).m, |t: &mut {pay}| -> Unit {{ {does} }})");
+        self.items
+            .push(format!("struct {s}: forget {{ w: &mut Int, n: Int }}"));
+        self.items
+            .push(format!("struct {v}: forget {{ m: &Mutex[{pay}], k: Int }}"));
+        // How the function has code that knows the type: its parameters, what it does with `x`,
+        // what it is given.
+        let (tps, caps, more, does, given) = match self.rng.below(4) {
+            0 => {
+                self.items
+                    .push(format!("effect {e}<T> {{ tail op go(v: &T) -> Unit; }}"));
+                self.items.push(format!(
+                    "handler {h}[l: Lock]() for {e}<{v}> {{ tail go(v: &{v}) {{ {locks} }} }}"
+                ));
+                ("<T>", format!("[o: {e}<T>]"), "", "o.go(&*x)", "[o]")
+            }
+            1 => {
+                self.items.push(format!(
+                    "effect {e}<T> {{ tail op go(v: &T) -> Unit row {{Lock}}; }}"
+                ));
+                self.items.push(format!(
+                    "handler {h}[l: Lock]() for {e}<{v}> {{ tail go(v: &{v}) {{ {locks} }} }}"
+                ));
+                self.items.push(format!("canon {e}<{v}> = {h};"));
+                let does = "with o = canon E<T>[l] { o.go(&*x) }";
+                ("<T: canon(E)>", "[l: Lock]".to_string(), "", does, "[l]")
+            }
+            2 => ("<T>", String::new(), ", c: fn(&T) -> Unit", "c(&*x)", ""),
+            // An op that answers the code, in a value its trait names by a parameter of its own.
+            _ => {
+                self.items.push(format!(
+                    "struct {k}<X>: destruct {{ f: Box[home] dyn fn[l: Lock](&X) -> Unit, n: Int }}"
+                ));
+                self.items
+                    .push(format!("struct {i}: forget copy {{ n: Int }}"));
+                self.items.push(format!(
+                    "effect {e}<S_, O> {{ fallible op go(i: &S_) -> O row {{Alloc}}; }}"
+                ));
+                self.items.push(format!(
+                    "handler {h}[al: Alloc]() for {e}<{i}, {k}<{v}>[_]> {{ fallible go(i: &{i}) {{ {k}<{v}> {{ f: dyn[al] fn[l: Lock] |v: &{v}| -> Unit {{ {locks} }}, n: 0 }} }} }}"
+                ));
+                self.items
+                    .push(format!("canon {e}<{i}, {k}<{v}>[_]> = {h};"));
+                (
+                    "<T, I: canon(E<K<T>[_]>)>",
+                    "[l: Lock, al: Alloc]".to_string(),
+                    ", i: &I",
+                    "let a = with o = canon E<I, K<T>[_]>[al] { o.go(i) }; let c = &a.f; c[l](&*x); destroy[al] a",
+                    "[l, al]",
+                )
+            }
+        };
+        let (tps, does) = (
+            tps.replace("canon(E", &format!("canon({e}"))
+                .replace("K<T>", &format!("{k}<T>")),
+            does.replace("canon E<", &format!("canon {e}<"))
+                .replace("K<T>", &format!("{k}<T>")),
+        );
+        let answers = given == "[l, al]";
+        let (arg, targs) = match (more.is_empty(), answers) {
+            (true, _) => ("", "<T>"),
+            (_, true) => (", i", "<T, I>"),
+            _ => (", c", "<T>"),
+        };
+        let body = match self.rng.below(3) {
+            0 => does,
+            1 => format!("let q = x; {}", does.replace("&*x", "&*q")),
+            _ => format!("let q = || -> Unit {{ {does} }}; q()"),
+        };
+        self.items.push(format!(
+            "fn {f}{tps}{caps}(x: &mut T{more}) -> Unit {{ {body} }}"
+        ));
+        let to = match self.rng.below(2) {
+            0 => f,
+            _ => {
+                self.items.push(format!(
+                    "fn {g}{tps}{caps}(x: &mut T{more}) -> Unit {{ {f}{targs}{given}(x{arg}) }}"
+                ));
+                g
+            }
+        };
+        let call = match more.is_empty() {
+            _ if answers => format!("let i = {i} {{ n: 0 }}; {to}<{v}, {i}>{given}(&mut a, &i)"),
+            true => format!("{to}<{v}>{given}(&mut a)"),
+            false => format!("{to}<{v}>(&mut a, |v: &{v}| -> Unit {{ {locks} }})"),
+        };
+        let call = match given {
+            "[o]" => format!("with o = {h}[l]() {{ {call} }}"),
+            _ => call,
+        };
+        let held = if twin { "5" } else { "&mut b" };
+        self.items.push(format!(
+            "fn {name}[l: Lock, al: Alloc]() -> Int {{ let c = 3; let b = {s} {{ w: &mut c, n: 0 }}; let m = mutex<{pay}>({held}); let a = {v} {{ m: &m, k: 0 }}; let p = &*b.w; {call}; let r = *p; destroy m; r }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}, {al}]()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17077 (R-OverflowFact clause 10): a function hands its `&mut` to a trait's op and
+    /// gives back what that answers, typed by a type parameter, which is the `&mut` itself: straight,
+    /// through a second function, or in an `Option`. A write through it changes what a fact tested
+    /// after the call says: R-EntryFact; unchecked, fact. The twin, one draw in three, answers the
+    /// `Int`, and the fact holds: accepted, quiet.
+    fn fact_past_answer(&mut self, out: &mut Vec<String>) {
+        let [need, i, e, h, f, g, name] = [
+            "fa_need",
+            "FaI",
+            "FaE",
+            "FaH",
+            "fa_f",
+            "fa_g",
+            "fact_past_answer",
+        ]
+        .map(|n| self.fresh(n));
+        let twin = self.rng.below(3) == 0;
+        let (ret, answers, after) = match twin {
+            true => ("Int", "*x", format!("{need}(b) +% c")),
+            false => ("&mut Int", "x", format!("*c = 5; {need}(b)")),
+        };
+        self.items
+            .push(format!("fn {need}(n: Int) -> Int requires n < 4 {{ n }}"));
+        self.items
+            .push(format!("struct {i}: forget copy {{ n: Int }}"));
+        self.items.push(format!(
+            "effect {e}<S_, A, R> {{ tail op go(i: &mut S_, x: A) -> R; }}"
+        ));
+        self.items.push(format!(
+            "handler {h} for {e}<{i}, &mut Int, {ret}> shared {{ tail go(i: &mut {i}, x: &mut Int) {{ {answers} }} }}"
+        ));
+        self.items
+            .push(format!("canon {e}<{i}, &mut Int, {ret}> = {h};"));
+        let tps = format!("<T, R, I: canon({e}<&mut T, R>)>");
+        let run =
+            format!("let r = with o = canon {e}<I, &mut T, R> {{ o.go(&mut i, t) }}; destroy i;");
+        let args = format!("<Int, {ret}, {i}>(&mut b, i)");
+        let shape = self.rng.below(3);
+        let (to, made) = match shape {
+            2 => ("Option<R>", "Some<R>(r)"),
+            _ => ("R", "r"),
+        };
+        self.items.push(format!(
+            "fn {f}{tps}(t: &mut T, i: I) -> {to} {{ {run} {made} }}"
+        ));
+        let call = match shape {
+            0 => format!("{f}{args}"),
+            1 => {
+                self.items.push(format!(
+                    "fn {g}{tps}(t: &mut T, i: I) -> R {{ {f}<T, R, I>(t, i) }}"
+                ));
+                format!("{g}{args}")
+            }
+            _ => format!("match {f}{args} {{ Some(q) => q, None => return 0 }}"),
+        };
+        self.items.push(format!(
+            "fn {name}() -> Int {{ let b = 2; let i = {i} {{ n: 0 }}; let c = {call}; if b < 4 {{ {after} }} else {{ 0 }} }}"
+        ));
+        let call = Val::int(format!("{name}()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

@@ -30,7 +30,11 @@ pub(in crate::check) enum Query {
     HoldsVariant,
     WritesVariant,
     MayWrite,
+    MayWriteHeld,
+    MayWriteFrozen,
+    MayWriteUntold,
     HoldsParam,
+    BorrowsBeside,
     HoldsElements,
     DropRow,
     Opaque,
@@ -1955,7 +1959,7 @@ impl<'p> Index<'p> {
     }
     /// Whether a value of `ty` holds code typed at its own type: a callback, a `dyn` box or a
     /// continuation, through fields, payloads and pointers. A callee handed one may hand it
-    /// a value of its type parameters, which that code sees at the instantiation (`seen_tparams`).
+    /// a value of its type parameters, which that code sees at the instantiation (`met_tparams`).
     pub(in crate::check) fn holds_code(&self, ty: &Ty) -> bool {
         self.asked_bool(Query::HoldsCode, ty, TParams::NONE, Self::holds_code_in)
     }
@@ -2012,6 +2016,81 @@ impl<'p> Index<'p> {
             || self.asked_bool(Query::Cell, ty, TParams::NONE, |s, t, tps, seen| {
                 s.unplain_walk(Query::Cell, t, tps, seen)
             })
+    }
+    /// Whether some storage a value of type `t` is or reaches holds two borrows side by side, so
+    /// that code may store in one part of the value a borrow another part brings (R-Store clause
+    /// 18). Where each holds at most one (`&mut S`, `S { r: &mut Int }`), what a part may take is
+    /// what it holds already. A part no type shows counts as two; a collection's elements as one
+    /// (`&mut [&Int]`), being one storage, but where each leads to storage of its own that holds a
+    /// borrow (`&mut [&mut &Int]`); a region owner's as none (clause 3).
+    ///
+    /// The type alone answers, so it is kept (`asked`): a type parameter reached is a part no type
+    /// shows, whatever its bound, and one an `owned` bound would excuse is reached next.
+    pub(in crate::check) fn borrows_beside(&self, t: &Ty) -> bool {
+        self.asked_bool(Query::BorrowsBeside, t, TParams::NONE, |s, t, _, _| {
+            s.borrows_beside_walk(t)
+        })
+    }
+    /// `borrows_beside`'s walk.
+    fn borrows_beside_walk(&self, t: &Ty) -> bool {
+        let mut seen: FxSet<Ty> = FxSet::default();
+        let mut levels = vec![t.clone()];
+        while let Some(level) = levels.pop() {
+            if !seen.insert(self.once(&level)) {
+                continue;
+            }
+            let mut borrows = 0;
+            let mut inside: FxSet<Ty> = FxSet::default();
+            // Each type held by value, with whether it is one of a collection's elements.
+            let mut work = vec![(level, false)];
+            while let Some((t, many)) = work.pop() {
+                match &t {
+                    Ty::Borrow(_, i, _) | Ty::Rc(_, _, i) | Ty::RRef(_, i) | Ty::Gen(_, i)
+                        if many && self.carries_borrow(i) =>
+                    {
+                        return true;
+                    }
+                    Ty::Borrow(_, i, _) => {
+                        borrows += 1;
+                        levels.push((**i).clone());
+                    }
+                    Ty::Ptr(_, i) | Ty::Array(_, i) | Ty::Slice(i) => {
+                        work.push(((**i).clone(), true))
+                    }
+                    Ty::Boxed(_, i)
+                    | Ty::Mutex(i)
+                    | Ty::Atomic(i)
+                    | Ty::Rc(_, _, i)
+                    | Ty::RRef(_, i)
+                    | Ty::Gen(_, i) => work.push(((**i).clone(), many)),
+                    Ty::Named(n, _, args) => {
+                        let Some(fields) = self.fields_at(n, args) else {
+                            return true;
+                        };
+                        if inside.insert(self.once(&t)) {
+                            work.extend(fields.into_iter().map(|f| (f, many)));
+                        } else if self.carries_borrow(&t) {
+                            // A type met twice by value holds its borrows twice.
+                            borrows += 1;
+                        }
+                    }
+                    Ty::Fn(_) | Ty::Owner(..) | Ty::Fd | Ty::Group | plain_ty!() => {}
+                    Ty::Param(_)
+                    | Ty::Answer(_)
+                    | Ty::Dyn(..)
+                    | Ty::Slots(..)
+                    | Ty::NewSlots
+                    | Ty::Cont(..)
+                    | Ty::Queue(..)
+                    | Ty::NewQueue
+                    | Ty::Mem(_) => return true,
+                }
+                if borrows > 1 {
+                    return true;
+                }
+            }
+        }
+        false
     }
     /// Whether a part a value of `ty` holds by value is opaque (`parts_in`) and may be, or hold,
     /// any borrow. A region owner or a handle is none: what is stored past it lies in its region
@@ -2205,8 +2284,47 @@ impl<'p> Index<'p> {
     pub(in crate::check) fn may_write_through(&self, ty: &Ty) -> bool {
         self.asked_bool(Query::MayWrite, ty, TParams::NONE, Self::may_write_in)
     }
+    /// Whether code handed a value of `ty` may write through it (R-Footprint clause 2):
+    /// `may_write_through`, but an `&mut` behind a shared borrow is frozen (W-Type clause 15),
+    /// up to a `Mutex` payload there.
+    pub(in crate::check) fn writes_through(&self, ty: &Ty) -> bool {
+        self.asked_bool(Query::MayWriteHeld, ty, TParams::NONE, Self::writes_held_in)
+    }
+    /// Whether a function whose parameter is declared as the shared borrow `ty` may write
+    /// through it what its summary does not say: through a handle, code it is lent or a type
+    /// parameter; what it writes under a `Mutex`, the summary does (R-Footprint clause 11).
+    pub(in crate::check) fn writes_untold(&self, ty: &Ty) -> bool {
+        self.asked_bool(
+            Query::MayWriteUntold,
+            ty,
+            TParams::NONE,
+            Self::writes_untold_in,
+        )
+    }
     fn may_write_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.may_write_as(Query::MayWrite, ty, tps, seen)
+    }
+    fn writes_held_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.may_write_as(Query::MayWriteHeld, ty, tps, seen)
+    }
+    fn writes_frozen_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.may_write_as(Query::MayWriteFrozen, ty, tps, seen)
+    }
+    fn writes_untold_in(&self, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        self.may_write_as(Query::MayWriteUntold, ty, tps, seen)
+    }
+    /// `may_write_through`, `writes_through`, that behind a shared borrow, or `writes_untold`,
+    /// by `query`. One question asks another afresh, never back, so a type that recurs ends.
+    fn may_write_as(&self, query: Query, ty: &Ty, tps: TParams<'_>, seen: Seen<'_>) -> bool {
+        let frozen = matches!(query, Query::MayWriteFrozen | Query::MayWriteUntold);
         match ty {
+            Ty::Borrow(Mutability::Mut, t, _) if frozen => self.may_write_as(query, t, tps, seen),
+            Ty::Borrow(Mutability::Shared, t, _) if query == Query::MayWriteHeld => {
+                self.asked_bool(Query::MayWriteFrozen, t, tps, Self::writes_frozen_in)
+            }
+            Ty::Mutex(t) if query == Query::MayWriteFrozen => {
+                self.asked_bool(Query::MayWrite, t, tps, Self::may_write_in)
+            }
             plain_ty!()
             | Ty::Fd
             | Ty::Group
@@ -2232,13 +2350,13 @@ impl<'p> Index<'p> {
             Ty::Borrow(Mutability::Shared, t, _)
             | Ty::Boxed(_, t)
             | Ty::Mutex(t)
-            | Ty::Array(_, t) => {
-                self.may_write_in(t, tps, seen)
-            }
+            | Ty::Array(_, t) => self.may_write_as(query, t, tps, seen),
             // A type argument counts where the fields hold it: under a raw pointer it is
             // element storage, no field.
             Ty::Named(n, ..) if self.declares(n) => {
-                self.named_any(Query::MayWrite, ty, tps, seen, Self::may_write_in)
+                self.named_any(query, ty, tps, seen, |i, t, tps, seen| {
+                    i.may_write_as(query, t, tps, seen)
+                })
             }
             Ty::Named(..) => true,
         }

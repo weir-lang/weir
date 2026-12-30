@@ -121,6 +121,20 @@ impl<'p> Checker<'p> {
             holds_aborts: (f.holds_aborts.iter())
                 .filter_map(|(&u, why)| Some((uid(u)?, fact(why))))
                 .collect(),
+            beside_tasks: {
+                // A region an owner of a clause's own binds is gone where the clause ends.
+                let fin = f.fin.iter().flat_map(|(_, _, puts)| puts);
+                let puts: BTreeSet<&Storage> = f.puts.values().flatten().chain(fin).collect();
+                export_beside(
+                    f.beside_tasks,
+                    |&u| uid(u).filter(|&i| i < n),
+                    |s| {
+                        (matches!(s, Storage::Param(_)) || puts.contains(s))
+                            .then(|| s.map_region(&region))
+                    },
+                    &[],
+                )
+            },
             puts: (f.puts.iter())
                 .map(|(op, ps)| {
                     (

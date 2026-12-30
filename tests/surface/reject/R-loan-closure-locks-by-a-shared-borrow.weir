@@ -1,0 +1,87 @@
+// surface-only R-loan-closure-locks-by-a-shared-borrow ❌ R-Loan: a closure that lends a function a shared borrow of a mutex, which that locks and writes through what the payload holds, ends the borrow kept across the call that is handed the closure: straight, by a borrow named before, by a struct that leads to it, in a closure within one and under the lock itself (R-Footprint clauses 11 and 12, decision 17124; found by review)
+//~ ERROR R-Loan @39
+//~ ERROR R-Loan @49
+//~ ERROR R-Loan @59
+//~ ERROR R-Loan @68
+//~ ERROR R-Loan @82
+//~ UNCHECKED violation object-liveness
+struct S {
+    w: &mut Box<Int>,
+    n: Int,
+}
+
+struct Led {
+    m: &Mutex<&mut S>,
+    k: Int,
+}
+
+fn sets(m: &Mutex<&mut S>) -> Int with Alloc, Lock {
+    m.with_lock(|t| {
+        *t.w = Box::new(9);
+        1
+    })
+}
+
+fn led(v: &Led) -> Int with Alloc, Lock {
+    sets(v.m)
+}
+
+fn runs(f: fn() -> Int) -> Int {
+    f()
+}
+
+fn by_mutex() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    let i = runs(|| sets(&m));
+    *p +% i
+}
+
+fn by_borrow() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let r = &m;
+    let p = &**s.w;
+    let i = runs(|| sets(r));
+    *p +% i
+}
+
+fn by_struct() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let v = Led { m: &m, k: 0 };
+    let p = &**s.w;
+    let i = runs(|| led(&v));
+    *p +% i
+}
+
+fn within() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    let i = Some(1).map(|k| Some(k).map(|j| sets(&m) +% j) ?? 0) ?? 0;
+    *p +% i
+}
+
+fn by_lock() -> Int with Alloc, Lock {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    let i = runs(
+        || m.with_lock(|t| {
+            *t.w = Box::new(9);
+            1
+        }),
+    );
+    *p +% i
+}
+
+fn main() -> Int with Alloc, Lock {
+    by_mutex() +% by_borrow() +% by_struct() +% within() +% by_lock()
+}

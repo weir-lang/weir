@@ -5,8 +5,13 @@
 // one thread went over them all in order, and any two that read nothing of each other may be judged at
 // once.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use check::cx::{Cx};
-use check::row::{Follow, Unit_};
+use check::cycles::{Edge, components};
+use check::decl::{Held, Op};
+use check::row::{Did, Follow, Unit_};
+use check::types::{EffectId};
+use table::{rows};
 
 pub struct Order {
     // By place in it, the unit.
@@ -81,6 +86,74 @@ impl Order {
             left[usize::from(v)].fetch_sub(1, AcqRel);
         }
     }
+}
+
+// The units that run each other, or themselves, where they or what they run may have an executor, and all
+// that these run: none reads what the others do beside a task from the judgement alone, which goes over
+// each once.
+pub fn circling(cx: &Cx, f: &Follow) -> BitSet<usize> with Alloc, Panic {
+    let n = f.units.len();
+    let edges: Buf<Edge> = Buf::new();
+    for u in 0..n {
+        let (from, to) = f.places(u);
+        for i in from..to {
+            for (v, _) in f.supplied(cx, f.act(i)) {
+                edges.push(Edge { from: u.wrap::<u32>(), to: v.wrap::<u32>() })
+            }
+        }
+    };
+    let of = components(n, &edges);
+    let next: Buf<Buf<usize>> = Buf::new();
+    next.resize_with(n, || Buf::new());
+    let by: Buf<Buf<usize>> = Buf::new();
+    by.resize_with(n, || Buf::new());
+    // Each unit of a circle runs another of it, or itself.
+    let circles: Buf<usize> = Buf::new();
+    for e in &edges {
+        let (from, to) = (usize::from(e.from), usize::from(e.to));
+        next[from].push(to);
+        by[to].push(from);
+        if of[from] == of[to] { circles.push(from) }
+    };
+    if circles.is_empty() { return BitSet::new() };
+    let tasks: Buf<usize> = (0..n).iter().filter(|u| may_task(cx, f, *u)).collect();
+    // One that a closure of the unit is given.
+    for o in &cx.row.owned {
+        if o.unit < n && o.ty.is_some_and(|t| takes_task(cx, t.effect)) { tasks.push(o.unit) }
+    };
+    let tasked = reached(&by, tasks);
+    circles.retain(|&u| tasked.contains(u));
+    reached(&next, circles)
+}
+
+// The units `left` and all that `next` leads to from them.
+fn reached(next: &Buf<Buf<usize>>, left: Buf<usize>) -> BitSet<usize> with Alloc, Panic {
+    let out: BitSet<usize> = BitSet::new();
+    while let Some(u) = left.pop() { if out.insert(u) { left.extend_from_slice(&next[u]) } };
+    out
+}
+
+// Whether an op of `e`, or of an effect it includes, takes a task.
+fn takes_task(cx: &Cx, e: EffectId) -> Bool with Panic {
+    rows(&cx.prog.effect_ids, cx.prog.effect(e).includes).iter().any(
+        |i| rows(&cx.prog.ops, cx.prog.effect(*i).ops).iter().any(|o| hands_over(cx, *o)),
+    )
+}
+
+// Whether op `o` takes a task.
+pub fn hands_over(cx: &Cx, o: Op) -> Bool with Panic {
+    rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No))
+}
+
+// Whether unit `u` has an executor, one it is given or one that it installs.
+fn may_task(cx: &Cx, f: &Follow, u: usize) -> Bool with Panic {
+    let caps = rows(&cx.prog.caps, f.caps_of(cx, u));
+    if caps.iter().any(|c| c.ty.is_some_and(|t| takes_task(cx, t.effect))) { return true };
+    let (from, to) = f.places(u);
+    (from..to).iter().any(|i| {
+        let Did::Install(h, _, _) = f.act(i).did else { return false };
+        cx.prog.handler(h).effect.is_some_and(|e| takes_task(cx, e.effect))
+    })
 }
 
 // The units that `u` may read of, itself not among them, each once.

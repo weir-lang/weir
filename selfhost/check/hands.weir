@@ -1,13 +1,15 @@
 // What code may write that is handed a value, as far as its type says (docs/core.md R-OverflowFact
 // clauses 7 and 8).
 use std::buf::{Buf};
+use std::clone::{Clone};
 use std::set::{HashSet};
 use ast::{Mutability};
+use check::canon::{bound_at, mentions};
 use check::cx::{Cx};
-use check::decl::{Fn};
+use check::decl::{CanonBound, Fn};
 use check::into::{holds_code};
 use check::kind::{MOST, parts_of};
-use check::types::{ParamId, Ty, TyId};
+use check::types::{Inst, ParamId, Ty, TyId};
 use table::{rows};
 
 // Whether code handed a value of type `t` may write by it storage that a field is read from through a
@@ -53,28 +55,83 @@ fn writes(cx: &mut Cx, t: TyId, seen: Option<&[ParamId]>) -> Bool with Alloc, Pa
     false
 }
 
-// The type parameters of `f` whose values other code may be handed: those that an effect of its
-// capabilities or a parameter with code in it names, and those with a canonical handler or a reflection.
-pub fn seen(cx: &mut Cx, f: Fn) -> Buf<ParamId> with Alloc, Panic {
-    let out: Buf<ParamId> = Buf::new();
-    if f.tparams.len == 0 { return out };
-    let left: Buf<TyId> = Buf::new();
+// The type parameters of a function whose values code that its callers give it has to do with.
+pub struct Met {
+    // That code may be handed one, or answers more code that is.
+    pub seen: Buf<ParamId>,
+    // It may be handed one or answers one, which may hold what else it was handed.
+    pub answered: Buf<ParamId>,
+}
+
+// Those of `f`, by its signature, through which alone such code comes: those that an effect of its
+// capabilities or a parameter with code in it names, those with a canonical handler or a reflection, and
+// those that the bound of one names where an op takes one or answers one.
+pub fn met(cx: &mut Cx, f: Fn) -> Met with Alloc, Panic {
+    let seen: Buf<ParamId> = Buf::new();
+    if f.tparams.len == 0 { return Met { seen, answered: Buf::new() } };
+    let (handed, given): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
     for c in rows(&cx.prog.caps, f.caps) {
-        if let Some(e) = c.ty { left.extend_from_slice(cx.types.tys(e.args)) }
+        if let Some(e) = c.ty { handed.extend_from_slice(cx.types.tys(e.args)) }
     };
     for i in 0..f.params.count() {
         let t = rows(&cx.prog.params, f.params)[i].ty;
-        if holds_code(cx, t) { left.push(t) }
+        if holds_code(cx, t) { handed.push(t) }
     };
     let own: Buf<ParamId> = Buf::new();
     cx.prog.types_of(f.tparams, &mut own);
     for &q in &own {
         let p = cx.prog.tparam(q);
-        if p.canon.len != 0 || p.reflect.is_some() { out.push(q) }
+        if p.canon.len != 0 || p.reflect.is_some() { seen.push(q) };
+        for k in 0..p.canon.count() { asks(cx, bound_at(cx, p.canon, k), &mut handed, &mut given) }
     };
+    named(cx, handed, &mut seen);
+    let answered = seen.clone();
+    named(cx, given, &mut answered);
+    Met { seen, answered }
+}
+
+// Whether type `t` names one of `ps`.
+pub fn names(cx: &mut Cx, t: TyId, ps: &[ParamId]) -> Bool with Alloc, Panic {
+    let out: Buf<ParamId> = Buf::new();
+    named(cx, Buf::from_slice(&[t]), &mut out);
+    out.iter().any(|p| ps.contains(p))
+}
+
+// Adds to `out` the type parameters that the types `left` name.
+fn named(cx: &mut Cx, left: Buf<TyId>, out: &mut Buf<ParamId>) with Alloc, Panic {
     while let Some(t) = left.pop() {
-        if let Ty::Param(p) = cx.ty(t) { out.push(p) };
+        if !cx.types.has_params(t) { continue };
+        if let Ty::Param(p) = cx.ty(t) && !out.contains(&p) { out.push(p) };
         cx.types.inside(t, &mut left)
+    }
+}
+
+// Adds the types that bound `c` names of the values that its ops are handed, code that they answer among
+// them, to `handed`, and of others that they answer to `given`.
+fn asks(cx: &mut Cx, c: CanonBound, handed: &mut Buf<TyId>, given: &mut Buf<TyId>) with
+    Alloc,
+    Panic,
+{
+    let e = cx.prog.effect(c.effect);
+    let ps: Buf<ParamId> = Buf::new();
+    cx.prog.types_of(e.tparams, &mut ps);
+    // Its first is what the bound is on.
+    let (args, i) = (Buf::from_slice(cx.types.tys(c.args)), Inst::new());
+    for k in 0..args.len() { if k + 1 < ps.len() { i.types.push((ps[k + 1], args[k])) } };
+    let (takes, answers): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    for o in 0..e.ops.count() {
+        let o = rows(&cx.prog.ops, e.ops)[o];
+        for p in rows(&cx.prog.params, o.params) { takes.push(p.ty) };
+        let t = cx.types.at(o.ret, &i);
+        if holds_code(cx, t) { takes.push(o.ret) } else { answers.push(o.ret) }
     };
-    out
+    let (takes, answers) = (cx.types.list(&takes), cx.types.list(&answers));
+    for k in 0..args.len() {
+        if ps.len() <= k + 1 { break };
+        if mentions(cx, takes, ps[k + 1]) {
+            handed.push(args[k])
+        } else if mentions(cx, answers, ps[k + 1]) {
+            given.push(args[k])
+        }
+    }
 }

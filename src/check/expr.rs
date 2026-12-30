@@ -538,8 +538,9 @@ impl<'p> Checker<'p> {
                         self.forget_writes(ctx, flow, all, facts::WriteSpan::FromNow);
                     }
                     // A call records what it writes through its argument (R-Footprint).
-                    if !arg.footed {
-                        self.note_write(ctx, flow, place, &Footprint::All);
+                    // One a `let` names writes where the name is used.
+                    if !arg.footed && ctx.named != Some(e.id) {
+                        self.note_lent(ctx, flow, place, &Footprint::All);
                     }
                 } else if self.idx.synchronised(&t) {
                     self.raw_field_share(ctx, place, span);
@@ -862,11 +863,12 @@ impl<'p> Checker<'p> {
                     false,
                     (e.id, &moved),
                 );
-                // A captured writer may be written through, or aliased, inside the body, where
-                // the outer footprints cannot follow it (R-Footprint clause 2).
+                // A captured writer the body writes through or aliases is written wherever the
+                // closure runs (R-Footprint clause 2).
                 for (n, t) in &sig.captured {
                     if let Some(&Binding::Local(id)) = ctx.lookup(n)
-                        && self.idx.may_write_through(t)
+                        && !sig.read_only.contains(&id)
+                        && self.idx.writes_through(t)
                     {
                         let reached = flow.reach(flow.origins(id));
                         ctx.note_reaches_all(&reached);
@@ -2692,6 +2694,7 @@ impl<'p> Checker<'p> {
         for r in &dr.puts {
             self.region_write(ctx, flow, r.clone(), span);
         }
+        self.note_opaque_glue(ctx, flow, dr);
         if !self.glue_sees_borrows(dr) {
             return BTreeSet::new();
         }
@@ -2713,6 +2716,14 @@ impl<'p> Checker<'p> {
         written
     }
 
+    /// Glue run at a type parameter writes what the handles its values hold reach, which only
+    /// the code instantiating it sees (`note_beside_tasks`).
+    fn note_opaque_glue(&mut self, ctx: &Ctx, flow: &Flow, dr: &super::droprow::DropRow) {
+        let at = |t: &String| PutBy::Own(Storage::Param(t.clone()));
+        let by: Vec<PutBy> = dr.params.iter().map(at).collect();
+        self.note_beside_tasks(ctx, flow, &by, None);
+    }
+
     /// The region storage a callee writes through the glue of values it destroys, at a type
     /// parameter of `destroys`, behind its `&mut` parameters of declared types `lent`: the
     /// glue runs in the callee, which sees none of it. Per such parameter instantiated (`sub`)
@@ -2721,6 +2732,7 @@ impl<'p> Checker<'p> {
     /// `&mut` argument writes already (`write_access`).
     pub(super) fn lent_glue_puts(
         &mut self,
+        at: (&Ctx, &Flow),
         lent: &[&Ty],
         (destroys, sub): (&BTreeSet<String>, &[(String, Ty)]),
     ) -> Vec<(Storage, BTreeSet<Storage>)> {
@@ -2731,18 +2743,20 @@ impl<'p> Checker<'p> {
             })
             .cloned()
             .collect();
-        self.glue_puts((&behind, sub))
+        self.glue_puts(at, (&behind, sub))
     }
 
     /// The region storage the glue of values at a type parameter of `destroys` writes, per such
     /// parameter instantiated (`sub`) at a type whose glue writes some.
     pub(super) fn glue_puts(
         &mut self,
+        (ctx, flow): (&Ctx, &Flow),
         (destroys, sub): (&BTreeSet<String>, &[(String, Ty)]),
     ) -> Vec<(Storage, BTreeSet<Storage>)> {
         let mut puts = Vec::new();
         for (n, t) in sub.iter().filter(|(n, _)| destroys.contains(n)) {
             let dr = self.drop_row(t);
+            self.note_opaque_glue(ctx, flow, &dr);
             if !dr.puts.is_empty() {
                 puts.push((Storage::Param(n.clone()), dr.puts));
             }

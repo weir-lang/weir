@@ -11,10 +11,13 @@ use check::canon::{bound_at, mentions};
 use check::cx::{Cx};
 use check::conform;
 use check::footprint::{Write};
-use check::decl::{ALL, CanonBound, Fn, FnId, HandlerId, Item, Param};
+use check::decl::{ALL, Fn, FnId, HandlerId, Item, Param};
 use check::kind::{parts_of};
 use check::entry::{ELEMENTS, EVERYTHING, HOLDS_BORROW, NOTHING, STORES_IN, param};
 use check::excl::{At};
+use check::handing;
+use check::hands;
+use check::hands::{Met};
 use check::holds;
 use check::into;
 use check::types::{DataId, EffectId, Inst, ParamId, Ty, TyId, UNIT};
@@ -217,43 +220,11 @@ fn blind(cx: &mut Cx, f: FnId) -> Buf<ParamId> with Alloc, Panic {
 
 fn blind_to(cx: &mut Cx, f: FnId) -> Buf<ParamId> with Alloc, Panic {
     let f = cx.prog.fun(f);
-    let named: Buf<TyId> = Buf::new();
-    for c in rows(&cx.prog.caps, f.caps) {
-        if let Some(c) = c.ty { named.extend_from_slice(cx.types.tys(c.args)) }
-    };
-    for k in 0..f.params.count() {
-        let t = rows(&cx.prog.params, f.params)[k].ty;
-        if cx.types.has_params(t) && into::holds_code(cx, t) { named.push(t) }
-    };
+    let Met { seen, .. } = hands::met(cx, f);
     let out: Buf<ParamId> = Buf::new();
-    let of: Buf<ParamId> = Buf::new();
-    cx.prog.types_of(f.tparams, &mut of);
-    for &p in &of {
-        let bs = cx.prog.tparam(p).canon;
-        for k in 0..bs.count() { taken(cx, bound_at(cx, bs, k), &mut named) }
-    };
-    let named = cx.types.list(&named);
-    for &p in &of {
-        let q = cx.prog.tparam(p);
-        if q.canon.len == 0 && q.reflect.is_none() && !mentions(cx, named, p) { out.push(p) }
-    };
+    cx.prog.types_of(f.tparams, &mut out);
+    out.retain(|p| !seen.contains(p));
     out
-}
-
-// Adds to `out` the types of the values that the ops which bound `c` asks for are handed, of those it names.
-fn taken(cx: &mut Cx, c: CanonBound, out: &mut Buf<TyId>) with Alloc, Panic {
-    let e = cx.prog.effect(c.effect);
-    let ps: Buf<ParamId> = Buf::new();
-    cx.prog.types_of(e.tparams, &mut ps);
-    let handed: Buf<TyId> = Buf::new();
-    for o in rows(&cx.prog.ops, e.ops) {
-        for p in rows(&cx.prog.params, o.params) { handed.push(p.ty) }
-    };
-    let handed = cx.types.list(&handed);
-    // Its first is what the bound is on.
-    for k in 0..cx.types.tys(c.args).len() {
-        if k + 1 < ps.len() && mentions(cx, handed, ps[k + 1]) { out.push(cx.types.tys(c.args)[k]) }
-    }
 }
 
 // `t` with the parameters `ps` standing for a type whose values are copied, and may hold borrows.
@@ -626,6 +597,15 @@ fn does_gain(cx: &mut Cx, f: FnId, to: usize, from: usize) -> Bool with Alloc, P
     if into::is_plain(cx, t) { return false };
     if to != from || is_shown(cx, f, to) { return true };
     !holds::positions(cx, t).list.iter().all(|p| p.kind is holds::Kind::Mut && p.handle.is_none())
+}
+
+// Whether the body of `f` writes, under the lock of a mutex that its parameter `i` leads to, through an `&mut`
+// in the payload (R-Footprint clause 11).
+pub fn locks(cx: &mut Cx, f: FnId, i: u32) -> Bool with Alloc, Panic {
+    let ws = cx.feet.of(f) ?? return false;
+    if !ws.iter().any(|w| w.param == i) { return false };
+    let t = rows(&cx.prog.params, cx.prog.fun(f).params)[i].ty;
+    handing::holds_locked(cx, t)
 }
 
 // Whether parameter `i` of `f` has in its type a type parameter whose values other code sees.

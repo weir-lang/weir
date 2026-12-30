@@ -252,7 +252,13 @@ impl<'p> Checker<'p> {
                         self.probe_leave();
                         continue;
                     }
+                    let place = match &init.kind {
+                        ExprKind::Borrow(_, p) => p.is_place(),
+                        _ => init.is_place(),
+                    };
+                    ctx.named = place.then_some(init.id);
                     let init_info = self.check_expr_expected(ctx, flow, init, want_ty.as_ref());
+                    ctx.named = None;
                     eff.join(init_info.eff);
                     let ExprInfo {
                         ty: t,

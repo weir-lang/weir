@@ -245,7 +245,7 @@ impl<'p> Checker<'p> {
         let tys: Vec<Ty> = f.params.iter().map(|p| p.ty.subst_ty(&owned)).collect();
         let hands = |i: usize, j: &usize| {
             tys.get(*j).is_some_and(|t| match *j == i {
-                true => self.borrows_beside(t),
+                true => self.idx.borrows_beside(t),
                 false => !matches!(t, Ty::Fn(_)) && self.idx.carries_borrow(t),
             })
         };
@@ -397,6 +397,32 @@ impl<'p> Checker<'p> {
             let (c, f) = (r.split_once(" across a move: "))
                 .ok_or_else(|| format!("`{l}` is no interface line"))?;
             s.holds_aborts.insert(n.cap(c)?, fact(n, f)?);
+        } else if let Some((of, by)) = l.split_once(ifacetext::BESIDE_TASKS) {
+            let entered = match of.strip_prefix(ifacetext::CALLS) {
+                Some(g) => {
+                    n.param(g)?;
+                    Entered::Callback(g.to_string())
+                }
+                None => {
+                    let c = (of.strip_prefix(ifacetext::ENTERS))
+                        .ok_or_else(|| format!("`{l}` is no interface line"))?;
+                    Entered::Cap(n.cap(c)?)
+                }
+            };
+            let mut writers = BTreeSet::new();
+            for w in split_list(by) {
+                if let Some(g) = w.strip_prefix(ifacetext::CALLING) {
+                    n.param(g)?;
+                    writers.insert(PutBy::Callback(g.to_string()));
+                    continue;
+                }
+                match w.strip_prefix(ifacetext::THROUGH) {
+                    Some(ifacetext::A_BACKING) => _ = writers.insert(PutBy::Backing),
+                    Some(d) => _ = writers.insert(PutBy::Cap(n.cap(d)?)),
+                    None => writers.extend(storage_list(w).into_iter().map(PutBy::Own)),
+                }
+            }
+            s.beside_tasks.insert(entered, writers);
         } else if let Some(r) = l.strip_prefix("holds ") {
             let (p, f) = (r.split_once(" across a migration: "))
                 .ok_or_else(|| format!("`{l}` is no interface line"))?;
@@ -595,6 +621,7 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         holds_tokens,
         holds_frames,
         holds_aborts,
+        beside_tasks,
         loans: Loans {
             caps: loan_caps,
             calls: loan_calls,
@@ -712,6 +739,8 @@ pub(in crate::check) fn below(a: &Declared, b: &Declared) -> bool {
         && facts(holds_tokens, &y.holds_tokens)
         && facts(holds_frames, &y.holds_frames)
         && facts(holds_aborts, &y.holds_aborts)
+        && (beside_tasks.iter())
+            .all(|(i, by)| y.beside_tasks.get(i).is_some_and(|z| by.is_subset(z)))
         && callbacks
         && borrows_caps.is_subset(&y.borrows_caps)
         && holds_caps.is_subset(&y.holds_caps)
@@ -923,6 +952,7 @@ mod tests {
             holds_tokens,
             holds_frames,
             holds_aborts,
+            beside_tasks,
             loans,
             bounds,
             why,
@@ -995,6 +1025,7 @@ mod tests {
             holds_tokens: each(&holds_tokens),
             holds_frames: each(&holds_frames),
             holds_aborts: each(&holds_aborts),
+            beside_tasks,
             loans,
             bounds,
             why,

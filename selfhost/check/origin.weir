@@ -19,6 +19,7 @@ use check::footprint::{Write};
 use check::envelope;
 use check::expr::{bare, line_of};
 use check::frames;
+use check::handing;
 use check::holds;
 use check::path;
 use check::numbers::{DeriveRenumber, Renumber, Same, To, fields};
@@ -26,8 +27,6 @@ use check::path::{Place, SELF, Step};
 use check::fact::{Value};
 use check::ranges;
 use check::ranges::{Ranged};
-use check::reading;
-use check::show;
 use check::stray::{Literal};
 use check::row::{Follow, Unit_, callback};
 use check::droprow::{takers};
@@ -261,6 +260,8 @@ pub struct Par: forget copy {
     pub shared: usize,
     pub line: u32,
     pub on: Option<CapId>,
+    // Whether its body names a field of the state that borrows, or that holds a handle.
+    pub lent: Bool,
 }
 
 // The mutex a `with_lock` locks.
@@ -645,6 +646,8 @@ pub struct Trace {
     pub calls: Buf<Called>,
     // The borrows that device op `.2` is submitted with, as row `.0` finds them (R-Device clause 3).
     pub submits: Buf<(usize, ValId, Name)>,
+    // Whether one is submitted with what a field of the state borrows.
+    pub field_lent: Bool,
     // What the signature of the function of a call reads as there, and that of the handler of an
     // instance; nothing is kept of one that names nothing of its own. The next one's, too.
     called_at: Buf<(u32, Inst)>,
@@ -703,6 +706,8 @@ pub struct Trace {
     pub cut: Buf<(LocalId, LocalId, u32)>,
     // The `&mut`s around a closure, a row of `bodies`, through which it only reads.
     peeks: Buf<(usize, LocalId)>,
+    // The functions that one of those hands an `&mut` of such a local, and as which parameter.
+    lent_on: Buf<(usize, LocalId, FnId, u32)>,
     // Closure `.1` is value `.0`, whose body a lock ran where it is written.
     unlocked: Buf<(ValId, usize)>,
     // Each capability parameter of a closure that its body names, that closure, a row of `bodies`, and
@@ -803,6 +808,7 @@ impl Trace {
             around: Buf::new(),
             calls: Buf::new(),
             submits: Buf::new(),
+            field_lent: false,
             ranges: Buf::new(),
             apart: Buf::new(),
             range: None,
@@ -828,6 +834,7 @@ impl Trace {
             elides: Buf::new(),
             cut: Buf::new(),
             peeks: Buf::new(),
+            lent_on: Buf::new(),
             unlocked: Buf::new(),
             inner: Buf::new(),
             forwards: Buf::new(),
@@ -970,9 +977,15 @@ impl Trace {
         !self.copies.iter().any(|c| c.0 <= at && at < c.1)
     }
 
-    // Whether closure `b` only reads through the `&mut` that `l` is.
+    // Whether closure `b` only reads through the `&mut`s that `l` holds.
     pub fn peeks_at(&self, b: usize, l: LocalId) -> Bool {
-        self.peeks.contains(&(b, l))
+        self.peeks.contains(&(b, l)) && !self.lent_on.iter().any(|x| x.0 == b && x.1 == l)
+    }
+
+    // Where closure `b` writes through those by what functions do with them alone: which, and by what parameter.
+    pub fn lends_only(&self, b: usize, l: LocalId) -> Option<Buf<(FnId, u32)>> with Alloc {
+        if !self.peeks.contains(&(b, l)) { return None };
+        Some(self.lent_on.iter().filter(|x| x.0 == b && x.1 == l).map(|x| (x.2, x.3)).collect())
     }
 
     // Whether `v` is a closure that names a field of the handler's state.
@@ -1131,6 +1144,7 @@ impl Trace {
         self.codes.retain(|c| c.1 < bodies);
         self.inner.retain(|x| usize::from(x.0.0) < insts);
         self.peeks.retain(|p| p.0 < bodies);
+        self.lent_on.retain(|p| p.0 < bodies);
         self.ranges.retain(|r| usize::from(r.call) < calls);
         self.apart.retain(|p| usize::from(p.1) < calls);
         self.boxes.retain(|b| usize::from(b.0) < bodies)
@@ -1159,6 +1173,16 @@ impl Trace {
     // The same, or the one whose body a lock ran where it is written.
     pub fn literal(&self, v: ValId) -> Option<usize> with Panic {
         self.code(v).or(self.unlocked.iter().find(|l| l.0 == v).map(|l| l.1))
+    }
+
+    // Whether closure `b` is one whose body a lock runs where it is written.
+    pub fn is_placed(&self, b: usize) -> Bool {
+        self.unlocked.iter().any(|l| l.1 == b)
+    }
+
+    // Whether `l` is a parameter of such a closure: what the lock lends it.
+    pub fn is_locked(&self, l: LocalId) -> Bool with Panic {
+        self.unlocked.iter().any(|x| self.params_of(x.1).contains(&l))
     }
 
     // Whether the body that call `k`, at row `at`, runs by its closure's name is there again before it.
@@ -1285,6 +1309,56 @@ impl Trace {
     pub fn stores(&self, b: usize) -> Bool with Panic {
         self.bodies[b].stores
     }
+}
+
+// The functions, each with the parameter, that the code whose rows start at `from`, a closure's body, hands an
+// `&mut` that `l` holds, where it writes nothing through that itself: it neither writes a place there nor has
+// or lends one that it may write to anything else (R-Footprint clause 12). So is a borrow of a mutex told
+// whose payload holds one, shared or not: who has that may lock it (clause 11).
+fn hands_only(cx: &mut Cx, from: usize, l: LocalId) -> Option<Buf<(FnId, u32)>> with Alloc, Panic {
+    let t = &cx.here.trace;
+    let (shared, lent): (
+        Buf<(ValId, FnId, u32)>,
+        Buf<(ValId, FnId, u32)>,
+    ) = (Buf::new(), Buf::new());
+    for r in &t.rows[from..] {
+        let Act::Calls(k) = r.act else { continue };
+        let Callee::Fn(f) = t.calls[k].what else { continue };
+        let ps = rows(&cx.prog.params, cx.prog.fun(f).params);
+        for &v in rows(&t.lists, t.calls[k].args), p in ps, i in 0u32.. {
+            match cx.ty(p.ty) {
+                Ty::Borrow(Mutability::Shared, _) => shared.push((v, f, i)),
+                Ty::Borrow(Mutability::Mut, _) => lent.push((v, f, i)),
+                _ => (),
+            }
+        }
+    };
+    let out: Buf<(FnId, u32)> = Buf::new();
+    for i in from..cx.here.trace.rows.len() {
+        let writes = match cx.here.trace.rows[i].act {
+            // What a closure in it captures, its body says.
+            Takes(v, t) if t.place.root == l && !t.capture => {
+                let ty = cx.here.trace.val(v).0;
+                let locks = handing::holds_locked(cx, ty);
+                let is_read = shared.iter().any(|x| x.0 == v) && !locks;
+                let to = lent.iter().chain(shared.iter()).find(|x| x.0 == v);
+                if t.mode is Mutability::Shared && !locks || is_read {
+                    false
+                } else if let Some((_, f, i)) = to {
+                    out.push((*f, *i));
+                    false
+                } else {
+                    true
+                }
+            },
+            Act::Reads(v, p) => p.root == l && cx.has_mut(cx.here.trace.val(v).0),
+            Stores(p, _, _) | Writes(p) => p.root == l,
+            Act::Replaces(x, _) | Act::Gone(x, _) | Act::Ends(x, _) => x == l,
+            _ => false,
+        };
+        if writes { return None }
+    };
+    Some(out)
 }
 
 pub fn number(n: usize) -> u32 with Panic {
@@ -1630,6 +1704,11 @@ pub fn undoes(cx: &mut Cx, from: Mark) with Free {
 pub fn top(cx: &Cx, from: Mark) -> ValId with Panic {
     let s = &cx.here.trace.stack;
     if s.len() > from.vals { s[s.len() - 1] } else { NONE }
+}
+
+// A device op in flight reads what a field of the state borrows.
+pub fn submits_field(cx: &mut Cx) {
+    if cx.here.tries == 0 { cx.here.trace.field_lent = true }
 }
 
 // The operand made `k` before the last is submitted with device op `op`.
@@ -2463,9 +2542,11 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
     };
     for &l in &named {
         if !is_local(l) { continue };
-        let Ty::Borrow(Mutability::Mut, u) = cx.ty(cx.local_of(l).ty) else { continue };
-        if cx.has_mut(u) || !reading::only_reads(c, &show::local(cx, l)) { continue };
+        if !cx.has_mut(cx.local_of(l).ty) { continue };
+        if !c.moves.is_empty() { continue };
+        let to = hands_only(cx, from.rows, l) ?? continue;
         let b = cx.here.trace.bodies.len();
+        for (f, i) in to.into_iter() { cx.here.trace.lent_on.push((b, l, f, i)) };
         cx.here.trace.peeks.push((b, l))
     };
     let depth = cx.here.depth + 1;

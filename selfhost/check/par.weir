@@ -3,11 +3,13 @@
 // aborts or suspends through.
 use std::buf::{Buf};
 use std::string::{Display, String};
-use ast::{Dispatch, Expr, Policy, Recv};
+use ast::{Block, Dispatch, Expr, Policy, Recv};
 use check::cx::{Bound, CapId, Code, Cx, LocalId, Self_, Source};
 use check::decl::{EffectAt, HandlerId, Item, Param};
 use check::nature::{Nature};
 use check::expr::{bare};
+use check::into;
+use check::parts::{Part, Visit, walk};
 use check::portable;
 use check::report::{Checking, Rule, Told, told};
 use check::say_bound::{asks};
@@ -35,6 +37,29 @@ pub fn enter(cx: &mut Cx) -> Option<Beside> {
 // How many of the locals in scope every branch of the `par` that the code is in has.
 pub fn shared(cx: &Cx) -> usize {
     cx.here.beside.map(|b| b.locals) ?? 0
+}
+
+// Finds which fields of `self` code names.
+handler Fields(to: &mut Buf<String>) for Visit with Alloc {
+    fallible fn part(p, _line, _depth) {
+        let Part::Expr(Expr::Field(b, f)) = p else { return };
+        if let Expr::Var(x) = bare(b) { if x.eq_str("self") { self.to.push(f.clone()) } }
+    }
+}
+
+// Whether `b`, a branch's body, names a field of the state that borrows, or that holds a handle.
+pub fn names_lent(cx: &mut Cx, b: &Block) -> Bool with Alloc, Panic {
+    let Self_::State(h, _) = cx.here.self_ else { return false };
+    let named: Buf<String> = Buf::new();
+    {
+        with Fields(&mut named);
+        walk(Part::Block(b), 0, 0)
+    };
+    for p in &Buf::from_slice(rows(&cx.prog.params, cx.prog.handler(h).fields)) {
+        let is = named.iter().any(|f| f.as_bytes() == cx.names.text(p.name));
+        if is && (cx.borrows(p.ty) || into::holds_handle(cx, p.ty)) { return true }
+    };
+    false
 }
 
 // What a write in a branch does.

@@ -7,6 +7,42 @@
 use super::*;
 
 impl Checker<'_> {
+    /// The footprint, empty so far, of `local`, a parameter of the body or a capture of the
+    /// closure to be checked: an `&mut`, or a borrow of a mutex whose payload holds one, written
+    /// through that payload's `&mut`s alone, under the lock (clause 11).
+    pub(super) fn param_foot(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        (index, local): (usize, usize),
+    ) -> Option<ParamFoot> {
+        let entry = flow.origins(local);
+        let written =
+            |from: &BTreeSet<usize>| self.mut_reach(ctx, flow, from.clone(), Grain::Nodes);
+        let (referents, written) = match ctx.locals[local].ty() {
+            Ty::Borrow(Mutability::Mut, ..) => {
+                let w = written(entry);
+                (w.clone(), w)
+            }
+            t @ Ty::Borrow(Mutability::Shared, ..) if self.locks_mut(t) => {
+                let holders = self.lock_holders(ctx, flow, entry);
+                (
+                    entry | &self.behind_mut(ctx, flow, &holders),
+                    written(entry),
+                )
+            }
+            _ => return None,
+        };
+        Some(ParamFoot {
+            index,
+            local,
+            referents,
+            written,
+            foot: Footprint::NONE.clone(),
+            moves: false,
+        })
+    }
+
     /// Records that the body may write `place`, and every field below it, for each `&mut`
     /// parameter whose referent the place's storage includes: the path after `*p` when the
     /// place reads through `p` itself, else (through an alias) everything. A place in raw
@@ -30,6 +66,27 @@ impl Checker<'_> {
             match &path {
                 Some((root, p)) if *root == pf.local => pf.foot.add_under(p, foot),
                 _ => pf.foot = Footprint::All,
+            }
+        }
+    }
+
+    /// `note_write` of a place lent to code that may write `foot` of it: it writes past the
+    /// `&mut`s the place holds too, which a parameter's own path covers and no name of the way
+    /// there has said (`let q = p.r; let m = &mut q; w(&mut m)`, clause 12).
+    pub(super) fn note_lent(&self, ctx: &mut Ctx, flow: &Flow, place: &Expr, foot: &Footprint) {
+        self.note_write(ctx, flow, place, foot);
+        if !ctx.records_writes()
+            || foot == Footprint::NONE
+            || ctx.param_foots.iter().all(|pf| pf.foot.is_all())
+        {
+            return;
+        }
+        let storage = self.place_storage(ctx, flow, place);
+        let past = self.mut_reach(ctx, flow, storage, Grain::Nodes);
+        let root = self.param_path(ctx, place).map(|(root, _)| root);
+        for pf in &mut ctx.param_foots {
+            if root != Some(pf.local) && !pf.referents.is_disjoint(&past) {
+                pf.foot = Footprint::All;
             }
         }
     }
@@ -110,10 +167,11 @@ impl Checker<'_> {
 
     /// R-Footprint clause 2: an `&mut` read out of a local or a place (`x`, `*r`, `h.f`), a
     /// copy, may write anything it reaches unless it is a call's argument, which the callee's
-    /// footprint judges (`footed`).
+    /// footprint judges (`footed`), or named by a `let`, whose uses each say what they write.
     pub(super) fn note_mut_read(&self, ctx: &mut Ctx, flow: &Flow, e: &Expr, info: &ExprInfo) {
         let footed = ctx.call_args.get(&e.id).is_some_and(|u| u.footed);
-        if matches!(info.ty, Ty::Borrow(Mutability::Mut, ..)) && !footed {
+        if matches!(info.ty, Ty::Borrow(Mutability::Mut, ..)) && !footed && ctx.named != Some(e.id)
+        {
             self.note_handed(ctx, flow, (e, &info.ty, &info.origins), &Footprint::All);
         }
     }
@@ -143,14 +201,13 @@ impl Checker<'_> {
         (arg, ty, origins): (&Expr, &Ty, &BTreeSet<usize>),
         foot: &Footprint,
     ) {
-        if !ctx.records_writes() || !self.idx.may_write_through(ty) {
+        // A borrow the callee writes nothing through, its summary says.
+        let read = matches!(ty, Ty::Borrow(..)) && foot == Footprint::NONE;
+        if !ctx.records_writes() || read || !self.idx.writes_through(ty) {
             return;
         }
         match lent(arg, ty) {
-            Some(l) => self.note_write(ctx, flow, &l.place(), foot),
-            // A borrowed mutex a callee writes nothing through (R-Footprint clause 11).
-            None if matches!(ty, Ty::Borrow(Mutability::Shared, ..)) && foot == Footprint::NONE => {
-            }
+            Some(l) => self.note_lent(ctx, flow, &l.place(), foot),
             None => {
                 let reached = flow.reach(origins);
                 if matches!(ty, Ty::Borrow(Mutability::Mut, ..)) && ctx.raw_storage(&reached) {

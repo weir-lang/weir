@@ -13,6 +13,8 @@ use builtin::{Array, Op, Raw};
 use check::cx::{Bound, Cx, LocalId};
 use check::decl::{FnId};
 use check::expr::{bare};
+use check::feet;
+use check::handing;
 use check::into::{field, holds_elements, holds_shape, referent, unboxed};
 use check::kind::{MOST, parts_of};
 use check::moves::{place_of};
@@ -24,7 +26,7 @@ use check::path;
 use check::path::{Place, Step};
 use check::raw::{holds_raw};
 use check::row::{Follow, Unit_};
-use check::types::{Region, Ty, TyId};
+use check::types::{Inst, ParamId, Region, Ty, TyId, UNIT};
 use elab::name::{Name};
 use table::{rows};
 use check::told::{DeriveHears, DeriveTells, Hearing, Hears, Tells, Words, stepped, steps};
@@ -108,6 +110,10 @@ struct Ran {
     aim: Aim,
     // Whether what it points to holds a shape.
     shape: Bool,
+    // Whether another borrow than the parameter leads there: what is written of it is then of everything.
+    named: Bool,
+    // Whether a closure that the unit hands on does so, wherever that runs: it may change a shape there too.
+    handed: Bool,
     // The parameters that what is handed besides leads to, which that may come to hold a borrow of.
     beside: Buf<u32>,
     // The unit's own parameters that number a slot where the callee's do, which nothing writes.
@@ -123,6 +129,8 @@ pub struct Prints {
     footed: Buf<ValId>,
     // What the call before was given that may hold all it was given, and may write through it.
     given: Buf<ValId>,
+    // The `&mut`s that a `let` or a `match` names, whose uses each say what they write (clause 12).
+    named: Buf<ValId>,
 }
 
 // The most steps a path has.
@@ -138,7 +146,14 @@ impl Prints {
         for (&u, s) in f.all_shown().iter() {
             if let Some(d) = units.as_mut_slice().get_mut(u) { *d = s.done.clone() }
         };
-        Prints { units, ran: Buf::new(), holding, footed: Buf::new(), given: Buf::new() }
+        Prints {
+            units,
+            ran: Buf::new(),
+            holding,
+            footed: Buf::new(),
+            given: Buf::new(),
+            named: Buf::new(),
+        }
     }
 
     // How many of the borrows handed on are noted.
@@ -190,15 +205,18 @@ impl Prints {
             if w.param != r.param { continue };
             writes = true;
             for to in &r.aim.to {
-                let at = joined(&to.at, &w.at, &r.ints);
+                let at = if r.named { Buf::new() } else { joined(&to.at, &w.at, &r.ints) };
                 more |= self.writes(r.of, Print { param: to.param, at })
             }
         };
         if writes {
             if r.aim.raw { more |= self.raws(r.of) };
-            for &param in &r.beside { more |= self.writes(r.of, Print { param, at: Buf::new() }) }
+            for &param in &r.beside { more |= self.writes(r.of, Print { param, at: Buf::new() }) };
+            for &param in &r.aim.behind {
+                more |= self.writes(r.of, Print { param, at: Buf::new() })
+            }
         };
-        if r.shape && done.shapes.contains(&r.param) {
+        if writes && r.handed || r.shape && done.shapes.contains(&r.param) {
             for to in &r.aim.to { more |= self.shapes(r.of, to.param) };
             for &p in &r.aim.behind { more |= self.shapes(r.of, p) }
         };
@@ -272,26 +290,31 @@ handler Written(b: &mut Prints) for Along with Alloc, Panic {
         let u = cx.here.row;
         ran(cx, s, self.b);
         match cx.here.trace.rows[act].act {
-            Stores(p, _, _) | Writes(p) => {
+            Stores(p, _, _) => {
                 let ty = shaped(cx, p);
                 let a = aim_of(cx, s, p);
                 stores(self.b, u, a, ty)
+            },
+            // Where the closure's body changes a shape says so itself.
+            Writes(p) => {
+                let a = aim_of(cx, s, p);
+                stores(self.b, u, a, false)
             },
             Takes(v, l) => {
                 if !(l.mode is Mutability::Mut) && !l.capture { return };
                 if l.capture {
                     // What is written through a borrow that a closure captured is not followed.
                     let root = l.place.root;
+                    let code = cx.here.trace.literal(v);
+                    if let Some(to) = code.and_then(|b| cx.here.trace.lends_only(b, root)) {
+                        return lent_on(cx, s, self.b, Node::Local(root), &to, false)
+                    };
                     if !origin::is_local(root) || !cx.has_mut(cx.local_of(root).ty) { return };
                     let os = s.reach(cx, Node::Local(root));
-                    // One that writes through it may change a shape there.
-                    let t = &cx.here.trace;
-                    let writes = t.literal(v).is_some_and(
-                        |b| t.written(b).iter().any(|p| p.root == root),
-                    );
-                    return if writes { whole(cx, self.b, &os) } else { all(cx, self.b, u, &os) }
+                    // Where the body changes a shape says so itself.
+                    return all(cx, self.b, u, &os)
                 };
-                if self.b.footed.contains(&v) { return };
+                if self.b.footed.contains(&v) || self.b.named.contains(&v) { return };
                 let raw = passes_raw(cx, l.place);
                 let a = aim_of(cx, s, l.place);
                 stores(self.b, u, a, raw)
@@ -349,6 +372,16 @@ pub fn notes(cx: &mut Cx, n: &Followed, b: &mut Prints) with Alloc, Panic {
             b.footed.extend_from_slice(rows(&cx.here.trace.lists, c.args))
         }
     };
+    b.named.clear();
+    for r in &cx.here.trace.rows {
+        match r.act {
+            Act::Binds(l, v) if cx.ty(cx.local_of(l).ty) is Ty::Borrow(Mutability::Mut, _) => {
+                b.named.push(v)
+            },
+            Act::Over(v) => b.named.push(v),
+            _ => (),
+        }
+    };
     for i in 0..cx.here.raws.len() {
         let w = cx.here.raws[i];
         if cx.locals.iter().any(|l| l.region == Some(w.region)) { continue };
@@ -394,15 +427,18 @@ fn param(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
     place_of(cx, l)
 }
 
-// The fields below the borrow its root is, where `p` is past no other.
+// The fields below the borrow its root is, where `p` is past no other but to a field of what that points to.
 fn below(cx: &Cx, p: Place) -> Option<Buf<Mark>> with Alloc, Panic {
     let Some((Step::Star, on)) = rows(&cx.here.trace.steps, p.steps).split_first() else {
         return None
     };
     let out: Buf<Mark> = Buf::new();
-    for s in on {
-        let Step::Field(f) = *s else { return None };
-        out.push(Mark::Field(f))
+    for s in on, i in 0usize.. {
+        match *s {
+            Step::Field(f) => out.push(Mark::Field(f)),
+            Step::Star | Step::Handle(_) if on.get(i +| 1) is Some(Step::Field(_)) => (),
+            _ => return None,
+        }
     };
     Some(out)
 }
@@ -478,10 +514,11 @@ fn stores(b: &mut Prints, u: usize, a: Aim, reshapes: Bool) with Alloc, Panic {
         };
         b.writes(u, p.clone());
     };
-    if reshapes {
-        for &p in &a.behind {
-            b.shapes(u, p);
-        }
+    for &param in &a.behind {
+        if reshapes {
+            b.shapes(u, param);
+        };
+        b.writes(u, Print { param, at: Buf::new() });
     }
 }
 
@@ -531,8 +568,19 @@ fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
         if v == NONE { continue };
         let ty = cx.here.trace.val(v).0;
         let is_fn = c.what is Callee::Fn(_);
+        // Whoever runs a closure writes nothing through what its body only reads.
+        if !(c.what is Built(_)) && let Some(code) = cx.here.trace.literal(v) {
+            for &l in &captures(cx, code) {
+                if !may_write(cx, cx.local_of(l).ty) { continue };
+                if let Some(to) = cx.here.trace.lends_only(code, l) {
+                    lent_on(cx, s, b, Node::Local(l), &to, true)
+                } else {
+                    whole(cx, b, &s.reach(cx, Node::Local(l)))
+                }
+            };
+            continue
+        };
         if cx.ty(ty) is Ty::Fn(_) {
-            // Its type does not say that what it captured is only read.
             if is_fn { all(cx, b, u, &s.reach(cx, Node::Val(v))) };
             continue
         };
@@ -543,14 +591,17 @@ fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
         if !is_mut {
             // What holds one, or may, may write all it leads to.
             // A built-in stores what it is given, and writes through no part of it.
-            let writes = if is_fn {
-                may_write(cx, ty)
+            let writes = if let Callee::Fn(f) = c.what {
+                may_write(cx, ty) && !only_reads(cx, f, i, ty)
             } else {
                 !(c.what is Built(_)) && cx.has_mut(ty)
             };
             if writes {
                 all(cx, b, u, &s.reach(cx, Node::Val(v)));
                 if is_fn { b.given.push(v) }
+            } else if let Callee::Fn(f) = c.what && handing::holds_locked(cx, ty) {
+                // What it writes under a lock there, its entry says.
+                lent_on(cx, s, b, Node::Val(v), &Buf::from_slice(&[(f, i)]), false)
             };
             continue
         };
@@ -561,7 +612,7 @@ fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
             let os = s.reach(cx, Node::Val(v));
             if !is_fn && os.iter().all(|o| is_raw(cx, o.node)) {
                 b.raws(u);
-            } else {
+            } else if !is_fn {
                 all(cx, b, u, &os)
             };
             if !is_fn && !(c.what is Built(_)) {
@@ -586,14 +637,18 @@ fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
             for o in &of { outer(cx, o.node, &mut to) };
             Aim { to, behind: Buf::new(), raw, element: is_element(s, Node::Val(v)) }
         };
-        // One through another borrow is of all the parameter points to, whatever the callee writes.
-        if let (true, Some(p)) = (is_fn, place) && param(cx, p.root).is_none() {
-            for q in &aim.to {
-                b.writes(u, q.clone());
-            }
-        };
+        // One through another borrow than the parameter is of all that points to, and what it holds may lead
+        // there as well.
+        let direct = place.is_some_and(|p| param(cx, p.root).is_some()) && !aim.to.is_empty();
+        let named = is_fn && !direct && (place.is_none() || aim.behind.is_empty());
         let to = referent(cx, ty) ?? continue;
-        let shape = holds_shape(cx, to) && !aim.element;
+        if named {
+            // What holds no `&mut` by its type leads no further, whatever the call left there.
+            let deep = cx.has_mut(to);
+            for &n in &lent_through(s, v, deep) { outer(cx, n, &mut aim.to) }
+        };
+        // A function's entry says whether it changes one, behind what `&mut`s its type leads to as well.
+        let shape = !aim.element && (holds_shape(cx, to) || is_fn && cx.has_mut(to));
         match c.what {
             Callee::Fn(f) => {
                 // To lend it writes no more than the struct it is a field of has it.
@@ -607,7 +662,17 @@ fn called(cx: &mut Cx, k: u32, s: &Nodes, b: &mut Prints) with Alloc, Panic {
                     for q in &aim.to { if !lent.contains(&q.param) { lent.push(q.param) } }
                 };
                 let beside: Buf<u32> = if holds { lent.clone() } else { Buf::new() };
-                b.ran.push(Ran { of: u, to: f, param: i, aim, shape, beside, ints: ints.clone() })
+                b.ran.push(Ran {
+                    of: u,
+                    to: f,
+                    param: i,
+                    aim,
+                    shape,
+                    named,
+                    handed: false,
+                    beside,
+                    ints: ints.clone(),
+                })
             },
             _ => stores(b, u, aim, shape && !lends),
         }
@@ -666,30 +731,122 @@ fn is_open(cx: &mut Cx, g: FnId, t: TyId) -> Bool with Alloc, Panic {
     false
 }
 
+// Where code handed `v`, an `&mut`, may write by that and, where `deep`, by those that it leads to.
+fn lent_through(s: &Nodes, v: ValId, deep: Bool) -> Buf<Node> with Alloc, Panic {
+    let (out, left): (Buf<Node>, Buf<Node>) = (Buf::new(), Buf::from_slice(&[Node::Val(v)]));
+    while let Some(n) = left.pop() {
+        for o in &s.of(n) {
+            if !o.exclusive || out.contains(&o.node) { continue };
+            out.push(o.node);
+            if deep { left.push(o.node) }
+        }
+    };
+    out
+}
+
+// The functions `to` may write there as each does by its parameter, where that is what `of` holds: a local
+// that a closure captured and hands them where it runs, or an operand. That is by another borrow than the
+// unit's parameter.
+fn lent_on(cx: &Cx, s: &Nodes, b: &mut Prints, of: Node, to: &Buf<(FnId, u32)>, handed: Bool) with
+    Alloc,
+    Panic,
+{
+    let aim = Aim { to: Buf::new(), behind: Buf::new(), raw: false, element: false };
+    for o in &s.reach(cx, of) { outer(cx, o.node, &mut aim.to) };
+    for &(f, param) in to {
+        let r = Ran {
+            of: cx.here.row,
+            to: f,
+            param,
+            aim: aim.clone(),
+            shape: true,
+            named: true,
+            handed,
+            beside: Buf::new(),
+            ints: Buf::new(),
+        };
+        b.ran.push(r)
+    }
+}
+
+// The locals that closure `b` captures.
+fn captures(cx: &Cx, b: usize) -> Buf<LocalId> with Alloc, Panic {
+    let t = &cx.here.trace;
+    let out: Buf<LocalId> = Buf::new();
+    for r in &t.rows {
+        let Takes(v, l) = r.act else { continue };
+        let root = l.place.root;
+        if !l.capture || !origin::is_local(root) || t.literal(v) != Some(b) { continue };
+        if !out.contains(&root) { out.push(root) }
+    };
+    out
+}
+
+// Whether `f` writes nothing through its parameter `i`, a shared borrow given one of type `t`, that its
+// entry does not say (clause 12). What a type parameter hides there is its caller's to ask (clause 13).
+fn only_reads(cx: &mut Cx, f: FnId, i: u32, t: TyId) -> Bool with Alloc, Panic {
+    let of = cx.prog.fun(f);
+    let p = rows(&cx.prog.params, of.params).get(usize::from(i)) ?? return false;
+    if !(cx.ty(p.ty) is Ty::Borrow(Mutability::Shared, _)) { return false };
+    let (all, plain): (Buf<ParamId>, Inst) = (Buf::new(), Inst::new());
+    cx.prog.types_of(of.tparams, &mut all);
+    for &q in &all { plain.types.push((q, UNIT)) };
+    let u = cx.types.at(p.ty, &plain);
+    if leads_out(cx, u, Leads::Untold) { return false };
+    !(feet::is_shown(cx, f, usize::from(i)) && handing::holds_locked(cx, t))
+}
+
+// How code has the value it may write through.
+enum Leads: forget copy {
+    Held,
+    // Behind a shared borrow: an `&mut` there is read by (W-Type clause 15), but the payload of a mutex.
+    Frozen,
+    // Under a lock.
+    Locked,
+    // The same as `Frozen`, where an entry says what is written under a lock.
+    Untold,
+}
+
 // Whether code given a value of type `t` may write what a field names through it.
 fn may_write(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     if let Some(&b) = cx.holds.written.get(t) { return b };
-    let b = leads_out(cx, t);
+    let b = leads_out(cx, t, Leads::Held);
     cx.holds.written.insert(t, b);
     b
 }
 
-fn leads_out(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
-    let (left, met): (Buf<TyId>, HashSet<TyId>) = (Buf::new(), HashSet::new());
-    left.push(t);
-    while let Some(t) = left.pop() {
-        if !met.insert(t) { continue };
+fn leads_out(cx: &mut Cx, t: TyId, how: Leads) -> Bool with Alloc, Panic {
+    let (left, met): (Buf<(TyId, Leads)>, HashSet<(TyId, u8)>) = (Buf::new(), HashSet::new());
+    left.push((t, how));
+    while let Some((t, how)) = left.pop() {
+        let n = match how {
+            Held => 0u8,
+            Frozen => 1,
+            Locked => 2,
+            Untold => 3,
+        };
+        if !met.insert((t, n)) { continue };
         if MOST < met.len() { return true };
+        let within = match (cx.ty(t), how) {
+            (Ty::Borrow(Mutability::Mut, _), Leads::Held | Leads::Locked) => return true,
+            (Ty::Borrow(Mutability::Shared, u), Leads::Held) => Some((u, Leads::Frozen)),
+            (Ty::Mutex(u), Leads::Frozen) => Some((u, Leads::Locked)),
+            (Ty::Borrow(_, u) | Ty::Boxed(_, u) | Ty::Mutex(u) | Ty::Array(_, u), _) => Some(
+                (u, how),
+            ),
+            _ => None,
+        };
+        if let Some(w) = within {
+            left.push(w);
+            continue
+        };
         match cx.ty(t) {
-            Ty::Borrow(Mutability::Shared, u)
-            | Ty::Boxed(_, u)
-            | Ty::Mutex(u)
-            | Ty::Array(_, u) => left.push(u),
-            Ty::Named(_, _, _) => parts_of(&cx.prog, &mut cx.types, t, &mut left),
-            Ty::Borrow(Mutability::Mut, _)
-            | Ty::Ref(_, _)
-            | Ty::Rc(_, _, _)
-            | Ty::Gen(_, _) => return true,
+            Ty::Named(_, _, _) => {
+                let ps: Buf<TyId> = Buf::new();
+                parts_of(&cx.prog, &mut cx.types, t, &mut ps);
+                for &p in &ps { left.push((p, how)) }
+            },
+            Ty::Ref(_, _) | Ty::Rc(_, _, _) | Ty::Gen(_, _) => return true,
             Ty::Fn(_)
             | Ty::Dyn(_, _, _, _)
             | Ty::Cont(_, _)
@@ -713,6 +870,20 @@ pub fn solved(cx: &mut Cx, f: &Follow, b: &mut Prints) with Alloc, Panic {
     for r in &ran {
         if f.known(r.to).is_none() && !known.contains_key(&r.to.0) {
             known.insert(r.to.0, said(cx, r.to));
+        }
+    };
+    // What a body writes under the lock of a mutex that it is lent, check::feet found (clause 11).
+    for u in 0..b.units.len() {
+        let Unit_::Fn(g) = f.code_at(u) else { continue };
+        for i in 0..cx.prog.fun(g).params.len {
+            let t = rows(&cx.prog.params, cx.prog.fun(g).params)[i].ty;
+            if !(cx.ty(t) is Ty::Borrow(Mutability::Shared, _)) || !feet::locks(cx, g, i) {
+                continue
+            };
+            b.writes(u, Print { param: i, at: Buf::new() });
+            if cx.feet.did(g).is_some_and(|d| d.shapes.contains(&i)) {
+                b.shapes(u, i);
+            }
         }
     };
     let own: Buf<Done> = b.units.clone();

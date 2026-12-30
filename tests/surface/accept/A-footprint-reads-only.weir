@@ -1,0 +1,40 @@
+// surface-only A-footprint-reads-only ✅ R-Loan: a function that only reads through its `&mut`, by a shared borrow handed on, a `let`, a `match` binder, a closure or a closure within one, writes nothing, so a borrow kept across its call lives on; so does one kept across a lock whose body only reads, and a closure writes nothing one of its captures only lends (R-Footprint clause 12, decision 17070) (value 74)
+struct S { w: &mut Box<Int>, n: Int }
+impl S { fn val(&self) -> Int { **self.w } }
+fn val(s: &S) -> Int { **s.w }
+fn each<F: Fn(Int)>(n: Int, f: F) with F::E { f(n) }
+fn held(s: &S, say: fn(Int) -> Bool) -> Bool { say(s.n) }
+fn hands(s: &mut S) -> Int { val(s) }
+fn names(s: &mut S) -> Int { let t = s; val(t) }
+fn binds(o: &mut Option<S>) -> Int { match o { Some(s) => **s.w, None => 0 } }
+fn closes(s: &mut S) -> Int { let g = || val(s); g() }
+fn within(s: &mut S, k: Option<Int>) -> Bool { held(s, |u| k.is_some_and(|i| val(s) > i +% u)) }
+fn calls() -> Int with Alloc {
+    let x = Box::new(1);
+    let s = S { w: &mut x, n: 0 };
+    let p = &**s.w;
+    let sum = hands(&mut s) +% names(&mut s) +% closes(&mut s) +% (if within(&mut s, Some(0)) { 1 } else { 0 });
+    sum +% *p
+}
+fn payload() -> Int with Alloc {
+    let x = Box::new(5);
+    let o = Some(S { w: &mut x, n: 0 });
+    binds(&mut o)
+}
+fn locks() -> Int with Alloc, Lock {
+    let x = Box::new(10);
+    let s = S { w: &mut x, n: 7 };
+    let m = mutex(&mut s);
+    let p = &**s.w;
+    let a = m.with_lock(|t| t.val());
+    let b = m.with_lock(|t| val(*t));
+    a +% b +% *p
+}
+fn captures() -> Int {
+    let k = 17;
+    let m = &k;
+    let to = 0;
+    each(0, |_n| { to = *m });
+    to +% *m
+}
+fn main() -> Int with Alloc, Lock { calls() +% payload() +% locks() +% captures() }

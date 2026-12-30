@@ -239,6 +239,52 @@ pub fn shared(cx: &Cx, c: Name, at: u32) -> Told with Alloc, Panic {
     t.note(at, "read here while the `with` body runs")
 }
 
+// Whose code enters a capability beside a task: a function, a handler, the box or callback that this local
+// is, or the glue of a value that ends here.
+pub enum Runs: forget copy {
+    Fn(FnId),
+    Handler(HandlerId),
+    Code(LocalId),
+    Glue,
+}
+
+// What such code enters: this instance, or the closure that it is handed as this argument.
+pub enum Enters: forget copy {
+    Of(InstId),
+    Arg(usize),
+}
+
+// Such code enters `d` while it writes `w`, which what `d` holds reaches.
+pub fn enters(cx: &Cx, by: Runs, d: Enters, w: Storage) -> Told with Alloc, Panic {
+    let who = match by {
+        Fn(g) => String::from_fmt(f"`{show::text(cx, cx.prog.fun(g).name)}`"),
+        Handler(h) => String::from_fmt(f"`{show::text(cx, cx.prog.handler(h).name)}`"),
+        Code(l) => String::from_fmt(f"`{named(cx, l)}`"),
+        Glue => String::from_str("this"),
+    };
+    let (does, name) = match d {
+        Enters::Of(d) => ("enters", String::from_fmt(f"`{say_loan::instance(cx, d)}`")),
+        Arg(i) => ("calls", String::from_fmt(f"the closure of argument {i + 1}")),
+    };
+    let (what, apart) = match w {
+        Storage::Of(r) => (String::from_fmt(
+            f"storage of region `{show::region(cx, r)}`",
+        ), ", or keep what it reads in an arena of its own"),
+        Past(t) => (String::from_fmt(f"the storage behind `{show::ty(cx, t)}`'s values"), ""),
+    };
+    told(
+        f"{who} {does} {name} while it writes {what}, one of the two in a task that may run on another thread, and {name} reads that storage: a data race (share it through `Atomic` or `Mutex`{apart})",
+    )
+}
+
+// The clause of `op` calls `n`, a callback that it is handed, beside what writes.
+pub fn handed(cx: &Cx, op: Name, n: Name) -> Told with Alloc, Panic {
+    let n = show::text(cx, n);
+    told(
+        f"clause `{show::text(cx, op)}` calls op argument `{n}` beside a write of region storage, one of the two in a task that may run on another thread; the perform site cannot check that `{n}` reaches none of that storage (write it before the task's hand-over, or once its executor's `with` ended)",
+    )
+}
+
 fn named(cx: &Cx, l: LocalId) -> String with Alloc, Panic {
     if l == SELF { String::from_str("self") } else { show::local(cx, l) }
 }

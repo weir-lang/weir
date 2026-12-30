@@ -800,8 +800,12 @@ impl<'p> Checker<'p> {
                     .chain(own)
                     .collect()
             }
-            None if *ty == instance => {
-                // Storage only its shared loans lend is written through a cell it holds alone.
+            None if matches!(ty, Ty::Borrow(..)) && self.has_mut_borrow(ty) && *ty != instance => {
+                self.frontier(ctx, flow, (Some(ty), Taken::Fresh), origins)
+            }
+            None if *ty == instance || self.has_mut_borrow(ty) => {
+                // Storage only its shared loans lend is written through a cell it holds alone:
+                // of a closure's captures, one it reads through is no part of one it writes.
                 let given = |x: &usize| ctx.may_hold_only(x);
                 let own = (ctx.own_loans(flow, origins).into_iter())
                     .chain(flow.reach(origins).into_iter().filter(given))
@@ -813,16 +817,10 @@ impl<'p> Checker<'p> {
                         self.has_mut_borrow(&lent)
                     })
                 };
-                let mut to = self.frontier(ctx, flow, (None, Taken::Stored), origins);
+                let by = (*ty != instance).then_some(ty);
+                let mut to = self.frontier(ctx, flow, (by, Taken::Stored), origins);
                 to.retain(|&x| !frozen.contains(&x) || cell(x));
                 to
-            }
-            None if self.has_mut_borrow(ty) => {
-                let held = match ty {
-                    Ty::Borrow(..) => Taken::Fresh,
-                    _ => Taken::Stored,
-                };
-                self.frontier(ctx, flow, (Some(ty), held), origins)
             }
             // A value that reaches no `&mut` but through frozen storage writes nothing: the
             // `&mut`s a shared borrow's referent holds are not written through it.
