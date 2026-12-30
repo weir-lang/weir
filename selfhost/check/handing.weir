@@ -973,7 +973,18 @@ pub fn written(
     let b = code ?? {
         if !cx.has_mut(t) { return drawn_by(cx, r, t, of) };
         let first = r.u.frontier(cx, Some(t), Taken::Fresh, of);
-        return r.u.mut_reach(cx, first)
+        // An `&mut` among some elements is written through too, and its loan alone says where they lie.
+        let among: BitSet<Dep> = BitSet::new();
+        for d in &first {
+            if let Some(l) = r.u.loan(d) && l.excl && l.at.part.is_some() {
+                among.union_with(&l.at.storage());
+            }
+        };
+        among.difference_with(&first);
+        first.union_with(&among);
+        let out = r.u.mut_reach(cx, first);
+        out.difference_with(&among);
+        return out
     };
     // A closure writes what it assigns, and through the `&mut`s it captured.
     let first: BitSet<Dep> = BitSet::new();
@@ -2208,11 +2219,20 @@ fn result(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, own: BitSet<Dep
         of.difference_with(&at.behind);
         let behind = r.u.contents(&of);
         let hs = r.u.of(d);
-        // Nor does it lose what else it holds, as a struct does that a type parameter stands for.
+        // Nor does it lose what else it holds, as a struct does that a type parameter stands for: any loan that
+        // it was not taken through, and all that such a one is of.
+        let besides: BitSet<Dep> = BitSet::new();
+        for h in &hs {
+            let x = r.u.loan(h.of) ?? continue;
+            if h.end != LIVE || at.through.contains(h.of) { continue };
+            if !excl::meets(&x.at.storage(), &of) {
+                besides.insert(h.of);
+                besides.union_with(&x.at.storage());
+            }
+        };
+        behind.union_with(&r.u.reach(&besides));
         hs.retain(|h| {
-            if h.end != LIVE || of.contains(h.of) { return false };
-            behind.contains(h.of)
-                || r.u.loan(h.of).is_none_or(|x| !excl::meets(&x.at.storage(), &of))
+            h.end == LIVE && behind.contains(h.of) && !of.contains(h.of)
         });
         r.u.put(d, hs)
     };

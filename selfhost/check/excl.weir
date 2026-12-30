@@ -6,6 +6,7 @@ use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{BitSet};
 use std::map::{HashMap};
 use ast::{Mutability};
+use check::kind::{parts_of};
 use check::cx::{Cx, LocalId, Self_, Shared};
 use check::feet::{Wrote};
 use check::into;
@@ -2342,11 +2343,12 @@ impl Lending {
 
     // `at` says where in one of the elements it goes on, whose step it takes first where it has not.
     pub fn enters(&self, cx: &mut Cx, at: &mut Spot) with Alloc, Panic {
-        if at.part.is_none() || at.path.is_empty() { return };
-        if at.path.last() is Some(At::Elements | At::Any) { return };
+        if at.part.is_none() || at.path.last() is Some(At::Elements | At::Any) { return };
         for x in &at.base {
-            let t = self.stood(cx, x).and_then(|t| self.at_path(cx, t, &at.path));
-            if t.is_some_and(|t| is_buffer(cx, t)) { return at.goes(At::Elements) }
+            let t = self.stood(cx, x) ?? continue;
+            if among(cx, t, &at.path).is_some_and(|t| is_buffer(cx, t)) {
+                return at.goes(At::Elements)
+            }
         }
     }
 
@@ -2445,6 +2447,30 @@ impl Lending {
         let s = self.stood(cx, d) ?? return true;
         self.pointing.reaches(cx, t, s)
     }
+}
+
+// The type at `path` below one of the elements of storage of type `t`, an array's having no step of their own;
+// `None` where nothing says it.
+fn among(cx: &mut Cx, t: TyId, path: &[At]) -> Option<TyId> with Alloc, Panic {
+    let one = |cx: &Cx, t: TyId| -> TyId {
+        let t = t;
+        while let Ty::Array(_, u) | Ty::Slice(u) = cx.ty(t) { t = u };
+        t
+    };
+    let t = one(cx, t);
+    for a in path {
+        let next = match a {
+            Field(f) => into::field(cx, t, *f)?,
+            Elements => {
+                let us: Buf<TyId> = Buf::new();
+                parts_of(&cx.prog, &mut cx.types, t, &mut us);
+                us.iter().find_map(|u| if let Ptr(_, e) = cx.ty(*u) { Some(e) } else { None })?
+            },
+            _ => return None,
+        };
+        t = one(cx, next)
+    };
+    Some(t)
 }
 
 // Whether the elements lent out of a value of type `t` lie behind a raw pointer that it holds, in no field
