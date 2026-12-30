@@ -31,6 +31,7 @@ use check::excl::{param_at};
 use check::entering;
 use check::handled::{once};
 use check::holds::{lies, pointees};
+use check::into;
 use check::kind::{MOST, parts_of};
 use check::meets;
 use check::meets::{MADE, Whose};
@@ -299,7 +300,7 @@ handler Notes(
     mut out: &mut Buf<Access>,
     mut uses: &mut Buf<Access>,
     turned: &mut Buf<Turned>,
-    put: &mut Buf<Turned>,
+    put: &mut Buf<Lodged>,
     mut given: &mut Buf<(u32, Storage)>,
     drawn: &mut Buf<u32>,
     olds: &Buf<(Node, Node)>,
@@ -324,7 +325,7 @@ handler Notes(
                 if !was.is_empty() {
                     let is = s.of(Node::Val(v));
                     is.retain(|o| o.own && o.ended.is_none());
-                    self.put.push(Turned { row: act, of: p.root, was, is })
+                    self.put.push(Lodged { row: act, was, is })
                 }
             }
         };
@@ -338,6 +339,32 @@ handler Notes(
             }
         };
         if let Calls(k) = cx.here.trace.rows[act].act {
+            // What code is lent of a payload, it may put there what the other operands bring.
+            if self.tasked {
+                let vs = Buf::from_slice(rows(&cx.here.trace.lists, cx.here.trace.calls[k].args));
+                for &to in &vs {
+                    if to == NONE { continue };
+                    let Ty::Borrow(Mutability::Mut, u) = cx.ty(cx.here.trace.val(to).0) else {
+                        continue
+                    };
+                    if !cx.borrows(u) { continue };
+                    let was: Buf<Origin> = Buf::new();
+                    for a in &s.of(Node::Val(to)) {
+                        let m = if let Behind(l) = a.node {
+                            cx.here.trace.lock_of(l)
+                        } else {
+                            None
+                        };
+                        if let Some(m) = m { was.extend_from_slice(&s.of(Node::Val(m.mutex))) }
+                    };
+                    was.retain(|o| o.own && o.ended.is_none());
+                    if was.is_empty() { continue };
+                    let is: Buf<Origin> = Buf::new();
+                    for &v in &vs { if v != NONE && v != to { lodges(cx, s, v, u, &mut is) } };
+                    is.retain(|o| o.own && o.ended.is_none());
+                    if !is.is_empty() { self.put.push(Lodged { row: act, was, is }) }
+                }
+            };
             let given = replace(self.given, Buf::new());
             w.gives(cx, k, &mut given);
             *self.given = given
@@ -345,6 +372,20 @@ handler Notes(
         *self.out = out;
         *self.uses = uses
     }
+}
+
+// Adds to `out` what a callee may put in storage of type `u` of operand `v`: it, where a borrow in it fits
+// one there, and what lies where it points, which the callee may read or take out.
+fn lodges(cx: &mut Cx, s: &Nodes, v: ValId, u: TyId, out: &mut Buf<Origin>) with Alloc, Panic {
+    let of = s.of(Node::Val(v));
+    let t = cx.here.trace.val(v).0;
+    let (held, room): (Buf<TyId>, Buf<TyId>) = (Buf::new(), Buf::new());
+    into::positions(cx, t, &mut held);
+    into::positions(cx, u, &mut room);
+    let fits = false;
+    for &b in &held { for &r in &room { fits |= into::may_be(cx, b, r) } };
+    if fits { out.extend_from_slice(&of) };
+    if cx.ty(t) is Ty::Borrow(_, _) { for o in &of { out.extend_from_slice(&s.of(o.node)) } }
 }
 
 // The values that a `replace` took out, and the locals that have one, each with what it was in: an owner in
@@ -390,8 +431,14 @@ fn lent_to(s: &Nodes, n: Node) -> Buf<Origin> with Alloc {
     out
 }
 
-// A store by which a part of local `of` borrows something else: what it borrowed `&mut`, or the mutex that
-// it is behind.
+// A store, or a call that may make one, by which what the mutexes `was` hold borrows `is`.
+struct Lodged {
+    row: usize,
+    was: Buf<Origin>,
+    is: Buf<Origin>,
+}
+
+// A store by which a part of local `of` borrows something else than what it borrowed `&mut`.
 struct Turned {
     row: usize,
     of: LocalId,
@@ -403,7 +450,7 @@ struct Turned {
 pub fn beside(cx: &mut Cx, f: &Follow, n: &Followed, b: &mut Besides) with Checking {
     // What the code does, and all that what it names reaches.
     let (does, uses): (Buf<Access>, Buf<Access>) = (Buf::new(), Buf::new());
-    let (turned, put): (Buf<Turned>, Buf<Turned>) = (Buf::new(), Buf::new());
+    let (turned, put): (Buf<Turned>, Buf<Lodged>) = (Buf::new(), Buf::new());
     let given: Buf<(u32, Storage)> = Buf::new();
     let drawn: Buf<u32> = Buf::new();
     let olds = taken_out(cx);
@@ -558,7 +605,7 @@ fn turns(cx: &mut Cx, tasks: &Buf<Task>, turned: &Buf<Turned>, does: &mut Buf<Ac
 }
 
 // A task that locks a mutex reads by what is put there while it may run: adds that to what it does.
-fn finds(tasks: &mut Buf<Task>, put: &Buf<Turned>) with Alloc, Panic {
+fn finds(tasks: &mut Buf<Task>, put: &Buf<Lodged>) with Alloc, Panic {
     if put.is_empty() { return };
     for i in 0..tasks.len() {
         for z in put {

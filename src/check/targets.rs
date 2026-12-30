@@ -293,7 +293,16 @@ impl<'p> Checker<'p> {
             .filter(|l| own.contains(l) && lies_in(l, point) || below(l))
             .filter(|l| !mutable || excl(l))
             .collect();
-        own = ctx.outermost(own);
+        let kept = ctx.outermost(own.clone());
+        // One taken through another says where that one points only as far as it covers its
+        // place: of the `&mut`s a table holds, the rows' was taken through the cells' (each row
+        // holds one) and lends other storage.
+        let covers = |l: usize| {
+            let at = &ctx.nodes.loans[&l];
+            (at.base.difference(&at.behind))
+                .all(|x| kept.iter().any(|k| ctx.nodes.loans[k].base.contains(x)))
+        };
+        own.retain(|&l| kept.contains(&l) || !covers(l));
         through.extend(own.iter().copied());
         through.extend(ctx.gone_past(&own).into_iter().filter(excl));
         // Storage no loan lends: an `&mut` parameter's referent, a clause's frame, and a

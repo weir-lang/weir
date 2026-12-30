@@ -15,6 +15,7 @@ use check::decl::{FnId, HandlerId, Op};
 use check::entry_moves;
 use check::frames;
 use check::moves::{Arg, Hold, Keeper, Moves, Point, Runs, Taken, Whose, answers_pinned, is_answer};
+use check::nature;
 use check::nature::{NATURES, Nature};
 use check::origin;
 use check::portable;
@@ -26,7 +27,7 @@ use check::say_bound;
 use check::say_bound::{because};
 use check::say_move;
 use check::say_move::{Past, Route, Under};
-use check::spawn::{crosses, is_portable};
+use check::spawn::{crosses, is_portable, undecided};
 use check::supply::{Need, What};
 use check::types::{Inst, Ty, TyId};
 use elab::name;
@@ -550,7 +551,7 @@ impl Judge {
         let found: Buf<(Mover, u32, Cause)> = Buf::new();
         let args = rows(&self.m.args, p.args);
         if let Runs::Op(b, op, _) = p.runs {
-            if args.iter().any(|a| a.to is Taken::Task) && crosses(cx, &self.f, u, b, op) {
+            if args.iter().any(|a| a.to is Taken::Task) && self.sends(cx, u, b, op) {
                 for &d in &self.f.executors(cx, u, b, op) {
                     let By::Param(i) = d else { continue };
                     for &(h, _, _, fixed) in &self.lent(cx, u, p) {
@@ -601,6 +602,28 @@ impl Judge {
         news
     }
 
+    // Whether what runs op `op` of `b` may start a task on another thread, where the callers of `u` may choose
+    // one that does.
+    fn sends(&self, cx: &Cx, u: usize, b: By, op: Name) -> Bool with Alloc, Panic {
+        crosses(cx, &self.f, u, b, op)
+            || undecided(cx, &self.f, u, b, op).iter().any(|&i| self.may_cross(cx, u, i))
+    }
+
+    // Whether capability parameter `i` of `u` may be supplied by a `cross` handler: one whose bound says
+    // nothing of it may, but of a `pub` function,
+    // or where its code already asks that it is not (R-Bound).
+    fn may_cross(&self, cx: &Cx, u: usize, i: u32) -> Bool with Panic {
+        let t = cap_at(cx, self.f.caps_of(cx, u), i) ?? return false;
+        let public = if let Unit_::Fn(g) = self.f.units[u].is {
+            cx.prog.fun(g).public
+        } else {
+            false
+        };
+        let is = What::Is(Nature::Local);
+        !nature::says(cx, t, public, Nature::Local)
+            && !self.needs.iter().any(|n| n.0 == u && n.1.of == i && n.1.is == is)
+    }
+
     // The same of a task that it gives one that may run it on another thread.
     fn runners(&self, cx: &Cx, u: usize, m: Mover, caps: &Buf<By>) -> Buf<Mover> with Alloc, Panic {
         let out: Buf<Mover> = Buf::new();
@@ -609,11 +632,7 @@ impl Judge {
             return out
         };
         match caps[..].get(usize::from(i)).copied() ?? return out {
-            By::Param(j) => {
-                let t = cap_at(cx, self.f.caps_of(cx, u), j) ?? return out;
-                let ins = cx.types.opt_ins.at(cx.types.bound_of(t.bound).opt_in);
-                if ins.iter().any(|x| *x is BoundOptIn::Cross) { out.push(Mover::Param(j)) }
-            },
+            By::Param(j) => { if self.may_cross(cx, u, j) { out.push(Mover::Param(j)) } },
             Installed(h, _, _) => if cx.prog.handler(h).dispatch is Dispatch::Cross {
                 out.push(Mover::Itself)
             },
@@ -1301,7 +1320,7 @@ impl Judge {
         let out: Buf<(Hold, Whose, Route, Bool)> = Buf::new();
         let (crosses, open) = if let Runs::Op(b, op, _) = p.runs {
             let by = self.f.executors(cx, u, b, op);
-            (crosses(cx, &self.f, u, b, op), by.iter().all(|b| *b is By::Param(_)))
+            (self.sends(cx, u, b, op), by.iter().all(|b| *b is By::Param(_)))
         } else {
             (false, false)
         };

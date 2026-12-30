@@ -572,7 +572,9 @@ fn writes(cx: &mut Cx, r: &mut Run, c: &Called, vs: &Buf<ValId>, feet: &Buf<Foot
             }
         };
         // What the `&mut`s held there lead to: no loan ends that is held there (clause 15).
-        let behind = r.u.behind(cx, &s.base);
+        let behind: BitSet<Dep> = BitSet::new();
+        // One of them may lead to another.
+        for d in &s.base { behind.union_with(&r.u.behind(cx, &only(d))) };
         // What a call answered may lead there itself, and its loan has that in its base.
         behind.union_with(&s.behind);
         keep.union_with(&r.u.loans_of(&of));
@@ -595,7 +597,14 @@ fn writes_locked(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) 
         if !may_lock_through(cx, c, (i, a.ty)) { continue };
         r.u.lockers.push((e.line, number(i)));
         let there: BitSet<Dep> = BitSet::new();
-        for d in &a.reach {
+        // A borrow of some elements says by its loan alone what storage they are in.
+        let near = a.reach.clone();
+        for l in &a.reach {
+            if let Some(l) = r.u.loan(l) {
+                near.union_with(&l.at.base);
+            }
+        };
+        for d in &near {
             if !r.u.is_storage(d) { continue };
             if types_at(cx, r, d).iter().any(|t| holds_locked(cx, *t)) {
                 there.insert(d);

@@ -122,7 +122,7 @@ fn layers(cx: &Cx, t: TyId) -> u32 with Panic {
 
 // The type of the storage at `s`, where its fields are known.
 fn type_at(cx: &mut Cx, s: Spot) -> Option<TyId> with Alloc, Panic {
-    if s.root is SELF | ANYWHERE { return None };
+    if !is_local(s.root) || !cx.has_local(s.root) { return None };
     let t = cx.local_of(s.root).ty;
     for &s in &Buf::from_slice(cx.here.terms.steps.at(s.steps)) {
         let Step::Field(f) = s else { return None };
@@ -194,6 +194,11 @@ fn fields_past(cx: &mut Cx, p: &Place) -> (u32, usize) with Alloc, Panic {
 
 // The same, and that storage as the local at `a`, a borrow, names it.
 fn past(cx: &mut Cx, a: Aim, out: &mut Buf<Aim>) with Alloc, Panic {
+    // A block that ended took its local with it, and a path that left it may still point there.
+    if is_local(a.to.root) && !cx.has_local(a.to.root) {
+        let any = anywhere(cx);
+        return add(out, any)
+    };
     // What a borrow in a field leads to is known by the path through that field too.
     if let Some(t) = type_at(cx, a.to)
         && (layers(cx, t) != 0 || a.below && hands::may_write(cx, t))
@@ -377,7 +382,8 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
                         for x in &c.args, i in 0u64.. {
                             if i < 64 && bits >> i & 1 == 0 { continue };
                             let all = within(cx, x);
-                            // It may answer what lies behind a borrow that it was handed.
+                            // It may answer what lies behind a borrow that it was handed, or one that lay
+                            // there, moved out.
                             onward(cx, &mut all);
                             for a in &all {
                                 add(out, Aim {
@@ -456,6 +462,20 @@ fn gather(cx: &mut Cx, e: &Expr, out: &mut Buf<Aim>) with Alloc, Panic {
 // Local `l` holds the borrows `to` from here on, and no other.
 pub fn gives(cx: &mut Cx, l: LocalId, to: &[Aim]) with Alloc, Panic {
     cx.here.flow.truths.aims.retain(|h| h.by != l);
+    gains(cx, l, to)
+}
+
+// The locals that may hold borrows where `a` writes, and past that, as far as they are known.
+pub fn holder(cx: &mut Cx, a: Aim, out: &mut Buf<LocalId>) with Alloc, Panic {
+    let l = a.to.root;
+    if !a.exclusive || !is_local(l) || !cx.has_local(l) || out.contains(&l) { return };
+    if !cx.borrows(cx.local_of(l).ty) { return };
+    out.push(l);
+    for &b in &held(cx, l) { holder(cx, b, out) }
+}
+
+// Local `l` may hold those of `to` besides.
+pub fn gains(cx: &mut Cx, l: LocalId, to: &[Aim]) with Alloc, Panic {
     let t = cx.local_of(l).ty;
     if to.is_empty() || !cx.borrows(t) { return };
     let writes = may_write(cx, t);
