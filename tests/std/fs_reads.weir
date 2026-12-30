@@ -1,0 +1,261 @@
+// `std::fs`'s whole reads over a file system whose reads are short, interrupted and failing at every
+// position: `read_exact_at`, `Reader::read_next` as a source, `read_all_within`,
+// `read_to_end_within`, `read_to_string` and `LineBlocks` under a bound. Then a `Writer`'s cursor
+// after a write that was short and then failed: it has not moved, and the same call again leaves the
+// file as one that never failed.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs, LineBlocks};
+use std::io::{ReadBuffer, read_record};
+use std::memfs::{MemFs, root};
+use std::sim::{failing};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+// Reads and writes at most `step` bytes at a time, each second read interrupted, and fails with
+// `ENOSPC` (28) the write that starts at `full` or past it.
+handler Trickle(step: usize, full: usize, turn: &Atomic<Int>): shared strict cross for Fs with
+    Fs portable,
+{
+    fn read_at_errno(f, b, off) {
+        if self.turn.fetch_add(1, SeqCst) % 2 == 1 { return Err(4) };
+        let step = self.step;
+        let n = if step < b.len() { step } else { b.len() };
+        read_at_errno(f, &mut b[..n], off)
+    }
+    fn write_at_errno(f, b, off) {
+        if self.full <= off { return Err(28) };
+        let step = self.step;
+        let n = if step < b.len() { step } else { b.len() };
+        write_at_errno(f, &b[..n], off)
+    }
+    ..Fs
+}
+
+const NEVER: usize = 1000000;
+
+fn exact(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Free, Panic {
+    dir.write_all(b"f", b"012345")?;
+    let r = dir.open(b"f")?;
+    let w = dir.open_rw(b"f")?;
+    for step in 1..4usize {
+        let turn = atomic(0);
+        with Trickle(step, NEVER, &turn);
+        for off in 0..8usize {
+            for n in 0..7usize {
+                let b = [b'.'; 7];
+                let got = r.read_exact_at(&mut b[..n], off);
+                if n == 0 || off + n <= 6 {
+                    assert_eq(got, Ok(()));
+                    if 0 < n { assert(&b[..n] == &b"012345"[off..off + n], "the bytes") }
+                } else {
+                    assert_eq(got, Err(UnexpectedEof))
+                };
+                assert_eq(w.read_exact_at(&mut b[..n], off), got)
+            }
+        }
+    };
+    w.close()
+}
+
+#[test]
+fn exact_reads_are_whole_or_an_error() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(exact(&root().expect("a root")), Ok(()))
+}
+
+// Records and lines of a file, in turn, through its cursor.
+fn sources(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Free, Panic {
+    dir.write_all(b"f", b"aabb\nccd")?;
+    let f = dir.open(b"f")?;
+    let turn = atomic(0);
+    with Trickle(3, NEVER, &turn);
+    let (at, two) = (0usize, [0u8; 2]);
+    assert_eq(read_record(&mut two, |b| f.read_next(b, &mut at)), Ok(true));
+    assert_eq(at, 2);
+    let r = ReadBuffer::new();
+    assert(r.next_line(|b| f.read_next(b, &mut at)) == Ok(Some(b"bb\n")), "the line");
+    assert_eq(r.read_record(&mut two, |b| f.read_next(b, &mut at)), Ok(true));
+    assert(&two[..] == b"cc", "a record after it");
+    assert_eq(r.read_record(&mut two, |b| f.read_next(b, &mut at)), Err(UnexpectedEof));
+    // The error took nothing.
+    assert(r.buffer() == b"d", "the cut record is still held");
+    assert_eq(at, 8);
+    Ok(())
+}
+
+#[test]
+fn a_file_is_a_source() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(sources(&root().expect("a root")), Ok(()))
+}
+
+fn within(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc, Panic {
+    for n in 0..5usize {
+        let all = &b"01234"[..n];
+        dir.write_all(b"f", all)?;
+        for max in 0..6usize {
+            let got = dir.read_all_within(b"f", max);
+            if n <= max {
+                assert(got == Ok(Buf::from_slice(all)), "all of it")
+            } else {
+                assert(got == Err(TooLong), "refused")
+            }
+        }
+    };
+    Ok(())
+}
+
+#[test]
+fn a_file_past_the_limit_is_refused() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(within(&root().expect("a root")), Ok(()))
+}
+
+// Answers a size of 0, as a FIFO's or a `/proc` file's is.
+handler Sizeless: shared strict cross for Fs with Fs portable {
+    fn size_errno(_f) {
+        Ok(0)
+    }
+    ..Fs
+}
+
+fn unsized(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc, Panic {
+    let all: Buf<u8> = Buf::new();
+    all.resize(9000, b'x');
+    dir.write_all(b"f", &all)?;
+    let f = dir.open(b"f")?;
+    with Sizeless;
+    for max in &[8999usize, 4096, 5000, 0] {
+        let out: Buf<u8> = Buf::from_slice(b"was");
+        assert_eq(f.read_to_end_within(&mut out, *max), Err(TooLong));
+        assert_eq(out.len(), 3 + *max)
+    };
+    let out: Buf<u8> = Buf::new();
+    assert_eq(f.read_to_end_within(&mut out, 9000), Ok(9000));
+    Ok(())
+}
+
+#[test]
+fn a_file_that_hides_its_size_is_refused_as_it_comes() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(unsized(&root().expect("a root")), Ok(()))
+}
+
+fn text(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc, Panic {
+    dir.write_all(b"t", b"caf\xc3\xa9")?;
+    assert(dir.read_to_string(b"t")? == String::from_str("caf\u{e9}"), "the text");
+    dir.write_all(b"t", b"caf\xc3")?;
+    assert(dir.read_to_string(b"t") == Err(InvalidData), "a character cut");
+    assert(dir.read_to_string(b"none") == Err(NotFound), "no file");
+    Ok(())
+}
+
+#[test]
+fn text_is_checked() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(text(&root().expect("a root")), Ok(()))
+}
+
+fn bounded(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc, Panic {
+    dir.write_all(b"f", b"ab\n0123456789abcdefghij\nz\n")?;
+    let f = dir.open(b"f")?;
+    let r = LineBlocks::with_block(4);
+    r.limit_line(8);
+    assert(r.next(&f) == Ok(Some(b"ab\n")), "the short line");
+    assert(r.next(&f) == Err(TooLong), "the long one");
+    assert(r.next(&f) == Err(TooLong), "and still");
+    r.restart();
+    r.limit_line(20);
+    let n = 0usize;
+    while let Some(b) = r.next(&f)? { n += b.len() };
+    assert_eq(n, 26);
+    Ok(())
+}
+
+#[test]
+fn a_line_without_end_is_bounded() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(bounded(&root().expect("a root")), Ok(()))
+}
+
+// Every reading call with each of its operations failing in turn: the error, or the whole answer.
+fn all_ways(dir: &Dir) -> Result<usize, ErrorKind> with Fs, Alloc {
+    let b = [0u8; 4];
+    dir.open(b"f")?.read_exact_at(&mut b, 1)?;
+    let n = dir.read_all_within(b"f", 6)?.len();
+    Ok(n +% dir.read_to_string(b"f")?.byte_len())
+}
+
+#[test]
+fn every_failed_operation_is_an_error() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"f", b"012345").expect("f");
+    let n = 0;
+    loop {
+        let (got, failed) = failing(n, 5, || all_ways(&dir));
+        if !failed {
+            assert_eq(got, Ok(12));
+            break
+        };
+        // A `close` that fails has nothing to say of a file only read.
+        assert(got is Ok(12) | Err(InputOutputError), "the error or the answer");
+        n += 1
+    };
+    assert(8 < n, "it was tried")
+}
+
+// `abcdef` written two bytes a write, the write at `full` failing: the cursor's place, then what
+// the file holds after the same call again.
+fn retried(dir: &Dir, full: usize) -> Result<usize, ErrorKind> with Fs, Alloc portable, Panic {
+    let w = dir.create(b"w")?;
+    w.write_all(b"head")?;
+    {
+        let turn = atomic(0);
+        with Trickle(2, full, &turn);
+        assert_eq(w.write_all(b"abcdef"), Err(StorageFull))
+    };
+    let at = w.position();
+    w.write_all(b"abcdef")?;
+    w.write_all(b"!")?;
+    w.close()?;
+    assert(dir.read_all(b"w")? == Buf::from_slice(b"headabcdef!"), "once each");
+    Ok(at)
+}
+
+#[test]
+fn a_failed_write_leaves_the_cursor() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    for full in &[4usize, 6, 8] { assert_eq(retried(&dir, *full), Ok(4)) }
+}
+
+// The same of a `BufferedWriter`, whose `flush` writes from that cursor.
+fn flushed(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    let w = dir.create(b"w")?.buffered();
+    w.write_all(b"abcdef")?;
+    {
+        let turn = atomic(0);
+        with Trickle(2, 4, &turn);
+        assert_eq(w.flush(), Err(StorageFull))
+    };
+    w.write_all(b"gh")?;
+    w.close()?;
+    assert(dir.read_all(b"w")? == Buf::from_slice(b"abcdefgh"), "once each");
+    Ok(())
+}
+
+#[test]
+fn a_failed_flush_is_made_again() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(flushed(&root().expect("a root")), Ok(()))
+}
+
+fn main() -> usize with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    retried(&root().expect("a root"), 6).expect("written")
+}
+
+//> outcome: value 4
+//> trace:

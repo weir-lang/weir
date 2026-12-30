@@ -1,7 +1,7 @@
 //! The errors of I/O, Rust's `std::io::ErrorKind` and `std::io::Error` in a module of their own,
 //! which loads none of `std::io`'s readers and writers: every function of std that touches a
-//! device answers an [`ErrorKind`]: `copy`, one word, no allocation, an errno or one of the four
-//! kinds Rust has that no errno stands for, and [`kinded`] makes one of a device op's errno.
+//! device answers an [`ErrorKind`]: `copy`, one word, no allocation, an errno or one of the five
+//! kinds that no errno stands for, and [`kinded`] makes one of a device op's errno.
 //! [`Error`] is Rust's `io::Error` for a program's own errors, a kind and a value saying more (a
 //! `Str`, a `String` in any region, an error type of the program's own); `?` makes one from an
 //! `Err(kind)`, and its `Display` and `Debug` are Rust's (`No such file or directory (os error
@@ -15,12 +15,12 @@ use string::{Display, Fmt, put_str};
 // errno's own, `CrossesDevices`, and `LeavesDirectory`, which `std::fs` makes of the `EXDEV` of an
 // op resolving a path beneath a `Dir` (`openat2(RESOLVE_BENEATH)`'s, never a second device), so
 // the text says why the path was refused. Then the kinds with no errno
-// (decisions 10504, 10740): `UnexpectedEof` and `WriteZero`, which std's own loops answer, and
-// `InvalidData` and `Other`, which no function of std answers (std reads no text that it
-// validates, where Rust's `read_to_string` answers `InvalidData`) and which a program's own
-// errors carry, `Error::new(InvalidData, "…")`, as Rust's do.
-/// Why an I/O operation failed: the kernel's errno, named, or one of the four kinds Rust has that
-/// no errno stands for (`UnexpectedEof`, `WriteZero`, `InvalidData`, `Other`). A `match` writes
+// (decisions 10504, 10740): `UnexpectedEof`, `WriteZero` and `TooLong`, which std's own loops
+// answer, `InvalidData`, which `std::fs::Dir::read_to_string` answers as Rust's does, and `Other`,
+// which no function of std answers; a program's own errors carry the last two,
+// `Error::new(InvalidData, "…")`, as Rust's do.
+/// Why an I/O operation failed: the kernel's errno, named, or one of the five kinds that no errno
+/// stands for, Rust's `UnexpectedEof`, `WriteZero`, `InvalidData` and `Other`, and `TooLong`. A `match` writes
 /// the kind bare, `Err(NotFound)`; any errno std names no kind for is `Uncategorized(n)`.
 /// [`ErrorKind::from_errno`] makes one from the number the device answers and
 /// [`ErrorKind::errno`] gives the number back; its `Display` is glibc's `strerror` text (`No
@@ -119,8 +119,13 @@ pub enum ErrorKind: copy {
     /// [`std::fs::Writer::write_all_at`] answer (Rust's `WriteZero`, its `write_all`'s).
     WriteZero,
     /// No errno: the bytes are not what they should be, a malformed message or text that is not
-    /// UTF-8 (Rust's `InvalidData`).
+    /// UTF-8, as [`std::fs::Dir::read_to_string`] answers (Rust's `InvalidData`).
     InvalidData,
+    /// No errno: the input goes on past the limit its reader was given, as
+    /// [`std::io::read_rest`], [`std::io::ReadBuffer::read_line`] and
+    /// [`std::fs::Dir::read_all_within`] answer. A kind of its own, which Rust does not have, so
+    /// that a program tells what it refused itself from what a device refused.
+    TooLong,
     /// No errno: an error that is no other kind, as Rust's `io::Error::other` makes (Rust's
     /// `Other`; no errno maps to it, as none does in Rust).
     Other,
@@ -174,7 +179,7 @@ impl ErrorKind {
 
     /// The errno, Rust's `raw_os_error()`: `from_errno(n).errno()` is `Some(n)` for every `n`,
     /// and `None` for the kinds no system call answers (`UnexpectedEof`, `WriteZero`,
-    /// `InvalidData`, `Other`).
+    /// `InvalidData`, `TooLong`, `Other`).
     pub fn errno(&self) -> Option<Int> {
         let n = match *self {
             NotPermitted => 1,
@@ -219,6 +224,7 @@ impl ErrorKind {
             UnexpectedEof => return None,
             WriteZero => return None,
             InvalidData => return None,
+            TooLong => return None,
             Other => return None,
         };
         Some(n)
@@ -278,6 +284,7 @@ impl ErrorKind {
             UnexpectedEof => Some("unexpected end of file"),
             WriteZero => Some("write zero"),
             InvalidData => Some("invalid data"),
+            TooLong => Some("longer than the limit"),
             Other => Some("other error"),
         }
     }

@@ -1,0 +1,364 @@
+// `std::io`'s readers over a source that gives short reads, interruptions, an error and an end at
+// every position, each answer compared with what the source holds, worked out by plain arithmetic:
+// `read_exact` and `read_record`, alone and through a `ReadBuffer`; `read_rest` and `copy` under
+// every limit, `copy` into a sink with faults of its own; `read_line`, `next_line` and `skip_until`
+// over every text of up to five bytes of `a` and `\n`; then the buffer's own edges, a line of
+// exactly its size and one longer, a view read across its end.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{READ_BUFFER, ReadBuffer, copy, read_exact, read_record, read_rest, read_slice};
+use std::test::{assert, assert_eq};
+
+// An error at no position.
+const NEVER: usize = 1000000;
+
+// The source: `data`, at most `step` bytes a read, each read first interrupted once, and the error
+// `Other` at byte `fail` (none past the end), which every later read answers too.
+struct Script {
+    data: &[u8],
+    at: usize = 0,
+    step: usize,
+    fail: usize = NEVER,
+    interrupted: Bool = false,
+}
+
+impl Script {
+    fn read(&mut self, b: &mut [u8]) -> Result<usize, ErrorKind> {
+        self.interrupted = !self.interrupted;
+        if self.interrupted { return Err(Interrupted) };
+        if self.at == self.fail { return Err(Other) };
+        let n = if self.step < b.len() { self.step } else { b.len() };
+        let to_fail = self.fail -| self.at;
+        if to_fail < n { n = to_fail };
+        read_slice(self.data, &mut self.at, &mut b[..n])
+    }
+
+    // The bytes it gives before its end or its error.
+    fn gives(&self) -> &[u8] {
+        let n = if self.fail < self.data.len() { self.fail } else { self.data.len() };
+        &self.data[..n]
+    }
+
+    fn fails(&self) -> Bool {
+        self.fail <= self.data.len()
+    }
+}
+
+const DATA: [u8; 6] = [b'0', b'1', b'2', b'3', b'4', b'5'];
+
+// Calls `f` with every script over the first 0 to 5 bytes of `DATA`: reads of 1, 2 and 9 bytes, and
+// an error at each position or none.
+fn scripts(f: fn(&Script) with Panic) with Panic {
+    for len in 0..6usize {
+        for step in &[1usize, 2, 9] {
+            for fail in 0..=len + 1 { f(&Script { data: &DATA[..len], step: *step, fail }) }
+        }
+    }
+}
+
+// A copy of the script `s`, to be read from its start.
+fn again(s: &Script) -> Script {
+    Script { data: s.data, step: s.step, fail: s.fail }
+}
+
+// What filling `n` bytes from `s` answers: the end before the first byte is `false`.
+fn filled(s: &Script, n: usize) -> Result<Bool, ErrorKind> {
+    let given = s.gives().len();
+    if n <= given { return Ok(true) };
+    if s.fails() { return Err(Other) };
+    if given == 0 { Ok(false) } else { Err(UnexpectedEof) }
+}
+
+#[test]
+fn records_are_whole_or_an_error() with Alloc, Panic {
+    scripts(|s| {
+        for n in 0..5usize {
+            let b = [0u8; 5];
+            let src = again(s);
+            let got = read_record(&mut b[..n], |b| src.read(b));
+            assert_eq(got, filled(s, n));
+            if got == Ok(true) { assert(&b[..n] == &DATA[..n], "the bytes") };
+            let src = again(s);
+            let want = match filled(s, n) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(UnexpectedEof),
+                Err(e) => Err(e),
+            };
+            assert_eq(read_exact(&mut b[..n], |b| src.read(b)), want)
+        }
+    })
+}
+
+// Two records of `n` bytes through one buffer: the second starts where the first ended.
+#[test]
+fn a_buffer_gives_the_same_records() with Alloc, Panic {
+    scripts(|s| {
+        for n in 1..4usize {
+            let r = ReadBuffer::new();
+            let src = again(s);
+            let b = [0u8; 4];
+            let first = r.read_record(&mut b[..n], |b| src.read(b));
+            assert_eq(first, filled(s, n));
+            if first != Ok(true) { continue };
+            assert(&b[..n] == &DATA[..n], "the first");
+            let rest = Script { data: &s.data[n..], step: 1, fail: s.fail -| n };
+            let second = r.read_record(&mut b[..n], |b| src.read(b));
+            assert_eq(second, filled(&rest, n));
+            if second == Ok(true) { assert(&b[..n] == &DATA[n..n + n], "the second") }
+        }
+    })
+}
+
+#[test]
+fn the_rest_stops_at_its_limit() with Alloc, Panic {
+    scripts(|s| {
+        let given = s.gives();
+        for max in 0..7usize {
+            let out: Buf<u8> = Buf::from_slice(b"was ");
+            let src = again(s);
+            let got = read_rest(&mut out, max, |b| src.read(b));
+            let want = if max < given.len() {
+                Err(TooLong)
+            } else if s.fails() {
+                Err(Other)
+            } else {
+                Ok(given.len())
+            };
+            assert_eq(got, want);
+            let kept = if max < given.len() { &given[..max] } else { given };
+            assert(out.starts_with(b"was ") && &out[4..] == kept, "what was read stays")
+        }
+    })
+}
+
+// `copy` into a sink that takes one byte a write, each write first interrupted, and fails, or takes
+// nothing, once it holds `full` bytes.
+#[test]
+fn a_copy_meets_both_ends_faults() with Alloc, Panic {
+    scripts(|s| {
+        let given = s.gives();
+        for full in 0..7usize {
+            for stuck in &[true, false] {
+                let out: Buf<u8> = Buf::new();
+                let src = again(s);
+                let asked = false;
+                let got = copy(&mut [0u8; 2], 4, |b| src.read(b), |b| {
+                    asked = !asked;
+                    if asked { return Err(Interrupted) };
+                    if out.len() == full { return if *stuck { Ok(0) } else { Err(StorageFull) } };
+                    out.push(b[0]);
+                    Ok(1)
+                });
+                assert(given.starts_with(&out) && out.len() <= 4, "a prefix, within the limit");
+                match got {
+                    Ok(n) => assert(n == given.len() && n <= 4 && !s.fails(), "all of it"),
+                    Err(WriteZero) => assert(*stuck && out.len() == full, "the sink stuck"),
+                    Err(StorageFull) => assert(!*stuck && out.len() == full, "the sink full"),
+                    Err(TooLong) => assert(4 < given.len(), "past the limit"),
+                    Err(e) => {
+                        assert_eq(e, Other);
+                        assert(s.fails() && out.len() == given.len(), "the source's error")
+                    },
+                }
+            }
+        }
+    })
+}
+
+#[test]
+fn a_count_past_the_view_is_the_devices_fault() with Alloc, Panic {
+    let b = [0u8; 4];
+    assert_eq(read_exact(&mut b, |b| Ok(b.len() +% 1)), Err(InputOutputError));
+    let r = ReadBuffer::new();
+    assert_eq(r.skip_until(b'x', |b| Ok(b.len() +% 1)), Err(InputOutputError));
+    let sunk = copy(&mut b, 9, |b| Ok(b.len()), |b| Ok(b.len() +% 1));
+    assert_eq(sunk, Err(InputOutputError))
+}
+
+// The text number `k` of the `2^len` texts of `len` bytes, each `a` or `\n`.
+fn text(k: usize, len: usize) -> Buf<u8> with Alloc, Panic {
+    let t: Buf<u8> = Buf::new();
+    for i in 0..len { t.push(if (k >> i.wrap::<u32>()) & 1 == 0 { b'a' } else { b'\n' }) };
+    t
+}
+
+// Reads every text by the line, reads of `step` bytes, the error at each position or none; a line
+// of more than `max` bytes is refused and passed over.
+fn lines(step: usize, max: usize) with Alloc, Panic {
+    for len in 0..6usize {
+        for k in 0..1usize << len.wrap::<u32>() {
+            let t = text(k, len);
+            for fail in 0..=len + 1 { read_by_line(&Script { data: &t, step, fail }, max) }
+        }
+    }
+}
+
+fn read_by_line(s: &Script, max: usize) with Alloc, Panic {
+    let src = again(s);
+    let from = |b: &mut [u8]| src.read(b);
+    let r = ReadBuffer::new();
+    // What is still to be read of what the source gives.
+    let rest = s.gives();
+    let out: Buf<u8> = Buf::new();
+    loop {
+        out.clear();
+        let end = rest.find(b"\n");
+        let long = match end {
+            Some(i) => max < i,
+            None => max < rest.len(),
+        };
+        let got = r.read_line(&mut out, max, from);
+        if long {
+            assert_eq(got, Err(TooLong));
+            assert(&out[..] == &rest[..max], "the first bytes of the long line");
+            let past = r.skip_until(b'\n', from);
+            let Some(i) = end else {
+                assert_eq(past, if s.fails() { Err(Other) } else { Ok(false) });
+                return
+            };
+            assert_eq(past, Ok(true));
+            rest = &rest[i + 1..];
+            continue
+        };
+        if let Some(i) = end {
+            assert_eq(got, Ok(true));
+            assert(&out[..] == &rest[..i + 1], "the line");
+            rest = &rest[i + 1..];
+            continue
+        };
+        assert(&out[..] == rest, "the last bytes");
+        assert_eq(got, if s.fails() { Err(Other) } else { Ok(0 < rest.len()) });
+        return
+    }
+}
+
+#[test]
+fn lines_by_ones() with Alloc, Panic {
+    lines(1, 9)
+}
+
+#[test]
+fn lines_by_threes() with Alloc, Panic {
+    lines(3, 9)
+}
+
+#[test]
+fn a_limit_of_no_byte_takes_empty_lines() with Alloc, Panic {
+    lines(2, 0)
+}
+
+#[test]
+fn lines_past_a_limit_are_refused() with Alloc, Panic {
+    lines(2, 1)
+}
+
+#[test]
+fn a_limit_inside_what_is_held() with Alloc, Panic {
+    lines(9, 2)
+}
+
+// `next_line`'s views, against the same texts: an error leaves what was read of the line held.
+#[test]
+fn lines_viewed_in_place() with Alloc, Panic {
+    for k in 0..32usize {
+        let t = text(k, 5);
+        for fail in 0..7usize {
+            let s = Script { data: &t, step: 2, fail };
+            let src = again(&s);
+            let r = ReadBuffer::new();
+            let rest = s.gives();
+            loop {
+                let got = r.next_line(|b| src.read(b));
+                if let Some(i) = rest.find(b"\n") {
+                    assert(got == Ok(Some(&rest[..i + 1])), "a line");
+                    rest = &rest[i + 1..]
+                } else if s.fails() {
+                    assert(got == Err(Other) && r.buffer() == rest, "held after the error");
+                    break
+                } else {
+                    assert(got == Ok(if rest.len() == 0 { None } else { Some(rest) }), "the end");
+                    break
+                }
+            }
+        }
+    }
+}
+
+// A line of the buffer's size is viewed, one a byte longer refused until it is passed, whatever
+// was taken before it.
+#[test]
+fn a_view_is_as_long_as_the_buffer() with Alloc, Panic {
+    let whole: Buf<u8> = Buf::new();
+    whole.resize(READ_BUFFER, b'x');
+    let t: Buf<u8> = Buf::from_slice(b"ab\n");
+    t.extend_from_slice(&whole[1..]);
+    t.push(b'\n');
+    t.extend_from_slice(&whole);
+    t.extend_from_slice(b"\nend");
+    let at = 0usize;
+    let from = |b: &mut [u8]| read_slice(&t, &mut at, b);
+    let r = ReadBuffer::new();
+    assert(r.next_line(from) == Ok(Some(b"ab\n")), "the short line");
+    let n = match r.next_line(from) {
+        Ok(Some(l)) => l.len(),
+        _ => 0,
+    };
+    assert_eq(n, READ_BUFFER);
+    assert(r.next_line(from) == Err(TooLong), "one byte too long");
+    assert(r.next_line(from) == Err(TooLong), "and still");
+    assert_eq(r.buffer().len(), READ_BUFFER);
+    assert_eq(r.skip_until(b'\n', from), Ok(true));
+    assert(r.next_line(from) == Ok(Some(b"end")), "the last");
+    assert(r.next_line(from) == Ok(None), "the end")
+}
+
+// `fill` reads once and only when nothing is held, `peek` until there are enough, neither takes
+// anything; `read` hands out what is held before it reads, and `consume` stops at the end.
+#[test]
+fn views_take_nothing() with Alloc, Panic {
+    let src = Script { data: b"abcdefg", step: 3 };
+    let from = |b: &mut [u8]| src.read(b);
+    let r = ReadBuffer::new();
+    assert(r.fill(from) == Ok(b"abc"), "one read");
+    assert(r.fill(from) == Ok(b"abc"), "no other");
+    assert(r.peek(2, from) == Ok(b"ab"), "the first two");
+    r.consume(1);
+    assert(r.peek(4, from) == Ok(b"bcde"), "two reads");
+    assert(r.buffer() == b"bcdef", "all held");
+    let b = [0u8; 8];
+    assert_eq(r.read(&mut b[..2], from), Ok(2));
+    assert_eq(r.read(&mut b[2..], from), Ok(3));
+    assert(&b[..5] == b"bcdef", "in order");
+    assert(r.peek(4, from) == Ok(b"g"), "fewer at the end");
+    r.consume(9);
+    assert_eq(r.read(&mut b, from), Ok(0));
+    assert_eq(r.read(&mut b[..0], |_b| Err(Other)), Ok(0));
+    assert(r.fill(from) == Ok(b""), "the end")
+}
+
+// A read as large as the buffer goes straight to the caller's bytes.
+#[test]
+fn a_large_read_passes_the_buffer_by() with Alloc, Panic {
+    let b = [0u8; READ_BUFFER];
+    let r = ReadBuffer::new();
+    let asked = 0usize;
+    assert_eq(
+        r.read(&mut b, |b| {
+            asked = b.len();
+            b[0] = b'z';
+            Ok(1)
+        }),
+        Ok(1),
+    );
+    assert_eq(asked, READ_BUFFER);
+    assert(b[0] == b'z' && r.buffer().is_empty(), "nothing held")
+}
+
+fn main() -> usize with Panic {
+    let n = 0usize;
+    scripts(|_s| { n += 1 });
+    n
+}
+
+//> outcome: value 81
+//> trace:
