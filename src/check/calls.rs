@@ -2749,15 +2749,25 @@ impl<'p> Checker<'p> {
                 &mut past_handles,
             );
             for h in self.lock_holders(ctx, flow, o) {
-                let held_ty = match (ctx.locals[h].kind, ctx.locals[h].ty()) {
-                    (LocalKind::Referent, Ty::Borrow(_, t, _)) => (**t).clone(),
-                    (_, t) => t.clone(),
-                };
+                // A by-value parameter's referent stands for what each borrow in it points to.
+                let mut held_tys = Vec::new();
+                match (ctx.locals[h].kind, ctx.locals[h].ty()) {
+                    (LocalKind::Referent, Ty::Borrow(_, t, _)) => held_tys.push((**t).clone()),
+                    (LocalKind::Referent, t) => {
+                        self.borrow_positions(t, &mut held_tys);
+                        for b in &mut held_tys {
+                            if let Ty::Borrow(_, t, _) = b {
+                                *b = (**t).clone();
+                            }
+                        }
+                        held_tys.push(t.clone());
+                    }
+                    (_, t) => held_tys.push(t.clone()),
+                }
                 // Storage with no type of its own (handler or capability state) is typed by the
                 // argument's positions as the call instantiates them: an op, or a trait method
                 // of a type parameter's bound, may have handed out its mutex (decision 14888).
                 // A type parameter's value keeps its opaque type: no position inside it.
-                let own = self.holder_positions(&held_ty);
                 let untyped = matches!(
                     ctx.locals[h].kind,
                     LocalKind::State | LocalKind::SelfState | LocalKind::Frame
@@ -2767,18 +2777,21 @@ impl<'p> Checker<'p> {
                         .filter(|p| p.kind == PosKind::Lock)
                         .map(|p| p.ty.clone())
                         .collect(),
-                    false => own.locks_in_place().cloned().collect(),
+                    false => (held_tys.iter())
+                        .flat_map(|t| {
+                            let own = self.holder_positions(t);
+                            own.locks_in_place().cloned().collect::<Vec<_>>()
+                        })
+                        .collect(),
                 };
                 // A type parameter's value held in place lends, to a trait op of a supplied
                 // capability without declared origins that its borrow-carrying parameters
                 // hand it to, what that op's result shows (R-HandOut clause 7): a callee
                 // handed the capability may lock there.
-                let elided: Vec<Ty> = match own.opaque {
-                    true => (caps.iter())
-                        .flat_map(|c| self.elided_locks(c, &held_ty))
-                        .collect(),
-                    false => Vec::new(),
-                };
+                let elided: Vec<Ty> = (held_tys.iter())
+                    .filter(|t| self.holder_positions(t).opaque)
+                    .flat_map(|t| caps.iter().flat_map(|c| self.elided_locks(c, t)))
+                    .collect();
                 let payloads: Vec<&Ty> = (positions.iter().chain(&elided))
                     .filter(|p| self.carries_borrow(p))
                     .collect();
@@ -2792,8 +2805,6 @@ impl<'p> Checker<'p> {
                         self.payload_store(ctx, flow, (p, &BTreeSet::from([h])), span);
                     }
                 }
-                // What the payload already reaches it gains nothing from (decision 724).
-                let has = flow.reach(&BTreeSet::from([h]));
                 let leads = |x: usize| flow.reach(&BTreeSet::from([x])).contains(&h);
                 let on_way = |x: usize| {
                     only_here(x)
@@ -2806,7 +2817,7 @@ impl<'p> Checker<'p> {
                 let typed =
                     |x: usize| !elided.is_empty() || self.may_hold(ctx, flow, ctx.stood_ty(h), x);
                 let held: BTreeSet<usize> = (all.iter().copied())
-                    .filter(|&x| !has.contains(&x) && !on_way(x) && typed(x))
+                    .filter(|&x| !on_way(x) && typed(x))
                     .filter(|&x| within[i] || !only_here(x))
                     .collect();
                 let kept: BTreeSet<usize> = (payloads.iter())
@@ -2817,7 +2828,10 @@ impl<'p> Checker<'p> {
                 // of it (`Flow::elided_gains`, decision 15525). What an argument holding a
                 // borrow only inside values of that parameter hands (`mk(&y)` as a `T`),
                 // `owned` closes, whatever else the payload holds.
-                let param = self.borrow_only_in_param(&held_ty).map(|(q, _)| q);
+                let param = match &held_tys[..] {
+                    [t] => self.borrow_only_in_param(t).map(|(q, _)| q),
+                    _ => None,
+                };
                 let open = |t: &Ty| self.borrow_only_in_param(t).map(|(q, _)| q) != param;
                 let unclosed_held: BTreeSet<usize> = (held.iter().copied())
                     .filter(|x| {
@@ -2858,6 +2872,11 @@ impl<'p> Checker<'p> {
                         self.err_owned((Rule::Store, span), msg, blame, owned);
                     }
                 }
+                // What the payload already reaches it gains nothing from (decision 724), though a
+                // loop's last pass, which reports, finds there what the one before stored.
+                let has = flow.reach(&BTreeSet::from([h]));
+                let kept = &kept - &has;
+                let unclosed = &unclosed - &has;
                 if !kept.is_empty() {
                     let gains = match unclosed_left {
                         true => unclosed.union(&kept).copied().collect(),
@@ -2980,8 +2999,15 @@ impl<'p> Checker<'p> {
                     .collect(),
                 false => extra.clone(),
             };
+            // Storage from outside holds a borrow of this code's own only where this code stored
+            // it, so a store of one is judged where it lands though a loop's pass made it before.
+            let outside = nodes.iter().any(|&x| ctx.seam_position(x));
+            let ours = |o: usize| {
+                let one = std::iter::once(o);
+                outside && ctx.left_behind(flow, one, OpResult::default()).is_some()
+            };
             let kept: BTreeSet<usize> = (kept.into_iter())
-                .filter(|o| !has.contains(o) && !mine.contains(o))
+                .filter(|&o| (!has.contains(&o) || ours(o)) && !mine.contains(&o))
                 .collect();
             if !kept.is_empty() {
                 let nodes = nodes.iter().map(|&x| (x, None)).collect();

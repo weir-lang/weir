@@ -1497,9 +1497,16 @@ impl Checker<'_> {
         let l = ctx.locals.len();
         ctx.locals
             .push(LocalInfo::node(what.clone(), LocalKind::Loan, ctx.level));
+        let base = BTreeSet::from([e]);
+        // A shared one freezes what the `&mut`s its elements hold point to, as of any place
+        // (clause 14).
+        let behind = match excl {
+            true => BTreeSet::new(),
+            false => self.behind_mut(ctx, flow, &base),
+        };
         let lp = LoanPlace {
-            base: BTreeSet::from([e]),
-            behind: BTreeSet::new(),
+            base,
+            behind,
             path: Vec::new(),
             depth: None,
             may: ctx.given_whole(&via),

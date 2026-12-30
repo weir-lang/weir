@@ -1211,9 +1211,12 @@ impl<'p> Checker<'p> {
             let reached = flow.reach(flow.origins(x));
             let own = |n: &usize| flow.origins(*n).contains(n);
             let selfish = own(&x) || reached.iter().any(own);
-            let loans = (reached.into_iter())
-                .filter(|l| ctx.nodes.loans.contains_key(l))
-                .collect();
+            let held = (reached.into_iter()).filter(|l| ctx.nodes.loans.contains_key(l));
+            // The loan of a range is held by what the call lent it to, not by the range.
+            let of = (ctx.nodes.loans.iter())
+                .filter(|(_, l)| ctx.is_element(x) && l.base.contains(&x))
+                .map(|(&l, _)| l);
+            let loans = held.chain(of).collect();
             (loans, selfish)
         };
         for &w in writers {

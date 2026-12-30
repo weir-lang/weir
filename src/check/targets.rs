@@ -516,6 +516,20 @@ impl<'p> Checker<'p> {
             .filter(|&b| points(b))
             .flat_map(|b| flow.reach(flow.origins(b)))
             .collect();
+        // A range whose elements it cannot point into stands for what is reached through them
+        // (R-Disjoint): there it points where its own loans of that lend, or anywhere.
+        let past_ranges: Vec<usize> = (origins.iter().copied())
+            .filter(|&x| ctx.is_element(x) && !points(x))
+            .flat_map(|e| {
+                let below: BTreeSet<usize> = (ctx.contents(flow, &BTreeSet::from([e])).into_iter())
+                    .filter(|&x| !ctx.loan_marker(x))
+                    .collect();
+                match own.is_disjoint(&below) {
+                    true => below,
+                    false => &below & &own,
+                }
+            })
+            .collect();
         // A capability's state with holder positions stands for storage its ops hand out
         // (R-Store clause 15): an op result may point into it directly beside a borrow
         // parameter's place, whose storage the same perform may have made reach it.
@@ -524,6 +538,7 @@ impl<'p> Checker<'p> {
         let beside =
             |x: usize| own.contains(&x) || !under.contains(&x) || lent_state(x) || borrowed(x);
         (origins.iter().copied())
+            .chain(past_ranges)
             .filter(|x| held == Taken::Cell || !lent.contains(x))
             .filter(|&x| !(behind.contains(&x) && ctx.loan_marker(x)))
             .filter(|&x| ctx.locals[x].kind != LocalKind::Instance && points(x) && beside(x))
@@ -623,9 +638,6 @@ impl<'p> Checker<'p> {
         let mutable = |x: usize| self.holds_mut(ctx, flow, x);
         let mut work: Vec<usize> = seen.iter().copied().filter(|&x| mutable(x)).collect();
         while let Some(o) = work.pop() {
-            if grain == Grain::Atoms && ctx.is_element(o) {
-                continue;
-            }
             // A node depending on itself (R-Escape clause 4) holds no storage through that mark:
             // what its origins reach is not behind its own `&mut`s.
             let mut held = ctx.held_in(flow, o);
@@ -741,8 +753,13 @@ impl<'p> Checker<'p> {
                 seen.iter().any(|(x, t)| x == y && key(t) == at)
             }
         };
-        let mut seen = landed.clone();
-        let mut work: Vec<(usize, Option<Ty>)> = landed.iter().cloned().collect();
+        let lying = |of: &Landed| -> Vec<(usize, Option<Ty>)> {
+            (of.iter())
+                .flat_map(|(y, at)| ctx.element_storage(*y).map(|s| (s, at.clone())))
+                .collect()
+        };
+        let mut seen: Landed = landed.iter().cloned().chain(lying(landed)).collect();
+        let mut work: Vec<(usize, Option<Ty>)> = seen.iter().cloned().collect();
         while let Some((x, at)) = work.pop() {
             let held = match ctx.locals[x].kind {
                 LocalKind::State => self.held_by_state(ctx, flow, x),
@@ -758,9 +775,7 @@ impl<'p> Checker<'p> {
                 }
                 None => (flow.reach(&held).into_iter()).map(|y| (y, None)).collect(),
             };
-            let lying: Vec<(usize, Option<Ty>)> = (past.iter())
-                .flat_map(|(y, at)| ctx.element_storage(*y).map(|s| (s, at.clone())))
-                .collect();
+            let lying = lying(&past);
             for y in past.into_iter().chain(lying) {
                 if !entered(&seen, &y) && seen.insert(y.clone()) {
                     work.push(y);
@@ -911,7 +926,7 @@ impl Ctx {
     }
     /// What the storage nodes `from` a walk has reached hold directly: an element range what
     /// the storage it lends from does, never that storage.
-    fn held_directly(&self, flow: &Flow, from: &BTreeSet<usize>) -> BTreeSet<usize> {
+    pub(super) fn held_directly(&self, flow: &Flow, from: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
         let mut work: Vec<usize> = from.iter().copied().collect();
         let mut seen = BTreeSet::new();

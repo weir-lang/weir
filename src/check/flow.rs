@@ -2324,6 +2324,9 @@ impl Ctx {
     /// origins, and of the handler's state, which in a clause or `finally` holds none of what
     /// its fields borrow but the loan of it (decision 1460), `*self`, what they borrow.
     pub(super) fn held_in<'f>(&self, flow: &'f Flow, x: usize) -> Cow<'f, BTreeSet<usize>> {
+        if self.is_element(x) {
+            return Cow::Owned(self.held_directly(flow, &BTreeSet::from([x])));
+        }
         match (self.self_state == Some(x), self.self_deps) {
             (true, Some(d)) if !flow.origins(x).contains(&d) => {
                 Cow::Owned(flow.origins(x).iter().copied().chain([d]).collect())
