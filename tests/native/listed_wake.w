@@ -7,10 +7,10 @@ effect Pp {
 handler Duo[sy: Sys, rx: Reactor, th: Threads](s: Slots[Unit, once], c: &Fd, sv: &Fd, got: &Atomic[Int]) for Pp shared strict cross {
     linear ping(b: &Slice u8) cont k {
         let w = slot_new(self.s);
-        slot_submit[rx](self.s, w, k, op_send(self.c, b));
+        slot_submit[rx](self.s, w, k, op_send(self.c, b, 9223372036854775807));
         ()
     }
-    tail ping_wait(b: &mut Slice u8) { sys_run[sy](op_recv(self.c, b)) }
+    tail ping_wait(b: &mut Slice u8) { sys_run[sy](op_recv(self.c, b, 9223372036854775807)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
         par[th] i in 0..2 {
@@ -33,9 +33,9 @@ handler Duo[sy: Sys, rx: Reactor, th: Threads](s: Slots[Unit, once], c: &Fd, sv:
                 loop {
                     let j = fetch_add(&seen, 1, SeqCst);
                     if j < rounds() {
-                        let _ = sys_run[sy](op_recv(self.sv, array_view_mut(&mut inb)));
+                        let _ = sys_run[sy](op_recv(self.sv, array_view_mut(&mut inb), 9223372036854775807));
                         match byte_get(array_view(&inb), 0) { Some(x) => { if x == 7u8 { let _ = fetch_add(self.got, 1, SeqCst); () } else { () } }, None => () };
-                        let _ = sys_run[sy](op_send(self.sv, array_view(&inb)));
+                        let _ = sys_run[sy](op_send(self.sv, array_view(&inb), 9223372036854775807));
                     } else {
                         break
                     }
@@ -69,11 +69,11 @@ fn exchange[sy: Sys, rx: Reactor, th: Threads, al: Alloc](c: &Fd, sv: &Fd) -> In
     atomic_load(&got, SeqCst)
 }
 fn main[sy: Sys, rx: Reactor, th: Threads, al: Alloc]() -> Int {
-    match sys_run[sy](op_listen(0x7f000001u32, 8080u16, 4)) {
+    match sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 4, 0)) {
         Ok(l) => {
-            let r = match sys_run[sy](op_connect(0x7f000001u32, 8080u16)) {
+            let r = match sys_run[sy](op_connect(b"\x04\x00\x90\x1f\x7f\x00\x00\x01", 9223372036854775807)) {
                 Ok(c) => {
-                    let r = match sys_run[sy](op_accept(&l)) {
+                    let r = match sys_run[sy](op_accept(&l, 9223372036854775807)) {
                         Ok(sv) => {
                             let n = exchange[sy, rx, th, al](&c, &sv);
                             sys_run[sy](op_close(sv));

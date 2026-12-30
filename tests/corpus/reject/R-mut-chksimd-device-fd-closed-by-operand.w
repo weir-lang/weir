@@ -8,7 +8,7 @@ fn main[sy: Sys]() -> Int {
         Ok(d) => {
             let name: Array[1] u8 = array_repeat(0u8, 1);
             let named = byte_put(array_view_mut(&mut name), 0, 102u8);
-            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
+            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15, 0o644)) {
                 Ok(fd) => {
                     let d = match sys_run[sy](op_read_at(&fd, array_view_mut(&mut dst), { sys_run[sy](op_close(fd)); 0usize })) { Ok(n) => 1, Err(e) => 2 };
                     d

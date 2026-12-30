@@ -386,8 +386,8 @@ impl<S: Source> Gen<S> {
         });
         let kind = |op: &str| kinds.iter().find(|&&(o, _, _)| o == op).expect("op");
         let sig = [
-            ("listen", "port: u16, backlog: Int", "Result<Fd, Int>"),
-            ("connect", "port: u16", "Result<Fd, Int>"),
+            ("listen", "at: &Slice u8, backlog: Int", "Result<Fd, Int>"),
+            ("connect", "at: &Slice u8", "Result<Fd, Int>"),
             ("accept", "l: &Fd", "Result<Fd, Int>"),
             ("send", "c: &Fd, b: &Slice u8", "Result<usize, Int>"),
             ("recv", "c: &Fd, b: &mut Slice u8", "Result<usize, Int>"),
@@ -395,11 +395,11 @@ impl<S: Source> Gen<S> {
             ("close", "fd: Fd", "Result<Unit, Int>"),
         ];
         let dev = [
-            ("listen", "op_listen(0x7f000001u32, port, backlog)"),
-            ("connect", "op_connect(0x7f000001u32, port)"),
-            ("accept", "op_accept(l)"),
-            ("send", "op_send(c, b)"),
-            ("recv", "op_recv(c, b)"),
+            ("listen", "op_listen(at, backlog, 0)"),
+            ("connect", "op_connect(at, 9223372036854775807)"),
+            ("accept", "op_accept(l, 9223372036854775807)"),
+            ("send", "op_send(c, b, 9223372036854775807)"),
+            ("recv", "op_recv(c, b, 9223372036854775807)"),
             ("nap", "op_timeout(ns)"),
             ("close", "op_close(fd)"),
         ];
@@ -435,9 +435,9 @@ impl<S: Source> Gen<S> {
                 "send" | "recv" if self.slip() => (
                     "let t = array_repeat(0u8, 2); ",
                     if op == "send" {
-                        "op_send(c, array_view(&t))"
+                        "op_send(c, array_view(&t), 9223372036854775807)"
                     } else {
-                        "op_recv(c, array_view_mut(&mut t))"
+                        "op_recv(c, array_view_mut(&mut t), 9223372036854775807)"
                     },
                 ),
                 _ => ("", o),
@@ -570,7 +570,8 @@ impl<S: Source> Gen<S> {
         }
         c.open("ex.spawn(|| -> Unit {");
         c.open(&format!(
-            "match ex.listen(ex.waker(), {port}, {backlog}) {{"
+            "match ex.listen(ex.waker(), {}, {backlog}) {{",
+            record(port)
         ));
         c.open("Ok(l) => {");
         for cl in &cls {
@@ -781,7 +782,7 @@ impl<S: Source> Gen<S> {
         } else {
             "ex.waker()"
         };
-        c.open(&format!("match ex.connect({wk}, {port}) {{"));
+        c.open(&format!("match ex.connect({wk}, {}) {{", record(port)));
         c.open(&format!("Ok({d}) => {{"));
         let owned = vec![d.clone()];
         let w = self.fresh("w");
@@ -1375,7 +1376,7 @@ impl<S: Source> Gen<S> {
         ));
         c.line("tail waker() { slot_new(self.s) }");
         c.line(&format!(
-            "once openat(w: Waker, flags: Int) cont k {{ slot_submit[{rc}](self.s, w, k, op_openat(self.d, self.p, flags)) }}"
+            "once openat(w: Waker, flags: Int) cont k {{ slot_submit[{rc}](self.s, w, k, op_openat(self.d, self.p, flags, 0o644)) }}"
         ));
         // A slip lends the device a buffer of the clause's own, which dies when the clause
         // returns with the op in flight (R-Device clause 3).
@@ -1585,4 +1586,10 @@ enum CapEff {
     Throw,
     /// A user `tail` effect with a counting handler.
     Tick,
+}
+
+/// The address record (systems.md §27.2) of `127.0.0.1:port` as a Core W byte string.
+fn record(port: i64) -> String {
+    let [lo, hi] = (port as u16).to_le_bytes();
+    format!("b\"\\x04\\x00\\x{lo:02x}\\x{hi:02x}\\x7f\\x00\\x00\\x01\"")
 }

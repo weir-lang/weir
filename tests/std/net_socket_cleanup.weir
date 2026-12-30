@@ -12,17 +12,21 @@
 //   accept is parked cannot be written: the parked task borrows it, so a drop or `close` before
 //   the task's end is R-Escape, and stopping it is how another task ends an accept.
 // - A connection whose handler task panics closes as the task unwinds.
-use std::net::{Evented, Listener, Net, Socket};
+use std::net::{Addr, Evented, Listener, Net, Socket};
 use std::task::{Scope};
-use std::device::{op_close, op_connect, op_listen, op_recv, sys_run};
+use std::device::{NO_DEADLINE, op_close, op_connect, op_listen, op_recv, sys_run};
 
 const PORT: u16 = 18611;
-const IP: u32 = 0x7f000001;
+
+// The address record (std::device) of `127.0.0.1:PORT`.
+fn here() -> [u8; 8] {
+    Addr::loopback(PORT).record()
+}
 
 // What `fd`'s next read answers: 0 at end of stream, 1 for a byte, else its errno.
 fn read_one(fd: &Fd) -> Int with Sys {
     let b = [0u8; 1];
-    match sys_run(op_recv(fd, &mut b)) {
+    match sys_run(op_recv(fd, &mut b, NO_DEADLINE)) {
         Ok(n) => n.wrap::<Int>(),
         Err(e) => e,
     }
@@ -31,7 +35,7 @@ fn read_one(fd: &Fd) -> Int with Sys {
 // What a connect to `PORT` answers: 0 when it connects (the connection closed at once), else
 // its errno.
 fn connect_answer() -> Int with Sys {
-    match sys_run(op_connect(IP, PORT)) {
+    match sys_run(op_connect(&here(), NO_DEADLINE)) {
         Ok(fd) => {
             let _ = sys_run(op_close(fd));
             0
@@ -136,26 +140,26 @@ fn panicked(l: Fd, c: &Fd) -> Int with Alloc, Reactor, Sys, Threads {
 }
 
 fn main() -> Int with Alloc, Reactor, Sys, Threads {
-    let Ok(l) = sys_run(op_listen(IP, PORT, 8)) else { return -1 };
-    let Ok(c) = sys_run(op_connect(IP, PORT)) else {
+    let Ok(l) = sys_run(op_listen(&here(), 8, 0)) else { return -1 };
+    let Ok(c) = sys_run(op_connect(&here(), NO_DEADLINE)) else {
         let _ = sys_run(op_close(l));
         return -2
     };
     let a = never_started(l, &c);
     let _ = sys_run(op_close(c));
     event("|");
-    let b = match sys_run(op_listen(IP, PORT, 8)) {
+    let b = match sys_run(op_listen(&here(), 8, 0)) {
         Ok(l) => cancelled_in_accept(l),
         Err(e) => 0 -% e,
     };
     event("|");
-    let s = match sys_run(op_listen(IP, PORT, 8)) {
+    let s = match sys_run(op_listen(&here(), 8, 0)) {
         Ok(l) => stopped_in_accept(l),
         Err(e) => 0 -% e,
     };
     event("|");
-    let Ok(l) = sys_run(op_listen(IP, PORT, 8)) else { return -3 };
-    let Ok(p) = sys_run(op_connect(IP, PORT)) else {
+    let Ok(l) = sys_run(op_listen(&here(), 8, 0)) else { return -3 };
+    let Ok(p) = sys_run(op_connect(&here(), NO_DEADLINE)) else {
         let _ = sys_run(op_close(l));
         return -4
     };

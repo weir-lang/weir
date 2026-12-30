@@ -4,7 +4,7 @@
 // --- shared setup ---
 effect Net {
     tail op waker() -> Waker;
-    once op socket(w: Waker, dom: u16, ty: Int) -> Result<Fd, Int>;
+    once op socket(w: Waker, at: &Slice u8, ty: Int) -> Result<Fd, Int>;
     once op accept(w: Waker, l: &Fd) -> Result<Fd, Int>;
     once op recv(w: Waker, c: &Fd, b: &mut Slice u8) -> Result<usize, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
@@ -14,9 +14,9 @@ effect Net {
 }
 handler Pool[rx: Reactor, th: Threads](s: Slots[Unit, once]) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
-    once socket(w: Waker, dom: u16, ty: Int) cont k { slot_submit[rx](self.s, w, k, op_listen(0x7f000001u32, dom, ty)) }
-    once accept(w: Waker, l: &Fd) cont k { slot_submit[rx](self.s, w, k, op_accept(l)) }
-    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_reap[rx](self.s); slot_submit[rx](self.s, w, k, op_recv(c, b)) }
+    once socket(w: Waker, at: &Slice u8, ty: Int) cont k { slot_submit[rx](self.s, w, k, op_listen(at, ty, 0)) }
+    once accept(w: Waker, l: &Fd) cont k { slot_submit[rx](self.s, w, k, op_accept(l, 9223372036854775807)) }
+    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_reap[rx](self.s); slot_submit[rx](self.s, w, k, op_recv(c, b, 9223372036854775807)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[rx](self.s, w, k, op_close(fd)) }
     tail stop(w: Waker) { slot_cancel[rx](self.s, w) }
     tail wake(w: Waker) { let b = slot_wake(self.s, w); () }
@@ -54,7 +54,7 @@ fn main[rx: Reactor, th: Threads, al: Alloc]() -> Int {
     with ex = Pool[rx, th](slots[al]()) {
         let wr = ex.waker();
         ex.spawn(|| -> Unit {
-            match ex.socket(ex.waker(), 2, 1) {
+            match ex.socket(ex.waker(), b"\x04\x00\x02\x00\x7f\x00\x00\x01", 1) {
                 Ok(l) => {
                     let r2 = ex.accept(ex.waker(), &l) on_abort { ex.close(ex.waker(), l); () };
                     match r2 {

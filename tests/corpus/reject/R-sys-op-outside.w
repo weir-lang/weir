@@ -2,5 +2,5 @@
 
 //~ ERROR R-Device @5
 effect Dev { tail op nap(n: Int) -> Int; }
-fn g() -> Result<Fd, Int> { op_listen(0x7f000001u32, 1u16, 1) }
+fn g() -> Result<Fd, Int> { op_listen(b"\x04\x00\x01\x00\x7f\x00\x00\x01", 1, 0) }
 fn main() -> Int { 1 }

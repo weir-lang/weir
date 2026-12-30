@@ -78,7 +78,28 @@ static WeirDevOp op_of(int64_t code) {
   memset(&o, 0, sizeof o);
   o.op = code;
   o.fd = -1;
+  /* What std passes where it has nothing to say: no deadline, and the usual permissions. */
+  if (code == WEIR_DEV_RECV || code == WEIR_DEV_SEND || code == WEIR_DEV_ACCEPT ||
+      code == WEIR_DEV_CONNECT)
+    o.x = INT64_MAX;
+  if (code == WEIR_DEV_POLL) o.y = INT64_MAX;
+  if (code == WEIR_DEV_OPENAT) o.y = 0644;
+  if (code == WEIR_DEV_MKDIRAT) o.x = 0755;
   return o;
+}
+
+/* Gives `o` the address `a` (`weir_dev_addr`) as its record, which stays for the whole test. */
+static void at_addr(WeirDevOp *o, int64_t a) {
+  static uint8_t recs[64][WEIR_DEV_ADDR_LEN];
+  static int next;
+  uint8_t *b = recs[next++ % 64];
+  uint32_t ip = weir_dev_addr_ip(a);
+  b[0] = WEIR_DEV_ADDR_IPV4;
+  b[1] = 0;
+  weir_dev_put_le(b, WEIR_DEV_ADDR_PORT, 2, weir_dev_addr_port(a));
+  for (int i = 0; i < 4; i++) b[WEIR_DEV_ADDR_IP + i] = (uint8_t)(ip >> (24 - 8 * i));
+  o->buf = b;
+  o->len = WEIR_DEV_ADDR_LEN;
 }
 
 /* Closes an op's fd as a program does, through the device: a close that bypasses it leaves a
@@ -273,7 +294,7 @@ static void fs_checks(int dfd, int64_t ffd, int64_t sock) {
     for (int i = 0; i < depth; i++) {
       memcpy(path + 2 + i * width, part, width);
       path[1 + (i + 1) * width] = 0;
-      FS_OK(fs_op(41, WEIR_DEV_MKDIRAT, dfd, path + 2, NULL, 0), "nested mkdir");
+      FS_OK(fs_op(41, WEIR_DEV_MKDIRAT, dfd, path + 2, NULL, 0755), "nested mkdir");
       path[1 + (i + 1) * width] = '/';
     }
     path[sizeof path - 1] = 0;
@@ -287,11 +308,11 @@ static void fs_checks(int dfd, int64_t ffd, int64_t sock) {
       FS_OK(fs_op(41, WEIR_DEV_REMOVEAT, dfd, path + 2, NULL, 0), "nested rmdir");
     }
   }
-  FS_OK(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d", NULL, 0), "mkdirat d");
-  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d", NULL, 0), EEXIST, "mkdirat d again");
-  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "x/y", NULL, 0), ENOENT, "mkdirat x/y");
-  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d/..", NULL, 0), EINVAL, "mkdirat d/..");
-  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "f/z", NULL, 0), ENOTDIR, "mkdirat through a file");
+  FS_OK(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d", NULL, 0755), "mkdirat d");
+  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d", NULL, 0755), EEXIST, "mkdirat d again");
+  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "x/y", NULL, 0755), ENOENT, "mkdirat x/y");
+  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "d/..", NULL, 0755), EINVAL, "mkdirat d/..");
+  FS_ERR(fs_op(42, WEIR_DEV_MKDIRAT, dfd, "f/z", NULL, 0755), ENOTDIR, "mkdirat through a file");
   FS_OK(fs_op(43, WEIR_DEV_RENAMEAT, dfd, "f", "d/g", 0), "renameat f d/g");
   FS_ERR(fs_op(43, WEIR_DEV_RENAMEAT, dfd, "f", "d/g", 0), ENOENT, "renameat a missing file");
   FS_ERR(fs_op(43, WEIR_DEV_RENAMEAT, dfd, "d", "d/e", 0), EINVAL, "renameat into itself");
@@ -335,7 +356,7 @@ static void fs_checks(int dfd, int64_t ffd, int64_t sock) {
   FS_ERR(fs_op(52, WEIR_DEV_OPENAT, dfd, "esc", NULL, dirf), EXDEV, "openat a link to /");
   FS_ERR(fs_op(52, WEIR_DEV_OPENAT, dfd, "esc/etc/passwd", NULL, rd), EXDEV, "openat through a link to /");
   FS_ERR(fs_op(52, WEIR_DEV_OPENAT, dfd, "up", NULL, dirf), EXDEV, "openat a link to ..");
-  FS_ERR(fs_op(52, WEIR_DEV_MKDIRAT, dfd, "up/x", NULL, 0), EXDEV, "mkdirat through a link to ..");
+  FS_ERR(fs_op(52, WEIR_DEV_MKDIRAT, dfd, "up/x", NULL, 0755), EXDEV, "mkdirat through a link to ..");
   FS_ERR(fs_op(53, WEIR_DEV_REMOVEAT, dfd, "d", NULL, 0), ENOTEMPTY, "removeat a full directory");
   FS_ERR(fs_op(53, WEIR_DEV_REMOVEAT, dfd, "d/g/", NULL, 0), ENOTDIR, "removeat d/g/");
   FS_OK(fs_op(54, WEIR_DEV_RENAMEAT, dfd, "d/g", "f", 0), "renameat d/g f");
@@ -940,8 +961,8 @@ int main(void) {
 #endif
   int64_t lo = weir_dev_addr(INADDR_LOOPBACK, (uint16_t)port);
   WeirDevOp l = op_of(WEIR_DEV_LISTEN);
-  l.x = lo;
-  l.y = 8;
+  at_addr(&l, lo);
+  l.x = 8;
   submit(0, 2, &l);
   c = wait_key(0, 2);
   CHECK(c.ok == 1, "listen: errno %ld", (long)c.val);
@@ -954,7 +975,7 @@ int main(void) {
   acc.fd = lfd;
   submit(0, 3, &acc);
   WeirDevOp con = op_of(WEIR_DEV_CONNECT);
-  con.x = lo;
+  at_addr(&con, lo);
   submit(1, 4, &con);
   c = wait_key(1, 4);
   CHECK(c.ok == 1, "connect: errno %ld", (long)c.val);
@@ -1052,7 +1073,7 @@ int main(void) {
    * connection takes its number, and worker 0's recv on that number completes. */
   {
     WeirDevOp con3 = op_of(WEIR_DEV_CONNECT);
-    con3.x = lo;
+    at_addr(&con3, lo);
     submit(1, 70, &con3);
     submit(0, 71, &acc);
     c = wait_key(1, 70);
@@ -1105,7 +1126,7 @@ int main(void) {
    * read the end of stream, for which no new edge comes. */
   {
     WeirDevOp con5 = op_of(WEIR_DEV_CONNECT);
-    con5.x = lo;
+    at_addr(&con5, lo);
     submit(1, 80, &con5);
     submit(0, 81, &acc);
     c = wait_key(1, 80);
@@ -1243,37 +1264,44 @@ int main(void) {
   CHECK(c.ok == 0 && c.val == EBADF, "submitted write_at read-only: %ld", (long)c.val);
   dev_close_fd(denied.fd);
 
-  /* A CONNECT address with port 0, a LISTEN or CONNECT address that is no `weir_dev_addr` (the
-   * kernel would truncate it and bind or reach `lo`), and a LISTEN backlog below 1 fail EINVAL; a
-   * LISTEN on port 0 binds a port the kernel picks (systems.md §27.7). */
-  const int64_t bad_addrs[] = {weir_dev_addr(INADDR_LOOPBACK, 0), -1, INT64_C(1) << 48,
-                               lo + (INT64_C(1) << 48)};
-  for (int i = 0; i < 4; i++) {
+  /* A CONNECT address with port 0, a LISTEN or CONNECT record of another family, with a byte
+   * after the family or cut short, and a LISTEN backlog below 1 or with an unknown flag fail
+   * EINVAL; a LISTEN on port 0 binds a port the kernel picks (systems.md §27.7). */
+  static const uint8_t bad_addrs[][WEIR_DEV_ADDR_LEN] = {{4, 0, 0, 0, 127, 0, 0, 1},
+                                                         {2, 0, 1, 2, 127, 0, 0, 1},
+                                                         {4, 1, 1, 2, 127, 0, 0, 1},
+                                                         {6, 0, 1, 2, 127, 0, 0, 1},
+                                                         {4, 0, 1, 2, 127, 0, 0, 1}};
+  for (int i = 0; i < 5; i++) {
+    uint64_t len = i == 4 ? WEIR_DEV_ADDR_LEN - 1 : WEIR_DEV_ADDR_LEN;
     if (i > 0) {
       WeirDevOp bl = op_of(WEIR_DEV_LISTEN);
-      bl.x = bad_addrs[i];
-      bl.y = 4;
+      bl.buf = (void *)bad_addrs[i];
+      bl.len = len;
+      bl.x = 4;
       submit(0, 34, &bl);
       c = wait_key(0, 34);
-      CHECK(c.ok == 0 && c.val == EINVAL, "listen address %lld: ok=%ld val=%ld",
-            (long long)bad_addrs[i], (long)c.ok, (long)c.val);
+      CHECK(c.ok == 0 && c.val == EINVAL, "listen address %d: ok=%ld val=%ld", i, (long)c.ok,
+            (long)c.val);
     }
     WeirDevOp bc = op_of(WEIR_DEV_CONNECT);
-    bc.x = bad_addrs[i];
+    bc.buf = (void *)bad_addrs[i];
+    bc.len = len;
     submit(1, 35, &bc);
     c = wait_key(1, 35);
-    CHECK(c.ok == 0 && c.val == EINVAL, "connect address %lld: ok=%ld val=%ld",
-          (long long)bad_addrs[i], (long)c.ok, (long)c.val);
+    CHECK(c.ok == 0 && c.val == EINVAL, "connect address %d: ok=%ld val=%ld", i, (long)c.ok,
+          (long)c.val);
   }
-  const int64_t bad_backlogs[] = {0, -1};
-  for (int i = 0; i < 2; i++) {
+  const int64_t bad_backlogs[][2] = {{0, 0}, {-1, 0}, {4, 2}};
+  for (int i = 0; i < 3; i++) {
     WeirDevOp bl = op_of(WEIR_DEV_LISTEN);
-    bl.x = lo;
-    bl.y = bad_backlogs[i];
+    at_addr(&bl, lo);
+    bl.x = bad_backlogs[i][0];
+    bl.y = bad_backlogs[i][1];
     submit(0, 36, &bl);
     c = wait_key(0, 36);
-    CHECK(c.ok == 0 && c.val == EINVAL, "listen backlog %lld: ok=%ld val=%ld",
-          (long long)bad_backlogs[i], (long)c.ok, (long)c.val);
+    CHECK(c.ok == 0 && c.val == EINVAL, "listen backlog %lld flags %lld: ok=%ld val=%ld",
+          (long long)bad_backlogs[i][0], (long long)bad_backlogs[i][1], (long)c.ok, (long)c.val);
   }
 
   /* POLL asks for POLLIN and POLLOUT only: an empty mask (it would wait forever) or one with
@@ -1327,7 +1355,7 @@ int main(void) {
   /* Blocking form, no worker: CONNECT, then ACCEPT on the pending connection. */
   int64_t v = 0;
   WeirDevOp rc = op_of(WEIR_DEV_CONNECT);
-  rc.x = lo;
+  at_addr(&rc, lo);
   int64_t rok = weir_dev_run(&rc, &v);
   CHECK(rok == 1 && v > 0, "run connect: ok=%ld val=%ld", (long)rok, (long)v);
   WeirDevOp ra = op_of(WEIR_DEV_ACCEPT);
@@ -1356,9 +1384,9 @@ int main(void) {
 #ifdef __APPLE__
   /* XNU silently drops SYNs to bound but unconnected sockets. The connected client's local
    * port is reserved, but a SYN from a fresh peer matches no connection and gets a reset. */
-  far.x = weir_dev_addr(INADDR_LOOPBACK, bound_port((int)cfd));
+  at_addr(&far, weir_dev_addr(INADDR_LOOPBACK, bound_port((int)cfd)));
 #else
-  far.x = weir_dev_addr(INADDR_LOOPBACK + 1, (uint16_t)port);
+  at_addr(&far, weir_dev_addr(INADDR_LOOPBACK + 1, (uint16_t)port));
 #endif
   submit(1, 90, &far);
   c = wait_key(1, 90);
@@ -1374,19 +1402,19 @@ int main(void) {
   CHECK(c.ok == 1, "close the loopback listener: errno %ld", (long)c.val);
   WeirDevOp la = op_of(WEIR_DEV_LISTEN);
 #ifdef __APPLE__
-  la.x = weir_dev_addr(INADDR_ANY, 0);
+  at_addr(&la, weir_dev_addr(INADDR_ANY, 0));
 #else
-  la.x = weir_dev_addr(INADDR_ANY, (uint16_t)port);
+  at_addr(&la, weir_dev_addr(INADDR_ANY, (uint16_t)port));
 #endif
-  la.y = 8;
+  la.x = 8;
   submit(0, 92, &la);
   c = wait_key(0, 92);
   CHECK(c.ok == 1, "listen on 0.0.0.0: errno %ld", (long)c.val);
   int64_t afd = c.val;
 #ifdef __APPLE__
   /* BSD permits more specific binds with SO_REUSEADDR, but not two identical listeners. */
-  l.x = weir_dev_addr(INADDR_ANY, bound_port((int)afd));
-  con.x = weir_dev_addr(INADDR_LOOPBACK, bound_port((int)afd));
+  at_addr(&l, weir_dev_addr(INADDR_ANY, bound_port((int)afd)));
+  at_addr(&con, weir_dev_addr(INADDR_LOOPBACK, bound_port((int)afd)));
 #endif
   submit(0, 93, &l);
   c = wait_key(0, 93);

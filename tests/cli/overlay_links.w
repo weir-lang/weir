@@ -16,9 +16,9 @@ fn main[sy: Sys, p: Panic]() -> Int {
     let one: Array[1] u8 = array_repeat(0u8, 1);
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let forty = opened[sy](sys_run[sy](op_openat(&d, array_view(&c0), 1)));
-            let more = opened[sy](sys_run[sy](op_openat(&d, array_view(&x), 1)));
-            let got = match sys_run[sy](op_openat(&d, array_view(&big), 1)) {
+            let forty = opened[sy](sys_run[sy](op_openat(&d, array_view(&c0), 1, 0o644)));
+            let more = opened[sy](sys_run[sy](op_openat(&d, array_view(&x), 1, 0o644)));
+            let got = match sys_run[sy](op_openat(&d, array_view(&big), 1, 0o644)) {
                 Ok(f) => {
                     let n = match sys_run[sy](op_read_at(&f, array_view_mut(&mut one), 0usize)) { Ok(k) => wrap<usize, Int>(k), Err(e) => 0 };
                     sys_run[sy](op_close(f));
