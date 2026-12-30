@@ -1,0 +1,223 @@
+// `std::io::ReadBuffer` over a source that fails and then goes on, as a socket with a deadline does: no
+// byte is lost and none is given twice. `read_line` with an error at each read, under every limit,
+// each piece kept, puts the text together again; then random operations, each made over a source of
+// short reads, interruptions and errors, against the bytes and a place in them.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{READ_BUFFER, ReadBuffer, read_slice};
+use std::rand::{Random, Xoshiro, XoshiroRandom, below};
+use std::test::{assert};
+
+fn pieces(step: usize) with Alloc, Panic {
+    let data = b"ab\n\ncdefg\nh";
+    {
+        for errat in 0..14 {
+            for max in 0usize..7 {
+                let (k, at) = (0, 0usize);
+                let from = |b: &mut [u8]| {
+                    k +%= 1;
+                    if k == errat { return Err(TimedOut) };
+                    if k % 3 == 1 { return Err(Interrupted) };
+                    let n = if b.len() < step { b.len() } else { step };
+                    read_slice(data, &mut at, &mut b[..n])
+                };
+                let r = ReadBuffer::new();
+                let all: Buf<u8> = Buf::new();
+                let line: Buf<u8> = Buf::new();
+                loop {
+                    match r.read_line(&mut line, max, from) {
+                        Ok(true) => {
+                            all.extend_from_slice(&line);
+                            line.clear()
+                        },
+                        Ok(false) => break,
+                        Err(TimedOut) => {
+                            all.extend_from_slice(&line);
+                            line.clear()
+                        },
+                        Err(TooLong) => {
+                            all.extend_from_slice(&line);
+                            line.clear();
+                            if max == 0 {
+                                let b = [0u8; 1];
+                                if r.read(&mut b, from).is_ok() { all.push(b[0]) }
+                            }
+                        },
+                        Err(_) => break,
+                    }
+                };
+                assert(&all[..] == data, "each byte once")
+            }
+        }
+    };
+}
+
+#[test]
+fn lines_read_a_byte_at_a_time() with Alloc, Panic {
+    pieces(1)
+}
+
+#[test]
+fn lines_read_three_bytes_at_a_time() with Alloc, Panic {
+    pieces(3)
+}
+
+// Where the record at `pos` ends, the first `d` from there included.
+fn upto(data: &[u8], pos: usize, d: u8) -> usize with Panic {
+    let i = pos;
+    while i < data.len() && data[i] != d { i += 1 };
+    if i < data.len() { i + 1 } else { i }
+}
+
+fn against_the_model(seed: Int) with Alloc, Panic, Random {
+    let data: Buf<u8> = Buf::new();
+    for _ in 0..below(60) {
+        data.push(if below(7) == 0 { b'\n' } else { b'a' +% below(20).wrap::<u8>() })
+    };
+    let errs = below(3);
+    let at = 0usize;
+    let script = seed.wrap::<u64>() | 1;
+    let from = |b: &mut [u8]| {
+        script = script *% 6364136223846793005 +% 1442695040888963407;
+        let x = script >> 40;
+        if x % 5 == 0 { return Err(Interrupted) };
+        if errs > 0 && x % 7 == 1 { return Err(TimedOut) };
+        let s = usize::try_from(x % 11).unwrap_or(0) +% 1;
+        let n = if b.len() < s { b.len() } else { s };
+        read_slice(&data, &mut at, &mut b[..n])
+    };
+    let r = ReadBuffer::new();
+    let pos = 0usize;
+    for _ in 0..80 {
+        let op = below(8);
+        let n = usize::try_from(below(12)).unwrap_or(0);
+        let ok = true;
+        let next = pos;
+        let left = data.len() - pos;
+        match op {
+            0 => match r.next_line(from) {
+                Ok(None) => ok = left == 0,
+                Ok(Some(l)) => {
+                    next = upto(&data, pos, b'\n');
+                    ok = l == &data[pos..next] && left > 0
+                },
+                Err(TooLong) => ok = false,
+                Err(e) => ok = e is TimedOut,
+            },
+            1 | 2 => {
+                let out: Buf<u8> = Buf::new();
+                let d = if op == 1 { b'\n' } else { b'c' };
+                let end = upto(&data, pos, d);
+                match r.read_until(d, &mut out, n, from) {
+                    Ok(false) => ok = left == 0 && out.is_empty(),
+                    Ok(true) => {
+                        next = end;
+                        let has = data[end - 1] == d;
+                        ok = out.len() - (if has { 1 } else { 0 }) <= n
+                    },
+                    Err(TooLong) => {
+                        next = pos + n;
+                        ok = out.len() == n && next < data.len() && data[next] != d && end > next
+                    },
+                    Err(e) => {
+                        next = pos + out.len();
+                        ok = e is TimedOut && next <= end
+                    },
+                };
+                ok = ok && &out[..] == &data[pos..next]
+            },
+            3 => {
+                let end = upto(&data, pos, b'\n');
+                match r.skip_until(b'\n', from) {
+                    Ok(t) => {
+                        next = end;
+                        ok = t == (end > pos && data[end - 1] == b'\n')
+                    },
+                    Err(e) => {
+                        next = at - r.buffer().len();
+                        ok = e is TimedOut && next <= end
+                    },
+                }
+            },
+            4 | 5 => {
+                let b: Buf<u8> = Buf::new();
+                b.resize(n, 0);
+                match r.read_record(&mut b, from) {
+                    Ok(true) => {
+                        next = pos + n;
+                        ok = &b[..] == &data[pos..next]
+                    },
+                    Ok(false) => ok = left == 0 && n > 0,
+                    Err(UnexpectedEof) => {
+                        ok = 0 < left < n;
+                        next = if n > READ_BUFFER { data.len() } else { pos }
+                    },
+                    Err(e) => {
+                        ok = e is TimedOut;
+                        if n > READ_BUFFER { next = at - r.buffer().len() }
+                    },
+                }
+            },
+            6 => {
+                let b: Buf<u8> = Buf::new();
+                b.resize(n, 0);
+                match r.read(&mut b, from) {
+                    Ok(k) => {
+                        next = pos + k;
+                        ok = &b[..k] == &data[pos..next] && (k > 0 || n == 0 || left == 0)
+                    },
+                    Err(e) => ok = e is TimedOut,
+                }
+            },
+            _ => {
+                let n = if n > READ_BUFFER { READ_BUFFER } else { n };
+                match r.peek(n, from) {
+                    Ok(v) => ok = v == &data[pos..pos + (if left < n { left } else { n })],
+                    Err(e) => ok = e is TimedOut,
+                }
+            },
+        };
+        let held = r.buffer();
+        assert(ok && at - held.len() == next && held == &data[next..at], "what the model has");
+        pos = next
+    };
+}
+
+fn seeds(from: Int, to: Int) with Alloc, Panic {
+    for seed in from..to {
+        with XoshiroRandom(Xoshiro::seed(seed.wrap::<u64>())) { against_the_model(seed) }
+    }
+}
+
+#[test]
+fn random_operations_agree() with Alloc, Panic {
+    seeds(0, 4)
+}
+
+#[test]
+fn more_random_operations_agree() with Alloc, Panic {
+    seeds(4, 8)
+}
+
+fn main() with Alloc, Panic {
+    let at = 0usize;
+    let failed = false;
+    // `abc`, a deadline, `def\n`.
+    let from = |b: &mut [u8]| {
+        if at == 3 && !failed {
+            failed = true;
+            return Err(TimedOut)
+        };
+        let n = if at < 3 { 3 - at } else { b.len() };
+        read_slice(b"abcdef\n", &mut at, &mut b[..n])
+    };
+    let r = ReadBuffer::new();
+    let line: Buf<u8> = Buf::new();
+    assert(r.read_line(&mut line, 100, from) == Err(TimedOut), "the deadline");
+    assert(r.buffer().is_empty(), "what is in the line is held no more");
+    assert(r.read_line(&mut line, 100, from) == Ok(true), "the rest");
+    assert(&line[..] == b"abcdef\n", "once")
+}
+
+//> outcome: value ()
+//> trace:
