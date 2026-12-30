@@ -81,9 +81,7 @@ struct Entry<K, V> {
     value: V,
 }
 
-// `limit` is `capacity`, the number of entries at which a new one allocates: 3/4 of the slots, or
-// what the entry buffer holds where that is less, kept as one number for the one test an insertion
-// makes (`measure` sets it wherever either changes). A group is named by its first slot, so the
+// `limit` is the number of entries that grows the table (0 with no table). A group is named by its first slot, so the
 // last one's, `tags.len() - 16`, masks a hash into a group. `hasher` is the seeded state every
 // key's hash starts from.
 /// A hash map from `K` to `V` that iterates in the order its keys were inserted, until a
@@ -317,11 +315,10 @@ impl<K, V> HashMap<K, V> {
     }
 
     /// How many entries the map holds before inserting a new key allocates: while `len()` is
-    /// below it, no insertion does. A map that grows by insertions goes through 4, 12, 24, 48 and
-    /// so on, twice the last. What [`HashMap::with_capacity`] and [`HashMap::reserve`]
+    /// below it, no insertion does. What [`HashMap::with_capacity`] and [`HashMap::reserve`]
     /// promise is told by it, and [`HashMap::shrink_to_fit`] brings it down to `len()`. O(1).
     pub fn capacity(&self) -> usize {
-        self.limit
+        if self.limit < self.entries.cap { self.limit } else { self.entries.cap }
     }
 
     /// Calls `f` on every key and value, in entry order (see [`HashMap`]).
@@ -1234,13 +1231,20 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     }
 
     /// An empty map whose [`HashMap::capacity`] is at least `n`: its first `n` entries go in with
-    /// no allocation. For `n` of 0 it allocates nothing. A map with a seed takes its room by
-    /// [`HashMap::reserve`] after [`HashMap::new_randomized`] or [`HashMap::with_seed`], which
-    /// allocate nothing themselves.
+    /// no allocation. A map with a seed takes its room by [`HashMap::reserve`] after
+    /// [`HashMap::new_randomized`] or [`HashMap::with_seed`], which allocate nothing themselves.
     pub fn with_capacity(n: usize) -> HashMap<K, V> in r with Alloc in r {
-        let m: HashMap<K, V> in r = HashMap::new();
-        m.reserve(n);
-        m
+        let len = table_for(n);
+        let tags: Buf<u8> in r = filled(len, 0u8);
+        let slots: Buf<u32> in r = filled(len, 0u32);
+        let entries: Buf<Entry<K, V>> in r = Buf::with_capacity(n);
+        HashMap {
+            tags: tags,
+            slots: slots,
+            limit: len -% len / 4usize,
+            entries: entries,
+            hasher: Hasher::new(),
+        }
     }
 
     /// Makes room for `additional` more entries, in the table and in the entry buffer, so that
@@ -1249,19 +1253,17 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
     /// met before the work and not in it, `reserve` and then [`HashMap::insert_within_capacity`].
     pub fn reserve(&mut self, additional: usize) with Alloc in r {
         let want = self.entries.len().saturating_add(additional);
-        if want > load(self.tags.len()) { resize(self, table_for(want)) };
-        self.entries.reserve(want -% self.entries.len());
-        measure(self)
+        if want > self.limit { resize(self, table_for(want)) };
+        self.entries.reserve(want -% self.entries.len())
     }
 
     /// Shrinks the table to the smallest that holds the entries, and the entry buffer to them, so
     /// that the next new key allocates; an empty map frees its table. O(len).
     pub fn shrink_to_fit(&mut self) with Alloc in r {
         let n = self.entries.len();
-        let len = table_for(n);
+        let len = if n == 0 { 0usize } else { table_for(n) };
         if len < self.tags.len() { resize(self, len) };
-        self.entries.shrink_to_fit();
-        measure(self)
+        self.entries.shrink_to_fit()
     }
 
     /// Maps `k` to `v`. Returns the old value when `k` was present, else `None`; the stored key
@@ -1322,7 +1324,7 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
                 }
             },
             Vacant(s0) => {
-                let s = room_for(self, s0, h);
+                let s = if self.entries.len() < self.limit { s0 } else { grow_for(self, h) };
                 let i = self.entries.len();
                 self.entries.push(Entry { key: k, value: v });
                 link(self, s, h, i);
@@ -1360,7 +1362,16 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
             Hit(_s, _i) => return Err((k, v)),
             Vacant(s) => s,
         };
-        let s = room_for(self, s0, h) on_abort {
+        let s = if self.entries.len() < self.limit {
+            s0
+        } else {
+            grow_for(self, h) on_abort {
+                destroy k;
+                destroy v
+            }
+        };
+        // Room first, so the push cannot fail after `link` names its slot.
+        self.entries.reserve(1usize) on_abort {
             destroy k;
             destroy v
         };
@@ -1399,7 +1410,16 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
             },
             Vacant(s) => s,
         };
-        let s = room_for(self, s0, h) on_abort {
+        let s = if self.entries.len() < self.limit {
+            s0
+        } else {
+            grow_for(self, h) on_abort {
+                destroy k;
+                destroy v
+            }
+        };
+        // Room first, so the push cannot fail after `link` names its slot.
+        self.entries.reserve(1usize) on_abort {
             destroy k;
             destroy v
         };
@@ -1444,7 +1464,12 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
             },
             Vacant(s) => s,
         };
-        let s = room_for(self, s0, h) on_abort { destroy k };
+        let s = if self.entries.len() < self.limit {
+            s0
+        } else {
+            grow_for(self, h) on_abort { destroy k }
+        };
+        self.entries.reserve(1usize) on_abort { destroy k };
         let v = make() on_abort { destroy k };
         let i = self.entries.len();
         link(self, s, h, i);
@@ -1492,7 +1517,8 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> in r {
             },
             Vacant(s) => s,
         };
-        let s = room_for(self, s0, h);
+        let s = if self.entries.len() < self.limit { s0 } else { grow_for(self, h) };
+        self.entries.reserve(1usize);
         let (k2, v) = make(k);
         let i = self.entries.len();
         link(self, s, h, i);
@@ -1546,8 +1572,10 @@ impl<K: Hash + Eq + KeyView + drops {Alloc}, V: drops {Alloc}, r> HashMap<K, V> 
             },
             Vacant(s) => s,
         };
-        // Room first, so a refused allocation runs no `make`.
-        let s = room_for(self, s0, h);
+        let s = if self.entries.len() < self.limit { s0 } else { grow_for(self, h) };
+        // Room first, so a refused allocation runs no `make` and the push cannot fail after
+        // `link` names its slot.
+        self.entries.reserve(1usize);
         let (k2, v) = make(q);
         let i = self.entries.len();
         link(self, s, h, i);
@@ -1610,10 +1638,9 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}> Default for HashMap<K, V> {
     }
 }
 
-// The table length that holds `n` entries at 3/4 load: none for none, else a power of two of at
-// least 16 slots, or one past `table_len`'s limit.
+// The table length that holds `n` entries at 3/4 load, a power of two of at least 16 slots, or
+// one past `table_len`'s limit.
 fn table_for(n: usize) -> usize {
-    if n == 0 { return 0 };
     let four = n.saturating_mul(4usize);
     let need = four / 3usize;
     let cap = 16usize;
@@ -1652,42 +1679,21 @@ fn resize<K: Hash, V, r>(m: &mut HashMap<K, V> in r, n: usize) with Alloc in r {
     destroy old_tags;
     let old_slots = replace(&mut m.slots, slots);
     destroy old_slots;
-    measure(m)
+    m.limit = n -% n / 4usize;
 }
 
-// How many entries a table of `n` slots takes: 3/4 of them.
-fn load(n: usize) -> usize {
-    n -% n / 4usize
-}
-
-// Sets `limit` after a change of either buffer.
-fn measure<K, V>(m: &mut HashMap<K, V>) {
-    let most = load(m.tags.len());
-    m.limit = if most < m.entries.cap { most } else { m.entries.cap }
-}
-
-// The slot a new key takes, whose hash is `h` and whose probe ended at the empty slot `s`, with
-// room made for its entry, so that the push after it cannot fail once `link` has named the slot.
-fn room_for<K: Hash, V, r>(m: &mut HashMap<K, V> in r, s: usize, h: u64) -> usize with Alloc in r {
-    if m.entries.len() < m.limit { s } else { grow_for(m, s, h) }
-}
-
-// At the limit the table doubles (one group at first), which moves the slot the probe found;
-// re-placing compares no keys, as `resize` does. The entry buffer grows to `FEW` entries at first,
-// a map of one or two being common, then to the table's limit, so `capacity` is 4, 12, 24, 48 and
-// on. What a refused allocation leaves is the entries, and at most a table with room to spare.
-fn grow_for<K: Hash, V, r>(m: &mut HashMap<K, V> in r, s: usize, h: u64) -> usize with Alloc in r {
+// Doubles the table (one group at first) and answers the empty slot a new key whose hash is `h`
+// takes in it: an insert at the limit grows only once its probe missed, and the growth moves the
+// slot that probe found. Re-placing compares no keys, as `resize` does. The entry buffer, about
+// full in a map at its limit, doubles with it, so the insertions up to the next doubling only
+// store; first, so that a refused growth of either leaves the capacity as it was. A map's first
+// growth takes room for `FEW` entries, one or two being common.
+fn grow_for<K: Hash, V, r>(m: &mut HashMap<K, V> in r, h: u64) -> usize with Alloc in r {
+    let doubled = if m.tags.len() == 0 { 16usize } else { m.tags.len().saturating_mul(2usize) };
     let n = m.entries.len();
-    let to = m.tags.len();
-    let s = s;
-    if n >= load(to) {
-        to = if to == 0 { 16usize } else { to.saturating_mul(2usize) };
-        resize(m, table_len(to));
-        s = vacant(&m.tags[..], h)
-    };
-    m.entries.reserve(if n < FEW { FEW -% n } else { load(to) -% n });
-    measure(m);
-    s
+    m.entries.reserve(if n < FEW { FEW -% n } else { n });
+    resize(m, table_len(doubled));
+    vacant(&m.tags[..], h)
 }
 
 // The key cloned first; a failing value clone drops the key's clone (R-DropRow, the impl's
@@ -1705,15 +1711,13 @@ impl<K: Clone, V: Clone> Clone for Entry<K, V> {
 /// O(len + capacity).
 impl<K: Clone, V: Clone> Clone for HashMap<K, V> {
     fn clone(&self) -> HashMap<K, V> with Alloc {
-        let m = HashMap {
+        HashMap {
             tags: Buf::from_slice(&self.tags),
             slots: Buf::from_slice(&self.slots),
-            limit: 0,
+            limit: self.limit,
             entries: self.entries.clone(),
             hasher: self.hasher,
-        };
-        measure(&mut m);
-        m
+        }
     }
 }
 

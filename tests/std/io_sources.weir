@@ -142,13 +142,20 @@ fn a_copy_meets_both_ends_faults() with Alloc, Panic {
                 let out: Buf<u8> = Buf::new();
                 let src = again(s);
                 let asked = false;
-                let got = copy(&mut [0u8; 2], 4, |b| src.read(b), |b| {
-                    asked = !asked;
-                    if asked { return Err(Interrupted) };
-                    if out.len() == full { return if *stuck { Ok(0) } else { Err(StorageFull) } };
-                    out.push(b[0]);
-                    Ok(1)
-                });
+                let got = copy(
+                    4,
+                    |b| src.read(b),
+                    |b| {
+                        asked = !asked;
+                        if asked { return Err(Interrupted) };
+                        if out.len() == full {
+                            return if *stuck { Ok(0) } else { Err(StorageFull) }
+                        };
+                        out.push(b[0]);
+                        Ok(1)
+                    },
+                    &mut [0u8; 2],
+                );
                 assert(given.starts_with(&out) && out.len() <= 4, "a prefix, within the limit");
                 match got {
                     Ok(n) => assert(n == given.len() && n <= 4 && !s.fails(), "all of it"),
@@ -171,7 +178,7 @@ fn a_count_past_the_view_is_the_devices_fault() with Alloc, Panic {
     assert_eq(read_exact(&mut b, |b| Ok(b.len() +% 1)), Err(InputOutputError));
     let r = ReadBuffer::new();
     assert_eq(r.skip_until(b'x', |b| Ok(b.len() +% 1)), Err(InputOutputError));
-    let sunk = copy(&mut b, 9, |b| Ok(b.len()), |b| Ok(b.len() +% 1));
+    let sunk = copy(9, |b| Ok(b.len()), |b| Ok(b.len() +% 1), &mut b);
     assert_eq(sunk, Err(InputOutputError))
 }
 
@@ -334,6 +341,26 @@ fn views_take_nothing() with Alloc, Panic {
     assert_eq(r.read(&mut b, from), Ok(0));
     assert_eq(r.read(&mut b[..0], |_b| Err(Other)), Ok(0));
     assert(r.fill(from) == Ok(b""), "the end")
+}
+
+// A record longer than the buffer starts with what is held; an end inside it is an error.
+#[test]
+fn a_record_past_the_buffer_is_whole() with Alloc, Panic {
+    let t: Buf<u8> = Buf::from_slice(b"ab\n");
+    t.resize(READ_BUFFER + 13, b'x');
+    t.extend_from_slice(b"yz");
+    let at = 0usize;
+    let from = |b: &mut [u8]| {
+        let n = if b.len() < 3000 { b.len() } else { 3000 };
+        read_slice(&t, &mut at, &mut b[..n])
+    };
+    let r = ReadBuffer::new();
+    assert(r.next_line(from) == Ok(Some(b"ab\n")), "the line");
+    let b = [0u8; READ_BUFFER + 10];
+    assert_eq(r.read_record(&mut b, from), Ok(true));
+    assert(b[0] == b'x' && b[READ_BUFFER + 9] == b'x', "its first and last bytes");
+    assert_eq(r.read_record(&mut b, from), Err(UnexpectedEof));
+    assert_eq(r.read_record(&mut b, from), Ok(false))
 }
 
 // A read as large as the buffer goes straight to the caller's bytes.
