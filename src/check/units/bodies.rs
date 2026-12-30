@@ -235,24 +235,7 @@ impl<'p> Checker<'p> {
                 let Some(&Binding::Local(local)) = ctx.lookup(&p.name) else {
                     return None;
                 };
-                let entry = flow.origins(local);
-                let referents = match ctx.locals[local].ty() {
-                    Ty::Borrow(Mutability::Mut, ..) => Some(entry.clone()),
-                    // Written through the payload's `&mut`s alone, under the lock.
-                    t @ Ty::Borrow(Mutability::Shared, ..) if self.locks_mut(t) => {
-                        let holders = self.lock_holders(&ctx, &flow, entry);
-                        Some(entry | &self.behind_mut(&ctx, &flow, &holders))
-                    }
-                    _ => None,
-                };
-                referents.map(|referents| ParamFoot {
-                    index,
-                    local,
-                    referents,
-                    written: self.mut_reach(&ctx, &flow, flow.origins(local).clone(), Grain::Nodes),
-                    foot: Footprint::NONE.clone(),
-                    moves: false,
-                })
+                self.param_foot(&ctx, &flow, (index, local))
             })
             .collect();
         // Only a body with `&mut` parameters has footprints to name a slot in.
@@ -367,7 +350,7 @@ impl<'p> Checker<'p> {
         let nodes = || (param_ids.iter().zip(&received)).enumerate();
         // A value of one of these is stored in by code this body hands it to, which it does not
         // see (`unseen_store`).
-        let elsewhere = crate::check::facts::seen_tparams(&self.idx, &f);
+        let elsewhere = crate::check::facts::met_tparams(&self.idx, &f).seen;
         for (id, reached) in left.reached {
             let reached: BTreeSet<usize> = reached.into_iter().flatten().collect();
             let at = nodes().find(|(_, (x, _))| **x == id).map(|(i, _)| i);

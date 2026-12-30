@@ -724,61 +724,11 @@ impl HeadState {
                 .collect(),
         }
     }
-    /// The loans of the loan nodes below `n0`, their `base` and `via` cut to nodes below `n0`,
-    /// as a pass's undo cuts them: the part of a loop's head that lives in `ctx`, which a pass
+    /// The loans of the loan nodes below `n0`, as a pass's undo cuts them (`Loan::cut`): the part of a loop's head that lives in `ctx`, which a pass
     /// may grow but never undoes, so the loop is stable only once a pass leaves it as it was.
     pub(super) fn loans(ctx: &Ctx, n0: usize) -> BTreeMap<usize, super::loanstate::Loan> {
-        let outer = |s: &BTreeSet<usize>| s.range(..n0).copied().collect();
         (ctx.nodes.loans.range(..n0))
-            .map(|(&l, loan)| {
-                let super::loanstate::Loan {
-                    excl,
-                    base,
-                    behind,
-                    path,
-                    via,
-                    past,
-                    may,
-                    below,
-                    what,
-                    span,
-                    lent,
-                    holder,
-                    repoint,
-                    recv,
-                } = loan;
-                let loan = super::loanstate::Loan {
-                    excl: *excl,
-                    base: outer(base),
-                    behind: outer(behind),
-                    path: path.clone(),
-                    via: outer(via),
-                    past: (past.iter())
-                        .map(|s| Spot {
-                            base: outer(&s.base),
-                            path: s.path.clone(),
-                        })
-                        .collect(),
-                    may: (may.iter())
-                        .filter(|&(&(g, by), _)| g < n0 && by < n0)
-                        .map(|(&way, s)| {
-                            let s = Spot {
-                                base: outer(&s.base),
-                                path: s.path.clone(),
-                            };
-                            (way, s)
-                        })
-                        .collect(),
-                    below: below.iter().filter(|b| b.of < n0).copied().collect(),
-                    what: what.clone(),
-                    span: *span,
-                    lent: *lent,
-                    holder: *holder,
-                    repoint: *repoint,
-                    recv: *recv,
-                };
-                (l, loan)
-            })
+            .map(|(&l, loan)| (l, loan.clone().cut(n0)))
             .collect()
     }
     /// Whether every path in this state is in `o`'s too: each local holds no more origins, each
@@ -1723,6 +1673,9 @@ pub(super) struct Ctx {
     /// In a function body: its `&mut` parameters and the fields it may write through each
     /// (R-Footprint).
     pub(super) param_foots: Vec<ParamFoot>,
+    /// The initialiser of the `let` being checked, a place or a borrow of one: an `&mut` it
+    /// names writes nothing until the name is used (R-Footprint clause 2).
+    pub(super) named: Option<ExprId>,
     /// In a function body: each integer parameter the body never writes (no assignment, no
     /// `&mut` of it), so it holds its entry value throughout, by local, with its position and
     /// name; a raw write at such an index is one slot (R-Footprint clause 7).
@@ -1890,17 +1843,11 @@ impl NodeFacts {
         loan_gens.retain(|&g, _| g < n0);
         variants.retain(|_, &mut v| v < n0);
         loan_sites.retain(|_, &mut l| l < n0);
-        loans.retain(|&l, _| l < n0);
+        *loans = (std::mem::take(loans).into_iter())
+            .filter(|&(l, _)| l < n0)
+            .map(|(l, loan)| (l, loan.cut(n0)))
+            .collect();
         loan_ends.retain(|&l, _| l < n0);
-        for loan in loans.values_mut() {
-            loan.base.retain(|&x| x < n0);
-            loan.behind.retain(|&x| x < n0);
-            loan.via.retain(|&x| x < n0);
-            loan.may.retain(|&(g, by), _| g < n0 && by < n0);
-            for s in loan.may.values_mut() {
-                s.base.retain(|&x| x < n0);
-            }
-        }
         elements.retain(|&e, _| e < n0);
         *shared = shared.filter(|&s| s < n0);
         marks.get_mut().retain(|&x, _| x < n0);
@@ -2215,6 +2162,7 @@ impl Ctx {
             uninit_captures: _,
             closure_stores: _,
             param_foots: _,
+            named: _,
             fixed_params: _,
             reentry: _,
             out_params: _,
@@ -2803,6 +2751,7 @@ impl Ctx {
             seats: _,
             uninit_captures: _,
             param_foots: _,
+            named: _,
             fixed_params: _,
             reentry: _,
             out_params: _,
@@ -3641,8 +3590,8 @@ pub(super) struct ClosureSig {
     /// Storage of the enclosing code the body writes, transitively through captured closures
     /// (R-Spawn).
     pub(super) writes: BTreeSet<CapWrite>,
-    /// Captured `&mut` locals the body only reads through, whose referents hold no `&mut`: it
-    /// writes nothing by them (R-Loan clause 13).
+    /// Captured `&mut` locals, and borrows of a mutex, the body only reads through
+    /// (R-Footprint clause 2): it writes nothing by them (R-Loan clause 13).
     pub(super) read_only: BTreeSet<usize>,
     /// Regions whose storage the body writes, transitively through captured closures, and
     /// through its parameters, in what a call hands it (R-Spawn).
