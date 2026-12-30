@@ -26,8 +26,6 @@ use check::path::{Place, SELF, Step};
 use check::fact::{Value};
 use check::ranges;
 use check::ranges::{Ranged};
-use check::reading;
-use check::show;
 use check::stray::{Literal};
 use check::row::{Follow, Unit_, callback};
 use check::droprow::{takers};
@@ -687,6 +685,8 @@ pub struct Trace {
     // The nodes of each guard's code, and the guards around the code, each with how many instances
     // are around it.
     guarded: Buf<(NodeId, NodeId)>,
+    // What `guard_uses` answered, by guard.
+    guard_used: Buf<(usize, Buf<LocalId>)>,
     // The nodes of `meets` that only callbacks may take the path to, with each and the line of its call.
     trials: Buf<(NodeId, LocalId, u32)>,
     guarding: Buf<(usize, usize)>,
@@ -701,6 +701,8 @@ pub struct Trace {
     pub cut: Buf<(LocalId, LocalId, u32)>,
     // The `&mut`s around a closure, a row of `bodies`, through which it only reads.
     peeks: Buf<(usize, LocalId)>,
+    // The functions that one of those hands an `&mut` of such a local, and as which parameter.
+    lent_on: Buf<(usize, LocalId, FnId, u32)>,
     // Closure `.1` is value `.0`, whose body a lock ran where it is written.
     unlocked: Buf<(ValId, usize)>,
     // Each capability parameter of a closure that its body names, that closure, a row of `bodies`, and
@@ -818,6 +820,7 @@ impl Trace {
             went: None,
             locked: Buf::new(),
             guarded: Buf::new(),
+            guard_used: Buf::new(),
             trials: Buf::new(),
             guarding: Buf::new(),
             bodies: Buf::new(),
@@ -825,6 +828,7 @@ impl Trace {
             elides: Buf::new(),
             cut: Buf::new(),
             peeks: Buf::new(),
+            lent_on: Buf::new(),
             unlocked: Buf::new(),
             inner: Buf::new(),
             forwards: Buf::new(),
@@ -952,6 +956,11 @@ impl Trace {
         false
     }
 
+    // The type of each value.
+    pub fn val_types(&self) -> Buf<TyId> with Alloc {
+        self.vals.iter().map(|v| v.ty).collect()
+    }
+
     // Whether row `at` is in the code of a guard.
     pub fn in_guard(&self, at: usize) -> Bool {
         self.guarded.iter().any(|g| self.starts(g.0) <= at < self.starts(g.1))
@@ -962,9 +971,15 @@ impl Trace {
         !self.copies.iter().any(|c| c.0 <= at && at < c.1)
     }
 
-    // Whether closure `b` only reads through the `&mut` that `l` is.
+    // Whether closure `b` only reads through the `&mut`s that `l` holds.
     pub fn peeks_at(&self, b: usize, l: LocalId) -> Bool {
-        self.peeks.contains(&(b, l))
+        self.peeks.contains(&(b, l)) && !self.lent_on.iter().any(|x| x.0 == b && x.1 == l)
+    }
+
+    // Where closure `b` writes through those by what functions do with them alone: which, and by what parameter.
+    pub fn lends_only(&self, b: usize, l: LocalId) -> Option<Buf<(FnId, u32)>> with Alloc {
+        if !self.peeks.contains(&(b, l)) { return None };
+        Some(self.lent_on.iter().filter(|x| x.0 == b && x.1 == l).map(|x| (x.2, x.3)).collect())
     }
 
     // Whether `v` is a closure that names a field of the handler's state.
@@ -1034,15 +1049,24 @@ impl Trace {
         out
     }
 
-    // The locals around it that the guard uses which the abort of row `r` runs, as it finds them.
-    pub fn guard_uses(&self, r: usize) -> Buf<LocalId> with Alloc, Panic {
-        let out: Buf<LocalId> = Buf::new();
+    // The locals around it that the guard uses which the abort of row `r` runs, as it finds them. The edges
+    // are all there by the first call.
+    pub fn guard_uses(&mut self, r: usize) -> Buf<LocalId> with Alloc, Panic {
         let guard: Option<usize> = None;
         for m in &self.meets {
             let n = self.nodes[m.node.0];
             if n.lo <= r && r < n.hi { guard = Some(m.guard) }
         };
-        let (lo, hi) = self.guarded[guard ?? return out];
+        let g = guard ?? return Buf::new();
+        if let Some(u) = self.guard_used.iter().find(|u| u.0 == g) { return u.1.clone() };
+        let ls = self.uses_of(g);
+        self.guard_used.push((g, ls.clone()));
+        ls
+    }
+
+    fn uses_of(&self, g: usize) -> Buf<LocalId> with Alloc, Panic {
+        let out: Buf<LocalId> = Buf::new();
+        let (lo, hi) = self.guarded[g];
         // What it declares or sets is its own from there, on every path to the row.
         let own: Buf<LocalId> = Buf::new();
         let (first, last) = (usize::from(lo.0), usize::from(hi.0).min(self.nodes.len()));
@@ -1114,6 +1138,7 @@ impl Trace {
         self.codes.retain(|c| c.1 < bodies);
         self.inner.retain(|x| usize::from(x.0.0) < insts);
         self.peeks.retain(|p| p.0 < bodies);
+        self.lent_on.retain(|p| p.0 < bodies);
         self.ranges.retain(|r| usize::from(r.call) < calls);
         self.apart.retain(|p| usize::from(p.1) < calls);
         self.boxes.retain(|b| usize::from(b.0) < bodies)
@@ -1268,6 +1293,44 @@ impl Trace {
     pub fn stores(&self, b: usize) -> Bool with Panic {
         self.bodies[b].stores
     }
+}
+
+// The functions, each with the parameter, that the code whose rows start at `from`, a closure's body, hands an
+// `&mut` that `l` holds, where it writes nothing through that itself: it neither writes a place there nor has
+// or lends one that it may write to anything else (R-Footprint clause 12).
+fn hands_only(cx: &mut Cx, from: usize, l: LocalId) -> Option<Buf<(FnId, u32)>> with Alloc, Panic {
+    let t = &cx.here.trace;
+    let (shared, lent): (Buf<ValId>, Buf<(ValId, FnId, u32)>) = (Buf::new(), Buf::new());
+    for r in &t.rows[from..] {
+        let Act::Calls(k) = r.act else { continue };
+        let Callee::Fn(f) = t.calls[k].what else { continue };
+        let ps = rows(&cx.prog.params, cx.prog.fun(f).params);
+        for &v in rows(&t.lists, t.calls[k].args), p in ps, i in 0u32.. {
+            match cx.ty(p.ty) {
+                Ty::Borrow(Mutability::Shared, _) => shared.push(v),
+                Ty::Borrow(Mutability::Mut, _) => lent.push((v, f, i)),
+                _ => (),
+            }
+        }
+    };
+    let out: Buf<(FnId, u32)> = Buf::new();
+    for i in from..cx.here.trace.rows.len() {
+        let writes = match cx.here.trace.rows[i].act {
+            // What a closure in it captures, its body says.
+            Takes(v, t) => {
+                let mine = t.place.root == l && t.mode is Mutability::Mut && !t.capture;
+                let to = lent.iter().find(|x| x.0 == v);
+                if mine && let Some((_, f, i)) = to { out.push((*f, *i)) };
+                mine && to is None && !shared.contains(&v)
+            },
+            Act::Reads(v, p) => p.root == l && cx.has_mut(cx.here.trace.val(v).0),
+            Stores(p, _, _) | Writes(p) => p.root == l,
+            Act::Replaces(x, _) | Act::Gone(x, _) | Act::Ends(x, _) => x == l,
+            _ => false,
+        };
+        if writes { return None }
+    };
+    Some(out)
 }
 
 pub fn number(n: usize) -> u32 with Panic {
@@ -1846,6 +1909,9 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
     closes(cx);
     let ms = replace(&mut cx.here.trace.meets, Buf::new());
     let run: BitSet<usize> = BitSet::new();
+    // By node: of how many of the edges, from the first, none goes to it.
+    let cut: Buf<usize> = Buf::new();
+    cut.resize(cx.here.trace.nodes.len() + 1, 0);
     for m in &ms {
         let a = all.aborts_of(cx, cx.here.row, m.from, m.to);
         let runs = a.may_leave() || a.to.iter().any(|c| usize::from(c.0) < m.around);
@@ -1860,10 +1926,7 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
             // One that a callback may take is followed as far as the guard, to know whether it may.
             let to = m.to.min(all.next_act());
             let by = envelope::called(all, cx.here.row, m.from, to);
-            if by.is_empty() {
-                let first = m.first;
-                cx.here.trace.edges.retain(|e| e.1 != first)
-            };
+            if by.is_empty() { cut[usize::from(m.first.0)] = cx.here.trace.edges.len() };
             for &(l, line) in &by { cx.here.trace.trials.push((m.node, l, line)) }
         }
     };
@@ -1871,15 +1934,29 @@ pub fn leads(cx: &mut Cx, all: &Follow) with Alloc, Panic {
         let b = cx.here.trace.breaches[i];
         let a = all.aborts_of(cx, cx.here.row, b.from, b.to.min(all.next_act()));
         let runs = a.may_leave() || a.to.iter().any(|c| usize::from(c.0) < b.around);
-        if !runs { cx.here.trace.edges.retain(|e| e.1 != b.node) }
+        if !runs { cut[usize::from(b.node.0)] = cx.here.trace.edges.len() }
     };
+    let at = 0usize;
+    cx.here.trace.edges.retain(|e| {
+        at += 1;
+        cut[usize::from(e.1.0)] < at
+    });
     // Not from where the expression starts.
+    let (starts, aborts): (BitSet<u32>, BitSet<u32>) = (BitSet::new(), BitSet::new());
+    let guards: Buf<(NodeId, NodeId)> = Buf::new();
     for g in &run {
-        let (lo, hi) = cx.here.trace.guarded[g];
-        let aborts = |n: NodeId| ms.iter().any(|m| m.node == n);
-        let within = |n: NodeId| lo.0 <= n.0 && n.0 < hi.0;
-        cx.here.trace.edges.retain(|e| e.1 != lo || within(e.0) || aborts(e.0))
+        let g = cx.here.trace.guarded[g];
+        starts.insert(g.0.0);
+        guards.push(g)
     };
+    for m in &ms {
+        aborts.insert(m.node.0);
+    };
+    cx.here.trace.edges.retain(|e| {
+        !starts.contains(e.1.0)
+            || aborts.contains(e.0.0)
+            || guards.iter().all(|g| e.1 != g.0 || g.0.0 <= e.0.0 < g.1.0)
+    });
     cx.here.trace.meets = ms;
     for i in 0..cx.here.trace.unwinds.len() {
         let u = cx.here.trace.unwinds[i];
@@ -2432,9 +2509,11 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
     };
     for &l in &named {
         if !is_local(l) { continue };
-        let Ty::Borrow(Mutability::Mut, u) = cx.ty(cx.local_of(l).ty) else { continue };
-        if cx.has_mut(u) || !reading::only_reads(c, &show::local(cx, l)) { continue };
+        if !cx.has_mut(cx.local_of(l).ty) { continue };
+        if !c.moves.is_empty() { continue };
+        let to = hands_only(cx, from.rows, l) ?? continue;
         let b = cx.here.trace.bodies.len();
+        for (f, i) in to.into_iter() { cx.here.trace.lent_on.push((b, l, f, i)) };
         cx.here.trace.peeks.push((b, l))
     };
     let depth = cx.here.depth + 1;

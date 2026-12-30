@@ -3037,19 +3037,21 @@ impl Follow {
         Alloc,
         Panic,
     {
-        let open = self.entered_in(cx, u, a, &self.open, but);
-        let out: Buf<(By, Name)> = Buf::new();
-        for &(b, op) in &self.entered_in(cx, u, a, &self.reach, but) {
+        let all = self.entered_in(cx, u, a, &self.reach, but);
+        // Asked where one of them cancels alone.
+        let open: Option<Buf<(By, Name)>> = None;
+        all.retain(|&(b, op)| {
+            if !(self.kind_of(cx, self.caps_of(cx, u), b, op) is Some(Kind::Once)) { return true };
             let outside = match b {
                 Installed(_, c, _) => usize::from(c.0) < a.around,
                 Closure(k) => usize::from(cx.row.owned[k].cap.0) < a.around,
                 _ => true,
             };
-            let kept = a.shielded && outside || !open.contains(&(b, op));
-            let cancels = self.kind_of(cx, self.caps_of(cx, u), b, op) is Some(Kind::Once);
-            if !(kept && cancels) { out.push((b, op)) }
-        };
-        out
+            if a.shielded && outside { return false };
+            if open.is_none() { open = Some(self.entered_in(cx, u, a, &self.open, but)) };
+            open.as_ref().is_some_and(|o| o.contains(&(b, op)))
+        });
+        all
     }
 
     fn aborts_by(&self, cx: &Cx, u: usize, a: Act, but: Option<CapId>, out: &mut Aborts) with
@@ -3503,8 +3505,9 @@ impl Follow {
                         more = true
                     }
                 };
+                let told = self.shown.contains_key(&u);
                 for i in self.places(u).0..self.places(u).1 {
-                    if !self.live[i] || self.shown.contains_key(&u) { continue };
+                    if told || !self.live[i] { continue };
                     for &(b, op) in &self.waits_in(cx, u, self.did[i], &self.waiting) {
                         let By::Param(i) = b else { continue };
                         let r = Reach { of: Some(i), op };

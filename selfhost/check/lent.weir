@@ -63,6 +63,9 @@ pub enum Operand: forget copy {
     Reserved,
     // The callee has it as a shared borrow.
     Shared,
+    // It is the `&mut` that a local is, or that a `match` is on: the uses of that or of the binders say what
+    // they write (R-Footprint clause 12).
+    Named,
 }
 
 // A mistake reported: what ended, and the row that ended it (R-Loan clause 22).
@@ -292,8 +295,9 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
                 w.closure = Some((d, !r.u.gained.contains(&(p, p))))
             }
         };
+        let of = w.closure;
         if cx.feet.clause_learns(h, k, w) {
-            cx.meets.turns_all();
+            if let Some((d, _)) = of { cx.meets.turns_closure(d) };
             news = true
         }
     };
@@ -307,7 +311,7 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
 }
 
 // Whether something was learnt after turn `at` of what the unit's code runs.
-fn is_stale(cx: &Cx, at: u32) -> Bool {
+fn is_stale(cx: &Cx, at: u32) -> Bool with Alloc, Panic {
     let t = &cx.here.trace;
     cx.meets.is_glue_newer(at)
         || t.calls.iter().any(|c| {
@@ -316,6 +320,18 @@ fn is_stale(cx: &Cx, at: u32) -> Bool {
         || t.insts.iter().any(|i| {
             if let Installed(h) = i.from { cx.meets.is_newer(Whose::Handler(h), at) } else { false }
         })
+        // `feet::parts` asks of the closure that an operand is or borrows.
+        || cx.meets.is_closure_newer(None, at) && has_newer_closure(cx, at)
+}
+
+fn has_newer_closure(cx: &Cx, at: u32) -> Bool with Alloc, Panic {
+    for &t in &cx.here.trace.val_types() {
+        let t = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { t };
+        if let Ty::Named(d, _, _) = cx.ty(t) && cx.meets.is_closure_newer(Some(d), at) {
+            return true
+        }
+    };
+    false
 }
 
 // Whether what the unit holds of its capability parameters, or calls its callbacks with, may be its callers'
@@ -616,6 +632,11 @@ impl Run {
             match r.act {
                 Resumes(_, v, _) => self.operands[v.0] = Operand::Reserved,
                 Locks(_, m) => self.locked.push(m),
+                Binds(l, v) if cx.ty(cx.local_of(l).ty) is Ty::Borrow(Mutability::Mut, _) => {
+                    self.names(v)
+                },
+                // What a `match` is on.
+                Over(v) => self.names(v),
                 Installs(_, vs) => for &v in rows(&t.lists, vs) {
                     // What an instance has of a holder's `&mut`s it takes as it is made.
                     if cx.ty(t.val(v).0) is Ty::Borrow(_, _) {
@@ -625,6 +646,10 @@ impl Run {
                 _ => (),
             }
         }
+    }
+
+    fn names(&mut self, v: ValId) with Panic {
+        if v != NONE && self.operands[v.0] is Operand::No { self.operands[v.0] = Operand::Named }
     }
 
     pub fn dep(&mut self, w: What) -> Dep with Alloc, Panic {
@@ -696,7 +721,7 @@ impl Run {
     }
 
     pub fn is_operand(&self, v: ValId) -> Bool with Panic {
-        !(self.operands[v.0] is Operand::No)
+        !(self.operands[v.0] is Operand::No | Operand::Named)
     }
 
     // Value `v` is over.
@@ -1402,9 +1427,16 @@ fn origins(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, borrow: Bool) -> Buf<Hel
         if field && cx.ty(t) is Ty::Borrow(Mutability::Shared, _) {
             // One that lies in what a parameter points to is of that only where that holds a borrow of itself.
             // It came with none to what an `&mut` beside it leads to (clause 32).
+            let within = Buf::from_slice(&all);
             all.retain(|h| {
-                let What::Behind(k) = r.u.web.what(h.of) else { return true };
-                !(cx.ty(r.u.stands[k].by) is Ty::Borrow(Mutability::Mut, _))
+                if let What::Behind(k) = r.u.web.what(h.of) {
+                    if cx.ty(r.u.stands[k].by) is Ty::Borrow(Mutability::Mut, _)
+                        && !r.u.is_first(h.of)
+                    {
+                        return false
+                    }
+                };
+                !r.u.is_first(h.of) || within.iter().any(|x| r.u.live(x.of).contains(h.of))
             })
         };
         return kept(cx, r, t, &all)
@@ -1475,7 +1507,9 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
         return
     };
     // One for no call may be written through by whoever has it (R-Footprint clause 2).
-    if excl && !reserved { r.u.hands(cx, &s, u) };
+    let named = operand is Operand::Named;
+    if excl && !reserved && !named { r.u.hands(cx, &s, u) };
+    let u = if excl && named && is_lent_payload(r, &s) { UNIT } else { u };
     // One that serves the allocator's region takes the loan it has of the place again.
     let was = r.u.captured.clone();
     for d in &served::retaken(cx, r, v) {
@@ -1590,6 +1624,12 @@ fn reads(cx: &mut Cx, r: &mut Run, v: ValId, p: Place, e: End) with Alloc, Panic
     r.u.holds(to, d)
 }
 
+// Whether `s` is in the payload of a mutex: a name for that writes nothing behind it, and what is written under
+// the lock by that name ends the loans there where it is.
+fn is_lent_payload(r: &Run, s: &Spot) -> Bool with Panic {
+    s.base.iter().any(|d| r.u.web.what(d) is What::Payload(_))
+}
+
 // `l`, a binder of a `match` on what `v` lends, borrows the payload `at` there alone.
 fn pays(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, at: At, e: End) with Checking {
     let of = r.live(v);
@@ -1612,6 +1652,7 @@ fn pays(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, at: At, e: End) with Che
             hs.push(*h)
         }
     };
+    let u = if excl && is_lent_payload(r, &s) { UNIT } else { u };
     let p = r.u.takes(cx, Site { row: e.row, nth: 0 }, &s, u, excl, false, e);
     r.u.put(to, hs);
     r.u.holds(to, p);

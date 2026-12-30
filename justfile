@@ -268,6 +268,7 @@ land branch: _host-room
         # so the next landing can start once this one has exited.
         for _ in $(seq 100); do pgrep -g "$(IFS=,; echo "${g[*]}")" >/dev/null || break; sleep 0.1; done
         for p in "${g[@]}"; do kill -KILL -- "-$p" 2>/dev/null; done
+        [ ${#strays[@]} = 0 ] || kill -KILL "${strays[@]}" 2>/dev/null
         echo "land: interrupted; the checkout stays at ${start:0:8}, {{branch}} is not merged into it" >&8
         exit 143
     }

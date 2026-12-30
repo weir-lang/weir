@@ -413,6 +413,7 @@ impl Captures {
             unit_caps: ctx.unit_caps.clone(),
             seats: ctx.seats.clone(),
             param_foots: Vec::new(),
+            named: None,
             fixed_params: BTreeMap::new(),
             reentry: BTreeSet::new(),
             resume_ty: None,
@@ -3510,6 +3511,14 @@ impl<'p> Checker<'p> {
         // on must have none to leave by (W-ClosureBorrow clause 6): its stores outside it are
         // counted for that.
         inner.closure_stores = Some(std::cell::Cell::new(0));
+        // What it writes through each `&mut` it captures is gathered as a function's of its
+        // parameters.
+        inner.param_foots = (0..cap.len())
+            .filter(|&n| {
+                inner.locals[n].captured && matches!(inner.locals[n].kind, LocalKind::Var(_))
+            })
+            .filter_map(|n| self.param_foot(&inner, &iflow, (usize::MAX, n)))
+            .collect();
         let body_info = self.check_block_typed(&mut inner, &mut iflow, body, Some(ret));
         let (mut ty, mut eff, mut origins) = (body_info.ty, body_info.eff, body_info.origins);
         // A cancellation before the body runs its start guards (R-Held clause 9).
@@ -3654,10 +3663,8 @@ impl<'p> Checker<'p> {
             let Binding::Local(id) = b else { continue };
             let l = &inner.locals[*id];
             captured_locals.push((n.clone(), l.ty().clone()));
-            if let Ty::Borrow(Mutability::Mut, t, _) = l.ty()
-                && !self.has_mut_borrow(t)
-                && walk::reads_through(params.iter().map(|p| p.name.as_str()), body, n)
-            {
+            let foot = inner.param_foots.iter().find(|pf| pf.local == *id);
+            if foot.is_some_and(|pf| !pf.moves && pf.foot == *Footprint::NONE) {
                 read_only.extend(cap.outer(*id));
             }
             match &l.closure {
@@ -4811,7 +4818,8 @@ impl<'p> Checker<'p> {
             })
         });
         if past {
-            let cause = "the body run under the lock, which writes through what the payload holds";
+            let cause =
+                "the body run under the lock, which may write through what the payload holds";
             let none = BTreeSet::new();
             let cause = (cause.to_string(), *span);
             self.lock_ends_loans(ctx, flow, (&run.mutex, holder), &none, cause);
@@ -5592,16 +5600,36 @@ impl<'p> Checker<'p> {
             self.instantiate(ctx, &what, tps, (f.caps, &got), destroys, span);
         let pool_glue = std::mem::take(ctx.pool_glue.get_mut());
         // Arguments are typed first; R-Home then fixes the ambient region of this call.
-        let (pts, ret_sub) = {
+        let facts::Met {
+            seen: named,
+            answered,
+        } = facts::met_tparams(&self.idx, &f);
+        // Whether behind a parameter declared as a borrow lies a value of a type parameter that
+        // code typed at the instantiation sees (`met_tparams`) and that here leads to a mutex
+        // whose payload holds an `&mut`: that code may lock it and write through that, which the
+        // callee, lending a mere `&T`, cannot say (R-Footprint clause 5).
+        let (pts, ret_sub, hides) = {
             let sub = SubstIndex::new(&sub);
             let pts: Vec<Ty> = f.params.iter().map(|p| p.ty.subst_indexed(&sub)).collect();
-            (pts, f.ret.subst_indexed(&sub))
+            let hides: Vec<bool> = (f.params.iter())
+                .map(|p| {
+                    let mut seen = Vec::new();
+                    if matches!(p.ty, Ty::Borrow(..)) {
+                        super::tywalk::ty_params(&p.ty, &mut seen);
+                        seen.retain(|t| named.contains(t));
+                    }
+                    (seen.into_iter()).any(|t| {
+                        let given = Ty::Param(t).subst_indexed(&sub);
+                        self.locks_mut(&Ty::Borrow(Mutability::Shared, Box::new(given), None))
+                    })
+                })
+                .collect();
+            (pts, f.ret.subst_indexed(&sub), hides)
         };
         let cn: Vec<usize> = got.iter().filter_map(|c| c.node).collect();
-        let named = facts::seen_tparams(&self.idx, &f);
         // What the callee writes through each argument (R-Footprint): a parameter its summary
         // leaves out writes nothing, but one declared at a type parameter that code typed at
-        // the instantiation sees (`seen_tparams`) is handed to that code, which may write
+        // the instantiation sees (`met_tparams`) is handed to that code, which may write
         // through it and change a shape behind it however this call instantiates it.
         // One the callee may hand back (`hands_back`) writes everything: what it is given
         // leaves the call in a value this code holds, as a copy of an `&mut` does.
@@ -5615,6 +5643,7 @@ impl<'p> Checker<'p> {
             .collect();
         let foots: Vec<&Footprint> = (0..pts.len())
             .map(|i| match summary.writes.get(&i) {
+                _ if hides[i] => &Footprint::All,
                 Some(w) => w,
                 None if !back[i] && unseen(i) => Footprint::NONE,
                 None => &Footprint::All,
@@ -5629,16 +5658,30 @@ impl<'p> Checker<'p> {
             })
         };
         let loan_foots: Vec<&Footprint> = (0..pts.len())
-            .map(|i| match !summary.writes.contains_key(&i) && locks(i) {
-                true => Footprint::NONE,
-                false => foots[i],
+            .map(
+                |i| match !hides[i] && !summary.writes.contains_key(&i) && locks(i) {
+                    true => Footprint::NONE,
+                    false => foots[i],
+                },
+            )
+            .collect();
+        // One declared as a shared borrow it only reads, but where its type lets it write unsaid;
+        // what a type parameter hides there, `hides` says, here or where this code's own is given.
+        let reads: Vec<bool> = (0..pts.len())
+            .map(|i| {
+                !hides[i]
+                    && !summary.writes.contains_key(&i)
+                    && (f.params.get(i)).is_some_and(|p| {
+                        matches!(p.ty, Ty::Borrow(Mutability::Shared, ..))
+                            && !(self.idx).writes_untold(&facts::erase_params_but(&p.ty, &[]))
+                    })
             })
             .collect();
         let keeps: Vec<bool> = (0..pts.len())
             .map(|i| !summary.moves.contains(&i) && unseen(i))
             .collect();
         let transient = self
-            .transient_mut_arg((f.params, &pts), (&ret_sub, f.ret, &named), args)
+            .transient_mut_arg((f.params, &pts), (&ret_sub, f.ret, &answered), args)
             .map(|a| a.id);
         let outs = self.out_args(ctx, &f, args);
         for (i, a) in args.iter().enumerate() {
@@ -5731,7 +5774,7 @@ impl<'p> Checker<'p> {
         );
         let entry = a.settled.take();
         // R-Store write-back: the callee's code is abstract in its own type parameters no code
-        // other than its own sees (`opaque`, `seen_tparams`), so it writes through no value of
+        // other than its own sees (`opaque`, `met_tparams`), so it writes through no value of
         // one, as through no value of a `copy` one, and hands one to no op or callback. It may
         // still store such a value whole where its parameter's type reaches storage of that
         // type through an `&mut` or a `Mutex` payload, which then holds what the call hands,
@@ -5844,15 +5887,19 @@ impl<'p> Checker<'p> {
             Some(Step::Slot(*index, name.clone()))
         };
         let handed_foots: Vec<Footprint> = (0..args.len())
-            .map(|i| {
-                loan_foots
-                    .get(i)
-                    .copied()
-                    .unwrap_or(&Footprint::All)
-                    .at_call(slot_of)
+            .map(|i| match foots.get(i) {
+                Some(_) if reads[i] => Footprint::NONE.clone(),
+                Some(f) => f.at_call(slot_of),
+                None => Footprint::All,
             })
             .collect();
         for (i, ((a, t), o)) in args.iter().zip(&tys).zip(&per_arg).enumerate() {
+            // Through an `&mut` a closure only reads through, whoever runs it writes nothing.
+            let read = (closures.get(i).and_then(Option::as_ref)).map(|c| &c.read_only);
+            let o = match read.filter(|r| !r.is_disjoint(o)) {
+                Some(r) => &(o - r),
+                None => o,
+            };
             self.note_handed(
                 ctx,
                 flow,

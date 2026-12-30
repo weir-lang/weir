@@ -1,0 +1,80 @@
+// surface-only R-loan-code-answered-for-a-type-parameter ❌ R-Loan: a function lends a value of its type parameter to code that a trait's op answers it: a box naming the type, behind an `Option`, an associated type, through `&T`, a struct holding the box that the trait knows only as a parameter of its own, and what a closure answers; that code locks the mutex the type hides, so the borrow its caller keeps ends (R-Footprint clause 13, R-OverflowFact clause 7, decision 17075; found by review)
+//~ ERROR R-Loan @33
+//~ ERROR R-Loan @42
+//~ ERROR R-Loan @51
+//~ ERROR R-Loan @60
+//~ ERROR R-Loan @69
+//~ ERROR R-Loan @78
+//~ UNCHECKED violation frozen-referent
+struct S { w: &mut Int, n: Int }
+struct Vm { m: &Mutex<&mut S>, k: Int }
+struct Maker { n: Int }
+struct Kept<T> { f: Box<dyn Fn(&T) with Lock> }
+fn set(m: &Mutex<&mut S>) with Lock { m.with_lock(|t| { *t.w = 9 }) }
+trait Make<T> { fn make(&self) -> Box<dyn Fn(&T) with Lock> with Alloc; }
+impl Make<Vm> for Maker { fn make(&self) -> Box<dyn Fn(&Vm) with Lock> with Alloc { Box::new(|v: &Vm| set(v.m)) } }
+trait Own { type V; fn own(&self) -> Box<dyn Fn(&Self::V) with Lock> with Alloc; }
+impl Own for Maker { type V = Vm; fn own(&self) -> Box<dyn Fn(&Vm) with Lock> with Alloc { Box::new(|v: &Vm| set(v.m)) } }
+trait Give<O> { fn give(&self) -> O with Alloc; }
+impl Give<Kept<Vm>> for Maker { fn give(&self) -> Kept<Vm> with Alloc { Kept { f: Box::new(|v: &Vm| set(v.m)) } } }
+fn boxed<T, M: Make<T>>(x: &mut T, m: &M) with Alloc, Lock { let g = m.make(); g(&*x) }
+fn by_binder<T, M: Make<T>>(x: &mut Option<T>, m: &M) with Alloc, Lock { let g = m.make(); if let Some(q) = x { g(q) } }
+fn assoc<M: Own>(x: &mut M::V, m: &M) with Alloc, Lock { let g = m.own(); g(&*x) }
+fn shared<T, M: Make<T>>(x: &T, m: &M) with Alloc, Lock { let g = m.make(); g(x) }
+fn kept<T, M: Give<Kept<T>>>(x: &mut T, m: &M) with Alloc, Lock { let k = m.give(); let g = &k.f; g(&*x) }
+fn closure<T, F: Fn() -> Kept<T>>(x: &mut T, m: F) with Alloc, Lock, F::E { let _n = Box::new(1); let k = m(); let g = &k.f; g(&*x) }
+fn by_boxed() -> Int with Alloc, Lock {
+    let x = 1;
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let v = Vm { m: &m, k: 0 };
+    let p = &*s.w;
+    boxed(&mut v, &Maker { n: 0 });
+    *p
+}
+fn by_by_binder() -> Int with Alloc, Lock {
+    let x = 1;
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let v = Some(Vm { m: &m, k: 0 });
+    let p = &*s.w;
+    by_binder(&mut v, &Maker { n: 0 });
+    *p
+}
+fn by_assoc() -> Int with Alloc, Lock {
+    let x = 1;
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let v = Vm { m: &m, k: 0 };
+    let p = &*s.w;
+    assoc(&mut v, &Maker { n: 0 });
+    *p
+}
+fn by_shared() -> Int with Alloc, Lock {
+    let x = 1;
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let v = Vm { m: &m, k: 0 };
+    let p = &*s.w;
+    shared(&v, &Maker { n: 0 });
+    *p
+}
+fn by_kept() -> Int with Alloc, Lock {
+    let x = 1;
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let v = Vm { m: &m, k: 0 };
+    let p = &*s.w;
+    kept(&mut v, &Maker { n: 0 });
+    *p
+}
+fn by_closure() -> Int with Alloc, Lock {
+    let x = 1;
+    let s = S { w: &mut x, n: 0 };
+    let m = mutex(&mut s);
+    let v = Vm { m: &m, k: 0 };
+    let p = &*s.w;
+    closure(&mut v, || Kept { f: { let b: Box<dyn Fn(&Vm) with Lock> = Box::new(|v: &Vm| set(v.m)); b } });
+    *p
+}
+fn main() -> Int with Alloc, Lock { by_boxed() +% by_by_binder() +% by_assoc() +% by_shared() +% by_kept() +% by_closure() }
