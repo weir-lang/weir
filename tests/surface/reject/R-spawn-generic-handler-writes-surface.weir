@@ -3,21 +3,57 @@
 //~ ERROR R-Spawn @18
 //~ UNCHECKED violation data-race
 use std::task::{Pool, Scope, Tasks};
-struct Node: copy { v: u32 }
-trait Cell { fn bump(&self); }
-impl Cell for Ref<Node> { fn bump(&self) { (**self).v = 9; } }
-effect Go { fn go(); }
-handler W<S: Cell + portable + owned>(s: &S): shared for Go { fn go() { self.s.bump() } }
-fn rd(p: &Node) -> u32 { p.v }
-fn x<S: Cell + portable + owned>(p: &Node, s: &S) with Tasks {
-    with Scope(open()) { fork(|| { let _ = rd(p); }); with W::<S>(s) { go() } }
+
+struct Node: copy {
+    v: u32,
 }
+
+trait Cell {
+    fn bump(&self);
+}
+
+impl Cell for Ref<Node> {
+    fn bump(&self) {
+        (**self).v = 9;
+    }
+}
+
+effect Go {
+    fn go();
+}
+
+handler W<S: Cell + portable + owned>(s: &S): shared for Go {
+    fn go() {
+        self.s.bump()
+    }
+}
+
+fn rd(p: &Node) -> u32 {
+    p.v
+}
+
+fn x<S: Cell + portable + owned>(p: &Node, s: &S) with Tasks {
+    with Scope(open()) {
+        fork(|| {
+            let _ = rd(p);
+        });
+        with W::<S>(s) { go() }
+    }
+}
+
 fn body() -> u32 with Alloc, Tasks {
     let ar = arena();
     let y: Ref<Node> in ar = alloc_ref(ar, Node { v: 1 });
     x::<Ref<Node> in ar>(&*y, &y);
     y.v
 }
+
 fn main() with Alloc, Reactor, Sys, Threads {
-    with Pool(slots(), 2, atomic(false)) { with Scope(open()) { fork(|| { let _ = body(); }) } }
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| {
+                let _ = body();
+            })
+        }
+    }
 }

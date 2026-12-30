@@ -1,25 +1,80 @@
 // surface-only A-log-counter-beside-buf-state ✅ a tracing handler that borrows a `Buf<Str>` and runs a callback goes beside a log that counts in an `Rc`, a `Buf<Int>` beside a closure that writes an `Rc`, and an arena over an allocator that counts in one beside a slice (R-Spawn clause 27): all of it is in `heap`
 use std::buf::{Buf};
-struct Stats: forget { n: Int }
-effect Log { fn log(n: Int); }
-effect Span { fn enter(f: fn()); }
-effect Tx { fn tx(f: fn()); }
-handler Keep(s: &Rc<Stats>) for Log { fn log(n) { let s = self.s; s.n +%= n } }
-handler Trace(names: &Buf<Str>, mut d: usize) for Span { fn enter(f) { if self.names.len() > self.d { self.d +%= 1 }; f() } }
-handler Db(c: &Buf<Int>) for Tx { fn tx(f) { if self.c.len() > 0 { f() } } }
-handler Counts(s: &Rc<Stats>) for Alloc in up with up: Alloc {
-    tail fn alloc(l: Layout) { let s = self.s; s.n +%= 1; up.alloc(l) }
-    fn free(m: Mem) { up.free(m) }
-    fn resize(m: &mut Mem, l: Layout) { up.resize(m, l) }
+
+struct Stats: forget {
+    n: Int,
 }
-fn job() with Span local, Log local { log(1); enter(|| log(1)); log(2) }
-fn sized(e: &Arena, s: &[u8]) -> usize { let _z = alloc_ref(*e, 1); s.len() }
+
+effect Log {
+    fn log(n: Int);
+}
+
+effect Span {
+    fn enter(f: fn());
+}
+
+effect Tx {
+    fn tx(f: fn());
+}
+
+handler Keep(s: &Rc<Stats>) for Log {
+    fn log(n) {
+        let s = self.s;
+        s.n +%= n
+    }
+}
+
+handler Trace(names: &Buf<Str>, mut d: usize) for Span {
+    fn enter(f) {
+        if self.names.len() > self.d { self.d +%= 1 };
+        f()
+    }
+}
+
+handler Db(c: &Buf<Int>) for Tx {
+    fn tx(f) {
+        if self.c.len() > 0 { f() }
+    }
+}
+
+handler Counts(s: &Rc<Stats>) for Alloc in up with up: Alloc {
+    tail fn alloc(l: Layout) {
+        let s = self.s;
+        s.n +%= 1;
+        up.alloc(l)
+    }
+    fn free(m: Mem) {
+        up.free(m)
+    }
+    fn resize(m: &mut Mem, l: Layout) {
+        up.resize(m, l)
+    }
+}
+
+fn job() with Span local, Log local {
+    log(1);
+    enter(|| log(1));
+    log(2)
+}
+
+fn sized(e: &Arena, s: &[u8]) -> usize {
+    let _z = alloc_ref(*e, 1);
+    s.len()
+}
+
 fn main() -> Int with Alloc, Panic {
     let s = rc(Stats { n: 0 });
     let names: Buf<Str> = Buf::from_slice(&["a", "b"]);
     let nums: Buf<Int> = Buf::from_slice(&[1]);
-    { with Trace(&names, 0); with Keep(&s); job() };
-    { with Db(&nums); tx(|| { s.n +%= 1 }) };
+    {
+        with Trace(&names, 0);
+        with Keep(&s);
+        job()
+    };
+    {
+        with Db(&nums);
+        tx(|| { s.n +%= 1 })
+    };
     with Counts(&s);
     let xs = Buf::from_slice(&[1u8, 2]);
     let e = arena();
