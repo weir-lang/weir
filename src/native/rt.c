@@ -5458,6 +5458,13 @@ static WeirDevOp dev_op_of(const WeirPending *p) {
     case WEIR_DEV_SYMLINKAT:
     case WEIR_DEV_SHUTDOWN:
     case WEIR_DEV_SOCKNAME:
+    case WEIR_DEV_LINKAT:
+    case WEIR_DEV_SET_SIZE:
+    case WEIR_DEV_LOCK:
+    case WEIR_DEV_SEND_TO:
+    case WEIR_DEV_RECV_FROM:
+    case WEIR_DEV_SET_OPTION:
+    case WEIR_DEV_GET_OPTION:
         op.fd = pending_fd(p);
         break;
     case WEIR_DEV_CLOSE:
@@ -6624,7 +6631,7 @@ static WeirCompletion res_of(int err, int64_t v) {
 // operand outside the device's domain (`weir_dev_operand_err`) fails EINVAL, as on the real
 // backends.
 static WeirCompletion device_complete(const WeirPending *p) {
-    int bad = weir_dev_operand_err(p->op, p->x, p->y);
+    int bad = weir_dev_operand_err(p->op, p->x, p->y, p->b, (uint64_t)p->len);
     if (bad) return res_err(bad);
     int64_t v = 0;
     switch (p->op) {
@@ -6636,7 +6643,8 @@ static WeirCompletion device_complete(const WeirPending *p) {
         // Its caller moves the clock to its deadline (`sim_clock_to`).
         return res_ok(0);
     case WEIR_DEV_LISTEN: {
-        int64_t addr = p->x;
+        int64_t addr = 0;
+        weir_dev_addr_read(p->b, (uint64_t)p->len, &addr);
         if (weir_dev_addr_port(addr) == 0) {
             uint16_t port = sim_free_port();
             if (!port) return res_err(EADDRINUSE);
@@ -6645,18 +6653,20 @@ static WeirCompletion device_complete(const WeirPending *p) {
         if (listener_beside(addr)) return res_err(EADDRINUSE);
         int64_t fd = desc_new(DESC_LISTENER);
         desc_of(fd)->addr = addr;
-        desc_of(fd)->backlog = p->y;
+        desc_of(fd)->backlog = p->x;
         return res_ok(fd);
     }
     case WEIR_DEV_CONNECT: {
-        int64_t lfd = listener_serving(p->x);
+        int64_t to = 0;
+        weir_dev_addr_read(p->b, (uint64_t)p->len, &to);
+        int64_t lfd = listener_serving(to);
         if (!lfd || descs[lfd - 3].npend >= descs[lfd - 3].backlog) return res_err(ECONNREFUSED);
         uint16_t port = sim_free_port();
         if (!port) return res_err(EADDRNOTAVAIL);
         // Each end's own address: the client's a fresh port on loopback, the server's the address
         // it was reached at (a destination of 0.0.0.0 being loopback).
-        uint32_t ip = weir_dev_addr_ip(p->x);
-        int64_t there = weir_dev_addr(ip ? ip : SIM_LOOPBACK, weir_dev_addr_port(p->x));
+        uint32_t ip = weir_dev_addr_ip(to);
+        int64_t there = weir_dev_addr(ip ? ip : SIM_LOOPBACK, weir_dev_addr_port(to));
         int64_t c = desc_new(DESC_CONN);
         int64_t s = desc_new(DESC_CONN);
         descs[c - 3].peer = s;
@@ -6858,8 +6868,10 @@ int64_t weir_rt_sim_peer_label(const WeirPending *p) {
         const WeirDesc *q = c && c->kind == DESC_CONN && !c->peer_closed ? desc_open(c->peer) : NULL;
         return q ? q->label : -1;
     }
-    if (p->op == WEIR_DEV_CONNECT && !weir_dev_operand_err(p->op, p->x, p->y)) {
-        int64_t lfd = listener_serving(p->x);
+    if (p->op == WEIR_DEV_CONNECT && !weir_dev_operand_err(p->op, p->x, p->y, p->b, (uint64_t)p->len)) {
+        int64_t to = 0;
+        weir_dev_addr_read(p->b, (uint64_t)p->len, &to);
+        int64_t lfd = listener_serving(to);
         if (lfd) return descs[lfd - 3].label;
     }
     return -1;
@@ -7079,7 +7091,7 @@ static int dev_faultable(int64_t op) {
 // The bytes byte op `p` would move if it completed now and succeeded, or -1 when it is no byte op
 // or would fail (its errors then take precedence, as in the interpreter's `device_io`).
 int64_t weir_rt_sim_full(const WeirPending *p) {
-    if (weir_dev_operand_err(p->op, p->x, p->y)) return -1;
+    if (weir_dev_operand_err(p->op, p->x, p->y, p->b, (uint64_t)p->len)) return -1;
     switch (p->op) {
     case WEIR_DEV_RECV: {
         const WeirDesc *c = desc_open(pending_fd(p));
@@ -7469,6 +7481,23 @@ int64_t weir_rt_slot_bytes_at(WeirSlots *t, int64_t n) {
     }
     rt_leave();
     return r;
+}
+
+// `slot_timed[lb](self.s)`, `slot_until_at[lb](self.s, n)` and `slot_end_at[lb](self.s, n, e)`: the
+// waits in flight that have a deadline. No simulated wait has one yet (ENOSYS), so there is none.
+int64_t weir_rt_slot_timed(WeirSlots *t) {
+    (void)t;
+    return 0;
+}
+
+int64_t weir_rt_slot_until_at(WeirSlots *t, int64_t n) {
+    (void)t, (void)n;
+    return INT64_MAX;
+}
+
+int64_t weir_rt_slot_end_at(WeirSlots *t, int64_t n, int64_t e) {
+    (void)t, (void)n, (void)e;
+    return 0;
 }
 
 // `slot_label_at[lb](self.s, n, peer)` (R-Device clause 14): of the `n`th entry `slot_enabled`

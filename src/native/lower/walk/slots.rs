@@ -410,21 +410,27 @@ impl<'p> FnBuilder<'_, '_, 'p> {
                 let n = self.rt_value(MirTy::Int, RtFn::SlotEnabled, vec![t]);
                 (n, Ty::Int)
             }
-            SlotOp::ReapAt | SlotOp::BytesAt => {
+            SlotOp::Timed => {
+                let n = self.rt_value(MirTy::Int, RtFn::SlotTimed, vec![t]);
+                (n, Ty::Int)
+            }
+            SlotOp::ReapAt | SlotOp::BytesAt | SlotOp::UntilAt => {
                 let i = ops.next().expect("index");
                 let f = match op {
                     SlotOp::ReapAt => RtFn::SlotReapAt,
+                    SlotOp::UntilAt => RtFn::SlotUntilAt,
                     _ => RtFn::SlotBytesAt,
                 };
                 let n = self.rt_value(MirTy::Int, f, vec![t, i]);
                 (n, Ty::Int)
             }
-            SlotOp::FailAt | SlotOp::ShortAt | SlotOp::LabelAt => {
+            SlotOp::FailAt | SlotOp::ShortAt | SlotOp::LabelAt | SlotOp::EndAt => {
                 let i = ops.next().expect("index");
                 let x = ops.next().expect("errno, draw or peer");
                 let f = match op {
                     SlotOp::FailAt => RtFn::SlotFailAt,
                     SlotOp::ShortAt => RtFn::SlotShortAt,
+                    SlotOp::EndAt => RtFn::SlotEndAt,
                     _ => RtFn::SlotLabelAt,
                 };
                 let n = self.rt_value(MirTy::Int, f, vec![t, i, x]);

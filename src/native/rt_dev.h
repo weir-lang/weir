@@ -42,6 +42,15 @@ enum {
   WEIR_DEV_SHUTDOWN = 26,
   WEIR_DEV_SOCKNAME = 27,
   WEIR_DEV_PARK_TIMEOUT = 28,
+  WEIR_DEV_LINKAT = 29,
+  WEIR_DEV_SET_SIZE = 30,
+  WEIR_DEV_LOCK = 31,
+  WEIR_DEV_BIND = 32,
+  WEIR_DEV_SEND_TO = 33,
+  WEIR_DEV_RECV_FROM = 34,
+  WEIR_DEV_SET_OPTION = 35,
+  WEIR_DEV_GET_OPTION = 36,
+  WEIR_DEV_RESOLVE = 37,
 };
 
 /* The metadata record STATAT and FSTAT write (systems.md §27.3): each field's name, byte offset
@@ -71,14 +80,18 @@ enum {
 /* statx's mask bits the record carries, every one (`syntax::STAT_MASK_ALL`). */
 #define WEIR_DEV_STAT_MASK_ALL 0xfff
 
-/* The address record SOCKNAME writes (systems.md §27.2; `syntax::AddrField`): the family byte,
- * a zero byte, the port little-endian, the IPv4 octets in order. */
+/* The address record, every address operand and what SOCKNAME writes (systems.md §27.2;
+ * `syntax::AddrField`): the family byte, a zero byte, the port little-endian, IPv4's four octets
+ * or IPv6's sixteen in order, then IPv6's scope id, little-endian. */
 #define WEIR_DEV_ADDR_FIELDS(F)                                                                    \
   F(FAMILY, 0, 1)                                                                                  \
   F(PORT, 2, 2)                                                                                    \
-  F(IP, 4, 4)
+  F(IP, 4, 4)                                                                                      \
+  F(SCOPE, 20, 4)
 #define WEIR_DEV_ADDR_LEN 8
+#define WEIR_DEV_ADDR_LEN_V6 24
 #define WEIR_DEV_ADDR_IPV4 4
+#define WEIR_DEV_ADDR_IPV6 6
 
 /* Each field's offset (`WEIR_DEV_STAT_MODE`) and width (`WEIR_DEV_STAT_MODE_W`). */
 #define WEIR_DEV_FIELD_AT(name, at, width) WEIR_DEV_STAT_##name = at, WEIR_DEV_STAT_##name##_W = width,
@@ -89,8 +102,9 @@ enum { WEIR_DEV_ADDR_FIELDS(WEIR_DEV_FIELD_AT) };
 #undef WEIR_DEV_FIELD_AT
 _Static_assert(WEIR_DEV_STAT_BTIME_NSEC + WEIR_DEV_STAT_BTIME_NSEC_W <= WEIR_DEV_STAT_LEN,
                "the metadata record holds its last field");
-_Static_assert(WEIR_DEV_ADDR_IP + WEIR_DEV_ADDR_IP_W <= WEIR_DEV_ADDR_LEN,
-               "the address record holds its last field");
+_Static_assert(WEIR_DEV_ADDR_IP + WEIR_DEV_ADDR_IP_W <= WEIR_DEV_ADDR_LEN &&
+                   WEIR_DEV_ADDR_SCOPE + WEIR_DEV_ADDR_SCOPE_W <= WEIR_DEV_ADDR_LEN_V6,
+               "each address record holds its last field");
 
 /* Writes the low `w` bytes of `v` little-endian at `b + at`: a record's field. */
 static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
@@ -102,30 +116,44 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
 #define WEIR_DEV_SIM_WALL_EPOCH_NS INT64_C(1000000000000000000)
 
 /* Operands by op. Result on success is `val` with ok=1.
- *   RECV, SEND          fd, buf, len          bytes transferred (RECV 0 = EOF); may be short
+ *   RECV, SEND          fd, buf, len, x=until bytes transferred (RECV 0 = EOF); may be short
  *   READ_AT, WRITE_AT   fd, buf, len, x=off   bytes transferred; an fd that cannot seek: ESPIPE
- *   ACCEPT              fd=listener           new fd (nonblocking, cloexec)
+ *   ACCEPT              fd=listener, x=until  new fd (nonblocking, cloexec)
  *   CWD                 (none)                the working directory, opened as a directory
  *   PREOPEN             buf/len=name          a new descriptor of the directory handed under
  *                                             `name` (`weir_dev_preopen`, `weir_dev_args`);
  *                                             ENOENT for another
- *   OPENAT              fd=dir, buf/len=path, x=flags (WEIR_DEV_O_*)  fd (cloexec); with
- *                                             WEIR_DEV_O_MAP a mapping descriptor (`fs_map`)
- *   MKDIRAT, REMOVEAT   fd=dir, buf/len=path  0
- *   RENAMEAT            fd=dir, buf/len=from, buf2/len2=to  0
+ *   OPENAT              fd=dir, buf/len=path, x=flags (WEIR_DEV_O_*), y=mode  fd (cloexec); with
+ *                                             WEIR_DEV_O_MAP a mapping descriptor (`fs_map`); a
+ *                                             file it creates has permissions `mode`
+ *   MKDIRAT             fd=dir, buf/len=path, x=mode  0
+ *   REMOVEAT            fd=dir, buf/len=path  0
+ *   RENAMEAT            fd=dir, buf/len=from, buf2/len2=to, x=how (WEIR_DEV_RENAME_*)  0
+ *   LINKAT              fd=dir, buf/len=from, buf2/len2=to  0
+ *   SET_SIZE            fd, x=length, y=reserve (1 the blocks below it allocated first)  0
+ *   LOCK                fd, x=how (WEIR_DEV_LOCK_*)  0, or EAGAIN: it never waits
  *   SIZE                fd                    the file's length
  *   SYNC                fd                    0 once fdatasync brought the file's data to the
  *                                             device (systems.md §21.14)
  *   LIST                fd=dir, buf, len, x=at  names written (NUL-terminated, sorted)
  *   CLOSE               fd, y=sync            0, or the first error of fdatasync (when `y` is
  *                                             nonzero: a write no sync covers) and close
- *   POLL                fd, x=poll mask       revents
+ *   POLL                fd, x=poll mask, y=until  revents
  *   TIMEOUT             x=nanoseconds         0 after the delay
  *   NOW                 (none)                CLOCK_MONOTONIC in ns (weir_dev_now; never submitted)
  *   GETRANDOM           buf, len              (none) all of buf from getrandom(2)
  *                                             (weir_dev_getrandom; never submitted)
- *   LISTEN              x=address, y=backlog  listening fd, bound to the address
- *   CONNECT             x=address             connected fd, to the address
+ *   LISTEN              buf/len=address, x=backlog, y=flags (WEIR_DEV_SHARE_PORT)  listening fd,
+ *                                             bound to the address
+ *   CONNECT             buf/len=address, x=until  connected fd, to the address
+ *   BIND                buf/len=address, x=flags  a UDP socket bound to the address
+ *   SEND_TO             fd, buf/len, buf2/len2=address, x=until  the datagram's length
+ *   RECV_FROM           fd, buf/len, buf2/len2=record, x=until  the datagram's length, its
+ *                                             sender's record in `buf2`
+ *   SET_OPTION          fd, x=option, y=value  0
+ *   GET_OPTION          fd, x=option          its value
+ *   RESOLVE             buf/len=name, buf2/len2=out  how many WEIR_DEV_ADDR_LEN_V6-byte records
+ *                                             it wrote
  *   REALTIME            (none)                CLOCK_REALTIME in ns, saturating (weir_dev_realtime;
  *                                             never submitted)
  *   STATAT              fd=dir, buf/len=path, buf2/len2=record, x=follow (1 the last link
@@ -139,9 +167,11 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *                                             own end (peer 0) or its peer's (1)
  *   PARK_TIMEOUT        x=nanoseconds         0 after the delay, as TIMEOUT; rt.c completes a
  *                                             woken one `true` whatever the timer answers
- * An address is IPv4, `weir_dev_addr`: the port in its low 16 bits, the IP above them.
+ * An address is a record (WEIR_DEV_ADDR_FIELDS) of its family's length or longer, read by
+ * `weir_dev_addr_read`. `until` is the instant of NOW's clock a wait ends at with ETIMEDOUT,
+ * INT64_MAX for none.
  * A path is bytes, resolved beneath `fd` (R-Path, systems.md §11.13): NUL is EINVAL, empty ENOENT,
- * absolute EXDEV, a final `.` or `..` of MKDIRAT, REMOVEAT, RENAMEAT or SYMLINKAT EINVAL, checked
+ * absolute EXDEV, a final `.` or `..` of MKDIRAT, REMOVEAT, RENAMEAT, LINKAT or SYMLINKAT EINVAL, checked
  * lexically before any call. A record (STATAT, FSTAT, SOCKNAME) is written into a buffer shorter
  * than its length nowhere: ERANGE. Operands outside `weir_dev_operand_err`'s domain fail EINVAL
  * before the op acts.
@@ -168,21 +198,39 @@ enum {
   /* A snapshot of the file's bytes the descriptor holds, which `weir_dev_map_bytes` views
    * (R-Path clause 6); with READ alone. */
   WEIR_DEV_O_MAP = 64,
+  /* Every write through the descriptor goes at the file's end; with WRITE. */
+  WEIR_DEV_O_APPEND = 128,
+  /* A last link is not followed: ELOOP. */
+  WEIR_DEV_O_NOFOLLOW = 256,
 };
 
+/* RENAMEAT's `how`: replaces a taken `to`, refuses it (EEXIST), or swaps the two names. */
+enum { WEIR_DEV_RENAME_REPLACE = 0, WEIR_DEV_RENAME_NOREPLACE = 1, WEIR_DEV_RENAME_EXCHANGE = 2 };
+
+/* LOCK's `how`. */
+enum { WEIR_DEV_LOCK_NONE = 0, WEIR_DEV_LOCK_SHARED = 1, WEIR_DEV_LOCK_EXCLUSIVE = 2 };
+
+/* LISTEN's and BIND's flag: other sockets with it may bind the same port. */
+#define WEIR_DEV_SHARE_PORT 1
+
+/* The permissions a creation may ask for. */
+#define WEIR_DEV_MODES 0777
+
 /* Whether OPENAT's flags `f` lie in their domain (R-Path clause 2): no unknown bit, an access,
- * DIR with no write or MAP, CREATE or TRUNC only with WRITE, EXCL only with CREATE, MAP never
- * with WRITE; else EINVAL. */
+ * DIR with no write or MAP, CREATE, TRUNC or APPEND only with WRITE, EXCL only with CREATE, MAP
+ * never with WRITE; else EINVAL. */
 static inline int weir_dev_open_flags_ok(int64_t f) {
   int64_t all = WEIR_DEV_O_READ | WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC |
-                WEIR_DEV_O_EXCL | WEIR_DEV_O_DIR | WEIR_DEV_O_MAP;
+                WEIR_DEV_O_EXCL | WEIR_DEV_O_DIR | WEIR_DEV_O_MAP | WEIR_DEV_O_APPEND |
+                WEIR_DEV_O_NOFOLLOW;
   if (f & ~all) return 0;
   if (f & WEIR_DEV_O_DIR) {
     return !(f & (WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_EXCL |
-                  WEIR_DEV_O_MAP));
+                  WEIR_DEV_O_MAP | WEIR_DEV_O_APPEND));
   }
   if (!(f & (WEIR_DEV_O_READ | WEIR_DEV_O_WRITE))) return 0;
-  if ((f & (WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC)) && !(f & WEIR_DEV_O_WRITE)) return 0;
+  if ((f & (WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_APPEND)) && !(f & WEIR_DEV_O_WRITE))
+    return 0;
   if ((f & WEIR_DEV_O_MAP) && (f & WEIR_DEV_O_WRITE)) return 0;
   return !(f & WEIR_DEV_O_EXCL) || (f & WEIR_DEV_O_CREATE);
 }
@@ -211,7 +259,8 @@ static inline int weir_dev_file_op(int64_t op) {
          op == WEIR_DEV_REMOVEAT || op == WEIR_DEV_RENAMEAT || op == WEIR_DEV_SIZE ||
          op == WEIR_DEV_LIST || op == WEIR_DEV_PREOPEN || op == WEIR_DEV_SYNC ||
          op == WEIR_DEV_STATAT || op == WEIR_DEV_FSTAT || op == WEIR_DEV_READLINKAT ||
-         op == WEIR_DEV_SYMLINKAT;
+         op == WEIR_DEV_SYMLINKAT || op == WEIR_DEV_LINKAT || op == WEIR_DEV_SET_SIZE ||
+         op == WEIR_DEV_LOCK || op == WEIR_DEV_RESOLVE;
 }
 
 /* Which of a file op's buffers are paths, which a pool job copies (rt_dev.c `pool_post`): 1 for
@@ -224,8 +273,10 @@ static inline int weir_dev_paths(int64_t op) {
   case WEIR_DEV_PREOPEN:
   case WEIR_DEV_STATAT:
   case WEIR_DEV_READLINKAT:
+  case WEIR_DEV_RESOLVE:
     return 1;
   case WEIR_DEV_RENAMEAT:
+  case WEIR_DEV_LINKAT:
   case WEIR_DEV_SYMLINKAT:
     return 1 | 2;
   default:
@@ -237,33 +288,79 @@ static inline int weir_dev_paths(int64_t op) {
  * them. */
 #define WEIR_DEV_POLL_EVENTS 0x5
 
-/* The socket address of IP `ip` (host order: 127.0.0.1 is 0x7f000001) and port `port`, as LISTEN
- * and CONNECT take it in `x`, and its two parts. */
+/* The socket address of IP `ip` (host order: 127.0.0.1 is 0x7f000001) and port `port` as one
+ * integer, and its two parts. */
 static inline int64_t weir_dev_addr(uint32_t ip, uint16_t port) {
   return (int64_t)ip << 16 | port;
 }
 static inline uint32_t weir_dev_addr_ip(int64_t a) { return (uint32_t)(a >> 16); }
 static inline uint16_t weir_dev_addr_port(int64_t a) { return (uint16_t)a; }
 
-/* The operand domain of op `op` with operands `x`, `y`, the same on every device, the simulator
- * included (decision 560): EINVAL for a LISTEN or CONNECT address that is no `weir_dev_addr`, a
- * CONNECT to port 0 (a LISTEN on port 0 binds a port the device picks, systems.md §27.7), a LISTEN
- * backlog below 1, a READ_AT or WRITE_AT offset past INT64_MAX (negative here: pread's EINVAL,
+/* The address record in `buf`'s `len` bytes, into `*addr` as `weir_dev_addr` packs it: 0, or
+ * EINVAL for a family that is none or a record cut short of its family's length. */
+static inline int weir_dev_addr_read(const void *buf, uint64_t len, int64_t *addr) {
+  const uint8_t *b = (const uint8_t *)buf;
+  if (len < WEIR_DEV_ADDR_LEN || b[1] != 0) return EINVAL;
+  if (b[0] == WEIR_DEV_ADDR_IPV6 && len >= WEIR_DEV_ADDR_LEN_V6) return ENOSYS;
+  if (b[0] != WEIR_DEV_ADDR_IPV4) return EINVAL;
+  const uint8_t *ip = b + WEIR_DEV_ADDR_IP, *port = b + WEIR_DEV_ADDR_PORT;
+  *addr = weir_dev_addr((uint32_t)ip[0] << 24 | (uint32_t)ip[1] << 16 | (uint32_t)ip[2] << 8 | ip[3],
+                        (uint16_t)(port[0] | port[1] << 8));
+  return 0;
+}
+
+/* The operand domain of op `op` with operands `x`, `y` and first buffer `buf`, the same on every
+ * device, the simulator included (decision 560): `weir_dev_addr_read`'s EINVAL for a LISTEN or
+ * CONNECT address, a CONNECT to port 0 (a LISTEN on port 0 binds a port the device picks,
+ * systems.md §27.7), a LISTEN backlog below 1, a creation mode past WEIR_DEV_MODES, a READ_AT or WRITE_AT offset past INT64_MAX (negative here: pread's EINVAL,
  * where io_uring would read -1 as the file position), a POLL mask that asks for nothing or for
  * anything but WEIR_DEV_POLL_EVENTS (an EPOLLONESHOT, EPOLLET or EPOLLEXCLUSIVE bit would change
  * the fd's shared registration), a STATAT `follow` or a SOCKNAME `peer` other than 0 or 1, and a
  * SHUTDOWN `how` other than 0, 1 or 2 (systems.md §27.2); else 0. */
-static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y) {
+static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const void *buf,
+                                       uint64_t len) {
+  int64_t addr;
+  int err;
   switch (op) {
+  case WEIR_DEV_RECV:
+  case WEIR_DEV_SEND:
+  case WEIR_DEV_ACCEPT:
+    return x == INT64_MAX ? 0 : ENOSYS;
   case WEIR_DEV_LISTEN:
-    return x >> 48 != 0 || y < 1 ? EINVAL : 0;
+    err = weir_dev_addr_read(buf, len, &addr);
+    if (err) return err;
+    if (x < 1 || (y & ~(int64_t)WEIR_DEV_SHARE_PORT)) return EINVAL;
+    return y ? ENOSYS : 0;
   case WEIR_DEV_CONNECT:
-    return x >> 48 != 0 || weir_dev_addr_port(x) == 0 ? EINVAL : 0;
+    err = weir_dev_addr_read(buf, len, &addr);
+    if (err) return err;
+    if (weir_dev_addr_port(addr) == 0) return EINVAL;
+    return x == INT64_MAX ? 0 : ENOSYS;
+  case WEIR_DEV_OPENAT:
+    if (!weir_dev_open_flags_ok(x) || (y & ~(int64_t)WEIR_DEV_MODES)) return EINVAL;
+    return x & (WEIR_DEV_O_APPEND | WEIR_DEV_O_NOFOLLOW) || y != 0644 ? ENOSYS : 0;
+  case WEIR_DEV_MKDIRAT:
+    if (x & ~(int64_t)WEIR_DEV_MODES) return EINVAL;
+    return x != 0755 ? ENOSYS : 0;
+  case WEIR_DEV_RENAMEAT:
+    if (x < WEIR_DEV_RENAME_REPLACE || x > WEIR_DEV_RENAME_EXCHANGE) return EINVAL;
+    return x ? ENOSYS : 0;
+  case WEIR_DEV_LINKAT:
+  case WEIR_DEV_SET_SIZE:
+  case WEIR_DEV_LOCK:
+  case WEIR_DEV_BIND:
+  case WEIR_DEV_SEND_TO:
+  case WEIR_DEV_RECV_FROM:
+  case WEIR_DEV_SET_OPTION:
+  case WEIR_DEV_GET_OPTION:
+  case WEIR_DEV_RESOLVE:
+    return ENOSYS;
   case WEIR_DEV_READ_AT:
   case WEIR_DEV_WRITE_AT:
     return x < 0 ? EINVAL : 0;
   case WEIR_DEV_POLL:
-    return x == 0 || (x & ~(int64_t)WEIR_DEV_POLL_EVENTS) != 0 ? EINVAL : 0;
+    if (x == 0 || (x & ~(int64_t)WEIR_DEV_POLL_EVENTS) != 0) return EINVAL;
+    return y == INT64_MAX ? 0 : ENOSYS;
   case WEIR_DEV_STATAT:
   case WEIR_DEV_SOCKNAME:
     return x != 0 && x != 1 ? EINVAL : 0;

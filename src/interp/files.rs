@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::desc::{EINVAL, EIO, ESPIPE, FileRef, MAX_FILE_BYTES};
+use super::desc::{EINVAL, EIO, ENOSYS, ESPIPE, FileRef, MAX_FILE_BYTES};
 use super::verdict::{Kind, Listing, Stat};
 use super::*;
 use crate::syntax::FileKind;
@@ -443,7 +443,7 @@ fn with_slash(p: PathBuf, slash: bool) -> PathBuf {
 
 impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The bytes of a `&Slice u8` path operand, which the device reads at once.
-    fn path_arg(&mut self, v: &Value<'p>) -> R<Vec<u8>> {
+    pub(super) fn path_arg(&mut self, v: &Value<'p>) -> R<Vec<u8>> {
         let (_, src, off, len) = self.span_arg(v)?;
         self.read_span(src, off, len)
     }
@@ -826,11 +826,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     pub(super) fn fs_open(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
         let path = self.path_arg(&args[1])?;
         let flags = bytes::int_arg(&args[2])?;
+        let mode = bytes::int_arg(&args[3])?;
         let dir = self.dir_arg(&args[0])?;
         let o = match i64::try_from(flags)
             .map_err(|_| EINVAL)
             .and_then(open_flags)
         {
+            Ok(_) if !(0..=0o777).contains(&mode) => return Ok(Err(EINVAL)),
+            Ok(_) if mode != 0o644 => return Ok(Err(ENOSYS)),
             Ok(o) => o,
             Err(e) => return Ok(Err(e)),
         };
@@ -978,7 +981,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }))
     }
 
-    /// `op_mkdirat(dir, path)`, `op_removeat(dir, path)`: the entry checks first.
+    /// `op_mkdirat(dir, path, mode)`, `op_removeat(dir, path)`: the entry checks first.
     pub(super) fn fs_entry_op(
         &mut self,
         op: DeviceOp,
@@ -986,7 +989,17 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     ) -> R<Result<Value<'p>, i64>> {
         let path = self.path_arg(&args[1])?;
         let dir = self.dir_arg(&args[0])?;
+        let mode = match args.get(2) {
+            Some(m) => bytes::int_arg(m)?,
+            None => 0o755,
+        };
         let res = (|| {
+            if !(0..=0o777).contains(&mode) {
+                return Err(EINVAL);
+            }
+            if mode != 0o755 {
+                return Err(ENOSYS);
+            }
             let s = split(&path)?;
             if dots(s.last) {
                 return Err(EINVAL);
@@ -1043,12 +1056,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(())
     }
 
-    /// `op_renameat(dir, from, to)`.
+    /// `op_renameat(dir, from, to, how)`.
     pub(super) fn fs_rename(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
         let from = self.path_arg(&args[1])?;
         let to = self.path_arg(&args[2])?;
+        let how = bytes::int_arg(&args[3])?;
         let dir = self.dir_arg(&args[0])?;
         let res = (|| {
+            match how {
+                0 => {}
+                1 | 2 => return Err(ENOSYS),
+                _ => return Err(EINVAL),
+            }
             let (f, t) = (split(&from)?, split(&to)?);
             if dots(f.last) || dots(t.last) {
                 return Err(EINVAL);

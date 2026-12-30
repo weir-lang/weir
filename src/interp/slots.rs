@@ -777,6 +777,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | SlotOp::Enabled
             | SlotOp::BytesAt
             | SlotOp::LabelAt
+            | SlotOp::Timed
+            | SlotOp::UntilAt
+            | SlotOp::EndAt
             | SlotOp::ReapAt
             | SlotOp::FailAt
             | SlotOp::ShortAt => {

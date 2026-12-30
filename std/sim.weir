@@ -9,14 +9,14 @@ use time::{Clock, Duration, WallClock};
 use calendar::{Timestamp};
 use rand::{Random, Draw};
 use task::{Tasks};
-use net::{Net, Addr, Shutdown};
+use net::{Net, Shutdown};
 use fs::{Fs, Dir};
 use memfs::{MemTree, MemFs, root};
 use error::{ErrorKind, InputOutputError, AlreadyExists, DirectoryNotEmpty};
 use buf::{Buf};
 // `clear`'s `Dir::names` needs `std::scan`, which `std::fs` loads only for a program naming it.
 use scan::{};
-use device::{disk_lose, disk_settle, disk_unsynced, op_accept, op_close, op_connect, op_fstat, op_list, op_listen, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_write_at};
+use device::{NO_DEADLINE, RENAME_REPLACE, disk_lose, disk_settle, disk_unsynced, op_accept, op_close, op_connect, op_fstat, op_list, op_listen, op_mkdirat, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_write_at};
 use sched::{slot_bytes_at, slot_cancel_all, slot_done, slot_drop, slot_enabled, slot_fail_at, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_kill, slot_killed, slot_label, slot_label_at, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_reap_at, slot_short_at, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
 
 /// A clock stopped at `t` that runs no tasks: `sleep` moves it forward and returns at once.
@@ -847,12 +847,12 @@ handler NetWorld(
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    once fn listen_errno(addr: Addr, backlog: Int) cont k {
+    once fn listen_errno(addr: &[u8], backlog: Int) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_listen(addr.ip, addr.port, backlog))
+            slot_submit(self.s, w, k, op_listen(addr, backlog, 0))
         }
     }
     once fn accept_errno(l: &Fd) cont k {
@@ -860,15 +860,15 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_accept(l))
+            slot_submit(self.s, w, k, op_accept(l, NO_DEADLINE))
         }
     }
-    once fn connect_errno(addr: Addr) cont k {
+    once fn connect_errno(addr: &[u8]) cont k {
         if self.stopped.load(SeqCst) || slot_killed(self.s) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_connect(addr.ip, addr.port))
+            slot_submit(self.s, w, k, op_connect(addr, NO_DEADLINE))
         }
     }
     once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k {
@@ -876,7 +876,7 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_recv(fd, b))
+            slot_submit(self.s, w, k, op_recv(fd, b, NO_DEADLINE))
         }
     }
     once fn send_errno(fd: &Fd, b: &[u8]) cont k {
@@ -884,7 +884,7 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_send(fd, b))
+            slot_submit(self.s, w, k, op_send(fd, b, NO_DEADLINE))
         }
     }
     once fn shutdown_errno(s: &Fd, how: Shutdown) cont k {
@@ -916,7 +916,7 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(dir, path, flags))
+            slot_submit(self.s, w, k, op_openat(dir, path, flags, 0o644))
         }
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
@@ -959,7 +959,7 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_mkdirat(dir, path))
+            slot_submit(self.s, w, k, op_mkdirat(dir, path, 0o755))
         }
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
@@ -975,7 +975,7 @@ handler NetWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_renameat(dir, from, to))
+            slot_submit(self.s, w, k, op_renameat(dir, from, to, RENAME_REPLACE))
         }
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
@@ -1614,7 +1614,7 @@ handler DiskWorld(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(self.top, self.home, READ | DIR))
+            slot_submit(self.s, w, k, op_openat(self.top, self.home, READ | DIR, 0o644))
         }
     }
     once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
@@ -1623,7 +1623,7 @@ handler DiskWorld(
         } else {
             self.after.store(flags & (CREATE | TRUNC) != 0, SeqCst);
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(dir, path, flags))
+            slot_submit(self.s, w, k, op_openat(dir, path, flags, 0o644))
         }
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
@@ -1687,7 +1687,7 @@ handler DiskWorld(
         } else {
             self.after.store(true, SeqCst);
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_mkdirat(dir, path))
+            slot_submit(self.s, w, k, op_mkdirat(dir, path, 0o755))
         }
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
@@ -1705,7 +1705,7 @@ handler DiskWorld(
         } else {
             self.after.store(true, SeqCst);
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_renameat(dir, from, to))
+            slot_submit(self.s, w, k, op_renameat(dir, from, to, RENAME_REPLACE))
         }
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {

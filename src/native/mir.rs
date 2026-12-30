@@ -1673,6 +1673,9 @@ rt_fns! {
     SlotBytesAt = "weir_rt_slot_bytes_at" (Ptr, I64) -> I64;
     SlotLabelAt = "weir_rt_slot_label_at" (Ptr, I64, I8) -> I64;
     SlotShortAt = "weir_rt_slot_short_at" (Ptr, I64, I64) -> I64;
+    SlotTimed = "weir_rt_slot_timed" (Ptr) -> I64;
+    SlotUntilAt = "weir_rt_slot_until_at" (Ptr, I64) -> I64;
+    SlotEndAt = "weir_rt_slot_end_at" (Ptr, I64, I64) -> I64;
     SlotCompletion = "weir_rt_slot_completion" (Ptr) -> Void;
     /// Hands a clause's `resume` value to its device perform site, as `slot_take` hands a
     /// completion.
@@ -2044,7 +2047,8 @@ mod tests {
             match f {
                 AddrField::Family => ("FAMILY", Some(AddrField::Port)),
                 AddrField::Port => ("PORT", Some(AddrField::Ip)),
-                AddrField::Ip => ("IP", None),
+                AddrField::Ip => ("IP", Some(AddrField::Scope)),
+                AddrField::Scope => ("SCOPE", None),
             }
         }
         // The `F(NAME, offset, width)` rows of rt_dev.h's `#define <table>(F)`.
@@ -2076,7 +2080,12 @@ mod tests {
             "#define WEIR_DEV_STAT_MASK_ALL {STAT_MASK_ALL:#x}\n"
         ));
         has(format!("#define WEIR_DEV_ADDR_LEN {}\n", AddrField::LEN));
+        has(format!(
+            "#define WEIR_DEV_ADDR_LEN_V6 {}\n",
+            AddrField::LEN_V6
+        ));
         has(format!("#define WEIR_DEV_ADDR_IPV4 {}\n", AddrField::IPV4));
+        has(format!("#define WEIR_DEV_ADDR_IPV6 {}\n", AddrField::IPV6));
         has(format!(
             "#define WEIR_DEV_SIM_WALL_EPOCH_NS INT64_C({SIM_WALL_EPOCH_NS})\n"
         ));

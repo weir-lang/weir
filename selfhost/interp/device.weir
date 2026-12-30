@@ -2,6 +2,7 @@
 // continuations, the clock that moves as timers fall due, and the choices the device has. What one
 // operation does is interp::request's. docs/core.md §4 *Device clock*; R-Device, R-Sys.
 use std::buf::{Buf};
+use std::result::{catch};
 use builtin;
 use builtin::{Disk, Slot, Sys};
 use elab::name;
@@ -21,6 +22,7 @@ use interp::thread::{after, block, can_run, point};
 use interp::value::{BoardId, ContId, Value};
 use interp::watch::{Charge, How, Noted, Shared, Watch, Watching};
 use interp::world::{Choice, Choose, World, pick};
+use rt::simdev::{Addr};
 use table::{Row};
 
 const ECONNRESET: i64 = 104;
@@ -508,10 +510,16 @@ pub fn slot(
         LabelAt => {
             let Value::Bool(peer) = args[2] else { ill("`slot_label_at` takes a `Bool`") };
             match nth(m) {
-                Some(i) => label(m, m.device.flights[i], peer),
+                Some(i) => {
+                    let f = m.device.flights[i];
+                    label(m, f, peer)
+                },
                 None => -1,
             }
         },
+        // No simulated wait has a deadline yet, so there is none to count or end.
+        Timed | EndAt => 0,
+        UntilAt => i64::MAX,
         ReapAt | FailAt | ShortAt => {
             let how = match op {
                 FailAt => End::Fail(int(b, args[2])),
@@ -672,7 +680,7 @@ fn whole(m: &Machine, f: Flight) -> i64 with Stepping {
 }
 
 // The label of `f`, or of the socket that it reaches, -1 where it reaches none (R-Device clause 14).
-fn label(m: &Machine, f: Flight, peer: Bool) -> i64 with Stepping {
+fn label(m: &mut Machine, f: Flight, peer: Bool) -> i64 with Watching {
     if !peer { return m.conts.at(f.k).label };
     let args = m.kept(f.args);
     match f.op.op {
@@ -680,7 +688,11 @@ fn label(m: &Machine, f: Flight, peer: Bool) -> i64 with Stepping {
             m.device.sim.peer_label(request::handle(m, args[0]))
         },
         builtin::Op::Device(Connect) => {
-            m.device.sim.serving_label(request::address(args[0], args[1]))
+            let to = request::view(m, args[0]);
+            match catch(|| Addr::of_record(&to)) {
+                Ok(to) => m.device.sim.serving_label(to),
+                Err(_) => -1,
+            }
         },
         _ => -1,
     }
