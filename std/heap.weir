@@ -204,6 +204,34 @@ impl<T: Ord, r> BinaryHeap<T> in r {
         Some(top)
     }
 
+    /// Adds `x` if the buffer has room for it, else hands it back in `Err(x)`: a push that never
+    /// allocates, so it asks no `Alloc`, for a queue bounded by its capacity
+    /// ([`BinaryHeap::with_capacity`]) or `realtime` code. O(log n) comparisons. A queue that
+    /// keeps the `k` least of what it is offered goes on with [`BinaryHeap::replace_top`]:
+    ///
+    /// ```weir
+    /// use std::heap::{BinaryHeap};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     let least: BinaryHeap<Int> = BinaryHeap::with_capacity(3);
+    ///     for &x in &[5, 9, 2, 8, 1, 7] {
+    ///         let Err(x) = least.try_push(x) else { continue };
+    ///         if let Some(top) = least.peek() && x < *top { least.replace_top(x); }
+    ///     };
+    ///     println(f"{least.into_sorted_buf():?}")
+    /// }
+    ///
+    /// //> [1, 2, 5]
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn try_push(&mut self, x: T) -> Result<Unit, T> {
+        self.items.try_push(x)?;
+        sift_up(&mut self.items, self.items.len() -% 1);
+        Ok(())
+    }
+
     /// Puts `x` in place of the greatest element and answers that element, sifting `x` down
     /// once: a `pop` and a `push` in one O(log n) pass, with no allocation. On an empty heap,
     /// `Err(x)` hands `x` back.
@@ -341,30 +369,25 @@ impl<T: Ord + owned + drops {Alloc}, r> BinaryHeap<T> in r {
     /// Moves every element of `o` into `self`, leaving `o` empty: the larger of the two buffers
     /// is kept, so the fewer elements move; those are sifted up one by one, O(m log(n + m)), or
     /// appended and the whole heapified, O(n + m), whichever Rust's estimate
-    /// (`better_to_rebuild`) says compares less.
+    /// (`better_to_rebuild`) says compares less. A failing allocation leaves both as they were.
     pub fn append(&mut self, o: &mut BinaryHeap<T> in r) with Alloc in r {
+        // The room first, in the larger buffer: nothing has moved if the allocation fails.
         if self.items.len() < o.items.len() {
-            let empty: Buf<T> in r = Buf::new();
-            let theirs = replace(&mut o.items, empty);
-            let mine = replace(&mut self.items, theirs);
-            let none = replace(&mut o.items, mine);
-            destroy none;
+            o.items.reserve(self.items.len());
+            swap(&mut self.items, &mut o.items)
         };
-        let m = o.items.len();
-        if m == 0 { return };
-        self.items.reserve(m);
         let n = self.items.len();
-        let total = n.saturating_add(m);
+        let m = o.items.len();
+        self.items.append(&mut o.items);
+        let total = self.items.len();
         let per = if total <= 2048usize { log2_floor(n) } else { 11usize };
-        let rebuild = total.saturating_mul(2usize) < m.saturating_mul(per);
-        o.items.reverse();
-        while let Some(x) = o.items.pop() {
-            self.items.push(x);
-            if !rebuild {
-                sift_up(&mut self.items, self.items.len() -% 1);
-            };
-        };
-        if rebuild { heapify(&mut self.items) };
+        if total.saturating_mul(2usize) < m.saturating_mul(per) {
+            heapify(&mut self.items)
+        } else {
+            for at in n..total {
+                sift_up(&mut self.items, at);
+            }
+        }
     }
 }
 
