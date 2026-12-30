@@ -5,6 +5,7 @@
 // under an allocator that refuses its `k`th request, each destroyed (a leak ends the run).
 use std::alloc::{FailAfter};
 use std::buf::{Buf};
+use std::id::{DeriveId, Id, Table};
 use std::iter::{ExactSizeIterator, Iterator};
 use std::string::{String};
 use std::test::{assert, assert_eq};
@@ -118,8 +119,31 @@ fn lengths_of_ranges() with Alloc, Panic {
     assert_eq((0usize..usize::MAX).iter().len(), usize::MAX);
     assert_eq((5usize..3).iter().len(), 0);
     assert_eq((1u32..u32::MAX).iter().len(), 4_294_967_294);
+    assert_eq((0u64..u64::MAX).iter().len(), usize::MAX);
+    assert_eq((5u64..3).iter().len(), 0);
+    let wide: Buf<u64> = (0u64..5).iter().collect_exact();
+    assert_eq(wide.capacity(), 5);
+    assert_eq(wide, Buf::from_slice(&[0, 1, 2, 3, 4]));
     let last: Buf<(usize, Int)> = (7..10).iter().enumerate().rev().take(1).collect();
     assert_eq(last, Buf::from_slice(&[(2, 9)]))
+}
+
+struct RowId(u32): copy;
+
+impl Id for RowId = DeriveId;
+
+#[test]
+fn rows_and_ids_of_a_table() with Alloc, Panic {
+    let t: Table<RowId, Int> = Table::new();
+    for n in 0..4 {
+        let want: Buf<Int> = (0..n).iter().map(|x| x * 2).collect();
+        assert_eq(drained(t.enumerate().map(|r| *r.1), want.len()), want);
+        assert_eq(
+            drained(t.ids().map(|i| i.index().wrap::<Int>() * 2), t.len()),
+            (0..n).iter().map(|x| x * 2).collect(),
+        );
+        t.push(n * 2);
+    }
 }
 
 #[test]
