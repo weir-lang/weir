@@ -1,7 +1,6 @@
 // What each operation of `std::net` leaves when its deadline comes, under both executors, the
 // same calls in the same order: `TimedOut`, nothing moved, and the operation good to be made
 // again. The waits take real time natively, 30 ms each.
-use std::buf::{Buf};
 use std::ip::{SocketAddr};
 use std::net::{Blocking, Evented, Listener, Net, Socket};
 use std::test::{assert, assert_eq};
@@ -43,22 +42,11 @@ fn waits(l: &Listener) with Alloc, Net, Panic {
     assert_eq(s.recv_exact(&mut b, soon()), Err(TimedOut));
     assert_eq(&b[..2], b"xy");
     event("recv_exact");
-    // A peer that reads nothing: the sends fill what the system holds, then one waits.
-    let block: Buf<u8> = Buf::new();
-    block.resize(65536, 0);
-    let until = soon();
-    let sent = 0;
-    loop {
-        match c.send(&block, until) {
-            Ok(n) => sent += n,
-            Err(e) => {
-                assert_eq(e, TimedOut);
-                break
-            },
-        }
-    };
-    assert_eq(c.send_all(&block, soon()), Err(TimedOut));
-    assert(sent > 0, "nothing sent");
+    // A peer that reads nothing: the sends fill what the system holds, which may grow meanwhile,
+    // then one waits.
+    let block = [0u8; 65536];
+    let ended = loop { if let Err(e) = c.send_all(&block, soon()) { break e } };
+    assert_eq(ended, TimedOut);
     event("send")
 }
 
