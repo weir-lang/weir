@@ -1244,7 +1244,7 @@ fn iterator_differential() {
     });
 }
 
-/// Mutable iteration (research/lending-iteration.md): `iter_mut()` over a
+/// Mutable iteration (research/lending-iteration.md): `iter_mut()`'s lending cursor over a
 /// `Buf`, a slice and an array, the counted `for x in &d` / `&mut d` over an indexable `Deque`
 /// with its `for_each_mut`, and the `Deque` and `HashMap` cursors with `for (k, v) in &mut m`
 /// match the interpreter at both opt levels.
@@ -1263,8 +1263,8 @@ fn iter_mut_differential() {
     });
 }
 
-/// The `Iterator`s of `lines` and `iter_mut()` under `map`, `filter`, `take` and `for_each`,
-/// alone and chained, match the interpreter at both opt levels.
+/// `lines`' `Iterator` and `std::lend`'s `iter_mut()` cursor (decisions 5360–5362) under `map`,
+/// `filter`, `take` and `for_each`, alone and chained, match the interpreter at both opt levels.
 #[test]
 fn lend_differential() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface/accept");

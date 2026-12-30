@@ -14,6 +14,7 @@ use buf::{Buf};
 use cmp::{Eq, Ord, Order, Less, Equal, Greater};
 use fun::{Fn2};
 use iter::{Iterator, DoubleEndedIterator, ExactSizeIterator};
+use lend::{LendMut, LendSliceMut};
 use raw::{ptr_copy, ptr_move, ptr_mut, ptr_offset, ptr_read, ptr_ref, ptr_slice, ptr_slice_mut, ptr_write, slice_ptr};
 
 /// A copy of slot `i`; `i` must be below `s.len` (`R-EntryFact` otherwise). What `s[i]` calls
@@ -218,83 +219,33 @@ impl<T> ExactSizeIterator for SliceIter<T> {
     }
 }
 
-// `Iterator`s whose items borrow the slice, not the cursor, though the cursor holds the slice by
-// `&mut`: safe code cannot hand one out (R-HandOut), so `next` makes it from the slice's pointer.
-// Sound because each position leaves `i..j` as it is handed out and none comes back, so no two
-// items share a slot, and `j <= s.len` from the start; the struct keeps the slice's loan, so
-// nothing else reaches the slots while the cursor or an item lives.
-/// An iterator over `&mut` borrows of the slice's elements, first to last (`rev()` for last to
-/// first): what `s.iter_mut()` takes. Each item borrows the slice, so `map`, `enumerate`, `zip`
-/// and `collect` take it as they do `iter()`'s. `for x in &mut s` is the plain loop, and the one
-/// for `realtime` code.
-///
-/// Each reading less the lowest one so far, then its place added, then the last two cleared:
-///
-/// ```weir
-/// use std::iter::{DoubleEndedIterator};
-/// use std::string::{println};
-///
-/// fn main() with Stdout {
-///     let v = [5, 3, 8, 4];
-///     let low = Int::MAX;
-///     for x in v.iter_mut() {
-///         low = low.min(*x);
-///         *x -%= low
-///     };
-///     println(f"{&v[..]:?}");
-///     for (i, x) in v.iter_mut().enumerate() { *x +%= i.wrap::<Int>() };
-///     for x in v.iter_mut().rev().take(2) { *x = 0 };
-///     println(f"{&v[..]:?}")
-/// }
-///
-/// //> [0, 0, 5, 1]
-/// //> [0, 1, 0, 0]
-/// //> outcome: value ()
-/// //> trace:
-/// ```
+// A lending cursor (`std::lend::LendMut`), not an `Iterator`: its item borrows the cursor, so
+// the next pull ends it (research/lending-iteration.md; decision 4412's `Iterator` refusal).
+/// A cursor over `&mut` borrows of the slice's elements, first to last: `for x in s.iter_mut()`.
+/// Each item holds the cursor's loan, so it ends at the next pull; `LendMut`'s `map`, `filter`,
+/// `take` and `enumerate` adapt it.
 pub fn iter_mut<T>(s: &mut [T]) -> IterMut<T> {
-    let j = s.len;
-    IterMut { s, i: 0usize, j }
+    IterMut { s, i: 0usize }
 }
 
-/// The iterator `iter_mut` returns: `&mut` borrows of a slice's elements, borrowing the slice.
+/// The cursor `iter_mut` returns: `&mut` borrows of a slice's elements, holding the slice's loan.
 pub struct IterMut<T>: forget {
     s: &mut [T],
     i: usize,
-    j: usize,
 }
 
-impl<T> Iterator for IterMut<T> {
-    type Item = &mut T;
-
-    fn next(&mut self) -> Option<&mut T> {
+impl<T> LendMut<T> for IterMut<T> {
+    /// The next element, or `None` after the last; good until the next pull.
+    fn next(&mut self) -> Option<&{self} mut T> {
         let i = self.i;
-        if i < self.j {
+        let s = &mut *self.s;
+        if i < s.len {
+            let x = index_mut(s, i);
             self.i = i +% 1;
-            unsafe { Some(ptr_mut(ptr_offset(slice_ptr(&*self.s), i))) }
+            Some(x)
         } else {
             None
         }
-    }
-}
-
-impl<T> DoubleEndedIterator for IterMut<T> {
-    type Item = &mut T;
-
-    fn next_back(&mut self) -> Option<&mut T> {
-        if self.i < self.j {
-            let k = self.j -% 1;
-            self.j = k;
-            unsafe { Some(ptr_mut(ptr_offset(slice_ptr(&*self.s), k))) }
-        } else {
-            None
-        }
-    }
-}
-
-impl<T> ExactSizeIterator for IterMut<T> {
-    fn len(&self) -> usize {
-        self.j -% self.i
     }
 }
 
@@ -1524,6 +1475,15 @@ impl<T> Iterator for Chunks<T> {
     }
 }
 
+impl<T> ExactSizeIterator for Chunks<T> {
+    fn len(&self) -> usize {
+        let left = self.hi -% self.lo;
+        let n = self.n;
+        // `n` is above 0; the test is for the division alone. No sum: it could wrap.
+        if 0usize < n && 0usize < left { (left -% 1) / n +% 1 } else { 0usize }
+    }
+}
+
 /// An iterator over the views `s[0..n]`, `s[n..2n]`, … of exactly `n` elements, leaving out the
 /// `s.len % n` at the end (Rust's `chunks_exact`); `n` must be above 0.
 pub fn chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> requires 0usize < n {
@@ -1568,16 +1528,22 @@ impl<T> Iterator for ChunksExact<T> {
     }
 }
 
-// As `IterMut`: `lo` moves past each chunk as it is handed out, so no two share a slot, and a
-// chunk ends by `end <= s.len`: `chunks_exact_mut`'s `end` is a multiple of `n`.
-/// An iterator over the mutable views `s[0..n]`, `s[n..2n]`, …, the last shorter when `n` does
-/// not divide `s.len` (Rust's `chunks_mut`); `n` must be above 0. Each view borrows the slice
-/// and shares no element with another.
+impl<T> ExactSizeIterator for ChunksExact<T> {
+    fn len(&self) -> usize {
+        let n = self.n;
+        if 0usize < n { (self.hi -% self.lo) / n } else { 0usize }
+    }
+}
+
+/// A cursor over the mutable views `s[0..n]`, `s[n..2n]`, …, the last shorter when `n` does not
+/// divide `s.len` (Rust's `chunks_mut`); `n` must be above 0. Each view holds the cursor's loan,
+/// so it ends at the next pull; `std::lend::LendSliceMut`'s `enumerate`, `map`, `take` and
+/// `for_each` adapt it.
 ///
 /// The rows of a grid kept in one buffer:
 ///
 /// ```weir
-/// use std::iter::{Iterator};
+/// use std::lend::{LendSliceMut};
 /// use std::string::{println};
 ///
 /// fn main() with Stdout {
@@ -1591,8 +1557,7 @@ impl<T> Iterator for ChunksExact<T> {
 /// //> trace:
 /// ```
 pub fn chunks_mut<T>(s: &mut [T], n: usize) -> ChunksMut<T> requires 0usize < n {
-    let end = s.len;
-    ChunksMut { s, n, lo: 0usize, end }
+    ChunksMut { s, n, lo: 0usize }
 }
 
 /// [`chunks_mut`], or a `panic` when `n` is 0.
@@ -1600,36 +1565,29 @@ pub fn chunks_mut_checked<T>(s: &mut [T], n: usize) -> ChunksMut<T> with Panic {
     if 0usize < n { chunks_mut(s, n) } else { panic("chunk size is 0") }
 }
 
-/// The iterator `chunks_mut` returns: mutable views of `n` elements, the last of what remains.
+/// The cursor `chunks_mut` returns: mutable views of `n` elements, the last of what remains.
 pub struct ChunksMut<T>: forget {
     s: &mut [T],
     n: usize,
     lo: usize,
-    end: usize,
 }
 
-impl<T> Iterator for ChunksMut<T> {
-    type Item = &mut [T];
-
-    fn next(&mut self) -> Option<&mut [T]> {
+impl<T> LendSliceMut<T> for ChunksMut<T> {
+    fn next(&mut self) -> Option<&{self} mut [T]> {
         let lo = self.lo;
-        let left = self.end -% lo;
-        if 0usize < left {
-            let w = if left > self.n { self.n } else { left };
-            self.lo = lo +% w;
-            unsafe { Some(ptr_slice_mut(ptr_offset(slice_ptr(&*self.s), lo), w)) }
-        } else {
-            None
-        }
+        let left = self.s.len -% lo;
+        if left == 0 { return None };
+        let end = if left > self.n { lo +% self.n } else { self.s.len };
+        self.lo = end;
+        get_range_mut(&mut *self.s, lo, end)
     }
 }
 
-/// An iterator over the mutable views `s[0..n]`, `s[n..2n]`, … of exactly `n` elements, leaving
-/// out the `s.len % n` at the end (Rust's `chunks_exact_mut`); `n` must be above 0. A loop over
-/// chunks whose length the compiler knows is one it can unroll or turn into vector code.
+/// A cursor over the mutable views `s[0..n]`, `s[n..2n]`, … of exactly `n` elements, leaving out
+/// the `s.len % n` at the end (Rust's `chunks_exact_mut`); `n` must be above 0. A loop over chunks
+/// whose length the compiler knows is one it can unroll or turn into vector code.
 pub fn chunks_exact_mut<T>(s: &mut [T], n: usize) -> ChunksExactMut<T> requires 0usize < n {
-    let end = s.len -% s.len % n;
-    ChunksExactMut { s, n, lo: 0usize, end }
+    ChunksExactMut { s, n, lo: 0usize }
 }
 
 /// [`chunks_exact_mut`], or a `panic` when `n` is 0.
@@ -1639,37 +1597,34 @@ pub fn chunks_exact_mut_checked<T>(s: &mut [T], n: usize) -> ChunksExactMut<T> w
     if 0usize < n { chunks_exact_mut(s, n) } else { panic("chunk size is 0") }
 }
 
-/// The iterator `chunks_exact_mut` returns: mutable views of exactly `n` elements.
+/// The cursor `chunks_exact_mut` returns: mutable views of exactly `n` elements.
 pub struct ChunksExactMut<T>: forget {
     s: &mut [T],
     n: usize,
     lo: usize,
-    end: usize,
 }
 
 impl<T> ChunksExactMut<T> {
     /// The elements after the last whole chunk, fewer than `n` (Rust's `into_remainder`), pulled
-    /// to its end or not: `while let Some(c) = it.next() { … }`, then `it.into_remainder()`.
-    pub fn into_remainder(self) -> &mut [T] {
-        let at = self.end;
-        let n = self.s.len -% at;
-        // No chunk reaches past `end`, so what is handed out here was not before.
-        unsafe { ptr_slice_mut(ptr_offset(slice_ptr(&*self.s), at), n) }
+    /// to its end or not: `while let Some(c) = it.next() { … }`, then `it.remainder_mut()`. It
+    /// borrows the cursor, as each chunk does.
+    pub fn remainder_mut(&mut self) -> &mut [T] {
+        let len = self.s.len;
+        let at = if 0usize < self.n { len -% len % self.n } else { len };
+        if at <= len {
+            range_mut(&mut *self.s, at, len)
+        } else {
+            range_mut(&mut *self.s, 0usize, 0usize)
+        }
     }
 }
 
-impl<T> Iterator for ChunksExactMut<T> {
-    type Item = &mut [T];
-
-    fn next(&mut self) -> Option<&mut [T]> {
+impl<T> LendSliceMut<T> for ChunksExactMut<T> {
+    fn next(&mut self) -> Option<&{self} mut [T]> {
         let lo = self.lo;
-        if lo < self.end {
-            let w = self.n;
-            self.lo = lo +% w;
-            unsafe { Some(ptr_slice_mut(ptr_offset(slice_ptr(&*self.s), lo), w)) }
-        } else {
-            None
-        }
+        if self.s.len -% lo < self.n { return None };
+        self.lo = lo +% self.n;
+        get_range_mut(&mut *self.s, lo, lo +% self.n)
     }
 }
 
@@ -1791,6 +1746,12 @@ impl<T> Iterator for Windows<T> {
         } else {
             None
         }
+    }
+}
+
+impl<T> ExactSizeIterator for Windows<T> {
+    fn len(&self) -> usize {
+        self.end -% self.lo
     }
 }
 
