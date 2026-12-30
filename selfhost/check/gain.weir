@@ -755,8 +755,7 @@ fn handed_out(
             if o.ended.is_some() { continue };
             let held = cx.local_of(l).ty;
             if let (Behind(_), Ty::Borrow(_, u)) = (o.node, cx.ty(held)) { held = u };
-            let ps = positions(cx, held);
-            if !ps.opaque && !leads_to_opaque(cx, o.node, held) { continue };
+            let held = opaque_at(cx, o.node, held) ?? continue;
             for &ty in &elided(cx, caps, held) {
                 let of: Buf<Origin> = Buf::new();
                 for &w in vs {
@@ -774,17 +773,19 @@ fn handed_out(
     }
 }
 
-// Whether one of the borrows of a parameter by value of type `held`, behind which `n` lies, leads to a type
-// parameter's value.
-fn leads_to_opaque(cx: &mut Cx, n: Node, held: TyId) -> Bool with Alloc, Panic {
-    if !(n is Behind(_)) { return false };
-    let to = borrowed(cx, held) ?? return true;
+// Storage of type `held` that `n` is, if a type parameter's value lies in it; else, of what a parameter by
+// value leads to by its borrows, which `n` is then, one where such a value lies.
+fn opaque_at(cx: &mut Cx, n: Node, held: TyId) -> Option<TyId> with Alloc, Panic {
+    let ps = positions(cx, held);
+    if ps.opaque { return Some(held) };
+    if !(n is Behind(_)) { return None };
+    let to = borrowed(cx, held) ?? return None;
     for i in 0..cx.types.tys(to).len {
         let u = cx.types.tys(to)[i];
         let ps = positions(cx, u);
-        if ps.opaque { return true }
+        if ps.opaque { return Some(u) }
     };
-    false
+    None
 }
 
 // The payloads of the mutexes that ops of the traits among `caps`, whose types declare no origins, hand
