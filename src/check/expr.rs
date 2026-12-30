@@ -2719,7 +2719,7 @@ impl<'p> Checker<'p> {
     fn note_opaque_glue(&mut self, ctx: &Ctx, flow: &Flow, dr: &super::droprow::DropRow) {
         let at = |t: &String| PutBy::Own(Storage::Param(t.clone()));
         let by: Vec<PutBy> = dr.params.iter().map(at).collect();
-        self.note_beside_tasks(ctx, flow, &by, &VecSet::new());
+        self.note_beside_tasks(ctx, flow, &by, None);
     }
 
     /// The region storage a callee writes through the glue of values it destroys, at a type

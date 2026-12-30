@@ -10543,6 +10543,12 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-par-atomic-count** ✅ Two branches of a `shared cross` handler's `finally` add their index to `c: Atomic[Int]` through `&c`; atomic updates are not writes in R-Par's sense, and the join orders them before the read
 
+**R-par-branch-enters-capability-body-writes** ❌ R-Spawn: a branch of a `par` in `finally` enters a capability of the handler beside the branch that resumes the body, which writes what that views
+
+**A-par-branch-enters-capability-body-writes-another-arena** ✅ R-Spawn: a branch of a `par` in `finally` enters a capability of the handler beside the branch that resumes the body, which writes another arena (value 9)
+
+**R-par-branch-reads-region-node-body-writes** ❌ R-Spawn: a branch of a `par` in `finally` reads a node of a region by a field, beside the branch that resumes the body, which writes it
+
 **R-par-capture-write** ❌ R-Par
 
 **R-par-exclusive** ❌ R-Par
@@ -11313,7 +11319,23 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-spawn-borrow-plain-written-state** ❌ R-HandOut, R-Spawn, R-SharedState
 
+**R-spawn-callback-called-twice-beside-its-task** ❌ R-Spawn: a callback given an executor writes a node and leaves a task that reads it, and is called again
+
+**R-spawn-callback-enters-beside-callback-write** ❌ R-Spawn: of two closures handed to a callee, one enters a capability in its task and the other writes what that views
+
+**R-spawn-callback-enters-beside-callee-write** ❌ R-Spawn: a closure entering a capability is handed to a callee that runs it in a task beside its own write
+
+**A-spawn-callback-enters-beside-write-of-another-arena** ✅ R-Spawn: a closure entering a capability is handed to a callee that runs it in a task beside its own write of another arena (value 9)
+
 **R-spawn-callback-given-writer** ❌ R-Spawn: a function gives the callback it is handed a capability whose clause writes the region its other parameter names, and the closure relies on a fact it read there
+
+**R-spawn-callback-leaves-task-callee-writes** ❌ R-Spawn: a callback given an executor leaves a task that reads a node, and the callee then writes it
+
+**A-spawn-callback-leaves-task-callee-writes-after** ✅ R-Spawn: a callback given an executor leaves a task that reads a node, which the callee writes once the executor ended (value 9)
+
+**R-spawn-callback-leaves-task-entering** ❌ R-Spawn: a callback given an executor leaves a task that enters a capability, and the callee then writes what that views
+
+**A-spawn-callback-leaves-tasks-that-read** ✅ R-Spawn: a callback given an executor leaves a task that reads a node and reads it itself, and is called twice (value 1)
 
 **A-spawn-callback-quiet-view** ✅ R-Spawn: a non-portable callback capturing a view, handed beside the handle a callee writes (value 9)
 
@@ -11327,9 +11349,13 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-spawn-callee-allocates-by-writing-backing** ❌ R-Spawn: a callee allocates through an owner it was lent beside its task, and the clause behind that writes what the entered capability views
 
+**R-spawn-callee-backing-writes-beside-unrelated-node** ❌ R-Spawn: a callee allocates by an owner whose backing writes the node a capability views, and writes a node of another type of the region
+
 **A-spawn-callee-callback-other** ✅ R-spawn-callee-callback-writes's neighbour
 
 **R-spawn-callee-callback-writes** ❌ R-Loan, R-Spawn
+
+**R-spawn-callee-callback-writes-beside-unrelated-node** ❌ R-Spawn: a callee calls a callback whose closure enters the writer of the node a capability views, and writes a node of another type of the region
 
 **A-spawn-callee-calls-writer-after** ✅ R-Spawn: a callee calls the callback that writes what its capability views before its task starts and after it ended (value 9)
 
@@ -11340,6 +11366,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-spawn-callee-enters-beside-writing-task** ❌ R-Spawn: a callee enters a capability beside its task, which writes what that views by the glue of a value moved into it
 
 **A-spawn-callee-enters-beside-writing-task-apart** ✅ R-Spawn: a callee enters a capability viewing another arena beside its task, which writes by the glue of a value moved into it (value 9)
+
+**R-spawn-callee-leaves-callback-entering** ❌ R-Spawn: a callee leaves a task that calls a closure entering a capability, and its caller writes what that views
 
 **A-spawn-callee-leaves-task-caller-writes-after** ✅ R-Spawn: a callee leaves a task that enters its capability on the executor it was given, and its caller writes what that views once the executor ended (value 9)
 
@@ -11359,9 +11387,13 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-spawn-callee-writes-before-and-after** ✅ R-Spawn: a callee writes the node a capability views before it starts the task that enters it, and after that ended (value 9)
 
+**R-spawn-callee-writes-by-lock-payload-what-instance-reads** ❌ R-Spawn: a callee writes, by the handle a mutex holds, the node its capability views beside its task
+
 **R-spawn-callee-writes-through-capability** ❌ R-Spawn: a callee writes by another capability beside its task, which enters one whose state views the same node
 
 **A-spawn-callee-writes-through-capability-apart** ✅ R-Spawn: a callee writes by another capability beside its task, which enters one viewing another arena (value 9)
+
+**R-spawn-callee-writes-under-lock-what-instance-reads** ❌ R-Spawn: a callee writes, in the closure of a `with_lock` beside its task, the node its capability views
 
 **R-spawn-callee-writes-what-instance-reads** ❌ R-Spawn: a callee writes a node beside its task, which enters a capability whose state views that node
 
@@ -11390,6 +11422,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **A-spawn-child-reads-portable-state** ✅ R-spawn-child-reads-excl-state's neighbour
 
 **A-spawn-child-reads-state-copy** ✅ R-spawn-child-reads-excl-state's neighbour
+
+**A-spawn-clause-runs-callback-before-its-write** ✅ R-Spawn: a clause runs the closure its op was handed in a task, and writes a node its state holds once the executor ended (value 9)
+
+**R-spawn-clause-runs-callback-beside-its-write** ❌ R-Spawn: a clause runs the closure its op was handed in a task beside its own write of a node its state holds
 
 **R-spawn-clause-task-enters-given** ❌ R-Escape: a clause hands the executor it was given a task that enters another capability it was given
 
@@ -11532,6 +11568,12 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-spawn-payload-borrow-into-written-region** ❌ R-Spawn: a borrow held in a handle's payload that points into the region the callee writes is refused
 
 **A-spawn-payload-borrow-of-local** ✅ R-Spawn: a borrow held in a handle's payload that points at a local is not handed at the written region (value 9)
+
+**R-spawn-recursion-enters-beside-its-write** ❌ R-Spawn: two functions that run each other: one hands over a task entering a capability, the other writes what that views
+
+**A-spawn-recursion-reads-beside-its-task** ✅ R-Spawn: a function that runs itself beside its task reads the node that task's capability views (value 1)
+
+**R-spawn-recursion-writes-beside-its-task** ❌ R-Spawn: a function writes the node its task reads, one call deeper
 
 **R-spawn-repointed-struct-field** ❌ R-Spawn: a task installs a handler over the struct's `r` field; `main` re-points the field at `b` after the hand-over, so the handler's write lands on `b`, which a grandchild task reads
 

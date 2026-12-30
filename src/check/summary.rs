@@ -21,6 +21,9 @@ pub(super) struct Marks {
     pub(super) backed_loans: VecSet<(usize, Hold)>,
     /// It is read on another strand while a `with` body may run, first here (R-Spawn clause 21).
     pub(super) beside: Option<Span>,
+    /// The same by a branch of a `par`, which the loans of what the fields borrow hold the body
+    /// to, but for the storage of a region (R-Par clause 4).
+    pub(super) branched: Option<Span>,
 }
 
 impl Marks {
@@ -33,6 +36,7 @@ impl Marks {
         self.backed |= o.backed;
         self.backed_loans.union(o.backed_loans.clone());
         self.beside = self.beside.or(o.beside);
+        self.branched = self.branched.or(o.branched);
     }
     /// `held` as a summary states it: why, `Fixed` when recorded with no cause, empty when not.
     pub(super) fn held_why(&self) -> Fact {
@@ -46,12 +50,14 @@ impl Marks {
             backed,
             backed_loans,
             beside,
+            branched,
         } = self;
         Marks {
             held: held.as_ref().map(f),
             backed: *backed,
             backed_loans: backed_loans.clone(),
             beside: *beside,
+            branched: *branched,
         }
     }
 }
@@ -377,9 +383,9 @@ pub(super) struct InstSummary {
     /// capability sees (a `fallible` clause's `abort` value), with the move's fact: a call where
     /// it moves checks what an abort through the capability it supplies carries (R-Migrate).
     pub(super) holds_aborts: BTreeMap<usize, Fact>,
-    /// Capability parameters, by index, the body enters beside what writes region storage, one of
-    /// the two in a task that may run on another thread: a call checks that the state of what it
-    /// supplies for each reaches nothing those write (R-Spawn clause 28).
+    /// Capability parameters, by index, the body enters, and callback parameters it calls, beside
+    /// what writes region storage, one of the two in a task that may run on another thread: a
+    /// call checks that what it supplies for each reaches nothing those write (R-Spawn clause 28).
     pub(super) beside_tasks: BesideTasks,
     pub(super) loans: Loans,
     /// The bound each supplied capability must satisfy (R-Bound), and the constraints that

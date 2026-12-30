@@ -301,7 +301,7 @@ impl Captures {
         });
         // So do the instances of the enclosing `with`s that read what their fields borrow
         // beside their bodies (`Captures::beside`).
-        for &(o, _) in &ctx.beside.withs {
+        for &(o, ..) in &ctx.beside.withs {
             self.take(
                 ctx,
                 o,
@@ -477,7 +477,7 @@ impl Captures {
             Par::Captured(Rc::new(shared))
         });
         let withs = (outer.withs.iter())
-            .map(|&(o, at)| (self.to_inner[&o], at))
+            .map(|&(o, at, branched)| (self.to_inner[&o], at, branched))
             .collect();
         Beside { par, withs }
     }
@@ -4561,6 +4561,7 @@ impl<'p> Checker<'p> {
         // A closure's body runs here, after the call's own checks (on the state the call
         // enters with), on the state here: what it stores lands where it stores it, each exit
         // where it goes, and its result borrows what it does here.
+        let leaves = closure.is_none() && caps_ok;
         let at = format!("calling `{callee}`");
         let u = Use {
             entry: Some(&here),
@@ -4587,6 +4588,9 @@ impl<'p> Checker<'p> {
         };
         self.bound_calls(ctx, flow, &here.calls, span);
         eff.join(here);
+        if leaves {
+            self.left_by_callback(ctx, flow, (callee, &sum.bounds, &got), span);
+        }
         let cb_ret = ret.map_regions(&cb_region);
         // The body reads through the borrows it is given as they are here (R-Escape clause 1).
         let mut origins = ctx.reach_handed(flow, &a.all_origins());
@@ -6379,7 +6383,8 @@ impl<'p> Checker<'p> {
                 continue;
             };
             for (j, i) in sum.given.iter().filter_map(|&(j, i)| Some((j, i?))) {
-                let its = (c.cap_param_uids.get(j)).and_then(|u| self.beside_tasks.get(u));
+                let its = (c.cap_param_uids.get(j))
+                    .and_then(|u| self.beside_tasks.get(&Entered::Cap(*u)));
                 let (Some(by), Some(g)) = (its.cloned(), got.get(i)) else {
                     continue;
                 };
@@ -9054,6 +9059,7 @@ impl<'p> Checker<'p> {
                 enters: c.eff.enters.clone(),
                 backs,
                 body: Some(c.clone()),
+                of: None,
                 span: a.span,
             };
             tasks.push((task, at_literal.map(|l| l.locals)));
@@ -9074,6 +9080,7 @@ impl<'p> Checker<'p> {
                         enters,
                         backs: c.eff.backs.clone(),
                         body,
+                        of: None,
                         span,
                     };
                     tasks.push((task, None));
@@ -9303,7 +9310,7 @@ impl<'p> Checker<'p> {
             task.leave(out);
         }
         let holds = |o: &BTreeSet<usize>| !o.is_empty();
-        if !holds(&deps) && task.copies.is_empty() && task.body.is_none() {
+        if !holds(&deps) && task.copies.is_empty() && task.body.is_none() && task.of.is_none() {
             return None;
         }
         let span = task.span;
@@ -9336,6 +9343,7 @@ impl<'p> Checker<'p> {
         child.elsewhere = cross;
         child.closure = task.body.clone();
         child.task_backs = task.backs.clone();
+        child.callback = task.of.clone();
         ctx.locals.push(child);
         ctx.has_children = true;
         flow.set(id, true);
@@ -9397,6 +9405,7 @@ impl<'p> Checker<'p> {
                     enters,
                     backs: VecSet::new(),
                     body: None,
+                    of: None,
                     span,
                 };
                 let task = match entered {

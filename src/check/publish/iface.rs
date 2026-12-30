@@ -267,13 +267,13 @@ fn eff(
     parts.join("; ")
 }
 
-/// The lines of the capabilities a unit enters beside a task (`BesideTasks`), each with what
-/// writes there.
+/// The lines of the capabilities a unit enters and the callbacks it calls beside a task
+/// (`BesideTasks`), each with what writes there.
 fn beside_lines<'a>(
     beside: &'a BesideTasks,
     name: &'a dyn Fn(&usize) -> String,
 ) -> impl Iterator<Item = String> + 'a {
-    beside.iter().map(move |(i, by)| {
+    beside.iter().map(move |(e, by)| {
         // The storage in the order of its text, as in the other lines that list some.
         let own: BTreeSet<String> = (by.iter())
             .filter_map(|w| match w {
@@ -287,9 +287,12 @@ fn beside_lines<'a>(
             PutBy::Callback(g) => Some(format!("{CALLING}{g}")),
             PutBy::Backing => Some(format!("{THROUGH}{A_BACKING}")),
         });
+        let entered = match e {
+            Entered::Cap(i) => format!("{ENTERS}{}", name(i)),
+            Entered::Callback(g) => format!("{CALLS}{g}"),
+        };
         format!(
-            "{ENTERS}{}{BESIDE_TASKS}{}",
-            name(i),
+            "{entered}{BESIDE_TASKS}{}",
             list(own.into_iter().chain(others))
         )
     })

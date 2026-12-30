@@ -629,13 +629,14 @@ impl Par {
 /// which are its locals (R-Spawn clause 14): the sibling branches of an enclosing `par`, which
 /// share what `par` says (R-Par clause 5), and the enclosing `with`s whose instance reads what
 /// its fields borrow on another strand while the body runs (R-Spawn clause 21), as the instance
-/// node and where it reads, innermost last. Every write is compared with it by one routine
+/// node and where it reads, innermost last, with whether only a branch of a `par` does
+/// (`Marks::branched`). Every write is compared with it by one routine
 /// (`Checker::write_beside`), and a closure literal's body is judged in it, wherever the closure
 /// then runs (`Captures::beside`).
 #[derive(Clone, Debug, Default)]
 pub(super) struct Beside {
     pub(super) par: Option<Par>,
-    pub(super) withs: Vec<(usize, Span)>,
+    pub(super) withs: Vec<(usize, Span, bool)>,
 }
 
 impl Beside {
@@ -3304,6 +3305,14 @@ impl Ctx {
         }
     }
 
+    /// The same of a branch of a `par` beside one that resumes the body (`Marks::branched`).
+    pub(super) fn mark_branched(&self, at: Span) {
+        if let Some(d) = self.self_deps {
+            let mut marks = self.nodes.marks.borrow_mut();
+            marks.entry(d).or_default().branched.get_or_insert(at);
+        }
+    }
+
     /// The marks of `nodes`, joined (`NodeFacts::marks`): what a summary says of the storage
     /// they stand for.
     pub(super) fn marks_of(&self, nodes: impl IntoIterator<Item = usize>) -> Marks {
@@ -3700,7 +3709,8 @@ pub(super) struct ClosureSig {
 /// its frame holds (`values`: its copy and moved captures, whose regions it holds), the
 /// instances it enters when it runs, the owners' backings it runs (`Eff::backs`, entered where
 /// the `with` of the executor that runs it is left), its body where that code sees it (a `held`
-/// argument's literal), and where it is handed over. What depends on the code holding it (the
+/// argument's literal), the callback parameter whose closure handed it over out of view, if one
+/// did, and where it is handed over. What depends on the code holding it (the
 /// scope that holds it, what a `finally` adds, the out-of-unit test) `Checker::hold_task`
 /// derives wherever code holds it: where it is handed over, and in each code a literal's body
 /// leaves it to (`Ctx::held_out`, `ClosureSig::held`).
@@ -3713,6 +3723,7 @@ pub(super) struct Task {
     pub(super) enters: VecSet<usize>,
     pub(super) backs: VecSet<usize>,
     pub(super) body: Option<Rc<ClosureSig>>,
+    pub(super) of: Option<String>,
     pub(super) span: Span,
 }
 
@@ -3732,6 +3743,7 @@ impl Task {
             enters: self.enters.clone(),
             backs: self.backs.clone(),
             body: None,
+            of: self.of.clone(),
             span: self.span,
         }
     }
@@ -3744,14 +3756,14 @@ impl Task {
             &self.copies,
             &self.values,
             (&self.enters, &self.backs),
-            self.span,
+            (&self.of, self.span),
         ) == (
             o.uid,
             &o.deps,
             &o.copies,
             &o.values,
             (&o.enters, &o.backs),
-            o.span,
+            (&o.of, o.span),
         )
     }
 

@@ -18,7 +18,7 @@ use std::string::{String, joined};
 use ast::{Dispatch, Mutability, RegionClass};
 use builtin::{Generational, Op, Raw, Slot};
 use check::aside;
-use check::aside::{Aside};
+use check::aside::{Aside, Of};
 use check::backings;
 use check::canon;
 use check::carry::{carries};
@@ -26,7 +26,7 @@ use check::cells;
 use check::cells::{Reached};
 use check::cx::{Cx, LocalId, Self_, Source};
 use check::decl;
-use check::decl::{CapParam, FnId, Handler, HandlerId};
+use check::decl::{CapParam, FnId, Handler, HandlerId, Held};
 use check::excl::{param_at};
 use check::entering;
 use check::handled::{once};
@@ -49,14 +49,14 @@ use check::row::{By, Did, Follow, UnitRow, Unit_};
 use check::say_bound::{because};
 use check::say_canon;
 use check::say_task;
-use check::say_task::{Doing, Runs, Taker};
+use check::say_task::{Doing, Enters, Runs, Taker};
 use check::show;
 use check::puts::{Put, given_said, said};
 use check::spawn::{crosses, undecided};
 use check::supply::{Need, What};
 use check::together;
 use check::together::{Brought, Use};
-use check::types::{DataId, FnTyId, Inst, ParamId, Region, Ty, TyId};
+use check::types::{DataId, FnTyId, Inside, Inst, ParamId, Region, Ty, TyId};
 use check::unnamed;
 use check::unnamed::{Storage};
 use elab::name;
@@ -113,10 +113,10 @@ struct Puts {
     given: Buf<(u32, Storage)>,
     // The parameters that bring an owner whose backing it runs (R-Owner clause 9).
     draws: Buf<u32>,
-    // Those of its capability parameters that it enters beside what writes region storage.
+    // What of its parameters it enters beside what writes region storage.
     beside: Buf<Aside>,
-    // Those that the tasks it leaves running on another enter: each with that one before it.
-    left: Buf<(u32, u32)>,
+    // What the tasks it leaves running on a capability enter of them, each with that one before it.
+    left: Buf<(u32, aside::Of)>,
 }
 
 // A task on capability parameter `.0`, which reads or writes behind parameter `.1`.
@@ -130,11 +130,16 @@ impl Eq for Left = DeriveEq;
 
 pub struct Besides {
     puts: Buf<Puts>,
-    // The handlers that resume a body beside a task which reads what their fields borrow (clause 21).
+    // The handlers that resume a body beside a task which reads what their fields borrow (clause 21), and
+    // those that do beside a branch of a `par` alone: the loans of what the fields borrow hold the body
+    // off that, but for the storage of a region (R-Par clause 4).
     around: Buf<HandlerId>,
+    branched: Buf<HandlerId>,
 }
 
 impl Clone for Puts = DeriveClone;
+impl Eq for Puts = DeriveEq;
+impl Eq for Beside = DeriveEq;
 impl Tells for Left = DeriveTells;
 impl Hears for Left = DeriveHears;
 impl Tells for Puts = DeriveTells;
@@ -146,12 +151,14 @@ impl Hears for Beside = DeriveHears;
 pub struct Beside {
     puts: Puts,
     around: Bool,
+    branched: Bool,
 }
 
 impl Beside {
     pub fn is_nothing(&self) -> Bool {
         let p = &self.puts;
         !self.around
+            && !self.branched
             && !p.fields
             && p.params.is_empty()
             && p.owners.is_empty()
@@ -178,12 +185,12 @@ impl Besides {
     }
     // What judging `u` found of it, for the other twins (check::twin).
     pub fn of(&self, u: usize, is: Unit_) -> Beside with Alloc, Panic {
-        let around = if let Unit_::Clause(h, _) | Unit_::Finally(h) = is {
-            self.around.contains(&h)
+        let (around, branched) = if let Unit_::Clause(h, _) | Unit_::Finally(h) = is {
+            (self.around.contains(&h), self.branched.contains(&h))
         } else {
-            false
+            (false, false)
         };
-        Beside { puts: self.puts[u].clone(), around }
+        Beside { puts: self.puts[u].clone(), around, branched }
     }
 
     // Learns of `u`, a unit judged by another.
@@ -191,7 +198,8 @@ impl Besides {
         let puts = of.puts.clone();
         if let Some(p) = self.puts.as_mut_slice().get_mut(u) { *p = puts };
         if let Unit_::Clause(h, _) | Unit_::Finally(h) = is {
-            if of.around && !self.around.contains(&h) { self.around.push(h) }
+            if of.around { once(&mut self.around, h) };
+            if of.branched { once(&mut self.branched, h) }
         }
     }
 
@@ -214,7 +222,7 @@ impl Besides {
             };
             puts.push(none)
         };
-        let b = Besides { puts, around: Buf::new() };
+        let b = Besides { puts, around: Buf::new(), branched: Buf::new() };
         for (&u, s) in f.all_shown().iter() { b.takes(&s.judged.did, u, f.code_at(u)) };
         b
     }
@@ -242,9 +250,12 @@ struct Task {
     ambient: Buf<Access>,
     // The capability whose handler it is, where it is one that runs beside its body.
     of: Option<Name>,
-    // The instances that it enters, where it is of a function that said no more of it: that told what it
-    // does beside it itself.
+    // The instances that it enters, the closures that it runs and the callback parameters that it calls,
+    // where it is of a function or a callback that said no more of it: a function told what it does beside
+    // it itself.
     enters: Buf<InstId>,
+    codes: Buf<usize>,
+    calls: Buf<u32>,
 }
 
 impl Task {
@@ -266,11 +277,18 @@ impl Task {
             ambient: Buf::new(),
             of: None,
             enters: Buf::new(),
+            codes: Buf::new(),
+            calls: Buf::new(),
         }
     }
 
     fn is_passed(&self) -> Bool {
         self.body.0 == self.body.1 && self.of.is_none()
+    }
+
+    // Whether all that is known of it is what it enters.
+    fn is_unseen(&self) -> Bool {
+        !(self.enters.is_empty() && self.codes.is_empty() && self.calls.is_empty())
     }
 }
 
@@ -650,7 +668,8 @@ fn resumes(cx: &mut Cx, u: &UnitRow, tasks: &Buf<Task>, b: &mut Besides) with Al
     let submits = cx.here.trace.calls.iter().any(
         |c| c.what is Callee::Built(Op::Slot(Slot::Submit)),
     );
-    if submits { return b.around.push(h) };
+    if submits { return once(&mut b.around, h) };
+    if cx.here.trace.pars.iter().any(|p| reads_around(cx, p)) { once(&mut b.branched, h) };
     if tasks.is_empty() { return };
     let t = &cx.here.trace;
     let pending = pending(cx, tasks);
@@ -661,10 +680,7 @@ fn resumes(cx: &mut Cx, u: &UnitRow, tasks: &Buf<Task>, b: &mut Besides) with Al
                 for i in now.iter() {
                     let on = &tasks[i];
                     let reads = on.does.iter().any(|a| a.node is Node::Own || is_state(cx, a.node));
-                    if on.crosses && reads {
-                        b.around.push(h);
-                        return
-                    }
+                    if on.crosses && reads { return once(&mut b.around, h) }
                 }
             };
             steps(cx, tasks, &mut now, r)
@@ -672,21 +688,42 @@ fn resumes(cx: &mut Cx, u: &UnitRow, tasks: &Buf<Task>, b: &mut Besides) with Al
     }
 }
 
+// Whether a branch of `p` resumes the body while another may read what a field borrows, or run the clauses
+// of a capability that the handler was given.
+fn reads_around(cx: &Cx, p: &origin::Par) -> Bool with Panic {
+    let t = &cx.here.trace;
+    let (resumes, reads) = (false, p.lent);
+    for r in &t.rows[p.from..p.to] {
+        match r.act {
+            Resumes(_, _, _) | Cancels(_) => resumes = true,
+            Raises(_, _, _) | Panics(_) => reads = true,
+            Calls(k) => {
+                let c = t.calls[k];
+                reads |= c.what is Callee::Op(_, _) || c.caps.len != 0
+            },
+            _ => (),
+        }
+    };
+    resumes && reads
+}
+
 // Adds each instance of such a handler that the unit installs, which runs beside its body as a task
-// that reads what its fields borrow.
+// that reads what its state reaches, and enters what it was given.
 fn instances(cx: &mut Cx, b: &Besides, n: &Followed, tasks: &mut Buf<Task>) with Alloc, Panic {
     for r in 0..cx.here.trace.rows.len() {
         let Act::Installs(i, vs) = cx.here.trace.rows[r].act else { continue };
         let Source::Installed(h) = cx.here.trace.insts[i.0].from else { continue };
-        if !b.around.contains(&h) { continue };
+        let around = b.around.contains(&h);
+        if !around && !b.branched.contains(&h) { continue };
         let does: Buf<Access> = Buf::new();
-        {
+        if around {
             with State(r, vs, &mut does);
             n.replay(cx)
         };
-        if does.is_empty() { continue };
+        let enters = entering::reached(cx, i);
         let of = cx.here.trace.insts[i.0].cap.map(|c| cx.cap_of(c).name);
-        tasks.push(Task { of, ..Task::passed(r, i, does, true, cx.here.trace.rows[r].line) })
+        let made = cx.here.trace.rows[r].line;
+        tasks.push(Task { of, enters, ..Task::passed(r, i, does, true, made) })
     }
 }
 
@@ -752,8 +789,12 @@ fn handed(
         let Act::Calls(c) = r.act else { continue };
         let c = t.calls[c];
         if let Callee::Fn(g) = c.what {
-            if let Some(u) = f.known(g) { left(cx, &b.puts[u].tasks, does, k, c.caps, &mut out) }
+            if let Some(u) = f.known(g) {
+                left(cx, &b.puts[u].tasks, does, k, c.caps, &mut out);
+                enter(cx, &b.puts[u].left, k, (c.caps, c.args), &mut out)
+            }
         };
+        if let Callee::Unseen(l) = c.what { leaves(cx, f, l, k, c.caps, &mut out) };
         let Callee::Op(on, op) = c.what else { continue };
         let b = by_of(cx, on);
         // A closure's own capability is given it by whoever runs it, whose `with` ends past that.
@@ -830,6 +871,8 @@ fn handed(
                 ambient,
                 of: None,
                 enters: Buf::new(),
+                codes: Buf::new(),
+                calls: Buf::new(),
             })
         }
     };
@@ -956,22 +999,73 @@ fn left(
         if its.is_empty() && ambient.is_empty() { continue };
         let made = cx.here.trace.rows[row].line;
         out.push(Task { ambient, ..Task::passed(row, on, its, is_cross(cx, on), made) })
-    };
-    enter(cx, &b.puts[v].left, row, caps, out)
+    }
 }
 
-// Adds the tasks that a call at row `row` with `caps` leaves entering some of those, by `left`.
-fn enter(cx: &Cx, left: &[(u32, u32)], row: usize, caps: Span<InstId>, out: &mut Buf<Task>) with
-    Alloc,
-    Panic,
-{
-    let caps = rows(&cx.here.trace.deps, caps);
+// Adds the tasks that a call at row `row` leaves entering some of the capabilities and the closures `with_`
+// that it is given, by `left`.
+fn enter(
+    cx: &Cx,
+    left: &[(u32, aside::Of)],
+    row: usize,
+    with_: (Span<InstId>, Span<ValId>),
+    out: &mut Buf<Task>,
+) with Alloc, Panic {
+    let (caps, vs) = (rows(&cx.here.trace.deps, with_.0), rows(&cx.here.trace.lists, with_.1));
     for &(on, of) in left {
         let on = caps.get(usize::from(on)).copied() ?? continue;
-        let enters = entering::reached(cx, caps.get(usize::from(of)).copied() ?? continue);
         let made = cx.here.trace.rows[row].line;
-        out.push(Task { enters, ..Task::passed(row, on, Buf::new(), is_cross(cx, on), made) })
+        let task = Task::passed(row, on, Buf::new(), is_cross(cx, on), made);
+        match of {
+            Of::Cap(k) => {
+                task.enters = entering::reached(cx, caps.get(usize::from(k)).copied() ?? continue)
+            },
+            Of::Callback(p) => {
+                let v = vs.get(usize::from(p)).copied() ?? continue;
+                if v == NONE { continue };
+                if let Some(b) = cx.here.trace.code(v) {
+                    task.codes.push(b)
+                } else {
+                    task.calls.push(passed_on(cx, v) ?? continue)
+                }
+            },
+        };
+        out.push(task)
     }
+}
+
+// Adds the task that callback parameter `l`, called at row `row` with `caps`, may leave with each that its
+// type has inside what the closure captures (R-Held clause 10).
+fn leaves(
+    cx: &Cx,
+    f: &Follow,
+    l: LocalId,
+    row: usize,
+    caps: Span<InstId>,
+    out: &mut Buf<Task>,
+) with Alloc, Panic {
+    let p = callback_of(cx, l) ?? return;
+    let Ty::Fn(of) = cx.ty(cx.local_of(l).ty) else { return };
+    for &c in cx.types.caps.at(cx.types.fn_of(of).caps), &on in rows(&cx.here.trace.deps, caps) {
+        let inside = cx.types.insides.at(cx.types.bound_of(c.bound).inside);
+        if !inside.contains(&Inside::Captures) { continue };
+        // Whichever op takes a task.
+        let ops = rows(&cx.prog.ops, cx.prog.effect(c.effect).ops);
+        let cross = ops.iter().any(|o| {
+            rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No))
+                && crosses(cx, f, cx.here.row, by_of(cx, on), o.name)
+        });
+        let made = cx.here.trace.rows[row].line;
+        let task = Task::passed(row, on, Buf::new(), cross, made);
+        task.calls.push(p);
+        out.push(task)
+    }
+}
+
+// The callback parameter of the unit that `v`, no literal, is.
+fn passed_on(cx: &Cx, v: ValId) -> Option<u32> with Panic {
+    let l = lender(cx, v)?;
+    callback_of(cx, l)
 }
 
 // Whether instance `i` is of a handler here that may run a task on another thread.
@@ -1138,7 +1232,7 @@ struct Met {
     given: Buf<Storage>,
     // The capabilities that it enters of those that whoever runs the code supplies.
     enters: Buf<InstId>,
-    // The callback parameters it calls that may write.
+    // The callback parameters it calls.
     calls: Buf<u32>,
     // Whether it runs the backing of an owner that the unit is handed.
     backing: Bool,
@@ -1167,10 +1261,22 @@ impl Met {
         let out: Buf<aside::By> = Buf::new();
         for &w in &self.puts { out.push(aside::By::Own(w)) };
         for &i in &self.enters { if writes_unseen(cx, f, i) { out.push(aside::By::Cap(i.0)) } };
-        for &p in &self.calls { out.push(aside::By::Callback(p)) };
+        for &p in &self.calls { if may_write(cx, p) { out.push(aside::By::Callback(p)) } };
         if self.backing { out.push(aside::By::Backing) };
         out
     }
+}
+
+// Whether what callback parameter `p` captured may write: not a `portable` one's (clause 7).
+fn may_write(cx: &Cx, p: u32) -> Bool with Panic {
+    let l = cx.here.trace.params.iter().find(|l| is_param(cx, **l, p)) ?? return true;
+    let Ty::Fn(f) = cx.ty(cx.local_of(*l).ty) else { return false };
+    !cx.types.fn_of(f).portable
+}
+
+// Whether `l`, of the parameters of the unit's code, is its own `p`th.
+fn is_param(cx: &Cx, l: LocalId, p: u32) -> Bool with Panic {
+    cx.local_of(l).depth == 0 && origin::number(param_at(cx, l)) == p
 }
 
 // Whether the clauses of capability `i`, which whoever runs the code supplies, may write storage it does not
@@ -1193,7 +1299,22 @@ struct Beside_ {
     may: Bool,
     on: Option<u32>,
     enters: Buf<InstId>,
+    calls: Buf<u32>,
     puts: Buf<Storage>,
+}
+
+impl Beside_ {
+    fn new(may: Bool, on: Option<u32>) -> Beside_ with Alloc {
+        Beside_ { may, on, enters: Buf::new(), calls: Buf::new(), puts: Buf::new() }
+    }
+
+    // What of it writes.
+    fn writers(&self, cx: &Cx) -> Buf<aside::By> with Alloc, Panic {
+        let out: Buf<aside::By> = Buf::new();
+        for &w in &self.puts { out.push(aside::By::Own(w)) };
+        for &p in &self.calls { if may_write(cx, p) { out.push(aside::By::Callback(p)) } };
+        out
+    }
 }
 
 // Code that a row runs, given capabilities, where one is known, and values, or that ends one of type `ty`.
@@ -1210,24 +1331,34 @@ impl Ran {
     }
 }
 
-// What writes there: storage of the code here, and what only its callers see write.
+// What writes there: storage of the code here, and what only its callers see write. `codes` and `backings`:
+// which closures handed there write some of it, and whether the backings of the owners handed there do, by
+// what their own types need not show.
 struct Written {
     puts: Buf<Storage>,
     unseen: Buf<aside::By>,
     on: Option<u32>,
+    codes: Buf<ValId>,
+    backings: Bool,
 }
 
 impl Written {
     fn new() -> Written with Alloc {
-        Written { puts: Buf::new(), unseen: Buf::new(), on: None }
+        Written {
+            puts: Buf::new(),
+            unseen: Buf::new(),
+            on: None,
+            codes: Buf::new(),
+            backings: false,
+        }
     }
 }
 
-// Row `row` enters `of` by the code `by`, which writes meanwhile what the state of `of` reaches.
+// Row `row` enters `of` by the code `by`, which writes meanwhile what `of` reaches.
 struct Entry: forget copy {
     row: usize,
     by: Runs,
-    of: InstId,
+    of: Enters,
     writes: Storage,
 }
 
@@ -1299,16 +1430,17 @@ fn asides(
     let all: Buf<Met> = Buf::new();
     for _ in &cx.here.trace.rows { all.push(Met::new()) };
     let sees: Buf<Beside_> = Buf::new();
-    for _ in &*tasks {
-        sees.push(Beside_ { may: false, on: None, enters: Buf::new(), puts: Buf::new() })
-    };
+    for _ in &*tasks { sees.push(Beside_::new(false, None)) };
     {
         with Meeting(f, b, olds, does, &mut *tasks, &mut all, &mut sees);
         n.replay(cx)
     };
     let out = pairs(cx, f, tasks, &sees, &all);
     let found: Buf<Entry> = Buf::new();
-    if runs || out.iter().any(|a| cx.here.trace.insts[a.of].from is Closure) {
+    let is_own = |a: &Aside| {
+        if let Of::Cap(i) = a.of { cx.here.trace.insts[i].from is Closure } else { false }
+    };
+    if runs || out.iter().any(is_own) {
         with Entering(f, b, olds, &all, &mut out, &mut found);
         n.replay(cx)
     };
@@ -1319,7 +1451,8 @@ fn asides(
     let param = |i: u32| {
         if let Source::Param(k) = cx.here.trace.insts[i].from { Some(k) } else { None }
     };
-    let (beside, left): (Buf<Aside>, Buf<(u32, u32)>) = (Buf::new(), Buf::new());
+    let (beside, left): (Buf<Aside>, Buf<(u32, aside::Of)>) = (Buf::new(), Buf::new());
+    let is_fn = cx.here.is is Unit_::Fn(_);
     for a in &out {
         let by = match a.by {
             // One that the unit owns is gone where it returns.
@@ -1327,15 +1460,49 @@ fn asides(
             Cap(i) => aside::By::Cap(param(i) ?? continue),
             by => by,
         };
-        once(&mut beside, Aside { of: param(a.of) ?? continue, by, on: a.on })
+        // What a clause is handed is judged against its own writes alone (`handed_beside`).
+        if !is_fn && by is Callback(_) && !(a.of is Of::Callback(_)) { continue };
+        let of = match a.of {
+            Of::Cap(i) => Of::Cap(param(i) ?? continue),
+            of => of,
+        };
+        once(&mut beside, Aside { of, by, on: a.on })
     };
     for x in &*tasks, z in &sees {
         let on = param(x.on.0) ?? continue;
-        for i in &z.enters { once(&mut left, (on, param(i.0) ?? continue)) }
+        for i in &z.enters { once(&mut left, (on, Of::Cap(param(i.0) ?? continue))) };
+        if is_fn { for &p in &z.calls { once(&mut left, (on, Of::Callback(p))) } }
     };
     let p = &mut b.puts[cx.here.row];
     p.beside = beside;
     p.left = left
+}
+
+// Judges that no clause runs a callback that its op is handed beside what it writes, one of the two in a
+// task that may run on another thread: no perform is told of it (clause 28). `needs`: by unit, what each
+// needs of its capabilities.
+pub fn handed_beside(cx: &mut Cx, f: &Follow, b: &Besides, needs: &Buf<Buf<Need>>) with Checking {
+    for u in 0..f.units.len() {
+        let Unit_::Clause(id, k) = f.units[u].is else { continue };
+        let h = cx.prog.handler(id);
+        if h.site.given || !b.puts[u].beside.iter().any(|a| a.of is Of::Callback(_)) { continue };
+        let s = f.units_of(id);
+        let needed = |of: u32, n: Nature| (usize::from(s.at)..usize::from(s.at + s.len)).iter().any(
+            |v| needs[v].iter().any(|x| x.of == of && x.is == What::Is(n)),
+        );
+        let told: Buf<u32> = Buf::new();
+        for a in &b.puts[u].beside {
+            let Of::Callback(p) = a.of else { continue };
+            let still = if let Cap(k) = a.by { needed(k, Nature::Portable) } else { false };
+            if !still && !a.on.is_some_and(|k| needed(k, Nature::Local)) { once(&mut told, p) }
+        };
+        told.sort();
+        let c = rows(&cx.prog.clauses, h.clauses)[k];
+        for &p in &told {
+            let n = rows(&cx.prog.params, c.params).get(usize::from(p)).map(|p| p.name) ?? continue;
+            tells(Rule::Spawn, c.line, || say_task::handed(cx, c.op, n))
+        }
+    }
 }
 
 // Whether the unit runs code that may enter a capability it is given beside a task.
@@ -1379,9 +1546,9 @@ fn is_own_callback(cx: &Cx, l: LocalId) -> Bool with Panic {
     cx.here.is is Unit_::Fn(_) && row::callback(cx, l).is_some()
 }
 
-// The capabilities of the unit that are entered while something writes, one of the two in one of `tasks`
-// that may run elsewhere, and the other where that may still run. A row in a closure's body does it where
-// that is run, but beside a task that the same body hands over.
+// What of the unit is entered while something writes, one of the two in one of `tasks` that may run
+// elsewhere, and the other where that may still run. A row in a closure's body does it where that is run,
+// but beside a task that the same body hands over.
 fn pairs(
     cx: &Cx,
     f: &Follow,
@@ -1392,6 +1559,8 @@ fn pairs(
     let out: Buf<Aside> = Buf::new();
     if !sees.iter().any(|x| x.may) { return out };
     let bodies = cx.here.trace.ranges();
+    // The body that a lock runs does it where it is written.
+    let placed: Buf<Bool> = (0..bodies.len()).iter().map(|b| cx.here.trace.is_placed(b)).collect();
     let pending = pending(cx, tasks);
     for g in &cx.here.trace.nodes, n in 0usize.. {
         let now = pending[n].clone();
@@ -1404,17 +1573,24 @@ fn pairs(
                 for i in now.iter() {
                     let (x, z) = (&tasks[i], &sees[i]);
                     let is_past = x.within.is_some_and(|w| r < w.0 || w.1 <= r);
-                    let elsewhere = |b: &(usize, usize)| {
-                        b.0 <= r && r < b.1 && !(b.0 <= x.row && x.row < b.1)
+                    let elsewhere = |i: usize| {
+                        let b = bodies[i];
+                        !placed[i] && b.0 <= r && r < b.1 && !(b.0 <= x.row && x.row < b.1)
                     };
-                    if !z.may || is_past || bodies.iter().any(elsewhere) { continue };
-                    let adds = |of: InstId, by: aside::By| {
-                        if by != aside::By::Cap(of.0) {
-                            once(&mut out, Aside { of: of.0, by, on: z.on })
-                        }
+                    if !z.may || is_past || (0..bodies.len()).iter().any(elsewhere) { continue };
+                    let adds = |of: aside::Of, by: aside::By| {
+                        if let (Of::Cap(i), Cap(j)) = (of, by) && i == j { return };
+                        once(&mut out, Aside { of, by, on: z.on })
                     };
-                    for &of in &z.enters { for &w in &by { adds(of, w) } };
-                    for &of in &does.enters { for &w in &z.puts { adds(of, aside::By::Own(w)) } }
+                    let its = z.writers(cx);
+                    for &w in &by {
+                        for &of in &z.enters { adds(Of::Cap(of.0), w) };
+                        for &p in &z.calls { adds(Of::Callback(p), w) }
+                    };
+                    for &w in &its {
+                        for &of in &does.enters { adds(Of::Cap(of.0), w) };
+                        for &p in &does.calls { adds(Of::Callback(p), w) }
+                    }
                 }
             };
             steps(cx, tasks, &mut now, r)
@@ -2819,10 +2995,12 @@ impl Walk {
         let out = Met::new();
         for a in &does[does.partition_point(|a| a.row < row)..] {
             if a.row != row { break };
-            if !a.write || a.moved || is_passed(*a) { continue };
+            if !a.write || a.moved { continue };
             let w = stored(a) ?? continue;
+            // What a lock hands its code is the mutex's, which that captured.
             let given = a.root.is_some_and(
-                |l| cx.here.trace.params.contains(&l) && cx.local_of(l).depth != 0,
+                |l| cx.here.trace.params.contains(&l) && cx.local_of(l).depth != 0
+                    && !cx.here.trace.is_locked(l),
             );
             once(if given { &mut out.given } else { &mut out.puts }, w)
         };
@@ -2892,16 +3070,19 @@ impl Walk {
         bodies: &[(usize, usize)],
     ) -> Beside_ with Alloc, Panic {
         let (may, on) = runs_elsewhere(cx, self.f, x);
-        let out = Beside_ { may, on, enters: Buf::new(), puts: Buf::new() };
+        let out = Beside_::new(may, on);
         for &i in &x.enters { if is_given(cx, i) { once(&mut out.enters, i) } };
+        for &p in &x.calls { once(&mut out.calls, p) };
         for a in &x.does { if a.write && let Some(w) = stored(a) { once(&mut out.puts, w) } };
-        let b = bodies.iter().position(|b| x.body.0 != x.body.1 && *b == x.body) ?? return out;
-        let does = Met::new();
-        body_does(cx, all, bodies, b, &mut BitSet::new(), &mut does);
-        for &w in &does.puts { once(&mut out.puts, w) };
-        for &i in &does.enters { once(&mut out.enters, i) };
-        for &i in cx.here.trace.entered(b) {
-            for &j in &entering::reached(cx, i) { if is_given(cx, j) { once(&mut out.enters, j) } }
+        let runs = x.codes.clone();
+        for b in bodies, i in 0usize.. {
+            if x.body.0 != x.body.1 && *b == x.body { runs.push(i) }
+        };
+        for &b in &runs {
+            let does = code_does(cx, all, bodies, b);
+            for &w in &does.puts { once(&mut out.puts, w) };
+            for &i in &does.enters { once(&mut out.enters, i) };
+            for &p in &does.calls { once(&mut out.calls, p) }
         };
         out
     }
@@ -2992,6 +3173,47 @@ impl Walk {
         }
     }
 
+    // `ran` runs the closure that it is handed as argument `i`, or a task of its, beside a task while `w`
+    // writes: this code enters what that does, and what it captured may reach nothing of that.
+    fn callback_beside(
+        &self,
+        cx: &mut Cx,
+        row: usize,
+        ran: &Ran,
+        i: usize,
+        w: &Written,
+        all: &Buf<Met>,
+        out: &mut Buf<Aside>,
+        found: &mut Buf<Entry>,
+    ) with Alloc, Panic {
+        let v = ran.args[..].get(i).copied() ?? return;
+        if v == NONE || !(cx.ty(cx.here.trace.val(v).0) is Ty::Fn(_)) { return };
+        let calls: Buf<u32> = Buf::new();
+        let code = cx.here.trace.code(v);
+        let before = found.len();
+        if let Some(b) = code {
+            let Met { calls: on, enters: is, .. } = code_does(cx, all, &cx.here.trace.ranges(), b);
+            calls.extend_from_slice(&on);
+            for &i in cx.here.trace.entered(b) { once(&mut is, i) };
+            for &d in &is { self.enters_beside(cx, row, ran, d, w, &mut *out, &mut *found) }
+        } else if let Some(p) = passed_on(cx, v) {
+            calls.push(p)
+        };
+        for &p in &calls {
+            let of = Of::Callback(p);
+            for &x in &w.puts { once(&mut *out, Aside { of, by: aside::By::Own(x), on: w.on }) };
+            for &by in &w.unseen { once(&mut *out, Aside { of, by, on: w.on }) }
+        };
+        if code.is_none() || found.len() != before || w.puts.is_empty() { return };
+        let views = unnamed::led_to(cx, self.s, v);
+        for &x in &w.puts {
+            let to = Reached { ty: cx.here.trace.val(v).0, node: Node::Val(v), ..Reached::nothing() };
+            if views.contains(&x) && self.may_meet(cx, ran, (&to, None), (x, w)) {
+                return found.push(Entry { row, by: ran.by, of: Enters::Arg(i), writes: x })
+            }
+        }
+    }
+
     // The same of call `at.1` of `g`, and of the closures that it is handed.
     fn calls_beside(
         &self,
@@ -3046,7 +3268,7 @@ impl Walk {
         let w = Written::new();
         let some = false;
         for &a in &Buf::from_slice(&out[..]) {
-            if a.of != of.0 { continue };
+            if a.of != Of::Cap(of.0) { continue };
             some = true;
             let given = if let Cap(i) = a.by {
                 own.iter().find(|x| x.0.0 == i && x.1 == b).map(|x| x.2)
@@ -3109,7 +3331,6 @@ impl Walk {
         for i in 0..told.len() {
             let of = told[i];
             if told[..i].iter().any(|a| a.of == of.of && a.on == of.on) { continue };
-            let d = ran.cap(of.of) ?? continue;
             let on = of.on.and_then(|k| ran.cap(k)).and_then(|e| {
                 if let Source::Param(k) = cx.here.trace.insts[e.0].from { Some(k) } else { None }
             });
@@ -3122,10 +3343,29 @@ impl Walk {
                     Callback(p) => if let Some(&v) = ran.args[..].get(usize::from(p)) {
                         self.closure_writes(cx, v, all, &mut w)
                     },
-                    Backing => for &v in &ran.args { self.backing_writes(cx, v, &mut w) },
+                    Backing => {
+                        w.backings = true;
+                        for &v in &ran.args { self.backing_writes(cx, v, &mut w) }
+                    },
                 }
             };
-            self.enters_beside(cx, row, ran, d, &w, &mut *out, &mut *found)
+            match of.of {
+                Of::Cap(k) => if let Some(d) = ran.cap(k) {
+                    self.enters_beside(cx, row, ran, d, &w, &mut *out, &mut *found)
+                },
+                Of::Callback(p) => {
+                    self.callback_beside(
+                        cx,
+                        row,
+                        ran,
+                        usize::from(p),
+                        &w,
+                        all,
+                        &mut *out,
+                        &mut *found,
+                    )
+                },
+            }
         }
     }
 
@@ -3145,6 +3385,7 @@ impl Walk {
         Panic,
     {
         if v == NONE { return };
+        w.codes.push(v);
         if let Some(b) = cx.here.trace.code(v) {
             let does = Met::new();
             body_does(cx, all, &cx.here.trace.ranges(), b, &mut BitSet::new(), &mut does);
@@ -3187,34 +3428,48 @@ impl Walk {
     ) with Alloc, Panic {
         for &j in &entering::reached(cx, d) {
             if !is_given(cx, j) { continue };
-            let of = j.0;
+            let of = Of::Cap(j.0);
             for &x in &w.puts { once(&mut *out, Aside { of, by: aside::By::Own(x), on: w.on }) };
             for &by in &w.unseen {
-                if by != aside::By::Cap(of) { once(&mut *out, Aside { of, by, on: w.on }) }
+                if by != aside::By::Cap(j.0) { once(&mut *out, Aside { of, by, on: w.on }) }
             }
         };
         if w.puts.is_empty() { return };
         for &j in &entering::reached(cx, d) {
             let views = unnamed::hands_of(cx, self.s, j, true, &Buf::new());
             for &x in &w.puts {
-                if views.contains(&x) && self.may_meet(cx, ran, j, x) {
-                    return found.push(Entry { row, by: ran.by, of: d, writes: x })
+                let to = Reached { node: Node::Inst(j), ..Reached::nothing() };
+                if views.contains(&x) && self.may_meet(cx, ran, (&to, Some(j)), (x, w)) {
+                    return found.push(Entry { row, by: ran.by, of: Enters::Of(d), writes: x })
                 }
             }
         }
     }
 
-    // Whether something that `ran` is handed, by which it may write `x`, may meet there what the state of
-    // `d` reaches: not where the types of all that is there keep them apart (clause 24).
-    fn may_meet(&self, cx: &mut Cx, ran: &Ran, d: InstId, x: Storage) -> Bool with Alloc, Panic {
+    // Whether something that `ran` is handed, by which `of.1` may write `of.0`, may meet there what `to.0`
+    // reaches, the instance `to.1` where it is one: not where the types of all that is there keep them apart
+    // (clause 24). A closure writes only where `of.1` says so.
+    fn may_meet(
+        &self,
+        cx: &mut Cx,
+        ran: &Ran,
+        to: (&Reached, Option<InstId>),
+        of: (Storage, &Written),
+    ) -> Bool with Alloc, Panic {
+        let (x, w) = of;
         let Storage::Of(r) = x else { return true };
         let by: Buf<Reached> = Buf::new();
         for &v in &ran.args {
-            if v == NONE || !unnamed::led_to(cx, self.s, v).contains(&x) { continue };
-            let enters = match cx.here.trace.code(v) {
-                Some(b) => Buf::from_slice(cx.here.trace.entered(b)),
-                None => self.backs(cx, Node::Val(v)),
+            if v == NONE { continue };
+            let (enters, writes) = match cx.here.trace.code(v) {
+                Some(b) => (Buf::from_slice(cx.here.trace.entered(b)), w.codes.contains(&v)),
+                None => {
+                    let backs = self.backs(cx, Node::Val(v));
+                    let runs = w.backings && !backs.is_empty();
+                    (backs, runs || unnamed::led_to(cx, self.s, v).contains(&x))
+                },
             };
+            if !writes { continue };
             let ty = cx.here.trace.val(v).0;
             by.push(Reached { ty, node: Node::Val(v), enters, ..Reached::nothing() })
         };
@@ -3222,13 +3477,25 @@ impl Walk {
         for &e in &ran.caps {
             let e = e ?? continue;
             // What its ops hand the code, that may write.
-            let is = unnamed::hands_of(cx, self.s, e, e != d, &Buf::new()).contains(&x)
+            let is = unnamed::hands_of(cx, self.s, e, to.1 != Some(e), &Buf::new()).contains(&x)
                 || self.writes_by(cx, &Buf::from_slice(&[e])).contains(&x);
             if is { by.push(Reached { node: Node::Inst(e), ..Reached::nothing() }) }
         };
-        let to = Reached { node: Node::Inst(d), ..Reached::nothing() };
-        by.is_empty() || by.iter().any(|w| !cells::apart(cx, self.s, r, w, &to))
+        by.is_empty() || by.iter().any(|w| !cells::apart(cx, self.s, r, w, to.0))
     }
+}
+
+// All that closure `b` does where it runs, and the instances among it that its caller supplies.
+fn code_does(cx: &Cx, all: &Buf<Met>, bodies: &[(usize, usize)], b: usize) -> Met with
+    Alloc,
+    Panic,
+{
+    let out = Met::new();
+    body_does(cx, all, bodies, b, &mut BitSet::new(), &mut out);
+    for &i in cx.here.trace.entered(b) {
+        for &j in &entering::reached(cx, i) { if is_given(cx, j) { once(&mut out.enters, j) } }
+    };
+    out
 }
 
 // Whether task `x` may run on another thread, and by which parameter of the unit where that turns on its
@@ -3243,14 +3510,12 @@ fn runs_elsewhere(cx: &Cx, f: &Follow, x: &Task) -> (Bool, Option<u32>) with Pan
     (!stays, Some(k))
 }
 
-// The number of the callback parameter that `l` is, where what it captured may write: not of a `portable`
-// one (clause 7).
+// The number of the callback parameter that `l` is.
 fn callback_of(cx: &Cx, l: LocalId) -> Option<u32> with Panic {
     if !origin::is_local(l) { return None };
     let of = row::callback(cx, l)?;
     if !cx.here.trace.params.contains(&of) || cx.local_of(of).depth != 0 { return None };
-    let Ty::Fn(f) = cx.ty(cx.local_of(of).ty) else { return None };
-    if cx.types.fn_of(f).portable { None } else { Some(origin::number(param_at(cx, of))) }
+    if cx.ty(cx.local_of(of).ty) is Ty::Fn(_) { Some(origin::number(param_at(cx, of))) } else { None }
 }
 
 // The number of the parameter that `l` is, where it is a callback of the unit's own that takes a capability.
@@ -3651,7 +3916,7 @@ fn races(
             let all = now.clone();
             // One that a call leaves runs beside what that call writes (clause 13).
             for x in tasks {
-                if x.row == r && x.is_passed() && x.crosses && x.enters.is_empty() {
+                if x.row == r && x.is_passed() && x.crosses && !x.is_unseen() {
                     writes_beside(cx, x, &does[k..end], &mut said)
                 }
             };

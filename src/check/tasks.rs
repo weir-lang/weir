@@ -1,9 +1,10 @@
 //! What a unit enters beside a task (R-Spawn clause 28). Code that starts a task on another
 //! thread takes its capabilities for storage apart from what it writes: whether an instance
-//! supplied for one views that storage only the code supplying it knows. So a unit publishes the
-//! capabilities it enters while what it runs beside them writes, each with what writes
-//! (`BesideTasks`), and a call, a `with` or a destruction compares the state of what it supplies
-//! for each with what those write.
+//! supplied for one views that storage only the code supplying it knows. What a callback's closure
+//! enters or captured is out of its view the same way. So a unit publishes the capabilities it
+//! enters and the callbacks it calls while what it runs beside them writes, each with what writes
+//! (`BesideTasks`), and a call, a `with` or a destruction compares what it supplies for each with
+//! what those write.
 
 use super::apart::Reached;
 use super::*;
@@ -22,8 +23,17 @@ pub(super) enum PutBy {
     Backing,
 }
 
-/// The capabilities a unit enters beside writers, by uid in the check, in a summary by index.
-pub(super) type BesideTasks = BTreeMap<usize, BTreeSet<PutBy>>;
+/// What a unit runs beside a writer that only the code supplying it sees.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Entered {
+    /// The clauses of this capability, by uid in the check, in a summary by index.
+    Cap(usize),
+    /// The closure for the callback parameter of this name, or a task that one left.
+    Callback(String),
+}
+
+/// What a unit enters beside writers.
+pub(super) type BesideTasks = BTreeMap<Entered, BTreeSet<PutBy>>;
 
 /// `beside` with the storage its writers write read by `at`, as the code a summary's unit runs
 /// in names it.
@@ -36,13 +46,13 @@ pub(super) fn beside_at(
         w => vec![w.clone()],
     };
     (beside.iter())
-        .map(|(i, by)| (*i, by.iter().flat_map(here).collect()))
+        .map(|(e, by)| (e.clone(), by.iter().flat_map(here).collect()))
         .collect()
 }
 
 /// `beside` as a summary states it: the capabilities and writers by `index`, the storage by
 /// `exported`; what neither names is gone where the unit returns. A callback is one of `params`,
-/// and a `portable` one writes nothing (R-Spawn clause 7).
+/// and as a writer no `portable` one (R-Spawn clause 7).
 pub(super) fn export_beside(
     beside: BesideTasks,
     index: impl Fn(&usize) -> Option<usize>,
@@ -51,8 +61,14 @@ pub(super) fn export_beside(
 ) -> BesideTasks {
     let writes = |p: &Param, g: &String| p.name == *g && matches!(&p.ty, Ty::Fn(f) if !f.portable);
     let mut out = BesideTasks::new();
-    for (u, by) in beside {
-        let Some(i) = index(&u) else { continue };
+    for (e, by) in beside {
+        let e = match e {
+            Entered::Cap(u) => index(&u).map(Entered::Cap),
+            Entered::Callback(g) => {
+                (params.iter().any(|p| p.name == g)).then_some(Entered::Callback(g))
+            }
+        };
+        let Some(e) = e else { continue };
         let by: BTreeSet<PutBy> = (by.into_iter())
             .filter_map(|w| match w {
                 PutBy::Own(s) => exported(&s).map(PutBy::Own),
@@ -64,7 +80,7 @@ pub(super) fn export_beside(
             })
             .collect();
         if !by.is_empty() {
-            out.insert(i, by);
+            out.insert(e, by);
         }
     }
     out
@@ -90,12 +106,23 @@ pub(super) struct Ran<'a> {
     pub(super) code: CodeArgs<'a>,
 }
 
-/// What writes beside code that enters a capability, at a point that runs it: the storage, and
+/// What writes beside code that enters something, at a point that runs it: the storage, and
 /// what may write out of view of this code.
 #[derive(Clone, Default)]
 pub(super) struct Written {
     pub(super) puts: BTreeSet<Storage>,
     pub(super) unseen: BTreeSet<PutBy>,
+    /// Which parameters' closures write some of it, and whether the backings of the owners
+    /// handed there do: writers that need not reach it by their own types (`writers_meet`).
+    pub(super) closures: BTreeSet<usize>,
+    pub(super) backings: bool,
+}
+
+/// What a point enters, for `note_beside_tasks`: instances by uid, and callback parameters.
+#[derive(Clone, Copy)]
+pub(super) struct Enters<'a> {
+    pub(super) caps: &'a VecSet<usize>,
+    pub(super) calls: &'a VecSet<String>,
 }
 
 /// Whether `s` is storage a value reaches: all but an owner's allocator state.
@@ -110,16 +137,42 @@ fn writes_unseen(c: &CapInfo) -> bool {
 }
 
 impl<'p> Checker<'p> {
+    /// Adds that this code enters `e` beside `by`, but for a capability beside itself, whose
+    /// clauses are its handler's to judge.
+    fn note_entered(&mut self, e: Entered, by: impl IntoIterator<Item = PutBy>) {
+        let own = match &e {
+            Entered::Cap(u) => Some(PutBy::Cap(*u)),
+            Entered::Callback(_) => None,
+        };
+        let mut by = by
+            .into_iter()
+            .filter(|w| Some(w) != own.as_ref())
+            .peekable();
+        if by.peek().is_some() {
+            self.beside_tasks.entry(e).or_default().extend(by);
+        }
+    }
+
     /// Records what this code enters beside a task (`Checker::beside_tasks`), by the cross-thread
     /// children running here: what such a child enters, beside the writers `by` here; and
-    /// `entered`, what a point here enters, beside what such a child writes.
+    /// `entered`, what a point here enters, beside what such a child writes. A child that code
+    /// out of view left enters and writes what the capabilities and callbacks it holds may.
     pub(super) fn note_beside_tasks(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
         by: &[PutBy],
-        entered: &VecSet<usize>,
+        entered: Option<Enters<'_>>,
     ) {
+        // An instance that runs beside its body enters what it holds (clause 21).
+        for &(node, ..) in &ctx.beside.withs {
+            if by.is_empty() || !flow.get(node) {
+                continue;
+            }
+            for u in self.held_code(ctx, flow, &BTreeSet::from([node])).0 {
+                self.note_entered(Entered::Cap(u), by.iter().cloned());
+            }
+        }
         if !ctx.has_children {
             return;
         }
@@ -128,35 +181,132 @@ impl<'p> Checker<'p> {
             if !(l.kind.deferred() && l.elsewhere && flow.get(t)) {
                 continue;
             }
-            if !by.is_empty() {
-                // One a callee left holds what its bounds name, and shows no body.
-                let runs: Vec<usize> = match l.closure.as_deref() {
-                    Some(c) => (c.eff.enters.iter().chain(&c.eff.backs).copied()).collect(),
-                    None => {
-                        let reach = flow.reach(flow.origins(t));
-                        (ctx.scope_caps())
-                            .filter(|(_, c)| c.node.is_some_and(|n| reach.contains(&n)))
-                            .map(|(_, c)| c.uid)
-                            .collect()
-                    }
-                };
-                for u in runs {
-                    let others = by.iter().filter(|w| **w != PutBy::Cap(u)).cloned();
-                    self.beside_tasks.entry(u).or_default().extend(others);
+            // One a callee or a callback left holds what its bounds name, and shows no body.
+            let c = l.closure.as_deref();
+            let (caps, calls): (Vec<usize>, Vec<String>) = match c {
+                Some(c) => (
+                    (c.eff.enters.iter().chain(&c.eff.backs).copied()).collect(),
+                    c.eff.calls.iter().cloned().collect(),
+                ),
+                None => {
+                    let (caps, mut calls) = self.held_code(ctx, flow, flow.origins(t));
+                    calls.extend(l.callback.clone());
+                    (caps, calls)
                 }
-            }
-            let Some(c) = l.closure.as_deref().filter(|_| !entered.is_empty()) else {
-                continue;
             };
-            let writes: Vec<PutBy> = (c.puts.iter().filter(|s| reached(s)).cloned())
-                .chain(c.destroys.iter().cloned().map(Storage::Param))
-                .map(PutBy::Own)
-                .collect();
-            if !writes.is_empty() {
-                for u in entered {
-                    (self.beside_tasks.entry(*u).or_default()).extend(writes.iter().cloned());
+            if !by.is_empty() {
+                let runs = (caps.into_iter().map(Entered::Cap))
+                    .chain(calls.iter().cloned().map(Entered::Callback));
+                for e in runs {
+                    self.note_entered(e, by.iter().cloned());
                 }
             }
+            let Some(entered) = entered else { continue };
+            let writes: Vec<PutBy> = (c.into_iter())
+                .flat_map(|c| {
+                    let destroyed = c.destroys.iter().cloned().map(Storage::Param);
+                    c.puts
+                        .iter()
+                        .filter(|s| reached(s))
+                        .cloned()
+                        .chain(destroyed)
+                })
+                .map(PutBy::Own)
+                .chain(calls.into_iter().map(PutBy::Callback))
+                .collect();
+            let runs = (entered.caps.iter().copied().map(Entered::Cap))
+                .chain(entered.calls.iter().cloned().map(Entered::Callback));
+            for e in runs {
+                self.note_entered(e, writes.iter().cloned());
+            }
+        }
+    }
+
+    /// The instances of this code and its callback parameters among what `origins` reach: what
+    /// code out of view that holds those may run.
+    fn held_code(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        origins: &BTreeSet<usize>,
+    ) -> (Vec<usize>, Vec<String>) {
+        let reach = flow.reach(origins);
+        let caps = (ctx.scope_caps())
+            .filter(|(_, c)| c.node.is_some_and(|n| reach.contains(&n)))
+            .map(|(_, c)| c.uid)
+            .collect();
+        let callback = |&n: &usize| {
+            let l = &ctx.locals[n];
+            let name = l.callback.as_ref().or(match l.kind {
+                LocalKind::Referent => Some(&l.name),
+                _ => None,
+            });
+            name.filter(|g| ctx.callbacks.contains_key(*g)).cloned()
+        };
+        let calls: BTreeSet<String> = reach.iter().filter_map(callback).collect();
+        (caps, calls.into_iter().collect())
+    }
+
+    /// Callback parameter `callee`, whose closure this code does not see, is called with `got`: it
+    /// may leave a task that holds what it captured with each executor whose bound says so (R-Held
+    /// clause 10, `inside(captures)`).
+    pub(super) fn left_by_callback(
+        &mut self,
+        ctx: &mut Ctx,
+        flow: &mut Flow,
+        (callee, bounds, got): (&str, &[CapBound], &[CapInfo]),
+        span: Span,
+    ) {
+        let Some(of) = ctx.callback_of(callee).map(str::to_string) else {
+            return;
+        };
+        for (c, b) in got.iter().zip(bounds) {
+            if !b.inside().contains(&Inside::Captures) {
+                continue;
+            }
+            for uid in std::iter::once(c.uid).chain(c.forwards.iter().copied()) {
+                let task = Task {
+                    uid,
+                    deps: BTreeSet::new(),
+                    copies: Vec::new(),
+                    values: Vec::new(),
+                    enters: VecSet::new(),
+                    backs: VecSet::new(),
+                    body: None,
+                    of: Some(of.clone()),
+                    span,
+                };
+                self.hold_task(ctx, flow, &task);
+            }
+        }
+    }
+
+    /// R-Spawn clause 28 for the callbacks that clause `cl` is handed: no perform of its op is
+    /// told what runs beside one, so the clause itself may run none beside what writes storage
+    /// it does not bind.
+    pub(super) fn clause_callbacks_beside(&mut self, ctx: &Ctx, cl: &Clause) {
+        let writes = |w: &PutBy| match w {
+            PutBy::Own(s) => s.region().is_none_or(|r| ctx.region_binder(r).is_none()),
+            PutBy::Callback(g) => (cl.params.iter())
+                .any(|p| p.name == *g && matches!(&p.ty, Ty::Fn(f) if !f.portable)),
+            PutBy::Cap(_) | PutBy::Backing => true,
+        };
+        let mut met = Vec::new();
+        self.beside_tasks.retain(|e, by| match e {
+            Entered::Callback(g) => {
+                if by.iter().any(writes) {
+                    met.push(g.clone());
+                }
+                false
+            }
+            Entered::Cap(_) => true,
+        });
+        for g in met {
+            let msg = format!(
+                "clause `{}` calls op argument `{g}` beside a write of region storage, one of the two in a task that may run on another thread; the perform site cannot check that `{g}` reaches none of that storage (write it before the task's hand-over, or once its executor's `with` ended)",
+                cl.op
+            );
+            self.err(Rule::Spawn, cl.span, msg);
         }
     }
 
@@ -169,7 +319,7 @@ impl<'p> Checker<'p> {
         entered: &VecSet<usize>,
         (calls, unseen): (&VecSet<String>, bool),
     ) {
-        if !ctx.has_children {
+        if !ctx.has_children && ctx.beside.withs.is_empty() {
             return;
         }
         let by: Vec<PutBy> = (ctx.scope_caps())
@@ -178,7 +328,11 @@ impl<'p> Checker<'p> {
             .chain(calls.iter().cloned().map(PutBy::Callback))
             .chain(unseen.then_some(PutBy::Backing))
             .collect();
-        self.note_beside_tasks(ctx, flow, &by, entered);
+        let enters = Enters {
+            caps: entered,
+            calls,
+        };
+        self.note_beside_tasks(ctx, flow, &by, Some(enters));
     }
 
     /// The code at the exits of a `with`, which enters `entry` and writes `puts`, runs while the
@@ -225,8 +379,7 @@ impl<'p> Checker<'p> {
         beside: BesideTasks,
         span: Span,
     ) {
-        for (i, by) in beside {
-            let Some(c) = ran.got.get(i) else { continue };
+        for (e, by) in beside {
             let mut out = Written::default();
             for w in by {
                 match w {
@@ -238,13 +391,88 @@ impl<'p> Checker<'p> {
                     }
                     PutBy::Callback(g) => self.closure_writes(ctx, ran, &g, &mut out),
                     PutBy::Backing => {
+                        out.backings = true;
                         for o in ran.origins {
                             self.backings_put(ctx, flow, o, &mut out);
                         }
                     }
                 }
             }
-            self.enters_beside((ctx, flow), ran, c, out, span);
+            match e {
+                Entered::Cap(i) => {
+                    if let Some(c) = ran.got.get(i) {
+                        self.enters_beside((ctx, flow), ran, c, out, span);
+                    }
+                }
+                Entered::Callback(g) => {
+                    let i = ran.code.params.iter().position(|p| p.name == g);
+                    if let Some(i) = i {
+                        self.callback_beside((ctx, flow), ran, i, out, span);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The code `ran` runs what it is handed for parameter `i`, a callback, or a task of its,
+    /// beside a task while `by` writes: this code enters what that closure does, and calls the
+    /// callbacks it does, beside those writers, and what it captured may reach nothing of that.
+    fn callback_beside(
+        &mut self,
+        (ctx, flow): (&Ctx, &Flow),
+        ran: Ran<'_>,
+        i: usize,
+        by: Written,
+        span: Span,
+    ) {
+        let c = ran.code.closures.get(i).and_then(Option::as_deref);
+        let (Some(arg), Some(origins), Some(ty)) =
+            (ran.code.args.get(i), ran.origins.get(i), ran.tys.get(i))
+        else {
+            return;
+        };
+        let mut calls = ctx.callback_args(std::slice::from_ref(arg));
+        let mut caps: BTreeSet<usize> = BTreeSet::new();
+        if let Some(c) = c {
+            let (held, on) = self.held_code(ctx, flow, origins);
+            calls.extend(c.eff.calls.iter().cloned().chain(on));
+            caps.extend(c.eff.enters.iter().chain(&c.eff.backs).copied().chain(held));
+        }
+        let writers = || {
+            by.puts
+                .iter()
+                .filter(|s| reached(s))
+                .cloned()
+                .map(PutBy::Own)
+        };
+        for g in calls {
+            let by = writers().chain(by.unseen.iter().cloned());
+            self.note_entered(Entered::Callback(g), by);
+        }
+        let entered: Vec<CapInfo> = (ctx.scope_caps())
+            .filter(|(_, d)| caps.contains(&d.uid))
+            .map(|(_, d)| d.clone())
+            .collect();
+        let before = self.diags.len();
+        for d in &entered {
+            self.enters_beside((ctx, flow), ran, d, by.clone(), span);
+        }
+        if c.is_none() || self.diags.len() > before {
+            return;
+        }
+        let mut meets = self.reached_regions(ctx, flow, ty, origins);
+        meets.retain(|r| by.puts.contains(r) && reached(r));
+        let views = Reached {
+            ty,
+            origins: origins.clone(),
+            enters: BTreeSet::new(),
+            past: BTreeSet::new(),
+        };
+        let met =
+            (meets.iter()).find(|r| self.writers_meet((ctx, flow), ran, (&views, None), (r, &by)));
+        if let Some(r) = met {
+            let name = format!("the closure of argument {}", i + 1);
+            self.beside_msg(ran.who, "calls", (&name, r), span);
         }
     }
 
@@ -274,6 +502,7 @@ impl<'p> Checker<'p> {
         let Some(i) = params.iter().position(|p| p.name == g) else {
             return;
         };
+        out.closures.insert(i);
         let passed = args
             .get(i)
             .map(|x| ctx.callback_args(std::slice::from_ref(x)));
@@ -315,53 +544,81 @@ impl<'p> Checker<'p> {
         by: Written,
         span: Span,
     ) {
-        let Written { mut puts, unseen } = by;
-        puts.retain(reached);
+        let mut by = by;
+        by.puts.retain(reached);
         for u in c.entered() {
-            let by = (puts.iter().cloned().map(PutBy::Own))
-                .chain(unseen.iter().filter(|w| **w != PutBy::Cap(u)).cloned());
-            self.beside_tasks.entry(u).or_default().extend(by);
+            let writers =
+                (by.puts.iter().cloned().map(PutBy::Own)).chain(by.unseen.iter().cloned());
+            self.note_entered(Entered::Cap(u), writers);
         }
-        if puts.is_empty() {
+        if by.puts.is_empty() {
             return;
         }
-        let views = self.cap_reach(ctx, flow, c, &NO_NODES);
-        let met = (views.intersection(&puts)).find(|r| self.writers_meet(ctx, flow, ran, c, r));
+        let reach = self.cap_reach(ctx, flow, c, &NO_NODES);
+        let met = (reach.intersection(&by.puts)).find(|r| {
+            let views = c.node.map(Reached::instance);
+            (views.as_ref())
+                .is_none_or(|v| self.writers_meet((ctx, flow), ran, (v, Some(c.uid)), (r, &by)))
+        });
         let Some(r) = met else { return };
         let name = c.node.map_or_else(
             || format!("the `{}` it is given", c.sig.key()),
             |n| format!("`{}`", ctx.locals[n].label()),
         );
+        self.beside_msg(ran.who, "enters", (&name, r), span);
+    }
+
+    /// R-Spawn's report that `who` enters or calls (`does`) `name` beside a write of `r`.
+    fn beside_msg(&mut self, who: &str, does: &str, (name, r): (&str, &Storage), span: Span) {
         let what = match r {
             Storage::Param(t) => format!("the storage behind `{t}`'s values"),
             Storage::Region(g) | Storage::Allocator(g) => format!("storage of region `{g}`"),
         };
+        let apart = match r {
+            Storage::Param(_) => "",
+            _ => ", or keep what it reads in an arena of its own",
+        };
         let msg = format!(
-            "`{}` enters {name} while it writes {what}, one of the two in a task that may run on another thread, and {name} reads that storage through its state: a data race (share it through `Atomic` or `Mutex`)",
-            ran.who
+            "`{who}` {does} {name} while it writes {what}, one of the two in a task that may run on another thread, and {name} reads that storage: a data race (share it through `Atomic` or `Mutex`{apart})"
         );
         self.err(Rule::Spawn, span, msg);
     }
 
-    /// Whether a value or capability `ran` is handed, through which it may write region storage
-    /// `r`, may meet there what the state of `c`, one of its capabilities, reaches (`apart_in`).
-    fn writers_meet(&self, ctx: &Ctx, flow: &Flow, ran: Ran<'_>, c: &CapInfo, r: &Storage) -> bool {
-        let Some(views) = c.node.map(Reached::instance) else {
-            return true;
-        };
+    /// Whether a value or capability `ran` is handed, through which `by` may write region storage
+    /// `r`, may meet there what `views` reaches, the instance `own` of `ran`'s where it is one
+    /// (`apart_in`). A closure writes only where `by` says so.
+    fn writers_meet(
+        &self,
+        (ctx, flow): (&Ctx, &Flow),
+        ran: Ran<'_>,
+        (views, own): (&Reached<'_>, Option<usize>),
+        (r, by): (&Storage, &Written),
+    ) -> bool {
         let mut writers: Vec<Reached<'_>> = Vec::new();
-        for (ty, o) in ran.tys.iter().zip(ran.origins) {
-            if self.reached_regions(ctx, flow, ty, o).contains(r) {
+        for (i, (ty, o)) in ran.tys.iter().zip(ran.origins).enumerate() {
+            let backs = ctx.backings(flow, o);
+            let mut enters: BTreeSet<usize> = backs.iter().map(|b| b.uid).collect();
+            let writes = match ran.code.closures.get(i).and_then(Option::as_deref) {
+                Some(c) => {
+                    enters.extend(c.eff.enters.iter().chain(&c.eff.backs));
+                    by.closures.contains(&i)
+                }
+                None => {
+                    by.backings && !backs.is_empty()
+                        || self.reached_regions(ctx, flow, ty, o).contains(r)
+                }
+            };
+            if writes {
                 writers.push(Reached {
                     ty,
                     origins: o.clone(),
-                    enters: ctx.backings(flow, o).iter().map(|b| b.uid).collect(),
+                    enters,
                     past: BTreeSet::new(),
                 });
             }
         }
         for d in ran.got {
-            let reaches = match d.uid == c.uid {
+            let reaches = match Some(d.uid) == own {
                 // What its ops hand the receiving code, that code may write.
                 true => self.instance_hands(ctx, flow, d, None, &NO_NODES),
                 false => self.cap_reach(ctx, flow, d, &NO_NODES),
@@ -370,6 +627,6 @@ impl<'p> Checker<'p> {
                 writers.extend(d.node.map(Reached::instance));
             }
         }
-        writers.is_empty() || (writers.iter()).any(|w| !self.apart_in(ctx, flow, r, (w, &views)))
+        writers.is_empty() || (writers.iter()).any(|w| !self.apart_in(ctx, flow, r, (w, views)))
     }
 }

@@ -405,6 +405,7 @@ variants!(Storage { 0 => Region(region), 1 => Allocator(allocator), 2 => Param(p
 variants!(Taker { 0 => Cap(cap, op), 1 => Callback(callback) });
 variants!(LoanSite { 0 => Callback(callback), 1 => Backing(backing) });
 variants!(PutBy { 0 => Own(storage), 1 => Cap(cap), 2 => Callback(callback), 3 => Backing });
+variants!(Entered { 0 => Cap(cap), 1 => Callback(callback) });
 
 variants!(LoanOf { 0 => Lent, 1 => Receiver, 2 => Reach });
 

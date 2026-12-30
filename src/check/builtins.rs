@@ -590,7 +590,7 @@ impl<'p> Checker<'p> {
             self.unseen_backing(ctx, flow, (&reached, handed), span);
             // The clauses of a capability write what an owner its op lent draws from.
             if reached.iter().any(|&n| self.owner_handed(ctx, n)) {
-                self.note_beside_tasks(ctx, flow, &[PutBy::Backing], &VecSet::new());
+                self.note_beside_tasks(ctx, flow, &[PutBy::Backing], None);
             }
             backs.insert(self.stand_in(ctx, reached, true));
         }
@@ -1783,6 +1783,25 @@ impl<'p> Checker<'p> {
         let holders: Vec<usize> = ctx.in_scope().filter(|&h| h != id).collect();
         let _ = self.scope_end_escape(ctx, flow, &ends, None, holders);
         b.eff.join(self.end_scope(ctx, flow, end));
+        // The body that one branch resumes runs beside the others: what those read through the
+        // state, or by the clauses of the capabilities they enter, it may not write (R-Spawn
+        // clause 21). A table's frames are its own.
+        let lends = |f: &Param| {
+            let mut named = BTreeSet::new();
+            self.storage_regions(&f.ty, &mut named);
+            !matches!(f.ty, Ty::Slots(..)) && (!named.is_empty() || self.concrete_borrow(&f.ty))
+        };
+        let read = walk::self_fields_named(body);
+        let reads = (ctx.clause.iter().flat_map(|c| c.fields.iter()))
+            .any(|f| read.contains(&f.name) && lends(f));
+        let enters = |e: &Expr| match &e.kind {
+            ExprKind::Perform { .. } => true,
+            ExprKind::Call { caps, .. } => !caps.is_empty(),
+            _ => false,
+        };
+        if resumes && (reads || any_expr(body, enters)) {
+            ctx.mark_branched(span);
+        }
         ctx.beside.par = outer;
         if let Some(skipped) = skipped {
             let ran = flow.clone();

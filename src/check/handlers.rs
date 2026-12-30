@@ -1338,9 +1338,9 @@ impl<'p> Checker<'p> {
         }
         // The instance reads what its fields borrow on another strand while the body runs: the
         // body is a parent writing beside a cross-thread child (R-Spawn clause 21).
-        if let Some(at) = both.fields.beside {
-            ctx.beside.withs.push((node, at));
-        }
+        let beside = (both.fields.beside.map(|at| (node, at, false)))
+            .or(both.fields.branched.map(|at| (node, at, true)));
+        ctx.beside.withs.extend(beside);
         let fixed_ty = match &hi.answer {
             Answer::Fixed(t, _) => Some(answer_at(t, &regions, &sub)),
             Answer::Open(_) => None,
@@ -1370,7 +1370,7 @@ impl<'p> Checker<'p> {
         if h.finally.is_some() {
             ctx.cleanups.pop();
         }
-        if both.fields.beside.is_some() {
+        if beside.is_some() {
             ctx.beside.withs.pop();
         }
         ctx.withs.pop();
@@ -4273,6 +4273,7 @@ impl<'p> Checker<'p> {
             &mut iflow,
             (Point::End(cl.body.id), cl.body.end),
         ));
+        self.clause_callbacks_beside(&inner, cl);
         if returns_to_with(cl.kind) {
             let what = format!(
                 "the value of `{}` clause `{}`, the `with`'s,",

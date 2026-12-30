@@ -397,9 +397,18 @@ impl<'p> Checker<'p> {
             let (c, f) = (r.split_once(" across a move: "))
                 .ok_or_else(|| format!("`{l}` is no interface line"))?;
             s.holds_aborts.insert(n.cap(c)?, fact(n, f)?);
-        } else if let Some((c, by)) =
-            (l.strip_prefix(ifacetext::ENTERS)).and_then(|r| r.split_once(ifacetext::BESIDE_TASKS))
-        {
+        } else if let Some((of, by)) = l.split_once(ifacetext::BESIDE_TASKS) {
+            let entered = match of.strip_prefix(ifacetext::CALLS) {
+                Some(g) => {
+                    n.param(g)?;
+                    Entered::Callback(g.to_string())
+                }
+                None => {
+                    let c = (of.strip_prefix(ifacetext::ENTERS))
+                        .ok_or_else(|| format!("`{l}` is no interface line"))?;
+                    Entered::Cap(n.cap(c)?)
+                }
+            };
             let mut writers = BTreeSet::new();
             for w in split_list(by) {
                 if let Some(g) = w.strip_prefix(ifacetext::CALLING) {
@@ -413,7 +422,7 @@ impl<'p> Checker<'p> {
                     None => writers.extend(storage_list(w).into_iter().map(PutBy::Own)),
                 }
             }
-            s.beside_tasks.insert(n.cap(c)?, writers);
+            s.beside_tasks.insert(entered, writers);
         } else if let Some(r) = l.strip_prefix("holds ") {
             let (p, f) = (r.split_once(" across a migration: "))
                 .ok_or_else(|| format!("`{l}` is no interface line"))?;

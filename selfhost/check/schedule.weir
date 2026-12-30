@@ -5,8 +5,13 @@
 // one thread went over them all in order, and any two that read nothing of each other may be judged at
 // once.
 use std::buf::{Buf};
+use std::id::{BitSet};
 use check::cx::{Cx};
-use check::row::{Follow, Unit_};
+use check::cycles::{Edge, components};
+use check::decl::{Held};
+use check::row::{Did, Follow, Unit_};
+use check::types::{EffectId};
+use table::{rows};
 
 pub struct Order {
     // By place in it, the unit.
@@ -81,6 +86,53 @@ impl Order {
             left[usize::from(v)].fetch_sub(1, AcqRel);
         }
     }
+}
+
+// The units that run each other, or themselves, where one of them may hand a task over, and all that these
+// run: none reads what the others do beside a task from the judgement alone, which goes over each once.
+pub fn circling(cx: &Cx, f: &Follow) -> BitSet<usize> with Alloc, Panic {
+    let n = f.units.len();
+    let edges: Buf<Edge> = Buf::new();
+    for u in 0..n {
+        let (from, to) = f.places(u);
+        for i in from..to {
+            for (v, _) in f.supplied(cx, f.act(i)) {
+                edges.push(Edge { from: u.wrap::<u32>(), to: v.wrap::<u32>() })
+            }
+        }
+    };
+    let of = components(n, &edges);
+    // Each unit of a circle runs another of it, or itself.
+    let tasked: BitSet<u32> = BitSet::new();
+    for e in &edges {
+        let c = of[usize::from(e.from)];
+        if c == of[usize::from(e.to)] && !tasked.contains(c) && may_task(cx, f, usize::from(e.from)) {
+            tasked.insert(c);
+        }
+    };
+    let out: BitSet<usize> = BitSet::new();
+    if tasked.is_empty() { return out };
+    let next: Buf<Buf<usize>> = Buf::new();
+    next.resize_with(n, || Buf::new());
+    for e in &edges { next[usize::from(e.from)].push(usize::from(e.to)) };
+    let left: Buf<usize> = (0..n).iter().filter(|u| tasked.contains(of[*u])).collect();
+    while let Some(u) = left.pop() { if out.insert(u) { left.extend_from_slice(&next[u]) } };
+    out
+}
+
+// Whether unit `u` has an executor, one it is given or one that it installs.
+fn may_task(cx: &Cx, f: &Follow, u: usize) -> Bool with Panic {
+    let takes = |e: EffectId| rows(&cx.prog.ops, cx.prog.effect(e).ops).iter().any(
+        |o| rows(&cx.prog.params, o.params).iter().any(|p| !(p.held is Held::No)),
+    );
+    if rows(&cx.prog.caps, f.caps_of(cx, u)).iter().any(|c| c.ty.is_some_and(|t| takes(t.effect))) {
+        return true
+    };
+    let (from, to) = f.places(u);
+    (from..to).iter().any(|i| {
+        let Did::Install(h, _, _) = f.act(i).did else { return false };
+        cx.prog.handler(h).effect.is_some_and(|e| takes(e.effect))
+    })
 }
 
 // The units that `u` may read of, itself not among them, each once.
