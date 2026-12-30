@@ -11751,6 +11751,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **R-frozen-array-elem-relent-after-field-write** ❌ R-Loan: an element borrow of `a[1]` is read after a field of `a[0]` was written and `a` was lent again; the loan is of `a`, but the element read was never written
 
+**A-frozen-array-element-payload-beside-written-field** ✅ value 6: a `match` binds the payload of an array element's field `opt`, a call writes the element's field `count`, the payload is read
+
+**R-frozen-array-element-payload-written** ❌ R-Loan: a `match` binds the payload of an array element's field `opt`, a call writes that field, the payload is read
+
 **R-frozen-box-elem-reborrow-lends** ❌ R-Loan: a shared reborrow `&*e` of an element `&mut` into a boxed array, or into an array field of a boxed struct, is read after another element was written through a second `&mut`
 
 **R-frozen-box-field-written** ❌ R-Loan: a box's field written while a shared borrow of it is live; a box is no handle, so its contents are frozen
@@ -11776,6 +11780,10 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 **R-frozen-home-moved-read-whole** ❌ R-Escape: a byte stored through a span of `h.s.b` after `h` moved to `g` under a shared borrow of `g`, then `(*w).s` copied whole; the store finds the span's home gone and stamps the objects that still hold the byte array in place
 
 **A-frozen-home-moved-written-before-borrow** ✅ value 7: R-frozen-home-moved-read-whole with the shared borrow of `g` taken after the store; the store stamps the objects that hold the byte array now, before the borrow
+
+**R-frozen-nested-array-field-written** ❌ R-Loan: `a = &(*f).y` of an element of an array that is an array's element, `(*f).y` written, `a` read
+
+**A-frozen-nested-array-sibling-field-written** ✅ value 2: `a = &(*f).y` of an element of an array that is an array's element, `(*f).x` written, `a` read: a write of another field is no write of what `a` freezes
 
 **A-frozen-pool-node-written** ✅ value 6: a shared borrow of the local holding a `Gen` handle, read through to the pool node after the node is written through the handle; a pool node past a handle is no frozen referent
 
