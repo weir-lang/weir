@@ -9,6 +9,8 @@ use std::bytes::{is_ascii_uppercase};
 use std::cmp::{DeriveEq, DeriveOrdinal, Eq, Ordinal};
 use std::set::{HashSet};
 use std::rand::{Random, chance, coin, index};
+use fuzz::carry;
+use fuzz::carry::{one};
 use fuzz::tokens::{Block, Item, ItemKind, Kind, Part, Shape, Stmt, Tok, Toks};
 
 pub enum Edit: forget copy {
@@ -49,12 +51,15 @@ pub enum Edit: forget copy {
     Arms,
     // A statement of another program.
     Splice,
+    // What a local or a parameter names goes into a struct, an array, a `Buf` or the like (fuzz/carry.weir).
+    CarryLocal,
+    CarryParam,
 }
 
 impl Eq for Edit = DeriveEq;
 impl Ordinal for Edit = DeriveOrdinal;
 
-pub const EDITS: [(Edit, Str, u32); 24] = [
+pub const EDITS: [(Edit, Str, u32); 26] = [
     (Edit::Drop, "drop", 6),
     (Edit::Copy, "copy", 10),
     (Edit::Move, "move", 12),
@@ -79,6 +84,8 @@ pub const EDITS: [(Edit, Str, u32); 24] = [
     (Edit::Bound, "bound", 4),
     (Edit::Arms, "arms", 2),
     (Edit::Splice, "splice", 5),
+    (Edit::CarryLocal, "carry-local", 5),
+    (Edit::CarryParam, "carry-param", 5),
 ];
 
 impl Edit {
@@ -90,10 +97,6 @@ impl Edit {
 
 fn under(n: usize) -> usize with Random {
     index(n) ?? 0
-}
-
-fn one<T: copy>(xs: &[T]) -> Option<T> with Random {
-    xs.get(index(xs.len())?).copied()
 }
 
 fn drawn() -> Edit with Random {
@@ -108,9 +111,22 @@ fn drawn() -> Edit with Random {
     Edit::Drop
 }
 
+// Puts one to three locals and parameters of `t` in carriers, and of a quarter then edits what came of it.
+pub fn carried(t: &mut Toks, from: &Toks, surface: Bool) -> Buf<Edit> with Random, Alloc, Panic {
+    let done: Buf<Edit> = Buf::new();
+    let most = if chance(0.4) { 1 } else if chance(0.8) { 2 } else { 3 };
+    for _ in 0..most {
+        let Some(s) = Shape::of(t) else { return done };
+        let e = if chance(0.6) { Edit::CarryLocal } else { Edit::CarryParam };
+        if edit(t, &s, e, from, surface) { done.push(e) }
+    };
+    if chance(0.25) { done.append(&mut mutate(t, from, surface)) };
+    done
+}
+
 // Makes `t` another program by one to four edits, `from` where a statement of another comes from, and
 // answers them.
-pub fn mutate(t: &mut Toks, from: &Toks) -> Buf<Edit> with Random, Alloc, Panic {
+pub fn mutate(t: &mut Toks, from: &Toks, surface: Bool) -> Buf<Edit> with Random, Alloc, Panic {
     let done: Buf<Edit> = Buf::new();
     let most = if coin() { 1 } else { 1 + under(4) };
     let tries = 0;
@@ -118,7 +134,7 @@ pub fn mutate(t: &mut Toks, from: &Toks) -> Buf<Edit> with Random, Alloc, Panic 
         tries += 1;
         let Some(s) = Shape::of(t) else { return done };
         let e = drawn();
-        if edit(t, &s, e, from) { done.push(e) }
+        if edit(t, &s, e, from, surface) { done.push(e) }
     };
     done
 }
@@ -300,11 +316,19 @@ fn is_let(t: &Toks, x: Stmt) -> Bool with Panic {
 }
 
 // Whether item `i` may be edited so that its statements still say something: it has some.
-pub fn edit(t: &mut Toks, s: &Shape, e: Edit, from: &Toks) -> Bool with Random, Alloc, Panic {
-    edited(t, s, e, from).is_some()
+pub fn edit(t: &mut Toks, s: &Shape, e: Edit, from: &Toks, surface: Bool) -> Bool with
+    Random,
+    Alloc,
+    Panic,
+{
+    edited(t, s, e, from, surface).is_some()
 }
 
-fn edited(t: &mut Toks, s: &Shape, e: Edit, from: &Toks) -> Option<Unit> with Random, Alloc, Panic {
+fn edited(t: &mut Toks, s: &Shape, e: Edit, from: &Toks, surface: Bool) -> Option<Unit> with
+    Random,
+    Alloc,
+    Panic,
+{
     match e {
         Drop => {
             let x = a_stmt(s)?;
@@ -447,6 +471,8 @@ fn edited(t: &mut Toks, s: &Shape, e: Edit, from: &Toks) -> Option<Unit> with Ra
             t.splice(a.0, a.1, &[R(b.0, b.1)]);
             mend(t, a.0, a.0 + b.1 - b.0, &known)
         },
+        CarryLocal => carry::local(t, s, surface)?,
+        CarryParam => carry::param(t, s, surface)?,
         Attribute => attribute(t, s)?,
         OpKind => {
             let all: Buf<usize> = Buf::new();
