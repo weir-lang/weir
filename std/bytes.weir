@@ -193,8 +193,8 @@ impl Finder {
     pub fn find_from(self, b: &[u8], from: usize) -> Option<usize> ensures Some(i) => i <= b.len {
         let n = b.len();
         let m = self.needle.len();
-        if m == 0 { return if from <= n { Some(from) } else { None } };
-        if n < m { return None };
+        if n < m || n < from { return None };
+        if m == 0 { return Some(from) };
         let last = n - m;
         if last < from { return None };
         if last - from < FEW { return first_of_few(b, from, last, self.needle) };
@@ -232,7 +232,10 @@ impl Finder {
             if at < self.rare { return None };
             let i = at - self.rare;
             let w = wasted(b, i, p);
-            if w == 0 { return if i <= n { Some(i) } else { None } };
+            if w == 0 {
+                if n < i { return None };
+                return Some(i)
+            };
             // A search for a byte costs what a few words do.
             spent +%= w +% 4;
             if PATIENCE +% (first -% at) < spent {
@@ -1383,8 +1386,9 @@ fn scan(b: &[u8], start: usize) -> Option<Number> {
         while i < n {
             let d = b[i] -% b'0';
             if 9 < d { break };
-            // Saturates well before overflow: any exponent this large is 0 or infinite.
-            if e < 65536 { e = e *% 10 +% i64::from(d) };
+            // As many digits as the text has may balance the exponent, so it stops only where the
+            // next digit might not fit: no text is so long that it matters.
+            if e < 576460752303423488 { e = e *% 10 +% i64::from(d) };
             i += 1
         };
         if neg { e = 0 -% e };
@@ -1851,7 +1855,7 @@ fn decimal_of(b: &[u8], start: usize) -> Decimal {
         };
         let e = 0i64;
         while i < n && b[i] -% b'0' <= 9u8 {
-            if e < 65536 { e = e *% 10 +% i64::from(b[i] -% b'0') };
+            if e < 576460752303423488 { e = e *% 10 +% i64::from(b[i] -% b'0') };
             i += 1
         };
         d.dp +%= (if neg { 0 -% e } else { e })

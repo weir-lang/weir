@@ -387,7 +387,7 @@ pub fn put_bytes<r>(out: &mut Buf<u8> in r, b: &[u8]) with Alloc in r {
 ///     println(f"{long == Err(TooLong)} {out.len()}");
 ///     let c = Cursor::new(&out[..]);
 ///     let n = c.get_u16_be().expect("a length");
-///     let body = c.sub(usize::from(n)).expect("a body");
+///     let (_, body) = c.sub(usize::from(n)).expect("a body");
 ///     println(f"{body.get_u8():?} {body.get_u16_be():?} {body.is_empty()}");
 /// }
 ///
@@ -473,18 +473,21 @@ impl Cursor {
         if p <= b.len() { &b[p..] } else { &b[b.len()..] }
     }
 
-    /// A cursor over the next `n` bytes alone, this one moving past them: a record within a
-    /// record, whose reads cannot run into what follows it, however long a length inside it says
-    /// it is, and whose [`Cursor::is_empty`] says whether all of it was read. Its position counts
-    /// from where this one's does, so an error names a place of the whole input. `None` when
-    /// fewer than `n` bytes remain.
-    pub fn sub(&mut self, n: usize) -> Option<Cursor> {
+    /// The next `n` bytes as a record of their own, this cursor moving past them: the bytes, for a
+    /// checksum over them, and a cursor over them alone, `let (_, r) = c.sub(n)?;`. The record's
+    /// reads cannot run into what follows it, however long a length inside it says it is, and its
+    /// [`Cursor::is_empty`] says whether all of it was read. Its position counts from where this
+    /// one's does, so an error names a place of the whole input; the two are read side by side.
+    /// `None` when fewer than `n` bytes remain.
+    // The bytes are in the answer also because the origins of a result are declared on a borrow in
+    // it: `Option<Cursor>` alone would be taken to borrow this cursor, not what it reads.
+    pub fn sub(&mut self, n: usize) -> Option<(&{self.bytes} [u8], Cursor)> {
         let b = self.bytes;
         let p = self.at;
         let end = p +% n;
         if p <= end <= b.len() {
             self.at = end;
-            Some(Cursor { bytes: &b[..end], at: p })
+            Some((&b[p..end], Cursor { bytes: &b[..end], at: p }))
         } else {
             None
         }
