@@ -1015,7 +1015,7 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         Answers(v, vs) => {
             answers(cx, s, v, &listed(cx, vs), line);
             if v == NONE { return };
-            if !cx.here.trace.borrows(v) { return moves(cx, s, v, &listed(cx, vs), line) };
+            if !cx.here.trace.borrows(v) { return moves(cx, s, v, &listed(cx, vs), false, line) };
             // An owner handed over ends with the call, and what came out of its region may borrow that.
             for &k in &listed(cx, vs) {
                 let t = cx.here.trace.val(k).0;
@@ -1030,7 +1030,7 @@ fn step(cx: &mut Cx, s: &mut Nodes, at: usize) with Alloc, Panic {
         },
         Inner(v, vs) => {
             if v == NONE { return };
-            if !cx.here.trace.borrows(v) { return moves(cx, s, v, &listed(cx, vs), line) };
+            if !cx.here.trace.borrows(v) { return moves(cx, s, v, &listed(cx, vs), true, line) };
             for &k in &listed(cx, vs) {
                 for &o in &s.of(Node::Val(k)) {
                     if o.own { given(cx, s, v, &within(cx, s, o), line) }
@@ -1256,14 +1256,17 @@ pub fn shows_borrow(cx: &Cx, t: TyId) -> Bool with Panic {
 }
 
 // `v`, the answer of a function that only moves values of its type parameters, holds what those did that it
-// was handed, themselves or in the storage that its operands `vs` lend: what an op answered here may be of a
-// borrow that this code lent it (R-Store clause 19).
-fn moves(cx: &mut Cx, s: &mut Nodes, v: ValId, vs: &Buf<ValId>, line: u32) with Alloc, Panic {
+// was handed, its operands `vs`, or that lie in the storage which those lend, where `lent`: what an op
+// answered here may be of a borrow that this code lent it (R-Store clause 19).
+fn moves(cx: &mut Cx, s: &mut Nodes, v: ValId, vs: &Buf<ValId>, lent: Bool, line: u32) with
+    Alloc,
+    Panic,
+{
     let t = cx.here.trace.val(v).0;
     if !cx.borrows(t) || !cx.types.has_params(t) { return };
     for &k in vs {
         let of = s.of(Node::Val(k));
-        if cx.ty(cx.here.trace.val(k).0) is Ty::Borrow(_, _) {
+        if lent {
             let held: Buf<Origin> = Buf::new();
             for o in &of { if o.own { held.append(&mut s.of(o.node)) } };
             of = held
