@@ -1952,10 +1952,10 @@ fn buf_view_reborrows_a_shared_buffer_only_to_write() {
 fn each_name_position_reaches_its_std_item() {
     let cases = [
         (
-            "use std::io::{LINE_BUFFER};\n\
-             fn small(n: usize) -> usize requires n < LINE_BUFFER { n }\n\
+            "use std::io::{READ_BUFFER};\n\
+             fn small(n: usize) -> usize requires n < READ_BUFFER { n }\n\
              fn main() -> Int { 0 }\n",
-            "LINE_BUFFER__std__io",
+            "READ_BUFFER__std__io",
         ),
         (
             "use std::bytes::{is_ascii_digit};\n\

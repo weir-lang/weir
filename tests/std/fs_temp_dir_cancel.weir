@@ -1,0 +1,39 @@
+// A `std::fs::TempDir` held by a task that is cancelled while it sleeps: its directory is gone, with
+// what was in it, once the scope has ended, though the removal waits for the file system several
+// times in a task that has been cancelled.
+use std::error::{ErrorKind};
+use std::fs::{Dir, Fs};
+use std::sim::{Draws, Network, disk_root, net_world};
+use std::string::{println};
+use std::task::{Scope, Tasks};
+use std::time::{Duration, sleep};
+
+fn hold(dir: &Dir) -> Result<Unit, ErrorKind> with Tasks, Fs, Alloc {alloc: tail} portable {
+    let t = dir.temp_dir()?;
+    t.dir().create_dir_all(b"a/b")?;
+    t.dir().write_all(b"a/b/f", b"1")?;
+    event("made");
+    sleep(Duration::from_secs(3600));
+    event("never");
+    t.close()
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    let left = net_world(0, Draws::Seed(1), Network { fail: 0, short: 0, latency: 0, cut: 0 }, || {
+        let dir = disk_root().expect("the disk");
+        with Scope(open()) {
+            fork(|| {
+                let _ = hold(&dir);
+            });
+            sleep(Duration::from_secs(1));
+            event("cancelled");
+            cancel_scope()
+        };
+        dir.names().expect("names").len()
+    });
+    println(f"{left} left")
+}
+
+//> 0 left
+//> outcome: value ()
+//> trace: made, cancelled
