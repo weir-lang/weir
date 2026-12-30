@@ -1,0 +1,124 @@
+// `std::toml::parse` on every cut and many one-byte changes of a text with each kind of value and
+// table, and on keys and tables nested past the limit: each parse ends, asks its `Alloc` for no
+// more than a constant times the text's length, and what it takes, written out and read again, is
+// the same table.
+use std::buf::{Buf};
+use std::test::{assert, assert_eq};
+use std::toml::{parse, to_string_pretty};
+
+const ROOT: &[u8] = b"a = 1\nb.c = 'x'\n";
+const HEADERS: &[u8] = b"[t]\nf = -2.5e3\n[[u]]\n";
+const NESTED: &[u8] = b"l = [1, {k = true}]\n";
+const STRINGS: &[u8] = b"\"q\" = \"\"\"\nm\\\n n\\u00e9\"\"\"\n";
+
+// Counts the bytes asked for.
+handler Counting(mut n: &mut usize) for Alloc in up with up: Alloc {
+    fn alloc(l) {
+        *self.n +%= l.size;
+        up.alloc(l)
+    }
+    fn free(m) {
+        up.free(m)
+    }
+    fn resize(m, l) {
+        *self.n +%= l.size;
+        up.resize(m, l)
+    }
+}
+
+// Whether `b` is a table, what it cost checked, and that it reads back when `again`.
+fn sound(b: &[u8], again: Bool) -> Bool with Alloc, Panic {
+    let asked = 0usize;
+    let got = with Counting(&mut asked) { parse(b) };
+    assert(asked <= 1000 * b.len() + 6000, "more memory than a constant times the text");
+    match got {
+        Ok(t) => {
+            if again {
+                let s = to_string_pretty(&t);
+                match parse(s.as_bytes()) {
+                    Ok(u) => assert(t == u, "another table read back"),
+                    Err(_) => Panic.panic("a table written that does not read"),
+                }
+            };
+            true
+        },
+        Err(e) => {
+            if let Some(s) = e.span() { assert(s.start <= b.len(), "a fault past the text") };
+            false
+        },
+    }
+}
+
+fn cut(text: &[u8]) with Alloc, Panic {
+    assert(sound(text, true), "the whole");
+    for n in 0..text.len() {
+        sound(&text[..n], false);
+    }
+}
+
+// Every byte of `text` in turn made each of `others`.
+fn changed(text: &[u8], others: &[u8]) with Alloc, Panic {
+    let b = Buf::from_slice(text);
+    for i in 0..text.len() {
+        let was = b[i];
+        for &x in others {
+            b[i] = x;
+            sound(&b[..], false);
+        };
+        b[i] = was
+    }
+}
+
+#[test]
+fn every_cut() with Alloc, Panic {
+    for t in [ROOT, HEADERS, NESTED, STRINGS] { cut(t) }
+}
+
+#[test]
+fn a_byte_changed_in_the_root() with Alloc, Panic {
+    changed(ROOT, b"'[=.\n\xff")
+}
+
+#[test]
+fn a_byte_changed_in_a_header() with Alloc, Panic {
+    changed(HEADERS, b"\"]=.\n")
+}
+
+#[test]
+fn a_byte_changed_in_an_array() with Alloc, Panic {
+    changed(NESTED, b"\"[]{},")
+}
+
+#[test]
+fn a_byte_changed_in_a_string() with Alloc, Panic {
+    changed(STRINGS, b"\"\\\n\x01\xff")
+}
+
+fn repeated(before: &[u8], unit: &[u8], n: usize, after: &[u8]) -> Buf<u8> with Alloc {
+    let b = Buf::from_slice(before);
+    for _ in 0..n { b.extend_from_slice(unit) };
+    b.extend_from_slice(after);
+    b
+}
+
+// Dotted keys and headers make a table a part, as arrays and inline tables do: each is bounded,
+// so no table read is deeper than a stack takes to drop or write.
+#[test]
+fn nesting_is_bounded_however_it_is_made() with Alloc, Panic {
+    assert(sound(&repeated(b"a", b".a", 79, b" = 1")[..], false), "79 dots");
+    for t in &[
+        repeated(b"a", b".a", 90, b" = 1"),
+        repeated(b"[a", b".a", 90, b"]"),
+        repeated(b"a = {a", b".a", 90, b" = 1}"),
+        repeated(b"a = ", b"[", 90, b""),
+        repeated(b"a = ", b"{a = ", 90, b""),
+    ] { assert(!sound(&t[..], false), "nested past the limit") }
+}
+
+#[test]
+fn long_numbers() with Alloc, Panic {
+    assert_eq(sound(&repeated(b"a = 1", b"0", 300, b"")[..], false), false);
+    assert_eq(sound(&repeated(b"a = 0.", b"3", 300, b"")[..], false), true);
+    assert_eq(sound(&repeated(b"a = 1e", b"9", 300, b"")[..], false), false);
+    assert_eq(sound(&repeated(b"a = 1", b"_0", 200, b"")[..], false), false)
+}

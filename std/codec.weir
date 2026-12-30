@@ -31,7 +31,10 @@
 //! many elements may take no bytes, a `Buf<Unit>`'s, which would let eight bytes ask for 2^60 of
 //! them; [`JsonOptions`] bounds the same depth in JSON, whose every element is written. A limit on
 //! the size of one collection or string is the program's own, tested on what was decoded; a limit
-//! on all of them is the input's length, tested before.
+//! on all of them is the input's length, tested before. One time is not bounded so: a `HashMap`
+//! hashes alike on every run, so who writes the input may choose keys that collide, and inserting
+//! `n` of them takes `n²` steps. Input that is not trusted is read into [`Entries`], its keys then
+//! put in a `HashMap::new_randomized`.
 //!
 //! A decode that fails part-way drops what it decoded so far, with the `Alloc` the decode was
 //! given, so a decoded type may own memory (`String`, `Buf`, `Box` fields, tuples and buffers
@@ -529,7 +532,7 @@ fn binary_read<T: Decode + drops {Alloc}>(
 
 /// The value the JSON text `b` holds, read strictly (RFC 8259): an object's keys in any order,
 /// a key the type does not name skipped, a duplicate key read the first time it occurs, a
-/// missing `Option` field `None`; `Err` says where and why, with its line and column. Nesting past
+/// missing `Option` field `None`, a number past its type's range an error, a float's too; `Err` says where and why, with its line and column. Nesting past
 /// 128 levels fails; [`from_json_with`] sets another depth, and refuses duplicate keys if asked. It
 /// indexes `b` into a fresh [`JsonIndex`]: a program reading many documents keeps one and calls
 /// [`from_json_in`].
@@ -2674,6 +2677,18 @@ fn j_int(c: &mut JsonCursor, max: u64) -> Result<i64, Fail> {
     Ok(if t.neg { 0 -% v } else { v })
 }
 
+// The number `t` when it is not too large for an `f32`, from its text.
+fn far_f32(t: &[u8]) -> Option<f32> {
+    let v = parse_f32(t).ok()?;
+    if v - v == 0.0f32 { Some(v) } else { None }
+}
+
+// As `far_f32`, an `f64`.
+fn far_f64(t: &[u8]) -> Option<f64> {
+    let v = parse_f64(t).ok()?;
+    if v - v == 0.0 { Some(v) } else { None }
+}
+
 // The RFC 8259 number at `c.at`, correctly rounded to an `f32` (rounded once, from the digits):
 // from its significand and exponent as read, or past 19 digits from its text.
 fn j_f32(c: &mut JsonCursor) -> Result<f32, Fail> {
@@ -2681,12 +2696,13 @@ fn j_f32(c: &mut JsonCursor) -> Result<f32, Fail> {
     let i = c.at;
     let t = num_at(b, i);
     if t.end == i { return Err(fail(i, "a number")) };
-    let v = if t.nd <= 19 {
+    // An infinity is no number JSON can say, and would be written back as `null`: up to 19 digits
+    // give one only with an exponent past 19.
+    let v = if t.nd <= 19 && t.q <= 19 {
         let v = f32_from_decimal(t.w, t.q);
         if t.neg { -v } else { v }
     } else {
-        let Ok(v) = parse_f32(part(b, i, t.end)) else { return Err(fail(i, "a number")) };
-        v
+        far_f32(part(b, i, t.end)) ?? return Err(fail(i, "a number in range"))
     };
     after(c, t.end);
     Ok(v)
@@ -2697,12 +2713,13 @@ fn j_f64(c: &mut JsonCursor) -> Result<f64, Fail> {
     let i = c.at;
     let t = num_at(b, i);
     if t.end == i { return Err(fail(i, "a number")) };
-    let v = if t.nd <= 19 {
+    // An infinity is no number JSON can say, and would be written back as `null`: up to 19 digits
+    // give one only with an exponent past 288.
+    let v = if t.nd <= 19 && t.q <= 288 {
         let v = f64_from_decimal(t.w, t.q);
         if t.neg { -v } else { v }
     } else {
-        let Ok(v) = parse_f64(part(b, i, t.end)) else { return Err(fail(i, "a number")) };
-        v
+        far_f64(part(b, i, t.end)) ?? return Err(fail(i, "a number in range"))
     };
     after(c, t.end);
     Ok(v)
