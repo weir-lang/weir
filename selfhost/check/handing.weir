@@ -986,7 +986,7 @@ pub fn written(
     };
     for d in of {
         let What::Slot(l) = r.u.web.what(d) else { continue };
-        if !cx.here.trace.peeks_at(b, LocalId(l)) && r.u.holds_mut(cx, d) {
+        if r.u.holds_mut(cx, d) && !only_reads(cx, b, LocalId(l)) {
             first.insert(d);
         }
     };
@@ -994,6 +994,23 @@ pub fn written(
     // And what the clauses of those it enters do.
     for &i in &code_enters(cx, b) { first.union_with(&written_by(cx, r, i)) };
     first
+}
+
+// Whether closure `b` writes nothing through what `l`, which it captured, holds, nor any function that it
+// lends one of those to.
+fn only_reads(cx: &mut Cx, b: usize, l: LocalId) -> Bool with Alloc, Panic {
+    let to = cx.here.trace.lends_only(b, l) ?? return false;
+    for (f, i) in to.into_iter() {
+        let n = usize::from(i);
+        let t = rows(&cx.prog.params, cx.prog.fun(f).params)[i].ty;
+        if feet::is_written(cx, f, n) || feet::is_shown(cx, f, n) || runs_glue(cx, f, n, t) {
+            return false
+        };
+        if cx.prog.fun(f).entry.is_some() { feet::reads(cx, f) };
+        let known = if cx.feet.of(f).is_some() { cx.feet.of(f) } else { cx.feet.published(f) };
+        if known.is_some_and(|ws| ws.iter().any(|w| w.param == i)) { return false }
+    };
+    true
 }
 
 // What holds the handles that closure `b`, which holds `of`, writes past.

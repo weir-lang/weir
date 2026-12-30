@@ -19,6 +19,7 @@ use check::footprint::{Write};
 use check::envelope;
 use check::expr::{bare, line_of};
 use check::frames;
+use check::handing;
 use check::holds;
 use check::path;
 use check::numbers::{DeriveRenumber, Renumber, Same, To, fields};
@@ -1309,17 +1310,21 @@ impl Trace {
 
 // The functions, each with the parameter, that the code whose rows start at `from`, a closure's body, hands an
 // `&mut` that `l` holds, where it writes nothing through that itself: it neither writes a place there nor has
-// or lends one that it may write to anything else (R-Footprint clause 12).
+// or lends one that it may write to anything else (R-Footprint clause 12). So is a borrow of a mutex told
+// whose payload holds one, shared or not: who has that may lock it (clause 11).
 fn hands_only(cx: &mut Cx, from: usize, l: LocalId) -> Option<Buf<(FnId, u32)>> with Alloc, Panic {
     let t = &cx.here.trace;
-    let (shared, lent): (Buf<ValId>, Buf<(ValId, FnId, u32)>) = (Buf::new(), Buf::new());
+    let (shared, lent): (
+        Buf<(ValId, FnId, u32)>,
+        Buf<(ValId, FnId, u32)>,
+    ) = (Buf::new(), Buf::new());
     for r in &t.rows[from..] {
         let Act::Calls(k) = r.act else { continue };
         let Callee::Fn(f) = t.calls[k].what else { continue };
         let ps = rows(&cx.prog.params, cx.prog.fun(f).params);
         for &v in rows(&t.lists, t.calls[k].args), p in ps, i in 0u32.. {
             match cx.ty(p.ty) {
-                Ty::Borrow(Mutability::Shared, _) => shared.push(v),
+                Ty::Borrow(Mutability::Shared, _) => shared.push((v, f, i)),
                 Ty::Borrow(Mutability::Mut, _) => lent.push((v, f, i)),
                 _ => (),
             }
@@ -1329,11 +1334,19 @@ fn hands_only(cx: &mut Cx, from: usize, l: LocalId) -> Option<Buf<(FnId, u32)>> 
     for i in from..cx.here.trace.rows.len() {
         let writes = match cx.here.trace.rows[i].act {
             // What a closure in it captures, its body says.
-            Takes(v, t) => {
-                let mine = t.place.root == l && t.mode is Mutability::Mut && !t.capture;
-                let to = lent.iter().find(|x| x.0 == v);
-                if mine && let Some((_, f, i)) = to { out.push((*f, *i)) };
-                mine && to is None && !shared.contains(&v)
+            Takes(v, t) if t.place.root == l && !t.capture => {
+                let ty = cx.here.trace.val(v).0;
+                let locks = handing::holds_locked(cx, ty);
+                let is_read = shared.iter().any(|x| x.0 == v) && !locks;
+                let to = lent.iter().chain(shared.iter()).find(|x| x.0 == v);
+                if t.mode is Mutability::Shared && !locks || is_read {
+                    false
+                } else if let Some((_, f, i)) = to {
+                    out.push((*f, *i));
+                    false
+                } else {
+                    true
+                }
             },
             Act::Reads(v, p) => p.root == l && cx.has_mut(cx.here.trace.val(v).0),
             Stores(p, _, _) | Writes(p) => p.root == l,
