@@ -241,7 +241,7 @@ impl Checker<'_> {
                 match elems {
                     None => {
                         self.end_loans(ctx, flow, &lp, &keep, cause.clone());
-                        if (self.foot_ty(pointee, p)).is_none_or(|t| self.has_mut_borrow(&t)) {
+                        if self.leads_to_mut(pointee, p) {
                             self.write_behind(ctx, flow, &target, &keep_behind, cause.clone());
                         }
                         // A path of fields covers the element storage held below it, which no
@@ -284,6 +284,13 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether what a value of type `pointee` holds at footprint path `path`, or below it, may be
+    /// an `&mut`. One that holds none has none on any path: most have none, and are asked once.
+    fn leads_to_mut(&self, pointee: &Ty, path: &[Step]) -> bool {
+        self.has_mut_borrow(pointee)
+            && (self.foot_ty(pointee, path)).is_none_or(|t| self.has_mut_borrow(&t))
+    }
+
     /// The type at footprint path `path` below `ty` (`ty_at_path`), a box's dereference being
     /// no step (R-Footprint clause 1).
     fn foot_ty(&self, ty: &Ty, path: &[Step]) -> Option<Ty> {
@@ -302,8 +309,7 @@ impl Checker<'_> {
     pub(in crate::check) fn writes_past(&self, pointee: &Ty, foot: &Footprint) -> bool {
         match foot {
             Footprint::All => self.has_mut_borrow(pointee),
-            Footprint::Paths(ps) => (ps.iter())
-                .any(|p| (self.foot_ty(pointee, p)).is_none_or(|t| self.has_mut_borrow(&t))),
+            Footprint::Paths(ps) => ps.iter().any(|p| self.leads_to_mut(pointee, p)),
         }
     }
 
