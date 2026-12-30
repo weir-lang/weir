@@ -1,0 +1,172 @@
+//! UTF-16 beside UTF-8: the 16-bit units of a text, one for a character below U+10000 and a
+//! surrogate pair for another. JavaScript, Java, Windows and the language server protocol count text
+//! in them. [`encode_utf16`] and [`decode_utf16`] go over text and units one at a time, with no
+//! allocation; [`utf16_len`] and [`utf16_offset`] turn an offset in bytes into one in units and back.
+//!
+//! A column of the language server protocol is the units before a place on its line, so it is
+//! `utf16_len` of the line's text up to there; [`std::text::LineIndex`] finds the line, and counts in
+//! characters.
+//!
+//! ```weir
+//! use std::string::{println};
+//! use std::utf16::{utf16_len, utf16_offset};
+//!
+//! fn main() with Stdout {
+//!     let line = "x = \"😀é\";".as_bytes();
+//!     // `é` is at byte 9 and unit 7.
+//!     println(f"{utf16_len(&line[..9])} {utf16_offset(line, 7)} {utf16_offset(line, 40)}");
+//! }
+//!
+//! //> 7 Some(9) None
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
+//! Text here is any bytes, U+FFFD standing for each maximal part that is not UTF-8, as
+//! [`std::utf8::chars_lossy`] reads them. Units in a file or a packet are read from its bytes in the
+//! order it has them, [`std::wire`]'s `u16`s.
+use iter::{Iterator};
+use string::{String};
+use utf8::{CharsLossy, chars_lossy, seq_at, subpart_at, valid_up_to};
+
+// The units of the character that byte `lead` begins, none for a byte inside one.
+fn units_of(lead: u8) -> usize {
+    if lead & 0xc0 == 0x80 { 0 } else if lead < 0xf0 { 1 } else { 2 }
+}
+
+/// How many UTF-16 units `b` takes (Rust's `encode_utf16().count()`): one for each character, and
+/// one more for each past U+FFFF. O(n), with no decoding.
+pub fn utf16_len(b: &[u8]) -> usize {
+    let n = 0usize;
+    let rest = b;
+    loop {
+        let ok = valid_up_to(rest);
+        for &c in &rest[..ok] { n +%= units_of(c) };
+        if ok == rest.len() { return n };
+        n +%= 1;
+        let next = ok +% subpart_at(rest, ok);
+        if rest.len() < next { return n };
+        rest = &rest[next..]
+    }
+}
+
+/// The byte offset in `b` of the character `units` UTF-16 units from its start, `b.len()` where
+/// `b` takes just so many, and `None` where it takes fewer: whether a column past the end of a
+/// line is an error or the end is the caller's to say (`?? line.len()`). Where `units` falls
+/// between the two of a pair, the offset is that of the character after it; [`utf16_len`] of the
+/// bytes before it is then `units + 1`. O(n).
+pub fn utf16_offset(b: &[u8], units: usize) -> Option<usize> ensures Some(i) => i <= b.len {
+    let (at, n) = (0usize, 0usize);
+    // A character takes a unit at least.
+    for _ in 0..units {
+        if units <= n { break };
+        if b.len() <= at { return None };
+        let w = seq_at(b, at);
+        if w == 0 {
+            n +%= 1;
+            at +%= subpart_at(b, at)
+        } else {
+            n +%= units_of(b[at]);
+            at +%= w
+        }
+    };
+    if at <= b.len() { Some(at) } else { None }
+}
+
+/// The UTF-16 units of a text, from [`encode_utf16`].
+pub struct Utf16Units: copy {
+    chars: CharsLossy,
+    // The second unit of a pair whose first was answered, or 0.
+    low: u16,
+}
+
+/// `b` in UTF-16, a unit at a time, a character past U+FFFF as two (Rust's `str::encode_utf16`):
+/// `encode_utf16(b).collect::<Buf<u16>>()` keeps them.
+pub fn encode_utf16(b: &[u8]) -> Utf16Units {
+    Utf16Units { chars: chars_lossy(b), low: 0 }
+}
+
+impl Iterator for Utf16Units {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<u16> {
+        if self.low != 0 {
+            let low = self.low;
+            self.low = 0;
+            return Some(low)
+        };
+        let c = u32::from(self.chars.next()?);
+        if c < 0x10000 { return Some(c.wrap::<u16>()) };
+        let over = c -% 0x10000;
+        self.low = (0xDC00 | over & 0x3FF).wrap::<u16>();
+        Some((0xD800 | over >> 10).wrap::<u16>())
+    }
+}
+
+/// The characters of UTF-16 units, from [`decode_utf16`].
+pub struct Utf16Chars: copy {
+    units: &[u16],
+}
+
+/// The characters `units` spell, first to last, and `Err` with the unit for a surrogate that has no
+/// other beside it (Rust's `char::decode_utf16`). [`string_from_utf16`] is the whole text or the
+/// place it stops being one; with U+FFFD, or `?`, for what is no character:
+///
+/// ```weir
+/// use std::iter::{FromIterator};
+/// use std::string::{String};
+/// use std::utf16::{decode_utf16};
+///
+/// fn main() with Alloc, Stdout {
+///     let units: [u16; 4] = [0x68, 0xD83D, 0xDE00, 0xD800];
+///     String::from_iter(decode_utf16(&units).map(|c| c.unwrap_or('?'))).println()
+/// }
+///
+/// //> h😀?
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn decode_utf16(units: &[u16]) -> Utf16Chars {
+    Utf16Chars { units }
+}
+
+impl Utf16Chars {
+    /// The units not yet read, so how far it is: `units.len() - chars.rest().len()`.
+    pub fn rest(&self) -> &[u16] {
+        self.units
+    }
+}
+
+impl Iterator for Utf16Chars {
+    type Item = Result<char, u16>;
+
+    fn next(&mut self) -> Option<Result<char, u16>> {
+        match self.units {
+            [high @ 0xD800..=0xDBFF, low @ 0xDC00..=0xDFFF, after @ ..] => {
+                self.units = after;
+                let over = (u32::from(*high) & 0x3FF) << 10 | u32::from(*low) & 0x3FF;
+                Some(char::from_u32(0x10000 +% over).ok_or(*high))
+            },
+            [unit, after @ ..] => {
+                self.units = after;
+                Some(char::from_u32(u32::from(*unit)).ok_or(*unit))
+            },
+            [] => None,
+        }
+    }
+}
+
+/// The text `units` spell, in a new string of region `r`, or `Err` with the index of the first
+/// surrogate that has no other beside it (Rust's `String::from_utf16`).
+pub fn string_from_utf16<r>(units: &[u16]) -> Result<String in r, usize> with Alloc in r {
+    let out: String in r = String::with_capacity(units.len());
+    let chars = decode_utf16(units);
+    loop {
+        let at = units.len() -% chars.rest().len();
+        match chars.next() {
+            Some(Ok(c)) => out.push(c),
+            Some(Err(_)) => return Err(at),
+            None => return Ok(out),
+        }
+    }
+}
