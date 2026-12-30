@@ -11573,6 +11573,8 @@ Each case installs a corpus-local executor (`Exec`, a `Slots` table, `par` worke
 
 **A-spawn-recursion-reads-beside-its-task** ✅ R-Spawn: a function that runs itself beside its task reads the node that task's capability views (value 1)
 
+**R-spawn-recursion-turns-its-capabilities** ❌ R-Spawn: a function that turns its seven capabilities by one at each call enters the first in a task beside its write, and the last views what it writes
+
 **R-spawn-recursion-writes-beside-its-task** ❌ R-Spawn: a function writes the node its task reads, one call deeper
 
 **R-spawn-repointed-struct-field** ❌ R-Spawn: a task installs a handler over the struct's `r` field; `main` re-points the field at `b` after the hand-over, so the handler's write lands on `b`, which a grandchild task reads
