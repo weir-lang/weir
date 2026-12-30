@@ -5,7 +5,7 @@
 // anywhere. What the compiler made is at line 0, which a debugger steps over.
 use std::buf::{Buf};
 use std::id::{IdMap};
-use std::wire::{put_u16_le, put_u32_le, put_u64_le};
+use std::wire::{put_sleb128, put_u16_le, put_u32_le, put_u64_le, put_varint};
 use native::mir::{Mir};
 use place::{Loc, NO_LOC, Places, Sources};
 use machine::object::{Kind, Object, Reloc, Section, Sym};
@@ -40,26 +40,6 @@ const SET_ADDRESS: u8 = 2;
 const BACK: i32 = -5;
 const RANGE: i32 = 14;
 const FIRST: i32 = 13;
-
-pub fn uleb(b: &mut Buf<u8>, n: u64) with Alloc {
-    let n = n;
-    loop {
-        let low = (n & 0x7F).wrap::<u8>();
-        n >>= 7;
-        if n == 0 { return b.push(low) };
-        b.push(low | 0x80)
-    }
-}
-
-pub fn sleb(b: &mut Buf<u8>, n: i64) with Alloc {
-    let n = n;
-    loop {
-        let low = (n & 0x7F).wrap::<u8>();
-        n >>= 7;
-        if n == 0 && low & 0x40 == 0 || n == -1 && low & 0x40 != 0 { return b.push(low) };
-        b.push(low | 0x80)
-    }
-}
 
 fn text(b: &mut Buf<u8>, s: &[u8]) with Alloc {
     b.extend_from_slice(s);
@@ -201,7 +181,7 @@ fn table(o: &mut Object, places: &Places, texts: &Sources, std: &[u8], functions
                     };
                     if n != file {
                         b.push(SET_FILE);
-                        uleb(&mut b, n);
+                        put_varint(&mut b, n);
                         file = n
                     };
                     texts.loc(p)
@@ -210,7 +190,7 @@ fn table(o: &mut Object, places: &Places, texts: &Sources, std: &[u8], functions
             };
             if next.col != loc.col {
                 b.push(SET_COLUMN);
-                uleb(&mut b, u64::from(next.col))
+                put_varint(&mut b, u64::from(next.col))
             };
             moved(
                 &mut b,
@@ -223,7 +203,7 @@ fn table(o: &mut Object, places: &Places, texts: &Sources, std: &[u8], functions
             at = here
         };
         b.push(ADVANCE_PC);
-        uleb(&mut b, u64::from(from + e.size - at));
+        put_varint(&mut b, u64::from(from + e.size - at));
         b.push(0);
         b.push(1);
         b.push(END_SEQUENCE)
@@ -266,13 +246,13 @@ fn moved(b: &mut Buf<u8>, far: usize, lines: i32) with Alloc, Panic {
     let (far, lines) = (far, lines);
     if lines < BACK || BACK + RANGE <= lines {
         b.push(ADVANCE_LINE);
-        sleb(b, i64::from(lines));
+        put_sleb128(b, i64::from(lines));
         lines = 0
     };
     let most = (255 - FIRST - (lines - BACK)) / RANGE;
     if usize::try_from(most).expect("a small number") < far {
         b.push(ADVANCE_PC);
-        uleb(b, u64::from(far));
+        put_varint(b, u64::from(far));
         far = 0
     };
     let far = i32::try_from(far).expect("a small number");
