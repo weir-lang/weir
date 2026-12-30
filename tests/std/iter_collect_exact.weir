@@ -1,0 +1,154 @@
+// `ExactSizeIterator::len` of the adapters that keep a count, against the number of pulls each
+// has left, at every place between the two ends of every small input; and `collect_exact` against
+// `collect`, its storage taken once. Then what a length is not trusted for: one far past the
+// items, one short of them, ranges longer than a `usize` tells; items of no size; and owned items
+// under an allocator that refuses its `k`th request, each destroyed (a leak ends the run).
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::iter::{ExactSizeIterator, Iterator};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+// Pulls all of `it`, its length one less each time, and answers the items.
+fn drained<I: Iterator<Item = Int> + ExactSizeIterator>(it: I, want: usize) -> Buf<Int> with
+    I::E,
+    Alloc,
+    Panic,
+{
+    let out: Buf<Int> = Buf::new();
+    let left = want;
+    assert_eq(it.len(), left);
+    while let Some(x) = it.next() {
+        left -= 1;
+        assert_eq(it.len(), left);
+        out.push(x)
+    };
+    assert_eq(left, 0);
+    out
+}
+
+fn same(got: Buf<Int>, want: &Buf<Int>) with Alloc, Panic {
+    assert_eq(got.capacity(), want.len());
+    assert_eq(got, want.clone())
+}
+
+struct Lying: forget {
+    left: Int,
+    says: usize,
+}
+
+impl Iterator for Lying {
+    type Item = Int;
+
+    fn next(&mut self) -> Option<Int> {
+        if self.left == 0 { return None };
+        self.left -%= 1;
+        Some(self.left)
+    }
+}
+
+impl ExactSizeIterator for Lying {
+    fn len(&self) -> usize {
+        self.says
+    }
+}
+
+#[test]
+fn adapters_of_one_source() with Alloc, Panic {
+    for n in 0..5 {
+        let xs: Buf<Int> = (0..n).iter().collect();
+        let all = xs.len();
+        same((0..n).iter().collect_exact(), &xs);
+        same(xs.iter().copied().collect_exact(), &xs);
+        same(xs.iter().cloned().collect_exact(), &xs);
+        same(xs.iter().copied().inspect(|_| ()).collect_exact(), &xs);
+        assert_eq(drained(xs.iter().map(|x| *x), all), xs.clone());
+        assert_eq(drained(xs.iter().rev().copied(), all), (0..n).iter().rev().collect());
+        assert_eq(drained(xs.iter().cloned().enumerate().map(|p| p.1), all), xs.clone());
+        for k in 0usize..6 {
+            let (few, rest) = (if k < all { k } else { all }, all.saturating_sub(k));
+            let taken: Buf<Int> = Buf::new();
+            let left: Buf<Int> = Buf::new();
+            for &x in &xs, i in 0usize.. { if i < k { taken.push(x) } else { left.push(x) } };
+            assert_eq(drained(xs.iter().copied().take(k), few), taken.clone());
+            assert_eq(drained(xs.iter().copied().skip(k), rest), left.clone());
+            same(xs.iter().copied().take(k).collect_exact(), &taken);
+            same(xs.iter().copied().skip(k).collect_exact(), &left)
+        }
+    }
+}
+
+#[test]
+fn adapters_of_two_sources() with Alloc, Panic {
+    for n in 0..4 {
+        for m in 0..4 {
+            let sum = |p: (Int, Int)| p.0 * 10 + p.1;
+            let both: Buf<Int> = (0..n.min(m)).iter().map(|i| i * 10 + i + 5).collect();
+            let zipped = || (0..n).iter().zip((5..5 + m).iter()).map(|p| p.0 * 10 + p.1);
+            assert_eq(
+                drained((0..n).iter().zip((5..5 + m).iter()).map(sum), both.len()),
+                both.clone(),
+            );
+            same(zipped().collect_exact(), &both);
+            let one: Buf<Int> = (0..n).iter().collect();
+            for x in 5..5 + m { one.push(x) };
+            assert_eq(drained((0..n).iter().chain((5..5 + m).iter()), one.len()), one.clone());
+            same((0..n).iter().chain((5..5 + m).iter()).collect_exact(), &one);
+            // From either end, whichever source an end is in.
+            for front in 0..n + m + 1 {
+                let it = (0..n).iter().chain((5..5 + m).iter());
+                for _ in 0..front { assert(it.next().is_some(), "one from the front") };
+                let left = (n + m - front).wrap::<usize>();
+                assert_eq(it.len(), left);
+                while let Some(_) = it.next_back() {
+                    left -= 1;
+                    assert_eq(it.len(), left)
+                };
+                assert_eq(left, 0)
+            }
+        }
+    }
+}
+
+#[test]
+fn lengths_of_ranges() with Alloc, Panic {
+    assert_eq((Int::MIN..Int::MAX).iter().len(), usize::MAX);
+    assert_eq((3..-3).iter().len(), 0);
+    assert_eq((-3..3).iter().len(), 6);
+    assert_eq((0usize..usize::MAX).iter().len(), usize::MAX);
+    assert_eq((5usize..3).iter().len(), 0);
+    assert_eq((1u32..u32::MAX).iter().len(), 4_294_967_294);
+    let last: Buf<(usize, Int)> = (7..10).iter().enumerate().rev().take(1).collect();
+    assert_eq(last, Buf::from_slice(&[(2, 9)]))
+}
+
+#[test]
+fn a_length_is_not_trusted() with Alloc, Panic {
+    let far: Buf<Int> = Lying { left: 3, says: usize::MAX }.collect_exact();
+    assert(far.capacity() <= 1 << 17, "a mebibyte of eight bytes each");
+    assert_eq(far, Buf::from_slice(&[2, 1, 0]));
+    let short: Buf<Int> = Lying { left: 3, says: 1 }.collect_exact();
+    assert_eq(short, Buf::from_slice(&[2, 1, 0]));
+    let units: Buf<Unit> = Lying { left: 3, says: usize::MAX }.map(|_| ()).collect_exact();
+    assert_eq(units.len(), 3)
+}
+
+#[test]
+fn a_refused_request_destroys_the_items() with Alloc, Panic {
+    let k = 0usize;
+    loop {
+        let made = with FailAfter(k) {
+            let v: Buf<String> = (0..4).iter().map(|i| String::from_fmt(&i)).collect_exact();
+            Some(v.len())
+        };
+        if made == Some(4) { break };
+        k += 1
+    };
+    // The buffer's one, and an item's at least.
+    assert(5 <= k, "each refused in turn")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

@@ -18,12 +18,13 @@ use default::{Default};
 use option::{};
 use string::{Fmt, put_str};
 use map::{HashMap, MapKeys, MapDrain, MapIntoIter};
-use iter::{Iterator};
+use iter::{DoubleEndedIterator, ExactSizeIterator, Iterator};
 use rand::{Random};
 use tuple::{};
 
 /// A hash set of unique keys that iterates in the order they were inserted, until a
-/// [`HashSet::remove`], which moves the last key into the hole: `if !v.contains(&x) { v.push(x) }`
+/// [`HashSet::remove`], which moves the last key into the hole ([`HashSet::shift_remove`] keeps the
+/// order): `if !v.contains(&x) { v.push(x) }`
 /// on a `Buf` is `s.insert(x)`, with no scan. Over [`std::map::HashMap`]'s table: lookup, insert
 /// and remove are expected O(1) (insert amortised). Where each key wants a number that stays its
 /// own, use a [`std::id::Interner`]. Keys are hashed as the map's are: fixed secrets for
@@ -44,7 +45,8 @@ impl<K> HashSet<K> {
         self.map.is_empty()
     }
 
-    /// How many keys the set holds before inserting a new key grows its table.
+    /// How many keys the set holds before inserting a new key allocates, as
+    /// [`std::map::HashMap::capacity`].
     pub fn capacity(&self) -> usize {
         self.map.capacity()
     }
@@ -55,7 +57,7 @@ impl<K> HashSet<K> {
     }
 
     /// An iterator over the keys as `&K`, in insertion order until a `remove`, for any `K`
-    /// (`.copied()` for copies of `copy` keys). It and its items borrow the set.
+    /// (`.copied()` for copies of `copy` keys); `rev()` starts at the last inserted. It and its items borrow the set.
     pub fn iter(&self) -> SetIter<K> {
         SetIter { keys: self.map.keys() }
     }
@@ -71,6 +73,20 @@ impl<K> Iterator for SetIter<K> {
 
     fn next(&mut self) -> Option<&K> {
         self.keys.next()
+    }
+}
+
+impl<K> DoubleEndedIterator for SetIter<K> {
+    type Item = &K;
+
+    fn next_back(&mut self) -> Option<&K> {
+        self.keys.next_back()
+    }
+}
+
+impl<K> ExactSizeIterator for SetIter<K> {
+    fn len(&self) -> usize {
+        self.keys.len()
     }
 }
 
@@ -250,6 +266,23 @@ impl<K: Hash + Eq> Iterator for SymmetricDifference<K> {
 }
 
 impl<K: Hash + Eq + drops {Free}, r> HashSet<K> in r {
+    /// [`HashSet::insert`] where no allocation may happen: `k` comes back as the `Err` when it is
+    /// new and `len()` is [`HashSet::capacity`], so a set of what was seen takes no more memory
+    /// than it was given. A key the set holds stays, and `k` is destroyed, hence `with Free`.
+    /// Expected O(1).
+    pub fn insert_within_capacity(&mut self, k: K) -> Result<Bool, K> with Free in r {
+        match self.map.insert_within_capacity(k, ()) {
+            Ok(old) => Ok(old.is_none()),
+            Err((k, _u)) => Err(k),
+        }
+    }
+
+    /// [`HashSet::remove`] with the order of the others kept: the keys after the removed one each
+    /// move down a place, so it is O(n) where `remove` is O(1).
+    pub fn shift_remove(&mut self, k: &K) -> Bool with Free in r {
+        self.map.shift_remove(k).is_some()
+    }
+
     /// Removes the key equal to `k` and answers whether there was one. The stored key is
     /// destroyed, hence `with Free`. The last key moves into the removed one's place.
     pub fn remove(&mut self, k: &K) -> Bool with Free in r {
@@ -334,6 +367,21 @@ impl<K> Iterator for SetIntoIter<K> {
     }
 }
 
+impl<K> DoubleEndedIterator for SetIntoIter<K> {
+    type Item = K;
+
+    fn next_back(&mut self) -> Option<K> with Free {
+        let (k, _u) = self.it.next_back()?;
+        Some(k)
+    }
+}
+
+impl<K> ExactSizeIterator for SetIntoIter<K> {
+    fn len(&self) -> usize {
+        self.it.len()
+    }
+}
+
 impl<K: Hash + Eq + drops {Alloc}, r> HashSet<K> in r {
     /// An empty set whose hasher has fixed secrets, as [`std::map::HashMap::new`]'s: the same
     /// layout on every run. It allocates nothing until the first [`HashSet::insert`].
@@ -352,12 +400,13 @@ impl<K: Hash + Eq + drops {Alloc}, r> HashSet<K> in r {
         HashSet { map: HashMap::new_randomized() }
     }
 
-    /// A set that holds `n` keys without growing.
+    /// An empty set whose [`HashSet::capacity`] is at least `n`: its first `n` keys go in with no
+    /// allocation. For one with a seed, [`HashSet::reserve`] after [`HashSet::new_randomized`].
     pub fn with_capacity(n: usize) -> HashSet<K> in r with Alloc in r {
         HashSet { map: HashMap::with_capacity(n) }
     }
 
-    /// Grows the table so that `additional` more keys go in without growing it again.
+    /// Makes room for `additional` more keys, which then go in with no allocation.
     pub fn reserve(&mut self, additional: usize) with Alloc in r {
         self.map.reserve(additional)
     }

@@ -1,0 +1,236 @@
+// The float methods that work on bits. `total_cmp` of every pair of 40 boundary patterns and of
+// random ones against IEEE 754's `totalOrder` as its text has it (sign, then value, then a NaN's
+// payload), and a sort by it. `next_up` and `next_down` against the gap around a value: nothing
+// lies between, and the midpoint rounds to one of the two. `round_ties_even` against `floor` and
+// the parity of the integer below. `div_euclid` with `rem_euclid`, against integers small enough
+// to be exact.
+use std::buf::{Buf};
+use std::cmp::{Order};
+use std::rand::{splitmix64};
+use std::string::{println};
+use std::test::{assert, assert_eq, assert_near};
+
+const EDGES: [u64; 20] = [
+    0,
+    1,
+    2,
+    0x000f_ffff_ffff_ffff,
+    0x0010_0000_0000_0000,
+    0x0010_0000_0000_0001,
+    0x3cb0_0000_0000_0000,
+    0x3fdf_ffff_ffff_ffff,
+    0x3fe0_0000_0000_0000,
+    0x3ff0_0000_0000_0000,
+    0x3ff8_0000_0000_0000,
+    0x4004_0000_0000_0000,
+    0x432f_ffff_ffff_ffff,
+    0x4330_0000_0000_0000,
+    0x4330_0000_0000_0001,
+    0x7fef_ffff_ffff_ffff,
+    0x7ff0_0000_0000_0000,
+    0x7ff0_0000_0000_0001,
+    0x7ff8_0000_0000_0000,
+    0x7fff_ffff_ffff_ffff,
+];
+
+const SIGN: u64 = 1 << 63;
+
+// `f64` has no `Eq`: these are of equal bits.
+fn same(a: f64, b: f64) with Panic {
+    if a.to_bits() != b.to_bits() {
+        assert_near(a, b, 0.0);
+        assert(false, "equal but for the sign")
+    }
+}
+
+// `totalOrder` by cases.
+fn total(a: f64, b: f64) -> Order {
+    let (na, nb) = (a.to_bits() >> 63 == 1, b.to_bits() >> 63 == 1);
+    if na != nb { return if na { Less } else { Greater } };
+    let up = if a.is_nan() || b.is_nan() {
+        if a.is_nan() && b.is_nan() {
+            let (p, q) = (a.to_bits(), b.to_bits());
+            if p < q { Less } else if p == q { Equal } else { Greater }
+        } else if a.is_nan() {
+            Greater
+        } else {
+            Less
+        }
+    } else if a == b {
+        return Equal
+    } else {
+        return if a < b { Less } else { Greater }
+    };
+    if na { up.reverse() } else { up }
+}
+
+fn total32(a: f32, b: f32) -> Order {
+    // Exact, and it keeps the sign; a NaN's payload is not compared here.
+    total(f64::from(a), f64::from(b))
+}
+
+#[test]
+fn total_order() with Alloc, Panic {
+    let v: Buf<f64> = Buf::new();
+    for &b in &EDGES {
+        v.push(f64::from_bits(b));
+        v.push(f64::from_bits(b | SIGN))
+    };
+    for a in &v { for b in &v { assert_eq(a.total_cmp(b), total(*a, *b)) } };
+    let s = 1u64;
+    for _ in 0..2000 {
+        let (a, b) = (f64::from_bits(splitmix64(&mut s)), f64::from_bits(splitmix64(&mut s)));
+        assert_eq(a.total_cmp(&b), total(a, b));
+        let c = f64::from_bits(a.to_bits() ^ (1 << (b.to_bits() & 63)));
+        assert_eq(a.total_cmp(&c), total(a, c))
+    }
+}
+
+#[test]
+fn total_order_32() with Alloc, Panic {
+    let s = 2u64;
+    let edges: [u32; 8] = [
+        0,
+        1,
+        0x7f_ffff,
+        0x80_0000,
+        0x3f80_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0x7fc0_0000,
+    ];
+    let v: Buf<f32> = Buf::new();
+    for &b in &edges {
+        v.push(f32::from_bits(b));
+        v.push(f32::from_bits(b | 0x8000_0000))
+    };
+    for _ in 0..24 {
+        let x = f32::from_bits(splitmix64(&mut s).wrap::<u32>());
+        if !x.is_nan() { v.push(x) }
+    };
+    for a in &v { for b in &v { assert_eq(a.total_cmp(b), total32(*a, *b)) } }
+}
+
+#[test]
+fn sorts() with Alloc, Panic {
+    let s = 3u64;
+    let v: Buf<f64> = Buf::new();
+    for i in 0..200usize {
+        let b = splitmix64(&mut s);
+        v.push(f64::from_bits(if i % 3 == 0 { EDGES[i % 20] ^ (b & SIGN) } else { b }))
+    };
+    v.sort_by(|a, b| a.total_cmp(b).is_lt());
+    assert(v.is_sorted_by(|a, b| total(*a, *b).is_le()), "sorted")
+}
+
+// `y` is the least value above `x`, both finite.
+fn above(x: f64, y: f64) with Panic, Free {
+    assert(x < y, "it is above");
+    // What lies halfway rounds to one or the other, so there is no value between.
+    let m = x * 0.5 + y * 0.5;
+    if x.abs() > 1.0e-300 { assert(m == x || m == y, "nothing is between") };
+    assert_eq(y.next_down().to_bits(), if y == 0.0 { SIGN | 1 } else { x.to_bits() })
+}
+
+#[test]
+fn neighbours() with Alloc, Panic {
+    let (inf, least) = (f64::INFINITY, f64::from_bits(1));
+    same(0.0.next_up(), least);
+    same((-0.0).next_up(), least);
+    same(0.0.next_down(), -least);
+    assert_eq((-least).next_up().to_bits(), SIGN);
+    assert_eq(least.next_down().to_bits(), 0);
+    same(f64::MAX.next_up(), inf);
+    same(inf.next_up(), inf);
+    same(inf.next_down(), f64::MAX);
+    same((-inf).next_up(), f64::MIN);
+    same((-inf).next_down(), -inf);
+    same(1.0.next_up() - 1.0, f64::EPSILON);
+    same(1.0 - 1.0.next_down(), f64::EPSILON / 2.0);
+    assert_eq(f64::MIN_POSITIVE.next_down().to_bits(), 0x000f_ffff_ffff_ffff);
+    assert(f64::NAN.next_up().is_nan() && f64::NAN.next_down().is_nan(), "a NaN stays one");
+    same(f64::from(1.0f32.next_up() - 1.0f32), f64::from(f32::EPSILON));
+    same(f64::from(f32::INFINITY.next_down()), f64::from(f32::MAX));
+    assert_eq((-0.0f32).next_down().to_bits(), 0x8000_0001);
+    let s = 4u64;
+    for _ in 0..2000 {
+        let x = f64::from_bits(splitmix64(&mut s));
+        if x.is_finite() && x.next_up().is_finite() && x != 0.0 { above(x, x.next_up()) }
+    }
+}
+
+// `x` rounded by its definition; its magnitude is below 2^52.
+fn even(x: f64) -> f64 {
+    let lo = x.floor();
+    let d = x - lo;
+    let odd = lo.sat::<Int>() & 1 == 1;
+    let r = if d > 0.5 || d == 0.5 && odd { lo + 1.0 } else { lo };
+    r.copysign(x)
+}
+
+#[test]
+fn rounds_ties_to_even() with Alloc, Panic {
+    for i in -40..41 {
+        let x = i.nearest::<f64>() / 8.0;
+        assert_eq(x.round_ties_even().to_bits(), even(x).to_bits());
+        let y = x.nearest::<f32>();
+        assert_eq(f64::from(y.round_ties_even()).to_bits(), even(x).to_bits())
+    };
+    assert_eq((-0.0).round_ties_even().to_bits(), SIGN);
+    assert_eq((-0.25).round_ties_even().to_bits(), SIGN);
+    for &b in &EDGES {
+        for x in [f64::from_bits(b), f64::from_bits(b | SIGN)] {
+            if x.abs() < 4503599627370496.0 {
+                assert_eq(x.round_ties_even().to_bits(), even(x).to_bits())
+            } else {
+                assert_eq(x.round_ties_even().to_bits(), x.to_bits())
+            }
+        }
+    };
+    let s = 5u64;
+    for _ in 0..2000 {
+        let r = splitmix64(&mut s);
+        // Halves, quarters and full fractions below 2^52.
+        let x = (r >> 12).nearest::<f64>() / (1u64 << (r & 63)).nearest::<f64>();
+        same(x.round_ties_even(), even(x));
+        same((-x).round_ties_even(), even(-x))
+    }
+}
+
+#[test]
+fn divides_by_euclid() with Panic {
+    for a in -30..31 {
+        for b in -8..9 {
+            if b == 0 { continue };
+            let (x, y) = (a.nearest::<f64>() / 4.0, b.nearest::<f64>() / 4.0);
+            assert(x.div_euclid(y) == a.div_euclid(b).nearest::<f64>(), "a quotient");
+            assert(x.rem_euclid(y) == a.rem_euclid(b).nearest::<f64>() / 4.0, "a remainder");
+            let (x, y) = (x.nearest::<f32>(), y.nearest::<f32>());
+            assert(
+                f64::from(x.div_euclid(y)) == a.div_euclid(b).nearest::<f64>(),
+                "an `f32` quotient",
+            )
+        }
+    };
+    same(1.0.div_euclid(0.0), f64::INFINITY);
+    assert(0.0.div_euclid(0.0).is_nan(), "no quotient")
+}
+
+#[test]
+fn signs() with Panic {
+    assert((-0.0).is_sign_negative() && !0.0.is_sign_negative(), "a zero's");
+    assert((-f64::NAN).is_sign_negative() != f64::NAN.is_sign_negative(), "a NaN's");
+    assert((-1.5f32).is_sign_negative() && !1.5f32.is_sign_negative(), "an `f32`'s")
+}
+
+fn main() with Alloc, Stdout {
+    let v: Buf<f64> = Buf::from_slice(&[2.5, f64::NAN, -1.0, 0.0, f64::NEG_INFINITY, -0.0]);
+    v.sort_by(|a, b| a.total_cmp(b).is_lt());
+    println(f"{v:?}");
+    println(f"{2.5.round_ties_even()} {3.5.round_ties_even()} {2.5.round()}")
+}
+
+//> [-inf, -1.0, -0.0, 0.0, 2.5, NaN]
+//> 2.0 4.0 3.0
+//> outcome: value ()
+//> trace:

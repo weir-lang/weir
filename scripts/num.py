@@ -38,22 +38,26 @@ TYPES = [
 HEADER = """\
 //! The integer types' methods beyond the built-in ones: powers (`pow`, `checked_pow`,
 //! `saturating_pow`, `wrapping_pow`), Euclidean division (`div_euclid`, `rem_euclid` and their
-//! `checked_` forms), rounding up (`div_ceil`, `next_multiple_of`), signs (`abs`, `checked_abs`, `unsigned_abs`, `abs_diff`, `signum`,
-//! `checked_neg`), order (`min`, `max`, `clamp`), powers of two, integer roots and logarithms
-//! (`isqrt`, `ilog2`, `ilog10`), bit counts (`leading_ones`, `trailing_ones`, `reverse_bits`) and
-//! `midpoint`, for `u8` … `u64`, `usize`, `i8` … `i64`, `isize` and `Int`. These types are core
-//! scalars; their inherent methods are this module's, which a program loads when it names one,
-//! so `x.pow(3)` needs no `use` (decision 8700). The names, results and panics are Rust's: a
-//! `checked_` form answers `None` where Rust's does and performs nothing; a trapping form
-//! (`pow`, `div_euclid`, `rem_euclid`, `abs`, `next_power_of_two`) traps through the operator
-//! that overflows, as `*`, `/`, `%`, `+` and `-` do (`halt "integer overflow"`, `"division by
-//! zero"`), and `clamp`, `isqrt` and `ilog` of a value outside their domain panic with Rust's
-//! message, so each has `Panic` in its row. `leading_ones` and `trailing_ones` answer the
-//! receiver's type, as the built-in `leading_zeros` does (Rust answers a `u32`); `ilog2`,
-//! `ilog10` and `pow`'s exponent are `u32`, as Rust's. A result a caller indexes or divides
-//! by states its bound with `ensures`: `rem_euclid` of an unsigned value is below its modulus,
-//! `isqrt` is at most its argument, `ilog2` is below the type's width. Every method is `pub
-//! const fn`, as Rust's are, so another package's `const` may call it (R-Comptime clause 8).
+//! `checked_` forms), multiples (`is_multiple_of`, `div_ceil`, `next_multiple_of`) and, for a power
+//! of two without a division, `align_up` and `align_down`, signs (`abs`, `checked_abs`,
+//! `unsigned_abs`, `abs_diff`, `signum`, `checked_neg`), order (`min`, `max`, `clamp`), powers of
+//! two, integer roots and logarithms (`isqrt`, `ilog2`, `ilog10`), bits (`bit_width`,
+//! `leading_ones`, `trailing_ones`, `reverse_bits`), shifts by any amount (`unbounded_shl`,
+//! `unbounded_shr`), sums of several words (`overflowing_add`, `carrying_add`, `overflowing_sub`,
+//! `borrowing_sub`), bytes (`to_le_bytes`, `to_be_bytes`) and `midpoint`, for `u8` … `u64`,
+//! `usize`, `i8` … `i64`, `isize` and `Int`. These types are core scalars; their inherent methods
+//! are this module's, which a program loads when it names one, so `x.pow(3)` needs no `use`
+//! (decision 8700). The names, results and panics are Rust's: a `checked_` form answers `None`
+//! where Rust's does and performs nothing; a trapping form (`pow`, `div_euclid`, `rem_euclid`,
+//! `abs`, `next_power_of_two`) traps through the operator that overflows, as `*`, `/`, `%`, `+` and
+//! `-` do (`halt "integer overflow"`, `"division by zero"`), and `clamp`, `isqrt` and `ilog` of a
+//! value outside their domain panic with Rust's message, so each has `Panic` in its row. A count of
+//! bits, `leading_ones`, `trailing_ones`, `bit_width` and the amount of a shift, is of the
+//! receiver's type, as the built-in `leading_zeros`'s is (a `u32` in Rust); `ilog2`, `ilog10` and
+//! `pow`'s exponent are `u32`, as Rust's. A result a caller indexes or divides by states its bound
+//! with `ensures`: `rem_euclid` of an unsigned value is below its modulus, `isqrt` is at most its
+//! argument, `ilog2` is below the type's width. Every method is `pub const fn`, as Rust's are, so
+//! another package's `const` may call it (R-Comptime clause 8).
 //!
 //! The built-in methods (`count_ones`, `leading_zeros`, `trailing_zeros`, `swap_bytes`,
 //! `rotate_left`, `rotate_right`, `mul_high`, `carryless_mul`, the `checked_` and `saturating_`
@@ -160,6 +164,7 @@ def methods(t, signed, bits, u):
 
     width = f"{bits}" if bits else "the target's pointer width"
     is_int = t == "Int"
+    width_of = f"{bits if bits else 64}"
     # The bit-level built-ins (`leading_zeros`, `count_ones`, …) take the fixed-width types.
     bit_ty = "i64" if is_int else t
     as_bits = "i64::from(self)" if is_int else "self"
@@ -302,6 +307,80 @@ def methods(t, signed, bits, u):
             """        let r = self.checked_rem(rhs)?;
         if r == 0 { Some(self) } else { self.checked_add(rhs -% r) }""",
         )
+
+    m(
+        "Whether `self` is a multiple of `rhs`: `self % rhs == 0`, but of 0 only 0 is a multiple, so\n"
+        "nothing traps. O(1).",
+        f"is_multiple_of(self, rhs: {t}) -> Bool",
+        ("        if rhs == 0 { return self == 0 };\n"
+         # `MIN % -1` traps, and every value is a multiple of -1.
+         + ("        if rhs == -1 { return true };\n" if signed else "")
+         + "        self % rhs == 0"),
+    )
+    if not signed:
+        m(
+            "The least multiple of `align`, a power of two, at least `self`: `next_multiple_of` with no\n"
+            "division. Panics when `align` is no power of two; traps when the multiple is past `MAX`, as\n"
+            "`+` does. O(1).",
+            f"align_up(self, align: {t}) -> {t} {panic}",
+            """        let m = align -% 1;
+        if align == 0 || align & m != 0 { Panic.panic("the alignment is no power of two") };
+        (self + m) & !m""",
+        )
+        m(
+            "`align_up`, or `None` when `align` is no power of two and when the multiple is past\n"
+            "`MAX`. O(1).",
+            f"checked_align_up(self, align: {t}) -> Option<{t}>",
+            """        let m = align.checked_sub(1)?;
+        if align & m != 0 { return None };
+        Some(self.checked_add(m)? & !m)""",
+        )
+        m(
+            "The greatest multiple of `align`, a power of two, at most `self`. Panics when `align` is no\n"
+            "power of two. O(1).",
+            f"align_down(self, align: {t}) -> {t} {panic}",
+            """        let m = align -% 1;
+        if align == 0 || align & m != 0 { Panic.panic("the alignment is no power of two") };
+        self & !m""",
+        )
+        m(
+            "`self + rhs` modulo 2 to the width, and whether it overflowed. The sum of numbers of two\n"
+            "words starts with it; `carrying_add` goes on. O(1).",
+            f"overflowing_add(self, rhs: {t}) -> ({t}, Bool)",
+            """        let sum = self +% rhs;
+        (sum, sum < rhs)""",
+        )
+        m(
+            "`self - rhs` modulo 2 to the width, and whether it overflowed, `self` being less. O(1).",
+            f"overflowing_sub(self, rhs: {t}) -> ({t}, Bool)",
+            "        (self -% rhs, self < rhs)",
+        )
+        m(
+            "`self + rhs`, plus 1 where `carry`, modulo 2 to the width, and the carry out: one word of a\n"
+            "longer sum, from the lowest up. O(1).",
+            f"carrying_add(self, rhs: {t}, carry: Bool) -> ({t}, Bool)",
+            f"""        let (a, over) = self.overflowing_add(rhs);
+        let (b, more) = a.overflowing_add(if carry {{ 1 }} else {{ 0 }});
+        (b, over || more)""",
+        )
+        m(
+            "`self - rhs`, less 1 where `borrow`, modulo 2 to the width, and the borrow out: one word of\n"
+            "a longer difference, from the lowest up. O(1).",
+            f"borrowing_sub(self, rhs: {t}, borrow: Bool) -> ({t}, Bool)",
+            f"""        let (a, over) = self.overflowing_sub(rhs);
+        let (b, more) = a.overflowing_sub(if borrow {{ 1 }} else {{ 0 }});
+        (b, over || more)""",
+        )
+        if bits and bits > 8:
+            for end, what, op in (("le", "least", "store_le"), ("be", "most", "store_be")):
+                m(
+                    f"Its {bits // 8} bytes, the {what} significant first. `load_{end}::<{t}>(&b, 0)` reads them\n"
+                    f"back, and `{op}(b, at, x)` writes them into a view. O(1).",
+                    f"to_{end}_bytes(self) -> [u8; {bits // 8}]",
+                    f"""        let b = [0u8; {bits // 8}];
+        {op}(&mut b, 0, self);
+        b""",
+                )
 
     if signed:
         m(
@@ -472,6 +551,49 @@ def methods(t, signed, bits, u):
         f"""        if {positive} {{ return None }};
         Some(ilog10_64({wide}))""",
     )
+
+    # A pointer's width is not a number the checker has: these go through 64 bits, whose shift past
+    # a narrower type's width leaves nothing in it either.
+    shl, shr = "self << n", "self >> n"
+    width_lz = f"{width_of} -% self.leading_zeros()"
+    if bits is None:
+        wide_t = "i64" if signed else "u64"
+        shl = f"({wide_t}::from(self) << {wide_t}::from(n)).wrap::<{t}>()"
+        shr = f"({wide_t}::from(self) >> {wide_t}::from(n)).wrap::<{t}>()"
+        width_lz = "(64 -% u64::from(self).leading_zeros()).wrap::<usize>()"
+    m(
+        "`self << n`, and 0 for an `n` outside `0..BITS`, where `<<` traps"
+        + (" (a negative one too)" if signed else "")
+        + ". O(1).",
+        f"unbounded_shl(self, n: {t}) -> {t}",
+        f"        if {'0 <= n < ' if signed else 'n < '}{width_of} {{ {shl} }} else {{ 0 }}",
+    )
+    if bits is None and signed:
+        # `weir fmt`'s layout of a line past 100 columns.
+        right = f"""        if 0 <= n < {width_of} {{
+            {shr}
+        }} else if self < 0 {{
+            -1
+        }} else {{
+            0
+        }}"""
+    elif signed:
+        right = f"        if 0 <= n < {width_of} {{ {shr} }} else if self < 0 {{ -1 }} else {{ 0 }}"
+    else:
+        right = f"        if n < {width_of} {{ {shr} }} else {{ 0 }}"
+    m(
+        "`self >> n`, and for an `n` outside `0..BITS`, where `>>` traps, "
+        + ("what is left when\nevery bit has gone: 0, or -1 of a negative `self`. O(1)." if signed else "0. O(1)."),
+        f"unbounded_shr(self, n: {t}) -> {t}",
+        right,
+    )
+    if not signed:
+        m(
+            "The count of bits that hold `self`, with no leading zero: 0 for 0, else `ilog2` and 1. O(1).",
+            f"bit_width(self) -> {t} ensures result <= {width_of}",
+            f"""        let n = {width_lz};
+        if n <= {width_of} {{ n }} else {{ {width_of} }}""",
+        )
 
     if not is_int:
         m(

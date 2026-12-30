@@ -1,0 +1,168 @@
+// What `HashMap::capacity` promises: while `len()` is below it no new key allocates, after `new`,
+// `with_capacity`, `reserve`, growth, removals and `shrink_to_fit`. `insert_within_capacity` of the
+// map and the set takes keys up to it and gives back what it has no room for. Each method that
+// allocates, refused at each of its allocations (`FailAfter`), leaves the entries and their order.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String, joined, println};
+use std::test::{assert, assert_eq};
+
+fn key(i: usize) -> String with Alloc {
+    String::from_fmt(f"key {i}")
+}
+
+fn filled(n: usize) -> HashMap<String, Buf<usize>> with Alloc {
+    let m: HashMap<String, Buf<usize>> = HashMap::new();
+    for i in 0..n {
+        let _ = m.insert(key(i), Buf::from_slice(&[i]));
+    };
+    m
+}
+
+// The map holds the keys `0..n` in order, each found, with its value.
+fn holds(m: &HashMap<String, Buf<usize>>, n: usize) with Alloc, Panic {
+    assert_eq(m.len(), n);
+    for (k, v) in m.iter(), i in 0.. {
+        assert(k == &key(i), "a key out of order");
+        assert(v == &Buf::from_slice(&[i]), "another value");
+        assert(m.get(k).is_some(), "a held key is found")
+    }
+}
+
+// New keys, from `from` on, go in with no allocation until `len()` is the capacity, and the next one needs one.
+fn fills(m: &mut HashMap<u64, u64>, from: u64) -> usize with Alloc, Panic {
+    let cap = m.capacity();
+    let left = cap - m.len();
+    let all = with FailAfter(0) {
+        for i in 0..left {
+            let _ = m.insert(from +% i.wrap::<u64>(), 0);
+        };
+        Some(())
+    };
+    assert(all.is_some(), "an insertion below the capacity allocated");
+    assert_eq(m.len(), cap);
+    let fresh = from +% 999;
+    assert_eq(m.insert_within_capacity(fresh, 1), Err((fresh, 1)));
+    let one = with FailAfter(0) {
+        let _ = m.insert(fresh, 1);
+        Some(())
+    };
+    assert(one.is_none(), "an insertion at the capacity did not allocate");
+    assert_eq(m.len(), cap);
+    assert(m.get(&fresh).is_none(), "a refused key is in the map");
+    cap
+}
+
+#[test]
+fn capacity_is_what_goes_in() with Alloc, Panic {
+    let m: HashMap<u64, u64> = HashMap::new();
+    assert_eq(fills(&mut m, 1000), 0);
+    for n in [0, 1, 11, 12, 13, 24, 25, 100] {
+        let m: HashMap<u64, u64> = HashMap::with_capacity(n);
+        assert(fills(&mut m, 2000) >= n, "with_capacity holds less than asked")
+    };
+    let m: HashMap<u64, u64> = HashMap::with_seed(9);
+    m.reserve(50);
+    assert(fills(&mut m, 3000) >= 50, "reserve after with_seed holds less than asked");
+    let _ = m.insert(1, 1);
+    let was = m.len();
+    m.reserve(30);
+    assert(m.capacity() >= was + 30, "reserve of more holds less than asked");
+    fills(&mut m, 4000);
+    m.shrink_to_fit();
+    assert_eq(m.capacity(), m.len());
+    fills(&mut m, 5000);
+    for i in 0..20u64 {
+        let _ = m.remove(&(1000000 +% i));
+    };
+    assert(fills(&mut m, 6000) > 0, "a removal gives no room");
+    m.clear();
+    assert(fills(&mut m, 7000) > 0, "clear gives no room")
+}
+
+#[test]
+fn values_of_no_size() with Alloc, Panic {
+    let m: HashMap<Unit, Unit> = HashMap::with_capacity(1);
+    assert_eq(m.insert_within_capacity((), ()), Ok(None));
+    assert_eq(m.insert_within_capacity((), ()), Ok(Some(())));
+    assert_eq(m.shift_remove(&()), Some(()));
+    assert_eq(m.into_iter().len(), 0)
+}
+
+#[test]
+fn a_set_within_its_room() with Alloc, Panic {
+    let s: HashSet<String> = HashSet::with_capacity(3);
+    for i in 0..3 { assert_eq(s.insert_within_capacity(key(i)), Ok(true)) };
+    assert_eq(s.insert_within_capacity(key(1)), Ok(false));
+    assert_eq(s.insert_within_capacity(key(7)), Err(key(7)));
+    assert(s.shift_remove(&key(0)), "a held key is removed");
+    assert(!s.shift_remove(&key(0)), "a removed key is gone");
+    assert_eq(s.insert_within_capacity(key(7)), Ok(true));
+    let back: Buf<String> = s.iter().rev().cloned().collect();
+    assert_eq(String::from_fmt(&joined(&back, " ")), String::from_str("key 7 key 2 key 1"));
+    assert_eq(s.iter().len(), 3);
+    let it = s.into_iter();
+    assert_eq(it.next_back(), Some(key(7)));
+    assert_eq(it.len(), 2);
+    assert_eq(it.next(), Some(key(1)))
+}
+
+// One call of method `which` with key 90, which the map lacks.
+fn grow(m: &mut HashMap<String, Buf<usize>>, which: Int) with Alloc {
+    match which {
+        0 => {
+            let _ = m.insert(key(90), Buf::new());
+        },
+        1 => {
+            let _ = m.try_insert(key(90), Buf::new());
+        },
+        2 => {
+            let _ = m.get_or_insert(key(90), Buf::new());
+        },
+        3 => {
+            let _ = m.get_or_insert_with(key(90), || Buf::from_slice(&[1]));
+        },
+        4 => {
+            let _ = m.get_or_insert_view(b"key 90", |_| (key(90), Buf::from_slice(&[1])));
+        },
+        5 => m.reserve(40),
+        _ => m.shrink_to_fit(),
+    }
+}
+
+// The refusals each method met before it went through, over maps at their capacity and below it.
+fn main() with Alloc, Panic, Stdout {
+    for which in 0..7 {
+        let refused = 0;
+        for n in [0, 1, 12, 13, 24] {
+            for k in 0..20 {
+                let m = filled(n);
+                if which == 6 { m.reserve(100) };
+                let done = with FailAfter(k) {
+                    grow(&mut m, which);
+                    Some(())
+                };
+                if done.is_some() { break };
+                refused += 1;
+                holds(&m, n);
+                assert(m.capacity() >= n, "a refused growth lost room");
+                // It serves on: the same call goes through.
+                grow(&mut m, which);
+                assert_eq(m.len(), if which < 5 { n + 1 } else { n })
+            }
+        };
+        println(f"{which}: {refused}")
+    }
+}
+
+//> 0: 24
+//> 1: 24
+//> 2: 24
+//> 3: 24
+//> 4: 24
+//> 5: 15
+//> 6: 10
+//> outcome: value ()
+//> trace:

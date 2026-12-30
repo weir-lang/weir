@@ -19,7 +19,7 @@ A program chooses one executor in `main` and installs it once. The code under it
 - `std::sync::Channel` hands values from task to task: `ch.recv()` answers `None` once it is closed, `recv_timeout(d)` waits at most `d`.
 - A handler installed around tasks is shared by them: declare it `: shared` and let it hold `&Atomic<…>` or `&Mutex<…>`, never a `mut` field.
 - `accept` waits until a connection comes. `listener.shutdown()` ends it with an error, and the server's loop with it. `stop()` cancels every task where it waits.
-- `recv` answers 0 at the end of the stream. `accept`, `connect`, `recv`, `send`, `recv_exact` and `send_all` take the instant they end at last, `until: Option<Instant>`, and answer `Err(TimedOut)` there: `None` for a test or an acceptor, `Some(Instant::now().saturating_add(LIMIT))`, bound to a local before the call, for a peer that may stop. Make one for a whole request, not one for each `recv`.
+- `recv` answers 0 at the end of the stream. `accept`, `connect`, `recv`, `send`, `recv_exact` and `send_all` take the instant they end at last, `until: Option<Instant>`, and answer `Err(TimedOut)` there: `None` for a test or an acceptor, `Some(Instant::after(LIMIT))`, bound to a local before the call, for a peer that may stop. Make one for a whole request, not one for each `recv`.
 - Addresses are in `std::ip`: `SocketAddr::loopback(port)`, `SocketAddr::any(port)`, `SocketAddr::parse(text)`; `Socket::connect_host(name, port, until)` looks a name up.
 - A map whose keys a client chooses is made with secret randomness, or one client can slow it for all. Make it in `main`, before the executor, and pass it in, `let map = with OsRandom([0; 256], 0) { HashMap::new_randomized() };`: `Random` in a row beside `Net` is refused. A test passes `HashMap::new()`.
 - What the server has to say goes to `info` and `warn` with `Log` in the row; `main` installs `ToStderr(Info)`.
@@ -75,7 +75,7 @@ One task a connection, a limit on silence, an end that a client asks for. The te
 ```weir
 use std::buf::{Buf};
 use std::error::{ErrorKind};
-use std::io::{LineReader};
+use std::io::{ReadBuffer};
 use std::log::{Discard, Info, Log, ToStderr, info};
 use std::ip::{SocketAddr};
 use std::net::{Evented, Listener, Net, Shutdown, Socket};
@@ -109,19 +109,19 @@ impl Server {
         }
     }
 
-    // A `recv` may bring half a line or several; `LineReader` keeps what is not yet read.
+    // A `recv` may bring half a line or several; `ReadBuffer` keeps what is not yet read. A line of
+    // more than 4096 bytes is `Err(TooLong)`. A client has `LIMIT` to send each line and take its
+    // answer, however slowly the bytes come.
     fn answer(&self, socket: &Socket) -> Result<Unit, ErrorKind> with Alloc, Net {
-        let reader = LineReader::new();
-        let line: Buf<u8> = Buf::new();
+        let reader = ReadBuffer::new();
         loop {
-            let until = Some(Instant::now().saturating_add(LIMIT));
-            if !reader.read_line(&mut line, |b| socket.recv(b, until))? { return Ok(()) };
-            let text = line.as_slice().trim();
+            let until = Some(Instant::after(LIMIT));
+            let Some(line) = reader.next_line(|b| socket.recv(b, until))? else { return Ok(()) };
+            let text = line.trim();
             if text == b"quit" { return self.listener.shutdown() };
             let count = text.split(b' ').filter(|w| !w.is_empty()).count();
             let _ = self.words.fetch_add(u64::from(count), SeqCst);
-            socket.send_all(String::from_fmt(f"{count}\n").as_bytes(), until)?;
-            line.clear()
+            socket.send_all(String::from_fmt(f"{count}\n").as_bytes(), until)?
         }
     }
 }
