@@ -5,7 +5,7 @@
 //! [`Error`] is Rust's `io::Error` for a program's own errors, a kind and a value saying more (a
 //! `Str`, a `String` in any region, an error type of the program's own); `?` makes one from an
 //! `Err(kind)`, and its `Display` and `Debug` are Rust's (`No such file or directory (os error
-//! 2)`).
+//! 2)`). [`context`] puts what was being done before any error, `a.toml: No such file or directory`.
 use cmp::{Eq, DeriveEq};
 use debug::{Debug, DeriveDebug};
 use string::{Display, Fmt, put_str};
@@ -564,5 +564,64 @@ impl<M: Debug> Debug for Error<M> {
                 put_str(" }")
             },
         }
+    }
+}
+
+/// An error and what was being done when it came, as [`context`] makes one; `Display` writes
+/// `<context>: <cause>`. A cause may have a context of its own, so a chain of them is one value
+/// with no allocation, whose type says how deep it is and whose end is still there to match on.
+/// Rust's `anyhow::Context` and `Error::source` box each link.
+pub struct Context<C: linear, E: linear>: copy {
+    pub context: C,
+    pub cause: E,
+}
+
+impl<C: Eq, E: Eq> Eq for Context<C, E> = DeriveEq;
+
+impl<C: Debug, E: Debug> Debug for Context<C, E> = DeriveDebug;
+
+impl<C: Display, E: Display> Display for Context<C, E> {
+    fn fmt(&self) with Fmt {
+        self.context.fmt();
+        put_str(": ");
+        self.cause.fmt()
+    }
+}
+
+/// `r` with `what` before its error. `what` is a `Str`, a path or a number: a value that owns
+/// nothing, made whether `r` failed or not.
+///
+/// ```weir
+/// use std::error::{Context, ErrorKind, context};
+/// use std::string::{println};
+///
+/// fn size(path: &[u8]) -> Result<usize, ErrorKind> {
+///     if path == b"a.toml" { Ok(12) } else { Err(NotFound) }
+/// }
+///
+/// fn load(path: &[u8]) -> Result<usize, Context<Str, Context<&[u8], ErrorKind>>> {
+///     let n = context("cannot load the settings", context(path, size(path)))?;
+///     Ok(n)
+/// }
+///
+/// fn main() with Stdout {
+///     if let Err(e) = load(b"b.toml") {
+///         println(&e);
+///         println(f"{e.cause.cause is NotFound}")
+///     }
+/// }
+///
+/// //> cannot load the settings: b.toml: No such file or directory
+/// //> true
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn context<T: linear, C: forget, E: linear>(
+    what: C,
+    r: Result<T, E>,
+) -> Result<T, Context<C, E>> {
+    match r {
+        Ok(x) => Ok(x),
+        Err(cause) => Err(Context { context: what, cause }),
     }
 }
