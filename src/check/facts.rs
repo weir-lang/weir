@@ -3417,7 +3417,7 @@ pub(super) type CallCode<'a> = (&'a [usize], bool);
 
 /// `t` with every type parameter it names replaced by `Unit` but those in `keep`: what a value
 /// of `t` holds besides values of those type parameters.
-fn erase_params_but(t: &Ty, keep: &[String]) -> Ty {
+pub(super) fn erase_params_but(t: &Ty, keep: &[String]) -> Ty {
     let mut names = Vec::new();
     super::tywalk::ty_params(t, &mut names);
     let sub: Vec<(String, Ty)> = (names.into_iter())
@@ -3431,9 +3431,12 @@ fn erase_params_but(t: &Ty, keep: &[String]) -> Ty {
 /// the effect arguments of its capabilities name, the only ones an op may be handed or return
 /// a value of; those bounded `canon(…)` or `reflect(…)`, whose canonical handlers it may
 /// install and hand values of them; those an argument of such a trait names that an op of it
-/// takes (`F: Fn(A)`; an iterator's items it only gives); and those a parameter holding code
-/// names (`holds_code`: a callback, a `dyn` box, a value holding one), which `f` may hand a
-/// value of them.
+/// takes (`F: Fn(A)`; an iterator's items it only gives) or answers in a value that holds code
+/// (`M: Mk<T>`, `mk() -> Box<dyn Fn(&T)>`; an iterator of such boxes, a closure answering one),
+/// an associated type and const among them; and those a parameter holding code names
+/// (`holds_code`: a callback, a `dyn` box, a value holding one), which `f` may hand a value of
+/// them. Code that knows a type parameter reaches `f` by no other way: what else `f` calls is
+/// given it by one of these.
 pub(super) fn seen_tparams(idx: &Index<'_>, f: &Callee<'_>) -> Vec<String> {
     let mut names = Vec::new();
     for (t, _) in f.caps.iter().flat_map(|c| &c.effect_args) {
@@ -3448,14 +3451,21 @@ pub(super) fn seen_tparams(idx: &Index<'_>, f: &Callee<'_>) -> Vec<String> {
         let Some(e) = idx.effect_decl(&b.effect) else {
             continue;
         };
-        let mut taken = Vec::new();
-        for p in e.ops.iter().flat_map(|o| &o.params) {
-            super::tywalk::ty_params(&p.ty, &mut taken);
-        }
         // Its first type parameter is the one bounded.
-        for (_, (t, _)) in
-            (e.tparams.iter().skip(1).zip(&b.args)).filter(|(p, _)| taken.contains(&p.name))
-        {
+        let given = || e.tparams.iter().skip(1).zip(&b.args);
+        let args: Vec<(String, Ty)> = given()
+            .map(|(p, (t, _))| (p.name.clone(), t.clone()))
+            .collect();
+        let mut met = Vec::new();
+        for o in &e.ops {
+            for p in &o.params {
+                super::tywalk::ty_params(&p.ty, &mut met);
+            }
+            if idx.holds_code(&o.ret.subst_ty(&args)) {
+                super::tywalk::ty_params(&o.ret, &mut met);
+            }
+        }
+        for (_, (t, _)) in given().filter(|(p, _)| met.contains(&p.name)) {
             super::tywalk::ty_params(t, &mut names);
         }
     }

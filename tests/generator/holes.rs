@@ -17727,16 +17727,26 @@ impl<S: Source> Gen<S> {
     }
 
     /// Decision 17073 (R-Footprint clause 13): a generic function lends a value of its type
-    /// parameter, shared, to a trait's op, an op or a callback that knows the type and locks the
-    /// mutex it hides, past a shared borrow the caller keeps of what the payload's `&mut` points
+    /// parameter, shared, to a trait's op, an op, a callback or code an op answers (decision 17075),
+    /// which knows the type and locks the mutex it hides, past a shared borrow the caller keeps of what the payload's `&mut` points
     /// to: straight, in a closure, through a name, or handed on: R-Loan; unchecked,
     /// frozen-referent. The twin, one draw in three, has a mutex of an `Int`: accepted, quiet.
     fn hidden_lock(&mut self, out: &mut Vec<String>) {
-        let Some(lk) = self.root_cap(CapK::Lock) else {
+        let (Some(lk), Some(al)) = (self.root_cap(CapK::Lock), self.root_cap(CapK::Alloc)) else {
             return;
         };
-        let [s, v, e, h, f, g, name] =
-            ["HlS", "HlV", "HlE", "HlH", "hl_f", "hl_g", "hidden_lock"].map(|n| self.fresh(n));
+        let [s, v, e, h, k, i, f, g, name] = [
+            "HlS",
+            "HlV",
+            "HlE",
+            "HlH",
+            "HlK",
+            "HlI",
+            "hl_f",
+            "hl_g",
+            "hidden_lock",
+        ]
+        .map(|n| self.fresh(n));
         let twin = self.rng.below(3) == 0;
         let (pay, does) = match twin {
             true => ("Int".to_string(), "*t = 22"),
@@ -17749,7 +17759,7 @@ impl<S: Source> Gen<S> {
             .push(format!("struct {v}: forget {{ m: &Mutex[{pay}], k: Int }}"));
         // How the function has code that knows the type: its parameters, what it does with `x`,
         // what it is given.
-        let (tps, caps, more, does, given) = match self.rng.below(3) {
+        let (tps, caps, more, does, given) = match self.rng.below(4) {
             0 => {
                 self.items
                     .push(format!("effect {e}<T> {{ tail op go(v: &T) -> Unit; }}"));
@@ -17769,13 +17779,43 @@ impl<S: Source> Gen<S> {
                 let does = "with o = canon E<T>[l] { o.go(&*x) }";
                 ("<T: canon(E)>", "[l: Lock]".to_string(), "", does, "[l]")
             }
-            _ => ("<T>", String::new(), ", c: fn(&T) -> Unit", "c(&*x)", ""),
+            2 => ("<T>", String::new(), ", c: fn(&T) -> Unit", "c(&*x)", ""),
+            // An op that answers the code, in a value its trait names by a parameter of its own.
+            _ => {
+                self.items.push(format!(
+                    "struct {k}<X>: destruct {{ f: Box[home] dyn fn[l: Lock](&X) -> Unit, n: Int }}"
+                ));
+                self.items
+                    .push(format!("struct {i}: forget copy {{ n: Int }}"));
+                self.items.push(format!(
+                    "effect {e}<S_, O> {{ fallible op go(i: &S_) -> O row {{Alloc}}; }}"
+                ));
+                self.items.push(format!(
+                    "handler {h}[al: Alloc]() for {e}<{i}, {k}<{v}>[_]> {{ fallible go(i: &{i}) {{ {k}<{v}> {{ f: dyn[al] fn[l: Lock] |v: &{v}| -> Unit {{ {locks} }}, n: 0 }} }} }}"
+                ));
+                self.items
+                    .push(format!("canon {e}<{i}, {k}<{v}>[_]> = {h};"));
+                (
+                    "<T, I: canon(E<K<T>[_]>)>",
+                    "[l: Lock, al: Alloc]".to_string(),
+                    ", i: &I",
+                    "let a = with o = canon E<I, K<T>[_]>[al] { o.go(i) }; let c = &a.f; c[l](&*x); destroy[al] a",
+                    "[l, al]",
+                )
+            }
         };
         let (tps, does) = (
-            tps.replace("canon(E)", &format!("canon({e})")),
-            does.replace("canon E<T>", &format!("canon {e}<T>")),
+            tps.replace("canon(E", &format!("canon({e}"))
+                .replace("K<T>", &format!("{k}<T>")),
+            does.replace("canon E<", &format!("canon {e}<"))
+                .replace("K<T>", &format!("{k}<T>")),
         );
-        let arg = if more.is_empty() { "" } else { ", c" };
+        let answers = given == "[l, al]";
+        let (arg, targs) = match (more.is_empty(), answers) {
+            (true, _) => ("", "<T>"),
+            (_, true) => (", i", "<T, I>"),
+            _ => (", c", "<T>"),
+        };
         let body = match self.rng.below(3) {
             0 => does,
             1 => format!("let q = x; {}", does.replace("&*x", "&*q")),
@@ -17788,12 +17828,13 @@ impl<S: Source> Gen<S> {
             0 => f,
             _ => {
                 self.items.push(format!(
-                    "fn {g}{tps}{caps}(x: &mut T{more}) -> Unit {{ {f}<T>{given}(x{arg}) }}"
+                    "fn {g}{tps}{caps}(x: &mut T{more}) -> Unit {{ {f}{targs}{given}(x{arg}) }}"
                 ));
                 g
             }
         };
         let call = match more.is_empty() {
+            _ if answers => format!("let i = {i} {{ n: 0 }}; {to}<{v}, {i}>{given}(&mut a, &i)"),
             true => format!("{to}<{v}>{given}(&mut a)"),
             false => format!("{to}<{v}>(&mut a, |v: &{v}| -> Unit {{ {locks} }})"),
         };
@@ -17803,9 +17844,9 @@ impl<S: Source> Gen<S> {
         };
         let held = if twin { "5" } else { "&mut b" };
         self.items.push(format!(
-            "fn {name}[l: Lock]() -> Int {{ let c = 3; let b = {s} {{ w: &mut c, n: 0 }}; let m = mutex<{pay}>({held}); let a = {v} {{ m: &m, k: 0 }}; let p = &*b.w; {call}; let r = *p; destroy m; r }}"
+            "fn {name}[l: Lock, al: Alloc]() -> Int {{ let c = 3; let b = {s} {{ w: &mut c, n: 0 }}; let m = mutex<{pay}>({held}); let a = {v} {{ m: &m, k: 0 }}; let p = &*b.w; {call}; let r = *p; destroy m; r }}"
         ));
-        let call = Val::int(format!("{name}[{lk}]()")).calling(true);
+        let call = Val::int(format!("{name}[{lk}, {al}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

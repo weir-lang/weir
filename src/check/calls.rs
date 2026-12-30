@@ -5651,14 +5651,15 @@ impl<'p> Checker<'p> {
                 },
             )
             .collect();
-        // One declared as a shared borrow it only reads, but where its type lets it write unsaid.
+        // One declared as a shared borrow it only reads, but where its type lets it write unsaid;
+        // what a type parameter hides there, `hides` says, here or where this code's own is given.
         let reads: Vec<bool> = (0..pts.len())
             .map(|i| {
                 !hides[i]
                     && !summary.writes.contains_key(&i)
                     && (f.params.get(i)).is_some_and(|p| {
                         matches!(p.ty, Ty::Borrow(Mutability::Shared, ..))
-                            && (unseen(i) || !self.idx.writes_untold(&p.ty))
+                            && !(self.idx).writes_untold(&facts::erase_params_but(&p.ty, &[]))
                     })
             })
             .collect();
