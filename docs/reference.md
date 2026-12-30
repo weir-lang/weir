@@ -3408,7 +3408,7 @@ fn main() -> Int with Panic {
 | `std::unicode` | Unicode properties and case mappings of a `char` beyond ASCII, as Rust's `char` methods answer them in the pinned toolchain's Unicode version: `is_alphabetic`, `is_whitespace`, `is_numeric`, `is_alphanumeric`, `is_lowercase`, `is_uppercase`, and `to_lowercase`, `to_uppercase`, each a `CaseMapping`, an iterator over the one to three characters it holds inline (`'ß'` uppercases to `SS`), so nothing allocates |
 | `std::utf8` | UTF-8 validation, 16 to 64 bytes at a time (the Keiser–Lemire check, `pshufb` where the build has it): `valid_up_to` (the longest UTF-8 prefix, which `String::from_utf8` asks for), `block_ok` (one `std::scan` block of a view, for a codec validating as it scans), and the byte-at-a-time `seq_at`, `subpart_at`, `seq_len` and `walk`; `char_at`, the character at an offset and its width; `chars_lossy`, the characters of any bytes, U+FFFD for each maximal invalid subpart (Rust's `from_utf8_lossy(b).chars()`, no allocation), `char_count` (how many it yields) and `floor_char_boundary`, `ceil_char_boundary` (Rust 1.91's on UTF-8; over any bytes, where `chars_lossy` starts a character) |
 | `std::width` | display width in terminal columns, as the unicode-width crate gives it at the same Unicode version: `char_width` (`None` for a control), `str_width` over UTF-8 bytes with the emoji ZWJ, modifier, flag, keycap and presentation sequences and the script ligatures counted as the crate counts them, and the `_cjk` forms, where an East Asian Ambiguous character is 2 |
-| `std::wire` | binary data in byte buffers: appenders onto a `Buf<u8>` in any region (`put_u8`, `put_u16_le` … `put_u64_be`, their signed twins, `put_f32_le` … `put_f64_be`, LEB128 `put_varint` and zigzag `put_varint_signed`, `varint_len`, a varint-length-prefixed `put_bytes`) and `Cursor`, reads from a `&[u8]` that move past what they read (`get_u8` … `get_f64_be`, `get_varint`, `get_bytes`, `take`) and answer `None` or a `WireError` (`Short`, `Overlong`, `Overflow`; `Debug` as the variant) where Rust's `bytes::Buf` panics |
+| `std::wire` | binary data in byte buffers: appenders onto a `Buf<u8>` in any region (`put_u8`, `put_u16_le` … `put_u64_be`, their signed twins, `put_f32_le` … `put_f64_be`, LEB128 `put_varint`, `put_sleb128` and zigzag `put_zigzag`, `varint_len`, 24- and 48-bit fields by `put_uint_le(out, v, n)`, a varint-length-prefixed `put_bytes`, and `put_prefixed`, which writes a body and then its length before it, as a `Prefix` says) and `Cursor`, reads from a `&[u8]` that move past what they read (`get_u8` … `get_f64_be`, `get_varint`, `get_bytes`, `take`, `take_until`, `align`, `rest`, and `sub`, a cursor over a nested record) and answer `None` or a `WireError` (`Short`, `Overlong`, `Overflow`; `Debug` as the variant) where Rust's `bytes::Buf` panics; `WriteCursor`, the same writes into a `&mut [u8]` with no `Alloc`, a `WriteError` (`Full`, `TooLong`) where one does not fit |
 
 **Showing values and checking them** (`std::debug`, `std::test`). A failed assertion shows each side by `Debug`, as Rust's `{:?}` writes it: strings quoted and escaped, byte views as byte string literals, a type of your own by `impl Debug for T = DeriveDebug;` (a variant without its enum's name, as Rust's derive writes it). `debugged(&x)` puts that text in any `Display` sink. `assert_eq` takes its operands by value and drops them, so its row has `Free`; where the values must survive the check, or the function has no `Free` (one generic over a region `r`, its row `Alloc in r`), `assert_eq_ref(&a, &b)` compares borrows. `assert_ok(r)` answers `r`'s value, so a test states the shape it expects and goes on with it.
 
@@ -3479,22 +3479,22 @@ fn main() with Stdout, Panic {
 //> trace:
 ```
 
-**Binary data** (`std::wire`). The appenders write a value's bytes onto a `Buf<u8>` (`put_u32_be(&mut out, v)`); a `Cursor::new(b)` reads them back in order. A fixed-width read with too few bytes left answers `None`, a varint or a length-prefixed byte string `Err(Short)`, and a failed read leaves the cursor where it was. Varints are LEB128, seven bits a byte, lowest first; a value past 64 bits is `Overflow` and a redundant last byte of 0 `Overlong`, so each value has one encoding. `get_bytes` and `take(n)` answer views of the input, which outlive the cursor's next reads. No row of the module has `Panic`.
+**Binary data** (`std::wire`). The appenders write a value's bytes onto a `Buf<u8>` (`put_u32_be(&mut out, v)`); a `Cursor::new(b)` reads them back in order. A fixed-width read with too few bytes left answers `None`, a varint or a length-prefixed byte string `Err(Short)`, and a failed read leaves the cursor where it was. Varints are LEB128, seven bits a byte, lowest first; a value past 64 bits is `Overflow` and a redundant last byte `Overlong`, so each value has one encoding. A signed number is `put_zigzag` (protobuf's) or `put_sleb128` (DWARF's and WebAssembly's). `get_bytes` and `take(n)` answer views of the input, which outlive the cursor's next reads; `sub(n)` is a cursor over the next `n` bytes alone, for a record inside another. A length that is known only once its body is written is `put_prefixed(&mut out, U32Le, |out| …)`, and a `WriteCursor::new(&mut packet)` writes into bytes the caller has, `Err(Full)` where they end. No row of the module has `Panic`.
 
 ```weir
 use std::buf::{Buf};
-use std::wire::{Cursor, Short, Overlong, put_u32_be, put_varint, put_varint_signed, put_bytes};
+use std::wire::{Cursor, Short, Overlong, put_u32_be, put_varint, put_zigzag, put_bytes};
 
 fn main() -> Int with Alloc {
     let out: Buf<u8> = Buf::new();
     put_u32_be(&mut out, 0xcafe);
     put_varint(&mut out, 300);
-    put_varint_signed(&mut out, -2);
+    put_zigzag(&mut out, -2);
     put_bytes(&mut out, b"hi");
     let c = Cursor::new(out.as_bytes());
     let tag = c.get_u32_be() ?? 0;
     let big = c.get_varint().unwrap_or(0);
-    let neg = c.get_varint_signed().unwrap_or(0);
+    let neg = c.get_zigzag().unwrap_or(0);
     let s = c.get_bytes().unwrap_or(b"");
     if c.get_varint() == Err(Short) { event("end") };
     if Cursor::new(b"\x80\x00").get_varint() == Err(Overlong) { event("overlong") };

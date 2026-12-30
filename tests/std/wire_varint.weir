@@ -9,7 +9,7 @@
 use std::buf::{Buf};
 use std::test::{assert, assert_eq};
 use std::wire::{Cursor, WireError, Short, Overlong, Overflow};
-use std::wire::{put_varint, put_varint_signed, varint_len};
+use std::wire::{put_varint, put_zigzag, varint_len};
 
 // The reference: a bit at a time, the byte boundary every seventh.
 fn reference(v: u64) -> Buf<u8> with Alloc {
@@ -54,14 +54,14 @@ fn check(v: u64) -> usize with Alloc, Panic {
 
 fn check_signed(v: i64) with Alloc, Panic {
     let mine: Buf<u8> = Buf::new();
-    put_varint_signed(&mut mine, v);
+    put_zigzag(&mut mine, v);
     // Zigzag by its definition: twice the value, or twice its magnitude less one when negative.
     let z = if v >= 0 { v.wrap::<u64>() *% 2 } else { (0 -% v).wrap::<u64>() *% 2 -% 1 };
     let plain: Buf<u8> = Buf::new();
     put_varint(&mut plain, z);
     assert_eq(mine.as_bytes(), plain.as_bytes());
     let c = Cursor::new(mine.as_bytes());
-    assert(c.get_varint_signed() == Ok(v), "a signed varint does not decode to its value");
+    assert(c.get_zigzag() == Ok(v), "a signed varint does not decode to its value");
 }
 
 fn refused(b: &[u8], want: WireError) -> Bool {
@@ -93,7 +93,7 @@ fn main() -> usize with Alloc, Panic {
         check_signed(*v);
     }
     let small: Buf<u8> = Buf::new();
-    put_varint_signed(&mut small, -1);
+    put_zigzag(&mut small, -1);
     assert_eq(small.as_bytes(), b"\x01");
     // Bytes no encoder writes.
     assert(refused(b"\x80\x00", Overlong), "0 in two bytes");
@@ -107,11 +107,11 @@ fn main() -> usize with Alloc, Panic {
     let run: Buf<u8> = Buf::new();
     put_varint(&mut run, 300);
     put_varint(&mut run, 0);
-    put_varint_signed(&mut run, -3);
+    put_zigzag(&mut run, -3);
     let c = Cursor::new(run.as_bytes());
     assert(c.get_varint() == Ok(300), "300");
     assert(c.get_varint() == Ok(0), "0");
-    assert(c.get_varint_signed() == Ok(-3), "-3");
+    assert(c.get_zigzag() == Ok(-3), "-3");
     assert(c.get_varint() == Err(Short), "past the end");
     bytes
 }
