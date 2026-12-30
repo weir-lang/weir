@@ -312,7 +312,7 @@ In a test:
 | many small writes to a socket, to a file | `std::io::WriteBuffer`, `std::fs::BufferedWriter` |
 | a file as text; one of a bounded size | `dir.read_to_string(p)`, `dir.read_all_within(p, max)` |
 | a file too large to hold | `std::fs::LineBlocks` |
-| a tree walked, removed; a directory for the time of a function | `std::fs::Walk`, `dir.remove_dir_all(p)`, `dir.temp_dir()` |
+| a tree walked, removed; a directory for the time of a function | `std::fs::Walk`, `dir.remove_dir_all(p)`, `std::tempdir::TempDir::new(dir)` |
 | time | `std::time::{Clock, Duration, Instant, sleep}` |
 | logging | `std::log::{Log, info, warn}`, answered by `ToStderr(Info)` or `Discard`; named values for a program to read, `info_with("served", &[field("status", n), text("path", p)])` |
 | random | `std::rand::{Random, below}`, answered by `XoshiroRandom(Xoshiro::seed(1))` |
