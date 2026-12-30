@@ -600,6 +600,29 @@ impl Lending {
         out
     }
 
+    // The loans among `of` that are of some elements, the exclusive ones where `excl`.
+    fn parts_among(&self, of: &BitSet<Dep>, excl: Bool) -> BitSet<Dep> with Alloc, Panic {
+        let out: BitSet<Dep> = BitSet::new();
+        for d in of {
+            if let Some(l) = self.loan(d) && l.at.part.is_some() && (l.excl || !excl) {
+                out.insert(d);
+            }
+        };
+        out
+    }
+
+    // `of`, and the storage of each loan among them that is of some elements: who holds one has no other sign
+    // of that (R-Disjoint clause 1).
+    pub fn with_elements(&self, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let out = of.clone();
+        for d in of {
+            if let Some(l) = self.loan(d) && l.at.part.is_some() {
+                out.union_with(&l.at.storage());
+            }
+        };
+        out
+    }
+
     // What the storage among `from` holds, and all behind that.
     pub fn contents(&self, from: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
         let storage: BitSet<Dep> = BitSet::new();
@@ -745,6 +768,20 @@ impl Lending {
             };
             if there {
                 s.base.insert(x);
+            }
+        };
+        // Where the place holds borrows of elements, those say where they are.
+        let parts = self.top(&self.parts_among(&there, excl));
+        if s.base.is_empty() && parts.len() == 1 && let Some(x) = parts.iter().next() {
+            let at = self.loan(x).expect("a loan").at.clone();
+            at.through.union_with(&s.through);
+            at.through.insert(x);
+            self.within(cx, &mut at, None);
+            return at
+        };
+        for x in &parts {
+            if let Some(l) = self.loan(x) {
+                s.base.union_with(&l.at.base);
             }
         };
         // Nothing is written where shared borrows alone lead.
@@ -1201,11 +1238,29 @@ impl Lending {
 
     // `from`, and the storage behind the `&mut`s it holds, on through theirs.
     pub fn mut_reach(&mut self, cx: &mut Cx, from: BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let parts: BitSet<Dep> = BitSet::new();
+        self.leads(cx, from, &mut parts)
+    }
+
+    // The same but for storage that only an `&mut` of some elements leads to. Who holds one has no sign of that
+    // storage but its loan (R-Disjoint clause 1): those go to `parts`.
+    fn leads(&mut self, cx: &mut Cx, from: BitSet<Dep>, parts: &mut BitSet<Dep>) -> BitSet<Dep> with
+        Alloc,
+        Panic,
+    {
         let seen = from;
+        // Gone through and not seen.
+        let past: BitSet<Dep> = BitSet::new();
         let left: Buf<Dep> = Buf::new();
         for d in &seen { if self.holds_mut(cx, d) { left.push(d) } };
         while let Some(d) = left.pop() {
             let held = self.live(d);
+            for h in &held {
+                let l = self.loan(h) ?? continue;
+                if !l.excl || l.at.part.is_none() { continue };
+                parts.insert(h);
+                for x in &l.at.base { if !seen.contains(x) && past.insert(x) { left.push(x) } }
+            };
             // An `&mut` to elements whose loan a write ended leads there still.
             for h in &self.of(d) {
                 if h.end == LIVE || !(self.web.end_of(h.end).how is How::Written) { continue };
@@ -1239,6 +1294,52 @@ impl Lending {
             }
         };
         out
+    }
+
+    // The same with the storage that the elements lie in.
+    fn behind_all(&mut self, cx: &mut Cx, base: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let parts: BitSet<Dep> = BitSet::new();
+        let out = self.behind_whole(cx, base, &mut parts);
+        for l in &parts {
+            if let Some(l) = self.loan(l) {
+                out.union_with(&l.at.base);
+            }
+        };
+        out.difference_with(base);
+        out
+    }
+
+    // The same, but for the storage that only the loans it adds to `parts` tell of.
+    pub fn behind_whole(
+        &mut self,
+        cx: &mut Cx,
+        base: &BitSet<Dep>,
+        parts: &mut BitSet<Dep>,
+    ) -> BitSet<Dep> with Alloc, Panic {
+        let out: BitSet<Dep> = BitSet::new();
+        for d in &self.leads(cx, base.clone(), parts) {
+            if !base.contains(d) && self.is_storage(d) {
+                out.insert(d);
+            }
+        };
+        out
+    }
+
+    // Code writes the storage `whole` and the elements that the loans `parts` are of: that ends none of those,
+    // nor any that they were taken through.
+    pub fn writes_past(
+        &mut self,
+        cx: &Cx,
+        whole: &BitSet<Dep>,
+        parts: &BitSet<Dep>,
+        keep: &BitSet<Dep>,
+        e: End,
+    ) with Alloc, Panic {
+        let keep = keep.clone();
+        keep.union_with(parts);
+        keep.union_with(&self.above(parts));
+        self.writes(cx, &BitSet::new(), whole, &keep, e);
+        if !parts.is_empty() { self.writes(cx, parts, &BitSet::new(), &keep, e) }
     }
 
     // The same for code that `base` is handed to, which writes the elements that an `&mut` there is of: the
@@ -2051,7 +2152,7 @@ impl Lending {
         let written = self.behind(cx, &s.base);
         written.difference_with(&around);
         written.difference_with(&frozen);
-        self.strikes(cx, &direct, &written, &keep, e)
+        self.strikes(cx, &direct, &written, &keep, &BitSet::new(), e)
     }
 
     // Code writes through the exclusive loans `by`, and the storage `written` that none of them
@@ -2064,16 +2165,22 @@ impl Lending {
         keep: &BitSet<Dep>,
         e: End,
     ) with Alloc, Panic {
+        self.tells(cx, by, written);
+        self.strikes(cx, by, written, keep, &BitSet::new(), e)
+    }
+
+    // Notes that code writes what the loans `by` lend, and the storage `written`.
+    fn tells(&mut self, cx: &Cx, by: &BitSet<Dep>, written: &BitSet<Dep>) with Alloc, Panic {
         for d in by {
             let at = (self.loan(d) ?? continue).at.clone();
             for b in &at.base { self.notes(cx, b, &at.path) }
         };
-        for d in written { self.notes(cx, d, &[]) };
-        self.strikes(cx, by, written, keep, e)
+        for d in written { self.notes(cx, d, &[]) }
     }
 
-    // What a write there ends.
-    fn strikes(
+    // The same by a value that is handed on, which ends none of the exclusive loans that its own were taken
+    // through: who has one of those may use it again after.
+    pub fn writes_under(
         &mut self,
         cx: &Cx,
         by: &BitSet<Dep>,
@@ -2081,14 +2188,31 @@ impl Lending {
         keep: &BitSet<Dep>,
         e: End,
     ) with Alloc, Panic {
+        self.tells(cx, by, written);
+        let above = self.exclusive(&self.above(by));
+        self.strikes(cx, by, written, keep, &above, e)
+    }
+
+    // What a write there ends, but none of `above` where that is by one of `by`.
+    fn strikes(
+        &mut self,
+        cx: &Cx,
+        by: &BitSet<Dep>,
+        written: &BitSet<Dep>,
+        keep: &BitSet<Dep>,
+        above: &BitSet<Dep>,
+        e: End,
+    ) with Alloc, Panic {
         let keep = keep.clone();
         keep.union_with(by);
         let lent: BitSet<Dep> = BitSet::new();
+        let stay = keep.clone();
+        stay.union_with(above);
         for d in by {
             let at = (self.loan(d) ?? continue).at.clone();
             lent.union_with(&at.base);
             at.through = keep.clone();
-            self.ends(cx, &at, &keep, e)
+            self.ends(cx, &at, &stay, e)
         };
         let rest: BitSet<Dep> = BitSet::new();
         for d in written {
@@ -2151,6 +2275,45 @@ impl Lending {
         if at.path.is_empty() && buffers { at.goes(At::Elements) }
     }
 
+    // Whether the place `at`, or its field `of`, is an `&mut`.
+    fn is_mut_there(&self, cx: &mut Cx, at: &Spot, of: Option<Name>) -> Bool with Alloc, Panic {
+        let path = at.path.clone();
+        if let Some(f) = of { path.push(At::Field(f)) };
+        for d in &at.base {
+            let t = self.stood(cx, d).and_then(|t| self.at_path(cx, t, &path)) ?? continue;
+            if cx.ty(t) is Ty::Borrow(Mutability::Mut, _) { return true }
+        };
+        false
+    }
+
+    // `at`, the place that loan `d` is of, is that and all that lies behind the `&mut`s held there, which it
+    // was taken through.
+    fn goes_behind(&mut self, cx: &mut Cx, d: Dep, at: &mut Spot) with Alloc, Panic {
+        let behind = self.behind_all(cx, &at.base);
+        if behind.is_empty() { return };
+        let all = at.base.clone();
+        all.union_with(&behind);
+        for x in &self.held(&all) {
+            if x != d && self.is_excl(x) {
+                at.through.insert(x);
+            }
+        };
+        at.base.union_with(&behind);
+        at.behind.union_with(&behind);
+        at.path.clear();
+        at.below.clear()
+    }
+
+    // `at` says where in one of the elements it goes on, whose step it takes first where it has not.
+    pub fn enters(&self, cx: &mut Cx, at: &mut Spot) with Alloc, Panic {
+        if at.part.is_none() || at.path.is_empty() { return };
+        if at.path.last() is Some(At::Elements | At::Any) { return };
+        for x in &at.base {
+            let t = self.stood(cx, x).and_then(|t| self.at_path(cx, t, &at.path));
+            if t.is_some_and(|t| is_buffer(cx, t)) { return at.goes(At::Elements) }
+        }
+    }
+
     // What a loan of an operand taken through one of `d` is: below its place, and what is behind it;
     // or, where `part`, some elements there, of its field `of`.
     pub fn below_loan(&mut self, cx: &mut Cx, d: Dep, part: Bool, of: Option<Name>) -> Spot with
@@ -2159,30 +2322,16 @@ impl Lending {
     {
         let at = self.loan(d).expect("a loan").at.clone();
         at.below = self.under(d);
-        if part {
-            at.through.insert(d);
-            self.within(cx, &mut at, of);
-            return at
-        };
         let excl = self.is_excl(d);
         at.through.insert(d);
-        if excl {
-            let behind = self.behind(cx, &at.base);
-            if !behind.is_empty() {
-                // It was taken through the loans held there.
-                let all = at.base.clone();
-                all.union_with(&behind);
-                for x in &self.held(&all) {
-                    if x != d && self.is_excl(x) {
-                        at.through.insert(x);
-                    }
-                };
-                at.base.union_with(&behind);
-                at.behind.union_with(&behind);
-                at.path.clear();
-                at.below.clear()
-            }
+        if part {
+            // Those of a field that is an `&mut` itself lie where that points.
+            let on = excl && self.is_mut_there(cx, &at, of);
+            if on { self.goes_behind(cx, d, &mut at) };
+            self.within(cx, &mut at, if on { None } else { of });
+            return at
         };
+        if excl { self.goes_behind(cx, d, &mut at) };
         if at.part.is_none() {
             // The steps past an unknown one are kept for what lies below the same.
             if at.below.is_empty() { at.path.truncate(known(&at.path)) };
