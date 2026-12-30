@@ -3,7 +3,6 @@
 // a block where they start and give it back where they end. The root's are left out, since no program
 // can tell them.
 use std::buf::{Buf};
-use ast::{Kind};
 use interp::call;
 use interp::code::{ClauseAt, Driver, Layout, Op, ProcId, Reg};
 use interp::handler;
@@ -13,7 +12,7 @@ use interp::state::region::{Then};
 use interp::storage;
 use interp::value::{ContId, FrameId, InstId, Value};
 use interp::watch::{Watching};
-use table::{Span, rows};
+use table::{Span};
 
 const FRAME: Layout = Layout { size: 2048, align: 16 };
 
@@ -22,7 +21,7 @@ pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Watching {
     let row = m.code.proc(p);
     let caps: Buf<Value> = Buf::new();
     for i in 0..row.takes - row.args { caps.push(m.reg(from.after(i))) };
-    let Some(i) = asked_of(m, &caps) else { return call::enter(m, p, from) };
+    let Some(i) = allocator(m, &caps) else { return call::enter(m, p, from) };
     let vals = m.take_all(from, row.takes);
     let vals = m.keep(&vals);
     ask(m, i, Start::Call(p, vals))
@@ -30,7 +29,7 @@ pub fn enter(m: &mut Machine, p: ProcId, from: Reg) with Watching {
 
 // Calls the boxed closure `f`, the first `caps` of `vals` its capabilities (clause 12).
 pub fn apply(m: &mut Machine, f: Value, caps: u32, vals: &[Value]) with Watching {
-    let i = if usize::from(caps) <= vals.len() { asked_of(m, &vals[..caps]) } else { None };
+    let i = if usize::from(caps) <= vals.len() { allocator(m, &vals[..caps]) } else { None };
     let Some(i) = i else { return call::apply(m, f, vals) };
     let vals = m.keep(vals);
     ask(m, i, Start::Apply(f, vals))
@@ -92,14 +91,6 @@ pub fn unwound(m: &mut Machine, u: Unwind) -> Bool with Watching {
     false
 }
 
-// The allocator that a call given `caps` takes its frame from: the first of them, where another may
-// suspend.
-fn asked_of(m: &Machine, caps: &[Value]) -> Option<InstId> with Panic {
-    let i = allocator(m, caps)?;
-    for v in caps { if let Value::Cap(j) = *v && suspends(m, j) { return Some(i) } };
-    None
-}
-
 // The first allocator among `caps`, unless it is the root's.
 fn allocator(m: &Machine, caps: &[Value]) -> Option<InstId> with Panic {
     let c = m.code;
@@ -110,18 +101,6 @@ fn allocator(m: &Machine, caps: &[Value]) -> Option<InstId> with Panic {
         if c.serves(inst.effect, want) { return if inst.of is Of::Root { None } else { Some(i) } }
     };
     None
-}
-
-// Whether a clause of `i`, or of what it is given, is one that suspends.
-fn suspends(m: &Machine, i: InstId) -> Bool with Panic {
-    let c = m.code;
-    let inst = m.inst(i);
-    let Of::Handler(h) = inst.of else { return false };
-    for cl in rows(&c.clauses, c.handler(h).clauses) {
-        if cl.kind is Kind::Once | Kind::Linear { return true }
-    };
-    for v in m.kept(inst.caps) { if let Value::Cap(j) = *v && suspends(m, j) { return true } };
-    false
 }
 
 // Whether the running stack, from which code up to the delimiter of `i` was just taken, is in a
