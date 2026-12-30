@@ -32,7 +32,7 @@ Every number on this page is in this block, computed by `python3 scripts/guarant
 | 8.11 | `cont-capture` | 48 | 8 | yes | `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
 | 8.12 | `migration` | 229 | 0 | no | none |
 | 8.14 | `ambient` | 177 | 35 | yes | `w2_sound`, `kw_check_sound`, `w3_sound`, `kw_check_sound_W3`, `w4_sound` |
-| 8.16 | `data-race` | 325 | 0 | no | none |
+| 8.16 | `data-race` | 326 | 0 | no | none |
 | 8.17 | `generation` | 5 | 4 | yes | none |
 | 8.18 | `shape` | 90 | 51 | yes | `w4_sound` |
 | 8.19 | `fact` | 273 | 0 | no | none |
