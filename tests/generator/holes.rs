@@ -464,6 +464,7 @@ holes! { |o, d|
     callee_tells 30 [Loan, Store] (o);
     getter_past_row 30 [Loan] (o);
     element_leads_on 30 [Loan] (o);
+    lock_payload_mut 30 [Loan] (o);
     lock_writes_past 30 [Loan] (o);
     lock_stores_past 30 [Loan] (o);
     lent_past_name 30 [Loan] (o);
@@ -18257,6 +18258,31 @@ impl<S: Source> Gen<S> {
             "fn {name}() -> Int {{ let c = 1; let n = 2; {body} }}"
         ));
         let call = Val::int(format!("{name}()")).calling(true);
+        self.let_val(out, Ty::Int, call, 0.0);
+    }
+
+    /// Decision 17135 (R-Store clause 9): a lock's callback stores a borrow of `n` through the
+    /// `&mut` the payload is, or holds beside a number; then `n` is written and `r` read: R-Loan;
+    /// unchecked, frozen-referent. The twin, one draw in three, stores one of `c`: accepted,
+    /// quiet.
+    fn lock_payload_mut(&mut self, out: &mut Vec<String>) {
+        let Some(lk) = self.root_cap(CapK::Lock) else {
+            return;
+        };
+        let [g, name] = ["LpG", "lock_payload_mut"].map(|n| self.fresh(n));
+        let from = if self.rng.below(3) == 0 { "c" } else { "n" };
+        let (payload, made, at) = match self.rng.below(2) {
+            0 => ("&mut &Int".to_string(), "&mut r".to_string(), "**q"),
+            _ => {
+                self.items
+                    .push(format!("struct {g}: forget {{ m: &mut &Int, k: Int }}"));
+                (g.clone(), format!("{g} {{ m: &mut r, k: 1 }}"), "*(*q).m")
+            }
+        };
+        self.items.push(format!(
+            "fn {name}[lk: Lock]() -> Int {{ let c = 1; let n = 2; let r = &c; {{ let m = mutex<{payload}>({made}); lk.with_lock(&m, |q: &mut {payload}| -> Unit {{ {at} = &{from} }}) }}; n = 22; *r }}"
+        ));
+        let call = Val::int(format!("{name}[{lk}]()")).calling(true);
         self.let_val(out, Ty::Int, call, 0.0);
     }
 

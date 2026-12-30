@@ -3001,17 +3001,20 @@ impl<'p> Checker<'p> {
             };
             // Storage from outside holds a borrow of this code's own only where this code stored
             // it, so a store of one is judged where it lands though a loop's pass made it before.
-            let outside = nodes.iter().any(|&x| ctx.seam_position(x));
-            let ours = |o: usize| {
-                let one = std::iter::once(o);
-                outside && ctx.left_behind(flow, one, OpResult::default()).is_some()
-            };
-            let kept: BTreeSet<usize> = (kept.into_iter())
-                .filter(|&o| (!has.contains(&o) || ours(o)) && !mine.contains(&o))
-                .collect();
-            if !kept.is_empty() {
-                let nodes = nodes.iter().map(|&x| (x, None)).collect();
-                self.add_origins(ctx, flow, &nodes, &kept, None, span);
+            let (outside, here): (Landed, Landed) =
+                (nodes.iter().map(|&x| (x, None))).partition(|&(x, _)| ctx.seam_position(x));
+            for (nodes, outside) in [(outside, true), (here, false)] {
+                let none = OpResult::default();
+                let ours = |flow: &Flow, o: usize| {
+                    ctx.left_behind(flow, std::iter::once(o), none).is_some()
+                };
+                let kept: BTreeSet<usize> = (kept.iter().copied())
+                    .filter(|&o| !has.contains(&o) || outside && ours(flow, o))
+                    .filter(|o| !mine.contains(o))
+                    .collect();
+                if !nodes.is_empty() && !kept.is_empty() {
+                    self.add_origins(ctx, flow, &nodes, &kept, None, span);
+                }
             }
         }
     }
@@ -4900,6 +4903,20 @@ impl<'p> Checker<'p> {
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
             self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
+        }
+        // What it stored behind the payload's own `&mut`s lies where those point (clause 9).
+        let below: BTreeSet<usize> = (lent.iter().skip(2))
+            .flat_map(|&r| flow.reach(&(flow.origins(r) - brought)))
+            .filter(|o| gained.contains(o))
+            .collect();
+        if !below.is_empty()
+            && let Some(Ty::Borrow(_, payload, _)) = lent.first().map(|&r| ctx.locals[r].ty())
+        {
+            let held = holder
+                .iter()
+                .flat_map(|&x| ctx.held_in(flow, x).into_owned());
+            let past = self.written_past(ctx, flow, payload, &held.collect());
+            self.add_origins(ctx, flow, &past, &below, None, *span);
         }
         let mut stored = (lent.iter()).flat_map(|&r| flow.stores.range((r, 0)..=(r, usize::MAX)));
         if stored.any(|((_, o), _)| lent.contains(o))

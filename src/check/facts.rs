@@ -898,11 +898,16 @@ impl<'p> Checker<'p> {
                 kept(i) && q.deref && named(q) && !self.handle_free(ctx, flow, q, &mut unique)
             });
         };
-        let mut storage = match self.pure_place(ctx, place) {
-            Some(p) if !self_rooted(place) => (self.landing(ctx, flow, &lp, &p.ty).into_iter())
+        // Through the root's own borrow alone, where the store lands, not all that may hold; past
+        // one held there, all the root reaches.
+        let direct = (ctx.place_root_local(place))
+            .is_some_and(|r| ctx.through_root_borrow(place, r))
+            && !self.past_held_pointer(ctx, place);
+        let mut storage = match self.pure_place(ctx, place).filter(|_| direct) {
+            Some(p) => (self.landing(ctx, flow, &lp, &p.ty).into_iter())
                 .map(|(x, _)| x)
                 .collect(),
-            _ => self.place_storage(ctx, flow, place),
+            None => self.place_storage(ctx, flow, place),
         };
         // And where a pointer on the way may point (`Loan::repoint`).
         let may: Vec<usize> = (ctx.given(&storage))
