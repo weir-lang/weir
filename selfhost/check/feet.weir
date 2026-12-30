@@ -316,7 +316,7 @@ pub fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 
 // Whether storage of type `t` may itself hold a value of a type parameter: behind no borrow, though past a
 // box, a handle or a raw pointer, and in what no type shows.
-fn holds_param(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+pub fn holds_param(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     let met: HashSet<TyId> = HashSet::new();
     let left: Buf<TyId> = Buf::from_slice(&[t]);
     while let Some(t) = left.pop() {
@@ -695,12 +695,16 @@ const THROWS: &[u8] = b"throws ";
 // Adds them to `out`, of `g`.
 pub fn says(cx: &Cx, g: FnId, out: &mut Buf<u8>) with Alloc, Panic {
     for w in rows(&cx.prog.writes, cx.prog.fun(g).writes) {
-        let Write { param, field, whole, shape, at } = *w;
+        let Write { param, field, then, last, whole, shape, at } = *w;
         out.extend_from_slice(SETS);
         append_fmt(out, f"{param} {whole} {shape} ");
         if let Some(i) = at { append_fmt(out, &i) };
         out.push(b' ');
         if let Some(n) = field { out.extend_from_slice(cx.names.text(n)) } else { out.push(b'*') };
+        for f in [then, last] {
+            out.push(b'.');
+            out.extend_from_slice(cx.names.text(f ?? break))
+        };
         out.push(b'\n')
     };
     if cx.crossed.calls.contains(&cx.prog.fun(g).name) {
@@ -731,10 +735,17 @@ pub fn assigns(cx: &mut Cx, lines: &[u8]) -> Buf<Write> with Alloc, Panic {
     for l in lines.lines() {
         let l = l.strip_prefix(SETS) ?? continue;
         let parts: Buf<&[u8]> = l.split_str(b" ").collect();
-        let [param, whole, shape, at, field] = &parts[..] else { continue };
+        let [param, whole, shape, at, path] = &parts[..] else { continue };
+        let fields: Buf<&[u8]> = path.split_str(b".").collect();
+        let named = |cx: &mut Cx, i: usize| -> Option<Name> {
+            let f = fields[..].get(i).copied()?;
+            if f.is_empty() || f == b"*" { None } else { Some(cx.names.of(f)) }
+        };
         out.push(Write {
             param: number(*param) ?? continue,
-            field: if *field == b"*" { None } else { Some(cx.names.of(*field)) },
+            field: named(cx, 0),
+            then: named(cx, 1),
+            last: named(cx, 2),
             whole: *whole == b"true",
             shape: *shape == b"true",
             at: number(*at),

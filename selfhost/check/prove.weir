@@ -1236,6 +1236,7 @@ pub fn calls(cx: &mut Cx, args: &[Expr], ts: &[TyId], ret: TyId) with Alloc, Pan
     for a in args, &t in ts { unknown |= is_unknown(cx, a, t) };
     if unknown { hidden(cx) };
     codes_run(cx, args);
+    gains(cx, args, ts);
     let one = waits(cx, ts, None);
     let one = one.filter(|i| !cx.borrows(ret) || lends_elements(cx, ret, ts[*i]));
     keeps_all(cx, args, one)
@@ -1311,7 +1312,11 @@ pub fn touches(cx: &mut Cx, p: &Expr) with Alloc, Panic {
 
 // `e` is stored in a value, which keeps the `&mut` it may be.
 pub fn stores(cx: &mut Cx, e: &Expr) with Alloc, Panic {
-    if let Expr::Borrow(Mutability::Mut, p) = bare(e) { lends(cx, p) }
+    match bare(e) {
+        Expr::Borrow(Mutability::Mut, p) => lends(cx, p),
+        Expr::OnAbort(o) => stores(cx, &o.body),
+        _ => (),
+    }
 }
 
 // Local `l` is the closure `e`: a literal, just made, or a local that is one.
@@ -1457,7 +1462,9 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId], ret: TyId) with Allo
         if (some || w.field.is_none()) && let Some(p) = lent(cx, &args[k], None) {
             aim::sweeps(cx, &p)
         };
-        if let Some(p) = lent(cx, &args[k], w.field) { ran_on(cx, &p) }
+        let p = lent(cx, &args[k], w.field) ?? continue;
+        for f in [w.then, w.last] { if let Some(f) = f && !p.step(cx, f) { break } };
+        ran_on(cx, &p)
     };
     for &t in ts { brings(cx, t) };
     let met = hands::met(cx, f);
@@ -1478,6 +1485,7 @@ pub fn runs(cx: &mut Cx, f: Fn, args: &[Expr], ts: &[TyId], ret: TyId) with Allo
     if unknown { hidden(cx) };
     codes_run(cx, args);
     if cx.crossed.calls.contains(&f.name) { unseen(cx) };
+    gains(cx, args, ts);
     let one = waits(cx, ts, Some((f, &met)));
     let one = one.filter(|i| !(cx.borrows(ret) && keeps(cx, f, &met, ts[*i])));
     keeps_all(cx, args, one)
@@ -1503,6 +1511,25 @@ fn waits(cx: &mut Cx, ts: &[TyId], f: Option<(Fn, &Met)>) -> Option<usize> with 
     let at = one?;
     let Ty::Borrow(Mutability::Mut, u) = cx.ty(ts[at]) else { return None };
     if hands::may_write(cx, u) { None } else { one }
+}
+
+// What one operand may write, its callee may put a borrow in that another brings: the locals there may point
+// to all that this does.
+fn gains(cx: &mut Cx, args: &[Expr], ts: &[TyId]) with Alloc, Panic {
+    for a in args, &t in ts, i in 0usize.. {
+        // No code handed on stores a borrow (R-Escape clause 8).
+        if args.len() == 1 || cx.ty(t) is Ty::Fn(_) || !hands::may_write(cx, t) { continue };
+        if let Ty::Borrow(_, u) = cx.ty(t) && !cx.borrows(u) { continue };
+        let there: Buf<LocalId> = Buf::new();
+        for &to in &aim::within(cx, a) { aim::holder(cx, to, &mut there) };
+        if there.is_empty() { continue };
+        let brought: Buf<Aim> = Buf::new();
+        for b in args, &u in ts, j in 0usize.. {
+            if j == i || !cx.borrows(u) || cx.ty(u) is Ty::Fn(_) { continue };
+            brought.extend_from_slice(&aim::within(cx, b))
+        };
+        for &l in &there { aim::gains(cx, l, &brought) }
+    }
 }
 
 // Each `&mut` of a place among `args` is kept, but operand `one`.

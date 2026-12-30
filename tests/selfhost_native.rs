@@ -491,6 +491,13 @@ fn agree_alone(exe: &Path, k: usize, p: &Program) -> Verdict {
 /// The answers the programs with a choice run under: the indices of the `true` ones.
 const COINS: [&str; 5] = ["", "0", "1", "0,1", "0,1,2,3,4,5,6,7"];
 
+/// Whether `said` ends as one of the outcomes that the header of case `src` lists for its schedules.
+fn one_of(src: &str, said: &str) -> bool {
+    let listed = src.lines().find_map(|l| l.strip_prefix("//~ OUTCOMES "));
+    let ended = said.lines().find_map(|l| l.strip_prefix("outcome: "));
+    listed.is_some_and(|l| l.split(" | ").any(|o| Some(o.trim()) == ended))
+}
+
 /// Whether both sides of program `k` of the batch `exe` do the same, whatever its coins, and by the
 /// default ones on threads too.
 fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
@@ -562,8 +569,8 @@ fn agree(exe: &Path, k: usize, p: &Program) -> Verdict {
         // How many blocks it takes there may be the schedule's, `weir build`'s too.
         let left = |r: &Ran| r.blocks().map(|(_, left)| left);
         let same = got.as_ref().is_some_and(|g| {
-            (g.said == want.said || SCHEDULED.contains(&name))
-                && g.code == want.code
+            let listed = one_of(&p.src, &g.said) && g.code == native::report_status(&g.said);
+            (listed || (g.said == want.said || SCHEDULED.contains(&name)) && g.code == want.code)
                 && left(g) == left(&want)
         });
         if !same {

@@ -3522,6 +3522,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **A-clause-resumes-past-its-hop-and-its-finally** ✅ a clause that goes on past its `resume`, and a `finally` that resumes what is queued and guards that by a `par`; found by the mutate fuzz (decision 16992)
 
+**R-closure-guard-moves-captured-past-an-abort** ❌ W-Move: a guard past an abort in a closure moves what the closure captured: code that no path reaches is judged too (W-Move clauses 2 and 3, decision 17129; found by the fuzzer)
+
 **A-closure-own-cap-terminates** ✅ a closure's own capability says `terminates`, and what lends nothing is `unpinned` unsaid (decision 17055)
 
 **R-entryfact-written-past-an-exclusive-of-a-parameter** ❌ R-EntryFact, R-UnusedCap: a write of all that a parameter leads to, by an `&mut` of the parameter, ends what is known of its fields; found by the mutate fuzz (decision 16999)
@@ -3529,6 +3531,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-envelope-callback-handed-on-past-a-clause-that-holds** ❌ R-Envelope: a callback is run, or handed to a function, in the body of a `with` whose clause holds a value over its `resume`: it may not abort (decision 16992)
 
 **R-envelope-terminal-callback-suspends-narrows** ❌ R-Conform
+
+**R-escape-guard-reads-by-a-borrow-of-a-guards-local** ❌ R-Escape: a guard points an outer borrow at a local of its own, and the guard around it reads by it (R-Escape, decision 17129; found by the fuzzer, where the self-hosted checker halted)
 
 **A-escape-outer-guard-reads-what-the-inner-pointed-elsewhere** ✅ R-Edge clause 3: an abort that leaves the function runs two guards: the outer one reads the local through the borrow the inner one stored
 
@@ -3596,6 +3600,8 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-migrate-strict-handler-fixed** ❌ R-Migrate
 
+**R-migrate-task-by-an-executor-of-an-open-bound** ❌ R-Migrate: a function gives its argument to a task by an executor whose bound says neither `local` nor `cross`, and it is supplied a `cross` one: the argument may not borrow out of an `Rc` (R-Migrate clause 5, decision 17128; found by the fuzzer)
+
 **R-move-past-a-with-that-never-ends** ❌ W-Move: the same, and the value is used after (W-Move)
 
 **R-par-counter-written-in-a-nested-par** ❌ R-Par: a closure writes the counter of a `par` around the one whose branches call it (decision 16992)
@@ -3607,6 +3613,12 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 **R-rt-panic-is-fatal-supplied** ❌ R-BoundSupply: code within `realtime` is given the prelude's `PanicIsFatal`, whose clause formats and writes (R-BoundSupply)
 
 **R-shapestable-keep-store-past-a-struct-by-value** ❌ R-ShapeStable: an op that keeps its arguments is handed two elements of a buffer that a struct given by value borrows (decision 16994)
+
+**R-spawn-mutex-payload-replaced-under-a-lock** ❌ R-Spawn: `replace` under the lock puts a borrow of `*y` in the mutex that a task locks, and `y.v` is written after it (R-Spawn clause 14, decision 17127; found by the fuzzer)
+
+**R-spawn-mutex-payload-stored-by-a-callee** ❌ R-Spawn: the same by a function that is lent the payload under the lock (R-Spawn clause 14, decision 17127)
+
+**R-spawn-mutex-payload-swapped-under-a-lock** ❌ R-Spawn: the same by `swap` (R-Spawn clause 14, decision 17127)
 
 **R-spawn-portable-callback-fills-an-owner** ❌ R-Spawn: the task of a callee runs a callback that has an owner around it draw storage, on two threads (decision 16993)
 
@@ -9980,6 +9992,8 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 **A-migrate-callback-held-self-portable** ✅ `twice(|| -> Unit { io.readable() })` under `WorkStealing`
 
 **R-migrate-callback-held-self-token** ❌ R-Migrate
+
+**R-migrate-callback-held-where-the-bound-migrates** ❌ R-Migrate: a function whose bound says `migrates` waits and then calls its callback, whose closure uses what its caller cannot let move
 
 **R-migrate-callee-holds-closure-given-token** ❌ R-Migrate: `both` holds its closure argument `c` across its call of `f`, which migrates; `c` captures `g`, whose handler was given `h`, and `h`'s `once` op takes an `Rc` (R-Migrate clauses 11 and 12, decision 13691)
 
