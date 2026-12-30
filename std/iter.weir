@@ -47,7 +47,7 @@
 use buf::{Buf};
 use clone::{Clone};
 use cmp::{Eq, Ord, Order, Less, Equal, Greater};
-use fun::{Fn1, Fn2};
+use fun::{Fn0, Fn1, Fn2};
 use tuple::{};
 
 /// A source of items pulled one at a time; `for x in it` loops until `next` returns `None`.
@@ -882,6 +882,89 @@ pub fn rposition<I: DoubleEndedIterator + ExactSizeIterator, P: Fn(I::Item) -> B
             None => { return None },
         }
     }
+}
+
+/// The iterator `from_fn` returns: what the closure answers `Some` with.
+pub struct FromFn<F> {
+    f: F,
+}
+
+impl<F: Fn() -> Option<T>, T> Iterator for FromFn<F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> with F::E {
+        (self.f)()
+    }
+}
+
+/// The values `f` answers `Some` with, `f` called at each pull and its `None` the end (Rust's
+/// `from_fn`): an iterator with no type of its own, its state what `f` captures. `f` may be
+/// called again after its `None`; [`Iterator::fuse`] stops that. `from_fn(|| Some(…))` never
+/// ends (Rust's `repeat_with`). An iterator another function returns is a type with a `next`
+/// instead ([`Iterator`]), since a closure's type has no name.
+///
+/// The requests of a queue taken until it is empty, and the first two printed:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::iter::{from_fn};
+/// use std::string::{println};
+///
+/// fn main() -> usize with Alloc, Stdout {
+///     let queue: Buf<Str> = Buf::from_slice(&["low", "mid", "high"]);
+///     for job in from_fn(|| queue.pop()).take(2) { println(job) };
+///     queue.len()
+/// }
+///
+/// //> high
+/// //> mid
+/// //> outcome: value 1
+/// //> trace:
+/// ```
+pub fn from_fn<T, F: Fn() -> Option<T>>(f: F) -> FromFn<F> {
+    FromFn { f }
+}
+
+/// The iterator `successors` returns: a first value, then what the closure makes of each.
+pub struct Successors<T, F> {
+    next: Option<T>,
+    f: F,
+}
+
+impl<T: copy, F: Fn(T) -> Option<T>> Iterator for Successors<T, F> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> with F::E {
+        let x = replace(&mut self.next, None)?;
+        self.next = (self.f)(x);
+        Some(x)
+    }
+}
+
+/// `first`'s value, then what `f` makes of each value, until a `None` (Rust's `successors`):
+/// the links of a list or the parents of a node. `f` runs on a value as that value is pulled.
+/// Values are `copy`, an id or a borrow, so `f` takes them by value. Links that lead back to an
+/// earlier value never end.
+///
+/// The parents of node 3, up to the root, in a tree whose nodes hold their parent's place:
+///
+/// ```weir
+/// use std::iter::{successors};
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let parent = [None, Some(0), Some(0), Some(1)];
+///     for n in successors(Some(3), |n| parent.get(n).copied() ?? None) { println(&n) };
+/// }
+///
+/// //> 3
+/// //> 1
+/// //> 0
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn successors<T: copy, F: Fn(T) -> Option<T>>(first: Option<T>, f: F) -> Successors<T, F> {
+    Successors { next: first, f }
 }
 
 /// The iterator `rev` returns: the items from back to front.
