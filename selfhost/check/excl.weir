@@ -827,13 +827,16 @@ impl Lending {
         s
     }
 
-    // The type at `path` below storage of type `t`; `None` past a step no field is.
+    // The type at `path` below storage of type `t`, an array's elements having no step of their own; `None` past
+    // one that no type tells.
     pub fn at_path(&self, cx: &mut Cx, t: TyId, path: &[At]) -> Option<TyId> with Alloc, Panic {
         let t = t;
-        for a in path {
+        for a in path, i in 0usize.. {
             match a {
                 Any => break,
-                Field(f) => t = into::field(cx, t, *f)?,
+                Field(f) => t = into::field(cx, one_of(cx, t), *f)?,
+                // Some of the elements may be a slice of them.
+                Elements if i + 1 < path.len => t = stored_in(cx, one_of(cx, t))?,
                 _ => return None,
             }
         };
@@ -971,7 +974,8 @@ impl Lending {
             }
         };
         let own = self.own_in(&of, from);
-        let through = through.clone();
+        let came = through;
+        let through = came.clone();
         through.union_with(&own);
         through.union_with(&self.exclusive(&self.above(&own)));
         // One held below is the value's own too where its type may point there: a callee may have
@@ -988,6 +992,20 @@ impl Lending {
             };
             if fits {
                 mine.insert(d);
+            }
+        };
+        // A shared one that holds loans of others too, as what a call answered may, points by its own type.
+        if !mutable && any.is_some() && mine.len() > 1 {
+            let fit: BitSet<Dep> = BitSet::new();
+            for d in &mine {
+                if self.lies(cx, d, any) {
+                    fit.insert(d);
+                }
+            };
+            // Nor was it taken through those of others.
+            if !fit.is_empty() {
+                mine = fit;
+                through = came.clone()
             }
         };
         mine = self.top(&mine);
@@ -2084,7 +2102,7 @@ impl Lending {
         if let What::Loan(i) = self.web.what(d) { self.loans[i].reserved = reserved && excl };
         let behind = !reserved && cx.has_mut(t);
         if behind && !excl {
-            let more = self.behind(cx, &s.base);
+            let more = self.behind_all(cx, &s.base);
             let of = self.loan(d).expect("it was taken").at.clone();
             of.behind.union_with(&more);
             self.lends(d, &of, excl)
@@ -2346,7 +2364,7 @@ impl Lending {
         if at.part.is_none() || at.path.last() is Some(At::Elements | At::Any) { return };
         for x in &at.base {
             let t = self.stood(cx, x) ?? continue;
-            if among(cx, t, &at.path).is_some_and(|t| is_buffer(cx, t)) {
+            if self.at_path(cx, t, &at.path).is_some_and(|t| is_buffer(cx, one_of(cx, t))) {
                 return at.goes(At::Elements)
             }
         }
@@ -2449,28 +2467,20 @@ impl Lending {
     }
 }
 
-// The type at `path` below one of the elements of storage of type `t`, an array's having no step of their own;
-// `None` where nothing says it.
-fn among(cx: &mut Cx, t: TyId, path: &[At]) -> Option<TyId> with Alloc, Panic {
-    let one = |cx: &Cx, t: TyId| -> TyId {
-        let t = t;
-        while let Ty::Array(_, u) | Ty::Slice(u) = cx.ty(t) { t = u };
-        t
-    };
-    let t = one(cx, t);
-    for a in path {
-        let next = match a {
-            Field(f) => into::field(cx, t, *f)?,
-            Elements => {
-                let us: Buf<TyId> = Buf::new();
-                parts_of(&cx.prog, &mut cx.types, t, &mut us);
-                us.iter().find_map(|u| if let Ptr(_, e) = cx.ty(*u) { Some(e) } else { None })?
-            },
-            _ => return None,
-        };
-        t = one(cx, next)
-    };
-    Some(t)
+// The type of an element of an array or a slice of type `t`, at any depth; `t` where it is none.
+fn one_of(cx: &Cx, t: TyId) -> TyId with Panic {
+    let t = t;
+    while let Ty::Array(_, u) | Ty::Slice(u) = cx.ty(t) { t = u };
+    t
+}
+
+// The type of the elements of a buffer of type `t`.
+fn stored_in(cx: &mut Cx, t: TyId) -> Option<TyId> with Alloc, Panic {
+    let t = t;
+    while let Ty::Borrow(_, u) | Ty::Boxed(_, u) = cx.ty(t) { t = u };
+    let us: Buf<TyId> = Buf::new();
+    parts_of(&cx.prog, &mut cx.types, t, &mut us);
+    us.iter().find_map(|u| if let Ptr(_, e) = cx.ty(*u) { Some(e) } else { None })
 }
 
 // Whether the elements lent out of a value of type `t` lie behind a raw pointer that it holds, in no field
