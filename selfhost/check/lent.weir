@@ -292,8 +292,9 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
                 w.closure = Some((d, !r.u.gained.contains(&(p, p))))
             }
         };
+        let of = w.closure;
         if cx.feet.clause_learns(h, k, w) {
-            cx.meets.turns_all();
+            if let Some((d, _)) = of { cx.meets.turns_closure(d) };
             news = true
         }
     };
@@ -307,7 +308,7 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
 }
 
 // Whether something was learnt after turn `at` of what the unit's code runs.
-fn is_stale(cx: &Cx, at: u32) -> Bool {
+fn is_stale(cx: &Cx, at: u32) -> Bool with Alloc, Panic {
     let t = &cx.here.trace;
     cx.meets.is_glue_newer(at)
         || t.calls.iter().any(|c| {
@@ -316,6 +317,18 @@ fn is_stale(cx: &Cx, at: u32) -> Bool {
         || t.insts.iter().any(|i| {
             if let Installed(h) = i.from { cx.meets.is_newer(Whose::Handler(h), at) } else { false }
         })
+        // `feet::parts` asks of the closure that an operand is or borrows.
+        || cx.meets.is_closure_newer(None, at) && has_newer_closure(cx, at)
+}
+
+fn has_newer_closure(cx: &Cx, at: u32) -> Bool with Alloc, Panic {
+    for &t in &cx.here.trace.val_types() {
+        let t = if let Ty::Borrow(_, u) = cx.ty(t) { u } else { t };
+        if let Ty::Named(d, _, _) = cx.ty(t) && cx.meets.is_closure_newer(Some(d), at) {
+            return true
+        }
+    };
+    false
 }
 
 // Whether what the unit holds of its capability parameters, or calls its callbacks with, may be its callers'

@@ -830,14 +830,15 @@ pub fn exits(cx: &mut Cx, sure: &[usize]) with Alloc, Panic {
         if let Some(v) = &mut j.value { v.push(first) };
         for e in &exits, k in 0.. { if k < j.aborts.len() { j.aborts[k].at.push(e.at.at(l)) } }
     };
+    // Which of them may come, where the path of the value goes on beside.
+    let come: Buf<Bool> = Buf::new();
     if !cx.here.dead {
+        for e in &exits { come.push(lands(cx, e.of, to)) };
         for &l in &ls {
             if !(cx.here.flow.at(l) is At::Whole) { continue };
-            for e in &exits {
+            for e in &exits, k in 0usize.. {
                 // What one that is taken left of it is told where the two meet (`knows`).
-                if flow::differs(cx, l, &At::Whole, &e.at.at(l)).is_none() && lands(cx, e.of, to) {
-                    continue
-                };
+                if flow::differs(cx, l, &At::Whole, &e.at.at(l)).is_none() && come[k] { continue };
                 let rule = match e.at.at(l) {
                     Gone => Rule::Move,
                     At::Set(_) => Rule::Init,
@@ -848,11 +849,11 @@ pub fn exits(cx: &mut Cx, sure: &[usize]) with Alloc, Panic {
         }
     };
     if !j.rules.is_empty() { cx.here.joins.push(j) };
-    knows(cx, to, &ls, &exits);
+    knows(cx, &come, &ls, &exits);
     if !cx.here.dead {
         // By an abort that is taken here the path goes on, whether that by which alone it came is or not.
         if cx.here.flow.lands.is_some()
-            && exits.iter().any(|e| sure.contains(&e.of.from) || lands(cx, e.of, to))
+            && (come.contains(&true) || exits.iter().any(|e| sure.contains(&e.of.from)))
         {
             cx.here.flow.lands = None
         };
@@ -881,9 +882,16 @@ fn lands_on(cx: &mut Cx, to: CapId, sure: &[usize], ls: &Buf<LocalId>, exits: &B
     for &l in ls {
         kept.insert(l.0);
     };
-    let seen = exits.iter().any(|e| sure.contains(&e.of.from) || lands(cx, e.of, to));
-    for e in exits {
-        if seen && !sure.contains(&e.of.from) && !lands(cx, e.of, to) { continue };
+    // One by itself is all that comes.
+    let on: Buf<Bool> = Buf::new();
+    if exits.len() == 1 {
+        on.push(true)
+    } else {
+        for e in exits { on.push(sure.contains(&e.of.from) || lands(cx, e.of, to)) }
+    };
+    if !on.contains(&true) { for b in &mut on { *b = true } };
+    for e in exits, &on in &on {
+        if !on { continue };
         let there = e.at.truths.clone();
         there.leaves(&cx.here.terms, &kept);
         if cx.here.dead {
@@ -894,8 +902,7 @@ fn lands_on(cx: &mut Cx, to: CapId, sure: &[usize], ls: &Buf<LocalId>, exits: &B
     };
     // What two paths differ on is told where they join, if both are taken: of one that is, what it holds stays
     // known beside another that may not be.
-    for e in exits {
-        let on = !seen || sure.contains(&e.of.from) || lands(cx, e.of, to);
+    for e in exits, &on in &on {
         for &l in ls {
             let (here, there) = (cx.here.flow.at(l), e.at.at(l));
             if flow::differs(cx, l, &here, &there).is_some() {
@@ -917,16 +924,16 @@ fn lands_on(cx: &mut Cx, to: CapId, sure: &[usize], ls: &Buf<LocalId>, exits: &B
     cx.here.flow.lands = Some(Landing { of: Acts { to: last.to, ..from }, to })
 }
 
-// What the path of the value knows past the `with` of `to` is what the aborts to it among `exits` know too,
-// of the locals `ls`, which outlive it (R-OverflowFact clause 6).
-fn knows(cx: &mut Cx, to: CapId, ls: &Buf<LocalId>, exits: &Buf<Exit>) with Alloc, Panic {
+// What the path of the value knows past the `with` is what the aborts to it among `exits`, those that `come`
+// has, know too, of the locals `ls`, which outlive it (R-OverflowFact clause 6).
+fn knows(cx: &mut Cx, come: &Buf<Bool>, ls: &Buf<LocalId>, exits: &Buf<Exit>) with Alloc, Panic {
     if cx.here.dead { return };
     let kept: BitSet<u32> = BitSet::new();
     for &l in ls {
         kept.insert(l.0);
     };
-    for e in exits {
-        if !lands(cx, e.of, to) { continue };
+    for e in exits, &on in come {
+        if !on { continue };
         for &l in ls {
             let (here, there) = (cx.here.flow.at(l), e.at.at(l));
             if flow::differs(cx, l, &here, &there).is_none() {

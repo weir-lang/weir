@@ -448,6 +448,8 @@ struct Known {
     runs: Buf<(usize, usize, Span<ValId>)>,
     // The rows that may use each instance, in their order.
     named: Buf<Buf<usize>>,
+    // The locals that a row ends.
+    ended: BitSet<u32>,
 }
 
 // `rows`: that of each of `wants`, by which it is found.
@@ -564,6 +566,12 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
     };
     let nests = nesting(cx, f, &withs);
     let Uses { caps, .. } = uses;
+    let ended: BitSet<u32> = BitSet::new();
+    for r in &cx.here.trace.rows {
+        if let Act::Ends(l, _) = r.act && origin::is_local(l) {
+            ended.insert(l.0);
+        }
+    };
     let known = Known {
         lives,
         frees,
@@ -574,6 +582,7 @@ pub fn notes(cx: &mut Cx, f: &Follow, n: &Followed, m: &mut Moves) with Alloc, P
         at: wants.iter().map(|w| w.row).collect(),
         runs: again(cx),
         named: named(cx, &caps),
+        ended,
         uses: caps,
     };
     let rows: Buf<(usize, usize)> = Buf::with_capacity(wants.len());
@@ -1854,7 +1863,7 @@ fn glue_of(cx: &Cx, f: &Follow, known: &Known, of: LocalId, row: usize) -> Buf<B
     let Ty::Named(d, _, _) = cx.ty(cx.local_of(of).ty) else { return out };
     let takes = cx.prog.data(d).drop ?? return out;
     if takes.len == 0 { return out };
-    for r in &cx.here.trace.rows { if let Act::Ends(l, _) = r.act && l == of { return out } };
+    if known.ended.contains(of.0) { return out };
     let own = Buf::from_slice(rows(&cx.prog.caps, f.caps_of(cx, cx.here.row)));
     for c in rows(&cx.prog.caps, takes) {
         let want = (c.ty ?? continue).effect;

@@ -86,8 +86,6 @@ pub struct Feet {
     // What the entries of std's say that is written, and stored.
     read: HashMap<u32, Buf<Wrote>>,
     told: HashMap<u32, Buf<(u32, u32)>>,
-    // By function, whether it only moves values (`moves_values`).
-    moving: HashMap<u32, Bool>,
 }
 
 impl Clone for Feet = DeriveClone;
@@ -132,7 +130,6 @@ impl Feet {
             within: HashMap::new(),
             read: HashMap::new(),
             told: HashMap::new(),
-            moving: HashMap::new(),
         }
     }
 
@@ -212,6 +209,13 @@ pub fn seen_as(cx: &mut Cx, f: FnId, t: TyId) -> TyId with Alloc, Panic {
 
 // The type parameters of `f` whose values its code alone sees.
 fn blind(cx: &mut Cx, f: FnId) -> Buf<ParamId> with Alloc, Panic {
+    if let Some(ps) = cx.holds.blind.get(&f) { return ps.clone() };
+    let ps = blind_to(cx, f);
+    cx.holds.blind.insert(f, ps.clone());
+    ps
+}
+
+fn blind_to(cx: &mut Cx, f: FnId) -> Buf<ParamId> with Alloc, Panic {
     let f = cx.prog.fun(f);
     let named: Buf<TyId> = Buf::new();
     for c in rows(&cx.prog.caps, f.caps) {
@@ -330,7 +334,12 @@ pub fn lends(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     match cx.ty(t) {
         Ty::Borrow(_, _) => true,
         Ty::Fn(_) => false,
-        _ => cx.borrows(t) && borrows_bare(cx, t) && !holds_param(cx, t),
+        _ => {
+            if let Some(&b) = cx.holds.lending.get(t) { return b };
+            let b = cx.borrows(t) && borrows_bare(cx, t) && !holds_param(cx, t);
+            cx.holds.lending.insert(t, b);
+            b
+        },
     }
 }
 
@@ -363,9 +372,9 @@ const MOST: usize = 256;
 // that storage held: what each points to borrows by its type parameters alone, and other code that `f` runs
 // may put a borrow in no value of one of those (clause 19).
 pub fn moves_values(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
-    if let Some(&b) = cx.feet.moving.get(&f.0) { return b };
+    if let Some(&b) = cx.holds.moving.get(&f) { return b };
     let b = moves_only(cx, f);
-    cx.feet.moving.insert(f.0, b);
+    cx.holds.moving.insert(f, b);
     b
 }
 
@@ -466,7 +475,13 @@ fn mut_bare(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 // Whether an interface says of `f` what its result borrows: one that borrows by its type parameters alone,
 // given what lends such values.
 pub fn is_result_told(cx: &mut Cx, f: FnId) -> Bool with Alloc, Panic {
-    let f = cx.prog.fun(f);
+    if let Some(&b) = cx.holds.answers.get(&f) { return b };
+    let b = is_told_of(cx, cx.prog.fun(f));
+    cx.holds.answers.insert(f, b);
+    b
+}
+
+fn is_told_of(cx: &mut Cx, f: Fn) -> Bool with Alloc, Panic {
     if !is_plain(cx, f.ret) { return false };
     for i in 0..f.params.count() {
         if lends(cx, rows(&cx.prog.params, f.params)[i].ty) { return true }
@@ -488,8 +503,11 @@ pub fn is_plain(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
 
 // Whether a value of type `t` may hold a borrow where those of its type parameters hold none.
 fn borrows_bare(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    if let Some(&b) = cx.holds.bare.get(t) { return b };
     let bare = bare(cx, t);
-    cx.borrows(bare)
+    let b = cx.borrows(bare);
+    cx.holds.bare.insert(t, b);
+    b
 }
 
 // `t` where a type parameter stands for nothing.
