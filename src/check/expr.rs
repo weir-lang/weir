@@ -2645,7 +2645,7 @@ impl<'p> Checker<'p> {
             ctx.cap_writes.insert(CapWrite::SelfState);
             if let Some(s) = ctx.self_state {
                 let msg = || "this writes `self`, which a cross-thread child captures".to_string();
-                self.write_beside(ctx, flow, &BTreeSet::from([s]), span, msg);
+                self.write_beside(ctx, flow, (&BTreeSet::from([s]), None), span, msg);
             }
         }
         let Some(root) = ctx.place_root_local(place) else {
@@ -2676,7 +2676,8 @@ impl<'p> Checker<'p> {
         } else {
             BTreeSet::from([root])
         };
-        self.write_beside(ctx, flow, &targets, span, ctx.via(root));
+        let by = through.then(|| BTreeSet::from([root]));
+        self.write_beside(ctx, flow, (&targets, by.as_ref()), span, ctx.via(root));
     }
 
     /// The writes of drop glue a destruction (or a hand-on by value) of a value of type `ty`
@@ -2711,7 +2712,7 @@ impl<'p> Checker<'p> {
             let msg = || {
                 "this runs drop glue that writes, through the `&mut`s the destroyed value holds, what a cross-thread child captures".to_string()
             };
-            self.write_beside(ctx, flow, &written, span, msg);
+            self.write_beside(ctx, flow, (&written, None), span, msg);
         }
         written
     }
@@ -2795,7 +2796,8 @@ impl<'p> Checker<'p> {
         let t = self.held_writes(ctx, flow, id, (Grain::Nodes, Writes::All));
         if !t.is_empty() {
             let atoms = self.held_writes(ctx, flow, id, (Grain::Atoms, Writes::All));
-            self.write_beside(ctx, flow, &atoms, span, ctx.via(id));
+            let by = BTreeSet::from([id]);
+            self.write_beside(ctx, flow, (&atoms, Some(&by)), span, ctx.via(id));
             let l = &ctx.locals[id];
             // Writing elements through an `Element` node keeps the storage's shape.
             if let Some((writers, written)) = shapes

@@ -1029,7 +1029,11 @@ impl<'p> Checker<'p> {
                 (Runs::Task, Some(&Binding::Local(id))) => self.live_later(ctx, &ctx.locals[id]),
                 (Runs::Task, Some(Binding::Cap(_) | Binding::Region(_)) | None) => true,
             };
-            if self.has_mut_borrow(t) && !written.contains(n.as_str()) && shared {
+            if self.has_mut_borrow(t)
+                && !written.contains(n.as_str())
+                && shared
+                && !self.lends_locked(t)
+            {
                 let msg = match runs {
                     Runs::Task => format!(
                         "the child may start on another thread, and it captures `{n}: {t}`, an exclusive borrow it may write through: a data race"

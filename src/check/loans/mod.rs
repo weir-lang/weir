@@ -2078,7 +2078,7 @@ impl Checker<'_> {
                 ctx.cap_writes.insert(w);
             }
         }
-        self.write_beside_but(ctx, flow, (holders, behind), span, msg);
+        self.write_beside_but(ctx, flow, ((holders, None), behind), span, msg);
     }
 
     /// Whether the storage `r` stands for is reached by a value of type `t`.
@@ -2119,12 +2119,13 @@ impl Checker<'_> {
     /// `Ctx::beside`). The one comparison of every write, whatever brought the code here: an
     /// assignment, a callee, a closure called or handed on, a capability's clauses, a pending
     /// child where it may start, drop glue, an allocation through an owner. `msg` says what
-    /// writes, for a child.
+    /// writes, for a child. Beside `targets`, what the code reaches them by, where it may be a
+    /// mutex that the other reaches them by too (`races`).
     pub(super) fn write_beside(
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
-        targets: &BTreeSet<usize>,
+        targets: super::gates::Side<'_>,
         span: Span,
         msg: impl Fn() -> String,
     ) {
@@ -2137,12 +2138,24 @@ impl Checker<'_> {
         &mut self,
         ctx: &Ctx,
         flow: &Flow,
-        (targets, behind): (&BTreeSet<usize>, Option<(usize, Storage)>),
+        ((targets, by), behind): (super::gates::Side<'_>, Option<(usize, Storage)>),
         span: Span,
         msg: impl Fn() -> String,
     ) {
-        if targets.iter().any(|&x| ctx.beside.shares(x)) {
-            self.err(Rule::Par, span, PAR_RACE);
+        let mut shared = (targets.iter().copied())
+            .filter(|&x| ctx.beside.shares(x))
+            .peekable();
+        if shared.peek().is_some() {
+            let apart = match (by, &ctx.beside.par) {
+                (Some(by), Some(Par::Branch { named, .. })) => {
+                    let by = self.gates(ctx, flow, by);
+                    shared.all(|x| self.one_lock(ctx, x, (&by, named)))
+                }
+                _ => false,
+            };
+            if !apart {
+                self.err(Rule::Par, span, PAR_RACE);
+            }
         }
         for c in ctx.in_scope() {
             let l = &ctx.locals[c];
@@ -2160,7 +2173,12 @@ impl Checker<'_> {
             {
                 reach.remove(s);
             }
-            if self.atoms_meet(ctx, flow, &reach, targets) {
+            if self.races(
+                ctx,
+                flow,
+                (targets, by),
+                (&reach, Some(flow.origins(c))),
+            ) {
                 self.err_noted(Rule::Spawn, span, msg(), LocalInfo::held_note(l));
             }
         }

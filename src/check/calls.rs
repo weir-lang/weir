@@ -1544,7 +1544,7 @@ impl<'p> Checker<'p> {
                         "this writes, through the `&mut`s {i} holds, what a cross-thread child captures"
                     )
                 };
-                self.write_beside(ctx, flow, &to, a.span, msg);
+                self.write_beside(ctx, flow, (&to, None), a.span, msg);
             }
             out.writers.push(writer);
             let at_literal = literal_value(a).then(|| {
@@ -1850,7 +1850,7 @@ impl<'p> Checker<'p> {
         for &h in held {
             let writes = self.code_runs(ctx, flow, h);
             if !writes.is_empty() {
-                self.write_beside(ctx, flow, &writes, span, ctx.via(h));
+                self.write_beside(ctx, flow, (&writes, None), span, ctx.via(h));
             }
             let puts = ctx.held_puts(h);
             for r in puts.all {
