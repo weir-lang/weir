@@ -5522,6 +5522,10 @@ A write in a `par` branch is compared with what the branches share by the storag
 
 **R-par-branch-alias-shared-mut** ❌ R-Par: a `par` branch binds the `&mut` the branches share to a local of its own and writes through that
 
+**R-par-branch-writes-by-a-value-made-there** ❌ R-Par: the branches of a `par` write what they share by a struct made of its `&mut` and handed to a callee, and under the lock of a mutex made of it, there and in a callee
+
+**A-par-branch-writes-its-own-by-a-value-made-there** ✅ R-Par: the same in branches that each have the storage (value 0)
+
 **R-par-closure-literal-callee** ❌ R-Par: a closure literal a `par` branch hands to a callee writes through the shared `&mut` it captures
 
 **R-par-closure-moved-shared-mut** ❌ R-Par: a closure a `par` branch calls by name binds the `&mut` the branches share to a local of its own and writes through that

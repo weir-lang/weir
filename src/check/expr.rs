@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use super::loanstate::Spot;
-use super::places::{Landing, NODE_MOVE, RegionStore, derefs, is_handle_target, is_node};
+use super::places::{Landing, NODE_MOVE, RegionStore, is_handle_target, is_node};
 use super::*;
 
 /// The passes an outermost loop's fixpoint may run, its nested loops' passes included, before
@@ -2663,11 +2663,11 @@ impl<'p> Checker<'p> {
                 false => CapWrite::Local(root),
             });
         }
-        // Through a borrow a field holds (`*s.r`), it lands on what that borrow points at,
-        // which the root's origins name, or in a box the root holds.
+        // Through a borrow a field holds (`*s.r`, `s.r.v`), it lands on what that borrow points
+        // at, which the root's origins name, or in a box the root holds.
         let targets = if through {
             ctx.reach_atoms(flow, flow.origins(root))
-        } else if derefs(place) {
+        } else if self.passes(ctx, place, |_| true) {
             let mut t = ctx.reach_atoms(flow, flow.origins(root));
             t.insert(root);
             t

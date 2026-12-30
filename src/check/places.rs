@@ -207,16 +207,6 @@ fn points_away(t: &Ty) -> bool {
     matches!(t, Ty::Borrow(..) | Ty::RRef(..) | Ty::Gen(..) | Ty::Rc(..))
 }
 
-/// Whether `place` dereferences on its path: through a borrow a field of its root holds
-/// (`*s.r`), its storage is that borrow's referent, which the root's origins name.
-pub(super) fn derefs(place: &Expr) -> bool {
-    match &place.kind {
-        ExprKind::Deref(..) => true,
-        ExprKind::Field(b, _) | ExprKind::ReflectField(b, _) => derefs(b),
-        _ => false,
-    }
-}
-
 impl<'p> Checker<'p> {
     /// Whether a value of `t` may be storage of a type parameter's instance: `t` names a type
     /// parameter and is not `copy`, so an instance may make it a value in any region.

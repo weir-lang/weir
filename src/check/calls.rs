@@ -1533,6 +1533,18 @@ impl<'p> Checker<'p> {
                 let written = written.filter(|_| info.closure.is_none());
                 let shapes = (!kept).then_some((&writers[..], written));
                 self.run_writes(ctx, flow, r, shapes, a.span);
+            } else if holds && !matches!(info.ty, Ty::Fn(..) | Ty::Borrow(Mutability::Shared, ..)) {
+                // One made here writes as a local holding it would; a mutex it lends is told of
+                // by its footprint (`lock_ends_loans`).
+                let ws = (Grain::Atoms, Writes::All);
+                let to = self.value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws);
+                let msg = || {
+                    let i = crate::syntax::call_arg(span, i + 1);
+                    format!(
+                        "this writes, through the `&mut`s {i} holds, what a cross-thread child captures"
+                    )
+                };
+                self.write_beside(ctx, flow, &to, a.span, msg);
             }
             out.writers.push(writer);
             let at_literal = literal_value(a).then(|| {
