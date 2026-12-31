@@ -34,7 +34,7 @@
 // points (`get`, `None` elsewhere). No row here has `Panic`: an index the facts cannot prove is
 // re-tested.
 use buf::{Buf};
-use bytes::{Lines, ParseIntError, SplitStr, ascii_lower, ascii_upper, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, lines, rfind, shortest_decimal, splitn_utf8};
+use bytes::{Lines, ParseIntError, SplitStr, ascii_lower, ascii_upper, decimal_exponent, decimal_tail, digit_pair_byte, eq_ignore_ascii_case, find, lines, rfind, shortest_decimal, shortest_f32, splitn_utf8};
 use clone::{Clone};
 use cmp::{Eq, Ord, Hash, Hasher, KeyView};
 use default::{Default};
@@ -2756,32 +2756,27 @@ impl Big {
     }
 }
 
-// A `k` with `10^(k-1) < v · 2^exp <= 10^(k+1)`, `0 < v` (`flt2dec::estimate_scaling_factor`):
-// `floor((bits(v - 1) + exp) · log₁₀ 2)`, never above the truth.
-fn estimate(v: u64, exp: i64) -> i64 {
-    let bits = 64 -% (v -% 1).leading_zeros().wrap::<i64>();
-    let t = (bits +% exp) *% 1292913986;
-    t >> 32
-}
-
 // Writes `c` at `at` of `b`; the next position.
 fn put(b: &mut [u8], at: usize, c: u8) -> usize {
     b.set(at, c);
     at +% 1
 }
 
-// The decimal digit count of `0 < v < 10^17`.
+// The decimal digit count of `0 < v < 10^17`: `std::num`'s `ilog10` and one, with no branch on how
+// many of up to five digits there are, which a processor cannot guess. A copy, since a program that
+// prints is not to load that module for it.
 fn dec_len(v: u64) -> usize {
-    if 100000000 <= v { return 8 +% dec_len(v / 100000000) };
-    if v < 10000 {
-        if v < 100 { if v < 10 { 1usize } else { 2usize } } else if v < 1000 { 3 } else { 4 }
-    } else if v < 1000000 {
-        if v < 100000 { 5usize } else { 6usize }
-    } else if v < 10000000 {
-        7
-    } else {
-        8
-    }
+    let n = 1usize;
+    let w = v;
+    if 10000000000 <= w {
+        w /= 10000000000;
+        n = 11
+    };
+    if 100000 <= w {
+        w /= 100000;
+        n +%= 5
+    };
+    n +% (((w +% 393206) & (w +% 524188) ^ (w +% 916504) & (w +% 514288)) >> 17).wrap::<usize>()
 }
 
 // Writes the last `n` decimal digits of `v` at `b[end - n..end]`, as far as they fit, two a step
@@ -3031,13 +3026,6 @@ fn put_fixed(f: u64, be: u64, hidden: u64, bias: i64, p: usize) with Fmt {
     }
 }
 
-// Whether the last `len` bytes of `text`, digits, are a one and zeros.
-fn is_power(text: &[u8; 1120], len: usize) -> Bool {
-    if len == 0 || 1120 < len || text[1120 - len] != 49 { return false };
-    for i in 1121 - len..1120 { if text[i] != 48 { return false } };
-    true
-}
-
 // Writes the finite nonnegative float of fraction `f` and biased exponent `be` with `p` digits
 // after its first significant one and an exponent, its exact value rounded half to even (Rust's
 // `{:.pe}`): `1.23e4`, `0.00e0`; `E` for the exponent when `upper`.
@@ -3055,42 +3043,23 @@ fn put_exp_exact(f: u64, be: u64, hidden: u64, bias: i64, p: usize, upper: Bool)
         return
     };
     let sh = if e2 < 0 { 0 -% e2 } else { 0i64 };
-    let want = p.wrap::<i64>() +% 1;
-    // `k`, the exponent of the first digit: the estimate is it or one off, and a rounding that
-    // carries (`9.99` to `10.0`) moves it up one. Under a `k` one too high a value rounds to a power
-    // of ten too (`9.5` to `10`, as if `1.0e1`), so that answer stands only once the `k` below it,
-    // `low`, has had too many digits.
-    let k = estimate(mant, e2);
+    let k = decimal_exponent(mant, e2);
+    let s = p.wrap::<i64>() -% k;
+    let exact = if sh < s { sh } else { s };
+    let zeros = s -% exact;
     let text = [0u8; 1120];
-    let len = 0usize;
-    let zeros = 0i64;
-    let low = false;
-    for _t in 0..4 {
-        let s = p.wrap::<i64>() -% k;
-        let exact = if sh < s { sh } else { s };
-        len = exact_digits(mant, e2, exact, &mut text);
-        zeros = s -% exact;
-        // `0`, a value rounded to nothing, has no digit.
-        let got = if len == 1 && text[1119] == 48 { 0i64 } else { len.wrap::<i64>() +% zeros };
-        if got < want {
-            k -%= 1
-        } else if want < got {
-            k +%= 1;
-            low = true
-        } else if low || !is_power(&text, len) {
-            break
-        } else {
-            k -%= 1;
-            low = true
-        }
-    };
+    let len = exact_digits(mant, e2, exact, &mut text);
+    // A rounding that carries (`9.99` to `10.0`) moves the exponent up one and leaves a zero over.
+    let carried = len == p +% 2;
+    if carried { k +%= 1 };
+    let end = if carried { 1119usize } else { 1120 };
     let start = 1120 -% len;
     let first = start +% 1;
-    if start < first <= 1120 {
+    if start < first <= end <= 1120 {
         Fmt.put(Utf8View { b: &text[start..first] });
         if 0 < p {
             put_str(".");
-            if first < 1120 { Fmt.put(Utf8View { b: &text[first..] }) };
+            if first < end { Fmt.put(Utf8View { b: &text[first..end] }) };
             if 0 < zeros { put_fill('0', zeros.wrap::<usize>()) }
         }
     };
@@ -3177,7 +3146,14 @@ impl Display for Plain {
 pub fn put_f32(b: &mut [u8], i: usize, v: f32) -> usize {
     let x = u64::from(v.to_bits());
     let be = x >> 23 & 255;
-    put_float(b, i, x >> 31 == 1, be, x & 8388607, 255, 8388608, -149i64, -5i64, 13, true)
+    let f = x & 8388607;
+    let neg = x >> 31 == 1;
+    if be == 255 || be == 0 && f == 0 {
+        return put_float(b, i, neg, be, f, 255, 8388608, -149i64, -5i64, 13, true)
+    };
+    let (mant, exp) = exact_of(f, be, 8388608, -149i64);
+    let at = if neg { put(b, i, 45) } else { i };
+    put_short(b, at, shortest_f32(mant, exp, f == 0 && 1 < be), -5i64, 13)
 }
 
 // The same three impls `std::cmp` gives `&[u8]`, over the bytes.

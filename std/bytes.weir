@@ -2213,12 +2213,13 @@ pub fn f32_from_decimal(w: u64, q: i64) -> f32 {
 /// The shortest decimal `(w, q)`, `w · 10^q`, that reads back as the float `mant · 2^exp`, the
 /// closest of those, `w` with no zero at its end: what a float's `Display` and
 /// [`std::string::put_f64`] share, the other way from [`f64_from_decimal`]. `mant` is above 0 and
-/// below 2^53, and `exp` its last bit's place: `(5404319552844595, -54)` is 0.3, `(1, -1074)` the
-/// least `f64`. `closer` says that the next float below is half as far as the next above, as it is
-/// from a power of two; `even` takes the even `w` of two as close, where Rust's `Display` takes the
-/// greater. Exact, with a dozen multiplications and no loop but the one that takes the zeros off.
+/// below 2^53, and `exp`, its last bit's place, in `-1074..=971`: `(5404319552844595, -54)` is 0.3,
+/// `(1, -1074)` the least `f64`; for an `exp` outside them the answer means nothing. `closer` says
+/// that the next float below is half as far as the next above, as it is from a power of two; `even`
+/// takes the even `w` of two as close, where Rust's `Display` takes the greater. Exact, with a dozen
+/// multiplications.
 // Schubfach [Raffaello Giulietti, "The Schubfach way to render doubles", 2021; as Alexander Bolz's
-// `schubfach.cc` has it]. The numbers that read back as the float span one unit of its last bit, so
+// `schubfach.cc` has it, under the Boost licence in THIRD-PARTY.md]. The numbers that read back as the float span one unit of its last bit, so
 // with `10^k` the greatest power of ten no longer than that unit, they hold one multiple of
 // `10^(k+1)` at most, and else one or two of `10^k` around the float. Everything is compared in
 // quarters of `10^k`, each rounded to odd, which keeps an exact tie apart from its neighbours.
@@ -2237,13 +2238,9 @@ pub fn shortest_decimal(mant: u64, exp: i64, closer: Bool, even: Bool) -> (u64, 
     // An odd float does not own the ends of its interval.
     let odd = mant & 1;
     let c = mant << 2;
-    let (a, z) = (c -% (if closer { 1 } else { 2 }) << h, c +% 2 << h);
-    // The power's high word is enough for an `f32`.
-    let narrow = mant >> 24 == 0 && -149i64 <= exp;
-    let g = hi +% (if lo != 0 { 1 } else { 0 });
-    let v = if narrow { times_odd_short(g, c << h) } else { times_odd(hi, lo, c << h) };
-    let least = (if narrow { times_odd_short(g, a) } else { times_odd(hi, lo, a) }) +% odd;
-    let most = (if narrow { times_odd_short(g, z) } else { times_odd(hi, lo, z) }) -% odd;
+    let least = times_odd(hi, lo, c -% (if closer { 1 } else { 2 }) << h) +% odd;
+    let v = times_odd(hi, lo, c << h);
+    let most = times_odd(hi, lo, c +% 2 << h) -% odd;
     let s = v >> 2;
     if 10 <= s {
         let t = s / 10;
@@ -2266,6 +2263,36 @@ fn times_odd(hi: u64, lo: u64, c: u64) -> u64 {
     hi.mul_high(c) +% (if y < x { 1 } else { 0 }) | if 1 < y { 1 } else { 0 }
 }
 
+/// [`shortest_decimal`] of an `f32`, a tie to the even `w`: `mant` is below 2^24 and `exp` in
+/// `-149..=104`. What [`std::string::put_f32`] writes, for which it is a little faster.
+// The same steps with the high word of the power alone, which is enough for so short a `mant`, and
+// both answers worked out before one is taken: which it is, a processor cannot guess.
+pub fn shortest_f32(mant: u64, exp: i64, closer: Bool) -> (u64, i64) {
+    let whole = (0 -% exp).wrap::<u64>();
+    if whole < 64 && whole <= mant.trailing_zeros() { return without_zeros(mant >> whole, 0) };
+    let k = (exp *% 1262611 -% if closer { 524031 } else { 0 }) >> 22;
+    let p = 0 -% k;
+    let h = ((p *% 1741647 >> 19) +% exp +% 1).wrap::<u64>() & 63;
+    // One above the power cut to 64 bits, unless the power is that.
+    let g = pow5_word(p, 0) +% (if p < 0 || 27 < p { 1 } else { 0 });
+    let odd = mant & 1;
+    let c = mant << 2;
+    let least = times_odd_short(g, c -% (if closer { 1 } else { 2 }) << h) +% odd;
+    let v = times_odd_short(g, c << h);
+    let most = times_odd_short(g, c +% 2 << h) -% odd;
+    let s = v >> 2;
+    let t = s / 10;
+    let up = 40 *% t +% 40 <= most;
+    let short = (10 <= s) & ((least <= 40 *% t) != up);
+    let over = 4 *% s +% 4 <= most;
+    // Past the middle of the two, or on it and `s` odd.
+    let past = 3 <= (v & 3) +% (s & 1);
+    let above = if (least <= 4 *% s) != over { over } else { past };
+    let long = s +% (if above { 1 } else { 0 });
+    let w = if short { t +% (if up { 1 } else { 0 }) } else { long };
+    without_zeros(w, if short { k +% 1 } else { k })
+}
+
 // As `times_odd` with the 128-bit product of `g` and `c`, `c` below 2^31.
 fn times_odd_short(g: u64, c: u64) -> u64 {
     g.mul_high(c) | if 1 < g *% c >> 32 { 1 } else { 0 }
@@ -2284,6 +2311,23 @@ fn without_zeros(w: u64, q: i64) -> (u64, i64) {
         q +%= 2
     };
     if w % 10 == 0 { (w / 10, q +% 1) } else { (w, q) }
+}
+
+/// The place of the first digit of `mant · 2^exp`, `e` with `10^e <= mant · 2^exp < 10^(e+1)`: 2 for
+/// 100, -1 for 0.3. `mant` is above 0, and `exp` in `-1074..=971`. Exact: a comparison with a power
+/// of ten, where the logarithm of a float next to one is rounded.
+pub fn decimal_exponent(mant: u64, exp: i64) -> i64 {
+    let lz = mant.leading_zeros() & 63;
+    let m = mant << lz;
+    // `m · 2^(two - 63)`, `m` in `2^63..2^64`; `10^k` is at most `2^two`, and `10^(k+2)` past it.
+    let two = exp +% 63 -% lz.wrap::<i64>();
+    let k = two *% 1262611 >> 22;
+    // `10^(k+1)` so written, its low word 0 only where it has no more bits.
+    let next = k +% 1;
+    let place = next *% 1741647 >> 19;
+    let hi = pow5_word(next, 0);
+    let reached = place < two || place == two && (hi < m || hi == m && pow5_word(next, 1) == 0);
+    if reached { next } else { k }
 }
 
 /// Parses a decimal `f64`, correctly rounded (the nearest, ties to even; `inf` past the largest,
