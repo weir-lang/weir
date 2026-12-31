@@ -189,10 +189,10 @@ impl<'a> Decls<'a> {
         };
         for (fi, file) in files.iter().enumerate() {
             let f = file.file;
-            for (ii, declared) in file.items.iter().enumerate() {
+            for ii in 0..taken.count(files, fi) {
                 let whole = taken.whole(files, fi, ii);
                 let own = whole.is_some();
-                let item = whole.unwrap_or(declared);
+                let item = whole.unwrap_or_else(|| &file.items[ii]);
                 let mut alloc = || {
                     let id = ItemId(prog.items.len() as u32);
                     prog.items.push(Default::default());
@@ -668,6 +668,9 @@ fn lower_set(
         Std::Whole => Materialised::All,
         Std::Reached(written) => materialise(&env, source_files, files, opaque, written),
     };
+    for (file, c) in taken.lifted(files) {
+        env.register_lifted(file, c);
+    }
     let expanded = super::assoc::expand_impls(&mut env, taken.items(files));
     let mut not_taken = FxSet::default();
     let mut d = Decls::collect(

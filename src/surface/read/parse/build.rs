@@ -54,13 +54,13 @@ pub fn build(file: FileId, src: &str, root: &Node) -> Result<File, Vec<SurfaceEr
 /// checks each file with `build`): its every program skips the scan. `bodies` is how `root`
 /// was parsed (`parse_tokens`).
 pub fn build_std(file: FileId, src: &str, root: &Node, bodies: Bodies) -> File {
-    Builder::new(file, src).file(root, bodies)
+    Builder::of_std(file, src).file(root, bodies)
 }
 
 /// A reached std item and its lifted constants. `index` counts written items, not `use` lines,
 /// so a `const _` has the same name as in a whole-file build.
 pub fn build_std_item(file: FileId, src: &str, node: &Node, index: usize) -> (Item, Vec<Item>) {
-    let builder = Builder::new(file, src);
+    let builder = Builder::of_std(file, src);
     let item = builder.item(node, index);
     (item, builder.lifted.into_inner())
 }
@@ -73,6 +73,9 @@ fn unquote(lit: &str) -> &str {
 struct Builder<'s> {
     file: FileId,
     src: &'s str,
+    /// Whether what is lifted is named by its place in the file and no count: an item of std
+    /// built alone names it as the whole file does.
+    by_place: bool,
     /// The `const` items expressions written in place elaborate to, in the order met
     /// (`lift_const`).
     lifted: std::cell::RefCell<Vec<Item>>,
@@ -157,6 +160,7 @@ impl<'s> Builder<'s> {
         Builder {
             file,
             src,
+            by_place: false,
             lifted: Default::default(),
             refused: Default::default(),
             malformed: Default::default(),
@@ -165,6 +169,19 @@ impl<'s> Builder<'s> {
             block_const_count: Default::default(),
             cmp_temps: Default::default(),
         }
+    }
+
+    /// The builder of a file of the embedded std, or of an item of one.
+    fn of_std(file: FileId, src: &'s str) -> Self {
+        Builder {
+            by_place: true,
+            ..Self::new(file, src)
+        }
+    }
+
+    /// The number of what is lifted at `at`, the `count`th of its kind.
+    fn number(&self, at: Span, count: usize) -> usize {
+        if self.by_place { at.lo as usize } else { count }
     }
 
     /// The inline hint member `n` is written with (surface.md §3), when it takes one: `refusal`
@@ -354,7 +371,7 @@ impl<'s> Builder<'s> {
             LiftedFrom::Default => unreachable!("a default is lifted by `field_default`"),
         };
         let name = Ident {
-            name: format!("{prefix}__{}", self.lifted.borrow().len()),
+            name: format!("{prefix}__{}", self.number(span, self.lifted.borrow().len())),
             span: at,
         };
         self.push_lifted(name, ty, e, span, Lifted { shown, from })
@@ -421,7 +438,7 @@ impl<'s> Builder<'s> {
         let mut scope = self.block_consts.borrow_mut();
         let outer = scope.len();
         for c in n.child_nodes_of(SyntaxKind::Const) {
-            let name = self.first_ident(c).name;
+            let Ident { name, span } = self.first_ident(c);
             if name == "_" {
                 continue;
             }
@@ -431,6 +448,7 @@ impl<'s> Builder<'s> {
                 None => {
                     let k = self.block_const_count.get();
                     self.block_const_count.set(k + 1);
+                    let k = self.number(span, k);
                     // No module's name starts with a digit, so none's item is spelled so.
                     format!("{name}__{k}b")
                 }
@@ -465,7 +483,7 @@ impl<'s> Builder<'s> {
             true => {
                 let k = self.block_const_count.get();
                 self.block_const_count.set(k + 1);
-                name.name = format!("check__{k}b");
+                name.name = format!("check__{}b", self.number(name.span, k));
                 LiftedFrom::Check
             }
             false => LiftedFrom::Block,

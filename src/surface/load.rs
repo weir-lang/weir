@@ -221,6 +221,9 @@ impl Loading<'_> {
         // A surface program outside std loads what it names of std (decision 8700); std's own
         // modules, as the entry, and a Core W file's `use` lines see all of it.
         let lazy = opts.std != StdLoad::Whole && !core && in_std == Some(false);
+        // Nor does one of std, as the entry, see more than its `use` lines bring: what it names else
+        // no program that uses it has loaded.
+        let std_alone = opts.std != StdLoad::Whole && !core && in_std == Some(true);
         let outside_std = !core && in_std == Some(false);
         // A program outside std loading all of it is lowered over std's lowering, which the process
         // keeps (`lower::StdBase`), building none of std's files unless it builds that lowering.
@@ -264,13 +267,16 @@ impl Loading<'_> {
                 // and `std::debug` when one writes a hole `{x:?}` (decision 10600); `std::bytes`
                 // when one names a method of a byte view.
                 let debug = ld.shows_debug(sources);
-                let named = match lazy {
+                let named = match lazy || std_alone {
                     true => {
-                        let mut named = ld.prelude_named(sources, &mut written);
+                        let mut named = match lazy {
+                            true => ld.prelude_named(sources, &mut written),
+                            false => vec![false; PRELUDE_TYPE_MODULES.len()],
+                        };
                         named.extend(IMPLICIT_STD_MODULES.iter().map(|_| true));
-                        named.push(ld.interpolates());
-                        named.push(names_byte_method(written.as_ref()));
-                        named.extend(debug.then_some(true));
+                        named.push(lazy && ld.interpolates());
+                        named.push(lazy && names_byte_method(written.as_ref()));
+                        named.extend(debug.then_some(lazy));
                         named
                     }
                     false => Vec::new(),
