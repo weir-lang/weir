@@ -774,8 +774,10 @@ fn world_programs_explore_one_outcome() {
 /// that of the run whose charge was journaled, which every replay answers: 3 when the charge's
 /// record kept its two refusals (`search_durable_refusals.weir`). A crash at a `close` with
 /// something to bring to the disk leaves each state a crash at a write does, a bit each
-/// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for.
-const SEARCHED_WORLDS: [Searched; 16] = [
+/// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for. A
+/// `Channel` closed between a sender's claim of a place and its write leaves none of two
+/// receivers waiting (`search_channel_close.weir`): one of its 129 histories did.
+const SEARCHED_WORLDS: [Searched; 17] = [
     Searched {
         path: "tests/std/search_close_crash.weir",
         paths: 22,
@@ -797,6 +799,11 @@ const SEARCHED_WORLDS: [Searched; 16] = [
         path: "tests/std/search_channel.weir",
         paths: 11353,
         want: &["value 66"],
+    },
+    Searched {
+        path: "tests/std/search_channel_close.weir",
+        paths: 129,
+        want: &["value 4"],
     },
     Searched {
         path: "tests/std/search_node_tasks.weir",

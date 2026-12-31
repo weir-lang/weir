@@ -537,7 +537,10 @@ impl Debug for RecvTimeoutError = DeriveDebug;
 // The waits are two `Notify`s, `readable` and `writable`. Each send notifies `readable` and each
 // receive `writable`. A `Notify` keeps one notification at most, so a task that finds a value (or
 // room) passes a notification on when more is left, and one that finds the channel closed passes
-// one on too: no task stays parked while what it waits for is there.
+// one on too: no task stays parked while what it waits for is there. So does one that takes a value
+// and finds the channel closed: the close may have come while that value was being written, when
+// the receivers it woke found nothing and waited again, and the value's one notification is this
+// task's.
 /// A bounded multi-producer, multi-consumer channel, as Go's buffered channels or Rust's
 /// `std::sync::mpsc::sync_channel` with any number of receivers: one value, lent to the tasks
 /// that send and receive, which may run on any of an executor's threads (`T` is portable).
@@ -592,8 +595,7 @@ impl<T: portable + drops {Alloc}> Channel<T> {
         loop {
             match self.ring.take() {
                 Pop::Got(x) => {
-                    self.writable.notify_one();
-                    if self.ring.has_value() { self.readable.notify_one() };
+                    self.received();
                     return Some(x)
                 },
                 Pop::Empty => self.readable.notified(),
@@ -624,8 +626,7 @@ impl<T: portable + drops {Alloc}> Channel<T> {
         loop {
             match self.ring.take() {
                 Pop::Got(x) => {
-                    self.writable.notify_one();
-                    if self.ring.has_value() { self.readable.notify_one() };
+                    self.received();
                     return Ok(x)
                 },
                 Pop::Empty => {
@@ -639,6 +640,13 @@ impl<T: portable + drops {Alloc}> Channel<T> {
                 },
             }
         }
+    }
+
+    // What a receiver that may have been notified does once it has taken a value: it tells of the
+    // room, and passes its notification on where another receiver has something to find.
+    fn received(&self) with Tasks, Lock portable {
+        self.writable.notify_one();
+        if self.ring.has_value() || self.ring.is_closed() { self.readable.notify_one() }
     }
 
     /// Closes the channel and wakes every task waiting on it; values already sent stay to be
