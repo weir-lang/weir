@@ -1,0 +1,63 @@
+// `std::alloc::FixedBuffer` to its last byte (Zig's `FixedBufferAllocator` tests): a buffer that
+// starts at any address serves blocks aligned as asked, side by side, each apart from the others;
+// one that fits exactly is served, and blocks of no bytes after it; a buffer's growth takes a new
+// block, since nothing is freed. The byte past the end ends the program.
+use std::alloc::{FixedBuffer};
+use std::buf::{Buf};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+// Fills `bytes` from offset `from` with blocks of 1, 8 and 4 bytes, writes each whole, and reads
+// them back once all are written.
+fn blocks(bytes: &mut [u8]) -> u64 with Free, Panic, Process {
+    with pool = FixedBuffer(bytes, 0);
+    let a: Buf<u8> in pool = Buf::with_capacity(1);
+    let b: Buf<u64> in pool = Buf::with_capacity(1);
+    let c: Buf<u32> in pool = Buf::with_capacity(1);
+    a.push(0xff);
+    b.push(0x0101010101010101);
+    c.push(0xffffffff);
+    assert_eq(a[0], 0xff);
+    assert_eq(c[0], 0xffffffff);
+    b[0]
+}
+
+#[test]
+fn at_any_address() with Free, Panic, Process {
+    let bytes = [0u8; 40];
+    for from in 0..9usize { assert_eq(blocks(&mut bytes[from..]), 0x0101010101010101) }
+}
+
+// Seven of eight bytes, each taken; the eighth is not touched.
+#[test]
+fn to_the_last_byte() with Free, Panic, Process {
+    let bytes = [7u8; 8];
+    {
+        with pool = FixedBuffer(&mut bytes[..7], 0);
+        let v: Buf<u8> in pool = Buf::with_capacity(3);
+        let w: Buf<u8> in pool = Buf::with_capacity(4);
+        let none: Buf<u64> in pool = Buf::with_capacity(0);
+        assert(none.is_empty(), "no bytes");
+        for i in 0..3u8 { v.push(i) };
+        for i in 0..4u8 { w.push(i + 10) };
+        assert_eq(&v[..], &[0, 1, 2][..]);
+        assert_eq(&w[..], &[10, 11, 12, 13][..])
+    };
+    assert_eq(bytes[7], 7)
+}
+
+fn main() with Panic, Process, Stdout {
+    let bytes = [0u8; 24];
+    with pool = FixedBuffer(&mut bytes, 0);
+    let v: Buf<u8> in pool = Buf::with_capacity(8);
+    for i in 0..8u8 { v.push(i) };
+    // Doubled: 16 more, the last there are.
+    v.push(8);
+    println(f"{v.len()} of {v.capacity()}");
+    let one: Buf<u8> in pool = Buf::with_capacity(1);
+    assert(one.is_empty(), "served past the end")
+}
+
+//> 9 of 16
+//> outcome: halt "abort"
+//> trace:

@@ -30,27 +30,51 @@ pub fn bump_alloc<r>(base: Ptr<u8> in r, used: &mut usize, l: &Layout) -> Ptr<u8
 // A fixed-buffer allocator (Zig's `FixedBufferAllocator`): it bumps through `buf`, aborts the
 // process when the buffer is exhausted (the root heap's out-of-memory default), and frees and
 // resizes nothing. Its region is its own; its clause row is `{Process}`, inside `realtime`.
-/// An `Alloc` handler that bumps through `buf`: `with FixedBuffer(&mut bytes, 0) { … }` serves
-/// every allocation in the block from `bytes`.
+/// An `Alloc` handler that bumps through `buf`, from byte `used` on: 0, or past what is to be kept.
+/// Its blocks are a region of their own, which what is made there names: `with pool =
+/// FixedBuffer(&mut bytes, 0);`, then `let v: Buf<Int> in pool = Buf::new();`. What names no region
+/// goes on to the `Alloc` of the function's row.
 ///
 /// Allocation aborts the process (`with Process`) when the buffer is exhausted; `free` and
-/// `resize` do nothing, so memory is reclaimed only when the buffer is. No heap is touched, so
-/// it fits `realtime` code.
+/// `resize` do nothing, so a buffer that grows leaves its old block behind, and memory is
+/// reclaimed only when `buf` is. A block starts at the next address its alignment asks for, so
+/// up to `align - 1` bytes go before it. No heap is touched, so it fits `realtime` code.
+///
+/// ```weir
+/// use std::alloc::{FixedBuffer};
+/// use std::buf::{Buf};
+///
+/// fn sum_of_squares(room: &mut [u8]) -> Int within realtime with Process {
+///     with pool = FixedBuffer(room, 0);
+///     let v: Buf<Int> in pool = Buf::with_capacity(4);
+///     for i in 0..4 { v.push(i *% i) };
+///     v.iter().copied().fold(0, |sum, x| { *sum +%= x })
+/// }
+///
+/// fn main() -> Int with Process {
+///     let room = [0u8; 40];
+///     sum_of_squares(&mut room)
+/// }
+///
+/// //> outcome: value 14
+/// //> trace:
+/// ```
 pub handler FixedBuffer(mut buf: &mut [u8], mut used: usize) for Alloc with Process {
     tail fn alloc(l: Layout) {
         let base = unsafe { bytes_storage(&mut *self.buf) };
         let at = self.used +| ptr_align_offset(ptr_offset(base, self.used), l.align);
         let len = (*self.buf).len();
-        if at <= len {
-            if l.size <= len -% at {
-                self.used = at +% l.size;
-                unsafe { mem_from_ptr(ptr_offset(base, at), l.size) }
-            } else {
-                Process.abort()
-            }
-        } else {
-            Process.abort()
-        }
+        if at <= len && l.size <= len -% at {
+            self.used = at +% l.size;
+            return unsafe { mem_from_ptr(ptr_offset(base, at), l.size) }
+        };
+        // A block of no bytes, an empty container's, needs an aligned place and takes nothing: the
+        // first of the buffer will do when none is left behind the others.
+        let first = ptr_align_offset(base, l.align);
+        if l.size == 0 && first <= len {
+            return unsafe { mem_from_ptr(ptr_offset(base, first), 0) }
+        };
+        Process.abort()
     }
     tail fn free(m: Mem) {
         discard m
