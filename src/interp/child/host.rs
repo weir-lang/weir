@@ -47,6 +47,7 @@ mod linux {
         fn signal(signal: c_int, handler: usize) -> usize;
         safe fn kill(process: c_int, signal: c_int) -> c_int;
         safe fn fcntl(fd: c_int, what: c_int, ...) -> c_int;
+        safe fn dup2(from: c_int, to: c_int) -> c_int;
         safe fn syscall(number: c_long, ...) -> c_long;
     }
 
@@ -290,10 +291,12 @@ mod linux {
                 c.process_group(0);
             }
             let stream = |s: Stream| match s {
-                Stream::Inherit => Stdio::inherit(),
+                // The errors are the output's once that is in its place, below.
+                Stream::Inherit | Stream::Output => Stdio::inherit(),
                 Stream::Null => Stdio::null(),
                 Stream::Pipe | Stream::Bytes => Stdio::piped(),
             };
+            let joined = spec.streams[2] == Stream::Output;
             let [i, o, e] = spec.streams.map(stream);
             c.stdin(i).stdout(o).stderr(e);
             let prog_fd = prog.as_raw_fd();
@@ -305,6 +308,9 @@ mod linux {
                     // streams of this process's descriptors, a script its own file.
                     for sig in 1..=64 {
                         signal(sig, 0);
+                    }
+                    if joined && dup2(1, 2) < 0 {
+                        return Err(Error::last_os_error());
                     }
                     if syscall(CLOSE_RANGE, 3 as c_long, c_long::from(u32::MAX), CLOEXEC) < 0 {
                         return Err(Error::last_os_error());

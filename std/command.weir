@@ -51,6 +51,78 @@
 //! Every wait takes the instant it ends at, last: `None` waits as long as it takes. In a program
 //! with no executor of tasks [`std::time::BlockingClock`] has the clock those are of.
 //!
+//! # Several at once
+//!
+//! A task that waits for a child holds its thread, so an executor of `n` threads runs `n` children at
+//! once, and the tasks after them wait for a thread. The executors of [`Fs`] and [`Processes`] are
+//! installed in the task: it may wait for its own executor or for a system call, and a handler it
+//! only captures could be any. The first arguments and the variables are the same each time, so they
+//! are one `Command`, cloned. A function that installs an executor of tasks itself, as `built` does,
+//! has `Alloc {alloc: tail}` and `Panic {panic: terminal}` in its row, which `main`'s are: what left
+//! the `with` early would leave the tasks behind.
+//!
+//! ```weir
+//! use std::buf::{Buf};
+//! use std::command::{Blocking, Command, Program};
+//! use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+//! use std::fs;
+//! use std::fs::{Dir, cwd};
+//! use std::string::{String, println};
+//! use std::task::{Pool, Scope};
+//!
+//! // What `cc` said of each of `files`, `jobs` of them compiled at once.
+//! fn built(cc: &Program, dir: &Dir, files: &[&[u8]], jobs: usize) -> Buf<String> with
+//!     Alloc {alloc: tail},
+//!     Lock,
+//!     Panic {panic: terminal},
+//!     Reactor,
+//!     Sys,
+//!     Threads,
+//! {
+//!     let c = Command::new(b"cc").args(&[b"-O2", b"-c"]).errors_to_output();
+//!     let none: Buf<String> = Buf::new();
+//!     none.resize_with(files.len(), || String::new());
+//!     let said = mutex(none);
+//!     with Pool(slots(), jobs, atomic(false)) {
+//!         with Scope(open());
+//!         for &file in files, i in 0.. {
+//!             fork(|| {
+//!                 with fs::Blocking;
+//!                 with Blocking;
+//!                 let line = match c.clone().arg(file).output(cc, dir, 4096, None) {
+//!                     Ok(ran) => String::from_fmt(f"{ran.status}: {ran.stdout.as_slice().trim()}"),
+//!                     Err(e) => String::from_fmt(&e),
+//!                 };
+//!                 said.with_lock(|all| swap(&mut all[i], &mut line))
+//!             })
+//!         }
+//!     };
+//!     said.with_lock(|all| replace(all, Buf::new()))
+//! }
+//!
+//! fn main() with Alloc, Lock, Panic, Reactor, Stdout, Sys, Threads {
+//!     with fs::Blocking;
+//!     let dir = cwd().expect("a directory");
+//!     make(&dir);
+//!     let cc = Program::open(&dir, b"cc").expect("a program");
+//!     for line in &built(&cc, &dir, &[b"a.c", b"b.c", b"c.c"], 2) { println(line) }
+//! }
+//!
+//! // A compiler for this example: a script of the simulated device, as the last one here says.
+//! fn make(dir: &Dir) with Sys {
+//!     if let Ok(f) = sys_run(op_openat(dir.fd(), b"cc", OPEN_WRITE | OPEN_CREATE, 0o755)) {
+//!         let _ = sys_run(op_write_at(&f, b"#!sim\nerr a warning\nexit 1\n", 0));
+//!         let _ = sys_run(op_close(f));
+//!     }
+//! }
+//!
+//! //> exit status 1: a warning
+//! //> exit status 1: a warning
+//! //> exit status 1: a warning
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+//!
 //! In the simulated world the search path is the directory `bin` at the root of its tree, and a
 //! program is a script the device plays ([`std::device::op_spawn`]):
 //!
@@ -94,6 +166,7 @@
 //! //> trace:
 //! ```
 use buf::{Buf};
+use clone::{Clone, DeriveClone};
 use cmp::{DeriveEq, Eq};
 use debug::{Debug, DeriveDebug};
 use env::{vars};
@@ -102,7 +175,7 @@ use fs::{Dir, Fs};
 use result::{};
 use string::{Display, Fmt};
 use time::{Instant};
-use device::{NO_DEADLINE, SPAWN_GROUP, STREAM_BYTES, STREAM_INHERIT, STREAM_NULL, STREAM_PIPE, op_child_pipe, op_find_program, op_kill, op_recv, op_search_path, op_send, op_spawn, sys_run};
+use device::{NO_DEADLINE, SPAWN_GROUP, STREAM_BYTES, STREAM_INHERIT, STREAM_NULL, STREAM_OUTPUT, STREAM_PIPE, op_child_pipe, op_find_program, op_kill, op_recv, op_search_path, op_send, op_spawn, sys_run};
 use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
 
 /// The operations on processes a handler implements, each over raw descriptors and answering the
@@ -184,7 +257,9 @@ pub enum Stdio: copy {
 }
 
 /// What a program is given. The program itself, and the directory it works in, are named as it is
-/// started, so one `Command` runs any number of times, anywhere.
+/// started, so one `Command` runs any number of times, anywhere. For runs that differ, keep what they
+/// share and `clone` it: `c.clone().arg(file)` copies the variables as bytes, where
+/// [`Command::inherit_vars`] reads each anew.
 pub struct Command {
     // The strings of the device's record, each with its NUL.
     args: Buf<u8>,
@@ -200,6 +275,8 @@ pub struct Command {
     // Whether an argument or a variable cannot be told.
     refused: Bool,
 }
+
+impl Clone for Command = DeriveClone;
 
 // A record is no longer than this, far above what the kernel passes a program.
 const MOST: usize = 1 << 30;
@@ -247,15 +324,16 @@ impl Command {
             [_, rest @ ..] => !rest.contains(&b'='),
             [] => false,
         };
-        if self.has_var(name) {
+        if has_var(&self.vars, name) {
             let rest: Buf<u8> = Buf::with_capacity(self.vars.len());
             for entry in self.vars.split(0) {
-                if !entry.is_empty() && !is_of(entry, name) {
+                if is_of(entry, name) {
+                    self.nvars -|= 1
+                } else if !entry.is_empty() {
                     add(&mut rest, entry);
                 }
             };
-            self.vars = rest;
-            self.nvars -|= 1
+            self.vars = rest
         };
         self.refused |= !known || !self.gives(name, value);
         self
@@ -265,8 +343,11 @@ impl Command {
     /// [`Command::var`] set, before this or after: what Rust's `Command` does by itself.
     pub fn inherit_vars(self, but: &[&[u8]]) -> Command with Alloc, Env {
         let all: Buf<(Buf<u8>, Buf<u8>)> = vars();
+        // The names of an environment differ, so each is compared with what was given alone.
+        let given = self.vars.len();
         for (name, value) in &all {
-            let left = self.has_var(name);
+            let set: &[u8] = &self.vars;
+            let left = given <= set.len() && has_var(&set[..given], name);
             for b in but { left |= *b == name.as_bytes() };
             if !left { self.refused |= !self.gives(name, value) }
         };
@@ -281,11 +362,6 @@ impl Command {
         entry.extend_from_slice(value);
         self.nvars +|= 1;
         add(&mut self.vars, &entry)
-    }
-
-    fn has_var(&self, name: &[u8]) -> Bool {
-        for entry in self.vars.split(0) { if is_of(entry, name) { return true } };
-        false
     }
 
     /// With `bytes` to read, as a file read from its start: nobody has to feed it while its output is
@@ -312,6 +388,15 @@ impl Command {
     /// With this standard error, by default this program's own.
     pub fn stderr(self, s: Stdio) -> Command {
         self.stderr = stream(s);
+        self
+    }
+
+    /// With its errors where its output goes, whatever [`Command::stdout`] says, before this or after:
+    /// a shell's `2>&1`. What it writes to the two then comes in the order it was written, all of it as
+    /// output, [`Event::Stdout`] or [`Output::stdout`]; by two pipes that order is lost. A later
+    /// [`Command::stderr`] parts them again.
+    pub fn errors_to_output(self) -> Command {
+        self.stderr = STREAM_OUTPUT;
         self
     }
 
@@ -369,8 +454,9 @@ impl Command {
     }
 
     /// Runs `prog` in `dir` to its end and keeps the first `limit` bytes of its output and of its
-    /// errors, whatever [`Command::stdout`] and [`Command::stderr`] said. More is read and dropped,
-    /// so the program never waits for a reader, and [`Output`] says that there was more.
+    /// errors, whatever [`Command::stdout`] and [`Command::stderr`] said; after
+    /// [`Command::errors_to_output`] both are its output. More is read and dropped, so the program
+    /// never waits for a reader, and [`Output`] says that there was more.
     ///
     /// Both are read as they come, whichever has some, so neither can fill up while the other is
     /// waited for. The end is the program's own: another that it left behind with the pipes open
@@ -383,7 +469,8 @@ impl Command {
         limit: usize,
         until: Option<Instant>,
     ) -> Result<Output, ErrorKind> with Alloc portable, Fs, Processes {
-        let c = self.start(prog, dir, [self.stdin ?? STREAM_NULL, STREAM_PIPE, STREAM_PIPE])?;
+        let errors = if self.stderr == STREAM_OUTPUT { STREAM_OUTPUT } else { STREAM_PIPE };
+        let c = self.start(prog, dir, [self.stdin ?? STREAM_NULL, STREAM_PIPE, errors])?;
         c.end_input();
         let (stdout, stderr): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
         let cut = false;
@@ -407,6 +494,11 @@ fn keep(to: &mut Buf<u8>, b: &[u8], limit: usize) -> Bool with Alloc {
 }
 
 // Whether `entry` is of variable `name`.
+fn has_var(vars: &[u8], name: &[u8]) -> Bool {
+    for entry in vars.split(0) { if is_of(entry, name) { return true } };
+    false
+}
+
 fn is_of(entry: &[u8], name: &[u8]) -> Bool {
     entry.strip_prefix(name).is_some_and(|rest| rest.starts_with(b"="))
 }
