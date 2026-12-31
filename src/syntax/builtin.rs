@@ -437,6 +437,14 @@ named_enum! {
         GetOption => "op_get_option",
         /// `op_resolve(name, b)`: the address records of a host's name.
         Resolve => "op_resolve",
+        /// `op_spawn(prog, cwd, spec)`: runs the program of file `prog` in directory `cwd` with the
+        /// arguments, environment and streams `spec` records, and answers a child descriptor, whose
+        /// `op_recv` answers what the child writes and how it ends.
+        Spawn => "op_spawn",
+        /// `op_child_pipe(c, stream)`: this side's end of a child's pipe, once.
+        ChildPipe => "op_child_pipe",
+        /// `op_kill(c, signal)`: a signal to a child, or to the group it leads.
+        Kill => "op_kill",
         /// `op_shutdown(s, how)`: `shutdown(2)` of a connection, reading (0), writing (1) or both
         /// (2) (systems.md §27.7).
         Shutdown => "op_shutdown",
@@ -653,6 +661,9 @@ impl DeviceOp {
             DeviceOp::SetOption => 35,
             DeviceOp::GetOption => 36,
             DeviceOp::Resolve => 37,
+            DeviceOp::Spawn => 38,
+            DeviceOp::ChildPipe => 39,
+            DeviceOp::Kill => 40,
         }
     }
 
@@ -665,7 +676,12 @@ impl DeviceOp {
             DeviceOp::RecvFrom => &[P::FdRef, P::BufMut, P::BufMut, P::Int],
             DeviceOp::ReadAt => &[P::FdRef, P::BufMut, P::Off],
             DeviceOp::WriteAt => &[P::FdRef, P::Buf, P::Off],
-            DeviceOp::Accept | DeviceOp::Lock | DeviceOp::GetOption => &[P::FdRef, P::Int],
+            DeviceOp::Accept
+            | DeviceOp::Lock
+            | DeviceOp::GetOption
+            | DeviceOp::ChildPipe
+            | DeviceOp::Kill => &[P::FdRef, P::Int],
+            DeviceOp::Spawn => &[P::FdRef, P::FdRef, P::Buf],
             DeviceOp::Listen => &[P::Buf, P::Int, P::Int],
             DeviceOp::Bind | DeviceOp::Connect => &[P::Buf, P::Int],
             DeviceOp::Openat => &[P::FdRef, P::Buf, P::Int, P::Int],
@@ -745,6 +761,9 @@ impl DeviceOp {
             | DeviceOp::SetOption
             | DeviceOp::GetOption
             | DeviceOp::Resolve
+            | DeviceOp::Spawn
+            | DeviceOp::ChildPipe
+            | DeviceOp::Kill
             | DeviceOp::Shutdown
             | DeviceOp::Sockname => DeviceKind::Prompt,
             DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Getrandom => DeviceKind::AtCall,
@@ -817,6 +836,8 @@ impl DeviceOp {
             | DeviceOp::Listen
             | DeviceOp::Connect
             | DeviceOp::Bind
+            | DeviceOp::Spawn
+            | DeviceOp::ChildPipe
             | DeviceOp::Openat
             | DeviceOp::Cwd
             | DeviceOp::Preopen => result(Ty::Fd),
@@ -830,6 +851,7 @@ impl DeviceOp {
             | DeviceOp::SetSize
             | DeviceOp::Lock
             | DeviceOp::SetOption
+            | DeviceOp::Kill
             | DeviceOp::Shutdown => result(Ty::Unit),
             DeviceOp::Timeout | DeviceOp::Getrandom => Ty::Unit,
             DeviceOp::ParkTimeout => Ty::Bool,

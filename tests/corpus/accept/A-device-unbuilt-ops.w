@@ -1,10 +1,4 @@
-<<<<<<< HEAD
-// corpus.md §5.R.8 A-device-unbuilt-ops ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a wait with a deadline, an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
-||||||| 4092a72b51
-// corpus.md §5.R.8 A-device-unbuilt-ops ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a wait with a deadline, an IPv6 address record, a listen that shares its port, a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
-=======
-// corpus.md §5.R.8 A-device-unbuilt-ops ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port, a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
->>>>>>> 4e01bd99cd
+// corpus.md §5.R.8 A-device-unbuilt-ops ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
 // World: the simulated network and tree.
 //~ OUTCOME value 0
 //~ TRACE

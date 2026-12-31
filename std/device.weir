@@ -98,9 +98,21 @@ pub const OPTION_SEND_BUFFER: Int = 4;
 /// 1 lets a UDP socket send to a broadcast address.
 pub const OPTION_BROADCAST: Int = 5;
 
-/// A raw descriptor: a socket, a listener, an open file or a directory, made only by an op's
-/// completion (`op_accept`, `op_listen`, `op_connect`, `op_bind`, `op_openat`, `op_cwd`,
-/// `op_preopen`).
+/// Of [`op_spawn`]'s record, a stream of the child: the one this process has.
+pub const STREAM_INHERIT: u8 = 0;
+/// Empty to read, and dropped when written (`/dev/null`).
+pub const STREAM_NULL: u8 = 1;
+/// A pipe, whose other end the child descriptor holds.
+pub const STREAM_PIPE: u8 = 2;
+/// The input alone: the bytes at the record's end, as a file the child reads from its start.
+pub const STREAM_BYTES: u8 = 3;
+/// Of [`op_spawn`]'s flags: the child leads a process group of its own, which [`op_kill`] and the
+/// close reach whole, and which a terminal's signals do not.
+pub const SPAWN_GROUP: u8 = 1;
+
+/// A raw descriptor: a socket, a listener, an open file, a directory, a child process or its pipe,
+/// made only by an op's completion (`op_accept`, `op_listen`, `op_connect`, `op_bind`,
+/// `op_openat`, `op_cwd`, `op_preopen`, `op_spawn`, `op_child_pipe`).
 ///
 /// `Fd` is `linear` and not `copy`: it is closed explicitly by `op_close`, which consumes it and
 /// answers the close's error, and a path that loses one is rejected rather than closing it behind
@@ -165,6 +177,17 @@ pub fn sys_run_in<T, U>(t: &mut Slots<U, once>, op: T) -> Option<T> with Sys;
 /// may be short of `b`'s length; under `weir explore` the `device-short` choice makes it so, and
 /// `device-fault` fails it with `Err(104)` (`ECONNRESET`). Runners: `sys_run`, `sys_try`,
 /// `sys_run_in`, `slot_submit` (R-Device clause 9). `recv(2)`.
+///
+/// Of a child's pipe ([`op_child_pipe`]) it is `read(2)`: 0 once every process that had the other
+/// end closed it.
+///
+/// Of a child descriptor ([`op_spawn`]) it answers what came next of the child, a record whose
+/// first byte is its kind and whose length is the count: 1 the bytes after it are the child's
+/// output, 2 its errors, from a pipe nobody took; 0 the child ended, and two bytes, little-endian,
+/// are its status, 0 to 255 what it exited with, else 256 and the signal that killed it, and 128
+/// more where it left a core. The end comes after all the pipes held as the child ended, and every
+/// later receive answers it again; what a process the child left behind writes after that is not
+/// read, so none holds the end back. A `b` under three bytes is `EINVAL`.
 #[builtin]
 pub fn op_recv(fd: &Fd, b: &mut [u8], until: Int) -> Result<usize, Int>;
 
@@ -174,6 +197,9 @@ pub fn op_recv(fd: &Fd, b: &mut [u8], until: Int) -> Result<usize, Int>;
 /// The count may be short of `b`'s length (`device-short` under `weir explore`), so a caller
 /// loops until all is sent; `device-fault` fails it with `Err(104)`. Runners: `sys_run`,
 /// `sys_try`, `sys_run_in`, `slot_submit` (R-Device clause 9). `send(2)`.
+///
+/// Of a child's pipe ([`op_child_pipe`]) it is `write(2)`: `EPIPE` once no process has the other
+/// end.
 #[builtin]
 pub fn op_send(fd: &Fd, b: &[u8], until: Int) -> Result<usize, Int>;
 
@@ -538,6 +564,48 @@ pub fn op_get_option(s: &Fd, opt: Int) -> Result<Int, Int>;
 /// `slot_submit` (R-Device clause 9). `getaddrinfo(3)`, Rust's `ToSocketAddrs`.
 #[builtin]
 pub fn op_resolve(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
+
+/// Runs the program that file `prog` holds, in directory `cwd`: `Ok` of a child descriptor once it
+/// runs, or `Err` of the errno that kept it from it (`EACCES` for a file that may not be executed,
+/// `ENOEXEC` for one that is no program, `EPERM` in a confined program, `ENOSYS` where no device
+/// starts one: macOS, and Linux before 5.11).
+///
+/// `spec` records the rest: a byte of flags ([`SPAWN_GROUP`]); a byte each for the input, the output
+/// and the errors ([`STREAM_INHERIT`], [`STREAM_NULL`], [`STREAM_PIPE`], [`STREAM_BYTES`]); how
+/// many arguments, a little-endian `u32`, at least the one the program is called by; how many
+/// variables, another; the arguments, then the variables, `NAME=VALUE`, each with a NUL after it;
+/// then the input's bytes. Any other record is `EINVAL`.
+///
+/// The child has those streams, that environment, the default action of every signal, and nothing
+/// else of this process: no other descriptor, but the program's own where it is a script (`#!`),
+/// whose interpreter opens it by that number. [`op_recv`] of the child descriptor answers what it
+/// writes and how it ends. [`op_close`] ends it: the child is killed if it still runs, with the
+/// rest of the group it leads, and reaped before the close completes. Of the children a program
+/// halts with, each is killed.
+///
+/// The simulated device plays a script: a file with an execute bit whose first line is `#!sim` and
+/// each later one a step (docs/systems.md §28.1). Runners: `sys_run`, `slot_submit` (R-Device
+/// clause 9). `clone(2)` and `execveat(2)`, Rust's `Command::spawn`.
+#[builtin]
+pub fn op_spawn(prog: &Fd, cwd: &Fd, spec: &[u8]) -> Result<Fd, Int>;
+
+/// Takes this side's end of the pipe that is child `c`'s input (`stream` 0), output (1) or errors
+/// (2): `Ok` of it once, or `Err(22)` (`EINVAL`) where there is none or it was taken.
+///
+/// [`op_recv`] and [`op_send`] serve it, and it outlives the child descriptor. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9).
+#[builtin]
+pub fn op_child_pipe(c: &Fd, stream: Int) -> Result<Fd, Int>;
+
+/// Sends `signal`, 1 to 64, to child `c`, or to the whole group it leads: `Ok(())`, or `Err` of an
+/// errno, `ESRCH` (3) once the child ended.
+///
+/// The number is the system's, of Linux on the simulated device. It reaches this child or none: a
+/// child that ended keeps its number until its descriptor closes. Runners: `sys_run`,
+/// `slot_submit` (R-Device clause 9). `pidfd_send_signal(2)` or `kill(2)`, Rust's `Child::kill`
+/// for `SIGKILL`.
+#[builtin]
+pub fn op_kill(c: &Fd, signal: Int) -> Result<Unit, Int>;
 
 /// A timed park: completes `true` when the submitting key is woken first, `false` once `d`
 /// nanoseconds have passed.

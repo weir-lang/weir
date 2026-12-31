@@ -305,6 +305,7 @@ static int pipe_fatal(int e) { return e == EPIPE && !sigpipe_ignored; }
 // answers `EPIPE`, decision 556), called only when `pipe_fatal`. Nothing is flushed and no lock
 // is taken after the decision: another thread may hold either (halt_now's discipline).
 __attribute__((noreturn)) static void die_by_sigpipe(void) {
+    weir_dev_children_end();
     signal(SIGPIPE, SIG_DFL);
     sigset_t set;
     sigemptyset(&set);
@@ -892,6 +893,7 @@ __attribute__((noreturn)) static void halt_now(Text s) {
     line[o++] = '"';
     line[o++] = '\n';
     if (__atomic_test_and_set(&halting, __ATOMIC_SEQ_CST)) for (;;) pause();
+    weir_dev_children_end();
     ssize_t w = write(2, line, o);
     (void)w;
     _exit(STATUS_FAILED);
@@ -922,6 +924,7 @@ static void streams_end(int status) {
 __attribute__((noreturn)) static void exit_with(const char *what, const Text *s, const char *at,
                                                 int status) {
     rt_exit_begin();
+    weir_dev_children_end();
     FILE *to = report ? stdout : stderr;
     if (report) {
         out_sep();
@@ -5474,7 +5477,13 @@ static WeirDevOp dev_op_of(const WeirPending *p) {
     case WEIR_DEV_RECV_FROM:
     case WEIR_DEV_SET_OPTION:
     case WEIR_DEV_GET_OPTION:
+    case WEIR_DEV_CHILD_PIPE:
+    case WEIR_DEV_KILL:
         op.fd = pending_fd(p);
+        break;
+    case WEIR_DEV_SPAWN:
+        // The directory, its second descriptor, came where a first buffer does.
+        op = (WeirDevOp){p->op, pending_fd(p), p->b2, (uint64_t)p->len2, *(const int64_t *)p->b, 0, NULL, 0};
         break;
     case WEIR_DEV_CLOSE:
         op.fd = p->x;

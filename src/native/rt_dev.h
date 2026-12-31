@@ -51,6 +51,9 @@ enum {
   WEIR_DEV_SET_OPTION = 35,
   WEIR_DEV_GET_OPTION = 36,
   WEIR_DEV_RESOLVE = 37,
+  WEIR_DEV_SPAWN = 38,
+  WEIR_DEV_CHILD_PIPE = 39,
+  WEIR_DEV_KILL = 40,
 };
 
 /* The metadata record STATAT and FSTAT write (systems.md §27.3): each field's name, byte offset
@@ -116,7 +119,8 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
 #define WEIR_DEV_SIM_WALL_EPOCH_NS INT64_C(1000000000000000000)
 
 /* Operands by op. Result on success is `val` with ok=1.
- *   RECV, SEND          fd, buf, len, x=until bytes transferred (RECV 0 = EOF); may be short
+ *   RECV, SEND          fd, buf, len, x=until bytes transferred (RECV 0 = EOF); may be short. RECV of
+ *                                             a child descriptor: its next record's length
  *   READ_AT, WRITE_AT   fd, buf, len, x=off   bytes transferred; an fd that cannot seek: ESPIPE
  *   ACCEPT              fd=listener, x=until  new fd (nonblocking, cloexec)
  *   CWD                 (none)                the working directory, opened as a directory
@@ -154,6 +158,10 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *   GET_OPTION          fd, x=option          its value
  *   RESOLVE             buf/len=name, buf2/len2=out  how many WEIR_DEV_ADDR_LEN_V6-byte records
  *                                             it wrote
+ *   SPAWN               fd=program, x=directory, buf/len=record (below)  a child descriptor, once
+ *                                             the program runs
+ *   CHILD_PIPE          fd=child, x=stream    this side's end of its pipe, once; EINVAL
+ *   KILL                fd=child, x=signal    0, or ESRCH once it ended
  *   REALTIME            (none)                CLOCK_REALTIME in ns, saturating (weir_dev_realtime;
  *                                             never submitted)
  *   STATAT              fd=dir, buf/len=path, buf2/len2=record, x=follow (1 the last link
@@ -205,6 +213,20 @@ enum {
   /* A last link is not followed: ELOOP. */
   WEIR_DEV_O_NOFOLLOW = 256,
 };
+
+/* SPAWN's record: a byte of flags, a byte for each standard stream, how many arguments and how many
+ * variables as little-endian u32s (WEIR_DEV_SPEC_HEAD bytes), each of them ended by a NUL, then the
+ * bytes of a STREAM_BYTES input. */
+#define WEIR_DEV_SPEC_HEAD 12
+/* Its flag: the child leads a process group of its own. */
+#define WEIR_DEV_SPAWN_GROUP 1
+/* A stream: this process's, /dev/null, a pipe, and of the input the record's bytes. */
+enum { WEIR_DEV_STREAM_INHERIT = 0, WEIR_DEV_STREAM_NULL = 1, WEIR_DEV_STREAM_PIPE = 2, WEIR_DEV_STREAM_BYTES = 3 };
+
+/* RECV of a child descriptor answers a record: a byte, 1 or 2, and that output's next bytes, or 0
+ * and how the child ended, a little-endian u16: what it exited with, or 256 and its signal, and 128
+ * more with a core. The least a RECV's buffer holds, and the length of the last: */
+#define WEIR_DEV_CHILD_RECORD 3
 
 /* RENAMEAT's `how`: replaces a taken `to`, refuses it (EEXIST), or swaps the two names. */
 enum { WEIR_DEV_RENAME_REPLACE = 0, WEIR_DEV_RENAME_NOREPLACE = 1, WEIR_DEV_RENAME_EXCHANGE = 2 };
@@ -262,7 +284,8 @@ static inline int weir_dev_file_op(int64_t op) {
          op == WEIR_DEV_LIST || op == WEIR_DEV_PREOPEN || op == WEIR_DEV_SYNC ||
          op == WEIR_DEV_STATAT || op == WEIR_DEV_FSTAT || op == WEIR_DEV_READLINKAT ||
          op == WEIR_DEV_SYMLINKAT || op == WEIR_DEV_LINKAT || op == WEIR_DEV_SET_SIZE ||
-         op == WEIR_DEV_LOCK || op == WEIR_DEV_RESOLVE;
+         op == WEIR_DEV_LOCK || op == WEIR_DEV_RESOLVE || op == WEIR_DEV_SPAWN ||
+         op == WEIR_DEV_CHILD_PIPE || op == WEIR_DEV_KILL;
 }
 
 /* Which of a file op's buffers are paths, which a pool job copies (rt_dev.c `pool_post`): 1 for
@@ -523,6 +546,10 @@ size_t weir_dev_map_owed(void);
  * thread has started, or a worker kept an io_uring, whose async workers share it (decision 14280).
  * Any thread may call it. */
 int weir_dev_table_shared(void);
+
+/* Kills every child whose descriptor is open, for a run that ends without closing them. Waits for
+ * nothing; async-signal-safe. */
+void weir_dev_children_end(void);
 
 /* `weir build --confine` (docs/systems.md §26): pins the real backend to epoll, then
  * PR_SET_NO_NEW_PRIVS, the Landlock domain and the seccomp filter for the root authority `held`

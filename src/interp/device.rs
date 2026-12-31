@@ -722,7 +722,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | DeviceOp::RecvFrom
             | DeviceOp::SetOption
             | DeviceOp::GetOption
-            | DeviceOp::Resolve => Err(ENOSYS),
+            | DeviceOp::Resolve
+            | DeviceOp::Spawn
+            | DeviceOp::ChildPipe
+            | DeviceOp::Kill => Err(ENOSYS),
             DeviceOp::Close => {
                 let f = self.fd_of(&args[0])?;
                 self.close_fd(f).map(|()| Value::Unit)

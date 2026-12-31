@@ -2477,9 +2477,9 @@ A row bounds a function's own code; a linked extern's row, a foreign effect's `l
 
 The authority is computed, never written. `main`'s row bounds it (R-NoAmbient; R-UnusedCap keeps the row to what is used); the device-level grants `Sys` and `Reactor` say nothing about which ops, so the native lowering records every device op it lowers (`slot_submit`, `sys_run`, `sys_try`, `sys_run_in`, each naming its op as a constant) in an instance reachable from `main`, and maps the set to classes (`native::confine::Authority`):
 
-1. **network** is held when `op_listen`, `op_connect`, `op_accept`, `op_recv`, `op_send`, `op_shutdown`, `op_sockname`, `op_bind`, `op_send_to`, `op_recv_from`, `op_set_option`, `op_get_option` or `op_resolve` is lowered;
+1. **network** is held when `op_listen`, `op_connect`, `op_accept`, `op_shutdown`, `op_sockname`, `op_bind`, `op_send_to`, `op_recv_from`, `op_set_option`, `op_get_option` or `op_resolve` is lowered (not `op_recv` or `op_send`, which reach only a descriptor another op made: a socket, by one of these, or a child's pipe);
 2. **files** is held when `op_cwd`, `op_preopen`, `op_openat`, `op_mkdirat`, `op_removeat`, `op_renameat`, `op_linkat`, `op_size`, `op_set_size`, `op_lock`, `op_list`, `op_read_at`, `op_write_at`, `op_sync`, `op_statat`, `op_fstat`, `op_readlinkat` or `op_symlinkat` is lowered;
-3. **process creation**, **io_uring** and **metadata writes** are never held: no root capability grants them.
+3. **process creation**, **io_uring** and **metadata writes** are never held: no root capability grants them. `op_spawn` in a confined program answers `EPERM`.
 
 An op on a path that never runs, or under the simulated `Loopback`, still counts: the over-approximation is what makes it sound, since the kernel then never refuses what the program's Weir code may do.
 
