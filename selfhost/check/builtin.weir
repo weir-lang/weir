@@ -668,6 +668,7 @@ fn exchange(cx: &mut Cx, o: Op, c: &Call) -> TyId with Checking, Refuse {
     let (a, b) = (&c.args[0], &c.args[1]);
     let Some(t) = pointed(cx, a, o) else { return ERROR };
     if o is Op::Replace {
+        takes_fixed(cx, "replace", t);
         operand_as(cx, b, t);
         return t
     };
@@ -681,10 +682,23 @@ fn exchange(cx: &mut Cx, o: Op, c: &Call) -> TyId with Checking, Refuse {
             ),
         )
     };
+    takes_fixed(cx, "swap", t);
     let want = cx.types.borrow(Mutability::Mut, t);
     let got = cx.types.borrow(Mutability::Mut, u);
     expect_at(cx, line_of(cx, b), want, got);
     UNIT
+}
+
+// Judges that built-in `what` may take a value of type `t` out of its place (R-NoMove).
+fn takes_fixed(cx: &mut Cx, what: Str, t: TyId) with Checking {
+    if !cx.is_fix(t) { return };
+    tells(
+        Rule::NoMove,
+        cx.at,
+        || told(
+            f"`{what}` takes a value out of its place, and `{show::ty(cx, t)}` is `fix`; it cannot be moved after construction",
+        ),
+    )
 }
 
 // Whether `e` borrows a field of a view, which has none but its length to read.
@@ -725,6 +739,7 @@ fn unbox(cx: &mut Cx, c: &Call) -> TyId with Checking, Refuse {
     let t = operand(cx, b, None);
     match cx.ty(t) {
         Ty::Boxed(_, u) => {
+            takes_fixed(cx, "unbox", u);
             droprow::unboxed(cx, &c.caps, t);
             u
         },
@@ -1098,6 +1113,7 @@ fn element_of(cx: &mut Cx, k: Array, c: &Call) -> TyId with Checking, Refuse {
             t
         },
         Replace => {
+            takes_fixed(cx, "array_replace", t);
             operand_as(cx, &c.args[2], t);
             t
         },

@@ -331,6 +331,10 @@ theorem noop_statesOf (u) : NoOp (statesOf u) := by unfold statesOf; no_tac
 no_register noop_statesOf
 theorem noop_opDeps (c o) : NoOp (opDeps c o) := by unfold opDeps; no_tac
 no_register noop_opDeps
+theorem noop_opDepsOf (ci r) : NoOp (opDepsOf ci r) := by unfold opDepsOf; no_tac
+no_register noop_opDepsOf
+theorem noop_instanceLends (p ci) : NoOp (instanceLends p ci) := by unfold instanceLends; no_tac
+no_register noop_instanceLends
 theorem noop_matchCapParams (ps g l) : NoOp (matchCapParams ps g l) := by
   unfold matchCapParams; no_tac
 no_register noop_matchCapParams

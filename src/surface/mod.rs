@@ -1119,14 +1119,15 @@ impl StdDeclarations {
         &self.tree
     }
 
-    /// The item whose declaration starts at `lo` (`ast::Item::span`), parsed whole once per
-    /// process.
+    /// The item whose declaration `lo` is in (where `ast::Item::span` starts, after its inline
+    /// hint), parsed whole once per process.
     pub(crate) fn item(&self, lo: u32) -> &StdItem {
         self.indexed_item(lo).1
     }
 
     fn indexed_item(&self, lo: u32) -> (usize, &StdItem) {
-        let k = (self.at.binary_search_by_key(&lo, |(at, _)| *at)).expect("an item of the file");
+        let after = self.at.partition_point(|(at, _)| *at <= lo);
+        let k = after.checked_sub(1).expect("an item of the file");
         let item = self.items[k].get_or_init(|| {
             let toks = &self.tokens[self.at[k].1.clone()];
             let end = toks.last().map_or(lo, |t| t.hi);

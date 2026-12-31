@@ -521,6 +521,8 @@ theorem fr_noteWrite (q f) : Fr (noteWrite q f) := by unfold noteWrite; fr_tac
 fr_register fr_noteWrite
 theorem fr_noteReachesAll (r) : Fr (noteReachesAll r) := by unfold noteReachesAll; fr_tac
 fr_register fr_noteReachesAll
+theorem fr_noteLent (q f) : Fr (noteLent q f) := by unfold noteLent; fr_tac
+fr_register fr_noteLent
 theorem fr_noteHanded (a t os f) : Fr (noteHanded a t os f) := by unfold noteHanded; fr_tac
 fr_register fr_noteHanded
 theorem fr_takeFooted : Fr takeFooted := by unfold takeFooted; fr_tac
@@ -587,6 +589,8 @@ theorem fr_noteInstance (p u w) : Fr (noteInstance p u w) := by unfold noteInsta
 fr_register fr_noteInstance
 theorem fr_opDepsOf (ci r) : Fr (opDepsOf ci r) := by unfold opDepsOf; fr_tac
 fr_register fr_opDepsOf
+theorem fr_instanceLends (p ci) : Fr (instanceLends p ci) := by unfold instanceLends; fr_tac
+fr_register fr_instanceLends
 theorem fr_storeIntoLent (cs ts oss l) : Fr (storeIntoLent cs ts oss l) := by
   unfold storeIntoLent; fr_tac
 fr_register fr_storeIntoLent
@@ -616,6 +620,8 @@ theorem fr_callOperands (p f as ts pts es oss got l) :
     Fr (callOperands p f as ts pts es oss got l) := by
   unfold callOperands; fr_tac
 fr_register fr_callOperands
+theorem fr_callStores (p r b l) : Fr (callStores p r b l) := by unfold callStores; fr_tac
+fr_register fr_callStores
 theorem fr_withOperands (p as ts fts oss inst w l) : Fr (withOperands p as ts fts oss inst w l) := by
   unfold withOperands; fr_tac
 fr_register fr_withOperands
