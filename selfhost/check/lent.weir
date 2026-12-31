@@ -3,6 +3,7 @@
 // or a borrow ended stays there as that: a later use of its holder is the fault, and no liveness is
 // asked for. The code is gone over until nothing more is learnt, then once to report. What a move or a
 // scope's end leaves is check::escape's to judge.
+use std::string::{String};
 use std::buf::{Buf};
 use std::clone::{Clone};
 use std::cmp::{DeriveEq, Eq};
@@ -144,6 +145,8 @@ pub struct Run {
     loops: Buf<Option<Loop>>,
     // What the rows are at fault for, where going over them once told.
     found: Option<Buf<Found>>,
+    // The first use of a borrow whose storage is no more, and what is told of it.
+    gone: Option<(u32, String)>,
 }
 
 struct Loop: forget copy {
@@ -172,8 +175,9 @@ pub fn judge(cx: &mut Cx, all: &Follow) with Alloc portable, Panic, Report {
     if let Some(j) = cx.loans.remove(&cx.here.row) {
         // What it runs is known no better by now.
         if !is_stale(cx, j.turn) && deferred::left(cx) == j.tasks {
-            let Judged { found, shares, askings, refused, .. } = j;
+            let Judged { found, shares, askings, refused, gone, .. } = j;
             cx.here.trace.refused = refused;
+            cx.here.trace.gone = gone;
             cx.shares.extend_from_slice(&shares);
             cx.askings.extend_from_slice(&askings);
             return retells(found)
@@ -182,6 +186,7 @@ pub fn judge(cx: &mut Cx, all: &Follow) with Alloc portable, Panic, Report {
     let (r, before) = follow(cx, all) ?? return;
     judges(cx, &mut r, &before);
     cx.here.trace.refused = replace(&mut r.refused, BitSet::new());
+    cx.here.trace.gone = r.gone.take();
     cx.pointing = replace(&mut r.u.pointing, Pointing::new())
 }
 
@@ -259,6 +264,7 @@ pub fn learns(cx: &mut Cx, all: &Follow) -> Bool with Alloc portable, Panic {
         shares: Buf::from_slice(&cx.shares[shares..]),
         askings: Buf::from_slice(&cx.askings[askings..]),
         refused: replace(&mut r.refused, BitSet::new()),
+        gone: r.gone.take(),
     };
     cx.shares.truncate(shares);
     cx.askings.truncate(askings);
@@ -428,6 +434,7 @@ fn follow(cx: &mut Cx, all: &Follow) -> Option<(Run, Buf<Option<Path>>)> with Al
         strays: Strays::new(cx.here.trace.literals()),
         again: Again::new(cx),
         whys: Buf::new(),
+        gone: None,
         saids: Buf::new(),
         unseen: Buf::new(),
         backed: Buf::new(),
@@ -1256,7 +1263,15 @@ pub fn used(cx: &Cx, r: &mut Run, by: Who, from: &[Held], line: u32) with Checki
         if h.end == LIVE { continue };
         let e = r.u.web.end_of(h.end);
         match e.how {
-            Moved => (),
+            // The nodes that R-Escape goes by say it, but where they lost it on the way.
+            Moved => if let Slot(l) = r.u.web.what(h.of) && r.gone.is_none() {
+                let holds = if let Who::Local(x) = by {
+                    !(cx.ty(cx.local_of(x).ty) is Ty::Owner(_, _, _))
+                } else {
+                    true
+                };
+                if holds { r.gone = Some((line, say_loan::gone(cx, by, LocalId(l)))) }
+            },
             Reshaped => shape = Some(h.of),
             Asked(k) => {
                 let i = entered_of(r.u.web.what(h.of));
