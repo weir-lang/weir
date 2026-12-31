@@ -25,6 +25,19 @@ impl Op {
     pub fn lent(&self) -> Lent {
         Lent { at: self.buf, len: self.len }
     }
+
+    // The instant of the monotonic clock its wait ends at, `i64::MAX` for none (rt_dev.h
+    // `weir_dev_until`).
+    pub fn until(&self) -> i64 {
+        let until = match self.code {
+            RECV | SEND | ACCEPT | CONNECT | SEND_TO | RECV_FROM => self.x,
+            POLL => self.y,
+            _ => return i64::MAX,
+        };
+        // One before the clock's start has passed as the start has.
+        if until < 0 { 0 } else { until }
+    }
+
     // As C reads it.
     pub fn words(&self) -> [u64; 8] {
         [
@@ -140,6 +153,8 @@ pub const EAFNOSUPPORT: i32 = 97;
 
 pub const ENOTCONN: i32 = 107;
 
+pub const ETIMEDOUT: i32 = 110;
+
 pub const EALREADY: i32 = 114;
 
 pub const ECONNREFUSED: i32 = 111;
@@ -236,8 +251,7 @@ impl Request {
     pub fn read(op: &Op) -> Result<Request, i32> {
         let (fd, lent, x) = (op.descriptor(), op.lent(), op.x);
         Ok(match op.code {
-            // What no part of this runtime does yet: a wait that ends by itself, and the ops after it.
-            RECV | SEND | ACCEPT if x != i64::MAX => return Err(ENOSYS),
+            // What no part of this runtime does yet.
             BIND | SEND_TO | RECV_FROM | SET_OPTION | GET_OPTION | RESOLVE => return Err(ENOSYS),
             RECV => Recv { fd, into: lent },
             SEND => Send { fd, from: lent },
@@ -248,7 +262,6 @@ impl Request {
             CONNECT => {
                 let to = Address::read(lent)?;
                 if to.port == 0 { return Err(EINVAL) };
-                if x != i64::MAX { return Err(ENOSYS) };
                 Connect(to)
             },
             LISTEN => {
@@ -260,10 +273,7 @@ impl Request {
                 Listen { on, backlog: (if x < most { x } else { most }).wrap() }
             },
             // Any other bit would change how the descriptor is registered for its other ops.
-            POLL if x != 0 && x & !POLLED == 0 => {
-                if op.y != i64::MAX { return Err(ENOSYS) };
-                Poll { fd, events: x.wrap() }
-            },
+            POLL if x != 0 && x & !POLLED == 0 => Poll { fd, events: x.wrap() },
             TIMEOUT | PARK_TIMEOUT => Timer(x),
             CLOSE => Close { fd, sync: op.y != 0 },
             SHUTDOWN if 0 <= x <= 2 => Shutdown { fd, how: x.wrap() },

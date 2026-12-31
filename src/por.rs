@@ -100,7 +100,7 @@ pub(crate) enum Field {
     /// The simulated device's virtual clock (`op_now`), one resource: completed timers move it to
     /// their deadlines, which commute (`commuting_mut`), and a clock read conflicts with each.
     DeviceClock,
-    /// How many simulated threads sleep out a deadline (`SimState::Sleep`), one resource: a
+    /// How many simulated threads sleep out a deadline (`SimState::sleeps`), one resource: a
     /// sleep's start and end write it, and a reap that orders timers against sleepers reads it.
     Sleepers,
     /// The simulated device's completion order on this path (`M::oldest_first`), one resource:

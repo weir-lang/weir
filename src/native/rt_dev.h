@@ -169,7 +169,9 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *                                             woken one `true` whatever the timer answers
  * An address is a record (WEIR_DEV_ADDR_FIELDS) of its family's length or longer, read by
  * `weir_dev_addr_read`. `until` is the instant of NOW's clock a wait ends at with ETIMEDOUT,
- * INT64_MAX for none.
+ * INT64_MAX for none (`weir_dev_until`). An op that can complete when it is submitted, or when its
+ * deadline is seen, does: it is tried once more before it answers ETIMEDOUT, and then it moved
+ * nothing. A cancel that comes first answers ECANCELED.
  * A path is bytes, resolved beneath `fd` (R-Path, systems.md §11.13): NUL is EINVAL, empty ENOENT,
  * absolute EXDEV, a final `.` or `..` of MKDIRAT, REMOVEAT, RENAMEAT, LINKAT or SYMLINKAT EINVAL, checked
  * lexically before any call. A record (STATAT, FSTAT, SOCKNAME) is written into a buffer shorter
@@ -288,6 +290,31 @@ static inline int weir_dev_paths(int64_t op) {
  * them. */
 #define WEIR_DEV_POLL_EVENTS 0x5
 
+/* POLLIN, POLLOUT, POLLERR and POLLHUP, and the two of them a POLL answers unasked. */
+enum { WEIR_DEV_POLLIN = 1, WEIR_DEV_POLLOUT = 4, WEIR_DEV_POLLERR = 8, WEIR_DEV_POLLHUP = 16 };
+#define WEIR_DEV_POLL_UNASKED (WEIR_DEV_POLLERR | WEIR_DEV_POLLHUP)
+
+/* The instant of NOW's clock at which the wait of `op` ends with ETIMEDOUT, its `until` operand:
+ * INT64_MAX for none, and for an op that has no such operand. One before the clock's start has
+ * passed as the start has. */
+static inline int64_t weir_dev_until(int64_t op, int64_t x, int64_t y) {
+  int64_t until = INT64_MAX;
+  switch (op) {
+  case WEIR_DEV_RECV:
+  case WEIR_DEV_SEND:
+  case WEIR_DEV_ACCEPT:
+  case WEIR_DEV_CONNECT:
+  case WEIR_DEV_SEND_TO:
+  case WEIR_DEV_RECV_FROM:
+    until = x;
+    break;
+  case WEIR_DEV_POLL:
+    until = y;
+    break;
+  }
+  return until < 0 ? 0 : until;
+}
+
 /* The socket address of IP `ip` (host order: 127.0.0.1 is 0x7f000001) and port `port` as one
  * integer, and its two parts. */
 static inline int64_t weir_dev_addr(uint32_t ip, uint16_t port) {
@@ -322,10 +349,6 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
   int64_t addr;
   int err;
   switch (op) {
-  case WEIR_DEV_RECV:
-  case WEIR_DEV_SEND:
-  case WEIR_DEV_ACCEPT:
-    return x == INT64_MAX ? 0 : ENOSYS;
   case WEIR_DEV_LISTEN:
     err = weir_dev_addr_read(buf, len, &addr);
     if (err) return err;
@@ -334,8 +357,7 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
   case WEIR_DEV_CONNECT:
     err = weir_dev_addr_read(buf, len, &addr);
     if (err) return err;
-    if (weir_dev_addr_port(addr) == 0) return EINVAL;
-    return x == INT64_MAX ? 0 : ENOSYS;
+    return weir_dev_addr_port(addr) == 0 ? EINVAL : 0;
   case WEIR_DEV_OPENAT:
     return !weir_dev_open_flags_ok(x) || (y & ~(int64_t)WEIR_DEV_MODES) ? EINVAL : 0;
   case WEIR_DEV_MKDIRAT:
@@ -357,8 +379,7 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
   case WEIR_DEV_WRITE_AT:
     return x < 0 ? EINVAL : 0;
   case WEIR_DEV_POLL:
-    if (x == 0 || (x & ~(int64_t)WEIR_DEV_POLL_EVENTS) != 0) return EINVAL;
-    return y == INT64_MAX ? 0 : ENOSYS;
+    return x == 0 || (x & ~(int64_t)WEIR_DEV_POLL_EVENTS) != 0 ? EINVAL : 0;
   case WEIR_DEV_STATAT:
   case WEIR_DEV_SOCKNAME:
     return x != 0 && x != 1 ? EINVAL : 0;
@@ -438,8 +459,8 @@ void weir_dev_cancel_fd_close(int fd);
  * after a request, so a completion ready by then wins; a TIMEOUT waits on `cancel_fd` alone. */
 int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd);
 
-/* One non-blocking attempt at RECV, SEND or ACCEPT, from any thread, with no worker. Returns 1 done
- * (*val the result), -1 failed (*val the errno), 0 would block (EAGAIN). */
+/* One non-blocking attempt at RECV, SEND or ACCEPT, from any thread, with no worker, whatever its
+ * `until`. Returns 1 done (*val the result), -1 failed (*val the errno), 0 would block (EAGAIN). */
 int weir_dev_try(const WeirDevOp *op, int64_t *val);
 
 /* NOW: the CLOCK_MONOTONIC time in nanoseconds, from any thread, with no worker. */

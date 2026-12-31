@@ -621,10 +621,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     None => Value::Int(-1),
                 }
             }
-            // No simulated wait has a deadline yet (`ENOSYS`), so there is none to count or end.
-            SlotOp::Timed | SlotOp::EndAt => Value::Int(0),
-            SlotOp::UntilAt => Value::Int(i64::MAX),
-            SlotOp::ReapAt | SlotOp::FailAt | SlotOp::ShortAt => {
+            SlotOp::Timed => Value::Int(self.timed_loopback(t).len() as i64),
+            SlotOp::UntilAt => {
+                let Some(Value::Int(i)) = vals.pop() else {
+                    return ill("`slot_until_at` takes an integer operand");
+                };
+                let timed = self.timed_loopback(t);
+                match usize::try_from(i).ok().and_then(|i| timed.get(i).copied()) {
+                    Some(j) => self.loopback_until(t, j),
+                    None => Value::Int(i64::MAX),
+                }
+            }
+            SlotOp::ReapAt | SlotOp::FailAt | SlotOp::ShortAt | SlotOp::EndAt => {
                 let mut int = || match vals.pop() {
                     Some(Value::Int(x)) => Ok(x),
                     _ => ill(format!("`{}` takes integer operands", op.name())),
@@ -632,10 +640,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let finish = match op {
                     SlotOp::FailAt => Finish::Fail(int()?),
                     SlotOp::ShortAt => Finish::Short(int()?),
+                    SlotOp::EndAt => Finish::End(int()?),
                     _ => Finish::Device,
                 };
                 let i = int()?;
-                let ready = self.enabled_loopback(t);
+                let ready = match op {
+                    SlotOp::EndAt => self.timed_loopback(t),
+                    _ => self.enabled_loopback(t),
+                };
                 match usize::try_from(i).ok().and_then(|i| ready.get(i).copied()) {
                     Some(j) => {
                         self.complete_inflight(t, j, finish)?;

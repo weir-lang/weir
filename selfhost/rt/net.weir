@@ -3,7 +3,7 @@
 //
 // An op answers as the kernel does: its value, or an errno below 0.
 use std::raw::{ptr_addr};
-use rt::op::{Address, Answer, EAFNOSUPPORT, EAGAIN, EBADF, EINPROGRESS, EINTR, ENOTCONN};
+use rt::op::{Address, Answer, EAFNOSUPPORT, EAGAIN, EBADF, EINPROGRESS, EINTR, ENOTCONN, ETIMEDOUT};
 use rt::op::{ERANGE, Lent, Op, READ_AT, Request, WRITE_AT};
 use rt::sys::{At, halt};
 
@@ -336,6 +336,19 @@ pub fn attempt(r: &mut Request) -> Tried with FileOps, Sockets {
         };
         if !interrupted(n) { return tried(fd, n, events) }
     }
+}
+
+// The one try more that `r` gets once its deadline is there. A connection begun only now is looked at
+// again: one to this host is made by the time the call returns, which says that it is under way.
+pub fn last(r: &mut Request) -> Answer with FileOps, Sockets {
+    let fresh = r is Connect(_);
+    let t = attempt(r);
+    if fresh && !(t is Ended(_)) { t = attempt(r) };
+    if let Ended(a) = t { return a };
+    if let Some(fd) = r.owned() {
+        close(fd);
+    };
+    Answer::failed(ETIMEDOUT)
 }
 
 fn moved(code: i64, fd: i32, bytes: Lent, at: i64) -> i64 with FileOps {
