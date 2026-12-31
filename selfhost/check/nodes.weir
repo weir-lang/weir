@@ -17,7 +17,7 @@ use check::cx::{CapId, Cx, LocalId, OfCaps, Self_, Source};
 use check::decl::{ALL, Lends};
 use check::excl::{param_at};
 use check::gain::{Gain, gaining, lends_any, names_lender};
-use check::holds::{borrowed, lies, pointees, positions};
+use check::holds::{borrowed, lies, may_be, pointees, positions};
 use check::into;
 use check::into::{holds_shape};
 use check::origin;
@@ -1708,7 +1708,11 @@ fn locks(cx: &mut Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with Alloc
             let (Node::Local(x) | Node::Behind(x)) = o.node else { continue };
             // Who has the handle holds the same.
             let t = cx.local_of(x).ty;
-            if o.own || positions(cx, t).list.iter().any(|p| p.handle.is_some()) { continue };
+            let there = positions(cx, t);
+            let has = there.list.iter().any(
+                |p| p.kind is Lock && p.handle.is_some() && may_be(cx, p.ty, ty),
+            );
+            if o.own || has { continue };
             let any = o.ty == ERROR || if let Some(to) = &to { lies(cx, *to, o.ty) } else { true };
             if !any { continue };
             s.holds(Node::Behind(l), Origin { own: true, exclusive: true, ..o });
@@ -1735,13 +1739,13 @@ fn outside(n: Node) -> Option<Node> {
     }
 }
 
-// Past a handle, the payload `l` is lent holds the `&mut`s that the handle was made with.
+// Past a handle, the payload `l` is lent holds the borrows that the handle was made with.
 fn handled(cx: &Cx, s: &mut Nodes, l: LocalId, v: ValId, line: u32) with Alloc, Panic {
     let Some(p) = origin::lent_place(&cx.here.trace, v) else { return };
     if p.handle.is_none() || !origin::is_local(p.root) { return };
     let of = s.of(Node::Local(p.root));
     for &o in &of {
-        if !o.own || !o.exclusive || o.node is Node::Region(_) { continue };
+        if !o.own || o.node is Node::Region(_) { continue };
         s.holds(Node::Behind(l), Origin { line, ..o })
     }
 }

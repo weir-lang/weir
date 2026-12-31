@@ -738,6 +738,8 @@ fn handed(cx: &mut Cx, r: &mut Run, c: &Called, args: &Buf<Arg>, e: End) with Ch
         };
         let by = r.u.own_exclusive(&a.reach);
         by.union_with(&lost_parts(cx, r, a.v, a.code));
+        // It writes too what an `&mut` in one of the elements it has lends of elements in turn.
+        by.union_with(&r.u.parts_past(cx, &by));
         r.u.writes_under(cx, &by, &a.writes, &keep, e);
         if let Some(b) = a.code {
             // What it captured beside the place it assigns, it ends itself.
@@ -1794,9 +1796,13 @@ fn keeps(cx: &mut Cx, r: &mut Run, c: &Called, args: &mut Buf<Arg>, e: End) with
     let some = c.caps.len != 0 || c.what is Callee::Op(_, _);
     for i in 0..args.len() {
         if some { break };
-        if let Borrow(Mutability::Mut, u) = cx.ty(args[i].ty) {
-            some = cx.borrows(u) && lands_in(cx, c, i)
-        }
+        // An `&mut` that it holds is as good a place.
+        let held: Buf<TyId> = Buf::new();
+        into::positions(cx, args[i].ty, &mut held);
+        for &b in &held {
+            if let Borrow(Mutability::Mut, u) = cx.ty(b) && cx.borrows(u) { some = true }
+        };
+        some = some && lands_in(cx, c, i)
     };
     if !some { return };
     for j in 0..args.len() { args[j].kept = kept_of(cx, r, &args[j], j, e) }
