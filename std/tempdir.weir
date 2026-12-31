@@ -16,6 +16,16 @@ fn digit(n: u32) -> u8 {
     if d < 10 { b'0' +% d } else { b'a' +% d -% 10 }
 }
 
+// Makes the directory `name` and opens it.
+fn entered(parent: &Dir, name: &[u8]) -> Result<Dir, ErrorKind> with Fs {
+    parent.mkdir_with(name, Permissions::from_mode(0o700))?;
+    let r = parent.open_dir_nofollow(name);
+    if r.is_err() {
+        let _ = parent.remove(name);
+    };
+    r
+}
+
 /// A directory that removes itself, with all that is in it, when it is dropped: at the end of its
 /// scope, by a `?` past it, or when its task is cancelled. Made by [`TempDir::new`] beneath a
 /// directory it borrows; [`TempDir::dir`] is where its files go. A single temporary file is a file in
@@ -86,14 +96,10 @@ impl TempDir {
                 digit(n >> 4),
                 digit(n),
             ];
-            match parent.mkdir_with(&name, Permissions::from_mode(0o700)) {
-                Ok(()) => match parent.open_dir_nofollow(&name) {
-                    Ok(dir) => return Ok(TempDir { parent, name, dir, there: true }),
-                    Err(e) => {
-                        let _ = parent.remove(&name);
-                        return Err(e)
-                    },
-                },
+            // A cancel waits until there is somebody to remove it.
+            let r = shield { entered(parent, &name) };
+            match r {
+                Ok(dir) => return Ok(TempDir { parent, name, dir, there: true }),
                 Err(AlreadyExists) => (),
                 Err(e) => return Err(e),
             }
@@ -118,7 +124,9 @@ impl TempDir {
     pub fn persist(&mut self, to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
         if !self.there { return Err(NotFound) };
         self.named()?;
-        self.parent.rename(&self.name, to)?;
+        // A cancel waits for the answer, or it would empty a directory that has its name already.
+        let r = shield { self.parent.rename(&self.name, to) };
+        r?;
         self.there = false;
         Ok(())
     }
@@ -127,7 +135,7 @@ impl TempDir {
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs, Alloc {alloc: tail} portable {
         if !self.there { return Ok(()) };
         self.there = false;
-        self.removed()
+        shield { self.removed() }
     }
 
     // `NotFound` where its name is another's.

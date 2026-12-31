@@ -550,6 +550,15 @@ fn beneath<T: linear>(r: Result<T, Int>) -> Result<T, ErrorKind> {
     }
 }
 
+// What a close answers: a device file or a pipe has nothing to bring to a disk, and `fdatasync` says so by
+// `EINVAL` (22), which `close` itself never answers.
+fn closed(r: Result<Unit, Int>) -> Result<Unit, ErrorKind> {
+    match r {
+        Err(22) => Ok(()),
+        r => kinded(r),
+    }
+}
+
 // The answer of an op on two names, whose `EXDEV` is one of them leaving the directory where its
 // text says so, and else two file systems.
 fn both(from: &[u8], to: &[u8], r: Result<Unit, Int>) -> Result<Unit, ErrorKind> {
@@ -1317,13 +1326,15 @@ impl Dir {
     /// as `read_dir`'s. The buffer is doubled until one call holds the listing with room for
     /// one more maximum-size entry (1025 bytes), and keeps its size for the next; one made by
     /// [`Listing::split_off`], which holds only its entries, is first grown to the size of a new
-    /// listing's.
+    /// listing's. After an error `into` holds none.
     pub fn list<r>(&self, into: &mut Listing in r) -> Result<usize, ErrorKind> with
         Fs,
         Alloc in r portable,
     {
         into.grow(LIST_FIRST);
         loop {
+            into.starts.clear();
+            into.used = 0;
             let n = kinded(list_errno(&self.fd, into.bytes.as_bytes_mut(), 0))?;
             if into.index(n)? { return Ok(n) };
             let len = into.bytes.len();
@@ -1450,8 +1461,9 @@ impl Dir {
     /// `Ok` when it exists already as a directory, the empty path too; an existing file at
     /// `path` or above it fails, `AlreadyExists` or `NotADirectory`. Two callers making the same
     /// tree at once both succeed. As Rust's, it tries `path` first and climbs only past what is
-    /// missing, each directory above found lexically as `std::path::Path::parent` finds it; a
-    /// path longer than 4096 bytes is `InvalidFilename`.
+    /// missing, each directory above found lexically as `std::path::Path::parent` finds it, so what
+    /// stands before a `..` is made too: `a/../b` makes `a` and `b`. A path longer than 4096 bytes is
+    /// `InvalidFilename`.
     ///
     /// A tree made, then a part of it made again, which is no error; `c` holds the one name the
     /// body answers the count of:
@@ -1483,14 +1495,18 @@ impl Dir {
         // `path`, at least one byte shorter than the one before.
         let missing = [0u16; PATH_MAX];
         let k = 0usize;
-        let n = path.len();
+        // Without the `/`s and `.`s after the last name, which no directory is made by.
+        let n = match last_component(path) {
+            Some((_, end)) => end,
+            None => path.len(),
+        };
         loop {
             if n == 0 || path.len() < n { break };
             let b = &path[..n];
-            match self.mkdir(b) {
+            match self.stands(b) {
                 Ok(()) => break,
                 Err(NotFound) => (),
-                Err(e) => if self.is_dir(b) { break } else { return Err(e) },
+                Err(e) => return Err(e),
             };
             if missing.len() <= k { return Err(InvalidFilename) };
             missing[k] = n.wrap::<u16>();
@@ -1504,15 +1520,22 @@ impl Dir {
             if missing.len() <= k { return Err(InvalidFilename) };
             let n = usize::from(missing[k]);
             if path.len() < n { return Err(InvalidFilename) };
-            let b = &path[..n];
-            if let Err(e) = self.mkdir(b) { if !self.is_dir(b) { return Err(e) } }
+            self.stands(&path[..n])?
         };
         Ok(())
     }
 
-    // Whether `path` opens as a directory.
-    fn is_dir(&self, path: &[u8]) -> Bool with Fs {
-        self.open_dir(path).is_ok()
+    // Makes the directory `path` or finds it there, as one that ends in `..` or `.`, no name to make,
+    // has to be: why it is not is then the answer.
+    fn stands(&self, path: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        match self.mkdir(path) {
+            Ok(()) => Ok(()),
+            Err(NotFound) => Err(NotFound),
+            Err(e) => match self.open_dir(path) {
+                Ok(_) => Ok(()),
+                Err(why) => Err(if e == InvalidInput { why } else { e }),
+            },
+        }
     }
 
     /// Copies the bytes of the file `from` into `to` beneath `to_dir` (this directory, or another:
@@ -1681,6 +1704,7 @@ impl Dir {
     fn open_deep(&self, path: &[u8], how: Int) -> Result<Dir, ErrorKind> with Fs {
         let rest = if path.len() == 0 { b"." } else { path };
         let at: Option<Dir> = None;
+        // Each part but the first starts past every `/` at the cut, or it would be an absolute path.
         while PATH_MAX <= rest.len() {
             let Some(cut) = rfind_byte(&rest[..PATH_MAX], b'/') else {
                 return Err(InvalidFilename)
@@ -1690,7 +1714,9 @@ impl Dir {
                 Some(d) => d.open_dir(&rest[..cut])?,
             };
             at = Some(d);
-            rest = &rest[cut + 1..]
+            rest = &rest[cut + 1..];
+            while let [b'/', more @ ..] = rest { rest = more };
+            if rest.len() == 0 { rest = b"." }
         };
         match &at {
             None => self.dir_at(rest, how),
@@ -1710,7 +1736,8 @@ impl Dir {
     /// most 40, else `FilesystemLoop`) is the one replaced, its new file made beside it, so an
     /// editor's save through a link does not turn the link into a file; a link to a name not
     /// there yet makes it. A directory at `path`, or at the end of its links, is `IsADirectory`
-    /// before anything is written. The new file is named `.` then 16 hexadecimal digits of a
+    /// before anything is written, and a device, a FIFO or a socket `InvalidInput`: a file in the place
+    /// of `/dev/null` would be its end. The new file is named `.` then 16 hexadecimal digits of a
     /// hash of the file name, `.`, a count of 4 digits and `.tmp`, the same length for any
     /// name, so a name of 255 bytes still fits; one already taken (another writer's, or one a
     /// killed run left) is skipped for the next count, [`ATOMIC_TRIES`] of them in all, then
@@ -1738,6 +1765,7 @@ impl Dir {
         if last.len() < n { return Err(InvalidFilename) };
         let path = &last[..n];
         let (mode, gid) = match m {
+            Some(m) if !m.is_file() => return Err(InvalidInput),
             Some(m) => (m.mode & MODE_CREATED, m.gid),
             None => (FILE_MODE, 0),
         };
@@ -1779,7 +1807,9 @@ impl Dir {
         {
             let made = Unplaced { dir: self, path: &tmp[..len], there: true };
             fill(w, data)?;
-            self.rename(made.path, path)?;
+            // A cancel waits for the answer, which says whose the name is.
+            let r = shield { self.rename(made.path, path) };
+            r?;
             made.there = false
         };
         if 0 < n { self.sweep(path, &mut tmp, count, len, n) };
@@ -2410,7 +2440,7 @@ impl Reader {
     }
 
     /// Reads into `b` from offset `off`: the count read, 0 at and past the end, at most
-    /// `b.len()`.
+    /// `b.len()`. An `off` past `i64::MAX`, where no file reaches, is `InvalidInput`.
     pub fn read_at(&self, b: &mut [u8], off: usize) -> Result<usize, ErrorKind> with
         Fs ensures Ok(n) => n <= b.len {
         let r = read_at_errno(&self.fd, b, off);
@@ -2662,7 +2692,7 @@ impl<r> LineBlocks in r {
             let stop = hi +| self.block;
             let stop = if stop < b.len() { stop } else { b.len() };
             if stop < hi { return Err(InputOutputError) };
-            let n = f.read_at(&mut b[hi..stop], self.off)?;
+            let n = read_some(&f.fd, &mut b[hi..stop], self.off)?;
             let end = hi +| n;
             if n == 0 {
                 self.ended = true;
@@ -2763,16 +2793,19 @@ impl Writer {
         kinded_count(r, b.len())
     }
 
-    /// Writes all of `data` at offset `off`, however short each write comes: a write that takes
-    /// nothing of a non-empty rest is `WriteZero` (Rust's `write_all`, as [`std::io::write_all`]
-    /// answers), one that answers more than it was given is `InputOutputError`. The cursor stays.
+    /// Writes all of `data` at offset `off`, however short each write comes and however often a signal
+    /// interrupts one: a write that takes nothing of a non-empty rest is `WriteZero` (Rust's
+    /// `write_all`, as [`std::io::write_all`] answers), one that answers more than it was given is
+    /// `InputOutputError`. The cursor stays.
     pub fn write_all_at(&self, data: &[u8], off: usize) -> Result<Unit, ErrorKind> with Fs {
         let done = 0usize;
         while done < data.len() {
-            let n = self.write_at(&data[done..], off +% done)?;
-            if n == 0 { return Err(WriteZero) };
-            if n > data.len() - done { return Err(InputOutputError) };
-            done +%= n
+            match self.write_at(&data[done..], off +% done) {
+                Ok(0) => return Err(WriteZero),
+                Ok(n) => done +%= n,
+                Err(Interrupted) => (),
+                Err(e) => return Err(e),
+            }
         };
         Ok(())
     }
@@ -2843,7 +2876,8 @@ impl Writer {
     }
 
     /// Closes the file, first bringing what was written to the device, and answers the first
-    /// error: whether the data reached it. Never cancelled, so a descriptor is not leaked by a
+    /// error: whether the data reached it. A device file, `/dev/null` say, has no disk behind it to
+    /// bring anything to, and that is no error. Never cancelled, so a descriptor is not leaked by a
     /// cancel.
     ///
     /// A `Writer` its function neither closes nor returns is refused, since its close could
@@ -2863,7 +2897,7 @@ impl Writer {
     /// ```
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
         let Writer { fd, at: _at } = self;
-        kinded(close_errno(fd))
+        closed(close_errno(fd))
     }
 }
 
@@ -2926,7 +2960,7 @@ impl Appender {
     /// as [`Writer::close`] does.
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
         let Appender { fd } = self;
-        kinded(close_errno(fd))
+        closed(close_errno(fd))
     }
 }
 
@@ -2937,8 +2971,8 @@ pub const WRITE_BUFFER: usize = 8192;
 // no read or write at an offset can miss the bytes it holds.
 /// A [`Writer`] that holds what it is given and writes it to the file [`WRITE_BUFFER`] bytes at a
 /// time, so that many small writes cost one write of the file per buffer and not one each, and
-/// a write of a buffer or more goes to the file with no copy. Made by [`Writer::buffered`]; it
-/// writes only at its cursor. `linear`, as a `Writer` is [from Rust's `BufWriter`, against its
+/// a write of more than a buffer goes to the file with no copy but of what fills the buffer before it.
+/// Made by [`Writer::buffered`]; it writes only at its cursor. `linear`, as a `Writer` is [from Rust's `BufWriter`, against its
 /// drop, which writes what it holds and drops that write's error]:
 /// [`BufferedWriter::close`] writes what it holds, closes the file and answers the first error.
 /// An abort past a live one closes the file and drops what it held, unwritten.
@@ -2969,7 +3003,8 @@ fn put(dst: &mut [u8], src: &[u8]) {
 impl BufferedWriter {
     /// Writes all of `data` at the cursor and moves the cursor past it: holds it while it fits
     /// in what the buffer has left, else fills the buffer and writes it, then writes the rest of
-    /// `data` to the file directly if it is a buffer or more, and holds it if not. On an error
+    /// `data` to the file directly if it is a buffer or more, and holds it if not; where nothing is
+    /// held, all of a longer `data` is one write. On an error
     /// the writer is as it was: it holds what it held, its cursor is where it was, and calling
     /// again with the same `data` writes it where it would have gone (the file's bytes past the
     /// cursor are not specified until then).
@@ -2982,6 +3017,7 @@ impl BufferedWriter {
             self.len = held +% data.len();
             return Ok(())
         };
+        if held == 0 { return self.w.write_all(data) };
         let start = self.w.position();
         put(&mut self.buf[held..], &data[..room]);
         let rest = &data[room..];
