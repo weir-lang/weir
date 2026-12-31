@@ -1,0 +1,146 @@
+// Cases of Rust's `std::collections::hash_map` and of hashbrown's own test suites, by the names
+// they have there, that `map_model`, `map_edit_model` and `map_room` do not reach.
+use std::alloc::{FailAfter, Quota};
+use std::buf::{Buf};
+use std::env::{args_len};
+use std::map::{HashMap};
+use std::set::{HashSet};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+// A map that holds nothing takes nothing, however it was made, and can still grow.
+#[test]
+fn test_zero_capacities() with Alloc, Panic {
+    let made = with Quota(0) {
+        let a: HashMap<Int, Int> = HashMap::new();
+        let b: HashMap<Int, Int> = HashMap::with_capacity(0);
+        let c: HashMap<Int, Int> = HashMap::with_seed(4);
+        c.reserve(0);
+        c.shrink_to_fit();
+        let d: HashSet<Int> = HashSet::with_capacity(0);
+        assert_eq((a.capacity(), b.capacity(), c.capacity(), d.capacity()), (0, 0, 0, 0));
+        assert(b.get(&1).is_none() && b.remove(&1).is_none(), "nothing is there");
+        let out = 0;
+        for _ in b.drain() { out += 1 };
+        b.clear();
+        b.retain(|_, _| true);
+        for _ in b.drain_if(|_, _| true) { out += 1 };
+        assert_eq(out, 0);
+        assert(a == b && b.clone() == c, "all empty");
+        Some(())
+    };
+    assert(made.is_some(), "an empty map allocated");
+    let m: HashMap<Int, Int> = HashMap::with_capacity(0);
+    m.insert(1, 2);
+    m.remove(&1);
+    m.shrink_to_fit();
+    assert_eq(m.capacity(), 0);
+    m.insert(1, 3);
+    assert_eq(m.get(&1).copied(), Some(3))
+}
+
+// Filled and emptied in the order of insertion and against it, the same keys again each time.
+#[test]
+fn test_lots_of_insertions() with Alloc, Panic {
+    let m: HashMap<Int, Int> = HashMap::new();
+    let most = 0;
+    for round in 0..3 {
+        assert(m.is_empty(), "the last round left some");
+        for i in 1..50 {
+            assert(m.insert(i, i).is_none(), "not there yet");
+            assert_eq(m.get(&i).copied(), Some(i));
+            assert(m.get(&(i + 1)).is_none(), "the next is not there")
+        };
+        for i in 50..60 { assert(!m.contains_key(&i), "never there") };
+        if round == 0 { most = m.capacity() } else { assert_eq(m.capacity(), most) };
+        for i in 1..50 {
+            let k = if round % 2 == 0 { i } else { 50 - i };
+            assert_eq(m.remove(&k), Some(k));
+            assert(!m.contains_key(&k), "removed");
+            let next = if round % 2 == 0 { k + 1 } else { k - 1 };
+            assert_eq(m.contains_key(&next), 1 <= next < 50)
+        }
+    }
+}
+
+// Keys that come and go at one size take no more room: a table with tombstones would fill with
+// them.
+#[test]
+fn a_queue_stays_as_large_as_it_is() with Alloc, Panic {
+    let m: HashMap<Int, Int> = HashMap::new();
+    for i in 0..12 {
+        m.insert(i, i);
+    };
+    m.remove(&0);
+    let stays = with FailAfter(0) {
+        for i in 12..200 {
+            m.insert(i, i);
+            m.remove(&(i - 11));
+        };
+        Some(())
+    };
+    assert(stays.is_some(), "it grew");
+    assert_eq(m.len(), 11)
+}
+
+// Room refused leaves the map as it was.
+fn refused(ns: &[usize]) with Alloc, Panic {
+    let m: HashMap<Int, Int> = HashMap::new();
+    for i in 0..5 {
+        m.insert(i, i);
+    };
+    let was = m.capacity();
+    for &n in ns {
+        assert(with Quota(1000) { Some(m.reserve(n)) }.is_none(), "so many cannot be had");
+        assert_eq((m.len(), m.capacity()), (5, was));
+        assert_eq(m.get(&4).copied(), Some(4));
+        let made = with Quota(1000) {
+            let m: HashMap<Int, Int> = HashMap::with_capacity(n);
+            Some(m.len())
+        };
+        assert(made.is_none(), "so many cannot be had")
+    }
+}
+
+#[test]
+fn test_try_reserve() with Alloc, Panic {
+    refused(&[1000, 1 << 16])
+}
+
+// Equal whatever the hasher, the order and the room; not where a key, a value or the length
+// differs.
+#[test]
+fn test_eq() with Alloc, Panic {
+    let a: HashMap<Int, Str> = HashMap::new();
+    let b: HashMap<Int, Str> = HashMap::with_seed(77);
+    b.reserve(100);
+    for i in 0..20 {
+        a.insert(i, "x");
+        b.insert(19 - i, "x")
+    };
+    assert(a == b && b == a, "the same entries");
+    b.insert(3, "y");
+    assert(a != b && b != a, "a value differs");
+    b.insert(3, "x");
+    b.remove(&4);
+    assert(a != b && b != a, "a key more");
+    b.insert(40, "x");
+    assert(a != b && b != a, "another key")
+}
+
+#[test]
+fn test_show() with Alloc, Panic {
+    let m: HashMap<Int, Buf<Str>> = HashMap::new();
+    assert_eq(String::from_fmt(f"{m:?}").as_bytes(), b"{}");
+    m.insert(1, Buf::from_slice(&["a", "b"]));
+    m.insert(-3, Buf::new());
+    assert_eq(String::from_fmt(f"{m:?}").as_bytes(), b"{1: [\"a\", \"b\"], -3: []}")
+}
+
+// With an argument, what the interpreter's own memory limit stops short of.
+fn main() with Alloc, Env, Panic {
+    if args_len() != 0 { refused(&[1 << 40, 1 << 62, usize::MAX / 8, usize::MAX]) }
+}
+
+//> outcome: value ()
+//> trace:
