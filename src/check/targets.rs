@@ -4,7 +4,7 @@
 //! read them.
 
 use super::*;
-use loanstate::{Below, Loan, LoanPlace, Repoint, Spot, Way, join_spot, known};
+use loanstate::{Below, Loan, LoanPlace, Repoint, Route, Spot, Way, join_spot, known};
 
 /// What the origins `frontier` reads are (`Checker::frontier`).
 #[derive(Clone, Copy, PartialEq)]
@@ -367,6 +367,7 @@ impl<'p> Checker<'p> {
                 depth: Some(path.len()),
                 path,
                 below,
+                route: None,
                 through,
                 may,
                 lent_by: self.lending(ctx, loan, point),
@@ -400,41 +401,105 @@ impl<'p> Checker<'p> {
             through,
             may,
             below: Vec::new(),
+            route: None,
             lent_by: own,
         }
     }
 
-    /// Where `place`, `lp`, is written below one local cursor, an `&mut` a loop re-pointed (it
-    /// holds a loan an earlier iteration took, `LoanAt::Last`): the cursor, `lp`'s steps past
-    /// where it points being fields and boxes. Its loans lend several places at no path, but
-    /// while it is not written, two places below it are apart where their steps are (R-Loan
-    /// clause 30; `Flow::below`).
-    pub(super) fn below_cursor(
+    /// The route `place` is written by. A local holding one loan that has a route itself
+    /// (`Flow::routes`) goes on from there.
+    pub(super) fn route(&self, ctx: &Ctx, flow: &Flow, place: &Expr) -> Option<Route> {
+        match &place.kind {
+            ExprKind::Var(_) => {
+                let of = ctx.var_local(place).filter(|&x| !ctx.locals[x].captured)?;
+                Some(match flow.routes.get(&of) {
+                    Some(part) => part.clone(),
+                    None => Route::to(of),
+                })
+            }
+            ExprKind::Field(b, f) => {
+                let mut r = self.route_past(ctx, flow, b, usize::MAX)?;
+                r.at.push(Step::field(f));
+                Some(r)
+            }
+            ExprKind::Deref(b, _) => self.route_past(ctx, flow, b, 1),
+            _ => None,
+        }
+    }
+
+    /// The route to what place `b` leads to, through at most `most` boxes and borrows.
+    pub(super) fn route_past(
         &self,
         ctx: &Ctx,
         flow: &Flow,
-        place: &Expr,
-        lp: &LoanPlace,
-    ) -> Option<Below> {
-        let depth = lp.depth.filter(|&n| n <= lp.path.len())?;
-        let mut p = place;
-        loop {
-            let (ExprKind::Field(b, _) | ExprKind::Deref(b, _)) = &p.kind else {
-                return None;
-            };
-            p = b;
-            match &*self.pure_place(ctx, b)?.ty {
-                Ty::Borrow(Mutability::Mut, to, _) if !matches!(**to, Ty::Borrow(..)) => break,
-                Ty::Boxed(_, to) if !matches!(**to, Ty::Borrow(..)) => {}
-                Ty::Named(..) if matches!(p.kind, ExprKind::Field(..) | ExprKind::Deref(..)) => {}
+        b: &Expr,
+        most: usize,
+    ) -> Option<Route> {
+        let mut r = self.route(ctx, flow, b)?;
+        let ty = self.pure_place(ctx, b)?.ty;
+        let mut lp = self.loan_place(ctx, flow, b)?;
+        let mut t = &*ty;
+        for n in 0..most {
+            let to = match t {
+                Ty::Boxed(_, to) => {
+                    r.at.push(Step::Deref);
+                    to
+                }
+                Ty::Borrow(_, to, _) => {
+                    let held = (matches!(b.kind, ExprKind::Var(_)) && n == 0)
+                        .then(|| self.held_route(ctx, flow, ctx.var_local(b)?))
+                        .flatten();
+                    if let Some(held) = held {
+                        r = held;
+                    } else {
+                        // Where the borrow may lie elsewhere, a write there is not seen.
+                        if !lp.may.is_empty() || lp.base.is_empty() {
+                            return None;
+                        }
+                        r.at.push(Step::Deref);
+                        r.by.extend(lp.base.iter().copied());
+                    }
+                    to
+                }
+                _ if most == usize::MAX => break,
                 _ => return None,
-            }
+            };
+            lp = match n {
+                0 => self.deref_loan(ctx, flow, b, t, lp),
+                _ => self.deref_unknown(ctx, flow, t, lp),
+            }?;
+            t = to;
         }
-        let x = ctx.var_local(p).filter(|&x| !ctx.locals[x].captured)?;
+        Some(r)
+    }
+
+    /// The route of the one loan local `x`, a borrow, holds, where it points nowhere else.
+    fn held_route(&self, ctx: &Ctx, flow: &Flow, x: usize) -> Option<Route> {
+        if flow.routes.is_empty() {
+            return None;
+        }
         let held = flow.origins(x);
-        (ctx.nodes.loan_sites.iter())
-            .any(|(at, l)| matches!(at, super::loanstate::LoanAt::Last(_)) && held.contains(l))
-            .then_some(Below { of: x, depth })
+        let own = ctx.own_loans(flow, held);
+        // One of two branches took each: they say the same, or nothing.
+        let own = match ctx.direct_loan(&own) {
+            Some(l) => vec![l],
+            None => own,
+        };
+        let r = flow.routes.get(own.first()?)?;
+        // What the unit received no loan stands for, if the route does not lead by it.
+        let lent = |x: &usize| {
+            matches!(
+                ctx.locals[*x].kind,
+                LocalKind::Var(_)
+                    | LocalKind::Element
+                    | LocalKind::Variant
+                    | LocalKind::Generation
+                    | LocalKind::Loan
+            ) || r.by.contains(x)
+                || own.iter().any(|l| ctx.nodes.loans[l].base.contains(x))
+        };
+        (own.iter().all(|l| flow.routes.get(l) == Some(r)) && held.iter().all(lent))
+            .then(|| r.clone())
     }
 
     /// What a value holding `origins` may point at directly, its frontier, kept apart from what

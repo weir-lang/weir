@@ -1,6 +1,6 @@
 //! Flow-sensitive state: locals, scopes, ownership and origins per path.
 
-use super::loanstate::{Repoint, Spot, join_spot};
+use super::loanstate::{Repoint, Route, Spot, join_spot};
 use super::*;
 use factstate::{Affine, ElementRange, Term};
 
@@ -453,9 +453,9 @@ pub(super) struct Flow {
     /// Storage not yet initialised on this path (a `let … = uninit` local, an `&out`
     /// parameter's referent), with the fields set so far (R-Init).
     pub(super) uninit: BTreeMap<usize, BTreeSet<String>>,
-    /// The loans taken below a cursor a loop re-pointed and not written since, by where below
-    /// (`Checker::below_cursor`): kept by a join only where both paths say the same.
-    pub(super) below: BTreeMap<usize, (usize, Vec<Step>)>,
+    /// How each loan whose place no path names was reached from a local not written since
+    /// (`Checker::route`), and the value a pattern moved into a local, from what it took apart.
+    pub(super) routes: BTreeMap<usize, Route>,
 }
 
 /// Which abort an unwinding path is: its target, the point it leaves through, and whether it
@@ -713,7 +713,7 @@ impl HeadState {
             exits: _,
             abort_why: _,
             // Only ever dropped on the way to the fixpoint (`head_join`), from the entry's.
-            below: _,
+            routes: _,
         } = flow;
         HeadState {
             origins: (0..n0).map(|id| origins.get(id).clone()).collect(),
@@ -1009,6 +1009,10 @@ impl Origins {
     pub(super) fn holders_of(&self, l: usize) -> impl Iterator<Item = usize> + '_ {
         self.loans.get(&l).into_iter().flatten().copied()
     }
+    /// Whether `l` is a loan that nothing holds here.
+    pub(super) fn is_unheld(&self, l: usize) -> bool {
+        self.holders_of(l).next().is_none()
+    }
     /// Every holder of node `from` but those in `keep` holds the nodes `to` instead.
     fn rename<'a>(
         &mut self,
@@ -1129,7 +1133,7 @@ impl Flow {
             exits: _,
             facts,
             uninit,
-            below,
+            routes,
         } = self;
         Flow {
             owned: owned.clone(),
@@ -1141,18 +1145,14 @@ impl Flow {
             owners: owners.clone(),
             uninit: uninit.clone(),
             facts: facts.unstable_only(),
-            below: below.clone(),
+            routes: routes.clone(),
             ..Flow::default()
         }
     }
-    /// Whether loan `l` was taken below the cursor `lp` is written below, and not written since,
-    /// on a path apart from its.
-    pub(super) fn apart_below(&self, l: usize, lp: &super::loanstate::LoanPlace) -> bool {
-        let Some((x, steps)) = self.below.get(&l) else {
-            return false;
-        };
-        (lp.below.iter().filter(|b| b.of == *x))
-            .any(|b| !super::loanstate::paths_meet(steps, &lp.path[b.depth..]))
+    /// Whether loan `l` was reached from the value `r` starts at, not written since, by a route
+    /// that parts from it.
+    pub(super) fn parted(&self, l: usize, r: Option<&Route>) -> bool {
+        r.is_some_and(|r| self.routes.get(&l).is_some_and(|o| o.parts(r)))
     }
     /// Every holder of node `from` holds `to` instead (a new generation of `from`'s storage),
     /// except the holders in `keep`.
@@ -1183,7 +1183,7 @@ impl Flow {
         keep: &[usize],
     ) {
         self.origins.rename(locals, from, to, keep);
-        self.below.remove(&from);
+        self.routes.remove(&from);
         let moved: Vec<((usize, usize), Span)> = (self.stores.iter())
             .filter(|((h, o), _)| *o == from && !keep.contains(h))
             .map(|(&k, &s)| (k, s))

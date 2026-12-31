@@ -412,16 +412,21 @@ impl Checker<'_> {
         reserved: bool,
     ) -> usize {
         let l = ctx.loan_node(LoanAt::Borrow(e.id), || site.name());
-        let cursor = match &site {
-            LoanSite::Borrow(_, place) => self.below_cursor(ctx, flow, place, &lp),
+        lp.route = match &site {
+            LoanSite::Borrow(_, place) => self.route(ctx, flow, place),
+            LoanSite::Copy(_, b) => self.route_past(ctx, flow, b, 1),
             _ => None,
         };
-        // One loan stands for every take of its site still held, so none says where it lies.
-        match &cursor {
-            Some(b) if flow.origins.holders_of(l).next().is_none() => {
-                (flow.below).insert(l, (b.of, lp.path[b.depth..].to_vec()));
+        // One loan stands for every take of its site still held, so none says where it lies. And
+        // what a path of one storage says, a route through no field adds nothing to.
+        let vague = lp.base.len() != 1 || known(&lp.path).len() != lp.path.len();
+        match &lp.route {
+            Some(r)
+                if (vague && !r.by.is_empty() || r.tells()) && flow.origins.is_unheld(l) =>
+            {
+                flow.routes.insert(l, r.clone());
             }
-            _ => _ = flow.below.remove(&l),
+            _ => _ = flow.routes.remove(&l),
         }
         // A method call's borrow of its receiver, which the text writes without an `&`, is
         // named by the call (`Receiver`).
@@ -462,7 +467,6 @@ impl Checker<'_> {
                 past.push(s);
             }
         }
-        lp.below.extend(cursor);
         // R-Loan clause 14 [from Rust: E0502, `&mut w` or `&w` beside a borrow through `*w`]:
         // a loan lends too what the `&mut`s held at its place point to, so it ends the loans
         // taken through them as code writing through them does, a shared one only the exclusive
@@ -975,7 +979,7 @@ impl Checker<'_> {
                     .loans
                     .get(&x)
                     .filter(|ln| ln.excl && ln.repoint.is_none())?;
-                if flow.apart_below(x, lp) {
+                if flow.parted(x, lp.route.as_ref()) {
                     return None;
                 }
                 if self.places_meet(ctx, flow, ln, lp) {
@@ -995,12 +999,13 @@ impl Checker<'_> {
     /// than by a read or a reborrow through it (copied or moved out of its place into a block, a
     /// struct, a `let`, a closure, a handle; a call operand is its footprint's): every loan
     /// taken through an exclusive loan it holds (a reborrow of what that `&mut` points to) ends
-    /// but those the value holds itself, wherever the value then goes. `what` names the value.
+    /// but those the value holds itself, wherever the value then goes, and those taken by another
+    /// route from the value it was read out of (`route`). `what` names the value.
     pub(super) fn moved_ends_reborrows(
         &mut self,
         ctx: &mut Ctx,
         flow: &mut Flow,
-        origins: &BTreeSet<usize>,
+        (origins, route): (&BTreeSet<usize>, Option<&Route>),
         what: impl FnOnce() -> String,
         span: Span,
     ) {
@@ -1026,7 +1031,7 @@ impl Checker<'_> {
             .map(|l| ctx.nodes.loans[l].place())
             .collect();
         let ended: Vec<usize> = (flow.origins.held_loans())
-            .filter(|x| !reach.contains(x))
+            .filter(|&x| !reach.contains(&x) && !flow.parted(x, route))
             .filter(|x| {
                 (ctx.nodes.loans.get(x)).is_some_and(|l| {
                     (l.via.iter()).any(|v| excl.contains(v) && !above.contains(v))
@@ -1062,7 +1067,11 @@ impl Checker<'_> {
         {
             return;
         }
-        self.moved_ends_reborrows(ctx, flow, &info.origins, || print::expr(e), e.span);
+        let route = (!flow.routes.is_empty())
+            .then(|| self.route(ctx, flow, e))
+            .flatten();
+        let from = (&info.origins, route.as_ref());
+        self.moved_ends_reborrows(ctx, flow, from, || print::expr(e), e.span);
         self.received_ends_reborrows(ctx, flow, e, info);
     }
 
@@ -1391,6 +1400,18 @@ impl Checker<'_> {
             loan.span = e.span;
             loan.recv = None;
         }
+        // Somewhere below what one argument lends.
+        let route = match &srcs[..] {
+            [of] if state.is_none() && flow.origins.is_unheld(l) => flow.routes.get(of).cloned(),
+            _ => None,
+        };
+        match route {
+            Some(mut r) => {
+                r.at.push(Step::Any);
+                flow.routes.insert(l, r);
+            }
+            None => _ = flow.routes.remove(&l),
+        }
         origins.insert(l);
     }
 
@@ -1420,7 +1441,8 @@ impl Checker<'_> {
         let shared = self.lends_shared(&info.ty);
         let own = ctx.handed_loans(flow, std::slice::from_ref(&info.origins));
         for l in kept {
-            let lp = ctx.nodes.loans[&l].place();
+            let mut lp = ctx.nodes.loans[&l].place();
+            lp.route = flow.routes.get(&l).cloned();
             if shared {
                 let end = LoanEnd::Shared {
                     borrow: result_text(e),
@@ -1511,6 +1533,7 @@ impl Checker<'_> {
             depth: None,
             may: ctx.given_whole(&via),
             below: Vec::new(),
+            route: None,
             through: via,
             lent_by: Vec::new(),
         };
@@ -1604,10 +1627,10 @@ impl Checker<'_> {
         (end, span): (impl FnOnce() -> LoanEnd, Span),
     ) {
         let ended = self.ended_by(ctx, flow, lp, keep);
-        // A cursor written may point elsewhere from here on.
-        if !flow.below.is_empty() {
+        // A value written may lead elsewhere from here on.
+        if !flow.routes.is_empty() {
             let written = ctx.may_lie_in(lp);
-            flow.below.retain(|_, (x, _)| !written.contains(x));
+            (flow.routes).retain(|l, r| !written.contains(l) && !r.is_lost(&written));
         }
         if ended.is_empty() {
             return;
@@ -1721,9 +1744,9 @@ impl Checker<'_> {
         (held.into_iter())
             .filter_map(|l| {
                 let loan = &ctx.nodes.loans[&l];
-                // Below one cursor they are apart wherever it points, a place it may have been
-                // given included.
-                let apart = flow.apart_below(l, lp);
+                // Reached by two routes from one value they are apart wherever those lead, a
+                // place it may have been given included.
+                let apart = flow.parted(l, lp.route.as_ref());
                 if (!apart && self.places_meet(ctx, flow, loan, lp))
                     || (!loan.excl && ctx.freezes(flow, loan, &excl_through))
                     || (!loan.excl && ctx.holds_source(flow, loan, &sources))
@@ -2815,7 +2838,8 @@ impl Ctx {
         let (ab, bb) = match a.base.is_disjoint(&b.base) {
             false
                 if paths_meet(&a.path, &b.path)
-                    && !self.apart_below((&a.below, &a.path), (&b.below, &b.path)) =>
+                    && !self.apart_below((&a.below, &a.path), (&b.below, &b.path))
+                    && !(a.route.as_ref().zip(b.route.as_ref())).is_some_and(|(a, b)| a.parts(b)) =>
             {
                 return BTreeSet::new();
             }
@@ -3160,6 +3184,7 @@ impl Ctx {
             through,
             may: loan.may.clone(),
             below: loan.below.clone(),
+            route: flow.routes.get(&l).cloned(),
             lent_by: Vec::new(),
         })
     }
@@ -3176,6 +3201,7 @@ impl Loan {
             through: self.via.clone(),
             may: self.may.clone(),
             below: self.below.clone(),
+            route: None,
             lent_by: Vec::new(),
         }
     }

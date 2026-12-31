@@ -360,6 +360,8 @@ impl<'p> Checker<'p> {
         l.region = region;
         ctx.locals.push(l);
         flow.set(id, true);
+        // A loop's next pass binds another value here.
+        (flow.routes).retain(|&l, r| l != id && r.of != id && !r.by.contains(&id));
         ctx.scopes
             .last_mut()
             .expect("scope")
