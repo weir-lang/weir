@@ -217,15 +217,23 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// or that of a wait for what is not there yet; `None` for an entry due now (no timer, or a
     /// timed park a wake completed, which leaves the clock unmoved, R-Device clause 6; a wait whose
     /// op is enabled or its cancel requested) and for one that no time completes (a wait with no
-    /// deadline, or on the simulated network, whose time is the program's, clause 11).
+    /// deadline, or on the simulated network, whose time is the program's, clause 11). A simulated
+    /// child does what it does next at an instant of its own, whichever device its wait is on.
     fn deadline_of(&self, t: Id, e: &InFlight<'p>) -> Option<i64> {
         match e.op.kind() {
             DeviceKind::Parked => {
                 let slot = &self.tables[t].view().slots[e.slot];
                 e.due.filter(|_| !matches!(slot.state, SlotState::Woken))
             }
-            DeviceKind::Socket | DeviceKind::Wait => (e.ask.until)
-                .filter(|_| !e.loopback && !(e.once && e.cancel) && !self.enabled_on(e.ask)),
+            DeviceKind::Socket | DeviceKind::Wait => {
+                if (e.once && e.cancel) || self.enabled_on(e.ask) {
+                    None
+                } else if e.loopback {
+                    self.comes(e.ask)
+                } else {
+                    self.ends_at(e.ask)
+                }
+            }
             DeviceKind::Timer
             | DeviceKind::FileAccess
             | DeviceKind::Prompt
@@ -355,7 +363,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if self.tables[t].view().inflight.get().is_empty() {
             return Ok(Some(Value::Int(0)));
         }
-        let ready = self.enabled_inflight(t, self.next_wake());
+        let mut ready = self.enabled_inflight(t, self.next_wake());
+        // Only time would complete one: a child of the host's gets that time for itself first.
+        if self.is_hosted()
+            && let Some(&(due @ Some(_), _)) = ready.first()
+            && self.host_first(None, due)
+        {
+            ready = self.enabled_inflight(t, self.next_wake());
+        }
         if ready.is_empty() {
             return Ok(None);
         }
@@ -449,7 +464,17 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | DeviceKind::Prompt
             | DeviceKind::AtCall => None,
         };
-        let enabled = self.enabled_on(e.ask);
+        let mut enabled = self.enabled_on(e.ask);
+        // The child it waits for does something before its deadline: that is now.
+        if !enabled
+            && !(e.once && e.cancel)
+            && !matches!(finish, Finish::End(_))
+            && let Some(at) = self.comes(e.ask)
+            && (e.loopback || e.ask.until.is_none_or(|u| at <= u))
+        {
+            self.clock_to(at);
+            enabled = true;
+        }
         // A timed park's request is its key's: a wake took it away (`SlotState::Woken`).
         let requested = match &timer {
             Some(TimerEnd::DueOrCancelled) => true,
@@ -468,7 +493,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Finish::Device if !enabled => Some(ETIMEDOUT),
             Finish::Fail(errno) => e.op.fault().and(Some(errno)),
             Finish::Short(_) => None,
-            Finish::Device => self.inject_fault(e.op),
+            Finish::Device => self.inject_fault(e.op, e.ask.fd),
         };
         let count = match finish {
             Finish::Short(r) => Count::Short(r),
@@ -576,7 +601,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// path.
     fn blocks(&mut self, wait: Wait) -> Option<Ask> {
         match wait {
-            Wait::Until(ask) if ask.until.is_none() || !self.choose(Choice::Device) => Some(ask),
+            Wait::Until(ask) if self.ends_at(ask).is_none() || !self.choose(Choice::Device) => {
+                Some(ask)
+            }
             Wait::Ready | Wait::Until(_) | Wait::Fires(_) | Wait::Slept(_) => None,
         }
     }
@@ -586,15 +613,17 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn run_waited(&mut self, op: DeviceOp, vals: Vec<Value<'p>>, wait: Wait) -> R<Value<'p>> {
         let due = match wait {
             Wait::Ready => None,
-            Wait::Until(ask) => ask.until,
+            Wait::Until(ask) => self.ends_at(ask),
             Wait::Fires(d) | Wait::Slept(d) => Some(d),
         };
         if let Some(d) = due {
             self.clock_to(d);
         }
-        let fault = match due {
-            Some(_) if op != DeviceOp::Timeout => Some(ETIMEDOUT),
-            _ => self.inject_fault(op),
+        let late = due.is_some() && op != DeviceOp::Timeout;
+        let fault = if late && !self.enabled_on(self.ask(op, &vals)?) {
+            Some(ETIMEDOUT)
+        } else {
+            self.inject_fault(op, self.fd_arg(&vals))
         };
         self.device_io(op, vals, fault, Count::Explore, None)
     }
@@ -628,7 +657,19 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if let Some((_, until)) = self.woke.take_if(|w| w.0 == me) {
             return Ok(Wait::Slept(until));
         }
-        Ok(match ask.until {
+        // With nothing else to run, the call waits as a real one does.
+        if self.is_hosted()
+            && !cancel
+            && ask.fd.is_some_and(|f| self.is_child(f))
+            && !self.others_run(me)
+        {
+            let next = [ask.until, self.next_wake(), self.next_timer()];
+            if self.host_first(Some(ask), next.into_iter().flatten().min()) && self.enabled_on(ask)
+            {
+                return Ok(Wait::Ready);
+            }
+        }
+        Ok(match self.ends_at(ask) {
             _ if cancel => Wait::Until(ask),
             Some(u) if op != DeviceOp::Timeout && u <= self.device_clock[0] => Wait::Fires(u),
             Some(u) if (self.log).unrecorded(|| self.due(me, u)) => Wait::Fires(u),
@@ -649,7 +690,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if !done {
             return Ok(Mode::Ret(self.option_val(op.result(), None)));
         }
-        let fault = self.inject_fault(op);
+        let fault = self.inject_fault(op, self.fd_arg(&vals));
         let v = self.device_io(op, vals, fault, Count::Explore, None)?;
         Ok(Mode::Ret(self.option_val(op.result(), Some(v))))
     }
@@ -694,10 +735,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         self.after_sleep(wait, Mode::Ret(v))
     }
 
-    /// The errno a `device-fault` choice fails `op` with, where its kind has one (R-Device
-    /// clause 9), at most `Rare::IoFaults` times per path (`--io-faults`).
-    fn inject_fault(&mut self, op: DeviceOp) -> Option<i64> {
-        op.fault().filter(|_| self.choose(Choice::DeviceFault))
+    /// The errno a `device-fault` choice fails `op` on descriptor `fd` with, where its kind has one
+    /// (R-Device clause 9) and it is no child's, at most `Rare::IoFaults` times per path
+    /// (`--io-faults`).
+    fn inject_fault(&mut self, op: DeviceOp, fd: Option<usize>) -> Option<i64> {
+        op.fault()
+            .filter(|_| !fd.is_some_and(|f| self.is_child(f)) && self.choose(Choice::DeviceFault))
     }
 
     /// The device's effect on one op (contract: Simulated device), on an op that `enabled_on`
@@ -722,10 +765,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | DeviceOp::RecvFrom
             | DeviceOp::SetOption
             | DeviceOp::GetOption
-            | DeviceOp::Resolve
-            | DeviceOp::Spawn
-            | DeviceOp::ChildPipe
-            | DeviceOp::Kill => Err(ENOSYS),
+            | DeviceOp::Resolve => Err(ENOSYS),
+            DeviceOp::Spawn => self.spawn(&args)?,
+            DeviceOp::ChildPipe => self.child_pipe(&args)?,
+            DeviceOp::Kill => self.kill(&args)?,
             DeviceOp::Close => {
                 let f = self.fd_of(&args[0])?;
                 self.close_fd(f).map(|()| Value::Unit)
@@ -773,7 +816,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     (self.fds.iter()).any(|d| match d {
                         Desc::Listener(l) => l.overlaps(addr),
                         Desc::Conn(cn) => cn.holds(addr),
-                        Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => false,
+                        _ => false,
                     })
                 };
                 match picked {
@@ -855,7 +898,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     return ill("a poll mask is an integer");
                 };
                 if poll_mask_ok(mask) {
-                    Ok(Value::Int(polled(&self.fds[fd], mask)))
+                    let has = self.child_polled(fd, mask);
+                    Ok(Value::Int(
+                        has.unwrap_or_else(|| polled(&self.fds[fd], mask)),
+                    ))
                 } else {
                     Err(EINVAL)
                 }
@@ -872,7 +918,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// A timer that completes moves the device clock to its deadline `due` unless it is past
     /// it already, so the clock never goes back and two such moves commute.
-    fn clock_to(&mut self, due: i64) {
+    pub(super) fn clock_to(&mut self, due: i64) {
         let now = self.device_clock.commuting_mut(0);
         *now = (*now).max(due);
     }
@@ -911,7 +957,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
             }
             Desc::File(of) => return self.close_file(of),
-            Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => {}
+            Desc::Child(p, of) => self.child_closed(p, of),
+            // One of the host's ends as it is dropped.
+            Desc::Dir { .. }
+            | Desc::HostDir(_)
+            | Desc::Proc(_)
+            | Desc::HostChild(_)
+            | Desc::HostPipe(_)
+            | Desc::Closed => {}
         }
         Ok(())
     }
@@ -922,7 +975,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn recv(&mut self, fd: &Value<'p>, buf: &Value<'p>, count: Count) -> R<Result<Value<'p>, i64>> {
         let c = self.fd_of(fd)?;
         let Some(avail) = self.conn(c).map(Conn::unread) else {
-            return Ok(Err(EINVAL));
+            return self.recv_child(c, buf, count);
         };
         if let Desc::Conn(cn) = &mut self.fds[c]
             && let Some(e) = cn.report()
@@ -940,6 +993,25 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let got = cn.take(n);
         self.device_write(to, &got)?;
         Ok(Ok(bytes::usize_val(n)))
+    }
+
+    /// `recv` from a descriptor that is no connection, a child's: its next record, or a pipe's
+    /// bytes, which may come short.
+    fn recv_child(&mut self, f: usize, buf: &Value<'p>, count: Count) -> R<Result<Value<'p>, i64>> {
+        let (_, _, _, mut want) = self.span_arg(buf)?;
+        let held = self.pipe_unread(f).min(want);
+        if held > 1 {
+            want = self.byte_count(held, count);
+        }
+        let b = match self.child_recv(f, want) {
+            None => return Ok(Err(EINVAL)),
+            Some(Err(e)) => return Ok(Err(e)),
+            Some(Ok(b)) => b,
+        };
+        let to = self.span_mut_arg(buf)?;
+        self.pay_bytes(b.len())?;
+        self.device_write(to, &b)?;
+        Ok(Ok(bytes::usize_val(b.len())))
     }
 
     /// `op_getrandom`: every byte of the buffer from the device's entropy. Under the host's
@@ -981,7 +1053,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn send(&mut self, fd: &Value<'p>, buf: &Value<'p>, count: Count) -> R<Result<Value<'p>, i64>> {
         let c = self.fd_of(fd)?;
         let Some((peer, sends)) = self.conn(c).map(|cn| (cn.peer, cn.sends())) else {
-            return Ok(Err(EINVAL));
+            if !self.is_child(c) {
+                return Ok(Err(EINVAL));
+            }
+            let (_, src, off, len) = self.span_arg(buf)?;
+            let n = self.byte_count(len, count);
+            let b = self.read_span(src, off, n)?;
+            self.pay_bytes(n)?;
+            let r = self.child_send(c, &b).unwrap_or(Err(EINVAL));
+            return Ok(r.map(bytes::usize_val));
         };
         if !sends {
             return Ok(Err(EPIPE));
@@ -1028,8 +1108,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
                 Err(e) => return Ok(Err(e)),
             },
-            Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(ENOTSOCK)),
             Desc::Closed => return ill("a shutdown of a closed descriptor"),
+            _ => return Ok(Err(ENOTSOCK)),
         };
         // A peer that closed is no connection any more.
         if let Some(p) = peer
@@ -1064,8 +1144,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::Conn(cn) => cn.local,
             Desc::Listener(_) if peer => return Ok(Err(ENOTCONN)),
             Desc::Listener(l) => l.addr,
-            Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(ENOTSOCK)),
             Desc::Closed => return ill("an address of a closed descriptor"),
+            _ => return Ok(Err(ENOTSOCK)),
         };
         let to = self.span_mut_arg(b)?;
         if to.2 < AddrField::LEN {

@@ -1,0 +1,431 @@
+// A simulated child process (docs/systems.md §28.1). A program of the simulated tree is a script this
+// plays: `#!sim` and then a step a line.
+//
+// It runs ahead of the device's clock. What it does is a function of its script, its input and the
+// signals it gets, so each write is kept with the instant it was made at and the clock alone says what
+// is there. A signal that ends it takes back what it had not done yet.
+use std::buf::{Buf};
+use std::clone::{Clone, DeriveClone};
+use std::deque::{Deque};
+use rt::simfs::{EINVAL, FILE_MAX, Refused};
+
+const ESRCH: Refused = Refused::Errno(3);
+const ENOEXEC: Refused = Refused::Errno(8);
+const EACCES: Refused = Refused::Errno(13);
+const EPIPE: Refused = Refused::Errno(32);
+
+const SIGKILL: i64 = 9;
+const SIGTERM: i64 = 15;
+
+// What a status record adds to the signal that ended its child.
+const SIGNALLED: i64 = 256;
+
+// The length of a child's last record, and the least room a receive of one has.
+pub const RECORD: usize = 3;
+
+// ── What a spawn asks ──
+
+// How a stream comes to the child (std::device `STREAM_…`).
+const PIPE: u8 = 2;
+const BYTES: u8 = 3;
+
+const HEAD: usize = 12;
+
+pub struct Spec {
+    // It leads a process group of its own.
+    group: Bool,
+    // Which streams are pipes, a bit each.
+    pipes: u32,
+    // Its arguments, and its environment, a line each.
+    args: Buf<u8>,
+    vars: Buf<u8>,
+    input: Buf<u8>,
+}
+
+impl Spec {
+    // Of `op_spawn`'s record.
+    pub fn of(b: &[u8]) -> Spec with Alloc, Panic, Throw<Refused> {
+        if b.len() < HEAD { throw(EINVAL) };
+        let (flags, i, o, e) = (b[0], b[1], b[2], b[3]);
+        if 1 < flags || BYTES < i || PIPE < o || PIPE < e { throw(EINVAL) };
+        let at = HEAD;
+        let args = lines(b, &mut at, load_le(b, 4));
+        let vars = lines(b, &mut at, load_le(b, 8));
+        if args.is_empty() || i != BYTES && at != b.len() { throw(EINVAL) };
+        let input = Buf::from_slice(&b[at..]);
+        let pipes: u32 = 0;
+        for x in &[i, o, e], n in 0u32.. { if *x == PIPE { pipes |= 1 << n } };
+        Spec { group: flags == 1, pipes, args, vars, input }
+    }
+}
+
+// The `n` strings of `b` from `at` on, each ended by a NUL there and by a newline here. `at` moves past
+// them.
+fn lines(b: &[u8], at: &mut usize, n: u32) -> Buf<u8> with Alloc, Panic, Throw<Refused> {
+    let out: Buf<u8> = Buf::new();
+    for _ in 0..n {
+        let len = b[*at..].iter().position(|c| *c == 0) ?? throw(EINVAL);
+        out.extend_from_slice(&b[*at..*at + len]);
+        out.push(b'\n');
+        *at += len + 1
+    };
+    out
+}
+
+// ── Its program ──
+
+enum Step {
+    // To its output, 0, or its errors, 1.
+    Write(usize, Buf<u8>),
+    // Copies its input to its output, up to the input's end.
+    Cat,
+    Sleep(i64),
+    // From here on SIGTERM does nothing.
+    Trap,
+    Hang,
+    // Starts a process that writes nothing, keeps both outputs open and outlives it.
+    Leave,
+    // Ends it, with a status as its record has it.
+    End(i64),
+}
+
+// The steps of a program whose file holds `file`.
+fn script(file: &[u8], spec: &Spec) -> Deque<Step> with Alloc, Panic, Throw<Refused> {
+    let text = file.strip_prefix(b"#!sim\n") ?? throw(ENOEXEC);
+    let steps: Deque<Step> = Deque::new();
+    while !text.is_empty() {
+        let (line, more) = text.split_once(b'\n') ?? (text, &text[text.len()..]);
+        text = more;
+        if !line.is_empty() { steps.push_back(step(line, spec)) }
+    };
+    steps.push_back(Step::End(0));
+    steps
+}
+
+fn step(line: &[u8], spec: &Spec) -> Step with Alloc, Panic, Throw<Refused> {
+    let end = line.iter().position(|c| *c == b' ') ?? line.len();
+    let (word, of) = (&line[..end], &line[line.len().min(end + 1)..]);
+    let bare = of.is_empty();
+    match word {
+        b"out" => Step::Write(0, said(of)),
+        b"err" => Step::Write(1, said(of)),
+        b"fill" => if let Some(n) = of.strip_prefix(b"out ") {
+            Step::Write(0, filled(n))
+        } else if let Some(n) = of.strip_prefix(b"err ") {
+            Step::Write(1, filled(n))
+        } else {
+            throw(ENOEXEC)
+        },
+        b"args" if bare => Step::Write(0, spec.args.clone()),
+        b"env" if bare => Step::Write(0, spec.vars.clone()),
+        b"cat" if bare => Step::Cat,
+        b"sleep" => Step::Sleep(number(of, i64::MAX)),
+        b"trap" if bare => Step::Trap,
+        b"hang" if bare => Step::Hang,
+        b"leave" if bare => Step::Leave,
+        b"exit" => Step::End(number(of, 255)),
+        b"kill" => Step::End(SIGNALLED + number(of, 64).max(1)),
+        _ => throw(ENOEXEC),
+    }
+}
+
+fn said(of: &[u8]) -> Buf<u8> with Alloc {
+    let b = Buf::from_slice(of);
+    b.push(b'\n');
+    b
+}
+
+fn filled(n: &[u8]) -> Buf<u8> with Alloc, Throw<Refused> {
+    let most = i64::try_from(FILE_MAX) ?? i64::MAX;
+    let b: Buf<u8> = Buf::new();
+    b.resize(usize::try_from(number(n, most)) ?? 0, b'x');
+    b
+}
+
+fn number(b: &[u8], most: i64) -> i64 with Throw<Refused> {
+    if b.is_empty() { throw(ENOEXEC) };
+    let n: i64 = 0;
+    for &c in b {
+        if !(b'0' <= c <= b'9') { throw(ENOEXEC) };
+        n = n.checked_mul(10).and_then(|n| n.checked_add(i64::from(c & 15))) ?? throw(ENOEXEC)
+    };
+    if n <= most { n } else { throw(ENOEXEC) }
+}
+
+// ── What it wrote ──
+
+// The bytes of an output that nobody read, from `read` on, and the writes that made them: the instant of
+// each and where it ends among all that was ever written.
+struct Written {
+    bytes: Buf<u8>,
+    read: usize,
+    writes: Deque<(i64, usize)>,
+    // How many were read or taken back before the first of `bytes`.
+    gone: usize,
+}
+
+impl Written {
+    fn new() -> Written with Alloc {
+        Written { bytes: Buf::new(), read: 0, writes: Deque::new(), gone: 0 }
+    }
+
+    fn push(&mut self, at: i64, b: &[u8]) with Alloc, Panic {
+        if b.is_empty() { return };
+        self.bytes.extend_from_slice(b);
+        self.writes.push_back((at, self.gone + self.bytes.len()))
+    }
+
+    // When there is something to read.
+    fn from(&self) -> Option<i64> {
+        self.writes.front().map(|w| w.0)
+    }
+
+    // How many bytes are there at `now`.
+    fn len(&self, now: i64) -> usize with Panic {
+        let end = self.gone + self.read;
+        for (at, to) in &self.writes {
+            if now < *at { break };
+            end = *to
+        };
+        end - self.gone - self.read
+    }
+
+    // Reads as many as `to` takes of those there at `now`.
+    fn take(&mut self, now: i64, to: &mut [u8]) -> usize with Free, Panic {
+        let n = to.len().min(self.len(now));
+        to[..n].copy_from_slice(&self.bytes[self.read..self.read + n]);
+        self.read += n;
+        let read = self.gone + self.read;
+        while self.writes.front().is_some_and(|w| w.1 <= read) {
+            self.writes.pop_front();
+        };
+        if self.writes.is_empty() {
+            self.bytes.clear();
+            self.gone = read;
+            self.read = 0
+        };
+        n
+    }
+
+    // What it wrote after `now` was never written.
+    fn cut(&mut self, now: i64) with Free, Panic {
+        let n = self.len(now);
+        self.bytes.truncate(self.read + n);
+        while self.writes.back().is_some_and(|w| now < w.0) {
+            self.writes.pop_back();
+        }
+    }
+
+    fn clear(&mut self) with Free {
+        self.bytes.clear();
+        self.read = 0;
+        self.writes.clear()
+    }
+}
+
+// ── The process ──
+
+pub struct Proc {
+    steps: Deque<Step>,
+    // When its next step runs, or the last ran.
+    at: i64,
+    out: Written,
+    err: Written,
+    // Its streams that are pipes whose end the child descriptor still has, a bit each.
+    held: u32,
+    // Those of its outputs that this side still has an end of, at the same bits.
+    read: u32,
+    input: Buf<u8>,
+    // Nobody can write to its input any more.
+    fed: Bool,
+    trapped: Option<i64>,
+    left: Option<i64>,
+    // When it ended and its status, which a signal may bring forward.
+    end: Option<(i64, i64)>,
+    group: Bool,
+    // The output a receive reads first next.
+    turn: usize,
+}
+
+impl Clone for Step = DeriveClone;
+impl Clone for Written = DeriveClone;
+impl Clone for Proc = DeriveClone;
+
+impl Proc {
+    // One that starts at `now` as `spec` asks, of the program whose file holds `file`; `None` for what is
+    // no file that may be run.
+    pub fn new(file: Option<&[u8]>, spec: Spec, now: i64) -> Proc with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let steps = script(file ?? throw(EACCES), &spec);
+        let Spec { group, pipes, input, .. } = spec;
+        let p = Proc {
+            steps,
+            at: now,
+            out: Written::new(),
+            err: Written::new(),
+            held: pipes,
+            read: pipes,
+            input,
+            fed: pipes & 1 == 0,
+            trapped: None,
+            left: None,
+            end: None,
+            group,
+            turn: 0,
+        };
+        p.run();
+        p
+    }
+
+    // What it wrote to its output, 0, or its errors.
+    fn wrote(&self, k: usize) -> &Written {
+        if k == 0 { &self.out } else { &self.err }
+    }
+
+    fn wrote_mut(&mut self, k: usize) -> &mut Written {
+        if k == 0 { &mut self.out } else { &mut self.err }
+    }
+
+    // Whether stream `i` is a pipe whose end the child descriptor still has.
+    fn holds(&self, i: usize) -> Bool {
+        self.held >> (i.wrap::<u32>() & 3) & 1 != 0
+    }
+
+    // Runs it as far as its input lets it.
+    fn run(&mut self) with Alloc, Panic {
+        while self.end.is_none() && let Some(s) = self.steps.pop_front() {
+            match s {
+                Write(k, b) => self.write(k, &b),
+                Cat => {
+                    let b = replace(&mut self.input, Buf::new());
+                    self.write(0, &b);
+                    if !self.fed {
+                        self.steps.push_front(Step::Cat);
+                        return
+                    }
+                },
+                Sleep(d) => self.at = self.at +| d,
+                Trap => self.trapped = self.trapped.or(Some(self.at)),
+                Leave => self.left = self.left.or(Some(self.at)),
+                Hang => {
+                    self.steps.clear();
+                    return
+                },
+                End(status) => self.end = Some((self.at, status)),
+            }
+        }
+    }
+
+    // One that nobody reads is written nowhere.
+    fn write(&mut self, k: usize, b: &[u8]) with Alloc, Panic {
+        let at = self.at;
+        if self.read & (2 << (k.wrap::<u32>() & 1)) != 0 { self.wrote_mut(k).push(at, b) }
+    }
+
+    // Only a read of its input waits.
+    fn wakes(&mut self, now: i64) with Alloc, Panic {
+        if self.steps.front() is Some(Cat) {
+            self.at = self.at.max(now);
+            self.run()
+        }
+    }
+
+    pub fn ended(&self, now: i64) -> Bool {
+        self.end.is_some_and(|e| e.0 <= now)
+    }
+
+    // When there is a record of it: what it wrote to a pipe nobody took, or its end.
+    pub fn comes(&self) -> Option<i64> with Panic {
+        let first = self.end.map(|e| e.0);
+        for k in 0..2 {
+            if self.holds(k + 1) && let Some(t) = self.wrote(k).from() {
+                first = Some((first ?? t).min(t))
+            }
+        };
+        first
+    }
+
+    // When a read of stream `i`'s pipe is answered. A process it left has the other side.
+    pub fn pipe_comes(&self, i: usize) -> Option<i64> with Panic {
+        if i == 0 { return None };
+        if let Some(t) = self.wrote(i - 1).from() { return Some(t) };
+        if self.left.is_some() { None } else { self.end.map(|e| e.0) }
+    }
+
+    // Puts its next record in `to`; one is there.
+    pub fn record(&mut self, now: i64, to: &mut [u8]) -> usize with Free, Panic, Throw<Refused> {
+        if to.len() < RECORD { throw(EINVAL) };
+        for k in [self.turn, 1 - self.turn] {
+            if !self.holds(k + 1) || self.wrote(k).len(now) == 0 { continue };
+            self.turn = 1 - k;
+            to[0] = if k == 0 { 1 } else { 2 };
+            return 1 + self.wrote_mut(k).take(now, &mut to[1..])
+        };
+        let status = self.end.map(|e| e.1) ?? 0;
+        to[0] = 0;
+        store_le(to, 1, status.wrap::<u16>());
+        RECORD
+    }
+
+    // Hands out its pipe of stream `i`.
+    pub fn take_pipe(&mut self, i: i64) -> usize with Panic, Throw<Refused> {
+        let i = usize::try_from(i) ?? 3;
+        if 3 <= i || !self.holds(i) { throw(EINVAL) };
+        self.held &= !(1 << i.wrap::<u32>());
+        i
+    }
+
+    pub fn unread(&self, i: usize, now: i64) -> usize with Panic {
+        if i == 0 { 0 } else { self.wrote(i - 1).len(now) }
+    }
+
+    pub fn read(&mut self, i: usize, now: i64, to: &mut [u8]) -> usize with Free, Panic {
+        self.wrote_mut(i - 1).take(now, to)
+    }
+
+    pub fn feed(&mut self, b: &[u8], now: i64) with Alloc, Panic, Throw<Refused> {
+        if self.ended(now) { throw(EPIPE) };
+        self.input.extend_from_slice(b);
+        self.wakes(now)
+    }
+
+    // The pipe of stream `i`, handed out, closes.
+    pub fn close_pipe(&mut self, i: usize, now: i64) with Alloc, Panic {
+        if i != 0 {
+            self.read &= !(1 << (i.wrap::<u32>() & 3));
+            return self.wrote_mut(i - 1).clear()
+        };
+        self.fed = true;
+        self.wakes(now)
+    }
+
+    pub fn kill(&mut self, sig: i64, now: i64) with Alloc, Panic, Throw<Refused> {
+        if !(1 <= sig <= 64) { throw(EINVAL) };
+        if self.ended(now) { throw(ESRCH) };
+        self.signal(sig, now)
+    }
+
+    // The child descriptor closes, which ends it, and those it left where they are a group.
+    pub fn close(&mut self, now: i64) with Alloc, Panic {
+        if self.group { self.left = None };
+        if !self.ended(now) { self.signal(SIGKILL, now) }
+    }
+
+    // Ends it now, or does nothing. What it had not done by now it does not do.
+    fn signal(&mut self, sig: i64, now: i64) with Alloc, Panic {
+        let ends = match sig {
+            SIGTERM => self.trapped.is_none_or(|t| now < t),
+            // SIGCHLD, SIGCONT, the stops, SIGURG and SIGWINCH.
+            17..=23 | 28 => false,
+            _ => true,
+        };
+        if !ends { return };
+        self.out.cut(now);
+        self.err.cut(now);
+        if self.left.is_some_and(|t| now < t) { self.left = None };
+        self.end = Some((now, SIGNALLED + sig))
+    }
+}

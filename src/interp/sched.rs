@@ -42,7 +42,7 @@ pub(super) enum SimState {
 impl SimState {
     /// Whether the thread waits for a deadline (`M::sleepers`).
     fn sleeps(self) -> bool {
-        matches!(self, SimState::DeviceWait(_, ask) if ask.until.is_some())
+        matches!(self, SimState::DeviceWait(_, ask) if ask.until.is_some() || ask.child)
     }
 }
 
@@ -109,7 +109,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn load(&mut self, j: usize) -> Mode<'p> {
         let (slept, woke) = (self.log).unrecorded(|| match self.sims[j].state {
             state @ SimState::DeviceWait(t, ask) => {
-                let ends = (ask.until).filter(|_| !self.enabled_on(ask) && !self.cancelled(t));
+                let ends =
+                    (self.ends_at(ask)).filter(|_| !self.enabled_on(ask) && !self.cancelled(t));
                 let woke = ends.filter(|&u| self.due(j, u));
                 (state.sleeps(), woke.map(|until| (j, until)))
             }
@@ -153,7 +154,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             SimState::DeviceWait(t, ask) => {
                 self.cancelled(t)
                     || self.enabled_on(ask)
-                    || ask.until.is_some_and(|u| self.due(j, u))
+                    || self.ends_at(ask).is_some_and(|u| self.due(j, u))
             }
             SimState::Running | SimState::Done => false,
         }
@@ -210,7 +211,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         (0..self.sims.len())
             .filter_map(|i| match self.sims[i].state {
                 SimState::DeviceWait(t, ask) if !self.cancelled(t) => {
-                    ask.until.filter(|_| !self.enabled_on(ask))
+                    self.ends_at(ask).filter(|_| !self.enabled_on(ask))
                 }
                 _ => None,
             })
@@ -259,6 +260,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// with none, the run ends `inconclusive deadlock`.
     fn reschedule(&mut self) -> R<Mode<'p>> {
         let me = self.cur_sim;
+        // Only time would let one go on: a child of the host's gets that time for itself first.
+        if self.is_hosted() && !(self.log).unrecorded(|| self.others_run(usize::MAX)) {
+            let next = [self.next_wake(), self.next_timer()];
+            self.host_first(None, next.into_iter().flatten().min());
+        }
         let mut n = self.runnable_count();
         // A timer that readies the thread that just blocked is the last that falls due now.
         while n == 0 && !(self.log).unrecorded(|| self.runnable(me)) && self.fire_timer()? {

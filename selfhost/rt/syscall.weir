@@ -8,7 +8,7 @@
 use rt::flags::{in_par, is_real};
 use std::num::{};
 use rt::block::{block_on, deadlock, give_turn, pump_locked, regain_turn};
-use rt::flight::{fire_timer, is_cancelled, run_blocking, until_of, wake_all};
+use rt::flight::{ends, fire_timer, is_cancelled, run_blocking, until_of, wake_all};
 use rt::futex::{Futex};
 use rt::host::{ECANCELED, ETIMEDOUT, GETRANDOM, Host, NOW, REALTIME, TIMEOUT, Working};
 use rt::slots::{Answer, Pending, RUN_IN, Ran, RunIn, SLEEP, Sleep, Table};
@@ -62,20 +62,24 @@ fn waited(p: At<Pending>, t: At<Table>) -> Option<Bool> with Working {
     // One that had passed as the op was tried.
     if !sleeps && until <= sim_clock() { return Some(true) };
     let due = true;
+    let z = own_sleep();
+    *z.get() = Sleep { p: if sleeps { 0 } else { p.0 }, until, table: t, due: false };
     if *in_par() != 0 {
-        let z = own_sleep();
-        *z.get() = Sleep { p: if sleeps { 0 } else { p.0 }, until, table: t, due: false };
         block_on(SLEEP, z.0, 0);
         due = z.get().due;
         // A timer that its deadline kept back may complete now.
         wake_all()
     } else {
-        if !sleeps && until == i64::MAX { deadlock() };
-        while fire_timer(until) {}
+        if !sleeps && ends(z.get()) == i64::MAX { deadlock() };
+        while fire_timer(ends(z.get())) {}
     };
     let goes_on = !sleeps && sim_enabled(p.0);
     if !goes_on && !due || !t.is_none() && cancel_wins(t) { return None };
-    if !goes_on { sim_clock_to(until) };
+    if !goes_on {
+        sim_clock_to(ends(z.get()));
+        // The child it waits for may have done something there.
+        goes_on = !sleeps && sim_enabled(p.0)
+    };
     Some(!goes_on)
 }
 

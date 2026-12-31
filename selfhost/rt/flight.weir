@@ -194,7 +194,16 @@ pub fn sleeps(w: At<Waiter>) -> Option<i64> with Host {
     if w.kind != SLEEP || is_over(w) { return None };
     let z: At<Sleep> = At(w.of);
     let z = z.get();
-    if z.p != 0 && z.until == i64::MAX { None } else { Some(z.until) }
+    let until = ends(z);
+    if z.p != 0 && until == i64::MAX { None } else { Some(until) }
+}
+
+// When time ends the wait `z`, `i64::MAX` for never: at its deadline, or as the simulated child it
+// waits for does something before, which may change while it waits.
+pub fn ends(z: &Sleep) -> i64 with Host {
+    if z.p == 0 { return z.until };
+    let comes = sim_comes(z.p);
+    if comes < z.until { comes } else { z.until }
 }
 
 // ── The list ──
@@ -274,12 +283,15 @@ fn is_timed(s: &Slot) -> Bool {
 
 // When time completes op `s` of the simulated device: a timer's end, or that of a wait for what is
 // not there yet. `None`: it completes now, or no time completes it, as a wait with no deadline or one
-// of the loopback network's, whose time is the program's.
+// of the loopback network's, whose time is the program's. A simulated child does what it does next at
+// an instant of its own, on either.
 fn due(s: At<Slot>) -> Option<i64> with Host {
     let at = s.get();
     if is_timer(at.pend.op) { return if at.woken != 0 { None } else { Some(at.pend.y) } };
-    let until = until_of(&at.pend);
-    if until == i64::MAX || at.loopback.load(Relaxed) != 0 || is_asked(at) { return None };
+    let until = if at.loopback.load(Relaxed) != 0 { i64::MAX } else { until_of(&at.pend) };
+    let comes = sim_comes(pend_at(s));
+    if comes < until { until = comes };
+    if until == i64::MAX || is_asked(at) { return None };
     if sim_enabled(pend_at(s)) { None } else { Some(if until < 0 { 0 } else { until }) }
 }
 
@@ -443,6 +455,11 @@ pub fn complete(t: At<Table>, i: usize, how: How) with Working {
     let op = s.pend.op;
     let loopback = s.loopback.load(Relaxed) != 0;
     t.get().inflight.fetch_sub(1, SeqCst);
+    // The child it waits for does something before its deadline: that is now.
+    let comes = sim_comes(pend_at(at));
+    if comes != i64::MAX && !(how is How::End(_)) && !is_asked(s) {
+        if loopback || comes <= until_of(&s.pend) { sim_clock_to(comes) }
+    };
     // A wake that answered `true` is never undone. An op that could complete now is cancelled where
     // the next coin says so, but not the program's own.
     let cancels = is_asked(s)

@@ -403,7 +403,7 @@ impl Desc {
 }
 
 /// Where a directory descriptor's paths resolve.
-enum DirRef {
+pub(super) enum DirRef {
     Sim(usize),
     Host(PathBuf),
 }
@@ -525,7 +525,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Where the directory operand `v` resolves its paths; `ENOTDIR` for any other descriptor.
-    fn dir_arg(&self, v: &Value<'p>) -> R<Result<DirRef, i64>> {
+    pub(super) fn dir_arg(&self, v: &Value<'p>) -> R<Result<DirRef, i64>> {
         let f = self.fd_of(v)?;
         Ok(match &self.fds[f] {
             Desc::Dir { node, .. } => Ok(DirRef::Sim(*node)),
@@ -1325,6 +1325,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)),
             Desc::Dir { .. } | Desc::HostDir(_) => Err(EISDIR),
             Desc::Listener(_) | Desc::Conn(_) => Err(ESPIPE),
+            Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => Err(ESPIPE),
             Desc::Closed => return ill("a size of a closed descriptor"),
         };
         Ok(n.map(bytes::usize_val))
@@ -1562,6 +1563,9 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(EISDIR)),
             Desc::Closed => return ill("a lock of a closed descriptor"),
             Desc::Listener(_) | Desc::Conn(_) => return Ok(Err(EINVAL)),
+            Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => {
+                return Ok(Err(EINVAL));
+            }
         };
         let refused = (self.fds.iter().enumerate()).any(|(i, d)| {
             i != f

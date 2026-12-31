@@ -67,6 +67,7 @@ mod arith;
 mod array;
 mod builtin;
 mod bytes;
+mod child;
 mod constant;
 mod desc;
 mod device;

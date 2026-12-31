@@ -59,6 +59,7 @@ const LOCK: i64 = 31;
 const BIND: i64 = 32;
 const RESOLVE: i64 = 37;
 const SPAWN: i64 = 38;
+const CHILD_PIPE: i64 = 39;
 const KILL: i64 = 40;
 
 // The flag of an open that maps.
@@ -166,7 +167,14 @@ fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
         LINKAT => done(s.link(p.handle(), p.view(), p.view2())),
         SET_SIZE => done(s.set_size(p.handle(), p.offset(), p.y)),
         LOCK => done(s.lock(p.handle(), p.x)),
-        n if BIND <= n <= RESOLVE || SPAWN <= n <= KILL => throw(ENOSYS),
+        // The directory it starts in comes where a first buffer does.
+        SPAWN => {
+            let cwd: At<i64> = At(p.at);
+            number(s.spawn(p.handle(), handle(*cwd.get()), p.view2()))
+        },
+        CHILD_PIPE => number(s.child_pipe(p.handle(), p.x)),
+        KILL => done(s.kill(p.handle(), p.x)),
+        n if BIND <= n <= RESOLVE => throw(ENOSYS),
         _ => throw(Refused::Ill("unknown device op")),
     }
 }
@@ -201,6 +209,16 @@ export "C" fn weir_rt_sim_enabled(p: &Pending) -> Bool with Alloc, Panic {
         POLL => sim().polls(p.handle(), p.x),
         _ => true,
     }
+}
+
+// When a simulated child completes `p`, one that waits for it, by itself; `i64::MAX` for never.
+export "C" fn weir_rt_sim_comes(p: &Pending) -> i64 with Alloc, Panic {
+    let at = match p.op {
+        RECV => sim().comes(p.handle()),
+        POLL => sim().poll_comes(p.handle(), p.x),
+        _ => None,
+    };
+    at ?? i64::MAX
 }
 
 // Completes `p`, which can, as an operation of the process labelled `by`.

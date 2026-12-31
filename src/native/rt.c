@@ -3979,6 +3979,7 @@ static void dev_poll(void) {
 
 // Forward: the device and the in-flight table answer the readiness of `WAIT_SIM`/`WAIT_REAP`.
 uint8_t weir_rt_sim_enabled(const WeirPending *p);
+int64_t weir_rt_sim_comes(const WeirPending *p);
 static int listed_ready(WeirSlotsRt *rt);
 
 static int waiter_ready(const WeirWaiter *w) {
@@ -4021,12 +4022,20 @@ static int waiter_ready(const WeirWaiter *w) {
     __builtin_unreachable(); // every `WeirWait` returns above
 }
 
+// When time ends the wait `z`, INT64_MAX for never: at its deadline, or as the simulated child it
+// waits for does something before, which may change while it waits.
+static int64_t sleep_ends(const WeirSleep *z) {
+    int64_t comes = z->p ? weir_rt_sim_comes(z->p) : INT64_MAX;
+    return comes < z->until ? comes : z->until;
+}
+
 // The deadline waiter `w` still waits out on the device clock, or -1: it has none, or its wait is
 // over.
 static int64_t sleep_of(const WeirWaiter *w) {
     if (w->kind != WAIT_SIM || waiter_ready(w)) return -1;
     const WeirSleep *z = (const WeirSleep *)w->p;
-    return z->p && z->until == INT64_MAX ? -1 : z->until;
+    int64_t until = sleep_ends(z);
+    return z->p && until == INT64_MAX ? -1 : until;
 }
 
 // Whether waiter `w` is a sleep still waiting whose turn comes before `pick`'s: an earlier
@@ -4036,7 +4045,7 @@ static int64_t sleep_of(const WeirWaiter *w) {
 static int sleep_before(const WeirWaiter *w, const WeirWaiter *pick, int late) {
     int64_t a = w ? sleep_of(w) : -1;
     if (a < 0 || !pick) return a >= 0;
-    int64_t b = ((const WeirSleep *)pick->p)->until;
+    int64_t b = sleep_ends((const WeirSleep *)pick->p);
     return a < b || (a == b && (late ? w : pick) != my_waiter);
 }
 
@@ -5308,6 +5317,8 @@ void weir_rt_slot_drop(WeirSlots *t) {
 // Whether op `p` completes now, and its completion, by process `by`'s label (what it leaves
 // unsynced is in that one's cache).
 uint8_t weir_rt_sim_enabled(const WeirPending *p);
+// When a simulated child completes `p`, one that waits for it, by itself; INT64_MAX for never.
+int64_t weir_rt_sim_comes(const WeirPending *p);
 void weir_rt_sim_complete(const WeirPending *p, int64_t by, WeirCompletion *out);
 // The bytes byte op `p` would move now, or -1 (`device_full`).
 int64_t weir_rt_sim_full(const WeirPending *p);
@@ -5341,7 +5352,7 @@ static int64_t pending_fd(const WeirPending *p) {
 // halves, up to its backlog, and `accept` pops the oldest. A file or directory descriptor names a
 // node of the simulated file tree below. An op's access happens at its completion: its reap, or
 // its `sys_run`.
-enum { DESC_CLOSED, DESC_LISTENER, DESC_CONN, DESC_FILE, DESC_DIR };
+enum { DESC_CLOSED, DESC_LISTENER, DESC_CONN, DESC_FILE, DESC_DIR, DESC_CHILD, DESC_PIPE };
 
 // A byte buffer: a connection's inbox (drained from the front) or a file's bytes.
 typedef struct WeirBytes {
@@ -5376,6 +5387,8 @@ typedef struct WeirDesc {
     // -1 when none did; a server half takes its listener's until an accept hands it out.
     int64_t label;
     WeirBytes snap;        // a MAP open's snapshot of its file (R-Path clause 6)
+    int64_t proc;          // a child's, and its pipe's: its process
+    int stream;            // a child's pipe: which of its streams
 } WeirDesc;
 
 static WeirDesc *descs = NULL;
@@ -6688,6 +6701,370 @@ static int conn_gone(const WeirDesc *c) {
 // Closes the open descriptor `fd` (the interpreter's `close_fd`): a connection's peer sees end of
 // file, a listener's queued server halves close with it, and a file nothing names any more gives
 // its bytes back.
+// ---- Simulated children (systems.md §28.1; the interpreter's src/interp/child.rs) ----
+//
+// A program of the simulated tree is a script the device plays. A child runs ahead of the device's
+// clock: what it does is a function of its script, its input and the signals it gets, so each write
+// is kept with the instant it was made at and the clock alone says what is there. A signal that ends
+// it takes back what it had not done yet.
+
+// The bytes one write put at the end of an output, and when.
+typedef struct SimWritten {
+    int64_t at;
+    size_t n;
+} SimWritten;
+
+typedef struct SimProc {
+    WeirBytes text;       // its script after the first line; its next step is at `pos`
+    size_t pos;
+    int64_t at;           // when that step runs, or the last ran
+    WeirBytes args, vars; // what `args` and `env` write
+    WeirBytes out[2];     // its output's and its errors' bytes, unread
+    SimWritten *when[2];  // of the writes that have some there, oldest first
+    size_t nwhen[2], when_cap[2];
+    int held[3];          // its streams that are pipes whose end the child descriptor has
+    int read[2];          // its outputs that are pipes this side still has an end of
+    WeirBytes input;      // unread
+    int fed;              // nobody can write to its input any more
+    int64_t trapped, left, end; // when it began to ignore SIGTERM, left one behind, ended; INT64_MAX
+    int64_t status;
+    int group, turn;      // `turn`: the output a receive reads first next
+} SimProc;
+
+static SimProc *procs = NULL;
+static int64_t nprocs = 0, procs_cap = 0;
+
+typedef enum { STEP_OUT, STEP_ERR, STEP_FILL_OUT, STEP_FILL_ERR, STEP_ARGS, STEP_ENV, STEP_CAT, STEP_SLEEP,
+               STEP_TRAP, STEP_HANG, STEP_LEAVE, STEP_EXIT, STEP_KILL, STEP_NONE } SimStepKind;
+
+static const struct {
+    const char *word;
+    int64_t most; // the number it takes; 0 no operand, -1 any text
+} sim_steps[STEP_NONE] = {
+    {"out", -1},       {"err", -1},  {"fill out", SIM_MAX_FILE_BYTES}, {"fill err", SIM_MAX_FILE_BYTES},
+    {"args", 0},       {"env", 0},   {"cat", 0},                       {"sleep", INT64_MAX},
+    {"trap", 0},       {"hang", 0},  {"leave", 0},                     {"exit", 255},
+    {"kill", 64},
+};
+
+typedef struct SimStep {
+    SimStepKind kind;
+    int64_t n;
+    const uint8_t *text; // the operand, `len` bytes
+    size_t len;
+} SimStep;
+
+// The step at `*pos` of the script `t`, which `*pos` moves past: 1, 0 at the end, -1 for a line that
+// is no step.
+static int sim_step(const WeirBytes *t, size_t *pos, SimStep *s) {
+    while (*pos < t->len && t->p[*pos] == '\n') ++*pos;
+    if (*pos >= t->len) return 0;
+    const uint8_t *b = t->p + *pos;
+    size_t n = 0;
+    while (*pos + n < t->len && b[n] != '\n') n++;
+    *pos += n < t->len - *pos ? n + 1 : n;
+    for (int k = 0; k < STEP_NONE; k++) {
+        size_t w = strlen(sim_steps[k].word);
+        if (n < w || memcmp(b, sim_steps[k].word, w) != 0 || (n > w && b[w] != ' ')) continue;
+        *s = (SimStep){(SimStepKind)k, 0, b + (n > w ? w + 1 : w), n > w ? n - w - 1 : 0};
+        if (sim_steps[k].most < 0) return 1;
+        if (sim_steps[k].most == 0) return s->len == 0 ? 1 : -1;
+        if (s->len == 0) return -1;
+        for (size_t i = 0; i < s->len; i++) {
+            int d = s->text[i] - '0';
+            if (d < 0 || d > 9 || __builtin_mul_overflow(s->n, 10, &s->n) ||
+                __builtin_add_overflow(s->n, d, &s->n) || s->n > sim_steps[k].most)
+                return -1;
+        }
+        return 1;
+    }
+    return -1;
+}
+
+// Room in output `k` for `n` bytes written now, or null where nobody reads it or there are none.
+static uint8_t *proc_write(SimProc *c, int k, size_t n) {
+    if (!c->read[k] || n == 0) return NULL;
+    if (c->nwhen[k] == c->when_cap[k]) {
+        c->when_cap[k] = c->when_cap[k] ? c->when_cap[k] * 2 : 4;
+        c->when[k] = (SimWritten *)raw_grow(c->when[k], c->when_cap[k], sizeof(SimWritten));
+    }
+    c->when[k][c->nwhen[k]++] = (SimWritten){c->at, n};
+    size_t at = c->out[k].len;
+    bytes_grow(&c->out[k], at + n);
+    return c->out[k].p + at;
+}
+
+static void proc_say(SimProc *c, int k, const uint8_t *b, size_t n) {
+    uint8_t *to = proc_write(c, k, n);
+    if (to) memcpy(to, b, n);
+}
+
+// Runs `c` as far as its input lets it.
+static void proc_run(SimProc *c) {
+    while (c->end == INT64_MAX) {
+        size_t pos = c->pos;
+        SimStep s = {STEP_EXIT, 0, NULL, 0};
+        sim_step(&c->text, &pos, &s); // `sim_spawn` read each; past the last it exits with 0
+        uint8_t *to;
+        switch (s.kind) {
+        case STEP_OUT:
+        case STEP_ERR:
+            if ((to = proc_write(c, s.kind == STEP_ERR, s.len + 1))) {
+                memcpy(to, s.text, s.len);
+                to[s.len] = '\n';
+            }
+            break;
+        case STEP_FILL_OUT:
+        case STEP_FILL_ERR:
+            if ((to = proc_write(c, s.kind == STEP_FILL_ERR, (size_t)s.n))) memset(to, 'x', (size_t)s.n);
+            break;
+        case STEP_ARGS:
+            proc_say(c, 0, c->args.p, c->args.len);
+            break;
+        case STEP_ENV:
+            proc_say(c, 0, c->vars.p, c->vars.len);
+            break;
+        case STEP_CAT:
+            proc_say(c, 0, c->input.p, c->input.len);
+            c->input.len = 0;
+            if (!c->fed) return;
+            break;
+        case STEP_SLEEP:
+            if (__builtin_add_overflow(c->at, s.n, &c->at)) c->at = INT64_MAX;
+            break;
+        case STEP_TRAP:
+            if (c->trapped == INT64_MAX) c->trapped = c->at;
+            break;
+        case STEP_LEAVE:
+            if (c->left == INT64_MAX) c->left = c->at;
+            break;
+        case STEP_HANG:
+            return;
+        default:
+            c->end = c->at;
+            c->status = s.kind == STEP_KILL ? 256 + (s.n ? s.n : 1) : s.n;
+        }
+        c->pos = pos;
+    }
+}
+
+// Bytes for the input of `c` came now, or its end (`b` null).
+static void proc_feed(SimProc *c, const uint8_t *b, size_t n) {
+    if (b) bytes_append(&c->input, b, n);
+    else c->fed = 1;
+    size_t pos = c->pos;
+    SimStep s;
+    // Only a read of it waits.
+    if (c->end == INT64_MAX && sim_step(&c->text, &pos, &s) == 1 && s.kind == STEP_CAT) {
+        if (sim_clock > c->at) c->at = sim_clock;
+        proc_run(c);
+    }
+}
+
+// How many of `most` bytes of output `k` are there now.
+static size_t proc_there(const SimProc *c, int k, size_t most) {
+    size_t n = 0;
+    for (size_t i = 0; i < c->nwhen[k] && c->when[k][i].at <= sim_clock && n < most; i++) n += c->when[k][i].n;
+    return n < most ? n : most;
+}
+
+// Takes the first `n` bytes of output `k`, which are there.
+static void proc_take(SimProc *c, int k, uint8_t *to, size_t n) {
+    if (n) memcpy(to, c->out[k].p, n);
+    bytes_drop(&c->out[k], n);
+    size_t gone = 0;
+    while (n > 0) {
+        SimWritten *w = &c->when[k][gone];
+        size_t m = n < w->n ? n : w->n;
+        w->n -= m;
+        n -= m;
+        if (w->n == 0) gone++;
+    }
+    if (gone) {
+        c->nwhen[k] -= gone;
+        memmove(c->when[k], c->when[k] + gone, c->nwhen[k] * sizeof(SimWritten));
+    }
+}
+
+// Signal `sig` ends `c` now, or does nothing. What it had not done by now it does not do.
+static void proc_signal(SimProc *c, int64_t sig) {
+    // SIGCHLD, SIGCONT, the stops, SIGURG and SIGWINCH end none.
+    if ((sig >= 17 && sig <= 23) || sig == 28 || (sig == SIGTERM && c->trapped <= sim_clock)) return;
+    if (c->end <= sim_clock) return;
+    for (int k = 0; k < 2; k++) {
+        size_t i = 0, n = 0;
+        while (i < c->nwhen[k] && c->when[k][i].at <= sim_clock) n += c->when[k][i++].n;
+        c->nwhen[k] = i;
+        c->out[k].len = n;
+    }
+    if (c->left > sim_clock) c->left = INT64_MAX;
+    c->end = sim_clock;
+    c->status = 256 + sig;
+}
+
+// When there is something of output `k`: INT64_MAX with nothing written.
+static int64_t proc_from(const SimProc *c, int k) { return c->nwhen[k] ? c->when[k][0].at : INT64_MAX; }
+
+// When a receive from child or pipe `d` is answered, INT64_MAX where nothing it does by itself will: of
+// a child its next write to a pipe nobody took, or its end; of a pipe its next write, or its end
+// where the child left nobody with the other side.
+static int64_t child_comes(const WeirDesc *d) {
+    const SimProc *c = &procs[d->proc];
+    if (d->kind == DESC_PIPE) {
+        if (d->stream == 0) return INT64_MAX;
+        int64_t at = proc_from(c, d->stream - 1);
+        return at != INT64_MAX || c->left != INT64_MAX ? at : c->end;
+    }
+    int64_t at = c->end;
+    for (int k = 0; k < 2; k++) {
+        if (c->held[k + 1] && proc_from(c, k) < at) at = proc_from(c, k);
+    }
+    return at;
+}
+
+int64_t weir_rt_sim_comes(const WeirPending *p) {
+    if (p->op != WEIR_DEV_RECV && !(p->op == WEIR_DEV_POLL && (p->x & WEIR_DEV_POLLIN))) return INT64_MAX;
+    const WeirDesc *d = desc_open(pending_fd(p));
+    if (!d || (d->kind != DESC_CHILD && d->kind != DESC_PIPE)) return INT64_MAX;
+    if (p->op == WEIR_DEV_POLL && weir_dev_operand_err(p->op, p->x, p->y, NULL, 0)) return INT64_MAX;
+    return child_comes(d);
+}
+
+static uint32_t sim_u32(const uint8_t *b) {
+    return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
+}
+
+// Appends `n` strings of `b[*at..len)` to `to`, a line each, `*at` moving past them; whether they
+// are there.
+static int sim_strings(const uint8_t *b, size_t len, size_t *at, uint32_t n, WeirBytes *to) {
+    for (; n; n--) {
+        const uint8_t *end = *at < len ? (const uint8_t *)memchr(b + *at, 0, len - *at) : NULL;
+        if (!end) return 0;
+        bytes_append(to, b + *at, (size_t)(end - (b + *at)));
+        bytes_append(to, (const uint8_t *)"\n", 1);
+        *at = (size_t)(end - b) + 1;
+    }
+    return 1;
+}
+
+// SPAWN of the record `b` (rt_dev.h): 0 and the child descriptor in `*v`, or its errno.
+static int sim_spawn(int64_t prog, int64_t cwd, const uint8_t *b, size_t len, int64_t *v) {
+    static const char magic[] = "#!sim\n";
+    if (len < WEIR_DEV_SPEC_HEAD || (b[0] & ~WEIR_DEV_SPAWN_GROUP) || b[1] > WEIR_DEV_STREAM_BYTES ||
+        b[2] > WEIR_DEV_STREAM_PIPE || b[3] > WEIR_DEV_STREAM_PIPE || sim_u32(b + 4) == 0)
+        return EINVAL;
+    SimProc c = {.trapped = INT64_MAX, .left = INT64_MAX, .end = INT64_MAX, .at = sim_clock};
+    size_t at = WEIR_DEV_SPEC_HEAD, pos = 0;
+    int err = !sim_strings(b, len, &at, sim_u32(b + 4), &c.args) ||
+                      !sim_strings(b, len, &at, sim_u32(b + 8), &c.vars) ||
+                      (b[1] != WEIR_DEV_STREAM_BYTES && at != len)
+                  ? EINVAL
+                  : 0;
+    const WeirDesc *f = desc_of(prog);
+    if (!err && desc_of(cwd)->kind != DESC_DIR) err = ENOTDIR;
+    if (!err && (f->kind != DESC_FILE || !(fs_nodes[f->node].mode & 0111))) err = EACCES;
+    if (!err) {
+        const WeirBytes *x = &fs_nodes[f->node].data;
+        size_t n = sizeof magic - 1;
+        if (x->len < n || memcmp(x->p, magic, n) != 0) {
+            err = ENOEXEC;
+        } else {
+            bytes_append(&c.text, x->p + n, x->len - n);
+            SimStep s;
+            int r;
+            while ((r = sim_step(&c.text, &pos, &s)) == 1) {}
+            if (r < 0) err = ENOEXEC;
+        }
+    }
+    if (err) {
+        bytes_free(&c.text);
+        bytes_free(&c.args);
+        bytes_free(&c.vars);
+        return err;
+    }
+    for (int i = 0; i < 3; i++) c.held[i] = b[1 + i] == WEIR_DEV_STREAM_PIPE;
+    for (int i = 0; i < 2; i++) c.read[i] = c.held[i + 1];
+    c.fed = !c.held[0];
+    c.group = b[0] & WEIR_DEV_SPAWN_GROUP;
+    bytes_append(&c.input, b + at, len - at);
+    proc_run(&c);
+    if (nprocs == procs_cap) {
+        procs_cap = procs_cap ? procs_cap * 2 : 4;
+        procs = (SimProc *)raw_grow(procs, (size_t)procs_cap, sizeof(SimProc));
+    }
+    procs[nprocs] = c;
+    *v = desc_new(DESC_CHILD);
+    desc_of(*v)->proc = nprocs++;
+    return 0;
+}
+
+static int sim_child_pipe(int64_t fd, int64_t stream, int64_t *v) {
+    const WeirDesc *d = desc_of(fd);
+    if (d->kind != DESC_CHILD || stream < 0 || stream > 2 || !procs[d->proc].held[stream]) return EINVAL;
+    int64_t c = d->proc;
+    procs[c].held[stream] = 0;
+    *v = desc_new(DESC_PIPE);
+    desc_of(*v)->proc = c;
+    desc_of(*v)->stream = (int)stream;
+    return 0;
+}
+
+static int sim_kill(int64_t fd, int64_t sig) {
+    const WeirDesc *d = desc_of(fd);
+    if (d->kind != DESC_CHILD || sig < 1 || sig > 64) return EINVAL;
+    if (procs[d->proc].end <= sim_clock) return ESRCH;
+    proc_signal(&procs[d->proc], sig);
+    return 0;
+}
+
+// RECV from child or pipe `d`, once there is something.
+static int sim_child_recv(const WeirDesc *d, uint8_t *b, size_t len, int64_t *v) {
+    SimProc *c = &procs[d->proc];
+    if (d->kind == DESC_PIPE) {
+        if (d->stream == 0) return EBADF;
+        size_t n = proc_there(c, d->stream - 1, len);
+        proc_take(c, d->stream - 1, b, n);
+        *v = (int64_t)n;
+        return 0;
+    }
+    if (len < WEIR_DEV_CHILD_RECORD) return EINVAL;
+    for (int i = 0; i < 2; i++) {
+        int k = i ? 1 - c->turn : c->turn;
+        if (!c->held[k + 1] || proc_from(c, k) > sim_clock) continue;
+        c->turn = 1 - k;
+        size_t n = proc_there(c, k, len - 1);
+        b[0] = (uint8_t)(k + 1);
+        proc_take(c, k, b + 1, n);
+        *v = (int64_t)n + 1;
+        return 0;
+    }
+    b[0] = 0;
+    weir_dev_put_le(b, 1, 2, (uint64_t)c->status);
+    *v = WEIR_DEV_CHILD_RECORD;
+    return 0;
+}
+
+static int sim_child_send(const WeirDesc *d, const uint8_t *b, size_t len) {
+    SimProc *c = &procs[d->proc];
+    if (d->kind == DESC_CHILD) return ENOTSOCK;
+    if (d->stream != 0) return EBADF;
+    if (c->end <= sim_clock) return EPIPE;
+    proc_feed(c, b, len);
+    return 0;
+}
+
+// The descriptor of child or pipe `d` closes: the child ends, or its input does.
+static void sim_child_close(const WeirDesc *d) {
+    SimProc *c = &procs[d->proc];
+    if (d->kind == DESC_PIPE) {
+        if (d->stream == 0) proc_feed(c, NULL, 0);
+        else c->read[d->stream - 1] = 0, c->nwhen[d->stream - 1] = c->out[d->stream - 1].len = 0;
+        return;
+    }
+    if (c->group) c->left = INT64_MAX;
+    proc_signal(c, SIGKILL);
+}
+
 void weir_rt_sim_close(int64_t fd) {
     WeirDesc *d = desc_of(fd);
     int64_t kind = d->kind;
@@ -6696,6 +7073,10 @@ void weir_rt_sim_close(int64_t fd) {
         bytes_free(&d->data);
         WeirDesc *peer = desc_open(d->peer);
         if (peer && peer->kind == DESC_CONN) peer->peer_closed = 1;
+    } else if (kind == DESC_CHILD || kind == DESC_PIPE) {
+        d->kind = kind;
+        sim_child_close(d);
+        d->kind = DESC_CLOSED;
     } else if (kind == DESC_LISTENER) {
         while (d->npend > 0) weir_rt_sim_close(backlog_pop(d));
     } else if (kind == DESC_FILE) {
@@ -6746,7 +7127,10 @@ static int sim_receives(const WeirDesc *c) {
 // is ever full, so a connection always takes output.
 static int64_t sim_polled(const WeirDesc *d, int64_t mask) {
     int64_t has = WEIR_DEV_POLLIN | WEIR_DEV_POLLOUT;
-    if (d->kind == DESC_LISTENER) {
+    if (d->kind == DESC_CHILD || d->kind == DESC_PIPE) {
+        int fed = d->kind == DESC_PIPE && d->stream == 0;
+        has = fed ? WEIR_DEV_POLLOUT : child_comes(d) <= sim_clock ? WEIR_DEV_POLLIN : 0;
+    } else if (d->kind == DESC_LISTENER) {
         has = d->stopped ? WEIR_DEV_POLLOUT | WEIR_DEV_POLLHUP : d->npend > 0 ? WEIR_DEV_POLLIN : 0;
     } else if (d->kind == DESC_CONN) {
         int ended = d->reset || (d->shut_write && (d->shut_read || d->peer_closed || d->peer_done));
@@ -6768,6 +7152,7 @@ uint8_t weir_rt_sim_enabled(const WeirPending *p) {
     }
     case WEIR_DEV_RECV: {
         const WeirDesc *c = desc_open(pending_fd(p));
+        if (c && (c->kind == DESC_CHILD || (c->kind == DESC_PIPE && c->stream != 0))) return child_comes(c) <= sim_clock;
         return !c || c->kind != DESC_CONN || sim_receives(c);
     }
     case WEIR_DEV_POLL: {
@@ -6918,6 +7303,10 @@ static WeirCompletion device_complete(const WeirPending *p) {
     }
     case WEIR_DEV_RECV: {
         WeirDesc *c = desc_of(pending_fd(p));
+        if (c->kind == DESC_CHILD || c->kind == DESC_PIPE) {
+            int err = sim_child_recv(c, (uint8_t *)p->b, (size_t)p->len, &v);
+            return res_of(err, v);
+        }
         if (c->kind != DESC_CONN) return res_err(EINVAL);
         if (c->data.len == 0 && c->err) {
             int e = c->err;
@@ -6931,6 +7320,8 @@ static WeirCompletion device_complete(const WeirPending *p) {
     }
     case WEIR_DEV_SEND: {
         WeirDesc *c = desc_of(pending_fd(p));
+        if (c->kind == DESC_CHILD || c->kind == DESC_PIPE)
+            return res_of(sim_child_send(c, (const uint8_t *)p->b, (size_t)p->len), p->len);
         if (c->kind != DESC_CONN) return res_err(EINVAL);
         if (c->peer_closed || c->shut_write || c->reset) return res_err(EPIPE);
         WeirDesc *q = &descs[c->peer - 3];
@@ -7023,6 +7414,17 @@ static WeirCompletion device_complete(const WeirPending *p) {
     }
     case WEIR_DEV_POLL:
         return res_ok(sim_polled(desc_of(pending_fd(p)), p->x));
+    case WEIR_DEV_SPAWN: {
+        // The directory, its second descriptor, came where a first buffer does.
+        int err = sim_spawn(pending_fd(p), *(const int64_t *)p->b, (const uint8_t *)p->b2, (size_t)p->len2, &v);
+        return res_of(err, v);
+    }
+    case WEIR_DEV_CHILD_PIPE: {
+        int err = sim_child_pipe(pending_fd(p), p->x, &v);
+        return res_of(err, v);
+    }
+    case WEIR_DEV_KILL:
+        return res_of(sim_kill(pending_fd(p), p->x), 0);
     default:
         rt_halt("unknown device op");
     }
@@ -7173,14 +7575,15 @@ static int slot_timed(const WeirSlot *s) {
 // `deadline_of`): its timer's, or that of a wait for what is not there yet; -1 for an entry due now
 // (no timer, a timed park a wake completed, a wait whose op is enabled or its cancel requested) and
 // for one that no time completes (a wait with no deadline, or a `Loopback` one's, whose time is the
-// program's).
+// program's). A simulated child does what it does next at an instant of its own, on either.
 static int64_t slot_due(const WeirSlot *s) {
     if (dev_timer(s->pend.op)) return s->woken ? -1 : s->pend.y;
-    int64_t until = weir_dev_until(s->pend.op, s->pend.x, s->pend.y);
-    if (until == INT64_MAX || __atomic_load_n(&s->loopback, __ATOMIC_RELAXED) ||
-        (s->once && s->cancel) || weir_rt_sim_enabled(&s->pend)) {
-        return -1;
-    }
+    int64_t until = __atomic_load_n(&s->loopback, __ATOMIC_RELAXED)
+                        ? INT64_MAX
+                        : weir_dev_until(s->pend.op, s->pend.x, s->pend.y);
+    int64_t comes = weir_rt_sim_comes(&s->pend);
+    if (comes < until) until = comes;
+    if (until == INT64_MAX || (s->once && s->cancel) || weir_rt_sim_enabled(&s->pend)) return -1;
     return until;
 }
 
@@ -7296,11 +7699,14 @@ int64_t weir_rt_sim_full(const WeirPending *p) {
     switch (p->op) {
     case WEIR_DEV_RECV: {
         const WeirDesc *c = desc_open(pending_fd(p));
+        if (c && c->kind == DESC_PIPE && c->stream != 0)
+            return (int64_t)proc_there(&procs[c->proc], c->stream - 1, (size_t)p->len);
         if (!c || c->kind != DESC_CONN) return -1;
         return (int64_t)c->data.len < p->len ? (int64_t)c->data.len : p->len;
     }
     case WEIR_DEV_SEND: {
         const WeirDesc *c = desc_open(pending_fd(p));
+        if (c && c->kind == DESC_PIPE && c->stream == 0 && procs[c->proc].end > sim_clock) return p->len;
         if (!c || c->kind != DESC_CONN || c->peer_closed || c->shut_write || c->reset) return -1;
         return p->len;
     }
@@ -7336,6 +7742,13 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     WeirSlot *s = slot_at(rt, i);
     __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
     int64_t full;
+    // The child it waits for does something before its deadline: that is now.
+    int64_t comes = weir_rt_sim_comes(&s->pend);
+    if (comes != INT64_MAX && finish != FINISH_END && !(s->once && s->cancel) &&
+        (__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) ||
+         comes <= weir_dev_until(s->pend.op, s->pend.x, s->pend.y))) {
+        weir_rt_sim_clock_to(comes);
+    }
     // A wake that answered `true` is never undone by a cancel (R-Device clause 6).
     if (s->once && s->cancel && !s->woken &&
         (s->pend.op == WEIR_DEV_TIMEOUT || !weir_rt_sim_enabled(&s->pend) ||
@@ -8167,14 +8580,17 @@ static int sim_wait(const WeirPending *p, WeirSlotsRt *rt) {
         block_on(WAIT_SIM, &z, 0);
         rt_wake(); // a timer its deadline held back may complete now (`slot_completes`)
     } else {
-        if (!timer && z.until == INT64_MAX) weir_rt_deadlock();
-        while (timer_fire(z.until)) {}
+        if (!timer && sleep_ends(&z) == INT64_MAX) weir_rt_deadlock();
+        while (timer_fire(sleep_ends(&z))) {}
         z.due = 1;
     }
     int enabled = !timer && weir_rt_sim_enabled(p);
     if (!enabled && !z.due) return -1;
     if (rt && run_in_cancel_wins(rt)) return -1;
-    if (!enabled) weir_rt_sim_clock_to(z.until);
+    if (!enabled) {
+        weir_rt_sim_clock_to(sleep_ends(&z));
+        enabled = !timer && weir_rt_sim_enabled(p); // the child it waits for
+    }
     return !enabled;
 }
 

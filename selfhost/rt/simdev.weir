@@ -10,8 +10,9 @@ use std::cmp::{DeriveEq, Eq};
 use std::deque::{Deque};
 use std::id::{DeriveId, Id, Table};
 use std::result::{catch};
+use rt::simchild::{Proc, Spec};
 use rt::simfs::{Access, NodeId, Opened, Refused, Rename, Stat, Told, Tree};
-use rt::simfs::{EAGAIN, EBADF, EINVAL, EIO, EISDIR, ENOSYS, ERANGE};
+use rt::simfs::{EAGAIN, EBADF, EINVAL, EIO, EISDIR, ENOSYS, ENOTDIR, ERANGE};
 
 const ESPIPE: Refused = Refused::Errno(29);
 const EPIPE: Refused = Refused::Errno(32);
@@ -282,11 +283,18 @@ struct OpenFile {
     snapshot: Buf<u8>,
 }
 
+struct ProcId(u32): forget copy;
+
+impl Id for ProcId = DeriveId;
+
 enum Desc {
     Listener(Listener),
     Conn(Conn),
     File(OpenFile),
     Dir(NodeId),
+    // A child, and the end of its pipe of a stream that it handed out.
+    Child(ProcId),
+    Pipe(ProcId, usize),
     Closed,
 }
 
@@ -300,6 +308,8 @@ struct Row {
 
 pub struct Sim {
     rows: Table<Handle, Row>,
+    // Each child that was started, which outlives its descriptors.
+    procs: Table<ProcId, Proc>,
     // The listeners that take connections.
     listening: Buf<Handle>,
     ports: Ports,
@@ -324,6 +334,7 @@ impl Sim {
     pub fn new() -> Sim with Alloc, Panic {
         Sim {
             rows: Table::new(),
+            procs: Table::new(),
             listening: Buf::new(),
             ports: Ports { held: Buf::new(), from: 0 },
             tree: Tree::new(EPOCH),
@@ -426,6 +437,14 @@ impl Sim {
                 if f.dirty { self.tree.sync(f.node) };
                 self.tree.closed(f.node)
             },
+            Child(p) => {
+                let now = self.clock;
+                self.procs.at_mut(p).close(now)
+            },
+            Pipe(p, i) => {
+                let now = self.clock;
+                self.procs.at_mut(p).close_pipe(i, now)
+            },
             Dir(_) | Closed => (),
         }
     }
@@ -524,21 +543,44 @@ impl Sim {
     }
 
     // Whether a receive from `fd` is answered now.
-    pub fn receives(&self, fd: Handle) -> Bool {
-        match self.conn(fd) {
-            Some(c) => c.receives(),
-            None => true,
+    pub fn receives(&self, fd: Handle) -> Bool with Panic {
+        match self.desc(fd) {
+            Some(Conn(c)) => c.receives(),
+            Some(Child(_) | Pipe(_, 1 | 2)) => self.has_come(fd),
+            _ => true,
         }
     }
 
     // How many bytes came; 0 is the end, or `to`'s.
-    pub fn recv(&mut self, fd: Handle, to: &mut [u8]) -> usize with Panic, Throw<Refused> {
-        let Conn(c) = &mut self.row(fd).desc else { throw(EINVAL) };
-        c.take(to)
+    pub fn recv(&mut self, fd: Handle, to: &mut [u8]) -> usize with Free, Panic, Throw<Refused> {
+        let now = self.clock;
+        match &mut self.row(fd).desc {
+            Conn(c) => c.take(to),
+            Child(p) => {
+                let p = *p;
+                self.procs.at_mut(p).record(now, to)
+            },
+            Pipe(_, 0) => throw(EBADF),
+            Pipe(p, i) => {
+                let (p, i) = (*p, *i);
+                self.procs.at_mut(p).read(i, now, to)
+            },
+            _ => throw(EINVAL),
+        }
     }
 
     pub fn send(&mut self, fd: Handle, from: &[u8]) -> usize with Alloc, Panic, Throw<Refused> {
-        let Conn(c) = &self.row(fd).desc else { throw(EINVAL) };
+        let c = match &self.row(fd).desc {
+            Conn(c) => c,
+            Pipe(p, 0) => {
+                let (p, now) = (*p, self.clock);
+                self.procs.at_mut(p).feed(from, now);
+                return from.len()
+            },
+            Pipe(_, _) => throw(EBADF),
+            Child(_) => throw(ENOTSOCK),
+            _ => throw(EINVAL),
+        };
         if !c.sends() { throw(EPIPE) };
         let peer = c.peer;
         let stands = match self.conn_mut(peer) {
@@ -593,23 +635,92 @@ impl Sim {
 
     // Which events of `mask`, input, 1, output, 4, or both, `fd` has, or an error or a hang-up, which a
     // poll answers unasked. A file is always ready.
-    fn polled(&self, fd: Handle, mask: i64) -> Option<i64> {
+    fn polled(&self, fd: Handle, mask: i64) -> Option<i64> with Panic {
         let has = match self.desc(fd)? {
             Listener(l) => l.events(),
             Conn(c) => c.events(),
+            Pipe(_, 0) => OUT,
+            Child(_) | Pipe(_, _) => if self.has_come(fd) { IN } else { 0 },
             _ => IN | OUT,
         };
         Some(has & (mask | ERR | HUP))
     }
 
     // Whether a poll of `fd` is answered now, or refused.
-    pub fn polls(&self, fd: Handle, mask: i64) -> Bool {
+    pub fn polls(&self, fd: Handle, mask: i64) -> Bool with Panic {
         !is_asked(mask) || self.polled(fd, mask) != Some(0)
     }
 
-    pub fn poll(&self, fd: Handle, mask: i64) -> i64 with Throw<Refused> {
+    pub fn poll(&self, fd: Handle, mask: i64) -> i64 with Panic, Throw<Refused> {
         if !is_asked(mask) { throw(EINVAL) };
         self.polled(fd, mask) ?? throw(NOT_OPEN)
+    }
+
+    // ── Children ──
+
+    // Starts the program that file `prog` holds, in directory `cwd`, as the record `spec` asks.
+    pub fn spawn(&mut self, prog: Handle, cwd: Handle, spec: &[u8]) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let spec = Spec::of(spec);
+        if self.dir(cwd).is_none() { throw(ENOTDIR) };
+        let file = match &self.row(prog).desc {
+            File(f) => {
+                let n = f.node;
+                if self.tree.runs(n) { Some(self.tree.bytes(n)) } else { None }
+            },
+            _ => None,
+        };
+        let p = Proc::new(file, spec, self.clock);
+        self.add(Desc::Child(self.procs.push(p)), false)
+    }
+
+    // The pipe of child `fd`'s stream, as a descriptor of its own.
+    pub fn child_pipe(&mut self, fd: Handle, stream: i64) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        let p = self.child(fd);
+        let i = self.procs.at_mut(p).take_pipe(stream);
+        self.add(Desc::Pipe(p, i), false)
+    }
+
+    pub fn kill(&mut self, fd: Handle, sig: i64) with Alloc, Panic, Throw<Refused> {
+        let (p, now) = (self.child(fd), self.clock);
+        self.procs.at_mut(p).kill(sig, now)
+    }
+
+    fn child(&mut self, fd: Handle) -> ProcId with Panic, Throw<Refused> {
+        match &self.row(fd).desc {
+            Child(p) => *p,
+            _ => throw(EINVAL),
+        }
+    }
+
+    pub fn is_childs(&self, fd: Handle) -> Bool {
+        self.desc(fd) is Some(Child(_) | Pipe(_, _))
+    }
+
+    // When the child that `fd` is of answers a receive from it, or a poll for input, by itself; `None`
+    // where it does not, and for any other descriptor.
+    pub fn comes(&self, fd: Handle) -> Option<i64> with Panic {
+        match self.desc(fd)? {
+            Child(p) => self.procs.at(*p).comes(),
+            Pipe(p, i) => self.procs.at(*p).pipe_comes(*i),
+            _ => None,
+        }
+    }
+
+    // The same of a poll for the events `mask`.
+    pub fn poll_comes(&self, fd: Handle, mask: i64) -> Option<i64> with Panic {
+        if is_asked(mask) && mask & IN != 0 { self.comes(fd) } else { None }
+    }
+
+    fn has_come(&self, fd: Handle) -> Bool with Panic {
+        self.comes(fd).is_some_and(|t| t <= self.clock)
     }
 
     // ── Labels ──
@@ -866,12 +977,22 @@ impl Sim {
     //
     // Whole, now; `None` where it would fail.
 
-    pub fn recv_room(&self, fd: Handle, len: usize) -> Option<usize> {
-        Some(self.conn(fd)?.inbox.len().min(len))
+    // A child's record is whole always.
+    pub fn recv_room(&self, fd: Handle, len: usize) -> Option<usize> with Panic {
+        match self.desc(fd)? {
+            Conn(c) => Some(c.inbox.len().min(len)),
+            Pipe(p, i @ (1 | 2)) => Some(self.procs.at(*p).unread(*i, self.clock).min(len)),
+            _ => None,
+        }
     }
 
-    pub fn send_room(&self, fd: Handle, len: usize) -> Option<usize> {
-        if self.conn(fd)?.sends() { Some(len) } else { None }
+    pub fn send_room(&self, fd: Handle, len: usize) -> Option<usize> with Panic {
+        let sends = match self.desc(fd)? {
+            Conn(c) => c.sends(),
+            Pipe(p, 0) => !self.procs.at(*p).ended(self.clock),
+            _ => false,
+        };
+        if sends { Some(len) } else { None }
     }
 
     pub fn read_room(&self, fd: Handle, off: usize, len: usize) -> Option<usize> with Panic {

@@ -5,6 +5,7 @@
 
 use std::collections::VecDeque;
 
+use super::child::{self, Proc};
 use super::*;
 
 /// The errnos the device answers with, as Linux numbers them.
@@ -34,8 +35,10 @@ const POLL_HUP: i64 = 0x10;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Ask {
     pub(super) op: DeviceOp,
-    fd: Option<usize>,
-    mask: i64,
+    pub(super) fd: Option<usize>,
+    pub(super) mask: i64,
+    /// It waits for a simulated child, which comes to it by the clock alone (`M::comes`).
+    pub(super) child: bool,
     pub(super) until: Option<i64>,
 }
 
@@ -97,6 +100,13 @@ pub(super) enum Desc {
     },
     /// A directory of the host's file system, its path beneath the run's working directory.
     HostDir(std::path::PathBuf),
+    /// A simulated process (`op_spawn`), which no `Value::Fd` names: the next names it.
+    Proc(Proc),
+    /// The child descriptor of simulated process `.0`, or a pipe's end of it.
+    Child(usize, child::Of),
+    /// A process of the host's, which its close ends.
+    HostChild(child::host::HostChild),
+    HostPipe(child::host::HostPipe),
     Closed,
 }
 
@@ -639,9 +649,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | DeviceKind::Prompt
             | DeviceKind::AtCall => None,
         };
+        let fd = self.fd_arg(args);
         Ok(Ask {
             op,
-            fd: self.fd_arg(args),
+            fd,
+            child: matches!(op, DeviceOp::Recv | DeviceOp::Poll)
+                && fd.is_some_and(|f| matches!(self.fds[f], Desc::Child(..))),
             mask: if op == DeviceOp::Poll {
                 int(args.get(1))?
             } else {
@@ -657,6 +670,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// asks for. Every other op completes at once, and so does one the device refuses.
     pub(super) fn enabled_on(&self, ask: Ask) -> bool {
         match (ask.op, ask.fd.map(|f| &self.fds[f])) {
+            (
+                DeviceOp::Recv | DeviceOp::Send | DeviceOp::Poll,
+                Some(Desc::Child(..) | Desc::HostChild(_) | Desc::HostPipe(_)),
+            ) => self.child_enabled(ask),
             (DeviceOp::Accept, Some(Desc::Listener(l))) => l.accepts(),
             (DeviceOp::Recv, Some(Desc::Conn(cn))) => cn.unread() > 0 || cn.at_eof(),
             (DeviceOp::Poll, Some(d)) => !poll_mask_ok(ask.mask) || polled(d, ask.mask) != 0,
@@ -681,6 +698,7 @@ impl Ask {
         Ask {
             op: DeviceOp::Timeout,
             fd: None,
+            child: false,
             mask: 0,
             until: Some(until),
         }
@@ -699,6 +717,8 @@ pub(super) fn polled(d: &Desc, mask: i64) -> i64 {
         Desc::Listener(l) => l.events(),
         Desc::Conn(cn) => cn.events(),
         Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => POLL_IN | POLL_OUT,
+        // What `M::child_polled` answers.
+        Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => 0,
     };
     has & (mask | POLL_ERR | POLL_HUP)
 }

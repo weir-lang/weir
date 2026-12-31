@@ -1282,8 +1282,21 @@ static void child_checks(int way) {
   for (int i = 0; i < 1000 && kill(-group, 0) == 0; i++) nanosleep(&(struct timespec){0, 1000000}, NULL);
   CHECK(kill(-group, 0) < 0, "%s: the group outlived its descriptor", w);
 
-  /* A deadline, a signal, and no signal once it ended. */
+  /* The end of its pipes is nothing to read of it; its own end is. */
+  SH("122", "exec >&- 2>&-; exec sleep 0.05", NULL);
+  start = weir_dev_now();
+  WeirDevOp poll_in = op_of(WEIR_DEV_POLL);
+  poll_in.fd = c;
+  poll_in.x = WEIR_DEV_POLLIN;
+  poll_in.y = start + 10000000;
+  CHECK(!run_way(way, &poll_in, &v) && v == ETIMEDOUT, "%s: polled closed pipes: %ld", w, (long)v);
+  poll_in.y = INT64_MAX;
+  CHECK(run_way(way, &poll_in, &v) && v == WEIR_DEV_POLLIN, "%s: polled its end: %ld", w, (long)v);
   uint8_t b[16];
+  CHECK(child_recv(way, c, b, sizeof b, 0) == 3 && b[0] == 0, "%s: polled, then none", w);
+  dev_close_fd(c);
+
+  /* A deadline, a signal, and no signal once it ended. */
   SH("122", "exec sleep 1000", NULL);
   start = weir_dev_now();
   v = child_recv(way, c, b, sizeof b, start + 5000000);

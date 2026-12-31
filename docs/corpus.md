@@ -11007,6 +11007,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-choice-operand** ❌ W-Type, W-Arity: `choice` takes one `Int`, the number of answers; a `Bool` count and a call with two counts are rejected
 
+**A-device-child** ✅ A child descriptor answers its records in the order of their instants, its outputs' bytes and then its end, again and again; the pipe handed out has its bytes and its end; a signal after the end is `ESRCH` (3), a record cut short, a stream that is no pipe and signal 0 are `EINVAL` (22), a file with no execute bit is `EACCES` (13), one that is no program `ENOEXEC` (8), a send to a child `ENOTSOCK` (88) and a receive past its deadline `ETIMEDOUT` (110)
+
 **A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
 
 **A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags
