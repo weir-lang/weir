@@ -2546,7 +2546,7 @@ trace: joined
 
 - `open()` is an operation of `Tasks`: it makes a group of the executor's tasks, which `Scope` holds and waits for in its `finally`. The program never holds the group itself.
 - The pattern borrows two disjoint views of `v`, four elements each, so each task writes its own; two tasks writing one view, or the body writing `lo` before the `with` ends, are errors (R-Spawn), and a task may read nothing bound inside the body, which ends before the tasks do (R-Escape).
-- `square_in` forks into whichever scope its caller is in: `Fork` in its row, and `inside(q)` says its task may borrow `q`'s referent, which its caller's scope outlives. A private function's bound is inferred, so it may leave `inside(q)` out; a `pub` one must write it (`Fork inside(q)`). `Fork`'s default is `cross`, so a `pub` row admits a `Pool`'s scope, whose tasks may start on another thread (R-Bound).
+- `square_in` forks into whichever scope its caller is in: `Fork` in its row, and `inside(q)` says its task may borrow `q`'s referent, which its caller's scope outlives. A private function's bound is inferred, so it may leave `inside(q)` out; a `pub` one must write it (`Fork inside(q)`). `Fork`'s default is `migrates cross`, so a `pub` row admits a `Pool`'s scope, whose tasks may start on another thread (R-Bound).
 - Every exit of the `with` waits, an abort's too: a `throw` crossing it waits for the tasks, then goes on, and what it carries must be portable, since the wait may move the task to another thread. The exit cancels nothing. `cancel_scope()`, from the body or one of the tasks, cancels the scope's tasks, each at its next suspension, and the tasks of every scope they wait at the exit of; the `with` still waits for them. `stop()` cancels every task of the executor, and the executor's sweep of a task parked under a key no task wakes cancels a task of a scope whose wait is parked first. A task cancelled while parked under a key is readied as by a wake and cancelled where it next suspends, so a wait written on `park` looks again at what it waits for, as `std::sync`'s waits do.
 - A task may log through a capability it captures, `with Tasks, Log portable` in a `pub` function's row: a `tail` op suspends nothing. A task waits only through the executor's own operations (`Tasks`, and `std::sync`, built on them): one that waits through another capability's `once` op is refused wherever that capability is installed (R-Escape, R-Bound), and a task catches its own `throw` (`fork(|| { let r = with Catch { work() }; … })`), since no abort leaves a task.
 
@@ -5139,11 +5139,11 @@ fn main() -> Int with Alloc, Panic {
 ```
 
 ```text
-outcome: value 51075204
+outcome: value 51065205
 trace: scheduled, scheduled, scheduled
 ```
 
-Seed 42 draws jitter 7, then 4: retries at ticks 5107 and 5204, both times. Seed 43 draws other numbers. `main`'s row names neither effect, because each `world` call supplies them to its closure; it names `Alloc` and `Panic`, which `world` needs for the executor below. With no `Panic` in the row, `%` must be proved by facts (lesson 1); a positive literal divisor is that proof, whatever `Random.next()` draws.
+Seed 42 draws jitter 6, then 5: retries at ticks 5106 and 5205, both times. Seed 43 draws other numbers. `main`'s row names neither effect, because each `world` call supplies them to its closure; it names `Alloc` and `Panic`, which `world` needs for the executor below. With no `Panic` in the row, `%` must be proved by facts (lesson 1); a positive literal divisor is that proof, whatever `Random.next()` draws.
 
 Try it: replace `world(5000, Draws::Seed(42), || schedule())` with `schedule()`. Nothing in `main` supplies a clock: ``error[S-Cap]: no `Clock` capability in scope, which `schedule` needs`` (at `main.weir:19:13`), then the same for `Random`.
 
@@ -5369,13 +5369,13 @@ use echo::{exchange};
 #[test]
 fn seeded_reset() with Alloc, Loopback, Panic {
     let faulty = Network { fail: 30, short: 0, latency: 0, cut: 0 };
-    assert_eq(exchange(7000, 9, faulty), 0);
+    assert_eq(exchange(7000, 24, faulty), 0);
     assert_eq(exchange(7000, 10, faulty), 4);
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
     let faulty = Network { fail: 30, short: 0, latency: 0, cut: 0 };
-    let a = exchange(7000, 9, faulty);
+    let a = exchange(7000, 24, faulty);
     event("|");
     let b = exchange(7000, 10, faulty);
     seeded_reset();
@@ -5388,7 +5388,7 @@ outcome: value 4
 trace: send reset, |, echoed, send reset, echoed
 ```
 
-Under seed 9 the server's `send` is reset. Its error path runs and its `Socket`'s glue closes the connection, so `ping` reads end of stream: 0 bytes. Under seed 10 no draw fails and the four bytes come back. `seeded_reset` runs both again and meets the same two histories, so it returns, and `weir test main.weir` prints `test seeded_reset: ok` and `1 tests: 1 passed, 0 failed`.
+Under seed 24 the server's `send` is reset. Its error path runs and its `Socket`'s glue closes the connection, so `ping` reads end of stream: 0 bytes. Under seed 10 no draw fails and the four bytes come back. `seeded_reset` runs both again and meets the same two histories, so it returns, and `weir test main.weir` prints `test seeded_reset: ok` and `1 tests: 1 passed, 0 failed`.
 
 With `latency`, the network takes virtual time, and `Clock` is the world's clock: `Net` includes `Tasks`, so `Clock.now()` reads the time the completions moved and `Clock.sleep(d)` parks a task on it. The world runs whichever is due first, a sleeper or the next completion, the sleeper on a tie. Here a watchdog task sleeps 30 ticks while the body echoes:
 
@@ -5415,19 +5415,19 @@ fn race(seed: Int) -> Int with Alloc, Loopback, Panic {
 }
 
 fn main() -> Int with Alloc, Loopback, Panic {
-    let a = race(4);
+    let a = race(14);
     event("|");
-    let b = race(5);
+    let b = race(7);
     a * 100 + b
 }
 ```
 
 ```text
-outcome: value 1745
+outcome: value 1545
 trace: echoed, pong, deadline, |, echoed, deadline, pong
 ```
 
-Under seed 4 the echo takes 17 ticks and `pong` beats the deadline; under seed 5 it takes 45 and the deadline passes first. Neither run takes real time, and seed 5 loses the race on every run.
+Under seed 14 the echo takes 15 ticks and `pong` beats the deadline; under seed 7 it takes 45 and the deadline passes first. Neither run takes real time, and seed 7 loses the race on every run.
 
 A world in which every task waits on the network, with no sleeper and no op that can complete, can never move again. Below, the client reads before it sends, while the server waits to read. `net_world` then cancels every op in flight and runs each cancelled task's cleanup: its `on_abort` blocks, and the `Socket` and `Listener` glue that close its descriptors. Then it panics with its message, which the root's `Panic` makes a halt:
 
@@ -6257,10 +6257,10 @@ fn main() -> Int with Alloc, Loopback, Panic {
 
 ```text
 outcome: value 0
-trace: retry, retry, retry, retry, retry
+trace: retry, retry, retry
 ```
 
-Five seeds lost a reply and retried; none lost one *and* split the retry. Built natively the sweep is fast enough to try thousands of seeds a second: the first that finds the bug is seed 439. The search found it in 341 paths, without guessing a seed range, and its `coin:` line is the shortest story of the failure it knows: two faults, named where they happened.
+Three times a reply was lost and the client retried; none lost one *and* split the retry. Built natively the sweep is fast enough to try thousands of seeds a second: the first that finds the bug is seed 6099. The search found it in 341 paths, without guessing a seed range, and its `coin:` line is the shortest story of the failure it knows: two faults, named where they happened.
 
 The server and the client never name the simulation. Their rows say `Net`, so the same `bank.weir` runs on lesson 20's runtimes over the operating system's sockets: `examples/bank/threads.weir` spawns them under `Blocking`, `examples/bank/io_uring.weir` under `Evented` (io_uring or epoll), and `weir build -O examples/bank/io_uring.weir -o bank && WEIR_RT=--report ./bank` prints `trace: balance 5`.
 
@@ -6523,7 +6523,7 @@ trace: boot, boot, fatal:the store is corrupt: its index commits a record its lo
 
 One rare arm: the machine crashed before `put`'s `log.sync()`, after the commit made the index durable. The crash lost the log's unsynced record (the common arm, which the line under it names: `disk0` is the world's directory), so the next boot read an index counting a record its log does not hold. The commit must come after the record is durable: with `commit` moved after `log.sync()`, `Search(2)` runs all 1010 histories, and every one keeps every acknowledged put (597 end with three puts, 413 with a put the disk failed, the program's `-1`). The directory sync in `commit` is needed too: without it, the rename that commits is a name change no sync made durable, a crash takes it back, and the search finds an acknowledged put lost, again with one rare arm, on path 17; its explanation lists what the crash took back: the creations of `log` and `index.tmp`, and the rename of `index.tmp` to `index`. `weir run --coins <path> --explain-path`, and the native binary run with `WEIR_RT='--report --coins <path>'`, replay a found path exactly, as in lesson 25.
 
-A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under 50 seeds, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 40. Built natively, 2000 seeds run in under a tenth of a second and break it 57 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
+A seed sweep finds it by chance. `examples/kvstore/sweep.weir` runs the same workload under the 50 seeds from 101 on, each one history in which every op fails, comes up short or crashes the machine once in a hundred: one of them breaks the store, seed 116. Built natively, 2000 seeds run in under a tenth of a second and break it 72 times. Which seeds break, and how many, moves whenever the model's draws change; the search needed no seed range, reports a failure with the fewest rare arms, and its explanation names the crash and what it took back.
 
 The store never names the simulation, so the same `store.weir` runs on the real file system: `examples/kvstore/threads.weir` boots it under `std::fs::Blocking` in the directory it runs in, `io_uring.weir` under `Evented` (io_uring or epoll). A first run makes the three puts, a second recovers them; `weir build -O examples/kvstore/threads.weir -o kv && WEIR_RT=--report ./kv` prints `outcome: value 3` both times.
 
@@ -6811,15 +6811,15 @@ trace: boot
 `weir run` takes the common answer of every draw: no crash. The search:
 
 ```text explore --stop-on-failure
-paths: 10 (stopped at failure), inconclusive: 0
-coin: 8
+paths: 9 (stopped at failure), inconclusive: 0
+coin: 7
 rare arms: 1
-  #8 crash: the machine crashed before write_at
+  #7 crash: the machine crashed before write_at
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
 
-```text coins 8
+```text coins 7
 outcome: halt "the card was charged twice" at 14:38
 trace: boot, boot, fatal:the card was charged twice
 ```
@@ -6847,9 +6847,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 193 (all), inconclusive: 0
+paths: 308 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 193 paths
+  value 1001: 308 paths
 ```
 
 With a payment service that refuses the first two tries, the search also cuts the power as a wait begins or ends. The refusals are the outside world's, kept in the ledger across boots, so a boot after a cut meets the second refusal, waits again and is charged on its third try overall, under the charge's key:
@@ -6874,9 +6874,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 181 (all), inconclusive: 0
+paths: 255 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 181 paths
+  value 1001: 255 paths
 ```
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.

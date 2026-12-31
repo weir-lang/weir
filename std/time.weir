@@ -119,6 +119,26 @@ const POW10: [Int; 14] = [
 /// A signed span of time in nanoseconds, from `Duration::MIN` to `Duration::MAX` (about
 /// ±292 years). `copy`; ordered from the most negative; `Display` writes the shortest exact text
 /// with units (`1.5s`, `250ms`, `3µs`, `-17ns`, `2h3m4.5s`), which [`Duration::parse`] reads back.
+///
+/// A limit read from a flag, against one the program fixes:
+///
+/// ```weir
+/// use std::string::{println};
+/// use std::time::{Duration};
+///
+/// const IDLE: Duration = Duration::from_mins(5);
+///
+/// fn main() with Panic, Stdout {
+///     let limit = Duration::parse(b"1h30m").expect("a span");
+///     println(f"{limit}, or {limit.div(4)} each of four, {limit.div_duration(IDLE)} times {IDLE}");
+///     println(f"{IDLE.saturating_sub(limit)}: {Duration::parse(b"90"):?}")
+/// }
+///
+/// //> 1h30m, or 22m30s each of four, 18.0 times 5m
+/// //> -1h25m: Err(Malformed(2))
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct Duration: copy forget {
     ns: Int,
 }
@@ -227,14 +247,28 @@ impl Duration {
         checked_span(n.checked_mul(3600000000000))
     }
 
-    /// `s` seconds to the nearest nanosecond (the fraction is scaled apart from the whole
-    /// seconds, so a large `s` loses no nanosecond it holds), or `None` when `s` is NaN or
-    /// outside the range. O(1).
+    /// `s` seconds to the nearest nanosecond, a half to the even one as Rust's `from_secs_f64`
+    /// rounds (the fraction is scaled apart from the whole seconds, so a large `s` loses no
+    /// nanosecond it holds), or `None` when `s` is NaN or outside the range. O(1).
     pub const fn checked_from_secs_f64(s: f64) -> Option<Duration> {
         if s.is_nan() { return None };
         let w = s.trunc();
         if 9223372036.0 < w || w < -9223372036.0 { return None };
-        let frac = ((s - w) * 1000000000.0).round().sat::<Int>();
+        let f = s - w;
+        let p = f * 1000000000.0;
+        let r = p.round();
+        let n = r.sat::<Int>();
+        // `round` takes a half away from zero. `p` may be a half only by its own rounding: `e` is
+        // what that left out.
+        let frac = if r - p == 0.5 {
+            let e = f.mul_add(1000000000.0, -p);
+            if e < 0.0 || e == 0.0 && n & 1 == 1 { n -% 1 } else { n }
+        } else if r - p == -0.5 {
+            let e = f.mul_add(1000000000.0, -p);
+            if e > 0.0 || e == 0.0 && n & 1 == 1 { n +% 1 } else { n }
+        } else {
+            n
+        };
         checked_span(w.sat::<Int>().checked_mul(NANOS)?.checked_add(frac))
     }
 
@@ -365,13 +399,14 @@ impl Duration {
         self.ns == 0
     }
 
-    /// Reads the text `Display` writes, and Go's `time.ParseDuration` text: an optional sign,
+    /// Reads the text `Display` writes, and more, as Go's `time.ParseDuration`: an optional sign,
     /// then one or more decimal numbers each with a unit, `ns`, `us` (or `µs`, `μs`), `ms`, `s`,
-    /// `m` or `h` (`1h30m`, `-1.5s`, `90s`); `0` alone is zero. A number has digits before any
-    /// `.` and at least one after it. `Err(Malformed(i))` names the first byte the grammar does
-    /// not allow (the length when the text ends early); `Err(OutOfRange(i))` the number starting
-    /// at `i` when the sum leaves the range or the number is no whole count of nanoseconds
-    /// (`1.5ns`). O(n), no allocation.
+    /// `m` or `h`, in any order (`1h30m`, `-1.5s`, `90s`); `0` alone is zero. It is stricter than
+    /// Go in two: a number has digits before any `.` and after it (`.5s` and `5.s` are refused),
+    /// and is a whole count of nanoseconds (`1.5ns` is refused, where Go drops the rest).
+    /// `Err(Malformed(i))` names the first byte the grammar does not allow (the length when the
+    /// text ends early); `Err(OutOfRange(i))` the number starting at `i` when the sum leaves the
+    /// range or the number is no whole count. O(n), no allocation.
     pub fn parse(b: &[u8]) -> Result<Duration, ParseError> {
         let n = b.len();
         let i: usize = 0;
@@ -405,7 +440,7 @@ impl Duration {
                 fe = i;
                 while fs < fe && b[fe - 1] == b'0' { fe -= 1 }
             };
-            let Some((a, e, w)) = unit(b, i) else { return Err(Malformed(i)) };
+            let Some((a, e, w)) = unit(b, i) else { return Err(Malformed(stray(b, i))) };
             i +%= w;
             let k = fe -% fs;
             // The fraction is `f / 10^k` units of `a * 10^e` ns: whole when `10^(k - e)`
@@ -552,6 +587,21 @@ fn unit(b: &[u8], i: usize) -> Option<(Int, usize, usize)> {
     if u.starts_with(b"m") { return Some((6, 10, 1)) };
     if u.starts_with(b"h") { return Some((36, 11, 1)) };
     None
+}
+
+// Where `b[i..]`, which begins with no unit, stops being the beginning of one: only units of
+// several bytes, `m` being one itself.
+fn stray(b: &[u8], i: usize) -> usize {
+    let far = i;
+    for u in ["ns", "us", "\u{B5}s", "\u{3BC}s"] {
+        let j = i;
+        for &c in u.as_bytes() {
+            if b.len() <= j || b[j] != c { break };
+            j +%= 1
+        };
+        if far < j { far = j }
+    };
+    far
 }
 
 impl Display for Duration {

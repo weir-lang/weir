@@ -798,7 +798,7 @@ const SEARCHED_WORLDS: [Searched; 19] = [
     },
     Searched {
         path: "tests/std/search_channel.weir",
-        paths: 11353,
+        paths: 15956,
         want: &["value 66"],
     },
     Searched {
@@ -869,22 +869,22 @@ const SEARCHED_WORLDS: [Searched; 19] = [
     },
     Searched {
         path: "tests/std/search_scope.weir",
-        paths: 5,
+        paths: 4,
         want: &["value 112"],
     },
     Searched {
         path: "tests/std/search_durable_retry.weir",
-        paths: 181,
+        paths: 255,
         want: &["value 2999"],
     },
     Searched {
         path: "tests/std/search_durable_refusals.weir",
-        paths: 181,
+        paths: 255,
         want: &["value 3", "value 1", "value 2"],
     },
     Searched {
         path: "tests/std/search_durable_disk.weir",
-        paths: 376,
+        paths: 582,
         want: &[
             "value 2999",
             "halt \"durable: the journal could not be synced\"",
