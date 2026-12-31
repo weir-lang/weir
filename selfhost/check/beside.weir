@@ -94,6 +94,8 @@ struct Access: forget copy {
     past: Option<TyId>,
     // The backing of an owner drawn from there, by whose clauses it is written.
     drawn: Option<InstId>,
+    // Whether no `&mut` leads there from what was handed on: a task left with that may only read it.
+    frozen: Bool,
     // What the code has that leads there, where `by` names another.
     of: Option<LocalId>,
     // The storage of the mutex under whose lock alone the code gets there (clause 21).
@@ -1098,7 +1100,8 @@ fn left(
         for &a in does {
             // What it was handed behind that parameter is noted as an access of the call.
             if a.row != row || a.via != Some(LocalId(PASSED + l.param)) { continue };
-            let a = Access { write: l.write, via: by, exclusive: by.is_some(), ..a };
+            let write = l.write && !a.frozen;
+            let a = Access { write, via: by, exclusive: by.is_some() && !a.frozen, ..a };
             match a.node {
                 Region(Ambient) => ambient.push(a),
                 Region(Heap) => (),
@@ -3245,9 +3248,18 @@ impl Walk {
             let v = args[..].get(usize::from(l.param)).copied() ?? continue;
             if v == NONE { continue };
             let via = Some(LocalId(PASSED + l.param));
-            for &o in &self.s.of(Node::Val(v)) {
-                if o.own && o.ended.is_none() {
-                    out.push(Access { via, ..access(o.node, o.first, false, Doing::None) })
+            // Behind the parameter is all that the storage it was lent leads to.
+            let to = self.s.of(Node::Val(v));
+            to.retain(|o| o.own && o.ended.is_none());
+            let n = 0usize;
+            while n < to.len() {
+                let o = to[n];
+                n += 1;
+                let of = access(o.node, o.first, false, Doing::None);
+                out.push(Access { via, frozen: !o.exclusive, ..of });
+                for &b in &self.s.of(o.node) {
+                    if !b.own || b.ended.is_some() || b.node is Node::Region(_) { continue };
+                    if !to.iter().any(|x| x.node == b.node && x.first == b.first) { to.push(b) }
                 }
             };
             let t = cx.here.trace.val(v).0;
@@ -4040,6 +4052,7 @@ fn access(node: Node, first: Option<Name>, write: Bool, by: Doing) -> Access {
         root: None,
         past: None,
         drawn: None,
+        frozen: false,
         of: None,
         under: None,
     }
