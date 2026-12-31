@@ -7,12 +7,12 @@
 // code span, a comment or an emphasis, is remembered and not made twice.
 use blocks::{References, parse};
 use std::buf::{Buf};
-use std::bytes::{is_ascii_punctuation};
 use std::cmp::{DeriveEq, Eq};
 use std::debug::{Debug, DeriveDebug};
+use std::scan::{ByteClass, find_class};
 use std::string::{append_fmt};
 use std::test::{assert_eq};
-use syntax::{Autolink, Side, Span, Target, Unclosed, autolink, class, fold_label, html, inline_target, label_end, reference, side_after, side_before};
+use syntax::{Autolink, Side, Span, Target, Unclosed, autolink, fold_label, html, inline_target, label_end, reference, side_after, side_before};
 
 pub enum Tag: copy {
     Emphasis,
@@ -101,6 +101,8 @@ pub struct Inlines {
     pub tokens: Buf<Token>,
     pub made: Buf<u8>,
     pub targets: Buf<Target>,
+    // The bytes a text may stop being plain at.
+    special: ByteClass,
     runs: Buf<Run>,
     // The runs that may still open, while the runs are matched.
     openers: Buf<usize>,
@@ -115,15 +117,14 @@ pub struct Inlines {
     credit: usize,
 }
 
-const SPECIAL: [Bool; 256] = class(b"\n\\`&<>\"*_~[]");
-
 impl Inlines {
     /// For the texts of a document of `len` bytes.
-    pub fn new(len: usize) -> Inlines with Alloc {
+    pub fn new(len: usize) -> Inlines with Alloc, Panic {
         Inlines {
             tokens: Buf::new(),
             made: Buf::new(),
             targets: Buf::new(),
+            special: ByteClass::of(b"\n\\`&<>\"*_~[]").expect("a set of ASCII bytes"),
             runs: Buf::new(),
             openers: Buf::new(),
             brackets: Buf::new(),
@@ -147,7 +148,7 @@ impl Inlines {
         // `plain` is where the text that is in no token yet starts.
         let (plain, i) = (start, start);
         loop {
-            while i < text.len() && !SPECIAL[text[i]] { i += 1 };
+            i = find_class(text, i, self.special);
             if text.len() <= i { break };
             let end = match text[i] {
                 b'\n' => {
@@ -163,7 +164,7 @@ impl Inlines {
                         self.tokens.push(HardBreak);
                         i + 2
                     },
-                    [c, ..] if is_ascii_punctuation(*c) => {
+                    [c, ..] if c.is_ascii_punctuation() => {
                         self.plain(plain, i);
                         self.tokens.push(Byte(*c));
                         i + 2

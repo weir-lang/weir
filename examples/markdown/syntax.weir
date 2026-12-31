@@ -3,7 +3,7 @@
 // each looks at a byte a bounded number of times.
 use entities::{named};
 use std::buf::{Buf};
-use std::bytes::{ascii_upper, eq_ignore_ascii_case, is_ascii_alphabetic, is_ascii_alphanumeric, is_ascii_punctuation, parse_uint_radix};
+use std::bytes::{eq_ignore_ascii_case, parse_uint_radix};
 use std::cmp::{DeriveEq, Eq, min};
 use std::debug::{Debug, DeriveDebug};
 use std::string::{append_fmt};
@@ -84,8 +84,8 @@ fn side(c: char) -> Side {
 /// What the character that starts at `i` is; the end of the text is a space.
 pub fn side_after(text: &[u8], i: usize) -> Side {
     match byte(text, i) {
-        c if is_ascii_alphanumeric(c) => Word,
-        c if is_ascii_punctuation(c) => Punctuation,
+        c if c.is_ascii_alphanumeric() => Word,
+        c if c.is_ascii_punctuation() => Punctuation,
         b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' => Space,
         0..=0x7f => Word,
         _ => match char_at(text, i) {
@@ -108,7 +108,9 @@ pub fn reference(text: &[u8], at: usize, out: &mut Buf<u8>) -> Option<usize> wit
     let body = &text[at + 1..];
     let n = 0;
     // The longest name has 31 bytes.
-    while n < min(body.len(), 32) && (is_ascii_alphanumeric(body[n]) || body[n] == b'#') { n += 1 };
+    while n < min(body.len(), 32) && (body[n].is_ascii_alphanumeric() || body[n] == b'#') {
+        n += 1
+    };
     if byte(body, n) != b';' { return None };
     let code = match &body[..n] {
         [b'#', b'x' | b'X', digits @ ..] if digits.len() <= 6 => parse_uint_radix(digits, 16).ok()?,
@@ -132,7 +134,7 @@ pub fn unescape(text: &[u8], out: &mut Buf<u8>) with Alloc, Panic {
     let (run, i) = (0, 0);
     while i < text.len() {
         let next = match text[i] {
-            b'\\' if is_ascii_punctuation(byte(text, i + 1)) => {
+            b'\\' if byte(text, i + 1).is_ascii_punctuation() => {
                 out.extend_from_slice(&text[run..i]);
                 run = i + 1;
                 i + 2
@@ -197,7 +199,7 @@ pub fn html(text: &[u8], at: usize, unclosed: &mut Unclosed) -> Option<usize> wi
         [b'!', b'[', b'C', b'D', b'A', b'T', b'A', b'[', ..] => {
             past(text, at + 9, b"]]>", &mut unclosed.cdata)
         },
-        [b'!', c, ..] if is_ascii_alphabetic(*c) => {
+        [b'!', c, ..] if c.is_ascii_alphabetic() => {
             past(text, at + 2, b">", &mut unclosed.declaration)
         },
         _ => tag(text, at),
@@ -205,12 +207,12 @@ pub fn html(text: &[u8], at: usize, unclosed: &mut Unclosed) -> Option<usize> wi
 }
 
 fn is_name_byte(c: u8) -> Bool {
-    is_ascii_alphanumeric(c) || c == b'-'
+    c.is_ascii_alphanumeric() || c == b'-'
 }
 
 // The end of the tag name that starts at `at`, `at` itself when none does.
 fn tag_name(text: &[u8], at: usize) -> usize with Panic {
-    if !is_ascii_alphabetic(byte(text, at)) { return at };
+    if !byte(text, at).is_ascii_alphabetic() { return at };
     let i = at + 1;
     while is_name_byte(byte(text, i)) { i += 1 };
     i
@@ -261,9 +263,9 @@ pub fn autolink(text: &[u8], at: usize) -> Option<Autolink> with Panic {
 }
 
 fn uri(text: &[u8], start: usize) -> Option<usize> with Panic {
-    if !is_ascii_alphabetic(byte(text, start)) { return None };
+    if !byte(text, start).is_ascii_alphabetic() { return None };
     let i = start + 1;
-    while is_ascii_alphanumeric(byte(text, i)) || byte(text, i) is b'+' | b'.' | b'-' { i += 1 };
+    while byte(text, i).is_ascii_alphanumeric() || byte(text, i) is b'+' | b'.' | b'-' { i += 1 };
     if byte(text, i) != b':' || !(i - start in 2..=32) { return None };
     while !(byte(text, i) is 0..=b' ' | b'<' | b'>' | 0x7f) { i += 1 };
     if byte(text, i) == b'>' { Some(i) } else { None }
@@ -300,7 +302,7 @@ pub fn label_end(text: &[u8], at: usize) -> Option<usize> with Panic {
         match text[i] {
             b']' => return if is_label(&text[at + 1..i]) { Some(i) } else { None },
             b'[' => return None,
-            b'\\' if is_ascii_punctuation(byte(text, i + 1)) => i += 2,
+            b'\\' if byte(text, i + 1).is_ascii_punctuation() => i += 2,
             _ => i += 1,
         }
     }
@@ -327,7 +329,7 @@ pub fn fold_label(label: &[u8], out: &mut Buf<u8>) with Alloc {
         if space && first < out.len() { out.push(b' ') };
         space = false;
         match u8::try_from(c) {
-            Some(b @ 0..=0x7f) => out.push(ascii_upper(b)),
+            Some(b @ 0..=0x7f) => out.push(b.to_ascii_uppercase()),
             // Lower case first: `ẞ` then folds to `SS` as `ß` does.
             _ => for low in c.to_lowercase() {
                 for up in low.to_uppercase() { append_fmt(out, &up) }
@@ -345,7 +347,7 @@ pub fn destination(text: &[u8], at: usize) -> Option<(Span, usize)> with Panic {
             match byte(text, i) {
                 b'>' => return Some((Span { lo: at + 1, hi: i }, i + 1)),
                 b'\n' | b'<' => return None,
-                b'\\' if is_ascii_punctuation(byte(text, i + 1)) => i += 1,
+                b'\\' if byte(text, i + 1).is_ascii_punctuation() => i += 1,
                 _ => (),
             }
         }
@@ -355,7 +357,7 @@ pub fn destination(text: &[u8], at: usize) -> Option<(Span, usize)> with Panic {
     loop {
         match byte(text, i) {
             0..=b' ' | 0x7f => break,
-            b'\\' if is_ascii_punctuation(byte(text, i + 1)) => i += 1,
+            b'\\' if byte(text, i + 1).is_ascii_punctuation() => i += 1,
             b'(' if open == 32 => return None,
             b'(' => open += 1,
             b')' if open == 0 => break,
