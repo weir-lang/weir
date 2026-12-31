@@ -406,6 +406,10 @@ impl BodyLowerer<'_> {
         let slice = view.shape == Shape::Slice;
         let name = view_fn(ViewOp::Get, slice, false, self.caps.has(RootEffect::Panic));
         let view = Self::buf_view(base, view, false);
+        // An element whose type is known is of that: what is expected would only be asked of the
+        // container, and an index may be a `u32` where a `usize` is expected.
+        let known = self.seen(base, |s| matches!(s, super::Seen::View(_)).then_some(()));
+        let expected = expected.filter(|t| known.is_none() || self.infer.has_unsolved(t));
         self.lower_std_call(name, &[view, idx.clone()], span, expected)
     }
 

@@ -1,7 +1,7 @@
-// corpus.md §5.R.6 A-io-park-timeout ✅ R-Device clauses 6 and 7, §4 device clock: `op_park_timeout(d)` under `slot_submit` answers `false` when its timer completes, the device clock moving by `d`, and `true` when a wake reaches its key first, the clock unmoved; a wake of the key after the timer answers `false`. A stop requests the cancel, which the device may grant
-// One worker runs the tasks in turn, so the default path is fixed: the park nothing wakes answers `false` (1) at clock 1; a task readied before the second park wakes its key (`true`, 10) and the park answers `true` (100) with the clock still 1 (1000); the third park times out (`false`, 10000) and a wake of its spent key answers `false` (100000) at clock 11 (1000000); the stop's cancel request loses to the completion (`false`, 10000000), the clock ending at 1011. On the path where the device grants it, the fourth park's task unwinds through its guard (30000000) and its 1000 ns never pass.
-//~ OUTCOME value 1011011111111
-//~ OUTCOMES value 1011011111111 | value 11031111111
+// corpus.md §5.R.6 A-io-park-timeout ✅ R-Device clauses 6 and 7, §4 device clock: `op_park_timeout(d)` under `slot_submit` answers `false` when its timer completes, the device clock moving by `d`, and `true` when a wake reaches its key first, the clock unmoved; a wake of the key after the timer answers `false`. A stop before its deadline cancels it
+// One worker runs the tasks in turn, so the default path is fixed: the park nothing wakes answers `false` (1) at clock 1; a task readied before the second park wakes its key (`true`, 10) and the park answers `true` (100) with the clock still 1 (1000); the third park times out (`false`, 10000) and a wake of its spent key answers `false` (100000) at clock 11 (1000000); the stop's cancel request finds the fourth park's timer running, so its task unwinds through its guard (30000000) and its 1000 ns never pass (decision 17324), the clock ending at 11.
+//~ OUTCOME value 11031111111
+//~ OUTCOMES value 11031111111
 // --- shared setup ---
 effect Tasks {
     tail op waker() -> Waker;

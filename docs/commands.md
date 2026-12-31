@@ -1424,9 +1424,10 @@ a run with no summary line (a replay) gets no row.
 
 #### Carriers
 
-Two operators of both fuzzers, `carry-local` and `carry-param`, put what a local or a parameter names in a struct, a tuple, an array, a slice, a `Buf`, an `Option`, a `Box`, an `Rc` or a `Mutex`, by value or by `&mut`, and have every use read it there (tests/mutator/carry.rs, selfhost/fuzz/carry.weir).
-They start from the reject cases that stop when run unchecked, so a mutant that a checker accepts and that still stops is a finding.
-`just mutate-carriers [secs]` runs them against the Rust checker (findings in target/mutate-failures/), `just self-fuzz [secs] [flags]` against the one written in Weir (each finding printed, made short; `--first <n>` for other programs, `--show <n>` for one, `target/self-fuzz/fuzz --help` for the rest).
+Three operators of both fuzzers (tests/mutator/carry.rs, selfhost/fuzz/carry.weir). `carry-local` and `carry-param` put what a local or a parameter names in a struct, a tuple, an array, a slice, a `Buf`, an `Option`, a `Box`, an `Rc` or a `Mutex`, by value or by `&mut`, have a generic function answer it, or have a callback's caller, a lock or a clause lend it to the rest of the block; every use reads it there.
+`carry-code` has other code run a statement, or a block from there on: a closure, a callback (`F: Fn()` or `fn()`), a lock, a clause, a `drop`, a task, or a function that is handed what the statement uses, as it is or one borrow deeper, and does it itself, in a `drop` of its own or in a task that it leaves; any but a task may run beside a task that reads the place written.
+They start from the reject cases that stop when run unchecked, so a mutant that a checker accepts and that still stops is a finding; one walk in seven of the checker written in Weir starts from an accept case, beside whose statements a task is a race.
+`just mutate-carriers [secs]` runs them against the Rust checker (findings in target/mutate-failures/), `just self-fuzz [secs] [flags]` against the one written in Weir (each finding printed, made short; `--first <n>` for other programs, `--show <n>` for one, `--every` for each finding as it stands, `target/self-fuzz/fuzz --help` for the rest).
 Each ends with `carriers: <mutants>, <findings>, <classes>`, a class being a seed and a monitor: over an hour on 8 threads it is the measure of how near a checker is to no holes, and `just background` puts the line of five minutes of each in its report.
 `just mutate <secs>` draws them among its other operators. The sets that are the same every run, the smoke and `mutate-set`, leave them out until an hour finds nothing in either checker (`FIXED_SETS_CARRY` in tests/mutate.rs).
 
