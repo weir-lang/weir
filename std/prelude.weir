@@ -940,15 +940,42 @@ pub effect Signal {
 /// executor goes on with those it got. But two branches are not promised to run at once: one that
 /// waits for another by a loop on an `Atomic`, or in a system call that only the other ends (an
 /// `accept` for its `connect`), may wait for ever. A wait for a task, by `slot_next`, ends the run
-/// as a deadlock that says a thread was refused. A branch the calling thread runs has that thread's
-/// stack and thread statics.
+/// as a deadlock that says a thread was refused. A branch the calling thread runs has what is
+/// left of that thread's stack, and its thread statics.
 ///
 /// The first time in a run that a thread is refused, a line on standard error says so: `weir: the
 /// system refused a thread: Resource temporarily unavailable (2 of 7 started)`.
+///
+/// What a thread is like is asked for here too; `std::thread` has the names, sets and errors in the
+/// types a program uses.
 #[builtin]
 pub effect Threads {
     /// Starts a thread.
     fn start();
+    /// Names the calling thread, for the tools that list threads: `Err(22)` for more than 15 bytes or
+    /// a NUL. [`std::thread::set_name`] is this with an `ErrorKind`.
+    fn name_errno(name: &[u8]) -> Result<Unit, Int>;
+    /// Has the calling thread run only on the CPUs of a mask, bit `i % 8` of byte `i / 8` for CPU
+    /// `i`, or answers the errno. [`std::thread::pin`] takes their numbers.
+    fn pin_errno(cpus: &[u8]) -> Result<Unit, Int>;
+    /// Writes the CPUs the calling thread may run on into `b`, a mask as `pin_errno`'s, and answers
+    /// how many bytes that takes: `Err(22)` where `b` is shorter, or no multiple of 8 bytes.
+    /// [`std::thread::cpus`] answers their numbers.
+    fn cpus_errno(b: &mut [u8]) -> Result<usize, Int>;
+    /// Every branch of a `par` that starts from here on has a stack of at least `bytes`, and never
+    /// less than 256 KiB; 0 asks for the 8 MiB it has otherwise. Only what is used takes memory. A
+    /// task runs on its worker's stack, so where tasks recurse deeply a program asks before it
+    /// installs the executor. The branches that the calling thread runs have it too, on a stack of
+    /// their own where that thread has less; `main` itself stays on the one the system gave it
+    /// (`ulimit -s`). A stack the system has no room for is a thread it refuses.
+    fn stack_size(bytes: usize);
+    /// How many branches of a `par` the system had no thread for, so far: of an executor's
+    /// `workers`, those that did not start.
+    fn threads_refused() -> usize;
+    /// How many CPUs' time the process may use, in whole CPUs and at least 1, or 0 for any: the least
+    /// `cpu.max` of its control group (Linux, version 2) and those above it.
+    /// [`std::thread::cpu_count`] is the least of this and the CPUs there are.
+    fn cpu_quota() -> usize;
 }
 
 /// The authority to take a `Mutex`: what `m.with_lock(|x| …)` performs. The root supplies it to

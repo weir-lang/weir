@@ -1,0 +1,82 @@
+# The threads that the runtime starts for itself, those of file operations, are the whole program's: they
+# have neither the name nor the CPUs of the thread whose operation started them, and an operation runs on
+# its caller where the system has none for them (docs/state-machines.md R-Missing).
+-- file pinned.weir
+use std::fs::{cwd};
+use std::net::{Evented};
+use std::string::{print};
+use std::thread::{cpus, pin, set_name};
+
+// Writes a file from a thread that has a name and one CPU, then waits for a line.
+fn main() with Alloc, Panic, Reactor, Stdin, Stdout, Sys, Threads {
+    let all = cpus();
+    set_name(b"shard").expect("a name");
+    pin(&[all[all.len() - 1]]).expect("a CPU");
+    with Evented(slots(), 1, atomic(false)) {
+        let d = cwd().expect("a directory");
+        d.write_all(b"written", b"x").expect("written")
+    };
+    print("up\n");
+    let line = [0u8; 8];
+    let _ = Stdin.read(&mut line);
+}
+-- file refused.weir
+use std::fs::{cwd};
+use std::net::{Evented};
+use std::string::{print};
+
+// As many writes one after another, then waits for a line.
+fn main() with Alloc, Panic, Reactor, Stdin, Stdout, Sys, Threads {
+    let ok = 0;
+    with Evented(slots(), 1, atomic(false)) {
+        let d = cwd().expect("a directory");
+        for _ in 0..500 { if d.write_all(b"written", b"x").is_ok() { ok += 1 } }
+    };
+    print(f"{ok}\n");
+    let line = [0u8; 8];
+    let _ = Stdin.read(&mut line);
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+for p in pinned refused; do
+    # The same with C's library, whose threads are others: this names a function the runtime has not.
+    { cat $p.weir; echo 'extern "C" fn tolower(c: i32) -> i32 with {} link "tolower" { c }'; } |
+        sed 's/^\( *\)print(/\1let _ = tolower(0);\n    print(/' >${p}_c.weir
+    weir build -o $p $p.weir && weir build -o ${p}_c ${p}_c.weir || exit 1
+done
+# Epoll, whose file operations all go to threads.
+export WEIR_DEVICE=epoll
+for p in pinned pinned_c; do
+    mkfifo in out
+    ./$p <in >out &
+    exec 3>in 4<out
+    read -r _ <&4
+    threads=/proc/$!/task
+    echo "$p: $(cat $threads/*/comm | sort | uniq -c | tr -s ' ' | tr '\n' ' ')"
+    grep -h Cpus_allowed_list $(grep -l weir-files $threads/*/comm | sed 's/comm$/status/') | sort -u |
+        diff - <(grep Cpus_allowed_list /proc/self/status) && echo "on every CPU"
+    echo go >&3
+    exec 3>&- 4<&-
+    wait $!
+    rm in out
+done
+for p in refused refused_c; do
+    mkfifo in out
+    prlimit --nproc=1 ./$p <in >out &
+    exec 3>in 4<out
+    read -r ok <&4
+    echo "$p: $ok written, $((($(grep VmSize /proc/$!/status | tr -dc 0-9) + 1048575) / 1048576)) GiB mapped"
+    echo go >&3
+    exec 3>&- 4<&-
+    wait $!
+    rm in out
+done
+-- run bash go.sh
+-- out
+pinned:  1 shard  4 weir-files 
+on every CPU
+pinned_c:  1 shard  4 weir-files 
+on every CPU
+refused: 500 written, 1 GiB mapped
+refused_c: 500 written, 1 GiB mapped

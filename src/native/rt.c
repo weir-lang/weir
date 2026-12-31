@@ -18,6 +18,9 @@
 #include <malloc.h>
 #include <stdio_ext.h>
 #include <sys/auxv.h>
+#include <sys/prctl.h>
+#include <link.h>
+#include <sys/syscall.h>
 #include <sys/eventfd.h>
 #endif
 #if defined(__x86_64__) || defined(__i386__)
@@ -278,11 +281,13 @@ __attribute__((noreturn)) void weir_rt_halt_by(const char *s, size_t n);
 __attribute__((noreturn)) void weir_rt_inconclusive(const char *s, size_t n);
 uint8_t weir_rt_coin_next(void);
 void weir_rt_guard_thread(void *alt, void *lo);
+void weir_rt_guard_move(uintptr_t lo, uintptr_t hi, uintptr_t was[2]);
 void weir_rt_tell_refused(int32_t e, int64_t started, int64_t asked);
 #define out_flush_locked weir_rt_out_flush
 #define out_flush weir_rt_out_flush_waiting
 #define coin_answer weir_rt_coin_next
 #define stack_guard_arm weir_rt_guard_thread
+#define stack_guard_move weir_rt_guard_move
 #define exit_inconclusive(s) weir_rt_inconclusive(s, strlen(s))
 __attribute__((noreturn)) void rt_halt(const char *s) { weir_rt_halt_by(s, strlen(s)); }
 #else
@@ -508,6 +513,8 @@ RT_SHARED int par_threads = 1;
 RT_SHARED _Thread_local int par_mode = 0;
 // This thread was started for a branch: it reaches shared-driven frames through `weir_rt_comm`.
 static _Thread_local int par_spawned = 0;
+// On the simulator's machine, the CPUs this thread is not to run on, a bit for each.
+static _Thread_local uint8_t sim_kept_off = 0;
 // Threads inside threaded `par`s (branch 0 included) and the ones blocked in `block_on`.
 static int64_t live_threads = 0;
 // The branches that have not begun, as the system refused them a thread (`par_go_without`). Added to
@@ -8496,6 +8503,16 @@ static void stack_guard_arm(void *alt, void *lo) {
 #endif
 }
 
+// The guard is that of the stack this thread goes on to; `was` is that of the one it was on, none yet
+// for the main thread's until it faults.
+static void stack_guard_move(uintptr_t lo, uintptr_t hi, uintptr_t was[2]) {
+    uintptr_t old[2] = {guard_lo, guard_hi};
+    guard_lo = lo;
+    guard_hi = hi;
+    was[0] = old[0];
+    was[1] = old[1];
+}
+
 // Linux defers the main thread's guard discovery until the first fault.
 static void stack_guard_init(void) {
     if (!STACK_GUARD) return;
@@ -8518,75 +8535,187 @@ static void stack_guard_init(void) {
 
 #endif
 
-// A thread of a `par`, kept past its stack's top.
+// A thread of a `par`, kept past its stack and its alternate one.
 typedef struct WeirThread {
     pthread_t id;
     void (*run)(void *);
     void *with;
     void *lo; // its stack's lowest address
+    size_t size;
 } WeirThread;
 
-// Deep step chains: a resumed task runs on the branch's own stack.
-#define THREAD_STACK ((size_t)8 << 20)
+// The stack of a thread started from here on (`Threads.stack_size`); 0: `STACK_BYTES`.
+static uint64_t stack_asked = 0;
+
+// The size of the stack this thread runs on, 0 until it is asked for on the first one.
+static _Thread_local size_t stack_has = 0;
+
+// Deep step chains: a resumed task runs on the branch's own stack. No stack is less than
+// `STACK_LEAST`: what the runtime and std call runs there too.
+enum { STACK_BYTES = 8 << 20, STACK_LEAST = 256 << 10 };
+
+// The bytes a program asked for, of whole pages. Half of all addresses is more than a process can map,
+// and refuses every thread.
+static size_t stack_bytes(void) {
+    const uint64_t page = (uint64_t)getpagesize();
+    uint64_t asked = __atomic_load_n(&stack_asked, __ATOMIC_RELAXED);
+    if (!asked) return STACK_BYTES;
+    if (asked < STACK_LEAST) asked = STACK_LEAST;
+    if (asked > PTRDIFF_MAX / 2) asked = PTRDIFF_MAX / 2;
+    return (size_t)((asked + page - 1) / page * page);
+}
+
+#if !defined(__APPLE__)
+static int tls_of(struct dl_phdr_info *o, size_t size, void *sum) {
+    (void)size;
+    for (int i = 0; i < o->dlpi_phnum; i++) {
+        if (o->dlpi_phdr[i].p_type == PT_TLS) *(size_t *)sum += o->dlpi_phdr[i].p_memsz + o->dlpi_phdr[i].p_align;
+    }
+    return 0;
+}
+
+// What glibc takes of a stack it is given: its own record of the thread and every library's
+// thread-local variables, counted once, and 16 KiB for what it keeps free for more of them.
+static size_t stack_extra(void) {
+    static size_t known = 0; // atomic
+    size_t n = __atomic_load_n(&known, __ATOMIC_RELAXED);
+    if (n) return n;
+    dl_iterate_phdr(tls_of, &n);
+    size_t page = (size_t)getpagesize();
+    n = (n + (16 << 10) + page - 1) / page * page;
+    __atomic_store_n(&known, n, __ATOMIC_RELAXED);
+    return n;
+}
+#endif
 
 static void *thread_main(void *arg) {
     WeirThread *t = (WeirThread *)arg;
-    // The alternate stack sits at this stack's top, which an overflow at its other end leaves whole.
-    char alt[ALT_STACK_BYTES];
-    stack_guard_arm(alt, t->lo);
+    // The alternate stack lies past this one, which nothing of the thread's own reaches.
+    stack_guard_arm((char *)t - ALT_STACK_BYTES, t->lo);
+    stack_has = t->size;
     t->run(t->with);
     return NULL;
 }
 
 #if defined(__APPLE__)
-static WeirThread *thread_room(void) { return (WeirThread *)calloc(1, sizeof(WeirThread)); }
-static void thread_give_back(WeirThread *t) { free(t); }
+// The system maps the stack; the block is the alternate one's and the record's.
+static WeirThread *thread_room(size_t size) {
+    char *at = (char *)malloc(ALT_STACK_BYTES + sizeof(WeirThread));
+    if (!at) return NULL;
+    WeirThread *t = (WeirThread *)(at + ALT_STACK_BYTES);
+    t->lo = NULL;
+    t->size = size;
+    return t;
+}
+static void thread_give_back(WeirThread *t) { free((char *)t - ALT_STACK_BYTES); }
 #else
-// Each stack is mapped here, a page below it that no access is allowed to and one above it for its
-// `WeirThread`: glibc (2.44) keeps the stack of a thread the kernel refused for good, and a program
-// goes on after one. Mappings of threads that are over are kept: to start one takes the kernel less.
+// Each stack is mapped here, a page below it that no access is allowed to, and above it the alternate
+// one and a page for its `WeirThread`: glibc (2.44) keeps the stack of a thread the kernel refused for
+// good, and a program goes on after one. Mappings of threads that are over are kept, those of at most
+// the size nobody asked: to start one takes the kernel less, and larger ones would hold too much.
 static WeirThread *thread_spares[8]; // atomic
+static int thread_is_kept(size_t size) { return size <= STACK_BYTES + (1 << 20); }
 
-static WeirThread *thread_room(void) {
-    for (int i = 0; i < 8; i++) {
+static size_t thread_whole(size_t size) { return size + ALT_STACK_BYTES + 2 * (size_t)getpagesize(); }
+
+static void thread_unmap(WeirThread *t) {
+    munmap((char *)t->lo - getpagesize(), thread_whole(t->size));
+}
+
+static WeirThread *thread_room(size_t size) {
+    for (int i = 0; i < 8 && thread_is_kept(size); i++) {
+        if (!__atomic_load_n(&thread_spares[i], __ATOMIC_RELAXED)) continue;
         WeirThread *t = __atomic_exchange_n(&thread_spares[i], NULL, __ATOMIC_ACQUIRE);
-        if (t) return t;
+        if (!t) continue;
+        if (t->size == size) return t;
+        thread_unmap(t); // of a size asked for before
     }
     size_t page = (size_t)getpagesize();
-    char *at = (char *)mmap(NULL, THREAD_STACK + 2 * page, PROT_READ | PROT_WRITE,
+    char *at = (char *)mmap(NULL, thread_whole(size), PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (at == (char *)MAP_FAILED) return NULL;
     if (mprotect(at, page, PROT_NONE) != 0) {
-        munmap(at, THREAD_STACK + 2 * page);
+        munmap(at, thread_whole(size));
         return NULL;
     }
-    WeirThread *t = (WeirThread *)(at + page + THREAD_STACK);
+    WeirThread *t = (WeirThread *)(at + page + size + ALT_STACK_BYTES);
     t->lo = at + page;
+    t->size = size;
     return t;
 }
 
 static void thread_give_back(WeirThread *t) {
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 8 && thread_is_kept(t->size); i++) {
         WeirThread *none = NULL;
         if (__atomic_compare_exchange_n(&thread_spares[i], &none, t, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
     }
-    size_t page = (size_t)getpagesize();
-    munmap((char *)t->lo - page, THREAD_STACK + 2 * page);
+    thread_unmap(t);
+}
+#endif
+
+// The size a thread's mapping has for its stack.
+static size_t thread_size(void) {
+#if defined(__APPLE__)
+    return stack_bytes();
+#else
+    return stack_bytes() + (__atomic_load_n(&stack_asked, __ATOMIC_RELAXED) ? stack_extra() : 0);
+#endif
+}
+
+#if !defined(__APPLE__) && (defined(__x86_64__) || defined(__aarch64__))
+// Calls `run(with)` on the stack that ends at `top`.
+__attribute__((naked, noinline)) static void stack_call(void *top, void (*run)(void *), void *with) {
+#if defined(__x86_64__)
+    __asm__("push %rbp\n\tmov %rsp, %rbp\n\tmov %rdi, %rsp\n\tmov %rdx, %rdi\n\tcall *%rsi\n\t"
+            "mov %rbp, %rsp\n\tpop %rbp\n\tret");
+#else
+    __asm__("stp x29, x30, [sp, #-16]!\n\tmov x29, sp\n\tmov sp, x0\n\tmov x0, x2\n\tblr x1\n\t"
+            "mov sp, x29\n\tldp x29, x30, [sp], #16\n\tret");
+#endif
+}
+
+// Where the program asked for a larger stack than this thread has, calls `run(with)` on one of that
+// size, on this thread: 1. 0, and no call, where it has as much or the system has no room.
+static int stack_grown(void (*run)(void *), void *with) {
+    if (!__atomic_load_n(&stack_asked, __ATOMIC_RELAXED)) return 0;
+    if (!stack_has) {
+        struct rlimit rl;
+        int limited = getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY;
+        stack_has = limited ? (size_t)rl.rlim_cur : SIZE_MAX;
+    }
+    size_t had = stack_has;
+    if (stack_bytes() <= had) return 0;
+    WeirThread *t = thread_room(thread_size());
+    if (!t) return 0;
+    uintptr_t guard[2];
+    stack_guard_move((uintptr_t)t->lo - (uintptr_t)getpagesize(), (uintptr_t)t->lo, guard);
+    stack_has = t->size;
+    stack_call((char *)t->lo + t->size, run, with);
+    stack_has = had;
+    stack_guard_move(guard[0], guard[1], guard);
+    thread_give_back(t);
+    return 1;
+}
+#else
+static int stack_grown(void (*run)(void *), void *with) {
+    (void)run;
+    (void)with;
+    return 0;
 }
 #endif
 
 // Starts a thread that runs `run(with)`: 0, or the errno for which there is none to have.
 static int thread_start(WeirThread **to, void (*run)(void *), void *with) {
-    WeirThread *t = thread_room();
+    WeirThread *t = thread_room(thread_size());
     if (!t) return ENOMEM;
     t->run = run;
     t->with = with;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
 #if defined(__APPLE__)
-    int e = pthread_attr_setstacksize(&attr, THREAD_STACK);
+    int e = pthread_attr_setstacksize(&attr, t->size);
 #else
-    int e = pthread_attr_setstack(&attr, t->lo, THREAD_STACK);
+    int e = pthread_attr_setstack(&attr, t->lo, t->size);
 #endif
     if (e == 0) e = pthread_create(&t->id, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
@@ -8639,6 +8768,7 @@ typedef struct WeirBranch {
     void *unw;
     int64_t *done;
     WeirSerial *serial; // its thread's run-token record under `--sequential-par`, else null
+    uint8_t kept_off;   // `sim_kept_off` of the thread that starts it
 } WeirBranch;
 
 // One branch to completion on this thread: a step never suspends, as `slot_next` blocks.
@@ -8673,6 +8803,7 @@ static void branch_thread(void *arg) {
     cur_thread = b->id;
     par_mode = 1;
     par_spawned = 1;
+    sim_kept_off = b->kept_off;
     run_branch(b);
     while (comms) {
         WeirComm *c = comms;
@@ -8799,6 +8930,117 @@ static void par_go_without(int e, const WeirBranch *bs, int64_t from, int64_t n)
     if (first) weir_rt_tell_refused(e, from - 1, n - 1);
 }
 
+void weir_rt_stack_size(uint64_t bytes) { __atomic_store_n(&stack_asked, bytes, __ATOMIC_RELAXED); }
+
+#if defined(__APPLE__)
+int64_t weir_rt_cpu_quota(void) { return 0; }
+#else
+// What a group's `cpu.max` (`200000 100000`, of each second so many parts; or `max …`) allows, in whole
+// CPUs and at least 1; 0 where it allows any.
+static int64_t group_quota(const char *path) {
+    char text[64];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    text[n] = '\0';
+    long long quota, period;
+    if (sscanf(text, "%lld %lld", &quota, &period) != 2 || quota <= 0 || period <= 0) return 0;
+    return quota < period ? 1 : quota / period;
+}
+
+// The root's `Threads.cpu_quota()`: how many CPUs' time the process's control group (version 2) and
+// those above it allow, 0 for any.
+int64_t weir_rt_cpu_quota(void) {
+    if (!dev_real) return 0;
+    char line[4096], path[sizeof line + 32];
+    FILE *f = fopen("/proc/self/cgroup", "re");
+    if (!f) return 0;
+    const char *group = NULL;
+    while (!group && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\n")] = '\0';
+        if (strncmp(line, "0::/", 4) == 0) group = line + 3;
+    }
+    fclose(f);
+    if (!group) return 0;
+    int64_t least = 0;
+    size_t len = strlen(group);
+    for (;;) {
+        while (len && group[len - 1] == '/') len--;
+        snprintf(path, sizeof path, "/sys/fs/cgroup%.*s/cpu.max", (int)len, group);
+        int64_t q = group_quota(path);
+        if (q && (!least || q < least)) least = q;
+        if (!len) return least;
+        while (len && group[len - 1] != '/') len--;
+    }
+}
+#endif
+
+int64_t weir_rt_threads_refused(void) { return __atomic_load_n(&threads_refused, __ATOMIC_RELAXED); }
+
+// Every CPU of the simulator's machine, the interpreter's `sched::CPUS`.
+#define SIM_CPUS 3
+
+// The root's `Threads.name_errno(b)`: the calling thread's name, at most 15 bytes with no NUL, as
+// Linux keeps one. 0, or an errno.
+static int thread_named(const uint8_t *b, uint64_t n) {
+    char name[16] = {0};
+    if (n >= sizeof name || (n && memchr(b, 0, (size_t)n))) return EINVAL;
+    if (n) memcpy(name, b, (size_t)n);
+    if (!dev_real) return 0;
+#if defined(__APPLE__)
+    return pthread_setname_np(name);
+#else
+    return prctl(PR_SET_NAME, name, 0, 0, 0) == 0 ? 0 : errno;
+#endif
+}
+
+// `Threads.pin_errno(b)`: the calling thread runs only on the CPUs of the mask `b`. 0, or an errno.
+static int thread_pinned(const uint8_t *b, uint64_t n) {
+    if (!dev_real) {
+        uint8_t on = n ? b[0] & SIM_CPUS : 0;
+        if (on) sim_kept_off = SIM_CPUS & ~on;
+        return on ? 0 : EINVAL;
+    }
+#if defined(__APPLE__)
+    return ENOTSUP; // no thread is kept on a CPU there
+#else
+    weir_dev_keep_cpus();
+    return syscall(SYS_sched_setaffinity, 0, (size_t)n, b) == 0 ? 0 : errno;
+#endif
+}
+
+// `Threads.cpus_errno(b)`: the mask of the CPUs the calling thread may run on into `b`. How many
+// bytes that takes, or an errno below 0.
+static int64_t thread_cpus(uint8_t *b, uint64_t n) {
+    if (!dev_real) {
+        if (n < 8 || n % 8) return -EINVAL;
+        memset(b, 0, 8);
+        b[0] = SIM_CPUS & ~sim_kept_off;
+        return 8;
+    }
+#if defined(__APPLE__)
+    int64_t cpus = sysconf(_SC_NPROCESSORS_ONLN), k = (cpus + 63) / 64 * 8;
+    if (n < (uint64_t)k || n % 8) return -EINVAL;
+    memset(b, 0, (size_t)k);
+    for (int64_t i = 0; i < cpus; i++) b[i / 8] |= (uint8_t)(1 << i % 8);
+    return k;
+#else
+    long k = syscall(SYS_sched_getaffinity, 0, (size_t)n, b);
+    return k < 0 ? -errno : k;
+#endif
+}
+
+// The root's `Threads` ops that answer an errno (core.md W-Root clause 10): `what` 0 `name_errno`, 1
+// `pin_errno`, 2 `cpus_errno`.
+void weir_rt_thread_op(int8_t what, uint8_t *b, int64_t n, WeirResult *out) {
+    int64_t r = what == 0   ? -(int64_t)thread_named(b, (uint64_t)n)
+                : what == 1 ? -(int64_t)thread_pinned(b, (uint64_t)n)
+                            : thread_cpus(b, (uint64_t)n);
+    *out = r < 0 ? result_err(-r) : (WeirResult){0, r};
+}
+
 // Threaded `par`: branches 1..n-1 on OS threads, branch 0 on the caller, then those the system
 // refused a thread, in order (core.md R-Par clause 12), then a join; the lowest-index unwind is
 // returned. Branch `b`'s frame is `stride` bytes past `b - 1`'s at
@@ -8823,7 +9065,7 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     }
     for (int64_t b = 0; b < n; b++) {
         bs[b] = (WeirBranch){branch, env, frames ? frames + b * stride : NULL, b,
-                             b > 0 ? fresh_id() : cur_thread, NULL, &done, NULL};
+                             b > 0 ? fresh_id() : cur_thread, NULL, &done, NULL, sim_kept_off};
         if (serial && b > 0) {
             serial_link(&serial[b]);
             serial[b].asks = asks;
@@ -8940,8 +9182,8 @@ enum { PAR_THREADS = 1, PAR_ASKS = 2 };
 // finish, a round in which every live branch waits and no table changed a deadlock. The frames
 // are `frame_align`-aligned, their layout's alignment (`frame.rs`): the stride a multiple of it,
 // the block from `posix_memalign` past `MALLOC_ALIGN`. Returns the first branch unwind, else null.
-void *weir_rt_par(int64_t n, WeirBranchFn branch, void *env, int64_t frame_size,
-                  int64_t frame_align, uint8_t how) {
+static void *par_run(int64_t n, WeirBranchFn branch, void *env, int64_t frame_size,
+                     int64_t frame_align, uint8_t how) {
     if (n > WEIR_DEV_MAX_WORKERS) exit_inconclusive("threads limit exhausted");
     if (n <= 0) return NULL;
     int64_t al = frame_align > 0 ? frame_align : 1;
@@ -8960,6 +9202,28 @@ void *weir_rt_par(int64_t n, WeirBranchFn branch, void *env, int64_t frame_size,
                                 : par_sequential(n, branch, env, frames, stride);
     free(frames);
     return u;
+}
+
+typedef struct WeirPar {
+    int64_t n;
+    WeirBranchFn branch;
+    void *env;
+    int64_t frame_size, frame_align;
+    uint8_t how;
+    void *unw;
+} WeirPar;
+
+static void par_grown(void *with) {
+    WeirPar *p = (WeirPar *)with;
+    p->unw = par_run(p->n, p->branch, p->env, p->frame_size, p->frame_align, p->how);
+}
+
+// The branches the caller runs have the stack the program asked for, as those on other threads do.
+void *weir_rt_par(int64_t n, WeirBranchFn branch, void *env, int64_t frame_size,
+                  int64_t frame_align, uint8_t how) {
+    WeirPar p = {n, branch, env, frame_size, frame_align, how, NULL};
+    if (stack_grown(par_grown, &p)) return p.unw;
+    return par_run(n, branch, env, frame_size, frame_align, how);
 }
 #endif
 

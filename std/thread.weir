@@ -1,0 +1,137 @@
+//! The thread that code runs on: its name, the CPUs it may run on, and through `Threads` the stack of
+//! an executor's workers (`stack_size`) and how many threads the system refused (`threads_refused`).
+//!
+//! A program starts threads through an executor ([`std::task::Pool`], [`std::net::Evented`],
+//! [`std::net::Blocking`]) or a `par` of its own, and each starts with the name and the CPUs of the
+//! thread that starts it. So a program names all the workers of an executor, or keeps them on some
+//! CPUs, by asking that of its own thread before it installs the executor:
+//!
+//! ```weir
+//! use std::task::{Pool};
+//! use std::thread::{pin, set_name};
+//!
+//! fn main() with Alloc, Panic, Reactor, Sys, Threads {
+//!     set_name(b"indexer").expect("a name of at most 15 bytes");
+//!     pin(&[0, 1]).expect("one of the two CPUs");
+//!     stack_size(64 << 20);
+//!     with Pool(slots(), 2, atomic(false)) { spawn(|| event("indexed")) }
+//! }
+//!
+//! //> outcome: value ()
+//! //> trace: indexed
+//! ```
+//!
+//! A server that gives each CPU a thread and a queue of its own runs one `Evented` of one worker in
+//! each branch of a `par`, which pins itself first. An executor and all its tasks stay on their
+//! thread, since there is no other worker to steal them. One listener, bound under an `Evented`
+//! outside, serves them all: whichever thread is free first takes the next connection.
+//!
+//! ```weir
+//! use std::net::{Addr, Evented, Listener, Net, Socket};
+//! use std::thread::{cpus, pin};
+//!
+//! effect Shards {
+//!     // Calls `f` once for each CPU there is, on a thread of its own that runs on that CPU alone.
+//!     fn each(f: fn(usize) portable);
+//! }
+//!
+//! handler PerCpu(cpus: &[usize]): shared cross for Shards with th: Threads {
+//!     fn each(f) {
+//!         par[th] i in 0..self.cpus.len() {
+//!             if let Some(&cpu) = self.cpus.get(i) {
+//!                 let _ = pin(&[cpu]);
+//!                 f(cpu)
+//!             }
+//!         }
+//!     }
+//! }
+//!
+//! // A server would accept in a loop, and hand each connection to a task.
+//! fn serve(l: &Listener) with Net {
+//!     let Ok(s) = l.accept() else { return };
+//!     let _ = s.send_all(b"hello");
+//! }
+//!
+//! fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
+//!     let greeted = atomic(0);
+//!     let all = cpus();
+//!     with Evented(slots(), 0, atomic(false));
+//!     let l = Listener::bind(Addr::loopback(0), 128).expect("a port");
+//!     let to = l.local_addr().expect("its address");
+//!     with PerCpu(&all) {
+//!         each(|_cpu| {
+//!             with Evented(slots(), 1, atomic(false)) {
+//!                 spawn(|| serve(&l));
+//!                 let b = [0u8; 5];
+//!                 if let Ok(s) = Socket::connect(to) && s.recv_exact(&mut b).is_ok() {
+//!                     let _ = greeted.fetch_add(1, SeqCst);
+//!                 }
+//!             }
+//!         })
+//!     };
+//!     greeted.load(SeqCst)
+//! }
+//!
+//! //> outcome: value 2
+//! //> trace:
+//! ```
+//!
+//! What a thread is asked for it keeps: the first branch of a `par` runs on the calling thread, which
+//! is still pinned after it. A task that pins pins its worker: the tasks that run there after it, and
+//! `main` where the worker was its thread, stay on those CPUs too. The simulated machine, and that of `weir run`, has CPUs 0 and 1.
+use buf::{Buf};
+use error::{ErrorKind, kinded};
+
+// Room for the mask of as many CPUs as Linux can be built for.
+const MASK: usize = 1024;
+
+/// Names the calling thread, for the tools that list threads (`ps -T`, `top -H`, a debugger) and for
+/// each thread it starts later. `InvalidInput` for a name of more than 15 bytes, which is all the
+/// system keeps, or with a NUL. The first thread's name is what `ps` and `pkill` know the process by.
+pub fn set_name(name: &[u8]) -> Result<Unit, ErrorKind> with Threads {
+    kinded(name_errno(name))
+}
+
+/// Has the calling thread, and each it starts later, run only on `cpus`, by their numbers
+/// ([`cpus()`]). A number the machine has no CPU for, or that a container's `cpuset` keeps from the
+/// process, is passed over; `InvalidInput` where that leaves none. What `taskset` said does not hold:
+/// a program that is to stay within it pins to some of [`cpus()`]. The threads that the runtime starts
+/// for its own work, as file operations, keep the CPUs the process started with.
+pub fn pin(cpus: &[usize]) -> Result<Unit, ErrorKind> with Threads {
+    let mask = [0u8; MASK];
+    for &c in cpus {
+        let (i, bit) = (c / 8, c % 8);
+        if i < mask.len() && bit < 8 { mask[i] |= 1u8 << bit }
+    };
+    kinded(pin_errno(&mask))
+}
+
+/// The CPUs the calling thread may run on, by their numbers, the least first: those the process was
+/// given (`taskset`, a container's `cpuset`), or what [`pin`] left of them. Empty where the system
+/// does not say.
+pub fn cpus<r>() -> Buf<usize> in r with Threads, Alloc in r {
+    let mask = [0u8; MASK];
+    let _ = cpus_errno(&mut mask);
+    let out: Buf<usize> in r = Buf::new();
+    for &b in &mask, i in 0.. {
+        for _ in 0..b.count_ones() {
+            out.push(i *% 8 +% b.trailing_zeros().wrap::<usize>());
+            b &= b -% 1
+        }
+    }
+    out
+}
+
+/// How many workers a program gives its executor, a server's or one that computes: the CPUs the
+/// calling thread may run on ([`cpus()`]), or fewer where the process's control group allows it the
+/// time of fewer (`cpu.max`; a container's CPU limit), at least 1. Rust's `available_parallelism` is
+/// the same, but for control groups of version 1, which this does not read.
+pub fn cpu_count() -> usize with Threads {
+    let mask = [0u8; MASK];
+    let _ = cpus_errno(&mut mask);
+    let n = 0usize;
+    for b in &mask { n +%= b.count_ones().wrap::<usize>() };
+    let quota = cpu_quota();
+    if quota != 0 && quota < n { n = quota };
+    if n == 0 { 1 } else { n }
+}

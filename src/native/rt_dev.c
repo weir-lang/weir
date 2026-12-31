@@ -2429,8 +2429,38 @@ static int g_pool_threads;        /* threads started, written under g_pool_lock 
 /* 1 once a worker kept an io_uring, whose async workers may share the descriptor table (atomic). */
 static int g_ring_made;
 
+#if defined(__APPLE__)
+void weir_dev_keep_cpus(void) {}
+static void pool_settle(void) { pthread_setname_np("weir-files"); }
+#else
+/* The CPUs the process started with, kept before a thread is first pinned, when each still has them:
+ * 0 not kept, 1 being kept, 2 kept, 3 unknown (atomic). */
+static uint8_t g_cpus[1024];
+static long g_cpus_len;
+static int g_cpus_kept;
+
+void weir_dev_keep_cpus(void) {
+  int was = 0;
+  if (__atomic_compare_exchange_n(&g_cpus_kept, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+    g_cpus_len = syscall(SYS_sched_getaffinity, 0, sizeof g_cpus, g_cpus);
+    __atomic_store_n(&g_cpus_kept, g_cpus_len > 0 ? 2 : 3, __ATOMIC_RELEASE);
+  }
+  while (__atomic_load_n(&g_cpus_kept, __ATOMIC_ACQUIRE) == 1) sched_yield();
+}
+
+/* A pool thread works for every thread of the program, so it has neither the name nor the CPUs of the
+ * one whose op started it. */
+static void pool_settle(void) {
+  prctl(PR_SET_NAME, "weir-files", 0, 0, 0);
+  if (__atomic_load_n(&g_cpus_kept, __ATOMIC_ACQUIRE) == 2) {
+    syscall(SYS_sched_setaffinity, 0, (size_t)g_cpus_len, g_cpus);
+  }
+}
+#endif
+
 static void *pool_main(void *arg) {
   (void)arg;
+  pool_settle();
   for (;;) {
     pthread_mutex_lock(&g_pool_lock);
     while (!g_jobs) pthread_cond_wait(&g_pool_cond, &g_pool_lock);
@@ -2457,29 +2487,52 @@ static void *pool_main(void *arg) {
   return NULL;
 }
 
-/* Starts the pool's threads, under g_pool_lock; 0 once one runs, else pthread_create's errno. A
- * pool thread takes no signal: they go to the program's threads. */
+/* Starts one of the pool's threads: 0, or an errno. */
+#if defined(__APPLE__)
+static int pool_thread(pthread_attr_t *at) {
+  pthread_t t;
+  return pthread_create(&t, at, pool_main, NULL);
+}
+#else
+/* On a stack mapped here, a page below it that no access is allowed to: glibc (2.44) keeps the one it
+ * maps for a thread the kernel refuses for good, and every op asks again. */
+#define POOL_STACK ((size_t)8 << 20)
+
+static int pool_thread(pthread_attr_t *at) {
+  size_t page = (size_t)getpagesize();
+  char *lo = mmap(NULL, POOL_STACK + page, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+  if (lo == (char *)MAP_FAILED) return ENOMEM;
+  pthread_t t;
+  int err = mprotect(lo, page, PROT_NONE) == 0 ? 0 : errno;
+  if (!err) err = pthread_attr_setstack(at, lo + page, POOL_STACK);
+  if (!err) err = pthread_create(&t, at, pool_main, NULL);
+  if (err) munmap(lo, POOL_STACK + page);
+  return err;
+}
+#endif
+
+/* Starts the pool's threads, under g_pool_lock: whether one runs. A pool thread takes no signal: they
+ * go to the program's threads. */
 static int pool_start(void) {
-  int err = 0;
   sigset_t all, old;
   sigfillset(&all);
   pthread_sigmask(SIG_SETMASK, &all, &old);
   while (g_pool_threads < POOL_THREADS) {
-    pthread_t t;
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    err = pthread_create(&t, &at, pool_main, NULL);
+    int err = pool_thread(&at);
     pthread_attr_destroy(&at);
     if (err) break;
     __atomic_store_n(&g_pool_threads, g_pool_threads + 1, __ATOMIC_RELEASE);
   }
   pthread_sigmask(SIG_SETMASK, &old, NULL);
-  return g_pool_threads > 0 ? 0 : err;
+  return g_pool_threads > 0;
 }
 
-/* Hands `op` under `key` to the pool, its paths copied; a pool that cannot start a thread fails
- * the op with the errno. */
+/* Hands `op` under `key` to the pool, its paths copied; where the system has no thread for the pool,
+ * runs it here. */
 static void pool_post(Worker *w, int worker, uint64_t key, const WeirDevOp *op) {
   int paths = weir_dev_paths(op->op);
   size_t n1 = paths & 1 ? (size_t)op->len + 1 : 0;
@@ -2497,17 +2550,19 @@ static void pool_post(Worker *w, int worker, uint64_t key, const WeirDevOp *op) 
     j->op.buf2 = j->paths + n1;
   }
   pthread_mutex_lock(&g_pool_lock);
-  int err = g_pool_threads ? 0 : pool_start();
-  if (!err) {
+  int staffed = g_pool_threads > 0 || pool_start();
+  if (staffed) {
     if (g_jobs_tail) g_jobs_tail->next = j;
     else g_jobs = j;
     g_jobs_tail = j;
     pthread_cond_signal(&g_pool_cond);
   }
   pthread_mutex_unlock(&g_pool_lock);
-  if (err) {
+  if (!staffed) {
+    int64_t val = 0;
+    int ok = weir_dev_fs_run(&j->op, &val) == 1;
+    cq_push(w, key, ok, val);
     free(j);
-    cq_push(w, key, 0, err);
   }
 }
 

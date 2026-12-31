@@ -443,7 +443,7 @@ fn with_slash(p: PathBuf, slash: bool) -> PathBuf {
 
 impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The bytes of a `&Slice u8` path operand, which the device reads at once.
-    fn path_arg(&mut self, v: &Value<'p>) -> R<Vec<u8>> {
+    pub(super) fn path_arg(&mut self, v: &Value<'p>) -> R<Vec<u8>> {
         let (_, src, off, len) = self.span_arg(v)?;
         self.read_span(src, off, len)
     }

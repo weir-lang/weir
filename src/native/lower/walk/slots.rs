@@ -196,13 +196,7 @@ impl<'p> FnBuilder<'_, '_, 'p> {
         self.assign(Place::local(size, MirTy::Int), size_rv);
         self.assign(Place::local(align, MirTy::Int), align_rv);
         let branch = self.temp_local(MirTy::Ptr, Rvalue::Use(Operand::FnAddr(wrapper)));
-        let blocker = match &self.clause_self {
-            Some((_, frame, _, _)) => {
-                let base = &self.cx.hframes[frame].base;
-                self.cx.shared_frames.get(base).cloned().flatten()
-            }
-            None => Some("its handler".to_string()),
-        };
+        let blocker = (self.clause_self.is_none()).then(|| "its handler".to_string());
         let threadable = blocker.is_none();
         let asks = body.begins_at_next();
         self.cx.pars.push(ParVerdict { span, blocker });

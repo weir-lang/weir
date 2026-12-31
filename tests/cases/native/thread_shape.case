@@ -1,0 +1,140 @@
+# What `std::thread` and `Threads` ask of the system is so there: the names and CPUs of an executor's
+# threads, those of a thread for each CPU, and a stack deeper than the 8 MiB a thread has.
+-- file crew.weir
+use std::buf::{Buf};
+use std::net::{Evented};
+use std::string::{print};
+use std::test::{assert_eq};
+use std::thread::{cpus, pin, set_name};
+use std::time::{Duration, sleep};
+
+// Names itself and keeps to the last CPU it may run on, then waits for a line in a task of three
+// workers, two of which it starts.
+fn main() with Alloc, Panic, Reactor, Stdin, Stdout, Sys, Threads {
+    assert_eq(set_name(b"sixteen-bytes-it"), Err(InvalidInput));
+    assert_eq(set_name(b"a\0b"), Err(InvalidInput));
+    assert_eq(pin(&[]), Err(InvalidInput));
+    let all = cpus();
+    let last = all[all.len() - 1];
+    assert_eq(set_name(b"crew"), Ok(()));
+    // One there is, and one no machine has.
+    assert_eq(pin(&[last, 4_000_000_000]), Ok(()));
+    assert_eq(cpus(), Buf::from_slice(&[last]));
+    with Evented(slots(), 3, atomic(false)) {
+        spawn(|| {
+            sleep(Duration::from_millis(1));
+            print(f"{last}\n");
+            let line = [0u8; 8];
+            let _ = Stdin.read(&mut line);
+        })
+    }
+}
+-- file cores.weir
+use std::net::{Evented};
+use std::string::{println};
+use std::thread::{cpu_count, cpus, pin};
+use std::time::{Duration, sleep};
+
+effect Shards {
+    fn each(f: fn(usize) portable);
+}
+
+handler PerCpu(cpus: &[usize]): shared cross for Shards with th: Threads {
+    fn each(f) {
+        par[th] i in 0..self.cpus.len() {
+            if let Some(&cpu) = self.cpus.get(i) && pin(&[cpu]).is_ok() { f(cpu) }
+        }
+    }
+}
+
+// Whether each CPU has a thread of its own, before its server ran and after.
+fn main() with Alloc, Reactor, Stdout, Sys, Threads {
+    let kept = atomic(0usize);
+    let all = cpus();
+    with PerCpu(&all) {
+        each(|cpu| {
+            let alone = cpu_count() == 1;
+            with Evented(slots(), 1, atomic(false)) { sleep(Duration::from_millis(1)) };
+            if alone && cpus().as_slice().first().copied() == Some(cpu) {
+                let _ = kept.fetch_add(1, SeqCst);
+            }
+        })
+    };
+    println(f"{kept.load(SeqCst) == all.len()} {threads_refused()}")
+}
+-- file deep.weir
+use std::env::{args_len};
+use std::string::{println};
+
+effect Dig {
+    fn dig(calls: usize) -> usize;
+}
+
+// `n` calls deep, each with a frame of a megabyte that it uses.
+fn down(n: usize, up: &mut [u8]) -> usize {
+    let mine = [0u8; 1048576];
+    if let Some(b) = up.first_mut() { *b = 1 };
+    if n == 0 { 0 } else { 1 +% down(n -% 1, &mut mine) +% usize::from(mine[1]) }
+}
+
+handler Digger(): shared cross for Dig with th: Threads {
+    fn dig(calls) {
+        let depth = atomic(0usize);
+        par[th] i in 0..2 {
+            let top = [0u8; 16];
+            if i == 1 { depth.store(down(calls, &mut top), SeqCst) }
+        };
+        depth.load(SeqCst)
+    }
+}
+
+// A stack of its own size each time, whatever stack a thread before it left.
+fn main() with Env, Stdout, Threads {
+    with Digger();
+    let large: usize = if args_len() == 0 { 256 << 20 } else { 0 };
+    for bytes in [0, large, 16 << 20, large] {
+        stack_size(bytes);
+        println(f"{dig(if bytes == large { 40 } else { 1 })}")
+    }
+}
+-- file go.sh
+# Ours is a program of Weir too: what is said to those it builds is not for it.
+weir() { env -u WEIR_RT -u WEIR_DEVICE -u WEIR_CPU "$WEIR" "$@"; }
+# The same with C's library, whose threads are others: this names a function that the runtime has not.
+{ cat deep.weir; echo 'extern "C" fn tolower(c: i32) -> i32 with {} link "tolower" { c }'; } |
+    sed 's/with Digger();/with Digger(); let _ = tolower(0);/' >deep_c.weir
+{ cat crew.weir; echo 'extern "C" fn tolower(c: i32) -> i32 with {} link "tolower" { c }'; } |
+    sed 's/let all = cpus();/let all = cpus(); let _ = tolower(0);/' >crew_c.weir
+for p in crew crew_c cores deep deep_c; do weir build -o $p $p.weir || exit 1; done
+for p in crew crew_c; do
+    mkfifo in out
+    ./$p <in >out &
+    exec 3>in 4<out
+    read -r last <&4
+    echo "$p: $(cat /proc/$!/task/*/comm | sort | uniq -c | tr -s ' ')" \
+        "on $(grep -h Cpus_allowed_list /proc/$!/task/*/status | cut -f2 | sort | uniq -c | sed "s/ $last\$/ the last/" | tr -s ' ')"
+    echo go >&3
+    exec 3>&- 4<&-
+    wait $!
+    echo $?
+    rm in out
+done
+./cores
+WEIR_DEVICE=sim ./cores
+for p in deep deep_c; do
+    ./$p | tr '\n' ' '
+    echo $p
+    ./$p x 2>&1 | tail -1
+done
+-- run bash go.sh
+-- out
+crew:  3 crew on  3 the last
+0
+crew_c:  3 crew on  3 the last
+0
+true 0
+true 0
+1 40 1 40 deep
+halt "stack overflow"
+1 40 1 40 deep_c
+halt "stack overflow"
