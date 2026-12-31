@@ -1,4 +1,4 @@
-// The files of a build: names made canonical, and the directories they are looked up in. A program
+// The files of a build, and the directories they are looked up in. A program
 // reaches only what is beneath a directory it was handed, so a name that leads out of the build's own
 // directory (`../src/a.c`, `/usr/include/stdio.h`) is looked up beneath the one that `--outside`
 // named, or is not looked at.
@@ -7,41 +7,15 @@ use std::calendar::{Timestamp};
 use std::error::{ErrorKind};
 use std::fs::{Dir, Fs};
 use std::memfs::{MemFs, root};
+use std::path::{Path};
 use std::test::{assert_eq};
 
 // The time of a file that is not there: before that of any that is.
 pub const MISSING: Int = 0;
 
-// Appends `path` with no `.`, no empty part and each `..` taken together with the name before it. A
-// `..` that climbs above where the path starts stays, but after `/`, whose `..` is itself.
-pub fn put_canonical(out: &mut Buf<u8>, path: &[u8]) with Alloc, Panic {
-    let start = out.len();
-    let rooted = path is [b'/', ..];
-    if rooted { out.push(b'/') };
-    let base = out.len();
-    // No `..` takes back what stands before `floor`.
-    let floor = base;
-    for part in path.split(b'/') {
-        match part {
-            b"" | b"." => (),
-            b".." if floor < out.len() => {
-                let cut = out[floor..].rfind_byte(b'/') ?? 0;
-                out.truncate(floor + cut)
-            },
-            b".." if rooted => (),
-            _ => {
-                if base < out.len() { out.push(b'/') };
-                out.extend_from_slice(part);
-                if part == b".." { floor = out.len() }
-            },
-        }
-    }
-    if out.len() == start { out.push(b'.') }
-}
-
-// Whether `path` is surely what `put_canonical` makes of it; a name that starts with a dot is not
-// looked at further, and answers `false`.
-pub fn is_canonical(path: &[u8]) -> Bool {
+// Whether `path` is surely what `Path::clean` makes of it, which copies nothing; a name that starts
+// with a dot is not looked at further, and answers `false`.
+pub fn is_clean(path: &[u8]) -> Bool {
     let [first, rest @ ..] = path else { return false };
     if *first == b'.' { return false };
     let before = *first;
@@ -84,11 +58,11 @@ impl Tree {
         &self.home.dir
     }
 
-    // Appends `path`, canonical, by its name beneath the build's directory where it is there: a
+    // Appends `path`, clean, by its name beneath the build's directory where it is there: a
     // compiler told of `/home/ada/app/src` writes of `/home/ada/app/src/a.h`.
     pub fn put_local(&self, out: &mut Buf<u8>, path: &[u8]) with Alloc, Panic {
         let start = out.len();
-        put_canonical(out, path);
+        Path::new(path).clean_into(out);
         if !(path is [b'/', ..]) || self.home.name.is_empty() { return };
         let short = match beneath(&out[start..], &self.home.name) {
             Some(rest) => out.len() - start - rest.len(),
@@ -99,13 +73,13 @@ impl Tree {
         out.remove_range_checked(start, start + short)
     }
 
-    // What `f` answers of the canonical `path`, given a directory and the name beneath it:
+    // What `f` answers of the clean `path`, given a directory and the name beneath it:
     // `LeavesDirectory` for a name outside of every directory there is.
     pub fn reach<T: owned>(
         &self,
         path: &[u8],
         f: fn(&Dir, &[u8]) -> Result<T, ErrorKind>,
-    ) -> Result<T, ErrorKind> with Alloc, Panic {
+    ) -> Result<T, ErrorKind> with Alloc {
         if !(path is [b'/', ..] | [b'.', b'.'] | [b'.', b'.', b'/', ..]) {
             return f(&self.home.dir, path)
         };
@@ -118,13 +92,13 @@ impl Tree {
             let long = self.home.name.clone();
             long.push(b'/');
             long.extend_from_slice(path);
-            put_canonical(&mut full, &long)
+            Path::new(&long).clean_into(&mut full)
         };
         f(&outside.dir, beneath(&full, &outside.name) ?? return Err(LeavesDirectory))
     }
 
     // Whether `reach` has a directory for `path`.
-    pub fn holds(&self, path: &[u8]) -> Bool with Alloc, Panic {
+    pub fn holds(&self, path: &[u8]) -> Bool with Alloc {
         self.reach(path, |_, _| Ok(())).is_ok()
     }
 
@@ -145,38 +119,22 @@ impl Tree {
     }
 }
 
-fn canonical(path: &[u8]) -> Buf<u8> with Alloc, Panic {
-    let out: Buf<u8> = Buf::new();
-    put_canonical(&mut out, path);
-    out
-}
-
 #[test]
-fn a_name_is_made_canonical() with Alloc, Panic {
-    const CASES: [(&[u8], &[u8]); 16] = [
-        (b"a/b.c", b"a/b.c"),
-        (b"./a", b"a"),
-        (b"a//b/./c/", b"a/b/c"),
-        (b"a/../b", b"b"),
-        (b"a/b/../../c", b"c"),
-        (b"a/..", b"."),
-        (b"..", b".."),
-        (b"../../a", b"../../a"),
-        (b"../a/../b", b"../b"),
-        (b"a/../../b", b"../b"),
-        (b"/", b"/"),
-        (b"/..", b"/"),
-        (b"/a/../../b", b"/b"),
-        (b".hidden/x", b".hidden/x"),
-        (b"a/...", b"a/..."),
-        (b"", b"."),
-    ];
-    for (from, to) in &CASES {
-        let made = canonical(*from);
-        assert_eq(&made[..], *to);
-        assert_eq(&canonical(&made)[..], *to);
-        if is_canonical(*from) { assert_eq(*from, *to) }
-    }
+fn a_clean_name_is_known_at_a_glance() with Alloc, Panic {
+    for p in [
+        b"a/b.c",
+        b"a//b",
+        b"a/./b",
+        b"a/../b",
+        b"./a",
+        b"../a",
+        b"a/",
+        b"/a",
+        b"/",
+        b"",
+        b"a/.b",
+    ] { if is_clean(p) { assert_eq(Path::new(p).clean().as_bytes(), p) } };
+    assert_eq(is_clean(b"a/b.c") && is_clean(b"/usr/a.h"), true)
 }
 
 #[test]
