@@ -1,0 +1,106 @@
+// `chunks_mut` and `chunks_exact_mut` with its `remainder_mut`, against the shared `chunks`,
+// `chunks_exact` and `remainder` over every length to 9 and every chunk to 10: the same lengths,
+// and each element written once, by the chunk that holds it; and `len` of the shared ones and of
+// `windows`, which is the number of views left at every pull. Then the adapters of `std::lend`,
+// a cursor over each chunk in turn, elements that own storage, and a chunk of 0.
+use std::buf::{Buf};
+use std::iter::{ExactSizeIterator, Iterator};
+use std::lend::{LendSliceMut};
+use std::panic::{catch_panic};
+use std::string::{String, println};
+use std::test::{assert, assert_eq};
+
+// `len()` before each pull is the pulls that follow.
+fn counted<I: Iterator<Item = &[usize]> + ExactSizeIterator>(it: I, views: usize) with
+    Free,
+    I::E,
+    Panic,
+{
+    let it = it;
+    let left = views;
+    loop {
+        assert_eq(it.len(), left);
+        let Some(_) = it.next() else { break };
+        left -= 1
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    for n in 0..10usize {
+        for w in 1..11usize {
+            let whole: Buf<usize> = Buf::new();
+            for i in 0..n { whole.push(i) };
+            let v = whole.clone();
+            for (k, c) in v.chunks_mut(w).enumerate() {
+                assert_eq(c.len(), whole.chunks(w).nth(k).unwrap().len());
+                for x in c { *x += 100 * (k + 1) }
+            };
+            for i in 0..n { assert_eq(v[i], i + 100 * (i / w + 1)) };
+
+            let v = whole.clone();
+            let it = v.chunks_exact_mut(w);
+            let k = 0usize;
+            while let Some(c) = it.next() {
+                assert_eq(c.len(), w);
+                for x in c { *x += 100 * (k + 1) };
+                k += 1
+            };
+            assert(it.next() is None, "ended");
+            let rest = it.remainder_mut();
+            assert_eq(rest.len(), whole.chunks_exact(w).remainder().len());
+            rest.fill(7);
+            assert_eq(k, n / w);
+            for i in 0..n { assert_eq(v[i], if i < n / w * w { i + 100 * (i / w + 1) } else { 7 }) }
+        }
+    };
+
+    let v: Buf<Int> = Buf::from_slice(&[1, 2, 3, 4, 5]);
+    v.chunks_mut(2).take(2).for_each(|c| c.reverse());
+    println(f"{v:?}");
+    let lens: Int = v.chunks_mut(2).map(|c| {
+        c.fill(0);
+        c.len().wrap::<Int>()
+    }).sum();
+    println(f"{lens} {v:?}");
+    for c in v.chunks_mut(4) {
+        let i = 0;
+        for d in c.chunks_mut(3) {
+            i += 1;
+            for x in d.iter_mut() { *x = i }
+        }
+    };
+    println(f"{v:?}");
+    let names = [String::from_str("a"), String::from_str("b"), String::from_str("c")];
+    for c in names.chunks_mut(2) {
+        c.reverse();
+        c[0] = String::from_str("d")
+    };
+    println(f"{names[0]}{names[1]}{names[2]}");
+    assert(catch_panic(|| v.chunks_mut(0).for_each(|c| c.fill(0))).is_err(), "chunks of 0");
+    assert(
+        catch_panic(|| v.chunks_exact_mut(0).for_each(|c| c.fill(0))).is_err(),
+        "exact chunks of 0",
+    )
+}
+
+#[test]
+fn lens() with Alloc, Panic {
+    for n in 0..8usize {
+        let v: Buf<usize> = Buf::new();
+        for i in 0..n { v.push(i) };
+        for w in [1, 2, 3, 7, 8, usize::MAX] {
+            if w > 0 {
+                counted(v.chunks(w), n / w + (if n % w == 0 { 0 } else { 1 }));
+                counted(v.chunks_exact(w), n / w);
+                counted(v.windows(w), if w <= n { n - w + 1 } else { 0 })
+            }
+        }
+    }
+}
+
+//> [2, 1, 4, 3, 5]
+//> 5 [0, 0, 0, 0, 0]
+//> [1, 1, 1, 2, 1]
+//> dad
+//> outcome: value ()
+//> trace:

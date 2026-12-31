@@ -469,12 +469,13 @@ Every argument is the program's, `--` and `--report` included: `./prog ARGS` see
 
 | `WEIR_RT` flag | Effect |
 |---|---|
-| `--report` | print the outcome and trace after the output, as `weir run` does, the root `Stderr` in the trace |
+| `--report` | print the outcome and trace after the output, as `weir run` does, the root `Stderr` in the trace; then, where the system refused threads, for how many branches of a `par`: `threads refused: 3` (R-Par clause 12). The first refusal is a line on standard error with or without it |
 | `--coins x`, `--coins-file x` | replay a path `weir explore` printed. A `p` item is refused, exit 2: ``weir: `--coins` item `p0` pauses a world's task after an atomic operation, which only the interpreter replays (`weir run --coins`): natively a task runs on between its suspensions``; so is a `w` item: ``weir: `--coins` item `w0` is a weak-memory choice, which store an atomic load reads or where a store goes, which only the interpreter replays (`weir run --coins`): natively the hardware makes it`` |
 | `--dir path[:name]` | as `weir run --dir`, on a real backend, exiting 2 likewise; under `WEIR_DEVICE=sim` it is set aside |
 | `--sequential-par` | run `par` on the deterministic schedule |
 | `--alloc-count-file x` | write `<allocations> <live root-heap blocks>` to `x` at exit; with it or `--report` a halt ends as the other outcomes do, under the runtime's lock and through `exit` |
 | `--stress-drain-us n` | test-only, real backend: each pump of a device worker pauses `n` microseconds (0 to 1000000, else exit 2) between issuing the cancels other threads queued and applying the completions it reaped, widening the window where a cancel is queued for an op that has already completed (decision 11700) |
+| `--stress-threads n` | test-only: the threads of `par` branches are at most `n` (0 to 256, else exit 2) at once, and one more is refused as by the system's limit (decision 17270) |
 
 Without `--report` a native binary prints only what the program writes, no outcome line, so a script that reads a native run's outcome sets `WEIR_RT=--report`.
 

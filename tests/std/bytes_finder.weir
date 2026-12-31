@@ -1,0 +1,235 @@
+// `bytes::Finder` against a search that tries every start: every needle and haystack of two letters
+// up to a length, then longer periodic ones made to waste its filter, so that it goes on by the
+// two-way algorithm from the front and from the back, and matches placed at every offset around the
+// 32 and 128 starts it tests at once. Then each of a sample of scalars, as its UTF-8 encoding.
+use std::buf::{Buf};
+use std::bytes::{Finder, find, rfind, split_str};
+use std::rand::{Xoshiro};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+// The first and the last place of `p`, not empty, in `b`.
+fn places(b: &[u8], p: &[u8]) -> (Option<usize>, Option<usize>) with Panic {
+    if b.len() < p.len() { return (None, None) };
+    let (first, last) = (None, None);
+    for i in 0..b.len() - p.len() + 1 {
+        if &b[i..i + p.len()] == p {
+            if first.is_none() { first = Some(i) };
+            last = Some(i)
+        }
+    };
+    (first, last)
+}
+
+fn same(b: &[u8], p: &[u8]) with Alloc, Panic {
+    let (first, last) = places(b, p);
+    assert_eq(find(b, p), first);
+    assert_eq(rfind(b, p), last);
+    assert_eq(Finder::new(p).find(b), first)
+}
+
+// The `n` letters of the bits of `k`.
+fn letters(n: usize, k: usize) -> Buf<u8> with Alloc, Panic {
+    let v = Buf::with_capacity(n);
+    for i in 0..n { v.push(if k >> i & 1 == 0 { b'a' } else { b'b' }) };
+    v
+}
+
+#[test]
+fn every_short_needle() with Alloc, Panic {
+    for m in 1..4usize {
+        for p in 0..1usize << m {
+            let p = letters(m, p);
+            for k in 0..1usize << 5 { same(&letters(5, k), &p) }
+        }
+    }
+}
+
+// Texts of a short period with a few letters changed, needles cut from them: 256 words compared in
+// vain, `PATIENCE`, are soon spent.
+fn periodic(seed: u64, rounds: usize) with Alloc, Panic {
+    let r = Xoshiro::seed(seed);
+    for _ in 0..rounds {
+        let period = 1 + (r.next_u64() % 5).wrap::<usize>();
+        let n = 400;
+        let b: Buf<u8> = Buf::with_capacity(n);
+        for i in 0..n {
+            b.push(
+                if period <= i && r.next_u64() % 64 != 0 {
+                    b[i - period]
+                } else {
+                    b'a' + (r.next_u64() % 2).wrap::<u8>()
+                },
+            )
+        };
+        let m = 20 + (r.next_u64() % 90).wrap::<usize>();
+        let lo = (r.next_u64() % (n - m).wrap::<u64>()).wrap::<usize>();
+        let p: Buf<u8> = Buf::from_slice(&b[lo..lo + m]);
+        // One letter turned: a needle that nearly matches.
+        if r.next_u64() % 2 == 0 { p[m / 2] = p[m / 2] ^ 3 };
+        same(&b, &p)
+    }
+}
+
+#[test]
+fn periodic_texts() with Alloc, Panic {
+    periodic(1, 4)
+}
+
+#[test]
+fn more_periodic_texts() with Alloc, Panic {
+    periodic(2, 4)
+}
+
+// No start holds the needle, and nearly all pass the filter.
+#[test]
+fn hostile_texts() with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    for _ in 0..600usize { b.extend_from_slice(b"ab") };
+    let p: Buf<u8> = Buf::from_slice(&b[..101]);
+    p.extend_from_slice(&b[..100]);
+    assert_eq(find(&b, &p), None);
+    assert_eq(rfind(&b, &p), None);
+    b.extend_from_slice(&p);
+    b.extend_from_slice(&p);
+    assert_eq(find(&b, &p), Some(1200));
+    assert_eq(rfind(&b, &p), Some(1200 + p.len()))
+}
+
+#[test]
+fn every_offset() with Alloc, Panic {
+    for (n, step) in [(40usize, 3usize), (300, 31)] {
+        for m in [1usize, 2, 3, 5, 9] {
+            let p = &b"needle xy"[..m];
+            for at in 0..n - m {
+                if at % step != 0 { continue };
+                let b: Buf<u8> = Buf::new();
+                b.resize(n, b'.');
+                for i in 0..m { b[at + i] = p[i] };
+                assert_eq(find(&b, p), Some(at));
+                assert_eq(rfind(&b, p), Some(at));
+                assert_eq(Finder::new(p).find_from(&b, at), Some(at));
+                assert_eq(Finder::new(p).find_from(&b, at + 1), None)
+            }
+        }
+    }
+}
+
+// The lengths where `find` goes another way: a view shorter than a window of 16, one just as long,
+// and 64 starts and one more; a needle of one byte, two, and more than a window.
+#[test]
+fn every_way() with Alloc, Panic {
+    for m in [1usize, 2, 17] {
+        let p = &b"needle needle xyz"[..m];
+        for n in [1usize, 15, 16, 17, 18, 32, 33, 34, 64, 65, 66, 80, 81] {
+            if n < m { continue };
+            for at in [0usize, 1, (n - m) / 2, n - m] {
+                if n - m < at { continue };
+                let b: Buf<u8> = Buf::new();
+                b.resize(n, b'.');
+                for i in 0..m { b[at + i] = p[i] };
+                assert_eq(find(&b, p), Some(at));
+                b[at + m - 1] = b'!';
+                assert_eq(find(&b, p), None)
+            }
+        }
+    }
+}
+
+// Decoys of the needle's start, each count of them up to past the ones after which `find` changes to
+// a `Finder`, then the needle, with little and with much after it.
+#[test]
+fn past_decoys() with Alloc, Panic {
+    let p: &[u8] = b"some_file.rs";
+    for decoys in 0..24usize {
+        for after in [0usize, 3, 90] {
+            let b: Buf<u8> = Buf::new();
+            for k in 0..decoys {
+                b.extend_from_slice(&b"some_file.r"[..1 + k * 5 % 11]);
+                // Else a decoy and the next one's `s` may spell the needle.
+                b.push(b'.')
+            };
+            let at = b.len();
+            b.extend_from_slice(p);
+            b.resize(b.len() + after, b's');
+            assert_eq(find(&b, p), Some(at));
+            b[at + 3] = b'?';
+            assert_eq(find(&b, p), None)
+        }
+    }
+}
+
+// `split_str` tests 64 starts in place, the last of them by a window that begins before the rest:
+// one separator at each place of a text around those lengths, after one that ended a field.
+#[test]
+fn fields() with Alloc, Panic {
+    for sep in [&b", "[..], b",;-", b",,,,,,,,,"] {
+        let m = sep.len();
+        for n in [2usize, 15, 17, 34, 70] {
+            for at in (0..n).iter().step_by(if n < 18 { 1 } else { 5 }) {
+                let b: Buf<u8> = Buf::new();
+                b.push(b'x');
+                b.extend_from_slice(sep);
+                b.resize(b.len() + n, b'.');
+                // Whole, or cut short by the end of the text: then no separator.
+                for i in 0..m { if at + i < n { b[1 + m + at + i] = sep[i] } };
+                let rest = &b[1 + m..];
+                let it = split_str(&b, sep);
+                assert_eq(it.next(), Some(b"x"));
+                if at + m <= n {
+                    assert_eq(it.next(), Some(&rest[..at]));
+                    assert_eq(it.next(), Some(&rest[at + m..]))
+                } else {
+                    assert_eq(it.next(), Some(rest))
+                };
+                assert(it.next().is_none(), "no field after the last")
+            }
+        }
+    }
+}
+
+#[test]
+fn edges() with Alloc, Panic {
+    let none = Finder::new(b"");
+    assert_eq(none.find_from(b"ab", 2), Some(2));
+    assert_eq(none.find_from(b"ab", 3), None);
+    assert_eq(none.rfind(b"ab"), Some(2));
+    let all: Buf<usize> = none.find_iter(b"ab").collect();
+    assert_eq(all, Buf::from_slice(&[0, 1, 2]));
+    let all: Buf<usize> = Finder::new(b"aa").find_iter(b"aaaaa").collect();
+    assert_eq(all, Buf::from_slice(&[0, 2]));
+    assert_eq(Finder::new(b"ab").find_from(b"ab", usize::MAX), None);
+    assert_eq(Finder::new(b"abc").rfind(b"bc"), None)
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let missed = 0;
+    let e = [0u8; 4];
+    for c in [
+        '\0',
+        'z',
+        '\u{7F}',
+        'é',
+        'я',
+        '\u{7FF}',
+        '€',
+        '\u{D7FF}',
+        '\u{FFFD}',
+        '😀',
+        '\u{10FFFF}',
+    ] {
+        let n = c.encode_utf8(&mut e);
+        let text = "Ünï — 日本語, как дела 🙂 ";
+        let b: Buf<u8> = Buf::new();
+        b.extend_from_str(text);
+        b.extend_from_slice(&e[..n]);
+        b.extend_from_str(text);
+        let at = Some(text.len());
+        if find(&b, &e[..n]) != at || rfind(&b, &e[..n]) != at { missed += 1 }
+    };
+    println(f"{missed}")
+}
+
+//> 0
+//> outcome: value ()
+//> trace:

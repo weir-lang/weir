@@ -5,6 +5,7 @@ use std::cmp::{DeriveEq, Eq};
 use std::string::{String, joined};
 use check::cx::{Cx, LocalId};
 use check::decl::{FnId, HandlerId};
+use check::origin;
 use check::origin::{InstId};
 use check::par::{Unshared};
 use check::path::{SELF};
@@ -135,8 +136,9 @@ fn effect(cx: &Cx, f: &Follow, u: usize, b: By) -> String with Alloc, Panic {
 
 // A task holds local `l`, by which it may write what the code around it has too.
 pub fn exclusive(cx: &Cx, u: usize, l: LocalId) -> Told with Alloc, Panic {
+    let more = say_cap::local_ty(cx, u, l).map(|t| say_cap::owns_instead(cx, t)) ?? "";
     told(
-        f"the child may start on another thread, and it captures `{say_cap::typed(cx, u, l)}`, an exclusive borrow it may write through: a data race",
+        f"the child may start on another thread, and it captures `{say_cap::typed(cx, u, l)}`, an exclusive borrow it may write through: a data race{more}",
     )
 }
 
@@ -207,9 +209,16 @@ pub enum Taker: forget copy {
 pub fn race(cx: &Cx, by: Doing, writes: Bool) -> Told with Alloc, Panic {
     let child = "a cross-thread child";
     match by {
-        Names(l) | Via(l) if !writes => told(
-            f"this uses `{named(cx, l)}`, which a cross-thread task writes until its `with` ends: a data race",
-        ),
+        Names(l) | Via(l) if !writes => {
+            let more = if origin::is_local(l) {
+                say_cap::owns_instead(cx, cx.local_of(l).ty)
+            } else {
+                ""
+            };
+            told(
+                f"this uses `{named(cx, l)}`, which a cross-thread task writes until its `with` ends: a data race{more}",
+            )
+        },
         Names(SELF) | Via(SELF) => told(f"this writes `self`, which {child} captures"),
         Names(l) | Via(l) => told(f"this writes, via `{named(cx, l)}`, what {child} captures"),
         Clause(c) => told(f"this writes, via `{show::text(cx, c)}`, what {child} captures"),

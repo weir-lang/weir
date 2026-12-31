@@ -1443,7 +1443,10 @@ impl<'p> Checker<'p> {
             if let (Some(Ty::Fn(..)), Some(c)) = (params.get(i), &info.closure)
                 && c.borrows_out
             {
-                let msg = "this closure returns or stores a borrow of the code it is written in, which is checked only where it is called by name: it cannot be handed on";
+                let more = self.owns_instead(c.captured.iter().map(|(_, t)| t));
+                let msg = format!(
+                    "this closure returns or stores a borrow of the code it is written in, which is checked only where it is called by name: it cannot be handed on{more}"
+                );
                 self.err(Rule::ClosureBorrow, a.span, msg);
             }
             // Handed on, it is called where the code it is handed to cannot see what its exit
@@ -1544,7 +1547,7 @@ impl<'p> Checker<'p> {
                         "this writes, through the `&mut`s {i} holds, what a cross-thread child captures"
                     )
                 };
-                self.write_beside(ctx, flow, &to, a.span, msg);
+                self.write_beside(ctx, flow, (&to, None), a.span, msg);
             }
             out.writers.push(writer);
             let at_literal = literal_value(a).then(|| {
@@ -1850,7 +1853,7 @@ impl<'p> Checker<'p> {
         for &h in held {
             let writes = self.code_runs(ctx, flow, h);
             if !writes.is_empty() {
-                self.write_beside(ctx, flow, &writes, span, ctx.via(h));
+                self.write_beside(ctx, flow, (&writes, None), span, ctx.via(h));
             }
             let puts = ctx.held_puts(h);
             for r in puts.all {

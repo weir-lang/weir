@@ -1460,6 +1460,26 @@ fn origins(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, borrow: Bool) -> Buf<Hel
     out
 }
 
+// A place that no type found storage for lies in what the loans among `held` are of: a borrow of nothing
+// would end with nothing.
+fn placed(r: &Run, held: &Buf<Held>, s: &mut Spot) with Alloc, Panic {
+    if !s.base.is_empty() { return };
+    let by: BitSet<Dep> = BitSet::new();
+    for h in held {
+        let d = h.of;
+        if r.u.loan(d).is_some_and(|l| !l.holder && !l.at.base.is_empty()) {
+            by.insert(d);
+        }
+    };
+    for d in &r.u.top(&by) {
+        let l = r.u.loan(d) ?? continue;
+        s.base.union_with(&l.at.base);
+        s.through.insert(d);
+        s.through.union_with(&l.at.through);
+        s.path = Buf::from_slice(&[At::Any])
+    }
+}
+
 // `v` is a borrow of the place of `l`.
 fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic {
     let to = r.dep(made(v));
@@ -1508,6 +1528,7 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
         // One that may not write there is refused, and holds back no write.
         if l.mode is Mutability::Mut { return };
         let s = held_at(cx, r, p) ?? return;
+        placed(r, &out, &mut s);
         let d = r.u.begins(Site { row: e.row, nth: 0 });
         r.u.lends(d, &s, false);
         r.u.held_by(d);
@@ -1515,6 +1536,7 @@ fn takes(cx: &mut Cx, r: &mut Run, v: ValId, l: Loan, e: End) with Alloc, Panic 
         r.u.holds(to, d);
         return
     };
+    placed(r, &out, &mut s);
     // One for no call may be written through by whoever has it (R-Footprint clause 2).
     let named = operand is Operand::Named;
     if excl && !reserved && !named { r.u.hands(cx, &s, u) };

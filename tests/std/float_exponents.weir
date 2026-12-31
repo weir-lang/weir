@@ -1,0 +1,65 @@
+// `parse_f64` and `parse_f32` of an exponent that as many digits balance, `1` and a run of zeros
+// before `e-…` or `0.` and a run before `e…`: the value is 1 whatever the length, where an
+// exponent read to five or six places alone gives an infinity or 0. `main` asks what the
+// interpreter has time for, and exponents past what an `i64` holds; tests/cases/native/exhaustive.case
+// runs `long`.
+use std::buf::{Buf};
+use std::bytes::{parse_f32, parse_f64, put_uint};
+
+// `NaN`, unlike any number, for what is none.
+fn f64_of(b: &[u8]) -> f64 {
+    parse_f64(b).unwrap_or(f64::NAN)
+}
+
+// How many of the forms with `n` zeros do not read as 1.
+fn wrong(n: usize) -> u64 with Alloc {
+    let bad = 0;
+    let big: Buf<u8> = Buf::with_capacity(n +| 32);
+    big.push(b'1');
+    big.resize(n +| 1, b'0');
+    big.extend_from_str("e-");
+    put_uint(&mut big, n.wrap::<u64>());
+    if f64_of(&big) != 1.0 { bad +|= 1 };
+    if parse_f32(&big).unwrap_or(f32::NAN) != 1.0f32 { bad +|= 1 };
+    let small: Buf<u8> = Buf::with_capacity(n +| 32);
+    small.extend_from_str("0.");
+    small.resize(n +| 2, b'0');
+    small.extend_from_str("1e+");
+    put_uint(&mut small, n.wrap::<u64>() +| 1);
+    if f64_of(&small) != 1.0 { bad +|= 1 };
+    if parse_f32(&small).unwrap_or(f32::NAN) != 1.0f32 { bad +|= 1 };
+    // Digits past the nineteen that are read take the way of the exact decimal: half of the last
+    // place of 1.0 and a little, which rounds up.
+    let tie: Buf<u8> = Buf::with_capacity(n +| 96);
+    tie.extend_from_str("1.00000000000000011102230246251565404236316680908203125");
+    tie.resize(tie.len() +| n, b'0');
+    tie.extend_from_str("1e0");
+    if f64_of(&tie) != 1.0000000000000002 { bad +|= 1 };
+    bad
+}
+
+// Past the six and seven digits an exponent was once cut at.
+fn long() -> u64 with Alloc {
+    let bad = 0;
+    for n in [65535usize, 65536, 100000, 655359, 655360, 1000000, 12345678] { bad +|= wrong(n) };
+    bad
+}
+
+fn main() -> u64 with Alloc {
+    let bad = 0;
+    for n in [0usize, 1, 18, 19, 20, 100, 770] { bad +|= wrong(n) };
+    for (text, want) in [
+        ("1e99999999999999999999", f64::INFINITY),
+        ("1e9223372036854775808", f64::INFINITY),
+        ("1e-9223372036854775809", 0.0),
+        ("1e-18446744073709551615", 0.0),
+        ("0e99999999999999999999", 0.0),
+    ] { if f64_of(text.as_bytes()) != want { bad +|= 1 } };
+    bad
+}
+
+//> outcome: value 0
+//> trace:
+
+// Kept unread, or for what swaps it in as `main`.
+//~ WARNING S-UnusedItem @42
