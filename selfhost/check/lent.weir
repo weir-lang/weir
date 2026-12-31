@@ -1026,7 +1026,8 @@ fn step(cx: &mut Cx, at: usize, r: &mut Run) with Checking {
             // The lock has the borrow of the mutex, and runs the callback on what is in it.
             let hs = r.of(v);
             used(cx, r, Who::Arg(0), &hs, line);
-            let m = r.live(v);
+            let of = r.live(v);
+            let m = r.u.with_elements(&of);
             let holds = r.u.contents(&m);
             holds.difference_with(&r.u.above(&holds));
             let of = into::referent(cx, cx.here.trace.val(v).0);
@@ -1243,7 +1244,7 @@ pub fn used(cx: &Cx, r: &mut Run, by: Who, from: &[Held], line: u32) with Checki
     let shape: Option<Dep> = None;
     // Those it holds that ended before one of its uses that was told of.
     let again: BitSet<Dep> = BitSet::new();
-    for h in &r.u.web.whole(&r.u.now, from) {
+    for h in &r.u.whole(from) {
         if let What::Met(k) = r.u.web.what(h.of) {
             let m = *r.met.at(MetId(k));
             if m.by is By::Beside(_) | Taken(_) | Called(_) {
@@ -1420,7 +1421,7 @@ fn origins(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, borrow: Bool) -> Buf<Hel
     if !borrow {
         // A copy of what lies there holds what that does; only past a borrow is it of what is behind.
         if inline { return kept(cx, r, t, &of) };
-        let all = r.u.web.whole(&r.u.now, &of);
+        let all = r.u.whole(&of);
         let steps = rows(&cx.here.trace.steps, p.steps);
         let field = steps.first() is Some(Step::Star)
             && steps[1..].iter().all(|s| s is Step::Field(_));
@@ -1447,7 +1448,10 @@ fn origins(cx: &mut Cx, r: &mut Run, p: Place, t: TyId, borrow: Bool) -> Buf<Hel
         out.push(Held { of: root, end: LIVE })
     };
     if own_field(cx, p.root).is_some() { out.push(Held { of: r.dep(What::Own), end: LIVE }) };
-    for h in &r.u.web.whole(&r.u.now, &of) { if !out.contains(h) { out.push(*h) } };
+    // Past a second borrow it is of what lies among the elements that the first one leads to.
+    let past = rows(&cx.here.trace.steps, p.steps).iter().filter(|s| s is Star | Frozen).count();
+    let all = if past > 1 { r.u.whole(&of) } else { r.u.web.whole(&r.u.now, &of) };
+    for h in &all { if !out.contains(h) { out.push(*h) } };
     out
 }
 
@@ -1639,6 +1643,7 @@ fn pays(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, at: At, e: End) with Che
     let s = r.u.loan(d).expect("a loan").at.clone();
     s.through.insert(d);
     s.below = r.u.under(d);
+    r.u.enters(cx, &mut s);
     s.goes(at);
     let to = r.dep(slot(l));
     let t = cx.local_of(l).ty;
@@ -1708,7 +1713,7 @@ fn gains(cx: &mut Cx, r: &mut Run) with Alloc, Panic {
             let d = r.dep(What::Behind(number(k)));
             there.union_with(&r.u.live(d));
         };
-        for d in &r.u.reach(&there) {
+        for d in &r.u.with_elements(&r.u.reach(&there)) {
             let of = match r.u.web.what(d) {
                 Slot(x) => LocalId(x),
                 Behind(k) => r.u.stands[k].of,
@@ -2154,6 +2159,7 @@ fn unlocks(cx: &mut Cx, r: &mut Run, l: LocalId, of: origin::Locked, row: u32, l
     let e = End { how: How::Moved, row, line };
     for d in &over { r.u.web.ends(&mut r.u.now, d, e, &BitSet::new()) };
     let m = r.live(of.mutex);
+    let m = r.u.with_elements(&m);
     let t = into::referent(cx, cx.here.trace.val(of.mutex).0) ?? return;
     let into: BitSet<Dep> = BitSet::new();
     for d in &m {

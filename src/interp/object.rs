@@ -223,6 +223,11 @@ pub(super) struct Obj<'p> {
 }
 
 impl<'p> Obj<'p> {
+    /// Has an array's elements' write stamps recorded from here on (`lent`).
+    pub(super) fn record_elems(&mut self) {
+        self.lent.get_or_insert(self.inner);
+    }
+
     /// A live object of `kind` holding `fields`, the `serial`th made, counting `charged`
     /// against `MAX_MEMORY`.
     pub(super) fn new(

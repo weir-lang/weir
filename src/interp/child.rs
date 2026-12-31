@@ -584,6 +584,29 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(Value::Fd(self.fds.push(Desc::Search(of))))
     }
 
+    /// Whether `op` is one on a descriptor itself, of a search path or of a program that one found:
+    /// both refuse it, as the kernel does those of `open`'s `O_PATH`.
+    pub(super) fn refuses(&self, op: DeviceOp, args: &[Value<'p>]) -> bool {
+        let itself = matches!(
+            op,
+            DeviceOp::Recv
+                | DeviceOp::Send
+                | DeviceOp::ReadAt
+                | DeviceOp::WriteAt
+                | DeviceOp::Accept
+                | DeviceOp::Poll
+                | DeviceOp::Shutdown
+                | DeviceOp::Sockname
+                | DeviceOp::Size
+                | DeviceOp::SetSize
+                | DeviceOp::Lock
+                | DeviceOp::Sync
+                | DeviceOp::List
+                | DeviceOp::Fstat
+        );
+        itself && self.fd_arg(args).is_some_and(|f| self.fds[f].is_opaque())
+    }
+
     /// `op_find_program(path, name)`: the program, open to be run and nothing else.
     pub(super) fn find_program(&mut self, args: &[Value<'p>]) -> R<Result<Value<'p>, i64>> {
         let f = self.fd_of(&args[0])?;

@@ -1365,6 +1365,11 @@ static void child_checks(int way) {
     r.op = WEIR_DEV_LIST;
     r.x = 0;
     CHECK(!run_way(way, &r, &v), "%s: list of %d", w, k);
+    r.op = WEIR_DEV_SIZE;
+    CHECK(!run_way(way, &r, &v) && v == EBADF, "%s: size of %d: %ld", w, k, (long)v);
+    r.op = WEIR_DEV_FSTAT;
+    r.len = WEIR_DEV_STAT_LEN;
+    CHECK(!run_way(way, &r, &v) && v == EBADF, "%s: stat of %d: %ld", w, k, (long)v);
     r = op_of(WEIR_DEV_OPENAT);
     r.fd = fd;
     r.buf = (void *)"sh";
@@ -1474,6 +1479,38 @@ static void child_checks(int way) {
   CHECK(open_fds() == before, "%s: %d descriptors, before %d", w, open_fds(), before);
   CHECK(waitpid(-1, NULL, WNOHANG) < 0 && errno == ECHILD, "%s: a child is left", w);
   close(sh);
+}
+#endif
+
+#ifdef __linux__
+/* Out of descriptors no search path opens, and none is taken for an empty one later; nor is a program
+ * that cannot be looked for taken for one that is not there. */
+static void search_checks(void) {
+  struct rlimit was, few = {16, 16};
+  static int held[64];
+  WeirDevOp search = op_of(WEIR_DEV_SEARCH_PATH), find = op_of(WEIR_DEV_FIND_PROGRAM);
+  int64_t path = -1, v = 0;
+  getrlimit(RLIMIT_NOFILE, &was);
+  few.rlim_max = was.rlim_max;
+  for (int round = 0; round < 2; round++) {
+    size_t n = 0;
+    setrlimit(RLIMIT_NOFILE, &few);
+    while (n < 64 && (held[n] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0) n++;
+    /* The first round has room for some of the directories alone. */
+    if (round == 0 && n > 1) close(held[--n]);
+    int ok = weir_dev_run(round ? &find : &search, &v) == 1;
+    CHECK(!ok && v == EMFILE, "round %d out of descriptors: %ld", round, (long)v);
+    while (n > 0) close(held[--n]);
+    setrlimit(RLIMIT_NOFILE, &was);
+    if (round) break;
+    CHECK(weir_dev_run(&search, &path) == 1, "the search path after: errno %ld", (long)path);
+    find.fd = path;
+    find.buf = (void *)"sh";
+    find.len = 2;
+  }
+  CHECK(weir_dev_run(&find, &v) == 1, "sh on the PATH of the start: errno %ld", (long)v);
+  dev_close_fd(v);
+  dev_close_fd(path);
 }
 #endif
 
@@ -1668,6 +1705,11 @@ int main(int argc, char **argv) {
     return 1;
   }
   printf("backend %s\n", weir_dev_backend());
+#ifdef __linux__
+  /* PATH is the one the process started with. */
+  setenv("PATH", "/nowhere", 1);
+  search_checks();
+#endif
   getrandom_checks();
   realtime_checks();
   deadline_checks();

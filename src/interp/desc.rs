@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::child::{self, Proc};
-use super::files::ENOENT;
+use super::files::{EBADF, ENOENT};
 use super::*;
 
 /// The errnos the device answers with, as Linux numbers them.
@@ -267,6 +267,21 @@ impl Options {
 }
 
 impl Desc {
+    /// Whether it is a search path or a program that one found, which refuse every op on the
+    /// descriptor itself, as the kernel does those of `open`'s `O_PATH`.
+    pub(super) fn is_opaque(&self) -> bool {
+        match self {
+            Desc::Search(_) => true,
+            Desc::File(of) => !of.read && !of.write,
+            _ => false,
+        }
+    }
+
+    /// Why it, which is no socket, takes no op of one.
+    pub(super) fn no_socket(&self) -> i64 {
+        if self.is_opaque() { EBADF } else { ENOTSOCK }
+    }
+
     /// The place of socket option `opt`: `EINVAL` for no option, `ENOTSOCK` for a file or
     /// directory, `EOPNOTSUPP` for an option this socket has not.
     pub(super) fn option(&mut self, opt: i64) -> Result<&mut i64, i64> {
@@ -279,7 +294,7 @@ impl Desc {
             Desc::Conn(cn) => &mut cn.options,
             Desc::Udp(u) if opt >= RECV_BUFFER => &mut u.options,
             Desc::Udp(_) => return Err(EOPNOTSUPP),
-            _ => return Err(ENOTSOCK),
+            other => return Err(other.no_socket()),
         };
         Ok(&mut options.0[(opt - NO_DELAY) as usize])
     }
@@ -1067,7 +1082,8 @@ pub(super) fn polled(d: &Desc, mask: i64) -> i64 {
         Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => POLL_IN | POLL_OUT,
         // What `M::child_polled` answers.
         Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => 0,
-        Desc::Search(_) => 0,
+        // At once: a poll of it is refused (`M::refuses`).
+        Desc::Search(_) => POLL_IN | POLL_OUT,
     };
     has & (mask | POLL_ERR | POLL_HUP)
 }

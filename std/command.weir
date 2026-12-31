@@ -30,11 +30,11 @@
 //!
 //! # Which programs
 //!
-//! `main` asks for the [`SearchPath`] once and hands it to the code that is to find programs: those
-//! of the directories that `PATH` named as the program started. It finds a [`Program`], which can be
-//! run and not read, and nothing on either lists a directory or opens a file of one. A program
-//! beneath a [`Dir`] the code has is [`Program::open`]'s, and one the command line names is
-//! [`std::fs::named`]'s and then that.
+//! `main`, or code with `Sys` or `Reactor` in its row, asks for the [`SearchPath`] and hands it to
+//! the code that is to find programs: those of the directories that `PATH` named as the program
+//! started. It finds a [`Program`], which can be run and not read, and nothing on either lists a
+//! directory or opens a file of one. A program beneath a [`Dir`] the code has is
+//! [`Program::open`]'s, and one the command line names is [`std::fs::named`]'s and then that.
 //!
 //! **A child has all the rights of the user who runs this program**, whatever the row of the function
 //! that starts it says: it reads and writes any file the user may and uses the network. A row with
@@ -618,9 +618,14 @@ enum Places: linear {
 }
 
 /// The search path of the process, for `main` to hand to the code that finds programs: `PATH` as it
-/// was when the program started, read once. An entry that is empty, `.` or any other relative path
-/// is left out, so the working directory is never searched, and so is one that cannot be opened.
-/// `NotPermitted` in a confined program, `Unsupported` on a system that starts no child.
+/// was when the program started. The first call opens its directories, each once, and they stay open.
+/// An entry that is empty, `.` or any other relative path is left out, and so is one that cannot be
+/// opened; `/proc/self/cwd`, which is an absolute path, is the working directory, as its writer
+/// meant. `TooManyOpenFiles` where the process cannot open them all, and a later call tries again;
+/// `NotPermitted` in a confined program; `Unsupported` on a system that starts no child.
+///
+/// A row with `Sys` can ask for one, and so can one with `Reactor`, which submits
+/// [`std::device::op_search_path`] itself.
 pub fn search_path() -> Result<SearchPath, ErrorKind> with Sys {
     Ok(SearchPath { of: Places::Path(kinded(sys_run(op_search_path()))?) })
 }
@@ -634,7 +639,9 @@ impl SearchPath {
     }
 
     /// The program `name` of the first directory that has one, a file this program may execute.
-    /// `NotFound` when none has the name, `PermissionDenied` when what has it is no program. A `name`
+    /// `NotFound` when none has the name, `PermissionDenied` when what has it is no program, by which
+    /// whoever has the search path learns that there is such a file; `TooManyOpenFiles` where that
+    /// cannot be told for want of a descriptor. A `name`
     /// with a `/` in it is a path, not a name to look up: `InvalidInput`, as an empty one is.
     pub fn find(&self, name: &[u8]) -> Result<Program, ErrorKind> with Fs, Processes {
         let dirs = match &self.of {
@@ -647,6 +654,7 @@ impl SearchPath {
             let m = match d.metadata(name) {
                 Ok(m) => m,
                 Err(NotFound) => continue,
+                Err(e) if is_shortage(&e) => return Err(e),
                 Err(e) => {
                     found = e;
                     continue
@@ -656,12 +664,19 @@ impl SearchPath {
             if m.is_file() && m.permissions().mode() & 0o111 != 0 {
                 match Program::open(*d, name) {
                     Ok(prog) => return Ok(prog),
+                    Err(e) if is_shortage(&e) => return Err(e),
                     Err(e) => found = e,
                 }
             }
         };
         Err(found)
     }
+}
+
+// Whether `e` says that the system or the process is short of something (23 is `ENFILE`), not what a file
+// is.
+fn is_shortage(e: &ErrorKind) -> Bool {
+    *e is TooManyOpenFiles | OutOfMemory | Uncategorized(23)
 }
 
 /// The blocking executor: each op is one system call on the calling thread, which waits in it.

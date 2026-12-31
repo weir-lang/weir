@@ -11,8 +11,9 @@ use check::prove::{unmet};
 use check::report::{Rule};
 use check::say_fact;
 use check::show;
-use check::types::{DataId, Ty};
-use check::value::{Bounds, Place, Read, constant, is_constant, number, part, place, read, writes};
+use check::place::{in_state};
+use check::types::{DataId};
+use check::value::{Bounds, Place, Read, below, constant, is_constant, number, part, place, read, writes};
 use elab::name::{Name};
 use table::{rows};
 
@@ -63,20 +64,26 @@ fn field_of(cx: &Cx, t: FactTerm) -> Option<Name> with Panic {
     rows(&cx.prog.names, t.path).first().copied()
 }
 
-// Judges the store of `v`, just evaluated, at the field `p`: every fact that names the field holds
-// after it, all of them assumed before. `fresh`: it is the last to set storage that held none.
-pub fn stored(cx: &mut Cx, p: &Expr, v: &Expr, fresh: Bool) with Alloc, Panic {
+// Judges the store of `v`, just evaluated, at the field `p` of a `d`: every fact that names the field holds
+// after it, all of them assumed before. `fresh`: it is the last to set storage that held none. Where the
+// facts have no term for the field, whatever leads to its struct, no value is known to keep one.
+pub fn stored(cx: &mut Cx, d: DataId, p: &Expr, v: &Expr, fresh: Bool) with Alloc, Panic {
     if cx.here.dead { return };
     let Expr::Field(b, f) = bare(p) else { return };
-    let base = place(cx, b) ?? return;
+    let f = cx.names.of(f.as_bytes());
+    let Some(base) = place(cx, b) else {
+        // One in a handler's state is told of where the place is judged.
+        if !in_state(cx, p) { unknown(cx, d, f) };
+        return
+    };
     // Storage set field by field is a value once its last one is.
     if flow::is_unset(cx, base.root) { return };
-    let Ty::Named(d, _, _) = cx.ty(cx.types.stripped(base.ty)) else { return };
-    let f = cx.names.of(f.as_bytes());
-    let facts = cx.prog.data(d).invariant;
-    for i in 0..facts.count() {
-        let a = rows(&cx.prog.facts, facts)[i];
-        if field_of(cx, a.lhs) != Some(f) && field_of(cx, a.rhs) != Some(f) { continue };
+    for &a in &named(cx, d, f) {
+        let own = if field_of(cx, a.lhs) == Some(f) { a.lhs } else { a.rhs };
+        if below(cx, &base, own.path, 0) is Read::Within(_) {
+            may_break(cx, d, a, fresh);
+            continue
+        };
         let l = after(cx, &base, a.lhs, f, v);
         let r = after(cx, &base, a.rhs, f, v);
         if unmet(cx, l, a.op, r).is_some() { may_break(cx, d, a, fresh) }
@@ -89,8 +96,7 @@ fn may_break(cx: &mut Cx, d: DataId, a: Fact, fresh: Bool) with Alloc, Panic {
     faults(cx, f"this {what} may break `{n}`'s invariant `{a}`: the facts here do not entail it")
 }
 
-// Reports a store at field `f` of a handler's state, of which the facts have no term, for each fact
-// of its struct `d` that names it.
+// Reports a store at field `f` of a `d` that the facts have no term for, for each fact of `d` that names it.
 pub fn unknown(cx: &mut Cx, d: DataId, f: Name) with Alloc, Panic {
     for a in &named(cx, d, f) { may_break(cx, d, *a, false) }
 }

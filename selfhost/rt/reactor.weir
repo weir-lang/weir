@@ -8,7 +8,7 @@ use std::raw::{ptr_addr};
 use rt::door::{Door};
 use rt::epoll::{Epoll, Poller};
 use rt::futex::{Futex};
-use rt::net::{Bells, FileOps, IN, Sockets, answered, attempt, last, recv_any, send_any};
+use rt::net::{Bells, FileOps, IN, NOT_A_SOCKET, Sockets, answered, attempt, last, recv_any, send_any};
 use rt::op::{Answer, Completion, EAGAIN, EALREADY, EINTR, EINVAL, EMFILE, ENFILE, ENOMEM, ENOSYS};
 use rt::op::{ACCEPT, CLOSE, EPERM, Flight, Landed, Op, READ_AT, RECV, RECV_FROM, Request, SEND, SEND_TO, STATAT};
 use rt::op::{WRITE_AT, is_file};
@@ -388,13 +388,14 @@ fn taken(op: &Op) -> Option<Answer> with FileOps, Futex, Heap, Lookup, Sockets {
         // A socket's, with no deadline and nothing to wait for.
         RECV if op.x == i64::MAX => at_a_socket(recv(op.descriptor(), op.lent())),
         SEND if op.x == i64::MAX => at_a_socket(send(op.descriptor(), op.lent())),
+        ACCEPT if op.x == i64::MAX => at_a_socket(accept(op.descriptor())),
         STATAT => None,
         code => if is_file(code) { Some(here(op)) } else { None },
     }
 }
 
 fn at_a_socket(n: i64) -> Option<Answer> {
-    if n is INTERRUPTED | NOT_YET { None } else { Some(Answer::of(n)) }
+    if n is INTERRUPTED | NOT_YET | NOT_A_SOCKET { None } else { Some(Answer::of(n)) }
 }
 
 const INTERRUPTED: i64 = -4;
@@ -495,11 +496,11 @@ export "C" fn weir_dev_cancel_fd_close(fd: i32) with Sockets {
 // Tries a socket's op once, whatever its deadline: 1 done, -1 failed, 0 where it would wait.
 export "C" fn weir_dev_try(op: &Op, val: &mut i64) -> i32 with FileOps, Sockets {
     let (fd, lent) = (op.descriptor(), op.lent());
-    let r = match Request::read(op) {
-        Ok(r) => r,
-        Err(e) => return given(Answer::failed(e), val) -% 1,
-    };
     if op.code is SEND_TO | RECV_FROM {
+        let r = match Request::read(op) {
+            Ok(r) => r,
+            Err(e) => return given(Answer::failed(e), val) -% 1,
+        };
         let Ended(a) = attempt(&mut r) else { return 0 };
         return if a.give(val) { 1 } else { -1 }
     };

@@ -914,7 +914,7 @@ impl Sim {
         let has = match r.desc {
             Listener(_) | Conn(_) => opt != BROADCAST,
             Udp(_) => RECV_BUFFER <= opt,
-            _ => throw(ENOTSOCK),
+            _ => throw(r.desc.no_socket()),
         };
         if !has { throw(EOPNOTSUPP) };
         &mut r.options.0[(opt - 1).wrap::<usize>()]
@@ -988,6 +988,11 @@ impl Sim {
         };
         let p = Proc::new(file, spec, self.clock);
         self.add(Desc::Child(self.procs.push(p)), false)
+    }
+
+    // Whether `fd` finds programs, or is one that was found: every op on the descriptor itself is `EBADF`.
+    pub fn is_opaque(&self, fd: Handle) -> Bool {
+        self.desc(fd).is_some_and(|d| d.is_opaque())
     }
 
     pub fn search_path(&mut self) -> Handle with Alloc, Panic {
@@ -1388,7 +1393,20 @@ impl Sim {
 impl Desc {
     // Why it, which is no socket of datagrams, sends and receives none.
     fn no_datagrams(&self) -> Refused {
-        if self is Listener(_) | Conn(_) { EINVAL } else { ENOTSOCK }
+        if self is Listener(_) | Conn(_) { EINVAL } else { self.no_socket() }
+    }
+
+    // Why it, which is no socket, takes no op of one.
+    fn no_socket(&self) -> Refused {
+        if self.is_opaque() { EBADF } else { ENOTSOCK }
+    }
+
+    // Whether it finds programs, or is one that was found.
+    fn is_opaque(&self) -> Bool {
+        match self {
+            File(f) => !f.read && !f.write,
+            d => d is Desc::Search,
+        }
     }
 }
 

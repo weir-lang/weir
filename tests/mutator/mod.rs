@@ -8,7 +8,8 @@
 //! an element borrow of it and its use, stores moved into a fresh helper or turned into
 //! `replace`, owner places overwritten with another owner, declaration attributes and bounds
 //! (`keep` on op parameters, `mut` on handler fields, `align(N)` on structs and enums),
-//! capture-introducing renames, and splices from another seed. Operators are untyped: they edit
+//! capture-introducing renames, carriers (`carry`: a local or a parameter put in a struct, an array, a
+//! `Buf`, …), and splices from another seed. Operators are untyped: they edit
 //! by name, and the checker is the filter. Each operator reports whether the program had a site
 //! for it.
 #![allow(dead_code)] // each test crate uses a subset
@@ -29,6 +30,8 @@ use weir::syntax::{
 
 use crate::common::user;
 use crate::common::walk;
+
+pub mod carry;
 
 /// One splitmix64 stream per mutant, so a mutant depends only on (seed, index).
 pub use crate::common::Rng;
@@ -1732,8 +1735,10 @@ fn types(p: &mut Program) -> Types {
 pub struct Seed {
     pub name: String,
     pub text: String,
-    /// A `tests/corpus/reject` case.
+    /// A `tests/corpus/reject` or `tests/surface/reject` case.
     pub reject: bool,
+    /// The text is a surface program (`load_surface_seeds`).
+    pub surface: bool,
     /// Its parse, on first use: a worker parses only the seeds its mutants start from or splice
     /// from (`Mut::donor`), where parsing all of them cost each worker a minute of CPU and
     /// gigabytes (4.1 GiB at 7f445f940). It is all a worker keeps from one mutant to the next
@@ -1771,18 +1776,50 @@ impl Parsed {
 
 impl Seed {
     /// A seed of `text`, which parses: `load_seeds` kept only seeds that do.
-    pub fn new(name: String, text: String, reject: bool) -> Seed {
+    pub fn new(name: String, text: String, reject: bool, surface: bool) -> Seed {
         Seed {
             name,
             text,
             reject,
+            surface,
             parsed: OnceLock::new(),
         }
     }
 
+    /// The parse of a seed of Core W.
     pub fn parsed(&self) -> &Parsed {
         (self.parsed).get_or_init(|| Parsed::of(&self.text).expect("a seed parses"))
     }
+}
+
+/// The Core W of surface program `text`, the std items it loads among its own.
+pub fn elaborated(text: &str) -> Option<String> {
+    let loader = &weir::package::FsLoader;
+    let an = weir::Analysis::load("mutant.weir", text, loader, Default::default());
+    Some(weir::print::program(&an.into_program().ok()?))
+}
+
+/// The cases of `tests/surface/{accept,reject}`, whether or not they elaborate, named `surface-<stem>` and
+/// `surface-reject-<stem>`: what a rule refuses there is a hole's neighbour in the code people write.
+/// One that loads modules of its own is left out: a mutant is one text.
+pub fn load_surface_seeds(keep: impl Fn(&str, &str) -> bool) -> Vec<Seed> {
+    use crate::common;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/surface");
+    let mut texts = Vec::new();
+    for (dir, reject) in [("accept", false), ("reject", true)] {
+        for f in common::case_files_ext(&root, dir, "weir") {
+            let stem = f.file_stem().expect("a stem").to_string_lossy();
+            let name = format!("surface-{}{stem}", if reject { "reject-" } else { "" });
+            let text = std::fs::read_to_string(&f).expect("read seed");
+            let own = |l: &str| l.starts_with("use ") && !l.starts_with("use std::");
+            if text.contains("fn main") && !text.lines().any(own) && keep(&name, &text) {
+                texts.push((name, text, reject));
+            }
+        }
+    }
+    (texts.into_iter())
+        .map(|(name, text, reject)| Seed::new(name, text, reject, true))
+        .collect()
 }
 
 /// The repository's programs that parse, as seeds: `tests/corpus/{accept,reject}`, the ```weir
@@ -1830,7 +1867,7 @@ pub fn load_seeds(keep: impl Fn(&str, &str) -> bool) -> Vec<Seed> {
     texts.retain(|(name, text, _)| keep(name, text));
     common::par_map(&texts, |(name, text, reject)| {
         Parsed::of(text)?;
-        Some(Seed::new(name.clone(), text.clone(), *reject))
+        Some(Seed::new(name.clone(), text.clone(), *reject, false))
     })
     .into_iter()
     .flatten()
@@ -1857,8 +1894,10 @@ impl<'s> Mut<'s> {
         format!("{base}{}", self.fresh)
     }
 
+    /// A seed of Core W: one of the surface would bring all of std that it loads.
     fn donor(&mut self) -> &'s Parsed {
-        self.seeds[self.rng.below(self.seeds.len())].parsed()
+        let core = self.seeds.partition_point(|s| !s.surface);
+        self.seeds[self.rng.below(core.max(1))].parsed()
     }
 }
 
@@ -1906,12 +1945,14 @@ pub enum Op {
     TargBorrow,
     ItemRename,
     BinderRename,
+    CarryLocal,
+    CarryParam,
     SpliceItem,
     SpliceStmt,
 }
 
 impl Op {
-    pub const ALL: [Op; 43] = [
+    pub const ALL: [Op; 45] = [
         Op::StmtDel,
         Op::StmtDup,
         Op::StmtSwap,
@@ -1953,9 +1994,16 @@ impl Op {
         Op::TargBorrow,
         Op::ItemRename,
         Op::BinderRename,
+        Op::CarryLocal,
+        Op::CarryParam,
         Op::SpliceItem,
         Op::SpliceStmt,
     ];
+
+    /// Whether it edits text (`carry`), a surface program's too.
+    pub fn is_carry(self) -> bool {
+        matches!(self, Op::CarryLocal | Op::CarryParam)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -2000,6 +2048,8 @@ impl Op {
             Op::TargBorrow => "targ-borrow",
             Op::ItemRename => "item-rename",
             Op::BinderRename => "binder-rename",
+            Op::CarryLocal => "carry-local",
+            Op::CarryParam => "carry-param",
             Op::SpliceItem => "splice-item",
             Op::SpliceStmt => "splice-stmt",
         }
@@ -2043,6 +2093,8 @@ impl Op {
             | Op::BorrowLet
             | Op::ElemWrite
             | Op::ConsumeInsert
+            | Op::CarryLocal
+            | Op::CarryParam
             | Op::BinderRename => 4,
             Op::StmtSink | Op::StmtSpawn | Op::AliasLet => 5,
             Op::StmtGuard | Op::VarRename | Op::WriteInsert => 6,
@@ -2166,10 +2218,39 @@ pub fn apply(op: Op, p: &mut Program, m: &mut Mut<'_>) -> Option<Applied> {
         Op::BinderRename => {
             with_cx(p, |p, cx| binder_rename(p, cx, m)).map(|h| Some(h.to_string()))
         }
+        Op::CarryLocal | Op::CarryParam => {
+            let (text, how) = carried(op, &weir::print::program(p), false, &mut m.rng)?;
+            *p = weir::Analysis::new("seed.w", &text).into_program().ok()?;
+            Some(Some(how))
+        }
         Op::SpliceItem => plain(with_cx(p, |p, cx| splice_item(p, cx, m))),
         Op::SpliceStmt => plain(with_cx(p, |p, cx| splice_stmt(p, cx, m))),
     }?;
     Some(Applied { op, how })
+}
+
+/// The program `text` after carry operator `op`, and how it applied.
+fn carried(op: Op, text: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)> {
+    match op {
+        Op::CarryLocal => carry::local(text, surface, rng),
+        _ => carry::param(text, surface, rng),
+    }
+}
+
+/// One to three of the carry operators among `ops` on surface program `text`; those that applied.
+pub fn carry_surface(text: &mut String, rng: &mut Rng, ops: &[Op]) -> Vec<Applied> {
+    let ops: Vec<Op> = ops.iter().copied().filter(|o| o.is_carry()).collect();
+    let len = 1 + usize::from(rng.chance(50)) + usize::from(rng.chance(25));
+    let mut out = Vec::new();
+    for _ in 0..len {
+        let Some(&op) = rng.pick(&ops) else { break };
+        if let Some((next, how)) = carried(op, text, true, rng) {
+            *text = next;
+            let how = Some(how);
+            out.push(Applied { op, how });
+        }
+    }
+    out
 }
 
 /// Applies a chain of `len` operators to `p`, each drawn by weight from `ops` (up to 8 draws

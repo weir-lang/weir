@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use super::loanstate::Spot;
-use super::places::{Landing, NODE_MOVE, RegionStore, derefs, is_handle_target, is_node};
+use super::places::{Landing, NODE_MOVE, RegionStore, is_handle_target, is_node};
 use super::*;
 
 /// The passes an outermost loop's fixpoint may run, its nested loops' passes included, before
@@ -2663,16 +2663,16 @@ impl<'p> Checker<'p> {
                 false => CapWrite::Local(root),
             });
         }
-        // Through a borrow a field holds (`*s.r`), it lands on what that borrow points at,
-        // which the root's origins name, or in a box the root holds.
+        // Through a borrow a field holds (`*s.r`, `s.r.v`), it lands on what that borrow points
+        // at, which the root's origins name, or in a box the root holds.
         let targets = if through {
             ctx.reach_atoms(flow, flow.origins(root))
-        } else if derefs(place) {
+        } else if self.passes(ctx, place, |_| true) {
             let mut t = ctx.reach_atoms(flow, flow.origins(root));
             t.insert(root);
             t
         } else if lends {
-            self.mut_reach(ctx, flow, BTreeSet::from([root]), Grain::Atoms)
+            self.mut_reach(ctx, flow, BTreeSet::from([root]))
         } else {
             BTreeSet::from([root])
         };
@@ -2708,6 +2708,8 @@ impl<'p> Checker<'p> {
             }
         }
         if !written.is_empty() {
+            // Its body is not followed here: it may write whatever a parameter lent the value.
+            ctx.note_reaches_all(&flow.reach(origins));
             let msg = || {
                 "this runs drop glue that writes, through the `&mut`s the destroyed value holds, what a cross-thread child captures".to_string()
             };
@@ -3456,7 +3458,17 @@ impl<'p> Checker<'p> {
                 }
                 _ => {
                     let typed = at.or(ctx.stood_ty(h));
-                    kept.retain(|&o| self.may_hold(ctx, flow, typed, o));
+                    // A range of elements stands for all reached through them alone (R-Disjoint):
+                    // where no borrow of an element can be held, what is held is one of that.
+                    let (mut held, past): (BTreeSet<usize>, BTreeSet<usize>) =
+                        (kept.into_iter()).partition(|&o| self.may_hold(ctx, flow, typed, o));
+                    let ranges = past.into_iter().filter(|&o| ctx.is_element(o)).collect();
+                    let below = ctx.contents(flow, &ranges).into_iter();
+                    held.extend(
+                        below
+                            .filter(|&o| !ctx.loan_marker(o) && self.may_hold(ctx, flow, typed, o)),
+                    );
+                    kept = held;
                 }
             }
             gains.entry(h).or_default().extend(kept);

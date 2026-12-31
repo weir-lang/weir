@@ -7111,6 +7111,36 @@ static int sim_strings(const uint8_t *b, size_t len, size_t *at, uint32_t n, Wei
 }
 
 // SPAWN of the record `b` (rt_dev.h): 0 and the child descriptor in `*v`, or its errno.
+// Whether `p` is an op of a descriptor itself, which what finds programs and a program it found refuse,
+// as the kernel does those of `open`'s O_PATH.
+static int sim_opaque(const WeirPending *p) {
+    switch (p->op) {
+    case WEIR_DEV_RECV:
+    case WEIR_DEV_SEND:
+    case WEIR_DEV_READ_AT:
+    case WEIR_DEV_WRITE_AT:
+    case WEIR_DEV_ACCEPT:
+    case WEIR_DEV_POLL:
+    case WEIR_DEV_SHUTDOWN:
+    case WEIR_DEV_SOCKNAME:
+    case WEIR_DEV_SEND_TO:
+    case WEIR_DEV_RECV_FROM:
+    case WEIR_DEV_SET_OPTION:
+    case WEIR_DEV_GET_OPTION:
+    case WEIR_DEV_SIZE:
+    case WEIR_DEV_SET_SIZE:
+    case WEIR_DEV_LOCK:
+    case WEIR_DEV_SYNC:
+    case WEIR_DEV_LIST:
+    case WEIR_DEV_FSTAT: {
+        const WeirDesc *d = desc_of(pending_fd(p));
+        return d->kind == DESC_SEARCH || (d->kind == DESC_FILE && !d->read && !d->write);
+    }
+    default:
+        return 0;
+    }
+}
+
 // FIND_PROGRAM: `name` in the simulated system's own directory of programs, `bin` at the tree's root.
 static int sim_find_program(int64_t fd, const uint8_t *name, size_t n, int64_t *v) {
     if (desc_of(fd)->kind != DESC_SEARCH || n == 0 || memchr(name, '/', n) || memchr(name, 0, n) ||
@@ -7456,6 +7486,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
     int bad = sim_operand_err(p);
     if (bad) return res_err(bad);
     int64_t v = 0;
+    if (sim_opaque(p)) return res_err(EBADF);
     switch (p->op) {
     case WEIR_DEV_CLOSE:
         // The simulated tree loses nothing on its way to the device: every close is `Ok`.

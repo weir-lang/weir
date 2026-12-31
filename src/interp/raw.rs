@@ -731,7 +731,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     self.raw_writable(a, name)?;
                 }
                 let acc = self.access_in(&place, write, Zone::past(past));
-                self.note_lent_at(&place, write);
                 Ok(Mode::Ret(Value::Ref(Rc::new(place), acc)))
             }
             // A use of the view: its walk checks its slots (frozen-referent), and the pointer
@@ -779,7 +778,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let mut place = Place::at(Root::Raw(a, k));
                 place.via = via;
                 let acc = self.access_in(&place, write, Zone::past(past));
-                self.note_lent_at(&place, write);
                 Ok(Mode::Ret(Value::Ref(Rc::new(place), acc)))
             }
             RawOp::PtrWrite => {

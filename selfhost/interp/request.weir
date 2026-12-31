@@ -18,7 +18,7 @@ use interp::value::{ObjId, Value};
 use interp::watch::{Watch, Watching};
 use interp::world::{Choice, Choose, World};
 use rt::simdev::{Addr, Fate, Handle, can_be, resolved};
-use rt::simfs::{ENOENT, Refused};
+use rt::simfs::{ENOENT, ENOSYS, Refused};
 use token::{IntTy};
 
 // How many of the bytes it could move an operation moves.
@@ -183,9 +183,39 @@ fn listed(b: &[u8], n: usize) -> &[u8] with Panic {
     &b[..end]
 }
 
+const EBADF: i64 = 9;
 const EINVAL: i64 = 22;
 const ENOTSOCK: i64 = 88;
 const ERANGE: i64 = 34;
+
+// Why the host's descriptor `fd`, which is no socket, takes no op of one.
+fn no_socket(fd: u32) -> Refused with World {
+    Refused::Errno(if is_refused(fd) { EBADF } else { ENOTSOCK })
+}
+
+// Whether the host refuses to tell of its descriptor `fd`.
+fn is_refused(fd: u32) -> Bool with World {
+    device(Fstat, fd, b"", b"", [0, 0], &mut [0u8; 128]) is Some(Err(EBADF))
+}
+
+// Whether `d` is an operation on its descriptor itself, which one of a search path or of a program that
+// one found refuses, as the kernel does those of `open`'s `O_PATH`.
+fn is_itself(d: Device) -> Bool {
+    d is Recv
+        | Send
+        | ReadAt
+        | WriteAt
+        | Accept
+        | Poll
+        | Shutdown
+        | Sockname
+        | Device::Size
+        | SetSize
+        | Lock
+        | Sync
+        | List
+        | Fstat
+}
 
 // Asks the host for `d`, as `asked` does the device; `None` where it is not the host's: it names no
 // descriptor of the host's, or the run has none of the host's files.
@@ -262,13 +292,17 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         },
         Send if is_child => a = view(m, args[1]),
         Cwd | Size | Sync | Realtime | SearchPath => (),
+        // The host says so of a program's by its metadata, which it refuses of no other.
+        Recv | Send | Accept | Shutdown | Sockname | Poll if !is_child && is_refused(fd) => {
+            return Some(Err(Refused::Errno(EBADF)))
+        },
         // No other descriptor of the host's is a socket.
         Recv | Send | Accept => return Some(Err(Refused::Errno(EINVAL))),
         SetOption if !can_be(int(args[1]), int(args[2])) => {
             return Some(Err(Refused::Errno(EINVAL)))
         },
         GetOption if !(1 <= int(args[1]) <= 5) => return Some(Err(Refused::Errno(EINVAL))),
-        SetOption | GetOption => return Some(Err(Refused::Errno(ENOTSOCK))),
+        SetOption | GetOption => return Some(Err(no_socket(fd))),
         Shutdown | Sockname => return Some(Err(Refused::Errno(ENOTSOCK))),
         Poll => {
             let mask = int(args[1]);
@@ -284,10 +318,10 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
             let to = view(m, args[2]);
             let of = catch(|| Addr::of_record(&to));
             let named = if let Ok(to) = of { to.port != 0 } else { false };
-            return Some(Err(Refused::Errno(if named { ENOTSOCK } else { EINVAL })))
+            return Some(Err(if named { no_socket(fd) } else { Refused::Errno(EINVAL) }))
         },
         RecvFrom => return Some(
-            Err(Refused::Errno(if room(args[2]) < 24 { ERANGE } else { ENOTSOCK })),
+            Err(if room(args[2]) < 24 { Refused::Errno(ERANGE) } else { no_socket(fd) }),
         ),
         Spawn => {
             let Value::Fd(cwd) = task::followed(m, args[1]).0 else { return Some(Err(ENOSYS)) };
@@ -433,6 +467,9 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
     Watching,
     Choose,
 {
+    if is_itself(d) && m.device.sim.is_opaque(handle(m, args[0])) {
+        return Err(Refused::Errno(EBADF))
+    };
     match d {
         Recv => {
             let fd = handle(m, args[0]);

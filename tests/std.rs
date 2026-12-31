@@ -850,9 +850,9 @@ const SEARCHED_WORLDS: [Searched; 19] = [
         paths: 7,
         want: &[
             "value 12",
-            "value 21",
             "value 122",
             "value 1",
+            "value 21",
             "value 112",
             "value 2",
         ],

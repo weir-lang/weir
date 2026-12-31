@@ -1540,6 +1540,12 @@ impl<'p> Index<'p> {
     pub(in crate::check) fn may_write_into(&self, holder: &Ty, storage: &Ty) -> bool {
         self.borrows_into(holder, storage, true)
     }
+    /// Whether a borrow a value of type `holder` holds, or one below it, may be of a `fn` value.
+    pub(in crate::check) fn may_point_at_code(&self, holder: &Ty) -> bool {
+        !self.expansive.is_empty()
+            || (self.pointees(holder, false))
+                .is_none_or(|ps| ps.iter().any(|p| matches!(p, Ty::Fn(..) | Ty::Param(_))))
+    }
     /// The answer reads the two types and the declarations alone, and a call asks it of each
     /// argument's storage and every node it hands: kept by the types' numbers. A pair naming no
     /// declaration walks no field, so is not worth keeping.

@@ -792,6 +792,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(self.result_val(result_targs(op), Err(Value::Int(errno))));
         }
         let res: Result<Value<'p>, i64> = match op {
+            _ if self.refuses(op, &args) => Err(super::files::EBADF),
             DeviceOp::Resolve => self.resolve_host(&args[0], &args[1])?,
             DeviceOp::Bind => self.bind(&args, label)?,
             DeviceOp::SendTo => self.send_to(&args, count)?,
@@ -1152,7 +1153,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(match &self.fds[s] {
             Desc::Udp(_) => Ok(s),
             Desc::Listener(_) | Desc::Conn(_) => Err(EINVAL),
-            _ => Err(ENOTSOCK),
+            other => Err(other.no_socket()),
         })
     }
 

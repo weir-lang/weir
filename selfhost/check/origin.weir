@@ -29,7 +29,7 @@ use check::ranges;
 use check::ranges::{Ranged};
 use check::stray::{Literal};
 use check::row::{Follow, Unit_, callback};
-use check::droprow::{takers};
+use check::droprow::{takers, wants};
 use check::tied::{answers_lent};
 use check::types::{EffectId, ERROR, Inst, Region, Ty, TyId};
 use elab::name;
@@ -1747,19 +1747,20 @@ fn instances(cx: &mut Cx, i: Instance) -> InstId with Alloc, Panic {
     id
 }
 
-// The instances that the glue of a value of type `t` is given: for each capability it takes the one of
-// `named`, or else the innermost in scope, of its effect (R-DropRow clause 9). Those named, where it
-// takes none or one is not found.
+// The instances that the glue of a value of type `t` is given: for each capability that its own `drop` takes,
+// in the order of that, and then for each that the `drop` of a value in it takes, the one of `named`, or else
+// the innermost in scope, of its effect (R-DropRow clause 9). The others named come last.
 fn of_glue(cx: &mut Cx, t: TyId, named: &[InstId]) -> Buf<InstId> with Alloc, Panic {
     let out: Buf<InstId> = Buf::new();
-    let all = Buf::from_slice(named);
-    let Ty::Named(d, _, _) = cx.ty(t) else { return all };
-    let takes = cx.prog.data(d).drop ?? return all;
-    if takes.count() == 0 { return all };
     let around: Buf<CapId> = Buf::new();
     cx.caps_in(&mut around);
-    for k in 0..takes.count() {
-        let want = (rows(&cx.prog.caps, takes)[k].ty ?? return all).effect;
+    let asked: Buf<EffectId> = Buf::new();
+    if let Ty::Named(d, _, _) = cx.ty(t) && let Some(takes) = cx.prog.data(d).drop {
+        for p in rows(&cx.prog.caps, takes) { if let Some(t) = p.ty { asked.push(t.effect) } }
+    };
+    let own = asked.len();
+    asked.extend_from_slice(&wants(cx, t));
+    for &want in &asked, k in 0usize.. {
         let given: Option<InstId> = None;
         for &i in named {
             let of = cx.here.trace.insts[i.0].of;
@@ -1770,7 +1771,8 @@ fn of_glue(cx: &mut Cx, t: TyId, named: &[InstId]) -> Buf<InstId> with Alloc, Pa
                 given = Some(instance_of_cap(cx, c))
             }
         };
-        out.push(given ?? return all)
+        let i = given ?? continue;
+        if k < own || !out.contains(&i) { out.push(i) }
     };
     for i in named { if !out.contains(i) { out.push(*i) } };
     out
@@ -2433,6 +2435,12 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
             let field = cx.here.fields.iter().any(|f| f.1 == p.root);
             if field && !named.contains(&p.root) { named.push(p.root) }
         };
+        // The glue of what it ends runs in it.
+        if let Act::Ends(_, caps) = cx.here.trace.rows[i].act && is_own {
+            for &k in rows(&cx.here.trace.deps, caps) {
+                if !entered.contains(&k) { entered.push(k) }
+            }
+        };
         match cx.here.trace.rows[i].act {
             Names(l) | Gone(l, _) | Ends(l, _) | Owns(l, _) | Code(l) => {
                 if let Act::Gone(_, u) = cx.here.trace.rows[i].act && taken.contains(&u) {
@@ -2893,11 +2901,11 @@ pub fn made_by(cx: &mut Cx) -> &Makers with Alloc, Panic {
 const FOLLOWED: usize = 64;
 
 // The handles that the borrow `v` may point past, on any path: as its literal says, those of the locals it is
-// read from and, where a call answers one of a mutex, those by which what that was handed leads to one.
+// read from and, where a call answers one that leads to a mutex, those by which what that was handed leads to one.
 pub fn handles_of(cx: &mut Cx, v: ValId) -> Buf<TyId> with Alloc, Panic {
     let out: Buf<TyId> = Buf::new();
     let (left, met): (Buf<(ValId, Bool)>, Buf<ValId>) = (Buf::new(), Buf::new());
-    let locked = if v == NONE { None } else { payload_of(cx, cx.here.trace.val(v).0) };
+    let locked = if v == NONE { Buf::new() } else { payloads_of(cx, cx.here.trace.val(v).0) };
     left.push((v, false));
     made_by(cx);
     while let Some((v, called)) = left.pop() {
@@ -2916,14 +2924,20 @@ pub fn handles_of(cx: &mut Cx, v: ValId) -> Buf<TyId> with Alloc, Panic {
                 Answers(_, vs) => (vs, true),
                 _ => continue,
             };
-            if called && locked.is_none() { continue };
+            if called && locked.is_empty() { continue };
             for &u in rows(&cx.here.trace.lists, vs) { left.push((u, called)) }
         };
         for &p in &places {
-            if let Some(h) = p.handle && !called && !out.contains(&h) { out.push(h) };
+            if let Some(h) = p.handle {
+                if !called {
+                    if !out.contains(&h) { out.push(h) }
+                } else {
+                    for &u in &locked { locks_past(cx, h, u, &mut out) }
+                }
+            };
             if !called && (p.handle.is_some() || p.past) { continue };
-            if let (true, Some(u)) = (called && is_local(p.root) && p.root != SELF, locked) {
-                locks_past(cx, cx.local_of(p.root).ty, u, &mut out)
+            if called && is_local(p.root) && p.root != SELF {
+                for &u in &locked { locks_past(cx, cx.local_of(p.root).ty, u, &mut out) }
             };
             let made = cx.here.made.as_ref() ?? return out;
             for &(_, r) in made.of_local(p.root) {
@@ -2937,10 +2951,18 @@ pub fn handles_of(cx: &mut Cx, v: ValId) -> Buf<TyId> with Alloc, Panic {
     out
 }
 
-// What the mutex holds that a borrow of type `t` is of.
-fn payload_of(cx: &Cx, t: TyId) -> Option<TyId> with Panic {
-    let Ty::Borrow(_, m) = cx.ty(t) else { return None };
-    if let Ty::Mutex(u) = cx.ty(m) { Some(u) } else { None }
+// What the mutexes hold that a borrow of type `t` leads to.
+fn payloads_of(cx: &mut Cx, t: TyId) -> Buf<TyId> with Alloc, Panic {
+    let out: Buf<TyId> = Buf::new();
+    // One in the payload itself is not where the borrow points.
+    if let Ty::Borrow(_, m) = cx.ty(t) && let Ty::Mutex(u) = cx.ty(m) {
+        out.push(u);
+        return out
+    };
+    for p in &holds::positions(cx, t).list {
+        if p.kind is Lock && p.lent && !out.contains(&p.ty) { out.push(p.ty) }
+    };
+    out
 }
 
 // Adds the handles past which a value of type `t` leads to a mutex that may hold a `u`.

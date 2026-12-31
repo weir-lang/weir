@@ -207,16 +207,6 @@ fn points_away(t: &Ty) -> bool {
     matches!(t, Ty::Borrow(..) | Ty::RRef(..) | Ty::Gen(..) | Ty::Rc(..))
 }
 
-/// Whether `place` dereferences on its path: through a borrow a field of its root holds
-/// (`*s.r`), its storage is that borrow's referent, which the root's origins name.
-pub(super) fn derefs(place: &Expr) -> bool {
-    match &place.kind {
-        ExprKind::Deref(..) => true,
-        ExprKind::Field(b, _) | ExprKind::ReflectField(b, _) => derefs(b),
-        _ => false,
-    }
-}
-
 impl<'p> Checker<'p> {
     /// Whether a value of `t` may be storage of a type parameter's instance: `t` names a type
     /// parameter and is not `copy`, so an instance may make it a value in any region.
@@ -1211,9 +1201,12 @@ impl<'p> Checker<'p> {
             let reached = flow.reach(flow.origins(x));
             let own = |n: &usize| flow.origins(*n).contains(n);
             let selfish = own(&x) || reached.iter().any(own);
-            let loans = (reached.into_iter())
-                .filter(|l| ctx.nodes.loans.contains_key(l))
-                .collect();
+            let held = (reached.into_iter()).filter(|l| ctx.nodes.loans.contains_key(l));
+            // The loan of a range is held by what the call lent it to, not by the range.
+            let of = (ctx.nodes.loans.iter())
+                .filter(|(_, l)| ctx.is_element(x) && l.base.contains(&x))
+                .map(|(&l, _)| l);
+            let loans = held.chain(of).collect();
             (loans, selfish)
         };
         for &w in writers {
@@ -1346,6 +1339,15 @@ impl<'p> Checker<'p> {
                         })
                     });
                 apart.extend(holders.map(|h| (v, h)));
+            }
+        }
+        // A range of elements depends on the shape of the storage it lies in; one behind that
+        // storage's `&mut`s changes no element (R-Disjoint clause 2).
+        for &t in targets {
+            if let Some(&v) = ctx.nodes.variants.get(&t) {
+                let behind = (ctx.nodes.elements.keys().copied())
+                    .filter(|&e| ctx.element_storage(e).all(|s| s != t));
+                apart.extend(behind.map(|e| (v, e)));
             }
         }
         for v in hit {

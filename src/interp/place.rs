@@ -291,7 +291,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// `through`). A shared borrow taken inside what a shared borrow freezes, outside handles
     /// and handler state, is a read through that one and keeps its stamp: a use of it observes
     /// what that borrow's would, a write since that borrow was taken included (frozen-referent).
-    pub(super) fn access_in(&self, p: &Place<'_>, write: bool, zone: Zone) -> Access {
+    pub(super) fn access_in(&mut self, p: &Place<'p>, write: bool, zone: Zone) -> Access {
+        if !write {
+            self.note_lent(p);
+        }
         let lies = match zone.freeze {
             Freeze::Handle(_) => Lies::Handle,
             Freeze::State(_) => Lies::Own,
@@ -638,7 +641,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let deeper = self.walk_open_in(&p, &mut zone)?.1;
         let p = deeper.unwrap_or(p);
         let a = self.access_in(&p, write, zone);
-        self.note_lent_at(&p, write);
         Ok(Value::Ref(Rc::new(p), a))
     }
 
@@ -1093,27 +1095,33 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         Ok(())
     }
 
-    /// A borrow of place `p`, a resolved one, was made, `write` or shared: an array it lies
-    /// below whole, through its view or an element step, is lent (`note_lent`).
-    pub(super) fn note_lent_at(&mut self, p: &Place<'p>, write: bool) {
-        if write {
-            return;
+    /// A shared borrow of place `p`, a resolved one, was made: it may later be checked against
+    /// single element writes of each array that it lies below whole, through its view or an
+    /// element step, so from here on they are recorded one by one (`Obj::lent`, `stamp_write`).
+    fn note_lent(&mut self, p: &Place<'p>) {
+        if let Root::Raw(a, _) | Root::RawSlice(a, ..) = p.root
+            && let Some(o) = self.raw[a].elems
+        {
+            self.objs[o].record_elems();
         }
-        let o = match p.root {
-            Root::Raw(a, _) | Root::RawSlice(a, ..) => self.raw[a].elems,
-            Root::Obj(o) if matches!(p.path.first(), Some(PathStep::Elem(_))) => Some(o),
-            _ => (p.path.iter().position(|s| matches!(s, PathStep::Elem(_)))).and_then(|k| {
-                let prefix = Place {
-                    root: p.root,
-                    path: p.path[..k].to_vec(),
-                    via: p.via,
-                };
-                let (s, _) = self.walk(&prefix).ok()?;
-                self.slot_val(s).and_then(Value::object)
-            }),
-        };
-        if let Some(o) = o {
-            self.note_lent(o, write);
+        for (k, step) in p.path.iter().enumerate() {
+            if !matches!(step, PathStep::Elem(_)) {
+                continue;
+            }
+            let array = match (p.root, k) {
+                (Root::Obj(o), 0) => Some(o),
+                _ => {
+                    let above = Place {
+                        root: p.root,
+                        path: p.path[..k].to_vec(),
+                        via: p.via,
+                    };
+                    (self.walk(&above).ok()).and_then(|(s, _)| self.slot_val(s)?.object())
+                }
+            };
+            if let Some(o) = array {
+                self.objs[o].record_elems();
+            }
         }
     }
 
