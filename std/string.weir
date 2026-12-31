@@ -476,6 +476,16 @@ fn decode_at(b: &[u8], i: usize) -> Option<(char, usize)> {
     Some((unsafe { char::from_u32_unchecked(c) }, w))
 }
 
+// `decode_at` where the lead byte at `i`, `b0`, is not ASCII: what the iterators call past their own
+// test for ASCII, which is small enough for a loop over the characters to take in.
+fn decode_multi(b: &[u8], i: usize, b0: u32) -> (u32, usize) {
+    let c = cont_bits(b, i +% 1);
+    if b0 < 224 { return ((b0 & 31) << 6 | c, 2) };
+    let c = c << 6 | cont_bits(b, i +% 2);
+    if b0 < 240 { return ((b0 & 15) << 12 | c, 3) };
+    ((b0 & 7) << 18 | c << 6 | cont_bits(b, i +% 3), 4)
+}
+
 // Writes the UTF-8 encoding of scalar value `c` right-aligned in `e`, its last byte at 3, and
 // answers where its lead byte is (3 for ASCII, 0 for four bytes).
 fn encode_tail(c: u32, e: &mut [u8; 4]) -> usize {
@@ -509,9 +519,12 @@ impl Iterator for Chars {
     type Item = char;
 
     fn next(&mut self) -> Option<char> {
-        let (c, w) = decode_at(self.b, self.i)?;
-        self.i +%= w;
-        Some(c)
+        let (b, i) = (self.b, self.i);
+        if i >= b.len() { return None };
+        let b0 = u32::from(b[i]);
+        let (c, w) = if b0 < 128 { (b0, 1usize) } else { decode_multi(b, i, b0) };
+        self.i = i +% w;
+        Some(unsafe { char::from_u32_unchecked(c) })
     }
 }
 
@@ -525,10 +538,12 @@ impl Iterator for CharIndices {
     type Item = (usize, char);
 
     fn next(&mut self) -> Option<(usize, char)> {
-        let i = self.i;
-        let (c, w) = decode_at(self.b, i)?;
+        let (b, i) = (self.b, self.i);
+        if i >= b.len() { return None };
+        let b0 = u32::from(b[i]);
+        let (c, w) = if b0 < 128 { (b0, 1usize) } else { decode_multi(b, i, b0) };
         self.i = i +% w;
-        Some((i, c))
+        Some((i, unsafe { char::from_u32_unchecked(c) }))
     }
 }
 
@@ -827,20 +842,46 @@ impl<r> String in r {
     /// is appended whole, so an allocation that aborts leaves the text of a prefix of `b`.
     pub fn push_utf8_lossy(&mut self, b: &[u8]) with Alloc in r {
         let n = b.len();
+        if n == 0 { return };
+        // One character past ASCII.
+        if 2 <= n <= 4 && seq_at(b, 0) == n { return self.push_run(b) };
         self.bytes.reserve(n);
         let i = 0usize;
+        // A few bytes of ASCII, as a word is, cost less one by one.
+        while i < n && i < 8 && b[i] < 128 {
+            self.bytes.push(b[i]);
+            i += 1
+        };
         while i < n {
-            let w = seq_at(b, i);
+            // A run of whole characters is copied at once. It is read a character at a time until
+            // it is long enough to pay for a call of the vector check.
+            let from = i;
+            let w = 0usize;
+            while i < n {
+                w = seq_at(b, i);
+                if w == 0 { break };
+                i +%= w;
+                if 128 <= i -% from && i < n {
+                    i +%= utf8_prefix(&b[i..]);
+                    break
+                }
+            };
+            if from < i <= n { self.push_run(&b[from..i]) };
             if w == 0 {
                 self.push('\u{FFFD}');
-                i +%= subpart_at(b, i);
-            } else {
-                let e = i +% w;
-                for k in i..e {
-                    if k < n { self.bytes.push(b[k]) on_abort { self.unpush(k -% i) } }
-                };
-                i = e;
+                i +%= subpart_at(b, i)
             }
+        }
+    }
+
+    // `push_valid` of what is often a character or two, for which a call of the copy costs more.
+    fn push_run(&mut self, b: &[u8]) with Alloc in r {
+        match b {
+            [x, y, z] => self.push_valid(&[*x, *y, *z]),
+            [x] => self.bytes.push(*x),
+            [x, y] => self.push_valid(&[*x, *y]),
+            [x, y, z, t] => self.push_valid(&[*x, *y, *z, *t]),
+            _ => self.push_valid(b),
         }
     }
 
@@ -852,25 +893,18 @@ impl<r> String in r {
             self.bytes.push(c.wrap::<u8>());
         } else if c < 2048 {
             self.bytes.push((192 | c >> 6).wrap::<u8>());
-            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(1) };
-        } else if c < 65536 {
-            self.bytes.push((224 | c >> 12).wrap::<u8>());
-            self.bytes.push((128 | c >> 6 & 63).wrap::<u8>()) on_abort { self.unpush(1) };
-            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(2) };
-        } else {
-            self.bytes.push((240 | c >> 18).wrap::<u8>());
-            self.bytes.push((128 | c >> 12 & 63).wrap::<u8>()) on_abort { self.unpush(1) };
-            self.bytes.push((128 | c >> 6 & 63).wrap::<u8>()) on_abort { self.unpush(2) };
-            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort { self.unpush(3) };
-        }
-    }
-
-    // Drops the last `k` bytes, at most three: the part of a character an aborted `push` wrote.
-    fn unpush(&mut self, k: usize) {
-        for _ in 0..3 {
-            if k > 0 {
+            self.bytes.push((128 | c & 63).wrap::<u8>()) on_abort {
                 let _ = self.bytes.pop();
-                k -%= 1
+            };
+        } else {
+            // An array of each length, so that its copy is a store and no call.
+            let (x, y, z) = (c >> 12 & 63, c >> 6 & 63, c & 63);
+            let (y, z) = ((128 | y).wrap::<u8>(), (128 | z).wrap::<u8>());
+            if c < 65536 {
+                self.bytes.extend_from_slice(&[(224 | x).wrap::<u8>(), y, z])
+            } else {
+                let lead = (240 | c >> 18).wrap::<u8>();
+                self.bytes.extend_from_slice(&[lead, (128 | x).wrap::<u8>(), y, z])
             }
         }
     }
@@ -1072,32 +1106,6 @@ impl<r> String in r {
         self.push_fmt(&padded(x, fill, 3, width, 0))
     }
 
-    /// Appends `c` as Rust's `{:?}` writes a `char`: quoted, with `\0`, `\t`, `\n`, `\r`, `\'`
-    /// and `\\` for those, and `\u{…}` (lowercase hex) for every other control character
-    /// (U+0000 to U+001F, U+007F to U+009F); any other character as itself.
-    pub fn push_debug_char(&mut self, c: char) with Alloc in r {
-        self.push('\'');
-        match c {
-            '\0' => self.push_str("\\0"),
-            '\t' => self.push_str("\\t"),
-            '\n' => self.push_str("\\n"),
-            '\r' => self.push_str("\\r"),
-            '\'' => self.push_str("\\'"),
-            '\\' => self.push_str("\\\\"),
-            _ => {
-                let v = u32::from(c);
-                if v < 0x20 || v in 0x7f..0xa0 {
-                    self.push_str("\\u{");
-                    self.push_fmt(&int_fmt(&v, ' ', 256, 0));
-                    self.push('}')
-                } else {
-                    self.push(c)
-                }
-            },
-        };
-        self.push('\'')
-    }
-
     /// Appends `x` in fixed notation with `digits` fraction digits: its exact value rounded
     /// half to even, as Rust's `{:.N}` prints it; a `-` on any negative value (`-0.0`, and one
     /// that rounds to zero, included); `NaN`, `inf` and `-inf` as `Display` writes them. An
@@ -1112,7 +1120,17 @@ impl<r> String in r {
     /// one allocation of its length first, more where a mapping grows the text.
     pub fn to_lowercase(&self) -> String in r with Alloc in r {
         let out: String in r = String::with_capacity(self.bytes.len());
-        for c in self.chars() { for d in to_lowercase(c) { out.push(d) } };
+        let b = self.as_bytes();
+        let i = 0usize;
+        // All of a text that is ASCII.
+        while i < b.len() && b[i] < 128 {
+            out.bytes.push(ascii_lower(b[i]));
+            i += 1
+        };
+        while let Some((c, w)) = decode_at(b, i) {
+            for d in to_lowercase(c) { out.push(d) };
+            i +%= w
+        };
         out
     }
 
@@ -1120,7 +1138,16 @@ impl<r> String in r {
     /// (Rust's `str::to_uppercase`): `ß` becomes `SS`.
     pub fn to_uppercase(&self) -> String in r with Alloc in r {
         let out: String in r = String::with_capacity(self.bytes.len());
-        for c in self.chars() { for d in to_uppercase(c) { out.push(d) } };
+        let b = self.as_bytes();
+        let i = 0usize;
+        while i < b.len() && b[i] < 128 {
+            out.bytes.push(ascii_upper(b[i]));
+            i += 1
+        };
+        while let Some((c, w)) = decode_at(b, i) {
+            for d in to_uppercase(c) { out.push(d) };
+            i +%= w
+        };
         out
     }
 
@@ -1276,9 +1303,9 @@ impl<r> String in r {
     }
 
     /// A copy in its region with each non-overlapping occurrence of `from`, found from the
-    /// front, replaced by `to` (Rust's `replace`); `None` when `from` or `to` is not UTF-8, or
-    /// `from` is empty and `to` is not (Rust's empty pattern matches between characters: use
-    /// `Str::replace`). The pieces between matches are copied with no second check.
+    /// front, replaced by `to` (Rust's `replace`), an empty `from` matching between characters and
+    /// at both ends, as [`Str::replace`]'s does; `None` when `from` or `to` is not UTF-8. The
+    /// pieces between matches are copied with no second check.
     ///
     /// ```weir
     /// use std::string::{String};
@@ -1300,8 +1327,11 @@ impl<r> String in r {
         let n = b.len();
         let m = from.len();
         if m == 0 {
-            if 0 < to.len() { return None };
-            out.push_valid(b);
+            out.push_utf8(tv);
+            for c in self.chars() {
+                out.push(c);
+                out.push_utf8(tv)
+            };
             return Some(out)
         };
         let v = Utf8View { b };
@@ -1999,8 +2029,9 @@ handler Room(mut w: &mut [u8], mut len: &mut usize, mut lost: &mut usize) for Fm
     }
 }
 
-/// Writes `x` formatted to standard output: in one write when its text is at most 1 KiB, so
-/// another thread's text does not land inside it, else a run at a time. No allocation.
+/// Writes `x` formatted to standard output, 1 KiB at a time: a text no longer than that, with the
+/// newline [`println`] adds, is one write, so another thread's text does not land inside it. No
+/// allocation.
 pub fn print<T: Display>(x: &T) with Stdout {
     print_text(x, false)
 }
@@ -2028,44 +2059,65 @@ pub fn println<T: Display>(x: &T) with Stdout {
 }
 
 // Formats `x` into a window on the stack and writes it, a newline after it when `nl`, in one
-// write when they fit; else writes each run as it comes.
+// write when they fit; else formats it again and writes the window each time it is full and at the
+// end. Two passes, since a sink that may write costs a short text a tenth more.
 fn print_text<T: Display>(x: &T, nl: Bool) with Stdout {
     let w = [0u8; 1024];
     let n = fit(x, &mut w);
-    if n < w.len() {
-        let m = if nl {
+    if n < w.len() || n == w.len() && !nl {
+        let m = if nl && n < w.len() {
             w[n] = b'\n';
             n +% 1
         } else {
             n
         };
-        if m <= w.len() { Stdout.write_bytes(&w[..m]) }
-    } else {
-        with ToStdout { x.fmt() };
-        if nl { Stdout.write("\n") }
-    }
+        if m <= w.len() { Stdout.write_bytes(&w[..m]) };
+        return
+    };
+    n = 0;
+    with ToStdout(&mut w, &mut n) {
+        x.fmt();
+        if nl { put_str("\n") }
+    };
+    let end = n;
+    if end <= w.len() { Stdout.write_bytes(&w[..end]) }
 }
 
-// `print`'s sink for a text past its window: each run goes to standard output, copied through a
-// chunk on the stack. (Handing `s`'s own bytes to `Stdout` makes the token fail `Display`'s
-// canonical bound, R-Bound, decision 10449.)
-handler ToStdout for Fmt with Stdout {
+// Appends `b`, text, to the `n` bytes `w` holds, as many whole characters as it has room for; how
+// many bytes of `b` they are. A write that ends inside a character is shown as two that are none, by
+// a terminal and in the interpreter's trace.
+fn hold(w: &mut [u8], n: usize, b: &[u8]) -> usize ensures result <= b.len {
+    if w.len() < n { return 0 };
+    let room = &mut w[n..];
+    let k = if b.len() <= room.len() { b.len() } else { floor_char_boundary(b, room.len()) };
+    if room.len() < k || b.len() < k { return 0 };
+    let d = &mut room[..k];
+    let s = &b[..k];
+    if d.len() == s.len() { d.copy_from_slice(s) };
+    k
+}
+
+// `print`'s sink for a text past its window: `*n` bytes of `w` are text not yet written. (Handing
+// `s`'s own bytes to `Stdout` makes the token fail `Display`'s canonical bound, R-Bound, decision
+// 10449.)
+handler ToStdout(mut w: &mut [u8], mut n: &mut usize) for Fmt with Stdout {
     tail fn put(s) {
         let b = s.bytes();
-        let c = [0u8; 256];
-        let i = 0usize;
-        while i < b.len() {
-            copy_window(&mut c, i, 0, b);
-            let n = b.len() -% i;
-            let m = if n < c.len() { n } else { c.len() };
-            Stdout.write_bytes(&c[..m]);
-            i +%= m
+        loop {
+            let k = hold(&mut *self.w, *self.n, b);
+            let n = *self.n +% k;
+            *self.n = n;
+            if k == b.len() { return };
+            b = &b[k..];
+            let w = &*self.w;
+            if n <= w.len() { Stdout.write_bytes(&w[..n]) };
+            *self.n = 0
         }
     }
 }
 
-/// Writes `x` formatted to standard error, as [`print`] writes to standard output: in one
-/// write when its text is at most 1 KiB, else a run at a time. No allocation.
+/// Writes `x` formatted to standard error, as [`print`] writes to standard output: 1 KiB at a
+/// time, and a text no longer than that in one write. No allocation.
 pub fn eprint<T: Display>(x: &T) with Stderr {
     eprint_text(x, false)
 }
@@ -2080,32 +2132,38 @@ pub fn eprintln<T: Display>(x: &T) with Stderr {
 fn eprint_text<T: Display>(x: &T, nl: Bool) with Stderr {
     let w = [0u8; 1024];
     let n = fit(x, &mut w);
-    if n < w.len() {
-        let m = if nl {
+    if n < w.len() || n == w.len() && !nl {
+        let m = if nl && n < w.len() {
             w[n] = b'\n';
             n +% 1
         } else {
             n
         };
-        if m <= w.len() { Stderr.write_bytes(&w[..m]) }
-    } else {
-        with ToStderr { x.fmt() };
-        if nl { Stderr.write("\n") }
-    }
+        if m <= w.len() { Stderr.write_bytes(&w[..m]) };
+        return
+    };
+    n = 0;
+    with ToStderr(&mut w, &mut n) {
+        x.fmt();
+        if nl { put_str("\n") }
+    };
+    let end = n;
+    if end <= w.len() { Stderr.write_bytes(&w[..end]) }
 }
 
 // `eprint`'s sink for a text past its window, as `ToStdout` is `print`'s.
-handler ToStderr for Fmt with Stderr {
+handler ToStderr(mut w: &mut [u8], mut n: &mut usize) for Fmt with Stderr {
     tail fn put(s) {
         let b = s.bytes();
-        let c = [0u8; 256];
-        let i = 0usize;
-        while i < b.len() {
-            copy_window(&mut c, i, 0, b);
-            let n = b.len() -% i;
-            let m = if n < c.len() { n } else { c.len() };
-            Stderr.write_bytes(&c[..m]);
-            i +%= m
+        loop {
+            let k = hold(&mut *self.w, *self.n, b);
+            let n = *self.n +% k;
+            *self.n = n;
+            if k == b.len() { return };
+            b = &b[k..];
+            let w = &*self.w;
+            if n <= w.len() { Stderr.write_bytes(&w[..n]) };
+            *self.n = 0
         }
     }
 }
