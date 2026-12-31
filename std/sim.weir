@@ -27,7 +27,7 @@ pub handler SimClock(mut t: Int) for Clock {
         self.t
     }
     tail fn sleep(d: Int) {
-        if d > 0 { self.t = self.t +% d }
+        if d > 0 { self.t = self.t +| d }
     }
 }
 
@@ -39,8 +39,8 @@ pub handler SimClock(mut t: Int) for Clock {
 /// span `WallClock` counts (1677 to 2262) saturates.
 pub handler SimWallClock(start: Timestamp): shared for WallClock with Clock {
     fn now() {
-        let s = self.start;
-        s.as_secs() *| 1000000000 +| Int::from(s.subsec_nanos()) +| Clock.now()
+        let t = self.start.saturating_add(Duration::from_nanos(Clock.now()));
+        t.duration_since(Timestamp::UNIX_EPOCH).as_nanos()
     }
 }
 
@@ -78,19 +78,20 @@ fn scripted(input: &[u8], at: usize, b: &mut [u8], line: Bool) -> usize {
 
 // The state is an atomic, so the token is portable and an executor that draws its schedule from
 // it (`world`'s) keeps a portable token of its own.
-/// A linear congruential generator from `seed`: each number is the next state, in
-/// `0..2147483648`. Install it as `with SimRandom(atomic(42)) { … }`; one seed, one sequence (where
-/// draws do not race, as on `world`'s one thread).
+/// SplitMix64 from `seed` [Steele, Lea and Flood, 2014]: 63 uniform bits a number, the low ones as
+/// good as the high, so `next() % n` is a fair pick. Install it as `with SimRandom(atomic(42)) { … }`;
+/// one seed, one sequence (where draws do not race, as on `world`'s one thread).
 pub handler SimRandom(seed: Atomic<Int>): shared for Random {
     fn next() {
-        let s = self.seed.load(SeqCst);
-        let y = s *% 1103515245 +% 12345;
-        // The low 31 bits, as `%` gives them for a non-negative `y`, also when `s` is negative.
-        let x = y & 2147483647;
-        self.seed.store(x, SeqCst);
-        x
+        let z = (self.seed.fetch_add(GAMMA, SeqCst) +% GAMMA).wrap::<u64>();
+        let z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        let z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        ((z ^ (z >> 31)) >> 1).wrap::<Int>()
     }
 }
+
+// SplitMix64's step, 0x9E3779B97F4A7C15: 2^64 divided by the golden ratio, odd.
+const GAMMA: Int = -7046029254386353131;
 
 /// [`std::rand::Draw`] sampled from `Random` (install inside a [`SimRandom`]): `pick(n)` is a
 /// draw modulo `n`, `delay(max)` one modulo `max + 1`, `fault(p)` whether one modulo 100 is below
@@ -307,12 +308,15 @@ fn take(q: &mut Buf<Sleeper>, r: Int) -> Option<Sleeper> {
 // The common arm of `Draw.fault` a preemption point draws under `Sampled`: one in four.
 const PREEMPT: Int = 25;
 
-// `wake`'s handover from a task's run to `finally`: -1, the task did not sleep or yield;
-// `YIELDED`, it yielded; `PREEMPTED`, it was preempted; else the time its sleep ends.
-const PREEMPTED: Int = -2;
+// `wake`'s handover from a task's run to `finally`: `NEVER`, the task did not sleep or yield;
+// `YIELDED`, it yielded; `PREEMPTED`, it was preempted; else the time its sleep ends. No world's
+// clock reads one of the three: a sleep ends after the clock's `start`, which may be negative.
+const NEVER: Int = Int::MIN;
+
+const PREEMPTED: Int = Int::MIN + 1;
 
 // The task yielded, so it is due again now.
-const YIELDED: Int = -3;
+const YIELDED: Int = Int::MIN + 2;
 
 // A task that yields until another's sleep ends is always due, so a world's time passes too once
 // this many tasks yielded since it last did, and by how much: the device's turn (core.md §4 *Device
@@ -394,7 +398,7 @@ fn release(q: &mut Buf<Sleeper>, behind: &mut Buf<Sleeper>, t: Int, busy: Bool) 
 // `finally`'s own, not handler state: a `Buf` field that `sleep` pushes on plainly
 // is `mut`, which makes the token, which tasks capture, not portable, and one behind a `Mutex`
 // (decision 1330) would put `Lock` in `world`'s row. So `sleep` hands its deadline over in
-// `wake` (`-1`: the task that ran last did not sleep), and the task that slept is the last one
+// `wake` (`NEVER`: the task that ran last did not sleep), and the task that slept is the last one
 // it readied. A preemption point (`preempt`, systems.md §21.17) draws whether the task is
 // preempted when `others` says another task could run at the same time; a preempted task hands
 // `PREEMPTED` over in `wake` and waits `behind` until nothing else is due at its time. `stop()`
@@ -424,7 +428,7 @@ handler World(
             cancel k
         } else {
             let t = self.now.load(SeqCst);
-            let at = if d > 0 { t +% d } else { t };
+            let at = if d > 0 { t +| d } else { t };
             self.wake.store(at, SeqCst);
             let _ = slot_label(self.s, SLEEPING);
             slot_push_ready(self.s, k);
@@ -520,15 +524,15 @@ handler World(
                 slot_done(self.s);
                 if l <= ASLEEP { doomed.push(w) } else { q.push(Sleeper { w, at: t }) }
             };
-            let at = self.wake.swap(-1, SeqCst);
+            let at = self.wake.swap(NEVER, SeqCst);
             if at == YIELDED {
                 yields +%= 1;
                 if yields == TURN {
                     yields = 0;
-                    t +%= TURN_NS;
+                    t = t +| TURN_NS;
                     self.now.store(t, SeqCst)
                 }
-            } else if at != -1 {
+            } else if at != NEVER {
                 if let Some(e) = q.pop() {
                     if at == PREEMPTED { behind.push(e) } else { q.push(Sleeper { w: e.w, at }) }
                 }
@@ -651,13 +655,13 @@ pub fn world<T: drops {Alloc}>(
         Draws::Seed(seed) => {
             with SimRandom(atomic(seed));
             with Sampled;
-            with World(slots(), atomic(start), atomic(-1), atomic(0), &stuck, atomic(false));
+            with World(slots(), atomic(start), atomic(NEVER), atomic(0), &stuck, atomic(false));
             out = Some(body())
         },
         _ => {
             with SimRandom(atomic(0));
             with Searched(atomic(budget(draws)), kinds(draws));
-            with World(slots(), atomic(start), atomic(-1), atomic(0), &stuck, atomic(false));
+            with World(slots(), atomic(start), atomic(NEVER), atomic(0), &stuck, atomic(false));
             out = Some(body())
         },
     };
@@ -812,7 +816,7 @@ handler NetWorld(
             cancel k
         } else {
             let t = self.now.load(SeqCst);
-            let at = if d > 0 { t +% d } else { t };
+            let at = if d > 0 { t +| d } else { t };
             self.wake.store(at, SeqCst);
             let p = slot_label(self.s, 0);
             let _ = slot_label(self.s, SLEEPING -% p);
@@ -1152,8 +1156,8 @@ handler NetWorld(
         // Keys of readied tasks of an ended process, and of readied sleepers of a cancelled scope,
         // to be cancelled.
         let doomed: Buf<Waker> = Buf::new();
-        // When the next network completion is due: drawn once an op is enabled, -1 while none is.
-        let next = -1;
+        // When the next network completion is due: drawn once an op is enabled, `NEVER` while none is.
+        let next = NEVER;
         // The process a cut isolates from the other nodes', 0 while none is, and when it heals.
         let cut = 0;
         let healed = -1;
@@ -1183,15 +1187,15 @@ handler NetWorld(
             };
             if idle && !readied { break };
             idle = false;
-            let at = self.wake.swap(-1, SeqCst);
+            let at = self.wake.swap(NEVER, SeqCst);
             if at == YIELDED {
                 yields +%= 1;
                 if yields == TURN {
                     yields = 0;
-                    t +%= TURN_NS;
+                    t = t +| TURN_NS;
                     self.now.store(t, SeqCst)
                 }
-            } else if at != -1 {
+            } else if at != NEVER {
                 if let Some(e) = q.pop() {
                     if at == PREEMPTED { behind.push(e) } else { q.push(Sleeper { w: e.w, at }) }
                 }
@@ -1301,7 +1305,11 @@ handler NetWorld(
                     i +%= 1
                 }
             };
-            if m == 0 { next = -1 } else if next < 0 { next = t +% Draw.delay(self.net.latency) };
+            if m == 0 {
+                next = NEVER
+            } else if next == NEVER {
+                next = t +| Draw.delay(self.net.latency)
+            };
             // The wait with the first deadline, enabled or not (a completion takes time, and a cut
             // stalls it): when it ends, never before now.
             let late = -1;
@@ -1435,7 +1443,7 @@ handler NetWorld(
                     let apart = self.net.cut > 0 && cut == 0 && own > 0 && far > 0 && own != far;
                     if apart && Draw.fault(self.net.fail) {
                         cut = own;
-                        healed = next +% self.net.cut
+                        healed = next +| self.net.cut
                     };
                     if cut > 0 && severs(cut, own, far) || Draw.fault(self.net.lose) {
                         slot_short_at(self.s, r, 0)
@@ -1451,7 +1459,7 @@ handler NetWorld(
                     let far = slot_label_at(self.s, r, true);
                     if self.net.cut > 0 && cut == 0 && own > 0 && far > 0 && own != far {
                         cut = own;
-                        healed = next +% self.net.cut;
+                        healed = next +| self.net.cut;
                         0
                     } else {
                         slot_fail_at(self.s, r, 104)
@@ -1462,7 +1470,7 @@ handler NetWorld(
                 } else {
                     slot_reap_at(self.s, r)
                 };
-                next = -1;
+                next = NEVER;
                 ()
             } else if slot_inflight(self.s) > 0 {
                 // Every task waits on an op nothing will enable: cancel what is in flight and
@@ -1547,7 +1555,7 @@ pub fn net_world<T: drops {Alloc}>(
             with NetWorld(
                 slots(),
                 atomic(start),
-                atomic(-1),
+                atomic(NEVER),
                 atomic(0),
                 atomic(0),
                 atomic(false),
@@ -1563,7 +1571,7 @@ pub fn net_world<T: drops {Alloc}>(
             with NetWorld(
                 slots(),
                 atomic(start),
-                atomic(-1),
+                atomic(NEVER),
                 atomic(0),
                 atomic(0),
                 atomic(false),

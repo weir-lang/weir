@@ -1,0 +1,54 @@
+// A simulated clock at the ends of `Int`: a sleep that would pass the last nanosecond ends there,
+// after every other, never before now; and a world may start before 0.
+use std::string::{String, println};
+use std::sim::{Draws, Network, SimClock, net_world, world};
+use std::task::{Tasks};
+use std::time::{Clock, Duration, sleep};
+
+fn note(s: String) with Free {
+    event(s)
+}
+
+fn far(name: Str) with Alloc, Tasks {
+    spawn(|| {
+        sleep(Duration::from_nanos(10));
+        sleep(Duration::MAX);
+        note(String::from_fmt(f"{name}: forever is over"))
+    });
+    sleep(Duration::from_nanos(20));
+    note(String::from_fmt(f"{name}: at {Clock.now()}"));
+    sleep(Duration::HOUR);
+    note(String::from_fmt(f"{name}: an hour later"))
+}
+
+// Naps that end at each time from -6 to 1.
+fn early(name: Str) with Alloc, Tasks {
+    spawn(|| {
+        sleep(Duration::from_nanos(100));
+        note(String::from_fmt(f"{name}: slept to {Clock.now()}"))
+    });
+    for _ in 0..8 {
+        let t = Clock.now();
+        sleep(Duration::NANOSECOND);
+        if Clock.now() != t +% 1 { note(String::from_fmt(f"{name}: from {t} to {Clock.now()}")) }
+    }
+}
+
+fn main() with Alloc, Loopback, Panic, Stdout {
+    with SimClock(5) {
+        sleep(Duration::MAX);
+        println(f"{Clock.now()}");
+        sleep(Duration::SECOND);
+        println(f"{Clock.now()}")
+    };
+    let calm = Network { fail: 0, short: 0, latency: 0, cut: 0 };
+    world(0, Draws::Seed(1), || far("world"));
+    net_world(0, Draws::Seed(1), calm, || far("net"));
+    world(-7, Draws::Seed(1), || early("world"));
+    net_world(-7, Draws::Seed(1), calm, || early("net"))
+}
+
+//> 9223372036854775807
+//> 9223372036854775807
+//> outcome: value ()
+//> trace: world: at 20, world: an hour later, world: forever is over, net: at 20, net: an hour later, net: forever is over, world: slept to 93, net: slept to 93

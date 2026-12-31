@@ -1,0 +1,60 @@
+// The seeds of a world reach its schedules: of two tasks that take three steps each, every one of
+// the 20 orders comes up within 200 seeds. A generator whose low bits repeat (an LCG's lowest
+// alternates) reaches two, whatever the seed, and a sweep over seeds passes what one order breaks.
+use std::rand::{Draw, Random};
+use std::set::{HashSet};
+use std::sim::{Draws, Sampled, SimRandom, world};
+use std::task::{Scope};
+use std::test::{assert, assert_eq};
+
+fn order(seed: Int) -> Int with Alloc, Panic {
+    let bits = atomic(1);
+    world(0, Draws::Seed(seed), || {
+        with Scope(open());
+        for me in 0..2 {
+            fork(|| {
+                for _ in 0..3 {
+                    bits.store(bits.load(SeqCst) *% 2 +% me, SeqCst);
+                    yield_now()
+                }
+            })
+        }
+    });
+    bits.load(SeqCst)
+}
+
+#[test]
+fn every_order_of_two_tasks() with Alloc, Panic {
+    let seen: HashSet<Int> = HashSet::new();
+    for seed in 0..200 {
+        let _ = seen.insert(order(seed));
+    }
+    assert_eq(seen.len(), 20)
+}
+
+// Two seeds that differ only high up are two histories, and neighbours are not one shifted.
+#[test]
+fn seeds_differ() with Panic {
+    let first = |seed| with SimRandom(atomic(seed)) { Random.next() };
+    assert(first(7) != first(7 + 2147483648), "the high bits count");
+    let second = with SimRandom(atomic(7)) {
+        let _ = Random.next();
+        Random.next()
+    };
+    assert(first(8) != second, "one seed's second number is not the next seed's first")
+}
+
+// A small pick is fair draw by draw, and a latency longer than 2^31 reaches past it.
+#[test]
+fn draws_are_spread() with Panic {
+    with SimRandom(atomic(1));
+    with Sampled;
+    let (pairs, long) = ([0; 4], 0);
+    for _ in 0..400 {
+        let i = Draw.pick(2) *% 2 +% Draw.pick(2);
+        if 0 <= i < 4 { pairs[i.wrap::<usize>()] +%= 1 };
+        if Draw.delay(60000000000) > 30000000000 { long +%= 1 }
+    };
+    for n in &pairs { assert(60 < *n < 140, "each pair of picks a quarter of the time") };
+    assert(160 < long < 240, "half the latencies are in the longer half")
+}
