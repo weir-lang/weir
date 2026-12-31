@@ -1818,14 +1818,16 @@ fn keeps(cx: &mut Cx, r: &mut Run, c: &Called, args: &mut Buf<Arg>, e: End) with
 }
 
 fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> with Alloc, Panic {
-    if !into::lends_mut(cx, a.ty) { return None };
+    if a.v == NONE || cx.ty(a.ty) is Fn(_) { return None };
+    // One that lends shared leads the callee through the `&mut`s behind it too, which it may read past.
+    let shared = !into::lends_mut(cx, a.ty);
     let past = if let Borrow(Mutability::Mut, u) = cx.ty(a.ty) { cx.has_mut(u) } else { true };
-    if !past { return None };
-    let own = r.u.top(&r.u.exclusive(&r.u.own(&a.of)));
+    if !past || shared && !leads_to_mut(cx, a.ty) { return None };
+    let own = r.u.top(&r.u.exclusive(&if shared { a.reach.clone() } else { r.u.own(&a.of) }));
     let at: Option<Spot> = None;
     for l in &own {
         // An `&mut` that a borrow in it was taken through is another's.
-        if !leads(cx, r, Some(a.ty), l) { continue };
+        if !shared && !leads(cx, r, Some(a.ty), l) { continue };
         let s = r.u.below_loan(cx, l, false, None);
         at = Some(
             if let Some(was) = at {
@@ -1841,6 +1843,22 @@ fn kept_of(cx: &mut Cx, r: &mut Run, a: &Arg, j: usize, e: End) -> Option<Held> 
     let d = r.u.begins(Site { row: e.row, nth });
     r.u.lends(d, &s, true);
     Some(Held { of: d, end: LIVE })
+}
+
+// Whether an `&mut` lies where a value of type `t` leads, past a shared borrow too.
+fn leads_to_mut(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let left: Buf<TyId> = Buf::from_slice(&[t]);
+    let i = 0usize;
+    while i < left.len() {
+        let bs: Buf<TyId> = Buf::new();
+        into::positions(cx, left[i], &mut bs);
+        i += 1;
+        for &b in &bs {
+            if cx.ty(b) is Borrow(Mutability::Mut, _) { return true };
+            if let Some(u) = into::referent(cx, b) { if !left.contains(&u) { left.push(u) } }
+        }
+    };
+    false
 }
 
 fn param(cx: &Cx, c: &Called, i: usize) -> Option<Param> with Panic {
