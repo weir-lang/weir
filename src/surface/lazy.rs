@@ -1009,7 +1009,7 @@ mod tests {
             // `is_ascii` is `std::bytes`' too: a method's name is all that is read.
             (
                 main("if 'a'.is_ascii() { 1 } else { 0 }"),
-                &["bytes", "char", "default", "option", "scan", "utf8"],
+                &["bytes", "char", "default", "num", "option", "scan", "utf8"],
             ),
             (
                 main("if 'a'.is_alphabetic() { 1 } else { 0 }"),

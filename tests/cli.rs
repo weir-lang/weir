@@ -538,7 +538,8 @@ fn query_answers_std_items_from_the_whole_std_load() {
             "q1.weir",
             "<std>/buf.weir",
             "<std>/bytes.weir",
-            "<std>/iter.weir"
+            "<std>/iter.weir",
+            "<std>/slice.weir"
         ]
     );
     let find = "use std::bytes::{find};\nfn main() -> Int { 0 }\n";

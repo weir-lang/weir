@@ -1602,9 +1602,7 @@ fn main() with Alloc, Panic, Stdout {
 
 A generic function may pass its callbacks on unchanged, `solve(input, parse, part1)`. What does not check yet: a function that adapts a callback by wrapping it in a closure of its own, `|b| { let r: Result<T, BadInput> = Ok(parse(b)); r }` to hand a parser that cannot fail where a fallible one is taken, is refused (R-Store at the call, R-Canon at `parse(b)`), so give such a caller a parser that answers the `Result` itself.
 
-### When the callback waits
-
-Nothing may wait under `F: Fn`: no file or socket, no `sleep`, no channel, in a callback of your own or of an iterator's `map` and `filter`. The refusal is R-Canon, which advises a `for` loop, or R-Bound, which asks for `Fs any`, with an R-Loan of "an S edge" beside it. Where no loop can stand, since the callback is an argument, the parameter is `f: fn(A) -> R`. What the closure performs then stays with the function that writes it: neither `joined` nor `framed` below has `Fs` in its row.
+**When the callback waits.** Nothing may wait under `F: Fn`: no file or socket, no `sleep`, no channel, in a callback of your own or of an iterator's `map` and `filter`. The refusal is R-Canon, which advises a `for` loop, or R-Bound, which asks for `Fs any`, with an R-Loan of "an S edge" beside it. Where no loop can stand, since the callback is an argument, the parameter is `f: fn(A) -> R`. What the closure performs then stays with the function that writes it: neither `joined` nor `framed` below has `Fs` in its row.
 
 | | `F: Fn(A) -> R` | `f: fn(A) -> R` |
 |---|---|---|

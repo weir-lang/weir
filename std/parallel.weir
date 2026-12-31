@@ -399,13 +399,19 @@ impl<T, r> Lent<T> in r {
     ) -> Lent<T> in r requires 0usize < size {
         let len = xs.len();
         let more = if len % size == 0 { 0 } else { 1 };
-        Lent::made(slice_ptr(&*xs), len, size, Cut::new(len / size +% more, words))
+        let p: Ptr<T> in r = slice_ptr(&*xs);
+        let cut = Cut::new(len / size +% more, words);
+        // Safety: `p` is of an exclusive borrow of `len` slots, and `cut` made of the chunks of `size`
+        // there are in them.
+        unsafe { Lent { p: atomic(p), len, size, cut } }
     }
 
-    fn made(p: Ptr<T> in r, len: usize, size: usize, cut: Cut) -> Lent<T> in r {
-        // Safety: both callers, `over` and `Room::new`, have `p` from an exclusive borrow of `len`
-        // slots, and `cut` made of the chunks of `size` there are in them.
-        unsafe { Lent { p: atomic(p), len, size, cut } }
+    // The storage of `out`, which is empty, and stays so until all of it is written.
+    fn room(out: &mut Buf<T> in r, words: &mut [Option<Str>; PIECES]) -> Lent<T> in r {
+        let p: Ptr<T> in r = slice_ptr(out.as_slice());
+        let (len, cut) = (out.cap, Cut::new(out.cap, words));
+        // Safety: as in `over`, of the `cap` slots `out` has.
+        unsafe { Lent { p: atomic(p), len, size: 1, cut } }
     }
 
     fn cut(&self) -> &Cut {
@@ -474,7 +480,7 @@ impl<T: owned + drops {Free}, r> Room<T> in r {
     fn new(out: &mut Buf<T> in r, words: &mut [Option<Str>; PIECES]) -> Room<T> in r with
         Alloc in r,
     {
-        let lent = Lent::made(slice_ptr(out.as_slice()), out.cap, 1, Cut::new(out.cap, words));
+        let lent = Lent::room(out, words);
         let count = lent.cut().pieces().count;
         let whole: Buf<Atomic<Bool>> in r = Buf::with_capacity(count);
         whole.resize_with(count, || atomic(false));
