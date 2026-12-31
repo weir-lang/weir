@@ -1,0 +1,211 @@
+// A `BinaryHeap` whose callbacks are left half way and whose allocations are refused: after each it
+// is a heap still, of what it held, less what `retain`'s callback had refused and with what
+// `update_top`'s made of the top, as Rust's `test_retain_catch_unwind` and `panic_safe` ask. Every
+// order of four numbers, left at every call; then a random run against a sorted `Buf`, each element
+// a block of its own, with as many blocks freed at the end as taken. The value is the abandoned
+// operations of the run. With an argument, long runs.
+use std::alloc::{Allocated, Counting, FailAfter};
+use std::buf::{Buf};
+use std::env::{args_len};
+use std::heap::{BinaryHeap};
+use std::test::{assert, assert_eq};
+
+effect Leave {
+    raise fn leave();
+}
+
+handler Left<T>() for Leave -> Option<T> {
+    fn leave() {
+        None
+    }
+}
+
+// The heap pops as `want`, sorted ascending here, says.
+fn pops(h: BinaryHeap<Box<usize>>, want: Buf<usize>) with Alloc, Panic {
+    want.sort();
+    assert_eq(h.peek().map(|x| **x), want.last().copied());
+    while let Some(w) = want.pop() { assert_eq(h.pop().map(|x| *x), Some(w)) };
+    assert(h.pop().is_none(), "one too many")
+}
+
+fn of(xs: &[usize]) -> BinaryHeap<Box<usize>> with Alloc {
+    BinaryHeap::from_iter(xs.iter().map(|x| Box::new(*x)))
+}
+
+// Whether `x` stays, being even; one that goes is taken out of `want`.
+fn judged(want: &mut Buf<usize>, x: usize) -> Bool {
+    if x % 2 == 0 { return true };
+    if let Some(i) = want.position(|y| *y == x) {
+        want.swap_remove(i);
+    };
+    false
+}
+
+// `retain` left at its `stop`th call, and `update_top` once the top is changed.
+fn left(xs: &[usize]) with Alloc, Panic {
+    for stop in 0..xs.len() {
+        let h = of(xs);
+        let want: Buf<usize> = Buf::from_slice(xs);
+        let calls = 0;
+        let done = with Left() {
+            h.retain(|x| {
+                if calls == stop { leave() };
+                calls += 1;
+                judged(&mut want, **x)
+            });
+            Some(())
+        };
+        assert(done.is_none(), "it was left");
+        pops(h, want)
+    };
+    let h = of(xs);
+    h.retain(|x| **x % 2 == 0);
+    let even: Buf<usize> = xs.iter().copied().filter(|x| *x % 2 == 0).collect();
+    pops(h, even);
+    for to in [0, 3, 9] {
+        let h = of(xs);
+        let done = with Left() {
+            h.update_top(|x| {
+                **x = to;
+                leave()
+            });
+            Some(())
+        };
+        assert_eq(done.is_some(), xs.is_empty());
+        let want: Buf<usize> = Buf::from_slice(xs);
+        want.sort();
+        if want.pop().is_some() { want.push(to) };
+        pops(h, want)
+    }
+}
+
+// Every order of the first `n` of `xs`, the rest in place.
+fn orders(xs: &mut [usize], n: usize) with Alloc, Panic {
+    if n <= 1 { return left(xs) };
+    for i in 0..n {
+        orders(&mut *xs, n - 1);
+        let j = if n % 2 == 0 { i } else { 0 };
+        (xs[j], xs[n - 1]) = (xs[n - 1], xs[j])
+    }
+}
+
+#[test]
+fn every_order_of_four() with Alloc, Panic {
+    orders(&mut [1, 2, 3, 4], 4)
+}
+
+#[test]
+fn some_alike() with Alloc, Panic {
+    orders(&mut [2, 2, 5], 3);
+    left(&[]);
+    left(&[6, 1, 6, 1, 6, 0])
+}
+
+struct Lcg {
+    s: u64,
+}
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize with Panic {
+        self.s = self.s *% 6364136223846793005 +% 1442695040888963407;
+        (self.s >> 33).wrap::<usize>() % n
+    }
+}
+
+fn run(seed: u64, steps: usize) -> usize with Alloc, Panic {
+    let g = Lcg { s: seed };
+    let cut = 0;
+    let taken = Allocated {};
+    with Counting(&mut taken) {
+        let h: BinaryHeap<Box<usize>> = BinaryHeap::new();
+        // Ascending: the last is the greatest.
+        let model: Buf<usize> = Buf::new();
+        for _ in 0..steps {
+            let n = g.below(50);
+            let x = Box::new(n);
+            let grant = g.below(3);
+            let stop = g.below(12);
+            let done = match g.below(9) {
+                0..3 => match with FailAfter(grant) { Some(h.push(x)) } {
+                    Some(_) => {
+                        model.push(n);
+                        true
+                    },
+                    None => false,
+                },
+                3 => {
+                    assert_eq(h.pop().map(|x| *x), model.pop());
+                    true
+                },
+                4 => {
+                    if let Ok(top) = h.replace_top(x) {
+                        assert_eq(Some(*top), model.pop());
+                        model.push(n)
+                    };
+                    true
+                },
+                5 => {
+                    let calls = 0;
+                    let done = with Left() {
+                        h.retain(|x| {
+                            calls += 1;
+                            if calls == stop { leave() };
+                            judged(&mut model, **x)
+                        });
+                        Some(())
+                    };
+                    done.is_some()
+                },
+                6 => {
+                    let o: BinaryHeap<Box<usize>> = BinaryHeap::new();
+                    for i in 0..stop { o.push(Box::new(i * 3)) };
+                    match with FailAfter(grant) { Some(h.append(&mut o)) } {
+                        Some(_) => {
+                            for i in 0..stop { model.push(i * 3) };
+                            true
+                        },
+                        None => {
+                            assert_eq(o.len(), stop);
+                            false
+                        },
+                    }
+                },
+                7 => match with FailAfter(grant) { Some(h.clone()) } {
+                    Some(c) => {
+                        h = c;
+                        true
+                    },
+                    None => false,
+                },
+                _ => {
+                    // Of what it holds, some leave by value; the rest are the iterator's to drop.
+                    if stop == 0 {
+                        let it = h.drain();
+                        it.next();
+                        destroy it;
+                        model.clear()
+                    };
+                    true
+                },
+            };
+            if !done { cut += 1 };
+            model.sort();
+            assert_eq(h.len(), model.len());
+            assert_eq(h.peek().map(|x| **x), model.last().copied())
+        };
+        pops(h, model)
+    };
+    assert_eq(taken.freed, taken.blocks);
+    cut
+}
+
+fn main() -> usize with Alloc, Env, Panic {
+    if args_len() == 0 { return run(1, 100) };
+    for seed in 0..300u64 {
+        run(seed, 2000);
+    };
+    0
+}
+
+//> outcome: value 28
+//> trace:

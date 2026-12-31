@@ -534,7 +534,7 @@ impl<K, V> LendMut<V> for MapValuesMut<K, V> {
 impl<K: Hash + Eq, V> HashMap<K, V> {
     /// The value for `k`, or `None` when the map has no such key. Expected O(1).
     ///
-    /// A missing key is `None`, which `unwrap_or` turns into a default:
+    /// A missing key is `None`, for which `??` gives a default:
     ///
     /// ```weir
     /// use std::map::{HashMap};
@@ -717,12 +717,15 @@ impl<K: Hash + Eq + KeyView, V> HashMap<K, V> {
 
 // Empties the full slot `s`: backward-shift deletion by group, where an entry of a later group
 // of the probe run whose home group lies outside (the hole's group, its own group] moves into
-// the hole, so there are no tombstones.
+// the hole, so there are no tombstones. No probe has gone past a group that has an empty slot, so
+// where the hole's has another the later ones are as they should be, and no key is hashed.
 fn unlink<K: Hash, V>(m: &mut HashMap<K, V>, s: usize) {
+    let hg = s & !15usize;
+    let passed = !group(&m.tags[..], hg).simd_eq(Simd::splat(0u8)).any();
     if s < m.tags.len() { m.tags[s] = 0u8 };
+    if !passed { return };
     let last = m.tags.len() -% 16;
     let hole = s;
-    let hg = s & !15usize;
     let j = hg;
     for _step in 0..m.tags.len() >> 4 {
         j +%= 16;
@@ -979,8 +982,8 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
         }
     }
 
-    /// Removes `k`'s entry and returns the stored key with its value, or `None`. Expected O(1);
-    /// it destroys nothing.
+    /// Removes `k`'s entry and returns the stored key with its value, or `None`; the last entry
+    /// moves into its place, as [`HashMap::remove`]'s does. Expected O(1); it destroys nothing.
     pub fn remove_entry(&mut self, k: &K) -> Option<(K, V)> {
         match find(self, k, hash_of(self.hasher, k)) {
             Vacant(_s) => None,
@@ -990,15 +993,21 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
 
     /// Keeps the entries for which `keep(&key, &mut value)` answers `true`, in their order, and
     /// destroys the others (`with Free`). O(len) calls of `keep`, then one re-index of the table
-    /// when an entry went. If `keep` aborts, the map stays consistent: every entry is still in
-    /// it, those already visited possibly reordered.
+    /// when an entry went. If `keep` aborts, the entries it had refused are destroyed and all
+    /// others are still in the map, in their order.
     pub fn retain(&mut self, keep: fn(&K, &mut V) -> Bool) with Free in r {
         let kept = 0usize;
         let n = self.entries.len();
         for i in 0..n {
             if i < self.entries.len() {
                 let e = &mut self.entries[i];
-                let yes = keep(&e.key, &mut e.value) on_abort { reindex(self, n) };
+                let yes = keep(&e.key, &mut e.value) on_abort {
+                    // The entries refused so far stand between those kept and this one.
+                    if kept < i && i <= self.entries.len() {
+                        self.entries.remove_range(kept, i);
+                        reindex(self, self.entries.len())
+                    }
+                };
                 if yes {
                     if kept < self.entries.len() { self.entries.swap(kept, i) };
                     kept +%= 1;
@@ -1011,15 +1020,17 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
         }
     }
 
-    // The table is written anew at the end, so until then its slots hold where each entry goes:
-    // one that stays, down to the next free place, one that leaves, to the end, the first of them
-    // last, so that a pull is a `pop`. They are as many as the entries, at 3/4 load, and more.
+    // Once an entry leaves the table is written anew at the end, so until then its slots hold where
+    // each entry goes: one that stays, down to the next free place, one that leaves, to the end,
+    // the first of them last, so that a pull is a `pop`. They are as many as the entries, at 3/4
+    // load, and more.
     /// Takes the entries `gone` accepts out into an iterator of `(key, value)` pairs, in the order
     /// of [`HashMap::iter`], which the others keep. `gone` runs on every entry in the call itself,
     /// and what an early `break` leaves of those it accepted is destroyed when the iterator is
     /// dropped, as [`HashMap::drain`]'s; Rust's `extract_if` asks as it is pulled and leaves the
-    /// rest in the map. O(len) moves and one re-index of the table, no allocation. If `gone`
-    /// aborts, every entry is still in the map, in its order.
+    /// rest in the map. O(len) calls of `gone`, then O(len) moves and one re-index of the table
+    /// when an entry goes, no allocation. If `gone` aborts, every entry is still in the map, in its
+    /// order.
     ///
     /// ```weir
     /// use std::map::{HashMap};
@@ -1044,9 +1055,15 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
         for i in 0..n {
             if i < self.entries.len() {
                 let e = &mut self.entries[i];
-                let goes = gone(&e.key, &mut e.value) on_abort { reindex(self, n) };
-                let to = if goes { n -% 1 -% (i -% kept) } else { kept };
-                if i < self.slots.len() { self.slots[i] = to.wrap::<u32>() };
+                let goes = gone(&e.key, &mut e.value) on_abort { if kept < i { reindex(self, n) } };
+                if goes && kept == i {
+                    // The first: the table is given up here, and those before it stay in place.
+                    for j in 0..i { if j < self.slots.len() { self.slots[j] = j.wrap::<u32>() } }
+                };
+                if goes || kept < i {
+                    let to = if goes { n -% 1 -% (i -% kept) } else { kept };
+                    if i < self.slots.len() { self.slots[i] = to.wrap::<u32>() }
+                };
                 if !goes { kept +%= 1 };
             }
         };
@@ -1059,9 +1076,9 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
                     self.entries.swap(i, to);
                     if i < self.slots.len() && to < self.slots.len() { self.slots.swap(i, to) };
                 };
-            }
+            };
+            reindex(self, kept)
         };
-        reindex(self, kept);
         MapDrain { entries: &mut self.entries, kept }
     }
 
@@ -1603,7 +1620,8 @@ impl<K: Hash + Eq + owned + drops {Alloc}, V: owned + drops {Alloc}, r> HashMap<
     // no op and so no row a nested `Hash` or `Eq` capability's fits in.
     /// The `(key, value)` pairs in a new map in region `r`, a later pair's value replacing an
     /// earlier one's for an equal key (Rust's `HashMap: FromIterator<(K, V)>`):
-    /// `HashMap::from_iter(pairs.into_iter())`. Amortised O(1) an item.
+    /// `HashMap::from_iter(pairs.into_iter())`. Amortised O(1) an item. Keys or values that are
+    /// borrows, such as `&[u8]`, go in by a loop of [`HashMap::insert`]: both must be `owned` here.
     ///
     /// `"ann"`'s second pair replaces its first, so its value is 3:
     ///
@@ -1639,7 +1657,8 @@ impl<K: Hash + Eq + drops {Alloc}, V: drops {Alloc}> Default for HashMap<K, V> {
 }
 
 // The table length that holds `n` entries at 3/4 load, a power of two of at least 16 slots, or
-// one past `table_len`'s limit.
+// one past `table_len`'s limit. A group for no entry too: were `with_capacity(n)` of an unknown `n`
+// to make no table, a loop of insertions would test for one each time, 6 instructions of 130.
 fn table_for(n: usize) -> usize {
     let four = n.saturating_mul(4usize);
     let need = four / 3usize;

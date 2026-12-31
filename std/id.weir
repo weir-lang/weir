@@ -134,10 +134,16 @@ impl Id for u8 {
 /// shape has no ids: `of` is `None` for every number.
 impl DeriveId<T: reflect(Id) + copy> Id for T {
     fn of(n: usize) -> Option<T> {
+        // How many variants, and how many fields they have in all.
+        let (many, held) = (0usize, 0usize);
         comptime for v in variants::<T>() {
-            let fields = 0usize;
-            comptime for _f in v.fields() { fields +%= 1 };
-            if fields == 1 || fields == 0 && n == v.index { return Some([v] { [f]: f::of(n)? }) }
+            many +%= 1;
+            comptime for _f in v.fields() { held +%= 1 }
+        }
+        comptime for v in variants::<T>() {
+            if many == 1 && held == 1 || held == 0 && n == v.index {
+                return Some([v] { [f]: f::of(n)? })
+            }
         }
         None
     }
@@ -274,8 +280,10 @@ impl<I: Id, T: drops {Alloc}, r> Table<I, T> in r {
 
 impl<I, T: copy + owned, r> Table<I, T> in r {
     /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all rows, and
-    /// an allocation only where `o` has more than there is room for.
+    /// an allocation only where `o` has more than there is room for. Refused the memory, the table
+    /// is as it was.
     pub fn copy_from(&mut self, o: &Table<I, T>) with Alloc in r {
+        self.rows.reserve(o.rows.len() -| self.rows.len());
         self.rows.clear();
         self.rows.extend_from_slice(&o.rows)
     }
@@ -338,6 +346,28 @@ impl<I> ExactSizeIterator for Ids<I> {
 
 /// A `V` for some ids: [`HashMap`]'s operations at an array's price, where the ids are dense, as
 /// a [`Table`]'s are. It takes room for every id up to the greatest it has held.
+///
+/// The depth of each node a walk has reached, the nodes being another table's rows:
+///
+/// ```weir
+/// use std::id::{IdMap};
+/// use std::string::{println};
+///
+/// fn main() with Alloc, Stdout {
+///     let depth: IdMap<u32, usize> = IdMap::new();
+///     depth.insert(4, 1);
+///     depth.insert(1, 0);
+///     if let Some(d) = depth.get_mut(4) { *d +%= 1 };
+///     for (node, d) in &depth { println(f"{node}: {d}") };
+///     println(f"{depth.len()} {depth.contains_key(3)}")
+/// }
+///
+/// //> 1: 0
+/// //> 4: 2
+/// //> 2 false
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct IdMap<I, V> {
     at: Buf<Option<V>>,
     // How many of them are `Some`.
@@ -414,10 +444,11 @@ impl<I: Id, V: drops {Alloc}, r> IdMap<I, V> in r {
 
 impl<I, V: copy + owned, r> IdMap<I, V> in r {
     /// Becomes a copy of `o` in the memory it has (Rust's `clone_from`): one copy of all there is
-    /// room for.
+    /// room for, and an allocation only where `o` has more. Refused the memory, the map is as it
+    /// was.
     pub fn copy_from(&mut self, o: &IdMap<I, V>) with Alloc in r {
+        self.at.reserve(o.at.len() -| self.at.len());
         self.at.clear();
-        self.held = 0;
         self.at.extend_from_slice(&o.at);
         self.held = o.held
     }
@@ -734,6 +765,34 @@ impl<I: Id, T> Interner<I, T> {
         v
     }
 
+    /// The value `i` names, or `None`: for an id read from outside, which may be anything.
+    ///
+    /// ```weir
+    /// use std::id::{Interner};
+    /// use std::string::{println};
+    ///
+    /// fn main() with Alloc, Panic, Stdout {
+    ///     let words: Interner<u32, Str> = Interner::new();
+    ///     for w in ["to", "be", "to"] { words.id(w); };
+    ///     // Numbers out of a file.
+    ///     for n in [1u32, 2] {
+    ///         match words.get(n) {
+    ///             Some(w) => println(*w),
+    ///             None => println(f"no word {n}"),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// //> be
+    /// //> no word 2
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn get(&self, i: I) -> Option<&{self} T> {
+        let (v, _) = self.ids.entry_at(i.index())?;
+        Some(v)
+    }
+
     /// The values in the order they were met, which is their ids'.
     pub fn iter(&self) -> MapKeys<T, I> {
         self.ids.keys()
@@ -932,6 +991,23 @@ impl<I, T: Eq> Eq for Table<I, T> {
     }
 }
 
+/// Two maps are equal when the same ids map to equal values, whatever either once held.
+impl<I, V: Eq> Eq for IdMap<I, V> {
+    fn eq(&self, o: &IdMap<I, V>) -> Bool {
+        if self.held != o.held { return false };
+        // As many are held, so each that `self` holds found equal in `o` is all of them.
+        for a in &self.at, k in 0.. {
+            let Some(v) = a else { continue };
+            if o.at.len() <= k { return false };
+            match &o.at[k] {
+                Some(w) if v.eq(w) => (),
+                _ => return false,
+            }
+        };
+        true
+    }
+}
+
 /// Two sets are equal when they have the same members, whatever either once had.
 impl<I> Eq for BitSet<I> {
     fn eq(&self, o: &BitSet<I>) -> Bool {
@@ -952,5 +1028,47 @@ impl<I> Debug for BitSet<I> {
         show(self.first, 0);
         for &w in &self.rest, i in 1.. { show(w, i) };
         put_str("}")
+    }
+}
+
+/// Shown as a list of the rows, `[a, b]`, the first being row 0; a table of `u8` too, where a
+/// `Buf<u8>` is a byte string.
+impl<I, T: Debug> Debug for Table<I, T> {
+    fn debug(&self) with Fmt {
+        put_str("[");
+        for x in &self.rows, i in 0.. {
+            if i != 0 { put_str(", ") };
+            x.debug()
+        };
+        put_str("]")
+    }
+}
+
+/// Shown as a map from the ids' numbers, `{1: a, 4: b}`, least first.
+impl<I, V: Debug> Debug for IdMap<I, V> {
+    fn debug(&self) with Fmt {
+        put_str("{");
+        let first = true;
+        for a in &self.at, k in 0usize.. {
+            let Some(v) = a else { continue };
+            if !first { put_str(", ") };
+            first = false;
+            k.debug();
+            put_str(": ");
+            v.debug()
+        };
+        put_str("}")
+    }
+}
+
+/// Shown as a list of the values, `[a, b]`, in the order of their ids, the first being number 0.
+impl<I, T: Debug> Debug for Interner<I, T> {
+    fn debug(&self) with Fmt {
+        put_str("[");
+        for x in self.ids.keys(), i in 0.. {
+            if i != 0 { put_str(", ") };
+            x.debug()
+        };
+        put_str("]")
     }
 }

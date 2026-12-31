@@ -706,11 +706,18 @@ impl<T: drops {Free}, r> Deque<T> in r {
     }
 
     /// Keeps the elements `keep` accepts, in order, and destroys the others (`Free`), keeping the
-    /// storage (Rust's `retain`). One pass, O(n) calls of `keep`.
+    /// storage (Rust's `retain`). One pass, O(n) calls of `keep`. If `keep` aborts, the elements it
+    /// had refused are destroyed and all others are still in the deque, in their order.
     pub fn retain(&mut self, keep: fn(&T) -> Bool) with Free in r {
         let kept = 0;
         for i in 0..self.len {
-            let yes = if let Some(x) = self.get(i) { keep(x) } else { false };
+            let yes = match self.get(i) {
+                Some(x) => keep(x) on_abort {
+                    // The elements refused so far stand between those kept and this one.
+                    if kept <= i && i <= self.len { self.remove_range(kept, i) }
+                },
+                None => false,
+            };
             if yes {
                 if kept < self.len && i < self.len { self.swap(kept, i) };
                 kept +%= 1
