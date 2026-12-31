@@ -2698,9 +2698,14 @@ impl<'p> Checker<'p> {
             let each = within && !matches!(t, Ty::Param(_));
             let several = each && !matches!(t, Ty::Borrow(..));
             // Of what lies behind its place, one part may be stored in another: each is asked what
-            // it holds itself (`Again::within`).
+            // it holds (`Again::within`). The place is storage an `into` lies in, and, where none
+            // says so, storage whose type may hide one.
+            let lies = |x: &usize| ctx.stood_ty(*x).and_then(|st| self.idx.stores(st, into));
+            let found = each && own.iter().any(|x| lies(x) == Some(true));
+            let past = |x: &usize| lies(x).map_or(found, |here| !here);
             let behind = (ctx.own_loans(flow, o).into_iter().filter(|_| each))
                 .flat_map(|l| ctx.nodes.loans[&l].behind.iter().copied())
+                .filter(past)
                 .collect();
             let place = &own - &behind;
             let itself = |o: usize| !several && ctx.points_at((&place, &shapes), o) || given(o);
