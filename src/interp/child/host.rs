@@ -12,6 +12,7 @@ pub(in super::super) use none::{HostChild, HostPipe, find_program, search_path, 
     reason = "the playground's engine is not Linux: it starts no child"
 )]
 mod linux {
+    use std::collections::BTreeSet;
     use std::ffi::{CString, OsStr, c_int, c_long, c_short, c_ulong};
     use std::fs::File;
     use std::io::{Error, ErrorKind, Read, Write};
@@ -79,13 +80,20 @@ mod linux {
     /// `AT_EACCESS`.
     const AS_IT_RUNS: c_int = 0x200;
 
-    /// The directories that `path` names, each open for its names alone; an entry that is no
-    /// absolute path, or cannot be opened, is none.
+    /// The directories that `path` names, each open for its names alone and once; an entry that is
+    /// no absolute path, or cannot be opened, is none.
     pub(in super::super::super) fn search_path(path: &[u8]) -> Result<Arc<Vec<File>>, i64> {
-        let dirs = path.split(|&b| b == b':').filter(|p| p.starts_with(b"/"));
-        let open = |p| to_run(Path::new(OsStr::from_bytes(p))).ok();
-        let is_dir = |d: &File| d.metadata().is_ok_and(|m| m.is_dir());
-        Ok(Arc::new(dirs.filter_map(open).filter(is_dir).collect()))
+        let mut seen = BTreeSet::new();
+        let mut dirs = Vec::new();
+        for p in path.split(|&b| b == b':').filter(|p| p.starts_with(b"/")) {
+            if seen.insert(p)
+                && let Some(d) = to_run(Path::new(OsStr::from_bytes(p)))?
+                && d.metadata().is_ok_and(|m| m.is_dir())
+            {
+                dirs.push(d);
+            }
+        }
+        Ok(Arc::new(dirs))
     }
 
     /// The program `name` of the first of `dirs` that has one this process may run.
@@ -93,7 +101,7 @@ mod linux {
         let mut found = ENOENT;
         for d in dirs {
             let dir = format!("/proc/self/fd/{}", d.as_raw_fd());
-            let Ok(f) = to_run(&Path::new(&dir).join(OsStr::from_bytes(name))) else {
+            let Some(f) = to_run(&Path::new(&dir).join(OsStr::from_bytes(name)))? else {
                 continue;
             };
             let how = AS_IT_RUNS | EMPTY_PATH;
@@ -106,9 +114,17 @@ mod linux {
         Err(found)
     }
 
-    fn to_run(path: &Path) -> std::io::Result<File> {
+    /// `path` open to be run or looked in, or `None` where it is not to be had; an errno is that of
+    /// a shortage, `ENOMEM`, `ENFILE` or `EMFILE`, which says nothing of `path`.
+    fn to_run(path: &Path) -> Result<Option<File>, i64> {
         let mut how = std::fs::OpenOptions::new();
-        how.read(true).custom_flags(O_PATH).open(path)
+        match how.read(true).custom_flags(O_PATH).open(path) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) => match errno(&e) {
+                short @ (12 | 23 | 24) => Err(short),
+                _ => Ok(None),
+            },
+        }
     }
 
     /// Whether `prog` is a script, whose interpreter opens it by its number. One open to be run
@@ -120,8 +136,8 @@ mod linux {
         };
         starts(prog)
             .or_else(|_| starts(&File::open(format!("/proc/self/fd/{}", prog.as_raw_fd()))?))
-            // Whose interpreter may not read it either.
-            .unwrap_or(false)
+            // One that may not be read is none: no interpreter could.
+            .unwrap_or_else(|e: Error| errno(&e) != EACCES)
     }
 
     fn errno(e: &Error) -> i64 {

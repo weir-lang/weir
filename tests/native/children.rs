@@ -163,3 +163,86 @@ fn a_halt_leaves_no_child() {
         }
     }
 }
+
+/// What finds programs, and a program it found, refuse every other op alike on the host and on the
+/// simulated device (`tests/std/command_opaque.weir`, whose footer is the latter's).
+#[test]
+fn a_program_to_run_is_nothing_else() {
+    let src = include_str!("../std/command_opaque.weir");
+    let bin = Bin::of(
+        &file_analysis(Path::new("tests/std/command_opaque.weir"), src),
+        O2,
+    );
+    let want: String = (src.lines())
+        .filter_map(|l| l.strip_prefix("//> "))
+        .take_while(|l| !l.starts_with("outcome:"))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    for device in REAL_BACKENDS {
+        if refused(device) {
+            continue;
+        }
+        let dir = Scratch::new("children-opaque");
+        let mut c = Command::new(&bin.path);
+        c.env("WEIR_DEVICE", device.name());
+        assert_eq!(beside(&mut c, &dir, "bin"), want, "{device:?}");
+    }
+    let dir = Scratch::new("children-opaque");
+    let mut c = interpreted("tests/std/command_opaque.weir");
+    let want = want + "outcome: value ()\ntrace: \n";
+    assert_eq!(beside(&mut c, &dir, "bin"), want);
+}
+
+/// A process short of descriptors is told so, and `PATH` is the one it started with
+/// (children_short.weir), whose one directory is named a hundred times. The interpreter calls no C.
+#[test]
+fn a_search_path_is_whole_or_an_error() {
+    let src = include_str!("children_short.weir");
+    let bin = Bin::of(
+        &file_analysis(Path::new("tests/native/children_short.weir"), src),
+        O2,
+    );
+    let dir = Scratch::new("children-short");
+    std::fs::create_dir(dir.join("many")).expect("a directory");
+    let p = dir.join("many").join("p");
+    std::fs::write(&p, "#!/bin/sh\n").expect("write a program");
+    std::fs::set_permissions(p, PermissionsExt::from_mode(0o755)).expect("its mode");
+    let short = |run: &Command| {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "ulimit -n 40; exec \"$@\"", "sh"])
+            .arg(run.get_program())
+            .args(run.get_args());
+        c
+    };
+    let want = "set: 0\nno search path: 24\nfound: 0\nno look-up: 24\nfound: 0\n";
+    for device in REAL_BACKENDS {
+        if refused(device) {
+            continue;
+        }
+        let mut c = short(&Command::new(&bin.path));
+        c.env("WEIR_DEVICE", device.name());
+        assert_eq!(beside(&mut c, &dir, "many"), want, "{device:?}");
+    }
+    let mut c = short(&interpreted("tests/native/children_short.weir"));
+    let want = format!("{want}outcome: value ()\ntrace: \n");
+    assert_eq!(beside(&mut c, &dir, "many"), want);
+}
+
+/// `weir run` of the repository's program `at`.
+fn interpreted(at: &str) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_weir"));
+    c.arg("run")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(at));
+    c
+}
+
+/// What `run` printed in `dir`, its `PATH` a hundred times the directory `name` there.
+fn beside(run: &mut Command, dir: &Scratch, name: &str) -> String {
+    let at = dir.join(".").canonicalize().expect("its path").join(name);
+    let path = vec![at.to_str().expect("UTF-8"); 100].join(":");
+    let out = (run.current_dir(dir.join(".")).env("PATH", path))
+        .output_within(RUN_LIMIT)
+        .expect("run");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
