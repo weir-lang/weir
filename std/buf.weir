@@ -101,14 +101,15 @@ fn grown<T: linear>(cap: usize) -> usize {
     if more < least { least } else { more }
 }
 
-// What a length past `usize::MAX`, which only elements of no size can reach, ends in: a request no
-// allocator grants, so it fails as an exhausted one does.
-fn too_long<T: linear, r>(_of: Ptr<T> in r) with Alloc in r {
-    let p: Ptr<u8> in r = alloc_raw::<u8>(usize::MAX);
-    unsafe { free_raw(p, usize::MAX) }
-}
-
 impl<T: linear, r> Buf<T> in r {
+    // What a length past `usize::MAX`, which only elements of no size can reach, ends in: a request
+    // no allocator grants, so it fails as an exhausted one does. Given `&self` and not the storage's
+    // pointer, through which a call may write any element.
+    fn too_long(&self) with Alloc in r {
+        let p: Ptr<u8> in r = alloc_raw::<u8>(usize::MAX);
+        unsafe { free_raw(p, usize::MAX) }
+    }
+
     /// An empty buffer with storage for `cap` elements, allocated now (`Alloc`).
     pub fn with_capacity(cap: usize) -> Buf<T> in r with Alloc in r {
         let data: Ptr<T> in r = alloc_raw::<T>(cap);
@@ -133,7 +134,7 @@ impl<T: linear, r> Buf<T> in r {
     /// Grows the storage to hold at least `extra` more elements (at least doubling). A failing
     /// allocation leaves the buffer as it was, so it serves linear elements too.
     pub fn reserve(&mut self, extra: usize) with Alloc in r {
-        if size_of::<T>() == 0 && extra > usize::MAX -% self.len { too_long(self.data) };
+        if size_of::<T>() == 0 && extra > usize::MAX -% self.len { self.too_long() };
         let need = self.len.saturating_add(extra);
         if self.cap < need {
             let doubled = grown::<T>(self.cap);
@@ -150,7 +151,7 @@ impl<T: linear, r> Buf<T> in r {
     /// for the last growth of a buffer that is then kept. Repeated, each call moves every element,
     /// where [`Buf::reserve`] is amortised. A failing allocation leaves the buffer as it was.
     pub fn reserve_exact(&mut self, extra: usize) with Alloc in r {
-        if size_of::<T>() == 0 && extra > usize::MAX -% self.len { too_long(self.data) };
+        if size_of::<T>() == 0 && extra > usize::MAX -% self.len { self.too_long() };
         let need = self.len.saturating_add(extra);
         if self.cap < need {
             unsafe {
@@ -1048,7 +1049,7 @@ impl<T: drops {Alloc}, r> Buf<T> in r {
     pub fn push(&mut self, x: T) with Alloc in r {
         if self.len == self.cap {
             if size_of::<T>() == 0 && self.cap == usize::MAX {
-                too_long(self.data) on_abort { destroy x }
+                self.too_long() on_abort { destroy x }
             };
             let cap = grown::<T>(self.cap);
             // Grown in place where the allocator can, else moved (decision 1241). A failing
