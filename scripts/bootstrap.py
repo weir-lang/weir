@@ -2,8 +2,9 @@
 """The toolchain written in Weir makes itself (docs/selfhosting.md): `just bootstrap [word…]`.
 
     just bootstrap                  the last weir it made, or one of a release that is put there, makes
-                                    weir1; weir1 makes weir2, and weir2 makes weir3
-    just bootstrap from=<weir>      weir1 by that earlier self-hosted weir
+                                    weir1; weir1 makes weir2, and weir2 makes weir3. Where that one is too
+                                    old to make weir1, it goes on as `rust` does
+    just bootstrap from=<weir>      weir1 by that earlier self-hosted weir, or it fails
     just bootstrap rust             weir1 with no earlier one, which is also what it does where there is
                                     none: the Rust weir and clang make selfhost/asm.weir, which makes
                                     itself and weir1 (rust=<weir>: by that Rust weir)
@@ -32,6 +33,7 @@ import bisect
 import collections
 import concurrent.futures
 import difflib
+import functools
 import hashlib
 import os
 import re
@@ -492,6 +494,26 @@ def fewer(cpus):
     return set(sorted(cpus)[: 3 if len(cpus) > 4 else 1])
 
 
+def first_weir(boot, last, named, rust):
+    """weir1, by the self-hosted weir `last` where there is one, else by the Rust one that `rust()` answers.
+    One that is only the last made here (not `named` by the caller) can be too old for the source, whose
+    built-in functions it does not know, and then the Rust one makes it too."""
+    if last is None:
+        return boot.by_asm(rust())
+    try:
+        return boot.first(last)
+    except Failed as why:
+        if named:
+            raise
+        said = re.search(r"error\[.*", str(why))
+        said = said.group() if said else str(why).splitlines()[0]
+        name = os.path.basename(last)
+        print(f"weir1: not by {name}, with its own std or the tree's ({said}): the Rust weir makes the first one")
+        if os.path.exists(boot.asked):
+            os.remove(boot.asked)
+        return boot.by_asm(rust())
+
+
 def rust_weir():
     subprocess.run(["cargo", "build", "-q", "--release"], cwd=ROOT, check=True)
     return os.path.join(ROOT, "target/release/weir")
@@ -535,20 +557,17 @@ def main(words):
         else:
             print(__doc__, file=sys.stderr)
             return 2
-    if "from" not in given and "rust" not in asked | set(given) and os.path.exists(OURS):
-        given["from"] = OURS
-    if "from" in given:
-        given["from"] = os.path.abspath(given["from"])
+    last = os.path.abspath(given["from"]) if "from" in given else None
+    if last is None and "rust" not in asked | set(given) and os.path.exists(OURS):
+        last = OURS
     boot = Bootstrap(given["out"])
     if "lines" in asked:
         boot.flags.append("-g")
     if "plain" in asked:
         boot.flags.remove("-O")
     head(boot)
-    rust = None
-    if "from" not in given or "diverse" in asked:
-        rust = os.path.abspath(given["rust"]) if "rust" in given else rust_weir()
-    weir1 = boot.first(given["from"]) if "from" in given else boot.by_asm(rust)
+    rust = functools.cache(lambda: os.path.abspath(given["rust"]) if "rust" in given else rust_weir())
+    weir1 = first_weir(boot, last, "from" in given, rust)
     weir2 = boot.next("weir2", weir1)
     # The check and the last build are of one program and one source, side by side.
     with concurrent.futures.ThreadPoolExecutor(1) as beside:
@@ -567,7 +586,7 @@ def main(words):
         explained(boot, weir2, weir3, weir1, weir2)
     if "diverse" in asked:
         # At -O0: it makes one program, and clang takes longer over it at -O2 than that saves.
-        llvm1 = boot.made("llvm1", "the Rust weir, clang", [rust, "build", MAIN], boot.with_c)
+        llvm1 = boot.made("llvm1", "the Rust weir, clang", [rust(), "build", MAIN], boot.with_c)
         llvm2 = boot.next("llvm2", llvm1)
         if same(weir2, llvm2):
             print("weir2 = llvm2: a weir that Rust and LLVM compiled and one that Weir did make the same")

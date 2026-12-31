@@ -129,6 +129,17 @@ fn covered(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
     files
 }
 
+/// The programs of `tests/std`. What has no `main` there has only tests, which
+/// tests/cases/native/std_tests1.case and the rest run natively.
+fn std_programs(root: &Path) -> Vec<PathBuf> {
+    let mut files = common::case_files_ext(root, "tests/std", "weir");
+    files.retain(|p| {
+        let src = std::fs::read_to_string(p).expect("read std program");
+        src.lines().any(|l| l.starts_with("fn main("))
+    });
+    files
+}
+
 /// Choices only the interpreter's thread simulation makes: native consumes no coin for them, and
 /// under `--sequential-par` its serialised threads take the default path's (decision 2540). A
 /// weak-memory choice is the hardware's natively: which store a load reads, where a store goes.
@@ -2132,7 +2143,7 @@ fn examples_differential() {
 #[test]
 fn std_programs_differential() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let files = covered(common::case_files_ext(root, "tests/std", "weir"));
+    let files = covered(std_programs(root));
     let tested = common::par_map(&files, |path| {
         let src = std::fs::read_to_string(path).expect("read std program");
         let label = path
