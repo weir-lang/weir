@@ -89,6 +89,7 @@ mod units;
 use units::consts::EvalSlot;
 use units::{declared, driver, memo};
 mod names;
+mod operands;
 mod path;
 mod places;
 use places::Leaving;

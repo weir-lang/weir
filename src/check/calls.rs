@@ -4,6 +4,7 @@ use super::carrier::{ChargedBy, Extent, Held};
 use super::edges::OWNER_UNSEEN;
 use super::holders::PosKind;
 use super::loanstate::{LoanPlace, Receiver};
+use super::operands::Lent;
 use super::places::{Landing, RegionStore};
 use super::raw::lent_msg;
 use super::targets::Taken;
@@ -1955,6 +1956,20 @@ impl<'p> Checker<'p> {
                     apart.extend(ctx.held_apart(flow, lent, &both, &a.origins[j], frozen));
                     !meets(&apart)
                 })
+        };
+        // What each operand reaches by the loans it holds, asked where the storage meets.
+        let lent: Vec<std::cell::OnceCell<Option<Lent>>> =
+            a.tys.iter().map(|_| std::cell::OnceCell::new()).collect();
+        let lent = |i: usize| {
+            lent.get(i)?
+                .get_or_init(|| {
+                    self.lent(ctx, flow, (a.closures[i].as_deref(), &a.tys[i], &a.origins[i]))
+                })
+                .as_ref()
+        };
+        let meet = |i: usize, j: usize, w: &Foot, g: &Foot| {
+            meet(i, j, w, g)
+                && !(lent(i).zip(lent(j))).is_some_and(|(w, g)| !w.meets(ctx, g))
         };
         let meet = &meet;
         let pairs: Vec<(usize, usize)> = (given.iter().enumerate())
