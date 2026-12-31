@@ -1,0 +1,108 @@
+// Children and the clock, on the simulated device: what a child writes comes as it writes it, a wait
+// ends at its deadline and the child runs on, a signal ends one that does not refuse it, a program it
+// left behind holds back neither its end nor the answer, and what drops a `Child` ends it. Each step's
+// time is the device's, so the output is exact.
+use std::command::{Blocking, Child, Command, Event, Processes, SIGKILL, SIGTERM, Stdio};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Dir, Fs, cwd};
+use std::string::{println};
+use std::time::{Clock, Duration, Instant, SteadyClock};
+
+fn put(dir: &Dir, name: &[u8], text: &[u8]) with Sys {
+    if let Ok(f) = sys_run(op_openat(dir.fd(), name, OPEN_WRITE | OPEN_CREATE, 0o755)) {
+        let _ = sys_run(op_write_at(&f, text, 0));
+        let _ = sys_run(op_close(f));
+    }
+}
+
+fn start(dir: &Dir, name: &[u8], group: Bool) -> Result<Child, ErrorKind> with
+    Alloc portable,
+    Fs,
+    Processes,
+{
+    let c = Command::new(name);
+    c.stdout(Stdio::Piped);
+    c.stderr(Stdio::Piped);
+    if group { c.own_group() };
+    c.spawn(&dir.open(name)?, dir)
+}
+
+// An instant `ns` from now.
+fn after(ns: Int) -> Option<Instant> with Clock {
+    Some(Instant::after(Duration::from_nanos(ns)))
+}
+
+fn told(what: Str, r: Result<Event, ErrorKind>) with Clock, Stdout {
+    let now = Instant::now().since_origin().as_nanos();
+    match r {
+        Ok(Stdout(b)) => println(f"{now} {what}: {b:?}"),
+        Ok(Stderr(b)) => println(f"{now} {what}: errors {b:?}"),
+        Ok(Ended(status)) => println(f"{now} {what}: {status}"),
+        Err(e) => println(f"{now} {what}: {e:?}"),
+    }
+}
+
+fn story(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Clock, Fs, Processes, Stdout {
+    let b = [0u8; 64];
+    {
+        let c = start(dir, b"slow", false)?;
+        // The two outputs in turn, then the end, each once it is there.
+        for _ in 0..5 { told("slow", c.next(&mut b, after(25))) }
+    };
+    {
+        let c = start(dir, b"deaf", false)?;
+        told("deaf", c.next(&mut b, after(30)));
+        c.signal(SIGTERM)?;
+        told("deaf", c.next(&mut b, after(30)));
+        c.signal(SIGKILL)?;
+        told("deaf", c.next(&mut b, None));
+        if let Err(e) = c.signal(SIGKILL) { println(f"deaf: {e:?}") }
+    };
+    for group in [false, true] {
+        // Another has the pipe: it has no end, until the group is ended.
+        let out = {
+            let c = start(dir, b"leaves", group)?;
+            let out = c.take_stdout()?;
+            told("leaves", c.next(&mut b, None));
+            println(f"leaves: {out.read(&mut b, after(9)):?}");
+            out
+        };
+        println(f"leaves: {out.read(&mut b, after(9)):?}")
+    };
+    let c = Command::new(b"slow");
+    let r = c.output(&dir.open(b"slow")?, dir, 9, after(5));
+    if let Err(e) = r { println(f"output: {e:?}") };
+    Ok(())
+}
+
+fn main() with Alloc portable, Panic, Stdout, Sys {
+    with fs::Blocking;
+    with Blocking;
+    with SteadyClock;
+    let dir = cwd().expect("a directory");
+    put(&dir, b"slow", b"#!sim\nout one\nerr two\nsleep 10\nout three\nsleep 40\nexit 2\n");
+    put(&dir, b"deaf", b"#!sim\ntrap\nhang\n");
+    put(&dir, b"leaves", b"#!sim\nleave\nsleep 3\nexit 0\n");
+    story(&dir).expect("programs")
+}
+
+//> 0 slow: b"one\n"
+//> 0 slow: errors b"two\n"
+//> 10 slow: b"three\n"
+//> 35 slow: TimedOut
+//> 50 slow: exit status 2
+//> 80 deaf: TimedOut
+//> 110 deaf: TimedOut
+//> 110 deaf: signal 9
+//> deaf: NotFound
+//> 113 leaves: exit status 0
+//> leaves: Err(TimedOut)
+//> leaves: Err(TimedOut)
+//> 134 leaves: exit status 0
+//> leaves: Err(TimedOut)
+//> leaves: Ok(0)
+//> output: TimedOut
+//> outcome: value ()
+//> trace:

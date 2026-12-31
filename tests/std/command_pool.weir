@@ -1,0 +1,61 @@
+// `std::command` in the tasks of a `Pool`: each runs a program to its end, one of them under a deadline
+// that its program does not meet, and none waits for another's. What a thread does meanwhile is not the
+// device's to order, so each answer goes to its own place.
+use std::command::{Blocking, Command, ExitStatus, Processes};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+use std::error::{ErrorKind, TimedOut};
+use std::fs;
+use std::fs::{Dir, Fs, cwd};
+use std::task::{Join, Pool};
+use std::time::{Clock, Duration, Instant};
+
+fn put(dir: &Dir, name: &[u8], text: &[u8]) with Sys {
+    if let Ok(f) = sys_run(op_openat(dir.fd(), name, OPEN_WRITE | OPEN_CREATE, 0o755)) {
+        let _ = sys_run(op_write_at(&f, text, 0));
+        let _ = sys_run(op_close(f));
+    }
+}
+
+// The bytes that program `name` wrote and its code, or 1000 where it was too late.
+fn ran(name: &[u8], ms: Int) -> Result<Int, ErrorKind> with
+    Alloc portable,
+    Clock,
+    Fs,
+    Processes,
+    Sys,
+{
+    let dir = cwd()?;
+    let until = Instant::after(Duration::from_millis(ms));
+    match Command::new(name).output(&dir.open(name)?, &dir, 100, Some(until)) {
+        Ok(o) => {
+            let code = if let ExitStatus::Code(c) = o.status { Int::from(c) } else { 500 };
+            Ok(o.stdout.len().wrap::<Int>() *% 10 +% code)
+        },
+        Err(TimedOut) => Ok(1000),
+        Err(e) => Err(e),
+    }
+}
+
+fn main() -> Int with Alloc portable, Lock, Panic, Reactor, Sys, Threads {
+    {
+        with fs::Blocking;
+        let dir = cwd().expect("a directory");
+        put(&dir, b"says", b"#!sim\nout hello\nsleep 1000\nexit 3\n");
+        put(&dir, b"hangs", b"#!sim\nout hello\nhang\n")
+    };
+    let answers: [Join<Int>; 3] = [Join::new(), Join::new(), Join::new()];
+    with Pool(slots(), 2, atomic(false)) {
+        for a in &answers, i in 0usize.. {
+            spawn(|| {
+                with fs::Blocking;
+                with Blocking;
+                let r = ran(if i == 1 { b"hangs" } else { b"says" }, 2);
+                a.set(r.ok() ?? -1)
+            })
+        };
+        answers[0].join() * 100000000 + answers[1].join() * 10000 + answers[2].join()
+    }
+}
+
+//> outcome: value 6310000063
+//> trace:

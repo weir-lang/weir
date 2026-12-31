@@ -8,6 +8,8 @@ mod base64;
 mod bind;
 #[path = "native/cgu.rs"]
 mod cgu;
+#[path = "native/children.rs"]
+mod children;
 #[path = "native/claims.rs"]
 mod claims;
 #[path = "native/cleanup.rs"]

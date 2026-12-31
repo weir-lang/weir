@@ -1,0 +1,65 @@
+// A thread waits for a child while another sends it a signal, small enough for `weir explore` to run
+// every interleaving (`tests/std.rs`): the signal is first, and the child dies of it (271, 256 and
+// `SIGTERM`), or the child came to its own end first, whose status stays (3) and whose number no signal
+// reaches any more (`NotFound`, 1000 more). Never a wait that has no end, nor a signal after it that
+// changes what it was.
+use std::command::{Blocking, Child, Command, ExitStatus, Processes, SIGTERM};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
+use std::error::{ErrorKind, NotFound};
+use std::fs;
+use std::fs::{Dir, Fs, cwd};
+
+fn put(dir: &Dir, name: &[u8], text: &[u8]) with Sys {
+    if let Ok(f) = sys_run(op_openat(dir.fd(), name, OPEN_WRITE | OPEN_CREATE, 0o755)) {
+        let at = 0usize;
+        while at < text.len() {
+            match sys_run(op_write_at(&f, &text[at..], at)) {
+                Ok(n) if 0 < n => at +%= n,
+                _ => break,
+            }
+        };
+        let _ = sys_run(op_close(f));
+    }
+}
+
+fn start(dir: &Dir) -> Result<Child, ErrorKind> with Alloc portable, Fs, Processes {
+    Command::new(b"ends").spawn(&dir.open(b"ends")?, dir)
+}
+
+effect Race {
+    fn race(c: &Child) -> Int;
+}
+
+handler Two: shared cross for Race with th: Threads, Sys {
+    fn race(c) {
+        let (status, late) = (atomic(0), atomic(0));
+        par[th] i in 0..2 {
+            with Blocking;
+            if i == 0 {
+                let s = match c.wait(None) {
+                    Ok(Code(n)) => Int::from(n),
+                    Ok(Signal { signal, .. }) => 256 +% Int::from(signal),
+                    Err(_) => -1,
+                };
+                status.store(s, SeqCst)
+            } else if c.signal(SIGTERM) is Err(NotFound) {
+                late.store(1000, SeqCst)
+            }
+        }
+        status.load(SeqCst) +% late.load(SeqCst)
+    }
+}
+
+fn main() -> Int with Alloc portable, Panic, Sys, Threads {
+    with fs::Blocking;
+    let dir = cwd().expect("a directory");
+    put(&dir, b"ends", b"#!sim\nsleep 5\nexit 3\n");
+    let c = {
+        with Blocking;
+        start(&dir).expect("a program")
+    };
+    with Two { race(&c) }
+}
+
+//> outcome: value 271
+//> trace:

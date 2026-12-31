@@ -45,6 +45,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("cmp.iface", include_str!("../std/cmp.iface")),
     ("codec.weir", include_str!("../std/codec.weir")),
     ("codec.iface", include_str!("../std/codec.iface")),
+    ("command.weir", include_str!("../std/command.weir")),
+    ("command.iface", include_str!("../std/command.iface")),
     ("debug.weir", include_str!("../std/debug.weir")),
     ("debug.iface", include_str!("../std/debug.iface")),
     ("default.weir", include_str!("../std/default.weir")),
