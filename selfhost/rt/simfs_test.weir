@@ -68,15 +68,16 @@ fn removed(all: &mut Buf<Item>, path: &[u8]) -> i64 with Free, Panic {
 }
 
 fn renamed(all: &mut Buf<Item>, from: &[u8], to: &[u8]) -> i64 with Alloc, Panic {
-    let e = way(all, from);
-    if e != 0 { return e };
+    for p in [from, to] {
+        let e = way(all, p);
+        if e != 0 { return e }
+    };
     let Some(i) = find(all, from) else { return ENOENT };
-    let e = way(all, to);
-    if e != 0 { return e };
     let dir = all[i].bytes.is_none();
     if dir && within(to, from) { return EINVAL };
     if from == to { return 0 };
     if let Some(o) = find(all, to) {
+        if within(from, to) { return ENOTEMPTY };
         match (all[o].bytes.is_none(), dir) {
             (true, false) => return EISDIR,
             (false, true) => return ENOTDIR,
@@ -101,9 +102,9 @@ fn there_are(all: &[Item], a: &[u8], b: &[u8]) -> Bool {
 fn exchanged(all: &mut Buf<Item>, a: &[u8], b: &[u8]) -> i64 with Alloc, Panic {
     for p in [a, b] {
         let e = way(all, p);
-        if e != 0 { return e };
-        if find(all, p).is_none() { return ENOENT }
+        if e != 0 { return e }
     };
+    for p in [a, b] { if find(all, p).is_none() { return ENOENT } };
     if within(a, b) || within(b, a) { return EINVAL };
     for i in all.iter_mut() {
         let (from, to) = if i.path.as_slice() == a || within(&i.path, a) {
@@ -434,9 +435,94 @@ fn a_crash_leaves_a_length_whole_or_not_at_all() with Alloc, Panic {
         with Told(&mut e);
         t.resize(f, 2);
     };
-    assert_eq(t.unsynced(-1), 3);
+    // The length may be kept and the bytes it was written over lost.
+    assert_eq(t.unsynced(-1), 4);
     t.settle(-1, 2);
     assert_eq(t.bytes(f), b"abcdef")
+}
+
+// What each crash leaves of a file of eight synced bytes, overwritten and cut, or grown and written.
+#[test]
+fn a_length_is_kept_without_the_bytes_written_beside_it() with Alloc, Panic {
+    let ways: [&[&[u8]]; 2] = [
+        &[b"aaaaaaaa", b"BBBB", b"BBBBaaaa", b"aaaa"],
+        &[b"aaaaaaaa", b"aaaaaaaaBBBB", b"aaaaaaaaBB\0\0", b"aaaaaaaa\0\0BB", b"aaaaaaaa\0\0\0\0"],
+    ];
+    for grows in [false, true] {
+        let ways = ways[if grows { 1 } else { 0 }];
+        for how in 0..ways.len() {
+            let t = Tree::new(0);
+            let f = made(&mut t, b"f", b"aaaaaaaa", 0o644);
+            t.sync(t.root());
+            t.sync(f);
+            let e = 0;
+            {
+                with Told(&mut e);
+                if grows {
+                    t.resize(f, 12);
+                };
+                t.write(f, if grows { 8 } else { 0 }, b"BBBB");
+                if !grows {
+                    t.resize(f, 4);
+                }
+            };
+            assert_eq(e, 0);
+            assert_eq(t.unsynced(-1), ways.len().wrap::<i64>());
+            t.settle(-1, how.wrap::<i64>());
+            assert_eq(t.bytes(f), ways[how])
+        }
+    }
+}
+
+// Directory `y` goes out of `B` and then `B` beneath it: whatever makes the second durable, or takes
+// the first back, takes both.
+#[test]
+fn no_crash_leaves_a_directory_beneath_itself() with Alloc, Panic {
+    for whose in [0, 1, 2] {
+        let (t, e) = (Tree::new(0), 0);
+        {
+            with Told(&mut e);
+            let root = Some(t.root());
+            for p in [&b"A"[..], b"B", b"B/q", b"B/q/y", b"B/q/y/z"] { t.mkdir(root, p, 0o755) };
+            while t.unsynced(-1) != 0 {
+                t.settle(-1, 1);
+            };
+            t.by = 1;
+            t.rename(root, b"B/q/y", b"A/y", Rename::Replace);
+            t.by = 2;
+            t.rename(root, b"B", b"A/y/z/B", Rename::Replace);
+            match whose {
+                0 => if let Opened::Dir(z) = t.open(
+                    root,
+                    b"A/y/z",
+                    Access::of(32).expect("a directory"),
+                    0,
+                ) {
+                    t.sync(z)
+                },
+                1 => {
+                    t.settle(1, 0);
+                },
+                _ => if let Opened::Dir(q) = t.open(
+                    root,
+                    b"A/y/z/B/q",
+                    Access::of(32).expect("a directory"),
+                    0,
+                ) {
+                    t.lose(q, false);
+                },
+            };
+            t.settle(-1, 0);
+            // Both are kept, or neither.
+            t.stat_at(
+                root,
+                if whose == 0 { b"A/y/z/B/q" } else { b"B/q/y/z" },
+                false,
+                &mut [0; 128],
+            );
+        };
+        assert_eq(e, 0)
+    }
 }
 
 #[test]

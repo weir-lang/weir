@@ -1633,8 +1633,8 @@ int weir_dev_map_fault(void *addr) {
 }
 #endif
 
+/* OPENAT, its flags and mode in their domain (`operand_err`). */
 static int fs_open(int dir, char *s, size_t n, int64_t flags, int64_t mode, int64_t *val) {
-  if (!weir_dev_open_flags_ok(flags)) return EINVAL;
   FsPath p;
   int err = fs_split(&p, s, n);
   if (err) return err;
@@ -1778,7 +1778,11 @@ static int fs_link(int dir, char *from, size_t nf, char *to, size_t nt) {
   if (fs_dots(&f) || fs_dots(&t)) return EINVAL;
   int fd, tdir, fown, town, slash = f.end < f.n;
   if (slash) {
-    fd = fs_beneath(dir, f.s, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+#if defined(__APPLE__)
+    fd = fs_beneath(dir, f.s, O_SEARCH | O_CLOEXEC, 0);
+#else
+    fd = fs_beneath(dir, f.s, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+#endif
     err = fd < 0 ? errno : 0;
     fown = 1;
   } else {
@@ -1787,6 +1791,9 @@ static int fs_link(int dir, char *from, size_t nf, char *to, size_t nt) {
   if (err) return err;
   err = fs_parent(dir, &t, &tdir, &town);
   if (err) {
+    /* A name that is not there is told before a second path that leads nowhere. */
+    struct stat st;
+    if (!slash && fstatat(fd, f.s + f.start, &st, AT_SYMLINK_NOFOLLOW) < 0) err = errno;
     if (fown) close(fd);
     return err;
   }
@@ -1801,6 +1808,10 @@ static int fs_link(int dir, char *from, size_t nf, char *to, size_t nt) {
   if (linkat(fd, slash ? "." : f.s + f.start, tdir, t.s + t.start, 0) < 0) err = errno;
 #if defined(__APPLE__)
   if (slash && err == EISDIR) err = EPERM;
+#else
+  /* Landlock refuses a link between two directories by EXDEV before the file system says EPERM. */
+  struct stat a, b;
+  if (slash && err == EXDEV && fstat(fd, &a) == 0 && fstat(tdir, &b) == 0 && a.st_dev == b.st_dev) err = EPERM;
 #endif
   if (town) close(tdir);
   if (fown) close(fd);
@@ -4212,6 +4223,18 @@ int weir_dev_init(int nworkers, const char *force) {
   return 0;
 }
 
+/* `weir_dev_operand_err` of `op`, without a call for the ops that move bytes and CLOSE. */
+static __attribute__((noinline)) int operand_err_of(const WeirDevOp *op) {
+  return weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+}
+
+static inline int operand_err(const WeirDevOp *op) {
+  if ((op->op == WEIR_DEV_RECV || op->op == WEIR_DEV_SEND) && op->x == INT64_MAX) return 0;
+  if ((op->op == WEIR_DEV_READ_AT || op->op == WEIR_DEV_WRITE_AT) && op->x >= 0) return 0;
+  if (op->op == WEIR_DEV_CLOSE) return 0;
+  return operand_err_of(op);
+}
+
 void weir_dev_submit(int worker, uint64_t key, const WeirDevOp *op) {
   Worker *w = worker_of(worker);
   int err = ensure(w);
@@ -4223,7 +4246,7 @@ void weir_dev_submit(int worker, uint64_t key, const WeirDevOp *op) {
     cq_push(w, key, 0, EINVAL);
     return;
   }
-  err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  err = operand_err(op);
   if (err) {
     cq_push(w, key, 0, err);
     return;
@@ -4342,7 +4365,7 @@ static int poll_until(struct pollfd *p, nfds_t n, int64_t until) {
 }
 
 int64_t weir_dev_run(const WeirDevOp *op, int64_t *val) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  int err = operand_err(op);
   if (err) {
     *val = err;
     return 0;
@@ -4393,7 +4416,7 @@ void weir_dev_cancel_fd_signal(int fd) { wake_post(fd); }
 void weir_dev_cancel_fd_close(int fd) { wake_close(fd); }
 
 int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  int err = operand_err(op);
   if (err) {
     *val = err;
     return 0;
@@ -4437,7 +4460,7 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
 }
 
 int weir_dev_try(const WeirDevOp *op, int64_t *val) {
-  int err = weir_dev_operand_err(op->op, op->x, op->y, op->buf, op->len);
+  int err = operand_err(op);
   if (err) {
     *val = err;
     return -1;

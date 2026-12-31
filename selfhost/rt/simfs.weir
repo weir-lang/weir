@@ -86,6 +86,9 @@ struct Row {
     source: Option<Source>,
     // The other file system's record of it, until it changes here; else empty.
     record: Buf<u8>,
+    // The size and link count that record gave, which stand while what the node holds is not here.
+    size: usize,
+    links: usize,
     // Its permissions, as whoever made it asked for them.
     mode: u32,
     // How many entries of directories it is.
@@ -127,21 +130,27 @@ struct Edit {
 struct Change {
     edits: Buf<Edit>,
     moved: Buf<(NodeId, NodeId)>,
+    // The directories the moved ones went beneath, up to the root.
+    over: Buf<NodeId>,
     // Of a rename: that the two names swapped.
     swaps: Bool,
-    // As a write's; a later change of one of its directories revives it.
+    // As a write's; a later change that stands on it revives it.
     doomed: Bool,
     by: i64,
 }
 
 impl Change {
-    fn shares(&self, dirs: &Buf<NodeId>) -> Bool {
-        for e in &self.edits { if dirs.contains(&e.dir) { return true } };
-        false
+    // Whether it changed an entry of directory `d`.
+    fn changed(&self, d: NodeId) -> Bool {
+        self.edits.iter().any(|e| e.dir == d)
     }
 
-    fn dirs_onto(&self, dirs: &mut Buf<NodeId>) with Alloc {
-        for e in &self.edits { dirs.push(e.dir) }
+    // Whether it stands on `on`, made before it: they changed entries of one directory, or it moved a
+    // directory beneath one that `on` moved, which would be beneath itself were `on` alone taken back.
+    fn stands_on(&self, on: &Change) -> Bool {
+        for e in &self.edits { if on.changed(e.dir) { return true } };
+        for m in &on.moved { if self.over.contains(&m.0) { return true } };
+        false
     }
 }
 
@@ -315,6 +324,8 @@ impl Tree {
             node,
             source: None,
             record: Buf::new(),
+            size: 0,
+            links: 0,
             mode,
             names: 1,
             failed: false,
@@ -352,6 +363,8 @@ impl Tree {
             node,
             source,
             record: Buf::from_slice(record),
+            size: load_le(record, 32),
+            links: usize::from(load_le::<u32>(record, 8)),
             mode: load_le::<u32>(record, 4) & 0o7777,
             names: 1,
             failed: false,
@@ -424,8 +437,9 @@ impl Tree {
     }
 
     // Walks from `dir` along `path`, never above it. A link is followed by its target's components in
-    // its place; the last component's only where `follow` or a slash after it.
-    fn resolve(&self, dir: NodeId, path: &[u8], follow: Bool) -> Walked with
+    // its place; the last component's only where `follow` or a slash after it. To one who `creates` a
+    // last name with a slash after it, the path's or a link's, is a directory's whatever has it.
+    fn resolve(&self, dir: NodeId, path: &[u8], follow: Bool, creates: Bool) -> Walked with
         Alloc,
         Panic,
         Throw<Refused>,
@@ -450,9 +464,12 @@ impl Tree {
                 at = *parent;
                 continue
             };
+            let last = true;
+            for r in &rest { if !r.trim_end_with(|c| c == b'/').is_empty() { last = false } };
+            if creates && last && !rest.is_empty() { throw(EISDIR) };
             self.here(at);
             let Ok(i) = find(entries, name) else {
-                for r in &rest { if !r.trim_end_with(|c| c == b'/').is_empty() { throw(ENOENT) } };
+                if !last { throw(ENOENT) };
                 return if rest.is_empty() { Absent(at, Buf::from_slice(name)) } else { Slashed }
             };
             let next = entries[i].node;
@@ -475,7 +492,7 @@ impl Tree {
         Panic,
         Throw<Refused>,
     {
-        match self.resolve(dir, path, follow) {
+        match self.resolve(dir, path, follow, false) {
             At(n) => n,
             Absent(_, _) | Slashed => throw(ENOENT),
         }
@@ -555,20 +572,30 @@ impl Tree {
     }
 
     // Records a change of names. The directories it changes are written again, and with them what a
-    // failed sync of one left behind: each doomed change of one of those is unsynced again, and so on
-    // from the directories of that one.
+    // failed sync of one left behind: each doomed change this one stands on is unsynced again, and so
+    // on from that one.
     fn note(&mut self, edits: Buf<Edit>, moved: Buf<(NodeId, NodeId)>, swaps: Bool) with
         Alloc,
         Panic,
     {
-        let c = Change { edits, moved, swaps, doomed: false, by: self.by };
-        if self.changes.iter().any(|c| c.doomed) {
-            let dirs: Buf<NodeId> = Buf::new();
-            c.dirs_onto(&mut dirs);
-            let again = joined(&self.changes, &mut dirs, |c| c.doomed);
-            for c in &mut self.changes, a in &again { if *a { c.doomed = false } }
+        let over: Buf<NodeId> = Buf::new();
+        for m in &moved {
+            // It went where the other edit is.
+            let d = edits[if edits[0].was == Some(m.0) { 1 } else { 0 }].dir;
+            over.push(d);
+            while let Node::Dir { parent, .. } = &self.rows.at(d).node && *parent != d {
+                d = *parent;
+                over.push(d)
+            }
         };
-        self.changes.push(c)
+        self.changes.push(Change { edits, moved, over, swaps, doomed: false, by: self.by });
+        if self.changes.iter().any(|c| c.doomed) {
+            let mark: Buf<Bool> = Buf::new();
+            mark.resize(self.changes.len(), false);
+            mark[self.changes.len() - 1] = true;
+            spread(&self.changes, &mut mark, |c| c.doomed);
+            for c in &mut self.changes, a in &mark { if *a { c.doomed = false } }
+        }
     }
 
     // ── Operations ──
@@ -583,16 +610,12 @@ impl Tree {
     {
         let p = Path::of(path);
         let dir = dir ?? throw(ENOTDIR);
-        if how.create && p.slash {
-            self.parent(dir, p);
-            throw(EISDIR)
-        };
         // An exclusive creation takes a link for the name's holder, wherever that leads.
         let follow = !how.no_follow && !(how.create && how.exclusive);
-        let n = match self.resolve(dir, p.whole, follow) {
+        let n = match self.resolve(dir, p.whole, follow, how.create) {
             At(n) => n,
-            Absent(_, _) | Slashed if !how.create => throw(ENOENT),
-            Slashed => throw(EISDIR),
+            Absent(_, _) if !how.create => throw(ENOENT),
+            Slashed => throw(ENOENT),
             Absent(d, name) => {
                 let file = File { bytes: Buf::new(), opens: 1, unsynced: Buf::new() };
                 return Opened::File(self.add(d, &name, Node::File(file), mode))
@@ -667,8 +690,6 @@ impl Tree {
         if self.lookup(d, t.last).is_some() { throw(EEXIST) };
         if t.slash || self.rows.at(d).names == 0 { throw(ENOENT) };
         if self.is_dir(n) { throw(EPERM) };
-        // Its record goes, and what it says is told from what it holds.
-        self.here(n);
         self.named(d, t.last, n);
         self.rows.at_mut(n).names += 1;
         self.touch(n)
@@ -699,10 +720,9 @@ impl Tree {
         let (f, t) = two(from, to);
         let dir = dir ?? throw(ENOTDIR);
         let fd = self.parent(dir, f);
-        let n = self.lookup(fd, f.last) ?? throw(ENOENT);
-        // Its record goes, and what it says is told from what it holds.
-        self.here(n);
+        // Both directories are reached before either name is looked up, as Linux does it.
         let td = self.parent(dir, t);
+        let n = self.lookup(fd, f.last) ?? throw(ENOENT);
         let old = self.lookup(td, t.last);
         match (how, old) {
             (Fresh, Some(_)) => throw(EEXIST),
@@ -714,11 +734,10 @@ impl Tree {
             Dir { parent, .. } => Some(*parent),
             _ => None,
         };
-        if above.is_none() {
-            if f.slash || t.slash { throw(ENOTDIR) }
-        } else if self.is_beneath(td, n) {
-            throw(EINVAL)
-        };
+        if above.is_some() && self.is_beneath(td, n) { throw(EINVAL) };
+        // What it is in is no name to give it.
+        if let Some(o) = old && self.is_beneath(fd, o) { throw(ENOTEMPTY) };
+        if above.is_none() && (f.slash || t.slash) { throw(ENOTDIR) };
         if old == Some(n) { return };
         if let Some(o) = old && self.is_dir(o) { self.here(o) };
         match old {
@@ -757,11 +776,10 @@ impl Tree {
     {
         let ((ad, ap, an), (bd, bp, bn)) = (a, b);
         let (moves, comes) = (self.is_dir(an), self.is_dir(bn));
-        if ap.slash && !moves || bp.slash && !comes { throw(ENOTDIR) };
         // Neither goes beneath itself.
         if moves && self.is_beneath(bd, an) || comes && self.is_beneath(ad, bn) { throw(EINVAL) };
+        if ap.slash && !moves || bp.slash && !comes { throw(ENOTDIR) };
         if an == bn { return };
-        self.here(bn);
         let es = edits(Edit { dir: ad, name: Buf::from_slice(ap.last), was: Some(an) });
         es.push(Edit { dir: bd, name: Buf::from_slice(bp.last), was: Some(bn) });
         let moved: Buf<(NodeId, NodeId)> = Buf::new();
@@ -860,9 +878,10 @@ impl Tree {
             Dir { entries, .. } => {
                 let dirs = 0;
                 for e in entries { if self.is_dir(e.node) { dirs += 1 } };
-                (if r.names == 0 { 0 } else { 2 + dirs }, 0)
+                let links = if r.source.is_some() { r.links } else { 2 + dirs };
+                (if r.names == 0 { 0 } else { links }, 0)
             },
-            File(f) => (r.names, f.bytes.len()),
+            File(f) => (r.names, if r.source.is_some() { r.size } else { f.bytes.len() }),
             Link(target) => (r.names, target.len()),
         };
         Stat {
@@ -924,14 +943,14 @@ impl Tree {
         match &mut self.rows.at_mut(n).node {
             File(f) => f.sync(),
             Dir { .. } => {
-                let dirs = only(n);
                 let done: Buf<Bool> = Buf::new();
                 done.resize(self.changes.len(), false);
                 for i in (0..self.changes.len()).iter().rev() {
                     let c = &self.changes[i];
-                    if c.doomed || !c.shares(&dirs) { continue };
-                    done[i] = true;
-                    c.dirs_onto(&mut dirs)
+                    if c.doomed { continue };
+                    let goes = c.changed(n);
+                    for j in i + 1..done.len() { goes |= done[j] && self.changes[j].stands_on(c) };
+                    done[i] = goes
                 };
                 self.settled(self.split_off(&done))
             },
@@ -990,13 +1009,14 @@ impl Tree {
     // A crash of a process (-1: of the whole machine) meets what it left unsynced one item at a time:
     // first its changes of names, all one item, then each linked file it wrote to.
 
-    // The changes that are process `who`'s item: its own, and each that shares a directory with one of
-    // the item, whoever made it, so that no change outside it stands on what the item changed.
+    // The changes that are process `who`'s item: its own, and each that stands on one of the item or
+    // under one, whoever made it, so that no change outside it stands on what the item changed.
     fn item(&self, who: i64) -> Buf<Bool> with Alloc, Panic {
-        let dirs: Buf<NodeId> = Buf::new();
-        for c in &self.changes { if who == -1 || c.by == who { c.dirs_onto(&mut dirs) } };
-        if dirs.is_empty() { return Buf::new() };
-        joined(&self.changes, &mut dirs, |_| true)
+        let mark: Buf<Bool> = Buf::new();
+        for c in &self.changes { mark.push(who == -1 || c.by == who) };
+        if !mark.contains(&true) { return Buf::new() };
+        if who != -1 { spread(&self.changes, &mut mark, |_| true) };
+        mark
     }
 
     fn file_of(&self, who: i64) -> Option<NodeId> {
@@ -1028,9 +1048,9 @@ impl Tree {
 
     // Leaves the first item of `who` as a crash of outcome `how` does, durable; `unsynced(who)` then.
     pub fn settle(&mut self, who: i64, how: i64) -> i64 with Alloc, Panic {
-        let how = Crash::of(how);
         let item = self.item(who);
         if !item.is_empty() {
+            let how = Crash::of(how);
             let cs = self.split_off(&item);
             // What was owed for a failed sync of their directories is settled too.
             for c in &cs { for e in &c.edits { self.owe(e.dir, false) } };
@@ -1041,7 +1061,7 @@ impl Tree {
                     || match how {
                         Lost => true,
                         Kept => false,
-                        Torn(_) => Some(i) == last,
+                        Torn(_) | Lengths => Some(i) == last,
                     };
                 if goes { lost.push(c) } else { kept.push(c) }
             };
@@ -1050,9 +1070,20 @@ impl Tree {
             self.settled(kept)
         } else if let Some(n) = self.file_of(who) {
             self.owe(n, false);
-            if let File(f) = &mut self.rows.at_mut(n).node { f.settle(how) }
+            if let File(f) = &mut self.rows.at_mut(n).node { f.settle(f.crash(how)) }
         };
         self.unsynced(who)
+    }
+
+    // Directory `n`'s changes of names and each later one that stands on one of them.
+    fn stood_on(&self, n: NodeId) -> Buf<Bool> with Alloc, Panic {
+        let out: Buf<Bool> = Buf::new();
+        for c in &self.changes {
+            let goes = c.changed(n);
+            for j in 0..out.len() { goes |= out[j] && c.stands_on(&self.changes[j]) };
+            out.push(goes)
+        };
+        out
     }
 
     // A sync of `n` failed: what it was to make durable, and with a directory's each later change that
@@ -1064,13 +1095,7 @@ impl Tree {
             if now { f.settle(Lost) } else { for w in &mut f.unsynced { w.doomed = true } };
             return any
         };
-        let dirs = only(n);
-        let gone: Buf<Bool> = Buf::new();
-        for c in &self.changes {
-            let goes = c.shares(&dirs);
-            if goes { c.dirs_onto(&mut dirs) };
-            gone.push(goes)
-        };
+        let gone = self.stood_on(n);
         if now {
             self.undo(self.split_off(&gone))
         } else {
@@ -1115,10 +1140,10 @@ pub struct Told {
 impl Tree {
     // What `settle(who, how)` will do to each change of its item, oldest first.
     pub fn settling(&self, who: i64, how: i64) -> Buf<Told> with Alloc, Panic {
-        let how = Crash::of(how);
         let out: Buf<Told> = Buf::new();
         let item = self.item(who);
         if !item.is_empty() {
+            let how = Crash::of(how);
             let last = None;
             for c in &self.changes, i in 0.. { if item[i] && !c.doomed { last = Some(i) } };
             for c in &self.changes, i in 0.. {
@@ -1126,7 +1151,7 @@ impl Tree {
                 let lost = match how {
                     Lost => true,
                     Kept => false,
-                    Torn(_) => Some(i) == last,
+                    Torn(_) | Lengths => Some(i) == last,
                 };
                 let fate = if c.doomed {
                     Fate::Doomed
@@ -1141,6 +1166,7 @@ impl Tree {
         };
         let Some(n) = self.file_of(who) else { return out };
         let Node::File(f) = &self.rows.at(n).node else { return out };
+        let how = f.crash(how);
         let last = None;
         for w in &f.unsynced, i in 0.. { if !w.doomed { last = Some(i) } };
         for w in &f.unsynced, i in 0.. {
@@ -1149,6 +1175,7 @@ impl Tree {
             } else {
                 match how {
                     Lost => Fate::Goes,
+                    Lengths if w.to.is_none() => Fate::Goes,
                     // Of one byte no half is left, nor of a length.
                     Torn(Prefix) if Some(i) == last && w.len < 2 => Fate::Goes,
                     Torn(_) if Some(i) == last && w.to.is_some() => Fate::Goes,
@@ -1169,12 +1196,8 @@ impl Tree {
             for w in &f.unsynced { out.push(Told { fate, what: self.wrote(n, w) }) };
             return out
         };
-        let dirs = only(n);
-        for c in &self.changes {
-            if c.shares(&dirs) {
-                c.dirs_onto(&mut dirs);
-                out.push(Told { fate, what: self.change(c) })
-            }
+        for c in &self.changes, goes in &self.stood_on(n) {
+            if *goes { out.push(Told { fate, what: self.change(c) }) }
         };
         out
     }
@@ -1237,32 +1260,24 @@ fn edits(e: Edit) -> Buf<Edit> with Alloc {
     es
 }
 
-fn only(n: NodeId) -> Buf<NodeId> with Alloc {
-    let b: Buf<NodeId> = Buf::new();
-    b.push(n);
-    b
-}
-
-// Which of `cs`, of those that `may`, changed one of `dirs` or a directory that one of these did.
-// Their directories are `dirs` then.
-fn joined<M: Fn(&Change) -> Bool>(
-    cs: &Buf<Change>,
-    dirs: &mut Buf<NodeId>,
-    may: M,
-) -> Buf<Bool> with Alloc, Panic, M::E {
-    let mark: Buf<Bool> = Buf::new();
-    mark.resize(cs.len(), false);
-    let grew = true;
-    while grew {
-        grew = false;
-        for c in cs, i in 0.. {
-            if mark[i] || !may(c) || !c.shares(dirs) { continue };
-            mark[i] = true;
-            c.dirs_onto(dirs);
-            grew = true
+// Marks each of `cs` that `may` be and that stands on a marked one, or under one, and so on from it.
+fn spread<M: Fn(&Change) -> Bool>(cs: &Buf<Change>, mark: &mut Buf<Bool>, may: M) with
+    Alloc,
+    Panic,
+    M::E,
+{
+    let todo: Buf<usize> = Buf::new();
+    for i in 0..cs.len() { if mark[i] { todo.push(i) } };
+    while let Some(i) = todo.pop() {
+        for j in 0..cs.len() {
+            if mark[j] || !may(&cs[j]) { continue };
+            let (later, on) = if i < j { (j, i) } else { (i, j) };
+            if cs[later].stands_on(&cs[on]) {
+                mark[j] = true;
+                todo.push(j)
+            }
         }
-    };
-    mark
+    }
 }
 
 fn last_live(cs: &Buf<Change>) -> Option<usize> {
@@ -1279,6 +1294,9 @@ enum Crash: forget copy {
     Kept,
     // All but the last kept, and of a file's last write a part.
     Torn(Tear),
+    // Of a file, each change of its length kept and each write lost: the length went to the journal
+    // and the data nowhere.
+    Lengths,
 }
 
 // What of a write torn in two halves reached the disk. Bytes that did not read as before it, zeros past
@@ -1309,9 +1327,31 @@ impl File {
         self.unsynced.clear()
     }
 
-    // In how many ways a crash leaves its writes, as `Crash::of` numbers them. A byte does not tear, nor
-    // does a length: torn, it is lost, which is an outcome of its own only where others are kept.
+    // Which outcome `how` is: the one past the others where a length and the data may part.
+    fn crash(&self, how: i64) -> Crash with Panic {
+        if self.lengths_part() && how == self.tears() { Lengths } else { Crash::of(how) }
+    }
+
+    // In how many ways a crash leaves its writes.
     fn ways(&self) -> i64 with Panic {
+        self.tears() + if self.lengths_part() { 1 } else { 0 }
+    }
+
+    // Whether it has a change of length and a write, neither doomed, which the disk may part and no
+    // other outcome does: not where the one write is the last and of one byte, which a tear loses.
+    fn lengths_part(&self) -> Bool with Panic {
+        let (lengths, writes, alone) = (0usize, 0usize, false);
+        for w in &self.unsynced {
+            if w.doomed { continue };
+            if w.to.is_some() { lengths += 1 } else { writes += 1 };
+            alone = w.to.is_none() && w.len <= 1
+        };
+        0 < lengths && 0 < writes && !(writes == 1 && alone)
+    }
+
+    // The outcomes `Crash::of` numbers. A byte does not tear, nor
+    // does a length: torn, it is lost, which is an outcome of its own only where others are kept.
+    fn tears(&self) -> i64 with Panic {
         let w = self.unsynced.iter().rfind(|w| !w.doomed) ?? return 1;
         if w.len <= 1 {
             let live = self.unsynced.iter().filter(|w| !w.doomed).count();
@@ -1374,6 +1414,7 @@ fn settle(bytes: &mut Buf<u8>, ws: &Buf<Write>, how: Crash) with Alloc, Panic {
             Lost => false,
             Kept => true,
             Torn(_) => Some(i) != last,
+            Lengths => ws[i].to.is_some(),
         };
     let from = 0;
     while from < ws.len() && whole(from) { from += 1 };
@@ -1381,7 +1422,7 @@ fn settle(bytes: &mut Buf<u8>, ws: &Buf<Write>, how: Crash) with Alloc, Panic {
     for i in (from..ws.len()).iter().rev() {
         let w = &ws[i];
         data.push(
-            if w.doomed || how is Crash::Lost {
+            if w.doomed || how is Crash::Lost | Crash::Lengths {
                 Buf::new()
             } else {
                 Buf::from_slice(&bytes[w.off..w.off + w.len])

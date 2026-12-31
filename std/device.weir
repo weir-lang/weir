@@ -406,7 +406,8 @@ pub fn op_size(fd: &Fd) -> Result<usize, Int>;
 /// write there fails with `ENOSPC`, and the length changes only once it is; `EOPNOTSUPP` where the
 /// file system has no such call. `EINVAL` for a `fd` not open for writing, a `len` past
 /// `i64::MAX` or another `reserve` than 0 and 1. A change of the file as a write is: unsynced
-/// until an `op_sync` of it or the closing `op_close`, but never torn. Runners: `sys_run`,
+/// until an `op_sync` of it or the closing `op_close`, but never torn, and it may outlast a crash
+/// that the bytes written beside it do not. Runners: `sys_run`,
 /// `slot_submit` (R-Device clause 9). `ftruncate(2)`, after `fallocate(2)`; Rust's
 /// `File::set_len`.
 #[builtin]
@@ -626,11 +627,12 @@ pub fn op_park_timeout(d: Int) -> Bool;
 /// `who` is a slot label (R-Device clause 14), the process whose cache holds the changes its ops
 /// made, or -1 for the whole machine. The items: `who`'s unsynced name changes (creations,
 /// `mkdir`s, `remove`s and `rename`s no sync of their directory made durable) with every change
-/// sharing a directory with them, whoever made it, as one item, then each file holding an
-/// unsynced write of `who`'s, with all the file's unsynced writes. Names have 3 ways (2 when one
-/// change is not doomed, 1 when none is); a file 5 (4 when its last write not doomed grew no
-/// file, 3 when that write is one byte, 2 when it is also the only one, 1 when none is not
-/// doomed). The capability is the root's `Loopback`, written wherever it is in scope (R-Device
+/// standing on them or under them (core.md §4 *Device disk*), whoever made it, as one item, then
+/// each file holding an unsynced write of `who`'s, with all the file's unsynced writes. Names have
+/// 3 ways (2 when one change is not doomed, 1 when none is); a file 5 (4 when its last write not
+/// doomed grew no file, 3 when that write is one byte or a length, 2 when it is also the only one,
+/// 1 when none is not doomed), and one more where it holds both a length [`op_set_size`] changed
+/// and a write. The capability is the root's `Loopback`, written wherever it is in scope (R-Device
 /// clause 13, core.md §4 *Device disk*). `std::sim::lose_unsynced` loops it with `disk_settle`.
 #[builtin]
 pub fn disk_unsynced(who: Int) -> Int with Loopback;
@@ -642,6 +644,8 @@ pub fn disk_unsynced(who: Int) -> Int with Loopback;
 /// but the last not doomed, of which a name change is taken back and a file's last write torn: 2
 /// its first half kept and the file no longer than it reaches, 3 its second half kept and its
 /// first not, 4 or more its first half kept, its second not and the file as long as if it were.
+/// The way past these of a file holding a changed length and a write keeps every length and loses
+/// every write.
 /// A byte not kept reads as before the write, zero past the file's old end; a doomed change is
 /// taken back whatever `how`. The capability is the root's `Loopback` (R-Device clause 13).
 #[builtin]
@@ -653,9 +657,9 @@ pub fn disk_settle(who: Int, how: Int) -> Int with Loopback;
 /// to lose, else 0.
 ///
 /// What a sync would make durable is a file's unsynced writes, or a directory's name changes with
-/// those after them sharing a directory. A doomed change is still read, but no later sync makes it
-/// durable and every crash takes it back, until a later name change sharing a directory with it
-/// leaves it unsynced again: Linux's behaviour after a failed `fsync` since 4.13. The error
+/// those after them that stand on one. A doomed change is still read, but no later sync makes it
+/// durable and every crash takes it back, until a later name change that stands on it leaves it
+/// unsynced again: Linux's behaviour after a failed `fsync` since 4.13. The error
 /// reaches every descriptor open now and one opened before any sync reported it (Linux's
 /// errseq). The capability is the root's `Loopback` (R-Device clause 13, core.md §4 *Device
 /// disk*).
