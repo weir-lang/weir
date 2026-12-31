@@ -1,0 +1,112 @@
+// conform: holds the renderer to a specification: `spec.txt` of CommonMark, or of GitHub's Markdown,
+// whose examples are fenced blocks of Markdown, a line `.` and the HTML it is to give. It prints each
+// example that gives another, and how many of how many are right.
+//
+//   weir build -O examples/markdown/conform.weir -o conform && ./conform spec.txt
+//
+// The text is not in this repository (CC BY-SA 4.0): https://spec.commonmark.org/0.31.2/spec.txt.
+use html::{to_html};
+use std::buf::{Buf};
+use std::bytes::{Lines, replace_into};
+use std::env::{args};
+use std::error::{ErrorKind};
+use std::fs::{Blocking, named};
+use std::string::{eprintln, println};
+use std::test::{assert_eq};
+
+struct Example {
+    section: &[u8],
+    markdown: Buf<u8>,
+    html: Buf<u8>,
+}
+
+const FENCE: &[u8] = b"````````````````````````````````";
+
+// The examples of `spec`, whose `→` stands for a tab.
+fn examples(spec: &[u8]) -> Buf<Example> with Alloc {
+    let found: Buf<Example> = Buf::new();
+    let section: &[u8] = b"";
+    let lines = spec.lines();
+    while let Some(line) = lines.next() {
+        if line.starts_with(b"#") { section = line.trim_start_with(|c| c == b'#').trim() };
+        if !line.starts_with(FENCE) { continue };
+        let markdown = part(&mut lines, b".");
+        let html = part(&mut lines, FENCE);
+        found.push(Example { section, markdown, html })
+    }
+    found
+}
+
+// The lines up to one that is `end`, which is passed.
+fn part(lines: &mut Lines, end: &[u8]) -> Buf<u8> with Alloc {
+    let out: Buf<u8> = Buf::new();
+    while let Some(line) = lines.next() && line != end {
+        replace_into(&mut out, line, "→".as_bytes(), b"\t");
+        out.push(b'\n')
+    }
+    out
+}
+
+fn conform(spec: &[u8]) -> ExitCode with Alloc, Panic, Stdout {
+    let examples = examples(spec);
+    let right = 0;
+    for e in &examples, n in 1.. {
+        let html = to_html(&e.markdown);
+        if html == e.html {
+            right += 1;
+            continue
+        };
+        println(f"example {n}, {e.section}\n{e.markdown}--- gives\n{html}--- and not\n{e.html}")
+    }
+    println(f"{right} of {examples.len()} examples are right");
+    // A text with no example in it is some other file.
+    if right == examples.len() && 0 < right { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+fn read(path: &[u8]) -> Result<Buf<u8>, ErrorKind> with Alloc, Sys {
+    with Blocking;
+    let (dir, rest) = named(path)?;
+    dir.read_all(rest)
+}
+
+fn main() -> ExitCode with Alloc, Env, Panic, Stderr, Stdout, Sys {
+    let args = args();
+    let [path] = &args[..] else {
+        eprintln("usage: conform SPEC");
+        return ExitCode::from(2)
+    };
+    match read(path) {
+        Ok(spec) => conform(&spec),
+        Err(e) => {
+            eprintln(f"conform: {path}: {e}");
+            ExitCode::from(2)
+        },
+    }
+}
+
+#[test]
+fn reads_the_examples_of_a_specification() with Alloc, Panic {
+    let spec: Buf<u8> = Buf::new();
+    for line in [
+        "## Tabs",
+        "text",
+        "```````````````````````````````` example",
+        "→a",
+        "...",
+        ".",
+        "<pre><code>a",
+        "</code></pre>",
+        "````````````````````````````````",
+    ] {
+        spec.extend_from_str(line);
+        spec.push(b'\n')
+    }
+    let found = examples(&spec);
+    assert_eq(found.len(), 1);
+    assert_eq(found[0].section, b"Tabs");
+    assert_eq(&found[0].markdown[..], b"\ta\n...\n");
+    assert_eq(&found[0].html[..], b"<pre><code>a\n</code></pre>\n")
+}
+
+//> outcome: exit 2
+//> trace: stderr:usage: conform SPEC

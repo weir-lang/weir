@@ -1,0 +1,559 @@
+// The scanners: each is a function of a text and a place in it, and answers where the construct that
+// starts there ends, or `None` when none does. They know nothing of blocks or of the document, and
+// each looks at a byte a bounded number of times.
+use entities::{named};
+use std::buf::{Buf};
+use std::bytes::{ascii_upper, eq_ignore_ascii_case, is_ascii_alphabetic, is_ascii_alphanumeric, is_ascii_punctuation, parse_uint_radix};
+use std::cmp::{DeriveEq, Eq, min};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+use std::ucd::{general_category};
+use std::utf8::{char_at, char_count, chars_lossy, floor_char_boundary};
+
+/// Bytes `lo..hi` of a text the holder knows.
+pub struct Span: copy {
+    pub lo: usize,
+    pub hi: usize,
+}
+
+impl Eq for Span = DeriveEq;
+
+impl Debug for Span = DeriveDebug;
+
+impl Span {
+    pub const EMPTY: Span = Span { lo: 0, hi: 0 };
+
+    pub fn is_empty(self) -> Bool {
+        self.hi <= self.lo
+    }
+
+    /// The bytes themselves, `text` being the text whose places these are.
+    pub fn of(self, text: &[u8]) -> &[u8] with Panic {
+        &text[self.lo..self.hi]
+    }
+}
+
+/// The set of the bytes `set`, as a table to look one up in.
+pub fn class(set: &[u8]) -> [Bool; 256] with Panic {
+    let table = [false; 256];
+    for &c in set { table[c] = true };
+    table
+}
+
+/// Whether `c` separates words: the space, the tab and the line's end. The other white space of
+/// ASCII is text to CommonMark but beside a mark (`side_after`).
+pub fn is_space(c: u8) -> Bool {
+    c is b' ' | b'\t' | b'\n'
+}
+
+/// The first place at or after `at` that holds no white space.
+pub fn skip_space(text: &[u8], at: usize) -> usize {
+    let i = at;
+    while i < text.len() && is_space(text[i]) { i += 1 };
+    i
+}
+
+/// `text` without the white space at its ends.
+pub fn trimmed(text: &[u8]) -> &[u8] {
+    text.trim_with(|c| is_space(c))
+}
+
+// What the byte at `i` is, or a newline past the text.
+fn byte(text: &[u8], i: usize) -> u8 {
+    if i < text.len() { text[i] } else { b'\n' }
+}
+
+/// What a character beside a run of delimiters counts as.
+pub enum Side: copy {
+    Space,
+    Punctuation,
+    Word,
+}
+
+fn side(c: char) -> Side {
+    match general_category(c) {
+        SpaceSeparator => Space,
+        ConnectorPunctuation | DashPunctuation | OpenPunctuation | ClosePunctuation => Punctuation,
+        InitialPunctuation | FinalPunctuation | OtherPunctuation => Punctuation,
+        MathSymbol | CurrencySymbol | ModifierSymbol | OtherSymbol => Punctuation,
+        _ => Word,
+    }
+}
+
+/// What the character that starts at `i` is; the end of the text is a space.
+pub fn side_after(text: &[u8], i: usize) -> Side {
+    match byte(text, i) {
+        c if is_ascii_alphanumeric(c) => Word,
+        c if is_ascii_punctuation(c) => Punctuation,
+        b' ' | b'\t' | b'\n' | b'\x0c' | b'\r' => Space,
+        0..=0x7f => Word,
+        _ => match char_at(text, i) {
+            Some((c, _)) => side(c),
+            None => Word,
+        },
+    }
+}
+
+/// What the character that ends at `i` is; the start of the text is a space.
+pub fn side_before(text: &[u8], i: usize) -> Side with Panic {
+    if i == 0 { return Space };
+    if text[i - 1] < 0x80 { return side_after(text, i - 1) };
+    side_after(text, floor_char_boundary(text, i - 1))
+}
+
+/// Appends what the character reference at `at`, an `&`, stands for, and answers the place after its
+/// `;`.
+pub fn reference(text: &[u8], at: usize, out: &mut Buf<u8>) -> Option<usize> with Alloc, Panic {
+    let body = &text[at + 1..];
+    let n = 0;
+    // The longest name has 31 bytes.
+    while n < min(body.len(), 32) && (is_ascii_alphanumeric(body[n]) || body[n] == b'#') { n += 1 };
+    if byte(body, n) != b';' { return None };
+    let code = match &body[..n] {
+        [b'#', b'x' | b'X', digits @ ..] if digits.len() <= 6 => parse_uint_radix(digits, 16).ok()?,
+        [b'#', digits @ ..] if digits.len() <= 7 => digits.parse_u64().ok()?,
+        name => {
+            out.extend_from_slice(named(name)?);
+            return Some(at + n + 2)
+        },
+    };
+    let c = match char::from_u32(code.wrap::<u32>()) {
+        Some('\0') | None => '\u{fffd}',
+        Some(c) => c,
+    };
+    append_fmt(out, &c);
+    Some(at + n + 2)
+}
+
+/// Appends `text` with its backslash escapes and character references read: a link's destination or
+/// title, a code block's info string.
+pub fn unescape(text: &[u8], out: &mut Buf<u8>) with Alloc, Panic {
+    let (run, i) = (0, 0);
+    while i < text.len() {
+        let next = match text[i] {
+            b'\\' if is_ascii_punctuation(byte(text, i + 1)) => {
+                out.extend_from_slice(&text[run..i]);
+                run = i + 1;
+                i + 2
+            },
+            b'&' => {
+                out.extend_from_slice(&text[run..i]);
+                run = i;
+                match reference(text, i, out) {
+                    Some(end) => {
+                        run = end;
+                        end
+                    },
+                    None => i + 1,
+                }
+            },
+            _ => i + 1,
+        };
+        i = next
+    }
+    out.extend_from_slice(&text[run..])
+}
+
+/// The construct kinds a text was found not to close: once a search for an end has run to the end of
+/// the text, none after it needs to be made.
+pub struct Unclosed: copy {
+    comment: Bool,
+    instruction: Bool,
+    declaration: Bool,
+    cdata: Bool,
+}
+
+impl Unclosed {
+    pub const NONE: Unclosed = Unclosed {
+        comment: false,
+        instruction: false,
+        declaration: false,
+        cdata: false,
+    };
+}
+
+// The place after the first `end` at or after `at`; `unclosed` is whether an earlier search found
+// none.
+fn past(text: &[u8], at: usize, end: &[u8], unclosed: &mut Bool) -> Option<usize> with Panic {
+    if *unclosed || text.len() < at { return None };
+    match text[at..].find(end) {
+        Some(i) => Some(at + i + end.len()),
+        None => {
+            *unclosed = true;
+            None
+        },
+    }
+}
+
+/// The end of the raw HTML at `at`, a `<`: a tag, a comment, a processing instruction, a declaration
+/// or a CDATA section.
+pub fn html(text: &[u8], at: usize, unclosed: &mut Unclosed) -> Option<usize> with Panic {
+    match &text[at + 1..] {
+        [b'!', b'-', b'-', b'>', ..] => Some(at + 5),
+        [b'!', b'-', b'-', b'-', b'>', ..] => Some(at + 6),
+        [b'!', b'-', b'-', ..] => past(text, at + 4, b"-->", &mut unclosed.comment),
+        [b'?', ..] => past(text, at + 2, b"?>", &mut unclosed.instruction),
+        [b'!', b'[', b'C', b'D', b'A', b'T', b'A', b'[', ..] => {
+            past(text, at + 9, b"]]>", &mut unclosed.cdata)
+        },
+        [b'!', c, ..] if is_ascii_alphabetic(*c) => {
+            past(text, at + 2, b">", &mut unclosed.declaration)
+        },
+        _ => tag(text, at),
+    }
+}
+
+fn is_name_byte(c: u8) -> Bool {
+    is_ascii_alphanumeric(c) || c == b'-'
+}
+
+// The end of the tag name that starts at `at`, `at` itself when none does.
+fn tag_name(text: &[u8], at: usize) -> usize with Panic {
+    if !is_ascii_alphabetic(byte(text, at)) { return at };
+    let i = at + 1;
+    while is_name_byte(byte(text, i)) { i += 1 };
+    i
+}
+
+/// The end of the open or closing tag at `at`, a `<`.
+pub fn tag(text: &[u8], at: usize) -> Option<usize> with Panic {
+    let closing = byte(text, at + 1) == b'/';
+    let name = at + if closing { 2 } else { 1 };
+    let i = tag_name(text, name);
+    if i == name { return None };
+    if !closing { while let Some(end) = attribute(text, i) { i = end } };
+    i = skip_space(text, i);
+    if !closing && byte(text, i) == b'/' { i += 1 };
+    if byte(text, i) == b'>' { Some(i + 1) } else { None }
+}
+
+// The end of the attribute that starts with the white space at `at`.
+fn attribute(text: &[u8], at: usize) -> Option<usize> with Panic {
+    let i = skip_space(text, at);
+    if i == at || !(byte(text, i) is b'a'..=b'z' | b'A'..=b'Z' | b'_' | b':') { return None };
+    while is_name_byte(byte(text, i)) || byte(text, i) is b'_' | b':' | b'.' { i += 1 };
+    let equals = skip_space(text, i);
+    if byte(text, equals) != b'=' { return Some(i) };
+    let value = skip_space(text, equals + 1);
+    match byte(text, value) {
+        q @ (b'"' | b'\'') => Some(value + 1 + text[value + 1..].find_byte(q)? + 1),
+        _ => {
+            const ENDS: [Bool; 256] = class(b" \t\n\"'=<>`");
+            let end = value;
+            while !ENDS[byte(text, end)] { end += 1 };
+            if end == value { None } else { Some(end) }
+        },
+    }
+}
+
+/// An address in angle brackets, whose text is the bytes between them.
+pub enum Autolink: copy {
+    Uri(usize),
+    Email(usize),
+}
+
+/// The autolink at `at`, a `<`, with the place of its `>`.
+pub fn autolink(text: &[u8], at: usize) -> Option<Autolink> with Panic {
+    let start = at + 1;
+    if let Some(end) = uri(text, start) { return Some(Uri(end)) };
+    Some(Email(email(text, start)?))
+}
+
+fn uri(text: &[u8], start: usize) -> Option<usize> with Panic {
+    if !is_ascii_alphabetic(byte(text, start)) { return None };
+    let i = start + 1;
+    while is_ascii_alphanumeric(byte(text, i)) || byte(text, i) is b'+' | b'.' | b'-' { i += 1 };
+    if byte(text, i) != b':' || !(i - start in 2..=32) { return None };
+    while !(byte(text, i) is 0..=b' ' | b'<' | b'>' | 0x7f) { i += 1 };
+    if byte(text, i) == b'>' { Some(i) } else { None }
+}
+
+// As a browser reads `<input type=email>`: a name, `@`, then labels of at most 63 bytes that neither
+// start nor end with `-`.
+fn email(text: &[u8], start: usize) -> Option<usize> with Panic {
+    const NAME: [Bool; 256] = class(
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.!#$%&'*+/=?^_`{|}~-",
+    );
+    let i = start;
+    while NAME[byte(text, i)] { i += 1 };
+    if i == start || byte(text, i) != b'@' { return None };
+    loop {
+        let label = i + 1;
+        i = label;
+        while is_name_byte(byte(text, i)) { i += 1 };
+        if !(i - label in 1..=63) || text[label] == b'-' || text[i - 1] == b'-' { return None };
+        match byte(text, i) {
+            b'>' => return Some(i),
+            b'.' => (),
+            _ => return None,
+        }
+    }
+}
+
+/// The place of the `]` that closes the link label at `at`, a `[`: at most 999 characters, no
+/// bracket among them that is not escaped.
+pub fn label_end(text: &[u8], at: usize) -> Option<usize> with Panic {
+    let last = min(text.len(), at + 4 * 999 + 2);
+    let i = at + 1;
+    while i < last {
+        match text[i] {
+            b']' => return if is_label(&text[at + 1..i]) { Some(i) } else { None },
+            b'[' => return None,
+            b'\\' if is_ascii_punctuation(byte(text, i + 1)) => i += 2,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+// Whether `label`, a text with no bracket of its own, is short enough.
+fn is_label(label: &[u8]) -> Bool {
+    label.len() <= 999 || label.len() <= 3996 && char_count(label) <= 999
+}
+
+/// Appends the form of `label` that two labels which match have in common: its words with one space
+/// between each two, their case folded. Nothing is appended for a label that names nothing, a blank
+/// one or one too long.
+pub fn fold_label(label: &[u8], out: &mut Buf<u8>) with Alloc {
+    if !is_label(label) { return };
+    let first = out.len();
+    let space = false;
+    for c in chars_lossy(trimmed(label)) {
+        if c is ' ' | '\t' | '\n' {
+            space = true;
+            continue
+        };
+        if space && first < out.len() { out.push(b' ') };
+        space = false;
+        match u8::try_from(c) {
+            Some(b @ 0..=0x7f) => out.push(ascii_upper(b)),
+            // Lower case first: `ẞ` then folds to `SS` as `ß` does.
+            _ => for low in c.to_lowercase() {
+                for up in low.to_uppercase() { append_fmt(out, &up) }
+            },
+        }
+    }
+}
+
+/// The link destination at `at` and the place after it.
+pub fn destination(text: &[u8], at: usize) -> Option<(Span, usize)> with Panic {
+    let i = at;
+    if byte(text, at) == b'<' {
+        loop {
+            i += 1;
+            match byte(text, i) {
+                b'>' => return Some((Span { lo: at + 1, hi: i }, i + 1)),
+                b'\n' | b'<' => return None,
+                b'\\' if is_ascii_punctuation(byte(text, i + 1)) => i += 1,
+                _ => (),
+            }
+        }
+    };
+    // Past 32 the parentheses of a hostile text would be counted again from each of them.
+    let open = 0;
+    loop {
+        match byte(text, i) {
+            0..=b' ' | 0x7f => break,
+            b'\\' if is_ascii_punctuation(byte(text, i + 1)) => i += 1,
+            b'(' if open == 32 => return None,
+            b'(' => open += 1,
+            b')' if open == 0 => break,
+            b')' => open -= 1,
+            _ => (),
+        }
+        i += 1
+    }
+    if open == 0 { Some((Span { lo: at, hi: i }, i)) } else { None }
+}
+
+/// The link title at `at`, without its quotes, and the place after them.
+pub fn title(text: &[u8], at: usize) -> Option<(Span, usize)> with Panic {
+    let open = byte(text, at);
+    let close = match open {
+        b'"' | b'\'' => open,
+        b'(' => b')',
+        _ => return None,
+    };
+    let i = at + 1;
+    while i < text.len() {
+        match text[i] {
+            c if c == close => return Some((Span { lo: at + 1, hi: i }, i + 1)),
+            b'(' if open == b'(' => return None,
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Where a link goes, as written: neither part is unescaped.
+pub struct Target: copy {
+    pub url: Span,
+    pub title: Option<Span>,
+}
+
+/// `(url "title")` at `at`, a `(`, and the place after it.
+pub fn inline_target(text: &[u8], at: usize) -> Option<(Target, usize)> with Panic {
+    let (url, end) = destination(text, skip_space(text, at + 1))?;
+    let i = skip_space(text, end);
+    let named = if end < i { title(text, i) } else { None };
+    if let Some((_, after)) = named { i = skip_space(text, after) };
+    if byte(text, i) != b')' { return None };
+    Some((Target { url, title: named.map(|t| t.0) }, i + 1))
+}
+
+/// A link reference definition: `[label]: url "title"`.
+pub struct Definition: copy {
+    pub label: Span,
+    pub target: Target,
+}
+
+/// The definition at `at`, a `[`, and the start of the line after it.
+pub fn definition(text: &[u8], at: usize) -> Option<(Definition, usize)> with Panic {
+    let close = label_end(text, at)?;
+    let label = Span { lo: at + 1, hi: close };
+    if trimmed(&text[at + 1..close]).is_empty() || byte(text, close + 1) != b':' { return None };
+    let start = skip_space(text, close + 2);
+    let (url, end) = destination(text, start)?;
+    if end == start { return None };
+    let i = skip_space(text, end);
+    if end < i
+        && let Some((name, after)) = title(text, i)
+        && let Some(next) = line_end(text, after)
+    {
+        return Some((Definition { label, target: Target { url, title: Some(name) } }, next))
+    };
+    Some((Definition { label, target: Target { url, title: None } }, line_end(text, end)?))
+}
+
+// The start of the next line, where nothing but spaces is left of this one.
+fn line_end(text: &[u8], at: usize) -> Option<usize> {
+    let i = at;
+    while i < text.len() && text[i] is b' ' | b'\t' { i += 1 };
+    if i < text.len() { return if text[i] == b'\n' { Some(i + 1) } else { None } };
+    Some(i)
+}
+
+/// The cells of the table row `line`, trimmed, into `cells`: what lies between its pipes, one at
+/// either end left out. An escaped pipe separates nothing.
+pub fn split_row(line: &[u8], cells: &mut Buf<Span>) with Alloc, Panic {
+    cells.clear();
+    let i = skip_space(line, 0);
+    if byte(line, i) == b'|' { i += 1 };
+    let lo = i;
+    while i < line.len() {
+        match line[i] {
+            b'\\' => i += 1,
+            b'|' => {
+                cells.push(trimmed_span(line, lo, i));
+                lo = i + 1
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    let last = trimmed_span(line, lo, line.len());
+    if !last.is_empty() { cells.push(last) }
+}
+
+fn trimmed_span(line: &[u8], lo: usize, hi: usize) -> Span with Panic {
+    let start = min(skip_space(line, lo), hi);
+    let end = hi;
+    while start < end && is_space(line[end - 1]) { end -= 1 };
+    Span { lo: start, hi: end }
+}
+
+/// How a table's column is set.
+pub enum Align: copy {
+    Unset,
+    Left,
+    Center,
+    Right,
+}
+
+impl Eq for Align = DeriveEq;
+
+impl Debug for Align = DeriveDebug;
+
+/// The alignment a cell of the row under a table's header asks for, `:--`, `:-:`, `--:` or `--`.
+pub fn alignment(cell: &[u8]) -> Option<Align> {
+    let (left, rest) = match cell {
+        [b':', rest @ ..] => (true, rest),
+        _ => (false, cell),
+    };
+    let (right, dashes) = match rest {
+        [rest @ .., b':'] => (true, rest),
+        _ => (false, rest),
+    };
+    if dashes.is_empty() || dashes.iter().any(|c| *c != b'-') { return None };
+    Some(match (left, right) {
+        (true, true) => Center,
+        (true, false) => Left,
+        (false, true) => Right,
+        _ => Unset,
+    })
+}
+
+/// What follows `name` in `line`, when `line` begins with it in either case.
+pub fn after_name(line: &[u8], name: &[u8]) -> Option<&[u8]> {
+    if name.len() <= line.len() && eq_ignore_ascii_case(&line[..name.len()], name) {
+        Some(&line[name.len()..])
+    } else {
+        None
+    }
+}
+
+fn read(text: &[u8]) -> Buf<u8> with Alloc, Panic {
+    let out = Buf::new();
+    unescape(text, &mut out);
+    out
+}
+
+#[test]
+fn escapes_and_references_are_read() with Alloc, Panic {
+    assert_eq(&read(b"a\\*b\\q\\")[..], b"a*b\\q\\");
+    assert_eq(&read(b"&amp;&#35;&#x41;&#0;&#xD800;")[..], "&#A\u{fffd}\u{fffd}".as_bytes());
+    // Neither a name HTML lacks, nor too many digits, nor none, nor a `;` that is missing.
+    let kept = b"&nope; &#12345678; &#x1234567; &#; &#x; &amp &";
+    assert_eq(&read(kept)[..], kept)
+}
+
+#[test]
+fn a_tag_ends_where_it_is_whole() with Panic, Free {
+    for whole in ["<a>", "<a/>", "</a >", "<a b c=d e='>' f=\"'\" />", "<a\n b = c>"] {
+        assert_eq(tag(whole.as_bytes(), 0), Some(whole.len()))
+    }
+    for part in ["<", "<1>", "</a b>", "<a b='>", "<a =c>", "<a'>", "< a>", "<a", "<a/ >"] {
+        assert_eq(tag(part.as_bytes(), 0), None)
+    }
+}
+
+#[test]
+fn labels_fold() with Alloc, Panic {
+    let folded = |label: Str| {
+        let out: Buf<u8> = Buf::new();
+        fold_label(label.as_bytes(), &mut out);
+        out
+    };
+    assert_eq(&folded("  Foo\n  bar ")[..], b"FOO BAR");
+    assert_eq(folded("Straße"), folded("STRASSE"));
+    assert_eq(folded("ẞ"), folded("ss"));
+    assert_eq(folded("ТОЛПОЙ"), folded("Толпой"));
+    assert_eq(&folded(" \n ")[..], b"")
+}
+
+#[test]
+fn a_row_splits_at_its_pipes() with Alloc, Panic {
+    let cells: Buf<Span> = Buf::new();
+    let split = |line: &[u8]| {
+        split_row(line, &mut cells);
+        let out: Buf<Buf<u8>> = Buf::new();
+        for &c in &cells { out.push(Buf::from_slice(c.of(line))) };
+        out
+    };
+    assert_eq(split(b"| a | b |"), split(b"a|b"));
+    assert_eq(split(b"a \\| b | c").len(), 2);
+    assert_eq(split(b"||").len(), 1);
+    assert_eq(split(b"|").len(), 0)
+}

@@ -1,0 +1,802 @@
+// The first of the two passes: the lines of a document taken apart into blocks, and its link
+// reference definitions collected, which the second pass needs whole before it reads a word.
+//
+// The tree of blocks is one buffer in the order the blocks open, so a block's children follow it and
+// `end` is the place after the last of them. No depth of nesting takes a call of its own.
+//
+// Each line costs a time in proportion to its length, whatever is open around it; a definition, a
+// search among those before it.
+use std::btree::{BTreeMap};
+use std::buf::{Buf};
+use std::bytes::{is_ascii_alphabetic, is_ascii_digit, replace_into, split_ascii_whitespace};
+use std::cmp::{DeriveEq, Eq, min};
+use std::debug::{Debug, DeriveDebug};
+use std::scan::{find, find2, find_all};
+use std::test::{assert_eq};
+use syntax::{Align, Definition, Span, Target, after_name, alignment, definition, fold_label, is_space, skip_space, split_row, tag, trimmed};
+
+pub enum Kind: copy {
+    Quote,
+    /// A bullet list has no `start`. In a loose one paragraphs are set as paragraphs.
+    List { start: Option<u32>, loose: Bool },
+    Item,
+    Paragraph,
+    Heading(usize),
+    /// `info` is what follows the opening fence.
+    Code { info: Span },
+    RawHtml,
+    Rule,
+    /// The columns' alignments start at `aligns` of the document's; the rows are its children, the
+    /// header first.
+    Table { aligns: usize, columns: usize },
+    Row,
+    Cell,
+    /// A paragraph of which nothing is left: it held definitions only, or its one line became the
+    /// header of a table.
+    Nothing,
+}
+
+impl Eq for Kind = DeriveEq;
+
+impl Debug for Kind = DeriveDebug;
+
+pub struct Block: copy {
+    pub kind: Kind,
+    /// The block's own text, in the document's.
+    pub text: Span = Span::EMPTY,
+    /// The first block that is not inside this one.
+    pub end: usize = 0,
+}
+
+/// The link reference definitions, by their folded labels. A tree and not a hash table: the labels
+/// are whoever's wrote the document, and no choice of them makes a search slow.
+pub struct References {
+    found: BTreeMap<Buf<u8>, Target>,
+}
+
+impl References {
+    /// Where the link of the label that folds to `folded` goes.
+    pub fn get(&self, folded: &[u8]) -> Option<Target> {
+        if folded.is_empty() { return None };
+        self.found.get_by(|k| k.as_bytes().cmp(&folded)).copied()
+    }
+}
+
+pub struct Document {
+    pub blocks: Buf<Block>,
+    /// The text of every block, without the marks and the indentation around it.
+    pub text: Buf<u8>,
+    pub aligns: Buf<Align>,
+    pub references: References,
+}
+
+/// The blocks of `source`: Markdown as CommonMark 0.31.2 defines it, and GitHub's tables. Every
+/// input is a document. A NUL is read as U+FFFD.
+pub fn parse(source: &[u8]) -> Document with Alloc, Panic {
+    if find(source, 0, 0) < source.len() {
+        return parse(&source.replace(b"\0", "\u{fffd}".as_bytes()))
+    };
+    let p = Parser {
+        doc: Document {
+            blocks: Buf::new(),
+            text: Buf::with_capacity(source.len()),
+            aligns: Buf::new(),
+            references: References { found: BTreeMap::new() },
+        },
+        open: Buf::new(),
+        quotes: Buf::new(),
+        cells: Buf::new(),
+        label: Buf::new(),
+    };
+    let at = if source.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
+    while at < source.len() {
+        let end = find2(source, at, b'\n', b'\r');
+        p.blank = p.line(&source[at..end]);
+        at = end + if source[end..].starts_with(b"\r\n") { 2 } else { 1 }
+    }
+    p.close(0);
+    let Parser { doc, .. } = p;
+    doc
+}
+
+// A block quote or a list item that the next line may continue.
+struct Container: copy {
+    block: usize,
+    // `None` for a block quote.
+    item: Option<ListItem>,
+}
+
+struct ListItem: copy {
+    list: usize,
+    // `-`, `+` or `*`, or what follows an ordered list's number, `.` or `)`.
+    mark: u8,
+    // The columns a line needs before its text to be the item's.
+    indent: usize,
+    filled: Bool = false,
+}
+
+// What an HTML block ends at.
+enum HtmlEnd: copy {
+    // The line that holds the end tag of any of `VERBATIM`.
+    EndTag,
+    // The line that holds this.
+    After(Str),
+    BlankLine,
+}
+
+// The innermost block, when lines are text to it and not blocks of their own.
+enum Leaf: copy {
+    NoLeaf,
+    // `last` is where the text of the paragraph's last line starts.
+    Prose { last: usize },
+    // `kept` is the end of the last line that is not blank.
+    Indented { kept: usize },
+    Fenced { mark: u8, len: usize, indent: usize },
+    HtmlLines(HtmlEnd),
+    // The table's block.
+    Rows(usize),
+}
+
+struct Parser {
+    doc: Document,
+    // From the outermost in, and the places in it of the block quotes.
+    open: Buf<Container>,
+    quotes: Buf<usize>,
+    leaf: Leaf = NoLeaf,
+    // When the last line was blank, how many of the containers its text was in: those up to the
+    // last block quote it was marked with.
+    blank: Option<usize> = None,
+    // The cells that short rows were filled up with.
+    added: usize = 0,
+    // No rule starts before this place in the line: `- - - a` is asked at each of its marks.
+    no_rule: usize = 0,
+    // Storage used again.
+    cells: Buf<Span>,
+    label: Buf<u8>,
+}
+
+// The place reached in a line. A tab stands for the columns up to the next multiple of four, and a
+// container may take some of them and leave the rest.
+struct Cursor: copy {
+    at: usize = 0,
+    column: usize = 0,
+    // Whether part of the tab at `at` is taken.
+    split: Bool = false,
+}
+
+impl Cursor {
+    // Moves past `columns` columns of white space, or as many as there are.
+    fn skip(&mut self, line: &[u8], columns: usize) with Panic {
+        let left = columns;
+        while 0 < left && self.at < line.len() {
+            match line[self.at] {
+                b' ' => {
+                    self.at += 1;
+                    self.column += 1;
+                    left -= 1
+                },
+                b'\t' => {
+                    let width = 4 - self.column % 4;
+                    self.split = left < width;
+                    if !self.split { self.at += 1 };
+                    let taken = min(left, width);
+                    self.column += taken;
+                    left -= taken
+                },
+                _ => return,
+            }
+        }
+    }
+
+    // The columns of white space from here, and the place after it.
+    fn indent(self, line: &[u8]) -> (usize, usize) with Panic {
+        let (at, column) = (self.at, self.column);
+        while at < line.len() {
+            match line[at] {
+                b' ' => column += 1,
+                b'\t' => column += 4 - column % 4,
+                _ => break,
+            }
+            at += 1
+        }
+        (column - self.column, at)
+    }
+
+    // Moves past `indent` columns of white space and the `len` bytes of the mark after them.
+    fn pass(&mut self, line: &[u8], indent: usize, len: usize) with Panic {
+        self.skip(line, indent);
+        self.at += len;
+        self.column += len
+    }
+}
+
+// The most cells that short rows are filled up with: a wide header over many short rows would else
+// make a page that is the square of its source.
+const MOST_FILLED: usize = 500_000;
+
+const VERBATIM: [Str; 4] = ["script", "pre", "style", "textarea"];
+
+// The tags that start a block of HTML whatever else is on their line.
+const BLOCK_TAGS: Str = "address article aside base basefont blockquote body caption center col colgroup dd
+details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2
+h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol
+optgroup option p param search section summary table tbody td tfoot th thead title tr
+track ul";
+
+impl Parser {
+    // Reads one line, without its end. Answers what `blank` is to be for the next one.
+    fn line(&mut self, line: &[u8]) -> Option<usize> with Alloc, Panic {
+        self.no_rule = 0;
+        let cur = Cursor {};
+        let (indent, first) = cur.indent(line);
+        // How many of the open containers the line continues, how many of them are block quotes, and
+        // how many are not inside a block quote the line leaves unmarked.
+        let (depth, quotes, quoted) = (0, 0, 0);
+        while depth < self.open.len() {
+            match self.open[depth].item {
+                None => {
+                    if first == line.len() || 3 < indent || line[first] != b'>' { break };
+                    cur.pass(line, indent, 1);
+                    cur.skip(line, 1);
+                    (indent, first) = cur.indent(line);
+                    quotes += 1;
+                    quoted = depth + 1
+                },
+                Some(item) if item.indent <= indent => {
+                    cur.skip(line, item.indent);
+                    indent -= item.indent
+                },
+                Some(_) if first == line.len() => {
+                    // No list item ends at a blank line: all up to the next quote go on.
+                    depth = self.quotes.as_slice().get(quotes).copied() ?? self.open.len();
+                    cur = Cursor { at: first };
+                    break
+                },
+                Some(_) => break,
+            }
+            depth += 1
+        }
+        let blank = first == line.len();
+        if depth == self.open.len() {
+            match self.leaf {
+                Fenced { mark, len, indent: margin } => {
+                    if indent <= 3 && closes_fence(&line[first..], mark, len) {
+                        self.close_leaf()
+                    } else {
+                        cur.skip(line, min(indent, margin));
+                        self.add_code_line(line, cur)
+                    };
+                    return None
+                },
+                HtmlLines(BlankLine) if blank => self.close_leaf(),
+                HtmlLines(end) => {
+                    self.add_code_line(line, cur);
+                    if ends_html(&line[cur.at..], end) { self.close_leaf() };
+                    return if blank { Some(quoted) } else { None }
+                },
+                Indented { .. } if blank || 4 <= indent => {
+                    cur.skip(line, 4);
+                    self.add_code_line(line, cur);
+                    if blank { return Some(quoted) };
+                    self.leaf = Indented { kept: self.doc.text.len() };
+                    return None
+                },
+                _ => (),
+            }
+        };
+        if blank {
+            self.blank_line(depth);
+            return Some(quoted)
+        };
+        // Each turn opens a container, until the rest of the line is a leaf's.
+        loop {
+            let prose = self.leaf is Prose { .. };
+            if 4 <= indent {
+                if prose { break };
+                self.close(depth);
+                cur.skip(line, 4);
+                self.open_leaf(depth, Code { info: Span::EMPTY });
+                self.add_code_line(line, cur);
+                self.leaf = Indented { kept: self.doc.text.len() };
+                return None
+            };
+            let rest = &line[first..];
+            let goes_on = depth == self.open.len();
+            if goes_on
+                && let Prose { last } = self.leaf
+                && (self.underline(rest) || self.table(rest, last))
+            {
+                return None
+            };
+            if rest[0] == b'>' {
+                self.close(depth);
+                self.quotes.push(depth);
+                let block = self.add(depth, Quote);
+                self.open.push(Container { block, item: None });
+                cur.pass(line, indent, 1);
+                cur.skip(line, 1)
+            } else if self.open_other(depth, line, cur, prose) {
+                return None
+            } else if let Some(m) = list_marker(rest) && !(prose && goes_on && !m.interrupts) {
+                cur.pass(line, indent, m.len);
+                let (space, text) = cur.indent(line);
+                // The text sets the item's margin, unless it is code or is not there.
+                let margin = if text == line.len() || 4 < space { 1 } else { space };
+                cur.skip(line, margin);
+                self.open_item(depth, m, indent + m.len + margin)
+            } else {
+                break
+            }
+            depth += 1;
+            (indent, first) = cur.indent(line);
+            // The line that opens an item, or a quote, separates nothing by being empty.
+            if first == line.len() { return None }
+        }
+        let rest = &line[first..];
+        match self.leaf {
+            // A paragraph's text goes on also where the marks of the blocks around it are left out.
+            Prose { .. } => self.leaf = Prose { last: self.doc.text.len() },
+            Rows(table) if depth == self.open.len() => {
+                self.add_row(rest, table);
+                return None
+            },
+            _ => {
+                self.close(depth);
+                self.open_leaf(depth, Paragraph);
+                self.leaf = Prose { last: self.doc.text.len() }
+            },
+        }
+        self.doc.text.extend_from_slice(rest);
+        self.doc.text.push(b'\n');
+        None
+    }
+
+    fn blank_line(&mut self, depth: usize) with Alloc, Panic {
+        if depth < self.open.len() { return self.close(depth) };
+        self.close_leaf();
+        // An item may start with one blank line, not two.
+        if let Some(Container { item: Some(item), .. }) = self.open.last_mut() && !item.filled {
+            item.indent = usize::MAX
+        }
+    }
+
+    // Adds a block inside the first `depth` containers, and answers its place.
+    fn add(&mut self, depth: usize, kind: Kind) -> usize with Alloc, Panic {
+        if 0 < depth && let Some(item) = &mut self.open[depth - 1].item {
+            let again = item.filled;
+            item.filled = true;
+            if again { self.loosen(item.list, depth - 1) }
+        };
+        self.doc.blocks.push(Block { kind });
+        self.doc.blocks.len() - 1
+    }
+
+    // Marks `list`, whose item is container `at`, as loose when a blank line of its own was before
+    // this one: not one inside a block quote inside the item.
+    fn loosen(&mut self, list: usize, at: usize) with Panic {
+        if let Some(quoted) = self.blank
+            && quoted <= at
+            && let List { start, .. } = self.doc.blocks[list].kind
+        {
+            self.doc.blocks[list].kind = List { start, loose: true }
+        }
+    }
+
+    fn open_leaf(&mut self, depth: usize, kind: Kind) with Alloc, Panic {
+        let block = self.add(depth, kind);
+        let at = self.doc.text.len();
+        self.doc.blocks[block].text = Span { lo: at, hi: at }
+    }
+
+    fn open_item(&mut self, depth: usize, m: Marker, indent: usize) with Alloc, Panic {
+        let list = match self.open.as_slice().get(depth) {
+            Some(Container { item: Some(item), .. }) if item.mark == m.mark => Some(item.list),
+            _ => None,
+        };
+        self.close(depth);
+        let list = match list {
+            Some(list) => {
+                self.loosen(list, depth);
+                self.doc.blocks.push(Block { kind: Item });
+                list
+            },
+            None => {
+                let list = self.add(depth, List { start: m.start, loose: false });
+                self.doc.blocks.push(Block { kind: Item });
+                list
+            },
+        };
+        self.open.push(Container {
+            block: self.doc.blocks.len() - 1,
+            item: Some(ListItem { list, mark: m.mark, indent }),
+        })
+    }
+
+    // Closes the leaf and all containers but the first `depth`.
+    fn close(&mut self, depth: usize) with Alloc, Panic {
+        self.close_leaf();
+        while depth < self.open.len() && let Some(c) = self.open.pop() {
+            let end = self.doc.blocks.len();
+            self.doc.blocks[c.block].end = end;
+            match c.item {
+                Some(item) => self.doc.blocks[item.list].end = end,
+                None => {
+                    self.quotes.pop();
+                },
+            }
+        }
+    }
+
+    fn close_leaf(&mut self) with Alloc, Panic {
+        let end = match self.leaf {
+            NoLeaf => return,
+            Prose { .. } => return self.close_prose(),
+            Rows(table) => {
+                self.doc.blocks[table].end = self.doc.blocks.len();
+                self.leaf = NoLeaf;
+                return
+            },
+            Indented { kept } => kept,
+            Fenced { .. } | HtmlLines(_) => self.doc.text.len(),
+        };
+        self.leaf = NoLeaf;
+        self.last_block().text.hi = end
+    }
+
+    fn last_block(&mut self) -> &mut Block with Panic {
+        self.doc.blocks.last_mut().expect("a leaf is a block")
+    }
+
+    // Ends the paragraph, the last block.
+    fn close_prose(&mut self) with Alloc, Panic {
+        self.leaf = NoLeaf;
+        let text = self.prose();
+        let block = self.last_block();
+        block.text = text;
+        if text.is_empty() { block.kind = Nothing }
+    }
+
+    // What the open paragraph's text is: the definitions it starts with are taken out of it.
+    fn prose(&mut self) -> Span with Alloc, Panic {
+        let lo = self.last_block().text.lo;
+        let hi = self.doc.text.len();
+        while lo < hi
+            && self.doc.text[lo] == b'['
+            && let Some((d, next)) = definition(&self.doc.text, lo)
+        {
+            self.define(d);
+            lo = next
+        }
+        self.last_block().text.lo = lo;
+        while lo < hi && is_space(self.doc.text[hi - 1]) { hi -= 1 };
+        Span { lo, hi }
+    }
+
+    // The first definition of a label is the one that counts.
+    fn define(&mut self, d: Definition) with Alloc, Panic {
+        self.label.clear();
+        fold_label(d.label.of(&self.doc.text), &mut self.label);
+        if self.doc.references.get(&self.label).is_none() {
+            self.doc.references.found.insert(self.label.clone(), d.target);
+        }
+    }
+
+    // Makes the open paragraph a heading when `rest` is the line under one.
+    fn underline(&mut self, rest: &[u8]) -> Bool with Alloc, Panic {
+        let level = match rest[0] {
+            b'=' => 1,
+            b'-' => 2,
+            _ => return false,
+        };
+        if !trimmed(rest).iter().all(|c| *c == rest[0]) { return false };
+        let text = self.prose();
+        // Only definitions stood over the line.
+        if text.is_empty() { return false };
+        self.leaf = NoLeaf;
+        let block = self.last_block();
+        block.kind = Heading(level);
+        block.text = text;
+        true
+    }
+
+    // Makes a table of the open paragraph's last line, which starts at `last`, when `rest` is the
+    // line under a header of as many columns.
+    fn table(&mut self, rest: &[u8], last: usize) -> Bool with Alloc, Panic {
+        if !rest.iter().all(|c| *c is b'|' | b'-' | b':' | b' ' | b'\t') { return false };
+        // Dashes alone are a heading's line or a list's mark, never a table of one column.
+        if rest.find_any(b"|:").is_none() { return false };
+        split_row(rest, &mut self.cells);
+        let aligns = self.doc.aligns.len();
+        let columns = self.cells.len();
+        for &c in &self.cells {
+            let Some(align) = alignment(c.of(rest)) else {
+                self.doc.aligns.truncate(aligns);
+                return false
+            };
+            self.doc.aligns.push(align)
+        }
+        let header: Buf<u8> = Buf::from_slice(&self.doc.text[last..]);
+        split_row(&header, &mut self.cells);
+        if columns == 0 || self.cells.len() != columns {
+            self.doc.aligns.truncate(aligns);
+            return false
+        };
+        self.doc.text.truncate(last);
+        self.close_prose();
+        let table = self.add(self.open.len(), Table { aligns, columns });
+        self.add_row(&header, table);
+        self.leaf = Rows(table);
+        true
+    }
+
+    fn add_row(&mut self, line: &[u8], table: usize) with Alloc, Panic {
+        let Table { columns, .. } = self.doc.blocks[table].kind else { return };
+        split_row(line, &mut self.cells);
+        self.cells.truncate(columns);
+        let row = self.doc.blocks.len();
+        self.doc.blocks.push(Block { kind: Row });
+        for &c in &self.cells {
+            let lo = self.doc.text.len();
+            replace_into(&mut self.doc.text, c.of(line), b"\\|", b"|");
+            self.doc.blocks.push(Block { kind: Cell, text: Span { lo, hi: self.doc.text.len() } })
+        }
+        let missing = min(columns - self.cells.len(), MOST_FILLED - self.added);
+        self.added += missing;
+        for _ in 0..missing { self.doc.blocks.push(Block { kind: Cell }) };
+        self.doc.blocks[row].end = self.doc.blocks.len()
+    }
+
+    // Opens the block that is neither a container nor a paragraph and starts at the line's text, if
+    // one does.
+    fn open_other(&mut self, depth: usize, line: &[u8], cur: Cursor, prose: Bool) -> Bool with
+        Alloc,
+        Panic,
+    {
+        let (indent, first) = cur.indent(line);
+        let rest = &line[first..];
+        match rest[0] {
+            b'#' => {
+                let Some((level, text)) = heading(rest) else { return false };
+                self.close(depth);
+                self.open_leaf(depth, Heading(level));
+                self.doc.text.extend_from_slice(text);
+                self.last_block().text.hi = self.doc.text.len()
+            },
+            mark @ (b'`' | b'~') => {
+                let len = run(rest, mark);
+                let info = trimmed(&rest[len..]);
+                if len < 3 || mark == b'`' && info.contains(&mark) { return false };
+                self.close(depth);
+                let lo = self.doc.text.len();
+                self.doc.text.extend_from_slice(info);
+                self.open_leaf(depth, Code { info: Span { lo, hi: self.doc.text.len() } });
+                self.leaf = Fenced { mark, len, indent }
+            },
+            b'<' => {
+                let Some(end) = html_start(rest, prose) else { return false };
+                self.close(depth);
+                self.open_leaf(depth, RawHtml);
+                self.leaf = HtmlLines(end);
+                self.add_code_line(line, cur);
+                if ends_html(rest, end) { self.close_leaf() }
+            },
+            b'*' | b'-' | b'_' if self.no_rule <= first && self.is_rule(line, first) => {
+                self.close(depth);
+                self.add(depth, Rule);
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    // Whether three marks or more are left of `line` from `first` on, and nothing but spaces beside
+    // them.
+    fn is_rule(&mut self, line: &[u8], first: usize) -> Bool with Panic {
+        let marks: usize = 0;
+        for i in first..line.len() {
+            if line[i] == line[first] {
+                marks += 1
+            } else if !is_space(line[i]) {
+                self.no_rule = i;
+                return false
+            }
+        }
+        3 <= marks
+    }
+
+    // Adds what is left of `line` to the text of a leaf that keeps its white space.
+    fn add_code_line(&mut self, line: &[u8], cur: Cursor) with Alloc, Panic {
+        let at = cur.at;
+        if cur.split {
+            for _ in cur.column % 4..4 { self.doc.text.push(b' ') };
+            at += 1
+        };
+        self.doc.text.extend_from_slice(&line[at..]);
+        self.doc.text.push(b'\n')
+    }
+}
+
+// How many times `mark` starts `text`.
+fn run(text: &[u8], mark: u8) -> usize {
+    let n = 0;
+    while n < text.len() && text[n] == mark { n += 1 };
+    n
+}
+
+fn closes_fence(rest: &[u8], mark: u8, len: usize) -> Bool with Panic {
+    let n = run(rest, mark);
+    len <= n && trimmed(&rest[n..]).is_empty()
+}
+
+// The level and the text of the heading `rest` is, less the marks that close it.
+fn heading(rest: &[u8]) -> Option<(usize, &[u8])> with Panic {
+    let level = run(rest, b'#');
+    if 6 < level || level < rest.len() && !is_space(rest[level]) { return None };
+    let text = trimmed(&rest[level..]);
+    let open = text.trim_end_with(|c| c == b'#');
+    Some((level, if open.last().is_none_or(|c| is_space(*c)) { trimmed(open) } else { text }))
+}
+
+struct Marker: copy {
+    len: usize,
+    mark: u8,
+    start: Option<u32>,
+    // Whether it may end a paragraph: a sentence may hold a number at the start of a line.
+    interrupts: Bool,
+}
+
+fn list_marker(rest: &[u8]) -> Option<Marker> with Panic {
+    let digits = 0;
+    while digits < rest.len() && is_ascii_digit(rest[digits]) { digits += 1 };
+    let (mark, start) = match &rest[digits..] {
+        [m @ (b'-' | b'+' | b'*'), ..] if digits == 0 => (*m, None),
+        [m @ (b'.' | b')'), ..] if digits in 1..=9 => (*m, rest[..digits].parse_u32().ok()),
+        _ => return None,
+    };
+    let len = digits + 1;
+    if len < rest.len() && !is_space(rest[len]) { return None };
+    let interrupts = start is None | Some(1) && skip_space(rest, len) < rest.len();
+    Some(Marker { len, mark, start, interrupts })
+}
+
+// What the block of HTML that starts at `rest`, a `<`, ends at.
+fn html_start(rest: &[u8], prose: Bool) -> Option<HtmlEnd> with Panic {
+    let verbatim = |t: &Str| {
+        after_name(&rest[1..], t.as_bytes()) is Some([] | [b' ' | b'\t' | b'>', ..])
+    };
+    if VERBATIM.iter().any(verbatim) { return Some(EndTag) };
+    let name = match rest {
+        [b'<', b'!', b'-', b'-', ..] => return Some(After("-->")),
+        [b'<', b'?', ..] => return Some(After("?>")),
+        [b'<', b'!', b'[', b'C', b'D', b'A', b'T', b'A', b'[', ..] => return Some(After("]]>")),
+        [b'<', b'!', c, ..] if is_ascii_alphabetic(*c) => return Some(After(">")),
+        [b'<', b'/', name @ ..] => name,
+        _ => &rest[1..],
+    };
+    // Not at any other byte: `<li.wei@example.com>` is an address.
+    let block = |t: &[u8]| {
+        after_name(name, t) is Some([] | [b' ' | b'\t' | b'>', ..] | [b'/', b'>', ..])
+    };
+    if split_ascii_whitespace(BLOCK_TAGS.as_bytes()).any(block) { return Some(BlankLine) };
+    // Any other tag starts one when it is alone on its line, and no paragraph goes on there.
+    if !prose && let Some(end) = tag(rest, 0) && skip_space(rest, end) == rest.len() {
+        return Some(BlankLine)
+    };
+    None
+}
+
+fn ends_html(line: &[u8], end: HtmlEnd) -> Bool with Panic {
+    match end {
+        BlankLine => false,
+        After(mark) => line.find(mark.as_bytes()).is_some(),
+        EndTag => {
+            for at in find_all(line, 0, b'<') {
+                let [b'/', name @ ..] = &line[at + 1..] else { continue };
+                if VERBATIM.iter().any(|t| after_name(name, t.as_bytes()) is Some([b'>', ..])) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+// The blocks of `text`, each with the text it holds.
+fn outline(text: Str) -> Buf<(Kind, Buf<u8>)> with Alloc, Panic {
+    let doc = parse(text.as_bytes());
+    let out: Buf<(Kind, Buf<u8>)> = Buf::new();
+    for b in &doc.blocks { out.push((b.kind, Buf::from_slice(b.text.of(&doc.text)))) };
+    out
+}
+
+fn kinds(text: Str) -> Buf<Kind> with Alloc, Panic {
+    parse(text.as_bytes()).blocks.iter().map(|b| b.kind).collect()
+}
+
+fn bullets(loose: Bool) -> Kind {
+    List { start: None, loose }
+}
+
+#[test]
+fn a_tab_gives_a_container_part_of_its_columns() with Alloc, Panic {
+    // The item takes two of the first tab's columns, the code the two others and two of the second.
+    let blocks = outline("- a\n\n\t\tb");
+    assert_eq(blocks.len(), 4);
+    assert_eq(&blocks[3].1[..], b"  b\n");
+    assert_eq(&outline(">\t\tb")[1].1[..], b"  b\n");
+    assert_eq(&outline("-\t\tb")[2].1[..], b"  b\n");
+    // A quote takes one column of a tab that is all there is of a line.
+    assert_eq(&outline("> -  ```\n>\t\n> x")[3].1[..], b"\n")
+}
+
+#[test]
+fn a_blank_line_loosens_the_list_it_is_in() with Alloc, Panic {
+    let loose = |text: Str| {
+        let out: Buf<Bool> = Buf::new();
+        for &k in &kinds(text) { if let List { loose, .. } = k { out.push(loose) } };
+        out
+    };
+    let is = |xs: &[Bool]| Buf::from_slice(xs);
+    assert_eq(loose("- a\n- b\n\n- c"), is(&[true]));
+    assert_eq(loose("- a\n\n  b\n- c"), is(&[true]));
+    assert_eq(loose("- a\n- b\n\nc"), is(&[false]));
+    assert_eq(loose("- a\n  - b\n\n    c\n- d"), is(&[false, true]));
+    assert_eq(loose("- a\n  - b\n\n- d"), is(&[true, false]));
+    // A blank line of a quote or of a fenced block inside the item is not between its blocks.
+    assert_eq(loose("- a\n  > b\n  >\n- c"), is(&[false]));
+    assert_eq(loose("- ```\n  b\n\n  ```\n- c"), is(&[false]));
+    assert_eq(loose("> - a\n>\n> - b"), is(&[true]));
+}
+
+#[test]
+fn an_item_starts_with_one_blank_line_at_most() with Alloc, Panic {
+    assert_eq(kinds("-\n  a"), Buf::from_slice(&[bullets(false), Item, Paragraph]));
+    assert_eq(kinds("-\n\n  a"), Buf::from_slice(&[bullets(false), Item, Paragraph]));
+    assert_eq(parse(b"-\n  a").blocks[0].end, 3);
+    assert_eq(parse(b"-\n\n  a").blocks[0].end, 2)
+}
+
+#[test]
+fn a_block_of_html_needs_its_tag_whole() with Alloc, Panic {
+    for text in ["<li", "<LI>a", "<li/>a", "</li\tb", "<pre", "<pre>a", "<i>"] {
+        assert_eq(kinds(text), Buf::from_slice(&[RawHtml]))
+    }
+    for text in ["<li.wei@example.com>", "<title:x>", "<li/a", "<pre-a", "<pre@a.b>", "<i>a"] {
+        assert_eq(kinds(text), Buf::from_slice(&[Paragraph]))
+    }
+}
+
+#[test]
+fn definitions_leave_their_paragraph() with Alloc, Panic {
+    let doc = parse(b"[a]: /u 'one\n two'\n[A]: /v\nrest");
+    assert_eq(doc.blocks.len(), 1);
+    let text = doc.blocks[0].text;
+    assert_eq(text.of(&doc.text), b"rest");
+    let target = doc.references.get(b"A").expect("a definition of a");
+    assert_eq(target.url.of(&doc.text), b"/u");
+    assert_eq(kinds("[a]: /u"), Buf::from_slice(&[Nothing]));
+    // Nothing is left for the line under it to make a heading of.
+    assert_eq(kinds("[a]: /u\n==="), Buf::from_slice(&[Paragraph]))
+}
+
+#[test]
+fn a_table_needs_as_many_columns_as_its_header() with Alloc, Panic {
+    let table = |n: usize| Table { aligns: 0, columns: n };
+    assert_eq(
+        kinds("a|b\n-|-\nc"),
+        Buf::from_slice(&[Nothing, table(2), Row, Cell, Cell, Row, Cell, Cell]),
+    );
+    assert_eq(kinds("t\na|b\n-|-"), Buf::from_slice(&[Paragraph, table(2), Row, Cell, Cell]));
+    assert_eq(kinds("a|b\n-|-|-"), Buf::from_slice(&[Paragraph]));
+    assert_eq(kinds("[a]: /u\n- "), Buf::from_slice(&[Paragraph]));
+    assert_eq(&outline("a\n:-\n`b \\| c`|d")[5].1[..], b"`b | c`")
+}
+
+#[test]
+fn every_line_end_is_read() with Alloc, Panic {
+    for text in ["a\n\nb", "a\r\rb", "a\r\n\r\nb", "a\n\nb\r\n"] {
+        assert_eq(kinds(text), Buf::from_slice(&[Paragraph, Paragraph]))
+    }
+    assert_eq(kinds(""), Buf::new());
+    assert_eq(kinds("\n \n"), Buf::new())
+}

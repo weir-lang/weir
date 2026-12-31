@@ -1,0 +1,577 @@
+// The second pass: the text of a paragraph, a heading or a cell read into tokens, in the order they
+// are written out. No tree: a mark that may open or close emphasis, or a link, is a token of its own
+// from the start, and is changed in place once its other half is found. What stays unmatched is the
+// text it was.
+//
+// A text is read in a time in proportion to its length. Each search that can fail, for the end of a
+// code span, a comment or an emphasis, is remembered and not made twice.
+use blocks::{References, parse};
+use std::buf::{Buf};
+use std::bytes::{is_ascii_punctuation};
+use std::cmp::{DeriveEq, Eq};
+use std::debug::{Debug, DeriveDebug};
+use std::string::{append_fmt};
+use std::test::{assert_eq};
+use syntax::{Autolink, Side, Span, Target, Unclosed, autolink, class, fold_label, html, inline_target, label_end, reference, side_after, side_before};
+
+pub enum Tag: copy {
+    Emphasis,
+    Strong,
+    Deleted,
+}
+
+impl Eq for Tag = DeriveEq;
+
+impl Debug for Tag = DeriveDebug;
+
+pub enum Token: copy {
+    /// Bytes of the text that stand for themselves in HTML too.
+    Plain(Span),
+    /// A byte that HTML may need escaped.
+    Byte(u8),
+    /// What a character reference stood for, in `made`.
+    Made(Span),
+    Code(Span),
+    Raw(Span),
+    Address { text: Span, email: Bool },
+    SoftBreak,
+    HardBreak,
+    Open(Tag),
+    Close(Tag),
+    /// The number is the place in `targets`.
+    OpenLink(usize),
+    CloseLink,
+    OpenImage(usize),
+    CloseImage,
+    /// The second byte of a mark of two.
+    Nothing,
+}
+
+impl Eq for Token = DeriveEq;
+
+impl Debug for Token = DeriveDebug;
+
+const KINDS: usize = 14;
+
+// A run of one of `*`, `_` and `~`: a token a byte, of which those from `lo` up to `hi` are unmatched.
+struct Run: copy {
+    mark: u8,
+    lo: usize,
+    hi: usize,
+    // How many there were.
+    len: usize,
+    opens: Bool,
+    closes: Bool,
+}
+
+impl Run {
+    // Whether the closing run `c` may end what this one opens.
+    fn matches(self, c: Run) -> Bool with Panic {
+        if self.mark != c.mark { return false };
+        if c.mark == b'~' { return self.len == c.len };
+        // `**a*b**` is not `*` closed by the first half of the last `**`.
+        !(self.closes || c.opens) || (self.len + c.len) % 3 != 0 || self.len % 3 == 0
+    }
+
+    // Which of `KINDS` kinds it is: the closing runs of one are matched by the same opening ones.
+    fn kind(self) -> usize ensures result < KINDS {
+        let rest = self.len % 3;
+        match self.mark {
+            b'*' => if self.opens { rest } else { 3 + rest },
+            b'_' => if self.opens { 6 + rest } else { 9 + rest },
+            _ => if self.len == 1 { 12 } else { 13 },
+        }
+    }
+}
+
+// A `[` or `![` that no `]` was found for yet.
+struct Bracket: copy {
+    token: usize,
+    // The place after it.
+    at: usize,
+    // How many delimiter runs were before it.
+    runs: usize,
+    image: Bool,
+    // Whether another one follows it: its text is then no label.
+    holds: Bool = false,
+}
+
+/// The tokens of one text, and the storage the next text's go to.
+pub struct Inlines {
+    pub tokens: Buf<Token>,
+    pub made: Buf<u8>,
+    pub targets: Buf<Target>,
+    runs: Buf<Run>,
+    // The runs that may still open, while the runs are matched.
+    openers: Buf<usize>,
+    brackets: Buf<Bracket>,
+    // No `[` below this place in `brackets` may start a link: a link was found inside it.
+    linked: usize = 0,
+    // Where the last run of `n` backticks starts, at `n`, once a search has met them all.
+    ticks: Buf<usize>,
+    label: Buf<u8>,
+    // The bytes of targets that references may still repeat: a long one named again and again would
+    // else make a page that is the square of its source.
+    credit: usize,
+}
+
+const SPECIAL: [Bool; 256] = class(b"\n\\`&<>\"*_~[]");
+
+impl Inlines {
+    /// For the texts of a document of `len` bytes.
+    pub fn new(len: usize) -> Inlines with Alloc {
+        Inlines {
+            tokens: Buf::new(),
+            made: Buf::new(),
+            targets: Buf::new(),
+            runs: Buf::new(),
+            openers: Buf::new(),
+            brackets: Buf::new(),
+            ticks: Buf::new(),
+            label: Buf::new(),
+            credit: len +| 100_000,
+        }
+    }
+
+    /// Reads `text` from `start` on into `tokens`. The places in them are places in `text`, and
+    /// those of `references`' targets too.
+    pub fn read(&mut self, text: &[u8], start: usize, references: &References) with Alloc, Panic {
+        self.tokens.clear();
+        self.made.clear();
+        self.targets.clear();
+        self.runs.clear();
+        self.brackets.clear();
+        self.linked = 0;
+        self.ticks.clear();
+        let unclosed = Unclosed::NONE;
+        // `plain` is where the text that is in no token yet starts.
+        let (plain, i) = (start, start);
+        loop {
+            while i < text.len() && !SPECIAL[text[i]] { i += 1 };
+            if text.len() <= i { break };
+            let end = match text[i] {
+                b'\n' => {
+                    let end = i;
+                    while plain < end && text[end - 1] == b' ' { end -= 1 };
+                    self.plain(plain, end);
+                    self.tokens.push(if 2 <= i - end { HardBreak } else { SoftBreak });
+                    i + 1
+                },
+                b'\\' => match &text[i + 1..] {
+                    [b'\n', ..] => {
+                        self.plain(plain, i);
+                        self.tokens.push(HardBreak);
+                        i + 2
+                    },
+                    [c, ..] if is_ascii_punctuation(*c) => {
+                        self.plain(plain, i);
+                        self.tokens.push(Byte(*c));
+                        i + 2
+                    },
+                    _ => {
+                        i += 1;
+                        continue
+                    },
+                },
+                b'`' => {
+                    let n = ticks_at(text, i);
+                    let Some(close) = self.closing_ticks(text, i + n, n) else {
+                        i += n;
+                        continue
+                    };
+                    self.plain(plain, i);
+                    self.tokens.push(Code(code_text(text, i + n, close)));
+                    close + n
+                },
+                b'&' => {
+                    self.plain(plain, i);
+                    let lo = self.made.len();
+                    match reference(text, i, &mut self.made) {
+                        Some(end) => {
+                            self.tokens.push(Made(Span { lo, hi: self.made.len() }));
+                            end
+                        },
+                        None => {
+                            self.tokens.push(Byte(b'&'));
+                            i + 1
+                        },
+                    }
+                },
+                b'<' => {
+                    self.plain(plain, i);
+                    let address = |hi: usize, email: Bool| Address {
+                        text: Span { lo: i + 1, hi },
+                        email,
+                    };
+                    let (token, end) = match autolink(text, i) {
+                        Some(Uri(hi)) => (address(hi, false), hi + 1),
+                        Some(Email(hi)) => (address(hi, true), hi + 1),
+                        None => match html(text, i, &mut unclosed) {
+                            Some(end) => (Raw(Span { lo: i, hi: end }), end),
+                            None => (Byte(b'<'), i + 1),
+                        },
+                    };
+                    self.tokens.push(token);
+                    end
+                },
+                mark @ (b'*' | b'_' | b'~') => {
+                    let end = i;
+                    while end < text.len() && text[end] == mark { end += 1 };
+                    let before = if i == start { Space } else { side_before(text, i) };
+                    let (opens, closes) = flanks(mark, before, side_after(text, end));
+                    if !opens && !closes || mark == b'~' && 2 < end - i {
+                        i = end;
+                        continue
+                    };
+                    self.plain(plain, i);
+                    let lo = self.tokens.len();
+                    for _ in i..end { self.tokens.push(Byte(mark)) };
+                    self.runs.push(Run {
+                        mark,
+                        lo,
+                        hi: self.tokens.len(),
+                        len: end - i,
+                        opens,
+                        closes,
+                    });
+                    end
+                },
+                b'[' => {
+                    let image = plain < i && text[i - 1] == b'!';
+                    let lo = if image { i - 1 } else { i };
+                    self.plain(plain, lo);
+                    if let Some(outer) = self.brackets.last_mut() { outer.holds = true };
+                    self.brackets.push(Bracket {
+                        token: self.tokens.len(),
+                        at: i + 1,
+                        runs: self.runs.len(),
+                        image,
+                    });
+                    self.tokens.push(Plain(Span { lo, hi: i + 1 }));
+                    i + 1
+                },
+                b']' => {
+                    self.plain(plain, i);
+                    match self.close_bracket(text, i, references) {
+                        Some(end) => end,
+                        None => {
+                            self.tokens.push(Byte(b']'));
+                            i + 1
+                        },
+                    }
+                },
+                c => {
+                    self.plain(plain, i);
+                    self.tokens.push(Byte(c));
+                    i + 1
+                },
+            };
+            i = end;
+            plain = end
+        }
+        self.plain(plain, text.len());
+        self.match_runs(0)
+    }
+
+    fn plain(&mut self, lo: usize, hi: usize) with Alloc {
+        if lo < hi { self.tokens.push(Plain(Span { lo, hi })) }
+    }
+
+    // Where the first run of exactly `n` backticks at or after `at` starts.
+    fn closing_ticks(&mut self, text: &[u8], at: usize, n: usize) -> Option<usize> with
+        Alloc,
+        Panic,
+    {
+        // The table is made by the first search that finds nothing, which passes every run left.
+        let known = !self.ticks.is_empty();
+        if known && (self.ticks.as_slice().get(n).copied() ?? 0) < at { return None };
+        let i = at;
+        while let Some(skipped) = text[i..].find_byte(b'`') {
+            i += skipped;
+            let len = ticks_at(text, i);
+            if len == n { return Some(i) };
+            i += len
+        }
+        self.ticks.resize(1, 0);
+        i = at;
+        while let Some(skipped) = text[i..].find_byte(b'`') {
+            i += skipped;
+            let len = ticks_at(text, i);
+            if self.ticks.len() <= len { self.ticks.resize(len + 1, 0) };
+            self.ticks[len] = i;
+            i += len
+        }
+        None
+    }
+
+    // Makes a link or an image of the last open bracket and the `]` at `i`, and answers the place
+    // after it, or `None` when the `]` closes nothing. The bracket is no longer open either way.
+    fn close_bracket(
+        &mut self,
+        text: &[u8],
+        i: usize,
+        references: &References,
+    ) -> Option<usize> with Alloc, Panic {
+        let b = self.brackets.pop()?;
+        let outer = self.brackets.len();
+        let inside_out = outer < self.linked;
+        if inside_out { self.linked = outer };
+        if inside_out && !b.image { return None };
+        let (target, end) = self.target(text, b, i, references)?;
+        self.targets.push(target);
+        let n = self.targets.len() - 1;
+        self.tokens[b.token] = if b.image { OpenImage(n) } else { OpenLink(n) };
+        self.match_runs(b.runs);
+        self.tokens.push(if b.image { CloseImage } else { CloseLink });
+        if !b.image { self.linked = outer };
+        Some(end)
+    }
+
+    // What the link whose text ends at the `]` at `i` goes to, and the place after all of it.
+    fn target(&mut self, text: &[u8], b: Bracket, i: usize, references: &References) -> Option<(
+        Target,
+        usize,
+    )> with Alloc, Panic {
+        let next = i + 1;
+        if text[next..].starts_with(b"(") && let Some(found) = inline_target(text, next) {
+            return Some(found)
+        };
+        let (lo, hi, end) = match label_after(text, next) {
+            Some(close) if next + 1 < close => (next + 1, close, close + 1),
+            _ if b.holds => return None,
+            Some(close) => (b.at, i, close + 1),
+            None => (b.at, i, next),
+        };
+        self.label.clear();
+        fold_label(&text[lo..hi], &mut self.label);
+        let target = references.get(&self.label)?;
+        let titled = target.title ?? Span::EMPTY;
+        let size = target.url.hi - target.url.lo + titled.hi - titled.lo;
+        self.credit = self.credit.checked_sub(size)?;
+        Some((target, end))
+    }
+
+    // Matches the delimiter runs from the `first`th on, and forgets them: nothing outside a link's
+    // text closes what is opened in it.
+    fn match_runs(&mut self, first: usize) with Alloc, Panic {
+        self.openers.clear();
+        // No run before the one named here opens what a closing run of the kind ends.
+        let floors = [first; KINDS];
+        for n in first..self.runs.len() {
+            let close = self.runs[n];
+            while close.closes && close.lo < close.hi {
+                let k = self.openers.len();
+                while 0 < k {
+                    let opener = self.openers[k - 1];
+                    if opener < floors[close.kind()] {
+                        k = 0
+                    } else if self.runs[opener].matches(close) {
+                        break
+                    } else {
+                        k -= 1
+                    }
+                }
+                if k == 0 {
+                    floors[close.kind()] = n;
+                    break
+                };
+                // What was opened after it and not closed stays text.
+                self.openers.truncate(k);
+                let opener = self.openers[k - 1];
+                let open = self.runs[opener];
+                let two = 2 <= open.hi - open.lo && 2 <= close.hi - close.lo;
+                let size = if two { 2 } else { 1 };
+                let tag = if close.mark == b'~' {
+                    Deleted
+                } else if two {
+                    Strong
+                } else {
+                    Emphasis
+                };
+                open.hi -= size;
+                self.tokens[open.hi] = Open(tag);
+                self.tokens[close.lo] = Close(tag);
+                if two {
+                    self.tokens[open.hi + 1] = Nothing;
+                    self.tokens[close.lo + 1] = Nothing
+                };
+                close.lo += size;
+                self.runs[opener] = open;
+                if open.lo == open.hi {
+                    self.openers.pop();
+                }
+            }
+            self.runs[n] = close;
+            if close.opens && close.lo < close.hi { self.openers.push(n) }
+        }
+        self.runs.truncate(first)
+    }
+}
+
+// How many backticks start at `at`.
+fn ticks_at(text: &[u8], at: usize) -> usize with Panic {
+    let i = at;
+    while i < text.len() && text[i] == b'`' { i += 1 };
+    i - at
+}
+
+// The text of the code span between `lo` and `hi`: a space at both ends, which lets it start or end
+// with a backtick, is not part of it.
+fn code_text(text: &[u8], lo: usize, hi: usize) -> Span with Panic {
+    match &text[lo..hi] {
+        [b' ' | b'\n', within @ .., b' ' | b'\n'] if within.iter().any(
+            |c| !(*c is b' ' | b'\n'),
+        ) => { Span { lo: lo + 1, hi: hi - 1 } },
+        _ => Span { lo, hi },
+    }
+}
+
+// The end of the label at `at`, where one starts.
+fn label_after(text: &[u8], at: usize) -> Option<usize> with Panic {
+    if text[at..].starts_with(b"[") { label_end(text, at) } else { None }
+}
+
+// Whether a run of `mark` between the two may open emphasis, and whether it may close one.
+fn flanks(mark: u8, before: Side, after: Side) -> (Bool, Bool) {
+    let left = match after {
+        Space => false,
+        Punctuation => !(before is Word),
+        Word => true,
+    };
+    let right = match before {
+        Space => false,
+        Punctuation => !(after is Word),
+        Word => true,
+    };
+    // `_` inside a word is part of it.
+    if mark != b'_' { return (left, right) };
+    (left && (!right || before is Punctuation), right && (!left || after is Punctuation))
+}
+
+// The tokens of `text`, a paragraph, in short: its plain text, each mark as the tag it became.
+fn short(text: Str) -> Buf<u8> with Alloc, Panic {
+    let doc = parse(text.as_bytes());
+    let inlines = Inlines::new(0);
+    let span = doc.blocks[0].text;
+    let text = &doc.text[..span.hi];
+    inlines.read(text, span.lo, &doc.references);
+    let out: Buf<u8> = Buf::new();
+    for &t in &inlines.tokens {
+        match t {
+            Plain(s) => out.extend_from_slice(s.of(text)),
+            Byte(c) => out.push(c),
+            Made(s) => out.extend_from_slice(s.of(&inlines.made)),
+            Code(s) => append_fmt(&mut out, f"{{{s.of(text)}}}"),
+            Raw(s) => append_fmt(&mut out, f"<{s.hi - s.lo}>"),
+            Address { text: s, .. } => append_fmt(&mut out, f"<{s.of(text)}>"),
+            SoftBreak => out.push(b' '),
+            HardBreak => out.push(b'/'),
+            Open(Emphasis) => out.extend_from_slice(b"(i "),
+            Open(Strong) => out.extend_from_slice(b"(b "),
+            Open(Deleted) => out.extend_from_slice(b"(s "),
+            OpenLink(n) => {
+                let url = inlines.targets[n].url;
+                append_fmt(&mut out, f"(a:{url.of(&doc.text)} ")
+            },
+            OpenImage(_) => out.extend_from_slice(b"(img "),
+            Close(_) | CloseLink | CloseImage => out.push(b')'),
+            Nothing => (),
+        }
+    }
+    out
+}
+
+fn reads(cases: &[(Str, Str)]) with Alloc, Panic {
+    for &(text, want) in cases { assert_eq(&short(text)[..], want.as_bytes()) }
+}
+
+#[test]
+fn emphasis_nests_as_its_runs_allow() with Alloc, Panic {
+    reads(
+        &[
+            ("*a* **b** ***c***", "(i a) (b b) (i (b c))"),
+            ("**a*", "*(i a)"),
+            ("*a**", "(i a)*"),
+            ("*a **b*", "*a *(i b)"),
+            ("*a _b* c_", "(i a _b) c_"),
+            ("**a*b**", "(b a*b)"),
+            ("*a**b**c*", "(i a(b b)c)"),
+            ("a*b*c a_b_c", "a(i b)c a_b_c"),
+            ("a * b* *c *", "a * b* *c *"),
+            ("“*a*”*b", "“(i a)”*b"),
+            // A control character is no space, a no-break space is.
+            ("*\x01a* *\x7f*", "(i \x01a) (i \x7f)"),
+            ("*\u{a0}a*", "*\u{a0}a*"),
+        ],
+    )
+}
+
+#[test]
+fn a_deletion_closes_with_as_many_tildes() with Alloc, Panic {
+    reads(
+        &[
+            ("~a~ ~~b~~", "(s a) (s b)"),
+            ("~~a~ b~~", "(s a~ b)"),
+            ("a ~~~b~~~", "a ~~~b~~~"),
+            ("*a ~~b* c~~", "(i a ~~b) c~~"),
+        ],
+    )
+}
+
+#[test]
+fn brackets_pair_from_the_inside() with Alloc, Panic {
+    reads(
+        &[
+            ("[a](/u)", "(a:/u a)"),
+            ("[a](</u v> 't')", "(a:/u v a)"),
+            ("[a [b](/u) c](/v)", "[a (a:/u b) c](/v)"),
+            ("![a [b](/u) c](/v)", "(img a (a:/u b) c)"),
+            ("*a [b*](/u)", "*a (a:/u b*)"),
+            ("[a](/u", "[a](/u"),
+            ("\\![a](/u)", "!(a:/u a)"),
+            ("[*a*]\n\n[*a*]: /u", "(a:/u (i a))"),
+            ("[a][b] [a][] [a]\n\n[a]: /u", "[a][b] (a:/u a) (a:/u a)"),
+            ("[a](no link)\n\n[a]: /u", "(a:/u a)(no link)"),
+        ],
+    )
+}
+
+#[test]
+fn code_and_html_come_before_marks() with Alloc, Panic {
+    reads(
+        &[
+            ("*a`*`", "*a{*}"),
+            ("`` ` `` ` `", "{`} { }"),
+            ("`a``b` ``c", "{a``b} ``c"),
+            ("``a` `b``c`", "{a` `b}c`"),
+            ("[a`](/u)`", "[a{](/u)}"),
+            ("*<a b='*'>*", "(i <9>)"),
+            ("<a:b> <ab:c> <x@y.z> <x@y.z-> < b>", "<a:b> <ab:c> <x@y.z> <x@y.z-> < b>"),
+        ],
+    )
+}
+
+#[test]
+fn a_line_ends_softly_or_not() with Alloc, Panic {
+    reads(
+        &[
+            ("a\nb", "a b"),
+            ("a  \nb", "a/b"),
+            ("a\\\nb", "a/b"),
+            ("a \nb  ", "a b"),
+            ("`a`   \nb", "{a}/b"),
+        ],
+    )
+}
+
+// A label named again and again stops being a link once what it goes to has been written out for as
+// many bytes as a page may gain.
+#[test]
+fn references_repeat_a_bounded_text() with Alloc, Panic {
+    let doc = parse(b"[a]: /uuuu 'ttt'\n\n[a][a][a][a][a]");
+    let inlines = Inlines::new(0);
+    inlines.credit = 20;
+    let span = doc.blocks[1].text;
+    inlines.read(&doc.text[..span.hi], span.lo, &doc.references);
+    assert_eq(inlines.targets.len(), 2)
+}
