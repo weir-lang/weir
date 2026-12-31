@@ -27,6 +27,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
@@ -801,7 +802,50 @@ static int sock_name(int fd, int64_t peer, void *b, uint64_t cap, int64_t *val) 
   return weir_dev_addr_write(b, cap, &a);
 }
 
-/* CLOSE, LISTEN, SHUTDOWN, SOCKNAME: never block (a CLOSE that must bring a file's data to the
+/* Whether `fd` is a socket of datagrams: 1, 0 for one of a stream, -1 and errno for none. */
+static int sock_datagrams(int fd) {
+  int type = 0;
+  socklen_t n = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &n) < 0) return -1;
+  return type == SOCK_DGRAM;
+}
+
+#if defined(__APPLE__)
+#define KEEP_IDLE TCP_KEEPALIVE
+#else
+#define KEEP_IDLE TCP_KEEPIDLE
+#endif
+
+/* SET_OPTION with `set`, else GET_OPTION: 0 and `*val`, or an errno. `weir_dev_operand_err` admitted
+ * the option and its value. */
+static int sock_option(int fd, int64_t opt, const int64_t *set, int64_t *val) {
+  int datagrams = sock_datagrams(fd);
+  if (datagrams < 0) return errno;
+  if (!weir_dev_option_has(opt, datagrams)) return EOPNOTSUPP;
+  static const int names[] = {0, TCP_NODELAY, SO_KEEPALIVE, SO_RCVBUF, SO_SNDBUF, SO_BROADCAST};
+  int level = opt == WEIR_DEV_OPTION_NO_DELAY ? IPPROTO_TCP : SOL_SOCKET;
+  int keep = opt == WEIR_DEV_OPTION_KEEP_ALIVE;
+  int v = 0;
+  socklen_t n = sizeof v;
+  *val = 0;
+  if (set) {
+    int idle = (int)*set;
+    v = keep ? idle != 0 : idle;
+    if (setsockopt(fd, level, names[opt], &v, n) < 0) return errno;
+    return keep && idle && setsockopt(fd, IPPROTO_TCP, KEEP_IDLE, &idle, n) < 0 ? errno : 0;
+  }
+  if (getsockopt(fd, level, names[opt], &v, &n) < 0) return errno;
+  if (keep && v && getsockopt(fd, IPPROTO_TCP, KEEP_IDLE, &v, &n) < 0) return errno;
+  if (opt == WEIR_DEV_OPTION_NO_DELAY || opt == WEIR_DEV_OPTION_BROADCAST) v = v != 0;
+#if defined(__linux__)
+  /* Linux keeps twice what it was asked for, half of it for its own records (socket(7)). */
+  if (opt == WEIR_DEV_OPTION_RECV_BUFFER || opt == WEIR_DEV_OPTION_SEND_BUFFER) v /= 2;
+#endif
+  *val = v;
+  return 0;
+}
+
+/* CLOSE, LISTEN, SHUTDOWN, SOCKNAME, the options: never block (a CLOSE that must bring a file's data to the
  * device first runs on the file pool, `pooled`). A listener's shutdown is the host's: replacing
  * its socket would silently drop other workers' pending accepts from their kernel queues. */
 static int sync_step(Entry *e, int64_t *val) {
@@ -827,6 +871,12 @@ static int sync_step(Entry *e, int64_t *val) {
     break;
   case WEIR_DEV_SOCKNAME: {
     int err = sock_name((int)op->fd, op->x, op->buf, op->len, val);
+    if (err) *val = err;
+    return err ? -1 : 1;
+  }
+  case WEIR_DEV_SET_OPTION:
+  case WEIR_DEV_GET_OPTION: {
+    int err = sock_option((int)op->fd, op->x, op->op == WEIR_DEV_SET_OPTION ? &op->y : NULL, val);
     if (err) *val = err;
     return err ? -1 : 1;
   }
@@ -2714,7 +2764,7 @@ static int step(Entry *e, int64_t *val) {
 
 static int is_sync(int64_t op) {
   return op == WEIR_DEV_CLOSE || op == WEIR_DEV_LISTEN || op == WEIR_DEV_SHUTDOWN ||
-         op == WEIR_DEV_SOCKNAME;
+         op == WEIR_DEV_SOCKNAME || op == WEIR_DEV_SET_OPTION || op == WEIR_DEV_GET_OPTION;
 }
 
 /* TIMEOUT, and PARK_TIMEOUT's timer, which rt.c completes `true` when a wake came first. */

@@ -149,6 +149,8 @@ pub const ENOSYS: i32 = 38;
 
 pub const ETIME: i32 = 62;
 
+pub const EOPNOTSUPP: i32 = 95;
+
 pub const EAFNOSUPPORT: i32 = 97;
 
 pub const ENOTCONN: i32 = 107;
@@ -252,8 +254,31 @@ pub enum Request: forget copy {
     Close { fd: i32, sync: Bool },
     Shutdown { fd: i32, how: i32 },
     Name { fd: i32, peer: Bool, into: Lent },
+    SetOption { fd: i32, option: i32, value: i32 },
+    GetOption { fd: i32, option: i32 },
     // One of the file system's, which are the other part's (src/native/rt_dev.c).
     File,
+}
+
+// What SET_OPTION and GET_OPTION name (rt_dev.h `WEIR_DEV_OPTION_…`).
+pub const NO_DELAY: i64 = 1;
+
+pub const KEEP_ALIVE: i64 = 2;
+
+pub const RECV_BUFFER: i64 = 3;
+
+pub const SEND_BUFFER: i64 = 4;
+
+pub const BROADCAST: i64 = 5;
+
+// Whether `v` is a value of `option`; a keep-alive's most is the kernel's.
+pub fn can_be(option: i64, v: i64) -> Bool {
+    match option {
+        NO_DELAY | BROADCAST => v is 0 | 1,
+        KEEP_ALIVE => 0 <= v <= 32767,
+        RECV_BUFFER | SEND_BUFFER => 1 <= v <= i64::from(i32::MAX),
+        _ => false,
+    }
 }
 
 // The events a POLL may ask for: POLLIN and POLLOUT.
@@ -266,7 +291,7 @@ impl Request {
         let (fd, lent, x) = (op.descriptor(), op.lent(), op.x);
         Ok(match op.code {
             // What no part of this runtime does yet.
-            BIND | SEND_TO | RECV_FROM | SET_OPTION | GET_OPTION | RESOLVE => return Err(ENOSYS),
+            BIND | SEND_TO | RECV_FROM | RESOLVE => return Err(ENOSYS),
             RECV => Recv { fd, into: lent },
             SEND => Send { fd, from: lent },
             // The kernel would take -1 for the file's own position.
@@ -296,6 +321,11 @@ impl Request {
             TIMEOUT | PARK_TIMEOUT => Timer(x),
             CLOSE => Close { fd, sync: op.y != 0 },
             SHUTDOWN if 0 <= x <= 2 => Shutdown { fd, how: x.wrap() },
+            SET_OPTION => {
+                if !can_be(x, op.y) { return Err(EINVAL) };
+                SetOption { fd, option: x.wrap(), value: op.y.wrap() }
+            },
+            GET_OPTION if NO_DELAY <= x <= BROADCAST => GetOption { fd, option: x.wrap() },
             SOCKNAME if 0 <= x <= 1 => Name { fd, peer: x == 1, into: lent },
             STATAT if !(0 <= x <= 1) => return Err(EINVAL),
             _ => if is_file(op.code) { File } else { return Err(EINVAL) },

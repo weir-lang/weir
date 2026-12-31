@@ -3606,9 +3606,9 @@ fn ipv6_real_backends() {
     run_real_backends(&bin, None, &[], 3, "outcome: value 0\ntrace: \n");
 }
 
-/// A wait's `until` (R-Device clause 10) and a shared port on the real backends, by blocking calls
-/// and in flight: what the simulated device answers for the same programs, which end in no order of
-/// the clock's.
+/// A wait's `until` (R-Device clause 10), a shared port and a socket's options on the real backends,
+/// by blocking calls and in flight: what the simulated device answers for the same programs, which
+/// end in no order of the clock's.
 #[test]
 fn until_real_backends() {
     for (src, want) in [
@@ -3622,6 +3622,10 @@ fn until_real_backends() {
         ),
         (
             include_str!("corpus/accept/A-io-share-port.w"),
+            "outcome: value 0\ntrace: \n",
+        ),
+        (
+            include_str!("corpus/accept/A-io-options.w"),
             "outcome: value 0\ntrace: \n",
         ),
         (

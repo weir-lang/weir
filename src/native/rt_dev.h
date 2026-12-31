@@ -387,13 +387,45 @@ static inline WeirDevAddr weir_dev_addr_loopback(uint8_t family, uint16_t port) 
   return a;
 }
 
+/* What SET_OPTION and GET_OPTION name (std/device.weir OPTION_…), the numbers and meanings of no
+ * kernel: NO_DELAY and BROADCAST are 0 or 1, KEEP_ALIVE the seconds of silence before the first probe,
+ * 0 for none, the buffers bytes. */
+enum {
+  WEIR_DEV_OPTION_NO_DELAY = 1,
+  WEIR_DEV_OPTION_KEEP_ALIVE,
+  WEIR_DEV_OPTION_RECV_BUFFER,
+  WEIR_DEV_OPTION_SEND_BUFFER,
+  WEIR_DEV_OPTION_BROADCAST
+};
+
+/* Whether `v` is a value of option `opt`; a keep-alive's most is Linux's (MAX_TCP_KEEPIDLE). */
+static inline int weir_dev_option_ok(int64_t opt, int64_t v) {
+  switch (opt) {
+  case WEIR_DEV_OPTION_NO_DELAY:
+  case WEIR_DEV_OPTION_BROADCAST:
+    return v == 0 || v == 1;
+  case WEIR_DEV_OPTION_KEEP_ALIVE:
+    return v >= 0 && v <= INT16_MAX;
+  case WEIR_DEV_OPTION_RECV_BUFFER:
+  case WEIR_DEV_OPTION_SEND_BUFFER:
+    return v >= 1 && v <= INT32_MAX;
+  default:
+    return 0;
+  }
+}
+
+/* Whether a socket has option `opt`: one of datagrams, or a listener or connection. */
+static inline int weir_dev_option_has(int64_t opt, int datagrams) {
+  return datagrams ? opt >= WEIR_DEV_OPTION_RECV_BUFFER : opt <= WEIR_DEV_OPTION_SEND_BUFFER;
+}
+
 /* The operand domain of op `op` with operands `x`, `y` and first buffer `buf`, the same on every
  * device, the simulator included (decision 560): `weir_dev_addr_read`'s EINVAL for a LISTEN or
  * CONNECT address, a CONNECT to port 0 (a LISTEN on port 0 binds a port the device picks,
  * systems.md §27.7), a LISTEN backlog below 1, a creation mode past WEIR_DEV_MODES, a READ_AT or WRITE_AT offset past INT64_MAX (negative here: pread's EINVAL,
  * where io_uring would read -1 as the file position), a POLL mask that asks for nothing or for
  * anything but WEIR_DEV_POLL_EVENTS (an EPOLLONESHOT, EPOLLET or EPOLLEXCLUSIVE bit would change
- * the fd's shared registration), a STATAT `follow` or a SOCKNAME `peer` other than 0 or 1, and a
+ * the fd's shared registration), an option or a value it has not (`weir_dev_option_ok`), a STATAT `follow` or a SOCKNAME `peer` other than 0 or 1, and a
  * SHUTDOWN `how` other than 0, 1 or 2 (systems.md §27.2); else 0. */
 static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const void *buf,
                                        uint64_t len) {
@@ -421,10 +453,12 @@ static inline int weir_dev_operand_err(int64_t op, int64_t x, int64_t y, const v
   case WEIR_DEV_BIND:
   case WEIR_DEV_SEND_TO:
   case WEIR_DEV_RECV_FROM:
-  case WEIR_DEV_SET_OPTION:
-  case WEIR_DEV_GET_OPTION:
   case WEIR_DEV_RESOLVE:
     return ENOSYS;
+  case WEIR_DEV_SET_OPTION:
+    return weir_dev_option_ok(x, y) ? 0 : EINVAL;
+  case WEIR_DEV_GET_OPTION:
+    return x < WEIR_DEV_OPTION_NO_DELAY || x > WEIR_DEV_OPTION_BROADCAST ? EINVAL : 0;
   case WEIR_DEV_READ_AT:
   case WEIR_DEV_WRITE_AT:
     return x < 0 ? EINVAL : 0;

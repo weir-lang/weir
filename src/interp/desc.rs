@@ -19,6 +19,7 @@ pub(super) const ECONNREFUSED: i64 = 111;
 pub(super) const ENOTSOCK: i64 = 88;
 pub(super) const EADDRNOTAVAIL: i64 = 99;
 pub(super) const ENOTCONN: i64 = 107;
+pub(super) const EOPNOTSUPP: i64 = 95;
 pub(super) const ECONNRESET: i64 = 104;
 pub(super) const ETIMEDOUT: i64 = 110;
 
@@ -174,6 +175,58 @@ pub(super) enum Desc {
     Closed,
 }
 
+/// What `op_set_option` and `op_get_option` name (std/device.weir `OPTION_…`).
+const NO_DELAY: i64 = 1;
+const KEEP_ALIVE: i64 = 2;
+const RECV_BUFFER: i64 = 3;
+const SEND_BUFFER: i64 = 4;
+const BROADCAST: i64 = 5;
+
+/// Whether `v` is a value of option `opt` (rt_dev.h `weir_dev_option_ok`).
+pub(super) fn option_ok(opt: i64, v: i64) -> bool {
+    match opt {
+        NO_DELAY | BROADCAST => v == 0 || v == 1,
+        KEEP_ALIVE => (0..=i64::from(i16::MAX)).contains(&v),
+        RECV_BUFFER | SEND_BUFFER => (1..=i64::from(i32::MAX)).contains(&v),
+        _ => false,
+    }
+}
+
+/// A socket's options in the order of their numbers, kept and answered with no effect. An accepted
+/// connection has its listener's.
+#[derive(Clone, Copy)]
+pub(super) struct Options([i64; 5]);
+
+impl Options {
+    /// The bytes a socket's buffers are said to have until an option says otherwise.
+    const BUFFER: i64 = 65536;
+
+    fn new() -> Self {
+        Options([0, 0, Options::BUFFER, Options::BUFFER, 0])
+    }
+}
+
+impl Desc {
+    /// The place of socket option `opt`: `EINVAL` for no option, `ENOTSOCK` for a file or
+    /// directory, `EOPNOTSUPP` for an option this socket has not.
+    pub(super) fn option(&mut self, opt: i64) -> Result<&mut i64, i64> {
+        if !(NO_DELAY..=BROADCAST).contains(&opt) {
+            return Err(EINVAL);
+        }
+        let options = match self {
+            Desc::Listener(l) => &mut l.options,
+            Desc::Conn(cn) => &mut cn.options,
+            Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => {
+                return Err(ENOTSOCK);
+            }
+        };
+        if opt > SEND_BUFFER {
+            return Err(EOPNOTSUPP);
+        }
+        Ok(&mut options.0[(opt - NO_DELAY) as usize])
+    }
+}
+
 /// A socket descriptor's `label` is the label of the `Loopback` completion that made it (R-Device
 /// clause 14), -1 for one no `Loopback` completion made; a connection's server half takes its
 /// listener's until an `accept` hands it out. The socket ops (`listen`, `connect`, `accept`,
@@ -185,6 +238,7 @@ pub(super) struct Listener {
     shares: bool,
     /// How many connections reached it.
     reached: u64,
+    pub(super) options: Options,
     state: Listen,
     pub(super) label: i64,
 }
@@ -209,6 +263,7 @@ impl Listener {
             addr,
             shares,
             reached: 0,
+            options: Options::new(),
             state: Listen::On {
                 backlog,
                 pending: VecDeque::new(),
@@ -341,6 +396,7 @@ pub(super) struct Conn {
     inbox: VecDeque<u8>,
     link: Link,
     side: Side,
+    pub(super) options: Options,
     pub(super) label: i64,
     /// Its own address and its peer's (`op_sockname`).
     pub(super) local: SockAddr,
@@ -366,6 +422,7 @@ impl Conn {
                 incoming: Incoming::Open,
             },
             side,
+            options: Options::new(),
             label,
             local,
             remote,

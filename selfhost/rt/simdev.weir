@@ -19,6 +19,7 @@ const ENOTSOCK: Refused = Refused::Errno(88);
 const EADDRINUSE: Refused = Refused::Errno(98);
 const EADDRNOTAVAIL: Refused = Refused::Errno(99);
 const ECONNRESET: Refused = Refused::Errno(104);
+const EOPNOTSUPP: Refused = Refused::Errno(95);
 const ENOTCONN: Refused = Refused::Errno(107);
 const ECONNREFUSED: Refused = Refused::Errno(111);
 
@@ -179,6 +180,39 @@ const HUP: i64 = 16;
 fn is_asked(mask: i64) -> Bool {
     mask != 0 && mask & !(IN | OUT) == 0
 }
+
+// ── Options ──
+
+// What a socket's option may be set to, by the options' numbers (std::device `OPTION_…`).
+pub fn can_be(opt: i64, v: i64) -> Bool {
+    match opt {
+        NO_DELAY | BROADCAST => v is 0 | 1,
+        KEEP_ALIVE => 0 <= v <= 32767,
+        RECV_BUFFER | SEND_BUFFER => 1 <= v <= i64::from(i32::MAX),
+        _ => false,
+    }
+}
+
+const NO_DELAY: i64 = 1;
+
+const KEEP_ALIVE: i64 = 2;
+
+const RECV_BUFFER: i64 = 3;
+
+const SEND_BUFFER: i64 = 4;
+
+const BROADCAST: i64 = 5;
+
+struct Options([i64; 5]): forget copy;
+
+impl Clone for Options {
+    fn clone(&self) -> Options {
+        *self
+    }
+}
+
+// The bytes a socket's buffers are said to have until an option says otherwise.
+const BUFFER: i64 = 65536;
 
 // ── Connections ──
 
@@ -360,6 +394,8 @@ struct Row {
     label: i64,
     // Whether its next sync tells of one that failed.
     owes: Bool,
+    // A socket's options by their numbers less one, kept and answered with no effect.
+    options: Options,
 }
 
 pub struct Sim {
@@ -468,7 +504,7 @@ impl Sim {
     }
 
     fn add(&mut self, desc: Desc, owes: Bool) -> Handle with Alloc, Panic {
-        self.rows.push(Row { desc, label: -1, owes })
+        self.rows.push(Row { desc, label: -1, owes, options: Options([0, 0, BUFFER, BUFFER, 0]) })
     }
 
     // Closes `fd`. A connection's peer reads the end, those that wait at a listener close with it, and a
@@ -577,7 +613,10 @@ impl Sim {
         let ours = self.add(Desc::Conn(Conn::new(theirs, here, there, true)), false);
         self.add(Desc::Conn(Conn::new(ours, there, here, false)), false);
         // Until it is accepted an end is its listener's.
-        self.rows.at_mut(theirs).label = self.rows.at(at).label;
+        let l = self.rows.at(at);
+        let (label, options) = (l.label, l.options);
+        let r = self.rows.at_mut(theirs);
+        (r.label, r.options) = (label, options);
         if let Listener(l) = &mut self.rows.at_mut(at).desc && let Some(q) = &mut l.waiting {
             q.push_back(theirs);
             l.reached +%= 1
@@ -648,6 +687,24 @@ impl Sim {
             },
             _ => throw(ENOTSOCK),
         }
+    }
+
+    // The place of socket `fd`'s option `opt`.
+    fn option(&mut self, fd: Handle, opt: i64) -> &mut i64 with Panic, Throw<Refused> {
+        if !(1 <= opt <= 5) { throw(EINVAL) };
+        let r = self.row(fd);
+        if !(r.desc is Listener(_) | Conn(_)) { throw(ENOTSOCK) };
+        if opt == BROADCAST { throw(EOPNOTSUPP) };
+        &mut r.options.0[(opt - 1).wrap::<usize>()]
+    }
+
+    pub fn set_option(&mut self, fd: Handle, opt: i64, v: i64) with Panic, Throw<Refused> {
+        if !can_be(opt, v) { throw(EINVAL) };
+        *self.option(fd, opt) = v
+    }
+
+    pub fn option_of(&mut self, fd: Handle, opt: i64) -> i64 with Panic, Throw<Refused> {
+        *self.option(fd, opt)
     }
 
     // The address record of `fd`'s own end, or of its peer's (1); its length.

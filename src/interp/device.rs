@@ -3,7 +3,7 @@
 
 use super::desc::{
     Ask, Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOSYS, ENOTCONN, ENOTSOCK, EPIPE,
-    ETIMEDOUT, Listener, Shut, Side, SockAddr, poll_mask_ok, polled,
+    ETIMEDOUT, Listener, Shut, Side, SockAddr, option_ok, poll_mask_ok, polled,
 };
 use super::explain::How;
 use super::files::ERANGE;
@@ -723,8 +723,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | DeviceOp::Bind
             | DeviceOp::SendTo
             | DeviceOp::RecvFrom
-            | DeviceOp::SetOption
-            | DeviceOp::GetOption
             | DeviceOp::Resolve => Err(ENOSYS),
             DeviceOp::Close => {
                 let f = self.fd_of(&args[0])?;
@@ -802,7 +800,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                             return ill("the descriptor serving a connect is no listener");
                         };
                         lst.queue(c + 1);
-                        let server = lst.label;
+                        let (server, options) = (lst.label, lst.options);
                         let here = to.own(port);
                         self.fds.push(Desc::Conn(Conn::new(
                             c + 1,
@@ -811,10 +809,26 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                             to,
                             Side::Connected,
                         )));
-                        self.fds
-                            .push(Desc::Conn(Conn::new(c, server, to, here, Side::Accepted)));
+                        let mut accepted = Conn::new(c, server, to, here, Side::Accepted);
+                        accepted.options = options;
+                        self.fds.push(Desc::Conn(accepted));
                         Ok(Value::Fd(c))
                     }
+                }
+            }
+            DeviceOp::SetOption | DeviceOp::GetOption => {
+                let s = self.fd_of(&args[0])?;
+                match (&args[1], args.get(2)) {
+                    (&Value::Int(opt), Some(&Value::Int(v))) => match self.fds[s].option(opt) {
+                        _ if !option_ok(opt, v) => Err(EINVAL),
+                        Ok(at) => {
+                            *at = v;
+                            Ok(Value::Unit)
+                        }
+                        Err(e) => Err(e),
+                    },
+                    (&Value::Int(opt), None) => self.fds[s].option(opt).map(|v| Value::Int(*v)),
+                    _ => return ill("an option and its value are integers"),
                 }
             }
             DeviceOp::Shutdown => self.shutdown(&args[0], &args[1])?,

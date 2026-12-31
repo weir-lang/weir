@@ -5365,6 +5365,7 @@ typedef struct WeirDesc {
     int stopped;           // a listener a read shutdown stopped: it takes no connection
     int shares;            // a listener made with WEIR_DEV_SHARE_PORT
     int64_t reached;       // how many connections reached a listener
+    int64_t options[6];    // a socket's options by their numbers, kept and answered with no effect
     WeirBytes data;        // a connection's inbox
     int64_t node;          // a file's or directory's node of the simulated tree
     int read, write;       // the access a file was opened for
@@ -5416,12 +5417,17 @@ void weir_rt_sim_entropy(uint8_t *b, uint64_t n) {
     sim_entropy_at += n;
 }
 
+// The bytes a socket's buffers are said to have until an option says otherwise.
+#define SIM_BUFFER 65536
+
 static int64_t desc_new(int64_t kind) {
     if (ndescs == descs_cap) {
         descs_cap = descs_cap ? descs_cap * 2 : 8;
         descs = (WeirDesc *)raw_grow(descs, (size_t)descs_cap, sizeof(WeirDesc));
     }
     descs[ndescs] = (WeirDesc){.kind = kind, .label = -1};
+    descs[ndescs].options[WEIR_DEV_OPTION_RECV_BUFFER] = SIM_BUFFER;
+    descs[ndescs].options[WEIR_DEV_OPTION_SEND_BUFFER] = SIM_BUFFER;
     return 3 + ndescs++;
 }
 
@@ -6734,6 +6740,7 @@ static WeirCompletion device_complete(const WeirPending *p) {
         descs[c - 3].addr = weir_dev_addr_loopback(to.family, port);
         descs[c - 3].dialed = 1;
         descs[s - 3].addr = to;
+        memcpy(descs[s - 3].options, descs[lfd - 3].options, sizeof descs[s - 3].options);
         backlog_push(&descs[lfd - 3], s);
         descs[lfd - 3].reached++;
         descs[s - 3].label = descs[lfd - 3].label;
@@ -6853,6 +6860,15 @@ static WeirCompletion device_complete(const WeirPending *p) {
             WeirDesc *q = desc_open(c->peer);
             if (q && q->kind == DESC_CONN) q->peer_done = 1;
         }
+        return res_ok(0);
+    }
+    case WEIR_DEV_SET_OPTION:
+    case WEIR_DEV_GET_OPTION: {
+        WeirDesc *c = desc_of(pending_fd(p));
+        if (c->kind != DESC_LISTENER && c->kind != DESC_CONN) return res_err(ENOTSOCK);
+        if (!weir_dev_option_has(p->x, 0)) return res_err(EOPNOTSUPP);
+        if (p->op == WEIR_DEV_GET_OPTION) return res_ok(c->options[p->x]);
+        c->options[p->x] = p->y;
         return res_ok(0);
     }
     case WEIR_DEV_SOCKNAME: {

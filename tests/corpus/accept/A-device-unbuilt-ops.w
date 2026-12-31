@@ -28,8 +28,6 @@ fn main[sy: Sys]() -> Int {
             check(made[sy](sys_run[sy](op_bind(four, 0))), 38, "bind");
             check(count(sys_run[sy](op_send_to(&d, b"x", four, none))), 38, "send_to");
             check(count(sys_run[sy](op_recv_from(&d, array_view_mut(&mut b), array_view_mut(&mut c), none))), 38, "recv_from");
-            check(done(sys_run[sy](op_set_option(&d, 1, 1))), 38, "set_option");
-            check(match sys_run[sy](op_get_option(&d, 1)) { Ok(v) => 0, Err(e) => e }, 38, "get_option");
             check(count(sys_run[sy](op_resolve(b"localhost", array_view_mut(&mut b)))), 38, "resolve");
             check(made[sy](sys_run[sy](op_listen(four, 4, 2))), 22, "listen flags");
             check(made[sy](sys_run[sy](op_listen(b"\x04\x00\x90\x1f\x7f\x00\x00", 4, 0))), 22, "listen cut");
