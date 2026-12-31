@@ -313,7 +313,24 @@ pub fn split_at_checked<T>(s: &[T], mid: usize) -> (&{s} [T], &[T]) with Panic {
 // The two views are disjoint, so one may be written while the other is: what a caller holding
 // `&mut s[i]` and `&mut s[j]` would otherwise prove by testing `i != j` (docs/idioms.md §3).
 /// The mutable views `s[..mid]` and `s[mid..]`, which may be written at once; `mid` must be at
-/// most `s.len`. O(1).
+/// most `s.len`. O(1). Kept as a pair and written through its two places:
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Panic, Stdout {
+///     let v = [1, 2, 3, 4];
+///     let half = v.split_at_mut(2);
+///     half.0[0] += half.1[0];
+///     half.1.reverse();
+///     half.0[1] = half.1[0];
+///     println(f"{&v[..]:?}")
+/// }
+///
+/// //> [4, 4, 4, 3]
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn split_at_mut<T>(s: &mut [T], mid: usize) -> (&{s} mut [T], &mut [T]) requires mid <= s.len {
     let n = s.len;
     unsafe {
@@ -559,7 +576,8 @@ pub fn common_prefix_len<T: Eq>(
 
 /// On a slice sorted as `f` sees it, where `f(e)` answers how element `e` stands to the target:
 /// `Ok` with an index where `f` answers `Equal`, else `Err` with the index where the target would
-/// go (Rust's `binary_search_by`). O(log n) calls of `f`.
+/// go (Rust's `binary_search_by`). Of several equal ones any may be answered: the first is
+/// [`partition_point`]'s, all of them [`equal_range_by`]'s. O(log n) calls of `f`.
 pub fn binary_search_by<T>(
     s: &[T],
     f: fn(&T) -> Order,
@@ -606,6 +624,21 @@ pub fn binary_search_by_key<T, K: Ord + forget>(
 
 /// On a slice whose elements `p` accepts all come before those it rejects: the index of the
 /// first it rejects, else `s.len` (Rust's `partition_point`). O(log n) calls of `p`.
+///
+/// Where `x` goes in a sorted slice: before its equals by `<`, after them by `<=`:
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let v = [10, 20, 20, 30];
+///     println(f"{v.partition_point(|e| *e < 20)} {v.partition_point(|e| *e <= 20)}")
+/// }
+///
+/// //> 1 3
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn partition_point<T>(s: &[T], p: fn(&T) -> Bool) -> usize ensures result <= s.len {
     let lo = 0usize;
     let hi = s.len;
@@ -721,6 +754,26 @@ fn lt<T>(s: &[T], i: usize, j: usize, less: fn(&T, &T) -> Bool) -> Bool {
 /// Sorts in place by `less`, `less(a, b)` answering whether `a` goes before `b`, stably (equal
 /// elements keep their order): a merge sort that merges in place, so it allocates nothing.
 /// O(n log n) calls of `less`, O(n log² n) moves.
+///
+/// Ties are broken inside `less`. As for every sort here, a `less` that is no order (`<=`, or
+/// one that answers the same question both ways) leaves the elements in some order, and one that
+/// panics leaves them as far as the sort had come; either way each is there once.
+///
+/// The longest word first, those of one length in the alphabet's order:
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let words = ["fig", "banana", "date", "plum", "cherry"];
+///     words.sort_by(|a, b| if a.len() != b.len() { a.len() > b.len() } else { *a < *b });
+///     println(f"{&words[..]:?}")
+/// }
+///
+/// //> ["banana", "cherry", "date", "plum", "fig"]
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn sort_by<T>(s: &mut [T], less: fn(&T, &T) -> Bool) {
     let n = s.len;
     let runs = n / RUN +% 1;
@@ -1329,7 +1382,9 @@ fn partition<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Bool) -> 
             if less(index_ref(&*s, q), index_ref(&*s, lo)) { break };
             j -%= 1;
         };
-        if i >= j { break };
+        // One element left was answered both ways by a `less` that is no order; past it `i`
+        // would pass `j`.
+        if i +% 1 >= j { break };
         // `s[i]` is not before the pivot and `s[j - 1]` is.
         exchange(&mut *s, i, j -% 1);
         i +%= 1;
@@ -1357,7 +1412,8 @@ fn partition_equal<T>(s: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> Boo
             if !less(index_ref(&*s, lo), index_ref(&*s, q)) { break };
             j -%= 1;
         };
-        if i >= j { break };
+        // As in `partition`.
+        if i +% 1 >= j { break };
         exchange(&mut *s, i, j -% 1);
         i +%= 1;
         j -%= 1;
@@ -1393,6 +1449,23 @@ fn sift_down<T>(s: &mut [T], base: usize, n: usize, root: usize, less: fn(&T, &T
 /// every element before it at most it and every one after it at least it by `less` (Rust's
 /// `select_nth_unstable_by`), and answers it; `k` must be below `s.len`. An introselect: O(n)
 /// calls of `less` expected, O(n log n) at worst, no allocation.
+///
+/// The three best scores, in no order among themselves until they are sorted:
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Panic, Stdout {
+///     let scores = [31, 7, 88, 54, 62, 19];
+///     let third = *scores.select_nth_unstable_by(2, |a, b| *a > *b);
+///     scores[..3].sort();
+///     println(f"{third} {&scores[..3]:?}")
+/// }
+///
+/// //> 54 [54, 62, 88]
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn select_nth_unstable_by<T>(
     s: &mut [T],
     k: usize,
@@ -1448,6 +1521,7 @@ pub fn select_nth_unstable_by_key_checked<T, K: Ord + forget>(
 
 /// An iterator over the views `s[0..n]`, `s[n..2n]`, …, the last shorter when `n` does not
 /// divide `s.len` (Rust's `chunks`); `n` must be above 0. Each view borrows the slice.
+/// `rev()` answers the same views from the last, the short one first.
 pub fn chunks<T>(s: &[T], n: usize) -> Chunks<T> requires 0usize < n {
     Chunks { s, n, lo: 0usize, hi: s.len }
 }
@@ -1481,6 +1555,24 @@ impl<T> Iterator for Chunks<T> {
     }
 }
 
+// The elements left are whole chunks from `lo` and then, at first, the short one: the last is what
+// the width leaves over, or a whole one.
+impl<T> DoubleEndedIterator for Chunks<T> {
+    type Item = &[T];
+
+    fn next_back(&mut self) -> Option<&[T]> {
+        let (lo, hi, n) = (self.lo, self.hi, self.n);
+        if lo < hi && 0usize < n {
+            let over = (hi -% lo) % n;
+            let start = hi -% if over == 0 { n } else { over };
+            self.hi = start;
+            if start <= hi <= self.s.len { Some(range(self.s, start, hi)) } else { None }
+        } else {
+            None
+        }
+    }
+}
+
 impl<T> ExactSizeIterator for Chunks<T> {
     fn len(&self) -> usize {
         let left = self.hi -% self.lo;
@@ -1491,7 +1583,24 @@ impl<T> ExactSizeIterator for Chunks<T> {
 }
 
 /// An iterator over the views `s[0..n]`, `s[n..2n]`, … of exactly `n` elements, leaving out the
-/// `s.len % n` at the end (Rust's `chunks_exact`); `n` must be above 0.
+/// `s.len % n` at the end (Rust's `chunks_exact`); `n` must be above 0. What is left out is
+/// [`ChunksExact::remainder`], at any time:
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Panic, Stdout {
+///     let it = b"abcdefgh".chunks_exact(3);
+///     while let Some(c) = it.next() { println(f"{c:?}") };
+///     println(f"and {it.remainder():?}")
+/// }
+///
+/// //> b"abc"
+/// //> b"def"
+/// //> and b"gh"
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> requires 0usize < n {
     ChunksExact { s, n, lo: 0usize, hi: s.len -% s.len % n }
 }
@@ -1528,6 +1637,21 @@ impl<T> Iterator for ChunksExact<T> {
             let end = lo +% self.n;
             self.lo = end;
             if lo <= end <= self.s.len { Some(range(self.s, lo, end)) } else { None }
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DoubleEndedIterator for ChunksExact<T> {
+    type Item = &[T];
+
+    fn next_back(&mut self) -> Option<&[T]> {
+        let hi = self.hi;
+        if self.lo < hi && self.n <= hi -% self.lo {
+            let start = hi -% self.n;
+            self.hi = start;
+            if start <= hi <= self.s.len { Some(range(self.s, start, hi)) } else { None }
         } else {
             None
         }
@@ -1723,6 +1847,22 @@ impl<I: Runs<One = A, Many = V>, A, V, F: Fn(A, A) -> Bool> Iterator for ChunkBy
 
 /// An iterator over every view of `n` consecutive elements, `s[0..n]`, `s[1..n + 1]`, …, none
 /// when `n` is above `s.len` (Rust's `windows`); `n` must be above 0.
+///
+/// How much each reading is above the one before it, `n` a constant above 0, so no `Panic`:
+///
+/// ```weir
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     for w in [3, 5, 4, 9].windows(2) { if let [a, b] = w { println(&(*b -% *a)) } }
+/// }
+///
+/// //> 2
+/// //> -1
+/// //> 5
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn windows<T>(s: &[T], n: usize) -> Windows<T> requires 0usize < n {
     Windows { s, n, lo: 0usize, end: if n <= s.len { s.len -% n +% 1 } else { 0usize } }
 }
@@ -1747,6 +1887,21 @@ impl<T> Iterator for Windows<T> {
         let lo = self.lo;
         if lo < self.end {
             self.lo = lo +% 1;
+            let hi = lo +% self.n;
+            if lo <= hi <= self.s.len { Some(range(self.s, lo, hi)) } else { None }
+        } else {
+            None
+        }
+    }
+}
+
+impl<T> DoubleEndedIterator for Windows<T> {
+    type Item = &[T];
+
+    fn next_back(&mut self) -> Option<&[T]> {
+        if self.lo < self.end {
+            let lo = self.end -% 1;
+            self.end = lo;
             let hi = lo +% self.n;
             if lo <= hi <= self.s.len { Some(range(self.s, lo, hi)) } else { None }
         } else {
@@ -1799,7 +1954,8 @@ pub fn join<T: copy, r>(s: &[Buf<T>], sep: &[T]) -> Buf<T> in r with Alloc in r 
     for i in 0..s.len {
         if i < s.len {
             let b = index_ref(s, i);
-            total = total.saturating_add(b.len()).saturating_add(sep.len)
+            if 0usize < i { total = total.saturating_add(sep.len) };
+            total = total.saturating_add(b.len())
         }
     };
     let out: Buf<T> in r = Buf::with_capacity(total);

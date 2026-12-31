@@ -1,0 +1,49 @@
+// `Buf::clone` against a buffer pushed element by element: elements that own storage, under an
+// allocator that refuses its `k`th request for each `k`, so that what was cloned before is
+// destroyed once and the original stays as it was; plain numbers and literals.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::iter::{Iterator};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn texts(n: usize) -> Buf<String> with Alloc {
+    let v = Buf::with_capacity(n +% 2);
+    for i in 0..n { v.push(String::from_fmt(f"text {i}")) };
+    v
+}
+
+#[test]
+fn a_refused_clone_leaves_nothing() with Alloc, Panic {
+    for n in 0..5usize {
+        let v = texts(n);
+        let k = 0usize;
+        let made = loop {
+            if let Some(w) = with FailAfter(k) { Some(v.clone()) } { break w };
+            assert(v == texts(n), "the original changed");
+            k += 1
+        };
+        // The storage, and one request an element.
+        assert_eq(k, n + 1);
+        assert(made == texts(n), "another copy");
+        assert_eq(made.capacity(), n);
+        if let Some(s) = made.first_mut() { s.push_str("!") };
+        assert_eq(v, texts(n))
+    }
+}
+
+fn main() with Alloc, Panic {
+    let bytes: Buf<u8> = Buf::new();
+    for i in 0..100u8 { bytes.push(i *% 7) };
+    let copy = bytes.clone();
+    bytes[99] = 0;
+    for i in 0..99usize { assert_eq(copy[i], bytes[i]) };
+    assert_eq(copy[99], 181);
+    let words: Buf<Str> = ["a", "", "bc"].iter().copied().collect();
+    let same = words.clone();
+    destroy words;
+    assert_eq(same, Buf::from_slice(&["a", "", "bc"]))
+}
+
+//> outcome: value ()
+//> trace:
