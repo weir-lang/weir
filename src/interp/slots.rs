@@ -958,10 +958,19 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             .unwrap_or(false)
     }
 
-    /// Whether a `shield` covers the suspension `c` continues: no cancel may reach it.
+    /// Whether a `shield` covers the suspension `c` continues, or, where a clause made it, the one
+    /// that clause serves, which a cancel would unwind with the clause: no cancel may reach it.
     pub(super) fn shielded(&self, c: Id) -> bool {
-        matches!(&self.conts[c].state,
-            ContState::Fresh(fs) if fs.iter().any(|f| matches!(f, K::Shield)))
+        let ContState::Fresh(fs) = &self.conts[c].state else {
+            return false;
+        };
+        fs.iter().any(|f| match f {
+            K::Shield => true,
+            K::Clause {
+                captured: Some(k), ..
+            } => self.shielded(*k),
+            _ => false,
+        })
     }
 
     /// Whether `c`, a completion the thread takes from table `t`, is a sleep's whose task was

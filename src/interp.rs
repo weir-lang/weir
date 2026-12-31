@@ -3239,9 +3239,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// that suspension no A edge. A device op's cancel, which the completion's wrapper takes, is
     /// no such `cancel` (`K::Complete`).
     fn drive_now(&mut self, c: Id, v: Option<Value<'p>>) -> R<Mode<'p>> {
-        let shielded = matches!(&self.conts[c].state,
-            ContState::Fresh(fs) if fs.iter().any(|f| matches!(f, K::Shield)));
-        if v.is_none() && shielded {
+        if v.is_none() && self.shielded(c) {
             return Err(Stop::Halt("cancel of a suspension inside `shield`".into()));
         }
         self.resume_cont(c, v)
@@ -4163,7 +4161,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 cl.op
             ));
         }
-        let shielded = frames.iter().any(|f| matches!(f, K::Shield));
         let n = frames.len();
         let (clock, strand) = self.hb.capture();
         let c = self.conts.push(Cont {
@@ -4202,7 +4199,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             cl,
             args,
             cont: c,
-            shielded,
+            shielded: self.shielded(c),
         };
         // Run by a clause's non-tail drive, its frame is a chunk (R-FrameAlloc clauses 6, 8).
         let clause_cap = self.nested_clause_cap(i);
