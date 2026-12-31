@@ -1,0 +1,355 @@
+// The lines of a text that a pattern matches, and how they are shown.
+//
+//   weir test examples/find/lines.weir
+use std::buf::{Buf};
+use std::bytes::{put_uint};
+use std::regex::{Cache, Error, Matches, Regex, escape};
+use std::scan::{count, find};
+use std::string::{String, append_fmt};
+use std::test::{assert_eq};
+
+pub struct Matching: copy {
+    pub ignore_case: Bool = false,
+    // The pattern is a text and no expression.
+    pub literal: Bool = false,
+    pub words: Bool = false,
+    // The lines with no match.
+    pub invert: Bool = false,
+}
+
+pub struct Matcher {
+    re: Regex,
+    invert: Bool,
+    // Whether a search of many lines at once answers as a search of each: no match holds a `\n` and
+    // none asks for the text's own start or end.
+    many: Bool,
+}
+
+pub enum Show: copy {
+    Lines,
+    Count,
+    Name,
+}
+
+pub struct Style: copy {
+    pub show: Show = Lines,
+    pub numbers: Bool = false,
+    // The file's name on a line of its own above its lines, not before each.
+    pub heading: Bool = false,
+    pub color: Bool = false,
+    pub before: usize = 0,
+    pub after: usize = 0,
+}
+
+// A line's place in its text, its `\n` left out.
+struct Span: copy {
+    start: usize,
+    end: usize,
+}
+
+const NAME: Str = "\x1b[0m\x1b[35m";
+const NUMBER: Str = "\x1b[0m\x1b[32m";
+const MATCH: Str = "\x1b[0m\x1b[1m\x1b[31m";
+const PLAIN: Str = "\x1b[0m";
+
+impl Style {
+    // What stands between the lines of two files.
+    pub fn between(self) -> Str {
+        if !(self.show is Lines) {
+            ""
+        } else if self.heading {
+            "\n"
+        } else if 0 < self.before +| self.after {
+            "--\n"
+        } else {
+            ""
+        }
+    }
+}
+
+impl Matcher {
+    pub fn new(pattern: &[u8], how: Matching) -> Result<Matcher, Error> with Alloc {
+        let source = Buf::from_slice(if how.ignore_case { b"(?mi)" } else { b"(?m)" });
+        if how.words { source.extend_from_slice(b"\\b{start-half}(?:") };
+        if how.literal { escape(pattern, &mut source) } else { source.extend_from_slice(pattern) };
+        if how.words { source.extend_from_slice(b")\\b{end-half}") };
+        let re = match Regex::new(&source) {
+            Ok(re) => re,
+            // The user is told of the pattern as it was written, where that is at fault.
+            Err(e) => return Err(match Regex::new(pattern) {
+                Err(own) => own,
+                Ok(_) => e,
+            }),
+        };
+        let many = !re.may_contain(b'\n') && !re.sees_edges();
+        Ok(Matcher { re, invert: how.invert, many })
+    }
+
+    pub fn cache(&self) -> Cache with Alloc {
+        self.re.cache()
+    }
+
+    // The first line with a match, of those from `at`, where a line starts.
+    fn matched(&self, cache: &mut Cache, text: &[u8], at: usize) -> Option<Span> with Panic {
+        if self.many {
+            let end = self.re.shortest_match_at(cache, text, at)?;
+            // An empty match after the last `\n` is on no line.
+            if end == text.len() && text.ends_with(b"\n") { return None };
+            return Some(line_around(text, end))
+        };
+        while at < text.len() {
+            let line = line_around(text, at);
+            if self.re.is_match(cache, &text[line.start..line.end]) { return Some(line) };
+            at = line.end + 1
+        };
+        None
+    }
+}
+
+// The line that holds the place `at`, its own `\n` counted as in it.
+fn line_around(text: &[u8], at: usize) -> Span {
+    let start = match text.get_range(0, at) {
+        Some(before) => match before.rfind_byte(b'\n') {
+            Some(i) => i +% 1,
+            None => 0,
+        },
+        None => 0,
+    };
+    Span { start, end: find(text, at, b'\n') }
+}
+
+// The lines a matcher selects, first to last.
+struct Selected: copy {
+    at: usize,
+    // For a matcher that inverts, the next line with a match, once it was looked for.
+    hit: Option<Span>,
+}
+
+impl Selected {
+    const START: Selected = Selected { at: 0, hit: None };
+
+    fn next(&mut self, m: &Matcher, cache: &mut Cache, text: &[u8]) -> Option<Span> with Panic {
+        while self.at < text.len() {
+            if !m.invert {
+                let line = m.matched(cache, text, self.at)?;
+                self.at = line.end + 1;
+                return Some(line)
+            };
+            let after_all = Span { start: text.len(), end: text.len() };
+            let hit = self.hit ?? m.matched(cache, text, self.at) ?? after_all;
+            let line = line_around(text, self.at);
+            self.at = line.end + 1;
+            if line.start == hit.start {
+                self.hit = None
+            } else {
+                self.hit = Some(hit);
+                return Some(line)
+            }
+        };
+        None
+    }
+}
+
+// One file's lines on their way out.
+struct Printer: copy {
+    style: Style,
+    // Empty for a file shown without one.
+    name: &[u8],
+    text: &[u8],
+    // Where the text begins that is neither printed nor passed over.
+    rest: usize,
+    // The line at `counted` is the `number`th.
+    counted: usize = 0,
+    number: usize = 1,
+}
+
+impl Printer {
+    // Prints a line, `mark` between its name, its number and its text.
+    fn line(
+        &mut self,
+        out: &mut Buf<u8>,
+        line: Span,
+        mark: u8,
+        m: Option<&Matcher>,
+        cache: &mut Cache,
+    ) with Alloc, Panic {
+        let style = self.style;
+        if !self.name.is_empty() && !style.heading {
+            painted(out, style, NAME, self.name);
+            out.push(mark)
+        };
+        if style.numbers {
+            self.number += count(&self.text[self.counted..line.start], 0, b'\n');
+            self.counted = line.start;
+            if style.color { out.extend_from_str(NUMBER) };
+            put_uint(out, u64::from(self.number));
+            if style.color { out.extend_from_str(PLAIN) };
+            out.push(mark)
+        };
+        let text = &self.text[line.start..line.end];
+        let done = 0;
+        if style.color && let Some(m) = m {
+            let matches = Matches::new();
+            while let Some(hit) = matches.next(&m.re, cache, text) {
+                if hit.is_empty() { continue };
+                out.extend_from_slice(&text[done..hit.start()]);
+                painted(out, style, MATCH, hit.as_bytes(text));
+                done = hit.end()
+            }
+        };
+        out.extend_from_slice(&text[done..]);
+        out.push(b'\n');
+        self.rest = line.end + 1
+    }
+
+    // Prints up to `most` of the lines before `end` that are not printed yet.
+    fn context(&mut self, out: &mut Buf<u8>, end: usize, most: usize, cache: &mut Cache) with
+        Alloc,
+        Panic,
+    {
+        for _ in 0..most {
+            if self.rest >= end { return };
+            self.line(out, line_around(self.text, self.rest), b'-', None, cache)
+        }
+    }
+}
+
+fn painted(out: &mut Buf<u8>, style: Style, color: Str, text: &[u8]) with Alloc {
+    if style.color { out.extend_from_str(color) };
+    out.extend_from_slice(text);
+    if style.color { out.extend_from_str(PLAIN) }
+}
+
+// Appends to `out` what is to be shown of the file `name`, whose text is `text`: whether the matcher
+// selects any line of it.
+pub fn show(
+    m: &Matcher,
+    cache: &mut Cache,
+    style: Style,
+    name: &[u8],
+    text: &[u8],
+    out: &mut Buf<u8>,
+) -> Bool with Alloc, Panic {
+    let selected = Selected::START;
+    let Some(line) = selected.next(m, cache, text) else { return false };
+    match style.show {
+        Lines => (),
+        Name => {
+            painted(out, style, NAME, name);
+            out.push(b'\n');
+            return true
+        },
+        Count => {
+            let n = 1;
+            while selected.next(m, cache, text).is_some() { n += 1 };
+            if !name.is_empty() {
+                painted(out, style, NAME, name);
+                out.push(b':')
+            };
+            append_fmt(out, f"{n}\n");
+            return true
+        },
+    };
+    let p = Printer { style, name, text, rest: 0 };
+    if style.heading && !name.is_empty() {
+        painted(out, style, NAME, name);
+        out.push(b'\n')
+    };
+    let first = true;
+    loop {
+        if !first { p.context(out, line.start, style.after, cache) };
+        let from = line.start;
+        for _ in 0..style.before {
+            if from <= p.rest { break };
+            from = line_around(text, from - 1).start
+        };
+        if p.rest < from {
+            if !first && 0 < style.before +| style.after { out.extend_from_str("--\n") };
+            p.rest = from
+        };
+        p.context(out, line.start, style.before, cache);
+        p.line(out, line, b':', if m.invert { None } else { Some(m) }, cache);
+        first = false;
+        line = selected.next(m, cache, text) ?? break
+    };
+    p.context(out, text.len(), style.after, cache);
+    true
+}
+
+fn shown(pattern: &[u8], how: Matching, style: Style, text: &[u8]) -> String with Alloc, Panic {
+    let Ok(m) = Matcher::new(pattern, how) else { panic("the pattern is refused") };
+    let out: Buf<u8> = Buf::new();
+    let any = show(&m, &mut m.cache(), style, b"f", text, &mut out);
+    assert_eq(any, !out.is_empty());
+    String::from_utf8_lossy(&out)
+}
+
+const NUMBERS: Style = Style { numbers: true };
+
+#[test]
+fn each_line_is_shown_once() with Alloc, Panic {
+    let text = b"foo foo\nbar\n\nfoo";
+    assert_eq(shown(b"foo", Matching {}, NUMBERS, text).as_bytes(), b"f:1:foo foo\nf:4:foo\n");
+    assert_eq(
+        shown(b"foo", Matching { invert: true }, NUMBERS, text).as_bytes(),
+        b"f:2:bar\nf:3:\n",
+    );
+    assert_eq(shown(b"foo", Matching {}, Style { show: Count }, text).as_bytes(), b"f:2\n");
+    assert_eq(shown(b"foo", Matching {}, Style { show: Name }, text).as_bytes(), b"f\n");
+    assert_eq(shown(b"none", Matching {}, NUMBERS, text).as_bytes(), b"")
+}
+
+// A pattern that could match a `\n`, or the end of the text, is held to one line.
+#[test]
+fn a_match_stays_in_its_line() with Alloc, Panic {
+    let count = Style { show: Count };
+    let text = b"a\nb\n\nab\n";
+    assert_eq(shown(b"a\\sb", Matching {}, count, text).as_bytes(), b"");
+    assert_eq(shown(b"[^x]b", Matching {}, count, text).as_bytes(), b"f:1\n");
+    assert_eq(shown(b"^", Matching {}, count, text).as_bytes(), b"f:4\n");
+    assert_eq(shown(b"^$", Matching {}, NUMBERS, text).as_bytes(), b"f:3:\n");
+    assert_eq(shown(b"b\\z", Matching {}, count, text).as_bytes(), b"f:2\n");
+    assert_eq(shown(b"", Matching {}, count, b"").as_bytes(), b"")
+}
+
+#[test]
+fn the_pattern_is_read_as_asked() with Alloc, Panic {
+    let count = Style { show: Count };
+    let text = b"a.b\nA.B\naxb\na.bc\n";
+    assert_eq(shown(b"a.b", Matching {}, count, text).as_bytes(), b"f:3\n");
+    assert_eq(shown(b"a.b", Matching { literal: true }, count, text).as_bytes(), b"f:2\n");
+    assert_eq(shown(b"a.b", Matching { ignore_case: true }, count, text).as_bytes(), b"f:4\n");
+    assert_eq(shown(b"a.b", Matching { words: true }, count, text).as_bytes(), b"f:2\n");
+    let Err(e) = Matcher::new(b"a(", Matching { words: true }) else { panic("a( is accepted") };
+    assert_eq(
+        String::from_fmt(f"{e}").as_bytes(),
+        b"regex parse error:\n    a(\n     ^\nerror: unclosed group",
+    )
+}
+
+#[test]
+fn context_is_shown_once_and_gaps_are_marked() with Alloc, Panic {
+    let text = b"1\n2\nx\n4\nx\n6\n7\n8\n9\nx";
+    let both = Style { before: 1, after: 1 };
+    assert_eq(
+        shown(b"x", Matching {}, both, text).as_bytes(),
+        b"f-2\nf:x\nf-4\nf:x\nf-6\n--\nf-9\nf:x\n",
+    );
+    assert_eq(
+        shown(b"x", Matching {}, Style { after: 1 }, b"x\n1\n2\nx\nx\n").as_bytes(),
+        b"f:x\nf-1\n--\nf:x\nf:x\n",
+    );
+    assert_eq(
+        shown(b"6", Matching {}, Style { before: 9 }, text).as_bytes(),
+        b"f-1\nf-2\nf-x\nf-4\nf-x\nf:6\n",
+    )
+}
+
+#[test]
+fn colors_are_ripgreps() with Alloc, Panic {
+    let style = Style { color: true, numbers: true, after: 1 };
+    assert_eq(
+        shown(b"o+", Matching {}, style, b"foo o\nx\n").as_bytes(),
+        b"\x1b[0m\x1b[35mf\x1b[0m:\x1b[0m\x1b[32m1\x1b[0m:f\x1b[0m\x1b[1m\x1b[31moo\x1b[0m \x1b[0m\x1b[1m\x1b[31mo\x1b[0m\n\x1b[0m\x1b[35mf\x1b[0m-\x1b[0m\x1b[32m2\x1b[0m-x\n",
+    )
+}

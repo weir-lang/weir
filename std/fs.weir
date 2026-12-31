@@ -513,8 +513,8 @@ fn timestamp(t: Option<Stamp>) -> Result<Timestamp, ErrorKind> {
     }
 }
 
-// The `Metadata` an op wrote into `b`, decoded: a record shorter than this one, a type no Linux
-// file has or a nanosecond count past a second is the device's fault.
+// The `Metadata` an op wrote into `b`, decoded: a record shorter than this one or a type no Linux
+// file has is the device's fault.
 fn decode(r: Result<usize, ErrorKind>, b: &[u8; STAT_LEN]) -> Result<Metadata, ErrorKind> {
     if r? < STAT_LEN { return Err(InputOutputError) };
     let mask = load_le::<u32>(b, STAT_MASK);
@@ -532,10 +532,10 @@ fn decode(r: Result<usize, ErrorKind>, b: &[u8; STAT_LEN]) -> Result<Metadata, E
         blocks: load_le::<u64>(b, STAT_BLOCKS),
         dev: load_le::<u64>(b, STAT_DEV),
         rdev: load_le::<u64>(b, STAT_RDEV),
-        atime: stamp_at(b, mask & MASK_ATIME, STAT_ATIME_SEC, STAT_ATIME_NSEC)?,
-        mtime: stamp_at(b, mask & MASK_MTIME, STAT_MTIME_SEC, STAT_MTIME_NSEC)?,
-        ctime: stamp_at(b, mask & MASK_CTIME, STAT_CTIME_SEC, STAT_CTIME_NSEC)?,
-        btime: stamp_at(b, mask & MASK_BTIME, STAT_BTIME_SEC, STAT_BTIME_NSEC)?,
+        atime: stamp_at(b, mask & MASK_ATIME, STAT_ATIME_SEC, STAT_ATIME_NSEC),
+        mtime: stamp_at(b, mask & MASK_MTIME, STAT_MTIME_SEC, STAT_MTIME_NSEC),
+        ctime: stamp_at(b, mask & MASK_CTIME, STAT_CTIME_SEC, STAT_CTIME_NSEC),
+        btime: stamp_at(b, mask & MASK_BTIME, STAT_BTIME_SEC, STAT_BTIME_NSEC),
     })
 }
 
@@ -559,17 +559,19 @@ fn both(from: &[u8], to: &[u8], r: Result<Unit, Int>) -> Result<Unit, ErrorKind>
     }
 }
 
-// The time at `secs` and `nanos` when `held` (its mask bit) is set, else `None`.
+// The time at `secs` and `nanos` when `held` (its mask bit) is set, else `None`. So too where the
+// nanoseconds pass a second: old btrfs roots hold garbage for their birth time, which must not hide
+// the rest of the record.
 fn stamp_at(
     b: &[u8; STAT_LEN],
     held: u32,
     secs: usize,
     nanos: usize,
-) -> Result<Option<Stamp>, ErrorKind> requires secs + 8 <= STAT_LEN, nanos + 4 <= STAT_LEN {
-    if held == 0 { return Ok(None) };
+) -> Option<Stamp> requires secs + 8 <= STAT_LEN, nanos + 4 <= STAT_LEN {
+    if held == 0 { return None };
     let nanos = load_le::<u32>(b, nanos);
-    if 1000000000 <= nanos { return Err(InputOutputError) };
-    Ok(Some(Stamp { secs: load_le::<u64>(b, secs).wrap::<Int>(), nanos }))
+    if 1000000000 <= nanos { return None };
+    Some(Stamp { secs: load_le::<u64>(b, secs).wrap::<Int>(), nanos })
 }
 
 /// An entry of a directory, as [`Dir::read_dir`] lists it: its name and what it is, which the
@@ -2362,13 +2364,20 @@ fn put_hex(dst: &mut [u8], at: usize, v: u64, digits: usize) -> usize {
 // file's page offset is copied at a tenth of the speed on AMD Zen 3 (bench/grep/results.md).
 const PAGE: usize = 4096;
 
-// The bytes `read_rest` reads at a time: a file of at most a page through `Page`, a longer one
-// through `Pages`, each on a page boundary so that every read is copied page onto page wherever
-// the caller's frame lies.
+// The bytes `read_rest` reads at a time: a file of at most a page through `Page`, one of at most
+// `SOME_BYTES` through `SomePages`, a longer one through `Pages`, each on a page boundary so that
+// every read is copied page onto page wherever the caller's frame lies. A chunk is zeroed at each
+// call: `Pages` alone would cost a file of 8 KiB, common in source trees, more than its copy.
 const READ_BYTES: usize = 65536;
+
+const SOME_BYTES: usize = 16384;
 
 struct Page: align(4096) {
     b: [u8; PAGE],
+}
+
+struct SomePages: align(4096) {
+    b: [u8; SOME_BYTES],
 }
 
 struct Pages: align(4096) {
@@ -2388,6 +2397,9 @@ fn read_rest<r>(fd: &Fd, out: &mut Buf<u8> in r, max: usize) -> Result<usize, Er
     out.reserve(size);
     if size <= PAGE {
         let chunk = Page { b: [0u8; PAGE] };
+        read_through(fd, out, max, &mut chunk.b)
+    } else if size <= SOME_BYTES {
+        let chunk = SomePages { b: [0u8; SOME_BYTES] };
         read_through(fd, out, max, &mut chunk.b)
     } else {
         let chunk = Pages { b: [0u8; READ_BYTES] };
