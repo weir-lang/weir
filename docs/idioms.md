@@ -23,6 +23,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `m.get_or_insert(k, \|\| Buf::new())`, a closure where the value goes | `m.get_or_insert(k, 0)` for a value at hand, `m.get_or_insert_with(k, \|\| Buf::new())` for one made only on a miss | 1 |
 | `if !v.contains(&x) { v.push(x) }`, a list that takes each value once | `s.insert(x);` with `s: HashSet<T>` (`std::set`): it iterates in the order its values came, and answers whether `x` was new; the `Buf` where the list is known to be a few values | 1 |
 | `rows[usize::from(id.0)]`, `u32::try_from(rows.len()).expect("…")`, a `Buf<Option<T>>` grown by a loop before each write, masks and shifts over a `Buf<u64>` | `std::id`: `impl Id for RowId = DeriveId;`, then `rows.at(id)` and `rows.push(x)` of a `Table<RowId, Row>`, which another table's id does not index; an `IdMap` for a value of some ids, a `BitSet` for a set of them or of small integers, an `Interner` for the distinct values and their numbers | 5 |
+| Tarjan's algorithm by hand, `next` links through a `Buf` of edges, a depth-first walk that recurses | `std::graph`: `Edges::from_pairs(n, &pairs)`, then `components()`, `order()` (a topological order, or the cycle) or `reached(&from)`; `of(n)` is the edges of a node as a slice | 1 |
 | A body of `panic("todo")` so that callers check first, its row then unused | `fn plan(xs: &Buf<Int>) -> Buf<Int> with Alloc, Panic { ?plan }`: the hole takes any type and row, and `weir check` lists it (`W-Hole`) beside the callers' own errors | 7 |
 | `for i in r.start..r.end` over a `Range` a function answers or a field holds | `for i in r`, `for i in rows(b)` | 4 |
 | `match key { x if x == b"get" => …, x if x == LIMIT => … }`, a guard that compares with a literal or a `const` | `match key { b"get" => …, LIMIT => … }`: the pattern is counted in coverage and an arm it repeats is warned of, which a guard hides | 1 |
@@ -60,6 +61,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | `48u8`, `c -% 55u8` | `b'0'`, `c -% b'A' +% 10` | 8 |
 | `fn put_u64(out, v) { let b = [0u8; 8]; store_le(&mut b, 0, v); … }`, `get_u64(b, &mut at)` testing the length | `std::wire`'s `put_u64_le(&mut out, v)` and `let c = Cursor::new(b); c.get_u64_le()?` | 8 |
 | a `while sent < b.len() { match s.send(&b[sent..]) { … } }` loop, its `recv` twin | `s.send_all(b)?`, `s.recv_exact(&mut b)?` (`std::net`'s `Socket`) | 8 |
+| a `while done < b.len() { … read_at(&mut b[done..], off +% done)? … }` loop; a loop that reads chunks and appends or sends them | `f.read_exact_at(&mut b, off)?`; `std::io`'s `read_exact`, `read_record`, `read_rest(&mut out, max, from)` and `copy(max, from, to, &mut scratch)`, the source a closure, `\|b\| f.read_next(b, &mut at)` | 8 |
 | a bare `Fd` from the device ops, `spawn(move(c on_abort { close(c) }) …)` | `Listener::bind(addr, n)?`, `l.accept()?`, `Socket::connect(addr)?`, `spawn(move(s) \|\| serve(s))`: the handle closes itself, a task cancelled before it starts included (`std::net`) | 8 |
 | a `while i < b.len() { if b[i] == b'\n' { … } }` loop to find, count or skip bytes | `find(b, i, b'\n')`, `count`, `skip_while`, or `for blk in blocks(b, i, fill)` with `blk.eq(c)` masks (`std::scan`) | 9 |
 | a hand-written `contains`, `rfind`, `starts_at`, `repeat` or decimal append over bytes or text | `b.rfind(p)`, `b.find_any(set)`, `b.strip_prefix(p)`, `b.repeat(n)` on bytes, `std::bytes::contains(b, p)` for a subsequence, `put_uint(&mut out, n)`; `s.find(p)`, `s.split(",")`, `s.trim()` on a `Str` or `String`, `out.push_fmt(&n)` into a `String in heap` | 9 |
@@ -403,7 +405,7 @@ A `copy` struct holding a reference (a view) gives its methods `self`, not `&sel
 
 ## 6. Tests: `expect` for steps, `std::test` for checks
 
-A test's setup steps are `.expect("what failed")`, on an `Option` as on a `Result`; on a `Result` the halt shows the error after the message, by `Debug` as Rust's does (`what failed: NotFound`), so an error type of your own gets `impl Debug for E = DeriveDebug;`. Its checks are `std::test`'s, which show both sides by `Debug` when they fail (`"a b"` quoted, `b"a\n"` escaped): `assert_eq(got, want)`, one per compared value, never one check over an `||`, so a failure names the side that broke; `assert_ok(r)`, `assert_err(r)` and `assert_some(o)`, which check the shape and answer the payload, so the test goes on with it; `assert_contains` and `assert_not_contains` for a byte view inside another or not, and `assert_near` for floats; `assert(c, "m")` for the rest. Bytes that hold text compare as `assert_eq(debug_str(got), debug_str(b"want"))` (`std::debug`), so a failure shows them as strings rather than byte strings. A test helper states its invariants the same way, and a type of your own compared by `assert_eq` gets `impl Debug for T = DeriveDebug;`. `assert_eq` drops its operands, so a function with no `Free` in its row (one generic over a region), or one that uses the values after the check, writes `assert_eq_ref(&got, &want)`. `expect_panic` is for code that must panic. The property a `main` hands to `weir explore` stays a `Panic.panic("…")`: its message is what the search reports.
+A test's setup steps are `.expect("what failed")`, on an `Option` as on a `Result`; on a `Result` the halt shows the error after the message, by `Debug` as Rust's does (`what failed: NotFound`), so an error type of your own gets `impl Debug for E = DeriveDebug;`. Its checks are `std::test`'s, which show both sides by `Debug` when they fail (`"a b"` quoted, `b"a\n"` escaped): `assert_eq(got, want)`, one per compared value, never one check over an `||`, so a failure names the side that broke; `assert_ok(r)`, `assert_err(r)` and `assert_some(o)`, which check the shape and answer the payload, so the test goes on with it; `assert_contains` and `assert_not_contains` for a byte view inside another or not, and `assert_near` for floats; `assert_no_alloc(|| …)` where the point is that nothing is allocated, and `each_alloc_refused(make, op, check)` where what a failed allocation leaves must hold; `assert(c, "m")` for the rest. Bytes that hold text compare as `assert_eq(debug_str(got), debug_str(b"want"))` (`std::debug`), so a failure shows them as strings rather than byte strings. A test helper states its invariants the same way, and a type of your own compared by `assert_eq` gets `impl Debug for T = DeriveDebug;`. `assert_eq` drops its operands, so a function with no `Free` in its row (one generic over a region), or one that uses the values after the check, writes `assert_eq_ref(&got, &want)`. `expect_panic` is for code that must panic. The property a `main` hands to `weir explore` stays a `Panic.panic("…")`: its message is what the search reports.
 `expect_panic` installs a `raise` panic handler. A function that an unwinding panic would break, by a linear value held across an index or a `tail` clause that panics, publishes `Panic {panic: terminal}` in its interface, and a test of its panic is `R-Bound`. `with Panic {panic: raise}` promises the opposite, as `Buf::split_off_checked` does, and the body is held to it. A `pub` function that writes `unsafe`, or reaches a private function or a handler of its file that does, publishes `terminal` until it promises `raise`: the checker cannot see storage freed before the panic and written after it, so its author looks for that first. The callback has `Panic` alone in its row: an `assert_ok`, `assert_err` or `assert_none` inside it gets its `Free` from an arena of its own (`let a = arena(); with a { … }`).
 
 ```weir
@@ -1797,6 +1799,36 @@ fn main() -> Int with Alloc, Reactor, Sys, Threads {
 
 //> outcome: value 10
 //> trace: all added
+```
+
+A loop that only computes needs no executor: the loops of `std::parallel` cut the work, wait for it and keep its order, where a hand-made one forks a task an item or counts through an `Atomic`. The function has `Parallel` in its row, and its caller chooses the threads, `with Threaded(atomic(8));` or `with Sequential;`:
+
+```weir
+use std::buf::{Buf};
+use std::parallel::{Parallel, Threaded, map};
+
+// How many steps `n` takes to reach 1 under the Collatz rule.
+fn steps(n: usize) -> usize with Panic {
+    let k = 0;
+    while n > 1 {
+        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 };
+        k += 1
+    };
+    k
+}
+
+// The steps of each number below `n`.
+fn all_steps(n: usize) -> Buf<usize> with Alloc portable, Panic, Parallel {
+    map(n, |i| steps(i))
+}
+
+fn main() -> usize with Alloc, Panic, Threads {
+    with Threaded(atomic(4));
+    all_steps(28)[27]
+}
+
+//> outcome: value 111
+//> trace:
 ```
 
 ## 28. A doc example is a whole program, written where a run says more than the sentence

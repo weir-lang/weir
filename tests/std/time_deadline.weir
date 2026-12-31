@@ -1,0 +1,47 @@
+// `Instant::after` and `Instant::left`: one deadline over several waits, under a clock that moves by
+// what is slept. What is left is positive until the clock is there and nothing from then on, a
+// deadline in the past or of a negative span included; one past the clock's range never comes.
+use std::sim::{SimClock};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+use std::time::{Clock, Duration, Instant, sleep};
+
+// Tries that take longer each time, until `within` has passed: how many, and how long it took.
+fn tries(within: Duration) -> (Int, Duration) with Clock {
+    let start = Instant::now();
+    let end = Instant::after(within);
+    let (n, wait) = (0, Duration::MILLISECOND);
+    while let Some(left) = end.left() {
+        sleep(if wait < left { wait } else { left });
+        wait = wait.saturating_mul(2);
+        n +%= 1
+    };
+    (n, start.elapsed())
+}
+
+fn main() with Free, Panic, Stdout {
+    with SimClock(5);
+    for ms in [0, 1, 3, 10] {
+        let (n, took) = tries(Duration::from_millis(ms));
+        println(f"{ms} ms: {n} tries, {took}")
+    };
+    assert_eq(tries(Duration::from_nanos(-1)).0, 0);
+    let end = Instant::after(Duration::from_nanos(2));
+    assert_eq(end.left(), Some(Duration::from_nanos(2)));
+    sleep(Duration::NANOSECOND);
+    assert_eq(end.left(), Some(Duration::NANOSECOND));
+    sleep(Duration::NANOSECOND);
+    assert_eq(end.left(), None);
+    sleep(Duration::HOUR);
+    assert_eq(end.left(), None);
+    let never = Instant::after(Duration::MAX);
+    sleep(Duration::HOUR);
+    assert(never.left() > Some(Duration::from_hours(2000000)), "it is far")
+}
+
+//> 0 ms: 0 tries, 0s
+//> 1 ms: 1 tries, 1ms
+//> 3 ms: 2 tries, 3ms
+//> 10 ms: 4 tries, 10ms
+//> outcome: value ()
+//> trace:

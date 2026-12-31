@@ -1,0 +1,134 @@
+// Items that own memory where a consumer would drop them: the spellings `std::iter` gives in
+// place of `find`, `nth`, `last`, `min` and `count`, against a loop over the same words, for
+// every word list of up to four; `Peekable::peek` and `next_if` over them, against the runs a
+// loop counts; and `cmp::minmax`. What an early end leaves is destroyed once: a leak or a second
+// drop ends the run, and `main` traces one of each kind.
+use std::buf::{Buf};
+use std::cmp::{Eq, Ord, minmax};
+use std::string::{String};
+use std::test::{assert, assert_eq};
+
+fn word(n: usize) -> String with Alloc {
+    String::from_fmt(f"word {n}")
+}
+
+// The numbers `code` spells in base 3, up to four of them.
+fn numbers(len: usize, code: usize) -> Buf<usize> with Alloc {
+    let c = code;
+    let out: Buf<usize> = Buf::new();
+    for _ in 0..len {
+        out.push(c % 3);
+        c /= 3
+    };
+    out
+}
+
+fn words(ns: &Buf<usize>) -> Buf<String> with Alloc {
+    ns.iter().map(|n| word(*n)).collect()
+}
+
+fn each(f: fn(&Buf<usize>) with Alloc, Panic) with Alloc, Panic {
+    let many = 1;
+    for len in 0usize..4 {
+        for code in 0..many { f(&numbers(len, code)) };
+        many *= 3
+    }
+}
+
+fn same(got: Option<String>, want: Option<usize>) with Alloc, Panic {
+    assert_eq(got, want.map(|n| word(n)))
+}
+
+#[test]
+fn one_of_them() with Alloc, Panic {
+    each(|ns| {
+        let one = word(1);
+        same(
+            words(ns).into_iter().filter(|s| *s == one).next(),
+            ns.iter().copied().find(|n| *n == 1),
+        );
+        for k in 0usize..4 { same(words(ns).into_iter().skip(k).next(), ns.iter().copied().nth(k)) }
+    })
+}
+
+#[test]
+fn over_all_of_them() with Alloc, Panic {
+    each(|ns| {
+        let least = words(ns).into_iter().reduce(|m, s| if s < *m { *m = s });
+        same(least, ns.iter().copied().min());
+        same(words(ns).into_iter().reduce(|m, s| { *m = s }), ns.iter().copied().last());
+        assert_eq(words(ns).into_iter().map(|s| destroy s).count(), ns.len())
+    })
+}
+
+#[test]
+fn peeked_at() with Alloc, Panic {
+    each(|ns| {
+        let runs = 0;
+        for i in 0..ns.len() { if i == 0 || ns[i] != ns[i - 1] { runs += 1 } };
+        for stop in 1usize..4 {
+            let it = words(ns).into_iter().peekable();
+            let met = 0usize;
+            while let Some(s) = it.next() {
+                met += 1;
+                // Left with an item looked at and not taken.
+                if met == stop && it.peek().is_some() { break };
+                while it.next_if(|t| *t == s).is_some() {}
+            };
+            if stop == 3 && ns.len() < 3 { assert_eq(met, runs) };
+            let all = words(ns).into_iter().peekable();
+            let looked = all.peek().is_some() && all.peek().is_some();
+            assert_eq(looked, ns.len() != 0);
+            assert_eq(all.collect(), words(ns))
+        }
+    })
+}
+
+struct Tok {
+    n: Int,
+    own: Box<Int>,
+} drop {
+    event(match self.n {
+        1 => "d1",
+        2 => "d2",
+        3 => "d3",
+        _ => "d?",
+    })
+}
+
+impl Eq for Tok {
+    fn eq(&self, o: &Tok) -> Bool {
+        *self.own == *o.own
+    }
+}
+
+impl Ord for Tok {
+    fn cmp(&self, o: &Tok) -> Order {
+        (*self.own).cmp(&*o.own)
+    }
+}
+
+fn tok(n: Int, at: Int) -> Tok with Alloc {
+    Tok { n, own: Box::new(at) }
+}
+
+fn main() with Alloc, Panic {
+    let (lo, hi) = minmax(tok(1, 9), tok(2, 4));
+    assert(lo.n == 2 && hi.n == 1, "in order");
+    let (first, second) = minmax(tok(1, 7), tok(3, 7));
+    assert(first.n == 1 && second.n == 3, "equal ones as they came");
+    destroy second;
+    destroy first;
+    destroy hi;
+    destroy lo;
+    event("peek");
+    let it = [1, 2, 3].iter().map(|n| tok(*n, *n)).peekable();
+    let one = it.next();
+    assert(it.peek().is_some() && it.peek().is_some(), "the second");
+    destroy it;
+    event("left");
+    destroy one;
+}
+
+//> outcome: value ()
+//> trace: d3, d1, d1, d2, peek, d2, left, d1

@@ -163,10 +163,9 @@ enum Branches {
 /// (`WEIR_RT=--coins`), on the simulated device, so that it finds nothing an earlier run left;
 /// `None` when a limit ended it.
 fn ran(exe: &Path, which: &str, coins: &str, par: Branches) -> Option<Ran> {
-    // The host may be out of threads for a moment.
-    let starts = |r: &Option<Ran>| {
-        !(r.as_ref()).is_some_and(|r| r.said.contains("halt \"thread start failed\""))
-    };
+    // The host may be out of threads for a moment, which the report says.
+    let starts =
+        |r: &Option<Ran>| !(r.as_ref()).is_some_and(|r| r.said.contains("\nthreads refused: "));
     for _ in 0..5 {
         let r = ran_once(exe, which, coins, par);
         if starts(&r) {

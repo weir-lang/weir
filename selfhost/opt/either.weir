@@ -5,7 +5,7 @@ use std::buf::{Buf};
 use std::cmp::{Ordinal};
 use native::mir::{Bin, Cast, Inst, Reg, Rep, Slot, Val, bytes, written};
 use opt::blocks::{Blocks};
-use opt::body::{Body, is_pure, is_scalar};
+use opt::body::{Body, each_operand, is_pure, is_scalar};
 use opt::keep::{is_quiet};
 
 // How many instructions the two ways of a loop may have together, and variables they may set.
@@ -77,8 +77,13 @@ impl Either {
                 }
             };
             if !some { continue };
-            // What the choice is by is asked right before it is made, after what both ways compute.
-            let asks = found.is_some() && 0 < end && a.code[end - 1] is Inst::Test(_, _, _, _, _);
+            // What the choice is by is asked right before it is made, after what both ways compute,
+            // unless they read it.
+            let asks = if let Some((x, y, _)) = found && 0 < end {
+                self.is_late(a, end, x, y)
+            } else {
+                false
+            };
             for k in self.blocks.start(b)..end {
                 to.follow(&a.places, &mut row, k);
                 if asks && k + 1 == end { continue };
@@ -177,6 +182,24 @@ impl Either {
         let chosen = self.sets.iter().filter(|s| !is_same(a, s.yes, s.no)).count();
         if CHOSEN < chosen { return None };
         Some(ways)
+    }
+
+    // Whether the instruction before the branch at `end` makes what it goes by, a comparison, and
+    // neither way, `x` and `y`, reads that.
+    fn is_late(&self, a: &Body, end: usize, x: Option<usize>, y: Option<usize>) -> Bool with Panic {
+        let (Inst::Test(d, _, _, _, _), Branch(c, _, _)) = (a.code[end - 1], a.code[end]) else {
+            return false
+        };
+        if c != Val::Reg(d) { return false };
+        let read = false;
+        for w in [x, y] {
+            let w = w ?? continue;
+            for i in &a.code[self.blocks.start(w)..self.blocks.end(w)] {
+                if i is Store(_, _, _, _) { continue };
+                each_operand(i, &a.args, |v| if v == c { read = true })
+            }
+        };
+        !read
     }
 
     // Where `b`, that one jump alone leads to, goes, if that is one place.

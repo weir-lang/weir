@@ -5932,7 +5932,7 @@ trace:
 
 `echo` is written `with Stdin` and never names the simulation: drop the `with SimStdin` and put `Stdin` in `main`'s row, and `printf 'a\nb\n' | weir run echo.weir` echoes the two lines and ends `outcome: value 2`.
 
-The root buffers standard input, so a line costs no system call (natively one `read` fills 64 KiB). A socket has no such buffer, and a `recv` answers whatever bytes have arrived, half a line or three. `std::io`'s `LineReader` is that buffer for any source: `let r = LineReader::new();`, then `r.read_line(&mut line, |b| conn.recv(b))` means what `read_line` means above, the closure reading the source whenever the reader's 4096 bytes run out. A whole file is simpler still: `read_all` it and loop over `std::bytes`'s `lines`.
+The root buffers standard input, so a line costs no system call (natively one `read` fills 64 KiB). A socket has no such buffer, and a `recv` answers whatever bytes have arrived, half a line or three. `std::io`'s `ReadBuffer` is that buffer for any source: `let r = ReadBuffer::new();`, then `r.next_line(|b| conn.recv(b))?` answers the next line as a view, `None` at the end, the closure reading the source whenever the 4096 bytes held run out. A line longer than the buffer is `Err(TooLong)`, so a peer that never sends a `\n` costs no memory; `r.read_line(&mut line, max, |b| conn.recv(b))` appends one of up to `max` bytes, and `r.read_exact(&mut body, |b| conn.recv(b))` reads the bytes that follow the lines. A whole file is simpler still: `read_all` it and loop over `std::bytes`'s `lines`.
 
 
 ## 25. Searching for bugs
