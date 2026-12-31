@@ -185,14 +185,16 @@ pub trait Iterator {
     }
 
     /// The items of each iterator `f` makes of an item, in order, lazily (Rust's `flat_map`): an
-    /// inner iterator is pulled until it ends, then dropped, before the next item is pulled.
+    /// inner iterator is pulled until it ends, then dropped, before the next item is pulled. After
+    /// this iterator's first `None` it is not pulled again.
     fn flat_map<U: Iterator, F: Fn(Self::Item) -> U>(self, f: F) -> FlatMap<Self, F, U> {
-        FlatMap { inner: self, f, cur: None }
+        FlatMap { inner: self, f, cur: None, done: false }
     }
 
-    /// The items of each item, itself an iterator, in order, lazily (Rust's `flatten`).
+    /// The items of each item, itself an iterator, in order, lazily (Rust's `flatten`), as
+    /// [`Iterator::flat_map`] pulls them.
     fn flatten(self) -> Flatten<Self, Self::Item> {
-        Flatten { inner: self, cur: None }
+        Flatten { inner: self, cur: None, done: false }
     }
 
     /// An iterator whose next item can be looked at without taking it (`peek`), or taken only
@@ -1144,11 +1146,13 @@ impl<I: DoubleEndedIterator, F: Fn(I::Item) -> Option<B>, B> DoubleEndedIterator
 }
 
 // `cur` is the inner iterator being drained; an ended one is dropped before the next is made.
+// `done` once the outer one has ended.
 /// The iterator `flat_map` returns: the items of each iterator the closure makes, in order.
 pub struct FlatMap<I, F, U> {
     inner: I,
     f: F,
     cur: Option<U>,
+    done: Bool,
 }
 
 impl<I: Iterator, F: Fn(I::Item) -> U, U: Iterator> Iterator for FlatMap<I, F, U> {
@@ -1160,7 +1164,11 @@ impl<I: Iterator, F: Fn(I::Item) -> U, U: Iterator> Iterator for FlatMap<I, F, U
                 if let Some(x) = c.next() { return Some(x) };
                 self.cur = None
             };
-            let y = self.inner.next()?;
+            if self.done { return None };
+            let Some(y) = self.inner.next() else {
+                self.done = true;
+                return None
+            };
             self.cur = Some((self.f)(y));
         }
     }
@@ -1170,6 +1178,7 @@ impl<I: Iterator, F: Fn(I::Item) -> U, U: Iterator> Iterator for FlatMap<I, F, U
 pub struct Flatten<I, U> {
     inner: I,
     cur: Option<U>,
+    done: Bool,
 }
 
 impl<I: Iterator<Item = U>, U: Iterator> Iterator for Flatten<I, U> {
@@ -1181,7 +1190,11 @@ impl<I: Iterator<Item = U>, U: Iterator> Iterator for Flatten<I, U> {
                 if let Some(x) = c.next() { return Some(x) };
                 self.cur = None
             };
-            let y = self.inner.next()?;
+            if self.done { return None };
+            let Some(y) = self.inner.next() else {
+                self.done = true;
+                return None
+            };
             self.cur = Some(y);
         }
     }
@@ -1430,10 +1443,10 @@ const FIRST_ROOM: usize = 1 << 20;
 // to write.
 /// The items in order in a new buffer in region `r`, as [`Iterator::collect`]'s, its storage
 /// taken once: the iterator knows how many are left ([`ExactSizeIterator`]), where `collect`
-/// grows as they come, moving what it holds at each step. Those that know are the `iter()` of a
-/// slice, a `Buf`, a `Deque`, a `HashMap`, a `HashSet` or a range `a..b` of `Int`, `usize`, `u32`
-/// or `u64`, the collections' `into_iter()`, a slice's `chunks`, `chunks_exact` and `windows`, and
-/// what `map`, `copied`, `cloned`, `inspect`, `enumerate`, `zip`, `take`, `skip`, `chain` and `rev`
+/// grows as they come, moving what it holds at each step. Among those that know are the `iter()` of
+/// a slice, a `Buf`, a `Deque`, a `HashMap`, a `HashSet` or a range `a..b` of `Int`, `usize`, `u32`
+/// or `u64`, a map's `keys()` and `values()`, the collections' `into_iter()`, a slice's `chunks`,
+/// `chunks_exact` and `windows`, and what `map`, `copied`, `cloned`, `inspect`, `enumerate`, `zip`, `take`, `skip`, `chain` and `rev`
 /// make of one. An iterator that does not, a range `a..=b` or a `filter`, is refused (`R-Canon`:
 /// `ExactSizeIterator` is not its): use `collect`.
 ///
