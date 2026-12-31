@@ -2,9 +2,9 @@
 //! system's calls, by `std::process` and those it has no name for. Linux alone, as there.
 
 #[cfg(target_os = "linux")]
-pub(in super::super) use linux::{HostChild, HostPipe, wait};
+pub(in super::super) use linux::{HostChild, HostPipe, find_program, search_path, wait};
 #[cfg(not(target_os = "linux"))]
-pub(in super::super) use none::{HostChild, HostPipe, wait};
+pub(in super::super) use none::{HostChild, HostPipe, find_program, search_path, wait};
 
 #[cfg(target_os = "linux")]
 #[expect(
@@ -12,17 +12,22 @@ pub(in super::super) use none::{HostChild, HostPipe, wait};
     reason = "the playground's engine is not Linux: it starts no child"
 )]
 mod linux {
-    use std::ffi::{CString, c_int, c_long, c_short, c_ulong};
+    use std::ffi::{CString, OsStr, c_int, c_long, c_short, c_ulong};
     use std::fs::File;
     use std::io::{Error, ErrorKind, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::super::{ESRCH, RECORD, SIGKILL, Spec, Stream};
+    use crate::interp::child::EACCES;
     use crate::interp::desc::EIO;
+    use crate::interp::files::ENOENT;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -68,6 +73,56 @@ mod linux {
     const STATUS: usize = 6;
     const CLD_EXITED: c_int = 1;
     const CLD_DUMPED: c_int = 3;
+
+    const O_PATH: c_int = 0x20_0000;
+    const FACCESSAT2: c_long = 439;
+    /// `AT_EACCESS`.
+    const AS_IT_RUNS: c_int = 0x200;
+
+    /// The directories that `path` names, each open for its names alone; an entry that is no
+    /// absolute path, or cannot be opened, is none.
+    pub(in super::super::super) fn search_path(path: &[u8]) -> Result<Arc<Vec<File>>, i64> {
+        let dirs = path.split(|&b| b == b':').filter(|p| p.starts_with(b"/"));
+        let open = |p| to_run(Path::new(OsStr::from_bytes(p))).ok();
+        let is_dir = |d: &File| d.metadata().is_ok_and(|m| m.is_dir());
+        Ok(Arc::new(dirs.filter_map(open).filter(is_dir).collect()))
+    }
+
+    /// The program `name` of the first of `dirs` that has one this process may run.
+    pub(in super::super::super) fn find_program(dirs: &[File], name: &[u8]) -> Result<File, i64> {
+        let mut found = ENOENT;
+        for d in dirs {
+            let dir = format!("/proc/self/fd/{}", d.as_raw_fd());
+            let Ok(f) = to_run(&Path::new(&dir).join(OsStr::from_bytes(name))) else {
+                continue;
+            };
+            let how = AS_IT_RUNS | EMPTY_PATH;
+            let runs = syscall(FACCESSAT2, f.as_raw_fd(), c"".as_ptr(), 1 as c_int, how) == 0;
+            if runs && f.metadata().is_ok_and(|m| m.is_file()) {
+                return Ok(f);
+            }
+            found = EACCES;
+        }
+        Err(found)
+    }
+
+    fn to_run(path: &Path) -> std::io::Result<File> {
+        let mut how = std::fs::OpenOptions::new();
+        how.read(true).custom_flags(O_PATH).open(path)
+    }
+
+    /// Whether `prog` is a script, whose interpreter opens it by its number. One open to be run
+    /// alone is read through a descriptor of its own.
+    fn is_script(prog: &File) -> bool {
+        let starts = |f: &File| {
+            let mut head = [0; 2];
+            f.read_at(&mut head, 0).map(|n| n == 2 && head == *b"#!")
+        };
+        starts(prog)
+            .or_else(|_| starts(&File::open(format!("/proc/self/fd/{}", prog.as_raw_fd()))?))
+            // Whose interpreter may not read it either.
+            .unwrap_or(false)
+    }
 
     fn errno(e: &Error) -> i64 {
         i64::from(e.raw_os_error().unwrap_or(EIO as i32))
@@ -200,10 +255,7 @@ mod linux {
             // A copy whose descriptor the program may have, for a script's interpreter to open; what
             // is no script has it closed.
             let prog = prog.try_clone().map_err(|e| errno(&e))?;
-            let mut head = [0; 2];
-            let script = std::os::unix::fs::FileExt::read_at(&prog, &mut head, 0)
-                .is_ok_and(|n| n == 2)
-                && head == *b"#!";
+            let script = is_script(&prog);
             // What the program is given, as `execveat` takes it: the standard library's own start has
             // a shell run a file that the kernel refuses.
             let strings = |of: Vec<Vec<u8>>| -> Vec<CString> {
@@ -406,6 +458,7 @@ mod linux {
 mod none {
     use std::fs::File;
     use std::path::Path;
+    use std::sync::Arc;
 
     use super::super::Spec;
     use crate::interp::desc::ENOSYS;
@@ -418,6 +471,14 @@ mod none {
 
     pub(in super::super::super) fn wait(_: &[(i32, i64)], _: Option<i64>) -> Option<i64> {
         None
+    }
+
+    pub(in super::super::super) fn search_path(_: &[u8]) -> Result<Arc<Vec<File>>, i64> {
+        Err(ENOSYS)
+    }
+
+    pub(in super::super::super) fn find_program(_: &[File], _: &[u8]) -> Result<File, i64> {
+        Err(ENOSYS)
     }
 
     impl HostPipe {

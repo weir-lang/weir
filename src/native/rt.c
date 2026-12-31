@@ -5352,7 +5352,7 @@ static int64_t pending_fd(const WeirPending *p) {
 // halves, up to its backlog, and `accept` pops the oldest. A file or directory descriptor names a
 // node of the simulated file tree below. An op's access happens at its completion: its reap, or
 // its `sys_run`.
-enum { DESC_CLOSED, DESC_LISTENER, DESC_CONN, DESC_FILE, DESC_DIR, DESC_CHILD, DESC_PIPE };
+enum { DESC_CLOSED, DESC_LISTENER, DESC_CONN, DESC_FILE, DESC_DIR, DESC_CHILD, DESC_PIPE, DESC_SEARCH };
 
 // A byte buffer: a connection's inbox (drained from the front) or a file's bytes.
 typedef struct WeirBytes {
@@ -5492,6 +5492,7 @@ static WeirDevOp dev_op_of(const WeirPending *p) {
     case WEIR_DEV_GET_OPTION:
     case WEIR_DEV_CHILD_PIPE:
     case WEIR_DEV_KILL:
+    case WEIR_DEV_FIND_PROGRAM:
         op.fd = pending_fd(p);
         break;
     case WEIR_DEV_SPAWN:
@@ -6990,6 +6991,24 @@ static int sim_strings(const uint8_t *b, size_t len, size_t *at, uint32_t n, Wei
 }
 
 // SPAWN of the record `b` (rt_dev.h): 0 and the child descriptor in `*v`, or its errno.
+// FIND_PROGRAM: `name` in the simulated system's own directory of programs, `bin` at the tree's root.
+static int sim_find_program(int64_t fd, const uint8_t *name, size_t n, int64_t *v) {
+    if (desc_of(fd)->kind != DESC_SEARCH || n == 0 || memchr(name, '/', n) || memchr(name, 0, n) ||
+        (name[0] == '.' && (n == 1 || (n == 2 && name[1] == '.'))))
+        return EINVAL;
+    WeirBytes path = {0};
+    bytes_append(&path, (const uint8_t *)"bin/", 4);
+    bytes_append(&path, name, n);
+    int64_t node;
+    int err = sim_walk(fs_root(), path.p, path.len, &node);
+    bytes_free(&path);
+    if (err) return err;
+    if (fs_nodes[node].kind != SIM_FILE || !(fs_nodes[node].mode & 0111)) return EACCES;
+    fs_nodes[node].opens++;
+    *v = desc_file(node, 0);
+    return 0;
+}
+
 static int sim_spawn(int64_t prog, int64_t cwd, const uint8_t *b, size_t len, int64_t *v) {
     static const char magic[] = "#!sim\n";
     if (len < WEIR_DEV_SPEC_HEAD || (b[0] & ~WEIR_DEV_SPAWN_GROUP) || b[1] > WEIR_DEV_STREAM_BYTES ||
@@ -7460,6 +7479,12 @@ static WeirCompletion device_complete(const WeirPending *p) {
     case WEIR_DEV_SPAWN: {
         // The directory, its second descriptor, came where a first buffer does.
         int err = sim_spawn(pending_fd(p), *(const int64_t *)p->b, (const uint8_t *)p->b2, (size_t)p->len2, &v);
+        return res_of(err, v);
+    }
+    case WEIR_DEV_SEARCH_PATH:
+        return res_ok(desc_new(DESC_SEARCH));
+    case WEIR_DEV_FIND_PROGRAM: {
+        int err = sim_find_program(pending_fd(p), (const uint8_t *)p->b, (size_t)p->len, &v);
         return res_of(err, v);
     }
     case WEIR_DEV_CHILD_PIPE: {

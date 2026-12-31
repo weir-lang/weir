@@ -100,6 +100,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::HostDir(d) => d.sync(),
             Desc::Listener(_) | Desc::Conn(_) => Err(EINVAL),
             Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => Err(EINVAL),
+            Desc::Search(_) => Err(EINVAL),
             Desc::Closed => return ill("a sync of a closed descriptor"),
         };
         if res.is_ok()

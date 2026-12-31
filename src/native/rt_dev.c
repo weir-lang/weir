@@ -2166,6 +2166,8 @@ struct ChildLeft {
 
 /* The cell of a pipe's end. */
 static Child g_child_end;
+/* The cell of a descriptor that finds programs. */
+static Child g_search_path;
 
 enum { CHILD_CHUNK = 4096, CHILD_CHUNKS = 1 << 16 };
 static Child **g_child_of[CHILD_CHUNKS];
@@ -2182,11 +2184,17 @@ static int g_child_any;
 /* 1 in a confined program, whose filter refuses it a process. */
 static int g_child_refused;
 
-static Child *child_at(int fd) {
+/* What the cell of `fd` holds. */
+static Child *cell_at(int fd) {
   if (!__atomic_load_n(&g_child_any, __ATOMIC_ACQUIRE) || fd < 0) return NULL;
   uint32_t c = (uint32_t)fd / CHILD_CHUNK;
   Child **p = c < CHILD_CHUNKS ? __atomic_load_n(&g_child_of[c], __ATOMIC_ACQUIRE) : NULL;
   return p ? __atomic_load_n(&p[(uint32_t)fd % CHILD_CHUNK], __ATOMIC_ACQUIRE) : NULL;
+}
+
+static Child *child_at(int fd) {
+  Child *c = cell_at(fd);
+  return c == &g_search_path ? NULL : c;
 }
 
 int weir_dev_child(int fd) {
@@ -2422,6 +2430,21 @@ static void child_heed(void) {
   }
 }
 
+/* Whether program `fd` is a script, whose interpreter opens it by its number. One open to be run alone
+ * is read through a descriptor of its own; where that may not be it is none, as no interpreter could. */
+static int child_script(int fd) {
+  char head[2], path[32];
+  ssize_t n = pread(fd, head, 2, 0);
+  if (n < 0 && errno == EBADF) {
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0) return errno != EACCES;
+    n = pread(f, head, 2, 0);
+    close(f);
+  }
+  return n == 2 && head[0] == '#' && head[1] == '!';
+}
+
 static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
   ChildSpec spec;
   if (g_child_refused) return EPERM;
@@ -2438,8 +2461,7 @@ static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
   *c = (Child){.fd = -1, .pidfd = -1, .pipe = {-1, -1, -1}, .group = b[0] & WEIR_DEV_SPAWN_GROUP, .turn = 1};
   pthread_mutex_init(&c->lock, NULL);
   ChildStart s = {.spec = &spec, .prog = prog, .cwd = cwd, .streams = {-1, -1, -1}, .group = c->group};
-  char head[2];
-  s.script = pread(prog, head, 2, 0) == 2 && head[0] == '#' && head[1] == '!';
+  s.script = child_script(prog);
   c->fd = epoll_create1(EPOLL_CLOEXEC);
   if (c->fd < 0) err = errno;
   for (int i = 0; !err && i < 3; i++) {
@@ -2596,6 +2618,68 @@ static int child_pipe(int fd, int64_t stream, int64_t *val) {
   return 0;
 }
 
+/* The directories PATH named, each open for its names alone, once one asked for them; under
+ * `g_child_lock` until then. */
+static int *g_search;
+static size_t g_nsearch;
+static int g_searched;
+
+/* SEARCH_PATH. An entry that is no absolute path is none: it would be another directory wherever the
+ * program stands. One that cannot be opened is none either. */
+static int search_path(int64_t *val) {
+  if (g_child_refused) return EPERM;
+  pthread_mutex_lock(&g_child_lock);
+  const char *all = getenv("PATH");
+  for (const char *p = g_searched ? NULL : all; p;) {
+    const char *end = strchrnul(p, ':');
+    char path[PATH_MAX];
+    if (*p == '/' && (size_t)(end - p) < sizeof path) {
+      memcpy(path, p, (size_t)(end - p));
+      path[end - p] = 0;
+      int fd = open(path, O_PATH | O_DIRECTORY | O_CLOEXEC);
+      if (fd >= 0) {
+        g_search = xrealloc(g_search, (g_nsearch + 1) * sizeof *g_search);
+        g_search[g_nsearch++] = fd;
+      }
+    }
+    p = *end ? end + 1 : NULL;
+  }
+  g_searched = 1;
+  /* A descriptor that can do nothing: no read or write of it waits, and no name is beneath it. */
+  int fd = open("/dev/null", O_PATH | O_CLOEXEC), err = fd < 0 ? errno : 0;
+  if (!err) child_set(fd, &g_search_path);
+  pthread_mutex_unlock(&g_child_lock);
+  *val = fd;
+  return err;
+}
+
+/* FIND_PROGRAM: `name` in the first of those directories that has a file of that name this process may
+ * run, by whatever links the system follows. The descriptor (O_PATH) reads nothing. */
+static int find_program(int fd, const char *name, size_t n, int64_t *val) {
+  char s[NAME_MAX + 1];
+  if (g_child_refused) return EPERM;
+  if (cell_at(fd) != &g_search_path || n == 0 || memchr(name, '/', n) || memchr(name, 0, n) ||
+      (name[0] == '.' && (n == 1 || (n == 2 && name[1] == '.'))))
+    return EINVAL;
+  if (n > NAME_MAX) return ENOENT;
+  memcpy(s, name, n);
+  s[n] = 0;
+  int err = ENOENT;
+  for (size_t i = 0; i < g_nsearch; i++) {
+    int f = openat(g_search[i], s, O_PATH | O_CLOEXEC);
+    struct stat st;
+    if (f < 0) continue;
+    if (fstat(f, &st) == 0 && S_ISREG(st.st_mode) &&
+        syscall(__NR_faccessat2, f, "", X_OK, AT_EACCESS | AT_EMPTY_PATH) == 0) {
+      *val = f;
+      return 0;
+    }
+    close(f);
+    err = EACCES;
+  }
+  return err;
+}
+
 static int child_kill(int fd, int64_t sig) {
   Child *c = child_at(fd);
   if (!c || c == &g_child_end || sig < 1 || sig > 64) return EINVAL;
@@ -2607,12 +2691,12 @@ static int child_kill(int fd, int64_t sig) {
 
 /* Before the close of `fd`: a child is ended, and `fd` no longer one. */
 static void child_close(int fd) {
-  Child *c = child_at(fd);
+  Child *c = cell_at(fd);
   if (!c) return;
   int err = 0;
   pthread_mutex_lock(&g_child_lock);
   child_set(fd, NULL);
-  if (c != &g_child_end) {
+  if (c != &g_child_end && c != &g_search_path) {
     /* Killed while a halt still finds it. */
     err = child_signal(c, SIGKILL);
     *c->at = c->next;
@@ -2620,7 +2704,7 @@ static void child_close(int fd) {
   }
   child_sweep();
   pthread_mutex_unlock(&g_child_lock);
-  if (c == &g_child_end) return;
+  if (c == &g_child_end || c == &g_search_path) return;
   child_reap(c, err);
   child_free(c);
 }
@@ -2665,6 +2749,14 @@ static int child_kill(int fd, int64_t sig) {
   return EINVAL;
 }
 static void child_close(int fd) { (void)fd; }
+static int search_path(int64_t *val) {
+  (void)val;
+  return ENOSYS;
+}
+static int find_program(int fd, const char *name, size_t n, int64_t *val) {
+  (void)fd, (void)name, (void)n, (void)val;
+  return ENOSYS;
+}
 void weir_dev_children_end(void) {}
 #endif
 
@@ -3069,6 +3161,12 @@ int weir_dev_fs_run(const WeirDevOp *op, int64_t *val) {
     break;
   case WEIR_DEV_KILL:
     err = child_kill(fd, op->x);
+    break;
+  case WEIR_DEV_SEARCH_PATH:
+    err = search_path(val);
+    break;
+  case WEIR_DEV_FIND_PROGRAM:
+    err = find_program(fd, (const char *)op->buf, (size_t)op->len, val);
     break;
   case WEIR_DEV_LIST:
     err = fs_list(fd, (uint8_t *)op->buf, op->len, (uint64_t)op->x, val);

@@ -1225,6 +1225,10 @@ static int child_drain(int way, int64_t c, char out[2][64], size_t got[2]) {
 }
 
 static void child_checks(int way) {
+  /* The directories of the search path stay open for the run. */
+  WeirDevOp first = op_of(WEIR_DEV_SEARCH_PATH);
+  int64_t opened;
+  if (weir_dev_run(&first, &opened) == 1) dev_close_fd(opened);
   const char *w = way_name[way];
   int64_t c = 0, v = 0;
   char out[2][64] = {"", ""};
@@ -1327,6 +1331,47 @@ static void child_checks(int way) {
   start = weir_dev_now();
   dev_close_fd(c);
   CHECK(weir_dev_now() - start < INT64_C(5000000000), "%s: its close waited for it", w);
+
+  /* What finds programs does nothing else, and what it finds is run and not read. */
+  WeirDevOp o = op_of(WEIR_DEV_SEARCH_PATH);
+  int64_t search = -1, found = -1;
+  CHECK(run_way(way, &o, &search), "%s: the search path: errno %ld", w, (long)search);
+  o = op_of(WEIR_DEV_FIND_PROGRAM);
+  o.fd = search;
+  const char *const names[] = {"sh", "../sh", "", "..", "no-such-program"};
+  const int64_t says[] = {0, EINVAL, EINVAL, EINVAL, ENOENT};
+  for (int i = 4; i >= 0; i--) {
+    o.buf = (void *)names[i];
+    o.len = strlen(names[i]);
+    int ok = run_way(way, &o, &v);
+    CHECK(ok ? says[i] == 0 : v == says[i], "%s: find \"%s\": %ld", w, names[i], (long)v);
+    if (ok) found = v;
+  }
+  CHECK(spawn(way, (int)found, "122", (const char *const[]){"sh", "-c", "exit 6", NULL}, NULL, &c), "%s: the sh found: errno %ld", w, (long)c);
+  CHECK(child_drain(way, c, NULL, got) == 6, "%s: the sh found ran", w);
+  dev_close_fd(c);
+  for (int k = 0; k < 2; k++) {
+    int64_t fd = k ? found : search;
+    WeirDevOp r = op_of(WEIR_DEV_READ_AT);
+    r.fd = fd;
+    r.buf = much;
+    r.len = 8;
+    CHECK(!run_way(way, &r, &v), "%s: read of %d", w, k);
+    r.op = WEIR_DEV_WRITE_AT;
+    CHECK(!run_way(way, &r, &v), "%s: write of %d", w, k);
+    r.op = WEIR_DEV_LIST;
+    r.x = 0;
+    CHECK(!run_way(way, &r, &v), "%s: list of %d", w, k);
+    r = op_of(WEIR_DEV_OPENAT);
+    r.fd = fd;
+    r.buf = (void *)"sh";
+    r.len = 2;
+    r.x = WEIR_DEV_O_READ;
+    CHECK(!run_way(way, &r, &v), "%s: open in %d", w, k);
+    r.op = WEIR_DEV_FIND_PROGRAM;
+    CHECK(k ? !run_way(way, &r, &v) && v == EINVAL : 1, "%s: find in a program: %ld", w, (long)v);
+    dev_close_fd(fd);
+  }
 
   /* A deadline, a signal, and no signal once it ended. */
   SH("122", "exec sleep 1000", NULL);

@@ -11037,6 +11037,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-env-exit-root** ✅ W-Root clause 4: in the simulated world the root's `Env` has no argument, no variable, no listed variable and no program name (`Err(2)`), a name holding `=` is `EINVAL`, and the root's `Exit.exit(3)` unwinds `main` through its guard before the run ends `exit 3`
 
+**A-env-search-path** ✅ W-Root clause 4: the environment opens nothing: in the simulated world the root's `Env` has no `PATH` (`Err(2)`), and `op_search_path` answers all the same, by the device's own search path (R-Path clause 11), which has no program there (`ENOENT`, 2)
+
 **A-exit-code-caught** ✅ W-Root clause 4: a handler of `Exit` catches an exit as any `raise` (its clause's value is the `with`'s), and `main` returning `ExitCode` ends the run `exit <code>`, the normal path to a status
 
 **A-fs-beneath-sim** ✅ R-Path clause 2: a path resolves beneath its directory operand: an absolute path and a `..` above it fail `EXDEV`, a `..` inside it resolves, a file as the directory operand is `ENOTDIR`, and an empty path, a NUL byte and a final `..` to remove answer `ENOENT`, `EINVAL`, `EINVAL`
@@ -11064,6 +11066,8 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **R-fs-path-without-dir** ❌ R-Path: `op_openat(&f, 1)` names a file by a path alone, with no directory operand to resolve it beneath; no device op takes a path without one
 
 **A-fs-preopen-sim** ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `ENOENT`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
+
+**A-fs-search-path-sim** ✅ R-Path clause 11: `op_find_program` finds in the search path, `bin` of the simulated tree, a program to run, by a link too; a file with no execute bit is `EACCES` (13), a name no directory has `ENOENT` (2), one that is no single component `EINVAL` (22), as is a directory descriptor in the search path's place. The program is not read by its descriptor (`EBADF`, 9), and the search path is no directory (`ENOTDIR`, 20)
 
 **R-fs-statat-path-short** ❌ R-Path: `op_statat(&d, &f, &mut rec)` gives the directory, the path and the buffer but leaves out `follow`; a path op written with fewer operands than it takes is R-Path whichever it left out (R-Path clause 1, whose list holds `op_statat`)
 

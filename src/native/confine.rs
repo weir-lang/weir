@@ -80,6 +80,8 @@ impl Authority {
             | DeviceOp::Spawn
             | DeviceOp::ChildPipe
             | DeviceOp::Kill
+            | DeviceOp::SearchPath
+            | DeviceOp::FindProgram
             | DeviceOp::Timeout
             | DeviceOp::ParkTimeout
             | DeviceOp::Now

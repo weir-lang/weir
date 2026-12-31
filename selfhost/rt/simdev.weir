@@ -295,6 +295,8 @@ enum Desc {
     // A child, and the end of its pipe of a stream that it handed out.
     Child(ProcId),
     Pipe(ProcId, usize),
+    // What finds the programs of directory `bin` at the tree's root.
+    Search,
     Closed,
 }
 
@@ -445,7 +447,7 @@ impl Sim {
                 let now = self.clock;
                 self.procs.at_mut(p).close_pipe(i, now)
             },
-            Dir(_) | Closed => (),
+            Dir(_) | Search | Closed => (),
         }
     }
 
@@ -675,6 +677,32 @@ impl Sim {
         };
         let p = Proc::new(file, spec, self.clock);
         self.add(Desc::Child(self.procs.push(p)), false)
+    }
+
+    pub fn search_path(&mut self) -> Handle with Alloc, Panic {
+        self.add(Desc::Search, false)
+    }
+
+    // The program `name` of search path `fd`, to run and nothing else.
+    pub fn find_program(&mut self, fd: Handle, name: &[u8]) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !(self.row(fd).desc is Desc::Search) { throw(EINVAL) };
+        let node = self.tree.program(name);
+        self.add(
+            Desc::File(OpenFile {
+                node,
+                read: false,
+                write: false,
+                append: false,
+                lock: 0,
+                dirty: false,
+                snapshot: Buf::new(),
+            }),
+            false,
+        )
     }
 
     // The pipe of child `fd`'s stream, as a descriptor of its own.

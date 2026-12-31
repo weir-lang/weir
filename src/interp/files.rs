@@ -781,6 +781,20 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
+    /// The program `name` of the simulated system's own directory, `bin` at the tree's root, opened.
+    pub(super) fn sim_program(&mut self, name: &[u8]) -> Result<usize, i64> {
+        let n = self.fs_walk(0, &[b"bin", name])?;
+        self.load_file(n, false)?;
+        let runs = self.permissions(n) & 0o111 != 0;
+        match &mut self.files[n] {
+            FsNode::File { opens, .. } if runs => {
+                *opens += 1;
+                Ok(n)
+            }
+            _ => Err(super::child::EACCES),
+        }
+    }
+
     /// The simulated directory `s.lead` reaches from `dir`, which a new entry may join: `ENOTDIR`
     /// when it is a file.
     fn parent(&mut self, dir: usize, s: &Split<'_>) -> Result<usize, i64> {
@@ -1366,6 +1380,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::Dir { .. } | Desc::HostDir(_) => Err(EISDIR),
             Desc::Listener(_) | Desc::Conn(_) => Err(ESPIPE),
             Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => Err(ESPIPE),
+            Desc::Search(_) => Err(ESPIPE),
             Desc::Closed => return ill("a size of a closed descriptor"),
         };
         Ok(n.map(bytes::usize_val))
@@ -1603,9 +1618,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::Dir { .. } | Desc::HostDir(_) => return Ok(Err(EISDIR)),
             Desc::Closed => return ill("a lock of a closed descriptor"),
             Desc::Listener(_) | Desc::Conn(_) => return Ok(Err(EINVAL)),
-            Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => {
-                return Ok(Err(EINVAL));
-            }
+            Desc::Child(..)
+            | Desc::Proc(_)
+            | Desc::HostChild(_)
+            | Desc::HostPipe(_)
+            | Desc::Search(_) => return Ok(Err(EINVAL)),
         };
         let refused = (self.fds.iter().enumerate()).any(|(i, d)| {
             i != f

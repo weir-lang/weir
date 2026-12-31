@@ -2,7 +2,7 @@
 //! children.txt, by both backends and under `weir run`.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,34 @@ fn programs() -> Scratch {
         std::fs::set_permissions(dir.join(name), PermissionsExt::from_mode(mode))
             .expect("its mode");
     }
+    // Two directories of `PATH`'s, and what a link of the second leads to.
+    let (first, second) = (dir.join("first"), dir.join("second"));
+    std::fs::create_dir(&first).expect("a directory");
+    std::fs::create_dir(&second).expect("a directory");
+    let put = |at: PathBuf, text: &[u8], mode: u32| {
+        std::fs::write(&at, text).expect("write a program");
+        std::fs::set_permissions(at, PermissionsExt::from_mode(mode)).expect("its mode");
+    };
+    let shell = std::fs::read("/bin/sh").expect("a shell");
+    put(first.join("tool"), b"", 0o644);
+    put(first.join("plain"), b"", 0o644);
+    put(first.join("only"), &shell, 0o111);
+    put(
+        second.join("tool"),
+        b"#!/bin/sh\necho found\nexit 6\n",
+        0o755,
+    );
+    put(second.join("only"), b"#!/bin/sh\nexit 7\n", 0o755);
+    std::os::unix::fs::symlink("../second/tool", second.join("linked")).expect("a link");
     dir
+}
+
+/// The `PATH` that children.weir is started with in `dir`: entries that are left out, the two
+/// directories, and where the shell finds its own tools. `junk` is in the working directory alone.
+fn search_path(dir: &Scratch) -> String {
+    let dir = dir.join(".").canonicalize().expect("its path");
+    let dir = dir.display();
+    format!(":.:first/..:{dir}/data:{dir}/missing:{dir}/first:{dir}/second:/usr/bin:/bin")
 }
 
 /// What the program that `run` starts printed in `programs`: `n` children in a row, `bytes` to each
@@ -45,7 +72,12 @@ fn printed(run: &Command, n: &str, bytes: &str) -> String {
         .args([n, bytes])
         .envs(run.get_envs().filter_map(|(k, v)| Some((k, v?))))
         // What children.weir's `variables` asks for.
-        .envs([("HOME", "/h"), ("USER", "u"), ("LANG", "C")])
+        .envs([
+            ("HOME", "/h"),
+            ("USER", "u"),
+            ("LANG", "C"),
+            ("PATH", &search_path(&dir)),
+        ])
         .current_dir(dir.join("."))
         .output_within(RUN_LIMIT)
         .expect("run");

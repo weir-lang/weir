@@ -1,25 +1,45 @@
 //! Other programs: [`Command`] says what a program is given, [`Command::output`] runs it to its end
 //! and keeps what it wrote, [`Command::spawn`] starts it and hands back the [`Child`] to talk to.
 //!
-//! The program is a file opened beneath a [`Dir`], as every file is ([`find_program`] looks one up in
-//! a search path the caller chose), and what is opened is what runs. There is no shell, so no
-//! argument is ever read as syntax. A child has what its `Command` says and nothing else: no open
-//! file of this program's, no signal it ignores, and no variable that was not asked for, which is
-//! where this parts from Rust's `std::process::Command`, whose child has the whole environment until
-//! told otherwise.
+//! What git says of the working directory:
+//!
+//! ```weir no_run
+//! use std::command::{Blocking, Command, search_path};
+//! use std::fs;
+//! use std::fs::{cwd};
+//! use std::string::{print};
+//!
+//! fn main() with Alloc, Env, Panic, Stdout, Sys {
+//!     with fs::Blocking;
+//!     with Blocking;
+//!     let git = search_path().expect("a search path").find(b"git").expect("git on PATH");
+//!     let c = Command::new(b"git").args(&[b"status", b"--short"]).inherit_vars(&[]);
+//!     let ran = c.output(&git, &cwd().expect("a directory"), 1 << 20, None).expect("git runs");
+//!     print(&ran.stdout)
+//! }
+//! ```
+//!
+//! There is no shell, so no argument is ever read as syntax. A child has what its `Command` says and
+//! nothing else: no open file of this program's, no signal it ignores, and no variable that was not
+//! asked for, which is where this parts from Rust's `std::process::Command`, whose child has the
+//! whole environment until told otherwise.
 //!
 //! A child belongs to its handle: dropping a [`Child`], by a `?` past it or by a cancel of its task
 //! too, kills the program and waits for its end, so none is left running and none is a zombie. Rust's
 //! leaves it running.
 //!
-//! # Reaching the programs
+//! # Which programs
 //!
-//! A program reaches the directories it is handed and no others, `PATH` or not: one that is to run
-//! `git` is started with the directory `git` is in, `weir run --dir /usr/bin tool.weir`, or
-//! `WEIR_RT="--dir /usr/bin" ./tool` for a built one, and opens it by that name,
-//! `preopen(b"/usr/bin")?` ([`std::fs::preopen`]), for [`find_program`] or [`Dir::open`]. A program
-//! that a user names on the command line needs no such flag: [`std::fs::named`] opens it. Nothing
-//! else gets a program out of `/usr/bin`: a build cannot be given the flag for its user.
+//! `main` asks for the [`SearchPath`] once and hands it to the code that is to find programs: those
+//! of the directories that `PATH` named as the program started. It finds a [`Program`], which can be
+//! run and not read, and nothing on either lists a directory or opens a file of one. A program
+//! beneath a [`Dir`] the code has is [`Program::open`]'s, and one the command line names is
+//! [`std::fs::named`]'s and then that.
+//!
+//! **A child has all the rights of the user who runs this program**, whatever the row of the function
+//! that starts it says: it reads and writes any file the user may and uses the network. A row with
+//! [`Processes`] is as wide as that. And who can write to a directory on `PATH`, this program among
+//! them, can put a program there that this one then runs by its name.
 //!
 //! A script (`#!/bin/sh`) is run by its interpreter from the open file, so its `$0` is `/dev/fd/N`,
 //! not the path it was found at: one that looks for files beside itself by `$(dirname "$0")` does
@@ -31,25 +51,30 @@
 //! Every wait takes the instant it ends at, last: `None` waits as long as it takes. In a program
 //! with no executor of tasks [`std::time::BlockingClock`] has the clock those are of.
 //!
-//! A program's output, kept up to 64 bytes a stream, and how it ended:
+//! In the simulated world the search path is the directory `bin` at the root of its tree, and a
+//! program is a script the device plays ([`std::device::op_spawn`]):
 //!
 //! ```weir
-//! use std::command::{Command, Evented, Processes};
+//! use std::command::{Command, Evented, Processes, SearchPath, search_path};
 //! use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_openat, op_write_at, sys_run};
 //! use std::error::{ErrorKind};
 //! use std::fs::{Blocking, Dir, Fs, cwd};
 //! use std::string::{println};
 //!
-//! fn version(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc, Fs, Processes, Stdout {
-//!     let cc = dir.open(b"cc")?;
+//! fn version(path: &SearchPath, dir: &Dir) -> Result<Unit, ErrorKind> with
+//!     Alloc,
+//!     Fs,
+//!     Processes,
+//!     Stdout,
+//! {
+//!     let cc = path.find(b"cc")?;
 //!     let ran = Command::new(b"cc").arg(b"--version").output(&cc, dir, 64, None)?;
 //!     println(f"{ran.status}, {ran.stdout.len()} bytes");
 //!     Ok(())
 //! }
 //!
-//! // A program of the simulated tree is a script the device plays (`op_spawn`).
 //! fn make(dir: &Dir) with Sys {
-//!     if let Ok(f) = sys_run(op_openat(dir.fd(), b"cc", OPEN_WRITE | OPEN_CREATE, 0o755)) {
+//!     if let Ok(f) = sys_run(op_openat(dir.fd(), b"bin/cc", OPEN_WRITE | OPEN_CREATE, 0o755)) {
 //!         let _ = sys_run(op_write_at(&f, b"#!sim\nout cc 1.0\nexit 3\n", 0));
 //!         let _ = sys_run(op_close(f));
 //!     }
@@ -58,9 +83,10 @@
 //! fn main() with Alloc, Panic, Reactor, Stdout, Sys {
 //!     with Blocking;
 //!     let dir = cwd().expect("a directory");
+//!     dir.mkdir(b"bin").expect("a directory of programs");
 //!     make(&dir);
 //!     with Evented(slots());
-//!     version(&dir).expect("a program")
+//!     version(&search_path().expect("a search path"), &dir).expect("a program")
 //! }
 //!
 //! //> exit status 3, 7 bytes
@@ -72,11 +98,11 @@ use cmp::{DeriveEq, Eq};
 use debug::{Debug, DeriveDebug};
 use env::{vars};
 use error::{ErrorKind, InputOutputError, InvalidInput, NotFound, PermissionDenied, WriteZero, kinded, kinded_count};
-use fs::{Dir, Fs, Reader};
+use fs::{Dir, Fs};
 use result::{};
 use string::{Display, Fmt};
 use time::{Instant};
-use device::{NO_DEADLINE, SPAWN_GROUP, STREAM_BYTES, STREAM_INHERIT, STREAM_NULL, STREAM_PIPE, op_child_pipe, op_kill, op_recv, op_send, op_spawn, sys_run};
+use device::{NO_DEADLINE, SPAWN_GROUP, STREAM_BYTES, STREAM_INHERIT, STREAM_NULL, STREAM_PIPE, op_child_pipe, op_find_program, op_kill, op_recv, op_search_path, op_send, op_spawn, sys_run};
 use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
 
 /// The operations on processes a handler implements, each over raw descriptors and answering the
@@ -87,6 +113,8 @@ pub effect Processes default portable migrates cross {
     /// [`Command::spawn`]: runs `prog` in `dir` with what `spec` records, as
     /// [`std::device::op_spawn`] says.
     once fn spawn_errno(prog: &Fd, dir: &Fd, spec: &[u8]) -> Result<Fd, Int>;
+    /// [`SearchPath::find`]: the program `name` of the search path `path`, open to be run.
+    once fn find_program_errno(path: &Fd, name: &[u8]) -> Result<Fd, Int>;
     /// [`Child::take_stdin`] (0), [`Child::take_stdout`] (1), [`Child::take_stderr`] (2).
     once fn child_pipe_errno(child: &Fd, stream: Int) -> Result<Fd, Int>;
     /// [`Child::signal`].
@@ -300,14 +328,14 @@ impl Command {
     /// arguments and variables than the kernel hands over, `ExecutableFileBusy` for one that is open
     /// for writing, `WouldBlock` where the user has as many processes as it may, `Unsupported` on a
     /// system this starts none on.
-    pub fn spawn(&self, prog: &Reader, dir: &Dir) -> Result<Child, ErrorKind> with
+    pub fn spawn(&self, prog: &Program, dir: &Dir) -> Result<Child, ErrorKind> with
         Alloc portable,
         Processes,
     {
         self.start(prog, dir, [self.stdin ?? STREAM_INHERIT, self.stdout, self.stderr])
     }
 
-    fn start(&self, prog: &Reader, dir: &Dir, streams: [u8; 3]) -> Result<Child, ErrorKind> with
+    fn start(&self, prog: &Program, dir: &Dir, streams: [u8; 3]) -> Result<Child, ErrorKind> with
         Alloc portable,
         Processes,
     {
@@ -323,7 +351,7 @@ impl Command {
         spec.extend_from_slice(&self.args);
         spec.extend_from_slice(&self.vars);
         if streams[0] == STREAM_BYTES { spec.extend_from_slice(&self.input) };
-        let fd = kinded(spawn_errno(prog.fd(), dir.fd(), &spec))?;
+        let fd = kinded(spawn_errno(&prog.fd, dir.fd(), &spec))?;
         Ok(Child { fd, piped: streams[0] == STREAM_PIPE })
     }
 
@@ -332,7 +360,7 @@ impl Command {
     /// and what goes to an output is dropped.
     pub fn status(
         &self,
-        prog: &Reader,
+        prog: &Program,
         dir: &Dir,
         until: Option<Instant>,
     ) -> Result<ExitStatus, ErrorKind> with Alloc portable, Fs, Processes {
@@ -350,7 +378,7 @@ impl Command {
     /// answer is `TimedOut`, with nothing of what it wrote: for that, use [`Child::next`].
     pub fn output(
         &self,
-        prog: &Reader,
+        prog: &Program,
         dir: &Dir,
         limit: usize,
         until: Option<Instant>,
@@ -554,36 +582,86 @@ impl ChildPipe {
     }
 }
 
-/// The program `name` in the first of `dirs` that has it, to run: a file somebody may execute.
-/// `NotFound` when none has; else what the last one that has the name says: `PermissionDenied` for a
-/// file that is no program, or that this program may execute and not read, which it cannot start,
-/// and `LeavesDirectory` for a link that leads out of the directory, as Debian's
-/// `/usr/bin/cc` to `/etc/alternatives` does: name the program the link leads to.
-///
-/// `dirs` are the search path, in order, each a directory the caller opened: how a program gets one is
-/// in the [module](std::command)'s text. The working directory is searched only when it is one of them.
-/// A `name` with a `/` in it is a path, not a name to look up: `InvalidInput`.
-pub fn find_program(dirs: &[&Dir], name: &[u8]) -> Result<Reader, ErrorKind> with Fs {
-    if name.is_empty() || name.contains(&b'/') { return Err(InvalidInput) };
-    let found = NotFound;
-    for d in dirs {
-        let m = match d.metadata(name) {
-            Ok(m) => m,
-            Err(NotFound) => continue,
-            Err(e) => {
-                found = e;
-                continue
-            },
+/// A program to run: a file, open. What is opened is what runs, whatever becomes of its name. It is
+/// run and nothing else: nothing here reads it.
+pub struct Program {
+    fd: Fd,
+} drop with Fs portable {
+    let _ = close_errno(self.fd);
+}
+
+impl Program {
+    /// The program that `path` names beneath `dir`, as [`Dir::open`] opens a file, which must be one
+    /// this program may read; whether it may be executed is told as it starts.
+    pub fn open(dir: &Dir, path: &[u8]) -> Result<Program, ErrorKind> with Fs {
+        Ok(Program { fd: dir.open(path)?.into_fd() })
+    }
+}
+
+/// Where programs are looked up by name: the directories that `PATH` named as this program started
+/// ([`search_path`]), or some the caller has ([`SearchPath::of`]). It finds programs to run, and gives
+/// neither the directories nor any other file of them.
+pub struct SearchPath {
+    of: Places,
+} drop with Fs portable {
+    match self.of {
+        Path(fd) => {
+            let _ = close_errno(fd);
+        },
+        Dirs(_) => (),
+    }
+}
+
+enum Places: linear {
+    Path(Fd),
+    Dirs(&[&Dir]),
+}
+
+/// The search path of the process, for `main` to hand to the code that finds programs: `PATH` as it
+/// was when the program started, read once. An entry that is empty, `.` or any other relative path
+/// is left out, so the working directory is never searched, and so is one that cannot be opened.
+/// `NotPermitted` in a confined program, `Unsupported` on a system that starts no child.
+pub fn search_path() -> Result<SearchPath, ErrorKind> with Sys {
+    Ok(SearchPath { of: Places::Path(kinded(sys_run(op_search_path()))?) })
+}
+
+impl SearchPath {
+    /// A search path of the directories `dirs`, in order. A link that leads out of its directory is
+    /// `LeavesDirectory` there, and a program that this one may run and not read `PermissionDenied`:
+    /// a [`Dir`] reaches neither, where the system's own path does.
+    pub fn of(dirs: &[&Dir]) -> SearchPath {
+        SearchPath { of: Dirs(dirs) }
+    }
+
+    /// The program `name` of the first directory that has one, a file this program may execute.
+    /// `NotFound` when none has the name, `PermissionDenied` when what has it is no program. A `name`
+    /// with a `/` in it is a path, not a name to look up: `InvalidInput`, as an empty one is.
+    pub fn find(&self, name: &[u8]) -> Result<Program, ErrorKind> with Fs, Processes {
+        let dirs = match &self.of {
+            Path(fd) => return Ok(Program { fd: kinded(find_program_errno(fd, name))? }),
+            Dirs(dirs) => *dirs,
         };
-        found = PermissionDenied;
-        if m.is_file() && m.permissions().mode() & 0o111 != 0 {
-            match d.open(name) {
-                Ok(prog) => return Ok(prog),
-                Err(e) => found = e,
+        if name is b"" | b"." | b".." || name.contains(&b'/') { return Err(InvalidInput) };
+        let found = NotFound;
+        for d in dirs {
+            let m = match d.metadata(name) {
+                Ok(m) => m,
+                Err(NotFound) => continue,
+                Err(e) => {
+                    found = e;
+                    continue
+                },
+            };
+            found = PermissionDenied;
+            if m.is_file() && m.permissions().mode() & 0o111 != 0 {
+                match Program::open(*d, name) {
+                    Ok(prog) => return Ok(prog),
+                    Err(e) => found = e,
+                }
             }
-        }
-    };
-    Err(found)
+        };
+        Err(found)
+    }
 }
 
 /// The blocking executor: each op is one system call on the calling thread, which waits in it.
@@ -593,6 +671,9 @@ pub fn find_program(dirs: &[&Dir], name: &[u8]) -> Result<Reader, ErrorKind> wit
 pub handler Blocking: shared strict cross for Processes with Sys {
     tail fn spawn_errno(prog: &Fd, dir: &Fd, spec: &[u8]) {
         sys_run(op_spawn(prog, dir, spec))
+    }
+    tail fn find_program_errno(path: &Fd, name: &[u8]) {
+        sys_run(op_find_program(path, name))
     }
     tail fn child_pipe_errno(child: &Fd, stream: Int) {
         sys_run(op_child_pipe(child, stream))
@@ -615,6 +696,10 @@ pub handler Evented(s: Slots<Unit, once>): shared strict cross for Processes wit
     once fn spawn_errno(prog: &Fd, dir: &Fd, spec: &[u8]) cont k {
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_spawn(prog, dir, spec))
+    }
+    once fn find_program_errno(path: &Fd, name: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_find_program(path, name))
     }
     once fn child_pipe_errno(child: &Fd, stream: Int) cont k {
         let w = slot_new(self.s);

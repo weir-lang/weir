@@ -112,7 +112,8 @@ pub const SPAWN_GROUP: u8 = 1;
 
 /// A raw descriptor: a socket, a listener, an open file, a directory, a child process or its pipe,
 /// made only by an op's completion (`op_accept`, `op_listen`, `op_connect`, `op_bind`,
-/// `op_openat`, `op_cwd`, `op_preopen`, `op_spawn`, `op_child_pipe`).
+/// `op_openat`, `op_cwd`, `op_preopen`, `op_spawn`, `op_child_pipe`, `op_search_path`,
+/// `op_find_program`).
 ///
 /// `Fd` is `linear` and not `copy`: it is closed explicitly by `op_close`, which consumes it and
 /// answers the close's error, and a path that loses one is rejected rather than closing it behind
@@ -593,6 +594,28 @@ pub fn op_resolve(name: &[u8], b: &mut [u8]) -> Result<usize, Int>;
 /// clause 9). `clone(2)` and `execveat(2)`, Rust's `Command::spawn`.
 #[builtin]
 pub fn op_spawn(prog: &Fd, cwd: &Fd, spec: &[u8]) -> Result<Fd, Int>;
+
+/// Opens the program's search path: a descriptor of the directories that `PATH` named as the program
+/// started, or `Err` of an errno, `EPERM` in a confined program, `ENOSYS` where no child is started.
+///
+/// [`op_find_program`] finds programs by it, and no other op does anything with it but
+/// [`op_close`]: it is no directory. `PATH` is read once. An entry that is empty or no absolute
+/// path is left out, as it would be another directory wherever the program stands, and so is one
+/// that cannot be opened. The simulated world's search path is the directory `bin` at the root of
+/// its tree. Runners: `sys_run`, `slot_submit` (R-Device clause 9, R-Path clause 11).
+#[builtin]
+pub fn op_search_path() -> Result<Fd, Int>;
+
+/// Finds program `name` in the search path `path` ([`op_search_path`]): `Ok` of the first file of
+/// that name that this process may run, or `Err` of an errno, `ENOENT` where no directory has the
+/// name, `EACCES` where none that has it has a program, `EINVAL` for a `name` that is empty, `.`
+/// or `..`, or has a `/` or a NUL in it, and for another descriptor.
+///
+/// The system follows the links there, wherever they lead. The descriptor is for [`op_spawn`]
+/// alone: no op reads the file by it (`open(2)`'s `O_PATH`), and a program that may be run and not
+/// read is found too. Runners: `sys_run`, `slot_submit` (R-Device clause 9).
+#[builtin]
+pub fn op_find_program(path: &Fd, name: &[u8]) -> Result<Fd, Int>;
 
 /// Takes this side's end of the pipe that is child `c`'s input (`stream` 0), output (1) or errors
 /// (2): `Ok` of it once, or `Err(22)` (`EINVAL`) where there is none or it was taken.

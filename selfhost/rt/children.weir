@@ -10,7 +10,7 @@
 // A call of the kernel's answers as the kernel does: its value, or an errno below 0.
 use std::raw::{fn_addr, ptr_addr, slice_ptr};
 use rt::futex::{Futex, Word, lock, try_lock, unlock};
-use rt::linux::{CLOSE, CLOSE_RANGE, DUP3, EPOLL_CREATE, EPOLL_CTL, EXECVEAT, EXIT_GROUP, FCHDIR, FCNTL, GETPGID, IOCTL, KILL, MEMFD_CREATE, MMAP, MUNMAP, NANOSLEEP, OPENAT, PIDFD_SEND_SIGNAL, PIPE2, PPOLL, PREAD, PWRITE, READ, SETPGID, SIGACTION, SIGPROCMASK, WAITID, WRITE};
+use rt::linux::{CLOSE, CLOSE_RANGE, DIRECTORY, DUP3, EPOLL_CREATE, EPOLL_CTL, EXECVEAT, EXIT_GROUP, FACCESSAT2, FCHDIR, FCNTL, GETPGID, IOCTL, KILL, MEMFD_CREATE, MMAP, MUNMAP, NANOSLEEP, OPENAT, PIDFD_SEND_SIGNAL, PIPE2, PPOLL, PREAD, PWRITE, READ, SETPGID, SIGACTION, SIGPROCMASK, STATX, WAITID, WRITE};
 use rt::op::{EAGAIN, EINTR, EINVAL, ENOSYS, EPERM, ETIMEDOUT, Op, RECV};
 use rt::paths::{syscall};
 use rt::sys::{At, Heap, bytes_mut, halt, out_of_memory, zero};
@@ -198,7 +198,7 @@ struct Process: forget copy {
 }
 
 // A cell for each descriptor, in chunks made as one of theirs is asked for: the address of its `Child`,
-// `END`, or 0.
+// `END`, `SEARCH`, or 0.
 const CHUNK: usize = 4096;
 
 const CHUNK_SIZE: usize = 4096 * 8;
@@ -206,6 +206,9 @@ const CHUNK_SIZE: usize = 4096 * 8;
 const CHUNKS: usize = 1 << 16;
 
 const END: usize = 1;
+
+// The cell of a descriptor that finds programs.
+const SEARCH: usize = 2;
 
 static CELLS: [Atomic<usize>; 65536];
 
@@ -222,6 +225,10 @@ struct Children: forget {
     starts: Atomic<u32>,
     // Whether the process ends: no child is started any more.
     halting: Atomic<u32>,
+    // The directories `PATH` named, open, once one asked for them.
+    searched: Bool,
+    dirs: At<i32>,
+    ndirs: usize,
 }
 
 // A child whose close might not kill it and did not wait: each later start and close reaps those that
@@ -297,7 +304,7 @@ fn note(fd: i32, to: usize) with Heap {
 // 0 for a descriptor of no child's, 1 for a child, 2 for the end of a pipe of one.
 export "C" fn weir_dev_child(fd: i32) -> i32 {
     match what(fd) {
-        0 => 0,
+        0 | SEARCH => 0,
         END => 2,
         _ => 1,
     }
@@ -629,6 +636,41 @@ fn heed() with Kernel {
     }
 }
 
+// The first two bytes of program `fd`, open to be run alone, read through a descriptor of its own; those of
+// a script where there is no telling. One this process may not read is none: no interpreter could.
+fn first_two(fd: i32) -> u16 with Heap, Kernel {
+    const PROC: &[u8] = b"/proc/self/fd/";
+    let at = malloc(64);
+    if at == 0 { out_of_memory() };
+    zero(at, 64);
+    named(at, PROC);
+    let end = at +% PROC.len();
+    // Its digits, the last first.
+    let (n, left) = (fd.wrap::<u32>(), 1usize);
+    let rest = n / 10;
+    while rest != 0 {
+        rest /= 10;
+        left +%= 1
+    };
+    while left != 0 {
+        left -%= 1;
+        *At::<u8>(end +% left).get() = b'0' +% (n % 10).wrap::<u8>();
+        n /= 10
+    };
+    let r = match known(call4(OPENAT, wide(HERE), at, CLOEXEC, 0)) {
+        Ok(f) => {
+            zero(at, 64);
+            call4(PREAD, f.wrap(), at, 2, 0);
+            shut(f.wrap());
+            *At::<u16>(at).get()
+        },
+        Err(EACCES) => 0,
+        Err(_) => SCRIPT.wrap(),
+    };
+    free(at);
+    r
+}
+
 fn started(prog: i32, cwd: i32, b: &[u8], t: &Texts, c: &mut Child) -> Result<Unit, i32> with
     Futex,
     Heap,
@@ -636,7 +678,7 @@ fn started(prog: i32, cwd: i32, b: &[u8], t: &Texts, c: &mut Child) -> Result<Un
     c.epoll = known(call1(EPOLL_CREATE, CLOEXEC))?.wrap();
     let streams = [-1i32; 3];
     let head = words(0, 0);
-    second(PREAD, wide(prog), &mut head, 2, 0);
+    if second(PREAD, wide(prog), &mut head, 2, 0) < 0 { head[0] = u64::from(first_two(prog)) };
     let room = known(call(MMAP, 0, ROOM, 3, 0x22, wide(-1), 0));
     let made = match (open(b, t, c.epoll, &mut streams, &mut c.pipes), room) {
         (Err(e), _) | (_, Err(e)) => Err(e),
@@ -712,6 +754,95 @@ fn listed(prog: i32, cwd: i32, b: &[u8], t: &Texts) -> Result<i64, i32> with
     unlock(every());
     Ok(i64::from(c.epoll))
 }
+
+// ── SEARCH_PATH, FIND_PROGRAM ──
+//
+// The directories are opened for their names alone (`O_PATH`), and a program for its execution, so
+// nothing reads one through the descriptor.
+const O_PATH: usize = 0x20_0000;
+
+const ONE_PAGE: usize = 4096;
+
+// A descriptor of the directories that `path` names, those there are: an entry that is no absolute path
+// is none, as it would be another directory wherever the program stands. The first call opens them.
+pub fn search_path(path: &[u8]) -> Result<i64, i32> with Futex, Heap, Kernel {
+    if children().refused.load(Relaxed) != 0 { return Err(EPERM) };
+    let name = malloc(ONE_PAGE);
+    if name == 0 { out_of_memory() };
+    lock(every());
+    let all = children();
+    if !all.searched {
+        all.searched = true;
+        all.dirs = At(malloc((path.len() / 2 +% 1) *% 4));
+        if all.dirs.is_none() { out_of_memory() };
+        for p in path.split(b':') {
+            if !(p is [b'/', ..]) || ONE_PAGE <= p.len() { continue };
+            named(name, p);
+            if let Ok(d) = known(call4(OPENAT, wide(HERE), name, O_PATH | DIRECTORY | CLOEXEC, 0)) {
+                *all.dirs.nth(all.ndirs).get() = d.wrap();
+                all.ndirs +%= 1
+            }
+        }
+    };
+    // A descriptor that can do nothing: no read or write of it waits, and no name is beneath it.
+    named(name, b"/dev/null");
+    let r = known(call4(OPENAT, wide(HERE), name, O_PATH | CLOEXEC, 0));
+    if let Ok(fd) = r { note(fd.wrap(), SEARCH) };
+    unlock(every());
+    free(name);
+    r
+}
+
+// `s` at `at`, and a NUL.
+fn named(at: usize, s: &[u8]) {
+    let to: At<u8> = At(at);
+    for b in s, i in 0usize.. { *to.nth(i).get() = *b };
+    *to.nth(s.len()).get() = 0
+}
+
+// The program `name` of the first of those directories that has one: a file this process may run, by
+// whatever links the system follows.
+pub fn find_program(fd: i32, name: &[u8]) -> Result<i64, i32> with Heap, Kernel {
+    if children().refused.load(Relaxed) != 0 { return Err(EPERM) };
+    if what(fd) != SEARCH
+        || name is b"" | b"." | b".."
+        || name.contains(&b'/')
+        || name.contains(&0)
+    {
+        return Err(EINVAL)
+    };
+    if 255 < name.len() { return Err(ENOENT) };
+    // The name, and what STATX tells, with a NUL before it for an empty path.
+    let at = malloc(ONE_PAGE);
+    if at == 0 { out_of_memory() };
+    zero(at, ONE_PAGE);
+    named(at, name);
+    let r: Result<i64, i32> = Err(ENOENT);
+    for i in 0..children().ndirs {
+        let dir = *children().dirs.nth(i).get();
+        let Ok(d) = known(call4(OPENAT, wide(dir), at, O_PATH | CLOEXEC, 0)) else { continue };
+        let (d, empty, told) = (d.wrap::<i32>(), at +% 511, at +% 512);
+        let stat = call(STATX, wide(d), empty, EMPTY_PATH, 1, told, 0);
+        let kind = *At::<u16>(told +% 28).get() & 0xF000;
+        let runs = call4(FACCESSAT2, wide(d), empty, 1, EMPTY_PATH | AT_EACCESS);
+        if stat == 0 && kind == REGULAR && runs == 0 {
+            r = Ok(i64::from(d));
+            break
+        };
+        shut(d);
+        r = Err(EACCES)
+    };
+    free(at);
+    r
+}
+
+const ENOENT: i32 = 2;
+
+const EACCES: i32 = 13;
+
+const REGULAR: u16 = 0x8000;
+
+const AT_EACCESS: usize = 0x200;
 
 // ── Its other ops ──
 
@@ -790,7 +921,7 @@ const ENOTSOCK: i64 = -88;
 export "C" fn weir_dev_child_io(op: &Op) -> i64 with Futex, Kernel {
     let fd = op.descriptor();
     match what(fd) {
-        0 => ENOTSOCK,
+        0 | SEARCH => ENOTSOCK,
         END => {
             let n = if op.code == RECV { READ } else { WRITE };
             whole(|| call3(n, wide(fd), op.buf, op.len))
@@ -817,7 +948,7 @@ export "C" fn weir_dev_child_io(op: &Op) -> i64 with Futex, Kernel {
 // no record.
 export "C" fn weir_dev_child_ready(fd: i32) -> i32 with Futex, Kernel {
     let at = what(fd);
-    if at <= END { return 1 };
+    if at <= SEARCH { return 1 };
     let c = At::<Child>(at).get();
     lock(Word::new(at));
     // C's `pollfd` of each output's pipe and of its end.
@@ -851,7 +982,7 @@ fn asked(fd: i32) -> u64 {
 pub fn pipe(fd: i32, i: i64) -> Result<i64, i32> with Futex, Heap, Kernel {
     let at = what(fd);
     let i: usize = i.wrap();
-    if at <= END || 3 <= i { return Err(EINVAL) };
+    if at <= SEARCH || 3 <= i { return Err(EINVAL) };
     let c = At::<Child>(at).get();
     lock(Word::new(at));
     let p = replace(&mut c.pipes[i], -1);
@@ -870,7 +1001,7 @@ const ESRCH: i32 = 3;
 
 pub fn kill(fd: i32, signal: i64) -> Result<i64, i32> with Futex, Kernel {
     let at = what(fd);
-    if at <= END || !(1 <= signal <= 64) { return Err(EINVAL) };
+    if at <= SEARCH || !(1 <= signal <= 64) { return Err(EINVAL) };
     let c = At::<Child>(at).get();
     lock(Word::new(at));
     let r = if c.has_ended() { Err(ESRCH) } else { known(c.process.kill(signal.wrap())) };
@@ -885,7 +1016,7 @@ pub fn closing(fd: i32) with Futex, Heap, Kernel {
     let r = 0i64;
     lock(every());
     note(fd, 0);
-    if at != END {
+    if SEARCH < at {
         // Killed while a halt still finds it.
         r = At::<Child>(at).get().process.kill(SIGKILL);
         let (next, back) = (At::<Child>(at).get().next, At::<Child>(at).get().back);
@@ -894,7 +1025,7 @@ pub fn closing(fd: i32) with Futex, Heap, Kernel {
     };
     sweep();
     unlock(every());
-    if at == END { return };
+    if at <= SEARCH { return };
     let c = At::<Child>(at).get();
     c.process.gone(r);
     for p in &c.pipes { shut(*p) };

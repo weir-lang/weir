@@ -54,6 +54,8 @@ enum {
   WEIR_DEV_SPAWN = 38,
   WEIR_DEV_CHILD_PIPE = 39,
   WEIR_DEV_KILL = 40,
+  WEIR_DEV_SEARCH_PATH = 41,
+  WEIR_DEV_FIND_PROGRAM = 42,
 };
 
 /* The metadata record STATAT and FSTAT write (systems.md §27.3): each field's name, byte offset
@@ -162,6 +164,9 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *                                             the program runs
  *   CHILD_PIPE          fd=child, x=stream    this side's end of its pipe, once; EINVAL
  *   KILL                fd=child, x=signal    0, or ESRCH once it ended
+ *   SEARCH_PATH         (none)                a descriptor of the directories PATH named
+ *   FIND_PROGRAM        fd=search path, buf/len=name  the first program of that name there, open to
+ *                                             be run alone; ENOENT, EACCES, EINVAL for a path
  *   REALTIME            (none)                CLOCK_REALTIME in ns, saturating (weir_dev_realtime;
  *                                             never submitted)
  *   STATAT              fd=dir, buf/len=path, buf2/len2=record, x=follow (1 the last link
@@ -285,7 +290,8 @@ static inline int weir_dev_file_op(int64_t op) {
          op == WEIR_DEV_STATAT || op == WEIR_DEV_FSTAT || op == WEIR_DEV_READLINKAT ||
          op == WEIR_DEV_SYMLINKAT || op == WEIR_DEV_LINKAT || op == WEIR_DEV_SET_SIZE ||
          op == WEIR_DEV_LOCK || op == WEIR_DEV_RESOLVE || op == WEIR_DEV_SPAWN ||
-         op == WEIR_DEV_CHILD_PIPE || op == WEIR_DEV_KILL;
+         op == WEIR_DEV_CHILD_PIPE || op == WEIR_DEV_KILL || op == WEIR_DEV_SEARCH_PATH ||
+         op == WEIR_DEV_FIND_PROGRAM;
 }
 
 /* Which of a file op's buffers are paths, which a pool job copies (rt_dev.c `pool_post`): 1 for

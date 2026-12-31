@@ -391,9 +391,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }) => h.metadata().map(|m| host_stat(&m)).map_err(|e| errno(&e)),
             Desc::HostDir(d) => d.metadata().map(|m| host_stat(&m)),
             Desc::Listener(_) | Desc::Conn(_) => Ok(Stat::socket()),
-            Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => {
-                Ok(Stat::socket())
-            }
+            Desc::Child(..)
+            | Desc::Proc(_)
+            | Desc::HostChild(_)
+            | Desc::HostPipe(_)
+            | Desc::Search(_) => Ok(Stat::socket()),
             Desc::Closed => return ill("a stat of a closed descriptor"),
         };
         match found {

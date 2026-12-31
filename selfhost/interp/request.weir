@@ -192,7 +192,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
     World,
 {
     let fd: u32 = 0;
-    if d is Cwd | Preopen | Realtime | Getrandom {
+    if d is Cwd | Preopen | Realtime | Getrandom | SearchPath {
         if by.loopback { return None }
     } else {
         let Value::Fd(n) = task::followed(m, args.first().copied()?).0 else { return None };
@@ -216,7 +216,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
             a = view(m, args[1]);
             n = int(args[2])
         },
-        Removeat => a = view(m, args[1]),
+        Removeat | FindProgram => a = view(m, args[1]),
         Renameat | Symlinkat | Linkat => {
             a = view(m, args[1]);
             b = view(m, args[2]);
@@ -258,7 +258,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
             n = if int(args[2]) <= m.device.sim.now() { 0 } else { i64::MAX }
         },
         Send if is_child => a = view(m, args[1]),
-        Cwd | Size | Sync | Realtime => (),
+        Cwd | Size | Sync | Realtime | SearchPath => (),
         // No other descriptor of the host's is a socket.
         Recv | Send | Accept => return Some(Err(Refused::Errno(EINVAL))),
         Shutdown | Sockname => return Some(Err(Refused::Errno(ENOTSOCK))),
@@ -312,7 +312,9 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
     };
     Some(
         Ok(match d {
-            Cwd | Preopen | Openat | Spawn | ChildPipe => Got::Hosted(u32::try_from(r) ?? 0),
+            Cwd | Preopen | Openat | Spawn | ChildPipe | SearchPath | FindProgram => Got::Hosted(
+                u32::try_from(r) ?? 0,
+            ),
             Close | Mkdirat | Removeat | Renameat | Symlinkat | Sync | Getrandom => Got::Nothing,
             Linkat | SetSize | Lock | Kill => Got::Nothing,
             Realtime => Got::Number(r),
@@ -489,6 +491,12 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
             })
         },
         Cwd => Ok(Got::Opened(m.device.sim.cwd())),
+        SearchPath => Ok(Got::Opened(m.device.sim.search_path())),
+        FindProgram => {
+            let fd = handle(m, args[0]);
+            let name = view(m, args[1]);
+            catch(|| Got::Opened(m.device.sim.find_program(fd, &name)))
+        },
         Mkdirat | Removeat => {
             let fd = handle(m, args[0]);
             let path = view(m, args[1]);

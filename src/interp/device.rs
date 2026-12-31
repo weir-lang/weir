@@ -769,6 +769,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | DeviceOp::Resolve => Err(ENOSYS),
             DeviceOp::Spawn => self.spawn(&args)?,
             DeviceOp::ChildPipe => self.child_pipe(&args)?,
+            DeviceOp::SearchPath => self.search_path(loopback),
+            DeviceOp::FindProgram => self.find_program(&args)?,
             DeviceOp::Kill => self.kill(&args)?,
             DeviceOp::Close => {
                 let f = self.fd_of(&args[0])?;
@@ -965,6 +967,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             | Desc::Proc(_)
             | Desc::HostChild(_)
             | Desc::HostPipe(_)
+            | Desc::Search(_)
             | Desc::Closed => {}
         }
         Ok(())

@@ -107,6 +107,9 @@ pub(super) enum Desc {
     /// A process of the host's, which its close ends.
     HostChild(child::host::HostChild),
     HostPipe(child::host::HostPipe),
+    /// `op_search_path`: what finds programs, in the host's directories or, `None`, in the
+    /// simulated tree's `bin`.
+    Search(Option<std::sync::Arc<Vec<std::fs::File>>>),
     Closed,
 }
 
@@ -586,6 +589,22 @@ pub(super) struct OpenFile {
     pub(super) snapshot: Option<Id>,
 }
 
+impl OpenFile {
+    /// Program `file`, open to be run and for nothing else.
+    pub(super) fn to_run(file: FileRef) -> OpenFile {
+        OpenFile {
+            file,
+            read: false,
+            write: false,
+            append: false,
+            lock: Lock::None,
+            dirty: false,
+            failed: false,
+            snapshot: None,
+        }
+    }
+}
+
 impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// The open listener a connect to `to` reaches, if any, and whether its backlog is full. At
     /// most one serves an address (`Listener::overlaps`).
@@ -719,6 +738,7 @@ pub(super) fn polled(d: &Desc, mask: i64) -> i64 {
         Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => POLL_IN | POLL_OUT,
         // What `M::child_polled` answers.
         Desc::Child(..) | Desc::Proc(_) | Desc::HostChild(_) | Desc::HostPipe(_) => 0,
+        Desc::Search(_) => 0,
     };
     has & (mask | POLL_ERR | POLL_HUP)
 }

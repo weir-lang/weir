@@ -5,7 +5,7 @@
 // runs in holds `sh` and the scripts that tests/native/children.rs puts there.
 use std::bytes::{parse_int};
 use std::command;
-use std::command::{Command, Event, ExitStatus, Output, Processes, SIGTERM, Stdio};
+use std::command::{Command, Event, ExitStatus, Output, Processes, Program, SIGTERM, SearchPath, Stdio, search_path};
 use std::env::{arg};
 use std::error::{ErrorKind};
 use std::fs;
@@ -30,7 +30,7 @@ fn soon(ms: Int) -> Option<Instant> with Clock {
 
 // Program `name` with one argument and one variable.
 fn one(dir: &Dir, what: Str, name: &[u8]) with Alloc portable, Fs, Processes, Stdout {
-    match dir.open(name) {
+    match Program::open(dir, name) {
         Ok(prog) => {
             let c = Command::new(name).arg(b"a b").var(b"K", b"v=w");
             show(what, c.output(&prog, dir, 100, None))
@@ -46,11 +46,11 @@ fn sh(dir: &Dir, text: &[u8], until: Option<Instant>) -> Result<Output, ErrorKin
     Processes,
 {
     let c = Command::new(b"sh").args(&[b"-c", text]).own_group();
-    c.output(&dir.open(b"sh")?, dir, 5, until)
+    c.output(&Program::open(dir, b"sh")?, dir, 5, until)
 }
 
 fn talk(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Clock, Fs, Processes, Stdout {
-    let prog = dir.open(b"sh")?;
+    let prog = Program::open(dir, b"sh")?;
     let text = b"read a; echo $a; read a; echo $a; exec cat";
     let c = Command::new(b"sh").args(&[b"-c", text]).stdin(Stdio::Piped).stdout(Stdio::Piped);
     let child = c.spawn(&prog, dir)?;
@@ -88,7 +88,7 @@ fn talk(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Clock, Fs, Pr
 fn endless(dir: &Dir) with Alloc portable, Clock, Fs, Processes, Stdout {
     let text = b"while :; do echo yes; done";
     show("endless", sh(dir, text, soon(50)));
-    if let Ok(prog) = dir.open(b"sh") {
+    if let Ok(prog) = Program::open(dir, b"sh") {
         let c = Command::new(b"sh").args(&[b"-c", text]).stdout(Stdio::Piped);
         match c.status(&prog, dir, soon(50)) {
             Ok(s) => println(f"endless: {s}"),
@@ -102,9 +102,26 @@ fn endless(dir: &Dir) with Alloc portable, Clock, Fs, Processes, Stdout {
 fn variables(dir: &Dir) with Alloc portable, Env, Fs, Processes, Stdout {
     let c = Command::new(b"sh").args(&[b"-c", b"env | grep -e ^HOME= -e ^USER= -e ^LANG= | sort"]);
     let c = c.var(b"HOME", b"one").inherit_vars(&[b"LANG"]).var(b"USER", b"two");
-    match dir.open(b"sh") {
+    match Program::open(dir, b"sh") {
         Ok(prog) => show("variables", c.output(&prog, dir, 100, None)),
         Err(e) => println(f"variables: {e:?}"),
+    }
+}
+
+// The programs of the search path: one that only runs, by whatever link and never from a directory that
+// `PATH` names by no absolute path; a script, whose interpreter reads it.
+fn found(path: &SearchPath, dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
+    for name in [b"tool", b"only", b"linked", b"plain", b"junk", b"none", b"../sh"] {
+        match path.find(name) {
+            Ok(prog) => {
+                let c = Command::new(name).args(&[b"-c", b"echo $0; exit 4"]);
+                match c.output(&prog, dir, 100, None) {
+                    Ok(o) => println(f"found {name:?}: {o.status}, {o.stdout.as_slice():?}"),
+                    Err(e) => println(f"found {name:?}: {e:?}"),
+                }
+            },
+            Err(e) => println(f"{name:?}: {e:?}"),
+        }
     }
 }
 
@@ -113,7 +130,7 @@ fn clean(dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
     let c = Command::new(b"sh").args(
         &[b"-c", b"grep SigIgn /proc/self/status; exec ls /proc/self/fd"],
     );
-    match dir.open(b"sh") {
+    match Program::open(dir, b"sh") {
         Ok(prog) => show("clean", c.output(&prog, dir, 100, None)),
         Err(e) => println(f"clean: {e:?}"),
     }
@@ -123,7 +140,7 @@ fn clean(dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
 // one that is.
 fn left(dir: &Dir) -> Result<Output, ErrorKind> with Alloc portable, Fs, Processes {
     let text = b"ls /proc/$PPID/fd | wc -l; cat /proc/$PPID/task/*/children | wc -w";
-    Command::new(b"sh").args(&[b"-c", text]).output(&dir.open(b"sh")?, dir, 100, None)
+    Command::new(b"sh").args(&[b"-c", text]).output(&Program::open(dir, b"sh")?, dir, 100, None)
 }
 
 fn suite(dir: &Dir, n: Int, bytes: Int) with Alloc portable, Clock, Fs, Processes, Stdout {
@@ -145,7 +162,7 @@ fn suite(dir: &Dir, n: Int, bytes: Int) with Alloc portable, Clock, Fs, Processe
     clean(dir);
     let before = left(dir);
     let good = 0;
-    if let Ok(prog) = dir.open(b"sh") {
+    if let Ok(prog) = Program::open(dir, b"sh") {
         let c = Command::new(b"sh").args(&[b"-c", b":"]);
         for _ in 0..n {
             if c.output(&prog, dir, 9, None) is Ok(Output { status: ExitStatus::Code(0), .. }) {
@@ -170,11 +187,13 @@ fn main() with Alloc portable, Env, Panic, Reactor, Stdout portable, Sys portabl
         {
             with command::Blocking;
             variables(&dir);
+            found(&search_path().expect("a search path"), &dir);
             suite(&dir, n, bytes)
         };
         println("-- evented");
         {
             with command::Evented(slots());
+            found(&search_path().expect("a search path"), &dir);
             suite(&dir, 10, bytes)
         };
         spawn(|| {

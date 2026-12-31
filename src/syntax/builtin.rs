@@ -445,6 +445,11 @@ named_enum! {
         ChildPipe => "op_child_pipe",
         /// `op_kill(c, signal)`: a signal to a child, or to the group it leads.
         Kill => "op_kill",
+        /// `op_search_path()`: a descriptor of the directories `PATH` named as the program
+        /// started, which finds programs to run and does nothing else (R-Path clause 11).
+        SearchPath => "op_search_path",
+        /// `op_find_program(path, name)`: the program `name` of a search path, to run alone.
+        FindProgram => "op_find_program",
         /// `op_shutdown(s, how)`: `shutdown(2)` of a connection, reading (0), writing (1) or both
         /// (2) (systems.md §27.7).
         Shutdown => "op_shutdown",
@@ -664,6 +669,8 @@ impl DeviceOp {
             DeviceOp::Spawn => 38,
             DeviceOp::ChildPipe => 39,
             DeviceOp::Kill => 40,
+            DeviceOp::SearchPath => 41,
+            DeviceOp::FindProgram => 42,
         }
     }
 
@@ -688,11 +695,11 @@ impl DeviceOp {
             DeviceOp::Close => &[P::Fd],
             DeviceOp::Poll | DeviceOp::SetOption => &[P::FdRef, P::Int, P::Int],
             DeviceOp::Timeout | DeviceOp::ParkTimeout => &[P::Int],
-            DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Cwd => &[],
+            DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Cwd | DeviceOp::SearchPath => &[],
             DeviceOp::Preopen => &[P::Buf],
             DeviceOp::Getrandom => &[P::BufMut],
             DeviceOp::Resolve => &[P::Buf, P::BufMut],
-            DeviceOp::Removeat => &[P::FdRef, P::Buf],
+            DeviceOp::Removeat | DeviceOp::FindProgram => &[P::FdRef, P::Buf],
             DeviceOp::Mkdirat => &[P::FdRef, P::Buf, P::Int],
             DeviceOp::Renameat => &[P::FdRef, P::Buf, P::Buf, P::Int],
             DeviceOp::SetSize => &[P::FdRef, P::Off, P::Int],
@@ -764,6 +771,8 @@ impl DeviceOp {
             | DeviceOp::Spawn
             | DeviceOp::ChildPipe
             | DeviceOp::Kill
+            | DeviceOp::SearchPath
+            | DeviceOp::FindProgram
             | DeviceOp::Shutdown
             | DeviceOp::Sockname => DeviceKind::Prompt,
             DeviceOp::Now | DeviceOp::Realtime | DeviceOp::Getrandom => DeviceKind::AtCall,
@@ -838,6 +847,8 @@ impl DeviceOp {
             | DeviceOp::Bind
             | DeviceOp::Spawn
             | DeviceOp::ChildPipe
+            | DeviceOp::SearchPath
+            | DeviceOp::FindProgram
             | DeviceOp::Openat
             | DeviceOp::Cwd
             | DeviceOp::Preopen => result(Ty::Fd),

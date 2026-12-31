@@ -2,8 +2,8 @@
 // (docs/systems.md §28.1): its status, what it was given, what it wrote within the limit, and why one
 // does not start. Under both executors.
 use std::command;
-use std::command::{Command, Output, Processes, Stdio, find_program};
-use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_mkdirat, op_openat, op_write_at, sys_run};
+use std::command::{Command, Output, Processes, Program, SearchPath, Stdio, search_path};
+use std::device::{OPEN_CREATE, OPEN_WRITE, op_close, op_mkdirat, op_openat, op_symlinkat, op_write_at, sys_run};
 use std::error::{ErrorKind};
 use std::fs;
 use std::fs::{Dir, Fs, cwd};
@@ -27,7 +27,7 @@ fn show(name: &[u8], r: Result<Output, ErrorKind>) with Free, Stdout {
 }
 
 fn run(dir: &Dir, name: &[u8]) with Alloc portable, Fs, Processes, Stdout {
-    let prog = match dir.open(name) {
+    let prog = match Program::open(dir, name) {
         Ok(p) => p,
         Err(e) => return println(f"{name:?}: no file, {e:?}"),
     };
@@ -48,7 +48,7 @@ const NAMES: [&[u8]; 8] = [
 
 fn suite(dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
     for name in &NAMES { run(dir, *name) };
-    if let Ok(prog) = dir.open(b"told") {
+    if let Ok(prog) = Program::open(dir, b"told") {
         let c = Command::new(b"told").arg(b"a\0b");
         show(b"a NUL", c.output(&prog, dir, 9, None));
         let c = Command::new(b"told").var(b"a=b", b"");
@@ -70,8 +70,8 @@ fn suite(dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
     }
 }
 
-fn find(dirs: &[&Dir], name: &[u8]) with Fs, Stdout {
-    match find_program(dirs, name) {
+fn find(path: &SearchPath, name: &[u8]) with Fs, Processes, Stdout {
+    match path.find(name) {
         Ok(_) => println(f"{name:?} is there"),
         Err(e) => println(f"{name:?}: {e:?}"),
     }
@@ -100,8 +100,22 @@ fn main() with Alloc portable, Panic, Reactor, Stdout, Sys {
     let _ = sys_run(op_mkdirat(dir.fd(), b"bin", 0o755));
     put(&dir, b"bin/tool", b"#!sim\n", 0o755);
     let bin = dir.open_dir(b"bin").expect("bin");
-    let path = [&bin, &dir];
-    for name in [b"tool", b"true", b"data", b"none", b"bin/tool", b""] { find(&path, name) }
+    put(&dir, b"bin/data", b"#!sim\n", 0o644);
+    put(&dir, b"bin/only", b"#!sim\nout ran\n", 0o111);
+    let _ = sys_run(op_symlinkat(dir.fd(), b"../told", b"bin/away"));
+    let names = [b"tool", b"true", b"data", b"none", b"only", b"away", b"bin/tool", b".", b""];
+    with command::Blocking;
+    println("directories");
+    for name in names { find(&SearchPath::of(&[&bin, &dir]), name) };
+    // The system's own is `bin` alone.
+    println("the system's");
+    let path = search_path().expect("a search path");
+    for name in names { find(&path, name) };
+    for name in [b"only", b"away"] {
+        if let Ok(prog) = path.find(name) {
+            show(name, Command::new(b"x").output(&prog, &dir, 99, None))
+        }
+    }
 }
 
 //> blocking
@@ -136,11 +150,27 @@ fn main() with Alloc portable, Panic, Reactor, Stdout, Sys {
 //> b"piped": exit status 7, b"told\n", b"oops\n"
 //> piped: exit status 7
 //> piped: exit status 7
+//> directories
 //> b"tool" is there
 //> b"true" is there
 //> b"data": PermissionDenied
 //> b"none": NotFound
+//> b"only" is there
+//> b"away": LeavesDirectory
 //> b"bin/tool": InvalidInput
+//> b".": InvalidInput
 //> b"": InvalidInput
+//> the system's
+//> b"tool" is there
+//> b"true": NotFound
+//> b"data": PermissionDenied
+//> b"none": NotFound
+//> b"only" is there
+//> b"away" is there
+//> b"bin/tool": InvalidInput
+//> b".": InvalidInput
+//> b"": InvalidInput
+//> b"only": exit status 0, b"ran\n", b""
+//> b"away": exit status 7, b"x\n", b"oops\n"
 //> outcome: value ()
 //> trace:
