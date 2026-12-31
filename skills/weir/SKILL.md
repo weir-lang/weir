@@ -153,7 +153,7 @@ In a pattern `&` stands before a name or a variant, `Some(&x)`, `&Some(x)`: `for
 
 Conversions: `u64::from(x)` where every value fits, `u8::try_from(x)` an `Option`, `x.wrap::<Int>()` the low bits, `n.nearest::<f64>()`. `Int` is 64 bits, signed; `len()` is a `usize`.
 
-Text: a literal is a `Str`, built text a `String`, from `String::from_str("…")` or `String::from_fmt(f"…")`. A part of either is bytes, `&[u8]`, through `s.as_bytes()`, with methods to split, trim and parse (no import). `&buf` passes a `Buf<u8>` as `&[u8]`. A width known at run time: `s.push_padded(&n, width, ' ')`.
+Text: a literal is a `Str`, built text a `String`, from `String::from_str("…")` or `String::from_fmt(f"…")`. A part of either is bytes, `&[u8]`, through `s.as_bytes()`, with methods to split, trim and parse (no import). `&buf` passes a `Buf<u8>` as `&[u8]`. A width or a precision known at run time: `f"{Spec { width }.int(&n)}"` (`std::string::Spec`; `.float`, `.text`).
 
 ### Effects, handlers, errors, cleanup
 

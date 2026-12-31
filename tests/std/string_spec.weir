@@ -1,0 +1,87 @@
+// `std::string`'s `Spec`: each of its answers beside the hole whose specification it is, over every
+// field, the values a width or a precision computes, and the sinks it goes to.
+use std::buf::{Buf};
+use std::string::{Align, Display, Form, Spec, String, append_fmt};
+use std::test::{assert_eq};
+
+fn same<A: Display, B: Display>(got: &A, want: &B) with Alloc, Panic {
+    assert_eq(String::from_fmt(got).as_bytes(), String::from_fmt(want).as_bytes())
+}
+
+#[test]
+fn a_field_left_out_asks_for_nothing() with Alloc, Panic {
+    same(&Spec {}.int(&-7), f"{-7}");
+    same(&Spec {}.float(&2.5), f"{2.5}");
+    same(&Spec {}.text("né"), "né")
+}
+
+#[test]
+fn an_integer_takes_the_width_the_sign_and_a_radix() with Alloc, Panic {
+    let n = 42;
+    same(&Spec { width: 5 }.int(&n), f"{n:5}");
+    same(&Spec { width: 2 }.int(&12345), f"{12345:2}");
+    same(&Spec { width: 5, fill: 'ж' }.int(&n), f"{n:ж>5}");
+    same(&Spec { width: 5, align: Some(Align::Left) }.int(&n), f"{n:<5}");
+    same(&Spec { width: 7, align: Some(Align::Center), fill: '*' }.int(&n), f"{n:*^7}");
+    same(&Spec { width: 5, align: Some(Align::Right) }.int(&n), f"{n:>5}");
+    same(&Spec { width: 6, zeros: true, plus: true }.int(&n), f"{n:+06}");
+    same(&Spec { width: 6, zeros: true, fill: '*', align: Some(Align::Left) }.int(&-n), f"{-n:06}");
+    same(&Spec { form: Form::LowerHex, prefix: true, width: 6, zeros: true }.int(&n), f"{n:#06x}");
+    same(&Spec { form: Form::UpperHex }.int(&-1i8), f"{-1i8:X}");
+    same(&Spec { form: Form::Binary, prefix: true }.int(&5u8), f"{5u8:#b}");
+    same(&Spec { form: Form::Octal }.int(&n), f"{n:o}")
+}
+
+#[test]
+fn a_float_takes_a_precision_and_an_exponent() with Alloc, Panic {
+    let x = 1234.5;
+    same(&Spec { precision: Some(2) }.float(&x), f"{x:.2}");
+    same(&Spec { precision: Some(0) }.float(&x), f"{x:.0}");
+    same(&Spec { precision: Some(3), width: 12, zeros: true }.float(&-x), f"{-x:012.3}");
+    same(
+        &Spec { precision: Some(1), width: 9, align: Some(Align::Left), fill: '_' }.float(&x),
+        f"{x:_<9.1}",
+    );
+    same(&Spec { precision: Some(2), plus: true }.float(&1.5f32), f"{1.5f32:+.2}");
+    same(&Spec { form: Form::LowerExp }.float(&x), f"{x:e}");
+    same(&Spec { form: Form::UpperExp, precision: Some(2) }.float(&x), f"{x:.2E}");
+    same(&Spec { width: 5, zeros: true }.float(&(0.0 / 0.0)), f"{0.0 / 0.0:05}")
+}
+
+#[test]
+fn a_text_is_cut_and_filled_by_chars() with Alloc, Panic {
+    let s = "né à";
+    same(&Spec { width: 6 }.text(s), f"{s:6}");
+    same(&Spec { width: 6, align: Some(Align::Right) }.text(s), f"{s:>6}");
+    same(&Spec { width: 7, align: Some(Align::Center), fill: 'é' }.text(s), f"{s:é^7}");
+    same(&Spec { precision: Some(2) }.text(s), f"{s:.2}");
+    same(&Spec { precision: Some(0), width: 3, fill: '.' }.text(s), f"{s:.<3.0}")
+}
+
+// What a hole refuses to say, a specification made at run time may: the form of the other kind of
+// number is the decimal one.
+#[test]
+fn the_other_numbers_form_is_decimal() with Alloc, Panic {
+    same(&Spec { form: Form::LowerExp }.int(&42), "42");
+    same(&Spec { form: Form::UpperExp, prefix: true }.int(&42), "42");
+    same(&Spec { form: Form::LowerHex }.float(&2.5), "2.5");
+    same(&Spec { form: Form::Octal, precision: Some(1) }.float(&2.5), "2.5")
+}
+
+#[test]
+fn a_width_computed_from_the_rows_makes_columns() with Alloc, Panic {
+    let rows = [("a", 5), ("bcd", 1234)];
+    let (names, numbers) = (0usize, 0usize);
+    for (name, n) in rows {
+        names = names.max(name.len());
+        numbers = numbers.max(String::from_fmt(f"{n}").byte_len())
+    };
+    let out: Buf<u8> = Buf::new();
+    for (name, n) in rows {
+        append_fmt(
+            &mut out,
+            f"{Spec { width: names }.text(name)} {Spec { width: numbers }.int(&n)}\n",
+        )
+    };
+    assert_eq(out.as_slice(), b"a      5\nbcd 1234\n")
+}
