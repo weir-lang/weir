@@ -25,10 +25,10 @@ use error::{ErrorKind, InputOutputError, kinded, kinded_count};
 use cmp::{Eq, DeriveEq};
 use debug::{Debug, DeriveDebug};
 use string::{Display, Fmt, put_str};
-use device::{op_accept, op_close, op_connect, op_fstat, op_list, op_listen, op_mkdirat, op_now, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_timeout, op_write_at, sys_run, sys_run_in, sys_try};
+use device::{NO_DEADLINE, op_accept, op_close, op_connect, op_fstat, op_linkat, op_list, op_listen, op_lock, op_mkdirat, op_now, op_openat, op_park_timeout, op_read_at, op_readlinkat, op_recv, op_removeat, op_renameat, op_send, op_set_size, op_shutdown, op_size, op_sockname, op_statat, op_symlinkat, op_sync, op_timeout, op_write_at, sys_run, sys_run_in, sys_try};
 use sched::{slot_cancel_all, slot_done, slot_drop, slot_group, slot_group_cancel, slot_group_cancelled, slot_group_close, slot_group_join, slot_inflight, slot_joined_parked, slot_new, slot_next, slot_park, slot_parked, slot_push_ready, slot_reap, slot_submit, slot_take, slot_take_joined_parked, slot_take_parked, slot_wake, task, task_in};
 
-// The address record `local_addr_errno` and `peer_addr_errno` write, one `const` per field of
+// The address record the ops of `Net` take and `local_addr_errno` and `peer_addr_errno` write, one `const` per field of
 // `syntax::AddrField` (tests/std.rs `record_layouts_match_the_device`): the family byte, the port
 // little-endian, the IPv4 octets in order; `ADDR_LEN` bytes, the family `ADDR_IPV4`.
 const ADDR_FAMILY: usize = 0;
@@ -65,6 +65,16 @@ impl Addr {
     /// host, loopback included, so other hosts reach it; a connection to it goes to this host.
     pub const fn any(port: u16) -> Addr {
         Addr { ip: 0u32, port: port }
+    }
+
+    /// The address record (`std::device`) of it, which the ops of [`Net`] take: the family 4, a
+    /// zero, the port little-endian, the four octets in order.
+    pub fn record(self) -> [u8; ADDR_LEN] {
+        let b = [0u8; ADDR_LEN];
+        b[ADDR_FAMILY] = ADDR_IPV4;
+        store_le(&mut b, ADDR_PORT, self.port);
+        store_be(&mut b, ADDR_IP, self.ip);
+        b
     }
 
     // Decision 10506: Rust's `SocketAddrV4::from_str` (core/src/net/parser.rs), byte for byte.
@@ -149,12 +159,12 @@ impl Eq for Addr = DeriveEq;
 /// refused (`ConnectionRefused`) when there is none, whatever the address. A listener may bind
 /// any address there; on a real host one the host does not have is `AddrNotAvailable`.
 pub effect Net : Tasks + Fs default portable migrates cross {
-    /// [`Listener::bind`].
-    once fn listen_errno(addr: Addr, backlog: Int) -> Result<Fd, Int>;
+    /// [`Listener::bind`], of the address record `addr` ([`Addr::record`]).
+    once fn listen_errno(addr: &[u8], backlog: Int) -> Result<Fd, Int>;
     /// [`Listener::accept`].
     once fn accept_errno(l: &Fd) -> Result<Fd, Int>;
-    /// [`Socket::connect`].
-    once fn connect_errno(addr: Addr) -> Result<Fd, Int>;
+    /// [`Socket::connect`], to the address record `addr` ([`Addr::record`]).
+    once fn connect_errno(addr: &[u8]) -> Result<Fd, Int>;
     /// [`Socket::recv`].
     once fn recv_errno(fd: &Fd, b: &mut [u8]) -> Result<usize, Int>;
     /// [`Socket::send`].
@@ -256,7 +266,7 @@ impl Listener {
     /// reads back: a test's server that needs no fixed port (`Listener::bind(Addr::loopback(0),
     /// 16)`).
     pub fn bind(addr: Addr, backlog: Int) -> Result<Listener, ErrorKind> with Net {
-        Ok(Listener { fd: kinded(listen_errno(addr, backlog))? })
+        Ok(Listener { fd: kinded(listen_errno(&addr.record(), backlog))? })
     }
 
     /// The next connection.
@@ -324,7 +334,7 @@ pub struct Socket {
 impl Socket {
     /// A connection to the listener at `addr`.
     pub fn connect(addr: Addr) -> Result<Socket, ErrorKind> with Net {
-        Ok(Socket { fd: kinded(connect_errno(addr))? })
+        Ok(Socket { fd: kinded(connect_errno(&addr.record()))? })
     }
 
     /// Reads into `b`: the count read, 0 at end of stream, at most `b.len()` (a larger answer is
@@ -555,12 +565,12 @@ pub handler Evented(
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    once fn listen_errno(addr: Addr, backlog: Int) cont k {
+    once fn listen_errno(addr: &[u8], backlog: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_listen(addr.ip, addr.port, backlog))
+            slot_submit(self.s, w, k, op_listen(addr, backlog, 0))
         }
     }
     once fn accept_errno(l: &Fd) cont k {
@@ -568,15 +578,15 @@ pub handler Evented(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_accept(l))
+            slot_submit(self.s, w, k, op_accept(l, NO_DEADLINE))
         }
     }
-    once fn connect_errno(addr: Addr) cont k {
+    once fn connect_errno(addr: &[u8]) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_connect(addr.ip, addr.port))
+            slot_submit(self.s, w, k, op_connect(addr, NO_DEADLINE))
         }
     }
     once fn recv_errno(fd: &Fd, b: &mut [u8]) cont k {
@@ -584,29 +594,29 @@ pub handler Evented(
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_recv(fd, b))
+            slot_submit(self.s, w, k, op_recv(fd, b, NO_DEADLINE))
         }
     }
     once fn send_errno(fd: &Fd, b: &[u8]) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
-            match sys_try(op_send(fd, b)) {
+            match sys_try(op_send(fd, b, NO_DEADLINE)) {
                 Some(r) => resume k(r),
                 None => {
                     let w = slot_new(self.s);
-                    slot_submit(self.s, w, k, op_send(fd, b));
+                    slot_submit(self.s, w, k, op_send(fd, b, NO_DEADLINE));
                     ()
                 },
             }
         }
     }
-    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_openat(dir, path, flags))
+            slot_submit(self.s, w, k, op_openat(dir, path, flags, mode))
         }
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
@@ -641,12 +651,12 @@ pub handler Evented(
             slot_submit(self.s, w, k, op_size(f))
         }
     }
-    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+    once fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_mkdirat(dir, path))
+            slot_submit(self.s, w, k, op_mkdirat(dir, path, mode))
         }
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
@@ -657,12 +667,28 @@ pub handler Evented(
             slot_submit(self.s, w, k, op_removeat(dir, path))
         }
     }
-    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) cont k {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             cancel k
         } else {
             let w = slot_new(self.s);
-            slot_submit(self.s, w, k, op_renameat(dir, from, to))
+            slot_submit(self.s, w, k, op_renameat(dir, from, to, how))
+        }
+    }
+    once fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_linkat(dir, from, to))
+        }
+    }
+    once fn set_len_errno(f: &Fd, len: usize, reserve: Int) cont k {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            cancel k
+        } else {
+            let w = slot_new(self.s);
+            slot_submit(self.s, w, k, op_set_size(f, len, reserve))
         }
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
@@ -736,6 +762,11 @@ pub handler Evented(
             let w = slot_new(self.s);
             slot_submit(self.s, w, k, op_symlinkat(dir, original, link))
         }
+    }
+    linear fn lock_errno(f: &Fd, how: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_lock(f, how));
+        ()
     }
     linear fn close_errno(fd: Fd) cont k {
         let w = slot_new(self.s);
@@ -915,46 +946,46 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
     fn cancel(g: &Group) {
         slot_group_cancel(self.s, g)
     }
-    tail fn listen_errno(addr: Addr, backlog: Int) {
+    tail fn listen_errno(addr: &[u8], backlog: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_listen(addr.ip, addr.port, backlog))
+            sys_run(op_listen(addr, backlog, 0))
         }
     }
     tail fn accept_errno(l: &Fd) {
         if slot_group_cancelled(self.s) { return Err(125) };
-        match sys_run_in(self.s, op_accept(l)) {
+        match sys_run_in(self.s, op_accept(l, NO_DEADLINE)) {
             Some(r) => r,
             None => Err(125),
         }
     }
-    tail fn connect_errno(addr: Addr) {
+    tail fn connect_errno(addr: &[u8]) {
         if slot_group_cancelled(self.s) { return Err(125) };
-        match sys_run_in(self.s, op_connect(addr.ip, addr.port)) {
+        match sys_run_in(self.s, op_connect(addr, NO_DEADLINE)) {
             Some(r) => r,
             None => Err(125),
         }
     }
     tail fn recv_errno(fd: &Fd, b: &mut [u8]) {
         if slot_group_cancelled(self.s) { return Err(125) };
-        match sys_run_in(self.s, op_recv(fd, b)) {
+        match sys_run_in(self.s, op_recv(fd, b, NO_DEADLINE)) {
             Some(r) => r,
             None => Err(125),
         }
     }
     tail fn send_errno(fd: &Fd, b: &[u8]) {
         if slot_group_cancelled(self.s) { return Err(125) };
-        match sys_run_in(self.s, op_send(fd, b)) {
+        match sys_run_in(self.s, op_send(fd, b, NO_DEADLINE)) {
             Some(r) => r,
             None => Err(125),
         }
     }
-    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int) {
+    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_openat(dir, path, flags))
+            sys_run(op_openat(dir, path, flags, mode))
         }
     }
     tail fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) {
@@ -981,11 +1012,11 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
             sys_run(op_size(f))
         }
     }
-    tail fn mkdir_errno(dir: &Fd, path: &[u8]) {
+    tail fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_mkdirat(dir, path))
+            sys_run(op_mkdirat(dir, path, mode))
         }
     }
     tail fn remove_errno(dir: &Fd, path: &[u8]) {
@@ -995,11 +1026,25 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
             sys_run(op_removeat(dir, path))
         }
     }
-    tail fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) {
+    tail fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) {
         if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
             Err(125)
         } else {
-            sys_run(op_renameat(dir, from, to))
+            sys_run(op_renameat(dir, from, to, how))
+        }
+    }
+    tail fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_linkat(dir, from, to))
+        }
+    }
+    tail fn set_len_errno(f: &Fd, len: usize, reserve: Int) {
+        if self.stopped.load(SeqCst) || slot_group_cancelled(self.s) {
+            Err(125)
+        } else {
+            sys_run(op_set_size(f, len, reserve))
         }
     }
     tail fn list_errno(dir: &Fd, b: &mut [u8], at: usize) {
@@ -1064,6 +1109,9 @@ pub handler Blocking(s: Slots<Unit, once>, stopped: Atomic<Bool>): shared strict
         } else {
             sys_run(op_symlinkat(dir, original, link))
         }
+    }
+    tail fn lock_errno(f: &Fd, how: Int) {
+        sys_run(op_lock(f, how))
     }
     tail fn close_errno(fd: Fd) {
         sys_run(op_close(fd))

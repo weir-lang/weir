@@ -1,44 +1,147 @@
-// `std::fs::Dir::append` under `std::memfs`'s `MemFs`: a missing file is created and written at
-// 0, a second open writes after what the first left, and `position` starts at the file's length;
-// the file reads back as both writes in order.
-use std::fs::{Fs, Dir};
+// `std::fs::Dir::append` under `std::memfs`: writes through several open files of one log each go to
+// the end it has then, cut short or not, a truncation in between included; `append_with`'s
+// permissions; a signal in the middle of a record; a failed write with every operation failing in turn; and an `Appender` as
+// the sink of a `WriteBuffer`, one write a record.
+use std::buf::{Buf};
 use std::error::{ErrorKind};
+use std::fs::{Dir, Fs, Permissions};
+use std::io::{WriteBuffer};
 use std::memfs::{MemFs, root};
-use std::string::{println};
+use std::sim::{failing};
+use std::string::{print};
+use std::test::{assert, assert_eq};
 
-// Appends `line` to `path` beneath `dir` and closes it; answers the cursor it started at.
-fn log(dir: &Dir, path: &[u8], line: &[u8]) -> Result<usize, ErrorKind> with Fs {
-    let w = dir.append(path)?;
-    let at = w.position();
-    if let Err(e) = w.write_all(line) {
-        let _ = w.close();
-        return Err(e)
-    };
-    w.close()?;
-    Ok(at)
+// Three records by two writers, the second write of all cut after three bytes.
+fn beside(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    let (a, b) = (dir.append(b"log")?, dir.append(b"log")?);
+    a.write_all(b"one\n")?;
+    b.write_all(b"two\n")?;
+    a.write_all(b"three\n")?;
+    a.close()?;
+    b.close()
 }
 
-// Two appends, then the file read back.
-fn run(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Stdout {
-    let a = log(dir, b"log.txt", b"one\n")?;
-    let b = log(dir, b"log.txt", b"two\n")?;
-    if a == 0 && b == 4 { event("at 0, then at 4") };
-    let all = dir.read_all(b"log.txt")?;
-    println(&all);
+fn main() with Alloc, Loopback, Panic, Stdout {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    dir.write_all(b"log", b"zero\n").expect("the log");
+    beside(&dir).expect("appended");
+    print(&dir.read_all(b"log").expect("read"))
+}
+
+// Writes at most three bytes at a time.
+handler Threes: shared strict cross for Fs with Fs portable, Alloc portable {
+    fn write_at_errno(f, b, off) {
+        let n = if b.len() < 3 { b.len() } else { 3 };
+        write_at_errno(f, &b[..n], off)
+    }
+    ..Fs
+}
+
+// A write interrupted after the first piece of each record.
+handler Signals(n: &Atomic<Int>): shared strict cross for Fs with Fs portable, Alloc portable {
+    fn write_at_errno(f, b, off) {
+        if self.n.fetch_add(1, SeqCst) % 3 == 1 { return Err(4) };
+        write_at_errno(f, if 2 < b.len() { &b[..2] } else { b }, off)
+    }
+    ..Fs
+}
+
+#[test]
+fn a_signal_leaves_no_half_of_a_record() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let n = atomic(0);
+    {
+        with Signals(&n);
+        assert_eq(beside(&dir), Ok(()))
+    };
+    assert(dir.read_all(b"log") == Ok(Buf::from_slice(b"one\ntwo\nthree\n")), "each whole")
+}
+
+fn cut(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Alloc portable, Panic {
+    with Threes { beside(dir)? };
+    assert(dir.read_all(b"log")? == Buf::from_slice(b"one\ntwo\nthree\n"), "in order");
+    // The end is where the file has it: after a cut by another hand, there.
+    let a = dir.append(b"log")?;
+    let w = dir.open_rw(b"log")?;
+    w.set_len(4)?;
+    a.write_all(b"2\n")?;
+    assert_eq(a.size(), Ok(6));
+    a.close()?;
+    w.close()?;
+    assert(dir.read_all(b"log")? == Buf::from_slice(b"one\n2\n"), "after the cut");
     Ok(())
 }
 
-fn main() -> usize with Alloc, Loopback, Stdout {
-    with MemFs(slots()) {
-        if let Ok(r) = root() {
-            if run(&r).is_ok() { event("both appended") };
-        }
-    };
-    0
+#[test]
+fn a_write_goes_to_the_end_there_is() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(cut(&root().expect("a root")), Ok(()))
 }
 
+fn made(dir: &Dir) -> Result<Unit, ErrorKind> with Fs, Free, Panic {
+    dir.append_with(b"n", Permissions::from_mode(0o600))?.close()?;
+    assert_eq(dir.metadata(b"n")?.permissions().mode(), 0o600);
+    // One that stands there keeps its permissions and its bytes.
+    let a = dir.append(b"n")?;
+    a.write_all(b"x")?;
+    a.close()?;
+    assert_eq(dir.metadata(b"n")?.permissions().mode(), 0o600);
+    assert_eq(dir.metadata(b"n")?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_log_is_made_as_asked() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    assert_eq(made(&root().expect("a root")), Ok(()))
+}
+
+#[test]
+fn a_failed_append_is_an_error() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    let n = 0;
+    loop {
+        let _ = dir.remove(b"log");
+        let (got, failed) = failing(n, 5, || beside(&dir));
+        if !failed {
+            assert_eq(got, Ok(()));
+            break
+        };
+        assert_eq(got, Err(InputOutputError));
+        n += 1
+    };
+    assert_eq(n, 7)
+}
+
+fn gathered(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    let log = dir.append(b"log")?;
+    let w = WriteBuffer::new();
+    for i in 0..3 {
+        w.write_all(b"n=", |b| log.write(b))?;
+        w.write_fmt(f"{i}\n", |b| log.write(b))?;
+        w.flush(|b| log.write(b))?
+    };
+    w.finish(|b| log.write(b))?;
+    log.close()
+}
+
+#[test]
+fn a_record_is_gathered_and_written_once() with Alloc, Loopback, Panic {
+    with MemFs(slots());
+    let dir = root().expect("a root");
+    // Three opens and closes apart, the writes are operations 1 to 3 and the close the 4th.
+    let (got, more) = failing(5, 5, || gathered(&dir));
+    assert_eq(got, Ok(()));
+    assert_eq(more, false);
+    assert(dir.read_all(b"log") == Ok(Buf::from_slice(b"n=0\nn=1\nn=2\n")), "each whole")
+}
+
+//> zero
 //> one
 //> two
-//>
-//> outcome: value 0
-//> trace: at 0, then at 4, both appended
+//> three
+//> outcome: value ()
+//> trace:

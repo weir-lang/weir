@@ -12,7 +12,7 @@ fn main[sy: Sys]() -> Int {
         Ok(d) => {
             let name: Array[1] u8 = array_repeat(0u8, 1);
             let named = byte_put(array_view_mut(&mut name), 0, 102u8);
-            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15)) {
+            let r = match sys_run[sy](op_openat(&d, array_view(&name), 15, 0o644)) {
                 Ok(fd) => {
                     let a = sys_run[sy](op_write_at(&fd, array_view(&two), 16777214usize));
                     let b = sys_run[sy](op_write_at(&fd, array_view(&empty), 16777217usize));

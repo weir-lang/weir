@@ -9,9 +9,9 @@ effect Dev {
     tail op waker() -> Waker;
     once op nap(w: Waker, ns: Int) -> Unit;
     once op snooze(w: Waker, ns: Int) -> Unit;
-    once op listen(w: Waker, port: u16, backlog: Int) -> Result<Fd, Int>;
+    once op listen(w: Waker, at: &Slice u8, backlog: Int) -> Result<Fd, Int>;
     once op accept(w: Waker, l: &Fd) -> Result<Fd, Int>;
-    once op connect(w: Waker, port: u16) -> Result<Fd, Int>;
+    once op connect(w: Waker, at: &Slice u8) -> Result<Fd, Int>;
     linear op close(w: Waker, fd: Fd) -> Result<Unit, Int>;
     tail op spawn(f: held fn() -> Unit) -> Unit;
 }
@@ -19,9 +19,9 @@ handler Mixed[rx: Reactor, lb: Loopback, th: Threads](s: Slots[Unit, once]) for 
     tail waker() { slot_new(self.s) }
     once nap(w: Waker, ns: Int) cont k { slot_submit[rx](self.s, w, k, op_timeout(ns)) }
     once snooze(w: Waker, ns: Int) cont k { slot_submit[lb](self.s, w, k, op_timeout(ns)) }
-    once listen(w: Waker, port: u16, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(0x7f000001u32, port, backlog)) }
-    once accept(w: Waker, l: &Fd) cont k { slot_submit[lb](self.s, w, k, op_accept(l)) }
-    once connect(w: Waker, port: u16) cont k { slot_submit[lb](self.s, w, k, op_connect(0x7f000001u32, port)) }
+    once listen(w: Waker, at: &Slice u8, backlog: Int) cont k { slot_submit[lb](self.s, w, k, op_listen(at, backlog, 0)) }
+    once accept(w: Waker, l: &Fd) cont k { slot_submit[lb](self.s, w, k, op_accept(l, 9223372036854775807)) }
+    once connect(w: Waker, at: &Slice u8) cont k { slot_submit[lb](self.s, w, k, op_connect(at, 9223372036854775807)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[lb](self.s, w, k, op_close(fd)) }
     tail spawn(f: fn() -> Unit) { slot_push_ready(self.s, task(f)) }
     finally {
@@ -56,11 +56,11 @@ fn main[rx: Reactor, lb: Loopback, th: Threads, al: Alloc]() -> Int {
             ()
         });
         ex.spawn(|| -> Unit {
-            match ex.listen(ex.waker(), 7, 1) {
+            match ex.listen(ex.waker(), b"\x04\x00\x07\x00\x7f\x00\x00\x01", 1) {
                 Ok(l) => {
                     ex.spawn(|| -> Unit {
                         ex.nap(ex.waker(), 1000000);
-                        match ex.connect(ex.waker(), 7) {
+                        match ex.connect(ex.waker(), b"\x04\x00\x07\x00\x7f\x00\x00\x01") {
                             Ok(c) => { ex.close(ex.waker(), c); () },
                             Err(e) => (),
                         }

@@ -10,8 +10,8 @@ use std::cmp::{DeriveEq, Eq};
 use std::deque::{Deque};
 use std::id::{DeriveId, Id, Table};
 use std::result::{catch};
-use rt::simfs::{Access, NodeId, Opened, Refused, Stat, Told, Tree};
-use rt::simfs::{EBADF, EINVAL, EIO, EISDIR, ERANGE};
+use rt::simfs::{Access, NodeId, Opened, Refused, Rename, Stat, Told, Tree};
+use rt::simfs::{EAGAIN, EBADF, EINVAL, EIO, EISDIR, ENOSYS, ERANGE};
 
 const ESPIPE: Refused = Refused::Errno(29);
 const EPIPE: Refused = Refused::Errno(32);
@@ -33,6 +33,11 @@ impl Eq for Handle = DeriveEq;
 
 // ── Addresses ──
 
+// A wait's deadline, which no simulated wait has yet.
+pub fn forever(until: i64) with Throw<Refused> {
+    if until != i64::MAX { throw(ENOSYS) }
+}
+
 pub struct Addr: forget copy {
     pub ip: u32,
     pub port: u16,
@@ -44,6 +49,15 @@ const ANY: u32 = 0;
 const LOOPBACK: u32 = 0x7f00_0001;
 
 impl Addr {
+    // Of the record `b` starts with (docs/systems.md §27.2).
+    pub fn of_record(b: &[u8]) -> Addr with Throw<Refused> {
+        match b {
+            [4, 0, ..] if 8 <= b.len() => Addr { ip: load_be(b, 4), port: load_le(b, 2) },
+            [6, 0, ..] if 24 <= b.len() => throw(ENOSYS),
+            _ => throw(EINVAL),
+        }
+    }
+
     // Whether two sockets, one at each, would share an address.
     fn overlaps(self, o: Addr) -> Bool {
         self.port == o.port && (self.ip == o.ip || self.ip == ANY || o.ip == ANY)
@@ -228,6 +242,10 @@ struct OpenFile {
     node: NodeId,
     read: Bool,
     write: Bool,
+    // Whether each write through it goes at the file's end.
+    append: Bool,
+    // Its lock, as `op_lock` numbers one: none 0, shared 1, exclusive 2.
+    lock: i64,
     // Whether a write through it is not synced, which its close does.
     dirty: Bool,
     // The file's bytes as a mapping took them.
@@ -419,9 +437,15 @@ impl Sim {
     }
 
     // Port 0 is one the device picks.
-    pub fn listen(&mut self, addr: Addr, backlog: i64) -> Handle with Alloc, Panic, Throw<Refused> {
+    pub fn listen(&mut self, addr: Addr, backlog: i64, flags: i64) -> Handle with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !(flags is 0 | 1) { throw(EINVAL) };
         let backlog = usize::try_from(backlog) ?? 0;
         if backlog == 0 { throw(EINVAL) };
+        if flags != 0 { throw(ENOSYS) };
         if addr.port == 0 { addr.port = self.ports.free() ?? throw(EADDRINUSE) };
         if self.is_taken(addr) { throw(EADDRINUSE) };
         self.ports.hold(addr.port);
@@ -588,14 +612,15 @@ impl Sim {
         self.add(Desc::Dir(n), owes)
     }
 
-    pub fn open(&mut self, dir: Handle, path: &[u8], flags: i64) -> Handle with
+    pub fn open(&mut self, dir: Handle, path: &[u8], flags: i64, mode: i64) -> Handle with
         Alloc,
         Panic,
         Throw<Refused>,
     {
         let dir = self.dir(dir);
         let how = Access::of(flags) ?? throw(EINVAL);
-        match self.tree.open(dir, path, how) {
+        if mode & !0o777 != 0 { throw(EINVAL) };
+        match self.tree.open(dir, path, how, mode.wrap()) {
             Dir(n) => self.open_dir(n),
             File(n) => {
                 let snapshot = if how.map {
@@ -603,28 +628,73 @@ impl Sim {
                 } else {
                     Buf::new()
                 };
-                let Access { read, write, .. } = how;
-                let f = OpenFile { node: n, read, write, dirty: false, snapshot };
+                let Access { read, write, append, .. } = how;
+                let f = OpenFile { node: n, read, write, append, lock: 0, dirty: false, snapshot };
                 let owes = self.tree.owes(n);
                 self.add(Desc::File(f), owes)
             },
         }
     }
 
-    pub fn mkdir(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
-        self.tree.mkdir(self.dir(dir), path)
+    pub fn mkdir(&mut self, dir: Handle, path: &[u8], mode: i64) with Alloc, Panic, Throw<Refused> {
+        if mode & !0o777 != 0 { throw(EINVAL) };
+        self.tree.mkdir(self.dir(dir), path, mode.wrap())
     }
 
     pub fn remove(&mut self, dir: Handle, path: &[u8]) with Alloc, Panic, Throw<Refused> {
         self.tree.remove(self.dir(dir), path)
     }
 
-    pub fn rename(&mut self, dir: Handle, from: &[u8], to: &[u8]) with
+    pub fn rename(&mut self, dir: Handle, from: &[u8], to: &[u8], how: i64) with
         Alloc,
         Panic,
         Throw<Refused>,
     {
-        self.tree.rename(self.dir(dir), from, to)
+        let how = Rename::of(how) ?? throw(EINVAL);
+        self.tree.rename(self.dir(dir), from, to, how)
+    }
+
+    pub fn link(&mut self, dir: Handle, from: &[u8], to: &[u8]) with Alloc, Panic, Throw<Refused> {
+        self.tree.link(self.dir(dir), from, to)
+    }
+
+    // Makes `fd`'s file `len` bytes long. `reserve` is checked and no more: the tree has no blocks.
+    pub fn set_size(&mut self, fd: Handle, len: usize, reserve: i64) with
+        Alloc,
+        Panic,
+        Throw<Refused>,
+    {
+        if !is_offset(len) || !(reserve is 0 | 1) { throw(EINVAL) };
+        let n = match self.desc(fd) {
+            Some(File(f)) if f.write => f.node,
+            None => throw(NOT_OPEN),
+            _ => throw(EINVAL),
+        };
+        if self.tree.resize(n, len) && let File(f) = &mut self.rows.at_mut(fd).desc {
+            f.dirty = true
+        }
+    }
+
+    // Gives `fd` the lock `how` of its file in place of the one it has, which it loses too where another
+    // descriptor's refuses it, as Linux's `flock` does.
+    pub fn lock(&mut self, fd: Handle, how: i64) with Panic, Throw<Refused> {
+        if !(0 <= how <= 2) { throw(EINVAL) };
+        let n = match self.desc(fd) {
+            Some(File(f)) => f.node,
+            Some(Dir(_)) => throw(EISDIR),
+            None => throw(NOT_OPEN),
+            _ => throw(EINVAL),
+        };
+        let refused = false;
+        for other in self.rows.ids() {
+            if other == fd { continue };
+            if let File(f) = &self.rows.at(other).desc && f.node == n {
+                // Two locks go together where neither is exclusive.
+                refused |= f.lock != 0 && how != 0 && 2 < f.lock + how
+            }
+        };
+        if let File(f) = &mut self.rows.at_mut(fd).desc { f.lock = if refused { 0 } else { how } };
+        if refused { throw(EAGAIN) }
     }
 
     pub fn symlink(&mut self, dir: Handle, target: &[u8], path: &[u8]) with
@@ -730,7 +800,12 @@ impl Sim {
         Panic,
         Throw<Refused>,
     {
-        self.tree.write(self.at(fd, off, from.len(), true), off, from);
+        let n = self.at(fd, off, from.len(), true);
+        let off = match self.desc(fd) {
+            Some(File(f)) if f.append => self.tree.bytes(n).len(),
+            _ => off,
+        };
+        self.tree.write(n, off, from);
         if !from.is_empty() && let File(f) = &mut self.rows.at_mut(fd).desc { f.dirty = true };
         from.len()
     }

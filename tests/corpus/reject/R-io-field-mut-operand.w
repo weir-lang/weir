@@ -9,8 +9,8 @@ effect Net {
 }
 handler Pool[rx: Reactor](s: Slots[Unit, once], b: &mut Slice u8) for Net shared strict cross {
     tail waker() { slot_new(self.s) }
-    once accept(w: Waker, l: &Fd) cont k { slot_submit[rx](self.s, w, k, op_accept(l)) }
-    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_submit[rx](self.s, w, k, op_recv(c, self.b)) }
+    once accept(w: Waker, l: &Fd) cont k { slot_submit[rx](self.s, w, k, op_accept(l, 9223372036854775807)) }
+    once recv(w: Waker, c: &Fd, b: &mut Slice u8) cont k { slot_submit[rx](self.s, w, k, op_recv(c, self.b, 9223372036854775807)) }
     finally { slot_drop(self.s) }
 }
 // --- case ---

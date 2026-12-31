@@ -30,22 +30,22 @@ fn main[sy: Sys, p: Panic]() -> Int {
     put_str[p](array_view_mut(&mut up), 0, "..");
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            let made = match sys_run[sy](op_mkdirat(&d, array_view(&dn))) { Ok(u) => 0, Err(e) => e };
-            let created = opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 6)));
-            check(made +% created +% opened[sy](sys_run[sy](op_openat(&d, array_view(&inside), 1))), 0, "inside");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&abs), 1))), 18, "absolute: EXDEV");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&above), 1))), 18, "above: EXDEV");
-            let through = match sys_run[sy](op_openat(&d, array_view(&f), 1)) {
+            let made = match sys_run[sy](op_mkdirat(&d, array_view(&dn), 0o755)) { Ok(u) => 0, Err(e) => e };
+            let created = opened[sy](sys_run[sy](op_openat(&d, array_view(&f), 6, 0o644)));
+            check(made +% created +% opened[sy](sys_run[sy](op_openat(&d, array_view(&inside), 1, 0o644))), 0, "inside");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&abs), 1, 0o644))), 18, "absolute: EXDEV");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&above), 1, 0o644))), 18, "above: EXDEV");
+            let through = match sys_run[sy](op_openat(&d, array_view(&f), 1, 0o644)) {
                 Ok(fd) => {
-                    let r = opened[sy](sys_run[sy](op_openat(&fd, array_view(&f), 1)));
+                    let r = opened[sy](sys_run[sy](op_openat(&fd, array_view(&f), 1, 0o644)));
                     sys_run[sy](op_close(fd));
                     r
                 },
                 Err(e) => 0
             };
             check(through, 20, "through a file: ENOTDIR");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&empty), 1))), 2, "empty: ENOENT");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&nul), 1))), 22, "NUL: EINVAL");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&empty), 1, 0o644))), 2, "empty: ENOENT");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&nul), 1, 0o644))), 22, "NUL: EINVAL");
             let removed = match sys_run[sy](op_removeat(&d, array_view(&up))) { Ok(u) => 0, Err(e) => e };
             check(removed, 22, "remove ..: EINVAL");
             sys_run[sy](op_close(d));
@@ -89,25 +89,25 @@ fn main[sy: Sys, p: Panic]() -> Int {
 //|     up.put_str(0, "..");
 //|     match sys_run(op_cwd()) {
 //|         Ok(d) => {
-//|             let made = match sys_run(op_mkdirat(&d, &dn)) {
+//|             let made = match sys_run(op_mkdirat(&d, &dn, 0o755)) {
 //|                 Ok(u) => 0,
 //|                 Err(e) => e,
 //|             };
-//|             let created = opened(sys_run(op_openat(&d, &f, 6)));
-//|             check(made +% created +% opened(sys_run(op_openat(&d, &inside, 1))), 0, "inside");
-//|             check(opened(sys_run(op_openat(&d, &abs, 1))), 18, "absolute: EXDEV");
-//|             check(opened(sys_run(op_openat(&d, &above, 1))), 18, "above: EXDEV");
-//|             let through = match sys_run(op_openat(&d, &f, 1)) {
+//|             let created = opened(sys_run(op_openat(&d, &f, 6, 0o644)));
+//|             check(made +% created +% opened(sys_run(op_openat(&d, &inside, 1, 0o644))), 0, "inside");
+//|             check(opened(sys_run(op_openat(&d, &abs, 1, 0o644))), 18, "absolute: EXDEV");
+//|             check(opened(sys_run(op_openat(&d, &above, 1, 0o644))), 18, "above: EXDEV");
+//|             let through = match sys_run(op_openat(&d, &f, 1, 0o644)) {
 //|                 Ok(fd) => {
-//|                     let r = opened(sys_run(op_openat(&fd, &f, 1)));
+//|                     let r = opened(sys_run(op_openat(&fd, &f, 1, 0o644)));
 //|                     sys_run(op_close(fd));
 //|                     r
 //|                 },
 //|                 Err(e) => 0,
 //|             };
 //|             check(through, 20, "through a file: ENOTDIR");
-//|             check(opened(sys_run(op_openat(&d, &empty, 1))), 2, "empty: ENOENT");
-//|             check(opened(sys_run(op_openat(&d, &nul, 1))), 22, "NUL: EINVAL");
+//|             check(opened(sys_run(op_openat(&d, &empty, 1, 0o644))), 2, "empty: ENOENT");
+//|             check(opened(sys_run(op_openat(&d, &nul, 1, 0o644))), 22, "NUL: EINVAL");
 //|             let removed = match sys_run(op_removeat(&d, &up)) {
 //|                 Ok(u) => 0,
 //|                 Err(e) => e,

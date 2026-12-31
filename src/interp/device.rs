@@ -2,8 +2,8 @@
 //! their completion order, cancel race, faults and short counts.
 
 use super::desc::{
-    Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOTCONN, ENOTSOCK, EPIPE, LOOPBACK,
-    Listener, Shut, Side, SockAddr,
+    Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOSYS, ENOTCONN, ENOTSOCK, EPIPE,
+    LOOPBACK, Listener, Shut, Side, SockAddr,
 };
 use super::explain::How;
 use super::files::ERANGE;
@@ -51,7 +51,7 @@ fn short_of(full: usize, r: i64) -> usize {
 }
 
 /// The offset operand of a file op: a `usize`, never negative.
-fn file_off(v: &Value<'_>) -> R<usize> {
+pub(super) fn file_off(v: &Value<'_>) -> R<usize> {
     usize::try_from(bytes::int_arg(v)?).or_else(|_| ill("a device offset is negative"))
 }
 
@@ -242,11 +242,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         let conn = |v: &Value<'p>| self.fd_of(v).ok().and_then(|c| self.conn(c));
         let full = match (e.op, e.args.as_slice()) {
-            (DeviceOp::Recv, [fd, buf]) => match conn(fd) {
+            (DeviceOp::Recv, [fd, buf, _]) => match conn(fd) {
                 Some(cn) => cn.unread().min(self.span_arg(buf)?.3),
                 None => 0,
             },
-            (DeviceOp::Send, [fd, buf]) => match conn(fd) {
+            (DeviceOp::Send, [fd, buf, _]) => match conn(fd) {
                 Some(cn) if cn.sends() => self.span_arg(buf)?.3,
                 _ => 0,
             },
@@ -259,30 +259,37 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// label, or with `peer` the label of the descriptor its op reaches: a connected socket's
     /// peer for a `recv`, `send` or `poll`, the listener a `connect`'s address names; -1 for any
     /// other op, a socket whose peer closed, or a `connect` no listener serves.
-    pub(super) fn loopback_label(&self, t: Id, j: usize, peer: bool) -> i64 {
+    pub(super) fn loopback_label(&mut self, t: Id, j: usize, peer: bool) -> R<i64> {
         let e = &self.tables[t].view().inflight.get()[j];
         if !peer {
-            return self.conts[e.k].label;
+            return Ok(self.conts[e.k].label);
         }
+        let to = match (e.op, e.args.first()) {
+            (DeviceOp::Connect, Some(addr)) => {
+                let addr = addr.clone();
+                SockAddr::of(&self.path_arg(&addr)?).ok()
+            }
+            _ => None,
+        };
+        let e = &self.tables[t].view().inflight.get()[j];
         // A peer that closed is a closed descriptor (`close_fd`, which set `peer_closed`): -1.
         let at = |f: usize| match &self.fds[f] {
             Desc::Listener(l) => l.label,
             Desc::Conn(cn) => cn.label,
             _ => -1,
         };
-        match (e.op, e.args.as_slice()) {
-            (DeviceOp::Recv | DeviceOp::Send | DeviceOp::Poll, [fd, _]) => {
+        Ok(match (e.op, e.args.as_slice()) {
+            (DeviceOp::Recv | DeviceOp::Send | DeviceOp::Poll, [fd, _, _]) => {
                 match self.fd_of(fd).ok().and_then(|c| self.conn(c)) {
                     Some(cn) => at(cn.peer),
                     None => -1,
                 }
             }
-            (DeviceOp::Connect, [ip, port]) => SockAddr::of(ip, port)
-                .ok()
-                .and_then(|to| self.listener_serving(to))
-                .map_or(-1, |(l, _)| at(l)),
+            (DeviceOp::Connect, _) => {
+                (to.and_then(|to| self.listener_serving(to))).map_or(-1, |(l, _)| at(l))
+            }
             _ => -1,
-        }
+        })
     }
 
     /// `slot_reap` (R-Device): the device completes one in-flight op that `enabled_on` admits,
@@ -633,16 +640,35 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if let Some(errno) = fault {
             return Ok(self.result_val(result_targs(op), Err(Value::Int(errno))));
         }
+        // The operand a deadline is, in the ops that have one.
+        let until = match op {
+            DeviceOp::Accept | DeviceOp::Connect => Some(1),
+            DeviceOp::Recv | DeviceOp::Send | DeviceOp::Poll => Some(2),
+            _ => None,
+        };
+        if let Some(i) = until
+            && bytes::int_arg(&args[i])? != i128::from(i64::MAX)
+        {
+            return Ok(self.result_val(result_targs(op), Err(Value::Int(ENOSYS))));
+        }
         let res: Result<Value<'p>, i64> = match op {
+            DeviceOp::Bind
+            | DeviceOp::SendTo
+            | DeviceOp::RecvFrom
+            | DeviceOp::SetOption
+            | DeviceOp::GetOption
+            | DeviceOp::Resolve => Err(ENOSYS),
             DeviceOp::Close => {
                 let f = self.fd_of(&args[0])?;
                 self.close_fd(f).map(|()| Value::Unit)
             }
-            DeviceOp::Cwd => Ok(self.fs_cwd(loopback)),
+            DeviceOp::Cwd => self.fs_cwd(loopback),
             DeviceOp::Preopen => self.fs_preopen(&args[0], loopback)?,
             DeviceOp::Openat => self.fs_open(&args)?,
             DeviceOp::Mkdirat | DeviceOp::Removeat => self.fs_entry_op(op, &args)?,
-            DeviceOp::Renameat => self.fs_rename(&args)?,
+            DeviceOp::Renameat | DeviceOp::Linkat => self.fs_rename(&args)?,
+            DeviceOp::SetSize => self.fs_set_size(&args)?,
+            DeviceOp::Lock => self.fs_lock(&args)?,
             DeviceOp::Size => self.fs_size(&args[0])?,
             DeviceOp::Sync => self.fs_sync(&args[0])?,
             DeviceOp::List => self.fs_list(&args)?,
@@ -660,10 +686,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 return Ok(Value::Unit);
             }
             DeviceOp::Listen => {
-                let mut addr = SockAddr::of(&args[0], &args[1])?;
-                let Value::Int(backlog) = args[2] else {
-                    return ill("a listen backlog is an integer");
+                let mut addr = match SockAddr::of(&self.path_arg(&args[0])?) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(self.result_val(result_targs(op), Err(Value::Int(e)))),
                 };
+                let (Value::Int(backlog), Value::Int(flags)) = (&args[1], &args[2]) else {
+                    return ill("a listen backlog and flags are integers");
+                };
+                let (backlog, flags) = (*backlog, *flags);
                 // Port 0 binds the lowest free port, which `op_sockname` reads back (§27.7).
                 let picked = match addr.port {
                     0 => self.free_port(),
@@ -679,7 +709,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     })
                 };
                 match picked {
-                    _ if backlog < 1 => Err(EINVAL),
+                    _ if backlog < 1 || !(0..=1).contains(&flags) => Err(EINVAL),
+                    _ if flags != 0 => Err(ENOSYS),
                     None => Err(EADDRINUSE),
                     Some(port) if taken(SockAddr { port, ..addr }) => Err(EADDRINUSE),
                     Some(port) => {
@@ -690,7 +721,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
             }
             DeviceOp::Connect => {
-                let to = SockAddr::of(&args[0], &args[1])?;
+                let to = match SockAddr::of(&self.path_arg(&args[0])?) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(self.result_val(result_targs(op), Err(Value::Int(e)))),
+                };
                 match (self.listener_serving(to), self.free_port()) {
                     _ if to.port == 0 => Err(EINVAL),
                     (None | Some((_, true)), _) => Err(ECONNREFUSED),

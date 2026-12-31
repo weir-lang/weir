@@ -48,6 +48,12 @@ impl Authority {
             | DeviceOp::Recv
             | DeviceOp::Send
             | DeviceOp::Shutdown
+            | DeviceOp::Bind
+            | DeviceOp::SendTo
+            | DeviceOp::RecvFrom
+            | DeviceOp::SetOption
+            | DeviceOp::GetOption
+            | DeviceOp::Resolve
             | DeviceOp::Sockname => self.net = true,
             DeviceOp::Cwd
             | DeviceOp::Preopen
@@ -63,7 +69,10 @@ impl Authority {
             | DeviceOp::Statat
             | DeviceOp::Fstat
             | DeviceOp::Readlinkat
-            | DeviceOp::Symlinkat => self.files = true,
+            | DeviceOp::Symlinkat
+            | DeviceOp::Linkat
+            | DeviceOp::SetSize
+            | DeviceOp::Lock => self.files = true,
             DeviceOp::Close
             | DeviceOp::Poll
             | DeviceOp::Timeout

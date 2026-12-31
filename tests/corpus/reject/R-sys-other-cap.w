@@ -2,5 +2,5 @@
 
 //~ ERROR R-Sys @5
 effect Other { tail op o() -> Int; }
-fn g[o: Other]() -> Int { sys_run[o](op_listen(0x7f000001u32, 1u16, 1)); 1 }
+fn g[o: Other]() -> Int { sys_run[o](op_listen(b"\x04\x00\x01\x00\x7f\x00\x00\x01", 1, 0)); 1 }
 fn main() -> Int { 1 }

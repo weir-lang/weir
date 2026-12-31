@@ -62,6 +62,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("env.iface", include_str!("../std/env.iface")),
     ("error.weir", include_str!("../std/error.weir")),
     ("error.iface", include_str!("../std/error.iface")),
+    ("filelock.weir", include_str!("../std/filelock.weir")),
+    ("filelock.iface", include_str!("../std/filelock.iface")),
     ("fs.weir", include_str!("../std/fs.weir")),
     ("fs.iface", include_str!("../std/fs.iface")),
     ("fun.weir", include_str!("../std/fun.weir")),

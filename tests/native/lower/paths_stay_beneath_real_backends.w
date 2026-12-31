@@ -10,13 +10,13 @@ fn opened[sy: Sys](r: Result<Fd, Int>) -> Int {
         match sys_run[sy](op_cwd()) {
             Ok(d) => {
                 let n = put_str[p](array_view_mut(&mut pb), 0usize, "esc/etc/passwd");
-                let a = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 1)));
+                let a = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, n), 1, 0o644)));
                 let m = put_str[p](array_view_mut(&mut pb), 0usize, "up");
-                let b = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, m), 32)));
+                let b = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, m), 32, 0o644)));
                 let k = put_str[p](array_view_mut(&mut pb), 0usize, "in/f");
-                let c = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, k), 1)));
+                let c = opened[sy](sys_run[sy](op_openat(&d, slice[p](array_view(&pb), 0usize, k), 1, 0o644)));
                 let j = put_str[p](array_view_mut(&mut pb), 0usize, "up/x");
-                let e = match sys_run[sy](op_mkdirat(&d, slice[p](array_view(&pb), 0usize, j))) { Ok(u) => 0, Err(x) => x };
+                let e = match sys_run[sy](op_mkdirat(&d, slice[p](array_view(&pb), 0usize, j), 0o755)) { Ok(u) => 0, Err(x) => x };
                 sys_run[sy](op_close(d));
                 a *% 1000000 +% b *% 10000 +% c *% 100 +% e
             },

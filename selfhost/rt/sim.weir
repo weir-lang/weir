@@ -3,8 +3,8 @@
 use std::id::{Id};
 use std::raw::{ptr_addr, ptr_align_offset, slice_ptr};
 use std::result::{catch};
-use rt::simdev::{Addr, Handle, Sim};
-use rt::simfs::{EINVAL, ENOENT, Refused};
+use rt::simdev::{Addr, Handle, Sim, forever};
+use rt::simfs::{ENOENT, ENOSYS, Refused};
 use rt::sys::{At, Runtime, bytes, bytes_mut, halt};
 
 // rt.c's `WeirPending`. `fd` is where the descriptor is that the operation's first operand names.
@@ -53,6 +53,11 @@ const READLINKAT: i64 = 24;
 const SYMLINKAT: i64 = 25;
 const SHUTDOWN: i64 = 26;
 const SOCKNAME: i64 = 27;
+const LINKAT: i64 = 29;
+const SET_SIZE: i64 = 30;
+const LOCK: i64 = 31;
+const BIND: i64 = 32;
+const RESOLVE: i64 = 37;
 
 // The flag of an open that maps.
 const MAP: i64 = 64;
@@ -95,12 +100,6 @@ fn handle(n: i64) -> Handle with Panic {
 
 // ── Operands ──
 
-// `weir_dev_addr` packs one: the port in the low 16 bits, the IP above them.
-fn address(x: i64) -> Option<Addr> {
-    if x >> 48 != 0 { return None };
-    Some(Addr { ip: (x >> 16).wrap::<u32>(), port: x.wrap::<u16>() })
-}
-
 impl Pending {
     fn handle(&self) -> Handle with Panic {
         handle(*self.fd.get())
@@ -132,13 +131,18 @@ impl Pending {
 
 fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
     match p.op {
+        RECV | SEND | ACCEPT | CONNECT => forever(p.x),
+        POLL => forever(p.y),
+        _ => (),
+    };
+    match p.op {
         RECV => count(s.recv(p.handle(), p.room())),
         SEND => count(s.send(p.handle(), p.view())),
         READ_AT => count(s.read_at(p.handle(), p.offset(), p.room())),
         WRITE_AT => count(s.write_at(p.handle(), p.offset(), p.view())),
         ACCEPT => number(s.accept(p.handle())),
-        LISTEN => number(s.listen(address(p.x) ?? throw(EINVAL), p.y)),
-        CONNECT => number(s.connect(address(p.x) ?? throw(EINVAL))),
+        LISTEN => number(s.listen(Addr::of_record(p.view()), p.x, p.y)),
+        CONNECT => number(s.connect(Addr::of_record(p.view()))),
         POLL => s.poll(p.handle(), p.x),
         SHUTDOWN => done(s.shutdown(p.handle(), p.x)),
         SOCKNAME => count(s.sockname(p.handle(), p.x, p.room())),
@@ -147,12 +151,12 @@ fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
         // A simulated run is handed no directory but the root.
         PREOPEN => throw(ENOENT),
         OPENAT => {
-            let fd = number(s.open(p.handle(), p.view(), p.x));
+            let fd = number(s.open(p.handle(), p.view(), p.x, p.y));
             if p.x & MAP != 0 { fd | MAPPED } else { fd }
         },
-        MKDIRAT => done(s.mkdir(p.handle(), p.view())),
+        MKDIRAT => done(s.mkdir(p.handle(), p.view(), p.x)),
         REMOVEAT => done(s.remove(p.handle(), p.view())),
-        RENAMEAT => done(s.rename(p.handle(), p.view(), p.view2())),
+        RENAMEAT => done(s.rename(p.handle(), p.view(), p.view2(), p.x)),
         SYMLINKAT => done(s.symlink(p.handle(), p.view(), p.view2())),
         READLINKAT => count(s.readlink(p.handle(), p.view(), p.room2())),
         SIZE => count(s.size(p.handle())),
@@ -162,6 +166,10 @@ fn run(s: &mut Sim, p: &Pending) -> i64 with Alloc, Panic, Throw<Refused> {
         FSTAT => count(s.fstat(p.handle(), p.room())),
         // Who completes it moves the clock.
         TIMEOUT => 0,
+        LINKAT => done(s.link(p.handle(), p.view(), p.view2())),
+        SET_SIZE => done(s.set_size(p.handle(), p.offset(), p.y)),
+        LOCK => done(s.lock(p.handle(), p.x)),
+        n if BIND <= n <= RESOLVE => throw(ENOSYS),
         _ => throw(Refused::Ill("unknown device op")),
     }
 }
@@ -232,8 +240,8 @@ export "C" fn weir_rt_sim_close(fd: i64) with Alloc, Panic {
 export "C" fn weir_rt_sim_peer_label(p: &Pending) -> i64 with Alloc, Panic {
     match p.op {
         RECV | SEND | POLL => sim().peer_label(p.handle()),
-        CONNECT => match address(p.x) {
-            Some(to) if to.port != 0 => sim().serving_label(to),
+        CONNECT => match catch(|| Addr::of_record(p.view())) {
+            Ok(to) if to.port != 0 => sim().serving_label(to),
             _ => -1,
         },
         _ => -1,

@@ -13,7 +13,7 @@ effect Dev {
 }
 handler Files[rx: Reactor, th: Threads](s: Slots[Unit, once], d: &Fd, p: &Slice u8) for Dev shared strict cross {
     tail waker() { slot_new(self.s) }
-    once openat(w: Waker, flags: Int) cont k { slot_submit[rx](self.s, w, k, op_openat(self.d, self.p, flags)) }
+    once openat(w: Waker, flags: Int) cont k { slot_submit[rx](self.s, w, k, op_openat(self.d, self.p, flags, 0o644)) }
     once write_at(w: Waker, c: &Fd, b: &Slice u8, off: usize) cont k { slot_submit[rx](self.s, w, k, op_write_at(c, b, off)) }
     once read_at(w: Waker, c: &Fd, b: &mut Slice u8, off: usize) cont k { slot_submit[rx](self.s, w, k, op_read_at(c, b, off)) }
     linear close(w: Waker, fd: Fd) cont k { slot_submit[rx](self.s, w, k, op_close(fd)) }

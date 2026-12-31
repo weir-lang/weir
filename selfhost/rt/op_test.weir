@@ -11,9 +11,19 @@ fn op(code: i64, x: i64, y: i64) -> Op {
     Op { code, fd: 7, buf: 0, len: 0, x, y, buf2: 0, len2: 0 }
 }
 
-// An address as an op has it: the port in the low 16 bits, 127.0.0.1's four above.
-fn packed(ip: u32, port: u16) -> i64 {
-    (u64::from(ip) << 16 | u64::from(port)).wrap::<i64>()
+// The record of an address as an op is lent it (docs/systems.md §27.2).
+fn record(ip: u32, port: u16) -> Buf<u8> with Alloc, Panic {
+    let b: Buf<u8> = Buf::new();
+    b.resize(8, 0);
+    b[0] = 4;
+    store_le(&mut b, 2, port);
+    store_be(&mut b, 4, ip);
+    b
+}
+
+// `code` on the address that `b` holds.
+fn on(code: i64, b: &Buf<u8>, x: i64, y: i64) -> Op {
+    Op { buf: address(b), len: b.len(), ..op(code, x, y) }
 }
 
 #[test]
@@ -21,7 +31,8 @@ fn an_address_is_the_same_to_c_and_back() with Alloc, Panic {
     with XoshiroRandom(Xoshiro::seed(1));
     for _ in 0..200 {
         let (ip, port) = (next_u64().wrap::<u32>(), below(65535).wrap::<u16>() + 1);
-        let Ok(Connect(a)) = Request::read(&op(CONNECT, packed(ip, port), 0)) else {
+        let from = record(ip, port);
+        let Ok(Connect(a)) = Request::read(&on(CONNECT, &from, i64::MAX, 0)) else {
             Panic.panic("an address")
         };
         let [first, rest] = a.sockaddr();
@@ -33,23 +44,16 @@ fn an_address_is_the_same_to_c_and_back() with Alloc, Panic {
         assert_eq(rest, 0);
         let b = Address::of_sockaddr([first, rest]).expect("an address");
         assert_eq(b.sockaddr()[0], first);
-        let [family, _, low, high, i, _, _, l] = b.record();
-        assert_eq(family, 4);
-        assert_eq(u16::from(low) | u16::from(high) << 8, port);
-        assert_eq((i, l), ((ip >> 24).wrap::<u8>(), ip.wrap::<u8>()))
+        assert(&b.record()[..] == &from[..], "the record it came as")
     }
     assert(Address::of_sockaddr([10, 0]) is None, "another family")
 }
 
 #[test]
-fn an_operand_outside_its_domain_is_refused() with Panic, Free {
+fn an_operand_outside_its_domain_is_refused() with Alloc, Panic {
     for (code, x, y) in [
         (READ_AT, -1, 0),
         (WRITE_AT, -1, 0),
-        (CONNECT, packed(1, 0), 0),
-        (CONNECT, 1 << 48, 0),
-        (LISTEN, packed(1, 80), 0),
-        (LISTEN, -1, 1),
         (POLL, 0, 0),
         (POLL, 2, 0),
         (SHUTDOWN, 3, 0),
@@ -58,9 +62,20 @@ fn an_operand_outside_its_domain_is_refused() with Panic, Free {
         (STATAT, 2, 0),
         (99, 0, 0),
     ] { assert_eq(Request::read(&op(code, x, y)).err(), Some(EINVAL)) };
-    assert(Request::read(&op(LISTEN, packed(0, 0), 1)).is_ok(), "any port will do to listen");
+    let (none, some, cut, odd) = (record(1, 0), record(1, 80), record(1, 80), record(1, 80));
+    cut.truncate(7);
+    odd[0] = 2;
+    for (code, b, x, y) in [
+        (CONNECT, &none, i64::MAX, 0),
+        (CONNECT, &cut, i64::MAX, 0),
+        (CONNECT, &odd, i64::MAX, 0),
+        (LISTEN, &some, 0, 0),
+        (LISTEN, &some, 1, 2),
+        (LISTEN, &cut, 1, 0),
+    ] { assert_eq(Request::read(&on(code, b, x, y)).err(), Some(EINVAL)) };
+    assert(Request::read(&on(LISTEN, &none, 1, 0)).is_ok(), "any port will do to listen");
     // The kernel's own bound on a backlog.
-    let Ok(Listen { backlog, .. }) = Request::read(&op(LISTEN, 0, i64::MAX)) else {
+    let Ok(Listen { backlog, .. }) = Request::read(&on(LISTEN, &none, i64::MAX, 0)) else {
         Panic.panic("a backlog")
     };
     assert_eq(backlog, i32::MAX);

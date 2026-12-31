@@ -17,8 +17,8 @@ use interp::task;
 use interp::value::{ObjId, Value};
 use interp::watch::{Watch, Watching};
 use interp::world::{Choice, Choose, World};
-use rt::simdev::{Addr, Handle};
-use rt::simfs::{ENOENT, Refused};
+use rt::simdev::{Addr, Handle, forever};
+use rt::simfs::{ENOENT, ENOSYS, Refused};
 use token::{IntTy};
 
 // How many of the bytes it could move an operation moves.
@@ -118,16 +118,8 @@ fn offset(v: Value) -> usize with Alloc, Throw<Stopped> {
     }
 }
 
-// The IPv4 address that a `u32` and a `u16` name.
-pub fn address(ip: Value, port: Value) -> Addr with Alloc, Throw<Stopped> {
-    let (Value::Num(U32, ip), Value::Num(U16, port)) = (ip, port) else {
-        ill("an address is a `u32` and a `u16`")
-    };
-    Addr { ip: ip.wrap::<u32>(), port: port.wrap::<u16>() }
-}
-
 // The bytes that view `v` names.
-fn view(m: &mut Machine, v: Value) -> Buf<u8> with Watching {
+pub fn view(m: &mut Machine, v: Value) -> Buf<u8> with Watching {
     let out: Buf<u8> = Buf::new();
     read(m, span(m, v), &mut out);
     out
@@ -208,20 +200,32 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         fd = n - HOSTED
     };
     let (a, b): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
-    let n: i64 = 0;
+    // The numbers it takes, in the order they are written.
+    let (n, more): (i64, i64) = (0, 0);
     // The view its answer goes to.
     let to: Option<Value> = None;
     match d {
         Preopen => a = view(m, args[0]),
         Openat => {
             a = view(m, args[1]);
+            n = int(args[2]);
+            more = int(args[3])
+        },
+        Mkdirat => {
+            a = view(m, args[1]);
             n = int(args[2])
         },
-        Mkdirat | Removeat => a = view(m, args[1]),
-        Renameat | Symlinkat => {
+        Removeat => a = view(m, args[1]),
+        Renameat | Symlinkat | Linkat => {
             a = view(m, args[1]);
-            b = view(m, args[2])
+            b = view(m, args[2]);
+            if d is Renameat { n = int(args[3]) }
         },
+        SetSize => {
+            n = offset(args[1]).wrap::<i64>();
+            more = int(args[2])
+        },
+        Lock => n = int(args[1]),
         Statat => {
             a = view(m, args[1]);
             n = int(args[2]);
@@ -251,12 +255,14 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         Poll => {
             let mask = int(args[1]);
             let known = mask != 0 && mask & !5 == 0;
+            if known && int(args[2]) != i64::MAX { return Some(Err(ENOSYS)) };
             return Some(if known { Ok(Got::Number(mask)) } else { Err(Refused::Errno(EINVAL)) })
         },
-        Listen | Connect | Timeout | Now => return None,
+        SendTo | RecvFrom | SetOption | GetOption => return Some(Err(ENOSYS)),
+        Listen | Connect | Bind | Resolve | Timeout | Now => return None,
     };
     let room = zeros(if let Some(v) = to { room(v) } else { 0 });
-    let r = match device(d, fd, &a, &b, n, &mut room)? {
+    let r = match device(d, fd, &a, &b, [n, more], &mut room)? {
         Ok(n) => n,
         Err(e) => return Some(Err(Refused::Errno(e))),
     };
@@ -265,7 +271,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         let of: Buf<u8> = Buf::new();
         World.mapped(fd, &mut of);
         if !holds(m, of.len()) {
-            device(Close, fd, &a, &b, 0, &mut room);
+            device(Close, fd, &a, &b, [0, 0], &mut room);
             return Some(Err(Refused::Errno(ENOMEM)))
         }
     };
@@ -284,6 +290,7 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
         Ok(match d {
             Cwd | Preopen | Openat => Got::Hosted(u32::try_from(r) ?? 0),
             Close | Mkdirat | Removeat | Renameat | Symlinkat | Sync | Getrandom => Got::Nothing,
+            Linkat | SetSize | Lock => Got::Nothing,
             Realtime => Got::Number(r),
             _ => Got::Count(count),
         }),
@@ -348,6 +355,16 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
     Watching,
     Choose,
 {
+    // The operand of each that is its deadline.
+    let until = match d {
+        Accept | Connect => Some(args[1]),
+        Recv | Send | Poll => Some(args[2]),
+        _ => None,
+    };
+    if let Some(v) = until {
+        let until = int(v);
+        catch(|| forever(until))?
+    };
     match d {
         Recv => {
             let fd = handle(m, args[0]);
@@ -403,8 +420,8 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
         Openat => {
             let fd = handle(m, args[0]);
             let path = view(m, args[1]);
-            let flags = int(args[2]);
-            catch(|| Got::Opened(m.device.sim.open(fd, &path, flags)))
+            let (flags, mode) = (int(args[2]), int(args[3]));
+            catch(|| Got::Opened(m.device.sim.open(fd, &path, flags, mode)))
         },
         Close => {
             let fd = handle(m, args[0]);
@@ -418,25 +435,43 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
         Mkdirat | Removeat => {
             let fd = handle(m, args[0]);
             let path = view(m, args[1]);
+            let mode = if d is Mkdirat { int(args[2]) } else { 0 };
             catch(|| {
                 if d is Mkdirat {
-                    m.device.sim.mkdir(fd, &path)
+                    m.device.sim.mkdir(fd, &path, mode)
                 } else {
                     m.device.sim.remove(fd, &path)
                 };
                 Got::Nothing
             })
         },
-        Renameat | Symlinkat => {
+        Renameat | Symlinkat | Linkat => {
             let fd = handle(m, args[0]);
             let from = view(m, args[1]);
             let to = view(m, args[2]);
+            let how = if d is Renameat { int(args[3]) } else { 0 };
             catch(|| {
-                if d is Renameat {
-                    m.device.sim.rename(fd, &from, &to)
-                } else {
-                    m.device.sim.symlink(fd, &from, &to)
+                match d {
+                    Renameat => m.device.sim.rename(fd, &from, &to, how),
+                    Symlinkat => m.device.sim.symlink(fd, &from, &to),
+                    _ => m.device.sim.link(fd, &from, &to),
                 };
+                Got::Nothing
+            })
+        },
+        SetSize => {
+            let fd = handle(m, args[0]);
+            let (len, reserve) = (offset(args[1]), int(args[2]));
+            catch(|| {
+                m.device.sim.set_size(fd, len, reserve);
+                Got::Nothing
+            })
+        },
+        Lock => {
+            let fd = handle(m, args[0]);
+            let how = int(args[1]);
+            catch(|| {
+                m.device.sim.lock(fd, how);
                 Got::Nothing
             })
         },
@@ -477,13 +512,13 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
             catch(|| Got::Opened(m.device.sim.accept(fd)))
         },
         Listen => {
-            let at = address(args[0], args[1]);
-            let backlog = int(args[2]);
-            catch(|| Got::Opened(m.device.sim.listen(at, backlog)))
+            let at = view(m, args[0]);
+            let (backlog, flags) = (int(args[1]), int(args[2]));
+            catch(|| Got::Opened(m.device.sim.listen(Addr::of_record(&at), backlog, flags)))
         },
         Connect => {
-            let to = address(args[0], args[1]);
-            catch(|| Got::Opened(m.device.sim.connect(to)))
+            let to = view(m, args[0]);
+            catch(|| Got::Opened(m.device.sim.connect(Addr::of_record(&to))))
         },
         Poll => {
             let fd = handle(m, args[0]);
@@ -505,6 +540,7 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
             let r = catch(|| m.device.sim.sockname(fd, peer, &mut b));
             into(m, args[2], &b, r)
         },
+        Bind | SendTo | RecvFrom | SetOption | GetOption | Resolve => Err(ENOSYS),
         // A run is handed no directory but the tree's root.
         Preopen => Err(ENOENT),
         // Who completes it moves the clock.

@@ -20,11 +20,11 @@ fn main[sy: Sys, p: Panic]() -> Int {
     put_str[p](array_view_mut(&mut up), 0, "d/up");
     match sys_run[sy](op_cwd()) {
         Ok(d) => {
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&dot), 1))), 0, "dot: opened");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&c0), 1))), 0, "40 links: opened");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&x), 1))), 40, "41 links: ELOOP");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&abs), 1))), 18, "absolute link: EXDEV");
-            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&up), 1))), 0, "link up: opened");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&dot), 1, 0o644))), 0, "dot: opened");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&c0), 1, 0o644))), 0, "40 links: opened");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&x), 1, 0o644))), 40, "41 links: ELOOP");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&abs), 1, 0o644))), 18, "absolute link: EXDEV");
+            check(opened[sy](sys_run[sy](op_openat(&d, array_view(&up), 1, 0o644))), 0, "link up: opened");
             sys_run[sy](op_close(d));
             0
         },
