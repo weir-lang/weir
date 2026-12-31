@@ -40,7 +40,7 @@ impl<'p> Checker<'p> {
             match &t {
                 Ty::Mutex(_) => any = true,
                 Ty::Boxed(_, i) | Ty::Array(_, i) | Ty::Slice(i) => work.push((**i).clone()),
-                Ty::Named(n, None, args) if self.carries_borrow(&t) => {
+                Ty::Named(n, _, args) if self.carries_borrow(&t) => {
                     if seen.insert(self.idx.once(&t)) {
                         work.extend(self.idx.fields_at(n, args).unwrap_or_default());
                     }
@@ -50,6 +50,32 @@ impl<'p> Checker<'p> {
             }
         }
         any
+    }
+
+    /// What a report of a race or of a borrow let out adds where one of `held` reaches a mutex
+    /// over an `&mut`, which is not shared as it is: what works instead.
+    pub(super) fn owns_instead<'t>(&self, held: impl IntoIterator<Item = &'t Ty>) -> &'static str {
+        let mut seen: FxSet<(Ty, bool)> = FxSet::default();
+        let mut work: Vec<(Ty, bool)> = held.into_iter().map(|t| (t.clone(), false)).collect();
+        while let Some((t, locked)) = work.pop() {
+            match &t {
+                Ty::Borrow(Mutability::Mut, ..) if locked => {
+                    return "; let the mutex own the value (`mutex(v)`), which any number of tasks may lock, and take it back with `replace` in a last `with_lock`";
+                }
+                Ty::Mutex(i) => work.push(((**i).clone(), true)),
+                Ty::Borrow(_, i, _) | Ty::Boxed(_, i) | Ty::Array(_, i) | Ty::Rc(_, _, i) => {
+                    work.push(((**i).clone(), locked));
+                }
+                Ty::Named(n, _, args) if self.carries_borrow(&t) => {
+                    if seen.insert((self.idx.once(&t), locked)) {
+                        let fields = self.idx.fields_at(n, args).unwrap_or_default();
+                        work.extend(fields.into_iter().map(|f| (f, locked)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ""
     }
 
     /// Whether a capture of type `t` lends its `&mut`s only under a lock.

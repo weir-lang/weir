@@ -1443,7 +1443,10 @@ impl<'p> Checker<'p> {
             if let (Some(Ty::Fn(..)), Some(c)) = (params.get(i), &info.closure)
                 && c.borrows_out
             {
-                let msg = "this closure returns or stores a borrow of the code it is written in, which is checked only where it is called by name: it cannot be handed on";
+                let more = self.owns_instead(c.captured.iter().map(|(_, t)| t));
+                let msg = format!(
+                    "this closure returns or stores a borrow of the code it is written in, which is checked only where it is called by name: it cannot be handed on{more}"
+                );
                 self.err(Rule::ClosureBorrow, a.span, msg);
             }
             // Handed on, it is called where the code it is handed to cannot see what its exit

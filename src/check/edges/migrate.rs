@@ -1034,12 +1034,13 @@ impl<'p> Checker<'p> {
                 && shared
                 && !self.lends_locked(t)
             {
+                let more = self.owns_instead([t]);
                 let msg = match runs {
                     Runs::Task => format!(
-                        "the child may start on another thread, and it captures `{n}: {t}`, an exclusive borrow it may write through: a data race"
+                        "the child may start on another thread, and it captures `{n}: {t}`, an exclusive borrow it may write through: a data race{more}"
                     ),
                     Runs::Shared => format!(
-                        "a `portable` callback may run on several threads at once, and it captures `{n}: {t}`, an exclusive borrow it may write through: a data race"
+                        "a `portable` callback may run on several threads at once, and it captures `{n}: {t}`, an exclusive borrow it may write through: a data race{more}"
                     ),
                 };
                 fail(self, msg, fixed());
