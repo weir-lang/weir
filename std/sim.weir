@@ -366,8 +366,10 @@ fn severs(cut: Int, own: Int, far: Int) -> Bool {
 }
 
 // What `slot_bytes_at` answers of an `op_send_to`, whose datagram `slot_short_at` loses (0),
-// delivers twice (1) or puts before those that wait (2).
+// delivers twice (1) or holds back until the next to that socket has passed it (2).
 const DATAGRAM: Int = -2;
+// What it answers of an `op_recv_from` for which there is only what was held back.
+const HELD: Int = -3;
 
 // Puts each preempted task of `behind` back among those due at time `t`, oldest first, once
 // nothing else is due at `t` (no task, and no completion when `busy`), so it runs after every
@@ -686,9 +688,14 @@ pub fn world<T: drops {Alloc}>(
 /// flight see the writes it was to make durable, as on a machine whose disk failed under it.
 ///
 /// Of a hundred datagrams ([`std::net::UdpSocket`]), `lose` never arrive, `twice` arrive twice
-/// and `swap` are put before those that wait to be received already; `fail` is not about them,
-/// and `cut` loses each one sent across the cut link. The sender hears `Ok` of them all, as from a
-/// real network.
+/// and `swap` are overtaken: one is held back until the next to the same socket has arrived, or
+/// until nothing else is left to do at that time. `fail` fails none, but with `cut` one sent
+/// between two nodes may be what the link is cut at, and each sent across a cut link is lost. The
+/// sender hears `Ok` of them all, as from a real network.
+///
+/// Of a completion and a deadline at one instant the completion comes first, so with `latency` 0
+/// what is ready in time is never late; with a `latency` of 1 a search meets both orders. A
+/// `send` is a completion as the others are, so with `latency` or `cut` it may meet its deadline.
 ///
 /// `hosts` are the names [`std::net::resolve`] knows beside `localhost`, as `/etc/hosts` writes
 /// them, an address and its names to a line: `hosts: "127.0.0.2 db\n127.0.0.3 db cache"`. Of a
@@ -1266,20 +1273,29 @@ handler NetWorld(
                 slot_cancel_all(self.s)
             };
             // The enabled entries that may complete: while a cut holds, not those between the
-            // process it isolates and another node's (`severs`), which stall.
+            // process it isolates and another node's (`severs`), which stall, `severed` of them;
+            // and not a receive for which there is only a datagram held back, `kept` the first.
             let all = slot_enabled(self.s);
             let m = all;
-            if cut > 0 {
+            let severed = 0;
+            let kept = -1;
+            if cut > 0 || self.net.swap > 0 {
                 let i = 0;
                 m = 0;
                 while i < all {
-                    if slot_bytes_at(self.s, i) == DATAGRAM
-                        || !severs(
+                    let b = slot_bytes_at(self.s, i);
+                    if b == HELD {
+                        if kept < 0 { kept = i }
+                    } else if cut > 0
+                        && b != DATAGRAM
+                        && severs(
                             cut,
                             slot_label_at(self.s, i, false),
                             slot_label_at(self.s, i, true),
                         )
                     {
+                        severed +%= 1
+                    } else {
                         m +%= 1
                     };
                     i +%= 1
@@ -1303,7 +1319,18 @@ handler NetWorld(
             if end < t { end = t };
             release(&mut q, &mut behind, t, m > 0 && next <= t || late >= 0 && end <= t);
             let d = due(&q);
-            if cut > 0
+            if kept >= 0
+                && m == 0
+                && (d.n == 0 || d.at > t)
+                && (late < 0 || end > t)
+                && (cut == 0 || healed > t)
+            {
+                // Nothing overtook what was held back, and nothing is left that could now: it
+                // comes at last, in no time.
+                self.others.store(behind.len().wrap::<Int>(), SeqCst);
+                let _b = slot_reap_at(self.s, kept);
+                ()
+            } else if cut > 0
                 && (d.n == 0 || healed <= d.at)
                 && (m == 0 || healed <= next)
                 && healed <= end
@@ -1318,7 +1345,7 @@ handler NetWorld(
                 // meanwhile stalls until then; it comes after them, so the oldest op the cut
                 // severs is one it stalled.
                 if healed > t { self.now.store(healed, SeqCst) };
-                if stalled < 0 { stalled = all -% m };
+                if stalled < 0 { stalled = severed };
                 let i = 0;
                 let failed = false;
                 while !failed && i < all {
@@ -1335,7 +1362,7 @@ handler NetWorld(
                     i +%= 1
                 };
                 stalled -%= 1;
-                if stalled <= 0 || all -% m <= 1 {
+                if stalled <= 0 || severed <= 1 {
                     cut = 0;
                     stalled = -1
                 }
@@ -1373,16 +1400,19 @@ handler NetWorld(
                 let j = Draw.pick(m);
                 // The `j`th of those that may complete.
                 let r = j;
-                if cut > 0 {
+                if m < all {
                     let i = 0;
                     let seen = 0;
                     while i < all {
-                        if slot_bytes_at(self.s, i) == DATAGRAM
-                            || !severs(
-                                cut,
-                                slot_label_at(self.s, i, false),
-                                slot_label_at(self.s, i, true),
-                            )
+                        let b = slot_bytes_at(self.s, i);
+                        if b == DATAGRAM
+                            || b != HELD
+                                && !(cut > 0
+                                    && severs(
+                                        cut,
+                                        slot_label_at(self.s, i, false),
+                                        slot_label_at(self.s, i, true),
+                                    ))
                         {
                             if seen == j { r = i };
                             seen +%= 1
@@ -1398,9 +1428,15 @@ handler NetWorld(
                 // isolated until `healed`, and the op stalls with the others across the cut.
                 let full = slot_bytes_at(self.s, r);
                 let _b = if full == DATAGRAM {
-                    // A datagram sent across a cut is lost, where a connection's op stalls.
+                    // A datagram sent across a cut is lost, where a connection's op stalls. One
+                    // between two nodes may be what the cut falls on, as any op between them.
                     let own = slot_label_at(self.s, r, false);
                     let far = slot_label_at(self.s, r, true);
+                    let apart = self.net.cut > 0 && cut == 0 && own > 0 && far > 0 && own != far;
+                    if apart && Draw.fault(self.net.fail) {
+                        cut = own;
+                        healed = next +% self.net.cut
+                    };
                     if cut > 0 && severs(cut, own, far) || Draw.fault(self.net.lose) {
                         slot_short_at(self.s, r, 0)
                     } else if Draw.fault(self.net.twice) {
