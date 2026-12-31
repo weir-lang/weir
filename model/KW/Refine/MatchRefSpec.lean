@@ -226,7 +226,9 @@ theorem qs_matchBindersR {vd? : Option VariantDecl} {sOs : List Nat} {o : Check.
       r.1 = locIds (declsPs s.ctx.locals.size (mbDeclsR vd? sOs 0 done)) ∧
       r.2.1 = (mbDeclsR vd? sOs 0 done).map (·.1) ∧ r.2.1.Nodup ∧ r.2.2 = done.length)
       (fun _ _ => by fr_tac) ?_ binders [] rfl ([], [], 0) _ ⟨rfl, rfl, rfl, List.nodup_nil, rfl⟩)
-      fun r st ⟨h1, h2, h3, h4, _⟩ _ _ => qs_pure ⟨h1, h2, h3 ▸ h4⟩)
+      fun r st ⟨h1, h2, h3, h4, _⟩ _ _ => by
+        simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
+        exact qs_pure ⟨h1, h2, h3 ▸ h4⟩)
   intro done a rest r st _ ⟨hst, hids, hnames, hnd, hj⟩
   obtain ⟨ids, names, j⟩ := r
   obtain ⟨b, bl⟩ := a

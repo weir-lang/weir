@@ -388,14 +388,16 @@ theorem ofx_sharedEndsExclusive (lp : Check.LoanPlace) (l n : Nat) :
   refine ofx_getCtx_bind fun s => ?_
   split
   · exact ofc_of (ofx_pure _)
-  · dsimp only
+  · refine ofc_bind (ofc_of (ofx_inert inert_getFlow)) fun _ => ?_
+    dsimp only
     refine ofc_forIn fun ⟨x, ln⟩ hm _ => ?_
     have hx : x ∈ s.ctx.loans.map (·.1) := List.mem_map_of_mem (f := (·.1)) hm
     ofc_tac
 atom_register ofx ofx_sharedEndsExclusive
 
 /-- A use ending reborrows (decision 7221): renews only loans the state has. -/
-theorem ofx_movedEndsReborrows (os : List Nat) (n : Nat) : OF (Check.movedEndsReborrows os n) := by
+theorem ofx_movedEndsReborrows (os : List Nat) (r : Option Check.Route) (n : Nat) :
+    OF (Check.movedEndsReborrows os r n) := by
   unfold Check.movedEndsReborrows
   refine ofx_getCtx_bind fun s => ?_
   ofc_tac
@@ -405,11 +407,19 @@ theorem ofx_movedEndsReborrows (os : List Nat) (n : Nat) : OF (Check.movedEndsRe
     ofc_tac
 atom_register ofx ofx_movedEndsReborrows
 
+/-- What a write or a borrow says of routes changes no origin. -/
+theorem ofx_loseRoutes (w : List Nat) : OF (Check.loseRoutes w) := ofx_modifyFlow _ fun _ _ => rfl
+atom_register ofx ofx_loseRoutes
+theorem ofx_noteRoute (p : Program) (l : Nat) (lp : Check.LoanPlace) : OF (Check.noteRoute p l lp) := by
+  unfold Check.noteRoute; ofx_tac
+atom_register ofx ofx_noteRoute
+
 /-- An exclusive loan's or a write's ends (`endLoans`): renews only loans the state has. -/
 theorem ofx_endLoans (lp : Check.LoanPlace) (k : List Nat) (n : Nat) : OF (Check.endLoans lp k n) := by
   unfold Check.endLoans
   refine ofx_getCtx_bind fun s => ?_
   refine ofc_bind (ofc_of (ofx_inert inert_getFlow)) fun _ => ?_
+  refine ofc_bind (ofc_of (ofx_loseRoutes _)) fun _ => ?_
   dsimp only
   refine ofc_forIn fun ⟨x, ln⟩ hm _ => ?_
   have hx : x ∈ s.ctx.loans.map (·.1) := List.mem_map_of_mem (f := (·.1)) hm
@@ -421,8 +431,8 @@ theorem ofx_receivedEndsReborrows (p : Program) (t : CTy) (os : List Nat) (n : N
   unfold Check.receivedEndsReborrows; ofx_tac
 atom_register ofx ofx_receivedEndsReborrows
 
-theorem ofx_useEndsReborrows (p : Program) (t : CTy) (os : List Nat) (n : Nat) :
-    OF (Check.useEndsReborrows p t os n) := by
+theorem ofx_useEndsReborrows (p : Program) (t : CTy) (q : Option Place) (os : List Nat) (n : Nat) :
+    OF (Check.useEndsReborrows p t q os n) := by
   unfold Check.useEndsReborrows; ofx_tac
 atom_register ofx ofx_useEndsReborrows
 

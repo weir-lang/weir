@@ -140,7 +140,8 @@ theorem qs_sharedEndsExclusive_renew {lp : Check.LoanPlace} {l n : Nat} {s : St}
   qs_bindc; apply qs_getCtx; intro _ _
   split
   · exact qs_pure (RenewSt.refl s)
-  · refine qs_bind' (by fr_tac) (fun _ => fr_pure _) (qs_mono (qs_forIn_renew (RenewSt s)
+  · qs_bindc; apply qs_getFlow; intro _ _
+    refine qs_bind' (by fr_tac) (fun _ => fr_pure _) (qs_mono (qs_forIn_renew (RenewSt s)
       (fun _ _ => by fr_tac) ?_ s (RenewSt.refl s)) fun _ s2 h2 _ _ => qs_pure h2)
     rintro ⟨x, ln⟩ hmem s1 h1
     dsimp only
@@ -151,6 +152,13 @@ theorem qs_sharedEndsExclusive_renew {lp : Check.LoanPlace} {l n : Nat} {s : St}
       · exact qs_pure h1
       · exact qs_bind' (fr_renewLoan x _) (fun _ => fr_pure _)
           (qs_mono (qs_renewLoan h1 (hk _ hmem)) fun _ s2 h2 _ _ => qs_pure h2)
+
+/-- The route of a result's loan is known besides, or nothing changes (`noteResultRoute`). -/
+theorem qs_noteResultRoute {p : Program} {l : Nat} {ss : List Nat} {st : Option Nat} {s : St} :
+    QS (Check.noteResultRoute p l ss st) s fun _ s' => RenewSt s s' := by
+  unfold Check.noteResultRoute
+  qs_tac
+  all_goals first | exact RenewSt.refl s | exact RenewSt.routes s _
 
 /-- A result's loan (`resultLoan`): none, or a fresh loan local, which a refining loan's ends no
 other (decision 7340): the empty `RenewSt` step from `pushLoan`. -/
@@ -172,7 +180,8 @@ theorem qs_loanResult_renew (b : Bool) (t : CTy) (os : List Nat) (l : Nat) (s : 
     · exact qs_pure (.inl ⟨rfl, rfl⟩)
     qs_bindc; exact asg_qs_newLocal fun _ _ => by
       qs_bindc; apply qs_modifyCtx; intro _ _
-      exact qs_pure (.inr ⟨_, rfl, RenewSt.refl _⟩)
+      qs_bindc
+      exact qs_mono qs_noteResultRoute fun _ s1 h1 _ _ => qs_pure (.inr ⟨_, rfl, h1⟩)
 
 /-- `m` reports nothing, from every state. -/
 def NR {α} (m : Check.M α) : Prop := ∀ s, Quiet s (m.run s).2

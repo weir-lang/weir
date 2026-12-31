@@ -37,6 +37,7 @@ theorem qs_takeLoan_mut {x : String} {id l : Nat} {s : St} {P : Option Nat → S
   simp only [Check.loanPlace, hxs, Bool.false_eq_true, ↓reduceIte, localOf_of_binds hb,
     Option.map_some]
   qs_bindc; exact asg_qs_newLocal fun _ _ => by
+    simp only [Check.noteRoute_free (hw.prog ▸ hw.mutFree.prog), pure_bind]
     qs_bindc; apply qs_modifyCtx; intro _ _
     simp only [Bool.not_false, Bool.and_self, ↓reduceIte, Bool.not_true, Bool.false_eq_true]
     exact qs_bind' (fr_endLoans _ _ _) (fun _ => fr_pure _)
@@ -584,7 +585,9 @@ theorem qs_matchBindersM {vd? : Option VariantDecl} {sOs : List Nat} {o : Check.
         ∀ d ∈ ds, ∃ j < done.length, d.1.2.1 = .refMut (mbTy vd? j))
       (fun _ _ => by fr_tac) ?_ binders [] rfl ([], [], 0) _
       ⟨[], rfl, rfl, rfl, rfl, List.nodup_nil, rfl, fun _ h => nomatch h⟩)
-      fun r st ⟨ds, h1, h2, h3, h4, h5, _, h7⟩ _ _ => qs_pure ⟨ds, h1, h2, h3 ▸ h4, h3 ▸ h5, h7⟩)
+      fun r st ⟨ds, h1, h2, h3, h4, h5, _, h7⟩ _ _ => by
+        simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
+        exact qs_pure ⟨ds, h1, h2, h3 ▸ h4, h3 ▸ h5, h7⟩)
   intro done a rest r st _ ⟨ds, hst, hids, hnm, hnames, hnd, hj, hty⟩
   obtain ⟨ids, names, j⟩ := r
   obtain ⟨b, bl⟩ := a
