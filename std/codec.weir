@@ -365,7 +365,66 @@ pub trait Encode {
     fn encode(&self) with Encoder;
 }
 
-/// A value that builds itself from a [`Decoder`].
+/// A value that builds itself from a [`Decoder`]. Most types derive it; one written by hand reads
+/// what the derive cannot say, as an enum whose variant a field of the object names: it marks its
+/// place, reads that field alone, and comes back to read the whole.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::codec::{Decode, Decoder, DeriveDecode, from_json};
+/// use std::string::{String, println};
+///
+/// enum Shape {
+///     Circle(Circle),
+///     Rect(Rect),
+/// }
+///
+/// struct Circle {
+///     r: u32,
+/// }
+///
+/// struct Rect {
+///     w: u32,
+///     h: u32,
+/// }
+///
+/// impl Decode for Circle = DeriveDecode;
+///
+/// impl Decode for Rect = DeriveDecode;
+///
+/// impl Decode for Shape {
+///     fn decode() -> Shape with Decoder, Alloc {
+///         let start = Decoder.mark();
+///         let _ = Decoder.read_struct("Shape");
+///         let _ = Decoder.read_field("kind");
+///         let kind = String::decode();
+///         Decoder.reset(start);
+///         match kind.as_bytes() {
+///             b"circle" => Shape::Circle(Circle::decode()),
+///             b"rect" => Shape::Rect(Rect::decode()),
+///             _ => Decoder.invalid("a circle or a rect"),
+///         }
+///     }
+/// }
+///
+/// fn main() with Alloc, Stdout {
+///     let text = b"[{\"r\":2,\"kind\":\"circle\"},{\"kind\":\"rect\",\"w\":3,\"h\":4}]";
+///     match from_json::<Buf<Shape>>(text) {
+///         Ok(shapes) => for s in &shapes {
+///             match s {
+///                 Shape::Circle(c) => println(f"a circle of {c.r}"),
+///                 Shape::Rect(r) => println(f"{r.w} by {r.h}"),
+///             }
+///         },
+///         Err(e) => println(f"{e}"),
+///     }
+/// }
+///
+/// //> a circle of 2
+/// //> 3 by 4
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub trait Decode {
     /// The value the [`Decoder`] holds next; allocating what it owns asks for `Alloc`.
     fn decode() -> Self with Decoder, Alloc;
@@ -1422,6 +1481,26 @@ fn add_f64(o: &mut Buf<u8>, v: f64) -> usize {
     add_window(o, &t, k)
 }
 
+// A float that is a map's key, written from `start` on, to be put in quotes.
+struct FloatKey: copy forget {
+    start: usize,
+}
+
+impl FloatKey {
+    // A step of its own, so that a value's write has one test for it and the code that formats a
+    // float one caller.
+    #[inline(never)]
+    fn quote(self, o: &mut Buf<u8>) -> usize {
+        let lost = add_raw(o, b"\"\"");
+        let b = o.as_bytes_mut();
+        if lost == 0 && self.start <= b.len() {
+            let text = &mut b[self.start..];
+            if 1 <= text.len() { text.rotate_right(1) }
+        };
+        lost
+    }
+}
+
 // `t[..k]` put at `i` of `b`, a `+` after its `e` when the exponent has no `-`: as much as fits,
 // answering the index after it.
 fn put_signed(b: &mut [u8], i: usize, t: &[u8], k: usize) -> usize {
@@ -1548,10 +1627,10 @@ pub handler Json(
             let e = replace(self.out, b);
             destroy e
         };
-        if self.key { *self.lost +%= add1(self.out, 34) };
+        let start = self.out.len;
         let k = add_f32(self.out, v);
         if k != 0 { *self.lost +%= k };
-        if self.key { *self.lost +%= add1(self.out, 34) }
+        if self.key { *self.lost +%= FloatKey { start }.quote(self.out) }
     }
     tail fn write_f64(v) {
         if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < 88 {
@@ -1559,10 +1638,10 @@ pub handler Json(
             let e = replace(self.out, b);
             destroy e
         };
-        if self.key { *self.lost +%= add1(self.out, 34) };
+        let start = self.out.len;
         let k = add_f64(self.out, v);
         if k != 0 { *self.lost +%= k };
-        if self.key { *self.lost +%= add1(self.out, 34) }
+        if self.key { *self.lost +%= FloatKey { start }.quote(self.out) }
     }
     tail fn write_char(v) {
         if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < 72 {
@@ -2673,38 +2752,50 @@ fn far_f64(t: &[u8]) -> Option<f64> {
     if v - v == 0.0 { Some(v) } else { None }
 }
 
-// Where the number at `c.at` starts: past the `"` of a map's key.
-fn num_start(c: &JsonCursor) -> Result<usize, Fail> {
-    if !c.key { return Ok(c.at) };
-    if at(c.b, c.at) == 34 { Ok(c.at +% 1) } else { Err(fail(c.at, "a number in quotes")) }
-}
-
-// Past the number that ends at `e`, and the `"` that ends a map's key.
-fn after_num(c: &mut JsonCursor, e: usize) -> Result<Unit, Fail> {
-    if !c.key {
-        after(c, e);
-        return Ok(())
-    };
-    if at(c.b, e) != 34 { return Err(fail(e, "`\"`")) };
-    after(c, e +% 1);
-    Ok(())
-}
-
-// The `true` or `false` in quotes that is the map's key at `c.at`.
-fn j_bool_key(c: &mut JsonCursor) -> Result<Bool, Fail> {
+// Past the number in quotes that is the map's key at `c.at`: where its text starts and ends. Apart
+// from `j_f32` and `j_f64`, which a value's read alone then calls.
+fn j_num_key(c: &mut JsonCursor) -> Result<(usize, usize), Fail> {
     let b = c.b;
-    let i = c.at;
-    let t = at(b, i +% 1) == 116;
-    let word = if t { b"\"true\"" } else { b"\"false\"" };
-    after(c, word_at(b, i, word, "`true` or `false` in quotes")?);
-    Ok(t)
+    let i = c.at +% 1;
+    if at(b, c.at) != 34 { return Err(fail(c.at, "a number in quotes")) };
+    let e = num_end(b, i);
+    if e == i { return Err(fail(i, "a number")) };
+    if at(b, e) != 34 { return Err(fail(e, "`\"`")) };
+    after(c, e +% 1);
+    Ok((i, e))
+}
+
+// Methods, unlike the readers of a value, for the say in where they are inlined.
+impl JsonCursor {
+    #[inline(never)]
+    fn f32_key(&mut self) -> Result<f32, Fail> {
+        let (i, e) = j_num_key(self)?;
+        Ok(far_f32(part(self.b, i, e)) ?? return Err(fail(i, "a number in range")))
+    }
+
+    #[inline(never)]
+    fn f64_key(&mut self) -> Result<f64, Fail> {
+        let (i, e) = j_num_key(self)?;
+        Ok(far_f64(part(self.b, i, e)) ?? return Err(fail(i, "a number in range")))
+    }
+
+    // The `true` or `false` in quotes that is the map's key at `c.at`.
+    #[inline(never)]
+    fn bool_key(&mut self) -> Result<Bool, Fail> {
+        let b = self.b;
+        let i = self.at;
+        let t = at(b, i +% 1) == 116;
+        let word = if t { b"\"true\"" } else { b"\"false\"" };
+        after(self, word_at(b, i, word, "`true` or `false` in quotes")?);
+        Ok(t)
+    }
 }
 
 // The RFC 8259 number at `c.at`, correctly rounded to an `f32` (rounded once, from the digits):
 // from its significand and exponent as read, or past 19 digits from its text.
 fn j_f32(c: &mut JsonCursor) -> Result<f32, Fail> {
     let b = c.b;
-    let i = num_start(c)?;
+    let i = c.at;
     let t = num_at(b, i);
     if t.end == i { return Err(fail(i, "a number")) };
     // An infinity is no number JSON can say, and would be written back as `null`: up to 19 digits
@@ -2715,13 +2806,13 @@ fn j_f32(c: &mut JsonCursor) -> Result<f32, Fail> {
     } else {
         far_f32(part(b, i, t.end)) ?? return Err(fail(i, "a number in range"))
     };
-    after_num(c, t.end)?;
+    after(c, t.end);
     Ok(v)
 }
 
 fn j_f64(c: &mut JsonCursor) -> Result<f64, Fail> {
     let b = c.b;
-    let i = num_start(c)?;
+    let i = c.at;
     let t = num_at(b, i);
     if t.end == i { return Err(fail(i, "a number")) };
     // An infinity is no number JSON can say, and would be written back as `null`: up to 19 digits
@@ -2732,7 +2823,7 @@ fn j_f64(c: &mut JsonCursor) -> Result<f64, Fail> {
     } else {
         far_f64(part(b, i, t.end)) ?? return Err(fail(i, "a number in range"))
     };
-    after_num(c, t.end)?;
+    after(c, t.end);
     Ok(v)
 }
 
@@ -3356,7 +3447,7 @@ pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, Decod
     }
     fallible fn read_bool() {
         if self.c.key {
-            return match j_bool_key(self.c) {
+            return match self.c.bool_key() {
                 Ok(v) => v,
                 Err(f) => abort(Err(jfail(self.c, f))),
             }
@@ -3427,13 +3518,13 @@ pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, Decod
         }
     }
     fallible fn read_f32() {
-        match j_f32(self.c) {
+        match if self.c.key { self.c.f32_key() } else { j_f32(self.c) } {
             Ok(v) => v,
             Err(f) => abort(Err(jfail(self.c, f))),
         }
     }
     fallible fn read_f64() {
-        match j_f64(self.c) {
+        match if self.c.key { self.c.f64_key() } else { j_f64(self.c) } {
             Ok(v) => v,
             Err(f) => abort(Err(jfail(self.c, f))),
         }
@@ -4179,6 +4270,44 @@ impl Field {
 /// A struct's per-field choices, read by [`DeriveEncodeFields`] and [`DeriveDecodeFields`]:
 /// `field` answers for each field by its declared name. An answer made of constant tests folds
 /// away in a native build, leaving no name compared at run time.
+///
+/// ```weir
+/// use std::codec::{Decode, DeriveDecodeFields, DeriveEncodeFields, Encode, Field, Fields, from_json, to_json};
+/// use std::string::{String, println};
+///
+/// struct User {
+///     user_name: String,
+///     logins: u32,
+///     cached: Bool,
+/// }
+///
+/// impl Fields for User {
+///     fn field(name: Str) -> Field {
+///         if name == "user_name" {
+///             Field::named("userName")
+///         } else if name == "cached" {
+///             Field::skipped(name)
+///         } else {
+///             Field::defaulted(name)
+///         }
+///     }
+/// }
+///
+/// impl Encode for User = DeriveEncodeFields;
+///
+/// impl Decode for User = DeriveDecodeFields;
+///
+/// fn main() with Alloc, Stdout {
+///     match from_json::<User>(b"{\"userName\":\"ada\"}") {
+///         Ok(u) => println(f"{to_json(&u)}"),
+///         Err(e) => println(f"{e}"),
+///     }
+/// }
+///
+/// //> {"userName":"ada","logins":0}
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub trait Fields {
     /// The [`Field`] for the field declared `name`.
     fn field(name: Str) -> Field;
