@@ -3,6 +3,7 @@
 // with no descriptor and no zombie left. In the body of a `Pool`, by the reactor and in a task. The
 // first argument is how many in a row, the second how many bytes each output gets. The directory it
 // runs in holds `sh` and the scripts that tests/native/children.rs puts there.
+use std::buf::{Buf};
 use std::bytes::{parse_int};
 use std::command;
 use std::command::{Command, Event, ExitStatus, Output, Processes, Program, SIGTERM, SearchPath, Stdio, search_path};
@@ -137,10 +138,23 @@ fn clean(dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
 }
 
 // How many descriptors this process has, one more while it is asked, and how many children beside the
-// one that is.
-fn left(dir: &Dir) -> Result<Output, ErrorKind> with Alloc portable, Fs, Processes {
-    let text = b"ls /proc/$PPID/fd | wc -l; cat /proc/$PPID/task/*/children | wc -w";
-    Command::new(b"sh").args(&[b"-c", text]).output(&Program::open(dir, b"sh")?, dir, 100, None)
+// one that is. The shell looks once it is told to: it runs before `spawn` has closed this process's own
+// ends of its streams, and would count those of them that are left.
+fn left(dir: &Dir) -> Result<Buf<u8>, ErrorKind> with Alloc portable, Fs, Processes {
+    let text = b"read go; ls /proc/$PPID/fd | wc -l; cat /proc/$PPID/task/*/children | wc -w";
+    let c = Command::new(b"sh").args(&[b"-c", text]).stdin(Stdio::Piped).stdout(Stdio::Piped);
+    let child = c.spawn(&Program::open(dir, b"sh")?, dir)?;
+    let to = child.take_stdin()?;
+    to.write_all(b"go\n", None)?;
+    let said: Buf<u8> = Buf::new();
+    let b = [0u8; 64];
+    loop {
+        match child.next(&mut b, None)? {
+            Event::Stdout(x) => said.extend_from_slice(x),
+            Event::Stderr(_) => (),
+            Event::Ended(_) => return Ok(said),
+        }
+    }
 }
 
 fn suite(dir: &Dir, n: Int, bytes: Int) with Alloc portable, Clock, Fs, Processes, Stdout {
@@ -170,10 +184,12 @@ fn suite(dir: &Dir, n: Int, bytes: Int) with Alloc portable, Clock, Fs, Processe
             }
         }
     };
-    let same = match (before, left(dir)) {
-        (Ok(a), Ok(b)) => a.stdout.as_slice() == b.stdout.as_slice(),
+    let after = left(dir);
+    let same = match (&before, &after) {
+        (Ok(a), Ok(b)) => a.as_slice() == b.as_slice(),
         _ => false,
     };
+    if !same { println(f"descriptors and children, before {before:?}, after {after:?}") };
     println(f"all: {good == n}, nothing left: {same}")
 }
 
