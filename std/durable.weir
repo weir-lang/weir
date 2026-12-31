@@ -120,7 +120,8 @@
 //! next record overwrites, and [`JournalError::Corrupt`] when one does, never a silent loss of the
 //! steps after it. Telling them apart reads the rest of the file once more, in one pass: a 1 MiB
 //! journal damaged at its start is read twice. A journal cut exactly at a record boundary is a
-//! shorter journal, which no check can tell apart: the steps after the cut run again.
+//! shorter journal, which no check can tell apart: the steps after the cut run again. After the last
+//! record may stand a mark of 8 bytes ([`Log::close`]), a torn tail to a reader that does not know it.
 use buf::{Buf};
 use codec::{Encode, Decode, Encoder, Decoder, Limits, from_bytes_with, to_bytes};
 use cmp::{Eq, Hash, DeriveEq, DeriveHash};
@@ -267,17 +268,28 @@ pub struct Log: linear {
     // the next answer is, 0 before the first.
     replayed: Atomic<Int>,
     place: Atomic<Int>,
+    // The `sum` of the last record this run journaled, once its sync succeeded; -1 before.
+    synced: Atomic<Int>,
 }
 
 fn abandon(log: Log) with Fs {
-    let _ = log.close();
+    let Log { file, workflow: _w, seed: _s, end: _e, at: _a, n: _n, pending: _q, refused: _r, kept: _k, replayed: _y, place: _p, synced: _z } = log;
+    let _ = file.close();
 }
 
 impl Log {
-    /// Closes the journal. Reopen it to replay from the beginning.
+    /// Closes the journal. Reopen it to replay from the beginning. After a run that journaled an
+    /// answer it first writes, and closing syncs, 8 bytes that say all before them are durable, so
+    /// that opening it again need not make sure: an error there is no error of the journal's.
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
-        let Log { file, workflow: _w, seed: _s, end: _e, at: _a, n: _n, pending: _q, refused: _r, kept: _k, replayed: _y, place: _p } = self;
-        file.close()
+        let Log { file, workflow: _w, seed: _s, end: _e, at, n: _n, pending: _q, refused: _r, kept: _k, replayed: _y, place: _p, synced } = self;
+        let sum = synced.load(SeqCst);
+        if sum < 0 { return file.close() };
+        // That it can be read is what says the sync before it succeeded. Every record is durable
+        // by now, so an error here, which can only be the mark's, is none of the journal's.
+        let _ = file.write_all_at(&mark(sum.wrap::<u32>()), at.load(SeqCst).wrap::<usize>());
+        let _ = file.close();
+        Ok(())
     }
 }
 
@@ -290,20 +302,25 @@ impl Log {
 ///
 /// What it finds whole may not be on the disk: the run before may have been killed before its sync,
 /// or stopped by one that failed, after which the kernel reads the bytes back but writes them no
-/// more. So it writes the last record again and syncs it, and begins a journal with no record
-/// anew: every answer it replays is durable, whatever the run before met.
+/// more. So it writes the last record again and syncs it, unless a mark after it, which
+/// [`Log::close`] writes, says that its sync succeeded, and in a journal with no record the header:
+/// every answer it replays is durable, whatever the run before met. A copy of a journal has its
+/// marks too: who copies one syncs the copy. A file made beforehand keeps its mode, and a link its
+/// place.
 pub fn open_journal(dir: &Dir, workflow: Workflow) -> Result<Log, Error<JournalError>> with Fs {
     let name = workflow.name();
     let ours = header(workflow);
     let seed = u32_at(&ours, 20);
     let (file, end) = match dir.open_rw(&name) {
         Ok(file) => match scan(&file, &ours, workflow) {
-            Ok(end) => if end == HEADER {
-                // Its header, or its name in `dir`, may be what no sync will write.
-                file.close()?;
-                dir.remove(&name)?;
-                (begin(dir, &name, &ours)?, HEADER)
-            } else {
+            Ok(end) => {
+                if end == HEADER {
+                    // Its header, or its name in `dir`, may be what no sync will write.
+                    if let Err(e) = start(&file, &ours).and_then(|_| touch(dir, &name)) {
+                        let _ = file.close();
+                        return Err(Error::Kind(e))
+                    }
+                };
                 (file, end)
             },
             Err(e) => {
@@ -330,6 +347,7 @@ pub fn open_journal(dir: &Dir, workflow: Workflow) -> Result<Log, Error<JournalE
         kept: atomic(0),
         replayed: atomic(0),
         place: atomic(0),
+        synced: atomic(-1),
     })
 }
 
@@ -565,13 +583,34 @@ fn read_full(f: &Writer, b: &mut [u8], off: usize) -> Result<usize, ErrorKind> w
 
 // A new journal at `name` beneath `dir`, its header durable.
 fn begin(dir: &Dir, name: &[u8], header: &[u8; 24]) -> Result<Writer, ErrorKind> with Fs {
-    let file = dir.create_new(name)?;
-    let r = file.write_all_at(header, 0).and_then(|_| file.sync());
-    if let Err(e) = r {
+    let file = dir.open_or_create(name)?;
+    if let Err(e) = start(&file, header) {
         let _ = file.close();
         return Err(e)
     };
     Ok(file)
+}
+
+// Writes the header of a journal with no record, durably.
+fn start(file: &Writer, header: &[u8; 24]) -> Result<Unit, ErrorKind> with Fs {
+    file.write_all_at(header, 0)?;
+    file.sync()
+}
+
+// Changes `dir`, by a file made beside `name` and removed, so that its next sync writes it: one
+// after a sync that failed writes only what has changed since.
+fn touch(dir: &Dir, name: &[u8; 28]) -> Result<Unit, ErrorKind> with Fs {
+    let beside = [b'~'; 29];
+    for i in 0.., &c in name { beside.set(i, c) };
+    dir.create(&beside)?.close()?;
+    dir.remove(&beside)
+}
+
+// What follows the last record, whose check is `sum`, once a sync of it has succeeded: whether it
+// reached the disk itself is no matter, and it is no record (its length passes `MAX_RECORD`).
+fn mark(sum: u32) -> [u8; 8] {
+    let c = le4(crc32c(sum, b"synced"));
+    [255, 255, 255, 255, c[0], c[1], c[2], c[3]]
 }
 
 // Checks the header of `f` against `ours`, `workflow`'s, then the records, and makes the last
@@ -603,9 +642,16 @@ fn scan(f: &Writer, ours: &[u8; 24], workflow: Workflow) -> Result<usize, Error<
         n +%= 1
     };
     if last < off {
-        // The records before the last are durable: each was before the next was written.
-        w.rewrite(f, last, off -% last)?;
-        f.sync()?
+        // The records before the last are durable: each was before the next was written. So is the
+        // last where its mark follows it, written once a sync of it succeeded.
+        let b = [0u8; 4];
+        let sum = if read_full(f, &mut b, last +% 12)? == 4 { u32_at(&b, 0) } else { 0 };
+        let m = [0u8; 8];
+        if read_full(f, &mut m, off)? < 8 || &m[..] != &mark(sum)[..] {
+            w.rewrite(f, last, off -% last)?;
+            f.sync()?;
+            let _ = f.write_all_at(&mark(sum), off);
+        }
     };
     Ok(off)
 }
@@ -923,11 +969,13 @@ fn append(log: &Log, op: Op, args: &[u8], answer: &[u8]) with Fs, Alloc portable
     let s = le4(crc32c(head, &whole[FRAME..]));
     let m = rec.as_bytes_mut();
     for i in 0..4usize { m[12 +% i] = s[i] };
+    log.synced.store(-1, SeqCst);
     if let Err(_) = log.file.write_all_at(rec.as_bytes(), off) {
         Panic.panic("durable: the journal could not be written")
     };
     if let Err(_) = log.file.sync() { Panic.panic("durable: the journal could not be synced") };
     log.at.store(off.wrap::<Int>() +% rec.len().wrap::<Int>(), SeqCst);
+    log.synced.store(u32_at(&s, 0).wrap::<Int>(), SeqCst);
     let _ = log.n.fetch_add(1, SeqCst);
     log.pending.store(0, SeqCst);
     log.refused.store(0, SeqCst);

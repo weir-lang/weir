@@ -6717,9 +6717,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 199 (all), inconclusive: 0
+paths: 308 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 199 paths
+  value 1001: 308 paths
 ```
 
 With a payment service that refuses the first two tries, the search also cuts the power as a wait begins or ends. The refusals are the outside world's, kept in the ledger across boots, so a boot after a cut meets the second refusal, waits again and is charged on its third try overall, under the charge's key:
@@ -6744,9 +6744,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 197 (all), inconclusive: 0
+paths: 255 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 197 paths
+  value 1001: 255 paths
 ```
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.
