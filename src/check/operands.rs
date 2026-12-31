@@ -161,6 +161,7 @@ impl Checker<'_> {
             out.writes_rest = true;
         }
         let (mut uses, mut seen) = (Vec::new(), HashSet::new());
+        let mut calls: BTreeSet<&str> = BTreeSet::new();
         let mut known = true;
         walk::walk_block(&site.body, &mut |e| {
             let mut place = |p, by| {
@@ -186,6 +187,7 @@ impl Checker<'_> {
                 ExprKind::Discard(x) | ExprKind::Forget(x) | ExprKind::Destroy { var: x, .. } => {
                     known &= !named.contains_key(x.as_str());
                 }
+                ExprKind::Call { callee, .. } => _ = calls.insert(callee),
                 ExprKind::ReflectField(..) => known = false,
                 ExprKind::Closure { moves, .. } => known &= moves.is_empty(),
                 _ => {}
@@ -194,14 +196,30 @@ impl Checker<'_> {
         if !known {
             return None;
         }
+        // Another closure, called or handed on, reaches what that one does.
+        let mut code = |x: usize, out: &mut Lent| -> Option<()> {
+            let l = &ctx.locals[x];
+            let c = l.closure.as_deref()?;
+            self.captures(ctx, flow, c, flow.origins(x), out)
+        };
+        for n in calls {
+            if let Some((x, met)) = named.get_mut(n) {
+                *met = true;
+                code(*x, out)?;
+            }
+        }
         for (p, by) in uses {
             let Some(root) = walk::place_root(p) else {
                 continue;
             };
-            let Some((_, met)) = named.get_mut(root) else {
+            let Some((x, met)) = named.get_mut(root) else {
                 continue;
             };
             *met = true;
+            if matches!(ctx.locals[*x].ty(), Ty::Fn(..)) {
+                code(*x, out)?;
+                continue;
+            }
             self.names(ctx, flow, p, by, out)?;
         }
         if named.values().any(|&(_, met)| !met) {

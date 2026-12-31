@@ -1266,6 +1266,9 @@ impl Lending {
                         self.pointing_from(&from)
                     };
                     let to = self.target(cx, &held, t, &from, &s.through);
+                    if i == 0 && to.base.is_empty() && to.route.is_none() {
+                        to.route = self.lone_route(&held)
+                    };
                     // The one loan that a local holds says how it was reached.
                     let one = i == 0 && to.route.as_ref().is_some_and(|r| self.is_kept(r));
                     if one {
@@ -1623,13 +1626,22 @@ impl Lending {
     }
 
     // Whether the routes to two places part, wherever those lead.
-    fn is_parted(&self, a: &Spot, b: &Spot) -> Bool with Alloc, Panic {
+    pub fn is_parted(&self, a: &Spot, b: &Spot) -> Bool with Alloc, Panic {
         let (Some(p), Some(q)) = (&a.route, &b.route) else { return false };
         p.parts(q) && self.is_kept(p) && self.is_kept(q)
     }
 
     fn is_kept(&self, r: &Route) -> Bool with Alloc, Panic {
         r.whose.is_none_or(|d| !self.live(d).contains(self.lost))
+    }
+
+    // The route of the one loan among `held`, where that leads to no storage of this code: what a callback is
+    // handed.
+    fn lone_route(&self, held: &BitSet<Dep>) -> Option<Route> with Alloc, Panic {
+        if held.iter().any(|d| self.is_storage(d)) { return None };
+        let own = self.top(&self.own(held));
+        if own.len() != 1 { return None };
+        self.loan(own.iter().next()?)?.at.route.clone()
     }
 
     // The route to the value that local `l` holds.
@@ -1671,7 +1683,7 @@ impl Lending {
     }
 
     // The place `s`, and each it may be instead.
-    fn anywhere(&self, s: &Spot) -> Buf<Spot> with Alloc, Panic {
+    pub fn anywhere(&self, s: &Spot) -> Buf<Spot> with Alloc, Panic {
         let out: Buf<Spot> = Buf::new();
         out.push(s.clone());
         for x in &s.also {

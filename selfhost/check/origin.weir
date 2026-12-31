@@ -62,6 +62,8 @@ pub enum Act: forget copy {
     Takes(ValId, Loan),
     // `.0` is read out of the place.
     Reads(ValId, Place),
+    // What holds no borrow is read out of the place, in a closure's body.
+    Sees(Place),
     // `.0` is made of the others.
     Joins(ValId, Span<ValId>),
     // `.0` is what code given the others answers.
@@ -324,6 +326,8 @@ struct Body: forget copy {
     tasks: Bool,
     // Whether it names a field of the handler's state.
     state: Bool,
+    // Whether values are moved into it.
+    moves: Bool,
     stores: Bool,
 }
 
@@ -1299,6 +1303,28 @@ impl Trace {
     // The places past a handle that it writes through an `&mut`.
     pub fn cells(&self, b: usize) -> &[Place] with Panic {
         rows(&self.places, self.bodies[b].cells)
+    }
+
+    // Whether the rows of its body are known, and it may come to its end.
+    pub fn comes_to_end(&self, b: usize) -> Bool with Panic {
+        self.bodies[b].code.ends
+    }
+
+    // The locals of the code around it that it names.
+    pub fn captured(&self, b: usize) -> Buf<LocalId> with Alloc, Panic {
+        let out: Buf<LocalId> = Buf::new();
+        for r in &self.rows {
+            let Act::Takes(v, l) = r.act else { continue };
+            let root = l.place.root;
+            if !l.capture || !is_local(root) || self.literal(v) != Some(b) { continue };
+            if !out.contains(&root) { out.push(root) }
+        };
+        out
+    }
+
+    // Whether values are moved into it.
+    pub fn moves_in(&self, b: usize) -> Bool with Panic {
+        self.bodies[b].moves
     }
 
     // Whether it stores where a borrow may be kept.
@@ -2589,6 +2615,7 @@ fn captures(cx: &mut Cx, v: ValId, c: &Closure, from: Mark, line: u32) with Allo
         captures,
         tasks,
         state: reads,
+        moves: !taken.is_empty(),
         depth,
         through,
         stores,
@@ -3090,6 +3117,8 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
             } else {
                 acts(cx, Act::Joins(v, kids), line)
             }
+        } else if cx.here.depth != 0 && moved.is_none() && let Some(p) = path::of(cx, e) {
+            acts(cx, Act::Sees(p), line)
         },
         Expr::Assign(p, _) => {
             // The assignment and what it writes may start at one place.
@@ -3329,6 +3358,7 @@ pub fn made(cx: &mut Cx, e: &Expr, t: TyId, from: Mark) with Alloc, Panic {
                     captures: !copied.is_empty(),
                     tasks: false,
                     state,
+                    moves: true,
                     depth,
                     through: false,
                     stores: false,
