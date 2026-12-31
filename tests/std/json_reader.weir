@@ -1,8 +1,9 @@
 // `std::json::Reader` over a stream: values with whitespace or nothing between them, its place
-// after each, and reading on after a fault, which still nests at most 127 levels: the levels a
+// after each, and reading on after a fault, which still nests at most 128 levels: the levels a
 // fault was under are not counted against the values after it, nor for them.
 use std::buf::{Buf};
-use std::json::{Reader, from_slice};
+use std::codec::{from_json};
+use std::json::{Json, Reader, from_slice};
 use std::string::{String};
 use std::test::{assert, assert_eq, assert_err};
 
@@ -25,9 +26,14 @@ fn brackets(n: usize) -> Buf<u8> with Alloc {
 
 #[test]
 fn levels() with Alloc, Panic {
-    assert(from_slice(&brackets(127)[..]).is_ok(), "127 levels");
-    let e = assert_err(from_slice(&brackets(128)[..]));
-    assert_eq(String::from_fmt(f"{e}").as_bytes(), b"recursion limit exceeded at line 1 column 128")
+    let (most, more) = (brackets(128), brackets(129));
+    assert(from_slice(&most[..]).is_ok() && from_json::<Json>(&most[..]).is_ok(), "128 levels");
+    let e = assert_err(from_slice(&more[..]));
+    assert_eq(
+        String::from_fmt(f"{e}").as_bytes(),
+        b"recursion limit exceeded at line 1 column 129",
+    );
+    assert_eq(assert_err(from_json::<Json>(&more[..])).column, 129)
 }
 
 #[test]
@@ -38,7 +44,7 @@ fn a_fault_does_not_lift_the_limit() with Alloc, Panic {
     for k in 1..=3usize {
         let e = assert_err(r.value());
         assert(!e.is_eof(), "read past the limit");
-        assert_eq(r.offset(), 127 * k)
+        assert_eq(r.offset(), 128 * k)
     }
 }
 
@@ -47,11 +53,11 @@ fn a_fault_does_not_lower_the_limit() with Alloc, Panic {
     let b: Buf<u8> = Buf::new();
     b.resize(100, b'[');
     b.extend_from_slice(b"nux");
-    b.extend_from_slice(&brackets(127)[..]);
+    b.extend_from_slice(&brackets(128)[..]);
     let r = Reader::new(&b[..]);
     assert(r.value().is_err(), "no null");
     assert_eq(r.offset(), 103);
-    assert(r.value().is_ok(), "127 levels")
+    assert(r.value().is_ok(), "128 levels")
 }
 
 fn main() {}

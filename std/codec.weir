@@ -35,10 +35,13 @@
 //! hashes alike on every run, so who writes the input may choose keys that collide, and inserting
 //! `n` of them takes `n²` steps. Input that is not trusted is read into [`Entries`], its keys then
 //! put in a `HashMap::new_randomized`. And in JSON, a field that is not the next key of its struct's
-//! object, being later in it or missing, is looked for by a walk over the object's tokens to its
-//! end, two an object at most, and in one of more than 32 keys one a field: a type nested in itself,
-//! each level with such a field, has its innermost bytes walked as often a level, for 128 levels at
-//! most.
+//! object, being later in it or missing, is looked for by a walk over the object's members. Most
+//! objects need one or two; one of more than 32 keys needs one a field, and so does one whose
+//! fields' own objects need walks between them. A walk passes over what is in a member's value, so
+//! a type nested in itself, each level with such a field, would have its innermost bytes walked
+//! once a level: once walks have passed over 8 times the text's tokens, the brackets are matched in
+//! one pass and the decode begins again, a walk then a step a member. A `decode` written by hand
+//! may so run twice over one text.
 //!
 //! A decode that fails part-way drops what it decoded so far, with the `Alloc` the decode was
 //! given, so a decoded type may own memory (`String`, `Buf`, `Box` fields, tuples and buffers
@@ -241,7 +244,8 @@ pub effect Decoder {
     /// Where the reader stands, to come back to with [`Decoder::reset`]: a look ahead (read a
     /// tag, reset, decode the value it names) without buffering.
     fn mark() -> Mark;
-    /// Puts the reader back where [`Decoder::mark`] found it.
+    /// Puts the reader back where [`Decoder::mark`] found it, inside a container too: what came
+    /// next there does again.
     fn reset(m: Mark);
     /// Passes over the next value, whatever it is, checked as strictly as a read: a format
     /// that does not describe itself fails.
@@ -254,8 +258,8 @@ pub effect Decoder {
     raise fn invalid(what: Str) -> !;
 }
 
-/// A reader's position and nesting, which [`Decoder::mark`] answers and [`Decoder::reset`]
-/// restores. Only the reader that made it reads it.
+/// A reader's whole place, which [`Decoder::mark`] answers and [`Decoder::reset`] restores. Only
+/// the reader that made it reads it.
 pub struct Mark: copy {
     at: usize,
     tok: usize,
@@ -263,23 +267,26 @@ pub struct Mark: copy {
     first: Bool,
     state: u8,
     start: usize,
+    field: Str,
 }
 
 impl Mark {
-    /// A mark at position `at` inside `depth` containers, for a reader outside this module: a look
-    /// ahead may leave containers it opened open, which the reader's [`Decoder::reset`] closes.
-    pub fn at(at: usize, depth: usize) -> Mark {
-        Mark { at, tok: 0, depth, first: false, state: 0, start: 0 }
+    /// A mark for a reader outside this module: three numbers and the name of a field, all that
+    /// reader needs to come back. A position alone is seldom that: the container the mark is in, and
+    /// which of its elements is next, are of the place too.
+    pub fn new(place: [usize; 3], field: Str) -> Mark {
+        let [at, tok, depth] = place;
+        Mark { at, tok, depth, first: false, state: 0, start: 0, field }
     }
 
-    /// The position [`Mark::at`] made it with.
-    pub fn position(&self) -> usize {
-        self.at
+    /// The numbers [`Mark::new`] made it with.
+    pub fn place(&self) -> [usize; 3] {
+        [self.at, self.tok, self.depth]
     }
 
-    /// The depth [`Mark::at`] made it with.
-    pub fn depth(&self) -> usize {
-        self.depth
+    /// The field's name [`Mark::new`] made it with.
+    pub fn field(&self) -> Str {
+        self.field
     }
 }
 
@@ -614,7 +621,8 @@ fn binary_read<T: Decode + drops {Alloc}>(
 }
 
 /// The value the JSON text `b` holds, read strictly (RFC 8259): an object's keys in any order,
-/// a key the type does not name skipped, a duplicate key read the first time it occurs, a
+/// a key the type does not name skipped, a duplicate key read the first time it occurs, a map's
+/// key a string whatever type it is read as (`"5"` for a number, `"true"` for a `Bool`), a
 /// missing `Option` field `None`, a number past its type's range an error, a float's too; `Err` says where and why, with its line and column. Nesting past
 /// 128 levels fails; [`from_json_with`] sets another depth, and refuses duplicate keys if asked. It
 /// indexes `b` into a fresh [`JsonIndex`]: a program reading many documents keeps one and calls
@@ -691,54 +699,93 @@ fn json_with<T: Decode + drops {Alloc}>(
     ix.tokens(b);
     let text = Utf8View::prefix(part(b, ix.wide, b.len()));
     ix.utf8 = ix.wide +% text.len();
-    json_read(ix, b, text, limit)
+    // Objects within objects, their fields out of order, have what is innermost passed over once a
+    // level: a read that passed over that much begins again with each bracket's match known. One
+    // call in a loop, so that `T`'s decode is in the code once.
+    let most = ix.len().saturating_mul(8) +| 1024;
+    loop {
+        if let Some(r) = json_read(ix, b, text, limit, most) { return r };
+        ix.match_brackets(b);
+        most = usize::MAX
+    }
 }
 
-// Reads a `T` from `b`, which `ix` indexes, `text` the view of it `ix` was built with.
+// Reads a `T` from `b`, which `ix` indexes, `text` the view of it `ix` was built with: `None` when
+// walks for fields passed over more than `most` tokens in values.
 fn json_read<T: Decode + drops {Alloc}>(
     ix: &JsonIndex,
     b: &[u8],
     text: Utf8View,
     limit: usize,
-) -> Result<T, DecodeError> with Alloc {
+    most: usize,
+) -> Option<Result<T, DecodeError>> with Alloc {
     let c = JsonCursor::new(ix, b, text, limit);
+    c.most = most;
     let r = with JsonReader::<T>(&mut c) { Ok(T::decode()) };
-    let x = r?;
-    if c.pending {
-        Err(located(b, c.errat, c.err, c.field))
-    } else if c.at == b.len() {
-        Ok(x)
-    } else {
-        Err(located(b, c.at, "the end of input", ""))
+    if c.most < c.passed { return None };
+    match r {
+        Err(e) => Some(Err(e)),
+        Ok(x) => Some(
+            if c.pending {
+                Err(located(b, c.errat, c.err, c.field))
+            } else if c.at == b.len() {
+                Ok(x)
+            } else {
+                Err(located(b, c.at, "the end of input", ""))
+            },
+        ),
+    }
+}
+
+/// Why [`to_json`] wrote nothing: a map in the value has a key that JSON cannot say, whose keys are
+/// strings. A string, a finite number, a `Bool`, a `char` and a variant without payload can be one.
+pub struct JsonKeyError: copy forget {}
+
+/// `JsonKeyError`, as the derive writes a struct with no field.
+impl Debug for JsonKeyError = DeriveDebug;
+
+impl Eq for JsonKeyError = DeriveEq;
+
+impl Display for JsonKeyError {
+    fn fmt(&self) with Fmt {
+        put_str("a map's key is no string, finite number, Bool, char or variant without payload")
     }
 }
 
 /// `x` as JSON text (UTF-8), in a fresh buffer: structs are objects, sequences and tuples
 /// arrays, `None` and `Unit` `null`, a variant without payload its name as a string, and one
 /// with a payload `{"Name": value}` (or `{"Name": [a, b]}`); a non-finite float is `null`. A map's
-/// key is a string there: a number, a `Bool`, a `char` or a variant without payload is written as
-/// one, and any other key as the value it is, which no JSON reader takes (`std::json`'s
-/// [`std::json::to_string`] refuses it). One pass writes the text, the buffer growing geometrically
-/// from 128 bytes (serde_json's `to_vec`). The `Alloc` must not abort: [`Json`] grows the buffer in
-/// `tail` clauses.
-pub fn to_json<T: Encode>(x: &T) -> Buf<u8> with Alloc {alloc: tail} {
+/// key is a string there: a finite number, a `Bool`, a `char` or a variant without payload is
+/// written as one, and any other key is the only error, so a value with no map in it, or none but
+/// of such keys, is written with `expect`. One pass writes the text, the buffer growing
+/// geometrically from 128 bytes (serde_json's `to_vec`). The `Alloc` must not abort: [`Json`] grows
+/// the buffer in `tail` clauses.
+pub fn to_json<T: Encode>(x: &T) -> Result<Buf<u8>, JsonKeyError> with Alloc {alloc: tail} {
     let out: Buf<u8> = Buf::with_capacity(128);
-    to_json_in(&mut out, x);
-    out
+    to_json_in(&mut out, x)?;
+    Ok(out)
 }
 
 /// Appends `x` as JSON text to `out`, as [`to_json`] writes it: a program encoding value after
 /// value into one buffer it clears between them allocates only while values grow. One pass,
 /// unless a run of values outgrew the room [`Json`] keeps: then that pass is taken back, `out`
-/// grows to the length it measured, and a second pass writes it.
-pub fn to_json_in<T: Encode>(out: &mut Buf<u8>, x: &T) with Alloc {alloc: tail} {
+/// grows to the length it measured, and a second pass writes it. On an error `out` is as long as it
+/// was.
+pub fn to_json_in<T: Encode>(out: &mut Buf<u8>, x: &T) -> Result<Unit, JsonKeyError> with
+    Alloc {alloc: tail},
+{
     let start = out.len();
     let grow = true;
     // One `with`, run at most twice, as in `to_bytes_in`.
     loop {
         let lost = 0usize;
-        with Json(out, &mut lost, grow, true, false) { x.encode() };
-        if lost == 0 { return };
+        let refused = false;
+        with Json(out, &mut lost, &mut refused, grow, true, false) { x.encode() };
+        if refused {
+            out.truncate(start);
+            return Err(JsonKeyError {})
+        };
+        if lost == 0 { return Ok(()) };
         // A number is copied out of a scratch array of 24 bytes at most: room for the last one.
         let n = out.len() -% start +% lost +% 24;
         out.truncate(start);
@@ -1226,6 +1273,7 @@ pub handler BinaryReader<T>(
     }
     tail fn mark() {
         Mark {
+            field: "",
             at: *self.at,
             tok: self.empty,
             depth: self.depth,
@@ -1565,19 +1613,22 @@ fn add_name(o: &mut Buf<u8>, lead: u8, name: Str, open: usize) -> usize {
 /// into; growing, a clause takes the buffer out of the state, grows it and puts it back
 /// (`grown`). A pass with `*lost` still 0 wrote the whole text; else the text is `*lost` bytes
 /// longer than what it wrote, which [`to_json_in`] reserves before writing it
-/// again. `first` is whether the element or field next is the first of its array or object, and
-/// `key` whether a map's key is next (a number or `Bool` is then quoted): install it `true, false`. Its
-/// clauses are `tail`, so the `Alloc` it grows with may not abort: a float is written in
-/// serde_json 1.0.154's layout ([`put_json_f64`]: shortest round-trip digits, `1e+16`), and a
+/// again. `*refused` is set when a map's key was none that JSON can say ([`JsonKeyError`]), the text
+/// then no JSON. `first` is whether the element or field next is the first of its array or object,
+/// and `key` whether a map's key is next (a number or `Bool` is then quoted): install it `true,
+/// false`. Its clauses are `tail`, so the `Alloc` it grows with may not abort: a float is written
+/// in serde_json 1.0.154's layout ([`put_json_f64`]: shortest round-trip digits, `1e+16`), and a
 /// non-finite one as `null`.
 pub handler Json(
     out: &mut Buf<u8>,
     mut lost: &mut usize,
+    mut refused: &mut Bool,
     grow: Bool,
     mut first: Bool,
     mut key: Bool,
 ) for Encoder with Alloc {alloc: tail} {
     tail fn write_unit() {
+        if self.key { *self.refused = true };
         let k = add_raw(self.out, b"null");
         if k != 0 { *self.lost +%= k }
     }
@@ -1630,7 +1681,10 @@ pub handler Json(
         let start = self.out.len;
         let k = add_f32(self.out, v);
         if k != 0 { *self.lost +%= k };
-        if self.key { *self.lost +%= FloatKey { start }.quote(self.out) }
+        if self.key {
+            if !(v - v == 0.0f32) { *self.refused = true };
+            *self.lost +%= FloatKey { start }.quote(self.out)
+        }
     }
     tail fn write_f64(v) {
         if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < 88 {
@@ -1641,7 +1695,10 @@ pub handler Json(
         let start = self.out.len;
         let k = add_f64(self.out, v);
         if k != 0 { *self.lost +%= k };
-        if self.key { *self.lost +%= FloatKey { start }.quote(self.out) }
+        if self.key {
+            if !(v - v == 0.0) { *self.refused = true };
+            *self.lost +%= FloatKey { start }.quote(self.out)
+        }
     }
     tail fn write_char(v) {
         if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < 72 {
@@ -1663,6 +1720,7 @@ pub handler Json(
         if k != 0 { *self.lost +%= k }
     }
     tail fn write_bytes(v) {
+        if self.key { *self.refused = true };
         // Each byte at most `255,`, the last number's scratch array 24 bytes.
         let need = v.len().saturating_mul(4).saturating_add(90);
         if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
@@ -1674,11 +1732,13 @@ pub handler Json(
         if k != 0 { *self.lost +%= k }
     }
     tail fn write_none() {
+        if self.key { *self.refused = true };
         let k = add_raw(self.out, b"null");
         if k != 0 { *self.lost +%= k }
     }
     tail fn write_some() {}
     tail fn begin_seq(len) {
+        if self.key { *self.refused = true };
         let need = len.saturating_mul(16).saturating_add(72);
         if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
             let b = grown(replace(self.out, Buf::new()), need);
@@ -1702,6 +1762,7 @@ pub handler Json(
         self.first = false
     }
     tail fn begin_tuple(_len) {
+        if self.key { *self.refused = true };
         let k = add1(self.out, 91);
         if k != 0 { *self.lost +%= k };
         self.first = true
@@ -1712,6 +1773,7 @@ pub handler Json(
         self.first = false
     }
     tail fn begin_struct(_name, _len) {
+        if self.key { *self.refused = true };
         let k = add1(self.out, 123);
         if k != 0 { *self.lost +%= k };
         self.first = true
@@ -1734,6 +1796,7 @@ pub handler Json(
         self.first = false
     }
     tail fn begin_variant(_ty, name, _index, len) {
+        if self.key && len != 0 { *self.refused = true };
         let need = str_room(name.len()) +% 3;
         if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
             let b = grown(replace(self.out, Buf::new()), need);
@@ -1760,6 +1823,7 @@ pub handler Json(
         self.first = false
     }
     tail fn begin_map(len) {
+        if self.key { *self.refused = true };
         let need = len.saturating_mul(16).saturating_add(72);
         if self.grow && *self.lost == 0 && self.out.cap -% self.out.len < need {
             let b = grown(replace(self.out, Buf::new()), need);
@@ -1809,7 +1873,12 @@ pub struct JsonIndex {
     ctl: usize,
     wide: usize,
     utf8: usize,
+    // Empty, or for each token the first past the value that starts there (`match_brackets`).
+    ends: Buf<u32>,
 }
+
+// No token: a text has fewer than its bytes, under 4 GiB.
+const NO_TOKEN: u32 = 4294967295;
 
 // One block's state carried to the next by `JsonIndex::build`: the quote scanner, whether the
 // previous block ended in a scalar byte other than a quote, the first control character inside
@@ -1862,7 +1931,34 @@ fn lanes_eq(v: Simd<u8, 64>, c: u8) -> u64 {
 impl JsonIndex {
     /// An empty index, which [`JsonIndex::build`] fills.
     pub fn new() -> JsonIndex with Alloc {
-        JsonIndex { toks: Buf::new(), n: 0, ctl: 0, wide: 0, utf8: 0 }
+        JsonIndex { toks: Buf::new(), n: 0, ctl: 0, wide: 0, utf8: 0, ends: Buf::new() }
+    }
+
+    // Fills `ends` with what `jump` finds by a walk, for every token of the text `b` indexed: one
+    // pass, an open bracket's slot holding the one around it until its close.
+    fn match_brackets(&mut self, b: &[u8]) with Alloc {
+        let n = self.toks.len();
+        let ends: Buf<u32> = Buf::with_capacity(n);
+        let open = NO_TOKEN;
+        for k in 0..n {
+            let c = at(b, self.offset(k));
+            let next = k.wrap::<u32>() +% 1;
+            if c == 123 || c == 91 {
+                ends.push(open);
+                open = next -% 1
+            } else {
+                ends.push(next);
+                let i = usize::from(open);
+                if (c == 125 || c == 93) && i < ends.len() { open = ends.replace_at(i, next) }
+            }
+        };
+        // What nothing closes ends with the text.
+        loop {
+            let i = usize::from(open);
+            if ends.len() <= i { break };
+            open = ends.replace_at(i, n.wrap::<u32>())
+        };
+        self.ends = ends
     }
 
     /// Indexes the text `b`, replacing what the index held: one pass over 64-byte blocks, then
@@ -1882,6 +1978,7 @@ impl JsonIndex {
     // and the first byte past ASCII; the UTF-8 check from there is the caller's.
     fn tokens(&mut self, b: &[u8]) with Alloc {
         let n = b.len();
+        self.ends.clear();
         self.toks.clear();
         self.n = n;
         self.ctl = n;
@@ -2158,13 +2255,43 @@ fn int_at(b: &[u8], i: usize, key: Bool, max: u64, maxneg: u64) -> Result<IntTok
         };
         if lim < v { return Err(fail(s, "an integer in range")) }
     } else {
-        return Err(fail(s, "an integer"))
+        return if key && c == 92 {
+            escaped_int(b, s, max, maxneg)
+        } else {
+            Err(fail(s, "an integer"))
+        }
     };
     // Past the digits nothing is a digit: only a fraction or an exponent remains to refuse.
     let c = at(b, j);
     if c == 46 || c | 32 == 101 { return Err(fail(s, "an integer")) };
-    if key { if at(b, j) == 34 { j = j +% 1 } else { return Err(fail(j, "`\"`")) } };
+    if key {
+        if c == 34 {
+            j = j +% 1
+        } else {
+            return if c == 92 { escaped_int(b, s, max, maxneg) } else { Err(fail(j, "`\"`")) }
+        }
+    };
     Ok(IntTok { neg: neg, mag: v, end: j })
+}
+
+// `int_at` of a key written with an escape (`"\u0031"` is `"1"`), the string at `i`. The longest
+// integer is `i64::MIN`, of 20 bytes. Its own reader, not `int_at` of the string unescaped: a
+// function within a cycle of calls is not inlined.
+fn escaped_int(b: &[u8], i: usize, max: u64, maxneg: u64) -> Result<IntTok, Fail> {
+    let t = str_at(b, i)?;
+    let w = [0u8; 20];
+    if t.len <= 20 { unescape(b, i +% 1, &mut w[..t.len]) };
+    let neg = w[0] == 45;
+    let f = if neg { 1usize } else { 0 };
+    let first = at(&w, f);
+    if t.len > 20 || t.len == f || first == 48 && t.len -% f != 1 {
+        return Err(fail(i, "an integer"))
+    };
+    for k in f..t.len { if !is_digit(at(&w, k)) { return Err(fail(i, "an integer")) } };
+    match wide(&w, f, t.len) {
+        Some(v) if v <= (if neg { maxneg } else { max }) => Ok(IntTok { neg, mag: v, end: t.end }),
+        _ => Err(fail(i, "an integer in range")),
+    }
 }
 
 // A `\` escape at `j` of a string: its scalar value and end.
@@ -2490,6 +2617,7 @@ fn skip_value(b: &[u8], ix: &JsonIndex, p: Pos, budget: usize) -> Result<Pos, Fa
 fn jump(b: &[u8], ix: &JsonIndex, k: usize) -> usize {
     let c = at(b, ix.offset(k));
     if c != 123 && c != 91 { return k +% 1 };
+    if k < ix.ends.len() { return ix.ends.get(k).wrap::<usize>() };
     let depth: usize = 0;
     let j = k +% 1;
     let n = ix.len();
@@ -2625,6 +2753,16 @@ pub struct JsonCursor {
     tn: usize,
     keys: [usize; 32],
     klen: [usize; 32],
+    // Whether those are the object's first keys, not only the ones from a member on.
+    whole: Bool,
+    // The tokens a seek's walk checked last, `sure` of them from `sure_at`: an object that begins
+    // among them is the one walked or within it, and needs no check of its own.
+    sure_at: usize,
+    sure: usize,
+    // How many tokens the walks of seeks passed over inside values, and the most they may: past it
+    // the next seek fails, for `json_with` to begin again.
+    passed: usize,
+    most: usize,
 }
 
 impl JsonCursor {
@@ -2665,6 +2803,11 @@ impl JsonCursor {
             tn: 0,
             keys: [0; 32],
             klen: [0; 32],
+            whole: false,
+            sure_at: 0,
+            sure: 0,
+            passed: 0,
+            most: usize::MAX,
         }
     }
 }
@@ -2693,6 +2836,8 @@ fn after(c: &mut JsonCursor, e: usize) {
 // goes over them first, and a fault there is the error, as the field's read would have reported.
 fn jfail(c: &mut JsonCursor, f: Fail) -> DecodeError {
     let b = c.b;
+    // No one reads this one: the read begins again.
+    if c.most < c.passed { return berr(f.at, f.what) };
     if c.missing {
         if !c.checked {
             let name = c.field;
@@ -2768,15 +2913,37 @@ fn j_num_key(c: &mut JsonCursor) -> Result<(usize, usize), Fail> {
 // Methods, unlike the readers of a value, for the say in where they are inlined.
 impl JsonCursor {
     #[inline(never)]
-    fn f32_key(&mut self) -> Result<f32, Fail> {
-        let (i, e) = j_num_key(self)?;
-        Ok(far_f32(part(self.b, i, e)) ?? return Err(fail(i, "a number in range")))
+    fn f32_key(&mut self) -> Result<f32, Fail> with Alloc {
+        let i = self.at;
+        let v = match j_num_key(self) {
+            Ok((i, e)) => far_f32(part(self.b, i, e)),
+            Err(f) => far_f32(self.escaped_num(f)?.as_slice()),
+        };
+        Ok(v ?? return Err(fail(i +% 1, "a number in range")))
     }
 
     #[inline(never)]
-    fn f64_key(&mut self) -> Result<f64, Fail> {
-        let (i, e) = j_num_key(self)?;
-        Ok(far_f64(part(self.b, i, e)) ?? return Err(fail(i, "a number in range")))
+    fn f64_key(&mut self) -> Result<f64, Fail> with Alloc {
+        let i = self.at;
+        let v = match j_num_key(self) {
+            Ok((i, e)) => far_f64(part(self.b, i, e)),
+            Err(f) => far_f64(self.escaped_num(f)?.as_slice()),
+        };
+        Ok(v ?? return Err(fail(i +% 1, "a number in range")))
+    }
+
+    // Past the key at `c.at` that is a number written with an escape (`"\u0031"` is `"1"`): its
+    // text; `f` when it is none.
+    #[inline(never)]
+    fn escaped_num(&mut self, f: Fail) -> Result<Buf<u8>, Fail> with Alloc {
+        let b = self.b;
+        let Ok(t) = str_at(b, self.at) else { return Err(f) };
+        if !t.esc { return Err(f) };
+        let w: Buf<u8> = Buf::new();
+        unescape(b, self.at +% 1, w.extend_zeroed(t.len));
+        if t.len == 0 || num_end(w.as_slice(), 0) != t.len { return Err(f) };
+        after(self, t.end);
+        Ok(w)
     }
 
     // The `true` or `false` in quotes that is the map's key at `c.at`.
@@ -2784,10 +2951,15 @@ impl JsonCursor {
     fn bool_key(&mut self) -> Result<Bool, Fail> {
         let b = self.b;
         let i = self.at;
-        let t = at(b, i +% 1) == 116;
-        let word = if t { b"\"true\"" } else { b"\"false\"" };
-        after(self, word_at(b, i, word, "`true` or `false` in quotes")?);
-        Ok(t)
+        if let Ok(t) = str_at(b, i) {
+            for v in [true, false] {
+                if key_is(b, i +% 1, t, if v { b"true" } else { b"false" }) {
+                    after(self, t.end);
+                    return Ok(v)
+                }
+            }
+        };
+        Err(fail(i, "`true` or `false` in quotes"))
     }
 }
 
@@ -3053,6 +3225,28 @@ fn j_next(c: &mut JsonCursor, close: u8, what: Str) -> Result<Bool, Fail> {
     }
 }
 
+// `j_next` of a map: a key is next, or `}`. It is a string whatever type reads it, some of which
+// read what is none.
+fn j_next_key(c: &mut JsonCursor) -> Result<Bool, Fail> {
+    let b = c.b;
+    let d = at(b, c.at);
+    if d == 125 {
+        go(c, c.k +% 1);
+        c.depth -%= 1;
+        c.first = false;
+        return Ok(false)
+    };
+    if c.first {
+        c.first = false
+    } else if d == 44 {
+        go(c, c.k +% 1);
+        d = at(b, c.at)
+    } else {
+        return Err(fail(c.at, "`,` or `}`"))
+    };
+    if d == 34 { Ok(true) } else { Err(fail(c.at, "a key")) }
+}
+
 // Answers the enclosing object's start token times 4, plus its `state`'s bit 2 (a key found out
 // of order) and 1 when a walk checked its members.
 fn j_struct(c: &mut JsonCursor) -> Result<usize, Fail> {
@@ -3129,14 +3323,14 @@ fn seek(c: &mut JsonCursor, name: &[u8]) -> Result<Bool, Fail> {
             if hit && found == usize::MAX { found = c.keys[k] +% 2 }
         }
     };
-    if known && (c.checked || found == usize::MAX) {} else if !known
-        && c.state & 2 == 0
-        && !c.checked
-        && misses(c, name)
-    {
-        found = usize::MAX
-    } else {
-        found = index_object(c, name)?
+    if known && (c.checked || found == usize::MAX) {} else {
+        within_checked(c);
+        if !known && c.state & 2 == 0 && !c.checked && misses(c, name) {
+            found = usize::MAX
+        } else if !known || !c.checked {
+            found = index_object(c, name)?
+        };
+        if c.most < c.passed { return Err(fail(c.at, "")) }
     };
     let has = found != usize::MAX;
     if has {
@@ -3164,6 +3358,7 @@ fn misses(c: &mut JsonCursor, name: &[u8]) -> Bool {
     let k = c.k;
     if c.at != ix.offset(k) { return false };
     c.tobj = usize::MAX;
+    c.whole = k == c.start;
     let seen: usize = 0;
     if c.state & 1 != 0 {
         if at(b, c.at) == 125 { return true }
@@ -3174,6 +3369,7 @@ fn misses(c: &mut JsonCursor, name: &[u8]) -> Bool {
         k +%= 1
     };
     let n = ix.len();
+    let from = k;
     while k < n {
         let o = ix.offset(k);
         let colon = ix.offset(k +% 1);
@@ -3189,6 +3385,8 @@ fn misses(c: &mut JsonCursor, name: &[u8]) -> Bool {
         let j = jump(b, ix, k +% 2);
         let d = at(b, ix.offset(j));
         if d == 125 {
+            // All but each member's key, `:`, value's first token and `,`.
+            c.passed +%= j -% from +% 1 -% seen *% 4;
             c.tobj = c.start;
             c.tn = seen;
             return true
@@ -3197,6 +3395,12 @@ fn misses(c: &mut JsonCursor, name: &[u8]) -> Bool {
         k = j +% 1
     };
     false
+}
+
+// Notes that the object being read is within one whose members a walk checked. Asked where that
+// saves a walk, not where the object begins, which each struct read would pay for.
+fn within_checked(c: &mut JsonCursor) {
+    if c.start -% c.sure_at < c.sure { c.checked = true }
 }
 
 // The walk `seek` makes of the object at `c.start`, from `c.at` when its keys were asked in order:
@@ -3222,6 +3426,7 @@ fn index_object(c: &mut JsonCursor, name: &[u8]) -> Result<usize, Fail> {
     };
     let found = usize::MAX;
     let n = 0usize;
+    let from = p.k;
     if at(b, p.at) != 125 {
         loop {
             let colon = ix.offset(p.k +% 1);
@@ -3253,6 +3458,16 @@ fn index_object(c: &mut JsonCursor, name: &[u8]) -> Result<usize, Fail> {
     };
     c.tobj = c.start;
     c.tn = n;
+    c.whole = from == c.start;
+    if check {
+        // Up to the `}`; the members before `from` were read, which checks them. Its own start is
+        // among them, for a reset to find it so, and that of each object within.
+        c.sure_at = c.start;
+        c.sure = p.k -% c.start +% 1
+    } else if n > 0 {
+        // As `misses` counts.
+        c.passed +%= p.k -% from +% 1 -% n *% 4
+    };
     c.checked = true;
     Ok(found)
 }
@@ -3264,6 +3479,7 @@ fn index_object(c: &mut JsonCursor, name: &[u8]) -> Result<usize, Fail> {
 fn j_struct_end(c: &mut JsonCursor, outer: usize) {
     let b = c.b;
     let ix = c.ix;
+    within_checked(c);
     let budget = c.limit -% c.depth;
     if c.checked && c.at == ix.offset(c.k) {
         let k = c.k;
@@ -3437,7 +3653,7 @@ fn j_kind(c: &JsonCursor) -> Result<Kind, Fail> {
 /// ends the `with` with `Err`; install it as
 /// `with JsonReader::<T>(&mut c) { Ok(T::decode()) }`, then check that only whitespace
 /// follows, as [`from_json`] does.
-pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, DecodeError> {
+pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, DecodeError> with Alloc {
     fallible fn read_unit() {
         let b = self.c.b;
         match word_at(b, self.c.at, b"null", "`null`") {
@@ -3627,7 +3843,7 @@ pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, Decod
         }
     }
     fallible fn next_key() {
-        match j_next(self.c, 125, "`,` or `}`") {
+        match j_next_key(self.c) {
             Ok(v) => {
                 self.c.key = v;
                 v
@@ -3646,36 +3862,46 @@ pub handler JsonReader<T>(mut c: &mut JsonCursor) for Decoder -> Result<T, Decod
     tail fn nest() {}
     tail fn unnest() {}
     tail fn mark() {
+        // A field missing, `at` is parked at the end.
         Mark {
-            at: self.c.at,
-            tok: self.c.k,
+            at: if self.c.missing { self.c.resume } else { self.c.at },
+            tok: if self.c.missing { self.c.rk } else { self.c.k },
             depth: self.c.depth,
             first: self.c.first,
-            // The two bits of `state`, and whether a key is next.
-            state: self.c.state | (if self.c.key { 4 } else { 0 }),
+            // The two bits of `state`, whether a key is next, and whether the field is missing.
+            state: self.c.state | (if self.c.key { 4 } else { 0 }) | (if self.c.missing {
+                8
+            } else {
+                0
+            }),
             start: self.c.start,
+            field: self.c.field,
         }
     }
     tail fn reset(m) {
-        // Only a field found missing since: nothing was read, and what is known of its object holds.
-        if self.c.missing && self.c.start == m.start && self.c.resume == m.at {
-            self.c.missing = false;
-            self.c.at = m.at;
-            self.c.k = m.tok;
-            return
+        let here = if self.c.missing { self.c.resume } else { self.c.at };
+        // Nothing read since (a kind asked, a field found missing), what is known of the object
+        // holds. Else the reader may ask the keys before it again: no prefix is known asked, and
+        // whether a walk checked the object it is back in, `within_checked` says.
+        if here != m.at || self.c.start != m.start {
+            self.c.depth = m.depth;
+            self.c.state = m.state & 1 | 2;
+            self.c.start = m.start;
+            self.c.checked = false;
+            if !self.c.whole { self.c.tobj = usize::MAX }
         };
+        self.c.first = m.first;
+        self.c.field = m.field;
+        self.c.key = m.state & 4 != 0;
+        self.c.missing = m.state & 8 != 0;
         self.c.at = m.at;
         self.c.k = m.tok;
-        self.c.depth = m.depth;
-        self.c.first = m.first;
-        self.c.state = m.state & 1 | 2;
-        self.c.start = m.start;
-        // A reset reader may ask the keys before it again: no prefix is known asked, and no
-        // walk is known to have checked the object it is back in.
-        self.c.checked = false;
-        self.c.tobj = usize::MAX;
-        self.c.missing = false;
-        self.c.key = m.state & 4 != 0
+        if self.c.missing {
+            self.c.resume = m.at;
+            self.c.rk = m.tok;
+            let n = self.c.ix.len();
+            go(self.c, n)
+        }
     }
     fallible fn skip() {
         if let Err(f) = j_skip(self.c) { abort(Err(jfail(self.c, f))) }
@@ -3952,7 +4178,7 @@ impl Decode for ByteBuf {
 /// fn main() with Alloc, Panic, Stdout {
 ///     let r = from_json::<Entries<String, u16>>(b"{\"http\": 80, \"https\": 443}");
 ///     let e = r.expect("an object of numbers");
-///     println(f"{to_json(&e)}");
+///     println(f"{to_json(&e).expect("text for keys")}");
 ///     let ports: HashMap<String, u16> = HashMap::new();
 ///     let Entries { entries } = e;
 ///     for (name, port) in entries.into_iter() {
@@ -4299,7 +4525,7 @@ impl Field {
 ///
 /// fn main() with Alloc, Stdout {
 ///     match from_json::<User>(b"{\"userName\":\"ada\"}") {
-///         Ok(u) => println(f"{to_json(&u)}"),
+///         Ok(u) => if let Ok(t) = to_json(&u) { println(f"{t}") },
 ///         Err(e) => println(f"{e}"),
 ///     }
 /// }
@@ -4405,7 +4631,7 @@ pub handler ZeroReader<T> for Decoder -> Option<T> {
     tail fn nest() {}
     tail fn unnest() {}
     tail fn mark() {
-        Mark { at: 0, tok: 0, depth: 0, first: false, state: 0, start: 0 }
+        Mark { at: 0, tok: 0, depth: 0, first: false, state: 0, start: 0, field: "" }
     }
     tail fn reset(_m) {}
     tail fn skip() {}
