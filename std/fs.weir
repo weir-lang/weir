@@ -33,7 +33,7 @@
 //! //> trace: saved, read back 6 bytes
 //! ```
 //!
-//! Five handles, by what their close has to say:
+//! Six handles, by what their close has to say:
 //! - [`Dir`], a directory: opens files and directories beneath it ([`Dir::open`],
 //!   [`Dir::create`], [`Dir::open_dir`], …), makes, removes, renames and lists names
 //!   ([`Dir::names`], or [`Dir::read_dir`] with each entry's [`FileType`]), makes and reads
@@ -51,12 +51,13 @@
 //! - [`Writer`], a file opened to write (and read): [`Writer::write_all`] at its cursor,
 //!   [`Writer::write_at`]/[`Writer::write_all_at`] at an offset, [`Writer::read_at`],
 //!   [`Writer::size`], [`Writer::metadata`], [`Writer::sync`], and [`Writer::close`].
+//! - [`Appender`], a file opened to add to at its end ([`Dir::append`]), beside other writers.
 //! - [`BufferedWriter`], a `Writer` that holds small writes and writes them [`WRITE_BUFFER`]
 //!   bytes at a time ([`Writer::buffered`]): [`BufferedWriter::write_all`],
 //!   [`BufferedWriter::flush`], [`BufferedWriter::sync`], and [`BufferedWriter::close`].
 //!
 //! A `Dir`, a `Reader` and a `Mapped` close themselves when dropped: their close has nothing to
-//! report. A `Writer` and a `BufferedWriter` are `linear`: `close` consumes one on the normal
+//! report. A `Writer`, an `Appender` and a `BufferedWriter` are `linear`: `close` consumes one on the normal
 //! path and answers whether what was written reached the device, so that error cannot be dropped
 //! by a scope's end (one still live there is `R-Linear`). On an abort (a `?`, a throw, a cancel)
 //! it is abandoned automatically (its type's `#[on_abort]`): closed, its answer dropped, and a
@@ -75,6 +76,8 @@
 //! | `open_or_create(path)` | `Writer` | created if missing; its bytes stay |
 //! | `create(path)` | `Writer` | created if missing; emptied |
 //! | `create_new(path)` | `Writer` | must not exist (`AlreadyExists`) |
+//! | `create_with(path, how)` | `Writer` | as [`Create`] says: its permissions, new or kept |
+//! | `append(path)` | `Appender` | created if missing; its bytes stay |
 //! | `open_dir(path)` | `Dir` | a directory |
 //!
 //! Install [`Blocking`] (one system call per op) or [`Evented`] (ops on the root's reactor);
@@ -93,43 +96,35 @@ use result::{};
 use scan::{find};
 use string::{Display, String, fit, render};
 use raw::{ptr_align_offset, slice_ptr};
-use device::{RENAME_REPLACE, map_bytes, op_close, op_cwd, op_fstat, op_list, op_mkdirat, op_openat, op_preopen, op_read_at, op_readlinkat, op_removeat, op_renameat, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
+use device::{OPEN_APPEND, OPEN_CREATE, OPEN_DIR, OPEN_EXCL, OPEN_MAP, OPEN_NOFOLLOW, OPEN_READ, OPEN_TRUNC, OPEN_WRITE, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_REPLACE, map_bytes, op_close, op_cwd, op_fstat, op_linkat, op_list, op_lock, op_mkdirat, op_openat, op_preopen, op_read_at, op_readlinkat, op_removeat, op_renameat, op_set_size, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
 use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
-
-// `open_errno`'s flags, the device's: a file is opened with `READ`, `WRITE` or both; `CREATE` and
-// `TRUNC` need `WRITE`, `EXCL` needs `CREATE`; `DIR` opens a directory, with nothing else but
-// `READ`; `MAP` takes a snapshot of a file opened with `READ` alone. Any other combination is
-// `InvalidInput`. Only the methods of `Dir` combine them.
-const READ: Int = 1;
-const WRITE: Int = 2;
-const CREATE: Int = 4;
-const TRUNC: Int = 8;
-const EXCL: Int = 16;
-const DIR: Int = 32;
-const MAP: Int = 64;
 
 /// The file operations a handler implements, each over a raw descriptor and answering the
 /// kernel's errno on failure (the methods of [`Dir`], [`Reader`] and [`Writer`] answer an
 /// [`ErrorKind`]); an executor may park the task while the op runs. Every path is resolved
-/// beneath its `dir`. `open_errno`'s `flags` combine read 1, write 2, create 4, truncate 8,
-/// exclusive 16, directory 32 and map 64, as the methods of `Dir` that open do.
+/// beneath its `dir`. A number that is a choice, an open's `flags`, a rename's or a lock's `how`, is
+/// [`std::device`]'s of that name (`OPEN_READ`, `RENAME_REPLACE`, `LOCK_SHARED`).
 pub effect Fs default portable migrates cross {
-    /// [`Dir::open`] and the other methods that open.
-    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) -> Result<Fd, Int>;
+    /// [`Dir::open`] and the other methods that open; `mode`, the permissions of a file it creates.
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) -> Result<Fd, Int>;
     /// [`Reader::read_at`], [`Writer::read_at`].
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) -> Result<usize, Int>;
-    /// [`Writer::write_at`].
+    /// [`Writer::write_at`]; [`Appender::write`], whose descriptor takes no `off`.
     once fn write_at_errno(f: &Fd, b: &[u8], off: usize) -> Result<usize, Int>;
     /// [`Writer::sync`], [`Dir::sync`].
     once fn sync_errno(f: &Fd) -> Result<Unit, Int>;
     /// [`Reader::size`], [`Writer::size`].
     once fn size_errno(f: &Fd) -> Result<usize, Int>;
-    /// [`Dir::mkdir`].
-    once fn mkdir_errno(dir: &Fd, path: &[u8]) -> Result<Unit, Int>;
+    /// [`Writer::set_len`]; with `reserve` 1, [`Writer::set_len_allocated`].
+    once fn set_len_errno(f: &Fd, len: usize, reserve: Int) -> Result<Unit, Int>;
+    /// [`Dir::mkdir`], with permissions `mode`.
+    once fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) -> Result<Unit, Int>;
     /// [`Dir::remove`].
     once fn remove_errno(dir: &Fd, path: &[u8]) -> Result<Unit, Int>;
-    /// [`Dir::rename`].
-    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) -> Result<Unit, Int>;
+    /// [`Dir::rename`], [`Dir::rename_new`] and [`Dir::exchange`], as `how` says.
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) -> Result<Unit, Int>;
+    /// [`Dir::hard_link`].
+    once fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) -> Result<Unit, Int>;
     /// The entries in `dir` but `.` and `..`, sorted bytewise by name, from the `at`th, into `b`:
     /// as many whole entries as fit, each its kind byte (`st_mode >> 12`: 8 a file, 4 a directory,
     /// 10 a link), its name and a NUL byte; the count, 0 past the last ([`Dir::names`],
@@ -149,6 +144,10 @@ pub effect Fs default portable migrates cross {
     once fn read_link_errno(dir: &Fd, path: &[u8], b: &mut [u8]) -> Result<usize, Int>;
     /// [`Dir::symlink`]: makes `link` a symbolic link to `original`.
     once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) -> Result<Unit, Int>;
+    /// [`std::filelock`]'s locks: takes, changes or gives up the lock of `f`, `EAGAIN` where another
+    /// open file's stands against it; it never waits. A `linear` op, never cancelled, so that a
+    /// cancelled task still gives its lock up, and leaves none it does not know of.
+    linear fn lock_errno(f: &Fd, how: Int) -> Result<Unit, Int>;
     /// [`Writer::close`], and the drop of a [`Dir`] or [`Reader`]: first brings what was written
     /// to the device. A `linear` op, never cancelled, so a descriptor is not leaked by a cancel.
     linear fn close_errno(fd: Fd) -> Result<Unit, Int>;
@@ -288,6 +287,60 @@ impl Permissions {
     pub fn mode(self) -> u32 {
         self.bits
     }
+
+    /// The permissions `mode`, `0o600` for a file of its owner's alone: what [`Create`] and
+    /// [`Dir::mkdir_with`] take. A creation takes those up to `0o777`, and `InvalidInput` for more.
+    pub const fn from_mode(mode: u32) -> Permissions {
+        Permissions { bits: mode }
+    }
+}
+
+// The permissions of what is created without saying which, less the umask.
+const FILE_MODE: u32 = 0o644;
+const DIR_MODE: u32 = 0o755;
+
+// The bits a creation takes: those above, set-user-id and its like, are given by no `open`.
+const MODE_CREATED: u32 = 0o777;
+
+/// How [`Dir::create_with`] and [`Dir::append_with`] make a file; each field left out is what
+/// [`Dir::create`] does. `Create { new: true }` is [`Dir::create_new`], `Create { keep: true }`
+/// [`Dir::open_or_create`].
+///
+/// A key only its owner may read, never there with other permissions, not even for a moment:
+///
+/// ```weir
+/// use std::error::{ErrorKind};
+/// use std::fs::{Create, Dir, Fs, Permissions};
+/// use std::memfs::{MemFs, root};
+/// use std::string::{println};
+///
+/// fn save(dir: &Dir, key: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+///     let how = Create { new: true, permissions: Permissions::from_mode(0o600) };
+///     let w = dir.create_with(b"key", how)?;
+///     w.write_all(key)?;
+///     w.close()
+/// }
+///
+/// fn main() with Alloc, Loopback, Panic, Stdout {
+///     with MemFs(slots());
+///     let dir = root().expect("a root");
+///     save(&dir, b"secret").expect("saved");
+///     let m = dir.metadata(b"key").expect("its metadata");
+///     println(f"{m.permissions().mode():o} {save(&dir, b"other"):?}")
+/// }
+///
+/// //> 600 Err(AlreadyExists)
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Create: copy {
+    /// The permissions of a file that is made, less the process's umask; one that stands there keeps
+    /// its own.
+    pub permissions: Permissions = Permissions { bits: FILE_MODE },
+    /// Whether the name must be free (`AlreadyExists`), a link that leads nowhere included.
+    pub new: Bool = false,
+    /// Whether the bytes of a file that stands there stay, where it is emptied otherwise.
+    pub keep: Bool = false,
 }
 
 /// What the file system knows of a file (Rust's `fs::Metadata` with the Unix `MetadataExt`),
@@ -477,6 +530,15 @@ fn beneath<T: linear>(r: Result<T, Int>) -> Result<T, ErrorKind> {
         Ok(x) => Ok(x),
         Err(18) => Err(LeavesDirectory),
         Err(e) => Err(ErrorKind::from_errno(e)),
+    }
+}
+
+// The answer of an op on two names, whose `EXDEV` is one of them leaving the directory where its
+// text says so, and else two file systems.
+fn both(from: &[u8], to: &[u8], r: Result<Unit, Int>) -> Result<Unit, ErrorKind> {
+    match r {
+        Err(18) if climbs(from) || climbs(to) => Err(LeavesDirectory),
+        r => kinded(r),
     }
 }
 
@@ -919,9 +981,10 @@ impl Dir {
         &self.fd
     }
 
-    // A `Writer` over `path` opened to read and write with `how` added.
-    fn writer(&self, path: &[u8], how: Int) -> Result<Writer, ErrorKind> with Fs {
-        Ok(Writer { fd: beneath(open_errno(&self.fd, path, READ | WRITE | how))?, at: 0usize })
+    // A `Writer` over `path` opened to read and write with `how` added, created with `mode`.
+    fn writer(&self, path: &[u8], how: Int, mode: u32) -> Result<Writer, ErrorKind> with Fs {
+        let flags = OPEN_READ | OPEN_WRITE | how;
+        Ok(Writer { fd: beneath(open_errno(&self.fd, path, flags, Int::from(mode)))?, at: 0usize })
     }
 
     /// The file `path`, to read. A missing file is `Err(NotFound)` and a path that leaves the
@@ -954,7 +1017,7 @@ impl Dir {
     /// //> trace: opened, missing, outside
     /// ```
     pub fn open(&self, path: &[u8]) -> Result<Reader, ErrorKind> with Fs {
-        Ok(Reader { fd: beneath(open_errno(&self.fd, path, READ))? })
+        Ok(Reader { fd: beneath(open_errno(&self.fd, path, OPEN_READ, 0))? })
     }
 
     /// The file `path`, which must exist, mapped: its bytes as they are now, which
@@ -978,86 +1041,106 @@ impl Dir {
     /// it is copied (about a millisecond a MiB), and one that opens it non-blocking fails
     /// (`WouldBlock`) until then.
     pub fn map(&self, path: &[u8]) -> Result<Mapped, ErrorKind> with Fs {
-        Ok(Mapped { fd: beneath(open_errno(&self.fd, path, READ | MAP))? })
+        Ok(Mapped { fd: beneath(open_errno(&self.fd, path, OPEN_READ | OPEN_MAP, 0))? })
     }
 
     /// The file `path`, which must exist, to write and read; its bytes stay.
     pub fn open_rw(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
-        self.writer(path, 0)
+        self.writer(path, 0, 0)
     }
 
     /// The file `path`, which must exist, emptied, to write.
     pub fn truncate(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
-        self.writer(path, TRUNC)
+        self.writer(path, OPEN_TRUNC, 0)
     }
 
     /// The file `path`, created empty if missing, to write and read; its bytes stay: a log or a
     /// journal reopened where it was.
     pub fn open_or_create(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
-        self.writer(path, CREATE)
+        self.create_with(path, Create { keep: true })
     }
 
-    /// The file `path`, created empty if missing, to write at its end: the cursor starts at its
-    /// length, so each [`Writer::write_all`] appends (Rust's `OpenOptions::append`). The end is
-    /// read once, at the open, not at each write as `O_APPEND` does: a second writer of the
-    /// same file moves the end without moving this cursor. The same under every [`Fs`] handler,
-    /// `std::memfs`'s `MemFs` included.
+    /// The file `path`, created empty if missing, to add to at its end: an [`Appender`], each of
+    /// whose writes finds the end and writes there in one step (Rust's `OpenOptions::append`), so any
+    /// number of writers of one log, tasks or programs, keep each other's lines whole.
     ///
-    /// Two opens, each appending a line, leave both lines, the 8 bytes the body answers:
+    /// Two open at once, each appending a line, leave both lines:
     ///
     /// ```weir
     /// use std::error::{ErrorKind};
     /// use std::fs::{Dir, Fs};
     /// use std::memfs::{MemFs, root};
+    /// use std::string::{print};
     ///
-    /// fn note(dir: &Dir, line: &[u8]) -> Result<Unit, ErrorKind> with Fs {
-    ///     let w = dir.append(b"log")?;
-    ///     w.write_all(line)?;
-    ///     w.close()
+    /// fn note(dir: &Dir) -> Result<Unit, ErrorKind> with Fs {
+    ///     let (a, b) = (dir.append(b"log")?, dir.append(b"log")?);
+    ///     a.write_all(b"one\n")?;
+    ///     b.write_all(b"two\n")?;
+    ///     a.write_all(b"three\n")?;
+    ///     a.close()?;
+    ///     b.close()
     /// }
     ///
-    /// fn main() -> usize with Alloc, Loopback, Panic {
+    /// fn main() with Alloc, Loopback, Panic, Stdout {
     ///     with MemFs(slots());
     ///     let dir = root().expect("a root");
-    ///     note(&dir, b"one\n").expect("one noted");
-    ///     note(&dir, b"two\n").expect("two noted");
-    ///     dir.read_all(b"log").expect("the log read").len()
+    ///     note(&dir).expect("noted");
+    ///     print(&dir.read_all(b"log").expect("the log read"))
     /// }
     ///
-    /// //> outcome: value 8
+    /// //> one
+    /// //> two
+    /// //> three
+    /// //> outcome: value ()
     /// //> trace:
     /// ```
-    pub fn append(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
-        let w = self.writer(path, CREATE)?;
-        let n = match w.size() {
-            Ok(n) => n,
-            Err(e) => {
-                abandon(w);
-                return Err(e)
-            },
-        };
-        w.seek(n);
-        Ok(w)
+    pub fn append(&self, path: &[u8]) -> Result<Appender, ErrorKind> with Fs {
+        self.append_with(path, Create {})
+    }
+
+    /// [`Dir::append`] of a file made as `how` says: its permissions, and whether it must be `new`.
+    /// What it holds stays, whatever `how.keep`.
+    pub fn append_with(&self, path: &[u8], how: Create) -> Result<Appender, ErrorKind> with Fs {
+        let excl = if how.new { OPEN_EXCL } else { 0 };
+        let flags = OPEN_WRITE | OPEN_CREATE | OPEN_APPEND | excl;
+        let fd = beneath(open_errno(&self.fd, path, flags, Int::from(how.permissions.bits)))?;
+        Ok(Appender { fd })
     }
 
     /// The file `path`, created if missing and emptied, to write.
     pub fn create(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
-        self.writer(path, CREATE | TRUNC)
+        self.create_with(path, Create {})
     }
 
     /// The file `path`, which must not exist yet (`AlreadyExists`), created, to write.
     pub fn create_new(&self, path: &[u8]) -> Result<Writer, ErrorKind> with Fs {
-        self.writer(path, CREATE | EXCL)
+        self.create_with(path, Create { new: true })
+    }
+
+    /// The file `path`, made if missing as `how` says, to write and read (Rust's `OpenOptions`): with
+    /// permissions of its own from the moment it is there, where setting them after leaves it open to
+    /// others in between.
+    pub fn create_with(&self, path: &[u8], how: Create) -> Result<Writer, ErrorKind> with Fs {
+        let flags = if how.new { OPEN_EXCL } else if how.keep { 0 } else { OPEN_TRUNC };
+        self.writer(path, OPEN_CREATE | flags, how.permissions.bits)
     }
 
     /// The directory `path`.
     pub fn open_dir(&self, path: &[u8]) -> Result<Dir, ErrorKind> with Fs {
-        Ok(Dir { fd: beneath(open_errno(&self.fd, path, READ | DIR))? })
+        self.dir_at(path, 0)
     }
 
     /// Makes the directory `path`.
     pub fn mkdir(&self, path: &[u8]) -> Result<Unit, ErrorKind> with Fs {
-        beneath(mkdir_errno(&self.fd, path))
+        self.mkdir_with(path, Permissions { bits: DIR_MODE })
+    }
+
+    /// Makes the directory `path` with `permissions`, less the umask: `0o700` for one whose files no
+    /// one else is to reach, whatever theirs are.
+    pub fn mkdir_with(&self, path: &[u8], permissions: Permissions) -> Result<Unit, ErrorKind> with
+        Fs,
+    {
+        beneath(mkdir_errno(&self.fd, path, Int::from(permissions.bits)))
     }
 
     /// Removes the file or empty directory `path`.
@@ -1072,12 +1155,61 @@ impl Dir {
     /// `CrossesDevices` too: the device answers both with one errno, and the text is all a
     /// rename tells them apart by.
     pub fn rename(&self, from: &[u8], to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
-        let leaves = climbs(from) || climbs(to);
-        match rename_errno(&self.fd, from, to) {
-            Ok(()) => Ok(()),
-            Err(18) => if leaves { Err(LeavesDirectory) } else { Err(CrossesDevices) },
-            Err(e) => Err(ErrorKind::from_errno(e)),
-        }
+        both(from, to, rename_errno(&self.fd, from, to, RENAME_REPLACE))
+    }
+
+    /// Renames `from` to `to` where `to` is free, `AlreadyExists` where anything has the name, a link
+    /// that leads nowhere included. One step: a program that looks first and then calls
+    /// [`Dir::rename`] destroys what another put there in between. `InvalidInput` on a file system
+    /// that cannot do it (NFS, some FUSE ones). Its other errors are `rename`'s.
+    pub fn rename_new(&self, from: &[u8], to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        both(from, to, rename_errno(&self.fd, from, to, RENAME_NOREPLACE))
+    }
+
+    /// Swaps what the names `a` and `b` stand for, of whatever kinds, in one step: a directory made
+    /// beside the one in use takes its place, and the old one is then `b`'s, to be kept or removed.
+    /// Both must be there (`NotFound`), and neither beneath the other. Durable, both or neither, once
+    /// a directory that holds one is synced ([`Dir::sync`]). `InvalidInput` where the file system
+    /// cannot; its other errors are [`Dir::rename`]'s.
+    ///
+    /// ```weir
+    /// use std::error::{ErrorKind};
+    /// use std::fs::{Dir, Fs};
+    /// use std::memfs::{MemFs, root};
+    /// use std::string::{println};
+    ///
+    /// fn publish(dir: &Dir, page: &[u8]) -> Result<Unit, ErrorKind> with Fs, Alloc portable {
+    ///     dir.mkdir(b"next")?;
+    ///     dir.write_all(b"next/page", page)?;
+    ///     dir.exchange(b"site", b"next")?;
+    ///     dir.sync()?;
+    ///     dir.remove_dir_all(b"next")
+    /// }
+    ///
+    /// fn main() with Alloc, Loopback, Panic, Stdout {
+    ///     with MemFs(slots());
+    ///     let dir = root().expect("a root");
+    ///     dir.create_dir_all(b"site").expect("site");
+    ///     publish(&dir, b"new").expect("published");
+    ///     println(f"{dir.read_all(b"site/page").expect("page")} {dir.names().expect("names").len()}")
+    /// }
+    ///
+    /// //> new 1
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn exchange(&self, a: &[u8], b: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        both(a, b, rename_errno(&self.fd, a, b, RENAME_EXCHANGE))
+    }
+
+    /// Makes `to` another name of the file `from` (Rust's `fs::hard_link`): the two are equals, one
+    /// file with one set of bytes and permissions, which stays while either name does.
+    /// `AlreadyExists` where `to` is taken, `NotPermitted` for a directory, and `rename`'s errors for
+    /// a name that leaves the directory or its file system. A symbolic link at `from` is named
+    /// itself, not followed. A file written whole and then linked under its name appears there
+    /// complete or not at all, as with [`Dir::rename_new`], on file systems that lack that.
+    pub fn hard_link(&self, from: &[u8], to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        both(from, to, hard_link_errno(&self.fd, from, to))
     }
 
     /// Brings the names made, removed or renamed in this directory to the device (`fsync` of the
@@ -1355,7 +1487,8 @@ impl Dir {
     /// cap-std's `Dir::copy`), created if missing and emptied, and answers their count. 64 KiB at a
     /// time on the stack, with no allocation. `to` naming the file `from` is, through a link or
     /// another name of it, is `InvalidInput`, where Rust's `fs::copy` empties the file it was to
-    /// read. The copy has the default permissions, not `from`'s, as [`Dir::write_atomic`]'s has. A
+    /// read. A copy that is
+    /// made has `from`'s permissions, less the umask; a file that stood there keeps its own. A
     /// `from` that cannot be read, a FIFO among them (`NotSeekable`), fails before `to` is touched; a
     /// later error leaves in `to` what was written before it.
     pub fn copy(&self, from: &[u8], to_dir: &Dir, to: &[u8]) -> Result<usize, ErrorKind> with Fs {
@@ -1366,7 +1499,8 @@ impl Dir {
         // Before the target is touched: what cannot be read empties nothing.
         let n = read_some(&r.fd, &mut chunk.b, 0)?;
         if let Ok(t) = to_dir.metadata(to) { if m.same_file(t) { return Err(InvalidInput) } };
-        let w = to_dir.create(to)?;
+        let permissions = Permissions { bits: m.mode & MODE_CREATED };
+        let w = to_dir.create_with(to, Create { permissions })?;
         while 0 < n <= READ_BYTES {
             w.write_all(&chunk.b[..n])?;
             n = read_some(&r.fd, &mut chunk.b, w.position())?
@@ -1378,8 +1512,8 @@ impl Dir {
 
     /// Removes the directory `path` and everything beneath it (Rust's `fs::remove_dir_all`). A
     /// symbolic link is removed and never followed: one at `path`, one beneath it, and one that takes
-    /// the place of a directory while this runs, since each directory entered is checked to be the
-    /// one that was listed. A file at `path` is `NotADirectory`, nothing there `NotFound`, and a path
+    /// the place of a directory while this runs, since none is entered through a link, and one it
+    /// comes back to is checked to be the one it left. A file at `path` is `NotADirectory`, nothing there `NotFound`, and a path
     /// that names no entry (``, `.`, `a/..`) `InvalidInput`, before anything is removed. On an error
     /// it stops, and what was removed is gone. A directory another program fills again after it was
     /// emptied is `DirectoryNotEmpty`, tried once.
@@ -1424,7 +1558,8 @@ impl Dir {
         // What each directory of `inside` is, to know it again.
         let are: Buf<Metadata> = Buf::new();
         let near = Near::new();
-        let here = same_dir(self.open_deep(top)?, m)?;
+        let here = self.open_deep(top, OPEN_NOFOLLOW)?;
+        let m = here.dir_metadata()?;
         inside.enter(&here, at.len())?;
         are.push(m);
         while let Some(l) = inside.top() {
@@ -1433,9 +1568,10 @@ impl Dir {
                 match here.remove(name) {
                     Ok(()) | Err(NotFound) => (),
                     Err(DirectoryNotEmpty) if !l.tried => {
-                        // Entered only as what stands there now, a link not followed.
-                        let m = here.symlink_metadata(name)?;
-                        below = Some((same_dir(here.open_dir(name)?, m)?, m));
+                        // A link that has taken its place is not followed.
+                        let d = here.dir_at(name, OPEN_NOFOLLOW)?;
+                        let m = d.dir_metadata()?;
+                        below = Some((d, m));
                         at.push(b'/');
                         at.extend_from_slice(name);
                         break
@@ -1466,9 +1602,14 @@ impl Dir {
         self.remove(top)
     }
 
-    // The directory `path`, which may be longer than `PATH_MAX`, the longest the kernel takes: a
-    // part of it at a time, each opened beneath the one before.
-    fn open_deep(&self, path: &[u8]) -> Result<Dir, ErrorKind> with Fs {
+    // The directory `path`, opened with `how` added.
+    fn dir_at(&self, path: &[u8], how: Int) -> Result<Dir, ErrorKind> with Fs {
+        Ok(Dir { fd: beneath(open_errno(&self.fd, path, OPEN_READ | OPEN_DIR | how, 0))? })
+    }
+
+    // The directory `path`, its last name opened with `how` added. It may be longer than `PATH_MAX`,
+    // the longest the kernel takes: a part of it at a time, each opened beneath the one before.
+    fn open_deep(&self, path: &[u8], how: Int) -> Result<Dir, ErrorKind> with Fs {
         let rest = if path.len() == 0 { b"." } else { path };
         let at: Option<Dir> = None;
         while PATH_MAX <= rest.len() {
@@ -1483,8 +1624,8 @@ impl Dir {
             rest = &rest[cut + 1..]
         };
         match &at {
-            None => self.open_dir(rest),
-            Some(d) => d.open_dir(rest),
+            None => self.dir_at(rest, how),
+            Some(d) => d.dir_at(rest, how),
         }
     }
 
@@ -1507,9 +1648,13 @@ impl Dir {
     /// `AlreadyExists`. Once `path` holds `data`, each one skipped that was last written more than
     /// a day before it is removed: no writer still at work is that old, so the files killed runs
     /// leave do not pile up. A path with no file name (``, `/`, `a/..`) is `InvalidInput`; one too
-    /// long for the temporary name, `InvalidFilename`. The file is made with the default
-    /// permissions, not the old file's: std reads modes but sets none (systems.md §27.11). As
-    /// every rename does, it breaks a hard link.
+    /// long for the temporary name, `InvalidFilename`.
+    ///
+    /// Of the file replaced, the new one has the name and the permissions, less what the umask takes
+    /// from them (a mode of `0o666` comes back `0o644` under the usual one) and less set-user-id and
+    /// its like. It has nothing else of it: its owner and group are the process's, extended
+    /// attributes and access lists are gone, its times are new, and its other hard links name the old
+    /// bytes still.
     pub fn write_atomic(&self, path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
         let Some(_) = file_name(path) else { return Err(InvalidInput) };
         // The path replaced, `cur[..n]`: `path`, then each link's target beside it.
@@ -1517,6 +1662,7 @@ impl Dir {
         let n = put_at(&mut cur, 0, path);
         if cur.len() < n { return Err(InvalidFilename) };
         let hops = 0usize;
+        let mode = FILE_MODE;
         loop {
             if cur.len() < n { return Err(InvalidFilename) };
             let p = &cur[..n];
@@ -1526,7 +1672,10 @@ impl Dir {
                 Err(e) => return Err(e),
             };
             if m.is_dir() { return Err(IsADirectory) };
-            if !m.is_symlink() { break };
+            if !m.is_symlink() {
+                mode = m.mode & MODE_CREATED;
+                break
+            };
             if MAX_LINKS <= hops { return Err(FilesystemLoop) };
             hops +%= 1;
             let target = [0u8; PATH_MAX];
@@ -1546,11 +1695,11 @@ impl Dir {
             n = put_at(&mut cur, 0, &next[..at])
         };
         if cur.len() < n { return Err(InvalidFilename) };
-        self.replace(&cur[..n], data)
+        self.replace(&cur[..n], data, mode)
     }
 
-    // `write_atomic` of `path`, which is no link and no directory.
-    fn replace(&self, path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+    // `write_atomic` of `path`, which is no link and no directory, into a file made with `mode`.
+    fn replace(&self, path: &[u8], data: &[u8], mode: u32) -> Result<Unit, ErrorKind> with Fs {
         let Some((start, end)) = file_name(path) else { return Err(InvalidInput) };
         if path.len() < end || end < start { return Err(InvalidInput) };
         let name = &path[start..end];
@@ -1574,7 +1723,7 @@ impl Dir {
         let n = 0u64;
         let w = loop {
             put_hex(&mut tmp, count, n, 4);
-            match self.create_new(&tmp[..len]) {
+            match self.writer(&tmp[..len], OPEN_CREATE | OPEN_EXCL, mode) {
                 Ok(w) => break w,
                 Err(AlreadyExists) => if n +% 1 < ATOMIC_TRIES {
                     n +%= 1
@@ -1686,8 +1835,8 @@ impl Near {
             if rest.len() < to { return Err(InputOutputError) };
             let part = &rest[..to];
             let d = match self.last_dir() {
-                Some(near) => near.open_deep(part)?,
-                None => top.open_deep(part)?,
+                Some(near) => near.open_deep(part, OPEN_NOFOLLOW)?,
+                None => top.open_deep(part, OPEN_NOFOLLOW)?,
             };
             if cut.is_none() { return Ok(d) };
             if n < NEAR_DIRS {
@@ -1767,9 +1916,8 @@ impl<r> Levels in r {
 
 /// A walk of all that is beneath a directory, a name at a time, in the order of the names, each
 /// directory before what is in it: [`Walk::next`] answers a [`WalkEntry`], its path and kind. A
-/// symbolic link is answered as one and not followed, so a walk ends whatever the links say (a name
-/// that turns from a directory into a link between its listing and its turn is followed, to
-/// somewhere beneath the same [`Dir`]). It keeps a listing for each directory it is inside of, its buffers
+/// symbolic link is answered as one and not followed, so a walk ends whatever the links say; a name
+/// that turns from a directory into a link between its listing and its turn is `NotADirectory`. It keeps a listing for each directory it is inside of, its buffers
 /// serving one directory after another, and at most [`NEAR_DIRS`] descriptors and one more, at any
 /// depth: a directory it comes back to is opened from the nearest one kept. They close with it, so it
 /// is dropped where there is an `Fs`.
@@ -1889,8 +2037,10 @@ impl<r> Walk in r {
         // path is as long as that of the directory `path` is in, is that directory.
         let start = if 0 < up < len && self.path[up - 1] != b'/' { up +% 1 } else { up };
         let d = match &self.here {
+            // The directory the walk was given may be a link.
+            _ if self.inside.depth == 0 => dir.open_deep(&self.path, 0)?,
             Some(h) if self.here_len == up && 0 < up && start <= len => {
-                h.open_dir(&self.path[start..])?
+                h.dir_at(&self.path[start..], OPEN_NOFOLLOW)?
             },
             _ => self.near.reach(dir, &self.path, up)?,
         };
@@ -2123,6 +2273,11 @@ fn read_whole(fd: &Fd, b: &mut [u8], off: usize) -> Result<Unit, ErrorKind> with
 }
 
 impl Reader {
+    /// The descriptor, lent: what a lock is taken on ([`std::filelock::lock`]).
+    pub fn fd(&self) -> &Fd {
+        &self.fd
+    }
+
     /// Reads into `b` from offset `off`: the count read, 0 at and past the end, at most
     /// `b.len()`.
     pub fn read_at(&self, b: &mut [u8], off: usize) -> Result<usize, ErrorKind> with
@@ -2435,6 +2590,29 @@ impl Writer {
         Ok(())
     }
 
+    /// The descriptor, lent: what a lock is taken on ([`std::filelock::lock`]).
+    pub fn fd(&self) -> &Fd {
+        &self.fd
+    }
+
+    /// Makes the file `len` bytes long (Rust's `File::set_len`): bytes past `len` are gone, and a file
+    /// that grows reads zeros there, which take no room on the disk until they are written. The cursor
+    /// stays, past the end of a file cut before it, where the next [`Writer::write_all`] leaves zeros
+    /// between. A change of the bytes as a write is, durable once synced, which a crash before leaves
+    /// done or not done, never by half: how a torn tail is cut off a journal.
+    pub fn set_len(&self, len: usize) -> Result<Unit, ErrorKind> with Fs {
+        kinded(set_len_errno(&self.fd, len, 0))
+    }
+
+    /// [`Writer::set_len`] with the room of every byte below `len` taken on the disk first, so that a
+    /// later write there cannot fail for want of it: `StorageFull` where there is not so much,
+    /// `OperationNotSupported` where the file system cannot, the length then as it was. A journal
+    /// made to its full size so meets a full disk here, and each sync after has no length to bring
+    /// down with the bytes.
+    pub fn set_len_allocated(&self, len: usize) -> Result<Unit, ErrorKind> with Fs {
+        kinded(set_len_errno(&self.fd, len, 1))
+    }
+
     /// Where [`Writer::write_all`] writes next.
     pub fn position(&self) -> usize {
         self.at
@@ -2553,6 +2731,70 @@ impl Writer {
     /// ```
     pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
         let Writer { fd, at: _at } = self;
+        kinded(close_errno(fd))
+    }
+}
+
+/// A file opened to add to, made by [`Dir::append`]. Each [`Appender::write`] goes to the end the file
+/// has then, found and written in one step, so there is no cursor to go wrong and writers beside it
+/// lose nothing. It writes and does not read. `linear`, as a [`Writer`] is: [`Appender::close`]
+/// answers whether what was written reached the device, and an abort past a live one closes it.
+///
+/// Pieces of a record are gathered first, since only one write is one step: in a
+/// [`std::io::WriteBuffer`], whose sink is `|b| log.write(b)`.
+#[on_abort = abandon_appender]
+pub struct Appender: linear {
+    fd: Fd,
+}
+
+// `Appender`'s canonical abort consumer, as `abandon`.
+fn abandon_appender(a: Appender) with Fs {
+    let Appender { fd } = a;
+    let _ = close_errno(fd);
+}
+
+impl Appender {
+    /// The descriptor, lent: what a lock is taken on ([`std::filelock::lock`]).
+    pub fn fd(&self) -> &Fd {
+        &self.fd
+    }
+
+    /// Writes a prefix of `b` at the end of the file and answers its length, all of it but where the
+    /// disk fills or a signal comes: a sink for [`std::io`]'s writers.
+    pub fn write(&self, b: &[u8]) -> Result<usize, ErrorKind> with Fs ensures Ok(n) => n <= b.len {
+        let r = write_at_errno(&self.fd, b, 0);
+        kinded_count(r, b.len())
+    }
+
+    /// Writes all of `data` at the end of the file: in one step when the first write takes it all, as
+    /// a local file system's does while there is room. After a short one the rest goes to the end the
+    /// file has then, another writer's bytes perhaps between. On an error a part of `data` may stand
+    /// in the file, and there is no telling which: a log that is read back marks where its records
+    /// end.
+    pub fn write_all(&self, data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        let rest = data;
+        while 0 < rest.len() {
+            let n = self.write(rest)?;
+            if n == 0 { return Err(WriteZero) };
+            rest = &rest[n..]
+        };
+        Ok(())
+    }
+
+    /// The file's length in bytes now: another writer's append may make it longer at once.
+    pub fn size(&self) -> Result<usize, ErrorKind> with Fs {
+        kinded(size_errno(&self.fd))
+    }
+
+    /// Brings what was written to the device, as [`Writer::sync`] does, whose failure is as fatal.
+    pub fn sync(&self) -> Result<Unit, ErrorKind> with Fs {
+        kinded(sync_errno(&self.fd))
+    }
+
+    /// Closes the file, first bringing what was written to the device, and answers the first error,
+    /// as [`Writer::close`] does.
+    pub fn close(self) -> Result<Unit, ErrorKind> with Fs {
+        let Appender { fd } = self;
         kinded(close_errno(fd))
     }
 }
@@ -2703,8 +2945,8 @@ impl BufferedWriter {
 /// `with Blocking { … }` where the root's `Sys` is in scope (`main`); [`Evented`]'s example runs
 /// one function under both.
 pub handler Blocking: shared strict cross for Fs with Sys {
-    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int) {
-        sys_run(op_openat(dir, path, flags, 0o644))
+    tail fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) {
+        sys_run(op_openat(dir, path, flags, mode))
     }
     tail fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) {
         sys_run(op_read_at(f, b, off))
@@ -2718,14 +2960,20 @@ pub handler Blocking: shared strict cross for Fs with Sys {
     tail fn size_errno(f: &Fd) {
         sys_run(op_size(f))
     }
-    tail fn mkdir_errno(dir: &Fd, path: &[u8]) {
-        sys_run(op_mkdirat(dir, path, 0o755))
+    tail fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) {
+        sys_run(op_mkdirat(dir, path, mode))
     }
     tail fn remove_errno(dir: &Fd, path: &[u8]) {
         sys_run(op_removeat(dir, path))
     }
-    tail fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) {
-        sys_run(op_renameat(dir, from, to, RENAME_REPLACE))
+    tail fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) {
+        sys_run(op_renameat(dir, from, to, how))
+    }
+    tail fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) {
+        sys_run(op_linkat(dir, from, to))
+    }
+    tail fn set_len_errno(f: &Fd, len: usize, reserve: Int) {
+        sys_run(op_set_size(f, len, reserve))
     }
     tail fn list_errno(dir: &Fd, b: &mut [u8], at: usize) {
         sys_run(op_list(dir, b, at))
@@ -2744,6 +2992,9 @@ pub handler Blocking: shared strict cross for Fs with Sys {
     }
     tail fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) {
         sys_run(op_symlinkat(dir, original, link))
+    }
+    tail fn lock_errno(f: &Fd, how: Int) {
+        sys_run(op_lock(f, how))
     }
     tail fn close_errno(fd: Fd) {
         sys_run(op_close(fd))
@@ -2773,9 +3024,9 @@ pub handler Blocking: shared strict cross for Fs with Sys {
 /// }
 /// ```
 pub handler Evented(s: Slots<Unit, once>): shared strict cross for Fs with Reactor {
-    once fn open_errno(dir: &Fd, path: &[u8], flags: Int) cont k {
+    once fn open_errno(dir: &Fd, path: &[u8], flags: Int, mode: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit(self.s, w, k, op_openat(dir, path, flags, 0o644))
+        slot_submit(self.s, w, k, op_openat(dir, path, flags, mode))
     }
     once fn read_at_errno(f: &Fd, b: &mut [u8], off: usize) cont k {
         let w = slot_new(self.s);
@@ -2793,17 +3044,25 @@ pub handler Evented(s: Slots<Unit, once>): shared strict cross for Fs with React
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_size(f))
     }
-    once fn mkdir_errno(dir: &Fd, path: &[u8]) cont k {
+    once fn mkdir_errno(dir: &Fd, path: &[u8], mode: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit(self.s, w, k, op_mkdirat(dir, path, 0o755))
+        slot_submit(self.s, w, k, op_mkdirat(dir, path, mode))
     }
     once fn remove_errno(dir: &Fd, path: &[u8]) cont k {
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_removeat(dir, path))
     }
-    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+    once fn rename_errno(dir: &Fd, from: &[u8], to: &[u8], how: Int) cont k {
         let w = slot_new(self.s);
-        slot_submit(self.s, w, k, op_renameat(dir, from, to, RENAME_REPLACE))
+        slot_submit(self.s, w, k, op_renameat(dir, from, to, how))
+    }
+    once fn hard_link_errno(dir: &Fd, from: &[u8], to: &[u8]) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_linkat(dir, from, to))
+    }
+    once fn set_len_errno(f: &Fd, len: usize, reserve: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_set_size(f, len, reserve))
     }
     once fn list_errno(dir: &Fd, b: &mut [u8], at: usize) cont k {
         let w = slot_new(self.s);
@@ -2828,6 +3087,11 @@ pub handler Evented(s: Slots<Unit, once>): shared strict cross for Fs with React
     once fn symlink_errno(dir: &Fd, original: &[u8], link: &[u8]) cont k {
         let w = slot_new(self.s);
         slot_submit(self.s, w, k, op_symlinkat(dir, original, link))
+    }
+    linear fn lock_errno(f: &Fd, how: Int) cont k {
+        let w = slot_new(self.s);
+        slot_submit(self.s, w, k, op_lock(f, how));
+        ()
     }
     linear fn close_errno(fd: Fd) cont k {
         let w = slot_new(self.s);
