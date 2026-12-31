@@ -5018,9 +5018,11 @@ WeirFrame *weir_rt_slot_take(WeirSlots *t) {
             rt_halt("`slot_take` of a continuation whose completion entry is gone");
         }
         WeirCompletion c = s->done;
-        // A sleep's completion carries nothing a cancel would lose, so a request made by now takes
-        // it back: its own, its task's group's, the table's or its label's.
-        int sleep = s->once && s->pend.op == WEIR_DEV_TIMEOUT && !c.cancelled;
+        // The completion of a sleep, or of a timed park nobody woke, carries nothing a cancel would
+        // lose, so a request made by now takes it back: its own, its task's group's, the table's or
+        // its label's.
+        int sleep = s->once && !c.cancelled &&
+                    (s->pend.op == WEIR_DEV_TIMEOUT || (s->pend.op == WEIR_DEV_PARK_TIMEOUT && !c.val));
         int64_t gw = sleep ? __atomic_load_n(&s->group, __ATOMIC_RELAXED) & ~GROUP_SHIELDED : 0;
         if (sleep && (__atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE) || __atomic_load_n(&rt->cancel_all, __ATOMIC_ACQUIRE) ||
                       (gw && __atomic_load_n(&slot_at(rt, gw - 1)->cancel, __ATOMIC_ACQUIRE)))) {
@@ -6859,6 +6861,7 @@ typedef struct SimProc {
     size_t nwhen[2], when_cap[2];
     int held[3];          // its streams that are pipes whose end the child descriptor has
     int read[2];          // its outputs that are pipes this side still has an end of
+    int errors;           // the output its errors go to: 1, or 0 where that is its output
     WeirBytes input;      // unread
     int fed;              // nobody can write to its input any more
     int64_t trapped, left, end; // when it began to ignore SIGTERM, left one behind, ended; INT64_MAX
@@ -6944,14 +6947,15 @@ static void proc_run(SimProc *c) {
         switch (s.kind) {
         case STEP_OUT:
         case STEP_ERR:
-            if ((to = proc_write(c, s.kind == STEP_ERR, s.len + 1))) {
+            if ((to = proc_write(c, s.kind == STEP_ERR ? c->errors : 0, s.len + 1))) {
                 memcpy(to, s.text, s.len);
                 to[s.len] = '\n';
             }
             break;
         case STEP_FILL_OUT:
         case STEP_FILL_ERR:
-            if ((to = proc_write(c, s.kind == STEP_FILL_ERR, (size_t)s.n))) memset(to, 'x', (size_t)s.n);
+            if ((to = proc_write(c, s.kind == STEP_FILL_ERR ? c->errors : 0, (size_t)s.n)))
+                memset(to, 'x', (size_t)s.n);
             break;
         case STEP_ARGS:
             proc_say(c, 0, c->args.p, c->args.len);
@@ -7132,7 +7136,8 @@ static int sim_find_program(int64_t fd, const uint8_t *name, size_t n, int64_t *
 static int sim_spawn(int64_t prog, int64_t cwd, const uint8_t *b, size_t len, int64_t *v) {
     static const char magic[] = "#!sim\n";
     if (len < WEIR_DEV_SPEC_HEAD || (b[0] & ~WEIR_DEV_SPAWN_GROUP) || b[1] > WEIR_DEV_STREAM_BYTES ||
-        b[2] > WEIR_DEV_STREAM_PIPE || b[3] > WEIR_DEV_STREAM_PIPE || sim_u32(b + 4) == 0)
+        b[2] > WEIR_DEV_STREAM_PIPE || (b[3] > WEIR_DEV_STREAM_PIPE && b[3] != WEIR_DEV_STREAM_OUTPUT) ||
+        sim_u32(b + 4) == 0)
         return EINVAL;
     SimProc c = {.trapped = INT64_MAX, .left = INT64_MAX, .end = INT64_MAX, .at = sim_clock};
     size_t at = WEIR_DEV_SPEC_HEAD, pos = 0;
@@ -7165,6 +7170,7 @@ static int sim_spawn(int64_t prog, int64_t cwd, const uint8_t *b, size_t len, in
     }
     for (int i = 0; i < 3; i++) c.held[i] = b[1 + i] == WEIR_DEV_STREAM_PIPE;
     for (int i = 0; i < 2; i++) c.read[i] = c.held[i + 1];
+    c.errors = b[3] != WEIR_DEV_STREAM_OUTPUT;
     c.fed = !c.held[0];
     c.group = b[0] & WEIR_DEV_SPAWN_GROUP;
     bytes_append(&c.input, b + at, len - at);
@@ -7672,6 +7678,27 @@ static void listed_wake(void) {
     if (__atomic_load_n(&reap_waiters, __ATOMIC_SEQ_CST) > 0) rt_wake();
 }
 
+// A sleep or timed park submitted by a task whose group was cancelled before it: ended here as the
+// cancel would end it in flight, with no device, so that a thread that only ends a wait makes none.
+// 0, and nothing done, for a timed park whose key was woken, which answers `true`.
+static int timer_undone(WeirSlotsRt *rt, WeirSlot *s, int64_t i, int64_t gen, WeirFrame *k,
+                        const WeirPending *p) {
+    int parks = p->op == WEIR_DEV_PARK_TIMEOUT;
+    if (parks && tag_state(slot_tag(s)) == SLOT_NOTIFIED) return 0;
+    s->cont = k;
+    s->pend = *p;
+    s->once = 1;
+    s->woken = 0;
+    __atomic_store_n(&s->loopback, 0, __ATOMIC_RELEASE);
+    s->next_free = 0;
+    s->dev_key = -1;
+    __atomic_store_n(&s->dev_worker, -1, __ATOMIC_RELEASE);
+    s->done = (WeirCompletion){0, 0, 1};
+    if (!slot_cas(s, gen, SLOT_EMPTY, SLOT_DONE) && (parks || !slot_cas(s, gen, SLOT_NOTIFIED, SLOT_DONE))) return 0;
+    ready_push(rt, k, (int32_t)(i + 1));
+    return 1;
+}
+
 // On the real backend a thread with a worker submits without the runtime lock: the device tables
 // are its own (cancels from other threads queue on its list, under its lock), and its completion
 // is applied by its own pump. The simulator, a `Loopback` submit on any backend, and an op that
@@ -7693,6 +7720,10 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
     // parked or used slot is a stale waker.
     if (tag_gen(tag) != w->gen || (from != SLOT_EMPTY && from != SLOT_NOTIFIED)) {
         rt_halt("submit with a stale waker");
+    }
+    if (dev_real && !loopback && once && dev_timer(op) && group_cancel_seen(rt, gw) &&
+        timer_undone(rt, s, i, w->gen, k, &p)) {
+        return;
     }
     s->cont = k;
     s->pend = p;
@@ -7940,9 +7971,9 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     }
     // A wake that answered `true` is never undone by a cancel (R-Device clause 6).
     if (s->once && s->cancel && !s->woken &&
-        (s->pend.op == WEIR_DEV_TIMEOUT || !weir_rt_sim_enabled(&s->pend) ||
+        (dev_timer(s->pend.op) || !weir_rt_sim_enabled(&s->pend) ||
          (!__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && coin_answer()))) {
-        // A cancelled op, or any cancelled sleep, is not run; its continuation is cancelled. A close
+        // A cancelled op, any sleep or timed park nobody woke included, is not run; its continuation is cancelled. A close
         // still closes its descriptor (the interpreter's `device_io` on cancel).
         if (s->pend.op == WEIR_DEV_CLOSE) weir_rt_sim_close(s->pend.x);
         s->done = (WeirCompletion){0, 0, 1};

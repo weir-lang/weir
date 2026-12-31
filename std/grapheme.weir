@@ -142,6 +142,10 @@ impl So {
 /// borrows and not the iterator.
 pub struct Graphemes: copy forget {
     rest: &[u8],
+    // The number and the length of the character `rest` starts with, where it is not ASCII and
+    // the end of the cluster before it was found by it; else a length of 0.
+    k: u8,
+    w: usize,
 }
 
 /// The extended grapheme clusters of `b`, first to last, none of them empty: put together again they
@@ -149,7 +153,7 @@ pub struct Graphemes: copy forget {
 /// length, as a letter with a thousand accents is: bound the bytes of hostile input, not the clusters.
 /// O(n).
 pub fn graphemes(b: &[u8]) -> Graphemes {
-    Graphemes { rest: b }
+    Graphemes { rest: b, k: OTHER, w: 0 }
 }
 
 impl Graphemes {
@@ -170,7 +174,13 @@ impl Iterator for Graphemes {
             [b'\r', b'\n', ..] => 2,
             // An ASCII character before another joins nothing.
             [0..=127, 0..=127, ..] => 1,
-            _ => cluster(b),
+            _ => {
+                let (k, w) = if self.w == 0 { numbered(b, 0) } else { (self.k, self.w) };
+                let (end, k, w) = cluster(b, k, w);
+                self.k = k;
+                self.w = w;
+                end
+            },
         };
         if b.len() < end { return None };
         self.rest = &b[end..];
@@ -178,19 +188,20 @@ impl Iterator for Graphemes {
     }
 }
 
-// The length of the cluster `b`, not empty, starts with.
-fn cluster(b: &[u8]) -> usize {
-    let (k, end) = numbered(b, 0);
+// The length of the cluster `b` starts with, whose first character has the number `k` and the length
+// `w`; and what `Graphemes` keeps of the character after it.
+fn cluster(b: &[u8], k: u8, w: usize) -> (usize, u8, usize) {
+    let end = w;
     let so = So::first(k);
     // Every character is a byte at least.
     for _ in 0..b.len() {
         if b.len() <= end { break };
         let (k, w) = numbered(b, end);
-        if !so.joins(k) { break };
+        if !so.joins(k) { return (end, k, if b[end] < 128 { 0 } else { w }) };
         so = so.then(k);
         end +%= w
     };
-    end
+    (end, OTHER, 0)
 }
 
 // The number of the character at `i` of `b` and its length.

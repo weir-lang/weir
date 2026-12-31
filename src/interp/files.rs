@@ -577,9 +577,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     /// the simulated tree's root.
     pub(super) fn fs_cwd(&mut self, loopback: bool) -> Result<Value<'p>, i64> {
         let d = match self.left.world {
-            Some(h) if !loopback && h.overlay.is_some() => self.dir_desc(HOST_ROOT),
-            Some(_) if !loopback => Desc::HostDir(self.host_dirs.cwd()?),
-            _ => self.dir_desc(0),
+            Some(h) if !loopback && h.overlay.is_none() => Desc::HostDir(self.host_dirs.cwd()?),
+            _ => self.dir_desc(self.sim_cwd(loopback)),
         };
         Ok(Value::Fd(self.fds.push(d)))
     }
@@ -785,9 +784,18 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
     }
 
-    /// The program `name` of the simulated system's own directory, `bin` at the tree's root, opened.
-    pub(super) fn sim_program(&mut self, name: &[u8]) -> Result<usize, i64> {
-        let n = self.fs_walk(0, &[b"bin", name])?;
+    /// The working directory of the simulated tree: the host's under its overlay, but for the
+    /// `Loopback` device, else the root.
+    pub(super) fn sim_cwd(&self, loopback: bool) -> usize {
+        match self.left.world {
+            Some(h) if !loopback && h.overlay.is_some() => HOST_ROOT,
+            _ => 0,
+        }
+    }
+
+    /// The program `name` of `bin` in directory `cwd` of the simulated tree, opened.
+    pub(super) fn sim_program(&mut self, cwd: usize, name: &[u8]) -> Result<usize, i64> {
+        let n = self.fs_walk(cwd, &[b"bin", name])?;
         self.load_file(n, false)?;
         let runs = self.permissions(n) & 0o111 != 0;
         match &mut self.files[n] {

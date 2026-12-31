@@ -72,17 +72,23 @@
 //! group names are passed where needed; `shortest_match` answers the earliest end the search
 //! sees, where the crate's depends on which of its engines runs; the DFA caches have a fixed
 //! size, so a pattern whose DFA needs more states than they hold runs on the Pike VM; a pattern
-//! of thousands of groups is refused ([`ErrorKind::CompiledTooBig`]) where the crate's caches
-//! would take gigabytes; a group under `{0}` is counted, and never matches, where the crate
+//! whose groups, a pair of offsets each for every state of its program, may take more than a
+//! gigabyte is refused ([`ErrorKind::GroupsTooBig`]) where the crate's searches would take it; a
+//! group under `{0}` is counted, and never matches, where the crate
 //! forgets it. A pattern is bytes and must be UTF-8; replacements append to a buffer the caller
 //! hands in.
 //!
-//! A pattern from a stranger is safe to compile and to search with: what it takes is bounded by
-//! the pattern's length, [`SIZE_LIMIT`] and the haystack's, and nothing panics. Bound the
-//! pattern's length too, as compiling takes up to a millisecond for each class of a few bytes
-//! (`[\pL&&\w]`). One search is linear in the haystack; a walk over all its matches is a search
-//! for each, which a pattern that must read to the end of the haystack to rule a longer match out
-//! (`.*[^A-Z]|[A-Z]` over capitals) makes quadratic.
+//! A pattern from a stranger halts nothing but by an allocation that fails, and no search goes
+//! on without end, but one can be dear: at worst a search does work for every byte of the haystack
+//! times the states alive there times the groups each carries, and each [`Cache`] holds the
+//! groups of every state alive. With the default limits 7 KB of pattern, a thousand groups under
+//! a `*`, takes seconds over 800 bytes, and other patterns 300 MB a cache.
+//! [`Regex::with_config`] bounds it: `NoGroups` drops the last factor for a caller who asks only
+//! where a match is (those seconds are 5 ms), and [`Config::size`] bounds the states, and with
+//! them the groups' memory. Bound the pattern's length and the haystack's too: compiling takes up
+//! to a millisecond for each class of a few bytes (`[\pL&&\w]`), and a walk over all matches is a
+//! search for each, which a pattern that must read to the end of the haystack to rule a longer
+//! match out (`.*[^A-Z]|[A-Z]` over capitals) makes quadratic.
 use buf::{Buf};
 use bytes::{find, find_byte, is_ascii_alphanumeric, range};
 use char::{};
@@ -105,9 +111,11 @@ use utf8::{char_at, valid_up_to};
 pub enum ErrorKind: copy forget {
     /// The pattern is not valid syntax, names a class that does not exist, or is not UTF-8.
     Syntax,
-    /// The compiled program would exceed this many bytes ([`SIZE_LIMIT`]), or its groups are so
-    /// many that a [`Cache`] would set aside more than 1 GiB for where they match.
+    /// The compiled program would exceed this many bytes ([`Config::size`]).
     CompiledTooBig(usize),
+    /// Where the groups match would take more than this many bytes of a [`Cache`], a hundred times
+    /// [`Config::size`]: [`CaptureEngine::NoGroups`] needs none.
+    GroupsTooBig(usize),
 }
 
 impl Eq for ErrorKind = DeriveEq;
@@ -128,7 +136,11 @@ pub struct Error: copy forget {
 impl Error {
     /// The kind of error.
     pub fn kind(&self) -> ErrorKind {
-        if let TooBig = self.kind { CompiledTooBig(SIZE_LIMIT) } else { Syntax }
+        match self.kind {
+            TooBig(n) => CompiledTooBig(n),
+            ManyGroups(n) => GroupsTooBig(n),
+            _ => Syntax,
+        }
     }
 
     /// The line of the pattern the fault is in, from 1; 0 when it has no place, the pattern being
@@ -206,10 +218,6 @@ pub struct Shown: copy forget {
 /// The regex crate's default `size_limit`: 10 MiB of compiled program.
 pub const SIZE_LIMIT: usize = 10485760;
 
-// The most bytes the Pike VM's capture slots may have room for: two lists of a slot pair a group,
-// for every state (`Threads`). Past some 3,300 groups of one character, or 250 of `\w+`.
-const SLOTS_LIMIT: usize = 1 << 30;
-
 /// The regex crate's default `nest_limit`: how deeply groups, repetitions and classes nest.
 pub const NEST_LIMIT: u32 = 250;
 
@@ -229,12 +237,6 @@ struct Span: copy {
 // The place of an error that has none.
 const NOWHERE: Position = Position { offset: 0, line: 0, column: 0 };
 
-const TOO_BIG: Error = Error {
-    kind: TooBig,
-    span: Span { start: NOWHERE, end: NOWHERE },
-    aux: None,
-};
-
 const ORIGIN: Position = Position { offset: 0, line: 1, column: 1 };
 
 fn span(start: Position, end: Position) -> Span {
@@ -246,8 +248,8 @@ fn splat(p: Position) -> Span {
 }
 
 // regex-syntax's `ast::ErrorKind` and `hir::ErrorKind`, those this engine can raise; `NotUtf8`
-// is this module's, for a pattern that is not UTF-8 (a `&str` in Rust), and `TooBig` is the
-// compiler's.
+// is this module's, for a pattern that is not UTF-8 (a `&str` in Rust), and the last
+// two the compiler's, with the limit.
 enum ErrKind: copy {
     CaptureLimitExceeded,
     ClassEscapeInvalid,
@@ -287,7 +289,13 @@ enum ErrKind: copy {
     UnicodePropertyNotFound,
     UnicodePropertyValueNotFound,
     NotUtf8,
-    TooBig,
+    TooBig(usize),
+    ManyGroups(usize),
+}
+
+// The error of a program over a limit.
+fn over(kind: ErrKind) -> Error {
+    err(splat(NOWHERE), kind)
 }
 
 fn err(span: Span, kind: ErrKind) -> Error {
@@ -342,7 +350,8 @@ fn err_text(k: ErrKind) -> Str {
         UnicodePropertyNotFound => "Unicode property not found",
         UnicodePropertyValueNotFound => "Unicode property value not found",
         NotUtf8 => "pattern is not valid UTF-8",
-        TooBig => "Compiled regex exceeds size limit of ",
+        TooBig(_) => "Compiled regex exceeds size limit of ",
+        ManyGroups(_) => "Capture groups of the compiled regex would exceed the limit of ",
     }
 }
 
@@ -353,8 +362,8 @@ fn put_reason(k: ErrKind) with Fmt {
         n.fmt();
         put_str(")")
     };
-    if let TooBig = k {
-        SIZE_LIMIT.fmt();
+    if let TooBig(n) | ManyGroups(n) = k {
+        n.fmt();
         put_str(" bytes.")
     }
 }
@@ -376,7 +385,7 @@ fn line_end(pat: &[u8], start: usize) -> usize {
 impl Display for Shown {
     fn fmt(&self) with Fmt {
         let (e, pat) = (self.e, self.pat);
-        if let TooBig = e.kind { return put_reason(e.kind) };
+        if let TooBig(_) | ManyGroups(_) = e.kind { return put_reason(e.kind) };
         let line_count: usize = 0;
         let at: usize = 0;
         while at < pat.len() {
@@ -2037,6 +2046,8 @@ struct Builder {
     folded: [u32; 128],
     // Whether a repetition compiles its part more than once (`x{2,}`, `x{0,3}`).
     multiplied: Bool,
+    // Whether a group is compiled as one ([`CaptureEngine::NoGroups`]: no).
+    grouped: Bool,
 }
 
 const NO_FOLD: u32 = 0xFFFFFFFF;
@@ -2126,7 +2137,7 @@ impl<r> Builder in r {
                 let h = self.tr(p, sub);
                 self.flags = old;
                 let h = h?;
-                if index == 0 { Ok(h) } else { Ok(self.add(Cap(index, h))) }
+                if index == 0 || !self.grouped { Ok(h) } else { Ok(self.add(Cap(index, h))) }
             },
             Concat(at, len) | Alternation(at, len) => {
                 let xs: Buf<u32> in r = Buf::with_capacity(usize::from(len));
@@ -2617,7 +2628,7 @@ fn state_at(b: &Buf<State>, i: u32) -> State {
     if k < b.len() { b[k] } else { NO_STATE }
 }
 
-// What one state costs against SIZE_LIMIT, and each sparse transition on top of it.
+// What one state costs against `Comp::limit`, and each sparse transition on top of it.
 const STATE_BYTES: usize = 32;
 const TRANS_BYTES: usize = 8;
 
@@ -2637,13 +2648,15 @@ struct Nfa {
     looks: u32,
 }
 
-// The compiler's state beside the NFA it builds: the bytes charged against SIZE_LIMIT, the
+// The compiler's state beside the NFA it builds: the bytes charged against `limit`, the
 // scratch of the UTF-8 compilers (regex-automata's `Utf8Compiler` and `Utf8SuffixMap`), and
 // the automaton each class of scalars compiled to, which its next use copies.
 struct Comp {
     nfa: Nfa,
     reverse: Bool,
     size: usize,
+    // The most `size` may be ([`Config::size`]).
+    limit: usize,
     seqs: Buf<u64>,
     // The uncompiled nodes: where each one's transitions start in `pending`, and its last
     // transition (`lo | hi << 8`, or NO_LAST).
@@ -2698,7 +2711,7 @@ fn mix(h: u64) -> usize {
 impl<r> Comp in r {
     fn state(&mut self, kind: u8, a: u32, b: u32) -> Result<u32, Unit> with Alloc in r {
         self.size = self.size +| STATE_BYTES;
-        if self.size > SIZE_LIMIT { return Err(()) };
+        if self.size > self.limit { return Err(()) };
         self.nfa.states.push(State { kind, a, b });
         Ok((self.nfa.states.len() -% 1).wrap::<u32>())
     }
@@ -2745,7 +2758,7 @@ impl<r> Comp in r {
     }
 
     // Thompson's construction of `h` (reversed in a reverse NFA); `Err` when the program
-    // outgrows SIZE_LIMIT.
+    // outgrows `limit`.
     fn compile(&mut self, b: &Builder in r, h: u32) -> Result<Frag, Unit> with Alloc in r {
         match hir_at(&b.hir, h) {
             Eps => self.empty(),
@@ -2948,7 +2961,7 @@ impl<r> Comp in r {
     // exit's left to patch.
     fn copy(&mut self, t: ClassCopy) -> Result<Frag, Unit> with Alloc in r {
         self.size = self.size +| t.size;
-        if self.size > SIZE_LIMIT { return Err(()) };
+        if self.size > self.limit { return Err(()) };
         let delta = self.nfa.states.len().wrap::<u32>() -% t.states;
         let trans = self.nfa.trans.len().wrap::<u32>();
         let alts = self.nfa.alts.len().wrap::<u32>();
@@ -3146,7 +3159,7 @@ impl<r> Comp in r {
         Ok(Frag { start: u, exit: end })
     }
 
-    // What `compile(h)` will charge against SIZE_LIMIT, about, saturating: checked before
+    // What `compile(h)` will charge against `limit`, about, saturating: checked before
     // compiling, so a pattern far over the limit fails without building anything. A class
     // costs what compiling it once did (`class_costs`).
     fn cost(&self, b: &Builder in r, class_costs: &Buf<usize> in r, h: u32) -> usize {
@@ -4807,9 +4820,9 @@ impl Dfa {
 // ── The Pike VM ─────────────────────────────────────────────────────────────────────────────
 
 // One step's threads: the NFA states in priority order, and the capture slots of each one that
-// holds a thread (`is_thread`), a row each in that order. The rows have room for every state, but
-// are made only as far as a step had threads: a program of many groups has more slots for its
-// states than a search ever fills (`(a)` 2,000 times, 384 MB).
+// holds a thread (`is_thread`), a row each in that order. The rows have room for a thread in every
+// such state, but are made only as far as a step had threads: a program of many groups has more
+// slots for its states than a search ever fills (`(a)` 2,000 times, 128 MB).
 struct Threads {
     set: SparseSet,
     slots: Buf<usize>,
@@ -4863,6 +4876,13 @@ fn is_thread(s: State) -> Bool {
     s.kind == S_RANGE || s.kind == S_SPARSE || s.kind == S_MATCH
 }
 
+// How many states of `nfa` hold a thread, the most a step has.
+fn threads_of(nfa: &Nfa) -> usize {
+    let k: usize = 0;
+    for &s in &nfa.states { if is_thread(s) { k +%= 1 } }
+    k
+}
+
 // The Pike VM's cache (regex-automata's `pikevm::Cache`): two thread lists, the slots being
 // built, the slots of the match found, the closure's stack, and the look-arounds known at the
 // position the closures are at.
@@ -4883,12 +4903,12 @@ const NONE: usize = 0;
 // In a frame of the closure's stack: the id is a slot to restore, not a state to explore.
 const RESTORE: u32 = 0x80000000;
 
-fn pike_for<r>(nfa: &Nfa, groups: usize) -> Pike in r with Alloc in r {
+fn pike_for<r>(nfa: &Nfa, groups: usize, threads: usize) -> Pike in r with Alloc in r {
     let n = nfa.states.len();
     let per = groups *| 2;
     let p: Pike in r = Pike {
-        a: Threads { set: sparse_set(n), slots: Buf::with_capacity(n *| per), top: 0 },
-        b: Threads { set: sparse_set(n), slots: Buf::with_capacity(n *| per), top: 0 },
+        a: Threads { set: sparse_set(n), slots: Buf::with_capacity(threads *| per), top: 0 },
+        b: Threads { set: sparse_set(n), slots: Buf::with_capacity(threads *| per), top: 0 },
         scratch: filled(per, NONE),
         out: filled(per, NONE),
         stack: stack_for(nfa),
@@ -8567,11 +8587,12 @@ fn empty_nfa<r>() -> Nfa in r with Alloc in r {
     Nfa { states: Buf::new(), trans: Buf::new(), alts: Buf::new(), start: 0, looks: 0 }
 }
 
-fn new_comp<r>(reverse: Bool) -> Comp in r with Alloc in r {
+fn new_comp<r>(reverse: Bool, limit: usize) -> Comp in r with Alloc in r {
     Comp {
         nfa: empty_nfa(),
         reverse,
         size: 0,
+        limit,
         seqs: Buf::new(),
         nodes: Buf::new(),
         pending: Buf::new(),
@@ -8582,16 +8603,19 @@ fn new_comp<r>(reverse: Bool) -> Comp in r with Alloc in r {
     }
 }
 
-// Compiles `h` and a match state after it; `Err` past SIZE_LIMIT.
-fn compile_nfa<r>(b: &Builder in r, h: u32, reverse: Bool) -> Result<Nfa in r, Unit> with
-    Alloc in r,
-{
-    let c: Comp in r = new_comp(reverse);
+// Compiles `h` and a match state after it; `Err` past `limit` bytes.
+fn compile_nfa<r>(
+    b: &Builder in r,
+    h: u32,
+    reverse: Bool,
+    limit: usize,
+) -> Result<Nfa in r, Unit> with Alloc in r {
+    let c: Comp in r = new_comp(reverse, limit);
     let f = c.compile(b, h)?;
     let m = c.state(S_MATCH, 0, 0)?;
     c.patch(f.exit, m);
     c.nfa.start = f.start;
-    let Comp { nfa, reverse: _, size: _, seqs: _, nodes: _, pending: _, keys: _, vals: _, copies: _, copy_of: _ } = c;
+    let Comp { nfa, reverse: _, size: _, limit: _, seqs: _, nodes: _, pending: _, keys: _, vals: _, copies: _, copy_of: _ } = c;
     skip_empties(&mut nfa);
     Ok(nfa)
 }
@@ -8676,7 +8700,7 @@ fn position_of(pat: &[u8], at: usize) -> Position {
 
 /// The engines that answer capture groups, fastest first (regex-automata's `dfa::onepass` and
 /// `nfa::thompson::pikevm`): a regex uses the first it can build, and each answers the same
-/// groups. [`Regex::with_engine`] starts the choice further down.
+/// groups. [`Config::captures`] starts the choice further down.
 pub enum CaptureEngine: copy {
     /// The one-pass DFA: a table read a byte, for a pattern whose anchored search never has
     /// two ways to go on over one byte (`(\w+)=(\d+)`; not `(a*)(a*)`), with at most 16
@@ -8684,6 +8708,23 @@ pub enum CaptureEngine: copy {
     OnePassDfa,
     /// The Pike VM: every pattern, every haystack.
     PikeVm,
+    /// None: the regex answers its matches, and has the whole match for its one group, as if
+    /// every `(` were `(?:`. What a caller of [`Regex::is_match`] or [`Regex::find`] alone need
+    /// not pay for.
+    NoGroups,
+}
+
+/// How [`Regex::with_config`] compiles a pattern (the regex crate's `RegexBuilder`, whose flags
+/// a pattern says itself, `(?i)`).
+pub struct Config: copy forget {
+    /// The most bytes the program may take (the crate's `size_limit`): 32 a state and 8 more a
+    /// range of bytes in one that has several. A `\w` takes 52 KB, a `\d` 5 KB, both with
+    /// Unicode's; `[a-z]+` 160 bytes. A cache's groups may take a hundred times as much. 1 MiB is
+    /// room for what a person types.
+    pub size: usize = SIZE_LIMIT,
+    /// The fastest engine capture groups may be answered by. Every choice but `NoGroups` answers
+    /// the same: a slower one is for measuring an engine, and for testing one against another.
+    pub captures: CaptureEngine = OnePassDfa,
 }
 
 /// A compiled regular expression: the regex crate's `regex::bytes::Regex`, its program alone
@@ -8699,6 +8740,10 @@ pub struct Regex {
     names: Buf<(u32, u32)>,
     // The one-pass DFA, for a one-pass pattern with groups or a Unicode word boundary.
     onepass: Option<OnePass>,
+    // At least the most threads a step of the Pike VM has.
+    threads: usize,
+    // Not compiled with `NoGroups`.
+    grouped: Bool,
     // Which program this is, as `Cache::id` says which made a cache: the hash of the pattern and
     // of the engine asked for first, which compile to one program.
     id: u64,
@@ -8827,16 +8872,36 @@ impl<r> Regex in r {
     /// where, and beside the pattern ([`Error::show`]) is the regex crate's message; a pattern that is not UTF-8 is a syntax error at its first bad
     /// byte. A search needs a [`Cache`] of the regex's besides ([`Regex::cache`]).
     pub fn new(pattern: &[u8]) -> Result<Regex in r, Error> with Alloc in r {
-        Regex::with_engine(pattern, OnePassDfa)
+        Regex::with_config(pattern, Config {})
     }
 
-    /// [`Regex::new`] with the capture groups answered by `first` or an engine after it in
-    /// [`CaptureEngine`]'s order, as regex-automata's `meta::Config::onepass` turns the one-pass
-    /// DFA off. Every choice answers the same matches and groups: this is for measuring an
-    /// engine and for testing one against another.
-    pub fn with_engine(pattern: &[u8], first: CaptureEngine) -> Result<Regex in r, Error> with
+    /// [`Regex::new`] by `config`: `Config { size: 1048576, captures: NoGroups }` is for a
+    /// pattern from a stranger, whose matches alone are asked for.
+    ///
+    /// ```weir
+    /// use std::regex::{CaptureEngine, Config, Regex};
+    /// use std::string::{println};
+    ///
+    /// const TYPED: Config = Config { size: 1048576, captures: CaptureEngine::NoGroups };
+    ///
+    /// fn main() with Alloc, Stdout {
+    ///     for typed in [&b"(a|b)+"[..], b"(a{200}){200}"] {
+    ///         match Regex::with_config(typed, TYPED) {
+    ///             Ok(re) => println(f"{re.is_match(&mut re.cache(), b"cab")}"),
+    ///             Err(e) => println(&e),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// //> true
+    /// //> Compiled regex exceeds size limit of 1048576 bytes.
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn with_config(pattern: &[u8], config: Config) -> Result<Regex in r, Error> with
         Alloc in r,
     {
+        let (limit, first) = (config.size, config.captures);
         let ok = valid_up_to(pattern);
         if ok < pattern.len() {
             let p = position_of(pattern, ok);
@@ -8870,6 +8935,10 @@ impl<r> Regex in r {
             perl: [0; 16],
             folded: [0; 128],
             multiplied: false,
+            grouped: match first {
+                NoGroups => false,
+                _ => true,
+            },
         };
         let h = match b.tr(&p, root) {
             Ok(x) => x,
@@ -8887,12 +8956,12 @@ impl<r> Regex in r {
                 let n = usize::from(d.len);
                 costs.push(if n < 2 { STATE_BYTES } else { STATE_BYTES *| 2 +| TRANS_BYTES *| n });
             }
-            let probe: Comp in r = new_comp(false);
-            if probe.cost(&b, &costs, h) > SIZE_LIMIT { return Err(TOO_BIG) };
+            let probe: Comp in r = new_comp(false, limit);
+            if probe.cost(&b, &costs, h) > limit { return Err(over(TooBig(limit))) };
         };
-        let Ok(fwd) = compile_nfa(&b, h, false) else { return Err(TOO_BIG) };
-        let Ok(rev) = compile_nfa(&b, h, true) else { return Err(TOO_BIG) };
-        let groups = usize::from(p.capture_index) +% 1;
+        let Ok(fwd) = compile_nfa(&b, h, false, limit) else { return Err(over(TooBig(limit))) };
+        let Ok(rev) = compile_nfa(&b, h, true, limit) else { return Err(over(TooBig(limit))) };
+        let groups = if b.grouped { usize::from(p.capture_index) +% 1 } else { 1 };
         let anchored = b.anchored(h);
         // What a search looks for first (regex-automata's `meta::strategy::new`): nothing for a
         // pattern anchored at the start; the prefix literals, a whole search of their own when
@@ -8932,7 +9001,7 @@ impl<r> Regex in r {
         let inner_end = Forward;
         if !anchored && automata && !pre.fast() {
             if let Some((lits, prefix, end)) = b.inner_split(h) {
-                if let Ok(nfa) = compile_nfa(&b, prefix, true) {
+                if let Ok(nfa) = compile_nfa(&b, prefix, true, limit) {
                     inner = lits;
                     inner_rev = nfa;
                     inner_end = end;
@@ -9002,11 +9071,17 @@ impl<r> Regex in r {
                     None
                 }
             },
-            PikeVm => None,
+            PikeVm | NoGroups => None,
         };
-        // Said here, as an error: the allocation in `cache` that fails can only abort.
+        // Said here, as an error: the allocation in `cache` that fails can only abort. The states
+        // that hold a thread are counted only when all of them would be too many.
         let per = if onepass.is_some() { 1 } else { groups };
-        if automata && prog.fwd.states.len() *| per *| 32 > SLOTS_LIMIT { return Err(TOO_BIG) };
+        let room = limit *| 100;
+        let threads = prog.fwd.states.len();
+        if automata && groups > 1 && threads *| per *| 32 > room {
+            threads = threads_of(&prog.fwd);
+            if threads *| per *| 32 > room { return Err(over(ManyGroups(room))) }
+        };
         let pat: Buf<u8> in r = Buf::with_capacity(pattern.len());
         pat.extend_from_slice(pattern);
         // FNV-1a over the pattern, then the engine.
@@ -9015,8 +9090,9 @@ impl<r> Regex in r {
         id = (id ^ match first {
             OnePassDfa => 0x100,
             PikeVm => 0x101,
+            NoGroups => 0x102,
         }) *% 1099511628211;
-        Ok(Regex { pattern: pat, prog, names, onepass, id })
+        Ok(Regex { pattern: pat, prog, names, onepass, threads, grouped: b.grouped, id })
     }
 
     /// An empty set of capture locations for this regex, for [`Regex::captures_read`].
@@ -9055,9 +9131,14 @@ impl<r> Regex in r {
             Automata => (dfa_for(&prog.fwd, &prog.classes, NFA_FWD, tag_start), pike_for(
                 &prog.fwd,
                 self.pike_groups(),
+                self.threads,
             )),
-            Literals => (dfa_for(&none, &prog.classes, NFA_FWD, tag_start), pike_for(&none, 1)),
-            Folded => (dfa_room(&prog.fwd, &prog.classes, NFA_FWD, tag_start), pike_for(&none, 1)),
+            Literals => (dfa_for(&none, &prog.classes, NFA_FWD, tag_start), pike_for(&none, 1, 0)),
+            Folded => (dfa_room(&prog.fwd, &prog.classes, NFA_FWD, tag_start), pike_for(
+                &none,
+                1,
+                0,
+            )),
         };
         let rev: Dfa in s = match prog.plan {
             Automata => if prog.anchored {
@@ -9096,7 +9177,7 @@ impl Regex {
     /// The engine that answers this regex's capture groups: the first of [`CaptureEngine`]'s
     /// that it could build.
     pub fn capture_engine(&self) -> CaptureEngine {
-        if self.onepass.is_some() { OnePassDfa } else { PikeVm }
+        if self.onepass.is_some() { OnePassDfa } else if self.grouped { PikeVm } else { NoGroups }
     }
 
     /// The number of capture groups, the whole match (group 0) included (Rust's

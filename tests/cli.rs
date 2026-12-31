@@ -1661,6 +1661,32 @@ fn explore_follows_host_links_and_loads_host_files_through_the_overlay() {
     );
 }
 
+/// The search path of a test is `bin` in the host's directory it runs in, as the overlay shows it
+/// (`tests/cli/search_path.weir`): a program the test puts there runs and stays there, one of the
+/// host's is found and is `ENOEXEC`, for what it does would be done to the host.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_finds_programs_in_the_overlays_bin() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("cli-search-path");
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).expect("a directory");
+    for (name, mode) in [("real", 0o755), ("data", 0o644)] {
+        std::fs::write(bin.join(name), "#!/bin/sh\ntouch ran\n").expect("write a program");
+        std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(mode))
+            .expect("its mode");
+    }
+    let program = Path::new(ROOT).join("tests/cli/search_path.weir");
+    std::fs::copy(program, dir.join("search_path.weir")).expect("copy");
+    for args in [&["test"][..], &["test", "--explore"]] {
+        let args = [args, &["search_path.weir"]].concat();
+        let (code, out, err) = weir_in(dir.path(), &args);
+        assert_eq!(code, 0, "{args:?}: {out}{err}");
+        assert!(out.ends_with("2 tests: 2 passed, 0 failed\n"), "{out}");
+    }
+    assert!(!dir.join("ran").exists() && !bin.join("mine").exists());
+}
+
 /// Decision 9462 (systems.md §18.4): `WEIR_CPU` names the features the interpreter's root `Cpu`
 /// answers present, every one when unset, in `weir run`, `explore` and `test` alike, so a test
 /// reaches both branches of a feature test; a feature handler installed where the set lacks its

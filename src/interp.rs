@@ -4161,6 +4161,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 cl.op
             ));
         }
+        let shielded = self.in_shield(&frames);
         let n = frames.len();
         let (clock, strand) = self.hb.capture();
         let c = self.conts.push(Cont {
@@ -4199,7 +4200,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             cl,
             args,
             cont: c,
-            shielded: self.shielded(c),
+            shielded,
         };
         // Run by a clause's non-tail drive, its frame is a chunk (R-FrameAlloc clauses 6, 8).
         let clause_cap = self.nested_clause_cap(i);

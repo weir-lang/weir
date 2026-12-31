@@ -1,0 +1,95 @@
+// A type nested in itself, every level's fields out of order in the text and one of them missing,
+// around a long innermost value: `std::codec`'s reader passes over that value to find each level's
+// fields, and past a bound, which the long value passes and the short one does not, begins again
+// with the brackets matched. The value is the one `std::json`'s reader of a `Json` gives, and a
+// fault at the innermost is reported at its place.
+use std::buf::{Buf};
+use std::codec::{Decode, DecodeError, DeriveDecode, Ignored, from_json};
+use std::json::{from_slice, from_value};
+use std::test::{assert, assert_eq, assert_ok};
+
+struct Level {
+    id: u32,
+    absent: Option<u8>,
+    down: Option<Box<Level>>,
+    side: Buf<u8>,
+    note: Option<u16>,
+}
+
+impl Decode for Level = DeriveDecode;
+
+const DEPTH: usize = 20;
+
+// `DEPTH` levels, `note` and `side` before the level below and `id` after it; the innermost has a
+// member no field names, whose value is `deep`.
+fn nested(deep: &[u8]) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for _ in 0..DEPTH { b.extend_from_slice(b"{\"note\":3,\"side\":[4,5],\"down\":") };
+    b.extend_from_slice(b"{\"other\":");
+    b.extend_from_slice(deep);
+    b.extend_from_slice(b",\"side\":[],\"id\":2}");
+    for _ in 0..DEPTH { b.extend_from_slice(b",\"id\":1}") };
+    b
+}
+
+fn long(last: &[u8]) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::from_slice(b"[");
+    for _ in 0..60 { b.extend_from_slice(b"[],{},0,") };
+    b.extend_from_slice(last);
+    b.push(b']');
+    b
+}
+
+fn right(top: &Level) with Panic {
+    let x = top;
+    for _ in 0..DEPTH {
+        assert(x.id == 1 && x.absent.is_none() && x.note is Some(3), "a level");
+        assert(x.side.len() == 2 && x.side[1] == 5, "its numbers");
+        let Some(next) = &x.down else { Panic.panic("a level is missing") };
+        x = &**next
+    };
+    assert(x.id == 2 && x.side.is_empty() && x.down.is_none() && x.note.is_none(), "the innermost")
+}
+
+#[test]
+fn read_with_a_long_value_innermost() with Alloc, Panic {
+    right(&from_json::<Level>(&nested(&long(b"1")[..])[..]).expect("a level"))
+}
+
+#[test]
+fn read_with_a_short_one() with Alloc, Panic {
+    let b = nested(b"[[]]");
+    right(&from_json::<Level>(&b[..]).expect("a level"));
+    right(&assert_ok(from_value(&from_slice(&b[..]).expect("a value"))))
+}
+
+fn fault(r: Result<Level, DecodeError>) -> DecodeError with Alloc, Panic {
+    match r {
+        Ok(_) => Panic.panic("read"),
+        Err(e) => e,
+    }
+}
+
+// Whether `bad`, innermost, is reported where a read of the whole as any JSON reports it.
+fn found(bad: &[u8]) with Alloc, Panic {
+    let text = nested(&long(bad)[..]);
+    let e = fault(from_json::<Level>(&text[..]));
+    let want = from_json::<Ignored>(&text[..]).expect_err("no JSON");
+    assert_eq((e.at, e.what), (want.at, want.what))
+}
+
+#[test]
+fn a_bad_scalar_innermost() with Alloc, Panic {
+    found(b"01");
+    found(b"\"\\q\"")
+}
+
+#[test]
+fn a_bad_object_innermost() with Alloc, Panic {
+    found(b"{\"a\" 1}")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

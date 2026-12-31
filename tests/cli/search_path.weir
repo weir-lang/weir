@@ -1,0 +1,39 @@
+// Programs under `weir test` and `weir explore`, whose working directory is the host's as the run sees it:
+// the search path is `bin` there. tests/cli.rs puts `bin/real`, a shell's script, and `bin/data` in it.
+use std::command::{Blocking, Command, ExitStatus, Processes, search_path};
+use std::error::{ErrorKind};
+use std::fs;
+use std::fs::{Create, Dir, Fs, Permissions, cwd};
+use std::test::{assert_eq};
+
+// What program `name` of the search path exits with.
+fn ran(dir: &Dir, name: &[u8]) -> Result<Int, ErrorKind> with Alloc portable, Fs, Processes, Sys {
+    let prog = search_path()?.find(name)?;
+    match Command::new(name).status(&prog, dir, None)? {
+        ExitStatus::Code(n) => Ok(Int::from(n)),
+        ExitStatus::Signal { .. } => Ok(-1),
+    }
+}
+
+#[test]
+fn a_program_the_test_makes_runs() with Alloc portable, Panic, Sys {
+    with fs::Blocking;
+    with Blocking;
+    let dir = cwd().expect("a directory");
+    let runs = Create { permissions: Permissions::from_mode(0o755) };
+    if let Ok(f) = dir.create_with(b"bin/mine", runs) {
+        let _ = f.write_all_at(b"#!sim\nexit 7\n", 0);
+        let _ = f.close();
+    };
+    assert_eq(ran(&dir, b"mine").ok(), Some(7))
+}
+
+#[test]
+fn a_program_of_the_hosts_is_found_and_does_not_start() with Alloc portable, Panic, Sys {
+    with fs::Blocking;
+    with Blocking;
+    let dir = cwd().expect("a directory");
+    assert_eq(ran(&dir, b"real").err().map(|e| e.errno() ?? 0), Some(8));
+    assert_eq(ran(&dir, b"data").err().map(|e| e.errno() ?? 0), Some(13));
+    assert_eq(ran(&dir, b"none").err().map(|e| e.errno() ?? 0), Some(2))
+}

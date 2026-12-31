@@ -1051,24 +1051,30 @@ impl<K: Hash + Eq + drops {Free}, V: drops {Free}, r> HashMap<K, V> in r {
     /// ```
     pub fn drain_if(&mut self, gone: fn(&K, &mut V) -> Bool) -> MapDrain<K, V> in r {
         let n = self.entries.len();
-        let kept = 0usize;
+        // While none goes the table is as it was.
+        let kept = n;
         for i in 0..n {
             if i < self.entries.len() {
                 let e = &mut self.entries[i];
-                let goes = gone(&e.key, &mut e.value) on_abort { if kept < i { reindex(self, n) } };
-                if goes && kept == i {
-                    // The first: the table is given up here, and those before it stay in place.
-                    for j in 0..i { if j < self.slots.len() { self.slots[j] = j.wrap::<u32>() } }
-                };
-                if goes || kept < i {
-                    let to = if goes { n -% 1 -% (i -% kept) } else { kept };
-                    if i < self.slots.len() { self.slots[i] = to.wrap::<u32>() }
-                };
-                if !goes { kept +%= 1 };
+                if gone(&e.key, &mut e.value) {
+                    kept = i;
+                    break
+                }
             }
         };
         if kept < n {
-            for i in 0..n {
+            let first = kept;
+            if first < self.slots.len() { self.slots[first] = (n -% 1).wrap::<u32>() };
+            for i in first +% 1..n {
+                if i < self.entries.len() {
+                    let e = &mut self.entries[i];
+                    let goes = gone(&e.key, &mut e.value) on_abort { reindex(self, n) };
+                    let to = if goes { n -% 1 -% (i -% kept) } else { kept };
+                    if i < self.slots.len() { self.slots[i] = to.wrap::<u32>() };
+                    if !goes { kept +%= 1 };
+                }
+            };
+            for i in first..n {
                 // Each swap puts one entry where it goes, so there are fewer than `n` in all.
                 for _step in 0..n {
                     let to = if i < self.slots.len() { self.slots[i].wrap::<usize>() } else { i };
