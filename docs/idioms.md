@@ -104,6 +104,7 @@ It grows with the language. When a review rewrites code that checked into a bett
 | a private helper answering `Option<Unit>` or `Result<Unit, E>` whose every caller writes `?` | `Throw<E>` in its row and `throw(e)` where it fails; its calls are statements, and the one caller that wants a value writes `catch(\|\| …)` | 29 |
 | a loop pushing each `Ok` item into a `Buf` and returning the first `Err` | `it.try_collect()?` over an iterator of `Result`s: a `Result<Buf<T>, E>`, which pulls no further than the first `Err` | 24 |
 | `perf report` on a build without `-g`, which names only functions | `weir build -O -g`, then `perf record` and `perf annotate`, which shows each instruction under its Weir line | 25 |
+| `xs[to] = match … { … => Whole(n) }` of an enum, in a loop that is hot | the arms store, `=> xs[to] = Whole(n)`, over a `match` of the places | 25 |
 | `const EXAMPLES: Unit = examples();` that nothing reads, to check a puzzle's examples as the program compiles | `const _: Unit = examples();`, which is never reported unused | 26 |
 | `once fn size_errno(f) cont k { let r = size_errno(f) on_abort { cancel k }; resume k(r) }`, one a clause for every operation a handler only passes on | `fn size_errno(f) { size_errno(f) }`: a clause's value answers its operation; `..Fs`, the handler's last item, for all of them | 7 |
 | `[v] { [f]: f::blank() }` over a trait nothing implements, `[f]: loop { }` or `[f]: Panic.panic(…)`, to build a variant with no fields from its binder | `[v] {}`, over a concrete enum none of whose variants has a payload field | 26 |
@@ -1670,6 +1671,12 @@ perf annotate --stdio w.fn_paths.1
 The `jb` under `right + up` is the overflow check `Panic` asks for, its panic path out of line. `weir test --native` builds at `-O0`: time a hot path in a `weir build -O` binary, not in a native test (§6).
 
 Three shapes cost a vector kernel at `-O` whatever its source says: an `i1` vector (a compare's result) live across blocks or joined by a shuffle is taken apart a lane at a time at the x86-64 baseline (thousands of `movzbl`/`pinsrb`), so keep lane values and compare once; a call anywhere in a hot loop's hit path can make LLVM spill and reload the loop's vectors every iteration, even when the path never runs, so move the hit's work out of the loop; and two 32-lane `to_bits` joined into a `u64` (`lo | hi << 32`) can become a `<64 x i1>`, which x86 without AVX-512 builds a lane at a time, so test each half. Where instructions, not cycles, are the question, `valgrind --tool=callgrind --dump-instr=yes --dump-line=yes` of a build with `-g` at two round counts gives, by their difference, each Weir line's instructions per round.
+
+A scalar loop over an enum in a buffer, an interpreter's above all, pays for each copy of it the source asks for. Three habits, each measured on a register machine whose values are `enum Value { Nil, Whole(i64), Float(f64) }`:
+
+- *Store in the arms.* `match (xs[a], xs[b]) { (Whole(x), Whole(y)) => xs[to] = Whole(x +% y), … }` and not `xs[to] = match … { … => Whole(x +% y), … }`: the value of the second is made in the frame, its tag and its payload two stores, and read back by one load of both, which waits for them. 900 million operations took 13.5G cycles the first way and 19.8G the second, at almost the same instruction count.
+- *Match the places.* `match (xs[a], xs[b])` with `_ => slow(xs[a], xs[b])` as its last arm, and not `let x = xs[a]` before it or a binder of the whole in it, `(x, y) => slow(x, y)`, which is put together again variant by variant: 2,499M to 2,207M instructions for a recursive `fib`.
+- *Borrow the operation.* `match &code[pc]`, and not `let op = code[pc]; match op`: the copy takes every operand apart, needed or not, before it jumps. 11% fewer instructions and 15% fewer cycles over four variants, 14% and 22% over twelve.
 
 ## 26. Compile-time checks are `const _`; a fieldless variant from its binder
 
