@@ -3358,22 +3358,23 @@ fn exact_digits(mant: u64, e2: i64, s: i64, text: &mut [u8; 1120]) -> usize {
     let n = Big::of(mant);
     if 0 < s { n.mul_pow10(s.wrap::<usize>()) };
     if 0 < e2 { n.mul_pow2(e2.wrap::<usize>()) };
-    // What is dropped below the units: above half of one, or exactly half.
+    // What is dropped below the units: above half of one, exactly half, or anything at all (`sticky`).
     let above = false;
     let tie = false;
+    let sticky = false;
     if e2 < 0 {
         let sh = (0 -% e2).wrap::<usize>();
         let half = n.bit(sh -% 1) == 1;
         let rest = n.any_below(sh -% 1);
         above = half && rest;
         tie = half && !rest;
+        sticky = half || rest;
         n.shr(sh)
     };
     if s < 0 {
         // The digits taken off, nine at a time, then the last one to nine at once: the first
         // of those below the units is `top`, and any other nonzero one makes the dropped part
         // more than `top` tenths.
-        let sticky = above || tie;
         let j = (0 -% s).wrap::<usize>();
         while 9 < j {
             let r = n.div_small(1000000000);
@@ -3428,6 +3429,13 @@ fn put_fixed(f: u64, be: u64, hidden: u64, bias: i64, p: usize) with Fmt {
     }
 }
 
+// Whether the last `len` bytes of `text`, digits, are a one and zeros.
+fn is_power(text: &[u8; 1120], len: usize) -> Bool {
+    if len == 0 || 1120 < len || text[1120 - len] != 49 { return false };
+    for i in 1121 - len..1120 { if text[i] != 48 { return false } };
+    true
+}
+
 // Writes the finite nonnegative float of fraction `f` and biased exponent `be` with `p` digits
 // after its first significant one and an exponent, its exact value rounded half to even (Rust's
 // `{:.pe}`): `1.23e4`, `0.00e0`; `E` for the exponent when `upper`.
@@ -3446,20 +3454,33 @@ fn put_exp_exact(f: u64, be: u64, hidden: u64, bias: i64, p: usize, upper: Bool)
     };
     let sh = if e2 < 0 { 0 -% e2 } else { 0i64 };
     let want = p.wrap::<i64>() +% 1;
-    // `k`, the exponent of the first digit: the estimate is it or one above, and a rounding that
-    // carries (`9.99` to `10.0`) moves it up one.
+    // `k`, the exponent of the first digit: the estimate is it or one off, and a rounding that
+    // carries (`9.99` to `10.0`) moves it up one. Under a `k` one too high a value rounds to a power
+    // of ten too (`9.5` to `10`, as if `1.0e1`), so that answer stands only once the `k` below it,
+    // `low`, has had too many digits.
     let k = estimate(mant, e2);
     let text = [0u8; 1120];
     let len = 0usize;
     let zeros = 0i64;
+    let low = false;
     for _t in 0..4 {
         let s = p.wrap::<i64>() -% k;
         let exact = if sh < s { sh } else { s };
         len = exact_digits(mant, e2, exact, &mut text);
         zeros = s -% exact;
-        let got = len.wrap::<i64>() +% zeros;
-        if got == want { break };
-        if got < want { k -%= 1 } else { k +%= 1 }
+        // `0`, a value rounded to nothing, has no digit.
+        let got = if len == 1 && text[1119] == 48 { 0i64 } else { len.wrap::<i64>() +% zeros };
+        if got < want {
+            k -%= 1
+        } else if want < got {
+            k +%= 1;
+            low = true
+        } else if low || !is_power(&text, len) {
+            break
+        } else {
+            k -%= 1;
+            low = true
+        }
     };
     let start = 1120 -% len;
     let first = start +% 1;
