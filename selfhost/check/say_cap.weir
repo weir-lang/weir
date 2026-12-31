@@ -94,6 +94,27 @@ pub fn local_ty(cx: &Cx, u: usize, l: LocalId) -> Option<TyId> {
     ls[..].get(usize::from(l.0)).map(|x| x.ty)
 }
 
+// What to do instead where a value of type `t` reaches a mutex over an `&mut`, which may not be shared as it
+// is; nothing for another.
+pub fn owns_instead(cx: &Cx, t: TyId) -> Str with Alloc, Panic {
+    let (left, met): (Buf<(TyId, Bool)>, Buf<(TyId, Bool)>) = (Buf::from_slice(
+        &[(t, false)],
+    ), Buf::new());
+    while let Some((t, locked)) = left.pop() {
+        if met.contains(&(t, locked)) { continue };
+        met.push((t, locked));
+        match cx.ty(t) {
+            Ty::Borrow(Mutability::Mut, _) if locked => return "; let the mutex own the value (`mutex(v)`), which any number of tasks may lock, and take it back with `replace` in a last `with_lock`",
+            Ty::Mutex(u) => left.push((u, true)),
+            Ty::Borrow(_, u) | Ty::Boxed(_, u) | Ty::Array(_, u) | Ty::Rc(_, _, u) => left.push(
+                (u, locked),
+            ),
+            _ => for &u in cx.types.fields_of(t) ?? &[] { left.push((u, locked)) },
+        }
+    };
+    ""
+}
+
 // `x: T`.
 pub fn typed(cx: &Cx, u: usize, l: LocalId) -> String with Alloc, Panic {
     let (ls, _) = binds(cx, u) ?? return String::from_str("<value>");

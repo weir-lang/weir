@@ -1757,9 +1757,19 @@ impl<'p> Checker<'p> {
         // A width the facts do not place at least 1 may run no branch: the path past the `par`
         // joins the one that skips them.
         let skipped = (!flow.facts.entails(one, width_term, 0)).then(|| flow.clone());
+        let mut named = super::gates::Gates::new();
+        for x in walk::free_names([], body) {
+            let Some(&Binding::Local(id)) = ctx.lookup(x) else {
+                continue;
+            };
+            for (n, by) in self.gates(ctx, flow, &BTreeSet::from([id])) {
+                named.entry(n).or_default().extend(by);
+            }
+        }
         let branch = Par::Branch {
             first: mark,
             body: ctx.body_scope,
+            named: Rc::new(named),
         };
         let outer = ctx.beside.par.replace(branch);
         ctx.scopes.push(Scope::default());
