@@ -810,8 +810,8 @@ fn world_programs_explore_one_outcome() {
 /// something to bring to the disk leaves each state a crash at a write does, a bit each
 /// (`search_close_crash.weir`, decision 16198), and never one a `close` answered `Ok` for. A
 /// `Channel` whose value and close come before either of two receivers is queued, their
-/// notifications kept as one, leaves neither waiting (`search_channel_close.weir`): one of its 129
-/// histories did.
+/// notifications kept as one, leaves neither waiting (`search_channel_close.weir`): one of
+/// its histories did.
 const SEARCHED_WORLDS: [Searched; 20] = [
     Searched {
         path: "tests/std/search_close_crash.weir",
@@ -832,12 +832,12 @@ const SEARCHED_WORLDS: [Searched; 20] = [
     },
     Searched {
         path: "tests/std/search_channel.weir",
-        paths: 15956,
+        paths: 10771,
         want: &["value 66"],
     },
     Searched {
         path: "tests/std/search_channel_close.weir",
-        paths: 129,
+        paths: 158,
         want: &["value 4"],
     },
     Searched {
@@ -913,12 +913,12 @@ const SEARCHED_WORLDS: [Searched; 20] = [
     },
     Searched {
         path: "tests/std/search_durable_retry.weir",
-        paths: 255,
+        paths: 256,
         want: &["value 2999"],
     },
     Searched {
         path: "tests/std/search_durable_refusals.weir",
-        paths: 255,
+        paths: 256,
         want: &["value 3", "value 1", "value 2"],
     },
     Searched {
