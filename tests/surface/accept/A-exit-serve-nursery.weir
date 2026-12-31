@@ -4,27 +4,12 @@
 //~ EVERY value ()
 //~ TRACE accept, accept, accept, accept:done, serve:1, serve:2, serve:3
 use std::task::{Pool, Scope};
+enum IoError: copy { Disconnected }
+struct TcpStream: copy { id: Int }
+struct Req: forget { id: Int }
+struct Resp: forget { code: Int }
 
-enum IoError: copy {
-    Disconnected,
-}
-
-struct TcpStream: copy {
-    id: Int,
-}
-
-struct Req: forget {
-    id: Int,
-}
-
-struct Resp: forget {
-    code: Int,
-}
-
-effect Listener {
-    fn accept() -> Option<TcpStream>;
-}
-
+effect Listener { fn accept() -> Option<TcpStream>; }
 effect Net {
     fn read_req(conn: TcpStream) -> Req;
     fn write_resp(conn: TcpStream, code: Int);
@@ -45,25 +30,15 @@ handler FixedListener(mut next: Int, limit: Int): shared for Listener with Panic
 }
 
 handler TestNet: shared for Net {
-    fn read_req(conn: TcpStream) {
-        Req { id: conn.id }
-    }
+    fn read_req(conn: TcpStream) { Req { id: conn.id } }
     fn write_resp(conn: TcpStream, code: Int) {
-        if conn.id == 1 {
-            event("serve:1")
-        } else if conn.id == 2 {
-            event("serve:2")
-        } else {
-            event("serve:3")
-        }
+        if conn.id == 1 { event("serve:1") } else if conn.id == 2 { event("serve:2") } else { event("serve:3") }
     }
 }
 
 handler CatchIo: shared for Throw<IoError> {
     raise fn throw(e: IoError) {
-        match e {
-            Disconnected => event("io-err"),
-        }
+        match e { Disconnected => event("io-err") }
     }
 }
 
@@ -91,9 +66,7 @@ fn main() with Panic, al: Alloc, Reactor, Sys, Threads {
                 with Scope(open()) {
                     loop {
                         match ls.accept() {
-                            Some(conn) => fork(|| {
-                                with io = LocalExecutor { with t = CatchIo { serve(conn) } }
-                            }),
+                            Some(conn) => fork(|| { with io = LocalExecutor { with t = CatchIo { serve(conn) } } }),
                             None => break,
                         }
                     }

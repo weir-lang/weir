@@ -3,46 +3,22 @@
 //~ ERROR R-Spawn @19
 //~ UNCHECKED violation data-race
 use std::task::{Pool, Scope, Tasks};
-
-effect Go<A> {
-    once fn go(x: A, w: fn(&A) within edges {S});
-}
-
-fn rd(s: &[u32; 2]) -> u32 {
-    s[0]
-}
-
+effect Go<A> { once fn go(x: A, w: fn(&A) within edges {S}); }
+fn rd(s: &[u32; 2]) -> u32 { s[0] }
 handler H<A: portable + owned>(v: &[u32; 2]): shared for Go<A> with Tasks, Alloc {
     once fn go(x: A, w: fn(&A) within edges {S}) cont k {
         let c = self.v;
-        with Scope(open()) {
-            fork(|| {
-                let _ = rd(c);
-            });
-            w(&x);
-        };
+        with Scope(open()) { fork(|| { let _ = rd(c); }); w(&x); };
         resume k(())
     }
 }
-
-fn wr<r>(h: &Ref<[u32; 2]> in r) {
-    let y = *h;
-    (*y)[0] = 9;
-}
-
+fn wr<r>(h: &Ref<[u32; 2]> in r) { let y = *h; (*y)[0] = 9; }
 fn body() -> u32 with Alloc, Tasks {
     let ar = arena();
     let y: Ref<[u32; 2]> in ar = alloc_ref(ar, [1, 2]);
     with g = H::<Ref<[u32; 2]> in ar>(&*y) { g.go(y, wr) };
     (*y)[1]
 }
-
 fn main() with Alloc, Reactor, Sys, Threads {
-    with Pool(slots(), 2, atomic(false)) {
-        with Scope(open()) {
-            fork(|| {
-                let _ = body();
-            })
-        }
-    }
+    with Pool(slots(), 2, atomic(false)) { with Scope(open()) { fork(|| { let _ = body(); }) } }
 }
