@@ -272,6 +272,8 @@ pub trait Iterator {
 
     /// Items of both iterators pulled in step, as pairs, ending with the shorter. This one is
     /// pulled first, so where `other` is the shorter, one item of this has been pulled and dropped.
+    /// From the back (`rev()`), the pairs are the same ones: the longer's items past the shorter's
+    /// end are pulled and dropped first. Both must then know their length and have a back end.
     ///
     /// ```weir
     /// fn main() -> Int with Panic {
@@ -1446,9 +1448,9 @@ const FIRST_ROOM: usize = 1 << 20;
 /// grows as they come, moving what it holds at each step. Among those that know are the `iter()` of
 /// a slice, a `Buf`, a `Deque`, a `HashMap`, a `HashSet` or a range `a..b` of `Int`, `usize`, `u32`
 /// or `u64`, a map's `keys()` and `values()`, the collections' `into_iter()`, a slice's `chunks`,
-/// `chunks_exact` and `windows`, and what `map`, `copied`, `cloned`, `inspect`, `enumerate`, `zip`, `take`, `skip`, `chain` and `rev`
-/// make of one. An iterator that does not, a range `a..=b` or a `filter`, is refused (`R-Canon`:
-/// `ExactSizeIterator` is not its): use `collect`.
+/// `chunks_exact` and `windows`, and what `map`, `copied`, `cloned`, `inspect`, `enumerate`, `zip`,
+/// `take`, `skip`, `chain` and `rev` make of one. An iterator that does not, a range `a..=b` or a
+/// `filter`, is refused (`R-Canon`: `ExactSizeIterator` is not its): use `collect`.
 ///
 /// At most 1 MiB is reserved ahead of the items, and past that the buffer grows, so a length
 /// an input names allocates no more than its items come to.
@@ -1788,6 +1790,31 @@ impl<A: DoubleEndedIterator, B: DoubleEndedIterator<Item = A::Item>> DoubleEnded
             Some(x) => Some(x),
             None => self.a.next_back(),
         }
+    }
+}
+
+// The pairs are counted from the front, so what the longer source has past the shorter's end is
+// pulled and dropped first; it is none after the first pull.
+impl<A: DoubleEndedIterator<Item = X> + ExactSizeIterator, B: DoubleEndedIterator<Item = Y> + ExactSizeIterator, X, Y> DoubleEndedIterator for Zip<A, B> {
+    type Item = (X, Y);
+
+    fn next_back(&mut self) -> Option<(X, Y)> with A::E, B::E {
+        let (a, b) = (self.a.len(), self.b.len());
+        for _ in b..a {
+            match self.a.next_back() {
+                Some(_) => {},
+                None => { return None },
+            }
+        };
+        for _ in a..b {
+            match self.b.next_back() {
+                Some(_) => {},
+                None => { return None },
+            }
+        };
+        let x = self.a.next_back()?;
+        let y = self.b.next_back()?;
+        Some((x, y))
     }
 }
 
