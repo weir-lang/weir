@@ -2347,6 +2347,7 @@ static void *raw_grow(void *p, size_t n, size_t size);
 #if !defined(WEIR_RT_SCHED)
 typedef struct {
     uint64_t wrote, synced;
+    int never; // opened UNSYNCED: its close owes nothing
 } FdSync;
 static FdSync *fd_syncs = NULL;
 static int64_t nfd_syncs = 0;
@@ -2381,7 +2382,7 @@ static void fd_sync_done(const WeirPending *p, int64_t ok, int64_t val) {
     int64_t op = p->op;
     if (op == WEIR_DEV_OPENAT && (p->x & WEIR_DEV_O_WRITE) && val >= 0) {
         pthread_mutex_lock(&fd_sync_lock);
-        *fd_sync_at(val) = (FdSync){(p->x & WEIR_DEV_O_TRUNC) != 0, 0};
+        *fd_sync_at(val) = (FdSync){(p->x & WEIR_DEV_O_TRUNC) != 0, 0, (p->x & WEIR_DEV_O_UNSYNCED) != 0};
         pthread_mutex_unlock(&fd_sync_lock);
     } else if (op == WEIR_DEV_WRITE_AT || op == WEIR_DEV_SET_SIZE || op == WEIR_DEV_SYNC) {
         int64_t fd = *(const int64_t *)p->a;
@@ -2394,15 +2395,15 @@ static void fd_sync_done(const WeirPending *p, int64_t ok, int64_t val) {
     }
 }
 
-// At a real CLOSE's submission: whether descriptor `fd` holds a write no SYNC covers; its entry
-// is reset.
+// At a real CLOSE's submission: whether descriptor `fd` holds a write no SYNC covers, and was not
+// opened UNSYNCED; its entry is reset.
 static int64_t fd_sync_take(int64_t fd) {
     if (fd < 0) return 0;
     pthread_mutex_lock(&fd_sync_lock);
     int64_t owes = 0;
     if (fd < nfd_syncs) {
-        owes = fd_syncs[fd].wrote != fd_syncs[fd].synced;
-        fd_syncs[fd] = (FdSync){0, 0};
+        owes = !fd_syncs[fd].never && fd_syncs[fd].wrote != fd_syncs[fd].synced;
+        fd_syncs[fd] = (FdSync){0, 0, 0};
     }
     pthread_mutex_unlock(&fd_sync_lock);
     return owes;
@@ -5436,6 +5437,7 @@ typedef struct WeirDesc {
     int64_t node;          // a file's or directory's node of the simulated tree
     int read, write;       // the access a file was opened for
     int append;            // each write through it goes at the file's end
+    int unsynced;          // its close brings nothing to the device (OPENAT's UNSYNCED)
     int64_t lock;          // its lock of its file, WEIR_DEV_LOCK_*
     int dirty;             // a write through it completed since its last sync (decision 4508)
     int failed;            // owes a failed sync's error its next sync reports (errseq's f_wb_err)
@@ -6373,6 +6375,7 @@ static int64_t desc_file(int64_t node, int64_t flags) {
     d->read = (flags & WEIR_DEV_O_READ) != 0;
     d->write = (flags & WEIR_DEV_O_WRITE) != 0;
     d->append = (flags & WEIR_DEV_O_APPEND) != 0;
+    d->unsynced = (flags & WEIR_DEV_O_UNSYNCED) != 0;
     d->failed = fs_nodes[node].failed;
     return fd;
 }
@@ -7226,7 +7229,7 @@ void weir_rt_sim_close(int64_t fd) {
     } else if (kind == DESC_FILE) {
         SimNode *x = &fs_nodes[d->node];
         // A close of a file written through since its last sync syncs it first (decision 4508).
-        if (d->dirty) fs_synced(x);
+        if (d->dirty && !d->unsynced) fs_synced(x);
         x->opens--;
         bytes_free(&d->snap);
         fs_reclaim(d->node);

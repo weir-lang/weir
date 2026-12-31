@@ -13,7 +13,7 @@ use rt::futex::{Futex, Word, lock, unlock};
 use rt::host::{ACCEPT, CLOSE, EAGAIN, EMFILE, ENFILE, ENOMEM, FSTAT, Host, LIST, MKDIRAT, OPENAT};
 use rt::host::{CHILD_PIPE, FIND_PROGRAM, GET_OPTION, KILL, LINKAT, LOCK, RECV_FROM, SEND_TO, SET_OPTION, SET_SIZE, SPAWN};
 use rt::host::{POLL, READLINKAT, READ_AT, RECV, REMOVEAT, RENAMEAT, SEND, SHUTDOWN, SIZE, SOCKNAME};
-use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, WORKERS, WRITE_AT, WRITING};
+use rt::host::{STATAT, SYMLINKAT, SYNC, TRUNCATED, UNSYNCED, WORKERS, WRITE_AT, WRITING};
 use rt::slots::{DevOp, Pending, Ran, Table, mine, own_op, shared};
 use rt::sys::{At, Heap, copy, halt, out_of_memory};
 
@@ -270,6 +270,8 @@ pub fn pass_cancels() with Free, Futex, Host {
 struct Synced: copy {
     wrote: u64,
     synced: u64,
+    // Opened so that its close brings nothing there.
+    never: Bool,
 }
 
 struct Descriptors {
@@ -287,7 +289,7 @@ fn with_synced(fd: i64, f: fn(&mut Synced)) with Alloc, Futex {
     lock(Word::new(at));
     let d: At<Descriptors> = At(at);
     let of = &mut d.get().of;
-    while of.len() <= i { of.push(Synced { wrote: 0, synced: 0 }) };
+    while of.len() <= i { of.push(Synced { wrote: 0, synced: 0, never: false }) };
     if i < of.len() { f(&mut of[i]) };
     unlock(Word::new(at))
 }
@@ -314,7 +316,8 @@ fn note_written(p: &Pending, val: i64) with Alloc, Futex {
     match p.op {
         OPENAT if p.x & WRITING != 0 => {
             let wrote = if p.x & TRUNCATED != 0 { 1u64 } else { 0 };
-            with_synced(val, |s| { *s = Synced { wrote, synced: 0 } })
+            let never = p.x & UNSYNCED != 0;
+            with_synced(val, |s| { *s = Synced { wrote, synced: 0, never } })
         },
         WRITE_AT | SET_SIZE => with_synced(p.fd(), |s| { s.wrote +%= 1 }),
         SYNC => with_synced(p.fd(), |s| if s.synced < p.seen { s.synced = p.seen }),
@@ -327,8 +330,8 @@ fn note_written(p: &Pending, val: i64) with Alloc, Futex {
 fn owes(fd: i64) -> Bool with Alloc, Futex {
     let owes = false;
     with_synced(fd, |s| {
-        owes = s.wrote != s.synced;
-        *s = Synced { wrote: 0, synced: 0 }
+        owes = !s.never && s.wrote != s.synced;
+        *s = Synced { wrote: 0, synced: 0, never: false }
     });
     owes
 }
