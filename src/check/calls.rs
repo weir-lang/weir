@@ -4818,7 +4818,10 @@ impl<'p> Checker<'p> {
                         && self.idx.carries_borrow(&t)
                         && self.idx.holds_param(&t)
                     {
-                        let inner = ctx.contents(flow, holder);
+                        let inner: BTreeSet<usize> = (holder.iter())
+                            .flat_map(|&h| flow.origins(h).iter().copied())
+                            .filter(|o| !brought.contains(o) && !holder.contains(o))
+                            .collect();
                         flow.add_origins(&ctx.locals, r, inner.iter().copied());
                         given.extend(inner);
                     }
