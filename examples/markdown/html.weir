@@ -4,9 +4,10 @@ use blocks::{Block, Document, Html as RawHtml, Kind, parse};
 use inlines::{Inlines, Tag};
 use std::buf::{Buf};
 use std::percent::{AsciiSet, UNRESERVED};
+use std::scan::{bits, blocks};
 use std::string::{append_fmt};
 use std::test::{assert_eq};
-use syntax::{Align, Span, class, unescape};
+use syntax::{Align, Span, unescape};
 
 /// The HTML of `source`, Markdown as CommonMark 0.31.2 defines it with GitHub's tables and
 /// strikethrough. Raw HTML is passed on as it is, and so is any link: the page of a source that is
@@ -37,8 +38,6 @@ struct Frame: copy {
     // Whether the paragraphs of an item are written without their tags.
     tight: Bool = false,
 }
-
-const ESCAPED: [Bool; 256] = class(b"&<>\"");
 
 // What a link's destination keeps: the characters of a URL, and `%`, which may start an escape.
 const URL: AsciiSet = UNRESERVED.add_all(b"!#$%'()*+,/:;=?@");
@@ -282,11 +281,12 @@ fn encode_url(url: &[u8], out: &mut Buf<u8>) with Alloc {
 /// Appends `text` with the four bytes that mean something in HTML written as references.
 fn escape(text: &[u8], out: &mut Buf<u8>) with Alloc, Panic {
     let run = 0;
-    for &c in text, i in 0.. {
-        if ESCAPED[c] {
+    for blk in blocks(text, 0, 0) {
+        for k in bits(blk.eq(b'&') | blk.eq(b'<') | blk.eq(b'>') | blk.eq(b'"')) {
+            let i = blk.at + k;
             out.extend_from_slice(&text[run..i]);
             run = i + 1;
-            out.extend_from_str(match c {
+            out.extend_from_str(match text[i] {
                 b'&' => "&amp;",
                 b'<' => "&lt;",
                 b'>' => "&gt;",

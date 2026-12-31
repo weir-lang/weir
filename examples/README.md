@@ -34,6 +34,7 @@ In order, from the first program to writing your own scheduler:
 | 21 | `core/` | `weir run examples/core/tour.w` | Hand-written Core W counterparts of the programs above: the explicit core language the checker judges. See `core/README.md`. |
 | 22 | `ffi/sqlite/` | `weir explore examples/ffi/sqlite/sqlite.weir` | libsqlite3 as a foreign effect, in a module (`sqlite3.weir`) the program `use`s. `main` is given `Sqlite` by the root: natively the handler that calls C (`weir build -O examples/ffi/sqlite/sqlite.weir --link-lib sqlite3`), under the interpreter its model, which keeps a simulated table behind the same linear `Conn` and `Stmt` handles. A failed insert rolls its transaction back through `Tx`'s abort consumer; the model's SQLITE_BUSY answers give 12 paths. |
 | 23 | `websocket.weir` | `weir run examples/websocket.weir` | Check the two header bytes of a short WebSocket text frame, then bind the four-byte masking key and unmask the payload with a lockstep loop. A subset for reading, not a protocol implementation. |
+| 24 | `markdown/` | `weir build -O examples/markdown/markdown.weir -o markdown && ./markdown README.md` | Markdown to HTML: CommonMark 0.31.2, every example of its specification (`conform.weir` checks them), and GitHub's tables and strikethrough. A tree kept as one buffer of blocks with no recursion, tables of bytes made by `const`, and a time that no input makes grow faster than its length. |
 
 The tutorial (docs/tutorial.md, or the browser playground) teaches the language lesson by lesson;
 these are the longer programs it points to.
