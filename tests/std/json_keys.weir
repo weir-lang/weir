@@ -3,7 +3,7 @@
 // read out of them by every reader (`from_json`, `from_value`), as serde_json's do. A key that is
 // not the JSON text of its number is refused, not read as another one's.
 use std::buf::{Buf};
-use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode, Entries, from_json, to_json, to_json_in};
+use std::codec::{ByteBuf, Decode, DeriveDecode, DeriveEncode, Encode, Entries, JsonKeyError, from_json, to_json, to_json_in};
 use std::json::{from_slice, from_value, to_string, to_value};
 use std::string::{String};
 use std::test::{assert, assert_eq, assert_ok};
@@ -21,18 +21,18 @@ impl Decode for Side = DeriveDecode;
 fn both<K: Encode + Decode + copy + owned>(keys: &[K], text: Str) with Alloc, Panic {
     let e: Entries<K, u8> = Entries { entries: Buf::new() };
     for &k in keys { e.entries.push((k, 7)) };
-    assert_eq(&to_json(&e)[..], text.as_bytes());
+    assert_eq(&to_json(&e).expect("text")[..], text.as_bytes());
     assert_eq(to_string(&e).expect("a key").as_bytes(), text.as_bytes());
     // A buffer with no room to spare: each byte is counted, then written.
     let tight: Buf<u8> = Buf::new();
-    to_json_in(&mut tight, &e);
+    to_json_in(&mut tight, &e).expect("text");
     assert_eq(&tight[..], text.as_bytes());
     let read = from_json::<Entries<K, u8>>(text.as_bytes()).expect("the keys");
-    assert_eq(&to_json(&read)[..], text.as_bytes());
+    assert_eq(&to_json(&read).expect("text")[..], text.as_bytes());
     // A `Json` sorts its members, and no two keys here sort otherwise.
     let v = to_value(&e).expect("a key");
     let read = assert_ok(from_value::<Entries<K, u8>>(&v));
-    assert_eq(&to_json(&read)[..], text.as_bytes())
+    assert_eq(&to_json(&read).expect("text")[..], text.as_bytes())
 }
 
 #[test]
@@ -52,6 +52,42 @@ fn the_others() with Alloc, Panic {
     both(&[u64::MAX], "{\"18446744073709551615\":7}");
     both(&['"', 'é'], "{\"\\\"\":7,\"é\":7}");
     both(&[Left, Right], "{\"Left\":7,\"Right\":7}")
+}
+
+// Whether both writers refuse `x`, the buffer of one that appends left as it was.
+fn unwritten<T: Encode>(x: &T) -> Bool with Alloc, Panic {
+    let out: Buf<u8> = Buf::from_slice(b"as it was");
+    assert_eq(to_json_in(&mut out, x), Err(JsonKeyError {}));
+    assert_eq(&out[..], b"as it was");
+    to_json(x).is_err() && to_string(x).is_err()
+}
+
+enum Named {
+    Payload(u8),
+}
+
+impl Encode for Named = DeriveEncode;
+
+fn one<K: owned + drops {Alloc}>(key: K) -> Entries<K, u8> with Alloc {
+    let e: Entries<K, u8> = Entries { entries: Buf::new() };
+    e.entries.push((key, 1));
+    e
+}
+
+#[test]
+fn a_key_json_cannot_say() with Alloc, Panic {
+    assert(unwritten(&one(())), "a unit");
+    let none: Option<u8> = None;
+    assert(unwritten(&one(none)), "None");
+    assert(unwritten(&one((1u8, 2u8))), "a tuple");
+    assert(unwritten(&one(Buf::from_slice(&[1u8]))), "a sequence");
+    assert(unwritten(&one(ByteBuf { bytes: Buf::from_slice(b"a") })), "bytes");
+    assert(unwritten(&one(one(1u8))), "a map");
+    assert(unwritten(&one(Payload(1))), "a payload");
+    assert(unwritten(&one(0.0 / 0.0)) && unwritten(&one(1.0f32 / 0.0f32)), "no finite number");
+    // Anywhere in the value; and `Some` is what it holds.
+    assert(unwritten(&(1u8, Some(one((1u8, 2u8))))), "deep in it");
+    assert_eq(to_json(&one(Some(1u8))).expect("text"), Buf::from_slice(b"{\"1\":1}"))
 }
 
 fn refused<K: Decode + copy + owned>(key: Str) with Alloc, Panic {

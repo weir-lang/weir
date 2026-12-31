@@ -3424,7 +3424,7 @@ outcome: value 0
 trace: drop, bad
 ```
 
-`std::codec` is this lesson's derive at full size: `DeriveEncode` and `DeriveDecode` describe a value to whatever handles `Encoder` or `Decoder`, and JSON is one such format. `from_json` reads an object's keys in whatever order they come, since the reader seeks each field by name. A missing `Option` field reads as `None`. A failure is a `DecodeError` that says what was expected and where.
+`std::codec` is this lesson's derive at full size: `DeriveEncode` and `DeriveDecode` describe a value to whatever handles `Encoder` or `Decoder`, and JSON is one such format. `from_json` reads an object's keys in whatever order they come, since the reader seeks each field by name. A missing `Option` field reads as `None`. A failure is a `DecodeError` that says what was expected and where. Writing fails only for a map whose key JSON cannot say; `Point` has no map, so `expect` it is.
 
 ```weir
 use std::codec::{Encode, Decode, DeriveEncode, DeriveDecode, to_json, from_json};
@@ -3440,13 +3440,13 @@ impl Encode for Point = DeriveEncode;
 
 impl Decode for Point = DeriveDecode;
 
-fn main() -> Int with Alloc, Stdout {
+fn main() -> Int with Alloc, Panic, Stdout {
     match from_json::<Point>(b"{\"y\": 2, \"x\": 1}") {
-        Ok(p) => println(&to_json(&p)),
+        Ok(p) => println(&to_json(&p).expect("text")),
         Err(e) => println(&e),
     };
     match from_json::<Point>(b"{\"x\": 1,\n \"y\": true}") {
-        Ok(p) => println(&to_json(&p)),
+        Ok(p) => println(&to_json(&p).expect("text")),
         Err(e) => println(&e),
     };
     0
