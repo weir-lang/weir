@@ -1947,12 +1947,13 @@ pub enum Op {
     BinderRename,
     CarryLocal,
     CarryParam,
+    CarryCode,
     SpliceItem,
     SpliceStmt,
 }
 
 impl Op {
-    pub const ALL: [Op; 45] = [
+    pub const ALL: [Op; 46] = [
         Op::StmtDel,
         Op::StmtDup,
         Op::StmtSwap,
@@ -1996,13 +1997,14 @@ impl Op {
         Op::BinderRename,
         Op::CarryLocal,
         Op::CarryParam,
+        Op::CarryCode,
         Op::SpliceItem,
         Op::SpliceStmt,
     ];
 
     /// Whether it edits text (`carry`), a surface program's too.
     pub fn is_carry(self) -> bool {
-        matches!(self, Op::CarryLocal | Op::CarryParam)
+        matches!(self, Op::CarryLocal | Op::CarryParam | Op::CarryCode)
     }
 
     pub fn name(self) -> &'static str {
@@ -2050,6 +2052,7 @@ impl Op {
             Op::BinderRename => "binder-rename",
             Op::CarryLocal => "carry-local",
             Op::CarryParam => "carry-param",
+            Op::CarryCode => "carry-code",
             Op::SpliceItem => "splice-item",
             Op::SpliceStmt => "splice-stmt",
         }
@@ -2095,6 +2098,7 @@ impl Op {
             | Op::ConsumeInsert
             | Op::CarryLocal
             | Op::CarryParam
+            | Op::CarryCode
             | Op::BinderRename => 4,
             Op::StmtSink | Op::StmtSpawn | Op::AliasLet => 5,
             Op::StmtGuard | Op::VarRename | Op::WriteInsert => 6,
@@ -2218,7 +2222,7 @@ pub fn apply(op: Op, p: &mut Program, m: &mut Mut<'_>) -> Option<Applied> {
         Op::BinderRename => {
             with_cx(p, |p, cx| binder_rename(p, cx, m)).map(|h| Some(h.to_string()))
         }
-        Op::CarryLocal | Op::CarryParam => {
+        Op::CarryLocal | Op::CarryParam | Op::CarryCode => {
             let (text, how) = carried(op, &weir::print::program(p), false, &mut m.rng)?;
             *p = weir::Analysis::new("seed.w", &text).into_program().ok()?;
             Some(Some(how))
@@ -2233,6 +2237,7 @@ pub fn apply(op: Op, p: &mut Program, m: &mut Mut<'_>) -> Option<Applied> {
 fn carried(op: Op, text: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)> {
     match op {
         Op::CarryLocal => carry::local(text, surface, rng),
+        Op::CarryCode => carry::code(text, surface, rng),
         _ => carry::param(text, surface, rng),
     }
 }
