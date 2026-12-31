@@ -6,6 +6,7 @@ use std::cmp::{DeriveEq, DeriveHash, Eq, Hash};
 use std::id::{BitSet};
 use std::map::{HashMap};
 use ast::{Mutability};
+use check::terms;
 use check::kind::{parts_of};
 use check::cx::{Cx, LocalId, Self_, Shared};
 use check::feet::{Wrote};
@@ -837,6 +838,11 @@ impl Lending {
                 Field(f) => t = into::field(cx, one_of(cx, t), *f)?,
                 // Some of the elements may be a slice of them.
                 Elements if i + 1 < path.len => t = stored_in(cx, one_of(cx, t))?,
+                Payload(v, k) => {
+                    t = one_of(cx, t);
+                    while let Ty::Borrow(_, u) | Ty::Boxed(_, u) = cx.ty(t) { t = u };
+                    t = terms::payload_at(cx, t, *v, *k)?
+                },
                 _ => return None,
             }
         };
@@ -1376,6 +1382,21 @@ impl Lending {
             if !base.contains(d) && self.is_storage(d) {
                 out.insert(d);
             }
+        };
+        out
+    }
+
+    // The exclusive loans of elements that are held in what those among `of` lend, at any depth.
+    pub fn parts_past(&mut self, cx: &mut Cx, of: &BitSet<Dep>) -> BitSet<Dep> with Alloc, Panic {
+        let out: BitSet<Dep> = BitSet::new();
+        let base: BitSet<Dep> = BitSet::new();
+        for d in &self.parts_among(of, true) {
+            if let Some(l) = self.loan(d) {
+                base.union_with(&l.at.base);
+            }
+        };
+        if !base.is_empty() {
+            let _ = self.behind_whole(cx, &base, &mut out);
         };
         out
     }
@@ -2210,7 +2231,13 @@ impl Lending {
                 around.union_with(&l.at.base);
             }
         };
-        let written = self.behind(cx, &s.base);
+        // Of elements that an `&mut` there leads to, its loan alone says where they lie, though another there was
+        // taken through it.
+        let parts: BitSet<Dep> = BitSet::new();
+        let written = self.behind_whole(cx, &s.base, &mut parts);
+        parts.difference_with(&reached);
+        parts.difference_with(&frozen);
+        direct.union_with(&parts);
         written.difference_with(&around);
         written.difference_with(&frozen);
         self.strikes(cx, &direct, &written, &keep, &BitSet::new(), e)
