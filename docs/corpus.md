@@ -11009,7 +11009,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **A-device-operand-literals** ✅ R-IntLit clause 2: an unsuffixed literal for a device op's `usize` operand has that type, as for every other built-in's parameter
 
-**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: an IPv6 address record, a listen that shares its port, a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
+**A-device-unbuilt-ops** ✅ An op no device does yet answers `ENOSYS` (38), and so does a form of one that is built: a new way to open, make, or rename a file. An operand outside its domain is `EINVAL` (22) all the same: an address record of no family or cut short, unknown flags, a mode past `0o777`
 
 **A-disk-close-clean-descriptor** ✅ R-Device clause 13 × decision 4508 on the root's `Loopback` tree (§4 *Device disk*): a close syncs only a descriptor written through since its last successful sync, so closing a clean descriptor of a file leaves another descriptor's writes to it unsynced, as natively, where no `fdatasync` runs; one path
 
@@ -11070,6 +11070,10 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 **A-fs-tree-sim** ✅ R-Path on the simulated tree: a directory made, a file created, written, sized, closed with its error observed, listed in byte order, renamed into the directory, read back there, removed; each errno edge answers as Linux does
 
 **R-held-task-callee-throw-outside** ❌ R-Held: a task calls a function that throws through the handler outside it
+
+**A-io-ipv6** ✅ An address record of family 6 (24 bytes: its port, its 16 octets, its scope) goes wherever one does: a listener on `::1` is reached there and at `::`, each end's `op_sockname` is a record of 24 bytes, one it does not fit in `ERANGE` (34). The families are apart: a connect to the port at `127.0.0.1` is refused (111), and `::` and `0.0.0.0` listen on one port side by side. A record cut short is `EINVAL` (22)
+
+**A-io-share-port** ✅ `op_listen` with `SHARE_PORT` (1) takes an address that others hold with it, and connections spread over them: of 16 each listener accepts some and together all. One listener that does not share, first or second, keeps the address to itself (`EADDRINUSE`, 98)
 
 **A-io-until-run** ✅ A wait's `until` (R-Device clause 10) under `sys_run`: with nothing to complete it an `op_recv`, `op_accept` or `op_poll` answers `ETIMEDOUT` (110) once the clock is at the deadline, not before, and one whose deadline is past does at once; an op that can complete does whatever its deadline, one past included, and what a timed-out wait left waits for the next: no byte and no connection is lost. `sys_try` never waits, so it answers `None` whatever the deadline
 

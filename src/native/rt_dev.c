@@ -94,6 +94,13 @@ enum { RD_IN = POLLIN, RD_OUT = POLLOUT, RD_ERR = POLLERR, RD_HUP = POLLHUP, RD_
  * io_uring op needs no entry. */
 enum { K_STEP = 1, K_TIMER, K_UCONNECT, K_UTIMEOUT, K_UOP };
 
+/* A socket address as the kernel takes and gives it. */
+typedef union {
+  struct sockaddr any;
+  struct sockaddr_in v4;
+  struct sockaddr_in6 v6;
+} SysAddr;
+
 typedef struct Entry Entry;
 struct Entry {
   uint64_t key;
@@ -108,7 +115,8 @@ struct Entry {
   Entry *hnext;         /* key bucket chain */
   Entry *wnext, *wprev; /* the fd's wait list */
   Entry *fnext;         /* free list */
-  struct sockaddr_in sa;
+  SysAddr sa;           /* CONNECT: where to, which the kernel still reads */
+  socklen_t salen;
   struct timespec ts;
   /* On the worker's deadline heap (`timed`): */
   int64_t due;          /* CLOCK_MONOTONIC deadline, ns */
@@ -687,12 +695,54 @@ static void retire(Worker *w, Entry *e) {
 /* ---- the operations, one non-blocking attempt each ---- */
 
 /* A TCP socket, non-blocking and close-on-exec; -1 and errno on failure. */
-static int dev_socket(void) {
+static int dev_socket(int family) {
 #if defined(__linux__)
-  return socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  int s = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 #else
-  return fd_own(socket(AF_INET, SOCK_STREAM, 0));
+  int s = fd_own(socket(family, SOCK_STREAM, 0));
 #endif
+  int one = 1;
+  if (s >= 0 && family == AF_INET6 && setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one) < 0) {
+    int err = errno;
+    close(s);
+    errno = err;
+    return -1;
+  }
+  return s;
+}
+
+/* `a` as the kernel takes it, into `*to`, and its length. */
+static socklen_t addr_to_sys(const WeirDevAddr *a, SysAddr *to) {
+  memset(to, 0, sizeof *to);
+  if (a->family == WEIR_DEV_ADDR_IPV6) {
+    to->v6.sin6_family = AF_INET6;
+    to->v6.sin6_port = htons(a->port);
+    to->v6.sin6_scope_id = a->scope;
+    memcpy(&to->v6.sin6_addr, a->ip, 16);
+    return sizeof to->v6;
+  }
+  to->v4.sin_family = AF_INET;
+  to->v4.sin_port = htons(a->port);
+  memcpy(&to->v4.sin_addr, a->ip, 4);
+  return sizeof to->v4;
+}
+
+/* The kernel's `from`, into `*a`: 0, or EAFNOSUPPORT for another family's. */
+static int addr_of_sys(const SysAddr *from, WeirDevAddr *a) {
+  *a = (WeirDevAddr){0};
+  if (from->any.sa_family == AF_INET) {
+    a->family = WEIR_DEV_ADDR_IPV4;
+    a->port = ntohs(from->v4.sin_port);
+    memcpy(a->ip, &from->v4.sin_addr, 4);
+  } else if (from->any.sa_family == AF_INET6) {
+    a->family = WEIR_DEV_ADDR_IPV6;
+    a->port = ntohs(from->v6.sin6_port);
+    a->scope = from->v6.sin6_scope_id;
+    memcpy(a->ip, &from->v6.sin6_addr, 16);
+  } else {
+    return EAFNOSUPPORT;
+  }
+  return 0;
 }
 
 /* accept(2) on listener `fd`, the connection non-blocking and close-on-exec; -1 and errno. */
@@ -705,35 +755,30 @@ static int dev_accept(int fd) {
 }
 
 static int conn_socket(Entry *e) {
-  int fd = dev_socket();
+  WeirDevAddr to;
+  weir_dev_addr_read(e->op.buf, e->op.len, &to); /* `weir_dev_operand_err` admitted it */
+#if defined(__APPLE__)
+  /* Linux connects a destination of 0.0.0.0 or :: to loopback (systems.md §11.5); BSD to the
+   * primary interface's address, where a loopback listener is not. */
+  if (weir_dev_addr_any(&to)) to = weir_dev_addr_loopback(to.family, to.port);
+#endif
+  e->salen = addr_to_sys(&to, &e->sa);
+  int fd = dev_socket(e->sa.any.sa_family);
   if (fd < 0) return errno;
   e->fd = fd;
-  int64_t to = 0;
-  weir_dev_addr_read(e->op.buf, e->op.len, &to); /* `weir_dev_operand_err` admitted it */
-  uint32_t ip = weir_dev_addr_ip(to);
-#if defined(__APPLE__)
-  /* Linux connects a destination of 0.0.0.0 to loopback (systems.md §11.5); BSD to the primary
-   * interface's address, where a loopback listener is not. */
-  if (ip == INADDR_ANY) ip = INADDR_LOOPBACK;
-#endif
-  memset(&e->sa, 0, sizeof e->sa);
-  e->sa.sin_family = AF_INET;
-  e->sa.sin_port = htons(weir_dev_addr_port(to));
-  e->sa.sin_addr.s_addr = htonl(ip);
   return 0;
 }
 
-static int listen_on(int64_t addr, int backlog) {
-  int s = dev_socket();
+/* A listener on `addr`, whose port others share where `share`; -1 and errno. */
+static int listen_on(const WeirDevAddr *addr, int backlog, int share) {
+  SysAddr a;
+  socklen_t n = addr_to_sys(addr, &a);
+  int s = dev_socket(a.any.sa_family);
   if (s < 0) return -1;
   int one = 1;
-  struct sockaddr_in a;
-  memset(&a, 0, sizeof a);
-  a.sin_family = AF_INET;
-  a.sin_port = htons(weir_dev_addr_port(addr));
-  a.sin_addr.s_addr = htonl(weir_dev_addr_ip(addr));
   if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
-      bind(s, (struct sockaddr *)&a, sizeof a) < 0 || listen(s, backlog) < 0) {
+      (share && setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) < 0) ||
+      bind(s, &a.any, n) < 0 || listen(s, backlog) < 0) {
     int err = errno;
     close(s);
     errno = err;
@@ -743,21 +788,17 @@ static int listen_on(int64_t addr, int backlog) {
 }
 
 /* SOCKNAME: the address of `fd`'s own end (`peer` 0) or its peer's (1) as the address record
- * (systems.md §27.2, `WEIR_DEV_ADDR_FIELDS`) in `b`; ERANGE when its `cap` bytes are short, once
- * the call succeeded (the interpreter's order). */
-static int sock_name(int fd, int64_t peer, uint8_t *b, uint64_t cap) {
-  struct sockaddr_in a;
-  socklen_t n = sizeof a;
-  if ((peer ? getpeername(fd, (struct sockaddr *)&a, &n) : getsockname(fd, (struct sockaddr *)&a, &n)) < 0)
-    return errno;
-  if (a.sin_family != AF_INET) return EAFNOSUPPORT;
-  if (cap < WEIR_DEV_ADDR_LEN) return ERANGE;
-  uint32_t ip = ntohl(a.sin_addr.s_addr);
-  memset(b, 0, WEIR_DEV_ADDR_LEN);
-  weir_dev_put_le(b, WEIR_DEV_ADDR_FAMILY, WEIR_DEV_ADDR_FAMILY_W, WEIR_DEV_ADDR_IPV4);
-  weir_dev_put_le(b, WEIR_DEV_ADDR_PORT, WEIR_DEV_ADDR_PORT_W, ntohs(a.sin_port));
-  for (int i = 0; i < WEIR_DEV_ADDR_IP_W; i++) b[WEIR_DEV_ADDR_IP + i] = (uint8_t)(ip >> (24 - 8 * i));
-  return 0;
+ * (systems.md §27.2, `WEIR_DEV_ADDR_FIELDS`) in `b`, its length into `*val`; ERANGE when its `cap`
+ * bytes are short, once the call succeeded (the interpreter's order). */
+static int sock_name(int fd, int64_t peer, void *b, uint64_t cap, int64_t *val) {
+  SysAddr s;
+  socklen_t n = sizeof s;
+  if ((peer ? getpeername(fd, &s.any, &n) : getsockname(fd, &s.any, &n)) < 0) return errno;
+  WeirDevAddr a;
+  int err = addr_of_sys(&s, &a);
+  if (err) return err;
+  *val = (int64_t)weir_dev_addr_len(&a);
+  return weir_dev_addr_write(b, cap, &a);
 }
 
 /* CLOSE, LISTEN, SHUTDOWN, SOCKNAME: never block (a CLOSE that must bring a file's data to the
@@ -775,9 +816,9 @@ static int sync_step(Entry *e, int64_t *val) {
   case WEIR_DEV_LISTEN: {
     /* `weir_dev_operand_err` admitted the address and a backlog of at least 1; the kernel caps a
      * backlog at somaxconn, so one past INT_MAX is the same request. */
-    int64_t at = 0;
+    WeirDevAddr at;
     weir_dev_addr_read(op->buf, op->len, &at);
-    r = listen_on(at, op->x > INT_MAX ? INT_MAX : (int)op->x);
+    r = listen_on(&at, op->x > INT_MAX ? INT_MAX : (int)op->x, op->y & WEIR_DEV_SHARE_PORT);
     break;
   }
   case WEIR_DEV_SHUTDOWN:
@@ -785,8 +826,8 @@ static int sync_step(Entry *e, int64_t *val) {
     r = shutdown((int)op->fd, (int)op->x);
     break;
   case WEIR_DEV_SOCKNAME: {
-    int err = sock_name((int)op->fd, op->x, (uint8_t *)op->buf, op->len);
-    *val = err ? err : WEIR_DEV_ADDR_LEN;
+    int err = sock_name((int)op->fd, op->x, op->buf, op->len, val);
+    if (err) *val = err;
     return err ? -1 : 1;
   }
   default:
@@ -2570,7 +2611,7 @@ static int connect_step(Entry *e, int64_t *val) {
       return -1;
     }
     e->started = 1;
-    if (connect(e->fd, (struct sockaddr *)&e->sa, sizeof e->sa) == 0) {
+    if (connect(e->fd, &e->sa.any, e->salen) == 0) {
       *val = e->fd;
       return 1;
     }
@@ -2590,9 +2631,9 @@ static int connect_step(Entry *e, int64_t *val) {
     weir_dev_close(e->fd);
     return -1;
   }
-  struct sockaddr_in peer;
+  SysAddr peer;
   socklen_t pl = sizeof peer;
-  if (getpeername(e->fd, (struct sockaddr *)&peer, &pl) < 0) {
+  if (getpeername(e->fd, &peer.any, &pl) < 0) {
     if (errno == ENOTCONN) {
       e->wait = RD_OUT;
       return 0;
@@ -3288,7 +3329,7 @@ static void uring_connect(Worker *w, uint64_t key, const WeirDevOp *op) {
   s->opcode = IORING_OP_CONNECT;
   s->fd = e->fd;
   s->addr = (uint64_t)(uintptr_t)&e->sa;
-  s->off = sizeof e->sa;
+  s->off = e->salen;
   s->user_data = key;
   uring_commit_until(w, e, s, weir_dev_until(op->op, op->x, op->y));
 }

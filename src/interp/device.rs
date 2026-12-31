@@ -3,7 +3,7 @@
 
 use super::desc::{
     Ask, Conn, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, EINVAL, ENOSYS, ENOTCONN, ENOTSOCK, EPIPE,
-    ETIMEDOUT, LOOPBACK, Listener, Shut, Side, SockAddr, poll_mask_ok, polled,
+    ETIMEDOUT, Listener, Shut, Side, SockAddr, poll_mask_ok, polled,
 };
 use super::explain::How;
 use super::files::ERANGE;
@@ -340,7 +340,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 }
             }
             (DeviceOp::Connect, _) => {
-                (to.and_then(|to| self.listener_serving(to))).map_or(-1, |(l, _)| at(l))
+                (to.and_then(|to| self.listener_serving(to.reached()))).map_or(-1, |(l, _)| at(l))
             }
             _ => -1,
         })
@@ -752,7 +752,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 return Ok(Value::Unit);
             }
             DeviceOp::Listen => {
-                let mut addr = match SockAddr::of(&self.path_arg(&args[0])?) {
+                let addr = match SockAddr::of(&self.path_arg(&args[0])?) {
                     Ok(a) => a,
                     Err(e) => return Ok(self.result_val(result_targs(op), Err(Value::Int(e)))),
                 };
@@ -764,31 +764,32 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let picked = match addr.port {
                     0 => self.free_port(),
                     p => Some(p),
-                };
+                }
+                .map(|port| addr.at(port));
                 // A listening socket, or a connect's own end, which binds without
                 // `SO_REUSEADDR`, holds its address; an accepted end does not (Linux's bind).
+                let shares = flags == 1;
                 let taken = |addr: SockAddr| {
                     (self.fds.iter()).any(|d| match d {
-                        Desc::Listener(l) => l.overlaps(addr),
+                        Desc::Listener(l) => l.overlaps(addr, shares),
                         Desc::Conn(cn) => cn.holds(addr),
                         Desc::File(_) | Desc::Dir { .. } | Desc::HostDir(_) | Desc::Closed => false,
                     })
                 };
                 match picked {
                     _ if backlog < 1 || !(0..=1).contains(&flags) => Err(EINVAL),
-                    _ if flags != 0 => Err(ENOSYS),
                     None => Err(EADDRINUSE),
-                    Some(port) if taken(SockAddr { port, ..addr }) => Err(EADDRINUSE),
-                    Some(port) => {
-                        addr.port = port;
-                        let l = Listener::new(addr, backlog, label.unwrap_or(-1));
+                    Some(addr) if taken(addr) => Err(EADDRINUSE),
+                    Some(addr) => {
+                        let l = Listener::new(addr, shares, backlog, label.unwrap_or(-1));
                         Ok(Value::Fd(self.fds.push(Desc::Listener(l))))
                     }
                 }
             }
             DeviceOp::Connect => {
+                // The host's own address answers a destination of `0.0.0.0` or `::`.
                 let to = match SockAddr::of(&self.path_arg(&args[0])?) {
-                    Ok(a) => a,
+                    Ok(a) => a.reached(),
                     Err(e) => return Ok(self.result_val(result_targs(op), Err(Value::Int(e)))),
                 };
                 match (self.listener_serving(to), self.free_port()) {
@@ -802,26 +803,16 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         };
                         lst.queue(c + 1);
                         let server = lst.label;
-                        // The host's own address answers a destination of `0.0.0.0`.
-                        let there = SockAddr {
-                            ip: if to.ip == 0 { LOOPBACK } else { to.ip },
-                            port: to.port,
-                        };
-                        let here = SockAddr { ip: LOOPBACK, port };
+                        let here = to.own(port);
                         self.fds.push(Desc::Conn(Conn::new(
                             c + 1,
                             label.unwrap_or(-1),
                             here,
-                            there,
+                            to,
                             Side::Connected,
                         )));
-                        self.fds.push(Desc::Conn(Conn::new(
-                            c,
-                            server,
-                            there,
-                            here,
-                            Side::Accepted,
-                        )));
+                        self.fds
+                            .push(Desc::Conn(Conn::new(c, server, to, here, Side::Accepted)));
                         Ok(Value::Fd(c))
                     }
                 }
@@ -1039,7 +1030,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// `op_sockname(s, peer, b)` (systems.md §27.2): the socket's own address (`peer` 0) or its
-    /// peer's (1) as an 8-byte address record (`AddrField`); `EINVAL` for another `peer`,
+    /// peer's (1) as an address record (`AddrField`); `EINVAL` for another `peer`,
     /// `ENOTCONN` for a listener's peer or a connection's once it is over, `ENOTSOCK` on any
     /// other descriptor, `ERANGE` when `b` is shorter.
     fn sockname(
@@ -1066,19 +1057,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::Closed => return ill("an address of a closed descriptor"),
         };
         let to = self.span_mut_arg(b)?;
-        if to.2 < AddrField::LEN {
+        let (rec, len) = addr.record();
+        if to.2 < len {
             return Ok(Err(ERANGE));
         }
-        let mut rec = [0u8; AddrField::LEN];
-        let mut put = |f: AddrField, v: &[u8]| {
-            let (at, w) = f.span();
-            rec[at..at + w].copy_from_slice(v);
-        };
-        put(AddrField::Family, &[AddrField::IPV4]);
-        put(AddrField::Port, &addr.port.to_le_bytes());
-        put(AddrField::Ip, &addr.ip.to_be_bytes());
-        self.device_write(to, &rec)?;
-        Ok(Ok(bytes::usize_val(AddrField::LEN)))
+        self.device_write(to, &rec[..len])?;
+        Ok(Ok(bytes::usize_val(len)))
     }
 
     /// `op_read_at`: up to the buffer's length of the file's bytes from `off`; short at and past

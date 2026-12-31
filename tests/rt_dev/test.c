@@ -88,18 +88,20 @@ static WeirDevOp op_of(int64_t code) {
   return o;
 }
 
-/* Gives `o` the address `a` (`weir_dev_addr`) as its record, which stays for the whole test. */
-static void at_addr(WeirDevOp *o, int64_t a) {
-  static uint8_t recs[64][WEIR_DEV_ADDR_LEN];
+/* The IPv4 address `ip` (127.0.0.1 is 0x7f000001) at `port`. */
+static WeirDevAddr v4(uint32_t ip, uint16_t port) {
+  WeirDevAddr a = {.port = port, .family = WEIR_DEV_ADDR_IPV4};
+  for (int i = 0; i < 4; i++) a.ip[i] = (uint8_t)(ip >> (24 - 8 * i));
+  return a;
+}
+
+/* Gives `o` the address `a` as its record, which stays for the whole test. */
+static void at_addr(WeirDevOp *o, WeirDevAddr a) {
+  static uint8_t recs[64][WEIR_DEV_ADDR_LEN_V6];
   static int next;
-  uint8_t *b = recs[next++ % 64];
-  uint32_t ip = weir_dev_addr_ip(a);
-  b[0] = WEIR_DEV_ADDR_IPV4;
-  b[1] = 0;
-  weir_dev_put_le(b, WEIR_DEV_ADDR_PORT, 2, weir_dev_addr_port(a));
-  for (int i = 0; i < 4; i++) b[WEIR_DEV_ADDR_IP + i] = (uint8_t)(ip >> (24 - 8 * i));
-  o->buf = b;
-  o->len = WEIR_DEV_ADDR_LEN;
+  o->buf = recs[next++ % 64];
+  o->len = weir_dev_addr_len(&a);
+  weir_dev_addr_write(o->buf, o->len, &a);
 }
 
 /* Closes an op's fd as a program does, through the device: a close that bypasses it leaves a
@@ -912,7 +914,7 @@ static int64_t must(const WeirDevOp *o, const char *what) {
 static int64_t listener(int64_t backlog, WeirDevOp *con) {
   static uint8_t rec[WEIR_DEV_ADDR_LEN];
   WeirDevOp l = op_of(WEIR_DEV_LISTEN);
-  at_addr(&l, weir_dev_addr(INADDR_LOOPBACK, 0));
+  at_addr(&l, v4(INADDR_LOOPBACK, 0));
   l.x = backlog;
   int64_t fd = must(&l, "listen");
   WeirDevOp name = op_of(WEIR_DEV_SOCKNAME);
@@ -920,7 +922,7 @@ static int64_t listener(int64_t backlog, WeirDevOp *con) {
   name.buf = rec;
   name.len = sizeof rec;
   must(&name, "sockname");
-  int64_t at = 0;
+  WeirDevAddr at;
   weir_dev_addr_read(rec, sizeof rec, &at);
   *con = op_of(WEIR_DEV_CONNECT);
   at_addr(con, at);
@@ -1220,7 +1222,7 @@ int main(void) {
 #else
   int port = 0;
 #endif
-  int64_t lo = weir_dev_addr(INADDR_LOOPBACK, (uint16_t)port);
+  WeirDevAddr lo = v4(INADDR_LOOPBACK, (uint16_t)port);
   WeirDevOp l = op_of(WEIR_DEV_LISTEN);
   at_addr(&l, lo);
   l.x = 8;
@@ -1229,7 +1231,7 @@ int main(void) {
   CHECK(c.ok == 1, "listen: errno %ld", (long)c.val);
   int64_t lfd = c.val;
 #ifdef __APPLE__
-  lo = weir_dev_addr(INADDR_LOOPBACK, bound_port((int)lfd));
+  lo = v4(INADDR_LOOPBACK, bound_port((int)lfd));
 #endif
 
   WeirDevOp acc = op_of(WEIR_DEV_ACCEPT);
@@ -1645,9 +1647,9 @@ int main(void) {
 #ifdef __APPLE__
   /* XNU silently drops SYNs to bound but unconnected sockets. The connected client's local
    * port is reserved, but a SYN from a fresh peer matches no connection and gets a reset. */
-  at_addr(&far, weir_dev_addr(INADDR_LOOPBACK, bound_port((int)cfd)));
+  at_addr(&far, v4(INADDR_LOOPBACK, bound_port((int)cfd)));
 #else
-  at_addr(&far, weir_dev_addr(INADDR_LOOPBACK + 1, (uint16_t)port));
+  at_addr(&far, v4(INADDR_LOOPBACK + 1, (uint16_t)port));
 #endif
   submit(1, 90, &far);
   c = wait_key(1, 90);
@@ -1663,9 +1665,9 @@ int main(void) {
   CHECK(c.ok == 1, "close the loopback listener: errno %ld", (long)c.val);
   WeirDevOp la = op_of(WEIR_DEV_LISTEN);
 #ifdef __APPLE__
-  at_addr(&la, weir_dev_addr(INADDR_ANY, 0));
+  at_addr(&la, v4(INADDR_ANY, 0));
 #else
-  at_addr(&la, weir_dev_addr(INADDR_ANY, (uint16_t)port));
+  at_addr(&la, v4(INADDR_ANY, (uint16_t)port));
 #endif
   la.x = 8;
   submit(0, 92, &la);
@@ -1674,8 +1676,8 @@ int main(void) {
   int64_t afd = c.val;
 #ifdef __APPLE__
   /* BSD permits more specific binds with SO_REUSEADDR, but not two identical listeners. */
-  at_addr(&l, weir_dev_addr(INADDR_ANY, bound_port((int)afd)));
-  at_addr(&con, weir_dev_addr(INADDR_LOOPBACK, bound_port((int)afd)));
+  at_addr(&l, v4(INADDR_ANY, bound_port((int)afd)));
+  at_addr(&con, v4(INADDR_LOOPBACK, bound_port((int)afd)));
 #endif
   submit(0, 93, &l);
   c = wait_key(0, 93);

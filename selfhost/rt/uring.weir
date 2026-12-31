@@ -6,8 +6,8 @@
 // kernel reads no more once it has taken the op (IORING_FEAT_SUBMIT_STABLE). So nothing of a worker
 // has to stay where it is for the kernel's sake but the word its bell is read into, `rung`.
 use rt::keyed::{Keyed};
-use rt::net::{ERR, FileOps, HUP, NOSIGNAL, OURS, Sockets, answered, at_once, last, timespec};
-use rt::op::{Answer, EAGAIN, EBUSY, ECANCELED, EINTR, EINVAL, ENOSYS, ETIME, Flight, Landed, Lent};
+use rt::net::{ERR, FileOps, HUP, NOSIGNAL, OURS, STREAM, Sockets, answered, at_once, last, made, timespec};
+use rt::op::{Address, Answer, EAGAIN, EBUSY, ECANCELED, EINTR, EINVAL, ENOSYS, ETIME, Flight, Landed, Lent};
 use rt::op::{Request};
 use rt::paths::{syscall};
 use rt::sys::{At, Heap, halt, out_of_memory};
@@ -203,7 +203,7 @@ pub struct Ring {
     maps: [Map; 3],
     ops: At<Sqe>,
     // What each op points to that is not the program's.
-    asides: At<[u64; 2]>,
+    asides: At<[u64; 4]>,
     op_head: At<Atomic<u32>>,
     op_tail: At<Atomic<u32>>,
     op_flags: At<Atomic<u32>>,
@@ -245,7 +245,7 @@ pub fn open(bell: i32, rung: usize) -> Result<Ring, i32> with Alloc, Heap, Socke
     };
     let [ops, results, sqes] = maps;
     if results.n == 0 { results = ops };
-    let asides = malloc(usize::from(p[OPS]) *% 16);
+    let asides = malloc(usize::from(p[OPS]) *% 32);
     if asides == 0 { out_of_memory() };
     let numbers: At<u32> = At(ops.at +% usize::from(p[OP_NUMBERS]));
     for i in 0..p[OPS] { *numbers.nth(usize::from(i)).get() = i };
@@ -332,7 +332,7 @@ impl Ring {
     }
 
     // The same with `aside` as what it points to.
-    fn push_aside(&mut self, sqe: Sqe, aside: [u64; 2], landed: &mut Landed) with
+    fn push_aside(&mut self, sqe: Sqe, aside: [u64; 4], landed: &mut Landed) with
         Alloc,
         FileOps,
         Sockets,
@@ -478,13 +478,14 @@ impl Ring {
                 return self.push_aside(Sqe { code: TIMEOUT, len: 1, key }, words(ns), landed)
             },
             Connect(to) => {
-                let s = socket();
+                let to = Address::of(to);
+                let s = made(to.family(), STREAM);
                 if s < 0 { return landed.end(f, Answer::of(s)) };
                 let fd: i32 = s.wrap();
                 let (key, _) = f.lend();
                 self.held.insert(key, Held { request: Connecting(fd), timed });
-                let sqe = Sqe { code: CONNECT, chain, fd, off: 16, key };
-                self.push_aside(sqe, to.sockaddr(), landed);
+                let sqe = Sqe { code: CONNECT, chain, fd, off: u64::from(to.len()), key };
+                self.push_aside(sqe, to.0, landed);
                 if timed { self.end_at(until, landed) };
                 return
             },
@@ -548,7 +549,7 @@ fn busy(r: i64) -> Bool {
     r == 0 -% i64::from(EBUSY) || r == 0 -% i64::from(EAGAIN)
 }
 
-fn words(ns: i64) -> [u64; 2] {
+fn words(ns: i64) -> [u64; 4] {
     let [s, ns] = timespec(ns);
-    [s.wrap(), ns.wrap()]
+    [s.wrap(), ns.wrap(), 0, 0]
 }

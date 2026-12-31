@@ -5348,7 +5348,8 @@ typedef struct WeirBytes {
 
 typedef struct WeirDesc {
     int64_t kind;
-    int64_t addr, backlog; // a listener's `weir_dev_addr`, and the most server halves it queues
+    WeirDevAddr addr;      // a listener's or connection's own address
+    int64_t backlog;       // the most server halves a listener queues
     int64_t *pend;         // a listener's queued server halves, oldest first
     int64_t npend, pendcap;
     int64_t peer;          // a connection's other half
@@ -5362,6 +5363,8 @@ typedef struct WeirDesc {
     int err;
     int dialed;            // a connection's end CONNECT made: it holds its port against a LISTEN
     int stopped;           // a listener a read shutdown stopped: it takes no connection
+    int shares;            // a listener made with WEIR_DEV_SHARE_PORT
+    int64_t reached;       // how many connections reached a listener
     WeirBytes data;        // a connection's inbox
     int64_t node;          // a file's or directory's node of the simulated tree
     int read, write;       // the access a file was opened for
@@ -5538,39 +5541,67 @@ static void dev_submit_unattached(WeirSlotsRt *rt, int64_t i, const WeirPending 
 #endif
 
 #if !defined(WEIR_RT_SIM)
-// The simulated host has no address but loopback's, 127.0.0.0/8; 0.0.0.0 is every address of
-// it to a listener and the host itself to a connect, as on Linux (the interpreter's `Listener`).
-#define SIM_LOOPBACK UINT32_C(0x7f000001)
+// The simulated host has no address but loopback's, 127.0.0.0/8 and ::1; 0.0.0.0 is every IPv4
+// address of it to a listener and the host itself to a connect, and :: the same of IPv6, as on Linux
+// (the interpreter's `SockAddr`).
+static int addr_loopback(const WeirDevAddr *a) {
+    WeirDevAddr l = weir_dev_addr_loopback(a->family, a->port);
+    return a->family == WEIR_DEV_ADDR_IPV4 ? a->ip[0] == 127 : memcmp(a->ip, l.ip, sizeof l.ip) == 0;
+}
 
-// The open listener a connect to `addr` reaches, as its fd: on its port, bound to its IP, or to
-// 0.0.0.0 when the IP is loopback, and not stopped by a read shutdown. 0 when none; never two
-// (`listener_beside`).
-static int64_t listener_serving(int64_t addr) {
-    uint32_t ip = weir_dev_addr_ip(addr);
-    if (ip == 0) ip = SIM_LOOPBACK;
+// Whether the two are one address, their ports aside.
+static int addr_same(const WeirDevAddr *a, const WeirDevAddr *b) {
+    return a->family == b->family && a->scope == b->scope && memcmp(a->ip, b->ip, sizeof a->ip) == 0;
+}
+
+// Where what is sent to `to` arrives: the host itself for 0.0.0.0 or ::.
+static WeirDevAddr addr_reached(WeirDevAddr to) {
+    return weir_dev_addr_any(&to) ? weir_dev_addr_loopback(to.family, to.port) : to;
+}
+
+// Whether two sockets bound to `a` and `b` would share an address: one port of one family, on the
+// same IP or with either on every one.
+static int addr_overlaps(const WeirDevAddr *a, const WeirDevAddr *b) {
+    return a->port == b->port && a->family == b->family &&
+           (addr_same(a, b) || weir_dev_addr_any(a) || weir_dev_addr_any(b));
+}
+
+// How well socket `d`, bound, serves what is sent to `to`: 2 on that address, 1 on every address of
+// the host, which `to` is one of, 0 not.
+static int addr_serves(const WeirDesc *d, const WeirDevAddr *to) {
+    if (d->addr.port != to->port || d->addr.family != to->family) return 0;
+    if (addr_same(&d->addr, to)) return 2;
+    return weir_dev_addr_any(&d->addr) && addr_loopback(to);
+}
+
+// The open listener a connect to `to` (`addr_reached`) reaches, as its fd, 0 when none. Of those that
+// serve it best and no read shutdown stopped, more than one where they share the port
+// (WEIR_DEV_SHARE_PORT), it is the one the fewest reached, the oldest of equals; the kernel spreads
+// connections over them by a hash.
+static int64_t listener_serving(const WeirDevAddr *to) {
+    int64_t at = -1;
+    int best = 0;
     for (int64_t i = 0; i < ndescs; i++) {
         if (descs[i].kind != DESC_LISTENER || descs[i].stopped) continue;
-        if (weir_dev_addr_port(descs[i].addr) != weir_dev_addr_port(addr)) continue;
-        uint32_t at = weir_dev_addr_ip(descs[i].addr);
-        if (at == ip || (at == 0 && ip >> 24 == 127)) return 3 + i;
+        int s = addr_serves(&descs[i], to);
+        if (s > best || (s && s == best && descs[i].reached < descs[at].reached)) {
+            at = i;
+            best = s;
+        }
     }
-    return 0;
+    return at < 0 ? 0 : 3 + at;
 }
 
 // Whether a socket holds an address a listen on `addr` would share (EADDRINUSE): a listener a read
-// shutdown has not stopped, or a connect's own end (`dialed`), which binds without SO_REUSEADDR
-// (rt_dev.c `conn_socket`; an accepted end shares its listener's, as Linux's bind lets the
-// listener's SO_REUSEADDR); on the same port, on the same IP or with either on 0.0.0.0. The
-// interpreter's `Listener::overlaps` and `Conn::holds`.
-static int listener_beside(int64_t addr) {
-    uint32_t ip = weir_dev_addr_ip(addr);
+// shutdown has not stopped, unless both share their port (`shares`), or a connect's own end
+// (`dialed`), which binds without SO_REUSEADDR (rt_dev.c `conn_socket`; an accepted end shares its
+// listener's, as Linux's bind lets the listener's SO_REUSEADDR). The interpreter's
+// `Listener::overlaps` and `Conn::holds`.
+static int listener_beside(const WeirDevAddr *addr, int shares) {
     for (int64_t i = 0; i < ndescs; i++) {
-        int holds = descs[i].kind == DESC_LISTENER && !descs[i].stopped;
+        int holds = descs[i].kind == DESC_LISTENER && !descs[i].stopped && !(shares && descs[i].shares);
         holds |= descs[i].kind == DESC_CONN && descs[i].dialed;
-        if (!holds) continue;
-        if (weir_dev_addr_port(descs[i].addr) != weir_dev_addr_port(addr)) continue;
-        uint32_t at = weir_dev_addr_ip(descs[i].addr);
-        if (at == ip || at == 0 || ip == 0) return 1;
+        if (holds && addr_overlaps(&descs[i].addr, addr)) return 1;
     }
     return 0;
 }
@@ -5583,7 +5614,7 @@ static uint16_t sim_free_port(void) {
         int used = 0;
         for (int64_t i = 0; i < ndescs && !used; i++)
             used = (descs[i].kind == DESC_LISTENER || descs[i].kind == DESC_CONN) &&
-                   weir_dev_addr_port(descs[i].addr) == port;
+                   descs[i].addr.port == port;
         if (!used) return (uint16_t)port;
     }
     return 0;
@@ -6675,38 +6706,36 @@ static WeirCompletion device_complete(const WeirPending *p) {
         // Its caller moves the clock to its deadline (`sim_clock_to`).
         return res_ok(0);
     case WEIR_DEV_LISTEN: {
-        int64_t addr = 0;
+        WeirDevAddr addr;
         weir_dev_addr_read(p->b, (uint64_t)p->len, &addr);
-        if (weir_dev_addr_port(addr) == 0) {
-            uint16_t port = sim_free_port();
-            if (!port) return res_err(EADDRINUSE);
-            addr = weir_dev_addr(weir_dev_addr_ip(addr), port);
-        }
-        if (listener_beside(addr)) return res_err(EADDRINUSE);
+        if (!addr.port && !(addr.port = sim_free_port())) return res_err(EADDRINUSE);
+        int shares = (int)(p->y & WEIR_DEV_SHARE_PORT);
+        if (listener_beside(&addr, shares)) return res_err(EADDRINUSE);
         int64_t fd = desc_new(DESC_LISTENER);
         desc_of(fd)->addr = addr;
         desc_of(fd)->backlog = p->x;
+        desc_of(fd)->shares = shares;
         return res_ok(fd);
     }
     case WEIR_DEV_CONNECT: {
-        int64_t to = 0;
+        WeirDevAddr to;
         weir_dev_addr_read(p->b, (uint64_t)p->len, &to);
-        int64_t lfd = listener_serving(to);
+        to = addr_reached(to);
+        int64_t lfd = listener_serving(&to);
         if (!lfd || descs[lfd - 3].npend >= descs[lfd - 3].backlog) return res_err(ECONNREFUSED);
         uint16_t port = sim_free_port();
         if (!port) return res_err(EADDRNOTAVAIL);
         // Each end's own address: the client's a fresh port on loopback, the server's the address
-        // it was reached at (a destination of 0.0.0.0 being loopback).
-        uint32_t ip = weir_dev_addr_ip(to);
-        int64_t there = weir_dev_addr(ip ? ip : SIM_LOOPBACK, weir_dev_addr_port(to));
+        // it was reached at.
         int64_t c = desc_new(DESC_CONN);
         int64_t s = desc_new(DESC_CONN);
         descs[c - 3].peer = s;
         descs[s - 3].peer = c;
-        descs[c - 3].addr = weir_dev_addr(SIM_LOOPBACK, port);
+        descs[c - 3].addr = weir_dev_addr_loopback(to.family, port);
         descs[c - 3].dialed = 1;
-        descs[s - 3].addr = there;
+        descs[s - 3].addr = to;
         backlog_push(&descs[lfd - 3], s);
+        descs[lfd - 3].reached++;
         descs[s - 3].label = descs[lfd - 3].label;
         return res_ok(c);
     }
@@ -6832,15 +6861,8 @@ static WeirCompletion device_complete(const WeirPending *p) {
         const WeirDesc *c = desc_of(pending_fd(p));
         if (c->kind != DESC_LISTENER && c->kind != DESC_CONN) return res_err(ENOTSOCK);
         if (p->x && (c->kind == DESC_LISTENER || conn_gone(c))) return res_err(ENOTCONN);
-        if ((uint64_t)p->len < WEIR_DEV_ADDR_LEN) return res_err(ERANGE);
-        int64_t a = p->x ? descs[c->peer - 3].addr : c->addr;
-        uint8_t *b = (uint8_t *)p->b;
-        memset(b, 0, WEIR_DEV_ADDR_LEN);
-        weir_dev_put_le(b, WEIR_DEV_ADDR_FAMILY, WEIR_DEV_ADDR_FAMILY_W, WEIR_DEV_ADDR_IPV4);
-        weir_dev_put_le(b, WEIR_DEV_ADDR_PORT, WEIR_DEV_ADDR_PORT_W, weir_dev_addr_port(a));
-        uint32_t ip = weir_dev_addr_ip(a);
-        for (int i = 0; i < WEIR_DEV_ADDR_IP_W; i++) b[WEIR_DEV_ADDR_IP + i] = (uint8_t)(ip >> (24 - 8 * i));
-        return res_ok(WEIR_DEV_ADDR_LEN);
+        const WeirDevAddr *a = p->x ? &descs[c->peer - 3].addr : &c->addr;
+        return res_of(weir_dev_addr_write((void *)p->b, (uint64_t)p->len, a), (int64_t)weir_dev_addr_len(a));
     }
     case WEIR_DEV_READ_AT: {
         // As pread: the access (`sim_positional_err`), then an end past INT64_MAX is EINVAL.
@@ -6900,9 +6922,10 @@ int64_t weir_rt_sim_peer_label(const WeirPending *p) {
         return q ? q->label : -1;
     }
     if (p->op == WEIR_DEV_CONNECT && !weir_dev_operand_err(p->op, p->x, p->y, p->b, (uint64_t)p->len)) {
-        int64_t to = 0;
+        WeirDevAddr to;
         weir_dev_addr_read(p->b, (uint64_t)p->len, &to);
-        int64_t lfd = listener_serving(to);
+        to = addr_reached(to);
+        int64_t lfd = listener_serving(&to);
         if (lfd) return descs[lfd - 3].label;
     }
     return -1;
