@@ -4769,7 +4769,7 @@ const PORT: u16 = 18080;
 
 fn main() -> Int with Alloc, Panic, Reactor, Sys, Threads {
     let left = atomic(admissions());
-    with Blocking(slots(), atomic(false)) {
+    with Blocking(slots(), 256, atomic(false)) {
         match Listener::bind(SocketAddr::loopback(PORT), 128) {
             Ok(l) => {
                 spawn(move(l) || acceptor(&l, &left));
@@ -4835,7 +4835,7 @@ Both handlers are ordinary Weir in `std/net.weir`, written without `unsafe`: the
 
 | | `Blocking` | `Evented` |
 |---|---|---|
-| a connection holds | one of 256 OS threads | a task frame |
+| a connection holds | an OS thread, one of at most `threads` | a task frame |
 | `listen_errno`, `accept_errno`, `connect_errno` | `tail`: `sys_run_in(self.s, op_accept(l, NO_DEADLINE))` (`listen_errno`: `sys_run`) | `once`, `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_accept(l, NO_DEADLINE))` |
 | `sleep` | `once`, `cont k`: `slot_submit(self.s, w, k, op_timeout(d))`, the task parks and its thread runs another | the same |
 | `recv_errno`, `close_errno` | `tail`: `sys_run_in(self.s, op_recv(fd, b, NO_DEADLINE))` (`close_errno`: `sys_run`) | `once` (`close_errno`: `linear`, without the `stopped` test), `cont k`: `cancel k` once `self.stopped`, else `let w = slot_new(self.s); slot_submit(self.s, w, k, op_recv(fd, b, NO_DEADLINE))` |

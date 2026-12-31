@@ -7805,7 +7805,7 @@ fn blocking_tsan_real_backends() {
 
 fn main() -> Int with Alloc, Reactor, Sys, Threads {
     let done = atomic(0);
-    with Blocking(slots(), atomic(false)) {
+    with Blocking(slots(), 256, atomic(false)) {
         for i in 0..200 {
             spawn(|| -> Unit {
                 sleep(20000000);

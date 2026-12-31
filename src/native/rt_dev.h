@@ -696,6 +696,20 @@ int weir_dev_table_shared(void);
 /* Called before a thread's CPUs are set (`Threads.pin_errno`): the first time it keeps those the
  * process started with, which the file pool's threads run on. Any thread may call it. */
 void weir_dev_keep_cpus(void);
+/* As `weir_dev_keep_cpus`, of the process's name, before a thread is first named. */
+void weir_dev_keep_name(void);
+/* The name of a thread and its CPUs, each where some thread was given one: what a thread started late is
+ * to be like, which the kernel makes as the thread that starts it is. */
+typedef struct WeirLooks {
+  uint8_t named;
+  char name[16];
+  long cpus_len; /* 0: none */
+  uint8_t cpus[1024];
+} WeirLooks;
+/* Notes what the calling thread is like. */
+void weir_dev_look(WeirLooks *l);
+/* Makes the calling thread like `l`'s: one given nothing then was as the process started. */
+void weir_dev_resemble(const WeirLooks *l);
 /* Kills every child whose descriptor is open, for a run that ends without closing them. Waits for
  * nothing; async-signal-safe. */
 void weir_dev_children_end(void);

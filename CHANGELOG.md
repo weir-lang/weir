@@ -126,6 +126,7 @@ The first public release.
 
 ### Changed
 
+- **`std::net::Blocking` takes how many threads it may have, and starts them as tasks need them.** Write `Blocking(slots(), 256, atomic(false))` where you had `Blocking(slots(), atomic(false))`. A program of one task runs on one thread, where 256 were started before. `Pool` and `Evented` start their workers the same way.
 - `weir check` refuses a callback or boxed closure that stores, through its own capability parameter, a borrow where that capability's handler keeps it, and a handler written for a trait and installed with `with` handing out its own field's borrow from an operation that declares no origins, even where safe (docs/roadmap.md, "Checker precision").
 - `weir check` refuses a recursion that installs a forwarding handler over its own capability around its recursive call and hands it on (W-Type), which `weir build` refused before; install the forwarding handler once outside the recursion.
 - `weir check` refuses storing a short-lived borrow into a `Mutex`, an operation's lent handler state, or a struct's shared field behind an `&mut`, by every route the reviews found, where it accepted some before (see Fixed); a few sound programs near those routes are refused too (docs/roadmap.md, "Checker precision").

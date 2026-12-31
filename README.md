@@ -255,7 +255,7 @@ Most types are not linear. A type is *destructible* by default: its destructor r
 [`examples/bank/threads.weir`](examples/bank/threads.weir):
 
 ```rust examples/bank/threads.weir
-    with Blocking(slots(), atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
+    with Blocking(slots(), 256, atomic(false)) { spawn(|| -> Unit { start(PORT) }) };
 ```
 
 `std::net::Evented` submits each operation to io_uring or epoll on Linux, or kqueue on macOS, and parks the task until the operation completes. Under it, `serve` is compiled to a step function over a frame, which the reactor calls again on each completion. The `2` is its worker count:

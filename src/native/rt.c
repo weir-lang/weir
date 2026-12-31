@@ -2701,6 +2701,7 @@ typedef struct WeirSlotsRt {
     int64_t *killed;
     int64_t nkilled, killed_cap;
     struct WeirSlotsRt *live_next;
+    struct WeirCrew *crew; // atomic: the workers of its executor that have no thread yet, or null
 } WeirSlotsRt;
 
 // A continuation of a table and its label.
@@ -2723,10 +2724,10 @@ typedef struct WeirSlots {
     void *env;
 } WeirSlots;
 _Static_assert(sizeof(WeirSlots) == 24, "slots layout (src/layout.rs `SLOTS`)");
-_Static_assert(sizeof(WeirSlotsRt) == 9016 && _Alignof(WeirSlotsRt) <= 8,
+_Static_assert(sizeof(WeirSlotsRt) == 9024 && _Alignof(WeirSlotsRt) <= 8,
                "slots state layout (src/layout.rs `SLOTS_STATE`)");
 _Static_assert(sizeof(WeirSlot) == 160 && _Alignof(WeirSlot) <= 8, "slot layout (src/layout.rs `SLOT_BYTES`)");
-enum { WEIR_SLOTS_STATE = 9016, WEIR_SLOTS_ALIGN = 8 };
+enum { WEIR_SLOTS_STATE = 9024, WEIR_SLOTS_ALIGN = 8 };
 
 // The last answer of `slot_until_at`: its table's id, 0 since a list changed, the number of the wait
 // among those with a deadline and its index + 1. Under the runtime lock.
@@ -3055,6 +3056,45 @@ static int64_t shard_push(WeirShard *sh, WeirFrame *k, int32_t slot) {
 
 static int next_choose(WeirSlotsRt *rt, const WeirShard *self, WeirFrame *k, uint64_t choice);
 
+// The branches of a `par` that are workers of one table (src/syntax/expr.rs `is_worker`), started as there is
+// work. The first runs, and another once a thread that works there would else leave something waiting
+// (`hire`). A worker that never starts is one that began as the table went quiet, and found nothing.
+//
+// What waits needs a thread that sleeps, or one that is coming, or no more workers. A push that finds no
+// sleeper queues first and then hires (`ready_push`), which reads `coming` under the runtime lock; a thread
+// that came counts itself out under that lock and then owes a look at every shard, as one chosen for
+// `CHOICE_ANY` does (`duty_end`), whose last step is to hire again. So where a push hires nobody as one is
+// coming, that one sees what it pushed. A timer whose owner goes on with a task hires too (`timers_told`).
+// Under the runtime lock but for what it is made with.
+typedef struct WeirCrew {
+    WeirSlotsRt *rt; // the table, once the first branch asked it for work
+    int64_t next, width; // the next branch to begin, and how many there are
+    int64_t coming; // threads that started and have not asked for work yet
+    // Threads started or refused, and those that ended or never were: the join is over at twice the
+    // branches begun.
+    int64_t ended;
+    uint8_t over;  // its first branch ended, whose thread waits for the others
+    uint8_t inner; // another `par` is around it
+    struct WeirBranch *branches; // each and its thread (null: refused) written as it begins
+    struct WeirThread **threads;
+    int8_t (*branch)(void *env, int64_t index, void *frame, uint8_t first, void **unw);
+    void *env;
+    unsigned char *frames;
+    int64_t stride;
+    WeirLooks looks;
+} WeirCrew;
+
+// The crew this thread works in, until its first `slot_next`.
+static _Thread_local WeirCrew *crew_me = NULL;
+
+static void hire_one(WeirSlotsRt *rt, int64_t n);
+
+// This thread leaves `n` continuations of `rt` that no sleeper was told of: starts a worker, unless so many
+// are coming.
+static inline void hire(WeirSlotsRt *rt, int64_t n) {
+    if (__builtin_expect(__atomic_load_n(&rt->crew, __ATOMIC_SEQ_CST) != NULL, 0)) hire_one(rt, n);
+}
+
 // Whether a thread sleeps in `rt` that has to be told of what the caller published (`next_notify`).
 static inline int next_sleepers(WeirSlotsRt *rt) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -3073,9 +3113,12 @@ static inline int next_sleepers(WeirSlotsRt *rt) {
 // null. The chosen one has `choice` from here on, or each has, for `CHOICE_QUIET`. With `k` it is
 // handed `k`: queued on its shard, which it takes next as its own (decision 1740), before it is
 // woken, and `k` is what it is chosen for. 1 when one was chosen, else 0. With no sleeper to
-// choose the choice is void: each thread that sleeps later looks first.
+// choose the choice is void: each thread that sleeps later looks first. One that is not told of a `k` to come
+// is told as that is queued.
 static inline int next_notify(WeirSlotsRt *rt, const WeirShard *self, WeirFrame *k, uint64_t choice) {
-    return next_sleepers(rt) ? next_choose(rt, self, k, choice) : 0;
+    if (next_sleepers(rt) && next_choose(rt, self, k, choice)) return 1;
+    if (choice != CHOICE_QUIET && !k) hire(rt, 1);
+    return 0;
 }
 
 // Chooses the napping owner of `s` for `choice`, if nobody has: whether it did. The one place where
@@ -3352,13 +3395,20 @@ __attribute__((noinline)) static int lone_watched(WeirSlotsRt *rt, WeirShard *me
            __atomic_load_n(&me->running, __ATOMIC_SEQ_CST) > 0;
 }
 
+// After a push behind `was` others on this thread's shard: whether an idle owner takes it, a sleeper was
+// chosen for it or watches.
+static inline int ready_told(WeirSlotsRt *rt, WeirShard *me, int64_t was) {
+    if (was == 0 && (__atomic_load_n(&me->idle, __ATOMIC_RELAXED))) return 1;
+    if (was == 0 && lone_watched(rt, me)) return __atomic_load_n(&rt->sleepers, __ATOMIC_SEQ_CST) != 0;
+    return next_sleepers(rt) && next_choose(rt, me, NULL, choice_of(me));
+}
+
 // Readies `k` on this thread's shard, its completion entry `slot` (index + 1; 0: none). A sleeper
 // is woken unless an idle owner takes it next, or a busy one does under a watcher's eye.
 static void ready_push(WeirSlotsRt *rt, WeirFrame *k, int32_t slot) {
     WeirShard *me = my_shard(rt);
     int64_t was = shard_push(me, k, slot);
-    if (was == 0 && (__atomic_load_n(&me->idle, __ATOMIC_RELAXED) || lone_watched(rt, me))) return;
-    if (next_sleepers(rt)) next_choose(rt, me, NULL, choice_of(me));
+    if (!ready_told(rt, me, was)) hire(rt, was + 1);
 }
 
 // This thread's own oldest ready continuation, counted running on it, or null.
@@ -4470,6 +4520,13 @@ uint8_t weir_rt_slot_wake(WeirSlots *t, const WeirWaker *w) {
     }
 }
 
+// `ready_push` by a thread that goes on to its next `slot_next` at once, so that it hires nobody (`WeirCrew`):
+// what was behind `k` had a worker hired as it was queued.
+static void ready_next(WeirSlotsRt *rt, WeirFrame *k) {
+    WeirShard *me = my_shard(rt);
+    ready_told(rt, me, shard_push(me, k, 0));
+}
+
 // A spawned task has no worker whose ring completes its ops yet, so it is handed to a sleeping
 // thread when there is one, which runs it on its own ring (decision 1740): queued on the
 // spawner's shard, it would be taken back by the spawner before the sleeper it woke could steal
@@ -4485,7 +4542,11 @@ void weir_rt_slot_push_ready(WeirSlots *t, WeirFrame *k) {
         next_notify(rt, my_shard(rt), k, 0)) {
         return;
     }
-    ready_push(rt, k, 0);
+    if (!k->state) {
+        ready_push(rt, k, 0);
+        return;
+    }
+    ready_next(rt, k);
 }
 
 // What `slot_next` found (`SLOT_NEXT_*` in lower/walk/slots.rs): a ready continuation, now in hand;
@@ -4598,7 +4659,11 @@ static int timers_take(WeirSlotsRt *rt, WeirShard *me) {
 __attribute__((noinline)) static void timers_told(WeirSlotsRt *rt, WeirShard *me, int64_t due) {
     me->due_seen = due;
     int64_t keep = __atomic_load_n(&rt->keep_at, __ATOMIC_SEQ_CST);
-    if (keep == KEEP_TOLD || !timers_unkept(rt) || !next_sleepers(rt)) return;
+    if (keep == KEEP_TOLD || !timers_unkept(rt)) return;
+    if (!next_sleepers(rt)) {
+        hire(rt, 1);
+        return;
+    }
     if (!__atomic_compare_exchange_n(&rt->keep_at, &keep, KEEP_TOLD, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
     // With nobody to choose, each that sleeps from here on looks at the timers first.
     keep = KEEP_TOLD;
@@ -4946,11 +5011,27 @@ __attribute__((noinline)) static int64_t next_wait(WeirSlotsRt *rt, WeirShard *m
     return taken_next(me, k);
 }
 
+// The first `slot_next` of a thread of crew `crew_me`, on `rt`.
+__attribute__((noinline)) static void crew_arrive(WeirSlotsRt *rt, WeirShard *me) {
+    WeirCrew *c = crew_me;
+    crew_me = NULL;
+    rt_enter();
+    if (!c->rt) {
+        c->rt = rt;
+        if (c->next < c->width) __atomic_store_n(&rt->crew, c, __ATOMIC_SEQ_CST);
+    } else {
+        c->coming--;
+    }
+    rt_leave();
+    duty_add(me, CHOICE_ANY);
+}
+
 int64_t weir_rt_slot_next(WeirSlots *t) {
     WeirSlotsRt *rt = rt_of(t);
     WeirShard *me = my_shard(rt);
     if (__atomic_load_n(&me->hand, __ATOMIC_RELAXED)) rt_halt("`slot_next` with a continuation in hand");
     me->none_inflight = -1;
+    if (__builtin_expect(crew_me != NULL, 0)) crew_arrive(rt, me);
     WeirFrame *k = next_find(me);
     return k ? taken_next(me, k) : next_wait(rt, me);
 }
@@ -5201,7 +5282,7 @@ void weir_rt_group_leave(WeirSlots *t, int64_t gw) {
                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     if (!k) return;
     s->cont = NULL;
-    ready_push(rt, k, 0);
+    ready_next(rt, k);
 }
 
 static void group_cancel_locked(WeirSlots *t, WeirSlotsRt *rt, int64_t gw0);
@@ -5247,7 +5328,7 @@ void weir_rt_slot_group_join(WeirSlots *t, const WeirWaker *g, WeirFrame *k, Wei
     if (walk) __atomic_sub_fetch(&group_walks, 1, __ATOMIC_RELEASE);
     s->cont = NULL;
     rt_leave();
-    ready_push(rt, k, 0);
+    ready_next(rt, k);
 }
 
 // `slot_group_close(self.s, g)`: the group's slot is freed, acquiring what its tasks' ends
@@ -9756,6 +9837,7 @@ typedef struct WeirBranch {
     int64_t *done;
     WeirSerial *serial; // its thread's run-token record under `--sequential-par`, else null
     uint8_t kept_off;   // `sim_kept_off` of the thread that starts it
+    WeirCrew *crew;     // what it is one of the workers of, or null
 } WeirBranch;
 
 // One branch to completion on this thread: a step never suspends, as `slot_next` blocks.
@@ -9809,6 +9891,8 @@ static void run_missing(WeirBranch *b) {
 static void branch_thread(void *arg) {
     WeirBranch *b = (WeirBranch *)arg;
     WeirProgress progress = {0, NULL};
+    crew_me = b->crew;
+    if (crew_me) weir_dev_resemble(&crew_me->looks);
     rt_enter();
     progress.next = progress_list;
     progress_list = &progress;
@@ -10000,6 +10084,7 @@ static int thread_named(const uint8_t *b, uint64_t n) {
     if (n >= sizeof name || (n && memchr(b, 0, (size_t)n))) return EINVAL;
     if (n) memcpy(name, b, (size_t)n);
     if (!dev_real) return 0;
+    weir_dev_keep_name();
 #if defined(__APPLE__)
     return pthread_setname_np(name);
 #else
@@ -10076,7 +10161,7 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     }
     for (int64_t b = 0; b < n; b++) {
         bs[b] = (WeirBranch){branch, env, frames ? frames + b * stride : NULL, b,
-                             b > 0 ? fresh_id() : cur_thread, NULL, &done, NULL, sim_kept_off};
+                             b > 0 ? fresh_id() : cur_thread, NULL, &done, NULL, sim_kept_off, NULL};
         if (serial && b > 0) {
             serial_link(&serial[b]);
             serial[b].asks = asks;
@@ -10113,6 +10198,82 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     free(threads);
     free(bs);
     free(serial);
+    return u;
+}
+
+// Branch `i` of `c`, by `id`.
+static void crew_branch(WeirCrew *c, int64_t i, int64_t id) {
+    c->branches[i] = (WeirBranch){c->branch, c->env, c->frames ? c->frames + i * c->stride : NULL, i, id,
+                                  NULL, &c->ended, NULL, 0, c};
+}
+
+__attribute__((noinline)) static void hire_one(WeirSlotsRt *rt, int64_t n) {
+    rt_enter();
+    WeirCrew *c = __atomic_load_n(&rt->crew, __ATOMIC_RELAXED);
+    if (!c || n <= c->coming) {
+        rt_leave();
+        return;
+    }
+    int64_t i = c->next++;
+    c->coming++;
+    live_threads++;
+    if (c->next == c->width) __atomic_store_n(&rt->crew, NULL, __ATOMIC_SEQ_CST);
+    crew_branch(c, i, fresh_id());
+    rt_leave();
+    if (i == 1 && !c->inner) fds_reserve(c->width);
+    int e = thread_for(&c->threads[i], &c->branches[i]);
+    rt_enter();
+    int64_t asked = c->width - 1;
+    int first = 0;
+    c->ended++;
+    if (e) {
+        // A limit that refused it refuses the next: those there are do the work.
+        __atomic_store_n(&rt->crew, NULL, __ATOMIC_SEQ_CST);
+        c->threads[i] = NULL;
+        c->coming--;
+        c->ended++;
+        live_threads--;
+        first = __atomic_fetch_add(&threads_refused, 1, __ATOMIC_RELAXED) == 0;
+    }
+    if (c->over) rt_wake();
+    rt_leave(); // the crew may be gone from here on
+    if (first) weir_rt_tell_refused(e, i - 1, asked);
+}
+
+// The first branch here, and others as there is work for them (`WeirCrew`).
+static void *par_crew(int64_t n, WeirBranchFn branch, void *env, unsigned char *frames, int64_t stride) {
+    int outer = par_mode;
+    WeirCrew *c = (WeirCrew *)par_block(1, sizeof(WeirCrew));
+    *c = (WeirCrew){.next = 1, .width = n, .inner = outer != 0, .branch = branch, .env = env, .frames = frames,
+                    .stride = stride};
+    c->branches = (WeirBranch *)par_block(n, sizeof(WeirBranch));
+    c->threads = (WeirThread **)par_block(n, sizeof(WeirThread *));
+    weir_dev_look(&c->looks);
+    rt_enter();
+    if (!outer) live_threads++;
+    rt_leave();
+    crew_branch(c, 0, cur_thread);
+    crew_me = c;
+    par_mode = 1;
+    run_branch(&c->branches[0]);
+    crew_me = NULL;
+    rt_enter();
+    if (c->rt) __atomic_store_n(&c->rt->crew, NULL, __ATOMIC_SEQ_CST);
+    c->over = 1;
+    int64_t begun = c->next;
+    block_on(WAIT_JOIN, &c->ended, 2 * (begun - 1));
+    par_mode = outer;
+    if (!outer) live_threads--;
+    rt_leave();
+    void *u = c->branches[0].unw;
+    for (int64_t i = 1; i < begun; i++) {
+        if (!c->threads[i]) continue;
+        thread_join(c->threads[i]);
+        if (!u) u = c->branches[i].unw;
+    }
+    free(c->threads);
+    free(c->branches);
+    free(c);
     return u;
 }
 
@@ -10176,8 +10337,8 @@ static void *par_sequential(int64_t n, WeirBranchFn branch, void *env, unsigned 
 }
 
 // What `weir_rt_par`'s `how` says: its branches may run on threads, and each begins at a
-// `slot_next` (src/syntax/expr.rs `begins_at_next`).
-enum { PAR_THREADS = 1, PAR_ASKS = 2 };
+// `slot_next` (src/syntax/expr.rs `begins_at_next`), or is the same worker of one table (`is_worker`).
+enum { PAR_THREADS = 1, PAR_ASKS = 2, PAR_WORKS = 4 };
 
 // `par[th] i in 0..n` (core.md §1.3, R-Par clause 3): `n` is the width the program evaluated, so
 // any `int64_t`. Branch 0 on the parent's thread, the others on fresh ones, in index order; a
@@ -10204,8 +10365,10 @@ static void *par_run(int64_t n, WeirBranchFn branch, void *env, int64_t frame_si
             rt_halt("out of memory");
         }
     }
-    void *u = how & PAR_THREADS ? par_threaded(n, branch, env, frames, stride, (how & PAR_ASKS) != 0)
-                                : par_sequential(n, branch, env, frames, stride);
+    void *u = !(how & PAR_THREADS) ? par_sequential(n, branch, env, frames, stride)
+              : n > 1 && (how & PAR_WORKS) && dev_real && par_threads
+                  ? par_crew(n, branch, env, frames, stride)
+                  : par_threaded(n, branch, env, frames, stride, (how & PAR_ASKS) != 0);
     free(frames);
     return u;
 }

@@ -6,7 +6,7 @@ A program chooses one executor in `main` and installs it once. The code under it
 |---|---|---|
 | `Pool(slots(), 4, atomic(false))` of `std::task` | tasks and the clock | `Tasks`, `Clock` |
 | `Evented(slots(), 2, atomic(false))` of `std::net` | tasks, the clock, files and sockets, many connections on few threads | `Net` |
-| `Blocking(slots(), atomic(false))` of `std::net` | the same, a thread for each task that waits | `Net` |
+| `Blocking(slots(), 256, atomic(false))` of `std::net` | the same, a thread for each task that waits, at most so many | `Net` |
 
 `main` needs `Alloc, Reactor, Sys, Threads` for each, and `Lock` for a `Mutex`, `Join` or `Channel`. The `with` ends once every task has and answers its body's value, which takes `Panic` too. Read `weir doc std::net` or `weir doc std::task` for what is not here.
 

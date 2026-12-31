@@ -3425,6 +3425,14 @@ static int g_ring_made;
 
 #if defined(__APPLE__)
 void weir_dev_keep_cpus(void) {}
+void weir_dev_keep_name(void) {}
+void weir_dev_look(WeirLooks *l) {
+  l->named = pthread_getname_np(pthread_self(), l->name, sizeof l->name) == 0;
+  l->cpus_len = 0;
+}
+void weir_dev_resemble(const WeirLooks *l) {
+  if (l->named) pthread_setname_np(l->name);
+}
 static void thread_settle(const char *name) { pthread_setname_np(name); }
 #else
 /* The CPUs the process started with, kept before a thread is first pinned, when each still has them:
@@ -3440,6 +3448,36 @@ void weir_dev_keep_cpus(void) {
     __atomic_store_n(&g_cpus_kept, g_cpus_len > 0 ? 2 : 3, __ATOMIC_RELEASE);
   }
   while (__atomic_load_n(&g_cpus_kept, __ATOMIC_ACQUIRE) == 1) sched_yield();
+}
+
+static char g_name[16];
+static int g_name_kept; /* as `g_cpus_kept` */
+
+void weir_dev_keep_name(void) {
+  int was = 0;
+  if (__atomic_compare_exchange_n(&g_name_kept, &was, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
+    prctl(PR_GET_NAME, g_name, 0, 0, 0);
+    __atomic_store_n(&g_name_kept, 2, __ATOMIC_RELEASE);
+  }
+}
+
+void weir_dev_look(WeirLooks *l) {
+  l->named = __atomic_load_n(&g_name_kept, __ATOMIC_ACQUIRE) != 0;
+  if (l->named) prctl(PR_GET_NAME, l->name, 0, 0, 0);
+  l->cpus_len = 0;
+  if (__atomic_load_n(&g_cpus_kept, __ATOMIC_ACQUIRE)) {
+    long n = syscall(SYS_sched_getaffinity, 0, sizeof l->cpus, l->cpus);
+    if (n > 0) l->cpus_len = n;
+  }
+}
+
+void weir_dev_resemble(const WeirLooks *l) {
+  if (l->named) prctl(PR_SET_NAME, l->name, 0, 0, 0);
+  else if (__atomic_load_n(&g_name_kept, __ATOMIC_ACQUIRE) == 2) prctl(PR_SET_NAME, g_name, 0, 0, 0);
+  if (l->cpus_len) syscall(SYS_sched_setaffinity, 0, (size_t)l->cpus_len, l->cpus);
+  else if (__atomic_load_n(&g_cpus_kept, __ATOMIC_ACQUIRE) == 2) {
+    syscall(SYS_sched_setaffinity, 0, (size_t)g_cpus_len, g_cpus);
+  }
 }
 
 /* A thread of ours works for every thread of the program, so it has neither the name nor the CPUs of the
