@@ -485,7 +485,14 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     let now = self.cur_sim;
                     self.sims[now].cpus = asked;
                 }
-                self.result_val(done, if asked != 0 { Ok(Value::Unit) } else { Err(EINVAL) })
+                self.result_val(
+                    done,
+                    if asked != 0 {
+                        Ok(Value::Unit)
+                    } else {
+                        Err(EINVAL)
+                    },
+                )
             }
             "cpus_errno" => {
                 let (o, off, cap) = self.span_mut_arg(&args[0])?;
