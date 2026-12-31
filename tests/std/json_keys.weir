@@ -1,0 +1,97 @@
+// A map's key in JSON is a string: a number, a `Bool`, a `char` or a variant without payload is
+// written in quotes by every writer (`std::codec::to_json`, `std::json::to_string`, `to_value`) and
+// read out of them by every reader (`from_json`, `from_value`), as serde_json's do. A key that is
+// not the JSON text of its number is refused, not read as another one's.
+use std::buf::{Buf};
+use std::codec::{Decode, DeriveDecode, DeriveEncode, Encode, Entries, from_json, to_json, to_json_in};
+use std::json::{from_slice, from_value, to_string, to_value};
+use std::string::{String};
+use std::test::{assert, assert_eq, assert_ok};
+
+enum Side: copy {
+    Left,
+    Right,
+}
+
+impl Encode for Side = DeriveEncode;
+
+impl Decode for Side = DeriveDecode;
+
+// `keys` each with a value, through every writer as `text`, and through every reader back.
+fn both<K: Encode + Decode + copy + owned>(keys: &[K], text: Str) with Alloc, Panic {
+    let e: Entries<K, u8> = Entries { entries: Buf::new() };
+    for &k in keys { e.entries.push((k, 7)) };
+    assert_eq(&to_json(&e)[..], text.as_bytes());
+    assert_eq(to_string(&e).expect("a key").as_bytes(), text.as_bytes());
+    // A buffer with no room to spare: each byte is counted, then written.
+    let tight: Buf<u8> = Buf::new();
+    to_json_in(&mut tight, &e);
+    assert_eq(&tight[..], text.as_bytes());
+    let read = from_json::<Entries<K, u8>>(text.as_bytes()).expect("the keys");
+    assert_eq(&to_json(&read)[..], text.as_bytes());
+    // A `Json` sorts its members, and no two keys here sort otherwise.
+    let v = to_value(&e).expect("a key");
+    let read = assert_ok(from_value::<Entries<K, u8>>(&v));
+    assert_eq(&to_json(&read)[..], text.as_bytes())
+}
+
+#[test]
+fn a_bool() with Alloc, Panic {
+    both(&[false, true], "{\"false\":7,\"true\":7}")
+}
+
+#[test]
+fn a_float() with Alloc, Panic {
+    both(&[-0.5, 1.5, 1e+300], "{\"-0.5\":7,\"1.5\":7,\"1e+300\":7}");
+    both(&[0.25f32, 2.0f32], "{\"0.25\":7,\"2.0\":7}")
+}
+
+#[test]
+fn the_others() with Alloc, Panic {
+    both(&[-3i8, 5], "{\"-3\":7,\"5\":7}");
+    both(&[u64::MAX], "{\"18446744073709551615\":7}");
+    both(&['"', 'é'], "{\"\\\"\":7,\"é\":7}");
+    both(&[Left, Right], "{\"Left\":7,\"Right\":7}")
+}
+
+fn refused<K: Decode + copy + owned>(key: Str) with Alloc, Panic {
+    let t = String::from_fmt(f"{{\"{key}\":1}}");
+    assert(from_json::<Entries<K, u8>>(t.as_bytes()).is_err(), "from_json took the key");
+    let v = from_slice(t.as_bytes()).expect("an object");
+    assert(from_value::<Entries<K, u8>>(&v).is_err(), "from_value took the key")
+}
+
+#[test]
+fn a_text_that_is_no_number() with Alloc, Panic {
+    for k in ["+5", "05", "", "-", "5 ", " 5", "5x", "0x5", "1_0", "256", "-1", "1.0", "NaN"] {
+        refused::<u8>(k)
+    };
+    for k in ["+5", "01.5", "1.", ".5", "inf", "NaN", "1e", "", "1.5 ", "1e400"] {
+        refused::<f64>(k)
+    };
+    for k in ["True", "1", "", "truex", "tru"] { refused::<Bool>(k) }
+}
+
+// Out of quotes a key is no key, whatever its type.
+#[test]
+fn a_key_out_of_quotes() with Alloc, Panic {
+    assert(from_json::<Entries<Bool, u8>>(b"{true:1}").is_err(), "a bare Bool");
+    assert(from_json::<Entries<f64, u8>>(b"{1.5:1}").is_err(), "a bare float");
+    assert(from_json::<Entries<f64, u8>>(b"{\"1.5:1}").is_err(), "an open quote")
+}
+
+// The value after such a key is no key: read out of quotes, and refused in them.
+#[test]
+fn the_value_is_no_key() with Alloc, Panic {
+    let e = from_json::<Entries<Bool, Bool>>(b"{\"true\":false}").expect("one entry");
+    assert(e.entries[0].0 && !e.entries[0].1, "the entry");
+    assert(from_json::<Entries<Bool, Bool>>(b"{\"true\":\"false\"}").is_err(), "a value in quotes");
+    let e = from_json::<Entries<f64, f64>>(b"{\"1\":2}").expect("one entry");
+    assert(e.entries[0].0 == 1.0 && e.entries[0].1 == 2.0, "the entry");
+    assert(from_json::<Entries<f64, f64>>(b"{\"1\":\"2\"}").is_err(), "a value in quotes")
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

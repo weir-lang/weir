@@ -18,7 +18,34 @@ use debug::{Debug, DeriveDebug};
 use hex::{Upper, value};
 use string::{Display, Fmt, put_str};
 
-/// A set of ASCII bytes left unescaped, a bit per byte, and whether a space is written `+`.
+/// A set of ASCII bytes left unescaped, a bit per byte, and whether a space is written `+`. Start
+/// from the preset nearest what the text is a part of.
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::percent::{AsciiSet, PATH_SEGMENT, QUERY_COMPONENT};
+/// use std::string::{println};
+///
+/// // A whole path: its segments' bytes, and the `/` between them.
+/// const PATH: AsciiSet = PATH_SEGMENT.add(b'/');
+///
+/// fn main() with Alloc, Stdout {
+///     let url: Buf<u8> = Buf::new();
+///     PATH.encode(b"/a b/c?", &mut url);
+///     url.extend_from_slice(b"?q=");
+///     QUERY_COMPONENT.encode("x=1 & é".as_bytes(), &mut url);
+///     println(f"{url}");
+///     let q: Buf<u8> = Buf::new();
+///     println(f"{QUERY_COMPONENT.decode(b"x%3D1%20%26%20%C3%A9", &mut q):?} {q}");
+///     println(f"{QUERY_COMPONENT.decode(b"50%", &mut q):?}");
+/// }
+///
+/// //> /a%20b/c%3F?q=x%3D1%20%26%20%C3%A9
+/// //> Ok(()) x=1 & é
+/// //> Err(InvalidEscape(2))
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub struct AsciiSet: copy forget {
     lo: u64,
     hi: u64,
@@ -52,7 +79,9 @@ pub const FORM: AsciiSet = AsciiSet { lo: 0, hi: 0, plus: true }.add_range(b'A',
 ).add_range(b'0', b'9').add_all(b"*-._");
 
 impl AsciiSet {
-    /// The set with `c` kept too; a byte from 0x80 up is always escaped, so it changes nothing.
+    /// The set with `c` kept too; a byte from 0x80 up is always escaped, so it changes nothing. A
+    /// set that keeps `%`, or `+` where a space is written so ([`FORM`]), encodes some texts to
+    /// what decodes to others.
     pub const fn add(self, c: u8) -> AsciiSet {
         let s = self;
         if c < 64 { s.lo |= 1u64 << c } else if c < 128 { s.hi |= 1u64 << (c - 64) };
@@ -248,7 +277,7 @@ impl AsciiSet {
         for i in 0..src.len() {
             let c = src[i];
             if self.keeps(c) {
-                if j < d.len() { d[j] = if c == b' ' { b'+' } else { c } };
+                if j < d.len() { d[j] = if self.plus && c == b' ' { b'+' } else { c } };
                 j +%= 1;
             } else {
                 if 3 <= d.len() && j <= d.len() - 3 {
