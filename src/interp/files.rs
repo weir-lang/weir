@@ -602,7 +602,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
 
     /// `op_preopen(name)`: the host directory the run was handed under `name` (`weir run --dir`)
     /// when the run has a host and the op is not the `Loopback` device's (its overlay node when
-    /// the host's files are overlaid); `ENOENT` for a name it was not handed, and always in the
+    /// the host's files are overlaid); `ENOENT` for one that was no directory as the run started.
+    /// `EACCES` for a name it was not handed, whatever the host has there, and always in the
     /// simulated world, which is handed none.
     pub(super) fn fs_preopen(
         &mut self,
@@ -617,9 +618,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     Ok(d) => Desc::HostDir(d),
                     Err(e) => return Ok(Err(e)),
                 },
-                None => return Ok(Err(ENOENT)),
+                None if h.missing.contains(&name) => return Ok(Err(ENOENT)),
+                None => return Ok(Err(super::child::EACCES)),
             },
-            _ => return Ok(Err(ENOENT)),
+            _ => return Ok(Err(super::child::EACCES)),
         };
         Ok(Ok(Value::Fd(self.fds.push(d))))
     }

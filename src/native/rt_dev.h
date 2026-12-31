@@ -128,7 +128,7 @@ static inline void weir_dev_put_le(uint8_t *b, int at, int w, uint64_t v) {
  *   CWD                 (none)                the working directory, opened as a directory
  *   PREOPEN             buf/len=name          a new descriptor of the directory handed under
  *                                             `name` (`weir_dev_preopen`, `weir_dev_args`);
- *                                             ENOENT for another
+ *                                             EACCES for another
  *   OPENAT              fd=dir, buf/len=path, x=flags (WEIR_DEV_O_*), y=mode  fd (cloexec); with
  *                                             WEIR_DEV_O_MAP a mapping descriptor (`fs_map`); a
  *                                             file it creates has permissions `mode`

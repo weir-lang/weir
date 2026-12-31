@@ -11075,7 +11075,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-fs-path-without-dir** ❌ R-Path: `op_openat(&f, 1)` names a file by a path alone, with no directory operand to resolve it beneath; no device op takes a path without one
 
-**A-fs-preopen-sim** ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `ENOENT`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
+**A-fs-preopen-sim** ✅ R-Path clause 3: `op_preopen(name)` opens a directory the root was handed by name; the simulated world is handed none, so every name answers `EACCES`, under `Sys` and under `Loopback`, and `op_cwd` stays the one directory there
 
 **A-fs-search-path-sim** ✅ R-Path clause 11: `op_find_program` finds in the search path, `bin` of the simulated tree, a program to run, by a link too; a file with no execute bit is `EACCES` (13), a name no directory has `ENOENT` (2), one that is no single component `EINVAL` (22), as is a directory descriptor in the search path's place. The program is not read by its descriptor (`EBADF`, 9), and the search path is no directory (`ENOTDIR`, 20)
 
