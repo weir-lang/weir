@@ -747,13 +747,14 @@ fn conforms((path, src): &StdProgram) -> Result<(), String> {
 /// `std::sim::world` is a deterministic executor (decision 1221): each `tests/std/sim*.weir`
 /// program, its worlds' tasks included, runs one schedule, so `weir explore` runs one path. Under
 /// `net_world` the network's order, faults, short counts and latency are the seed's draws too
-/// (decisions 1760, 1761), so no device choice is left.
+/// (decisions 1760, 1761), so no device choice is left. A file of tests alone has nothing to run here.
 fn world_programs_explore_one_outcome() {
     let sims: Vec<(String, String)> = (programs().into_iter())
-        .filter(|(p, _)| {
+        .filter(|(p, src)| {
             Path::new(p)
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("sim"))
+                && src.lines().any(|l| l.starts_with("fn main("))
         })
         .collect();
     assert!(sims.len() >= 3, "no world programs in tests/std/");

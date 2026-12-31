@@ -5457,7 +5457,7 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text
-outcome: halt "std::sim::net_world: deadlock: every task left waits on the network or on a key no task can wake" at 6:5
+outcome: halt "std::sim::net_world: deadlock: every task left waits on the network or on a key no task can wake" at 7:5
 trace: client cancelled, server cancelled, fatal:std::sim::net_world: deadlock: every task left waits on the network or on a key no task can wake
 ```
 
@@ -6253,9 +6253,9 @@ trace:
 paths: 341 (stopped at failure), inconclusive: 0
 coin: 7,13
 rare arms: 2
-  #7 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
-  #13 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
+  #7 fault: send failed (ECONNRESET) at bank.weir:9:15 in bank::send_all ← bank::serve (bank.weir:66:32) ← task (main.weir:9:26)
+  #13 fault: send short: 1 of 4 bytes at bank.weir:9:15 in bank::send_all ← bank::call (bank.weir:82:8) ← bank::retry (bank.weir:92:15) ← bank::deposit (bank.weir:101:5) ← bank::client (bank.weir:113:13) ← closure (main.weir:10:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 19:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6265,9 +6265,9 @@ The `coin:` line names the path by its `true` answers: their indices in the run'
 
 ```text explain 7,13
 rare arms: 2
-  #7 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
-  #13 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
+  #7 fault: send failed (ECONNRESET) at bank.weir:9:15 in bank::send_all ← bank::serve (bank.weir:66:32) ← task (main.weir:9:26)
+  #13 fault: send short: 1 of 4 bytes at bank.weir:9:15 in bank::send_all ← bank::call (bank.weir:82:8) ← bank::retry (bank.weir:92:15) ← bank::deposit (bank.weir:101:5) ← bank::client (bank.weir:113:13) ← closure (main.weir:10:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 19:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6342,9 +6342,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 paths: 233 (stopped at failure), inconclusive: 0
 coin: 6,11
 rare arms: 2
-  #6 fault: send failed (ECONNRESET) at bank.weir:8:15 in bank::send_all ← bank::serve (bank.weir:65:32) ← task (main.weir:8:26)
-  #11 fault: send short: 1 of 4 bytes at bank.weir:8:15 in bank::send_all ← bank::call (bank.weir:81:8) ← bank::retry (bank.weir:91:15) ← bank::deposit (bank.weir:100:5) ← bank::client (bank.weir:112:13) ← closure (main.weir:9:17)
-outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 18:9
+  #6 fault: send failed (ECONNRESET) at bank.weir:9:15 in bank::send_all ← bank::serve (bank.weir:66:32) ← task (main.weir:9:26)
+  #11 fault: send short: 1 of 4 bytes at bank.weir:9:15 in bank::send_all ← bank::call (bank.weir:82:8) ← bank::retry (bank.weir:92:15) ← bank::deposit (bank.weir:101:5) ← bank::client (bank.weir:113:13) ← closure (main.weir:10:17)
+outcome: halt "the balance is wrong: a deposit was lost or applied twice" at 19:9
 trace: retry, fatal:the balance is wrong: a deposit was lost or applied twice
 ```
 
@@ -6998,11 +6998,9 @@ fn main() -> Int with Alloc, Loopback, Panic {
 ```
 
 ```text explore
-paths: 255 (all), inconclusive: 0
-paths: 182 (all), inconclusive: 0
+paths: 256 (all), inconclusive: 0
 outcome: every path ends in an outcome
-  value 1001: 255 paths
-  value 1001: 182 paths
+  value 1001: 256 paths
 ```
 
 `examples/durable/threads.weir` runs the same `checkout` on real files: `weir build examples/durable/threads.weir -o checkout`, then `./checkout crash` (the process dies as the order ships) and `./checkout` (it ships, and the card is charged once). Kill it with `kill -9` anywhere instead and the same holds for every operation whose record reached the disk.
