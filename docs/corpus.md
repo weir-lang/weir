@@ -10063,9 +10063,19 @@ Writing §8 found programs that `weir check` accepted and `weir explore` ran int
 
 **R-migrate-closure-box-free** ❌ R-Migrate: its vehicle suspends on a `WorkStealing` that `main` installs (decision 13640).
 
+**R-migrate-device-token-callee** ❌ R-Bound: `f` holds a `Sys` capability across `d.nap()` and its bound does not say `portable`, so `f` infers `any` for `d`, which the `strict` handler supplied does not satisfy
+
+**R-migrate-device-token-clause** ❌ R-Bound: a clause uses its `Sys` capability after `resume`, so its handler's resume envelope admits no migration, and the body moves the task
+
+**A-migrate-device-token-portable** ✅ As R-migrate-device-token-callee with `s: Sys portable`, which the root's meets
+
+**R-migrate-device-token-pub** ❌ R-Bound: a `pub fn` holds a `Sys` capability across a suspension that its `Dev migrates` may move, and the bound does not say `portable`
+
 **A-migrate-finally-abort-path-before** ✅ As R-migrate-finally-abort-path with the box made and destroyed before the `Catch`
 
 **R-migrate-finally-abort-value** ❌ R-Migrate
+
+**A-migrate-finally-names-no-token** ✅ R-Migrate: a pending `finally` that reads a field uses none of the capabilities its handler was given, so a `pub fn` that installs it need not say `l: Log portable`
 
 **R-migrate-glue-token-later** ❌ R-Migrate: its vehicle suspends on a `WorkStealing` that `main` installs (decision 13640).
 
