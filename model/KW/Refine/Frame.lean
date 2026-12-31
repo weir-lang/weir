@@ -532,6 +532,8 @@ theorem fr_noteWrite (q f) : Fr (noteWrite q f) := by unfold noteWrite; fr_tac
 fr_register fr_noteWrite
 theorem fr_noteReachesAll (r) : Fr (noteReachesAll r) := by unfold noteReachesAll; fr_tac
 fr_register fr_noteReachesAll
+theorem fr_noteLent (q f) : Fr (noteLent q f) := by unfold noteLent; fr_tac
+fr_register fr_noteLent
 theorem fr_noteHanded (a t os f) : Fr (noteHanded a t os f) := by unfold noteHanded; fr_tac
 fr_register fr_noteHanded
 theorem fr_takeFooted : Fr takeFooted := by unfold takeFooted; fr_tac
