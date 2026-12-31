@@ -4,7 +4,7 @@
 //~ ERROR R-Par @9
 //~ ERROR R-Par @10
 //~ UNCHECKED violation data-race
-effect E { tail op run(f: fn() -> Unit) -> Unit; }
+effect E { tail op run(f: fn() -> Unit within edges {}) -> Unit; }
 handler P[th: Threads] for E shared cross {
     tail run(f: fn() -> Unit) { par[th] i in 0..2 {
         f()

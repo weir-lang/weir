@@ -1,8 +1,7 @@
-// corpus.md §5.P.1 R-bound-once-result-deps ❌ R-Escape, R-Escape
+// corpus.md §5.P.1 R-bound-once-result-deps ❌ R-Escape
 
-// `fn get[c: Rd]() -> &Int { c.peek() }` is supplied `handler H(r: &Int) for Rd { once peek() cont k { resume k(self.r) } }` with `self.r = &x`. `q = get[h]()` keeps the result past `x`'s block. A capability parameter has no result summary (`results: None`), so its op result may borrow anything of the instance: R-Escape at the store into `q` and at `*q`. Borrow-liveness monitor (§8.10).
-//~ ERROR R-Escape @15
-//~ ERROR R-Escape @18
+// `fn get[c: Rd]() -> &Int { c.peek() }` is supplied `handler H(r: &Int) for Rd { once peek() cont k { resume k(self.r) } }` with `self.r = &x`. `q = get[h]()` keeps the result past `x`'s block. In `get` the op result may borrow anything of the instance; the caller, which knows `h`'s clauses, takes what they lend, what `self.r` borrows: R-Escape where `x` ends (decision 17136). Borrow-liveness monitor (§8.10).
+//~ ERROR R-Escape @14
 //~ UNCHECKED violation borrow-liveness
 effect Rd { once op peek() -> &Int; }
 handler H(r: &Int) for Rd { once peek() cont k { resume k(self.r) } }

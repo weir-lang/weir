@@ -1,0 +1,34 @@
+// surface-only envelope-callback-in-a-par-declared ✅ an op whose callback runs in a `par` declares that it takes no edge, and one it runs beside the `par` may throw
+//~ OUTCOME value true
+use std::result::{catch};
+
+effect Many default migrates cross {
+    fn run(f: fn() within edges {} portable);
+    fn once(f: fn());
+}
+
+handler Two: shared cross for Many with th: Threads {
+    fn run(f) {
+        f();
+        par[th] _i in 0..2 { f() }
+    }
+    // Beside a `par`, not in one: it may throw.
+    fn once(f) {
+        par[th] _i in 0..2 { () };
+        f()
+    }
+}
+
+fn main() -> Bool with Threads {
+    with Two;
+    let n = atomic(0);
+    // It catches its own.
+    run(|| {
+        let r: Result<Unit, Str> = catch(|| throw("in"));
+        if r.is_err() {
+            n.fetch_add(1, SeqCst);
+        }
+    });
+    let r: Result<Unit, Str> = catch(|| once(|| throw("out")));
+    r.is_err() && n.load(SeqCst) == 3
+}
