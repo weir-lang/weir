@@ -4576,7 +4576,7 @@ A `cargo mutants` run over `src/check/*.rs` and `src/interp.rs` against the corp
 
 **R-raw-alloc-fuel-before-memory** ❌ W-Type: an unrelated `let`; unchecked, a raw allocation of 2^24 slots pays its 32768 fuel units before its memory is counted, more than the run has (fuel limit)
 
-**R-raw-alloc-past-max-slots** ❌ W-Type: an unrelated `let`; unchecked, `alloc_raw` of 2^24 + 1 slots, more than the memory limit holds, ends the run (memory limit) before `Refuse` runs
+**R-raw-alloc-past-max-slots** ❌ W-Type: an unrelated `let`; unchecked, `alloc_raw` of 2^24 + 1 slots, more than the memory limit holds, ends the run (memory limit) once `Passes` has granted them
 
 **R-raw-freed-field-bytes** ❌ W-Type: an unrelated `let`; unchecked, a `slice` of a field of a value in a raw slot is read after `free_raw` (accepted inside `unsafe`, where the raw monitor is the guard)
 
@@ -5848,7 +5848,7 @@ The mutation pass over `realloc_raw` (decision 1420): its type without a pointer
 
 **R-realloc-raw-opaque** ❌ R-UnsafeOpaque: `realloc_raw` of a pointer to a closure, handed in as a parameter: moving the slots copies the closure value, which `unsafe` code must never do
 
-**R-realloc-raw-past-max-slots** ❌ W-Type: an unrelated `let`; unchecked, `realloc_raw` to 2^24 + 1 slots, more than the memory limit holds, ends the run (memory limit) before `Refuse` runs
+**R-realloc-raw-past-max-slots** ❌ W-Type: an unrelated `let`; unchecked, `realloc_raw` to 2^24 + 1 slots, more than the memory limit holds, ends the run (memory limit) once `Passes` has granted them
 
 #### K.154 A destruction checks each glue instance's destroyed arguments once (decision 1570)
 
@@ -10827,7 +10827,7 @@ The cases of systems.md §8.7 and §5.7, the verdict changes R-SharedState force
 
 **R-io-op-type-args** ❌ W-Arity: a device op takes no type arguments, so `op_timeout<Int>` as `slot_submit`'s operand is rejected even with no capabilities
 
-**A-io-park-timeout** ✅ R-Device clauses 6 and 7, §4 device clock: `op_park_timeout(d)` under `slot_submit` answers `false` when its timer completes, the device clock moving by `d`, and `true` when a wake reaches its key first, the clock unmoved; a wake of the key after the timer answers `false`. A stop requests the cancel, which the device may grant
+**A-io-park-timeout** ✅ R-Device clauses 6 and 7, §4 device clock: `op_park_timeout(d)` under `slot_submit` answers `false` when its timer completes, the device clock moving by `d`, and `true` when a wake reaches its key first, the clock unmoved; a wake of the key after the timer answers `false`. A stop before its deadline cancels it
 
 **A-io-park-timeout-deadline-order** ✅ R-Device clauses 6 and 10, §4 device clock: a timed park nothing wakes is a timer like `op_timeout`, ordered by its deadline: a one-second park submitted before a one-microsecond timeout completes after it, `false`, the clock ending at one second
 
