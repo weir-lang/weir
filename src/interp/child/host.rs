@@ -12,14 +12,14 @@ pub(in super::super) use none::{HostChild, HostPipe, wait};
     reason = "the playground's engine is not Linux: it starts no child"
 )]
 mod linux {
-    use std::ffi::{OsStr, c_int, c_long, c_short, c_ulong};
+    use std::ffi::{CString, c_int, c_long, c_short, c_ulong};
     use std::fs::File;
     use std::io::{Error, ErrorKind, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use super::super::{ESRCH, RECORD, SIGKILL, Spec, Stream};
     use crate::interp::desc::EIO;
@@ -37,6 +37,8 @@ mod linux {
         fn poll(fds: *mut PollFd, n: c_ulong, ms: c_int) -> c_int;
         fn waitid(kind: c_int, id: u32, info: *mut [c_int; 32], options: c_int) -> c_int;
         fn ioctl(fd: c_int, what: c_ulong, to: *mut c_int) -> c_int;
+        safe fn getpgid(process: c_int) -> c_int;
+        fn signal(signal: c_int, handler: usize) -> usize;
         safe fn kill(process: c_int, signal: c_int) -> c_int;
         safe fn fcntl(fd: c_int, what: c_int, ...) -> c_int;
         safe fn syscall(number: c_long, ...) -> c_long;
@@ -46,6 +48,16 @@ mod linux {
     const F_SETFL: c_int = 4;
     const O_NONBLOCK: c_int = 0x800;
     const PIDFD_OPEN: c_long = 434;
+    const CLOSE_RANGE: c_long = 436;
+    const EXECVEAT: c_long = if cfg!(target_arch = "x86_64") {
+        322
+    } else {
+        281
+    };
+    /// `AT_EMPTY_PATH`.
+    const EMPTY_PATH: c_int = 0x1000;
+    /// `CLOSE_RANGE_CLOEXEC`.
+    const CLOEXEC: c_long = 4;
     const P_PID: c_int = 1;
     /// `WEXITED`, and with `WNOHANG` and `WNOWAIT`, which leaves the child to be waited for.
     const PEEK: c_int = 4 | 1 | 0x0100_0000;
@@ -75,7 +87,7 @@ mod linux {
             })
             .collect();
         // Rounded up, so that a deadline has passed once this says that none came.
-        let begun = std::time::Instant::now();
+        let begun = Instant::now();
         let spent = || i64::try_from(begun.elapsed().as_nanos()).unwrap_or(i64::MAX);
         loop {
             let ms = ns.map_or(-1, |n| {
@@ -172,7 +184,12 @@ mod linux {
         /// Its status, and what its outputs' pipes held as it was first seen, still unread.
         ended: Option<(i64, [usize; 3])>,
         turn: usize,
+        /// When it was last waited for or read from.
+        heard: Instant,
     }
+
+    /// The most of what passes between two reads that is the child's: the rest is the program's.
+    const BETWEEN: Duration = Duration::from_millis(10);
 
     impl HostChild {
         pub(in super::super::super) fn spawn(
@@ -184,20 +201,22 @@ mod linux {
             // is no script has it closed.
             let prog = prog.try_clone().map_err(|e| errno(&e))?;
             let mut head = [0; 2];
-            if std::os::unix::fs::FileExt::read_at(&prog, &mut head, 0).is_ok_and(|n| n == 2)
-                && head == *b"#!"
-            {
-                fcntl(prog.as_raw_fd(), F_SETFD, 0);
-            }
-            let mut c = Command::new(format!("/proc/self/fd/{}", prog.as_raw_fd()));
-            c.arg0(OsStr::from_bytes(&spec.args[0]));
-            c.args(spec.args[1..].iter().map(|a| OsStr::from_bytes(a)));
-            c.env_clear();
-            for v in &spec.vars {
-                let at = v.iter().position(|&b| b == b'=').unwrap_or(v.len());
-                let value = v.get(at + 1..).unwrap_or_default();
-                c.env(OsStr::from_bytes(&v[..at]), OsStr::from_bytes(value));
-            }
+            let script = std::os::unix::fs::FileExt::read_at(&prog, &mut head, 0)
+                .is_ok_and(|n| n == 2)
+                && head == *b"#!";
+            // What the program is given, as `execveat` takes it: the standard library's own start has
+            // a shell run a file that the kernel refuses.
+            let strings = |of: Vec<Vec<u8>>| -> Vec<CString> {
+                of.into_iter()
+                    .filter_map(|s| CString::new(s).ok())
+                    .collect()
+            };
+            let pointers = |of: &[CString]| -> Vec<usize> {
+                of.iter().map(|s| s.as_ptr() as usize).chain([0]).collect()
+            };
+            let given = (strings(spec.args), strings(spec.vars));
+            let (args, vars) = (pointers(&given.0), pointers(&given.1));
+            let mut c = Command::new("program");
             c.current_dir(cwd);
             if spec.group {
                 c.process_group(0);
@@ -209,7 +228,30 @@ mod linux {
             };
             let [i, o, e] = spec.streams.map(stream);
             c.stdin(i).stdout(o).stderr(e);
-            let mut child = c.spawn().map_err(|e| errno(&e))?;
+            let prog_fd = prog.as_raw_fd();
+            // SAFETY: system calls alone, as a process that has one thread of many must keep to, and
+            // `given` outlives the start, whose memory the process has a copy of.
+            unsafe {
+                c.pre_exec(move || {
+                    // What this process ignores, the program does not, and it has the three
+                    // streams of this process's descriptors, a script its own file.
+                    for sig in 1..=64 {
+                        signal(sig, 0);
+                    }
+                    if syscall(CLOSE_RANGE, 3 as c_long, c_long::from(u32::MAX), CLOEXEC) < 0 {
+                        return Err(Error::last_os_error());
+                    }
+                    if script {
+                        fcntl(prog_fd, F_SETFD, 0);
+                    }
+                    let (args, vars) = (args.as_ptr(), vars.as_ptr());
+                    syscall(EXECVEAT, prog_fd, c"".as_ptr(), args, vars, EMPTY_PATH);
+                    Err(Error::last_os_error())
+                });
+            }
+            let started = c.spawn();
+            drop(given);
+            let mut child = started.map_err(|e| errno(&e))?;
             let id = child.id();
             // SAFETY: a descriptor just made, nobody else's.
             let pidfd = match syscall(PIDFD_OPEN, c_long::from(id), 0 as c_long) {
@@ -240,6 +282,7 @@ mod linux {
                 group: spec.group,
                 ended: None,
                 turn: 1,
+                heard: Instant::now(),
             })
         }
 
@@ -256,6 +299,19 @@ mod linux {
 
         pub(in super::super::super) fn ready(&self) -> bool {
             self.ended.is_some() || wait(&self.fds().collect::<Vec<_>>(), Some(0)).is_some()
+        }
+
+        /// Whether it ended.
+        pub(in super::super::super) fn is_over(&self) -> bool {
+            self.ended.is_some() || wait(&[(self.pidfd.as_raw_fd(), 1)], Some(0)).is_some()
+        }
+
+        /// The nanoseconds since the last call or its start, `BETWEEN` at most.
+        pub(in super::super::super) fn passed(&mut self) -> i64 {
+            let now = Instant::now();
+            let since = now.duration_since(self.heard).min(BETWEEN);
+            self.heard = now;
+            since.as_nanos() as i64
         }
 
         /// Sees whether it ended, and leaves it to be waited for: its number is its own till then.
@@ -323,18 +379,25 @@ mod linux {
 
         fn signal(&self, sig: i64) -> Result<(), i64> {
             let id = self.child.id().cast_signed();
-            match kill(if self.group { -id } else { id }, sig as c_int) {
+            let send = |to| match kill(to, sig as c_int) {
                 0 => Ok(()),
                 _ => Err(errno(&Error::last_os_error())),
-            }
+            };
+            // It may have left the group it was to lead.
+            let leads = self.group && getpgid(id) == id;
+            let of_group = if self.group { send(-id) } else { Ok(()) };
+            if leads { of_group } else { send(id) }
         }
     }
 
     /// Its descriptor closed, or its run ended.
     impl Drop for HostChild {
         fn drop(&mut self) {
-            let _ = self.signal(SIGKILL);
-            let _ = self.child.wait();
+            // One that may not be killed, being another user's by now, is left to its own end, and
+            // its entry in the kernel's table to this process's.
+            if self.signal(SIGKILL) != Err(super::super::super::files::EPERM) {
+                let _ = self.child.wait();
+            }
         }
     }
 }
@@ -389,6 +452,14 @@ mod none {
         }
 
         pub(in super::super::super) fn ready(&self) -> bool {
+            match *self {}
+        }
+
+        pub(in super::super::super) fn is_over(&self) -> bool {
+            match *self {}
+        }
+
+        pub(in super::super::super) fn passed(&mut self) -> i64 {
             match *self {}
         }
 

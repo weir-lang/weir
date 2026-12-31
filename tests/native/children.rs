@@ -4,9 +4,10 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use super::common::{OutputWithin, RUN_LIMIT, Scratch};
-use super::{Bin, O2, REAL_BACKENDS, file_analysis, refused};
+use super::{Bin, O2, O2_TSAN, REAL_BACKENDS, file_analysis, refused, tsan_skipped};
 
 /// Each program of the directory that children.weir runs in, but for `sh`: its name, its text and
 /// its mode.
@@ -33,10 +34,19 @@ fn programs() -> Scratch {
     dir
 }
 
-/// What `run` printed in `programs`: `n` children in a row, `bytes` to each output of one.
-fn printed(run: &mut Command, n: &str, bytes: &str) -> String {
+/// What the program that `run` starts printed in `programs`: `n` children in a row, `bytes` to each
+/// output of one. It is started with two signals ignored and a descriptor more, which no child of its
+/// is to have.
+fn printed(run: &Command, n: &str, bytes: &str) -> String {
     let dir = programs();
-    let out = (run.args([n, bytes]).current_dir(dir.join(".")))
+    let out = (Command::new("sh").args(["-c", "trap '' HUP INT; exec \"$@\" 9</dev/null", "sh"]))
+        .arg(run.get_program())
+        .args(run.get_args())
+        .args([n, bytes])
+        .envs(run.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        // What children.weir's `variables` asks for.
+        .envs([("HOME", "/h"), ("USER", "u"), ("LANG", "C")])
+        .current_dir(dir.join("."))
         .output_within(RUN_LIMIT)
         .expect("run");
     assert!(out.stderr.is_empty(), "{out:?}");
@@ -44,18 +54,26 @@ fn printed(run: &mut Command, n: &str, bytes: &str) -> String {
 }
 
 /// A thousand children in a row leave no descriptor and no zombie on either backend, and each end a
-/// child can have is what its `ExitStatus` says.
+/// child can have is what its `ExitStatus` says. ThreadSanitizer, which follows no process that shares
+/// its memory, reports nothing.
 #[test]
 fn children_end_as_they_did() {
     let at = Path::new("tests/native/children.weir");
-    let bin = Bin::of(&file_analysis(at, include_str!("children.weir")), O2);
+    let an = file_analysis(at, include_str!("children.weir"));
+    let bin = Bin::of(&an, O2);
+    let tsan = (!tsan_skipped()).then(|| Bin::of(&an, O2_TSAN));
     for device in REAL_BACKENDS {
         if refused(device) {
             continue;
         }
-        let mut c = Command::new(&bin.path);
-        let got = printed(c.env("WEIR_DEVICE", device.name()), "1000", "10000000");
-        assert_eq!(got, include_str!("children.txt"), "{device:?}");
+        for (bin, n) in [(Some(&bin), "1000"), (tsan.as_ref(), "20")] {
+            let Some(bin) = bin else { continue };
+            let mut c = Command::new(&bin.path);
+            c.env("WEIR_DEVICE", device.name());
+            c.env("TSAN_OPTIONS", "halt_on_error=1");
+            let got = printed(&c, n, "10000000");
+            assert_eq!(got, include_str!("children.txt"), "{device:?} {n}");
+        }
     }
 }
 
@@ -68,7 +86,48 @@ fn an_interpreted_program_has_real_children() {
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/native/children.weir"),
         "--",
     ]);
-    let got = printed(c.env_remove("WEIR_DEVICE"), "10", "200000");
+    let got = printed(&c, "10", "200000");
     let want = concat!(include_str!("children.txt"), "outcome: value ()\ntrace: \n");
     assert_eq!(got, want);
+}
+
+/// A program that halts while two of its threads start children leaves none running.
+#[test]
+fn a_halt_leaves_no_child() {
+    let at = Path::new("tests/native/children_halt.weir");
+    let bin = Bin::of(&file_analysis(at, include_str!("children_halt.weir")), O2);
+    let dir = Scratch::new("children-halt");
+    let sleep = dir.join("sleep");
+    std::fs::copy("/bin/sleep", &sleep).expect("a program");
+    let sleep = sleep.canonicalize().expect("its path");
+    for device in REAL_BACKENDS {
+        if refused(device) {
+            continue;
+        }
+        for i in 0..20 {
+            let out = (Command::new(&bin.path).env("WEIR_DEVICE", device.name()))
+                .current_dir(dir.join("."))
+                .output_within(RUN_LIMIT)
+                .expect("run");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("index out of bounds"), "{out:?}");
+            let runs = |pid: &str| std::fs::read_link(format!("/proc/{pid}/exe"));
+            // One that was killed may end a moment after the program.
+            let left = || {
+                (std::fs::read_dir("/proc").expect("/proc").flatten())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|pid| runs(pid).is_ok_and(|at| at == sleep))
+                    .collect::<Vec<_>>()
+            };
+            let end = Instant::now() + Duration::from_secs(5);
+            while !left().is_empty() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let left = left();
+            for pid in &left {
+                let _ = Command::new("kill").args(["-9", pid]).status();
+            }
+            assert!(left.is_empty(), "{device:?}, run {i}: {left:?} run on");
+        }
+    }
 }

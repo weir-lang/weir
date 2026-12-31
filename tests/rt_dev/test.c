@@ -1296,6 +1296,38 @@ static void child_checks(int way) {
   CHECK(child_recv(way, c, b, sizeof b, 0) == 3 && b[0] == 0, "%s: polled, then none", w);
   dev_close_fd(c);
 
+  /* One that writes on and on is late all the same, and what it wrote is there for who looks. */
+  SH("122", "exec yes", NULL);
+  start = weir_dev_now();
+  static uint8_t much[65536];
+  do {
+    v = child_recv(way, c, much, sizeof much, start + 20000000);
+  } while (v > 0);
+  CHECK(v == -ETIMEDOUT && weir_dev_now() - start < INT64_C(5000000000), "%s: a writer's deadline %ld", w, (long)v);
+  WeirDevOp look = op_of(WEIR_DEV_RECV);
+  look.fd = c;
+  look.buf = much;
+  look.len = sizeof much;
+  look.x = start;
+  int looked = 0;
+  for (int i = 0; i < 2000 && !looked; i++) {
+    looked = weir_dev_try(&look, &v);
+    if (!looked) nanosleep(&(struct timespec){0, 1000000}, NULL);
+  }
+  CHECK(looked == 1 && much[0] == 1, "%s: a try past the deadline: %d", w, looked);
+  dev_close_fd(c);
+
+  /* One that left the group it was to lead dies with its descriptor. */
+  int self = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+  char into[16];
+  snprintf(into, sizeof into, "%d", (int)getpgrp());
+  CHECK(spawn(way, self, "122g", (const char *const[]){"test", "leave-group", into, NULL}, NULL, &c), "%s: itself: errno %ld", w, (long)c);
+  close(self);
+  CHECK(child_recv(way, c, much, sizeof much, INT64_MAX) == 2 && much[1] == 'l', "%s: it left its group", w);
+  start = weir_dev_now();
+  dev_close_fd(c);
+  CHECK(weir_dev_now() - start < INT64_C(5000000000), "%s: its close waited for it", w);
+
   /* A deadline, a signal, and no signal once it ended. */
   SH("122", "exec sleep 1000", NULL);
   start = weir_dev_now();
@@ -1397,7 +1429,12 @@ static void child_checks(int way) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "leave-group")) { /* a child of `child_checks` */
+    setpgid(0, (pid_t)atoi(argv[2]));
+    if (write(1, "l", 1) == 1) sleep(30);
+    return 0;
+  }
   /* Workers 0 and 1 serve the ops below (`wait_key` reaps both); worker 2 starts only to attach. */
   if (weir_dev_init(3, getenv("WEIR_DEVICE")) != 0) {
     fprintf(stderr, "weir_dev_init failed\n");

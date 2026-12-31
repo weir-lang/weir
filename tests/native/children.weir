@@ -32,9 +32,7 @@ fn soon(ms: Int) -> Option<Instant> with Clock {
 fn one(dir: &Dir, what: Str, name: &[u8]) with Alloc portable, Fs, Processes, Stdout {
     match dir.open(name) {
         Ok(prog) => {
-            let c = Command::new(name);
-            c.arg(b"a b");
-            c.var(b"K", b"v=w");
+            let c = Command::new(name).arg(b"a b").var(b"K", b"v=w");
             show(what, c.output(&prog, dir, 100, None))
         },
         Err(e) => println(f"{what}: no file, {e:?}"),
@@ -47,20 +45,14 @@ fn sh(dir: &Dir, text: &[u8], until: Option<Instant>) -> Result<Output, ErrorKin
     Fs,
     Processes,
 {
-    let c = Command::new(b"sh");
-    c.arg(b"-c");
-    c.arg(text);
-    c.own_group();
+    let c = Command::new(b"sh").args(&[b"-c", text]).own_group();
     c.output(&dir.open(b"sh")?, dir, 5, until)
 }
 
 fn talk(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Clock, Fs, Processes, Stdout {
     let prog = dir.open(b"sh")?;
-    let c = Command::new(b"sh");
-    c.arg(b"-c");
-    c.arg(b"read a; echo $a; read a; echo $a; exec cat");
-    c.stdin(Stdio::Piped);
-    c.stdout(Stdio::Piped);
+    let text = b"read a; echo $a; read a; echo $a; exec cat";
+    let c = Command::new(b"sh").args(&[b"-c", text]).stdin(Stdio::Piped).stdout(Stdio::Piped);
     let child = c.spawn(&prog, dir)?;
     let b = [0u8; 64];
     if let Err(e) = child.next(&mut b, soon(5)) { println(f"quiet: {e:?}") };
@@ -75,30 +67,63 @@ fn talk(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc portable, Clock, Fs, Pr
     println(f"{child.wait(None)?}");
     if let Err(e) = child.signal(SIGTERM) { println(f"signal: {e:?}") };
     // Its outputs over, it runs on: neither is its end.
-    let c = Command::new(b"sh");
-    c.arg(b"-c");
-    c.arg(b"exec >&- 2>&-; exec sleep 1000");
-    c.stdout(Stdio::Piped);
-    c.stderr(Stdio::Piped);
+    let c = Command::new(b"sh").args(&[b"-c", b"exec >&- 2>&-; exec sleep 1000"]);
+    let c = c.stdout(Stdio::Piped).stderr(Stdio::Piped);
     let child = c.spawn(&prog, dir)?;
     if let Err(e) = child.wait(soon(50)) { println(f"closed: {e:?}") };
     child.signal(SIGTERM)?;
     println(f"{child.wait(None)?}");
-    let c = Command::new(b"sh");
-    c.arg(b"-c");
-    c.arg(b"exec cat");
-    c.input(b"given\n");
-    show("input", c.output(&prog, dir, 100, None));
+    let cat = Command::new(b"sh").args(&[b"-c", b"exec cat"]);
+    show("input", cat.output(&prog, dir, 100, None));
+    let cat = cat.input(b"given\n");
+    show("input", cat.output(&prog, dir, 100, None));
+    // An input that nobody took is at its end.
+    let cat = cat.stdin(Stdio::Piped);
+    show("piped", cat.output(&prog, dir, 100, None));
+    println(f"piped: {cat.status(&prog, dir, None)?}, {cat.spawn(&prog, dir)?.wait(None)?}");
     Ok(())
+}
+
+// A deadline is one for a program that never stops writing too.
+fn endless(dir: &Dir) with Alloc portable, Clock, Fs, Processes, Stdout {
+    let text = b"while :; do echo yes; done";
+    show("endless", sh(dir, text, soon(50)));
+    if let Ok(prog) = dir.open(b"sh") {
+        let c = Command::new(b"sh").args(&[b"-c", text]).stdout(Stdio::Piped);
+        match c.status(&prog, dir, soon(50)) {
+            Ok(s) => println(f"endless: {s}"),
+            Err(e) => println(f"endless: {e:?}"),
+        }
+    }
+}
+
+// What the child is given of this program's variables: `HOME`, which it was asked to change before all
+// were passed on, `USER`, after, and `LANG`, which stays behind.
+fn variables(dir: &Dir) with Alloc portable, Env, Fs, Processes, Stdout {
+    let c = Command::new(b"sh").args(&[b"-c", b"env | grep -e ^HOME= -e ^USER= -e ^LANG= | sort"]);
+    let c = c.var(b"HOME", b"one").inherit_vars(&[b"LANG"]).var(b"USER", b"two");
+    match dir.open(b"sh") {
+        Ok(prog) => show("variables", c.output(&prog, dir, 100, None)),
+        Err(e) => println(f"variables: {e:?}"),
+    }
+}
+
+// The signals that the child ignores, and its descriptors beside those of the shell's own.
+fn clean(dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
+    let c = Command::new(b"sh").args(
+        &[b"-c", b"grep SigIgn /proc/self/status; exec ls /proc/self/fd"],
+    );
+    match dir.open(b"sh") {
+        Ok(prog) => show("clean", c.output(&prog, dir, 100, None)),
+        Err(e) => println(f"clean: {e:?}"),
+    }
 }
 
 // How many descriptors this process has, one more while it is asked, and how many children beside the
 // one that is.
 fn left(dir: &Dir) -> Result<Output, ErrorKind> with Alloc portable, Fs, Processes {
-    let c = Command::new(b"sh");
-    c.arg(b"-c");
-    c.arg(b"ls /proc/$PPID/fd | wc -l; cat /proc/$PPID/task/*/children | wc -w");
-    c.output(&dir.open(b"sh")?, dir, 100, None)
+    let text = b"ls /proc/$PPID/fd | wc -l; cat /proc/$PPID/task/*/children | wc -w";
+    Command::new(b"sh").args(&[b"-c", text]).output(&dir.open(b"sh")?, dir, 100, None)
 }
 
 fn suite(dir: &Dir, n: Int, bytes: Int) with Alloc portable, Clock, Fs, Processes, Stdout {
@@ -116,12 +141,12 @@ fn suite(dir: &Dir, n: Int, bytes: Int) with Alloc portable, Clock, Fs, Processe
     show("never", sh(dir, b"exec sleep 1000", soon(30)));
     show("leaves", sh(dir, b"sleep 1000 & echo gone; exit 4", soon(20000)));
     if let Err(e) = talk(dir) { println(f"talk: {e:?}") };
+    endless(dir);
+    clean(dir);
     let before = left(dir);
     let good = 0;
     if let Ok(prog) = dir.open(b"sh") {
-        let c = Command::new(b"sh");
-        c.arg(b"-c");
-        c.arg(b":");
+        let c = Command::new(b"sh").args(&[b"-c", b":"]);
         for _ in 0..n {
             if c.output(&prog, dir, 9, None) is Ok(Output { status: ExitStatus::Code(0), .. }) {
                 good +%= 1
@@ -144,6 +169,7 @@ fn main() with Alloc portable, Env, Panic, Reactor, Stdout portable, Sys portabl
         println("-- blocking");
         {
             with command::Blocking;
+            variables(&dir);
             suite(&dir, n, bytes)
         };
         println("-- evented");

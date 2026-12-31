@@ -543,10 +543,10 @@ impl Sim {
     }
 
     // Whether a receive from `fd` is answered now.
-    pub fn receives(&self, fd: Handle) -> Bool with Panic {
+    pub fn receives(&self, fd: Handle, until: i64) -> Bool with Panic {
         match self.desc(fd) {
             Some(Conn(c)) => c.receives(),
-            Some(Child(_) | Pipe(_, 1 | 2)) => self.has_come(fd),
+            Some(Child(_) | Pipe(_, 1 | 2)) => self.has_come(fd, until),
             _ => true,
         }
     }
@@ -640,7 +640,7 @@ impl Sim {
             Listener(l) => l.events(),
             Conn(c) => c.events(),
             Pipe(_, 0) => OUT,
-            Child(_) | Pipe(_, _) => if self.has_come(fd) { IN } else { 0 },
+            Child(_) | Pipe(_, _) => if self.has_come(fd, i64::MAX) { IN } else { 0 },
             _ => IN | OUT,
         };
         Some(has & (mask | ERR | HUP))
@@ -706,9 +706,9 @@ impl Sim {
 
     // When the child that `fd` is of answers a receive from it, or a poll for input, by itself; `None`
     // where it does not, and for any other descriptor.
-    pub fn comes(&self, fd: Handle) -> Option<i64> with Panic {
+    pub fn comes(&self, fd: Handle, until: i64) -> Option<i64> with Panic {
         match self.desc(fd)? {
-            Child(p) => self.procs.at(*p).comes(),
+            Child(p) => self.procs.at(*p).comes(self.clock, until),
             Pipe(p, i) => self.procs.at(*p).pipe_comes(*i),
             _ => None,
         }
@@ -716,11 +716,11 @@ impl Sim {
 
     // The same of a poll for the events `mask`.
     pub fn poll_comes(&self, fd: Handle, mask: i64) -> Option<i64> with Panic {
-        if is_asked(mask) && mask & IN != 0 { self.comes(fd) } else { None }
+        if is_asked(mask) && mask & IN != 0 { self.comes(fd, i64::MAX) } else { None }
     }
 
-    fn has_come(&self, fd: Handle) -> Bool with Panic {
-        self.comes(fd).is_some_and(|t| t <= self.clock)
+    fn has_come(&self, fd: Handle, until: i64) -> Bool with Panic {
+        self.comes(fd, until).is_some_and(|t| t <= self.clock)
     }
 
     // ── Labels ──

@@ -10,8 +10,8 @@
 // A call of the kernel's answers as the kernel does: its value, or an errno below 0.
 use std::raw::{fn_addr, ptr_addr, slice_ptr};
 use rt::futex::{Futex, Word, lock, try_lock, unlock};
-use rt::linux::{CLOSE, CLOSE_RANGE, DUP3, EPOLL_CREATE, EPOLL_CTL, EXECVEAT, EXIT_GROUP, FCHDIR, FCNTL, IOCTL, KILL, MEMFD_CREATE, MMAP, MUNMAP, NANOSLEEP, OPENAT, PIDFD_SEND_SIGNAL, PIPE2, PPOLL, PREAD, PWRITE, READ, SETPGID, SIGACTION, SIGPROCMASK, WAITID, WRITE};
-use rt::op::{EAGAIN, EINTR, EINVAL, ENOSYS, EPERM, Op, RECV};
+use rt::linux::{CLOSE, CLOSE_RANGE, DUP3, EPOLL_CREATE, EPOLL_CTL, EXECVEAT, EXIT_GROUP, FCHDIR, FCNTL, GETPGID, IOCTL, KILL, MEMFD_CREATE, MMAP, MUNMAP, NANOSLEEP, OPENAT, PIDFD_SEND_SIGNAL, PIPE2, PPOLL, PREAD, PWRITE, READ, SETPGID, SIGACTION, SIGPROCMASK, WAITID, WRITE};
+use rt::op::{EAGAIN, EINTR, EINVAL, ENOSYS, EPERM, ETIMEDOUT, Op, RECV};
 use rt::paths::{syscall};
 use rt::sys::{At, Heap, bytes_mut, halt, out_of_memory, zero};
 
@@ -217,6 +217,37 @@ struct Children: forget {
     // Whether the program is confined, whose filter refuses it a process.
     refused: Atomic<u32>,
     first: At<Child>,
+    left: At<Left>,
+    // Starts between their check of `halting` and their place in the list.
+    starts: Atomic<u32>,
+    // Whether the process ends: no child is started any more.
+    halting: Atomic<u32>,
+}
+
+// A child whose close might not kill it and did not wait: each later start and close reaps those that
+// ended since.
+struct Left: forget {
+    pidfd: i32,
+    next: At<Left>,
+}
+
+// Reaps those left that ended. Under `every`.
+fn sweep() with Heap, Kernel {
+    let before: At<Left> = At(0);
+    let at = children().left;
+    while !at.is_none() {
+        let (pidfd, next) = (at.get().pidfd, at.get().next);
+        let w = words(0, 0);
+        let r = third(WAITID, BY_PIDFD, wide(pidfd), &mut w, ENDED | WITHOUT_WAITING, 0);
+        if r == 0 && low(w[2]) == 0 {
+            before = at
+        } else {
+            if before.is_none() { children().left = next } else { before.get().next = next };
+            shut(pidfd);
+            free(at.0)
+        };
+        at = next
+    }
 }
 
 static CHILDREN: Children;
@@ -451,7 +482,7 @@ fn begin(at: usize) -> Result<Process, i32> with Kernel {
         p.reap();
         shut(pidfd);
         let e: i32 = (0 -% failed).wrap();
-        if e != ETXTBSY || TRIES <= tries { return Err(e) };
+        if e != ETXTBSY || TRIES <= tries || children().halting.load(SeqCst) != 0 { return Err(e) };
         tries +%= 1;
         first(NANOSLEEP, &mut words(0, 2_000_000), 0, 0, 0);
     }
@@ -471,20 +502,28 @@ impl Process {
         whole(|| call(WAITID, BY_PIDFD, wide(self.pidfd), 0, ENDED, 0, 0));
     }
 
+    // Sends it `signal`, and the group it leads, which it may have left itself: what its own came to. A
+    // group's leader that ended keeps the group's number until it is reaped, so nothing else is reached.
     fn kill(self, signal: usize) -> i64 with Kernel {
-        if self.leads {
-            call3(KILL, wide(0 -% self.number), signal, 0)
-        } else {
-            call4(PIDFD_SEND_SIGNAL, wide(self.pidfd), signal, 0, 0)
-        }
+        let number = i64::from(self.number);
+        let own = !self.leads || call1(GETPGID, wide(self.number)) != number;
+        let r = if self.leads { call3(KILL, wide(0 -% self.number), signal, 0) } else { 0 };
+        if own { call4(PIDFD_SEND_SIGNAL, wide(self.pidfd), signal, 0, 0) } else { r }
     }
 
-    // Kills it, whole with the group it leads, and reaps it. A group's leader that ended keeps the group's
-    // number until then, so nothing else is reached.
-    fn end(self) with Kernel {
-        self.kill(SIGKILL);
-        self.reap();
-        shut(self.pidfd)
+    // Has the kernel forget it, sent SIGKILL with the answer `r`: at once, or, where it may not be killed,
+    // being another user's by now, once it ended by itself (`sweep`).
+    fn gone(self, r: i64) with Futex, Heap, Kernel {
+        if r != 0 -% i64::from(EPERM) {
+            self.reap();
+            return shut(self.pidfd)
+        };
+        let at: At<Left> = At(malloc(size_of::<Left>()));
+        if at.is_none() { out_of_memory() };
+        lock(every());
+        *at.get() = Left { pidfd: self.pidfd, next: children().left };
+        children().left = at;
+        unlock(every())
     }
 
     // Its status as its record has it, once it ended, which the kernel still remembers.
@@ -591,6 +630,8 @@ fn heed() with Kernel {
 }
 
 fn started(prog: i32, cwd: i32, b: &[u8], t: &Texts, c: &mut Child) -> Result<Unit, i32> with
+    Futex,
+    Heap,
     Kernel requires 4 <= b.len {
     c.epoll = known(call1(EPOLL_CREATE, CLOEXEC))?.wrap();
     let streams = [-1i32; 3];
@@ -619,7 +660,7 @@ fn started(prog: i32, cwd: i32, b: &[u8], t: &Texts, c: &mut Child) -> Result<Un
     let p = made?;
     c.process = p;
     watch(c.epoll, p.pidfd).map(|_| ()).map_err(|e| {
-        p.end();
+        p.gone(p.kill(SIGKILL));
         e
     })
 }
@@ -629,6 +670,21 @@ pub fn spawn(prog: i32, cwd: i32, b: &[u8]) -> Result<i64, i32> with Futex, Heap
     if children().refused.load(Relaxed) != 0 { return Err(EPERM) };
     if b.len() < HEAD { return Err(EINVAL) };
     let t = texts(b)?;
+    children().starts.fetch_add(1, SeqCst);
+    let r = if children().halting.load(SeqCst) != 0 {
+        Err(EAGAIN)
+    } else {
+        listed(prog, cwd, b, &t)
+    };
+    children().starts.fetch_sub(1, SeqCst);
+    free(t.args.0);
+    r
+}
+
+fn listed(prog: i32, cwd: i32, b: &[u8], t: &Texts) -> Result<i64, i32> with
+    Futex,
+    Heap,
+    Kernel requires 12 <= b.len {
     heed();
     let at: At<Child> = At(malloc(size_of::<Child>()));
     if at.is_none() { out_of_memory() };
@@ -639,8 +695,7 @@ pub fn spawn(prog: i32, cwd: i32, b: &[u8]) -> Result<i64, i32> with Futex, Heap
     c.turn = 1;
     // Zeros are no `None`.
     c.status = None;
-    let r = started(prog, cwd, b, &t, c);
-    free(t.args.0);
+    let r = started(prog, cwd, b, t, c);
     if let Err(e) = r {
         shut(c.epoll);
         for fd in &c.pipes { shut(*fd) };
@@ -653,6 +708,7 @@ pub fn spawn(prog: i32, cwd: i32, b: &[u8]) -> Result<i64, i32> with Futex, Heap
     if !all.first.is_none() { all.first.get().back = at };
     all.first = at;
     note(c.epoll, at.0);
+    sweep();
     unlock(every());
     Ok(i64::from(c.epoll))
 }
@@ -698,6 +754,11 @@ impl Child {
         0
     }
 
+    // Whether it is late at `until`: it runs, whatever it wrote. One that writes on and on would never be.
+    fn is_late(&mut self, until: i64) -> Bool with Futex, Kernel {
+        until != i64::MAX && until <= now() && !self.has_ended()
+    }
+
     // Its next record into `to`, with room for its last: the length, or none yet.
     fn next(&mut self, to: &mut [u8]) -> Option<usize> with Kernel {
         loop {
@@ -739,8 +800,11 @@ export "C" fn weir_dev_child_io(op: &Op) -> i64 with Futex, Kernel {
             if op.len < RECORD { return 0 -% i64::from(EINVAL) };
             let held = Word::new(at);
             lock(held);
-            let n = At::<Child>(at).get().next(bytes_mut(op.buf, op.len));
+            let c = At::<Child>(at).get();
+            let late = c.is_late(op.x);
+            let n = if late { None } else { c.next(bytes_mut(op.buf, op.len)) };
             unlock(held);
+            if late { return 0 -% i64::from(ETIMEDOUT) };
             match n {
                 Some(n) => n.wrap(),
                 None => 0 -% i64::from(EAGAIN),
@@ -818,26 +882,45 @@ pub fn kill(fd: i32, signal: i64) -> Result<i64, i32> with Futex, Kernel {
 pub fn closing(fd: i32) with Futex, Heap, Kernel {
     let at = what(fd);
     if at == 0 { return };
+    let r = 0i64;
     lock(every());
     note(fd, 0);
     if at != END {
+        // Killed while a halt still finds it.
+        r = At::<Child>(at).get().process.kill(SIGKILL);
         let (next, back) = (At::<Child>(at).get().next, At::<Child>(at).get().back);
         if !next.is_none() { next.get().back = back };
         if back.is_none() { children().first = next } else { back.get().next = next }
     };
+    sweep();
     unlock(every());
     if at == END { return };
     let c = At::<Child>(at).get();
-    c.process.end();
+    c.process.gone(r);
     for p in &c.pipes { shut(*p) };
     free(at)
 }
 
+// The most a process that ends waits for each of the two, in milliseconds.
+const PATIENCE: u32 = 500;
+
+fn pauses(waited: &mut u32) with Kernel {
+    first(NANOSLEEP, &mut words(0, 1_000_000), 0, 0, 0);
+    *waited +%= 1
+}
+
 // The process ends: so does each child, which nobody reaps any more.
 export "C" fn weir_dev_children_end() with Futex, Kernel {
+    children().halting.store(1, SeqCst);
+    // What has begun to start comes to the list or to nothing, and a thread has the lock for a moment. A
+    // fault's handler may stand on the one that does either: no wait here is for ever.
+    let waited = 0u32;
+    while children().starts.load(SeqCst) != 0 && waited < PATIENCE { pauses(&mut waited) };
     if children().any.load(Acquire) == 0 { return };
-    // A fault's handler may come here on a thread that has the lock.
-    if !try_lock(every()) { return };
+    while !try_lock(every()) {
+        if PATIENCE *| 2 <= waited { return };
+        pauses(&mut waited)
+    };
     let at = children().first;
     while !at.is_none() {
         at.get().process.kill(SIGKILL);

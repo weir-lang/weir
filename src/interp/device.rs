@@ -686,7 +686,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if !op.tries() {
             return ill(format!("`sys_try` does not take `{}`", op.name()));
         }
-        let done = self.enabled_on(self.ask(op, &vals)?) && !self.choose(Choice::WouldBlock);
+        let ask = self.ask(op, &vals)?;
+        let done = self.enabled_on(Ask { until: None, ..ask }) && !self.choose(Choice::WouldBlock);
         if !done {
             return Ok(Mode::Ret(self.option_val(op.result(), None)));
         }

@@ -59,6 +59,10 @@ pub fn call(m: &mut Machine, b: Builtin, args: &Buf<Value>, caps: &Buf<Value>) -
         builtin::Op::Sys(MapBytes) => Next::Value(request::mapped(m, args[0])),
         builtin::Op::Sys(Try) => {
             let op = asked(c, b);
+            // A child's receive reads its deadline, which one attempt does not have.
+            let whole: Buf<Value> = Buf::from_slice(args);
+            if op.op is builtin::Op::Device(Recv) { whole[2] = Value::Int(i64::MAX) };
+            let args = &whole;
             hears(m, Some((op, &args[..])), Some(0));
             // A full buffer of the kernel's refuses one that could go on.
             if !request::enabled(m, op.op, &args[..]) || choose(m, Choice::WouldBlock) {
@@ -258,10 +262,7 @@ fn hears(m: &mut Machine, x: Option<(Builtin, &[Value])>, until: Option<i64>) ->
         any = true;
         for c in &mut m.device.children { if c.0 == w.0 { c.1 |= *e } }
     };
-    // One that only looks takes no time.
-    if any && until.is_none_or(|u| now < u) {
-        m.device.sim.clock_to((now +| took).min(until ?? i64::MAX))
-    };
+    if any { m.device.sim.clock_to((now +| took).min(until.filter(|u| now < *u) ?? i64::MAX)) };
     any
 }
 

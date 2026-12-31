@@ -6948,7 +6948,8 @@ static int64_t proc_from(const SimProc *c, int k) { return c->nwhen[k] ? c->when
 // When a receive from child or pipe `d` is answered, INT64_MAX where nothing it does by itself will: of
 // a child its next write to a pipe nobody took, or its end; of a pipe its next write, or its end
 // where the child left nobody with the other side.
-static int64_t child_comes(const WeirDesc *d) {
+// A child that runs is late from `until` on, whatever it wrote.
+static int64_t child_comes(const WeirDesc *d, int64_t until) {
     const SimProc *c = &procs[d->proc];
     if (d->kind == DESC_PIPE) {
         if (d->stream == 0) return INT64_MAX;
@@ -6957,7 +6958,8 @@ static int64_t child_comes(const WeirDesc *d) {
     }
     int64_t at = c->end;
     for (int k = 0; k < 2; k++) {
-        if (c->held[k + 1] && proc_from(c, k) < at) at = proc_from(c, k);
+        int64_t from = proc_from(c, k);
+        if (c->held[k + 1] && from < at && from < until && sim_clock < until) at = from;
     }
     return at;
 }
@@ -6967,7 +6969,7 @@ int64_t weir_rt_sim_comes(const WeirPending *p) {
     const WeirDesc *d = desc_open(pending_fd(p));
     if (!d || (d->kind != DESC_CHILD && d->kind != DESC_PIPE)) return INT64_MAX;
     if (p->op == WEIR_DEV_POLL && weir_dev_operand_err(p->op, p->x, p->y, NULL, 0)) return INT64_MAX;
-    return child_comes(d);
+    return child_comes(d, p->op == WEIR_DEV_RECV ? p->x : INT64_MAX);
 }
 
 static uint32_t sim_u32(const uint8_t *b) {
@@ -7088,6 +7090,7 @@ static int sim_child_send(const WeirDesc *d, const uint8_t *b, size_t len) {
     SimProc *c = &procs[d->proc];
     if (d->kind == DESC_CHILD) return ENOTSOCK;
     if (d->stream != 0) return EBADF;
+    if (len == 0) return 0;
     if (c->end <= sim_clock) return EPIPE;
     proc_feed(c, b, len);
     return 0;
@@ -7169,7 +7172,7 @@ static int64_t sim_polled(const WeirDesc *d, int64_t mask) {
     int64_t has = WEIR_DEV_POLLIN | WEIR_DEV_POLLOUT;
     if (d->kind == DESC_CHILD || d->kind == DESC_PIPE) {
         int fed = d->kind == DESC_PIPE && d->stream == 0;
-        has = fed ? WEIR_DEV_POLLOUT : child_comes(d) <= sim_clock ? WEIR_DEV_POLLIN : 0;
+        has = fed ? WEIR_DEV_POLLOUT : child_comes(d, INT64_MAX) <= sim_clock ? WEIR_DEV_POLLIN : 0;
     } else if (d->kind == DESC_LISTENER) {
         has = d->stopped ? WEIR_DEV_POLLOUT | WEIR_DEV_POLLHUP : d->npend > 0 ? WEIR_DEV_POLLIN : 0;
     } else if (d->kind == DESC_CONN) {
@@ -7192,7 +7195,7 @@ uint8_t weir_rt_sim_enabled(const WeirPending *p) {
     }
     case WEIR_DEV_RECV: {
         const WeirDesc *c = desc_open(pending_fd(p));
-        if (c && (c->kind == DESC_CHILD || (c->kind == DESC_PIPE && c->stream != 0))) return child_comes(c) <= sim_clock;
+        if (c && (c->kind == DESC_CHILD || (c->kind == DESC_PIPE && c->stream != 0))) return child_comes(c, p->x) <= sim_clock;
         return !c || c->kind != DESC_CONN || sim_receives(c);
     }
     case WEIR_DEV_POLL: {
@@ -8742,7 +8745,8 @@ void weir_rt_sys_run(int64_t op, void *a, void *b, int64_t len, void *b2, int64_
 // non-blocking syscall on this thread, with no runtime lock, worker or ring; EAGAIN answers 0.
 uint8_t weir_rt_sys_try(int64_t op, void *a, void *b, int64_t len, void *b2, int64_t len2,
                         int64_t x, int64_t y, WeirResult *out) {
-    WeirPending p = {op, a, b, len, b2, len2, x, y};
+    // A child's receive reads its deadline, which one attempt does not have.
+    WeirPending p = {op, a, b, len, b2, len2, op == WEIR_DEV_RECV ? INT64_MAX : x, y};
     if (dev_real) {
         WeirDevOp dop = dev_op_of(&p);
         int64_t val = 0;

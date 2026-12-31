@@ -31,11 +31,7 @@ fn run(dir: &Dir, name: &[u8]) with Alloc portable, Fs, Processes, Stdout {
         Ok(p) => p,
         Err(e) => return println(f"{name:?}: no file, {e:?}"),
     };
-    let c = Command::new(name);
-    c.arg(b"a b");
-    c.arg(b"");
-    c.var(b"K", b"v=w");
-    c.input(b"in");
+    let c = Command::new(name).arg(b"a b").arg(b"").var(b"K", b"v=w").input(b"in");
     show(name, c.output(&prog, dir, 12, None))
 }
 
@@ -53,23 +49,28 @@ const NAMES: [&[u8]; 8] = [
 fn suite(dir: &Dir) with Alloc portable, Fs, Processes, Stdout {
     for name in &NAMES { run(dir, *name) };
     if let Ok(prog) = dir.open(b"told") {
-        let c = Command::new(b"told");
-        c.arg(b"a\0b");
+        let c = Command::new(b"told").arg(b"a\0b");
         show(b"a NUL", c.output(&prog, dir, 9, None));
-        let c = Command::new(b"told");
-        c.var(b"a=b", b"");
+        let c = Command::new(b"told").var(b"a=b", b"");
         show(b"a name", c.output(&prog, dir, 9, None));
+        // The last word on a variable is the one that counts.
+        let c = Command::new(b"v").var(b"A", b"1").var(b"AB", b"2").var(b"A", b"3").var(b"B", b"4");
+        show(b"set twice", c.var(b"AB", b"5").output(&prog, dir, 99, None));
         // An output nobody asked for goes nowhere.
-        let c = Command::new(b"told");
-        c.stdout(Stdio::Null);
+        let c = Command::new(b"told").stdout(Stdio::Null);
         match c.status(&prog, dir, None) {
             Ok(s) => println(f"status: {s}"),
             Err(e) => println(f"status: {e:?}"),
-        }
+        };
+        // An input that nobody took is at its end, or `cat` would wait for ever.
+        let c = Command::new(b"told").stdin(Stdio::Piped);
+        show(b"piped", c.output(&prog, dir, 5, None));
+        if let Ok(s) = c.status(&prog, dir, None) { println(f"piped: {s}") };
+        if let Ok(c) = c.spawn(&prog, dir) && let Ok(s) = c.wait(None) { println(f"piped: {s}") }
     }
 }
 
-fn find(dirs: &[Dir], name: &[u8]) with Fs, Stdout {
+fn find(dirs: &[&Dir], name: &[u8]) with Fs, Stdout {
     match find_program(dirs, name) {
         Ok(_) => println(f"{name:?} is there"),
         Err(e) => println(f"{name:?}: {e:?}"),
@@ -98,7 +99,8 @@ fn main() with Alloc portable, Panic, Reactor, Stdout, Sys {
     };
     let _ = sys_run(op_mkdirat(dir.fd(), b"bin", 0o755));
     put(&dir, b"bin/tool", b"#!sim\n", 0o755);
-    let path = [dir.open_dir(b"bin").expect("bin"), dir];
+    let bin = dir.open_dir(b"bin").expect("bin");
+    let path = [&bin, &dir];
     for name in [b"tool", b"true", b"data", b"none", b"bin/tool", b""] { find(&path, name) }
 }
 
@@ -110,10 +112,14 @@ fn main() with Alloc portable, Panic, Reactor, Stdout, Sys {
 //> b"long": exit status 0, b"xxxxxxxxxxxx", b"xxxxxxxxxxxx" and more
 //> b"none": no file, NotFound
 //> b"data": PermissionDenied
-//> b"junk": Uncategorized(8)
+//> b"junk": ExecFormatError
 //> b"a NUL": InvalidInput
 //> b"a name": InvalidInput
+//> b"set twice": exit status 7, b"v\nA=3\nB=4\nAB=5\n", b"oops\n"
 //> status: exit status 7
+//> b"piped": exit status 7, b"told\n", b"oops\n"
+//> piped: exit status 7
+//> piped: exit status 7
 //> evented
 //> b"true": exit status 0, b"", b""
 //> b"false": exit status 1, b"", b""
@@ -122,10 +128,14 @@ fn main() with Alloc portable, Panic, Reactor, Stdout, Sys {
 //> b"long": exit status 0, b"xxxxxxxxxxxx", b"xxxxxxxxxxxx" and more
 //> b"none": no file, NotFound
 //> b"data": PermissionDenied
-//> b"junk": Uncategorized(8)
+//> b"junk": ExecFormatError
 //> b"a NUL": InvalidInput
 //> b"a name": InvalidInput
+//> b"set twice": exit status 7, b"v\nA=3\nB=4\nAB=5\n", b"oops\n"
 //> status: exit status 7
+//> b"piped": exit status 7, b"told\n", b"oops\n"
+//> piped: exit status 7
+//> piped: exit status 7
 //> b"tool" is there
 //> b"true" is there
 //> b"data": PermissionDenied

@@ -49,11 +49,16 @@ pub struct Reached {
     // Under an overlay, what `World.overlaid` and `World.held` answered, by the directory's number, `/`
     // and the path; a record's by the number alone.
     read: HashMap<Buf<u8>, Result<Buf<u8>, Int>>,
+    // When `World.hears` last answered, by the host's clock.
+    heard: Int,
 }
+
+// The most of what passes between two waits for a child that is the child's: the rest is the program's.
+const BETWEEN: Int = 10_000_000;
 
 impl Reached {
     pub fn nothing() -> Reached with Sys, Alloc {
-        Reached { open: None, read: HashMap::new() }
+        Reached { open: None, read: HashMap::new(), heard: sys_run(op_now()) }
     }
 }
 
@@ -324,7 +329,7 @@ pub handler Process(
                         Lock => sys_run(op_lock(d, n)).map(done),
                         Kill => sys_run(op_kill(d, n)).map(done),
                         // `hears` found it ready.
-                        Recv => sys_run(op_recv(d, to, 0)).map(count),
+                        Recv => sys_run(op_recv(d, to, n)).map(count),
                         Send => sys_run(op_send(d, a, 0)).map(count),
                         _ => return None,
                     }),
@@ -337,8 +342,11 @@ pub handler Process(
         })
     }
     fallible fn hears(of, most, got) {
-        let begun = sys_run(op_now());
-        let end = begun +| most.wrap::<Int>();
+        let asked = sys_run(op_now());
+        // One that always has more is never waited for, and takes its time all the same.
+        let begun = self.reached.heard.max(asked - BETWEEN);
+        self.reached.heard = asked;
+        let end = asked +| most.wrap::<Int>();
         loop {
             got.clear();
             let any = false;
@@ -349,7 +357,10 @@ pub handler Process(
             };
             let now = sys_run(op_now());
             let Some(w) = of.first() else { return 0 };
-            if any || end <= now { return (now - begun).wrap::<i64>() };
+            if any || end <= now {
+                self.reached.heard = now;
+                return (now - begun).wrap::<i64>()
+            };
             // Of several, the first is waited for a while at a time.
             events(&self.reached.open, *w, if of.len() == 1 { end } else { end.min(now +| WHILE) });
         }

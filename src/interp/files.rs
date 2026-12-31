@@ -29,7 +29,7 @@ use meta::{Meta, host_stat};
 
 pub(super) const ENOENT: i64 = 2;
 pub(super) const EBADF: i64 = 9;
-const EPERM: i64 = 1;
+pub(super) const EPERM: i64 = 1;
 pub(super) const EAGAIN: i64 = 11;
 const EEXIST: i64 = 17;
 const EOPNOTSUPP: i64 = 95;

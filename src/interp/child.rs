@@ -108,9 +108,8 @@ enum Step {
 fn script(file: &[u8], spec: &Spec) -> Result<Vec<Step>, i64> {
     let text = file.strip_prefix(b"#!sim\n").ok_or(ENOEXEC)?;
     let listed = |all: &[Vec<u8>]| {
-        let mut out = all.join(&b'\n');
-        out.push(b'\n');
-        out
+        let lines = all.iter().flat_map(|s| s.iter().chain(b"\n"));
+        lines.copied().collect::<Vec<u8>>()
     };
     let number = |b: &[u8], most: i64| {
         (std::str::from_utf8(b).ok())
@@ -309,11 +308,13 @@ impl Proc {
             .find(|&k| self.held[k + 1] && self.out[k].from().is_some_and(|t| t <= now))
     }
 
-    /// When there is a record of it: what it wrote to a pipe nobody took, or its end.
-    fn comes(&self) -> Option<i64> {
+    /// When there is a record of it, asked at `now`: what it wrote to a pipe nobody took, or its
+    /// end. One that runs is late from `until` on, whatever it wrote.
+    fn comes(&self, now: i64, until: Option<i64>) -> Option<i64> {
         ([0, 1].into_iter())
             .filter(|&k| self.held[k + 1])
             .filter_map(|k| self.out[k].from())
+            .filter(|&t| until.is_none_or(|u| t < u && now < u))
             .chain(self.end.map(|e| e.0))
             .min()
     }
@@ -365,7 +366,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         };
         let (p, of) = self.proc(ask.fd.filter(|_| input)?)?;
         match of {
-            Of::Whole => p.comes(),
+            Of::Whole => {
+                let until = ask.until.filter(|_| ask.op == DeviceOp::Recv);
+                p.comes(self.device_clock[0], until)
+            }
             Of::Pipe(0) => None,
             Of::Pipe(i) => p.pipe_comes(i - 1),
         }
@@ -388,7 +392,15 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             _ if poll_mask_ok(ask.mask) => ask.mask,
             _ => return true,
         };
-        let polled = ask.fd.and_then(|f| self.child_polled(f, events));
+        let late = ask.op == DeviceOp::Recv && ask.until.is_some_and(|u| u <= self.device_clock[0]);
+        let polled = match ask.fd.map(|f| &self.fds[f]) {
+            // One that runs is late, whatever it wrote.
+            Some(Desc::HostChild(c)) if late && !c.is_over() => Some(0),
+            Some(Desc::Child(_, Of::Whole)) if late => Some(i64::from(
+                self.comes(ask).is_some_and(|t| t <= self.device_clock[0]),
+            )),
+            _ => ask.fd.and_then(|f| self.child_polled(f, events)),
+        };
         // An end that has no such side refuses at once.
         let refused = match ask.fd.map(|f| &self.fds[f]) {
             Some(Desc::Child(_, of)) => matches!(
@@ -430,6 +442,11 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let Some(took) = host::wait(&fds, until.map(|u| u.saturating_sub(now))) else {
             return false;
         };
+        for f in 0..self.fds.len() {
+            if let Desc::HostChild(c) = &mut self.fds[f] {
+                c.passed();
+            }
+        }
         self.clock_to(now.saturating_add(took).min(until.unwrap_or(i64::MAX)));
         true
     }
@@ -485,7 +502,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 let now = self.device_clock[0];
                 let (p, of) = self.proc(f)?;
                 match of {
-                    Of::Whole => (p.comes().is_some_and(|t| t <= now), false),
+                    Of::Whole => (p.comes(now, None).is_some_and(|t| t <= now), false),
                     Of::Pipe(0) => (false, true),
                     Of::Pipe(i) => (p.pipe_comes(i - 1).is_some_and(|t| t <= now), false),
                 }
@@ -582,7 +599,13 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             Desc::HostChild(_) | Desc::Child(_, Of::Whole) if want < RECORD => {
                 return Some(Err(EINVAL));
             }
-            Desc::HostChild(c) => return Some(c.next(want)),
+            Desc::HostChild(c) => {
+                let r = c.next(want);
+                // One that always has more is never waited for, and takes its time all the same.
+                let passed = c.passed();
+                self.clock_to(now.saturating_add(passed));
+                return Some(r);
+            }
             Desc::HostPipe(c) => return Some(c.read(want)),
             _ => {}
         }
@@ -616,6 +639,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         let (p, of) = self.proc_mut(f)?;
         Some(match of {
+            Of::Pipe(0) if b.is_empty() => Ok(0),
             Of::Pipe(0) if p.ended(now).is_some() => Err(EPIPE),
             Of::Pipe(0) => {
                 p.feed(Some(b), now);
@@ -704,7 +728,7 @@ mod tests {
     fn a_child_is_what_it_did_by_now() {
         let mut p = play(b"out a\nsleep 5\nerr b\nsleep 5\nout c\nexit 3", PIPES, b"");
         assert_eq!(
-            (p.comes(), p.next(10), p.next(9)),
+            (p.comes(0, None), p.next(10), p.next(9)),
             (Some(10), Some(0), None)
         );
         assert_eq!(p.out[0].len(14, 100), 2);
@@ -716,7 +740,7 @@ mod tests {
             (Some(271), 2, 2)
         );
         let mut p = play(b"sleep 1\ntrap\nhang", PIPES, b"");
-        assert_eq!(p.comes(), None);
+        assert_eq!(p.comes(0, None), None);
         p.signal(SIGTERM, 11);
         assert_eq!(p.ended(11), None);
         p.signal(SIGKILL, 12);

@@ -252,7 +252,11 @@ fn hosted(m: &mut Machine, d: Device, args: &[Value], by: For) -> Option<Result<
             unmapped(m, handle(m, args[0]));
             m.device.children.retain(|c| c.0 != fd)
         },
-        Recv if is_child => to = Some(args[1]),
+        Recv if is_child => {
+            to = Some(args[1]);
+            // Its deadline, by the clock here: past, or not.
+            n = if int(args[2]) <= m.device.sim.now() { 0 } else { i64::MAX }
+        },
         Send if is_child => a = view(m, args[1]),
         Cwd | Size | Sync | Realtime => (),
         // No other descriptor of the host's is a socket.
@@ -427,8 +431,11 @@ fn asked(m: &mut Machine, d: Device, args: &[Value], by: For) -> Result<Got, Ref
         Send => {
             let fd = handle(m, args[0]);
             let from = span(m, args[1]);
-            let n = m.device.sim.send_room(fd, usize::from(from.len)) ?? 0;
-            let n = moved(m, n, by.moves);
+            // One it would refuse is sent whole, which is why.
+            let n = match m.device.sim.send_room(fd, usize::from(from.len)) {
+                Some(n) => moved(m, n, by.moves),
+                None => usize::from(from.len),
+            };
             let b: Buf<u8> = Buf::new();
             read(m, from.part(0, u32::try_from(n) ?? 0), &mut b);
             catch(|| Got::Count(m.device.sim.send(fd, &b)))
@@ -649,7 +656,7 @@ pub fn until(d: builtin::Op, args: &[Value]) -> Option<i64> with Alloc, Throw<St
 // When a simulated child completes `d` on `args`, a wait for it, by itself; `None` for never.
 pub fn comes(m: &Machine, d: builtin::Op, args: &[Value]) -> Option<i64> with Stepping {
     match d {
-        builtin::Op::Device(Recv) => m.device.sim.comes(handle(m, args[0])),
+        builtin::Op::Device(Recv) => m.device.sim.comes(handle(m, args[0]), int(args[2])),
         builtin::Op::Device(Poll) => m.device.sim.poll_comes(handle(m, args[0]), int(args[1])),
         _ => None,
     }
@@ -672,7 +679,7 @@ pub fn enabled(m: &Machine, d: builtin::Op, args: &[Value]) -> Bool with Steppin
     if listens(m, d, args).is_some() { return false };
     match d {
         builtin::Op::Device(Accept) => m.device.sim.accepts(handle(m, args[0])),
-        builtin::Op::Device(Recv) => m.device.sim.receives(handle(m, args[0])),
+        builtin::Op::Device(Recv) => m.device.sim.receives(handle(m, args[0]), int(args[2])),
         // One of the host's, which is none of the device's, is ready but for a child (`listens`).
         builtin::Op::Device(Poll) => m.device.sim.polls(handle(m, args[0]), int(args[1])),
         _ => true,

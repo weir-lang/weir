@@ -2156,6 +2156,14 @@ struct Child {
   Child *next, **at;
 };
 
+/* A child whose close may not kill it (EPERM: it is another user's by now) and does not wait: each
+ * later start and close reaps those that ended since, under `g_child_lock`. */
+typedef struct ChildLeft ChildLeft;
+struct ChildLeft {
+  int pidfd;
+  ChildLeft *next;
+};
+
 /* The cell of a pipe's end. */
 static Child g_child_end;
 
@@ -2163,7 +2171,12 @@ enum { CHILD_CHUNK = 4096, CHILD_CHUNKS = 1 << 16 };
 static Child **g_child_of[CHILD_CHUNKS];
 /* The children not closed, under `g_child_lock`, as every change of a cell is. */
 static Child *g_children;
+static ChildLeft *g_children_left;
 static pthread_mutex_t g_child_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Starts between their check of `g_child_halting` and their place in `g_children` (atomic). */
+static int g_child_starts;
+/* 1 once the process ends (atomic): no child is started any more. */
+static int g_child_halting;
 /* 1 once the process started one (atomic): until then no descriptor is looked up. */
 static int g_child_any;
 /* 1 in a confined program, whose filter refuses it a process. */
@@ -2240,14 +2253,25 @@ typedef struct {
   int err;
 } ChildStart;
 
+/* ThreadSanitizer is in no process that shares its memory with another: there the new process has a copy
+ * of it, but for the page `ChildStart` is in, and its code is not instrumented. */
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define CHILD_COPIED 1
+#endif
+#endif
+#ifndef CHILD_COPIED
+#define CHILD_COPIED 0
+#endif
+
 /* `fd`, or a copy of it past the standard streams, which the new process is about to replace. */
-static int child_above(int fd) {
-  return fd < 0 || fd > 2 ? fd : fcntl(fd, F_DUPFD_CLOEXEC, 3);
+__attribute__((no_sanitize("thread"))) static int child_above(int fd) {
+  return fd < 0 || fd > 2 ? fd : (int)syscall(__NR_fcntl, fd, F_DUPFD_CLOEXEC, 3);
 }
 
-/* The new process, on a stack of its own in this one's memory while the thread that made it is held
- * (CLONE_VFORK): system calls alone, with every signal blocked. */
-static int child_main(void *arg) {
+/* The new process while the thread that made it is held (CLONE_VFORK): system calls alone, with every
+ * signal blocked. */
+__attribute__((no_sanitize("thread"))) static int child_main(void *arg) {
   ChildStart *s = arg;
   /* The kernel's `struct sigaction` of a default action. An ignored signal would stay ignored in
    * the program, SIGPIPE above all. */
@@ -2257,19 +2281,19 @@ static int child_main(void *arg) {
     if (sig != SIGKILL && sig != SIGSTOP) syscall(__NR_rt_sigaction, sig, normal, NULL, sizeof none);
   }
   int prog = child_above(s->prog), cwd = child_above(s->cwd), streams[3];
-  int ok = prog >= 0 && cwd >= 0 && (!s->group || setpgid(0, 0) == 0);
+  int ok = prog >= 0 && cwd >= 0 && (!s->group || syscall(__NR_setpgid, 0, 0) == 0);
   for (int i = 0; ok && i < 3; i++) ok = (streams[i] = child_above(s->streams[i])) >= 0 || s->streams[i] < 0;
-  for (int i = 0; ok && i < 3; i++) ok = streams[i] < 0 || dup2(streams[i], i) >= 0;
-  if (ok && fchdir(cwd) == 0) {
+  for (int i = 0; ok && i < 3; i++) ok = streams[i] < 0 || syscall(__NR_dup3, streams[i], i, 0) >= 0;
+  if (ok && syscall(__NR_fchdir, cwd) == 0) {
     if (syscall(__NR_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC) < 0) {
       if (errno == EINVAL) errno = ENOSYS; /* before Linux 5.11 */
-    } else if (!s->script || fcntl(prog, F_SETFD, 0) == 0) {
+    } else if (!s->script || syscall(__NR_fcntl, prog, F_SETFD, 0) == 0) {
       syscall(__NR_rt_sigprocmask, SIG_SETMASK, &none, NULL, sizeof none);
       syscall(__NR_execveat, prog, "", s->spec->argv, s->spec->envp, AT_EMPTY_PATH);
     }
   }
   s->err = errno;
-  _exit(127);
+  for (;;) syscall(__NR_exit_group, 127);
 }
 
 #define CHILD_STACK 65536
@@ -2279,17 +2303,29 @@ static int child_main(void *arg) {
  * just wrote and closed a program among them. */
 #define CHILD_BUSY_MS 200
 
+/* The most a process that ends waits for each of the two, in milliseconds. */
+#define CHILD_END_MS 500
+
 /* Starts the process, which runs its program once this returns 0. */
-static int child_clone(ChildStart *s, Child *c) {
-  char *stack = mmap(NULL, CHILD_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+static int child_clone(const ChildStart *start, Child *c) {
+  /* What it is told at the start of its stack. */
+  char *stack = mmap(NULL, CHILD_STACK, PROT_READ | PROT_WRITE,
+                     (CHILD_COPIED ? MAP_SHARED : MAP_PRIVATE) | MAP_ANONYMOUS, -1, 0);
   if (stack == MAP_FAILED) return errno;
+  ChildStart *s = (ChildStart *)(void *)stack;
+  *s = *start;
   const uint64_t all = ~UINT64_C(0);
   uint64_t old;
   int err;
   for (int waited = 0;; waited += 2) {
     s->err = 0;
     syscall(__NR_rt_sigprocmask, SIG_SETMASK, &all, &old, sizeof all);
+#if CHILD_COPIED
+    c->pid = (pid_t)syscall(__NR_clone, CLONE_VFORK | CLONE_PIDFD | SIGCHLD, NULL, &c->pidfd, NULL, NULL);
+    if (c->pid == 0) child_main(s);
+#else
     c->pid = clone(child_main, stack + CHILD_STACK, CLONE_VM | CLONE_VFORK | CLONE_PIDFD | SIGCHLD, s, &c->pidfd);
+#endif
     err = c->pid < 0 ? errno : s->err;
     syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old, NULL, sizeof old);
     if (err && c->pid >= 0) {
@@ -2297,7 +2333,7 @@ static int child_clone(ChildStart *s, Child *c) {
       close(c->pidfd);
     }
     if (err) c->pidfd = -1;
-    if (err != ETXTBSY || waited >= CHILD_BUSY_MS) break;
+    if (err != ETXTBSY || waited >= CHILD_BUSY_MS || __atomic_load_n(&g_child_halting, __ATOMIC_SEQ_CST)) break;
     nanosleep(&(struct timespec){0, 2000000}, NULL);
   }
   munmap(stack, CHILD_STACK);
@@ -2328,12 +2364,44 @@ static int child_watch(const Child *c, int fd) {
   return epoll_ctl(c->fd, EPOLL_CTL_ADD, fd, &e) < 0 ? errno : 0;
 }
 
-/* Kills child `c`, whole with the group it leads, and has the kernel forget it. A group's leader that
- * ended keeps the group's number until then, so nothing else is reached. */
-static void child_end(const Child *c) {
-  if (c->group) kill(-c->pid, SIGKILL);
-  else syscall(__NR_pidfd_send_signal, c->pidfd, SIGKILL, NULL, 0);
-  while (waitid(CHILD_P_PIDFD, (id_t)c->pidfd, NULL, WEXITED) < 0 && errno == EINTR) {}
+/* Sends `sig` to child `c` and to the group it leads, which the child itself may have left. A group's
+ * leader that ended keeps the group's number until it is reaped, so nothing else is reached. 0, or the
+ * errno of the child's own. */
+static int child_signal(const Child *c, int sig) {
+  int own = !c->group || getpgid(c->pid) != c->pid;
+  if (c->group && kill(-c->pid, sig) < 0 && !own) return errno;
+  return own && syscall(__NR_pidfd_send_signal, c->pidfd, sig, NULL, 0) < 0 ? errno : 0;
+}
+
+/* Reaps those of `g_children_left` that ended. Under `g_child_lock`. */
+static void child_sweep(void) {
+  for (ChildLeft **at = &g_children_left; *at;) {
+    ChildLeft *l = *at;
+    siginfo_t si = {0};
+    if (waitid(CHILD_P_PIDFD, (id_t)l->pidfd, &si, WEXITED | WNOHANG) == 0 && si.si_pid == 0) {
+      at = &l->next;
+      continue;
+    }
+    *at = l->next;
+    close(l->pidfd);
+    free(l);
+  }
+}
+
+/* Has the kernel forget child `c`, sent SIGKILL with the answer `err`: at once, or, where it may not be
+ * killed, once it ended by itself. */
+static void child_reap(Child *c, int err) {
+  if (err != EPERM) {
+    while (waitid(CHILD_P_PIDFD, (id_t)c->pidfd, NULL, WEXITED) < 0 && errno == EINTR) {}
+    return;
+  }
+  ChildLeft *l = xcalloc(1, sizeof *l);
+  l->pidfd = c->pidfd;
+  c->pidfd = -1;
+  pthread_mutex_lock(&g_child_lock);
+  l->next = g_children_left;
+  g_children_left = l;
+  pthread_mutex_unlock(&g_child_lock);
 }
 
 static void child_free(Child *c) {
@@ -2359,6 +2427,12 @@ static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
   if (g_child_refused) return EPERM;
   int err = child_spec(b, n, &spec);
   if (err) return err;
+  __atomic_add_fetch(&g_child_starts, 1, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&g_child_halting, __ATOMIC_SEQ_CST)) {
+    __atomic_sub_fetch(&g_child_starts, 1, __ATOMIC_SEQ_CST);
+    free(spec.argv);
+    return EAGAIN;
+  }
   child_heed();
   Child *c = xcalloc(1, sizeof *c);
   *c = (Child){.fd = -1, .pidfd = -1, .pipe = {-1, -1, -1}, .group = b[0] & WEIR_DEV_SPAWN_GROUP, .turn = 1};
@@ -2397,8 +2471,9 @@ static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
     if (s.streams[i] >= 0) close(s.streams[i]);
   }
   free(spec.argv);
-  if (!err && (err = child_watch(c, c->pidfd))) child_end(c);
+  if (!err && (err = child_watch(c, c->pidfd))) child_reap(c, child_signal(c, SIGKILL));
   if (err) {
+    __atomic_sub_fetch(&g_child_starts, 1, __ATOMIC_SEQ_CST);
     if (c->fd >= 0) close(c->fd);
     child_free(c);
     return err;
@@ -2409,7 +2484,9 @@ static int child_spawn(int prog, int cwd, uint8_t *b, size_t n, int64_t *val) {
   if (c->next) c->next->at = &c->next;
   g_children = c;
   child_set(c->fd, c);
+  child_sweep();
   pthread_mutex_unlock(&g_child_lock);
+  __atomic_sub_fetch(&g_child_starts, 1, __ATOMIC_SEQ_CST);
   *val = c->fd;
   return 0;
 }
@@ -2428,11 +2505,16 @@ static int child_ended(Child *c) {
   return 1;
 }
 
-/* RECV of child `c`: the next record of it in the `n` bytes at `b`, its length, or -EAGAIN. */
-static int64_t child_next(Child *c, uint8_t *b, size_t n) {
+/* RECV of child `c`: the next record of it in the `n` bytes at `b`, its length, or -EAGAIN. From
+ * `until` on one that runs is late whatever it wrote: a child that writes on and on would never be. */
+static int64_t child_next(Child *c, uint8_t *b, size_t n, int64_t until) {
   if (n < WEIR_DEV_CHILD_RECORD) return -EINVAL;
   pthread_mutex_lock(&c->lock);
   int64_t r = 0;
+  if (until != INT64_MAX && until <= weir_dev_now() && !child_ended(c)) {
+    pthread_mutex_unlock(&c->lock);
+    return -ETIMEDOUT;
+  }
   for (int again = 1; !r && again;) {
     for (int k = 0; !r && k < 2; k++) {
       int i = k ? 3 - c->turn : c->turn;
@@ -2471,7 +2553,7 @@ int64_t weir_dev_child_io(const WeirDevOp *op) {
   int fd = (int)op->fd;
   Child *c = child_at(fd);
   if (!c || (c != &g_child_end && op->op != WEIR_DEV_RECV)) return -ENOTSOCK;
-  if (c != &g_child_end) return child_next(c, op->buf, (size_t)op->len);
+  if (c != &g_child_end) return child_next(c, op->buf, (size_t)op->len, op->x);
   ssize_t n;
   do {
     n = op->op == WEIR_DEV_RECV ? read(fd, op->buf, (size_t)op->len) : write(fd, op->buf, (size_t)op->len);
@@ -2518,10 +2600,7 @@ static int child_kill(int fd, int64_t sig) {
   Child *c = child_at(fd);
   if (!c || c == &g_child_end || sig < 1 || sig > 64) return EINVAL;
   pthread_mutex_lock(&c->lock);
-  int r = child_ended(c)    ? ESRCH
-          : c->group        ? (kill(-c->pid, (int)sig) < 0 ? errno : 0)
-          : syscall(__NR_pidfd_send_signal, c->pidfd, (int)sig, NULL, 0) < 0 ? errno
-                                                                             : 0;
+  int r = child_ended(c) ? ESRCH : child_signal(c, (int)sig);
   pthread_mutex_unlock(&c->lock);
   return r;
 }
@@ -2530,26 +2609,33 @@ static int child_kill(int fd, int64_t sig) {
 static void child_close(int fd) {
   Child *c = child_at(fd);
   if (!c) return;
+  int err = 0;
   pthread_mutex_lock(&g_child_lock);
   child_set(fd, NULL);
   if (c != &g_child_end) {
+    /* Killed while a halt still finds it. */
+    err = child_signal(c, SIGKILL);
     *c->at = c->next;
     if (c->next) c->next->at = c->at;
   }
+  child_sweep();
   pthread_mutex_unlock(&g_child_lock);
   if (c == &g_child_end) return;
-  child_end(c);
+  child_reap(c, err);
   child_free(c);
 }
 
 void weir_dev_children_end(void) {
+  __atomic_store_n(&g_child_halting, 1, __ATOMIC_SEQ_CST);
+  /* What has begun to start comes to the list or to nothing, and a thread has the lock for a moment. A
+   * fault's handler may stand on the one that does either: no wait here is for ever. */
+  int waited = 0, held = 0;
+  const struct timespec ms = {0, 1000000};
+  for (; __atomic_load_n(&g_child_starts, __ATOMIC_SEQ_CST) && waited < CHILD_END_MS; waited++) nanosleep(&ms, NULL);
   if (!__atomic_load_n(&g_child_any, __ATOMIC_ACQUIRE)) return;
-  /* A fault's handler may come here on a thread that has the lock. */
-  if (pthread_mutex_trylock(&g_child_lock) != 0) return;
-  for (const Child *c = g_children; c; c = c->next) {
-    if (c->group) kill(-c->pid, SIGKILL);
-    else syscall(__NR_pidfd_send_signal, c->pidfd, SIGKILL, NULL, 0);
-  }
+  for (; !(held = pthread_mutex_trylock(&g_child_lock) == 0) && waited < 2 * CHILD_END_MS; waited++) nanosleep(&ms, NULL);
+  if (!held) return;
+  for (const Child *c = g_children; c; c = c->next) child_signal(c, SIGKILL);
   pthread_mutex_unlock(&g_child_lock);
 }
 #else
@@ -4459,7 +4545,10 @@ int weir_dev_run_in(const WeirDevOp *op, int64_t *val, int cancel_fd) {
   return step_last(&e, val) == 1;
 }
 
-int weir_dev_try(const WeirDevOp *op, int64_t *val) {
+int weir_dev_try(const WeirDevOp *asked, int64_t *val) {
+  WeirDevOp whole = *asked;
+  const WeirDevOp *op = &whole;
+  if (op->op == WEIR_DEV_RECV) whole.x = INT64_MAX; /* a child's receive reads its deadline */
   int err = operand_err(op);
   if (err) {
     *val = err;

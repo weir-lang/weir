@@ -12,6 +12,22 @@
 //! too, kills the program and waits for its end, so none is left running and none is a zombie. Rust's
 //! leaves it running.
 //!
+//! # Reaching the programs
+//!
+//! A program reaches the directories it is handed and no others, `PATH` or not: one that is to run
+//! `git` is started with the directory `git` is in, `weir run --dir /usr/bin tool.weir`, or
+//! `WEIR_RT="--dir /usr/bin" ./tool` for a built one, and opens it by that name,
+//! `preopen(b"/usr/bin")?` ([`std::fs::preopen`]), for [`find_program`] or [`Dir::open`]. A program
+//! that a user names on the command line needs no such flag: [`std::fs::named`] opens it. Nothing
+//! else gets a program out of `/usr/bin`: a build cannot be given the flag for its user.
+//!
+//! A script (`#!/bin/sh`) is run by its interpreter from the open file, so its `$0` is `/dev/fd/N`,
+//! not the path it was found at: one that looks for files beside itself by `$(dirname "$0")` does
+//! not find them. Start its interpreter and hand over the script's path as an argument instead.
+//!
+//! A child starts with no signal ignored, `SIGHUP` neither: under `nohup` this program outlives its
+//! terminal, and a child does not unless it ignores the signal itself.
+//!
 //! Every wait takes the instant it ends at, last: `None` waits as long as it takes. In a program
 //! with no executor of tasks [`std::time::BlockingClock`] has the clock those are of.
 //!
@@ -26,9 +42,7 @@
 //!
 //! fn version(dir: &Dir) -> Result<Unit, ErrorKind> with Alloc, Fs, Processes, Stdout {
 //!     let cc = dir.open(b"cc")?;
-//!     let c = Command::new(b"cc");
-//!     c.arg(b"--version");
-//!     let ran = c.output(&cc, dir, 64, None)?;
+//!     let ran = Command::new(b"cc").arg(b"--version").output(&cc, dir, 64, None)?;
 //!     println(f"{ran.status}, {ran.stdout.len()} bytes");
 //!     Ok(())
 //! }
@@ -178,76 +192,113 @@ impl Command {
             group: false,
             refused: false,
         };
-        c.arg(name);
-        c
+        c.arg(name)
     }
 
-    /// Adds an argument, handed over as it is. One with a NUL byte cannot be, and the start is then
-    /// refused, `InvalidInput`.
-    pub fn arg(&mut self, a: &[u8]) with Alloc {
+    /// With one more argument, handed over as it is. One with a NUL byte cannot be, and the start is
+    /// then refused, `InvalidInput`.
+    pub fn arg(self, a: &[u8]) -> Command with Alloc {
         self.refused |= !add(&mut self.args, a);
-        self.nargs +|= 1
+        self.nargs +|= 1;
+        self
     }
 
-    /// Adds the variable `name` with `value`. Of two of one name most programs read the first. A NUL
-    /// byte in either, an empty `name` or an `=` past its first byte has the start refused,
-    /// `InvalidInput`.
-    pub fn var(&mut self, name: &[u8], value: &[u8]) with Alloc {
+    /// With each of `all` as [`Command::arg`] adds it.
+    pub fn args(self, all: &[&[u8]]) -> Command with Alloc {
+        for a in all {
+            self.refused |= !add(&mut self.args, *a);
+            self.nargs +|= 1
+        };
+        self
+    }
+
+    /// With variable `name` as `value`, in place of what it was given before. A NUL byte in either, an
+    /// empty `name` or an `=` past its first byte has the start refused, `InvalidInput`.
+    pub fn var(self, name: &[u8], value: &[u8]) -> Command with Alloc {
         let known = match name {
             [_, rest @ ..] => !rest.contains(&b'='),
             [] => false,
         };
+        if self.has_var(name) {
+            let rest: Buf<u8> = Buf::with_capacity(self.vars.len());
+            for entry in self.vars.split(0) {
+                if !entry.is_empty() && !is_of(entry, name) {
+                    add(&mut rest, entry);
+                }
+            };
+            self.vars = rest;
+            self.nvars -|= 1
+        };
+        self.refused |= !known || !self.gives(name, value);
+        self
+    }
+
+    /// With every variable of this program's as it is now, but those `but` names and those
+    /// [`Command::var`] set, before this or after: what Rust's `Command` does by itself.
+    pub fn inherit_vars(self, but: &[&[u8]]) -> Command with Alloc, Env {
+        let all: Buf<(Buf<u8>, Buf<u8>)> = vars();
+        for (name, value) in &all {
+            let left = self.has_var(name);
+            for b in but { left |= *b == name.as_bytes() };
+            if !left { self.refused |= !self.gives(name, value) }
+        };
+        self
+    }
+
+    // Adds the entry of variable `name`; whether it has no NUL.
+    fn gives(&mut self, name: &[u8], value: &[u8]) -> Bool with Alloc {
         let entry: Buf<u8> = Buf::with_capacity(name.len() +| value.len() +| 1);
         entry.extend_from_slice(name);
         entry.push(b'=');
         entry.extend_from_slice(value);
-        self.refused |= !add(&mut self.vars, &entry) || !known;
-        self.nvars +|= 1
+        self.nvars +|= 1;
+        add(&mut self.vars, &entry)
     }
 
-    /// Adds every variable of this program's as it is now, but those `but` names: what Rust's
-    /// `Command` does by itself. Add the child's own before it.
-    pub fn inherit_vars(&mut self, but: &[&[u8]]) with Alloc, Env {
-        let all: Buf<(Buf<u8>, Buf<u8>)> = vars();
-        for (name, value) in &all {
-            let left = false;
-            for b in but { left |= *b == name.as_bytes() };
-            if !left { self.var(name, value) }
-        }
+    fn has_var(&self, name: &[u8]) -> Bool {
+        for entry in self.vars.split(0) { if is_of(entry, name) { return true } };
+        false
     }
 
-    /// Gives the program `bytes` to read, as a file read from its start: nobody has to feed it while
-    /// its output is read, so there is no deadlock to avoid.
-    pub fn input(&mut self, bytes: &[u8]) with Alloc {
+    /// With `bytes` to read, as a file read from its start: nobody has to feed it while its output is
+    /// read, so there is no deadlock to avoid.
+    pub fn input(self, bytes: &[u8]) -> Command with Alloc {
         self.input.clear();
         self.input.extend_from_slice(bytes);
-        self.stdin = Some(STREAM_BYTES)
+        self.stdin = Some(STREAM_BYTES);
+        self
     }
 
-    /// Sets the standard input, by default this program's own, and empty for [`Command::output`].
-    pub fn stdin(&mut self, s: Stdio) {
-        self.stdin = Some(stream(s))
+    /// With this standard input, by default this program's own, and empty for [`Command::output`].
+    pub fn stdin(self, s: Stdio) -> Command {
+        self.stdin = Some(stream(s));
+        self
     }
 
-    /// Sets the standard output, by default this program's own.
-    pub fn stdout(&mut self, s: Stdio) {
-        self.stdout = stream(s)
+    /// With this standard output, by default this program's own.
+    pub fn stdout(self, s: Stdio) -> Command {
+        self.stdout = stream(s);
+        self
     }
 
-    /// Sets the standard error, by default this program's own.
-    pub fn stderr(&mut self, s: Stdio) {
-        self.stderr = stream(s)
+    /// With this standard error, by default this program's own.
+    pub fn stderr(self, s: Stdio) -> Command {
+        self.stderr = stream(s);
+        self
     }
 
     /// Has the program lead a process group of its own (Rust's `process_group(0)`): a signal, and the
-    /// end of the [`Child`], then reach the programs it started too. A terminal's Ctrl-C no longer
-    /// does, so a program killed by one leaves such a child behind.
-    pub fn own_group(&mut self) {
-        self.group = true
+    /// end of the [`Child`], then reach the programs it started too, but one that left the group. A
+    /// terminal's Ctrl-C no longer does, so a program killed by one leaves such a child behind.
+    pub fn own_group(self) -> Command {
+        self.group = true;
+        self
     }
 
     /// Starts `prog` in directory `dir`: `Ok` once it runs. `PermissionDenied` for a file that may
-    /// not be executed, `ExecFormatError` (`ENOEXEC`) for one that is no program, `Unsupported` on a
+    /// not be executed, `ExecFormatError` for one that is no program, `ArgumentListTooLong` for more
+    /// arguments and variables than the kernel hands over, `ExecutableFileBusy` for one that is open
+    /// for writing, `WouldBlock` where the user has as many processes as it may, `Unsupported` on a
     /// system this starts none on.
     pub fn spawn(&self, prog: &Reader, dir: &Dir) -> Result<Child, ErrorKind> with
         Alloc portable,
@@ -272,12 +323,13 @@ impl Command {
         spec.extend_from_slice(&self.args);
         spec.extend_from_slice(&self.vars);
         if streams[0] == STREAM_BYTES { spec.extend_from_slice(&self.input) };
-        Ok(Child { fd: kinded(spawn_errno(prog.fd(), dir.fd(), &spec))? })
+        let fd = kinded(spawn_errno(prog.fd(), dir.fd(), &spec))?;
+        Ok(Child { fd, piped: streams[0] == STREAM_PIPE })
     }
 
     /// Runs `prog` in `dir` to its end, which it has until `until` for: past it the program is killed
-    /// and the answer is `TimedOut`. A pipe nobody could take is no use here: what goes to one is
-    /// dropped.
+    /// and the answer is `TimedOut`. A pipe nobody could take is no use here: an input is at its end,
+    /// and what goes to an output is dropped.
     pub fn status(
         &self,
         prog: &Reader,
@@ -304,6 +356,7 @@ impl Command {
         until: Option<Instant>,
     ) -> Result<Output, ErrorKind> with Alloc portable, Fs, Processes {
         let c = self.start(prog, dir, [self.stdin ?? STREAM_NULL, STREAM_PIPE, STREAM_PIPE])?;
+        c.end_input();
         let (stdout, stderr): (Buf<u8>, Buf<u8>) = (Buf::new(), Buf::new());
         let cut = false;
         let room = [0u8; 8193];
@@ -323,6 +376,11 @@ fn keep(to: &mut Buf<u8>, b: &[u8], limit: usize) -> Bool with Alloc {
     let kept = if left < b.len() { &b[..left] } else { b };
     to.extend_from_slice(kept);
     kept.len() < b.len()
+}
+
+// Whether `entry` is of variable `name`.
+fn is_of(entry: &[u8], name: &[u8]) -> Bool {
+    entry.strip_prefix(name).is_some_and(|rest| rest.starts_with(b"="))
 }
 
 // Adds `s` with its NUL; whether it has none within.
@@ -362,16 +420,23 @@ pub enum Event {
 /// A program that runs, or ended. Dropping it kills the program if it still runs, and with
 /// [`Command::own_group`] what it started, and waits for its end; it needs an [`Fs`] in scope, as a
 /// file does.
+///
+/// A program that became another user's (`sudo`) may not be killed: it runs on after its `Child`, which
+/// does not wait for it. This program's end, by `main`, `exit` or a halt, kills those that run; a
+/// signal that kills this program does not, own group or not, and they run on.
 pub struct Child {
     fd: Fd,
+    // Whether its input was asked to be a pipe.
+    piped: Bool,
 } drop with Fs portable {
     let _ = close_errno(self.fd);
 }
 
 impl Child {
     /// What comes next: bytes of its output or of its errors, whichever has some, in the front of
-    /// `b`, or how it ended, once all that it wrote was read; `TimedOut` when nothing has come by
-    /// `until`, and nothing is lost by that. After its end every call answers the end.
+    /// `b`, or how it ended, once all that it wrote was read. After its end every call answers the
+    /// end. `TimedOut` when nothing has come by `until`, and from `until` on while it runs, whatever
+    /// it wrote, so that one that writes on and on has a deadline too; nothing is lost by that.
     ///
     /// `b` has three bytes at least (`InvalidInput`) and gives one of them up, so a pipe is emptied
     /// in one call by 65537. Only what [`Stdio::Piped`] sends here, and nobody took by
@@ -393,11 +458,20 @@ impl Child {
 
     /// Waits for its end: how it ended, or `TimedOut` once the clock is at `until`, the program
     /// running on. What it writes to a pipe nobody took is read and dropped meanwhile, so it never
-    /// waits for this program while this one waits for it. An input that was taken is still open:
-    /// close it first, or a program that reads to its end has none.
-    pub fn wait(&self, until: Option<Instant>) -> Result<ExitStatus, ErrorKind> with Processes {
+    /// waits for this program while this one waits for it. A pipe to its input that nobody took is
+    /// closed first, as Rust does. One that was taken is still open: drop it first, or a program that
+    /// reads to its end has none.
+    pub fn wait(&self, until: Option<Instant>) -> Result<ExitStatus, ErrorKind> with Fs, Processes {
+        self.end_input();
         let b = [0u8; 4096];
         loop { if let Ended(status) = self.next(&mut b, until)? { return Ok(status) } }
+    }
+
+    // Ends its input where that is a pipe that nobody took, and now nobody will.
+    fn end_input(&self) with Fs, Processes {
+        if self.piped {
+            let _ = self.take_stdin();
+        }
     }
 
     /// Sends it signal `n` ([`SIGTERM`], [`SIGKILL`]), and to the whole group where it leads one
@@ -481,13 +555,15 @@ impl ChildPipe {
 }
 
 /// The program `name` in the first of `dirs` that has it, to run: a file somebody may execute.
-/// `NotFound` when none has, `PermissionDenied` when one has a file of that name that is no program.
+/// `NotFound` when none has; else what the last one that has the name says: `PermissionDenied` for a
+/// file that is no program, or that this program may execute and not read, which it cannot start,
+/// and `LeavesDirectory` for a link that leads out of the directory, as Debian's
+/// `/usr/bin/cc` to `/etc/alternatives` does: name the program the link leads to.
 ///
-/// `dirs` are the search path, in order, each a directory the caller opened: a shell's `PATH` names
-/// directories by absolute paths, which a program is handed (`--dir /usr/bin`,
-/// [`std::fs::preopen`]) or does not reach. The working directory is searched only when it is one of
-/// them. A `name` with a `/` in it is a path, not a name to look up: `InvalidInput`.
-pub fn find_program(dirs: &[Dir], name: &[u8]) -> Result<Reader, ErrorKind> with Fs {
+/// `dirs` are the search path, in order, each a directory the caller opened: how a program gets one is
+/// in the [module](std::command)'s text. The working directory is searched only when it is one of them.
+/// A `name` with a `/` in it is a path, not a name to look up: `InvalidInput`.
+pub fn find_program(dirs: &[&Dir], name: &[u8]) -> Result<Reader, ErrorKind> with Fs {
     if name.is_empty() || name.contains(&b'/') { return Err(InvalidInput) };
     let found = NotFound;
     for d in dirs {
@@ -499,8 +575,13 @@ pub fn find_program(dirs: &[Dir], name: &[u8]) -> Result<Reader, ErrorKind> with
                 continue
             },
         };
-        if m.is_file() && m.permissions().mode() & 0o111 != 0 { return d.open(name) };
-        found = PermissionDenied
+        found = PermissionDenied;
+        if m.is_file() && m.permissions().mode() & 0o111 != 0 {
+            match d.open(name) {
+                Ok(prog) => return Ok(prog),
+                Err(e) => found = e,
+            }
+        }
     };
     Err(found)
 }
