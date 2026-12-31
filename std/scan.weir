@@ -38,10 +38,15 @@ impl Block {
     /// The bytes of `b` from `i`, the lanes past its end read as `fill`: [`Block::load`] where
     /// 64 bytes remain, else a copy of the rest into a block of `fill` (no lane is inside the
     /// view when `i` is at or past its end).
-    // Always inlined: a program with several callers of it otherwise had it out of line in
-    // `find_in`, and paid half as much again for each search of a short view.
-    #[inline(always)]
     pub fn load_tail(b: &[u8], i: usize, fill: u8) -> Block {
+        Block::tail_here(b, i, fill)
+    }
+
+    // [`Block::load_tail`], for `search` alone, whose short views pay half as much again where it is
+    // out of line. Every other caller takes the call: std::regex has enough of them, at each level
+    // of vectors, to pass a program's budget for `always`.
+    #[inline(always)]
+    fn tail_here(b: &[u8], i: usize, fill: u8) -> Block {
         let n = b.len();
         if 64 <= n && i <= n - 64 { return Block::load(b, i) };
         let a = Simd::<u8, 64>::splat(fill).to_array();
@@ -372,7 +377,7 @@ fn search<N: Needle>(b: &[u8], from: usize, nd: &N) -> usize with Isa {
     let n = b.len();
     let i = from;
     if n < 64 {
-        let m = nd.hits(&Block::load_tail(b, i, 0));
+        let m = nd.hits(&Block::tail_here(b, i, 0));
         return if m != 0 { first(i, m) } else { n }
     };
     let k: usize = 0;
