@@ -209,10 +209,14 @@ syntax "nr_tac" term : tactic
 macro_rules
   | `(tactic| nr_tac $h) => `(tactic| repeat (first | (with_reducible intro) | with_reducible apply nr_bind | with_reducible exact nr_pure _ | with_reducible apply nr_forIn | exact $h | (exact fun _ => rfl) | split | (dsimp only)))
 
+theorem nr_noteResultRoute (p : Program) (l : Nat) (ss : List Nat) (st : Option Nat) :
+    NR (Check.noteResultRoute p l ss st) := by
+  unfold Check.noteResultRoute; nr_tac (nr_pure ())
+
 /-- A result's loan reports nothing. -/
 theorem nr_loanResult (b : Bool) (t : CTy) (os : List Nat) (l : Nat) :
     NR (Check.loanResult b t os l) := by
-  unfold Check.loanResult Check.resultLoan; nr_tac (nr_pure ())
+  unfold Check.loanResult Check.resultLoan; nr_tac (nr_noteResultRoute _ _ _ _)
 
 /-- A result's loan, as a run: it reports nothing (`nr_loanResult`), so `qs_loanResult_renew`
 holds of it. -/

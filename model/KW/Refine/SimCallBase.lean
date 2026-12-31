@@ -511,6 +511,27 @@ theorem ofx_heldMutStep (lp : Check.LoanPlace) (k : List Nat) (l : Nat) (e : Boo
   unfold Check.heldMutStep; ofx_tac
 atom_register ofx ofx_heldMutStep
 
+/-- `ofx_newLoan` where the route is noted between the local and the loan (`noteRoute`). -/
+theorem ofx_newLoanRoute {β} {lc : Local} {L : Nat → Check.Loan} {p : Program} {lp : Check.LoanPlace}
+    {f : Nat → Unit → Check.M β} (hf : ∀ l u, OF (f l u)) :
+    OF (Check.newLocal lc false [] >>= fun l => Check.noteRoute p l lp >>= fun _ =>
+      Check.modifyCtx (fun c => { c with loans := c.loans ++ [(l, L l)] }) >>= f l) := fun s => by
+  have h := (ofx_newLocal lc false [] s).trans
+    (ofx_noteRoute p s.ctx.locals.size lp ((Check.newLocal lc false []).run s).2)
+  let s2 := ((Check.noteRoute p s.ctx.locals.size lp).run ((Check.newLocal lc false []).run s).2).2
+  let s3 : St :=
+    { s2 with ctx := { s2.ctx with loans := s2.ctx.loans ++ [(s.ctx.locals.size, L s.ctx.locals.size)] } }
+  change ORen s s2 at h
+  obtain ⟨new, e, hn⟩ := h.loans
+  refine ORen.trans (b := s3) ⟨⟨h.ext.size, h.ext.same⟩,
+    ⟨new ++ [(s.ctx.locals.size, L s.ctx.locals.size)], ?_, ?_⟩, h.orig⟩ (hf s.ctx.locals.size () s3)
+  · show s2.ctx.loans ++ _ = _
+    rw [e, List.append_assoc]
+  · intro q hq
+    rcases List.mem_append.mp hq with hq | hq
+    · exact hn q hq
+    · rw [List.mem_singleton] at hq; subst hq; exact Nat.le_refl _
+
 /-- `takeLoan` (S1b): a fresh loan local, then the renewal of loans the state has, by an exclusive
 loan's ends or T1 (decision 7220), and clause 14's step through held `&mut`s, which `ORen` admits:
 only loans are renamed. -/
@@ -521,7 +542,8 @@ theorem ofx_takeLoan (q : Place) (e : Bool) (l : Nat) (r b : Bool) (ps : List Ch
   refine ofx_bind (ofx_inert inert_prog) fun _ => ?_
   refine ofx_bind (ofx_inert inert_getFlow) fun _ => ?_
   split
-  · refine ofx_newLoan fun _ _ => ?_
+  · dsimp only
+    refine ofx_newLoanRoute fun _ _ => ?_
     ofx_tac
   · exact ofx_pure _
 atom_register ofx ofx_takeLoan
