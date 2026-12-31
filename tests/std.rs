@@ -588,13 +588,28 @@ fn programs() -> Vec<StdProgram> {
         .collect()
 }
 
+/// Whether the program's `#[test]`s are all it has to run.
+fn has_no_main(src: &str) -> bool {
+    !src.lines().any(|l| l.starts_with("fn main("))
+}
+
+/// How a program is loaded with every body: as a library where it has no `main`.
+fn whole_load(src: &str) -> LoadOptions {
+    LoadOptions {
+        library: has_no_main(src),
+        ..Default::default()
+    }
+}
+
 /// The program is accepted with std read as headers, as `weir check` reads it, prints its
 /// footer under `weir run`, which loads every body, and passes each of its `#[test]`s as
-/// `weir test` runs them (an outcome value; systems.md §13.1).
+/// `weir test` runs them (an outcome value; systems.md §13.1). One with no `main` has its tests
+/// alone, and no footer.
 fn prints_its_footer((path, src): &StdProgram) -> Result<(), String> {
+    let tests_alone = has_no_main(src);
     let headers = LoadOptions {
         headers: true,
-        library: false,
+        library: tests_alone,
         imports: false,
         std: StdLoad::Reached,
         partial: weir::surface::Partial::Dropped,
@@ -614,10 +629,13 @@ fn prints_its_footer((path, src): &StdProgram) -> Result<(), String> {
     if !diags.is_empty() {
         return Err(format!("weir check:\n{}", diags.join("\n")));
     }
-    let an = Analysis::load(path, src, &FsLoader, Default::default());
+    let an = Analysis::load(path, src, &FsLoader, whole_load(src));
     let got = match an.accepted() {
         Some(idx) => {
-            let tests = (idx.program().fns.iter()).filter(|f| f.test);
+            let tests: Vec<_> = (idx.program().fns.iter()).filter(|f| f.test).collect();
+            if tests_alone && tests.is_empty() {
+                return Err("neither a `main` nor a `#[test]`".to_string());
+            }
             for t in tests {
                 let none = interp::Forced::Made(&[]);
                 let r = interp::run_path(&idx, &t.name, Limits::default(), none, None).0;
@@ -628,7 +646,11 @@ fn prints_its_footer((path, src): &StdProgram) -> Result<(), String> {
                     return Err(format!("test {} failed:\n{r}", t.name));
                 }
             }
-            (an.sources().show(&interp::run(&idx, Limits::default()))).to_string()
+            if tests_alone {
+                String::new()
+            } else {
+                (an.sources().show(&interp::run(&idx, Limits::default()))).to_string()
+            }
         }
         _ => "rejected when every body is loaded".to_string(),
     };
@@ -684,7 +706,7 @@ fn doc_test_passes((file, t): &StdDoc) -> Result<(), String> {
 /// the check's run-order graph (`weir::conform`). The graph and the report come from one check
 /// pass (`Analysis::run_graph`), whose report must be the plain check's.
 fn conforms((path, src): &StdProgram) -> Result<(), String> {
-    let load = || Analysis::load(path, src, &FsLoader, Default::default());
+    let load = || Analysis::load(path, src, &FsLoader, whole_load(src));
     let an = load();
     an.run_graph().expect("parses");
     let plain = load();
@@ -698,16 +720,25 @@ fn conforms((path, src): &StdProgram) -> Result<(), String> {
     let Some(idx) = an.accepted() else {
         return Err("rejected".to_string());
     };
+    let entries: Vec<&str> = if has_no_main(src) {
+        (idx.program().fns.iter())
+            .filter(|f| f.test)
+            .map(|f| f.name.as_str())
+            .collect()
+    } else {
+        vec!["main"]
+    };
     let mut walk = Walk::default();
-    let budget = ExploreBudget::paths(64);
-    interp::explore(
-        &idx,
-        "main",
-        Limits::default(),
-        budget,
-        Reduction::None,
-        Some(&mut walk),
-    );
+    for entry in entries {
+        interp::explore(
+            &idx,
+            entry,
+            Limits::default(),
+            ExploreBudget::paths(64),
+            Reduction::None,
+            Some(&mut walk),
+        );
+    }
     common::conforms(&an, &walk)
 }
 
@@ -1452,14 +1483,13 @@ struct Timed {
 /// (`tests/std/pool_timed_race.weir`, 11 on every path, as its native runs print), and where
 /// (`tests/std/timed_race_paths.weir`, the paths of each outcome counted, since on some the
 /// value comes between the wait leaving the queue and `recv_timeout`'s last look, which alone
-/// takes it there: without the last look, 11 of the 230 paths that answered 11 at round r14500's
-/// base answer 110; `Pool`'s clauses testing a scope's cancel left 229, and a wait's look at
-/// `Notify`'s last ticket before its lock made them 232); a
+/// takes it there: without the last look 218 paths answered 11 in place of 229, before a wait's
+/// look at `Notify`'s last ticket ahead of its lock added three); a
 /// `stop()` landing anywhere among a timed receive, a timed notification wait, the send, the
 /// notify and the wakes loses neither, and a channel closed under a timed receive answers
 /// `Closed`, or `Timeout` where the device ran the timer out first, never a value and never a
 /// wait left parked (`tests/std/pool_timed_cancel.weir`, 111 and 211); a `stop()` under
-/// `net::Evented` cancels a task in a 10 s timed wait, or the timer completes first
+/// `net::Evented` cancels a task in a 10 s timed wait, whose timer never completes first
 /// (`tests/std/evented_timed_stop.weir`); a signal ends the child another thread waits for, or the
 /// child's own end was first (`tests/std/command_raced_signal.weir`).
 const TIMED_WAITS: [Timed; 5] = [
@@ -1472,7 +1502,7 @@ const TIMED_WAITS: [Timed; 5] = [
         path: "tests/std/timed_race_paths.weir",
         counted: true,
         want: &[
-            "value 1100: 325 paths",
+            "value 1100: 323 paths",
             "value 110: 367 paths",
             "value 11: 232 paths",
         ],
@@ -1485,7 +1515,7 @@ const TIMED_WAITS: [Timed; 5] = [
     Timed {
         path: "tests/std/evented_timed_stop.weir",
         counted: false,
-        want: &["value 0", "value 210000000000"],
+        want: &["value 0"],
     },
     Timed {
         path: "tests/std/command_raced_signal.weir",

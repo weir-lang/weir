@@ -1,0 +1,25 @@
+// surface-only A-spawn-a-shared-mutex-of-an-exclusive-borrow-in-a-struct-with-a-box-surface ✅ R-Spawn: the mutex lies in a struct that has a box too, which its region names (value ())
+// What a payload's `&mut`s lead to is no plain write to code that reaches it through that mutex alone (R-Spawn clause 21, decision 17175).
+//~ OUTCOME value ()
+use std::task::{Pool, Scope, Tasks};
+struct S { m: Mutex<&mut Int>, l: Box<Int> }
+fn body() with Alloc, Lock, Tasks {
+    let n = 1;
+    let h = S { m: mutex(&mut n), l: Box::new(1) };
+    with Scope(open()) {
+        fork(|| {
+            h.m.with_lock(|q| {
+                **q = 2
+            })
+        });
+        h.m.with_lock(|q| {
+            **q = 3
+        })
+    };
+    let _z = *h.l;
+}
+fn main() with Alloc, Lock, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| body())
+    }
+}

@@ -267,11 +267,13 @@ impl<'p> Checker<'p> {
         if children.peek().is_none() {
             return;
         }
+        let by = BTreeSet::from([id]);
         let mut used = ctx.reach_atoms(flow, flow.origins(id));
         used.insert(id);
         for c in children {
             let written = self.child_writes(ctx, flow, c);
-            if !written.is_empty() && self.atoms_meet(ctx, flow, &written, &used) {
+            let task = Some(flow.origins(c));
+            if self.races(ctx, flow, (&written, task), (&used, Some(&by))) {
                 let l = &ctx.locals[id];
                 let writer = "a cross-thread task writes until its `with` ends";
                 let msg = if l.kind.deferred() {
@@ -313,12 +315,14 @@ impl<'p> Checker<'p> {
             self.child_writes(ctx, flow, id),
             ctx.reach_atoms(flow, flow.origins(id)),
         );
+        let mine = Some(flow.origins(id));
         for c in later {
             let other = self.child_writes(ctx, flow, c);
-            let meets = |w: &BTreeSet<usize>, u: &BTreeSet<usize>| {
-                !w.is_empty() && self.atoms_meet(ctx, flow, w, u)
-            };
-            if meets(&writes, &ctx.reach_atoms(flow, flow.origins(c))) || meets(&other, &uses) {
+            let by = Some(flow.origins(c));
+            let reach = ctx.reach_atoms(flow, flow.origins(c));
+            if self.races(ctx, flow, (&writes, mine), (&reach, by))
+                || self.races(ctx, flow, (&other, by), (&uses, mine))
+            {
                 let msg = "this task's copies, taken where its literal is written, reach what a cross-thread task a later argument handed over uses or writes: a data race";
                 self.err_noted(Rule::Spawn, span, msg, LocalInfo::held_note(&ctx.locals[c]));
                 return;

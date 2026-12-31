@@ -1,0 +1,36 @@
+// surface-only R-region-ref-mutex-in-a-struct-out-of-a-payload ❌ R-RegionRef: a struct that holds a borrow of a mutex in a tracked region is matched out of an `Option`, and a borrow of the region is stored under its lock (R-RegionRef clause 3, decision 17195)
+//~ ERROR R-RegionRef @32
+//~ UNCHECKED violation object-liveness
+struct Leaf: destruct {
+    d: u8,
+} drop {
+    event("leaf")
+}
+
+struct Node: destruct {
+    peer: Option<&Leaf>,
+} drop {
+    if let Some(l) = self.peer { if l.d == 1u8 { event("one") } else { event("other") } }
+}
+
+struct W<T> {
+    t: T,
+}
+
+fn op<T>(x: T) -> Option<T> {
+    Some(x)
+}
+
+fn main() with Alloc, Lock {
+    let t = tracked_arena();
+    let o = alloc_ref(t, mutex(Node { peer: None }));
+    let b = alloc_ref(t, Leaf { d: 1u8 });
+    let k = (match op(W { t: &*o }) {
+        Some(x) => x,
+        None => loop {},
+    });
+    k.t.with_lock(|p| {
+        p.peer = Some(&*b);
+    });
+    destroy t
+}

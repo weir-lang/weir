@@ -1,0 +1,31 @@
+// surface-only A-spawn-a-shared-mutex-of-an-exclusive-borrow-in-a-loop-surface ✅ R-Spawn: tasks that a loop starts, and the code that starts them, by a callee, write under one lock what the `&mut` in the mutex points to (value ())
+// What a payload's `&mut`s lead to is no plain write to code that reaches it through that mutex alone (R-Spawn clause 21, decision 17175).
+//~ OUTCOME value ()
+use std::task::{Pool, Scope, Tasks};
+struct P { v: Int }
+fn bump(m: &Mutex<&mut P>) with Lock {
+    m.with_lock(|y| {
+        y.v = 5
+    })
+}
+fn tasks() with Lock, Tasks {
+    let s = P { v: 0 };
+    let m = mutex(&mut s);
+    with Scope(open()) {
+        for _i in 0..2 {
+            fork(|| {
+                m.with_lock(|y| {
+                    y.v = 5
+                })
+            });
+        };
+        bump(&m)
+    }
+}
+fn main() with Alloc, Lock, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            tasks()
+        })
+    }
+}
