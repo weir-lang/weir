@@ -6055,11 +6055,6 @@ impl<'p> Checker<'p> {
             .collect();
         let parts = (&closures[..], &tys[..], &per_arg[..]);
         self.arg_backings_write(ctx, flow, &entered, parts, span);
-        if let Some(site) = site
-            && promises
-        {
-            self.assume_ensured(ctx, flow, (site, &ret_sub), ensured);
-        }
         for a in args {
             ctx.call_args.remove(&a.id);
             let operand = loans::reserved_operand(a);
@@ -7002,8 +6997,14 @@ impl<'p> Checker<'p> {
         }
         let met = self.typed(ctx, flow, &closures, &tys, &per_arg);
         self.point_check(ctx, flow, (&here, &met), span, &what);
-        // The callee initialised `x` only if it returned: its abort edges leave `x` unset.
+        // The callee initialised `x`, and holds what it ensures, only if it returned: its abort
+        // edges leave `x` unset and learn nothing (R-EnsureFact clause 3).
         self.init_by_call(ctx, flow, &outs, span);
+        if let Some(site) = site
+            && promises
+        {
+            self.assume_ensured(ctx, flow, (site, &ret_sub), ensured);
+        }
         self.bound_calls(ctx, flow, &here.calls, span);
         eff.join(here);
         let mut ret = f
@@ -8413,9 +8414,6 @@ impl<'p> Checker<'p> {
             })
             .collect();
         self.write_puts(ctx, flow, puts, op, span);
-        if !decl.ensures.is_empty() {
-            self.assume_ensured(ctx, flow, (site, &decl.ret), ensured);
-        }
         if let Some(t) = transient {
             ctx.call_args.remove(&t.id);
         }
@@ -8832,6 +8830,10 @@ impl<'p> Checker<'p> {
         let met = self.typed(ctx, flow, &a.closures, &a.tys, &a.origins);
         let what = format!("`{cap}.{op}`");
         self.point_check(ctx, flow, (&here, &met), span, &what);
+        // An abort of the op learns nothing of its result (R-EnsureFact clause 3).
+        if !decl.ensures.is_empty() {
+            self.assume_ensured(ctx, flow, (site, &decl.ret), ensured);
+        }
         if info.sig.holds_args(op) {
             let moves = info.moves(Via::HoldsArgs(op.to_string()));
             let what = format!("the clause of `{cap}.{op}`");

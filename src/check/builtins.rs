@@ -1809,6 +1809,9 @@ impl<'p> Checker<'p> {
         }
         b.eff.join(self.end_scope(ctx, flow, end));
         self.expect_ty(&Ty::Unit, &b.ty, body.span);
+        // Nor may an edge of a callback a branch runs, which only its supplier sees (R-Envelope
+        // clause 1).
+        ctx.restrict_callbacks(&b.eff.calls, Edges::default());
         // A thread is not a task: no suspension through a capability bound outside may leave it.
         let level = ctx.level;
         if let Some(&l) = b.eff.susp.iter().find(|&&l| l < level) {
