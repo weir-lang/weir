@@ -575,6 +575,8 @@ pub(super) struct OpenFile {
     pub(super) write: bool,
     /// Each write through it goes at the file's end.
     pub(super) append: bool,
+    /// Its close brings nothing to the device (`op_openat`'s `UNSYNCED`).
+    pub(super) unsynced: bool,
     /// Its lock of a simulated file; the host keeps a host file's.
     pub(super) lock: Lock,
     /// A write through it completed since its last successful sync: what its close brings to
@@ -597,11 +599,17 @@ impl OpenFile {
             read: false,
             write: false,
             append: false,
+            unsynced: false,
             lock: Lock::None,
             dirty: false,
             failed: false,
             snapshot: None,
         }
+    }
+
+    /// Whether its close first brings what was written through it to the device.
+    pub(super) fn owes_sync(&self) -> bool {
+        self.dirty && !self.unsynced
     }
 }
 

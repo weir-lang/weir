@@ -63,6 +63,10 @@
 //! it is abandoned automatically (its type's `#[on_abort]`): closed, its answer dropped, and a
 //! `BufferedWriter`'s held bytes never written.
 //!
+//! So a file that was closed is on the disk, which each close waits for. Many files made at once, that
+//! can be made again, are written beneath a directory made [`Dir::unsynced`], whose files' closes wait
+//! for nothing, as every close of Rust and Go; [`Dir::sync_tree`] brings a whole tree to the disk.
+//!
 //! Opening says what the handle may do, never with flags, so no combination the device rejects
 //! can be written [from Rust's `File::open`, `File::create`, `File::create_new`; against its
 //! `OpenOptions`, whose invalid combinations fail at run time]:
@@ -96,7 +100,7 @@ use result::{};
 use scan::{find};
 use string::{Display, String, fit, render};
 use raw::{ptr_align_offset, slice_ptr};
-use device::{OPEN_APPEND, OPEN_CREATE, OPEN_DIR, OPEN_EXCL, OPEN_MAP, OPEN_NOFOLLOW, OPEN_READ, OPEN_TRUNC, OPEN_WRITE, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_REPLACE, map_bytes, op_close, op_cwd, op_fstat, op_linkat, op_list, op_lock, op_mkdirat, op_openat, op_preopen, op_read_at, op_readlinkat, op_removeat, op_renameat, op_set_size, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
+use device::{OPEN_APPEND, OPEN_CREATE, OPEN_DIR, OPEN_EXCL, OPEN_MAP, OPEN_NOFOLLOW, OPEN_READ, OPEN_TRUNC, OPEN_UNSYNCED, OPEN_WRITE, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_REPLACE, map_bytes, op_close, op_cwd, op_fstat, op_linkat, op_list, op_lock, op_mkdirat, op_openat, op_preopen, op_read_at, op_readlinkat, op_removeat, op_renameat, op_set_size, op_size, op_statat, op_symlinkat, op_sync, op_write_at, sys_run};
 use sched::{slot_done, slot_drop, slot_inflight, slot_new, slot_next, slot_reap, slot_submit, slot_take};
 
 /// The file operations a handler implements, each over a raw descriptor and answering the
@@ -802,6 +806,8 @@ impl<r> Listing in r {
 /// to share it), not in a `Buf`, whose storage `Free` alone reclaims (`R-TypeBound`).
 pub struct Dir {
     fd: Fd,
+    // Whether what is opened beneath it closes with nothing brought to the device.
+    lax: Bool,
 } drop with Fs portable {
     let _ = close_errno(self.fd);
 }
@@ -916,7 +922,7 @@ fn abandon(w: Writer) with Fs {
 /// }
 /// ```
 pub fn cwd() -> Result<Dir, ErrorKind> with Sys {
-    Ok(Dir { fd: kinded(sys_run(op_cwd()))? })
+    Ok(Dir::from_fd(kinded(sys_run(op_cwd()))?))
 }
 
 /// The directory and the path beneath it that reach what a command line names, wherever it is:
@@ -977,21 +983,68 @@ fn trimmed(p: &[u8]) -> &[u8] {
 /// binary's `--dir`), opened anew. A name it was not handed is `NotFound`, as is every name in the
 /// simulated world. A path of the command line's needs no `--dir`: [`named`] opens it.
 pub fn preopen(name: &[u8]) -> Result<Dir, ErrorKind> with Sys {
-    Ok(Dir { fd: kinded(sys_run(op_preopen(name)))? })
+    Ok(Dir::from_fd(kinded(sys_run(op_preopen(name)))?))
 }
 
 impl Dir {
     /// The directory `fd`, a descriptor a handler's op opened as one: `std::memfs::root` makes
     /// its tree's root a `Dir` this way.
     pub fn from_fd(fd: Fd) -> Dir {
-        Dir { fd }
+        Dir { fd, lax: false }
+    }
+
+    /// This directory with the files opened beneath it, and beneath each directory opened from it, closed
+    /// with nothing brought to the device: [`Writer::close`], [`Dir::write_all`], [`Dir::copy`] and the
+    /// like then wait for no disk, and answer `Ok` of what the system holds in memory, to be written in
+    /// its own time. A program that is killed loses nothing by it. A machine that stops within that time,
+    /// half a minute or so, may: such a file is then as it was, empty, or cut or torn anywhere, whatever
+    /// the order it was written in, and a disk that turned out full or broken is told of to nobody.
+    ///
+    /// For what can be made again, an archive's files or a build's, by the thousand: a sync for each costs
+    /// some milliseconds. [`Dir::sync_tree`] after the last brings them to the device and answers for all
+    /// of them, but syncs each file too, so it saves little of that: it is for a tree that must be
+    /// durable, at a moment of its own. [`Writer::sync`], [`Dir::sync`] and [`Dir::write_atomic`] do
+    /// here what they do anywhere, so code handed such a directory keeps what it syncs itself, and of
+    /// the rest can ask [`Dir::is_unsynced`].
+    ///
+    /// ```weir
+    /// use std::error::{ErrorKind};
+    /// use std::fs::{Dir, Fs};
+    /// use std::memfs::{MemFs, root};
+    /// use std::string::{println};
+    ///
+    /// fn unpack(dir: &Dir, names: &[&[u8]]) -> Result<Unit, ErrorKind> with Fs, Alloc portable {
+    ///     dir.create_dir_all(b"out")?;
+    ///     let out = dir.open_dir(b"out")?.unsynced();
+    ///     for name in names { out.write_all(*name, b"its bytes")? };
+    ///     // Only now does anything wait for the disk; left out, nothing does.
+    ///     out.sync_tree()
+    /// }
+    ///
+    /// fn main() with Alloc, Loopback, Panic, Stdout {
+    ///     with MemFs(slots());
+    ///     let dir = root().expect("a root");
+    ///     println(f"{unpack(&dir, &[b"a", b"b"]):?}")
+    /// }
+    ///
+    /// //> Ok(())
+    /// //> outcome: value ()
+    /// //> trace:
+    /// ```
+    pub fn unsynced(self) -> Dir {
+        Dir { fd: self.into_fd(), lax: true }
+    }
+
+    /// Whether it is a directory made [`Dir::unsynced`], or opened from one.
+    pub fn is_unsynced(&self) -> Bool {
+        self.lax
     }
 
     /// The descriptor, handed on unclosed to its new owner, which closes it (a handler of
     /// [`Fs`], a [`Dir::from_fd`]): [`Dir::from_fd`]'s inverse, Rust's `into_raw_fd`. Taking the
     /// directory apart runs no drop, so nothing else closes it.
     pub fn into_fd(self) -> Fd {
-        let Dir { fd } = self;
+        let Dir { fd, lax: _lax } = self;
         fd
     }
 
@@ -1001,9 +1054,14 @@ impl Dir {
         &self.fd
     }
 
+    // What an open to write adds for the close of its file.
+    fn closing(&self) -> Int {
+        if self.lax { OPEN_UNSYNCED } else { 0 }
+    }
+
     // A `Writer` over `path` opened to read and write with `how` added, created with `mode`.
     fn writer(&self, path: &[u8], how: Int, mode: u32) -> Result<Writer, ErrorKind> with Fs {
-        let flags = OPEN_READ | OPEN_WRITE | how;
+        let flags = OPEN_READ | OPEN_WRITE | how | self.closing();
         Ok(Writer { fd: beneath(open_errno(&self.fd, path, flags, Int::from(mode)))?, at: 0usize })
     }
 
@@ -1127,7 +1185,7 @@ impl Dir {
         path: &[u8],
         permissions: Permissions,
     ) -> Result<Appender, ErrorKind> with Fs {
-        let flags = OPEN_WRITE | OPEN_CREATE | OPEN_APPEND;
+        let flags = OPEN_WRITE | OPEN_CREATE | OPEN_APPEND | self.closing();
         let fd = beneath(open_errno(&self.fd, path, flags, Int::from(permissions.bits)))?;
         Ok(Appender { fd })
     }
@@ -1245,6 +1303,41 @@ impl Dir {
     /// complete or not at all, as with [`Dir::rename_new`], on file systems that lack that.
     pub fn hard_link(&self, from: &[u8], to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
         both(from, to, hard_link_errno(&self.fd, from, to))
+    }
+
+    /// Brings all that is beneath this directory to the device, the bytes of its files and the names in
+    /// its directories, its own among them, and answers the first error, as fatal as
+    /// [`Writer::sync`]'s: once `Ok`, a crash takes nothing of the tree as it stood when this was called.
+    /// Its own name is its parent's to sync. It is one sync for each file and directory, which takes about as
+    /// long as closing each file with its sync does. It opens each file, to read or else to write, so one
+    /// the program may do neither with is `PermissionDenied`; a link is not followed, and a device or a
+    /// FIFO is passed over.
+    pub fn sync_tree(&self) -> Result<Unit, ErrorKind> with Fs, Alloc portable {
+        let w = Walk::new(b"");
+        while let Some(e) = w.next(self)? {
+            if e.kind.is_dir() {
+                self.open_deep(e.path, OPEN_NOFOLLOW)?.sync()?
+            } else if e.kind.is_file() {
+                if e.path.len() < PATH_MAX {
+                    self.sync_file(e.path)?
+                } else {
+                    // Longer than the kernel takes: its name, beneath the directory it is in.
+                    let Some(cut) = rfind_byte(e.path, b'/') else { return Err(InvalidFilename) };
+                    self.open_deep(&e.path[..cut], 0)?.sync_file(&e.path[cut + 1..])?
+                }
+            }
+        };
+        self.sync()
+    }
+
+    // Brings the bytes of the file `path` to the device.
+    fn sync_file(&self, path: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+        let r = match open_errno(&self.fd, path, OPEN_READ | OPEN_NOFOLLOW, 0) {
+            Err(13) => open_errno(&self.fd, path, OPEN_WRITE | OPEN_NOFOLLOW, 0),
+            r => r,
+        };
+        let f = Reader { fd: beneath(r)? };
+        kinded(sync_errno(&f.fd))
     }
 
     /// Brings the names made, removed or renamed in this directory to the device (`fsync` of the
@@ -1444,7 +1537,8 @@ impl Dir {
     }
 
     /// Makes `path` hold exactly `data`, creating it if missing. The write's error comes first,
-    /// then the close's, which reports what the device refused after accepting the write.
+    /// then the close's, which reports what the device refused after accepting the write. It waits
+    /// for the device, but beneath a directory made [`Dir::unsynced`].
     pub fn write_all(&self, path: &[u8], data: &[u8]) -> Result<Unit, ErrorKind> with Fs {
         let f = self.create(path)?;
         f.write_all(data)?;
@@ -1556,7 +1650,7 @@ impl Dir {
         let chunk = Pages { b: [0u8; READ_BYTES] };
         // Before the target is touched: what cannot be read empties nothing.
         let n = read_some(&r.fd, &mut chunk.b, 0)?;
-        let w = match to_dir.made(to, m.mode & MODE_CREATED, m.gid) {
+        let w = match to_dir.made(to, m.mode & MODE_CREATED, m.gid, 0) {
             Ok(w) => w,
             Err(AlreadyExists) => to_dir.emptied(to, m)?,
             Err(e) => return Err(e),
@@ -1572,9 +1666,12 @@ impl Dir {
 
     // The file `path`, which must not exist, made with the permissions `mode` of a file whose group is
     // `gid`: with what everyone may do alone in the group's place where the new file is of another.
-    // Made narrow first, since no operation takes permissions back from who has opened it.
-    fn made(&self, path: &[u8], mode: u32, gid: u32) -> Result<Writer, ErrorKind> with Fs {
-        let w = self.writer(path, OPEN_CREATE | OPEN_EXCL, narrow(mode))?;
+    // Made narrow first, since no operation takes permissions back from who has opened it. Opened with
+    // `how` added.
+    fn made(&self, path: &[u8], mode: u32, gid: u32, how: Int) -> Result<Writer, ErrorKind> with
+        Fs,
+    {
+        let w = self.writer(path, OPEN_CREATE | OPEN_EXCL | how, narrow(mode))?;
         if narrow(mode) == mode { return Ok(w) };
         match w.metadata() {
             Ok(m) if m.gid == gid => (),
@@ -1582,7 +1679,7 @@ impl Dir {
         };
         let _ = w.close();
         self.remove(path)?;
-        self.writer(path, OPEN_CREATE | OPEN_EXCL, mode)
+        self.writer(path, OPEN_CREATE | OPEN_EXCL | how, mode)
     }
 
     // The file at `path`, emptied for a copy of the file `m` is of; made anew where more people may
@@ -1606,7 +1703,7 @@ impl Dir {
         let (n, _) = self.target(path, &mut at)?;
         if at.len() < n { return Err(InvalidFilename) };
         self.remove(&at[..n])?;
-        self.made(&at[..n], mode, m.gid)
+        self.made(&at[..n], mode, m.gid, 0)
     }
 
     /// Removes the directory `path` and everything beneath it (Rust's `fs::remove_dir_all`). A
@@ -1692,7 +1789,8 @@ impl Dir {
 
     // The directory `path`, opened with `how` added.
     fn dir_at(&self, path: &[u8], how: Int) -> Result<Dir, ErrorKind> with Fs {
-        Ok(Dir { fd: beneath(open_errno(&self.fd, path, OPEN_READ | OPEN_DIR | how, 0))? })
+        let fd = beneath(open_errno(&self.fd, path, OPEN_READ | OPEN_DIR | how, 0))?;
+        Ok(Dir { fd, lax: self.lax })
     }
 
     // The directory `path`, its last name opened with `how` added. It may be longer than `PATH_MAX`,
@@ -1790,7 +1888,8 @@ impl Dir {
         let w = loop {
             put_hex(&mut tmp, count, n, 4);
             // A cancel waits for the answer, which says whether there is a file to remove.
-            let r = shield { self.made(&tmp[..len], mode, gid) };
+            // `fill` syncs, so the close has nothing to: one given up is removed.
+            let r = shield { self.made(&tmp[..len], mode, gid, OPEN_UNSYNCED) };
             match r {
                 Ok(w) => break w,
                 Err(AlreadyExists) => if n +% 1 < ATOMIC_TRIES {
@@ -2898,8 +2997,9 @@ impl Writer {
 
     /// Closes the file, first bringing what was written to the device, and answers the first
     /// error: whether the data reached it. A device file, `/dev/null` say, has no disk behind it to
-    /// bring anything to, and that is no error. Never cancelled, so a descriptor is not leaked by a
-    /// cancel.
+    /// bring anything to, and that is no error. A file opened from a directory made [`Dir::unsynced`] is
+    /// closed at once, and `Ok` says nothing of the device. Never cancelled, so a descriptor is not
+    /// leaked by a cancel.
     ///
     /// A `Writer` its function neither closes nor returns is refused, since its close could
     /// have failed (`R-Linear`); `w.close()` in place of `Ok(())` is the fix:

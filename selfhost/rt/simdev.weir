@@ -275,9 +275,11 @@ struct OpenFile {
     write: Bool,
     // Whether each write through it goes at the file's end.
     append: Bool,
+    // Whether its close brings nothing to the device.
+    unsynced: Bool,
     // Its lock, as `op_lock` numbers one: none 0, shared 1, exclusive 2.
     lock: i64,
-    // Whether a write through it is not synced, which its close does.
+    // Whether a write through it is not synced, which its close does but where `unsynced`.
     dirty: Bool,
     // The file's bytes as a mapping took them.
     snapshot: Buf<u8>,
@@ -436,7 +438,7 @@ impl Sim {
                 self.stop(fd, waiting)
             },
             File(f) => {
-                if f.dirty { self.tree.sync(f.node) };
+                if f.dirty && !f.unsynced { self.tree.sync(f.node) };
                 self.tree.closed(f.node)
             },
             Child(p) => {
@@ -705,6 +707,7 @@ impl Sim {
                 read: false,
                 write: false,
                 append: false,
+                unsynced: false,
                 lock: 0,
                 dirty: false,
                 snapshot: Buf::new(),
@@ -819,8 +822,17 @@ impl Sim {
                 } else {
                     Buf::new()
                 };
-                let Access { read, write, append, .. } = how;
-                let f = OpenFile { node: n, read, write, append, lock: 0, dirty: false, snapshot };
+                let Access { read, write, append, unsynced, .. } = how;
+                let f = OpenFile {
+                    node: n,
+                    read,
+                    write,
+                    append,
+                    unsynced,
+                    lock: 0,
+                    dirty: false,
+                    snapshot,
+                };
                 let owes = self.tree.owes(n);
                 self.add(Desc::File(f), owes)
             },

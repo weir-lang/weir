@@ -217,6 +217,8 @@ enum {
   WEIR_DEV_O_APPEND = 128,
   /* A last link is not followed: ELOOP. */
   WEIR_DEV_O_NOFOLLOW = 256,
+  /* The descriptor's CLOSE brings nothing to the device; with WRITE. */
+  WEIR_DEV_O_UNSYNCED = 512,
 };
 
 /* SPAWN's record: a byte of flags, a byte for each standard stream, how many arguments and how many
@@ -246,19 +248,20 @@ enum { WEIR_DEV_LOCK_NONE = 0, WEIR_DEV_LOCK_SHARED = 1, WEIR_DEV_LOCK_EXCLUSIVE
 #define WEIR_DEV_MODES 0777
 
 /* Whether OPENAT's flags `f` lie in their domain (R-Path clause 2): no unknown bit, an access,
- * DIR with no write or MAP, CREATE, TRUNC or APPEND only with WRITE, EXCL only with CREATE, MAP
- * never with WRITE; else EINVAL. */
+ * DIR with no write or MAP, CREATE, TRUNC, APPEND or UNSYNCED only with WRITE, EXCL only with CREATE,
+ * MAP never with WRITE; else EINVAL. */
 static inline int weir_dev_open_flags_ok(int64_t f) {
   int64_t all = WEIR_DEV_O_READ | WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC |
                 WEIR_DEV_O_EXCL | WEIR_DEV_O_DIR | WEIR_DEV_O_MAP | WEIR_DEV_O_APPEND |
-                WEIR_DEV_O_NOFOLLOW;
+                WEIR_DEV_O_NOFOLLOW | WEIR_DEV_O_UNSYNCED;
   if (f & ~all) return 0;
   if (f & WEIR_DEV_O_DIR) {
     return !(f & (WEIR_DEV_O_WRITE | WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_EXCL |
-                  WEIR_DEV_O_MAP | WEIR_DEV_O_APPEND));
+                  WEIR_DEV_O_MAP | WEIR_DEV_O_APPEND | WEIR_DEV_O_UNSYNCED));
   }
   if (!(f & (WEIR_DEV_O_READ | WEIR_DEV_O_WRITE))) return 0;
-  if ((f & (WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_APPEND)) && !(f & WEIR_DEV_O_WRITE))
+  if ((f & (WEIR_DEV_O_CREATE | WEIR_DEV_O_TRUNC | WEIR_DEV_O_APPEND | WEIR_DEV_O_UNSYNCED)) &&
+      !(f & WEIR_DEV_O_WRITE))
     return 0;
   if ((f & WEIR_DEV_O_MAP) && (f & WEIR_DEV_O_WRITE)) return 0;
   return !(f & WEIR_DEV_O_EXCL) || (f & WEIR_DEV_O_CREATE);

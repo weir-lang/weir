@@ -59,6 +59,7 @@ const DIR: i64 = 32;
 const MAP: i64 = 64;
 const APPEND: i64 = 128;
 const NOFOLLOW: i64 = 256;
+const UNSYNCED: i64 = 512;
 
 /// The permissions a creation may ask for (R-Path clause 10).
 const MODES: std::ops::RangeInclusive<i128> = 0..=0o777;
@@ -88,6 +89,7 @@ struct Open {
     map: bool,
     append: bool,
     nofollow: bool,
+    unsynced: bool,
     /// The permissions of a file it makes.
     mode: u32,
 }
@@ -106,6 +108,7 @@ impl Open {
             read: self.read,
             write: self.write,
             append: self.append,
+            unsynced: self.unsynced,
             lock: Lock::None,
             dirty,
             failed,
@@ -126,8 +129,8 @@ impl Open {
 }
 
 /// `flags` and `mode` read as an open, or `EINVAL` outside the domain: an unknown bit, no access,
-/// `DIR` with a write or `MAP`, `CREATE`, `TRUNC` or `APPEND` without `WRITE`, `EXCL` without
-/// `CREATE`, `MAP` with `WRITE`, a mode past `0o777`.
+/// `DIR` with a write or `MAP`, `CREATE`, `TRUNC`, `APPEND` or `UNSYNCED` without `WRITE`, `EXCL`
+/// without `CREATE`, `MAP` with `WRITE`, a mode past `0o777`.
 fn open_flags(flags: i64, mode: i128) -> Result<Open, i64> {
     let has = |b: i64| flags & b != 0;
     let o = Open {
@@ -140,16 +143,17 @@ fn open_flags(flags: i64, mode: i128) -> Result<Open, i64> {
         map: has(MAP),
         append: has(APPEND),
         nofollow: has(NOFOLLOW),
+        unsynced: has(UNSYNCED),
         mode: u32::try_from(mode).unwrap_or(0),
     };
-    let known = READ | WRITE | CREATE | TRUNC | EXCL | DIR | MAP | APPEND | NOFOLLOW;
+    let known = READ | WRITE | CREATE | TRUNC | EXCL | DIR | MAP | APPEND | NOFOLLOW | UNSYNCED;
     let bad = flags & !known != 0
         || !MODES.contains(&mode)
         || if o.dir {
-            o.write || o.create || o.trunc || o.excl || o.map || o.append
+            o.write || o.create || o.trunc || o.excl || o.map || o.append || o.unsynced
         } else {
             !(o.read || o.write)
-                || ((o.create || o.trunc || o.append) && !o.write)
+                || ((o.create || o.trunc || o.append || o.unsynced) && !o.write)
                 || (o.excl && !o.create)
                 || (o.map && o.write)
         };
@@ -1640,11 +1644,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     }
 
     /// Closes file descriptor `of`: one written through since its last successful sync first
-    /// syncs its file's data (decision 4508: a close after a sync with nothing written since
-    /// makes no second `fdatasync`); a simulated file nothing holds open, no directory names and
-    /// no unsynced name change could link again gives its bytes back. `op_close` answers the
-    /// error a host file's data met on its way to the device (decisions 4137, 4155); a device file
-    /// has no disk behind it, of which the sync says `EINVAL`, and that is no error here.
+    /// syncs its file's data, unless opened `UNSYNCED` (decision 4508: a close after a sync with
+    /// nothing written since makes no second `fdatasync`); a simulated file nothing holds open, no
+    /// directory names and no unsynced name change could link again gives its bytes back.
+    /// `op_close` answers the error a host file's data met on its way to the device (decisions
+    /// 4137, 4155); a device file has no disk behind it, of which the sync says `EINVAL`, and that
+    /// is no error here.
     pub(super) fn close_file(&mut self, of: OpenFile) -> Result<(), i64> {
         if let Some(o) = of.snapshot {
             self.end_storage(o, Monitor::BorrowLiveness);
@@ -1660,7 +1665,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                     ..
                 } = &mut self.files[n]
                 {
-                    if of.dirty {
+                    if of.owes_sync() {
                         synced(bytes, unsynced);
                     }
                     *opens -= 1;
@@ -1672,7 +1677,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 self.reclaim_file(n);
                 Ok(())
             }
-            FileRef::Host(h) if of.dirty => match h.sync_data().map_err(|e| errno(&e)) {
+            FileRef::Host(h) if of.owes_sync() => match h.sync_data().map_err(|e| errno(&e)) {
                 Err(EINVAL) => Ok(()),
                 r => r,
             },
