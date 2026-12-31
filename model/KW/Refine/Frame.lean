@@ -620,6 +620,8 @@ theorem fr_callOperands (p f as ts pts es oss got l) :
     Fr (callOperands p f as ts pts es oss got l) := by
   unfold callOperands; fr_tac
 fr_register fr_callOperands
+theorem fr_callStores (p r b l) : Fr (callStores p r b l) := by unfold callStores; fr_tac
+fr_register fr_callStores
 theorem fr_withOperands (p as ts fts oss inst w l) : Fr (withOperands p as ts fts oss inst w l) := by
   unfold withOperands; fr_tac
 fr_register fr_withOperands
