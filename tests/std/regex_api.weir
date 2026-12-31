@@ -127,31 +127,66 @@ fn escape_and_meta_characters() with Alloc, Panic, Free {
     assert(!is_meta_character('a'), "a");
 }
 
+// The crate's message for the pattern `p`, which does not compile.
+fn message_of(p: &[u8]) -> String with Alloc, Panic {
+    String::from_fmt(f"{error_of(p).show(p)}")
+}
+
 #[test]
 fn errors_say_what_kind() with Alloc, Panic, Free {
     let e = error_of(b"(?i)([");
-    assert(e.kind() == ErrorKind::Syntax, "a syntax error");
+    assert_eq(e.kind(), ErrorKind::Syntax);
+    assert_eq((e.line(), e.column()), (1, 6));
     assert_eq(
-        e.message(),
+        message_of(b"(?i)([").as_bytes(),
         b"regex parse error:\n    (?i)([\n         ^\nerror: unclosed character class",
     );
-    let big = error_of(b"a{100000}{100000}");
-    assert(big.kind() == ErrorKind::CompiledTooBig(10485760), "too big");
-    let d: String = debug_string(&big);
-    assert(d.eq_str("CompiledTooBig(10485760)"), "Debug of too big");
-    let d2: String = debug_string(&error_of(b"ab("));
-    assert(
-        d2.eq_str(
-            "Syntax(\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\nregex parse error:\n    ab(\n      ^\nerror: unclosed group\n~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n)",
-        ),
-        "Debug of a syntax error",
+    let big = b"a{100000}{100000}";
+    let e = error_of(big);
+    assert_eq(e.kind(), ErrorKind::CompiledTooBig(10485760));
+    assert_eq((e.line(), e.column()), (0, 0));
+    let said = b"Compiled regex exceeds size limit of 10485760 bytes.";
+    assert_eq(String::from_fmt(f"{e}").as_bytes(), said);
+    assert_eq(message_of(big).as_bytes(), said);
+    // The column is in characters, the line of a duplicate the second one's.
+    let twice = "(?<n>é)\n(?x) é (?<n>b)".as_bytes();
+    assert_eq(
+        String::from_fmt(f"{error_of(twice)}").as_bytes(),
+        b"duplicate capture group name at line 2 column 11",
+    );
+    let deep: Buf<u8> = Buf::new();
+    for _ in 0..251 { deep.push(b'(') };
+    for _ in 0..251 { deep.push(b')') };
+    assert_eq(
+        debug_string(&error_of(&deep)).as_bytes(),
+        b"Error(\"exceed the maximum number of nested parentheses/brackets (250)\", line: 1, column: 251)",
     );
     // Not the crate's (a Rust pattern is a `&str`): std's message for bytes that are not UTF-8.
-    let bad = error_of(b"a\xffb");
     assert_eq(
-        bad.message(),
+        message_of(b"a\xffb").as_bytes(),
         b"regex parse error:\n    a\xef\xbf\xbdb\n     ^\nerror: pattern is not valid UTF-8",
     );
+}
+
+enum Refused: copy {
+    from Pattern(Error),
+    Empty,
+}
+
+fn words(p: &[u8]) -> Result<Regex, Refused> with Alloc {
+    if p.is_empty() { return Err(Empty) };
+    Ok(Regex::new(p)?)
+}
+
+// The error owns nothing: `expect`, `ok`, and `?` into a program's own error take it.
+#[test]
+fn an_error_is_a_value() with Alloc, Panic, Free {
+    let re = Regex::new(b"b+").expect("a pattern");
+    assert_eq(span(re.find(&mut re.cache(), b"abb")), Some((1, 3)));
+    assert(Regex::new(b"b(").ok().is_none(), "compiles");
+    let Err(Pattern(e)) = words(b"b(") else { panic("compiles") };
+    assert_eq(e.column(), 2);
+    assert(words(b"") is Err(Empty) && words(b"b").is_ok(), "the program's own")
 }
 
 #[test]
@@ -219,7 +254,7 @@ fn a_clone_shares_caches() with Alloc, Panic, Free {
 }
 
 fn in_region<r>(hay: &[u8]) -> Option<(usize, usize)> with Alloc in r {
-    let made: Result<Regex in r, Error in r> = Regex::new(b"[0-9]+");
+    let made: Result<Regex in r, Error> = Regex::new(b"[0-9]+");
     match made {
         Ok(re) => {
             let cache: Cache in r = re.cache();
