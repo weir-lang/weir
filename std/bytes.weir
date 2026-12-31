@@ -20,10 +20,10 @@ use utf8;
 
 /// Why [`parse_int`], [`parse_i64`], [`parse_u8`] or another integer parser refused its bytes.
 pub enum ParseIntError: copy {
-    /// No digits: the input is empty or only a sign.
+    /// The input is empty.
     Empty,
-    /// The byte at this index is not an ASCII digit (a `-` before an unsigned type's digits
-    /// included).
+    /// The byte at this index is not an ASCII digit: a `-` before an unsigned type's digits, and a
+    /// sign with nothing after it, among them.
     InvalidDigit(usize),
     /// The value is outside the type's range.
     Overflow,
@@ -795,17 +795,15 @@ pub fn make_ascii_uppercase(b: &mut [u8]) {
 /// A lowercased copy of `b` in a new buffer, hence `Alloc`; [`make_ascii_lowercase`] changes
 /// `b` in place instead.
 pub fn to_ascii_lowercase<r>(b: &[u8]) -> Buf<u8> in r with Alloc in r {
-    let n = b.len();
-    let out: Buf<u8> in r = Buf::with_capacity(n);
-    for i in 0..n { out.push(ascii_lower(b[i])) };
+    let out: Buf<u8> in r = to_buf(b);
+    make_ascii_lowercase(out.as_bytes_mut());
     out
 }
 
 /// An uppercased copy of `b` in a new buffer, hence `Alloc`.
 pub fn to_ascii_uppercase<r>(b: &[u8]) -> Buf<u8> in r with Alloc in r {
-    let n = b.len();
-    let out: Buf<u8> in r = Buf::with_capacity(n);
-    for i in 0..n { out.push(ascii_upper(b[i])) };
+    let out: Buf<u8> in r = to_buf(b);
+    make_ascii_uppercase(out.as_bytes_mut());
     out
 }
 
@@ -895,6 +893,8 @@ pub fn split_once(b: &[u8], sep: u8) -> Option<(&[u8], &[u8])> {
 
 /// The bytes before the last `sep` and those after it, or `None` when `b` holds no `sep`
 /// (Rust's `rsplit_once`): views of `b`, as [`split_once`]'s. O(n), from the end.
+// A byte a step: what follows the last `sep`, a file's name or its extension, is a few bytes, for
+// which `std::scan::rfind` costs twice as much.
 pub fn rsplit_once(b: &[u8], sep: u8) -> Option<(&[u8], &[u8])> {
     let n = b.len();
     let i = n;
@@ -1168,7 +1168,7 @@ fn int_digits(b: &[u8], signed: Bool, max: u64) -> Result<(Bool, u64), ParseIntE
     let Some(first) = b.get(0).copied() else { return Err(Empty) };
     let neg = signed && first == b'-';
     let i = if neg || first == b'+' { 1usize } else { 0usize };
-    if i >= n { return Err(Empty) };
+    if i >= n { return Err(InvalidDigit(0)) };
     let lim = if neg { max +% 1 } else { max };
     let acc = 0u64;
     while i < n {
@@ -1454,7 +1454,7 @@ pub fn parse_uint_radix(b: &[u8], radix: u32) -> Result<u64, ParseIntError> {
     let n = b.len();
     let Some(first) = b.get(0).copied() else { return Err(Empty) };
     let i = if first == b'+' { 1usize } else { 0usize };
-    if i >= n { return Err(Empty) };
+    if i >= n { return Err(InvalidDigit(0)) };
     let r = u64::from(radix);
     let acc = 0u64;
     while i < n {

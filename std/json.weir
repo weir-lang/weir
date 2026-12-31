@@ -7,10 +7,11 @@
 //!
 //! Reading: [`from_slice`] (serde_json's `from_slice::<Value>`) and the [`Reader`] it drives read
 //! strict RFC 8259 text in one pass over a borrowed view, nothing copied but the strings the value
-//! keeps: at most 128 levels deep, strings checked as UTF-8 and their surrogate pairs joined,
-//! numbers parsed as serde_json parses them (`-0` as `-0.0`, an integer past `u64`/`i64` as an
-//! `f64`), and the first fault in input order reported in serde_json's words at its line and
-//! column (`expected value at line 2 column 5`).
+//! keeps: at most 127 levels deep, strings checked as UTF-8 and their surrogate pairs joined,
+//! numbers sorted as serde_json sorts them (`-0` as `-0.0`, an integer past `u64`/`i64` as an
+//! `f64`) and a float the nearest to its text, as with serde_json's `float_roundtrip` feature, so a
+//! number written here is read back, and the first fault in input order reported in serde_json's
+//! words at its line and column (`expected value at line 2 column 5`).
 //!
 //! Writing: `Display` for `Json` is the compact text and [`Json::pretty`] the pretty one
 //! (serde_json's `{}` and `{:#}`); [`to_string`] and [`to_string_pretty`] write any
@@ -29,7 +30,7 @@
 //! called for an arena builds the whole value there.
 use btree::{BTreeMap, Iter, Keys, Values, IterMut};
 use buf::{Buf};
-use bytes::{rfind_byte, parse_i64, parse_u64};
+use bytes::{f64_from_decimal, parse_f64, range, rfind_byte};
 use char::{};
 use clone::{Clone, DeriveClone};
 use cmp::{Eq, DeriveEq, Order, Less, Equal, Greater};
@@ -113,6 +114,15 @@ impl Number {
         match self.n {
             N::Float(_) => true,
             _ => false,
+        }
+    }
+
+    // What it is held as, and the bits of that.
+    fn kind_and_bits(&self) -> (Kind, u64) {
+        match self.n {
+            N::PosInt(v) => (Kind::U64, v),
+            N::NegInt(v) => (Kind::I64, v.wrap::<u64>()),
+            N::Float(x) => (Kind::F64, x.to_bits()),
         }
     }
 
@@ -1671,323 +1681,10 @@ fn push_utf8<r>(b: &mut Buf<u8> in r, n: u32) with Alloc in r {
     }
 }
 
-// serde_json's `POW10` (without `float_roundtrip`): `1e0` to `1e308`.
-const POW10: [f64; 309] = [
-    1e0,
-    1e1,
-    1e2,
-    1e3,
-    1e4,
-    1e5,
-    1e6,
-    1e7,
-    1e8,
-    1e9,
-    1e10,
-    1e11,
-    1e12,
-    1e13,
-    1e14,
-    1e15,
-    1e16,
-    1e17,
-    1e18,
-    1e19,
-    1e20,
-    1e21,
-    1e22,
-    1e23,
-    1e24,
-    1e25,
-    1e26,
-    1e27,
-    1e28,
-    1e29,
-    1e30,
-    1e31,
-    1e32,
-    1e33,
-    1e34,
-    1e35,
-    1e36,
-    1e37,
-    1e38,
-    1e39,
-    1e40,
-    1e41,
-    1e42,
-    1e43,
-    1e44,
-    1e45,
-    1e46,
-    1e47,
-    1e48,
-    1e49,
-    1e50,
-    1e51,
-    1e52,
-    1e53,
-    1e54,
-    1e55,
-    1e56,
-    1e57,
-    1e58,
-    1e59,
-    1e60,
-    1e61,
-    1e62,
-    1e63,
-    1e64,
-    1e65,
-    1e66,
-    1e67,
-    1e68,
-    1e69,
-    1e70,
-    1e71,
-    1e72,
-    1e73,
-    1e74,
-    1e75,
-    1e76,
-    1e77,
-    1e78,
-    1e79,
-    1e80,
-    1e81,
-    1e82,
-    1e83,
-    1e84,
-    1e85,
-    1e86,
-    1e87,
-    1e88,
-    1e89,
-    1e90,
-    1e91,
-    1e92,
-    1e93,
-    1e94,
-    1e95,
-    1e96,
-    1e97,
-    1e98,
-    1e99,
-    1e100,
-    1e101,
-    1e102,
-    1e103,
-    1e104,
-    1e105,
-    1e106,
-    1e107,
-    1e108,
-    1e109,
-    1e110,
-    1e111,
-    1e112,
-    1e113,
-    1e114,
-    1e115,
-    1e116,
-    1e117,
-    1e118,
-    1e119,
-    1e120,
-    1e121,
-    1e122,
-    1e123,
-    1e124,
-    1e125,
-    1e126,
-    1e127,
-    1e128,
-    1e129,
-    1e130,
-    1e131,
-    1e132,
-    1e133,
-    1e134,
-    1e135,
-    1e136,
-    1e137,
-    1e138,
-    1e139,
-    1e140,
-    1e141,
-    1e142,
-    1e143,
-    1e144,
-    1e145,
-    1e146,
-    1e147,
-    1e148,
-    1e149,
-    1e150,
-    1e151,
-    1e152,
-    1e153,
-    1e154,
-    1e155,
-    1e156,
-    1e157,
-    1e158,
-    1e159,
-    1e160,
-    1e161,
-    1e162,
-    1e163,
-    1e164,
-    1e165,
-    1e166,
-    1e167,
-    1e168,
-    1e169,
-    1e170,
-    1e171,
-    1e172,
-    1e173,
-    1e174,
-    1e175,
-    1e176,
-    1e177,
-    1e178,
-    1e179,
-    1e180,
-    1e181,
-    1e182,
-    1e183,
-    1e184,
-    1e185,
-    1e186,
-    1e187,
-    1e188,
-    1e189,
-    1e190,
-    1e191,
-    1e192,
-    1e193,
-    1e194,
-    1e195,
-    1e196,
-    1e197,
-    1e198,
-    1e199,
-    1e200,
-    1e201,
-    1e202,
-    1e203,
-    1e204,
-    1e205,
-    1e206,
-    1e207,
-    1e208,
-    1e209,
-    1e210,
-    1e211,
-    1e212,
-    1e213,
-    1e214,
-    1e215,
-    1e216,
-    1e217,
-    1e218,
-    1e219,
-    1e220,
-    1e221,
-    1e222,
-    1e223,
-    1e224,
-    1e225,
-    1e226,
-    1e227,
-    1e228,
-    1e229,
-    1e230,
-    1e231,
-    1e232,
-    1e233,
-    1e234,
-    1e235,
-    1e236,
-    1e237,
-    1e238,
-    1e239,
-    1e240,
-    1e241,
-    1e242,
-    1e243,
-    1e244,
-    1e245,
-    1e246,
-    1e247,
-    1e248,
-    1e249,
-    1e250,
-    1e251,
-    1e252,
-    1e253,
-    1e254,
-    1e255,
-    1e256,
-    1e257,
-    1e258,
-    1e259,
-    1e260,
-    1e261,
-    1e262,
-    1e263,
-    1e264,
-    1e265,
-    1e266,
-    1e267,
-    1e268,
-    1e269,
-    1e270,
-    1e271,
-    1e272,
-    1e273,
-    1e274,
-    1e275,
-    1e276,
-    1e277,
-    1e278,
-    1e279,
-    1e280,
-    1e281,
-    1e282,
-    1e283,
-    1e284,
-    1e285,
-    1e286,
-    1e287,
-    1e288,
-    1e289,
-    1e290,
-    1e291,
-    1e292,
-    1e293,
-    1e294,
-    1e295,
-    1e296,
-    1e297,
-    1e298,
-    1e299,
-    1e300,
-    1e301,
-    1e302,
-    1e303,
-    1e304,
-    1e305,
-    1e306,
-    1e307,
-    1e308,
-];
-
 impl<r> Reader in r {
-    /// A reader of the JSON text `b` from its start, 128 levels deep at most (serde_json's
-    /// recursion limit), whose values are built in region `r`. Only an escaped string's text is
-    /// copied, into a buffer the reader keeps.
+    /// A reader of the JSON text `b` from its start, whose values are built in region `r` and nest
+    /// at most 127 arrays and objects (serde_json's recursion limit of 128). Only an escaped
+    /// string's text is copied, into a buffer the reader keeps.
     pub fn new(b: &[u8]) -> Reader in r with Alloc in r {
         Reader { b, i: 0, depth: 128, scratch: Buf::new() }
     }
@@ -2004,8 +1701,12 @@ impl<r> Reader in r {
 
     /// The next value (serde_json's `Value::deserialize`), in region `r`: on a fault, the first
     /// in input order, as serde_json reports it, at its line and column. The value read so far is
-    /// dropped and the reader is left where the fault is.
+    /// dropped and the reader is left where the fault is, from where it may meet the same fault
+    /// again: a loop over a stream ends at the first. Nothing need stand between two values:
+    /// `1true` is two.
     pub fn value(&mut self) -> Result<Json in r, SyntaxError> with Alloc in r {
+        // A fault leaves the levels it was under counted.
+        self.depth = 128;
         let res: Result<Json in r, Fault> = self.parse_value();
         match res {
             Ok(v) => Ok(v),
@@ -2175,12 +1876,9 @@ impl<r> Reader in r {
         self.scratch.clear();
         let from = start;
         loop {
-            let j = skip_to_escape(b, self.i);
             self.i = j;
             if j >= b.len() { return Err(self.error(ErrorCode::EofWhileParsingString)) };
-            // A byte at a time: `extend_from_slice` of a view of `self.b` beside `&mut
-            // self.scratch` is refused (R-Loan: the checker takes the two to overlap).
-            for k in from..j { if k < b.len() { self.scratch.push(b[k]) } };
+            if from <= j { self.scratch.extend_from_slice(&b[from..j]) };
             let c = b[j];
             self.i = j + 1;
             if c == b'"' { break };
@@ -2188,6 +1886,7 @@ impl<r> Reader in r {
             let cp = self.parse_escape()?;
             push_utf8(&mut self.scratch, cp);
             from = self.i;
+            j = skip_to_escape(b, from)
         }
         let res: Result<String in r, Utf8Error> = String::from_utf8_bytes(self.scratch.as_bytes());
         match res {
@@ -2196,38 +1895,23 @@ impl<r> Reader in r {
         }
     }
 
-    // -- numbers (serde_json without `float_roundtrip` or `arbitrary_precision`)
+    // -- numbers (serde_json with `float_roundtrip`, without `arbitrary_precision`): `long` is where
+    // the number's digits start once some of them were left out of `significand`, else `usize::MAX`
 
+    // The number that ends here: the nearest `f64`, from its parts or, `long`, from its text.
     fn f64_from_parts(
         &self,
         positive: Bool,
         significand: u64,
         exponent: i32,
+        long: usize,
     ) -> Result<f64, Fault> {
-        let f = significand.nearest::<f64>();
-        let e = exponent;
-        loop {
-            let a = if e < 0 {
-                (0i64 -% i64::from(e)).wrap::<u64>()
-            } else {
-                i64::from(e).wrap::<u64>()
-            };
-            let k = a.wrap::<usize>();
-            if a < 309 && k < 309 {
-                let pow = POW10[k];
-                if e >= 0 {
-                    f = f * pow;
-                    if !(f - f == 0.0) { return Err(self.error(ErrorCode::NumberOutOfRange)) }
-                } else {
-                    f = f / pow
-                };
-                break
-            };
-            if f == 0.0 { break };
-            if e >= 0 { return Err(self.error(ErrorCode::NumberOutOfRange)) };
-            f = f / 1e308;
-            e = e +% 308
-        }
+        let f = if long == usize::MAX {
+            f64_from_decimal(significand, i64::from(exponent))
+        } else {
+            range(self.b, long, self.i).and_then(|t| parse_f64(t).ok()) ?? 0.0
+        };
+        if !(f - f == 0.0) { return Err(self.error(ErrorCode::NumberOutOfRange)) };
         Ok(if positive { f } else { -f })
     }
 
@@ -2247,6 +1931,7 @@ impl<r> Reader in r {
         positive: Bool,
         significand: u64,
         starting_exp: i32,
+        long: usize,
     ) -> Result<f64, Fault> {
         self.eat();
         let positive_exp = match self.peek_or_null() {
@@ -2278,7 +1963,7 @@ impl<r> Reader in r {
         } else {
             starting_exp.saturating_sub(exp)
         };
-        self.f64_from_parts(positive, significand, e)
+        self.f64_from_parts(positive, significand, e, long)
     }
 
     fn parse_decimal_overflow(
@@ -2286,34 +1971,41 @@ impl<r> Reader in r {
         positive: Bool,
         significand: u64,
         exponent: i32,
+        from: usize,
     ) -> Result<f64, Fault> {
         while self.peek_or_null() in b'0'..=b'9' { self.eat() }
         match self.peek_or_null() {
-            b'e' | b'E' => self.parse_exponent(positive, significand, exponent),
-            _ => self.f64_from_parts(positive, significand, exponent),
+            b'e' | b'E' => self.parse_exponent(positive, significand, exponent, from),
+            _ => self.f64_from_parts(positive, significand, exponent, from),
         }
     }
 
+    // `from` is where the number's digits start.
     fn parse_decimal(
         &mut self,
         positive: Bool,
         significand: u64,
         exponent_before: i32,
+        from: usize,
+        long: usize,
     ) -> Result<f64, Fault> {
-        self.eat();
+        let b = self.b;
+        let i = self.i +% 1;
         let s = significand;
         let after: i32 = 0;
-        loop {
-            let c = self.peek_or_null();
-            if c < b'0' || c > b'9' { break };
-            let d = u64::from(c -% b'0');
+        while i < b.len() {
+            let d = b[i] -% b'0';
+            if d > 9 { break };
+            let d = u64::from(d);
             if overflows(s, d) {
-                return self.parse_decimal_overflow(positive, s, exponent_before +% after)
+                self.i = i;
+                return self.parse_decimal_overflow(positive, s, exponent_before +% after, from)
             };
-            self.eat();
+            i += 1;
             s = s *% 10 +% d;
             after -%= 1
         }
+        self.i = i;
         if after == 0 {
             return match self.peek() {
                 Some(_) => Err(self.peek_error(ErrorCode::InvalidNumber)),
@@ -2322,12 +2014,17 @@ impl<r> Reader in r {
         };
         let e = exponent_before +% after;
         match self.peek_or_null() {
-            b'e' | b'E' => self.parse_exponent(positive, s, e),
-            _ => self.f64_from_parts(positive, s, e),
+            b'e' | b'E' => self.parse_exponent(positive, s, e, long),
+            _ => self.f64_from_parts(positive, s, e, long),
         }
     }
 
-    fn parse_long_integer(&mut self, positive: Bool, significand: u64) -> Result<f64, Fault> {
+    fn parse_long_integer(
+        &mut self,
+        positive: Bool,
+        significand: u64,
+        from: usize,
+    ) -> Result<f64, Fault> {
         let exponent: i32 = 0;
         loop {
             match self.peek_or_null() {
@@ -2335,18 +2032,25 @@ impl<r> Reader in r {
                     self.eat();
                     exponent +%= 1
                 },
-                b'.' => return self.parse_decimal(positive, significand, exponent),
-                b'e' | b'E' => return self.parse_exponent(positive, significand, exponent),
-                _ => return self.f64_from_parts(positive, significand, exponent),
+                b'.' => return self.parse_decimal(positive, significand, exponent, from, from),
+                b'e' | b'E' => return self.parse_exponent(positive, significand, exponent, from),
+                _ => return self.f64_from_parts(positive, significand, exponent, from),
             }
         }
     }
 
-    fn parse_number(&mut self, positive: Bool, significand: u64) -> Result<Number, Fault> {
+    fn parse_number(
+        &mut self,
+        positive: Bool,
+        significand: u64,
+        from: usize,
+    ) -> Result<Number, Fault> {
         match self.peek_or_null() {
-            b'.' => Ok(Number { n: N::Float(self.parse_decimal(positive, significand, 0)?) }),
+            b'.' => Ok(Number {
+                n: N::Float(self.parse_decimal(positive, significand, 0, from, usize::MAX)?),
+            }),
             b'e' | b'E' => Ok(Number {
-                n: N::Float(self.parse_exponent(positive, significand, 0)?),
+                n: N::Float(self.parse_exponent(positive, significand, 0, usize::MAX)?),
             }),
             _ => if positive {
                 Ok(Number { n: N::PosInt(significand) })
@@ -2363,24 +2067,30 @@ impl<r> Reader in r {
 
     // After the sign: the number (serde_json's `parse_integer`).
     fn parse_integer(&mut self, positive: Bool) -> Result<Number, Fault> {
+        let from = self.i;
         let Some(c) = self.next() else { return Err(self.error(ErrorCode::EofWhileParsingValue)) };
         if c == b'0' {
             let p = self.peek_or_null();
             if p in b'0'..=b'9' { return Err(self.peek_error(ErrorCode::InvalidNumber)) };
-            return self.parse_number(positive, 0)
+            return self.parse_number(positive, 0, from)
         };
         if c < b'1' || c > b'9' { return Err(self.error(ErrorCode::InvalidNumber)) };
+        let b = self.b;
+        let i = self.i;
         let s = u64::from(c -% b'0');
-        loop {
-            let p = self.peek_or_null();
-            if p < b'0' || p > b'9' { return self.parse_number(positive, s) };
-            let d = u64::from(p -% b'0');
+        while i < b.len() {
+            let d = b[i] -% b'0';
+            if d > 9 { break };
+            let d = u64::from(d);
             if overflows(s, d) {
-                return Ok(Number { n: N::Float(self.parse_long_integer(positive, s)?) })
+                self.i = i;
+                return Ok(Number { n: N::Float(self.parse_long_integer(positive, s, from)?) })
             };
-            self.eat();
+            i += 1;
             s = s *% 10 +% d
         }
+        self.i = i;
+        self.parse_number(positive, s, from)
     }
 
     // -- containers
@@ -2566,8 +2276,34 @@ fn located(b: &[u8], f: Fault) -> SyntaxError {
 
 /// The JSON text `b` as a value in region `r`: serde_json's `from_slice::<Value>` (and
 /// `from_str`). Strict RFC 8259; an object's later duplicate key replaces the earlier; at most
-/// 128 levels deep; only whitespace may follow the value. A fault is the first in input order,
-/// in serde_json's words at its line and column: `expected value at line 1 column 1`.
+/// 127 levels deep; only whitespace may follow the value. A fault is the first in input order,
+/// in serde_json's words at its line and column: `expected value at line 1 column 1`. Where the
+/// text's shape is known, `std::codec`'s `from_json` reads it into a type of the program's.
+///
+/// ```weir
+/// use std::json::{Json, from_slice};
+/// use std::string::{String, println};
+///
+/// fn main() with Alloc, Stdout {
+///     match from_slice(b"{\"name\": \"weir\", \"tags\": [\"a\", \"b\"], \"stars\": 7}") {
+///         Ok(v) => {
+///             if let Some(n) = v.get(b"stars").and_then(|x| x.as_u64()) { println(f"{n} stars") };
+///             if let Some(tag) = v.pointer(b"/tags/1") { println(f"tag {tag}") };
+///             if let Some(m) = v.as_object_mut() { m.insert(String::from_str("ok"), Json::Bool(true)); };
+///             println(f"{v}")
+///         },
+///         Err(e) => println(f"{e}"),
+///     };
+///     if let Err(e) = from_slice(b"[1,\n 2,]") { println(f"{e}") }
+/// }
+///
+/// //> 7 stars
+/// //> tag "b"
+/// //> {"name":"weir","ok":true,"stars":7,"tags":["a","b"]}
+/// //> trailing comma at line 2 column 4
+/// //> outcome: value ()
+/// //> trace:
+/// ```
 pub fn from_slice<r>(b: &[u8]) -> Result<Json in r, SyntaxError> with Alloc in r {
     let rd: Reader in r = Reader::new(b);
     let v: Json in r = rd.value()?;
@@ -2863,11 +2599,7 @@ fn flatten(f: &mut Flat, v: &Json) with Alloc {
             end: f.toks.len() +% 1,
         }),
         Json::Number(x) => {
-            let (kind, bits) = match x.n {
-                N::PosInt(u) => (Kind::U64, u),
-                N::NegInt(i) => (Kind::I64, i.wrap::<u64>()),
-                N::Float(d) => (Kind::F64, d.to_bits()),
-            };
+            let (kind, bits) = x.kind_and_bits();
             f.toks.push(Tok { kind, v: bits, n: 0, end: f.toks.len() +% 1 })
         },
         Json::String(s) => flat_str(f, s.as_bytes()),
@@ -2900,6 +2632,22 @@ fn flat_str(f: &mut Flat, s: &[u8]) with Alloc {
     let off = f.text.len();
     f.text.extend_from_slice(s);
     f.toks.push(Tok { kind: Kind::Str, v: off.wrap::<u64>(), n: s.len(), end: f.toks.len() +% 1 })
+}
+
+// The number a map's key `s` is the JSON text of, if it is one.
+fn key_number(s: &[u8]) -> Option<Number> with Alloc {
+    let rd = Reader::new(s);
+    let n = match s {
+        [b'-', ..] => {
+            rd.eat();
+            rd.parse_integer(false)
+        },
+        _ => rd.parse_integer(true),
+    };
+    match n {
+        Ok(n) if rd.i == s.len() => Some(n),
+        _ => None,
+    }
 }
 
 // A container `ValueReader` is inside: its token, the token of its next element or member, and
@@ -2976,19 +2724,23 @@ impl Walk {
         }
     }
 
-    // An unsigned integer at most `max` (serde's primitive visitors: a negative one or one past
-    // `max` an invalid value, a float or anything else an invalid type); a map's key is parsed.
-    fn unsigned(&self, max: u64, exp: Str) -> Result<u64, Error> with Alloc {
+    // `current` for a number: a map's key whose text is a JSON number is that number.
+    fn number(&self) -> Result<Tok, Error> with Alloc {
         let t = self.current()?;
-        let e = Expected::Text(exp.as_bytes());
         if self.key {
-            let s = self.str_of(t);
-            return match parse_u64(s) {
-                Ok(v) if v <= max => Ok(v),
-                Ok(v) => Err(Error::data(&DataError::InvalidValue(Unexpected::Unsigned(v), e))),
-                Err(_) => Err(self.wrong(t, e)),
+            if let Some(n) = key_number(self.str_of(t)) {
+                let (kind, v) = n.kind_and_bits();
+                return Ok(Tok { kind, v, ..t })
             }
         };
+        Ok(t)
+    }
+
+    // An unsigned integer at most `max` (serde's primitive visitors: a negative one or one past
+    // `max` an invalid value, a float or anything else an invalid type).
+    fn unsigned(&self, max: u64, exp: Str) -> Result<u64, Error> with Alloc {
+        let t = self.number()?;
+        let e = Expected::Text(exp.as_bytes());
         match t.kind {
             Kind::U64 => if t.v <= max {
                 Ok(t.v)
@@ -3004,16 +2756,8 @@ impl Walk {
 
     // A signed integer from `min` to `max`.
     fn signed(&self, min: i64, max: i64, exp: Str) -> Result<i64, Error> with Alloc {
-        let t = self.current()?;
+        let t = self.number()?;
         let e = Expected::Text(exp.as_bytes());
-        if self.key {
-            let s = self.str_of(t);
-            return match parse_i64(s) {
-                Ok(v) if v in min..=max => Ok(v),
-                Ok(v) => Err(Error::data(&DataError::InvalidValue(Unexpected::Signed(v), e))),
-                Err(_) => Err(self.wrong(t, e)),
-            }
-        };
         match t.kind {
             Kind::U64 => if t.v <= max.wrap::<u64>() {
                 Ok(t.v.wrap::<i64>())
@@ -3034,8 +2778,7 @@ impl Walk {
 
     // Any number, as an `f64`.
     fn float(&self, exp: Str) -> Result<f64, Error> with Alloc {
-        let t = self.current()?;
-        if self.key { return Err(self.wrong(t, Expected::Text(exp.as_bytes()))) };
+        let t = self.number()?;
         match t.kind {
             Kind::U64 => Ok(t.v.nearest::<f64>()),
             Kind::I64 => Ok(t.v.wrap::<i64>().nearest::<f64>()),
@@ -3366,10 +3109,10 @@ handler ValueReader<T>(mut w: &mut Walk) for Decoder -> Result<T, Error> with Al
         self.w.begun = true;
         self.w.vty = ty;
         match self.w.current() {
-            Ok(t) => if t.kind == Kind::Str && !self.w.key {
+            Ok(t) => if t.kind == Kind::Str {
                 self.w.vname = self.w.at;
                 self.w.payload = usize::MAX
-            } else if t.kind == Kind::Map && !self.w.key {
+            } else if t.kind == Kind::Map {
                 if t.n != 1 {
                     abort(
                         Err(
@@ -3501,12 +3244,16 @@ handler ValueReader<T>(mut w: &mut Walk) for Decoder -> Result<T, Error> with Al
     // The value read holds itself no deeper than the `Json` it is read from does.
     tail fn nest() {}
     tail fn unnest() {}
+    // The token and, in its low bit, whether it is a key; the containers open there.
     tail fn mark() {
-        Mark::at(self.w.at)
+        Mark::at(self.w.at *% 2 +% (if self.w.key { 1 } else { 0 }), self.w.stack.len())
     }
     tail fn reset(m) {
         self.w.missing = None;
-        self.w.at = m.position()
+        self.w.begun = false;
+        self.w.at = m.position() / 2;
+        self.w.key = m.position() % 2 == 1;
+        self.w.stack.truncate(m.depth())
     }
     tail fn skip() {
         self.w.missing = None
