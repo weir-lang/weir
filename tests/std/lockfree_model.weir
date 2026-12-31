@@ -1,0 +1,129 @@
+// `std::lockfree::LockFreeMap` on one thread against plain tables. Every sequence of five
+// operations on two keys in a map of one bucket, where the list, its marks and its unlinks are all
+// there is: what each answers, what each key maps to after it, and which removed entries a collect
+// destroys, those of two collects before. Then random operations on keys and values that own
+// memory, an insert refused its allocation among them.
+use std::alloc::{FailAfter};
+use std::lockfree::{LockFreeMap};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_no_alloc};
+
+// Runs the base-4 digits of `code`: 0 inserts key 0, 1 key 1, 2 removes key 0, 3 collects.
+fn agrees(code: usize, steps: usize) with Alloc, Panic {
+    let m: LockFreeMap<usize, usize> = LockFreeMap::new(0);
+    let have = [None; 2];
+    // The removed entries kept, by the collects since: none, one.
+    let (young, old) = (0, 0);
+    for step in 0..steps {
+        let op = code % 4;
+        code /= 4;
+        if op == 3 {
+            assert_eq(m.collect(), old);
+            (young, old) = (0, young);
+            continue
+        };
+        m.pin(|g| {
+            if op == 2 {
+                let was = have[0].take().is_some();
+                assert_eq(g.remove(&0), was);
+                if was { young += 1 }
+            } else {
+                assert_eq(g.insert(op, step), have[op].is_none());
+                have[op] = have[op].or(Some(step))
+            };
+            for was in &have, k in 0.. { assert_eq(g.get(&k).copied(), *was) }
+        })
+    }
+}
+
+#[test]
+fn every_sequence_that_starts_with_a_key() with Alloc, Panic {
+    for code in 0..256 { agrees(code * 4, 5) }
+}
+
+#[test]
+fn every_sequence_of_four() with Alloc, Panic {
+    for code in 0..256 { agrees(code, 4) }
+}
+
+fn text(n: usize) -> String with Alloc {
+    String::from_fmt(f"key {n}")
+}
+
+// `steps` operations drawn from `seed` on keys below 8 in 4 buckets.
+fn owned(seed: u64, steps: usize) with Alloc, Panic {
+    let m: LockFreeMap<String, String> = LockFreeMap::new(3);
+    let model: [Option<usize>; 8] = [None; 8];
+    for step in 0..steps {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        let draw = (seed >> 33).wrap::<usize>();
+        let k = draw % 8;
+        match draw / 8 % 8 {
+            0 | 1 => {
+                m.collect();
+            },
+            2 | 3 | 4 => m.pin(|g| { assert_eq(g.remove(&text(k)), model[k].take().is_some()) }),
+            more => m.pin(|g| {
+                let (key, val) = (text(k), text(step));
+                // One left to grant: a new entry fits. None: only a key that is there does.
+                let left = more - 5;
+                match with FailAfter(left.min(1)) { Some(g.insert(key, val)) } {
+                    Some(added) => {
+                        assert_eq(added, model[k].is_none());
+                        model[k] = model[k].or(Some(step))
+                    },
+                    None => assert(left == 0 && model[k].is_none(), "refused for no reason"),
+                }
+            }),
+        };
+        m.pin(|g| {
+            for n in &model, i in 0.. { assert_eq(g.get(&text(i)).cloned(), n.map(|n| text(n))) }
+        })
+    }
+}
+
+#[test]
+fn owned_entries_agree() with Alloc, Panic {
+    owned(1, 60)
+}
+
+#[test]
+fn a_key_that_is_there_allocates_nothing() with Alloc, Panic {
+    let m: LockFreeMap<usize, usize> = LockFreeMap::new(8);
+    m.pin(|g| {
+        g.insert(1, 10);
+        assert_no_alloc(|| {
+            assert(!g.insert(1, 11), "added twice");
+            assert_eq(g.get(&1).copied(), Some(10))
+        })
+    });
+    // The record of the first pin serves the next.
+    assert_no_alloc(|| m.pin(|g| assert(g.remove(&1), "there")))
+}
+
+// A pin inside a pin holds the epoch back as its own.
+#[test]
+fn a_pin_within_a_pin() with Alloc, Panic {
+    let m: LockFreeMap<usize, String> = LockFreeMap::new(8);
+    m.pin(|g| {
+        g.insert(1, text(1));
+        m.pin(|h| {
+            let lent = h.get(&1);
+            g.remove(&1);
+            for _ in 0..3 { assert_eq(m.collect(), 0) };
+            assert_eq(lent.cloned(), Some(text(1)))
+        });
+        for _ in 0..3 { assert_eq(m.collect(), 0) }
+    });
+    assert_eq(m.collect() + m.collect(), 1)
+}
+
+fn main() with Alloc, Panic, Stdout {
+    agrees(0b11_11_10_01_00, 5);
+    owned(2, 5);
+    println("agree")
+}
+
+//> agree
+//> outcome: value ()
+//> trace:
