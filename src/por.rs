@@ -91,6 +91,8 @@ pub(crate) enum Field {
     Done(usize),
     /// A slot table's in-flight ops, one resource per table.
     Inflight,
+    /// What was asked to cancel of a table: all of it, and the labels killed (`TableParts`).
+    Asked,
     /// A slot table's storage through a user backing (`interp::slots::SlotStore`): how many
     /// slots are in use, which decides where the slot array grows, one resource per table.
     SlotStore,
@@ -145,6 +147,7 @@ impl Field {
             | Field::Labels(_)
             | Field::Done(_)
             | Field::Inflight
+            | Field::Asked
             | Field::SlotStore
             | Field::TaskGroups
             | Field::DeviceClock
