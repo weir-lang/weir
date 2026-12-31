@@ -643,6 +643,17 @@ impl<'p> Checker<'p> {
             if held.contains(&o) {
                 held.to_mut().remove(&o);
             }
+            // Nor does an element whose own writers are cells, written where they are, lead back to
+            // the storage it lies in, where one stand-in is that and what its cells point to.
+            if ctx.is_element(o) && ctx.stood_ty(o).is_some_and(|t| !self.exclusive_mut(t)) {
+                for s in ctx
+                    .element_storage(o)
+                    .filter(|s| held.contains(s))
+                    .collect::<Vec<_>>()
+                {
+                    held.to_mut().remove(&s);
+                }
+            }
             // A stand-in is written through by its own type, not that of the borrow to it: a
             // `*m` of shared borrows holds no writer (A-loan-shared-behind-param).
             for x in self.frontier(ctx, flow, (ctx.stood_ty(o), Taken::Stored), &held) {
@@ -925,7 +936,7 @@ impl Ctx {
     }
     /// What the storage nodes `from` a walk has reached hold directly: an element range what
     /// the storage it lends from does, never that storage.
-    pub(super) fn held_directly(&self, flow: &Flow, from: &BTreeSet<usize>) -> BTreeSet<usize> {
+    fn held_directly(&self, flow: &Flow, from: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut out = BTreeSet::new();
         let mut work: Vec<usize> = from.iter().copied().collect();
         let mut seen = BTreeSet::new();
