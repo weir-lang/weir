@@ -2326,15 +2326,11 @@ impl Ctx {
     /// its fields borrow but the loan of it (decision 1460), `*self`, what they borrow.
     pub(super) fn held_in<'f>(&self, flow: &'f Flow, x: usize) -> Cow<'f, BTreeSet<usize>> {
         if self.is_element(x) {
-            // Not through the mark of a storage that depends on itself (R-Escape clause 4), one
-            // node standing for it and for what it holds; of several it may lie in, one may hold
-            // another.
-            let mut held = self.held_directly(flow, &BTreeSet::from([x]));
-            for s in self.element_storage(x) {
-                if flow.origins(s).contains(&s) {
-                    held.remove(&s);
-                }
-            }
+            // A storage that depends on itself (R-Escape clause 4), one node standing for it and for
+            // what it holds, does not hold itself by that mark; another it may lie in may hold it.
+            let held = (self.element_storage(x))
+                .flat_map(|s| flow.origins(s).iter().copied().filter(move |&o| o != s))
+                .collect();
             return Cow::Owned(held);
         }
         match (self.self_state == Some(x), self.self_deps) {
