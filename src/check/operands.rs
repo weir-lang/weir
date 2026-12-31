@@ -216,11 +216,17 @@ impl Checker<'_> {
                 };
             }
         }
-        if c.captured.iter().any(|(n, _)| !named.contains_key(n.as_str())) {
+        if c.captured
+            .iter()
+            .any(|(n, _)| !named.contains_key(n.as_str()))
+        {
             return None;
         }
         let locals: BTreeSet<usize> = named.values().map(|&(x, _)| x).collect();
-        for &x in origins.iter().filter(|&x| !locals.contains(x) && !ctx.loan_marker(*x)) {
+        for &x in origins
+            .iter()
+            .filter(|&x| !locals.contains(x) && !ctx.loan_marker(*x))
+        {
             out.rest.insert(x);
             out.rest.extend(ctx.reach_atoms(flow, &BTreeSet::from([x])));
             out.writes_rest = true;
@@ -248,7 +254,9 @@ impl Checker<'_> {
                     scrutinee,
                     ..
                 } => place(scrutinee, if m.is_mut() { Use::Write } else { Use::Lend }),
-                ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Deref(..) => place(e, Use::Value),
+                ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Deref(..) => {
+                    place(e, Use::Value)
+                }
                 ExprKind::Discard(x) | ExprKind::Forget(x) | ExprKind::Destroy { var: x, .. } => {
                     known &= !named.contains_key(x.as_str());
                 }

@@ -1963,7 +1963,11 @@ impl<'p> Checker<'p> {
         let lent = |i: usize| {
             lent.get(i)?
                 .get_or_init(|| {
-                    self.lent(ctx, flow, (a.closures[i].as_deref(), &a.tys[i], &a.origins[i]))
+                    self.lent(
+                        ctx,
+                        flow,
+                        (a.closures[i].as_deref(), &a.tys[i], &a.origins[i]),
+                    )
                 })
                 .as_ref()
         };
