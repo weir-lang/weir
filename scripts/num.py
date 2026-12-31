@@ -46,7 +46,8 @@ HEADER = """\
 //! of two without a division, `align_up` and `align_down`; powers of two (`is_power_of_two`,
 //! `next_power_of_two`), `bit_width`, sums of several words (`overflowing_add`, `carrying_add`,
 //! `overflowing_sub`, `borrowing_sub`) and, for `u16`, `u32` and `u64`, their bytes (`to_le_bytes`,
-//! `to_be_bytes`). All but `Int` have `leading_ones`, `trailing_ones` and `reverse_bits`. These
+//! `to_be_bytes`); `u8` has `char`'s ASCII classes and case mappings (`is_ascii_digit`,
+//! `to_ascii_lowercase`). All but `Int` have `leading_ones`, `trailing_ones` and `reverse_bits`. These
 //! types are core scalars; their inherent methods are this module's, which a program loads when it
 //! names one, so `x.pow(3)` needs no `use`. The names, results and panics are Rust's: a `checked_`
 //! form answers `None` where Rust's does and performs nothing; a trapping form (`pow`,
@@ -153,6 +154,69 @@ fn reverse64(x: u64) -> u64 {
     v.swap_bytes()
 }
 """
+
+
+# `u8`'s ASCII methods, as `char` has them in std/char.weir.
+ASCII = [
+    f"    /// {doc}\n    pub const fn {sig} {{\n        {body}\n    }}\n"
+    for doc, sig, body in [
+        ("Whether it is ASCII, below 128.", "is_ascii(self) -> Bool", "self < 128"),
+        ("Whether it is `0`–`9`.", "is_ascii_digit(self) -> Bool", "self in b'0'..=b'9'"),
+        (
+            "Whether it is `0`–`9`, `a`–`f` or `A`–`F`; its value is `std::bytes::hex_digit`'s.",
+            "is_ascii_hexdigit(self) -> Bool",
+            "self.is_ascii_digit() || (self | 32) in b'a'..=b'f'",
+        ),
+        ("Whether it is `A`–`Z`.", "is_ascii_uppercase(self) -> Bool", "self in b'A'..=b'Z'"),
+        ("Whether it is `a`–`z`.", "is_ascii_lowercase(self) -> Bool", "self in b'a'..=b'z'"),
+        (
+            "Whether it is an ASCII letter of either case.",
+            "is_ascii_alphabetic(self) -> Bool",
+            "(self | 32) in b'a'..=b'z'",
+        ),
+        (
+            "Whether it is an ASCII letter or digit.",
+            "is_ascii_alphanumeric(self) -> Bool",
+            "self.is_ascii_alphabetic() || self.is_ascii_digit()",
+        ),
+        (
+            "Whether it is ASCII whitespace: space, tab, line feed, form feed or carriage return, as\n"
+            "    /// Rust's (no vertical tab).",
+            "is_ascii_whitespace(self) -> Bool",
+            "self == b' ' || self == b'\\t' || self == b'\\n' || self == b'\\x0c' || self == b'\\r'",
+        ),
+        (
+            "Whether it is ASCII punctuation: `!`–`/`, `:`–`@`, `[`–`` ` `` or `{`–`~`.",
+            "is_ascii_punctuation(self) -> Bool",
+            "self.is_ascii_graphic() && !self.is_ascii_alphanumeric()",
+        ),
+        (
+            "Whether it is a visible ASCII character, `!`–`~`.",
+            "is_ascii_graphic(self) -> Bool",
+            "self in b'!'..=b'~'",
+        ),
+        (
+            "Whether it is an ASCII control character: below 32, or 127.",
+            "is_ascii_control(self) -> Bool",
+            "self < 32 || self == 127",
+        ),
+        (
+            "The same letter in lower case when it is `A`–`Z`, else itself.",
+            "to_ascii_lowercase(self) -> u8",
+            "if self.is_ascii_uppercase() { self +% 32 } else { self }",
+        ),
+        (
+            "The same letter in upper case when it is `a`–`z`, else itself.",
+            "to_ascii_uppercase(self) -> u8",
+            "if self.is_ascii_lowercase() { self -% 32 } else { self }",
+        ),
+        (
+            "Whether the two are equal once ASCII letters are lowered.",
+            "eq_ignore_ascii_case(self, o: u8) -> Bool",
+            "self.to_ascii_lowercase() == o.to_ascii_lowercase()",
+        ),
+    ]
+]
 
 
 def article(t):
@@ -626,6 +690,8 @@ def methods(t, signed, bits, u):
             rev,
         )
 
+    if t == "u8":
+        out += ASCII
     if signed:
         mid = """        let t = ((self ^ rhs) >> 1) +% (self & rhs);
         // `t` is the sum halved toward negative infinity; an odd negative sum rounds up instead.

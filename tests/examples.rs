@@ -402,7 +402,8 @@ fn doc_examples_print_their_footers(doc: &str, least: usize) {
 /// `docs/core-examples.md:<line>`), and its text.
 type Source = (String, String);
 
-/// Each program in `examples/` (its `bugs/`, `http/`, `bank/`, `kvstore/`, `durable/`, `find/` and
+/// Each program in `examples/` (its `bugs/`, `http/`, `bank/`, `kvstore/`, `durable/`, `find/`,
+/// `markdown/` and
 /// `raft/` too),
 /// `examples/core/`, `examples/ffi/`, `playground/landing/` (the landing page's samples) and
 /// `tests/examples-extra/`, with its text.

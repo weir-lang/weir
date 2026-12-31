@@ -3,7 +3,7 @@
 //! two-table classifier ([`ByteClass`]), the masks a codec carries from block to block
 //! ([`Escapes`], [`Quotes`], [`prefix_xor`]), their set positions ([`bits`]; a `Buf<u32>`'s
 //! [`std::buf::Buf::extend_bits`] appends them as offsets), whole-view searches ([`find`],
-//! [`find_all`], [`skip_while`], [`count`]) and eight ASCII digits at once ([`digits8`]). A line
+//! [`find_all`], [`find_class`], [`skip_while`], [`count`]) and eight ASCII digits at once ([`digits8`]). A line
 //! counter, a field splitter or a JSON indexer is written on these without a `Simd` in sight.
 //! Nothing here panics or allocates.
 //!
@@ -134,7 +134,9 @@ impl Block {
         !(classes & Simd::splat(bits)).simd_eq(Simd::splat(0)).to_bits() & self.valid
     }
 
-    /// The lanes whose byte is in the set `t` was made of ([`ByteClass::of`]).
+    /// The lanes whose byte is in the set `t` was made of ([`ByteClass::of`]). Compiled at the
+    /// build's level, whoever calls it, where a baseline build shuffles a byte at a time:
+    /// [`find_class`] and [`skip_while`] use the CPU's own shuffles.
     pub fn in_set(&self, t: ByteClass) -> u64 {
         self.has(self.classify(t), 255)
     }
@@ -369,6 +371,24 @@ impl Needle for Three {
     fn hits(&self, blk: &Block) -> u64 with Isa {
         blk.eq(self.c) | blk.eq(self.d) | blk.eq(self.e)
     }
+}
+
+impl Needle for ByteClass {
+    fn mark(&self, x: Simd<u8, 32>, acc: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+        x.lookup16(self.lo) & (x >> 4).lookup16(self.hi) | acc
+    }
+
+    fn hits(&self, blk: &Block) -> u64 with Isa {
+        class_hits(blk, *self)
+    }
+}
+
+// [`Block::in_set`] at the caller's level. That one names no `Isa`, so a program has one copy of
+// it, at the build's level: below SSSE3 its shuffles are a store and sixteen loads each, whoever
+// calls it.
+fn class_hits(blk: &Block, t: ByteClass) -> u64 with Isa {
+    let out = (blk.v.lookup16(t.lo) & (blk.v >> 4).lookup16(t.hi)).simd_eq(Simd::splat(0));
+    !out.to_bits() & blk.valid
 }
 
 // Whether a byte `nd` looks for is among the 128 of `b` from `i`: four windows' compares ORed
@@ -735,6 +755,85 @@ pub fn find3_in(b: &[u8], from: usize, c: u8, d: u8, e: u8) -> usize with Isa {
     search(b, from, &Three { c, d, e })
 }
 
+/// The offset of the first byte of `b` at or after `from` in the set `t` was made of
+/// ([`ByteClass::of`]), or `b.len()`: to the next byte a tokenizer, an escaper or a splitter has
+/// to look at. Make `t` once, not at each search: [`std::bytes::find_any`] is the search for a
+/// set at hand. [`skip_while`] looks for the first byte outside the set, and up to three bytes
+/// are sooner found by [`find`], [`find2`] or [`find3`].
+///
+/// Text for HTML, what lies between two bytes to escape written as it is:
+///
+/// ```weir
+/// use std::buf::{Buf};
+/// use std::scan::{ByteClass, find_class};
+/// use std::string::{println};
+///
+/// fn escape(text: &[u8], out: &mut Buf<u8>) with Alloc, Panic {
+///     let marks = ByteClass::of(b"&<>\"").expect("four ASCII bytes");
+///     let from = 0;
+///     loop {
+///         let at = find_class(text, from, marks);
+///         out.extend_from_slice(&text[from..at]);
+///         if at == text.len() { return };
+///         out.extend_from_str(match text[at] {
+///             b'&' => "&amp;",
+///             b'<' => "&lt;",
+///             b'>' => "&gt;",
+///             _ => "&quot;",
+///         });
+///         from = at + 1
+///     }
+/// }
+///
+/// fn main() with Alloc, Panic, Stdout {
+///     let out: Buf<u8> = Buf::new();
+///     escape(b"if a < b && \"c\"", &mut out);
+///     println(&out)
+/// }
+///
+/// //> if a &lt; b &amp;&amp; &quot;c&quot;
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub fn find_class(b: &[u8], from: usize, t: ByteClass) -> usize {
+    if 16 <= b.len() { with Widest { find_class_in(b, from, t) } } else { class_near(b, from, t) }
+}
+
+// `find_class` in a view no window fits in: the tables, read once, cost less than the call.
+fn class_near(b: &[u8], from: usize, t: ByteClass) -> usize {
+    let n = b.len();
+    let (lo, hi) = (t.lo.to_array(), t.hi.to_array());
+    let i = from;
+    while i < n {
+        let c = b[i];
+        if lo[usize::from(c & 15)] & hi[usize::from(c >> 4)] != 0 { return i };
+        i +%= 1
+    }
+    n
+}
+
+/// [`find_class`] at the caller's level.
+pub fn find_class_in(b: &[u8], from: usize, t: ByteClass) -> usize with Isa {
+    let n = b.len();
+    if 64 <= n { return search(b, from, &t) };
+    // A view under 64 bytes goes by windows of 16, the last one ending where the view does, as
+    // `short` has it.
+    let i = from;
+    if 16 <= n {
+        let end = n - 16;
+        while i < n {
+            let at = if i < end { i } else { end };
+            let x = Simd::<u8, 16>::load(b, at);
+            let out = (x.lookup16(t.lo) & (x >> 4).lookup16(t.hi)).simd_eq(Simd::splat(0));
+            let m = (!out.to_bits() & 0xFFFF) >> ((i -% at).wrap::<u64>() & 63);
+            if m != 0 { return first(i, m) };
+            i +%= 16
+        }
+        return n
+    };
+    class_near(b, i, t)
+}
+
 /// The offset of the first byte below `c` (unsigned) in `b` at or after `from`, or `b.len()`:
 /// with `c` 32, the first control character.
 pub fn find_lt(b: &[u8], from: usize, c: u8) -> usize {
@@ -768,13 +867,13 @@ pub fn skip_while_in(b: &[u8], from: usize, t: ByteClass) -> usize with Isa {
     let i = from;
     if 64 <= n {
         while i <= n - 64 {
-            let m = !Block::load(b, i).in_set(t);
+            let m = !class_hits(&Block::load(b, i), t);
             if m != 0 { return first(i, m) };
             i += 64;
         }
     };
     let blk = Block::load_tail(b, i, 0);
-    let m = !blk.in_set(t) & blk.valid;
+    let m = !class_hits(&blk, t) & blk.valid;
     if m != 0 { first(i, m) } else { n }
 }
 
