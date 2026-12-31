@@ -75,6 +75,29 @@ pub fn borrow(cx: &mut Cx, r: &Run, at: &Buf<Spot>, t: TyId, written: Bool) -> O
     Some(out)
 }
 
+// What a value of type `t` that holds `of`, no borrow itself, reaches: the place of each loan it holds.
+pub fn value(cx: &mut Cx, r: &Run, of: &BitSet<Dep>, t: TyId) -> Option<Lent> with Alloc, Panic {
+    if cx.here.clause.is_some() || !cx.here.fields.is_empty() || holds_locked(cx, t) { return None };
+    let held: Buf<TyId> = Buf::new();
+    into::positions(cx, t, &mut held);
+    if held.iter().any(|b| !(cx.ty(*b) is Ty::Borrow(_, _))) { return None };
+    let out = Lent::new();
+    let bases: BitSet<Dep> = BitSet::new();
+    for d in &r.u.own(of) {
+        let l = r.u.loan(d)?;
+        if l.holder || l.at.base.is_empty() || !l.at.behind.is_empty() { return None };
+        for x in &r.u.anywhere(&l.at) {
+            bases.union_with(&x.base);
+            out.rest.union_with(&r.u.contents(&x.base))
+        };
+        out.writes_rest |= l.excl;
+        out.at.push(Named { at: l.at.clone(), written: l.excl })
+    };
+    // Where some of what it holds is no loan's, it may lead anywhere there.
+    if of.iter().any(|d| r.u.is_storage(d) && !bases.contains(d)) { return None };
+    Some(out)
+}
+
 // Adds place `at` of type `t`, and what lies behind it.
 fn leads(cx: &mut Cx, r: &Run, at: &Spot, t: TyId, written: Bool, out: &mut Lent) -> Option<()> with
     Alloc,

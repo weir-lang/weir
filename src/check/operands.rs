@@ -82,9 +82,55 @@ impl Checker<'_> {
                 self.leads(ctx, flow, (lp, None), to, *m == Mutability::Mut, &mut out)?;
                 out.writes_rest = *m == Mutability::Mut;
             }
-            _ => return None,
+            (None, Ty::Fn(..)) => return None,
+            _ => self.holds(ctx, flow, ty, origins, &mut out)?,
         }
         Some(out)
+    }
+
+    /// Adds what a value of type `ty`, no borrow itself, reaches: the place of each loan it holds.
+    fn holds(
+        &self,
+        ctx: &Ctx,
+        flow: &Flow,
+        ty: &Ty,
+        origins: &BTreeSet<usize>,
+        out: &mut Lent,
+    ) -> Option<()> {
+        let shared = Ty::Borrow(Mutability::Shared, Box::new(ty.clone()), None);
+        if self.has_mut_borrow(&shared) || self.idx.may_carry(ty) {
+            return None;
+        }
+        let own = ctx.own_loans(flow, origins);
+        let mut bases = BTreeSet::new();
+        for l in &own {
+            let loan = &ctx.nodes.loans[l];
+            if loan.holder || loan.base.is_empty() {
+                return None;
+            }
+            let lp = LoanPlace {
+                base: loan.base.clone(),
+                behind: loan.behind.clone(),
+                path: loan.path.clone(),
+                may: loan.may.clone(),
+                ..LoanPlace::default()
+            };
+            let spots = ctx.place_spots(&lp);
+            let base = spots.iter().flat_map(|s| s.base.iter().copied()).collect();
+            out.rest.extend(loan.behind.iter().copied());
+            out.rest.extend(ctx.contents(flow, &base));
+            out.writes_rest |= loan.excl;
+            bases.extend(base);
+            bases.extend(loan.base.iter().copied());
+            out.places.push(Place {
+                spots,
+                route: flow.routes.get(l).cloned(),
+                written: loan.excl,
+            });
+        }
+        // Where some of what it holds is no loan's, it may lead anywhere there.
+        let told = |&x: &usize| ctx.loan_marker(x) || bases.contains(&x);
+        origins.iter().all(told).then_some(())
     }
 
     /// Adds place `lp` of type `ty`, written by `route` if one is said, and what lies behind it.
