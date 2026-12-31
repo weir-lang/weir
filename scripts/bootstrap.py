@@ -384,7 +384,9 @@ class Bootstrap:
         try:
             return self.made("weir1", os.path.basename(by), [by, "build", *self.flags, MAIN], own)
         except Failed as why:
-            print(f"weir1: not with what {os.path.basename(by)} carries, so with the tree's: {str(why)[:300]}")
+            said = re.search(r"error\[.*", str(why))
+            said = said.group() if said else str(why).splitlines()[0]
+            print(f"weir1: the tree's std and runtime are used, not those that {os.path.basename(by)} carries ({said}); going on")
             if os.path.exists(self.asked):
                 os.remove(self.asked)
             return self.made("weir1", os.path.basename(by), [by, "build", *self.flags, MAIN], self.alone)

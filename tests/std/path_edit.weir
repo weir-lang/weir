@@ -1,0 +1,130 @@
+// `std::path`'s `ancestors`, `add_extension`, `relative_to` and `normalize_lexically`: a table of
+// cases first, then every path of up to three components of `a`, `b`, `.` and `..`, absolute or not,
+// against a plain walk of a stack of names; a path joined to where it was made relative to names the
+// same place as the path itself.
+use std::buf::{Buf};
+use std::path::{Path, PathBuf};
+use std::string::{print, println};
+use std::test::{assert, assert_eq};
+
+fn shown(p: Option<PathBuf>) with Alloc, Stdout {
+    match p {
+        Some(p) => print(f"[{p}] "),
+        None => print("none "),
+    }
+}
+
+fn main() with Alloc, Panic, Stdout {
+    for p in &[b"a/b/c", b"/a//b/", b"./a", b"..", b""] {
+        for q in Path::new(*p).ancestors() { print(f"[{q}] ") };
+        println("")
+    };
+    for p in &[b"a.tar", b"d/a/", b".rc", b"a.", b"d/..", b"/"] {
+        let q: PathBuf = PathBuf::from_bytes(*p);
+        let done = q.add_extension(b"gz");
+        print(f"[{q}] {done}; ")
+    };
+    println("");
+    let q: PathBuf = PathBuf::from_bytes(b"a/b/");
+    assert(!q.add_extension(b"x/y") && q.add_extension(b""), "refused, then nothing to add");
+    assert(q.as_bytes() == b"a/b/", "unchanged");
+    println(&Path::new(b"x/a.tar").with_added_extension(b"gz"));
+    for p in &[b"a/b/../c", b"/a/./..//b", b"./a/..", b"a/..", b"", b"/..", b"a/../..", b"../a"] {
+        shown(Path::new(*p).normalize_lexically())
+    };
+    println("");
+    for (p, base) in &[
+        (b"a/b", b"a"),
+        (b"a", b"a/b/c"),
+        (b"a/b", b"./a//b/"),
+        (b"/x/y", b"/"),
+        (b"/x", b"y"),
+        (b"a", b".."),
+        (b"../a", b"../b"),
+        (b"", b"q"),
+        (b"a/bc", b"a/b"),
+    ] { shown(Path::new(*p).relative_to(*base)) };
+    println("")
+}
+
+// Calls `f` with the paths of `n` components, absolute and not.
+fn paths(n: usize, f: fn(&[u8]) with Alloc, Panic) with Alloc, Panic {
+    let kinds = [b"a", b"b", b".", b".."];
+    let count = 1usize;
+    for _i in 0..n { count *= 4 };
+    for k in 0..count {
+        for root in &[b"", b"/"] {
+            let p: Buf<u8> = Buf::from_slice(*root);
+            let rest = k;
+            for i in 0..n {
+                if 0 < i { p.push(b'/') };
+                p.extend_from_slice(kinds[rest % 4]);
+                rest /= 4
+            };
+            f(&p)
+        }
+    }
+}
+
+// The names a path leads to by its text, `None` where it climbs above its start.
+fn walked(p: &[u8]) -> Option<Buf<&[u8]>> with Alloc {
+    let at: Buf<&[u8]> = Buf::new();
+    for c in p.split(b'/') {
+        if c == b".." {
+            at.pop()?;
+        } else if c != b"" && c != b"." {
+            at.push(c)
+        }
+    };
+    Some(at)
+}
+
+fn normalized(n: usize) with Alloc, Panic {
+    paths(n, |p| {
+        let got: Option<PathBuf> = Path::new(p).normalize_lexically();
+        let want = walked(p);
+        assert_eq(got.is_some(), want.is_some());
+        let (Some(got), Some(want)) = (got, want) else { return };
+        assert(walked(got.as_bytes()) == Some(want), "the same place");
+        assert(!got.as_bytes().split(b'/').any(|c| c == b".."), "no `..`");
+        assert_eq(got.as_path().is_absolute(), p.starts_with(b"/"))
+    })
+}
+
+#[test]
+fn a_normal_path_leads_to_the_same_names() with Alloc, Panic {
+    for n in 1..4 { normalized(n) }
+}
+
+// From `base`, each path of two components.
+fn led_back(base: &[u8]) with Alloc, Panic {
+    paths(2, |p| {
+        let Some(r) = Path::new(p).relative_to(base) else { return };
+        assert(!r.as_path().is_absolute(), "relative");
+        // Read from beneath two more names, so that a `..` has something to leave.
+        let whole: Buf<u8> = Buf::from_slice(b"x/y/");
+        whole.extend_from_slice(base);
+        whole.push(b'/');
+        whole.extend_from_slice(r.as_bytes());
+        let want: Buf<u8> = Buf::from_slice(b"x/y/");
+        want.extend_from_slice(p);
+        assert(walked(&whole) == walked(&want), "the same place")
+    })
+}
+
+#[test]
+fn a_relative_path_leads_back() with Alloc, Panic {
+    for base in &[b"a", b"/a", b"a/b", b"/b/a", b"./a", b"../a", b"a/../b"] { led_back(*base) }
+}
+
+//> [a/b/c] [a/b] [a] []
+//> [/a//b/] [/a] [/]
+//> [./a] [.] []
+//> [..] []
+//> []
+//> [a.tar.gz] true; [d/a.gz] true; [.rc.gz] true; [a..gz] true; [d/..] false; [/] false;
+//> x/a.tar.gz
+//> [a/c] [/b] [.] [] [] none none none
+//> [b] [../..] [.] [x/y] none none [../a] [..] [../bc]
+//> outcome: value ()
+//> trace:

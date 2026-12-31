@@ -1,0 +1,40 @@
+// `std::error::context`: a chain of what was being done before an error, read as text, as `Debug` and by its parts. The value of an `Ok` that is not `copy` passes through,
+// and a cause that owns memory is kept.
+use std::buf::{Buf};
+use std::error::{Context, Error, ErrorKind, context};
+use std::string::{String, println};
+use std::test::{assert, assert_eq, assert_err, assert_ok};
+
+fn read(path: &[u8]) -> Result<Buf<u8>, ErrorKind> with Alloc {
+    if path == b"a" { Ok(Buf::from_slice(b"text")) } else { Err(PermissionDenied) }
+}
+
+fn load(line: usize, path: &[u8]) -> Result<Buf<u8>, Context<usize, Context<&[u8], ErrorKind>>> with
+    Alloc,
+{
+    let text = context(line, context(path, read(path)))?;
+    Ok(text)
+}
+
+fn main() with Alloc, Panic, Stdout {
+    assert_eq(assert_ok(load(1, b"a")).as_bytes(), b"text");
+    let e = assert_err(load(7, b"b/c"));
+    println(&e);
+    println(f"{e:?}");
+    assert_eq(e.context, 7);
+    assert(e.cause.cause is PermissionDenied, "the kind is there to match");
+    assert_eq(e, Context {
+        context: 7,
+        cause: Context { context: b"b/c", cause: PermissionDenied },
+    });
+    let built: Result<Unit, Error<String>> = Err(
+        Error::new(InvalidData, String::from_fmt(f"{3} names")),
+    );
+    if let Err(e) = context("the header", built) { println(&e) }
+}
+
+//> 7: b/c: Permission denied
+//> Context { context: 7, cause: Context { context: b"b/c", cause: PermissionDenied } }
+//> the header: 3 names
+//> outcome: value ()
+//> trace:

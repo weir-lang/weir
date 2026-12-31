@@ -207,6 +207,8 @@ pub struct Mine: forget {
     pub going: usize,
     // Of each count of 16 bytes up to `QUICK`, the first of the heap's pages for its class.
     quick: [At<Page>; 65],
+    // Whether a heap is kept for this thread, which has taken none yet.
+    waits: Bool,
 }
 
 // Up to here a block is found by its size with no class.
@@ -235,6 +237,10 @@ struct Shared: forget {
     // The segments mapped for heaps to be: the next one's address, and where they end.
     first: usize,
     end: usize,
+    // How many `heaps` has, and how many of those are kept for threads that have taken none yet
+    // (`weir_rt_pages_reserve`): never more.
+    idle: usize,
+    kept: usize,
 }
 
 static SHARED: Shared;
@@ -258,9 +264,47 @@ export "C" fn weir_rt_pages_end(_v: usize) with Futex {
     for q in &mut me.quick { *q = At(0) };
     let (l, s) = shared();
     lock(l);
+    list_heap(s, h);
+    unlock(l)
+}
+
+fn list_heap(s: &mut Shared, h: At<Heap>) {
     h.get().next = s.heaps;
     s.heaps = h;
+    s.idle +%= 1
+}
+
+// Keeps a heap for a thread about to start, whose first block cannot fail then: `false` where the kernel
+// has no memory for one.
+export "C" fn weir_rt_pages_reserve() -> Bool with Futex, Memory {
+    let (l, s) = shared();
+    lock(l);
+    if s.kept == s.idle {
+        let h = made(s);
+        if !h.is_none() { list_heap(s, h) }
+    };
+    let has = s.kept < s.idle;
+    if has { s.kept +%= 1 };
+    unlock(l);
+    has
+}
+
+// The thread did not start.
+export "C" fn weir_rt_pages_release() with Futex {
+    let (l, s) = shared();
+    lock(l);
+    s.kept -%= 1;
     unlock(l)
+}
+
+// Called by the thread that a heap was kept for, first of all.
+export "C" fn weir_rt_pages_begin() {
+    mine().waits = true
+}
+
+// And once it has run: a heap it never took is anybody's.
+export "C" fn weir_rt_pages_over() with Futex {
+    if replace(&mut mine().waits, false) { weir_rt_pages_release() }
 }
 
 const FIRSTS: usize = 16 * SEGMENT;
@@ -298,8 +342,15 @@ fn made(s: &mut Shared) -> At<Heap> with Memory {
 fn new_heap() -> At<Heap> with Futex, Memory, Thread {
     let (l, s) = shared();
     lock(l);
-    let h = s.heaps;
-    if h.is_none() { h = made(s) } else { s.heaps = h.get().next };
+    if replace(&mut mine().waits, false) { s.kept -%= 1 };
+    let h: At<Heap> = At(0);
+    if s.kept == s.idle {
+        h = made(s)
+    } else {
+        h = s.heaps;
+        s.heaps = h.get().next;
+        s.idle -%= 1
+    };
     unlock(l);
     // First, as what follows may allocate.
     mine().heap = h;

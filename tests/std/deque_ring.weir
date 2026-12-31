@@ -1,0 +1,249 @@
+// Every operation of `Deque` that moves elements within its storage, at every place the ring can
+// stand in: each capacity up to 8 (they are powers of two), each slot the front can be in, each
+// length, each argument. The elements are boxes, so the monitors see one lost, read twice or freed
+// twice; what is left must be what a `Buf` of the same numbers has after the same operation, read
+// by index, by both iterators and as slices, and still so after a push at each end.
+use std::buf::{Buf};
+use std::deque::{Deque};
+use std::iter::{Iterator};
+use std::lend::{LendMut};
+use std::test::{assert, assert_eq};
+
+struct Place: copy {
+    cap: usize,
+    head: usize,
+    len: usize,
+}
+
+fn places() -> Buf<Place> with Alloc, Panic {
+    let all: Buf<Place> = Buf::new();
+    for cap in [1usize, 2, 4, 8] {
+        for head in 0..cap { for len in 0..cap + 1 { all.push(Place { cap, head, len }) } }
+    }
+    all
+}
+
+// The boxes `0..len`, the first in slot `head` of `cap`, and their numbers.
+fn made(p: Place) -> (Deque<Box<usize>>, Buf<usize>) with Alloc, Panic {
+    let d: Deque<Box<usize>> = Deque::with_capacity(p.cap);
+    assert_eq(d.capacity(), p.cap);
+    for _ in 0..p.head {
+        d.push_back(Box::new(77));
+        d.pop_front();
+    };
+    let model: Buf<usize> = Buf::new();
+    for i in 0..p.len {
+        d.push_back(Box::new(i));
+        model.push(i)
+    };
+    assert_eq(d.capacity(), p.cap);
+    let (a, _) = d.as_slices();
+    assert_eq(a.len(), if p.len < p.cap - p.head { p.len } else { p.cap - p.head });
+    (d, model)
+}
+
+fn is_model(d: &Deque<Box<usize>>, model: &Buf<usize>) with Alloc, Panic {
+    let (a, b) = d.as_slices();
+    assert(b.is_empty() || !a.is_empty(), "the second run follows the first");
+    assert_eq(a.len() + b.len(), model.len());
+    let same = d.len() == model.len();
+    for x in a, y in &model[..a.len()] { same = same && **x == *y };
+    for x in b, y in &model[a.len()..] { same = same && **x == *y };
+    if !same { assert_eq(d.iter().map(|x| **x).collect(), model.clone()) }
+}
+
+// The same, and that the slots around what it holds are free.
+fn holds(d: Deque<Box<usize>>, model: Buf<usize>) with Alloc, Panic {
+    is_model(&d, &model);
+    d.push_front(Box::new(50));
+    d.push_back(Box::new(60));
+    assert_eq(d.pop_back().map(|x| *x), Some(60));
+    assert_eq(d.pop_front().map(|x| *x), Some(50))
+}
+
+#[test]
+fn inserts() with Alloc, Panic {
+    for &p in &places() {
+        for i in 0..p.len + 1 {
+            let (d, model) = made(p);
+            d.insert_checked(i, Box::new(9));
+            model.insert(i, 9);
+            holds(d, model)
+        }
+    }
+}
+
+#[test]
+fn removes() with Alloc, Panic {
+    for &p in &places() {
+        for i in 0..p.len + 1 {
+            let (d, model) = made(p);
+            let got = d.remove(i).map(|x| *x);
+            assert_eq(got, if i < p.len { Some(model.remove(i)) } else { None });
+            holds(d, model)
+        }
+    }
+}
+
+#[test]
+fn turns_left() with Alloc, Panic {
+    for &p in &places() {
+        for k in 0..p.len + 1 {
+            let (d, model) = made(p);
+            d.rotate_left_checked(k);
+            if k <= model.len() { model.rotate_left(k) };
+            holds(d, model)
+        }
+    }
+}
+
+#[test]
+fn turns_right() with Alloc, Panic {
+    for &p in &places() {
+        for k in 0..p.len + 1 {
+            let (d, model) = made(p);
+            d.rotate_right_checked(k);
+            if k <= model.len() { model.rotate_right(k) };
+            holds(d, model)
+        }
+    }
+}
+
+#[test]
+fn splits() with Alloc, Panic {
+    for &p in &places() {
+        for at in 0..p.len + 1 {
+            // Of what is cut in the larger rings, every other.
+            if p.cap == 8 && (p.len + at) % 2 != 0 { continue };
+            let (d, model) = made(p);
+            let tail = d.split_off_checked(at);
+            holds(tail, model.split_off_checked(at));
+            holds(d, model)
+        }
+    }
+}
+
+#[test]
+fn truncates() with Alloc, Panic {
+    for &p in &places() {
+        for at in 0..p.len + 1 {
+            let (d, model) = made(p);
+            d.truncate(at);
+            model.truncate(at);
+            holds(d, model)
+        }
+    }
+}
+
+// The ranges of every place of a ring of up to 4 slots, and some of 8's.
+#[test]
+fn takes_ranges_out() with Alloc, Panic {
+    for &p in &places() {
+        for lo in 0..p.len + 1 {
+            for hi in lo..p.len + 1 {
+                if p.cap == 8 && (p.len + p.head + lo) % 6 != 0 { continue };
+                let (d, model) = made(p);
+                if lo <= hi && hi <= d.len() {
+                    let n = 0;
+                    for x in d.range(lo, hi), i in lo.. {
+                        assert_eq(**x, i);
+                        n += 1
+                    };
+                    assert_eq(n, hi - lo);
+                    d.remove_range(lo, hi)
+                };
+                for _ in lo..hi {
+                    model.remove(lo);
+                };
+                holds(d, model)
+            }
+        }
+    }
+}
+
+#[test]
+fn becomes_one_run() with Alloc, Panic {
+    for &p in &places() {
+        let (d, model) = made(p);
+        for x in d.make_contiguous(), i in 0.. {
+            assert_eq(**x, i);
+            **x += 10
+        };
+        assert(d.as_slices().1.is_empty(), "one run");
+        for x in &mut model { *x += 10 };
+        holds(d, model)
+    }
+}
+
+#[test]
+fn grows_and_shrinks() with Alloc, Panic {
+    for &p in &places() {
+        for extra in [0usize, 1, 3, 9] {
+            let (d, model) = made(p);
+            d.reserve(extra);
+            assert(p.len + extra <= d.capacity(), "room for them");
+            assert(d.capacity() == p.cap || p.cap * 2 <= d.capacity(), "twice the storage");
+            is_model(&d, &model);
+            d.shrink_to_fit();
+            assert(p.len <= d.capacity() && d.capacity() <= p.len * 2, "no more than that");
+            holds(d, model)
+        }
+    }
+}
+
+// Each place onto each other one of up to 4 slots.
+#[test]
+fn appends() with Alloc, Panic {
+    let all = places();
+    for &p in &all {
+        for &q in &all {
+            if p.cap + q.cap > 8 || (p.head + q.head + p.len + q.len) % 4 != 0 { continue };
+            let (d, model) = made(p);
+            let (e, theirs) = made(q);
+            d.append(&mut e);
+            model.append(&mut theirs);
+            assert_eq(e.capacity(), q.cap);
+            holds(d, model);
+            holds(e, theirs)
+        }
+    }
+}
+
+#[test]
+fn is_read_from_both_ends() with Alloc, Panic {
+    for &p in &places() {
+        let (d, model) = made(p);
+        assert_eq(d.iter().len(), p.len);
+        let (it, rev) = (d.iter(), d.iter().rev());
+        for i in 0..p.len {
+            assert_eq(d.get(i).map(|x| **x), Some(model[i]));
+            assert_eq(it.next().map(|x| **x), Some(i));
+            assert_eq(rev.next().map(|x| **x), Some(p.len - 1 - i))
+        };
+        assert(it.next().is_none() && rev.next().is_none(), "no more");
+        // From both ends by turns, by borrow and by value.
+        let it = d.iter();
+        for i in 0..(p.len + 1) / 2 {
+            assert_eq(it.next().map(|x| **x), Some(i));
+            let back = if i < p.len / 2 { Some(p.len - 1 - i) } else { None };
+            assert_eq(it.next_back().map(|x| **x), back)
+        };
+        assert(it.next().is_none() && it.next_back().is_none(), "they met");
+        for x in d.iter_mut() { **x += 1 };
+        for x in &mut d { **x += 1 };
+        let c = d.iter_mut();
+        for i in 0..p.len { assert_eq(c.next().map(|x| **x), Some(i + 2)) };
+        assert(c.next().is_none() && c.next().is_none(), "none after the last");
+        let it = d.into_iter();
+        for i in 0..p.len / 3 {
+            assert_eq(it.next().map(|x| *x), Some(i + 2));
+            assert_eq(it.next_back().map(|x| *x), Some(p.len + 1 - i))
+        };
+        assert_eq(it.len(), p.len - p.len / 3 * 2)
+    }
+}
+
+fn main() {}
+
+//> outcome: value ()
+//> trace:

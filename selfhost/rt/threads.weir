@@ -2,16 +2,17 @@
 // others; or, where the program does not let them run at once, on the caller in turns, each run
 // until it waits. And what a branch's thread has of its own: its number, its copies of the comm area
 // of frames that several threads drive.
+use std::raw::{ptr_addr};
 use std::buf::{Buf};
 use std::iter::{Iterator};
 use std::num::{};
-use rt::block::{block_on, deadlock, give_turn, join_turns, leave_turns, pass_turn, pump_locked, settle};
-use rt::block::{take_turn};
-use rt::flags::{at_once, in_par, is_real, number};
+use rt::block::{block_on, deadlock, end_starved, give_turn, join_turns, leave_turns, pass_turn};
+use rt::block::{pump_locked, settle, take_turn};
+use rt::flags::{at_once, in_par, is_real, most_threads, number, refused};
 use rt::flight::{wake_all};
 use rt::futex::{Futex};
-use rt::host::{Host, WORKERS, Working};
-use rt::shard::{release_shards};
+use rt::host::{EAGAIN, Host, WORKERS, Working};
+use rt::shard::{QUIET, notify, release_shards};
 use rt::slots::{Comm, JOIN, Serial, fresh_number, mine, own_progress, shared};
 use rt::sys::{ALIGNED, At, Heap, halt, out_of_memory, too_large, zero};
 use rt::wait::{enter, leave, wait_change};
@@ -76,6 +77,9 @@ export "C" fn weir_rt_branch(b: usize) with Working {
     release_shards();
     retire_progress();
     shared().live -%= 1;
+    if most_threads() != 0 {
+        started().fetch_sub(1, SeqCst);
+    };
     *b.ended.get() +%= 1;
     if me.serial.is_none() {
         // It was perhaps the last that could go on.
@@ -87,6 +91,7 @@ export "C" fn weir_rt_branch(b: usize) with Working {
         if shared().turn.0 == me.serial.0 { pass_turn() };
         me.serial = At(0)
     };
+    if is_real() { end_starved() };
     wake_all();
     leave()
 }
@@ -135,6 +140,62 @@ fn reserve_descriptors(n: i64) with Host {
     while slots < n.wrap::<i32>() *% EACH && slots < MOST { slots = slots *% 2 };
     let had = &mut shared().descriptors;
     if 64 < slots && *had < slots && grow_table(slots) { *had = slots }
+}
+
+// ── A thread refused ──
+
+// The threads of branches there are, counted where `--stress-threads` says how many there may be.
+static STARTED: Atomic<u64>;
+
+fn started() -> &Atomic<u64> {
+    let n: At<Atomic<u64>> = At(ptr_addr(STARTED));
+    n.get()
+}
+
+// A thread for branch `b`, or below 0 the error for which there is none to have.
+fn thread_for(b: At<Branch>) -> i64 with Host {
+    let most = most_threads();
+    if most != 0 && most <= started().fetch_add(1, SeqCst) +% 1 {
+        started().fetch_sub(1, SeqCst);
+        return -EAGAIN
+    };
+    let t = start(b.0);
+    if most != 0 && t < 0 {
+        started().fetch_sub(1, SeqCst);
+    };
+    t
+}
+
+// The branches from `from` on get no thread, for error `e`: this one runs them once its own has ended.
+// That is a schedule of the `par` as any is, for each begins when it does. None is asked for after the
+// first refused: a limit that refused it refuses the next, at some calls of the kernel's each. The
+// next `par` asks again, for as much, as the limit may be over by then.
+fn go_without(e: i64, turns: At<Serial>, from: usize, width: usize) with Working {
+    enter();
+    let s = shared();
+    let n = (width -% from).wrap::<i64>();
+    s.live -%= n;
+    s.missing.fetch_add(n, SeqCst);
+    let first = refused().fetch_add(n, Relaxed) == 0;
+    // The turn is this thread's, so it is none of theirs.
+    if !turns.is_none() { for i in from..width { leave_turns(turns.nth(i)) } };
+    // Whoever naps goes to wait where `end_starved` counts it.
+    if is_real() {
+        for t in s.tables.iter() {
+            let _ = notify(*t, At(0), At(0), QUIET);
+        }
+    };
+    leave();
+    // Once: a program short of threads may answer nobody and be up, and nothing else would say why.
+    if first { tell_refused(e.wrap(), from.wrap::<i64>() -% 1, width.wrap::<i64>() -% 1) }
+}
+
+fn run_missing(b: &mut Branch) with Host {
+    shared().missing.fetch_sub(1, SeqCst);
+    let own = *number();
+    *number() = b.number;
+    run_whole(b);
+    *number() = own
 }
 
 // ── `par` ──
@@ -221,16 +282,23 @@ fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize, asks: 
     };
     leave();
     if is_real() && outer == 0 { reserve_descriptors(n) };
-    for i in 1..width {
-        let t = start(bs.nth(i).0);
-        if t == 0 { halt("thread start failed") };
-        *threads.nth(i).get() = t
+    // How many run on a thread of their own, this one's first.
+    let own = 1usize;
+    while own < width {
+        let t = thread_for(bs.nth(own));
+        if t < 0 {
+            go_without(0 -% t, turns, own, width);
+            break
+        };
+        *threads.nth(own).get() = t.wrap();
+        own +%= 1
     };
     *in_par() = 1;
     run_whole(bs.get());
+    for i in own..width { run_missing(bs.nth(i).get()) };
     enter();
     // As a thread of the `par` still: where none can go on, it looks at who sleeps (`next_sleep`).
-    block_on(JOIN, ended.0, n -% 1);
+    block_on(JOIN, ended.0, own.wrap::<i64>() -% 1);
     *in_par() = outer;
     // Each thread started took itself off as it ended.
     if outer == 0 { s.live -%= 1 };
@@ -241,7 +309,7 @@ fn on_threads(n: i64, f: usize, env: usize, frames: usize, stride: usize, asks: 
     };
     leave();
     let u = 0usize;
-    for i in 1..width { join(*threads.nth(i).get()) };
+    for i in 1..own { join(*threads.nth(i).get()) };
     for i in 0..width { if u == 0 { u = bs.nth(i).get().unwound } };
     Heap.free(threads.0);
     Heap.free(bs.0);
