@@ -1,0 +1,250 @@
+// `std::io::WriteBuffer` over a sink that takes a few bytes a write, is interrupted and fails once, at
+// every one of its writes: a call that failed is made again, and the sink ends with what was
+// written, in order. A text and a slice past the buffer, an abort past a live buffer, and the
+// writes a sink sees. Then std's `Write` handlers that count, refuse and keep nothing, and
+// `read_line_within` over every short text.
+use std::buf::{Buf};
+use std::error::{ErrorKind};
+use std::io::{BufWrite, CountWrite, LimitWrite, NullWrite, ReadBuffer, SliceWrite, WRITE_BUFFER, Write, WriteBuffer, copy, read_line_within, read_slice, write_all, write_fmt};
+use std::sim::{SimStdin};
+use std::test::{assert, assert_eq};
+
+// A sink that takes at most `step` bytes a write, answers `Interrupted` to its third and fails its
+// write number `fail`, from 0.
+struct Sink {
+    out: Buf<u8>,
+    step: usize,
+    fail: Int,
+    writes: Int = 0,
+}
+
+impl Sink {
+    fn write(&mut self, b: &[u8]) -> Result<usize, ErrorKind> with Alloc {
+        let k = self.writes;
+        self.writes = k +% 1;
+        if k == self.fail { return Err(StorageFull) };
+        if k == 2 { return Err(Interrupted) };
+        let n = if b.len() < self.step { b.len() } else { self.step };
+        self.out.extend_from_slice(&b[..n]);
+        Ok(n)
+    }
+}
+
+// Letters, each its offset's, so a piece out of place shows.
+fn letters(n: usize) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::new();
+    for i in 0..n { b.push(b'a' +% (i % 26).wrap::<u8>()) };
+    b
+}
+
+// 13 pieces of 700 bytes written through a buffer to a sink failing its write `fail`, each failed
+// call made again: whether one failed.
+fn pieces(fail: Int) -> Bool with Alloc, Panic {
+    let s = Sink { out: Buf::new(), step: 1500, fail };
+    let data = letters(700);
+    let w = WriteBuffer::new();
+    let failed = false;
+    for _i in 0..13 {
+        if w.write_all(&data, |b| s.write(b)) == Err(StorageFull) {
+            failed = true;
+            assert_eq(w.write_all(&data, |b| s.write(b)), Ok(()))
+        }
+    };
+    if w.flush(|b| s.write(b)) == Err(StorageFull) {
+        failed = true;
+        assert_eq(w.flush(|b| s.write(b)), Ok(()))
+    };
+    assert_eq(w.finish(|_b| Err(Other)), Ok(()));
+    assert_eq(s.out.len(), 13 * 700);
+    for i in 0..13 {
+        assert(&s.out[i * 700..(i + 1) * 700] == &data[..], "each piece in its place")
+    };
+    failed
+}
+
+fn main() -> Int with Alloc, Panic {
+    let fail = 0;
+    while pieces(fail) { fail += 1 };
+    fail
+}
+
+// What fits is one write at the end, and a slice of a buffer or more goes by with no copy.
+#[test]
+fn the_sink_sees_whole_buffers() with Alloc, Panic {
+    let sizes: Buf<usize> = Buf::new();
+    let to = |b: &[u8]| {
+        sizes.push(b.len());
+        Ok(b.len())
+    };
+    let w = WriteBuffer::new();
+    let half = letters(WRITE_BUFFER / 2);
+    assert_eq(w.write_all(&half, to), Ok(()));
+    assert_eq(w.write_all(&half, to), Ok(()));
+    assert_eq(sizes.len(), 0);
+    assert_eq(w.write_all(b"x", to), Ok(()));
+    assert_eq(w.write_all(&letters(WRITE_BUFFER), to), Ok(()));
+    assert_eq(w.write_fmt(f"{1}{2}", to), Ok(()));
+    assert_eq(w.finish(to), Ok(()));
+    assert_eq(sizes, Buf::from_slice(&[WRITE_BUFFER, 1, WRITE_BUFFER, 2]))
+}
+
+// A text past two buffers, after bytes held, its windows in order.
+#[test]
+fn a_long_text_goes_a_buffer_at_a_time() with Alloc, Panic {
+    let s = Sink { out: Buf::new(), step: 3000, fail: -1 };
+    let long = letters(WRITE_BUFFER * 2 + 5);
+    let w = WriteBuffer::new();
+    assert_eq(w.write_all(b"head:", |b| s.write(b)), Ok(()));
+    assert_eq(w.write_fmt(f"{long}|{7}", |b| s.write(b)), Ok(()));
+    assert_eq(w.finish(|b| s.write(b)), Ok(()));
+    let want: Buf<u8> = Buf::from_slice(b"head:");
+    want.extend_from_slice(&long);
+    want.extend_from_slice(b"|7");
+    assert(&s.out[..] == &want[..], "the text")
+}
+
+// What the sink took before it failed is not given to it again.
+#[test]
+fn a_flush_goes_on_where_the_sink_stopped() with Alloc, Panic {
+    let s = Sink { out: Buf::new(), step: 2, fail: 1 };
+    let w = WriteBuffer::new();
+    assert_eq(w.write_all(b"abcdef", |b| s.write(b)), Ok(()));
+    assert_eq(w.flush(|b| s.write(b)), Err(StorageFull));
+    assert_eq(w.write_all(b"gh", |b| s.write(b)), Ok(()));
+    assert_eq(w.finish(|b| s.write(b)), Ok(()));
+    assert(&s.out[..] == b"abcdefgh", "once each")
+}
+
+#[test]
+fn a_last_failure_is_finishs_answer() with Alloc, Panic {
+    let w = WriteBuffer::new();
+    assert_eq(w.write_fmt(f"{12}", |_b| Err(Other)), Ok(()));
+    assert_eq(w.finish(|_b| Ok(0)), Err(WriteZero))
+}
+
+#[test]
+fn a_buffer_for_a_sink_that_is_gone_is_given_up() with Alloc, Panic {
+    let w = WriteBuffer::new();
+    assert_eq(w.write_all(b"abc", |_b| Err(Other)), Ok(()));
+    let taken = false;
+    assert_eq(
+        w.flush(|_b| {
+            taken = !taken;
+            if taken { Ok(1) } else { Err(BrokenPipe) }
+        }),
+        Err(BrokenPipe),
+    );
+    assert_eq(w.abandon(), 2)
+}
+
+fn left(to: fn(&[u8]) -> Result<usize, ErrorKind>) -> Result<Unit, ErrorKind> {
+    let w = WriteBuffer::new();
+    w.write_all(b"held", to)?;
+    let gone: Result<Unit, ErrorKind> = Err(Other);
+    gone?;
+    w.finish(to)
+}
+
+#[test]
+fn an_abort_drops_what_was_held() with Alloc, Panic {
+    let asked = 0;
+    let r = left(|b| {
+        asked += 1;
+        Ok(b.len())
+    });
+    assert_eq(r, Err(Other));
+    assert_eq(asked, 0)
+}
+
+// The header from the lines, then the body from the same buffer into a sink.
+#[test]
+fn a_buffer_is_a_source() with Alloc, Panic {
+    let at = 0usize;
+    let from = |b: &mut [u8]| read_slice(b"one\nthe rest", &mut at, b);
+    let r = ReadBuffer::new();
+    assert(r.next_line(from) == Ok(Some(b"one\n")), "the line");
+    let out: Buf<u8> = Buf::new();
+    let n = copy(
+        100,
+        |b| r.read(b, from),
+        |b| {
+            out.extend_from_slice(b);
+            Ok(b.len())
+        },
+        &mut [0u8; 3],
+    );
+    assert_eq(n, Ok(8));
+    assert(&out[..] == b"the rest", "what the line left")
+}
+
+#[test]
+fn a_slice_is_filled_and_then_takes_nothing() with Alloc, Panic {
+    let b = [b'.'; 6];
+    let at = 1usize;
+    with SliceWrite(&mut b, &mut at) {
+        assert_eq(write_all(b"abc"), Ok(()));
+        assert_eq(write_all(b"defg"), Err(WriteZero));
+        assert_eq(write_all(b""), Ok(()))
+    };
+    assert_eq(at, 6);
+    assert(&b[..] == b".abcde", "what fits");
+    with SliceWrite(&mut b[..0], &mut 9) { assert_eq(write_all(b"x"), Err(WriteZero)) }
+}
+
+// The write that passes the limit gives nothing on, and the count is of what the sink took.
+#[test]
+fn a_limit_refuses_and_a_count_counts() with Alloc, Panic {
+    let out: Buf<u8> = Buf::new();
+    let n = 0usize;
+    with BufWrite(&mut out) {
+        with CountWrite(&mut n) {
+            with LimitWrite(5) {
+                assert_eq(write_all(b"abc"), Ok(()));
+                assert_eq(write_fmt(f"{100}"), Err(TooLong));
+                assert_eq(write_all(b"de"), Ok(()));
+                assert_eq(write_all(b""), Ok(()));
+                assert_eq(write_all(b"f"), Err(TooLong));
+                assert_eq(Write.flush(), Ok(()))
+            }
+        }
+    };
+    assert(&out[..] == b"abcde", "up to the limit");
+    assert_eq(n, 5);
+    let long = 0usize;
+    with NullWrite { with CountWrite(&mut long) { assert_eq(write_all(&letters(5000)), Ok(())) } };
+    assert_eq(long, 5000)
+}
+
+// Every text of four bytes of `a` and `\n`, under every limit, a refused line passed over by
+// reading on to its end.
+#[test]
+fn standard_input_by_lines_within() with Alloc, Panic {
+    for k in 0..16usize {
+        let t = [0u8; 4];
+        for i in 0..4 { t[i] = if (k >> i.wrap::<u32>()) & 1 == 0 { b'a' } else { b'\n' } };
+        for max in 0..5usize {
+            with SimStdin(&t, 0);
+            let rest = &t[..];
+            let out: Buf<u8> = Buf::new();
+            while 0 < rest.len() {
+                out.clear();
+                let line = if let Some(i) = rest.find(b"\n") { &rest[..i + 1] } else { rest };
+                let text = line.strip_suffix(b"\n") ?? line;
+                let got = read_line_within(&mut out, max);
+                if max < text.len() {
+                    assert_eq(got, Err(TooLong));
+                    assert(&out[..] == &text[..max], "the first bytes");
+                    if max + 1 < line.len() { assert_eq(read_line_within(&mut out, 9), Ok(true)) }
+                } else {
+                    assert_eq(got, Ok(true));
+                    assert(&out[..] == line, "the line")
+                };
+                rest = &rest[line.len()..]
+            };
+            assert_eq(read_line_within(&mut out, max), Ok(false))
+        }
+    }
+}
+
+//> outcome: value 9
+//> trace:

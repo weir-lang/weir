@@ -3,7 +3,7 @@
 // which escapes `~`), a set built by hand, every byte value there and back, the encoded length,
 // and decoding: either case, `+` kept or a space, and each malformed escape with its index.
 use std::buf::{Buf};
-use std::percent::{AsciiSet, FORM, InvalidEscape, NOTHING, PATH_SEGMENT, QUERY_COMPONENT, UNRESERVED, decode, decode_form};
+use std::percent::{AsciiSet, FORM, InvalidEscape, NOTHING, PATH_SEGMENT, QUERY_COMPONENT, UNRESERVED};
 use std::test::{assert, assert_eq};
 
 fn enc(s: AsciiSet, b: &[u8]) -> Buf<u8> with Alloc {
@@ -15,7 +15,7 @@ fn enc(s: AsciiSet, b: &[u8]) -> Buf<u8> with Alloc {
 fn fails(t: &[u8], at: usize) with Panic, Alloc {
     let out: Buf<u8> = Buf::new();
     out.push(b'x');
-    let Err(e) = decode(t, &mut out) else { Panic.panic("a malformed escape decoded") };
+    let Err(e) = UNRESERVED.decode(t, &mut out) else { Panic.panic("a malformed escape decoded") };
     assert(e == InvalidEscape(at), "the error names the `%`");
     assert_eq(out.as_bytes(), b"x");
 }
@@ -42,20 +42,16 @@ fn main() -> usize with Panic, Alloc {
         let e = enc(sets[k], &all);
         assert_eq(sets[k].encoded_len(&all), Some(e.len()));
         let back: Buf<u8> = Buf::new();
-        if k == 4 {
-            decode_form(e.as_bytes(), &mut back).expect("an encoding decodes")
-        } else {
-            decode(e.as_bytes(), &mut back).expect("an encoding decodes")
-        };
+        sets[k].decode(e.as_bytes(), &mut back).expect("an encoding decodes");
         assert_eq(back.as_bytes(), &all[..]);
         total += e.len();
     }
     // Decoding: either case, `+` itself or a space, any bytes out.
     let d: Buf<u8> = Buf::new();
-    decode(b"%e2%82%AC+1%25", &mut d).expect("escapes decode");
+    QUERY_COMPONENT.decode(b"%e2%82%AC+1%25", &mut d).expect("escapes decode");
     assert_eq(d.as_bytes(), b"\xe2\x82\xac+1%");
     let f: Buf<u8> = Buf::new();
-    decode_form(b"a+b%2Bc", &mut f).expect("a form decodes");
+    FORM.decode(b"a+b%2Bc", &mut f).expect("a form decodes");
     assert_eq(f.as_bytes(), b"a b+c");
     fails(b"%", 0);
     fails(b"ab%4", 2);

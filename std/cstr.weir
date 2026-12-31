@@ -1,0 +1,172 @@
+//! Text for C: [`CStr`], a borrowed run of bytes that ends in its only NUL, and [`CString`], one that
+//! owns its bytes. A C function that takes a `const char *` reads up to the first NUL and has no
+//! length to stop at, so a text without one is read past its end and a text with one inside is cut
+//! there; both are refused here, and the error says where. A literal needs neither: a `Str` is passed
+//! to an `extern "C"` function as it is, its NUL there already.
+//!
+//! Declare the parameter `&u8` and pass [`CStr::start`]: C gets the address of the first byte, lent
+//! for the call, and no `unsafe` is written beside the declaration's own.
+//!
+//! ```weir
+//! use std::cstr::{CStr, CString};
+//! use std::string::{println};
+//!
+//! effect Paths {
+//!     fn exists(path: CStr) -> Bool;
+//! }
+//!
+//! extern "C" fn access(path: &u8, how: i32) -> i32 with {block} link "access";
+//!
+//! // What a build runs.
+//! handler PathsLib: link for Paths {
+//!     fn exists(path) {
+//!         access(path.start(), 0) == 0
+//!     }
+//! }
+//!
+//! // What the interpreter does.
+//! handler PathsModel: model for Paths {
+//!     fn exists(path) {
+//!         path.bytes() == b"/etc"
+//!     }
+//! }
+//!
+//! fn main() with Alloc, Paths, Stdout {
+//!     for path in [&b"/etc"[..], &b"/no/such"[..], &b"/etc\0/no"[..]] {
+//!         match CString::new(path) {
+//!             Ok(p) => println(&exists(p.as_cstr())),
+//!             Err(e) => println(&e),
+//!         }
+//!     }
+//! }
+//!
+//! //> true
+//! //> false
+//! //> a NUL byte at index 4, inside the text
+//! //> outcome: value ()
+//! //> trace:
+//! ```
+use buf::{Buf};
+use bytes::{find_byte};
+use cmp::{DeriveEq, Eq};
+use debug::{Debug, DeriveDebug};
+use string::{Display, Fmt};
+
+/// Why bytes are no text for C.
+pub enum NulError: copy {
+    /// A NUL stands at this index, before the end: C would stop there.
+    Inner(usize),
+    /// The bytes do not end in a NUL: C would read on.
+    Missing,
+}
+
+impl Eq for NulError = DeriveEq;
+
+impl Debug for NulError = DeriveDebug;
+
+impl Display for NulError {
+    fn fmt(&self) with Fmt {
+        match self {
+            Inner(at) => f"a NUL byte at index {*at}, inside the text".fmt(),
+            Missing => "no NUL byte at the end".fmt(),
+        }
+    }
+}
+
+/// Bytes that end in a NUL and hold no other, borrowed (Rust's `&CStr`): what C calls a string. Its
+/// methods take it by value, so what they answer borrows the bytes, not the `CStr`.
+pub struct CStr: copy forget {
+    // Never empty: the last byte, and it alone, is 0.
+    b: &[u8],
+}
+
+impl CStr {
+    /// `b`, whose last byte is its one NUL, as a text for C; else what is wrong with it (Rust's
+    /// `from_bytes_with_nul`). O(n), no copy.
+    pub fn new(b: &[u8]) -> Result<CStr, NulError> {
+        match find_byte(b, 0) {
+            Some(i) if i +% 1 == b.len() => Ok(CStr { b }),
+            Some(i) => Err(NulError::Inner(i)),
+            None => Err(NulError::Missing),
+        }
+    }
+
+    /// The text at the start of `b`, up to and with its first NUL, or `None` where `b` has none
+    /// (Rust's `from_bytes_until_nul`): what C left in a buffer it was lent. O(the text).
+    pub fn until_nul(b: &[u8]) -> Option<CStr> {
+        let i = find_byte(b, 0)?;
+        if i < b.len() { Some(CStr { b: &b[..i + 1] }) } else { None }
+    }
+
+    /// Its bytes without the NUL.
+    pub fn bytes(self) -> &[u8] {
+        match self.b {
+            [text @ .., _] => text,
+            [] => b"",
+        }
+    }
+
+    /// Its bytes with the NUL.
+    pub fn with_nul(self) -> &[u8] {
+        self.b
+    }
+
+    /// Its first byte, the NUL where the text is empty: the argument for a parameter C declares
+    /// `const char *` and the program `&u8`. C may read it until the call returns; what C keeps
+    /// past that must outlive its use, which nothing here checks.
+    pub fn start(self) -> &u8 {
+        match self.b {
+            [first, ..] => first,
+            [] => &b"\0"[0],
+        }
+    }
+}
+
+impl Eq for CStr {
+    fn eq(&self, o: &CStr) -> Bool {
+        self.b == o.b
+    }
+}
+
+/// A text for C that owns its bytes (Rust's `CString`), in one buffer with its NUL. Keep it alive
+/// for as long as C may read it: `CString::new(x)` written inside the call lives until the call
+/// ends.
+pub struct CString {
+    // As `CStr`'s.
+    bytes: Buf<u8>,
+}
+
+impl<r> CString in r {
+    /// A copy of `text` and a NUL, or `Err` with where `text` has a NUL of its own. One allocation,
+    /// of `text.len() + 1` bytes, and none where it is refused.
+    pub fn new(text: &[u8]) -> Result<CString in r, NulError> with Alloc in r {
+        if let Some(i) = find_byte(text, 0) { return Err(NulError::Inner(i)) };
+        let bytes: Buf<u8> in r = Buf::with_capacity(text.len() +% 1);
+        bytes.extend_from_slice(text);
+        bytes.push(0);
+        Ok(CString { bytes })
+    }
+
+    /// `text` itself with a NUL after it, or `Err` with `text` as it was and where it has a NUL of
+    /// its own. It allocates only where the buffer is full; with [`CString::into_buf`] one buffer
+    /// serves call after call.
+    pub fn from_buf(text: Buf<u8> in r) -> Result<CString in r, (Buf<u8> in r, NulError)> with
+        Alloc in r,
+    {
+        if let Some(i) = find_byte(&text, 0) { return Err((text, NulError::Inner(i))) };
+        text.push(0);
+        Ok(CString { bytes: text })
+    }
+
+    /// It as a [`CStr`], with no check.
+    pub fn as_cstr(&self) -> CStr {
+        CStr { b: &self.bytes[..] }
+    }
+
+    /// Its buffer, without the NUL.
+    pub fn into_buf(self) -> Buf<u8> in r {
+        let CString { bytes } = self;
+        let _ = bytes.pop();
+        bytes
+    }
+}

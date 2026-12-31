@@ -1,0 +1,175 @@
+// `std::num`'s methods that work on bits and words, each against its definition in `Int`, which
+// holds every result exactly: `is_multiple_of`, `align_up`, `checked_align_up`, `align_down`,
+// `overflowing_add`, `overflowing_sub`, `carrying_add`, `borrowing_sub`, `unbounded_shl`,
+// `unbounded_shr` and `bit_width` on `u8`, and those `i8` has on `i8`. A run takes every value by
+// each edge and every seventh one, to stay within a test's steps; with an argument, every pair.
+// The tests check the other widths at their ends, sums of three words against `Wide`ned products,
+// and the order of the bytes.
+use std::env::{args_len};
+use std::panic::{catch_panic};
+use std::string::{println};
+use std::test::{assert, assert_eq};
+
+// Whether the run takes `b` by every value.
+fn taken(all: Bool, b: Int) -> Bool with Panic {
+    all || b % 37 == 0 || b is 1 | 2 | 7 | 8 | 9 | 16 | 64 | 127 | 128 | 255 | -1 | -128
+}
+
+// `2^n`, `n` below 63.
+fn power(n: Int) -> Int with Panic {
+    let p = 1;
+    for _ in 0..n { p *= 2 };
+    p
+}
+
+fn wrapped(v: Int) -> Int with Panic {
+    v.rem_euclid(256)
+}
+
+fn floor_div(a: Int, b: Int) -> Int with Panic {
+    a.div_euclid(b)
+}
+
+// How many of `u8`'s answers for `a` and `b` are not the definition's.
+fn unsigned(a: Int, b: Int) -> Int with Panic {
+    let bad = 0;
+    let see = |ok: Bool| if !ok { bad += 1 };
+    let (x, y) = (a.wrap::<u8>(), b.wrap::<u8>());
+    see(x.is_multiple_of(y) == if b == 0 { a == 0 } else { a / b * b == a });
+    let (s, o) = x.overflowing_add(y);
+    see(Int::from(s) == wrapped(a + b) && o == (a + b > 255));
+    let (s, o) = x.overflowing_sub(y);
+    see(Int::from(s) == wrapped(a - b) && o == (a < b));
+    for c in 0..2 {
+        let (s, o) = x.carrying_add(y, c == 1);
+        see(Int::from(s) + (if o { 256 } else { 0 }) == a + b + c);
+        let (s, o) = x.borrowing_sub(y, c == 1);
+        see(Int::from(s) - (if o { 256 } else { 0 }) == a - b - c)
+    };
+    let (up, down) = if b < 8 { (wrapped(a * power(b)), floor_div(a, power(b))) } else { (0, 0) };
+    see(Int::from(x.unbounded_shl(y)) == up);
+    see(Int::from(x.unbounded_shr(y)) == down);
+    if b is 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 {
+        let above = (a + b - 1) / b * b;
+        match x.checked_align_up(y) {
+            Some(v) => see(Int::from(v) == above && x.align_up(y) == v),
+            None => see(above > 255 && catch_panic(|| x.align_up(y)).is_err()),
+        };
+        see(Int::from(x.align_down(y)) == a / b * b)
+    } else {
+        see(x.checked_align_up(y).is_none())
+    };
+    bad
+}
+
+fn signed(a: Int, b: Int) -> Int with Panic {
+    let bad = 0;
+    let see = |ok: Bool| if !ok { bad += 1 };
+    let (x, y) = (a.wrap::<i8>(), b.wrap::<i8>());
+    see(x.is_multiple_of(y) == if b == 0 { a == 0 } else { a % b == 0 });
+    let held = 0 <= b < 8;
+    let up = if held { (wrapped(a * power(b))).wrap::<i8>() } else { 0 };
+    see(x.unbounded_shl(y) == up);
+    let down = if held { floor_div(a, power(b)) } else if a < 0 { -1 } else { 0 };
+    see(Int::from(x.unbounded_shr(y)) == down);
+    bad
+}
+
+fn main() -> Int with Env, Panic, Stdout {
+    let all = args_len() != 0;
+    let (bad, pairs) = (0, 0);
+    for a in 0..256 {
+        if !all && a % 9 != 0 && !(a is 1 | 2 | 127 | 128 | 254) { continue };
+        for b in 0..256 {
+            if !taken(all, b) { continue };
+            bad += unsigned(a, b) + signed(a - 128, b - 128);
+            pairs += 1
+        };
+        let width = (0..9).iter().find(|n| a < power(*n)).expect("at most 8 bits");
+        if Int::from(a.wrap::<u8>().bit_width()) != width { bad += 1 }
+    };
+    println(f"{pairs} pairs, {bad} wrong");
+    bad
+}
+
+#[test]
+fn ends_of_each_width() with Free, Panic {
+    assert_eq(u16::MAX.overflowing_add(1), (0, true));
+    assert_eq(u32::MAX.carrying_add(u32::MAX, true), (u32::MAX, true));
+    assert_eq(u64::MAX.carrying_add(0, true), (0, true));
+    assert_eq(0u64.borrowing_sub(u64::MAX, true), (0, true));
+    assert_eq(0usize.overflowing_sub(1), (usize::MAX, true));
+    assert_eq(1u16.unbounded_shl(16), 0);
+    assert_eq(1u32.unbounded_shl(31), 1 << 31);
+    assert_eq(u64::MAX.unbounded_shr(64), 0);
+    assert_eq(1usize.unbounded_shl(63), 1 << 63);
+    assert_eq(usize::MAX.unbounded_shl(64), 0);
+    assert_eq(usize::MAX.unbounded_shr(u32::MAX.wrap::<usize>() +% 2), 0);
+    assert_eq(i64::MIN.unbounded_shr(63), -1);
+    assert_eq(isize::MIN.unbounded_shr(isize::MAX), -1);
+    assert_eq(isize::MIN.unbounded_shr(-1), -1);
+    assert_eq(isize::MIN.unbounded_shr(62), -2);
+    assert_eq((-1isize).unbounded_shl(63), isize::MIN);
+    assert_eq((-1).unbounded_shl(-1), 0);
+    assert_eq(0u32.bit_width(), 0);
+    assert_eq((u16::MAX.bit_width(), u32::MAX.bit_width()), (16, 32));
+    assert_eq((u64::MAX.bit_width(), usize::MAX.bit_width()), (64, 64));
+    assert_eq((256u16.bit_width(), 255usize.bit_width()), (9, 8));
+    assert(Int::MIN.is_multiple_of(-1) && !Int::MIN.is_multiple_of(0), "of -1 and 0");
+    assert_eq(usize::MAX.align_down(4096), usize::MAX - 4095);
+    assert_eq(usize::MAX.checked_align_up(4096), None);
+    assert_eq((usize::MAX - 4095).checked_align_up(4096), Some(usize::MAX - 4095));
+    assert(catch_panic(|| 8u32.align_down(0)).is_err(), "an alignment of 0");
+    assert(catch_panic(|| 8u32.align_up(12)).is_err(), "an alignment of 12")
+}
+
+const PAGE: usize = 5000usize.align_up(4096);
+
+#[test]
+fn bytes_in_order() with Alloc, Panic {
+    assert_eq(PAGE, 8192);
+    assert_eq(&0x0102u16.to_le_bytes()[..], &[2, 1]);
+    assert_eq(&0x0102u16.to_be_bytes()[..], &[1, 2]);
+    assert_eq(&0x01020304u32.to_le_bytes()[..], &[4, 3, 2, 1]);
+    assert_eq(&0x01020304u32.to_be_bytes()[..], &[1, 2, 3, 4]);
+    let x = 0x0102030405060708u64;
+    assert_eq(&x.to_be_bytes()[..], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq(load_le::<u64>(&x.to_le_bytes(), 0), x)
+}
+
+// `a * b` in words of 32 bits is its product in 64, and `(a - 1) + 1` over three words is `a`.
+#[test]
+fn sums_of_words() with Free, Panic {
+    let x: u64 = 88172645463325252;
+    for _ in 0..500 {
+        let word = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let (a, b) = ([word(), word() | 1, word()], [word(), word(), word()]);
+        let (s0, c) = a[0].overflowing_add(b[0]);
+        let (s1, c) = a[1].carrying_add(b[1], c);
+        let (s2, over) = a[2].carrying_add(b[2], c);
+        let (d0, c) = s0.overflowing_sub(b[0]);
+        let (d1, c) = s1.borrowing_sub(b[1], c);
+        let (d2, under) = s2.borrowing_sub(b[2], c);
+        assert_eq((d0, d1, d2), (a[0], a[1], a[2]));
+        assert_eq(under, over);
+        // The same sum in halves, whose carries are bits of a wider word.
+        let half = 0xffff_ffffu64;
+        let carry = 0;
+        for i in 0..3usize {
+            let lo = (a[i] & half) + (b[i] & half) + carry;
+            let hi = (a[i] >> 32) + (b[i] >> 32) + (lo >> 32);
+            carry = hi >> 32;
+            assert_eq((hi << 32) | (lo & half), [s0, s1, s2][i])
+        };
+        assert_eq(over, carry == 1)
+    }
+}
+
+//> 578 pairs, 0 wrong
+//> outcome: value 0
+//> trace:

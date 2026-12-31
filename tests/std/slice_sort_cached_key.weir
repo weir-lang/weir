@@ -1,0 +1,77 @@
+// `sort_by_cached_key` against the stable `sort_by_key`: every array of up to 5 elements over 3
+// keys and random ones of up to 60, each element carrying its place; `key` runs once an element.
+// Then a key that owns storage, over elements that do, and an allocation refused at each step
+// (`FailAfter`), which leaves the order as it was.
+use std::alloc::{FailAfter};
+use std::buf::{Buf};
+use std::string::{String, joined, println};
+use std::test::{assert, assert_eq};
+
+fn check(v: &Buf<(usize, usize)>) with Alloc, Panic {
+    let want = v.clone();
+    want.sort_by_key(|e| e.0);
+    let got = v.clone();
+    let calls = 0;
+    got.sort_by_cached_key(|e| {
+        calls += 1;
+        e.0
+    });
+    assert(got == want, "not the stable order");
+    assert(calls == v.len() || v.len() == 1, "a key made twice")
+}
+
+// The text read from its end.
+fn backwards(w: &String) -> Buf<u8> with Alloc {
+    let b: Buf<u8> = Buf::from_slice(w.as_bytes());
+    b.reverse();
+    b
+}
+
+fn fruit() -> Buf<String> with Alloc {
+    let words: Buf<String> = Buf::new();
+    for w in ["banana", "kiwi", "fig", "papaya", "plum"] { words.push(String::from_str(w)) };
+    words
+}
+
+fn main() with Alloc, Panic, Stdout {
+    let count = 1;
+    for n in 0..5usize {
+        for k in 0..count {
+            let v: Buf<(usize, usize)> = Buf::new();
+            let k = k;
+            for i in 0..n {
+                v.push((k % 3, i));
+                k /= 3
+            };
+            check(&v)
+        };
+        count *= 3
+    };
+    let s = 77u64;
+    for n in [20, 41, 60] {
+        let v: Buf<(usize, usize)> = Buf::new();
+        for i in 0..n {
+            s = s *% 6364136223846793005 +% 1442695040888963407;
+            v.push(((s >> 40).wrap::<usize>() % 16, i))
+        };
+        check(&v)
+    };
+
+    let refused = 0;
+    let words = fruit();
+    for k in 0..8usize {
+        words = fruit();
+        if (with FailAfter(k) { Some(words.sort_by_cached_key(|w| backwards(w))) }).is_none() {
+            refused += 1;
+            assert_eq(
+                String::from_fmt(&joined(&words, " ")),
+                String::from_fmt(&joined(&fruit(), " ")),
+            )
+        }
+    };
+    println(f"{refused} refused: {joined(&words, " ")}")
+}
+
+//> 6 refused: banana papaya fig kiwi plum
+//> outcome: value ()
+//> trace:

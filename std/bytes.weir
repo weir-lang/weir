@@ -85,42 +85,600 @@ impl ByteSet {
     }
 }
 
-/// The first index where `needle` starts in `b`, or `None`; an empty needle is found at 0.
-/// Each candidate is a hit of `needle`'s first byte (`std::scan::find`, 64 bytes a step), then
-/// compared: O(n·m) at worst, about O(n) on text where that byte is rare. In valid UTF-8 a
-/// match of a valid UTF-8 needle starts and ends on character boundaries.
+/// The first index where `needle` starts in `b`, or `None`; an empty needle is found at 0. It
+/// looks for the needle's first bytes, and where they keep standing for nothing goes on as a
+/// [`Finder`]: O(n + m) at worst. In valid UTF-8 a match of a valid UTF-8 needle starts and ends
+/// on character boundaries.
 pub fn find(b: &[u8], needle: &[u8]) -> Option<usize> ensures Some(i) => i <= b.len {
     let n = b.len();
     let m = needle.len();
     let Some(first) = needle.get(0).copied() else { return Some(0) };
     if m > n { return None };
     let last = n - m;
-    let i = with Widest { find_from(b, needle, first, last) };
+    if last < NEAR { return Finder::find_near(b, needle, last) };
+    let i = with Widest { by_first(b, needle, first, last) };
     if i <= last { Some(i) } else { None }
 }
 
-// `find`'s candidates, each a `first` found by a search at the caller's level: the first start
-// up to `last` that holds `needle`, or `last + 1`.
-fn find_from(b: &[u8], needle: &[u8], first: u8, last: usize) -> usize with Isa {
-    let i = scan::find_in(b, 0, first);
-    while i <= last {
-        if matches_at(b, i, needle) { return i };
-        i = scan::find_in(b, i +% 1, first);
+// How many starts are few: `find` tries as many 16 at a time at the build's level, for which the
+// call into a wider level's code costs more than its vectors save.
+const NEAR: usize = 64;
+
+// The first start of `needle` in `b` of those `hits` names, bit `k` for `i + k`, or `usize::MAX`.
+fn first_of(b: &[u8], needle: &[u8], i: usize, hits: u64) -> usize {
+    let hits = hits;
+    while hits != 0 {
+        let k = i +% hits.trailing_zeros().wrap::<usize>();
+        if wasted(b, k, needle) == 0 { return k };
+        hits &= hits -% 1
     };
-    last +% 1
+    usize::MAX
+}
+
+// `find_near` of the byte `c`.
+fn byte_near(b: &[u8], c: u8) -> Option<usize> ensures Some(i) => i <= b.len {
+    let n = b.len();
+    let cs = Simd::<u8, 16>::splat(c);
+    if n < 16 {
+        for i in 0..n { if b[i] == c { return Some(i) } };
+        return None
+    };
+    let end = n - 16;
+    let i = 0usize;
+    loop {
+        // The last window ends where `b` does; the starts before `i` have no `c`.
+        let at = if i < end { i } else { end };
+        let hits = Simd::<u8, 16>::load(b, at).simd_eq(cs).to_bits();
+        if hits != 0 {
+            let k = at +% hits.trailing_zeros().wrap::<usize>();
+            if n < k { return None };
+            return Some(k)
+        };
+        i +%= 16;
+        if n <= i { return None }
+    }
+}
+
+// `b`, of 16 bytes at most, and zeros.
+fn padded(b: &[u8]) -> [u8; 32] {
+    let n = b.len();
+    let a = [0u8; 32];
+    let t = &mut a[..];
+    if 32 <= t.len() && n <= 16 {
+        if 8 <= n {
+            store_le(t, 0, load_le::<u64>(b, 0));
+            store_le(t, n - 8, load_le::<u64>(b, n - 8))
+        } else if 4 <= n {
+            store_le(t, 0, load_le::<u32>(b, 0));
+            store_le(t, n - 4, load_le::<u32>(b, n - 4))
+        } else {
+            for i in 0..n { t[i] = b[i] }
+        }
+    };
+    a
+}
+
+// The 16 starts from `i` where the bytes of `cs` and `ds` stand side by side.
+fn pair_near(
+    b: &[u8],
+    i: usize,
+    cs: Simd<u8, 16>,
+    ds: Simd<u8, 16>,
+) -> u64 requires i + 17 <= b.len() {
+    let one = Simd::<u8, 16>::load(b, i) ^ cs;
+    let two = Simd::<u8, 16>::load(b, i + 1) ^ ds;
+    (one | two).simd_eq(Simd::splat(0)).to_bits()
+}
+
+// How many of `find`'s candidates may be none before a `Finder` is made: making one costs what a
+// few do, and nothing is known of the haystack before.
+const TRIES: usize = 16;
+
+// The first start up to `last` that holds `needle`, whose first byte is `first`, or past `last`:
+// the first place of that byte, found at the caller's level, or `by_next`'s. The search for that
+// place is written into this function, which the common answers, no such byte and a needle where the
+// first one is, leave with no further call.
+fn by_first(b: &[u8], needle: &[u8], first: u8, last: usize) -> usize with Isa {
+    let i = scan::Block::find_here(b, 0, first);
+    if i <= last && !Finder::goes_on(b, i, needle) {
+        return Finder::by_next(b, needle, first, last, i +% 1)
+    };
+    i
 }
 
 /// The last index where `needle` starts in `b`, or `None`; an empty needle is found at
-/// `b.len()` (Rust's `rfind`). O(n·m) at worst, from the end.
+/// `b.len()` (Rust's `rfind`). O(n + m) at worst, from the end.
 pub fn rfind(b: &[u8], needle: &[u8]) -> Option<usize> ensures Some(i) => i <= b.len {
     let n = b.len();
     let m = needle.len();
     if m > n { return None };
     let i = n - m;
+    if FEW < i { return Finder::rfind_far(b, needle) };
     loop {
         if matches_at(b, i, needle) { return Some(i) };
         if 0 < i { i -= 1 } else { return None }
     }
+}
+
+/// A needle ready to be searched for in many haystacks, or many times in one: what [`find`]
+/// works out from the needle at each call, done once. It borrows the needle and is `copy`;
+/// nothing here allocates.
+///
+/// A search tests 32 starts at once for the needle's two rarest bytes and compares the needle
+/// only where both stand. Where a haystack makes that waste more than it reads (`aaaa…` and
+/// `aaab…aaa`), it goes on by the two-way algorithm, so every search is O(n + m) at worst,
+/// whoever chose the bytes.
+///
+/// ```weir
+/// use std::bytes::{Finder};
+/// use std::string::{println};
+///
+/// fn main() with Stdout {
+///     let sep = Finder::new(b"\r\n\r\n");
+///     for head in [&b"GET / HTTP/1.1\r\nHost: a\r\n\r\nbody"[..], &b"GET / HTT"[..]] {
+///         println(f"{sep.find(head)}")
+///     };
+///     for at in Finder::new(b"ana").find_iter(b"banana ana") { println(f"at {at}") }
+/// }
+///
+/// //> Some(23)
+/// //> None
+/// //> at 1
+/// //> at 7
+/// //> outcome: value ()
+/// //> trace:
+/// ```
+pub struct Finder: copy forget {
+    needle: &[u8],
+    // The offsets in the needle of its rarest byte and of the rarest of another value, or of
+    // its last byte where it has one value: two places a start is tested at.
+    rare: usize,
+    next: usize,
+}
+
+// How many starts a search tries a byte at a time, where choosing bytes or loading vectors would
+// cost more.
+const FEW: usize = 32;
+
+// The first start in `from..=last` of `p`, not empty, in `b`.
+fn first_of_few(
+    b: &[u8],
+    from: usize,
+    last: usize,
+    p: &[u8],
+) -> Option<usize> ensures Some(i) => i <= b.len {
+    let c = p.get(0).copied()?;
+    for i in from..=last { if i < b.len() && b[i] == c && wasted(b, i, p) == 0 { return Some(i) } };
+    None
+}
+
+// How many of a needle's bytes `Finder::new` chooses its two among, so that a long needle costs a
+// short haystack little.
+const RANKED: usize = 128;
+
+// A search gives up its filter for the two-way algorithm once the words it compared in vain pass
+// this and one a byte of haystack passed: below it the filter is the cheaper of the two.
+const PATIENCE: usize = 256;
+
+// What `find` and `rfind` go on to, each with a say in where it is inlined.
+impl Finder {
+    // The first start from `at` of `needle`, of two bytes or more, or `usize::MAX`: `find` for a
+    // caller that goes from one to the next a few bytes on, for which the calls into `find` and
+    // `find_near` cost more than the search. It tests up to 64 starts in place, then calls.
+    #[inline(always)]
+    fn soon(b: &[u8], at: usize, needle: &[u8]) -> usize {
+        let n = b.len();
+        let i = at;
+        if 17 <= n && 2 <= needle.len() {
+            let (cs, ds) = (Simd::<u8, 16>::splat(needle[0]), Simd::<u8, 16>::splat(needle[1]));
+            let end = n - 17;
+            while i -% at < 64 {
+                if n <= i { return usize::MAX };
+                // The last window ends where `b` does, its starts before `i` left out.
+                let from = if i < end { i } else { end };
+                let hits = pair_near(b, from, cs, ds) >> ((i -% from).wrap::<u64>() & 63);
+                if hits != 0 {
+                    i +%= hits.trailing_zeros().wrap::<usize>();
+                    if Finder::goes_on(b, i, needle) { return i };
+                    break
+                };
+                i +%= 16
+            }
+        };
+        if n < i { return usize::MAX };
+        match find(&b[i..], needle) {
+            Some(k) => i +% k,
+            None => usize::MAX,
+        }
+    }
+
+    // `find` where `needle`, not empty, has room at `0..=last` alone, fewer than `NEAR` starts: 16 at a
+    // time by its first two bytes, so O(n + m) however many of them stand for nothing. Out of line, as
+    // `by_next` and `by_rarest` are: `find` is to stay as small as a call, for its callers to take in.
+    #[inline(never)]
+    fn find_near(
+        b: &[u8],
+        needle: &[u8],
+        last: usize,
+    ) -> Option<usize> ensures Some(i) => i <= b.len {
+        let n = b.len();
+        if needle.len() < 2 {
+            let c = needle.get(0).copied()?;
+            return byte_near(b, c)
+        };
+        let (c, d) = (needle[0], needle[1]);
+        let (cs, ds) = (Simd::<u8, 16>::splat(c), Simd::<u8, 16>::splat(d));
+        if n < 17 {
+            // Zeros past the end: a start they are part of is past `last`.
+            let hits = pair_near(&padded(b), 0, cs, ds);
+            while hits != 0 {
+                let k = hits.trailing_zeros().wrap::<usize>();
+                if last < k { return None };
+                if wasted(b, k, needle) == 0 && k <= n { return Some(k) };
+                hits &= hits -% 1
+            };
+            return None
+        };
+        let end = n - 17;
+        let i = 0usize;
+        while i <= end {
+            let hits = pair_near(b, i, cs, ds);
+            if hits != 0 {
+                let k = first_of(b, needle, i, hits);
+                if k <= last && k <= n { return Some(k) }
+            };
+            i += 16
+        };
+        if last < i { return None };
+        // The last window ends where `b` does, its starts before `i` left out.
+        let hits = pair_near(b, end, cs, ds) >> ((i -% end).wrap::<u64>() & 63);
+        let k = first_of(b, needle, i, hits);
+        if last < k || n < k { return None };
+        Some(k)
+    }
+
+    // `by_first` from `from` on, where its candidate was none.
+    #[inline(never)]
+    fn by_next(b: &[u8], needle: &[u8], first: u8, last: usize, from: usize) -> usize with Isa {
+        let i = from;
+        for _ in 1..TRIES {
+            i = scan::find_in(b, i, first);
+            if last < i || Finder::goes_on(b, i, needle) { return i };
+            i +%= 1
+        };
+        Finder::by_rarest(b, needle, i, last)
+    }
+
+    // Whether `needle` occurs in `b` at `at`, where its first byte is known to stand.
+    #[inline(always)]
+    fn goes_on(b: &[u8], at: usize, needle: &[u8]) -> Bool {
+        let j = 1usize;
+        while j < needle.len() {
+            if j == 8 { return Finder::stands(b, at, needle) };
+            let k = at +% j;
+            if b.len() <= k || b[k] != needle[j] { return false };
+            j += 1
+        };
+        true
+    }
+
+    // A word a step, for the candidate that stood for eight bytes: a long needle that nearly matches time
+    // and again costs an eighth of what bytes would.
+    #[inline(never)]
+    fn stands(b: &[u8], at: usize, needle: &[u8]) -> Bool {
+        wasted(b, at, needle) == 0
+    }
+
+    // `by_next` past its tries. Out of line: a search that needs it is long already, and its code in
+    // `find` would keep `find`'s callers from being inlined.
+    #[inline(never)]
+    fn by_rarest(b: &[u8], needle: &[u8], from: usize, last: usize) -> usize with Isa {
+        if from <= last && last - from < FEW {
+            return first_of_few(b, from, last, needle) ?? last +% 1
+        };
+        Finder::new(needle).search(b, from, last)
+    }
+
+    #[inline(never)]
+    fn rfind_far(b: &[u8], needle: &[u8]) -> Option<usize> ensures Some(i) => i <= b.len {
+        Finder::new(needle).rfind(b)
+    }
+}
+
+impl Finder {
+    /// A searcher for `needle`. O(m), and at most 128 of its bytes are looked at.
+    pub fn new(needle: &[u8]) -> Finder {
+        let m = needle.len();
+        if m < 2 { return Finder { needle, rare: 0, next: 0 } };
+        let (rare, next) = (0usize, m - 1);
+        let (least, second) = (u32::from(scan::byte_rank(needle[0])), 256u32);
+        let k = 1usize;
+        while k < m && k < RANKED {
+            let r = u32::from(scan::byte_rank(needle[k]));
+            if r < least {
+                (next, second) = (rare, least);
+                (rare, least) = (k, r)
+            } else if r < second && rare < m && needle[k] != needle[rare] {
+                (next, second) = (k, r)
+            };
+            k += 1
+        };
+        Finder { needle, rare, next }
+    }
+
+    /// The first index where the needle starts in `b`, or `None`; an empty needle is found at 0.
+    pub fn find(self, b: &[u8]) -> Option<usize> ensures Some(i) => i <= b.len {
+        self.find_from(b, 0)
+    }
+
+    /// The first index at or after `from` where the needle starts in `b`, counted from `b`'s
+    /// start; `None` when there is none or `from` is past the end. An empty needle is found at
+    /// `from`.
+    pub fn find_from(self, b: &[u8], from: usize) -> Option<usize> ensures Some(i) => i <= b.len {
+        let n = b.len();
+        let m = self.needle.len();
+        if n < m || n < from { return None };
+        if m == 0 { return Some(from) };
+        let last = n - m;
+        if last < from { return None };
+        if last - from < FEW { return first_of_few(b, from, last, self.needle) };
+        let i = if m == 1 {
+            scan::find(b, from, self.needle[0])
+        } else {
+            with Widest { self.search(b, from, last) }
+        };
+        if i <= last { Some(i) } else { None }
+    }
+
+    /// The indices where the needle starts in `b`, first to last, each match looked for after
+    /// the end of the one before, so none overlap (Rust's `match_indices`); an empty needle is
+    /// at every index and at the end.
+    pub fn find_iter(self, b: &[u8]) -> Finds {
+        Finds { finder: self, b, at: 0 }
+    }
+
+    /// The last index where the needle starts in `b`, or `None`; an empty needle is found at
+    /// `b.len()`.
+    pub fn rfind(self, b: &[u8]) -> Option<usize> ensures Some(i) => i <= b.len {
+        let n = b.len();
+        let p = self.needle;
+        let m = p.len();
+        if m == 0 { return Some(n) };
+        if n < m || m <= self.rare { return None };
+        let last = n - m;
+        let c = p[self.rare];
+        // The place of the rarest byte in a match is before `end`.
+        let end = last +% self.rare +% 1;
+        let first = end;
+        let spent = 0usize;
+        loop {
+            let at = scan::rfind(b, end, c)?;
+            if at < self.rare { return None };
+            let i = at - self.rare;
+            let w = wasted(b, i, p);
+            if w == 0 {
+                if n < i { return None };
+                return Some(i)
+            };
+            // A search for a byte costs what a few words do.
+            spent +%= w +% 4;
+            if PATIENCE +% (first -% at) < spent {
+                let (back, found) = two_way::<Back>(b, n -| (i +% m), p);
+                if !found || last < back { return None };
+                let i = last - back;
+                return Some(i)
+            };
+            end = at
+        }
+    }
+
+    // The first start in `from..=last`, `last` the last place the needle has room and `FEW` past
+    // `from` at least, or past `last`: callers try fewer starts than that a byte at a time
+    // (`first_of_few`), so whole vectors, the last one overlapping, serve and no tail is copied.
+    fn search(self, b: &[u8], from: usize, last: usize) -> usize with Isa {
+        let p = self.needle;
+        let (o0, o1) = (self.rare, self.next);
+        let n = b.len();
+        if p.len() <= o0 || p.len() <= o1 || n < o0 || n < o1 { return last +% 1 };
+        let (v0, v1) = (Simd::<u8, 32>::splat(p[o0]), Simd::<u8, 32>::splat(p[o1]));
+        // The bytes a start `i` is tested by are `a[i]` and `z[i]`.
+        let (a, z) = (&b[o0..], &b[o1..]);
+        let short = if a.len() < z.len() { a.len() } else { z.len() };
+        let spent = 0usize;
+        let i = from;
+        while i <= last {
+            while 128 <= short && i <= short - 128 && !pair_round(a, z, i, v0, v1) { i += 128 };
+            if last < i { break };
+            // The starts from `at` whose two bytes match, bit `k` for `at + k`.
+            let (at, hits) = if 32 <= short && i <= short - 32 {
+                (i, zeros(pair_window(a, z, i, v0, v1)))
+            } else {
+                // Fewer than 32 are left: the last 32, those before `i` left out.
+                if short < 32 { break };
+                let at = short - 32;
+                let s = (i -% at).wrap::<u64>();
+                let m = zeros(pair_window(a, z, at, v0, v1));
+                (i, if s < 32 { m >> s } else { 0 })
+            };
+            while hits != 0 {
+                let c = at +% hits.trailing_zeros().wrap::<usize>();
+                if last < c { return c };
+                let w = wasted(b, c, p);
+                if w == 0 { return c };
+                spent +%= w;
+                hits &= hits -% 1
+            };
+            if PATIENCE +% (i -% from) < spent {
+                let (j, found) = two_way::<Ahead>(b, i, p);
+                return if found { j } else { last +% 1 }
+            };
+            i +%= 32
+        };
+        last +% 1
+    }
+}
+
+/// The places of a needle in a haystack, from [`Finder::find_iter`].
+pub struct Finds: copy forget {
+    finder: Finder,
+    b: &[u8],
+    at: usize,
+}
+
+impl Iterator for Finds {
+    type Item = usize;
+
+    /// The next place, or `None` after the last.
+    fn next(&mut self) -> Option<usize> {
+        let i = self.finder.find_from(self.b, self.at)?;
+        let m = self.finder.needle.len();
+        self.at = i +% (if m == 0 { 1 } else { m });
+        Some(i)
+    }
+}
+
+// 0 where `p` stands at `i` of `b`; else how many words of it were compared to know it does not.
+fn wasted(b: &[u8], i: usize, p: &[u8]) -> usize {
+    let m = p.len();
+    if b.len() < i || b.len() - i < m { return 1 };
+    let h = &b[i..];
+    if h.len() < m { return 1 };
+    if 8 <= m {
+        let k = 0usize;
+        while k <= m - 8 {
+            if load_le::<u64>(h, k) != load_le::<u64>(p, k) { return k / 8 +% 1 };
+            k += 8
+        };
+        if load_le::<u64>(h, m - 8) != load_le::<u64>(p, m - 8) { k / 8 +% 1 } else { 0 }
+    } else if 4 <= m {
+        let same = load_le::<u32>(h, 0) == load_le::<u32>(p, 0)
+            && load_le::<u32>(h, m - 4) == load_le::<u32>(p, m - 4);
+        if same { 0 } else { 1 }
+    } else if 2 <= m {
+        let same = load_le::<u16>(h, 0) == load_le::<u16>(p, 0)
+            && load_le::<u16>(h, m - 2) == load_le::<u16>(p, m - 2);
+        if same { 0 } else { 1 }
+    } else {
+        // Its one byte is the one the search stopped at.
+        0
+    }
+}
+
+// The way a view is read: `two_way` over `Back` searches the reversed needle in the reversed
+// haystack, which finds the last match first.
+trait Way {
+    // Byte `i` of `b` read this way.
+    fn at(b: &[u8], i: usize) -> u8;
+}
+
+struct Ahead: copy forget {}
+
+struct Back: copy forget {}
+
+impl Way for Ahead {
+    fn at(b: &[u8], i: usize) -> u8 {
+        if i < b.len() { b[i] } else { 0 }
+    }
+}
+
+impl Way for Back {
+    fn at(b: &[u8], i: usize) -> u8 {
+        if i < b.len() { b[b.len() - 1 - i] } else { 0 }
+    }
+}
+
+// The first place at or after `from` of `p`, not empty, in `b`, both read `D`'s way, and whether
+// there is one: Crochemore and Perrin's two-way string matching (1991), at most 2n compares of
+// bytes and no storage. The needle is cut at a critical place, where every local repetition is as
+// long as the period: its right half is compared first, ahead, and a mismatch there moves past the
+// byte that differed; then its left half, back, and a mismatch there moves by the period.
+fn two_way<D: Way>(b: &[u8], from: usize, p: &[u8]) -> (usize, Bool) {
+    let (n, m) = (b.len(), p.len());
+    let (up, up_period) = max_suffix::<D>(p, false);
+    let (down, down_period) = max_suffix::<D>(p, true);
+    let (cut, period) = if down < up { (up, up_period) } else { (down, down_period) };
+    // Whether `period` is the whole needle's: its left half repeats that far on.
+    let k = 0usize;
+    while k < cut && D::at(p, k) == D::at(p, k +% period) { k += 1 };
+    let whole = cut <= k;
+    // Where it is not, no period is shorter than this.
+    if !whole { period = (if cut < m -% cut { m -% cut } else { cut }) +% 1 };
+    let at = from;
+    // How much of the needle's start the last move by the period left known to match.
+    let known = 0usize;
+    while m <= n && at <= n - m {
+        let i = if cut < known { known } else { cut };
+        while i < m && D::at(p, i) == D::at(b, at +% i) { i += 1 };
+        if i < m {
+            at +%= i -% cut +% 1;
+            known = 0;
+            continue
+        };
+        let j = cut;
+        while known < j && D::at(p, j -% 1) == D::at(b, at +% j -% 1) { j -= 1 };
+        if j <= known { return (at, true) };
+        at +%= period;
+        known = if whole { m -% period } else { 0 }
+    };
+    (n, false)
+}
+
+// Where the greatest suffix of `p` starts, read `D`'s way, by the order of bytes or, `turned`, its
+// reverse, and that suffix's period.
+fn max_suffix<D: Way>(p: &[u8], turned: Bool) -> (usize, usize) {
+    let m = p.len();
+    let (start, period) = (0usize, 1usize);
+    // The suffix from `next` is compared with the one from `start`, `k` bytes of them equal.
+    let (next, k) = (1usize, 0usize);
+    while next +% k < m {
+        let (x, y) = (D::at(p, next +% k), D::at(p, start +% k));
+        if x == y {
+            if k +% 1 == period {
+                next +%= period;
+                k = 0
+            } else {
+                k +%= 1
+            }
+        } else if (x < y) != turned {
+            next +%= k +% 1;
+            k = 0;
+            period = next -% start
+        } else {
+            start = next;
+            next +%= 1;
+            k = 0;
+            period = 1
+        }
+    };
+    (start, period)
+}
+
+// The 32 starts from `i`, each lane 0 where `a` holds `v0`'s byte and `z` `v1`'s.
+fn pair_window(
+    a: &[u8],
+    z: &[u8],
+    i: usize,
+    v0: Simd<u8, 32>,
+    v1: Simd<u8, 32>,
+) -> Simd<u8, 32> with Isa requires i + 32 <= a.len() && i + 32 <= z.len() {
+    (Simd::<u8, 32>::load(a, i) ^ v0) | (Simd::<u8, 32>::load(z, i) ^ v1)
+}
+
+// Whether one of the 128 starts from `i` has both bytes: four windows' minimum, tested once.
+fn pair_round(a: &[u8], z: &[u8], i: usize, v0: Simd<u8, 32>, v1: Simd<u8, 32>) -> Bool with
+    Isa requires i + 128 <= a.len() && i + 128 <= z.len() {
+    let x = min32(pair_window(a, z, i, v0, v1), pair_window(a, z, i + 32, v0, v1));
+    let y = min32(pair_window(a, z, i + 64, v0, v1), pair_window(a, z, i + 96, v0, v1));
+    min32(x, y).simd_eq(Simd::splat(0)).any()
+}
+
+fn min32(x: Simd<u8, 32>, y: Simd<u8, 32>) -> Simd<u8, 32> with Isa {
+    x.simd_lt(y).select(x, y)
+}
+
+// The lanes of `x` that are 0.
+fn zeros(x: Simd<u8, 32>) -> u64 with Isa {
+    x.simd_eq(Simd::<u8, 32>::splat(0)).to_bits()
 }
 
 /// Whether `needle` occurs in `b` (an empty needle always does): [`find`]'s answer, `is_some`.
@@ -129,19 +687,30 @@ pub fn contains(b: &[u8], needle: &[u8]) -> Bool {
     find(b, needle).is_some()
 }
 
+// Below this many bytes `count` makes no `Finder`.
+const SHORT: usize = 128;
+
 /// How many times `needle` occurs in `b` without overlapping, counted from the front, so
 /// `count(b"aaaa", b"aa")` is 2 (Rust's `matches(p).count()`); an empty needle occurs
-/// `b.len() + 1` times, before each byte and at the end. O(n·m) at worst, as [`find`].
+/// `b.len() + 1` times, before each byte and at the end. O(n + m) at worst, as [`find`].
 pub fn count(b: &[u8], needle: &[u8]) -> usize {
-    let n = b.len();
-    let m = needle.len();
-    if m == 0 { return n +% 1 };
+    if needle.len() == 0 { return b.len() +% 1 };
     let c = 0usize;
-    let at = 0usize;
-    while at <= n {
-        let Some(i) = find(&b[at..], needle) else { return c };
+    if b.len() < SHORT {
+        let rest = b;
+        while let Some(i) = find(rest, needle) {
+            c +%= 1;
+            let next = i +% needle.len();
+            if rest.len() < next { break };
+            rest = &rest[next..]
+        };
+        return c
+    };
+    // No loop over `find_iter`, which would load every impl of `Iterator` for a `count`.
+    let (finder, at) = (Finder::new(needle), 0usize);
+    while let Some(i) = finder.find_from(b, at) {
         c +%= 1;
-        at = at +% i +% m;
+        at = i +% needle.len()
     };
     c
 }
@@ -198,6 +767,33 @@ pub const fn is_ascii_alphabetic(c: u8) -> Bool {
 /// Whether `c` is an ASCII letter or digit.
 pub const fn is_ascii_alphanumeric(c: u8) -> Bool {
     is_ascii_alphabetic(c) || is_ascii_digit(c)
+}
+
+/// Whether `c` is `0`–`9`, `a`–`f` or `A`–`F`; its value is [`hex_digit`]'s.
+pub const fn is_ascii_hexdigit(c: u8) -> Bool {
+    is_ascii_digit(c) || c in b'a'..=b'f' || c in b'A'..=b'F'
+}
+
+/// Whether `c` is ASCII punctuation: `!`–`/`, `:`–`@`, `[`–`` ` `` or `{`–`~`.
+pub const fn is_ascii_punctuation(c: u8) -> Bool {
+    is_ascii_graphic(c) && !is_ascii_alphanumeric(c)
+}
+
+/// Whether `c` is a visible ASCII character, `!`–`~`.
+pub const fn is_ascii_graphic(c: u8) -> Bool {
+    c in b'!'..=b'~'
+}
+
+/// Whether `c` is an ASCII control character: below 32, or 127.
+pub const fn is_ascii_control(c: u8) -> Bool {
+    c < 32 || c == 127
+}
+
+/// Whether every byte of `b` is ASCII, below 128: then its bytes are its characters, and it is
+/// UTF-8. O(n), 64 bytes a step.
+pub fn is_ascii(b: &[u8]) -> Bool {
+    for blk in scan::blocks(b, 0, 0) { if blk.non_ascii() != 0 { return false } };
+    true
 }
 
 /// `c` with `A`–`Z` mapped to `a`–`z`; every other byte as it is.
@@ -338,7 +934,7 @@ pub fn rsplit_once(b: &[u8], sep: u8) -> Option<(&[u8], &[u8])> {
 
 /// The bytes before the first occurrence of `sep` and those after it, or `None` when `b` has
 /// none; an empty `sep` splits at 0 (Rust's `str::split_once` with a string pattern). Views of
-/// `b`. O(n·m) at worst, as [`find`].
+/// `b`. O(n + m) at worst, as [`find`].
 pub fn split_once_str(b: &[u8], sep: &[u8]) -> Option<(&[u8], &[u8])> {
     let Some(i) = find(b, sep) else { return None };
     cut(b, i, sep.len())
@@ -359,20 +955,13 @@ fn cut(b: &[u8], i: usize, m: usize) -> Option<(&[u8], &[u8])> {
 
 // An `Iterator` whose item borrows the bytes split, not the cursor, as `std::slice`'s `Chunks`
 // does (R-HandOut clause 7): `next` hands out views of `rest`, which the cursor only copies.
-/// The fields of a byte string, from [`split`], [`splitn`], [`split_str`] or [`splitn_str`]:
-/// an `Iterator` of views of the bytes split, each borrowing those bytes and not the iterator,
-/// so fields are kept side by side (`collect`ed, or two `next()`s held at once) and every
-/// `std::iter` adapter (`enumerate`, `zip`, `map`, …) applies.
+/// The fields of a byte string between bytes, from [`split`] or [`splitn`]: an `Iterator` of views
+/// of the bytes split, each borrowing those bytes and not the iterator, so fields are kept side by
+/// side (`collect`ed, or two `next()`s held at once) and every `std::iter` adapter (`enumerate`,
+/// `zip`, `map`, …) applies.
 pub struct Split: copy forget {
     rest: &[u8],
-    // The separator: the bytes `seq` when `multi`, else the byte `one`.
-    one: u8,
-    seq: &[u8],
-    multi: Bool,
-    // An empty `seq` has not matched at the start yet.
-    fresh: Bool,
-    // An empty `seq` matches between characters of UTF-8 text, not between bytes.
-    text: Bool,
+    sep: u8,
     // Fields left to answer, the last all of what remains; `usize::MAX` for no limit.
     left: usize,
 }
@@ -387,29 +976,7 @@ pub fn split(b: &[u8], sep: u8) -> Split {
 /// At most `n` fields of `b` between occurrences of `sep`, the last one all of what follows
 /// the `n - 1`th `sep` (Rust's `splitn`); none when `n` is 0.
 pub fn splitn(b: &[u8], n: usize, sep: u8) -> Split {
-    Split { rest: b, one: sep, seq: b"", multi: false, fresh: false, text: false, left: n }
-}
-
-/// The fields of `b` between non-overlapping occurrences of `sep`, found from the front, empty
-/// ones included (Rust's `str::split` with a string pattern; bstr's `split_str`). An empty
-/// `sep` matches at the start, between each two bytes and at the end, as Rust's does between
-/// characters: `split_str(b"ab", b"")` is `""`, `"a"`, `"b"`, `""`. O(n·m) at worst, as
-/// [`find`].
-pub fn split_str(b: &[u8], sep: &[u8]) -> Split {
-    splitn_str(b, usize::MAX, sep)
-}
-
-/// At most `n` fields of `b` between occurrences of `sep`, as [`split_str`]; the last one all
-/// of what remains (Rust's `splitn` with a string pattern).
-pub fn splitn_str(b: &[u8], n: usize, sep: &[u8]) -> Split {
-    Split { rest: b, one: 0, seq: sep, multi: true, fresh: true, text: false, left: n }
-}
-
-/// As [`splitn_str`] over bytes that are UTF-8 text: an empty `sep` matches between characters
-/// rather than bytes, so each field is text (what `Str::split` and `String::split` answer).
-/// On bytes that are not UTF-8 it still answers views of them, none longer than four bytes.
-pub fn splitn_utf8(b: &[u8], n: usize, sep: &[u8]) -> Split {
-    Split { rest: b, one: 0, seq: sep, multi: true, fresh: true, text: true, left: n }
+    Split { rest: b, sep, left: n }
 }
 
 impl Iterator for Split {
@@ -421,34 +988,132 @@ impl Iterator for Split {
         if left == 0 { return None };
         if left != usize::MAX { self.left = left -% 1 };
         let b = self.rest;
-        let n = b.len();
         if left == 1 { return Some(b) };
-        // Whether a separator follows, where the field ends and the rest begins.
-        let (found, end, next) = if !self.multi {
-            let i = scan::find(b, 0, self.one);
-            (i < n, i, i +% 1)
-        } else if self.seq.len() == 0 {
-            if self.fresh {
-                self.fresh = false;
-                (true, 0usize, 0usize)
-            } else {
-                let w = if self.text && 0 < n { utf8::seq_len(b[0]) } else { 1usize };
-                let w = if w == 0 || n < w { 1usize } else { w };
-                (0 < n, w, w)
-            }
-        } else {
-            match find(b, self.seq) {
-                Some(i) => (true, i, i +% self.seq.len()),
-                None => (false, n, n),
-            }
-        };
-        if found && end <= next <= n {
-            self.rest = &b[next..];
-            Some(&b[..end])
+        let i = scan::find(b, 0, self.sep);
+        if i < b.len() {
+            self.rest = &b[i + 1..];
+            Some(&b[..i])
         } else {
             self.left = 0;
             Some(b)
         }
+    }
+}
+
+/// The fields of a byte string between byte strings, from [`split_str`], [`splitn_str`] or
+/// [`splitn_utf8`]: views, as [`Split`]'s are. A type of its own, since the code of a search for a
+/// string kept a program that splits at a byte from having [`Split`] inlined.
+pub struct SplitStr: copy forget {
+    // The whole text and where what remains of it begins: a window of 16 bytes over a short rest
+    // starts before it, where a view of the rest alone would have to be copied out.
+    b: &[u8],
+    at: usize,
+    sep: &[u8],
+    // An empty separator has not matched at the start yet.
+    fresh: Bool,
+    // An empty separator matches between characters of UTF-8 text, not between bytes.
+    text: Bool,
+    // As `Split`'s.
+    left: usize,
+}
+
+/// The fields of `b` between non-overlapping occurrences of `sep`, found from the front, empty
+/// ones included (Rust's `str::split` with a string pattern; bstr's `split_str`). An empty
+/// `sep` matches at the start, between each two bytes and at the end, as Rust's does between
+/// characters: `split_str(b"ab", b"")` is `""`, `"a"`, `"b"`, `""`. O(n + m) at worst, as
+/// [`find`].
+pub fn split_str(b: &[u8], sep: &[u8]) -> SplitStr {
+    splitn_str(b, usize::MAX, sep)
+}
+
+/// At most `n` fields of `b` between occurrences of `sep`, as [`split_str`]; the last one all
+/// of what remains (Rust's `splitn` with a string pattern).
+pub fn splitn_str(b: &[u8], n: usize, sep: &[u8]) -> SplitStr {
+    SplitStr { b, at: 0, sep, fresh: true, text: false, left: n }
+}
+
+/// As [`splitn_str`] over bytes that are UTF-8 text: an empty `sep` matches between characters
+/// rather than bytes, so each field is text (what `Str::split` and `String::split` answer).
+/// On bytes that are not UTF-8 it still answers views of them, none longer than four bytes.
+pub fn splitn_utf8(b: &[u8], n: usize, sep: &[u8]) -> SplitStr {
+    SplitStr { b, at: 0, sep, fresh: true, text: true, left: n }
+}
+
+impl Iterator for SplitStr {
+    type Item = &[u8];
+
+    /// The next field, or `None` after the last.
+    fn next(&mut self) -> Option<&[u8]> {
+        let left = self.left;
+        if left == 0 { return None };
+        if left != usize::MAX { self.left = left -% 1 };
+        let (b, at) = (self.b, self.at);
+        let n = b.len();
+        // Where the field ends and the rest begins, past `n` where no separator follows.
+        let (end, next) = if left == 1 {
+            (n, usize::MAX)
+        } else {
+            match self.sep {
+                [] => if self.fresh {
+                    self.fresh = false;
+                    (at, at)
+                } else if at < n {
+                    let w = if self.text { utf8::seq_len(b[at]) } else { 1usize };
+                    let w = if w == 0 || n -% at < w { 1usize } else { w };
+                    (at +% w, at +% w)
+                } else {
+                    (n, usize::MAX)
+                },
+                [c] => {
+                    let i = scan::find(b, at, *c);
+                    (i, i +% 1)
+                },
+                sep => {
+                    let i = Finder::soon(b, at, sep);
+                    (i, i +% sep.len())
+                },
+            }
+        };
+        if at <= end <= next <= n {
+            self.at = next;
+            Some(&b[at..end])
+        } else {
+            self.left = 0;
+            if at <= n { Some(&b[at..]) } else { None }
+        }
+    }
+}
+
+/// The runs of a byte string that each end in a separator, from [`split_inclusive`].
+pub struct SplitInclusive: copy forget {
+    b: &[u8],
+    // Where the next run starts.
+    at: usize,
+    // The separators of `b` not yet ending a run.
+    ends: scan::FindAll,
+}
+
+/// The runs of `b` up to and with each `sep`, then what follows the last `sep` unless that is
+/// empty (Rust's `split_inclusive` with a byte): put together again they are `b`, so a run's
+/// offset is the lengths before it. With `b'\n'` they are the lines with what ends them, where
+/// [`lines`] drops it. An empty `b` has none.
+pub fn split_inclusive(b: &[u8], sep: u8) -> SplitInclusive {
+    SplitInclusive { b, at: 0, ends: scan::find_all(b, 0, sep) }
+}
+
+impl Iterator for SplitInclusive {
+    type Item = &[u8];
+
+    /// The next run, or `None` after the last.
+    fn next(&mut self) -> Option<&[u8]> {
+        let b = self.b;
+        let at = self.at;
+        if b.len() <= at { return None };
+        self.at = match self.ends.next() {
+            Some(e) => e +% 1,
+            None => b.len(),
+        };
+        range(b, at, self.at)
     }
 }
 
@@ -775,7 +1440,7 @@ pub fn repeat<r>(b: &[u8], n: usize) -> Option<Buf<u8> in r> with Alloc in r {
 /// Appends to `out` the bytes of `b` with each non-overlapping occurrence of `from`, found
 /// from the front, replaced by `to` (Rust's `replace`, into a buffer the caller owns, so many
 /// replacements share one). An empty `from` matches before each byte and at the end, as
-/// [`split_str`]'s does. O(n·m) at worst, as [`find`].
+/// [`split_str`]'s does. O(n + m) at worst, as [`find`].
 pub fn replace_into<r>(out: &mut Buf<u8> in r, b: &[u8], from: &[u8], to: &[u8]) with Alloc in r {
     out.reserve(b.len());
     let first = true;
@@ -995,8 +1660,9 @@ fn scan(b: &[u8], start: usize) -> Option<Number> {
         while i < n {
             let d = b[i] -% b'0';
             if 9 < d { break };
-            // Saturates well before overflow: any exponent this large is 0 or infinite.
-            if e < 65536 { e = e *% 10 +% i64::from(d) };
+            // As many digits as the text has may balance the exponent, so it stops only where the
+            // next digit might not fit: no text is so long that it matters.
+            if e < 576460752303423488 { e = e *% 10 +% i64::from(d) };
             i += 1
         };
         if neg { e = 0 -% e };
@@ -1463,7 +2129,7 @@ fn decimal_of(b: &[u8], start: usize) -> Decimal {
         };
         let e = 0i64;
         while i < n && b[i] -% b'0' <= 9u8 {
-            if e < 65536 { e = e *% 10 +% i64::from(b[i] -% b'0') };
+            if e < 576460752303423488 { e = e *% 10 +% i64::from(b[i] -% b'0') };
             i += 1
         };
         d.dp +%= (if neg { 0 -% e } else { e })
