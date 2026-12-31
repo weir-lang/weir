@@ -4671,12 +4671,22 @@ impl DeriveDecodeFields<T: reflect struct(Decode) + Fields> Decode for T {
         let outer = Decoder.read_struct(type_name::<T>());
         let t = T { [f]: {
             let d = T::field(f.name);
-            // A field the input lacks parks the reader as missing; `reset` undoes that.
-            let m = Decoder.mark();
-            if !d.skip && (Decoder.read_field(d.name) || !d.default) {
+            let read = if d.skip {
+                false
+            } else if d.default {
+                // A field the input lacks parks the reader as missing; `reset` undoes that.
+                let m = Decoder.mark();
+                let has = Decoder.read_field(d.name);
+                if !has { Decoder.reset(m) };
+                has
+            } else {
+                // One the input lacks is the type's to read: `None`, or an error.
+                let _ = Decoder.read_field(d.name);
+                true
+            };
+            if read {
                 f::decode()
             } else {
-                if !d.skip { Decoder.reset(m) };
                 match with ZeroReader::<f> { Some(f::decode()) } {
                     Some(x) => x,
                     None => Decoder.invalid(type_name::<f>()),
