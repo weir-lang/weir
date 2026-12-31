@@ -2,8 +2,8 @@
 //! leads to is written under its lock, so two codes that reach it through that mutex alone do not
 //! race there. Every compare of what runs beside other code asks `Checker::races`.
 
-use super::*;
 use super::loanstate::Loan;
+use super::*;
 
 /// How a walk came to a node. Where nothing says, `Open`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

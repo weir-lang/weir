@@ -1029,9 +1029,13 @@ fn locks_all(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     any
 }
 
-// Whether local `l` lends nothing but under a lock: a borrow of what `locks_all`.
+// Whether local `l` lends nothing but under a lock.
 pub fn lends_locked(cx: &mut Cx, l: LocalId) -> Bool with Alloc, Panic {
-    let t = cx.local_of(l).ty;
+    is_locked(cx, cx.local_of(l).ty)
+}
+
+// Whether a value of type `t` lends nothing but under a lock: a borrow of what `locks_all`.
+fn is_locked(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
     while let Ty::Borrow(Mutability::Shared, u) = cx.ty(t) { t = u };
     locks_all(cx, t)
 }
@@ -3251,12 +3255,14 @@ impl Walk {
             // Behind the parameter is all that the storage it was lent leads to.
             let to = self.s.of(Node::Val(v));
             to.retain(|o| o.own && o.ended.is_none());
+            // A task has none of the locks its caller holds, but takes each that is all it was lent.
+            let of = if is_locked(cx, cx.here.trace.val(v).0) { lender(cx, v) } else { None };
             let n = 0usize;
             while n < to.len() {
                 let o = to[n];
                 n += 1;
-                let of = access(o.node, o.first, false, Doing::None);
-                out.push(Access { via, frozen: !o.exclusive, ..of });
+                let a = access(o.node, o.first, false, Doing::None);
+                out.push(Access { via, of, frozen: !o.exclusive, ..a });
                 for &b in &self.s.of(o.node) {
                     if !b.own || b.ended.is_some() || b.node is Node::Region(_) { continue };
                     if !to.iter().any(|x| x.node == b.node && x.first == b.first) { to.push(b) }

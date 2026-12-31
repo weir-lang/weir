@@ -1,0 +1,95 @@
+// surface-only A-spawn-a-mutex-of-an-exclusive-borrow-shared-surface ✅ R-Spawn: tasks, and the code that starts them, write under one lock what the `&mut` in the mutex points to: in a loop, by a callee, in a field, in a struct payload, and reborrowed (value ())
+// What a payload's `&mut`s lead to is no plain write to code that reaches it through that mutex alone (R-Spawn clause 21, decision 17175).
+//~ OUTCOME value ()
+use std::task::{Pool, Scope, Tasks};
+struct P { v: Int }
+struct Own { m: Mutex<&mut P>, k: Int }
+struct W { t: &mut P, n: Int }
+fn bump(m: &Mutex<&mut P>) with Lock {
+    m.with_lock(|y| {
+        y.v = 5
+    })
+}
+fn tasks() with Lock, Tasks {
+    let s = P { v: 0 };
+    let m = mutex(&mut s);
+    with Scope(open()) {
+        for _i in 0..2 {
+            fork(|| {
+                m.with_lock(|y| {
+                    y.v = 5
+                })
+            });
+        };
+        bump(&m)
+    }
+}
+fn calls() with Lock, Tasks {
+    let s = P { v: 0 };
+    let m = mutex(&mut s);
+    with Scope(open()) {
+        fork(|| {
+            bump(&m)
+        });
+        fork(|| {
+            bump(&m)
+        });
+    }
+}
+fn field() with Lock, Tasks {
+    let s = P { v: 0 };
+    let o = Own { m: mutex(&mut s), k: 1 };
+    with Scope(open()) {
+        fork(|| {
+            o.m.with_lock(|y| {
+                y.v = 5
+            })
+        });
+        o.m.with_lock(|y| {
+            y.v = 5
+        });
+        let _k = o.k;
+    }
+}
+fn payload() with Lock, Tasks {
+    let s = P { v: 0 };
+    let m = mutex(W { t: &mut s, n: 0 });
+    with Scope(open()) {
+        fork(|| {
+            m.with_lock(|y| {
+                y.t.v = 5
+            })
+        });
+        m.with_lock(|y| {
+            y.n = y.t.v
+        })
+    }
+}
+fn reborrowed() with Lock, Tasks {
+    let s = P { v: 0 };
+    let r = &mut s;
+    let m = mutex(&mut *r);
+    with Scope(open()) {
+        fork(|| {
+            m.with_lock(|y| {
+                y.v = 5
+            })
+        });
+        m.with_lock(|y| {
+            y.v = 5
+        })
+    };
+    r.v = 6;
+    let _z = s.v;
+}
+fn main() with Alloc, Lock, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        spawn(|| {
+            tasks();
+            calls();
+            field();
+            payload();
+            reborrowed()
+        })
+    }
+}

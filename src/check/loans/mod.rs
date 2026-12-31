@@ -2173,12 +2173,7 @@ impl Checker<'_> {
             {
                 reach.remove(s);
             }
-            if self.races(
-                ctx,
-                flow,
-                (targets, by),
-                (&reach, Some(flow.origins(c))),
-            ) {
+            if self.races(ctx, flow, (targets, by), (&reach, Some(flow.origins(c)))) {
                 self.err_noted(Rule::Spawn, span, msg(), LocalInfo::held_note(l));
             }
         }
