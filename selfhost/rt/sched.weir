@@ -21,7 +21,7 @@ use rt::host::{Host, PARK_TIMEOUT, POLL, READ_AT, RECV, RECV_FROM, SEND, SEND_TO
 use rt::label::{is_killed, label_in, label_of, label_out};
 use rt::park::{cancel_named, group_of, plain, was_cancelled};
 use rt::shard::{AWAKE, Duty, OPEN, any, choose_self, look, free_slot, my_shard, naps, next, notify, notify_quiet, quiet};
-use rt::shard::{ready_on, shards, take_held, tell_progress};
+use rt::shard::{ready, ready_on, shards, take_held, tell_progress};
 use rt::slots::{Answer, CHUNKS, Completion, DONE, EMPTY, Frame, GROUP, INFLIGHT, JOINED, JOINING, MAPPED};
 use rt::slots::{Mapped, NEXT, NOTIFIED, Pending, REAP, Serial, Shard, Slot, Store, TABLE, TURN, Table};
 use rt::slots::{Ticket, alloc, chunk_bytes, free, members, mine, named, pend_at, shared, slot, table};
@@ -535,9 +535,10 @@ export "C" fn weir_rt_slot_take(t: usize) -> usize with Alloc, Futex, Heap {
     };
     let s = at.get();
     let c = s.done;
-    // A sleep's end is worth nothing that a cancel would lose, so one asked for by now undoes it:
-    // its own, its group's, the table's, and its label's.
-    let sleep = s.once != 0 && s.pend.op == TIMEOUT && c.cancelled == 0;
+    // The end of a sleep, or of a timed park that nobody woke, is worth nothing that a cancel would
+    // lose, so one asked for by now undoes it: its own, its group's, the table's, and its label's.
+    let idle = s.pend.op == TIMEOUT || s.pend.op == PARK_TIMEOUT && c.val == 0;
+    let sleep = s.once != 0 && idle && c.cancelled == 0;
     if sleep && is_undone(t, s) {
         c = Completion::cancel();
         sleep = false
@@ -665,6 +666,9 @@ export "C" fn weir_rt_slot_submit(
     let tag = s.seen();
     let from = tag.state();
     if tag.gen() != w.gen || from != EMPTY && from != NOTIFIED { halt(STALE_SUBMIT) };
+    if is_real() && loopback == 0 && once != 0 && is_timer(op) && was_cancelled(t, word) {
+        if is_undone_now(t, w, s, k, &p) { return }
+    };
     s.cont = k;
     s.pend = p;
     s.once = once;
@@ -712,6 +716,28 @@ export "C" fn weir_rt_slot_submit(
         unlock_worker(seat)
     };
     if was_cancelled(t, word) { cancel_named(t, w) }
+}
+
+// A sleep or timed park submitted by a task whose group was cancelled before it: ended here as the cancel
+// would end it in flight, with no device, so that a thread that only ends a wait sits at none. `false`,
+// and nothing done, for a timed park whose key was woken, which answers `true`.
+fn is_undone_now(t: At<Table>, w: Ticket, s: &mut Slot, k: At<Frame>, p: &Pending) -> Bool with
+    Working,
+{
+    let parks = p.op == PARK_TIMEOUT;
+    if parks && s.seen().state() == NOTIFIED { return false };
+    s.cont = k;
+    s.pend = *p;
+    s.once = 1;
+    s.woken = 0;
+    s.loopback.store(0, Release);
+    s.next = 0;
+    s.key = -1;
+    s.worker.store(-1, Release);
+    s.done = Completion::cancel();
+    if !s.moves(w.gen, EMPTY, DONE) && (parks || !s.moves(w.gen, NOTIFIED, DONE)) { return false };
+    ready(t, k, (w.slot +% 1).wrap());
+    true
 }
 
 // Puts slot `s` in flight, with what was written of it. A notice meanwhile is lost, but to a timed

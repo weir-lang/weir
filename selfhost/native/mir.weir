@@ -741,6 +741,9 @@ pub enum Inst: forget copy {
     Left(Slot),
     // What suspends from here to the matching end cannot be cancelled.
     Shield(Bool),
+    // From here to the next, what suspends cannot be cancelled while the byte `COVERED` past the slot
+    // at this address, if it is not null, is set.
+    Covers(Val),
     // Puts in the frame at an address a call of a function with these arguments, its first
     // `Open` a continuation whose header is the frame's start; a step of one that has none.
     Seat(Val, FunId, Run),
@@ -1027,6 +1030,10 @@ pub const ANSWER: u64 = 24;
 pub const CHUNK: u64 = 2048;
 pub const CHUNK_ALIGN: u64 = 16;
 
+// Where in what a `drive` hands a clause for the continuation it ends by driving (`suspend::Driver.next`)
+// is whether a `shield` covers what that clause has yet to drive on.
+pub const COVERED: u64 = 9;
+
 // How a continuation goes on.
 pub const RESUME: u64 = 0;
 pub const CANCEL: u64 = 1;
@@ -1137,6 +1144,7 @@ pub effect Code {
     fn open(k: Slot, to: Delim);
     fn close();
     fn shielding(on: Bool);
+    fn covers(at: Val);
     // Has the next call's frame be a chunk of this backing.
     fn chunk(backing: Val, given: Val);
     fn switch(r: Rep, on: Val, cases: &[Case], otherwise: Label);
@@ -1540,6 +1548,10 @@ pub handler Build(mut m: &mut Mir) for Code with Alloc, Panic {
         self.m.suspends = true;
         self.m.write(Inst::Shield(on))
     }
+    fn covers(at) {
+        self.m.suspends = true;
+        self.m.write(Inst::Covers(at))
+    }
     fn seat(frame, f, args) {
         if self.m.live {
             let run = Run { at: self.m.args.len(), len: args.len() };
@@ -1847,6 +1859,7 @@ pub fn each_use<F: Fn(Val, Rep)>(m: &Mir, of: Fun, i: Inst, f: F) with F::E, Pan
         Suspend(p, _, _) | Past(p, _, _) => f(p, Rep::Ptr),
         Open(_, _) | Close | Cancelled(_) | Inst::Moved(_) => (),
         Left(_) | Shield(_) | Inst::Frame(_, _, _) => (),
+        Covers(p) => f(p, Rep::Ptr),
         Fresh(_) | Over(_, _, _) => (),
         Lent(p, _) => f(p, Rep::Ptr),
         Seat(p, g, args) => {
@@ -1904,7 +1917,7 @@ pub fn written(i: &Inst) -> (Option<Reg>, Option<Reg>) {
         },
         StoreAtomic(_, _, _, _) | Inst::Fence(_, _) | Prefetch(_, _) => (None, None),
         Open(_, _) | Close | Suspend(_, _, _) | Left(_) | Shield(_) => (None, None),
-        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) => (None, None),
+        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) | Covers(_) => (None, None),
         Fresh(_) | Lent(_, _) | Over(_, _, _) => (None, None),
         Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) => (None, None),
         Return(_, _) | Unreachable => (None, None),
@@ -1959,6 +1972,7 @@ pub fn mapped<F: Fn(Val) -> Val>(i: Inst, f: F) -> Inst with F::E, Panic {
         | Suspend(_, _, _)
         | Cancelled(_)
         | Left(_) => { Panic.panic("a form `native::step` writes away") },
+        Covers(_) => Panic.panic("a form `native::step` writes away"),
         Shield(_) | StepFun(_, _, _, _) | Inst::Frame(_, _, _) | Chunk(_, _) | Past(_, _, _) => {
             Panic.panic("a form `native::step` writes away")
         },
@@ -2018,7 +2032,7 @@ pub fn each_def<F: Fn(Reg, Rep)>(m: &Mir, i: Inst, f: F) with F::E, Panic {
             f(a, I64)
         },
         Open(_, _) | Close | Suspend(_, _, _) | Left(_) | Shield(_) => (),
-        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) => (),
+        Seat(_, _, _) | Chunk(_, _) | Past(_, _, _) | Covers(_) => (),
         Fresh(_) | Lent(_, _) | Over(_, _, _) => (),
         Inst::Label(_) | Store(_, _, _, _) | Copy(_, _, _) | Move(_, _, _) | Fill(_, _, _) => (),
         Jump(_) | Branch(_, _, _) | Unwinds(_, _, _) | Switch(_, _, _, _) | Return(_, _) => (),

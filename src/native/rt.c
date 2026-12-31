@@ -5023,9 +5023,11 @@ WeirFrame *weir_rt_slot_take(WeirSlots *t) {
             rt_halt("`slot_take` of a continuation whose completion entry is gone");
         }
         WeirCompletion c = s->done;
-        // A sleep's completion carries nothing a cancel would lose, so a request made by now takes
-        // it back: its own, its task's group's, the table's or its label's.
-        int sleep = s->once && s->pend.op == WEIR_DEV_TIMEOUT && !c.cancelled;
+        // The completion of a sleep, or of a timed park nobody woke, carries nothing a cancel would
+        // lose, so a request made by now takes it back: its own, its task's group's, the table's or
+        // its label's.
+        int sleep = s->once && !c.cancelled &&
+                    (s->pend.op == WEIR_DEV_TIMEOUT || (s->pend.op == WEIR_DEV_PARK_TIMEOUT && !c.val));
         int64_t gw = sleep ? __atomic_load_n(&s->group, __ATOMIC_RELAXED) & ~GROUP_SHIELDED : 0;
         if (sleep && (__atomic_load_n(&s->cancel, __ATOMIC_ACQUIRE) || __atomic_load_n(&rt->cancel_all, __ATOMIC_ACQUIRE) ||
                       (gw && __atomic_load_n(&slot_at(rt, gw - 1)->cancel, __ATOMIC_ACQUIRE)))) {
@@ -7836,6 +7838,27 @@ static void listed_wake(void) {
     if (__atomic_load_n(&reap_waiters, __ATOMIC_SEQ_CST) > 0) rt_wake();
 }
 
+// A sleep or timed park submitted by a task whose group was cancelled before it: ended here as the
+// cancel would end it in flight, with no device, so that a thread that only ends a wait makes none.
+// 0, and nothing done, for a timed park whose key was woken, which answers `true`.
+static int timer_undone(WeirSlotsRt *rt, WeirSlot *s, int64_t i, int64_t gen, WeirFrame *k,
+                        const WeirPending *p) {
+    int parks = p->op == WEIR_DEV_PARK_TIMEOUT;
+    if (parks && tag_state(slot_tag(s)) == SLOT_NOTIFIED) return 0;
+    s->cont = k;
+    s->pend = *p;
+    s->once = 1;
+    s->woken = 0;
+    __atomic_store_n(&s->loopback, 0, __ATOMIC_RELEASE);
+    s->next_free = 0;
+    s->dev_key = -1;
+    __atomic_store_n(&s->dev_worker, -1, __ATOMIC_RELEASE);
+    s->done = (WeirCompletion){0, 0, 1};
+    if (!slot_cas(s, gen, SLOT_EMPTY, SLOT_DONE) && (parks || !slot_cas(s, gen, SLOT_NOTIFIED, SLOT_DONE))) return 0;
+    ready_push(rt, k, (int32_t)(i + 1));
+    return 1;
+}
+
 // On the real backend a thread with a worker submits without the runtime lock: the device tables
 // are its own (cancels from other threads queue on its list, under its lock), and its completion
 // is applied by its own pump. The simulator, a `Loopback` submit on any backend, and an op that
@@ -7857,6 +7880,10 @@ void weir_rt_slot_submit(WeirSlots *t, const WeirWaker *w, WeirFrame *k, int64_t
     // parked or used slot is a stale waker.
     if (tag_gen(tag) != w->gen || (from != SLOT_EMPTY && from != SLOT_NOTIFIED)) {
         rt_halt("submit with a stale waker");
+    }
+    if (dev_real && !loopback && once && dev_timer(op) && group_cancel_seen(rt, gw) &&
+        timer_undone(rt, s, i, w->gen, k, &p)) {
+        return;
     }
     s->cont = k;
     s->pend = p;
@@ -8108,9 +8135,9 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     }
     // A wake that answered `true` is never undone by a cancel (R-Device clause 6).
     if (s->once && s->cancel && !s->woken &&
-        (s->pend.op == WEIR_DEV_TIMEOUT || !weir_rt_sim_enabled(&s->pend) ||
+        (dev_timer(s->pend.op) || !weir_rt_sim_enabled(&s->pend) ||
          (!__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && coin_answer()))) {
-        // A cancelled op, or any cancelled sleep, is not run; its continuation is cancelled. A close
+        // A cancelled op, any sleep or timed park nobody woke included, is not run; its continuation is cancelled. A close
         // still closes its descriptor (the interpreter's `device_io` on cancel).
         if (s->pend.op == WEIR_DEV_CLOSE) weir_rt_sim_close(s->pend.x);
         s->done = (WeirCompletion){0, 0, 1};

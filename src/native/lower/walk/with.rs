@@ -284,6 +284,7 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
             site: suspends.then(|| body_fn_sym.clone()),
             shielded,
             in_shield: false,
+            covered: false,
             isa,
         });
         let user_cid = CapId::User(inst.clone());

@@ -661,6 +661,11 @@ impl<'c, 'a, 'p> FnBuilder<'c, 'a, 'p> {
                         span,
                     )?
                 } else {
+                    // Run here, inside the `shield` this is in: what it suspends on is too.
+                    let inst = match cb.shielded {
+                        true => &self.cx.covered(inst),
+                        false => inst,
+                    };
                     self.invoke_user_clause(
                         hdecl, inst, cl, op_decl, &op_ret, cb.ptr, arg_ops, span, &closures,
                     )?
