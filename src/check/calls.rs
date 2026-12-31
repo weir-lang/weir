@@ -2818,14 +2818,15 @@ impl<'p> Checker<'p> {
                     }
                     (_, t) => held_tys.push(t.clone()),
                 }
-                // Storage with no type of its own (handler or capability state) is typed by the
+                // Storage with no type of its own (handler or capability state, `*self`) is typed by the
                 // argument's positions as the call instantiates them: an op, or a trait method
                 // of a type parameter's bound, may have handed out its mutex (decision 14888).
                 // A type parameter's value keeps its opaque type: no position inside it.
-                let untyped = matches!(
-                    ctx.locals[h].kind,
-                    LocalKind::State | LocalKind::SelfState | LocalKind::Frame
-                );
+                let untyped = ctx.self_deps == Some(h)
+                    || matches!(
+                        ctx.locals[h].kind,
+                        LocalKind::State | LocalKind::SelfState | LocalKind::Frame
+                    );
                 let positions: Vec<Ty> = match untyped {
                     true => (self.holder_positions(t).list.iter())
                         .filter(|p| p.kind == PosKind::Lock)
