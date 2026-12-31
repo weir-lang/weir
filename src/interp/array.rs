@@ -192,7 +192,6 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                         let (p, zone) = self.resolve_in(p, self.through(Zone::OPEN, acc))?;
                         let write = op == ArrayOp::Mut;
                         let acc = self.access_in(&p, write, zone);
-                        self.note_lent(o, write);
                         Ok(Mode::Ret(Value::Ref(Rc::new(p), acc)))
                     }
                 }
@@ -223,18 +222,8 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
                 place.via = via;
                 let write = op == ArrayOp::ViewMut;
                 let acc = self.access_in(&place, write, zone);
-                self.note_lent(o, write);
                 Ok(Mode::Ret(Value::Ref(Rc::new(place), acc)))
             }
-        }
-    }
-
-    /// A borrow below array `o` whole was made, `write` or shared: a shared one may later be
-    /// checked against single element writes, so from here on they are recorded one by one
-    /// (`Obj::lent`, `stamp_write`).
-    pub(super) fn note_lent(&mut self, o: Id, write: bool) {
-        if !write && self.objs[o].lent.is_none() {
-            self.objs[o].lent = Some(self.objs[o].inner);
         }
     }
 

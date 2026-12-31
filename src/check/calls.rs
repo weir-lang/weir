@@ -1533,6 +1533,18 @@ impl<'p> Checker<'p> {
                 let written = written.filter(|_| info.closure.is_none());
                 let shapes = (!kept).then_some((&writers[..], written));
                 self.run_writes(ctx, flow, r, shapes, a.span);
+            } else if holds && !matches!(info.ty, Ty::Fn(..) | Ty::Borrow(Mutability::Shared, ..)) {
+                // One made here writes as a local holding it would; a mutex it lends is told of
+                // by its footprint (`lock_ends_loans`).
+                let ws = (Grain::Atoms, Writes::All);
+                let to = self.value_writes(ctx, flow, (&None, &info.ty, &info.origins), ws);
+                let msg = || {
+                    let i = crate::syntax::call_arg(span, i + 1);
+                    format!(
+                        "this writes, through the `&mut`s {i} holds, what a cross-thread child captures"
+                    )
+                };
+                self.write_beside(ctx, flow, &to, a.span, msg);
             }
             out.writers.push(writer);
             let at_literal = literal_value(a).then(|| {
@@ -2749,15 +2761,25 @@ impl<'p> Checker<'p> {
                 &mut past_handles,
             );
             for h in self.lock_holders(ctx, flow, o) {
-                let held_ty = match (ctx.locals[h].kind, ctx.locals[h].ty()) {
-                    (LocalKind::Referent, Ty::Borrow(_, t, _)) => (**t).clone(),
-                    (_, t) => t.clone(),
-                };
+                // A by-value parameter's referent stands for what each borrow in it points to.
+                let mut held_tys = Vec::new();
+                match (ctx.locals[h].kind, ctx.locals[h].ty()) {
+                    (LocalKind::Referent, Ty::Borrow(_, t, _)) => held_tys.push((**t).clone()),
+                    (LocalKind::Referent, t) => {
+                        self.borrow_positions(t, &mut held_tys);
+                        for b in &mut held_tys {
+                            if let Ty::Borrow(_, t, _) = b {
+                                *b = (**t).clone();
+                            }
+                        }
+                        held_tys.push(t.clone());
+                    }
+                    (_, t) => held_tys.push(t.clone()),
+                }
                 // Storage with no type of its own (handler or capability state) is typed by the
                 // argument's positions as the call instantiates them: an op, or a trait method
                 // of a type parameter's bound, may have handed out its mutex (decision 14888).
                 // A type parameter's value keeps its opaque type: no position inside it.
-                let own = self.holder_positions(&held_ty);
                 let untyped = matches!(
                     ctx.locals[h].kind,
                     LocalKind::State | LocalKind::SelfState | LocalKind::Frame
@@ -2767,18 +2789,21 @@ impl<'p> Checker<'p> {
                         .filter(|p| p.kind == PosKind::Lock)
                         .map(|p| p.ty.clone())
                         .collect(),
-                    false => own.locks_in_place().cloned().collect(),
+                    false => (held_tys.iter())
+                        .flat_map(|t| {
+                            let own = self.holder_positions(t);
+                            own.locks_in_place().cloned().collect::<Vec<_>>()
+                        })
+                        .collect(),
                 };
                 // A type parameter's value held in place lends, to a trait op of a supplied
                 // capability without declared origins that its borrow-carrying parameters
                 // hand it to, what that op's result shows (R-HandOut clause 7): a callee
                 // handed the capability may lock there.
-                let elided: Vec<Ty> = match own.opaque {
-                    true => (caps.iter())
-                        .flat_map(|c| self.elided_locks(c, &held_ty))
-                        .collect(),
-                    false => Vec::new(),
-                };
+                let elided: Vec<Ty> = (held_tys.iter())
+                    .filter(|t| self.holder_positions(t).opaque)
+                    .flat_map(|t| caps.iter().flat_map(|c| self.elided_locks(c, t)))
+                    .collect();
                 let payloads: Vec<&Ty> = (positions.iter().chain(&elided))
                     .filter(|p| self.carries_borrow(p))
                     .collect();
@@ -2792,8 +2817,6 @@ impl<'p> Checker<'p> {
                         self.payload_store(ctx, flow, (p, &BTreeSet::from([h])), span);
                     }
                 }
-                // What the payload already reaches it gains nothing from (decision 724).
-                let has = flow.reach(&BTreeSet::from([h]));
                 let leads = |x: usize| flow.reach(&BTreeSet::from([x])).contains(&h);
                 let on_way = |x: usize| {
                     only_here(x)
@@ -2806,7 +2829,7 @@ impl<'p> Checker<'p> {
                 let typed =
                     |x: usize| !elided.is_empty() || self.may_hold(ctx, flow, ctx.stood_ty(h), x);
                 let held: BTreeSet<usize> = (all.iter().copied())
-                    .filter(|&x| !has.contains(&x) && !on_way(x) && typed(x))
+                    .filter(|&x| !on_way(x) && typed(x))
                     .filter(|&x| within[i] || !only_here(x))
                     .collect();
                 let kept: BTreeSet<usize> = (payloads.iter())
@@ -2817,7 +2840,10 @@ impl<'p> Checker<'p> {
                 // of it (`Flow::elided_gains`, decision 15525). What an argument holding a
                 // borrow only inside values of that parameter hands (`mk(&y)` as a `T`),
                 // `owned` closes, whatever else the payload holds.
-                let param = self.borrow_only_in_param(&held_ty).map(|(q, _)| q);
+                let param = match &held_tys[..] {
+                    [t] => self.borrow_only_in_param(t).map(|(q, _)| q),
+                    _ => None,
+                };
                 let open = |t: &Ty| self.borrow_only_in_param(t).map(|(q, _)| q) != param;
                 let unclosed_held: BTreeSet<usize> = (held.iter().copied())
                     .filter(|x| {
@@ -2858,6 +2884,11 @@ impl<'p> Checker<'p> {
                         self.err_owned((Rule::Store, span), msg, blame, owned);
                     }
                 }
+                // What the payload already reaches it gains nothing from (decision 724), though a
+                // loop's last pass, which reports, finds there what the one before stored.
+                let has = flow.reach(&BTreeSet::from([h]));
+                let kept = &kept - &has;
+                let unclosed = &unclosed - &has;
                 if !kept.is_empty() {
                     let gains = match unclosed_left {
                         true => unclosed.union(&kept).copied().collect(),
@@ -2980,12 +3011,22 @@ impl<'p> Checker<'p> {
                     .collect(),
                 false => extra.clone(),
             };
-            let kept: BTreeSet<usize> = (kept.into_iter())
-                .filter(|o| !has.contains(o) && !mine.contains(o))
-                .collect();
-            if !kept.is_empty() {
-                let nodes = nodes.iter().map(|&x| (x, None)).collect();
-                self.add_origins(ctx, flow, &nodes, &kept, None, span);
+            // Storage from outside holds a borrow of this code's own only where this code stored
+            // it, so a store of one is judged where it lands though a loop's pass made it before.
+            let (outside, here): (Landed, Landed) =
+                (nodes.iter().map(|&x| (x, None))).partition(|&(x, _)| ctx.seam_position(x));
+            for (nodes, outside) in [(outside, true), (here, false)] {
+                let none = OpResult::default();
+                let ours = |flow: &Flow, o: usize| {
+                    ctx.left_behind(flow, std::iter::once(o), none).is_some()
+                };
+                let kept: BTreeSet<usize> = (kept.iter().copied())
+                    .filter(|&o| !has.contains(&o) || outside && ours(flow, o))
+                    .filter(|o| !mine.contains(o))
+                    .collect();
+                if !nodes.is_empty() && !kept.is_empty() {
+                    self.add_origins(ctx, flow, &nodes, &kept, None, span);
+                }
             }
         }
     }
@@ -3274,6 +3315,10 @@ impl<'p> Checker<'p> {
                     let t = &inner.locals[m];
                     m != nid
                         && match t.kind {
+                            // No borrow of a closure leads into what it captured.
+                            LocalKind::Var(_) if matches!(t.ty(), Ty::Fn(..)) => {
+                                self.idx.may_point_at_code(l.ty())
+                            }
                             LocalKind::Var(_) | LocalKind::SelfField { .. } => {
                                 self.idx.may_borrow_into(l.ty(), t.ty())
                             }
@@ -4724,8 +4769,7 @@ impl<'p> Checker<'p> {
                     lent.extend(first..ctx.locals.len());
                     // The lock is a call of the body on the payload: what it writes through its
                     // parameter is its footprint (`end_lock`).
-                    let referents =
-                        self.mut_reach(ctx, flow, flow.origins(id).clone(), Grain::Nodes);
+                    let referents = self.mut_reach(ctx, flow, flow.origins(id).clone());
                     ctx.param_foots.push(ParamFoot {
                         index: usize::MAX,
                         local: id,
@@ -4871,6 +4915,20 @@ impl<'p> Checker<'p> {
                 .filter(|&o| self.may_hold(ctx, flow, ctx.stood_ty(x), o))
                 .collect();
             self.gain_origins(ctx, flow, (x, &[]), &kept, *span);
+        }
+        // What it stored behind the payload's own `&mut`s lies where those point (clause 9).
+        let below: BTreeSet<usize> = (lent.iter().skip(2))
+            .flat_map(|&r| flow.reach(&(flow.origins(r) - brought)))
+            .filter(|o| gained.contains(o))
+            .collect();
+        if !below.is_empty()
+            && let Some(Ty::Borrow(_, payload, _)) = lent.first().map(|&r| ctx.locals[r].ty())
+        {
+            let held = holder
+                .iter()
+                .flat_map(|&x| ctx.held_in(flow, x).into_owned());
+            let past = self.written_past(ctx, flow, payload, &held.collect());
+            self.add_origins(ctx, flow, &past, &below, None, *span);
         }
         let mut stored = (lent.iter()).flat_map(|&r| flow.stores.range((r, 0)..=(r, usize::MAX)));
         if stored.any(|((_, o), _)| lent.contains(o))
@@ -9869,10 +9927,8 @@ impl<'p> Checker<'p> {
             // storage (R-Store clause 3, R-RegionRef clause 3), as an assignment through the
             // handle is (decision 12634). Written `&p`, the payload lies where an assignment to
             // `p` would land (`store_cell`): an `Rc` cell, which takes no borrow, or a region's
-            // storage. Else it lies past a handle the argument reaches whose payload holds a
-            // mutex in place (`mx = &*o` names `o`), or that storage it reaches holds in place
-            // with a `Mutex` of the argument's type in its payload (its handled `Lock` positions: `mx =
-            // &*h.r` names `h`). Each such landing is judged: the `&Mutex` may be the mutex in
+            // storage. Else it lies past a handle in storage the argument reaches (`mx = &*h.r`
+            // names `h`) whose payload holds a `Mutex` of the argument's type, or may. Each such landing is judged: the `&Mutex` may be the mutex in
             // any of them, which no field order decides.
             let binder = |r: &str| ctx.region_binder(r).ok_or_else(|| r.to_string());
             let cell = match &a.tys[0] {
@@ -9898,36 +9954,28 @@ impl<'p> Checker<'p> {
                     });
                     let mut found: Vec<Landing> = Vec::new();
                     for x in storage {
-                        match super::init::storage_ty(&ctx.locals[x]) {
-                            Ty::RRef(r, i) | Ty::Gen(r, i)
-                                if self.holder_positions(i).holds_lock() =>
-                            {
-                                found.push(Landing::Region(binder(r), Some((**i).clone())));
-                            }
-                            Ty::Rc(_, _, i) if self.holder_positions(i).holds_lock() => {
-                                found.push(Landing::Rc)
-                            }
-                            t => {
-                                let positions = self.holder_positions(t);
-                                let cells = (positions.list.iter())
-                                    .filter(|p| {
-                                        p.kind == PosKind::Lock
-                                            && !p.lent
-                                            && self.carries_borrow(&p.ty)
-                                            && self.idx.may_write_into(
-                                                &a.tys[0],
-                                                &Ty::Mutex(Box::new(p.ty.clone())),
-                                            )
-                                    })
-                                    .filter_map(|p| p.handle.clone());
-                                found.extend(cells.map(|c| match c {
-                                    Ty::RRef(r, i) | Ty::Gen(r, i) => {
-                                        Landing::Region(binder(&r), Some(*i))
-                                    }
-                                    _ => Landing::Rc,
-                                }));
-                            }
-                        }
+                        let l = &ctx.locals[x];
+                        // A by-value parameter's referent stands for what its borrows point to.
+                        let by_value =
+                            l.kind == LocalKind::Referent && !matches!(l.ty(), Ty::Borrow(..));
+                        let positions = self.holder_positions(super::init::storage_ty(l));
+                        let cells = (positions.list.iter())
+                            .filter(|p| !p.lent || by_value)
+                            .filter(|p| match p.kind {
+                                PosKind::Lock => {
+                                    let mutex = Ty::Mutex(Box::new(p.ty.clone()));
+                                    self.carries_borrow(&p.ty)
+                                        && self.idx.may_write_into(&a.tys[0], &mutex)
+                                }
+                                // A type parameter's value may hold one it does not show.
+                                PosKind::Cell => self.holder_positions(&p.ty).opaque,
+                                PosKind::Mut => false,
+                            })
+                            .filter_map(|p| p.handle.clone());
+                        found.extend(cells.map(|c| match c {
+                            Ty::RRef(r, i) | Ty::Gen(r, i) => Landing::Region(binder(&r), Some(*i)),
+                            _ => Landing::Rc,
+                        }));
                     }
                     found
                 }

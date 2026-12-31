@@ -19,7 +19,10 @@ use check::told::{DeriveHears, DeriveTells, Hears, Tells};
 pub struct Write: forget copy {
     pub param: u32,
     pub field: Option<Name>,
-    // Whether all of that place is written: through another borrow, some of it may be.
+    // The two fields on the way after that, where only what is below them is written.
+    pub then: Option<Name> = None,
+    pub last: Option<Name> = None,
+    // Whether all of `field` is written: through another borrow, some of it may be.
     pub whole: Bool,
     // Whether it may change a shape there, as std publishes (R-ShapeStable).
     pub shape: Bool = false,
@@ -45,6 +48,8 @@ pub struct Hand: forget copy {
     by: usize,
     param: u32,
     field: Option<Name>,
+    then: Option<Name>,
+    last: Option<Name>,
     // Whether what is handed on is a borrow of some of that place, not the place.
     part: Bool,
     // Whether it is an `&mut`, which one that is no function's may write through.
@@ -88,15 +93,16 @@ impl Holds {
 // Keeps the names assigned below, and those bound again, which may not be the parameter's.
 handler Assigned(
     mut cx: &mut Cx,
-    out: &mut Buf<(Name, Option<Name>)>,
+    // Each with the way there.
+    out: &mut Buf<(Name, Way)>,
     bound: &mut Buf<Name>,
     // The names bound to a borrow of what another reaches.
     alias: &mut Buf<Alias>,
     // Those written past another borrow that lies behind them.
     past: &mut Buf<Name>,
-    // Those handed on, or a field of each, to the function of that name as that argument; whether by
+    // Those handed on, or a place in each, to the function of that name as that argument; whether by
     // an `&mut`.
-    handed: &mut Buf<(Name, Option<Name>, Name, u32, Lent)>,
+    handed: &mut Buf<(Name, Way, Name, u32, Lent)>,
     // Those among what a value handed on holds, by what takes it and as which argument.
     within: &mut Buf<(Holds, Into, u32)>,
 ) for Visit with Alloc, Panic {
@@ -124,23 +130,14 @@ handler Assigned(
                     Expr::Deref(b, _) => match bare(b) {
                         Expr::Var(x) => {
                             let x = self.cx.names.of(x.as_bytes());
-                            self.out.push((x, None))
+                            self.out.push((x, ALL))
                         },
                         b => if let Some(Expr::Var(x)) = through(b) {
                             self.past.push(self.cx.names.of(x.as_bytes()))
                         },
                     },
-                    Expr::Field(b, f) => {
-                        let b = match bare(b) {
-                            Expr::Deref(b, _) => bare(b),
-                            b => b,
-                        };
-                        if let Expr::Var(x) = b {
-                            let x = self.cx.names.of(x.as_bytes());
-                            let f = self.cx.names.of(f.as_bytes());
-                            self.out.push((x, Some(f)))
-                        }
-                    },
+                    // However deep the field is.
+                    Expr::Field(_, _) => if let Some(at) = way(self.cx, p) { self.out.push(at) },
                     Expr::Var(x) => { self.bound.push(self.cx.names.of(x.as_bytes())) },
                     _ => (),
                 }
@@ -165,13 +162,11 @@ handler Assigned(
                     a => a,
                 };
                 let to = self.cx.names.of(c.callee.as_bytes());
-                let Some((x, f)) = under(p) else {
+                let Some((x, f)) = way(self.cx, p) else {
                     let held = hands(self.cx, a, Into::Code(to), i);
                     self.within.append(&mut held);
                     continue
                 };
-                let x = self.cx.names.of(x.as_bytes());
-                let f = f.map(|f| self.cx.names.of(f.as_bytes()));
                 let lent = match bare(a) {
                     Expr::Borrow(Mutability::Mut, p) if bare(p) is Expr::Var(_) => Lent::Itself,
                     Expr::Borrow(Mutability::Mut, _) => Lent::Behind,
@@ -179,6 +174,12 @@ handler Assigned(
                     _ => Lent::No,
                 };
                 self.handed.push((x, f, to, i, lent))
+            },
+            // Its `drop`, wherever the value ends, may write by each `&mut` it is made of.
+            Part::Expr(Expr::StructLit(s)) => if drops(self.cx, &s.name) {
+                let held: Buf<Holds> = Buf::new();
+                for f in &s.fields { holds(self.cx, &f.value, &mut held) };
+                for h in &held { self.past.push(h.name) }
             },
             Part::Expr(Expr::For(f)) => { self.bound.push(self.cx.names.of(f.var.as_bytes())) },
             Part::Expr(Expr::Par(f)) => { self.bound.push(self.cx.names.of(f.var.as_bytes())) },
@@ -218,6 +219,47 @@ handler Assigned(
             },
             _ => (),
         }
+    }
+}
+
+// Whether a struct of that name has a `drop` of its own.
+fn drops(cx: &mut Cx, name: &String) -> Bool with Alloc, Panic {
+    let n = cx.names.of(name.as_bytes());
+    if let Some(Item::Data(d)) = cx.item(n) { cx.prog.data(d).drop.is_some() } else { false }
+}
+
+// The first three fields on the way to a place.
+struct Way: forget copy {
+    field: Option<Name>,
+    then: Option<Name>,
+    last: Option<Name>,
+    // Whether there are no more than the first.
+    whole: Bool,
+}
+
+// All of what a name leads to.
+const ALL: Way = Way { field: None, then: None, last: None, whole: true };
+
+impl Way {
+    // One on to `f`, past the third no further than that.
+    fn on(self, f: Name) -> Way {
+        if self.field.is_none() { return Way { field: Some(f), ..self } };
+        if self.then.is_none() { return Way { then: Some(f), whole: false, ..self } };
+        if self.last.is_none() { return Way { last: Some(f), whole: false, ..self } };
+        self
+    }
+}
+
+// The local that the place `p` is read from, and the way there.
+fn way(cx: &mut Cx, p: &Expr) -> Option<(Name, Way)> with Alloc, Panic {
+    match bare(p) {
+        Expr::Var(x) => Some((cx.names.of(x.as_bytes()), ALL)),
+        Expr::Deref(b, _) => way(cx, b),
+        Expr::Field(b, f) => {
+            let (x, w) = way(cx, b)?;
+            Some((x, w.on(cx.names.of(f.as_bytes()))))
+        },
+        _ => None,
     }
 }
 
@@ -372,10 +414,10 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
         if cx.ty(p.ty) is Ty::Borrow(Mutability::Mut, _) { borrowed.push((p.name, i)) }
     };
     if borrowed.is_empty() { return Span::none() };
-    let (met, bound): (Buf<(Name, Option<Name>)>, Buf<Name>) = (Buf::new(), Buf::new());
+    let (met, bound): (Buf<(Name, Way)>, Buf<Name>) = (Buf::new(), Buf::new());
     let alias: Buf<Alias> = Buf::new();
     let past: Buf<Name> = Buf::new();
-    let handed: Buf<(Name, Option<Name>, Name, u32, Lent)> = Buf::new();
+    let handed: Buf<(Name, Way, Name, u32, Lent)> = Buf::new();
     let held: Buf<(Holds, Into, u32)> = Buf::new();
     {
         with Assigned(cx, &mut met, &mut bound, &mut alias, &mut past, &mut handed, &mut held);
@@ -385,15 +427,15 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
     alias.sort_by_key(|a| a.name.0);
     bound.sort_unstable_by_key(|n| n.0);
     let names = Names { borrowed, bound, alias };
-    for &(x, field, to, at, lent) in &handed {
+    for &(x, by_way, to, at, lent) in &handed {
         let runs = callback(cx, ps, to);
         for &(param, part, read) in &names.params(x) {
-            let field = if part { None } else { field };
+            let Way { field, then, last, .. } = if part { ALL } else { by_way };
             let read = read || lent is Lent::No;
             if let Some(f) = runs {
                 // What it does with it is not known.
                 if !read || takes(cx, at_of(cx, f, at), false) {
-                    out.push(Write { param, field, whole: false })
+                    out.push(Write { param, field, then, last, whole: false })
                 }
             } else {
                 let lent = match lent {
@@ -404,7 +446,19 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
                     Lent::Name => !part || takes_mut(cx, to, at),
                 };
                 let to = Into::Code(to);
-                cx.hands.push(Hand { by, param, field, part, lent, read, via: None, to, at })
+                cx.hands.push(Hand {
+                    by,
+                    param,
+                    field,
+                    then,
+                    last,
+                    part,
+                    lent,
+                    read,
+                    via: None,
+                    to,
+                    at,
+                })
             }
         }
     };
@@ -420,7 +474,19 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
                 continue
             };
             let lent = if let Into::Code(n) = to { !read && takes_mut(cx, n, at) } else { false };
-            cx.hands.push(Hand { by, param, field, part: true, lent, read, via: h.via, to, at })
+            cx.hands.push(Hand {
+                by,
+                param,
+                field,
+                then: None,
+                last: None,
+                part: true,
+                lent,
+                read,
+                via: h.via,
+                to,
+                at,
+            })
         }
     };
     for &x in &past {
@@ -428,9 +494,10 @@ pub fn footprint(cx: &mut Cx, by: usize, ps: Span<Param>, b: &Block) -> Span<Wri
             out.push(Write { param, field: None, whole: false })
         }
     };
-    for &(x, field) in &met {
+    for &(x, by_way) in &met {
         for &(param, part, _) in &names.params(x) {
-            out.push(Write { param, field: if part { None } else { field }, whole: !part })
+            let Way { field, then, last, whole } = if part { ALL } else { by_way };
+            out.push(Write { param, field, then, last, whole: whole && !part })
         }
     };
     for i in 0..out.len() { out[i] = seen(cx, ps, out[i]) };
@@ -501,14 +568,19 @@ fn takes_mut(cx: &Cx, to: Name, at: u32) -> Bool {
 fn seen(cx: &mut Cx, ps: Span<Param>, w: Write) -> Write with Alloc, Panic {
     let Ty::Borrow(_, t) = cx.ty(rows(&cx.prog.params, ps)[w.param].ty) else { return w };
     if !(cx.ty(t) is Ty::Slice(_)) { return w };
-    Write { field: Some(cx.names.of(ELEMENTS)), ..w }
+    Write { field: Some(cx.names.of(ELEMENTS)), then: None, last: None, ..w }
 }
 
 // Whether `ms` has write `w`, or one of all that it is of.
 fn is_in(w: Write, ms: &[Write]) -> Bool {
-    ms.iter().any(
-        |m| m.param == w.param && (m.field is None || m.field == w.field) && (m.shape || !w.shape),
-    )
+    ms.iter().any(|m| {
+        let same = |a: Option<Name>, b: Option<Name>| a is None || a == b;
+        m.param == w.param
+            && same(m.field, w.field)
+            && same(m.then, w.then)
+            && same(m.last, w.last)
+            && (m.shape || !w.shape)
+    })
 }
 
 // Adds to each function what those it hands its parameters on to write there, once all are read.
@@ -535,7 +607,8 @@ pub fn spreads(cx: &mut Cx) with Alloc, Panic {
         };
         if fun.is_none() && h.lent || is_taken(cx, h) {
             let more: Buf<Write> = Buf::new();
-            more.push(Write { param: h.param, field: h.field, whole: false });
+            let Hand { param, field, then, last, .. } = *h;
+            more.push(Write { param, field, then, last, whole: false });
             let _ = adds(cx, h.by, &mut more);
         }
     };
@@ -548,8 +621,12 @@ pub fn spreads(cx: &mut Cx) with Alloc, Panic {
             let more: Buf<Write> = Buf::new();
             for w in rows(&cx.prog.writes, f) {
                 if w.param != h.at { continue };
-                let field = if h.part || h.field.is_some() { h.field } else { w.field };
-                more.push(Write { param: h.param, field, whole: false, shape: w.shape })
+                let at = Way { field: h.field, then: h.then, last: h.last, whole: false };
+                if !h.part {
+                    for f in [w.field, w.then, w.last] { if let Some(f) = f { at = at.on(f) } }
+                };
+                let Way { field, then, last, .. } = at;
+                more.push(Write { param: h.param, field, then, last, whole: false, shape: w.shape })
             };
             news |= adds(cx, h.by, &mut more)
         }

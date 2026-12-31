@@ -1,0 +1,72 @@
+// surface-only R-spawn-handler-locks-what-its-payload-points-to-surface ❌ R-Spawn: a clause, and a `drop`, lock a mutex over an `&mut` beside a task that reads the place, the handler having it by value, and lent
+// What a lock leads to is written wherever the lock is taken (R-Spawn clause 13, decision 17169).
+//~ ERROR R-Spawn @36
+//~ ERROR R-Spawn @47
+//~ ERROR R-Spawn @59
+//~ UNCHECKED violation data-race
+use std::task::{Pool, Scope, Tasks};
+struct P { v: Int }
+effect Go { fn go(); }
+handler V(m: Mutex<&mut P>) for Go with Lock {
+    fn go() {
+        self.m.with_lock(|y| {
+            y.v = 5
+        })
+    }
+}
+handler L(m: &Mutex<&mut P>) for Go with Lock {
+    fn go() {
+        self.m.with_lock(|y| {
+            y.v = 5
+        })
+    }
+}
+struct D: destruct { m: &Mutex<&mut P> } drop with Lock {
+    self.m.with_lock(|y| {
+        y.v = 5
+    })
+}
+fn value() with Lock, Tasks {
+    let s = P { v: 0 };
+    let r = &mut s;
+    with Scope(open()) {
+        fork(|| {
+            let _y = s.v;
+        });
+        with V(mutex(r)) { go() }
+    }
+}
+fn lent() with Lock, Tasks {
+    let s = P { v: 0 };
+    let r = &mut s;
+    let m = mutex(r);
+    with Scope(open()) {
+        fork(|| {
+            let _y = s.v;
+        });
+        with L(&m) { go() }
+    }
+}
+fn dropped() with Lock, Tasks {
+    let s = P { v: 0 };
+    let r = &mut s;
+    let m = mutex(r);
+    with Scope(open()) {
+        fork(|| {
+            let _y = s.v;
+        });
+        let _d = D { m: &m };
+    }
+}
+fn body() with Lock, Tasks {
+    value();
+    lent();
+    dropped()
+}
+fn main() with Alloc, Lock, Reactor, Sys, Threads {
+    with Pool(slots(), 2, atomic(false)) {
+        with Scope(open()) {
+            fork(|| body())
+        }
+    }
+}

@@ -12,7 +12,7 @@ use fuzz::batch::{broken, together};
 use fuzz::drawn;
 use fuzz::native::{held};
 use fuzz::meta::{Asks, CHANGES, asked, rewritten};
-use fuzz::mutate::{EDITS, Edit, mutate};
+use fuzz::mutate::{EDITS, Edit, carried, mutate};
 use fuzz::seeds::{Seed};
 use fuzz::shelf::{Shelf};
 use fuzz::shrink::{shrink};
@@ -46,6 +46,8 @@ pub struct Hunt: forget copy {
     pub most: usize,
     // Whether each step is told on stderr before it is judged: one that ends the process is the last.
     pub loud: Bool,
+    // Whether every walk only puts what names stand for in carriers (fuzz/carry.weir).
+    pub carry: Bool,
 }
 
 // A program made, and what of.
@@ -83,6 +85,8 @@ pub struct Tally {
     // Of each of `CHANGES`: how many programs had it, and of how many it moved the verdict.
     pub changes: Buf<(u64, u64)>,
     pub left: HashMap<String, (u64, u64)>,
+    // How many programs were wrong, and the first of each case and monitor among them.
+    pub wrong: u64,
     pub found: Buf<Finding>,
     seen: HashSet<Buf<u8>>,
 }
@@ -109,6 +113,7 @@ impl Tally {
             same: 0,
             changes: Buf::new(),
             left: HashMap::new(),
+            wrong: 0,
             found: Buf::new(),
             seen: HashSet::new(),
         };
@@ -130,6 +135,9 @@ fn draws(n: u64) -> Xoshiro {
 
 struct Walk {
     at: Toks,
+    // Whether each step puts locals and parameters of the case it began at in carriers, and no step
+    // starts from the one before: the case stops when run, and what is accepted of it is to stop too.
+    carries: Bool,
     // The case it began at; `None`: each step is a program of its own.
     from: Option<usize>,
     // Whether what it is at was accepted.
@@ -144,6 +152,12 @@ fn walk(h: &Hunt, seeds: &[Seed], n: u64) -> Walk with Alloc, Panic {
     with XoshiroRandom(draws(!n));
     match h.mode {
         // Of the corpus too: what no production writes has native code to be held.
+        Mutate if h.carry || chance(0.1) => {
+            let from = index(seeds.len()) ?? 0;
+            for _ in 0..64 { if !seeds[from].fires { from = index(seeds.len()) ?? 0 } };
+            let at = seeds[from].toks.clone();
+            Walk { at, carries: true, from: Some(from), sound: false, edits: Buf::new(), most: 0 }
+        },
         Mutate | Native if h.mode is Mode::Mutate || coin() => {
             let from = index(seeds.len()) ?? 0;
             // Most start from what is accepted.
@@ -152,9 +166,13 @@ fn walk(h: &Hunt, seeds: &[Seed], n: u64) -> Walk with Alloc, Panic {
             };
             let at = seeds[from].toks.clone();
             let most = at.len() + at.len() / 2 + 60;
-            Walk { at, from: Some(from), sound: !seeds[from].refused, edits: Buf::new(), most }
+            let sound = !seeds[from].refused;
+            Walk { at, carries: false, from: Some(from), sound, edits: Buf::new(), most }
         },
-        _ => Walk { at: Toks::new(), from: None, sound: true, edits: Buf::new(), most: 0 },
+        _ => {
+            let at = Toks::new();
+            Walk { at, carries: false, from: None, sound: true, edits: Buf::new(), most: 0 }
+        },
     }
 }
 
@@ -185,7 +203,12 @@ impl Walk {
         };
         let other = index(seeds.len()) ?? 0;
         let toks = self.at.clone();
-        let edits = mutate(&mut toks, &seeds[other].toks);
+        let from = &seeds[other].toks;
+        let edits = if self.carries {
+            carried(&mut toks, from, surface)
+        } else {
+            mutate(&mut toks, from, surface)
+        };
         (toks, edits)
     }
 
@@ -586,6 +609,7 @@ fn add(t: &mut Tally, o: Tally) -> Buf<Finding> with Alloc, Panic {
     for (why, n) in &o.left { t.left.get_or_insert(why.clone(), (0, n.1)).0 += n.0 };
     let fresh: Buf<Finding> = Buf::new();
     let Tally { found, .. } = o;
+    t.wrong += found.len().wrap::<u64>();
     for f in found.into_iter() {
         let key = f.from.clone();
         key.extend_from_slice(f.wrong.class().as_bytes());

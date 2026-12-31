@@ -891,14 +891,24 @@ impl<'p> Checker<'p> {
         let fields = ctx.fields.borrow();
         // Behind a handle the place is region storage, which every handle into the region
         // reaches: an unknown write (`forget_unknown_writes`), narrowed to the integer field.
-        if self.loan_place(ctx, flow, place).is_none() {
+        let Some(lp) = self.loan_place(ctx, flow, place) else {
             let mut unique: BTreeMap<usize, bool> = BTreeMap::new();
             return flow.kill_fields(|flow, i| {
                 let q = &fields.path(i);
                 kept(i) && q.deref && named(q) && !self.handle_free(ctx, flow, q, &mut unique)
             });
-        }
-        let mut storage = self.place_storage(ctx, flow, place);
+        };
+        // Through the root's own borrow alone, where the store lands, not all that may hold; past
+        // one held there, all the root reaches.
+        let direct = (ctx.place_root_local(place))
+            .is_some_and(|r| ctx.through_root_borrow(place, r))
+            && !self.past_held_pointer(ctx, place);
+        let mut storage = match self.pure_place(ctx, place).filter(|_| direct) {
+            Some(p) => (self.landing(ctx, flow, &lp, &p.ty).into_iter())
+                .map(|(x, _)| x)
+                .collect(),
+            None => self.place_storage(ctx, flow, place),
+        };
         // And where a pointer on the way may point (`Loan::repoint`).
         let may: Vec<usize> = (ctx.given(&storage))
             .flat_map(|(_, l)| l.base.iter().copied())
