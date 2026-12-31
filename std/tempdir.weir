@@ -21,11 +21,13 @@ fn digit(n: u32) -> u8 {
 // Makes the directory `name` and opens it.
 fn entered(parent: &Dir, name: &[u8]) -> Result<Dir, ErrorKind> with Fs {
     parent.mkdir_with(name, Permissions::from_mode(0o700))?;
-    let r = parent.open_dir_nofollow(name);
-    if r.is_err() {
-        let _ = parent.remove(name);
-    };
-    r
+    match parent.open_dir_nofollow(name) {
+        Ok(dir) => Ok(dir.unsynced()),
+        Err(e) => {
+            let _ = parent.remove(name);
+            Err(e)
+        },
+    }
 }
 
 /// A directory that removes itself, with all that is in it, when it is dropped: at the end of its
@@ -109,7 +111,8 @@ impl TempDir {
         Err(AlreadyExists)
     }
 
-    /// The directory.
+    /// The directory, made [`std::fs::Dir::unsynced`]: nothing written to it waits for the disk, since it
+    /// is to go, and what is to stay [`TempDir::persist`] brings there.
     pub fn dir(&self) -> &Dir {
         &self.dir
     }
@@ -121,11 +124,16 @@ impl TempDir {
 
     /// Renames it to `to`, beneath the directory it was made in, to stay: an empty directory at `to`
     /// is replaced, one that is not is `DirectoryNotEmpty`. On an error it is still temporary, and
-    /// another name may be tried; `NotFound` where another took its name. The files in it and the new name are durable once each was synced
-    /// ([`std::fs::Writer::sync`], [`std::fs::Dir::sync`]).
-    pub fn persist(&mut self, to: &[u8]) -> Result<Unit, ErrorKind> with Fs {
+    /// another name may be tried; `NotFound` where another took its name.
+    ///
+    /// All that is in it is brought to the device first ([`std::fs::Dir::sync_tree`], a sync for each
+    /// file), so a crash leaves it whole under `to` or not there; not where the directory it was made in
+    /// is [`std::fs::Dir::unsynced`]. The new name is durable once that directory is synced
+    /// ([`std::fs::Dir::sync`]). What is written through [`TempDir::dir`] afterwards is not waited for.
+    pub fn persist(&mut self, to: &[u8]) -> Result<Unit, ErrorKind> with Fs, Alloc portable {
         if !self.there { return Err(NotFound) };
         self.named()?;
+        if !self.parent.is_unsynced() { self.dir.sync_tree()? };
         // A cancel waits for the answer, or it would empty a directory that has its name already.
         let r = shield { self.parent.rename(&self.name, to) };
         r?;
