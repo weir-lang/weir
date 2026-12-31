@@ -8788,6 +8788,37 @@ static void run_branch(WeirBranch *b) {
 static int64_t stress_threads = 0;
 static int64_t stress_started = 0;
 
+static void comms_drop(void) {
+    while (comms) {
+        WeirComm *c = comms;
+        comms = c->next;
+        free(c->copy);
+        free(c);
+    }
+    weir_rt_comm_key = NULL;
+    weir_rt_comm_val = NULL;
+}
+
+// A branch without a thread of its own, on the caller: with its number, and copies of its own of what
+// the frames several threads drive keep for each, as a thread's own begin. Else it would be taken for a
+// part of the task the caller runs (`slot_group_cancelled`).
+static void run_missing(WeirBranch *b) {
+    int64_t number = cur_thread;
+    int spawned = par_spawned;
+    WeirComm *kept = comms;
+    __atomic_sub_fetch(&par_missing, 1, __ATOMIC_SEQ_CST);
+    cur_thread = b->id;
+    par_spawned = 1;
+    comms = NULL;
+    weir_rt_comm_key = NULL;
+    weir_rt_comm_val = NULL;
+    run_branch(b);
+    comms_drop();
+    comms = kept;
+    par_spawned = spawned;
+    cur_thread = number;
+}
+
 static void branch_thread(void *arg) {
     WeirBranch *b = (WeirBranch *)arg;
     WeirProgress progress = {0, NULL};
@@ -8805,14 +8836,7 @@ static void branch_thread(void *arg) {
     par_spawned = 1;
     sim_kept_off = b->kept_off;
     run_branch(b);
-    while (comms) {
-        WeirComm *c = comms;
-        comms = c->next;
-        free(c->copy);
-        free(c);
-    }
-    weir_rt_comm_key = NULL;
-    weir_rt_comm_val = NULL;
+    comms_drop();
     rt_enter();
     if (dev_w >= 0) {
         // Its ops may wait on a sibling: a serialised thread lets the others run meanwhile.
@@ -9083,12 +9107,7 @@ static void *par_threaded(int64_t n, WeirBranchFn branch, void *env, unsigned ch
     if (own_threads < n) par_go_without(e, bs, own_threads, n);
     par_mode = 1;
     run_branch(&bs[0]);
-    for (int64_t b = own_threads, parent = cur_thread; b < n; b++) {
-        __atomic_sub_fetch(&par_missing, 1, __ATOMIC_SEQ_CST);
-        cur_thread = bs[b].id;
-        run_branch(&bs[b]);
-        cur_thread = parent;
-    }
+    for (int64_t b = own_threads; b < n; b++) run_missing(&bs[b]);
     rt_enter();
     // As a thread of the `par` still: where none can go on, it looks at who sleeps (`sleep_next`).
     block_on(WAIT_JOIN, &done, own_threads - 1);
