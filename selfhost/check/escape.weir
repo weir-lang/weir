@@ -896,10 +896,22 @@ fn unlocked(cx: &Cx, s: &Nodes, l: LocalId) -> Buf<(Rule, Left)> with Alloc, Pan
                 let rule = if cx.local_of(h).depth == 0 { Rule::Store } else { Rule::Escape };
                 out.push((rule, x))
             },
+            // What is stored past a handle its region's owner has. One that no local here owns is told of at the
+            // store (R-Store clause 3).
+            Region(r) => if s.over(r).is_none() && let Some(h) = has_by_now(cx, s, r) && h.0 < l.0 {
+                out.push((Rule::Escape, Left { by: Node::Local(h), ..x }))
+            },
             _ => (),
         }
     };
     out
+}
+
+// The local that owns region `r`, or has its owner by now.
+fn has_by_now(cx: &Cx, s: &Nodes, r: Region) -> Option<LocalId> with Panic {
+    let l = owner_of(cx, r)?;
+    if !s.is_gone(l) { return Some(l) };
+    if let Some(Node::Local(m)) = s.carrier(r) && !s.is_gone(m) { Some(m) } else { None }
 }
 
 // Judges what a function whose value is `v` lends its caller of the storage that a handle it was given

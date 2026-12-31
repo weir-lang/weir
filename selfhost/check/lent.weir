@@ -1701,13 +1701,20 @@ fn pays(cx: &mut Cx, r: &mut Run, l: LocalId, v: ValId, at: At, e: End) with Che
     shape::binds(cx, r, l, v, &s.base, e.line)
 }
 
+// Whether a value of type `t` may have parts that only the ops of a type parameter's value see.
+fn is_opaque(cx: &mut Cx, t: TyId) -> Bool with Alloc, Panic {
+    let at = holds::positions(cx, into::referent(cx, t) ?? t);
+    at.opaque
+}
+
 // The unit is left: what lies behind its parameters outlives it, and is read there. It holds no loan that
 // ended, nor one of itself, which the code around could not end (R-Loan at the exits of a unit).
 fn stays(cx: &mut Cx, r: &mut Run, e: End) with Checking {
     for i in 0..cx.here.trace.params.len() {
         let l = cx.here.trace.params[i];
         let Local { ty, depth, line, .. } = cx.local_of(l);
-        if depth != 0 || !cx.has_mut(ty) { continue };
+        // An op of a type parameter's value may lend a mutex that is stored in.
+        if depth != 0 || !cx.has_mut(ty) && !is_opaque(cx, ty) { continue };
         let own: BitSet<Dep> = BitSet::new();
         for k in 0..r.u.stands.len() {
             if r.u.stands[k].of == l {
