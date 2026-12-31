@@ -1399,7 +1399,7 @@ const TIMED_WAITS: [Timed; 4] = [
     Timed {
         path: "tests/std/evented_timed_stop.weir",
         counted: false,
-        want: &["value 0", "value 210000000000"],
+        want: &["value 0"],
     },
 ];
 

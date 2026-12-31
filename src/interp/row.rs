@@ -362,7 +362,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         let atoms = std::iter::once(charge)
             .chain(ground.iter().map(Charge::Ground))
             .chain(names.iter().map(|&a| Charge::Effect(a)));
-        self.row_check(Some(i), atoms, || match inst.kind {
+        self.row_check(Some(i), false, atoms, || match inst.kind {
             InstKind::Root(_) => format!("`{op}` on the root `{}`", inst.effect),
             _ => format!("`{op}` on `{}`", self.inst_name(i)),
         })
@@ -376,7 +376,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         let row = prelude::root(r.name(), &[]).map_or(Ground::NONE, |h| h.ground());
         let atoms = std::iter::once(Charge::Effect(r.name())).chain(row.iter().map(Charge::Ground));
-        self.row_check(None, atoms, || format!("`{op}` on the root `{r}`"))
+        self.row_check(None, true, atoms, || format!("`{op}` on the root `{r}`"))
     }
 
     /// A built-in that charges `ground` with no capability (R-GroundCharge): the routes no
@@ -386,7 +386,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             return Ok(());
         }
         let atoms = ground.iter().map(Charge::Ground);
-        self.row_check(None, atoms, || format!("`{op}`"))
+        self.row_check(None, false, atoms, || format!("`{op}`"))
     }
 
     /// Whether the running code is an extern's foreign code, which its declared row vouches for
@@ -416,10 +416,10 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         }
         let what = || format!("a call of extern `{}`", x.name);
         match &x.row {
-            Some(row) => self.row_check(None, row.iter().map(|a| row_atom(a)), what),
+            Some(row) => self.row_check(None, false, row.iter().map(|a| row_atom(a)), what),
             None => {
                 let foreign = Charge::Ground(GroundAtom::Foreign);
-                self.row_check(None, std::iter::once(foreign), what)
+                self.row_check(None, false, std::iter::once(foreign), what)
             }
         }
     }
@@ -431,11 +431,12 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
         if self.k.bounded() == 0 {
             return Ok(());
         }
-        self.row_check(Some(i), std::iter::once(Charge::Edge(edge)), what)
+        self.row_check(Some(i), false, std::iter::once(Charge::Edge(edge)), what)
     }
 
-    /// Holds `atoms`, done by an op on `inst` or with no instance, to each bounded extent on the
-    /// stack the rules charge with them: not one the instance was made inside (its handler is
+    /// Holds `atoms`, done by an op on `inst`, on the root's own capability (`root`) or with no
+    /// instance, to each bounded extent on the stack the rules charge with them: not one the
+    /// instance was made inside (its handler is
     /// the extent's own, R-Residual clause 1), nor one below a continuation resumed from a
     /// `with` outside it (code charged where it is written),
     /// nor, for an edge, a callback's call that supplied the instance for one of the closure's
@@ -445,6 +446,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
     fn row_check<'x>(
         &self,
         inst: Option<Id>,
+        root: bool,
         atoms: impl Iterator<Item = Charge<'x>> + Clone,
         what: impl Fn() -> String,
     ) -> R<()> {
@@ -473,6 +475,7 @@ impl<'a, 'p, 't> M<'a, 'p, 't> {
             }
             if b.extent.own()
                 && (inst.is_some()
+                    || root
                     || (self.k.iter().skip(j + 1))
                         .any(|f| matches!(f, K::Clause { inst, .. } if !inside(*inst))))
             {

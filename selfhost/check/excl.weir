@@ -177,6 +177,7 @@ impl Spot {
         self.may_be(
             &Else { of: d, by: d, still: false, base: o.base.clone(), path: o.path.clone() },
         );
+        self.route = None
     }
 
     // All the storage it may lie in, but where a pointer only may lead still.
@@ -1090,6 +1091,8 @@ impl Lending {
             for x in &rest { passed = passed && self.went_past(cx, t, x, &at.base) };
             if passed {
                 let below = if also.is_empty() { self.under(d) } else { Buf::new() };
+                // How it was reached says where it leads only where that is one place.
+                if !also.is_empty() { at.route = None };
                 return Spot { through, also, below, ..at }
             }
         };
@@ -1266,10 +1269,9 @@ impl Lending {
                         self.pointing_from(&from)
                     };
                     let to = self.target(cx, &held, t, &from, &s.through);
-                    if i == 0 && to.base.is_empty() && to.route.is_none() {
-                        to.route = self.lone_route(&held)
-                    };
-                    // The one loan that a local holds says how it was reached.
+                    // The one loan that a local holds says how it was reached, or each of some that say the
+                    // same: where it may lead elsewhere besides, none does.
+                    if i == 0 && to.route.is_none() { to.route = self.same_route(&held, &to.also) };
                     let one = i == 0 && to.route.as_ref().is_some_and(|r| self.is_kept(r));
                     if one {
                         if let Some(r) = &mut to.route { r.whose = None }
@@ -1635,13 +1637,27 @@ impl Lending {
         r.whose.is_none_or(|d| !self.live(d).contains(self.lost))
     }
 
-    // The route of the one loan among `held`, where that leads to no storage of this code: what a callback is
-    // handed.
-    fn lone_route(&self, held: &BitSet<Dep>) -> Option<Route> with Alloc, Panic {
-        if held.iter().any(|d| self.is_storage(d)) { return None };
+    // The route that each loan among `held` has, where those are all that a borrow holding them may lead by,
+    // `also` among it. One alone says it itself, but where it leads to no storage of this code: what a
+    // callback is handed.
+    fn same_route(&self, held: &BitSet<Dep>, also: &Buf<Else>) -> Option<Route> with Alloc, Panic {
         let own = self.top(&self.own(held));
-        if own.len() != 1 { return None };
-        self.loan(own.iter().next()?)?.at.route.clone()
+        if also.iter().any(|x| !own.contains(x.of)) { return None };
+        let lone = own.len() == 1;
+        if lone && (!also.is_empty() || held.iter().any(|d| self.is_storage(d))) { return None };
+        let all = self.loan(own.iter().next()?)?.at.route.clone()?;
+        let bases: BitSet<Dep> = BitSet::new();
+        for d in &own {
+            let l = self.loan(d)?;
+            bases.union_with(&l.at.base);
+            let r = l.at.route.as_ref()?;
+            if !l.at.also.is_empty() || !self.is_kept(r) { return None };
+            if all.of != r.of || all.at != r.at { return None };
+            all.by.union_with(&r.by)
+        };
+        bases.union_with(&all.by);
+        if held.iter().any(|d| self.is_storage(d) && !bases.contains(d)) { return None };
+        Some(all)
     }
 
     // The route to the value that local `l` holds.
@@ -2184,6 +2200,7 @@ impl Lending {
 
     // Loan `i` is of `s` too.
     fn grows(&mut self, i: u32, s: &Spot, excl: Bool) with Alloc, Panic {
+        let kept = s.route.as_ref().is_some_and(|r| self.is_kept(r));
         let l = &mut self.loans[i];
         let first = l.at.base.is_empty() && l.at.through.is_empty();
         l.excl = excl;
@@ -2204,13 +2221,13 @@ impl Lending {
         if first {
             l.at.below = s.below.clone();
             // What no borrow leads to its path says.
-            if s.route.as_ref().is_some_and(|r| !r.by.is_empty()) {
+            if kept && s.route.as_ref().is_some_and(|r| !r.by.is_empty()) {
                 l.at.route = s.route.clone();
                 if let Some(r) = &mut l.at.route { r.whose = Some(l.dep) }
             }
         } else {
             l.at.below.retain(|b| s.below.contains(b));
-            let same = if let Some(p) = &mut l.at.route && let Some(q) = &s.route {
+            let same = if kept && let Some(p) = &mut l.at.route && let Some(q) = &s.route {
                 p.by.union_with(&q.by);
                 p.of == q.of && p.at == q.at
             } else {

@@ -459,6 +459,15 @@ theorem ofx_noteWrite (q : Place) (ft : Check.Footprint) : OF (Check.noteWrite q
       ofx_bind (ofx_inert (call_inert_paramPath q)) fun _ => ofx_modifyCtx _ (fun _ => rfl) fun _ => rfl
 atom_register ofx ofx_noteWrite
 
+theorem ofx_noteLent (q : Place) (ft : Check.Footprint) : OF (Check.noteLent q ft) := by
+  unfold Check.noteLent
+  ofx_tac
+  all_goals first
+    | exact ofx_inert (call_inert_placeStorage q)
+    | exact ofx_inert (call_inert_paramPath q)
+    | exact ofx_modifyCtx _ (fun _ => rfl) fun _ => rfl
+atom_register ofx ofx_noteLent
+
 theorem ofx_noteHanded (a : Expr) (t : CTy) (os : List Nat) (ft : Check.Footprint) :
     OF (Check.noteHanded a t os ft) := by
   unfold Check.noteHanded Check.noteReachesAll

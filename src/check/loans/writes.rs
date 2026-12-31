@@ -514,11 +514,11 @@ impl Checker<'_> {
             return;
         }
         let own = BTreeSet::from([id]);
-        let mut fields: BTreeSet<usize> = ctx
-            .own_exclusive(flow, &flow.reach(&own))
-            .into_iter()
-            .collect();
-        let outer: BTreeSet<usize> = (fields.iter())
+        let held = flow.reach(&own);
+        let mut fields: BTreeSet<usize> = ctx.own_exclusive(flow, &held).into_iter().collect();
+        // One ended since still tells which it refines.
+        let ended = held.iter().filter_map(|g| ctx.nodes.loan_gens.get(g));
+        let outer: BTreeSet<usize> = (fields.iter().chain(ended))
             .flat_map(|l| ctx.nodes.loans[l].via.iter().copied())
             .collect();
         fields.retain(|l| !outer.contains(l));

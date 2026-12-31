@@ -1,12 +1,9 @@
-// corpus.md §5.L.3 R-loop-reborrow-own-loan ❌ R-Loan, R-Escape: `s = &mut *q` in a loop takes its loan through the previous iteration's, the same loan node; the write `*q` still ends `w`'s loan `&y` whether the loop settles in two passes, three, or from a warm start
+// corpus.md §5.L.3 R-loop-reborrow-own-loan ❌ R-Loan: `s = &mut *q` in a loop takes its loan through the previous iteration's, the same loan node; the write `*q` still ends `w`'s loan `&y` whether the loop settles in two passes, three, or from a warm start
 
-// `q` may be `s`, which points to `y` in the first iteration, so `*q = 5` writes `y` while `w = &y` is live (R-Loan at `*w`); `s` reborrows `t`'s element, which the iteration's end drops (R-Escape). `two` settles in two passes; `three` is `two` with a chain `p2 = p1; p1 = &mut y3` that takes a third; `warm` runs `two`'s loop inside a closure, checked again in each pass of an outer loop from its previous fixpoint (decision 564). Before decision 700 the loan of `&mut *q` counted itself among the loans it refines once a pass ran with `s` holding it, so it was never `q`'s own loan and `y` dropped out of the write's place, and the loop's stability did not look at loans: `two` reported R-Loan, `three` and `warm` did not.
-//~ ERROR R-Loan @20
-//~ ERROR R-Escape @23
-//~ ERROR R-Loan @45
-//~ ERROR R-Escape @48
-//~ ERROR R-Loan @66
-//~ ERROR R-Escape @69
+// `q` may be `s`, which points to `y` in the first iteration, so `*q = 5` writes `y` while `w = &y` is live (R-Loan at `*w`); `s` reborrows `t`'s element and keeps `t`'s loan of `b` past the iteration (decision 17346). `two` settles in two passes; `three` is `two` with a chain `p2 = p1; p1 = &mut y3` that takes a third; `warm` runs `two`'s loop inside a closure, checked again in each pass of an outer loop from its previous fixpoint (decision 564). Before decision 700 the loan of `&mut *q` counted itself among the loans it refines once a pass ran with `s` holding it, so it was never `q`'s own loan and `y` dropped out of the write's place, and the loop's stability did not look at loans: `two` reported R-Loan, `three` and `warm` did not.
+//~ ERROR R-Loan @17
+//~ ERROR R-Loan @42
+//~ ERROR R-Loan @63
 use std::buf::{Buf::with_capacity as buf_with_capacity, Buf::push as buf_push, Buf::get_mut_checked as buf_mut_checked};
 fn two[a: Alloc, fr: Free, pn: Panic]() -> Int {
     let b = buf_with_capacity<Int>[a](1usize);

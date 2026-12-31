@@ -1,10 +1,14 @@
 //! `carry-local` and `carry-param`: what a local or a parameter names goes into a carrier (a struct,
-//! a tuple, an array, a `Buf`, an `Option`, a `Box`, an `Rc`, a `Mutex`), by value or by `&mut`, and
-//! every use of it reads it there. A rule told of a local is often not told of the same storage
-//! behind an element or a field.
+//! a tuple, an array, a `Buf`, an `Option`, a `Box`, an `Rc`, a `Mutex`, what a generic function
+//! answers, or what a callback, a lock or a clause lends to the code after it), by value or by `&mut`,
+//! and every use of it reads it there. `carry-code`: a statement, or the rest of a block, is run by
+//! other code (`RUNNERS`): a closure, a callback, a lock, a clause, a `drop`, a task or a callee that is
+//! handed what it uses. A rule told of a local is often not told of the same storage behind an element
+//! or a field, nor one told of a write here of the same write there.
 //!
-//! They edit a program's tokens, on the surface and in Core W alike, reading names and brackets and no
-//! types; `selfhost/fuzz/carry.weir` has the same two, by the same names, for the self-hosted checker.
+//! They edit a program's tokens, on the surface and in Core W alike, reading names, brackets and the
+//! types that a `let` or a parameter shows; `selfhost/fuzz/carry.weir` has the same three, by the same
+//! names, for the self-hosted checker.
 //! Core W writes a generic's type arguments out, so there a carrier is an array, which needs none, or a
 //! struct where the program says the type.
 
@@ -245,6 +249,21 @@ impl Toks {
         self.before(k) == "mut" || self.is(j, "=") && !self.is(j + 1, "=") && !self.is(j + 1, ">")
     }
 
+    /// Whether a field or a method of what token `k` names is asked for.
+    fn asks_field(&self, k: usize) -> bool {
+        self.is(k + 1, ".") && !self.pair(k + 1, "..")
+    }
+
+    /// The type that a function whose body ends at token `end` answers; `None`: what ends there is
+    /// no function's body, or it answers nothing.
+    fn answer(&self, end: usize) -> Option<String> {
+        let (_, params, body) = (self.fns().into_iter()).find(|f| self.mate[f.2] == end)?;
+        let k = self.mate[params] + 1;
+        let of_head = |&j: &usize| matches!(self.at(j), "with" | "requires" | "ensures");
+        let to = (k..body).find(of_head).unwrap_or(body);
+        self.pair(k, "->").then(|| self.text(k + 2..to))
+    }
+
     /// The commas' parts of what bracket `o` holds.
     fn parts(&self, o: usize) -> Vec<Range<usize>> {
         let (mut out, mut lo, mut i, mut angles) = (Vec::new(), o + 1, o + 1, 0);
@@ -425,11 +444,21 @@ enum Carrier {
     Boxed,
     Rc,
     Mutex,
+    /// As it is, but answered by a generic function.
+    Answered,
+    /// Lent by `&mut` to the rest of the block: by a callback's caller, `F: Fn` or `fn`, by a lock,
+    /// and by a clause.
+    Called,
+    Plain,
+    Locked,
+    Claused,
 }
 
 use Carrier::*;
 
-const CARRIERS: [Carrier; 8] = [Struct, Tuple, Array, Buf, Opt, Boxed, Rc, Mutex];
+const CARRIERS: [Carrier; 13] = [
+    Struct, Tuple, Array, Buf, Opt, Boxed, Rc, Mutex, Answered, Called, Plain, Locked, Claused,
+];
 
 impl Carrier {
     fn name(self) -> &'static str {
@@ -442,7 +471,16 @@ impl Carrier {
             Boxed => "box",
             Rc => "rc",
             Mutex => "mutex",
+            Answered => "answer",
+            Called => "callback",
+            Plain => "fn-callback",
+            Locked => "lock",
+            Claused => "clause",
         }
+    }
+
+    fn lends(self) -> bool {
+        matches!(self, Called | Plain | Locked | Claused)
     }
 
     /// It with `v` in it.
@@ -456,6 +494,12 @@ impl Carrier {
             Boxed => format!("Box::new({v})"),
             Rc => format!("rc({v})"),
             Mutex => format!("mutex({v})"),
+            Answered => format!("cy_id({v})"),
+            // Up to the code that it is lent to.
+            Called => format!("cy_own({v}, "),
+            Plain => format!("cy_lend({v}, "),
+            Locked => format!("mutex({v}).with_lock("),
+            Claused => format!("with CyLender({v}, "),
         }
     }
 
@@ -469,6 +513,7 @@ impl Carrier {
             Boxed => format!("Box<{t}>"),
             Rc => format!("Rc<{t}>"),
             Mutex => format!("Mutex<{t}>"),
+            Answered | Called | Plain | Locked | Claused => t.to_string(),
         }
     }
 
@@ -498,37 +543,77 @@ impl Carrier {
             Boxed | Rc => format!("(*{c})"),
             // The parameter of the callback that its lock hands it to.
             Mutex => format!("(*{c})"),
+            Answered if by_mut => format!("(*{c})"),
+            Answered => c.to_string(),
+            Called | Plain | Locked | Claused => format!("(*{c})"),
         }
     }
 
     /// The capabilities that making it and reaching into it take.
     fn caps(self, slice: bool) -> &'static [&'static str] {
         match self {
-            Struct | Tuple => &[],
+            Struct | Tuple | Answered | Called | Plain | Claused => &[],
             Array if slice => &["Panic"],
             Array => &[],
             Buf => &["Alloc", "Panic"],
             Opt => &["Panic"],
             Boxed | Rc => &["Alloc"],
-            Mutex => &["Lock"],
+            Mutex | Locked => &["Lock"],
         }
     }
 }
 
-/// The items that a carrier needs and `t` lacks.
-fn items(t: &Toks, all: &[&str]) -> String {
+/// What the carriers use: the name of each and the item.
+const ITEMS: [(&str, &str); 6] = [
+    ("Cy", "struct Cy<T> { t: T }"),
+    ("cy_id", "fn cy_id<T>(x: T) -> T { x }"),
+    (
+        "cy_run",
+        "fn cy_run<R, F: Fn() -> R>(f: F) -> R with F::E { f() }",
+    ),
+    (
+        "cy_own",
+        "fn cy_own<T, R: owned, F: Fn(&mut T) -> R>(x: T, f: F) -> R with F::E { f(&mut x) }",
+    ),
+    (
+        "cy_lend",
+        "fn cy_lend<T, R: owned>(x: T, f: fn(&mut T) -> R) -> R { f(&mut x) }",
+    ),
+    (
+        "CyLender",
+        "effect CyLent { fn cy_lent(); } handler CyLender<T>(mut x: T, f: fn(&mut T)) for CyLent { fn cy_lent() { let f = self.f; f(&mut self.x) } }",
+    ),
+];
+
+/// The items that `text`, made of `t`, needs and `t` lacks.
+fn items(t: &Toks, text: &str) -> String {
+    let made = cut(text);
+    let wants = |w: &str| !t.has(w) && made.iter().any(|m| m.text == w);
     let mut out = String::new();
-    let wants = |w: &str| all.iter().any(|a| a.contains(w)) && !t.has(w);
-    if wants("Cy") {
-        out.push_str("struct Cy<T> { t: T }\n");
+    for (name, item) in ITEMS {
+        if wants(name) {
+            out.push_str(item);
+            out.push('\n');
+        }
+    }
+    let imports = |k: usize, w: &str| t.is(k, "use") && t.uses_word(k, w);
+    let mut import = |w: &str, of: &str| {
+        if !(0..t.all.len()).any(|k| imports(k, w)) {
+            out.push_str(&format!("use std::{of}::{{{w}}};\n"));
+        }
+    };
+    if wants("cy_buf") {
+        import("Buf", "buf");
+    }
+    for w in ["Fork", "Pool", "Scope", "Tasks"] {
+        if wants(w) {
+            import(w, "task");
+        }
     }
     if wants("cy_buf") {
         out.push_str(
             "fn cy_buf<T>(x: T) -> Buf<T> with Alloc { let b: Buf<T> = Buf::new(); b.push(x); b }\n",
         );
-        if !(0..t.all.len()).any(|k| t.is(k, "use") && t.uses_word(k, "Buf")) {
-            out.push_str("use std::buf::{Buf};\n");
-        }
     }
     out
 }
@@ -575,9 +660,13 @@ pub fn local(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)
         return core_local(&t, l, eq, end, &uses, held, rng);
     }
     let c = *rng.pick(&CARRIERS)?;
+    if c.lends() {
+        return lent(&t, (l, eq, end), &uses, (c, held));
+    }
     // As what `p` stands for it.
     let of = match c {
-        Mutex => 0,
+        // What is answered as it is has no storage of its own to be borrowed.
+        Mutex | Answered => 0,
         Array | Buf => rng.below(6),
         _ => rng.below(4),
     };
@@ -594,6 +683,8 @@ pub fn local(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)
     } else {
         (e, ty)
     };
+    let by_id = c != Answered && rng.chance(20);
+    let v = if by_id { Answered.of(&v) } else { v };
     let cty = vty.map(|t| c.ty(&t));
     if by_mut {
         put_in(&r, cty, &c.of(&v));
@@ -692,10 +783,69 @@ pub fn local(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)
             "-slice-in-struct"
         ][of],
         if looped { "-each" } else { "" }
-    );
+    ) + if by_id { "-of-answer" } else { "" };
     let text = t.with(puts)?;
-    let more = items(&t, &[&text]);
+    let more = items(&t, &text);
     Some((finished(text, &more), how))
+}
+
+/// `let p = e; …` → `c(e, |p| { … })`, the rest of the block being lent what `p` names.
+fn lent(
+    t: &Toks,
+    (l, eq, end): (usize, usize, usize),
+    uses: &[usize],
+    (c, held): (Carrier, bool),
+) -> Option<(String, String)> {
+    let p = t.at(l + 1);
+    let mut head = String::new();
+    let mut v = t.text(eq + 1..end);
+    if held {
+        let q = t.fresh("cyq");
+        let ty = if t.is(l + 2, ":") {
+            format!(": {}", t.text(l + 3..eq))
+        } else {
+            String::new()
+        };
+        head = format!("let {q}{ty} = {v}; ");
+        v = format!("&mut {q}");
+    }
+    let shut = t.mate[t.around(l)?];
+    // A clause answers nothing: what the block does is put in a local.
+    let out = c == Claused && t.answer(shut).is_some();
+    let (first, set, last) = match (out, c) {
+        (true, _) => (
+            "let cyo = None; ",
+            "cyo = Some({ ",
+            "}) }) { cy_lent() }; cyo.expect(\"c\")",
+        ),
+        (_, Claused) => ("", "", "}) { cy_lent() }"),
+        _ => ("", "", "})"),
+    };
+    let mut puts = vec![
+        put(
+            l..end + 1,
+            format!("{head}{first}{}|{p}| {{ {set}", c.of(&v)),
+        ),
+        put(shut..shut, last),
+    ];
+    for &k in uses {
+        if t.is_ended(k) {
+            return None;
+        }
+        if !t.asks_field(k) {
+            let stars = if held { "**" } else { "*" };
+            puts.push(put(k..k + 1, format!("({stars}{p})")));
+        }
+    }
+    let mut rows = Rows::new();
+    t.needs(l, c.caps(false), &mut rows);
+    if out {
+        t.needs(l, &["Panic"], &mut rows);
+    }
+    t.declare(rows, &mut puts);
+    let text = t.with(puts)?;
+    let more = items(t, &text);
+    Some((finished(text, &more), how(c.name(), held)))
 }
 
 /// `text` with the items `more`, its imports first.
@@ -832,12 +982,13 @@ pub fn param(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)
     }
     let (params, body, i, p, calls) = rng.pick(&sites)?.clone();
     let c = if surface {
-        *rng.pick(&[Struct, Struct, Tuple, Array, Opt, Boxed, Buf])?
+        *rng.pick(&[Struct, Struct, Tuple, Array, Opt, Boxed, Buf, Answered])?
     } else {
         Struct
     };
     let (by, borrow) = *rng.pick(&[("", ""), ("-by-ref", "&"), ("-by-mut", "&mut ")])?;
     let slice = !borrow.is_empty() && matches!(c, Array | Buf) && rng.chance(50);
+    let by_id = surface && c != Answered && rng.chance(20);
     let name = t.at(p.start).to_string();
     // What is lent by `&` may be held by `&mut` instead: the callee has a shared view of the holder.
     let lent = |r: &Range<usize>| t.is(r.start, "&") && !t.is(r.start + 1, "mut");
@@ -883,6 +1034,7 @@ pub fn param(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)
         }
         let (open, shut) = if surface {
             let v = c.of("\u{1}");
+            let v = if by_id { Answered.of(&v) } else { v };
             let (a, b) = v.split_once('\u{1}').expect("one is there");
             (
                 format!("{borrow}{a}{by}"),
@@ -918,11 +1070,589 @@ pub fn param(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)
         if held { "mut-" } else { "" },
         c.name(),
         if slice { "-slice" } else { "" }
-    );
+    ) + if by_id { "-of-answer" } else { "" };
     if !surface {
         let more = core_struct(&t, &ty);
         return Some((text + &more, how));
     }
-    let more = items(&t, &[&text]);
+    let more = items(&t, &text);
     Some((finished(text, &more), how))
+}
+
+/// Who runs a statement in the place of the code it stands in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Runner {
+    /// A closure called where it is made.
+    Named,
+    /// A callback, of an `F: Fn()` and of a `fn()`.
+    Generic,
+    Handed,
+    /// The callback of a lock.
+    Lock,
+    /// A clause and a `drop` that have it as a closure.
+    Clause,
+    Drop,
+    /// A task, of a scope around it, or of one that is made around it and what is after it.
+    Task,
+    Beside,
+    /// A task that a function starts and leaves in such a scope, which is handed what it uses.
+    Left,
+    /// The code itself, beside a task that reads the place it writes, by the name of what is borrowed.
+    Read,
+    /// A function, a clause and a `drop` that are handed what it uses.
+    Callee,
+    Performed,
+    Destroyed,
+    /// The `drop` of a local of a function that is handed it.
+    Ended,
+}
+
+const RUNNERS: [(Runner, &str); 21] = [
+    (Runner::Named, "closure"),
+    (Runner::Generic, "callback"),
+    (Runner::Handed, "fn-callback"),
+    (Runner::Lock, "lock"),
+    (Runner::Clause, "clause-of-closure"),
+    (Runner::Drop, "drop-of-closure"),
+    (Runner::Task, "task"),
+    (Runner::Task, "task"),
+    (Runner::Beside, "task-beside"),
+    (Runner::Beside, "task-beside"),
+    (Runner::Left, "callees-task"),
+    (Runner::Left, "callees-task"),
+    (Runner::Read, "here"),
+    (Runner::Read, "here"),
+    (Runner::Callee, "callee"),
+    (Runner::Callee, "callee"),
+    (Runner::Performed, "clause"),
+    (Runner::Performed, "clause"),
+    (Runner::Destroyed, "drop"),
+    (Runner::Ended, "callees-drop"),
+    (Runner::Ended, "callees-drop"),
+];
+
+/// What a word in a statement asks of the row of who runs it.
+const WANTS: [(&str, &str); 11] = [
+    ("fork", "Fork"),
+    ("yield_now", "Tasks"),
+    ("open", "Tasks"),
+    ("Box", "Alloc"),
+    ("Buf", "Alloc"),
+    ("rc", "Alloc"),
+    ("arc", "Alloc"),
+    ("push", "Alloc"),
+    ("truncate", "Free"),
+    ("with_lock", "Lock"),
+    ("expect", "Panic"),
+];
+
+/// A function: its name, the bracket of its parameters and its body's.
+type Fun = (usize, usize, usize);
+
+/// A local that a statement uses and who runs it is handed: how, what is said before the statement
+/// for it, of what type, and what stands before and after its name where its fields and where it
+/// itself is asked for.
+#[derive(Default)]
+struct Local {
+    name: String,
+    before: Option<Put>,
+    given: String,
+    ty: String,
+    field: &'static str,
+    whole: (&'static str, &'static str),
+}
+
+impl Toks {
+    /// The row of what runs `at`, of `f`, as ` with A, B`, or nothing.
+    fn row_of(&self, f: Fun, at: Range<usize>, rng: &mut Rng) -> String {
+        let clause = self.in_handler(f.0);
+        let mut all: Vec<&str> = Vec::new();
+        // What it does not say itself it does not need, but for what a `with` in it installs.
+        let says = |w: &str| {
+            !matches!(w, "Alloc" | "Free" | "Lock" | "Panic")
+                || clause
+                || (self.mate[f.1]..f.2).any(|k| self.is(k, w))
+        };
+        let mut add = |w| {
+            if !all.contains(&w) && says(w) {
+                all.push(w);
+            }
+        };
+        for k in at.clone() {
+            (WANTS.iter().filter(|(w, _)| self.is(k, w))).for_each(|(_, c)| add(c));
+            // An index may be past the end.
+            let word = |w: &str| w.starts_with(|c: char| c == '_' || c.is_alphanumeric());
+            let held = matches!(self.before(k), ")" | "]") || word(self.before(k));
+            if self.is(k, "[") && k > at.start && held {
+                add("Panic");
+            }
+        }
+        for (n, params, body) in self.fns() {
+            if self.in_handler(n) || self.uses_called(n, at.clone()).is_empty() {
+                continue;
+            }
+            let of = (self.mate[params]..body).skip_while(|&k| !self.is(k, "with"));
+            for k in of {
+                let upper = self.at(k).starts_with(|c: char| c.is_ascii_uppercase());
+                if upper && !self.is(k + 1, ":") && self.before(k) != ":" {
+                    add(self.at(k));
+                }
+            }
+        }
+        for e in (0..self.all.len()).filter(|&e| self.is(e, "effect")) {
+            let Some(b) = self.find(e, &["{"]) else {
+                continue;
+            };
+            let performs = |n: usize| !self.uses_called(n + 1, at.clone()).is_empty();
+            if (b..self.mate[b]).any(|n| self.is(n, "fn") && performs(n)) {
+                add(self.at(e + 1));
+            }
+        }
+        // What a method asks is not told here.
+        let asks =
+            |k: usize| self.is(k, ".") && self.is(k + 2, "(") && !self.is(k + 1, "with_lock");
+        let odds = if at.clone().any(asks) { 40 } else { 5 };
+        for w in ["Alloc", "Free", "Panic"] {
+            if rng.chance(odds) {
+                add(w);
+            }
+        }
+        if all.is_empty() {
+            return String::new();
+        }
+        format!(" with {}", all.join(", "))
+    }
+
+    /// Where the local or the parameter of `f` that token `k` names is given that name, last before it.
+    fn bound(&self, f: Fun, k: usize) -> Option<usize> {
+        (f.1..k).rev().find(|&j| {
+            let is_param = j < f.2 && self.is(j + 1, ":") && matches!(self.before(j), "(" | ",");
+            self.is(j, self.at(k)) && (is_param || self.before(j) == "let")
+        })
+    }
+
+    /// The type of what `at` says, as far as it can be told without the program's.
+    fn told(&self, f: Fun, at: Range<usize>, deep: u32) -> Option<String> {
+        if deep == 0 || at.is_empty() {
+            return None;
+        }
+        let (lo, hi) = (at.start, at.end);
+        let of = |r: Range<usize>| self.told(f, r, deep - 1);
+        if self.is(lo, "&") {
+            let (by, at) = if self.is(lo + 1, "mut") {
+                ("&mut ", lo + 2)
+            } else {
+                ("&", lo + 1)
+            };
+            // `&mut *r` is another `r`.
+            if self.is(at, "*") {
+                let r = of(at + 1..hi)?;
+                let inner = r.strip_prefix("&mut ").or_else(|| r.strip_prefix('&'))?;
+                return Some(format!("{by}{inner}"));
+            }
+            return Some(format!("{by} {}", of(at..hi)?));
+        }
+        if hi == lo + 1 {
+            let w = self.at(lo);
+            return match w {
+                "true" | "false" => Some("Bool".to_string()),
+                _ if w.bytes().all(|c| c.is_ascii_digit()) => Some("Int".to_string()),
+                _ if self.is_name(lo) => self.type_of(f, lo, deep - 1),
+                _ => None,
+            };
+        }
+        // A bracket at the end holds the rest.
+        let open = self.mate[hi - 1];
+        if hi - 1 <= open || open < lo {
+            return None;
+        }
+        let ps = self.parts(open);
+        let first = ps.first()?.clone();
+        if open == lo {
+            return match self.at(lo) {
+                "[" => Some(format!("[{}; {}]", of(first)?, ps.len())),
+                "(" if ps.len() > 1 => {
+                    let all: Option<Vec<String>> = ps.into_iter().map(of).collect();
+                    Some(format!("({})", all?.join(", ")))
+                }
+                _ => None,
+            };
+        }
+        if self.is(open, "{") && open == lo + 1 {
+            if self.is(lo, "Cy") {
+                return Some(format!("Cy<{}>", of(first.start + 2..first.end)?));
+            }
+            // A struct of the program that takes no type.
+            let plain = (1..self.all.len()).any(|k| {
+                self.is(k, self.at(lo)) && self.before(k) == "struct" && !self.is(k + 1, "<")
+            });
+            return plain.then(|| self.at(lo).to_string());
+        }
+        let held = |c: &str| Some(format!("{c}<{}>", of(first.clone())?));
+        match (self.is(open, "("), self.at(lo), open - lo) {
+            (true, "Box", 4) => held("Box"),
+            (true, "rc", 1) => held("Rc"),
+            (true, "arc", 1) => held("Arc"),
+            (true, "mutex", 1) => held("Mutex"),
+            (true, "Some", 1) => held("Option"),
+            (true, "cy_buf", 1) => held("Buf"),
+            (true, "cy_id", 1) => of(first),
+            _ => None,
+        }
+    }
+
+    /// The type of the local or parameter of `f` that token `k` names.
+    fn type_of(&self, f: Fun, k: usize, deep: u32) -> Option<String> {
+        let at = self.bound(f, k)?;
+        if at < f.2 {
+            let p = self.parts(f.1).into_iter().find(|p| p.start == at)?;
+            return Some(self.text(at + 2..p.end));
+        }
+        let eq = self.find(at, &["="])?;
+        if self.is(at + 1, ":") {
+            return Some(self.text(at + 2..eq));
+        }
+        self.told(f, eq + 1..self.find(eq, &[";"])?, deep)
+    }
+
+    /// The place that `at`, an assignment, writes: of an `&mut` of a local, by that local's name.
+    fn written(&self, f: Fun, at: Range<usize>) -> Option<String> {
+        let eq = self.find(at.start, &["="])?;
+        let k = at.start + usize::from(self.is(at.start, "*"));
+        if at.end <= eq || self.is(eq + 1, "=") || !self.is_name(k) {
+            return None;
+        }
+        let of = self.bound(f, k).and_then(|b| self.find(b, &["="]));
+        if let Some(of) = of.filter(|&of| self.is(of + 1, "&") && self.is(of + 2, "mut")) {
+            let end = self.find(of, &[";"])?;
+            return Some(self.text(of + 3..end) + &self.text(k + 1..eq));
+        }
+        Some(self.text(at.start..eq))
+    }
+
+    /// The statement at `lo`, or one that it is in, after token `at`: a task may outlive what is
+    /// made in the block that starts it.
+    fn outer(&self, at: usize, lo: usize, rng: &mut Rng) -> usize {
+        let mut best = lo;
+        while rng.chance(70) {
+            let Some((st, _)) = self.around(best).and_then(|o| self.stmt(o)) else {
+                break;
+            };
+            if st.start <= at || best <= st.start || self.is(st.start, "let") {
+                break;
+            }
+            best = st.start;
+        }
+        best
+    }
+
+    /// The locals of `f` that `at` uses, each once; `None`: the type of one is not told.
+    fn used(&self, f: Fun, at: Range<usize>, rng: &mut Rng) -> Option<Vec<Local>> {
+        let mut out: Vec<Local> = Vec::new();
+        for k in at.clone() {
+            if self.is(k, "self") {
+                return None;
+            }
+            let label = self.is(k + 1, ":") && !self.pair(k + 1, "::");
+            if !self.is_name(k) || self.is(k + 1, "(") || self.before(k) == "." || label {
+                continue;
+            }
+            let name = self.at(k).to_string();
+            if out.iter().any(|h| h.name == name) {
+                continue;
+            }
+            let Some(b) = self.bound(f, k) else {
+                // A pattern's, or a closure's parameter: of what type is not told.
+                if (f.1..at.start).any(|j| self.is(j, &name) && self.before(j) != ".") {
+                    return None;
+                }
+                continue;
+            };
+            if at.start <= b {
+                continue;
+            }
+            let ty = self.type_of(f, k, 5)?;
+            let written = (self.uses(k, at.clone()).iter()).any(|&u| self.writes(u));
+            out.push(
+                if self.uses(k, at.clone()).iter().any(|&u| self.is_ended(u)) {
+                    // What is ended there is given up here.
+                    Local {
+                        given: name.clone(),
+                        name,
+                        ty,
+                        ..Local::default()
+                    }
+                } else if ty.starts_with("&mut ") && rng.chance(50) {
+                    // Itself, or a reborrow: the one is handed on, the other lent.
+                    let given = if rng.chance(50) {
+                        name.clone()
+                    } else {
+                        format!("&mut *{name}")
+                    };
+                    Local {
+                        name,
+                        given,
+                        ty,
+                        ..Local::default()
+                    }
+                } else if ty.starts_with('&') && !written && rng.chance(40) {
+                    Local {
+                        given: name.clone(),
+                        name,
+                        ty,
+                        ..Local::default()
+                    }
+                } else {
+                    let by = if written || rng.chance(60) {
+                        "&mut "
+                    } else {
+                        "&"
+                    };
+                    if rng.chance(40) {
+                        // One borrow deeper, in a struct that ends with the statement, or with the block.
+                        let made = format!("Cy {{ t: &mut {name} }}");
+                        let (before, held) = if rng.chance(50) {
+                            let cy = format!("{}_{}", self.fresh("cyw"), out.len());
+                            {
+                                let at = self.outer(b, at.start, rng);
+                                (Some(put(at..at, format!("let {cy} = {made}; "))), cy)
+                            }
+                        } else {
+                            (None, made)
+                        };
+                        Local {
+                            before,
+                            given: format!("{by}{held}"),
+                            ty: format!("{by}Cy<&mut {ty}>"),
+                            name,
+                            field: ".t",
+                            whole: ("(*", ".t)"),
+                        }
+                    } else {
+                        Local {
+                            given: format!("{by}{name}"),
+                            // `&&` is no type.
+                            ty: format!("{by} {ty}"),
+                            name,
+                            whole: ("(*", ")"),
+                            ..Local::default()
+                        }
+                    }
+                },
+            );
+        }
+        (1..=3).contains(&out.len()).then_some(out)
+    }
+}
+
+/// The scope that the task of a step is in. The code after it yields once, as the body of a `Pool` is
+/// else not beside its tasks.
+const SCOPE: &str = "with Pool(slots(), 2, atomic(false)) { with Scope(open()) { ";
+
+/// `s;` → what runs it, of `RUNNERS`, or a block's `s; …` from there to its end. How: who.
+pub fn code(src: &str, surface: bool, rng: &mut Rng) -> Option<(String, String)> {
+    let t = Toks::of(src, surface)?;
+    let fns = t.fns();
+    let f = *rng.pick(&fns)?;
+    // What a carrier needs is not to be tried.
+    if t.at(f.0).starts_with("cy_") || t.at(f.0).contains("__std__") || t.mate[f.2] < f.2 + 2 {
+        return None;
+    }
+    // Half are assignments: what breaks a loan or races most often is one.
+    let two =
+        |k: usize| matches!(t.at(k + 1), "=" | ">") || matches!(t.before(k), "=" | "!" | "<" | ">");
+    let sets: Vec<usize> = (f.2 + 1..t.mate[f.2])
+        .filter(|&k| t.is(k, "=") && !two(k))
+        .collect();
+    let at = match rng.pick(&sets) {
+        Some(&k) if rng.chance(50) => k,
+        _ => f.2 + 1 + rng.below(t.mate[f.2] - f.2 - 1),
+    };
+    let (st, mut ended) = t.stmt(at)?;
+    let (lo, mut hi) = (st.start, st.end);
+    if lo < f.2 || hi <= lo || matches!(t.at(lo), "return" | "break" | "continue" | "use" | "fn") {
+        return None;
+    }
+    // What a `let` names is asked for after it.
+    if t.is(lo, "let") || rng.chance(25) {
+        hi = t.mate[t.around(lo)?];
+        ended = false;
+    }
+    let body = t.text(lo..hi);
+    let end = if ended { ";" } else { "" };
+    if !surface {
+        let cy = t.fresh("cyf");
+        let put = put(
+            lo..hi,
+            format!("{{ let {cy} = || -> Unit {{ {body}; () }}; {cy}(); () }}"),
+        );
+        return Some((ended.then(|| t.with(vec![put]))??, "closure".to_string()));
+    }
+    let (r, who) = *rng.pick(&RUNNERS)?;
+    let row = t.row_of(f, lo..hi, rng);
+    // What a function answers there, and code that has it in a local, for who answers nothing.
+    let ty = if ended { None } else { t.answer(hi) };
+    let to = (ty.as_ref()).map_or(String::new(), |ty| format!(" -> {ty}"));
+    let code = format!("{{ {body}{end} }}");
+    let (first, kept, last) = if ty.is_some() {
+        (
+            "let cyo = None; ",
+            format!("{{ cyo = Some({code}) }}"),
+            "; cyo.expect(\"c\")",
+        )
+    } else {
+        ("", code.clone(), "")
+    };
+    let mut rows = Rows::new();
+    let mut puts = Vec::new();
+    if ty.is_some() && matches!(r, Runner::Clause | Runner::Drop) {
+        t.needs(lo, &["Panic"], &mut rows);
+    }
+    // A number that no name of an earlier one has.
+    let names = ["cyn", "_cyn", "cyf", "CyEnds", "CyDoes"];
+    let k = (1..).find(|k| !names.iter().any(|w| t.has(&format!("{w}{k}"))))?;
+    let mut item = String::new();
+    let made = match r {
+        Runner::Named => format!("{{ let cyf{k} = || {code}; cyf{k}() }}"),
+        Runner::Generic => format!("cy_run(|| {code})"),
+        Runner::Handed => {
+            let (g, to) = if ended { ("", "") } else { ("<R>", " -> R") };
+            item = format!("fn cyn{k}{g}(f: fn(){to}{row}){to}{row} {{ f() }}");
+            format!("cyn{k}(|| {code})")
+        }
+        Runner::Lock => {
+            t.needs(lo, &["Lock"], &mut rows);
+            format!("mutex(0).with_lock(|_cy| {code})")
+        }
+        Runner::Task if !t.has("fork") => return None,
+        Runner::Task => format!("fork(|| {code})"),
+        Runner::Clause => {
+            item = format!(
+                "effect CyGo{k} {{ fn cyn{k}(); }} handler CyDoes{k}(f: fn(){row}) for CyGo{k}{row} {{ fn cyn{k}() {{ let f = self.f; f() }} }}"
+            );
+            format!("{first}with CyDoes{k}(|| {kept}) {{ cyn{k}() }}{last}")
+        }
+        Runner::Drop => {
+            item = format!(
+                "struct CyEnds{k}: destruct {{ f: fn(){row} }} drop{row} {{ let f = self.f; f() }}"
+            );
+            format!("{first}{{ let _cyn{k} = CyEnds{k} {{ f: || {kept} }}; }}{last}")
+        }
+        Runner::Beside => {
+            // Only what a `;` ends has something after it.
+            if !ended {
+                return None;
+            }
+            let last = t.mate[t.around(lo)?];
+            t.needs(lo, &["Alloc", "Reactor", "Sys", "Threads"], &mut rows);
+            if t.answer(last).is_some() {
+                t.needs(lo, &["Panic"], &mut rows);
+            }
+            puts.push(put(last..last, "} }"));
+            format!("{SCOPE}fork(|| {code}); yield_now()")
+        }
+        Runner::Read if !ended => return None,
+        Runner::Read => body.clone(),
+        // A `drop` answers nothing.
+        Runner::Destroyed | Runner::Ended if ty.is_some() => return None,
+        Runner::Left if !ended => return None,
+        Runner::Callee | Runner::Left | Runner::Performed | Runner::Destroyed | Runner::Ended => {
+            let mut all = t.used(f, lo..hi, rng)?;
+            // A type parameter that one of them may name is a function's too, and none of the others'.
+            let generic = t.text(f.0 + 1..t.past_types(f.0 + 1));
+            if !generic.is_empty() && !matches!(r, Runner::Callee | Runner::Left) {
+                return None;
+            }
+            puts.extend(all.iter_mut().filter_map(|h| h.before.take()));
+            // The code as it stands there: a value that is lent is read through its borrow.
+            let of = if matches!(r, Runner::Destroyed | Runner::Ended) {
+                "self."
+            } else {
+                ""
+            };
+            let mut there = String::new();
+            for j in lo..hi {
+                if j != lo && !t.all[j].glued {
+                    there.push(' ');
+                }
+                let w = t.at(j);
+                let label = t.is(j + 1, ":") && !t.pair(j + 1, "::");
+                match all.iter().find(|h| h.name == w) {
+                    Some(h) if t.before(j) != "." && !label => {
+                        there.push_str(&if t.asks_field(j) {
+                            format!("{of}{w}{}", h.field)
+                        } else {
+                            format!("{}{of}{w}{}", h.whole.0, h.whole.1)
+                        });
+                    }
+                    _ => there.push_str(w),
+                }
+            }
+            let list = |say: &dyn Fn(&Local) -> String| {
+                all.iter().map(say).collect::<Vec<String>>().join(", ")
+            };
+            let ps = list(&|h| format!("{}: {}", h.name, h.ty));
+            let given = list(&|h| h.given.clone());
+            match r {
+                Runner::Left => {
+                    let last = t.mate[t.around(lo)?];
+                    t.needs(lo, &["Alloc", "Reactor", "Sys", "Threads"], &mut rows);
+                    if t.answer(last).is_some() {
+                        t.needs(lo, &["Panic"], &mut rows);
+                    }
+                    puts.push(put(last..last, "} }"));
+                    // What the task needs is the callee's to have too.
+                    let with = if row.is_empty() { " with" } else { "," };
+                    item = format!(
+                        "fn cyn{k}{generic}({ps}){row}{with} Fork {{ fork(|| {{ {there}{end} }}) }}"
+                    );
+                    format!("{SCOPE}cyn{k}({given}); yield_now()")
+                }
+                Runner::Callee => {
+                    item = format!("fn cyn{k}{generic}({ps}){to}{row} {{ {there}{end} }}");
+                    format!("cyn{k}({given})")
+                }
+                Runner::Performed => {
+                    let names = list(&|h| h.name.clone());
+                    item = format!(
+                        "effect CyGo{k} {{ fn cyn{k}({ps}){to}; }} handler CyDoes{k} for CyGo{k}{row} {{ fn cyn{k}({names}) {{ {there}{end} }} }}"
+                    );
+                    format!("with CyDoes{k} {{ cyn{k}({given}) }}")
+                }
+                Runner::Ended => {
+                    let same = list(&|h| format!("{0}: {0}", h.name));
+                    item = format!(
+                        "struct CyEnds{k}: destruct {{ {ps} }} drop{row} {{ {there}{end} }} fn cyn{k}({ps}){row} {{ let _cyn = CyEnds{k} {{ {same} }}; }}"
+                    );
+                    format!("cyn{k}({given})")
+                }
+                _ => {
+                    let fields = list(&|h| format!("{}: {}", h.name, h.given));
+                    item = format!(
+                        "struct CyEnds{k}: destruct {{ {ps} }} drop{row} {{ {there}{end} }}"
+                    );
+                    format!("{{ let _cyn{k} = CyEnds{k} {{ {fields} }}; }}")
+                }
+            }
+        }
+    };
+    // Any but a task may run beside one that reads the place written.
+    let task = matches!(r, Runner::Beside | Runner::Left | Runner::Task);
+    let beside = r == Runner::Read || ended && !task && rng.chance(25);
+    let read = if beside { t.written(f, lo..hi) } else { None };
+    let (made, who) = match read {
+        Some(at) => {
+            t.needs(lo, &["Alloc", "Reactor", "Sys", "Threads"], &mut rows);
+            let beside =
+                format!("{SCOPE}fork(|| {{ let _cyz = {at}; }}); yield_now(); {made}; }} }}");
+            (beside, format!("{who}-beside-a-task"))
+        }
+        None if r == Runner::Read => return None,
+        None => (made, who.to_string()),
+    };
+    puts.push(put(lo..hi, made));
+    t.declare(rows, &mut puts);
+    let text = t.with(puts)? + &item + "\n";
+    let more = items(&t, &text);
+    Some((finished(text, &more), who))
 }

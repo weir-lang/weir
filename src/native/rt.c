@@ -7116,8 +7116,8 @@ int64_t weir_rt_sim_full(const WeirPending *p) {
 // an op not enabled cancels it; else `finish` with `x` fails a faultable op with errno `x`
 // (FINISH_FAIL) or moves `1 + x mod (m - 1)` of the `m > 1` bytes a byte op would move
 // (FINISH_SHORT). On an enabled `Reactor` op the next `--coins` answer picks the request or the
-// completion, the interpreter's `device-cancel` choice, so by default the completion wins. Under
-// the runtime lock.
+// completion, the interpreter's `device-cancel` choice, so by default the completion wins; a timed
+// park before its deadline is not enabled. Under the runtime lock.
 static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x) {
     WeirSlot *s = slot_at(rt, i);
     __atomic_sub_fetch(&rt->inflight, 1, __ATOMIC_SEQ_CST);
@@ -7125,6 +7125,7 @@ static void inflight_complete(WeirSlotsRt *rt, int64_t i, int finish, int64_t x)
     // A wake that answered `true` is never undone by a cancel (R-Device clause 6).
     if (s->once && s->cancel && !s->woken &&
         (s->pend.op == WEIR_DEV_TIMEOUT || !weir_rt_sim_enabled(&s->pend) ||
+         (s->pend.op == WEIR_DEV_PARK_TIMEOUT && weir_rt_sim_now() < s->pend.y) ||
          (!__atomic_load_n(&s->loopback, __ATOMIC_RELAXED) && coin_answer()))) {
         // A cancelled op, or any cancelled sleep, is not run; its continuation is cancelled. A close
         // still closes its descriptor (the interpreter's `device_io` on cancel).

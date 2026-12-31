@@ -243,7 +243,7 @@ impl Checker<'_> {
             return None;
         }
         // Another closure, called or handed on, reaches what that one does.
-        let mut code = |x: usize, out: &mut Lent| -> Option<()> {
+        let code = |x: usize, out: &mut Lent| -> Option<()> {
             let l = &ctx.locals[x];
             let c = l.closure.as_deref()?;
             self.captures(ctx, flow, c, flow.origins(x), out)
