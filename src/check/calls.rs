@@ -2283,16 +2283,6 @@ impl<'p> Checker<'p> {
             );
         }
         msg.push_str(": the code receiving them takes them for distinct storage");
-        // What an earlier call may have kept of it, as no signature says that it does not.
-        let kept = (g.reach.iter())
-            .flat_map(|&h| flow.origins(h))
-            .filter(|l| {
-                (ctx.nodes.loans.get(l)).is_some_and(|l| common.iter().any(|x| l.base.contains(x)))
-            })
-            .find_map(|l| ctx.nodes.kept_by.get(l));
-        if let Some(by) = kept {
-            let _ = write!(msg, "; {} reaches them by an earlier call of {by}", who(j));
-        }
         // A holder that borrows only in boxed closures: by type, since a `dyn` box marked `&`
         // may capture `&` copies (R-Dyn clause 3), as Rust's `Box<dyn Fn + 'a>`.
         let boxed = (common.iter()).find_map(|&x| {
@@ -2306,6 +2296,23 @@ impl<'p> Checker<'p> {
                 msg,
                 "; {h} may hold a borrow of {x} only in {f}, whose boxed closures' type is marked `+ &` and so may capture `&` copies, so a call handed both may have left one there: drop the `+ &` if they capture no borrow, hand {h} and a borrow of {x} to separate calls, or keep the boxed closures in storage of their own"
             );
+        } else {
+            // What an earlier call may have kept of it, as no signature says that it does not.
+            let lends = |l: &&usize| {
+                (ctx.nodes.loans.get(l)).is_some_and(|l| common.iter().any(|x| l.base.contains(x)))
+            };
+            let kept = (g.reach.iter())
+                .flat_map(|&h| flow.origins(h))
+                .filter(lends)
+                .find_map(|l| ctx.nodes.kept_by.get(l));
+            if let Some(by) = kept {
+                let them = if common.len() == 1 { "it" } else { "them" };
+                let _ = write!(
+                    msg,
+                    "; {} reaches {them} by an earlier call of {by}",
+                    who(j)
+                );
+            }
         }
         (msg, owned)
     }

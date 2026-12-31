@@ -3379,6 +3379,10 @@ impl<'p> Checker<'p> {
     }
 }
 
+/// What R-Store says of a borrow stored where nothing here sees it end.
+pub(super) const UNCONFINED: &str =
+    "a borrow is stored outside local storage, where its origin cannot be confined";
+
 /// Origins a store hands storage that already holds them, and only through that storage: a
 /// callee given `&mut r` that stores into `r` what `r` points at stores nothing new there
 /// (`write_back`), so `holders` gain none of `origins` from it.
@@ -3522,6 +3526,8 @@ impl<'p> Checker<'p> {
     /// A store at `span` of a borrow of `origins` in `h`, made by drop glue: none is made in what
     /// outlives the glue, whatever it borrows (what ends with the glue is `gain_origins`'s to
     /// report): that is the caller's storage, who sees no call that says so (R-Store clause 19).
+    /// One behind a field may be into a payload that a write ends, which the exit tells of
+    /// (`leave_self`), so it is told after that (`check_drop_body`).
     pub(super) fn glue_store(
         &mut self,
         ctx: &Ctx,
@@ -3545,9 +3551,12 @@ impl<'p> Checker<'p> {
             .left_behind(flow, reached.iter().copied(), OpResult::default())
             .is_none()
         {
-            let msg =
-                "a borrow is stored outside local storage, where its origin cannot be confined";
-            self.err(Rule::Store, span, msg);
+            match ctx.locals[h].kind {
+                LocalKind::State => self.err(Rule::Store, span, UNCONFINED),
+                _ => {
+                    self.glue_stores.insert(span);
+                }
+            }
         }
     }
 

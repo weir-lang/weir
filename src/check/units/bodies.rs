@@ -988,7 +988,12 @@ impl<'p> Checker<'p> {
         }
         // What it stores behind `self`'s fields outlives it; glue never aborts (R-DropRow).
         let who = format!("the drop glue of `{}`", s.name);
-        self.leave_self(&ctx, &[(&flow, fixed())], &who, &s.fields);
+        let told = self.leave_self(&ctx, &[(&flow, fixed())], &who, &s.fields);
+        for at in std::mem::take(&mut self.glue_stores) {
+            if !told {
+                self.err(Rule::Store, at, crate::check::expr::UNCONFINED);
+            }
+        }
         if !eff.aborts.is_empty() {
             self.err_blamed(
                 Rule::DropRow,

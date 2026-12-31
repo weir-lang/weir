@@ -1055,8 +1055,13 @@ impl<'p> Checker<'p> {
                     unknown = true;
                 }
                 _ => {
-                    // An `&mut` it holds may be of what a borrow here reaches.
-                    if self.shows_mut(ty) {
+                    // An `&mut` it holds may be of what a borrow here reaches; one that is no
+                    // more than an `&mut` writes beside every borrow here (R-Loan).
+                    let held = match ty {
+                        Ty::Borrow(Mutability::Mut, u, _) => u,
+                        t => t,
+                    };
+                    if self.shows_mut(held) {
                         let o = &origins[i];
                         writes.extend(self.value_writes(ctx, flow, (&None, ty, o), ws));
                     }

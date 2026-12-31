@@ -331,6 +331,9 @@ struct Checker<'p> {
     /// calls, beside what writes region storage, one of the two in a task that may run on another
     /// thread, a closure's own parameters among them (`note_beside_tasks`, R-Spawn clause 28).
     beside_tasks: BesideTasks,
+    /// Where the drop glue checked now stores a borrow in what its fields lead to
+    /// (`glue_store`): R-Store, unless its exit says of a shape that it stored there.
+    glue_stores: BTreeSet<Span>,
     /// In a function's body instance, or a clause's check (`check_clause`): each callback
     /// parameter (by name) an abort out of whose closure code on its path carries across a move
     /// of the task, with the move's fact (`defer_callback_abort`). What that abort carries is the
@@ -1083,6 +1086,7 @@ impl<'p> Checker<'p> {
             frame_holds: None,
             abort_holds: None,
             beside_tasks: BesideTasks::new(),
+            glue_stores: BTreeSet::new(),
             cb_abort_holds: None,
             checking: None,
             ways: HashMap::new(),
