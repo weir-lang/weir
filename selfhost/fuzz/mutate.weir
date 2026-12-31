@@ -56,12 +56,14 @@ pub enum Edit: forget copy {
     CarryParam,
     // A statement is run by other code: a callback, a lock, a clause, a `drop`, a task, a callee.
     CarryCode,
+    // What a body reads goes into a `const` among its statements.
+    CarryConst,
 }
 
 impl Eq for Edit = DeriveEq;
 impl Ordinal for Edit = DeriveOrdinal;
 
-pub const EDITS: [(Edit, Str, u32); 27] = [
+pub const EDITS: [(Edit, Str, u32); 28] = [
     (Edit::Drop, "drop", 6),
     (Edit::Copy, "copy", 10),
     (Edit::Move, "move", 12),
@@ -89,6 +91,7 @@ pub const EDITS: [(Edit, Str, u32); 27] = [
     (Edit::CarryLocal, "carry-local", 5),
     (Edit::CarryParam, "carry-param", 5),
     (Edit::CarryCode, "carry-code", 5),
+    (Edit::CarryConst, "carry-const", 2),
 ];
 
 impl Edit {
@@ -120,15 +123,19 @@ pub fn carried(t: &mut Toks, from: &Toks, surface: Bool) -> Buf<Edit> with Rando
     let most = if chance(0.4) { 1 } else if chance(0.8) { 2 } else { 3 };
     for _ in 0..most {
         let Some(s) = Shape::of(t) else { return done };
-        let e = one(
-            &[
-                Edit::CarryLocal,
-                Edit::CarryLocal,
-                Edit::CarryParam,
-                Edit::CarryCode,
-                Edit::CarryCode,
-            ],
-        ) ?? Edit::CarryLocal;
+        let e = if chance(0.1) {
+            Edit::CarryConst
+        } else {
+            one(
+                &[
+                    Edit::CarryLocal,
+                    Edit::CarryLocal,
+                    Edit::CarryParam,
+                    Edit::CarryCode,
+                    Edit::CarryCode,
+                ],
+            ) ?? Edit::CarryLocal
+        };
         if edit(t, &s, e, from, surface) { done.push(e) }
     };
     if chance(0.25) { done.append(&mut mutate(t, from, surface)) };
@@ -485,6 +492,7 @@ fn edited(t: &mut Toks, s: &Shape, e: Edit, from: &Toks, surface: Bool) -> Optio
         CarryLocal => carry::local(t, s, surface)?,
         CarryParam => carry::param(t, s, surface)?,
         CarryCode => carry::code(t, s, surface)?,
+        CarryConst => carry::constant(t, s, surface)?,
         Attribute => attribute(t, s)?,
         OpKind => {
             let all: Buf<usize> = Buf::new();
