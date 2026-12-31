@@ -37,6 +37,7 @@ use check::operands;
 use check::operands::{Lent};
 use check::origin;
 use check::origin::{Callee, Called, InstId, NONE, ValId, installed_at, number};
+use check::pair;
 use check::path::{SELF, is_inline};
 use check::report::{Checking, Rule};
 use check::row::{Unit_, may_end};
@@ -365,6 +366,7 @@ fn put_in(cx: &mut Cx, r: &mut Run, s: &Spot, p: ValId, hs: &[Held], whole: Bool
     if whole && let Some(t) = u && let Some((d, beside)) = r.u.sole(cx, s, t) && beside.is_empty() {
         r.u.web.clears(&mut r.u.now, d)
     };
+    for d in &s.base { if r.u.is_storage(d) { pair::moves_in(cx, r, d, hs) } };
     lands(cx, r, &s.base, u, hs)
 }
 
@@ -1232,11 +1234,29 @@ fn met(cx: &mut Cx, r: &Run, a: &Arg, b: &Arg) -> Bool with Alloc, Panic {
 }
 
 // Whether `a` writes what `b` reaches beside the storage `out`, where they are apart.
-fn collide(r: &Run, a: &Arg, b: &Arg, out: &BitSet<Dep>) -> Bool with Panic {
+fn collide(r: &Run, a: &Arg, b: &Arg, out: &BitSet<Dep>) -> Bool with Alloc, Panic {
     a.writes.iter().any(|d| {
         !out.contains(d) && { b.reach.contains(d) || lies(r, d, &b.reach, out) }
     })
         || b.reach.iter().any(|d| !out.contains(d) && lies(r, d, &a.writes, out))
+        || among(r, &a.writes, &b.reach, out)
+}
+
+// Whether some elements that a loan of `writes` is of are some that one of `reach` is of, but `apart`: who
+// holds them has no sign of the storage they lie in but that loan.
+fn among(r: &Run, writes: &BitSet<Dep>, reach: &BitSet<Dep>, apart: &BitSet<Dep>) -> Bool with
+    Alloc,
+    Panic,
+{
+    for d in writes {
+        let l = r.u.loan(d) ?? continue;
+        if !l.excl || l.at.part.is_none() || apart.contains(d) { continue };
+        for x in reach {
+            let m = r.u.loan(x) ?? continue;
+            if m.at.part.is_some() && !apart.contains(x) && r.u.overlaps(&l.at, &m.at) { return true }
+        }
+    };
+    false
 }
 
 // Whether `d` is some elements of storage in `of`, but `apart`.
