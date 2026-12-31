@@ -85,7 +85,8 @@ pub struct Origin: forget copy {
     // Where the holder got it, and the call by name that handed it to the closure that did.
     pub line: u32,
     pub passed: Option<u32>,
-    // Whether, of a node that stands for what lies behind it too, it is that.
+    // Whether, of a node that stands for what lies behind it too, it is that; of an instance, whether the
+    // holder is one that was given it, and no field of that leads there.
     pub deep: Bool,
 }
 
@@ -213,8 +214,8 @@ pub effect Along {
 }
 
 // The most rows a unit is followed with, rounds its graph is gone over, and borrows a place passes.
-const MOST: usize = 20_000;
-const ROUNDS: usize = 24;
+const MOST: usize = 1_000_000;
+const ROUNDS: usize = 1_000;
 const HOPS: usize = 8;
 
 impl Nodes {
@@ -367,14 +368,17 @@ impl Nodes {
         if let Node::Local(l) = by {
             met.insert(l);
         };
-        for l in shut {
+        // Each of `shut` in its turn, where that has come to it by then: few of a long unit's are.
+        let from = 0u32;
+        loop {
             for o in &out[read..] {
                 if let Node::Local(l) = o.node {
                     met.insert(l);
                 }
             };
             read = out.len();
-            if !met.contains(l) { continue };
+            let l = met.iter().find(|l| from <= l.0 && shut.contains(*l)) ?? break;
+            from = l.0 + 1;
             let t = cx.local_of(l).ty;
             self.named(cx, t, &mut out);
             for &r in &own_regions(cx, t) {
@@ -382,6 +386,21 @@ impl Nodes {
             }
         };
         out.retain(|o| !(o.node is Node::Lends(_)));
+        out
+    }
+
+    // The storage that the fields of instance `i` have borrowed, and all that it leads to: no token that the
+    // instance was given.
+    pub fn borrowed_by(&self, cx: &Cx, i: InstId) -> Buf<Node> with Alloc, Panic {
+        let out: Buf<Node> = Buf::new();
+        for o in &self.of(Node::Inst(i)) {
+            let gone = if let Node::Region(r) = o.node { self.unbound(r).is_some() } else { false };
+            if gone || o.ended.is_some() || o.deep && o.node is Node::Inst(_) { continue };
+            if !out.contains(&o.node) { out.push(o.node) };
+            for x in &self.reach_open(cx, o.node) {
+                if x.ended.is_none() && !out.contains(&x.node) { out.push(x.node) }
+            }
+        };
         out
     }
 
@@ -1677,7 +1696,7 @@ fn installs(cx: &Cx, s: &mut Nodes, i: InstId, vs: &Buf<ValId>, line: u32) with 
         }
     };
     for &d in rows(&cx.here.trace.deps, cx.here.trace.insts[i.0].given) {
-        s.holds(Node::Inst(i), whole(Node::Inst(d), ERROR, line));
+        s.holds(Node::Inst(i), Origin { deep: true, ..whole(Node::Inst(d), ERROR, line) });
         // An owner that a field took is no more where its `alloc` was named.
         let l = cx.here.trace.insts[d.0].owner ?? continue;
         if s.is_gone(l) {

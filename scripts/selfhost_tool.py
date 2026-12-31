@@ -7,7 +7,8 @@
 Each line of tests/selfhost_tool.d/*.list is a shell command, run once with each binary as `weir` in a
 fresh copy of tests/selfhost_tool/ (`$T` is the repository). Two runs agree when their stdout, their
 stderr and their exit status do. The count is printed per command, the word after `weir`; `name`
-keeps the lines of those commands, and `--step n` every nth of them. `@each <glob> <command>` stands
+keeps the lines of those commands, and `--step n` every nth of them, with those of
+tests/selfhost_tool.d/always, which every sample judges. `@each <glob> <command>` stands
 for one line a file, `{}` its path. The lines that differ are written to `$TMPDIR/tool-missed`, which
 `--again` reads. With `--known`, the lines whose answers may differ are the file's: one that differs
 and is not there, or is there and agrees, is printed after `DRIFT ` and fails the run; `--bless`
@@ -162,7 +163,11 @@ def main():
     judged, differ = set(), set()
     # A sample only notes a listed line that agrees: the whole run holds the list to what is.
     whole = a.step == 1
-    todo = open(a.again).read().splitlines() if a.again else lines(a.names)[a.first :: a.step]
+    if a.again:
+        todo = open(a.again).read().splitlines()
+    else:
+        every, always = lines(a.names), read_known(os.path.join(ROOT, "tests/selfhost_tool.d/always"))
+        todo = [l for i, l in enumerate(every) if l in always or i >= a.first and (i - a.first) % a.step == 0]
     kept = Kept(a.weir)
     top = tempfile.mkdtemp(prefix="tool-")
 

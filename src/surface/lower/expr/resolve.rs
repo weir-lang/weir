@@ -7,7 +7,7 @@ use super::types::Inst;
 use crate::bound::Effects;
 use crate::check::CANON_LIMIT;
 use crate::surface::lower::caps::{CapEffect, resolve_cap_param};
-use crate::surface::lower::env::{Env, HandlerSig, Head};
+use crate::surface::lower::env::{Env, HandlerSig, Head, TraitImplInfo};
 use crate::surface::lower::ity::{ICapParam, IRegion, ITy, fmt_ieffect};
 use crate::surface::{EditFix, Exposure, Lack, RowEnd, SRule, SurfaceError};
 use crate::syntax::IntTy;
@@ -559,34 +559,64 @@ impl BodyLowerer<'_> {
             return true;
         };
         self.canon_left = Some(left - n);
-        for imp in impls.candidates(Head::of(&resolved_self).as_ref()) {
-            let snap = self.infer.snapshot();
-            let arity = TypeParam::types(&imp.tparams).count();
-            let targs = self.fresh_targs(arity, span);
-            let inst = self.instantiate(&imp.tparams, targs);
-            // A closure literal of this body is matched at its bound's arguments as inference
-            // has them now: its impl recorded them when they may still have been open.
-            let imp_args: Vec<ITy> = match self.closure_trait_args(&imp.target_ty) {
-                Some(args) => args,
-                None => imp.trait_args.iter().map(|t| inst.ty(t)).collect(),
-            };
-            let matches = (self.infer)
-                .unify_up_to_regions(&resolved_self, &inst.ty(&imp.target_ty))
-                && (want_args.iter().skip(1).zip(&imp_args))
-                    .all(|(want_t, imp_t)| self.infer.unify_up_to_regions(want_t, imp_t));
-            if matches {
-                self.determine_through_bounds(&imp.tparams, &inst, span);
-                let holds = match bounds {
-                    Some(depth) => self.impl_bounds_resolve(&imp.tparams, &inst, span, depth),
-                    None => true,
-                };
-                if holds {
+        let all = impls.candidates(Head::of(&resolved_self).as_ref());
+        let want = (&resolved_self, &want_args[1..]);
+        // An unsuffixed literal inside `Self` is of its default type where several impls would
+        // each fix it at one (surface.md §10): their order decides nothing.
+        if all.len() > 1 && self.infer.holds_literal(&resolved_self) {
+            let mut serving = 0;
+            for imp in all.iter() {
+                let snap = self.infer.snapshot();
+                serving += usize::from(self.impl_serves(imp, want, span, bounds));
+                self.infer.rollback_to(snap);
+            }
+            if serving > 1 {
+                let snap = self.infer.snapshot();
+                self.infer.default_literals_in(&resolved_self);
+                if (all.iter()).any(|imp| self.impl_serves(imp, want, span, bounds)) {
                     self.infer.commit(snap);
                     return true;
                 }
+                self.infer.rollback_to(snap);
             }
-            self.infer.rollback_to(snap);
         }
+        (all.iter()).any(|imp| self.impl_serves(imp, want, span, bounds))
+    }
+
+    /// Whether impl `imp` serves `Self = this` with the trait's other arguments `rest`, which
+    /// inference then keeps; otherwise it is as it was. `bounds` is `match_canonical_impl_within`'s.
+    fn impl_serves(
+        &mut self,
+        imp: &TraitImplInfo,
+        (this, rest): (&ITy, &[ITy]),
+        span: Span,
+        bounds: Option<usize>,
+    ) -> bool {
+        let snap = self.infer.snapshot();
+        let arity = TypeParam::types(&imp.tparams).count();
+        let targs = self.fresh_targs(arity, span);
+        let inst = self.instantiate(&imp.tparams, targs);
+        // A closure literal of this body is matched at its bound's arguments as inference has
+        // them now: its impl recorded them when they may still have been open.
+        let imp_args: Vec<ITy> = match self.closure_trait_args(&imp.target_ty) {
+            Some(args) => args,
+            None => imp.trait_args.iter().map(|t| inst.ty(t)).collect(),
+        };
+        let matches = (self.infer).unify_up_to_regions(this, &inst.ty(&imp.target_ty))
+            && (rest.iter().zip(&imp_args))
+                .all(|(want_t, imp_t)| self.infer.unify_up_to_regions(want_t, imp_t));
+        if matches {
+            self.determine_through_bounds(&imp.tparams, &inst, span);
+            let holds = match bounds {
+                Some(depth) => self.impl_bounds_resolve(&imp.tparams, &inst, span, depth),
+                None => true,
+            };
+            if holds {
+                self.infer.commit(snap);
+                return true;
+            }
+        }
+        self.infer.rollback_to(snap);
         false
     }
 

@@ -19,7 +19,7 @@ use elab::infer::{Lit};
 use elab::name::{ALLOC, FREE, HEAP, HOME, LOCK, MAIN, Name, PANIC, THROW};
 use elab::place::{bind_types};
 use elab::naming::{renumber};
-use elab::prog::{Effect, Fn, HandlerText, Item, Kin, PRELUDE, Sort, TParam};
+use elab::prog::{CanonId, Effect, Fn, HandlerText, Item, Kin, PRELUDE, Sort, TParam};
 use elab::rowtab::{Row, row_here, supplies};
 use elab::show;
 use elab::sig::{head};
@@ -707,33 +707,95 @@ fn searched(cx: &mut Cx, e: EffectId, want: List<TyId>, depth: Option<u32>) -> B
     left -= cx.types.size(whole, left);
     cx.search = Some(left);
     if left == 0 { return true };
-    let kin = cx.kin(e, this);
-    let next = cx.prog.kin_of(kin);
-    loop {
-        let Some(id) = next else {
-            // One for every type serves a struct too.
-            if kin.for_data.is_none() { return false };
-            kin.for_data = None;
-            next = cx.prog.kin_of(kin);
-            continue
+    // An unsuffixed literal inside `Self` is of its default type where several impls would each fix it
+    // at one (docs/surface.md §10): their order decides nothing.
+    if cx.infer.has_literal(&mut cx.types, whole) {
+        let first: Option<CanonId> = None;
+        let several = false;
+        let next = Next::new(cx, e, this);
+        while let Some(id) = next.impl_for(cx, this) {
+            let s = cx.infer.trial();
+            let is = serves(cx, id, want, depth);
+            cx.infer.undo(s);
+            if !is { continue };
+            several = several || first.is_some();
+            if first.is_none_or(|f| id.0 < f.0) { first = Some(id) }
         };
-        let c = cx.prog.canon(id);
-        next = c.kin;
-        if kin.for_data.is_none() && !may_match(cx, this, cx.types.tys(c.args)[0]) { continue };
-        let s = cx.infer.trial();
-        let b = fresh(cx, c.tparams);
-        let got = cx.types.subst_all(c.args, &b);
-        if cx.infer.matches(&cx.types, want, got) {
-            determine(cx, c.tparams, &b);
-            if let Some(d) = depth && !bounds_hold(cx, c.tparams, &b, d) {
-                cx.infer.undo(s);
+        let Some(first) = first else { return false };
+        if several {
+            let s = cx.infer.trial();
+            let set = cx.infer.settle(&mut cx.types, whole);
+            let (open, set) = (cx.types.list(&[whole]), cx.types.list(&[set]));
+            if cx.infer.matches(&cx.types, open, set) && any_serves(cx, e, this, want, depth) {
+                cx.infer.keep(s);
+                return true
+            };
+            cx.infer.undo(s)
+        };
+        return serves(cx, first, want, depth)
+    };
+    any_serves(cx, e, this, want, depth)
+}
+
+// The impls of a trait that may serve a type, those for its struct or enum before those for any.
+struct Next {
+    kin: Kin,
+    at: Option<CanonId>,
+}
+
+impl Next {
+    fn new(cx: &Cx, e: EffectId, this: TyId) -> Next with Panic {
+        let kin = cx.kin(e, this);
+        Next { kin, at: cx.prog.kin_of(kin) }
+    }
+
+    fn impl_for(&mut self, cx: &Cx, this: TyId) -> Option<CanonId> with Panic {
+        loop {
+            let Some(id) = self.at else {
+                // One for every type serves a struct too.
+                if self.kin.for_data.is_none() { return None };
+                self.kin.for_data = None;
+                self.at = cx.prog.kin_of(self.kin);
                 continue
             };
+            let c = cx.prog.canon(id);
+            self.at = c.kin;
+            let own = self.kin.for_data.is_some();
+            if own || may_match(cx, this, cx.types.tys(c.args)[0]) { return Some(id) }
+        }
+    }
+}
+
+fn any_serves(
+    cx: &mut Cx,
+    e: EffectId,
+    this: TyId,
+    want: List<TyId>,
+    depth: Option<u32>,
+) -> Bool with Alloc, Panic {
+    let next = Next::new(cx, e, this);
+    while let Some(id) = next.impl_for(cx, this) { if serves(cx, id, want, depth) { return true } };
+    false
+}
+
+// Whether impl `id` serves `want`, which inference then has its arguments of; else it is as it was.
+fn serves(cx: &mut Cx, id: CanonId, want: List<TyId>, depth: Option<u32>) -> Bool with
+    Alloc,
+    Panic,
+{
+    let c = cx.prog.canon(id);
+    let s = cx.infer.trial();
+    let b = fresh(cx, c.tparams);
+    let got = cx.types.subst_all(c.args, &b);
+    if cx.infer.matches(&cx.types, want, got) {
+        determine(cx, c.tparams, &b);
+        if depth.is_none_or(|d| bounds_hold(cx, c.tparams, &b, d)) {
             cx.infer.keep(s);
             return true
-        };
-        cx.infer.undo(s)
-    }
+        }
+    };
+    cx.infer.undo(s);
+    false
 }
 
 // The type parameters, and what they are, of the impl over `reflect` types that serves trait `e` at

@@ -12,9 +12,10 @@ use check::cx::{CapId, Cx};
 use check::decl::{CapParam, HandlerId, Held, Op};
 use check::portable;
 use check::portable::{Stays};
-use check::row::{By, Did, Follow, Unit_, supplies_of};
+use check::row::{By, Did, Follow, Unit_, is_one, supplies_of};
 use check::types::{CapTy, EffectId, Region};
 use elab::name;
+use elab::name::{Name};
 use table::{rows};
 
 pub enum Nature: forget copy {
@@ -51,7 +52,7 @@ pub const NATURES: [(Nature, &[u8]); 8] = [
 ];
 
 // Whether `e` is a device of the root's, no op of which says what a capability of it does.
-pub fn is_device(cx: &Cx, e: EffectId) -> Bool {
+fn is_device(cx: &Cx, e: EffectId) -> Bool {
     [name::REACTOR, name::SYS, name::LOOPBACK].iter().any(|n| cx.effect_named(*n) == Some(e))
 }
 
@@ -146,6 +147,11 @@ pub fn is_so(
                 if !declares(cx, h, n) || n is Quiet && schedules(cx, f, h) { return false };
                 if n is Stays && any_of(f, h, &f.pins) { return false };
                 let caps = f.given_to(u, c);
+                if n is Stays
+                    && !lends_well(cx, f, u, h, Buf::from_slice(supplies_of(cx, caps)), &mut *asks)
+                {
+                    return false
+                };
                 if n is Stays | Unpinned {
                     if any_of(f, h, &f.clasps) { return false };
                     let s = f.units_of(h);
@@ -167,6 +173,47 @@ pub fn is_so(
         }
     };
     true
+}
+
+// Whether no op that the clauses of `h`, given `caps` in unit `u`, hand what they are handed moves the task
+// while it holds that (R-Migrate clause 6), which a parameter of the unit's is asked in `asks`.
+fn lends_well(
+    cx: &Cx,
+    f: &Follow,
+    u: usize,
+    h: HandlerId,
+    caps: Buf<By>,
+    asks: &mut Buf<(u32, Nature)>,
+) -> Bool with Alloc, Panic {
+    let left: Buf<(By, Name)> = Buf::new();
+    let s = f.units_of(h);
+    for v in usize::from(s.at)..usize::from(s.at + s.len) { hands_on(f, v, &caps, &mut left) };
+    let k = 0usize;
+    while k < left.len() {
+        let (b, op) = left[k];
+        k += 1;
+        match b {
+            Param(i) => {
+                if !f.is_root(cx, u) && !asks.contains(&(i, Stays)) { asks.push((i, Stays)) }
+            },
+            Installed(h, c, _) => {
+                let v = f.clause_of(cx, h, op) ?? continue;
+                if f.pins.contains(v) { return false };
+                hands_on(f, v, supplies_of(cx, f.given_to(u, c)), &mut left)
+            },
+            _ => (),
+        }
+    };
+    true
+}
+
+// Adds to `out` the ops that clause `v`, given `caps`, hands what it is handed.
+fn hands_on(f: &Follow, v: usize, caps: &[By], out: &mut Buf<(By, Name)>) with Alloc, Panic {
+    for &(at, i, op) in &f.hands {
+        if at != v { continue };
+        let b = caps.get(usize::from(i)).copied() ?? continue;
+        if !out.iter().any(|x| is_one(x.0, b) && x.1 == op) { out.push((b, op)) }
+    }
 }
 
 // Whether a clause of `h` is one of `us`.

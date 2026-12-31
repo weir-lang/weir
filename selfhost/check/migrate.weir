@@ -93,8 +93,10 @@ impl Hears for Cuts = DeriveHears;
 impl Tells for Cut = DeriveTells;
 impl Hears for Cut = DeriveHears;
 
-// In place of a parameter's, in `Sum::whys`: what the fields of the unit's handler borrow.
+// In place of a parameter's, in `Sum::whys`: what the fields of the unit's handler borrow, and, from
+// `BACKINGS` on, the backing of the owner that each of them holds.
 pub const FIELDS: u32 = 0xffff_ffff;
+pub const BACKINGS: u32 = 0x8000_0000;
 
 impl Sum {
     pub fn new() -> Sum with Alloc {
@@ -237,6 +239,11 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
             };
             for i in 0..j.m.points[u].len() {
                 let p = j.m.points[u][i];
+                if p.runs is Runs::Resume {
+                    for x in rows(&j.m.holds, p.held) {
+                        j.f.kept.insert((h, ends, kept(x.0) ?? continue));
+                    }
+                };
                 let holds = rows(&j.m.holds, p.held).iter().any(|x| x.0 is Hold::Answer);
                 if holds && !j.movers(cx, u, p).is_empty() {
                     cx.goes.insert(h);
@@ -260,6 +267,12 @@ pub fn migrates(cx: &mut Cx, f: Follow, m: Moves, needs: Buf<(usize, Need)>) -> 
         for &(m, h) in &sums[u].holds {
             let (Mover::Callback(_), Token(By::Param(i))) = (m, h) else { continue };
             if !f.clasped.contains(&(u, i)) { f.clasped.push((u, i)) }
+        };
+        if !(f.units[u].is is Unit_::Clause(_, _)) { continue };
+        for &(m, q, why) in &sums[u].whys {
+            // What its handler's fields borrow is the `with`'s to judge.
+            let (Mover::Param(i), Cause::Given(op), true) = (m, why, q != FIELDS) else { continue };
+            if !f.hands.contains(&(u, i, op)) { f.hands.push((u, i, op)) }
         }
     };
     (f, needs, sums)
@@ -275,10 +288,11 @@ pub struct Moved {
 }
 
 // Which of its callers' `h` is what is borrowed of, as `Sum::whys` numbers them.
-fn kept(h: Hold) -> Option<u32> {
+fn kept(h: Hold) -> Option<u32> with Panic {
     match h {
         Behind(q) | Hold::Callback(q) => Some(q),
         Fields => Some(FIELDS),
+        Backing(k) => Some(BACKINGS + k),
         _ => None,
     }
 }
@@ -370,7 +384,7 @@ impl Judge {
                     b is By::Param(_)
                         || m is Mover::Callback(_) && !(self.stays(cx, u, b) is Stays::Never)
                 },
-                State(_) | Answer => false,
+                State(_) | Backing(_) | Answer => false,
             };
             if !known || self.sums[u].holds.contains(&(m, h)) { continue };
             self.sums[u].holds.push((m, h));
@@ -386,7 +400,7 @@ impl Judge {
         for &m in &self.movers(cx, u, p) {
             for &(h, w) in rows(&self.m.holds, p.held) {
                 match h {
-                    Behind(_) | Fields | Hold::Callback(_) => {
+                    Behind(_) | Fields | Backing(_) | Hold::Callback(_) => {
                         found.push((m, kept(h) ?? continue, Cause::Elsewhere))
                     },
                     // What a body answered may borrow all that its handler's fields do.
@@ -654,15 +668,30 @@ impl Judge {
     ) -> Buf<Mover> with Alloc, Panic {
         let Mover::Param(i) = m else { return self.mover(cx, u, m, caps, args) };
         let out: Buf<Mover> = Buf::new();
-        let b = caps[..].get(usize::from(i)).copied() ?? return out;
-        if let Installed(h, _, _) = b {
-            let v = self.f.clause_of(cx, h, op) ?? return out;
-            let s = &self.sums[v];
-            let holds = s.holds.iter().any(|x| x.1 is Behind(_) | Hold::Callback(_))
-                || s.whys.iter().any(|x| x.2 is Cause::Given(_));
-            if !holds { return out }
+        let left: Buf<(By, Name)> = Buf::new();
+        left.push((caps[..].get(usize::from(i)).copied() ?? return out, op));
+        let k = 0usize;
+        while k < left.len() {
+            let (b, op) = left[k];
+            k += 1;
+            let Installed(h, c, _) = b else {
+                self.by_cap(cx, u, b, &mut out);
+                continue
+            };
+            let s = &self.sums[self.f.clause_of(cx, h, op) ?? continue];
+            let caps = Buf::from_slice(check::row::supplies_of(cx, self.f.given_to(u, c)));
+            for &(m, is) in &s.holds {
+                if !(is is Behind(_) | Hold::Callback(_)) { continue };
+                // One of the clause's own `with`s moves it while the caller stands still.
+                for &m in &self.mover(cx, u, m, &caps, &[]) { add(&mut out, m) };
+                self.by_cap(cx, u, b, &mut out)
+            };
+            for &(m, _, why) in &s.whys {
+                let (Mover::Param(i), Cause::Given(op)) = (m, why) else { continue };
+                let b = caps[..].get(usize::from(i)).copied() ?? continue;
+                if !left.iter().any(|x| is_one(x.0, b) && x.1 == op) { left.push((b, op)) }
+            }
         };
-        self.by_cap(cx, u, b, &mut out);
         out
     }
 
@@ -811,7 +840,13 @@ impl Judge {
                 // Code is as portable as its type says: what it captured the unit does not see (clause 1).
                 Hold::Callback(g) => !is_portable(cx, &self.f, u, g),
                 // Whoever calls the unit supplies these.
-                State(_) | Behind(_) | Fields | Aborts(_) | Throws(_) | Answer => false,
+                State(_)
+                | Behind(_)
+                | Fields
+                | Backing(_)
+                | Aborts(_)
+                | Throws(_)
+                | Answer => false,
             };
             // What an argument borrows that is held there itself is told of as that.
             let known = k.how is Route::Arg(_)
@@ -1068,7 +1103,8 @@ impl Judge {
                 let m = self.parameter(cx, u, of) ?? return;
                 for i in 0..p.args.len { given.push((m, i)) }
             },
-            Runs::Fn(_, _) => for (v, caps, _) in &self.callees(cx, u, p) {
+            Runs::Fn(_, _)
+            | Runs::Op(Installed(_, _, _), _, _) => for (v, caps, _) in &self.callees(cx, u, p) {
                 for &(m, q, why) in &self.sums[*v].whys {
                     let Cause::Given(op) = why else { continue };
                     for &m in &self.holders(cx, u, m, op, caps, rows(&self.m.args, p.args)) {
@@ -1812,7 +1848,7 @@ impl Judge {
                         Token(_) | State(_) | Hold::Stays | Hold::Frame(_) => {
                             out.push(Kept { how: beside, ..Kept::plain(by, Hold::Stays) })
                         },
-                        Answer => (),
+                        Backing(_) | Answer => (),
                         Aborts(i) => {
                             let b = caps[..].get(usize::from(i)).copied() ?? continue;
                             for &b in &self.thrown(cx, u, b) {

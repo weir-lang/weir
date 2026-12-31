@@ -1,0 +1,35 @@
+// surface-only R-store-lock-past-an-rc-in-a-slice ❌ R-Store clause 2: a callee stores in the `Mutex` an element of a slice leads to, which lies in an `Rc` cell; the element's type does not say so, the storage's own does (decision 17138)
+//~ ERROR R-Store @27
+//~ UNCHECKED violation borrow-liveness
+trait View {
+    fn cell(&self) -> &Mutex<Option<&Int>>;
+}
+
+impl View for Mutex<Option<&Int>> {
+    fn cell(&self) -> &Mutex<Option<&Int>> {
+        self
+    }
+}
+
+fn put<T: View>(m: &[&T], v: &Int) with Lock, Panic {
+    m[0].cell().with_lock(|o| { *o = Some(v) })
+}
+
+fn made() -> Rc<Mutex<Option<&Int>>> with Alloc {
+    rc(mutex(None))
+}
+
+fn main() -> Int with Alloc, Lock, Panic {
+    let c = made();
+    {
+        let x = 5;
+        let b = [&*c];
+        put(&b[..], &x)
+    };
+    (*c).with_lock(
+        |o| match *o {
+            Some(r) => *r,
+            None => 0,
+        },
+    )
+}

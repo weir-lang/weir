@@ -30,7 +30,7 @@ use check::expr::{bare, line_of};
 use check::glued::{Glued};
 use check::kind::{MOST, parts};
 use check::known::{ground};
-use check::limits::{bit};
+use check::limits::{THREAD, bit};
 use check::numbers::{DeriveRenumber, Renumber, Same, Shifts, To, fields};
 use check::pool::{is_ended, is_spent};
 use check::ties::{Tie, captured, earliest, tie, tied_to};
@@ -447,12 +447,13 @@ pub fn pauses(k: Kind) -> Bool {
     k is Kind::Linear | Kind::Once
 }
 
-// A `within` block, and the acts noted while it was judged.
+// A `within` block or the branches of a `par`, and the acts noted while it was judged.
 pub struct Block_: forget copy {
     pub limit: Admits,
     pub line: u32,
     acts: Span<Act>,
     code: CodeId,
+    par: Bool,
 }
 
 pub struct Rows {
@@ -710,7 +711,14 @@ impl Rows {
     // Notes a `within` block of `limit` at `line`, judged since act `from`.
     pub fn blocked(&mut self, limit: Admits, line: u32, from: usize) with Alloc, Panic {
         let acts = Span { at: count(from), len: count(self.acts.len() - from) };
-        self.blocks.push(Block_ { limit, line, acts, code: self.code })
+        self.blocks.push(Block_ { limit, line, acts, code: self.code, par: false })
+    }
+
+    // Notes the branches of a `par` at `line`, judged since act `from`.
+    pub fn branched(&mut self, line: u32, from: usize) with Alloc, Panic {
+        let acts = Span { at: count(from), len: count(self.acts.len() - from) };
+        if acts.len == 0 { return };
+        self.blocks.push(Block_ { limit: THREAD, line, acts, code: self.code, par: true })
     }
 
     // The type of local `l` limits what it stands for.
@@ -1591,6 +1599,7 @@ pub struct Runs {
     pins: Bool,
     clasps: Bool,
     clasped: Buf<u32>,
+    hands: Buf<Reach>,
     // Those of its parameters whose owners it uses.
     behind: Buf<u32>,
     // The ops of its capability parameters that it may suspend by.
@@ -1654,8 +1663,9 @@ pub struct Follow {
     unseen: HashMap<TyId, Buf<ParamId>>,
     // By unit, the acts of each of its closures, by its number, and of those it runs, by their place.
     codes: Buf<Buf<(u32, Buf<usize>)>>,
-    // By unit, its `within` blocks.
+    // By unit, its `within` blocks, and its `par`s.
     blocks: Buf<Buf<Block_>>,
+    pars: Buf<Buf<Block_>>,
     // The units that acts end values by, and what of `backs` each is given.
     backed: Buf<Backed>,
     backs: Buf<By>,
@@ -1668,6 +1678,9 @@ pub struct Follow {
     pub clasps: BitSet<usize>,
     // Those that do where a capability parameter of theirs, by its number, is not `portable`.
     pub clasped: Buf<(usize, u32)>,
+    // The ops of a clause's capability parameters, by unit, that it hands what it was handed: what the
+    // parameter stands for may move the task while it holds that.
+    pub hands: Buf<(usize, u32, Name)>,
     // The handlers a clause of which keeps across a `resume` what stays on its thread.
     pub keeps: Buf<HandlerId>,
     // The names of the handlers whose code writes behind one of its type parameters.
@@ -1675,6 +1688,8 @@ pub struct Follow {
     // Where the program is published, those of which a clause, or the `finally` where true, holds that as
     // it drives a body.
     pub sticks: HashSet<(HandlerId, Bool)>,
+    // Likewise, what of theirs they hold there, as `Sum::whys` numbers it (check::migrate).
+    pub kept: HashSet<(HandlerId, Bool, u32)>,
 }
 
 // The units that a fixed point still has to go over, all of them at first. They go in rounds, each in
@@ -1742,6 +1757,7 @@ impl Follow {
             unseen: HashMap::new(),
             codes: Buf::new(),
             blocks: Buf::new(),
+            pars: Buf::new(),
             backed: Buf::new(),
             backs: Buf::new(),
             gifts: Buf::new(),
@@ -1752,9 +1768,11 @@ impl Follow {
             pins: BitSet::new(),
             clasps: BitSet::new(),
             clasped: Buf::new(),
+            hands: Buf::new(),
             keeps: Buf::new(),
             past: HashSet::new(),
             sticks: HashSet::new(),
+            kept: HashSet::new(),
         };
         for i in 0..f.units.len() {
             f.behind.push(
@@ -1852,12 +1870,14 @@ impl Follow {
         }
     }
 
-    // Lays the `within` blocks by the unit that each is in; one with no acts is in all it stands at.
+    // Lays the `within` blocks and the `par`s by the unit that each is in; one with no acts is in all it
+    // stands at.
     fn finds_blocks(&mut self, cx: &Cx) with Alloc, Panic {
         let of: Buf<usize> = Buf::new();
         of.resize(cx.row.acts.len(), 0);
         for u in &self.units, i in 0usize.. {
             self.blocks.push(Buf::new());
+            self.pars.push(Buf::new());
             for k in usize::from(u.acts.at)..usize::from(u.acts.at + u.acts.len) { of[k] = i }
         };
         for &b in &cx.row.blocks {
@@ -1866,7 +1886,9 @@ impl Follow {
             };
             if b.acts.len != 0 {
                 let u = of[usize::from(b.acts.at)];
-                if is_in(self.units[u].acts) { self.blocks[u].push(b) };
+                if is_in(self.units[u].acts) {
+                    if b.par { self.pars[u].push(b) } else { self.blocks[u].push(b) }
+                };
                 continue
             };
             for u in 0..self.units.len() { if is_in(self.units[u].acts) { self.blocks[u].push(b) } }
@@ -2248,6 +2270,11 @@ impl Follow {
         &self.blocks[u][..]
     }
 
+    // The `par`s of unit `u`.
+    pub fn pars_of(&self, u: usize) -> &[Block_] with Panic {
+        &self.pars[u][..]
+    }
+
     // The acts that block `b` of unit `u` may come to, those of the closures it runs among them.
     pub fn acts_in(&self, u: usize, b: Block_) -> Buf<Act> with Alloc, Panic {
         let out: Buf<Act> = Buf::new();
@@ -2340,11 +2367,14 @@ impl Follow {
     pub fn told_of(&self, u: usize) -> Runs with Alloc, Panic {
         let clasped: Buf<u32> = Buf::new();
         for &(v, i) in &self.clasped { if v == u { clasped.push(i) } };
+        let hands: Buf<Reach> = Buf::new();
+        for &(v, i, op) in &self.hands { if v == u { hands.push(Reach { of: Some(i), op }) } };
         Runs {
             endless: self.endless[u],
             pins: self.pins.contains(u),
             clasps: self.clasps.contains(u),
             clasped,
+            hands,
             behind: self.behind[u].clone(),
             waits: Buf::from_slice(&self.waiting[u]),
         }

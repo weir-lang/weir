@@ -192,6 +192,7 @@ impl<'p> Checker<'p> {
             // It returns what the element held: what the arguments reach here (R-Escape clause
             // 1), as `replace` does.
             ArrayOp::Replace => {
+                self.takes_fixed("`array_replace`", &elem, span);
                 self.forget_handed(ctx, flow, (&args[0], &pts[0]), &Footprint::All);
                 let origins = ctx.reach_atoms(flow, &a.all_origins());
                 ExprInfo::new(elem, eff).with_origins(origins)

@@ -17,7 +17,7 @@ use check::parts::{Part, Visit, walk};
 use check::prove;
 use check::reach::{faulty};
 use check::repoint::{scan};
-use check::report::{Checking, Quiet, Report, Rule, told};
+use check::report::{Checking, Quiet, Report, Rule, left_out, told};
 use check::say_escape;
 use check::row::{Unit_};
 use check::thrown::{thrown};
@@ -105,11 +105,11 @@ pub fn is_faulty(cx: &mut Cx, w: &Work) -> Bool with Checking, Refuse {
 fn other(cx: &mut Cx, w: &Work) with Checking, Refuse {
     match w {
         Work::Std(d) => {
-            let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { return };
+            let Some(Item::Handler(h)) = item(cx, d.name.as_bytes(), d.line) else { return };
             if is_read(*d) { install::handler(cx, h, *d) }
         },
         Work::Drops(d, g) => {
-            let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { return };
+            let Some(Item::Data(s)) = item(cx, d.name.as_bytes(), d.line) else { return };
             glue(cx, s, *g)
         },
         Work::Const(_, _) | Work::Item(_) => (),
@@ -119,19 +119,19 @@ fn other(cx: &mut Cx, w: &Work) with Checking, Refuse {
 fn written(cx: &mut Cx, i: &ast::Item) with Checking, Refuse {
     match i {
         ast::Item::Fn(d) => {
-            let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { return };
+            let Some(Item::Fn(f)) = item(cx, d.name.as_bytes(), d.line) else { return };
             function(cx, f, &d.body, d.ret_line)
         },
         ast::Item::Extern(d) => {
-            let Some(Item::Fn(f)) = item(cx, d.name.as_bytes()) else { return };
+            let Some(Item::Fn(f)) = item(cx, d.name.as_bytes(), d.line) else { return };
             if let Some(b) = &d.body { function(cx, f, b, d.ret_line) }
         },
         ast::Item::Handler(d) => {
-            let Some(Item::Handler(h)) = item(cx, d.name.as_bytes()) else { return };
+            let Some(Item::Handler(h)) = item(cx, d.name.as_bytes(), d.line) else { return };
             install::handler(cx, h, d)
         },
         ast::Item::Struct(d) => {
-            let Some(Item::Data(s)) = item(cx, d.name.as_bytes()) else { return };
+            let Some(Item::Data(s)) = item(cx, d.name.as_bytes(), d.line) else { return };
             if let Some(g) = &d.drop { glue(cx, s, g) } else { escape::undropped(cx, s) }
         },
         ast::Item::Const(_) | ast::Item::Enum(_) | ast::Item::Effect(_) => (),
@@ -180,7 +180,7 @@ fn is_written(b: &Block) -> Bool {
 }
 
 fn constant(cx: &mut Cx, d: &ast::ConstDecl) with Checking, Refuse {
-    let Some(Item::Const(c)) = item(cx, d.name.as_bytes()) else { return };
+    let Some(Item::Const(c)) = item(cx, d.name.as_bytes(), d.line) else { return };
     let c = cx.prog.constant(c);
     begin(cx, c.name, c.site.line, Span::none());
     cx.row.begin(Unit_::Other);
@@ -252,10 +252,16 @@ fn name_of(c: &CapArg, to: &mut Buf<Buf<u8>>) with Alloc {
     to.push(Buf::from_slice(n.as_bytes()))
 }
 
-// The item a unit is of; `None` for one that reaches a `const` without a value.
-fn item(cx: &mut Cx, n: &[u8]) -> Option<Item> with Alloc, Panic {
+// The item a unit is of, written at `line`; `None` for one that reaches a `const` without a value, which is
+// told: why it has none is an error, or nothing is. But in a round that goes ahead of the others.
+fn item(cx: &mut Cx, n: &[u8], line: u32) -> Option<Item> with Checking {
     let n = cx.names.of(n);
-    if cx.silent.contains(&n) { None } else { cx.item(n) }
+    let found = if cx.silent.contains(&n) { None } else { cx.item(n) };
+    if found.is_none() && !cx.evaluated.ahead {
+        unit(cx.names.text(n));
+        left_out(line, "code that reaches a `const` without a value, of which nothing was told")
+    };
+    found
 }
 
 // Starts unit `n`, written at `line`, with its parameters `ps` in scope.
@@ -320,7 +326,7 @@ fn glue(cx: &mut Cx, s: DataId, g: &DropDecl) with Checking, Refuse {
 }
 
 // `s` at its own parameters, in its own home: what its declaration sees of itself.
-fn itself(cx: &mut Cx, s: DataId) -> TyId with Alloc, Panic {
+pub fn itself(cx: &mut Cx, s: DataId) -> TyId with Alloc, Panic {
     let d = cx.prog.data(s);
     let own: Buf<TyId> = Buf::new();
     let ps: Buf<ParamId> = Buf::new();
